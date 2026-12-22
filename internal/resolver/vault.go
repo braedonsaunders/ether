@@ -169,6 +169,50 @@ func vaultSearchRelease(e vault.Entry) core.Release {
 	return r
 }
 
+type vaultVersionPageKey struct{}
+
+type vaultVersionPage struct {
+	service *Service
+	lookup  vault.VersionSourcePage
+}
+
+// WithOnDeckReleasePage prepares local release reads for the admitted Plex
+// cards. Ranking, viewer policy and source availability still run per card.
+func (s *Service) WithOnDeckReleasePage(ctx context.Context, titles []core.Title) context.Context {
+	if len(titles) < 2 || ctx.Err() != nil {
+		return ctx
+	}
+	keys := make([]core.RatingKey, 0, len(titles))
+	requests := make([]core.SearchRequest, 0, len(titles))
+	for i := range titles {
+		title := &titles[i]
+		switch title.Key.Kind() {
+		case core.KindMovie, core.KindEpisode:
+			keys = append(keys, title.Key)
+			requests = append(requests, s.cachedSearchRequest(title))
+		}
+	}
+	if len(keys) < 2 {
+		return ctx
+	}
+	ctx = s.withReleaseSetPage(ctx, keys)
+	if reader, ok := s.vault.(vault.VersionSourcePageReader); ok {
+		if lookup, err := reader.ReadVersionSourcePage(ctx, requests); err == nil && lookup != nil {
+			ctx = context.WithValue(ctx, vaultVersionPageKey{}, vaultVersionPage{service: s, lookup: lookup})
+		}
+	}
+	return ctx
+}
+
+func (s *Service) versionSourceEntries(ctx context.Context, search core.SearchRequest) ([]vault.Entry, error) {
+	if page, ok := ctx.Value(vaultVersionPageKey{}).(vaultVersionPage); ok && page.service == s {
+		if entries, covered := page.lookup(search); covered {
+			return entries, nil
+		}
+	}
+	return s.vault.Search(ctx, search)
+}
+
 // withVaultVersionSources reads stored descriptors' metadata only. Torrent
 // vault entries need provider cache evidence before they can fill this gap.
 func (s *Service) withVaultVersionSources(ctx context.Context, title *core.Title, results []core.Release) []core.Release {
@@ -176,7 +220,7 @@ func (s *Service) withVaultVersionSources(ctx context.Context, title *core.Title
 		return results
 	}
 	search := s.cachedSearchRequest(title)
-	entries, err := s.vault.Search(ctx, search)
+	entries, err := s.versionSourceEntries(ctx, search)
 	if err != nil {
 		return results
 	}

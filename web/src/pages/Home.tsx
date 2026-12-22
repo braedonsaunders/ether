@@ -43,7 +43,7 @@ import {
   type HealthVerdict,
 } from "../components/HealthPill";
 import { ServerPanel } from "../components/ServerPanel";
-import { StatusDot } from "../components/status";
+import { StatusDot, UpgradeStepLine } from "../components/status";
 import { getLocale, localized, t, tn } from "../i18n";
 import { api } from "../lib/api";
 import type { ActivityDay, RowInsight, Viewer } from "../lib/contract";
@@ -106,8 +106,15 @@ function GettingStarted({ sessions }: { sessions: NowPlaying[] }) {
     .filter(([, row]) => row?.enabled)
     .map(([id]) => id);
   const profile = cfg.quality?.default?.trim() || "4K";
+  const noStreamingSource = !sourceReady(cfg);
   const steps = [
-    { id: "source", todo: !sourceReady(cfg), label: t("Add a source"), to: "/sources" },
+    {
+      id: "folder",
+      todo: noStreamingSource,
+      label: t("Add local files"),
+      to: "/libraries?new=folder",
+    },
+    { id: "source", todo: noStreamingSource, label: t("Add a streaming source"), to: "/sources" },
     {
       id: "plex",
       todo: apps.includes("plex") && !(cfg.plex?.claimed || cfg.plex?.token),
@@ -589,11 +596,12 @@ function HealthRow({ h, fix = false }: { h: HealthItem; fix?: boolean }) {
   const more = showDetails ? "" : [explain ? "" : summary, ...h.details].filter(Boolean).join("\n");
   return (
     <li className="relative rounded-md px-2 py-1 hover:bg-surface-hover" title={more || undefined}>
-      <span className="flex items-center gap-2.5">
+      {/* A status too long to sit beside the label wraps onto its own line, on the right. */}
+      <span className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5">
         <StatusDot level={h.level} pulse={fix} />
         <Link
           to={h.href}
-          className="min-w-0 text-sm font-medium text-fg after:absolute after:inset-0 focus-visible:outline-none focus-visible:after:rounded-md focus-visible:after:ring-2 focus-visible:after:ring-ring/50"
+          className="min-w-0 text-sm font-medium text-fg [overflow-wrap:anywhere] after:absolute after:inset-0 focus-visible:outline-none focus-visible:after:rounded-md focus-visible:after:ring-2 focus-visible:after:ring-ring/50"
         >
           {h.label}
         </Link>
@@ -605,7 +613,12 @@ function HealthRow({ h, fix = false }: { h: HealthItem; fix?: boolean }) {
             />
           ) : null}
         </span>
-        <span className={cn("shrink-0 text-xs font-medium", LEVEL_TONE[h.level])}>
+        <span
+          className={cn(
+            "ml-auto max-w-full shrink-0 text-right text-xs font-medium",
+            LEVEL_TONE[h.level],
+          )}
+        >
           {statusText}
         </span>
       </span>
@@ -614,6 +627,7 @@ function HealthRow({ h, fix = false }: { h: HealthItem; fix?: boolean }) {
           {summary}
         </span>
       ) : null}
+      {h.step ? <UpgradeStepLine step={h.step} className="pl-5" /> : null}
       {showDetails &&
         h.details.map((detail, i) => (
           <span
@@ -651,9 +665,13 @@ function ActivityPanel({ state }: { state: ReturnType<typeof useAsync<ActivityDa
       ? hoursOf(days.reduce((n, x) => n + (x.watchedMs ?? 0), 0))
       : days.reduce((n, x) => n + x.hours, 0);
     const peakViewers = days.reduce((n, x) => Math.max(n, x.uniqueViewers), 0);
-    const half = Math.floor(days.length / 2);
-    const recent = days.slice(half).reduce((n, x) => n + x.plays, 0);
-    const earlier = days.slice(0, half).reduce((n, x) => n + x.plays, 0);
+    // The rolling window can cut through its first and last calendar days.
+    // Compare equal groups of complete days, dropping an extra oldest day if needed.
+    const complete = days.slice(1, -1);
+    const half = Math.floor(complete.length / 2);
+    const split = complete.length - half;
+    const recent = complete.slice(split).reduce((n, x) => n + x.plays, 0);
+    const earlier = complete.slice(split - half, split).reduce((n, x) => n + x.plays, 0);
     return { plays, hours, peakViewers, change: earlier > 0 ? (recent - earlier) / earlier : null };
   }, [days]);
   const data = days.map((d) => ({

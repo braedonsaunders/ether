@@ -116,14 +116,28 @@ func (s *Session) observeEncodeSpeedLocked(r *run) {
 		*sample = encodeSpeedSampler{}
 		return
 	}
-	r.progressMu.Lock()
-	p := r.progress
-	r.progressMu.Unlock()
-	if p.Ended || p.Updated.Sub(r.started) < speedSampleWindow || time.Since(p.Updated) > 2*speedSampleWindow {
+	if r.inputWait != nil && r.inputWait.EncoderInputWaitingForData() {
+		// A boolean observation cannot establish how much of the window was
+		// spent waiting. Drop it even if FFmpeg has sent no new progress.
+		r.speedInputWaiting = true
 		*sample = encodeSpeedSampler{}
 		return
 	}
-	if p.Frame <= 0 || !p.Updated.After(sample.checkedAt) {
+	now := s.m.now()
+	if r.speedInputWaiting {
+		// Reports made before we observed recovery can still include source
+		// wait. Start a new window from the first report after this point.
+		r.speedInputReadyAt = now
+		r.speedInputWaiting = false
+	}
+	r.progressMu.Lock()
+	p := r.progress
+	r.progressMu.Unlock()
+	if p.Ended || p.Updated.Sub(r.started) < speedSampleWindow || now.Sub(p.Updated) > 2*speedSampleWindow {
+		*sample = encodeSpeedSampler{}
+		return
+	}
+	if p.Frame <= 0 || !p.Updated.After(sample.checkedAt) || !p.Updated.After(r.speedInputReadyAt) {
 		return
 	}
 	key := s.m.encodeSpeedKey(r.spec, r.speedCommand, r.speedReservation)

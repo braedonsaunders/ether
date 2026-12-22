@@ -10,7 +10,7 @@ import (
 )
 
 func init() {
-	networkindex.RegisterScope("arr_sync", "arr_downloaded_titles", "arr", "source_id", "$.kind='show'", "key,source_id,kind")
+	networkindex.RegisterScope("arr_sync", "arr_downloaded_titles", "arr", "source_id", "$.kind='show'", "key,source_id,kind", "source_id,arr_id,kind")
 	const migration = `
 CREATE TABLE arr_webhooks (
  connection_id TEXT PRIMARY KEY, secret TEXT NOT NULL, arr_url TEXT NOT NULL,

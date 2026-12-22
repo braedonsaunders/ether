@@ -290,7 +290,7 @@ func cancelOnStop(parent context.Context, stop <-chan struct{}) (context.Context
 // requested seek. Bounded packet headers are enough; no frame decoding or
 // whole-title index is needed. A failed proof must not publish a false origin.
 func (m *Manager) continuousCopyOrigin(ctx context.Context, s runSpec, life *encoderLifetime) (copyOpening, error) {
-	return m.continuousCopyOriginFor(ctx, m.hardware().ffprobe, s, life)
+	return m.continuousCopyOriginFor(ctx, m.currentHardware().ffprobe, s, life)
 }
 
 func (m *Manager) continuousCopyOriginFor(ctx context.Context, ffprobe string, s runSpec, life *encoderLifetime) (copyOpening, error) {

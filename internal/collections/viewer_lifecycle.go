@@ -13,16 +13,17 @@ import (
 // them (owner_user_id 0 is a server-owned collection). A merge hands
 // their collections to the surviving viewer.
 func init() {
-	// Updating a spec's owner moves its release projection and applies the
-	// corresponding decrement and increment to the owners' cumulative counts.
-	tables := []string{"collections_specs", "collections_console_favorites", "collections_release_projection", "collections_release_totals"}
+	// Updating a spec's owner moves its release and scope projections and
+	// applies the corresponding decrement and increment to the owners' counts.
+	tables := []string{"collections_specs", "collections_console_favorites", "collections_release_projection", "collections_release_totals",
+		"collections_scope_projection", "collections_scope_totals"}
 	store.RegisterViewerPurge("collections", tables, func(ctx context.Context, tx *sql.Tx, viewerID int64) error {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM collections_console_favorites WHERE user_id=?`, viewerID); err != nil {
 			return err
 		}
-		rows, err := tx.QueryContext(ctx, `SELECT DISTINCT m.key FROM collections_members m
-			JOIN collections_specs s ON s.id=m.spec_id WHERE s.owner_user_id=? AND s.builtin=0 AND m.shared=1
-			AND m.key>? AND m.key<?`, viewerID, core.LocalKey(0), core.AllocatedEpisodeBase)
+		rows, err := tx.QueryContext(ctx, `SELECT DISTINCT m.key FROM collections_specs s
+			CROSS JOIN collections_members m WHERE s.owner_user_id=? AND s.builtin=0
+			AND m.spec_id=s.id AND m.shared=1 AND m.key>? AND m.key<?`, viewerID, core.LocalKey(0), core.AllocatedEpisodeBase)
 		if err != nil {
 			return err
 		}

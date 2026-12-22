@@ -17,16 +17,13 @@ import (
 func init() {
 	const component = "vault_plex_parts"
 	store.RegisterAfter(component, "vault", "catalog", "plex_release_parts")
+	// Publishing every stored release's parts is proportional to the vault:
+	// /2 owes it as an online backfill, in chunks after the server listens,
+	// and /1, which did the same before /2 repeated it, does nothing. A
+	// release not reached yet has no published parts, as in v0.4.1.
 	store.Register(component, 1, "SELECT 1;")
-	store.Register(component, 2, "SELECT 1;")
-	for _, version := range []int{1, 2} {
-		store.RegisterSQLiteApply(component, version, func(ctx context.Context, tx *sql.Tx) error {
-			return backfillVaultParts(ctx, tx, store.SQLite)
-		})
-		store.RegisterPostgresApply(component, version, func(ctx context.Context, tx *sql.Tx) error {
-			return backfillVaultParts(ctx, tx, store.Postgres)
-		})
-	}
+	store.Register(component, 2, store.BackfillPending(vaultPartsBackfill))
+	store.RegisterBackfill(vaultPartsBackfill, component, 2, vaultPartsChunk(store.SQLite), vaultPartsChunk(store.Postgres))
 	store.RegisterRestore(component, func(ctx context.Context, _ *sql.Tx) (func(context.Context, *sql.Tx) error, error) {
 		if store.RestoreSourceVersion(ctx, component) < 2 {
 			return func(ctx context.Context, tx *sql.Tx) error {
@@ -47,29 +44,48 @@ func vaultPartsHaveCatalogue(ctx context.Context, q store.Querier, dialect store
 	return found, err
 }
 
+const vaultPartsBackfill = "vault_plex_parts_backfill"
+
+// vaultPartsReleases is the most releases one chunk publishes.
+const vaultPartsReleases = 200
+
 func backfillVaultParts(ctx context.Context, tx *sql.Tx, dialect store.Dialect) error {
-	catalogue, err := vaultPartsHaveCatalogue(ctx, tx, dialect)
-	if err != nil {
-		return err
-	}
-	var after Key
+	cursor := ""
 	for {
-		rows, err := tx.QueryContext(ctx, `SELECT key FROM vault_releases
-				WHERE key>? AND dead=0 AND kind='usenet' AND NOT (`+pluginNZBKeyFilter+`)
-				ORDER BY key LIMIT 200`, after)
-		if err != nil {
+		next, done, err := vaultPartsChunk(dialect)(ctx, tx, cursor)
+		if err != nil || done {
 			return err
 		}
+		cursor = next
+	}
+}
+
+func vaultPartsChunk(dialect store.Dialect) store.BackfillChunk {
+	return func(ctx context.Context, tx *sql.Tx, cursor string) (string, bool, error) {
+		catalogue, err := vaultPartsHaveCatalogue(ctx, tx, dialect)
+		if err != nil {
+			return "", false, err
+		}
+		limit := store.ChunkRows(ctx, vaultPartsReleases)
+		rows, err := tx.QueryContext(ctx, `SELECT key FROM vault_releases
+				WHERE key>? AND dead=0 AND kind='usenet' AND NOT (`+pluginNZBKeyFilter+`)
+				ORDER BY key LIMIT ?`, Key(cursor), limit)
+		if err != nil {
+			return "", false, err
+		}
 		keys, err := readVaultPartKeys(rows)
-		if err != nil || len(keys) == 0 {
-			return err
+		if err != nil {
+			return "", false, err
 		}
 		for _, key := range keys {
 			if err := publishVaultParts(ctx, tx, key, catalogue); err != nil {
-				return err
+				return "", false, err
 			}
 		}
-		after = keys[len(keys)-1]
+		if len(keys) < limit {
+			return "", true, nil
+		}
+		return string(keys[len(keys)-1]), false, nil
 	}
 }
 

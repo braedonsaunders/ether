@@ -179,15 +179,6 @@ func ProxyFunc(cap Capability) func(*http.Request) (*url.URL, error) {
 	}
 }
 
-// ProxyURL resolves the outbound proxy for cap and targetURL (which may be
-// empty when a tool has no single destination host, such as a search query).
-// It follows the same fail-closed and bypass rules as Client: returning
-// ErrNotConfigured when cap is routed with no usable proxy, and (nil, nil)
-// when direct or bypassed. Callers must never log the returned URL.
-func ProxyURL(cap Capability, targetURL string) (*url.URL, error) {
-	return Current().ProxyURL(cap, targetURL)
-}
-
 // ProxyURL resolves the outbound proxy for cap and targetURL against p.
 func (p Policy) ProxyURL(cap Capability, targetURL string) (*url.URL, error) {
 	proxy, _, err := p.ToolProxy(cap, targetURL)

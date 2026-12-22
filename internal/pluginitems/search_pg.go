@@ -3,6 +3,7 @@ package pluginitems
 import (
 	"context"
 
+	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -19,6 +20,17 @@ func (s *Service) searchPostgres(ctx context.Context, q SearchQuery, tokens []st
 	order, err := s.resolveSearchOrder(ctx, q, selection.viewerID)
 	if err != nil {
 		return BrowsePage{}, err
+	}
+	if core.LocalResponse(ctx) && core.ExplicitSearch(ctx) && core.NoContainerExpand(ctx) &&
+		q.NoTotal && q.Cursor == "" && q.Offset == 0 && order.sql == "" && len(tokens) == 1 && !unicodeQuery &&
+		q.MemberRefs == nil && selection.where == "i.library_id = ? AND i.search_tsv @@ "+queryExpr {
+		// For a plain title picker lookup, keep the full-text match separate
+		// from library admission so PostgreSQL can use the GIN index without
+		// first scanning a library to discover that the term has no hits.
+		selection.from = "(SELECT * FROM plugin_items WHERE search_tsv @@ " + queryExpr + " OFFSET 0) i"
+		selection.where = "i.library_id = ?"
+		selection.args = []any{tsQuery, int64(q.LibraryID)}
+		selection.matchArg = 0
 	}
 	exactTitle, exactSort, prefixTitle, prefixSort := searchTitleTierArgs(q.Query)
 	titleFold := "LOWER(i.title)"

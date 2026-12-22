@@ -68,7 +68,6 @@ type Request struct {
 	detailTracksKnown     bool
 	detailTracksExternal  bool
 	detailWaitUntil       time.Time // shared Android TV detail probe/version wait budget
-	metadataRenderUntil   time.Time // shared budget for optional single-item metadata reads
 
 	versionDiscoveryOnPlay bool
 	playbackMetadata       bool // metadata refresh during an admitted Play or queue
@@ -76,7 +75,9 @@ type Request struct {
 	// VersionSlots for that title reads concrete search/probe state instead of
 	// falling back to cold placeholders.
 	playIntentVersionKey frontend.RatingKey
-	queueSourceFailed    bool // pre-roll preparation already found a source failure
+	queueSourceFailed    bool      // pre-roll preparation already found a source failure
+	sourceTrackRequestAt time.Time // start of the selected queue or decision request
+	sourceTrackSubtitles string    // selected queue's requested subtitle delivery
 
 	// Capability is set when authentication used a stream grant or other
 	// session-scoped credential, not a user token. Only transcode
@@ -156,7 +157,6 @@ func optionalDetailRequest(ctx context.Context, pr *Request) (context.Context, *
 func withOptionalDetailRequest(ctx context.Context, pr *Request) (context.Context, *Request) {
 	copy := *pr
 	copy.versionErr = nil
-	copy.metadataRenderUntil = time.Time{}
 	copy.detailWaitUntil = time.Time{}
 	copy.episodeBrowsePartial = false
 	copy.enrichmentOptional = true

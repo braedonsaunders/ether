@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"math"
+	"slices"
 	"sort"
 	"time"
 
@@ -141,14 +142,30 @@ func displayTitle(t core.Title) string {
 	}
 	return t.Title
 }
+
+// householdScope is the viewer set to load before any chosen-viewer filter.
+func householdScope(c config.Cache) string {
+	if c.PreloadHouseholdScope == "viewers" {
+		return "all"
+	}
+	return c.PreloadHouseholdScope
+}
+
 func (m *Manager) learn(ctx context.Context, cfg config.Cache) (signals, error) {
 	s := signals{started: map[core.RatingKey]bool{}, frequency: map[core.RatingKey]float64{}, viewers: map[core.RatingKey]int{}, cursors: map[core.RatingKey]map[int64]cursor{}, resumes: map[core.RatingKey]bool{}, onDeck: map[core.RatingKey]bool{}, genres: map[string]float64{}}
 	if m.deps.State == nil || m.deps.Household == nil {
 		return s, nil
 	}
-	users, err := m.deps.Household(ctx, cfg.PreloadHouseholdScope)
+	users, err := m.deps.Household(ctx, householdScope(cfg))
 	if err != nil {
 		return s, fmt.Errorf("load cache household: %w", err)
+	}
+	if cfg.PreloadHouseholdScope == "viewers" {
+		// Chosen viewers are picked from every active viewer; a removed or
+		// inactive one simply drops out.
+		users = slices.DeleteFunc(slices.Clone(users), func(u core.User) bool {
+			return !slices.Contains(cfg.PreloadHouseholdViewers, u.ID)
+		})
 	}
 	// Deterministic bounded work even on a heavily shared server.
 	sort.Slice(users, func(i, j int) bool { return users[i].ID < users[j].ID })

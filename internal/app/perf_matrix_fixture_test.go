@@ -206,9 +206,10 @@ func seedPerfMatrixCollections(ctx context.Context, tx *sql.Tx, now time.Time, s
 		if i%7 == 0 {
 			mode = 2
 		}
+		// Every member is a shared catalogue title, as a build records.
 		var id int64
-		err = tx.QueryRowContext(ctx, `INSERT INTO collections_specs(spec_json, created_at, updated_at, last_built_at, changed_at, item_count, browse_group, browse_rank, browse_type, browse_mode, build_hash)
-			VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`, string(doc), now.Unix(), now.Unix(), now.Unix(), now.Unix(), len(keys), group, rank, kind, mode, fmt.Sprintf("matrix-build-%d", i)).Scan(&id)
+		err = tx.QueryRowContext(ctx, `INSERT INTO collections_specs(spec_json, created_at, updated_at, last_built_at, changed_at, item_count, browse_group, browse_rank, browse_type, browse_mode, build_hash, members_plain)
+			VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1) RETURNING id`, string(doc), now.Unix(), now.Unix(), now.Unix(), now.Unix(), len(keys), group, rank, kind, mode, fmt.Sprintf("matrix-build-%d", i)).Scan(&id)
 		if err != nil {
 			return err
 		}

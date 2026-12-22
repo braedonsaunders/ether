@@ -137,7 +137,7 @@ func (s *Service) pluginListRow(ctx context.Context, user *core.User, id string)
 
 // readPluginList reads one list in the background and keeps its titles.
 func (s *Service) readPluginList(parent context.Context, sig string, sp core.CollectionSpec) {
-	ctx, cancel := context.WithTimeout(parent, 2*time.Minute)
+	ctx, cancel := context.WithTimeout(parent, evaluationBudget(sp))
 	defer cancel()
 	res, err := s.evaluate(ctx, sp, evalOptions{seed: sig, persist: true})
 	var keys []core.RatingKey

@@ -55,15 +55,24 @@ func (x *execution) hasOutput() bool { return x.output != nil || x.obsoleteOutpu
 // the existing local backend before any distributed ownership is allocated.
 func Supports(q core.HLSRequest) bool { return supportedRequest(q, remotetranscode.Supported()) }
 func supportedRequest(q core.HLSRequest, caps remotetranscode.Capabilities) bool {
-	if !remotetranscode.SupportsRequest(q, caps) || len(q.SessionID) == 0 || len(q.SessionID) > 128 {
-		return false
+	return unsupportedRequestReason(q, caps) == ""
+}
+
+// unsupportedRequestReason names the rule that keeps q off remote encoders,
+// or returns "" when q can be placed remotely.
+func unsupportedRequestReason(q core.HLSRequest, caps remotetranscode.Capabilities) string {
+	if reason := remotetranscode.UnsupportedReason(q, caps); reason != "" {
+		return reason
+	}
+	if len(q.SessionID) == 0 || len(q.SessionID) > 128 {
+		return "session identity"
 	}
 	for _, c := range q.SessionID {
 		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_' || c == '.') {
-			return false
+			return "session identity"
 		}
 	}
-	return true
+	return ""
 }
 
 // StartDistributedHLS starts from the exact source already prepared by the
@@ -634,6 +643,47 @@ func (r *Runtime) stopLocal(id string) {
 	}
 }
 
+type bufferedProbeResult struct {
+	failedSince           time.Time
+	failedProbes          int
+	firstFailure          bool
+	continuingReplacement bool
+	recoverNow            bool
+}
+
+func (r *Runtime) recordBufferedProbe(probed *execution, detector string, probeErr error) (bufferedProbeResult, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	// A probe can finish after its execution has stopped or changed owners.
+	current := r.executions[probed.route.Fence.Session]
+	if current == nil || current.route != probed.route || current.epoch != probed.epoch ||
+		current.session != probed.session || current.stopping || current.retired || current.localFallback != nil {
+		return bufferedProbeResult{}, false
+	}
+
+	result := bufferedProbeResult{continuingReplacement: current.replacement != nil}
+	if probeErr != nil {
+		current.failedProbes++
+		if current.failedSince.IsZero() {
+			current.failedSince = time.Now()
+			result.firstFailure = true
+		}
+	} else if !result.continuingReplacement {
+		current.failedSince = time.Time{}
+		current.failedProbes = 0
+	}
+	result.failedSince, result.failedProbes = current.failedSince, current.failedProbes
+	// Positive loss evidence can start recovery without the transient failure grace.
+	switch detector {
+	case "worker-boot-replaced", "encoder-retired", "status-denied", "status-unreachable":
+		result.recoverNow = true
+	default:
+		result.recoverNow = result.continuingReplacement || result.failedProbes >= 3 &&
+			!result.failedSince.IsZero() && time.Since(result.failedSince) >= r.o.EncoderFailureGrace
+	}
+	return result, true
+}
+
 // Tick owns only bounded control work; Cleanup runs separately. A lost renewal
 // response is reconciled through worker accepted history, never source replay.
 func (r *Runtime) Tick(ctx context.Context) error {
@@ -652,8 +702,17 @@ func (r *Runtime) Tick(ctx context.Context) error {
 	}
 	r.mu.Unlock()
 	if r.o.ProtocolSealer != nil && r.clockReady() {
-		if _, err := r.o.DB.ExecContext(ctx, `DELETE FROM clusterplayback_neutral_bindings WHERE expires<?`, time.Now().UnixMilli()); err != nil {
+		// Read first: Tick runs every second, and an idle node has no
+		// expired binding to delete.
+		now := time.Now().UnixMilli()
+		var expired bool
+		if err := r.o.DB.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM clusterplayback_neutral_bindings WHERE expires<?)`, now).Scan(&expired); err != nil {
 			return err
+		}
+		if expired {
+			if _, err := r.o.DB.ExecContext(ctx, `DELETE FROM clusterplayback_neutral_bindings WHERE expires<?`, now); err != nil {
+				return err
+			}
 		}
 	}
 	var result error
@@ -831,29 +890,15 @@ func (r *Runtime) Tick(ctx context.Context) error {
 				r.stopLocal(x.route.Fence.Session)
 				continue
 			}
-			r.mu.Lock()
-			current := r.executions[x.route.Fence.Session]
-			if probeErr == nil && current != nil && current.replacement == nil {
-				current.failedSince = time.Time{}
-				current.failedProbes = 0
+			probe, current := r.recordBufferedProbe(x, detector, probeErr)
+			if !current {
+				continue
 			}
-			if probeErr != nil && current != nil {
-				current.failedProbes++
-			}
-			if probeErr != nil && current != nil && current.failedSince.IsZero() {
-				current.failedSince = time.Now()
+			if probe.firstFailure {
 				slog.Warn("encoder recovery probe failed", "session", x.route.Fence.Session, "generation", x.route.Fence.Generation, "detector", detector, "probe_elapsed", probeElapsed, "probe_deadline", r.o.EncoderRPCDeadline, "failure_grace", r.o.EncoderFailureGrace)
 			}
-			recoverNow := current != nil && (current.replacement != nil || current.failedProbes >= 3 && !current.failedSince.IsZero() && time.Since(current.failedSince) >= r.o.EncoderFailureGrace)
-			r.mu.Unlock()
-			// Authenticated replacement is positive loss evidence; unlike a
-			// transient transport failure it needs no grace period. Ordinary
-			// boot retirement preserved this gate for our supersession CAS.
-			if !recoverNow && (detector == "worker-boot-replaced" || detector == "encoder-retired" || detector == "status-denied" || detector == "status-unreachable") {
-				recoverNow = true
-			}
-			if recoverNow {
-				slog.Warn("encoder recovery decision", "session", x.route.Fence.Session, "generation", x.route.Fence.Generation, "worker", x.route.Fence.Target.NodeID, "worker_boot", x.route.Fence.Target.Boot, "detector", detector, "probe_elapsed", probeElapsed, "probe_deadline", r.o.EncoderRPCDeadline, "failure_grace", r.o.EncoderFailureGrace, "failure_since", current.failedSince, "failure_elapsed", time.Since(current.failedSince), "consecutive_failures", current.failedProbes, "continuing_replacement", current.replacement != nil)
+			if probe.recoverNow {
+				slog.Warn("encoder recovery decision", "session", x.route.Fence.Session, "generation", x.route.Fence.Generation, "worker", x.route.Fence.Target.NodeID, "worker_boot", x.route.Fence.Target.Boot, "detector", detector, "probe_elapsed", probeElapsed, "probe_deadline", r.o.EncoderRPCDeadline, "failure_grace", r.o.EncoderFailureGrace, "failure_since", probe.failedSince, "failure_elapsed", time.Since(probe.failedSince), "consecutive_failures", probe.failedProbes, "continuing_replacement", probe.continuingReplacement)
 				if e := r.recoverEncoder(ctx, x); e != nil {
 					result = e
 				}
@@ -1024,11 +1069,15 @@ func (r *Runtime) verifyRetired(ctx context.Context, f placement.Fence) error {
 // Supports answers for the request StartPreparedHLS will actually admit. A
 // frontend submits the bounded-copy request before the copy grid is authored,
 // so judging the raw request rejects every valid bounded copy.
-func (r *Runtime) Supports(q core.HLSRequest) bool {
+func (r *Runtime) Supports(q core.HLSRequest) bool { return r.UnsupportedReason(q) == "" }
+
+// UnsupportedReason explains a false Supports for logs: it names the first
+// rule that keeps q on the local encoder, or returns "" when q is supported.
+func (r *Runtime) UnsupportedReason(q core.HLSRequest) string {
 	if !r.fullServerSupportsRequest(q) {
-		return false
+		return "no video conversion"
 	}
-	return supportedRequest(transcode.AuthorCopyTimeline(q), r.o.RemoteCapabilities)
+	return unsupportedRequestReason(transcode.AuthorCopyTimeline(q), r.o.RemoteCapabilities)
 }
 func (r *Runtime) Allocated(id string) bool {
 	r.mu.Lock()

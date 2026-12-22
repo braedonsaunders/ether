@@ -83,6 +83,18 @@ func IsTitleTrackDetail(ctx context.Context, key RatingKey) bool {
 	return key != 0 && ctx.Value(titleTrackDetailKey{}) == key
 }
 
+type versionPickerKey struct{}
+
+// WithVersionPicker marks a viewer's explicit request for the version menu.
+func WithVersionPicker(ctx context.Context, key RatingKey) context.Context {
+	return context.WithValue(ctx, versionPickerKey{}, key)
+}
+
+func IsVersionPicker(ctx context.Context, key RatingKey) bool {
+	v, ok := ctx.Value(versionPickerKey{}).(RatingKey)
+	return ok && v == key
+}
+
 // WithCachedTitleTracks allows cached display facts on a listed source.
 func WithCachedTitleTracks(ctx context.Context, key RatingKey) context.Context {
 	return context.WithValue(ctx, cachedTitleTracksKey{}, key)

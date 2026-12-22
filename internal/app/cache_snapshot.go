@@ -11,123 +11,144 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/admin"
+	"github.com/braedonsaunders/ether/internal/blobcache"
+	"github.com/braedonsaunders/ether/internal/cachefill"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/segcache"
 )
 
-const cacheSnapshotInterval = 5 * time.Second
-const cacheSnapshotWait = 2 * time.Second
+const (
+	cacheSnapshotInterval = 5 * time.Second
+	cacheSlowRefreshAfter = time.Second
+)
 
 type cacheSnapshots struct {
 	mu         sync.Mutex
 	generation uint64
 	summary    cacheSnapshot
 	withFiles  cacheSnapshot
+	known      cacheSnapshot
 }
 
-// Both variants are guarded by cacheSnapshots.mu.
+// Snapshot state is guarded by cacheSnapshots.mu.
 type cacheSnapshot struct {
-	refreshDone       chan struct{}
-	refreshGeneration uint64
-	published         *cacheSnapshotPayload
+	refreshDone    chan struct{}
+	refreshStarted time.Time
+	published      *cacheSnapshotPayload
 }
 
 type cacheSnapshotPayload struct {
-	body      []byte
-	completed time.Time
+	body       []byte
+	completed  time.Time
+	generation uint64
 }
 
 func (a *App) invalidateCacheSnapshots() {
 	snapshots := &a.cacheSnapshots
 	snapshots.mu.Lock()
 	snapshots.generation++
-	snapshots.summary.published = nil
-	snapshots.withFiles.published = nil
 	snapshots.mu.Unlock()
 }
 
 func (a *App) serveCacheSnapshot(w http.ResponseWriter, r *http.Request, includeFiles bool) {
-	last := a.readCacheSnapshot(r.Context(), includeFiles)
+	last := a.readCacheSnapshot(includeFiles)
 	w.Header().Set("Cache-Control", "no-store")
 	if last == nil {
 		w.Header().Set("Retry-After", "1")
-		libJSON(w, http.StatusServiceUnavailable, map[string]string{"code": "cache_snapshot_pending"})
+		libJSON(w, http.StatusAccepted, map[string]bool{"pending": true})
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_, _ = w.Write(last.body)
 }
 
-func (a *App) readCacheSnapshot(ctx context.Context, includeFiles bool) *cacheSnapshotPayload {
+func (a *App) readCacheSnapshot(includeFiles bool) *cacheSnapshotPayload {
 	snapshots := &a.cacheSnapshots
+	snapshots.mu.Lock()
+	defer snapshots.mu.Unlock()
 	snapshot := &snapshots.summary
 	if includeFiles {
 		snapshot = &snapshots.withFiles
 	}
-	waitCtx, cancel := context.WithTimeout(ctx, cacheSnapshotWait)
-	defer cancel()
-	for waitCtx.Err() == nil {
-		snapshots.mu.Lock()
-		last := snapshot.published
-		if (last == nil || time.Since(last.completed) >= cacheSnapshotInterval) && snapshot.refreshDone == nil {
-			a.startCacheSnapshotRefresh(snapshot, includeFiles)
-		}
-		done, generation := snapshot.refreshDone, snapshot.refreshGeneration
-		snapshots.mu.Unlock()
-		if last != nil || done == nil {
-			return last
-		}
-
-		select {
-		case <-done:
-			snapshots.mu.Lock()
-			last = snapshot.published
-			invalidated := snapshots.generation != generation
-			snapshots.mu.Unlock()
-			if last != nil || !invalidated {
-				return last
-			}
-			// The finished build was invalidated. Use the remaining wait
-			// budget for a build of the current generation.
-		case <-waitCtx.Done():
-			return nil
-		}
+	last := snapshot.published
+	if last != nil && last.generation == snapshots.generation && time.Since(last.completed) < cacheSnapshotInterval {
+		return last
 	}
-	return nil
+	if snapshot.refreshDone == nil {
+		a.startCacheSnapshotRefresh(snapshot, includeFiles, false)
+	}
+	if last != nil && time.Since(snapshot.refreshStarted) < cacheSlowRefreshAfter {
+		return last
+	}
+
+	// One disk-independent sample serves both pages while a volume read
+	// is blocked. Keep a previous full sample during ordinary refreshes.
+	known := &snapshots.known
+	partial := known.published
+	if known.refreshDone == nil && (partial == nil || partial.generation != snapshots.generation || time.Since(partial.completed) >= cacheSnapshotInterval) {
+		a.startCacheSnapshotRefresh(known, false, true)
+	}
+	if partial != nil && (last == nil || partial.completed.After(last.completed)) {
+		return partial
+	}
+	return last
 }
 
 // startCacheSnapshotRefresh starts at most one build per variant. The caller
 // holds cacheSnapshots.mu until the refresh has been registered.
-func (a *App) startCacheSnapshotRefresh(snapshot *cacheSnapshot, includeFiles bool) {
+func (a *App) startCacheSnapshotRefresh(snapshot *cacheSnapshot, includeFiles, knownOnly bool) {
 	snapshots := &a.cacheSnapshots
 	generation := snapshots.generation
 	done := make(chan struct{})
 	snapshot.refreshDone = done
-	snapshot.refreshGeneration = generation
+	snapshot.refreshStarted = time.Now()
 	if !a.background.Start(func(ctx context.Context) {
-		body, err := a.buildCacheSnapshot(ctx, includeFiles)
+		var payload *cacheSnapshotPayload
+		defer func() {
+			snapshots.mu.Lock()
+			snapshot.refreshDone = nil
+			fullRefreshPending := snapshots.summary.refreshDone != nil || snapshots.withFiles.refreshDone != nil
+			if payload != nil && ctx.Err() == nil && snapshots.generation == generation && (!knownOnly || fullRefreshPending) {
+				snapshot.published = payload
+			}
+			if !fullRefreshPending {
+				snapshots.known.published = nil
+			}
+			close(done)
+			snapshots.mu.Unlock()
+		}()
+		body, err := a.buildCacheSnapshot(ctx, includeFiles, knownOnly)
 		if err != nil {
 			a.log.Warn("cache: could not encode console snapshot", "err", err)
+			return
 		}
 
-		snapshots.mu.Lock()
-		if err == nil && ctx.Err() == nil && snapshots.generation == generation {
-			snapshot.published = &cacheSnapshotPayload{body: body, completed: time.Now()}
-		}
-		snapshot.refreshDone = nil
-		close(done)
-		snapshots.mu.Unlock()
+		payload = &cacheSnapshotPayload{body: body, completed: time.Now(), generation: generation}
 	}) {
 		snapshot.refreshDone = nil
 		close(done)
 	}
 }
 
-// Build and encode off the request path. Reads here can contend with cache
-// writers, verify retained preload slots, or enumerate all cached releases.
-func (a *App) buildCacheSnapshot(ctx context.Context, includeFiles bool) ([]byte, error) {
-	used, budget := a.cache.Usage()
-	releases := a.cache.Releases()
-	preload := a.cachefill.Status()
+// Both samples are built off the request path. The known sample uses only
+// local accounting and playback state while the full sample reads the volume.
+func (a *App) buildCacheSnapshot(ctx context.Context, includeFiles, knownOnly bool) ([]byte, error) {
+	policy := a.runningCacheConfig()
+	used, budget := int64(0), policy.BudgetBytes
+	releases := []segcache.ReleaseUsage{}
+	readingDrive := knownOnly || a.cache.AccountingPending()
+	if !knownOnly || !a.cache.Shared() {
+		used, budget = a.cache.SegmentUsage()
+		if accounted := a.cache.Releases(); accounted != nil {
+			releases = accounted
+		}
+	}
+	preload := cachefill.Status{State: "waiting"}
+	sessions := a.playback.Sessions()
+	if !knownOnly {
+		preload = a.cachefill.Status()
+		sessions = append(sessions, a.playback.RemoteSessions(ctx)...)
+	}
 
 	preloadKeys := make(map[string]core.RatingKey, len(preload.Items))
 	for _, it := range preload.Items {
@@ -137,7 +158,7 @@ func (a *App) buildCacheSnapshot(ctx context.Context, includeFiles bool) ([]byte
 	}
 
 	live := map[string]*core.PlaySession{}
-	for _, session := range append(a.playback.Sessions(), a.playback.RemoteSessions(ctx)...) {
+	for _, session := range sessions {
 		if session.Resolution == nil || session.Resolution.Release.ID == "" {
 			continue
 		}
@@ -224,11 +245,19 @@ func (a *App) buildCacheSnapshot(ctx context.Context, includeFiles bool) ([]byte
 			pinnedBytes += item.Bytes
 		}
 	}
-	if a.mediaFiles != nil {
-		pinnedBytes += a.mediaFiles.ProtectedBytes()
-	}
+	var inventory blobcache.FileInventory
 	var files []map[string]any
-	if includeFiles && a.mediaFiles != nil {
+	if !knownOnly && a.mediaFiles != nil {
+		var err error
+		inventory, err = a.mediaFiles.Inventory(includeFiles)
+		readingDrive = readingDrive || err != nil
+		used += inventory.Retained
+		pinnedBytes += inventory.Protected
+		if includeFiles && err == nil {
+			files = make([]map[string]any, 0, len(inventory.Files))
+		}
+	}
+	if len(inventory.Files) > 0 {
 		names := map[string]string{}
 		if a.libraries != nil {
 			libs, _ := a.libraries.List(ctx)
@@ -236,7 +265,7 @@ func (a *App) buildCacheSnapshot(ctx context.Context, includeFiles bool) ([]byte
 				names[lib.Key] = lib.Name
 			}
 		}
-		for _, f := range a.mediaFiles.Files() {
+		for _, f := range inventory.Files {
 			library := names[f.LibraryKey]
 			if library == "" {
 				library = f.LibraryKey
@@ -255,5 +284,10 @@ func (a *App) buildCacheSnapshot(ctx context.Context, includeFiles bool) ([]byte
 	if a.overlays != nil {
 		posterBytes, posterCount = a.overlays.DiskUsage()
 	}
-	return json.Marshal(map[string]any{"files": files, "policy": admin.RedactCache(a.runningCacheConfig()), "shared": a.cache.Shared(), "clustered": a.clustered(), "storageError": a.cache.StorageError(), "restartRequired": a.cacheRestartRequired(), "used": used, "budget": budget, "memory": a.memoryCache.Stats(), "posters": map[string]any{"bytes": posterBytes, "count": posterCount}, "directory": a.cache.Directory(), "protectedBytes": pinnedBytes, "releases": releases, "metrics": a.cache.Metrics(), "prefetch": a.prefetch.Stats(), "preload": preload})
+	var storageError string
+	if !knownOnly {
+		storageError = a.cache.StorageError()
+		readingDrive = readingDrive || storageError != ""
+	}
+	return json.Marshal(map[string]any{"files": files, "policy": admin.RedactCache(policy), "shared": a.cache.Shared(), "clustered": a.clustered(), "storageError": storageError, "restartRequired": a.cacheRestartRequired(), "used": used, "budget": budget, "memory": a.memoryCache.Stats(), "posters": map[string]any{"bytes": posterBytes, "count": posterCount}, "directory": a.cache.Directory(), "protectedBytes": pinnedBytes, "releases": releases, "metrics": a.cache.Metrics(), "prefetch": a.prefetch.Stats(), "preload": preload, "readingDrive": readingDrive})
 }

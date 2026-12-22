@@ -977,6 +977,13 @@ func (s *Service) mountStream(ss *session, h http.Handler) (string, error) {
 	return fmt.Sprintf("/sessions/media/%s/%s/disc/", ss.id, s.signature(ss.id, "stream")), nil
 }
 
+// HasSession identifies the route owner before Stream checks the grant and access.
+func (s *Service) HasSession(id string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.sessions[id] != nil
+}
+
 func (s *Service) Stream(ctx context.Context, id, sig string) (http.Handler, string, error) {
 	if !hmac.Equal([]byte(sig), []byte(s.signature(id, "stream"))) {
 		return nil, "", ErrNotFound

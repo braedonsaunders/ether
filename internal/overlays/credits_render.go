@@ -33,7 +33,7 @@ func loadCreditsGlyph(ctx context.Context, icon string, height int) image.Image 
 	switch icon {
 	case "":
 		icon = "film"
-	case "film", "star":
+	case "film", "star", "clapper", "popcorn", "sparkles", "ticket":
 	default:
 		return nil
 	}

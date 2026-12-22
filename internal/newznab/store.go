@@ -556,7 +556,7 @@ func reserveBudget(c *Client, ctx context.Context, kind string, timeout time.Dur
 		if c.db == nil {
 			finish, err = c.reserveMemoryBudget(ep, day, kind, feed, timeout > 0, keepFlight(ctx) && kind == "hit", check)
 		} else {
-			sqlitePlayback := playbackAccounting(ctx) && store.DialectOf(c.db) == store.SQLite
+			sqlitePlayback := c.playbackAccounting(ctx) && store.DialectOf(c.db) == store.SQLite
 			dbCtx, cancel := claimCtx, func() {}
 			if sqlitePlayback {
 				dbCtx, cancel = context.WithTimeout(store.WithoutSQLiteWriterWait(claimCtx), 250*time.Millisecond)
@@ -620,7 +620,7 @@ func reserveBudget(c *Client, ctx context.Context, kind string, timeout time.Dur
 				}
 				return nil
 			}
-			if playbackAccounting(ctx) {
+			if c.playbackAccounting(ctx) {
 				c.queueUsageJob(warn)
 			} else {
 				_ = warn(context.Background())

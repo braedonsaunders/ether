@@ -305,11 +305,18 @@ func (p *pendingWrites) close(ctx context.Context) error {
 		close(p.stop)
 	}
 	p.mu.Unlock()
+	// App shutdown can seal and drain before State.Close runs. If the
+	// worker already stopped, an expired deadline still permits an empty
+	// queue to close successfully.
 	select {
 	case <-p.done:
-	case <-ctx.Done():
-		p.s.log.Warn("state: pending watch writes could not be flushed", "err", ctx.Err())
-		return ctx.Err()
+	default:
+		select {
+		case <-p.done:
+		case <-ctx.Done():
+			p.s.log.Warn("state: pending watch writes could not be flushed", "err", ctx.Err())
+			return ctx.Err()
+		}
 	}
 	for {
 		k, w, ok := p.next()

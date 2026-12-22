@@ -16,8 +16,9 @@ import (
 // preset-driven poster studios. When left empty on Settings, Ether preserves its
 // classic pill badge compositor so existing configurations remain unchanged.
 const (
-	ArtworkModeOriginal = "original"
-	ArtworkModeTextless = "textless"
+	ArtworkModeOriginal     = "original"
+	ArtworkModeTextless     = "textless"
+	ArtworkModeTextlessOnly = "textless_only"
 
 	VignetteNone   = "none"
 	VignetteDark   = "dark"
@@ -27,6 +28,7 @@ const (
 	RatingSourceText = "text"
 
 	RatingLayoutPills      = "pills"
+	RatingLayoutOutlined   = "outlined_pills"
 	RatingLayoutFrostedBar = "frosted_bar"
 	RatingLayoutScoreBar   = "score_bar"
 	RatingLayoutMinimalist = "minimalist"
@@ -62,13 +64,16 @@ const (
 	RibbonFinishFrosted = "frosted"
 	RibbonFinishFilled  = "filled"
 
-	QualityStylePills      = "pills"
-	QualityStyleBookmark   = "bookmark"
-	QualityStyleEdgePill   = "edge_pill"
-	QualityStyleQualityAge = "quality_age"
-	QualityStyleIconRow    = "icon_row"
-	QualityStyleAgeOnly    = "age_only"
-	QualityStyleOff        = "off"
+	QualityStylePills        = "pills"
+	QualityStyleBookmark     = "bookmark"
+	QualityStyleEdgePill     = "edge_pill"
+	QualityStyleQualityAge   = "quality_age"
+	QualityStyleIconRow      = "icon_row"
+	QualityStyleMediaBadges  = "media_badges"
+	QualityStyleGlassStack   = "glass_stack"
+	QualityStyleMinimalIcons = "minimal_icons"
+	QualityStyleAgeOnly      = "age_only"
+	QualityStyleOff          = "off"
 
 	AgeRatingBadge  = "badge"
 	AgeRatingText   = "text"
@@ -146,6 +151,7 @@ type StyleOverride struct {
 	AgeRatingFormat string        `json:"ageRatingFormat,omitempty"`
 	AgeStyle        string        `json:"ageStyle,omitempty"`
 	Canvas          *CanvasDesign `json:"canvas,omitempty"`
+	Layers          *DesignLayers `json:"layers,omitempty"`
 	HideDenominator *bool         `json:"hideDenominator,omitempty"`
 	HideDot         *bool         `json:"hideDot,omitempty"`
 
@@ -177,6 +183,80 @@ func boolPtr(v bool) *bool { return &v }
 // Presets returns the built-in curated Poster Studio presets.
 func Presets() []Preset {
 	presets := []Preset{
+		{
+			ID:          "dark_matte",
+			Name:        "Dark Matte",
+			Description: "Dark bottom matte and white clearlogo",
+			Override: StyleOverride{
+				Enabled:            boolPtr(true),
+				Status:             boolPtr(false),
+				Quality:            boolPtr(true),
+				Ratings:            boolPtr(true),
+				Details:            boolPtr(false),
+				AgeRating:          boolPtr(false),
+				HideDenominator:    boolPtr(true),
+				ArtworkMode:        ArtworkModeTextless,
+				Vignette:           VignetteDark,
+				RibbonShape:        RibbonShapeOff,
+				QualityStyle:       QualityStyleEdgePill,
+				RatingStyle:        "combined",
+				RatingSourceFormat: RatingSourceIcon,
+				RatingLayout:       RatingLayoutOutlined,
+				RatingPalette:      RatingPaletteTiered,
+				Position:           "top",
+				Style:              "solid",
+				Size:               "small",
+				Layers: &DesignLayers{
+					Frame:       &ArtFrame{ShiftY: -0.04},
+					TopShade:    &ShadeBand{Height: 0.16, Opacity: 0.55, Fade: "smooth"},
+					BottomShade: &ShadeBand{Matte: 0.12, Height: 0.30, Opacity: 0.96, Fade: "smooth"},
+					Logo:        &LogoBox{MaxWidth: 0.72, MaxHeight: 0.16, Bottom: 0.08, Anchor: "center", CapHeight: 0.18, ColorMode: "white", Shadow: "soft"},
+					TitleText:   &TitleTextStyle{Font: "bebasneue", Uppercase: true, MaxLines: 2, Size: 0.095, LineHeight: 0.92, Bottom: 0.11, Shadow: 0.004},
+				},
+			},
+		},
+		{
+			ID:          "logoless_clean",
+			Name:        "Logoless",
+			Description: "Textless artwork",
+			Override: StyleOverride{
+				Enabled:      boolPtr(true),
+				Status:       boolPtr(false),
+				Quality:      boolPtr(false),
+				Ratings:      boolPtr(false),
+				Details:      boolPtr(false),
+				AgeRating:    boolPtr(false),
+				ArtworkMode:  ArtworkModeTextlessOnly,
+				Vignette:     VignetteNone,
+				RibbonShape:  RibbonShapeOff,
+				QualityStyle: QualityStyleOff,
+				RatingLayout: RatingLayoutOff,
+				Canvas:       &CanvasDesign{},
+				Layers:       &DesignLayers{},
+			},
+		},
+		{
+			ID:          "logoless_border",
+			Name:        "Logoless Border",
+			Description: "Textless artwork with a white border",
+			Override: StyleOverride{
+				Enabled:      boolPtr(true),
+				Status:       boolPtr(false),
+				Quality:      boolPtr(false),
+				Ratings:      boolPtr(false),
+				Details:      boolPtr(false),
+				AgeRating:    boolPtr(false),
+				ArtworkMode:  ArtworkModeTextlessOnly,
+				Vignette:     VignetteNone,
+				RibbonShape:  RibbonShapeOff,
+				QualityStyle: QualityStyleOff,
+				RatingLayout: RatingLayoutOff,
+				Canvas:       &CanvasDesign{},
+				Layers: &DesignLayers{
+					Border: &BorderLayer{Width: 8, Color: "#ffffff"},
+				},
+			},
+		},
 		{
 			ID: "release_frame", Name: "Release frame",
 			Description: "A frame for release updates and a soft strip for scores and age",
@@ -370,6 +450,9 @@ func Presets() []Preset {
 				Quality:      boolPtr(false),
 				Ratings:      boolPtr(false),
 				Details:      boolPtr(false),
+				AgeRating:    boolPtr(false),
+				Canvas:       &CanvasDesign{},
+				Layers:       &DesignLayers{},
 				ArtworkMode:  ArtworkModeOriginal,
 				Vignette:     VignetteNone,
 				RatingLayout: RatingLayoutOff,
@@ -500,6 +583,9 @@ func ApplyOverride(base Settings, ov StyleOverride) Settings {
 	if ov.Canvas != nil {
 		out.Canvas = cloneCanvas(ov.Canvas)
 	}
+	if ov.Layers != nil {
+		out.Layers = cloneDesignLayers(ov.Layers)
+	}
 	if ov.HideDenominator != nil {
 		out.HideDenominator = *ov.HideDenominator
 	}
@@ -509,9 +595,21 @@ func ApplyOverride(base Settings, ov StyleOverride) Settings {
 	return normalizeSettings(out)
 }
 
+func customPresetByID(presets []Preset, presetID string) (Preset, bool) {
+	for _, custom := range presets {
+		if strings.EqualFold(custom.ID, presetID) {
+			return custom, true
+		}
+	}
+	return Preset{}, false
+}
+
 // ApplyPreset merges a named preset onto base settings. Unknown preset IDs
 // return base unchanged and false.
 func ApplyPreset(base Settings, presetID string) (Settings, bool) {
+	if custom, ok := customPresetByID(base.CustomPresets, presetID); ok {
+		return ApplyOverride(base, custom.Override), true
+	}
 	p, ok := presetByID(presetID)
 	if !ok {
 		return base, false
@@ -564,7 +662,9 @@ func ResolveSettings(base Settings, library, client string) Settings {
 	resolved.Rules = nil // avoid recursive resolution on the resolved copy
 	resolved.CustomPresets = nil
 	if best.Preset != "" {
-		if applied, ok := ApplyPreset(resolved, best.Preset); ok {
+		if custom, ok := customPresetByID(base.CustomPresets, best.Preset); ok {
+			resolved = ApplyOverride(resolved, custom.Override)
+		} else if applied, ok := ApplyPreset(resolved, best.Preset); ok {
 			// Rules inherit the saved design style unless they explicitly override it.
 			if best.Preset != "release_frame" {
 				applied.RatingSourceFormat = resolved.RatingSourceFormat
@@ -572,13 +672,6 @@ func ResolveSettings(base Settings, library, client string) Settings {
 				applied.AgeStyle = resolved.AgeStyle
 			}
 			resolved = applied
-		} else {
-			for _, cp := range base.CustomPresets {
-				if strings.EqualFold(cp.ID, best.Preset) {
-					resolved = ApplyOverride(resolved, cp.Override)
-					break
-				}
-			}
 		}
 	}
 	resolved = ApplyOverride(resolved, best.Override)
@@ -590,7 +683,7 @@ func ResolveSettings(base Settings, library, client string) Settings {
 func (v Settings) UsesStudioCompositor() bool {
 	if v.StatusFrame.active() || v.ArtworkMode != "" || v.Vignette != "" || v.RatingLayout != "" || v.RibbonShape != "" ||
 		v.networkRibbon() || v.RibbonTrigger != "" || v.RibbonText != "" || v.RibbonColor != "" ||
-		v.QualityStyle != "" || v.AgeStyle != "" || v.isNumericAgeRating() || v.Canvas != nil {
+		v.QualityStyle != "" || v.AgeStyle != "" || v.isNumericAgeRating() || v.Canvas != nil || v.Layers != nil {
 		return true
 	}
 	return false
@@ -717,6 +810,7 @@ func normalizeStudioSettings(v Settings) Settings {
 	v.QualityStyle = strings.ToLower(strings.TrimSpace(v.QualityStyle))
 	v.AgeRatingFormat, v.AgeStyle = normalizeAgeAppearance(v.AgeRatingFormat, v.AgeStyle)
 	v.Canvas = normalizeCanvas(v.Canvas)
+	v.Layers = normalizeDesignLayers(v.Layers)
 	if len(v.Rules) > 0 {
 		clean := make([]StyleRule, len(v.Rules))
 		for i, r := range v.Rules {
@@ -772,6 +866,7 @@ func normalizeStyleOverride(ov StyleOverride) StyleOverride {
 	ov.QualityStyle = strings.ToLower(strings.TrimSpace(ov.QualityStyle))
 	ov.AgeRatingFormat, ov.AgeStyle = normalizeAgeAppearance(ov.AgeRatingFormat, ov.AgeStyle)
 	ov.Canvas = normalizeCanvas(ov.Canvas)
+	ov.Layers = normalizeDesignLayers(ov.Layers)
 	return ov
 }
 
@@ -779,10 +874,13 @@ func validateStudioSettings(v Settings) error {
 	if err := validateCanvas(v.Canvas); err != nil {
 		return err
 	}
+	if err := validateDesignLayers(v.Layers); err != nil {
+		return err
+	}
 	switch v.ArtworkMode {
-	case "", ArtworkModeOriginal, ArtworkModeTextless:
+	case "", ArtworkModeOriginal, ArtworkModeTextless, ArtworkModeTextlessOnly:
 	default:
-		return errors.New("artworkMode must be original or textless")
+		return errors.New("artworkMode must be original, textless, or textless_only")
 	}
 	switch v.LogoSize {
 	case "", "small", "medium", "large":
@@ -800,9 +898,9 @@ func validateStudioSettings(v Settings) error {
 		return errors.New("Show the rating source as an icon or text")
 	}
 	switch v.RatingLayout {
-	case "", RatingLayoutInfoStrip, RatingLayoutPills, RatingLayoutFrostedBar, RatingLayoutScoreBar, RatingLayoutMinimalist, RatingLayoutClean, RatingLayoutOff:
+	case "", RatingLayoutInfoStrip, RatingLayoutPills, RatingLayoutOutlined, RatingLayoutFrostedBar, RatingLayoutScoreBar, RatingLayoutMinimalist, RatingLayoutClean, RatingLayoutOff:
 	default:
-		return errors.New("ratingLayout must be pills, frosted_bar, score_bar, minimalist, clean, or off")
+		return errors.New("ratingLayout must be pills, outlined_pills, frosted_bar, score_bar, minimalist, clean, or off")
 	}
 	switch v.RatingPalette {
 	case "", RatingPaletteTiered, RatingPalettePoster, RatingPaletteAccent:
@@ -836,9 +934,9 @@ func validateStudioSettings(v Settings) error {
 		return errors.New("ribbonColor must be artwork or a six-digit hex color")
 	}
 	switch v.QualityStyle {
-	case "", QualityStylePills, QualityStyleBookmark, QualityStyleEdgePill, QualityStyleQualityAge, QualityStyleIconRow, QualityStyleAgeOnly, QualityStyleOff:
+	case "", QualityStylePills, QualityStyleBookmark, QualityStyleEdgePill, QualityStyleQualityAge, QualityStyleIconRow, QualityStyleMediaBadges, QualityStyleGlassStack, QualityStyleMinimalIcons, QualityStyleAgeOnly, QualityStyleOff:
 	default:
-		return errors.New("qualityStyle must be pills, bookmark, edge_pill, quality_age, icon_row, age_only, or off")
+		return errors.New("qualityStyle must be pills, bookmark, edge_pill, quality_age, icon_row, media_badges, glass_stack, minimal_icons, age_only, or off")
 	}
 	switch v.AgeRatingFormat {
 	case "", AgeRatingBadge, AgeRatingText, AgeRatingNumber, AgeRatingCheck:
@@ -867,7 +965,9 @@ func validateStudioSettings(v Settings) error {
 		if len(p.ID) > 64 || utf8.RuneCountInString(p.Name) > 80 || utf8.RuneCountInString(p.Description) > 200 {
 			return fmt.Errorf("custom preset %d exceeds maximum length", i)
 		}
-		if _, builtin := presetByID(p.ID); builtin {
+		// These three names were available to custom designs before their
+		// built-in counterparts shipped. Keep existing rules bound to them.
+		if _, builtin := presetByID(p.ID); builtin && p.ID != "dark_matte" && p.ID != "logoless_clean" && p.ID != "logoless_border" {
 			return fmt.Errorf("custom preset %q conflicts with a built-in preset", p.ID)
 		}
 		if customPresetIDs[p.ID] {

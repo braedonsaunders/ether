@@ -24,6 +24,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/archive"
 	"github.com/braedonsaunders/ether/internal/artwork"
 	"github.com/braedonsaunders/ether/internal/blobcache"
 	"github.com/braedonsaunders/ether/internal/plugins/wasm"
@@ -1140,7 +1141,7 @@ func validateDataZIPMembers(z *zip.Reader, size int64, limits RuntimeLimits) err
 		if !f.FileInfo().IsDir() && !f.Mode().IsRegular() {
 			return fmt.Errorf("plugins: unsupported ZIP member type")
 		}
-		if f.Flags&1 != 0 || (f.Method != zip.Store && f.Method != zip.Deflate) {
+		if f.Flags&1 != 0 || !archive.ZIPMethodSupported(f.Method) {
 			return fmt.Errorf("plugins: encrypted or unsupported ZIP member")
 		}
 		if f.CompressedSize64 > uint64(size) || f.UncompressedSize64 > uint64(limits.ArchiveMemberBytes) || (f.UncompressedSize64 > 0 && (f.CompressedSize64 == 0 || (f.CompressedSize64 <= ^uint64(0)/maxArchiveRatio && f.UncompressedSize64 > f.CompressedSize64*maxArchiveRatio))) {

@@ -87,6 +87,7 @@ func (c *Cache) SetPolicy(p Policy) {
 	}
 	c.mu.Lock()
 	c.policy = p
+	c.publishRoomLocked()
 	c.mu.Unlock()
 	c.Sweep()
 }
@@ -182,6 +183,10 @@ func (c *Cache) queueExperience(dir string, body []byte) {
 		return
 	}
 	c.expMu.Lock()
+	if c.expClosed {
+		c.expMu.Unlock()
+		return
+	}
 	if c.expPending == nil {
 		c.expPending = map[string][]byte{}
 	}
@@ -215,6 +220,20 @@ func (c *Cache) drainExperience() {
 			}
 		}
 	}
+}
+
+// closeExperience waits for queued metadata writes and drops any queued
+// later, so none reaches the disk after Close returns.
+func (c *Cache) closeExperience() {
+	if c.expCond == nil {
+		return
+	}
+	c.expMu.Lock()
+	c.expClosed = true
+	for c.expWriting {
+		c.expCond.Wait()
+	}
+	c.expMu.Unlock()
 }
 
 func (c *Cache) flushExperience() {

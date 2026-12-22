@@ -215,6 +215,18 @@ func writeFacets(ctx context.Context, tx *sql.Tx, titles []core.Title, changed m
 				changed[k] = true
 			}
 		}
+		if postgres && f.table == "catalog_studios" && len(stale)+len(added) > 0 {
+			var studios []string
+			for _, rows := range [][]any{stale, added} {
+				for j := 1; j < len(rows); j += 2 {
+					studios = append(studios, rows[j].(string))
+				}
+			}
+			slices.Sort(studios)
+			if err := holdCounterRows(ctx, tx, "catalog_studio_names", "studio", "titles", "text", slices.Compact(studios)); err != nil {
+				return err
+			}
+		}
 		for start := 0; start < len(stale); start += joinChunk * 2 {
 			part := stale[start:min(start+joinChunk*2, len(stale))]
 			if _, err := tx.ExecContext(ctx, `DELETE FROM `+f.table+` WHERE `+orRows(len(part)/2, "key", f.col), part...); err != nil {
@@ -341,6 +353,26 @@ func writeCredits(ctx context.Context, tx *sql.Tx, titles []core.Title, changed 
 		rows.Close()
 		if err != nil {
 			return err
+		}
+	}
+	if postgres {
+		var people []int64
+		for i := 1; i < len(stale); i += 4 {
+			people = append(people, stale[i].(int64))
+		}
+		for _, tc := range batch {
+			for _, k := range tc.order {
+				if w := tc.want[k]; w.inserted || w.update {
+					people = append(people, k.person)
+				}
+			}
+		}
+		people = slices.DeleteFunc(people, func(p int64) bool { return p <= 0 })
+		if len(people) > 0 {
+			slices.Sort(people)
+			if err := holdCounterRows(ctx, tx, "catalog_person_names", "person_tmdb", "credits", "bigint", slices.Compact(people)); err != nil {
+				return err
+			}
 		}
 	}
 	for start := 0; start < len(stale); start += joinChunk * 4 {

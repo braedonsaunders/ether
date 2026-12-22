@@ -184,22 +184,22 @@ func (m *Manager) finishStartupAttempt(attempt context.Context, progress *startu
 	if g != nil {
 		m.dropGeneration(g)
 	}
-	m.noteSlowStartupSource(s, res, timedOut)
+	m.noteSlowStartupSource(attempt, s, res, timedOut)
 	return nil, core.ErrPlaybackSourceTimeout
 }
 
-func (m *Manager) noteSlowStartupSource(s *session, res *core.Resolution, timeout startupTimeout) {
+func (m *Manager) noteSlowStartupSource(ctx context.Context, s *session, res *core.Resolution, timeout startupTimeout) {
 	var releaseID, label string
 	if res != nil {
 		releaseID, label = res.Release.ID, timelineReleaseName(res.Release)
 	}
-	m.log.Info("playback candidate deadline expired", "session", s.id, "release", releaseID,
+	m.log.InfoContext(ctx, "playback candidate deadline expired", "session", s.id, "release", releaseID,
 		"phase", timeout.phase, "rule", timeout.rule, "bytes_received", timeout.received, "bytes_read", timeout.read)
 	message := core.CopyCheckTimeoutMessage
 	if releaseID != "" {
 		message = "Candidate failed: " + label
 	}
-	m.recordTimeline(s, TimelineEvent{
+	m.recordTimelineContext(ctx, s, TimelineEvent{
 		Kind:    "source_startup_timeout",
 		Level:   "warn",
 		Failing: true,

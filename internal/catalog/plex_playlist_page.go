@@ -13,7 +13,7 @@ import (
 func (c *Catalog) StaticMoviePlaylistPage(ctx context.Context, userID int64, key core.RatingKey, filter core.Filter, offset, limit int) (core.Page, bool, error) {
 	filter.Type = core.TypeMovie
 	filter = c.viewerPaging(ctx, filter)
-	where, args, err := c.browseWhere(filter)
+	where, args, err := c.browseWhere(ctx, filter)
 	if err != nil {
 		return core.Page{}, true, err
 	}

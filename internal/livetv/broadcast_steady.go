@@ -70,6 +70,11 @@ func steadyRate(v *core.StreamInfo) (int, int) {
 	return best[0], best[1]
 }
 
+// steadyBitrateFloor is the full-quality bitrate ceiling at up to 30 fps.
+func steadyBitrateFloor(height int) int {
+	return map[int]int{1080: 8000, 720: 5000, 576: 3000}[height]
+}
+
 // steadyShapeFor follows the source: its frame rate, its resolution up to
 // 1080p, and a bitrate ceiling at or above its own. Rate control stays
 // quality-targeted under that ceiling; there is no server-side cap.
@@ -93,10 +98,9 @@ func steadyShapeFor(info *core.MediaInfo) steadyShape {
 	width := height * 16 / 9
 	width -= width % 2
 	fast := float64(num)/float64(den) > 31
-	floor := map[int][2]int{1080: {8000, 12000}, 720: {5000, 7500}, 576: {3000, 4500}}[height]
-	bitrate := floor[0]
+	bitrate := steadyBitrateFloor(height)
 	if fast {
-		bitrate = floor[1]
+		bitrate = bitrate * 3 / 2
 	}
 	source := 0
 	if v != nil && v.BitrateKbps > 0 {

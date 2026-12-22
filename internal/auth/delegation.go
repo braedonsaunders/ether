@@ -158,7 +158,7 @@ func (s *Service) authenticateDelegation(ctx context.Context, token string) (*co
 		}
 		expires = time.Unix(expiresAt, 0).UTC()
 	}
-	r, err := scanRow(s.db.QueryRowContext(ctx, `SELECT `+userCols+` FROM auth_users WHERE id=? AND active=1 AND origin<>'dlna_guest'`, id))
+	r, err := scanRow(s.db.QueryRowContext(ctx, `SELECT `+userColumns(ctx, s.db)+` FROM auth_users WHERE id=? AND active=1 AND origin<>'dlna_guest'`, id))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, time.Time{}, 0, core.ErrUnauthorized
 	}

@@ -185,7 +185,7 @@ func TestAuthCacheRejectsStaleConcurrentFill(t *testing.T) {
 	}
 	s.authCache.mu.Unlock()
 
-	if got := s.sourceConnectionLimit("provider"); got != 1 {
+	if got := s.sourceConnectionLimit(t.Context(), "provider"); got != 1 {
 		t.Fatalf("stale background fill overwrote connection limit: got %d, want 1", got)
 	}
 }

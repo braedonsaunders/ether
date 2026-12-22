@@ -13,9 +13,19 @@ import (
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
+// playlistReverseIndex is the reverse lookup of playlist members, and
+// playlistReverseIndexDef its definition after ON.
+const (
+	playlistReverseIndex    = "plugin_item_members_by_member"
+	playlistReverseIndexDef = "plugin_item_members(item_ref,member_ref,position)"
+)
+
 func init() {
-	store.Register("pluginitems", 34, `CREATE INDEX IF NOT EXISTS plugin_item_members_by_member ON plugin_item_members(item_ref,member_ref,position);`)
+	store.Register("pluginitems", 34, `CREATE INDEX IF NOT EXISTS `+playlistReverseIndex+` ON `+playlistReverseIndexDef+`;`)
 	store.RegisterDialect("pluginitems", 34, store.Postgres, `SELECT 1;`)
+	// Built by the leader after start (ensurePlaylistIndex), not by the
+	// migration. store.RepairMissingIndexes rebuilds it if it goes missing.
+	store.RegisterRuntimeIndex(store.Postgres, store.ExpectedIndex{Name: playlistReverseIndex, Table: "plugin_item_members", Def: "ON " + playlistReverseIndexDef}, nil)
 }
 
 // PostgreSQL builds the optional reverse lookup outside migrations and
@@ -43,13 +53,12 @@ func (s *Service) runPlaylistIndexWorker() {
 }
 
 func (s *Service) ensurePlaylistIndex(ctx context.Context) (bool, error) {
-	const name = "plugin_item_members_by_member"
-	valid, err := store.PostgresIndexValid(ctx, s.db, name)
+	valid, err := store.PostgresIndexValid(ctx, s.db, playlistReverseIndex)
 	if err != nil || valid || !s.leader() {
 		return valid, err
 	}
 	return store.TryPostgresIndexBuild(ctx, s.db, func(conn *sql.Conn) error {
-		return store.BuildPostgresIndex(ctx, conn, name, `plugin_item_members(item_ref,member_ref,position)`)
+		return store.BuildPostgresIndex(ctx, conn, playlistReverseIndex, playlistReverseIndexDef)
 	})
 }
 

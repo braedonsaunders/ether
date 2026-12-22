@@ -60,15 +60,19 @@ func (i *instance) resolveDevice(ctx context.Context, token string, d frontend.D
 		return nil, 0, errors.New("device authentication unavailable")
 	}
 	v, expiry, err := identity.ResolveDevice(ctx, token, d)
-	now := time.Now
-	if i.authNow != nil {
-		now = i.authNow
-	}
-	seconds := int64(expiry.Sub(now()) / time.Second)
+	seconds := i.grantSeconds(expiry)
 	if err != nil || v == nil || seconds <= 0 || i.viewerWireID(ctx, v.ID) == "" {
 		return nil, 0, errors.New("invalid device grant")
 	}
 	return v, seconds, nil
+}
+
+func (i *instance) grantSeconds(expiry time.Time) int64 {
+	now := time.Now
+	if i.authNow != nil {
+		now = i.authNow
+	}
+	return max(0, int64(expiry.Sub(now())/time.Second))
 }
 
 func (i *instance) deviceViewer(r *http.Request) (*frontend.Viewer, string, error) {
@@ -198,7 +202,12 @@ func (i *instance) refresh(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Bad Request", 400)
 		return
 	}
-	access, refresh, err := i.host.Identity.Refresh(i.identityContext(r), b.Token, device(r))
+	identity, ok := i.host.Identity.(frontend.DeviceRefreshIdentity)
+	if !ok {
+		http.Error(w, "Unavailable", 503)
+		return
+	}
+	access, refresh, expiry, err := identity.RefreshDevice(i.identityContext(r), b.Token, device(r))
 	if err != nil {
 		switch {
 		case errors.Is(err, frontend.ErrRateLimited):
@@ -213,14 +222,8 @@ func (i *instance) refresh(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	_, ttl, err := i.resolveDevice(r.Context(), access, device(r))
-	if err != nil {
-		_ = i.host.Identity.Revoke(r.Context(), access)
-		http.Error(w, "Unavailable", 503)
-		return
-	}
 	i.observeAuthenticatedDevice(r)
-	reply(w, 200, map[string]any{"access_token": access, "refresh_token": refresh, "expires_in": ttl})
+	reply(w, 200, map[string]any{"access_token": access, "refresh_token": refresh, "expires_in": i.grantSeconds(expiry)})
 }
 func (i *instance) logout(w http.ResponseWriter, r *http.Request) {
 	v, token, err := i.viewer(r)

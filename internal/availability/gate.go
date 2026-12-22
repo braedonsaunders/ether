@@ -233,9 +233,6 @@ func (s *Service) openGate(ctx context.Context, policy string, key core.RatingKe
 			return err
 		}
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE availability_title_checks SET next_check=0,state='found',reason='' WHERE gate_policy=? AND rating_key=? AND (next_check<>0 OR state<>'found')`, policy, int64(key)); err != nil {
-		return err
-	}
 	if err := tx.Commit(); err != nil {
 		return err
 	}
@@ -834,17 +831,6 @@ func (s *Service) matchRetainedAndOpenGate(ctx context.Context, titles map[core.
 	gateAdded, err := insertGateBatch(ctx, tx, input.gatePolicy, toOpen, nowTS)
 	if err != nil {
 		return
-	}
-	if gateAdded > 0 {
-		const checkBatch = 500
-		for chunk := range store.Chunks(toOpen, checkBatch) {
-			args := make([]any, len(chunk)+1)
-			args[0] = input.gatePolicy
-			for i, op := range chunk {
-				args[i+1] = int64(op.key)
-			}
-			_, _ = tx.ExecContext(ctx, `UPDATE availability_title_checks SET next_check=0,state='found',reason='' WHERE gate_policy=? AND rating_key IN (`+store.Placeholders(len(chunk))+`) AND (next_check<>0 OR state<>'found')`, args...)
-		}
 	}
 	if err := tx.Commit(); err != nil {
 		return

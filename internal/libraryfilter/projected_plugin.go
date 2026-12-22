@@ -1,6 +1,7 @@
 package libraryfilter
 
 import (
+	"context"
 	"fmt"
 	"strings"
 
@@ -79,7 +80,7 @@ func projectedPluginCondition(c condition, genreKeys []string, d store.Dialect) 
 		return where, args, true
 	case "country", "keyword", "language", "votes":
 		// The flat title projector supplies none of these facts.
-		if c.matches(&core.Title{}) {
+		if c.matches(context.Background(), &core.Title{}) {
 			return "1=1", nil, true
 		}
 		return "0=1", nil, true

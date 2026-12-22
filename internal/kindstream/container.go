@@ -671,7 +671,7 @@ func (c *cachedMediaSource) Name() string      { return c.name }
 func (c *cachedMediaSource) ReleaseID() string { return c.releaseID }
 func (c *cachedMediaSource) Close() error      { return c.src.Close() }
 
-// extractCompressedZipMember decodes a single compressed (deflate) member
+// extractCompressedZipMember decodes a single compressed member
 // streamed from inside a provider's server-side ZIP archive into deps.Cache
 // using adaptive sequential read-ahead, verifying unpacked size and CRC-32.
 func extractCompressedZipMember(
@@ -683,7 +683,7 @@ func extractCompressedZipMember(
 	deps Deps,
 ) (core.MediaSource, error) {
 	memberName, method, uncompSize, wantCRC := czs.CompressedZipMember()
-	if method != archive.ZIPMethodStore && method != archive.ZIPMethodDeflate {
+	if !archive.ZIPMethodSupported(method) {
 		return nil, fmt.Errorf("%w: zip member %q uses unsupported method %d", ErrMemberUndecodable, memberName, method)
 	}
 	if deps.Cache == nil {

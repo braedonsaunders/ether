@@ -4,7 +4,6 @@ import (
 	"context"
 	"net/http"
 	"sync"
-	"time"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontends/plex/model"
@@ -32,10 +31,6 @@ func (s *Server) projectFileAvailability(r *http.Request, mc *model.MediaContain
 	if !metadataOptionOn(q.Get("checkFiles")) && !metadataOptionOn(q.Get("asyncCheckFiles")) && !metadataOptionOn(q.Get("checkFileAvailability")) {
 		return
 	}
-	checker, ok := s.playback().(fileAvailabilityChecker)
-	if !ok {
-		return
-	}
 	type target struct {
 		key     frontend.RatingKey
 		release string
@@ -47,6 +42,12 @@ func (s *Server) projectFileAvailability(r *http.Request, mc *model.MediaContain
 		for j := range md.Media {
 			for k := range md.Media[j].Part {
 				part := &md.Media[j].Part[k]
+				if frontend.RatingKey(part.ID).IsPreroll() {
+					// A pre-roll renders only while its converted file is
+					// on this node (#1691).
+					part.Exists, part.Accessible = model.Ptr(true), model.Ptr(true)
+					continue
+				}
 				key, release, found := s.partTitle(part.ID)
 				if !found || s.isExpKindKey(key) || release == frontend.MoreVersionsSelector {
 					continue
@@ -62,6 +63,10 @@ func (s *Server) projectFileAvailability(r *http.Request, mc *model.MediaContain
 	if len(order) == 0 {
 		return
 	}
+	checker, ok := s.playback().(fileAvailabilityChecker)
+	if !ok {
+		return
+	}
 	requestCtx := r.Context()
 	pr := FromContext(requestCtx)
 	checkCtx := requestCtx
@@ -72,14 +77,15 @@ func (s *Server) projectFileAvailability(r *http.Request, mc *model.MediaContain
 		// source. Keep the explicit single-Part check for other clients.
 		checkCtx = frontend.WithLocalResponse(checkCtx)
 	}
-	budget := s.cfg().Plex.FileCheckTimeoutOrDefault()
+	// Stored verdicts follow the request's cancellation. A live check
+	// reaches the source and keeps the configured timeout.
+	var ctx context.Context
+	var cancel context.CancelFunc
 	if frontend.LocalResponse(checkCtx) {
-		budget = min(budget, optionalPlexReadBudget)
-		if pr != nil && !pr.metadataRenderUntil.IsZero() {
-			budget = min(budget, time.Until(pr.metadataRenderUntil))
-		}
+		ctx, cancel = context.WithCancel(checkCtx)
+	} else {
+		ctx, cancel = context.WithTimeout(checkCtx, s.cfg().Plex.FileCheckTimeoutOrDefault())
 	}
-	ctx, cancel := context.WithTimeout(checkCtx, budget)
 	defer cancel()
 	caps := s.clientCaps(pr)
 	verdicts := make([]*bool, len(order)) // nil: no verdict

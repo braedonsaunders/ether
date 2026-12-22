@@ -19,7 +19,7 @@ export function bundleDescription(b: CollectionTemplateBundle): string {
  * Defaults, movie genres, TV networks, studios, …) with one click or inspect a
  * dry-run preview first.
  */
-export function StarterBundlesCard() {
+export function StarterBundlesCard({ initialHome = false }: { initialHome?: boolean }) {
   const [bundles, setBundles] = useState<CollectionTemplateBundle[]>([]);
   const [busy, setBusy] = useState<string | null>(null);
   const [applied, setApplied] = useState<Record<string, number>>({});
@@ -90,9 +90,11 @@ export function StarterBundlesCard() {
             {t("Starter collection bundles")}
           </h3>
           <p className="text-sm text-fg-muted">
-            {t(
-              "Optional one-click collection packs to populate your Home and library rows right away.",
-            )}
+            {initialHome
+              ? t("Setup adds Trending, Popular, and New rows for movies and shows to a new Home.")
+              : t(
+                  "Optional one-click collection packs to populate your Home and library rows right away.",
+                )}
           </p>
         </div>
         <LayoutTemplate size={18} className="shrink-0 text-primary" aria-hidden />

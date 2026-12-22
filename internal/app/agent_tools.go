@@ -366,7 +366,7 @@ func (s *appStatusService) ServerStatus(ctx context.Context) (builtin.ServerStat
 	}
 	active := 0
 	if s.a.playback != nil {
-		active = len((ownerPlayback{Playback: s.a.playback, app: s.a}).activeSessions())
+		active = len((ownerPlayback{Playback: s.a.playback, app: s.a}).activeSessions(ctx))
 	}
 	channels := 0
 	if s.a.livetv != nil {

@@ -199,7 +199,7 @@ func (s *Service) infrastructureSnapshot(ctx context.Context, kind string) (infr
 	if s.db.QueryRowContext(ctx, `SELECT payload,at FROM stats_snapshots WHERE kind=?`, kind).Scan(&raw, &at) != nil || !json.Valid([]byte(raw)) {
 		return infrastructureSnapshot{}, false
 	}
-	return infrastructureSnapshot{Data: json.RawMessage(raw), At: at}, true
+	return infrastructureSnapshot{Data: json.RawMessage(raw), At: s.sampledAt(kind, raw, at)}, true
 }
 
 // ProviderSnapshot returns the Usenet sample shown in Sources usage.
@@ -283,7 +283,11 @@ func (s *Service) infrastructure(w http.ResponseWriter, r *http.Request) {
 	}
 	var monthPlays, failovers, failedPlays int64
 	monthStart, _ := time.Parse("2006-01-02", month)
-	if err := s.db.QueryRowContext(r.Context(), `SELECT CAST(COALESCE(SUM(plays),0) AS BIGINT), CAST(COALESCE(SUM(failovers),0) AS BIGINT), CAST(COALESCE(SUM(failed),0) AS BIGINT) FROM stats_source_play_hours WHERE hour>=?`, monthStart.Unix()/3600).Scan(&monthPlays, &failovers, &failedPlays); err != nil {
+	hours, hoursArgs, err := s.sourcePlayHours(r.Context(), monthStart.Unix()/3600, 0)
+	if err == nil {
+		err = s.db.QueryRowContext(r.Context(), `SELECT CAST(COALESCE(SUM(plays),0) AS BIGINT), CAST(COALESCE(SUM(failovers),0) AS BIGINT), CAST(COALESCE(SUM(failed),0) AS BIGINT) FROM `+hours, hoursArgs...).Scan(&monthPlays, &failovers, &failedPlays)
+	}
+	if err != nil {
 		fail(w, 500, "Monthly play count unavailable")
 		return
 	}

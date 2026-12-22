@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/perftrace"
 	"github.com/braedonsaunders/ether/internal/schedule"
 )
 
@@ -285,6 +286,9 @@ func (e *Engine) startRanker() {
 // retrains on schedule.
 func (e *Engine) rankerLoop(ctx context.Context) {
 	defer e.wg.Done()
+	// The first assembly wakes this engine-owned loop. It does not wait
+	// for the refresh or run the periodic work on its request context.
+	ctx = perftrace.WithOrigin(ctx, "personalize ranker maintenance")
 	rs := e.rk
 	select {
 	case <-ctx.Done():

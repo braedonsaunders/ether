@@ -51,7 +51,7 @@ func (b *Broker) retireSessionBackends(ctx context.Context, s *brokerSession, st
 			outcome, ok := owned.SourceRetirement(s.playID)
 			if !ok {
 				b.deps.Playback.Stop(s.playID)
-			} else if err := owned.RetireSource(s.playID, outcome); err != nil {
+			} else if err := retirePlaybackSource(ctx, owned, s.playID, outcome); err != nil {
 				if enc != nil && errors.Is(err, core.ErrNotAvailable) {
 					// An encoder still shutting down (for example an in-flight or
 					// async local recovery session) can briefly hold an
@@ -111,7 +111,7 @@ func (b *Broker) awaitRetirement(ctx context.Context, s *brokerSession, src, pen
 	}
 	if pendingSource != nil {
 		if owned, isOwned := b.deps.Playback.(core.OwnedSourcePlayback); isOwned {
-			if err := owned.RetireSource(s.playID, pendingSource); err != nil {
+			if err := retirePlaybackSource(ctx, owned, s.playID, pendingSource); err != nil {
 				failed = true
 				if b.deps.OnEventError != nil {
 					b.deps.OnEventError(err)
@@ -136,4 +136,13 @@ func (b *Broker) awaitRetirement(ctx context.Context, s *brokerSession, src, pen
 	// Encoder input that is still unverified stays pending until EncoderDone.
 	// A closed Done with ErrEncoderInputUnverified is not a successful drain.
 	b.settleRetirement(ctx, s, !failed)
+}
+
+func retirePlaybackSource(ctx context.Context, owned core.OwnedSourcePlayback, id string, outcome core.SourceRetirement) error {
+	if source, ok := owned.(interface {
+		RetireSourceContext(context.Context, string, core.SourceRetirement) error
+	}); ok {
+		return source.RetireSourceContext(ctx, id, outcome)
+	}
+	return owned.RetireSource(id, outcome)
 }

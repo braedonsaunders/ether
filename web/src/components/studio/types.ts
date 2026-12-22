@@ -38,5 +38,7 @@ export type StudioLayerNode = {
   canDuplicate?: boolean;
   canRename?: boolean;
   subtitle?: string;
+  /** A state pill such as "Auto-skipped"; the layer stays editable. */
+  status?: { label: string; hint?: string };
   children?: StudioLayerNode[];
 };

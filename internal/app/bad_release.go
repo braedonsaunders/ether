@@ -106,7 +106,8 @@ func (a *App) blockBadRelease(ctx context.Context, req resolver.BlockRequest, re
 }
 
 // runBadReleaseCleanups reads only this node's due queue. Notifications wake
-// it immediately, and an indexed idle poll covers missed notifications.
+// it immediately; it sleeps until the next stored due time, and with nothing
+// queued it reads nothing until the next notification or bus resync.
 func (a *App) runBadReleaseCleanups(ctx context.Context) {
 	const parallel = 2
 	const idlePoll = time.Minute
@@ -135,12 +136,15 @@ func (a *App) runBadReleaseCleanups(ctx context.Context) {
 			batch.Go(func() { a.runBadReleaseCleanup(ctx, node, job) })
 		}
 		batch.Wait()
-		delay := idlePoll
 		next, err := a.resolver.NextBadReleaseCleanup(ctx, node)
-		if err == nil && !next.IsZero() {
-			delay = max(time.Second, min(idlePoll, time.Until(next)))
+		switch {
+		case err != nil:
+			timer.Reset(idlePoll)
+		case !next.IsZero():
+			timer.Reset(max(time.Second, time.Until(next)))
 		}
-		timer.Reset(delay)
+		// Otherwise nothing is queued: sleep until a block or a bus wake
+		// (a bus resync re-wakes after a missed one).
 	}
 }
 

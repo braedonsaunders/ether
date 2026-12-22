@@ -13,19 +13,45 @@ var mountPathUnescaper = strings.NewReplacer(
 	`\040`, " ", `\011`, "\t", `\012`, "\n", `\134`, `\`,
 )
 
-// memoryGroups walks the process's memory hierarchy up to each visible mount
-// root. The mount root can itself be a delegated cgroup under Docker or systemd.
+// memoryGroups walks the process's memory hierarchy up to each visible mount root.
 func memoryGroups(root string) []cacheMemoryGroup {
+	levels, _ := controllerLevels(root, "memory")
+	groups := make([]cacheMemoryGroup, 0, len(levels))
+	for _, level := range levels {
+		group := cacheMemoryGroup{dir: level.dir, limit: "memory.max", current: "memory.current"}
+		if level.v1 {
+			group.limit, group.current = "memory.limit_in_bytes", "memory.usage_in_bytes"
+		}
+		if _, err := os.Stat(filepath.Join(group.dir, group.limit)); err == nil {
+			groups = append(groups, group)
+		}
+	}
+	return groups
+}
+
+// cgroupLevel is one directory between the process's own cgroup and the
+// mount root of its hierarchy.
+type cgroupLevel struct {
+	dir string
+	v1  bool
+	top bool // the mount root
+}
+
+// controllerLevels lists the process's cgroups for one controller, from its
+// own group up to each visible mount root, on v2, v1 and hybrid hosts. The
+// mount root can itself be a delegated cgroup under Docker or systemd. A v1
+// controller may share its mount with others ("cpu,cpuacct"). resolved is
+// false when a hierarchy the process belongs to could not be located, so a
+// limit may exist that these levels do not show.
+func controllerLevels(root, controller string) (levels []cgroupLevel, resolved bool) {
 	if root == "" {
 		if runtime.GOOS != "linux" {
-			return nil
+			return nil, true
 		}
 		root = "/"
 	}
-	v2 := cacheMemoryGroup{limit: "memory.max", current: "memory.current"}
-	v1 := cacheMemoryGroup{limit: "memory.limit_in_bytes", current: "memory.usage_in_bytes"}
 	var v2Path, v1Path string
-	b, _ := os.ReadFile(filepath.Join(root, "proc/self/cgroup"))
+	b, memberErr := os.ReadFile(filepath.Join(root, "proc/self/cgroup"))
 	for line := range strings.SplitSeq(string(b), "\n") {
 		fields := strings.SplitN(line, ":", 3)
 		if len(fields) != 3 {
@@ -34,13 +60,15 @@ func memoryGroups(root string) []cacheMemoryGroup {
 		switch {
 		case fields[0] == "0" && fields[1] == "":
 			v2Path = fields[2]
-		case slices.Contains(strings.Split(fields[1], ","), "memory"):
+		case slices.Contains(strings.Split(fields[1], ","), controller):
 			v1Path = fields[2]
 		}
 	}
 
-	groups := make([]cacheMemoryGroup, 0, 4)
-	add := func(group cacheMemoryGroup, mount, mountRoot, member string) {
+	add := func(v1 bool, mount, mountRoot, member string) bool {
+		if strings.HasPrefix(member, "/..") {
+			return false // outside this cgroup namespace
+		}
 		// Paths reported by procfs follow Linux rules even when read from a
 		// fixture on another OS. Convert to native paths only for file access.
 		mount = path.Clean("/" + mount)
@@ -53,7 +81,7 @@ func memoryGroups(root string) []cacheMemoryGroup {
 			// whose root is shown with its host-side path.
 			relative = ""
 		} else if !underRoot {
-			return
+			return false
 		}
 		for dir := path.Join(mount, relative); ; dir = path.Dir(dir) {
 			nativeDir, err := filepath.Localize(strings.TrimPrefix(dir, "/"))
@@ -61,19 +89,18 @@ func memoryGroups(root string) []cacheMemoryGroup {
 				nativeDir, err = ".", nil
 			}
 			if err == nil {
-				entry := group
-				entry.dir = filepath.Join(root, nativeDir)
-				if _, err := os.Stat(filepath.Join(entry.dir, group.limit)); err == nil && !slices.Contains(groups, entry) {
-					groups = append(groups, entry)
+				level := cgroupLevel{dir: filepath.Join(root, nativeDir), v1: v1, top: dir == mount}
+				if !slices.Contains(levels, level) {
+					levels = append(levels, level)
 				}
 			}
 			if dir == mount {
-				break
+				return true
 			}
 		}
 	}
-	info, _ := os.ReadFile(filepath.Join(root, "proc/self/mountinfo"))
-	var v2Mounted, v1Mounted bool
+	info, mountErr := os.ReadFile(filepath.Join(root, "proc/self/mountinfo"))
+	var v2Mounted, v1Mounted, v2Found, v1Found bool
 	for line := range strings.SplitSeq(string(info), "\n") {
 		before, after, ok := strings.Cut(line, " - ")
 		fields, fs := strings.Fields(before), strings.Fields(after)
@@ -84,19 +111,20 @@ func memoryGroups(root string) []cacheMemoryGroup {
 		mount := mountPathUnescaper.Replace(fields[4])
 		switch {
 		case fs[0] == "cgroup2" && v2Path != "":
-			add(v2, mount, mountRoot, v2Path)
+			v2Found = add(false, mount, mountRoot, v2Path) || v2Found
 			v2Mounted = true
-		case fs[0] == "cgroup" && v1Path != "" && slices.Contains(strings.Split(fs[2], ","), "memory"):
-			add(v1, mount, mountRoot, v1Path)
+		case fs[0] == "cgroup" && v1Path != "" && slices.Contains(strings.Split(fs[2], ","), controller):
+			v1Found = add(true, mount, mountRoot, v1Path) || v1Found
 			v1Mounted = true
 		}
 	}
 	// Conventional mounts also work when procfs is unavailable.
 	if !v2Mounted && (len(b) == 0 || v2Path != "") {
-		add(v2, "/sys/fs/cgroup", "/", v2Path)
+		add(false, "/sys/fs/cgroup", "/", v2Path)
 	}
 	if !v1Mounted && (len(b) == 0 || v1Path != "") {
-		add(v1, "/sys/fs/cgroup/memory", "/", v1Path)
+		add(true, "/sys/fs/cgroup/"+controller, "/", v1Path)
 	}
-	return groups
+	resolved = memberErr == nil && mountErr == nil && (v2Path == "" || v2Found) && (v1Path == "" || v1Found)
+	return levels, resolved
 }

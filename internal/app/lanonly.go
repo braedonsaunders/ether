@@ -2,10 +2,8 @@ package app
 
 import (
 	"log/slog"
-	"net"
 	"net/http"
 	"net/netip"
-	"strings"
 	"sync"
 	"time"
 
@@ -19,10 +17,8 @@ import (
 // loopback, private (RFC 1918/4193), link-local and CGNAT (Tailscale)
 // clients. Ether binds one port, so this has to be enforced per request.
 //
-// A client a proxy forwarded from outside is refused whichever machine the
-// proxy runs on: forwarding headers naming a public hop deny even from an
-// untrusted private peer (they can only lock their sender out, never let
-// anyone in). allowRemote is the owner's opt-in ("Open this console from
+// Forwarded requests need a trusted proxy and an unambiguous local chain.
+// allowRemote is the owner's opt-in ("Open this console from
 // outside your network"); the console's own sign-in still admits only the
 // owner's Plex account.
 func lanOnly(log *slog.Logger, refusals *lanRefusalLogLimiter, next http.Handler, proxyCIDRs func() []string, allowRemote func() bool, exceptions ...func(*http.Request) bool) http.Handler {
@@ -36,18 +32,8 @@ func lanOnly(log *slog.Logger, refusals *lanRefusalLogLimiter, next http.Handler
 			cidrs = proxyCIDRs()
 		}
 		trusted := identity.ProxyPrefixes(cidrs)
-		peer, local := identity.ClientNet(r, trusted...)
-		if !local && !identity.TrustedPeer(r, trusted...) {
-			// ClientNet resolves no client behind an untrusted private
-			// forwarder. That peer could reach the console directly, so
-			// it is admitted unless its chain names a public hop.
-			if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
-				if peer, err := netip.ParseAddr(host); err == nil && identity.LAN(peer.Unmap()) {
-					local = true
-				}
-			}
-		}
-		if !local || forwardedFromOutside(r) {
+		peer, local := clientnet.LocalClientNet(r, trusted...)
+		if !local {
 			for _, allows := range exceptions {
 				if allows(r) {
 					next.ServeHTTP(w, r)
@@ -99,36 +85,6 @@ func (l *lanRefusalLogLimiter) allow(peer netip.Addr) bool {
 	}
 	l.last[peer] = now
 	return true
-}
-
-// forwardedFromOutside reports a forwarding header that names a public
-// address anywhere in its chain.
-func forwardedFromOutside(r *http.Request) bool {
-	var hops []string
-	for _, v := range r.Header.Values("X-Forwarded-For") {
-		hops = append(hops, strings.Split(v, ",")...)
-	}
-	for _, v := range r.Header.Values("Forwarded") {
-		for _, element := range strings.Split(v, ",") {
-			for _, param := range strings.Split(element, ";") {
-				if k, val, ok := strings.Cut(strings.TrimSpace(param), "="); ok && strings.EqualFold(k, "for") {
-					val = strings.Trim(strings.TrimSpace(val), "\"")
-					if h, _, err := net.SplitHostPort(val); err == nil {
-						val = h
-					}
-					hops = append(hops, val)
-				}
-			}
-		}
-	}
-	hops = append(hops, r.Header.Values("X-Real-IP")...)
-	for _, hop := range hops {
-		hop = strings.Trim(strings.TrimSpace(hop), "[]")
-		if addr, err := netip.ParseAddr(hop); err == nil && !identity.LAN(addr.Unmap()) {
-			return true
-		}
-	}
-	return false
 }
 
 func (a *App) lanRefusalLimiter() *lanRefusalLogLimiter {

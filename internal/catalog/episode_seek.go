@@ -39,7 +39,7 @@ func (c *Catalog) seekEpisodePage(ctx context.Context, q core.BrowseQuery, specs
 }
 
 func (c *Catalog) seekEpisodeOrder(ctx context.Context, q core.BrowseQuery, specs []core.SortSpec, columns []string, index, order string, after core.RatingKey, limit int) ([]core.Title, error) {
-	where, args, err := c.storedEpisodesProbeWhere(q.Filter)
+	where, args, err := c.storedEpisodesProbeWhere(ctx, q.Filter)
 	if err != nil {
 		return nil, err
 	}
@@ -178,7 +178,7 @@ CREATE INDEX catalog_season_popularity_desc ON catalog_titles(popularity DESC, k
 // DatePlayed has two runs: dated watch rows and then unplayed catalogue rows
 // in ascending title order. Each run has an independent indexed boundary.
 func (c *Catalog) seekEpisodeHistory(ctx context.Context, q core.BrowseQuery, joinedWhere string, joinedArgs []any, after core.Title, limit int) ([]core.Title, error) {
-	where, args, err := c.storedEpisodesProbeWhere(q.Filter)
+	where, args, err := c.storedEpisodesProbeWhere(ctx, q.Filter)
 	if err != nil {
 		return nil, err
 	}

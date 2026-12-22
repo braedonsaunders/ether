@@ -59,6 +59,8 @@ type mediaServer struct {
 	stallEvery atomic.Int64
 	// inflight counts handlers currently running, for leak assertions.
 	inflight atomic.Int32
+	// conns counts TCP connections the server accepted.
+	conns atomic.Int64
 }
 
 // mediaDrip shapes one paced 206 body for a drip key: chunk bytes out,
@@ -95,7 +97,13 @@ func newMediaServer(t testing.TB, size int) *mediaServer {
 	data := make([]byte, size)
 	rand.New(rand.NewSource(1)).Read(data)
 	m := &mediaServer{data: data, valid: map[string]bool{}, status: map[string]int{}, stall: map[string]time.Duration{}, stallAfter: map[string]int64{}, redirect: map[string]string{}, gate: map[string]chan struct{}{}, drip: map[string]mediaDrip{}}
-	m.Server = httptest.NewServer(http.HandlerFunc(m.serve))
+	m.Server = httptest.NewUnstartedServer(http.HandlerFunc(m.serve))
+	m.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			m.conns.Add(1)
+		}
+	}
+	m.Start()
 	t.Cleanup(m.Close)
 	return m
 }

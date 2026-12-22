@@ -84,6 +84,7 @@ CREATE TABLE availability_hidden (
 ) WITHOUT ROWID;`)
 		return err
 	})
+	store.RegisterSQLiteSchemaChanges("availability_hidden_slim", 1, `DROP TABLE availability_hidden;`)
 	store.RegisterDialect("availability_hidden_slim", 1, store.Postgres, `DELETE FROM availability_hidden_current; DELETE FROM availability_hidden;`)
 
 	// Interval membership: a key is hidden in snapshot N iff
@@ -117,6 +118,10 @@ CREATE TABLE availability_hidden_retired (
 ) WITHOUT ROWID;`)
 		return err
 	})
+	store.RegisterSQLiteSchemaChanges("availability_hidden_intervals", 1, `
+DROP TABLE availability_hidden;
+CREATE INDEX availability_hidden_toseq ON availability_hidden(kind,to_seq,rating_key);
+DROP TABLE availability_hidden_current;`)
 	store.RegisterDialect("availability_hidden_intervals", 1, store.Postgres, `
 CREATE TABLE availability_hidden_new (
  kind TEXT NOT NULL, rating_key BIGINT NOT NULL, from_seq BIGINT NOT NULL,
@@ -148,11 +153,12 @@ CREATE TABLE availability_hidden_retired (
 	// title, every minute. Own component: availability is pinned to the
 	// delivered schema boundary.
 	store.RegisterAfter("availability_retention", "availability")
+	// Keep the preview's receipt and the index used by the live console.
+	// The retired title-check index has no readers. Building it here would
+	// pin this whole migration before listening on SQLite, since the
+	// retirement migration drops the table it indexes.
 	store.RegisterAfter("availability_console_reads", "availability_check_policy")
-	store.Register("availability_console_reads", 1, `
-CREATE INDEX availability_releases_state ON availability_releases(state);
-CREATE INDEX availability_console_checks ON availability_title_checks(gate_policy,kind,rating_key,checked_at);
-`)
+	store.Register("availability_console_reads", 1, `CREATE INDEX availability_releases_state ON availability_releases(state);`)
 
 	store.Register("availability_retention", 1, `CREATE INDEX availability_feed_items_seen ON availability_feed_items(seen_at); CREATE INDEX availability_releases_last_seen ON availability_releases(last_seen);`)
 	// Invalidate and the console evidence projection look releases up by

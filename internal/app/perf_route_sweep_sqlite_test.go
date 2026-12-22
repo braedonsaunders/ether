@@ -50,7 +50,7 @@ func TestBuildRouteSweepSQLiteFixtures(t *testing.T) {
 	}
 }
 
-func openRouteSweepSQLiteFixture(t *testing.T, ctx context.Context, dir, name, fixtures string) []perfharness.Viewer {
+func openRouteSweepSQLiteFixture(t *testing.T, ctx context.Context, dir, name, fixtures string, scale perfharness.Scale) []perfharness.Viewer {
 	t.Helper()
 	start := time.Now()
 	src := filepath.Join(fixtures, strings.TrimPrefix(name, "route_")+".db")
@@ -62,6 +62,9 @@ func openRouteSweepSQLiteFixture(t *testing.T, ctx context.Context, dir, name, f
 		t.Fatal(err)
 	}
 	defer db.Close()
+	if err := perfharness.CheckPluginShelfFixture(ctx, db, scale.PluginItems); err != nil {
+		t.Fatalf("%s: %v", name, err)
+	}
 	viewers, err := perfharness.MintCredentials(ctx, db, perfharness.RestrictedViewer+1)
 	if err != nil {
 		t.Fatal(err)

@@ -40,6 +40,9 @@ type Result struct {
 	Status         int    `json:"status"`
 	ExpectedStatus int    `json:"expectedStatus,omitempty"`
 	retryAfter     bool
+	partialHome    bool
+	sweepNoStore   bool
+	sweepTarget    string
 	Bytes          int           `json:"bytes"`
 	BodySHA        string        `json:"bodySha256,omitempty"`
 	Dur            time.Duration `json:"dur"`
@@ -47,6 +50,10 @@ type Result struct {
 	Skipped        string        `json:"skipped,omitempty"`
 	// RenderedItems counts the titles a listing response rendered, by type.
 	RenderedItems map[string]int `json:"renderedItems,omitempty"`
+	// OutputRows is the longest list a sweep response returned.
+	OutputRows  int64              `json:"outputRows,omitempty"`
+	OrderedPage *sweepPageEvidence `json:"orderedPage,omitempty"`
+	sectionHubs *sweepSectionEvidence
 	// Set when the runner measures (Measure): the bytes on the wire, the
 	// body's size gzipped at the default level, and the server's CPU time
 	// and block IO while it answered.
@@ -75,6 +82,13 @@ type requestOutcome struct {
 	attempted, statusMatch bool
 	failure                string
 }
+
+// Fixed verdicts for a 2xx response the step did not accept.
+const (
+	sweepColdHomeIncomplete = "cold Home did not complete"
+	sweepSectionIncomplete  = "restricted movie section did not complete"
+	sweepProtocolRejected   = "protocol rejected the request"
+)
 
 func (r Result) outcome() requestOutcome {
 	if r.Skipped != "" && r.Err == "" {
@@ -117,9 +131,14 @@ type Runner struct {
 	owner   Viewer
 
 	// before, when set, runs before each request (the gate's quiesce).
-	before       func(ctx context.Context, phase, client, step string)
-	requestTime  time.Time
-	matrixRoutes map[string][]matrixRoute
+	before      func(ctx context.Context, phase, client, step string)
+	requestTime time.Time
+	// sweepReversed runs the route sweep's requests in reverse order
+	// (ReverseSweepOrder).
+	sweepReversed bool
+	// Concrete reads for registrations whose arguments the app fixture produces.
+	sweepReadFixtures map[MatrixRouteKey]Step
+	matrixRoutes      map[string][]matrixRoute
 
 	mu       sync.Mutex
 	results  []Result
@@ -178,6 +197,16 @@ func (r *Runner) saveBody(res Result, body []byte) {
 		return c
 	}, name)
 	_ = os.WriteFile(filepath.Join(dir, safe+".body"), body, 0o600)
+}
+
+// ReverseSweepOrder runs the route sweep's requests last to first, so a
+// check can show that no cold sample depends on what ran before it.
+func (r *Runner) ReverseSweepOrder(on bool) { r.sweepReversed = on }
+
+// SetSweepReadFixtures supplies concrete requests for registered read routes.
+// Their route identity, phases and budget checks still come from the inventory.
+func (r *Runner) SetSweepReadFixtures(steps map[MatrixRouteKey]Step) {
+	r.sweepReadFixtures = steps
 }
 
 // NewRunner drives a server whose main port is basePort. With shared set,
@@ -255,7 +284,11 @@ func (r *Runner) doAt(ctx context.Context, phase string, c Client, s *session, s
 	}
 	r.mu.Unlock()
 	tag := phase + "|" + c.Name + "|" + st.Name + "|" + strconv.FormatInt(r.seq.Add(1), 10)
-	res := Result{SchemaVersion: 2, Phase: phase, Client: c.Name, Surface: c.Surface, Step: st.Name, Class: st.Class, Viewer: s.Viewer.Username, Tag: tag, ExpectedStatus: st.ExpectedStatus}
+	expectedStatus := st.ExpectedStatus
+	if !s.Viewer.Owner && st.nonOwnerExpectedStatus != 0 {
+		expectedStatus = st.nonOwnerExpectedStatus
+	}
+	res := Result{SchemaVersion: 2, Phase: phase, Client: c.Name, Surface: c.Surface, Step: st.Name, Class: st.Class, Viewer: s.Viewer.Username, Tag: tag, ExpectedStatus: expectedStatus}
 	routePath := c.Prefix + st.Path
 	if r.shared {
 		routePath = c.SharedPrefix + routePath
@@ -320,6 +353,9 @@ func (r *Runner) doAt(ctx context.Context, phase string, c Client, s *session, s
 		// Client ID is intentionally absent from Plex's Home key. Use an
 		// otherwise inert parameter so every sample starts with a cache miss.
 		req.URL.RawQuery += "&etherPerfHomeBuild=" + uuid.NewString()
+	}
+	if strings.HasPrefix(phase, "sweep-") {
+		res.sweepTarget = req.URL.RequestURI()
 	}
 	if body != "" && req.Header.Get("Content-Type") == "" && json.Valid([]byte(body)) {
 		req.Header.Set("Content-Type", "application/json")
@@ -402,10 +438,27 @@ func (r *Runner) doAt(ctx context.Context, phase string, c Client, s *session, s
 	if delay, err := strconv.Atoi(resp.Header.Get("Retry-After")); err == nil && delay > 0 {
 		res.retryAfter = true
 	}
-	if st.ColdHome && resp.Header.Get("X-Ether-Home-Partial") == "1" {
-		res.Err = "cold Home did not complete"
+	partialHome := resp.Header.Get("X-Ether-Home-Partial") == "1"
+	res.partialHome = partialHome
+	if res.sweepTarget != "" {
+		for _, value := range resp.Header.Values("Cache-Control") {
+			for directive := range strings.SplitSeq(value, ",") {
+				res.sweepNoStore = res.sweepNoStore || strings.EqualFold(strings.TrimSpace(directive), "no-store")
+			}
+		}
+	}
+	if st.requiredSectionHubs > 0 && bodyComplete {
+		evidence := readSweepSectionEvidence(buf, partialHome)
+		res.sectionHubs = &evidence
+	}
+	if st.ColdHome && partialHome {
+		res.Err = sweepColdHomeIncomplete
+	} else if st.requiredSectionHubs > 0 && partialHome {
+		res.Err = sweepSectionIncomplete
+	} else if st.requiredSectionHubs > 0 && (res.sectionHubs == nil || !res.sectionHubs.JSON || res.sectionHubs.Hubs != st.requiredSectionHubs) {
+		res.Err = sweepProtocolRejected
 	} else if st.Accept != nil && !st.Accept(buf) {
-		res.Err = "protocol rejected the request"
+		res.Err = sweepProtocolRejected
 	}
 	if bodyComplete {
 		res.BodySHA = fmt.Sprintf("%x", sha256.Sum256(buf))
@@ -419,6 +472,10 @@ func (r *Runner) doAt(ctx context.Context, phase string, c Client, s *session, s
 	if res.outcome().success() && bodyComplete && resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		if st.Class == classBrowse {
 			res.RenderedItems = renderedTitles(buf)
+		}
+		if strings.HasPrefix(res.Phase, "sweep-") {
+			res.OutputRows = responseOutputRows(buf)
+			res.OrderedPage = sweepOrderedPageEvidence(st.Name, buf)
 		}
 		if st.Discover != nil {
 			r.mu.Lock()

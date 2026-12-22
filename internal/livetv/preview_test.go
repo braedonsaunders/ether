@@ -12,6 +12,55 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
+func TestBroadcastOpeningReadsCommittedChannelBeforeLineupRefresh(t *testing.T) {
+	ctx := t.Context()
+	s := testService(t, Options{})
+	channel, err := s.SaveChannel(ctx, testChannel())
+	if err != nil {
+		t.Fatal(err)
+	}
+	viewer := core.User{ID: 1, IsOwner: true}
+	ss := &session{info: SessionInfo{Channel: channel}, user: viewer}
+
+	if _, err := s.o.DB.ExecContext(ctx, `UPDATE livetv_channel_epoch SET generation=generation+1 WHERE id=1`); err != nil {
+		t.Fatal(err)
+	}
+	tags := []any{(*broadcastPolicyTag)(nil)}
+	opening, err := s.readBroadcastPolicy(ctx, ss, &viewer, true)
+	if err != nil || !s.broadcastTagsAllowed(opening, ss, tags) {
+		t.Fatalf("a lineup revision alone blocked an enabled channel: %v", err)
+	}
+
+	// Another node can commit a channel edit without publishing this node's
+	// in-memory lineup. Keep that gap open while the new tune reads policy.
+	channel.Enabled = false
+	raw, err := marshalStoredChannel(channel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx, err := s.o.DB.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `UPDATE livetv_channels SET data=? WHERE id=?`, raw, channel.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE livetv_channel_epoch SET generation=generation+1 WHERE id=1`); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	opening, err = s.readBroadcastPolicy(ctx, ss, &viewer, true)
+	if err != nil {
+		t.Fatalf("cold tune could not check the committed channel: %v", err)
+	}
+	if s.broadcastTagsAllowed(opening, ss, tags) {
+		t.Fatal("cold tune used the stale enabled channel")
+	}
+}
+
 func TestOwnerPreviewPlaysThroughTheOwnerAPI(t *testing.T) {
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {

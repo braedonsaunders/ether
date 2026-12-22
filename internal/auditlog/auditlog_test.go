@@ -209,11 +209,13 @@ func TestCollectionRebuildAuditEntry(t *testing.T) {
 	}
 }
 
-func TestRoutinePlaybackAndGuideAuditEntries(t *testing.T) {
+func TestRoutineLifecycleAndGuideAuditEntries(t *testing.T) {
 	registry := events.NewBuiltinRegistry()
 	for _, tc := range []struct {
 		name, eventType, payload, category string
 	}{
+		{"server started", events.EventSystemServerStarted, `{}`, ""},
+		{"server crashed", events.EventSystemServerCrashed, `{}`, "system"},
 		{"playback started", events.EventPlaybackSessionStarted, `{}`, ""},
 		{"playback completed", events.EventPlaybackSessionCompleted, `{}`, ""},
 		{"playback stopped", events.EventPlaybackSessionStopped, `{"stopReason":"client_stopped"}`, ""},

@@ -463,7 +463,7 @@ func (c *Conn) cmdTimeout(ctx context.Context, verb, line string, timeout time.D
 	if err != nil {
 		return 0, "", err
 	}
-	code, msg, err := c.roundTrip(line)
+	code, msg, err := c.roundTrip(ctx, line, timeout)
 	if err = end(err); err != nil {
 		return 0, "", fmt.Errorf("nntp: %s: %w", verb, err)
 	}
@@ -474,7 +474,7 @@ func (c *Conn) cmdTimeout(ctx context.Context, verb, line string, timeout time.D
 	return code, msg, nil
 }
 
-func (c *Conn) roundTrip(line string) (int, string, error) {
+func (c *Conn) roundTrip(ctx context.Context, line string, responseTimeout time.Duration) (int, string, error) {
 	if c.onCommand != nil && (c.traceEnabled == nil || c.traceEnabled()) {
 		if strings.HasPrefix(line, "AUTHINFO USER ") {
 			c.onCommand("AUTHINFO USER [redacted]")
@@ -490,9 +490,14 @@ func (c *Conn) roundTrip(line string) (int, string, error) {
 	if _, err := c.w.WriteString("\r\n"); err != nil {
 		return 0, "", err
 	}
-	start := time.Now()
 	if err := c.w.Flush(); err != nil {
 		return 0, "", err
+	}
+	start := time.Now()
+	if responseTimeout > 0 {
+		if err := c.replyDeadline(ctx, start.Add(responseTimeout)); err != nil {
+			return 0, "", err
+		}
 	}
 	readStatus := c.readStatus
 	if strings.HasPrefix(line, "BODY ") {
@@ -501,6 +506,22 @@ func (c *Conn) roundTrip(line string) (int, string, error) {
 	code, msg, err := readStatus()
 	c.lastRTT = time.Since(start)
 	return code, msg, err
+}
+
+// Start the response deadline only after the write. Checking ctx again
+// prevents the rearm from undoing a concurrent cancellation interrupt.
+func (c *Conn) replyDeadline(ctx context.Context, until time.Time) error {
+	if err := ctxErr(ctx); err != nil {
+		return err
+	}
+	if deadline, ok := ctx.Deadline(); ok {
+		until = minDeadline(until, deadline)
+	}
+	// SetDeadline also updates the absolute ceiling in idleReadConn.
+	if err := c.nc.SetDeadline(until); err != nil {
+		return err
+	}
+	return ctxErr(ctx)
 }
 
 // readBodyStatus gives the status phase an absolute response window. The
@@ -645,7 +666,6 @@ func (c *Conn) StatMany(ctx context.Context, messageIDs []string) (map[string]bo
 	if err != nil {
 		return nil, err
 	}
-	start := time.Now()
 	for _, id := range ids {
 		if c.onCommand != nil && (c.traceEnabled == nil || c.traceEnabled()) {
 			c.onCommand("STAT " + id)
@@ -661,7 +681,12 @@ func (c *Conn) StatMany(ctx context.Context, messageIDs []string) (map[string]bo
 		c.broken = true
 		return nil, fmt.Errorf("nntp: STAT pipeline write: %w", end(err))
 	}
+	start := time.Now()
 	for i := range ids {
+		if err := c.replyDeadline(ctx, time.Now().Add(c.commandTimeout)); err != nil {
+			c.broken = true
+			return out, fmt.Errorf("nntp: STAT pipeline reply %d/%d: %w", i+1, len(ids), end(err))
+		}
 		code, msg, readErr := c.readStatus()
 		if readErr != nil {
 			c.broken = true
@@ -770,7 +795,7 @@ func (c *Conn) body(ctx context.Context, messageID string, abandoned, canDrain f
 	if err != nil {
 		return nil, err
 	}
-	code, msg, err := c.roundTrip("BODY " + id)
+	code, msg, err := c.roundTrip(ctx, "BODY "+id, 0)
 	if err != nil {
 		return nil, fmt.Errorf("nntp: BODY: %w", end(err))
 	}
@@ -805,6 +830,11 @@ func (c *Conn) bodyDecode(ctx context.Context, messageID string, opt *yenc.Decod
 	if err != nil {
 		return nil, err
 	}
+	return c.decodeOpen(ctx, messageID, br, opt)
+}
+
+// decodeOpen decodes a body whose 222 reply has been read.
+func (c *Conn) decodeOpen(ctx context.Context, messageID string, br *BodyReader, opt *yenc.DecodeOptions) (*yenc.Part, error) {
 	part, derr := decodeBody(br, opt)
 	cerr := br.Close()
 	if br.ioErr != nil {

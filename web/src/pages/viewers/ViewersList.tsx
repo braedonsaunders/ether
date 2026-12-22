@@ -1,6 +1,6 @@
 import { ConsoleAvatar } from "../../components/ConsoleImage";
 import { Button, EmptyState, Input, Select, Skeleton, cn, toast } from "@braedonsaunders/appkit-ui";
-import { useState, type ReactNode } from "react";
+import { useState } from "react";
 import {
   ArrowDown,
   ArrowUp,
@@ -13,7 +13,6 @@ import {
 } from "lucide-react";
 import { Navigate, useNavigate } from "react-router-dom";
 import { useAppOptional } from "../../app-context";
-import { ActionMenu } from "../../components/ActionMenu";
 import { Drawer } from "../../components/Drawer";
 import { ErrorPanel } from "../../components/feedback";
 import { DomainPage } from "../../components/layout";
@@ -79,7 +78,6 @@ export default function ViewersList({ tab = "people" }: { tab?: ViewersTab }) {
     }
     return true;
   });
-  const isPhone = useMediaQuery("(max-width: 767px)");
   const [adding, setAdding] = useState(false);
   const [syncing, setSyncing] = useState(false);
   const [importing, setImporting] = useState(false);
@@ -137,68 +135,26 @@ export default function ViewersList({ tab = "people" }: { tab?: ViewersTab }) {
       active={tab === "access" && !hasAccess ? "people" : tab}
       tabHref={tabHref}
       actions={
-        isPhone && tab === "people" ? (
-          <div className="flex items-center gap-2">
-            <Button size="sm" onClick={() => setAdding(true)}>
-              <Plus size={14} /> {t("Add viewer")}
-            </Button>
-            <ActionMenu variant="outline" label={t("More actions")} items={peopleMenuItems} />
-          </div>
+        tab === "people" ? (
+          <ResponsiveActions
+            primary={
+              <Button size="sm" onClick={() => setAdding(true)}>
+                <Plus size={14} /> {t("Add viewer")}
+              </Button>
+            }
+            secondary={peopleMenuItems.map(({ key, label, icon: Icon, disabled, onSelect }) => (
+              <Button key={key} size="sm" variant="outline" disabled={disabled} onClick={onSelect}>
+                <Icon size={14} /> {label}
+              </Button>
+            ))}
+            menuItems={peopleMenuItems}
+          />
         ) : undefined
       }
     >
       {tab === "people" && (
         <>
-          <People
-            key={version}
-            actions={
-              <div className="flex flex-wrap items-center gap-2">
-                <ResponsiveActions
-                  primary={
-                    <Button size="sm" onClick={() => setAdding(true)}>
-                      <Plus size={14} /> {t("Add viewer")}
-                    </Button>
-                  }
-                  secondary={
-                    <>
-                      {canSyncPlex ? (
-                        <Button
-                          variant="outline"
-                          size="sm"
-                          disabled={syncing}
-                          onClick={() => void syncPlex()}
-                        >
-                          <RefreshCw size={14} /> {syncing ? t("Syncing…") : t("Sync shared users")}
-                        </Button>
-                      ) : null}
-                      <Button size="sm" variant="outline" onClick={() => setImporting(true)}>
-                        <MonitorSmartphone size={14} /> {t("Import from Plex")}
-                      </Button>
-                    </>
-                  }
-                  menuItems={[
-                    ...(canSyncPlex
-                      ? [
-                          {
-                            key: "sync-plex",
-                            label: syncing ? t("Syncing…") : t("Sync shared users"),
-                            icon: RefreshCw,
-                            disabled: syncing,
-                            onSelect: () => void syncPlex(),
-                          },
-                        ]
-                      : []),
-                    {
-                      key: "import-plex",
-                      label: t("Import from Plex"),
-                      icon: MonitorSmartphone,
-                      onSelect: () => setImporting(true),
-                    },
-                  ]}
-                />
-              </div>
-            }
-          />
+          <People key={version} />
           <AddViewerDrawer
             open={adding}
             onClose={() => setAdding(false)}
@@ -240,7 +196,7 @@ function limitsSummary(u: EtherUser | undefined): string {
 
 const DEFAULT_PEOPLE_SORT: PagedTableSort = { key: "name", dir: "asc" };
 
-function People({ actions }: { actions: ReactNode }) {
+function People() {
   const isPhone = useMediaQuery("(max-width: 767px)");
   const navigate = useNavigate();
   const plexConnected = useAppOptional()?.boot.plexEnabled !== false;
@@ -411,25 +367,26 @@ function People({ actions }: { actions: ReactNode }) {
           </Drawer>
         </>
       ) : (
-        <div className="people-actions flex flex-wrap items-center justify-end gap-x-3 gap-y-2">
-          <div role="group" aria-label={t("Viewer status")} className="flex flex-wrap gap-1.5">
-            {filters.map((f) => (
-              <button
-                key={f.value}
-                type="button"
-                aria-pressed={status === f.value}
-                onClick={() => setStatus(f.value)}
-                className={
-                  status === f.value
-                    ? "rounded-full border border-primary/40 bg-primary-subtle px-3 py-1 text-sm font-medium text-primary"
-                    : "rounded-full border border-border bg-surface px-3 py-1 text-sm font-medium text-fg-muted hover:border-border-strong hover:text-fg"
-                }
-              >
-                {f.label}
-              </button>
-            ))}
-          </div>
-          {actions}
+        <div
+          role="group"
+          aria-label={t("Viewer status")}
+          className="people-actions flex flex-wrap justify-end gap-1.5"
+        >
+          {filters.map((f) => (
+            <button
+              key={f.value}
+              type="button"
+              aria-pressed={status === f.value}
+              onClick={() => setStatus(f.value)}
+              className={
+                status === f.value
+                  ? "rounded-full border border-primary/40 bg-primary-subtle px-3 py-1 text-sm font-medium text-primary"
+                  : "rounded-full border border-border bg-surface px-3 py-1 text-sm font-medium text-fg-muted hover:border-border-strong hover:text-fg"
+              }
+            >
+              {f.label}
+            </button>
+          ))}
         </div>
       )}
       {state.error ? (

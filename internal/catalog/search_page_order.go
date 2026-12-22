@@ -2,6 +2,7 @@ package catalog
 
 import (
 	"cmp"
+	"context"
 	"crypto/sha256"
 	"encoding/binary"
 	"strings"
@@ -11,13 +12,16 @@ import (
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
-func (c *Catalog) searchOrderProjection(order core.SearchPageOrder, now time.Time) (number, secondary, title, secondaryTitle string, args []any, err error) {
+func (c *Catalog) searchOrderProjection(ctx context.Context, order core.SearchPageOrder, now time.Time) (number, secondary, title, secondaryTitle string, args []any, err error) {
 	number, secondary, title, secondaryTitle = "0.0", "0", "''", "''"
 	switch order.Sort {
 	case core.SortTitle:
 		title = "t.sort_title"
 		if order.SeriesTitleSort {
-			title = `CASE WHEN t.type='episode' THEN COALESCE(NULLIF(t.episode_show_sort_title,''),t.sort_title)
+			// An upgrade copies the series titles after the server listens;
+			// an episode not reached yet reads its series row.
+			title = `CASE WHEN t.type='episode' THEN COALESCE(NULLIF(t.episode_show_sort_title,''),
+				NULLIF((SELECT s.sort_title FROM catalog_titles s WHERE s.key=t.show_key AND s.type='show'),''),t.sort_title)
 				ELSE t.sort_title END`
 		}
 		if order.EpisodeTitleTieBreak {
@@ -40,11 +44,11 @@ func (c *Catalog) searchOrderProjection(order core.SearchPageOrder, now time.Tim
 	if order.EpisodeOrder != nil && c.canProjectAlternateOrders() &&
 		(order.Sort == core.SortIndex || order.Sort == core.SortEpisodeSequence) {
 		choice := order.EpisodeOrder.OrderChoices
-		season, seasonArgs, err := c.searchProjectedCoordinate("s", "season_number", choice)
+		season, seasonArgs, err := c.searchProjectedCoordinate(ctx, "s", "season_number", choice)
 		if err != nil {
 			return "", "", "", "", nil, err
 		}
-		episode, episodeArgs, err := c.searchProjectedCoordinate("e", "episode_number", choice)
+		episode, episodeArgs, err := c.searchProjectedCoordinate(ctx, "e", "episode_number", choice)
 		if err != nil {
 			return "", "", "", "", nil, err
 		}
@@ -52,7 +56,7 @@ func (c *Catalog) searchOrderProjection(order core.SearchPageOrder, now time.Tim
 			number = "CASE t.type WHEN 'episode' THEN " + episode + " WHEN 'season' THEN " + season + " ELSE t.key END"
 			args = append(episodeArgs, seasonArgs...)
 		} else {
-			episodeSeason, bind, err := c.searchProjectedCoordinate("e", "season_number", choice)
+			episodeSeason, bind, err := c.searchProjectedCoordinate(ctx, "e", "season_number", choice)
 			if err != nil {
 				return "", "", "", "", nil, err
 			}
@@ -64,8 +68,8 @@ func (c *Catalog) searchOrderProjection(order core.SearchPageOrder, now time.Tim
 	return number, secondary, title, secondaryTitle, args, nil
 }
 
-func (c *Catalog) searchProjectedCoordinate(alias, column string, choices []core.IndexedEpisodeOrderChoice) (string, []any, error) {
-	projection, args, err := c.indexedSeasonCoordinates(alias, choices)
+func (c *Catalog) searchProjectedCoordinate(ctx context.Context, alias, column string, choices []core.IndexedEpisodeOrderChoice) (string, []any, error) {
+	projection, args, err := c.indexedSeasonCoordinates(ctx, alias, choices)
 	if err != nil {
 		return "", nil, err
 	}

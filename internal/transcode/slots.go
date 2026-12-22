@@ -131,6 +131,21 @@ func (m *Manager) acquirePrioritySlotForGroup(ctx context.Context, p SlotPriorit
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	return m.acquireSlotLocked(ctx, p, wait, multiviewGroup)
+}
+
+// acquireSpareSlot takes a viewer slot only if another one stays free. The check
+// and the claim are one step, so two callers can't share the last spare one.
+func (m *Manager) acquireSpareSlot(ctx context.Context, multiviewGroup string) (context.Context, *transcodeSlot, func(), error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if limit := m.encoderLimitLocked(); limit > 0 && limit-m.encodingLocked("") < 2 {
+		return nil, nil, nil, m.encoderCapacityErrorLocked()
+	}
+	return m.acquireSlotLocked(ctx, SlotViewer, false, multiviewGroup)
+}
+
+func (m *Manager) acquireSlotLocked(ctx context.Context, p SlotPriority, wait bool, multiviewGroup string) (jobCtx context.Context, holder *transcodeSlot, release func(), err error) {
 	if p == SlotViewer {
 		if err := m.waitViewerSlotLocked(ctx, nil, multiviewGroup, wait, false); err != nil {
 			return nil, nil, nil, err
@@ -243,6 +258,9 @@ func (m *Manager) waitViewerSlotLocked(ctx context.Context, retired <-chan struc
 		}
 		if !wait {
 			return m.encoderCapacityErrorLocked()
+		}
+		if m.slotViewers.Front() == turn {
+			m.concedeChannelSlotLocked()
 		}
 		m.waitSlotChangeLocked(ctx, retired)
 	}
@@ -378,7 +396,7 @@ func (m *Manager) EncodingCount() int {
 func (m *Manager) VideoEncoderLimit() int {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.cfg.MaxTranscodes
+	return m.encoderLimitLocked()
 }
 
 // VideoEncoderBusy is advisory for source selection. Admission checks the
@@ -432,7 +450,7 @@ func (s *Session) reserveMediaRunLocked(ctx context.Context, sequence, segment i
 		}
 		if !wait || bounded.Err() != nil {
 			err := fmt.Errorf("adaptive encoder admission (limit=%d, queued viewers=%d): %w",
-				m.cfg.MaxTranscodes, m.slotViewers.Len(), m.encoderCapacityErrorLocked())
+				m.encoderLimitLocked(), m.slotViewers.Len(), m.encoderCapacityErrorLocked())
 			m.mu.Unlock()
 			return err
 		}

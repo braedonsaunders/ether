@@ -95,6 +95,7 @@ type Backends struct {
 	StreamPartURL    func(ctx context.Context, pluginID string, viewerID int64, itemRef string, partIndex *int) (string, error)
 	ReportPlayback   func(ctx context.Context, pluginID string, viewerID int64, report FrontendPlaybackReport) error
 	StreamURLOptions func(ctx context.Context, pluginID string, viewerID int64, itemRef string, opts StreamURLOptions) (string, error)
+	ArtURL           func(ctx context.Context, pluginID string, viewerID int64, itemRef string, opts ArtURLOptions) (string, error)
 	// ResolveBadgeTitles maps (type, tmdb, imdb) refs to local canonical rating keys (#594).
 	ResolveBadgeTitles func(ctx context.Context, refs []BadgeTitleRef) ([]string, error)
 	// AIComplete runs one completion on the owner's configured language model (#669).
@@ -1735,13 +1736,18 @@ func (m *Manager) recordOK(ctx context.Context, pluginID string) {
 	}
 	wasDegraded := h.Status == "error" || h.Status == "attention"
 	now := m.now()
+	stored := h
 	okUnlessSkipping(&h)
 	h.LastOK = now
 	// A successful call is recovery: failures must be consecutive to count
 	// toward auto-disable, and the backoff restarts from its base.
 	h.Failures = nil
 	h.NextRetry = time.Time{}
-	_ = m.store.putHealth(ctx, pluginID, h)
+	// Every successful call lands here: store only a change, or a last
+	// good time grown older than healthOKRefresh.
+	if !sameHealth(stored, h) || stored.LastOK.IsZero() || now.Sub(stored.LastOK) >= healthOKRefresh {
+		_ = m.store.putHealth(ctx, pluginID, h)
+	}
 	if m.failing == nil {
 		m.failing = map[string]bool{}
 	}

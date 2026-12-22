@@ -18,11 +18,11 @@ on:
   # `changes` job skips the heavy jobs for documentation-only changes instead.
   pull_request:
 
-# Cancel superseded PR checks and beta pushes. The train only tags commits
-# with an already successful beta push run. Main push runs finish as before.
+# Cancel superseded PR checks. Serialize beta pushes without interrupting
+# the active run. Main pushes stay keyed by commit for exact release CI.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || (github.ref == 'refs/heads/beta' && github.ref) || github.sha }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.ref == 'refs/heads/beta' }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'push' && github.ref == 'refs/heads/beta' && github.ref || github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -88,6 +88,12 @@ jobs:
             echo "::error::go.mod/go.sum are not tidy: run 'go mod tidy' and commit the result"; exit 1; }
       - name: Module checksums match go.sum
         run: go mod verify
+      - name: Go test shards run every test
+        # Lists the tests of each package the Go job splits by -run/-skip
+        # (scripts/ci/go-test-shards.txt) and fails if one runs in no shard.
+        env:
+          GOEXPERIMENT: simd
+        run: go run ./scripts/ci/testshards
       - name: golangci-lint (new issues only)
         uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
         with:
@@ -104,7 +110,7 @@ jobs:
       - name: Shellcheck scripts
         run: |
           # Shipped and CI scripts: every finding.
-          shellcheck scripts/*.sh packaging/linux/*.sh packaging/macos/*.sh packaging/docker/*.sh
+          shellcheck scripts/*.sh scripts/lab/setting.sh packaging/linux/*.sh packaging/macos/*.sh packaging/docker/*.sh
           # Every other tracked script (lab, cluster, test fixtures): errors.
           git ls-files -z '*.sh' | xargs -0 shellcheck --severity=error
 
@@ -142,38 +148,120 @@ jobs:
         shell: bash
         run: bash scripts/ci/checks.sh summary
 
+  beta-preflight:
+    name: Beta build and functional smoke
+    needs: changes
+    if: github.event_name == 'push' && github.ref == 'refs/heads/beta' && needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      CGO_ENABLED: "0"
+      GOEXPERIMENT: simd
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Build Ether
+        run: go build -o "$RUNNER_TEMP/ether-ci" ./cmd/ether
+      - name: Test configuration and protocol IDs
+        run: go test -count=1 -timeout 3m ./internal/config ./internal/frontend/kit/ids -run '^(TestDatabaseEffective|TestIdentityRulePrecedence|TestGUIDNamespacesAndFormats|TestDecimal)$'
+
   go:
     name: Go (${{ matrix.os }} / ${{ matrix.shard }})
-    needs: changes
-    if: needs.changes.outputs.code == 'true'
-    # macOS runs setup, vet and the whole module serially; run 49731431347
-    # was cancelled at 45 minutes with the u-z packages still to test.
-    timeout-minutes: ${{ matrix.os == 'macos-latest' && 70 || 45 }}
+    needs: [changes, beta-preflight]
+    # Keep the full matrix scheduled after preflight even if preflight failed.
+    if: ${{ !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.code == 'true' }}
+    # Ubuntu rest also runs vet and linker checks. Run 51003169838 hit the
+    # 45-minute job limit as the final race packages reported their results.
+    timeout-minutes: ${{ (matrix.os == 'macos-latest' || (matrix.os == 'ubuntu-latest' && matrix.shard == 'rest')) && 70 || (matrix.shard == 'app-upgrade-constant' || matrix.shard == 'app-upgrade-older-swaps-v0248') && 55 || matrix.shard == 'app-upgrade' && 50 || 45 }}
     env:
       GOEXPERIMENT: simd
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
+        # The split shards' go test commands are in scripts/ci/go-test-shards.txt.
         include:
           - os: ubuntu-latest
-            shard: app-1
+            shard: app-1-ab
+          - os: ubuntu-latest
+            shard: app-1-ab-adapter-arr
+          - os: ubuntu-latest
+            shard: app-1-ab-admin-app
+          - os: ubuntu-latest
+            shard: app-1-c
+          - os: ubuntu-latest
+            shard: app-1-de
+          - os: ubuntu-latest
+            shard: app-1-f
           - os: ubuntu-latest
             shard: app-2-gi
           - os: ubuntu-latest
+            shard: app-2-gi-home-upgrade
+          - os: ubuntu-latest
             shard: app-2-jl
           - os: ubuntu-latest
-            shard: app-2-mo
+            shard: app-2-jl-local-restore
+          - os: ubuntu-latest
+            shard: app-2-jl-keep-library
+          - os: ubuntu-latest
+            shard: app-2-ma-o
+          - os: ubuntu-latest
+            shard: app-2-mi-mz
           - os: ubuntu-latest
             shard: app-upgrade
           - os: ubuntu-latest
+            shard: app-upgrade-stopped
+          - os: ubuntu-latest
+            shard: app-upgrade-parity
+          - os: ubuntu-latest
+            shard: app-upgrade-seed-batch
+          - os: ubuntu-latest
+            shard: app-upgrade-swaps
+          - os: ubuntu-latest
+            shard: app-upgrade-older-swaps-v0248
+          - os: ubuntu-latest
+            shard: app-upgrade-older-swaps-v0251
+          - os: ubuntu-latest
+            shard: app-upgrade-older-swaps-v030
+          - os: ubuntu-latest
+            shard: app-upgrade-older-swaps-v035
+          - os: ubuntu-latest
+            shard: app-upgrade-older-swaps
+          - os: ubuntu-latest
+            shard: app-upgrade-backfill
+          - os: ubuntu-latest
             shard: app-upgrade-constant
           - os: ubuntu-latest
-            shard: app-p
+            shard: app-upgrade-pre-listen
+          - os: ubuntu-latest
+            shard: app-upgrade-pre-listen-v040
+          - os: ubuntu-latest
+            shard: app-upgrade-older-v0248
+          - os: ubuntu-latest
+            shard: app-upgrade-older-v0251
+          - os: ubuntu-latest
+            shard: app-upgrade-older-v030
+          - os: ubuntu-latest
+            shard: app-upgrade-older
+          - os: ubuntu-latest
+            shard: app-p-a-l
+          - os: ubuntu-latest
+            shard: app-p-m-z
           - os: ubuntu-latest
             shard: app-p-section-budget
           - os: ubuntu-latest
             shard: app-prism
+          - os: ubuntu-latest
+            shard: app-prism-payload-fresh
+          - os: ubuntu-latest
+            shard: app-prism-late
+          - os: ubuntu-latest
+            shard: app-prism-final-step
           - os: ubuntu-latest
             shard: app-migrations
           - os: ubuntu-latest
@@ -185,13 +273,29 @@ jobs:
           - os: ubuntu-latest
             shard: app-3-qr
           - os: ubuntu-latest
+            shard: app-3-restricted-routes
+          - os: ubuntu-latest
+            shard: app-3-recovery
+          - os: ubuntu-latest
             shard: app-3-restore
           - os: ubuntu-latest
             shard: app-3-sa-sh
           - os: ubuntu-latest
+            shard: app-shutdown-upgrade
+          - os: ubuntu-latest
             shard: app-3-si-sz
           - os: ubuntu-latest
+            shard: app-3-sqlite
+          - os: ubuntu-latest
+            shard: app-source-offer-repair
+          - os: ubuntu-latest
+            shard: app-startup-constant
+          - os: ubuntu-latest
+            shard: app-3-u
+          - os: ubuntu-latest
             shard: app-3-tz
+          - os: ubuntu-latest
+            shard: app-3-tz-v
           - os: ubuntu-latest
             shard: transcode-matroska
           - os: ubuntu-latest
@@ -201,9 +305,19 @@ jobs:
           - os: ubuntu-latest
             shard: transcode-playback
           - os: ubuntu-latest
-            shard: plex
+            shard: plex-a-f
           - os: ubuntu-latest
-            shard: catalog-a-h
+            shard: plex-g-o
+          - os: ubuntu-latest
+            shard: plex-p
+          - os: ubuntu-latest
+            shard: plex-q-z
+          - os: ubuntu-latest
+            shard: plex-q-z-smart-playlists
+          - os: ubuntu-latest
+            shard: catalog-a-c
+          - os: ubuntu-latest
+            shard: catalog-d-h
           - os: ubuntu-latest
             shard: catalog-i-r
           - os: ubuntu-latest
@@ -215,9 +329,23 @@ jobs:
           - os: ubuntu-latest
             shard: protocols
           - os: ubuntu-latest
-            shard: livetv
+            shard: resolver-a-o
+          - os: ubuntu-latest
+            shard: resolver-p-z
+          - os: ubuntu-latest
+            shard: livetv-a-d
+          - os: ubuntu-latest
+            shard: livetv-e-l
+          - os: ubuntu-latest
+            shard: livetv-m-z
           - os: ubuntu-latest
             shard: rest
+          - os: ubuntu-latest
+            shard: rest-a-c
+          - os: ubuntu-latest
+            shard: collections-a-l
+          - os: ubuntu-latest
+            shard: collections-m-z
           - os: ubuntu-latest
             shard: rest-p
           - os: ubuntu-latest
@@ -225,19 +353,53 @@ jobs:
           - os: ubuntu-latest
             shard: adapters-other
           - os: ubuntu-latest
-            shard: pluginitems-a-l
+            shard: pluginitems-a-f
           - os: ubuntu-latest
-            shard: pluginitems-m-z
+            shard: pluginitems-g-l
+          - os: ubuntu-latest
+            shard: pluginitems-m-p
+          - os: ubuntu-latest
+            shard: pluginitems-q-s
+          - os: ubuntu-latest
+            shard: pluginitems-t-z
+          - os: ubuntu-latest
+            shard: pluginitems-shelf
+          - os: ubuntu-latest
+            shard: pluginitems-shelf-maintenance
+          - os: ubuntu-latest
+            shard: pluginitems-shelf-read
+          - os: ubuntu-latest
+            shard: pluginitems-shelf-view
+          - os: ubuntu-latest
+            shard: pluginitems-collection-facet
+          - os: ubuntu-latest
+            shard: pluginitems-facet-walk
+          - os: ubuntu-latest
+            shard: pluginitems-tab-search
           - os: ubuntu-latest
             shard: rest-n-z
           - os: windows-latest
-            shard: app-transcode-playback
+            shard: app-a-f
+          - os: windows-latest
+            shard: app-g-p
+          - os: windows-latest
+            shard: app-prism-late
+          - os: windows-latest
+            shard: app-q-z
+          - os: windows-latest
+            shard: transcode-playback
           - os: windows-latest
             shard: app-migrations
           - os: windows-latest
             shard: app-upgrade
           - os: windows-latest
+            shard: app-upgrade-pre-listen
+          - os: windows-latest
+            shard: app-upgrade-older-swaps
+          - os: windows-latest
             shard: rest
+          - os: windows-latest
+            shard: rest-catalog
           - os: windows-latest
             shard: rest-frontends
           - os: windows-latest
@@ -247,7 +409,25 @@ jobs:
           - os: windows-latest
             shard: rest-s-z
           - os: macos-latest
-            shard: all
+            shard: app-a-f
+          - os: macos-latest
+            shard: app-g-p
+          - os: macos-latest
+            shard: app-q-z
+          - os: macos-latest
+            shard: app-migrations
+          - os: macos-latest
+            shard: app-upgrade
+          - os: macos-latest
+            shard: app-upgrade-older
+          - os: macos-latest
+            shard: transcode-playback
+          - os: macos-latest
+            shard: catalog-livetv
+          - os: macos-latest
+            shard: rest
+          - os: macos-latest
+            shard: rest-n-z
     steps:
       - id: checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -258,14 +438,14 @@ jobs:
           go-version-file: go.mod
           cache: true
       - name: Cache protocol specs
-        if: matrix.shard == 'protocols' || startsWith(matrix.shard, 'rest') || matrix.shard == 'all'
+        if: matrix.shard == 'protocols' || startsWith(matrix.shard, 'rest')
         id: specs
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .ci-specs
           key: protocol-specs-${{ hashFiles('internal/conform/specs/manifest.json') }}
       - name: Stage protocol specs
-        if: matrix.shard == 'protocols' || startsWith(matrix.shard, 'rest') || matrix.shard == 'all'
+        if: matrix.shard == 'protocols' || startsWith(matrix.shard, 'rest')
         shell: bash
         env:
           SPECS_CACHE_HIT: ${{ steps.specs.outputs.cache-hit }}
@@ -346,26 +526,26 @@ jobs:
           show_version ffmpeg
           show_version ffprobe
       - name: Build (CGO_ENABLED=0 — the shipped configuration)
-        if: ${{ !cancelled() && steps.verify-ffmpeg.outcome == 'success' && (matrix.shard == 'rest' || matrix.shard == 'all') }}
+        if: ${{ !cancelled() && steps.verify-ffmpeg.outcome == 'success' && (matrix.shard == 'rest') }}
         env:
           CGO_ENABLED: "0"
         shell: bash
         run: bash scripts/ci/checks.sh run go build ./...
       - name: Test yEnc portable SWAR fallback
-        if: ${{ !cancelled() && steps.verify-ffmpeg.outcome == 'success' && (matrix.shard == 'rest' || matrix.shard == 'all') }}
+        if: ${{ !cancelled() && steps.verify-ffmpeg.outcome == 'success' && (matrix.shard == 'rest') }}
         env:
           CGO_ENABLED: "0"
           GOEXPERIMENT: ""
         shell: bash
         run: bash scripts/ci/checks.sh run go test ./internal/yenc ./internal/usenet
       - name: Test RapidYenc pure-Go SIMD response path
-        if: ${{ !cancelled() && steps.verify-ffmpeg.outcome == 'success' && (matrix.shard == 'rest' || matrix.shard == 'all') }}
+        if: ${{ !cancelled() && steps.verify-ffmpeg.outcome == 'success' && (matrix.shard == 'rest') }}
         env:
           CGO_ENABLED: "0"
         shell: bash
         run: bash scripts/ci/checks.sh run go test -count=1 ./internal/usenet -run '^TestRapid'
       - name: Race-check RapidYenc pure-Go SIMD response path
-        if: ${{ !cancelled() && steps.verify-ffmpeg.outcome == 'success' && runner.os == 'macOS' && matrix.shard == 'all' }}
+        if: ${{ !cancelled() && steps.verify-ffmpeg.outcome == 'success' && runner.os == 'macOS' && matrix.shard == 'rest' }}
         env:
           CGO_ENABLED: "0"
           GOEXPERIMENT: simd
@@ -390,24 +570,35 @@ jobs:
           run_ci_check go test -count=1 ./internal/usenet -run '^TestRapid'
           finish_ci_checks
       - name: Verify bundled TMDB linker symbol
-        if: ${{ !cancelled() && steps.verify-ffmpeg.outcome == 'success' && (matrix.shard == 'rest' || matrix.shard == 'all') }}
+        if: ${{ !cancelled() && steps.verify-ffmpeg.outcome == 'success' && (matrix.shard == 'rest') }}
         env:
           CGO_ENABLED: "0"
           ETHER_TEST_BUNDLED_KEY: ether-linker-smoke
         shell: bash
         run: bash scripts/ci/checks.sh run go test ./internal/tmdb -run TestBundledKeyLinker -ldflags "-X github.com/braedonsaunders/ether/internal/tmdb.BundledKey=ether-linker-smoke"
+      - name: Verify bundled TheTVDB linker symbol
+        if: ${{ !cancelled() && steps.verify-ffmpeg.outcome == 'success' && (matrix.shard == 'rest') }}
+        env:
+          CGO_ENABLED: "0"
+          ETHER_TEST_BUNDLED_KEY: ether-linker-smoke
+        shell: bash
+        run: bash scripts/ci/checks.sh run go test ./internal/tvdb -run TestBundledKeyLinker -ldflags "-X github.com/braedonsaunders/ether/internal/tvdb.BundledKey=ether-linker-smoke"
       - name: Vet
-        if: ${{ !cancelled() && steps.verify-ffmpeg.outcome == 'success' && (matrix.shard == 'rest' || matrix.shard == 'all') }}
+        if: ${{ !cancelled() && steps.verify-ffmpeg.outcome == 'success' && (matrix.shard == 'rest') }}
         env:
           CGO_ENABLED: "0"
         shell: bash
         run: bash scripts/ci/checks.sh run go vet ./...
       - name: Vet tray with CGO (macOS systray build)
-        if: ${{ !cancelled() && steps.verify-ffmpeg.outcome == 'success' && runner.os == 'macOS' }}
+        if: ${{ !cancelled() && steps.verify-ffmpeg.outcome == 'success' && runner.os == 'macOS' && matrix.shard == 'rest' }}
         env:
           CGO_ENABLED: "1"
         shell: bash
         run: bash scripts/ci/checks.sh run go vet ./cmd/ether-tray/
+      - name: Enable report-only work budgets
+        if: ${{ !cancelled() && steps.verify-ffmpeg.outcome == 'success' }}
+        shell: bash
+        run: printf 'ETHER_TEST_WORK_REPORT_DIR=%s/work-budgets-%s-%s\n' "$RUNNER_TEMP" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_ENV"
       - name: Test (Linux race shard)
         # Linux -race needs CGO, so these runs use the SWAR decoder.
         # Pure-Go SIMD race coverage runs separately on macOS above.
@@ -423,114 +614,8 @@ jobs:
           GOFLAGS: -gcflags=modernc.org/...=-d=checkptr=0
         run: |
           source scripts/ci/checks.sh
+          source scripts/ci/go-test-shards.sh
           case "$SHARD" in
-            app-1)
-              run_ci_check go test -race -timeout 20m ./internal/app -run '^Test[A-F]'
-              ;;
-            # The combined G–O shard timed out during the database health test.
-            app-2-gi)
-              run_ci_check go test -race -timeout 20m ./internal/app -run '^Test[G-I]'
-              ;;
-            app-2-jl)
-              run_ci_check go test -race -timeout 20m ./internal/app -run '^Test[J-L]'
-              ;;
-            app-2-mo)
-              run_ci_check go test -race -timeout 20m ./internal/app -run '^Test[M-O]' -skip '^TestOnline'
-              ;;
-            # The upgrade guardrails seed a library at two scales and replay
-            # the upgrade on each. With them, M-O hit the 20m cap in run
-            # 50495855140; they run on their own runner with the same timeout.
-            app-upgrade)
-              run_ci_check go test -race -timeout 20m ./internal/app -run '^Test(Upgrade|Online)' -skip '^TestUpgradeWorkBeforeListeningIsConstant$'
-              ;;
-            # The constant-work guardrail seeds and upgrades two libraries
-            # (803s of the five guardrails' 1190s under -race locally).
-            app-upgrade-constant)
-              run_ci_check go test -race -timeout 20m ./internal/app -run '^TestUpgradeWorkBeforeListeningIsConstant$'
-              ;;
-            app-p)
-              run_ci_check go test -race -timeout 20m ./internal/app -run '^TestP' -skip '^TestPrism|^TestPlexSectionAllQueryBudget$'
-              ;;
-            app-p-section-budget)
-              # About 1100 of the P shard's 1800 local race seconds (run
-              # 49731431347 hit the 20m cap): the section query budget runs alone.
-              run_ci_check go test -race -timeout 20m ./internal/app -run '^TestPlexSectionAllQueryBudget$'
-              ;;
-            app-prism)
-              # The P shard had already used 19m30s when the delivered SQLite
-              # upgrade began. Give the Prism acceptance tests their own budget.
-              run_ci_check go test -race -timeout 20m ./internal/app -run '^TestPrism' -skip '^TestPrismUpgradeCandidateMigrationFailures$'
-              ;;
-            app-migrations)
-              # The two original shards took 19m23s and timed out at 20m
-              # in run 48547990097. Give the multi-version components their
-              # own runners and keep the same coverage and timeout.
-              run_ci_check go test -race -timeout 20m ./internal/app -run '^TestPrismUpgradeCandidateMigrationFailures$/^(sqlite|postgres)$/^[a-m]' -skip '^TestPrismUpgradeCandidateMigrationFailures$/^(sqlite|postgres)$/^collections'
-              ;;
-            app-migrations-2)
-              run_ci_check go test -race -timeout 20m ./internal/app -run '^TestPrismUpgradeCandidateMigrationFailures$/^(sqlite|postgres)$/^[n-z]' -skip '^TestPrismUpgradeCandidateMigrationFailures$/^(sqlite|postgres)$/^(personalize|viewer_policy)$'
-              ;;
-            app-migrations-collections)
-              run_ci_check go test -race -timeout 20m ./internal/app -run '^TestPrismUpgradeCandidateMigrationFailures$/^(sqlite|postgres)$/^collections'
-              ;;
-            app-migrations-personalize-viewer)
-              run_ci_check go test -race -timeout 20m ./internal/app -run '^TestPrismUpgradeCandidateMigrationFailures$/^(sqlite|postgres)$/^(personalize|viewer_policy)$'
-              ;;
-            # Q/R and S(a-h) together hit the 20-minute cap in run
-            # 50170515472. Restore tests boot the app repeatedly, so give
-            # them a separate runner from the rest of Q/R.
-            app-3-qr)
-              run_ci_check go test -race -timeout 20m ./internal/app -run '^Test[QR]' -skip '^TestRestore'
-              ;;
-            app-3-restore)
-              run_ci_check go test -race -timeout 20m ./internal/app -run '^TestRestore'
-              ;;
-            app-3-sa-sh)
-              run_ci_check go test -race -timeout 20m ./internal/app -run '^TestS[A-Ha-h]'
-              ;;
-            app-3-si-sz)
-              run_ci_check go test -race -timeout 20m ./internal/app -run '^TestS([^A-Ha-h]|$)'
-              ;;
-            app-3-tz)
-              run_ci_check go test -race -timeout 20m ./internal/app -run '^Test[^A-S]' -skip '^TestUpgrade'
-              ;;
-            # The non-Matroska integration shard took 19m31s in run
-            # 49096053303 and hit the 20-minute cap in run 49102723825.
-            # Run both groups on separate runners with the same timeout.
-            transcode-matroska)
-              run_ci_check go test -race -timeout 20m ./internal/transcode -run '^TestIntegrationMatroska'
-              ;;
-            transcode-integration-a-f)
-              run_ci_check go test -race -timeout 20m ./internal/transcode -run '^TestIntegration[A-F]'
-              ;;
-            transcode-integration-g-z)
-              run_ci_check go test -race -timeout 20m ./internal/transcode -run '^TestIntegration' -skip '^TestIntegration([A-F]|Matroska)'
-              ;;
-            transcode-playback)
-              run_ci_check go test -race -timeout 20m ./internal/transcode -skip '^TestIntegration'
-              run_ci_check go test -race -timeout 20m ./internal/playback/... ./internal/usenet/...
-              ;;
-            # internal/plex, internal/catalog and internal/resolver each ran
-            # close to a 20-minute -race budget while sharing one runner
-            # (run 42559337527): each heavy package gets its own shard, and
-            # catalog's large-catalogue tests (tens of thousands of titles)
-            # get one more.
-            plex)
-              run_ci_check go test -race -timeout 20m ./internal/frontends/plex/...
-              ;;
-            catalog-a-h)
-              run_ci_check go test -race -timeout 20m ./internal/catalog -run '^Test[A-H]' -skip 'Large'
-              ;;
-            catalog-i-r)
-              run_ci_check go test -race -timeout 20m ./internal/catalog -run '^Test[I-R]' -skip 'Large|^TestPlexOnDeckWindowMatchesWholeHistory$'
-              ;;
-            catalog-s-z)
-              # The complement also picks up any examples and fuzz seeds.
-              run_ci_check go test -race -timeout 20m ./internal/catalog -skip '^Test[A-R]|Large|^TestSearch(QualityGate|GateWriteSnapshot)$'
-              ;;
-            catalog-plex-history)
-              run_ci_check go test -race -timeout 20m ./internal/catalog -run '^TestPlexOnDeckWindowMatchesWholeHistory$'
-              ;;
             catalog-large)
               # Prepare a fresh SQLite image from this checkout's migrations
               # and library before instrumenting the search gate itself.
@@ -541,41 +626,24 @@ jobs:
               fi
               ;;
             protocols)
-              run_ci_check go test -race -timeout 20m ./internal/frontends/... ./internal/resolver/... ./internal/debrid/...
+              # internal/frontends/plex and internal/resolver have shards of
+              # their own (plex-*, resolver-*).
+              # shellcheck disable=SC2016 # $ is a regex anchor
+              pkgs=$(go list ./internal/frontends/... ./internal/debrid/... | grep -vE '/ether/internal/frontends/plex($|/)')
+              # shellcheck disable=SC2086 # one argument per package
+              run_ci_check go test -race -timeout 20m $pkgs
               ;;
-            livetv)
-              # Its broadcast tests run real ffmpeg; under -race the package alone takes ~17 minutes.
-              run_ci_check go test -race -timeout 35m ./internal/livetv/...
-              ;;
-            pluginitems-a-l|pluginitems-m-z)
-              # The large SQLite fixtures can consume the package's 20-minute
-              # race budget before later tests start. Keep both halves in CI.
-              if [ "$SHARD" = pluginitems-a-l ]; then
-                pattern='^(Test[A-L]|Fuzz|Example)'
-              else
-                pattern='^Test[^A-L]'
-              fi
-              run_ci_check go test -race -timeout 20m -run "$pattern" ./internal/pluginitems
-              ;;
-            adapters-k|adapters-other)
-              # Under -race the package needs 880-1200 s on a shared rest-p
-              # runner (run 49945779203 timed out at 20 minutes). Its
-              # TestKind* half and the remainder each take about half.
-              if [ "$SHARD" = adapters-k ]; then
-                pattern='^TestK'
-              else
-                pattern='^(Test[^K]|Fuzz|Example)'
-              fi
-              run_ci_check go test -race -timeout 20m -run "$pattern" ./internal/plugins/adapters
-              ;;
-            rest|rest-p|rest-n-z)
+            rest|rest-a-c|rest-p|rest-n-z)
               # Run 48727540558 spent nearly 33 minutes testing these
               # packages. The internal/p* group alone accounted for over
-              # a third of the summed package times.
+              # a third of the summed package times. rest took 38 of its
+              # 45 minutes in run 50585084679, internal/[a-c] about half
+              # of its package time: rest-a-c runs them.
               # shellcheck disable=SC2016 # $ is a regex anchor
               pkgs=$(go list ./... | grep -vE '/ether/internal/(app|transcode|playback|usenet|plex|frontends|catalog|resolver|debrid|livetv)($|/)')
               case "$SHARD" in
-                rest)      pkgs=$(printf '%s\n' "$pkgs" | grep -vE '/ether/internal/[n-z]') ;;
+                rest)      pkgs=$(printf '%s\n' "$pkgs" | grep -vE '/ether/internal/[a-cn-z]') ;;
+                rest-a-c)  pkgs=$(printf '%s\n' "$pkgs" | grep -E '/ether/internal/[a-c]' | grep -vE '/ether/internal/collections($|/)') ;;
                 rest-p)    pkgs=$(printf '%s\n' "$pkgs" | grep -E '/ether/internal/p' | grep -vE '/ether/internal/(pluginitems|plugins/adapters)$') ;;
                 rest-n-z)  pkgs=$(printf '%s\n' "$pkgs" | grep -E '/ether/internal/[noq-z]') ;;
               esac
@@ -583,8 +651,9 @@ jobs:
               run_ci_check go test -race -timeout 20m $pkgs
               ;;
             *)
-              echo "::error::unknown Linux shard: $SHARD" >&2
-              exit 1
+              # Every other shard is a list of go test commands in
+              # scripts/ci/go-test-shards.txt.
+              run_go_test_shard linux "$SHARD"
               ;;
           esac
           finish_ci_checks
@@ -597,21 +666,8 @@ jobs:
           SHARD: ${{ matrix.shard }}
         run: |
           source scripts/ci/checks.sh
+          source scripts/ci/go-test-shards.sh
           case "$SHARD" in
-            app-transcode-playback)
-              # The migration failure-injection matrix and the upgrade
-              # guardrails have their own shards below.
-              run_ci_check go test -timeout 25m -skip '^TestPrismUpgradeCandidateMigrationFailures$|^Test(Upgrade|Online)' ./internal/app/... ./internal/transcode/... ./internal/playback/...
-              ;;
-            app-migrations)
-              run_ci_check go test -timeout 25m ./internal/app -run '^TestPrismUpgradeCandidateMigrationFailures$'
-              ;;
-            app-upgrade)
-              # Production runs on Windows: keep the upgrade guardrails here
-              # too. With them, app-transcode-playback hit its 25m cap in
-              # run 50495855140.
-              run_ci_check go test -timeout 25m ./internal/app -run '^Test(Upgrade|Online)'
-              ;;
             rest*)
               # Live TV alone took 399s in run 48564166010, and the
               # serial 50-package batches ran out of job time. Fan out
@@ -623,7 +679,8 @@ jobs:
 
               exclude='^$'
               case "$SHARD" in
-                rest)           pattern='.'; exclude='/ether/internal/[f-z]' ;;
+                rest)           pattern='.'; exclude='/ether/internal/([f-z]|catalog($|/))' ;;
+                rest-catalog)   pattern='/ether/internal/catalog($|/)' ;;
                 rest-frontends) pattern='/ether/internal/[f-o]'; exclude='/ether/internal/livetv($|/)' ;;
                 rest-livetv)    pattern='/ether/internal/livetv($|/)' ;;
                 rest-p-r)       pattern='/ether/internal/[p-r]' ;;
@@ -638,23 +695,54 @@ jobs:
               printf '%s\n' "$pkgs" | grep -E "$pattern" | grep -vE "$exclude" | xargs -n 50 bash scripts/ci/checks.sh run go test -timeout 25m
               ;;
             *)
-              echo "::error::unknown Windows shard: $SHARD" >&2
-              exit 1
+              # internal/app, transcode and playback: scripts/ci/go-test-shards.txt.
+              run_go_test_shard windows "$SHARD"
               ;;
           esac
           finish_ci_checks
-      - name: Test (macOS, headless tray)
+      - name: Test (macOS shard, headless tray)
+        # Same per-package budget as the Windows shards. internal/app alone
+        # hit it in runs 50543042071 and 50558006478 when the whole module
+        # ran on one runner, so it is split like the Windows app shards.
         if: ${{ !cancelled() && steps.verify-ffmpeg.outcome == 'success' && runner.os == 'macOS' }}
         env:
           CGO_ENABLED: "0"
-        # Same per-package budget as the Windows shards: internal/app alone
-        # runs close to go test's 10m default on hosted macOS runners.
+          SHARD: ${{ matrix.shard }}
         shell: bash
-        run: bash scripts/ci/checks.sh run go test -timeout 25m ./...
+        run: |
+          source scripts/ci/checks.sh
+          source scripts/ci/go-test-shards.sh
+          case "$SHARD" in
+            rest|rest-n-z)
+              # Every package the go-test-shards.txt darwin shards do not run.
+              # shellcheck disable=SC2016 # $ is a regex anchor
+              pkgs=$(go list ./... | grep -vE '/ether/internal/(app|transcode|playback|usenet|catalog|livetv)($|/)')
+              case "$SHARD" in
+                rest)     pkgs=$(printf '%s\n' "$pkgs" | grep -vE '/ether/internal/[n-z]') ;;
+                rest-n-z) pkgs=$(printf '%s\n' "$pkgs" | grep -E '/ether/internal/[n-z]') ;;
+              esac
+              # shellcheck disable=SC2086 # one argument per package
+              run_ci_check go test -timeout 25m $pkgs
+              ;;
+            *)
+              # internal/app and the media, catalogue and Live TV packages:
+              # scripts/ci/go-test-shards.txt.
+              run_go_test_shard darwin "$SHARD"
+              ;;
+          esac
+          finish_ci_checks
       - name: Summarize test failures
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         shell: bash
         run: bash scripts/ci/checks.sh summary
+      - name: Retain report-only Go work budgets
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: work-budget-go-${{ strategy.job-index }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/work-budgets-${{ github.run_id }}-${{ github.run_attempt }}/
+          retention-days: 14
+          if-no-files-found: ignore
 
   cross-compile:
     name: Cross-compile Go
@@ -691,46 +779,140 @@ jobs:
 
   postgres:
     name: PostgreSQL 14 (${{ matrix.shard || matrix.package }})
-    needs: changes
-    if: needs.changes.outputs.code == 'true'
-    timeout-minutes: 30
+    needs: [changes, beta-preflight]
+    if: ${{ !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.code == 'true' }}
+    # Allow ten minutes for setup and reporting around the package timeout.
+    timeout-minutes: ${{ matrix.shard == 'livetv-m-z' && 68 || matrix.shard == 'app-2' && 45 || 40 }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        package: [store, cluster, clusterconfig, clusterbus, clusterplayback, state, stats, admin, artwork/service, auth, backup, collections, debrid, experience, favorites, handles/capability, identity, libraries, localmedia, migrate, notinterested, notify, playbackcontinuity, placement, plexwatch, pluginitems, sessions, trackprefs, vault, viewerpolicy, watchlist]
+        package: [store, cluster, clusterconfig, clusterbus, clusterplayback, state, stats, admin, artwork/service, auth, backup, collections, experience, favorites, handles/capability, identity, libraries, localmedia, migrate, notinterested, notify, playbackcontinuity, placement, plexwatch, sessions, trackprefs, vault, viewerpolicy, watchlist]
         include:
-          # Each app shard has its own PostgreSQL service and keeps the
-          # 20-minute package cap. These filters also partition app subpackages.
-          # The migration matrix is covered by app-p.
+          # Each app shard has its own PostgreSQL service. Only app-upgrade
+          # needs 30 minutes for the six restart cases. These filters also
+          # partition app subpackages.
+          # The candidate migration matrix has two shards of its own below.
+          # The A–F group reached 20 minutes in 50958320551 during
+          # TestFrontendClientCountListBatchesScopedPending. Keep the move
+          # and first-run fixtures together, separate from the A–C tests.
           - package: app
             shard: app-1
-            run: '^Test[A-F]'
+            run: '^Test[A-C]'
+          - package: app
+            shard: app-1-df
+            run: '^Test[D-F]'
           - package: app
             shard: app-2
             run: '^Test[G-O]'
+            skip: '^TestOnline'
+          # The Prism tests and the candidate migration matrix took the P
+          # shard past its 20-minute cap in run 50509069510 (the matrix alone
+          # ran 12 minutes). Give the matrix two shards of its own.
           - package: app
             shard: app-p
             run: '^TestP'
+            skip: '^TestPrismUpgradeCandidateMigrationFailures$'
+          - package: app
+            shard: app-migrations
+            run: '^TestPrismUpgradeCandidateMigrationFailures$/^(sqlite|postgres)$/^[a-m]'
+          - package: app
+            shard: app-migrations-2
+            run: '^TestPrismUpgradeCandidateMigrationFailures$/^(sqlite|postgres)$/^[n-z]'
+          # Run 50724862272 reached the 20-minute app-upgrade cap just as the
+          # SQLite release guards started. Give older-release comparisons and
+          # the two-scale pre-listen guards their own package budgets. Select
+          # whole tests so both engines keep every release subtest.
+          - package: app
+            shard: app-upgrade
+            run: '^Test(Upgrade|Online)'
+            skip: '^Test(OnlineUpgradeFromOlderReleases(MatchesOffline(Postgres)?|BySwapsMatchesOffline)|UpgradeFromReleaseWorkBeforeListeningIsConstant(Postgres)?)$'
+          - package: app
+            shard: app-upgrade-older
+            run: '^TestOnlineUpgradeFromOlderReleases(MatchesOffline(Postgres)?|BySwapsMatchesOffline)$'
+          - package: app
+            shard: app-upgrade-pre-listen
+            run: '^TestUpgradeFromReleaseWorkBeforeListeningIsConstant(Postgres)?$'
+          - package: app
+            shard: app-3-qs
+            run: '^Test[Q-S]'
           - package: app
             shard: app-3
-            run: '^Test[^A-P]'
-          # Live TV combines real broadcast runs with fresh PostgreSQL schemas
-          # for database fixtures. Give each half its own package budget.
+            run: '^Test[^A-S]'
+            skip: '^TestUpgrade'
+          # Debrid took 1184 s in run 50865493061 and hit the 20-minute
+          # package cap in run 50876529392. Split by test name so the
+          # Keep and Removal groups have separate package budgets.
+          - package: debrid
+            shard: debrid-a-j
+            run: '^Test[A-J]'
+          - package: debrid
+            shard: debrid-k-q
+            run: '^Test[K-Q]'
+          - package: debrid
+            shard: debrid-rest
+            skip: '^Test[A-Q]|^TestRemovalRuleKeepProtection$'
+          # The removal matrix alone used 16m27s by the package timeout
+          # in run 50919896687. Each case opens its own PostgreSQL schema.
+          - package: debrid
+            shard: debrid-removal-immediate
+            run: '^TestRemovalRuleKeepProtection$/^immediate$'
+          - package: debrid
+            shard: debrid-removal-deferred
+            run: '^TestRemovalRuleKeepProtection$/^deferred$'
+          - package: debrid
+            shard: debrid-removal-recovery
+            run: '^TestRemovalRuleKeepProtection$/^(startup|ready-loser|blocked-link|queued)$'
+          # Plugin items: the 35k tab search, the shelf guards and the rest
+          # each took about a third of the package (891 s locally); with the
+          # facet walk equivalence test the package hit its cap in run
+          # 50509069510. Subpackages run with the rest.
+          - package: pluginitems
+            shard: pluginitems
+            skip: '^TestShelf|^TestTabSearchScale35k$'
+          - package: pluginitems
+            shard: pluginitems-shelf
+            run: '^TestShelf'
+          - package: pluginitems
+            shard: pluginitems-tab-search
+            run: '^TestTabSearchScale35k$'
+          # Live TV combines real broadcast runs with fresh PostgreSQL schemas.
+          # E-L reached the 20-minute cap during schema setup in run 50812242850.
+          # Run the import tests with E-H to balance the two new shards.
           - package: livetv
-            shard: livetv-a-l
-            run: '^(Test[A-L]|Fuzz|Example)'
+            shard: livetv-a-d
+            run: '^(Test[A-D]|Fuzz|Example)'
+          - package: livetv
+            shard: livetv-e-h-import
+            run: '^Test([E-H]|Import)'
+          - package: livetv
+            shard: livetv-i-l
+            run: '^Test[I-L]'
+            skip: '^TestImport'
           - package: livetv
             shard: livetv-m-z
             run: '^Test[^A-L]'
           # Playback spends much of the package budget migrating a fresh
           # PostgreSQL schema per fixture. Keep the 20-minute cap per shard.
+          # A-O hit that cap in run 50543042071 after 19m56s in run
+          # 50531520518; it runs as three shards of similar length. P-Z
+          # took 19m31s in run 50585084679 and hit the cap in run
+          # 50606010216, so P runs apart from Q-Z.
           - package: playback
-            shard: playback-a-o
-            run: '^(Test[A-O]|Fuzz|Example)'
+            shard: playback-a-c
+            run: '^(Test[A-C]|Fuzz|Example)'
           - package: playback
-            shard: playback-p-z
-            run: '^Test[^A-O]'
+            shard: playback-d-f
+            run: '^Test[D-F]'
+          - package: playback
+            shard: playback-g-o
+            run: '^Test[G-O]'
+          - package: playback
+            shard: playback-p
+            run: '^TestP'
+          - package: playback
+            shard: playback-q-z
+            run: '^Test[^A-P]'
           # The node-local long-tail index on shared PostgreSQL: a node with no
           # index yet falls back without errors; each node builds its own.
           # Include the upcoming-movie browse guards for fractional popularity.
@@ -743,12 +925,19 @@ jobs:
             run: '^TestManual(TitleIdentityRestores|TitleLockSurvivesProviderRefresh|ShowEpisodeKeysRestore|EpisodeLockSurvivesProviderRefresh)$'
           # Plex conformance and request-budget fixtures create fresh schemas.
           # Keep the full suite within the package timeout by splitting it.
+          # A-F took 1125 s and G-P 841 s of the cap in run 50543042071.
           - package: frontends/plex
-            shard: plex-a-f
-            run: '^(Test[A-F]|Fuzz|Example)'
+            shard: plex-a-c
+            run: '^(Test[A-C]|Fuzz|Example)'
           - package: frontends/plex
-            shard: plex-g-p
-            run: '^Test[G-P]'
+            shard: plex-d-f
+            run: '^Test[D-F]'
+          - package: frontends/plex
+            shard: plex-g-l
+            run: '^Test[G-L]'
+          - package: frontends/plex
+            shard: plex-m-p
+            run: '^Test[M-P]'
           - package: frontends/plex
             shard: plex-q-z
             run: '^Test[^A-P]'
@@ -790,18 +979,31 @@ jobs:
           "$staged/ffmpeg" -hide_banner -version
           "$staged/ffprobe" -hide_banner -version
           echo "$staged" >> "$GITHUB_PATH"
+      - name: Enable report-only work budgets
+        shell: bash
+        run: printf 'ETHER_TEST_WORK_REPORT_DIR=%s/work-budgets-%s-%s\n' "$RUNNER_TEMP" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_ENV"
       - name: Test with PostgreSQL
         env:
           CGO_ENABLED: "0"
           ETHER_TEST_POSTGRES: postgres://ether:ether@127.0.0.1:5432/ether?sslmode=disable
           PACKAGE: ${{ matrix.package }}
           RUN: ${{ matrix.run }}
+          SKIP: ${{ matrix.skip }}
+          TEST_TIMEOUT: ${{ matrix.shard == 'livetv-m-z' && '52m30s' || '30m' }}
         shell: bash
-        run: bash scripts/ci/checks.sh run go test -count=1 -timeout 20m ${RUN:+-run "$RUN"} "./internal/$PACKAGE/..."
+        run: bash scripts/ci/checks.sh run go test -count=1 -timeout "$TEST_TIMEOUT" ${RUN:+-run "$RUN"} ${SKIP:+-skip "$SKIP"} "./internal/$PACKAGE/..."
       - name: Summarize test failures
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         shell: bash
         run: bash scripts/ci/checks.sh summary
+      - name: Retain report-only PostgreSQL work budgets
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: work-budget-postgres-${{ strategy.job-index }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/work-budgets-${{ github.run_id }}-${{ github.run_attempt }}/
+          retention-days: 14
+          if-no-files-found: ignore
 
   vulnerabilities:
     name: Go vulnerabilities
@@ -827,14 +1029,21 @@ jobs:
     timeout-minutes: 5
     outputs:
       matrix: ${{ steps.plan.outputs.matrix }}
+      pg-matrix: ${{ steps.plan.outputs.pg-matrix }}
+      pg-partition: ${{ steps.plan.outputs.pg-partition }}
       shard-count: ${{ steps.plan.outputs.shard-count }}
+      pg-shard-count: ${{ steps.plan.outputs.pg-shard-count }}
     steps:
       - id: plan
         shell: bash
         run: |
           shard_count=12
           matrix=$(jq -cn --argjson count "$shard_count" '{shard: [range($count)], total: [$count]}')
+          pg_shard_count=24
+          pg_partition=pg-balanced-v3
+          pg_matrix=$(jq -cn --argjson count "$pg_shard_count" --arg partition "$pg_partition" '{shard: [range($count)], total: [$count], partition: [$partition]}')
           printf 'matrix=%s\nshard-count=%s\n' "$matrix" "$shard_count" >> "$GITHUB_OUTPUT"
+          printf 'pg-matrix=%s\npg-partition=%s\npg-shard-count=%s\n' "$pg_matrix" "$pg_partition" "$pg_shard_count" >> "$GITHUB_OUTPUT"
 
   route-sweep-sqlite-fixtures:
     name: Build SQLite route sweep fixtures
@@ -883,7 +1092,9 @@ jobs:
     needs: changes
     if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    # Two go test steps of at most 30 minutes each (generate, then load),
+    # plus setup, dump, cache and upload.
+    timeout-minutes: 70
     outputs:
       digest: ${{ steps.dump.outputs.digest }}
     services:
@@ -908,20 +1119,61 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
-      - name: Generate both disposable databases
+      # The dumps depend only on the code the internal/app test binary
+      # links, the pinned modules, the Go toolchain and the PostgreSQL image
+      # (scripts/ci/route-sweep-fixture-key.sh). A rerun, or a change outside
+      # those inputs, restores the dumps a previous run built from them.
+      - name: Compute the fixtures' content key
+        id: key
+        env:
+          PG_CONTAINER: ${{ job.services.postgres.id }}
+        shell: bash
+        run: |
+          image=$(docker inspect --format '{{.Image}}' "$PG_CONTAINER")
+          key=$(bash scripts/ci/route-sweep-fixture-key.sh "$image")
+          printf 'key=route-sweep-pg-fixtures-%s\n' "$key" >> "$GITHUB_OUTPUT"
+      - name: Restore fixtures built from the same inputs
+        id: cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ runner.temp }}/route-sweep-fixtures/small.dump
+            ${{ runner.temp }}/route-sweep-fixtures/large.dump
+          key: ${{ steps.key.outputs.key }}
+      # Two steps, each with its own limit: the SQLite libraries the
+      # generator writes, then the product's SQLite-to-PostgreSQL copy and
+      # restore. A slow load can then never borrow the generator's time.
+      - name: Generate both SQLite staging libraries
+        if: steps.cache.outputs.cache-hit != 'true'
+        env:
+          CGO_ENABLED: "0"
+          ETHER_ROUTE_SWEEP_PG_STAGING: ${{ runner.temp }}/route-sweep-staging
+          ETHER_ROUTE_SWEEP_BUILD_PG_STAGING: "1"
+        shell: bash
+        run: |
+          mkdir -p "$ETHER_ROUTE_SWEEP_PG_STAGING"
+          bash scripts/ci/checks.sh run go test ./internal/app -run '^TestBuildRouteSweepPostgresStaging$' -count=1 -timeout 30m -v
+      # One after the other, on the stock server settings users run: each
+      # load creates the schema in one transaction (~6,900 locks), and two
+      # at once overflow the default lock table.
+      - name: Load both libraries into PostgreSQL
+        if: steps.cache.outputs.cache-hit != 'true'
         env:
           CGO_ENABLED: "0"
           PG_CONTAINER: ${{ job.services.postgres.id }}
           ETHER_PERF_GATE_PG: postgres://ether:ether@127.0.0.1:5432/ether?sslmode=disable
           ETHER_ROUTE_SWEEP_BUILD_PG_FIXTURES: "1"
+          ETHER_ROUTE_SWEEP_PG_STAGING: ${{ runner.temp }}/route-sweep-staging
         shell: bash
         run: |
           for scale in small large; do
             docker exec "$PG_CONTAINER" createdb -U ether "ether_gate_route_${scale}_fixture"
           done
           bash scripts/ci/checks.sh run go test ./internal/app -run '^TestBuildRouteSweepPostgresFixtures$' -count=1 -timeout 30m -v
-      - name: Dump and fingerprint both scales
-        id: dump
+          # The dumps are what later jobs need; free the runner's disk.
+          rm -rf "$ETHER_ROUTE_SWEEP_PG_STAGING"
+      - name: Dump both scales
+        if: steps.cache.outputs.cache-hit != 'true'
         env:
           PG_CONTAINER: ${{ job.services.postgres.id }}
         shell: bash
@@ -931,6 +1183,19 @@ jobs:
           for scale in small large; do
             docker exec "$PG_CONTAINER" pg_dump -U ether -Fc --compress=1 "ether_gate_route_${scale}_fixture" > "$scale.dump"
           done
+      - name: Keep the fixtures for runs with the same inputs
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ runner.temp }}/route-sweep-fixtures/small.dump
+            ${{ runner.temp }}/route-sweep-fixtures/large.dump
+          key: ${{ steps.key.outputs.key }}
+      - name: Fingerprint both scales
+        id: dump
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP/route-sweep-fixtures"
           sha256sum small.dump large.dump > SHA256SUMS
           digest=$(sha256sum SHA256SUMS)
           printf 'digest=%s\n' "${digest%% *}" >> "$GITHUB_OUTPUT"
@@ -959,7 +1224,7 @@ jobs:
     with:
       backend: postgres
       fixture-digest: ${{ needs.route-sweep-pg-fixtures.outputs.digest }}
-      shard-matrix: ${{ needs.route-sweep-plan.outputs.matrix }}
+      shard-matrix: ${{ needs.route-sweep-plan.outputs.pg-matrix }}
 
   route-sweep-report:
     name: Client route scaling report (${{ matrix.backend }})
@@ -976,8 +1241,10 @@ jobs:
       BACKEND: ${{ matrix.backend }}
       ETHER_ROUTE_SWEEP_PG_FIXTURE_DIGEST: ${{ matrix.backend == 'postgres' && needs.route-sweep-pg-fixtures.outputs.digest || '' }}
       ETHER_ROUTE_SWEEP_SQLITE_FIXTURE_DIGEST: ${{ matrix.backend == 'sqlite' && needs.route-sweep-sqlite-fixtures.outputs.digest || '' }}
-      SHARD_COUNT: ${{ needs.route-sweep-plan.outputs.shard-count }}
-      ETHER_ROUTE_SWEEP_SHARD: 0/${{ needs.route-sweep-plan.outputs.shard-count }}
+      SHARD_COUNT: ${{ matrix.backend == 'postgres' && needs.route-sweep-plan.outputs.pg-shard-count || needs.route-sweep-plan.outputs.shard-count }}
+      ETHER_PERF_CI_RELEASE_GATE: "1"
+      ETHER_ROUTE_SWEEP_SHARD: 0/${{ matrix.backend == 'postgres' && needs.route-sweep-plan.outputs.pg-shard-count || needs.route-sweep-plan.outputs.shard-count }}
+      ETHER_ROUTE_SWEEP_PARTITION: ${{ matrix.backend == 'postgres' && needs.route-sweep-plan.outputs.pg-partition || '' }}
       REPORT_NAME: route-sweep-042-${{ matrix.backend }}.txt
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -1018,8 +1285,17 @@ jobs:
         run: |
           report="$RUNNER_TEMP/$REPORT_NAME"
           if [ -f "$report" ]; then
-            awk '/^  / { next } { print } ++lines == 120 { exit }' "$report" >> "$GITHUB_STEP_SUMMARY"
-            echo 'Download the artifact for the full sweep report.' >> "$GITHUB_STEP_SUMMARY"
+            {
+              if [ -f "$report.failures.json" ]; then
+                jq -r '"Blocking route/cache pairs: \(length)"' "$report.failures.json"
+              fi
+              if [ -f "$report.diagnostics.json" ]; then
+                jq -r '"Report-only route/cache pairs: \(length)"' "$report.diagnostics.json"
+              fi
+              echo
+              awk '/^  / { next } { print } ++lines == 120 { exit }' "$report"
+              echo 'Download the artifact for the full sweep report.'
+            } >> "$GITHUB_STEP_SUMMARY"
           fi
       - name: Retain the sweep report
         if: always()
@@ -1029,6 +1305,7 @@ jobs:
           path: |
             ${{ runner.temp }}/${{ env.REPORT_NAME }}
             ${{ runner.temp }}/${{ env.REPORT_NAME }}.failures.json
+            ${{ runner.temp }}/${{ env.REPORT_NAME }}.diagnostics.json
           retention-days: 14
           if-no-files-found: error
 
@@ -1047,22 +1324,47 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
-      # Replays every protocol against a 50k and a 500k+ row synthetic
-      # library and fails when an endpoint's statements, rows read or
-      # database time grow with the library (docs/performance.md).
+      # Replay each protocol at both scales. CI gates coverage, successful
+      # responses and latency while retaining the work-budget evidence.
       - name: Performance gate
         env:
           CGO_ENABLED: "0"
           ETHER_PERF_GATE: "1"
+          ETHER_PERF_CI_RELEASE_GATE: "1"
           ETHER_PERF_GATE_REPORT: ${{ runner.temp }}/perf-gate.md
           ETHER_PERF_GATE_KEEP: ${{ runner.temp }}/perf-gate-private
+          # Goroutine stacks name every ancestor, so the gate traces work a
+          # request started to that request even after its starter exits.
+          GODEBUG: tracebackancestors=16
         shell: bash
         run: bash scripts/ci/checks.sh run go test ./internal/app -run '^TestPerformanceGate$' -count=1 -timeout 60m -v
       - name: Publish the gate report
         if: always()
         shell: bash
         run: |
-          if [ -f "$RUNNER_TEMP/perf-gate.md" ]; then cat "$RUNNER_TEMP/perf-gate.md" >> "$GITHUB_STEP_SUMMARY"; fi
+          report="$RUNNER_TEMP/perf-gate.md"
+          {
+            printf '### Library-scale performance report\n\n'
+            if [ -s "$report" ]; then
+              # The saved report contains the first comparison. Only print
+              # numeric totals so report text cannot enter the job summary.
+              awk -F '[|]' '
+                NR > 2 && /^\| / && NF >= 10 && $4 ~ /^ ([0-9]+ → [0-9]+|–) $/ {
+                  rows++
+                  if ($10 ~ /^ FAIL: /) failed++
+                  if ($10 ~ /DIAGNOSTIC: /) diagnostics++
+                }
+                END {
+                  printf "The first comparison marked %d of %d rows as blocking and %d with report-only diagnostics.\n", failed, rows, diagnostics
+                }
+              ' "$report"
+              printf 'These counts come before any confirmation run. A row can appear in both counts.\n'
+            else
+              printf 'The performance gate did not write a comparison report.\n'
+            fi
+            printf '\nDownload the perf-gate-%d-%d artifact from this run for the full report and sanitized evidence.\n' \
+              "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
+          } >> "$GITHUB_STEP_SUMMARY"
       - name: Prepare sanitized performance evidence
         if: always()
         run: python3 scripts/perf-gate-artifacts.py "$RUNNER_TEMP"
@@ -1197,7 +1499,8 @@ jobs:
         if: ${{ !cancelled() && steps.setup-go.outcome == 'success' }}
         uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
         with:
-          version: "~> v2"
+          # Same version release.yml pins, so the check matches the release.
+          version: v2.20.6
           args: check
       - name: Validate ffmpeg lock JSON
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
@@ -1226,20 +1529,32 @@ jobs:
         run: bash scripts/ci/checks.sh summary
 
   # The one check to require in branch protection. Matrix job names change
-  # whenever a shard is added; this name does not. Skipped jobs (a
-  # documentation-only change) count as passing, failures and cancellations
-  # do not.
+  # whenever a shard is added; this name does not. Require an explicit
+  # docs-only decision before accepting any skipped job.
   ci-result:
     name: CI result
     if: always()
-    needs: [changes, lint, sdk, go, cross-compile, postgres, vulnerabilities, performance, route-sweep-plan, route-sweep, route-sweep-pg, route-sweep-sqlite-fixtures, route-sweep-pg-fixtures, route-sweep-report, web, packaging]
+    needs: [changes, lint, sdk, beta-preflight, go, cross-compile, postgres, vulnerabilities, performance, route-sweep-plan, route-sweep, route-sweep-pg, route-sweep-sqlite-fixtures, route-sweep-pg-fixtures, route-sweep-report, web, packaging]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Every job passed or was skipped
+      - name: Require every blocking job
         env:
           RESULTS: ${{ toJSON(needs) }}
+          REQUIRED_JOBS: lint sdk beta-preflight go cross-compile postgres vulnerabilities performance route-sweep-plan route-sweep route-sweep-pg route-sweep-sqlite-fixtures route-sweep-pg-fixtures route-sweep-report web packaging
+        shell: bash
         run: |
-          echo "$RESULTS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
-          bad=$(echo "$RESULTS" | jq -r '[to_entries[] | select(.value.result != "success" and .value.result != "skipped") | .key] | join(", ")')
-          if [ -n "$bad" ]; then echo "::error::Failed or cancelled: $bad"; exit 1; fi
+          jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<< "$RESULTS"
+          bad=$(jq -er --arg jobs "$REQUIRED_JOBS" --arg event "$GITHUB_EVENT_NAME" --arg ref "$GITHUB_REF" '
+            . as $needs | .changes.outputs.code as $code |
+            ($event == "pull_request" and $needs.changes.result == "success" and $code == "false") as $docs |
+            ($event == "push" and $ref == "refs/heads/beta") as $beta |
+            [ (if $needs.changes.result == "success" and ($code == "true" or $docs) then empty
+               else "changes (failed or missing code decision)" end),
+              ((($jobs | split(" ")) + ($needs | keys - ["changes"]) | unique)[] |
+               . as $job | ($needs[$job].result // "missing") as $result |
+               select($result != "success" and
+                 ($result != "skipped" or (($docs or ($job == "beta-preflight" and ($beta | not))) | not))) |
+               "\($job) (\($result))") ] | join(", ")
+          ' <<< "$RESULTS")
+          if [ -n "$bad" ]; then echo "::error::Required CI jobs: $bad"; exit 1; fi

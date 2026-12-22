@@ -223,6 +223,7 @@ func (s *Service) StartCatchUp(ctx context.Context, u *core.User, req CatchUpReq
 	}
 	s.nextSubscription++
 	ss := &session{
+		velaLive:      velaDirectLivePlayback(ctx, info.ID, c),
 		tuneStartedAt: now, archiveInput: true, ephemeral: true, streamGrant: newMediaGrant(ctx), user: *u, caps: caps, last: now,
 		info: SessionInfo{ID: info.ID, SubscriptionID: s.nextSubscription, ActivityID: liveSessionID(),
 			ClientSessionID: clientSessionID, UserID: u.ID, Channel: c, StartedAt: now},
@@ -517,7 +518,7 @@ func (c *catchUpSession) openRange(s *Service, ss *session) core.ArchiveRangeOpe
 
 func (s *Service) catchUpSourceError(ctx context.Context, source string, err error) error {
 	if errors.Is(err, ErrProviderBusy) {
-		return s.wrapProviderConnectionCap(source, err)
+		return s.wrapProviderConnectionCap(ctx, source, err)
 	}
 	if ctx.Err() != nil {
 		return ctx.Err()
@@ -772,7 +773,11 @@ func (s *Service) TouchLiveSession(ctx context.Context, u *core.User, id string)
 	}
 	ss.mu.Lock()
 	archive := ss.catchUp
+	var observed *core.VelaLivePlayback
 	if !ss.closed {
+		if s.acceptVelaLivePlayback(ctx, ss) {
+			observed = ss.velaLive
+		}
 		ss.lastControl = s.clockNow()
 		if report := core.LiveAudioShaping(ctx); report != nil && (ss.audioShaping == nil || report.Sequence > ss.audioShaping.Sequence) {
 			ss.audioShaping = report
@@ -783,6 +788,14 @@ func (s *Service) TouchLiveSession(ctx context.Context, u *core.User, id string)
 		}
 	}
 	ss.mu.Unlock()
+	if observed != nil {
+		if registry, ok := s.o.Playback.(interface{ RefreshLiveActivity(context.Context) }); ok {
+			registry.RefreshLiveActivity(ctx)
+		}
+		if observed.SessionID != "" {
+			s.emitDirectVelaPlayback(ctx, ss, "SessionUpdated", observed)
+		}
+	}
 	if archive != nil {
 		archive.touchOutput()
 		for _, prior := range archive.previous {

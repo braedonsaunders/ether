@@ -339,3 +339,21 @@ type providerAuthError struct {
 func (e *providerAuthError) Error() string {
 	return "source refused the credentials (HTTP " + strconv.Itoa(e.StatusCode) + ")"
 }
+
+// ChannelSourceNames returns the source name of each channel whose channel
+// and source are already in memory. It runs no query; channels it can't name
+// are left out.
+func (s *Service) ChannelSourceNames(channelIDs []string) map[string]string {
+	out := map[string]string{}
+	for _, id := range channelIDs {
+		if _, done := out[id]; done {
+			continue
+		}
+		if c, ok := s.cachedChannelByID(id); ok {
+			if name := s.cachedSourceName(c.SourceID); name != "" {
+				out[id] = name
+			}
+		}
+	}
+	return out
+}

@@ -1,6 +1,7 @@
 package frontend
 
 import (
+	"context"
 	"net/http"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -13,6 +14,12 @@ var WithHLSCopyDelivery = core.WithHLSCopyDelivery
 // TrackEncodedResponse meters the media response against its source playback ID.
 func TrackEncodedResponse(w http.ResponseWriter, r *http.Request, playback Playback, playID string) (http.ResponseWriter, func()) {
 	if r.Method == http.MethodGet && playID != "" {
+		if tracker, ok := playback.(interface {
+			TrackEncodedDeliveryContext(context.Context, string) (func(int), func())
+		}); ok {
+			record, finish := tracker.TrackEncodedDeliveryContext(r.Context(), playID)
+			return MeterMediaResponse(w, record), finish
+		}
 		if tracker, ok := playback.(interface {
 			TrackEncodedDelivery(string) (func(int), func())
 		}); ok {

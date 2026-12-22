@@ -239,7 +239,7 @@ func TestBrowseFilterNegationAndOperators(t *testing.T) {
 	}
 
 	// Verify EXPLAIN uses indexes for credit/genre/country filters.
-	where, args, err := c.browseWhere(core.Filter{
+	where, args, err := c.browseWhere(ctx, core.Filter{
 		Type:             core.TypeMovie,
 		ExcludeGenres:    []string{"Drama"},
 		ExcludeCountries: []string{"United States of America"},

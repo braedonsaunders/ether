@@ -181,22 +181,15 @@ func (s *Server) buildLiveDiscovery(ctx context.Context, viewer *frontend.User) 
 		addBucket(f.Identifier, f.Title, liveProviderPath+"/watchnow/categories/"+f.Identifier)
 	}
 	addBucket("tonight", "On Tonight", liveProviderPath+"/watchnow/tonight")
-	// Each batch temporarily holds at most 32 channels' guide. Retained entries
-	// and buckets have hard caps; a 10,000-channel guide is never materialized.
-	for start := 0; start < len(cs); start += 32 {
-		if err := ctx.Err(); err != nil {
+	// Merge one projection batch at a time. Retained entries and buckets have
+	// hard caps, even when several batches share a guide read.
+	for batch, err := range liveGuideBatches(ctx, live, viewer, now, now.Add(26*time.Hour), cs) {
+		if err != nil {
 			return nil, err
 		}
-		chunk := cs[start:min(start+32, len(cs))]
-		ids := make([]string, len(chunk))
-		channels := map[string]frontend.LiveTVChannel{}
-		for i, c := range chunk {
-			ids[i] = c.ID
+		channels := make(map[string]frontend.LiveTVChannel, len(batch.channels))
+		for _, c := range batch.channels {
 			channels[c.ID] = c
-		}
-		ps, e := live.GuideForChannels(ctx, viewer, now, now.Add(26*time.Hour), ids)
-		if e != nil {
-			return nil, e
 		}
 		found := map[string]bool{}
 		appendItem := func(id string, p frontend.LiveTVProgramme) {
@@ -217,7 +210,7 @@ func (s *Server) buildLiveDiscovery(ctx context.Context, viewer *frontend.User) 
 				out.buckets[at].items = append(out.buckets[at].items, p)
 			}
 		}
-		for _, p := range ps {
+		for _, p := range batch.programmes {
 			c, ok := channels[p.ChannelID]
 			if !ok || !p.End.After(now) {
 				continue
@@ -254,7 +247,7 @@ func (s *Server) buildLiveDiscovery(ctx context.Context, viewer *frontend.User) 
 				appendItem("tonight", p)
 			}
 		}
-		for _, c := range chunk {
+		for _, c := range batch.channels {
 			if !found[c.ID] {
 				appendItem("all", frontend.LiveTVProgramme{ChannelID: c.ID})
 			}

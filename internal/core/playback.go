@@ -402,6 +402,8 @@ type PlaybackSourceDisplay struct {
 	ReleaseID    string `json:"releaseId,omitempty"`
 	ReleaseName  string `json:"releaseName,omitempty"`
 	SourceOrigin string `json:"sourceOrigin,omitempty"`
+	// SourceKind is nil when unobserved and points to "" for other transports.
+	SourceKind *string `json:"sourceKind,omitempty"`
 }
 
 type PlaybackArchive struct {
@@ -411,8 +413,10 @@ type PlaybackArchive struct {
 
 type PlaySession struct {
 	// StartupMediaServed reports source media or a complete encoded media segment.
-	StartupMediaServed bool   `json:"-"`
-	LiveGenres         string `json:"-"` // Normalized guide genres when the channel was tuned.
+	StartupMediaServed bool `json:"-"`
+	// VelaLive contains accepted player telemetry for the Plex projection.
+	VelaLive   *VelaLivePlayback `json:"-"`
+	LiveGenres string            `json:"-"` // Normalized guide genres when the channel was tuned.
 	// InputFailure is the last source or encoder failure that interrupted this play.
 	InputFailure string `json:"-"`
 	// DeliveredOutput describes the most recent output that served media.
@@ -464,6 +468,9 @@ type PlaySession struct {
 	Source          MediaSource // swaps on failover; read through Playback.Source
 	Info            MediaInfo
 	StartedAt       time.Time
+
+	// SourceGeneration identifies the exact local source snapshot.
+	SourceGeneration int `json:"-"`
 
 	// Status for the admin dashboard and /status/sessions, filled on the
 	// snapshots Playback returns.
@@ -531,6 +538,12 @@ type PlaySession struct {
 	// debrid service, such as "Real-Debrid" (additive).
 	Origin        string `json:"origin,omitempty"`
 	SourceIndexer string `json:"sourceIndexer,omitempty"`
+	// SourceServedBytes is the source data this session's reads obtained,
+	// each article once, and SourceCachedBytes the part of it that came from
+	// the cache rather than from Origin: stored earlier, or fetched for
+	// another viewer of the same file (core.SessionSourceReporter; additive).
+	SourceServedBytes int64 `json:"sourceServedBytes,omitempty"`
+	SourceCachedBytes int64 `json:"sourceCachedBytes,omitempty"`
 	// UsenetSlot is populated by the cluster registry for admission on peers.
 	UsenetSlot *bool `json:"usenetSlot,omitempty"`
 	// DownFailovers counts speed-driven swaps to a lower-bitrate release
@@ -668,6 +681,42 @@ func (s *PlaySession) SourcePosition(client time.Duration) time.Duration {
 
 type playbackProbeKey struct{}
 
+type plexDecisionKey struct{}
+
+// WithPlexDecision marks source negotiation before a Plex client asks for delivery.
+func WithPlexDecision(ctx context.Context, head bool) context.Context {
+	return context.WithValue(ctx, plexDecisionKey{}, head)
+}
+
+func PlexDecision(ctx context.Context) bool {
+	_, ok := ctx.Value(plexDecisionKey{}).(bool)
+	return ok
+}
+
+func PlexDecisionHEAD(ctx context.Context) bool {
+	return ctx.Value(plexDecisionKey{}) == true
+}
+
+type plexDecisionHistoryKey struct{}
+
+// WithPlexDecisionHistory gives a prepared source ownership of its resolver
+// history. The source can publish it when a player actually starts delivery.
+func WithPlexDecisionHistory(ctx context.Context, retain func(func())) context.Context {
+	return context.WithValue(ctx, plexDecisionHistoryKey{}, retain)
+}
+
+// RetainPlexDecisionHistory reports whether persistence belongs to the
+// prepared source. Decision-only lookups without a source have no play history.
+func RetainPlexDecisionHistory(ctx context.Context, publish func()) bool {
+	if !PlexDecision(ctx) {
+		return false
+	}
+	if retain, ok := ctx.Value(plexDecisionHistoryKey{}).(func(func())); ok {
+		retain(publish)
+	}
+	return true
+}
+
 // WithPlaybackProbe identifies a metadata-only request for attempt accounting.
 func WithPlaybackProbe(ctx context.Context) context.Context {
 	return context.WithValue(ctx, playbackProbeKey{}, true)
@@ -716,6 +765,10 @@ type PlayExperience struct {
 	// measure from its first request to its first picture.
 	RequestedAt time.Time `json:"requestedAt,omitzero"`
 	PicturedAt  time.Time `json:"picturedAt,omitzero"`
+	// NewPlayAt is set when the viewer pressed Play again on this session
+	// after an attempt that never showed a picture. RequestedAt then dates
+	// from this Play; earlier requests belong to the abandoned attempt.
+	NewPlayAt time.Time `json:"newPlayAt,omitzero"`
 	// StartPaused is the reported pause time preceding the first picture.
 	StartPaused time.Duration `json:"startPaused,omitempty"`
 	// StartFailure is the reported reason an attempt failed before its first picture.

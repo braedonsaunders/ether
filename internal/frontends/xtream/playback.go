@@ -72,9 +72,8 @@ func (i *instance) play(w http.ResponseWriter, r *http.Request, l login) {
 			http.NotFound(w, r)
 			return
 		}
-		// Playing an item opens it directly: a title the catalogue no longer
-		// stores (a tier migration removed it, or the client kept its id)
-		// is fetched and stored before the answer, as VOD info does.
+		// Play opens the item directly, as VOD info does: a title the catalogue
+		// no longer stores (tier migration, kept id) is fetched and stored first.
 		detail, err := i.host.Experience.Item(frontend.WithColdDetail(ctx, key), frontend.ItemRequest{Viewer: l.viewer, Device: l.device, Key: frontend.RatingKey(key)})
 		if err != nil || kind == "movie" && detail.Title.Type != "movie" || kind == "series" && detail.Title.Type != "episode" && !frontend.RatingKey(key).IsLocalFileKey() {
 			http.NotFound(w, r)

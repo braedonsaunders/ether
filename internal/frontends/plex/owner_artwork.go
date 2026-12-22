@@ -28,6 +28,9 @@ func artworkChoiceBase(key frontend.RatingKey, kind string) string {
 	if kind == frontend.ImageBackdrop {
 		element = "art"
 	}
+	if kind == frontend.ImageLogo {
+		element = "clearLogo"
+	}
 	return "/library/metadata/" + key.String() + "/" + element
 }
 
@@ -165,9 +168,13 @@ func (s *Server) handleOwnerArtwork(w http.ResponseWriter, r *http.Request) {
 	leaf := r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:]
 	if leaf == "art" || leaf == "arts" {
 		kind = frontend.ImageBackdrop
+	} else if leaf == "clearLogo" || leaf == "clearLogos" || leaf == "logo" {
+		kind = frontend.ImageLogo
 	} else if leaf != "poster" && leaf != "posters" {
 		writeHTTPError(w, 400)
 		return
+	} else if key.Kind() == frontend.KindEpisode {
+		kind = frontend.ImageStill
 	}
 	if err != nil || !ok {
 		writeHTTPError(w, 404)
@@ -216,7 +223,7 @@ func (s *Server) handleOwnerArtwork(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) ownerArtworkCandidates(w http.ResponseWriter, r *http.Request) {
-	if !strings.HasSuffix(r.URL.Path, "/posters") && !strings.HasSuffix(r.URL.Path, "/arts") {
+	if !strings.HasSuffix(r.URL.Path, "/posters") && !strings.HasSuffix(r.URL.Path, "/arts") && !strings.HasSuffix(r.URL.Path, "/clearLogos") {
 		writeHTTPError(w, 404)
 		return
 	}
@@ -227,8 +234,13 @@ func (s *Server) ownerArtworkCandidates(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	kind := frontend.ImagePoster
-	if strings.HasSuffix(r.URL.Path, "/arts") {
+	switch {
+	case strings.HasSuffix(r.URL.Path, "/arts"):
 		kind = frontend.ImageBackdrop
+	case strings.HasSuffix(r.URL.Path, "/clearLogos"):
+		kind = frontend.ImageLogo
+	case key.Kind() == frontend.KindEpisode:
+		kind = frontend.ImageStill
 	}
 	req := ownerArtworkRequest(r, key)
 	images, _, err := art.List(artworkChoiceContext(r.Context(), kind), req)
@@ -256,8 +268,13 @@ func (s *Server) ownerArtworkCandidates(w http.ResponseWriter, r *http.Request) 
 
 func (s *Server) serveArtworkChoice(w http.ResponseWriter, r *http.Request, key frontend.RatingKey, element, tag string) {
 	kind := frontend.ImagePoster
-	if element == "art" {
+	switch {
+	case element == "art":
 		kind = frontend.ImageBackdrop
+	case element == "clearLogo":
+		kind = frontend.ImageLogo
+	case key.Kind() == frontend.KindEpisode:
+		kind = frontend.ImageStill
 	}
 	art := s.getHost().Artwork
 	req := ownerArtworkRequest(r, key)

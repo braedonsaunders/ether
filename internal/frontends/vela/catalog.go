@@ -126,7 +126,22 @@ func titleWireForShow(t frontend.Title, regions []string, showKey frontend.Ratin
 			out["libraryId"] = strconv.FormatInt(int64(t.LibraryID), 10)
 		}
 	}
-	if t.KindPresentation != nil {
+	if t.IsPersonalHomeVideo() {
+		// The client reads an explicit action list for personal videos,
+		// which have local watch state but no catalogue watchlist entry.
+		presentation := frontend.KindTitlePresentation{}
+		actions := []string{"watched", "favorite", "rating", "resume", "playlist", "download"}
+		if t.KindPresentation != nil {
+			presentation = *t.KindPresentation
+			if presentation.ViewerActions != nil {
+				actions = slices.DeleteFunc(slices.Clone(*presentation.ViewerActions), func(action string) bool {
+					return action == "watchlist"
+				})
+			}
+		}
+		presentation.ViewerActions = &actions
+		out["presentation"] = &presentation
+	} else if t.KindPresentation != nil {
 		out["presentation"] = t.KindPresentation
 	}
 	if media := titleMediaWire(t); media != nil {
@@ -989,6 +1004,11 @@ func earlierRowExpiry(a, b time.Time) time.Time {
 }
 
 func (i *instance) rowsToWire(r *http.Request, v *frontend.Viewer, token string, rows []frontend.Row, view *frontend.View, excludedHeroes []string, hasViews bool, itemLimit int, sources ...map[string]heroSource) ([]object, error) {
+	// The rows were admitted on published availability. Their cards (user
+	// data, artwork) judge the same titles on the same evidence, as
+	// MediaBrowser's row cards do, so a card never reads a title in full
+	// that its row admitted from stored facts.
+	r = r.WithContext(frontend.WithPublishedAvailability(r.Context()))
 	var heroBackdrops map[string]object
 	if len(sources) > 0 {
 		heroBackdrops = make(map[string]object)
@@ -1088,7 +1108,9 @@ func (i *instance) prepareRowCards(r *http.Request, v *frontend.Viewer, token st
 	var pageTitles, wideTitles []frontend.Title
 	var collections, withLogo []frontend.Collection
 	var playlists []frontend.Playlist
+	var channels []string
 	seenTitles := map[frontend.RatingKey]bool{}
+	seenChannels := map[string]bool{}
 	for _, row := range rows {
 		if row.Layout.Present.Surface != nil {
 			continue
@@ -1116,6 +1138,9 @@ func (i *instance) prepareRowCards(r *http.Request, v *frontend.Viewer, token st
 				cols = append(cols, *entry.Collection)
 			case entry.Kind == frontend.RowEntryPlaylist && entry.Playlist != nil:
 				playlists = append(playlists, *entry.Playlist)
+			case entry.LiveChannel != nil && !seenChannels[entry.LiveChannel.ID]:
+				seenChannels[entry.LiveChannel.ID] = true
+				channels = append(channels, entry.LiveChannel.ID)
 			}
 		}
 		if slices.ContainsFunc(cols, collectionNeedsLogo) {
@@ -1133,6 +1158,18 @@ func (i *instance) prepareRowCards(r *http.Request, v *frontend.Viewer, token st
 		cards[title.Key] = converted[n]
 	}
 	r = r.WithContext(context.WithValue(r.Context(), homeTitlesKey{}, cards))
+	if batch, ok := i.host.ImageGrants.(frontend.ChannelArtworkGrantBatch); ok && len(channels) > 0 {
+		// Authorize every channel card of the page at once. Each logo or
+		// programme image grant then reads the prepared channel instead of
+		// loading the channel, its policy and its programme on its own.
+		// A channel card without artwork still shows, as before, so a failed
+		// batch only leaves each grant to its own check.
+		if prepared, err := batch.PrepareChannelArtwork(r.Context(), token, channels); err == nil {
+			r = r.WithContext(prepared)
+		} else if ctxErr := r.Context().Err(); ctxErr != nil {
+			return r, ctxErr
+		}
+	}
 	var art rowCards
 	if _, canBatch := i.host.ImageGrants.(frontend.ImagePageSigner); canBatch {
 		art.wide, err = i.titleArtworkBatch(withWideCardArtwork(r, true), v, token, wideTitles)
@@ -1608,6 +1645,19 @@ func (i *instance) detail(w http.ResponseWriter, r *http.Request) {
 	if extrasOnly {
 		cacheDetail(w, r, object{"items": extras}, pending)
 		return
+	}
+	if (d.CanPlay == nil || *d.CanPlay) && len(d.Versions) > 0 {
+		version := d.Versions[0]
+		// The page may search providers for the displayed copy. Only Play
+		// may fetch a matching subtitle for the source it actually opens.
+		media := frontend.ProjectSourceTracks(r.Context(), i.host.Subtitles, frontend.SourceTrackRequest{
+			Access: i.access(r, v), Title: &d.Title, Media: version.Media,
+			ReleaseID: version.ReleaseID, ReleaseName: version.Display.ReleaseName, SourceRevision: version.ETag,
+		})
+		if d.TracksEstimated && !media.Estimated && !media.StreamListIncomplete && len(media.Streams) > 0 {
+			d.Tracks = media.Streams
+			d.TracksEstimated = false
+		}
 	}
 	ts, e := i.titlesWithUserData(r, v, t, []frontend.Title{d.Title}, map[frontend.RatingKey]frontend.WatchStatus{d.Title.Key: d.UserData}, true)
 	if e != nil {
@@ -2163,6 +2213,10 @@ func (i *instance) watch(w http.ResponseWriter, r *http.Request) {
 	})
 	if e != nil {
 		fail(w, e, r)
+		return
+	}
+	if b.Watchlisted != nil && detail.Title.IsPersonalHomeVideo() {
+		problem(w, 404, "not-found", "not_found")
 		return
 	}
 	if b.Offline {

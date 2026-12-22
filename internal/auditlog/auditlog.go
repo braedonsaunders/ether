@@ -21,6 +21,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/braedonsaunders/ether/internal/perftrace"
 	"github.com/braedonsaunders/ether/internal/store"
 	"modernc.org/sqlite/lib"
 )
@@ -173,7 +174,7 @@ func (s *Store) addBatch(ctx context.Context, batch []Entry, now time.Time) (fai
 			return batchError(err, true), err
 		}
 	}
-	if err := trimRetention(ctx, tx, cutoff); err != nil {
+	if err := trimAge(ctx, tx, cutoff); err != nil {
 		return batchError(err, false), err
 	}
 	return batchStop, tx.Commit()
@@ -269,7 +270,7 @@ func (s *Store) startLocked() {
 	if s.queue == nil {
 		s.queue = make(chan Entry, 2048)
 		s.done = make(chan struct{})
-		ctx, stop := context.WithCancel(context.Background())
+		ctx, stop := context.WithCancel(perftrace.WithOrigin(context.Background(), "audit log"))
 		s.stop = stop
 		go s.writeLoop(ctx, s.queue, s.done)
 	}
@@ -481,7 +482,17 @@ func (s *Store) Prune(ctx context.Context) error {
 		return nil
 	}
 	cutoff := s.now().Add(-s.retention).UnixMilli()
-	tx, err := store.WorkDB(ctx, s.db).BeginTx(ctx, nil)
+	db := store.WorkDB(ctx, s.db)
+	// With nothing past retention or the cap, the usual case, prune takes
+	// no writer turn.
+	expired, err := hasExpired(ctx, db, cutoff)
+	if err != nil {
+		return err
+	}
+	if _, _, over, err := capBoundary(ctx, db); err != nil || (!expired && !over) {
+		return err
+	}
+	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
@@ -489,29 +500,49 @@ func (s *Store) Prune(ctx context.Context) error {
 	if err := store.LockKey(ctx, store.DialectOf(s.db), tx, "audit-log"); err != nil {
 		return err
 	}
-	if err := trimRetention(ctx, tx, cutoff); err != nil {
+	if err := trimAge(ctx, tx, cutoff); err != nil {
 		return err
+	}
+	// The first row beyond the cap is an inclusive deletion boundary.
+	if atMS, id, over, err := capBoundary(ctx, tx); err != nil {
+		return err
+	} else if over {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM audit_log WHERE (at_ms, id) <= (?, ?)`, atMS, id); err != nil {
+			return err
+		}
 	}
 	return tx.Commit()
 }
 
-func trimRetention(ctx context.Context, tx *sql.Tx, cutoff int64) error {
-	if _, err := tx.ExecContext(ctx, `DELETE FROM audit_log WHERE at_ms < ?`, cutoff); err != nil {
+type auditQuerier interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
+
+func hasExpired(ctx context.Context, q auditQuerier, cutoff int64) (bool, error) {
+	var found bool
+	err := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM audit_log WHERE at_ms < ?)`, cutoff).Scan(&found)
+	return found, err
+}
+
+// trimAge deletes entries past retention, when there are any. Every batch
+// runs it; the entry cap is Prune's.
+func trimAge(ctx context.Context, tx *sql.Tx, cutoff int64) error {
+	if expired, err := hasExpired(ctx, tx, cutoff); err != nil || !expired {
 		return err
 	}
-	// The first row beyond the cap is an inclusive deletion boundary.
-	// One indexed walk finds it even if the IDs are sparse.
-	var atMS, id int64
-	err := tx.QueryRowContext(ctx, `SELECT at_ms, id FROM audit_log
+	_, err := tx.ExecContext(ctx, `DELETE FROM audit_log WHERE at_ms < ?`, cutoff)
+	return err
+}
+
+// capBoundary is the newest entry beyond MaxEntries, when the log holds
+// more. One indexed walk finds it even if the IDs are sparse.
+func capBoundary(ctx context.Context, q auditQuerier) (atMS, id int64, over bool, err error) {
+	err = q.QueryRowContext(ctx, `SELECT at_ms, id FROM audit_log
 		ORDER BY at_ms DESC, id DESC LIMIT 1 OFFSET ?`, MaxEntries).Scan(&atMS, &id)
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil
+		return 0, 0, false, nil
 	}
-	if err != nil {
-		return err
-	}
-	_, err = tx.ExecContext(ctx, `DELETE FROM audit_log WHERE (at_ms, id) <= (?, ?)`, atMS, id)
-	return err
+	return atMS, id, err == nil, err
 }
 
 func clip(s string, n int) string {

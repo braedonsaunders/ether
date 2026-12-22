@@ -2,12 +2,15 @@ package app
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"sync"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/atomicfile"
 	"github.com/braedonsaunders/ether/internal/auth"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
@@ -116,7 +119,7 @@ func (a *App) buildIdentity(ctx context.Context, cfg config.Config) error {
 				if err != nil {
 					return false
 				}
-				return a.safety.PolicyAllowed(owner, t)
+				return a.safety.PolicyAllowedContext(ctx, owner, t)
 			})
 		}
 	}
@@ -141,6 +144,9 @@ func (a *App) buildIdentity(ctx context.Context, cfg config.Config) error {
 		Users:  a.users,
 		Certs:  a.certs,
 		Logger: log.With("component", "registrar"),
+		// Plex Pass and the owner's features from the last start answer
+		// until refreshPlexOwner asks plex.tv, after the server listens.
+		OwnerCache: plexOwnerFile(filepath.Join(a.opts.DataDir, "plex-owner.json")),
 		OnChange: func() {
 			a.observeReachabilityChange()
 			a.publishDashboard()
@@ -154,13 +160,6 @@ func (a *App) buildIdentity(ctx context.Context, cfg config.Config) error {
 		return fmt.Errorf("registrar: %w", err)
 	}
 	a.users.SetUnknownTokenRefresher(a.registrar.SyncFriendsOnUnknownToken)
-	if cfg.Plex.Claimed && cfg.Plex.Token != "" && (cfg.Frontends == nil || cfg.Frontends["plex"].Enabled) {
-		rctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		if err := a.registrar.RefreshOwner(rctx); err != nil {
-			log.Warn("plex.tv owner refresh", "err", err)
-		}
-		cancel()
-	}
 	a.gdm = a.newGDMResponder()
 
 	return nil
@@ -174,4 +173,39 @@ func (a *App) newGDMResponder() *remote.GDMResponder {
 		},
 		Logger: a.log.With("component", "gdm"),
 	})
+}
+
+// refreshPlexOwner asks plex.tv for the owner's Plex Pass state and
+// features once the server listens. Until it answers, the registrar serves
+// the state the previous start confirmed.
+func (a *App) refreshPlexOwner(ctx context.Context) {
+	cfg := a.cfg.Read()
+	if a.registrar == nil || !cfg.Plex.Claimed || cfg.Plex.Token == "" || (cfg.Frontends != nil && !cfg.Frontends["plex"].Enabled) {
+		return
+	}
+	rctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	if err := a.registrar.RefreshOwner(rctx); err != nil && ctx.Err() == nil {
+		a.log.Warn("plex.tv owner refresh", "err", err)
+	}
+}
+
+// plexOwnerFile keeps the registrar's owner snapshot in the data directory.
+type plexOwnerFile string
+
+func (f plexOwnerFile) Load() (plextv.OwnerSnapshot, bool) {
+	var snap plextv.OwnerSnapshot
+	data, err := os.ReadFile(string(f))
+	if err != nil || json.Unmarshal(data, &snap) != nil {
+		return plextv.OwnerSnapshot{}, false
+	}
+	return snap, true
+}
+
+func (f plexOwnerFile) Save(snap plextv.OwnerSnapshot) error {
+	data, err := json.Marshal(snap)
+	if err != nil {
+		return err
+	}
+	return atomicfile.Write(string(f), data, 0o600)
 }

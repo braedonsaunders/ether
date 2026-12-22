@@ -292,7 +292,7 @@ func (f *fakeNamedCluster) AllNodes(context.Context) ([]cluster.Node, error) {
 	return append([]cluster.Node(nil), f.nodes...), nil
 }
 
-func TestClusterNodeNameLookupAndCache(t *testing.T) {
+func TestClusterNodeNameCache(t *testing.T) {
 	c := &fakeNamedCluster{
 		self: cluster.Node{ID: "node-self", Name: "Primary Server"},
 		nodes: []cluster.Node{
@@ -302,20 +302,6 @@ func TestClusterNodeNameLookupAndCache(t *testing.T) {
 	}
 	a := &App{cluster: c}
 
-	if got := a.clusterNodeName("node-self"); got != "Primary Server" {
-		t.Fatalf("self name = %q, want Primary Server", got)
-	}
-	if c.calls != 0 {
-		t.Fatalf("self lookup unexpectedly queried AllNodes (%d calls)", c.calls)
-	}
-	if got := a.clusterNodeName("node-gpu"); got != "GPU Worker" {
-		t.Fatalf("peer name = %q, want GPU Worker", got)
-	}
-	if got := a.clusterNodeName("unknown-node"); got != "unknown-node" {
-		t.Fatalf("unknown node = %q, want unknown-node", got)
-	}
-
-	c.calls = 0
 	cache := &clusterNodeNameCache{}
 	if got := cache.lookup(a, "node-gpu"); got != "GPU Worker" {
 		t.Fatalf("cached lookup 1 = %q, want GPU Worker", got)

@@ -42,6 +42,31 @@ func TestPlexAudioEvidenceForPermafrost(t *testing.T) {
 	}
 }
 
+// #1709: audio the indexer states (Newznab language attributes) is named
+// evidence like a title tag; the file's verified tracks still decide.
+func TestPlexAudioEvidenceUsesIndexerStatedAudio(t *testing.T) {
+	stated := core.Release{Name: "Permafrost.2026.1080p.NF.WEB-DL.H.264-GRP", IndexerAudioLanguages: []string{"english", "swedish"}}
+	if got := plexAudioEvidence(stated, core.MediaInfo{}, []string{"en"}, "sv", false); got != core.AudioNamed {
+		t.Errorf("indexer-stated English evidence = %v, want AudioNamed", got)
+	}
+	swedishOnly := core.MediaInfo{Streams: []core.StreamInfo{{Type: "audio", Language: "swe"}}}
+	if got := plexAudioEvidence(stated, swedishOnly, []string{"en"}, "sv", false); got != core.AudioProbeMismatch {
+		t.Errorf("verified Swedish-only tracks = %v, want AudioProbeMismatch over the indexer's English", got)
+	}
+	stated.Info = releaseparse.Parse(stated.Name)
+	stated.Info.Languages = releaseparse.MergeStatedAudio(stated.Info, stated.IndexerAudioLanguages)
+	if got := audioLanguageEvidenceFor(stated, core.MediaInfo{}, []string{"en"}, "sv"); got != core.AudioNamed {
+		t.Errorf("failover indexer-stated English evidence = %v, want AudioNamed", got)
+	}
+	if got := audioLanguageEvidenceFor(stated, swedishOnly, []string{"en"}, "sv"); got != core.AudioUnknown {
+		t.Errorf("failover verified Swedish-only tracks = %v, want AudioUnknown over the indexer's English", got)
+	}
+	subOnly := core.Release{Name: "Permafrost.2026.1080p.NF.WEB-DL.VOSTFR.H.264-GRP", IndexerAudioLanguages: []string{"french"}}
+	if got := plexAudioEvidence(subOnly, core.MediaInfo{}, []string{"fr"}, "sv", false); got == core.AudioNamed {
+		t.Errorf("French declared as subtitles by the name became named French audio")
+	}
+}
+
 func TestPlexAudioMismatchUsesRankedTorrentAlternate(t *testing.T) {
 	first := mkv("first", 20<<20, time.Minute)
 	first.AudioLanguages = []string{"swe"}

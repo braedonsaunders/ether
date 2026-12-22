@@ -8,6 +8,18 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend"
 )
 
+// NewTitleWatchLookup shares Home's watch semantics with sources that need to
+// select an unwatched window before sending titles to a frontend.
+func NewTitleWatchLookup(
+	state core.State,
+	cached func(context.Context, []core.RatingKey) (map[core.RatingKey]core.Title, error),
+	watched func(context.Context, int64, []core.RatingKey) (map[core.RatingKey]bool, error),
+	tallies func(context.Context, int64, []core.RatingKey, time.Time, []core.RatingKey) (map[core.RatingKey]core.AiredEpisodeTally, error),
+) core.TitleWatchLookup {
+	service := &Service{d: ServiceDeps{State: state, CachedGetMany: cached, WatchedTitles: watched, AiredEpisodeTallies: tallies}}
+	return service.TitlesWatched
+}
+
 // titlesWatched reports which titles v has fully watched. Movies, episodes,
 // and plugin items check their own watch row; shows and seasons follow the
 // same aired-episode rule as catalog's SQL watched predicate, overlaying any

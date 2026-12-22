@@ -271,6 +271,48 @@ func TestRecoveryResolvesAndComebackReopens(t *testing.T) {
 	}
 }
 
+// The advice follows where the device is: a slow connection to it explains a
+// remote viewer's pauses, not those of a device beside the server.
+func TestStallAdviceFollowsTheDevicesNetwork(t *testing.T) {
+	ctx := context.Background()
+	s, c := newTestService(t, Options{})
+	stallFrom := func(location string) *Problem {
+		t.Helper()
+		stall := events.PlaybackStreamStalledPayload{SessionID: "s1", StallCount: 1}
+		stall.Client = events.PlaybackClientContext{ID: "tv", Name: "Living Room"}
+		stall.Network.Location = location
+		for range 3 {
+			c.t = c.t.Add(time.Minute)
+			s.HandleEvent(ctx, envelope(t, events.EventPlaybackStreamStalled, c.t, stall))
+		}
+		page, err := s.List(ctx, Query{})
+		if err != nil || len(page.Items) != 1 {
+			t.Fatalf("page %+v, %v", page, err)
+		}
+		p, err := s.Get(ctx, page.Items[0].ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+
+	local := stallFrom("lan")
+	if local.SummaryKey != "problems.playback.stalls.summary_local" || strings.Contains(local.SummaryText, "connection to that device") {
+		t.Fatalf("local summary %q %q", local.SummaryKey, local.SummaryText)
+	}
+	if last := local.Fixes[len(local.Fixes)-1]; last.Href != "/sources" {
+		t.Fatalf("local fixes %+v", local.Fixes)
+	}
+
+	remote := stallFrom("wan")
+	if remote.SummaryKey != "problems.playback.stalls.summary" {
+		t.Fatalf("remote summary %q", remote.SummaryKey)
+	}
+	if last := remote.Fixes[len(remote.Fixes)-1]; last.Href != "/playback" {
+		t.Fatalf("remote fixes %+v", remote.Fixes)
+	}
+}
+
 func TestThresholdMuteAndReopen(t *testing.T) {
 	ctx := context.Background()
 	s, c := newTestService(t, Options{})
@@ -314,6 +356,50 @@ func TestSecondOccurrenceFocusesDetailUntilTheNext(t *testing.T) {
 		if want := i == 1; focused != want {
 			t.Fatalf("after occurrence %d focused=%v", i+1, focused)
 		}
+	}
+}
+
+func TestHealthTimelineFormatsSummariesAndRetainedOccurrences(t *testing.T) {
+	for _, tc := range []struct {
+		name, component, status, summary, want string
+	}{
+		{"upgrade stall", "database_upgrade", "degraded", "the database upgrade has made no progress for 10m0s (59 of 64 steps done)", "The database upgrade has made no progress for 10m0s (59 of 64 steps done)"},
+		{"integrity", "database_integrity", "degraded", "database integrity check failed", "Database integrity check failed"},
+		{"library totals", "library_totals", "degraded", "library totals have not caught up with releases", "Library totals have not caught up with releases"},
+		{"database detail", "database", "down", "connect: connection refused", "Connect: connection refused"},
+		{"subject in summary", "database", "down", "Database is unreachable", "Database is unreachable"},
+		{"missing summary", "database", "degraded", "", "Database is degraded"},
+		{"status summary", "database", "down", "down", "Database is down"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, c := newTestService(t, Options{})
+			ctx := t.Context()
+			s.HandleEvent(ctx, envelope(t, events.EventSystemHealthChanged, c.t, events.SystemHealthChangedPayload{
+				Component: tc.component, FromStatus: "ok", ToStatus: tc.status, Summary: tc.summary,
+			}))
+			page, err := s.List(ctx, Query{})
+			if err != nil || len(page.Items) != 1 {
+				t.Fatalf("health problem = %+v, %v", page, err)
+			}
+			id := page.Items[0].ID
+			assertTimeline := func() {
+				t.Helper()
+				problem, err := s.Get(ctx, id)
+				if err != nil || len(problem.Timeline) != 1 || problem.Timeline[0].Text != tc.want {
+					t.Fatalf("timeline = %+v, %v; want %q", problem, err, tc.want)
+				}
+			}
+			assertTimeline()
+			legacy := tc.summary
+			if legacy == "" {
+				legacy = tc.status
+			}
+			legacy = page.Items[0].Subject.Name + " is " + legacy
+			if _, err := s.db.ExecContext(ctx, `UPDATE problem_timeline SET text=? WHERE problem_id=? AND kind=?`, legacy, id, KindOccurrence); err != nil {
+				t.Fatal(err)
+			}
+			assertTimeline()
+		})
 	}
 }
 
@@ -483,6 +569,89 @@ func TestResolveAllClearsTheMatchingOpenProblemsQuietly(t *testing.T) {
 	}
 }
 
+func TestResolveAllResolvesOnlyTheSelectedProblems(t *testing.T) {
+	ctx := context.Background()
+	var notes []string
+	s, c := newTestService(t, Options{
+		Notify: func(_ context.Context, kind, title, _, _ string) { notes = append(notes, kind+" "+title) },
+	})
+	outage := func(id, name string) events.IndexerServiceOutagePayload {
+		return events.IndexerServiceOutagePayload{IndexerID: id, IndexerName: name, ConsecutiveFailures: 3, Error: "timeout"}
+	}
+	for _, idx := range []string{"idx-1", "idx-2", "idx-3"} {
+		s.HandleEvent(ctx, envelope(t, events.EventIndexerServiceOutage, c.t, outage(idx, "Indexer "+idx)))
+	}
+	page, _ := s.List(ctx, Query{})
+	if len(page.Items) != 3 {
+		t.Fatalf("open page %+v", page)
+	}
+	first, second, third := page.Items[0].ID, page.Items[1].ID, page.Items[2].ID
+
+	// An empty selection resolves nothing, not every open problem.
+	if n, err := s.ResolveAll(ctx, Query{IDs: []string{}}); err != nil || n != 0 {
+		t.Fatalf("empty selection = %d, %v", n, err)
+	}
+	c.t = c.t.Add(time.Minute)
+	if n, err := s.ResolveAll(ctx, Query{IDs: []string{first, second, "no-such-problem"}}); err != nil || n != 2 {
+		t.Fatalf("resolve selection = %d, %v", n, err)
+	}
+	page, _ = s.List(ctx, Query{})
+	if len(page.Items) != 1 || page.Items[0].ID != third || page.Counts.Open != 1 || page.Counts.Resolved != 2 {
+		t.Fatalf("after selection %+v", page)
+	}
+	for _, id := range []string{first, second} {
+		p, err := s.Get(ctx, id)
+		if err != nil || p.Status != StatusResolved || p.Timeline[len(p.Timeline)-1].Text != "Marked fixed" {
+			t.Fatalf("%s: %+v, %v", id, p, err)
+		}
+	}
+	// A problem that is already resolved is not counted again.
+	if n, err := s.ResolveAll(ctx, Query{IDs: []string{first}}); err != nil || n != 0 {
+		t.Fatalf("resolved again = %d, %v", n, err)
+	}
+	for _, note := range notes {
+		if strings.HasPrefix(note, "problem.resolved") {
+			t.Fatalf("bulk resolve notified %q", notes)
+		}
+	}
+
+	mux := http.NewServeMux()
+	mux.Handle("POST /api/problems/resolve-all", s)
+	post := func(body string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest("POST", "/api/problems/resolve-all", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		mux.ServeHTTP(rec, req)
+		return rec
+	}
+	if rec := post(`{"ids":[]}`); rec.Code != 200 || strings.TrimSpace(rec.Body.String()) != `{"resolved":0}` {
+		t.Fatalf("empty ids %d %s", rec.Code, rec.Body)
+	}
+	for _, malformed := range []string{
+		`{"ids":"not-a-list"}`, `{"ids":null}`, `{"ids":[null]}`, `{}`,
+		`{"id":["` + third + `"]}`, `{"ids":["` + third + `"],"extra":true}`,
+		`{"ids":["` + third + `"]} {}`, `null`, " ",
+	} {
+		if rec := post(malformed); rec.Code != 400 {
+			t.Fatalf("bad ids %q: %d %s", malformed, rec.Code, rec.Body)
+		}
+	}
+	tooMany := make([]string, MaxResolveIDs+1)
+	for i := range tooMany {
+		tooMany[i] = third
+	}
+	body, _ := json.Marshal(map[string][]string{"ids": tooMany})
+	if rec := post(string(body)); rec.Code != 400 {
+		t.Fatalf("too many ids %d", rec.Code)
+	}
+	if page, _ = s.List(ctx, Query{}); page.Counts.Open != 1 {
+		t.Fatalf("a refused request resolved problems %+v", page)
+	}
+	if rec := post(`{"ids":["` + third + `"]}`); rec.Code != 200 || strings.TrimSpace(rec.Body.String()) != `{"resolved":1}` {
+		t.Fatalf("http %d %s", rec.Code, rec.Body)
+	}
+}
+
 func TestQuietProblemsResolveAndRetentionPrunes(t *testing.T) {
 	ctx := context.Background()
 	s, c := newTestService(t, Options{})
@@ -606,5 +775,29 @@ func TestServerErrorsOpenOnlyAfterRepeats(t *testing.T) {
 	page, _ := s.List(ctx, Query{})
 	if len(page.Items) != 1 || page.Items[0].Type != TypeServerError {
 		t.Fatalf("third repeat should open one server problem: %+v", page.Items)
+	}
+}
+
+// One Play can end two playback sessions at once (the support bundle's
+// "iPhone took 1990 seconds", 2 times in one second): each carries the same
+// start. It is one slow Play, so it alone never opens the problem.
+func TestSlowStartCountsOnePlayOnce(t *testing.T) {
+	s, c := newTestService(t, Options{})
+	ctx := t.Context()
+	device := Ref{ID: "iphone-1", Name: "iPhone"}
+	title := &TitleRef{Key: "204", Title: "Episode 4"}
+	request := c.t.Add(-40 * time.Second)
+	pictured := request.Add(30 * time.Second)
+	s.ObserveStart(ctx, device, nil, title, 30*time.Second, request, pictured, c.t)
+	s.ObserveStart(ctx, device, nil, title, 29*time.Second, request.Add(time.Second), pictured, c.t)
+	if page, err := s.List(ctx, Query{}); err != nil || len(page.Items) != 0 {
+		t.Fatalf("one slow Play opened %+v, err=%v", page, err)
+	}
+	c.t = c.t.Add(5 * time.Minute)
+	request = c.t.Add(-40 * time.Second)
+	s.ObserveStart(ctx, device, nil, title, 30*time.Second, request, request.Add(30*time.Second), c.t)
+	page, err := s.List(ctx, Query{})
+	if err != nil || len(page.Items) != 1 || page.Items[0].Occurrences != 2 || page.Items[0].Affected.Plays != 2 {
+		t.Fatalf("two slow Plays = %+v, err=%v", page, err)
 	}
 }

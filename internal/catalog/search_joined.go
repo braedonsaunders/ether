@@ -148,7 +148,7 @@ func (c *Catalog) searchJoinedRanks(ctx context.Context, query string, types []c
 			lexiconErr = err
 			return nil
 		}
-		source := renderStoredPostingRanks(arms, policy, values, 0, false)
+		source := c.renderStoredPostingRanks(ctx, arms, policy, values, 0, false)
 		if source.sql == "" {
 			return nil
 		}

@@ -38,7 +38,7 @@ func TestCapabilityKeySurvivesHostReleaseAndBootChange(t *testing.T) {
 func TestCapabilityUpgradeAdoptsNewestDecodeAndToneSpeedRows(t *testing.T) {
 	db := store.OpenTest(t)
 	ctx := t.Context()
-	if _, err := db.ExecContext(ctx, "DELETE FROM schema_migrations WHERE component='transcode' AND version=6"); err != nil {
+	if _, err := db.ExecContext(ctx, "DELETE FROM schema_migrations WHERE (component='transcode' AND version=6) OR component='"+capabilityKeysBackfill+"'"); err != nil {
 		t.Fatal(err)
 	}
 	hw := core.HWAccel{Name: AccelVAAPI, Device: DefaultVAAPIDevice}

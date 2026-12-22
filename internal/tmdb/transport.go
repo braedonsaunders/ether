@@ -611,6 +611,7 @@ func redactURLError(err error) error {
 
 func parseHTTPError(code int, b []byte) *HTTPError {
 	var payload struct {
+		StatusCode    int    `json:"status_code"`
 		StatusMessage string `json:"status_message"`
 	}
 	_ = json.Unmarshal(b, &payload)
@@ -618,7 +619,7 @@ func parseHTTPError(code int, b []byte) *HTTPError {
 	if len(body) > 512 {
 		body = textclip.Bytes(body, 512)
 	}
-	return &HTTPError{StatusCode: code, StatusMsg: payload.StatusMessage, Body: body}
+	return &HTTPError{StatusCode: code, TMDBCode: payload.StatusCode, StatusMsg: payload.StatusMessage, Body: body}
 }
 
 func sleepCtx(ctx context.Context, d time.Duration) error {

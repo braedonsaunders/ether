@@ -11,6 +11,9 @@ import (
 // Reserve 10% above the file average for variable-rate peaks. Unknown size or
 // duration is not a rejection; the probe and transcode decision still apply.
 func sourceBandwidthFit(r core.Release, caps core.ClientCaps, title *core.Title) int {
+	if caps.PreloadsChannelSource() {
+		caps.MaxBitrateKbps = caps.QualityRuleMaxBitrateKbps
+	}
 	if caps.MaxBitrateKbps <= 0 || r.Size <= 0 || title == nil || title.Runtime <= 0 {
 		return 0
 	}
@@ -29,7 +32,7 @@ func favorRequestedSource(cands []candidate, caps core.ClientCaps) {
 	if caps.NoDeviceFit {
 		return
 	}
-	if caps.MaxBitrateKbps > 0 && !caps.DefaultRemoteBitrate {
+	if !caps.PreloadsChannelSource() && caps.MaxBitrateKbps > 0 && !caps.DefaultRemoteBitrate {
 		cleanHD := func(c candidate) bool {
 			return c.rel.Info.Height >= 720 && !c.identityWeak && !c.identityConflict && !c.audioUnverified && !c.starved && !c.belowScore && c.langOK
 		}

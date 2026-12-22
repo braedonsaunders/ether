@@ -45,7 +45,7 @@ func TestShareFilterBrowseSQLAndTotals(t *testing.T) {
 		ExcludeCollectionNames: []string{"Hidden"},
 		MinContentRating:       "G",
 	}
-	where, args, err := c.browseWhere(f)
+	where, args, err := c.browseWhere(ctx, f)
 	if err != nil {
 		t.Fatal(err)
 	}

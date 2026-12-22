@@ -22,6 +22,15 @@ import (
 	"github.com/braedonsaunders/ether/internal/watchlist"
 )
 
+func init() {
+	// Fix match rekeys moved from one app-level migration component into
+	// the packages that own the rows; databases a build from before that
+	// move updated still record it.
+	store.RegisterRetiredComponent("title_match",
+		"availability_title_match", "collections_title_match", "favorites_title_match",
+		"playback_title_match", "state_title_match", "trakt_title_match", "watchlist_title_match")
+}
+
 var _ frontend.TitleMatcher = (*App)(nil)
 
 func (a *App) SearchTitleMatches(ctx context.Context, typ core.MediaType, query string, year int, refs []core.ProviderRef) ([]frontend.TitleMatchCandidate, error) {

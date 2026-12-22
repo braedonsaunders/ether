@@ -12,7 +12,8 @@ import (
 // Publication is detached from any one viewer and stops with the catalogue.
 func (c *Catalog) publicationContext(ctx context.Context) (context.Context, context.CancelFunc) {
 	bg, cancel := c.publicationLifecycleContext(ctx)
-	timed, stop := context.WithTimeout(bg, 2*time.Minute)
+	// The two minutes bound its provider requests, not its writes.
+	timed, stop := withProviderBudget(bg, 2*time.Minute)
 	return timed, func() {
 		stop()
 		cancel()
@@ -32,7 +33,8 @@ func (c *Catalog) shutdownContext(ctx context.Context) (context.Context, context
 	lifecycle := c.publicationLifecycle
 	c.backgroundMu.Unlock()
 
-	bg, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	values := context.WithValue(context.WithoutCancel(ctx), providerBudgetKey{}, nil)
+	bg, cancel := context.WithCancel(values)
 	stop := context.AfterFunc(lifecycle, cancel)
 	return bg, func() {
 		stop()

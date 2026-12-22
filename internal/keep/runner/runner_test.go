@@ -151,7 +151,7 @@ func TestLeaderRestart(t *testing.T) {
 		close(stopped)
 		return Result{Verdict: Matched}
 	})
-	r := Runner{Store: s, Cluster: c, NewPass: func() Step { return step }}
+	r := Runner{Store: s, Cluster: c, NewPass: func(*keep.Store) Step { return step }}
 	done := make(chan struct{})
 	go func() { r.Run(ctx); close(done) }()
 	select {

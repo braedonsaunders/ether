@@ -112,7 +112,7 @@ func (a Source) hasCustomBackdrop(ctx context.Context, req frontend.ArtworkReque
 	if entry.ownerKind != "" || title.ManualArtwork&core.ManualBackdrop != 0 {
 		return true
 	}
-	if a.Discovery != nil && experience.TitleAllowed(a.Visibility.Policy, req.Viewer, title) {
+	if a.Discovery != nil && experience.TitleAllowedContext(ctx, a.Visibility.Policy, req.Viewer, title) {
 		selected := a.Discovery.SelectArtwork(ctx, req.Viewer, title, req.Device.Language)
 		if selected.BackdropPinned {
 			return true

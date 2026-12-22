@@ -1,6 +1,7 @@
 package libraryfilter
 
 import (
+	"context"
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -154,7 +155,7 @@ func (c condition) projectedSQL(typ core.MediaType, p PluginTitleProjection, d s
 		col := map[string]string{"contentRating": "content_rating_rank", "year": "year", "rating": "rating", "votes": "vote_count", "popularity": "popularity", "runtime": "runtime_sec"}[c.field]
 		return strings.ReplaceAll(match, "t."+col, number), args
 	}
-	return ruleBit(c.matches(&core.Title{Type: typ})) + "=1", nil
+	return ruleBit(c.matches(context.Background(), &core.Title{Type: typ})) + "=1", nil
 }
 
 // PluginShelfStatic is a candidate superset for the full viewer policy.
@@ -176,6 +177,10 @@ func (f *Filter) PluginShelfStatic() *Filter {
 		return false
 	}
 	out := *f
+	// Unlisting is checked on each candidate read, including retained refs.
+	// Including it here would change the published program when the sparse
+	// detection index becomes ready or the first item is unlisted.
+	out.pluginDiscoverySQL = ""
 	out.rules = make([]rule, 0, len(f.rules))
 	for _, rule := range f.rules {
 		if dynamic(rule.rules) {

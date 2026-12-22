@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"fmt"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -53,7 +54,43 @@ type airAddedMemo struct {
 }
 
 func cachedAirAddedTimes(ctx context.Context, db *sql.DB, keys []core.RatingKey, now time.Time, generation ...uint64) (map[core.RatingKey]time.Time, error) {
-	return readAirAddedTimes(ctx, db, airAddedSQL, keys, now, generation...)
+	if len(keys) == 0 {
+		return map[core.RatingKey]time.Time{}, nil
+	}
+	return readAirAddedTimesBy(ctx, db, airAddedProjectionOf(ctx, db), keys, now, generation...)
+}
+
+// readAirAddedTimesBy asks once more without a hint when the index cannot be
+// used: a table swap or a repair can take it from the table after the look.
+func readAirAddedTimesBy(ctx context.Context, db *sql.DB, projection string, keys []core.RatingKey, now time.Time, generation ...uint64) (map[core.RatingKey]time.Time, error) {
+	times, err := readAirAddedTimes(ctx, db, projection, keys, now, generation...)
+	if projection != airAddedSQL && hintUnusable(err) {
+		return readAirAddedTimes(ctx, db, airAddedSQL, keys, now, generation...)
+	}
+	return times, err
+}
+
+// hintUnusable reports whether SQLite refused a query for the index it names.
+func hintUnusable(err error) bool {
+	return err != nil && (strings.Contains(err.Error(), "no such index") || strings.Contains(err.Error(), "no query solution"))
+}
+
+// airAddedProjectionOf is airAddedProjection for a reader that has no Catalog.
+// It names the index too: in a new database, before its first statistics,
+// SQLite takes the one on type and date and walks every episode for each show.
+// Without that index an upgrade is still to build it, and the previous
+// release's serve the query. One of that name can be on the copy that a table
+// swap fills (sqlite_table_swap.go); it is not the table's yet.
+func airAddedProjectionOf(ctx context.Context, db *sql.DB) string {
+	if store.DialectOf(db) != store.SQLite {
+		return airAddedSQL
+	}
+	var there bool
+	if err := db.QueryRowContext(ctx, store.SQLiteOnly+`SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE type='index' AND name=? AND tbl_name='catalog_titles')`, titleChildrenIndex).Scan(&there); err != nil || !there {
+		return airAddedSQL
+	}
+	hint := " INDEXED BY " + titleChildrenIndex + " "
+	return airAddedProjection(hint, hint)
 }
 
 func readAirAddedTimes(ctx context.Context, db *sql.DB, projection string, keys []core.RatingKey, now time.Time, generation ...uint64) (map[core.RatingKey]time.Time, error) {

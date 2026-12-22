@@ -56,7 +56,8 @@ func (i *instance) socket(w http.ResponseWriter, r *http.Request) {
 	}
 	var events <-chan frontend.Event
 	if i.host.Events != nil {
-		events, _ = i.host.Events.Subscribe(ctx, frontend.EventScope{Viewer: viewer, Protocol: i.protocol, Device: device(r)})
+		dev := device(r)
+		events, _ = i.host.Events.Subscribe(ctx, frontend.EventScope{Viewer: viewer, Protocol: i.protocol, Device: dev, EchoDeviceID: dev.ID})
 	}
 	var keepAlive any = 60
 	if i.protocol == "emby" {

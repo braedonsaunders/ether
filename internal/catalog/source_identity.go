@@ -87,34 +87,6 @@ func putSourceIdentity(ctx context.Context, tx *sql.Tx, kind core.KeyKind, sourc
 	return key, err
 }
 
-// AllocateIdentity reserves a stable key for a provider item.
-func (c *Catalog) AllocateIdentity(ctx context.Context, kind core.KeyKind, source core.MetadataSourceID, id string) (core.RatingKey, error) {
-	if source == "" || strings.TrimSpace(id) == "" || kind < core.KindMovie || kind > core.KindEpisode {
-		return 0, core.ErrNotFound
-	}
-	key, err := sourceIdentity(ctx, c.db, kind, source, id)
-	if !errors.Is(err, sql.ErrNoRows) {
-		return key, err
-	}
-	return c.saveSourceIdentity(ctx, kind, source, id, 0)
-}
-
-func (c *Catalog) saveSourceIdentity(ctx context.Context, kind core.KeyKind, source core.MetadataSourceID, id string, preferred core.RatingKey) (core.RatingKey, error) {
-	tx, err := c.db.BeginTx(ctx, nil)
-	if err != nil {
-		return 0, err
-	}
-	defer tx.Rollback()
-	key, err := putSourceIdentity(ctx, tx, kind, source, id, preferred, c.now().Unix())
-	if err != nil {
-		return 0, err
-	}
-	if err := tx.Commit(); err != nil {
-		return 0, err
-	}
-	return key, nil
-}
-
 func sourceTitleKind(typ core.MediaType) core.KeyKind {
 	switch typ {
 	case core.TypeMovie:
@@ -548,24 +520,6 @@ func (c *Catalog) ResolveTitleAliases(ctx context.Context, keys []core.RatingKey
 		redirects[old] = canonical
 	}
 	return redirects, rows.Err()
-}
-
-// PreviousTitleKeys returns the published keys replaced by a canonical title.
-func (c *Catalog) PreviousTitleKeys(ctx context.Context, canonical core.RatingKey) ([]core.RatingKey, error) {
-	rows, err := c.db.QueryContext(ctx, `SELECT old_key FROM catalog_identity_alias WHERE canonical_key=? ORDER BY old_key`, canonical)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var keys []core.RatingKey
-	for rows.Next() {
-		var key core.RatingKey
-		if err := rows.Scan(&key); err != nil {
-			return nil, err
-		}
-		keys = append(keys, key)
-	}
-	return keys, rows.Err()
 }
 
 func (c *Catalog) reconcileTitleIdentity(ctx context.Context, t *core.Title) error {

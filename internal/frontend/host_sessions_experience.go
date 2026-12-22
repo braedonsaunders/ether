@@ -39,22 +39,17 @@ type AccessPolicy interface {
 	Allowed(*core.User, *core.Title) bool
 }
 
-// TitleAllowed applies the mandatory content guards and the owner's policy.
-func TitleAllowed(policy AccessPolicy, viewer *core.User, title *core.Title) bool {
-	return TitleAllowedContext(context.Background(), policy, viewer, title)
-}
-
 // ScheduledTitleAllowed applies the direct catalogue and maturity rules for
 // a scheduled item using the caller's batched policy evidence.
 func ScheduledTitleAllowed(ctx context.Context, policy AccessPolicy, viewer *core.User, title *core.Title) bool {
 	if prepared, ok := policy.(interface {
 		ScheduledAllowedInContext(context.Context, *core.User, *core.Title) bool
 	}); ok {
-		return TitleAllowed(titleAccessFunc(func(viewer *core.User, title *core.Title) bool {
+		return TitleAllowedContext(ctx, titleAccessFunc(func(viewer *core.User, title *core.Title) bool {
 			return prepared.ScheduledAllowedInContext(ctx, viewer, title)
 		}), viewer, title)
 	}
-	return TitleAllowed(policy, viewer, title)
+	return TitleAllowedContext(ctx, policy, viewer, title)
 }
 
 type titleAccessFunc func(*core.User, *core.Title) bool
@@ -92,12 +87,12 @@ func PlaybackRatingBlocked(ctx context.Context, viewer *core.User, title *core.T
 	if viewer == nil || viewer.MaxContentRating == "" || title == nil {
 		return false
 	}
-	if !TitleAllowed(nil, viewer, title) && !title.Adult {
+	if !TitleAllowedContext(ctx, nil, viewer, title) && !title.Adult {
 		return true
 	}
 	if title.ShowKey != 0 && get != nil {
 		show, err := get(ctx, title.ShowKey)
-		return err == nil && show != nil && !show.Adult && !TitleAllowed(nil, viewer, show)
+		return err == nil && show != nil && !show.Adult && !TitleAllowedContext(ctx, nil, viewer, show)
 	}
 	return false
 }
@@ -164,10 +159,6 @@ func (v Visibility) FactJudge(ctx context.Context) (func(core.Title) bool, bool)
 		return nil, false
 	}
 	return v.JudgedOnFacts(ctx), true
-}
-
-func (v Visibility) TitleAllowed(viewer *core.User, title *core.Title) bool {
-	return v.TitleAllowedContext(context.Background(), viewer, title)
 }
 
 func (v Visibility) TitleAllowedContext(ctx context.Context, viewer *core.User, title *core.Title) bool {
@@ -333,7 +324,7 @@ func (v Visibility) Available(ctx context.Context, viewer *core.User, titles []c
 			missing = append(missing, title.Key)
 		}
 	}
-	local := v.readLocalMovieAdmission(ctx, viewer, missing)
+	local, _ := ReadLocalMovieAdmission(ctx, viewer, missing, v.LocalMovies)
 	if len(local) == 0 {
 		return available
 	}
@@ -350,6 +341,11 @@ func (v Visibility) available(ctx context.Context, viewer *core.User, titles []c
 	ctx = core.WithCatalogViewer(ctx, viewer)
 	titles = v.Listed(ctx, titles)
 	if !core.DiscoveryRulesWaived(ctx) {
+		// The policy reads its stored evidence for the batch once, so the
+		// check of each title below reads none.
+		if preparer, ok := v.Policy.(VisibilityEvidencePreparer); ok && len(titles) != 0 {
+			ctx = preparer.PrepareVisibilityEvidence(ctx, viewer, titles)
+		}
 		var allowed func(*core.User, *core.Title) bool
 		if policy, ok := v.Policy.(interface {
 			DiscoveryAllowed(*core.User, *core.Title) bool
@@ -434,6 +430,7 @@ func (v Visibility) CollectionAllowed(viewer *core.User, c *core.Collection) boo
 func (v Visibility) UpcomingItems(ctx context.Context, viewer *core.User, items []core.Title, now func() time.Time) []core.Title {
 	ctx = core.WithCatalogViewer(ctx, viewer)
 	items = v.Listed(ctx, items)
+	ctx = v.PrepareLocalMovies(ctx, viewer, items)
 	nowVal := time.Now()
 	if now != nil {
 		nowVal = now()
@@ -472,11 +469,6 @@ func (v Visibility) UpcomingItems(ctx context.Context, viewer *core.User, items 
 		out = append(out, title)
 	}
 	return out
-}
-
-// TitlesAllowed filters the title/section guard without discovery filtering.
-func (v Visibility) TitlesAllowed(viewer *core.User, titles []core.Title) []core.Title {
-	return v.TitlesAllowedContext(context.Background(), viewer, titles)
 }
 
 // TitlesAllowedContext filters the title/section guard using ctx.
@@ -1046,6 +1038,9 @@ type DecisionOwner struct {
 	// Generation identifies a delivery attempt within the public player.
 	// It scopes stale timeline stops; it never authorizes another player.
 	Generation string
+	// Probe marks an arm made by a HEAD: it is kept in memory and never
+	// written by the request (a cluster's Refresh shares it with peers).
+	Probe bool
 }
 
 // VersionFlowKey scopes issued versions to one viewer, client and title.
@@ -1208,15 +1203,29 @@ func (t *BindingTable[R]) ClaimPlayback(ID string, UserID int64, ClientID string
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if e, ok := t.m[ID]; ok {
-		if e.UserID != UserID {
-			return core.PlaybackSessionViewerClash
-		}
-		if e.ClientID != ClientID {
-			return core.PlaybackSessionClientClash
-		}
-		return nil
+		return e.checkOwner(UserID, ClientID)
 	}
 	t.m[ID] = &Binding[R]{ID: ID, UserID: UserID, ClientID: ClientID, StreamToken: crand.Text(), UpdatedAt: now}
+	return nil
+}
+
+// CheckPlaybackOwner checks an existing binding without reserving a new ID.
+func (t *BindingTable[R]) CheckPlaybackOwner(id string, userID int64, clientID string) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if binding, ok := t.m[id]; ok {
+		return binding.checkOwner(userID, clientID)
+	}
+	return nil
+}
+
+func (b *Binding[R]) checkOwner(userID int64, clientID string) error {
+	if b.UserID != userID {
+		return core.PlaybackSessionViewerClash
+	}
+	if b.ClientID != clientID {
+		return core.PlaybackSessionClientClash
+	}
 	return nil
 }
 
@@ -1349,12 +1358,13 @@ type Lifecycle interface {
 // DecisionArms records armed playback decisions per owner and title.
 type DecisionArms interface {
 	Expire(now time.Time)
-	Arm(pr DecisionOwner, key core.RatingKey)
+	Arm(ctx context.Context, pr DecisionOwner, key core.RatingKey)
+	Rearm(ctx context.Context, pr DecisionOwner, key core.RatingKey) bool
 	Armed(pr DecisionOwner, key core.RatingKey) bool
-	Disarm(pr DecisionOwner, key core.RatingKey)
+	Disarm(ctx context.Context, pr DecisionOwner, key core.RatingKey)
 	Current(pr DecisionOwner, key core.RatingKey) bool
 	// Stopped reports that pr.Generation of key was ended by a player stop.
-	Stopped(pr DecisionOwner, key core.RatingKey) bool
+	Stopped(ctx context.Context, pr DecisionOwner, key core.RatingKey) bool
 	Refresh(now time.Time)
 	ClearOwn()
 }
@@ -1532,6 +1542,19 @@ type EncoderBindingDeleter interface {
 // FailedStartRecorder records a stalled or failed playback start against a source session.
 type FailedStartRecorder interface {
 	NoteFailedStart(sessionID, reason string)
+}
+
+// PlaybackStartOffsetRecorder records where a delivery starts in the client's
+// timeline for first-picture accounting. A negative offset marks an unknown origin.
+type PlaybackStartOffsetRecorder interface {
+	NotePlaybackStartOffset(sessionID string, offset time.Duration)
+}
+
+// PlaybackDecisionTracks binds a completed decision response to its source
+// and retains the selected track facts if the client explicitly stops it.
+type PlaybackDecisionTracks interface {
+	NoteDecisionTracks(context.Context, *PlaySession, string, string, bool)
+	RememberStoppedDecisionTracks(context.Context, string, string, string)
 }
 
 // SourceRestorer restores a PlaySession snapshot on a node after failover.
@@ -1942,13 +1965,14 @@ func (a HomeAssembly[P]) Rows(hubs []core.Hub, includeContinue, promotedOnly, in
 	return out, served
 }
 
-// AssemblePostPlay shares a lookup window across next-up, picks, and
-// related rows. Projection gets a fresh window so a cold read can still
-// produce a response. Both phases preserve the established row order.
+// AssemblePostPlay looks up next-up, picks, and related rows from local
+// snapshots, then projects them. Neither phase has a clock: every row the
+// selection finds is projected, so the response is the same however long
+// the reads take. Both phases preserve the established row order.
 // Related rows render as one batch so shelves share their fact reads.
-func AssemblePostPlay[P any](ctx context.Context, selection PostPlaySelection, viewer *core.User, key core.RatingKey, count int, lookupBudget, renderBudget time.Duration,
+func AssemblePostPlay[P any](ctx context.Context, selection PostPlaySelection, viewer *core.User, key core.RatingKey, count int,
 	next func(context.Context) (core.RatingKey, P, bool), picks func(context.Context, PostPlayRow) (P, bool), render func(context.Context, []core.Hub) []P) ([]P, error) {
-	lookupCtx, cancelLookup := core.WithDetailEnrichmentBudget(ctx, lookupBudget)
+	lookupCtx, cancelLookup := core.WithDetailEnrichment(ctx)
 	defer cancelLookup()
 	var reads sync.WaitGroup
 	var prepareRelated func(map[core.RatingKey]bool) ([]core.Hub, error)
@@ -1960,13 +1984,11 @@ func AssemblePostPlay[P any](ctx context.Context, selection PostPlaySelection, v
 
 	var out []P
 	seen := map[core.RatingKey]bool{key: true}
-	nextCtx, cancelNext := context.WithTimeout(lookupCtx, renderBudget)
-	nextKey, nextRow, ok := next(nextCtx)
-	if ok && nextCtx.Err() == nil {
+	nextKey, nextRow, ok := next(lookupCtx)
+	if ok && lookupCtx.Err() == nil {
 		out = append(out, nextRow)
 		seen[nextKey] = true
 	}
-	cancelNext()
 	if selection == nil {
 		return out, nil
 	}
@@ -1978,7 +2000,7 @@ func AssemblePostPlay[P any](ctx context.Context, selection PostPlaySelection, v
 		return out, err
 	}
 
-	renderCtx, cancelRender := core.WithDetailEnrichmentBudget(ctx, renderBudget)
+	renderCtx, cancelRender := core.WithDetailEnrichment(ctx)
 	defer cancelRender()
 	var relatedRows []P
 	var paints sync.WaitGroup
@@ -2062,6 +2084,11 @@ type OwnedEpisodePageReader interface {
 	OwnedEpisodesPage(context.Context, *Viewer, []RatingKey) (map[RatingKey][]Title, error)
 }
 
+// ProgressReleaseFactsBatch prepares catalogue facts for a page of series.
+type ProgressReleaseFactsBatch interface {
+	WithProgressReleaseFacts(context.Context, []RatingKey) context.Context
+}
+
 // EpisodeBatch loads episode batches with watch state.
 type EpisodeBatch interface {
 	Load(ctx context.Context, viewer *core.User, ts []core.Title, selectionOnly bool) (map[core.RatingKey][]core.Title, map[core.RatingKey]core.WatchStatus)
@@ -2079,7 +2106,7 @@ type EpisodeBatchOptions struct {
 
 // ContinueDeck selects on-deck episodes per show.
 type ContinueDeck interface {
-	Prepare(ctx context.Context, shows []core.RatingKey)
+	Prepare(ctx context.Context, shows []core.RatingKey) context.Context
 	Select(ctx context.Context, show core.RatingKey) (*core.Title, map[core.RatingKey]core.WatchStatus)
 }
 
@@ -2092,6 +2119,7 @@ type ContinueDeckOptions struct {
 	Hydrate             func(context.Context, []core.RatingKey) []core.Title
 	Unavailable         func(context.Context, *core.Title) bool
 	PrepareAvailability func(context.Context, []core.Title) func(*core.Title) bool
+	PrepareFallback     func(context.Context, []core.RatingKey) context.Context
 	Fallback            func(context.Context, core.RatingKey, []core.Title, bool) (*core.Title, map[core.RatingKey]core.WatchStatus)
 }
 
@@ -2103,12 +2131,18 @@ type Continue interface {
 	Shelf(ctx context.Context, viewer *core.User, kind core.MediaType, limit int) ([]core.Title, map[core.RatingKey]core.WatchStatus, bool)
 }
 
+// ContinuePageSource prepares a bounded page after applying row admission.
+type ContinuePageSource interface {
+	AdmittedPage(context.Context, *User, int, func([]Title, map[RatingKey]WatchStatus) []Title) ([]Title, map[RatingKey]WatchStatus)
+}
+
 // ContinueOptions configures a Continue selector.
 type ContinueOptions struct {
 	IndexedHome         func(context.Context) bool
 	PreloadRatings      func(context.Context, *core.User, []core.Title) context.Context
 	ShowOnDeck          func(context.Context, core.RatingKey) (*core.Title, map[core.RatingKey]core.WatchStatus)
-	PrepareShowOnDeck   func(context.Context, []core.RatingKey)
+	WithOnDeckContext   func(context.Context, []core.RatingKey) context.Context
+	PrepareShowOnDeck   func(context.Context, []core.RatingKey) context.Context
 	PrefetchTitles      func(context.Context, []core.RatingKey)
 	Filter              func(context.Context, *core.User, []core.Title) []core.Title
 	State               core.State
@@ -2125,7 +2159,7 @@ type ContinueOptions struct {
 	GetTitles           func(context.Context, []core.RatingKey) []core.Title
 	SectionAllowed      func(*core.User, core.MediaType) bool
 	OnError             func(error)
-	FavoriteShows       func(context.Context, *core.User) (map[core.RatingKey]bool, error)
+	FavoriteShowsFor    func(context.Context, *core.User, []core.RatingKey) (map[core.RatingKey]bool, error)
 	Unrestricted        func(*core.User) bool
 }
 
@@ -2279,7 +2313,7 @@ type ExperienceServices interface {
 	RecommenderSource() core.Recommender
 	VibeSearchSource() VibeSearcher
 	SearchSources() SearchSources
-	FavoriteShowsFunc() func(context.Context, *core.User) (map[core.RatingKey]bool, error)
+	FavoriteShowsForFunc() func(context.Context, *core.User, []core.RatingKey) (map[core.RatingKey]bool, error)
 	FilterAvailableFunc() func(context.Context, []core.Title) []core.Title
 	JudgedOnFactsFunc() func(context.Context) func(core.Title) bool
 	PrioritizeAvailableFunc() func(context.Context, []core.Title) []core.Title
@@ -2378,12 +2412,7 @@ func PickAudio(info core.MediaInfo, langs []string) int {
 			if st.Type != "audio" {
 				continue
 			}
-			tier := langtag.MatchTier(lang, st.Language)
-			if lang == info.PreferredAudioLanguage {
-				for _, tag := range trackmatch.Describe(st).Languages {
-					tier = max(tier, langtag.MatchTier(lang, tag))
-				}
-			}
+			tier := audioLanguageTier(lang, st, lang == info.PreferredAudioLanguage)
 			if tier == 0 {
 				continue
 			}
@@ -2699,7 +2728,7 @@ func (noopExperience) PlaylistsSource() Playlists     { return nil }
 func (noopExperience) RecommenderSource() Recommender { return nil }
 func (noopExperience) VibeSearchSource() VibeSearcher { return nil }
 func (noopExperience) SearchSources() SearchSources   { return SearchSources{} }
-func (noopExperience) FavoriteShowsFunc() func(context.Context, *User) (map[RatingKey]bool, error) {
+func (noopExperience) FavoriteShowsForFunc() func(context.Context, *User, []RatingKey) (map[RatingKey]bool, error) {
 	return nil
 }
 func (noopExperience) FilterAvailableFunc() func(context.Context, []Title) []Title {
@@ -2724,4 +2753,42 @@ func (noopExperience) LibraryGUIDs() LibraryGUIDs                         { retu
 func (noopExperience) LibraryMetadata() LibraryMetadata                   { return nil }
 func (noopExperience) Markers(context.Context, RatingKey, MediaInfo) ([]MarkerRange, error) {
 	return nil, nil
+}
+
+// audioLanguageTier ranks one audio stream for a wanted language. When the
+// viewer wants a regional variant (fr-FR), a variant named in the track title
+// (VFF, VFQ, "French (Canada)") decides the match through the extended
+// BCP-47 rank, so the exact variant beats an untagged track, which beats
+// another region. A generic want keeps the plain language tier, and the
+// viewer's preferred language also matches one that only the title names.
+func audioLanguageTier(want string, st core.StreamInfo, preferred bool) int {
+	if tag, ok := langtag.ParseCompatible(want); !ok || tag.Region == "" {
+		tier := langtag.MatchTier(want, st.Language)
+		if preferred {
+			for _, tag := range trackmatch.Describe(st).Languages {
+				tier = max(tier, langtag.MatchTier(want, tag))
+			}
+		}
+		return tier
+	}
+	tags := trackmatch.Describe(st).Languages
+	if len(tags) == 0 {
+		tags = []string{st.Language}
+	}
+	// A region is more specific than the bare code of the same language beside
+	// it. Other languages on a mixed track keep their bare code.
+	regional := map[string]bool{}
+	for _, raw := range tags {
+		if tag, ok := langtag.ParseCompatible(raw); ok && tag.Region != "" {
+			regional[tag.Primary] = true
+		}
+	}
+	best := 0
+	for _, raw := range tags {
+		if tag, ok := langtag.ParseCompatible(raw); ok && tag.Region == "" && regional[tag.Primary] {
+			continue
+		}
+		best = max(best, langtag.MatchRank(want, raw))
+	}
+	return best
 }

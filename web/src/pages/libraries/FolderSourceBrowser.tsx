@@ -1,6 +1,6 @@
 import { Button, Input } from "@braedonsaunders/appkit-ui";
 import { ArrowLeft, ArrowUp, ChevronRight, ExternalLink, Folder } from "lucide-react";
-import { Fragment, useEffect, useState, type ReactNode } from "react";
+import { Fragment, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { MutationError } from "../../components/feedback";
 import { t, tn } from "../../i18n";
 import { formatNumber } from "../../lib/format";
@@ -28,6 +28,7 @@ export function BreakablePath({ path, className = "" }: { path: string; classNam
 function ServerFolderBrowser({
   listing,
   busy,
+  saving,
   error,
   onBrowse,
   pathDraft,
@@ -35,6 +36,7 @@ function ServerFolderBrowser({
 }: {
   listing: ServerFolderListing | null;
   busy: boolean;
+  saving: boolean;
   error: unknown;
   onBrowse: (path: string) => void;
   pathDraft: string;
@@ -66,6 +68,7 @@ function ServerFolderBrowser({
         <div className="min-w-0 flex-1">
           <Input
             value={pathDraft}
+            disabled={saving}
             onChange={(e) => onPathDraft(e.target.value)}
             placeholder={t("/mnt/media or \\\\nas\\share")}
             aria-label={t("Go to folder path")}
@@ -142,82 +145,102 @@ export function useFolderSourceBrowser({
   active?: boolean;
   initialPath?: string;
   onClose: () => void;
-  onSave: (path: string, preview?: LocalPreviewCounts) => Promise<void>;
+  onSave: (path: string, preview: LocalPreviewCounts) => Promise<void>;
 }): FolderSourceBrowserState {
   const [listing, setListing] = useState<ServerFolderListing | null>(null);
   const [pathDraft, setPathDraft] = useState(initialPath);
-  const [browseBusy, setBrowseBusy] = useState(false);
   const [preview, setPreview] = useState<{ path: string; counts: LocalPreviewCounts } | null>(null);
-  const [previewing, setPreviewing] = useState(false);
-  const [saving, setSaving] = useState(false);
+  const [operation, setOperation] = useState<"browse" | "preview" | "save" | null>(null);
   const [error, setError] = useState<unknown>(null);
+  const request = useRef<AbortController | null>(null);
 
-  const loadFolder = async (path: string) => {
-    setBrowseBusy(true);
+  const cancelRequest = useCallback(() => {
+    request.current?.abort();
+    request.current = null;
+  }, []);
+
+  const startRequest = useCallback(
+    (mode: "browse" | "preview" | "save") => {
+      cancelRequest();
+      const controller = new AbortController();
+      request.current = controller;
+      setOperation(mode);
+      setError(null);
+      return controller.signal;
+    },
+    [cancelRequest],
+  );
+
+  const editPath = (path: string) => {
+    cancelRequest();
+    setOperation(null);
     setError(null);
-    try {
-      const res = await localFoldersApi.folders(path);
-      setListing(res);
-      setPathDraft(res.path);
-    } catch (e) {
-      setError(e);
-    } finally {
-      setBrowseBusy(false);
-    }
+    setPreview(null);
+    setPathDraft(path);
   };
+
+  const loadFolder = useCallback(
+    async (path: string) => {
+      const signal = startRequest("browse");
+      setPathDraft(path);
+      setPreview(null);
+      try {
+        const res = await localFoldersApi.folders(path, signal);
+        if (signal.aborted) return;
+        setListing(res);
+        // The initial location is for browsing. Choosing a scan root is explicit.
+        if (path) setPathDraft(res.path);
+      } catch (e) {
+        if (!signal.aborted) setError(e);
+      } finally {
+        if (!signal.aborted) setOperation(null);
+      }
+    },
+    [startRequest],
+  );
 
   useEffect(() => {
     if (!active) return;
-    setPreview(null);
-    setPathDraft(initialPath);
+    setListing(null);
     void loadFolder(initialPath);
-  }, [active, initialPath]);
+    return cancelRequest;
+  }, [active, initialPath, loadFolder, cancelRequest]);
 
-  const chosen = pathDraft.trim() || listing?.path || "";
-
-  const previewFolder = async () => {
-    if (!chosen) return;
-    setPreviewing(true);
-    setError(null);
-    try {
-      const next = await localFoldersApi.preview(chosen);
-      setPreview({ path: chosen, counts: next });
-    } catch (e) {
-      setError(e);
-    } finally {
-      setPreviewing(false);
-    }
-  };
-
+  const chosen = pathDraft.trim();
   const counts = preview?.path === chosen ? preview.counts : undefined;
 
-  const submit = async () => {
-    if (!chosen) return;
-    setSaving(true);
-    setError(null);
+  const checkFolder = async (mode: "preview" | "save") => {
+    if (!chosen || operation) return;
+    const signal = startRequest(mode);
     try {
-      await onSave(chosen, counts);
-      onClose();
+      const next =
+        mode === "save" && counts ? counts : await localFoldersApi.preview(chosen, signal);
+      if (signal.aborted) return;
+      setPreview({ path: chosen, counts: next });
+      if (mode === "save") {
+        await onSave(chosen, next);
+        if (!signal.aborted) onClose();
+      }
     } catch (e) {
-      setError(e);
+      if (!signal.aborted) setError(e);
     } finally {
-      setSaving(false);
+      if (!signal.aborted) setOperation(null);
     }
   };
 
   return {
     listing,
     pathDraft,
-    setPathDraft,
-    browseBusy,
-    previewing,
-    saving,
+    setPathDraft: editPath,
+    browseBusy: operation === "browse",
+    previewing: operation === "preview",
+    saving: operation === "save",
     error,
     chosen,
     counts,
     loadFolder,
-    previewFolder,
-    submit,
+    previewFolder: () => checkFolder("preview"),
+    submit: () => checkFolder("save"),
   };
 }
 
@@ -257,6 +280,7 @@ export function FolderSourceBrowserBody({ browser }: { browser: FolderSourceBrow
       <ServerFolderBrowser
         listing={browser.listing}
         busy={browser.browseBusy || browser.saving}
+        saving={browser.saving}
         error={browser.error}
         onBrowse={(p) => void browser.loadFolder(p)}
         pathDraft={browser.pathDraft}
@@ -285,7 +309,13 @@ export function FolderSourceBrowserFooter({
   leading?: ReactNode;
 }) {
   return (
-    <div className="flex flex-wrap items-center justify-between gap-2">
+    <div className="flex w-full flex-wrap items-center justify-between gap-2">
+      {browser.chosen ? (
+        <p className="w-full text-xs text-fg-muted">
+          <span className="mr-2 font-medium">{t("Folder path")}</span>
+          <BreakablePath path={browser.chosen} />
+        </p>
+      ) : null}
       <div>
         {onBack ? (
           <Button variant="ghost" disabled={browser.saving} onClick={onBack}>
@@ -310,7 +340,7 @@ export function FolderSourceBrowserFooter({
           {t("Preview")}
         </Button>
         <Button
-          disabled={browser.saving || browser.browseBusy || !browser.chosen}
+          disabled={browser.saving || browser.previewing || browser.browseBusy || !browser.chosen}
           onClick={() => void browser.submit()}
         >
           {submitLabel}

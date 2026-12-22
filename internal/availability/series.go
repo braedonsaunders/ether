@@ -70,7 +70,7 @@ func (s *Service) filterDiscovery(ctx context.Context, items []core.Title, input
 		}
 		if len(keys)+len(releaseKeys) > 0 {
 			if f, err := s.pagingFilterFor(ctx, core.Filter{Type: core.TypeShow}, input); err == nil {
-				if evidence, err := s.readPublishedEvidence(ctx, reader, keys, releaseKeys, f); err == nil {
+				if evidence, err := s.readPublishedEvidence(ctx, reader, keys, releaseKeys, f, input); err == nil {
 					published = evidence
 				}
 			}

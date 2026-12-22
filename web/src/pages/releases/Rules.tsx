@@ -407,7 +407,7 @@ export function RulesTab() {
       <p className="text-sm text-fg-muted">
         {t("What a device can play is set in")}{" "}
         <Link className="text-primary underline" to="/playback/devices">
-          {t("Playback › Devices")}
+          {t("Playback")} › {t("App compatibility")}
         </Link>
       </p>
 

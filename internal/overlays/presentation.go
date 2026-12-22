@@ -3,6 +3,7 @@ package overlays
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -44,12 +45,30 @@ func (s *Service) InspectWithLang(ctx context.Context, u *core.User, t *core.Tit
 	return s.inspectWithAspect(ctx, u, t, cfg, lang, cfg.Landscape), nil
 }
 
+type studioExplainKey struct{}
+
 func (s *Service) inspectWithAspect(ctx context.Context, u *core.User, t *core.Title, cfg Settings, lang string, landscape bool) Presentation {
+	cfg.landscapeTarget = landscape
 	out := s.presentation(ctx, u, t, cfg, lang)
 	if cfg.hasCreditsLayer() {
 		out.Layers = append(out.Layers, creditsLayerReport(t, cfg, out.Elements.CreditsLabel, lang))
 	}
-	if cfg.ArtworkMode == ArtworkModeTextless {
+	kind := studioArtworkKind(t, landscape)
+	if kind == "backdrop" && s.OwnerArtworkVersion(ctx, t, kind) == "" && t.BackdropPath == "" {
+		kind = "poster"
+	}
+	skipped := s.skipTitleLayers(ctx, t, kind)
+	if skipped && kind == "poster" && ctx.Value(studioExplainKey{}) == true {
+		if source := s.orderedStudioPosterSource(t); source != nil {
+			image, _, err := s.orderedStudioPoster(ctx, source, u, t, cfg, lang, 342, false)
+			skipped = err == nil && image.Source == "owner"
+		}
+	}
+	if skipped {
+		for _, key := range []string{"logo", "vignette"} {
+			out.Layers = append(out.Layers, LayerReport{Key: key, State: "skipped", Labels: []string{}, Reason: "custom_artwork"})
+		}
+	} else if cfg.ArtworkMode == ArtworkModeTextless {
 		out.Layers = append(out.Layers, s.logoLayerReport(ctx, u, t, cfg, lang, landscape))
 	}
 	return out
@@ -98,6 +117,32 @@ func (s *Service) logoLayerReport(ctx context.Context, u *core.User, t *core.Tit
 }
 
 const maxPosterLabels = 6
+
+// ArtworkRowFacts reports the catalogue facts outside the title row that
+// active poster and landscape layers can use.
+func (s *Service) ArtworkRowFacts(ctx context.Context) core.TitleFacts {
+	if s == nil {
+		return 0
+	}
+	cfg, err := s.resolvedSettings(ctx)
+	if err != nil || !cfg.Enabled {
+		return 0
+	}
+	var facts core.TitleFacts
+	if cfg.showsPortraitGenre() || cfg.Details && cfg.Canvas != nil && cfg.Canvas.LandscapeLook != nil {
+		facts |= core.FactGenres
+	}
+	if cfg.showsCreditsLayer() {
+		facts |= core.FactKeywords
+	}
+	return facts
+}
+
+func (cfg Settings) showsPortraitGenre() bool {
+	return cfg.RatingLayout != RatingLayoutOff && (cfg.Ratings || cfg.Details || cfg.RatingLayout == RatingLayoutInfoStrip && cfg.ShowAgeRating()) &&
+		cfg.Layers != nil && cfg.Layers.Info != nil && slices.Contains(cfg.Layers.Info.Fields, "genre") &&
+		(cfg.Canvas == nil || !cfg.Canvas.isHidden("ratings"))
+}
 
 func episodeBadgesOff(t *core.Title, cfg Settings) bool {
 	return t.Type == core.TypeEpisode && !cfg.BadgesOnEpisodes()
@@ -436,19 +481,32 @@ func posterPlan(t *core.Title, cfg Settings, now time.Time, f Facts, scores []ra
 	add("ratings", cfg.Ratings, ratingLabels, ratingsReason, "No rated votes yet; optional rating providers can add more sources")
 	var details []string
 	var detailBase []string
+	var genre string
+	if enabled && len(t.Genres) != 0 && (cfg.usesLandscapeLook() && cfg.Details || !cfg.landscapeTarget && cfg.showsPortraitGenre()) {
+		// Both row reads and full hydration aggregate genre facts without
+		// an order. Use the same displayed genre and version on either path.
+		genre = sanitizeLabel(slices.Min(t.Genres))
+	}
+	detailsReason := "Year, runtime and content rating from the catalogue"
 	if enabled && cfg.Details {
 		var parts []string
+		if cfg.usesLandscapeLook() {
+			detailsReason = "Genre and year from the catalogue"
+			if genre != "" {
+				parts = append(parts, genre)
+			}
+		}
 		if t.Year > 0 {
 			y := fmt.Sprint(t.Year)
 			parts = append(parts, y)
 			detailBase = append(detailBase, y)
 		}
-		if t.Runtime > 0 {
+		if !cfg.usesLandscapeLook() && t.Runtime > 0 {
 			rt := fmt.Sprintf("%dm", int(t.Runtime/time.Minute))
 			parts = append(parts, rt)
 			detailBase = append(detailBase, rt)
 		}
-		if age != "" {
+		if !cfg.usesLandscapeLook() && age != "" {
 			parts = append(parts, age)
 		}
 		if len(parts) > 0 {
@@ -456,7 +514,7 @@ func posterPlan(t *core.Title, cfg Settings, now time.Time, f Facts, scores []ra
 		}
 	}
 	detailIndex := len(out.Labels)
-	add("details", cfg.Details, details, "Year, runtime and content rating from the catalogue", "No catalogue details available")
+	add("details", cfg.Details, details, detailsReason, "No catalogue details available")
 	if !studio && badge != "" && len(out.Labels) > detailIndex {
 		out.legacyCertification = &legacyCertificationMark{
 			Index: detailIndex, Key: badge, Details: strings.Join(detailBase, " · "),
@@ -496,6 +554,7 @@ func posterPlan(t *core.Title, cfg Settings, now time.Time, f Facts, scores []ra
 			QualityTokens:      qualityTokens,
 			RatingLabels:       studioRatings,
 			DetailParts:        detailBase,
+			Genre:              genre,
 			PluginLabels:       allPluginLabels,
 			NumericScore:       numericScore,
 			ContentRating:      age,

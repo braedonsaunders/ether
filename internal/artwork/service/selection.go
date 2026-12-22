@@ -104,35 +104,33 @@ func (s Source) ArtPath(ctx context.Context, req frontend.ArtworkRequest, elemen
 		if s.Playlists == nil || u == nil {
 			return "", 0, core.ErrNotFound
 		}
+		// The cover comes from the first members, as a collection's comes
+		// from its first items. Walking on through a long playlist whose
+		// first members have no artwork read every member on every visit.
 		const window = 16
-		for offset := 0; ; offset += window {
-			keys, err := s.playlistArtworkKeys(ctx, u.ID, key, offset, window)
-			if err != nil {
-				return "", 0, err
+		keys, err := s.playlistArtworkKeys(ctx, u.ID, key, 0, window)
+		if err != nil {
+			return "", 0, err
+		}
+		for _, k := range keys {
+			if k == 0 || k.Kind() == core.KindPlaylist || k.Kind() == core.KindCollection || k.Kind() == core.KindSmart {
+				continue
 			}
-			for _, k := range keys {
-				if k == 0 || k.Kind() == core.KindPlaylist || k.Kind() == core.KindCollection || k.Kind() == core.KindSmart {
-					continue
-				}
-				member := req
-				member.Item = k
-				// Episodes often only have a still of their own. Use the
-				// normal title selection to inherit the show's poster.
-				want := "poster"
-				if element == "art" {
-					want = "art"
-				}
-				if path, width, err := s.ArtPath(ctx, member, want); err == nil && path != "" {
+			member := req
+			member.Item = k
+			// Episodes often only have a still of their own. Use the
+			// normal title selection to inherit the show's poster.
+			want := "poster"
+			if element == "art" {
+				want = "art"
+			}
+			if path, width, err := s.ArtPath(ctx, member, want); err == nil && path != "" {
+				return path, width, nil
+			}
+			if want == "art" {
+				if path, width, err := s.ArtPath(ctx, member, "poster"); err == nil && path != "" {
 					return path, width, nil
 				}
-				if want == "art" {
-					if path, width, err := s.ArtPath(ctx, member, "poster"); err == nil && path != "" {
-						return path, width, nil
-					}
-				}
-			}
-			if len(keys) < window {
-				break
 			}
 		}
 		return "", 0, core.ErrNotFound

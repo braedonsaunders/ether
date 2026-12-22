@@ -78,28 +78,6 @@ func isSafePluginRoute(p string) bool {
 	return true
 }
 
-// SetFlowsBackends wires the Events bus, Events schema registry, and Flows
-// action registry after Manager construction and immediately registers all
-// currently installed enabled plugins' events and actions.
-func (m *Manager) SetFlowsBackends(bus *events.Bus, reg *events.Registry, actions flows.ActionRegistry) {
-	m.mu.Lock()
-	m.deps.EventBus = bus
-	m.deps.EventRegistry = reg
-	m.deps.FlowActions = actions
-	m.mu.Unlock()
-
-	if reg == nil && actions == nil {
-		return
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	if recs, err := m.store.list(ctx); err == nil {
-		for _, r := range recs {
-			m.syncFlowsPlugin(ctx, r)
-		}
-	}
-}
-
 func (m *Manager) flowsEventBus() *events.Bus {
 	m.mu.Lock()
 	defer m.mu.Unlock()

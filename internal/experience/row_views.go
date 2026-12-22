@@ -83,6 +83,9 @@ type RowViewOptions struct {
 	Active         func(context.Context, int64) (*core.User, error)
 	Build          func(context.Context, frontend.RowViewRequest) ([]RowViewSnapshot, error)
 	PrepareListing func(context.Context, frontend.RowViewRequest) (context.Context, string, error)
+	// bootstrapListingRevision checks a cached Vela manifest against the
+	// current assembly proof before any of its pages are hydrated.
+	bootstrapListingRevision func(context.Context, frontend.RowViewRequest) (string, error)
 	// ValidRow checks current placement, collection and viewer preference scope,
 	// including the snapshot revision; it must fail closed on uncertainty.
 	// PreparePolicy batches shared proofs for one policy pass only. It must
@@ -238,8 +241,21 @@ func (s *RowViewService) ListRowViews(ctx context.Context, req frontend.RowViewR
 	manifestScope := hex.EncodeToString(scopeHash[:])
 	tokenVisit := s.useVelaRowTokens(req.Protocol)
 	if tokenVisit && !req.Refresh {
-		if views := s.cachedVelaVisit(manifestScope); views != nil {
-			return views, nil
+		if manifest, ok := s.cachedVelaVisit(manifestScope); ok {
+			current := true
+			if s.o.bootstrapListingRevision != nil && bootstrapProofFor(ctx, u.ID) != nil {
+				revision, err := s.o.bootstrapListingRevision(ctx, req)
+				if err != nil {
+					return nil, err
+				}
+				current = revision == manifest.revision
+			}
+			if current {
+				if manifest.pending {
+					frontend.ReportHomeWorkPending(ctx)
+				}
+				return manifest.views, nil
+			}
 		}
 	}
 	if !tokenVisit && !req.Refresh {
@@ -254,6 +270,7 @@ func (s *RowViewService) ListRowViews(ctx context.Context, req frontend.RowViewR
 		// or policy revision; replace it instead of rejecting a fresh visit.
 		req.Refresh = errors.Is(err, ErrRowViewStale)
 	}
+	epoch := frontend.HomeWorkEpochFor(ctx)
 	var homePending atomic.Bool
 	buildCtx := frontend.WithHomeWorkPending(ctx, func() {
 		homePending.Store(true)
@@ -370,7 +387,7 @@ func (s *RowViewService) ListRowViews(ctx context.Context, req frontend.RowViewR
 		})
 	}
 	if tokenVisit {
-		return s.newVelaVisit(req, manifestScope, candidates, !homePending.Load())
+		return s.newVelaVisit(req, manifestScope, candidates, homePending.Load(), epoch)
 	}
 	// UUIDs have no embedded visit data. Clustered clients can use a new
 	// UUID on another node immediately, so publish shared visits before reply.

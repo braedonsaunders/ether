@@ -13,10 +13,13 @@ import (
 	"image/jpeg"
 	"image/png"
 	"math"
+	"slices"
 	"sort"
 	"strings"
 	"unicode/utf8"
 
+	"github.com/braedonsaunders/ether/internal/artwork"
+	"github.com/braedonsaunders/ether/internal/overlays/landscapelook"
 	xdraw "golang.org/x/image/draw"
 	"golang.org/x/image/font"
 )
@@ -70,6 +73,7 @@ func (el CanvasElement) placement() ObjectPlacement {
 // CanvasDesign stores per-layer placement, custom elements, and explicit
 // bottom-to-top stacking order so the server compositor renders WYSIWYG.
 type CanvasDesign struct {
+	LandscapeLook   *landscapelook.Settings    `json:"landscapeLook,omitempty"`
 	CreditsIcon     string                     `json:"creditsIcon,omitempty"`
 	CreditsBackdrop string                     `json:"creditsBackdrop,omitempty"`
 	NetworkColor    string                     `json:"networkColor,omitempty"`
@@ -83,12 +87,12 @@ type CanvasDesign struct {
 
 const (
 	maxCanvasElements    = 12
-	builtinCanvasObjects = 10
+	builtinCanvasObjects = 11
 )
 
 func canvasObjectID(id string) bool {
 	switch id {
-	case "vignette", "logo", "network", "credits", "ribbon", "marks", "ratings", "age", "text", "shape":
+	case "landscape-shade", "vignette", "logo", "network", "credits", "ribbon", "marks", "ratings", "age", "text", "shape":
 		return true
 	default:
 		return false
@@ -151,6 +155,10 @@ func cloneCanvas(d *CanvasDesign) *CanvasDesign {
 		NetworkColor: d.NetworkColor, NetworkBackdrop: d.NetworkBackdrop,
 		Text:  d.Text,
 		Shape: d.Shape,
+	}
+	if d.LandscapeLook != nil {
+		look := *d.LandscapeLook
+		out.LandscapeLook = &look
 	}
 	if len(d.Objects) > 0 {
 		out.Objects = make(map[string]ObjectPlacement, len(d.Objects))
@@ -222,6 +230,11 @@ func validateCanvas(d *CanvasDesign) error {
 	if d == nil {
 		return nil
 	}
+	if d.LandscapeLook != nil {
+		if err := d.LandscapeLook.Validate(); err != nil {
+			return err
+		}
+	}
 	if len(d.Objects) > builtinCanvasObjects || len(d.Elements) > maxCanvasElements || utf8.RuneCountInString(d.Text) > 80 {
 		return errors.New("invalid poster design")
 	}
@@ -236,7 +249,7 @@ func validateCanvas(d *CanvasDesign) error {
 		return errors.New("Choose an available network logo backing")
 	}
 	switch d.CreditsIcon {
-	case "", "film", "star", "text":
+	case "", "film", "star", "clapper", "popcorn", "sparkles", "ticket", "text":
 	default:
 		return errors.New("invalid poster design")
 	}
@@ -390,11 +403,13 @@ func (v Settings) hasDesign() bool {
 		return v.Enabled
 	}
 	visible := func(id string) bool { return !v.Canvas.isHidden(id) }
-	return v.Localize || v.Personalize || v.Landscape ||
+	return v.Localize || v.Personalize || v.Landscape || v.Canvas.LandscapeLook != nil ||
 		(v.hasNetworkLayer() && visible("network")) ||
 		v.showsCreditsLayer() ||
 		(visible("logo") && v.ArtworkMode == ArtworkModeTextless) ||
-		(visible("vignette") && (v.Vignette == VignetteDark || v.Vignette == VignetteTinted)) ||
+		v.ArtworkMode == ArtworkModeTextlessOnly ||
+		(visible("vignette") && (v.Vignette == VignetteDark || v.Vignette == VignetteTinted || v.Layers.hasVisibleShade())) ||
+		v.Layers.hasFraming() ||
 		(visible("ribbon") && v.Status && v.RibbonShape != RibbonShapeOff) ||
 		(visible("marks") && v.Quality && v.QualityStyle != QualityStyleOff) ||
 		(visible("ratings") && (v.Ratings || v.Details) && v.RatingLayout != RatingLayoutOff) ||
@@ -431,19 +446,21 @@ type CanvasLayer struct {
 }
 
 type canvasPreview struct {
-	creditsLang      string
-	ageBadgeKey      string
-	ageText          string
-	officialAgeText  string
-	numericAgeText   string
-	AgeStylePreviews map[string]string `json:"ageStylePreviews,omitempty"`
-	landscape        bool
-	Base             string        `json:"base"` // data:image/jpeg;base64,...
-	Width            int           `json:"width"`
-	Height           int           `json:"height"`
-	Tint             string        `json:"tint,omitempty"`         // #rrggbb sampled dark tint
-	PosterAccent     string        `json:"posterAccent,omitempty"` // #rrggbb sampled highlight
-	Layers           []CanvasLayer `json:"layers"`
+	creditsLang       string
+	ageBadgeKey       string
+	ageText           string
+	officialAgeText   string
+	numericAgeText    string
+	AgeStylePreviews  map[string]string `json:"ageStylePreviews,omitempty"`
+	landscape         bool
+	Base              string                     `json:"base"`             // data:image/jpeg;base64,...
+	Border            *BorderLayer               `json:"border,omitempty"` // width in output pixels
+	Width             int                        `json:"width"`
+	Height            int                        `json:"height"`
+	Tint              string                     `json:"tint,omitempty"`         // #rrggbb sampled dark tint
+	PosterAccent      string                     `json:"posterAccent,omitempty"` // #rrggbb sampled highlight
+	MediuxAttribution *artwork.MediuxAttribution `json:"mediuxAttribution,omitempty"`
+	Layers            []CanvasLayer              `json:"layers"`
 }
 
 func canvasDataURL(mime string, data []byte) string {
@@ -459,6 +476,16 @@ type studioLayer struct {
 	ageShieldFallback bool
 	placement         ObjectPlacement
 	paint             func(*image.RGBA) error
+	// paintOver replaces paint for a layer that also reads the poster
+	// under it, such as frosted glass. The two may be the same image.
+	paintOver func(dst, under *image.RGBA) error
+}
+
+func (l *studioLayer) draw(dst, under *image.RGBA) error {
+	if l.paintOver != nil {
+		return l.paintOver(dst, under)
+	}
+	return l.paint(dst)
 }
 
 // paintStudioLayers renders the poster overlays either into the canvas preview
@@ -471,19 +498,34 @@ func paintStudioLayers(ctx context.Context, dst *image.RGBA, design *CanvasDesig
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			if err := layer.paint(dst); err != nil {
+			if err := layer.draw(dst, dst); err != nil {
 				return err
 			}
 		}
 		return nil
 	}
+	// under is the poster so far. The preview keeps dst as bare art, so it
+	// builds one of its own when a layer reads it.
+	under := dst
+	if preview != nil && slices.ContainsFunc(layers, func(l studioLayer) bool { return l.paintOver != nil }) {
+		under = image.NewRGBA(dst.Bounds())
+		draw.Draw(under, under.Bounds(), dst, dst.Bounds().Min, draw.Src)
+	}
 	w, h := dst.Bounds().Dx(), dst.Bounds().Dy()
 	if preview != nil {
 		var base bytes.Buffer
-		if err := jpeg.Encode(&base, dst, &jpeg.Options{Quality: 88}); err != nil {
+		mime := "image/jpeg"
+		var err error
+		if preview.landscape && design != nil && design.LandscapeLook != nil {
+			mime = "image/png"
+			err = png.Encode(&base, dst)
+		} else {
+			err = jpeg.Encode(&base, dst, &jpeg.Options{Quality: 88})
+		}
+		if err != nil {
 			return err
 		}
-		preview.Base = canvasDataURL("image/jpeg", base.Bytes())
+		preview.Base = canvasDataURL(mime, base.Bytes())
 		preview.Width, preview.Height = w, h
 		preview.Layers = []CanvasLayer{}
 	}
@@ -497,7 +539,7 @@ func paintStudioLayers(ctx context.Context, dst *image.RGBA, design *CanvasDesig
 			if r, ok := order[id]; ok {
 				return r
 			}
-			if id == "vignette" {
+			if id == "vignette" || id == "landscape-shade" {
 				return 0
 			}
 			return defaultRank
@@ -520,7 +562,7 @@ func paintStudioLayers(ctx context.Context, dst *image.RGBA, design *CanvasDesig
 				continue
 			}
 			if p.X == nil && p.Y == nil && (p.Scale == 0 || p.Scale == 1) && (p.Opacity == nil || *p.Opacity >= 1) {
-				if err := layer.paint(dst); err != nil {
+				if err := layer.draw(dst, dst); err != nil {
 					return err
 				}
 				continue
@@ -531,12 +573,15 @@ func paintStudioLayers(ctx context.Context, dst *image.RGBA, design *CanvasDesig
 		} else {
 			clear(scratch.Pix)
 		}
-		if err := layer.paint(scratch); err != nil {
+		if err := layer.draw(scratch, under); err != nil {
 			return err
 		}
 		bounds := alphaBounds(scratch)
 		if bounds.Empty() {
 			continue
+		}
+		if under != dst && !p.Hidden {
+			draw.Draw(under, bounds, scratch, bounds.Min, draw.Over)
 		}
 		natX := float64(bounds.Min.X) / float64(w)
 		natY := float64(bounds.Min.Y) / float64(h)

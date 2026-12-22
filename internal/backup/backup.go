@@ -59,6 +59,8 @@ CREATE INDEX backup_files_created ON backup_files(created);`)
 	store.Register("backup", 5, `ALTER TABLE backup_files ADD COLUMN ether_version TEXT NOT NULL DEFAULT '';`)
 }
 
+var ErrInProgress = errors.New("another backup is running")
+
 const maxBundleMetadata int64 = 16 << 20
 
 // LogicalDumpFile is the PostgreSQL bundle's database entry. Left in a data
@@ -71,10 +73,14 @@ type Service struct {
 	version         string
 	retain          int
 	mu              sync.Mutex
+	trackRecent     bool
+	recent          *recentDatabaseBackup
 	requestMu       sync.Mutex
 	requests        int
 	requestsDone    chan struct{}
 	stopping        bool
+	shutdownChanges context.Context
+	stopChanges     context.CancelFunc
 	// node is set on a clustered server (SetCluster).
 	node atomic.Pointer[Node]
 	// restoring serialises uploaded restores (Handler).
@@ -168,7 +174,11 @@ func New(db *sql.DB, configPath, dir string, retain int) *Service {
 	if retain < 1 {
 		retain = 7
 	}
-	return &Service{db: db, configPath: configPath, dir: dir, retain: retain, version: updater.Version}
+	shutdown, stop := context.WithCancel(context.Background())
+	return &Service{
+		db: db, configPath: configPath, dir: dir, retain: retain, version: updater.Version,
+		shutdownChanges: shutdown, stopChanges: stop,
+	}
 }
 
 // SetVersion sets the running Ether build version before the service is used.
@@ -418,12 +428,16 @@ func validateDebridPolicy(raw []byte) error {
 }
 
 func hashFile(path string) (string, error) {
+	return hashFileContext(context.Background(), path)
+}
+
+func hashFileContext(ctx context.Context, path string) (string, error) {
 	f, e := os.Open(path)
 	if e != nil {
 		return "", e
 	}
 	defer f.Close()
-	return hashReader(f)
+	return hashReader(snapshotReader{ctx: ctx, reader: f})
 }
 
 func hashReader(r io.Reader) (string, error) {
@@ -434,8 +448,22 @@ func hashReader(r io.Reader) (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
-// BeginShutdown stops admitting requested snapshots and returns a signal
-// for the requests already admitted, or nil when there are none.
+// snapshotReader checks for shutdown between bounded reads. A system call
+// already in progress must return before the backup can release the file.
+type snapshotReader struct {
+	ctx    context.Context
+	reader io.Reader
+}
+
+func (r snapshotReader) Read(p []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return r.reader.Read(p)
+}
+
+// BeginShutdown stops admission, cancels database-change snapshots and
+// returns a signal for all admitted requests to finish cleaning up.
 func (s *Service) BeginShutdown() <-chan struct{} {
 	if s == nil {
 		return nil
@@ -443,22 +471,48 @@ func (s *Service) BeginShutdown() <-chan struct{} {
 	s.requestMu.Lock()
 	defer s.requestMu.Unlock()
 	s.stopping = true
+	s.stopChanges()
 	return s.requestsDone
 }
 
 // Create takes a snapshot with everything, On Air media included.
 func (s *Service) Create(ctx context.Context) (Snapshot, error) {
+	return s.create(ctx, false, nil)
+}
+
+// CreateForDatabaseChange takes a complete backup or reports that another
+// backup already owns the writer instead of waiting while playback is drained.
+// accept records the database change before a reused backup releases its
+// SQLite writer fence. It must do no work on the database or HTTP response.
+func (s *Service) CreateForDatabaseChange(ctx context.Context, accept func()) (Snapshot, error) {
+	return s.create(ctx, true, accept)
+}
+
+func (s *Service) beginRequestedBackup(ctx context.Context, forChange bool) (context.Context, func(), error) {
 	s.requestMu.Lock()
 	if s.stopping {
 		s.requestMu.Unlock()
-		return Snapshot{}, errBackupStopping
+		return nil, nil, errBackupStopping
 	}
 	if s.requests == 0 {
 		s.requestsDone = make(chan struct{})
 	}
 	s.requests++
 	s.requestMu.Unlock()
-	defer func() {
+	var finishChange func()
+	if forChange {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithCancel(context.WithoutCancel(ctx))
+		stop := context.AfterFunc(s.shutdownChanges, cancel)
+		finishChange = func() {
+			stop()
+			cancel()
+		}
+	}
+	return ctx, func() {
+		if finishChange != nil {
+			finishChange()
+		}
 		s.requestMu.Lock()
 		defer s.requestMu.Unlock()
 		s.requests--
@@ -466,9 +520,34 @@ func (s *Service) Create(ctx context.Context) (Snapshot, error) {
 			close(s.requestsDone)
 			s.requestsDone = nil
 		}
-	}()
+	}, nil
+}
+
+// Serialise the short acceptance step with shutdown. Once acceptance
+// starts, shutdown must not cancel its SQLite fence before it finishes.
+func (s *Service) acceptDatabaseChange(accept func()) bool {
+	s.requestMu.Lock()
+	defer s.requestMu.Unlock()
+	if s.stopping {
+		return false
+	}
+	if accept != nil {
+		accept()
+	}
+	return true
+}
+
+func (s *Service) create(ctx context.Context, forChange bool, accept func()) (Snapshot, error) {
+	ctx, done, err := s.beginRequestedBackup(ctx, forChange)
+	if err != nil {
+		return Snapshot{}, err
+	}
+	defer done()
 	started := time.Now()
-	snap, dest, encrypted, err := s.createDetailed(ctx, true)
+	snap, dest, encrypted, reused, err := s.createDetailed(ctx, forChange, accept)
+	if reused || errors.Is(err, ErrInProgress) {
+		return snap, err
+	}
 	durMS := max(time.Since(started).Milliseconds(), int64(0))
 	if err != nil {
 		s.emitEvent(BackupEvent{
@@ -491,14 +570,32 @@ func (s *Service) Create(ctx context.Context) (Snapshot, error) {
 	return snap, nil
 }
 
-func (s *Service) createDetailed(ctx context.Context, withMedia bool) (Snapshot, string, bool, error) {
-	s.mu.Lock()
+func (s *Service) createDetailed(ctx context.Context, forChange bool, accept func()) (Snapshot, string, bool, bool, error) {
+	if forChange {
+		if !s.mu.TryLock() {
+			return Snapshot{}, "", false, false, ErrInProgress
+		}
+	} else {
+		s.mu.Lock()
+	}
 	defer s.mu.Unlock()
+	if forChange {
+		if snap, ok := s.reusableDatabaseBackup(ctx, accept); ok {
+			return snap, "", false, true, nil
+		}
+	}
 	settings, err := s.Settings(ctx)
 	if err != nil {
-		return Snapshot{}, "", false, err
+		return Snapshot{}, "", false, false, err
 	}
-	return s.createDetailedLocked(ctx, withMedia, settings)
+	if forChange {
+		settings.SkipVault = false
+	}
+	snap, dir, encrypted, err := s.createDetailedLocked(ctx, true, settings)
+	if err == nil && forChange && !s.acceptDatabaseChange(accept) {
+		err = context.Canceled
+	}
+	return snap, dir, encrypted, false, err
 }
 
 func (s *Service) createDetailedLocked(ctx context.Context, withMedia bool, settings Settings) (Snapshot, string, bool, error) {
@@ -521,10 +618,18 @@ func (s *Service) createDetailedLocked(ctx context.Context, withMedia bool, sett
 
 func (s *Service) createLocked(ctx context.Context, withMedia bool, settings Settings, dir string, shared bool, node *Node) (Snapshot, error) {
 	var out Snapshot
+	observation := s.observeDatabaseBackup(ctx, withMedia && !settings.SkipVault, node == nil)
+	if observation != nil {
+		defer func() {
+			if observation != nil {
+				_ = observation.conn.Close()
+			}
+		}()
+	}
 	if e := os.MkdirAll(dir, 0700); e != nil {
 		return out, e
 	}
-	space := stageSpace{path: dir, operation: "create this backup"}
+	space := stageSpace{ctx: ctx, path: dir, operation: "create this backup"}
 	if e := space.check(0); e != nil {
 		return out, e
 	}
@@ -587,7 +692,7 @@ func (s *Service) createLocked(ctx context.Context, withMedia bool, settings Set
 		if e = space.check(dbBytes); e != nil {
 			return out, fmt.Errorf("could not make a copy of the database (%d bytes): %w", dbBytes, e)
 		}
-		endRead := store.BeginLongRead(s.db, "a backup")
+		endRead := store.BeginLongRead(s.db, store.BackupRead)
 		_, e = s.db.ExecContext(ctx, `VACUUM INTO '`+strings.ReplaceAll(dbPath, "'", "''")+`'`)
 		endRead()
 		if e != nil {
@@ -626,7 +731,7 @@ func (s *Service) createLocked(ctx context.Context, withMedia bool, settings Set
 	defer closeMedia(media)
 	for _, name := range names {
 		path := filepath.Join(stage, name)
-		h, e := hashFile(path)
+		h, e := hashFileContext(ctx, path)
 		if e != nil {
 			return out, e
 		}
@@ -704,7 +809,7 @@ func (s *Service) createLocked(ctx context.Context, withMedia bool, settings Set
 			e = se
 			break
 		}
-		_, e = io.CopyN(tw, src, st.Size())
+		_, e = io.CopyN(tw, snapshotReader{ctx: ctx, reader: src}, st.Size())
 		src.Close()
 		if e != nil {
 			e = fmt.Errorf("could not add %s to the backup (%d bytes): %w", name, st.Size(), e)
@@ -716,12 +821,22 @@ func (s *Service) createLocked(ctx context.Context, withMedia bool, settings Set
 		closeLogical()
 	}
 	if e == nil {
-		e = writeMedia(tw, media, manifest.Created)
+		e = writeMedia(ctx, tw, media, manifest.Created)
 	}
-	for _, ce := range []error{tw.Close(), gz.Close(), f.Sync(), f.Close()} {
+	for _, ce := range []error{tw.Close(), gz.Close()} {
 		if e == nil {
 			e = ce
 		}
+	}
+	if e == nil {
+		e = ctx.Err()
+	}
+	if e == nil {
+		e = f.Sync()
+	}
+	closeErr := f.Close()
+	if e == nil {
+		e = closeErr
 	}
 	if e != nil {
 		if info, statErr := os.Stat(temp); statErr == nil {
@@ -731,6 +846,19 @@ func (s *Service) createLocked(ctx context.Context, withMedia bool, settings Set
 	}
 	if e = space.check(0); e != nil {
 		return out, e
+	}
+	// Keep the shared directory stable from the first rename through
+	// retention and record reconciliation. Staging and archive creation
+	// above can run on different nodes without owning this lock.
+	var unlockPublication func()
+	if shared && store.DialectOf(s.db) == store.Postgres {
+		// A canceled transaction could release its lock while a filesystem
+		// operation is still returning. Hold the session through cleanup.
+		unlockPublication, e = store.SessionLock(ctx, s.db, backupLocationLock(*node, dir, shared))
+		if e != nil {
+			return out, e
+		}
+		defer unlockPublication()
 	}
 	target := filepath.Join(dir, name)
 	if manifest.VaultPackCount > 0 {
@@ -747,6 +875,11 @@ func (s *Service) createLocked(ctx context.Context, withMedia bool, settings Set
 		}
 		return out, e
 	}
+	// From this point the complete archive and companions are published.
+	// A shutdown during housekeeping leaves the archive available.
+	if e = ctx.Err(); e != nil {
+		return out, e
+	}
 	retain := settings.Retain
 	if retain < 1 {
 		retain = s.retain
@@ -760,6 +893,9 @@ func (s *Service) createLocked(ctx context.Context, withMedia bool, settings Set
 	}
 	remaining := max(retain-1, 0)
 	for _, snap := range snaps {
+		if e = ctx.Err(); e != nil {
+			return out, e
+		}
 		if snap.Name == name {
 			out = snap
 			out.EtherVersion = manifest.EtherVersion
@@ -772,24 +908,49 @@ func (s *Service) createLocked(ctx context.Context, withMedia bool, settings Set
 			remaining--
 			continue
 		}
-		if e = os.Remove(filepath.Join(dir, snap.Name)); e != nil {
+		if e = os.Remove(filepath.Join(dir, snap.Name)); e != nil && (!shared || !errors.Is(e, os.ErrNotExist)) {
 			return out, e
 		}
 		if e = os.RemoveAll(filepath.Join(dir, snap.Name+".packs")); e != nil {
 			return out, e
 		}
 	}
-	res, e := s.db.ExecContext(ctx, `UPDATE backup_settings SET last_run=? WHERE id=1`, manifest.Created.Unix())
+	var publication *sql.Tx
+	noteTime := s.db.ExecContext
+	if unlockPublication != nil {
+		publication, e = s.db.BeginTx(ctx, nil)
+		if e != nil {
+			return out, e
+		}
+		defer publication.Rollback()
+		noteTime = publication.ExecContext
+	} else if observation != nil {
+		// Updating this bookkeeping field on the observer connection
+		// avoids invalidating the snapshot for its own last-run update.
+		noteTime = observation.conn.ExecContext
+	}
+	res, e := noteTime(ctx, `UPDATE backup_settings SET last_run=? WHERE id=1`, manifest.Created.Unix())
 	if e = checkSettingsUpdate(res, e); e != nil {
 		return out, e
 	}
 	if node != nil {
 		// Record the exact destination used for this job, even if a
 		// different cluster node changed the shared-directory setting.
-		if e = s.record(ctx, *node, dir, shared); e != nil {
+		if publication != nil {
+			if e = recordBackupFiles(ctx, publication, *node, dir, shared); e == nil {
+				e = publication.Commit()
+			}
+		} else {
+			e = s.record(ctx, *node, dir, shared)
+		}
+		if e != nil {
 			return out, e
 		}
 		out.Node, out.NodeID, out.Shared = node.Name, node.ID, shared
+	}
+	if observation != nil {
+		s.rememberDatabaseBackup(observation, out, target, manifest)
+		observation = nil
 	}
 	return out, nil
 }
@@ -830,6 +991,10 @@ func (s *Service) onairMedia(ctx context.Context, dbPath, dialect string, withMe
 	var out []mediaFile
 	seen := make(map[string]bool, len(digests))
 	for _, d := range digests {
+		if err := ctx.Err(); err != nil {
+			closeMedia(out)
+			return nil, err
+		}
 		if !validDigest(d) || seen[d] {
 			closeMedia(out)
 			return nil, errors.New("invalid On Air media list")
@@ -868,13 +1033,13 @@ func closeMedia(media []mediaFile) {
 	}
 }
 
-func writeMedia(tw *tar.Writer, media []mediaFile, created time.Time) error {
+func writeMedia(ctx context.Context, tw *tar.Writer, media []mediaFile, created time.Time) error {
 	for _, m := range media {
 		if e := tw.WriteHeader(&tar.Header{Name: onairEntryPrefix + m.digest, Mode: 0600, Size: m.size, ModTime: created}); e != nil {
 			return e
 		}
 		h := sha256.New()
-		if _, e := io.CopyN(io.MultiWriter(tw, h), m.f, m.size); e != nil {
+		if _, e := io.CopyN(io.MultiWriter(tw, h), snapshotReader{ctx: ctx, reader: m.f}, m.size); e != nil {
 			return fmt.Errorf("could not copy an On Air media file (%d bytes): %w", m.size, e)
 		}
 		if hex.EncodeToString(h.Sum(nil)) != m.digest {
@@ -1250,6 +1415,24 @@ func (s *Service) RunScheduled(ctx context.Context, now time.Time, attempts *Sch
 	return attempts.retry.next, err
 }
 
+var ErrScheduledDeferred = errors.New("scheduled backup deferred until the SQLite upgrade finishes")
+
+// ScheduledDeferred keeps a routine copy behind a progressing upgrade. A
+// stalled upgrade can take a due backup in its normal window. An upgrade
+// turn that retries then waits for the backup's read to end.
+func (s *Service) ScheduledDeferred(ctx context.Context) bool {
+	return scheduledUpgradeDeferred(store.OnlineUpgrade(ctx, s.db))
+}
+
+func scheduledUpgradeDeferred(u store.OnlineUpgradeStatus) bool {
+	if u.Snapshot || u.WaitingRead != "" {
+		return true
+	}
+	blocked := len(u.Failed) > 0 || u.QueueIdle || u.WALHeld
+	allowStalled := u.Stalled >= 24*time.Hour || (u.Stalled > 0 && blocked)
+	return u.Pending() && !allowStalled
+}
+
 // retryState spaces out attempts after scheduled backups fail.
 type retryState struct {
 	failures int
@@ -1271,6 +1454,9 @@ func (s *Service) tryScheduled(ctx context.Context, now time.Time) (Snapshot, st
 	if v.IntervalHours <= 0 || !schedule.Due(now, time.Unix(v.LastRun, 0), interval) {
 		return Snapshot{}, "", false, 0, nil
 	}
+	if s.ScheduledDeferred(ctx) {
+		return Snapshot{}, "", false, 0, ErrScheduledDeferred
+	}
 	snap, dest, encrypted, err := s.createDetailedLocked(ctx, !v.SkipOnAirMedia, v)
 	return snap, dest, encrypted, interval, err
 }
@@ -1283,7 +1469,7 @@ func (s *Service) runScheduled(ctx context.Context, now time.Time, r *retryState
 	started := time.Now()
 	snap, dest, encrypted, limit, e := s.tryScheduled(ctx, now)
 	if limit == 0 {
-		return false, nil
+		return false, e
 	}
 	if ctx.Err() != nil {
 		return true, ctx.Err()

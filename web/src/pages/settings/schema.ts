@@ -73,7 +73,9 @@ export const SERVER: FieldGroup[] = localized(() => [
         key: "bindAddress",
         label: t("Listen address"),
         kind: "text",
-        help: t("0.0.0.0 listens on every network interface."),
+        help: t(
+          "0.0.0.0 means every network. This covers Ether’s main port and the Console port if you set one. Apps such as Jellyfin and Emby use their own ports.",
+        ),
       },
       {
         key: "privatePort",
@@ -134,7 +136,7 @@ export const STREAM_LIMITS: FieldGroup[] = localized(() => [
         kind: "select",
         defaultValue: "auto",
         help: t(
-          "This setting applies to all playback apps. In Auto, an app can play straight from the source to save upload bandwidth or start sooner. Ether does not count this traffic in its bandwidth stats.",
+          "This setting applies to all playback apps. In Auto, an app can play straight from the source to save upload bandwidth or start sooner. Ether does not count this traffic in its bandwidth stats. TorBox files always play through Ether.",
         ),
         options: [
           { value: "relay", label: t("Relay through Ether") },
@@ -209,23 +211,6 @@ export function clusterServerGroups(): FieldGroup[] {
     },
   ];
 }
-
-export const CLUSTER_WEIGHT: FieldGroup[] = localized(() => [
-  {
-    title: "",
-    fields: [
-      {
-        key: "clusterWeight",
-        label: t("Node weight"),
-        kind: "number",
-        min: 0,
-        max: 100,
-        step: 1,
-        help: t("Share of provider connections, relative to other nodes."),
-      },
-    ],
-  },
-]);
 
 export const PLEX: FieldGroup[] = localized(() => [
   {
@@ -700,8 +685,9 @@ export const TRANSCODE: FieldGroup[] = localized(() => {
           kind: "number",
           min: 0,
           step: 1,
+          automaticValue: -1,
           help: t(
-            "How many videos can be converted at once. Leave the default unless several people watch together and the computer struggles.",
+            "Choose how many videos Ether can convert at once. Automatic uses the hardware test.",
           ),
         },
         {
@@ -842,6 +828,22 @@ export const SUBSOURCE: FieldGroup[] = localized(() => [
     title: "SubSource",
     description: t("Fetch subtitles from SubSource when a release doesn't include them."),
     fields: [{ key: "apiKey", label: t("API key"), kind: "secret" }],
+  },
+]);
+
+export const NAPISY24: FieldGroup[] = localized(() => [
+  {
+    title: "Napisy24",
+    description: t("Find Polish subtitles on Napisy24 by title."),
+    fields: [],
+  },
+]);
+
+export const NAPIPROJEKT: FieldGroup[] = localized(() => [
+  {
+    title: "NapiProjekt",
+    description: t("Find Polish subtitles on NapiProjekt that match the playing file exactly."),
+    fields: [],
   },
 ]);
 
@@ -1008,19 +1010,6 @@ export const SPIKE: FieldGroup[] = localized(() => [
     ],
   },
 ]);
-
-export const QUALITY_SOURCES = [
-  "remux",
-  "bluray",
-  "webdl",
-  "webrip",
-  "hdtv",
-  "dvd",
-  "screener",
-  "cam",
-];
-export const QUALITY_CODECS = ["av1", "hevc", "h264", "vp9", "mpeg2"];
-export const QUALITY_AUDIO = ["truehd", "dtshd", "eac3", "ac3", "dts", "aac", "flac", "opus"];
 
 export const MARKERS: FieldGroup[] = localized(() => [
   {

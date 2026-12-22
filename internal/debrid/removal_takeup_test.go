@@ -2,20 +2,21 @@ package debrid
 
 import (
 	"context"
-	"github.com/braedonsaunders/ether/internal/config"
 	"net/http/httptest"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
-// deletingKinds are the classes whose proven uncached trials the rule
-// deletes.
-var deletingKinds = []string{"realdebrid", "alldebrid", "torbox", "torrin"}
+// deletingKinds covers providers with strong create receipts.
+var deletingKinds = []string{"realdebrid", "torrin"}
+var deletingKindsWithAllDebrid = append(slices.Clone(deletingKinds), config.DebridAllDebrid)
 
 // takeupAttempt is a proven, committed uncached trial attempt naming id on
 // scope, as a deferred or startup decision holds it.
@@ -55,7 +56,7 @@ func TestRemovalPendingTakeupLifetime(t *testing.T) {
 			t.Fatal("Play refused the item")
 		}
 	}
-	for _, kind := range deletingKinds {
+	for _, kind := range deletingKindsWithAllDebrid {
 		for _, tc := range []struct {
 			name string
 			run  func(t *testing.T, e env) (survivor *claimAttempt, id string, sends bool)
@@ -127,7 +128,7 @@ func TestRemovalPendingTakeupLifetime(t *testing.T) {
 // provider's delete (which evicts its own caches first on AllDebrid and
 // TorBox) is never entered. The row settles kept.
 func TestRemovalTakenBeforeWorkBegins(t *testing.T) {
-	for _, kind := range deletingKinds {
+	for _, kind := range deletingKindsWithAllDebrid {
 		t.Run(kind+"/deferred decision", func(t *testing.T) {
 			db := store.OpenTest(t)
 			scope := claimTestScope(db, kind, true)

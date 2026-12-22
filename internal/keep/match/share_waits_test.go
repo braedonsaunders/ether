@@ -35,7 +35,7 @@ func shareRun(t *testing.T, s *Sources, j keep.Job) (keep.Job, int) {
 		return &episode, nil
 	}
 	c := cluster.NewSolo(cluster.Local{Roles: config.NodeRoles{config.RoleServer}, Identity: cluster.Identity{NodeID: "node"}}, nil)
-	runner.Runner{Store: s.Store, Cluster: c, NewPass: s.NewPass}.Run(walk)
+	runner.Runner{Store: s.Store, Cluster: c, NewPass: s.LeaderPass}.Run(walk)
 	got = must(s.Store.Job(ctx, j.ID))
 	var r Resume
 	if got.ResumeRelease != "" {
@@ -124,14 +124,14 @@ func TestShareWaitsCount(t *testing.T) {
 			must(s.Store.AddJob(t.Context(), keep.Job{KeepID: must(s.Store.Add(t.Context(), keep.Keep{TitleKey: core.EpisodeKey(2, 1, 3), Profile: "HD"}, keep.Reason{Reason: "owner"})).ID, Kind: keep.JobAdd}))
 			if tc.held {
 				s.Inventories = func(context.Context) []debrid.KeepInventory {
-					return []debrid.KeepInventory{{ProviderID: "p", Fingerprint: "fp", Items: map[string][]debrid.KeepItem{fixtureHash: {{ID: "a"}}}, Files: func(context.Context, string, string) ([]debrid.KeepFile, error) {
+					return []debrid.KeepInventory{{ProviderID: "p", CredentialFP: "cred", Fingerprint: "fp", Items: map[string][]debrid.KeepItem{fixtureHash: {{ID: "a"}}}, Files: func(context.Context, string, string) ([]debrid.KeepFile, error) {
 						return []debrid.KeepFile{file(member)}, nil
 					}}}
 				}
 			}
 			if tc.failing {
 				s.Inventories = func(context.Context) []debrid.KeepInventory {
-					return []debrid.KeepInventory{{ProviderID: "p", Fingerprint: "fp", Items: map[string][]debrid.KeepItem{many[maxCandidates].InfoHash: {{ID: "a"}}}, Files: func(context.Context, string, string) ([]debrid.KeepFile, error) {
+					return []debrid.KeepInventory{{ProviderID: "p", CredentialFP: "cred", Fingerprint: "fp", Items: map[string][]debrid.KeepItem{many[maxCandidates].InfoHash: {{ID: "a"}}}, Files: func(context.Context, string, string) ([]debrid.KeepFile, error) {
 						return nil, core.ErrSourceUnavailable
 					}}}
 				}
@@ -153,7 +153,7 @@ func TestShareWaitsCount(t *testing.T) {
 					items[r.InfoHash] = []debrid.KeepItem{{ID: fmt.Sprint("x", i)}}
 				}
 				s.Inventories = func(context.Context) []debrid.KeepInventory {
-					return []debrid.KeepInventory{{ProviderID: "p", Fingerprint: "fp", Items: items, Files: func(context.Context, string, string) ([]debrid.KeepFile, error) {
+					return []debrid.KeepInventory{{ProviderID: "p", CredentialFP: "cred", Fingerprint: "fp", Items: items, Files: func(context.Context, string, string) ([]debrid.KeepFile, error) {
 						return []debrid.KeepFile{file("Other.S05E05.mkv")}, nil
 					}}}
 				}

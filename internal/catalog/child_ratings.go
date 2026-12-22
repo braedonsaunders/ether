@@ -48,6 +48,9 @@ const (
 	// childRatingVersionWriterInherit moves SQLite inheritance on insert
 	// from triggers into the catalogue writers.
 	childRatingVersionWriterInherit = 2
+	// childRatingVersionQueue makes the SQLite UPDATE triggers queue their
+	// copies for the commit (child_rating_queue.go).
+	childRatingVersionQueue = 3
 )
 
 // Projection version 1 installed the triggers and backfilled the then-current
@@ -92,8 +95,38 @@ func init() {
 		_, err := tx.ExecContext(ctx, sqliteChildRatingTriggers())
 		return err
 	})
-	store.RegisterRestore(childRatingComponent, func(context.Context, *sql.Tx) (func(context.Context, *sql.Tx) error, error) {
-		return migrateChildRatingsTx, nil
+	// Version 3 replaces the bodies of the SQLite UPDATE and DELETE
+	// triggers. All were UPDATEs of catalog_titles, which SQLite compiled,
+	// with every trigger they can fire, into each title upsert and delete.
+	// They now record the change, and the copies run once for the write
+	// before it commits.
+	store.Register(childRatingComponent, childRatingVersionQueue, "")
+	store.RegisterSQLiteApply(childRatingComponent, childRatingVersionQueue, func(ctx context.Context, tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, sqliteChildRatingTriggers())
+		return err
+	})
+	store.RegisterSQLiteRepair(childRatingComponent, childRatingVersionQueue,
+		sqliteRatingPendingAny, repairSQLiteRatingQueueBatch)
+	// The queue holds only changes whose copies have not committed.
+	store.RegisterLocalTable("catalog_rating_pending")
+	store.RegisterRestore(childRatingComponent, func(ctx context.Context, _ *sql.Tx) (func(context.Context, *sql.Tx) error, error) {
+		if store.RestoreSourceVersion(ctx, childRatingComponent) < childRatingVersion {
+			return migrateChildRatingsTx, nil
+		}
+		// The source ranked every title and kept the ranks with its writes,
+		// so the dump carries them. Only a rank marker an older binary left
+		// on another scale means they were ranked differently: one row.
+		return func(ctx context.Context, tx *sql.Tx) error {
+			var marker string
+			err := tx.QueryRowContext(ctx, `SELECT v FROM catalog_meta WHERE k=?`, ratingRankedKey).Scan(&marker)
+			if errors.Is(err, sql.ErrNoRows) || (err == nil && marker == ratingLevels) {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			return migrateChildRatingsTx(ctx, tx)
+		}, nil
 	})
 }
 
@@ -108,30 +141,43 @@ func migrateChildRatingsTx(ctx context.Context, tx *sql.Tx) error {
 }
 
 func sqliteChildRatingTriggers() string {
-	child := `UPDATE catalog_titles SET content_rating_rank=COALESCE(` + inheritRank + `,0)
- WHERE key=NEW.key AND ` + noChildRatingOverride + ` AND content_rating_rank IS NOT COALESCE(` + inheritRank + `,0);`
-	parent := `UPDATE catalog_titles SET content_rating_rank=NEW.content_rating_rank
- WHERE show_key=NEW.key AND ` + unratedChild + ` AND ` + noChildRatingOverride + ` AND content_rating_rank IS NOT NEW.content_rating_rank;`
 	const childWhen = "NEW.type IN ('season','episode') AND NEW.content_rating='' AND NEW.enforcement_rating='' AND NEW.content_rating_source<>'manual'"
 	const childChanged = `OLD.type IS NOT NEW.type OR OLD.show_key IS NOT NEW.show_key
  OR OLD.content_rating IS NOT NEW.content_rating OR OLD.enforcement_rating IS NOT NEW.enforcement_rating
  OR OLD.content_rating_source IS NOT NEW.content_rating_source OR OLD.content_rating_rank IS NOT NEW.content_rating_rank`
+	// A row the statement already gave its series' rank needs no copy.
+	// Every catalogue write does, so nearly none queue.
+	const childDue = `NEW.content_rating_rank IS NOT COALESCE((SELECT p.content_rating_rank FROM catalog_titles p
+ WHERE p.key=NEW.show_key AND p.type='show'),0)`
 	// No INSERT trigger: SQLite compiles every trigger an UPDATE of
 	// catalog_titles can fire into the program of each statement that can
 	// fire this one, so an INSERT trigger here put the whole rank-watching
 	// UPDATE cascade into every title INSERT and upsert. Inserted rows take
 	// their inherited rank from sqliteInheritRatings in the same transaction.
-	return `
+	//
+	// For the same reason the UPDATE and DELETE triggers write no title
+	// themselves. They queue the change (a deleted series as a series whose
+	// facts are gone), and drainSQLiteRatingQueue makes the copies before
+	// the write commits. As trigger steps the copies could not name the
+	// index that finds a series' seasons and episodes either: SQLite allows
+	// no INDEXED BY on an UPDATE inside a trigger.
+	return sqliteRatingPendingSchema + `
 DROP TRIGGER IF EXISTS catalog_child_rating_insert;
 DROP TRIGGER IF EXISTS catalog_child_rating_update;
 DROP TRIGGER IF EXISTS catalog_parent_rating_insert;
 DROP TRIGGER IF EXISTS catalog_parent_rating_update;
 DROP TRIGGER IF EXISTS catalog_parent_rating_delete;
 CREATE TRIGGER catalog_child_rating_update AFTER UPDATE OF type,show_key,content_rating,enforcement_rating,content_rating_source,content_rating_rank ON catalog_titles
- WHEN ` + childWhen + ` AND (` + childChanged + `) BEGIN ` + child + ` END;
+ WHEN ` + childWhen + ` AND (` + childChanged + `) AND ` + childDue + ` BEGIN
+ ` + sqliteQueueRating("0", "NEW.key", "'',0,'','',''") + `
+END;
 CREATE TRIGGER catalog_parent_rating_update AFTER UPDATE OF ` + parentRatingCols + ` ON catalog_titles
- WHEN NEW.type='show' AND (` + parentRatingChanged + `) BEGIN ` + inheritedParentRatingUpdate + parent + ` END;
-CREATE TRIGGER catalog_parent_rating_delete AFTER DELETE ON catalog_titles WHEN OLD.type='show' BEGIN ` + clearDeletedParentRating + ` END;`
+ WHEN NEW.type='show' AND (` + parentRatingChanged + `) BEGIN
+ ` + sqliteQueueRating("1", "NEW.key", "OLD.content_rating,OLD.content_rating_rank,OLD.content_rating_source,OLD.enforcement_rating,OLD.certifications") + `
+END;
+CREATE TRIGGER catalog_parent_rating_delete AFTER DELETE ON catalog_titles WHEN OLD.type='show' BEGIN
+ ` + sqliteQueueRating("1", "OLD.key", "OLD.content_rating,OLD.content_rating_rank,OLD.content_rating_source,OLD.enforcement_rating,OLD.certifications") + `
+END;`
 }
 
 // sqliteInheritRatings gives unrated seasons and episodes (?, a JSON array
@@ -319,7 +365,7 @@ func migrateChildRatingChunk(ctx context.Context, tx *sql.Tx, cursor string) (st
 		after = append(after, key)
 	}
 	rows, err := tx.QueryContext(ctx, `SELECT key,type,content_rating,enforcement_rating,content_rating_rank
- FROM catalog_titles`+where+` ORDER BY key LIMIT ?`, append(after, ratingRankBatchSize)...)
+ FROM catalog_titles`+where+` ORDER BY key LIMIT ?`, append(after, store.ChunkRows(ctx, ratingRankBatchSize))...)
 	if err != nil {
 		return cursor, false, err
 	}

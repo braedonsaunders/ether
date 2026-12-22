@@ -229,6 +229,42 @@ func TestGateOpenAndCloseDrains(t *testing.T) {
 	cancel()
 }
 
+// A held gate keeps requests waiting across a swap of the server behind
+// it, and they reach the new server: no 503 while it changes.
+func TestGateHoldWaitsForTheNextOpen(t *testing.T) {
+	g, _ := newGate(t)
+	g.Open(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("old")) }))
+	g.Hold()
+	g.Close(context.Background()) // held requests are not in flight
+	got := make(chan *httptest.ResponseRecorder, 1)
+	go func() { got <- get(g, "GET", "/library/sections") }()
+	for g.Waiting() == 0 {
+		time.Sleep(time.Millisecond)
+	}
+	if s := status(t, g); s.Phase != PhaseStopping {
+		t.Fatalf("status is still served while held: %s", s.Phase)
+	}
+	g.Open(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("new")) }))
+	w := <-got
+	if w.Code != 200 || w.Body.String() != "new" {
+		t.Fatalf("held request: %d %s", w.Code, w.Body)
+	}
+	if g.Held() {
+		t.Fatal("Open did not end the hold")
+	}
+	// Release without opening answers the waiting requests as while starting.
+	g.Hold()
+	g.Close(context.Background())
+	go func() { got <- get(g, "GET", "/library/sections") }()
+	for g.Waiting() == 0 {
+		time.Sleep(time.Millisecond)
+	}
+	g.Release()
+	if w := <-got; w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("released request: %d", w.Code)
+	}
+}
+
 func TestStatusDetailHidesPathsAndUsers(t *testing.T) {
 	g, _ := newGate(t)
 	g.Tracker.Fail(Failure{Code: FailDatabaseCorrupt, Detail: `database: open /home/alice/.config/ether/ether.db: file is not a database (26)`}, 1, time.Minute)

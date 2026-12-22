@@ -438,7 +438,7 @@ func (h liveTVHost) searchLiveTV(ctx context.Context, viewer *core.Viewer, query
 	if len(plainWords) == 0 || len(query) > 1024 {
 		return out, nil
 	}
-	if !h.s.enabled(ctx) {
+	if !h.s.Enabled() {
 		return out, ctx.Err()
 	}
 	ctx, policy, err := h.s.withPolicy(ctx, viewer)
@@ -491,17 +491,37 @@ func (h liveTVHost) searchLiveTV(ctx context.Context, viewer *core.Viewer, query
 		JOIN livetv_channels c ON coalesce(nullif(json_extract(c.data,'$.guideSourceId'),''),json_extract(c.data,'$.sourceId'))=+COALESCE(g.source_id,p.source_id) AND json_extract(c.data,'$.guideId')=+p.channel_id WHERE livetv_search_programmes MATCH ? AND p.source_id=` + guideStorageFor("COALESCE(g.source_id,p.source_id)") + ` AND p.end_ms>? AND p.start_ms<? ORDER BY p.start_ms,c.id,p.source_id,p.channel_id LIMIT 400`
 	if pg {
 		cq = `SELECT id FROM livetv_channels WHERE to_tsvector('simple', livetv_channel_search_text(data::jsonb->>'name', data::jsonb->>'number', data::jsonb->>'guideId')) @@ to_tsquery('simple',?) ORDER BY id LIMIT 400`
-		// Match through the programme GIN index before joining guide
-		// generations and channel JSON. A miss never touches those tables.
-		pq = `WITH matches AS MATERIALIZED (
-			SELECT p.source_id,p.channel_id,p.start_ms,p.data FROM livetv_programmes p
+		// Resolve the active storage once per channel. Read the earliest matches
+		// in start-time order so broad terms can stop via the time index. Keep
+		// the whole last timestamp for the channel ID tie-break. OFFSET 0 keeps
+		// the lookup lateral so it doesn't undo the programme index order.
+		pq = `WITH channel_guides AS MATERIALIZED (
+			SELECT c.id, c.data::jsonb->>'guideId' AS guide_id,
+			       COALESCE(active.storage_id, source.id) AS storage_id
+			FROM livetv_channels c
+			CROSS JOIN LATERAL (
+				SELECT COALESCE(NULLIF(c.data::jsonb->>'guideSourceId',''),c.data::jsonb->>'sourceId') AS id
+			) source
+			LEFT JOIN livetv_guide_generations active ON active.source_id=source.id AND active.active=1
+			WHERE active.storage_id IS NOT NULL OR NOT EXISTS (
+				SELECT 1 FROM livetv_guide_generations reserved WHERE reserved.storage_id=source.id
+			)
+		), first_start_times AS (
+			SELECT c.id,p.data,p.start_ms,p.source_id,p.channel_id
+			FROM livetv_programmes p
+			JOIN LATERAL (
+				SELECT c.id FROM channel_guides c
+				WHERE c.storage_id=p.source_id AND c.guide_id=p.channel_id
+				OFFSET 0
+			) c ON TRUE
 			WHERE to_tsvector('simple', ` + pgProgrammeSearchText + `) @@ to_tsquery('simple',?)
 			AND p.end_ms>? AND p.start_ms<?
+			ORDER BY p.start_ms
+			FETCH FIRST 400 ROWS WITH TIES
 		)
-		SELECT c.id,p.data FROM matches p
-		LEFT JOIN livetv_guide_generations g ON g.storage_id=p.source_id
-		JOIN livetv_channels c ON coalesce(nullif(c.data::jsonb->>'guideSourceId',''),c.data::jsonb->>'sourceId')=COALESCE(g.source_id,p.source_id) AND c.data::jsonb->>'guideId'=p.channel_id
-		WHERE p.source_id=` + guideStorageFor("COALESCE(g.source_id,p.source_id)") + ` ORDER BY p.start_ms,c.id,p.source_id,p.channel_id LIMIT 400`
+		SELECT id,data FROM first_start_times
+		ORDER BY start_ms,id,source_id,channel_id
+		LIMIT 400`
 	}
 	channelCandIDs := []string{}
 	seenCand := map[string]bool{}
@@ -527,11 +547,16 @@ func (h liveTVHost) searchLiveTV(ctx context.Context, viewer *core.Viewer, query
 		}
 		return re
 	}
-	if err := collectChannelIDs(cq, match); err != nil {
-		return out, err
+	// An incomplete imported index is never read: what it would return
+	// depends on how far its backfill has come. The fallbacks below read
+	// every imported channel instead, and programmes wait for the index.
+	if !out.Partial {
+		if err := collectChannelIDs(cq, match); err != nil {
+			return out, err
+		}
 	}
 	if !pg {
-		if utf8.RuneCountInString(compactQ) >= 3 {
+		if utf8.RuneCountInString(compactQ) >= 3 && !out.Partial {
 			compactSQL := `SELECT id FROM livetv_search_channels_compact WHERE livetv_search_channels_compact MATCH ? ORDER BY rank LIMIT 400`
 			if err := collectChannelIDs(compactSQL, `"`+compactQ+`"`); err != nil {
 				return out, err
@@ -553,34 +578,39 @@ func (h liveTVHost) searchLiveTV(ctx context.Context, viewer *core.Viewer, query
 		}
 	}
 	now := h.s.o.Now()
-	rows, err := h.s.o.DB.QueryContext(ctx, pq, match, now.UnixMilli(), now.Add(7*24*time.Hour).UnixMilli())
-	if err != nil {
-		return out, err
-	}
 	ps := []Programme{}
 	progChannelIDs := []string{}
-	for rows.Next() {
-		var id string
-		var raw []byte
-		if err = rows.Scan(&id, &raw); err != nil {
-			break
+	readProgrammes := func() error {
+		rows, err := h.s.o.DB.QueryContext(ctx, pq, match, now.UnixMilli(), now.Add(7*24*time.Hour).UnixMilli())
+		if err != nil {
+			return err
 		}
-		var p Programme
-		if err = json.Unmarshal(raw, &p); err != nil {
-			break
+		for rows.Next() {
+			var id string
+			var raw []byte
+			if err = rows.Scan(&id, &raw); err != nil {
+				break
+			}
+			var p Programme
+			if err = json.Unmarshal(raw, &p); err != nil {
+				break
+			}
+			p.ChannelID = id
+			p.ID = fmt.Sprintf("%s-%d", id, p.Start.UnixMilli())
+			ps = append(ps, p)
+			progChannelIDs = append(progChannelIDs, id)
 		}
-		p.ChannelID = id
-		p.ID = fmt.Sprintf("%s-%d", id, p.Start.UnixMilli())
-		ps = append(ps, p)
-		progChannelIDs = append(progChannelIDs, id)
+		re := rows.Err()
+		rows.Close()
+		if err != nil {
+			return err
+		}
+		return re
 	}
-	re := rows.Err()
-	rows.Close()
-	if err != nil {
-		return out, err
-	}
-	if re != nil {
-		return out, re
+	if !out.Partial {
+		if err := readProgrammes(); err != nil {
+			return out, err
+		}
 	}
 	viewID := int64(0)
 	if viewer != nil {
@@ -608,7 +638,7 @@ func (h liveTVHost) searchLiveTV(ctx context.Context, viewer *core.Viewer, query
 		ps = append(ps, p)
 		progChannelIDs = append(progChannelIDs, id)
 	}
-	re = vr.Err()
+	re := vr.Err()
 	vr.Close()
 	if e != nil {
 		return out, e
@@ -745,6 +775,14 @@ func consoleProgrammeIdentity(p Programme, programme dvr.Programme, slot string)
 
 // First use asks for preparation and returns immediately; never walk a large
 // lineup in a search request. Backfill yields between small write transactions.
+//
+// Whether a search reads the imported guide's index is decided by the
+// index's recorded state alone (livetv_search_state.ready), read once: a
+// complete index is used from the first request, and an incomplete one (a
+// restored or upgraded guide whose backfill has not finished) is not read
+// at all, so no request reads differently because the build is part-way.
+// Personal and virtual schedules index into their own table in the same
+// background build and never change which statements a search runs.
 func (s *Service) demandSearchIndex(ctx context.Context) error {
 	s.searchDemanded.Store(true)
 	s.searchMu.Lock()
@@ -752,42 +790,45 @@ func (s *Service) demandSearchIndex(ctx context.Context) error {
 	if s.searchClosed {
 		return core.ErrNotAvailable
 	}
-	if s.searchReady {
+	if s.searchBuilt || s.searchBuilding {
 		return nil
 	}
 	if store.DialectOf(s.o.DB) == store.Postgres {
 		// PostgreSQL maintains GIN indexes unconditionally.
-		s.searchReady = true
+		s.searchReady, s.searchBuilt = true, true
 		return nil
 	}
 	var ready int
 	if err := s.o.DB.QueryRowContext(ctx, `SELECT ready FROM livetv_search_state WHERE id=1`).Scan(&ready); err != nil {
 		return err
 	}
-	if !s.searchBuilding {
-		s.searchBuilding = true
-		done := make(chan struct{})
-		s.searchDone = done
-		s.wg.Add(1)
-		s.ctxMu.Lock()
-		workerCtx := s.ctx
-		s.ctxMu.Unlock()
-		go func() {
-			defer s.wg.Done()
-			err := s.buildSearchIndex(workerCtx, ready == 0)
-			s.searchMu.Lock()
-			s.searchBuilding = false
-			s.searchReady = err == nil
-			if s.searchDone == done {
-				s.searchDone = nil
-			}
-			close(done)
-			s.searchMu.Unlock()
-			if err != nil && !errors.Is(err, context.Canceled) {
-				s.o.Logger.Warn("live search index preparation failed", "error", err)
-			}
-		}()
+	if ready == 1 {
+		s.searchReady = true
 	}
+	s.searchBuilding = true
+	done := make(chan struct{})
+	s.searchDone = done
+	s.wg.Add(1)
+	s.ctxMu.Lock()
+	workerCtx := s.ctx
+	s.ctxMu.Unlock()
+	go func() {
+		defer s.wg.Done()
+		err := s.buildSearchIndex(workerCtx, ready == 0)
+		s.searchMu.Lock()
+		s.searchBuilding = false
+		if err == nil {
+			s.searchReady, s.searchBuilt = true, true
+		}
+		if s.searchDone == done {
+			s.searchDone = nil
+		}
+		close(done)
+		s.searchMu.Unlock()
+		if err != nil && !errors.Is(err, context.Canceled) {
+			s.o.Logger.Warn("live search index preparation failed", "error", err)
+		}
+	}()
 	return nil
 }
 

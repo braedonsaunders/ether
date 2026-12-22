@@ -925,3 +925,21 @@ func TestStaticOpenReportsKeepSpecificAdmissionReason(t *testing.T) {
 		})
 	}
 }
+
+// A History row folds every session of a viewing. When the viewer pressed
+// Play again after an attempt that never showed a picture, the row's start
+// is measured from that Play, and a late sample of the abandoned attempt
+// cannot pull it back to the first request half an hour earlier.
+func TestViewingStartCountsFromTheNewPlay(t *testing.T) {
+	first := time.Unix(1000, 0)
+	replay := first.Add(30 * time.Minute)
+	abandoned := &core.PlayExperience{Requested: true, StartTime: -1, RequestedAt: first}
+	var s viewingStart
+	s.observe(abandoned, core.AttemptOutcome{})
+	s.observe(&core.PlayExperience{Requested: true, Pictured: true, StartTime: 4 * time.Second,
+		RequestedAt: replay, NewPlayAt: replay, PicturedAt: replay.Add(4 * time.Second)}, core.AttemptOutcome{})
+	s.observe(abandoned, core.AttemptOutcome{})
+	if e := s.experience(viewingPart{}); e == nil || !e.Pictured || e.StartTime != 4*time.Second {
+		t.Fatalf("row start = %+v, want 4 s from the new Play", e)
+	}
+}

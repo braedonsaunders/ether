@@ -188,42 +188,50 @@ func shelfCountTriggers(d store.Dialect) string {
 	return ddl
 }
 
-// ShelfItemCounts reads maintained part and live list-member counts only for
-// the selected item keys. Missing tally rows mean the item has no children.
-func (s *Service) ShelfItemCounts(ctx context.Context, refs []core.ItemRef) (members, parts map[core.ItemRef]int, err error) {
-	if len(refs) == 0 {
+// ShelfItemCounts reads part counts for partRefs and live list-member counts
+// for memberRefs. Missing tally rows mean the item has no children.
+func (s *Service) ShelfItemCounts(ctx context.Context, memberRefs, partRefs []core.ItemRef) (members, parts map[core.ItemRef]int, err error) {
+	if len(memberRefs) == 0 && len(partRefs) == 0 {
 		return nil, nil, nil
 	}
-	pg := store.DialectOf(s.db) == store.Postgres
-	set, params := memberRefSource(pg, refs)
-	query := "SELECT kind,item_ref,total FROM plugin_shelf_item_count WHERE kind IN ('member','part') AND item_ref IN (" + set + ")"
 	ready, err := s.shelfProjectionReady(ctx, 2)
 	if err != nil {
 		return nil, nil, err
 	}
-	if !pg && !ready {
-		// The tallies are still being filled: count the selected items'
-		// own rows, as the PostgreSQL branch below does.
-		query = "WITH wanted AS (" + set + `)
-			SELECT 'part',w.item_ref,(SELECT COUNT(*) FROM plugin_item_parts p WHERE p.item_ref=w.item_ref) FROM wanted w
-			UNION ALL
-			SELECT 'member',w.item_ref,(SELECT COUNT(*) FROM plugin_item_members m JOIN plugin_items i ON i.item_ref=m.member_ref
-				WHERE m.item_ref=w.item_ref) FROM wanted w`
-	}
-	if pg {
-		query = "SELECT counts.* FROM (" + set + ") wanted CROSS JOIN LATERAL (" +
-			"SELECT kind,item_ref,total FROM plugin_shelf_item_count WHERE kind IN ('member','part') AND item_ref=wanted.item_ref OFFSET 0" +
-			") counts"
-		if !ready {
-			query = "SELECT counts.* FROM (" + set + `) wanted CROSS JOIN LATERAL (
-				SELECT 'part' AS kind,wanted.item_ref,(SELECT COUNT(*) FROM plugin_item_parts p WHERE p.item_ref=wanted.item_ref) AS total
-				UNION ALL
-				SELECT 'member',wanted.item_ref,(SELECT COUNT(*) FROM plugin_item_members m JOIN plugin_items i ON i.item_ref=m.member_ref
-					WHERE m.item_ref=wanted.item_ref)
-			) counts`
+	pg := store.DialectOf(s.db) == store.Postgres
+	var queries []string
+	var args []any
+	for _, count := range []struct {
+		kind   string
+		refs   []core.ItemRef
+		source string
+	}{
+		{"member", memberRefs, "plugin_item_members m JOIN plugin_items i ON i.item_ref=m.member_ref WHERE m.item_ref=wanted.item_ref"},
+		{"part", partRefs, "plugin_item_parts p WHERE p.item_ref=wanted.item_ref"},
+	} {
+		if len(count.refs) == 0 {
+			continue
 		}
+		set, arg := memberRefSource(pg, count.refs)
+		wanted := "(" + set + ") wanted"
+		kind := "'" + count.kind + "'"
+		var query string
+		if !ready {
+			// The projection is still being filled. Count the selected
+			// items from their source rows until the backfill is complete.
+			query = "SELECT " + kind + ",wanted.item_ref,(SELECT COUNT(*) FROM " + count.source + ") FROM " + wanted
+		} else if pg {
+			query = "SELECT counts.* FROM " + wanted + " CROSS JOIN LATERAL (" +
+				"SELECT kind,item_ref,total FROM plugin_shelf_item_count WHERE kind=" + kind + " AND item_ref=wanted.item_ref LIMIT 1) counts"
+		} else {
+			// Drive from the requested refs and seek the full primary key.
+			query = "SELECT c.kind,c.item_ref,c.total FROM " + wanted + " CROSS JOIN plugin_shelf_item_count c" +
+				" ON c.kind=" + kind + " AND c.item_ref=wanted.item_ref"
+		}
+		queries = append(queries, query)
+		args = append(args, arg)
 	}
-	rows, err := s.catalogueReader(ctx).QueryContext(ctx, query, params)
+	rows, err := s.catalogueReader(ctx).QueryContext(ctx, strings.Join(queries, " UNION ALL "), args...)
 	if err != nil {
 		return nil, nil, err
 	}

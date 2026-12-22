@@ -156,7 +156,7 @@ export default function Activity() {
       tabs={tabs.map((tab) => (tab.key === "now" && live ? { ...tab, count: live } : tab))}
       active={tab}
       tabHref={(key) => `/activity/${key}${year ? `?year=${year}` : ""}`}
-      status={
+      notices={
         tab === "now" ? (
           <div className="space-y-2 empty:hidden">
             {transcoder.data?.playbackError || transcoder.data?.notice ? (
@@ -184,7 +184,7 @@ export default function Activity() {
           </div>
         ) : null
       }
-      tabActions={
+      actions={
         tab === "now" ? (
           <>
             <ProtocolFilter streams={sessions.data ?? []} value={protocol} onChange={setProtocol} />

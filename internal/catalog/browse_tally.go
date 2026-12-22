@@ -20,13 +20,17 @@ import (
 //
 // catalog_browse_tally keeps that number instead, per (type, genre, content
 // rating rank), for the titles every library listing starts from: movies and
-// series that are browsable, not adult and have a known release. The empty
-// genre row is every title of the type. A total is then a few tally rows, corrected over
-// the titles where the listing's predicate and the tally's can disagree:
-// those not yet released (the "released by now" cut moves with the clock),
-// the availability hidden set (the evidence window) and the viewer's
-// excluded keys. Each is a short index range, so the cost follows the
-// releases of the coming days and the evidence window, never the library.
+// series that are browsable, not adult and have a known release, and are
+// settled: released by the release horizon (tally_pending.go keeps the
+// members released after it out of the tally until they are). The empty
+// genre row is every title of the type. A total is then a few tally rows,
+// corrected over the titles where the listing's predicate and the tally's
+// can disagree: the pending members due by now and the settled titles
+// released within the hour (the "released by now" cut moves with the
+// clock), the gate's evidence window, the availability hidden set and the
+// viewer's excluded keys. Each is a short index range: the releases since
+// the horizon last moved, the evidence window and the viewer's own sets,
+// never the library or its upcoming catalogue.
 //
 // Writers append signed deltas to catalog_browse_tally_delta from triggers
 // rather than update the few tally rows in place: every title write would
@@ -35,9 +39,9 @@ import (
 // tally and the pending deltas in one statement; the catalogue's background
 // loop folds deltas into the tally. Reads are exact either way.
 //
-// The tally depends only on stored columns, never on the clock, the viewer
-// or settings, so it needs no expiry: the triggers keep it exact in the same
-// transaction as the write.
+// The tally depends only on stored rows, never on the viewer or settings:
+// the triggers keep it exact in the same transaction as the write, and the
+// clock reaches it only through the horizon, which the settle pass moves.
 // tallyMemberSQL is a title's tally membership. alias is "NEW." or "OLD."
 // in triggers and "t." in queries.
 func tallyMemberSQL(a string) string {
@@ -137,23 +141,27 @@ func rebuildBrowseTally(ctx context.Context, db execer) error {
 // and dashboard tallies and the series' episode rating histograms) from the
 // stored titles and credits, including facet identifiers and people ranks,
 // for a bulk load that set the catalogue's triggers aside (the performance
-// fixture).
-func RebuildLibraryCounts(ctx context.Context, db *sql.DB) error {
-	return rebuildLibraryCounts(ctx, db, true)
+// fixture). now is the catalogue's clock: the members released after it are
+// pending, so a fixture on a fixed clock settles against that clock.
+func RebuildLibraryCounts(ctx context.Context, db *sql.DB, now time.Time) error {
+	return rebuildLibraryCounts(ctx, db, now, true)
 }
 
 // RebuildPostgresStagingCounts omits the SQLite-only credit ranking index
 // from a staging database whose rows are copied into PostgreSQL.
-func RebuildPostgresStagingCounts(ctx context.Context, db *sql.DB) error {
-	return rebuildLibraryCounts(ctx, db, false)
+func RebuildPostgresStagingCounts(ctx context.Context, db *sql.DB, now time.Time) error {
+	return rebuildLibraryCounts(ctx, db, now, false)
 }
 
-func rebuildLibraryCounts(ctx context.Context, db *sql.DB, includePersonRank bool) error {
+func rebuildLibraryCounts(ctx context.Context, db *sql.DB, now time.Time, includePersonRank bool) error {
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
+	if err := clearUnairedOffline(ctx, tx, store.DialectOf(db)); err != nil {
+		return err
+	}
 	if err := rebuildBrowseTally(ctx, tx); err != nil {
 		return err
 	}
@@ -174,14 +182,22 @@ func rebuildLibraryCounts(ctx context.Context, db *sql.DB, includePersonRank boo
 			return err
 		}
 	}
+	// The members released after now are pending (tally_pending.go):
+	// their rows come back out of the counts just rebuilt.
+	if err := stagePendingOffline(ctx, tx, store.DialectOf(db), now.Unix()); err != nil {
+		return err
+	}
 	if err := rebuildEpisodeLibraryCount(ctx, tx); err != nil {
+		return err
+	}
+	if err := rebuildAiredLibraryCounts(ctx, tx, store.DialectOf(db)); err != nil {
 		return err
 	}
 	if err := rebuildFacetIDs(ctx, tx); err != nil {
 		return err
 	}
 	sqlite := store.DialectOf(db) == store.SQLite
-	if err := rebuildFranchiseTally(ctx, tx, sqlite); err != nil {
+	if err := rebuildFranchiseTally(ctx, tx, sqlite, !sqlite); err != nil {
 		return err
 	}
 	if sqlite && includePersonRank {
@@ -190,6 +206,16 @@ func rebuildLibraryCounts(ctx context.Context, db *sql.DB, includePersonRank boo
 		}
 	}
 	return tx.Commit()
+}
+
+func rebuildAiredLibraryCounts(ctx context.Context, tx *sql.Tx, dialect store.Dialect) error {
+	if installed, err := showAiredInstalled(ctx, tx, dialect); err != nil || !installed {
+		return err
+	}
+	if err := rebuildShowAired(ctx, tx); err != nil {
+		return err
+	}
+	return stageUnairedOffline(ctx, tx, dialect)
 }
 
 // pgDistinct spells a trigger WHEN clause's null-safe comparisons for
@@ -241,6 +267,17 @@ func (c *Catalog) foldLibraryTallies(ctx context.Context) (int64, error) {
 			}
 		}
 	}
+	// The franchises' known counts (franchise_known.go).
+	for ctx.Err() == nil {
+		n, err := c.foldFranchiseKnown(ctx, tallyWriteRows)
+		if err != nil {
+			return moved, err
+		}
+		moved += n
+		if n < int64(tallyWriteRows) {
+			break
+		}
+	}
 	return moved, ctx.Err()
 }
 
@@ -290,27 +327,85 @@ SELECT COUNT(*) FROM moved`, limit).Scan(&n); err != nil {
 	return n, tx.Commit()
 }
 
-// tallyFoldEvery spaces the background folds. Pending deltas only lengthen
-// reads, so the interval bounds a read's extra rows to the writes of a few
-// seconds.
-const tallyFoldEvery = 10 * time.Second
-
+// foldLibraryTalliesLoop folds the tallies' deltas and names new facet
+// values when a catalogue write wakes it (catalogueWriteGeneration.Add),
+// and settles the pending set at the next pending release
+// (tally_pending.go). There is no ticker: an idle server never polls.
+// Deltas a write left unfolded only lengthen reads, which add them.
 func (c *Catalog) foldLibraryTalliesLoop(ctx context.Context) {
-	ticker := time.NewTicker(tallyFoldEvery)
-	defer ticker.Stop()
-	for {
-		if _, err := c.foldLibraryTallies(ctx); err != nil && ctx.Err() == nil {
+	// The first pass folds and settles what an earlier process left.
+	release := time.NewTimer(0)
+	release.Stop()
+	defer release.Stop()
+	fold := func() int64 {
+		c.tallyFoldRuns.Add(1)
+		moved, err := c.foldLibraryTallies(ctx)
+		if err != nil && ctx.Err() == nil {
 			c.log.Warn("catalog: fold library totals", "err", err)
 		}
-		if _, err := c.nameQueuedFacets(ctx); err != nil && ctx.Err() == nil {
-			c.log.Warn("catalog: name new studios and people", "err", err)
+		return moved
+	}
+	wrote, due := true, true
+	for {
+		var moved int64
+		if wrote {
+			moved = fold()
 		}
+		if due || moved > 0 || wrote && store.DialectOf(c.db) == store.Postgres && c.tallyUnairedLive(ctx) {
+			// A fold moved writes, which may have marked titles pending or
+			// left stragglers; or a release came due. Settling gives the
+			// released titles' rows back as deltas, folded at once.
+			settled, next, err := c.settleTallyPending(ctx)
+			if err != nil {
+				if ctx.Err() == nil {
+					c.log.Warn("catalog: settle released titles in library totals", "err", err)
+				}
+			} else {
+				armReleaseTimer(release, c.now(), next)
+			}
+			if settled > 0 {
+				fold()
+			}
+		}
+		if wrote {
+			if _, err := c.nameQueuedFacets(ctx); err != nil && ctx.Err() == nil {
+				c.log.Warn("catalog: name new studios and people", "err", err)
+			}
+		}
+		if hook := c.tallyFoldPassed; hook != nil {
+			hook()
+		}
+		wrote, due = false, false
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
+		case <-c.writeGen.folds:
+			wrote = true
+		case <-release.C:
+			due = true
 		}
 	}
+}
+
+// armReleaseTimer sets t to fire at next, the earliest pending release, or
+// stops it when nothing is pending. A release already due (a title the last
+// pass skipped because a writer held it) is retried by the next fold that
+// moves its write, or a minute later.
+func armReleaseTimer(t *time.Timer, now time.Time, next int64) {
+	if !t.Stop() {
+		select {
+		case <-t.C:
+		default:
+		}
+	}
+	if next == 0 {
+		return
+	}
+	wait := time.Unix(next, 0).Sub(now)
+	if wait <= 0 {
+		wait = time.Minute
+	}
+	t.Reset(wait)
 }
 
 // tallyShape is what of a browse filter the tally answers directly.
@@ -336,7 +431,20 @@ type tallyShape struct {
 	first  []any
 	names  sortNameRange
 	ranked bool
-	lo, hi int
+	// airedShows is a series scope under the date fallback's "has aired"
+	// gate (GateShowAired): outside its exceptions (tallyUnsettled) every
+	// tally series passes it.
+	airedShows bool
+	// unaired: every settled series not aired by H is marked and adds its
+	// rows again under 'show_unaired' (tally_unaired.go), which a read
+	// subtracts, so only the bounded aired arms are re-checked.
+	unaired bool
+	lo, hi  int
+	// pending: members released after the horizon are kept out of the
+	// tally (tally_pending.go), so a title counts as a member only when
+	// settled; staged: every such member is pending, so the release
+	// correction is the pending rows due by now.
+	pending, staged bool
 }
 
 // tallyShape reports whether f's predicate, outside the titles tallyTotal
@@ -346,10 +454,13 @@ type tallyShape struct {
 // is counted directly.
 func (c *Catalog) tallyShape(f core.Filter) (tallyShape, bool) {
 	var s tallyShape
-	if f.GateShowAired && f.Type != core.TypeMovie {
-		// Even older shows can fail this child predicate. Count the exact
-		// browse predicate instead of correcting a time-bounded tally.
-		return s, false
+	if f.GateShowAired && f.Type != core.TypeMovie && f.ShowGateCutoff != 0 {
+		// An older series passes once catalog_show_aired's instant has
+		// passed; the others are re-checked by the predicate itself.
+		if ready, err := store.Applied(context.Background(), c.db, showAiredComponent, showAiredVersion); err != nil || !ready {
+			return s, false
+		}
+		s.airedShows = true
 	}
 	switch f.Type {
 	case core.TypeMovie, core.TypeShow:
@@ -430,6 +541,9 @@ func (c *Catalog) tallyShape(f core.Filter) (tallyShape, bool) {
 		s.first, s.names = buckets, names
 	}
 	s.lo, s.hi = 0, int(^uint(0)>>1)
+	s.pending = c.tallyPendingLive(context.Background())
+	s.staged = s.pending && c.tallyPendingReady(context.Background())
+	s.unaired = s.airedShows && s.staged && c.tallyUnairedReady(context.Background())
 	if f.MaxContentRating != "" {
 		level := contentrating.EnforceLevelOf(f.MaxContentRating)
 		if level == contentrating.Unrated || (f.SaferPlexRating && c.saferRating != nil) {
@@ -531,7 +645,7 @@ func (c *Catalog) tallyTotal(ctx context.Context, f core.Filter, where string, a
 		// watch rows, never a walk of the library.
 		all := f
 		all.Group = nil
-		allWhere, allArgs, err := c.browseWhere(all)
+		allWhere, allArgs, err := c.browseWhere(ctx, all)
 		if err != nil {
 			return 0, false, err
 		}
@@ -551,13 +665,13 @@ func (c *Catalog) tallyTotal(ctx context.Context, f core.Filter, where string, a
 		base.ExtraRules = nil
 		base.ExtraFallback = ""
 		if _, ok := c.tallyShape(base); ok {
-			extra, err := c.compileLibraryRulesModeForViewer(f.ExtraRules, f.ExtraFallback, false, f.CatalogViewerID)
+			extra, err := c.compileLibraryRulesModeForViewer(ctx, f.ExtraRules, f.ExtraFallback, false, f.CatalogViewerID)
 			if err != nil {
 				return 0, false, err
 			}
 			extra = extra.ForDialect(store.DialectOf(c.db))
 			if keySQL, keyArgs, ok := extra.SQLHiddenKeys(f.Type); ok {
-				baseWhere, baseArgs, err := c.browseWhere(base)
+				baseWhere, baseArgs, err := c.browseWhere(ctx, base)
 				if err != nil {
 					return 0, false, err
 				}
@@ -647,10 +761,13 @@ func (c *Catalog) tallyTotal(ctx context.Context, f core.Filter, where string, a
 		dims, dimArgs, member, memberArgs = s.genreDims()
 	}
 	unsettled, unsettledArgs := c.tallyUnsettled(s, f)
-	query := `SELECT (SELECT CAST(COALESCE(SUM(n),0) AS BIGINT) FROM (SELECT n FROM ` + table + ` WHERE ` + dims + ` UNION ALL SELECT d FROM ` + table + `_delta WHERE ` + dims + `) s)
- + (SELECT COUNT(CASE WHEN ` + where + ` THEN 1 END) - COUNT(CASE WHEN ` + member + ` THEN 1 END) FROM catalog_titles t WHERE t.key IN (` + unsettled + `))`
-	all := make([]any, 0, 2*len(dimArgs)+len(args)+len(memberArgs)+len(unsettledArgs))
-	all = append(append(append(append(append(all, dimArgs...), dimArgs...), args...), memberArgs...), unsettledArgs...)
+	keyed := s.unaired && store.DialectOf(c.db) == store.Postgres
+	rows, rowArgs := s.tallyRows("", table, dims, dimArgs)
+	query := `SELECT (SELECT CAST(COALESCE(SUM(n),0) AS BIGINT) FROM (` + rows + `) tally)
+ + (SELECT COUNT(CASE WHEN ` + where + ` THEN 1 END) - COUNT(CASE WHEN ` + member + ` THEN 1 END)` + s.unairedCount(member) + tallyCorrectionFrom(unsettled, "", keyed) + `)`
+	all := make([]any, 0, len(rowArgs)+len(args)+2*len(memberArgs)+len(unsettledArgs))
+	all = append(append(append(append(all, rowArgs...), args...), memberArgs...), s.unairedArgs(memberArgs)...)
+	all = append(all, unsettledArgs...)
 	var total int
 	if err := store.ScanRead(ctx, c.sqliteCatalogueReader(ctx), query, all, &total); err != nil {
 		return 0, false, err
@@ -716,11 +833,69 @@ func (s tallyShape) facetDims(facet, value string) (dims string, dimArgs []any, 
 
 func (s tallyShape) typeMember() (string, []any) {
 	member := tallyMemberSQL("t.") + ` AND t.type IN (` + placeholders(len(s.types)) + `)`
+	if s.pending {
+		member += ` AND ` + tallySettledSQL("t.")
+	}
 	var args []any
 	for _, typ := range s.types {
 		args = append(args, typ)
 	}
 	return member, args
+}
+
+// tallyRows are the tally's rows and pending deltas for dims (which start
+// with s's type list), sel before each count ("value," for a facet), less
+// the unaired series' rows when s takes them out (tally_unaired.go). The
+// count column is n.
+func (s tallyShape) tallyRows(sel, table, dims string, dimArgs []any) (string, []any) {
+	q := `SELECT ` + sel + `n FROM ` + table + ` WHERE ` + dims + ` UNION ALL SELECT ` + sel + `d FROM ` + table + `_delta WHERE ` + dims
+	args := append(append([]any{}, dimArgs...), dimArgs...)
+	if s.unaired {
+		udims, uargs := s.unairedDims(dims, dimArgs)
+		q += ` UNION ALL SELECT ` + sel + `-n FROM ` + table + ` WHERE ` + udims + ` UNION ALL SELECT ` + sel + `-d FROM ` + table + `_delta WHERE ` + udims
+		args = append(append(args, uargs...), uargs...)
+	}
+	return q, args
+}
+
+// unairedDims is dims for the unaired series' rows: the same dimensions
+// under the type 'show_unaired'.
+func (s tallyShape) unairedDims(dims string, dimArgs []any) (string, []any) {
+	prefix := `type IN (` + placeholders(len(s.types)) + `)`
+	if !strings.HasPrefix(dims, prefix) {
+		panic("catalog: tally dims without the type list: " + dims)
+	}
+	return `type='` + tallyUnairedType + `'` + dims[len(prefix):], dimArgs[len(s.types):]
+}
+
+// unairedCount is the per-title correction's term for the unaired rows,
+// " + COUNT(...)" of a title that member matches but for being pending,
+// and that is marked (it adds rows the tally subtracts), or "".
+func (s tallyShape) unairedCount(member string) string {
+	if !s.unaired {
+		return ""
+	}
+	return ` + COUNT(CASE WHEN ` + s.unairedMember(member) + ` THEN 1 END)`
+}
+
+// unairedTerm is unairedCount for a correction that sums CASE terms.
+func (s tallyShape) unairedTerm(member string) string {
+	if !s.unaired {
+		return ""
+	}
+	return ` + (CASE WHEN ` + s.unairedMember(member) + ` THEN 1 ELSE 0 END)`
+}
+
+func (s tallyShape) unairedMember(member string) string {
+	return strings.Replace(member, ` AND `+tallySettledSQL("t."), "", 1) + ` AND ` + unairedMarkedSQL("t.")
+}
+
+// unairedArgs are memberArgs again for unairedCount, or none.
+func (s tallyShape) unairedArgs(memberArgs []any) []any {
+	if !s.unaired {
+		return nil
+	}
+	return memberArgs
 }
 
 func (s tallyShape) rankDims(dims string, dimArgs []any, member string, memberArgs []any) (string, []any, string, []any) {
@@ -733,6 +908,19 @@ func (s tallyShape) rankDims(dims string, dimArgs []any, member string, memberAr
 	return dims, dimArgs, member, memberArgs
 }
 
+// tallyCorrectionFrom starts the PostgreSQL correction from the exception
+// keys once the unaired tally is ready. An IN subquery lets the planner
+// hash those keys and scan the whole catalogue to find their titles. The
+// lateral lookup keeps the title read keyed. DISTINCT preserves IN semantics
+// when several arms return the same key.
+func tallyCorrectionFrom(unsettled, join string, keyed bool) string {
+	if keyed {
+		return ` FROM (SELECT DISTINCT key FROM (` + unsettled + `) AS arms) AS u
+ CROSS JOIN LATERAL (SELECT * FROM catalog_titles AS title WHERE title.key=u.key OFFSET 0) AS t ` + join + ` WHERE TRUE`
+	}
+	return ` FROM catalog_titles t ` + join + ` WHERE t.key IN (` + unsettled + `)`
+}
+
 // tallyUnsettled is U: the titles of s's types where the listing's predicate
 // and the tally's can disagree.
 func (c *Catalog) tallyUnsettled(s tallyShape, f core.Filter) (string, []any) {
@@ -741,8 +929,30 @@ func (c *Catalog) tallyUnsettled(s tallyShape, f core.Filter) (string, []any) {
 	// An hour early: browseWhere read the clock a moment ago, and a title
 	// released in between must be re-checked rather than taken from the
 	// tally. U may hold more titles than needed, never fewer.
-	baseCutoff := c.now().Add(-time.Hour).Unix()
-	if f.GatePolicy != "" && (f.MovieGateCutoff != 0 || f.ShowGateCutoff != 0) {
+	now := c.now()
+	baseCutoff := now.Add(-time.Hour).Unix()
+	gated := f.GatePolicy != "" && (f.MovieGateCutoff != 0 || f.ShowGateCutoff != 0)
+	if s.staged {
+		// The release cut: the pending rows due by now and the settled
+		// titles released within the hour (tally_pending.go).
+		arms, args := c.pendingArms(s.types, c.config().ShowUpcomingMovies)
+		unsettled, unsettledArgs = append(unsettled, arms...), append(unsettledArgs, args...)
+		if gated {
+			// The gate's evidence window: the titles released between
+			// its cutoff and now (at most homeReleaseAge for movies, a day
+			// for series). Later titles are pending and fail both.
+			for _, typ := range s.types {
+				cutoff := f.MovieGateCutoff
+				if typ == string(core.TypeShow) {
+					cutoff = f.ShowGateCutoff
+				}
+				if cutoff != 0 && cutoff < baseCutoff {
+					unsettled = append(unsettled, `SELECT key FROM catalog_titles WHERE type=? AND released_ts>? AND released_ts<=?`)
+					unsettledArgs = append(unsettledArgs, typ, cutoff, baseCutoff)
+				}
+			}
+		}
+	} else if gated {
 		for _, typ := range s.types {
 			cutoff := baseCutoff
 			if typ == string(core.TypeMovie) && f.MovieGateCutoff != 0 && f.MovieGateCutoff < cutoff {
@@ -760,6 +970,10 @@ func (c *Catalog) tallyUnsettled(s tallyShape, f core.Filter) (string, []any) {
 			unsettledArgs = append(unsettledArgs, typ)
 		}
 		unsettledArgs = append(unsettledArgs, baseCutoff)
+	}
+	if s.airedShows {
+		arms, args := c.airedArms(s, f)
+		unsettled, unsettledArgs = append(unsettled, arms...), append(unsettledArgs, args...)
 	}
 	for _, hidden := range []struct {
 		kind string

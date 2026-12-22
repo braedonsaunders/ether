@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"net/netip"
 	"sync"
 	"time"
@@ -12,6 +13,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/faillog"
 	"github.com/braedonsaunders/ether/internal/frontends/plex/model"
+	"github.com/braedonsaunders/ether/internal/perftrace"
 )
 
 // Clustering. A clustered node (Deps.Cluster set) shares with the others:
@@ -56,9 +58,11 @@ type clusterState struct {
 	heartbeat time.Duration
 	ttl       time.Duration
 
-	kick chan struct{}
-	stop chan struct{}
-	done chan struct{}
+	ctx    context.Context
+	cancel context.CancelFunc
+	kickMu sync.Mutex // orders wake registration with shutdown's discard
+	kick   chan sessionSyncWake
+	done   chan struct{}
 
 	liveMu sync.Mutex
 	liveAt time.Time
@@ -73,10 +77,16 @@ type clusterState struct {
 	expireFail *faillog.Tracker
 }
 
+type sessionSyncWake struct {
+	request context.Context
+	finish  func()
+}
+
 func newClusterState(s *Server, db *sql.DB, node frontend.ClusterNode) *clusterState {
+	ctx, cancel := context.WithCancel(context.Background())
 	return &clusterState{s: s, db: db, node: node, self: node.NodeID(), origin: frontend.NewClusterOrigin(),
 		heartbeat: cmp.Or(s.sessionHeartbeat(), sessionHeartbeat), ttl: sessionTTL,
-		kick: make(chan struct{}, 1), stop: make(chan struct{}), done: make(chan struct{}),
+		ctx: ctx, cancel: cancel, kick: make(chan sessionSyncWake, 1), done: make(chan struct{}),
 		syncFail:   faillog.New(s.log, "plex: cluster: heartbeat sessions"),
 		expireFail: faillog.New(s.log, "plex: cluster: expire play queues")}
 }
@@ -94,14 +104,18 @@ func (c *clusterState) start() {
 		c.node.Subscribe("invalidate:playqueue", c.onQueueChanged),
 		c.node.Subscribe(frontend.ClusterTopicResync, func([]byte) { c.s.queues.DropCache() }),
 	}
-	go c.loop()
+	go func() {
+		t := time.NewTicker(c.heartbeat)
+		defer t.Stop()
+		c.loop(t.C)
+	}()
 }
 
 func (c *clusterState) close() {
 	for _, u := range c.unsubs {
 		u()
 	}
-	close(c.stop)
+	c.cancel()
 	<-c.done
 	ctx, cancel := context.WithTimeout(context.Background(), dbTimeout)
 	defer cancel()
@@ -252,33 +266,66 @@ func (se sharedEntry) entry(node string) playEntry {
 
 // poke schedules a session sync soon.
 func (c *clusterState) poke() {
+	c.pokeContext(context.Background())
+}
+
+// The first wake in the queue owns the sync. Retain its accounting after the
+// response while letting the cluster worker own cancellation and deadlines.
+func (c *clusterState) pokeContext(request context.Context) {
 	if c == nil {
 		return
 	}
+	c.kickMu.Lock()
+	defer c.kickMu.Unlock()
+	if c.ctx.Err() != nil {
+		return
+	}
+	wake := sessionSyncWake{
+		request: frontend.CarryQueryStats(perftrace.WithOrigin(c.ctx, perftrace.Origin(request)), request),
+		finish:  perftrace.BeginBackgroundWork(request),
+	}
 	select {
-	case c.kick <- struct{}{}:
+	case c.kick <- wake:
 	default:
+		wake.finish()
 	}
 }
 
-func (c *clusterState) loop() {
+func (c *clusterState) loop(ticks <-chan time.Time) {
 	defer close(c.done)
-	t := time.NewTicker(c.heartbeat)
-	defer t.Stop()
-	for {
+	stop := context.AfterFunc(c.s.ctx, c.cancel)
+	defer stop()
+	defer func() {
+		c.kickMu.Lock()
+		defer c.kickMu.Unlock()
 		select {
-		case <-c.stop:
-			return
-		case <-t.C:
-		case <-c.kick:
+		case wake := <-c.kick:
+			wake.finish()
+		default:
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		if err := c.syncSessions(ctx); err != nil {
+	}()
+	reconcile := perftrace.WithOrigin(c.ctx, "plex session reconciliation")
+	for {
+		base := reconcile
+		var finish func()
+		select {
+		case <-c.ctx.Done():
+			return
+		case <-ticks:
+		case wake := <-c.kick:
+			base, finish = wake.request, wake.finish
+		}
+		ctx, cancel := context.WithTimeout(base, 15*time.Second)
+		err := c.syncSessions(ctx)
+		cancel()
+		if finish != nil {
+			finish()
+		}
+		if err != nil && !errors.Is(err, context.Canceled) {
 			c.syncFail.Fail(err)
-		} else {
+		} else if err == nil {
 			c.syncFail.OK()
 		}
-		cancel()
 	}
 }
 
@@ -286,6 +333,15 @@ func (c *clusterState) loop() {
 func (c *clusterState) syncSessions(ctx context.Context) error {
 	entries := c.s.sessions.list()
 	now := c.s.now().UnixMilli()
+	if len(entries) == 0 {
+		// Read before write: with no sessions here, the heartbeat only
+		// deletes, and an idle cluster has nothing to delete.
+		var stored bool
+		if err := c.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM plex_sessions WHERE node_id=? AND surface IS NULL AND (protocol IS NULL OR protocol='plex'))
+			OR EXISTS(SELECT 1 FROM plex_sessions WHERE surface IS NULL AND (protocol IS NULL OR protocol='plex') AND updated_at<?)`, c.self, now-(10*time.Minute).Milliseconds()).Scan(&stored); err != nil || !stored {
+			return err
+		}
+	}
 	tx, err := c.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err

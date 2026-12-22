@@ -64,7 +64,13 @@ type SyncState struct {
 	LastOutcome *SyncOutcome          `json:"lastOutcome,omitempty"`
 }
 
-const itemCols = `item_ref, seq, plugin_id, kind_key, library_id, external_id, parent_ref, level, idx, title, sort_title, summary, year, released, rating, playable, child_count, leaf_count, hints, fields, etag, unavailable, added_at, recording, updated_at, track_order`
+const itemColsBeforeFlags = `item_ref, seq, plugin_id, kind_key, library_id, external_id, parent_ref, level, idx, title, sort_title, summary, year, released, rating, playable, child_count, leaf_count, hints, fields, etag, unavailable, added_at, recording, updated_at, track_order`
+const itemCols = itemColsBeforeFlags + ", item_flags"
+
+const (
+	itemFlagAllowStereo = 1
+	itemFlagHidden      = 2
+)
 
 func prefixedItemCols(prefix string) string {
 	parts := strings.Split(itemCols, ", ")
@@ -94,17 +100,18 @@ func scanItemRowExtra(sc rowScanner, extra ...any) (core.KindItem, core.LibraryI
 		idx            int64
 		year           int64
 		playable       int
+		flags          int
 		childCount     int64
 		leafCount      int64
 		hintsRaw       string
 		fieldsRaw      string
 		unavailableRaw string
 	)
-	dest := make([]any, 0, 26+len(extra))
+	dest := make([]any, 0, 27+len(extra))
 	dest = append(dest,
 		&refStr, &seq, &pluginID, &kindKey, &libID, &it.ID, &parentRef, &it.Level, &idx,
 		&it.Title, &it.SortTitle, &it.Summary, &year, &it.Released, &it.Rating,
-		&playable, &childCount, &leafCount, &hintsRaw, &fieldsRaw, &it.ETag, &unavailableRaw, &it.AddedAt, &it.Recording, &it.UpdatedAt, &it.TrackOrder,
+		&playable, &childCount, &leafCount, &hintsRaw, &fieldsRaw, &it.ETag, &unavailableRaw, &it.AddedAt, &it.Recording, &it.UpdatedAt, &it.TrackOrder, &flags,
 	)
 	dest = append(dest, extra...)
 	if err := sc.Scan(dest...); err != nil {
@@ -129,6 +136,8 @@ func scanItemRowExtra(sc rowScanner, extra ...any) (core.KindItem, core.LibraryI
 		}
 	}
 	it.Playable = playable != 0 && it.Unavailable == nil
+	it.AllowStereo = flags&itemFlagAllowStereo != 0
+	it.Hidden = flags&itemFlagHidden != 0
 	it.ChildCount = int(childCount)
 	it.LeafCount = int(leafCount)
 	if hintsRaw != "" && hintsRaw != "{}" {
@@ -191,7 +200,7 @@ func (s *Service) hydrateArtSlice(ctx context.Context, items []core.KindItem) er
 	}
 	isPG := store.DialectOf(s.db) == store.Postgres
 	set, arg := memberRefSource(isPG, refs)
-	const cols = "item_ref, role, url, width, height"
+	const cols = "item_ref, role, url, width, height, blob_ref, revision"
 	query := `SELECT ` + cols + ` FROM plugin_item_art WHERE item_ref IN (` + set + `) ORDER BY item_ref, role`
 	if isPG {
 		// Probe the item's artwork range without restricting the available roles.
@@ -207,12 +216,11 @@ ORDER BY art.item_ref, art.role`
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var refStr, role, url string
-		var w, h int64
-		if err := rows.Scan(&refStr, &role, &url, &w, &h); err != nil {
+		var refStr string
+		var art core.KindArtRef
+		if err := rows.Scan(&refStr, &art.Role, &art.URL, &art.Width, &art.Height, &art.BlobRef, &art.Revision); err != nil {
 			return err
 		}
-		art := core.KindArtRef{Role: role, URL: url, Width: int(w), Height: int(h)}
 		for _, idx := range byRef[core.ItemRef(refStr)] {
 			items[idx].Art = append(items[idx].Art, art)
 		}
@@ -229,9 +237,11 @@ func (s *Service) UpsertKind(ctx context.Context, pluginID string, libraryID cor
 	if strings.TrimSpace(pluginID) == "" || strings.TrimSpace(decl.Key) == "" || libraryID <= 0 {
 		return KindRecord{}, errors.New("pluginitems: pluginID, kindKey and libraryID are required")
 	}
-	mu := s.kindLock(pluginID, decl.Key)
-	mu.Lock()
-	defer mu.Unlock()
+	ctx, unlock, err := s.lockKind(ctx, pluginID, decl.Key)
+	if err != nil {
+		return KindRecord{}, err
+	}
+	defer unlock()
 
 	return s.upsertKindLocked(ctx, pluginID, libraryID, decl, replaceContents, false)
 }
@@ -242,6 +252,11 @@ func (s *Service) upsertKindLocked(ctx context.Context, pluginID string, library
 		return KindRecord{}, err
 	}
 	declHash := decl.DeclHash()
+	if !rebuilt {
+		if rec, ok, err := s.unchangedKind(ctx, pluginID, libraryID, decl, string(declJSON), declHash); err != nil || ok {
+			return rec, err
+		}
+	}
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -446,6 +461,45 @@ func (s *Service) upsertKindLocked(ctx context.Context, pluginID string, library
 	return rec, nil
 }
 
+// unchangedKind answers a registration that repeats the stored one with no
+// work pending. Every start registers each declared kind again; the same
+// declaration must not rewrite its row, begin a write transaction or advance
+// the catalogue revision (which would also throw away every cache keyed by
+// it). Anything else, including a first registration, takes the locked path.
+func (s *Service) unchangedKind(ctx context.Context, pluginID string, libraryID core.LibraryID, decl plugins.MediaKindMeta, declJSON, declHash string) (KindRecord, bool, error) {
+	var (
+		libID, schemaVer, ftsVer int64
+		raw, hash                string
+	)
+	err := s.db.QueryRowContext(ctx, `SELECT library_id, decl, decl_hash, schema_version, fts_version FROM plugin_kinds WHERE plugin_id = ? AND kind_key = ?`,
+		pluginID, decl.Key).Scan(&libID, &raw, &hash, &schemaVer, &ftsVer)
+	if errors.Is(err, sql.ErrNoRows) {
+		return KindRecord{}, false, nil
+	}
+	if err != nil {
+		return KindRecord{}, false, err
+	}
+	if core.LibraryID(libID) != libraryID || hash != declHash || raw != declJSON || ftsVer < currentFTSVersion {
+		return KindRecord{}, false, nil
+	}
+	pending, err := readKindRebuild(ctx, s.db, pluginID, decl.Key)
+	if err != nil || pending != "" {
+		return KindRecord{}, false, err
+	}
+	leaves, err := hasPendingParentLeaves(ctx, s.db, pluginID, decl.Key)
+	if err != nil || leaves {
+		return KindRecord{}, false, err
+	}
+	var synced bool
+	if err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM plugin_sync_state WHERE plugin_id = ? AND kind_key = ?)`, pluginID, decl.Key).Scan(&synced); err != nil || !synced {
+		return KindRecord{}, false, err
+	}
+	// Nothing is cached here: the first read caches the record against the
+	// revision it reads anyway, so a repeated registration reads no
+	// catalogue revision.
+	return KindRecord{PluginID: pluginID, KindKey: decl.Key, LibraryID: libraryID, Decl: decl, DeclHash: declHash, SchemaVersion: schemaVer}, true, nil
+}
+
 // indexShapeChanged reports whether the parts of a kind declaration that
 // extractIndexData reads (declared fields and search fields) differ.
 func indexShapeChanged(oldDecl, newDecl plugins.MediaKindMeta) bool {
@@ -453,6 +507,7 @@ func indexShapeChanged(oldDecl, newDecl plugins.MediaKindMeta) bool {
 		fields := slices.Clone(decl.Fields)
 		for i := range fields {
 			fields[i].Rules = nil
+			fields[i].FacetValues = nil
 		}
 		return json.Marshal(struct {
 			Fields       []plugins.KindField
@@ -699,9 +754,11 @@ func (s *Service) KindUpsertWithStats(ctx context.Context, pluginID, kindKey str
 // when snapshotPrevious is true) pre-write copies of modified items. Unchanged
 // items with matching content hashes are never snapshotted.
 func (s *Service) KindUpsertWithUndo(ctx context.Context, pluginID, kindKey string, items []core.KindItem, snapshotPrevious bool) (plugins.KindUpsertUndo, error) {
-	mu := s.kindLock(pluginID, kindKey)
-	mu.Lock()
-	defer mu.Unlock()
+	ctx, unlock, err := s.lockKind(ctx, pluginID, kindKey)
+	if err != nil {
+		return plugins.KindUpsertUndo{}, err
+	}
+	defer unlock()
 	stats, undo, err := s.upsertItemsWithUndoLocked(ctx, pluginID, kindKey, items, s.now().Unix(), true, true, true, false, true, snapshotPrevious)
 	return plugins.KindUpsertUndo{
 		Result: plugins.KindUpsertResult{
@@ -732,9 +789,11 @@ func (s *Service) UpsertItemsWithAdded(ctx context.Context, pluginID, kindKey st
 // UpsertItemsWithStats is UpsertItemsWithAdded plus the updated/unchanged
 // split: unchanged items are detected by content hash and not rewritten.
 func (s *Service) UpsertItemsWithStats(ctx context.Context, pluginID, kindKey string, items []core.KindItem) (UpsertStats, error) {
-	mu := s.kindLock(pluginID, kindKey)
-	mu.Lock()
-	defer mu.Unlock()
+	ctx, unlock, err := s.lockKind(ctx, pluginID, kindKey)
+	if err != nil {
+		return UpsertStats{}, err
+	}
+	defer unlock()
 	return s.upsertItemsWithStatsLocked(ctx, pluginID, kindKey, items, s.now().Unix(), true, true, true, false)
 }
 
@@ -775,9 +834,11 @@ func (s *Service) UpsertPinnedItems(ctx context.Context, pluginID, kindKey strin
 // facet/container expansion), pinning them against missed-walk pruning while
 // returning accepted and newly inserted counts.
 func (s *Service) UpsertPinnedItemsWithAdded(ctx context.Context, pluginID, kindKey string, items []core.KindItem) (int, int, error) {
-	mu := s.kindLock(pluginID, kindKey)
-	mu.Lock()
-	defer mu.Unlock()
+	ctx, unlock, err := s.lockKind(ctx, pluginID, kindKey)
+	if err != nil {
+		return 0, 0, err
+	}
+	defer unlock()
 	stats, err := s.upsertItemsWithStatsLocked(ctx, pluginID, kindKey, items, s.now().Unix(), true, true, true, true)
 	return stats.Accepted, stats.Added, err
 }
@@ -786,9 +847,11 @@ func (s *Service) UpsertPinnedItemsWithAdded(ctx context.Context, pluginID, kind
 // sets last_ok only when the complete pass finishes and notifies the planner
 // statistics refresher once items are present.
 func (s *Service) upsertItemsForSync(ctx context.Context, pluginID, kindKey string, items []core.KindItem) (int, error) {
-	mu := s.kindLock(pluginID, kindKey)
-	mu.Lock()
-	defer mu.Unlock()
+	ctx, unlock, err := s.lockKind(ctx, pluginID, kindKey)
+	if err != nil {
+		return 0, err
+	}
+	defer unlock()
 	stats, err := s.upsertItemsWithStatsLocked(ctx, pluginID, kindKey, items, s.now().Unix(), true, false, false, false)
 	return stats.Accepted, err
 }
@@ -1371,10 +1434,12 @@ func (s *Service) reindexKindChunked(ctx context.Context, isPG bool, pluginID, k
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		mu := s.kindLock(pluginID, kindKey)
-		mu.Lock()
-		n, nextCursor, done, _, err := s.reindexKindOneChunkLocked(ctx, isPG, hasFieldTally, pluginID, kindKey, fallbackLibID, decl, cursor, active)
-		mu.Unlock()
+		chunkCtx, unlock, err := s.lockKind(ctx, pluginID, kindKey)
+		if err != nil {
+			return err
+		}
+		n, nextCursor, done, _, err := s.reindexKindOneChunkLocked(chunkCtx, isPG, hasFieldTally, pluginID, kindKey, fallbackLibID, decl, cursor, active)
+		unlock()
 		if errors.Is(err, errReindexSuperseded) {
 			return nil
 		}
@@ -1403,14 +1468,16 @@ func (s *Service) repairFormerLeaves(ctx context.Context, isPG bool, pluginID, k
 	if err != nil || !pending {
 		return err
 	}
-	mu := s.kindLock(pluginID, kindKey)
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		mu.Lock()
-		done, err := s.repairFormerLeavesChunk(ctx, isPG, pluginID, kindKey, libraryID, version)
-		mu.Unlock()
+		chunkCtx, unlock, err := s.lockKind(ctx, pluginID, kindKey)
+		if err != nil {
+			return err
+		}
+		done, err := s.repairFormerLeavesChunk(chunkCtx, isPG, pluginID, kindKey, libraryID, version)
+		unlock()
 		if err != nil || done {
 			return err
 		}
@@ -2445,9 +2512,11 @@ func (s *Service) KindDelete(ctx context.Context, pluginID, kindKey string, exte
 // DeleteItems deletes the named externalIDs (and any descendant items) from
 // (pluginID, kindKey), maintaining tallies, FTS, matches and resolutions.
 func (s *Service) DeleteItems(ctx context.Context, pluginID, kindKey string, externalIDs []string) error {
-	mu := s.kindLock(pluginID, kindKey)
-	mu.Lock()
-	defer mu.Unlock()
+	ctx, unlock, err := s.lockKind(ctx, pluginID, kindKey)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	return s.deleteItemsLocked(ctx, pluginID, kindKey, externalIDs, true)
 }
 
@@ -2921,7 +2990,8 @@ func deleteTargetsTx(ctx context.Context, tx *sql.Tx, kind KindRecord, isSQLite 
 // (spec §3.6): reads the plugin's own library back, keyset-paged across all
 // levels by external_id.
 func (s *Service) KindItems(ctx context.Context, pluginID, kindKey, cursor string, limit int) (core.KindPage, error) {
-	if _, err := s.GetKind(ctx, pluginID, kindKey); err != nil {
+	kind, err := s.GetKind(ctx, pluginID, kindKey)
+	if err != nil {
 		return core.KindPage{}, err
 	}
 	if limit <= 0 {
@@ -2949,6 +3019,7 @@ LIMIT ?`,
 	if err != nil {
 		return core.KindPage{}, err
 	}
+	applyKindPlayback(kind.Decl, items)
 	return core.KindPage{
 		Items:      items,
 		NextCursor: nextCursor,
@@ -2960,7 +3031,8 @@ LIMIT ?`,
 // fetches only the matching stored items for (pluginID, kindKey) by external_id
 // via primary-key lookups on item_ref, hydrating art only for matching rows.
 func (s *Service) KindItemsByID(ctx context.Context, pluginID, kindKey string, externalIDs []string) ([]core.KindItem, error) {
-	if _, err := s.GetKind(ctx, pluginID, kindKey); err != nil {
+	kind, err := s.GetKind(ctx, pluginID, kindKey)
+	if err != nil {
 		return nil, err
 	}
 	if len(externalIDs) == 0 {
@@ -3003,7 +3075,18 @@ func (s *Service) KindItemsByID(ctx context.Context, pluginID, kindKey string, e
 	slices.SortFunc(out, func(a, b core.KindItem) int {
 		return strings.Compare(a.ID, b.ID)
 	})
+	applyKindPlayback(kind.Decl, out)
 	return out, nil
+}
+
+// Existing rows can retain their stored playable bit after an in-place
+// declaration upgrade. Item envelopes expose the effective kind policy.
+func applyKindPlayback(decl plugins.MediaKindMeta, items []core.KindItem) {
+	if decl.MetadataOnly {
+		for i := range items {
+			items[i].Playable = false
+		}
+	}
 }
 
 // GetByRef returns one stored KindItem and its LibraryID by ItemRef.
@@ -3158,9 +3241,11 @@ func (s *Service) scanSyncState(row rowScanner) (SyncState, error) {
 // sync state and kind registration for one (pluginID, kindKey) (spec §2.5).
 func (s *Service) PurgeKind(ctx context.Context, pluginID, kindKey string) error {
 	s.StopKindSync(pluginID, kindKey)
-	mu := s.kindLock(pluginID, kindKey)
-	mu.Lock()
-	defer mu.Unlock()
+	ctx, unlock, err := s.lockKind(ctx, pluginID, kindKey)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 
 	var libID int64
 	_ = s.db.QueryRowContext(ctx,
@@ -3202,9 +3287,11 @@ func (s *Service) PurgePlugin(ctx context.Context, pluginID string) error {
 		return err
 	}
 	for _, k := range kinds {
-		mu := s.kindLock(pluginID, k.KindKey)
-		mu.Lock()
-		defer mu.Unlock()
+		var unlock func()
+		if ctx, unlock, err = s.lockKind(ctx, pluginID, k.KindKey); err != nil {
+			return err
+		}
+		defer unlock()
 	}
 
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -3534,10 +3621,63 @@ WHERE plugin_resolutions.negative != 1 OR plugin_resolutions.expires_at <= ?`,
 // preserved while still positive, unless the new list omits it: a plugin's
 // fresh answer is authoritative, so a winner it no longer offers is cleared
 // (otherwise a stale pick, e.g. a last-resort copy, is renewed on every
-// resolve). Two sources are the same when their non-empty ids match or when
-// same (optional, supplied by the caller for release-id matching) says so.
+// resolve). The source's resolve-time stereo policy must still match, even
+// when the non-empty ids or the caller's optional release-id matcher agree. A
+// kept winner takes the fresh answer's subtitle files.
 func (s *Service) SavePartCandidates(ctx context.Context, ref core.ItemRef, partIdx *int, sources []core.PlayableSource, same func(saved, cand core.PlayableSource) bool, ids ...CandidateParts) error {
 	return s.savePartCandidates(ctx, ref, partIdx, sources, same, false, ids)
+}
+
+// AppendPartCandidates extends a live full menu with scoped discoveries
+// without refreshing its lifetime or changing the saved winner.
+func (s *Service) AppendPartCandidates(ctx context.Context, ref core.ItemRef, partIdx *int, sources []core.PlayableSource, id func(core.PlayableSource) string) (bool, error) {
+	key := resolutionStorageKey(ref, partIdx)
+	now := s.now().Unix()
+	for range 3 {
+		var raw string
+		err := s.db.QueryRowContext(ctx, `SELECT candidates FROM plugin_resolutions
+ WHERE item_ref=? AND negative=0 AND expires_at>? AND candidates<>''`, key, now).Scan(&raw)
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		var menu []core.PlayableSource
+		if err := json.Unmarshal([]byte(raw), &menu); err != nil {
+			return false, err
+		}
+		before := len(menu)
+		known := make(map[string]bool, before)
+		for _, src := range menu {
+			known[id(src)] = true
+		}
+		for _, src := range sources {
+			if len(menu) >= core.MaxVariants {
+				break
+			}
+			if release := id(src); release != "" && !known[release] {
+				menu = append(menu, src)
+				known[release] = true
+			}
+		}
+		if len(menu) == before {
+			return false, nil
+		}
+		updated, err := json.Marshal(menu)
+		if err != nil {
+			return false, err
+		}
+		res, err := s.db.ExecContext(ctx, `UPDATE plugin_resolutions SET candidates=?
+ WHERE item_ref=? AND negative=0 AND expires_at>? AND candidates=?`, string(updated), key, now, raw)
+		if err != nil {
+			return false, err
+		}
+		if n, err := res.RowsAffected(); err != nil || n > 0 {
+			return n > 0, err
+		}
+	}
+	return false, nil
 }
 
 // SeedPartCandidates records a full detail answer only if playback has not
@@ -3584,6 +3724,10 @@ func (s *Service) savePartCandidates(ctx context.Context, ref core.ItemRef, part
 	}
 	key := resolutionStorageKey(ref, partIdx)
 	var dropGeneration sql.NullString
+	// The saved winner's generation and its copy with the fresh subtitle
+	// list; replaced only if playback has not saved a newer winner since.
+	var renewGeneration sql.NullString
+	renewed := ""
 	if !seed {
 		var pattern, source, generation string
 		var negative int
@@ -3596,8 +3740,16 @@ SELECT pattern, source, negative, winner_generation FROM plugin_resolutions WHER
 		// Scan has released the read before invoking the caller's matcher.
 		if err == nil && negative == 0 && pattern != "" && source != "" && source != "{}" {
 			var saved core.PlayableSource
-			if json.Unmarshal([]byte(source), &saved) == nil && !candidatesHoldSource(saved, sources, same) {
-				dropGeneration = sql.NullString{String: generation, Valid: true}
+			if json.Unmarshal([]byte(source), &saved) == nil {
+				if cand, held := candidateHoldingSource(saved, sources, same); !held {
+					dropGeneration = sql.NullString{String: generation, Valid: true}
+				} else if cand != nil && !slices.Equal(saved.Subtitles, cand.Subtitles) {
+					saved.Subtitles = cand.Subtitles
+					if b, err := json.Marshal(saved); err == nil {
+						renewGeneration = sql.NullString{String: generation, Valid: true}
+						renewed = string(b)
+					}
+				}
 			}
 		}
 	}
@@ -3622,11 +3774,12 @@ INSERT INTO plugin_resolutions(item_ref, pattern, source, candidates, negative, 
 VALUES(?, '', '{}', ?, 0, ?)
 ON CONFLICT(item_ref) DO UPDATE SET
 	pattern    = CASE WHEN plugin_resolutions.negative != 0 OR plugin_resolutions.winner_generation = ? THEN '' ELSE plugin_resolutions.pattern END,
-	source     = CASE WHEN plugin_resolutions.negative != 0 OR plugin_resolutions.winner_generation = ? THEN '{}' ELSE plugin_resolutions.source END,
+	source     = CASE WHEN plugin_resolutions.negative != 0 OR plugin_resolutions.winner_generation = ? THEN '{}'
+		WHEN plugin_resolutions.winner_generation = ? THEN ? ELSE plugin_resolutions.source END,
 	candidates = excluded.candidates,
 	negative   = 0,
 	expires_at = excluded.expires_at`,
-			key, string(raw), exp, dropGeneration, dropGeneration)
+			key, string(raw), exp, dropGeneration, dropGeneration, renewGeneration, renewed)
 		if err != nil {
 			return err
 		}
@@ -3639,22 +3792,25 @@ ON CONFLICT(item_ref) DO UPDATE SET
 	return tx.Commit()
 }
 
-// candidatesHoldSource reports whether the saved winner is still offered by
-// cands. A saved source with no id and no matcher cannot be compared, so it is
-// kept.
-func candidatesHoldSource(saved core.PlayableSource, cands []core.PlayableSource, same func(saved, cand core.PlayableSource) bool) bool {
+// candidateHoldingSource reports whether the saved winner is still offered by
+// cands, and by which one. A saved source with no id and no matcher cannot be
+// compared, so it is kept without a match.
+func candidateHoldingSource(saved core.PlayableSource, cands []core.PlayableSource, same func(saved, cand core.PlayableSource) bool) (*core.PlayableSource, bool) {
 	if saved.ID == "" && same == nil {
-		return true
+		return nil, true
 	}
-	for _, c := range cands {
+	for i, c := range cands {
+		if saved.ResolveAllowStereo != c.ResolveAllowStereo {
+			continue
+		}
 		if saved.ID != "" && c.ID == saved.ID {
-			return true
+			return &cands[i], true
 		}
 		if same != nil && same(saved, c) {
-			return true
+			return &cands[i], true
 		}
 	}
-	return false
+	return nil, false
 }
 
 // GetPartCandidates looks up a non-expired cached /resolve candidate list for

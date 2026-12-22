@@ -39,6 +39,9 @@ const (
 	watchSearchTotalChannelCap = 512
 	watchMaxPrefChannelIDs     = 64
 
+	// WatchBatchMaxEvents bounds the event windows tracked by the fallback mask.
+	WatchBatchMaxEvents = 32
+
 	// watchConsecutiveOpenFailures is the consecutive failed-open threshold at
 	// which a stream input is treated as failing for Sports watch targets even
 	// after its short tune cooldown elapses, until an open succeeds or the
@@ -74,6 +77,13 @@ type WatchQuery struct {
 	Callsigns          []string
 	EventQueries       []WatchEventQuery
 	FavoriteChannelIDs []string
+	EventWindows       []WatchWindow // event intervals within [From, Until) for batched fallback
+}
+
+// WatchWindow is one event's half-open guide interval in a batched watch query.
+type WatchWindow struct {
+	From  time.Time
+	Until time.Time
 }
 
 // WatchGuideEntry is one viewer-visible channel + overlapping guide programme
@@ -95,6 +105,10 @@ type WatchGuideEntry struct {
 	Unhealthy     bool
 	Programme     Programme
 	Live          bool
+
+	// FallbackWindows limits a channel-only entry to the indicated EventWindows.
+	// Zero means the entry applies to the entire query.
+	FallbackWindows uint32
 }
 
 func (s *Service) bumpHealthRevision() {
@@ -449,6 +463,9 @@ func (s *Service) WatchCandidatesQuery(ctx context.Context, u *core.User, q Watc
 		rev, err := s.GuideRevision(ctx, u)
 		return nil, rev, err
 	}
+	if len(q.EventWindows) > WatchBatchMaxEvents {
+		return nil, "", fmt.Errorf("too many watch event windows: %d", len(q.EventWindows))
+	}
 
 	searchReady, err := s.prepareWatchSearchIndex(ctx)
 	if err != nil {
@@ -689,7 +706,11 @@ func (s *Service) WatchCandidatesQuery(ctx context.Context, u *core.User, q Watc
 		startMS   int64
 	}
 	seenProg := make(map[chanProgKey]struct{})
-	channelsWithProg := make(map[string]bool)
+	allWindows := (uint32(1) << max(1, len(q.EventWindows))) - 1
+	coveredWindows := make(map[string]uint32, len(targetedAllowed))
+	for _, c := range targetedAllowed {
+		coveredWindows[c.ID] = 0
+	}
 	var out []WatchGuideEntry
 	policyCache := newSearchPolicyCache(s)
 
@@ -699,10 +720,19 @@ func (s *Service) WatchCandidatesQuery(ctx context.Context, u *core.User, q Watc
 			return
 		}
 		seenProg[dk] = struct{}{}
-		// Record that this channel has real guide data in [from, until) even
-		// if policy hides the programme, so broadcaster-only fallback never
-		// overrides known EPG schedules or policy-blocked programmes.
-		channelsWithProg[c.ID] = true
+		// Record coverage before filtering policy-blocked programmes. Only
+		// targeted channels can produce fallback entries.
+		if covered, targeted := coveredWindows[c.ID]; targeted && covered != allWindows {
+			if len(q.EventWindows) == 0 {
+				covered = allWindows
+			}
+			for i, w := range q.EventWindows {
+				if p.Start.Before(w.Until) && p.End.After(w.From) {
+					covered |= uint32(1) << i
+				}
+			}
+			coveredWindows[c.ID] = covered
+		}
 		cp := p
 		cp.ChannelID = c.ID
 		if cp.ID == "" {
@@ -824,11 +854,15 @@ func (s *Service) WatchCandidatesQuery(ctx context.Context, u *core.User, q Watc
 		}
 	}
 
-	// Step 3: Guide-free entries for targeted channels without overlapping EPG
-	// (covers both IPTV event channels and broadcaster-name fallback).
+	// Step 3: Guide-free entries for targeted channels in event windows without
+	// overlapping guide rows (IPTV event channels and broadcaster-name fallback).
 	for _, c := range targetedAllowed {
-		if channelsWithProg[c.ID] {
+		fallbackWindows := allWindows &^ coveredWindows[c.ID]
+		if fallbackWindows == 0 {
 			continue
+		}
+		if fallbackWindows == allWindows {
+			fallbackWindows = 0
 		}
 		out = append(out, WatchGuideEntry{
 			ChannelID:     c.ID,
@@ -843,6 +877,8 @@ func (s *Service) WatchCandidatesQuery(ctx context.Context, u *core.User, q Watc
 			Favorite:      c.Favorite || favSet[c.ID],
 			WatchedAt:     recentWatched[c.ID],
 			Unhealthy:     unhealthyByID[c.ID],
+
+			FallbackWindows: fallbackWindows,
 		})
 	}
 

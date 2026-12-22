@@ -10,6 +10,11 @@ import (
 	"github.com/braedonsaunders/ether/internal/plugins"
 )
 
+// TitleProjectionReady says every stored item carries its browse projection.
+func (c *KindCatalog) TitleProjectionReady(ctx context.Context) bool {
+	return c.items.TitleProjectionReady(ctx)
+}
+
 // RootTitleBrowseRank shares the plugin browse policy and type-to-level
 // mapping. Its rows carry only the key and values needed by the union sort.
 func (c *KindCatalog) RootTitleBrowseRank(ctx context.Context, lib core.Library, q frontend.ItemQuery, policy libraryfilter.PluginTitlePolicy) (core.TitleBrowseRank, error) {
@@ -78,7 +83,7 @@ func (c *KindCatalog) CollectionCardRank(ctx context.Context, lib core.Library, 
 	if err != nil {
 		return "", nil, err
 	}
-	return c.items.CollectionCardRank(pluginTitleRankPolicy(rec, lib, frontend.ItemQuery{}, policy, core.CatalogViewerID(ctx)))
+	return c.items.CollectionCardRank(ctx, pluginTitleRankPolicy(rec, lib, frontend.ItemQuery{}, policy, core.CatalogViewerID(ctx)))
 }
 
 func (c *KindCatalog) CollectionCardLibraryPolicy(ctx context.Context, lib core.Library) (string, []any, error) {

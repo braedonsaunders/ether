@@ -56,7 +56,7 @@ func (m *Manager) unverifiedLeadContext(ctx context.Context, s *session, res *co
 			exclude = append(exclude, id)
 		}
 	}
-	req, _, _ := m.sourceSelectionExclusions(core.ResolveRequest{
+	req, _, _ := m.sourceSelectionExclusions(ctx, core.ResolveRequest{
 		Prefer: s.prefer, PreferredOnly: s.exact, Exclude: exclude, ExcludeReleases: audioRejected,
 	}, s.ident.key, pref)
 	exclusions := req.ReleaseExclusions()
@@ -77,7 +77,7 @@ func (m *Manager) unverifiedLeadContext(ctx context.Context, s *session, res *co
 		}
 		if alt.ID == "" || excludedResolution(exclusions, &core.Resolution{Release: alt, NZB: payload}) ||
 			gate.blocks(alt.ID) || !m.ownerPinAllows(s, alt.ID) || m.alternateUnreachable(alt) ||
-			!m.channelSourceAllowed(s, alt) || m.titleReleaseRejected(ctx, s.ident.key, alt) ||
+			!m.channelSourceAllowed(ctx, s, alt) || m.titleReleaseRejected(ctx, s.ident.key, alt) ||
 			m.releaseNamesakeRejected(ctx, s, alt) || !m.releaseMatchesTitle(ctx, alt, s.title) {
 			continue
 		}

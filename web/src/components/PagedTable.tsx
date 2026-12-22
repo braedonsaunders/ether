@@ -36,6 +36,9 @@ export interface PagedTableProps<T> extends Omit<AppKitPagedTableProps<T>, "colu
   columns: PagedColumn<T>[];
   /** Custom stacked row renderer on narrow screens (< 768px). */
   renderMobileRow?: (row: T, index: number) => ReactNode;
+  /** Controls beside the stacked row, outside its interactive surface. */
+  mobileRowLeading?: (row: T) => ReactNode;
+  mobileRowPressed?: (row: T) => boolean | undefined;
   /** Controlled search query when a parent phone toolbar owns search. */
   searchQuery?: string;
   /** Controlled sort state when a parent phone filter sheet owns sorting. */
@@ -69,11 +72,13 @@ function DefaultStackedRow<T>({
   columns,
   onRowClick,
   rowClassName,
+  pressed,
 }: {
   row: T;
   columns: PagedColumn<T>[];
   onRowClick?: (row: T) => void;
   rowClassName?: (row: T) => string | undefined;
+  pressed?: boolean;
 }) {
   const visible = columns.filter((col) => col.mobileRole !== "hide");
   const primary = visible.find((col) => col.mobileRole === "primary") ?? visible[0];
@@ -101,11 +106,12 @@ function DefaultStackedRow<T>({
   return (
     <div
       role={onRowClick ? "button" : undefined}
+      aria-pressed={pressed}
       tabIndex={onRowClick ? 0 : undefined}
       onClick={onRowClick ? () => onRowClick(row) : undefined}
       onKeyDown={onRowClick ? handleKeyDown : undefined}
       className={cn(
-        "min-w-0 space-y-2 px-3.5 py-3 text-sm transition-colors",
+        "min-w-0 flex-1 space-y-2 px-3.5 py-3 text-sm transition-colors",
         onRowClick &&
           "cursor-pointer hover:bg-surface-hover active:bg-bg-subtle focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/50",
         rowClassName?.(row),
@@ -173,6 +179,8 @@ export function PagedTable<T>(props: PagedTableProps<T>) {
     onRowClick,
     labels: labelOverrides,
     renderMobileRow,
+    mobileRowLeading,
+    mobileRowPressed,
     searchQuery,
     sort: controlledSort,
     onSortChange,
@@ -315,7 +323,11 @@ export function PagedTable<T>(props: PagedTableProps<T>) {
           </div>
         ) : (
           visible.map((row, index) => (
-            <div key={rowKey(row, start + index)}>
+            <div
+              key={rowKey(row, start + index)}
+              className={mobileRowLeading ? "flex items-center" : undefined}
+            >
+              {mobileRowLeading?.(row)}
               {renderMobileRow ? (
                 renderMobileRow(row, start + index)
               ) : (
@@ -324,6 +336,7 @@ export function PagedTable<T>(props: PagedTableProps<T>) {
                   columns={columns}
                   onRowClick={onRowClick}
                   rowClassName={rowClassName}
+                  pressed={mobileRowPressed?.(row)}
                 />
               )}
             </div>

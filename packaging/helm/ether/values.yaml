@@ -1,7 +1,8 @@
 # Runtime image must implement ETHER_DEPLOYMENT_FILE and the four probe routes.
 image:
   repository: ghcr.io/braedonsaunders/ether
-  tag: "0.3.5"
+  # Empty: the version in Chart.yaml.
+  tag: ""
   digest: ""
   pullPolicy: IfNotPresent
 imagePullSecrets: []

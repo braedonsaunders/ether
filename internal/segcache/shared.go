@@ -142,6 +142,7 @@ func openShared(dir, root string, budget int64, db *sql.DB, node string, logger 
 	c := &Cache{dir: dir, dataDir: filepath.Join(root, "shared-data"), logger: logger.With("component", "shared-cache"), budget: max(budget, 0), now: time.Now, protectTTL: defaultProtectTTL}
 	s := &sharedCache{db: db, node: node, c: c, active: map[string]map[string]bool{}, root: root, files: localFiles{}, smb: smb}
 	c.shared = s
+	c.publishRoomLocked()
 	if smb != nil {
 		s.files = smb
 	}
@@ -1170,6 +1171,14 @@ func (s *sharedCache) evictTarget(id string, expire, watermarked, forceFloor boo
 	}
 	ctx, cancel := s.context()
 	defer cancel()
+	if id == "" && expire && need < 0 && !watermarked && !blocked {
+		// The minute's expiry pass: read first, so an idle pool within its
+		// budget does not take the writer.
+		idle, err := s.nothingToExpire(ctx, usageLimit(budget, floorCap, floorOK), pooled, p)
+		if err != nil || idle {
+			return false, 0, err
+		}
+	}
 	var files []string
 	var reclaimed int64
 	var reclaimID string
@@ -1325,6 +1334,31 @@ func (s *sharedCache) evictTarget(id string, expire, watermarked, forceFloor boo
 	return more, reclaimed, unlinkErr
 }
 
+// nothingToExpire reports, without a transaction, that an expiry pass would
+// remove nothing: the pool is within its limit and no segment is past the
+// policy's retention.
+func (s *sharedCache) nothingToExpire(ctx context.Context, limit int64, pooled bool, p Policy) (bool, error) {
+	var used int64
+	if err := s.db.QueryRowContext(ctx, `SELECT used FROM segcache_pool WHERE id=1`).Scan(&used); err != nil {
+		return false, err
+	}
+	if !pooled && limit >= 0 && used > limit {
+		return false, nil
+	}
+	var expired bool
+	switch {
+	case p.Mode == "off":
+		if err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM segcache_segments)`).Scan(&expired); err != nil {
+			return false, err
+		}
+	case p.Retention > 0:
+		if err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM segcache_segments WHERE touched<=?)`, s.c.now().Add(-p.Retention).Unix()).Scan(&expired); err != nil {
+			return false, err
+		}
+	}
+	return !expired, nil
+}
+
 // evictionCandidates ranks the whole eligible cache before capping the
 // segment batch. Pins are read in the transaction that removes the rows.
 func (s *sharedCache) evictionCandidates(id string, prot map[string]bool, p Policy, now, cutoff time.Time, expire, within, blocked bool) (string, []any) {
@@ -1410,9 +1444,15 @@ func (s *sharedCache) heartbeat() {
 	s.flushPendingTouches()
 	ctx, cancel := s.context()
 	defer cancel()
-	if s.smb != nil {
+	var stale bool
+	err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM segcache_writes WHERE expires<=`+s.nowSQL()+`) OR EXISTS(SELECT 1 FROM segcache_reclaim WHERE at<=`+s.nowSQL()+`-?)`, reclaimStale).Scan(&stale)
+	s.log(err)
+	switch {
+	case !stale:
+		// Read first: nothing expired, so no write.
+	case s.smb != nil:
 		s.log(s.retireSMBAllocations(ctx))
-	} else {
+	default:
 		_, err := s.db.ExecContext(ctx, `DELETE FROM segcache_writes WHERE expires<=`+s.nowSQL())
 		s.log(err)
 		// Reclaim records of a node that died mid-unlink no longer count.

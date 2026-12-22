@@ -25,17 +25,17 @@ func (a Source) collectionCardEntries(ctx context.Context, req frontend.ArtworkR
 	if c == nil || !a.Visibility.CollectionAllowed(req.Viewer, c) {
 		return nil, false, core.ErrNotFound
 	}
-	entries := a.collectionCardImages(req, c, false)
+	entries := a.collectionCardImages(ctx, req, c, false)
 	if ctx.Value(includeNetworkFallbackKey{}) == true && c.Key.IsHomeNetwork() && c.LogoIsWordmark {
 		fallback := *c
 		fallback.LogoPath, fallback.PosterPath = c.NetworkFallbackLogo, c.NetworkFallbackLogo
 		fallback.LogoIsWordmark = false
-		entries = append(entries, a.collectionCardImages(req, &fallback, true)...)
+		entries = append(entries, a.collectionCardImages(ctx, req, &fallback, true)...)
 	}
 	return entries, true, nil
 }
 
-func (a Source) collectionCardImages(req frontend.ArtworkRequest, c *core.Collection, fallback bool) []frontendArtworkEntry {
+func (a Source) collectionCardImages(ctx context.Context, req frontend.ArtworkRequest, c *core.Collection, fallback bool) []frontendArtworkEntry {
 	thumb := c.PosterPath
 	if a.LandscapeThumb {
 		thumb = c.BackdropPath
@@ -46,6 +46,18 @@ func (a Source) collectionCardImages(req frontend.ArtworkRequest, c *core.Collec
 	} {
 		entry := frontendArtworkEntry{remotePath: image.path}
 		source := image.path
+		if !fallback && artworkCollectionKey(c.Key) {
+			kind := image.kind
+			if kind == frontend.ImageThumb {
+				kind = frontend.ImagePoster
+				if a.LandscapeThumb {
+					kind = frontend.ImageBackdrop
+				}
+			}
+			if stamp := a.manualArtworkRevision(ctx, c.Key, kind).renderVersion(); stamp != "" {
+				entry, source = frontendArtworkEntry{ownerKind: kind}, stamp
+			}
+		}
 		if c.GeneratedPoster && image.kind == frontend.ImagePoster {
 			entry.element, entry.remotePath = "poster", ""
 			if fallback {

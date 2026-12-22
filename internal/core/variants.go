@@ -68,6 +68,32 @@ type ReleaseVariant struct {
 	Remembered bool `json:"remembered,omitempty"`
 	// Pinned marks a variant backed by the owner's pin for this title.
 	Pinned bool `json:"pinned,omitempty"`
+	// AlwaysListed marks an exact release the owner or the viewer chose for
+	// this title: the owner's pin, the viewer's remembered pick or the
+	// release being resumed. A bounded version list always lists it.
+	AlwaysListed bool `json:"-"`
+	// MenuRank, on an exact-release choice, is the release's place (1-based)
+	// in a positional (Plex) menu's stable order over the title's release
+	// set: facts of the release's descriptor and the viewer's profile only,
+	// never its readiness or history. Zero means the release is not part of
+	// that set (a remembered or resumed release the search no longer lists).
+	MenuRank int `json:"-"`
+	// MenuKnown, on an exact-release choice, reports that the title's
+	// release set was fully known (its search had completed) when the
+	// choices were ranked. A positional menu lists the choices that depend
+	// on that set only then, so a cold read never puts a row where a warm
+	// read lists another.
+	MenuKnown bool `json:"-"`
+	// MenuRanked marks a choice from a source that ranks its choices for a
+	// positional menu (the resolver): only choices with a MenuRank, and the
+	// always-listed ones once the set is known, are listed. A source that
+	// does not rank (a plugin's versions) is listed in its own order.
+	MenuRanked bool `json:"-"`
+	// PartRelease, on a positional (Plex) menu's configured row, is the
+	// release the row's Media and Part ids are keyed by when a readier copy
+	// of the same file has since taken the row's place. The ids keep naming
+	// the file they were first issued for.
+	PartRelease string `json:"-"`
 	// Availability reports local/cached/fetch/unavailable readiness without
 	// searching indexers or opening remote sources.
 	Availability VersionAvailability `json:"availability,omitempty"`

@@ -217,7 +217,15 @@ func (i *instance) resolveSourceFor(r *http.Request, scope frontend.VersionScope
 
 func (i *instance) resolveSourceForStored(r *http.Request, scope frontend.VersionScope, key frontend.RatingKey, handle string, notStored bool) (frontend.RatingKey, string, string, error) {
 	target, kind, tag, err := i.resolveSourceStored(r, scope, handle, notStored)
-	if err == nil || key == 0 {
+	if err == nil {
+		return target, kind, tag, err
+	}
+	if key == 0 {
+		// The version itself can be the item ID, so consult the title this
+		// viewer's device was shown before trying an explicit parent.
+		if t, ok := i.resolveListedItem(r, scope, handle); ok {
+			return t.Item, "version", t.Release, nil
+		}
 		return target, kind, tag, err
 	}
 	if listed, ok := i.host.VersionHandles.(frontend.ListedVersionHandles); ok {
@@ -248,7 +256,7 @@ func listedParentFor(scope frontend.VersionScope, handle string) (listedParentKe
 	if scope.Viewer == nil || scope.Device.ID == "" || handle == "" {
 		return listedParentKey{}, false
 	}
-	return listedParentKey{scope.Viewer.ID, scope.Device.ID, strings.ToLower(handle)}, true
+	return listedParentKey{scope.Viewer.ID, scope.Device.ID, strings.ToLower(strings.ReplaceAll(handle, "-", ""))}, true
 }
 
 func (p *listedParents) remember(scope frontend.VersionScope, handle string, key frontend.RatingKey) {

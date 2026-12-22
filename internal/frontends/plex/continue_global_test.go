@@ -13,6 +13,57 @@ import (
 
 type continuePluginExperience struct{ *pluginParentBatchExperience }
 
+type recordingContinueExperience struct {
+	frontend.Experience
+	pages []int
+}
+
+func (e *recordingContinueExperience) NewContinue(opts frontend.ContinueOptions) frontend.Continue {
+	return recordingContinue{Continue: e.Experience.NewContinue(opts), pages: &e.pages}
+}
+
+type recordingContinue struct {
+	frontend.Continue
+	pages *[]int
+}
+
+func (c recordingContinue) AdmittedPage(ctx context.Context, user *core.User, want int, admit func([]core.Title, map[core.RatingKey]core.WatchStatus) []core.Title) ([]core.Title, map[core.RatingKey]core.WatchStatus) {
+	*c.pages = append(*c.pages, want)
+	items, state := c.Row(ctx, user, "", 0)
+	items = admit(items, state)
+	return items[:min(want, len(items))], state
+}
+
+func TestGlobalContinueWatchingRequestsOverflowAndKeepsFlatTotal(t *testing.T) {
+	exp := &recordingContinueExperience{}
+	f := newFixture(func(d *testServerDeps) {
+		exp.Experience = d.experienceService()
+		d.Host.Experience = exp
+	})
+	defer f.srv.Close()
+	const token = "restricted-continue-page"
+	viewer := core.User{ID: 88, AllowedLibraries: []core.LibraryID{1}}
+	f.srv.testAuth().users[token] = viewer
+
+	f.state.set(viewer.ID, ws(fightClub.Key, 600000, 0))
+	older := ws(alien.Key, 600000, 0)
+	older.LastViewedAt = fixedNow.Add(-2 * time.Hour)
+	f.state.set(viewer.ID, older)
+
+	hub := decodeJSON(t, f.get(t, "/hubs/continueWatching?count=1", "Accept", "application/json", "X-Plex-Token", token))["Hub"].([]any)[0].(map[string]any)
+	items, _ := hub["Metadata"].([]any)
+	if len(items) != 1 || items[0].(map[string]any)["ratingKey"] != fightClub.Key.String() || hub["more"] != true {
+		t.Fatalf("wrapped page: %+v", hub)
+	}
+	flat := decodeJSON(t, f.get(t, "/hubs/continueWatching/items?count=1", "Accept", "application/json", "X-Plex-Token", token))
+	if flat["totalSize"] != float64(2) || flat["size"] != float64(1) {
+		t.Fatalf("flat page: %+v", flat)
+	}
+	if !slices.Equal(exp.pages, []int{2}) {
+		t.Fatalf("page selection requests = %v, want the wrapped page and its overflow item only", exp.pages)
+	}
+}
+
 func (*continuePluginExperience) PublishedViews(context.Context) ([]frontend.View, error) {
 	return []frontend.View{
 		{ID: "1", LibraryID: 1, Name: "Movies", Type: core.TypeMovie, Native: plexBaseMovie},

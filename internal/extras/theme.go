@@ -196,12 +196,6 @@ func themeTVDB(t core.Title) int64 {
 	return t.ShowIDs.TVDB
 }
 
-// ThemeShowKey is the show whose theme t plays (0 when t has none).
-func ThemeShowKey(t core.Title) core.RatingKey {
-	id, _ := themeShow(t)
-	return id
-}
-
 func (s *Service) ThemeEnabled() bool {
 	c := s.cfg()
 	return s.themeCtx.Err() == nil && c.Enabled && (c.ThemeMusic == nil || *c.ThemeMusic) && s.cacheDir != ""

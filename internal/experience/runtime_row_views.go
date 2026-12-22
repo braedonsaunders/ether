@@ -14,6 +14,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/reqmemo"
 )
 
 // RuntimeRowViews binds persistence, snapshot construction and current policy
@@ -71,9 +72,16 @@ func (d RuntimeRowViews) readRowViewRevision(ctx context.Context, user *core.Use
 	if d.PendingWatch != nil {
 		pending = d.PendingWatch(user.ID)
 	}
-	revision, err := readViewerRevision(ctx, d.DB, user.ID, pending, nil, &layout)
-	if err != nil {
-		return "", err
+	var revision ViewerRevision
+	inputs, shared := reqmemo.Lookup[velaHomeInputs](ctx, velaHomeInputsKey(d.DB, user.ID, pending))
+	if d.Protocol == "vela" && shared {
+		revision, layout = inputs.viewer, inputs.layout
+	} else {
+		var err error
+		revision, err = readViewerRevision(ctx, d.DB, user.ID, pending, nil, &layout, nil)
+		if err != nil {
+			return "", err
+		}
 	}
 	b, err := json.Marshal([]any{user.ID, user.IsOwner, user.MaxContentRating, user.AllowedLibraries, layout, revision.Membership})
 	if err != nil {
@@ -149,6 +157,13 @@ func NewRuntimeRowViews(d RuntimeRowViews) (*RowViewService, error) {
 	}
 	options := RowViewOptions{
 		DB: d.DB, TTL: 15 * time.Minute, Active: d.Active, Receipts: receipts,
+		bootstrapListingRevision: func(ctx context.Context, req frontend.RowViewRequest) (string, error) {
+			revision, err := d.rowViewRevision(ctx, req.Viewer)
+			if err != nil {
+				return "", err
+			}
+			return d.placementRevision(ctx, req.Placement, req.Viewer, revision), nil
+		},
 		ScopePlacement: func(ctx context.Context, u *core.User, placement frontend.Placement, viewID string) context.Context {
 			if placement == frontend.PlacementLibrary && viewID != "" && d.ScopeLibrary != nil {
 				return d.ScopeLibrary(ctx, u, viewID)

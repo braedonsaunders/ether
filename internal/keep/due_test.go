@@ -620,8 +620,14 @@ func testDuePlans(t *testing.T, backlog bool) {
 	if done < 8000 || evidence < 8000 || backlog != (due > 16000) {
 		t.Fatalf("the show has %d jobs: %d finished, %d evidence waits, %d with a deadline", total, done, evidence, due)
 	}
+	// An open dispatch for every running job, read earliest (the rows the
+	// dispatch deadline skips), and one for each of the permanent parks.
+	must(db.ExecContext(ctx, `INSERT INTO keep_dispatches(dispatch_id,provider_id,provider_kind,account_fp,credential_fp,content_key,purpose,job_id,keep_id,title_key,claim_id,install_id,node,state,authorized_at,read_at,updated_at)
+ SELECT 'd'||CAST(id AS TEXT),'p','realdebrid','a','c',CAST(id AS TEXT),'keep-new',id,keep_id,title_key,'','','a','authorized',?,?,? FROM keep_jobs WHERE status='running' OR park='permanent'`, nowMS, nowMS-int64(1<<20), nowMS))
+	must(db.ExecContext(ctx, `UPDATE keep_dispatches SET read_at=read_at+job_id WHERE job_id IN (SELECT id FROM keep_jobs WHERE park='permanent')`))
 	must(db.ExecContext(ctx, "ANALYZE keep_jobs"))
 	must(db.ExecContext(ctx, "ANALYZE keep_bindings"))
+	must(db.ExecContext(ctx, "ANALYZE keep_dispatches"))
 	order := " ORDER BY id" + store.ForUpdate(store.DialectOf(db))
 	plans := []planRow{
 		{"due page, first", "keep_jobs_due_at", dueFirstSQL + limit(64), []any{1 << 40}},
@@ -630,6 +636,7 @@ func testDuePlans(t *testing.T, backlog bool) {
 		{"earliest due after", "keep_jobs_due_at", nextDueSQL("CAST(? AS BIGINT)"), []any{nowMS}},
 		{"earliest lease", "keep_jobs_lease", earliestLeaseSQL, nil},
 		{"earliest lease after", "keep_jobs_lease", nextLeaseSQL("CAST(? AS BIGINT)"), []any{nowMS}},
+		{"earliest dispatch", "keep_dispatches_read", earliestDispatchSQL, nil},
 		// The deadline read as the runner sends it: one statement.
 		{"deadlines", "keep_jobs_due_at&keep_jobs_lease", deadlinesSQL("CAST(? AS BIGINT)"), []any{nowMS, nowMS - 1000, nowMS - 2000}},
 		{"deadlines, no anchors", "keep_jobs_due_at&keep_jobs_lease", deadlinesSQL("CAST(? AS BIGINT)"), []any{nowMS, nil, nil}},
@@ -748,9 +755,11 @@ func genericPlan(t *testing.T, db *sql.DB, query string) string {
 	return fmt.Sprint(plan)
 }
 
-// Every recovery and repair the runner makes commits only under the
-// leadership epoch it led with: a stale leader's call returns ErrNotLeader
-// and changes no row, and the same call under the current epoch does.
+// Every recovery and repair the runner makes, and its steps, commit only
+// under the leadership epoch it led with: a stale leader's call returns
+// ErrNotLeader and changes no row, as does a call with no node after a
+// step-down left the epoch's row with no node, and the same call under the
+// current epoch commits.
 func TestRecoveriesAreFenced(t *testing.T) {
 	s, db, clock := newTestStore(t)
 	ctx := t.Context()
@@ -783,10 +792,19 @@ func TestRecoveriesAreFenced(t *testing.T) {
 		check(t, rows.Err())
 		return strings.Join(out, "\n")
 	}
+	queued := add(Job{})
 	calls := []struct {
 		name string
 		call func(*Store) (bool, error)
 	}{
+		{"runner step", func(v *Store) (bool, error) {
+			cur := must(s.Job(ctx, queued.ID))
+			_, err := v.Advance(ctx, cur, v.leader, v.epoch, func(_ *Store, cur Job, at time.Time, _ bool) (Job, error) {
+				cur.Status, cur.WaitUntil = JobParked, at.Add(time.Hour)
+				return cur, nil
+			})
+			return err == nil, err
+		}},
 		{"requeue expired", func(v *Store) (bool, error) { n, err := v.RequeueExpired(ctx); return n > 0, err }},
 		{"requeue own", func(v *Store) (bool, error) { n, err := v.Requeue(ctx, "a"); return n > 0, err }},
 		{"requeue parked", func(v *Store) (bool, error) { n, err := v.RequeueParked(ctx); return n > 0, err }},
@@ -805,6 +823,14 @@ func TestRecoveriesAreFenced(t *testing.T) {
 		if after := snapshot(); after != before {
 			t.Errorf("%s under a stale epoch changed rows:\n%s\nwas\n%s", c.name, after, before)
 		}
+		must(db.ExecContext(ctx, `UPDATE cluster_leader SET node_id='' WHERE id=1`))
+		if changed, err := c.call(s.AsLeader("", 2)); !errors.Is(err, ErrNotLeader) || changed {
+			t.Errorf("%s with no node after a step-down: changed %v, %v; want ErrNotLeader", c.name, changed, err)
+		}
+		if after := snapshot(); after != before {
+			t.Errorf("%s with no node after a step-down changed rows:\n%s\nwas\n%s", c.name, after, before)
+		}
+		must(db.ExecContext(ctx, `UPDATE cluster_leader SET node_id='b' WHERE id=1`))
 		if changed, err := c.call(current); err != nil || !changed {
 			t.Errorf("%s under the current epoch: changed %v, %v", c.name, changed, err)
 		}

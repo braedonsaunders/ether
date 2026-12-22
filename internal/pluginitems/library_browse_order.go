@@ -128,6 +128,13 @@ func libraryBrowseIndex(col string, desc, singleLevel bool) string {
 	return ""
 }
 
+func sqliteLibraryBrowseIndex(col string, singleLevel bool) string {
+	// Scan the leading sort column in either direction. SQLite sorts only
+	// a tie group when the scan reverses the secondary reference order.
+	desc := !singleLevel && (col == "added_at" || col == "released")
+	return libraryBrowseIndex(col, desc, singleLevel)
+}
+
 // preferLibraryOrder scopes PostgreSQL's planner preference to an ordered
 // page statement. LIMIT is small, but on a freshly loaded table PostgreSQL
 // can cost a competing rating index plus a sort below the ordered index.

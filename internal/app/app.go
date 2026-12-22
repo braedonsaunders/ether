@@ -49,6 +49,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/hoststat"
 	"github.com/braedonsaunders/ether/internal/httpclient"
 	"github.com/braedonsaunders/ether/internal/identity"
+	"github.com/braedonsaunders/ether/internal/keep/runner"
 	"github.com/braedonsaunders/ether/internal/lane"
 	"github.com/braedonsaunders/ether/internal/langfeat"
 	"github.com/braedonsaunders/ether/internal/libraries"
@@ -71,6 +72,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/onair"
 	"github.com/braedonsaunders/ether/internal/operatorpolicy"
 	"github.com/braedonsaunders/ether/internal/overlays"
+	"github.com/braedonsaunders/ether/internal/perftrace"
 	"github.com/braedonsaunders/ether/internal/personalize"
 	"github.com/braedonsaunders/ether/internal/playback"
 	"github.com/braedonsaunders/ether/internal/plexguid"
@@ -115,6 +117,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/veladist"
 	"github.com/braedonsaunders/ether/internal/watchlist"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/netip"
 	"os"
@@ -160,21 +163,56 @@ type Options struct {
 	// CatalogNow, when set, is the catalog clock from construction. Tests
 	// pin it so a minute snapshot cannot expire while a background browse runs.
 	CatalogNow func() time.Time
+	// fixtureCluster, when set, replaces the cluster runtime buildCluster
+	// selected before any background work can read it. Tests use it to run
+	// handlers against a controlled membership; production leaves it nil.
+	fixtureCluster func(cluster.Cluster) cluster.Cluster
 	// fixtureNow supplies a shared clock to time-sensitive fixture services.
-	fixtureNow           func() time.Time
+	fixtureNow func() time.Time
+	// fixtureMediUXTransport supplies recorded API and CDN responses to tests.
+	fixtureMediUXTransport http.RoundTripper
+	// fixtureLibraryNow controls the library snapshot clock independently.
+	fixtureLibraryNow    func() time.Time
 	fixturePerfTracePath string
+	// fixtureSweepNotifications tracks the playback-failure bridge's enqueue
+	// completions for the route sweep's post-response trace.
+	fixtureSweepNotifications bool
 	// fixtureEphemeralFrontendPorts binds each dedicated fixture listener to
 	// an OS-assigned loopback port at startup.
 	fixtureEphemeralFrontendPorts bool
+	// moveChunkRows and moveAfterChunk tune an online database move's copy
+	// (store.OnlineMoveOptions); tests use them to stop a move part way.
+	moveChunkRows  int
+	moveAfterChunk func(ctx context.Context, table string, rows int64) error
 	// fixtureDisableAvailability lets catalog-only fixtures ignore provider availability from startup.
 	fixtureDisableAvailability bool
 	// fixtureDisablePluginScheduler keeps plugin scheduling and marketplace refreshes out of response fixtures.
 	fixtureDisablePluginScheduler bool
+	// fixtureBeforeListening runs as the server starts listening, before
+	// anything held for that moment is released (startup guardrail).
+	fixtureBeforeListening func()
 	// fixtureDisablePluginWriteChunkBudget lets catalogue fixture writes use
 	// the test context without the bulk writer's per-transaction timer.
 	fixtureDisablePluginWriteChunkBudget bool
 	// fixtureStartupSubtitleWait overrides the broker's foreground wait in tests.
 	fixtureStartupSubtitleWait time.Duration
+	// fixtureListen, when set, opens the server's internal listeners in
+	// place of net.Listen, so a test can run the whole server on a fake
+	// clock (testing/synctest), where a socket wait would stop time.
+	fixtureListen func(network, address string) (net.Listener, error)
+	// fixtureDial, when set, is how the server reaches its own listeners
+	// (the watchdog's probe) when fixtureListen opened them.
+	fixtureDial func(ctx context.Context, network, address string) (net.Conn, error)
+	// fixtureFakeClock runs Run inside a synctest bubble: it leaves out the
+	// two process-wide shadow loggers (lane and debrid claims), whose
+	// channels exist before any bubble, and the Plex GDM responder, whose
+	// UDP sockets cannot be faked: either would stop the bubble's clock.
+	// None of them touches the database. An unfinished upgrade goes on
+	// without upgradeHeadStart.
+	fixtureFakeClock bool
+	// fixtureListenPacket, when set, opens the shared LAN discovery socket
+	// in place of a UDP socket.
+	fixtureListenPacket func() (net.PacketConn, error)
 	// FlowActions optionally injects a Flows action registry; nil creates an
 	// empty registry ready for dynamic built-in and plugin action registration.
 	FlowActions flows.ActionRegistry
@@ -188,16 +226,30 @@ type Options struct {
 	// segment cache's free-space floor, so tests never depend on the free
 	// space of the machine running them.
 	diskUsage segcache.DiskUsageFunc
+	// liveTVGuide, when set, makes this node read Live TV guide snapshots
+	// from it instead of building them, as a passive cluster node does, so
+	// tests can hold a guide in its warming state.
+	liveTVGuide func(context.Context, string) (livetv.PlacedGuideSnapshot, error)
 	// front is Serve's listener, bound before the database opens; nil
 	// when an App is run on its own (tests), which then binds in Run.
 	front *frontDoor
 	// lock is Serve's hold on the data directory, kept across starts; nil
 	// when an App is run on its own, which then takes it itself.
 	lock *instanceLock
+	// setupCode carries the first-run setup code across the Apps Serve
+	// starts in one process; nil when an App is run on its own.
+	setupCode *setupCodeCarry
 }
+
+// setupCodeCarry keeps one first-run setup code for the whole process. A
+// database switch from the setup wizard replaces the App in place, and a
+// browser admitted by the code must stay admitted, exactly as without the
+// restart: a new code could not be redeemed once Plex is claimed.
+type setupCodeCarry struct{ code *admin.SetupCode }
 
 // App is a running Ether server.
 type App struct {
+	setupHomeMu          sync.Mutex
 	streamScopes         streamScopes // provider scope per open vault stream
 	scopeMu              sync.Mutex   // orders provider scope updates
 	rechecker            *vault.Rechecker
@@ -267,8 +319,10 @@ type App struct {
 	familyClosed       bool
 	personalHomeWrites *store.Outbox[personalHomeKey, personalHomeWrite]
 	personalHomeHashes *lru.Cache[personalHomeKey, personalHomeHash]
-	db                 *sql.DB
-	sqliteMonitor      *store.SQLiteMonitor
+	// homeArtwork holds the titles Home showed (keepArtwork).
+	homeArtwork   homeArtworkTitles
+	db            *sql.DB
+	sqliteMonitor *store.SQLiteMonitor
 	// databaseURL is the cluster database, placed in join tokens
 	// (cluster_settings.go); empty on a standalone server.
 	databaseURL string
@@ -317,6 +371,10 @@ type App struct {
 	metadataSources      *core.MetadataSources
 
 	catalogStatusSnapshot atomic.Pointer[catalog.Stats]
+	// catalogStatusAt is when the snapshot was last sampled (unix nanos);
+	// catalogStatusWanted asks the sampler for a fresh one.
+	catalogStatusAt     atomic.Int64
+	catalogStatusWanted chan struct{}
 	// titleRefresh serves app "Refresh metadata" requests (title_refresh.go).
 	titleRefresh     *titleRefresher
 	titleRefreshOnce sync.Once
@@ -357,6 +415,7 @@ type App struct {
 	// Debrid: torrent releases stream through owner debrid accounts. The
 	// wrappers dispatch on the payload and delegate Usenet to engine and
 	// indexers, so every consumer uses media and sources.
+	keepRunner    runner.Runner
 	debrid        *debrid.Service
 	media         *debrid.Engine  // core.Engine + core.HealthChecker over engine
 	sources       *debrid.Indexer // core.Indexer over indexers
@@ -371,13 +430,16 @@ type App struct {
 	load          *sysload.Sampler // machine load for the Overview
 	playback      *playback.Manager
 	// pinUpkeepWake wakes the preferred pin upkeep schedule.
-	pinUpkeepWake       pinUpkeepWake
-	uploadBudget        *uploadbudget.Manager
-	tracePlayback       bool // ETHER_TRACE_PLAYBACK, set in buildPlayback
-	prefetch            *prefetch.Prefetcher
-	cachefill           *cachefill.Manager
-	plextv              *plextv.Client
-	plexGUID            *plexguid.Service
+	pinUpkeepWake pinUpkeepWake
+	uploadBudget  *uploadbudget.Manager
+	tracePlayback bool // ETHER_TRACE_PLAYBACK, set in buildPlayback
+	prefetch      *prefetch.Prefetcher
+	cachefill     *cachefill.Manager
+	plextv        *plextv.Client
+	plexGUID      *plexguid.Service
+	// artworkIdle reports the shared artwork queues' pending work, for
+	// waitForIdle.
+	artworkIdle         []func() <-chan struct{}
 	plexMeta            *plexmeta.Service
 	plexWatch           *plexwatch.Service
 	plexServers         *plexwatch.Servers
@@ -390,17 +452,22 @@ type App struct {
 	registrar *plextv.Registrar
 	gdm       *remote.GDMResponder
 
-	episodeorder       *episodeorder.Service
-	watchlist          *watchlist.Service
-	ratings            *ratings.Service
-	overlays           *overlays.Service
-	discoveryPersonal  *personalize.Discovery
-	discoveryFeatures  *discovery.Features
-	stats              *stats.Service
-	hostResources      *hoststat.Resources
-	notifications      *notify.Service
-	livetv             *livetv.Service
-	liveTVWorker       atomic.Bool
+	episodeorder      *episodeorder.Service
+	watchlist         *watchlist.Service
+	ratings           *ratings.Service
+	overlays          *overlays.Service
+	discoveryPersonal *personalize.Discovery
+	discoveryFeatures *discovery.Features
+	stats             *stats.Service
+	hostResources     *hoststat.Resources
+	notifications     *notify.Service
+	livetv            *livetv.Service
+	liveTVWorker      atomic.Bool
+	// liveTVStandIn: this full server serves Live TV while the dedicated
+	// node is not a live placement candidate. liveTVLockWait: Live TV is
+	// wanted here but another node still holds the placement lock.
+	liveTVStandIn      atomic.Bool
+	liveTVLockWait     atomic.Bool
 	liveTVActivityAt   atomic.Int64
 	liveTVRequests     atomic.Pointer[lifecycle.Group]
 	liveTVOwnerHandler http.Handler
@@ -427,6 +494,8 @@ type App struct {
 	velaSkinHTTP       *http.Client
 	frontendClients    *frontendClients
 	artwork            *artworkservice.Source
+	mediuxOnce         sync.Once
+	mediuxService      *ownerMediUX
 	downloadRemuxer    core.DownloadRemuxer
 	plexMetaMu         sync.Mutex
 	plexMetaClose      func()
@@ -445,8 +514,9 @@ type App struct {
 	stopPrewarm       context.CancelFunc
 	prewarmDone       chan struct{}
 	// tracker reports this start's progress on the startup status page.
-	tracker  *startup.Tracker
-	shutdown *shutdownProgress
+	tracker   *startup.Tracker
+	shutdown  *shutdownProgress
+	watchStop watchShutdown
 	// restored is the report of a restore applied (or rolled back) at this
 	// start; boundNow is set when this start bound the front door.
 	restored *backup.Report
@@ -456,11 +526,15 @@ type App struct {
 	// readPending reads the restore record (backup.ReadPending when nil).
 	readPending func(dataDir string) (*backup.Pending, error)
 	// integrity is the database's last integrity check (SQLite).
-	integrity         atomic.Pointer[store.Integrity]
-	integrityChecking atomic.Bool
-	listening         listenLatch // opens when the server listens (listening.go)
-	maintenance       maintenanceControl
-	vaultCompact      func(context.Context) error
+	integrity           atomic.Pointer[store.Integrity]
+	integrityChecking   atomic.Bool
+	upgradeSpacePending atomic.Bool
+	// integrityCheckFailed is why the console's last database check could
+	// not run, nil after one that ran.
+	integrityCheckFailed atomic.Pointer[string]
+	listening            listenLatch // opens when the server listens (listening.go)
+	maintenance          maintenanceControl
+	vaultCompact         func(context.Context) error
 
 	// compaction is the owner's "Compact database" action (dbcompact.go).
 	compaction databaseCompaction
@@ -523,9 +597,6 @@ func serverStoreOptions(background bool) store.Options {
 		DeferPlannerStats: true, DeferPostgresIndexes: true,
 		DeferMigrationScan: background, OnlineUpgrade: background,
 	}
-	if background {
-		options.DeferredSQLiteIndex = catalog.ClientSortMigration
-	}
 	return options
 }
 
@@ -537,7 +608,7 @@ func New(ctx context.Context, opts Options) (_ *App, err error) {
 	if opts.Version == "" {
 		opts.Version = updater.Version
 	}
-	a := &App{opts: opts, badReleaseWake: make(chan struct{}, 1), logs: admin.NewLogBuffer(4000), playLogs: stats.NewSessionLogSink()}
+	a := &App{opts: opts, badReleaseWake: make(chan struct{}, 1), catalogStatusWanted: make(chan struct{}, 1), logs: admin.NewLogBuffer(4000), playLogs: stats.NewSessionLogSink()}
 	if opts.front == nil {
 		// Not started through Serve: nothing will announce a listening moment.
 		a.listening.release()
@@ -736,9 +807,7 @@ func New(ctx context.Context, opts Options) (_ *App, err error) {
 					"reason", err)
 				return
 			}
-			a.tracker.Waiting(startup.PhaseWaitingDatabase, attempt, wait, err)
-			a.log.Error("database: PostgreSQL is unreachable; waiting for it before starting",
-				"url", dbCfg.Redacted().URL, "attempt", attempt, "retry", wait, "err", err)
+			a.reportDatabaseOpenRetry(dbCfg, attempt, wait, err)
 		},
 	})
 	dbCancel()
@@ -760,7 +829,7 @@ func New(ctx context.Context, opts Options) (_ *App, err error) {
 		a.log.Info("startup phase", "phase", name, "duration", time.Since(phaseStart))
 		phaseStart = time.Now()
 	}
-	a.closers = append(a.closers, func() { a.db.Close() }, store.TrackBookkeeping(a.db))
+	a.closers = append(a.closers, a.closeDatabase, store.TrackBookkeeping(a.db))
 	if dialect == store.Postgres {
 		if err := a.startDatabaseMonitor(ctx, dbCfg.URL); err != nil {
 			a.Close()
@@ -769,7 +838,9 @@ func New(ctx context.Context, opts Options) (_ *App, err error) {
 	}
 	a.initPersonalHomeWriter()
 	if dialect == store.SQLite {
-		monitor, stop := store.MonitorSQLite(filepath.Join(opts.DataDir, "ether.db"))
+		path := filepath.Join(opts.DataDir, "ether.db")
+		a.prepareUpgradeSpace(ctx, path)
+		monitor, stop := store.MonitorSQLite(path)
 		a.sqliteMonitor = monitor
 		a.closers = append(a.closers, stop)
 	}
@@ -812,11 +883,15 @@ func New(ctx context.Context, opts Options) (_ *App, err error) {
 	librariesOpened := a.startupStep("open library settings")
 	// Libraries (v0.3.8 §1): seed Movies/TV Shows and move the retired
 	// config library names onto libraries 1/2 exactly once.
-	if a.libraries, err = libraries.New(ctx, a.db, libraries.Options{Logger: a.log.With("component", "libraries"), Now: opts.fixtureNow, CompileCataloguePolicy: func(specs []core.LibraryExclusion, fallback string) (*libraryfilter.Filter, error) {
+	libraryNow := opts.fixtureLibraryNow
+	if libraryNow == nil {
+		libraryNow = opts.fixtureNow
+	}
+	if a.libraries, err = libraries.New(ctx, a.db, libraries.Options{Logger: a.log.With("component", "libraries"), Now: libraryNow, CompileCataloguePolicy: func(ctx context.Context, specs []core.LibraryExclusion, fallback string) (*libraryfilter.Filter, error) {
 		if a.catalog == nil {
 			return nil, fmt.Errorf("catalogue unavailable")
 		}
-		return a.catalog.CompileLibraryRules(specs, fallback)
+		return a.catalog.CompileLibraryRules(ctx, specs, fallback)
 	}, CompilePluginPolicy: func(ctx context.Context, id core.LibraryID, specs []core.LibraryExclusion, fallback string) (*libraryfilter.Filter, error) {
 		if a.pluginsRT == nil || a.pluginsRT.pluginitems == nil {
 			return nil, fmt.Errorf("plugin items unavailable")
@@ -1026,7 +1101,7 @@ func (a *App) build(ctx context.Context, cfg config.Config) error {
 	names := []string{"catalogue", "policy", "identity", "session events", "personalization", "sources", "playback", "cluster playback", "prefetch", "integrations"}
 	for phase, build := range []func(context.Context, config.Config) error{
 		a.buildCatalogue, func(context.Context, config.Config) error {
-			a.safety.SetContextCatalogPolicy(a.catalog.VisibleForViewerContext, a.catalog.DiscoveryVisibleForViewerContext)
+			a.safety.SetContextCatalogPolicy(a.catalog.VisibleForViewerContext, a.catalog.DiscoveryVisibleForViewerContext, a.catalog.PrepareVisibilityEvidence)
 			a.safety.SetOwnerTags(a.catalog)
 			return a.rebuildPolicyInputs(ctx)
 		}, a.buildIdentity, a.buildSessionEvents, a.buildPersonalization,
@@ -1132,9 +1207,14 @@ func (a *App) applyConfig(c config.Config) {
 	a.subtitles.UpdateConfig(c.OpenSubtitles)
 	a.subtitles.UpdateSubDL(c.SubDL)
 	a.subtitles.UpdateSubSource(c.SubSource)
+	a.subtitles.UpdateNapisy24(c.Napisy24)
+	a.subtitles.UpdateNapiProjekt(c.NapiProjekt)
 	a.subtitles.UpdateProviders(c.Subtitles.Providers)
 	// Re-publish section titles when Movies / TV Shows library names change.
 	a.publishLibrarySections()
+	if a.availability != nil {
+		a.availability.WakeSeasonRevisits()
+	}
 	a.registrar.Trigger()
 	a.publishDashboard()
 }
@@ -1182,7 +1262,7 @@ func (a *App) Run(ctx context.Context) error {
 		workerDone := make(chan struct{})
 		go func() {
 			defer close(workerDone)
-			a.runBadReleaseCleanups(workerCtx)
+			a.runBadReleaseCleanups(perftrace.WithOrigin(workerCtx, "bad release cleanups"))
 		}()
 		defer func() {
 			a.stopStep("bad release cleanups", startup.StopWork{Kind: "jobs"}, func() {
@@ -1216,6 +1296,7 @@ func (a *App) Run(ctx context.Context) error {
 		}
 		return err
 	}
+	a.debrid.StartDeferredClaimCleanup()
 	stopPlacement := a.startLiveTVPlacement(ctx)
 	defer a.stopStep("live TV placement", startup.StopWork{Kind: "live_tv"}, stopPlacement)
 	a.claimFromEnvironment(ctx)
@@ -1322,30 +1403,38 @@ func (a *App) Run(ctx context.Context) error {
 	front.dbOutage.Store(a.dbOutage)
 	front.open(a.handler, a.consoleHandler)
 	a.markPublicReady()
-	background.start(func() { a.runUpdates(ctx) })
-	background.start(func() { a.runUpgradeWork(ctx) })
-	background.start(func() { a.serveOnlineWork(ctx) })
+	if a.opts.clusterSetup != nil {
+		a.opts.clusterSetup.move.serving(a)
+	}
+	background.run(ctx, "update checks", func(ctx context.Context) { a.runUpdates(ctx) })
+	stopUpgrade := a.startUpgradeWorkers(ctx, &background)
+	defer stopUpgrade()
 	a.catalog.WarmSearch(ctx)
 	defer a.serving.Store(false)
 	uiURL := fmt.Sprintf("http://localhost:%d/ether/", front.activeConsolePort())
 	a.log.Info("Ether listening", "addr", addr.String(), "ui", uiURL,
 		"version", a.opts.Version, "spike", a.spikeLibrary != nil)
-	background.start(func() { lane.Run(ctx, a.log.With("component", "lane")) })
-	background.start(func() { debrid.RunClaimShadow(ctx, a.log.With("component", "debrid")) })
-	background.start(func() { a.warmPlaybackPolicy(ctx) })
-	background.start(func() { a.catalog.RunSortTitleRepair(ctx) })
-	background.start(func() { a.repairSourceAliases(ctx) })
-	background.start(func() { a.cluster.RunAsLeader(ctx, "restoring watch state", a.restoreFreshWatchState) })
-	background.start(func() { a.playback.FinishStartup(ctx) })
-	background.start(func() { a.importLegacyMediaFiles(ctx) })
-	background.start(func() { a.startLocalFiles(ctx) })
+	if !a.opts.fixtureFakeClock {
+		background.run(ctx, "lane", func(ctx context.Context) { lane.Run(ctx, a.log.With("component", "lane")) })
+		background.run(ctx, "debrid claim shadow", func(ctx context.Context) { debrid.RunClaimShadow(ctx, a.log.With("component", "debrid")) })
+	}
+	background.run(ctx, "keep", a.keepRunner.Run)
+	background.run(ctx, "warm playback policy", func(ctx context.Context) { a.warmPlaybackPolicy(ctx) })
+	background.run(ctx, "catalog sort title repair", func(ctx context.Context) { a.catalog.RunSortTitleRepair(ctx) })
+	background.run(ctx, "repair source aliases", func(ctx context.Context) { a.repairSourceAliases(ctx) })
+	background.run(ctx, "restoring watch state", func(ctx context.Context) {
+		a.cluster.RunAsLeader(ctx, "restoring watch state", a.restoreFreshWatchState)
+	})
+	background.run(ctx, "playback finish startup", func(ctx context.Context) { a.playback.FinishStartup(ctx) })
+	background.run(ctx, "import legacy media files", func(ctx context.Context) { a.importLegacyMediaFiles(ctx) })
+	background.run(ctx, "local files", func(ctx context.Context) { a.startLocalFiles(ctx) })
 
-	background.start(func() { a.runNodeControl(ctx) })
-	background.start(func() { a.refreshHomeNetworks(ctx) })
-	background.start(func() { a.ensureVelaInstalled(ctx) })
-	background.start(func() { a.watchConsoleSessions(ctx) })
+	background.run(ctx, "node control", func(ctx context.Context) { a.runNodeControl(ctx) })
+	background.run(ctx, "refresh home networks", func(ctx context.Context) { a.refreshHomeNetworks(ctx) })
+	background.run(ctx, "ensure vela installed", func(ctx context.Context) { a.ensureVelaInstalled(ctx) })
+	background.run(ctx, "watch console sessions", func(ctx context.Context) { a.watchConsoleSessions(ctx) })
 	if a.uploadBudget != nil {
-		background.start(func() { a.uploadBudget.Run(ctx) })
+		background.run(ctx, "upload budget", func(ctx context.Context) { a.uploadBudget.Run(ctx) })
 	}
 
 	// Singleton work runs only on the cluster leader (always, standalone).
@@ -1354,111 +1443,121 @@ func (a *App) Run(ctx context.Context) error {
 	// Tracked like every other background loop, so Run returns (and the
 	// caller closes the database) only after they have stopped.
 	// Every node that serves search keeps its own long-tail index.
-	background.start(func() { a.catalog.RunTail(ctx) })
-	background.start(func() { a.catalog.RunPostgresSearchIndexes(ctx) })
-	background.start(func() { a.runDeferredPostgresIndexes(ctx) })
-	background.start(func() { vault.RunPostgresSearchIndexes(ctx, a.db, a.log) })
+	background.run(ctx, "search tail index", func(ctx context.Context) { a.catalog.RunTail(ctx) })
+	background.run(ctx, "catalog postgres search indexes", func(ctx context.Context) { a.catalog.RunPostgresSearchIndexes(ctx) })
+	background.run(ctx, "deferred postgres indexes", func(ctx context.Context) { a.runDeferredPostgresIndexes(ctx) })
+	background.run(ctx, "vault postgres search indexes", func(ctx context.Context) { vault.RunPostgresSearchIndexes(ctx, a.db, a.log) })
 	if parityRunCatalogueWorkers() {
-		background.start(func() { a.cluster.RunAsLeader(ctx, "catalogue sync", a.catalog.RunFeatureWorkers) })
+		background.run(ctx, "catalogue sync", func(ctx context.Context) { a.cluster.RunAsLeader(ctx, "catalogue sync", a.catalog.RunFeatureWorkers) })
 	}
 	if a.availability != nil {
-		background.start(func() { a.cluster.RunAsLeader(ctx, "release availability", a.availability.Run) })
+		background.run(ctx, "release availability", func(ctx context.Context) { a.cluster.RunAsLeader(ctx, "release availability", a.availability.Run) })
 	}
-	background.start(func() { a.trakt.Start(ctx) })
+	background.run(ctx, "trakt", func(ctx context.Context) { a.trakt.Start(ctx) })
 	if a.plexWatch != nil {
-		background.start(func() { a.plexWatch.Run(ctx) })
-		background.start(func() { a.cluster.RunAsLeader(ctx, "plex watch imports", a.plexWatch.RunImports) })
+		background.run(ctx, "plex watch sessions", func(ctx context.Context) { a.plexWatch.Run(ctx) })
+		background.run(ctx, "plex watch imports", func(ctx context.Context) { a.cluster.RunAsLeader(ctx, "plex watch imports", a.plexWatch.RunImports) })
 	}
 	if a.mediaServers != nil {
 		var refreshPlex func(context.Context)
 		if a.plexServers != nil {
 			refreshPlex = a.plexServers.RefreshHeldReachability
 		}
-		background.start(func() { a.mediaServers.Poll(ctx, refreshPlex) })
-		background.start(func() { a.cluster.RunAsLeader(ctx, "media server sync", a.mediaServers.Run) })
-		background.start(func() {
+		background.run(ctx, "media servers poll", func(ctx context.Context) { a.mediaServers.Poll(ctx, refreshPlex) })
+		background.run(ctx, "media server sync", func(ctx context.Context) { a.cluster.RunAsLeader(ctx, "media server sync", a.mediaServers.Run) })
+		background.run(ctx, "media server index", func(ctx context.Context) {
 			a.cluster.RunAsLeader(ctx, "media server index", func(ctx context.Context) { a.mediaServers.RunIndex(ctx, a.plexStepAsideHeld) })
 		})
 	}
 	if a.plexServers != nil {
-		background.start(func() { a.cluster.RunAsLeader(ctx, "plex media server sync", a.plexServers.Run) })
+		background.run(ctx, "plex media server sync", func(ctx context.Context) { a.cluster.RunAsLeader(ctx, "plex media server sync", a.plexServers.Run) })
 	}
-	background.start(func() {
+	background.run(ctx, "simkl delivery", func(ctx context.Context) {
 		a.cluster.RunAsLeader(ctx, "simkl delivery", func(ctx context.Context) {
 			simkl.RunDelivery(ctx, a.simklService, a.simklEnabled, a.log.With("component", "simkl"))
 		})
 	})
-	background.start(func() {
+	background.run(ctx, "simkl imports", func(ctx context.Context) {
 		a.cluster.RunAsLeader(ctx, "simkl imports", func(ctx context.Context) {
 			simkl.RunImports(ctx, a.simklService, a.simklEnabled, a.log.With("component", "simkl"))
 		})
 	})
-	background.start(func() {
+	background.run(ctx, "mdblist delivery", func(ctx context.Context) {
 		a.cluster.RunAsLeader(ctx, "mdblist delivery", func(ctx context.Context) {
 			mdblist.RunDelivery(ctx, a.mdblistService, func() bool { return a.cfg.Get().MDBList.Enabled }, a.log.With("component", "mdblist"))
 		})
 	})
-	background.start(func() { a.load.Run(ctx) })
-	background.start(func() { a.cache.RunAccounting(ctx) })
+	background.run(ctx, "load sampler", func(ctx context.Context) { a.load.Run(ctx) })
+	background.run(ctx, "cache accounting", func(ctx context.Context) { a.cache.RunAccounting(ctx) })
 	if a.cachefill != nil && a.cfg.OperatorPolicy().Allows(operatorpolicy.PersistentCache) {
-		background.start(func() { a.cachefill.Run(ctx) })
+		background.run(ctx, "cachefill", func(ctx context.Context) { a.cachefill.Run(ctx) })
 	}
 
-	background.start(func() { a.housekeeping(ctx) })
-	background.start(func() { a.checkpointWAL(ctx) })
+	background.run(ctx, "housekeeping", func(ctx context.Context) { a.housekeeping(ctx) })
+	background.run(ctx, "wal checkpoints", func(ctx context.Context) { a.checkpointWAL(ctx) })
 	if a.catalog != nil {
-		background.start(func() { a.catalog.RunPlannerStats(ctx) })
+		background.run(ctx, "catalog planner stats", func(ctx context.Context) { a.catalog.RunPlannerStats(ctx) })
 	}
-	background.start(func() { a.cluster.RunAsLeader(ctx, "scheduled maintenance", a.runMaintenance) })
-	background.start(func() { a.cluster.RunAsLeader(ctx, "poll limiter maintenance", a.maintainPollBuckets) })
-	background.start(func() { a.stats.Run(ctx) })
+	background.run(ctx, "scheduled maintenance", func(ctx context.Context) { a.cluster.RunAsLeader(ctx, "scheduled maintenance", a.runMaintenance) })
+	background.run(ctx, "poll limiter maintenance", func(ctx context.Context) {
+		a.cluster.RunAsLeader(ctx, "poll limiter maintenance", a.maintainPollBuckets)
+	})
+	background.run(ctx, "stats sampler", func(ctx context.Context) { a.stats.Run(ctx) })
 	if a.hostResources != nil {
-		background.start(func() { a.hostResources.Run(ctx) })
+		background.run(ctx, "host resources", func(ctx context.Context) { a.hostResources.Run(ctx) })
 	}
-	background.start(func() { a.cluster.RunAsLeader(ctx, "notification delivery", a.notifications.Run) })
-	background.start(func() { a.cluster.RunAsLeader(ctx, "favorite episode alerts", a.runFavoriteEpisodeAlerts) })
-	background.start(func() { a.cluster.RunAsLeader(ctx, "viewer push delivery", a.runViewerPush) })
-	background.start(func() { a.cluster.RunAsLeader(ctx, "quality profile sync", a.runQualitySync) })
+	background.run(ctx, "notification delivery", func(ctx context.Context) { a.cluster.RunAsLeader(ctx, "notification delivery", a.notifications.Run) })
+	background.run(ctx, "favorite episode alerts", func(ctx context.Context) {
+		a.cluster.RunAsLeader(ctx, "favorite episode alerts", a.runFavoriteEpisodeAlerts)
+	})
+	background.run(ctx, "viewer push delivery", func(ctx context.Context) { a.cluster.RunAsLeader(ctx, "viewer push delivery", a.runViewerPush) })
+	background.run(ctx, "quality profile sync", func(ctx context.Context) { a.cluster.RunAsLeader(ctx, "quality profile sync", a.runQualitySync) })
 	// Any settings change, here or on another node, may switch the preferred
 	// pin upkeep on or end a pass's hold.
 	a.cfg.Subscribe(func(config.Config) { a.pinUpkeepWake.poke() })
-	background.start(func() { a.cluster.RunAsLeader(ctx, "preferred pin upkeep", a.runPinUpkeep) })
+	background.run(ctx, "preferred pin upkeep", func(ctx context.Context) { a.cluster.RunAsLeader(ctx, "preferred pin upkeep", a.runPinUpkeep) })
 	if a.clustered() {
-		background.start(func() { a.sampleHealth(ctx) })
+		background.run(ctx, "sample health", func(ctx context.Context) { a.sampleHealth(ctx) })
 	}
 	if parityRunCatalogueWorkers() {
-		background.start(func() { a.cluster.RunAsLeader(ctx, "watchlist sync", a.watchlist.Run) })
-		background.start(func() { a.watchlist.RunAddedChecks(ctx) })
-		background.start(func() { a.cluster.RunAsLeader(ctx, "release calendar", a.calendar.Run) })
+		if m, ok := a.mediuxArtwork().(*ownerMediUX); ok {
+			background.run(ctx, "MediUX library artwork", func(ctx context.Context) {
+				a.cluster.RunAsLeader(ctx, "MediUX library artwork", m.runMediUXLibraries)
+			})
+		}
+		background.run(ctx, "watchlist sync", func(ctx context.Context) { a.cluster.RunAsLeader(ctx, "watchlist sync", a.watchlist.Run) })
+		background.run(ctx, "watchlist added checks", func(ctx context.Context) { a.watchlist.RunAddedChecks(ctx) })
+		background.run(ctx, "release calendar", func(ctx context.Context) { a.cluster.RunAsLeader(ctx, "release calendar", a.calendar.Run) })
 	}
-	background.start(func() { a.ratings.RunQueue(ctx) })
+	background.run(ctx, "ratings queue", func(ctx context.Context) { a.ratings.RunQueue(ctx) })
 	if a.prerolls != nil {
-		background.start(func() { a.prerolls.Run(ctx) })
+		background.run(ctx, "prerolls", func(ctx context.Context) { a.prerolls.Run(ctx) })
 	}
-	background.start(func() { a.discoveryFeatures.Run(ctx) })
-	background.start(func() { a.runClusterSync(ctx) })
-	background.start(func() { a.runBudgets(ctx) })
+	background.run(ctx, "discovery features", func(ctx context.Context) { a.discoveryFeatures.Run(ctx) })
+	background.run(ctx, "cluster sync", func(ctx context.Context) { a.runClusterSync(ctx) })
+	background.run(ctx, "budget windows", func(ctx context.Context) { a.runBudgets(ctx) })
 	arrRoots := &arrReportedRoots{
 		wake:      make(chan struct{}, 1),
 		requested: make(map[string]bool),
 	}
 	a.arrReportedRoots.Store(arrRoots)
 	a.cfg.Subscribe(func(config.Config) { arrRoots.signal() })
-	background.start(func() { a.runArrReportedRoots(ctx, arrRoots) })
-	background.start(func() { a.cluster.RunAsLeader(ctx, "Library catalogue sync", a.runCatalogueSync) })
-	background.start(func() { a.cluster.RunAsLeader(ctx, "prowlarr indexer sync", a.runProwlarrSync) })
-	background.start(func() { a.runEgress(ctx) })
-	background.start(func() { a.runSystemEvents(ctx) })
-	background.start(func() { a.runFlows(ctx) })
-	background.start(func() { a.runLiveEvents(ctx) })
+	background.run(ctx, "arr reported roots", func(ctx context.Context) { a.runArrReportedRoots(ctx, arrRoots) })
+	background.run(ctx, "library catalogue sync", func(ctx context.Context) { a.cluster.RunAsLeader(ctx, "Library catalogue sync", a.runCatalogueSync) })
+	background.run(ctx, "prowlarr indexer sync", func(ctx context.Context) { a.cluster.RunAsLeader(ctx, "prowlarr indexer sync", a.runProwlarrSync) })
+	background.run(ctx, "egress", func(ctx context.Context) { a.runEgress(ctx) })
+	background.run(ctx, "system events", func(ctx context.Context) { a.runSystemEvents(ctx) })
+	background.run(ctx, "flows", func(ctx context.Context) { a.runFlows(ctx) })
+	background.run(ctx, "live events", func(ctx context.Context) { a.runLiveEvents(ctx) })
 	// Every node enforces viewers' time limits on its own streams.
-	background.start(func() { a.runViewerLimits(ctx) })
+	background.run(ctx, "viewer limits", func(ctx context.Context) { a.runViewerLimits(ctx) })
 
 	if next := startupNextStep(cfg, uiURL); next != "" {
 		a.log.Info(next)
 	}
 	if a.registrar != nil {
 		a.registrar.ListenerReady()
+		background.start(func() { a.refreshPlexOwner(ctx) })
 	}
 	// Start plex.tv publication and connectivity checks only after the
 	// front-end sections are registered and the listener gate is open, so
@@ -1466,10 +1565,10 @@ func (a *App) Run(ctx context.Context) error {
 	// connectivity probe never races a closed listener.
 	if parityRunRegistrar() {
 		if a.clustered() {
-			background.start(func() { a.runRegistrarAsLeader(ctx) })
-			background.start(func() { a.registrar.RunPortMapping(ctx) })
-			background.start(func() { a.registrar.RunCertTrust(ctx) })
-			background.start(func() { a.runNodeReachability(ctx) })
+			background.run(ctx, "plex.tv registrar", func(ctx context.Context) { a.runRegistrarAsLeader(ctx) })
+			background.run(ctx, "registrar port mapping", func(ctx context.Context) { a.registrar.RunPortMapping(ctx) })
+			background.run(ctx, "registrar cert trust", func(ctx context.Context) { a.registrar.RunCertTrust(ctx) })
+			background.run(ctx, "node reachability", func(ctx context.Context) { a.runNodeReachability(ctx) })
 		} else if err := a.registrar.Start(ctx); err != nil {
 			a.log.Warn("plex.tv registrar", "err", err)
 		}
@@ -1478,8 +1577,11 @@ func (a *App) Run(ctx context.Context) error {
 	a.notifyLifecycle("server.started", "Ether is online", cfg.Server.FriendlyName+" is ready for connections.")
 	// Hang watchdog: restart via the supervisor if we stop answering.
 	watchdogErr := make(chan error, 1)
-	background.start(func() {
+	background.run(ctx, "watchdog", func(ctx context.Context) {
 		watchdog := newWatchdog(probeURL(addr), a.log.With("component", "watchdog"))
+		if a.opts.fixtureDial != nil {
+			watchdog.probe = httpProbeDial(probeURL(addr), watchdogProbeTimeout, a.opts.fixtureDial)
+		}
 		probe := watchdog.probe
 		watchdog.probe = func(ctx context.Context) error {
 			if err := probe(ctx); err != nil {
@@ -1513,6 +1615,7 @@ func (a *App) Run(ctx context.Context) error {
 	case runErr = <-a.privateErrors():
 	case runErr = <-a.clusterFatal: // nil channel (never ready) when standalone
 	}
+	a.startWatchShutdown(!errors.Is(runErr, errClusterSetup))
 	a.stopStep("shutdown notifications and companion", startup.StopWork{Kind: "services"}, func() {
 		if runErr == nil {
 			a.problemsService().StopRequested()
@@ -1522,10 +1625,16 @@ func (a *App) Run(ctx context.Context) error {
 	if a.deployment != nil {
 		a.stopStep("private playback and lease drain", startup.StopWork{Kind: "plays"}, a.drainPrivate)
 	}
+	var stopNotice <-chan struct{}
 	a.stopStep("lifecycle events and leadership handoff", startup.StopWork{Kind: "cluster"}, func() {
 		if runErr == nil {
 			a.emitServerStopping("shutdown")
-			a.notifyLifecycle("server.stopping", "Ether is stopping", "The server is shutting down or restarting.")
+			done := make(chan struct{})
+			stopNotice = done
+			go func() {
+				defer close(done)
+				a.notifyLifecycle("server.stopping", "Ether is stopping", "The server is shutting down or restarting.")
+			}()
 		} else if !errors.Is(runErr, errClusterSetup) {
 			a.emitServerCrashed(runErr.Error(), "runtime")
 		}
@@ -1533,6 +1642,9 @@ func (a *App) Run(ctx context.Context) error {
 	})
 	a.drainHTTP(front, 10*time.Second)
 	a.stopStep("Plex registrar", startup.StopWork{Kind: "clients"}, a.registrar.Stop)
+	if stopNotice != nil {
+		a.stopStep("shutdown notification delivery", startup.StopWork{Kind: "services"}, func() { <-stopNotice })
+	}
 
 	if runErr != nil {
 		return runErr
@@ -1590,19 +1702,20 @@ func (a *App) runQualitySync(ctx context.Context) {
 }
 
 func (a *App) housekeeping(ctx context.Context) {
+	// Maintenance writes queue behind requests and online upgrade work.
+	ctx = store.WithBackgroundDB(ctx)
 	pins := time.NewTicker(5 * time.Minute)
 	defer pins.Stop()
 	receiptTimer := time.NewTicker(5 * time.Second)
 	defer receiptTimer.Stop()
 	var receiptSweep headerMaintenance
-	// The PMS release check is cluster-wide: leader only. Pins and
-	// seen-token flushes are this node's own.
+	// The PMS release check is cluster-wide: leader only. Seen-token
+	// flushes are this node's own. Cache pins are the playback manager's:
+	// its pin loop reconciles at start, when sessions end, and when a
+	// periodic pass would change something.
 	lastCompat := time.Now()
 	if a.cluster.IsLeader() {
 		a.refreshCompatibility(ctx)
-	}
-	if a.playback != nil {
-		_ = a.playback.ReconcilePins(ctx)
 	}
 	for {
 		select {
@@ -1650,11 +1763,14 @@ func (a *App) housekeeping(ctx context.Context) {
 				lastCompat = time.Now()
 				a.refreshCompatibility(ctx)
 			}
-			if a.playback != nil {
-				_ = a.playback.ReconcilePins(ctx)
-			}
 			if a.users != nil {
 				_ = a.users.FlushSeen(ctx)
+			}
+			if a.catalog != nil {
+				a.catalog.DropStaleLists()
+			}
+			if a.tmdb != nil {
+				a.tmdb.DropStale()
 			}
 		}
 	}
@@ -1663,6 +1779,8 @@ func (a *App) housekeeping(ctx context.Context) {
 // Close releases every component in reverse order of construction.
 func (a *App) Close() {
 	a.closeOnce.Do(func() {
+		a.startWatchShutdown(a.front.Load() != nil)
+		a.backups.BeginShutdown()
 		a.stopStep("app background and request workers", startup.StopWork{Kind: "jobs"}, func() {
 			backgroundIdle := a.background.Stop()
 			workersIdle := a.workers.Stop()

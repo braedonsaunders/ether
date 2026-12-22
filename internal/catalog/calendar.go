@@ -180,39 +180,12 @@ func (c *Catalog) PopularScheduledMovies(ctx context.Context, from, until time.T
 	if until.Unix() <= from.Unix() || limit <= 0 {
 		return nil, nil
 	}
-	// Seek the top movies from each UTC bucket in the requested window. A
-	// movie below the limit in its own bucket cannot enter the overall top.
-	const secondsPerDay = 86400
-	first, last := from.Unix()/secondsPerDay, (until.Unix()-1)/secondsPerDay
-	buckets := make([]int64, 0, last-first+1)
-	for day := first; day <= last; day++ {
-		buckets = append(buckets, day)
-	}
-	encoded, err := json.Marshal(buckets)
-	if err != nil {
-		return nil, err
-	}
-	window := func(bucket string) string {
-		return ` WHERE type='movie' AND adult=0 AND release_known=1 AND popularity>0
-			AND released_ts/86400=` + bucket + ` AND released_ts>=? AND released_ts<?
-			ORDER BY popularity DESC,key LIMIT ?`
-	}
-	var candidates string
-	if store.DialectOf(c.db) == store.Postgres {
-		candidates = `SELECT p.key,p.popularity FROM json_array_elements_text(CAST(? AS JSON)) d
-			CROSS JOIN LATERAL (SELECT key,popularity FROM catalog_titles` +
-			window("CAST(d.value AS BIGINT)") + `) p`
-	} else {
-		candidates = `SELECT json_extract(p.value,'$[0]'),json_extract(p.value,'$[1]')
-			FROM json_each(?) d CROSS JOIN json_each((
-				SELECT json_group_array(json_array(key,popularity)) FROM (
-					SELECT key,popularity FROM catalog_titles` + c.indexedBy("catalog_calendar_movie_popularity") +
-			window("d.value") + `))) p`
-	}
-	items, err := c.scheduleRows(ctx, `WITH candidates(key,popularity) AS (`+candidates+`),
-		page AS MATERIALIZED (SELECT key FROM candidates ORDER BY popularity DESC,key LIMIT ?)
+	// The dates bound the seek. popularity is not one for the planner.
+	items, err := c.scheduleRows(ctx, `WITH page AS MATERIALIZED (SELECT key FROM catalog_titles`+c.indexedBy(titleReleasedIndex)+`
+			WHERE type='movie' AND adult=0 AND release_known=1 AND released_ts>=? AND released_ts<? AND +popularity>0
+			ORDER BY popularity DESC,key LIMIT ?)
 		SELECT `+prefixedCols("t")+` FROM page`+c.calendarTitleJoin("page.key"),
-		string(encoded), from.Unix(), until.Unix(), limit, limit)
+		from.Unix(), until.Unix(), limit)
 	if err != nil {
 		return nil, err
 	}
@@ -391,39 +364,49 @@ func scheduleRefresh(ctx context.Context) bool {
 // request path. Fresh shows and seasons cost no request (Get's TTLs apply:
 // an hour for a returning series' newest season); a settled show is left
 // alone.
-func (c *Catalog) RefreshSchedule(ctx context.Context, show core.RatingKey) error {
+//
+// next is when the mirror it keeps goes stale, so a caller can come back
+// then and not before. A zero next means no clock makes it due: a
+// metadata-source change (see TMDBConfigured) or a new follow is what can.
+func (c *Catalog) RefreshSchedule(ctx context.Context, show core.RatingKey) (next time.Time, err error) {
 	if show.Kind() != core.KindShow {
-		return nil
+		return time.Time{}, nil
 	}
 	ctx = context.WithValue(ctx, scheduleRefreshKey{}, true)
-	parent, err := c.storedTitle(ctx, show)
+	// The episode order needs only the show's own row.
+	parent, err := c.bareStoredTitle(ctx, show)
 	if err == nil {
 		effective, err := c.effectiveEpisodeOrder(ctx, parent)
 		if err != nil {
-			return err
+			return time.Time{}, err
 		}
 		if !parent.Adult && providerLayout(parent, effective.Order) {
-			return c.refreshProviderSchedule(ctx, parent, effective.Order)
+			if err := c.refreshProviderSchedule(ctx, parent, effective.Order); err != nil {
+				return time.Time{}, err
+			}
+			return c.providerScheduleNext(ctx, parent, effective.Order), nil
 		}
 	}
 	if !c.MetadataSources().Get(core.MetadataTMDB).Configured() {
-		return nil
+		return time.Time{}, nil
 	}
 
 	t, err := c.getShow(ctx, show.TMDB())
 	if err != nil {
-		return err
+		return time.Time{}, err
 	}
 	if t.Adult {
-		return nil
+		return time.Time{}, nil
 	}
 	ended := strings.EqualFold(t.Status, "Ended") || strings.EqualFold(t.Status, "Canceled")
 	if ended && !t.LastAirDate.IsZero() && c.now().Sub(t.LastAirDate) > scheduleQuietAfter {
-		return nil
+		// Settled: only a change to the show's own details (a revival)
+		// can make it due again.
+		return c.scheduleNext(ctx, show, nil), nil
 	}
 	rows, err := c.db.QueryContext(ctx, `SELECT season, released_ts FROM catalog_titles WHERE type='season' AND show_key=? AND season>0 ORDER BY season DESC LIMIT 2`, int64(show))
 	if err != nil {
-		return err
+		return time.Time{}, err
 	}
 	type season struct {
 		n        int
@@ -434,16 +417,16 @@ func (c *Catalog) RefreshSchedule(ctx context.Context, show core.RatingKey) erro
 		var s season
 		if err := rows.Scan(&s.n, &s.released); err != nil {
 			rows.Close()
-			return err
+			return time.Time{}, err
 		}
 		seasons = append(seasons, s)
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
-		return err
+		return time.Time{}, err
 	}
 	if len(seasons) == 0 {
-		return nil
+		return c.scheduleNext(ctx, show, nil), nil
 	}
 	// The newest season always; the one before it too while the newest has
 	// not premiered, because that is the season still airing.
@@ -452,16 +435,70 @@ func (c *Catalog) RefreshSchedule(ctx context.Context, show core.RatingKey) erro
 		want = append(want, seasons[1].n)
 	}
 	var refreshErr error
+	var mirrored []int
 	for _, n := range want {
 		if !episodeKeyFits(n, 0) {
 			continue
 		}
 		if _, err := c.fetchSeason(ctx, show.TMDB(), n); err != nil {
 			if ctx.Err() != nil {
-				return ctx.Err()
+				return time.Time{}, ctx.Err()
 			}
 			refreshErr = errors.Join(refreshErr, err)
+			continue
 		}
+		mirrored = append(mirrored, n)
 	}
-	return refreshErr
+	if refreshErr != nil {
+		return time.Time{}, refreshErr
+	}
+	return c.scheduleNext(ctx, show, mirrored), nil
+}
+
+// scheduleMinimum is the soonest RefreshSchedule asks to be called again,
+// so a title whose freshness cannot be read is not checked in a loop.
+const scheduleMinimum = caughtUpRefreshTTL
+
+// scheduleNext is when the show's details or one of the given seasons goes
+// stale for RefreshSchedule.
+func (c *Catalog) scheduleNext(ctx context.Context, show core.RatingKey, seasons []int) time.Time {
+	now := c.now()
+	floor := now.Add(scheduleMinimum)
+	st, err := c.loadStoredTitle(ctx, show, true)
+	if err != nil {
+		return floor
+	}
+	next := c.showFreshUntil(st)
+	for _, n := range seasons {
+		sst, err := c.loadStoredTitle(ctx, core.SeasonKey(show.TMDB(), n), true)
+		if err != nil {
+			return floor
+		}
+		next = minTime(next, c.seasonFreshUntil(sst, &st.t))
+	}
+	if next.Before(floor) {
+		return floor
+	}
+	return next
+}
+
+// providerScheduleNext is when a provider-ordered show's season manifest
+// goes stale; a returning series is checked hourly, as its TMDB seasons are.
+func (c *Catalog) providerScheduleNext(ctx context.Context, show *core.Title, order core.EpisodeOrder) time.Time {
+	now := c.now()
+	next := now.Add(c.staleAfter)
+	if _, stamp, err := c.orderManifest(ctx, show.Key, order); err == nil && stamp > 0 {
+		next = time.Unix(stamp, 0).Add(c.staleAfter)
+	}
+	if strings.EqualFold(show.Status, "Returning Series") {
+		next = minTime(next, now.Add(min(c.staleAfter, activeSeasonTTL)))
+	}
+	return maxTime(next, now.Add(scheduleMinimum))
+}
+
+func maxTime(a, b time.Time) time.Time {
+	if b.After(a) {
+		return b
+	}
+	return a
 }

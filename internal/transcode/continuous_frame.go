@@ -29,6 +29,35 @@ const rawLookaheadFloor = 384 << 20
 
 var rawLimitLogged atomic.Int64
 
+// LargePicture reports a picture over 1080p. One at 4K is 12.4 MB, so queues that
+// hold seconds of smaller pictures hold far fewer of these.
+func (f RawFormat) LargePicture() bool {
+	return int64(f.Width)*int64(f.Height) > 1920*1088
+}
+
+// decoderLookahead is how many pictures wait before and after their sound joins
+// them. A live source passes each one on at once. For large pictures the
+// programme's own lookahead holds the rest.
+func decoderLookahead(f RawFormat, live bool) (reading, assembled int) {
+	reading, assembled = 8, 8
+	if f.LargePicture() {
+		reading, assembled = 4, 2
+	}
+	if live {
+		assembled = 0
+	}
+	return reading, assembled
+}
+
+// encoderLookahead is how many pictures wait in each step of an encoder. They only
+// even out scheduling, so a few are enough for large ones.
+func encoderLookahead(f RawFormat) int {
+	if f.LargePicture() {
+		return 3
+	}
+	return 8
+}
+
 // ReserveRawLookahead returns a channel depth and a release function. Callers
 // release the reservation only after producers stop and the channel is drained.
 func ReserveRawLookahead(format RawFormat, minimum, preferred int) (int, func()) {

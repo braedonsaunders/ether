@@ -5,7 +5,8 @@ import { useId, useState, type FormEvent } from "react";
 import { ConsoleAvatar } from "../../components/ConsoleImage";
 import { Drawer } from "../../components/Drawer";
 import { ErrorPanel } from "../../components/feedback";
-import { DomainPage, type PageTab } from "../../components/layout";
+import { DomainPage } from "../../components/layout";
+import type { PageTab } from "../../components/PageHeader";
 import { PagedTable } from "../../components/PagedTable";
 import { loadViewers, viewerName } from "../../components/pickers";
 import { t } from "../../i18n";
@@ -70,7 +71,7 @@ export function ViewerGroups({
       tabs={tabs}
       tabHref={tabHref}
       active="groups"
-      tabActions={
+      actions={
         <Button size="sm" disabled={!data || !!state.error} onClick={() => setEditing(newGroup)}>
           <Plus size={14} /> {t("New group")}
         </Button>

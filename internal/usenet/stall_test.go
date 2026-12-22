@@ -139,13 +139,13 @@ func TestHungBodyStatusTripsBreakerAtDefaultTimeout(t *testing.T) {
 		opts.withDefaults()
 		p := newPool("test", stallTestProvider("test", false), &opts, opts.Logger, -1, nil)
 		defer p.close()
-		for i := 1; i <= readTimeoutTripCount; i++ {
+		for i := 1; i <= minCommandSocketFailures; i++ {
 			_, _, err := p.body(t.Context(), "slow@test", nil, core.PriorityLive, nil)
 			if !errors.Is(err, errBodyResponseTimeout) || !isTimeoutError(err) {
 				t.Fatalf("BODY error = %v", err)
 			}
 			want := StateOK
-			if i == readTimeoutTripCount {
+			if i == minCommandSocketFailures {
 				want = StateBackoff
 			}
 			if state := stateOf(p); state != want {

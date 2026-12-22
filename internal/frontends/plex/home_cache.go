@@ -7,8 +7,10 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/url"
+	"runtime"
 	"slices"
 	"sort"
 	"strconv"
@@ -22,6 +24,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend/kit/reqmemo"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/responseexpiry"
 	"github.com/braedonsaunders/ether/internal/frontends/plex/model"
+	"github.com/braedonsaunders/ether/internal/perftrace"
 )
 
 // Plex Home (/hubs, /hubs/promoted, /hubs/sections/{id}) is served from
@@ -69,6 +72,12 @@ type homeBuild struct {
 	outcome     homeOutcome
 	pluginItems bool
 	skipCache   bool
+	// partial is set when an input was still pending (frontend.ReportHomeWorkPending).
+	// The screen is stored and served until that work finishes.
+	partial       bool
+	deferredShelf bool
+
+	posterRatings *posterRatingPage
 }
 
 type homeBuildFunc func(ctx context.Context, r *http.Request) homeBuild
@@ -87,6 +96,7 @@ type homeEntry struct {
 	checks      responseexpiry.Checks
 	usedAt      time.Time
 	outcome     homeOutcome
+	partial     bool
 	generation  uint64
 	pluginItems bool
 	impressions []homeImpression
@@ -134,6 +144,7 @@ func (s *Server) serveHome(w http.ResponseWriter, r *http.Request, route string,
 	if !reqmemo.Active(ctx) {
 		ctx = reqmemo.With(ctx)
 	}
+	ctx = context.WithValue(ctx, pluginHomeDeadlineKey{}, time.Now().Add(pluginShelfHomeWait))
 	r = r.WithContext(ctx)
 	pr := FromContext(ctx)
 	w.Header().Add("Vary", "X-Plex-Language, X-Plex-Accept-Language, Accept-Language")
@@ -150,14 +161,24 @@ func (s *Server) serveHome(w http.ResponseWriter, r *http.Request, route string,
 		uncached()
 		return
 	}
+	section := isSectionHome(route)
+	if section {
+		traceSectionHubPhase(ctx, "section_hubs_revision")
+	}
 	rev, ok, err := s.homeRevision(ctx, pr.User)
 	if err != nil {
+		if section {
+			perftrace.CataloguePhase(ctx, "section_hubs_revision_failed")
+		}
 		s.writeErr(w, r, err)
 		return
 	}
 	if !ok {
 		uncached()
 		return
+	}
+	if section {
+		traceSectionHubPhase(ctx, "section_hubs_cache_validation")
 	}
 	key := s.homeKey(route, r, pr)
 	hard, soft := s.homeResponseStamps(ctx, pr, rev, route)
@@ -175,7 +196,7 @@ func (s *Server) serveHome(w http.ResponseWriter, r *http.Request, route string,
 	if valid {
 		age := now.Sub(e.builtAt)
 		refreshing := e.flight != nil && e.flight.hard == hard
-		sectionChanged := isSectionHome(route) && rev.ScopedSectionHubs && e.soft != soft
+		sectionChanged := section && rev.ScopedSectionHubs && e.soft != soft
 		if smallHost || age < homeMaxStale || refreshing || sectionChanged {
 			e.usedAt = now
 			if !head {
@@ -183,9 +204,13 @@ func (s *Server) serveHome(w http.ResponseWriter, r *http.Request, route string,
 				e.smallHost = smallHost
 			}
 			stale := e.soft != soft || age >= homeRefreshAfter
-			body, gz, offset, total := e.body, e.gz, e.offset, e.total
+			body, gz, offset, total, partial := e.body, e.gz, e.offset, e.total, e.partial
 			impressions, warm, section := e.impressions, e.warm, e.section
 			c.mu.Unlock()
+			perftrace.CacheHit(ctx)
+			if partial {
+				writeHomePartialHeaders(w)
+			}
 			if head {
 				s.writeBody(w, r, http.StatusOK, body, gz, offset, total)
 				return
@@ -225,19 +250,31 @@ func (s *Server) serveHome(w http.ResponseWriter, r *http.Request, route string,
 		return
 	}
 	publishHomePartial(r, e.body)
-	if b.skipCache || b.outcome == homeFailed {
-		w.Header().Set("X-Ether-Home-Partial", "1")
-		w.Header().Set("Cache-Control", "no-store")
+	if b.skipCache || b.partial || b.outcome == homeFailed {
+		writeHomePartialHeaders(w)
 	}
 	s.collectHomeEntryFacts(r, b, e)
 	// Publish before the response can reach another device and before browse
 	// prewarming or impression recording schedules follow-up work.
-	if !b.skipCache && cacheable && pr.versionErr == nil {
-		s.storeHome(buildCtx, e)
+	submitRatings := pr.versionErr == nil
+	if !b.skipCache && cacheable && submitRatings {
+		submitRatings = s.storeHome(buildCtx, e)
+		if submitRatings && b.deferredShelf {
+			s.queueHomeRefresh(key, e)
+		}
 	}
-	s.writeBody(w, r, http.StatusOK, e.body, e.gz, e.offset, e.total)
+	if s.writeBody(w, r, http.StatusOK, e.body, e.gz, e.offset, e.total) && submitRatings {
+		b.submitPosterRatings()
+	}
 	s.recordCompactImpressions(pr, s.hubContext(pr, e.section), e.impressions)
 	s.warmKey(ctx, pr, e.warm)
+}
+
+// writeHomePartialHeaders tells the client not to keep a screen that lacks
+// rows still being prepared.
+func writeHomePartialHeaders(w http.ResponseWriter) {
+	w.Header().Set("X-Ether-Home-Partial", "1")
+	w.Header().Set("Cache-Control", "no-store")
 }
 
 // prepareHomeEntry encodes and stamps a screen for either publication path.
@@ -250,7 +287,7 @@ func (s *Server) prepareHomeEntry(r *http.Request, b homeBuild, e homeEntry) (*h
 	e.offset, e.total = b.mc.Offset, b.mc.TotalSize
 	e.builtAt = time.Now()
 	e.usedAt = e.builtAt
-	e.outcome, e.pluginItems, e.section = b.outcome, b.pluginItems, b.section
+	e.outcome, e.pluginItems, e.section, e.partial = b.outcome, b.pluginItems, b.section, b.partial
 	if e.outcome == homeComplete && len(b.mc.Hub) == 0 {
 		e.outcome = homeEmpty
 	}
@@ -297,10 +334,20 @@ func (s *Server) homeRevision(ctx context.Context, viewer *frontend.User) (front
 }
 
 type homePluginReadKey struct{}
+type homeShelfDeferredKey struct{}
 
 func buildingHomeScreen(ctx context.Context) bool {
 	_, ok := ctx.Value(homePluginReadKey{}).(*atomic.Bool)
 	return ok
+}
+
+type homeRefreshKey struct{}
+
+// clientHomeBuild reports a Home screen built while a client waits. A
+// background refresh keeps serving the stored screen, so it can wait for
+// slow inputs instead of storing a partial one over it.
+func clientHomeBuild(ctx context.Context) bool {
+	return buildingHomeScreen(ctx) && ctx.Value(homeRefreshKey{}) == nil
 }
 
 // A plugin sync invalidates screens whose contents came from plugin items.
@@ -310,18 +357,57 @@ func markHomePluginRead(ctx context.Context) {
 	}
 }
 
+func (s *Server) logHomePending(ctx context.Context, section int) {
+	if !s.log.Enabled(ctx, slog.LevelDebug) {
+		return
+	}
+	var trace [8]uintptr
+	n := runtime.Callers(3, trace[:])
+	if n == 0 {
+		return
+	}
+	frames := runtime.CallersFrames(trace[:n])
+	for {
+		frame, more := frames.Next()
+		if !strings.HasSuffix(frame.Function, ".ReportHomeWorkPending") {
+			s.log.DebugContext(ctx, "Plex Home row is pending", "section", section, "source", frame.Function, "line", frame.Line)
+			return
+		}
+		if !more {
+			return
+		}
+	}
+}
+
 func (s *Server) buildHomeScreen(r *http.Request, build homeBuildFunc) homeBuild {
-	var read, pending atomic.Bool
+	var read, deferred, pending atomic.Bool
 	ctx := frontend.WithPublishedCollectionReads(frontend.WithPublishedAvailability(s.exp().NoProviderWait(r.Context())))
 	ctx = frontend.WithHomeSourceReporter(ctx, s.getHost().ReportHomeSourceFailure)
 	ctx = context.WithValue(ctx, homePluginReadKey{}, &read)
-	ctx = frontend.WithFullHomeWorkPending(reqmemo.WithPageSnapshot(ctx), func() { pending.Store(true) })
+	ctx = context.WithValue(ctx, homeShelfDeferredKey{}, &deferred)
+	ctx = frontend.WithFullHomeWorkPending(reqmemo.WithPageSnapshot(ctx), func() {
+		pending.Store(true)
+		s.logHomePending(r.Context(), 0)
+	})
+	ctx, posterRatings := s.withPosterRatingPage(ctx)
 	b := build(ctx, r.WithContext(ctx))
-	b.skipCache = b.skipCache || pending.Load()
+	if pending.Load() {
+		// Stored like any screen, under a check that holds until pending
+		// work finishes (responseexpiry, core.HomeWorkSettled). Rebuilding
+		// before then would read the same unfinished inputs again.
+		b.partial = true
+		responseexpiry.From(ctx).MarkPartial()
+	}
+	b.deferredShelf = deferred.Load()
+	if b.deferredShelf {
+		b.partial = true
+		responseexpiry.Note(ctx, s.now().Add(pluginShelfLandingTTL))
+	}
 	b.pluginItems = read.Load()
 	if b.err != nil {
 		return b
 	}
+	b.posterRatings = posterRatings
 	for _, h := range b.mc.Hub {
 		for _, item := range h.Metadata {
 			if key, err := frontend.ParseRatingKey(item.RatingKey); err == nil && key.IsPluginKey() {
@@ -332,18 +418,28 @@ func (s *Server) buildHomeScreen(r *http.Request, build homeBuildFunc) homeBuild
 	return b
 }
 
+func (b homeBuild) submitPosterRatings() {
+	if b.posterRatings == nil || len(b.posterRatings.candidates) == 0 {
+		return
+	}
+	for _, h := range b.mc.Hub {
+		b.posterRatings.submit(h.Metadata)
+	}
+}
+
 // writeHomeBuild writes an uncached build exactly as the handler always did.
 func (s *Server) writeHomeBuild(w http.ResponseWriter, r *http.Request, b homeBuild) {
 	if b.err != nil {
 		writePluginShelfError(w, b.err)
 		return
 	}
-	if b.skipCache || b.outcome == homeFailed {
-		w.Header().Set("X-Ether-Home-Partial", "1")
-		w.Header().Set("Cache-Control", "no-store")
+	if b.skipCache || b.partial || b.outcome == homeFailed {
+		writeHomePartialHeaders(w)
 	}
 	pr := FromContext(r.Context())
-	s.write(w, r, b.mc)
+	if s.writeStatus(w, r, http.StatusOK, b.mc) {
+		b.submitPosterRatings()
+	}
 	if pr.versionErr == nil {
 		s.recordCompactImpressions(pr, s.hubContext(pr, b.section), s.impressionHubs(pr, b.mc.Hub, b.served))
 	}
@@ -538,9 +634,10 @@ func detachedTemplate(r *http.Request, pr *Request) (*http.Request, Request) {
 	return t, *pr
 }
 
-func (s *Server) storeHome(ctx context.Context, e *homeEntry) {
-	if e.outcome == homeFailed || !responseexpiry.Valid(e.until, s.now()) || !e.checks.Valid(ctx) {
-		return
+func (s *Server) storeHome(ctx context.Context, e *homeEntry) bool {
+	if e.outcome == homeFailed || e.partial && e.outcome == homeEmpty ||
+		!responseexpiry.Valid(e.until, s.now()) || !e.checks.Valid(ctx) {
+		return false
 	}
 	e.size = int64(len(e.body)+len(e.gz)) + 2048
 	for _, r := range e.impressions {
@@ -550,20 +647,20 @@ func (s *Server) storeHome(ctx context.Context, e *homeEntry) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if ctx.Err() != nil || e.size > homeCacheMaxBytes/8 {
-		return
+		return false
 	}
 	old := c.entries[e.key]
 	if e.flight != nil {
 		// A refresh may only publish while its entry still owns the flight.
 		if old == nil || old.flight != e.flight {
-			return
+			return false
 		}
 		e.usedAt, e.tmpl, e.pr, e.smallHost = old.usedAt, old.tmpl, old.pr, old.smallHost
 	}
 	if old != nil {
 		// Compare build starts so a slow build cannot undo a newer publication.
 		if old.generation > e.generation || old.hard.recommendations > e.hard.recommendations {
-			return
+			return false
 		}
 		c.bytes -= old.size
 		if e.flight != nil || old.hard.matches(e.hard, old.pluginItems) {
@@ -587,6 +684,7 @@ func (s *Server) storeHome(ctx context.Context, e *homeEntry) {
 	}
 	c.entries[e.key] = e
 	c.bytes += e.size
+	return true
 }
 
 func (s *Server) queueHomeRefresh(key string, expected *homeEntry) {
@@ -651,7 +749,7 @@ func (s *Server) refreshHome(key string) {
 		}
 		c.mu.Unlock()
 	}()
-	ctx, cancel := context.WithCancel(s.ctx)
+	ctx, cancel := context.WithCancel(context.WithValue(s.ctx, homeRefreshKey{}, true))
 	defer cancel()
 	prc.wideCardOverlays = s.wideCardOverlaysAvailable()
 	ctx = frontend.WithSectionHubScope(withRequest(ctx, &prc), e.scope)
@@ -672,7 +770,7 @@ func (s *Server) refreshHome(key string) {
 		// This entry cannot be served under the new visibility rules.
 		return
 	}
-	if isSectionHome(route) && recordedSoft == soft && time.Since(e.builtAt) < homeRefreshAfter {
+	if isSectionHome(route) && !e.partial && recordedSoft == soft && time.Since(e.builtAt) < homeRefreshAfter {
 		return
 	}
 	buildCtx, expiry, cacheable := s.getHost().TrackBrowseExpiry(withSectionHubGateRevision(ctx, rev))
@@ -688,7 +786,9 @@ func (s *Server) refreshHome(key string) {
 		generation: generation, scope: e.scope, build: build, flight: flight, until: expiry.Until(), checks: expiry.Checks()})
 	if err == nil {
 		s.collectHomeEntryFacts(r, b, entry)
-		s.storeHome(ctx, entry)
+		if s.storeHome(ctx, entry) {
+			b.submitPosterRatings()
+		}
 	}
 }
 
@@ -792,8 +892,10 @@ func (s *Server) backgroundSignals() []<-chan struct{} {
 		guide = s.liveGuideDay.ready
 	}
 	s.liveGuideDay.mu.Unlock()
+	// A detached shelf may publish rows and queue another Home build.
+	shelf := s.pluginShelfWork.Idle()
 	if c := s.homeCache(); c != nil {
-		return []<-chan struct{}{guide, c.activity.Idle()}
+		return []<-chan struct{}{guide, shelf, c.activity.Idle()}
 	}
-	return []<-chan struct{}{guide}
+	return []<-chan struct{}{guide, shelf}
 }

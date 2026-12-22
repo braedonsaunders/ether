@@ -71,10 +71,18 @@ type LiveProgramme struct {
 
 const (
 	MaxLiveGuideExportChannels = 32
+	MaxLiveGuideBatchChannels  = 128
 	MaxLiveGuideSpan           = 7 * 24 * time.Hour
 )
 
 var ErrLiveGuideQuery = errors.New("invalid live guide query")
+
+// LiveTVGuideBatchReader combines reads for several channel batches, returning
+// one ordered programme slice per input batch. Channel IDs are distinct across
+// the batches, up to MaxLiveGuideBatchChannels IDs in total.
+type LiveTVGuideBatchReader interface {
+	GuideForChannelBatches(ctx context.Context, u *User, from, until time.Time, batches [][]string) ([][]LiveTVProgramme, error)
+}
 
 type LiveGuideQuery struct {
 	// PerChannelLimit applies Limit separately to each of at most
@@ -300,7 +308,10 @@ type LiveTVSessionInfo struct {
 
 // LiveTVTuneDiagnosis is a structured classification of a Live TV tune or playback error.
 type LiveTVTuneDiagnosis struct {
-	BlockedHost    string
+	BlockedHost string
+	// PlaybackCDN marks a block the owner fixes in the source's Playback
+	// CDN domains. Only owner-facing text uses it.
+	PlaybackCDN    bool
 	Code           string
 	Stage          string
 	UpstreamStatus int
@@ -348,6 +359,17 @@ type LiveTV interface {
 	NoteClientActivity()
 	AuthenticateMediaGrant(r *http.Request, active func(context.Context, int64) *User) (*User, bool)
 	LogoKey() []byte
+}
+
+// LiveTVActivity is the owner's view of every Live TV viewer. Viewers come
+// from the shared cluster session list, so a stream on another node, a placed
+// Live TV node included, is listed once. A host without it lists this node's
+// viewers through ViewingSessions.
+type LiveTVActivity interface {
+	LiveViewers(ctx context.Context) []*PlaySession
+	// EndLiveViewer ends a viewer through the owner's stop path, wherever
+	// it plays, with reason shown on the client.
+	EndLiveViewer(ctx context.Context, id, reason string) error
 }
 
 // LiveTVLogoContext optionally binds a channel or guide logo fetch to the

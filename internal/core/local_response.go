@@ -7,6 +7,9 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/frontend/kit/homeepoch"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/reqmemo"
 )
 
 // ErrDetailPending means a cold catalogue page has no usable snapshot yet.
@@ -45,16 +48,14 @@ func LocalResponse(ctx context.Context) bool {
 	return v
 }
 
-// WithDetailEnrichment limits optional shelves and clips to a short local read.
+// WithDetailEnrichment marks a read of optional detail blocks (shelves,
+// clips, reasons). It reads published local state only: provider work is
+// started behind the response (LocalResponse), and no block is cold. It
+// carries no deadline: a local read that is slow is made cheap, not cut.
 // A detail's cold provider allowance belongs to the title itself.
 func WithDetailEnrichment(ctx context.Context) (context.Context, context.CancelFunc) {
-	return WithDetailEnrichmentBudget(ctx, 40*time.Millisecond)
-}
-
-// WithDetailEnrichmentBudget allows a bounded local render after lookup.
-func WithDetailEnrichmentBudget(ctx context.Context, budget time.Duration) (context.Context, context.CancelFunc) {
 	ctx = context.WithValue(WithColdDetail(WithLocalResponse(ctx), 0), detailEnrichmentKey{}, true)
-	return context.WithTimeout(ctx, budget)
+	return context.WithCancel(ctx)
 }
 
 // DetailEnrichment reports a best-effort read of optional detail blocks.
@@ -83,7 +84,7 @@ func ReportIncompleteDetailRows(ctx context.Context) {
 	}
 }
 
-// WithDetailRowRead keeps the caller’s snapshot or enrichment deadline.
+// WithDetailRowRead keeps the caller’s snapshot or enrichment context.
 func WithDetailRowRead(ctx context.Context) (context.Context, context.CancelFunc) {
 	if DetailRowSnapshot(ctx) || DetailEnrichment(ctx) {
 		return context.WithCancel(ctx)
@@ -269,10 +270,29 @@ func ReportPendingEpisodeList(ctx context.Context, show RatingKey) bool {
 }
 
 type homeWorkPendingKey struct{}
+type homePageWorkPendingKey struct{}
 
 // WithHomeWorkPending observes deferred work that can change a home page.
 func WithHomeWorkPending(ctx context.Context, pending func()) context.Context {
 	return context.WithValue(ctx, homeWorkPendingKey{}, pending)
+}
+
+// WithHomePageWorkPending allows a Home build to defer an unfinished input.
+// An ordinary browse may also observe work without permitting that omission.
+func WithHomePageWorkPending(ctx context.Context, pending func()) context.Context {
+	return context.WithValue(WithHomeWorkPending(ctx, pending), homePageWorkPendingKey{}, true)
+}
+
+func HomePageWorkObserved(ctx context.Context) bool {
+	return ctx.Value(homePageWorkPendingKey{}) == true
+}
+
+// HomeWorkObserved reports whether ctx builds a home page that may leave out
+// an input still being prepared, report it pending, and be rebuilt when it
+// is ready.
+func HomeWorkObserved(ctx context.Context) bool {
+	_, ok := ctx.Value(homeWorkPendingKey{}).(func())
+	return ok
 }
 
 func ReportHomeWorkPending(ctx context.Context) {
@@ -280,3 +300,41 @@ func ReportHomeWorkPending(ctx context.Context) {
 		pending()
 	}
 }
+
+type menuChoicesKey struct{}
+
+// WithMenuChoices marks a release-choice read for a positional (Plex)
+// version list: only the title's release set and the always-listed releases
+// are wanted, in the list's stable order, without ranking every release.
+func WithMenuChoices(ctx context.Context) context.Context {
+	return context.WithValue(ctx, menuChoicesKey{}, true)
+}
+
+// MenuChoices reports a release-choice read for a positional version list.
+func MenuChoices(ctx context.Context) bool {
+	v, _ := ctx.Value(menuChoicesKey{}).(bool)
+	return v
+}
+
+// HomeWorkEpoch identifies the deferred work finished so far: steps of a
+// background upgrade, published recommendation models, compiled Live TV
+// guides, published plugin kinds. A home page built while some of its
+// inputs were pending stays valid for as long as the epoch it was built
+// under is current: nothing it waited for has finished, so rebuilding it
+// would produce the same page.
+func HomeWorkEpoch() uint64 { return homeepoch.Current() }
+
+// HomeWorkEpochFor is the epoch a page built from ctx is built under: the
+// one its request memo opened under, since a memoized pending input can
+// predate work that settled before the page started assembling.
+func HomeWorkEpochFor(ctx context.Context) uint64 {
+	if epoch, ok := reqmemo.Epoch(ctx); ok {
+		return epoch
+	}
+	return homeepoch.Current()
+}
+
+// HomeWorkSettled records that deferred work a home page may wait for has
+// finished. Pages built while it was pending are rebuilt on their next
+// request. Call it after the result is visible to readers.
+func HomeWorkSettled() { homeepoch.Settled() }

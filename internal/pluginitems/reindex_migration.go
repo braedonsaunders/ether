@@ -48,6 +48,37 @@ func repairPluginProjectionsTx(ctx context.Context, tx *sql.Tx, isPG bool) error
 	}
 }
 
+// BuildFixtureProjections finishes plugin kinds a fixture loaded straight
+// into plugin_items: it marks each kind's index current and writes the
+// search projection of every item that lacks one, in the bounded chunks a
+// restore uses. Without it the first start rebuilds the whole library in
+// the background.
+func BuildFixtureProjections(ctx context.Context, db *sql.DB) error {
+	if _, err := db.ExecContext(ctx, `UPDATE plugin_kinds SET fts_version=?, reindex_after_ref='' WHERE fts_version<?`,
+		currentFTSVersion, currentFTSVersion); err != nil {
+		return err
+	}
+	isPG := store.DialectOf(db) == store.Postgres
+	for cursor := ""; ; {
+		tx, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		next, done, err := repairPluginProjectionChunk(ctx, tx, isPG, cursor)
+		if err == nil {
+			err = tx.Commit()
+		}
+		if err != nil {
+			_ = tx.Rollback()
+			return err
+		}
+		if done {
+			return nil
+		}
+		cursor = next
+	}
+}
+
 func repairPluginProjectionChunk(ctx context.Context, tx *sql.Tx, isPG bool, cursor string) (string, bool, error) {
 	var pos projectionRepairCursor
 	if cursor != "" {

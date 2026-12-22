@@ -210,6 +210,72 @@ func TestLiveSearchAcrossGuidesScale(t *testing.T) {
 	}
 }
 
+func TestLiveProgrammeSearchKeepsActiveGenerationAndCandidateOrder(t *testing.T) {
+	ctx := t.Context()
+	now := time.Date(2026, 11, 14, 12, 0, 0, 0, time.UTC)
+	s := testService(t, Options{Now: func() time.Time { return now }})
+	tx, err := s.o.DB.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `INSERT INTO livetv_guide_generations(storage_id,source_id,active)
+		VALUES ('guide-active','guide',1), ('guide-retired','guide',0), ('guide-staged','guide',0)`); err != nil {
+		t.Fatal(err)
+	}
+	// More than 400 channels share the same timestamp and guide ID. Insert
+	// them backwards so the final candidate depends on the channel ID order.
+	for n := 400; n >= 0; n-- {
+		id := fmt.Sprintf("c%03d", n)
+		channel := Channel{ID: id, Name: "Station " + id, Kind: "iptv", Enabled: true,
+			SourceID: "stream", GuideSourceID: "guide", GuideID: "shared"}
+		data, err := json.Marshal(channel)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO livetv_channels(id,data) VALUES (?,?)`, id, string(data)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i, airing := range []struct{ storage, title string }{
+		{"guide-active", "Bulletin Current"},
+		{"guide-retired", "Bulletin Retired"},
+		{"guide-staged", "Bulletin Staged"},
+		{"guide", "Bulletin Legacy"},
+	} {
+		p := Programme{Start: now.Add(-time.Duration(i+1) * time.Minute), End: now.Add(time.Hour),
+			Item: Item{Title: airing.title, Rating: "G"}}
+		data, err := json.Marshal(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO livetv_programmes(source_id,channel_id,start_ms,end_ms,data) VALUES (?,?,?,?,?)`,
+			airing.storage, "shared", p.Start.UnixMilli(), p.End.UnixMilli(), string(data)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	viewer := &core.User{ID: 2}
+	if err := s.SavePolicy(ctx, Policy{UserID: viewer.ID, Restricted: true, Channels: []string{"c399", "c400"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.demandSearchIndex(ctx); err != nil {
+		t.Fatal(err)
+	}
+	s.searchMu.Lock()
+	ready := s.searchDone
+	s.searchMu.Unlock()
+	if ready != nil {
+		<-ready
+	}
+	hits, err := (liveTVHost{s: s}).SearchLiveTV(ctx, viewer, "Bulletin", 24)
+	if err != nil || hits.Partial || len(hits.Programmes) != 1 || hits.Programmes[0].ChannelID != "c399" || hits.Programmes[0].Item.Title != "Bulletin Current" {
+		t.Fatalf("expected only the authorized active airing inside the 400 candidates, got %+v (err %v)", hits, err)
+	}
+}
+
 // Space- and punctuation-normalised channel search stays indexed across
 // word-prefix and compact queries (both after backfill and via live triggers).
 func TestLiveSearchSpaceInsensitiveAndIndexed(t *testing.T) {
@@ -345,6 +411,7 @@ func TestLiveSearchRestoreDemand(t *testing.T) {
 	if err := store.ImportLogical(ctx, target.o.DB, bytes.NewReader(dump.Bytes())); err != nil {
 		t.Fatal(err)
 	}
+	target.enabled(ctx) // a restored database is read at the next start
 	guide, err := target.GuideChannels(ctx, "été", "guide", 10)
 	if err != nil || len(guide) != 1 || guide[0].GuideID != "summer.fr" {
 		t.Fatalf("GuideChannels after restore = %+v, %v, want summer.fr", guide, err)

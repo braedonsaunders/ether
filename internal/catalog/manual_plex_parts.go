@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"strconv"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/partids"
@@ -13,8 +14,11 @@ import (
 func init() {
 	const component = "catalog_manual_plex_parts"
 	store.RegisterAfter(component, "catalog", "plex_release_parts")
-	store.Register(component, 1, "SELECT 1;")
-	store.RegisterApply(component, 1, backfillAttachedParts)
+	// Publishing every attached source is proportional to the library, so
+	// it runs after the server listens, in chunks. A source not reached yet
+	// has no stored Part, as before the migration.
+	store.Register(component, 1, store.BackfillPending(component+"_backfill"))
+	store.RegisterBackfill(component+"_backfill", component, 1, attachedPartsChunk, attachedPartsChunk)
 	store.RegisterRestore(component, func(ctx context.Context, _ *sql.Tx) (func(context.Context, *sql.Tx) error, error) {
 		if store.RestoreSourceVersion(ctx, component) == 0 {
 			return backfillAttachedParts, nil
@@ -23,34 +27,57 @@ func init() {
 	})
 }
 
+// attachedPartsRows is the most attached sources one chunk publishes.
+const attachedPartsRows = 200
+
 func backfillAttachedParts(ctx context.Context, tx *sql.Tx) error {
-	var after core.RatingKey
+	cursor := ""
 	for {
-		rows, err := tx.QueryContext(ctx, `SELECT key FROM catalog_manual_sources WHERE key>? ORDER BY key LIMIT 200`, after)
-		if err != nil {
+		next, done, err := attachedPartsChunk(ctx, tx, cursor)
+		if err != nil || done {
 			return err
 		}
-		var keys []core.RatingKey
-		for rows.Next() {
-			var key core.RatingKey
-			if err := rows.Scan(&key); err != nil {
-				rows.Close()
-				return err
-			}
-			keys = append(keys, key)
-		}
-		err = rows.Err()
-		rows.Close()
-		if err != nil || len(keys) == 0 {
-			return err
-		}
-		for _, key := range keys {
-			if err := publishAttachedPartForKey(ctx, tx, key); err != nil {
-				return err
-			}
-		}
-		after = keys[len(keys)-1]
+		cursor = next
 	}
+}
+
+func attachedPartsChunk(ctx context.Context, tx *sql.Tx, cursor string) (string, bool, error) {
+	var after core.RatingKey
+	if cursor != "" {
+		parsed, err := strconv.ParseInt(cursor, 10, 64)
+		if err != nil {
+			return "", false, err
+		}
+		after = core.RatingKey(parsed)
+	}
+	limit := store.ChunkRows(ctx, attachedPartsRows)
+	rows, err := tx.QueryContext(ctx, `SELECT key FROM catalog_manual_sources WHERE key>? ORDER BY key LIMIT ?`, after, limit)
+	if err != nil {
+		return "", false, err
+	}
+	var keys []core.RatingKey
+	for rows.Next() {
+		var key core.RatingKey
+		if err := rows.Scan(&key); err != nil {
+			rows.Close()
+			return "", false, err
+		}
+		keys = append(keys, key)
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return "", false, err
+	}
+	for _, key := range keys {
+		if err := publishAttachedPartForKey(ctx, tx, key); err != nil {
+			return "", false, err
+		}
+	}
+	if len(keys) < limit {
+		return "", true, nil
+	}
+	return strconv.FormatInt(int64(keys[len(keys)-1]), 10), false, nil
 }
 
 func publishAttachedPartForKey(ctx context.Context, tx *sql.Tx, key core.RatingKey) error {

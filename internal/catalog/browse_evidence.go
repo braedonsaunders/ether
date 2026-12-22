@@ -139,12 +139,12 @@ func (c *Catalog) readEvidenceMembership(ctx context.Context, f core.Filter, sco
 	scope.Playable, scope.DebridCached = "", ""
 	scope.Qualities, scope.EvidenceResolutions, scope.EvidenceHDR, scope.EvidenceAudioLanguages = nil, nil, nil, nil
 	cfg := c.config()
-	where, args, err := c.browseWhereTier(scope, false, browseAllTiers, cfg, scopeAt)
+	where, args, err := c.browseWhereTier(ctx, scope, false, browseAllTiers, cfg, scopeAt)
 	if err != nil {
 		return "", 0, err
 	}
 	var b titleUnionBoundaries
-	if err := c.addBrowseEvidenceBoundaries(&b, f, cfg, scopeAt, now); err != nil {
+	if err := c.addBrowseEvidenceBoundaries(ctx, &b, f, cfg, scopeAt, now); err != nil {
 		return "", 0, err
 	}
 	if len(b.parts) == 0 {
@@ -171,7 +171,7 @@ func (c *Catalog) readComplexEvidenceMembership(ctx context.Context, f core.Filt
 	if err != nil {
 		return "", 0, err
 	}
-	where, args, err := c.browseWhereTier(f, false, browseAllTiers, c.config(), scopeAt)
+	where, args, err := c.browseWhereTier(ctx, f, false, browseAllTiers, c.config(), scopeAt)
 	if err != nil {
 		return "", 0, err
 	}

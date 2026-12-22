@@ -20,6 +20,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/datafs"
 	"github.com/braedonsaunders/ether/internal/egress"
+	"github.com/braedonsaunders/ether/internal/fanart"
 	"github.com/braedonsaunders/ether/internal/newznab"
 	"github.com/braedonsaunders/ether/internal/operatorpolicy"
 	"github.com/braedonsaunders/ether/internal/plextv"
@@ -85,7 +86,7 @@ func SetupStatus(cfg config.Config) (steps []SetupStep, complete bool) {
 		{ID: "indexers", Title: "Indexers", Complete: enabledIndexers > 0, Required: true,
 			Detail: fmt.Sprintf("%d enabled", enabledIndexers)},
 		{ID: "cache", Title: "Cache folder and disk budget", Complete: cacheDone, Required: cacheRequired, Detail: cfg.Cache.Dir},
-		{ID: "catalog", Title: "Metadata sources", Complete: tmdb.ResolveKey(cfg.Catalog) != "" || ((!cfg.Catalog.TVDBDisabled || tvdb.EnvKey() != "") && tvdb.ResolveKey(cfg.Catalog.TVDBKey) != "")},
+		{ID: "catalog", Title: "Metadata sources", Complete: tmdb.ResolveKey(cfg.Catalog) != "" || tvdb.Enabled(cfg.Catalog)},
 		{ID: "optional", Title: "Optional integrations", Complete: true, Required: false,
 			Detail: "Trakt, OpenSubtitles, LLM, cam policy"},
 	}
@@ -196,6 +197,14 @@ func (h *Handler) handleSetupComplete(w http.ResponseWriter, r *http.Request) {
 		}
 		writeError(w, http.StatusConflict, "setup_incomplete", plainSetupGap(s.ID))
 		return
+	}
+	cfg := h.deps.Config.Read()
+	if !cfg.SetupComplete && !cfg.Plex.SetupOwnerRetained && h.deps.SeedInitialHome != nil {
+		if err := h.deps.SeedInitialHome(r.Context()); err != nil {
+			h.log.Warn("admin: seed initial Home", "err", err)
+			writeError(w, http.StatusInternalServerError, "save_failed", "could not save the initial Home layout")
+			return
+		}
 	}
 	if err := h.deps.Config.Update(func(c *config.Config) error { c.SetupComplete = true; c.Plex.SetupOwnerRetained = false; return nil }); err != nil {
 		writeError(w, http.StatusInternalServerError, "save_failed", "could not save configuration")
@@ -723,13 +732,33 @@ func (h *Handler) handleTestTVDB(w http.ResponseWriter, r *http.Request) {
 	// An empty or placeholder key tests the effective key, which may come
 	// from ETHER_TVDB_API_KEY.
 	if isRedacted(key) || strings.TrimSpace(key) == "" {
-		key, operator = tvdb.ResolveCredential(h.deps.Config.Get().Catalog.TVDBKey)
+		key, operator = tvdb.CandidateCredential(h.deps.Config.Get().Catalog)
 	}
 	h.runTest(w, r, func(ctx context.Context) error {
 		if operator {
 			ctx = egress.WithOperatorCredential(ctx)
 		}
 		return tvdb.Test(ctx, key)
+	})
+}
+
+func (h *Handler) handleTestFanart(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Key string `json:"key"`
+	}
+	if !decodeTestBody(w, r, &body) {
+		return
+	}
+	key := body.Key
+	var operator bool
+	if isRedacted(key) || strings.TrimSpace(key) == "" {
+		key, operator = fanart.CandidateCredential(h.deps.Config.Get().Catalog)
+	}
+	h.runTest(w, r, func(ctx context.Context) error {
+		if operator {
+			ctx = egress.WithOperatorCredential(ctx)
+		}
+		return fanart.Test(ctx, key, operator)
 	})
 }
 
@@ -799,6 +828,14 @@ func (h *Handler) handleTestSubSource(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	h.runTest(w, r, func(ctx context.Context) error { return h.deps.TestSubSource(ctx, cfg) })
+}
+
+func (h *Handler) handleTestNapisy24(w http.ResponseWriter, r *http.Request) {
+	h.runTest(w, r, func(ctx context.Context) error { return h.deps.TestNapisy24(ctx) })
+}
+
+func (h *Handler) handleTestNapiProjekt(w http.ResponseWriter, r *http.Request) {
+	h.runTest(w, r, func(ctx context.Context) error { return h.deps.TestNapiProjekt(ctx) })
 }
 
 // llmSettings decodes posted (unsaved) language-model settings onto the
@@ -1204,9 +1241,9 @@ func (h *Handler) handleDatabaseCheck(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotImplemented, "not_implemented", "database checks are not available")
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
-	defer cancel()
-	value, err := h.deps.DatabaseCheck(ctx)
+	// The check runs in the background and this answers at once with it
+	// running; its result shows in GET /api/status/database when it is done.
+	value, err := h.deps.DatabaseCheck(r.Context())
 	if err != nil {
 		writeError(w, http.StatusServiceUnavailable, "database_check_failed", err.Error())
 		return

@@ -60,6 +60,17 @@ func (s *Server) pageUsesSuggestionSlots(ctx context.Context, pr *Request, secti
 	return ok && designer.PageUsesSuggestionSlots(ctx, pr.User, section)
 }
 
+// recentlyAddedHomeSkip is what a library page's Recently Added leaves out
+// because the viewer's Home already shows it. The page layout applies the
+// same rule; removing them first lets the shelf show the next additions.
+func (s *Server) recentlyAddedHomeSkip(ctx context.Context, pr *Request, hc frontend.HubContext, section string) map[frontend.RatingKey]bool {
+	source, ok := s.recommender().(frontend.RecentlyAddedHomeSkipSource)
+	if !ok {
+		return nil
+	}
+	return source.RecentlyAddedHomeSkip(ctx, pr.User, hc, section)
+}
+
 func capHubCards(row model.Hub, count int) model.Hub {
 	total := len(row.Metadata) + len(row.Directory)
 	if total <= count {

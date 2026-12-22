@@ -3,9 +3,40 @@ package store
 import (
 	"context"
 	"errors"
+	"sync"
 	"testing"
 	"time"
 )
+
+func TestIdleDatabaseRewriteYieldsToForegroundWriter(t *testing.T) {
+	g := &writeGate{slot: make(chan struct{}, 1)}
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	rewrite, interrupt := context.WithCancelCause(ctx)
+	defer interrupt(nil)
+	release, err := g.pause(ctx, time.Now().Add(time.Minute), func() { interrupt(ErrCompactForeground) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	release = sync.OnceFunc(release)
+	defer release()
+	acquired := make(chan error, 1)
+	go func() {
+		err := g.acquire(ctx)
+		if err == nil {
+			g.release()
+		}
+		acquired <- err
+	}()
+	<-rewrite.Done()
+	if cause := context.Cause(rewrite); !errors.Is(cause, ErrCompactForeground) {
+		t.Fatalf("rewrite interrupted because %v", cause)
+	}
+	release()
+	if err := <-acquired; err != nil {
+		t.Fatalf("foreground writer did not get its turn: %v", err)
+	}
+}
 
 func TestWritesClassifiesStatements(t *testing.T) {
 	for q, want := range map[string]bool{

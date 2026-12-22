@@ -217,14 +217,6 @@ export function plainOfflineReason(raw?: string): string {
   return s;
 }
 
-/** Extract the trailing folder name from a Unix, Windows, or UNC path. */
-export function folderBaseName(rawPath: string): string {
-  const trimmed = rawPath.trim().replace(/[\\/]+$/, "");
-  if (!trimmed) return "";
-  const parts = trimmed.split(/[\\/]+/).filter(Boolean);
-  return parts[parts.length - 1] ?? trimmed;
-}
-
 /** Split a relative file path into `{ folder, fileName }`. */
 export function splitRelPath(relPath: string): { folder: string; fileName: string } {
   const norm = relPath.replace(/\\/g, "/").replace(/^\/+/, "");

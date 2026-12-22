@@ -10,6 +10,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 const (
@@ -75,12 +76,20 @@ func (ix shortChildIndex) addName(name string, season bool, key core.RatingKey) 
 	}
 }
 
-// loadShortChildIndex ranks the literal season and episode substrings at
+// buildShortChildIndex ranks the literal season and episode substrings at
 // snapshot build time. Serving search only reads the selected key heads.
 func (c *Catalog) buildShortChildIndex(ctx context.Context) (shortChildIndex, error) {
+	altTitles := `LEFT JOIN catalog_alt_titles a ON a.key=t.key`
+	if store.DialectOf(c.db) == store.Postgres {
+		// Keep the alternate-title read keyed by each eligible child. OFFSET 0
+		// prevents PostgreSQL from flattening it into a whole-table hash join.
+		altTitles = `LEFT JOIN LATERAL (
+			SELECT title FROM catalog_alt_titles WHERE key=t.key OFFSET 0
+		) a ON TRUE`
+	}
 	rows, err := c.db.QueryContext(ctx, `
 		SELECT t.key, t.type, t.title, t.original_title, COALESCE(a.title, '')
-		FROM catalog_titles t LEFT JOIN catalog_alt_titles a ON a.key=t.key
+			FROM catalog_titles t `+altTitles+`
 		WHERE t.type IN ('season','episode') AND t.adult=0 AND `+searchWithoutAlias("t.key")+`
 		ORDER BY t.popularity DESC, t.key`)
 	if err != nil {

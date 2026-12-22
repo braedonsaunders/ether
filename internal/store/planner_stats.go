@@ -239,9 +239,7 @@ func CreateIndexAnalyzed(ctx context.Context, db *sql.DB, name, create string) e
 			return err
 		}
 		defer tx.Rollback()
-		if ctx.Value(sqliteYieldIndexKey{}) == nil {
-			gate.extendHeld(time.Now().Add(maintenanceHold))
-		}
+		gate.extendHeld(time.Now().Add(maintenanceHold))
 		if _, err := tx.ExecContext(ctx, create); err != nil {
 			return err
 		}

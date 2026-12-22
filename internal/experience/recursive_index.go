@@ -49,6 +49,15 @@ func indexedStudioReleaseQuery(q frontend.ItemQuery) bool {
 
 func (s *Service) indexedChildPage(ctx context.Context, v *core.User, library *Library, parentKey core.RatingKey, q frontend.ItemQuery) (core.Page, bool, error) {
 	episodeListing := indexedEpisodeQuery(q) && s.d.StoredEpisodes.HiddenSpecials != nil
+	favorite := q.Favorite != nil && *q.Favorite
+	// Untyped local folders can supply episodes at the Jellyfin root. Filter
+	// those stored episodes by the viewer's favorite keys before paging so the
+	// recursive walk never rechecks a mixed batch under the mirror's policy.
+	sources := q.Filter.CatalogueSources
+	localEpisodeFavorites := favorite && s.d.Protocol == "jellyfin" && isCrossLibraryBrowse(ctx) &&
+		parentKey == 0 && library != nil && library.Type == "" && len(sources) == 1 && core.IsLocalCatalogueSource(sources[0]) &&
+		q.MediaBrowserTypes && q.Recursive && episodeListing && len(q.Types) == 1 &&
+		q.Sort == core.SortTitle && !q.Desc && !q.SeriesTitleSort && q.Watched == nil && !q.Resumable
 	plainFilter := q.Filter
 	plainFilter.KnownAddedDate = false
 	plainFilter.SaferPlexRating = false
@@ -74,11 +83,11 @@ func (s *Service) indexedChildPage(ctx context.Context, v *core.User, library *L
 		plainFilter.ContentRatings, plainFilter.Studios, plainFilter.Studio = nil, nil, ""
 	}
 	if library == nil || (library.Type != core.TypeShow && library.Type != "") || (!q.Recursive && !(episodeListing && (library.Type == "" || parentKey.Kind() == core.KindSeason))) || q.Limit <= 0 || q.Season != nil || q.StartAt != 0 || q.AdjacentTo != 0 ||
-		!plainRecursiveFilter(plainFilter, library.Type) || s.d.Browse == nil || s.d.PageExclusions == nil || s.d.ParentTitles == nil || !s.d.StoredEpisodes.complete() || (q.Favorite != nil && *q.Favorite) {
+		!plainRecursiveFilter(plainFilter, library.Type) || s.d.Browse == nil || s.d.PageExclusions == nil || s.d.ParentTitles == nil || !s.d.StoredEpisodes.complete() || (favorite && !localEpisodeFavorites) {
 		return core.Page{}, false, nil
 	}
 	// Custom episode groups have synthetic children not in the stored index.
-	if !episodeListing {
+	if !episodeListing || localEpisodeFavorites {
 		if custom, err := s.d.StoredEpisodes.Customized(ctx, v); err != nil || custom {
 			return core.Page{}, false, err
 		}
@@ -219,6 +228,9 @@ func (s *Service) indexedChildPage(ctx context.Context, v *core.User, library *L
 		// (libraryBrowseFilter); the child type travels in Types, and a
 		// show-stamped filter would fail every episode's match check.
 		check.Filter.Type = ""
+		if localEpisodeFavorites {
+			check.Favorite = nil // userStateFilter already selected the viewer's favorite keys.
+		}
 		if episodeListing || typ == core.TypeEpisode {
 			check.Watched, check.Resumable = nil, false // SQL already applied these predicates.
 		}

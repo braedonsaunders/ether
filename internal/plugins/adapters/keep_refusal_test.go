@@ -252,8 +252,8 @@ func runVerdict(t *testing.T, ctx context.Context, db *sql.DB, res *resolver.Ser
 	if err != nil {
 		t.Fatal(err)
 	}
-	src := match.Sources{Store: st, Vault: v, Search: res.SearchForKeep, Inventories: func(context.Context) []debrid.KeepInventory {
-		return []debrid.KeepInventory{{ProviderID: "one", Fingerprint: "fp", Items: map[string][]debrid.KeepItem{heldHash: {{ID: "held"}}}, Files: func(context.Context, string, string) ([]debrid.KeepFile, error) {
+	src := match.Sources{RemovalStarted: func(context.Context, string, string, string) (bool, error) { return false, nil }, Store: st, Vault: v, Search: res.SearchForKeep, Inventories: func(context.Context) []debrid.KeepInventory {
+		return []debrid.KeepInventory{{ProviderID: "one", CredentialFP: "cred", Fingerprint: "fp", Items: map[string][]debrid.KeepItem{heldHash: {{ID: "held"}}}, Files: func(context.Context, string, string) ([]debrid.KeepFile, error) {
 			return []debrid.KeepFile{{Path: "Movie.2014.1080p.WEB-DL.mkv", Size: 4 << 30, Selected: true}}, nil
 		}}}
 	}}
@@ -277,7 +277,7 @@ func runVerdict(t *testing.T, ctx context.Context, db *sql.DB, res *resolver.Ser
 			return title, nil
 		}
 		c := cluster.NewSolo(cluster.Local{Roles: config.NodeRoles{config.RoleServer}, Identity: cluster.Identity{NodeID: "node"}}, nil)
-		runner.Runner{Store: st, Cluster: c, NewPass: src.NewPass}.Run(walk)
+		runner.Runner{Store: st, Cluster: c, NewPass: src.LeaderPass}.Run(walk)
 		if errors.Is(walk.Err(), context.DeadlineExceeded) {
 			t.Fatal("walk did not reach the second title")
 		}

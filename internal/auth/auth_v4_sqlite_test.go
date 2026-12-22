@@ -21,7 +21,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
-// Frozen delivered registry from thr_42ixw28kzm commit afdcb3f7.
+// Frozen delivered registry from commit afdcb3f7.
 // schema.sql is that commit's extracted 9503 migrations, not a database this binary wrote.
 const delivered9503SchemaSHA = "a7448e985f863e8ea98668764568645786cd849c6d021a7b7edce27c0faf3346"
 const delivered9503Commit = "9503ece9d544e5f111f2afa531e87a2c3ad0e6c1"

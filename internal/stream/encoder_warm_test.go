@@ -34,8 +34,8 @@ func TestEncoderWarmArticlePromotesAndKeepsLiveHedge(t *testing.T) {
 				}
 				done := make(chan result, 1)
 				go func() {
-					var independent bool
-					seg, handled, err := e.hedgeSpeculative(ctx, rel, pf, 0, fetchOpts{}, &independent)
+					var independent, waited bool
+					seg, handled, err := e.hedgeSpeculative(ctx, rel, pf, 0, fetchOpts{}, &independent, &waited)
 					done <- result{seg, handled, independent, err}
 				}()
 				synctest.Wait()

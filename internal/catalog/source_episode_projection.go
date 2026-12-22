@@ -37,9 +37,12 @@ func (c *Catalog) readShowOrders(ctx context.Context, keys []core.RatingKey) (ma
 	// same order. Fetch only misses, in a batch, and keep facts for this read.
 	key := fmt.Sprintf("catalog:show-orders:%p:%d:%d:%t:%t", c, c.writeGen.Load(),
 		core.CatalogViewerID(ctx), core.CatalogViewerRestricted(ctx), core.DiscoveryRulesWaived(ctx))
-	memo, _ := reqmemo.Do(ctx, key, func() (*requestShowOrders, error) {
+	memo, err := reqmemo.Do(ctx, key, func() (*requestShowOrders, error) {
 		return &requestShowOrders{byKey: make(map[core.RatingKey]showOrder)}, nil
 	})
+	if err != nil {
+		return nil, err
+	}
 	memo.mu.Lock()
 	defer memo.mu.Unlock()
 	out := make(map[core.RatingKey]showOrder, len(keys))
@@ -74,32 +77,31 @@ func (c *Catalog) queryShowOrders(ctx context.Context, keys []core.RatingKey) (m
 	if len(keys) == 0 {
 		return out, nil
 	}
-	filter, args := c.keyMembership("t.key", false, keys)
-	rows, err := store.QueryRead(ctx, c.metadataReader(ctx), `SELECT `+prefixedCols("t")+`,COALESCE(o.provider,''),COALESCE(o.order_kind,'')
- FROM catalog_titles t LEFT JOIN catalog_episode_order o ON o.show_key=t.key WHERE t.type='show' AND `+filter, args...)
+	gen := c.writeGen.Load()
+	rows, err := c.readShowOrderRows(ctx, gen, keys)
 	if err != nil {
 		return nil, err
 	}
-	var items []showOrder
-	for rows.Next() {
-		var override core.EpisodeOrder
-		st, err := scanTitle(extraScan{rows, []any{&override.Source, &override.Kind}})
-		if err != nil {
-			rows.Close()
-			return nil, err
+	if reqmemo.Active(ctx) && c.writeGen.Load() == gen {
+		// Point readers still resolve their own library default and provenance.
+		// Share only the stored row, including a confirmed absence for a show
+		// in the batch. Unreturned shows may exist only as summaries.
+		for _, item := range rows {
+			var override *core.EpisodeOrder
+			if item.hasOverride {
+				order := item.order
+				override = &order
+			}
+			_, _ = reqmemo.Do(ctx, c.episodeOrderOverrideKey(gen, item.title.Key), func() (*core.EpisodeOrder, error) {
+				return override, nil
+			})
 		}
-		items = append(items, showOrder{title: st.t, order: override})
-	}
-	err = rows.Err()
-	rows.Close()
-	if err != nil {
-		return nil, err
 	}
 	var defaults map[core.RatingKey]EffectiveEpisodeOrder
 	batch := c.episodeOrderBatchDefault.Load()
 	if batch != nil && ctx.Value(resolvingEpisodeDefault{}) == nil {
 		var unresolved []core.Title
-		for _, item := range items {
+		for _, item := range rows {
 			if item.order.Source == "" && item.title.ManualType != "show" {
 				unresolved = append(unresolved, item.title)
 			}
@@ -112,7 +114,7 @@ func (c *Catalog) queryShowOrders(ctx context.Context, keys []core.RatingKey) (m
 			}
 		}
 	}
-	for _, item := range items {
+	for _, item := range rows {
 		if item.title.ManualType == "show" {
 			item.order = manualAired
 		} else if item.order.Source == "" {
@@ -126,7 +128,7 @@ func (c *Catalog) queryShowOrders(ctx context.Context, keys []core.RatingKey) (m
 				item.order = cfg.LibraryDefault
 			}
 		}
-		out[item.title.Key] = item
+		out[item.title.Key] = item.showOrder
 	}
 	return out, nil
 }
@@ -478,7 +480,7 @@ func (c *Catalog) orderedEpisodePage(ctx context.Context, show *core.Title, orde
 	if scheduled {
 		dateFilter = scopedAirAfter
 	} else {
-		dateFilter = c.orPlaybackPin("t", dateFilter)
+		dateFilter = c.orPlaybackPin(ctx, "t", dateFilter)
 	}
 	q := scopedEpisodeTitles + ` WHERE t.key=e.key AND t.adult=0` + filter + ` AND ` + dateFilter
 	args = append(args, now.Unix(), date)

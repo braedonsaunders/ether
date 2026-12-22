@@ -45,6 +45,21 @@ func (c *Cache) PrepareFileRoom(incoming int64) (PreparedFileRoom, error) {
 	}, nil
 }
 
+func (c *Cache) measureFileRoom(disk DiskUsageFunc, files FilePool, separate bool) (diskLimit, error) {
+	resident, _, err := files.FileUsage()
+	if err != nil {
+		return diskLimit{}, err
+	}
+	if !separate {
+		segments, _, err := c.segmentAllocation()
+		if err != nil {
+			return diskLimit{}, err
+		}
+		resident += segments
+	}
+	return measureDiskLimit(disk, resident)
+}
+
 func (c *Cache) prepareFileRoom(incoming int64, remoteBudget bool) (*Cache, diskLimit, error) {
 	if c.shared != nil {
 		if fallback := c.shared.localFallback(); fallback != nil {
@@ -58,25 +73,16 @@ func (c *Cache) prepareFileRoom(incoming int64, remoteBudget bool) (*Cache, disk
 	if disk == nil || files == nil {
 		return c, diskLimit{}, nil
 	}
-	resident, _, err := files.FileUsage()
-	if err != nil {
-		return c, diskLimit{}, err
-	}
-	if !separate {
-		segments, _, err := c.segmentAllocation()
-		if err != nil {
-			return c, diskLimit{}, err
-		}
-		resident += segments
-	}
-	limit, err := measureDiskLimit(disk, resident)
-	if err != nil {
-		return c, diskLimit{}, err
-	}
-	if !separate {
-		c.mu.Lock()
+	limit, err := c.measureFileRoom(disk, files, separate)
+	c.mu.Lock()
+	c.admissionFailed = err != nil
+	if err == nil && !separate {
 		c.measuredFloor = limit
-		c.mu.Unlock()
+	}
+	c.publishRoomLocked()
+	c.mu.Unlock()
+	if err != nil {
+		return c, diskLimit{}, err
 	}
 	if remoteBudget && separate && c.shared != nil && c.shared.ready.Load() {
 		if err := c.trimRemoteBudget(files, incoming); err != nil {

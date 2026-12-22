@@ -37,6 +37,16 @@ func (c *Catalog) searchCreditRanks(ctx context.Context, query string, types []c
 	}
 	var sources []string
 	var args []any
+	postgres := store.DialectOf(c.db) == store.Postgres
+	creditTitle := c.orderedJoin() + "catalog_titles t ON t.key=cr.key"
+	winnerTitle := " JOIN catalog_titles t ON t.key=winner.key"
+	if postgres {
+		// The name match supplies the person, and the credit index supplies
+		// their title keys. Keep both title joins as point lookups so the
+		// planner cannot drive the capped credit read from the catalogue.
+		creditTitle = " CROSS JOIN LATERAL (SELECT * FROM catalog_titles WHERE key=cr.key OFFSET 0) AS t"
+		winnerTitle = " CROSS JOIN LATERAL (SELECT popularity,vote_count FROM catalog_titles WHERE key=winner.key OFFSET 0) AS t"
+	}
 	gate, gateArgs := c.searchGateConds(ctx, "t")
 	if _, local := localSearchScope(ctx); local || gate == "" {
 		gate, gateArgs = "", nil
@@ -57,7 +67,7 @@ func (c *Catalog) searchCreditRanks(ctx context.Context, query string, types []c
 			CAST(? AS INTEGER) AS tier,cr.kind,cr.ord,cr.role,
 			CAST(? AS DOUBLE PRECISION) AS base,CAST(? AS DOUBLE PRECISION) AS scale,
 			CAST(? AS DOUBLE PRECISION) AS penalty,CAST(? AS DOUBLE PRECISION) AS ceiling
-			FROM catalog_credits cr`+c.orderedJoin()+`catalog_titles t ON t.key=cr.key
+			FROM catalog_credits cr`+creditTitle+`
 			WHERE cr.person_tmdb=? AND t.adult=0 AND `+searchWithoutAlias("t.key")+`
 			AND t.type IN (`+placeholders(len(mediaArgs))+`)`+gate+`
 			ORDER BY cr.key LIMIT ?
@@ -69,7 +79,7 @@ func (c *Catalog) searchCreditRanks(ctx context.Context, query string, types []c
 	}
 	// LOG is base ten in both engines. Scalar min/max vary by dialect.
 	minimum, maximum := "MIN", "MAX"
-	if store.DialectOf(c.db) == store.Postgres {
+	if postgres {
 		minimum, maximum = "LEAST", "GREATEST"
 	}
 	popularity := minimum + "(1,LOG(1+" + maximum + "(0,t.popularity))/2.5)*0.02+" +
@@ -100,9 +110,9 @@ func (c *Catalog) searchCreditRanks(ctx context.Context, query string, types []c
 			ROW_NUMBER() OVER (PARTITION BY key ORDER BY tier DESC,person_rank) AS pick
 		FROM credit_roles
 	), credit_ranks AS (
-		SELECT w.key, CAST(0 AS INTEGER) AS name_rank,w.tier,w.ceiling,
-			w.base+w.scale*w.weight*(` + lead + `)-w.person_rank*w.penalty AS score
-		FROM credit_winners w JOIN catalog_titles t ON t.key=w.key WHERE w.pick=1
+		SELECT winner.key, CAST(0 AS INTEGER) AS name_rank,winner.tier,winner.ceiling,
+			winner.base+winner.scale*winner.weight*(` + lead + `)-winner.person_rank*winner.penalty AS score
+		FROM credit_winners winner` + winnerTitle + ` WHERE winner.pick=1
 	)`
 	return sql, args, year, nil
 }

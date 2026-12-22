@@ -3,10 +3,12 @@ package pluginitems
 import (
 	"context"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -16,6 +18,14 @@ func TestMediaBrowserPluginOrderSQLitePlans(t *testing.T) {
 	if store.DialectOf(db) != store.SQLite {
 		t.Skip("SQLite query-plan assertions")
 	}
+	var oldTitlePrefix int
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_schema WHERE type='index' AND name='plugin_items_search_title'`).Scan(&oldTitlePrefix); err != nil || oldTitlePrefix != 0 {
+		t.Fatalf("retired title prefix index count = %d, error = %v", oldTitlePrefix, err)
+	}
+	seek := explainSQLitePlan(t, ctx, db, `SELECT sort_title FROM plugin_items WHERE library_id=? AND sort_title>=? ORDER BY sort_title,item_ref LIMIT 3`, 91, "b")
+	if !strings.Contains(seek, "plugin_items_title_ascending") || strings.Contains(seek, "TEMP B-TREE") {
+		t.Fatalf("title prefix did not seek through the retained title index: %s", seek)
+	}
 	for _, sort := range []string{"added:desc", "added:asc", "title:desc", "title:asc", "released:desc", "released:asc"} {
 		t.Run(sort, func(t *testing.T) {
 			q := BrowseQuery{LibraryID: 91, Level: "work", Sort: sort, Limit: 25, OrderedLibrary: true, MaxContentRating: "PG"}
@@ -24,7 +34,7 @@ func TestMediaBrowserPluginOrderSQLitePlans(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			idx := libraryBrowseIndex(col, desc, true)
+			idx := sqliteLibraryBrowseIndex(col, true)
 			for _, cursor := range []browseCursor{{}, {ItemRef: "test/works/work", IntVal: 100, StrVal: "work"}} {
 				spans := libraryBrowseRanges(plan, col, kind, cursor, desc)
 				if col == "released" {
@@ -35,12 +45,81 @@ func TestMediaBrowserPluginOrderSQLitePlans(t *testing.T) {
 					explain := explainSQLitePlan(t, ctx, db, query, args...)
 					t.Log(explain)
 					if !strings.Contains(explain, "SEARCH i USING INDEX "+idx+" (library_id=? AND level=?") ||
-						strings.Contains(explain, "TEMP B-TREE") {
+						strings.Contains(explain, "TEMP B-TREE FOR ORDER BY") || !desc && strings.Contains(explain, "TEMP B-TREE") {
 						t.Fatalf("expected an ordered index seek through %s: %s", idx, explain)
 					}
 				}
 			}
 		})
+	}
+}
+
+func TestSQLitePluginLibraryOrdersKeepTiesAndOffsets(t *testing.T) {
+	ctx := t.Context()
+	s, db := openTestService(t, Options{DisableWriteChunkBudget: true})
+	if store.DialectOf(db) != store.SQLite {
+		t.Skip("SQLite index retirement")
+	}
+	const library core.LibraryID = 91
+	const plugin = "review.sorts"
+	decl := sampleBookDecl()
+	decl.Levels = decl.Levels[1:]
+	if _, err := s.UpsertKind(ctx, plugin, library, decl, false); err != nil {
+		t.Fatal(err)
+	}
+	items := []core.KindItem{
+		{ID: "b", Level: "book", Title: "Alpha"},
+		{ID: "z", Level: "book", Title: "Zeta"},
+		{ID: "a", Level: "book", Title: "Alpha"},
+		{ID: "m", Level: "book", Title: "Middle"},
+		{ID: "c", Level: "book", Title: "Alpha"},
+	}
+	if _, err := s.UpsertItems(ctx, plugin, decl.Key, items); err != nil {
+		t.Fatal(err)
+	}
+	for _, item := range items {
+		clock := map[string]int64{"Alpha": 100, "Middle": 200, "Zeta": 300}[item.Title]
+		if _, err := db.ExecContext(ctx, `UPDATE plugin_items SET added_at=?,released=?,updated_at=? WHERE item_ref=?`,
+			clock, clock, clock, core.NewItemRef(plugin, decl.Key, item.ID)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, col := range []string{"title", "added", "released", "updated"} {
+		for _, desc := range []bool{false, true} {
+			dir := ":asc"
+			want := []string{"a", "b", "c", "m", "z"}
+			if desc {
+				dir = ":desc"
+				want = []string{"z", "m", "a", "b", "c"}
+			}
+			t.Run(col+dir, func(t *testing.T) {
+				for _, level := range []string{"", "book"} {
+					q := BrowseQuery{LibraryID: library, Level: level, AnyLevel: level == "", OrderedLibrary: true, Sort: col + dir, Limit: 2}
+					var got []string
+					for range 3 {
+						page, err := s.Browse(ctx, q)
+						if err != nil {
+							t.Fatal(err)
+						}
+						for _, item := range page.Items {
+							got = append(got, item.ID)
+						}
+						q.Cursor = page.NextCursor
+						if q.Cursor == "" {
+							break
+						}
+					}
+					if !slices.Equal(got, want) || q.Cursor != "" {
+						t.Fatalf("level %q cursor pages = %v, want %v", level, got, want)
+					}
+					q.Offset = 2
+					page, err := s.Browse(ctx, q)
+					if err != nil || len(page.Items) != 2 || page.Items[0].ID != want[2] || page.Items[1].ID != want[3] {
+						t.Fatalf("level %q offset page = %+v, %v, want %v", level, page, err, want[2:4])
+					}
+				}
+			})
+		}
 	}
 }
 

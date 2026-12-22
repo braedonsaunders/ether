@@ -13,6 +13,7 @@ import { MemoryCacheSettings } from "./MemoryCacheSettings";
 
 export function CacheOverview({
   snapshot: s,
+  readingDrive,
   policy: p,
   name,
   freeBytes,
@@ -26,6 +27,7 @@ export function CacheOverview({
   onWarm,
 }: {
   snapshot?: CacheSnapshot;
+  readingDrive: boolean;
   policy: EtherConfig["cache"];
   name: string;
   freeBytes?: number;
@@ -51,7 +53,13 @@ export function CacheOverview({
   ).data;
   const used = s?.used ?? 0,
     budget = s?.budget ?? p.budgetBytes;
-  const protectedBytes = Math.min(used, s?.protectedBytes ?? 0);
+  const usedKnown = Boolean(s && (!readingDrive || used > 0));
+  const protectedBytes = usedKnown
+    ? Math.min(used, s?.protectedBytes ?? 0)
+    : (s?.protectedBytes ?? 0);
+  const protectedKnown = Boolean(s && (!readingDrive || protectedBytes > 0));
+  const releaseCountKnown = Boolean(s && (!readingDrive || s.releases.length > 0));
+  const formattedUsed = usedKnown ? formatBytes(used) : "—";
   const reads = (s?.metrics.hits ?? 0) + (s?.metrics.misses ?? 0);
   const percent = budget > 0 ? Math.min(100, (used / budget) * 100) : 0;
   const warming = p.mode !== "off" && !p.disableSpeculation;
@@ -78,8 +86,8 @@ export function CacheOverview({
         {[
           [
             t("On disk"),
-            s ? formatBytes(used) : "—",
-            !s
+            formattedUsed,
+            !s || !releaseCountKnown
               ? "—"
               : s.shared
                 ? s.clustered
@@ -154,16 +162,21 @@ export function CacheOverview({
             )
           }
         >
+          {readingDrive ? (
+            <p role="status" className="rounded-md bg-bg-subtle px-3 py-2 text-sm text-fg-muted">
+              {t("Still reading this drive")}
+            </p>
+          ) : null}
           <div className="flex flex-wrap items-center justify-center gap-6 py-2">
             <div
               role="img"
               aria-label={
                 budget
                   ? t("{used} retained of {budget}", {
-                      used: formatBytes(used),
+                      used: formattedUsed,
                       budget: formatBytes(budget),
                     })
-                  : t("{used} retained", { used: formatBytes(used) })
+                  : t("{used} retained", { used: formattedUsed })
               }
               className="relative grid h-36 w-36 shrink-0 place-items-center"
             >
@@ -195,7 +208,7 @@ export function CacheOverview({
               </svg>
               <div className="text-center">
                 <p className="text-2xl font-semibold tabular-nums">
-                  {budget > 0 ? formatPercent(percent / 100) : "—"}
+                  {budget > 0 && usedKnown ? formatPercent(percent / 100) : "—"}
                 </p>
                 <p className="text-[11px] text-fg-muted">
                   {p.mode === "off" ? t("writes off") : t("of budget")}
@@ -221,7 +234,7 @@ export function CacheOverview({
               </div>
             </div>
           </div>
-          {s?.posters && (
+          {s?.posters && (!readingDrive || s.posters.count > 0 || s.posters.bytes > 0) && (
             <p className="text-sm text-fg-muted">
               {tn(
                 s.posters.count,
@@ -264,10 +277,16 @@ export function CacheOverview({
               {(!groups.size || otherProtectedBytes > 0) && (
                 <span>
                   <span className="mr-1 inline-block h-1.5 w-1.5 rounded-full bg-primary" />
-                  {t("{size} protected", { size: formatBytes(otherProtectedBytes) })}
+                  {t("{size} protected", {
+                    size: protectedKnown ? formatBytes(otherProtectedBytes) : "—",
+                  })}
                 </span>
               )}
-              <span>{t("{size} reclaimable", { size: formatBytes(used - protectedBytes) })}</span>
+              <span>
+                {t("{size} reclaimable", {
+                  size: usedKnown && protectedKnown ? formatBytes(used - protectedBytes) : "—",
+                })}
+              </span>
             </div>
           </div>
           <p

@@ -55,8 +55,8 @@ func (w *runWatchdog) check(s *Session, r *run) {
 			w.startupCheckedAt = r.started
 		}
 		var inputWaiting bool
-		if r.startupInput != nil {
-			inputWaiting = r.startupInput.EncoderInputWaitingForData()
+		if r.inputWait != nil {
+			inputWaiting = r.inputWait.EncoderInputWaitingForData()
 		} else {
 			inputWaiting = s.stalledInputLocked(r.startSeg)
 		}

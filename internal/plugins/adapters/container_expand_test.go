@@ -235,7 +235,7 @@ func newContainerExpandHarnessWithEnv(t *testing.T, env *containerExpandEnv, plu
 	t.Cleanup(cancel)
 
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
-	libs, err := libraries.New(ctx, env.db, libraries.Options{Logger: log})
+	libs, err := libraries.New(ctx, env.db, libraries.Options{Logger: log, Now: now})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -756,15 +756,23 @@ func TestContainerExpandOnOpen(t *testing.T) {
 				t.Fatalf("expected no re-expand within TTL, got %d calls", calls.Load())
 			}
 
-			// Advance another 13h (25h total > 24h TTL): next open re-expands.
+			// Advance another 13h (25h total > 24h TTL): the next open serves
+			// the published album and re-expands behind it.
 			time.Sleep(13 * time.Hour)
 			p2, err := h.kc.Children(ctx, ar1.Key, false, "", 50)
 			if err != nil {
 				t.Fatalf("Children after TTL: %v", err)
 			}
 			synctest.Wait()
-			if calls.Load() != 2 || len(p2.Items) != 2 {
-				t.Fatalf("after TTL expiry: calls=%d items=%d, want 2/2", calls.Load(), len(p2.Items))
+			if calls.Load() != 2 || len(p2.Items) != 1 {
+				t.Fatalf("after TTL expiry: calls=%d items=%d, want 2/1", calls.Load(), len(p2.Items))
+			}
+			p3, err := h.kc.Children(ctx, ar1.Key, false, "", 50)
+			if err != nil {
+				t.Fatalf("Children after refresh: %v", err)
+			}
+			if calls.Load() != 2 || len(p3.Items) != 2 {
+				t.Fatalf("after refresh: calls=%d items=%d, want 2/2", calls.Load(), len(p3.Items))
 			}
 		})
 	})

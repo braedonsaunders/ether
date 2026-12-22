@@ -1,6 +1,7 @@
 import { cn } from "@braedonsaunders/appkit-ui";
 import { createContext, useState, type ReactNode } from "react";
-import { PageBand, PageShell, pageGutters } from "./layout";
+import { PageShell } from "./layout";
+import { PageHeader, pageGutters, type PageStatus, type TabSet } from "./PageHeader";
 import { useFallbackDocumentTitle } from "../lib/document-title";
 
 export const WorkspaceOverlayContext = createContext<HTMLDivElement | null>(null);
@@ -13,13 +14,15 @@ export const WorkspaceOverlayContext = createContext<HTMLDivElement | null>(null
  */
 export function Workspace({
   status,
+  notices,
+  toolbar,
   tabs,
   leading,
   title,
   hideHeader = false,
-  customHeader,
   titleIcon,
   titleBadges,
+  showTitleBadgesOnPhone,
   subtitle,
   actions,
   aside,
@@ -33,17 +36,21 @@ export function Workspace({
   bottom,
   fixed = false,
 }: {
-  status?: ReactNode;
-  tabs?: ReactNode;
+  /** Live state of the tabs. */
+  status?: PageStatus[];
+  /** Something is wrong or needs an answer, under the header. */
+  notices?: ReactNode;
+  /** The actions are a full-width studio toolbar that folds itself. */
+  toolbar?: boolean;
+  tabs?: TabSet;
   /** Before the title, such as a small back link. */
   leading?: ReactNode;
   title: string;
-  /** Keep the accessible heading and document title without a page band. */
+  /** Keep the accessible heading and document title without a page header. */
   hideHeader?: boolean;
-  /** Replace the default two-row PageBand with a custom single-row studio header. */
-  customHeader?: ReactNode;
   titleIcon?: ReactNode;
   titleBadges?: ReactNode;
+  showTitleBadgesOnPhone?: boolean;
   subtitle?: ReactNode;
   actions?: ReactNode;
   aside?: ReactNode;
@@ -74,21 +81,23 @@ export function Workspace({
               : "workspace-scroll-root app-scroll flex min-h-0 flex-1 flex-col overflow-x-clip overflow-y-auto lg:overflow-hidden"
           }
         >
-          {customHeader ??
-            (hideHeader ? (
-              <h1 className="sr-only">{title}</h1>
-            ) : (
-              <PageBand
-                title={title}
-                leading={leading}
-                titleIcon={titleIcon}
-                titleBadges={titleBadges}
-                subtitle={subtitle}
-                actions={actions}
-                status={status}
-                tabs={tabs}
-              />
-            ))}
+          {hideHeader ? (
+            <h1 className="sr-only">{title}</h1>
+          ) : (
+            <PageHeader
+              title={title}
+              leading={leading}
+              titleIcon={titleIcon}
+              titleBadges={titleBadges}
+              showTitleBadgesOnPhone={showTitleBadgesOnPhone}
+              subtitle={subtitle}
+              actions={actions}
+              toolbar={toolbar}
+              status={status}
+              notices={notices}
+              tabs={tabs}
+            />
+          )}
           {children != null && contentClassName !== undefined ? (
             <div className="workspace-scroll-pane app-scroll min-h-0 flex-1 lg:overflow-y-auto">
               <div className={cn(pageGutters, "py-4 sm:py-6", contentClassName)}>{children}</div>

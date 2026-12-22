@@ -30,6 +30,12 @@ type OwnedCollectionLister = core.OwnedCollectionLister
 type DownloadRemuxer = core.DownloadRemuxer
 type HomeLayoutSource = core.HomeLayoutSource
 type HomeCollectionSource = core.HomeCollectionSource
+
+// HomeCollectionEditSource reports whether an edit can reorder a Home row.
+type HomeCollectionEditSource interface {
+	HasEtherHubCollectionEdit(context.Context, *User, HubContext, Hub) bool
+}
+
 type HubItemSource = core.HubItemSource
 type ImpressionSink = core.ImpressionSink
 
@@ -242,6 +248,12 @@ func WithSearchCandidates(ctx context.Context, c *SearchCandidates) context.Cont
 	return core.WithSearchCandidates(ctx, c)
 }
 
+// SearchCandidatesFrom returns the request-scoped search candidate set, nil
+// when the search has none.
+func SearchCandidatesFrom(ctx context.Context) *SearchCandidates {
+	return core.SearchCandidatesFrom(ctx)
+}
+
 // WithSearchListFacts marks a search rendered as list items.
 func WithSearchListFacts(ctx context.Context) context.Context {
 	return core.WithSearchListFacts(ctx)
@@ -302,6 +314,12 @@ func WithoutDirectLookup(ctx context.Context) context.Context {
 // ErrBedtime carries the next playback admission time.
 type ErrBedtime = core.ErrBedtime
 
+// WithMenuChoices marks a release-choice read for a positional version
+// list (core.WithMenuChoices).
+func WithMenuChoices(ctx context.Context) context.Context {
+	return core.WithMenuChoices(ctx)
+}
+
 // WithLocalResponse requests an answer from local snapshots and caches,
 // without searches or source opens.
 func WithLocalResponse(ctx context.Context) context.Context {
@@ -315,10 +333,6 @@ func LocalResponse(ctx context.Context) bool {
 
 func WithDetailEnrichment(ctx context.Context) (context.Context, context.CancelFunc) {
 	return core.WithDetailEnrichment(ctx)
-}
-
-func WithDetailEnrichmentBudget(ctx context.Context, budget time.Duration) (context.Context, context.CancelFunc) {
-	return core.WithDetailEnrichmentBudget(ctx, budget)
 }
 
 // ConfirmMediaRedirect asks the bound source to confirm an advancing
@@ -410,6 +424,28 @@ func PlaybackRequestTrace(ctx context.Context) string { return core.PlaybackRequ
 
 // WithPlaybackDelivery marks a media fetch for attempt accounting.
 func WithPlaybackDelivery(ctx context.Context) context.Context { return core.WithPlaybackDelivery(ctx) }
+
+// WithPlaybackNegotiation marks source negotiation ahead of delivery.
+func WithPlaybackNegotiation(ctx context.Context, head bool) context.Context {
+	return core.WithPlexDecision(ctx, head)
+}
+
+// PlaybackNegotiationLogs binds decision request diagnostics to its admitted
+// playback source so the host can publish them when media is delivered.
+type PlaybackNegotiationLogs = core.PlexDecisionLogs
+
+func WithPlaybackNegotiationLogs(ctx context.Context, logs *PlaybackNegotiationLogs) context.Context {
+	return core.WithPlexDecisionLogs(ctx, logs)
+}
+
+type PlaybackNegotiationLogRecorder interface {
+	RetainDecisionLogs(*PlaySession, *PlaybackNegotiationLogs)
+}
+
+// IsPlaybackNegotiationProbe reports whether the request checks a playback decision with HEAD.
+func IsPlaybackNegotiationProbe(ctx context.Context) bool {
+	return core.PlexDecisionHEAD(ctx)
+}
 
 // WithExplicitPlay marks ctx as a viewer pressing Play (core.ExplicitPlay).
 func WithExplicitPlay(ctx context.Context) context.Context {
@@ -522,8 +558,23 @@ func WithHomeWorkPending(ctx context.Context, pending func()) context.Context {
 	return core.WithHomeWorkPending(ctx, pending)
 }
 
-// ReportHomeWorkPending marks the home page being built as incomplete, so it
-// is served uncached and rebuilt rather than stored.
+// HomeWorkEpoch identifies the deferred work finished so far (see
+// core.HomeWorkEpoch). A page built while an input was pending stays valid
+// while it is current.
+func HomeWorkEpoch() uint64 { return core.HomeWorkEpoch() }
+
+// HomeWorkEpochFor is the epoch a page built from ctx is built under
+// (core.HomeWorkEpochFor). Capture it before building a page that may be
+// kept while pending.
+func HomeWorkEpochFor(ctx context.Context) uint64 { return core.HomeWorkEpochFor(ctx) }
+
+// HomeWorkSettled records that deferred work a home page may have reported
+// as pending has finished (core.HomeWorkSettled).
+func HomeWorkSettled() { core.HomeWorkSettled() }
+
+// ReportHomeWorkPending marks the home page being built as incomplete. A
+// cache keeps such a page only while HomeWorkEpoch is the one it was built
+// under, and rebuilds it once pending work finishes.
 func ReportHomeWorkPending(ctx context.Context) {
 	core.ReportHomeWorkPending(ctx)
 }

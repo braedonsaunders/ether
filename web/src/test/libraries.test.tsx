@@ -255,8 +255,11 @@ describe("Libraries workspace", () => {
     expect(screen.queryByRole("button", { name: "Add to Watchlist" })).toBeNull();
     fireEvent.click(within(selection).getByRole("menuitem", { name: "Add to collection" }));
 
+    // The menu opens at once and lists collections once they load.
     const menu = await screen.findByRole("menu", { name: "Add to collection" });
-    expect(within(menu).getByRole("menuitem", { name: "My Watch Picks" })).toBeInTheDocument();
+    expect(
+      await within(menu).findByRole("menuitem", { name: "My Watch Picks" }),
+    ).toBeInTheDocument();
     expect(within(menu).getByRole("menuitem", { name: "New collection" })).toBeInTheDocument();
     expect(within(menu).queryByRole("menuitem", { name: "Edge of Your Seat" })).toBeNull();
 
@@ -462,19 +465,19 @@ describe("Libraries workspace", () => {
     });
   });
 
-  it("opens the Stremio connection form from Integrations", async () => {
+  it("adds a Stremio add-on from its link in Plugins", async () => {
     renderApp("/libraries");
     fireEvent.click(await screen.findByRole("button", { name: "New library" }, { timeout: 15000 }));
     fireEvent.click(
       await screen.findByRole("link", {
         name: "Stremio add-on",
-        description: "Connect in Integrations",
+        description: "Open in Plugins",
       }),
     );
-    await screen.findByRole("heading", { name: "Integrations" });
-    fireEvent.click(await screen.findByRole("button", { name: "Stremio add-on" }));
-    const drawer = await screen.findByRole("dialog", { name: "Add a Stremio add-on" });
-    expect(within(drawer).getByRole("textbox", { name: "Install link" })).toBeInTheDocument();
+    await screen.findByRole("heading", { name: "Plugins" });
+    const drawer = await screen.findByRole("dialog", { name: "Install from a link" });
+    expect(within(drawer).getByRole("textbox", { name: "Plugin address" })).toBeInTheDocument();
+    expect(within(drawer).getByText(/a Stremio link/)).toBeInTheDocument();
   });
 
   it("links missing Radarr and Sonarr sources to Integrations", async () => {

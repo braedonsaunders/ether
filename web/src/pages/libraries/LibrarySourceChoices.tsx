@@ -169,8 +169,8 @@ export function LibrarySourceChoices({
         <LibrarySourceRow
           icon={<Link2 size={18} />}
           title={t("Stremio add-on")}
-          description={t("Connect in Integrations")}
-          to="/services/overview"
+          description={t("Open in Plugins")}
+          to="/plugins?add=link"
           onClick={onClose}
         />
       ) : null}

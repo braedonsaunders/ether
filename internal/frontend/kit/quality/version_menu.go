@@ -79,48 +79,23 @@ func SameReleaseCopy(a, b core.Release) bool {
 	return name != "" && strings.EqualFold(name, strings.TrimSpace(b.Name))
 }
 
-// OrderedVersionMenu keeps Auto first (and any trailing MoreVersions action
-// last) while ordering all other rows by resolution descending (2160p, 1080p,
-// 720p, SD, unknown), then ready copies before fetch copies, filled copies
-// before placeholders, and existing preference ranking within ties.
-func OrderedVersionMenu(versions []core.ReleaseVariant) []core.ReleaseVariant {
-	out := slices.Clone(versions)
-	if len(out) <= 1 {
-		return out
+// StandardEdition is the cut MenuEdition names for a release that names
+// none; menus list it before the other cuts.
+const StandardEdition = releaseparse.DefaultVersionEdition
+
+// MenuEdition is the cut a menu shows for a release: its edition, or the
+// standard cut when the release names none.
+func MenuEdition(rel core.Release) string {
+	if rel.Info.Edition == "" {
+		return StandardEdition
 	}
-	start := 0
-	if out[0].Auto {
-		start = 1
-	}
-	end := len(out)
-	for end > start && out[end-1].ID == core.MoreVersionsSelector {
-		end--
-	}
-	if end-start <= 1 {
-		return out
-	}
-	boolRank := func(ok bool) int {
-		if ok {
-			return 0
-		}
-		return 1
-	}
-	slices.SortStableFunc(out[start:end], func(a, b core.ReleaseVariant) int {
-		if ha, hb := versionOrderHeight(a), versionOrderHeight(b); ha != hb {
-			return hb - ha
-		}
-		if ra, rb := boolRank(versionReady(a)), boolRank(versionReady(b)); ra != rb {
-			return ra - rb
-		}
-		if ua, ub := boolRank(a.Availability != core.VersionUnavailable), boolRank(b.Availability != core.VersionUnavailable); ua != ub {
-			return ua - ub
-		}
-		if pa, pb := boolRank(!versionPlaceholder(a)), boolRank(!versionPlaceholder(b)); pa != pb {
-			return pa - pb
-		}
-		return 0
-	})
-	return out
+	return releaseparse.VersionEditionLabel(rel.Info.Edition)
+}
+
+// AutoVersionLabel names the automatic choice before the file is known.
+func AutoVersionLabel(language string) string {
+	source := extend.T("Auto").Source
+	return (&rowtext.Message{Source: source}).Render(rowtext.Locale(language), source)
 }
 
 // ReadyVersionLabel renders the localized "Ready" status word for a locale.

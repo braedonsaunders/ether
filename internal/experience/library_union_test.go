@@ -86,9 +86,9 @@ func TestRecursiveRootTitleUnion(t *testing.T) {
 			put(4, false, arrSource)
 			put(5, false, core.LocalCatalogueSource(hiddenID))
 
-			read := func(ctx context.Context, v *core.User, parent string, offset, limit, total int, want ...core.RatingKey) {
+			readSorted := func(ctx context.Context, v *core.User, parent string, sort core.SortOrder, offset, limit, total int, want ...core.RatingKey) {
 				t.Helper()
-				q := frontend.ItemQuery{MediaBrowserTypes: true, Recursive: true, Types: []core.MediaType{typ}, Sort: core.SortTitle, Offset: offset, Limit: limit}
+				q := frontend.ItemQuery{MediaBrowserTypes: true, Recursive: true, Types: []core.MediaType{typ}, Sort: sort, Offset: offset, Limit: limit}
 				page, err := svc.LibraryItems(ctx, v, core.Device{}, parent, q)
 				if err != nil {
 					t.Fatal(err)
@@ -101,6 +101,10 @@ func TestRecursiveRootTitleUnion(t *testing.T) {
 					t.Fatalf("parent %q offset %d limit %d: keys=%v total=%d exact=%t, want %v and exact total %d",
 						parent, offset, limit, got, page.Total, page.TotalExact, want, total)
 				}
+			}
+			read := func(ctx context.Context, v *core.User, parent string, offset, limit, total int, want ...core.RatingKey) {
+				t.Helper()
+				readSorted(ctx, v, parent, core.SortTitle, offset, limit, total, want...)
 			}
 			checkBudget := func(total int) int64 {
 				t.Helper()
@@ -122,6 +126,9 @@ func TestRecursiveRootTitleUnion(t *testing.T) {
 			read(ctx, owner, "31", 0, 10, 2, key(1), key(4))
 			read(ctx, owner, "32", 0, 10, 2, key(1), key(3))
 			read(ctx, limited, "", 0, 10, 2, key(1), key(3))
+			bounded := core.WithBoundedItemTotals(ctx)
+			readSorted(bounded, owner, "", core.SortReleased, 0, 2, 4, key(4), key(3))
+			readSorted(bounded, limited, "", core.SortReleased, 0, 10, 2, key(3), key(1))
 
 			for id := int64(6); id <= 550; id++ {
 				put(id, true, sourceA, sourceB)

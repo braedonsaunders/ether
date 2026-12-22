@@ -108,7 +108,8 @@ func (b *Broker) SwitchVersion(ctx context.Context, a frontend.SessionAccess, se
 	var chosen *core.ReleaseVariant
 	if isPlugin {
 		if b.deps.KindVersions != nil {
-			if variants, verr := b.deps.KindVersions(core.WithLiveApp(ctx, string(s.public.Protocol)), viewer, s.public.Item); verr == nil {
+			vctx := core.WithKindStereoPolicy(core.WithLiveApp(ctx, string(s.public.Protocol)), core.KindStereoPolicy{Client: caps})
+			if variants, verr := b.deps.KindVersions(vctx, viewer, s.public.Item); verr == nil {
 				for j := range variants {
 					if variants[j].ID == targetSelector || variants[j].Release.ID == targetSelector {
 						chosen = &variants[j]
@@ -346,7 +347,7 @@ func (b *Broker) SwitchVersion(ctx context.Context, a frontend.SessionAccess, se
 	// A carried rule choice can still be dropped by normal admission.
 	planReq.Intent.SubtitleSet = manualSubtitle
 	sourceChosenAt := b.deps.Now()
-	b.clearRememberedSDRViewport(&planReq.Intent.Options, ps.Resolution, title, viewer.ID)
+	b.clearRememberedSDRViewport(ctx, &planReq.Intent.Options, ps.Resolution, title, viewer.ID)
 	dec, originalChoice, err := b.admitWithClientCap(ps, &planReq, s.clientCap, func(source *core.PlaySession, req *frontend.PlanRequest) (core.Decision, error) {
 		return b.admitPlanReplacement(source, req, sessionID)
 	})

@@ -1,11 +1,9 @@
 package stremio
 
 import (
-	"context"
 	"errors"
 	"net/http"
 	"strings"
-	"time"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/caps"
@@ -161,15 +159,12 @@ func (i *instance) stream(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, map[string]any{"streams": []any{stream}})
 }
 
-// autoVersionLabelBudget bounds the version lookup for a stream answer; a
-// slow lookup drops the label, never the stream.
-const autoVersionLabelBudget = 1500 * time.Millisecond
-
 // autoVersionName is the name of the version Ether plays (the same label
 // Plex, Jellyfin and Emby show, "Auto · 1080p WEB-DL · DD+ 5.1"), or "" when no version is known yet.
+// It reads the stored versions on the request's own context: no provider
+// wait and no search, so no timer is needed to keep the answer prompt.
 func (i *instance) autoVersionName(r *http.Request, viewer *frontend.Viewer, device frontend.Device, key frontend.RatingKey) string {
-	ctx, cancel := context.WithTimeout(r.Context(), autoVersionLabelBudget)
-	defer cancel()
+	ctx := frontend.WithLocalResponse(i.host.Experience.NoProviderWait(r.Context()))
 	detail, err := i.host.Experience.Item(ctx, frontend.ItemRequest{Viewer: viewer, Device: device, Key: key})
 	if err != nil || len(detail.Versions) == 0 {
 		return ""

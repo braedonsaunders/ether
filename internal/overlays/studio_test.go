@@ -278,7 +278,7 @@ func TestStudioTopZoneNeverOverlapsAcrossAllPresets(t *testing.T) {
 					t.Fatalf("preset %s at %dpx overlaps: ribbon=%v quality=%v", p.ID, w, plan.ribbonRect, plan.qualityRect)
 				}
 			}
-			if p.ID != "clean_posters" {
+			if cfg.Quality && cfg.QualityStyle != QualityStyleOff {
 				if len(plan.qualityTokens) == 0 || plan.qualityTokens[0] != "4K" {
 					t.Fatalf("preset %s at %dpx missing resolution in quality mark: %+v", p.ID, w, plan.qualityTokens)
 				}
@@ -442,10 +442,10 @@ func TestStudioLocaleLeavingDateAndQualityDropOrder(t *testing.T) {
 		Frame:         &frameMark{Label: "Newly added"},
 	}
 	for _, p := range Presets() {
-		if p.ID == "clean_posters" {
+		cfg, _ := ApplyPreset(Settings{}, p.ID)
+		if !cfg.Quality || cfg.QualityStyle == QualityStyleOff {
 			continue
 		}
-		cfg, _ := ApplyPreset(Settings{}, p.ID)
 		plan, err := s.planTopZone(500, 750, elements, cfg, 1.0)
 		if err != nil {
 			t.Fatalf("%s: %v", p.ID, err)

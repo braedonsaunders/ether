@@ -56,6 +56,10 @@ func (s *Server) reportPlayResponseFailure(r *http.Request, status int, header h
 	if attempt.reported.Load() || status < 400 || r.Context().Err() != nil {
 		return
 	}
+	// Roku can probe seeking while the original progressive response plays.
+	if status == http.StatusRequestedRangeNotSatisfiable && header.Get("X-Ether-Media-Error") == "range_while_streaming" {
+		return
+	}
 	switch header.Get("X-Ether-Media-Error") {
 	case "preparing", "preparation_pending", "encoder_pending", "jobs_busy":
 		return

@@ -3,7 +3,9 @@ package debrid
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptrace"
 	"net/url"
@@ -275,19 +277,163 @@ func (t torBoxMediaTransport) RoundTrip(req *http.Request) (*http.Response, erro
 	return nil, &torBoxHostThrottle{origin, until}
 }
 
-func (e *Engine) doMediaRequest(hc *http.Client, req *http.Request) (*http.Response, error) {
-	if route, _ := req.Context().Value(providerMediaKey{}).(mediaRoute); route.key == config.DebridTorBox {
-		atConnection := e.ownedPrimary && (hc == e.hc || hc == e.hcReplay || req.Context().Value(speedDialKey{}) != nil) ||
-			e.ownedHedge && (hc == e.hedge || hc == e.hedgeReplay)
-		return e.torBoxMedia.client(hc, e.now, atConnection, e.noteMediaRequest).Do(req)
+type providerMediaCredentialKey struct{}
+type providerMediaRedirectKey struct{}
+
+type providerRedirectTransport struct {
+	next             http.RoundTripper
+	key, tokenTarget string
+	debrider         bool
+}
+
+type protectedMediaBody struct {
+	io.ReadCloser
+	ctx context.Context
+	key string
+}
+
+func (b protectedMediaBody) Read(p []byte) (n int, err error) {
+	n, err = b.ReadCloser.Read(p)
+	scrubProviderError(b.ctx, &err, b.key)
+	return n, err
+}
+
+func (b protectedMediaBody) Close() (err error) {
+	err = b.ReadCloser.Close()
+	scrubProviderError(b.ctx, &err, b.key)
+	return err
+}
+
+func (t providerRedirectTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if err := guardProviderURL(t.key, req.URL.String(), true); err != nil {
+		return nil, err
 	}
-	client := *hc
-	next := hc.Transport
+	out := req
+	redirected, _ := req.Context().Value(providerMediaRedirectKey{}).(bool)
+	if !redirected && t.tokenTarget != "" && req.URL.String() == t.tokenTarget {
+		out = req.Clone(req.Context())
+		if t.debrider {
+			out.URL.RawQuery = url.Values{"api_key": {t.key}}.Encode()
+		} else {
+			raw, ok := torBoxTokenSlot(t.tokenTarget, "", t.key)
+			if !ok || t.key == "" {
+				return nil, errProviderCredentialEcho
+			}
+			dest, err := url.Parse(raw)
+			if err != nil {
+				return nil, errMalformedProviderLink
+			}
+			out.URL = dest
+		}
+		out.Header.Del("Referer")
+	}
+	resp, err := t.next.RoundTrip(out)
+	if err != nil {
+		scrubProviderError(req.Context(), &err, t.key)
+	}
+	if resp != nil && out != req {
+		resp.Request = req
+	}
+	if resp != nil && resp.Body != nil && t.tokenTarget != "" {
+		resp.Body = protectedMediaBody{resp.Body, req.Context(), t.key}
+	}
+	if err == nil && resp != nil && resp.StatusCode/100 == 3 {
+		// The HTTP client parses Location before CheckRedirect. Reject
+		// malformed values here before net/http quotes them in errors.
+		if err := guardProviderURL("", resp.Header.Get("Location"), false); err != nil {
+			if resp.Body != nil {
+				resp.Body.Close()
+			}
+			return nil, errMalformedProviderLink
+		}
+	}
+	if resp != nil && t.key != "" {
+		for name, values := range resp.Header {
+			for _, v := range values {
+				if providerCredentialEcho(t.key, v) {
+					delete(resp.Header, name)
+					break
+				}
+			}
+		}
+		if providerCredentialEcho(t.key, resp.Status) {
+			resp.Status = http.StatusText(resp.StatusCode)
+		}
+	}
+	return resp, err
+}
+
+func providerMediaClient(client *http.Client, key, tokenTarget string) *http.Client {
+	wrapped := *client
+	if key != "" {
+		previous := wrapped.CheckRedirect
+		wrapped.CheckRedirect = func(next *http.Request, via []*http.Request) error {
+			next.Header.Del("Referer")
+			*next = *next.WithContext(context.WithValue(next.Context(), providerMediaRedirectKey{}, true))
+			if providerCredentialEcho(key, next.URL.String()) {
+				return http.ErrUseLastResponse
+			}
+			if previous != nil {
+				return previous(next, via)
+			}
+			if len(via) >= 10 {
+				return errors.New("stopped after 10 redirects")
+			}
+			return nil
+		}
+	}
+	next := wrapped.Transport
 	if next == nil {
 		next = defaultMediaTransport
 	}
-	client.Transport = mediaRequestLogger{next, e}
-	return client.Do(req)
+	wrapped.Transport = providerRedirectTransport{next: next, key: key, tokenTarget: tokenTarget}
+	return &wrapped
+}
+
+func (e *Engine) doMediaRequest(hc *http.Client, req *http.Request) (*http.Response, error) {
+	route, _ := req.Context().Value(providerMediaKey{}).(mediaRoute)
+	key, _ := req.Context().Value(providerMediaCredentialKey{}).(string)
+	if p, ok := req.Context().Value(torBoxMediaProofKey{}).(Payload); ok {
+		key = e.svc.torBoxTokenAccount(p)
+		if route.key != config.DebridTorBox || p.URL != req.URL.String() || !e.svc.verifyProviderLink(p, key) {
+			return nil, errProviderCredentialEcho
+		}
+	}
+	if err := guardProviderURL(key, req.URL.String(), true); err != nil {
+		return nil, err
+	}
+	client := *hc
+	if route.key == config.DebridTorBox {
+		atConnection := e.ownedPrimary && (hc == e.hc || hc == e.hcReplay || req.Context().Value(speedDialKey{}) != nil) ||
+			e.ownedHedge && (hc == e.hedge || hc == e.hedgeReplay)
+		client = *e.torBoxMedia.client(hc, e.now, atConnection, e.noteMediaRequest)
+	} else {
+		next := hc.Transport
+		if next == nil {
+			next = defaultMediaTransport
+		}
+		client.Transport = mediaRequestLogger{next, e}
+		if route.key == config.DebridDebrider {
+			authenticated, err := debriderMediaClient(&client, req, key)
+			if err != nil {
+				return nil, err
+			}
+			client = *authenticated
+		}
+	}
+	var tokenTarget string
+	if route.key == config.DebridTorBox {
+		tokenTarget, _ = req.Context().Value(torBoxTokenTargetKey{}).(string)
+	}
+	resp, err := providerMediaClient(&client, key, tokenTarget).Do(req)
+	if errors.Is(err, errMalformedProviderLink) {
+		return nil, errMalformedProviderLink
+	}
+	if err != nil {
+		err = sanitize(err)
+		scrubProviderError(req.Context(), &err, key)
+	}
+	return resp, err
 }
 
 func (e *Engine) torBoxHostPaused(provider, raw string) bool {

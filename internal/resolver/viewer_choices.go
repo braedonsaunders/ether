@@ -174,12 +174,12 @@ func VersionProfileLabel(p core.VersionProfile) string {
 	return strings.Join(parts, " ")
 }
 
-func (s *Service) profileMatchesRelease(p core.VersionProfile, rel core.Release) bool {
+func (s *Service) profileMatchesRelease(ctx context.Context, p core.VersionProfile, rel core.Release) bool {
 	if p.Height == 0 && p.DynamicRange == "" && p.SourceClass == "" {
 		return false
 	}
 	var probed *core.MediaInfo
-	if info, ok := s.probedMediaFor(rel); ok && !info.Estimated {
+	if info, ok := s.probedMediaIn(ctx, rel); ok && !info.Estimated {
 		probed = &info
 	}
 	rp := ProfileFromRelease(rel, probed)
@@ -360,7 +360,7 @@ func (s *Service) ViewerChoiceFor(userID int64, key core.RatingKey) (ViewerChoic
 
 // ViewerChoiceSummary returns the viewer's remembered choice metadata for a
 // title (preferring a title-level choice, then a show-level episode choice).
-func (s *Service) ViewerChoiceSummary(_ context.Context, viewer *core.Viewer, title *core.Title) (*core.ViewerChoiceSummary, error) {
+func (s *Service) ViewerChoiceSummary(ctx context.Context, viewer *core.Viewer, title *core.Title) (*core.ViewerChoiceSummary, error) {
 	if s == nil || viewer == nil || viewer.ID <= 0 || title == nil {
 		return nil, nil
 	}
@@ -368,7 +368,7 @@ func (s *Service) ViewerChoiceSummary(_ context.Context, viewer *core.Viewer, ti
 		active := !s.isBadRelease(vc.Release) && !s.recentlyFailedRelease(vc.Release) && !s.rejectedFor(title.Key, vc.Release)
 		label := VersionProfileLabel(vc.Profile)
 		if label == "" || releaseparse.DiscSourceLabel(vc.Release, "") != "" {
-			media, _ := s.probedMediaFor(vc.Release)
+			media, _ := s.probedMediaIn(ctx, vc.Release)
 			label = releaseparse.VersionQualityLabel(vc.Release, media)
 		}
 		return &core.ViewerChoiceSummary{
@@ -399,14 +399,14 @@ func (s *Service) ViewerChoiceSummary(_ context.Context, viewer *core.Viewer, ti
 // MatchViewerChoice finds the first release in releases matching the viewer's
 // remembered title choice, or (for episodes) remembered show profile. Returns
 // (-1, "") when no remembered choice applies or matches.
-func (s *Service) MatchViewerChoice(userID int64, title *core.Title, releases []core.Release) (int, string) {
+func (s *Service) MatchViewerChoice(ctx context.Context, userID int64, title *core.Title, releases []core.Release) (int, string) {
 	if s == nil || userID <= 0 || title == nil || len(releases) == 0 {
 		return -1, ""
 	}
 	if vc, ok := s.ViewerChoiceFor(userID, title.Key); ok && vc.Scope == "title" && vc.Release.ID != "" {
 		if !s.isBadRelease(vc.Release) && !s.recentlyFailedRelease(vc.Release) && !s.rejectedFor(title.Key, vc.Release) {
 			for i, rel := range releases {
-				if rel.ID == vc.Release.ID && !s.stereoRelease(rel) && !s.isBadRelease(rel) && !s.recentlyFailedRelease(rel) && !s.rejectedFor(title.Key, rel) {
+				if rel.ID == vc.Release.ID && !s.stereoRelease(ctx, rel) && !s.isBadRelease(rel) && !s.recentlyFailedRelease(rel) && !s.rejectedFor(title.Key, rel) {
 					return i, "title"
 				}
 			}
@@ -416,10 +416,10 @@ func (s *Service) MatchViewerChoice(userID int64, title *core.Title, releases []
 		if sk := showKeyForTitle(title); sk.Valid() {
 			if vc, ok := s.ViewerChoiceFor(userID, sk); ok && vc.Scope == "show" {
 				for i, rel := range releases {
-					if s.stereoRelease(rel) || s.isBadRelease(rel) || s.recentlyFailedRelease(rel) || s.rejectedFor(title.Key, rel) {
+					if s.stereoRelease(ctx, rel) || s.isBadRelease(rel) || s.recentlyFailedRelease(rel) || s.rejectedFor(title.Key, rel) {
 						continue
 					}
-					if s.profileMatchesRelease(vc.Profile, rel) {
+					if s.profileMatchesRelease(ctx, vc.Profile, rel) {
 						return i, "show"
 					}
 				}
@@ -429,7 +429,7 @@ func (s *Service) MatchViewerChoice(userID int64, title *core.Title, releases []
 	return -1, ""
 }
 
-func (s *Service) viewerTitleChoiceForResolve(req core.ResolveRequest, exclude map[string]bool) *ViewerChoice {
+func (s *Service) viewerTitleChoiceForResolve(ctx context.Context, req core.ResolveRequest, exclude map[string]bool) *ViewerChoice {
 	if s == nil || req.Title == nil || req.User == nil || req.User.ID <= 0 || req.Client.Download {
 		return nil
 	}
@@ -437,7 +437,7 @@ func (s *Service) viewerTitleChoiceForResolve(req core.ResolveRequest, exclude m
 		return nil
 	}
 	vc, ok := s.ViewerChoiceFor(req.User.ID, req.Title.Key)
-	if !ok || vc.Scope != "title" || vc.Release.ID == "" || s.stereoRelease(vc.Release) {
+	if !ok || vc.Scope != "title" || vc.Release.ID == "" || s.stereoRelease(ctx, vc.Release) {
 		return nil
 	}
 	if !rememberedVersionEligible(req.Client.Protocol, vc.Release) {
@@ -476,9 +476,9 @@ func (s *Service) viewerShowChoiceForResolve(req core.ResolveRequest) *ViewerCho
 // ActiveViewerChoiceRelease returns the concrete release ID for an active
 // viewer title choice when one applies to req, else "". Used by playback so
 // stale warm/resume entries do not shadow a newer remembered choice.
-func (s *Service) ActiveViewerChoiceRelease(req core.ResolveRequest) string {
-	if vc := s.viewerTitleChoiceForResolve(req, nil); vc != nil {
-		profile := s.ProfileForTitle(context.Background(), req.Client, req.User, req.Title)
+func (s *Service) ActiveViewerChoiceRelease(ctx context.Context, req core.ResolveRequest) string {
+	if vc := s.viewerTitleChoiceForResolve(ctx, req, nil); vc != nil {
+		profile := s.ProfileForTitle(ctx, req.Client, req.User, req.Title)
 		if releaseparse.EffectiveThreeDMode(profile.ThreeDMode, req.Client) != core.ThreeDOff {
 			return ""
 		}
@@ -489,8 +489,8 @@ func (s *Service) ActiveViewerChoiceRelease(req core.ResolveRequest) string {
 
 // viewerChoiceFlightKey isolates single-flight resolutions between viewers who
 // have different remembered title or show choices.
-func (s *Service) viewerChoiceFlightKey(req core.ResolveRequest) string {
-	if vc := s.viewerTitleChoiceForResolve(req, nil); vc != nil {
+func (s *Service) viewerChoiceFlightKey(ctx context.Context, req core.ResolveRequest) string {
+	if vc := s.viewerTitleChoiceForResolve(ctx, req, nil); vc != nil {
 		return "t:" + vc.Release.ID
 	}
 	if vc := s.viewerShowChoiceForResolve(req); vc != nil {
@@ -503,7 +503,7 @@ func rememberedVersionEligible(protocol core.Protocol, r core.Release) bool {
 	return protocol != "vela" || releaseparse.DiscBackupFormat(r.Name) == ""
 }
 
-func (s *Service) matchShowChoiceCandidates(vc *ViewerChoice, cands []candidate, protocol core.Protocol) []candidate {
+func (s *Service) matchShowChoiceCandidates(ctx context.Context, vc *ViewerChoice, cands []candidate, protocol core.Protocol) []candidate {
 	if vc == nil || len(cands) == 0 {
 		return nil
 	}
@@ -512,7 +512,7 @@ func (s *Service) matchShowChoiceCandidates(vc *ViewerChoice, cands []candidate,
 		if !rememberedVersionEligible(protocol, c.rel) || s.isBadRelease(c.rel) || s.recentlyFailedRelease(c.rel) {
 			continue
 		}
-		if s.profileMatchesRelease(vc.Profile, c.rel) {
+		if s.profileMatchesRelease(ctx, vc.Profile, c.rel) {
 			out = append(out, c)
 		}
 	}

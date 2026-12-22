@@ -44,9 +44,44 @@ func (f *Filter) WithPluginCatalogues(field string, sources []string) *Filter {
 	return out
 }
 
+// WithPluginDiscoveryScope adds a host-owned indexed catalogue predicate.
+// It is independent of viewer Rules and also applies to explicit searches.
+func (f *Filter) WithPluginDiscoveryScope(predicate string) *Filter {
+	if f.HasPluginDiscoveryScope() {
+		return f
+	}
+	out := &Filter{}
+	if f != nil {
+		*out = *f
+	}
+	out.pluginDiscoverySQL = predicate
+	return out
+}
+
+func (f *Filter) HasPluginDiscoveryScope() bool {
+	return f != nil && f.pluginDiscoverySQL != ""
+}
+
+func (f *Filter) hasPluginCatalogueScope() bool {
+	return f.pluginCatalogueSQL != "" || f.pluginDiscoverySQL != ""
+}
+
+func (f *Filter) pluginCataloguePredicate(policy string) string {
+	scope := policy
+	if f.pluginCatalogueSQL != "" {
+		scope = fmt.Sprintf(f.pluginCatalogueSQL, policy)
+	} else if f.pluginDiscoverySQL != "" {
+		scope = "(" + policy + ")"
+	}
+	if f.pluginDiscoverySQL != "" {
+		scope = "(" + scope + ") AND (" + f.pluginDiscoverySQL + ")"
+	}
+	return scope
+}
+
 // ForPluginCataloguePreview counts only items in the library's source pool.
 func (f *Filter) ForPluginCataloguePreview() *Filter {
-	if f == nil || f.pluginCatalogueSQL == "" {
+	if f == nil || !f.hasPluginCatalogueScope() {
 		return f
 	}
 	out := *f
@@ -56,10 +91,10 @@ func (f *Filter) ForPluginCataloguePreview() *Filter {
 
 // PluginCatalogueScope returns the selected source pool without applying rules.
 func (f *Filter) PluginCatalogueScope() (string, []any) {
-	if f == nil || f.pluginCatalogueSQL == "" {
+	if f == nil || !f.hasPluginCatalogueScope() {
 		return "1=1", nil
 	}
-	return fmt.Sprintf(f.pluginCatalogueSQL, "1=1"), f.pluginCatalogueArgs
+	return f.pluginCataloguePredicate("1=1"), f.pluginCatalogueArgs
 }
 
 // PluginSQLHidden compiles the same ordered policy against plugin_items AS i.
@@ -77,8 +112,8 @@ func (f *Filter) PluginSQLHiddenForViewer(typ core.MediaType, fields map[string]
 	bound := f.bindPluginViewer(viewerID)
 	q, args := bound.SQLHiddenForType(typ)
 	q = pluginSQL(q, typ, fields)
-	if f.pluginCatalogueSQL != "" {
-		q = "NOT (" + fmt.Sprintf(f.pluginCatalogueSQL, "NOT ("+q+")") + ")"
+	if f.hasPluginCatalogueScope() {
+		q = "NOT (" + f.pluginCataloguePredicate("NOT ("+q+")") + ")"
 		args = append(append([]any{}, f.pluginCatalogueArgs...), args...)
 		if f.pluginCataloguePreview {
 			scope, scopeArgs := f.PluginCatalogueScope()
@@ -99,8 +134,8 @@ func (f *Filter) PluginSQLShownForViewer(typ core.MediaType, fields map[string]s
 	bound := f.bindPluginViewer(viewerID)
 	q, args := bound.SQLShownForType(typ)
 	q = pluginSQL(q, typ, fields)
-	if f.pluginCatalogueSQL != "" {
-		q = fmt.Sprintf(f.pluginCatalogueSQL, q)
+	if f.hasPluginCatalogueScope() {
+		q = f.pluginCataloguePredicate(q)
 		args = append(append([]any{}, f.pluginCatalogueArgs...), args...)
 	}
 	return q, args
@@ -569,11 +604,6 @@ func pluginSQL(q string, typ core.MediaType, fields map[string]string) string {
 	return q
 }
 
-// PluginCatchCountsSQL counts the first matching rule for each plugin item.
-func (f *Filter) PluginCatchCountsSQL(typ core.MediaType, fields map[string]string) (string, []any) {
-	return f.PluginCatchCountsSQLForViewer(typ, fields, 0)
-}
-
 // PluginCatchCountsSQLForViewer counts the first matching rule for each plugin
 // item, binding viewer-state conditions whose userId is 0 to viewerID.
 func (f *Filter) PluginCatchCountsSQLForViewer(typ core.MediaType, fields map[string]string, viewerID int64) (string, []any) {
@@ -726,7 +756,7 @@ func (f *Filter) PluginOnlyScoreFloor() (float64, bool) {
 	if f.Passive() {
 		return 0, true
 	}
-	if f.pluginCatalogueSQL != "" || f.movieFallback != "hide" || f.showFallback != "hide" || len(f.rules) != 1 {
+	if f.hasPluginCatalogueScope() || f.movieFallback != "hide" || f.showFallback != "hide" || len(f.rules) != 1 {
 		return 0, false
 	}
 	r := f.rules[0]

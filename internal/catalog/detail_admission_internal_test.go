@@ -84,6 +84,86 @@ func TestTierCopyFailureKeepsCanonicalAndResumes(t *testing.T) {
 	}
 }
 
+func TestPausedSQLiteTierStagingRefusesMove(t *testing.T) {
+	c := admissionCatalog(t)
+	ctx := t.Context()
+	key := core.MovieKey(1)
+	if err := c.UpsertTitle(ctx, core.Title{Key: key, Type: core.TypeMovie, Title: "Still serving"}, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.setMeta(ctx, tierMetaArmed, "1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.tierPrepareCopy(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.SetTierMigrationPaused(ctx, true); err != nil {
+		t.Fatal(err)
+	}
+	start, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	if _, err := store.OpenOnlineMove(start, store.OnlineMoveOptions{Source: c.db, TargetURL: "invalid"}); !errors.Is(err, store.ErrMoveTierStaged) || !errors.Is(err, store.ErrMoveUpgradePending) {
+		t.Fatalf("staged, paused tier migration should stop the move before opening the destination: %v", err)
+	}
+	if made, err := store.MoveCaptureInstalled(ctx, c.db); err != nil || made || c.getMeta(ctx, tierMetaPhase) != "copy" || !c.TierMigrationStatus(ctx).Paused {
+		t.Fatalf("refusal changed the source or its pause: capture=%v err=%v status=%+v", made, err, c.TierMigrationStatus(ctx))
+	}
+	var title string
+	if err := c.db.QueryRowContext(ctx, `SELECT title FROM catalog_titles WHERE key=?`, key).Scan(&title); err != nil || title != "Still serving" {
+		t.Fatalf("refusal changed the live catalogue: %q, %v", title, err)
+	}
+}
+
+func TestSQLiteTierYieldsToAnActiveMove(t *testing.T) {
+	target, ok := store.NewTestPostgresTarget(t)
+	if !ok {
+		t.Skip(store.TestPostgresEnv + " is not set")
+	}
+	c := admissionCatalog(t)
+	ctx := t.Context()
+	if err := c.UpsertTitle(ctx, core.Title{Key: core.MovieKey(2), Type: core.TypeMovie, Title: "Copied while paused"}, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.setMeta(ctx, tierMetaArmed, "1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.SetTierMigrationPaused(ctx, true); err != nil {
+		t.Fatal(err)
+	}
+	m, err := store.OpenOnlineMove(ctx, store.OnlineMoveOptions{Source: c.db, TargetURL: target})
+	if err != nil {
+		t.Fatalf("owner pause without staging should allow the move: %v", err)
+	}
+	t.Cleanup(m.Close)
+	if err := c.SetTierMigrationPaused(ctx, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.migrateTiers(ctx); !errors.Is(err, store.ErrMoveTableRebuildDeferred) {
+		t.Fatalf("tier migration should yield after the owner resumes it: %v", err)
+	}
+	if err := c.tierPrepareCopy(ctx); !errors.Is(err, store.ErrMoveTableRebuildDeferred) {
+		t.Fatalf("preparation should leave the catalogue alone: %v", err)
+	}
+	if _, _, err := c.tierCopyBatch(ctx, nil, nil, 1, nil, nil); !errors.Is(err, store.ErrMoveTableRebuildDeferred) {
+		t.Fatalf("copy batch should leave the catalogue alone: %v", err)
+	}
+	if err := c.tierSwap(ctx, &TierMigration{}); !errors.Is(err, store.ErrMoveTableRebuildDeferred) {
+		t.Fatalf("exchange should leave the catalogue alone: %v", err)
+	}
+	if c.getMeta(ctx, tierMetaPhase) != "" || c.getMeta(ctx, tierMetaCursor) != "" || c.getMeta(ctx, tierMetaIndex) != "" {
+		t.Fatal("tier work changed SQLite-only progress during the move")
+	}
+	if err := m.Run(ctx); err != nil {
+		t.Fatalf("the move should complete its copy and verification: %v", err)
+	}
+	if err := m.Abort(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.tierPrepareCopy(ctx); err != nil || c.getMeta(ctx, tierMetaPhase) != "copy" {
+		t.Fatalf("the tier migration could not resume after capture was removed: %v", err)
+	}
+}
+
 // Without a transaction execution budget, a real detail transaction blocks a
 // queued viewer even though the viewer only needs a single short write.
 func TestDetailUnbudgetedTransactionRejectsViewer(t *testing.T) {

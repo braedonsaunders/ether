@@ -6,11 +6,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/reqmemo"
 	"github.com/braedonsaunders/ether/internal/handles/capability"
 	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/viewerpolicy"
@@ -26,9 +28,11 @@ func (s *Receipts) issueBatchChecked(ctx context.Context, viewer *core.User, dev
 	ctx = core.WithCatalogViewer(ctx, viewer)
 	for attempt := 0; ; attempt++ {
 		tokens, err := s.issueBatchAttempt(ctx, viewer, device, protocol, subjects, current, fence)
+		// Once receipts are issued, retrying a sink error could count an
+		// already recorded delivery twice.
 		// A bootstrap proof is fixed to the visit. The outer assembly must
 		// restart to observe the new epoch.
-		if !errors.Is(err, viewerpolicy.ErrChanged) || attempt == 1 || ctx.Err() != nil ||
+		if tokens != nil || !errors.Is(err, viewerpolicy.ErrChanged) || attempt == 1 || ctx.Err() != nil ||
 			(viewer != nil && bootstrapProofFor(ctx, viewer.ID) != nil) {
 			return tokens, err
 		}
@@ -36,6 +40,9 @@ func (s *Receipts) issueBatchChecked(ctx context.Context, viewer *core.User, dev
 }
 
 func (s *Receipts) issueBatchAttempt(ctx context.Context, viewer *core.User, device core.Device, protocol core.Protocol, subjects []ReceiptSubject, current func() bool, fence func(context.Context, *sql.Tx) error) ([]string, error) {
+	if !reqmemo.Active(ctx) {
+		ctx = reqmemo.With(ctx)
+	}
 	ctx = core.WithCatalogViewer(ctx, viewer)
 	if s.opts.PolicyLease != nil {
 		release, err := s.opts.PolicyLease(ctx)
@@ -57,7 +64,6 @@ func (s *Receipts) issueBatchAttempt(ctx context.Context, viewer *core.User, dev
 		return nil, viewerpolicy.ErrChanged
 	}
 	snapshots := make([]string, len(subjects))
-	encoded := make(map[*core.NeutralImpression]string)
 	for i, subject := range subjects {
 		if subject.Kind == "" || subject.ID == "" {
 			return nil, ErrReceipt
@@ -66,16 +72,15 @@ func (s *Receipts) issueBatchAttempt(ctx context.Context, viewer *core.User, dev
 			if !snapshotMatches(subject, imp) || len(imp.Items) > 1000 || len(imp.Entries) > 1000 || len(imp.Placement) > 128 || len(imp.ViewID) > 512 || len(imp.RowID) > 512 || len(imp.Kind) > 512 || len(imp.Title) > 2048 {
 				return nil, ErrReceipt
 			}
-			value, ok := encoded[imp]
-			if !ok {
-				b, err := json.Marshal(imp)
-				if err != nil || len(b) > 32768 {
-					return nil, ErrReceipt
-				}
-				value = string(b)
-				encoded[imp] = value
+			sealed := *imp
+			if subject.Kind != "row" {
+				sealed = entryImpression(subject, imp)
 			}
-			snapshots[i] = value
+			b, err := json.Marshal(sealed)
+			if err != nil || len(b) > 32768 {
+				return nil, ErrReceipt
+			}
+			snapshots[i] = string(b)
 		}
 	}
 	active, err := bootstrapActive(ctx, s.opts.Active, viewer.ID)
@@ -147,8 +152,21 @@ func (s *Receipts) issueBatchAttempt(ctx context.Context, viewer *core.User, dev
 	expires := s.opts.Now().Add(s.opts.TTL).Unix()
 	if s.seal != nil {
 		binding := receiptBinding(viewerID, device.ID, protocol)
+		var deliveries []ReceiptSubject
+		var recordErr error
 		for i, subject := range subjects {
-			tokens[i], err = s.sealReceipt(receiptToken{expires, generation, subject.Kind, subject.ID, string(subject.Purpose), subject.Rank, snapshots[i]}, binding)
+			if subject.delivered {
+				if s.opts.AllowedAction(ctx, active, device, protocol, subject, frontend.RowImpression) {
+					deliveries = append(deliveries, subject)
+				} else {
+					subject.delivered = false
+					recordErr = ErrReceipt
+				}
+			}
+			tokens[i], err = s.sealReceipt(receiptToken{
+				Expires: expires, Generation: generation, Kind: subject.Kind, ID: subject.ID,
+				Purpose: string(subject.Purpose), Rank: subject.Rank, Snapshot: snapshots[i], Delivered: subject.delivered,
+			}, binding)
 			if err != nil {
 				return nil, err
 			}
@@ -163,7 +181,13 @@ func (s *Receipts) issueBatchAttempt(ctx context.Context, viewer *core.User, dev
 			}
 			return nil, viewerpolicy.ErrChanged
 		}
-		return tokens, nil
+		// One server delivery owns the impression. Its private play receipt
+		// needs no impression claim, and retries before this fence record nothing.
+		interaction := frontend.RowInteraction{Device: device, Protocol: protocol, Kind: frontend.RowImpression}
+		for _, subject := range deliveries {
+			recordErr = errors.Join(recordErr, s.recordInteraction(ctx, active, interaction, subject))
+		}
+		return tokens, recordErr
 	}
 	if current != nil && !current() {
 		return nil, ErrRowViewStale
@@ -506,4 +530,27 @@ func (s *Receipts) receiptsLive(ctx context.Context, viewer int64, device string
 	var count int
 	err = s.opts.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM experience_receipts WHERE viewer_id=? AND device_id=? AND protocol=? AND expires>? AND hash IN (`+source+`)`, viewer, device, string(protocol), s.opts.Now().Unix(), string(b)).Scan(&count)
 	return count+verified == len(tokens), err
+}
+
+// entryImpression is the snapshot a card's receipt carries: its row's
+// context and that one entry at its place in the row. Only the row's own
+// receipt holds every entry. Redeeming a card checks and records just that
+// card (RowInteractionPolicy.Allowed, RecordNeutralEntryImpression), and
+// sealing the whole row into each of its cards made a page's receipts grow
+// with the square of its row length. The caller has matched subject to imp.
+func entryImpression(subject ReceiptSubject, imp *core.NeutralImpression) core.NeutralImpression {
+	out := *imp
+	out.Entries, out.Items, out.EntryOffset = nil, nil, 0
+	for n, entry := range imp.Entries {
+		if entry.Kind != subject.Kind || subject.ID != imp.RowID+"/"+entry.Kind+"/"+entry.ID {
+			continue
+		}
+		out.Entries = []core.NeutralEntryRef{entry}
+		out.EntryOffset = imp.EntryOffset + n
+		if key, err := core.ParseRatingKey(entry.ID); err == nil && slices.Contains(imp.Items, key) {
+			out.Items = []core.RatingKey{key}
+		}
+		break
+	}
+	return out
 }

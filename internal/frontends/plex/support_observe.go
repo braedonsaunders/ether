@@ -102,7 +102,7 @@ func (s *Server) observePlaybackDecision(ctx context.Context, pr *Request, p *pl
 		Chooser:            tr.Chooser,
 		ChosenRelease:      tr.ChosenVersion,
 		RequestedPartID:    p.requestedPart,
-		Variants:           s.playbackVariants(pr, p.key, tr, requested, p.requestedPart),
+		Variants:           s.playbackVariants(ctx, pr, p.key, tr, requested, p.requestedPart),
 	}
 	for _, c := range tr.Candidates {
 		pb.Candidates = append(pb.Candidates, frontend.DiagnosticPlaybackCandidate{
@@ -119,7 +119,7 @@ func (s *Server) observePlaybackDecision(ctx context.Context, pr *Request, p *pl
 	s.svc().support.Observe(ev)
 }
 
-func (s *Server) playbackVariants(pr *Request, key frontend.RatingKey, tr frontend.DecisionTrace, requested string, requestedPart int64) []frontend.DiagnosticPlaybackVariant {
+func (s *Server) playbackVariants(ctx context.Context, pr *Request, key frontend.RatingKey, tr frontend.DecisionTrace, requested string, requestedPart int64) []frontend.DiagnosticPlaybackVariant {
 	if pr == nil || pr.User == nil || s.playIDs == nil {
 		return nil
 	}
@@ -139,8 +139,7 @@ func (s *Server) playbackVariants(pr *Request, key frontend.RatingKey, tr fronte
 		for _, id := range ids[1:] {
 			refs = append(refs, frontend.VariantRef{Key: key, ReleaseID: id})
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), optionalPlexReadBudget)
-		defer cancel()
+		// The registry read is local: it runs on the request's context.
 		parts, _ = s.variantIDs.shared.ReadIDs(ctx, refs)
 	}
 	out := make([]frontend.DiagnosticPlaybackVariant, 0, len(ids))

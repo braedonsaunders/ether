@@ -339,6 +339,10 @@ func (c *reviewCollections) VisitOwned(ctx context.Context, u *core.User, typ co
 	if err != nil || stopped {
 		return false, err
 	}
+	if core.RequestedCollectionListOptions(ctx).ServerOnly {
+		// Year in Review belongs to the viewer's profile.
+		return franchises, nil
+	}
 	_, err = visit(c.withReviews(ctx, u, typ, nil))
 	return franchises, err
 }
@@ -776,4 +780,38 @@ func (c *reviewCollections) VisitCollectionMemberPages(ctx context.Context, u *c
 		}
 	}
 	return batch.VisitCollectionMemberPages(ctx, u, baseKeys, size, visit)
+}
+
+// Bounded collection reads (Silo /api/v2/collections and collection pages)
+// go to the base service: a Year in Review card is not a personal smart
+// collection, so the wrapper adds nothing here. Without these the experience
+// cannot see the base's read source and every read answers "not available".
+type collectionReadBase interface {
+	PersonalCollectionKeysAfter(context.Context, *core.User, int64, int) ([]core.RatingKey, error)
+	CollectionReadHeaders(context.Context, *core.User, []core.RatingKey, bool) (map[core.RatingKey]*core.Collection, error)
+	CollectionReadPage(context.Context, *core.User, core.RatingKey, int64, int, int) ([]core.CollectionCardMember, string, error)
+}
+
+func (c *reviewCollections) PersonalCollectionKeysAfter(ctx context.Context, u *core.User, after int64, limit int) ([]core.RatingKey, error) {
+	source, ok := c.base.(collectionReadBase)
+	if !ok {
+		return nil, core.ErrNotAvailable
+	}
+	return source.PersonalCollectionKeysAfter(ctx, u, after, limit)
+}
+
+func (c *reviewCollections) CollectionReadHeaders(ctx context.Context, u *core.User, keys []core.RatingKey, count bool) (map[core.RatingKey]*core.Collection, error) {
+	source, ok := c.base.(collectionReadBase)
+	if !ok {
+		return nil, core.ErrNotAvailable
+	}
+	return source.CollectionReadHeaders(ctx, u, keys, count)
+}
+
+func (c *reviewCollections) CollectionReadPage(ctx context.Context, u *core.User, key core.RatingKey, after int64, offset, limit int) ([]core.CollectionCardMember, string, error) {
+	source, ok := c.base.(collectionReadBase)
+	if !ok {
+		return nil, "", core.ErrNotAvailable
+	}
+	return source.CollectionReadPage(ctx, u, key, after, offset, limit)
 }

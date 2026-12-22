@@ -137,3 +137,39 @@ func LiveTVPlaybackMessage(code, stage string, languages ...string) string {
 		return ""
 	}
 }
+
+// Owner-facing only, in playbackErrorLocaleMatcher order: a public playback
+// host the owner allows for one source with its Playback CDN domains.
+var liveTVPlaybackCDNDeniedText = [...]string{
+	"This channel plays from an address its source doesn't allow yet. To allow it, add it to Playback CDN domains in this source's settings.",
+	"Dieser Sender wird von einer Adresse abgespielt, die seine Quelle noch nicht erlaubt. Füge sie in den Einstellungen dieser Quelle unter „CDN-Domains für die Wiedergabe“ hinzu, um sie zu erlauben.",
+	"Este canal se reproduce desde una dirección que su fuente aún no permite. Para permitirla, añádela a «Dominios CDN de reproducción» en los ajustes de esta fuente.",
+	"Cette chaîne est lue depuis une adresse que sa source n’autorise pas encore. Pour l’autoriser, ajoutez-la à « Domaines CDN de lecture » dans les réglages de cette source.",
+	"Questo canale viene riprodotto da un indirizzo che la sua sorgente non consente ancora. Per consentirlo, aggiungilo a «Domini CDN per la riproduzione» nelle impostazioni di questa sorgente.",
+	"このチャンネルは、ソースでまだ許可されていないアドレスから再生されます。許可するには、このソースの設定の「再生用 CDN ドメイン」に追加してください。",
+	"이 채널은 소스에서 아직 허용하지 않은 주소에서 재생됩니다. 허용하려면 이 소스 설정의 \"재생용 CDN 도메인\"에 추가하세요.",
+	"Dit kanaal speelt af vanaf een adres dat de bron nog niet toestaat. Voeg het toe aan ‘CDN-domeinen voor afspelen’ in de instellingen van deze bron om het toe te staan.",
+	"Denne kanalen spilles av fra en adresse kilden ikke tillater ennå. Legg den til i «CDN-domener for avspilling» i innstillingene for denne kilden for å tillate den.",
+	"Ten kanał jest odtwarzany z adresu, na który jego źródło jeszcze nie zezwala. Aby na niego zezwolić, dodaj go do „Domeny CDN do odtwarzania” w ustawieniach tego źródła.",
+	"Este canal é reproduzido de um endereço que a origem ainda não permite. Para permitir, adicione-o em \"Domínios CDN para reprodução\" nas configurações desta origem.",
+	"Этот канал воспроизводится с адреса, который его источник пока не разрешает. Чтобы разрешить его, добавьте его в «Домены CDN для воспроизведения» в настройках этого источника.",
+	"Den här kanalen spelas upp från en adress som källan inte tillåter ännu. Lägg till den i ”CDN-domäner för uppspelning” i källans inställningar för att tillåta den.",
+	"Bu kanal, kaynağının henüz izin vermediği bir adresten oynatılıyor. İzin vermek için bu kaynağın ayarlarındaki \"Oynatma için CDN alan adları\" alanına ekleyin.",
+	"Цей канал відтворюється з адреси, яку його джерело ще не дозволяє. Щоб дозволити її, додайте її до «Домени CDN для відтворення» у налаштуваннях цього джерела.",
+	"此频道从其来源尚未允许的地址播放。如需允许，请将其添加到此来源设置中的“播放 CDN 域名”。",
+	"此頻道從其來源尚未允許的位址播放。若要允許，請將其新增至此來源設定中的「播放 CDN 網域」。",
+	"Denne kanal afspilles fra en adresse, som kilden endnu ikke tillader. Tilføj den under “CDN-domæner til afspilning” i kildens indstillinger for at tillade den.",
+	"Tämä kanava toistetaan osoitteesta, jota sen lähde ei vielä salli. Salli se lisäämällä se tämän lähteen asetusten kohtaan ”Toiston CDN-verkkotunnukset”.",
+	"Tento kanál se přehrává z adresy, kterou jeho zdroj zatím nepovoluje. Chcete-li ji povolit, přidejte ji do „Domény CDN pro přehrávání“ v nastavení tohoto zdroje.",
+}
+
+// LiveTVPlaybackCDNDeniedMessage tells the owner where to allow a blocked
+// public playback host: the source's Playback CDN domains, not the plugin's
+// approved addresses. Never send it to viewers.
+func LiveTVPlaybackCDNDeniedMessage(host string, languages ...string) string {
+	_, locale := language.MatchStrings(playbackErrorLocaleMatcher, languages...)
+	if host != "" {
+		return host + " — " + liveTVPlaybackCDNDeniedText[locale]
+	}
+	return liveTVPlaybackCDNDeniedText[locale]
+}

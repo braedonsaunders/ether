@@ -193,57 +193,59 @@ func (s *Service) playShareKey(ctx context.Context, req core.ResolveRequest, pro
 		userSubs = req.User.SubtitleLanguages
 	}
 	payload := struct {
-		Profile               core.QualityProfile `json:"p"`
-		Caps                  core.ClientCaps     `json:"c"`
-		QualityRuleMaxHeight  int                 `json:"qmh,omitempty"`
-		QualityRuleMaxBitrate int                 `json:"qmb,omitempty"`
-		UploadBudgetCap       int                 `json:"ubc,omitempty"`
-		BroadcastBitrate      int                 `json:"bb,omitempty"`
-		DeviceMaxHeight       int                 `json:"dmh,omitempty"`
-		DeviceMaxHeightKnown  bool                `json:"dmhk,omitempty"`
-		DVProfilesForced      bool                `json:"dvf,omitempty"`
-		ForcedOverrideApplied bool                `json:"foa,omitempty"`
-		MobileAuto            bool                `json:"ma,omitempty"`
-		VideoOff              bool                `json:"vo,omitempty"`
-		ClientDeliveryBudget  int                 `json:"cdb,omitempty"`
-		PreferVideoCodec      string              `json:"pvc,omitempty"`
-		RecoveryMaxHeight     int                 `json:"rmh,omitempty"`
-		PresentedAudio        []string            `json:"pa,omitempty"`
-		WantedAudio           []string            `json:"wa,omitempty"`
-		AcceptedAudio         []string            `json:"aa,omitempty"`
-		WantedSubtitles       []string            `json:"ws,omitempty"`
-		UserAudio             []string            `json:"ua,omitempty"`
-		UserSubtitles         []string            `json:"us,omitempty"`
-		PrefersOriginalAudio  bool                `json:"poa,omitempty"`
-		RouteOnly             bool                `json:"ro,omitempty"`
-		RouteFallback         bool                `json:"rf,omitempty"`
-		RoutePreferLocal      bool                `json:"rpl,omitempty"`
+		Profile                core.QualityProfile `json:"p"`
+		Caps                   core.ClientCaps     `json:"c"`
+		QualityRuleMaxHeight   int                 `json:"qmh,omitempty"`
+		QualityRuleMaxBitrate  int                 `json:"qmb,omitempty"`
+		UploadBudgetCap        int                 `json:"ubc,omitempty"`
+		BroadcastBitrate       int                 `json:"bb,omitempty"`
+		BroadcastPreloadHeight int                 `json:"bpr,omitempty"`
+		DeviceMaxHeight        int                 `json:"dmh,omitempty"`
+		DeviceMaxHeightKnown   bool                `json:"dmhk,omitempty"`
+		DVProfilesForced       bool                `json:"dvf,omitempty"`
+		ForcedOverrideApplied  bool                `json:"foa,omitempty"`
+		MobileAuto             bool                `json:"ma,omitempty"`
+		VideoOff               bool                `json:"vo,omitempty"`
+		ClientDeliveryBudget   int                 `json:"cdb,omitempty"`
+		PreferVideoCodec       string              `json:"pvc,omitempty"`
+		RecoveryMaxHeight      int                 `json:"rmh,omitempty"`
+		PresentedAudio         []string            `json:"pa,omitempty"`
+		WantedAudio            []string            `json:"wa,omitempty"`
+		AcceptedAudio          []string            `json:"aa,omitempty"`
+		WantedSubtitles        []string            `json:"ws,omitempty"`
+		UserAudio              []string            `json:"ua,omitempty"`
+		UserSubtitles          []string            `json:"us,omitempty"`
+		PrefersOriginalAudio   bool                `json:"poa,omitempty"`
+		RouteOnly              bool                `json:"ro,omitempty"`
+		RouteFallback          bool                `json:"rf,omitempty"`
+		RoutePreferLocal       bool                `json:"rpl,omitempty"`
 	}{
-		Profile:               profile,
-		Caps:                  caps,
-		QualityRuleMaxHeight:  req.Client.QualityRuleMaxHeight,
-		QualityRuleMaxBitrate: req.Client.QualityRuleMaxBitrateKbps,
-		UploadBudgetCap:       req.Client.UploadBudgetCapKbps,
-		BroadcastBitrate:      req.Client.BroadcastBitrateKbps,
-		DeviceMaxHeight:       req.Client.DeviceMaxHeight,
-		DeviceMaxHeightKnown:  req.Client.DeviceMaxHeightCaptured,
-		DVProfilesForced:      req.Client.DVProfilesForced,
-		ForcedOverrideApplied: req.Client.ForcedOverrideApplied,
-		MobileAuto:            mobileAuto(req.Client),
-		VideoOff:              videoOff,
-		ClientDeliveryBudget:  req.ClientDeliveryBudgetKbps,
-		PreferVideoCodec:      req.PreferVideoCodec,
-		RecoveryMaxHeight:     req.RecoveryMaxHeight,
-		PresentedAudio:        req.PresentedAudioLanguages,
-		WantedAudio:           wantedAudio(profile, req.User, lang),
-		AcceptedAudio:         acceptedAudio(profile, req.User, lang, req.Title),
-		WantedSubtitles:       wantedSubtitles(req.User),
-		UserAudio:             userAudio,
-		UserSubtitles:         userSubs,
-		PrefersOriginalAudio:  releasepolicy.PrefersOriginalAudio(profile, req.User),
-		RouteOnly:             routeOnly,
-		RouteFallback:         routeFallback,
-		RoutePreferLocal:      routePreferLocal,
+		Profile:                profile,
+		Caps:                   caps,
+		QualityRuleMaxHeight:   req.Client.QualityRuleMaxHeight,
+		QualityRuleMaxBitrate:  req.Client.QualityRuleMaxBitrateKbps,
+		UploadBudgetCap:        req.Client.UploadBudgetCapKbps,
+		BroadcastBitrate:       req.Client.BroadcastBitrateKbps,
+		BroadcastPreloadHeight: req.Client.ChannelPreloadMaxHeight(),
+		DeviceMaxHeight:        req.Client.DeviceMaxHeight,
+		DeviceMaxHeightKnown:   req.Client.DeviceMaxHeightCaptured,
+		DVProfilesForced:       req.Client.DVProfilesForced,
+		ForcedOverrideApplied:  req.Client.ForcedOverrideApplied,
+		MobileAuto:             mobileAuto(req.Client),
+		VideoOff:               videoOff,
+		ClientDeliveryBudget:   req.ClientDeliveryBudgetKbps,
+		PreferVideoCodec:       req.PreferVideoCodec,
+		RecoveryMaxHeight:      req.RecoveryMaxHeight,
+		PresentedAudio:         req.PresentedAudioLanguages,
+		WantedAudio:            wantedAudio(profile, req.User, lang),
+		AcceptedAudio:          acceptedAudio(profile, req.User, lang, req.Title),
+		WantedSubtitles:        wantedSubtitles(req.User),
+		UserAudio:              userAudio,
+		UserSubtitles:          userSubs,
+		PrefersOriginalAudio:   releasepolicy.PrefersOriginalAudio(profile, req.User),
+		RouteOnly:              routeOnly,
+		RouteFallback:          routeFallback,
+		RoutePreferLocal:       routePreferLocal,
 	}
 	raw, _ := json.Marshal(payload)
 	sum := sha256.Sum256(raw)
@@ -1041,11 +1043,21 @@ func (p *searchPreparation) recoverSearchPanic(operation string, report func(err
 
 func (p *searchPreparation) searchLive(ctx context.Context, indexer core.StreamingIndexer, req core.SearchRequest, ls *liveSearch) ([]core.Release, bool, error) {
 	defer p.reportPreferredDebridHold()
+	autoTap := !p.disabled && core.PlexTapPreparation(ctx) && playbackSearch(ctx) &&
+		core.IsAutoVersionSelector(p.req.Prefer) && !p.req.PreferredOnly
 	var round *sourceRound
-	onArrived := func(batch []core.Release) {
+	onArrived := func(searchCtx context.Context, batch []core.Release) {
 		defer p.recoverSearchPanic("publish arriving sources", nil)
 		batch = p.svc.stripNativeLocalFiles(batch)
 		if len(batch) == 0 {
+			return
+		}
+		if autoTap {
+			// The private Auto slate can be ranked and checked while the
+			// search worker waits to publish the batch's selectable Parts.
+			round.noteRows(batch)
+			p.arrived(batch)
+			ls.publishBatch(searchCtx, p.svc, batch)
 			return
 		}
 		ls.add(p.svc, batch)
@@ -1053,7 +1065,7 @@ func (p *searchPreparation) searchLive(ctx context.Context, indexer core.Streami
 		p.arrived(batch)
 	}
 	if p.disabled {
-		r, e := indexer.SearchWith(ctx, req, onArrived)
+		r, e := indexer.SearchWith(ctx, req, func(batch []core.Release) { onArrived(ctx, batch) })
 		return p.svc.stripNativeLocalFiles(filterOutPlaceholders(r)), false, e
 	}
 	// Detach from Play cancel so a first healthy hit can start while the
@@ -1097,9 +1109,9 @@ func (p *searchPreparation) searchLive(ctx context.Context, indexer core.Streami
 				done <- answer{err: err}
 			}
 		})
-		r, cutoff, e := p.searchPlaybackSources(searchCtx, indexer, req, onArrived)
+		r, cutoff, e := p.searchPlaybackSources(searchCtx, indexer, req, func(batch []core.Release) { onArrived(searchCtx, batch) })
 		r = p.svc.stripNativeLocalFiles(filterOutPlaceholders(r))
-		var norm []core.Release
+		var norm, published []core.Release
 		if e == nil && searchCtx.Err() == nil && !ls.isCanceled() {
 			norm = p.svc.normalizeSearchResults(req, r)
 		}
@@ -1112,14 +1124,14 @@ func (p *searchPreparation) searchLive(ctx context.Context, indexer core.Streami
 				if incomplete && cutoff {
 					scope = p.shareKey
 				}
-				p.svc.publishSearchAnswer(ctx, ls, searchCacheEntry{
+				published = p.svc.publishSearchAnswer(ctx, ls, searchCacheEntry{
 					req: req, results: norm, private: core.PrivateHashesFrom(searchCtx).Hashes(),
 					incomplete: incomplete, incompleteScope: scope, gapUntil: gapUntil,
 				})
 			}
 			finished = true
 		}()
-		p.svc.finishLiveSearch(ls, norm)
+		p.svc.finishLiveSearch(ls, published)
 		done <- answer{r, e}
 		sent = true
 		if searchCtx.Err() == nil && !ls.isCanceled() {
@@ -1166,15 +1178,34 @@ func (p *searchPreparation) searchLive(ctx context.Context, indexer core.Streami
 				ls.markKeepRunning()
 				p.svc.logger().Info(why, "candidates", len(ready), "elapsed", time.Since(p.firstArrival()),
 					"pending_sources", round.recordHandoff())
-				publishMu.Lock()
-				if !finished && (core.SeasonLookupFrom(ctx) == nil || req.Type != core.TypeEpisode || req.Episode <= 0) {
-					batch, _, _, _ := ls.snapshot()
-					p.svc.storeSearchCacheEntry(searchCacheEntry{
-						req: req, results: append(batch, novelReleases(batch, ready)...),
-						private: core.PrivateHashesFrom(searchCtx).Hashes(), incomplete: true,
-					}, ls.write)
+				// Auto can use its private candidates immediately. Cache only
+				// the published snapshot, and leave publication in progress to
+				// the search worker if it is already writing the final answer.
+				locked := publishMu.TryLock()
+				if !locked && !autoTap {
+					publishMu.Lock()
+					locked = true
 				}
-				publishMu.Unlock()
+				if locked && !finished && (core.SeasonLookupFrom(ctx) == nil || req.Type != core.TypeEpisode || req.Episode <= 0) {
+					batch, _, _, _ := ls.snapshot()
+					entry := searchCacheEntry{
+						req: req, results: batch,
+						private: core.PrivateHashesFrom(searchCtx).Hashes(), incomplete: true,
+					}
+					if autoTap {
+						entry.results = p.svc.stripNativeLocalFiles(entry.results)
+						p.svc.storePublishedSearchCacheEntry(entry, ls.write)
+					} else {
+						entry.results = append(batch, novelReleases(batch, ready)...)
+						p.svc.storeSearchCacheEntry(entry, ls.write)
+					}
+				}
+				if locked {
+					publishMu.Unlock()
+				}
+				if autoTap && ctx.Err() != nil {
+					return nil, false, ctx.Err()
+				}
 				p.live = ls
 				p.partial.Store(true)
 				// SearchWith keeps running on bgCtx; the worker defers cancel.
@@ -1221,16 +1252,16 @@ func (p *searchPreparation) searchShared(ctx context.Context, indexer core.Index
 		})
 		r, e := indexer.Search(searchCtx, req)
 		r = p.svc.stripNativeLocalFiles(filterOutPlaceholders(r))
-		var norm []core.Release
+		var published []core.Release
 		if e == nil && searchCtx.Err() == nil && !ls.isCanceled() {
-			norm = p.svc.normalizeSearchResults(req, r)
+			norm := p.svc.normalizeSearchResults(req, r)
 			incomplete, gapUntil := p.svc.searchCoverage(coverage, norm)
-			p.svc.publishSearchAnswer(ctx, ls, searchCacheEntry{
+			published = p.svc.publishSearchAnswer(ctx, ls, searchCacheEntry{
 				req: req, results: norm, private: core.PrivateHashesFrom(searchCtx).Hashes(),
 				incomplete: incomplete, gapUntil: gapUntil,
 			})
 		}
-		p.svc.finishLiveSearch(ls, norm)
+		p.svc.finishLiveSearch(ls, published)
 		done <- answer{r, e}
 	}()
 	select {
@@ -1268,7 +1299,7 @@ func (p *searchPreparation) waitForPlaySearch(ctx context.Context, ls *liveSearc
 			return nil, err
 		}
 		ls.mu.Lock()
-		rev, done, changed, answer := ls.rev, ls.done, ls.changed, ls.answer
+		rev, done, changed, answer := ls.rev, ls.done, ls.changed, ls.playAnswer
 		round := ls.sourceRound
 		var results []core.Release
 		if rev != seen {

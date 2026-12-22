@@ -63,6 +63,13 @@ type StoredHistoryTitleReader interface {
 	StoredHistoryTitles(context.Context, []RatingKey) ([]Title, error)
 }
 
+// RankedHistoryTitleReader resolves a ranked history window in one batch using
+// the catalogue's normal refresh and visibility rules, preserving input order
+// for titles it returns. Callers still apply viewer policy before exposing them.
+type RankedHistoryTitleReader interface {
+	RankedHistoryTitles(context.Context, []RatingKey) []Title
+}
+
 // StoredHistoryTitles reads a history window without discovery or persistent
 // writes. The second result reports whether the catalogue supports the read.
 func (h Host) StoredHistoryTitles(ctx context.Context, keys []RatingKey) ([]Title, bool, error) {
@@ -80,6 +87,12 @@ func (h Host) StoredHistoryTitles(ctx context.Context, keys []RatingKey) ([]Titl
 // ContinueEpisodesCatalog resolves the next continue-watching episode per show in batch.
 type ContinueEpisodesCatalog interface {
 	ContinueEpisodes(context.Context, []RatingKey) (map[RatingKey]*Title, error)
+}
+
+// ProgressSeriesMembershipCatalog prepares library membership for a batch of
+// shows in progress while preserving the caller's visibility policy.
+type ProgressSeriesMembershipCatalog interface {
+	WithProgressSeriesMembership(context.Context, []RatingKey) context.Context
 }
 
 // HomeGroupEpisodeCatalog reads the episodes used to group shows on home pages.
@@ -103,11 +116,6 @@ type RowFactsLoader interface {
 	LoadRowFacts(context.Context, []Title) []Title
 }
 
-// SearchVisibilityCatalog reports whether a search hit passes catalogue search visibility rules.
-type SearchVisibilityCatalog interface {
-	SearchVisible(*Title) bool
-}
-
 // ScopedSearchVisibilityCatalog reports whether a search hit passes catalogue
 // search visibility rules within ctx's viewer and library scope.
 type ScopedSearchVisibilityCatalog interface {
@@ -129,6 +137,12 @@ type SearchListDetailsCatalog interface {
 // of shows drawn from several catalogue projections in a single read.
 type SearchShowCountsCatalog interface {
 	DeferSearchShowCounts(context.Context) (context.Context, func([]Title) error)
+}
+
+// SearchLeafFactsCatalog prepares shared facts for child reads across a batch
+// of search results. Callers pass the returned context to their child readers.
+type SearchLeafFactsCatalog interface {
+	PrepareSearchLeafFacts(context.Context, []RatingKey) context.Context
 }
 
 // LocalSearchMembershipCatalog finds indexed title matches in the requested

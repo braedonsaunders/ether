@@ -63,6 +63,7 @@ import type {
   LLMProvider,
   LoadSample,
   SystemLoad,
+  ClusterLiveTV,
   ClusterNode,
   ClusterControl,
   ClusterControlRequest,
@@ -91,6 +92,7 @@ import {
   collectionPosterFor,
   type FakeTitle,
 } from "./data";
+import { createMediuxMock } from "./mediux";
 import { createMetadataMock } from "./metadata";
 import { createExperienceMock, mockViewerConnectionFallback } from "./experience";
 import { createMaintenance } from "./maintenance";
@@ -170,6 +172,11 @@ export interface FakeOptions {
   damagedDatabase?: boolean;
   /** Report an update that is still finishing in the background. */
   upgradingDatabase?: boolean;
+  /** With upgradingDatabase: a step of that update did not work and is being tried again. */
+  upgradeStepFailed?: boolean;
+  upgradeProgress?: boolean;
+  /** `?dbcheck=running` keeps a database check running; "failed" previews one that could not run. */
+  databaseCheck?: string;
   /** Start with a restore report ("restored", "failed") or a scheduled restore ("pending"). */
   restore?: string;
   /** Household audio and subtitle choices, for the Playback screen in the browser mock. */
@@ -194,7 +201,7 @@ export interface FakeOptions {
   envTrustedProxies?: string[];
   /** Simulates ETHER_PUBLIC_URL with this URL (or an invalid value when "invalid"). */
   envPublicUrl?: string;
-  envMetadataKeys?: ("tmdb" | "tvdb")[];
+  envMetadataKeys?: ("tmdb" | "tvdb" | "fanart")[];
   envMetadataEndpoints?: MetadataEndpoints;
   /** Simulates a read-only ETHER_CLIENTS_DIR ("ro" = pre-seeded, "ro-missing" = missing clients). */
   clientsDir?: "ro" | "ro-missing";
@@ -227,6 +234,7 @@ const DEFAULT_USER_AGENT =
 
 function defaultConfig(remoteBudgetDemo = false): EtherConfig {
   return {
+    mediux: { disabled: false },
     liveTV: {
       latencyProfile: "auto",
       dvr: {
@@ -288,7 +296,7 @@ function defaultConfig(remoteBudgetDemo = false): EtherConfig {
       token: "••••",
       clientIdentifier: "mock-client",
       ownerPlexId: 1,
-      ownerUsername: "Braedon",
+      ownerUsername: "Morgan",
       claimed: true,
       remoteAccess: true,
       useUpnp: true,
@@ -547,6 +555,8 @@ function defaultConfig(remoteBudgetDemo = false): EtherConfig {
     },
     subdl: { enabled: false, apiKey: "" },
     subsource: { enabled: false, apiKey: "" },
+    napisy24: { enabled: false },
+    napiprojekt: { enabled: false },
     llm: { enabled: true, provider: "ollama", baseUrl: "", apiKey: "", model: "llama3" },
     database: {
       deferMigrations: false,
@@ -766,6 +776,73 @@ function durationMs(w: string): number {
   return n * { d: 1, w: 7, m: 30, y: 365 }[m[2] as "d" | "w" | "m" | "y"] * 86400000;
 }
 
+/** The "upgrade" of the database status section: an update finishing in the background. */
+function databaseUpgrade(opts: FakeOptions) {
+  if (!opts.upgradingDatabase) return undefined;
+  if (opts.upgradeProgress) {
+    return {
+      steps: 57,
+      done: 36,
+      step: {
+        activity: "index",
+        migration: "catalog_search_identity/1",
+        index: "catalog_search_imdb_identity",
+      },
+      longestEstimate: {
+        activity: "backfill",
+        migration: "catalog_search_rank/2",
+        progress: { rowsDone: 182400, estimatedRows: 405000, etaSeconds: 1380 },
+      },
+    };
+  }
+  const step = {
+    activity: "index",
+    migration: "catalog_stored_search_lexicon/1",
+    index: "catalog_search_root_release_scope",
+  };
+  if (!opts.upgradeStepFailed) return { steps: 12, done: 3, step };
+  return {
+    steps: 12,
+    done: 3,
+    step,
+    failed: [
+      "catalog_person_credit_order/1: index catalog_person_title_rank_order already exists and is not the index this migration creates",
+    ],
+  };
+}
+
+/** Mirrors describeLiveTVPlacement in internal/app/livetv_placement.go. */
+function mockLiveTVPlacement(nodes: ClusterNode[], nodeId: string): ClusterLiveTV {
+  const chosen = nodes.find((node) => node.id === nodeId);
+  const available = !!chosen?.live && !chosen.draining && !!chosen.caps.roles?.includes("livetv");
+  const heartbeatAgeMs = chosen ? Date.now() - Date.parse(chosen.lastSeen) : undefined;
+  if (nodeId && available)
+    return {
+      nodeId,
+      available,
+      sessions: 2,
+      recordings: 1,
+      heartbeatAgeMs,
+      servedBy: [nodeId],
+      state: "dedicated",
+    };
+  const servedBy = nodes
+    .filter((node) => node.live && !node.caps.roles?.length)
+    .map((node) => node.id);
+  if (!nodeId)
+    return { nodeId, available: false, sessions: 1, recordings: 0, servedBy, state: "serverNodes" };
+  return {
+    nodeId,
+    available: false,
+    sessions: 1,
+    recordings: 0,
+    heartbeatAgeMs,
+    servedBy,
+    state: "failover",
+    reason: !chosen ? "missing" : !chosen.live ? "offline" : "draining",
+  };
+}
+
 export function createFakeServer(opts: FakeOptions = {}) {
   const dayMs = 24 * 60 * 60 * 1000;
   const ownerAPITokens: OwnerAPIToken[] = [
@@ -901,9 +978,14 @@ export function createFakeServer(opts: FakeOptions = {}) {
           : "none";
     const tmdbEnabled = !state.config.catalog.tmdbDisabled;
     const tvdbDefault = previewParams.get("tvdbDefault") === "1";
+    // A build that carries a TheTVDB key: available, off until turned on.
+    const tvdbBundled = previewParams.get("tvdbBundled") === "1";
     const tvdbConfigured = Boolean(
       envTVDB ||
-      (!state.config.catalog.tvdbDisabled && (state.config.catalog.tvdbKey || tvdbDefault)),
+      (!state.config.catalog.tvdbDisabled &&
+        (state.config.catalog.tvdbKey ||
+          tvdbDefault ||
+          (tvdbBundled && state.config.catalog.tvdbBuiltIn))),
     );
     return [
       {
@@ -922,16 +1004,37 @@ export function createFakeServer(opts: FakeOptions = {}) {
         configured: tvdbConfigured,
         enabled: tvdbConfigured,
         hasDefault: tvdbDefault,
+        bundled: tvdbBundled,
         keySource: envTVDB
           ? "environment"
           : state.config.catalog.tvdbKey
             ? "owner"
-            : tvdbDefault
+            : tvdbDefault || tvdbBundled
               ? "built-in"
               : "none",
         movies: true,
         shows: true,
         mediaTypes: ["movie", "show"],
+      },
+      {
+        id: "fanart",
+        name: "Fanart.tv",
+        configured: Boolean(
+          opts.envMetadataKeys?.includes("fanart") ||
+          (!state.config.catalog.fanartDisabled && state.config.catalog.fanartKey),
+        ),
+        enabled: Boolean(
+          opts.envMetadataKeys?.includes("fanart") ||
+          (!state.config.catalog.fanartDisabled && state.config.catalog.fanartKey),
+        ),
+        keySource: opts.envMetadataKeys?.includes("fanart")
+          ? "environment"
+          : state.config.catalog.fanartKey
+            ? "owner"
+            : "none",
+        movies: false,
+        shows: false,
+        mediaTypes: [],
       },
       ...(() => {
         const installed = extendMock.metadataSourcePlugins();
@@ -2325,6 +2428,20 @@ export function createFakeServer(opts: FakeOptions = {}) {
           needsBaseUrl: true,
           allowed: true,
         },
+        {
+          kind: "easydebrid",
+          label: "EasyDebrid",
+          tokenUrl: "https://easydebrid.com/dashboard",
+          capabilities: { bulkCacheCheck: true, cacheVerdicts: true, cachedPlaybackOnly: true },
+          allowed: true,
+        },
+        {
+          kind: "debrider",
+          label: "Debrider",
+          tokenUrl: "https://debrider.app/auth/login",
+          capabilities: { bulkCacheCheck: true, cacheVerdicts: true, cachedPlaybackOnly: true },
+          allowed: true,
+        },
       ],
       engine: {
         openFiles: 1,
@@ -2413,6 +2530,23 @@ export function createFakeServer(opts: FakeOptions = {}) {
     };
   }
 
+  // The database check the owner started (POST status/database/check): it
+  // runs until databaseCheckEnds, then its result is the integrity line.
+  let databaseCheckEnds: number | undefined;
+  let databaseCheckFailed = opts.databaseCheck === "failed";
+  let databaseCheckedAt: number | undefined;
+  function databaseCheck(): { check?: { state?: string; error?: string; deferred?: boolean } } {
+    if (opts.upgradingDatabase) return { check: { deferred: true } };
+    if (opts.databaseCheck === "running") return { check: { state: "running" } };
+    if (databaseCheckEnds !== undefined && Date.now() < databaseCheckEnds)
+      return { check: { state: "running" } };
+    if (databaseCheckEnds !== undefined && !databaseCheckFailed)
+      databaseCheckedAt = databaseCheckEnds;
+    if (databaseCheckFailed)
+      return { check: { state: "failed", error: "sql: database is closed" } };
+    return {};
+  }
+
   function dashboard() {
     const session = catalog[3]!;
     const remoteTitle = catalog[1] ?? session;
@@ -2478,6 +2612,8 @@ export function createFakeServer(opts: FakeOptions = {}) {
       outputAudio: "AAC 2.0",
       container: "mpegts",
       BytesServed: 1.4 * 1024 ** 3,
+      sourceServedBytes: 1.4 * 1024 ** 3,
+      sourceCachedBytes: 0.9 * 1024 ** 3,
       BufferedBytes: 92 * 1024 ** 2,
       BufferedUntil: 2250e9,
       SpeedBps: 1.05e6,
@@ -2531,13 +2667,14 @@ export function createFakeServer(opts: FakeOptions = {}) {
               state: "ok",
               reachable: true,
               held: 0,
-              upgrade: opts.upgradingDatabase ? { steps: 12, done: 3 } : undefined,
+              upgrade: databaseUpgrade(opts),
             }
           : {
               clustered: false,
               state: "ok",
               reachable: true,
-              upgrade: opts.upgradingDatabase ? { steps: 12, done: 3 } : undefined,
+              upgrade: databaseUpgrade(opts),
+              ...databaseCheck(),
               integrity: opts.damagedDatabase
                 ? {
                     ok: false,
@@ -2550,8 +2687,8 @@ export function createFakeServer(opts: FakeOptions = {}) {
                   }
                 : {
                     ok: true,
-                    checked: new Date(Date.now() - 3 * 3600_000).toISOString(),
-                    tookSeconds: 0.9,
+                    checked: new Date(databaseCheckedAt ?? Date.now() - 3 * 3600_000).toISOString(),
+                    tookSeconds: databaseCheckedAt ? 4.2 : 0.9,
                   },
             },
         catalog: {
@@ -2586,7 +2723,11 @@ export function createFakeServer(opts: FakeOptions = {}) {
           os: "darwin",
           arch: "arm64",
           ffmpeg: "8.0.1",
-          videoEncoderLimit: state.config.transcode?.maxTranscodes ?? 2,
+          videoEncoderLimit:
+            state.config.transcode?.maxTranscodes === -1
+              ? 2
+              : (state.config.transcode?.maxTranscodes ?? 2),
+          videoEncoderLimitAutomatic: state.config.transcode?.maxTranscodes === -1,
           filtersProbed: true,
           toneMap: ["videotoolbox"],
           colour: ["zscale", "colorspace", "scale"],
@@ -2627,7 +2768,7 @@ export function createFakeServer(opts: FakeOptions = {}) {
         })),
         remote: {
           claimed: true,
-          ownerUsername: "Braedon",
+          ownerUsername: "Morgan",
           publicAddress: opts.clusterFollower ? "http://203.0.113.7:32401" : "203.0.113.7",
           ...(opts.clusterFollower
             ? {
@@ -2822,7 +2963,10 @@ export function createFakeServer(opts: FakeOptions = {}) {
   const moveTableTotal = 547;
   const moveCopyStarts = 1200;
   const moveVerifyStarts = 4300;
-  let standalonePostgres = opts.databaseMove === "success" || opts.databaseMove === "standalone";
+  let standalonePostgres =
+    opts.databaseMove === "success" ||
+    opts.databaseMove === "cleaned" ||
+    opts.databaseMove === "standalone";
   let databaseAttempt: DatabaseAttempt =
     opts.databaseMove === "progress"
       ? {
@@ -2841,10 +2985,25 @@ export function createFakeServer(opts: FakeOptions = {}) {
             message:
               "The connection to PostgreSQL dropped while copying. Check the connection and use a fresh empty database to try again.",
           }
-        : opts.databaseMove === "success"
-          ? { kind: "move", state: "complete", stage: "restart" }
-          : { state: "idle" };
+        : opts.databaseMove === "value"
+          ? {
+              kind: "move",
+              state: "failed",
+              stage: "copy",
+              message:
+                "PostgreSQL could not store a value from the {table} table ({column} column, {row}). Your server is still running on SQLite and nothing was changed. Report this message on GitHub so the next update can move it, then try again with a fresh empty database.",
+              params: { table: "problem_playback_attempts", column: "id", row: 'id="a81f…"' },
+            }
+          : opts.databaseMove === "success"
+            ? { kind: "move", state: "complete", stage: "restart" }
+            : opts.databaseMove === "cleaned"
+              ? { kind: "move", state: "complete", stage: "restart", cleaned: 3, merged: 1 }
+              : { state: "idle" };
   let mockMoveStarted = 0;
+  // `?databaseMove=environment` previews a server whose ETHER_DATABASE_URL opens PostgreSQL.
+  const environmentDatabase = opts.databaseMove === "environment";
+  // A switch started before setup finished has no backup stage, as on the server.
+  let mockMoveFirstRun = false;
   let clusterSetupState = opts.clusterSetupFailed ? "failed" : "idle";
   let nodePaused = false;
   let mockLeaderId: string | undefined;
@@ -2864,7 +3023,9 @@ export function createFakeServer(opts: FakeOptions = {}) {
     string,
     { control: ClusterControl; patch?: ClusterControlRequest["patch"]; due?: number }
   >();
-  let liveTVNode = opts.liveTVWorker ? "n-tv" : "";
+  // ?liveTVWorker=1 chooses the Live TV node; =offline also takes it offline;
+  // =idle keeps Live TV on the server nodes so the node sits idle.
+  let liveTVNode = opts.liveTVWorker && opts.liveTVWorker !== "idle" ? "n-tv" : "";
   function clusterNodes(): ClusterNode[] {
     const ago = (s: number) => new Date(Date.now() - s * 1000).toISOString();
     const nowIso = new Date().toISOString();
@@ -2951,10 +3112,29 @@ export function createFakeServer(opts: FakeOptions = {}) {
         ? [
             node({
               id: "n-tv",
-              name: "Live TV",
+              name: "tv-box",
               live: opts.liveTVWorker !== "offline",
+              ...(opts.liveTVWorker === "offline" ? { lastSeen: ago(720) } : {}),
               addrs: [],
-              caps: { roles: ["livetv"], transcode: true },
+              caps: {
+                roles: ["livetv"],
+                transcode: true,
+                liveTVWorker: liveTVNode === "n-tv",
+                diagnostics: {
+                  sampledAt: nowIso,
+                  readyExisting: true,
+                  acceptingNew: true,
+                  draining: false,
+                  ...(liveTVNode === "n-tv"
+                    ? {}
+                    : {
+                        inactive: true,
+                        inactiveReason: liveTVNode
+                          ? ("liveTVOtherNode" as const)
+                          : ("liveTVServerNodes" as const),
+                      }),
+                },
+              },
             }),
           ]
         : []),
@@ -3080,16 +3260,20 @@ export function createFakeServer(opts: FakeOptions = {}) {
     return {
       mockConsole: {
         // Explicit synthetic diagnostic evidence, independent of heartbeat liveness.
+        // An idle node reports itself inactive in its own diagnostics, which
+        // the page reads as Idle; an observation here would override that.
         health: Object.fromEntries(
-          nodes.map((n) => [
-            n.id,
-            {
-              nodeId: n.id,
-              boot: n.incarnation!,
-              sampledAt: new Date().toISOString(),
-              level: n.id === "n-garage" ? ("error" as const) : ("ok" as const),
-            },
-          ]),
+          nodes
+            .filter((n) => !n.caps?.diagnostics?.inactive)
+            .map((n) => [
+              n.id,
+              {
+                nodeId: n.id,
+                boot: n.incarnation!,
+                sampledAt: new Date().toISOString(),
+                level: n.id === "n-garage" ? ("error" as const) : ("ok" as const),
+              },
+            ]),
         ),
         metrics: Object.fromEntries(
           nodes.map((n, i) => [
@@ -3115,20 +3299,7 @@ export function createFakeServer(opts: FakeOptions = {}) {
         draining: selfDraining,
       },
       warnings,
-      liveTV: state.clustered
-        ? {
-            nodeId: liveTVNode,
-            available: nodes.some(
-              (node) =>
-                node.id === liveTVNode &&
-                node.live &&
-                !node.draining &&
-                node.caps.roles?.includes("livetv"),
-            ),
-            sessions: liveTVNode === "n-tv" ? 2 : 0,
-            recordings: liveTVNode === "n-tv" ? 1 : 0,
-          }
-        : undefined,
+      liveTV: state.clustered ? mockLiveTVPlacement(nodes, liveTVNode) : undefined,
       mode: state.clustered ? "postgres" : "solo",
       engine: state.clustered || standalonePostgres ? "postgres" : "sqlite",
       self,
@@ -3157,7 +3328,16 @@ export function createFakeServer(opts: FakeOptions = {}) {
     };
   }
 
-  const metadata = createMetadataMock(() => state.config.posters);
+  const metadata = createMetadataMock(
+    () => state.config.posters,
+    () => !!metadataSources().find((source) => source.id === "fanart")?.configured,
+  );
+  const mediux = createMediuxMock((key) => {
+    const title = byKey.get(key);
+    if (!title) return null;
+    const seasons = manualSeasons.get(title.key)?.map((row) => row.number);
+    return { key: title.key, title: title.title, type: title.type, seasons };
+  });
   const plexWatch = new Map<
     number,
     {
@@ -6426,7 +6606,29 @@ export function createFakeServer(opts: FakeOptions = {}) {
     if (rc)
       return rc.status === 204 ? new Response(null, { status: 204 }) : json(rc.body, rc.status);
 
+    const mx = mediux.handle(method, p, q, body);
+    if (mx) return json(mx.body, mx.status);
+
     const md = metadata(method, p, body, q);
+    if (md && p.startsWith("/discovery/overlays/explain/")) {
+      const skipped = mediux.skippedLayers(decodeURIComponent(p.split("/").pop() ?? ""));
+      if (skipped.length) {
+        const report = (await md.json()) as { labels: string[]; layers: unknown[] };
+        return json({
+          ...report,
+          labels: ["MediUX", ...report.labels],
+          layers: [
+            ...report.layers,
+            ...skipped.map((key) => ({
+              key,
+              state: "skipped",
+              labels: [],
+              reason: "custom_artwork",
+            })),
+          ],
+        });
+      }
+    }
     if (md) return md;
 
     const mr = maintenance.handle(method, seg, body);
@@ -7273,7 +7475,7 @@ export function createFakeServer(opts: FakeOptions = {}) {
       }
       case "PUT /config":
         state.config = body as EtherConfig;
-        for (const key of ["tmdbKey", "tvdbKey"] as const) {
+        for (const key of ["tmdbKey", "tvdbKey", "fanartKey"] as const) {
           if (state.config.catalog[key]) state.config.catalog[key] = "••••";
         }
         return json({ config: state.config });
@@ -7342,7 +7544,7 @@ export function createFakeServer(opts: FakeOptions = {}) {
       case "POST /plex/claim":
         state.config.plex.claimed = true;
         if (!state.config.plex.token) state.config.plex.token = "••••";
-        if (!state.config.plex.ownerUsername) state.config.plex.ownerUsername = "Braedon";
+        if (!state.config.plex.ownerUsername) state.config.plex.ownerUsername = "Morgan";
         return json({ ok: true });
       case "POST /plex/remote/check": {
         plexCheck ??= new Promise<NonNullable<typeof plexWAN>>((resolve) => {
@@ -7977,9 +8179,14 @@ export function createFakeServer(opts: FakeOptions = {}) {
         });
       }
       case "POST /test/tvdb":
+      case "POST /test/fanart":
       case "POST /test/tmdb": {
         const key = (body as { key?: string } | null)?.key?.trim();
-        const source = route.endsWith("/tmdb") ? "tmdb" : "tvdb";
+        const source = route.endsWith("/tmdb")
+          ? "tmdb"
+          : route.endsWith("/fanart")
+            ? "fanart"
+            : "tvdb";
         const configured = metadataSources().some(
           (entry) => entry.id === source && entry.configured,
         );
@@ -8040,6 +8247,8 @@ export function createFakeServer(opts: FakeOptions = {}) {
       case "POST /test/opensubtitles":
       case "POST /test/subdl":
       case "POST /test/subsource":
+      case "POST /test/napisy24":
+      case "POST /test/napiprojekt":
         return json({ ok: true, durationMs: 40 + (hash(route) % 200) });
       case "GET /playback/policy": {
         const activeOverrides =
@@ -8759,9 +8968,11 @@ export function createFakeServer(opts: FakeOptions = {}) {
       case "GET /database": {
         if (mockMoveStarted && databaseAttempt.state === "running") {
           const elapsed = Date.now() - mockMoveStarted;
+          const firstRun = mockMoveFirstRun ? { firstRun: true } : {};
           if (elapsed >= 7000) {
             standalonePostgres = true;
             databaseAttempt = {
+              ...firstRun,
               kind: "move",
               state: "complete",
               stage: "restart",
@@ -8770,6 +8981,7 @@ export function createFakeServer(opts: FakeOptions = {}) {
             };
           } else if (elapsed >= 5500) {
             databaseAttempt = {
+              ...firstRun,
               kind: "move",
               state: "running",
               stage: "restart",
@@ -8778,6 +8990,7 @@ export function createFakeServer(opts: FakeOptions = {}) {
             };
           } else if (elapsed >= moveVerifyStarts) {
             databaseAttempt = {
+              ...firstRun,
               kind: "move",
               state: "running",
               stage: "verify",
@@ -8786,6 +8999,7 @@ export function createFakeServer(opts: FakeOptions = {}) {
             };
           } else if (elapsed >= moveCopyStarts) {
             databaseAttempt = {
+              ...firstRun,
               kind: "move",
               state: "running",
               stage: "copy",
@@ -8796,20 +9010,35 @@ export function createFakeServer(opts: FakeOptions = {}) {
             };
           }
         }
-        const postgres = standalonePostgres || state.clustered;
+        const postgres = standalonePostgres || state.clustered || environmentDatabase;
         return json({
           engine: postgres ? "postgres" : "sqlite",
           sizeBytes: postgres ? 2_900_000_000 : 2_600_000_000,
           health: opts.damagedDatabase ? "degraded" : "ok",
+          ...(environmentDatabase
+            ? { environmentUrl: "postgres://ether:xxxxx@db.lan:5432/ether?sslmode=verify-full" }
+            : {}),
           moveAvailable: !postgres,
           move: databaseAttempt,
         });
       }
-      case "POST /database/check":
+      case "POST /database/check": {
+        // A host containing "unreachable" previews a failed connection test.
+        const url = (body as { databaseUrl?: string } | undefined)?.databaseUrl ?? "";
+        if (url.includes("unreachable"))
+          return err(
+            400,
+            "database_move",
+            "Ether could not reach PostgreSQL. Check the host, port, and database encryption settings from the machine running Ether.",
+          );
         return json({ ok: true });
+      }
       case "POST /database/move":
         mockMoveStarted = Date.now();
-        databaseAttempt = { kind: "move", state: "running", stage: "backup" };
+        mockMoveFirstRun = !state.config.setupComplete;
+        databaseAttempt = mockMoveFirstRun
+          ? { kind: "move", state: "running", stage: "prepare", firstRun: true }
+          : { kind: "move", state: "running", stage: "prepare" };
         return json(databaseAttempt, 202);
       case "POST /database/promote":
         state.clustered = true;
@@ -10145,6 +10374,7 @@ export function createFakeServer(opts: FakeOptions = {}) {
       if (t.type === "show" && seg[3] === "schedule" && method === "POST") {
         return json({
           seasons: (children ?? []).map((row) => ({
+            key: row.key,
             season: row.number,
             title: row.title,
             episodes: row.episodes.length,
@@ -10995,7 +11225,7 @@ export function createFakeServer(opts: FakeOptions = {}) {
         ) {
           mockRetier = { scanned: 0, total: 49000 };
         }
-        for (const field of ["tmdbKey", "tvdbKey"]) {
+        for (const field of ["tmdbKey", "tvdbKey", "fanartKey"]) {
           if (catalog[field] && (body as Record<string, unknown>)?.[field]) catalog[field] = "••••";
         }
       }
@@ -11083,9 +11313,15 @@ export function createFakeServer(opts: FakeOptions = {}) {
       });
     }
     if (method === "POST" && seg.join("/") === "status/database/check") {
-      const value = dashboard().sections.database;
-      if (value.integrity) value.integrity.checked = new Date().toISOString();
-      return json({ value });
+      // The check runs in the background; a click while it runs joins it.
+      if (
+        !opts.upgradingDatabase &&
+        (databaseCheckEnds === undefined || Date.now() >= databaseCheckEnds)
+      ) {
+        databaseCheckEnds = Date.now() + 4_000;
+        databaseCheckFailed = false;
+      }
+      return json({ value: dashboard().sections.database });
     }
     if (seg[0] === "status" && seg[1])
       return json({

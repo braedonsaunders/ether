@@ -25,6 +25,7 @@ var messages = [...]extend.Text{
 	extend.T("No copy was found"),
 	extend.T("No matching copy was found."),
 	extend.T("A copy couldn't be checked in time."),
+	extend.T("This recording is on {node}, which is offline. It plays again when {node} is back."),
 	extend.T("Sign in again."),
 	extend.T("Enter this profile’s PIN."),
 	extend.T("That PIN is incorrect."),

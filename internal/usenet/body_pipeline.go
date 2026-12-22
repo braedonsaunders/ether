@@ -503,7 +503,7 @@ func (p *pool) bodyWorker(prio core.Priority) {
 			commandCtx, yield = context.WithCancelCause(f.ctx)
 			getCtx, yieldPtr = commandCtx, &yield
 		}
-		c, err := p.getFor(getCtx, prio, f, yieldPtr)
+		c, err := p.getFor(getCtx, prio, f, yieldPtr, f.staleRetried)
 		if !waitStart.IsZero() {
 			f.poolWait = time.Since(waitStart)
 		}

@@ -688,6 +688,28 @@ func (a HostAdapter) StreamURLWithOptions(ctx context.Context, pluginID string, 
 	return u, mapHostErr(err)
 }
 
+func (a HostAdapter) ArtURL(ctx context.Context, pluginID, viewerToken, itemRef string, opts plugins.ArtURLOptions) (string, error) {
+	if a.ResolveAdapterCallToken == nil || viewerToken == "" {
+		return "", ErrPermissionDenied
+	}
+	info, ok := a.ResolveAdapterCallToken(pluginID, viewerToken)
+	if !ok || info.ViewerID <= 0 {
+		return "", ErrPermissionDenied
+	}
+	h, err := a.host(pluginID)
+	if err != nil {
+		return "", err
+	}
+	service, ok := h.(plugins.ArtURLHost)
+	if !ok {
+		return "", plugins.ErrUnavailable
+	}
+	ctx = plugins.WithViewer(plugins.WithCallContext(ctx, info.Path, info.SearchQuery), info.ViewerID)
+	ctx = plugins.WithAdapterOrigin(ctx, info.Origin)
+	u, err := service.ArtURL(ctx, itemRef, opts)
+	return u, mapHostErr(err)
+}
+
 func (a HostAdapter) ReportPlayback(ctx context.Context, pluginID, viewerToken string, report plugins.FrontendPlaybackReport) error {
 	if a.ResolveAdapterCallToken == nil || strings.TrimSpace(viewerToken) == "" {
 		return ErrPermissionDenied

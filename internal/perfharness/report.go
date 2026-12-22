@@ -35,27 +35,28 @@ var Budgets = map[string]Budget{
 
 // traceRecord mirrors app.PerfTraceRecord (one line of ETHER_PERF_TRACE).
 type TraceRecord struct {
-	Registration      string          `json:"registration,omitempty"`
-	Unsettled         bool            `json:"unsettled,omitempty"`
-	Work              string          `json:"work,omitempty"`
-	ParentTag         string          `json:"parentTag,omitempty"`
-	MaxRows           int64           `json:"maxRows,omitempty"`
-	Tag               string          `json:"tag"`
-	Surface           string          `json:"surface"`
-	Method            string          `json:"method"`
-	Path              string          `json:"path"`
-	Status            int             `json:"status"`
-	Duration          time.Duration   `json:"duration"`
-	Queries           int64           `json:"queries"`
-	Writes            int64           `json:"writes"`
-	Reads             int64           `json:"reads"`
-	WriteTransactions int64           `json:"writeTransactions"`
-	Rows              int64           `json:"rows"`
-	DBTime            time.Duration   `json:"dbTime"`
-	LockWait          time.Duration   `json:"lockWait"`
-	AllocBytes        uint64          `json:"allocBytes"`
-	Allocs            uint64          `json:"allocs"`
-	Statements        []statementStat `json:"statements"`
+	Registration      string              `json:"registration,omitempty"`
+	Unsettled         bool                `json:"unsettled,omitempty"`
+	Work              string              `json:"work,omitempty"`
+	ParentTag         string              `json:"parentTag,omitempty"`
+	MaxRows           int64               `json:"maxRows,omitempty"`
+	Tag               string              `json:"tag"`
+	Surface           string              `json:"surface"`
+	Method            string              `json:"method"`
+	Path              string              `json:"path"`
+	Status            int                 `json:"status"`
+	FailureTiming     *sweepFailureTiming `json:"failureTiming,omitempty"`
+	Duration          time.Duration       `json:"duration"`
+	Queries           int64               `json:"queries"`
+	Writes            int64               `json:"writes"`
+	Reads             int64               `json:"reads"`
+	WriteTransactions int64               `json:"writeTransactions"`
+	Rows              int64               `json:"rows"`
+	DBTime            time.Duration       `json:"dbTime"`
+	LockWait          time.Duration       `json:"lockWait"`
+	AllocBytes        uint64              `json:"allocBytes"`
+	Allocs            uint64              `json:"allocs"`
+	Statements        []statementStat     `json:"statements"`
 }
 
 type statementStat struct {

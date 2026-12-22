@@ -69,7 +69,7 @@ func TestSQLiteEpisodeHistorySeekUsesRowIDs(t *testing.T) {
 				}
 			}
 
-			_, joinedArgs, err := c.storedEpisodesWhere(c.viewerPaging(ctx, filter))
+			_, joinedArgs, err := c.storedEpisodesWhere(ctx, c.viewerPaging(ctx, filter))
 			if err != nil {
 				t.Fatal(err)
 			}

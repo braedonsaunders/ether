@@ -197,6 +197,7 @@ type Deps struct {
 	Invites                *identity.Invite
 	RefreshViewers         func(context.Context) error
 	OwnerConfigured        func(context.Context) bool
+	SeedInitialHome        func(context.Context) error
 	LocalOwnerConfigured   func(context.Context) bool
 	// Lifecycle backs pause, resume, sign-out, remove and merge for a
 	// viewer (satisfied by *auth.Service). Nil answers those routes 503.
@@ -294,6 +295,8 @@ type Deps struct {
 	TestOpenSubtitles func(ctx context.Context, cfg config.OpenSubtitles) error
 	TestSubDL         func(ctx context.Context, cfg config.SubDL) error
 	TestSubSource     func(ctx context.Context, cfg config.SubSource) error
+	TestNapisy24      func(ctx context.Context) error
+	TestNapiProjekt   func(ctx context.Context) error
 	LLMHealth         *llm.HealthTracker
 	TestLLM           func(ctx context.Context, cfg config.LLM) error
 	// LLMModels lists the models the provider in cfg offers.
@@ -335,7 +338,9 @@ type Deps struct {
 	// "widget" entry, when provided, backs GET /ether/api/status.
 	ExtraStatus map[string]StatusFunc
 
-	// DatabaseCheck runs an owner-requested integrity check. Optional for offline consoles.
+	// DatabaseCheck starts an owner-requested integrity check in the
+	// background, or joins the one that runs, and returns the database status
+	// at once. Optional for offline consoles.
 	DatabaseCheck StatusFuncE
 	// DatabaseCompactStatus reports what compacting the database would take
 	// and any compaction running; DatabaseCompact starts one. Both optional.
@@ -404,6 +409,7 @@ type Deps struct {
 	// Images backs the TMDB image proxy at /api/image.
 	Images        ImageProxy
 	CatalogPoster func(context.Context, core.RatingKey, int) ([]byte, string, error)
+	MediUX        MediUXService
 	// OwnerArtwork manages uploads independently of the catalog.
 	OwnerArtwork interface {
 		OwnerStatus() (int, time.Time, bool, error)
@@ -790,9 +796,12 @@ func (h *Handler) routes() *route.Mux {
 		{"debrid", h.handleTestDebrid},
 		{"tmdb", h.handleTestTMDB},
 		{"tvdb", h.handleTestTVDB},
+		{"fanart", h.handleTestFanart},
 		{"opensubtitles", h.handleTestOpenSubtitles},
 		{"subdl", h.handleTestSubDL},
 		{"subsource", h.handleTestSubSource},
+		{"napisy24", h.handleTestNapisy24},
+		{"napiprojekt", h.handleTestNapiProjekt},
 		{"llm", h.handleTestLLM},
 		{"trakt", h.handleTestTrakt},
 		{"introdb", h.handleTestIntroDB},

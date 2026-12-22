@@ -320,6 +320,10 @@ func (s *Server) visibleCreditTitles(ctx context.Context, vis frontend.Visibilit
 	if policy, ok := vis.Policy.(frontend.VisibilityEvidencePreparer); ok && len(titles) > 0 {
 		ctx = policy.PrepareVisibilityEvidence(ctx, u, titles)
 	}
+	// Each title below is checked under its own library scope. The
+	// request's admission then reads every one of these movies once per
+	// scope, never once per title.
+	ctx = vis.PrepareLocalMovies(ctx, u, titles)
 	rowVis := vis
 	if vis.TitleScope != nil {
 		rowVis.TitleScope, rowVis.SectionFor = nil, nil

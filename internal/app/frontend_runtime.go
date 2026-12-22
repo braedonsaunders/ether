@@ -102,6 +102,10 @@ func newFrontendRuntime(a *App, cfg config.Config) (*frontendRuntime, error) {
 	if err != nil {
 		return nil, err
 	}
+	appLogin, err := identity.NewAppLoginLimiter(a.db, 15*time.Minute, 30, 8, nil)
+	if err != nil {
+		return nil, err
+	}
 	poll, err := identity.NewPollLimiter(a.db, time.Minute, 120, 60, nil)
 	if err != nil {
 		return nil, err
@@ -115,6 +119,7 @@ func newFrontendRuntime(a *App, cfg config.Config) (*frontendRuntime, error) {
 	a.wireIdentityLocal(local)
 	a.wireIdentityGrants(grants)
 	a.wireIdentityLimiter(login, "login")
+	a.wireIdentityLimiter(appLogin, "app-login")
 	a.wireIdentityLimiter(poll, "poll")
 	a.wireIdentityQuickConnect(quick)
 	times := grants.ViewerTimes()
@@ -477,14 +482,18 @@ func newFrontendRuntime(a *App, cfg config.Config) (*frontendRuntime, error) {
 		}
 		titleNames := &frontend.TitleNameSearch{Matcher: catalog.TitleNameMatcher, Ranker: catalog.RankTitleNames}
 		viewerPolicy := surfaceViewerPolicy{app: a, stepAside: a.newStepAsideFor(core.Protocol(id))}
-		return frontend.Host{ReportHomeSourceFailure: a.reportHomeSourceFailure, HomePlaylists: frontendHomePlaylists{app: a}, TitleNames: titleNames, NewPreparedDownloads: newPreparedDownloads, ViewerReports: frontendViewerReports{viewerReports{a}}, AwaitingDigitalRelease: a.awaitingDigitalRelease, AwaitingDigitalReleases: a.availability.AwaitingDigitalReleases, ClientLaunch: clientLaunch, Support: a.support, ClientDiagnostics: clientDiagnostics, ProfileRowPages: a.personalize, IDs: ids.Codecs{Allocator: compact}, DirectProxy: egress.ProxyFunc(egress.CapExtras), MetadataHTTP: metadataHTTP, Experience: experience, TitleDetails: surfaceTitleDetails{app: a}, ReleaseCalendar: a.viewerReleaseCalendar(experience), EpisodeAlerts: a.frontendEpisodeAlerts, KindStreams: kindStreams, OfflineDownloads: sessions.NewOfflineDownloadSourcesForKind(r.broker.Playback(), a.kindSourceFunc(), a.isKindPlaybackKey), Loudness: a.frontendLoudness(), SkipMarkers: a.frontendSkipMarkers(), LastPlayedSource: surfaceLastPlayedSource{experience: experience, state: a.state, broker: r.broker}, VersionHandles: versionHandles, SourceOffers: sourceOffers, Editions: surfaceEditions{app: a, surface: string(id)}, LibraryScanner: a, TitleRefresh: a.appTitleRefresher(), TitleMatch: a, VirtualPaths: surfaceVirtualPaths{background: &a.background, experience: experience, index: &pathIndex{}, stamp: func(v *core.Viewer) string {
+		var velaPlayback func(context.Context, *frontend.Viewer) []frontend.VelaPlayback
+		if id == "plex" {
+			velaPlayback = a.velaPlaybackReader(r.broker)
+		}
+		return frontend.Host{VelaPlayback: velaPlayback, ReportHomeSourceFailure: a.reportHomeSourceFailure, HomePlaylists: frontendHomePlaylists{app: a}, TitleNames: titleNames, NewPreparedDownloads: newPreparedDownloads, ViewerReports: frontendViewerReports{viewerReports{a}}, AwaitingDigitalRelease: a.awaitingDigitalRelease, AwaitingDigitalReleases: a.availability.AwaitingDigitalReleases, ClientLaunch: clientLaunch, Support: a.support, ClientDiagnostics: clientDiagnostics, ProfileRowPages: a.personalize, IDs: ids.Codecs{Allocator: compact}, DirectProxy: egress.ProxyFunc(egress.CapExtras), MetadataHTTP: metadataHTTP, Experience: experience, TitleDetails: surfaceTitleDetails{app: a}, ReleaseCalendar: a.viewerReleaseCalendar(experience), EpisodeAlerts: a.frontendEpisodeAlerts, KindStreams: kindStreams, OfflineDownloads: sessions.NewOfflineDownloadSourcesForKind(r.broker.Playback(), a.kindSourceFunc(), a.isKindPlaybackKey), Loudness: a.frontendLoudness(), SkipMarkers: a.frontendSkipMarkers(), LastPlayedSource: surfaceLastPlayedSource{experience: experience, state: a.state, broker: r.broker}, VersionHandles: versionHandles, SourceOffers: sourceOffers, Editions: surfaceEditions{app: a, surface: string(id)}, LibraryScanner: a, TitleRefresh: a.appTitleRefresher(), TitleMatch: a, VirtualPaths: surfaceVirtualPaths{background: &a.background, experience: experience, index: &pathIndex{}, stamp: func(v *core.Viewer) string {
 			if v == nil || a.catalog == nil || a.cfg == nil {
 				return ""
 			}
 			return fmt.Sprintf("%v|%d|%s|%v", pageFreshness().VirtualPathGeneration(), v.ID, v.MaxContentRating, v.AllowedLibraries)
 		}, enabled: func() bool { _, ok := r.registry.Instance("webdav"); return ok }, base: func(ctx context.Context, req *http.Request) (string, error) { return r.surfaceURL(ctx, "webdav", req) }}, ViewerCapabilities: a.viewerCapabilities(local, experience), ViewerPolicy: viewerPolicy, ViewerAdmin: viewerAdmin, ImageGrants: imageGrants, Artwork: artwork, ExtraStreams: extraPlay, Themes: a.extras, ThemeTitle: func(ctx context.Context, viewer *core.Viewer, key core.RatingKey) (*core.Title, error) {
 			return a.themeTitle(core.WithLiveApp(ctx, string(id)), viewer, key)
-		}, Cinema: cinema, Prerolls: prerollIntros, Subtitles: subtitleCatalog, Preferences: surfacePreferences{Preferences: identity.NewPreferences(a.db, id), app: a}, TrackPreferences: surfaceTrackPreferences{app: a}, LiveTV: surfaceLiveTV{app: a, surface: string(id), channelArtwork: channelArtwork, programmeArtwork: programmeArtwork, artwork: artwork, guideArtwork: guideArtwork}, LibraryLive: surfaceLibraryLive{app: a, surface: string(id)}, LiveEvents: surfaceLiveEvents{app: a}, LiveEventLink: surfaceLiveEventLink{app: a}, Screens: surfaceScreens{app: a, surface: string(id)}, Sessions: scorecardSessions(a, sessions.BindSurface(r.broker, id, sessionPolicy(id))), LazyStreams: lazy, LANStreams: lanStreams, Capabilities: surfaceCapabilities{app: a, surface: id, policy: frontendHostPolicy(id)}, Identity: surfaceIdentity{app: a, policy: frontendHostPolicy(id), settings: settings, hostConfig: hostConfig, surface: id, users: a.users, resolver: resolver, local: local, grants: grants, apiKeys: apiKeys, quick: quick, login: login, poll: poll, times: times}, Events: sessions.BindEvents(r.events, id), WatchRefresh: watchRefresh, HomeInvalidation: homeInvalidation, ConnectionKey: a.cfg.DerivedKey("ether-silo-playback-connection-v1"), Tickets: tickets, WatchParty: parties, Images: frontendImages{source: a.images}, RemoteUploadCap: a.remoteUploadCap, Log: a.log.With("frontend", id), LogEnabled: func(ctx context.Context, level slog.Level) bool {
+		}, Cinema: cinema, Prerolls: prerollIntros, Subtitles: subtitleCatalog, Preferences: surfacePreferences{Preferences: identity.NewPreferences(a.db, id), app: a}, TrackPreferences: surfaceTrackPreferences{app: a}, LiveTV: surfaceLiveTV{app: a, surface: string(id), channelArtwork: channelArtwork, programmeArtwork: programmeArtwork, artwork: artwork, guideArtwork: guideArtwork}, LibraryLive: surfaceLibraryLive{app: a, surface: string(id)}, LiveEvents: surfaceLiveEvents{app: a}, LiveEventLink: surfaceLiveEventLink{app: a}, Screens: surfaceScreens{app: a, surface: string(id)}, Sessions: scorecardSessions(a, sessions.BindSurface(r.broker, id, sessionPolicy(id))), LazyStreams: lazy, LANStreams: lanStreams, Capabilities: surfaceCapabilities{app: a, surface: id, policy: frontendHostPolicy(id)}, Identity: surfaceIdentity{app: a, policy: frontendHostPolicy(id), settings: settings, hostConfig: hostConfig, surface: id, users: a.users, resolver: resolver, local: local, grants: grants, apiKeys: apiKeys, quick: quick, login: login, poll: poll, appLogin: appLogin, times: times}, Events: sessions.BindEvents(r.events, id), WatchRefresh: watchRefresh, HomeInvalidation: homeInvalidation, ConnectionKey: a.cfg.DerivedKey("ether-silo-playback-connection-v1"), Tickets: tickets, WatchParty: parties, Images: frontendImages{source: a.images}, RemoteUploadCap: a.remoteUploadCap, Log: a.log.With("frontend", id), LogEnabled: func(ctx context.Context, level slog.Level) bool {
 			if a.baseLog != nil {
 				return a.baseLog.Enabled(ctx, level)
 			}
@@ -534,6 +543,10 @@ func newFrontendRuntime(a *App, cfg config.Config) (*frontendRuntime, error) {
 	})
 	r.control = newFrontendControl(r.registry, a.cfg)
 	r.control.listeners.ephemeralPorts = a.opts.fixtureEphemeralFrontendPorts
+	r.control.listeners.listen = a.opts.fixtureListen
+	if a.opts.front != nil {
+		r.control.listeners.keep = a.opts.front.keeper
+	}
 	r.control.db = a.db
 	r.control.plexViewer = a.users.PolicyUser
 	r.control.portChanged = func() {
@@ -552,13 +565,16 @@ func newFrontendRuntime(a *App, cfg config.Config) (*frontendRuntime, error) {
 	r.control.listeners.sqliteReadGate = a.sqliteReadGate
 	r.control.listeners.trustedProxies = a.trustedProxyPrefixes
 	r.control.listeners.discovery = newSharedDiscovery(r.ctx)
+	if a.opts.fixtureListenPacket != nil {
+		r.control.listeners.discovery.listen = a.opts.fixtureListenPacket
+	}
 	r.control.listeners.discoveryEndpoint = r.discoveryEndpoint
-	r.control.clientCount = a.frontendClients.count
-	r.control.streamCounts = func(context.Context) (map[frontend.Protocol]int, bool) {
+	r.control.clientCounts = a.frontendClients.counts
+	r.control.streamCounts = func(ctx context.Context) (map[frontend.Protocol]int, bool) {
 		if a.playback == nil {
 			return nil, false
 		}
-		return countFrontendStreams((ownerPlayback{Playback: a.playback, app: a}).Sessions()), true
+		return countFrontendStreams((ownerPlayback{Playback: a.playback, app: a}).Sessions(ctx)), true
 	}
 	r.control.sharedStatus = r.sharedStatus
 	r.plex = plex.NewFrontend()
@@ -566,7 +582,7 @@ func newFrontendRuntime(a *App, cfg config.Config) (*frontendRuntime, error) {
 		Plex:      r.plex,
 		MachineID: cfg.Server.MachineIdentifier,
 		Version:   a.opts.Version,
-		Vela:      vela.Frontend{QueuePlaybackReplays: !a.clustered() && store.DialectOf(a.db) == store.SQLite, AssetsDir: filepath.Join(a.frontendClientsDir(), "vela"), DB: a.db, ReplayKey: a.cfg.DerivedKey("vela-idempotency-v0"), Skins: a.velaSkinsStore(), DiscSources: r.broker, NewDiscSessions: a.discSessionFactory(), DiscMenusEnabled: a.discMenusEnabled},
+		Vela:      vela.Frontend{QueuePlaybackReplays: !a.clustered() && store.DialectOf(a.db) == store.SQLite, AssetsDir: filepath.Join(a.frontendClientsDir(), "vela"), DB: a.db, ReplayKey: a.cfg.DerivedKey("vela-idempotency-v0"), Skins: a.velaSkinsStore(), DiscSources: r.broker, NewDiscSessions: a.discSessionFactory(), DiscMenusEnabled: a.discMenusEnabled, AttachedSubtitles: a.velaAttachedSubtitles(r.broker)},
 	}
 	for _, f := range builtinfrontends.Frontends(cfgFrontends) {
 		if err := r.registry.Register(f); err != nil {
@@ -766,7 +782,7 @@ func (r *frontendRuntime) plexStatus(ctx context.Context) frontend.Status {
 	if snapshot, ok := ctx.Value(frontendStreamCountsKey{}).(frontendStreamCounts); ok {
 		st.LiveStreams, st.LiveStreamsKnown = snapshot.counts["plex"], snapshot.known
 	} else if r.app.playback != nil {
-		st.LiveStreams = countFrontendStreams((ownerPlayback{Playback: r.app.playback, app: r.app}).Sessions())["plex"]
+		st.LiveStreams = countFrontendStreams((ownerPlayback{Playback: r.app.playback, app: r.app}).Sessions(ctx))["plex"]
 	}
 	return st
 }
@@ -839,6 +855,11 @@ func (r *frontendRuntime) syncDiscoveryLocked() {
 		return
 	}
 	_, enabled := r.registry.Instance("plex")
+	if r.app.opts.fixtureFakeClock {
+		// GDM answers on UDP sockets, which would stop a fake clock. It
+		// never touches the database.
+		enabled = false
+	}
 	if enabled && !r.gdmRunning {
 		if r.discovery == nil {
 			r.discovery = r.newDiscovery()

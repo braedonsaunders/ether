@@ -91,16 +91,16 @@ func segmentedSurround(pr *Request, d frontend.Decision) bool {
 // checkStartStall feeds one timeline to the guard. It returns the
 // termination text when this client's start stalled and remembers an
 // applicable video or audio fallback for the next start.
-func (s *Server) checkStartStall(pr *Request, key frontend.RatingKey, state string, offset time.Duration, tids []string) string {
+func (s *Server) checkStartStall(pr *Request, key frontend.RatingKey, state string, offset time.Duration, encoders []*transcodeEntry) string {
 	if s.transcoder() == nil || pr == nil || pr.User == nil {
 		return ""
 	}
 	now := s.now()
-	for _, id := range tids {
-		e, ok := s.transcodes.get(id)
-		if !ok || !e.started {
+	for _, e := range encoders {
+		if !e.started {
 			continue
 		}
+		id := e.id
 		out, ok := s.plexHLSSession(id)
 		if !ok {
 			s.starts.Forget(id)

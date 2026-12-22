@@ -110,6 +110,42 @@ func TestTitleBrowseRankPagesAcrossStores(t *testing.T) {
 	c.ClearTitleSnapshots()
 	small := read(0, 5, false, native, pluginKey(4))
 	insert(5, 1600)
+	if _, err := db.ExecContext(ctx, "ANALYZE plugin_items"); err != nil {
+		t.Fatal(err)
+	}
+	for _, desc := range []bool{false, true} {
+		direction := "asc"
+		if desc {
+			direction = "desc"
+		}
+		rank, err := pluginsStore.TitleBrowseRank(ctx, BrowseQuery{
+			LibraryID: libraryID, Level: decl.Key, Sort: "rating:" + direction, ViewerID: 7, Watched: &unplayed,
+		}, core.SortPopularity, nil, false, TitleRankPolicy{Decl: decl, LevelTypes: map[core.MediaType][]string{core.TypeMovie: {decl.Key}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// This is the bounded source page the union wraps before merging.
+		query := "SELECT * FROM (" + rank.SQL + " ORDER BY sort_value " + direction + " NULLS LAST, rating_key ASC LIMIT ?) source_page"
+		args := append(append([]any(nil), rank.Args...), 2)
+		var plan string
+		postgres := store.DialectOf(db) == store.Postgres
+		if postgres {
+			if err := db.QueryRowContext(ctx, "EXPLAIN (FORMAT JSON) "+query, args...).Scan(&plan); err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(plan, `"Node Type": "Sort"`) || strings.Contains(plan, `"Node Type": "Incremental Sort"`) {
+				t.Fatalf("bounded plugin popularity source sorts in PostgreSQL: %s", plan)
+			}
+		} else {
+			plan = explainSQLitePlan(t, ctx, db, query, args...)
+			if strings.Contains(plan, "TEMP B-TREE FOR ORDER BY") || !desc && strings.Contains(plan, "TEMP B-TREE") {
+				t.Fatalf("bounded plugin popularity source sorts in SQLite: %s", plan)
+			}
+		}
+		if want := titleRankPopularityIndex(postgres && desc); !strings.Contains(plan, want) {
+			t.Fatalf("bounded plugin popularity source uses %q, want index %s", plan, want)
+		}
+	}
 	c.ClearTitleSnapshots()
 	if large := read(0, 1600, false, native, pluginKey(1599)); large > small {
 		t.Fatalf("growing the plugin store increased SQL queries from %d to %d", small, large)

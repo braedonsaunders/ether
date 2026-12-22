@@ -62,6 +62,7 @@ type httpSession struct {
 	mu                  sync.Mutex
 	proc                Process
 	pipe                *io.PipeReader
+	pipePlayback        context.Context // current request after it has written media
 	spool               *audioSpool
 	mux                 *progressiveMux
 	muxes               map[*progressiveMux]struct{}
@@ -638,8 +639,12 @@ func (s *httpSession) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// A nonzero range needs the existing mux's bytes. A fresh encoder emits
 	// a new header and would also interrupt the original connection (#650).
 	if rng := r.Header.Get("Range"); rng != "" && (s.forceCPU || rangeStartsAfterZero(rng)) {
+		start, _, valid := progressiveRange(rng)
+		playing := s.pipe != nil && s.pipePlayback != nil && s.pipePlayback.Err() == nil
 		s.mu.Unlock()
-		start, _, _ := progressiveRange(rng)
+		if r.Method == http.MethodGet && valid && start > 0 && playing {
+			w.Header().Set("X-Ether-Media-Error", "range_while_streaming")
+		}
 		s.log.Warn("progressive byte range unavailable", "offset", start)
 		http.Error(w, "progressive transcode does not support byte ranges", http.StatusRequestedRangeNotSatisfiable)
 		return
@@ -656,6 +661,7 @@ func (s *httpSession) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if s.pipe != nil {
 		_ = s.pipe.CloseWithError(errors.New("transcode: superseded request"))
 		s.pipe = nil
+		s.pipePlayback = nil
 	}
 	if s.proc != nil {
 		s.proc.Stop()
@@ -842,6 +848,7 @@ func (s *httpSession) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.life.fenceProcess(proc, work[2])
 		s.proc = proc
 		s.pipe = pr
+		s.pipePlayback = nil
 		s.life.markStarted()
 		s.life.encoding.Store(encoding)
 		if spec.softwareEncodeReason == "" {
@@ -895,7 +902,16 @@ func (s *httpSession) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			writeHTTPHeaders(w, httpContentType(spec.Info, spec.Decision))
 			_, hardware := spec.videoEncoder()
 			status := spec.deliveredEncoderStatus(hardware)
-			fw := &httpWriteTracker{writer: flushWriter{ResponseWriter: w, s: s, timeout: s.m.opts.httpWriteTimeout, method: r.Method, status: http.StatusOK, encoder: status}}
+			fw := &httpWriteTracker{
+				writer: flushWriter{ResponseWriter: w, s: s, timeout: s.m.opts.httpWriteTimeout, method: r.Method, status: http.StatusOK, encoder: status},
+				onStart: func() {
+					s.mu.Lock()
+					if s.pipe == pr {
+						s.pipePlayback = r.Context()
+					}
+					s.mu.Unlock()
+				},
+			}
 			if spec.usesHW() {
 				copyErr = copyHTTPMatroska(fw, io.MultiReader(bytes.NewReader(buf[:n]), input))
 			} else {
@@ -905,6 +921,11 @@ func (s *httpSession) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 			clientWriteFailed = fw.failed
+			s.mu.Lock()
+			if s.pipe == pr {
+				s.pipePlayback = nil
+			}
+			s.mu.Unlock()
 		}
 		_ = pr.Close()
 		stopCancel()
@@ -942,7 +963,7 @@ func (s *httpSession) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			hardwareFailed = true
 		} else if streamFailed && procErr != nil && hwDecode && unsupportedHardwareDecode(diagnostics) {
-			spec.Features.rememberUnsupportedDecode(spec.Accel, spec.Info.Video())
+			s.m.rememberUnsupportedSource(spec, s.req.ReleaseID)
 			s.softwareDecode = true
 			s.m.emitTranscodeFallback(s.id, spec.Accel.Name, "software_decode", unsupportedDecodeReason)
 			hardwareFailed = true
@@ -1054,6 +1075,7 @@ func (s *httpSession) Close() error {
 	spool := s.spool
 	s.pipe = nil
 	s.proc = nil
+	s.pipePlayback = nil
 	s.spool = nil
 	s.mu.Unlock()
 	if spool != nil {
@@ -1087,14 +1109,18 @@ type flushWriter struct {
 }
 
 type httpWriteTracker struct {
-	writer io.Writer
-	failed bool
+	writer  io.Writer
+	failed  bool
+	onStart func()
 }
 
 func (w *httpWriteTracker) Write(p []byte) (int, error) {
 	n, err := w.writer.Write(p)
 	if err != nil || n != len(p) {
 		w.failed = true
+	} else if n > 0 && w.onStart != nil {
+		w.onStart()
+		w.onStart = nil
 	}
 	return n, err
 }
@@ -1173,6 +1199,7 @@ func (s *httpSession) detachOwnedHTTP() {
 	s.closeProgressiveMuxesLocked()
 	proc, pipe, spool := s.proc, s.pipe, s.spool
 	s.proc, s.pipe, s.spool = nil, nil, nil
+	s.pipePlayback = nil
 	s.mu.Unlock()
 	if spool != nil {
 		spool.stop()

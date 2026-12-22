@@ -51,6 +51,13 @@ type Artwork interface {
 	ImageURLFunc() ImageURLFunc
 }
 
+// ArtworkServed is told that a client was served an image's bytes. Work
+// derived from an image (its BlurHash, ThumbHash and size) starts there,
+// never from a listing that only describes it.
+type ArtworkServed interface {
+	ObserveArtwork(context.Context, ArtworkRequest, Image)
+}
+
 // ValidArtworkPath exposes the shared, pure artwork filename contract.
 func ValidArtworkPath(path string) bool { return core.ValidArtworkPath(path) }
 
@@ -68,6 +75,11 @@ type ArtworkUploadHandler interface {
 
 type OwnerArtworkReader interface {
 	OwnerArtwork(context.Context, ArtworkRequest, string) ([]byte, string, error)
+}
+
+// ArtworkPosterOrdering reports whether poster selection follows the configured source order.
+type ArtworkPosterOrdering interface {
+	UsesOrderedPosters() bool
 }
 
 // OwnerArtworkVersioner exposes a cheap cache identity for metadata image URLs.

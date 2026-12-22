@@ -848,6 +848,14 @@ func (s surfaceLiveTV) VisibleTo(ctx context.Context, u *frontend.User) bool {
 	visible, _ := s.app.livetv.AppAvailability(s.withApp(ctx), u)
 	return visible
 }
+
+func (s surfaceLiveTV) VisibleToMany(ctx context.Context, viewers []*frontend.Viewer) map[int64]bool {
+	if !s.appsOffered() {
+		return nil
+	}
+	return s.app.livetv.AppAvailabilityMany(s.withApp(ctx), viewers)
+}
+
 func (s surfaceLiveTV) ServeXMLTV(w http.ResponseWriter, r *http.Request, u *frontend.User) {
 	if h := s.host(); h != nil {
 		if s.surface != "" {
@@ -999,6 +1007,13 @@ func (s surfaceLiveTV) GuideForChannels(ctx context.Context, u *frontend.User, f
 	}
 	return h.GuideForChannels(s.withApp(ctx), u, from, until, channelIDs)
 }
+func (s surfaceLiveTV) GuideForChannelBatches(ctx context.Context, u *frontend.User, from, until time.Time, batches [][]string) ([][]frontend.LiveTVProgramme, error) {
+	h, ok := s.host().(frontend.LiveTVGuideBatchReader)
+	if !ok {
+		return nil, core.ErrNotAvailable
+	}
+	return h.GuideForChannelBatches(s.withApp(ctx), u, from, until, batches)
+}
 func (s surfaceLiveTV) GuideWindow(ctx context.Context, u *frontend.User, from, until time.Time) ([]frontend.LiveTVProgramme, error) {
 	h := s.host()
 	if h == nil {
@@ -1062,6 +1077,23 @@ func (s surfaceLiveTV) Session(ctx context.Context, id string, u *frontend.User)
 	}
 	return h.Session(ctx, id, u)
 }
+
+// SessionWithQuality implements frontend.LiveTVQualityNegotiator.
+func (s surfaceLiveTV) SessionWithQuality(ctx context.Context, id string, u *frontend.User, quality frontend.LiveTVPlaybackQuality) (frontend.LiveTVSessionInfo, error) {
+	if s.appsOffered() && s.app.liveTVRemote() {
+		in := liveTVWorkFor(s.withApp(ctx), u)
+		in.ID, in.Quality = id, quality
+		return callLiveTVWorker[frontend.LiveTVSessionInfo](ctx, s.app, "session", in)
+	}
+	h := s.host()
+	if h == nil {
+		return frontend.LiveTVSessionInfo{}, core.ErrNotAvailable
+	}
+	if negotiate, ok := h.(frontend.LiveTVQualityNegotiator); ok {
+		return negotiate.SessionWithQuality(ctx, id, u, quality)
+	}
+	return h.Session(ctx, id, u)
+}
 func (s surfaceLiveTV) ServeDASH(w http.ResponseWriter, r *http.Request, id string, u *frontend.User) error {
 	if s.appsOffered() && s.app.liveTVRemote() {
 		return s.app.relayLiveTVMedia(w, r, "dash", u, liveTVMediaRequest{ID: id, Surface: s.surface})
@@ -1093,6 +1125,31 @@ func (s surfaceLiveTV) ViewingSessions() []*frontend.PlaySession {
 	}
 	return nil
 }
+
+// LiveViewers lists every node's Live TV viewers once, from the same
+// cluster session list as the owner's Now Playing (#1740).
+func (s surfaceLiveTV) LiveViewers(ctx context.Context) []*frontend.PlaySession {
+	if !s.appsOffered() {
+		return nil
+	}
+	var out []*frontend.PlaySession
+	for _, ps := range s.app.frontendActivitySessions(ctx) {
+		if ps != nil && ps.LiveChannel != nil && ps.Archive == nil && !liveProgrammeSource(ps) {
+			out = append(out, ps)
+		}
+	}
+	return out
+}
+
+// EndLiveViewer is the owner's stop for one Live TV viewer, shared with the
+// console and Flows.
+func (s surfaceLiveTV) EndLiveViewer(ctx context.Context, id, reason string) error {
+	if !s.appsOffered() {
+		return core.ErrNotAvailable
+	}
+	return s.app.stopOwnerSessionWithReason(ctx, id, reason)
+}
+
 func (s surfaceLiveTV) NoteClientActivity() {
 	if !s.appsOffered() {
 		return
@@ -1122,6 +1179,8 @@ func (s surfaceLiveTV) LogoKey() []byte {
 var (
 	_ frontend.LiveTV                   = surfaceLiveTV{}
 	_ frontend.LiveTVGroups             = surfaceLiveTV{}
+	_ frontend.LiveTVQualityNegotiator  = surfaceLiveTV{}
+	_ frontend.LiveTVActivity           = surfaceLiveTV{}
 	_ frontend.LiveTVSearch             = surfaceLiveTV{}
 	_ frontend.LiveGuidePager           = surfaceLiveTV{}
 	_ frontend.LiveGuideChannelResolver = surfaceLiveTV{}

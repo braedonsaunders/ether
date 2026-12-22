@@ -134,11 +134,11 @@ func (ps *appPageService) PreparePageDraft(ctx context.Context, p core.RowPage, 
 	return ps.a.personalize.PreparePageDraft(ctx, p, viewer)
 }
 
-func (vs *appViewerService) ValidateViewerRules(rules catalog.ViewerRules) error {
+func (vs *appViewerService) ValidateViewerRules(ctx context.Context, rules catalog.ViewerRules) error {
 	if vs.a.catalog == nil {
 		return core.ErrNotAvailable
 	}
-	return vs.a.catalog.ValidateViewerRules(rules)
+	return vs.a.catalog.ValidateViewerRules(ctx, rules)
 }
 
 func (vs *appViewerService) GlobalViewerCatalogRules() ([]core.LibraryExclusion, []string, string) {

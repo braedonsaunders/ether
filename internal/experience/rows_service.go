@@ -477,8 +477,21 @@ func entryIdentity(e frontend.RowEntry) string {
 func RowEntryIdentity(e frontend.RowEntry) string { return entryIdentity(e) }
 
 // IssueRowReceipts authorizes only the rows delivered by a server surface. It
-// writes one receipt per row, instead of rebuilding and issuing all of Home.
+// issues one receipt per row, without rebuilding Home.
 func (s *RowsService) IssueRowReceipts(ctx context.Context, req frontend.RowRequest, protocol core.Protocol, rows []frontend.Row) ([]frontend.Row, error) {
+	return s.issueRowReceipts(ctx, req, protocol, rows, false)
+}
+
+// IssueDeliveredRowReceipts records the delivery while issuing private play
+// receipts for a MediaBrowser Recommendations response.
+func (s *RowsService) IssueDeliveredRowReceipts(ctx context.Context, req frontend.RowRequest, protocol core.Protocol, rows []frontend.Row) ([]frontend.Row, error) {
+	if (protocol != "jellyfin" && protocol != "emby") || req.Placement != frontend.PlacementLibrary || s.d.Receipts.seal == nil {
+		return nil, frontend.ErrNotAvailable
+	}
+	return s.issueRowReceipts(ctx, req, protocol, rows, true)
+}
+
+func (s *RowsService) issueRowReceipts(ctx context.Context, req frontend.RowRequest, protocol core.Protocol, rows []frontend.Row, delivered bool) ([]frontend.Row, error) {
 	if len(rows) == 0 {
 		return nil, nil
 	}
@@ -500,16 +513,16 @@ func (s *RowsService) IssueRowReceipts(ctx context.Context, req frontend.RowRequ
 				imp.Items = append(imp.Items, entry.Title.Key)
 			}
 		}
-		subjects = append(subjects, ReceiptSubject{Kind: "row", ID: row.ID, Purpose: row.Purpose, Rank: row.Rank, Impression: imp})
+		subjects = append(subjects, ReceiptSubject{Kind: "row", ID: row.ID, Purpose: row.Purpose, Rank: row.Rank, Impression: imp, delivered: delivered})
 	}
 	tokens, err := s.d.Receipts.IssueBatch(ctx, req.Viewer, req.Device, protocol, subjects)
-	if err != nil {
+	if tokens == nil {
 		return nil, err
 	}
 	for n := range out {
 		out[n].Handle = tokens[n]
 	}
-	return out, nil
+	return out, err
 }
 
 func filterOfferedRows(rows []frontend.Row, offered func(frontend.Row) bool) []frontend.Row {

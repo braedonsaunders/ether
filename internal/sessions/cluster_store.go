@@ -270,12 +270,22 @@ func (c clusterStore) cleanup(ctx context.Context) error {
 	return err
 }
 
+// expire and expireExternal read before they write: the heartbeat calls
+// them every 15 s, and an idle cluster has nothing to expire.
 func (c clusterStore) expire(ctx context.Context, cutoff time.Time) error {
+	var due bool
+	if err := c.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM plex_sessions WHERE broker_managed=1 AND updated_at<?)`, cutoff.UnixMilli()).Scan(&due); err != nil || !due {
+		return err
+	}
 	_, err := c.db.ExecContext(ctx, `DELETE FROM plex_sessions WHERE broker_managed=1 AND updated_at<?`, cutoff.UnixMilli())
 	return err
 }
 
 func (c clusterStore) expireExternal(ctx context.Context, cutoff time.Time) error {
+	var due bool
+	if err := c.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM plex_sessions WHERE broker_managed=0 AND surface IS NOT NULL AND active=1 AND updated_at<?)`, cutoff.UnixMilli()).Scan(&due); err != nil || !due {
+		return err
+	}
 	_, err := c.db.ExecContext(ctx, `UPDATE plex_sessions SET active=0 WHERE broker_managed=0 AND surface IS NOT NULL AND active=1 AND updated_at<?`, cutoff.UnixMilli())
 	return err
 }

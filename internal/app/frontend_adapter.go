@@ -191,9 +191,13 @@ func (a *App) adapterStreamURLOptions(issuer *frontendadapter.TicketIssuer) func
 		if issuer == nil {
 			return "", plugins.ErrUnavailable
 		}
-		ref, _, _, err := a.adapterItemAccess(ctx, pluginID, viewerID, itemRef, opts.PartIndex)
+		ref, _, libID, err := a.adapterItemAccess(ctx, pluginID, viewerID, itemRef, opts.PartIndex)
 		if err != nil {
 			return "", err
+		}
+		kind, err := a.pluginsRT.pluginitems.GetKindByLibrary(ctx, libID)
+		if err != nil || kind.Decl.MetadataOnly {
+			return "", core.ErrNotFound
 		}
 		adapterKey, _ := plugins.AdapterKeyFromContext(ctx)
 		grant := frontendadapter.StreamGrant{
@@ -392,7 +396,7 @@ func (a *App) adapterKindVisibleIDs(ctx context.Context, pluginID, kindKey strin
 	allowed := make(map[string]bool, len(loaded))
 	for _, it := range loaded {
 		t := pluginitems.Project(it, rec.Decl, lib.Present)
-		if a.safety.PolicyAllowed(viewer, &t) {
+		if a.safety.PolicyAllowedContext(ctx, viewer, &t) {
 			allowed[it.ID] = true
 		}
 	}
@@ -477,12 +481,17 @@ func (a *App) adapterKindBrowse() func(ctx context.Context, pluginID string, vie
 			return core.KindPage{}, err
 		}
 		filterSafety := a.viewerHasPluginContentFilter(viewer)
-		var kindRec pluginitems.KindRecord
-		if filterSafety {
-			kindRec, err = items.GetKindByLibrary(ctx, lib.ID)
-			if err != nil {
-				return core.KindPage{}, err
+		kindRec, err := items.GetKindByLibrary(ctx, lib.ID)
+		if err != nil {
+			return core.KindPage{}, err
+		}
+		applyKindPlayback := func(page []core.KindItem) []core.KindItem {
+			if kindRec.Decl.MetadataOnly {
+				for i := range page {
+					page[i].Playable = false
+				}
 			}
+			return page
 		}
 		limit := q.Limit
 		if limit <= 0 {
@@ -530,7 +539,7 @@ func (a *App) adapterKindBrowse() func(ctx context.Context, pluginID string, vie
 				filtered := make([]core.KindItem, 0, len(outItems))
 				for _, it := range outItems {
 					t := pluginitems.Project(it, kindRec.Decl, lib.Present)
-					if a.safety.PolicyAllowed(viewer, &t) {
+					if a.safety.PolicyAllowedContext(ctx, viewer, &t) {
 						filtered = append(filtered, it)
 					}
 				}
@@ -546,7 +555,7 @@ func (a *App) adapterKindBrowse() func(ctx context.Context, pluginID string, vie
 			if outItems == nil {
 				outItems = []core.KindItem{}
 			}
-			return core.KindPage{Items: outItems, NextCursor: page.NextCursor, Total: totalPtr}, nil
+			return core.KindPage{Items: applyKindPlayback(outItems), NextCursor: page.NextCursor, Total: totalPtr}, nil
 		}
 		var parentRef core.ItemRef
 		if q.ParentID != "" {
@@ -583,7 +592,7 @@ func (a *App) adapterKindBrowse() func(ctx context.Context, pluginID string, vie
 				total := page.Total
 				totalPtr = &total
 			}
-			return core.KindPage{Items: outItems, NextCursor: page.NextCursor, Total: totalPtr}, nil
+			return core.KindPage{Items: applyKindPlayback(outItems), NextCursor: page.NextCursor, Total: totalPtr}, nil
 		}
 		const maxSafetyWalkPages = 20
 		kept := make([]core.KindItem, 0, limit)
@@ -613,7 +622,7 @@ func (a *App) adapterKindBrowse() func(ctx context.Context, pluginID string, vie
 			}
 			for _, it := range page.Items {
 				t := pluginitems.Project(it, kindRec.Decl, lib.Present)
-				if a.safety.PolicyAllowed(viewer, &t) {
+				if a.safety.PolicyAllowedContext(ctx, viewer, &t) {
 					kept = append(kept, it)
 				}
 			}
@@ -623,7 +632,7 @@ func (a *App) adapterKindBrowse() func(ctx context.Context, pluginID string, vie
 			}
 			cursor = nextCursor
 		}
-		return core.KindPage{Items: kept, NextCursor: nextCursor}, nil
+		return core.KindPage{Items: applyKindPlayback(kept), NextCursor: nextCursor}, nil
 	}
 }
 
@@ -1048,18 +1057,18 @@ func (m adapterManager) ServeFrontendArt(ctx context.Context, w http.ResponseWri
 	}
 	rawURL := ""
 	for _, art := range item.Art {
-		if strings.TrimSpace(art.URL) == "" {
+		if strings.TrimSpace(art.Source()) == "" {
 			continue
 		}
 		if spec.Role == "" || strings.EqualFold(art.Role, spec.Role) {
-			rawURL = art.URL
+			rawURL = art.ProjectedPath()
 			break
 		}
 	}
 	if rawURL == "" && spec.Role != "" {
 		for _, art := range item.Art {
-			if strings.TrimSpace(art.URL) != "" {
-				rawURL = art.URL
+			if strings.TrimSpace(art.Source()) != "" {
+				rawURL = art.ProjectedPath()
 				break
 			}
 		}
@@ -1068,7 +1077,7 @@ func (m adapterManager) ServeFrontendArt(ctx context.Context, w http.ResponseWri
 		http.Error(w, "not found", http.StatusNotFound)
 		return
 	}
-	data, _, err := m.app.readPluginArtworkForPlugin(ctx, pluginID, rawURL)
+	data, _, err := m.app.readPluginArtworkURL(ctx, libID, rawURL)
 	frontendadapter.SetSandboxHeaders(w.Header())
 	if err != nil || len(data) == 0 {
 		http.Error(w, "not found", http.StatusNotFound)

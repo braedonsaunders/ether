@@ -17,6 +17,10 @@ const rankedSourceGrace = 2 * time.Second
 // equivalent ready backup overtakes it or a stalled lead yields an extra slot.
 const RankedSourceGrace = rankedSourceGrace
 
+// RankedVideoLeadGrace gives a preferred picture the movie validation
+// budget before a ready lower-quality backup can take over.
+const RankedVideoLeadGrace = candidateBudget
+
 // A health check that downloads an NZB (or a torrent file) spends one of the
 // indexer's daily grabs. A second such check starts only as a hedge: when
 // the one in flight fails, or has run longer than a healthy check usually

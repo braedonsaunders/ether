@@ -2,6 +2,7 @@ package playback
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"slices"
@@ -44,6 +45,98 @@ func (k *kindSource) ReleaseID() string { return k.rel.ID }
 func (k *kindSource) Close() error      { k.closed = true; return nil }
 
 var pluginKindKey = core.PluginKey(1)
+
+func TestPrepareKindStereoOptInUsesProbedLayout(t *testing.T) {
+	rel := mkv("probed-stereo", 200000, 100*time.Second)
+	rel.Stereo3D = "HSBS"
+	h := newHarness(t, []*fakeRelease{rel}, nil)
+	in := kindInput(rel)
+	caps := defaultCaps("stereo-kind")
+	if _, err := h.m.PrepareKind(t.Context(), owner, in, caps); !errors.Is(err, core.ErrNotAvailable) {
+		t.Fatalf("legacy auto with probed stereo: %v", err)
+	}
+	in.Title.KindAllowStereo = true
+	ps, err := h.m.PrepareKind(t.Context(), owner, in, caps)
+	if err != nil || ps.Info.Video() == nil || ps.Info.Video().Stereo3D != "HSBS" {
+		t.Fatalf("opted-in auto = %+v, %v", ps, err)
+	}
+	profile := h.m.selectProfile(caps, owner, in.Title.Key)
+	profile.ThreeDMode = core.ThreeDOff
+	h.m.deps.SelectProfile = func(core.ClientCaps, *core.User, string) core.QualityProfile { return profile }
+	if _, err := h.m.PrepareKind(t.Context(), owner, in, caps); !errors.Is(err, core.ErrNotAvailable) {
+		t.Fatalf("explicit profile Off with a warm stereo session: %v", err)
+	}
+}
+
+func TestPrepareKindStereoOptInOnSelectedRelease(t *testing.T) {
+	rel := mkv("resolve-stereo", 200000, 100*time.Second)
+	rel.Stereo3D = "HSBS"
+	h := newHarness(t, []*fakeRelease{rel}, nil)
+	in := kindInput(rel)
+	allowed := true
+	in.OpenCandidate = func(context.Context, []string) (core.MediaSource, core.Release, error) {
+		return &kindSource{rel: rel}, core.Release{ID: rel.ID, KindAllowStereo: allowed}, nil
+	}
+	caps := defaultCaps("resolve-stereo")
+	started, err := h.m.PrepareKind(t.Context(), owner, in, caps)
+	if err != nil {
+		t.Fatalf("resolver opt-in failed: %v", err)
+	}
+	warm, err := h.m.PrepareKind(t.Context(), owner, in, caps)
+	if err != nil || warm.ID != started.ID {
+		t.Fatalf("resolver opt-in not preserved for session reuse: %v", err)
+	}
+	profile := h.m.selectProfile(caps, owner, in.Title.Key)
+	profile.ThreeDMode = core.ThreeDOff
+	h.m.deps.SelectProfile = func(core.ClientCaps, *core.User, string) core.QualityProfile { return profile }
+	if _, err := h.m.PrepareKind(t.Context(), owner, in, caps); !errors.Is(err, core.ErrNotAvailable) {
+		t.Fatalf("profile Off with a warm resolve-opted stereo session: %v", err)
+	}
+	profile.ThreeDMode = ""
+	allowed = false
+	if _, err := h.m.PrepareKind(t.Context(), owner, in, caps); !errors.Is(err, core.ErrNotAvailable) {
+		t.Fatalf("following reply inherited old stereo permission: %v", err)
+	}
+}
+
+func TestPrepareKindAutomaticStereoProfilesWithOrWithoutResolveOptIn(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		product string
+		mode    string
+	}{
+		{name: "Quest default", product: "Plex for Meta Quest"},
+		{name: "Prefer profile", mode: core.ThreeDPrefer},
+		{name: "Require profile", mode: core.ThreeDRequire},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, allow := range []bool{false, true} {
+				t.Run(fmt.Sprintf("allowStereo=%t", allow), func(t *testing.T) {
+					rel := mkv("profile-stereo", 200000, 100*time.Second)
+					rel.Stereo3D = "HSBS"
+					h := newHarness(t, []*fakeRelease{rel}, nil)
+					in := kindInput(rel)
+					in.OpenCandidate = func(context.Context, []string) (core.MediaSource, core.Release, error) {
+						return &kindSource{rel: rel}, core.Release{ID: rel.ID, KindAllowStereo: allow}, nil
+					}
+					caps := defaultCaps("stereo-profile")
+					caps.Product = tc.product
+					h.m.deps.SelectProfile = func(core.ClientCaps, *core.User, string) core.QualityProfile {
+						return core.QualityProfile{ThreeDMode: tc.mode}
+					}
+					started, err := h.m.PrepareKind(t.Context(), owner, in, caps)
+					if err != nil || started.Info.Video() == nil || started.Info.Video().Stereo3D != "HSBS" {
+						t.Fatalf("cold auto stereo: %+v, %v", started, err)
+					}
+					warm, err := h.m.PrepareKind(t.Context(), owner, in, caps)
+					if err != nil || warm.ID != started.ID {
+						t.Fatalf("warm auto stereo: %+v, %v", warm, err)
+					}
+				})
+			}
+		})
+	}
+}
 
 // kindInput builds a KindInput whose projected title is a plugin leaf and
 // whose bytes come from a fakeRelease registered with the harness engine so

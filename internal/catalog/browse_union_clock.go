@@ -21,11 +21,14 @@ type titleUnionClock struct {
 }
 
 type titleUnionBoundaries struct {
-	releaseIndex string
-	parts        []string
-	args         []any
-	binds        [][]any
+	releaseIndex      string
+	seekNativeRelease bool
+	parts             []string
+	args              []any
+	binds             [][]any
 }
+
+const boundaryReleaseIndex = titleReleasedIndex
 
 func (b *titleUnionBoundaries) add(query string, args ...any) {
 	for i, p := range b.parts {
@@ -76,7 +79,7 @@ func (c *Catalog) titleUnionFilterKey(f core.Filter, now int64) string {
 // Release check deadlines are tracked separately by the evidence dependency.
 func (c *Catalog) titleUnionClock(ctx context.Context, filters []core.Filter, cfg config.Catalog, now time.Time, order core.SortOrder, native core.TitleBrowseRank) titleUnionClock {
 	ts := now.Unix()
-	clock := titleUnionClock{at: ts, membership: c.homeBoundarySeeks(ctx)}
+	clock := titleUnionClock{at: ts, membership: titleUnionBoundaries{releaseIndex: c.indexedBy(boundaryReleaseIndex)}}
 	var hasMovies, hasShows bool
 	for _, f := range filters {
 		movie, show := f.Type != core.TypeShow, f.Type != core.TypeMovie
@@ -86,17 +89,24 @@ func (c *Catalog) titleUnionClock(ctx context.Context, filters []core.Filter, cf
 		}
 		if !ownedLibrarySource(f) {
 			c.addAvailabilityBoundaries(&clock.membership, f, movie, show, ts)
-			if movie && cfg.ReleaseMode == config.ModeDigital && !(f.DigitalDiscovery && f.HiddenMovieSeq != 0) {
+			// The catalogue gate and viewer discovery share one rule, so both
+			// change at the same cinema-age and home-release boundaries.
+			gate := movie && cfg.ReleaseMode == config.ModeDigital && !(f.DigitalDiscovery && f.HiddenMovieSeq != 0)
+			discovery := movie && f.DigitalDiscovery && f.HiddenMovieSeq == 0
+			if gate || discovery {
 				cutoff := homeReleaseCutoff(now)
-				if clock.membership.releaseIndex != "" {
+				// Only the small-host path uses every cinema date as a conservative deadline.
+				if core.SmallHostHomeRead(ctx) && clock.membership.releaseIndex != "" {
 					clock.membership.releases("movie", ts, ts-cutoff+1)
 				} else {
 					clock.membership.add("SELECT MIN(t.released_ts)+? AS boundary FROM catalog_titles t WHERE t.type='movie' AND t.release_known=1 AND t.adult=0 AND t.released_ts>=? AND NOT EXISTS (SELECT 1 FROM catalog_home_release h WHERE h.key=t.key AND h.checked=1 AND h.earliest_ts<>0 LIMIT 1 OFFSET 0)",
 						ts-cutoff+1, cutoff)
 				}
+			}
+			if gate {
 				clock.membership.homeReleases(ts, cfg.HomeReleaseOffsetDays)
 			}
-			if movie && f.DigitalDiscovery && f.DigitalDateEvidence && f.HiddenMovieSeq == 0 {
+			if discovery && (!gate || f.HomeReleaseOffsetDays != cfg.HomeReleaseOffsetDays) {
 				clock.membership.homeReleases(ts, f.HomeReleaseOffsetDays)
 			}
 		}
@@ -137,7 +147,7 @@ func (c *Catalog) titleUnionClock(ctx context.Context, filters []core.Filter, cf
 	return clock
 }
 
-func (c *Catalog) addBrowseEvidenceBoundaries(b *titleUnionBoundaries, f core.Filter, cfg config.Catalog, scopeAt, now int64) error {
+func (c *Catalog) addBrowseEvidenceBoundaries(ctx context.Context, b *titleUnionBoundaries, f core.Filter, cfg config.Catalog, scopeAt, now int64) error {
 	if f.Playable == "no" || f.DebridCached == "no" {
 		return nil
 	}
@@ -154,7 +164,7 @@ func (c *Catalog) addBrowseEvidenceBoundaries(b *titleUnionBoundaries, f core.Fi
 	scope := f
 	scope.Playable, scope.DebridCached = "", ""
 	scope.Qualities, scope.EvidenceResolutions, scope.EvidenceHDR, scope.EvidenceAudioLanguages = nil, nil, nil, nil
-	where, args, err := c.browseWhereTier(scope, false, browseAllTiers, cfg, scopeAt)
+	where, args, err := c.browseWhereTier(ctx, scope, false, browseAllTiers, cfg, scopeAt)
 	if err != nil {
 		return err
 	}
@@ -188,24 +198,24 @@ func (c *Catalog) addBrowseEvidenceBoundaries(b *titleUnionBoundaries, f core.Fi
 	return nil
 }
 
-func (c *Catalog) homeBoundarySeeks(ctx context.Context) titleUnionBoundaries {
-	var b titleUnionBoundaries
-	if core.SmallHostHomeRead(ctx) {
-		b.releaseIndex = c.indexedBy("catalog_titles_type_browse_count")
-	}
-	return b
-}
-
 func (b *titleUnionBoundaries) releases(typ string, now, lag int64) {
 	if b.releaseIndex != "" {
-		// The index needs the entire equality prefix to seek to the first
-		// release. Include both catalogue browsability states.
-		for _, browsable := range []int{0, 1} {
-			b.add("SELECT (SELECT released_ts FROM catalog_titles"+b.releaseIndex+
-				"WHERE type=? AND browsable=? AND adult=0 AND release_known=1 AND released_ts>? ORDER BY released_ts LIMIT 1)+? AS boundary",
-				typ, browsable, now-lag, lag)
-		}
+		b.add("SELECT (SELECT released_ts FROM catalog_titles"+b.releaseIndex+
+			"WHERE type=? AND adult=0 AND release_known=1 AND released_ts>? ORDER BY released_ts LIMIT 1)+? AS boundary",
+			typ, now-lag, lag)
 		return
+	}
+	if b.seekNativeRelease {
+		switch typ {
+		case "movie", "show", "season", "episode":
+			// Constant types let PostgreSQL use the release indexes for
+			// individual media types even with a generic plan. Each range
+			// only needs its first qualifying date.
+			b.add("SELECT (SELECT released_ts FROM catalog_titles WHERE type='"+typ+
+				"' AND release_known=1 AND adult=0 AND released_ts>? ORDER BY released_ts LIMIT 1)+? AS boundary",
+				now-lag, lag)
+			return
+		}
 	}
 	b.add("SELECT MIN(released_ts)+? AS boundary FROM catalog_titles WHERE type=? AND release_known=1 AND adult=0 AND released_ts>?", lag, typ, now-lag)
 }

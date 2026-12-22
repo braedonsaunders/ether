@@ -1,31 +1,8 @@
 import { Film, Folder, ListFilter, Tv, Plug, Layers, ListVideo } from "lucide-react";
 import { textOf } from "../../lib/extend";
 import type { CatalogueSource, Library } from "./api";
-import { AddAddonDrawer } from "../../components/addons/AddAddonDrawer";
 import { PluginIcon } from "../../components/PluginIcon";
 import { getLocale, t, tn } from "../../i18n";
-
-export function AddStremioCatalogue({
-  onClose,
-  onAdded,
-}: {
-  onClose: () => void;
-  onAdded: () => void;
-}) {
-  return (
-    <AddAddonDrawer
-      open
-      role="list_source"
-      title={t("Add a Stremio add-on")}
-      submitLabel={t("Add add-on")}
-      onClose={onClose}
-      onAdded={() => {
-        onAdded();
-        onClose();
-      }}
-    />
-  );
-}
 
 export function SourceIcon({ source, size = 18 }: { source: CatalogueSource; size?: number }) {
   const Icon =

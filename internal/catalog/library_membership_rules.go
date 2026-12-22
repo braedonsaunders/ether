@@ -194,7 +194,7 @@ func (c *Catalog) loadLibraryMembership(ctx context.Context, changedSource strin
 	return nil
 }
 
-func (c *Catalog) bindLibraryMembership(id core.LibraryID, op string) (string, []any, func(*core.Title) bool) {
+func (c *Catalog) bindLibraryMembership(id core.LibraryID, op string) (string, []any, func(context.Context, *core.Title) bool) {
 	source, library := c.arrLibrarySQL()
 	// The download table is the SQL membership cache, updated in the same
 	// transaction as the Arr snapshot. Its covering index bounds each probe.
@@ -207,7 +207,7 @@ func (c *Catalog) bindLibraryMembership(id core.LibraryID, op string) (string, [
 		localMember = "NOT " + localMember
 	}
 	sqlCond := "EXISTS (SELECT 1 FROM libraries l WHERE l.id=? AND ((" + library + " AND " + arrMember + ") OR (l.deleted=0 AND EXISTS(SELECT 1 FROM local_roots lr WHERE lr.library_id=l.id) AND " + localMember + ")))"
-	return sqlCond, []any{id, localSourceKey}, func(t *core.Title) bool {
+	return sqlCond, []any{id, localSourceKey}, func(ctx context.Context, t *core.Title) bool {
 		if t == nil {
 			return false
 		}
@@ -216,7 +216,7 @@ func (c *Catalog) bindLibraryMembership(id core.LibraryID, op string) (string, [
 			cache := &c.libraryMembership
 			cache.mu.Lock()
 			if cache.snapshot.Load() == nil {
-				if err := c.loadLibraryMembership(context.Background(), ""); err != nil {
+				if err := c.loadLibraryMembership(ctx, ""); err != nil {
 					c.log.Error("load library membership", "err", err)
 				}
 			}

@@ -48,7 +48,14 @@ import {
   type FieldDef,
 } from "../settings/SchemaForm";
 import { PluginSourceCards, SourceCard, debridFix } from "./cards";
-import { addableKinds, debridKindsFrom, kindInfo, kindLabel, kindOptions } from "./debrid-kinds";
+import {
+  addableKinds,
+  debridKindsFrom,
+  debridPlaybackNote,
+  kindInfo,
+  kindLabel,
+  kindOptions,
+} from "./debrid-kinds";
 import { debridMark } from "./marks";
 import {
   OrderButtons,
@@ -427,6 +434,7 @@ export function DebridSources({
     editing && editing.index < providers.length && isDeclaredSource(editing.draft.id),
   );
   const defaultAddress = draft && boot.debridDefaultUrls?.[draft.kind];
+  const playbackNote = draft && debridPlaybackNote(kindInfo(kinds, draft.kind));
   const usesDefaultAddress = defaultAddress && (defaultAddress.locked || !draft?.baseUrl?.trim());
   const blocked = draft && kindInfo(kinds, draft.kind)?.allowed === false;
   const selectedStatus = live.find((p) => p.id === draft?.id);
@@ -799,6 +807,7 @@ export function DebridSources({
                       })}
                     </a>
                   ) : null}
+                  {playbackNote ? <span className="block">{playbackNote}</span> : null}
                   {errors.apiKey ? (
                     <span className="block text-xs text-danger" role="alert">
                       {errors.apiKey}

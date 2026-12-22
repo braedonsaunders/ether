@@ -38,6 +38,15 @@ func (o *postgresCatalogueCommitObserver) configure(_ context.Context, cfg *pgx.
 	t := &postgresCatalogueCommitTrace{observer: o}
 	cfg.Tracer = t
 	cfg.OnNotice = func(_ *pgconn.PgConn, n *pgconn.Notice) {
+		if n.Code == backfillGateWaitCode {
+			if runningCensus() != nil {
+				if t.backfillWaits == nil {
+					t.backfillWaits = make(map[string]struct{})
+				}
+				t.backfillWaits[n.Detail] = struct{}{}
+			}
+			return
+		}
 		if n.Code != "ET042" {
 			return
 		}
@@ -55,6 +64,7 @@ type postgresCatalogueCommitTrace struct {
 	observer         *postgresCatalogueCommitObserver
 	cataloguePending bool // used only by this pgx connection
 	policyPending    bool
+	backfillWaits    map[string]struct{}
 }
 
 func (t *postgresCatalogueCommitTrace) TraceQueryStart(ctx context.Context, _ *pgx.Conn, _ pgx.TraceQueryStartData) context.Context {
@@ -62,6 +72,18 @@ func (t *postgresCatalogueCommitTrace) TraceQueryStart(ctx context.Context, _ *p
 }
 
 func (t *postgresCatalogueCommitTrace) TraceQueryEnd(_ context.Context, conn *pgx.Conn, data pgx.TraceQueryEndData) {
+	if len(t.backfillWaits) != 0 {
+		if census := runningCensus(); census != nil {
+			counts := CensusBackfill{GateWaits: 1}
+			if data.Err != nil {
+				counts.FailedWrites = 1
+			}
+			for component := range t.backfillWaits {
+				census.countBackfill(component+"/1", counts)
+			}
+		}
+		clear(t.backfillWaits)
+	}
 	// pgx has read ReadyForQuery here, including when an autocommit
 	// statement returns rows. A notice inside an open transaction only
 	// arms the callback. Rollback discards its marker.

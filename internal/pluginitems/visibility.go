@@ -2,6 +2,7 @@ package pluginitems
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"time"
 
@@ -10,6 +11,100 @@ import (
 	"github.com/braedonsaunders/ether/internal/plugins"
 	"github.com/braedonsaunders/ether/internal/store"
 )
+
+const (
+	hiddenFlagSQL      = "(item_flags & 2) <> 0"
+	hiddenLibraryIndex = "plugin_items_hidden_library"
+	hiddenIndexVersion = 92
+)
+
+func init() {
+	store.Register("pluginitems", hiddenIndexVersion, `CREATE INDEX `+hiddenLibraryIndex+` ON plugin_items(library_id) WHERE `+hiddenFlagSQL+`;`)
+	// Plugin shelves are held back until it is there (UnlistedStatus).
+	store.RegisterOnlineFirst("pluginitems", hiddenIndexVersion)
+}
+
+// HasUnlisted answers an exact probe even during an upgrade, when checking
+// for the absence of hidden items may need to read every item in the library.
+func (s *Service) HasUnlisted(ctx context.Context, libraryID core.LibraryID) (bool, error) {
+	found, pending, err := s.UnlistedStatus(ctx, libraryID)
+	if !pending || err != nil {
+		return found, err
+	}
+	return s.hasUnlisted(ctx, libraryID, false)
+}
+
+// UnlistedStatus reports when the online upgrade has yet to publish the
+// sparse index. Callers can apply visibility per item or show a pending
+// count without synchronously searching the whole library.
+func (s *Service) UnlistedStatus(ctx context.Context, libraryID core.LibraryID) (found, pending bool, err error) {
+	ready, err := s.catalogueApplied(ctx, "pluginitems", hiddenIndexVersion)
+	if err != nil || !ready {
+		return false, err == nil, err
+	}
+	found, err = s.hasUnlisted(ctx, libraryID, true)
+	return found, false, err
+}
+
+func (s *Service) hasUnlisted(ctx context.Context, libraryID core.LibraryID, ready bool) (bool, error) {
+	from := "plugin_items"
+	if ready {
+		if store.DialectOf(s.db) == store.Postgres {
+			return s.hasUnlistedPostgres(ctx, libraryID)
+		}
+		from += " INDEXED BY " + hiddenLibraryIndex
+	}
+	var found bool
+	err := s.catalogueReader(ctx).QueryRowContext(ctx,
+		`SELECT EXISTS(SELECT 1 FROM `+from+` WHERE library_id=? AND `+hiddenFlagSQL+`)`, libraryID).Scan(&found)
+	return found, err
+}
+
+func (s *Service) hasUnlistedPostgres(ctx context.Context, libraryID core.LibraryID) (bool, error) {
+	// EXISTS can favor a sequential scan when Postgres estimates that almost
+	// every item has the hidden bit. Seek the first hidden library at or after
+	// this one so the sparse index can provide the ordering and stop at one row.
+	const query = `SELECT COALESCE((
+		SELECT library_id FROM plugin_items
+		WHERE library_id >= ? AND ` + hiddenFlagSQL + `
+		ORDER BY library_id LIMIT 1
+	) = ?, false)`
+	var found bool
+	err := s.catalogueReader(ctx).QueryRowContext(ctx, query, libraryID, libraryID).Scan(&found)
+	return found, err
+}
+
+// DiscoveryPolicy applies the plugin's unlisting decision to an existing
+// policy. The level limit bounds parent probes even for malformed older rows.
+func (s *Service) DiscoveryPolicy(ctx context.Context, lib core.Library) (*libraryfilter.Filter, error) {
+	policy, err := s.LibraryPolicy(ctx, lib)
+	if err != nil {
+		return nil, err
+	}
+	return s.ApplyDiscoveryScope(ctx, lib.ID, policy)
+}
+
+func (s *Service) ApplyDiscoveryScope(ctx context.Context, libraryID core.LibraryID, policy *libraryfilter.Filter) (*libraryfilter.Filter, error) {
+	if policy.HasPluginDiscoveryScope() {
+		return policy, nil
+	}
+	found, pending, err := s.UnlistedStatus(ctx, libraryID)
+	if err != nil || !found && !pending {
+		return policy, err
+	}
+	return policy.WithPluginDiscoveryScope(fmt.Sprintf(`
+		(i.item_flags & %[1]d) = 0 AND NOT EXISTS (
+			WITH RECURSIVE parents(ref, depth) AS (
+				SELECT i.parent_ref, 1 WHERE i.parent_ref <> ''
+				UNION ALL
+				SELECT p.parent_ref, parents.depth+1
+				FROM parents JOIN plugin_items p ON p.item_ref=parents.ref
+				WHERE parents.depth<4 AND p.parent_ref <> ''
+			)
+			SELECT 1 FROM parents JOIN plugin_items p ON p.item_ref=parents.ref
+			WHERE (p.item_flags & %[1]d) <> 0
+		)`, itemFlagHidden)), nil
+}
 
 // RuleFields exposes only rule facts backed by indexed storage.
 func RuleFields(decl plugins.MediaKindMeta) map[string]string {
@@ -170,7 +265,7 @@ func (s *Service) PreviewVisibility(ctx context.Context, library core.Library, s
 // ConsoleHasVisible probes the top-level library outside the request. A
 // policy that matches nothing may have to read the entire indexed scope.
 func (s *Service) ConsoleHasVisible(ctx context.Context, lib core.Library, level string) (visible, pending bool, err error) {
-	policy, err := s.LibraryPolicy(ctx, lib)
+	policy, err := s.DiscoveryPolicy(ctx, lib)
 	if err != nil {
 		return false, false, err
 	}

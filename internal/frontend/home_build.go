@@ -82,5 +82,5 @@ func FullHomeBuild(ctx context.Context) bool {
 // WithFullHomeWorkPending observes unfinished inputs without selecting the
 // foreground's ready-only personalization path.
 func WithFullHomeWorkPending(ctx context.Context, pending func()) context.Context {
-	return core.WithHomeWorkPending(ctx, pending)
+	return core.WithHomePageWorkPending(ctx, pending)
 }

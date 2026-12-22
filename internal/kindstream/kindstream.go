@@ -30,6 +30,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/logredact"
 	"github.com/braedonsaunders/ether/internal/newznab"
 	"github.com/braedonsaunders/ether/internal/nzb"
+	"github.com/braedonsaunders/ether/internal/releaseparse"
 	"github.com/braedonsaunders/ether/internal/resolver"
 	"github.com/braedonsaunders/ether/internal/safefetch"
 	"github.com/braedonsaunders/ether/internal/stream"
@@ -458,6 +459,10 @@ func ReleaseForSource(src core.PlayableSource) core.Release {
 	if rel.ID == "" {
 		rel.ID = firstNonEmptyStr(rel.InfoHash, rel.NZBRef, rel.TorrentRef, rel.MagnetURL)
 	}
+	rel.Info = releaseparse.Parse(rel.Name)
+	if r.Candidate != nil && r.Candidate.Resolution > 0 {
+		rel.Info.Height = r.Candidate.Resolution
+	}
 	return rel
 }
 
@@ -564,8 +569,10 @@ func routeTieredSources(ctx context.Context, sources []core.PlayableSource, rout
 			continue
 		}
 		tier := *sources[i].Tier
+		picture := relFor(sources[i]).Info
 		j := i + 1
-		for j < len(sources) && sources[j].Tier != nil && *sources[j].Tier == tier {
+		for j < len(sources) && sources[j].Tier != nil && *sources[j].Tier == tier &&
+			resolver.SameVideoTier(picture, relFor(sources[j]).Info) {
 			j++
 		}
 		if j-i < 2 {
@@ -680,6 +687,7 @@ func OpenSources(ctx context.Context, sources []core.PlayableSource, deps Deps) 
 	attempts := make([]*sourceAttempt, len(ordered))
 	skipErrs := make([]error, len(ordered))
 	usenetNonVideoGrabs := 0
+	audio := strings.HasPrefix(deps.DefaultReleaseMIME, "audio/")
 
 	outcome := resolver.RunRankedWindow(ctx, resolver.RankedWindowConfig[sourceAttempt]{
 		Count:     len(ordered),
@@ -687,10 +695,13 @@ func OpenSources(ctx context.Context, sources []core.PlayableSource, deps Deps) 
 		WideWidth: 4,
 		Grace:     resolver.RankedSourceGrace,
 		GraceFor: func(lead, other int) time.Duration {
-			if !strings.HasPrefix(deps.DefaultReleaseMIME, "audio/") {
-				return 0
+			if audio {
+				return sourceGraceFor(ordered[lead], ordered[other])
 			}
-			return sourceGraceFor(ordered[lead], ordered[other])
+			if !resolver.SameVideoTier(rels[lead].Info, rels[other].Info) {
+				return resolver.RankedVideoLeadGrace
+			}
+			return 0
 		},
 		Run: func(workCtx context.Context, i int, _ bool) sourceAttempt {
 			candCtx := workCtx
@@ -714,6 +725,15 @@ func OpenSources(ctx context.Context, sources []core.PlayableSource, deps Deps) 
 		},
 		Equivalent: func(lead, other int) bool {
 			return sourcesEquivalent(ordered[lead], ordered[other])
+		},
+		BackupDeadline: func(lead, other int, _ sourceAttempt, launched, _ time.Time) time.Time {
+			// A clearly lower, ready picture can rescue a stalled start even
+			// when the plugin assigned the releases different tiers.
+			low := rels[other].Info.ResolutionTier()
+			if !audio && low > 0 && rels[lead].Info.ResolutionTier() > low {
+				return launched.Add(resolver.RankedVideoLeadGrace)
+			}
+			return time.Time{}
 		},
 		SpendsGrab: func(i int) bool {
 			return grabs[i]
@@ -767,6 +787,13 @@ func OpenSources(ctx context.Context, sources []core.PlayableSource, deps Deps) 
 		var failures []SourceFailure
 		for i := 0; i < winIdx; i++ {
 			a := attempts[i]
+			if a == nil && i == outcome.Lead && outcome.LeadAge >= resolver.RankedVideoLeadGrace &&
+				!audio &&
+				!resolver.SameVideoTier(rels[i].Info, rels[winIdx].Info) {
+				// The healthy fallback reached the video grace before the
+				// lead finished. Pause startup retries and leave content health alone.
+				failures = append(failures, SourceFailure{Source: ordered[i], Err: context.DeadlineExceeded})
+			}
 			if a == nil || a.err == nil {
 				continue
 			}
@@ -1946,37 +1973,6 @@ func compatibleBookMIME(declared, sniffed string) bool {
 
 // ---------------------------------------------------------------------------
 // Transcode bridge & HTTP serving helpers for Slice J (spec §15.1)
-
-// Seeker wraps any ByteSource as an io.ReadSeekCloser so it can be passed to
-// http.ServeContent, standard library readers, or transcode pipelines.
-func Seeker(src ByteSource) io.ReadSeekCloser {
-	if rsc, ok := src.(io.ReadSeekCloser); ok {
-		return rsc
-	}
-	return &byteSourceSeeker{
-		src:  src,
-		sr:   io.NewSectionReader(src, 0, src.Size()),
-		size: src.Size(),
-	}
-}
-
-type byteSourceSeeker struct {
-	src  ByteSource
-	sr   *io.SectionReader
-	size int64
-}
-
-func (b *byteSourceSeeker) Read(p []byte) (int, error) {
-	return b.sr.Read(p)
-}
-
-func (b *byteSourceSeeker) Seek(offset int64, whence int) (int64, error) {
-	return b.sr.Seek(offset, whence)
-}
-
-func (b *byteSourceSeeker) Close() error {
-	return b.src.Close()
-}
 
 // Handler returns an http.Handler that serves a ByteSource with full HTTP Range
 // support (206 Partial Content, Accept-Ranges: bytes, Content-Type, and

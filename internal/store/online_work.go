@@ -3,8 +3,11 @@ package store
 import (
 	"context"
 	"database/sql"
+	"strings"
 	"sync"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/core"
 )
 
 // Online work is writing whose size follows the data: a derived-table
@@ -22,10 +25,17 @@ import (
 //   - RegisterOnlineSource names an owner of durable progress. The serving
 //     loop asks each source to submit its unfinished work when it starts.
 //   - ServeOnlineWork runs what is queued, one step per background-writer
-//     transaction. The server calls it once it is listening.
+//     transaction and within the WAL budget (RunChunkTx). The server calls
+//     it once it is listening.
 //   - DrainOnlineWork runs or waits for everything queued. Tests and offline
 //     tools use it; a server never does.
 type OnlineStep func(ctx context.Context, tx *sql.Tx) (done bool, err error)
+
+// onlineUnit is one turn of a unit of online work. Most units are an
+// OnlineStep, one background-writer transaction per turn (runOnlineStep).
+// An index build reads its table first, holding nothing, and then takes one
+// writer turn of its own (buildIndexTurn), still through runOnlineStep.
+type onlineUnit func(ctx context.Context, db *sql.DB) (done bool, err error)
 
 // OnlineSource submits the work its durable progress shows as unfinished.
 // It may read a bounded number of rows and must not write.
@@ -35,15 +45,37 @@ type OnlineSource func(ctx context.Context, db *sql.DB) error
 // is never dropped: its progress is durable and only a step can finish it.
 const onlineRetryCap = time.Minute
 
+// onlineRetryDelay is how long work waits for its next attempt after that
+// many failures in a row: a second, then twice as long each time, up to
+// onlineRetryCap.
+func onlineRetryDelay(failures int) time.Duration {
+	if failures < 7 {
+		return time.Second << (max(failures, 1) - 1)
+	}
+	return onlineRetryCap
+}
+
 type onlineWork struct {
-	mu      sync.Mutex
-	order   []string
-	steps   map[string]OnlineStep
-	failed  map[string]int
+	mu     sync.Mutex
+	order  []string
+	steps  map[string]onlineUnit
+	failed map[string]int
+	// failure is what the last attempt of a unit failed with. It is cleared
+	// by the first attempt that succeeds.
+	failure map[string]error
 	retryAt map[string]time.Time
 	running string
 	again   bool
 	serving bool
+	// progress is when a turn last succeeded, or when the queue was made:
+	// how long the queue has gone without one says whether it is stuck.
+	progress time.Time
+	// home names units a home page leaves out while they run.
+	home map[string]bool
+	// early is set while an unfinished upgrade rests (RestOnlineUpgrade): the
+	// only units of it that run. rested is closed when the rest ends.
+	early   map[string]bool
+	rested  chan struct{}
 	wake    chan struct{}
 	changed chan struct{}
 }
@@ -64,10 +96,98 @@ func onlineWorkOf(db *sql.DB) *onlineWork {
 		return w.(*onlineWork)
 	}
 	w, _ := onlineWorks.LoadOrStore(db, &onlineWork{
-		steps: make(map[string]OnlineStep), failed: make(map[string]int), retryAt: make(map[string]time.Time),
+		steps: make(map[string]onlineUnit), failed: make(map[string]int), failure: make(map[string]error),
+		retryAt: make(map[string]time.Time), progress: time.Now(), home: make(map[string]bool),
 		wake: make(chan struct{}, 1), changed: make(chan struct{}),
 	})
 	return w.(*onlineWork)
+}
+
+// onlineFailure is what the last attempt of the unit named key failed with.
+// It is nil when that attempt succeeded and when nothing is queued under the
+// name. It reads memory only and queues nothing.
+func onlineFailure(db *sql.DB, key string) error {
+	v, ok := onlineWorks.Load(db)
+	if !ok {
+		return nil
+	}
+	w := v.(*onlineWork)
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.failure[key]
+}
+
+// onlineQueueProgress reports the last success and whether the online
+// queue has neither a running turn nor an enqueued step.
+func onlineQueueProgress(db *sql.DB) (time.Time, bool) {
+	w := onlineWorkOf(db)
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.progress, w.running == "" && len(w.order) == 0
+}
+
+// RestOnlineUpgrade lets a server that has just started serve its first
+// clients before it goes on with an unfinished upgrade, whose copy from before
+// the upgrade, index builds and index drops read tables whole. Call it before
+// ServeOnlineWork. Until the returned function is called only the steps pages
+// wait for run (RegisterOnlineFirst). The rest is held in memory: a restart
+// begins a new one, and DrainOnlineWork ends it.
+func RestOnlineUpgrade(ctx context.Context, db *sql.DB) (goOn func()) {
+	early := map[string]bool{}
+	if p := onlineUpgradeOf(ctx, db); p != nil {
+		p.mu.Lock()
+		for _, s := range p.steps {
+			if p.leadsToFirst(s) {
+				early[stepWorkKey(s)] = true
+			}
+		}
+		p.mu.Unlock()
+	}
+	w := onlineWorkOf(db)
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.early == nil {
+		w.early, w.rested = early, make(chan struct{})
+	}
+	return w.endRest
+}
+
+func (w *onlineWork) endRest() {
+	w.mu.Lock()
+	if w.early != nil {
+		w.early = nil
+		close(w.rested)
+	}
+	w.mu.Unlock()
+	w.signal()
+}
+
+// restsLocked reports whether the unit named key waits for the rest to end.
+func (w *onlineWork) restsLocked(key string) bool {
+	return w.early != nil && !w.early[key] && (strings.HasPrefix(key, onlineUpgradeWork) ||
+		strings.HasPrefix(key, swapLeftovers) || strings.HasPrefix(key, deferredIndexWork))
+}
+
+func (w *onlineWork) rests(key string) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.restsLocked(key)
+}
+
+// awaitRested returns when no upgrade rests, or with ctx's error.
+func (w *onlineWork) awaitRested(ctx context.Context) error {
+	w.mu.Lock()
+	resting, rested := w.early != nil, w.rested
+	w.mu.Unlock()
+	if !resting {
+		return nil
+	}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-rested:
+		return nil
+	}
 }
 
 // RegisterOnlineSource adds a source of unfinished work. Call it from init.
@@ -81,11 +201,47 @@ func RegisterOnlineSource(name string, resume OnlineSource) {
 // already queued keeps its place. A key that is running is queued once more,
 // because the caller may have committed state the running step has passed.
 func SubmitOnlineWork(db *sql.DB, key string, step OnlineStep) {
+	submitOnlineStep(db, key, step, false)
+}
+
+func submitOnlineStep(db *sql.DB, key string, step OnlineStep, home bool) {
+	if step == nil {
+		return
+	}
+	queueOnlineUnit(db, key, func(ctx context.Context, db *sql.DB) (bool, error) {
+		return runOnlineStep(ctx, db, step)
+	}, home)
+}
+
+// SubmitHomeOnlineWork is SubmitOnlineWork for work a home page leaves out
+// while it runs. When a step finishes the work, or fails, home work settles
+// after the step has ended: pages built while it was pending are rebuilt,
+// with what it wrote or with the reader's own fallback.
+func SubmitHomeOnlineWork(db *sql.DB, key string, step OnlineStep) {
+	submitOnlineStep(db, key, step, true)
+}
+
+// OnlineWorkFailing reports whether the last attempt of the unit named key
+// failed. It reads memory only.
+func OnlineWorkFailing(db *sql.DB, key string) bool {
+	return onlineFailure(db, key) != nil
+}
+
+// submitOnlineTurn is SubmitOnlineWork for a unit that takes its writer turns
+// itself.
+func submitOnlineTurn(db *sql.DB, key string, step onlineUnit) {
+	queueOnlineUnit(db, key, step, false)
+}
+
+func queueOnlineUnit(db *sql.DB, key string, step onlineUnit, home bool) {
 	if db == nil || key == "" || step == nil {
 		return
 	}
 	w := onlineWorkOf(db)
 	w.mu.Lock()
+	if home {
+		w.home[key] = true
+	}
 	switch _, queued := w.steps[key]; {
 	case key == w.running:
 		w.again = true
@@ -112,6 +268,9 @@ func ServeOnlineWork(ctx context.Context, db *sql.DB, report func(key string, er
 	w.serving = true
 	w.mu.Unlock()
 	defer func() {
+		if p := onlineUpgradeOf(ctx, db); p != nil {
+			p.closeFills()
+		}
 		w.mu.Lock()
 		w.serving = false
 		w.changedLocked()
@@ -120,7 +279,9 @@ func ServeOnlineWork(ctx context.Context, db *sql.DB, report func(key string, er
 	if !resumeOnlineSources(ctx, db, report) {
 		return
 	}
+	gate := gateOfDB(ctx, db)
 	for ctx.Err() == nil {
+		gate.awaitSchemaGap(ctx)
 		key, step, wait := w.take(time.Now(), false)
 		if step == nil {
 			if wait <= 0 {
@@ -137,7 +298,7 @@ func ServeOnlineWork(ctx context.Context, db *sql.DB, report func(key string, er
 			timer.Stop()
 			continue
 		}
-		done, err := runOnlineStep(ctx, db, step)
+		done, err := step(ctx, db)
 		if err != nil && ctx.Err() == nil {
 			report(key, err)
 		}
@@ -183,6 +344,7 @@ func DrainOnlineWork(ctx context.Context, db *sql.DB) error {
 		return nil
 	}
 	w := onlineWorkOf(db)
+	w.endRest()
 	for {
 		w.mu.Lock()
 		if len(w.order) == 0 && w.running == "" {
@@ -204,17 +366,34 @@ func DrainOnlineWork(ctx context.Context, db *sql.DB) error {
 		if step == nil {
 			continue
 		}
-		done, err := runOnlineStep(ctx, db, step)
+		done, err := step(ctx, db)
 		w.finish(key, done, err)
 		if err != nil {
 			return err
 		}
+		if after, ok := ctx.Value(onlineTurnKey{}).(func() error); ok {
+			if err := after(); err != nil {
+				return err
+			}
+		}
 	}
+}
+
+type onlineTurnKey struct{}
+
+// WithOnlineTurn calls after between two turns of the work DrainOnlineWork runs
+// with this context. An error stops the work there, as when the process ends:
+// nothing is closed or cleaned up. Tests of interrupted upgrades use it.
+func WithOnlineTurn(ctx context.Context, after func() error) context.Context {
+	return context.WithValue(ctx, onlineTurnKey{}, after)
 }
 
 func runOnlineStep(ctx context.Context, db *sql.DB, step OnlineStep) (bool, error) {
 	var done bool
-	err := RunBackgroundTx(ctx, db, func(tx *sql.Tx) error {
+	// A long run of steps keeps to the WAL budget: a step that leaves the
+	// WAL over it makes the next one wait, here between steps and holding
+	// nothing, until the WAL has been truncated (wal_hold.go).
+	err := RunChunkTx(ctx, db, func(tx *sql.Tx) error {
 		var err error
 		done, err = step(ctx, tx)
 		return err
@@ -222,15 +401,12 @@ func runOnlineStep(ctx context.Context, db *sql.DB, step OnlineStep) (bool, erro
 	if err != nil {
 		return false, err
 	}
-	// A long run of chunks must not leave the WAL to the next reader. The
-	// runtime checkpointer reports its own errors.
-	_ = CheckpointBulkWrite(ctx, db)
 	return done, nil
 }
 
 // take reserves the first unit that is due. now-insensitive callers pass
 // ignoreDelay. Without a due unit it returns the wait until the next one.
-func (w *onlineWork) take(now time.Time, ignoreDelay bool) (string, OnlineStep, time.Duration) {
+func (w *onlineWork) take(now time.Time, ignoreDelay bool) (string, onlineUnit, time.Duration) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.running != "" {
@@ -238,6 +414,9 @@ func (w *onlineWork) take(now time.Time, ignoreDelay bool) (string, OnlineStep, 
 	}
 	var wait time.Duration
 	for i, key := range w.order {
+		if w.restsLocked(key) {
+			continue
+		}
 		if at, delayed := w.retryAt[key]; delayed && !ignoreDelay && at.After(now) {
 			if until := at.Sub(now); wait == 0 || until < wait {
 				wait = until
@@ -254,26 +433,36 @@ func (w *onlineWork) take(now time.Time, ignoreDelay bool) (string, OnlineStep, 
 // finish releases key. Unfinished and failed work goes to the back of the
 // queue, and so does work that was submitted while it ran.
 func (w *onlineWork) finish(key string, done bool, err error) {
+	settle := false
+	defer func() {
+		if settle {
+			core.HomeWorkSettled()
+		}
+	}()
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	settle = w.home[key] && (done || err != nil)
 	w.running = ""
+	if err == nil {
+		w.progress = time.Now()
+	}
 	switch {
 	case err != nil:
 		w.failed[key]++
-		delay := onlineRetryCap
-		if n := w.failed[key]; n < 7 {
-			delay = time.Second << (n - 1)
-		}
-		w.retryAt[key] = time.Now().Add(delay)
+		w.failure[key] = err
+		w.retryAt[key] = time.Now().Add(onlineRetryDelay(w.failed[key]))
 		w.order = append(w.order, key)
 	case !done || w.again:
 		delete(w.failed, key)
+		delete(w.failure, key)
 		delete(w.retryAt, key)
 		w.order = append(w.order, key)
 	default:
 		delete(w.failed, key)
+		delete(w.failure, key)
 		delete(w.retryAt, key)
 		delete(w.steps, key)
+		delete(w.home, key)
 	}
 	w.again = false
 	w.changedLocked()

@@ -42,6 +42,7 @@ type receiptToken struct {
 	Kind, ID, Purpose   string
 	Rank                int
 	Snapshot            string
+	Delivered           bool `json:",omitempty"`
 }
 
 func newReceiptSeal(key []byte) (cipher.AEAD, error) {

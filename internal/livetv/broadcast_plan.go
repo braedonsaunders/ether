@@ -18,11 +18,16 @@ type programmeSourceState struct {
 	recoveryTried map[core.RatingKey]bool
 	key           core.RatingKey
 	release       string
+	reopenedAt    time.Time // when a failed 4K copy was last opened again at once
+	tryAgainAfter time.Time // earliest time for one more try after every copy failed
 }
 
 // scheduleBroadcastPlanner snapshots the channel recipe and owns bounded
 // release exclusions for its currently prepared airings.
 type scheduleBroadcastPlanner struct {
+	// sourceKbps is the ordinary source limit; it never follows an upgrade.
+	sourceKbps int
+
 	sourceMu sync.Mutex
 	sources  map[string]*programmeSourceState
 

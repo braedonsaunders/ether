@@ -28,8 +28,10 @@ type changesSource interface {
 	Changes(ctx context.Context, tv bool, start, end time.Time, page int) (*tmdb.Paged[tmdb.ChangedID], error)
 }
 
-// changesMaxPages bounds a window. Split large ranges by date, and page
-// through a single oversized day over successive scheduled runs.
+// Split date ranges at TMDB's documented page limit (error 22). Single-day
+// change lists can serve more pages, so keep reading while they are available.
+// The per-pass budget also defines the stride of already saved cursors.
+const changesSplitPages = 500
 const changesMaxPages = 1000
 const changedTitlesPerPass = 250
 
@@ -271,6 +273,14 @@ func (c *Catalog) changedIDs(ctx context.Context, src changesSource, tv bool, si
 				var err error
 				res, err = readPage(start, end, page)
 				if err != nil {
+					// A UTC day cannot be split further. Keep every ID we could
+					// fetch and let later dates advance, including when an older
+					// server saved a continuation at the first unavailable page.
+					if start.Equal(end) && page > changesSplitPages && tmdb.IsInvalidPage(err) {
+						c.log.Warn("catalog: TMDB rejected a changes page, some edits may be missing",
+							"day", start.Format(time.DateOnly), "tv", tv, "first_unavailable_page", page, "reported_pages", total)
+						return nil, nil
+					}
 					return nil, err
 				}
 			}
@@ -278,7 +288,7 @@ func (c *Catalog) changedIDs(ctx context.Context, src changesSource, tv bool, si
 			if len(res.Results) == 0 && (page > 1 || total > 1) {
 				return nil, fmt.Errorf("catalog: empty TMDB changes page %d of %d for %s..%s", page, total, start.Format(time.DateOnly), end.Format(time.DateOnly))
 			}
-			if total > changesMaxPages && start.Before(end) {
+			if total > changesSplitPages && start.Before(end) {
 				days := int(end.Sub(start) / (24 * time.Hour))
 				mid := start.AddDate(0, 0, days/2)
 				next, err := readWindow(start, mid, 1, 0, nil)

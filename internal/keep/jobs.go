@@ -45,7 +45,7 @@ var Passive = time.Date(9999, 12, 31, 0, 0, 0, 0, time.UTC)
 // Why a passive wait waits. The column is separate from Reason, which
 // carries the pick identity and what the owner sees.
 const (
-	// ParkEvidence waits for health evidence about the chosen release:
+	// ParkEvidence waits for new health or selection evidence:
 	// fresh evidence or a successor job ends it, never a release.
 	ParkEvidence = "evidence"
 	// ParkPermanent follows an error no timer can fix. A settings change
@@ -281,7 +281,8 @@ func (s *Store) updateJob(ctx context.Context, j Job) (Job, error) {
 		j.OwnerNode = ""
 		j.LeaseUntil = time.Time{}
 	}
-	out, err := scanJob(s.db.QueryRowContext(ctx, `UPDATE keep_jobs SET status=?,outcome=?,reason=?,adds=?,tried=?,attempts=?,retry_at=?,owner_node=?,lease_until=?,resume_release=?,wait_until=?,waiting_since=?,park=?,coverage=?,due_at=?,revision=revision+1,updated_at=?
+	out, err := scanJob(s.db.QueryRowContext(ctx, `UPDATE keep_jobs SET adopting_hash=CASE WHEN status='running' THEN adopting_hash ELSE '' END,
+ status=?,outcome=?,reason=?,adds=?,tried=?,attempts=?,retry_at=?,owner_node=?,lease_until=?,resume_release=?,wait_until=?,waiting_since=?,park=?,coverage=?,due_at=?,revision=revision+1,updated_at=?
 WHERE id=? AND revision=? AND adds<=? AND tried<=? AND status IN ('queued','running','waiting') AND (status<>'running' OR (owner_node=? AND lease_until>?)) RETURNING `+jobColumns,
 		j.Status, j.Outcome, j.Reason, j.Adds, j.Tried, string(data), ms(j.RetryAt), j.OwnerNode, ms(j.LeaseUntil), j.ResumeRelease, ms(j.WaitUntil), ms(j.WaitingSince), j.Park, j.Coverage, dueAt(j), now, j.ID, j.Revision, j.Adds, j.Tried, owner, now))
 	if errors.Is(err, ErrNotFound) {
@@ -521,7 +522,10 @@ func (s *Store) NextDeadlines(ctx context.Context, walked, recovered time.Time) 
 // AsLeader returns a view of s whose recoveries (Requeue, RequeueExpired,
 // RequeueParked, CloseInvalid and Unblock) commit only while node still holds the
 // cluster leadership epoch, as Advance does, and return ErrNotLeader
-// otherwise. Epoch zero (a single node) has no fence.
+// otherwise. Epoch zero (a single node) has no fence there. The dispatch
+// gates (BeginDispatch, BindSelection, SettleDispatch) take the view's
+// node and epoch in place of the caller's, and with epoch zero pass only
+// while no node leads (no cluster_leader row).
 func (s *Store) AsLeader(node string, epoch int64) *Store {
 	v := *s
 	v.leader, v.epoch = node, epoch
@@ -533,12 +537,10 @@ func (s *Store) AsLeader(node string, epoch int64) *Store {
 // the leadership row, the order Advance uses.
 func (s *Store) fenced(ctx context.Context, fn func(*Store) (int64, error)) (int, error) {
 	var n int64
-	err := s.tx(ctx, func(tx *sql.Tx) error {
+	err := s.WithLeaderTx(ctx, func(tx *sql.Tx) error {
 		var err error
-		if n, err = fn(s.WithTx(tx)); err != nil {
-			return err
-		}
-		return checkLeader(ctx, tx, s.pool, s.leader, s.epoch)
+		n, err = fn(s.WithTx(tx))
+		return err
 	})
 	if err != nil {
 		return 0, err
@@ -546,9 +548,25 @@ func (s *Store) fenced(ctx context.Context, fn func(*Store) (int64, error)) (int
 	return int(n), nil
 }
 
+// WithLeaderTx commits fn only while this store's leader view is current.
+func (s *Store) WithLeaderTx(ctx context.Context, fn func(*sql.Tx) error) error {
+	return s.tx(ctx, func(tx *sql.Tx) error {
+		if err := fn(tx); err != nil {
+			return err
+		}
+		return checkLeader(ctx, tx, s.pool, s.leader, s.epoch)
+	})
+}
+
+// checkLeader passes while node holds epoch. A step-down keeps the row at
+// its epoch with no node, which leads nobody: a view with no node never
+// passes.
 func checkLeader(ctx context.Context, tx *sql.Tx, pool *sql.DB, node string, epoch int64) error {
 	if epoch == 0 {
 		return nil
+	}
+	if node == "" {
+		return ErrNotLeader
 	}
 	var one int
 	err := tx.QueryRowContext(ctx, `SELECT 1 FROM cluster_leader WHERE id=1 AND epoch=? AND node_id=?`+store.ForUpdate(store.DialectOf(pool)), epoch, node).Scan(&one)
@@ -883,12 +901,20 @@ func recordAdd(ctx context.Context, tx *sql.Tx, j Job, h Hold, at time.Time) err
 	if id == "" {
 		id = h.ContentKey
 	}
-	if !slices.ContainsFunc(j.Attempts, func(a Attempt) bool { return a.ReleaseID == id }) {
-		j.Tried++
-	}
-	data, err := encodeAttempts(append(j.Attempts, Attempt{ReleaseID: id, Outcome: "added"}))
+	j = addAttempt(j, id, "added")
+	data, err := encodeAttempts(j.Attempts)
 	if err != nil {
 		return err
 	}
 	return changed(tx.ExecContext(ctx, `UPDATE keep_jobs SET adds=adds+1,tried=?,attempts=?,revision=revision+1,updated_at=? WHERE id=?`, j.Tried, string(data), ms(at), j.ID))
+}
+
+// addAttempt appends an attempt on release id to j's history, counting the
+// release as tried the first time it appears there.
+func addAttempt(j Job, id, outcome string) Job {
+	if !slices.ContainsFunc(j.Attempts, func(a Attempt) bool { return a.ReleaseID == id }) {
+		j.Tried++
+	}
+	j.Attempts = append(slices.Clone(j.Attempts), Attempt{ReleaseID: id, Outcome: outcome})
+	return j
 }

@@ -21,7 +21,7 @@ function applyLook(name: string | RegExp) {
 
 async function openStudioAction(name: string | RegExp) {
   if (!screen.queryByRole("menu")) {
-    fireEvent.click(screen.getByRole("button", { name: "Poster studio actions" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Poster studio actions" }, WAIT));
   }
   return screen.findByRole("menuitem", { name }, WAIT);
 }
@@ -163,6 +163,291 @@ describe("Metadata poster studio", () => {
     resetRegistryCache();
   });
 
+  it("shows loading immediately after Use design and paints the imported poster when ready", async () => {
+    const initialImage = "/original-test-poster.png";
+    const importedImage = "/imported-test-poster.png";
+    const canvas = (base: string) => ({ width: 500, height: 750, base, layers: [] });
+    let finishRender!: () => void;
+    const rendered = new Promise<ReturnType<typeof canvas>>((resolve) => {
+      finishRender = () => resolve(canvas(importedImage));
+    });
+    const { fake } = renderAppWith("/metadata/artwork", (_method, path, _body, query) => {
+      if (path === "/collections/preview") return { items: [ARTWORK_TITLES[0]!], total: 1 };
+      if (path === "/discovery/overlays/import/postersplus") {
+        return {
+          design: {
+            layers: { topShade: { height: 0.18, opacity: 0.6, curve: 1, tint: "poster" } },
+          },
+          report: [{ setting: "top_gradient", status: "mapped" }],
+        };
+      }
+      if (path.startsWith("/discovery/overlays/canvas/")) {
+        const config = JSON.parse(query.get("settings") ?? "{}");
+        if (config.layers?.topShade?.height !== 0.18) return canvas(initialImage);
+        const response = Response.json(null);
+        response.text = () => rendered.then((result) => JSON.stringify(result));
+        return response;
+      }
+    });
+    const stage = await screen.findByRole("application", { name: "Poster editor canvas" }, WAIT);
+    const poster = () => within(stage).getByRole("img", { name: "Catalogue Movie" });
+    expect(poster()).toHaveAttribute("src", initialImage);
+    fireEvent.click(await openStudioAction("Import from PostersPlus…"));
+    fireEvent.change(screen.getByLabelText("Paste a PostersPlus poster or share link"), {
+      target: { value: "https://postersplus.example/poster?tg=75&vpct=true" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Review import" }));
+    const before = calls(fake, "GET", "/discovery/overlays/canvas/").length;
+    fireEvent.click(await screen.findByRole("button", { name: "Use design" }, WAIT));
+    expect(stage).toHaveAttribute("aria-busy", "true");
+    expect(screen.getByText("Loading poster…")).toBeVisible();
+    expect(calls(fake, "GET", "/discovery/overlays/canvas/")).toHaveLength(before);
+    await waitFor(() => {
+      expect(calls(fake, "GET", "/discovery/overlays/canvas/")).toHaveLength(before + 1);
+    }, WAIT);
+    expect(poster()).toHaveAttribute("src", initialImage);
+    finishRender();
+    await waitFor(() => {
+      expect(poster()).toHaveAttribute("src", importedImage);
+      expect(stage).toHaveAttribute("aria-busy", "false");
+      expect(screen.queryByText("Loading poster…")).toBeNull();
+    }, WAIT);
+  });
+
+  it("keeps imported portrait layers editable and saves a one-layer change", async () => {
+    const layers = {
+      titleText: { uppercase: false, shadow: 0 },
+      topShade: {
+        height: 0.25,
+        opacity: 0.75,
+        curve: 1,
+        tint: "poster",
+        fade: "smooth",
+        frost: 1,
+        plainWithRibbon: true,
+      },
+      logo: { maxWidth: 0.7, maxHeight: 0.25, bottom: 0.28, capHeight: 0.25, shadow: "wide" },
+      info: {
+        kind: "bar",
+        fields: ["rating"],
+        plate: {
+          height: 0.08,
+          style: "frosted",
+          glass: { tone: "vivid", opacity: 0.7, saturation: 0 },
+        },
+      },
+      sash: { side: "right", length: 1.15, thickness: 0.12, fill: "poster", vivid: true },
+      tint: { source: "auto", region: "whole", style: "shade", saturation: 0.8, lightness: 0.9 },
+      marks: { style: "tiles", side: "left", x: 0.05, y: 0.8, size: 0.05, gap: 0.01 },
+      artGain: 0.85,
+    };
+    const { fake } = renderAppWith("/metadata/artwork", (_method, path) => {
+      if (path === "/collections/preview") return { items: [ARTWORK_TITLES[0]!], total: 1 };
+      if (path === "/discovery/overlays/import/postersplus")
+        return {
+          design: { layers },
+          report: [{ setting: "top_gradient", status: "mapped" }],
+        };
+    });
+    fireEvent.click(await openStudioAction("Import from PostersPlus…"));
+    fireEvent.change(screen.getByLabelText("Paste a PostersPlus poster or share link"), {
+      target: { value: "https://postersplus.example/poster?tg=75&vpct=true" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Review import" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Use design" }, WAIT));
+
+    expect(
+      within(inspectorRegion()).getByRole("switch", { name: "Title when a logo is unavailable" }),
+    ).toBeChecked();
+    selectPaletteElement("Vignette");
+    const toggle = () =>
+      within(inspectorRegion()).getAllByRole("switch", { name: "Black shade with ribbon" })[0]!;
+    expect(toggle()).toBeChecked();
+    fireEvent.click(toggle());
+    const edited = {
+      ...layers,
+      titleText: {
+        font: "bebasneue",
+        uppercase: false,
+        maxLines: 2,
+        size: 0.1427,
+        lineHeight: 0.832,
+        bottom: 0.286,
+        shadow: 0,
+      },
+      info: { ...layers.info, color: "" },
+      topShade: {
+        height: 0.25,
+        opacity: 0.75,
+        curve: 1,
+        tint: "poster",
+        fade: "smooth",
+        frost: 1,
+      },
+    };
+    await waitFor(() => {
+      const req = lastCanvasCall(fake);
+      const settings = JSON.parse(
+        new URL(req!.path, "http://localhost").searchParams.get("settings")!,
+      );
+      expect(settings.layers).toMatchObject(edited);
+      expect(settings.layers.topShade).not.toHaveProperty("plainWithRibbon");
+    }, WAIT);
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => {
+      const saved = calls(fake, "PUT", "/discovery/overlays/settings").at(-1)?.body;
+      expect(saved).toMatchObject({ layers: edited });
+      expect(saved).not.toHaveProperty("layers.topShade.plainWithRibbon");
+    }, WAIT);
+  });
+
+  it("edits and clears title fallback settings independently of the clearlogo", async () => {
+    const logo = {
+      maxWidth: 0.7,
+      maxHeight: 0.24,
+      bottom: 0.28,
+      anchor: "bottom",
+      capHeight: 0.23,
+    };
+    const { fake } = renderAppWith("/metadata/artwork", (method, path) => {
+      if (path === "/collections/preview") return { items: [ARTWORK_TITLES[0]!], total: 1 };
+      if (method === "GET" && path === "/discovery/overlays/settings")
+        return { enabled: true, artworkMode: "textless", layers: { logo } };
+      if (path === "/discovery/overlays/fonts")
+        return {
+          fonts: [
+            { id: "oswald", label: "Oswald" },
+            { id: "anton", label: "Anton" },
+            { id: "bebasneue", label: "Bebas Neue" },
+          ],
+        };
+    });
+    const group = await screen.findByRole(
+      "group",
+      { name: "Title when a logo is unavailable" },
+      WAIT,
+    );
+    const toggle = within(group).getByRole("switch");
+    expect(toggle).not.toBeChecked();
+    fireEvent.click(toggle);
+    const controls = within(group);
+    const number = (name: string) => controls.getByRole("spinbutton", { name });
+    expect(controls.getByRole("button", { name: "Font" })).toHaveTextContent("Bebas Neue");
+    expect(controls.getByRole("switch", { name: "Uppercase" })).toBeChecked();
+    for (const [name, value] of [
+      ["Max lines", 2],
+      ["Size", 14.27],
+      ["Line height", 83.2],
+      ["Bottom", 28.6],
+      ["Shadow offset", 0.53],
+    ] as const)
+      expect(number(name)).toHaveValue(value);
+    fireEvent.click(controls.getByRole("button", { name: "Font" }));
+    fireEvent.click(await screen.findByRole("option", { name: /Anton/ }, WAIT));
+    fireEvent.click(controls.getByRole("switch", { name: "Uppercase" }));
+    for (const [name, value] of [
+      ["Max lines", 3],
+      ["Size", 10.5],
+      ["Line height", 115],
+      ["Bottom", 9.5],
+      ["Shadow offset", 0],
+    ] as const)
+      fireEvent.change(number(name), { target: { value: String(value) } });
+
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    const saved = () => calls(fake, "PUT", "/discovery/overlays/settings").at(-1)?.body;
+    await waitFor(() =>
+      expect(saved()).toMatchObject({
+        artworkMode: "textless",
+        layers: {
+          logo,
+          titleText: {
+            font: "anton",
+            uppercase: false,
+            maxLines: 3,
+            size: 0.105,
+            lineHeight: 1.15,
+            bottom: 0.095,
+            shadow: 0,
+          },
+        },
+      }),
+    );
+    await waitFor(() => expect(screen.getByRole("button", { name: "Save" })).toBeDisabled());
+    fireEvent.click(controls.getByRole("switch", { name: "Title when a logo is unavailable" }));
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => {
+      expect(saved()).toMatchObject({ layers: { logo } });
+      expect(saved()).not.toHaveProperty("layers.titleText");
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Label font" }));
+    expect(await screen.findByRole("option", { name: "Oswald" }, WAIT)).toBeInTheDocument();
+    expect(screen.queryByRole("option", { name: /Anton/ })).toBeNull();
+    expect(screen.queryByRole("option", { name: /Bebas Neue/ })).toBeNull();
+  });
+
+  it("explains imported shading and saves the Vignette opt-in for titled posters", async () => {
+    const topShade = { height: 0.18, opacity: 0.6, curve: 1, tint: "poster" };
+    const { fake } = renderAppWith("/metadata/artwork", (_method, path, body) => {
+      if (path === "/collections/preview") return { items: [ARTWORK_TITLES[0]!], total: 1 };
+      if (path === "/discovery/overlays/import/postersplus") {
+        const tinted = (body as { text: string }).text.includes("vpct=1");
+        return tinted
+          ? {
+              design: { artworkMode: "textless", layers: { topShade } },
+              report: [{ name: "Vignette", status: "adjusted", reason: "printed_title" }],
+            }
+          : {
+              design: {},
+              report: [{ name: "label_font", status: "ready" }],
+            };
+      }
+    });
+    fireEvent.click(await openStudioAction("Import from PostersPlus…"));
+    const drawer = await screen.findByRole("dialog", { name: "Import from PostersPlus" }, WAIT);
+    const input = within(drawer).getByLabelText("Paste a PostersPlus poster or share link");
+    const note = "Shading is left out when the poster already has its title printed on it";
+    fireEvent.change(input, { target: { value: "https://postersplus.example/poster?lf=anton" } });
+    fireEvent.click(within(drawer).getByRole("button", { name: "Review import" }));
+    await within(drawer).findByText("label_font", {}, WAIT);
+    expect(within(drawer).queryByText(note)).toBeNull();
+    fireEvent.change(input, {
+      target: { value: "https://postersplus.example/poster?tg=75&vpct=1" },
+    });
+    fireEvent.click(within(drawer).getByRole("button", { name: "Review import" }));
+    const explanation = await within(drawer).findByText(note, {}, WAIT);
+    expect(explanation).toBeVisible();
+    const row = within(explanation.closest("li")!);
+    expect(row.getByText("Vignette")).toBeVisible();
+    expect(row.getByText("Adjusted")).toBeVisible();
+    fireEvent.click(within(drawer).getByRole("button", { name: "Use design" }));
+
+    selectPaletteElement("Vignette");
+    const shadeOriginal = within(inspectorRegion()).getByRole("switch", {
+      name: "Shade posters that already include their title",
+    });
+    expect(shadeOriginal).not.toBeChecked();
+    fireEvent.click(shadeOriginal);
+    await waitFor(() => {
+      const query = new URL(lastCanvasCall(fake)!.path, "http://localhost").searchParams;
+      expect(JSON.parse(query.get("settings")!)).toMatchObject({
+        layers: { topShade, shadeOnOriginal: true },
+      });
+    }, WAIT);
+    const save = () => fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    const saved = () => calls(fake, "PUT", "/discovery/overlays/settings").at(-1)?.body;
+    save();
+    await waitFor(() =>
+      expect(saved()).toMatchObject({ layers: { topShade, shadeOnOriginal: true } }),
+    );
+    await waitFor(() => expect(screen.getByRole("button", { name: "Save" })).toBeDisabled());
+    fireEvent.click(shadeOriginal);
+    save();
+    await waitFor(() =>
+      expect(saved()).toMatchObject({ layers: { topShade, shadeOnOriginal: false } }),
+    );
+  });
+
   it("previews a preset without saving, compares originals, discards and persists the complete design", async () => {
     const { fake } = renderAppWith("/metadata", (_method, path) =>
       path === "/collections/preview" ? { items: [ARTWORK_TITLES[0]!], total: 1 } : undefined,
@@ -247,7 +532,7 @@ describe("Metadata poster studio", () => {
     }, WAIT);
   });
 
-  it("loads real catalogue posters, refreshes to a different title and supports Shelf, Compare and 16:9 views", async () => {
+  it("loads real catalogue posters, refreshes to a different title and supports Shelf, Compare and the Backdrop format", async () => {
     const { fake } = renderAppWith("/metadata/posters", (_method, path) =>
       path === "/collections/preview"
         ? {
@@ -282,7 +567,9 @@ describe("Metadata poster studio", () => {
     fireEvent.click(screen.getByRole("button", { name: "Compare" }));
     expect(within(canvas).getAllByRole("img")).toHaveLength(2);
 
-    fireEvent.click(await openStudioAction("16:9"));
+    fireEvent.click(screen.getByRole("button", { name: "Single" }));
+    const formats = screen.getByRole("group", { name: "Artwork format" });
+    fireEvent.click(within(formats).getByRole("button", { name: "Backdrop" }));
     const landscapeImg = within(canvas).getByRole("img", { name: /16:9 landscape card/ });
     expect(
       new URL(landscapeImg.getAttribute("src")!, "http://localhost").searchParams.get("aspect"),
@@ -593,7 +880,8 @@ describe("Metadata poster studio", () => {
   it("opens Recommendations at /recommendations", async () => {
     renderAppWith("/recommendations", () => undefined);
     expect(await screen.findByRole("heading", { name: "Home Screens" }, WAIT)).toBeInTheDocument();
-    expect(screen.getByRole("link", { name: "Home Screens" })).toHaveAttribute(
+    // The sidebar links load separately from the page itself.
+    expect(await screen.findByRole("link", { name: "Home Screens" }, WAIT)).toHaveAttribute(
       "href",
       "/recommendations",
     );

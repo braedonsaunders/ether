@@ -348,17 +348,12 @@ func (h *Handler) handlePortalPIN(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 503, "unavailable", "sign in unavailable")
 		return
 	}
-	forward := ""
-	if origin, ok := clientnet.Origin(r, h.proxyPrefixes()...); ok {
-		forward = origin.BaseURL("/ether/me")
-	} else {
-		scheme := "http"
-		if r.TLS != nil {
-			scheme = "https"
-		}
-		forward = scheme + "://" + r.Host + "/ether/me"
+	origin, ok := clientnet.Origin(r, h.proxyPrefixes()...)
+	if !ok {
+		writeError(w, 400, "invalid_origin", "could not determine the sign-in address")
+		return
 	}
-	id, code, url, err := h.deps.SignIn.StartPIN(r.Context(), forward)
+	id, code, url, err := h.deps.SignIn.StartPIN(r.Context(), origin.BaseURL("/ether/me"))
 	if err != nil {
 		writeError(w, 502, "plextv", "sign in unavailable")
 		return
@@ -662,17 +657,12 @@ func (h *Handler) handlePlexLinkStart(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 401, "unauthorized", "sign in required")
 		return
 	}
-	forward := ""
-	if origin, ok := clientnet.Origin(r, h.proxyPrefixes()...); ok {
-		forward = origin.BaseURL("/ether/me")
-	} else {
-		scheme := "http"
-		if r.TLS != nil {
-			scheme = "https"
-		}
-		forward = scheme + "://" + r.Host + "/ether/me"
+	origin, ok := clientnet.Origin(r, h.proxyPrefixes()...)
+	if !ok {
+		writeError(w, 400, "invalid_origin", "could not determine the sign-in address")
+		return
 	}
-	id, code, url, err := h.deps.SignIn.StartPIN(r.Context(), forward)
+	id, code, url, err := h.deps.SignIn.StartPIN(r.Context(), origin.BaseURL("/ether/me"))
 	if err != nil {
 		writeError(w, 502, "plextv", "sign in unavailable")
 		return

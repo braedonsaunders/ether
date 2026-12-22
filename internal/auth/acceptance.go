@@ -153,7 +153,7 @@ func (s *Service) PolicyInTx(ctx context.Context, tx *sql.Tx, id int64) (*core.U
 	if s == nil || tx == nil || id <= 0 {
 		return nil, core.ErrUnauthorized
 	}
-	r, err := scanRow(tx.QueryRowContext(ctx, `SELECT `+userCols+` FROM auth_users WHERE id=?`, id))
+	r, err := scanRow(tx.QueryRowContext(ctx, `SELECT `+userColumns(ctx, s.db)+` FROM auth_users WHERE id=?`, id))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, core.ErrUnauthorized
 	}

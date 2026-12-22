@@ -164,7 +164,7 @@ func (c *Catalog) ArtworkTitles(ctx context.Context, keys []core.RatingKey) (map
 	exported := map[core.RatingKey]core.Title{}
 	rest := make([]core.RatingKey, 0, len(keys))
 	for _, key := range keys {
-		if t, ok := c.exportTitle(ctx, key, gen, minute); ok {
+		if t, ok := c.exportTitle(ctx, key, gen, minute, 0); ok {
 			exported[key] = t
 		} else {
 			rest = append(rest, key)
@@ -341,7 +341,7 @@ func (c *Catalog) ArtworkRows(ctx context.Context, keys []core.RatingKey, facts 
 			}
 			continue
 		}
-		if t, ok := c.exportTitle(ctx, key, gen, minute); ok {
+		if t, ok := c.exportTitle(ctx, key, gen, minute, facts); ok {
 			if c.visibleTitleAt(ctx, &t) {
 				out[key] = t
 			}
@@ -378,7 +378,7 @@ func (c *Catalog) ArtworkRows(ctx context.Context, keys []core.RatingKey, facts 
 			}
 		}
 		// The image reads that follow a grant find the rows the grant read.
-		c.rememberExportTitles(ctx, gen, minute, visible)
+		c.rememberExportTitles(ctx, gen, minute, facts, visible)
 		// A key with no row is a search or list hit held in memory.
 		for _, key := range part {
 			if stored[key] {

@@ -178,6 +178,40 @@ type hedgeRace struct {
 	mu      sync.Mutex
 	settled bool
 	target  *pool
+
+	startup            bool
+	startupHedgeClosed bool
+	startupHedge       chan struct{}
+}
+
+// beginRefusalRace lets one parallel strategy own a startup fetch.
+func (r *hedgeRace) beginRefusalRace() bool {
+	if r == nil {
+		return true
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.startupHedge != nil {
+		return false
+	}
+	r.startupHedgeClosed = true
+	return true
+}
+
+// beforePaid closes hedge admission and lets any admitted unmetered hedge
+// settle before paid fallback can start.
+func (r *hedgeRace) beforePaid(ctx context.Context) error {
+	r.mu.Lock()
+	r.startupHedgeClosed = true
+	done := r.startupHedge
+	r.mu.Unlock()
+	if done != nil {
+		select {
+		case <-done:
+		case <-ctx.Done():
+		}
+	}
+	return ctxErr(ctx)
 }
 
 // claim reports whether the caller is first to settle the race.
@@ -231,14 +265,21 @@ type bodyServing struct {
 // and goroutine; nothing waits on the hedge machinery.
 func (f *Fetcher) bodyLive(ctx context.Context, id string, groups []string, progress *core.ArticleProgress) (*yenc.Part, error) {
 	h := f.live
-	if h.policy.off || core.IsUsenetCacheFill(ctx) {
-		return f.bodyChain(ctx, id, groups, core.PriorityLive, nil, progress)
+	opening := core.IsStartupArticle(ctx)
+	if h.policy.off || core.IsUsenetCacheFill(ctx) || (opening && core.MeteredUsenetBody(ctx)) {
+		return f.bodyChain(ctx, id, groups, core.PriorityLive, nil, progress, nil)
 	}
 	lf := h.begin(core.StreamKey(ctx))
 	ok := false
 	defer func() { h.end(lf, ok) }()
 
-	race := &hedgeRace{}
+	race := &hedgeRace{startup: opening}
+	var startup *hedgeRace
+	var primaryDone chan struct{}
+	if race.startup {
+		startup = race
+		primaryDone = make(chan struct{})
+	}
 	var serving atomic.Pointer[bodyServing]
 	// Ending the fetch passes on why the caller cancelled, if it did: the
 	// provider fetch may drain a reply already sent for an article another
@@ -252,7 +293,10 @@ func (f *Fetcher) bodyLive(ctx context.Context, id string, groups []string, prog
 	}
 	primary := make(chan hedgeResult, 1)
 	go func() {
-		part, err := f.bodyChain(pctx, id, groups, core.PriorityLive, &serving, progress)
+		if primaryDone != nil {
+			defer close(primaryDone)
+		}
+		part, err := f.bodyChain(pctx, id, groups, core.PriorityLive, &serving, progress, startup)
 		if err == nil && !race.claim() {
 			if !superseded(pctx, ctx) {
 				race.wasted(int64(len(part.Data)))
@@ -291,7 +335,7 @@ func (f *Fetcher) bodyLive(ctx context.Context, id string, groups []string, prog
 			timerC = timer.C
 			return
 		}
-		if ch, cancel := f.startHedge(ctx, id, groups, p, race, blocksWindow, promoted); ch != nil {
+		if ch, cancel := f.startHedge(ctx, id, groups, p, race, blocksWindow, promoted, pcancelCause); ch != nil {
 			if hedgedFlag != nil {
 				hedgedFlag.Store(true)
 				noteHedgeStarted(ctx, race)
@@ -343,6 +387,10 @@ func (f *Fetcher) bodyLive(ctx context.Context, id string, groups []string, prog
 			}
 		case <-ctx.Done():
 			race.claim()
+			if primaryDone != nil {
+				// Persist any refusals the startup race already accepted.
+				<-primaryDone
+			}
 			return nil, ctx.Err()
 		}
 	}
@@ -350,7 +398,7 @@ func (f *Fetcher) bodyLive(ctx context.Context, id string, groups []string, prog
 
 // startHedge sends the one duplicate a stalled live fetch may have. It
 // returns nil when the bounds or spare capacity do not allow one now.
-func (f *Fetcher) startHedge(ctx context.Context, id string, groups []string, primary *pool, race *hedgeRace, blocksWindow, promoted bool) (chan hedgeResult, context.CancelCauseFunc) {
+func (f *Fetcher) startHedge(ctx context.Context, id string, groups []string, primary *pool, race *hedgeRace, blocksWindow, promoted bool, cancelPrimary context.CancelCauseFunc) (chan hedgeResult, context.CancelCauseFunc) {
 	assist := core.UsenetThroughputRouteFrom(ctx)
 	h := f.live
 	if !h.admit(id, f.hedgeLimit()) {
@@ -358,7 +406,23 @@ func (f *Fetcher) startHedge(ctx context.Context, id string, groups []string, pr
 	}
 	hint := core.ProviderMissHintFrom(ctx)
 	primaryOnly := assist.PrimaryOnly != nil && assist.PrimaryOnly()
-	target := f.hedgeTarget(id, primary, hint, blocksWindow, promoted, primaryOnly)
+	var startupDone chan struct{}
+	if race.startup {
+		race.mu.Lock()
+		if race.startupHedgeClosed {
+			race.mu.Unlock()
+			h.release(id)
+			return nil, nil
+		}
+	}
+	target := f.hedgeTarget(id, primary, hint, blocksWindow, promoted, primaryOnly, race.startup)
+	if race.startup {
+		if target != nil {
+			startupDone = make(chan struct{})
+			race.startupHedge = startupDone
+		}
+		race.mu.Unlock()
+	}
 	if target == nil {
 		h.release(id)
 		return nil, nil
@@ -369,6 +433,9 @@ func (f *Fetcher) startHedge(ctx context.Context, id string, groups []string, pr
 	stop := context.AfterFunc(target.ctx, func() { hcancel(context.Cause(target.ctx)) })
 	out := make(chan hedgeResult, 1)
 	go func() {
+		if startupDone != nil {
+			defer close(startupDone)
+		}
 		defer target.bodyWG.Done()
 		defer stop()
 		defer h.release(id)
@@ -398,6 +465,9 @@ func (f *Fetcher) startHedge(ctx context.Context, id string, groups []string, pr
 			}
 			core.ReleaseEvidenceFrom(hctx).NoteHost(target.cfg.Host)
 			target.hedgeWins.Add(1)
+			if race.startup {
+				cancelPrimary(errPrimaryHedged)
+			}
 			out <- hedgeResult{part: part}
 			return
 		}
@@ -438,14 +508,14 @@ func (f *Fetcher) hedgeLimit() int {
 // hedgeTarget reserves a spare live slot for a hedge: another provider in the
 // usual order first, then the primary's own pool. Block accounts qualify only
 // when the primary path has already fallen back to one.
-func (f *Fetcher) hedgeTarget(id string, primary *pool, hint *core.ProviderMissHint, blocksWindow, blockThroughput, primaryOnly bool) *pool {
+func (f *Fetcher) hedgeTarget(id string, primary *pool, hint *core.ProviderMissHint, blocksWindow, blockThroughput, primaryOnly, unmeteredOnly bool) *pool {
 	if primary != nil && (primary.cfg.Backfill || primary.cfg.Metered) && blockThroughput {
 		// A block account engaged for speed must not start a second block
 		// transfer. The existing hedge can still use a regular account.
 		primary = nil
 	}
 	known := f.misses.get(id)
-	backfill := primary != nil && primary.cfg.Backfill
+	backfill := !unmeteredOnly && primary != nil && primary.cfg.Backfill
 	minSamples := f.live.policy.minSamples
 	if !primaryOnly {
 		pools, balanced := f.orderSnapshot()
@@ -461,7 +531,7 @@ func (f *Fetcher) hedgeTarget(id string, primary *pool, hint *core.ProviderMissH
 			}
 		}
 	}
-	if primary != nil && (!primaryOnly || (!primary.cfg.Backfill && !primary.cfg.Metered)) &&
+	if primary != nil && (!(primaryOnly || unmeteredOnly) || (!primary.cfg.Backfill && !primary.cfg.Metered)) &&
 		!slices.Contains(known, primary.key) && primary.reserveHedge(minSamples, blocksWindow) {
 		return primary
 	}

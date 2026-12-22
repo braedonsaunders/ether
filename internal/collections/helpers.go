@@ -72,7 +72,7 @@ func (s *Service) SearchTitles(ctx context.Context, q string, t core.MediaType, 
 			return items
 		})
 	}
-	catItems, err := s.cat.Search(ctx, q, types, limit)
+	catItems, err := s.cat.Search(catalog.WithTitlePicker(ctx), q, types, limit)
 	if plugins != nil {
 		plugItems := frontend.ReadSearchResult(ctx, plugins)
 		if len(plugItems) > 0 {

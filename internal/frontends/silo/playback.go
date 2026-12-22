@@ -60,9 +60,9 @@ type startRequest struct {
 			AudioPassthrough []string        `json:"audio_passthrough_codecs"`
 			HDRDetails       *siloHDRDetails `json:"hdr_details"`
 			Subtitles        struct {
-				ASSStyling      bool `json:"ass_styling"`
-				FontAttachments bool `json:"font_attachments"`
-				SidecarText     bool `json:"sidecar_text"`
+				ASSStyling      bool  `json:"ass_styling"`
+				FontAttachments bool  `json:"font_attachments"`
+				SidecarText     *bool `json:"sidecar_text"`
 				// NativeEmbedded lists the container/codec pairs the player
 				// demuxes and renders itself from the original file.
 				NativeEmbedded []struct {
@@ -249,6 +249,13 @@ func (i *instance) playbackStart(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Bad Request", 400)
 		return
 	}
+	audioOrdinal, audioLanguage := b.Audio, ""
+	if b.Audio != nil && offer.Target.EstimatedAudio != "" {
+		// The client chose from the languages listed before the probe. That
+		// position says nothing about the file's tracks, even if the probe
+		// has finished since.
+		audioOrdinal, audioLanguage = nil, offer.Target.AudioLanguageAt(*b.Audio)
+	}
 	pos := time.Duration(b.Position * float64(time.Second))
 	if liveFile {
 		// The live edge is the only start. A file position would seek a tuner.
@@ -258,7 +265,7 @@ func (i *instance) playbackStart(w http.ResponseWriter, r *http.Request) {
 		b.Position = float64(pos) / float64(time.Second)
 	}
 	// The playback start is the viewer pressing Play.
-	plan, err := i.host.Sessions.Plan(r.Context(), frontend.PlanRequest{Viewer: v, Device: d, Protocol: "silo", Item: key, Channel: channel, Version: versionHandle, ListedRelease: offer.Target.ListedRelease, DetailSource: offer.Target.DetailSource, ExpectedSourceETag: offer.Target.ETag, Caps: cap.Client, Intent: frontend.PlayIntent{ExactVersion: versionHandle != "", AllowVersionFallback: true, KeepVersion: b.AllowAlternates != nil && !*b.AllowAlternates, Options: options, AllowTranscoding: &hls, AudioOrdinal: b.Audio, SubtitleOrdinal: b.Subtitle, Position: pos, PlaybackID: b.Attempt, ClientSessionID: b.InstallationID, DeclaredCaps: channel == "" && len(videoCodecs) > 0, ViewerPlay: true}})
+	plan, err := i.host.Sessions.Plan(r.Context(), frontend.PlanRequest{Viewer: v, Device: d, Protocol: "silo", Item: key, Channel: channel, Version: versionHandle, ListedRelease: offer.Target.ListedRelease, DetailSource: offer.Target.DetailSource, ExpectedSourceETag: offer.Target.ETag, Caps: cap.Client, Intent: frontend.PlayIntent{ExactVersion: versionHandle != "", AllowVersionFallback: true, KeepVersion: b.AllowAlternates != nil && !*b.AllowAlternates, Options: options, AllowTranscoding: &hls, AudioOrdinal: audioOrdinal, AudioLanguage: audioLanguage, SubtitleOrdinal: b.Subtitle, Position: pos, PlaybackID: b.Attempt, ClientSessionID: b.InstallationID, DeclaredCaps: channel == "" && len(videoCodecs) > 0, ViewerPlay: true}})
 	if err != nil {
 		if writePlaybackSourceProblem(w, err, r.Header.Get("Accept-Language")) {
 			return
@@ -271,6 +278,7 @@ func (i *instance) playbackStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	session, err := i.host.Sessions.Open(r.Context(), frontend.OpenRequest{Protocol: "silo", PlanID: plan.ID, Viewer: v, Device: d})
+	openedAt := time.Now()
 	if err != nil {
 		if writePlaybackSourceProblem(w, err, r.Header.Get("Accept-Language")) {
 			return
@@ -320,7 +328,7 @@ func (i *instance) playbackStart(w http.ResponseWriter, r *http.Request) {
 	if !liveFile {
 		// The preferred subtitle lookup runs beside the stream start;
 		// AddStartupSubtitle below claims it once the stream is up.
-		frontend.BeginStartupSubtitle(r.Context(), i.host.Sessions, access, session.ID, &plan, requested)
+		frontend.BeginStartupSubtitle(r.Context(), i.host.Sessions, access, session.ID, &plan, requested, openedAt)
 	}
 
 	format := frontend.StreamDirect
@@ -346,7 +354,15 @@ func (i *instance) playbackStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !liveFile {
-		frontend.AddStartupSubtitle(r.Context(), i.host.Sessions, access, session.ID, &plan)
+		ctx := frontend.WithStartupTrackDeadline(r.Context(), requested, openedAt)
+		delivery := "original_http"
+		if format == frontend.StreamHLS {
+			delivery = "hls"
+		}
+		if sidecarText := b.Context.Deliveries[delivery].Subtitles.SidecarText; sidecarText != nil && !*sidecarText {
+			ctx = frontend.WithStartupSubtitleSelection(ctx, false)
+		}
+		frontend.AddStartupSubtitle(ctx, i.host.Sessions, access, session.ID, &plan)
 		subtitle := plan.SubtitleStream()
 		plan.Decision = i.streamDecision(r, access, session.ID, plan.Decision)
 		plan.SelectedSubtitle = &subtitle

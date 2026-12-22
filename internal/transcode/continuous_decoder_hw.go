@@ -206,6 +206,9 @@ func liveDecodeRouteFor(st *hardwareState, v *core.StreamInfo) string {
 }
 
 func liveDecodeAdmission(st *hardwareState, v *core.StreamInfo) (route string, softwareFormat bool) {
+	if st.hw.Name == "" || st.hw.Name == AccelNone {
+		return "", false
+	}
 	allowed, softwareFormat := st.feat.decodeAdmission(st.hw, v, 0, true)
 	if !allowed {
 		return "", softwareFormat
@@ -411,6 +414,9 @@ func (d *liveHardwareDecoder) Next(ctx context.Context) (RawFrame, error) {
 			state.mu.Lock()
 			state.failover.reject(d.accel, reason)
 			state.mu.Unlock()
+			if errors.Is(err, errLiveHardware) && dec.faultReason != "" {
+				d.manager.RecordHardwareFailure(d.accel)
+			}
 			coolDownHardwareProcess(dec.proc)
 		}
 		if d.delivered {

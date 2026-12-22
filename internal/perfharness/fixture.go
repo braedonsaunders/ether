@@ -16,6 +16,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend/compactids"
 	"github.com/braedonsaunders/ether/internal/namematch"
 	"github.com/braedonsaunders/ether/internal/personalize"
+	"github.com/braedonsaunders/ether/internal/pluginitems"
 )
 
 // Scale sizes a synthetic library. Every title is browsable, detailed and
@@ -194,12 +195,21 @@ func generate(ctx context.Context, db *sql.DB, s Scale, now time.Time, live, pos
 		}
 		g.recordSearchWrites, g.searchWrites = false, nil
 	}
+	if err := g.hiddenShows(); err != nil {
+		return fmt.Errorf("hidden shows: %w", err)
+	}
 	if err := g.fixtureViewers(s); err != nil {
 		return fmt.Errorf("viewers: %w", err)
 	}
 	if s.PluginItems > 0 {
 		if err := seedPluginLibrary(ctx, db, s.PluginItems, live, postgresStaging); err != nil {
 			return fmt.Errorf("plugin library: %w", err)
+		}
+		// With its indexes and triggers back, write the search projection
+		// and mark the index current, as a restore does, so the first start
+		// does not rebuild the whole library behind the measurements.
+		if err := pluginitems.BuildFixtureProjections(ctx, db); err != nil {
+			return fmt.Errorf("plugin search projection: %w", err)
 		}
 	}
 	if _, err := db.ExecContext(ctx, `ANALYZE`); err != nil {
@@ -227,6 +237,15 @@ func rebuildDerived(ctx context.Context, db *sql.DB, now time.Time, embyFacetRef
 		return err
 	}
 	personSearchTerms := `UPDATE catalog_person_names SET search_terms=` + namematch.SQLiteIndexExpression("name")
+	// The credit and title triggers also maintain the ranked person/title
+	// pairs used to establish visibility in people search.
+	personRank := []string{
+		`DELETE FROM catalog_person_title_rank`,
+		`INSERT INTO catalog_person_title_rank(person_tmdb,key,type,popularity)
+		SELECT DISTINCT cr.person_tmdb,t.key,t.type,t.popularity
+		FROM catalog_credits cr JOIN catalog_titles t ON t.key=cr.key
+		WHERE cr.person_tmdb>0 AND t.adult=0`,
+	}
 	for _, q := range []string{
 		// Per-series episode counts.
 		`DELETE FROM catalog_show_episodes`,
@@ -240,13 +259,8 @@ func rebuildDerived(ctx context.Context, db *sql.DB, now time.Time, embyFacetRef
 		`INSERT INTO catalog_person_names(person_tmdb,name,credits) SELECT person_tmdb, MAX(name), COUNT(*) FROM catalog_credits WHERE person_tmdb>0 GROUP BY person_tmdb`,
 		personSearchTerms,
 		`INSERT INTO catalog_person_names_fts(catalog_person_names_fts) VALUES('rebuild')`,
-		// The credit and title triggers also maintain the ranked person/title
-		// pairs used to establish visibility in people search.
-		`DELETE FROM catalog_person_title_rank`,
-		`INSERT INTO catalog_person_title_rank(person_tmdb,key,type,popularity)
-		SELECT DISTINCT cr.person_tmdb,t.key,t.type,t.popularity
-		FROM catalog_credits cr JOIN catalog_titles t ON t.key=cr.key
-		WHERE cr.person_tmdb>0 AND t.adult=0`,
+		personRank[0],
+		personRank[1],
 		`INSERT INTO catalog_alt_titles_fts(catalog_alt_titles_fts) VALUES('rebuild')`,
 		// The studio vocabulary and its search index.
 		`DELETE FROM catalog_studio_names`,
@@ -272,6 +286,12 @@ func rebuildDerived(ctx context.Context, db *sql.DB, now time.Time, embyFacetRef
 		if postgresStaging && q == personSearchTerms {
 			continue
 		}
+		// A SQLite library rebuilds the ranked pairs with its counts below
+		// (RebuildLibraryCounts). Only the staging copy, whose counts leave
+		// them out, builds them here; doing both built them twice.
+		if !postgresStaging && slices.Contains(personRank, q) {
+			continue
+		}
 		if _, err := db.ExecContext(ctx, q); err != nil {
 			return fmt.Errorf("%.60s: %w", q, err)
 		}
@@ -293,9 +313,9 @@ func rebuildDerived(ctx context.Context, db *sql.DB, now time.Time, embyFacetRef
 	}
 	// The library totals, the dashboard tally and the per-series ratings.
 	if postgresStaging {
-		return catalog.RebuildPostgresStagingCounts(ctx, db)
+		return catalog.RebuildPostgresStagingCounts(ctx, db, now)
 	}
-	return catalog.RebuildLibraryCounts(ctx, db)
+	return catalog.RebuildLibraryCounts(ctx, db, now)
 }
 
 func rebuildEmbyFacetIDs(ctx context.Context, db *sql.DB, refs []string) error {
@@ -313,14 +333,14 @@ func rebuildEmbyFacetIDs(ctx context.Context, db *sql.DB, refs []string) error {
 
 // setAsideIndexes drops the explicit indexes on tables (primary keys and
 // unique constraints stay) and returns a function that recreates them.
-// Keep catalog_titles_show for the live show-date triggers' episode lookup.
+// Keep catalog_titles_children for the live show-date triggers' episode lookup.
 func setAsideIndexes(ctx context.Context, db *sql.DB, tables ...string) (func() error, error) {
 	in := strings.TrimSuffix(strings.Repeat("?,", len(tables)), ",")
 	args := make([]any, len(tables))
 	for i, t := range tables {
 		args[i] = t
 	}
-	rows, err := db.QueryContext(ctx, `SELECT name, sql FROM sqlite_master WHERE type='index' AND sql IS NOT NULL AND name<>'catalog_titles_show' AND tbl_name IN (`+in+`)`, args...)
+	rows, err := db.QueryContext(ctx, `SELECT name, sql FROM sqlite_master WHERE type='index' AND sql IS NOT NULL AND name<>'catalog_titles_children' AND tbl_name IN (`+in+`)`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -683,8 +703,16 @@ func (g *generator) titles(s Scale) error {
 					first, pool = pool+1, max(1, g.franchises-pool)
 				}
 			}
-			if sweep && i <= commonMovies {
-				pool = max(1, commonMovies/40)
+			if sweep {
+				// A larger library holds more franchises, not larger
+				// ones: the movies past the common library fill
+				// franchises of their own, so every common franchise
+				// keeps its members at each gate scale.
+				common := max(1, commonMovies/40)
+				first, pool = 1, common
+				if i > commonMovies {
+					first, pool = common+1, max(1, g.franchises-common)
+				}
 			}
 			franchise = first + g.rng.IntN(pool)
 			collection = g.franchiseName(franchise)
@@ -728,9 +756,11 @@ func (g *generator) titles(s Scale) error {
 		id := int64(i)
 		key := core.ShowKey(id)
 		title := g.name(i)
-		if s.HasSharedCatalogue() && i%8 == 1 {
-			// The gate searches for Star. Stock successful series search
-			// pages at both sizes while the term's match set still grows.
+		if (s.HasSharedCatalogue() || sweep) && i%8 == 1 {
+			// The gate and the route sweep search for Star. Stock successful
+			// series search pages at both sizes while the term's match set
+			// still grows. Without this the small sweep fixture holds no
+			// Star series and only the large one renders a series hub.
 			title = fixtureWords[0] + " " + title
 		}
 		rel := g.released()
@@ -984,6 +1014,30 @@ func (g *generator) ratings() error {
 		return err
 	}
 	return nil
+}
+
+// hiddenShowEvery is the share of shows the owner labels "Hidden", the label
+// RestrictedViewer's television share filter excludes. It scales with the
+// library, as the plugin library's "Featured Clips" share does.
+const hiddenShowEvery = 125
+
+// hiddenShows labels every hiddenShowEvery-th show, and at least one, with
+// the owner tag the restricted share filter excludes. Owner tags keep their
+// triggers on, as when the owner tags titles in the console.
+func (g *generator) hiddenShows() error {
+	if len(g.shows) == 0 {
+		return nil
+	}
+	var values []string
+	var args []any
+	for i := hiddenShowEvery - 1; i < len(g.shows); i += hiddenShowEvery {
+		values, args = append(values, "(?,'hidden')"), append(args, int64(g.shows[i]))
+	}
+	if len(values) == 0 {
+		values, args = append(values, "(?,'hidden')"), append(args, int64(g.shows[len(g.shows)-1]))
+	}
+	_, err := g.db.ExecContext(g.ctx, `INSERT INTO catalog_owner_tags(key,tag) VALUES `+strings.Join(values, ","), args...)
+	return err
 }
 
 // RestrictedViewer is the fixture viewer with a rating cap and a plex.tv

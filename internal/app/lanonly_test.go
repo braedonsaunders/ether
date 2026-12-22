@@ -16,7 +16,7 @@ func TestLANOnly(t *testing.T) {
 	for addr, want := range map[string]int{
 		"127.0.0.1:5000":  http.StatusOK,
 		"192.168.1.20:1":  http.StatusOK,
-		"10.0.0.43:1":     http.StatusOK,
+		"10.20.30.40:1":   http.StatusOK,
 		"100.101.102.1:1": http.StatusOK, // Tailscale
 		"[fd00::1]:1":     http.StatusOK,
 		"203.0.113.9:1":   http.StatusForbidden,
@@ -73,8 +73,8 @@ func TestLANOnlyRefusesForwardedOutsideClientsUnlessOptedIn(t *testing.T) {
 	if c := try("192.168.1.50:1234", "203.0.113.1"); c != http.StatusForbidden {
 		t.Fatalf("LAN proxy forwarding a public client: %d", c)
 	}
-	if c := try("192.168.1.50:1234", "192.168.1.20"); c != http.StatusOK {
-		t.Fatalf("LAN proxy forwarding a LAN client: %d", c)
+	if c := try("192.168.1.50:1234", "192.168.1.20"); c != http.StatusForbidden {
+		t.Fatalf("unconfigured proxy resolved a LAN client: %d", c)
 	}
 	if c := try("127.0.0.1:1234", "203.0.113.1"); c != http.StatusForbidden {
 		t.Fatalf("same-host proxy forwarding a public client: %d", c)
@@ -84,6 +84,34 @@ func TestLANOnlyRefusesForwardedOutsideClientsUnlessOptedIn(t *testing.T) {
 		if c := try(peer, "203.0.113.1"); c != http.StatusOK {
 			t.Fatalf("opted in, %s: %d", peer, c)
 		}
+	}
+}
+
+func TestLANOnlyRequiresUnambiguousForwarding(t *testing.T) {
+	h := lanOnly(nil, nil, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}), nil, nil)
+	for _, tc := range []struct {
+		name    string
+		headers map[string]string
+		status  int
+	}{
+		{"matching private addresses", map[string]string{"X-Forwarded-For": "192.168.1.20:5000", "X-Real-IP": "192.168.1.20"}, http.StatusOK},
+		{"inconsistent client addresses", map[string]string{"X-Forwarded-For": "192.168.1.20", "Forwarded": "for=192.168.1.30"}, http.StatusForbidden},
+		{"address unavailable", map[string]string{"Forwarded": "for=unknown"}, http.StatusForbidden},
+		{"vendor address alone", map[string]string{"True-Client-IP": "192.168.1.20"}, http.StatusForbidden},
+		{"relay without client address", map[string]string{"Via": "1.1 local-proxy"}, http.StatusForbidden},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := httptest.NewRequest("GET", "/ether/", nil)
+			r.RemoteAddr = "127.0.0.1:1234"
+			for name, value := range tc.headers {
+				r.Header.Set(name, value)
+			}
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, r)
+			if w.Code != tc.status {
+				t.Fatalf("got status %d, want %d", w.Code, tc.status)
+			}
+		})
 	}
 }
 

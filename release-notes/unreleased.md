@@ -1,1 +1,44 @@
 # Unreleased
+
+- A new beta push no longer cancels the CI run for a release commit.
+- The two-node Torrin adoption test now waits for the second node to record its claim.
+- CI reports database work counts while keeping request failures, latency limits, and upgrade correctness blocking.
+- Go and PostgreSQL checks keep database work reports alongside each test run.
+- CI reports database work limits for Roku search and episode preparation.
+- CI reports the Jellyfin guide’s database work while still checking what viewers see.
+- CI reports fixed query limits for Continue Watching and Home during upgrades.
+- CI reports database work for Live TV broadcasts and catch-up listings.
+- SQLite upgrades can reclaim a large database journal even when short writes keep arriving.
+- The automatic SQLite integrity check waits until the online update finishes and releases its read snapshot if it holds up background writes.
+- The Database page shows when an integrity check will run after an update. Manual and scheduled integrity checks wait for the update to finish.
+- SQLite table rebuilds size only the table and indexes being rebuilt, which shortens upgrade checks on large databases.
+- Connected accounts stops looking up Plex watch sync when Plex is disabled. Plex server mappings stay available.
+- Home tests now check that Plex, Vela, and Jellyfin serve cached views during an upgrade.
+- The Jellyfin upgrade test also checks that legacy view lists keep their entries and order.
+- Keep can recover interrupted requests and better protect adopted items from automatic cleanup.
+- Usenet direct play uses the playback position and available cache space to plan how far ahead to fetch.
+- Jellyfin and Emby can show resume progress using the title runtime when the saved watch state has no duration.
+- A cluster node can resume playback when another node holds the saved Usenet file.
+- Plex and Jellyfin identify machine-translated subtitles before you pick a track.
+- The logs now explain why a video conversion stayed on the local node.
+- Owners can approve or decline pending MCP actions from the console without configuring a language model.
+- Slow PGS subtitle reads in Vela can report that the window is still loading while the video continues.
+- TorBox playback retries an expired link with a short delay and can switch to another approved server when a replacement fails.
+- Digital-release lists show eligible older films without a known digital release date and keep page totals consistent with discovery.
+- Jellyfin and Emby can open item details from older version links and report when the selected release is unavailable.
+- The plugin live-events drawer shows all games that are live or delayed, including those beyond the usual preview limit.
+- The empty Add Site picker explains where to get site definitions and opens the settings to add a source.
+- Vela’s live playlist keeps advancing if an encoder needs more time after taking over a stream.
+- Playback retries a read if it was waiting for encoder warmup that was cancelled.
+- Ether can open Zstandard-compressed files inside ZIP archives for playback and downloads.
+- Favorite collections can appear above the rest of the console list while keeping a custom order intact.
+- A planned shutdown that cuts no one’s playback short is logged without opening a problem.
+- An orderly stop gives pending watch progress priority over SQLite upgrade work so it can finish saving.
+- Activity History shows whether the current source came from Usenet or a torrent, including after a source switch.
+- Plex’s Play Version menu uses source and media details to tell otherwise identical MKV choices apart.
+- France and Canadian French audio stay distinct in release labels and language preferences.
+- Before compacting a SQLite database, Ether checks space for both the working copy and the journal on the volumes SQLite uses.
+- Keep records removal intent on its background writer and checks that an ambiguous Offcloud response leaves the item’s status unknown.
+- PostgreSQL debrid tests run in three groups so each has time to finish within the existing limit.
+- Browse Mediux sets in Posters Studio and choose posters, season artwork, and episode title cards. Use **Check for updates** to review artwork changes before applying them. Ether keeps the previous artwork so you can restore it later. Thanks to Kakasanti (@drondeseries) for proposing and shaping the integration.
+- Import a PostersPlus share link as an editable design in Posters Studio. Textless posters can use editable title lettering when a clearlogo is unavailable. Shading is left out when the poster already has its title printed on it, with an option to turn it back on for that layer.

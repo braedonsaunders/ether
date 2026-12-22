@@ -776,10 +776,11 @@ func addonCats(man Manifest) []AddonCat {
 }
 
 // handleAddonPreview reads an add-on link without installing it:
-// {"url": "..."}.
+// {"url": "...", "lan": true} when the owner enables local access.
 func (m *Manager) handleAddonPreview(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		URL string `json:"url"`
+		LAN bool   `json:"lan"`
 	}
 	if err := decode(r, &body); err != nil || strings.TrimSpace(body.URL) == "" {
 		writeErr(w, http.StatusBadRequest, "invalid", "Paste the plugin's install link.", nil)
@@ -802,13 +803,9 @@ func (m *Manager) handleAddonPreview(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, out)
 		return
 	}
-	p, err := m.PreviewInstall(r.Context(), Source{Kind: "url", URL: base, LAN: privateHost(base)})
+	p, err := m.PreviewInstall(r.Context(), Source{Kind: "url", URL: base, LAN: body.LAN, stremioOnly: true})
 	if err != nil {
 		m.failAddon(w, err)
-		return
-	}
-	if !p.Manifest.IsStremioOnly() {
-		writeErr(w, http.StatusBadRequest, "invalid", "This link is an Ether plugin, not a Stremio one. Install it from Plugins.", nil)
 		return
 	}
 	man := p.Manifest
@@ -828,12 +825,13 @@ func (m *Manager) handleAddonInstall(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		URL   string       `json:"url"`
 		Roles []Capability `json:"roles"`
+		LAN   bool         `json:"lan"`
 	}
 	if err := decode(r, &body); err != nil || strings.TrimSpace(body.URL) == "" {
 		writeErr(w, http.StatusBadRequest, "invalid", "Paste the plugin's install link.", nil)
 		return
 	}
-	rec, err := m.InstallAddon(r.Context(), AddonInstall{Link: body.URL, Roles: body.Roles, Exclusive: len(body.Roles) > 0})
+	rec, err := m.InstallAddon(r.Context(), AddonInstall{Link: body.URL, Roles: body.Roles, LAN: body.LAN, Exclusive: len(body.Roles) > 0})
 	if err != nil {
 		m.failAddon(w, err)
 		return
@@ -882,9 +880,13 @@ func (m *Manager) handleGetSettings(w http.ResponseWriter, r *http.Request) {
 		m.fail(w, err)
 		return
 	}
-	if rec, e := m.store.cachedRecord(r.Context(), r.PathValue("id")); e == nil {
-		settings, schema = publicPluginSettings(rec.Manifest, settings, schema)
+	rec, err := m.store.cachedRecord(r.Context(), r.PathValue("id"))
+	if err != nil {
+		m.fail(w, err)
+		return
 	}
+	presence := rec.Manifest.IntegrationSettingPresence(settings)
+	settings, schema = publicPluginSettings(rec.Manifest, settings, schema)
 	if len(schema) == 0 {
 		schema = json.RawMessage("{}")
 	}
@@ -897,7 +899,7 @@ func (m *Manager) handleGetSettings(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"settings": settings, "schema": schema})
+	writeJSON(w, http.StatusOK, map[string]any{"settings": settings, "schema": schema, "integrationSettingPresence": presence})
 }
 
 func (m *Manager) handlePutSettings(w http.ResponseWriter, r *http.Request) {

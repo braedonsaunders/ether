@@ -63,13 +63,13 @@ func (e *Engine) SpeedTest(ctx context.Context, id string, playback bool, expect
 			p = current
 		}
 	}
-	if p.URL == "" || (!p.Expires.IsZero() && p.Expires.Before(e.now().Add(speedtest.Duration))) {
+	if p.URL == "" || !e.svc.safeProviderPayloadLinks(p) || (!p.Expires.IsZero() && p.Expires.Before(e.now().Add(speedtest.Duration))) {
 		if !account.sem.tryAcquire(0) {
 			r.Status, r.SpareOnly = "busy", true
 			return r
 		}
 		refresh, cancel := context.WithTimeout(ctx, 4*time.Second)
-		dl, err := account.p.Link(refresh, p.handle())
+		dl, err := account.link(refresh, p.handle())
 		if err == nil || refresh.Err() == nil {
 			e.svc.observe(account, err)
 		}
@@ -82,6 +82,7 @@ func (e *Engine) SpeedTest(ctx context.Context, id string, playback bool, expect
 			return r
 		}
 		p.URL, p.OnReplayEdge, p.Redirectable = dl.URL, false, dl.redirectable
+		p.TorBoxTokenHost = dl.torBoxTokenHost
 		e.svc.attestProviderLink(account.p, &p)
 	}
 

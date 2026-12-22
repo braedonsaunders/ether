@@ -395,6 +395,167 @@ func TestPageRowsBuiltForThePageAndScope(t *testing.T) {
 
 }
 
+type recentBatchContextKey struct{}
+
+type recentBatchCatalog struct {
+	core.Catalog
+	completed []int
+	fail      bool
+}
+
+func (c *recentBatchCatalog) DeferLibraryRowFacts(ctx context.Context) (context.Context, func([][]core.Title) error) {
+	return context.WithValue(ctx, recentBatchContextKey{}, true), func(pages [][]core.Title) error {
+		c.completed = append(c.completed, len(pages))
+		if c.fail {
+			return core.ErrNotAvailable
+		}
+		for _, page := range pages {
+			page[0].AddedAt = testNow.Add(time.Duration(page[0].Key.TMDB()) * time.Hour)
+		}
+		return nil
+	}
+}
+
+func TestPageRowsBatchRecentlyAddedAcrossRules(t *testing.T) {
+	perLibrary := prow(KindRecentlyAdded, core.PlacementAuto, 0)
+	perLibrary.Scope = core.RowScope{Libraries: []core.LibraryID{1}, PerLibrary: true}
+	merged := prow(KindRecentlyAdded, core.PlacementAuto, 0)
+	merged.Scope = core.RowScope{Libraries: []core.LibraryID{1, 2}}
+	pl := &pagePlan{
+		key: core.PageHome,
+		derived: []*rule{
+			{RowID: perLibrary.ID, Status: "eligible", row: &perLibrary},
+			{RowID: merged.ID, Status: "eligible", row: &merged},
+		},
+		libraries: map[core.LibraryID]core.PageLibrary{
+			1: {ID: 1, Name: "First", MediaType: core.TypeMovie, Caps: []string{core.CapMovies, core.CapAdded}},
+			2: {ID: 2, Name: "Second", MediaType: core.TypeMovie, Caps: []string{core.CapMovies, core.CapAdded}},
+		},
+	}
+	for _, tc := range []struct {
+		name string
+		app  string
+		fail bool
+	}{
+		{name: "Vela", app: "vela"},
+		{name: "Plex", app: "plex"},
+		{name: "retry", app: "vela", fail: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			catalog := &recentBatchCatalog{fail: tc.fail}
+			var regularReads int
+			engine := &Engine{catalog: catalog, opts: Options{BrowsePageLibrary: func(ctx context.Context, id core.LibraryID, q core.BrowseQuery) (core.Page, error) {
+				if q.Sort != core.SortAdded || q.Limit != pageRowListLen || !q.NoTotal || !q.Filter.KnownAddedDate || core.CatalogViewerID(ctx) != 1 {
+					t.Fatalf("window query changed: %+v", q)
+				}
+				title := core.Title{Key: core.MovieKey(int64(id)), Type: core.TypeMovie}
+				if ctx.Value(recentBatchContextKey{}) == nil {
+					regularReads++
+					title.AddedAt = testNow.Add(time.Duration(id) * time.Hour)
+				}
+				return core.Page{Items: []core.Title{title}}, nil
+			}}}
+			rows := engine.pageRows(core.WithLiveApp(t.Context(), tc.app), pl, emptyModel(), nil, &core.User{ID: 1}, "")
+			if !slices.Equal(catalog.completed, []int{3}) {
+				t.Fatalf("completion windows = %v, want one batch of three windows", catalog.completed)
+			}
+			wantRegularReads := 0
+			if tc.fail {
+				wantRegularReads = 3
+			}
+			if regularReads != wantRegularReads {
+				t.Fatalf("independent reads = %d, want %d", regularReads, wantRegularReads)
+			}
+			if len(rows) != 2 || rows[0].id != perLibrary.ID+"@1" || rows[1].id != merged.ID || len(rows[0].items) != 1 || len(rows[1].items) != 2 ||
+				rows[0].items[0].t.Key != core.MovieKey(1) || rows[1].items[0].t.Key != core.MovieKey(2) || rows[1].items[1].t.Key != core.MovieKey(1) {
+				t.Fatalf("row membership, identity or order changed: %+v", rows)
+			}
+		})
+	}
+}
+
+func TestHomeRecentlyAddedKeepsPersonalVideosInDedicatedRows(t *testing.T) {
+	const movies, videos = core.LibraryID(1), core.LibraryID(3)
+	movieKey, videoKey := core.MovieKey(101), core.LocalKey(301)
+	pl := &pagePlan{key: core.PageHome, libraries: map[core.LibraryID]core.PageLibrary{
+		movies: {ID: movies, Name: "Movies", MediaType: core.TypeMovie, Caps: []string{core.CapMovies, core.CapAdded}},
+		videos: {ID: videos, Name: "Family videos", MediaType: core.TypeHomeVideo, Caps: []string{core.CapAdded}},
+	}}
+	for _, tc := range []struct {
+		id    string
+		scope core.RowScope
+	}{
+		{"global", core.RowScope{}},
+		{"combined", core.RowScope{Libraries: []core.LibraryID{movies, videos}}},
+		{"family", core.RowScope{Libraries: []core.LibraryID{videos}}},
+		{"split", core.RowScope{PerLibrary: true}},
+	} {
+		row := prow(KindRecentlyAdded, core.PlacementAuto, 0)
+		row.ID, row.Scope = tc.id, tc.scope
+		pl.derived = append(pl.derived, &rule{RowID: row.ID, Status: "eligible", row: &row})
+	}
+	for _, app := range []string{"plex", "vela", "jellyfin", "emby", "stremio", "silo"} {
+		t.Run(app, func(t *testing.T) {
+			for _, tc := range []struct {
+				name  string
+				user  core.User
+				visit core.LibraryID
+				want  map[string]core.RatingKey
+			}{
+				{"owner", core.User{ID: 1, IsOwner: true}, 0,
+					map[string]core.RatingKey{"global": movieKey, "combined": movieKey, "family": videoKey, "split@1": movieKey, "split@3": videoKey}},
+				{"movies only", core.User{ID: 2, AllowedLibraries: []core.LibraryID{movies}}, 0,
+					map[string]core.RatingKey{"global": movieKey, "combined": movieKey, "split@1": movieKey}},
+				{"videos only", core.User{ID: 3, AllowedLibraries: []core.LibraryID{videos}}, 0,
+					map[string]core.RatingKey{"family": videoKey, "split@3": videoKey}},
+				{"scoped visit", core.User{ID: 1, IsOwner: true}, videos,
+					map[string]core.RatingKey{"family": videoKey, "split@3": videoKey}},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					var personalReads, wantPersonalReads int
+					for _, key := range tc.want {
+						if key == videoKey {
+							wantPersonalReads++
+						}
+					}
+					engine := &Engine{catalog: &recentBatchCatalog{}, opts: Options{
+						BrowsePageLibrary: func(_ context.Context, id core.LibraryID, _ core.BrowseQuery) (core.Page, error) {
+							if id != movies || !tc.user.AllowsLibrary(id) {
+								t.Fatalf("unexpected catalogue library read: %d", id)
+							}
+							return core.Page{Items: []core.Title{{Key: movieKey, Type: core.TypeMovie}}}, nil
+						},
+						PersonalRecent: func(_ context.Context, viewer *core.User, id core.LibraryID, _ int) ([]core.Title, error) {
+							if id != videos || viewer.ID != tc.user.ID || !viewer.AllowsLibrary(id) {
+								t.Fatalf("unexpected personal library read: viewer %d library %d", viewer.ID, id)
+							}
+							personalReads++
+							return []core.Title{{Key: videoKey, Type: core.TypeMovie, LibraryID: videos}}, nil
+						},
+					}}
+					rows := engine.pageRows(core.WithLiveApp(t.Context(), app), pl, emptyModel(), nil, &tc.user, "", tc.visit)
+					for _, row := range rows {
+						if expected, ok := tc.want[row.id]; !ok || len(row.items) != 1 || row.items[0].t.Key != expected {
+							var got []core.RatingKey
+							for _, item := range row.items {
+								got = append(got, item.t.Key)
+							}
+							t.Fatalf("unexpected keys in %s: %v, want one item with key %d", row.id, got, expected)
+						}
+						delete(tc.want, row.id)
+					}
+					if len(tc.want) != 0 {
+						t.Fatalf("missing rows: %v", tc.want)
+					}
+					if personalReads != wantPersonalReads {
+						t.Fatalf("personal library reads = %d, want %d", personalReads, wantPersonalReads)
+					}
+				})
+			}
+		})
+	}
+}
+
 func TestSuppressedEngineRowWhenThePageBuildsItsOwn(t *testing.T) {
 	day := prow(KindTrending, core.PlacementAuto, 0)
 	day.Source.Params = map[string]string{"window": "day"}

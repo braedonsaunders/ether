@@ -344,7 +344,7 @@ func (c *Catalog) readHomeGroupEpisodes(ctx context.Context, shows []core.Rating
 	}
 	pinned := make(map[seasonKey]bool)
 	if c.playbackPins.Load() != nil {
-		for _, pair := range c.pinSnapshot().seasons {
+		for _, pair := range c.pinSnapshot(ctx).seasons {
 			pinned[seasonKey{core.RatingKey(pair[0]), int(pair[1])}] = true
 		}
 	}

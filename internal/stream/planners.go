@@ -1535,7 +1535,7 @@ func (b *builder) chooseMember(members []archive.Member) *archive.Member {
 		var maxSize int64
 		for _, m := range members {
 			info := nzb.Classify(m.Name)
-			if !m.Dir && (info.Kind == nzb.KindVideo || info.Kind == nzb.KindISO) && !info.Sample && !info.Extra {
+			if !m.Dir && (info.Kind == nzb.KindVideo || info.Kind == nzb.KindISO) && !info.Sample && !info.Extra && !info.PossibleExtra {
 				features = append(features, m)
 				if m.Size > maxSize {
 					maxSize = m.Size
@@ -1607,7 +1607,7 @@ func archiveEpisodeSizeGate(members []archive.Member, h nzb.EpisodeHint) release
 	sized := make([]releaseparse.PackSizedFile, 0, len(members))
 	for _, m := range members {
 		info := nzb.Classify(m.Name)
-		if !m.Dir && info.Kind == nzb.KindVideo && !info.Sample && !info.Extra {
+		if !m.Dir && info.Kind == nzb.KindVideo && !info.Sample && !info.Extra && !info.PossibleExtra {
 			sized = append(sized, releaseparse.PackSizedFile{Path: m.Name, Size: m.Size})
 		}
 	}
@@ -1687,7 +1687,7 @@ func singleUnnamedMember(h nzb.EpisodeHint, members []archive.Member) *archive.M
 		}
 		info := nzb.Classify(m.Name)
 		switch {
-		case info.Kind == nzb.KindVideo && !info.Sample && !info.Extra:
+		case info.Kind == nzb.KindVideo && !info.Sample && !info.Extra && (!info.PossibleExtra || m.Name == chosen.Name):
 			playable++
 		case info.Kind == nzb.KindISO:
 			playable++
@@ -1855,7 +1855,8 @@ func (b *builder) checkCachedRAR(ctx context.Context, c candidate) error {
 // is not a sample or extra; failing that (obfuscated inner names), the
 // largest file without a known non-video type if it dominates the archive.
 func chooseMember(members []archive.Member) *archive.Member {
-	var best, disc, anon *archive.Member
+	var best, disc, anon, possible *archive.Member
+	possibleCount := 0
 	better := func(candidate, current *archive.Member) bool {
 		if current == nil {
 			return true
@@ -1876,7 +1877,10 @@ func chooseMember(members []archive.Member) *archive.Member {
 		total += max(m.Size, 0)
 		info := nzb.Classify(m.Name)
 		switch {
-		case info.Kind == nzb.KindVideo && !info.Sample && !info.Extra:
+		case info.Sample || info.Extra:
+		case info.PossibleExtra && (info.Kind == nzb.KindVideo || info.Kind == nzb.KindISO):
+			possible, possibleCount = m, possibleCount+1
+		case info.Kind == nzb.KindVideo:
 			if better(m, best) {
 				best = m
 			}
@@ -1898,6 +1902,9 @@ func chooseMember(members []archive.Member) *archive.Member {
 	}
 	if anon != nil && (anon.Size*2 >= total || (anon.Size < 0 && total == 0)) {
 		return anon
+	}
+	if possibleCount == 1 {
+		return possible
 	}
 	return nil
 }

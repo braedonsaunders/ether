@@ -45,6 +45,7 @@ type liveTVWorkRequest struct {
 	PINDevice       string
 	Handover        bool
 	AudioShaping    *core.LiveAudioShapingReport
+	VelaPlayback    *core.VelaLivePlayback `json:",omitempty"`
 	DeferPlaylist   bool
 	Local           bool
 	CatchUp         frontend.CatchUpRequest
@@ -53,6 +54,7 @@ type liveTVWorkRequest struct {
 	Recording       frontend.LiveRecordingOptions
 	Series          bool
 	Direct          *frontend.DirectLiveTarget
+	Quality         frontend.LiveTVPlaybackQuality
 }
 
 func liveTVWorkFor(ctx context.Context, viewer *core.User) liveTVWorkRequest {
@@ -61,15 +63,21 @@ func liveTVWorkFor(ctx context.Context, viewer *core.User) liveTVWorkRequest {
 		viewer: viewer, Surface: core.LiveApp(ctx), PIN: pin, PINDevice: pin.Device,
 		Handover: core.LiveHandover(ctx), Local: frontend.LocalPlayback(ctx), AudioShaping: core.LiveAudioShaping(ctx),
 	}
+	if playback, ok := core.ObservedVelaLivePlayback(ctx); ok {
+		req.VelaPlayback = &playback
+	}
 	if viewer != nil {
 		req.ViewerID, req.Delegated = viewer.ID, viewer.Delegated
 	}
 	return req
 }
 
+// liveTVRemote reports that Live TV requests on this node go to the dedicated
+// Live TV node. A full server serving Live TV in its place keeps them local.
 func (a *App) liveTVRemote() bool {
 	return a != nil && a.cfg != nil && a.clustered() &&
-		!a.cfg.Get().Server.NodeRoles.Has(config.RoleLiveTV) && a.cfg.Get().LiveTV.NodeID != ""
+		!a.cfg.Get().Server.NodeRoles.Has(config.RoleLiveTV) && a.cfg.Get().LiveTV.NodeID != "" &&
+		!a.liveTVServedHere()
 }
 
 func findLiveTVWorker(nodes []cluster.Node, id string, existing bool) (cluster.Node, bool) {
@@ -405,6 +413,9 @@ func (a *App) liveTVControl(ctx context.Context, method string, in liveTVWorkReq
 	if in.AudioShaping != nil {
 		ctx = core.WithLiveAudioShaping(ctx, in.AudioShaping)
 	}
+	if in.VelaPlayback != nil {
+		ctx = core.WithVelaLivePlayback(ctx, *in.VelaPlayback)
+	}
 	in.PIN.Device = in.PINDevice
 	ctx = core.WithLivePIN(ctx, in.PIN)
 	if in.Handover {
@@ -466,6 +477,11 @@ func (a *App) liveTVControl(ctx context.Context, method string, in liveTVWorkReq
 	case "stop":
 		return nil, h.Stop(ctx, in.ID, u)
 	case "session":
+		if in.Quality != (frontend.LiveTVPlaybackQuality{}) {
+			if negotiate, ok := h.(frontend.LiveTVQualityNegotiator); ok {
+				return negotiate.SessionWithQuality(ctx, in.ID, u, in.Quality)
+			}
+		}
 		return h.Session(ctx, in.ID, u)
 	case "sessions":
 		return h.Sessions(ctx, u), nil

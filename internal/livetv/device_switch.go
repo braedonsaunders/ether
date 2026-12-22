@@ -177,10 +177,16 @@ func (tx *deviceSwitch) commit(ctx context.Context, ss *session, archive *catchU
 	}
 	ss.ready = true
 	ss.catchUp = archive
+	vela := ss.velaLive
 	ss.mu.Unlock()
 	var replaced []*session
 	for id := range tx.previous {
 		if old := s.sessions[id]; old != nil && !(tx.callerHandover && isHandoverLiveSession(old, tx.userID, tx.caps, true)) {
+			if vela != nil && vela.SessionID != "" {
+				old.mu.Lock()
+				old.velaReplaced = old.velaLive != nil && old.velaLive.SessionID == vela.SessionID
+				old.mu.Unlock()
+			}
 			delete(s.sessions, id)
 			replaced = append(replaced, old)
 		}
@@ -188,6 +194,9 @@ func (tx *deviceSwitch) commit(ctx context.Context, ss *session, archive *catchU
 	delete(s.deviceSwitches, tx.id)
 	s.mu.Unlock()
 	tx.closePrevious(replaced)
+	if vela != nil && vela.SessionID != "" {
+		s.emitDirectVelaPlayback(ctx, ss, "SessionStarted", nil)
+	}
 	return nil
 }
 

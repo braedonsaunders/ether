@@ -21,17 +21,20 @@ import (
 
 // identity is what makes two Prepare calls the same playback.
 type identity struct {
-	userID           int64
-	clientID         string
-	key              core.RatingKey
-	surface          string
-	variant          string
-	exact            bool
-	staticRead       bool
-	discNavigation   bool
-	automaticVersion bool
-	replacement      bool // staged Auto source while the current delivery is still open
-	versionHandover  bool // capacity reservation for a switch ready to commit
+	userID                 int64
+	clientID               string
+	key                    core.RatingKey
+	surface                string
+	variant                string
+	exact                  bool
+	staticRead             bool
+	discNavigation         bool
+	automaticVersion       bool
+	replacement            bool   // staged Auto source while the current delivery is still open
+	versionHandover        bool   // capacity reservation for a switch ready to commit
+	decisionHead           bool   // a capability probe cannot supply a viewing reservation
+	broadcastPreloadHeight int    // separate ordinary, SDR preload and UHD preload sources
+	broadcastReadyRelease  string // a ready UHD opening can only reuse its exact release
 }
 
 type probeRangeReads struct {
@@ -124,6 +127,7 @@ type generation struct {
 	earlyIndexes     *earlyWarms
 	needTrailer      bool
 	needTrackProbe   bool
+	trackProbeDone   chan struct{} // under mu, closed when refreshed tracks are available or the read failed
 	arrStoredMedia   bool
 	needOpeningWarm  bool
 	warmTrackProbe   context.Context
@@ -317,6 +321,7 @@ type session struct {
 	hasAlias              bool
 	sources               *sourceLifetime
 	reserve               reserveState
+	reserveRevision       uint64        // guarded by mu; orders reports and delivery changes
 	viewerPosition        time.Duration // guarded by mu, from authenticated Plex timeline
 	viewerAt              time.Time
 	viewerState           string
@@ -335,6 +340,11 @@ type session struct {
 	clientLinkQuality     string
 	stallObserved         int // guarded by mu; timeline stalls evaluated against delivery
 	timelineEnabled       bool
+	decisionPending       atomic.Bool
+	decisionMu            sync.Mutex
+	decisionTimeline      []TimelineEvent
+	decisionHistory       []func()
+	decisionLogs          core.PlexDecisionLogs
 	firstMediaRequestSeen bool
 	timelineStalls        int
 	timelineDecided       bool
@@ -364,6 +374,9 @@ type session struct {
 	startupReady          bool
 	startupRecovering     bool
 	startupFailed         bool
+
+	decisionTracks           plexDecisionTracks // guarded by mu
+	decisionSelectionVersion int64              // allocated before the decision opens a source
 
 	startupDeliveryInterrupted bool   // guarded by mu
 	startupDeliveryEpoch       uint64 // guarded by mu
@@ -686,6 +699,7 @@ func (s *session) releaseSourcePausedBuffersLocked() {
 }
 
 func (s *session) setViewerStateLocked(state string, now time.Time) {
+	s.reserveRevision++
 	if state == "paused" || state == "stopped" {
 		s.cancelReadAheadPreparationLocked()
 	}
@@ -882,11 +896,16 @@ func (s *session) snapshot(now time.Time) *core.PlaySession {
 		ps.Resolution = &res
 		ps.QualityFallback = cmp.Or(s.clientLinkQuality, res.QualityFallback)
 		ps.Source = g.src
+		ps.SourceGeneration = g.n
 		ps.Info = g.infoSnapshot()
 		ps.AudioFallback = g.audioFallback
 		ps.SegmentStart = segmentStart(s.title, res.Release, g.src, ps.Info.Duration)
 		ps.Origin = sourceOrigin(g.src, res.Release)
 		ps.SourceIndexer = res.Release.Indexer
+		if r, ok := sharedInner(g.src).(core.SessionSourceReporter); ok {
+			fetched, cached := r.SessionSourceBytes(s.id)
+			ps.SourceServedBytes, ps.SourceCachedBytes = fetched+cached, cached
+		}
 	}
 	if s.adapterDuration > 0 && (ps.Info.Duration <= 0 || ps.Info.Estimated) {
 		ps.Info.Duration, ps.Info.Estimated = s.adapterDuration, false

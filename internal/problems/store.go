@@ -115,15 +115,10 @@ CREATE TABLE problem_counts (id INTEGER PRIMARY KEY, open_count BIGINT NOT NULL,
 INSERT INTO problem_counts(id,open_count,resolved_count)
 SELECT 1, COUNT(CASE WHEN status='open' THEN 1 END), COUNT(CASE WHEN status<>'open' THEN 1 END) FROM problems;
 `)
-	// Move legacy one-off pauses to history while retaining their reference and timeline.
-	store.Register("problems", 6, `
-UPDATE problems SET status='resolved', resolved_by='observed', resolved_at=last_seen
-WHERE status='open' AND type IN ('provider.throttled', 'indexer.rate_limited')
-AND occurrences=1 AND affected NOT LIKE '%"plays"%';
-UPDATE problem_counts SET
- open_count=(SELECT COUNT(*) FROM problems WHERE status='open'),
- resolved_count=(SELECT COUNT(*) FROM problems WHERE status<>'open') WHERE id=1;
-`)
+	// Move legacy one-off pauses to history while retaining their reference
+	// and timeline: after the server listens, a range of problems at a time.
+	store.Register("problems", 6, store.BackfillPending(legacyPausesBackfill))
+	store.RegisterBackfill(legacyPausesBackfill, "problems", 6, resolveLegacyPauses, resolveLegacyPauses)
 	store.Register("problems", 7, `
 CREATE INDEX problems_type_listing ON problems(status, type, last_seen, id);
 CREATE INDEX problems_severity_listing ON problems(status, severity, last_seen, id);
@@ -272,6 +267,29 @@ func (s *Service) get(ctx context.Context, q interface {
 // latest returns the newest problem for type and subject that is open, or
 // was resolved, however long ago: a problem that comes back reopens and
 // counts the return. Muted problems are never recorded into.
+// OpenWith reports whether a problem of typ for subjectID is open and already
+// records every one of facts. A condition checked at each start (an optional
+// feature that is still unavailable for the same reason) is then unchanged,
+// and reporting it again would only rewrite the open problem.
+func (s *Service) OpenWith(ctx context.Context, typ, subjectID string, facts map[string]string) (bool, error) {
+	if s == nil || s.db == nil {
+		return false, nil
+	}
+	r, err := scanRecord(s.db.QueryRowContext(ctx, `SELECT `+recordColumns+` FROM problems WHERE type=? AND subject_id=? AND status=? ORDER BY last_seen DESC LIMIT 1`, typ, subjectID, StatusOpen))
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	for k, v := range facts {
+		if r.Facts[k] != v {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
 func (s *Service) latest(ctx context.Context, tx *sql.Tx, typ, subjectID string) (*record, error) {
 	r, err := scanRecord(tx.QueryRowContext(ctx, `SELECT `+recordColumns+` FROM problems WHERE type=? AND subject_id=? AND status=? ORDER BY last_seen DESC LIMIT 1`, typ, subjectID, StatusOpen))
 	if err == nil {
@@ -517,7 +535,14 @@ type Query struct {
 	Area     string
 	Limit    int
 	Cursor   string
+	// IDs, when not nil, limits a bulk resolve to these problems. An empty
+	// list matches nothing, so a selection that lost its rows never widens
+	// to every open problem.
+	IDs []string
 }
+
+// MaxResolveIDs bounds the problems one selected resolve names.
+const MaxResolveIDs = 1000
 
 // List returns one page, newest activity first.
 func (s *Service) List(ctx context.Context, q Query) (Page, error) {
@@ -647,6 +672,13 @@ func problemFilters(q Query, where []string, args []any) ([]string, []any) {
 // IDs for the timeline writes. The JSON set keeps the number of parameters
 // fixed even when the console resolves thousands of problems.
 func (s *Service) resolveOpen(ctx context.Context, q Query, at time.Time) ([]*record, error) {
+	if q.IDs != nil && len(q.IDs) == 0 {
+		return nil, nil
+	}
+	idRows := "SELECT value FROM json_each(?)"
+	if store.DialectOf(s.db) == store.Postgres {
+		idRows = "SELECT jsonb_array_elements_text(CAST(? AS jsonb))"
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
@@ -655,6 +687,14 @@ func (s *Service) resolveOpen(ctx context.Context, q Query, at time.Time) ([]*re
 
 	where, args := problemSearch(q, []string{"status=?"}, []any{StatusOpen})
 	where, args = problemFilters(q, where, args)
+	if q.IDs != nil {
+		selected, err := json.Marshal(q.IDs)
+		if err != nil {
+			return nil, err
+		}
+		where = append(where, "id IN ("+idRows+")")
+		args = append(args, string(selected))
+	}
 	rows, err := tx.QueryContext(ctx, `UPDATE problems SET status=?, resolved_at=?, resolved_by=?
 		WHERE `+strings.Join(where, " AND ")+`
 		RETURNING id,type,severity,headline,subject_kind,subject_id,subject_name,occurrences`,
@@ -683,10 +723,6 @@ func (s *Service) resolveOpen(ctx context.Context, q Query, at time.Time) ([]*re
 	idJSON, err := json.Marshal(ids)
 	if err != nil {
 		return nil, err
-	}
-	idRows := "SELECT value FROM json_each(?)"
-	if store.DialectOf(s.db) == store.Postgres {
-		idRows = "SELECT jsonb_array_elements_text(CAST(? AS jsonb))"
 	}
 	resolvedIDs := "WITH resolved_ids(id) AS (" + idRows + ") "
 	if _, err := tx.ExecContext(ctx, resolvedIDs+`
@@ -772,7 +808,8 @@ func (s *Service) prune(ctx context.Context) error {
 		return err
 	}
 	cutoff := s.now().Add(-Retention).UnixMilli()
-	if _, err := s.db.ExecContext(ctx, `DELETE FROM problem_playback_attempts WHERE at<?`, cutoff); err != nil {
+	if _, err := store.ExecIfAny(ctx, s.db, `SELECT 1 FROM problem_playback_attempts WHERE at<?`, []any{cutoff},
+		`DELETE FROM problem_playback_attempts WHERE at<?`, cutoff); err != nil {
 		return err
 	}
 	if err := s.dropResolvedBefore(ctx, cutoff); err != nil {
@@ -794,8 +831,13 @@ func (s *Service) prune(ctx context.Context) error {
 }
 
 // dropResolvedBefore deletes problems that are not open and were last seen
-// before cutoff, with their timelines and scopes.
+// before cutoff, with their timelines and scopes. With none, the idle case,
+// it takes no writer turn; otherwise it runs as a background turn.
 func (s *Service) dropResolvedBefore(ctx context.Context, cutoff int64) error {
+	if found, err := store.HasWork(ctx, s.db, `SELECT 1 FROM problems WHERE status<>? AND last_seen<?`, StatusOpen, cutoff); err != nil || !found {
+		return err
+	}
+	ctx = store.MaintenanceWrite(ctx)
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -874,4 +916,32 @@ func clip(s string, n int) string {
 func escapeLike(s string) string {
 	r := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
 	return r.Replace(s)
+}
+
+const legacyPausesBackfill = "problems_legacy_pauses_backfill"
+
+// resolveLegacyPauses resolves the legacy one-off pauses of the next range
+// of problems and moves them from the open count to the resolved one, as a
+// resolution does.
+func resolveLegacyPauses(ctx context.Context, tx *sql.Tx, cursor string) (string, bool, error) {
+	r, err := store.NextKeyRange(ctx, tx, "problems", "", "id", cursor, 2000)
+	if err != nil {
+		return "", false, err
+	}
+	result, err := tx.ExecContext(ctx, `UPDATE problems SET status='resolved', resolved_by='observed', resolved_at=last_seen
+WHERE status='open' AND type IN ('provider.throttled', 'indexer.rate_limited')
+AND occurrences=1 AND affected NOT LIKE '%"plays"%' AND `+r.Where, r.Args...)
+	if err != nil {
+		return "", false, err
+	}
+	resolved, err := result.RowsAffected()
+	if err != nil {
+		return "", false, err
+	}
+	if resolved != 0 {
+		if _, err := tx.ExecContext(ctx, `UPDATE problem_counts SET open_count=open_count-?,resolved_count=resolved_count+? WHERE id=1`, resolved, resolved); err != nil {
+			return "", false, err
+		}
+	}
+	return r.Next, r.Last, nil
 }

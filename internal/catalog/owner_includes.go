@@ -340,7 +340,7 @@ func (c *Catalog) evaluateBrowsability(ctx context.Context, st *storedTitle, t c
 				add(BrowsabilityReason{Code: "search_only", Message: "In the search-only index"})
 			}
 		}
-		if hidden, idx, byFallback := vis.MatchedHideRule(&t); hidden {
+		if hidden, idx, byFallback := vis.MatchedHideRule(ctx, &t); hidden {
 			switch {
 			case byFallback:
 				add(BrowsabilityReason{Code: "catalog_default_hide", Message: "Hidden by your default catalogue visibility"})

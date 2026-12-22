@@ -126,8 +126,13 @@ type Options struct {
 	PageLibraries   func(ctx context.Context) []core.PageLibrary
 	FilterAvailable func(context.Context, []core.Title) []core.Title
 	// Owner previews use the same effective viewer and title policy as Plex.
-	UserPolicy        func(*core.User) *core.User
-	Allowed           func(*core.User, *core.Title) bool
+	UserPolicy func(*core.User) *core.User
+	// Allowed applies the viewer's title policy on the caller's context.
+	// PreparePolicy reads the evidence Allowed checks for a batch of titles
+	// at once; a row prepares its candidates before checking them, so a
+	// check reads nothing of its own (policyFor).
+	Allowed           func(context.Context, *core.User, *core.Title) bool
+	PreparePolicy     func(context.Context, *core.User, []core.Title) context.Context
 	DB                *sql.DB
 	BrowsePageLibrary func(context.Context, core.LibraryID, core.BrowseQuery) (core.Page, error)
 	Catalog           core.Catalog
@@ -138,9 +143,11 @@ type Options struct {
 	Users UserSource
 	// Collections supplies owner-designed collection rows.
 	Collections core.CollectionLayoutSource
-	LLM         recommend.LLMSource
-	Trakt       recommend.TraktSource
-	Playlists   core.Playlists
+	// CollectionTitlesWatched selects the viewer's unwatched window in curated Home rows.
+	CollectionTitlesWatched core.TitleWatchLookup
+	LLM                     recommend.LLMSource
+	Trakt                   recommend.TraktSource
+	Playlists               core.Playlists
 	// Base answers detail-page Related rows (internal/recommend).
 	Base core.Recommender
 	// Dependencies constructs consumers of this engine's scorer before any
@@ -278,6 +285,7 @@ type Engine struct {
 	closed        bool
 	coldDeadline  time.Time // non-zero after the first cold-model wait starts
 	models        map[int64]*userModel
+	modelUsed     map[int64]time.Time // last request that read a viewer's model
 	pageModels    map[int64]pageModel
 	users         map[int64]core.User
 	lastCtx       map[int64]core.HubContext
@@ -294,6 +302,9 @@ type Engine struct {
 	rowKinds      *RowKindRegistry
 	layoutVer     uint64
 	ownerVer      uint64
+	// ownerServed records that a page read owner rows since ownerVer last
+	// moved (see ownerChangedLocked).
+	ownerServed   bool
 	ownerAttempt  uint64
 	ownerProgress uint64
 	owner         map[string]*ownerEntry
@@ -380,7 +391,7 @@ func New(opts Options) (*Engine, error) {
 	e := &Engine{
 		opts: opts, log: opts.Logger, catalog: opts.Catalog, state: opts.State, llm: opts.LLM, trakt: opts.Trakt,
 		store: st, loc: opts.Location, rowKinds: NewRowKindRegistry(),
-		models: map[int64]*userModel{}, users: map[int64]core.User{}, lastCtx: map[int64]core.HubContext{},
+		models: map[int64]*userModel{}, modelUsed: map[int64]time.Time{}, users: map[int64]core.User{}, lastCtx: map[int64]core.HubContext{},
 		flights: map[int64]*flight{}, debounce: map[int64]*time.Timer{}, debounceForce: map[int64]bool{}, owner: map[string]*ownerEntry{}, ownerGood: map[string]ownerGoodEntry{},
 		hubKinds: map[string]string{}, active: map[playKey]*activePlay{}, closedPlays: map[playKey]closedPlay{}, memo: map[memoKey]*memoEntry{},
 		queue: make(chan int64, 1024), events: make(chan state.Event, 4096), deliveries: make(chan deliveredPlay, 256), evSync: make(chan chan struct{}),
@@ -893,6 +904,10 @@ func (e *Engine) homeWithPolicy(ctx context.Context, user *core.User, hc core.Hu
 		observe = nil
 	}
 	owner, ownerVer := e.ownerRows(ctx, &u, hc, section, pl, wait, m)
+	if e.refillHomeCollections(ctx, &u, hc, section, pl, m, owner) {
+		// Watch changes can move the window independently of the saved collection.
+		ownerVer = -1
+	}
 	// Rows the page builds for itself (another window, chosen libraries,
 	// one row per library) join the owner rows: the same gates, dedupe and
 	// ranking apply to them.
@@ -900,7 +915,17 @@ func (e *Engine) homeWithPolicy(ctx context.Context, user *core.User, hc core.Hu
 	if hc.HomeScoped {
 		scopedLibrary = core.LibraryID(hc.SectionID)
 	}
-	owner = append(owner, e.pageRows(ctx, pl, m, owner, &u, section, scopedLibrary)...)
+	pageCtx := ctx
+	pluginPending := false
+	if (pl.listed[SourceShelf] || pl.listed[KindPluginFacet]) && core.HomeWorkObserved(ctx) {
+		pageCtx = core.WithHomeWorkPending(ctx, func() {
+			pluginPending = true
+			core.ReportHomeWorkPending(ctx)
+		})
+	}
+	derived := e.pageRows(pageCtx, pl, m, owner, &u, section, scopedLibrary)
+	owner = append(owner, derived...)
+	useUnwatchedHomeCollections(pl, owner)
 	day := dayOf(hc.Now, e.loc)
 	intent, intentVer := e.intentFor(u.ID, hc.Now)
 	tune := resolveTuning(pl)
@@ -914,6 +939,9 @@ func (e *Engine) homeWithPolicy(ctx context.Context, user *core.User, hc core.Hu
 	key := memoKey{user: u.ID, page: pl.key, section: section, homeScoped: hc.HomeScoped, bucket: hc.Bucket(), day: day, hour: hc.Now.Hour(), limit: limit, model: m.version, chart: chartVersion,
 		libraryCandidates: libraryCandidates, layout: layoutVer, stats: int64(stats.revision), owner: ownerVer, cw: progressSig(inprog, wait), nextUp: nextUp.String(),
 		limits: u.MaxContentRating + "|" + fmt.Sprint(u.AllowedLibraries, u.IsOwner) + libraryViewer, intent: intentVer, tuning: tune.key(), exclusions: exclusionSig}
+	if pl.listed[SourceShelf] || pl.listed[KindPluginFacet] {
+		key.pluginCandidates = pluginCandidateMembership(derived)
+	}
 	// A section is one library: same-type libraries never share an assembly.
 	if inLibrary && hc.SectionID > 0 {
 		key.library = core.LibraryID(hc.SectionID)
@@ -1035,7 +1063,8 @@ func (e *Engine) homeWithPolicy(ctx context.Context, user *core.User, hc core.Hu
 	}
 	assemblyKinds := assembly{plan: pl, section: section}
 	etherSpecs := e.etherCandidateFilters(ctx, &assemblyKinds, m.rows, owner)
-	if ent, ok := e.memoGet(key); ok && ownerVer >= 0 && !draft && observe == nil && len(etherSpecs) == 0 {
+	cacheable := ownerVer >= 0 && !pluginPending && !draft && observe == nil && len(etherSpecs) == 0
+	if ent, ok := e.memoGet(key); ok && cacheable {
 		e.touchPresentation(key, m.generic)
 		p.Rows, p.HomeDeduped = ent.rows, ent.deduped
 		if stableCardWindow || publishPlexWindow {
@@ -1081,7 +1110,7 @@ func (e *Engine) homeWithPolicy(ctx context.Context, user *core.User, hc core.Hu
 	// but only rows that will render claim titles (fill).
 	a.maxRows = 100
 	a.rk = e.newRankPass(u, hc, section, draft || observe != nil) // learned ranker (ranker.go)
-	p.Rows = e.assemblePage(a, key, draft || len(etherSpecs) > 0)
+	p.Rows = e.assemblePage(a, key, draft || pluginPending || len(etherSpecs) > 0)
 	p.HomeDeduped = a.homeDeduped
 	a.rk.publishRows(p.Rows) // feature snapshots for the serve log (ranker.go)
 	for _, r := range p.Rows {
@@ -1090,7 +1119,7 @@ func (e *Engine) homeWithPolicy(ctx context.Context, user *core.User, hc core.Hu
 			variants[r.HubID] = r.Title
 		}
 	}
-	if ownerVer >= 0 && !draft && observe == nil && len(etherSpecs) == 0 {
+	if cacheable {
 		e.memoPut(key, memoEntry{rows: p.Rows, deduped: p.HomeDeduped})
 	}
 	if stableCardWindow || publishPlexWindow {
@@ -1150,6 +1179,7 @@ type memoKey struct {
 	hour              int // layout schedules have hour windows
 	limit             int
 	rowDefinitions    uint64 // identity of the library page candidate definitions
+	pluginCandidates  uint64 // ordered candidates from live plugin shelves on Home
 	model             uint64
 	chart             uint64
 	layout            uint64
@@ -1180,8 +1210,31 @@ const memoTTL = 2 * time.Minute
 const memoMaxEntries = 1024
 const memoMaxBytes = 32 << 20
 
+// modelIdle is how long a viewer's model stays in memory without a request.
+// The next one reads it from the database again.
+const modelIdle = 24 * time.Hour
+
+// dropIdleModelsLocked forgets published models of absent viewers. Changes to
+// the library still rebuild them. Called with e.mu held.
+func (e *Engine) dropIdleModelsLocked(now time.Time) {
+	if e.opts.DB == nil {
+		return
+	}
+	for id, m := range e.models {
+		if id <= 0 || e.flights[id] != nil || m.publishedInputAt.IsZero() {
+			continue
+		}
+		if used, ok := e.modelUsed[id]; !ok {
+			e.modelUsed[id] = now
+		} else if now.Sub(used) >= modelIdle {
+			delete(e.models, id)
+		}
+	}
+}
+
 func (e *Engine) pruneMemos(now time.Time) {
 	e.mu.Lock()
+	e.dropIdleModelsLocked(now)
 	for viewer, selected := range e.pageModels {
 		if selected.minute < now.Unix()/60-1 {
 			delete(e.pageModels, viewer)
@@ -1202,6 +1255,13 @@ func (e *Engine) pruneMemos(now time.Time) {
 		}
 	}
 	e.presentationMu.Unlock()
+	e.shared.mu.Lock()
+	for k, ent := range e.shared.entries {
+		if time.Since(ent.at) >= sharedBrowseTTL {
+			delete(e.shared.entries, k)
+		}
+	}
+	e.shared.mu.Unlock()
 }
 
 func (e *Engine) expireMemos(ctx context.Context) {
@@ -1373,6 +1433,15 @@ func (e *Engine) BackgroundBusy() int { return e.work.Busy() }
 // post-build callbacks have drained.
 func (e *Engine) BackgroundIdle() <-chan struct{} { return e.work.Idle() }
 
+// ClearPageModels drops every viewer's page model selection, as the next
+// minute does, so a performance replay serves the models it has just
+// published instead of the ones an earlier page chose this minute.
+func (e *Engine) ClearPageModels() {
+	e.mu.Lock()
+	clear(e.pageModels)
+	e.mu.Unlock()
+}
+
 // FlushDebounced starts every debounced rebuild now instead of after its
 // delay, so the performance gate can wait for it rather than for the timer.
 func (e *Engine) FlushDebounced() {
@@ -1389,4 +1458,16 @@ func (e *Engine) FlushDebounced() {
 		e.request(user)
 		e.work.Done()
 	}
+}
+
+// policyFor returns user's title policy check for titles, with the evidence
+// for all of them read once first, or nil when no policy is installed.
+func (e *Engine) policyFor(ctx context.Context, user *core.User, titles []core.Title) func(*core.Title) bool {
+	if e.opts.Allowed == nil {
+		return nil
+	}
+	if e.opts.PreparePolicy != nil && user != nil && !user.IsOwner && len(titles) != 0 {
+		ctx = e.opts.PreparePolicy(ctx, user, titles)
+	}
+	return func(t *core.Title) bool { return e.opts.Allowed(ctx, user, t) }
 }

@@ -50,6 +50,8 @@ func (a AdditionalRows) Rows(ctx context.Context, req frontend.RowRequest) ([]fr
 	switch req.Purpose {
 	case "", frontend.RowRecommendation:
 		sources = []DiscoveryRowSource{a.Availability, a.Watchlist, a.Personal}
+	case frontend.RowLive:
+		// Channels are read below; no title source contributes to them.
 	case frontend.RowWatchlist:
 		sources = []DiscoveryRowSource{a.Watchlist}
 	default:

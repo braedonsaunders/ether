@@ -3,6 +3,7 @@ package collections
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -49,6 +50,11 @@ func needsAirDateHydration(sp core.CollectionSpec) bool {
 type airRecord struct {
 	episode, premiere, fetched, attempted int64
 	failed                                bool
+}
+
+func (s *Service) storeAirRecord(ctx context.Context, k core.RatingKey, r airRecord) error {
+	_, err := s.db.ExecContext(ctx, `INSERT INTO collections_air_dates(show_key,episode_ts,premiere_ts,fetched_at,attempted_at,failed) VALUES(?,?,?,?,?,?) ON CONFLICT(show_key) DO UPDATE SET episode_ts=excluded.episode_ts,premiere_ts=excluded.premiere_ts,fetched_at=excluded.fetched_at,attempted_at=excluded.attempted_at,failed=excluded.failed`, k, r.episode, r.premiere, r.fetched, r.attempted, r.failed)
+	return err
 }
 
 func (s *Service) hydrateAirDates(ctx context.Context, cs []*cand, mode string, now time.Time, online bool) (int, int, error) {
@@ -186,7 +192,9 @@ func (s *Service) hydrateAirDates(ctx context.Context, cs []*cand, mode string, 
 			x.r.attempted = now.Unix()
 			x.r.failed = true
 		}
-		if _, err := s.db.ExecContext(ctx, `INSERT INTO collections_air_dates(show_key,episode_ts,premiere_ts,fetched_at,attempted_at,failed) VALUES(?,?,?,?,?,?) ON CONFLICT(show_key) DO UPDATE SET episode_ts=excluded.episode_ts,premiere_ts=excluded.premiere_ts,fetched_at=excluded.fetched_at,attempted_at=excluded.attempted_at,failed=excluded.failed`, x.key, x.r.episode, x.r.premiere, x.r.fetched, x.r.attempted, x.r.failed); err != nil {
+		if d := deferredWritesFrom(ctx); d != nil {
+			d.addAir(x.key, x.r)
+		} else if err := s.storeAirRecord(ctx, x.key, x.r); err != nil {
 			return 0, 0, err
 		}
 		records[x.key] = x.r
@@ -325,60 +333,37 @@ func (s *Service) evalAirRules(ctx context.Context, sp *core.CollectionSpec, can
 		}
 	}
 
-	type cachedAir struct {
-		key                        core.RatingKey
-		episode, premiere, fetched int64
-	}
-	var cached []cachedAir
-	var cachedKeys []core.RatingKey
 	freshWindow := int64(airFreshness.Seconds())
 	nowUnix := ec.now.Unix()
-	rows, err := s.db.QueryContext(ctx, `SELECT show_key,episode_ts,premiere_ts,fetched_at FROM collections_air_dates WHERE fetched_at <> 0`)
-	if err != nil {
-		return err
-	}
-	for rows.Next() {
-		var row cachedAir
-		if err := rows.Scan(&row.key, &row.episode, &row.premiere, &row.fetched); err != nil {
-			rows.Close()
-			return err
-		}
-		cached = append(cached, row)
-		cachedKeys = append(cachedKeys, row.key)
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return err
-	}
-	rows.Close()
-
-	var storedEp, storedPrem map[core.RatingKey]int64
-	if len(cachedKeys) > 0 {
-		if needEpisode {
-			if storedEp, err = mirror.ShowAirDates(ctx, cachedKeys, ec.now, false); err != nil {
-				return err
-			}
-		}
-		if needPremiere {
-			if storedPrem, err = mirror.ShowAirDates(ctx, cachedKeys, ec.now, true); err != nil {
-				return err
-			}
-		}
-	}
-
 	for _, r := range airRules {
 		q := r.airDateQuery(ec.now)
 		matches, err := mirror.MatchingAirDateShows(ctx, q)
 		if err != nil {
 			return err
 		}
+		// A cached air date changes the answer only for a show it puts in
+		// the window or a show the mirror already put there, so only those
+		// rows are read.
+		cached, err := s.cachedAirDates(ctx, q, matches)
+		if err != nil {
+			return err
+		}
+		keys := make([]core.RatingKey, 0, len(cached))
+		for _, row := range cached {
+			keys = append(keys, row.key)
+		}
+		var stored map[core.RatingKey]int64
+		if len(keys) > 0 {
+			if stored, err = mirror.ShowAirDates(ctx, keys, ec.now, q.Premiere); err != nil {
+				return err
+			}
+		}
 		for _, row := range cached {
 			ts := row.episode
-			mirrorTs := storedEp[row.key]
 			if q.Premiere {
 				ts = row.premiere
-				mirrorTs = storedPrem[row.key]
 			}
+			mirrorTs := stored[row.key]
 			if mirrorTs == 0 {
 				// Mirror has no stored episode/season air date for this show:
 				// collections_air_dates is authoritative when fresh, and a
@@ -400,6 +385,80 @@ func (s *Service) evalAirRules(ctx context.Context, sp *core.CollectionSpec, can
 		ec.airMatches[r] = matches
 	}
 	return nil
+}
+
+type cachedAir struct {
+	key                        core.RatingKey
+	episode, premiere, fetched int64
+}
+
+// The fetched air dates are read by window, each rule's from its own column.
+func init() {
+	store.RegisterAfter("collections_air_window", "collections")
+	store.Register("collections_air_window", 1, `CREATE INDEX collections_air_dates_episode ON collections_air_dates(episode_ts) WHERE fetched_at<>0;
+CREATE INDEX collections_air_dates_premiere ON collections_air_dates(premiere_ts) WHERE fetched_at<>0;`)
+}
+
+// cachedAirDates reads the fetched air dates that fall in q's window, and
+// those of the shows in also.
+func (s *Service) cachedAirDates(ctx context.Context, q catalog.AirDateQuery, also map[core.RatingKey]bool) ([]cachedAir, error) {
+	col := "episode_ts"
+	if q.Premiere {
+		col = "premiere_ts"
+	}
+	window := `fetched_at<>0 AND ` + col + `>0 AND ` + col + `<?`
+	args := []any{q.Cutoff()}
+	if q.HasLo {
+		window += ` AND ` + col + `>=?`
+		args = append(args, q.Lo)
+	}
+	if q.HasHi {
+		window += ` AND ` + col + `<=?`
+		args = append(args, q.Hi)
+	}
+	const cols = `SELECT show_key,episode_ts,premiere_ts,fetched_at FROM collections_air_dates WHERE `
+	byKey := map[core.RatingKey]cachedAir{}
+	read := func(query string, args []any) error {
+		rows, err := s.db.QueryContext(ctx, query, args...)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var row cachedAir
+			if err := rows.Scan(&row.key, &row.episode, &row.premiere, &row.fetched); err != nil {
+				return err
+			}
+			byKey[row.key] = row
+		}
+		return rows.Err()
+	}
+	if err := read(cols+window, args); err != nil {
+		return nil, err
+	}
+	keys := make([]core.RatingKey, 0, len(also))
+	for k := range also {
+		if _, ok := byKey[k]; !ok {
+			keys = append(keys, k)
+		}
+	}
+	slices.Sort(keys)
+	for start := 0; start < len(keys); start += namedReadChunk {
+		part := keys[start:min(start+namedReadChunk, len(keys))]
+		args := make([]any, len(part))
+		for i, k := range part {
+			args[i] = int64(k)
+		}
+		if err := read(cols+`fetched_at<>0 AND show_key IN (`+store.Placeholders(len(part))+`)`, args); err != nil {
+			return nil, err
+		}
+	}
+	out := make([]cachedAir, 0, len(byKey))
+	for _, row := range byKey {
+		out = append(out, row)
+	}
+	slices.SortFunc(out, func(a, b cachedAir) int { return compareKeys(a.key, b.key) })
+	return out, nil
 }
 
 func (s *Service) fetchAirRecord(ctx context.Context, k core.RatingKey, now time.Time) (airRecord, error) {

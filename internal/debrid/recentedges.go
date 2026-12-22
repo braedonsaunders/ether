@@ -369,7 +369,7 @@ func (f *remoteFile) refreshDeadHostLink(ctx context.Context, p Payload, recover
 // remembered edge (Payload.OnReplayEdge): the media read that follows will
 // refuse redirects, keeping the token inside the approved CDN.
 func (f *remoteFile) resumeOnAnotherEdge(ctx context.Context, failed string, usable func(string) bool, start int64) (moved, replayed bool) {
-	return f.rerouteWave(ctx, failed, usable, start, nil, false)
+	return f.rerouteWave(ctx, failed, usable, start, nil, false, recentEdgeTries)
 }
 
 // rerouteWave is the replay wave; a non-nil visit map selects DISCOVERY
@@ -377,7 +377,7 @@ func (f *remoteFile) resumeOnAnotherEdge(ctx context.Context, failed string, usa
 // without spending attempts, every probe records its candidate, and only
 // a flowing (approved) route is adopted — a discovery wave that merely
 // dribbles ends empty-handed, leaving the degraded route in place.
-func (f *remoteFile) rerouteWave(ctx context.Context, failed string, usable func(string) bool, start int64, visit map[string]bool, dead bool) (moved, replayed bool) {
+func (f *remoteFile) rerouteWave(ctx context.Context, failed string, usable func(string) bool, start int64, visit map[string]bool, dead bool, probeLimit int) (moved, replayed bool) {
 	p, gen := f.payload()
 	off := min(max(start, 0), f.size-1)
 	changed := true // the first pass always runs; later ones only once the link moved under us
@@ -430,11 +430,19 @@ func (f *remoteFile) rerouteWave(ctx context.Context, failed string, usable func
 				requireKnownFlow && !f.e.recent.flows(p.Provider, host, f.e.now()) {
 				continue
 			}
-			if !approver.approvesCDNEdge(p.URL, host) {
-				continue // never hand the token to a host outside this provider's CDN
-			}
 			u := withHost(p.URL, host)
 			if u == "" || u == p.URL || f.e.torBoxHostPaused(p.Provider, u) {
+				continue
+			}
+			if p.TorBoxTokenHost != "" {
+				if !torBoxRelayEdge(p.TorBoxTokenHost, u) {
+					continue
+				}
+			} else if !approver.approvesCDNEdge(p.URL, host) {
+				continue
+			}
+			candidate := f.e.svc.replayProviderLink(p, u)
+			if candidate.URL == "" {
 				continue
 			}
 			key := p.Provider + "|" + u
@@ -453,7 +461,7 @@ func (f *remoteFile) rerouteWave(ctx context.Context, failed string, usable func
 			if visit != nil && visit[key] {
 				continue // already probed in this exploration: discovery must progress, not re-kiss
 			}
-			if tries >= recentEdgeTries {
+			if tries >= probeLimit {
 				break
 			}
 			tries++
@@ -462,7 +470,6 @@ func (f *remoteFile) rerouteWave(ctx context.Context, failed string, usable func
 			f.mu.Unlock()
 			pctx, cancel := context.WithTimeout(ctx, edgeProbeBudget)
 			wireOff, _, wireSize := p.wireRange(off, off)
-			candidate := f.e.svc.replayProviderLink(p, u)
 			pctx = f.e.providerMediaContext(pctx, p.Provider, u)
 			pctx = f.e.svc.withProviderLinkDNS(pctx, candidate, u)
 			verdict := f.e.probeLink(pctx, u, wireOff, wireSize)
@@ -521,6 +528,7 @@ func (f *remoteFile) rerouteWave(ctx context.Context, failed string, usable func
 			}
 			f.e.recent.recordDelivery(p.Provider, host, f.e.now(), true)
 			f.pl.URL, f.pl.ProviderLinkProof, f.pl.OnReplayEdge = candidate.URL, candidate.ProviderLinkProof, candidate.OnReplayEdge
+			f.pl.TorBoxTokenHost = candidate.TorBoxTokenHost
 			f.routeDegraded = false // a flowed route outvotes any degraded one, from a replay or a hunt
 			f.gen++
 			f.mu.Unlock()
@@ -536,6 +544,7 @@ func (f *remoteFile) rerouteWave(ctx context.Context, failed string, usable func
 			adopt := f.gen == gen
 			if adopt {
 				f.pl.URL, f.pl.ProviderLinkProof, f.pl.OnReplayEdge = fallback.URL, fallback.ProviderLinkProof, fallback.OnReplayEdge
+				f.pl.TorBoxTokenHost = fallback.TorBoxTokenHost
 				f.routeDegraded = true // flow unproven: block deliveries will drive a bounded hunt
 				f.discoverLeft = routeDiscoveryWaves
 				f.discovered = make(map[string]bool)

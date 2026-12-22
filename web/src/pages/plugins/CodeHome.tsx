@@ -12,18 +12,19 @@ import {
   Play,
   type LucideIcon,
 } from "lucide-react";
-import { Suspense, lazy, useEffect, useState, type ReactNode } from "react";
+import { Suspense, useEffect, useState, type ReactNode } from "react";
 import { ResponsiveActions } from "../../components/ResponsiveActions";
 import { Workspace } from "../../components/workspace";
 import { t } from "../../i18n";
 import { apiFetch, errorMessage } from "../../lib/api";
+import { lazyComponent } from "../../lib/lazy";
 import { Reference } from "./CodeStudio";
 import { DraftsMenu } from "./DraftsMenu";
 import { StudioClose, StudioNotice } from "./StudioDismiss";
 import { PaneResizer, useStudioPanes } from "./code/panes";
 import type { StudioProject, StudioProjectSummary } from "./studio-types";
 
-const CodeMirrorPane = lazy(() => import("./code/CodeMirrorPane"));
+const CodeMirrorPane = lazyComponent(() => import("./code/CodeMirrorPane"));
 
 interface Template {
   id: string;

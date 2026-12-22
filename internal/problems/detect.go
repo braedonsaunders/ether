@@ -14,6 +14,8 @@ import (
 	"github.com/braedonsaunders/ether/internal/debuggate"
 	"github.com/braedonsaunders/ether/internal/events"
 	"github.com/braedonsaunders/ether/internal/logredact"
+	"github.com/braedonsaunders/ether/internal/perftrace"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 // Start loads mutes, records a crash left by the previous run, subscribes to
@@ -31,7 +33,7 @@ func (s *Service) Start() {
 	s.mu.Unlock()
 
 	if s.opts.Bus != nil {
-		s.sub = s.opts.Bus.SubscribeFunc(ctx, events.SubscriptionOptions{Name: "problems", Buffer: 1024, Patterns: eventPatterns()},
+		s.sub = s.opts.Bus.SubscribeFunc(perftrace.WithOrigin(ctx, "problem events"), events.SubscriptionOptions{Name: "problems", Buffer: 1024, Patterns: eventPatterns()},
 			func(ctx context.Context, ev events.Envelope) {
 				if s.opts.LocalNode != "" && ev.Node != "" && ev.Node != s.opts.LocalNode {
 					return
@@ -42,11 +44,11 @@ func (s *Service) Start() {
 	s.wg.Add(2)
 	go func() {
 		defer s.wg.Done()
-		s.snapshotLoop(ctx)
+		s.snapshotLoop(perftrace.WithOrigin(ctx, "problem snapshots"))
 	}()
 	go func() {
 		defer s.wg.Done()
-		s.housekeeping(ctx)
+		s.housekeeping(perftrace.WithOrigin(ctx, "problem housekeeping"))
 	}()
 }
 
@@ -59,18 +61,21 @@ func (s *Service) Close() {
 	if stop == nil {
 		return
 	}
+	stop()
 	if sub != nil {
 		sub.Unsubscribe()
 		sub.Wait()
 	}
-	stop()
 	s.wg.Wait()
 	if s.opts.RunMarker != "" {
-		_ = os.Remove(s.opts.RunMarker)
+		if err := os.Remove(s.opts.RunMarker); err != nil && !errors.Is(err, os.ErrNotExist) {
+			s.log.Warn("could not remove the clean shutdown marker", "err", err)
+		}
 	}
 }
 
 func (s *Service) housekeeping(ctx context.Context) {
+	ctx = store.WithBackgroundDB(ctx)
 	s.loadMutes(ctx)
 	var snapshots, errorScans <-chan time.Time
 	var lastErrorScan time.Time
@@ -168,7 +173,7 @@ func (s *Service) HandleEvent(ctx context.Context, ev events.Envelope) {
 	p := decode(ev)
 	if rec, ok := recoveries[ev.Type]; ok {
 		for _, r := range rec(p) {
-			s.recover(ctx, r, ev.OccurredAt)
+			s.recover(ctx, r, ev.OccurredAt, false)
 		}
 	}
 	rl, ok := rules[ev.Type]
@@ -214,6 +219,9 @@ func (s *Service) Report(ctx context.Context, o Occurrence) {
 	opened, reopened, r, seq, err := s.record(ctx, o)
 	for try := 0; try < 3 && uniqueViolation(err) && ctx.Err() == nil; try++ {
 		opened, reopened, r, seq, err = s.record(ctx, o)
+	}
+	if err == nil {
+		s.noteRecoverable(r)
 	}
 	s.recordMu.Unlock()
 	if err != nil {
@@ -371,7 +379,15 @@ func (s *Service) recordInTx(ctx context.Context, tx *sql.Tx, o Occurrence, stat
 	if prior != nil {
 		scopes = addPlayAffected(r, *prior, scopes)
 	}
-	scopes = addPlayAffected(r, o, scopes)
+	// A crossed threshold credits every pending sample, so each one counts
+	// as an affected Play, not only the newest.
+	credited := decision.credited
+	if len(credited) == 0 {
+		credited = []Occurrence{o}
+	}
+	for _, sample := range credited {
+		scopes = addPlayAffected(r, sample, scopes)
+	}
 	for _, play := range o.interrupted {
 		scopes = addPlayAffected(r, Occurrence{Title: play.Title, Viewer: play.Viewer, Device: play.Device, Play: true}, scopes)
 	}
@@ -441,7 +457,7 @@ func addPlayAffected(r *record, o Occurrence, scopes []string) []string {
 }
 
 // recover resolves the open problem for a recovery signal.
-func (s *Service) recover(ctx context.Context, rc Recovery, at time.Time) {
+func (s *Service) recover(ctx context.Context, rc Recovery, at time.Time, skipBusy bool) {
 	rc.SubjectID = clip(strings.TrimSpace(rc.SubjectID), 200)
 	if rc.SubjectID == "" {
 		return
@@ -449,7 +465,13 @@ func (s *Service) recover(ctx context.Context, rc Recovery, at time.Time) {
 	if at.IsZero() {
 		at = s.now()
 	}
-	s.recordMu.Lock()
+	if skipBusy {
+		if !s.recordMu.TryLock() {
+			return
+		}
+	} else {
+		s.recordMu.Lock()
+	}
 	r, err := s.recoverSubject(ctx, rc, at)
 	s.recordMu.Unlock()
 	if err != nil {
@@ -460,6 +482,10 @@ func (s *Service) recover(ctx context.Context, rc Recovery, at time.Time) {
 
 func (s *Service) recoverSubject(ctx context.Context, rc Recovery, at time.Time) (*record, error) {
 	k := key(rc.Type, rc.SubjectID)
+	if !s.recoveryOpen(ctx, rc.Type, k) {
+		s.savePending(k, transition(s.pending[k], nil, Occurrence{}, at).pending)
+		return nil, nil
+	}
 	var id string
 	query := `SELECT id FROM problems WHERE type=? AND subject_id=? AND status=? LIMIT 1`
 	if isThrottle(rc.Type) {
@@ -469,6 +495,9 @@ ORDER BY CASE WHEN status='open' THEN 0 ELSE 1 END, last_seen DESC LIMIT 1`
 	}
 	err := s.db.QueryRowContext(ctx, query, rc.Type, rc.SubjectID, StatusOpen).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
+		if s.recoverable != nil {
+			delete(s.recoverable, k)
+		}
 		s.savePending(k, transition(s.pending[k], nil, Occurrence{}, at).pending)
 		return nil, nil
 	}
@@ -487,7 +516,16 @@ func (s *Service) Recover(ctx context.Context, typ, subjectID, text string) {
 	if s == nil || s.db == nil {
 		return
 	}
-	s.recover(ctx, Recovery{Type: typ, SubjectID: subjectID, Text: text}, s.now())
+	s.recover(ctx, Recovery{Type: typ, SubjectID: subjectID, Text: text}, s.now(), false)
+}
+
+// RecoverOnPoll lets a repeated recovery signal wait for the next sample if
+// the recorder is busy. Only snapshot kinds make use of this path.
+func (s *Service) RecoverOnPoll(ctx context.Context, typ, subjectID string) {
+	if s == nil || s.db == nil {
+		return
+	}
+	s.recover(ctx, Recovery{Type: typ, SubjectID: subjectID}, s.now(), snapshotRecovery(typ))
 }
 
 func (s *Service) setStatus(ctx context.Context, id, status, by, text string) error {
@@ -560,6 +598,7 @@ func (s *Service) changeStatusAt(ctx context.Context, id, status, by, kind, text
 	if by == "auto" {
 		s.savePending(k, decision.pending)
 	}
+	s.noteRecoverable(r)
 	return r, nil
 }
 
@@ -591,7 +630,8 @@ func (s *Service) Resolve(ctx context.Context, id string) error {
 }
 
 // ResolveAll marks every open problem that matches q fixed by the owner, as
-// Resolve would one at a time, and returns how many it resolved. A burst of
+// Resolve would one at a time, and returns how many it resolved. With q.IDs
+// set it resolves only the problems the owner selected that are still open. A burst of
 // problems (after a power cut, say) is cleared in one go, so it sends no
 // "Fixed" notification per problem; the console and the flows still see each
 // one resolve.
@@ -781,7 +821,7 @@ func (s *Service) notify(ctx context.Context, kind string, r *record) {
 	}
 	link := "/problems/open"
 	title := "Problem: " + r.Headline
-	message := problemSummary(r).english
+	message := s.problemSummary(r).english
 	if kind == "problem.resolved" {
 		link = "/problems/resolved"
 		title = "Fixed: " + r.Headline
@@ -816,7 +856,7 @@ func (s *Service) Get(ctx context.Context, id string) (*Problem, error) {
 	if strings.HasPrefix(id, "home-source:") {
 		for _, r := range s.sourceProblems() {
 			if r.ID == id {
-				summary := problemSummary(r)
+				summary := s.problemSummary(r)
 				return &Problem{
 					Summary: r.summary(), SummaryText: summary.english, SummaryKey: summary.key, SummaryParams: summary.params,
 					AlreadyDone: []Line{}, Fixes: s.fixesFor(r), Timeline: []TimelineEntry{}, Related: []Summary{},
@@ -836,6 +876,21 @@ func (s *Service) Get(ctx context.Context, id string) (*Problem, error) {
 	}
 	if r.Type == TypeRecorded {
 		localizeRecordedTimeline(tl)
+	}
+	if r.Type == TypeHealth {
+		// Older occurrences joined the subject to the summary with "is".
+		// Match the saved summary before repairing the timeline line so a
+		// valid sentence starting with the component name stays intact.
+		for i := range tl {
+			step := &tl[i]
+			summary := strings.TrimSuffix(step.Detail["summary"], "…")
+			if step.Kind != KindOccurrence || summary == "" {
+				continue
+			}
+			if old, ok := strings.CutPrefix(step.Text, r.Subject.Name+" is "); ok && strings.HasPrefix(old, summary) {
+				step.Text = healthTimelineText(r.Subject.Name, strings.ToLower(step.Detail["toStatus"]), old)
+			}
+		}
 	}
 	if r.Type == TypeLibrarySync && r.Subject.Kind == "library" {
 		s.resolveLibrarySyncSubject(ctx, r)
@@ -861,7 +916,7 @@ func (s *Service) Get(ctx context.Context, id string) (*Problem, error) {
 		return nil, err
 	}
 	sp := displayedSpec(r)
-	summary := problemSummary(r)
+	summary := s.problemSummary(r)
 	if r.Type == TypeRecorded && r.Facts["clientReport"] != "" {
 		sp.alreadyDone = nil
 	}

@@ -210,11 +210,15 @@ func (i *instance) libraryActivity(w http.ResponseWriter, r *http.Request, lates
 			}
 		}
 		perftrace.CataloguePhase(r.Context(), "latest_candidates")
+		ctx := r.Context()
+		if i.protocol == "emby" && r.PathValue("userId") != "" {
+			ctx = frontend.WithEmbyUserLatest(ctx)
+		}
 		var rows []frontend.LatestItem
 		if grouped, ok := i.host.Experience.(frontend.LibraryActivityGrouping); ok {
-			rows, err = grouped.LatestAddedGrouped(r.Context(), viewer, device(r), view, count, group)
+			rows, err = grouped.LatestAddedGrouped(ctx, viewer, device(r), view, count, group)
 		} else if group {
-			rows, err = service.LatestAdded(r.Context(), viewer, device(r), view, count)
+			rows, err = service.LatestAdded(ctx, viewer, device(r), view, count)
 		} else {
 			http.Error(w, "Unavailable", http.StatusServiceUnavailable)
 			return

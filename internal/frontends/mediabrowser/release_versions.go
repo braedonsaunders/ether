@@ -278,8 +278,7 @@ func (i *instance) releaseVersionSource(r *http.Request, scope frontend.VersionS
 // each offered non-Auto variant that this viewer may be issued. It returns
 // nil when there is no usable version list, so the caller keeps today's
 // single-source shape.
-func (i *instance) releaseVersionSources(r *http.Request, scope frontend.VersionScope, key frontend.RatingKey, title frontend.Title, auto map[string]any) []any {
-	variants := i.releaseVariants(r, scope, title)
+func (i *instance) releaseVersionSources(r *http.Request, scope frontend.VersionScope, key frontend.RatingKey, title frontend.Title, variants []frontend.ReleaseVariant, auto map[string]any) []any {
 	if len(variants) == 1 && variants[0].Auto && auto != nil {
 		variant := variants[0]
 		i.applyProbedAutoSource(r, scope.Viewer, title, auto, variant)
@@ -739,6 +738,7 @@ func (i *instance) detailSources(r *http.Request, v *frontend.Viewer, token stri
 	if fullMenu && len(d.Versions) == 0 && scopeOK {
 		if keepMenu {
 			variants := i.releaseVariants(r, scope, d.Title)
+			i.warmRankedSourceTracks(r, scope, d, variants, releaseID)
 			selected = i.selectedVersionSource(r, scope, d.Title, key, versionID, releaseID, variants)
 			if len(variants) == 0 {
 				return []any{selected}
@@ -747,7 +747,9 @@ func (i *instance) detailSources(r *http.Request, v *frontend.Viewer, token stri
 		}
 		i.refillDetailSearch(r, v, scope.Device.ID, d.Title)
 		defaultSource = i.defaultMediaSource(r, v, token, key)
-		if versionSources := i.releaseVersionSources(r, scope, key, d.Title, defaultSource); versionSources != nil {
+		variants := i.releaseVariants(r, scope, d.Title)
+		i.warmRankedSourceTracks(r, scope, d, variants, "")
+		if versionSources := i.releaseVersionSources(r, scope, key, d.Title, variants, defaultSource); versionSources != nil {
 			return versionSources
 		}
 	}
@@ -778,6 +780,9 @@ func (i *instance) detailSources(r *http.Request, v *frontend.Viewer, token stri
 				}
 			}
 		}
+	}
+	if scopeOK {
+		i.warmListedSourceTracks(r, scope, d, releaseID)
 	}
 	// The authorized item projection already chose these sources. Issuing
 	// them through a second menu read can miss a fresh search or use different
@@ -953,7 +958,9 @@ func (i *instance) detailSources(r *http.Request, v *frontend.Viewer, token stri
 	}
 	if keepMenu {
 		if selected == nil {
-			selected = i.selectedVersionSource(r, scope, d.Title, key, versionID, releaseID, i.releaseVariants(r, scope, d.Title))
+			variants := i.releaseVariants(r, scope, d.Title)
+			i.warmRankedSourceTracks(r, scope, d, variants, releaseID)
+			selected = i.selectedVersionSource(r, scope, d.Title, key, versionID, releaseID, variants)
 		}
 		return versionFirstSources(selected, sources)
 	}

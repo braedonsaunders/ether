@@ -904,3 +904,52 @@ func TestPrepareFileRoomRunsOutsidePoolLockAcrossEvictionPasses(t *testing.T) {
 		t.Fatalf("Reserve passes = (%d prepare, %d admit, %d charged), want (1, 2, 2)", prepareCalls, admitCalls, chargedAdmits)
 	}
 }
+
+// The segment cache's admissible room counts whole files and a growing
+// partial's reservation as soon as they are admitted.
+func TestMediaCacheRoomCountsFileReservations(t *testing.T) {
+	ctx := context.Background()
+	seg, err := segcache.Open(t.TempDir(), 1000, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer seg.Close()
+	if err := seg.Account(ctx); err != nil {
+		t.Fatal(err)
+	}
+	files, err := Open(t.TempDir(), Options{
+		Unified:         true,
+		SweepPeriod:     -1,
+		PoolCapacity:    seg.MediaFileCapacity,
+		PrepareFileRoom: seg.PrepareFileRoom,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer files.Close()
+	seg.SetFilePool(files)
+	ns := files.Namespace("games", Quota{})
+	if _, err := ns.Put(ctx, "whole", bytes.NewReader(bytes.Repeat([]byte("w"), 200)), 200); err != nil {
+		t.Fatal(err)
+	}
+	if got := seg.AdmissibleRoom(); got != 749 {
+		t.Fatalf("room with a 200-byte file: %d, want 749", got)
+	}
+	p, err := ns.OpenPartial(ctx, "growing")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	if err := p.Reserve(ctx, 400); err != nil {
+		t.Fatal(err)
+	}
+	if got := seg.AdmissibleRoom(); got != 349 {
+		t.Fatalf("room with 400 bytes reserved: %d, want 349", got)
+	}
+	if err := p.Reserve(ctx, 500); err != nil {
+		t.Fatal(err)
+	}
+	if got := seg.AdmissibleRoom(); got != 249 {
+		t.Fatalf("room after the reservation grew to 500: %d, want 249", got)
+	}
+}

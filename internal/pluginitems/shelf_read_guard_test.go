@@ -509,9 +509,10 @@ func TestShelfAdmissionMatchesExactPredicate(t *testing.T) {
 				queries[i] = shapes[v*per+i].q
 			}
 			ctx, stats := store.WithQueryStats(g.ctx)
+			stats.TrackAllStatements()
 			pages, err := g.s.BrowseBatch(ctx, queries)
 			if err != nil {
-				t.Fatal(err)
+				t.Fatalf("%s: %s shelf batch: %v", stage, viewers[v].name, err)
 			}
 			if stats.Writes() != 0 || stats.WriteTransactions() != 0 {
 				t.Fatalf("%s: a batch of shelves wrote: %d statements in %d transactions", stage, stats.Writes(), stats.WriteTransactions())
@@ -519,8 +520,27 @@ func TestShelfAdmissionMatchesExactPredicate(t *testing.T) {
 			if ceiling := int64(shelfGuardBrowseStatements + 2*per); stats.Queries() > ceiling {
 				t.Fatalf("%s: a batch of %d shelves ran %d statements, want at most %d", stage, per, stats.Queries(), ceiling)
 			}
+			if g.d == store.SQLite {
+				var selections int64
+				for _, statement := range stats.Statements() {
+					if strings.Contains(statement.SQL, " AS shelf_idx,") {
+						selections += statement.Count
+					}
+				}
+				if selections != 1 || !shelfGuardIndexed(stats) {
+					t.Fatalf("%s: %s shelf batch read %d page statements, indexed=%t; want one indexed batch",
+						stage, viewers[v].name, selections, shelfGuardIndexed(stats))
+				}
+			}
+			if len(pages) != per {
+				t.Fatalf("%s: %s shelf batch returned %d pages, want %d", stage, viewers[v].name, len(pages), per)
+			}
 			for i, page := range pages {
 				want := shown[v*per+i]
+				more := len(want) > shelfGuardPage
+				if (page.NextCursor != "") != more {
+					t.Fatalf("%s: %s in a batch has cursor %q, want cursor present=%t", stage, shapes[v*per+i].name, page.NextCursor, more)
+				}
 				if len(want) > shelfGuardPage {
 					want = want[:shelfGuardPage]
 				}

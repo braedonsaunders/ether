@@ -47,6 +47,8 @@ func (s *Service) ObservePlaybackFailure(ctx context.Context, ev events.Envelope
 	}
 	// A burst of client retries shares an ID. Older events still use their own ID.
 	p.ID = refusalRowPrefix + cmp.Or(ev.Meta.PlaybackAttemptID, ev.ID)
+	// The failure that coalesces the viewing owns the resulting timeline rekey.
+	ctx = ev.CarryPlaybackQueryStats(ctx)
 	if err := s.recordRefusal(context.WithValue(ctx, queuePlayObservation{}, true), *p, ev.OccurredAt, problem); err != nil {
 		s.opts.Logger.Warn("record failed playback attempt", "err", err)
 	}

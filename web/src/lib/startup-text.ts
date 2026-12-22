@@ -206,6 +206,20 @@ export function failureText(s: StartupStatus): { title: string; body: string } {
           "Ether couldn't put your original files back automatically. They are safe in the rollbacks folder in Ether's data folder.",
         ),
       };
+    case "restore_unfinished":
+      return {
+        title: t("A restore didn't finish"),
+        body: t(
+          "A restore into this database didn't finish. Restore the backup again, or point Ether at a new, empty database.",
+        ),
+      };
+    case "restore_unfinished_updated":
+      return {
+        title: t("A restore didn't finish"),
+        body: t(
+          "Ether was updated after this restore stopped. Restore the backup into a new, empty database.",
+        ),
+      };
     case "config":
       return {
         title: t("The settings can't be read"),
@@ -236,6 +250,14 @@ export function restoreRestartFailureReason(s: StartupStatus): string {
     case "restore_failed":
       return t(
         "Ether couldn't finish restoring or put your original files back automatically. Your original files are safe in the rollbacks folder in Ether's data folder.",
+      );
+    case "restore_unfinished":
+      return t(
+        "A restore into this database didn't finish. Restore the backup again, or point Ether at a new, empty database.",
+      );
+    case "restore_unfinished_updated":
+      return t(
+        "Ether was updated after this restore stopped. Restore the backup into a new, empty database.",
       );
     case "database_unreachable":
       return t("Ether couldn't reach the database server while starting the restored backup.");

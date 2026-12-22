@@ -243,7 +243,7 @@ func (a *App) triggerRoleChangeRestart() {
 		return
 	}
 	a.restart.mu.Lock()
-	a.restart.reason = "node role changed"
+	a.restart.reason.Store("node role changed")
 	cancel := a.restart.cancel
 	if w := a.restart.waiting; w != nil {
 		close(w.stop)

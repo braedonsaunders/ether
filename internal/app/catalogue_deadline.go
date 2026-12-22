@@ -177,7 +177,12 @@ func catalogueDeadline(surface string, next http.Handler, admission, sqliteBulkA
 		} else if sqliteReadGate != nil {
 			ctx = sqliteReadGate.ReaderContext(sqliteReadGate.Context(ctx))
 		}
-		if catalogueRowSnapshotRoute(surface, r.URL.Path) {
+		if hubOverview {
+			// Plex assembles multiple shelves in phases. Pin their title and
+			// airing facts to this screen so concurrent Home fills cannot
+			// change which batches it reads or the evidence used by a row.
+			ctx = catalog.WithPageTitleSnapshots(ctx)
+		} else if catalogueRowSnapshotRoute(surface, r.URL.Path) {
 			ctx = catalog.WithPageTitleSnapshots(ctx)
 			ctx = availability.WithDiscoveryMemo(frontend.WithPublishedAvailability(ctx))
 		}

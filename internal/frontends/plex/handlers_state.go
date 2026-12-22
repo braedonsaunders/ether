@@ -204,14 +204,15 @@ func (s *Server) handleTimeline(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	tids := s.transcodes.forClient(user.ID, pr.ClientID, key)
+	deliveryTranscodes := s.timelineDeliveryTranscodes(pr, key, ps, tids)
 	tid := trackID(user.ID, pr.ClientID, pr.SessionID)
 	// A broken progressive response must not turn a client's terminal EOF
 	// estimate into a completion. Keep the last client-reported playhead;
 	// encoder output can be buffered ahead of what the viewer actually saw.
 	failedProgressive := false
-	for _, id := range tids {
+	for _, entry := range deliveryTranscodes {
 		if s.transcoder() != nil {
-			if session, ok := s.plexHLSSession(id); ok {
+			if session, ok := s.plexHLSSession(entry.id); ok {
 				if failed, ok := session.(frontend.ProgressiveFailureSession); ok && failed.ProgressiveFailed() {
 					failedProgressive = true
 				}
@@ -264,8 +265,8 @@ func (s *Server) handleTimeline(w http.ResponseWriter, r *http.Request) {
 	}
 	// A failed start cannot write a resume point or consume the completion latch.
 	// Source bytes include ffmpeg read-ahead; conversions require output evidence.
-	stalled := s.checkStartStall(pr, key, state, offset, tids)
-	undelivered := !impossible && !failedProgressive && stalled == "" && s.playbackNeverDelivered(ps, tids, offset, state)
+	stalled := s.checkStartStall(pr, key, state, offset, deliveryTranscodes)
+	undelivered := !impossible && !failedProgressive && stalled == "" && s.playbackNeverDelivered(ps, deliveryTranscodes, offset, state)
 	if foreign {
 		// The session still shows what the client reports; only the
 		// title's watch state, history and taste are left untouched.
@@ -384,13 +385,13 @@ func (s *Server) handleTimeline(w http.ResponseWriter, r *http.Request) {
 			defer unlockOwner()
 		}
 		if q.Get("state") == "stopped" {
-			s.decisionArms.Disarm(owner, key)
+			s.decisionArms.Disarm(ctx, owner, key)
 		}
 		s.endVersionFlow(ctx, s.playIdentityFor(pr, key))
 		if e, ok := s.sessions.removeItem(tid, key); ok {
 			e.offset = offset
 			s.notifyPlaying(e, "stopped")
-			s.cl.poke()
+			s.cl.pokeContext(ctx)
 		} else if s.cl != nil && ps == nil && len(tids) == 0 {
 			// The client switched nodes mid-play: the node serving it ends it.
 			s.cl.forwardStop(r.Context(), tid, offset, key)
@@ -465,7 +466,7 @@ func (s *Server) handleTimeline(w http.ResponseWriter, r *http.Request) {
 			s.notifyPlaying(e, state)
 		}
 		if changed {
-			s.cl.poke() // share starts and state changes now; positions ride the heartbeat
+			s.cl.pokeContext(ctx) // share starts and state changes now; positions ride the heartbeat
 		}
 	}
 	timelineWatchAttrs(mc, watchResult)
@@ -772,11 +773,12 @@ func (s *Server) handleSessions(w http.ResponseWriter, r *http.Request) {
 	pr := FromContext(ctx)
 	ctx = frontend.WithWatchOrigin(ctx, frontend.WatchOrigin{SuppressMetadataRefresh: true, Surface: "plex", SessionID: pr.SessionID, ClientID: pr.ClientID})
 	entries := s.sessionEntries(ctx)
-	sort.Slice(entries, func(i, j int) bool { return entries[i].sessionKey < entries[j].sessionKey })
 	now := s.now()
 	entries = slices.DeleteFunc(entries, func(e playEntry) bool {
 		return !e.playingSeen || s.isAwaySessionEntry(e, now) || (!pr.User.IsOwner && e.user.ID != pr.User.ID)
 	})
+	entries, velaLive := s.appendVelaSessions(ctx, pr.User, entries)
+	sort.Slice(entries, func(i, j int) bool { return entries[i].sessionKey < entries[j].sessionKey })
 
 	// Native titles have viewer-independent stored rows. Plugin and virtual
 	// items still resolve with the session's own viewer.
@@ -835,6 +837,11 @@ func (s *Server) handleSessions(w http.ResponseWriter, r *http.Request) {
 			Model:    e.client.Model,
 			Version:  e.client.Version,
 		}
+		itemRender := render
+		if e.vela != nil {
+			// The broker snapshot supplies this client's delivered media facts.
+			itemRender.media = false
+		}
 		var md model.Metadata
 		var sessionTitle *frontend.Title
 		if e.key.Kind() == frontend.KindPlaylist {
@@ -845,20 +852,25 @@ func (s *Server) handleSessions(w http.ResponseWriter, r *http.Request) {
 			md = s.playlistMetadata(withRequest(ctx, viewer), pl, false)
 		} else if title, ok := pluginTitles[e.user.ID][e.key]; ok {
 			sessionTitle = &title
-			md = s.metadata(withRequest(ctx, viewer), viewer, sessionTitle, renderOpts{media: true, session: true})
+			md = s.metadata(withRequest(ctx, viewer), viewer, sessionTitle, renderOpts{media: itemRender.media, session: true})
 		} else if title, ok := titles[e.key]; ok && !spokenAudioClass(title.MediaClass) {
 			sessionTitle = &title
-			s.metadataInto(pageCtx, viewer, sessionTitle, render, &md)
+			s.metadataInto(pageCtx, viewer, sessionTitle, itemRender, &md)
 		} else {
 			t, err := s.metadataTitle(frontend.WithNoContainerExpand(ctx), viewer, e.key)
 			if err != nil || t == nil {
 				continue
 			}
 			sessionTitle = t
-			md = s.metadata(ctx, viewer, t, renderOpts{media: true, session: true})
+			md = s.metadata(ctx, viewer, t, renderOpts{media: itemRender.media, session: true})
 		}
 		var activeTE *transcodeEntry
-		if e.node == "" {
+		if e.vela != nil {
+			if sessionTitle != nil && !s.visibleOrWatchlistTitle(ctx, pr, sessionTitle) {
+				continue
+			}
+			applyVelaSessionMedia(&md, sessionTitle, e)
+		} else if e.node == "" {
 			if te, ok := s.activeTranscodeForSession(e); ok {
 				activeTE = te
 				if sessionTitle != nil {
@@ -925,6 +937,11 @@ func (s *Server) handleSessions(w http.ResponseWriter, r *http.Request) {
 		if md.Session.ID == "" {
 			md.Session.ID = e.client.ClientID
 		}
+		if e.vela != nil {
+			md.Session.Bandwidth = plannedBandwidth(e.vela.Info, snapshotDeliveryDecision(e.vela))
+			mc.Metadata = append(mc.Metadata, md)
+			continue
+		}
 		if e.node != "" {
 			md.TranscodeSession = e.remoteTS
 		} else if activeTE != nil {
@@ -939,6 +956,7 @@ func (s *Server) handleSessions(w http.ResponseWriter, r *http.Request) {
 		}
 		mc.Metadata = append(mc.Metadata, md)
 	}
+	mc.Metadata = append(mc.Metadata, s.liveStatusSessions(r, pr.User, velaLive)...)
 	mc.Size = len(mc.Metadata)
 	s.write(w, r, mc)
 }
@@ -959,6 +977,10 @@ func (s *Server) handleTerminate(w http.ResponseWriter, r *http.Request) {
 		reason = "The server owner has ended this stream."
 	}
 	if s.terminateLocal(sid, reason) {
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+	if s.terminateLive(r.Context(), FromContext(r.Context()).User, sid, reason) {
 		w.WriteHeader(http.StatusOK)
 		return
 	}

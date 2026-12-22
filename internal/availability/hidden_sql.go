@@ -226,7 +226,7 @@ func (s *Service) pagingFilterFor(ctx context.Context, f core.Filter, input disc
 	}
 	f.DigitalDiscovery = movieMode == config.ModeDigital
 	f.DigitalDateEvidence = input.availability.DigitalDateEvidence
-	if f.DigitalDateEvidence {
+	if f.DigitalDiscovery || f.DigitalDateEvidence {
 		f.HomeReleaseOffsetDays = input.availability.HomeReleaseOffsetDays
 	}
 	if s.hasGateTable {

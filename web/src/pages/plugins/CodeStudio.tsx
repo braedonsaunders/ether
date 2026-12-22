@@ -13,15 +13,16 @@ import {
   Play,
   TerminalSquare,
 } from "lucide-react";
-import { Suspense, lazy, useCallback, useEffect, useState, type ReactNode } from "react";
+import { Suspense, useCallback, useEffect, useState, type ReactNode } from "react";
 import { t } from "../../i18n";
 
 import { apiFetch, errorMessage } from "../../lib/api";
+import { lazyComponent } from "../../lib/lazy";
 import type { StudioProject } from "./studio-types";
 import { StudioClose, StudioNotice } from "./StudioDismiss";
 import { PaneResizer, useStudioPanes } from "./code/panes";
 
-const CodeMirrorPane = lazy(() => import("./code/CodeMirrorPane"));
+const CodeMirrorPane = lazyComponent(() => import("./code/CodeMirrorPane"));
 
 type Panel = "preview" | "try" | "problems" | "activity";
 

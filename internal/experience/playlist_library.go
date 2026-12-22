@@ -793,7 +793,7 @@ func (s *Service) loadPlaylistTitles(ctx context.Context, v *core.User, keys []c
 	if len(pluginKeys) > 0 && s.d.PluginLibraries != nil {
 		for start := 0; start < len(pluginKeys); start += playlistTitleBatchSize {
 			chunk := pluginKeys[start:min(start+playlistTitleBatchSize, len(pluginKeys))]
-			views, err := s.d.PluginLibraries.ItemsMany(ctx, chunk)
+			views, err := s.d.PluginLibraries.ItemsMany(core.WithPluginDiscovery(ctx), chunk)
 			if err != nil {
 				return nil, err
 			}

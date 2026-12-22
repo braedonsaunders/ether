@@ -30,18 +30,24 @@ type capabilityRetry struct {
 // Build bytes distinguish differently patched FFmpeg
 // binaries with the same version.
 func (c *decodeProbeCache) identifyBuild() {
+	c.identifyBuildFor(c.ctx)
+}
+
+func (c *decodeProbeCache) identifyBuildFor(ctx context.Context) {
 	if c.db == nil {
 		return
 	}
+	var identity string
 	if c.identity != nil {
-		c.deviceIdentity = c.identity(c.ctx)
-		if c.deviceIdentity == "" {
+		identity = c.identity(ctx)
+		if identity == "" {
 			return // Never persist against an unverified device identity.
 		}
 	}
 	if build := capabilityBinaryHash(c.ffmpeg); build != "" {
 		c.mu.Lock()
 		c.build = build
+		c.deviceIdentity = identity
 		c.mu.Unlock()
 	}
 }

@@ -151,6 +151,17 @@ func integrationFields(m Manifest) map[string]bool {
 	return result
 }
 
+// IntegrationSettingPresence supplies read-only visibility inputs from the
+// owner settings view. Saved credentials are already masked there.
+func (m Manifest) IntegrationSettingPresence(settings map[string]any) map[string]bool {
+	presence := make(map[string]bool)
+	for key := range integrationFields(m) {
+		value := settings[key]
+		presence[key] = value != nil && value != "" || os.Getenv(pluginEnvName(m.ID, key)) != ""
+	}
+	return presence
+}
+
 // The environment namespace is derived from the plugin ID. Package authors
 // cannot select arbitrary environment variables.
 func contentEnvironment(m Manifest, field string) (string, string) {

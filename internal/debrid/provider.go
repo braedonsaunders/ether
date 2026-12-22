@@ -225,7 +225,7 @@ type AcquireRequest struct {
 	privateChecked  bool
 	selectedFiles   func([]File)
 	rememberedFiles []answerFile
-	// AllowCompressedZip permits selecting a deflate-compressed member inside
+	// AllowCompressedZip permits selecting a compressed member inside
 	// a provider's server-side ZIP archive (used for non-video release sources
 	// decoded by kindstream and for file-list inspection).
 	AllowCompressedZip bool
@@ -255,7 +255,7 @@ func (r AcquireRequest) cleanupAdded(ctx context.Context, reason claimReason, ad
 	if !added {
 		return false
 	}
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), removalTimeout)
 	defer cancel()
 	return r.removeTrial(ctx, att, reason, id, r.mayRemove, remove)
 }
@@ -319,7 +319,8 @@ type DirectLink struct {
 	noCache   bool // valid for the active source only
 	// redirectable: the provider vouches that a player can fetch URL
 	// itself (Debridge's "redirectable"). TorBox needs no such mark.
-	redirectable bool
+	redirectable    bool
+	torBoxTokenHost string
 }
 
 // Account is what the admin test reports.
@@ -454,10 +455,11 @@ var errAPIResponseTooLarge = errors.New("debrid: provider response exceeded its 
 type apiRequest struct {
 	slot             admission
 	dispatched       *bool
+	wroteRequest     func()             // optional observation of a successful request write
 	maxResponseBytes int64              // optional endpoint-specific response limit
 	classify429      func([]byte) error // optional account quota errors that share HTTP 429 with API throttling
 	retryDelay       *time.Duration
-	reply            *apiReply // when set, receives the response status and headers
+	reply            *apiReply // when set, receives the response status, headers and body
 	pace             *accountPacer
 	retry            bool
 	paced            bool
@@ -488,11 +490,12 @@ func torrentUpload(path, field string, data []byte) apiRequest {
 	return apiRequest{method: http.MethodPost, path: path, body: &body, ctype: w.FormDataContentType()}
 }
 
-// apiReply is the status and headers of a provider response.
+// apiReply is the status, headers and body of a provider response.
 type apiReply struct {
 	size   int64
 	status int
 	header http.Header
+	body   []byte
 }
 
 type diagnosticKey struct{}
@@ -563,6 +566,9 @@ func cleanDiagnosticValues(s, key string, trackerForms []string) string {
 	for _, secret := range appendDiagnosticSecretForms(keyForms[:0], key) {
 		s = strings.ReplaceAll(s, secret, "[redacted]")
 	}
+	if providerCredentialEcho(key, s) {
+		s = "[redacted provider response]"
+	}
 	if len(s) > 512 {
 		s = textclip.Bytes(s, 512)
 	}
@@ -600,6 +606,107 @@ func scrubProviderError(ctx context.Context, err *error, key string) {
 			*err = scrubbedProviderError{message: message, cause: *err}
 		}
 	}
+}
+
+var errProviderCredentialEcho = fmt.Errorf("debrid: provider returned an unsafe response: %w", ErrTransient)
+var errMalformedProviderLink = fmt.Errorf("debrid: provider returned a malformed URL: %w", ErrTransient)
+
+type providerResponseCredentialKey struct{}
+
+// Match the configured credential in a provider response, including URL
+// escapes. Treat short credentials as whole values or URL components.
+func providerCredentialEcho(key, value string) bool {
+	if key == "" || value == "" {
+		return false
+	}
+	contains := func(s string) bool {
+		if len(key) >= 4 {
+			return strings.Contains(s, key)
+		}
+		return s == key || slices.Contains(strings.FieldsFunc(s, func(r rune) bool {
+			return strings.ContainsRune("/&=?@:#", r)
+		}), key)
+	}
+	if contains(value) {
+		return true
+	}
+	if strings.Contains(value, "%") {
+		if decoded := decodeValidPercentEscapes(value); contains(decoded) ||
+			decoded != value && strings.Contains(decoded, "%") && contains(decodeValidPercentEscapes(decoded)) {
+			return true
+		}
+	}
+	if strings.Contains(value, "+") {
+		if decoded := decodeValidPercentEscapes(strings.ReplaceAll(value, "+", " ")); contains(decoded) {
+			return true
+		}
+	}
+	return false
+}
+
+// Decode each valid escape for redaction even when another part of the
+// response has an invalid escape. URL admission still rejects malformed URLs.
+func decodeValidPercentEscapes(s string) string {
+	var out strings.Builder
+	out.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] == '%' && i+2 < len(s) {
+			if b, err := strconv.ParseUint(s[i+1:i+3], 16, 8); err == nil {
+				out.WriteByte(byte(b))
+				i += 2
+				continue
+			}
+		}
+		out.WriteByte(s[i])
+	}
+	return out.String()
+}
+
+func guardProviderURL(key, raw string, absolute bool) error {
+	if raw == "" {
+		return nil
+	}
+	if providerCredentialEcho(key, raw) {
+		return errProviderCredentialEcho
+	}
+	// url.Parse checks escapes in the path but leaves query escapes alone.
+	if strings.Contains(raw, "%") {
+		if _, err := url.PathUnescape(raw); err != nil {
+			return errMalformedProviderLink
+		}
+	}
+	u, err := url.Parse(raw)
+	if err != nil || absolute && (u.Hostname() == "" || u.User != nil || u.Scheme != "https" && u.Scheme != "http") {
+		return errMalformedProviderLink
+	}
+	return nil
+}
+
+func guardProviderFiles(key string, files []File) error {
+	for _, f := range files {
+		if providerCredentialEcho(key, f.ID) || providerCredentialEcho(key, f.Path) ||
+			providerCredentialEcho(key, f.MIMEType) {
+			return errProviderCredentialEcho
+		}
+		if err := guardProviderURL(key, f.Link, false); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func readProviderAccount(ctx context.Context, p Provider, key string) (Account, error) {
+	a, err := p.Account(ctx)
+	scrubProviderError(ctx, &err, key)
+	if providerCredentialEcho(key, a.User) {
+		// A redacted ID must never be used to match accounts across keys.
+		if err == nil {
+			err = errProviderCredentialEcho
+		}
+		return Account{}, err
+	}
+	a.Warning = cleanProviderDiagnostic(ctx, a.Warning, key)
+	return a, err
 }
 
 // logProviderResponse records a failed provider response only when a playback
@@ -766,11 +873,11 @@ func call(ctx context.Context, hc *http.Client, base string, r apiRequest, auth 
 		}
 		pace.noteAttempt(ctx, class, r.retry)
 	}
-	if pace != nil || once && mutation {
+	if pace != nil || once && mutation || r.wroteRequest != nil {
 		replayCtx, cancel := context.WithCancelCause(ctx)
 		defer cancel(nil)
 		var connectionSeen atomic.Bool
-		req = req.WithContext(httptrace.WithClientTrace(replayCtx, &httptrace.ClientTrace{
+		trace := &httptrace.ClientTrace{
 			GotConn: func(httptrace.GotConnInfo) {
 				if !connectionSeen.Swap(true) {
 					return
@@ -803,7 +910,15 @@ func call(ctx context.Context, hc *http.Client, base string, r apiRequest, auth 
 				}
 				pace.noteAttempt(ctx, class, true)
 			},
-		}))
+		}
+		if r.wroteRequest != nil {
+			trace.WroteRequest = func(info httptrace.WroteRequestInfo) {
+				if info.Err == nil {
+					r.wroteRequest()
+				}
+			}
+		}
+		req = req.WithContext(httptrace.WithClientTrace(replayCtx, trace))
 	}
 	// Provider API endpoints are fixed. Redirects would bypass pacing and
 	// could forward authentication to an unintended endpoint.
@@ -876,7 +991,7 @@ func call(ctx context.Context, hc *http.Client, base string, r apiRequest, auth 
 		return resp.StatusCode, nil, errAPIResponseTooLarge
 	}
 	if r.reply != nil {
-		r.reply.size = int64(len(data))
+		r.reply.size, r.reply.body = int64(len(data)), data
 	}
 	return resp.StatusCode, data, nil
 }
@@ -1199,14 +1314,18 @@ type recentLinks struct {
 }
 
 type recentLink struct {
-	url string
-	at  time.Time
+	link DirectLink
+	at   time.Time
 }
 
 const recentLinkTTL = time.Minute
 
 func (r *recentLinks) put(torrentID, fileID, u string, now time.Time) {
-	if u == "" {
+	r.putLink(torrentID, fileID, DirectLink{URL: u}, now)
+}
+
+func (r *recentLinks) putLink(torrentID, fileID string, link DirectLink, now time.Time) {
+	if link.URL == "" {
 		return
 	}
 	r.mu.Lock()
@@ -1219,22 +1338,26 @@ func (r *recentLinks) put(torrentID, fileID, u string, now time.Time) {
 			delete(r.m, k)
 		}
 	}
-	r.m[torrentID+"\x00"+fileID] = recentLink{url: u, at: now}
+	r.m[torrentID+"\x00"+fileID] = recentLink{link: link, at: now}
 }
 
 func (r *recentLinks) take(torrentID, fileID string, now time.Time) string {
+	return r.takeLink(torrentID, fileID, now).URL
+}
+
+func (r *recentLinks) takeLink(torrentID, fileID string, now time.Time) DirectLink {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	k := torrentID + "\x00" + fileID
 	v, ok := r.m[k]
 	if !ok {
-		return ""
+		return DirectLink{}
 	}
 	delete(r.m, k)
 	if now.Sub(v.at) > recentLinkTTL {
-		return ""
+		return DirectLink{}
 	}
-	return v.url
+	return v.link
 }
 
 func (r *recentLinks) forget(torrentID string) {
@@ -1259,11 +1382,10 @@ func isVideo(p string) bool {
 	return videoExts[strings.ToLower(path.Ext(p))]
 }
 
-// playableVideo is shared by automatic selection and video-only selectors.
-// A filename must name a supported video, and a specific provider MIME type
-// must agree. Providers commonly report generic binary data for valid videos.
-func playableVideo(f File) bool {
-	if !isVideo(f.Path) || isExtra(f.Path) || f.Size <= 0 {
+// mediaVideo requires a supported extension and an agreeing provider MIME
+// type. Providers commonly report generic binary data for valid videos.
+func mediaVideo(f File) bool {
+	if !isVideo(f.Path) || f.Size <= 0 {
 		return false
 	}
 	if strings.TrimSpace(f.MIMEType) == "" {
@@ -1276,16 +1398,8 @@ func playableVideo(f File) bool {
 
 // isExtra reports samples, trailers and featurettes.
 func isExtra(p string) bool {
-	lower := strings.ToLower(strings.ReplaceAll(p, "\\", "/"))
-	for _, tok := range strings.FieldsFunc(lower, func(r rune) bool {
-		return r == '/' || r == '.' || r == '-' || r == '_' || r == ' ' || r == '[' || r == ']' || r == '(' || r == ')'
-	}) {
-		switch tok {
-		case "sample", "samples", "trailer", "trailers", "featurette", "featurettes", "extras":
-			return true
-		}
-	}
-	return false
+	info := nzb.Classify(p)
+	return info.Sample || info.Extra || info.PossibleExtra
 }
 
 // chooseNonVideoFile selects a non-video file (or single-volume wrapper
@@ -1481,16 +1595,32 @@ func chooseFile(files []File, target *core.ReleaseTarget, allowUnnumbered bool) 
 		return chooseNonVideoFile(files, target)
 	}
 
-	featureCount := 0
-	for _, f := range files {
-		if playableVideo(f) {
-			featureCount++
+	var features []File
+	explicitVideo := make([]bool, len(files))
+	possible, possibleCount := 0, 0
+	for i, f := range files {
+		if !mediaVideo(f) {
+			continue
 		}
+		info := nzb.Classify(f.Path)
+		if info.Sample || info.Extra {
+			continue
+		}
+		if info.PossibleExtra {
+			// An exact file can carry a supplemental word in its name.
+			// Keep such files behind features for automatic selection.
+			explicitVideo[i] = target != nil && target.ExactFile != ""
+			possible, possibleCount = i, possibleCount+1
+			continue
+		}
+		explicitVideo[i] = true
+		features = append(features, f)
 	}
-	if featureCount == 0 {
-		return File{}, fmt.Errorf("%w (%s)", errNoVideo, torrentFileSummary(files))
+	if len(features) == 0 && possibleCount == 1 {
+		explicitVideo[possible] = true
+		features = append(features, files[possible])
 	}
-	movieMatches := func(f File) bool { return featureCount <= 1 || movieFileMatches(f.Path, target) }
+	movieMatches := func(f File) bool { return len(features) <= 1 || movieFileMatches(f.Path, target) }
 
 	if target != nil && (target.FileIndex != nil || target.ExactFile != "") {
 		if target.FileIndex != nil {
@@ -1499,7 +1629,7 @@ func chooseFile(files []File, target *core.ReleaseTarget, allowUnnumbered bool) 
 				return File{}, fmt.Errorf("debrid: fileIndex %d outside file list of %d (%s): %w", i, len(files), torrentFileSummary(files), core.ErrWrongContent)
 			}
 			f := files[i]
-			if !playableVideo(f) {
+			if !explicitVideo[i] {
 				return File{}, fmt.Errorf("debrid: selected file %q is not a main video: %w", f.Path, errNoVideo)
 			}
 			if !exactMatch(f) || !movieMatches(f) || contradictsBroadcastFile(f.Path, target) {
@@ -1509,11 +1639,14 @@ func chooseFile(files []File, target *core.ReleaseTarget, allowUnnumbered bool) 
 		}
 		var chosen File
 		count := 0
-		for _, f := range files {
-			if exactMatch(f) && !playableVideo(f) {
+		for i, f := range files {
+			if !exactMatch(f) {
+				continue
+			}
+			if !explicitVideo[i] {
 				return File{}, fmt.Errorf("debrid: selected file %q is not a main video: %w", f.Path, errNoVideo)
 			}
-			if playableVideo(f) && exactMatch(f) && movieMatches(f) && !contradictsBroadcastFile(f.Path, target) {
+			if movieMatches(f) && !contradictsBroadcastFile(f.Path, target) {
 				chosen = f
 				count++
 			}
@@ -1524,10 +1657,13 @@ func chooseFile(files []File, target *core.ReleaseTarget, allowUnnumbered bool) 
 		return chosen, nil
 	}
 
+	if len(features) == 0 {
+		return File{}, fmt.Errorf("%w (%s)", errNoVideo, torrentFileSummary(files))
+	}
 	if target != nil && target.CrosswalkPack != nil {
 		var matches []File
-		for _, f := range files {
-			if !playableVideo(f) || !fileIdentityMatches(f, target) {
+		for _, f := range features {
+			if !fileIdentityMatches(f, target) {
 				continue
 			}
 			normPath := strings.ReplaceAll(f.Path, "\\", "/")
@@ -1551,27 +1687,19 @@ func chooseFile(files []File, target *core.ReleaseTarget, allowUnnumbered bool) 
 		copy.Episode = target.AddonSpecialEpisode
 		target = &copy
 	}
-	if f, ok := sourceNamedFile(files, target); ok && !releaseparse.IsStereo(releaseparse.StereoName(f.Path)) {
+	if f, ok := sourceNamedFile(features, target); ok && !releaseparse.IsStereo(releaseparse.StereoName(f.Path)) {
 		return f, nil
 	}
 	var videos []File
-	identityMismatch := false
-	for _, f := range files {
+	for _, f := range features {
 		if target != nil && (!movieMatches(f) || !fileCourMatchesTarget(f.Path, target) || !fileIdentityMatches(f, target)) {
-			identityMismatch = identityMismatch || playableVideo(f)
 			continue
 		}
-		if playableVideo(f) {
-			videos = append(videos, f)
-		}
+		videos = append(videos, f)
 	}
 	if len(videos) == 0 {
-		if identityMismatch {
-			// The torrent may be correct for a different series. A mismatch
-			// must never permanently blacklist it for that title as well.
-			return File{}, fmt.Errorf("debrid: different series or episode title (%s): %w", torrentFileSummary(files), core.ErrWrongContent)
-		}
-		return File{}, fmt.Errorf("%w (%s)", errNoVideo, torrentFileSummary(files))
+		// A mismatch must never permanently blacklist a torrent for another title.
+		return File{}, fmt.Errorf("debrid: different series or episode title (%s): %w", torrentFileSummary(files), core.ErrWrongContent)
 	}
 	stereo := make(map[string]bool, len(videos))
 	for _, f := range videos {
@@ -1731,7 +1859,7 @@ func sourceNamedFile(files []File, target *core.ReleaseTarget) (File, bool) {
 	var match File
 	count := 0
 	for _, f := range files {
-		if playableVideo(f) && strings.EqualFold(basename(f.Path), basename(target.FileName)) {
+		if strings.EqualFold(basename(f.Path), basename(target.FileName)) {
 			match = f
 			count++
 		}
@@ -1741,7 +1869,7 @@ func sourceNamedFile(files []File, target *core.ReleaseTarget) (File, bool) {
 	}
 	var peers []File
 	for _, f := range files {
-		if playableVideo(f) && fileCourMatchesTarget(f.Path, target) && fileIdentityMatches(f, target) {
+		if fileCourMatchesTarget(f.Path, target) && fileIdentityMatches(f, target) {
 			peers = append(peers, f)
 		}
 	}
@@ -1847,23 +1975,57 @@ func namesOtherClassicEpisode(filePath string, wantSeason, wantEp int) bool {
 	return false
 }
 
-// sameFile chooses the file a payload already names (link refresh after
-// re-adding a torrent, or on another provider): same base name and size,
-// else the only file of that size.
+// renewalFile requires exact file identity when either service uses the
+// cached file path as its only stable ID. Other services retain their
+// compatibility with provider-specific root folders.
+func renewalFile(p Payload, kind string) func([]File) (File, error) {
+	if !cachedPlaybackOnly(p.Kind) && !cachedPlaybackOnly(kind) {
+		return sameFile(p)
+	}
+	return func(files []File) (File, error) { return exactFile(files, p.Path, p.Size) }
+}
+
+func exactFile(files []File, path string, size int64) (File, error) {
+	var match File
+	n := 0
+	for _, f := range files {
+		if f.Path == path && f.Size == size {
+			match = f
+			n++
+		}
+	}
+	if n == 1 {
+		return match, nil
+	}
+	return File{}, errFileMissing
+}
+
+// sameFile matches by path and size, with a fallback for providers that
+// expose different root folders or filenames for the same torrent.
 func sameFile(p Payload) func([]File) (File, error) {
 	return func(files []File) (File, error) {
 		name := strings.ToLower(p.Name())
-		var bySize []File
+		want := strings.ReplaceAll(p.Path, "\\", "/")
+		var exact, byName, bySize []File
 		for _, f := range files {
 			if f.Size != p.Size {
 				continue
 			}
-			if strings.ToLower(path.Base(strings.ReplaceAll(f.Path, "\\", "/"))) == name {
-				return f, nil
+			pathname := strings.ReplaceAll(f.Path, "\\", "/")
+			if pathname == want {
+				exact = append(exact, f)
+			}
+			if strings.ToLower(path.Base(pathname)) == name {
+				byName = append(byName, f)
 			}
 			bySize = append(bySize, f)
 		}
-		if len(bySize) == 1 {
+		switch {
+		case len(exact) == 1:
+			return exact[0], nil
+		case len(exact) == 0 && len(byName) == 1:
+			return byName[0], nil
+		case len(bySize) == 1:
 			return bySize[0], nil
 		}
 		return File{}, fmt.Errorf("%s: %w", p.Name(), errFileMissing)

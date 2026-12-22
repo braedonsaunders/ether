@@ -68,7 +68,7 @@ ALTER TABLE plugin_items DROP COLUMN browse_disc;
 		t.Fatal(err)
 	}
 	defer tx.Rollback()
-	if err := backfillTitleRankProjection(store.DialectOf(db))(ctx, tx); err != nil {
+	if err := populateTitleRankProjection(ctx, tx, store.DialectOf(db)); err != nil {
 		t.Fatal(err)
 	}
 	if err := tx.Commit(); err != nil {

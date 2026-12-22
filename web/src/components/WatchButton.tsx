@@ -4,18 +4,26 @@ import { Check, ChevronDown, Tv } from "lucide-react";
 import { apiFetch, CONFIG_SAVED, WEB_PLAYER_CHANGED } from "../lib/api";
 import { Link, useLocation } from "react-router-dom";
 import { t } from "../i18n";
+import {
+  openWebPlayer,
+  preferredWebPlayer,
+  webPlayerPreferenceKey,
+  type WebPlayer,
+  type WebPlayerID,
+  type WebPlayers,
+} from "../lib/webPlayer";
 
-type PlayerID = "vela" | "jellyfin";
-type Player = { id: PlayerID; url: string };
-type Players = { available: boolean; players: Player[]; url?: string };
-const preferenceKey = "ether.web-player";
-const playerName = (id: PlayerID) => (id === "vela" ? t("Vela") : t("Jellyfin web"));
+const playerName = (id: WebPlayerID) => (id === "vela" ? t("Vela") : t("Jellyfin web"));
 
-const AvailabilityContext = createContext<{ players: Player[] | undefined } | null>(null);
+const AvailabilityContext = createContext<{ players: WebPlayer[] | undefined } | null>(null);
+
+export function useAvailableWebPlayers() {
+  return useContext(AvailabilityContext)?.players;
+}
 
 function usePlayerAvailability(enabled: boolean, page = "") {
-  const [players, setPlayers] = useState<Player[]>();
-  const request = useRef<{ page: string; result: Promise<Players> } | null>(null);
+  const [players, setPlayers] = useState<WebPlayer[]>();
+  const request = useRef<{ page: string; result: Promise<WebPlayers> } | null>(null);
 
   useEffect(() => {
     if (!enabled) {
@@ -25,7 +33,7 @@ function usePlayerAvailability(enabled: boolean, page = "") {
     let active = true;
     const load = (refresh = false) => {
       if (refresh || request.current?.page !== page) {
-        request.current = { page, result: apiFetch<Players>("/web-player") };
+        request.current = { page, result: apiFetch<WebPlayers>("/web-player") };
       }
       const current = request.current;
       void current.result.then(
@@ -80,13 +88,7 @@ export function WatchButton({
   const availability = useContext(AvailabilityContext);
   const standalonePlayers = usePlayerAvailability(!availability);
   const players = availability ? availability.players : standalonePlayers;
-  const [preferred, setPreferred] = useState<PlayerID>(() => {
-    try {
-      return localStorage.getItem(preferenceKey) === "jellyfin" ? "jellyfin" : "vela";
-    } catch {
-      return "vela";
-    }
-  });
+  const [preferred, setPreferred] = useState(preferredWebPlayer);
   const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(false);
@@ -99,46 +101,21 @@ export function WatchButton({
     ) : null;
   }
 
-  async function launch(id: PlayerID) {
+  async function launch(id: WebPlayerID) {
     setOpen(false);
     setPreferred(id);
     if (!app) {
       try {
-        localStorage.setItem(preferenceKey, id);
+        localStorage.setItem(webPlayerPreferenceKey, id);
       } catch {
         /* Storage can be disabled. */
       }
     }
-    const tab = window.open("about:blank", "_blank");
-    if (!tab) {
-      setError(true);
-      return;
-    }
-    tab.opener = null;
     setBusy(true);
     setError(false);
-    try {
-      const result = await apiFetch<Players>(`/web-player?app=${id}`, {
-        method: "POST",
-        body: "{}",
-      });
-      const player = result.players.find((candidate) => candidate.id === id);
-      if (!player) {
-        if (result.available === false) window.dispatchEvent(new Event(WEB_PLAYER_CHANGED));
-        throw new Error("Player unavailable");
-      }
-      // A player Ether serves on this same origin comes back as a path.
-      const target = new URL(player.url, window.location.href);
-      const args = new URLSearchParams(target.hash.slice(1));
-      args.set("console", window.location.origin + "/ether/");
-      target.hash = args.toString();
-      tab.location.replace(target.href);
-    } catch {
-      tab.close();
-      setError(true);
-    } finally {
-      setBusy(false);
-    }
+    const opened = await openWebPlayer(id);
+    setError(!opened);
+    setBusy(false);
   }
 
   const buttonClass =

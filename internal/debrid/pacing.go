@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/lane"
 	"github.com/braedonsaunders/ether/internal/lru"
@@ -320,13 +321,15 @@ func (p *accountPacer) reserve(ctx context.Context, add bool) (admission, func()
 }
 
 // windowAt reserves a request or returns the earliest free slot, recording
-// the place taken in slot. The total budget is 132/min against Real-Debrid's
+// the place taken in slot. The default budget is 132/min against Real-Debrid's
 // documented 250/min. Background calls can use at most a third of either
 // budget, leaving the rest for Play.
 func (p *accountPacer) windowAt(now time.Time, add, background bool, slot *admission) time.Time {
 	times, limit := &p.other, 120
 	if add {
 		times, limit = &p.adds, 12
+	} else if p.kind == config.DebridEasyDebrid || p.kind == config.DebridDebrider {
+		limit = 60 // conservative Ether limit until the upstream budget is known
 	}
 	if p.share != nil {
 		limit = p.share(limit)
@@ -482,7 +485,7 @@ func pacedCall[T any](ctx context.Context, p *accountPacer, r apiRequest, add bo
 	}
 	var delay time.Duration
 	r.retryDelay = &delay
-	if !slot.keepAt.IsZero() || keepMutation {
+	if r.dispatched == nil && (!slot.keepAt.IsZero() || keepMutation) {
 		r.dispatched = new(bool)
 	}
 	began := p.clock()

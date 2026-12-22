@@ -98,6 +98,7 @@ func (a *App) connectClusterHooks() {
 	a.personalize.SetBus(bus)
 	a.collections.SetBus(bus)
 	a.episodeorder.SetBus(bus)
+	a.calendar.SetBus(bus)
 	// Debrid accounts: back-off, add claims, streaming leases and
 	// known-cached answers are shared (internal/debrid/cluster.go).
 	a.debrid.SetCluster(bus)
@@ -121,6 +122,7 @@ func (a *App) connectClusterHooks() {
 		a.personalize.SetBus(nil)
 		a.collections.SetBus(nil)
 		a.episodeorder.SetBus(nil)
+		a.calendar.SetBus(nil)
 	})
 }
 

@@ -105,6 +105,7 @@ type KindBackends struct {
 	StreamPartURL    func(ctx context.Context, pluginID string, viewerID int64, itemRef string, partIndex *int) (string, error)
 	ReportPlayback   func(ctx context.Context, pluginID string, viewerID int64, report FrontendPlaybackReport) error
 	StreamURLOptions func(ctx context.Context, pluginID string, viewerID int64, itemRef string, opts StreamURLOptions) (string, error)
+	ArtURL           func(ctx context.Context, pluginID string, viewerID int64, itemRef string, opts ArtURLOptions) (string, error)
 	// MediaProbe reads container metadata for a PlayableSource (#712).
 	MediaProbe func(ctx context.Context, pluginID string, src core.PlayableSource) (core.MediaProbeResult, error)
 }
@@ -140,6 +141,7 @@ func (m *Manager) SetKindBackends(b KindBackends) {
 	m.deps.Backends.StreamPartURL = b.StreamPartURL
 	m.deps.Backends.ReportPlayback = b.ReportPlayback
 	m.deps.Backends.StreamURLOptions = b.StreamURLOptions
+	m.deps.Backends.ArtURL = b.ArtURL
 	m.deps.Backends.MediaProbe = b.MediaProbe
 	m.mu.Unlock()
 }
@@ -176,6 +178,7 @@ func (m *Manager) kindBackends() KindBackends {
 		StreamPartURL:              m.deps.Backends.StreamPartURL,
 		ReportPlayback:             m.deps.Backends.ReportPlayback,
 		StreamURLOptions:           m.deps.Backends.StreamURLOptions,
+		ArtURL:                     m.deps.Backends.ArtURL,
 		MediaProbe:                 m.deps.Backends.MediaProbe,
 	}
 }
@@ -296,8 +299,20 @@ func CheckKindItem(decl MediaKindMeta, it core.KindItem) string {
 	}
 	seenArt := map[string]bool{}
 	for _, a := range it.Art {
-		if a.Role == "" || a.URL == "" || seenArt[a.Role] {
-			return "each art entry needs a distinct role and a url"
+		if a.Role == "" || (a.URL == "") == (a.BlobRef == "") || seenArt[a.Role] {
+			return "each art entry needs a distinct role and one of url or blobRef"
+		}
+		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(a.URL)), core.KindArtworkBlobPrefix) {
+			return "use art.blobRef for Ether artwork blobs"
+		}
+		if a.BlobRef != "" {
+			validate := validateBlobRef
+			if strings.HasPrefix(a.BlobRef, blobcache.DurableRefPrefix) {
+				validate = validateDurableBlobRef
+			}
+			if err := validate(a.BlobRef); err != nil {
+				return "art blobRef must be an Ether cache or durable blob reference"
+			}
 		}
 		seenArt[a.Role] = true
 	}
@@ -1447,6 +1462,38 @@ func validateStreamSourceID(source string) error {
 // the proxied request authenticated, carried on the call context as
 // X-Ether-Viewer. The backend re-checks that the item belongs to this plugin
 // and that the viewer may see its library.
+func (h *host) ArtURL(ctx context.Context, itemRef string, opts ArtURLOptions) (string, error) {
+	rec, _, err := h.record(ctx)
+	if err != nil {
+		return "", err
+	}
+	viewer, ok := ViewerFromContext(ctx)
+	if !ok || viewer <= 0 || !rec.Enabled || !rec.Manifest.HasCapability(CapFrontendAdapter) ||
+		!isFrontendAdapterRoute(callPathFromContext(ctx)) || isFrontendPublic(ctx) {
+		return "", ErrPermissionDenied
+	}
+	if opts.BlobRef != "" {
+		if itemRef != "" || opts.Role != "" {
+			return "", &ValidationError{Fields: []FieldError{{Field: "blobRef", Message: "Choose either an item artwork role or a directory blob"}}}
+		}
+		validate := validateBlobRef
+		if strings.HasPrefix(opts.BlobRef, blobcache.DurableRefPrefix) {
+			validate = validateDurableBlobRef
+		}
+		if err := validate(opts.BlobRef); err != nil {
+			return "", err
+		}
+	}
+	if opts.Role != "" && !kindArtRe.MatchString(opts.Role) {
+		return "", &ValidationError{Fields: []FieldError{{Field: "role", Message: "Choose a declared artwork role"}}}
+	}
+	backend := h.m.kindBackends().ArtURL
+	if backend == nil {
+		return "", ErrUnavailable
+	}
+	return backend(ctx, h.plugin, viewer, itemRef, opts)
+}
+
 func (h *host) StreamURL(ctx context.Context, itemRef string) (string, error) {
 	return h.StreamURLWithOptions(ctx, itemRef, StreamURLOptions{})
 }

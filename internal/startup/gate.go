@@ -20,6 +20,10 @@ const RecoveryPrefix = "/ether/api/startup/recovery/"
 // retryAfter is the Retry-After (seconds) of a 503 while starting.
 const retryAfter = "5"
 
+// holdLimit bounds how long one request waits for a held gate to open
+// (Hold) before it is answered as while starting.
+var holdLimit = 2 * time.Minute
+
 // Gate is the server's root handler for its whole life. Until Open it
 // serves only the startup status, the console shell and (while a start has
 // failed) the recovery API. Other requests get 503. After Open it passes
@@ -51,6 +55,10 @@ type Gate struct {
 	app    atomic.Pointer[http.Handler]
 	active atomic.Int64
 	idle   atomic.Pointer[idleSignal]
+	// hold, while set, makes requests that find the gate shut wait for it
+	// to open (Hold).
+	hold    atomic.Pointer[idleSignal]
+	waiting atomic.Int64
 }
 
 // idleSignal is closed once when the last in-flight request finishes.
@@ -59,10 +67,56 @@ type idleSignal struct {
 	once sync.Once
 }
 
-// Open routes every request to h: the server is ready.
+// Open routes every request to h: the server is ready. Requests a Hold
+// kept waiting go to h.
 func (g *Gate) Open(h http.Handler) {
 	g.app.Store(&h)
 	g.Tracker.Set(PhaseReady)
+	g.Release()
+}
+
+// Hold makes requests that find the gate shut wait until it opens again,
+// instead of answering them as while starting: a server that replaces its
+// App in place (a database move's switch to PostgreSQL) holds its gates
+// across the swap, so its clients see a pause and no errors. Each request
+// waits at most holdLimit. Held requests are not in flight: Close does not
+// wait for them. Open or Release ends the hold.
+func (g *Gate) Hold() {
+	g.hold.CompareAndSwap(nil, &idleSignal{ch: make(chan struct{})})
+}
+
+// Release ends a Hold without opening: waiting requests are answered as
+// while starting, or by the server if it is open.
+func (g *Gate) Release() {
+	if sig := g.hold.Swap(nil); sig != nil {
+		sig.once.Do(func() { close(sig.ch) })
+	}
+}
+
+// Held reports whether a Hold is in effect.
+func (g *Gate) Held() bool { return g.hold.Load() != nil }
+
+// Waiting is the number of requests a Hold keeps waiting.
+func (g *Gate) Waiting() int64 { return g.waiting.Load() }
+
+// await waits for a held gate to open. It reports whether to look again.
+func (g *Gate) await(r *http.Request) bool {
+	sig := g.hold.Load()
+	if sig == nil {
+		return false
+	}
+	g.waiting.Add(1)
+	defer g.waiting.Add(-1)
+	t := time.NewTimer(holdLimit)
+	defer t.Stop()
+	select {
+	case <-sig.ch:
+		return true
+	case <-r.Context().Done():
+		return false
+	case <-t.C:
+		return false
+	}
 }
 
 // Close stops routing requests to the server (new ones get 503 and the
@@ -88,9 +142,6 @@ func (g *Gate) BeginClose() <-chan struct{} {
 	return sig.ch
 }
 
-// IsOpen reports whether the server is handling requests.
-func (g *Gate) IsOpen() bool { return g.app.Load() != nil }
-
 func (g *Gate) consoleDisabled() bool {
 	return g.DisableConsole != nil && g.DisableConsole()
 }
@@ -100,16 +151,21 @@ func (g *Gate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		g.console(http.HandlerFunc(g.serveStatus)).ServeHTTP(w, r)
 		return
 	}
-	// Counted before the handler is read, so Close never misses a request
-	// that is about to reach the server.
-	g.active.Add(1)
-	outage := g.databaseOutage()
-	if app := g.app.Load(); app != nil && !outage.Down() {
-		defer g.done()
-		outage.Serve(*app, w, r)
-		return
+	for {
+		// Counted before the handler is read, so Close never misses a
+		// request that is about to reach the server.
+		g.active.Add(1)
+		outage := g.databaseOutage()
+		if app := g.app.Load(); app != nil && !outage.Down() {
+			defer g.done()
+			outage.Serve(*app, w, r)
+			return
+		}
+		g.done()
+		if !g.await(r) {
+			break
+		}
 	}
-	g.done()
 	g.serveStarting(w, r)
 }
 

@@ -73,8 +73,10 @@ func (s sqliteDriverSession) QueryBoolContext(ctx context.Context, query string)
 
 // runSQLiteSessionSetups attempts every registered setup on one physical
 // connection. A setup error leaves the connection usable and unready, so
-// a later checkout retries; callers must not depend on setup having run
-// for the safety of ordinary writes.
+// a later checkout retries. Commit work (SQLiteCommitWork) is the one
+// thing that depends on its setup: a connection without it leaves its keys
+// in the work's durable queue, and a connection that has it hands them to
+// the work's repair.
 func runSQLiteSessionSetups(ctx context.Context, conn driver.Conn) bool {
 	sqliteSessionSetups.Lock()
 	fns := append([]SQLiteSessionSetup(nil), sqliteSessionSetups.fns...)

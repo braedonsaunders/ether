@@ -2,6 +2,7 @@ package clusterbus
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -18,6 +19,16 @@ type Snapshot[T any] struct {
 	ready        bool
 	invalidation *Invalidator
 	ttl          time.Duration
+	// inflight is the read under way for generation inflightGen. Readers
+	// that miss together wait for it instead of reading the same rows.
+	inflight    *snapshotLoad[T]
+	inflightGen uint64
+}
+
+type snapshotLoad[T any] struct {
+	done  chan struct{}
+	value T
+	err   error
 }
 
 // NewSnapshot follows committed writes on the cluster bus. A positive ttl
@@ -57,19 +68,46 @@ func (s *Snapshot[T]) Read(ctx context.Context, load func() (T, error)) (T, erro
 		var zero T
 		return zero, err
 	}
+	s.mu.Lock()
 	generation := s.generation.Load()
-	if value, ok := s.Current(); ok {
+	if s.ready && s.loaded == generation && (s.ttl == 0 || time.Now().Before(s.expires)) {
+		value := s.value
+		s.mu.Unlock()
 		return value, nil
 	}
+	if call := s.inflight; call != nil && s.inflightGen == generation {
+		s.mu.Unlock()
+		select {
+		case <-call.done:
+			if call.err == nil {
+				return call.value, nil
+			}
+			// The leader's read failed (its request may have ended);
+			// read for this caller instead of sharing that error.
+			return load()
+		case <-ctx.Done():
+			var zero T
+			return zero, ctx.Err()
+		}
+	}
+	call := &snapshotLoad[T]{done: make(chan struct{}), err: errSnapshotAbandoned}
+	s.inflight, s.inflightGen = call, generation
+	s.mu.Unlock()
 	now := time.Now()
-	value, err := load()
-	if err == nil {
+	defer func() {
 		s.mu.Lock()
-		if generation == s.generation.Load() {
-			s.value, s.loaded, s.ready = value, generation, true
+		if s.inflight == call {
+			s.inflight = nil
+		}
+		if call.err == nil && generation == s.generation.Load() {
+			s.value, s.loaded, s.ready = call.value, generation, true
 			s.expires = now.Add(s.ttl)
 		}
 		s.mu.Unlock()
-	}
-	return value, err
+		close(call.done)
+	}()
+	call.value, call.err = load()
+	return call.value, call.err
 }
+
+var errSnapshotAbandoned = errors.New("clusterbus: snapshot read did not return")

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/perftrace"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -95,8 +96,9 @@ func (r *recorder) record(imp impression) {
 // flush writes everything queued so far and returns when done (tests,
 // shutdown, and admin reads that want fresh numbers).
 type impressionFlush struct {
-	done   chan struct{}
-	viewer int64
+	accounting context.Context
+	done       chan struct{}
+	viewer     int64
 }
 
 func (r *recorder) flush(ctx context.Context) {
@@ -106,7 +108,7 @@ func (r *recorder) flush(ctx context.Context) {
 func (r *recorder) flushViewer(ctx context.Context, viewer int64) {
 	done := make(chan struct{})
 	select {
-	case r.flushReq <- impressionFlush{done, viewer}:
+	case r.flushReq <- impressionFlush{done: done, viewer: viewer, accounting: store.CarryQueryStats(context.Background(), ctx)}:
 	case <-ctx.Done():
 		return
 	}
@@ -119,6 +121,7 @@ func (r *recorder) flushViewer(ctx context.Context, viewer int64) {
 // run keeps the active batch until it commits. Shutdown stops accepting
 // impressions and gives remaining writes a separate, bounded drain.
 func (r *recorder) run(ctx context.Context) {
+	ctx = perftrace.WithOrigin(ctx, "personalize impressions")
 	t := time.NewTicker(r.every)
 	defer t.Stop()
 	batch := make([]impression, 0, r.maxBatch)
@@ -147,7 +150,7 @@ func (r *recorder) run(ctx context.Context) {
 		r.mu.Lock()
 		r.closed = true
 		r.mu.Unlock()
-		shutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		shutdown, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
 		r.flushHome(shutdown, -1)
 		if !write(shutdown) || !drain(shutdown, len(r.ch)) {
@@ -169,8 +172,11 @@ func (r *recorder) run(ctx context.Context) {
 				return
 			}
 		case request := <-r.flushReq:
-			r.flushHome(ctx, request.viewer)
-			ok := drain(ctx, len(r.ch))
+			// An explicit flush can have a waiting admin request. Charge it
+			// for the drain without tying the writer to its cancellation.
+			flushCtx := store.CarryQueryStats(ctx, request.accounting)
+			r.flushHome(flushCtx, request.viewer)
+			ok := drain(flushCtx, len(r.ch))
 			close(request.done)
 			if !ok {
 				return

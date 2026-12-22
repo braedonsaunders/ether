@@ -78,6 +78,7 @@ type playSession struct {
 	channelID        string
 	liveProgrammeKey string
 	liveEvent        *frontend.LiveEventRef
+	liveDecoderRetry bool
 	client           client
 	declaredCaps     frontend.ClientCaps
 	// active is the admitted version handle and the release the session
@@ -425,6 +426,7 @@ func (i *instance) finishPlayback(w http.ResponseWriter, r *http.Request, v *fro
 		return
 	}
 	s, e := i.host.Sessions.Open(r.Context(), frontend.OpenRequest{Protocol: "vela", PlanID: plan.ID, Viewer: v, Device: requestDevice(r)})
+	openedAt := time.Now()
 	if e != nil {
 		var capErr *frontend.ProviderConnectionCapError
 		if errors.As(e, &capErr) {
@@ -467,8 +469,18 @@ func (i *instance) finishPlayback(w http.ResponseWriter, r *http.Request, v *fro
 		stop()
 		return
 	}
-	openedAt := time.Now()
 	support.BindSession(r, s.ID)
+	access := i.access(r, v)
+	startupSubtitle := !b.Queued && !b.discAuthored && item != 0
+	startupContext := r.Context()
+	if startupSubtitle {
+		requestedAt, _ := r.Context().Value(playbackRequestTimeKey{}).(time.Time)
+		if requestedAt.IsZero() {
+			requestedAt = started
+		}
+		startupContext = frontend.WithStartupTrackDeadline(startupContext, requestedAt, openedAt)
+		frontend.BeginStartupSubtitle(startupContext, i.host.Sessions, access, s.ID, &plan, requestedAt, openedAt)
+	}
 	if b.ChannelID != "" && s.Media != nil && !s.Media.Estimated {
 		plan.Media = *s.Media
 	}
@@ -525,7 +537,7 @@ func (i *instance) finishPlayback(w http.ResponseWriter, r *http.Request, v *fro
 		languages := requestDevice(r).Language
 		stream.VelaOpeningReason = func(reason string) string { return openingVariantReason(reason, languages) }
 	}
-	url, e := i.host.Sessions.StartStream(r.Context(), i.access(r, v), s.ID, stream)
+	url, e := i.host.Sessions.StartStream(r.Context(), access, s.ID, stream)
 	if e != nil {
 		stop()
 		i.failFor(w, v, e, r)
@@ -579,14 +591,14 @@ func (i *instance) finishPlayback(w http.ResponseWriter, r *http.Request, v *fro
 	}
 	_, trackChanges := i.host.Sessions.(frontend.StreamDecisionReader)
 	canBurn := !audioOnly && trackChanges && plan.Transcoding && !plan.VideoTranscodingOff && plan.HLS && (b.Client.HLS || b.Client.MSE)
-	if !b.Queued && !b.discAuthored && item != 0 {
-		frontend.AddStartupSubtitle(r.Context(), i.host.Sessions, i.access(r, v), s.ID, &plan)
+	if startupSubtitle {
+		frontend.AddStartupSubtitle(startupContext, i.host.Sessions, access, s.ID, &plan)
 	}
 	selectedSubIndex := plan.SubtitleStream()
 	if subtitleSet {
 		selectedSubIndex = options.SubtitleStream
 	}
-	audio, subs, selectedAudio, selectedSub := i.playbackTracks(r.Context(), i.access(r, v), s.ID, plan.Media, plan.Decision, selectedSubIndex, b.Client.usesEmbeddedSubtitles(path), b.Client, canBurn)
+	audio, subs, selectedAudio, selectedSub := i.playbackTracks(r.Context(), access, s.ID, plan.Media, plan.Decision, selectedSubIndex, b.Client.usesEmbeddedSubtitles(path), b.Client, canBurn)
 	tracksReady := time.Now()
 	p := object{"sessionId": s.ID, "revision": uint64(1), "sourceGeneration": uint64(1), "seekGeneration": uint64(1), "state": "ready", "positionSeconds": pos.Seconds(), "durationSeconds": plan.Media.Duration.Seconds(), "paths": []object{path}, "selectedPathId": "primary", "audioTracks": audio, "subtitleTracks": subs, "selectedSubtitleTrackId": selectedSub, "chapters": chapters(plan.Media), "fallback": object{"state": "unsupported"}}
 	if opening.Rung.ID != "" {
@@ -1268,6 +1280,7 @@ func (i *instance) command(w http.ResponseWriter, r *http.Request) {
 		var subID any = s.plan["selectedSubtitleTrackId"]
 		localSubtitle := false
 		externalImage := false
+		externalText := false
 		burnImage := true
 		if len(b.SubtitleTrackID) > 0 {
 			n := -1
@@ -1287,6 +1300,7 @@ func (i *instance) command(w http.ResponseWriter, r *http.Request) {
 				delivery := subtitleDelivery(s.plan, track)
 				localSubtitle = delivery["kind"] == "embedded"
 				externalImage = delivery["kind"] == "external" && (delivery["format"] == "pgs" || delivery["format"] == "vobsub")
+				externalText = s.fullTextSidecar(n, delivery)
 				if b.BurnImageSubtitles && (!s.canBurn || (!externalImage && delivery["kind"] != "burn-in")) {
 					problem(w, 400, "request", "invalid_subtitle_track")
 					return
@@ -1310,8 +1324,9 @@ func (i *instance) command(w http.ResponseWriter, r *http.Request) {
 		previousID, _ := s.plan["selectedSubtitleTrackId"].(string)
 		previousDelivery := subtitleDelivery(s.plan, previousID)
 		previousBitmap := previousDelivery["format"] == "pgs" || previousDelivery["format"] == "vobsub"
+		previousSidecar := s.fullTextSidecar(s.desiredSubtitleIndex(), previousDelivery)
 		turningOff := sub != nil && *sub < 0
-		sidecarOnly := previousDelivery["kind"] != "burn-in" && (externalImage || (turningOff && (previousBitmap || previousID == "")))
+		sidecarOnly := previousDelivery["kind"] != "burn-in" && (externalImage || externalText || (turningOff && (previousBitmap || previousSidecar || previousID == "")))
 		if audio == nil && (sidecarOnly || (localSubtitle && s.client.usesEmbeddedSubtitles(currentPath))) {
 			if s.desiredSubtitleIndex() != *sub {
 				s.setSubtitleSelection(*sub, subID)
@@ -1621,7 +1636,7 @@ func (i *instance) command(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	case "replan":
-		ok, changed := i.replanLiveSession(w, r, v, s, id, b.MaxHeight)
+		ok, changed := i.replanLiveSession(w, r, v, s, id, b.MaxHeight, false)
 		if !ok {
 			return
 		}
@@ -1942,6 +1957,7 @@ func (i *instance) observe(w http.ResponseWriter, r *http.Request) {
 			if shaping != nil {
 				ctx = frontend.WithLiveAudioShaping(ctx, &frontend.LiveAudioShapingReport{State: *shaping, Sequence: b.Sequence})
 			}
+			ctx = frontend.WithVelaLivePlayback(ctx, frontend.VelaLivePlayback{State: b.State, Position: pos, Sequence: b.Sequence})
 			err := i.playbackKeepAlive(ctx, i.access(r, v), r.PathValue("id"), s)
 			if err == nil && save {
 				i.saveCatchUp(r.Context(), v, saveInfo, pos, b.State)
@@ -2043,6 +2059,38 @@ func (i *instance) observe(w http.ResponseWriter, r *http.Request) {
 		}
 		previous, previousHandoff := s.plan["state"], s.plan["serverHandoff"]
 		s.plan["state"] = state
+		// An explicit live decoder failure needs a fresh media URL and generation.
+		// TryLock avoids waiting on a command that may need the observation lock.
+		if clientError != nil && clientError.Class == "decoder" && (b.State == "buffering" || b.State == "playing") &&
+			s.channelID != "" && !archive && !s.liveDecoderRetry && s.commandMu.TryLock() {
+			defer s.commandMu.Unlock()
+			reporting = false
+			s.observationMu.RUnlock()
+			s.mu.Unlock()
+			s.observationMu.Lock()
+			defer s.observationMu.Unlock()
+			s.mu.Lock()
+			if stale(w, s, b.SourceGeneration, b.SeekGeneration) {
+				return
+			}
+			if !s.ended.IsZero() || s.sequence != b.Sequence {
+				send(w, 200, object{"accepted": true})
+				return
+			}
+			s.liveDecoderRetry = true
+			s.commandActive = true
+			defer func() { s.commandActive = false }()
+			ok, changed := i.replanLiveSession(w, r, v, s, r.PathValue("id"), nil, true)
+			if !ok {
+				return
+			}
+			if changed {
+				s.plan["state"] = "recovering"
+				s.publish("plan")
+			}
+			send(w, 200, object{"accepted": true})
+			return
+		}
 		adapted, current := i.adaptDirectPlayback(w, r, v, s, playerFailed)
 		if !current {
 			return

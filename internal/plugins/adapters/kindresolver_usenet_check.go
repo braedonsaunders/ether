@@ -544,6 +544,16 @@ func (s *usenetObservedSource) SetPlaybackDuration(d time.Duration) {
 	}
 }
 
+func (s *usenetObservedSource) SetReadAheadLead(position, n int64) bool {
+	ls, ok := s.MediaSource.(core.ReadAheadLeadSetter)
+	return ok && ls.SetReadAheadLead(position, n)
+}
+
+func (s *usenetObservedSource) DrivingReadAhead(playID string, position, n int64) bool {
+	ls, ok := s.MediaSource.(core.ReadAheadLeadSetter)
+	return ok && ls.DrivingReadAhead(playID, position, n)
+}
+
 func (s *usenetObservedSource) SetDamageHandler(handler func(int64, int64) bool) {
 	if dr, ok := s.MediaSource.(core.DamageReporter); ok {
 		dr.SetDamageHandler(handler)

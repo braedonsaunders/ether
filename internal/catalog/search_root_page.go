@@ -11,8 +11,11 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/perftrace"
 	"github.com/braedonsaunders/ether/internal/store"
 )
+
+const postgresSearchRootGuard = "t.adult=0 AND CAST(t.key AS NUMERIC)>0"
 
 // searchRootAdmission compiles the ordinary catalogue predicates against a
 // key-driven relation of search hits. A root can match any granted library.
@@ -50,7 +53,7 @@ func (c *Catalog) searchRootAdmission(ctx context.Context, filters []core.Filter
 		f.SearchRestricted = core.CatalogViewerRestricted(ctx)
 		switch f.Type {
 		case core.TypeEpisode, core.TypeSeason:
-			condition, values, err := c.searchChildAdmission(f, rankedKey)
+			condition, values, err := c.searchChildAdmission(ctx, f, rankedKey)
 			if err != nil {
 				return err
 			}
@@ -66,7 +69,7 @@ func (c *Catalog) searchRootAdmission(ctx context.Context, filters []core.Filter
 			f.Credits = nil
 			f.Person = 0
 		}
-		where, values, err := c.browseWhereForCandidates(f, false, browseAllTiers, cfg, now, false, true)
+		where, values, err := c.browseWhereForCandidates(ctx, f, false, browseAllTiers, cfg, now, false, true)
 		if err != nil {
 			return err
 		}
@@ -120,7 +123,7 @@ func (c *Catalog) searchRootAdmission(ctx context.Context, filters []core.Filter
 
 	prefix := "t.adult=0"
 	if store.DialectOf(c.db) == store.Postgres {
-		prefix += " AND CAST(t.key AS NUMERIC)>0"
+		prefix = postgresSearchRootGuard
 	}
 	prefix += " AND " + searchWithoutAlias("t.key")
 
@@ -158,9 +161,8 @@ func (c *Catalog) searchRootAdmission(ctx context.Context, filters []core.Filter
 
 // searchChildAdmission uses the same parent split, inherited visibility,
 // source membership and child watch-state compiler as episode/season browse,
-// compiled as correlated point probes (LIMIT 1 OFFSET 0) against the child key
-// and its parent show_key.
-func (c *Catalog) searchChildAdmission(f core.Filter, rankedKey string) (string, []any, error) {
+// compiled as correlated predicates on the child and its parent show_key.
+func (c *Catalog) searchChildAdmission(ctx context.Context, f core.Filter, rankedKey string) (string, []any, error) {
 	if f.ChildVisibility == nil {
 		policy := f
 		f.ChildVisibility = &policy
@@ -170,18 +172,21 @@ func (c *Catalog) searchChildAdmission(f core.Filter, rankedKey string) (string,
 	var args []any
 	var err error
 	if f.Type == core.TypeEpisode {
-		where, args, err = c.storedEpisodesProbeWhere(f)
+		where, args, err = c.storedEpisodesProbeWhere(ctx, f)
 	} else {
 		alias = "s"
-		where, args, err = c.storedSeasonsWhere(f, true)
+		where, args, err = c.storedSeasonsWhere(ctx, f, true)
 	}
 	if err != nil {
 		return "", nil, err
 	}
-	head := alias + ".key=" + rankedKey
 	if store.DialectOf(c.db) == store.Postgres {
-		head += " AND " + alias + ".adult=0 AND CAST(" + alias + ".key AS NUMERIC)>0"
+		// The outer candidate already supplies the child row and passes the
+		// adult and key guards. Give the browse predicate its usual alias
+		// without fetching the same child again for each grant.
+		return "EXISTS (SELECT 1 FROM LATERAL (SELECT t.*) AS " + alias + " WHERE " + where + " LIMIT 1 OFFSET 0)", args, nil
 	}
+	head := alias + ".key=" + rankedKey
 	return "EXISTS (SELECT 1 FROM catalog_titles " + alias + " WHERE " + head + " AND " + where + " LIMIT 1 OFFSET 0)", args, nil
 }
 
@@ -207,6 +212,8 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 		}
 		return page, nil
 	}
+	perftrace.CatalogueBranchPhase(ctx, "admission")
+	postgres := store.DialectOf(c.db) == store.Postgres
 	where, policyArgs, err := c.searchRootAdmission(ctx, filters, "r.key")
 	if err != nil {
 		return page, err
@@ -223,6 +230,7 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 	var creditArgs []any
 	var creditYear int
 	if len(filters) > 0 && !IsStoredTitleIDSearch(query) && !IsPersonIDSearch(query) {
+		perftrace.CatalogueBranchPhase(ctx, "credit_candidates")
 		types := make([]core.MediaType, 0, len(filters))
 		for _, filter := range filters {
 			types = append(types, filter.Type)
@@ -232,16 +240,23 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 			return page, err
 		}
 	}
+	perftrace.CatalogueBranchPhase(ctx, "rank_setup")
 	hasCredits := credits != ""
 	storedArms, _ := ctx.Value(storedLexemeSourceKey{}).([]storedPostingArm)
 	countArms := consolidateSingleTermPostings(parseSearchQuery(query), storedArms)
-	storedSource := renderStoredPostingRanks(countArms, "", nil, 0, true)
+	storedSource := c.renderStoredPostingRanks(ctx, countArms, "", nil, 0, true)
 	var postingPolicy string
 	var postingPolicyArgs []any
 	if len(storedArms) > 0 {
-		postingPolicy, postingPolicyArgs, err = c.searchRootAdmission(ctx, filters, "t.key")
-		if err != nil {
-			return page, err
+		if postgres {
+			// PostgreSQL admission is correlated to the candidate title
+			// in both reads. Reuse the same policy and its bound values.
+			postingPolicy, postingPolicyArgs = where, policyArgs
+		} else {
+			postingPolicy, postingPolicyArgs, err = c.searchRootAdmission(ctx, filters, "t.key")
+			if err != nil {
+				return page, err
+			}
 		}
 	}
 	if !order.MatchEpisodeParents && leading == nil && storedSource.sql == "" && len(keys) == 0 && credits == "" && len(live) == 0 && len(pluginRanks) == 0 {
@@ -292,18 +307,49 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 		if bounded && order.Sort == "" && anchor == 0 {
 			window = postingPagePrefix(offset, limit)
 		}
-		prefix, args = rankSQL(renderStoredPostingRanks(storedArms, postingPolicy, postingPolicyArgs, window, false))
-		nativeAdmitted = credits == "" && episodeParents.sql == "" && len(keys) == 0
+		prefix, args = rankSQL(c.renderStoredPostingRanks(ctx, storedArms, postingPolicy, postingPolicyArgs, window, false))
+		nativeAdmitted = episodeParents.sql == "" && len(keys) == 0 && (credits == "" || postgres)
 	}
-	nativeJoin := " FROM ranks r JOIN catalog_titles t ON t.key=r.key"
 	now := c.now()
-	admitted := func(popularity, sortNumber, sortSecondary, sortTitle, sortTitleSecondary, affinity string, applyPolicy bool) string {
-		nativeFrom := nativeJoin
-		if applyPolicy {
-			nativeFrom += " WHERE " + where
+	admitted := func(popularity, sortNumber, sortSecondary, sortTitle, sortTitleSecondary, affinity string, applyPolicy, postingRelevance bool) string {
+		key, year := "t.key", "t.year"
+		nativeFrom := " FROM ranks r JOIN catalog_titles t ON t.key=r.key"
+		if postgres {
+			nativeFrom = " FROM ranks r CROSS JOIN LATERAL (SELECT t.* FROM catalog_titles t WHERE t.key=r.key OFFSET 0) AS t"
 		}
-		union := "SELECT t.key,r.name_rank,r.native_score,r.credit_score," + popularity + " AS popularity," + sortNumber +
-			" AS sort_num," + sortSecondary + " AS sort_secondary," + sortTitle + " AS sort_title," + sortTitleSecondary + " AS sort_title_secondary," + affinity + " AS affinity,r.credit_ceiling,t.year AS year,CAST(0 AS BIGINT) AS collection_library" + nativeFrom
+		if applyPolicy {
+			if postgres {
+				// The exact total needs every matched key, but the broad
+				// admission rule only needs to run for those keys. Keep its
+				// predicates inside the point lookup so PostgreSQL can use
+				// the partial search admission index.
+				policy := where
+				if nativeAdmitted {
+					// A posting rank proves admission in this statement.
+					// Credit-only keys still need the full admission rule.
+					policy = postgresSearchRootGuard + " AND CASE WHEN r.native_score IS NOT NULL THEN TRUE ELSE (" + where + ") END"
+				}
+				nativeFrom = " FROM ranks r CROSS JOIN LATERAL (SELECT t.* FROM catalog_titles t" +
+					" WHERE t.key=r.key AND (" + policy + ") OFFSET 0) AS t"
+				if postingRelevance {
+					// The posting walk has already admitted these titles and
+					// supplies their full relevance rank. Only credited keys
+					// need a row for credit policy, affinity, or year.
+					nativeOnly := "(r.native_score IS NOT NULL AND r.credit_score IS NULL)"
+					key = "r.key"
+					nativeFrom = " FROM ranks r LEFT JOIN LATERAL (SELECT t.* FROM catalog_titles t" +
+						" WHERE NOT " + nativeOnly + " AND t.key=r.key AND (" + policy + ") OFFSET 0) AS t ON TRUE" +
+						" WHERE " + nativeOnly + " OR t.key IS NOT NULL"
+				}
+			} else {
+				nativeFrom += " WHERE " + where
+			}
+		} else if postingRelevance {
+			key, year, popularity = "r.key", "0", "CAST(0 AS DOUBLE PRECISION)"
+			nativeFrom = " FROM ranks r"
+		}
+		union := "SELECT " + key + ",r.name_rank,r.native_score,r.credit_score," + popularity + " AS popularity," + sortNumber +
+			" AS sort_num," + sortSecondary + " AS sort_secondary," + sortTitle + " AS sort_title," + sortTitleSecondary + " AS sort_title_secondary," + affinity + " AS affinity,r.credit_ceiling," + year + " AS year,CAST(0 AS BIGINT) AS collection_library" + nativeFrom
 		if len(pluginRanks) > 0 {
 			var sources []string
 			for _, source := range pluginRanks {
@@ -338,10 +384,10 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 		// Like standalone people search, prefer the requested year only
 		// when an eligible credit matches it. The window consumes the
 		// admitted rows once, including for count-only requests.
-		year := fmt.Sprint(creditYear)
-		return sql + ", credit_year AS (SELECT admitted.*,MAX(CASE WHEN credit_score IS NOT NULL AND year=" + year +
-			" THEN 1 ELSE 0 END) OVER () AS found FROM admitted), eligible AS (SELECT credit_year.*,CASE WHEN found=0 OR year=" + year +
-			" THEN credit_score END AS eligible_credit_score FROM credit_year WHERE native_score IS NOT NULL OR found=0 OR year=" + year + ") "
+		requiredYear := fmt.Sprint(creditYear)
+		return sql + ", credit_year AS (SELECT admitted.*,MAX(CASE WHEN credit_score IS NOT NULL AND year=" + requiredYear +
+			" THEN 1 ELSE 0 END) OVER () AS found FROM admitted), eligible AS (SELECT credit_year.*,CASE WHEN found=0 OR year=" + requiredYear +
+			" THEN credit_score END AS eligible_credit_score FROM credit_year WHERE native_score IS NOT NULL OR found=0 OR year=" + requiredYear + ") "
 	}
 	match := " FROM eligible r"
 	db := c.metadataReader(ctx)
@@ -355,6 +401,7 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 		return page, err
 	}
 	if anchor != 0 && leading == nil {
+		perftrace.CatalogueBranchPhase(ctx, "page_rank")
 		setPageRank(false)
 		scoredSQL, bind, err := c.storedSearchScored(ctx, order, now, pivot, admitted, nativeAdmitted, hasCredits, args, policyArgs, pluginRanks)
 		if err != nil {
@@ -366,16 +413,18 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 	var matchedLive []byte
 	var frequency storedFrequencyCount
 	if credits == "" && episodeParents.sql == "" && len(keys) == 0 && anchor == 0 {
+		perftrace.CatalogueBranchPhase(ctx, "frequency_total")
 		frequency, err = c.readStoredFrequencyTotal(ctx, countArms, liveRanks, filters, &page)
 		if err != nil {
 			return page, err
 		}
 	}
 	if frequency.coverage == "" || len(frequency.extras) > 0 || len(pluginRanks) > 0 {
+		perftrace.CatalogueBranchPhase(ctx, "exact_total")
 		if frequency.coverage != "" {
 			// Keep covered keys in the extras: a franchise may supply
 			// stronger name evidence for a title already counted.
-			prefix, args = rankSQL(renderStoredPostingRanks(frequency.extras, "", nil, 0, true))
+			prefix, args = rankSQL(c.renderStoredPostingRanks(ctx, frequency.extras, "", nil, 0, true))
 		}
 		countArgs := append(slices.Clone(args), policyArgs...)
 		for _, source := range pluginRanks {
@@ -408,7 +457,8 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 			countArgs = append(countArgs, bound...)
 			dest = append(dest, &matchedLive)
 		}
-		if err := db.QueryRowContext(ctx, admitted("CAST(0 AS DOUBLE PRECISION)", "0.0", "0", "''", "''", "0", true)+countSQL+match, countArgs...).Scan(dest...); err != nil {
+		countQuery := admitted("CAST(0 AS DOUBLE PRECISION)", "0.0", "0", "''", "''", "0", true, false) + countSQL + match
+		if err := store.ScanReadWithoutJIT(ctx, db, countQuery, countArgs, dest...); err != nil {
 			return page, err
 		}
 		page.Total += count
@@ -441,11 +491,13 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 		}
 	}
 	if leading != nil {
+		perftrace.CatalogueBranchPhase(ctx, "leading_results")
 		items, err := leading(ctx, page.Named, page.Total)
 		if err != nil {
 			return page, err
 		}
 		if len(items) > 0 {
+			perftrace.CatalogueBranchPhase(ctx, "page_rank")
 			liveRanks, err := c.rankLiveSearchRoots(ctx, query, append(slices.Clone(items), live...), order, now, pivot, len(items))
 			if err != nil {
 				return page, err
@@ -462,6 +514,7 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 	}
 
 	if anchor != 0 {
+		perftrace.CatalogueBranchPhase(ctx, "page_rank")
 		setPageRank(false)
 		scoredSQL, bind, err := c.storedSearchScored(ctx, order, now, pivot, admitted, nativeAdmitted, hasCredits, args, policyArgs, pluginRanks)
 		if err != nil {
@@ -472,6 +525,7 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 	if limit <= 0 || offset >= page.Total {
 		return page, nil
 	}
+	perftrace.CatalogueBranchPhase(ctx, "page_rank")
 	sqlOffset, sqlLimit := max(0, offset), limit
 	if len(liveRanks) > 0 {
 		sqlOffset, sqlLimit = 0, limit+min(max(0, offset), math.MaxInt-limit)
@@ -483,7 +537,7 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 	}
 	pageSQL := scoredSQL + `SELECT * FROM stored_scored
 		ORDER BY ` + rankedSearchOrderSQL(order, store.DialectOf(c.db)) + ` LIMIT ? OFFSET ?`
-	rows, err := store.QueryRead(ctx, db, pageSQL, append(bind, sqlLimit, sqlOffset)...)
+	rows, err := store.QueryReadWithoutJIT(ctx, db, pageSQL, append(bind, sqlLimit, sqlOffset)...)
 	if err != nil {
 		return page, err
 	}
@@ -522,7 +576,7 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 }
 
 func (c *Catalog) storedSearchScored(ctx context.Context, order core.SearchPageOrder, now time.Time, pivot int64,
-	admitted func(string, string, string, string, string, string, bool) string, nativeAdmitted, hasCredits bool, args, policyArgs []any, pluginRanks []core.StoredPluginSearchRank,
+	admitted func(string, string, string, string, string, string, bool, bool) string, nativeAdmitted, hasCredits bool, args, policyArgs []any, pluginRanks []core.StoredPluginSearchRank,
 ) (string, []any, error) {
 	viewer := int64(0)
 	if core.SearchAffinity(ctx) != nil {
@@ -539,20 +593,32 @@ func (c *Catalog) storedSearchScored(ctx context.Context, order core.SearchPageO
 		}
 	}
 	affinitySQL, affinityArgs := searchPageAffinitySQL(viewer)
+	if viewer > 0 && len(arms) > 0 && store.DialectOf(c.db) == store.Postgres {
+		affinitySQL = "CASE WHEN r.credit_score IS NULL THEN 0 ELSE " + affinitySQL + " END"
+	}
 	score := `CASE WHEN native_score IS NULL THEN credited WHEN eligible_credit_score IS NULL THEN native
 		WHEN native>credited THEN native ELSE credited END`
 	minimum := "MIN"
 	if store.DialectOf(c.db) == store.Postgres {
 		minimum = "LEAST"
 	}
-	sortNumber, sortSecondary, sortTitle, sortTitleSecondary, sortArgs, err := c.searchOrderProjection(order, now)
+	sortNumber, sortSecondary, sortTitle, sortTitleSecondary, sortArgs, err := c.searchOrderProjection(ctx, order, now)
 	if err != nil {
 		return "", nil, err
 	}
 	if order.Sort == core.SortRandom {
 		sortNumber = fmt.Sprintf("((%s)-%d+%d)%%%d", sortNumber, randomPivot(pivot, order.Desc), shuffleRange, shuffleRange)
 	}
-	scoredSQL := admitted("t.popularity", sortNumber, sortSecondary, sortTitle, sortTitleSecondary, affinitySQL, !nativeAdmitted) + `, scored AS (
+	// Ranked by stored rank, equal native scores are in key order
+	// (renderRankedPostingRanks); credited-only titles keep popularity.
+	popularity := "t.popularity"
+	storedRanks := len(arms) > 0 && c.storedRankReady(ctx)
+	if storedRanks {
+		popularity = "CASE WHEN r.native_score IS NULL THEN t.popularity ELSE 0 END"
+	}
+	applyPolicy := !nativeAdmitted || hasCredits
+	postingRelevance := store.DialectOf(c.db) == store.Postgres && nativeAdmitted && storedRanks && order.Sort == ""
+	scoredSQL := admitted(popularity, sortNumber, sortSecondary, sortTitle, sortTitleSecondary, affinitySQL, applyPolicy, postingRelevance) + `, scored AS (
 			SELECT key,name_rank,popularity,native_score,eligible_credit_score,sort_num,sort_secondary,sort_title,sort_title_secondary,collection_library,
 			native_score+` + nativeAffinity + ` AS native,
 			CASE WHEN eligible_credit_score IS NOT NULL THEN ` + minimum + `(credit_ceiling,
@@ -564,7 +630,7 @@ func (c *Catalog) storedSearchScored(ctx context.Context, order core.SearchPageO
 	bind := slices.Clone(args)
 	bind = append(bind, sortArgs...)
 	bind = append(bind, affinityArgs...)
-	if !nativeAdmitted {
+	if applyPolicy {
 		bind = append(bind, policyArgs...)
 	}
 	for _, source := range pluginRanks {
@@ -575,6 +641,7 @@ func (c *Catalog) storedSearchScored(ctx context.Context, order core.SearchPageO
 }
 
 func (c *Catalog) hydrateSearchRanks(ctx context.Context, query string, page core.CanonicalSearchPage, ranked []rootSearchRank) (core.CanonicalSearchPage, error) {
+	perftrace.CatalogueBranchPhase(ctx, "title_details")
 	selected := make([]core.RatingKey, 0, len(ranked))
 	for _, row := range ranked {
 		if row.live == nil && !row.key.IsPluginKey() {
@@ -713,6 +780,7 @@ func (c *Catalog) rankLiveSearchRoots(ctx context.Context, query string, live []
 // sources before reading display metadata for a single page.
 func (c *Catalog) StoredRootSearchPage(ctx context.Context, query string, types []core.MediaType, filters []core.Filter, order core.SearchPageOrder, offset, limit int,
 	pluginRanks []core.StoredPluginSearchRank, pluginLive []core.Title, leading core.SearchLeadingResults, authorizeLive func(context.Context, []core.Title) ([]core.Title, error)) (core.CanonicalSearchPage, bool, error) {
+	perftrace.CatalogueBranchPhase(ctx, "index_candidates")
 	var live []core.Title
 	if len(filters) > 0 {
 		if IsStoredTitleIDSearch(query) || IsPersonIDSearch(query) {
@@ -742,7 +810,8 @@ func (c *Catalog) StoredRootSearchPage(ctx context.Context, query string, types 
 				return core.CanonicalSearchPage{}, true, err
 			}
 			ctx = context.WithValue(ctx, storedLexemeSourceKey{}, rankSource)
-			live, err = c.liveSearchRoots(ctx, query, types)
+			perftrace.CatalogueBranchPhase(ctx, "discovery_candidates")
+			live, err = c.liveSearchRoots(ctx, query, types, filters)
 			if err != nil {
 				return core.CanonicalSearchPage{}, true, err
 			}
@@ -750,6 +819,7 @@ func (c *Catalog) StoredRootSearchPage(ctx context.Context, query string, types 
 	}
 	var err error
 	if len(live) > 0 && authorizeLive != nil {
+		perftrace.CatalogueBranchPhase(ctx, "live_policy")
 		live, err = authorizeLive(ctx, live)
 		if err != nil {
 			return core.CanonicalSearchPage{}, true, err

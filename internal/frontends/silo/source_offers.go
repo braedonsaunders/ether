@@ -113,7 +113,7 @@ func (i *instance) issueListedSourceOffers(r *http.Request, scope frontend.Versi
 				continue
 			}
 			kept = append(kept, version)
-			target := frontend.SourceOfferTarget{Item: key, VersionHandle: handles[version.ID]}
+			target := frontend.SourceOfferTarget{Item: key, VersionHandle: handles[version.ID], EstimatedAudio: frontend.EstimatedAudioLanguages(version.Media)}
 			if version.ReleaseID != version.ID && !strings.HasPrefix(version.ReleaseID, frontend.VersionSelectorPrefix) {
 				target.ListedRelease = version.ReleaseID
 			}
@@ -180,6 +180,13 @@ func (i *instance) probedVersion(r *http.Request, scope frontend.VersionScope, d
 	if len(offers) != 1 {
 		return nil, nil, frontend.ErrSourceGone
 	}
+	if detail.CanPlay == nil || *detail.CanPlay {
+		plan.Media = frontend.ProjectSourceTracks(r.Context(), i.host.Subtitles, frontend.SourceTrackRequest{
+			Access: frontend.SessionAccess{Viewer: scope.Viewer, Device: scope.Device, Protocol: scope.Protocol},
+			Title:  &detail.Title, Media: plan.Media,
+			ReleaseID: plan.ReleaseID, ReleaseName: plan.ReleaseName, SourceRevision: plan.ETag,
+		})
+	}
 	release := frontend.Release{Name: plan.ReleaseName, Info: quality.VersionReleaseInfo(plan.ReleaseName)}
 	display := quality.VariantDisplay(frontend.ReleaseVariant{Release: release, Info: plan.Media}, detail.Title.Type == "movie")
 	return []frontend.Version{{ID: plan.DetailSource, Media: plan.Media, Display: display}}, offers, nil
@@ -232,7 +239,7 @@ func (i *instance) pluginVersions(r *http.Request, scope frontend.VersionScope, 
 			continue
 		}
 		seen[id] = true
-		versions = append(versions, frontend.Version{ID: id, Name: variant.Label, Edition: variant.Edition, Media: variant.Info, Display: quality.VariantDisplay(variant, title.Type == "movie")})
+		versions = append(versions, frontend.Version{ID: id, ReleaseID: variant.Release.ID, Name: variant.Label, Edition: variant.Edition, Media: variant.Info, Display: quality.VariantDisplay(variant, title.Type == "movie")})
 		releases = append(releases, id)
 	}
 	if len(versions) == 0 {
@@ -249,7 +256,7 @@ func (i *instance) pluginVersions(r *http.Request, scope frontend.VersionScope, 
 			continue
 		}
 		kept = append(kept, version)
-		targets = append(targets, frontend.SourceOfferTarget{Item: title.Key, VersionHandle: handles[version.ID]})
+		targets = append(targets, frontend.SourceOfferTarget{Item: title.Key, VersionHandle: handles[version.ID], EstimatedAudio: frontend.EstimatedAudioLanguages(version.Media)})
 	}
 	if len(targets) == 0 {
 		return nil, nil, nil

@@ -25,20 +25,27 @@ const providerURL = "https://nexus-001.example/dld/token123"
 // interface the playback layer asserts on is still promoted.
 type deliverySource struct {
 	*fakeSource
-	link *core.DirectSourceLink
+	link        *core.DirectSourceLink
+	relayReason string
 }
 
 func (s *deliverySource) DirectURL() (core.DirectSourceLink, bool) {
+	if s.relayReason != "" {
+		return core.DirectSourceLink{}, false
+	}
 	if s.link != nil {
 		return *s.link, true
 	}
 	return core.DirectSourceLink{URL: providerURL, Provider: "TorBox", Edge: "nexus-001.example"}, true
 }
 
+func (s *deliverySource) MediaRelayReason() string { return s.relayReason }
+
 // deliveryEngine opens every release with a deliverySource.
 type deliveryEngine struct {
 	*fakeEngine
-	link *core.DirectSourceLink
+	link        *core.DirectSourceLink
+	relayReason string
 }
 
 func (e *deliveryEngine) Open(ctx context.Context, releaseID string, nzb []byte) (core.MediaSource, error) {
@@ -50,7 +57,7 @@ func (e *deliveryEngine) Open(ctx context.Context, releaseID string, nzb []byte)
 	if !ok {
 		return src, nil
 	}
-	return &deliverySource{fakeSource: fs, link: e.link}, nil
+	return &deliverySource{fakeSource: fs, link: e.link, relayReason: e.relayReason}, nil
 }
 
 func deliveryTestValidator(allowedHosts ...string) func(context.Context, string) error {
@@ -181,6 +188,27 @@ func TestDirectDeliveryNeedsDirectURLSource(t *testing.T) {
 	}
 	if !relayKeepsServing(h.m.lookup(ps.ID)) {
 		t.Fatal("the relay must still serve a source it cannot redirect")
+	}
+}
+
+func TestDirectDeliveryExplainsServerRoute(t *testing.T) {
+	const reason = "TorBox files always play through Ether."
+	h := deliveryHarness(t, []*fakeRelease{mkv("A", 100_000, 100*time.Second)}, []string{"A"}, func(h *harness, opts *Options) {
+		h.testEngine = &deliveryEngine{fakeEngine: h.engine, relayReason: reason}
+	})
+	ps := h.prepare(owner, movieKey, "c1")
+	if link, ok := h.m.MediaRedirect(t.Context(), ps.ID, true, false, "bytes=0-4095"); ok || link.URL != "" {
+		t.Fatal("the server-routed file unexpectedly redirected")
+	}
+	s := h.m.lookup(ps.ID)
+	if !relayKeepsServing(s) {
+		t.Fatal("the remote viewer cannot use the server route")
+	}
+	s.mu.Lock()
+	actual := s.mediaDeliveryReason
+	s.mu.Unlock()
+	if actual != "Relay: "+reason {
+		t.Fatalf("delivery reason = %q", actual)
 	}
 }
 

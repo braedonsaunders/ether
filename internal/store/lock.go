@@ -6,6 +6,8 @@ import (
 	"database/sql/driver"
 	"hash/fnv"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/perftrace"
 )
 
 // LockKey serialises transactions that use the same key until tx ends: a
@@ -70,6 +72,16 @@ func TrySharedSessionLock(ctx context.Context, db *sql.DB, key string) (func(), 
 	return sessionLock(ctx, db, key, true)
 }
 
+// TryWorkerSessionLock reserves the node's long-lived worker lease without
+// using a slot reserved for short-lived session locks. It uses the same
+// PostgreSQL advisory lock namespace as the other session lock methods.
+func TryWorkerSessionLock(ctx context.Context, db *sql.DB, key string, shared bool) (func(), bool, error) {
+	if pools, ok := postgresWorkers.Load(db); ok {
+		db = pools.(postgresWorkPools).workerLock
+	}
+	return sessionLock(ctx, db, key, shared)
+}
+
 func sessionLock(ctx context.Context, db *sql.DB, key string, shared bool) (unlock func(), acquired bool, err error) {
 	if db == nil || DialectOf(db) != Postgres {
 		return nil, true, nil
@@ -96,8 +108,11 @@ func sessionLock(ctx context.Context, db *sql.DB, key string, shared bool) (unlo
 		conn.Close()
 		return nil, false, err
 	}
+	// A lock can outlive the acquisition deadline. Retain its accounting
+	// without keeping the caller's request or transaction alive.
+	releaseCtx := CarryQueryStats(perftrace.WithOrigin(context.Background(), perftrace.Origin(ctx)), ctx)
 	return func() {
-		uctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		uctx, cancel := context.WithTimeout(releaseCtx, 5*time.Second)
 		defer cancel()
 		query := `SELECT pg_advisory_unlock(CAST(? AS BIGINT))`
 		if shared {

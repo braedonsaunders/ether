@@ -160,6 +160,17 @@ func (s *Server) withRatingBatch(ctx context.Context, u *frontend.User, titles [
 	return s.withCachedPlexMeta(ctx, titles)
 }
 
+// withRatingBatchOf keeps a page-wide rating batch from src (a shared
+// admission prepared for several pages) when ctx takes its values
+// elsewhere. The batch is per key, not per viewer, so a superset is the
+// same data.
+func withRatingBatchOf(ctx, src context.Context, titles []frontend.Title) context.Context {
+	if batch, ok := src.Value(plexMetaCtxKey{}).(plexMetaBatch); ok && batch.covers(renderTitleKeys(titles)) {
+		return context.WithValue(ctx, plexMetaCtxKey{}, batch)
+	}
+	return ctx
+}
+
 func (s *Server) plexMetaRemoteImage(ctx context.Context, key frontend.RatingKey, element string) string {
 	switch key.Kind() {
 	case frontend.KindMovie, frontend.KindShow, frontend.KindSeason, frontend.KindEpisode:

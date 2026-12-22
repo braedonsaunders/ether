@@ -3,6 +3,7 @@ package pluginitems
 import (
 	"context"
 	"database/sql"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 const shelfProjectionBackfill = "plugin_shelf_projection_backfill"
@@ -19,7 +20,7 @@ const shelfProjectionSQLitePage = 256
 func shelfProjectionRefPage(ctx context.Context, tx *sql.Tx, table, after string) (string, error) {
 	var last sql.NullString
 	err := tx.QueryRowContext(ctx, "SELECT MAX(item_ref) FROM (SELECT DISTINCT item_ref FROM "+table+
-		" WHERE item_ref>? ORDER BY item_ref LIMIT ?)", after, shelfProjectionSQLitePage).Scan(&last)
+		" WHERE item_ref>? ORDER BY item_ref LIMIT ?)", after, store.ChunkRows(ctx, shelfProjectionSQLitePage)).Scan(&last)
 	return last.String, err
 }
 
@@ -30,7 +31,7 @@ func shelfProjectionItemPage(ctx context.Context, tx *sql.Tx, after string, lock
 	if lock {
 		query += " FOR SHARE"
 	}
-	rows, err := tx.QueryContext(ctx, query, after, shelfProjectionItemChunk)
+	rows, err := tx.QueryContext(ctx, query, after, store.ChunkRows(ctx, shelfProjectionItemChunk))
 	if err != nil {
 		return nil, err
 	}

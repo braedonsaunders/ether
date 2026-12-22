@@ -22,13 +22,29 @@ func insertLexemeRows(rows, collation string) string {
 		WHERE name` + collation + `<>'' ON CONFLICT(key,field,name) DO NOTHING;`
 }
 
+// insertMissingLexemeRows is insertLexemeRows for a table that already
+// holds most of the names (a restore of a dump that carries them). It
+// splits only the names the table lacks: splitting every name just for
+// ON CONFLICT to discard it was most of a large restore.
+func insertMissingLexemeRows(rows, collation string) string {
+	return `INSERT INTO catalog_search_lexemes(key,field,name,words)
+		SELECT key,field,name,ether_lexeme_words(name) FROM (` + rows + `) AS names
+		WHERE name` + collation + `<>'' AND NOT EXISTS (SELECT 1 FROM catalog_search_lexemes l
+			WHERE l.key=names.key AND l.field=names.field AND l.name=names.name)
+		ON CONFLICT(key,field,name) DO NOTHING;`
+}
+
 func franchiseLexemeRows(where string) string {
 	return "SELECT f.collection_id AS key,5 AS field,f.name FROM catalog_franchises f WHERE f.member_count>=2 AND (" + where + ")"
 }
 
 func lexemeInsertSQL(titles, alternatives, collation string) string {
+	return insertLexemeRows(lexemeRows(titles, alternatives), collation)
+}
+
+func lexemeRows(titles, alternatives string) string {
 	franchises := franchiseLexemeRows("EXISTS (SELECT 1 FROM catalog_titles t WHERE t.collection_id=f.collection_id AND (" + titles + ") LIMIT 1 OFFSET 0)")
-	return insertLexemeRows(titleLexemeRows(titles)+" UNION ALL "+alternateLexemeRows(alternatives)+" UNION ALL "+franchises, collation)
+	return titleLexemeRows(titles) + " UNION ALL " + alternateLexemeRows(alternatives) + " UNION ALL " + franchises
 }
 
 // Drive all three arms from the batch: catalogue/type statistics must not
@@ -54,11 +70,12 @@ func (c *Catalog) sqliteBatchLexemeInsert() string {
 	CROSS JOIN catalog_franchises f NOT INDEXED ON f.collection_id=c.collection_id WHERE f.member_count>=2`, "")
 }
 
-// sqliteReplayLexemeInsert numbers names as the SQLite triggers do when
-// rows are written in seq order: a title's own names on its insert, then
-// the franchise name when its second member arrives (the franchise trigger
-// fires after the title's), and each alternate title on its insert.
-// Loaders write a title before its alternate titles, as the catalogue does.
+// sqliteReplayLexemeInsert numbers names as live SQLite writes do when rows
+// are written in seq order. Only the order of one title's alternate titles
+// is read back (it decides which of them make the search name limit), and
+// a live write numbers those in the order it wrote them
+// (sqliteSearchQueue). Loaders write a title before its alternate titles,
+// as the catalogue does.
 var sqliteReplayLexemeInsert = `WITH writes AS MATERIALIZED (
 	SELECT seq,key,alternate FROM temp.catalog_lexeme_replay
 ), seconds AS MATERIALIZED (
@@ -87,7 +104,7 @@ ON CONFLICT(key,field,name) DO NOTHING`
 
 func postingSortFactsChanged() string {
 	return "OLD.year<>NEW.year OR " + searchPostingUndated("OLD") + "<>" + searchPostingUndated("NEW") +
-		" OR " + searchImpactBand("OLD") + "<>" + searchImpactBand("NEW")
+		" OR " + searchImpactRank("OLD") + "<>" + searchImpactRank("NEW")
 }
 
 func sqliteLexiconTriggers() string {
@@ -198,34 +215,6 @@ DROP TRIGGER IF EXISTS catalog_search_alias_update;
 DROP TRIGGER IF EXISTS catalog_search_postings_insert;
 `
 
-func sqliteLexiconTempTriggers() string {
-	// All repairs consume the same durable work record. The app consumes
-	// it inside the triggering write; stock SQLite leaves it for the next
-	// Ether database open. No trigger depends on sibling trigger order.
-	const consume = `
- DELETE FROM catalog_search_pending WHERE kind=NEW.kind AND key=NEW.key;
-END;
-`
-	impact := "(SELECT " + searchImpactBand("t") + ",t.year," + searchPostingUndated("t") + " FROM catalog_titles t WHERE t.key=OLD.key)"
-	return `
-CREATE TEMP TRIGGER IF NOT EXISTS catalog_search_pending_title AFTER DELETE ON main.catalog_search_pending
-WHEN OLD.kind='title' BEGIN
- ` + insertLexemeRows(titleLexemeRows("t.key=OLD.key")+" UNION ALL "+alternateLexemeRows("a.key=OLD.key"), "") + rebuildStoredPostings("=OLD.key", false, false) + `
-END;
-CREATE TEMP TRIGGER IF NOT EXISTS catalog_search_pending_franchise AFTER DELETE ON main.catalog_search_pending
-WHEN OLD.kind='franchise' BEGIN
- ` + insertLexemeRows(franchiseLexemeRows("f.collection_id=OLD.key"), "") + rebuildStoredPostings("=OLD.key", true, false) + `
-END;
-CREATE TEMP TRIGGER IF NOT EXISTS catalog_search_pending_impact AFTER DELETE ON main.catalog_search_pending
-WHEN OLD.kind='impact' BEGIN
- UPDATE catalog_search_postings SET (band,year,undated)=` + impact + `
- WHERE key=OLD.key AND substr(gram,1,2)<>'f:' AND (band,year,undated) IS DISTINCT FROM ` + impact + `
- AND EXISTS(SELECT 1 FROM catalog_titles t WHERE t.key=OLD.key);
-END;
-CREATE TEMP TRIGGER IF NOT EXISTS catalog_search_pending_insert AFTER INSERT ON main.catalog_search_pending BEGIN` + consume + `
-CREATE TEMP TRIGGER IF NOT EXISTS catalog_search_pending_update AFTER UPDATE ON main.catalog_search_pending BEGIN` + consume
-}
-
 func postgresLexiconFunctions() string {
 	letters := postgresLexemeAlphabet(unicode.L) + postgresLexemeAlphabet(unicode.Nd)
 	marks := postgresLexemeAlphabet(unicode.Mn)
@@ -316,7 +305,7 @@ CREATE OR REPLACE TRIGGER catalog_stored_lexicon_franchise AFTER INSERT OR DELET
 
 CREATE OR REPLACE FUNCTION ether_refresh_search_impact() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
- UPDATE catalog_search_postings SET band=` + searchImpactBand("NEW") + `,
+ UPDATE catalog_search_postings SET band=` + searchImpactBand("NEW") + `,impact=` + searchImpactRank("NEW") + `,
  year=NEW.year,undated=` + searchPostingUndated("NEW") + ` WHERE key=NEW.key AND substr(gram,1,2)<>'f:';
  RETURN NULL;
 END $$;

@@ -203,13 +203,17 @@ func ruleRequests(tc baseCase, committed bool) []string {
 	return ruleTrace(tc.requests, tc.ruleKeeps, committed)
 }
 
-// ruleTrace is requests less a last delete the rule keeps.
+// ruleTrace applies the removal rule to a trace recorded before claims.
 func ruleTrace(requests []string, keeps, committed bool) []string {
 	if len(requests) == 0 || !isRemoveRequest(requests[len(requests)-1]) {
 		return requests
 	}
 	if keeps || !committed {
 		return requests[:len(requests)-1]
+	}
+	last := len(requests) - 1
+	if requestPath(requests[last]) == "POST /v4/magnet/delete" {
+		return slices.Insert(slices.Clone(requests), last, "GET /v4.1/magnet/status")
 	}
 	return requests
 }

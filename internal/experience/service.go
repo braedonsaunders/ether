@@ -52,7 +52,7 @@ type LibraryPageExclusions struct {
 // ServiceDeps contains trusted host dependencies, never provided by a frontend.
 type ServiceDeps struct {
 	StoredRootSearchPage func(context.Context, string, []core.MediaType, []core.Filter, core.SearchPageOrder, int, int, []core.StoredPluginSearchRank, []core.Title, core.SearchLeadingResults, func(context.Context, []core.Title) ([]core.Title, error)) (core.CanonicalSearchPage, bool, error)
-	StoredSearchReady    func(context.Context) bool // no while an upgrade still fills the stored index (Service.storedSearch); nil means yes
+	StoredSearchReady    func(context.Context) (bool, error) // false while an upgrade fills the stored index
 	ResolveTitleAliases  func(context.Context, []core.RatingKey) (map[core.RatingKey]core.RatingKey, error)
 	ResolveTitleAlias    func(context.Context, core.RatingKey) (core.RatingKey, error)
 	CollectionLayout     CollectionLayoutDesigner
@@ -133,7 +133,7 @@ type ServiceDeps struct {
 	PageExclusions func(context.Context, *core.User, core.MediaType) LibraryPageExclusions
 	// ViewerRules is the revision of a viewer's own catalogue rules and
 	// whether the rules that apply to them (their own or the household's)
-	// judge titles on their facts. Optional; ExportPolicy stamps it.
+	// judge titles on their facts. Optional.
 	ViewerRules             func(*core.User) (revision int64, judged bool)
 	FlatPluginBrowseRules   func(*core.User) (*libraryfilter.Filter, time.Time, time.Time, bool)
 	PluginBrowsePolicyEpoch func(context.Context, *core.User, core.LibraryID) (string, error)
@@ -234,11 +234,12 @@ type ServiceDeps struct {
 	// visibility counts, metadata and fallback artwork from the indexed
 	// catalog_franchises summary table. Optional; tests with fake
 	// core.Collections leave it nil.
-	Franchises             FranchiseStore
-	CollectionMemberCounts func(context.Context, core.Filter, []int64) (map[int64]int, error)
-	Playlists              core.Playlists
-	StoredPlaylistPage     func(context.Context, int64, core.RatingKey, []core.Filter, int, int) (core.Page, bool, error)
-	GatedEpisodes          func(context.Context, []core.Title) []core.Title
+	Franchises               FranchiseStore
+	CollectionMemberCounts   func(context.Context, core.Filter, []int64) (map[int64]int, error)
+	CollectionMemberPresence func(context.Context, core.Filter, []int64) (map[int64]int, error)
+	Playlists                core.Playlists
+	StoredPlaylistPage       func(context.Context, int64, core.RatingKey, []core.Filter, int, int) (core.Page, bool, error)
+	GatedEpisodes            func(context.Context, []core.Title) []core.Title
 	// Scheduled lists metadata-only future episodes for one season. Nil means
 	// the host has not opted in. Callers must not resolve a release from it.
 	Scheduled               func(context.Context, core.RatingKey) ([]core.Title, error)
@@ -303,7 +304,7 @@ type ServiceDeps struct {
 	Recommender         core.Recommender
 	VibeSearch          frontend.VibeSearcher
 	SearchSources       frontend.SearchSources
-	FavoriteShows       func(context.Context, *core.User) (map[core.RatingKey]bool, error)
+	FavoriteShowsFor    func(context.Context, *core.User, []core.RatingKey) (map[core.RatingKey]bool, error)
 	FilterAvailable     func(context.Context, []core.Title) []core.Title
 	JudgedOnFacts       func(context.Context) func(core.Title) bool
 	PrioritizeAvailable func(context.Context, []core.Title) []core.Title
@@ -723,14 +724,20 @@ func (s *Service) LibraryItems(ctx context.Context, viewer *core.Viewer, device 
 	if !s.requestedTypesServable(ctx, v, q) {
 		return core.Page{Items: []core.Title{}, Total: 0, TotalExact: true}, nil
 	}
-	if term := strings.TrimSpace(q.Filter.Query); term != "" && s.storedSearch(ctx) &&
+	if term := strings.TrimSpace(q.Filter.Query); term != "" &&
 		(viewID != "" && (s.d.Protocol == "plex" || s.d.Protocol == "stremio" || s.d.Protocol == "dlna")) {
-		q.Filter.Query, q.SearchView = "", viewID
-		page, err := s.Search(ctx, v, device, term, q)
-		if err == nil && s.d.Protocol == "dlna" && page.Pending {
-			return core.Page{}, core.ErrLibraryPageUnavailable
+		indexed, err := s.storedSearch(ctx)
+		if err != nil {
+			return core.Page{}, err
 		}
-		return page.Page, err
+		if indexed {
+			q.Filter.Query, q.SearchView = "", viewID
+			page, err := s.Search(ctx, v, device, term, q)
+			if err == nil && s.d.Protocol == "dlna" && page.Pending {
+				return core.Page{}, core.ErrLibraryPageUnavailable
+			}
+			return page.Page, err
+		}
 	}
 	if q.FilterByProviderIDs {
 		if q.SeekOnly {
@@ -1986,7 +1993,7 @@ func (s *Service) allowTitlesWithParents(ctx context.Context, v *core.User, titl
 	}
 	var pluginAllowed map[core.RatingKey]core.Title
 	if len(pluginKeys) > 0 {
-		views, err := s.d.PluginLibraries.ItemsMany(ctx, pluginKeys)
+		views, err := s.d.PluginLibraries.ItemsMany(core.WithPluginDiscovery(ctx), pluginKeys)
 		if err != nil {
 			return nil, err
 		}
@@ -2049,6 +2056,9 @@ func (s *Service) allowTitlesWithParents(ctx context.Context, v *core.User, titl
 	if err != nil {
 		return nil, err
 	}
+	// One read of the page's policy evidence (labels, shares) serves every
+	// TitleAllowed below instead of one read per title.
+	ctx = s.preparePageVisibility(ctx, v, titles)
 	candidates := make([]core.Title, 0, len(titles))
 	for i := range titles {
 		title := titles[i]
@@ -3058,7 +3068,10 @@ func (s *Service) searchOnce(ctx context.Context, v *core.User, query string, q 
 	if q.Limit <= 0 {
 		q.Limit = 50
 	}
-	indexed := s.storedSearch(ctx)
+	indexed, err := s.storedSearch(ctx)
+	if err != nil {
+		return frontend.SearchPage{}, false, err
+	}
 	var scope core.Library
 	var scopeType core.MediaType
 	if q.SearchView != "" {
@@ -5154,6 +5167,18 @@ func (s *Service) IssueRowReceipts(ctx context.Context, req frontend.RowRequest,
 	}
 	req.Viewer = v
 	return s.d.Rows.IssueRowReceipts(ctx, req, s.d.Protocol, rows)
+}
+
+func (s *Service) IssueDeliveredRowReceipts(ctx context.Context, req frontend.RowRequest, rows []frontend.Row) ([]frontend.Row, error) {
+	if s.d.Rows == nil {
+		return nil, frontend.ErrNotAvailable
+	}
+	v, err := s.viewer(ctx, req.Viewer)
+	if err != nil {
+		return nil, err
+	}
+	req.Viewer = v
+	return s.d.Rows.IssueDeliveredRowReceipts(ctx, req, s.d.Protocol, rows)
 }
 
 // wantsCataloguePerson reports a filter that asks for a catalogue (TMDB)

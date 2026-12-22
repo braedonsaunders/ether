@@ -16,12 +16,6 @@ func (c *Catalog) CachedAiredEpisodes(ctx context.Context, show core.RatingKey, 
 	return c.cachedAiredEpisodes(ctx, show, offset, limit, true)
 }
 
-// LatestAiredEpisodeWindow reads the same global feed without a catalogue
-// count. A short window marks the end of the feed.
-func (c *Catalog) LatestAiredEpisodeWindow(ctx context.Context, offset, limit int) (core.Page, error) {
-	return c.cachedAiredEpisodes(ctx, 0, offset, limit, false)
-}
-
 func (c *Catalog) cachedAiredEpisodes(ctx context.Context, show core.RatingKey, offset, limit int, count bool) (core.Page, error) {
 	if show != 0 && show.Kind() != core.KindShow || offset < 0 {
 		return core.Page{}, errors.New("catalog: invalid aired episode query")

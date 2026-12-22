@@ -24,15 +24,15 @@ func (s *Service) ShelfArtwork(ctx context.Context, keys []core.RatingKey) (map[
 	}
 	pg := store.DialectOf(s.db) == store.Postgres
 	set, arg := numberSet(pg, seqs)
-	query := "WITH wanted(seq) AS (" + set + `) SELECT i.seq,i.item_ref,i.level,a.role,a.url,a.width,a.height
+	query := "WITH wanted(seq) AS (" + set + `) SELECT i.seq,i.item_ref,i.level,a.role,a.url,a.width,a.height,a.blob_ref,a.revision
 		FROM wanted CROSS JOIN plugin_items i ON i.seq=wanted.seq
 		CROSS JOIN plugin_item_art a ON a.item_ref=i.item_ref
 		ORDER BY i.seq,a.role`
 	if pg {
-		query = "WITH wanted(seq) AS (" + set + `) SELECT i.seq,i.item_ref,i.level,a.role,a.url,a.width,a.height
+		query = "WITH wanted(seq) AS (" + set + `) SELECT i.seq,i.item_ref,i.level,a.role,a.url,a.width,a.height,a.blob_ref,a.revision
 			FROM wanted
 			CROSS JOIN LATERAL (SELECT seq,item_ref,level FROM plugin_items WHERE seq=wanted.seq LIMIT 1) i
-			CROSS JOIN LATERAL (SELECT role,url,width,height FROM plugin_item_art WHERE item_ref=i.item_ref OFFSET 0) a
+			CROSS JOIN LATERAL (SELECT role,url,width,height,blob_ref,revision FROM plugin_item_art WHERE item_ref=i.item_ref OFFSET 0) a
 			ORDER BY i.seq,a.role`
 	}
 	rows, err := s.catalogueReader(ctx).QueryContext(ctx, query, arg)
@@ -44,7 +44,7 @@ func (s *Service) ShelfArtwork(ctx context.Context, keys []core.RatingKey) (map[
 		var seq int64
 		var ref, level string
 		var art core.KindArtRef
-		if err := rows.Scan(&seq, &ref, &level, &art.Role, &art.URL, &art.Width, &art.Height); err != nil {
+		if err := rows.Scan(&seq, &ref, &level, &art.Role, &art.URL, &art.Width, &art.Height, &art.BlobRef, &art.Revision); err != nil {
 			return nil, err
 		}
 		key := core.PluginKey(seq)

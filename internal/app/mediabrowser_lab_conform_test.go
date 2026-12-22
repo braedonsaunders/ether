@@ -2179,7 +2179,7 @@ func labTargetLifecycle(t *testing.T, a *App, viewerID int64, stage string) {
 			open++
 		}
 	}
-	t.Logf("lab_target_lifecycle stage=%s playback_total=%d prepared=%d active=%d sources_open=%d owner_visible=%d broker=%v non_atomic=true", stage, total, prepared, total-prepared, open, len((ownerPlayback{Playback: a.playback, app: a}).Sessions()), a.frontends.broker.ConformLabLifecycleCounters(viewerID))
+	t.Logf("lab_target_lifecycle stage=%s playback_total=%d prepared=%d active=%d sources_open=%d owner_visible=%d broker=%v non_atomic=true", stage, total, prepared, total-prepared, open, len((ownerPlayback{Playback: a.playback, app: a}).Sessions(context.Background())), a.frontends.broker.ConformLabLifecycleCounters(viewerID))
 }
 
 // Anonymous inherited pipes avoid persisting token-bearing variable JSON. Pipe

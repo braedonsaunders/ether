@@ -11,6 +11,7 @@ import {
   indexersHealth,
   normalizeSessions,
   overallLevel,
+  playbackSourceLabel,
   plexDirectHealth,
   remoteHealth,
   usenetHealth,
@@ -708,6 +709,20 @@ describe("health", () => {
     ]);
     expect(active).toMatchObject({ release: "Show.S01E03.mkv", origin: "Usenet" });
     expect(hidden).toMatchObject({ release: "", origin: "" });
+  });
+  it("says how much of a session's source reads came from the cache", () => {
+    const [s] = normalizeSessions([
+      { ID: "s1", origin: "Usenet", sourceServedBytes: 1000, sourceCachedBytes: 640 },
+    ]);
+    if (!s) throw new Error("no session");
+    expect(s).toMatchObject({ sourceServedBytes: 1000, sourceCachedBytes: 640 });
+    expect(playbackSourceLabel(s.origin, s.sourceServedBytes, s.sourceCachedBytes)).toBe(
+      "Usenet · 64% from cache",
+    );
+    expect(playbackSourceLabel("Usenet", 1000, 1000)).toBe("Usenet · 100% from cache");
+    expect(playbackSourceLabel("Usenet", 1000, 0)).toBe("Usenet");
+    expect(playbackSourceLabel("Usenet", 1000, 4)).toBe("Usenet");
+    expect(playbackSourceLabel("Usenet")).toBe("Usenet");
   });
   it("normalizes now-playing sessions from Go field names", () => {
     const [s] = normalizeSessions([

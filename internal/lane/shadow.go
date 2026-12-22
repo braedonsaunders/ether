@@ -232,15 +232,6 @@ func (rc *recorder) note(unmarked bool, site Site, r Read, a Action, c Class, to
 	}
 }
 
-// Counts reports how many comparisons at site for lane l matched and
-// differed so far.
-func Counts(site Site, l Lane) (same, differ uint64) {
-	if site >= numSites || l >= numLanes {
-		return 0, 0
-	}
-	return shadow.same[site][l].Load(), shadow.differ[site][l].Load()
-}
-
 // Unmarked reports how many comparisons at site were a Play no marker
 // vouched for.
 func Unmarked(site Site) uint64 {

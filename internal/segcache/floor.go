@@ -54,10 +54,15 @@ func (c *Cache) SetDiskUsage(fn DiskUsageFunc) {
 	c.floor = floorStat{}
 	c.mu.Lock()
 	c.measuredFloor = diskLimit{}
+	c.floorFailed = false
+	if c.fileDiskFn == nil {
+		c.admissionFailed = false
+	}
 	c.floorEnabled = fn != nil
 	c.floorOKSnap = false
 	c.floorCapSnap = 0
 	c.floorAtNs = 0
+	c.publishRoomLocked()
 	c.mu.Unlock()
 	c.floorMu.Unlock()
 	if c.shared != nil && c.shared.smb != nil {
@@ -72,6 +77,10 @@ func (c *Cache) SetDiskUsage(fn DiskUsageFunc) {
 func (c *Cache) SetFileDiskUsage(fn DiskUsageFunc) {
 	c.floorMu.Lock()
 	c.fileDiskFn = fn
+	c.mu.Lock()
+	c.admissionFailed = false
+	c.publishRoomLocked()
+	c.mu.Unlock()
 	c.floorMu.Unlock()
 	if c.shared != nil && c.shared.fallback != nil {
 		c.shared.fallback.SetDiskUsage(fn)
@@ -103,6 +112,7 @@ func (c *Cache) floorCap(used func() (int64, error), force bool) (int64, bool) {
 		c.floorOKSnap = false
 		c.floorCapSnap = 0
 		c.floorAtNs = 0
+		c.publishRoomLocked()
 		c.mu.Unlock()
 		return 0, false
 	}
@@ -121,10 +131,12 @@ func (c *Cache) floorCap(used func() (int64, error), force bool) (int64, bool) {
 		}
 		c.floor = floorStat{failing: true}
 		c.mu.Lock()
+		c.floorFailed = true
 		c.floorEnabled = true
 		c.floorOKSnap = false
 		c.floorCapSnap = 0
 		c.floorAtNs = now.UnixNano()
+		c.publishRoomLocked()
 		c.mu.Unlock()
 		return 0, false
 	}
@@ -132,10 +144,12 @@ func (c *Cache) floorCap(used func() (int64, error), force bool) (int64, bool) {
 	capBytes := max(u+free-floor, 0)
 	c.floor = floorStat{ok: true, at: now, cap: capBytes, floor: floor, free: free}
 	c.mu.Lock()
+	c.floorFailed = false
 	c.floorEnabled = true
 	c.floorOKSnap = true
 	c.floorCapSnap = capBytes
 	c.floorAtNs = now.UnixNano()
+	c.publishRoomLocked()
 	c.mu.Unlock()
 	return c.floor.cap, true
 }

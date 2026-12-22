@@ -219,29 +219,17 @@ func normalizeWindowProgrammes(ps []Programme) []Programme {
 	return out
 }
 
-// guideWindowChannels reuses the current decoded lineup when available. A
-// cold or invalidated lineup reads only the requested rows.
+// guideWindowChannels reads only the requested rows. It does not borrow the
+// decoded lineup snapshot when that happens to be current: background work
+// (the availability check, the guide worker) loads the snapshot on its own
+// schedule, so a request reading it opportunistically would issue a
+// different set of statements from one run to the next.
 func (s *Service) guideWindowChannels(ctx context.Context, ids []string) (map[string]Channel, int64, error) {
 	var epoch int64
 	if err := s.o.DB.QueryRowContext(ctx, `SELECT generation FROM livetv_channel_epoch WHERE id=1`).Scan(&epoch); err != nil {
 		return nil, 0, err
 	}
-	selected := make(map[string]Channel, len(ids))
-	c := &s.chanSnap
-	c.mu.Lock()
-	current := c.list != nil && c.generation == epoch
-	if current {
-		for _, id := range ids {
-			if index, ok := c.byID[id]; ok {
-				selected[id] = c.list[index]
-			}
-		}
-	}
-	c.mu.Unlock()
-	if current {
-		return selected, epoch, nil
-	}
-	selected, err := s.readChannelsByIDs(ctx, ids, selected)
+	selected, err := s.readChannelsByIDs(ctx, ids, make(map[string]Channel, len(ids)))
 	return selected, epoch, err
 }
 

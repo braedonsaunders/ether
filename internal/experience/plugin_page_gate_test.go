@@ -15,7 +15,9 @@ import (
 // it judges a title with a compiled catalogue hide rule and nothing else.
 type catalogueLikePolicy struct{ f *libraryfilter.Filter }
 
-func (p catalogueLikePolicy) Allowed(_ *core.User, t *core.Title) bool { return !p.f.Hidden(t) }
+func (p catalogueLikePolicy) Allowed(_ *core.User, t *core.Title) bool {
+	return !p.f.Hidden(context.Background(), t)
+}
 
 // levelFake is a three-level music library: artist (show) > album (season) >
 // track (episode). It counts Browse calls and pages by index cursor.

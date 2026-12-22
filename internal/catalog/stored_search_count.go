@@ -19,7 +19,7 @@ func (c *Catalog) canUseStoredFrequency(ctx context.Context, filters []core.Filt
 	}
 	cfg, now := c.config(), c.now().Unix()
 	release, _ := c.searchRootReleaseSQL("t")
-	if c.orPlaybackPin("t", release) != release {
+	if c.orPlaybackPin(ctx, "t", release) != release {
 		// Playback pins can temporarily admit an undated or future
 		// title. Let the shared exact count apply that overlay.
 		return nil, false, nil
@@ -38,14 +38,14 @@ func (c *Catalog) canUseStoredFrequency(ctx context.Context, filters []core.Filt
 		f = c.viewerPaging(ctx, f)
 		f.SearchVisibility = true
 		if !f.CatalogCandidates {
-			if policy := c.libraryViewerPolicy(f, f.CatalogViewerID, true); !policy.Passive() {
+			if policy := c.libraryViewerPolicy(ctx, f, f.CatalogViewerID, true); !policy.Passive() {
 				return nil, false, nil
 			}
 			// Leave the proven pass-through rule out of the predicate
 			// comparison below. The actual page still compiles it.
 			f.CatalogCandidates = true
 		}
-		conditions, _, err := c.browseConditions(f, false, browseAllTiers, cfg, now, false, true, nil)
+		conditions, _, err := c.browseConditions(ctx, f, false, browseAllTiers, cfg, now, false, true, nil)
 		if err != nil {
 			return nil, false, err
 		}
@@ -117,6 +117,7 @@ func (c *Catalog) readStoredFrequencyTotal(ctx context.Context, arms []storedPos
 		}
 	}
 	quantity := strings.Join(counts, "+")
+	dialect := store.DialectOf(c.db)
 	extra := "FALSE"
 	var extraArgs []any
 	if len(extraArms) > 0 {
@@ -126,7 +127,16 @@ func (c *Catalog) readStoredFrequencyTotal(ctx context.Context, arms []storedPos
 			extraPreds = append(extraPreds, "("+pred+")")
 			extraArgs = append(extraArgs, bind...)
 		}
-		extra = "EXISTS(SELECT 1 FROM catalog_search_frequency f WHERE (" + strings.Join(extraPreds, " OR ") + ") AND f.documents>0 LIMIT 1 OFFSET 0)"
+		if dialect == store.Postgres {
+			// One probe per arm: an OR of gram ranges over the summed
+			// relation would walk the whole gram index under a filter.
+			for i, pred := range extraPreds {
+				extraPreds[i] = "EXISTS(SELECT 1 FROM " + searchFrequencyFrom(dialect, "f") + " WHERE " + pred + " AND f.documents>0 LIMIT 1 OFFSET 0)"
+			}
+			extra = "(" + strings.Join(extraPreds, " OR ") + ")"
+		} else {
+			extra = "EXISTS(SELECT 1 FROM " + searchFrequencyFrom(dialect, "f") + " WHERE (" + strings.Join(extraPreds, " OR ") + ") AND f.documents>0 LIMIT 1 OFFSET 0)"
+		}
 	}
 
 	// Date counters come from the document frequency. For future dates,
@@ -135,7 +145,7 @@ func (c *Catalog) readStoredFrequencyTotal(ctx context.Context, arms []storedPos
 	var args []any
 	frequency := func(gram string) string {
 		args = append(args, gram)
-		return "COALESCE((SELECT " + quantity + " FROM catalog_search_frequency WHERE gram=?),0)"
+		return "COALESCE((SELECT " + quantity + " FROM " + searchFrequencyFrom(dialect, "") + " WHERE gram=?),0)"
 	}
 	totalSQL, exactSQL := frequency(coverage), frequency(exact)
 
@@ -172,7 +182,7 @@ func (c *Catalog) readStoredFrequencyTotal(ctx context.Context, arms []storedPos
 		if episode {
 			children = append(children, "episodes")
 		}
-		uncoveredChecks = append(uncoveredChecks, "EXISTS(SELECT 1 FROM catalog_search_frequency WHERE gram=? AND "+strings.Join(children, "+")+">0)")
+		uncoveredChecks = append(uncoveredChecks, "EXISTS(SELECT 1 FROM "+searchFrequencyFrom(dialect, "")+" WHERE gram=? AND "+strings.Join(children, "+")+">0)")
 		args = append(args, coverage)
 	}
 	if !shortTerm {
@@ -194,7 +204,7 @@ func (c *Catalog) readStoredFrequencyTotal(ctx context.Context, arms []storedPos
 			continue
 		}
 		future = append(future, "SELECT (SELECT p.tier FROM catalog_search_postings p WHERE p.key=t.key AND p.gram=?) AS tier "+
-			"FROM catalog_titles t WHERE t.type="+kind+" AND t.adult=0 AND t.release_known=1 AND t.released_ts>?")
+			"FROM catalog_titles t"+c.indexedBy("catalog_search_root_release_scope")+" WHERE t.type="+kind+" AND t.adult=0 AND t.release_known=1 AND t.released_ts>?")
 		args = append(args, coverage, nowUnix)
 	}
 	futureSQL := "SELECT 0 AS total,0 AS exact,0 AS named"

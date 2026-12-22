@@ -5,7 +5,6 @@ import (
 	"reflect"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
-	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
 )
 
 func (i *instance) nextUpSeries(r *http.Request, viewer *frontend.Viewer) (frontend.RatingKey, bool) {
@@ -14,7 +13,7 @@ func (i *instance) nextUpSeries(r *http.Request, viewer *frontend.Viewer) (front
 	if !explicit {
 		raw = firstLibraryParent(r)
 	}
-	key, err := ids.ParseRatingKeyGUID(raw)
+	key, err := i.resolveItemKey(r, viewer, raw)
 	if err != nil {
 		return 0, explicit
 	}
@@ -58,7 +57,7 @@ func (i *instance) seriesNextUp(r *http.Request, v *frontend.Viewer, series fron
 
 // watchOrderNextUp lets a player ask about the exact item that just played.
 func (i *instance) watchOrderNextUp(r *http.Request, v *frontend.Viewer) ([]frontend.Title, bool) {
-	key, err := ids.ParseRatingKeyGUID(firstQuery(r, "fromItemId"))
+	key, err := i.resolveItemKey(r, v, firstQuery(r, "fromItemId"))
 	if err != nil {
 		return nil, false
 	}

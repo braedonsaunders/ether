@@ -167,7 +167,7 @@ func TestHomeStampsDistinguishCatalogueChangesAndPublishedInputs(t *testing.T) {
 	}
 }
 
-func TestSharedHomeCandidatesSkipPendingAndFollowPublication(t *testing.T) {
+func TestSharedHomeCandidatesKeepPendingUntilSettledAndFollowPublication(t *testing.T) {
 	revision := uint64(1)
 	f := newFixture(func(d *testServerDeps) {
 		d.HomeCache = &testHomeCache{Revision: func(context.Context, *core.User) (experience.HomeRevision, error) {
@@ -194,7 +194,11 @@ func TestSharedHomeCandidatesSkipPendingAndFollowPublication(t *testing.T) {
 			t.Fatalf("rows=%v pending=%t err=%v, want %s pending=%t", rows, pending, err, want, wantPending)
 		}
 	}
+	// A pending set is kept, and still reported as pending, until the
+	// deferred work it lacks settles.
 	read("1", true)
+	read("1", true)
+	frontend.HomeWorkSettled()
 	read("2", false)
 	read("2", false)
 	revision++

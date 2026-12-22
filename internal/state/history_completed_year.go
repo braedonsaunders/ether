@@ -32,6 +32,10 @@ func init() {
 	store.Register(component, 1, completedYearSchema(false))
 	store.RegisterDialect(component, 1, store.Postgres,
 		"LOCK TABLE state_history,catalog_allocated_child IN SHARE ROW EXCLUSIVE MODE;"+completedYearSchema(true))
+	// The plays are projected after the server listens, in chunks of
+	// history; the triggers above roll each one up as it lands. Until the
+	// backfill is done, CompletedCounts counts the history as v0.4.1 did.
+	store.RegisterBackfill(completedYearBackfill, component, 1, completedYearChunk(false), completedYearChunk(true))
 	for _, table := range completedYearTables {
 		store.RegisterLocalTable(table)
 	}
@@ -47,6 +51,43 @@ func init() {
 			return err
 		}, nil
 	}, completedYearTables...)
+}
+
+const completedYearBackfill = "state_completed_year_backfill"
+
+// completedYearRows is the most history rows one chunk projects.
+const completedYearRows = 2000
+
+func completedYearChunk(pg bool) store.BackfillChunk {
+	project := completedYearProject(pg)
+	return func(ctx context.Context, tx *sql.Tx, cursor string) (string, bool, error) {
+		r, err := store.NextKeyRange(ctx, tx, "state_history", "state_history", "id", cursor, completedYearRows)
+		if err != nil {
+			return "", false, err
+		}
+		if pg {
+			// The history and ancestry triggers keep the projection; hold
+			// the range's plays, and the ancestry rows of their keys, still
+			// while this chunk projects them: a reparent or unallocate
+			// already written commits before the projection below reads
+			// (each statement reads afresh), and one written after waits
+			// and moves the rows this chunk wrote. A key's ancestry row is
+			// written with its allocation (saveAllocatedAncestry), before
+			// any play can name it, so no row is held for a key without one.
+			if _, err := tx.ExecContext(ctx, "SELECT 1 FROM state_history WHERE "+r.Where+" ORDER BY id FOR SHARE", r.Args...); err != nil {
+				return "", false, err
+			}
+			if _, err := tx.ExecContext(ctx, "SELECT 1 FROM catalog_allocated_child WHERE key IN (SELECT rating_key FROM state_history WHERE "+
+				r.Where+" AND completed=1) ORDER BY key FOR SHARE", r.Args...); err != nil {
+				return "", false, err
+			}
+		}
+		if _, err := tx.ExecContext(ctx, "INSERT INTO state_completed_year_event "+project(" AND "+r.Where)+
+			" ON CONFLICT(event_id) DO NOTHING", r.Args...); err != nil {
+			return "", false, err
+		}
+		return r.Next, r.Last, nil
+	}
 }
 
 func completedYearTitle(key, show string) string {
@@ -87,15 +128,7 @@ CREATE TABLE state_completed_year_count (
  user_id BIGINT NOT NULL, year INTEGER NOT NULL, movies BIGINT NOT NULL, shows BIGINT NOT NULL,
  PRIMARY KEY(user_id,year)
 );
-INSERT INTO state_completed_year_event ` + project("") + `;
-INSERT INTO state_completed_year_title
- SELECT user_id,year,title_key,COUNT(*) FROM state_completed_year_event WHERE title_key<>0 GROUP BY user_id,year,title_key;
-INSERT INTO state_completed_year_count
- SELECT user_id,year,
- SUM(CASE WHEN title_key/1000000000000000=1 THEN 1 ELSE 0 END),
- SUM(CASE WHEN title_key/1000000000000000=2 THEN 1 ELSE 0 END)
- FROM state_completed_year_title GROUP BY user_id,year;
-`)
+` + store.BackfillPending(completedYearBackfill))
 	// Update the year row first. On PostgreSQL this serializes changes to
 	// the same year before checking whether a title crossed zero plays.
 	lockYear := func(row string) string {

@@ -121,7 +121,7 @@ func (c *Client) keepPlaybackNZB(ctx context.Context, r core.Release, body []byt
 	fetchRecordFrom(ctx).downloaded()
 	// Plugin references and PostgreSQL's cross-node grab lock require the
 	// descriptor to be durable before the flight releases it.
-	if c.cacheWriter == nil || !playbackAccounting(ctx) || isPluginSearchNZB(r) || store.DialectOf(c.db) == store.Postgres {
+	if c.cacheWriter == nil || !c.playbackAccounting(ctx) || isPluginSearchNZB(r) || store.DialectOf(c.db) == store.Postgres {
 		return c.keepNZB(ctx, r, body)
 	}
 	if c.vault == nil {
@@ -370,6 +370,7 @@ func searchCacheSnapshot(results []core.Release) []core.Release {
 		r.StreamHeaders = maps.Clone(r.StreamHeaders)
 		r.AddonSubtitles = slices.Clone(r.AddonSubtitles)
 		r.IndexerSubtitles = slices.Clone(r.IndexerSubtitles)
+		r.IndexerAudioLanguages = slices.Clone(r.IndexerAudioLanguages)
 		r.DebridCached = slices.Clone(r.DebridCached)
 		r.DebridUncached = slices.Clone(r.DebridUncached)
 	}
@@ -382,12 +383,12 @@ func cacheableSearch(results []core.Release) bool {
 			return false
 		}
 		for _, link := range releaseLinks(&r) {
-			if strings.ContainsRune(*link, 0) {
+			if cacheUnsafe(*link) {
 				return false
 			}
 		}
 		for _, value := range r.StreamHeaders {
-			if strings.ContainsRune(value, 0) {
+			if cacheUnsafe(value) {
 				return false
 			}
 		}

@@ -21,7 +21,7 @@ import {
   relativeTime,
 } from "../../lib/format";
 import { plexDirectHealth, remoteHealth } from "../../lib/health";
-import { useAsync } from "../../lib/hooks";
+import { useAsync, type AsyncState } from "../../lib/hooks";
 import { phaseText } from "../../lib/startup-text";
 import type { StartupPhase } from "../../lib/ops";
 import type { UpdateStatus } from "../../lib/types";
@@ -327,25 +327,34 @@ function ManualUpdate({ s }: { s: UpdateStatus }) {
   }
 }
 
-export function UpdatesStatus({
-  savedRevision = 0,
-  onStatus,
-  openAvailableNotes = false,
-  onCloseAvailableNotes,
-}: {
-  savedRevision?: number;
-  onStatus?: (status: UpdateStatus | null) => void;
+/** The updater's status, refetched whenever `savedRevision` changes. */
+export function useUpdateStatus(savedRevision = 0) {
+  return useAsync(() => api.updateStatus(), [savedRevision]);
+}
+
+type UpdatesStatusProps = {
   openAvailableNotes?: boolean;
   onCloseAvailableNotes?: () => void;
-} = {}) {
+};
+
+/** The updater's status card, fetching its own status. */
+export function UpdatesStatus(props: UpdatesStatusProps = {}) {
+  return <UpdatesStatusView status={useUpdateStatus()} {...props} />;
+}
+
+/**
+ * The updater's status card for a status the caller loads, so the settings
+ * beside it render from the same answer in the same pass.
+ */
+export function UpdatesStatusView({
+  status,
+  openAvailableNotes = false,
+  onCloseAvailableNotes,
+}: UpdatesStatusProps & { status: AsyncState<UpdateStatus> }) {
   const app = useAppOptional();
-  const status = useAsync(() => api.updateStatus(), [savedRevision]);
   const [busy, setBusy] = useState(false);
   const [notes, setNotes] = useState<{ version: string; available?: boolean } | null>(null);
   const s = status.data;
-  useEffect(() => {
-    onStatus?.(s ?? null);
-  }, [onStatus, s]);
   const deepLinkVersion = s?.available?.version;
   const deepLinkHasNotes = Boolean(s?.available?.notes?.trim());
   useEffect(() => {

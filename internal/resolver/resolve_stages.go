@@ -286,7 +286,7 @@ func (s *Service) resolvePreferred(ctx context.Context, req core.ResolveRequest,
 	cand := candidates[index]
 	mode := s.explicitPickHealthMode(ctx, s.resolverCfg(), pin, cand.rel)
 	deferHealth := s.deferFixedUsenetHealth(ctx, req, pin, cand.rel)
-	if mode == explicitHealthOptimistic || deferHealth {
+	if (mode == explicitHealthOptimistic || deferHealth) && !cand.fetchedBesideSaved() {
 		attempt := s.fetchOptimisticUsenet(ctx, req.Title.Key, cand, trace, deferHealth)
 		if attempt.outcome == attemptReady {
 			candidates[index].rel = attempt.rel

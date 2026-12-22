@@ -2,11 +2,17 @@ package safety
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"fmt"
+	"maps"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/reqmemo"
+	"github.com/braedonsaunders/ether/internal/sharefilter"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -17,6 +23,14 @@ type titlePolicyBatch struct {
 	tags   *titlePolicyTags
 	movies labelDecisions
 	tv     labelDecisions
+}
+
+// of reports whether the batch was read for u. A viewer is often loaded
+// again during a request, so the batch matches on the viewer's id; what it
+// read does not depend on anything else of the viewer, and share labels are
+// matched against the viewer's filter when they are used (shareLabel).
+func (p titlePolicyBatch) of(u *core.User) bool {
+	return p.viewer != nil && u != nil && (p.viewer == u || p.viewer.ID == u.ID)
 }
 
 type titlePolicyTags struct {
@@ -95,7 +109,7 @@ func (s *Service) PrepareTitlePolicy(ctx context.Context, u *core.User, titles [
 	policy := s.ForUser(u)
 	share := s.compiledFor(u)
 	tags := len(policy.AllowedTags)+len(policy.ExcludedTags) != 0
-	if previous, ok := ctx.Value(titlePolicyBatchKey{s}).(titlePolicyBatch); ok && previous.viewer == u && previous.covers(titles, tags, share) {
+	if previous, ok := ctx.Value(titlePolicyBatchKey{s}).(titlePolicyBatch); ok && previous.of(u) && previous.covers(titles, tags, share) {
 		return ctx
 	}
 	batch := titlePolicyBatch{viewer: u}
@@ -130,6 +144,11 @@ func (s *Service) PrepareTitlePolicy(ctx context.Context, u *core.User, titles [
 			} else {
 				movies = append(movies, facts)
 			}
+			if t.ShowKey != 0 && t.ShowKey != t.Key {
+				// A season or episode is checked with its show, and a show
+				// has no collection of its own.
+				tv = append(tv, labelFacts{key: t.ShowKey})
+			}
 		}
 		batch.movies = s.readLabelDecisions(ctx, share.movies, movies)
 		batch.tv = s.readLabelDecisions(ctx, share.tv, tv)
@@ -137,59 +156,147 @@ func (s *Service) PrepareTitlePolicy(ctx context.Context, u *core.User, titles [
 	return context.WithValue(ctx, titlePolicyBatchKey{s}, batch)
 }
 
+// requestLabelDecisions keeps one request's label verdicts per share
+// filter, so the page's sections, rows and admission checks read each title
+// once rather than once per caller.
+type requestLabelDecisions struct {
+	mu    sync.Mutex
+	known map[labelFacts]bool
+}
+
 func (s *Service) readLabelDecisions(ctx context.Context, f compiledFilter, titles []labelFacts) labelDecisions {
 	if len(titles) == 0 || len(f.allowLabels)+len(f.denyLabels) == 0 {
 		return labelDecisions{}
 	}
 	result := labelDecisions{allowLabels: f.allowLabels, denyLabels: f.denyLabels, known: make(map[labelFacts]bool, len(titles))}
-	predicate, predicateArgs := s.taggedLabelPredicate(f)
-	query := "WITH facts(name,title_key,show_key) AS ("
-	var args []any
-	if len(titles) <= 100 {
-		values := strings.TrimSuffix(strings.Repeat("(CAST(? AS TEXT),CAST(? AS BIGINT),CAST(? AS BIGINT)),", len(titles)), ",")
-		query += "VALUES " + values
-		for _, facts := range titles {
-			args = append(args, facts.name, int64(facts.key), int64(facts.parent))
-		}
-	} else {
-		seen := make(map[labelFacts]bool, len(titles))
-		var input [][3]any
-		for _, facts := range titles {
-			if !seen[facts] {
-				seen[facts] = true
-				input = append(input, [3]any{facts.name, int64(facts.key), int64(facts.parent)})
-			}
-		}
-		encoded, _ := json.Marshal(input)
-		args = append(args, string(encoded))
-		if store.DialectOf(s.db) == store.Postgres {
-			query += `SELECT value->>0,CAST(value->>1 AS BIGINT),CAST(value->>2 AS BIGINT) FROM json_array_elements(CAST(? AS JSON))`
-		} else {
-			query += `SELECT json_extract(value,'$[0]'),json_extract(value,'$[1]'),json_extract(value,'$[2]') FROM json_each(?)`
-		}
+	var memo *requestLabelDecisions
+	if reqmemo.Active(ctx) {
+		key := fmt.Sprintf("safety:label-decisions:%p:%t:%q:%q", s, s.ownerCollectionLabels, f.allowLabels, f.denyLabels)
+		memo, _ = reqmemo.Do(ctx, key, func() (*requestLabelDecisions, error) {
+			return &requestLabelDecisions{known: make(map[labelFacts]bool)}, nil
+		})
 	}
-	args = append(args, predicateArgs...)
-	err := func() error {
-		rows, err := s.db.QueryContext(ctx, query+") SELECT name,title_key,show_key,"+predicate+" FROM facts", args...)
-		if err != nil {
-			return err
+	var missing []labelFacts
+	seen := make(map[labelFacts]bool, len(titles))
+	if memo != nil {
+		memo.mu.Lock()
+		defer memo.mu.Unlock()
+	}
+	for _, facts := range titles {
+		if seen[facts] {
+			continue
 		}
-		defer rows.Close()
-		for rows.Next() {
-			var facts labelFacts
-			var passes bool
-			if err := rows.Scan(&facts.name, &facts.key, &facts.parent, &passes); err != nil {
-				return err
+		seen[facts] = true
+		if memo != nil {
+			if passes, ok := memo.known[facts]; ok {
+				result.known[facts] = passes
+				continue
 			}
-			result.known[facts] = passes
 		}
-		return rows.Err()
-	}()
+		missing = append(missing, facts)
+	}
+	result.complete = true
+	if len(missing) == 0 {
+		return result
+	}
+	read, err := s.queryLabelDecisions(ctx, f, missing)
 	if err != nil {
-		for _, facts := range titles {
+		for _, facts := range missing {
 			result.known[facts] = false
 		}
+		result.complete = false
+		return result
 	}
-	result.complete = err == nil
+	for _, facts := range missing {
+		passes, ok := read[facts]
+		if !ok {
+			continue
+		}
+		result.known[facts] = passes
+		if memo != nil && len(memo.known) < 1<<14 {
+			memo.known[facts] = passes
+		}
+	}
 	return result
+}
+
+// labelBatchQuery keeps the JSON decoding and the live probes in one statement.
+// Sibling episodes may have different names or direct tags but use the same
+// show tag and collection key. Probe those keys once per label clause.
+func (s *Service) labelBatchQuery(f compiledFilter, facts []labelFacts) (string, []any) {
+	input := make([][3]any, 0, len(facts))
+	tagKeys := make(map[core.RatingKey]struct{}, len(facts))
+	memberKeys := make(map[core.RatingKey]struct{})
+	for _, fact := range facts {
+		input = append(input, [3]any{fact.name, int64(fact.key), int64(fact.parent)})
+		tagKeys[fact.key] = struct{}{}
+		tagKeys[fact.parent] = struct{}{}
+		if s.ownerCollectionLabels {
+			key := fact.parent
+			if key == 0 {
+				key = fact.key
+			}
+			memberKeys[key] = struct{}{}
+		}
+	}
+	encodedFacts, _ := json.Marshal(input)
+	encodedTags, _ := json.Marshal(slices.Sorted(maps.Keys(tagKeys)))
+	args := []any{string(encodedFacts), string(encodedTags)}
+
+	dialect := store.DialectOf(s.db)
+	query := "WITH facts(name,title_key,show_key) AS ("
+	keySource := `SELECT CAST(value AS BIGINT) FROM json_each(?)`
+	if dialect == store.Postgres {
+		query += `SELECT value->>0,CAST(value->>1 AS BIGINT),CAST(value->>2 AS BIGINT) FROM json_array_elements(CAST(? AS JSON))`
+		keySource = `SELECT CAST(value AS BIGINT) FROM json_array_elements_text(CAST(? AS JSON))`
+	} else {
+		query += `SELECT json_extract(value,'$[0]'),CAST(json_extract(value,'$[1]') AS BIGINT),CAST(json_extract(value,'$[2]') AS BIGINT) FROM json_each(?)`
+	}
+	query += `), requested AS MATERIALIZED (
+		SELECT name, title_key, show_key, COALESCE(NULLIF(show_key,0),title_key) AS member_key FROM facts
+	), tag_keys(key) AS (` + keySource + ")"
+	if s.ownerCollectionLabels {
+		query += ", member_keys(key) AS (" + keySource + ")"
+		encodedMembers, _ := json.Marshal(slices.Sorted(maps.Keys(memberKeys)))
+		args = append(args, string(encodedMembers))
+	}
+	var predicates []string
+	var predicateArgs []any
+	for _, part := range []struct {
+		labels []string
+		deny   bool
+	}{{f.allowLabels, false}, {f.denyLabels, true}} {
+		if len(part.labels) == 0 {
+			continue
+		}
+		ctes, binds, predicate, predicateBinds := sharefilter.CollectionLabelBatchSQL(dialect, part.labels, part.deny, s.ownerCollectionLabels)
+		query += ", " + ctes
+		args = append(args, binds...)
+		predicates = append(predicates, predicate)
+		predicateArgs = append(predicateArgs, predicateBinds...)
+	}
+	args = append(args, predicateArgs...)
+	query += " SELECT name,title_key,show_key," + strings.Join(predicates, " AND ") + " FROM requested facts"
+	return query, args
+}
+
+func (s *Service) queryLabelDecisions(ctx context.Context, f compiledFilter, facts []labelFacts) (map[labelFacts]bool, error) {
+	query, args := s.labelBatchQuery(f, facts)
+	rows, err := sharefilter.RetryLabelProbe(query, func(query string) (*sql.Rows, error) {
+		return s.db.QueryContext(ctx, query, args...)
+	})
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[labelFacts]bool, len(facts))
+	for rows.Next() {
+		var fact labelFacts
+		var passes bool
+		if err := rows.Scan(&fact.name, &fact.key, &fact.parent, &passes); err != nil {
+			return nil, err
+		}
+		out[fact] = passes
+	}
+	return out, rows.Err()
 }

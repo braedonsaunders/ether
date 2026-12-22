@@ -103,7 +103,7 @@ func (m *Manager) workingHardwareEncoder() bool {
 	if m == nil {
 		return false
 	}
-	st := m.hardware()
+	st := m.currentHardware()
 	if st == nil || st.detectErr != "" {
 		return false
 	}
@@ -189,7 +189,18 @@ func (m *Manager) recordHardwareFailure(hw core.HWAccel) bool {
 	if m.hwFailed == nil {
 		m.hwFailed = make(map[hardwareRoute]time.Time)
 	}
-	m.hwFailed[routeFor(hw)] = until
+	route := routeFor(hw)
+	previous := m.hwFailed[route]
+	m.hwFailed[route] = until
+	if !m.closed && m.opts.hardwareCachePath != "" && previous.IsZero() && m.hwDetect != nil {
+		for _, st := range m.currentHardware().devices() {
+			if routeFor(st.hw) == route {
+				m.invalidateHardwareFactsLocked()
+				m.hwDetect.faultEpoch++
+				break
+			}
+		}
+	}
 	m.mu.Unlock()
 	next, trackedChanged := m.refreshHardwareHealth()
 	return (prev != next) || trackedChanged

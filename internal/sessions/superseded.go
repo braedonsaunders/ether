@@ -220,7 +220,7 @@ func (b *Broker) finishSuperseded(ctx context.Context, entries []*brokerSession,
 				b.deps.OnEventError(err)
 			}
 		}
-		b.publish(ctx, sessionEvent("SessionStopped", old.public, nil))
+		b.publish(ctx, activePlaybackEvent("SessionStopped", old, nil))
 	}
 }
 

@@ -120,7 +120,6 @@ func postgresKeywordTriggers() string {
 		return postgresTriggerFunction(name, body) + "CREATE OR REPLACE TRIGGER " + name + " AFTER " + event + " ON " + table +
 			" REFERENCING " + transition + " TABLE AS changed FOR EACH STATEMENT EXECUTE FUNCTION " + name + "();"
 	}
-	const memberJoin = "v.scope=x.scope AND v.studio=x.studio AND v.eligible=x.eligible AND v.rating_rank=x.rating_rank"
 	const lockChangedTitles = "PERFORM 1 FROM catalog_titles WHERE key IN (SELECT k.key FROM changed k JOIN network_index_keywords w ON w.keyword=LOWER(k.keyword))" +
 		" AND type='show' ORDER BY key FOR NO KEY UPDATE;"
 	const addChangedKeywords = insertKeywordMembers + "SELECT LOWER(k.keyword)," + memberKeywordFields +
@@ -129,11 +128,6 @@ func postgresKeywordTriggers() string {
 		" USING (SELECT DISTINCT k.key,w.keyword FROM changed k JOIN network_index_keywords w ON w.keyword=LOWER(k.keyword)) x" +
 		" WHERE v.key=x.key AND v.keyword=x.keyword AND NOT EXISTS" +
 		" (SELECT 1 FROM catalog_keywords k WHERE k.key=x.key AND LOWER(k.keyword)=x.keyword);"
-	counts := func(delta string) string {
-		return "INSERT INTO network_index_keyword_counts(" + keywordDims + ",titles) SELECT " + keywordDims + "," + delta +
-			" FROM changed GROUP BY " + keywordDims +
-			" ORDER BY " + keywordDims + countKeywordUpsert
-	}
 	return row("network_keyword_watch_insert", "INSERT", "network_index_keywords", backfillKeyword(store.Postgres)) +
 		row("network_keyword_watch_delete", "DELETE", "network_index_keywords", clearKeyword) +
 		statement("network_keyword_title_insert", "INSERT", "catalog_keywords", "NEW", "IF "+hasSavedKeywords+" THEN "+lockChangedTitles+addChangedKeywords+" END IF;") +
@@ -149,12 +143,22 @@ func postgresKeywordTriggers() string {
 				" WHERE v.key=x.key AND v.scope=x.scope AND v.studio=x.studio; END IF;") +
 		row("network_keyword_member_facts", "UPDATE OF score,released_ts", "network_index_members",
 			"IF (OLD.score IS DISTINCT FROM NEW.score OR OLD.released_ts IS DISTINCT FROM NEW.released_ts) AND "+hasSavedKeywords+" THEN "+updateKeywordFacts+" END IF;") +
-		statement("network_keyword_count_insert", "INSERT", "network_index_keyword_members", "NEW", counts("COUNT(*)")+postgresKeywordMemberGenres("COUNT(*)")) +
-		statement("network_keyword_count_delete", "DELETE", "network_index_keyword_members", "OLD", counts("-COUNT(*)")+
+		statement("network_keyword_count_insert", "INSERT", "network_index_keyword_members", "NEW", keywordCountUpsert("COUNT(*)")+postgresKeywordMemberGenres("COUNT(*)")) +
+		statement("network_keyword_count_delete", "DELETE", "network_index_keyword_members", "OLD", keywordCountUpsert("-COUNT(*)")+
 			"DELETE FROM network_index_keyword_counts v USING (SELECT DISTINCT "+keywordDims+" FROM changed) x"+
-			" WHERE v.titles=0 AND v.keyword=x.keyword AND "+memberJoin+";"+postgresKeywordMemberGenres("-COUNT(*)")+
+			" WHERE v.titles=0 AND v.keyword=x.keyword AND "+keywordMemberJoin+";"+postgresKeywordMemberGenres("-COUNT(*)")+
 			"DELETE FROM "+keywordGenreTable+" v USING (SELECT DISTINCT "+keywordDims+" FROM changed) x"+
-			" WHERE v.titles=0 AND v.keyword=x.keyword AND "+memberJoin+";") + postgresKeywordGenreTriggers()
+			" WHERE v.titles=0 AND v.keyword=x.keyword AND "+keywordMemberJoin+";") + postgresKeywordGenreStatements(false)
+}
+
+const keywordMemberJoin = "v.scope=x.scope AND v.studio=x.studio AND v.eligible=x.eligible AND v.rating_rank=x.rating_rank"
+
+// keywordCountUpsert adds a statement's keyword member changes to their
+// buckets, one row per bucket in key order.
+func keywordCountUpsert(delta string) string {
+	return "INSERT INTO network_index_keyword_counts(" + keywordDims + ",titles) SELECT " + keywordDims + "," + delta +
+		" FROM changed GROUP BY " + keywordDims +
+		" ORDER BY " + keywordDims + countKeywordUpsert
 }
 
 func postgresTriggerFunction(name, body string) string {
@@ -204,6 +208,9 @@ func RegisterLibraryRuleFacets() {
 				"INSERT INTO network_index_keyword_counts SELECT " + keywordDims + ",COUNT(*) FROM network_index_keyword_members" +
 					" WHERE keyword IN (SELECT keyword FROM network_index_keywords) GROUP BY " + keywordDims,
 				backfillKeywordGenres,
+			}
+			if store.RestoreDialect(ctx) == store.Postgres {
+				steps[0] += "DELETE FROM " + keywordGenrePendingTable + ";"
 			}
 			return restoreRuleProjections(ctx, tx, tables, steps)
 		}, nil

@@ -62,9 +62,58 @@ func presenceTitleTriggers(d store.Dialect) string {
 		" FOR EACH ROW WHEN (NEW.type='show' AND " + change + ") EXECUTE FUNCTION network_presence_title();"
 }
 
+// Version 4 (#1729): the deferred trigger bumped the one epoch row at every
+// writer's commit, after the writer's other deferred work had begun, so
+// two committing catalogue writers queued on it. The marker now stays
+// until the post-commit fold moves it (FoldPresenceMarkers), and readers
+// count the markers in (network_index_presence_generation), as
+// viewer_policy_generation does.
+const pgPresenceFold = `
+DROP TRIGGER network_presence_commit ON network_index_presence_pending;
+DROP FUNCTION network_presence_commit();
+CREATE OR REPLACE FUNCTION network_presence_changed() RETURNS void LANGUAGE plpgsql AS $$ BEGIN
+ IF current_setting('ether.network_presence_changed', true) IS DISTINCT FROM 'on' THEN
+  INSERT INTO network_index_presence_pending VALUES(txid_current());
+  PERFORM set_config('ether.network_presence_changed', 'on', true);
+  PERFORM catalog_queue_commit(current_schema());
+ END IF;
+END $$;
+CREATE FUNCTION network_presence_fold(batch_limit INTEGER) RETURNS INTEGER LANGUAGE plpgsql AS $$
+DECLARE claimed BIGINT[];
+BEGIN
+ SELECT ARRAY(SELECT xid FROM network_index_presence_pending ORDER BY xid LIMIT batch_limit FOR UPDATE SKIP LOCKED) INTO claimed;
+ IF cardinality(claimed)=0 THEN
+  RETURN 0;
+ END IF;
+ DELETE FROM network_index_presence_pending WHERE xid=ANY(claimed);
+ UPDATE network_index_presence_epoch SET generation=generation+cardinality(claimed) WHERE id=1;
+ RETURN cardinality(claimed);
+END $$;
+CREATE VIEW network_index_presence_generation AS
+ SELECT id,generation+(SELECT COUNT(*) FROM network_index_presence_pending) AS generation FROM network_index_presence_epoch;
+`
+
+// PresenceFoldBatch bounds the markers one fold moves.
+const PresenceFoldBatch = 512
+
+// FoldPresenceMarkers moves committed presence markers into the epoch
+// (PostgreSQL). It reports false when the fold is not installed.
+func FoldPresenceMarkers(ctx context.Context, db *sql.DB) (int, bool, error) {
+	var installed bool
+	if err := db.QueryRowContext(ctx, `SELECT to_regproc('network_presence_fold') IS NOT NULL`).Scan(&installed); err != nil || !installed {
+		return 0, false, err
+	}
+	var n int
+	err := db.QueryRowContext(ctx, `SELECT network_presence_fold(?)`, PresenceFoldBatch).Scan(&n)
+	return n, true, err
+}
+
 func init() {
 	const epoch = "network_index_presence_epoch"
 	const pending = "network_index_presence_pending"
+	store.Register("network_index", 4, `CREATE VIEW network_index_presence_generation AS SELECT id,generation FROM network_index_presence_epoch;`)
+	store.RegisterDialect("network_index", 4, store.Postgres, pgPresenceFold)
+	store.RegisterAfterVersion("network_index", 4, "catalog_browse_invalidation", 3)
 	store.RegisterLocalTable(epoch)
 	store.RegisterLocalTable(pending)
 	// Run after the network projections are rebuilt. SQLite's projection

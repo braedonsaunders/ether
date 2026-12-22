@@ -55,6 +55,25 @@ type AutomaticBudget struct{ db *sql.DB }
 
 func NewAutomaticBudget(db *sql.DB) *AutomaticBudget { return &AutomaticBudget{db: db} }
 
+// canStartPreparedDownload is a read-only eligibility check for displaying a
+// default. Begin and Spend remain the authority when a fetch actually starts.
+func (b *AutomaticBudget) canStartPreparedDownload(ctx context.Context, viewer int64, key core.RatingKey, lang string, now time.Time, openSubtitles bool) bool {
+	if b == nil || b.db == nil {
+		return false
+	}
+	checkPause := 0
+	if openSubtitles {
+		checkPause = 1
+	}
+	var allowed bool
+	err := b.db.QueryRowContext(ctx, `SELECT NOT EXISTS (
+ SELECT 1 FROM subtitles_auto_attempts WHERE viewer_id=? AND rating_key=? AND language IN (?, '') AND (spent=1 OR retry_at>?)
+ ) AND (?=0 OR NOT EXISTS (
+ SELECT 1 FROM subtitles_auto_provider_pause WHERE provider='opensubtitles' AND until_at>?
+ ))`, viewer, int64(key), langtag.Normalize(lang), now.UnixMilli(), checkPause, now.UnixMilli()).Scan(&allowed)
+	return err == nil && allowed
+}
+
 // AutomaticAttempt is an opaque fencing token for one search attempt. It cannot
 // be constructed outside this package. A replacement search invalidates it.
 type AutomaticAttempt struct {

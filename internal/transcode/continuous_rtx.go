@@ -392,6 +392,10 @@ func (c *continuousChild) retire() {
 	}
 }
 
+// continuousDrain is how long an encoder run may take to finish its last segment
+// before the next one starts without it.
+var continuousDrain = 3 * time.Second
+
 func (c *continuousChild) drainInputsAndWait(e *continuousEncoder, targetSeq int64) {
 	if c == nil {
 		return
@@ -401,7 +405,7 @@ func (c *continuousChild) drainInputsAndWait(e *continuousEncoder, targetSeq int
 	close(c.audio)
 	c.ioWG.Wait()
 
-	deadline := time.NewTimer(3 * time.Second)
+	deadline := time.NewTimer(continuousDrain)
 	defer deadline.Stop()
 	ticker := time.NewTicker(15 * time.Millisecond)
 	defer ticker.Stop()
@@ -569,8 +573,18 @@ func (e *continuousEncoder) startOrdinaryChild(startSeq, startTick, tsOffsetTick
 	var accel core.HWAccel
 	for _, candidate := range append(hw.devices(), emptyHardwareState) {
 		accel = candidate.hw
+		if candidate == emptyHardwareState && e.req.HardwareOnly {
+			if err == nil {
+				err = errors.New("transcode: no graphics card can encode this picture")
+			}
+			break
+		}
 		enc, hardware = videoEncoder(e.req.Decision.VideoCodec, accel, hw.feat)
 		if candidate != emptyHardwareState && (!hardware || e.forceCPU || e.gpuFailover.failed[routeFor(accel)]) {
+			continue
+		}
+		if e.req.Route != "" && !pinnedEncoder(e.req.Route, enc, hardware, e.req.Decision.VideoCodec) {
+			err = fmt.Errorf("transcode: %s cannot encode %s here", e.req.Route, e.req.Decision.VideoCodec)
 			continue
 		}
 		runHW := candidate
@@ -598,6 +612,7 @@ func (e *continuousEncoder) startOrdinaryChild(startSeq, startTick, tsOffsetTick
 	if !hardware && e.gpuFailover.from.Name != "" {
 		e.forceCPU = true
 	}
+	e.req.Grant.setRoute(hardware)
 	e.gpuFailover.emit(e.m, e.req.SessionID, hw.hw, accel, enc)
 	if e.m != nil && e.m.log != nil {
 		e.m.log.Debug("continuous encoder started",
@@ -609,7 +624,7 @@ func (e *continuousEncoder) startOrdinaryChild(startSeq, startTick, tsOffsetTick
 	}
 	rtxDone := make(chan struct{})
 	close(rtxDone)
-	depth, releaseLookahead := ReserveRawLookahead(e.req.Source, 2, 8)
+	depth, releaseLookahead := ReserveRawLookahead(e.req.Source, 2, encoderLookahead(e.req.Source))
 	child := &continuousChild{
 		releaseLookahead: releaseLookahead,
 

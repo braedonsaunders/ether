@@ -214,7 +214,7 @@ type PluginLibraryDecl struct {
 
 // Options configures the Service.
 type Options struct {
-	CompileCataloguePolicy func([]core.LibraryExclusion, string) (*libraryfilter.Filter, error)
+	CompileCataloguePolicy func(context.Context, []core.LibraryExclusion, string) (*libraryfilter.Filter, error)
 	CompilePluginPolicy    func(context.Context, core.LibraryID, []core.LibraryExclusion, string) (*libraryfilter.Filter, error)
 	Logger                 *slog.Logger
 	Now                    func() time.Time
@@ -224,7 +224,7 @@ type Options struct {
 // a table that holds one row per library, never per item, so no call
 // scales with library size.
 type Service struct {
-	compileCataloguePolicy func([]core.LibraryExclusion, string) (*libraryfilter.Filter, error)
+	compileCataloguePolicy func(context.Context, []core.LibraryExclusion, string) (*libraryfilter.Filter, error)
 	compilePluginPolicy    func(context.Context, core.LibraryID, []core.LibraryExclusion, string) (*libraryfilter.Filter, error)
 	db                     *sql.DB
 	log                    *slog.Logger
@@ -257,13 +257,27 @@ func New(ctx context.Context, db *sql.DB, o Options) (*Service, error) {
 		showSpecials = value
 	}
 	s := &Service{showSpecialsDefault: showSpecials, compileCataloguePolicy: o.CompileCataloguePolicy, compilePluginPolicy: o.CompilePluginPolicy, db: db, log: o.Logger.With("component", "libraries"), now: o.Now}
-	if err := s.seedBuiltins(ctx); err != nil {
-		return nil, fmt.Errorf("libraries: seed builtins: %w", err)
-	}
-	if err := s.convertPredicates(ctx); err != nil {
+	// Both one-time steps are decided by one plain read, so a database that
+	// has done them opens no transaction for them on later starts.
+	seeded, converted, err := s.startupDone(ctx)
+	if err != nil {
 		return nil, err
 	}
+	if !seeded {
+		if err := s.seedBuiltins(ctx); err != nil {
+			return nil, fmt.Errorf("libraries: seed builtins: %w", err)
+		}
+	}
+	if !converted {
+		if err := s.convertPredicates(ctx); err != nil {
+			return nil, err
+		}
+	}
 	libs, err := s.listDB(ctx)
+	if err != nil {
+		return nil, err
+	}
+	unsaved, err := s.unsavedSources(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -271,12 +285,60 @@ func New(ctx context.Context, db *sql.DB, o Options) (*Service, error) {
 		if lib.RulesBroken {
 			s.log.Warn("broken library rules", "library_id", lib.ID, "name", lib.Name)
 		}
+		if !unsaved[lib.ID] {
+			continue
+		}
 		data, _ := json.Marshal(lib.Sources)
+		if string(data) == "[]" || string(data) == "null" {
+			continue
+		}
 		if _, err = s.db.ExecContext(ctx, `UPDATE libraries SET sources=? WHERE id=? AND sources='[]'`, string(data), int64(lib.ID)); err != nil {
 			return nil, err
 		}
 	}
 	return s, nil
+}
+
+// startupDone reports whether the built-in libraries were seeded and the
+// old predicates converted. Either step re-checks inside its transaction.
+func (s *Service) startupDone(ctx context.Context) (seeded, converted bool, err error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT k, v FROM libraries_state WHERE k IN ('defaults_seeded','visible-rules-upgrade')`)
+	if err != nil {
+		return false, false, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var k, v string
+		if err := rows.Scan(&k, &v); err != nil {
+			return false, false, err
+		}
+		switch k {
+		case "defaults_seeded":
+			seeded = true
+		case "visible-rules-upgrade":
+			converted = v == "1"
+		}
+	}
+	return seeded, converted, rows.Err()
+}
+
+// unsavedSources lists the libraries whose stored sources are still empty,
+// so their resolved sources are saved once.
+func (s *Service) unsavedSources(ctx context.Context) (map[core.LibraryID]bool, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT id FROM libraries WHERE sources='[]'`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[core.LibraryID]bool{}
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out[core.LibraryID(id)] = true
+	}
+	return out, rows.Err()
 }
 
 // Generation changes on every library mutation; it feeds
@@ -312,6 +374,15 @@ func (s *Service) changed() {
 }
 
 func (s *Service) seedBuiltins(ctx context.Context) error {
+	// Seeding is recorded once; a database that has the marker is done.
+	var seeded bool
+	err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM libraries_state WHERE k='defaults_seeded')`).Scan(&seeded)
+	if err != nil {
+		return err
+	}
+	if seeded {
+		return nil
+	}
 	now := s.now().Unix()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -412,17 +483,17 @@ func nextID(ctx context.Context, tx *sql.Tx) (core.LibraryID, error) {
 
 // compileCatalogueRules uses the exact bound serving compiler when wired by
 // the app. Standalone stores can still validate the portable rule language.
-func (s *Service) compileCatalogueRules(rules []core.LibraryExclusion, fallback string) (*libraryfilter.Filter, error) {
+func (s *Service) compileCatalogueRules(ctx context.Context, rules []core.LibraryExclusion, fallback string) (*libraryfilter.Filter, error) {
 	var (
 		f   *libraryfilter.Filter
 		err error
 	)
 	if s.compileCataloguePolicy != nil {
-		f, err = s.compileCataloguePolicy(rules, fallback)
+		f, err = s.compileCataloguePolicy(ctx, rules, fallback)
 	} else {
 		f, err = libraryfilter.CompilePolicy(rules, fallback)
 	}
-	if debuggate.Enabled(context.Background(), s.log) {
+	if debuggate.Enabled(ctx, s.log) {
 		s.log.Debug("libraries: compiled catalogue rules", "rules", len(rules), "outcome", logredact.ErrorKind(err))
 	}
 	return f, err

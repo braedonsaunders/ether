@@ -250,7 +250,7 @@ func (a *App) sharedPersonalArtworkItem(ctx context.Context, viewer *core.User, 
 	if _, _, err := a.authorizePersonalLibrary(ctx, active, title.LibraryID, false, false); err != nil {
 		return nil, err
 	}
-	if !experience.TitleAllowed(a.safety, active, &title) {
+	if !experience.TitleAllowedContext(ctx, a.safety, active, &title) {
 		return nil, core.ErrNotFound
 	}
 	return &title, nil
@@ -281,7 +281,7 @@ func (a *App) personalPlayableTitle(ctx context.Context, viewer *core.Viewer, ke
 		return nil, localmedia.PersonalItem{}, localmedia.File{}, core.ErrNotFound
 	}
 	title := personalItemTitle(item)
-	if !experience.TitleAllowed(a.safety, active, &title) {
+	if !experience.TitleAllowedContext(ctx, a.safety, active, &title) {
 		return nil, localmedia.PersonalItem{}, localmedia.File{}, core.ErrNotFound
 	}
 	return &title, item, file, nil
@@ -314,7 +314,7 @@ func (a *App) readPersonalPoster(ctx context.Context, viewer *core.User, fileID 
 		return nil, "", err
 	}
 	title := personalItemTitle(item)
-	if !experience.TitleAllowed(a.safety, active, &title) {
+	if !experience.TitleAllowedContext(ctx, a.safety, active, &title) {
 		return nil, "", core.ErrNotFound
 	}
 

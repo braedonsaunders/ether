@@ -79,17 +79,18 @@ func playedProbe(runtime time.Duration, size int64) core.MediaInfo {
 const playedSubtitles = 2
 
 type playedLab struct {
-	dir    string
-	cfg    config.Config
-	title  core.Title
-	idx    *etheLabIndexer
-	engine *playedEngine
-	f      *fixture
-	rs     *resolver.Service
-	mgr    *playback.Manager
-	db     *sql.DB
-	probe  func(time.Duration, int64) core.MediaInfo
-	clock  atomic.Int64 // manager and resolver time, unix nanoseconds
+	dir      string
+	cfg      config.Config
+	title    core.Title
+	idx      *etheLabIndexer
+	engine   *playedEngine
+	f        *fixture
+	rs       *resolver.Service
+	mgr      *playback.Manager
+	db       *sql.DB
+	probe    func(time.Duration, int64) core.MediaInfo
+	clock    atomic.Int64 // manager and resolver time, unix nanoseconds
+	timeline atomic.Int64
 }
 
 func (x *playedLab) now() time.Time { return time.Unix(0, x.clock.Load()) }
@@ -150,6 +151,7 @@ func (x *playedLab) open(t *testing.T) {
 	// Profile selection is wired as in internal/app/build_playback.go.
 	x.mgr, err = playback.New(playback.Deps{
 		Catalog: x.f.catalog, State: watch, Resolver: x.rs, Engine: x.engine, Transcoder: x.f.trans, DB: x.db, Logger: quiet,
+		Timeline: func(playback.TimelineEvent) { x.timeline.Add(1) },
 		SelectTitleProfile: func(c core.ClientCaps, u *core.User, k core.RatingKey) core.QualityProfile {
 			return x.rs.ProfileForTitle(context.Background(), c, u, &core.Title{Key: k})
 		},
@@ -210,7 +212,14 @@ func (x *playedLab) drainWarm(t *testing.T) {
 
 func (x *playedLab) request(t *testing.T, target, remoteAddr string, extra ...string) *httptest.ResponseRecorder {
 	t.Helper()
-	req := httptest.NewRequest(http.MethodGet, target, nil)
+	req := playedRequest(http.MethodGet, target, remoteAddr, extra...)
+	rec := httptest.NewRecorder()
+	x.f.srv.ServeHTTP(rec, req)
+	return rec
+}
+
+func playedRequest(method, target, remoteAddr string, extra ...string) *http.Request {
+	req := httptest.NewRequest(method, target, nil)
 	req.RemoteAddr = remoteAddr
 	for k, v := range playedAndroid {
 		req.Header.Set(k, v)
@@ -219,9 +228,7 @@ func (x *playedLab) request(t *testing.T, target, remoteAddr string, extra ...st
 		req.Header.Set(extra[i], extra[i+1])
 	}
 	req.Header.Set("X-Plex-Token", ownerToken)
-	rec := httptest.NewRecorder()
-	x.f.srv.ServeHTTP(rec, req)
-	return rec
+	return req
 }
 
 // detailSubs renders GET /library/metadata/{key} and counts the subtitle
@@ -272,15 +279,21 @@ func (x *playedLab) detailSubs(t *testing.T, remoteAddr string) int {
 	return subs
 }
 
-// play sends the Plex decision for this device, then stops the session the
-// way a client leaving the player does, so SessionFor no longer answers.
-func (x *playedLab) play(t *testing.T, remoteAddr string, query url.Values) {
-	t.Helper()
+const playedStopPath = "/video/:/transcode/universal/stop?session=played-play"
+
+func (x *playedLab) decisionPath(query url.Values) string {
 	q := url.Values{"path": {"/library/metadata/" + x.title.Key.String()}, "session": {"played-play"}, "protocol": {"dash"}, "directPlay": {"0"}, "directStream": {"1"}, "hasMDE": {"1"}, "mediaIndex": {"0"}, "partIndex": {"0"}, "offset": {"0"}}
 	for k, v := range query {
 		q[k] = v
 	}
-	rec := x.request(t, "/video/:/transcode/universal/decision?"+q.Encode(), remoteAddr)
+	return "/video/:/transcode/universal/decision?" + q.Encode()
+}
+
+// play sends the Plex decision for this device, then stops the session the
+// way a client leaving the player does, so SessionFor no longer answers.
+func (x *playedLab) play(t *testing.T, remoteAddr string, query url.Values) {
+	t.Helper()
+	rec := x.request(t, x.decisionPath(query), remoteAddr)
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "generalDecisionCode") {
 		t.Fatalf("decision %d: %s", rec.Code, rec.Body.String())
 	}
@@ -288,10 +301,102 @@ func (x *playedLab) play(t *testing.T, remoteAddr string, query url.Values) {
 	if len(sessions) != 1 {
 		t.Fatalf("decision admitted %d sessions", len(sessions))
 	}
-	x.mgr.Stop(sessions[0].ID)
+	if rec := x.request(t, playedStopPath, remoteAddr); rec.Code != http.StatusOK {
+		t.Fatalf("stop %d: %s", rec.Code, rec.Body.String())
+	}
 	if _, ok := x.mgr.SessionFor(ownerUser.ID, playedAndroid["X-Plex-Client-Identifier"], x.title.Key); ok {
 		t.Fatal("stopped session still answers SessionFor")
 	}
+}
+
+func TestDecisionTrackEvidenceRequiresSuccessfulGetAndExplicitStop(t *testing.T) {
+	for _, outcome := range []string{"explicit stop", "internal cleanup", "generic stop", "HEAD decision", "HEAD stop", "failed response", "canceled response"} {
+		t.Run(outcome, func(t *testing.T) {
+			x := newPlayedLab(t, 0, playedLowBitrate)
+			x.detailSubs(t, playedLAN)
+			req := playedRequest(http.MethodGet, x.decisionPath(nil), playedLAN)
+			if outcome == "HEAD decision" {
+				req.Method = http.MethodHead
+			}
+			ctx, cancel := context.WithCancel(req.Context())
+			defer cancel()
+			rec := &playedDecisionResponse{
+				ResponseRecorder: httptest.NewRecorder(),
+				fail:             outcome == "failed response",
+			}
+			if outcome == "canceled response" {
+				rec.cancel = cancel
+			}
+			x.f.srv.ServeHTTP(rec, req.WithContext(ctx))
+			if rec.Code != http.StatusOK {
+				t.Fatalf("decision %d: %s", rec.Code, rec.Body.String())
+			}
+			if point, err := x.mgr.ResumePoint(t.Context(), ownerUser.ID, x.title.Key); err != nil || point != nil {
+				t.Fatalf("decision alone saved a resume source: %v, %v", point != nil, err)
+			}
+
+			switch outcome {
+			case "HEAD decision":
+				if rec := x.request(t, playedStopPath, playedLAN); rec.Code != http.StatusNotFound {
+					t.Fatalf("HEAD created a binding for stop: %d %s", rec.Code, rec.Body.String())
+				}
+			case "HEAD stop":
+				head := httptest.NewRecorder()
+				x.f.srv.ServeHTTP(head, playedRequest(http.MethodHead, playedStopPath, playedLAN))
+				if head.Code != http.StatusOK {
+					t.Fatalf("HEAD stop status %d", head.Code)
+				}
+			case "internal cleanup":
+				sessions := x.mgr.Sessions()
+				if len(sessions) != 1 {
+					t.Fatalf("decision admitted %d sessions", len(sessions))
+				}
+				x.mgr.Stop(sessions[0].ID)
+			case "generic stop":
+				access := x.f.srv.plexAccess(&Request{User: &ownerUser, ClientID: playedAndroid["X-Plex-Client-Identifier"]})
+				if err := x.f.srv.broker().Stop(t.Context(), access, "played-play"); err != nil {
+					t.Fatal(err)
+				}
+			default:
+				if rec := x.request(t, playedStopPath, playedLAN); rec.Code != http.StatusOK {
+					t.Fatalf("stop %d: %s", rec.Code, rec.Body.String())
+				}
+			}
+
+			x.age(7 * time.Hour)
+			x.restart(t)
+			_, id, ok := x.mgr.ResumedTracks(t.Context(), &ownerUser, x.title.Key, x.detailCaps(false))
+			if want := outcome == "explicit stop"; ok != want || want && id != "rel-1080" {
+				t.Fatalf("remembered tracks after restart = %q, %v, want hit %v", id, ok, want)
+			}
+			if _, _, ok := x.mgr.ResumedTracks(t.Context(), &friendUser, x.title.Key, x.detailCaps(false)); ok {
+				t.Fatal("decision tracks crossed viewers")
+			}
+			status, err := x.f.srv.state().Get(t.Context(), ownerUser.ID, x.title.Key)
+			if err != nil || status.ViewOffset != 0 || status.ViewCount != 0 || !status.LastViewedAt.IsZero() {
+				t.Fatalf("decision changed watch history: %+v, %v", status, err)
+			}
+			if outcome == "explicit stop" && x.timeline.Load() != 0 {
+				t.Fatal("decision and stop published a playback timeline without delivery")
+			}
+		})
+	}
+}
+
+type playedDecisionResponse struct {
+	*httptest.ResponseRecorder
+	cancel context.CancelFunc
+	fail   bool
+}
+
+func (w *playedDecisionResponse) Write(p []byte) (int, error) {
+	if w.fail {
+		return 0, io.ErrClosedPipe
+	}
+	if w.cancel != nil {
+		w.cancel()
+	}
+	return w.ResponseRecorder.Write(p)
 }
 
 // detailCaps are the caps the Plex server derives for this device's detail

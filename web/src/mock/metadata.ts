@@ -1632,7 +1632,10 @@ const mockRatings = [
 ];
 
 /** Offline editing fixtures. Production previews always use the Go renderer. */
-export function createMetadataMock(posters: () => PosterProviderConfig | undefined) {
+export function createMetadataMock(
+  posters: () => PosterProviderConfig | undefined,
+  fanartConfigured: () => boolean,
+) {
   let overlays = applyPresetById(normalizeOverlays({}), "frosted_notch");
   let cache: OverlayCacheStats = {
     memoryHits: 142,
@@ -1726,6 +1729,7 @@ export function createMetadataMock(posters: () => PosterProviderConfig | undefin
         sources: [
           source("tmdb", "TMDB", true),
           source("tvdb", "TVDB", false, "TheTVDB"),
+          source("fanart", "Fanart.tv", fanartConfigured()),
           source(
             "owner",
             "Your posters",
@@ -1740,6 +1744,18 @@ export function createMetadataMock(posters: () => PosterProviderConfig | undefin
           source("plugin:film-society", "Film Society", true),
         ],
       } satisfies PosterSourceRegistry);
+    }
+    if (path === "/discovery/overlays/fonts") {
+      return json({
+        fonts: [
+          { id: "inter", label: "Inter", licence: "OFL-1.1" },
+          { id: "barlowcondensed", label: "Barlow Condensed", licence: "OFL-1.1" },
+          { id: "montserrat", label: "Montserrat", licence: "OFL-1.1" },
+          { id: "oswald", label: "Oswald", licence: "OFL-1.1" },
+          { id: "rubik", label: "Rubik", licence: "OFL-1.1" },
+          { id: "spacegrotesk", label: "Space Grotesk", licence: "OFL-1.1" },
+        ],
+      });
     }
     if (path === "/discovery/overlays/settings") {
       if (method === "PUT") overlays = normalizeOverlays(body as Overlays);

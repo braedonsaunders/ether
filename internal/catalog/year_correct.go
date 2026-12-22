@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/perftrace"
 	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/tmdb"
 )
@@ -330,7 +331,8 @@ func (c *Catalog) checkMovieYears(keys []any) {
 	// Only the key is a predicate: with type or year_source in the
 	// WHERE clause SQLite's planner may walk a type index (every movie)
 	// instead of seeking the page's keys. The rest is decided here.
-	rows, err := c.db.QueryContext(context.Background(), `SELECT key, type, year_source, detail, released_ts FROM catalog_titles WHERE key IN (`+placeholders(len(keys))+`)`, keys...)
+	ctx := perftrace.WithOrigin(context.Background(), "catalogue year correction")
+	rows, err := c.db.QueryContext(ctx, `SELECT key, type, year_source, detail, released_ts FROM catalog_titles WHERE key IN (`+placeholders(len(keys))+`)`, keys...)
 	if err != nil {
 		return
 	}
@@ -345,7 +347,7 @@ func (c *Catalog) checkMovieYears(keys []any) {
 	}
 	rows.Close()
 	for _, key := range pending {
-		if c.yearAhead == nil || c.yearInflightN.Load() >= yearFetchSlots || !c.startYearFetch(context.Background(), key) {
+		if c.yearAhead == nil || c.yearInflightN.Load() >= yearFetchSlots || !c.startYearFetch(ctx, key) {
 			c.enqueueMovieYear(key)
 		}
 	}

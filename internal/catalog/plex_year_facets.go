@@ -10,7 +10,7 @@ import (
 // YearFacets returns distinct year or decade labels in descending order.
 func (c *Catalog) YearFacets(ctx context.Context, f core.Filter, facet string) ([]core.FacetValue, error) {
 	f = c.viewerPaging(ctx, f)
-	where, args, err := c.browseWhere(f)
+	where, args, err := c.browseWhere(ctx, f)
 	if err != nil {
 		return nil, err
 	}

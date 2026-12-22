@@ -20,6 +20,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/catalog"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/debrid"
@@ -78,6 +79,9 @@ type Deps struct {
 	ConfigGeneration func() uint64
 	// ReportDiscoveryDemand forwards coalesced viewer demand to the leader.
 	ReportDiscoveryDemand func(context.Context)
+	// ReportSeasonRevisit tells the leader that a followed season's next
+	// look was scheduled on this node (WakeSeasonRevisits there).
+	ReportSeasonRevisit func(context.Context)
 	// Pace is the least time between two background requests to one
 	// indexer (zero: no spacing), keeping feed and verification traffic paced.
 	Pace time.Duration
@@ -97,7 +101,6 @@ type Service struct {
 	verdictStop          context.CancelFunc
 	visibilityMu         sync.Mutex
 	visibilityRevision   uint64
-	visibilityCache      map[visibilityKey]visibilityEntry
 	discoveryPending     map[core.RatingKey]core.Title // guarded by visibilityMu
 	discoveryPublishing  bool                          // guarded by visibilityMu
 	bgCtx                context.Context
@@ -121,8 +124,12 @@ type Service struct {
 	revealInFlight       map[core.RatingKey]bool
 	revealChecked        map[core.RatingKey]time.Time
 	revealRuns           []time.Time
+	revisitWake          chan struct{}
+	revisitReady         atomic.Bool
+	revisitWritten       map[core.RatingKey]revisitWrite // guarded by revealMu
 	gateRev              atomic.Uint64
 	gateSeedWork         lifecycle.Activity
+	seasonRevealWork     lifecycle.Activity
 	gateSeeds            map[string]gateSeedState // guarded by visibilityMu
 	lastVerifyPolicy     string
 	carryReview          gateCarryReview // guarded by runMu
@@ -161,12 +168,15 @@ func New(d Deps) (*Service, error) {
 		log:          d.Logger,
 		verdictQueue: verdictQueue{behind: true},
 		wake:         make(chan struct{}, 1),
+		revisitWake:  make(chan struct{}, 1),
 	}
 	// Grandfather the existing catalogue once. The boundary stays fixed so
 	// an episode covered by this policy never becomes visible by ageing out.
 	cutoff := initialEpisodeGateCutoff(s.now()).Unix()
-	_, _ = d.DB.Exec(`INSERT INTO availability_episode_gate(id,cutoff_ts) VALUES(1,?) ON CONFLICT(id) DO NOTHING`, cutoff)
-	_ = d.DB.QueryRow(`SELECT cutoff_ts FROM availability_episode_gate WHERE id=1`).Scan(&cutoff)
+	if err := d.DB.QueryRow(`SELECT cutoff_ts FROM availability_episode_gate WHERE id=1`).Scan(&cutoff); errors.Is(err, sql.ErrNoRows) {
+		_, _ = d.DB.Exec(`INSERT INTO availability_episode_gate(id,cutoff_ts) VALUES(1,?) ON CONFLICT(id) DO NOTHING`, cutoff)
+		_ = d.DB.QueryRow(`SELECT cutoff_ts FROM availability_episode_gate WHERE id=1`).Scan(&cutoff)
+	}
 	s.episodeGateCutoff = time.Unix(cutoff, 0)
 	s.bgCtx, s.bgStop = context.WithCancel(context.Background())
 	s.verdictCtx, s.verdictStop = context.WithCancel(context.Background())
@@ -461,7 +471,7 @@ func (s *Service) needsPlayableGate(t core.Title, now time.Time, cfg config.Avai
 		if cfg.ModeFor(hiddenMovies) != config.ModePlayable || cfg.DisableMovieEvidenceGate {
 			return false
 		}
-		if cfg.DigitalDateEvidence && !t.HomeReleased.IsZero() && !catalogHomeReleaseAdmission(t.HomeReleased, cfg.HomeReleaseOffsetDays).After(now) {
+		if cfg.DigitalDateEvidence && !t.HomeReleased.IsZero() && !catalog.HomeReleaseAdmission(t.HomeReleased, cfg.HomeReleaseOffsetDays).After(now) {
 			return false
 		}
 		return evidenceWindow(t, now, cfg)
@@ -534,6 +544,9 @@ func (s *Service) noteDiscoveryDemand() {
 }
 
 func (s *Service) Run(ctx context.Context) {
+	if done := s.startSeasonRevisits(ctx); done != nil {
+		defer func() { <-done }()
+	}
 	timer := time.NewTimer(0)
 	defer timer.Stop()
 	for {
@@ -1251,7 +1264,10 @@ func (s *Service) Candidates(ctx context.Context, t *core.Title) []core.Release 
 // excludes mere observations. A positive cache verdict can also qualify a
 // torrent; actual playback readiness is checked separately by the resolver.
 func (s *Service) VersionCandidates(ctx context.Context, t *core.Title) []core.Release {
-	return s.candidates(ctx, t.Key, "", 24, true)
+	if out, ok := s.versionCandidatesFromPage(ctx, t.Key); ok {
+		return out
+	}
+	return s.candidates(ctx, t.Key, "", versionCandidateLimit, true)
 }
 
 // Candidate finds a persisted copy for a replayed explicit release selection.
@@ -1275,21 +1291,23 @@ func (s *Service) candidates(ctx context.Context, key core.RatingKey, id string,
 	}
 	if versions {
 		policy := s.policy()
-		filter += ` AND ((a.state='verified' AND a.policy=? AND a.verified_at>0) OR
+		filter += ` AND ((` + versionCandidateVerified + `) OR
 			(a.protocol='torrent' AND EXISTS (
 				SELECT 1 FROM catalog_release_evidence ev
-				WHERE ev.rating_key=a.rating_key AND ev.release_id=a.id AND ev.source_id=a.source_id
-				AND ev.policy=? AND ev.cached=1 AND ev.cache_until>? AND ev.info_hash<>''
+				WHERE ` + versionCandidateEvidence + `
 			)))`
 		args = append(args, policy, policy, s.now().Unix())
 	}
-	allowed := []string{"(source_id='probe' AND generation='probe')"}
-	for _, feed := range s.feedSources() {
-		allowed = append(allowed, "(source_id=? AND generation=?)")
-		args = append(args, feed.ID, feed.Generation)
-	}
+	allowed, args := candidateSourceFilter("", s.candidateSources(), args)
 	args = append(args, limit)
-	rows, err := s.db.QueryContext(ctx, `SELECT a.payload FROM availability_releases a WHERE `+filter+` AND (`+strings.Join(allowed, " OR ")+`) ORDER BY a.verified_at DESC,a.last_seen DESC LIMIT ?`, args...)
+	order := `a.verified_at DESC,a.last_seen DESC`
+	if versions {
+		// The bounded set must not rotate when a recheck refreshes
+		// verified_at or a search refreshes last_seen: the oldest saved
+		// copies stay in it, and the id breaks every tie.
+		order = versionCandidateOrder
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT a.payload FROM availability_releases a WHERE `+filter+` AND `+allowed+` ORDER BY `+order+` LIMIT ?`, args...)
 	if err != nil {
 		return nil
 	}

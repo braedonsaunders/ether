@@ -50,13 +50,13 @@ func (s *Service) Variants(ctx context.Context, req core.ResolveRequest, max int
 	if err == nil {
 		versions = s.cacheDetailVariants(req, max, false, versions)
 		if req.ResumePlayback {
-			s.presentResumeAuto(req, versions)
+			s.presentResumeAuto(ctx, req, versions)
 		}
 	}
 	if err == nil {
 		versions = s.withMoreVersions(ctx, req, versions)
 		versions = s.presentResolvedAuto(ctx, req, versions)
-		versions = limitVersions(labelEditionAuto(versions), max)
+		versions = limitVersions(labelEditionAuto(versions, positionalMenu(req)), max)
 	}
 	return versions, err
 }
@@ -76,7 +76,7 @@ func (s *Service) variants(ctx context.Context, req core.ResolveRequest, max int
 	profile := dec.profile
 	sreq := s.cachedSearchRequest(req.Title)
 	results, ok := s.peekSearchCache(searchCacheKey(sreq))
-	titleVC := s.viewerTitleChoiceForResolve(req, nil)
+	titleVC := s.viewerTitleChoiceForResolve(ctx, req, nil)
 	showVC := s.viewerShowChoiceForResolve(req)
 	ownerPin, hasOwnerPin := s.PinFor(req.Title.Key)
 	if req.Client.Download {
@@ -120,8 +120,8 @@ func (s *Service) variants(ctx context.Context, req core.ResolveRequest, max int
 		}
 	}
 	langVersions := s.languageVersionLanguages(profile, req.User)
-	strict = s.menuAudioCandidates(clearIdentityVariants(strict), langVersions, req.Title)
-	pool = s.menuAudioCandidates(clearIdentityVariants(pool), langVersions, req.Title)
+	strict = s.menuAudioCandidates(ctx, clearIdentityVariants(strict), langVersions, req.Title)
+	pool = s.menuAudioCandidates(ctx, clearIdentityVariants(pool), langVersions, req.Title)
 	stereo, pool := splitStereoCandidates(pool)
 	autoStrict := s.autoVersionCandidates(req.Client, profile, strict)
 	_, strict = splitStereoCandidates(strict)
@@ -144,7 +144,7 @@ func (s *Service) variants(ctx context.Context, req core.ResolveRequest, max int
 	}
 	autoRemembered := false
 	if titleVC != nil || showVC != nil {
-		if picked, remembered := s.slotAutoWithSource(req, autoStrict, titleVC, showVC); remembered && picked.ID != "" {
+		if picked, remembered := s.slotAutoWithSource(ctx, req, autoStrict, titleVC, showVC); remembered && picked.ID != "" {
 			autoRel, autoRemembered = picked, true
 		}
 	}
@@ -155,7 +155,7 @@ func (s *Service) variants(ctx context.Context, req core.ResolveRequest, max int
 	_, perSource := rcfg.SourceVersionPlan()
 	configured := perSource || rcfg.AlternativesPerResolution
 	if configured {
-		vs = s.slotPlanVariants(req, profile, max, langVersions, pool, autoRel, titleVC, wanted, pickLangs)
+		vs = s.slotPlanVariants(ctx, req, profile, max, langVersions, pool, autoRel, titleVC, wanted, pickLangs)
 	} else {
 		vs = pickVariants(req.Title, req.Client, profile, autoRel, pool, strict, s.sameQualityAlternatives(), max, allowTaller, wanted)
 	}
@@ -201,7 +201,7 @@ func (s *Service) variants(ctx context.Context, req core.ResolveRequest, max int
 		}
 		if found {
 			identity := s.localEpisodeIdentity(ctx, req.Title, sreq, results)
-			info, _ := s.probedMediaFor(r)
+			info, _ := s.probedMediaIn(ctx, r)
 			layout := releaseparse.StereoLayout(r, "", info)
 			if (releaseparse.IsStereo(layout) && !releaseparse.AutoStereo(layout, profile.ThreeDMode, req.Client)) || identity.reject(r, req.Title, s.withBroadcastEpisodes(ctx, sreq, []core.Release{r})) != "" || (identity.ambiguous(r, req.Title, sreq) && (len(strict) == 0 || !strict[0].identityWeak)) {
 				played = ""
@@ -214,10 +214,10 @@ func (s *Service) variants(ctx context.Context, req core.ResolveRequest, max int
 	}
 	// Every client version picker gets the same honest preference shortfall.
 	if !configured {
-		vs = s.insertLanguageVersions(req, vs, pool, langVersions, profile, allowTaller, wanted, max, pickLangs)
+		vs = s.insertLanguageVersions(ctx, req, vs, pool, langVersions, profile, allowTaller, wanted, max, pickLangs)
 	}
 	for i := range vs {
-		if info, ok := s.probedMediaFor(vs[i].Release); ok {
+		if info, ok := s.probedMediaIn(ctx, vs[i].Release); ok {
 			if lang, isPick := pickLangs[vs[i].Release.ID]; isPick {
 				info = releasepolicy.MarkDefaultAudioLanguage(info, lang)
 			}
@@ -1004,19 +1004,30 @@ func estimateAudioLanguages(info core.ReleaseInfo, original, sourceLang string) 
 
 // estimatedDefaultAudio is the position in langs that playback would pick:
 // the first wanted language that matches a stream, otherwise the original
-// language, otherwise the first. -1 when langs is empty.
+// language, otherwise the first. An exact region beats a regional fallback
+// for the same preference. Returns -1 when langs is empty.
 func estimatedDefaultAudio(langs, wanted []string, original string) int {
-	for _, w := range wanted {
+	pick := func(want string) int {
+		fallback := -1
 		for i, l := range langs {
-			if releaseparse.LanguageMatch(l, w) != releaseparse.LanguageNoMatch {
+			switch releaseparse.LanguageMatch(l, want) {
+			case releaseparse.LanguageExactMatch:
 				return i
+			case releaseparse.LanguageBaseMatch:
+				if fallback < 0 {
+					fallback = i
+				}
 			}
 		}
+		return fallback
 	}
-	for i, l := range langs {
-		if releaseparse.LanguageMatch(l, original) != releaseparse.LanguageNoMatch {
+	for _, w := range wanted {
+		if i := pick(w); i >= 0 {
 			return i
 		}
+	}
+	if i := pick(original); i >= 0 {
+		return i
 	}
 	if len(langs) > 0 {
 		return 0

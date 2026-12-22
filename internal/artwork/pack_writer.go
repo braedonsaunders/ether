@@ -169,6 +169,7 @@ func (v *packStore) writeQueuedBatch(ctx context.Context, batch []*packWrite) {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	err := v.putBatch(ctx, batch, false)
+	v.markDirty()
 	if err != nil {
 		v.log.Debug("could not persist queued artwork", "error", err)
 		// A disk-full or pack error can block an append without making a

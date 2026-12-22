@@ -80,6 +80,10 @@ func toExtraClip(e extras.Extra) frontend.ExtraClip {
 		Size:        e.Size,
 		Duration:    e.Duration,
 		Source:      e.Source,
+		Container:   e.Container,
+		VideoCodec:  e.VideoCodec,
+		AudioCodec:  e.AudioCodec,
+		BitrateKbps: e.BitrateKbps,
 	}
 }
 
@@ -139,6 +143,10 @@ func (s extraSurface) Resolve(ctx context.Context, e frontend.ExtraClip) (fronte
 			Size:        e.Size,
 			Duration:    e.Duration,
 			Source:      e.Source,
+			Container:   e.Container,
+			VideoCodec:  e.VideoCodec,
+			AudioCodec:  e.AudioCodec,
+			BitrateKbps: e.BitrateKbps,
 		}
 	}
 	cached, err := s.extras.CacheExtra(ctx, clip)
@@ -364,7 +372,7 @@ func (s subtitleSurface) Search(ctx context.Context, viewer *core.Viewer, device
 			ID: strconv.FormatInt(candidate.FileID, 10), Language: lang, Name: name,
 			Provider: provider, Format: "srt", Author: candidate.Uploader, Downloads: candidate.DownloadCount,
 			Rating: candidate.Ratings, HearingImpaired: candidate.HearingImp, Forced: candidate.Forced,
-			HashMatch: candidate.HashMatch, AITranslated: candidate.AITranslated,
+			HashMatch: candidate.HashMatch, AITranslated: candidate.AITranslated, MachineTranslated: candidate.MachineTranslated,
 		})
 	}
 	return out, nil

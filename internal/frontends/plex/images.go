@@ -249,7 +249,7 @@ func (s *Server) serveItemImage(w http.ResponseWriter, r *http.Request, key fron
 			r = r.WithContext(context.WithValue(r.Context(), musicCoverPhotoKey{}, true))
 		}
 	}
-	if tag, ok := strings.CutPrefix(stamp, artworkChoicePrefix); ok && (element == "thumb" || element == "art") {
+	if tag, ok := strings.CutPrefix(stamp, artworkChoicePrefix); ok && (element == "thumb" || element == "art" || element == "clearLogo") {
 		s.serveArtworkChoice(w, r, key, element, tag)
 		return
 	}
@@ -263,18 +263,46 @@ func (s *Server) serveItemImage(w http.ResponseWriter, r *http.Request, key fron
 		switch element {
 		case "poster", "thumb":
 			kind = frontend.ImagePoster
+			if key.Kind() == frontend.KindEpisode {
+				kind = frontend.ImageStill
+			}
 		case "art", "background":
 			kind = frontend.ImageBackdrop
+		case "clearLogo", "logo":
+			kind = frontend.ImageLogo
 		}
 		if kind != "" {
 			ctx := r.Context()
-			if key.IsTitleKey() {
+			var title *frontend.Title
+			if key.IsTitleKey() || key.Kind() == frontend.KindSeason || key.Kind() == frontend.KindEpisode {
 				t, err := catalog.StoredTitle(ctx, key)
 				if err == nil && t != nil && t.Key == key {
+					title = t
 					ctx = frontend.WithArtworkTitle(ctx, t)
 				}
 			}
-			if data, ct, err := reader.OwnerArtwork(ctx, frontend.ArtworkRequest{Viewer: FromContext(r.Context()).User, Item: key}, kind); err == nil {
+			pr := FromContext(ctx)
+			req := frontend.ArtworkRequest{Viewer: pr.User, Item: key}
+			d := s.discovery()
+			if policy, ok := reader.(frontend.ArtworkPosterOrdering); ok && policy.UsesOrderedPosters() &&
+				kind == frontend.ImagePoster && title != nil && !key.IsPluginKey() &&
+				(title.Type == frontend.TypeMovie || title.Type == frontend.TypeShow) && d != nil &&
+				d.SelectArtwork(ctx, pr.User, title, pr.Language).PosterVersion != "" {
+				s.serveDiscoveryPoster(w, r, key, "poster", pr.Language)
+				return
+			}
+			data, ct, err := reader.OwnerArtwork(ctx, req, kind)
+			if err != nil && kind == frontend.ImageStill {
+				data, ct, err = reader.OwnerArtwork(ctx, req, frontend.ImagePoster)
+			}
+			if err == nil {
+				if d != nil && (kind == frontend.ImagePoster || kind == frontend.ImageStill) &&
+					d.SelectArtwork(ctx, req.Viewer, title, pr.Language).Enabled {
+					sourceWidth := photoSourceWidth(r, kind == frontend.ImageStill)
+					if rendered, renderedType, renderErr := d.RenderArtworkSized(ctx, req.Viewer, title, "poster", pr.Language, sourceWidth); renderErr == nil {
+						data, ct = rendered, renderedType
+					}
+				}
 				data, ct, err = s.transformPhoto(r, data, ct)
 				if err == nil && len(data) != 0 {
 					w.Header().Add("Vary", "X-Plex-Product")
@@ -309,6 +337,24 @@ func (s *Server) serveItemImage(w http.ResponseWriter, r *http.Request, key fron
 		return
 	}
 	path, defWidth, err := s.artPath(r.Context(), key, element, catalog)
+	if (key.Kind() == frontend.KindSeason || key.Kind() == frontend.KindEpisode) && (element == "thumb" || element == "poster") {
+		d := s.discovery()
+		t := catalog.title
+		pr := FromContext(r.Context())
+		if d != nil && t != nil && t.Key == key && !t.IsFutureRelease(s.now()) && s.visibleTitle(r.Context(), pr.User, t) {
+			if pin := d.SelectArtwork(r.Context(), pr.User, t, pr.Language).PinnedChildPath; pin != "" {
+				path, err = pin, nil
+			}
+		}
+	}
+	if err == nil && path != "" && (element == "art" || element == "background") {
+		// A client loading the backdrop shows its UltraBlur colours next:
+		// compute them now if they are not known (the title read is the
+		// one artPath made).
+		if t, terr := catalog.StoredTitle(r.Context(), key); terr == nil && t != nil && t.Key == key && ultraBlurType(t.Type) {
+			s.ultraBlurFor(key, t.BackdropPath, t.ItemRef.Plugin(), true)
+		}
+	}
 	if raw != "" || err != nil || path == "" {
 		t, _, e := s.lookupPlaceholder(r.Context(), FromContext(r.Context()), key, raw)
 		if e != nil && raw == "" {

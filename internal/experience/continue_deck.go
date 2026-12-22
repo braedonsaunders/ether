@@ -18,6 +18,7 @@ type ContinueDeck struct {
 	Hydrate             func(context.Context, []core.RatingKey) []core.Title
 	Unavailable         func(context.Context, *core.Title) bool
 	PrepareAvailability func(context.Context, []core.Title) func(*core.Title) bool
+	PrepareFallback     func(context.Context, []core.RatingKey) context.Context
 	// Fallback receives an ordered batch when state loading failed; it must
 	// retain that snapshot while retrying state rather than reloading episodes.
 	Fallback    func(context.Context, core.RatingKey, []core.Title, bool) (*core.Title, map[core.RatingKey]core.WatchStatus)
@@ -43,7 +44,9 @@ func (d *ContinueDeck) full(ctx context.Context, t *core.Title) *core.Title {
 
 // Prepare applies presentation to the actual batch, so cache invalidation
 // between reads cannot restore hidden specials or discard episode ordering.
-func (d *ContinueDeck) Prepare(ctx context.Context, shows []core.RatingKey) {
+// Pass the returned context to Select for the same history window.
+func (d *ContinueDeck) Prepare(ctx context.Context, shows []core.RatingKey) context.Context {
+	selectCtx := ctx
 	d.resolved = map[core.RatingKey]*core.Title{}
 	d.unavailable = nil
 	d.storedHome = false
@@ -56,7 +59,7 @@ func (d *ContinueDeck) Prepare(ctx context.Context, shows []core.RatingKey) {
 				}
 			}
 			d.prepareStoredAvailability(ctx)
-			return
+			return selectCtx
 		}
 	}
 	d.episodes, d.states = d.Load(ctx, shows)
@@ -93,6 +96,18 @@ func (d *ContinueDeck) Prepare(ctx context.Context, shows []core.RatingKey) {
 	if d.PrepareAvailability != nil {
 		d.unavailable = d.PrepareAvailability(ctx, titles)
 	}
+	if d.PrepareFallback != nil {
+		var missing []core.RatingKey
+		for _, show := range shows {
+			if _, covered := d.episodes[show]; !covered {
+				missing = append(missing, show)
+			}
+		}
+		if len(missing) > 1 {
+			return d.PrepareFallback(selectCtx, missing)
+		}
+	}
+	return selectCtx
 }
 
 // Check the first successor across all shows, then batch the alternatives

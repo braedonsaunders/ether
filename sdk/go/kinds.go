@@ -41,6 +41,8 @@ type KindItem struct {
 	Released    int64                      `json:"released,omitempty"` // unix seconds
 	Rating      float64                    `json:"rating,omitempty"`
 	Playable    bool                       `json:"playable,omitempty"`
+	AllowStereo bool                       `json:"allowStereo,omitempty"`
+	Hidden      bool                       `json:"hidden,omitempty"`
 	ChildCount  int                        `json:"childCount,omitempty"`
 	LeafCount   int                        `json:"leafCount,omitempty"`
 	Art         []KindArtRef               `json:"art,omitempty"`
@@ -70,10 +72,11 @@ type KindItemPart struct {
 
 // KindArtRef is one artwork reference on a KindItem.
 type KindArtRef struct {
-	Role   string `json:"role"`
-	URL    string `json:"url"`
-	Width  int    `json:"width,omitempty"`
-	Height int    `json:"height,omitempty"`
+	Role    string `json:"role"`
+	URL     string `json:"url,omitempty"`
+	BlobRef string `json:"blobRef,omitempty"`
+	Width   int    `json:"width,omitempty"`
+	Height  int    `json:"height,omitempty"`
 }
 
 // KindPage is one page of kind items; an empty NextCursor ends the walk.
@@ -649,6 +652,18 @@ type PlayableSource struct {
 	Container *ContainerRef  `json:"container,omitempty"`
 	Release   *ReleaseHint   `json:"release,omitempty"`
 	Parts     []KindItemPart `json:"parts,omitempty"`
+	// Subtitles lists external subtitle files (SubRip or WebVTT) offered with
+	// this source. Each URL must be inside the plugin's network grants.
+	Subtitles []SourceSubtitle `json:"subtitles,omitempty"`
+}
+
+// SourceSubtitle is one external subtitle file of a PlayableSource. Language
+// is a BCP 47 or ISO 639 tag, empty when unknown; Label is the track name.
+type SourceSubtitle struct {
+	URL      string `json:"url"`
+	Language string `json:"language"`
+	Label    string `json:"label,omitempty"`
+	Forced   bool   `json:"forced,omitempty"`
 }
 
 // MediaProbeResult is the container metadata summary returned by media.probe.
@@ -741,6 +756,13 @@ func (r KindResolveRequest) HostRefused() []string {
 	}
 }
 
+// ArtURLOptions selects a stored artwork role and optional absolute URL.
+type ArtURLOptions struct {
+	BlobRef  string `json:"blobRef,omitempty"` // Directory image. Pass an empty itemRef.
+	Role     string `json:"role,omitempty"`
+	Absolute bool   `json:"absolute,omitempty"`
+}
+
 // StreamURLOptions scopes a frontend adapter stream ticket to a specific
 // zero-based item part and/or resolver PlayableSource.ID (#576, #661) and
 // optionally asks Ether to return an absolute URL using the client-visible
@@ -762,6 +784,7 @@ type StreamWaitPolicy struct {
 
 // KindResolveResponse is a resolver's ordered sources.
 type KindResolveResponse struct {
+	AllowStereo bool `json:"allowStereo,omitempty"`
 	// With sources, Pending is a fallback if cache policy blocks every source.
 	Pending   bool             `json:"pending,omitempty"`
 	RetryInMS int64            `json:"retryInMs,omitempty"`
@@ -1082,6 +1105,21 @@ func (p *Plugin) OnSetupTest(t SetupTester) { p.kinds().setup = t }
 
 // OnSetupPairing registers the handler for declared setup pairing routes.
 func (p *Plugin) OnSetupPairing(provider SetupPairingProvider) { p.kinds().pairing = provider }
+
+// ArtURL mints a scoped URL for one stored image on an authenticated adapter.
+func (c *Context) ArtURL(itemRef string, options ArtURLOptions) (string, error) {
+	host, ok := c.Ether.(interface {
+		ArtURL(context.Context, string, ArtURLOptions) (string, error)
+	})
+	if !ok {
+		return "", errors.New("art URL host service is unavailable")
+	}
+	ctx := c.Context
+	if tok := c.viewerToken(); tok != "" {
+		ctx = WithViewerToken(ctx, tok)
+	}
+	return host.ArtURL(ctx, itemRef, options)
+}
 
 // StreamURL mints a short-lived, scoped ticket for one of this plugin's own
 // kind items and returns the Ether stream URL to embed in a frontend adapter

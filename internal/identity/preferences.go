@@ -76,10 +76,13 @@ func (s Preferences) GetMany(ctx context.Context, viewerIDs []int64, client, key
 	if store.DialectOf(s.db) == store.Postgres {
 		wanted = `SELECT CAST(value AS BIGINT) FROM json_array_elements_text(CAST(? AS JSON))`
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT p.viewer_id,p.value
-FROM frontend_preferences p JOIN auth_users u ON u.id=p.viewer_id
-WHERE p.surface=? AND p.client=? AND p.pref_key=? AND u.active=1 AND p.viewer_id IN (`+wanted+`)`,
-		string(s.surface), client, key, string(ids))
+	// The requested ids drive the join, so the read follows the page and
+	// never scans every viewer.
+	rows, err := s.db.QueryContext(ctx, `WITH wanted(id) AS (`+wanted+`)
+SELECT p.viewer_id,p.value
+FROM wanted w CROSS JOIN auth_users u CROSS JOIN frontend_preferences p
+WHERE u.id=w.id AND p.viewer_id=u.id AND p.surface=? AND p.client=? AND p.pref_key=? AND u.active=1`,
+		string(ids), string(s.surface), client, key)
 	if err != nil {
 		return nil, err
 	}

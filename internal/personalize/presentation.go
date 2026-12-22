@@ -46,10 +46,25 @@ func rowDefinitions(section core.MediaType, groups ...[]*candRow) uint64 {
 	return h.Sum64()
 }
 
+func pluginCandidateMembership(rows []*candRow) uint64 {
+	h := fnv.New64a()
+	for _, row := range rows {
+		if row.kind != SourceShelf && row.kind != KindPluginFacet {
+			continue
+		}
+		_, _ = h.Write([]byte(row.id + "\x00"))
+		for _, item := range row.items {
+			_, _ = h.Write([]byte(item.t.Key.String() + "\x00"))
+		}
+	}
+	return h.Sum64()
+}
+
 func presentationKey(k memoKey, generic bool) memoKey {
 	k.model, k.stats, k.intent, k.lead, k.libraryCandidates = 0, 0, 0, 0, 0
 	k.cw = ""
 	k.owner = 0 // owner collections are rebuilt live; their refresh is not a new browsing session
+	k.pluginCandidates = 0
 	// Android and Android TV poll /hubs with a new count and often a new
 	// session id (memoKey carries neither client nor session). Those are the
 	// same browsing visit: one bandit sample per viewer and library surface

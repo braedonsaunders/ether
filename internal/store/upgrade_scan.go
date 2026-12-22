@@ -49,32 +49,45 @@ func CheckUpgrade(ctx context.Context, db *sql.DB, path string, busy func() bool
 		return Integrity{}, err
 	}
 	// A rollback-journal reader cannot pause with a shared lock held.
-	// Release it on demand and retry. Also release a pinned WAL when
-	// interactive writes would otherwise grow it without bound.
+	// Release it on demand and retry. Also release the snapshot when
+	// the WAL holds upgrade chunks or grows too far from interactive writes.
 	scan, cancel := context.WithCancel(ctx)
 	defer cancel()
-	startSize := int64(0)
-	if info, err := os.Stat(path + "-wal"); err == nil {
-		startSize = info.Size()
+	gate := gateOfDB(ctx, db)
+	// The WAL that SQLite writes. One that cannot be measured may be
+	// growing without bound behind the scan's snapshot, so the scan gives
+	// it up as it does for one that grows (measureWAL logs why).
+	wal := ""
+	if strings.EqualFold(mode, "wal") {
+		var err error
+		if wal, err = SQLiteWALFile(ctx, db); err != nil {
+			return Integrity{}, err
+		}
+	}
+	var startSize int64
+	if wal != "" {
+		var err error
+		if startSize, err = measureWAL(wal); err != nil {
+			return Integrity{}, err
+		}
 	}
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
 		tick := time.NewTicker(250 * time.Millisecond)
 		defer tick.Stop()
-		wal := strings.EqualFold(mode, "wal")
-		canPause := wal && upgradeThreadID() != 0
+		canPause := wal != "" && upgradeThreadID() != 0
 		for {
 			select {
 			case <-scan.Done():
 				return
 			case <-tick.C:
-				if !canPause && busy() {
+				if (gate != nil && gate.walHolding.Load()) || (!canPause && busy()) {
 					cancel()
 					return
 				}
-				if wal {
-					if info, err := os.Stat(path + "-wal"); err == nil && info.Size() > startSize+activeWALLimit {
+				if wal != "" {
+					if size, err := measureWAL(wal); err != nil || size > startSize+activeWALLimit {
 						cancel()
 						return
 					}

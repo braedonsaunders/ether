@@ -16,6 +16,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/responseexpiry"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/route"
+	"github.com/braedonsaunders/ether/internal/perftrace"
 )
 
 const browseCacheLimit = 128
@@ -34,6 +35,9 @@ type cachedBody struct {
 	checks             responseexpiry.Checks
 	availability       uint64
 	availabilityScoped bool
+	// partial pages lack rows deferred work had not prepared yet. They are
+	// kept under the home-work epoch check in checks and sent as no-store.
+	partial bool
 
 	// warm is the play warm-up the handler started for this page; a cached
 	// copy starts it again (zero Item when the handler did not).
@@ -141,11 +145,16 @@ func (c *browseCache) wrap(next http.Handler, host frontend.Host, warm func(*htt
 		key := browseCacheKey(fresh, r) + "|" + listing
 		if body, ok := c.get(key, host.BrowseClock()); ok && !partial.Load() && !expiry.Partial() &&
 			(body.availability == availability || body.availabilityScoped) && body.checks.Valid(r.Context()) {
+			perftrace.CacheHit(r.Context())
 			if body.warm.item != 0 && warm != nil {
 				warm(r, body.warm)
 			}
 			h := output.Header()
 			h.Set("Content-Type", body.ctype)
+			if body.partial {
+				h.Set("Cache-Control", "no-store")
+				h.Del("ETag")
+			}
 			output.WriteHeader(body.code)
 			_, _ = output.Write(body.body)
 			return
@@ -167,7 +176,13 @@ func (c *browseCache) wrap(next http.Handler, host frontend.Host, warm func(*htt
 		ctx = context.WithValue(ctx, detailWarmKey{}, &warmed)
 		ctx = context.WithValue(ctx, changingVersionMenuKey{}, &changingVersionMenu)
 		next.ServeHTTP(cap, r.WithContext(ctx))
-		if partial.Load() || expiry.Partial() || changingVersionMenu || cap.code != http.StatusOK || cap.buf.Len() == 0 || cap.buf.Len() > browseCacheMaxBody || cap.Header().Get("Cache-Control") == "no-store" {
+		incomplete := partial.Load() || expiry.Partial()
+		if incomplete {
+			// Kept until pending work finishes (core.HomeWorkSettled):
+			// rebuilding before then reads the same unfinished inputs.
+			expiry.MarkPartial()
+		}
+		if changingVersionMenu || cap.code != http.StatusOK || cap.buf.Len() == 0 || cap.buf.Len() > browseCacheMaxBody || cap.Header().Get("Cache-Control") == "no-store" {
 			return
 		}
 		until, err := expiry.Resolve(ctx)
@@ -175,7 +190,7 @@ func (c *browseCache) wrap(next http.Handler, host frontend.Host, warm func(*htt
 		if err == nil && responseexpiry.Valid(until, host.BrowseClock()) && checks.Valid(ctx) &&
 			host.PageFreshness().Availability == availability {
 			c.put(key, cachedBody{code: cap.code, ctype: cap.Header().Get("Content-Type"), body: append([]byte(nil), cap.buf.Bytes()...), at: time.Now(), until: until, checks: checks, warm: warmed,
-				availability: availability, availabilityScoped: expiry.TracksAvailability() && expiry.AvailabilityScoped()})
+				availability: availability, availabilityScoped: expiry.TracksAvailability() && expiry.AvailabilityScoped(), partial: incomplete})
 		}
 	})
 }

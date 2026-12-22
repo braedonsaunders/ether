@@ -110,6 +110,14 @@ func (run *scanRun) listAndDiff(ctx context.Context, rel, diskRel, abs string, d
 		var linkTarget string
 		if IsLink(de.Type()) {
 			hasLinks = true
+			if e, ok := run.unchangedLink(childRel, childDiskRel, childAbs, priorByKey); ok && !ign.ignored(childRel, false) {
+				currentFiles++
+				if err := run.noteSeen(e, priorByKey, seen, &dirChanged, &changedHere); err != nil || run.offline {
+					return nil, err
+				}
+				continue
+			}
+			run.sum.linksFollowed++
 			resolved, err := run.links.ResolveForScan(childAbs)
 			if err != nil {
 				run.skipLink(childRel, resolved, err)
@@ -266,6 +274,22 @@ func (run *scanRun) listAndDiff(ctx context.Context, rel, diskRel, abs string, d
 		}
 	}
 	return subs, nil
+}
+
+// unchangedLink reads the file behind a link on every scan and returns its
+// entry when it is still the recorded one: same file key, size and time.
+// Following every folder of an unchanged link again made up most of a poll.
+// Anything else, a link that cannot be read included, takes the full check.
+func (run *scanRun) unchangedLink(rel, diskRel, abs string, prior map[string]Entry) (Entry, bool) {
+	p, known := prior[rel]
+	if !run.linksChecked || !known || p.Kind == Disc || p.Key.IsZero() || p.Kind != kindOf(path.Base(diskRel)) {
+		return Entry{}, false
+	}
+	e, err := run.entryFor(rel, diskRel, abs, p.Kind)
+	if err != nil || e.Key != p.Key || e.Size != p.Size || !e.ModTime.Equal(p.ModTime) || e.DiskRelPath != p.DiskRelPath {
+		return Entry{}, false
+	}
+	return e, true
 }
 
 // noteSeen compares a current entry with its prior record.

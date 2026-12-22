@@ -381,19 +381,6 @@ func (s *Service) Reset(ctx context.Context, user int64, show core.RatingKey) er
 	return e
 }
 
-// MetadataGroup reads the shared group cache after verifying show ownership.
-func (s *Service) MetadataGroup(ctx context.Context, id int64, groupID string) (*tmdb.EpisodeGroup, error) {
-	g, err := s.metadataGroup(ctx, id, groupID)
-	if err != nil {
-		return nil, err
-	}
-	var raw tmdb.EpisodeGroup
-	if err := json.Unmarshal([]byte(g.body), &raw); err != nil {
-		return nil, err
-	}
-	return &raw, nil
-}
-
 func (s *Service) MetadataGroupMapping(ctx context.Context, id int64, groupID string) (*tmdb.GroupMapping, error) {
 	g, err := s.metadataGroup(ctx, id, groupID)
 	return g.mapping, err

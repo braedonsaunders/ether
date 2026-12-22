@@ -18,6 +18,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/route"
+	"github.com/braedonsaunders/ether/internal/perftrace"
 )
 
 // consoleStreamTopic carries console events between nodes. Every node runs
@@ -67,7 +68,7 @@ func (a *App) publishDashboard() {
 	if a == nil || a.streamRT == nil {
 		return
 	}
-	a.streamRT.PublishDashboard(context.Background())
+	a.streamRT.PublishDashboard(perftrace.WithOrigin(context.Background(), "console dashboard"))
 }
 
 func (a *App) notifySessionsChanged() {
@@ -82,7 +83,7 @@ func (a *App) notifySessionsChanged() {
 	}
 	owner := ownerPlayback{Playback: a.playback, app: a}
 	if a.streamRT.PublishSessions(context.Background(), owner.localConsoleSessions()) {
-		a.streamRT.PublishDashboard(context.Background())
+		a.streamRT.PublishDashboard(perftrace.WithOrigin(context.Background(), "console dashboard"))
 	}
 }
 
@@ -165,7 +166,7 @@ func (r *consoleStreamRuntime) runDashboardLocked(ctx context.Context) {
 			r.dashTimer = time.AfterFunc(wait, func() {
 				r.mu.Lock()
 				r.dashTimer = nil
-				r.runDashboardLocked(context.Background())
+				r.runDashboardLocked(perftrace.WithOrigin(context.Background(), "console dashboard"))
 			})
 			r.mu.Unlock()
 			return
@@ -187,7 +188,7 @@ func (r *consoleStreamRuntime) runDashboardLocked(ctx context.Context) {
 		r.mu.Lock()
 		r.dashRunning = false
 		r.dashWork.Done()
-		ctx = context.Background()
+		ctx = perftrace.WithOrigin(context.Background(), "console dashboard")
 	}
 }
 

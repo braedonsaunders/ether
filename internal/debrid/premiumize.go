@@ -225,7 +225,9 @@ func (p *premiumize) Link(ctx context.Context, h Handle) (DirectLink, error) {
 		}
 		return DirectLink{}, err
 	}
-	f, err := sameFile(Payload{Path: h.Path, Size: h.Size})(files)
+	// The chosen path came from this endpoint. Its next answer must still
+	// contain that file, even if a sibling has the same name and size.
+	f, err := exactFile(files, h.Path, h.Size)
 	if err != nil {
 		return DirectLink{}, err
 	}

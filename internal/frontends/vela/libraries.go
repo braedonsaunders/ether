@@ -1221,7 +1221,7 @@ func (i *instance) libraryRows(w http.ResponseWriter, r *http.Request) {
 			out["continuation"] = "unknown"
 		}
 		varyLanguage(w)
-		if result.ScanTruncated {
+		if result.ScanTruncated || result.Pending {
 			send(w, http.StatusOK, out)
 			return
 		}

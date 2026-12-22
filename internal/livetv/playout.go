@@ -59,6 +59,9 @@ type DirectStream struct {
 }
 
 type session struct {
+	velaLive             *core.VelaLivePlayback // immutable observations replaced under mu
+	velaEventMu          sync.Mutex
+	velaReplaced         bool                         // a Go Live successor retained the public Vela ID
 	observedAudioEffects core.AudioEffects            // guarded by mu
 	audioShaping         *core.LiveAudioShapingReport // guarded by mu
 	archiveProgress      archiveProgress
@@ -70,6 +73,7 @@ type session struct {
 	broadcastPolicy      broadcastViewerPolicy
 	broadcastPolicyRead  uint64
 	broadcast            *broadcastLease
+	noUHD                bool // this session's 4K start failed; it gets 1080p
 	ephemeral            bool
 	allowCheck           func(context.Context, *core.User) error
 	direct               *directStreamState
@@ -100,6 +104,10 @@ type session struct {
 
 	clientMediaCancelled  bool      // a media request disconnected before delivery
 	broadcastOpeningUntil time.Time // opening readiness check and DASH wait deadline
+	delivery              broadcastTimeline
+	lateQuality           bool // the app named a quality after the tune
+	tuneKbps              int  // the limit the tune itself had
+	lateHeight            int  // the size that quality named
 
 	// owned is the Ether-owned client timeline of a Direct (passthrough or
 	// relay) session; ServePlaylist and ServeRelaySegment read it.
@@ -312,6 +320,7 @@ func (s *Service) sessionSnapshotLocked(ss *session, now time.Time) core.PlaySes
 
 func (s *Service) sessionSnapshotLockedWithUsage(ss *session, now time.Time, usage map[providerLoginKey]int) core.PlaySession {
 	p := ss.view
+	p.VelaLive = ss.velaLive
 	if programme := ss.info.Programme; programme != nil {
 		p.TitleName = programme.Item.Title
 		if d := programme.End.Sub(programme.Start); d > 0 {
@@ -445,9 +454,13 @@ func (ss *session) releaseClosedLocked(s *Service, expired, clientStopped bool) 
 	ss.catchUp = nil
 	snap.LastActive = end
 	ss.mu.Unlock()
+	if snap.VelaLive != nil && snap.VelaLive.SessionID != "" {
+		s.emitDirectVelaPlayback(context.Background(), ss, "SessionStopped", nil)
+	}
 	if broadcast != nil {
 		broadcast.close()
 	}
+	ss.delivery.close()
 	s.revokeInput(ss)
 	archive.close(s)
 	owned.close()
@@ -598,12 +611,10 @@ func (s *Service) tuneWithSession(ctx context.Context, u *core.User, channelID s
 	}
 	if c.Kind == "virtual" {
 		// Cold guide preparation and source startup share the first-playlist
-		// budget. A tune immediately after restart may need more than the
-		// five seconds allowed to an ordinary guide request.
+		// deadline: a tune waits for the schedule it is about to play.
 		var cancelStartup context.CancelFunc
 		ctx, cancelStartup = context.WithTimeout(ctx, 20*time.Second)
 		defer cancelStartup()
-		ctx = context.WithValue(ctx, virtualTuneGuideKey{}, true)
 	}
 	c = s.personalChannel(ctx, c, u)
 	ps, err := s.programmes(ctx, c, s.o.Now(), s.o.Now().Add(time.Second))
@@ -668,6 +679,7 @@ func (s *Service) tuneWithSession(ctx context.Context, u *core.User, channelID s
 	}
 	s.nextSubscription++
 	ss := &session{
+		velaLive:      velaDirectLivePlayback(ctx, attemptID, c),
 		channelPIN:    pin,
 		tuneStartedAt: started,
 		copyFirst:     copyFirst,
@@ -788,13 +800,13 @@ func (s *Service) tuneWithSession(ctx context.Context, u *core.User, channelID s
 		}
 		if err != nil {
 			s.stop(ss.info.ID, u, false)
-			return SessionInfo{}, s.wrapProviderConnectionCap(c.SourceID, err)
+			return SessionInfo{}, s.wrapProviderConnectionCap(ctx, c.SourceID, err)
 		}
 	} else {
 		err = switchTx.retryEncoder(ctx, func() error { return s.startIPTVSession(ctx, ss, nil) })
 		if err != nil {
 			s.stop(ss.info.ID, u, false)
-			return SessionInfo{}, s.wrapProviderConnectionCap(c.SourceID, err)
+			return SessionInfo{}, s.wrapProviderConnectionCap(ctx, c.SourceID, err)
 		}
 	}
 	ss.mu.Lock()
@@ -1512,7 +1524,7 @@ func (s *Service) startIPTVSource(ctx context.Context, ss *session, sniffBudget,
 		}
 		_, stopStart := armStartBudget(nil)
 		stopStart()
-		ss.owned = s.acquirePassthrough(ss)
+		ss.owned = s.acquirePassthrough(ctx, ss)
 		s.sessionLog(ss).Info("live playback path selected", "path", "hls_passthrough", "analyzed", ss.info.MediaInfo != nil)
 		return nil
 	}
@@ -1767,7 +1779,7 @@ func (s *Service) ServeRelaySegment(w http.ResponseWriter, r *http.Request, id s
 	}
 	if shared {
 		if n == transcode.InitSegment {
-			s.serveBroadcastInit(w, r, ss)
+			s.serveBroadcastInit(w, r, ss, r.URL.Path)
 			return
 		}
 		if n < 0 {
@@ -1954,7 +1966,7 @@ func (s *Service) providerConnectionCapError(sourceID string, maxConns, inUse in
 	}
 }
 
-func (s *Service) wrapProviderConnectionCap(sourceID string, err error) error {
+func (s *Service) wrapProviderConnectionCap(ctx context.Context, sourceID string, err error) error {
 	if err == nil || !errors.Is(err, ErrProviderBusy) {
 		return err
 	}
@@ -1962,7 +1974,7 @@ func (s *Service) wrapProviderConnectionCap(sourceID string, err error) error {
 	if errors.As(err, &existing) {
 		return err
 	}
-	maxConns := s.sourceConnectionLimit(sourceID)
+	maxConns := s.sourceConnectionLimit(ctx, sourceID)
 	inUse := s.sourceConnectionsInUse(sourceID)
 	return s.providerConnectionCapError(sourceID, maxConns, inUse, err)
 }

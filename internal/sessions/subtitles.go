@@ -220,7 +220,11 @@ func (b *Broker) serveSubtitle(w http.ResponseWriter, r *http.Request, s *broker
 	// player-blocking request independently of offline extraction.
 	started := time.Now()
 	ctx := r.Context()
-	if r.URL.Query().Get("ether_full") != "1" || !mediaBrowserEmbeddedSubtitle(s, stream) {
+	prepared := stream.External && core.IsPreparedSourceTrack(stream.ExternalURL)
+	if prepared {
+		// Empty responses can become usable after the authorized fetch finishes.
+		w.Header().Set("Cache-Control", "no-store")
+	} else if r.URL.Query().Get("ether_full") != "1" || !mediaBrowserEmbeddedSubtitle(s, stream) {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, 3*time.Second)
 		defer cancel()
@@ -270,11 +274,15 @@ func (b *Broker) serveSubtitle(w http.ResponseWriter, r *http.Request, s *broker
 	const maxSubtitle = 32 << 20
 	var raw []byte
 	if stream.External {
+		if r.Method == http.MethodHead && prepared {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
 		if b.deps.OpenSubtitle == nil || !strings.HasPrefix(stream.ExternalURL, "ether-subtitle:") {
 			http.NotFound(w, r)
 			return
 		}
-		reader, actual, err := b.openSubtitle(s, stream.ExternalURL, sourceFormat)
+		reader, actual, err := b.openSubtitle(ctx, s, stream.ExternalURL, sourceFormat)
 		if err != nil {
 			unavailable()
 			return
@@ -426,7 +434,14 @@ func (b *Broker) playSource(s *brokerSession) string {
 	return ""
 }
 
-func (b *Broker) openSubtitle(s *brokerSession, id, format string) (io.ReadCloser, string, error) {
+func (b *Broker) openSubtitle(ctx context.Context, s *brokerSession, id, format string) (io.ReadCloser, string, error) {
+	if core.IsPreparedSourceTrack(id) {
+		ps, ok := b.deps.Playback.Session(s.playID)
+		if !ok || ps == nil || ps.UserID != s.public.ViewerID || ps.Key != s.public.Item || b.deps.OpenPreparedSubtitle == nil {
+			return nil, "", core.ErrNotFound
+		}
+		return b.deps.OpenPreparedSubtitle(ctx, ps, id, format)
+	}
 	source := b.playSource(s)
 	if id != "" && id == s.startupSubtitleID && b.deps.OpenStartupSubtitle != nil {
 		return b.deps.OpenStartupSubtitle(id, format, source)

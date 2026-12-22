@@ -89,6 +89,12 @@ func (e *Engine) PreviewHome(ctx context.Context, user *core.User, hc core.HubCo
 	observe := core.ObserveSkippedRowTitles(ctx)
 	emptiedByRestrictions := map[string]bool{}
 	if e.opts.Allowed != nil {
+		var page []core.Title
+		for i := range p.Rows {
+			page = append(page, p.Rows[i].Items...)
+			page = append(page, p.Rows[i].Hub.Backfill...)
+		}
+		allowed := e.policyFor(ctx, user, page)
 		kept := p.Rows[:0]
 		for i := range p.Rows {
 			row := p.Rows[i]
@@ -96,7 +102,7 @@ func (e *Engine) PreviewHome(ctx context.Context, user *core.User, hc core.HubCo
 			items := make([]core.Title, 0, len(row.Items))
 			reasons := map[core.RatingKey]string{}
 			for _, title := range row.Items {
-				if title.Type == "playlist" || e.opts.Allowed(user, &title) {
+				if title.Type == "playlist" || allowed(&title) {
 					items = append(items, title)
 					if reason, ok := row.ItemReasons[title.Key]; ok {
 						reasons[title.Key] = reason
@@ -108,7 +114,7 @@ func (e *Engine) PreviewHome(ctx context.Context, user *core.User, hc core.HubCo
 			row.Items = items
 			row.Hub.Items = items
 			row.Hub.Backfill = slices.DeleteFunc(slices.Clone(row.Hub.Backfill), func(title core.Title) bool {
-				return !e.opts.Allowed(user, &title)
+				return !allowed(&title)
 			})
 			row.ItemReasons = reasons
 			if before > 0 && len(items) == 0 && (inLibrary || row.Kind != KindContinue) && row.Kind != KindPlaylists {
@@ -371,6 +377,7 @@ func (e *Engine) absentReason(ctx context.Context, pol *rule, hubID, kind string
 					}
 				}
 				allowed := e.allowedFor(user)
+				policy := e.policyFor(ctx, user, libScoped)
 				restrictedOut := true
 				for _, it := range libScoped {
 					typ := it.Type
@@ -383,7 +390,7 @@ func (e *Engine) absentReason(ctx context.Context, pol *rule, hubID, kind string
 					if user != nil && !contentrating.Allowed(it.ContentRating, user.MaxContentRating) {
 						continue
 					}
-					if e.opts.Allowed != nil && !e.opts.Allowed(user, &it) {
+					if policy != nil && !policy(&it) {
 						continue
 					}
 					restrictedOut = false
@@ -685,20 +692,23 @@ func (e *Engine) recentlyAddedForSection(ctx context.Context, user *core.User, t
 		// Only the known Home overlaps can consume positions in this window.
 		fetchLimit = prefix
 	}
-	q := core.BrowseQuery{Filter: core.Filter{Type: t, KnownAddedDate: true, MaxContentRating: user.MaxContentRating}, Sort: core.SortAdded, Desc: true, Limit: fetchLimit, NoTotal: true}
 	var page core.Page
-	var err error
-	if sectionID > 0 && e.opts.BrowsePageLibrary != nil {
-		page, err = e.opts.BrowsePageLibrary(ctx, core.LibraryID(sectionID), q)
-	} else {
-		page, err = e.catalog.Browse(ctx, q)
-	}
-	if err != nil {
-		return nil
+	if t != core.TypeHomeVideo {
+		q := core.BrowseQuery{Filter: core.Filter{Type: t, KnownAddedDate: true, MaxContentRating: user.MaxContentRating}, Sort: core.SortAdded, Desc: true, Limit: fetchLimit, NoTotal: true}
+		var err error
+		if sectionID > 0 && e.opts.BrowsePageLibrary != nil {
+			page, err = e.opts.BrowsePageLibrary(ctx, core.LibraryID(sectionID), q)
+		} else {
+			page, err = e.catalog.Browse(ctx, q)
+		}
+		if err != nil {
+			return nil
+		}
 	}
 	out := make([]candItem, 0, len(page.Items))
+	allowed := e.policyFor(ctx, user, page.Items)
 	for _, it := range page.Items {
-		if titleAllowedByRating(&it, user.MaxContentRating) && (e.opts.Allowed == nil || e.opts.Allowed(user, &it)) {
+		if titleAllowedByRating(&it, user.MaxContentRating) && (allowed == nil || allowed(&it)) {
 			out = append(out, candItem{t: it})
 		}
 	}
@@ -770,7 +780,7 @@ func (e *Engine) Refresh(ctx context.Context, user *core.User) error {
 // Taste returns the viewer's taste profile (from the cached model when
 // there is one).
 func (e *Engine) Taste(ctx context.Context, user *core.User) (*core.TasteProfile, error) {
-	ctx = core.WithCatalogViewer(ctx, user)
+	ctx = withTasteDetail(core.WithCatalogViewer(ctx, user))
 	if user == nil {
 		return nil, fmt.Errorf("personalize: no user")
 	}
@@ -1024,21 +1034,22 @@ const viewerStatsOutputKind = "viewer-stats-v1"
 // ViewerStats reads the last published aggregates by viewer. On first use,
 // the scheduler refreshes missing or stale statistics off the request path.
 func (e *Engine) ViewerStats(ctx context.Context, userIDs []int64) (map[int64]core.ViewerStats, error) {
+	scopes := make([]string, len(userIDs))
+	for i, id := range userIDs {
+		scopes[i] = modelOutputScope(id)
+	}
+	// One statement reads the aggregate stamp and every requested viewer, so
+	// a list of viewers costs the same number of queries at any size.
 	var present bool
-	stamp, err := homepublish.Read(ctx, e.opts.DB, viewerStatsOutputKind, "", 0, &present)
+	stamp, published, err := homepublish.ReadScopes[bool, core.ViewerStats](ctx, e.opts.DB, viewerStatsOutputKind, scopes, &present)
 	if err != nil {
 		return nil, err
 	}
 	stale := !present || e.now().Sub(stamp.At) >= e.opts.RefreshEvery
 	repair := stamp.Invalid
 	out := make(map[int64]core.ViewerStats, len(userIDs))
-	for _, id := range userIDs {
-		var stats core.ViewerStats
-		scoped, err := homepublish.Read(ctx, e.opts.DB, viewerStatsOutputKind, modelOutputScope(id), 0, &stats)
-		if err != nil {
-			return nil, err
-		}
-		repair = repair || scoped.Invalid
+	for i, id := range userIDs {
+		stats := published[scopes[i]]
 		stats.UserID = id
 		out[id] = stats
 	}

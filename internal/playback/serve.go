@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/articleprefix"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/debrid"
 	"github.com/braedonsaunders/ether/internal/sockerr"
@@ -243,7 +244,7 @@ func (m *Manager) serveRange(w http.ResponseWriter, r *http.Request, sessionID s
 		}
 	}
 	if s.markDirectPlay() {
-		m.recordTimeline(s, TimelineEvent{
+		m.recordTimelineContext(r.Context(), s, TimelineEvent{
 			Kind:    "decision",
 			Level:   "info",
 			Message: "Delivery: Direct play",
@@ -317,8 +318,8 @@ func (m *Manager) serveRange(w http.ResponseWriter, r *http.Request, sessionID s
 		rep.contentType = policy.FilterContentType(rep.contentType)
 	}
 	var grant *provisionalGrant
-	if allowPrefix && !webdav && m.articlePrefix.Load() && !replaced && recovered == "" &&
-		r.Header.Get(core.DeliveryHopHeader) == "" && !strings.Contains(r.Header.Get("Range"), ",") {
+	if allowPrefix && m.articlePrefix.Load() && !replaced && recovered == "" && compatible &&
+		articleprefix.Allowed(r) {
 		grant = newProvisionalGrant(rangeGen)
 	}
 	freshCoordinates := recovered != "" || (webdav && (replaced || !compatible))
@@ -375,7 +376,7 @@ func (m *Manager) serveRange(w http.ResponseWriter, r *http.Request, sessionID s
 			meter.flush(m.now())
 		}
 		if m.opts.TracePlayback {
-			m.log.Info("direct range", "session", s.id, "offset", start, "length", length,
+			m.log.InfoContext(r.Context(), "direct range", "session", s.id, "offset", start, "length", length,
 				"took", time.Since(began), "err", err)
 		}
 		return err
@@ -389,8 +390,8 @@ func (m *Manager) serveRange(w http.ResponseWriter, r *http.Request, sessionID s
 		}
 	}
 	if err := serve(rangeWriter, r, rep); err != nil && r.Context().Err() == nil {
-		m.log.Debug("direct play response ended early", "session", s.id, "err", err)
-		if grant != nil && errors.Is(err, errUnconfirmed) {
+		m.log.DebugContext(r.Context(), "direct play response ended early", "session", s.id, "err", err)
+		if grant != nil && errors.Is(err, articleprefix.ErrUnconfirmed) {
 			// Unchecked bytes went out and did not confirm: the client must
 			// see a broken response, not one that ends as if complete.
 			panic(http.ErrAbortHandler)
@@ -488,7 +489,10 @@ func (m *Manager) streamClientRange(ctx context.Context, w io.Writer, s *session
 				s.deliveredOutputAt = now
 			}
 			s.mu.Unlock()
-			m.recordDeliveredRelease(s, g)
+			if !core.IsPlaybackProbe(ctx) {
+				m.activateDecisionSource(ctx, s)
+			}
+			m.recordDeliveredRelease(ctx, s, g)
 		}
 	}
 	end := start + length
@@ -532,7 +536,7 @@ func (m *Manager) streamClientRange(ctx context.Context, w io.Writer, s *session
 		case usenetFull && (!capacityFailover || ctx.Err() != nil):
 			m.emitSessionFailed(s, nil, "delivery", rerr)
 			return rerr
-		case grant != nil && errors.Is(rerr, errUnconfirmed):
+		case grant != nil && errors.Is(rerr, articleprefix.ErrUnconfirmed):
 			m.emitSessionFailed(s, nil, "delivery", core.ErrSourceUnavailable)
 			return rerr
 		case errors.Is(rerr, errRetired):
@@ -549,8 +553,8 @@ func (m *Manager) streamClientRange(ctx context.Context, w io.Writer, s *session
 			}
 			// The backend has not returned a chunk in the entire budget;
 			// do not wait for its internal retries before replacing it.
-			m.log.Warn("direct-play source read stalled", "session", s.id, "release", g.releaseID(), "offset", srcpos)
-			m.recordTimeline(s, TimelineEvent{
+			m.log.WarnContext(ctx, "direct-play source read stalled", "session", s.id, "release", g.releaseID(), "offset", srcpos)
+			m.recordTimelineContext(ctx, s, TimelineEvent{
 				Kind:    "stall",
 				Level:   "warn",
 				Failing: true,
@@ -588,7 +592,7 @@ func (m *Manager) streamClientRange(ctx context.Context, w io.Writer, s *session
 			return rerr
 		case (usenetFull || recoverableSourceFailure(rerr)) && ctx.Err() == nil:
 			if freshCoordinates {
-				m.recordProviderRefusal(s, rerr)
+				m.recordProviderRefusal(ctx, s, rerr)
 				m.emitSessionFailed(s, nil, "delivery", rerr)
 				return rerr
 			}
@@ -597,7 +601,7 @@ func (m *Manager) streamClientRange(ctx context.Context, w io.Writer, s *session
 				if !errors.Is(rerr, debrid.ErrProviderMediaRefused) && retry.RetryDirectPlay() {
 					// Keep coordinates for a brief interruption, but arm the
 					// bounded recovery even if the client never retries.
-					m.log.Warn("temporary direct-play read failure; retaining source for range retry", "session", s.id, "release", g.releaseID(), "offset", srcpos, "err", rerr)
+					m.log.WarnContext(ctx, "temporary direct-play read failure; retaining source for range retry", "session", s.id, "release", g.releaseID(), "offset", srcpos, "err", rerr)
 					m.limitDirectRetry(s, g, g.directFailureTime(srcpos))
 					return rerr
 				}
@@ -765,9 +769,6 @@ func withViewPolicy(ctx context.Context, r *http.Request) context.Context {
 	}
 	return ctx
 }
-
-// errUnconfirmed prevents continuing a response whose unchecked bytes failed confirmation.
-var errUnconfirmed = errors.New("playback: bytes already sent were not confirmed")
 
 // provisionalGrant permits one first read from the generation chosen for the response.
 type provisionalGrant struct {

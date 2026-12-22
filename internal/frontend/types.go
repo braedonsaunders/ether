@@ -12,6 +12,7 @@ import (
 type Viewer = core.Viewer
 type Device = core.Device
 type Title = core.Title
+type KindTitlePresentation = core.KindTitlePresentation
 type Collection = core.Collection
 type Person = core.Person
 type RatingKey = core.RatingKey
@@ -111,6 +112,12 @@ type AwayResourceReleaser = core.AwayResourceReleaser
 func PausedSessionAway(state string, lastActionAt, now time.Time) bool {
 	return core.PausedSessionAway(state, lastActionAt, now)
 }
+
+// SessionVisible reports whether ps belongs in protocol session lists.
+func SessionVisible(ps *PlaySession) bool { return core.SessionVisible(ps) }
+
+// SessionPaused reports whether ps is explicitly paused (and not yet away).
+func SessionPaused(ps *PlaySession) bool { return core.SessionPaused(ps) }
 
 // ViewerReportIsAction distinguishes a viewer control action or advancing playhead from a paused heartbeat.
 func ViewerReportIsAction(prevState string, hasPrevPos bool, prevPos time.Duration, newState string, newPos time.Duration, explicitAction bool) bool {
@@ -331,6 +338,14 @@ func WithTitleTrackDetail(ctx context.Context, key RatingKey) context.Context {
 
 func IsTitleTrackDetail(ctx context.Context, key RatingKey) bool {
 	return core.IsTitleTrackDetail(ctx, key)
+}
+
+func WithVersionPicker(ctx context.Context, key RatingKey) context.Context {
+	return core.WithVersionPicker(ctx, key)
+}
+
+func IsVersionPicker(ctx context.Context, key RatingKey) bool {
+	return core.IsVersionPicker(ctx, key)
 }
 
 func WithCachedTitleTracks(ctx context.Context, key RatingKey) context.Context {

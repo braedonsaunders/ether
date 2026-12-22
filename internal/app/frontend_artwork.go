@@ -2,6 +2,8 @@ package app
 
 import (
 	"context"
+	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"path/filepath"
@@ -11,12 +13,49 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/artwork"
 	artworkservice "github.com/braedonsaunders/ether/internal/artwork/service"
+	"github.com/braedonsaunders/ether/internal/blobcache"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/egress"
 	"github.com/braedonsaunders/ether/internal/experience"
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/perftrace"
 	"github.com/braedonsaunders/ether/internal/plugins"
 )
+
+func (a *App) studioArtworkRows(ctx context.Context, keys []core.RatingKey, facts core.TitleFacts) (map[core.RatingKey]core.Title, error) {
+	return a.catalog.ArtworkRows(ctx, keys, facts|a.overlays.ArtworkRowFacts(ctx))
+}
+
+func (a *App) refreshArtworkAccess(ctx context.Context, req frontend.ArtworkRequest) (context.Context, *core.User, error) {
+	viewer, err := a.users.PolicyUser(ctx, req.Viewer.ID)
+	if err != nil {
+		return ctx, nil, err
+	}
+	if req.Viewer.Delegated {
+		viewer.Delegated, viewer.IsOwner = true, false
+	}
+	local := frontend.LocalMovieArtworkAllowed(ctx, req.Viewer, req.Item)
+	ctx = frontend.WithFreshArtworkRows(core.WithCatalogViewer(ctx, viewer))
+	if local {
+		// Rebuild the request's local-library admission using current access.
+		keys := []core.RatingKey{req.Item}
+		var titles map[core.RatingKey]core.Title
+		if protocol := titleProtocol(ctx); protocol != "" {
+			titles, err = a.readViewerLocalMovies(ctx, protocol, viewer, keys)
+		} else {
+			titles, err = a.viewerLocalMovies(ctx, viewer, keys)
+		}
+		if err != nil {
+			return ctx, nil, err
+		}
+		title, ok := titles[req.Item]
+		if !ok {
+			return ctx, nil, core.ErrNotFound
+		}
+		frontend.ArtworkRowsFrom(ctx).AdmitLocalMovie(viewer.ID, title)
+	}
+	return ctx, viewer, nil
+}
 
 // newSharedArtwork composes domain services without constructing a protocol server.
 func (a *App) newSharedArtwork(ctx context.Context) (*artworkservice.Source, func()) {
@@ -37,7 +76,8 @@ func (a *App) newSharedArtwork(ctx context.Context) (*artworkservice.Source, fun
 		images = artworkservice.NewRemoteCache(128<<20, egress.Client(egress.CapMetadata, 20*time.Second))
 	}
 	var workers sync.WaitGroup
-	queue := artworkservice.NewQueue(ctx, &workers, 2, 512)
+	queue := artworkservice.NewQueue(perftrace.WithOrigin(ctx, "artwork palettes"), &workers, 2, 512)
+	a.artworkIdle = append(a.artworkIdle, queue.Idle)
 	collections := a.discoveryPersonal.ReviewCollections(a.collections)
 	var collectionArt artworkservice.CollectionArt
 	if art, ok := collections.(artworkservice.CollectionArt); ok {
@@ -60,6 +100,7 @@ func (a *App) newSharedArtwork(ctx context.Context) (*artworkservice.Source, fun
 	}, []experience.Library{{ID: 1, Type: core.TypeMovie}, {ID: 2, Type: core.TypeShow}})
 	source := &artworkservice.Source{Keep: a.keepArtwork, ManualArtworkDB: a.db, ManualArtworkChanged: a.catalog.CatalogueSourcesChanged, OrderedPosters: func() bool { return len(a.cfg.Read().Posters.Order) > 0 }, OwnerEnabled: func() bool { enabled := a.cfg.Read().Posters.OwnerEnabled; return enabled == nil || *enabled }, PosterGen: func() uint64 { return a.cfg.Read().Posters.Generation }, Assets: &artwork.LocalAssets{}, AssetFolder: func() string { return a.cfg.Read().Posters.AssetFolder }, OwnerDir: filepath.Join(a.opts.DataDir, "artwork", "owner"), Catalog: pluginArtworkTitles{catalog: a.catalog, app: a}, Collections: collections, Playlists: a.playlists, Visibility: visibility, Discovery: a.discoveryFeatures.Frontend(), Images: images, ImageURL: imageURL, Palettes: palettes, Now: now, Raster: artwork.NewSVGRasterizer()}
 	source.PrepareTitlePolicy = surfaceViewerPolicy{app: a}.PrepareVisibilityEvidence
+	source.RefreshArtworkAccess = a.refreshArtworkAccess
 	if a.collections != nil {
 		source.CollectionCards = a.collections.CollectionCardHeaders
 	}
@@ -208,6 +249,7 @@ func (a *App) newSharedArtwork(ctx context.Context) (*artworkservice.Source, fun
 		})
 		palettes.PersistFor(persists)
 	}
+	a.artworkIdle = append(a.artworkIdle, metadata.Idle)
 	source.Metadata = metadata.Get
 	source.BindMetadata(metadata)
 	return source, func() { variants.Wait(); pluginVariants.Wait(); metadata.Wait(); workers.Wait() }
@@ -232,7 +274,7 @@ func (a *App) sharedPluginArtworkItem(ctx context.Context, viewer *core.User, _ 
 	if err != nil {
 		return nil, nil, err
 	}
-	if !a.pluginLibraryGrantsItem(ctx, a.pluginsRT.kindCatalog, active, piv) || !experience.TitleAllowed(a.safety, active, &piv.Title) {
+	if !a.pluginLibraryGrantsItem(ctx, a.pluginsRT.kindCatalog, active, piv) || !experience.TitleAllowedContext(ctx, a.safety, active, &piv.Title) {
 		return nil, nil, core.ErrNotFound
 	}
 	t := piv.Title
@@ -247,7 +289,42 @@ func (a *App) readPluginArtworkURL(ctx context.Context, libraryID core.LibraryID
 	if err != nil || library.PluginID == "" {
 		return nil, "", core.ErrNotFound
 	}
+	if ref, ok := strings.CutPrefix(rawURL, core.KindArtworkBlobPrefix); ok {
+		return a.readPluginArtworkBlob(ctx, library, ref)
+	}
 	return a.readPluginArtworkForPlugin(ctx, library.PluginID, rawURL)
+}
+
+func (a *App) readPluginArtworkBlob(ctx context.Context, lib core.Library, ref string) ([]byte, string, error) {
+	if a.pluginsRT == nil || a.pluginsRT.mgr == nil {
+		return nil, "", core.ErrNotFound
+	}
+	rec, err := a.pluginsRT.mgr.Get(ctx, lib.PluginID)
+	if err != nil || !rec.Enabled || !rec.Manifest.HasCapability(plugins.CapCatalogProvider) {
+		return nil, "", core.ErrNotFound
+	}
+	var source io.ReadSeekCloser
+	if strings.HasPrefix(ref, blobcache.DurableRefPrefix) {
+		source, err = a.pluginsRT.mgr.HostFor(lib.PluginID).CacheOpen(ctx, ref)
+	} else {
+		if a.pluginsRT.blobcache == nil || a.pluginsRT.kindCatalog == nil || !a.pluginsRT.kindCatalog.OwnsCacheLibrary(lib.PluginID, lib.Key) {
+			return nil, "", core.ErrNotFound
+		}
+		source, err = a.pluginsRT.blobcache.Namespace(lib.Key, blobcache.Quota{}).Open(blobcache.Ref(ref))
+	}
+	if err != nil {
+		return nil, "", core.ErrNotFound
+	}
+	defer source.Close()
+	data, err := io.ReadAll(io.LimitReader(source, artworkservice.MaxImageBytes+1))
+	if err != nil || len(data) > artworkservice.MaxImageBytes || ctx.Err() != nil {
+		return nil, "", core.ErrNotAvailable
+	}
+	ct, err := artwork.PluginRasterType(data)
+	if err != nil {
+		return nil, "", core.ErrNotFound
+	}
+	return data, ct, nil
 }
 
 func (a *App) readPluginArtworkForPlugin(ctx context.Context, pluginID, rawURL string) ([]byte, string, error) {
@@ -320,8 +397,34 @@ func (p pluginArtworkTitles) StoredShowArtworkParents(ctx context.Context, keys 
 	return catalog.StoredShowArtworkParents(ctx, keys)
 }
 
+// pluginArtworkTitlePageKey carries the plugin titles a page already read in
+// one batch. A key the batch read but may not show maps to nil.
+type pluginArtworkTitlePageKey struct{}
+
+func withPluginArtworkTitlePage(ctx context.Context, titles map[core.RatingKey]*core.Title) context.Context {
+	if len(titles) == 0 {
+		return ctx
+	}
+	if prior, ok := ctx.Value(pluginArtworkTitlePageKey{}).(map[core.RatingKey]*core.Title); ok {
+		merged := make(map[core.RatingKey]*core.Title, len(prior)+len(titles))
+		maps.Copy(merged, prior)
+		maps.Copy(merged, titles)
+		titles = merged
+	}
+	return context.WithValue(ctx, pluginArtworkTitlePageKey{}, titles)
+}
+
 func (p pluginArtworkTitles) StoredTitle(ctx context.Context, key core.RatingKey) (*core.Title, error) {
 	if key.IsPluginKey() {
+		if page, ok := ctx.Value(pluginArtworkTitlePageKey{}).(map[core.RatingKey]*core.Title); ok {
+			if t, read := page[key]; read {
+				if t == nil {
+					return nil, core.ErrNotFound
+				}
+				title := *t
+				return &title, nil
+			}
+		}
 		if p.app == nil || p.app.pluginsRT == nil || p.app.pluginsRT.kindCatalog == nil {
 			return nil, core.ErrNotFound
 		}

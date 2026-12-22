@@ -44,7 +44,7 @@ func (c *Catalog) scopedSearchMembership(ctx context.Context, scope core.Filter,
 		scope.Type = core.TypeShow
 	}
 	scope = c.viewerPaging(ctx, scope)
-	where, args, err := c.browseWhereForCandidates(scope, localLibrarySource(scope) == "", browseAllTiers, c.config(), c.now().Unix(), false, true)
+	where, args, err := c.browseWhereForCandidates(ctx, scope, localLibrarySource(scope) == "", browseAllTiers, c.config(), c.now().Unix(), false, true)
 	if err != nil || !child {
 		return where, args, err
 	}
@@ -135,9 +135,7 @@ func (c *Catalog) queryScopedTitleKeys(ctx context.Context, scope core.Filter, k
 		year = titleYear
 	}
 	d := store.DialectOf(c.db)
-	// type<>'' states the scoped rank indexes' partial predicate. No other
-	// query writes it, so those indexes cannot take unrelated type lookups.
-	predicate := alias + ".type=? AND " + alias + ".type<>'' AND " + alias + ".adult=0"
+	predicate := alias + ".type=? AND " + alias + ".adult=0"
 	eligible := searchWithoutAlias(alias + ".key")
 	args := []any{string(kind)}
 	if scopedLeadingOnly(query) {

@@ -174,7 +174,6 @@ ON CONFLICT(policy) DO NOTHING`,
 		`INSERT INTO availability_gate_seed(policy,cursor_key,scanned,admitted)
 SELECT ?,cursor_key,scanned,admitted FROM availability_gate_seed WHERE policy=?
 ON CONFLICT(policy) DO NOTHING`,
-		`UPDATE availability_title_checks SET gate_policy=? WHERE gate_policy=?`,
 	} {
 		if _, err := tx.ExecContext(ctx, query, current, previousGate); err != nil {
 			return fmt.Errorf("relabel gate policy: %w", err)

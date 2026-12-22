@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"slices"
+	"strconv"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/partids"
@@ -24,17 +25,22 @@ func init() {
 	);`
 	store.Register(component, 1, schema)
 	store.Register(component, 2, "")
+	// Version 3 replaces PostgreSQL's catalog_titles trigger function;
+	// SQLite's triggers are unchanged.
+	store.Register(component, 3, "SELECT 1;")
 	for _, dialect := range []store.Dialect{store.SQLite, store.Postgres} {
 		apply := func(ctx context.Context, tx *sql.Tx) error {
 			if _, err := tx.ExecContext(ctx, schema); err != nil {
 				return err
 			}
-			// Populate release IDs before installing the per-file trigger.
-			// Publish catalogue matches once for the whole initial import.
-			if err := backfillLocalParts(ctx, tx, dialect); err != nil {
+			// The files already there are published after the server
+			// listens (localPartsBackfill). Until a chunk reaches a file
+			// it has no stored Part, as before this migration.
+			if err := installCataloguePartPublication(ctx, tx, dialect); err != nil {
 				return err
 			}
-			return installCataloguePartPublication(ctx, tx, dialect)
+			_, err := tx.ExecContext(ctx, store.BackfillPending(localPartsBackfill))
+			return err
 		}
 		upgradeView := func(ctx context.Context, tx *sql.Tx) error {
 			return replaceCataloguePartTargets(ctx, tx, dialect)
@@ -42,11 +48,13 @@ func init() {
 		if dialect == store.Postgres {
 			store.RegisterPostgresApply(component, 1, apply)
 			store.RegisterPostgresApply(component, 2, upgradeView)
+			store.RegisterPostgresApply(component, 3, replacePostgresTitlePublication)
 		} else {
 			store.RegisterSQLiteApply(component, 1, apply)
 			store.RegisterSQLiteApply(component, 2, upgradeView)
 		}
 	}
+	store.RegisterBackfill(localPartsBackfill, component, 1, localPartsChunk(store.SQLite), localPartsChunk(store.Postgres))
 	store.RegisterRestore(component, func(ctx context.Context, _ *sql.Tx) (func(context.Context, *sql.Tx) error, error) {
 		if store.RestoreSourceVersion(ctx, component) > 0 {
 			return nil, nil
@@ -54,7 +62,39 @@ func init() {
 		return func(ctx context.Context, tx *sql.Tx) error {
 			return backfillLocalParts(ctx, tx, store.RestoreDialect(ctx))
 		}, nil
-	})
+		// The dump carries the published Parts, and this hook publishes them
+		// for a dump without them; replaying the title queue's triggers
+		// would match every restored title against local files again.
+	}, localPartsTitleQueue)
+}
+
+const localPartsBackfill = "localmedia_plex_parts_backfill"
+
+// localPartsChunk publishes the next files a server held when it installed
+// local_file_plex_releases. The cursor is the last file ID published.
+func localPartsChunk(dialect store.Dialect) store.BackfillChunk {
+	return func(ctx context.Context, tx *sql.Tx, cursor string) (string, bool, error) {
+		var after int64
+		if cursor != "" {
+			var err error
+			if after, err = strconv.ParseInt(cursor, 10, 64); err != nil {
+				return "", false, err
+			}
+		}
+		rows, err := tx.QueryContext(ctx, `SELECT f.id FROM local_files f WHERE f.id>? AND `+localPartCandidates+`
+			ORDER BY f.id LIMIT ?`, after, KindVideo, KindDisc, KindStrm, store.ChunkRows(ctx, 200))
+		if err != nil {
+			return "", false, err
+		}
+		ids, err := collectFileIDs(rows)
+		if err != nil || len(ids) == 0 {
+			return cursor, err == nil, err
+		}
+		if err := publishLocalParts(ctx, tx, dialect, ids); err != nil {
+			return "", false, err
+		}
+		return strconv.FormatInt(ids[len(ids)-1], 10), false, nil
+	}
 }
 
 func backfillLocalParts(ctx context.Context, tx *sql.Tx, dialect store.Dialect) error {
@@ -241,13 +281,11 @@ func installCataloguePartPublication(ctx context.Context, tx *sql.Tx, dialect st
 		JOIN local_file_plex_releases r ON r.file_id=t.file_id WHERE `
 	const conflict = ` ON CONFLICT(rating_key,release_id) DO NOTHING;`
 	fromFile := base + `t.file_id=NEW.file_id` + conflict
-	fromTitle := base + `t.rating_key=NEW.key OR t.identity_key=NEW.key` + conflict
 	if dialect == store.Postgres {
 		_, err := tx.ExecContext(ctx, `
 		CREATE FUNCTION local_plex_parts_from_file() RETURNS trigger LANGUAGE plpgsql AS $$
 		BEGIN `+fromFile+` RETURN NEW; END; $$;
-		CREATE FUNCTION local_plex_parts_from_title() RETURNS trigger LANGUAGE plpgsql AS $$
-		BEGIN `+fromTitle+` RETURN NEW; END; $$;
+		CREATE FUNCTION local_plex_parts_from_title() RETURNS trigger LANGUAGE plpgsql AS `+postgresTitlePublication+`;
 		CREATE TRIGGER local_plex_parts_file AFTER INSERT OR UPDATE ON local_file_plex_releases
 			FOR EACH ROW EXECUTE FUNCTION local_plex_parts_from_file();
 		CREATE TRIGGER local_plex_parts_title_insert AFTER INSERT ON catalog_titles
@@ -258,6 +296,7 @@ func installCataloguePartPublication(ctx context.Context, tx *sql.Tx, dialect st
 			EXECUTE FUNCTION local_plex_parts_from_title();`)
 		return err
 	}
+	fromTitle := base + `t.rating_key=NEW.key OR t.identity_key=NEW.key` + conflict
 	_, err = tx.ExecContext(ctx, `
 		CREATE TRIGGER local_plex_parts_file_insert AFTER INSERT ON local_file_plex_releases BEGIN `+fromFile+` END;
 		CREATE TRIGGER local_plex_parts_file_update AFTER UPDATE ON local_file_plex_releases BEGIN `+fromFile+` END;
@@ -266,6 +305,72 @@ func installCataloguePartPublication(ctx context.Context, tx *sql.Tx, dialect st
 			WHEN OLD.tmdb_id<>NEW.tmdb_id OR OLD.imdb<>NEW.imdb OR OLD.tvdb<>NEW.tvdb OR OLD.show_key<>NEW.show_key
 				OR OLD.season<>NEW.season OR OLD.episode<>NEW.episode OR OLD.type<>NEW.type
 			BEGIN `+fromTitle+` END;`)
+	return err
+}
+
+// postgresTitlePublication is the PostgreSQL body of the catalog_titles
+// trigger: the pairs of local_file_plex_targets whose rating_key or
+// identity_key is NEW.key, published for the one branch NEW's type can
+// match. Filtering the view instead makes PostgreSQL plan all eight of its
+// branches for every row (plpgsql replans it each time as a custom plan),
+// and with catalog_titles' indexes that planning, not the lookup, is what a
+// catalogue sync paid per title.
+const postgresTitlePublication = `$$
+DECLARE
+	show_tmdb BIGINT;
+	show_imdb TEXT;
+	show_tvdb BIGINT;
+BEGIN
+	IF NEW.type = 'movie' THEN
+		INSERT INTO plex_release_parts(rating_key,release_id)
+		SELECT NEW.key, r.release_id FROM local_file_plex_releases r JOIN (
+			SELECT f.id FROM local_files f WHERE f.match_state='matched' AND f.match_kind='movie' AND f.title_key<>0 AND f.title_key=NEW.key
+			UNION SELECT f.id FROM local_files f WHERE f.match_state='matched' AND f.match_kind='movie' AND f.tmdb<>0 AND f.tmdb=NEW.tmdb_id
+			UNION SELECT f.id FROM local_files f WHERE f.match_state='matched' AND f.match_kind='movie' AND f.imdb<>'' AND f.imdb=NEW.imdb
+			UNION SELECT f.id FROM local_files f WHERE f.match_state='matched' AND f.match_kind='movie' AND f.tvdb<>0 AND f.tvdb=NEW.tvdb
+		) f ON r.file_id=f.id
+		ON CONFLICT(rating_key,release_id) DO NOTHING;
+	ELSIF NEW.type = 'episode' THEN
+		SELECT s.tmdb_id, s.imdb, s.tvdb INTO show_tmdb, show_imdb, show_tvdb
+			FROM catalog_titles s WHERE s.key=NEW.show_key AND s.type='show';
+		IF NOT FOUND THEN
+			RETURN NEW;
+		END IF;
+		INSERT INTO plex_release_parts(rating_key,release_id)
+		SELECT NEW.key, r.release_id FROM local_file_episodes p
+		JOIN local_file_plex_releases r ON r.file_id=p.file_id
+		JOIN (
+			SELECT f.id FROM local_files f WHERE f.match_state='matched' AND f.match_kind='episode' AND f.title_key<>0 AND f.title_key=NEW.show_key
+			UNION SELECT f.id FROM local_files f WHERE f.match_state='matched' AND f.match_kind='episode' AND f.tmdb<>0 AND f.tmdb=show_tmdb
+			UNION SELECT f.id FROM local_files f WHERE f.match_state='matched' AND f.match_kind='episode' AND f.imdb<>'' AND f.imdb=show_imdb
+			UNION SELECT f.id FROM local_files f WHERE f.match_state='matched' AND f.match_kind='episode' AND f.tvdb<>0 AND f.tvdb=show_tvdb
+		) f ON f.id=p.file_id
+		WHERE p.season=NEW.season AND p.episode=NEW.episode
+		ON CONFLICT(rating_key,release_id) DO NOTHING;
+	ELSIF NEW.type = 'show' THEN
+		INSERT INTO plex_release_parts(rating_key,release_id)
+		SELECT e.key, r.release_id FROM (
+			SELECT f.id FROM local_files f WHERE f.match_state='matched' AND f.match_kind='episode' AND f.title_key<>0 AND f.title_key=NEW.key
+			UNION SELECT f.id FROM local_files f WHERE f.match_state='matched' AND f.match_kind='episode' AND f.tmdb<>0 AND f.tmdb=NEW.tmdb_id
+			UNION SELECT f.id FROM local_files f WHERE f.match_state='matched' AND f.match_kind='episode' AND f.imdb<>'' AND f.imdb=NEW.imdb
+			UNION SELECT f.id FROM local_files f WHERE f.match_state='matched' AND f.match_kind='episode' AND f.tvdb<>0 AND f.tvdb=NEW.tvdb
+		) f
+		JOIN local_file_plex_releases r ON r.file_id=f.id
+		JOIN local_file_episodes p ON p.file_id=f.id
+		JOIN catalog_titles e ON e.type='episode' AND e.show_key=NEW.key AND e.season=p.season AND e.episode=p.episode
+		ON CONFLICT(rating_key,release_id) DO NOTHING;
+	END IF;
+	RETURN NEW;
+END $$`
+
+// replacePostgresTitlePublication swaps an installed catalog_titles trigger
+// function for postgresTitlePublication. The triggers keep their names.
+func replacePostgresTitlePublication(ctx context.Context, tx *sql.Tx) error {
+	var installed bool
+	if err := tx.QueryRowContext(ctx, `SELECT to_regprocedure('local_plex_parts_from_title()') IS NOT NULL`).Scan(&installed); err != nil || !installed {
+		return err
+	}
+	_, err := tx.ExecContext(ctx, `CREATE OR REPLACE FUNCTION local_plex_parts_from_title() RETURNS trigger LANGUAGE plpgsql AS `+postgresTitlePublication)
 	return err
 }
 
@@ -322,4 +427,88 @@ func bulkPublishCatalogueParts(ctx context.Context, tx *sql.Tx) error {
 		ON CONFLICT(rating_key,release_id) DO NOTHING`
 	_, err := tx.ExecContext(ctx, q)
 	return err
+}
+
+// On SQLite the Parts of a title that local files match are published at
+// commit (store.SQLiteKeyWork) for the titles the catalog_titles triggers
+// queue. As trigger bodies the eight-way match against local files put 66
+// KiB into every title upsert, and ran for every title inserted, in a
+// catalogue with no local file at all. Titles queue only while some local
+// file has a release.
+const localPartsTitleQueue = "local_plex_parts_title_pending"
+
+var localPartsTitleWork = store.SQLiteKeyWork{
+	Name:    "local file Parts",
+	Queue:   localPartsTitleQueue,
+	Columns: []string{"key"},
+	Tables:  []string{"catalog_titles"},
+	Apply:   applyLocalPartsTitles,
+}
+
+// The match runs a key at a time, as the trigger did: SQLite pushes a key
+// into each of the view's eight arms, so each reads the files of that one
+// title by index, but it does not push a list of keys there, and the view
+// would read every local file.
+var (
+	sqliteLocalPartsNext = `SELECT q.id,q.key FROM ` + store.SQLiteKeyQueued(localPartsTitleQueue) + ` q
+		WHERE q.id>?1 AND q.id<=?2 ORDER BY q.id LIMIT 1`
+	sqliteLocalPartsTitleApply = []string{sqliteLocalPartsTitle("rating_key"), sqliteLocalPartsTitle("identity_key")}
+)
+
+// sqliteLocalPartsTitle publishes the Parts whose target (an episode, a
+// movie) or identity (a series, a movie) is the key: one statement each,
+// so that each arm reads the title by key and its files by index.
+func sqliteLocalPartsTitle(column string) string {
+	return `INSERT INTO plex_release_parts(rating_key,release_id)
+		SELECT t.rating_key, r.release_id FROM local_file_plex_targets t
+		JOIN local_file_plex_releases r ON r.file_id=t.file_id WHERE t.` + column + `=?1
+		ON CONFLICT(rating_key,release_id) DO NOTHING`
+}
+
+func applyLocalPartsTitles(ctx context.Context, conn store.SQLiteWorkConn, high int64) error {
+	var next [2]int64
+	for id := int64(0); ; id = next[0] {
+		found, err := conn.Ints(ctx, sqliteLocalPartsNext, next[:], id, high)
+		if err != nil || !found {
+			return err
+		}
+		for _, statement := range sqliteLocalPartsTitleApply {
+			if _, err := conn.Exec(ctx, statement, next[1]); err != nil {
+				return err
+			}
+		}
+	}
+}
+
+func init() {
+	const component = "localmedia_plex_parts"
+	// Version 4 moves the catalog_titles triggers to commit-time work on
+	// SQLite (localPartsTitleWork). DDL only. (Version 3 is PostgreSQL's
+	// title publication, queue/042-pg-tier-migration.)
+	store.Register(component, 4, "")
+	store.RegisterSQLiteApply(component, 4, func(ctx context.Context, tx *sql.Tx) error {
+		// The queue always exists: the startup repair reads it.
+		if _, err := tx.ExecContext(ctx, localPartsTitleWork.Schema()); err != nil {
+			return err
+		}
+		var installed bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='trigger' AND name='local_plex_parts_title_insert')`).Scan(&installed); err != nil || !installed {
+			return err
+		}
+		const released = "EXISTS (SELECT 1 FROM local_file_plex_releases)"
+		_, err := tx.ExecContext(ctx, `
+DROP TRIGGER local_plex_parts_title_insert;
+DROP TRIGGER local_plex_parts_title_update;
+CREATE TRIGGER local_plex_parts_title_insert AFTER INSERT ON catalog_titles WHEN `+released+`
+ BEGIN `+localPartsTitleWork.Enqueue("NEW.key")+` END;
+CREATE TRIGGER local_plex_parts_title_update AFTER UPDATE OF tmdb_id,imdb,tvdb,show_key,season,episode,type ON catalog_titles
+ WHEN (OLD.tmdb_id<>NEW.tmdb_id OR OLD.imdb<>NEW.imdb OR OLD.tvdb<>NEW.tvdb OR OLD.show_key<>NEW.show_key
+  OR OLD.season<>NEW.season OR OLD.episode<>NEW.episode OR OLD.type<>NEW.type) AND `+released+`
+ BEGIN `+localPartsTitleWork.Enqueue("NEW.key")+` END;`)
+		return err
+	})
+	pending, repair := store.SQLiteKeyWorkRepair(localPartsTitleWork)
+	store.RegisterSQLiteRepair(component, 4, pending, repair)
+	store.RegisterLocalTable(localPartsTitleQueue)
+	localPartsTitleWork.Register()
 }

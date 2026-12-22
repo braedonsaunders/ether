@@ -22,11 +22,13 @@ import (
 	"golang.org/x/text/language"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/activity"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/flight"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/lru"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/plextimeline"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/reqmemo"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/requestlog"
+	"github.com/braedonsaunders/ether/internal/perftrace"
 )
 
 // DefaultPMSVersion is reported when Identity.Version is empty. Clients gate
@@ -146,8 +148,10 @@ type Server struct {
 	titlesPtr           atomic.Pointer[titleCache]
 	homePtr             atomic.Pointer[homeCache]
 
+	pluginShelfWork     activity.Tracker
 	pluginShelfReadsMu  sync.Mutex
 	pluginShelfReads    map[string]*pluginShelfRead
+	pluginShelfLanded   map[string]pluginShelfLanding
 	pluginShelvesClosed bool
 	pluginShelfLastGood pluginShelfSnapshots
 
@@ -241,6 +245,7 @@ type Server struct {
 	sourceEnded       sourceEnded
 	companion         *companionRelay
 	liveManifests     liveManifestRefetches
+	liveReports       liveReports
 	extraPlay         *extraPlayStore
 	subtitleOffers    subtitleOffers
 	subtitlePicks     subtitlePicks
@@ -295,7 +300,9 @@ func NewServer(d Deps) *Server {
 	if httpClient == nil {
 		httpClient = &http.Client{Timeout: 20 * time.Second}
 	}
-	ctx, cancel := context.WithCancel(context.Background())
+	// The server's own work (the janitor, its queues) is named for the
+	// database census; a request's work carries the request's name.
+	ctx, cancel := context.WithCancel(perftrace.WithOrigin(context.Background(), "plex server"))
 	rt, ok := host.Sessions.(frontend.SessionRuntime)
 	if !ok || rt == nil {
 		panic("plex: Host.Sessions (implementing frontend.SessionRuntime) is required")
@@ -372,12 +379,22 @@ func NewServer(d Deps) *Server {
 	go s.writeShelves()
 	s.liveFavoriteJobs = newBGQueue(ctx, &s.wg, 2, 32)
 	s.variantIDs.start(ctx, &s.wg)
-	s.decisionArms = rt.NewDecisionArms(s.ctx, db, s.now, node, s.log, &s.wg)
+	// Only cluster peers read a published arm; a standalone server keeps
+	// its arms in memory, so a decision writes nothing.
+	var armsDB *sql.DB
+	if cluster != nil {
+		armsDB = db
+	}
+	s.decisionArms = rt.NewDecisionArms(s.ctx, armsDB, s.now, node, s.log, &s.wg)
 	s.clearOwnDecisionArms()
 	s.loadDownloads()
 	s.wg.Add(1)
 	go s.writeDownloads(s.downloadPersistence())
-	s.scheduleDownloads()
+	// Only restored downloads need scheduling; an empty queue starts
+	// nothing and wakes no writer.
+	if len(s.downloads.AllItems()) > 0 {
+		s.scheduleDownloads()
+	}
 	s.wg.Add(1)
 	go s.janitor()
 	if s.cl != nil {
@@ -553,6 +570,12 @@ func (s *Server) bindHost(h frontend.Host) {
 	if h.LiveTV != nil {
 		curHost.LiveTV = h.LiveTV
 		curSvc.liveTV = h.LiveTV
+	}
+	if h.VelaPlayback != nil {
+		curHost.VelaPlayback = h.VelaPlayback
+	}
+	if h.Events != nil {
+		curHost.Events = h.Events
 	}
 	if h.ClientSeen != nil {
 		curHost.ClientSeen = h.ClientSeen
@@ -804,8 +827,8 @@ func (s *Server) vibeSearch() frontend.VibeSearcher { return s.exp().VibeSearchS
 func (s *Server) searchSources() frontend.SearchSources {
 	return s.exp().SearchSources()
 }
-func (s *Server) favoriteShows() func(context.Context, *frontend.User) (map[frontend.RatingKey]bool, error) {
-	return s.exp().FavoriteShowsFunc()
+func (s *Server) favoriteShowsFor() func(context.Context, *frontend.User, []frontend.RatingKey) (map[frontend.RatingKey]bool, error) {
+	return s.exp().FavoriteShowsForFunc()
 }
 func (s *Server) filterAvailable() func(context.Context, []frontend.Title) []frontend.Title {
 	return s.exp().FilterAvailableFunc()
@@ -1340,6 +1363,7 @@ func (s *Server) janitor() {
 			s.playbackOwners.Expire(now, 2*time.Hour)
 			s.extraPlay.expire(now, 2*time.Hour)
 			s.expireTerminations(now, terminationTTL)
+			s.expireLiveReports(now)
 			s.refreshDecisionArms(now)
 			s.starts.Expire(now)
 			expired := s.expirePlaybackActivities(now, 3*time.Minute)

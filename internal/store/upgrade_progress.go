@@ -6,6 +6,7 @@ import (
 	"runtime"
 	"sync"
 	"sync/atomic"
+	"time"
 	"weak"
 )
 
@@ -14,7 +15,54 @@ import (
 // unrecorded when it started, and the fills a component reports with
 // TrackUpgradeWork. SQLite keeps no tally. The steps of its online upgrade
 // are the parts.
-type upgradeTally struct{ steps, done atomic.Int64 }
+type upgradeTally struct {
+	steps, done atomic.Int64
+	// failed is what the migration RunDeferredPostgresIndexes is finishing
+	// failed with at its last attempt, "component/version: cause". It is nil
+	// while that migration has not failed.
+	failed atomic.Pointer[string]
+	// step is what RunDeferredPostgresIndexes is working on now, nil
+	// between migrations.
+	step atomic.Pointer[UpgradeStep]
+	// pgBuilds counts RunDeferredPostgresIndexes's index builds
+	// (OnlineIndexBuilds): PostgreSQL has no writer gate to count them.
+	pgBuilds indexBuildCounts
+}
+
+// The kinds of work an UpgradeStep does.
+const (
+	// UpgradeIndex builds an index, Index when known, or waits for it.
+	UpgradeIndex = "index"
+	// UpgradeIndexDrop removes an index the upgrade no longer uses.
+	UpgradeIndexDrop = "index_drop"
+	// UpgradeBackfill rewrites stored rows a chunk at a time.
+	UpgradeBackfill = "backfill"
+	// UpgradeMigration changes the schema or rows in one go.
+	UpgradeMigration = "migration"
+	// UpgradeRepair tidies up what the upgrade's migrations queued.
+	UpgradeRepair = "repair"
+	// UpgradeTableRebuild copies Table beside itself with its new indexes,
+	// a chunk at a time, and swaps the copy in.
+	UpgradeTableRebuild = "table_rebuild"
+)
+
+// UpgradeStep is what the part of an upgrade that finishes after the server
+// listens is doing now. The zero value means it is between steps.
+type UpgradeStep struct {
+	// Migration is the step, "component/version".
+	Migration string
+	// Activity is the kind of work: UpgradeIndex, UpgradeIndexDrop,
+	// UpgradeTableRebuild, UpgradeBackfill, UpgradeMigration or
+	// UpgradeRepair.
+	Activity string
+	// Index is the index the step builds, removes or waits for, if any.
+	Index string
+	// Table is the table an UpgradeTableRebuild rebuilds.
+	Table      string
+	Started    time.Time
+	Progress   *UpgradeStepProgress
+	WaitingWAL bool
+}
 
 var upgradeTallies sync.Map // weak.Pointer[sql.DB] -> *upgradeTally
 
@@ -41,7 +89,13 @@ func UpgradeProgress(ctx context.Context, db *sql.DB) OnlineUpgradeStatus {
 		return OnlineUpgradeStatus{}
 	}
 	if DialectOf(db) != Postgres {
-		return OnlineUpgrade(ctx, db)
+		status := OnlineUpgrade(ctx, db)
+		if status.Pending() && !status.Snapshot {
+			if p := onlineUpgradeOf(ctx, db); p != nil {
+				status.LongestEstimate = p.longestEstimate(db, time.Now())
+			}
+		}
+		return status
 	}
 	v, ok := upgradeTallies.Load(weak.Make(db))
 	if !ok {
@@ -50,7 +104,14 @@ func UpgradeProgress(ctx context.Context, db *sql.DB) OnlineUpgradeStatus {
 	tally := v.(*upgradeTally)
 	// A part is counted before it can finish, so done is read first.
 	done := tally.done.Load()
-	return OnlineUpgradeStatus{Steps: int(tally.steps.Load()), Done: int(done)}
+	status := OnlineUpgradeStatus{Steps: int(tally.steps.Load()), Done: int(done)}
+	if failed := tally.failed.Load(); failed != nil {
+		status.Failed = []string{*failed}
+	}
+	if step := tally.step.Load(); step != nil {
+		status.Working, status.Step = step.Migration, *step
+	}
+	return status
 }
 
 // TrackUpgradeWork counts one more part of db's upgrade that is finishing
@@ -67,7 +128,7 @@ func TrackUpgradeWork(db *sql.DB) (finished func()) {
 }
 
 // recordedMigrations is every migration db has a receipt for.
-func recordedMigrations(ctx context.Context, db *sql.DB) (map[migrationVersion]bool, error) {
+func recordedMigrations(ctx context.Context, db Querier) (map[migrationVersion]bool, error) {
 	rows, err := db.QueryContext(ctx, `SELECT component, version FROM schema_migrations`)
 	if err != nil {
 		return nil, err

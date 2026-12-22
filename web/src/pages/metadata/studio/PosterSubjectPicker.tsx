@@ -155,7 +155,7 @@ export function PosterSubjectPicker({
   );
 
   return (
-    <div className="flex shrink-0 items-center gap-1.5">
+    <div className="flex min-w-0 items-center gap-1.5">
       <Popover
         open={open}
         onOpenChange={(nextOpen) => {
@@ -173,7 +173,7 @@ export function PosterSubjectPicker({
             aria-expanded={open}
             onClick={() => setOpen((o) => !o)}
             className={cn(
-              "inline-flex h-8 w-[176px] shrink-0 items-center gap-1.5 rounded-lg border border-border bg-surface px-2 text-xs font-medium text-fg shadow-xs transition-colors hover:border-border-strong hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50",
+              "inline-flex h-8 w-[176px] max-w-full items-center gap-1.5 rounded-lg border border-border bg-surface px-2 text-xs font-medium text-fg shadow-xs transition-colors hover:border-border-strong hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50",
               open && "border-primary/40 bg-primary-subtle",
             )}
           >

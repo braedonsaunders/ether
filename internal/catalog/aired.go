@@ -171,7 +171,7 @@ func applyAiredCounts(ctx context.Context, db *sql.DB, now time.Time, items []*c
 func (c *Catalog) loadAiredCounts(ctx context.Context, now time.Time, keys []core.RatingKey, generation uint64) (airedResult, error) {
 	reader := c.metadataReader(ctx)
 	if c.airedCache == nil || pageTitleSnapshotsEnabled(ctx) {
-		return queryAiredCounts(ctx, c.db, reader, now, keys, c.indexedBy)
+		return c.queryAiredCounts(ctx, reader, now, keys)
 	}
 	second := now.Unix()
 	var missing []core.RatingKey
@@ -188,7 +188,7 @@ func (c *Catalog) loadAiredCounts(ctx context.Context, now time.Time, keys []cor
 	res := airedResult{seasons: make(map[airedSeasonID]seasonAired), shows: make(map[core.RatingKey]showAired)}
 	if len(missing) != 0 {
 		var err error
-		res, err = queryAiredCounts(ctx, c.db, reader, now, missing, c.indexedBy)
+		res, err = c.queryAiredCounts(ctx, reader, now, missing)
 		if err != nil {
 			return airedResult{}, err
 		}
@@ -219,6 +219,24 @@ func (c *Catalog) loadAiredCounts(ctx context.Context, now time.Time, keys []cor
 	return res, nil
 }
 
+// queryAiredCounts names an index for each part even while an upgrade is still
+// building the ones of this release: without statistics SQLite would otherwise
+// read every season of the catalogue for a few shows, and each Home waits for it.
+func (c *Catalog) queryAiredCounts(ctx context.Context, reader *sql.DB, now time.Time, showKeys []core.RatingKey) (airedResult, error) {
+	return c.queryAiredCountsBy(ctx, reader, now, showKeys, c.oldIndexedBy)
+}
+
+// queryAiredCountsBy asks once more without hints when one cannot be used: the
+// upgrade can drop an index at any time after its name was chosen, and nothing
+// but the error says so.
+func (c *Catalog) queryAiredCountsBy(ctx context.Context, reader *sql.DB, now time.Time, showKeys []core.RatingKey, indexedBy func(string) string) (airedResult, error) {
+	result, err := queryAiredCounts(ctx, c.db, reader, now, showKeys, indexedBy)
+	if store.DialectOf(c.db) == store.SQLite && hintUnusable(err) {
+		return queryAiredCounts(ctx, c.db, reader, now, showKeys, nil)
+	}
+	return result, err
+}
+
 func queryAiredCounts(ctx context.Context, db, reader *sql.DB, now time.Time, showKeys []core.RatingKey, indexedBy func(string) string) (airedResult, error) {
 	showFilter := "s.show_key IN (" + jsonIntegerRows(db) + ")"
 	showArgs := []any{ratingKeyJSON(showKeys)}
@@ -231,7 +249,16 @@ func queryAiredCounts(ctx context.Context, db, reader *sql.DB, now time.Time, sh
 		episodeHint = indexedBy("catalog_titles_show")
 		airedHint = indexedBy("catalog_titles_episode_counts")
 	}
-	dates := seasonDates("s", now.Unix(), episodeHint, airedHint)
+	// Without an index to name, at least keep SQLite from seeking by type.
+	seasonType := "s.type"
+	if seasonHint == "" && store.DialectOf(db) != store.Postgres {
+		seasonType = "+s.type"
+	}
+	// The canonical mirror shares catalog_titles with the cached provider
+	// orders. Keep manual seasons and episodes, which also have allocated keys.
+	const header = "(s.key<3900000000000000 OR s.manual_type='season')"
+	const episodes = " AND (air_ep.key<5000000000000000 OR (s.manual_type='season' AND air_ep.manual_type='episode'))"
+	dates := seasonDates("s", now.Unix(), episodeHint, airedHint, episodes)
 	// A legacy season can still have detail=0 after every advertised episode
 	// has been stored. Compare against all mirrored episodes, including unaired
 	// ones, so a provider summary cannot override that season's aired count.
@@ -239,11 +266,16 @@ func queryAiredCounts(ctx context.Context, db, reader *sql.DB, now time.Time, sh
 		seasonEpisodeRows("s", episodeHint) + " AND air_ep.key<5000000000000000)>=s.child_count THEN 1 ELSE 0 END ELSE 0 END"
 	seasonSQL := "SELECT s.show_key,s.season," + dates.premiere + " AS premiere," + dates.added + " AS added," + dates.eligible + " AS eligible" +
 		"," + mirrorComplete + " AS mirror_complete" +
-		" FROM catalog_titles s" + seasonHint + " WHERE s.type='season' AND " + showFilter
+		" FROM catalog_titles s" + seasonHint + " WHERE " + seasonType + "='season' AND " + header + " AND " + showFilter
 	if store.DialectOf(db) == store.Postgres {
 		// Aggregate counts avoid walking each aired episode. The date
 		// projections still use the indexed first and last episode ranges.
-		eligible := `CASE WHEN s.release_known=1 AND s.released_ts>? THEN 0
+		// Stored totals include allocated episodes. Probe the ancestry index
+		// first and count the canonical range only for affected seasons.
+		eligible := `CASE WHEN s.key<3900000000000000 AND EXISTS (
+			SELECT 1 FROM catalog_allocated_child a WHERE a.show_key=s.show_key AND a.kind=4 AND a.season=s.season
+			LIMIT 1 OFFSET 0) THEN ` + dates.eligible + `
+			WHEN s.release_known=1 AND s.released_ts>? THEN 0
 			WHEN counts.total IS NULL OR counts.total=0 THEN CASE WHEN s.release_known=1 THEN s.child_count ELSE 0 END
 			WHEN counts.known=0 THEN 0
 			ELSE counts.known-(SELECT COUNT(*) FROM catalog_titles upcoming
@@ -254,8 +286,8 @@ func queryAiredCounts(ctx context.Context, db, reader *sql.DB, now time.Time, sh
 			// a precheck, then count only canonical keys for mirror completion.
 			",CASE WHEN counts.total>=s.child_count THEN " + mirrorComplete + " ELSE 0 END AS mirror_complete" +
 			" FROM " + pgKeySource + ` CROSS JOIN LATERAL (
-				SELECT show_key,season,release_known,released_ts,child_count,detail FROM catalog_titles
-				WHERE type='season' AND show_key=keys.key OFFSET 0
+				SELECT s.key,s.show_key,s.season,s.release_known,s.released_ts,s.child_count,s.detail,s.manual_type FROM catalog_titles s
+				WHERE s.type='season' AND s.show_key=keys.key AND ` + header + ` OFFSET 0
 			) s LEFT JOIN LATERAL (
 				SELECT total,known FROM catalog_season_episode_counts
 				WHERE show_key=s.show_key AND season=s.season OFFSET 0
@@ -306,6 +338,7 @@ func queryAiredCounts(ctx context.Context, db, reader *sql.DB, now time.Time, sh
 		SELECT e.show_key,e.season,MIN(e.released_ts),MAX(e.released_ts),COUNT(*),0
 		FROM ` + fallbackFrom + `
 		WHERE ` + typeCol + `='episode' AND e.adult IS NOT NULL AND e.adult=0 AND e.release_known=1 AND e.released_ts<=?
+			AND (e.key<5000000000000000 OR e.manual_type='episode')
 			AND ` + fallbackMembership + `
 		GROUP BY e.show_key,e.season`
 	args := append(showArgs, ratingKeyJSON(showKeys), now.Unix())

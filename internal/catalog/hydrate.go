@@ -132,6 +132,26 @@ func (c *Catalog) waitForTVPublication(ctx context.Context, refreshKey string, f
 	})
 }
 
+// awaitHydrationValue is hydrateValue for a reader that waits for the
+// lookup's own answer: it holds until fetch finishes, whatever the machine's
+// load, and ends early only when ctx does. fetch bounds its provider request
+// itself, so an unreachable provider still ends the wait.
+func (c *Catalog) awaitHydrationValue(ctx context.Context, refreshKey string, fetch func(context.Context) (any, error)) (any, error) {
+	h := c.startHydration(ctx, refreshKey, true, nil, fetch)
+	if h == nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		return nil, errHydrating
+	}
+	select {
+	case <-h.done:
+		return h.val, h.err
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
 // A waiter deadline is pending only while the requested job still owns work.
 func waitForHydration(ctx context.Context, h *hydration) error {
 	select {
@@ -256,7 +276,16 @@ func (c *Catalog) startHydration(ctx context.Context, refreshKey string, block b
 		bg, cancel = c.publicationContext(ctx)
 		bg = context.WithValue(bg, hydrationPublicationKey{}, h)
 	} else {
-		bg, cancel = context.WithTimeout(bg, hydrateBudget)
+		// The budget bounds the provider requests; the refresh's catalogue
+		// writes run to their commit (withProviderBudget), ended only by
+		// shutdown.
+		life, stopLife := c.shutdownContext(bg)
+		var stopBudget context.CancelFunc
+		bg, stopBudget = withProviderBudget(life, hydrateBudget)
+		cancel = func() {
+			stopBudget()
+			stopLife()
+		}
 	}
 	if !block || noReadWait(ctx) {
 		// Nobody waits for this refresh, so its catalogue writes take their
@@ -299,6 +328,25 @@ func WithReadWaitBudget(ctx context.Context, d time.Duration) context.Context {
 	b := &waitBudget{}
 	b.remaining.Store(int64(d))
 	return context.WithValue(ctx, waitBudgetKey{}, b)
+}
+
+// withoutReadWaitBudget lifts a request's read wait budget, including an
+// exhausted local-response one, for a lookup the response waits on in full.
+func withoutReadWaitBudget(ctx context.Context) context.Context {
+	return context.WithValue(ctx, waitBudgetKey{}, struct{}{})
+}
+
+type providerAwaitedKey struct{}
+
+// withAwaitedProvider marks a search whose response waits for the metadata
+// provider's answer instead of a share of a read wait budget.
+func withAwaitedProvider(ctx context.Context) context.Context {
+	return context.WithValue(withoutReadWaitBudget(ctx), providerAwaitedKey{}, true)
+}
+
+func providerAwaited(ctx context.Context) bool {
+	awaited, _ := ctx.Value(providerAwaitedKey{}).(bool)
+	return awaited
 }
 
 // refreshing reports whether a refresh of refreshKey is running.

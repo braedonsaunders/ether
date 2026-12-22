@@ -59,7 +59,7 @@ func (s surfaceViewerPolicy) AllowedInContext(ctx context.Context, u *core.User,
 		}
 		return s.app.catalog.VisibleForViewerContext(ctx, u, t) && s.app.safety.PolicyAllowedContext(ctx, u, t)
 	}
-	return s.app.safety.Allowed(u, t)
+	return s.app.safety.ScheduledAllowedInContext(ctx, u, t)
 }
 
 // IndexedSeasonPolicy reports whether the uniform default can be applied in
@@ -152,6 +152,13 @@ func (s surfaceViewerPolicy) PrepareVisibilityEvidence(ctx context.Context, u *c
 		ctx = s.app.catalog.PrepareVisibilityEvidence(ctx, u, titles)
 	}
 	return ctx
+}
+
+func (s surfaceViewerPolicy) CollectionsExcludedByShareLabels(ctx context.Context, viewer *core.User, typ core.MediaType, ids []int64) (map[int64]bool, error) {
+	if s.app == nil || s.app.safety == nil {
+		return nil, nil
+	}
+	return s.app.safety.CollectionsExcludedByShareLabels(ctx, viewer, typ, ids)
 }
 
 func (s surfaceViewerPolicy) DiscoveryAllowed(u *core.User, t *core.Title) bool {

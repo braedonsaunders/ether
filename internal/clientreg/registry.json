@@ -130,6 +130,7 @@
     {
       "protocol": "plex",
       "name": "Plex for Fire TV",
+      "products": ["Plex for Amazon FireTV"],
       "devices": ["Fire TV"],
       "directPlay": "reported",
       "certification": "builtin"
@@ -1732,6 +1733,25 @@
       "notes": "Plex for Android Matroska-in-HLS transport. Its master playlist must not declare CODECS or SUPPLEMENTAL-CODECS, or the app's media3 player drops the muxed subtitle track (listed, never drawn); see transcode.HLSVariantAttributes. The match also covers Plex for Android (TV), which shares the player code.",
       "quirks": ["plex-android-matroska-hls"],
       "match": {"field": "product", "op": "contains", "value": "plex for android"}
+    },
+    {
+      "id": "plex-fire-tv-karat-eac3-51",
+      "role": "quirk",
+      "notes": "Plex for Amazon FireTV 2026.24.1 on Fire TV Stick 4K Plus stalled at zero with copied 7.1 E-AC-3 in Matroska HLS. The same source advanced with copied video and converted audio.",
+      "quirks": ["plex-fire-tv-karat-eac3-51"],
+      "match": {
+        "all": [
+          {"field": "product", "op": "equals", "value": "Plex for Amazon FireTV"},
+          {"field": "platform", "op": "equals", "value": "Android"},
+          {
+            "any": [
+              {"field": "device", "op": "equals", "value": "AFTMA08C15"},
+              {"field": "model", "op": "equals", "value": "AFTMA08C15"},
+              {"field": "model", "op": "equals", "value": "karat"}
+            ]
+          }
+        ]
+      }
     },
     {
       "id": "plex-android-mobile",

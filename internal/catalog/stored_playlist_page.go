@@ -16,7 +16,7 @@ func (c *Catalog) StoredPlaylistPage(ctx context.Context, userID int64, key core
 	var clauses []string
 	var args []any
 	for _, filter := range filters {
-		where, bind, err := c.browseWhereMode(c.viewerPaging(ctx, filter), true)
+		where, bind, err := c.browseWhereMode(ctx, c.viewerPaging(ctx, filter), true)
 		if err != nil {
 			return core.Page{}, false, err
 		}

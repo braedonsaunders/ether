@@ -4,9 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/catalog"
+	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/events"
 	"github.com/braedonsaunders/ether/internal/experience"
@@ -14,7 +17,84 @@ import (
 	"github.com/braedonsaunders/ether/internal/plextv"
 	"github.com/braedonsaunders/ether/internal/plugins"
 	"github.com/braedonsaunders/ether/internal/state"
+	"github.com/braedonsaunders/ether/internal/store"
 )
+
+func TestPlexTreeWatchEventsShareEpisodeOrderRead(t *testing.T) {
+	ctx := t.Context()
+	db := store.OpenTest(t)
+	show := core.ShowKey(100)
+	if _, err := db.ExecContext(ctx, `INSERT INTO catalog_episode_order(show_key,provider,order_kind) VALUES (?, ?, ?)`, show, core.MetadataTMDB, core.OrderAired); err != nil {
+		t.Fatal(err)
+	}
+	cat, err := catalog.New(db, nil, config.Catalog{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cat.Close()
+	first, second := core.EpisodeKey(100, 1, 1), core.EpisodeKey(100, 1, 2)
+	showIDs := core.IDs{TMDB: 100, TVDB: 200, IMDB: "tt0000200"}
+	released := time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)
+	if err := cat.UpsertDetailedTitles(ctx, []core.Title{
+		{Key: show, Type: core.TypeShow, Title: "Series", IDs: showIDs, Released: released},
+		{Key: first, Type: core.TypeEpisode, ShowKey: show, Season: 1, Episode: 1, Title: "First", Released: released},
+		{Key: second, Type: core.TypeEpisode, ShowKey: show, Season: 1, Episode: 2, Title: "Second", Released: released},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	watch := state.New(db, state.Options{})
+	defer watch.Close(ctx)
+	a := &App{catalog: cat, state: watch, eventBus: events.NewBus(events.BusOptions{Registry: events.NewBuiltinRegistry()})}
+	defer a.eventBus.Close()
+	unsub := watch.SubscribeWithReadContext(ctx, a.onStateEvent)
+	defer unsub()
+	sub := a.eventBus.Subscribe(events.SubscriptionOptions{Patterns: []string{events.EventViewerWatchWatched, events.EventViewerWatchScrobbled}})
+	defer sub.Unsubscribe()
+
+	measured, stats := store.WithQueryStats(ctx)
+	stats.TrackAllStatements()
+	origin := state.Origin{Surface: "plex", SuppressMetadataRefresh: true}
+	const viewer = 7
+	if err := watch.ScrobbleTree(state.WithOrigin(measured, origin), viewer, show, []core.RatingKey{first, second}, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := watch.Flush(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for i, key := range []core.RatingKey{first, second} {
+		for _, kind := range []string{events.EventViewerWatchWatched, events.EventViewerWatchScrobbled} {
+			select {
+			case ev := <-sub.C():
+				p := decodePayload[events.ViewerWatchScrobbledPayload](t, ev)
+				if ev.Type != kind || ev.Correlation.ViewerID != viewer || ev.Correlation.TitleID != key.String() ||
+					p.Episode == nil || *p.Episode != i+1 || p.Season == nil || *p.Season != 1 ||
+					p.TVDBID != showIDs.TVDB || p.IMDBID != showIDs.IMDB || p.Surface != "plex" || !p.Watched {
+					t.Fatalf("unexpected %s payload for %s: %+v", ev.Type, key, p)
+				}
+				if store.QueryStatsFrom(ev.CarryQueryStats(ctx)) != stats {
+					t.Fatal("event delivery lost the watch request's SQL accounting")
+				}
+			default:
+				t.Fatalf("missing %s for %s", kind, key)
+			}
+		}
+	}
+	select {
+	case ev := <-sub.C():
+		t.Fatalf("unexpected extra event: %+v", ev)
+	default:
+	}
+	var projections int64
+	for _, stmt := range stats.Statements() {
+		if strings.Contains(stmt.SQL, "LEFT JOIN catalog_episode_order o ON o.show_key=t.key") {
+			projections += stmt.Count
+		}
+	}
+	if projections != 1 {
+		t.Fatalf("request recorded %d show-order reads, want 1", projections)
+	}
+}
 
 func TestPluginWatchStateHostAndEvents(t *testing.T) {
 	a := setupTestAppWith(t, true, Options{fixtureDisablePluginWriteChunkBudget: true})

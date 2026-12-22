@@ -15,6 +15,12 @@ import (
 // A multi-statement migration exercising every translation rule; it runs on
 // whichever backend the store tests use.
 func init() {
+	for _, table := range []string{"storetest_queue", "storetest_links", "storetest_settings", "storetest_child",
+		"storetest_hist", "storenul_items", "storenul_refs", "always_identity", "move_parent", "move_child", "move_text", "move_trigger_audit"} {
+		postgresTransferTables[table] = true
+	}
+	postgresTransferTriggers["move_parent:move_maintain_text_insert"] = true
+	postgresTransferTriggers["move_parent:move_maintain_text_delete"] = true
 	Register("storetest", 1, `
 CREATE TABLE storetest_queue(id INTEGER PRIMARY KEY AUTOINCREMENT, body TEXT NOT NULL DEFAULT '', score REAL NOT NULL DEFAULT 0, blob BLOB, done INTEGER NOT NULL DEFAULT 0);
 CREATE INDEX storetest_queue_pending ON storetest_queue(score DESC) WHERE done = 0;

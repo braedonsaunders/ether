@@ -68,10 +68,12 @@ func (c *Catalog) storedPageNameRanks(ctx context.Context, query string, keys []
 	scoped := core.ScopedSearch(ctx)
 	rankData := "rank_data"
 	queryArg := "CAST(? AS TEXT)"
-	topLexemes := `SELECT field,name,words,id FROM (
-		SELECT n.field,n.name,n.words,n.id,ROW_NUMBER() OVER (PARTITION BY n.words ORDER BY n.field,n.id) AS pick
-		FROM catalog_search_lexemes n WHERE n.key=t.key AND n.field<4
-	) distinct_names WHERE pick=1 ORDER BY field,id LIMIT ` + fmt.Sprint(searchMaxNames)
+	// The first name for each distinct word sequence, in (field,id) order.
+	// The title's lexemes are read in index order: no sort.
+	topLexemes := `SELECT n.field,n.name,n.words,n.id FROM catalog_search_lexemes n
+		WHERE n.key=t.key AND n.field<4 AND NOT EXISTS (SELECT 1 FROM catalog_search_lexemes o
+			WHERE o.key=n.key AND o.field<4 AND o.words=n.words AND (o.field<n.field OR o.field=n.field AND o.id<n.id) LIMIT 1 OFFSET 0)
+		ORDER BY n.field,n.id LIMIT ` + fmt.Sprint(searchMaxNames)
 	names := "(SELECT json_group_array(json_object('Field',field,'Name',name,'Words',words)) FROM (" + topLexemes + ") names)"
 	joinNames := ""
 	if store.DialectOf(c.db) == store.Postgres {
@@ -95,10 +97,10 @@ func (c *Catalog) storedPageNameRanks(ctx context.Context, query string, keys []
 	rows, err := store.QueryRead(ctx, c.metadataReader(ctx), `
 		SELECT key,CAST(`+rankData+`->>2 AS INTEGER) FROM (
 			SELECT t.key,ether_stored_title_rank(`+queryArg+`,t.type,CAST(t.year AS INTEGER),CAST(t.popularity AS DOUBLE PRECISION),CAST(t.vote_count AS INTEGER),
-				CASE WHEN f.collection_id IS NOT NULL THEN COALESCE(NULLIF(t.collection_name,''),f.name) ELSE '' END,
+				CASE WHEN t.type='movie' THEN COALESCE((SELECT COALESCE(NULLIF(t.collection_name,''),f.name) FROM catalog_franchises f
+					WHERE f.collection_id=t.collection_id AND f.member_count>=2 LIMIT 1 OFFSET 0),'') ELSE '' END,
 				`+names+`, CAST(? AS INTEGER)) AS rank_data
 			FROM catalog_titles t`+joinNames+`
-			LEFT JOIN catalog_franchises f ON f.collection_id=t.collection_id AND t.type='movie' AND f.member_count>=2
 			WHERE `+where+`
 		) page_lexemes`, args...)
 	if err != nil {
@@ -122,15 +124,22 @@ func (c *Catalog) storedLexemeRanks(ctx context.Context, query string, types []c
 	if err != nil {
 		return storedLexemeRankSource{}, err
 	}
-	return renderStoredPostingRanks(arms, "", nil, 0, false).groupTitles(), nil
+	return c.renderStoredPostingRanks(ctx, arms, "", nil, 0, false).groupTitles(), nil
 }
 
 // Compound recognition can use a bounded prefix of exact name keys without
 // transferring the lexicon rows used to score them.
 func (c *Catalog) readStoredLexemeRanks(ctx context.Context, query string, types []core.MediaType, minimum core.TitleNameRank, limit int) ([]core.TitleSearchKey, error) {
 	source, err := c.storedLexemeRanks(ctx, query, types, minimum == ExactTitleName)
-	if err != nil || source.sql == "" {
+	if err != nil {
 		return nil, err
+	}
+	return c.readLexemeRankSource(ctx, source, minimum, limit)
+}
+
+func (c *Catalog) readLexemeRankSource(ctx context.Context, source storedLexemeRankSource, minimum core.TitleNameRank, limit int) ([]core.TitleSearchKey, error) {
+	if source.sql == "" {
+		return nil, nil
 	}
 	rows, err := store.QueryRead(ctx, c.metadataReader(ctx), "SELECT key,name_rank,score FROM ("+source.sql+
 		") matches WHERE name_rank>=? ORDER BY name_rank DESC,score DESC,key LIMIT ?", append(source.args, int(minimum), limit)...)

@@ -9,6 +9,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/libraryfilter"
+	"github.com/braedonsaunders/ether/internal/perftrace"
 )
 
 // All indexed clients use one page/count contract. An adapter needs to
@@ -23,8 +24,14 @@ func (s *Service) searchStoredPage(ctx context.Context, v *core.User, query stri
 
 // storedSearch reports whether searches are answered from the stored index:
 // it is configured and, after an upgrade, completely built.
-func (s *Service) storedSearch(ctx context.Context) bool {
-	return s.d.StoredRootSearchPage != nil && (s.d.StoredSearchReady == nil || s.d.StoredSearchReady(ctx))
+func (s *Service) storedSearch(ctx context.Context) (bool, error) {
+	if s.d.StoredRootSearchPage == nil {
+		return false, nil
+	}
+	if s.d.StoredSearchReady == nil {
+		return true, nil
+	}
+	return s.d.StoredSearchReady(ctx)
 }
 
 // Plex keeps its existing hub and descriptive-result presentation. Its
@@ -63,6 +70,7 @@ func (s *Service) indexedResolvedTitles(ctx context.Context, v *core.User, query
 }
 
 func (s *Service) searchStoredRoots(ctx context.Context, v *core.User, query string, types []core.MediaType, scope core.Library, q frontend.ItemQuery, keywordOnly bool) (frontend.SearchPage, bool, bool, error) {
+	perftrace.CatalogueBranchPhase(ctx, "source_policy")
 	ctx, pending := core.WithSearchPending(ctx)
 	if s.d.Protocol == "silo" && !core.IsShortSearch(query) {
 		ctx = core.WithColdSearch(ctx)
@@ -85,10 +93,14 @@ func (s *Service) searchStoredRoots(ctx context.Context, v *core.User, query str
 		order.CollectionTitleOrder = true
 		order.Sort = core.SortTitle
 	}
-	if !s.storedSearch(ctx) || s.d.PageExclusions == nil || s.d.Search.Natural != nil ||
+	if s.d.PageExclusions == nil || s.d.Search.Natural != nil ||
 		!order.Indexed() ||
 		!storedSearchFilterSupported(q.Filter) {
 		return frontend.SearchPage{}, false, false, nil
+	}
+	indexed, err := s.storedSearch(ctx)
+	if err != nil || !indexed {
+		return frontend.SearchPage{}, false, false, err
 	}
 	for _, typ := range types {
 		if !pluginScope && typ != core.TypeMovie && typ != core.TypeShow && typ != core.TypeSeason && typ != core.TypeEpisode {
@@ -311,11 +323,13 @@ func (s *Service) searchStoredRoots(ctx context.Context, v *core.User, query str
 	if !keywordOnly && s.d.Protocol != "vela" && !pluginScope && !catalog.IsStoredTitleIDSearch(query) && !catalog.IsPersonIDSearch(query) {
 		leading = s.searchLeadingResults(v, query, types, q, scope, authorizeLive)
 	}
+	perftrace.CatalogueBranchPhase(ctx, "catalogue")
 	page, ok, err := s.d.StoredRootSearchPage(ctx, query, types, filters, order, max(0, q.Offset), limit, pluginRanks, pluginLive, leading, authorizeLive)
 	if err != nil || !ok {
 		return frontend.SearchPage{}, false, false, err
 	}
 
+	perftrace.CatalogueBranchPhase(ctx, "plugin_details")
 	if err := s.hydrateStoredPluginSearchPage(ctx, &page, libs, q); err != nil {
 		return frontend.SearchPage{}, false, true, err
 	}
@@ -352,7 +366,7 @@ func (s *Service) hydrateStoredPluginSearchPage(ctx context.Context, page *core.
 		}); ok {
 			views, err = source.StoredSearchTitles(hydrate, q, pluginKeys)
 		} else {
-			views, err = s.d.PluginLibraries.ItemsMany(hydrate, pluginKeys)
+			views, err = s.d.PluginLibraries.ItemsMany(core.WithPluginDiscovery(hydrate), pluginKeys)
 		}
 		if err != nil {
 			return err

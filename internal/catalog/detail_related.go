@@ -84,14 +84,8 @@ func (c *Catalog) readPostPlayTitles(ctx context.Context, query string, args ...
 	if err := c.hydrateTitleFacts(ctx, items, factsVisibility); err != nil {
 		return nil, err
 	}
-	// Keep the policy facts intact if an optional fact read runs out of time.
-	budget := 100 * time.Millisecond
-	if deadline, ok := ctx.Deadline(); ok {
-		budget = min(budget, time.Until(deadline)/4)
-	}
-	factsCtx, cancel := context.WithTimeout(ctx, budget)
-	defer cancel()
-	if err := c.hydrateStoredFacts(factsCtx, items, factsFull&^factsVisibility); err != nil {
+	// Keep the policy facts intact if an optional fact read fails.
+	if err := c.hydrateStoredFacts(ctx, items, factsFull&^factsVisibility); err != nil {
 		core.ReportIncompleteDetailRows(ctx)
 	}
 	return items, nil
@@ -337,7 +331,7 @@ func (c *Catalog) DetailPersonWorks(ctx context.Context, people []int64, maxRati
 		f := c.viewerPaging(ctx, core.Filter{Person: person, MaxContentRating: maxRating})
 		c.ensureBrowseCredits(ctx, f)
 		f.Person = 0 // The credited keys drive the query below.
-		where, filterArgs, err := c.browseWhere(f)
+		where, filterArgs, err := c.browseWhere(ctx, f)
 		if err != nil {
 			return nil, err
 		}

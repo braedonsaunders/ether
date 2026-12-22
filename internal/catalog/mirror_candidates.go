@@ -14,6 +14,10 @@ func init() {
 	store.Register(component, 1, `
 CREATE INDEX catalog_genres_snapshot_fold ON catalog_genres(LOWER(genre),key);
 `)
+	// PostgreSQL: catalog_genres_snapshot_fold is the same index as catalog_genres_folded_key; every write
+	// to the table kept both. PostgreSQL takes no index hints, so it goes,
+	// concurrently and after the server listens on a populated database.
+	store.RegisterPostgresIndexDrop(component, 2, "catalog_genres_snapshot_fold")
 }
 
 // SnapshotCandidates reads one type's bounded window from the same browsable
@@ -105,7 +109,7 @@ func (m *Mirror) SnapshotCandidates(ctx context.Context, typ core.MediaType, ord
 		part := append(args[start:end:end], typ)
 		predicate := " AND t.key IN (" + placeholders(end-start) + ") AND t.type=?"
 		byKey := make(map[core.RatingKey]*MirrorItem, end-start)
-		if err := m.snapshotRows(ctx, predicate, part, &items, byKey); err != nil {
+		if err := m.snapshotRows(ctx, predicate, part, &items, byKey, true); err != nil {
 			return nil, err
 		}
 	}

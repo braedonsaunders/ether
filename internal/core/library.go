@@ -57,6 +57,15 @@ func LocalCatalogueSource(id LibraryID) string {
 	return LocalCatalogueSourcePrefix + strconv.FormatInt(int64(id), 10)
 }
 
+// A local membership row also carries its title's type and date added, in
+// date order per library (internal/localmix). Readers walk that order once
+// the migration LocalCatalogueLatestComponent/LocalCatalogueLatestVersion,
+// its online backfill, is recorded.
+const (
+	LocalCatalogueLatestComponent = "local_catalogue_latest"
+	LocalCatalogueLatestVersion   = 3
+)
+
 const FolderSourcePrefix = "folder:"
 const TypeHomeVideo MediaType = "home-video"
 
@@ -160,11 +169,6 @@ const (
 	DateDisplayYear = "year"
 	DateDisplayDate = "date"
 )
-
-// ValidDateDisplay reports whether s is a valid library dateDisplay value.
-func ValidDateDisplay(s string) bool {
-	return s == "" || s == DateDisplayYear || s == DateDisplayDate
-}
 
 // Library tab view layouts (used on kind: "view" tabs).
 const (
@@ -746,18 +750,6 @@ const (
 	MediaRolePlaylist MediaRole = "playlist"
 )
 
-// ValidMediaRole reports whether s is a supported content kind level role.
-func ValidMediaRole(s string) bool {
-	switch MediaRole(s) {
-	case MediaRoleItem, MediaRoleArtist, MediaRoleAlbum, MediaRoleTrack,
-		MediaRoleSeries, MediaRoleBook, MediaRoleAudiobook, MediaRolePart,
-		MediaRoleShow, MediaRoleEpisode, MediaRoleCollection, MediaRolePlaylist:
-		return true
-	default:
-		return false
-	}
-}
-
 // VelaPresentation describes how Vela sees a library.
 type VelaPresentation struct {
 	Type    string `json:"type,omitempty"`    // movies|shows|mixed
@@ -915,12 +907,13 @@ type ResolvedAppPresentation struct {
 // library, separating HOW each app sees the library (Available) from WHETHER
 // each app currently publishes it (Effective / Apps).
 type ResolvedPresentations struct {
-	MediaClass  MediaClass                `json:"mediaClass"`
-	LevelRoles  map[string]MediaRole      `json:"levelRoles,omitempty"`
-	AdapterOnly bool                      `json:"adapterOnly,omitempty"`
-	Effective   Presentations             `json:"effective"`
-	Available   Presentations             `json:"available"`
-	Apps        []ResolvedAppPresentation `json:"apps"`
+	MediaClass   MediaClass                `json:"mediaClass"`
+	LevelRoles   map[string]MediaRole      `json:"levelRoles,omitempty"`
+	MetadataOnly bool                      `json:"metadataOnly,omitempty"`
+	AdapterOnly  bool                      `json:"adapterOnly,omitempty"`
+	Effective    Presentations             `json:"effective"`
+	Available    Presentations             `json:"available"`
+	Apps         []ResolvedAppPresentation `json:"apps"`
 }
 
 // CanonicalLibraryForTitle returns the one canonical library of a TMDB

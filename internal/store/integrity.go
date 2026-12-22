@@ -8,6 +8,9 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
 )
 
 // maxIntegrityFindings bounds what an integrity check keeps: one damaged
@@ -114,6 +117,13 @@ func IsCorrupt(err error) bool {
 	return strings.Contains(msg, "malformed") || strings.Contains(msg, "not a database") ||
 		strings.Contains(msg, "sqlite_corrupt") || strings.Contains(msg, "sqlite_notadb") ||
 		strings.Contains(msg, "database corruption")
+}
+
+// IsSQLiteIndexCorrupt reports SQLite's extended error for an index entry
+// that does not match its table.
+func IsSQLiteIndexCorrupt(err error) bool {
+	var sqliteErr *sqlite.Error
+	return errors.As(err, &sqliteErr) && sqliteErr.Code() == sqlite3.SQLITE_CORRUPT_INDEX
 }
 
 // integrityReader leaves in-memory databases on their original connection:

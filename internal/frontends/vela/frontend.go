@@ -43,12 +43,13 @@ type Frontend struct {
 	NewDiscSessions      func(context.Context) frontend.DiscMenuSessions
 	// DiscMenusEnabled is checked dynamically so a settings change does not
 	// require remounting the frontend.
-	DiscMenusEnabled func() bool
-	DiscSources      DiscSourceBackend
-	AssetsDir        string
-	DB               *sql.DB
-	ReplayKey        []byte
-	Skins            *SkinStore
+	DiscMenusEnabled  func() bool
+	DiscSources       DiscSourceBackend
+	AttachedSubtitles AttachedSubtitleReader
+	AssetsDir         string
+	DB                *sql.DB
+	ReplayKey         []byte
+	Skins             *SkinStore
 }
 
 const DefaultPort = 8098
@@ -244,7 +245,7 @@ func (f Frontend) Mount(ctx context.Context, host frontend.Host) (frontend.Insta
 		return nil, errors.New("vela requires identity, experience and sessions")
 	}
 	ctx, cancel := context.WithCancel(ctx)
-	i := &instance{host: host, ctx: ctx, cancel: cancel, mux: http.NewServeMux(), sessions: map[string]*playSession{}, replays: map[string]*replay{}, assets: f.AssetsDir, skins: f.Skins}
+	i := &instance{host: host, ctx: ctx, cancel: cancel, mux: http.NewServeMux(), sessions: map[string]*playSession{}, replays: map[string]*replay{}, assets: f.AssetsDir, skins: f.Skins, attachedSubtitles: f.AttachedSubtitles}
 	seal, err := encryption(f.ReplayKey)
 	if err != nil {
 		cancel()
@@ -314,6 +315,7 @@ type instance struct {
 	trickplayPublishInterval time.Duration
 
 	host                 frontend.Host
+	attachedSubtitles    AttachedSubtitleReader
 	ctx                  context.Context
 	cancel               context.CancelFunc
 	mux                  *http.ServeMux
@@ -414,6 +416,27 @@ func (i *instance) Listeners() []frontend.ListenerSpec {
 	}
 	return append(specs, shared...)
 }
+
+func (i *instance) MatchesDedicatedSharedRoute(path string) bool {
+	rest, media := strings.CutPrefix(path, "/sessions/media/")
+	if !media {
+		return path == "/vela" || strings.HasPrefix(path, "/vela/")
+	}
+	id, tail, ok := strings.Cut(rest, "/")
+	if !ok || id == "" {
+		return false
+	}
+	// Disc menu streams have their own route and session store.
+	if _, disc := discMediaGrant(tail); disc {
+		return i.discs != nil && i.discs.HasSession(id)
+	}
+	// Choose by session identity before checking the grant or profile. A
+	// denied request for a Vela session stays with the Vela handler.
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	return i.sessions[id] != nil
+}
+
 func (*instance) Discovery() []frontend.Announcer { return nil }
 func (i *instance) Status(context.Context) frontend.Status {
 	return frontend.Status{TargetVersion: "0", Conformance: "unverified", WebPlayerReady: webclient.VelaReady(i.assets)}
@@ -808,6 +831,7 @@ func (i *instance) resolvedRedirectPrefix(r *http.Request) string {
 }
 
 type requestReceivedKey struct{}
+type playbackRequestTimeKey struct{}
 
 func (i *instance) serverNow() time.Time {
 	if i.host.Now != nil {
@@ -817,6 +841,7 @@ func (i *instance) serverNow() time.Time {
 }
 
 func (i *instance) serve(w http.ResponseWriter, r *http.Request) {
+	playbackRequestTime := time.Now()
 	received := i.serverNow()
 	if i.host.ClientLaunch != nil && i.host.ClientLaunch.Scoped(r.URL.Path) {
 		i.host.ClientLaunch.ServeHTTP(w, r.WithContext(i.identityContext(r)))
@@ -868,6 +893,9 @@ func (i *instance) serve(w http.ResponseWriter, r *http.Request) {
 	if r.Pattern == "POST /vela/v0/titles/{id}/watch" || r.Pattern == "POST /vela/v0/playback" {
 		r = r.WithContext(context.WithValue(r.Context(), requestReceivedKey{}, received))
 	}
+	if r.Pattern == "POST /vela/v0/playback" {
+		r = r.WithContext(context.WithValue(r.Context(), playbackRequestTimeKey{}, playbackRequestTime))
+	}
 	if r.Pattern == "" || r.Pattern == "/vela/v0/" || (r.Method != "POST" && r.Method != "PATCH" && r.Method != "DELETE") {
 		i.mux.ServeHTTP(w, r)
 		return
@@ -897,9 +925,12 @@ func (i *instance) serve(w http.ResponseWriter, r *http.Request) {
 		(r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/vela/v0/multiview/"))
 	var raw json.RawMessage
 	maxBody := int64(1 << 20)
-	if r.Pattern == "POST /vela/v0/interactions" {
+	switch r.Pattern {
+	case "POST /vela/v0/interactions":
 		// This route accepts up to 100 self-contained impression receipts.
 		maxBody = 100*(128<<10) + (1 << 20)
+	case "POST /vela/v0/playlists/import":
+		maxBody = maxPlaylistImportBody
 	}
 	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBody))
 	if err := dec.Decode(&raw); err != nil {
@@ -1563,17 +1594,9 @@ func (i *instance) requestCapabilitiesFor(r *http.Request, v *frontend.Viewer, p
 		live = i.liveTVAvailable(r.Context(), v)
 	}
 	c := i.capabilitiesForLive(live)
-	// Discovery clients use a short timeout. Give optional metadata reads a
-	// shared budget so they cannot use up that window under database load.
-	metadataCtx := r.Context()
-	if v == nil {
-		var cancel context.CancelFunc
-		metadataCtx, cancel = context.WithTimeout(metadataCtx, time.Second)
-		defer cancel()
-	}
 	settings, _ := i.velaSettings()
-	c["features"].(object)["playlistImport"] = i.playlistImportFeature(metadataCtx, settings)
-	c["defaultSkinId"] = i.appearanceDocumentWithContext(metadataCtx).skinID
+	c["features"].(object)["playlistImport"] = i.playlistImportFeature(r.Context(), settings)
+	c["defaultSkinId"] = i.appearanceDocumentWithContext(r.Context()).skinID
 	canSignIn := true
 	if v != nil {
 		access, _ := authhdr.Bearer(r.Header.Get("Authorization"))
@@ -1651,7 +1674,7 @@ func (i *instance) serveMedia(w http.ResponseWriter, r *http.Request) {
 			}
 		}()
 	}
-	if grant, resource, found := strings.Cut(tail, "/"); found && strings.HasPrefix(resource, "disc/") {
+	if grant, disc := discMediaGrant(tail); disc {
 		if device, found := i.serveDiscMedia(w, r, id, grant); found {
 			sessionID, clientID = id, device
 		}

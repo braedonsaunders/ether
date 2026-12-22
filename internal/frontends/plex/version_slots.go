@@ -21,14 +21,46 @@ func versionIdentity(v frontend.ReleaseVariant) string {
 	return v.Release.ID
 }
 
-// orderPlexVersionMenu keeps Auto first and sorts configured Plex menus by
-// resolution descending, ready before fetch, and filled before placeholders.
+// orderPlexVersionMenu puts a Plex menu into its one layout. The resolver
+// already lists its rows in that layout (Auto, the fixed tiers, then every
+// other file in its stable order; resolver/positional_menu.go), and the
+// exact-release rows follow in their own stable order. Nothing is sorted by
+// a row's facts, readiness or availability: those change while the title is
+// listed, and a row that moved for them would turn a kept mediaIndex into
+// another version. Only the "More versions" action moves to the end.
 // Synthetic test menus without KindAutoVersionID retain their authored order.
 func orderPlexVersionMenu(versions []frontend.ReleaseVariant) []frontend.ReleaseVariant {
 	if len(versions) <= 1 || versions[0].ID != frontend.KindAutoVersionID {
 		return versions
 	}
-	return quality.OrderedVersionMenu(versions)
+	out := make([]frontend.ReleaseVariant, 0, len(versions))
+	var choices, more []frontend.ReleaseVariant
+	for i, v := range versions {
+		switch {
+		case i > 0 && v.ID == frontend.MoreVersionsSelector:
+			more = append(more, v)
+		case i > 0 && isReleaseChoice(v.ID):
+			choices = append(choices, v)
+		default:
+			out = append(out, v)
+		}
+	}
+	return slices.Concat(out, choices, more)
+}
+
+// orderAppendedPlexVersions keeps the first issued rows of a menu a Plex app
+// already holds exactly where they are, and orders only the rows appended
+// after them. The app can send a position from the issued menu, so a reopen
+// that adds rows must not re-sort the rows it already listed.
+func orderAppendedPlexVersions(versions []frontend.ReleaseVariant, issued int) []frontend.ReleaseVariant {
+	if issued <= 1 {
+		return orderPlexVersionMenu(versions)
+	}
+	if issued >= len(versions) {
+		return versions
+	}
+	tail := orderPlexVersionMenu(append([]frontend.ReleaseVariant{versions[0]}, versions[issued:]...))
+	return append(slices.Clone(versions[:issued]), tail[1:]...)
 }
 
 type slotMediaRender func(context.Context, map[frontend.VariantRef]int64) []model.Media
@@ -53,8 +85,40 @@ func (s *Server) finishSlotPage(ctx context.Context, pr *Request, page *slotMedi
 	}
 }
 
+// versionPartIdentity keys a row's Media and Part ids. A configured row a
+// file fills is keyed by that file's release (the release's stored Part
+// number), not by its selector: a refill puts another file behind the
+// selector, and an id a Plex app kept from an earlier list must never open
+// another file. Every other row is keyed by its identity: an exact row by
+// its choice, the anchor and edition rows by their release, and a row no
+// file fills yet by its selector.
+func versionPartIdentity(v frontend.ReleaseVariant) string {
+	if !v.Auto && frontend.IsExplicitVersionSlotSelector(v.ID) && v.Release.ID != "" && !placeholderSlot(v) {
+		if v.PartRelease != "" {
+			return v.PartRelease
+		}
+		return v.Release.ID
+	}
+	return versionIdentity(v)
+}
+
+// filePartRow finds the configured row a list keys by this file identity
+// (versionPartIdentity). A Part kept for that row then opens it as its slot,
+// with its copies, while the row still lists that file.
+func filePartRow(versions []frontend.ReleaseVariant, ref string) (frontend.ReleaseVariant, bool) {
+	if ref == "" || frontend.IsAutoVersionSelector(ref) || frontend.IsExplicitVersionSlotSelector(ref) || isReleaseChoice(ref) {
+		return frontend.ReleaseVariant{}, false
+	}
+	for _, v := range versions {
+		if !v.Auto && frontend.IsExplicitVersionSlotSelector(v.ID) && versionPartIdentity(v) == ref {
+			return v, true
+		}
+	}
+	return frontend.ReleaseVariant{}, false
+}
+
 func slotRef(t *frontend.Title, v frontend.ReleaseVariant) frontend.VariantRef {
-	return frontend.VariantRef{Key: t.Key, ReleaseID: versionIdentity(v)}
+	return frontend.VariantRef{Key: t.Key, ReleaseID: versionPartIdentity(v)}
 }
 
 func (s *Server) variantRefs(t *frontend.Title, versions []frontend.ReleaseVariant) []frontend.VariantRef {
@@ -97,25 +161,15 @@ func (s *Server) variantIDsFor(ctx context.Context, refs []frontend.VariantRef) 
 	return ids, nil
 }
 
-const optionalPlexReadBudget = 250 * time.Millisecond
-
-// Bound optional episode reads separately so a slow database read leaves
-// the main metadata response time to finish.
-func episodeBrowseReadContext(ctx context.Context, pr *Request) (context.Context, context.CancelFunc) {
-	if !pr.episodeBrowse {
-		return ctx, func() {}
-	}
-	budget := optionalPlexReadBudget
-	if deadline, ok := ctx.Deadline(); ok {
-		budget = min(budget, time.Until(deadline)/2)
-	}
-	return context.WithTimeout(ctx, budget)
-}
+// outsideJoinWait bounds a detail render's join of work that reaches
+// outside the server: a probe flight already reading the source, version
+// discovery joining an in-flight indexer search. The page renders without
+// it (estimated tracks, the published menu) and the work finishes behind.
+// Local reads never take a deadline.
+const outsideJoinWait = 250 * time.Millisecond
 
 func (s *Server) renderVariantIDs(ctx context.Context, pr *Request, refs []frontend.VariantRef) (map[frontend.VariantRef]int64, error) {
-	readCtx, cancel := episodeBrowseReadContext(ctx, pr)
-	defer cancel()
-	ids, err := s.variantIDsFor(readCtx, refs)
+	ids, err := s.variantIDsFor(ctx, refs)
 	if err != nil {
 		if pr.episodeBrowse && (errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)) {
 			pr.episodeBrowsePartial = true
@@ -155,6 +209,19 @@ func (s *Server) slotMedia(ctx context.Context, pr *Request, t *frontend.Title, 
 			if warm, id, found := source.WarmProbeRelease(pr.User, caps, t.Key); found {
 				info, warmRelease = warm, id
 			}
+		}
+	}
+	// Auto plays the release a completed warm-up opened (a detail open, a
+	// Play tap or the next-episode warm-up), which can differ from the lead
+	// the cached menu names. Auto describes that file with its probed
+	// streams; a Plex app that reads the other release's unprobed estimate
+	// finds no video and an unknown audio track and asks for a transcode.
+	warmAuto := warmRelease != "" && len(versions) > 0 && versions[0].Auto &&
+		(versions[0].Release.ID != warmRelease || detailTrackRank(versions[0].Info) < detailTracksVerified)
+	if warmAuto && versions[0].Release.ID != warmRelease {
+		if j := slices.IndexFunc(versions, func(v frontend.ReleaseVariant) bool { return v.Release.ID == warmRelease }); j > 0 {
+			versions = slices.Clone(versions)
+			versions[0].Release = versions[j].Release
 		}
 	}
 	var (
@@ -242,7 +309,7 @@ func (s *Server) slotMedia(ctx context.Context, pr *Request, t *frontend.Title, 
 		} else if detailTrackRank(info) == detailTracksVerified && len(versions) > 0 {
 			auto := versions[0]
 			placeholder := auto.Release.ID == "" || strings.HasPrefix(auto.Release.ID, frontend.VersionSelectorPrefix)
-			if (placeholder || auto.Release.ID == warmRelease) && detailTrackRank(auto.Info) < detailTracksVerified {
+			if warmAuto || (placeholder || auto.Release.ID == warmRelease) && detailTrackRank(auto.Info) < detailTracksVerified {
 				infoTarget = int64(t.Key)
 			}
 		}
@@ -271,14 +338,21 @@ func (s *Server) slotMedia(ctx context.Context, pr *Request, t *frontend.Title, 
 		!s.isPluginMusicTitle(ctx, t.Key, t) && t.MediaClass != frontend.MediaClassMusic &&
 		compactPlexVersionMenu(pr) &&
 		(webCopyOnly || configuredAuto || slices.ContainsFunc(versions, hasVersionAvailability))
+	labelPicker := !compactMenu && len(versions) > 1 && streams && !batchDetail && !searchSummary && pr.versionItemKey == t.Key
 	var compactEntries []compactPlexMenuEntry
+	var bareMKVRows []bareMKVVersion
 	if compactMenu {
 		compactEntries = make([]compactPlexMenuEntry, 0, len(versions))
 	}
-	// A plain Watch uses Android's own Media ranking. Expose only Auto as
-	// a delivery candidate before admission. The picker still gets each
-	// issued ID, Part key, source resolution and known source bitrate.
-	mobileAutoOnly := (mobileDetail || mobileQueue) && (ps == nil && !pin.frozen || ps != nil && ps.PreparedOnly) &&
+	// A plain Play can arrive with exactly the same mediaIndex as an
+	// explicit pick. On iOS this can promote a remote tier over a local
+	// Auto file. Offer the other slots as picker rows before admission, as
+	// on Android Mobile. Keep their IDs, Part keys, source rates and labels.
+	// Never reinterpret an incoming selection or change a resumed choice.
+	iosLocalAuto := streams && pr.versionItemKey == t.Key && plexIOSClient(pr) &&
+		configuredAuto && versions[0].Release.GrantedLocalFile() && !hasResumed &&
+		!versions[0].Remembered && pin.admittedRelease == ""
+	mobileAutoOnly := (mobileDetail || mobileQueue || iosLocalAuto) && (ps == nil && !pin.frozen || ps != nil && ps.PreparedOnly) &&
 		selected == int64(t.Key) && len(versions) > 1 && configuredAuto
 	usedFiles := make(map[string]bool, len(versions))
 	appleTV := plexAppleTVClient(pr)
@@ -295,6 +369,29 @@ func (s *Server) slotMedia(ctx context.Context, pr *Request, t *frontend.Title, 
 		probedRelease = resumedRel.ID
 	}
 	probed := detailTrackRank(slotInfo) == detailTracksVerified
+	// A row for the file Auto presents (an exact pick the viewer made, which
+	// Auto now presents, or a configured row for that file) is described as
+	// fully as Auto: any client that lands on it plays that same file. Plex
+	// Web resumes a kept mediaIndex only on a fully described Media, so an
+	// exact pick resumes on its own row. The description depends on the
+	// row's file only, not on whether a session is live.
+	var autoFile frontend.Release
+	if len(versions) > 0 && versions[0].Auto && versions[0].Release.ID != "" && !placeholderSlot(versions[0]) &&
+		!strings.HasPrefix(versions[0].Release.ID, frontend.VersionSelectorPrefix) {
+		autoFile = versions[0].Release
+	}
+	autoFileRow := func(v frontend.ReleaseVariant) bool {
+		return autoFile.ID != "" && !v.Auto && frontend.VersionSlotLanguage(v.ID) == "" &&
+			v.Release.ID != "" && quality.SameReleaseCopy(v.Release, autoFile)
+	}
+	autoInfo := frontend.MediaInfo{Estimated: true}
+	// autoRate is the rate the Auto Media advertises. Plex Web's plain Play
+	// takes the highest-rate fully described Media when it kept no index;
+	// a row heavier than Auto would win it over the viewer's remembered
+	// pick or Auto. Such a row is a manual offer there: listed and
+	// selectable, never chosen on its own. A pick of it becomes the
+	// remembered pick, which Auto then presents.
+	autoRate := -1
 	for _, v := range versions {
 		id := s.variantMediaID(t, v, ids)
 		// Home can expose an alternate only after its ID has been published.
@@ -302,7 +399,7 @@ func (s *Server) slotMedia(ctx context.Context, pr *Request, t *frontend.Title, 
 		if id == 0 && buildingHomeScreen(ctx) {
 			continue
 		}
-		listedChoice := isReleaseChoice(v.ID) && (ps == nil || id != selected)
+		listedChoice := isReleaseChoice(v.ID) && (ps == nil || id != selected) && !autoFileRow(v)
 		offered := v.Release
 		claimed := v.Info
 		appliedSlotProbe := false
@@ -335,6 +432,12 @@ func (s *Server) slotMedia(ctx context.Context, pr *Request, t *frontend.Title, 
 				}
 			}
 		}
+		if v.Auto {
+			autoInfo = v.Info
+		} else if v.Info.Estimated && !autoInfo.Estimated && autoFileRow(v) {
+			// The same file as Auto: the same file facts.
+			v.Info = autoInfo
+		}
 		probedVideo := !v.Info.Estimated && v.Info.Video() != nil
 		if probedVideo && v.Info.Size > 0 && v.Release.Size <= 0 {
 			v.Release.Size = v.Info.Size
@@ -366,7 +469,12 @@ func (s *Server) slotMedia(ctx context.Context, pr *Request, t *frontend.Title, 
 		coldWebOffer := plexWeb && (playbackFacts.Estimated || !playbackFacts.HasPlayableMedia())
 		webPickerOnly := webCopyOnly && streams && !v.Auto && id != selected &&
 			(coldWebOffer || v.Availability == frontend.VersionUnavailable)
-		manualOffer := listedChoice || (!v.Auto && id != selected && (coldWebOffer || (appleTV && v.AboveProfileLimit) ||
+		// A row for Auto's file plays what Auto plays, so it is never a
+		// manual-only offer once that file's facts are known.
+		autoFacts := autoFileRow(v) && !playbackFacts.Estimated && playbackFacts.HasPlayableMedia()
+		heavierThanAuto := plexWeb && !v.Auto && autoRate >= 0 && !autoFileRow(v) &&
+			plexVersionDisplayMedia(v, t.Runtime).BitrateKbps > autoRate
+		manualOffer := listedChoice || (!v.Auto && id != selected && !autoFacts && (coldWebOffer || heavierThanAuto || (appleTV && v.AboveProfileLimit) ||
 			(!htmlTV && manualOnlyOffer(v, playbackFacts))))
 		mobileManual := mobileAutoOnly && !v.Auto
 		manualOffer = manualOffer || mobileManual
@@ -494,6 +602,9 @@ func (s *Server) slotMedia(ctx context.Context, pr *Request, t *frontend.Title, 
 			if !mobileSummary {
 				sel = s.mediaTrackSelection(ctx, pr, t, active, facts, slotSelection)
 			}
+			if streams && !batchDetail && !searchSummary && id == selected && pr.versionItemKey == t.Key {
+				facts, sel = s.projectSourceTrackRow(ctx, pr, t, facts, v.Release, active, sel, slotSelection.subtitleSet)
+			}
 			ik := streamIK
 			if !streams {
 				ik = playIdentityKey{}
@@ -510,7 +621,14 @@ func (s *Server) slotMedia(ctx context.Context, pr *Request, t *frontend.Title, 
 				*selectedChapterMedia = v.Info
 			}
 		}
-		reserveMediaTitle(&m, usedLabels)
+		if v.Auto {
+			autoRate = m.Bitrate
+		}
+		if labelPicker && isBareMKVVersion(&m, labelVariant) {
+			bareMKVRows = append(bareMKVRows, bareMKVVersion{len(out), labelVariant})
+		} else {
+			reserveMediaTitle(&m, usedLabels)
+		}
 		applyMediaEdition(&m, label, labelVariant.MenuEdition)
 		if compactMenu {
 			if probedVideo && !labelVariant.FixedLabel && !listedChoice {
@@ -528,6 +646,8 @@ func (s *Server) slotMedia(ctx context.Context, pr *Request, t *frontend.Title, 
 	}
 	if compactMenu {
 		applyCompactPlexVersionMenu(pr, t.Key, out, compactEntries)
+	} else if labelPicker {
+		distinguishBareMKVVersions(out, bareMKVRows)
 	}
 	// A settings list is issued only by detail/queue. Hubs and batch lookups
 	// project the same configured slots without creating per-client flow rows.

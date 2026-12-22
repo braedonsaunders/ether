@@ -32,7 +32,13 @@ type clientObservation struct {
 const (
 	clientObservationInterval = int64(time.Minute / time.Second)
 	clientObservationCacheCap = 16_384
+	frontendClientCountBatch  = 64
 )
+
+type frontendClientCount struct {
+	count int
+	known bool
+}
 
 // frontendClients records authenticated device identifiers without putting
 // database latency on the request path. Cluster nodes share the same table.
@@ -152,38 +158,94 @@ func (c *frontendClients) record(ctx context.Context, _ clientDevice, o clientOb
 	return err
 }
 
-func (c *frontendClients) count(ctx context.Context, surface frontend.Protocol) (int, bool) {
+func (c *frontendClients) counts(ctx context.Context, surfaces []frontend.Protocol) map[frontend.Protocol]frontendClientCount {
+	counts := make(map[frontend.Protocol]frontendClientCount, len(surfaces))
+	if len(surfaces) == 0 {
+		return counts
+	}
 	cutoff := c.now().Add(-24 * time.Hour).Unix()
-	var pending []clientObservation
+	pending := make(map[frontend.Protocol][]string, len(surfaces))
+	for _, surface := range surfaces {
+		pending[surface] = nil
+	}
+
+	// Take the pending snapshot before reading durable rows so a write
+	// committing in between cannot disappear from both sources.
 	if c.writes == nil {
-		for _, value := range store.PendingBookkeepingValues(c.db, clientObservationKind(surface)) {
-			pending = append(pending, value.(clientObservation))
+		for surface := range pending {
+			for _, value := range store.PendingBookkeepingValues(c.db, clientObservationKind(surface)) {
+				o := value.(clientObservation)
+				if o.surface == surface && o.seen >= cutoff {
+					pending[surface] = append(pending[surface], o.hash)
+				}
+			}
 		}
 	} else {
-		pending = c.writes.PendingValues()
-	}
-	c.mu.Lock()
-	lastIncomplete, failed := c.incomplete[surface]
-	c.mu.Unlock()
-	known := !failed || lastIncomplete < cutoff
-	hashes := make([]any, 0, len(pending)+2)
-	for _, o := range pending {
-		if o.surface == surface && o.seen >= cutoff {
-			hashes = append(hashes, o.hash)
+		for _, o := range c.writes.PendingValues() {
+			if hashes, requested := pending[o.surface]; requested && o.seen >= cutoff {
+				pending[o.surface] = append(hashes, o.hash)
+			}
 		}
 	}
-	if len(hashes) == 0 {
-		var count int
-		err := c.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM frontend_clients_seen WHERE surface=? AND last_seen>=?`, string(surface), cutoff).Scan(&count)
-		return count, err == nil && known
+	c.mu.Lock()
+	for surface, hashes := range pending {
+		lastIncomplete, failed := c.incomplete[surface]
+		counts[surface] = frontendClientCount{count: len(hashes), known: !failed || lastIncomplete < cutoff}
 	}
-	// A write can finish between taking the pending snapshot and reading the
-	// durable rows. Subtract the intersection so each device is counted once.
-	query := `SELECT COUNT(*),COUNT(CASE WHEN device_hash IN (` + store.Placeholders(len(hashes)) + `) THEN 1 END)
-FROM frontend_clients_seen WHERE surface=? AND last_seen>=?`
-	var count, overlap int
-	err := c.db.QueryRowContext(ctx, query, append(hashes, string(surface), cutoff)...).Scan(&count, &overlap)
-	return count + len(hashes) - overlap, err == nil && known
+	c.mu.Unlock()
+
+	for batch := range store.Chunks(surfaces, frontendClientCountBatch) {
+		committed, err := c.committedCounts(ctx, batch, cutoff, pending)
+		for _, surface := range batch {
+			counts[surface] = frontendClientCount{
+				count: len(pending[surface]) + committed[surface],
+				known: err == nil && counts[surface].known,
+			}
+		}
+	}
+	return counts
+}
+
+// committedCounts returns only the durable devices missing from the pending
+// snapshot. Subtract the overlap in the same read as the durable counts.
+func (c *frontendClients) committedCounts(ctx context.Context, surfaces []frontend.Protocol, cutoff int64, pending map[frontend.Protocol][]string) (map[frontend.Protocol]int, error) {
+	countSQL := "COUNT(*)"
+	var overlap strings.Builder
+	args := make([]any, 0, 3*len(surfaces)+1)
+	for _, surface := range surfaces {
+		if hashes := pending[surface]; len(hashes) > 0 {
+			keys, arg := store.TextKeyRows(store.DialectOf(c.db), hashes)
+			overlap.WriteString(" WHEN surface=? AND device_hash IN (" + keys + ") THEN 1")
+			args = append(args, string(surface), arg)
+		}
+	}
+	if overlap.Len() > 0 {
+		countSQL += " - COUNT(CASE" + overlap.String() + " END)"
+	}
+	for _, surface := range surfaces {
+		args = append(args, string(surface))
+	}
+	args = append(args, cutoff)
+	rows, err := c.db.QueryContext(ctx, `SELECT surface,`+countSQL+`
+FROM frontend_clients_seen WHERE surface IN (`+store.Placeholders(len(surfaces))+`) AND last_seen>=? GROUP BY surface`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	counts := make(map[frontend.Protocol]int, len(surfaces))
+	for rows.Next() {
+		var surface string
+		var count int
+		if err := rows.Scan(&surface, &count); err != nil {
+			return nil, err
+		}
+		counts[frontend.Protocol(surface)] = count
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return counts, nil
 }
 
 func (c *frontendClients) Close() {

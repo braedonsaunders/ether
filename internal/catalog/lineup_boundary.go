@@ -9,6 +9,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/flight"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 type browseBoundaryKey struct {
@@ -35,7 +36,10 @@ func (c *Catalog) NextLineupBoundary(ctx context.Context, now time.Time, availab
 }
 
 func (c *Catalog) lineupBoundaries(ctx context.Context, now time.Time, availability config.Availability) titleUnionBoundaries {
-	b := c.homeBoundarySeeks(ctx)
+	b := titleUnionBoundaries{
+		releaseIndex:      c.indexedBy(boundaryReleaseIndex),
+		seekNativeRelease: store.DialectOf(c.db) == store.Postgres,
+	}
 	seek := func(query string, offset time.Duration, args ...any) {
 		bind := append(append([]any(nil), args...), now.Add(-offset).Unix(), int64(offset/time.Second))
 		b.add("SELECT ("+query+") + ? AS boundary", bind...)
@@ -54,16 +58,19 @@ func (c *Catalog) lineupBoundaries(ctx context.Context, now time.Time, availabil
 		// Seek upcoming fallback candidates in release order. Keep the
 		// home check correlated so PostgreSQL probes the key for each
 		// candidate instead of hashing the full home-release mirror.
-		fallback := `SELECT t.released_ts FROM catalog_titles t
-			WHERE t.type='movie' AND t.adult=0 AND t.release_known=1 AND t.released_ts>?
+		const fallbackFrom = `SELECT t.released_ts FROM catalog_titles t`
+		const fallbackRange = `t.type='movie' AND t.adult=0 AND t.release_known=1 AND t.released_ts>?
 			AND NOT EXISTS (SELECT 1 FROM catalog_home_release h WHERE h.key=t.key AND h.checked=1 AND h.earliest_ts<>0 LIMIT 1 OFFSET 0)
 			ORDER BY t.released_ts LIMIT 1`
-		if b.releaseIndex != "" {
+		switch {
+		case b.releaseIndex == "":
+			seek(fallbackFrom+" WHERE "+fallbackRange, homeReleaseAge+time.Second)
+		case core.SmallHostHomeRead(ctx):
 			// Any release in the range is a conservative expiry. Avoid
 			// walking all candidates with a home-release record.
 			b.releases(string(core.TypeMovie), now.Unix(), int64(homeReleaseAge/time.Second)+1)
-		} else {
-			seek(fallback, homeReleaseAge+time.Second)
+		default:
+			seek(fallbackFrom+b.releaseIndex+"WHERE "+fallbackRange, homeReleaseAge+time.Second)
 		}
 	}
 	if c.config().ReleaseMode == config.ModeDigital && c.config().HomeReleaseOffsetDays != availability.HomeReleaseOffsetDays {
@@ -142,7 +149,10 @@ func (c *Catalog) readNextBrowseBoundary(ctx context.Context, now time.Time, ava
 
 func (c *Catalog) nextBrowseBoundary(ctx context.Context, now time.Time, b titleUnionBoundaries) (time.Time, error) {
 	var stamp sql.NullInt64
-	if err := c.scanBrowseBoundary(ctx, "SELECT MIN(boundary) FROM ("+strings.Join(b.parts, " UNION ALL ")+") boundaries WHERE boundary>?", append(b.args, now.Unix()), &stamp); err != nil {
+	// Filter the aggregate's input so SQLite cannot push the cutoff into
+	// the UNION ALL arms and evaluate their scalar seeks twice.
+	query := "SELECT MIN(boundary) FILTER (WHERE boundary>?) FROM (" + strings.Join(b.parts, " UNION ALL ") + ") boundaries"
+	if err := c.scanBrowseBoundary(ctx, query, append([]any{now.Unix()}, b.args...), &stamp); err != nil {
 		return time.Time{}, err
 	}
 	var next time.Time

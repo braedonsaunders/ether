@@ -566,7 +566,7 @@ func (f *fakeAD) handler(t *testing.T) http.Handler {
 		f.mu.Lock()
 		f.deleted = append(f.deleted, r.PostForm.Get("id"))
 		f.mu.Unlock()
-		ok(w, `{"message":"deleted"}`)
+		ok(w, `{"message":"Magnet was successfully deleted"}`)
 	}))
 	mux.HandleFunc("GET /v4/user", auth(func(w http.ResponseWriter, r *http.Request) {
 		ok(w, `{"user":{"username":"o","isPremium":true,"premiumUntil":1900000000}}`)
@@ -602,19 +602,33 @@ func TestAllDebridFlow(t *testing.T) {
 	}
 }
 
-func TestAllDebridNotReadyIsRemoved(t *testing.T) {
-	f := &fakeAD{ready: false}
-	srv := httptest.NewServer(f.handler(t))
-	defer srv.Close()
-	p := newAllDebrid(testKey, fastOpts(srv.URL))
-	req, settle := withClaims(t, acquireReq(true), config.DebridAllDebrid)
-	acq, err := p.Acquire(context.Background(), req)
-	settle(acq, err)
-	if !errors.Is(err, core.ErrNotCached) {
-		t.Fatalf("got %v", err)
-	}
-	if len(f.deleted) != 1 || f.deleted[0] != "555" {
-		t.Fatalf("deleted %v", f.deleted)
+func TestAllDebridPartialBaselineCannotAuthorizeUpload(t *testing.T) {
+	for _, tc := range []struct {
+		name, magnets, pendingID string
+	}{
+		{"missing hash", "[]", ""},
+		{"exact live match", fmt.Sprintf(`[{"id":777,"hash":%q,"statusCode":1}]`, testHash), "777"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == http.MethodGet && r.URL.Path == "/v4.1/magnet/status" && r.URL.Query().Get("id") == "":
+					w.WriteHeader(http.StatusPartialContent)
+					fmt.Fprintf(w, `{"status":"success","data":{"magnets":%s}}`, tc.magnets)
+				case r.Method == http.MethodGet && r.URL.Path == "/v4.1/magnet/status" && r.URL.Query().Get("id") == tc.pendingID:
+					fmt.Fprintf(w, `{"status":"success","data":{"magnets":{"id":777,"hash":%q,"statusCode":1}}}`, testHash)
+				default:
+					t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+					http.NotFound(w, r)
+				}
+			}))
+			defer srv.Close()
+			_, err := newAllDebrid(testKey, fastOpts(srv.URL)).Acquire(t.Context(), acquireReq(true))
+			if tc.pendingID == "" && !errors.Is(err, ErrListIncomplete) ||
+				tc.pendingID != "" && (!errors.Is(err, core.ErrNotCached) || pendingTorrent(err) != tc.pendingID) {
+				t.Fatalf("got %v, want an incomplete read or the exact pending item %q", err, tc.pendingID)
+			}
+		})
 	}
 }
 
@@ -678,8 +692,8 @@ func TestAllDebridHeldLiveMagnetIsPreferred(t *testing.T) {
 	}
 }
 
-// A failed magnet for the hash does not block a new upload. The id the
-// upload answers with is Ether's only when it is not one already held.
+// A failed magnet for the hash does not block a new upload. Even a different
+// ID in the result gives no exclusive creation proof.
 func TestAllDebridFailedHeldMagnetIsUploadedAgain(t *testing.T) {
 	t.Run("same id, still failed", func(t *testing.T) {
 		f := &fakeAD{held: []fakeADMagnet{{777, 7}}}
@@ -702,10 +716,10 @@ func TestAllDebridFailedHeldMagnetIsUploadedAgain(t *testing.T) {
 		req, settle := withClaims(t, acquireReq(true), config.DebridAllDebrid)
 		acq, err := adServer(t, f).Acquire(context.Background(), req)
 		settle(acq, err)
-		if !errors.Is(err, core.ErrNotCached) {
+		if !errors.Is(err, core.ErrNotCached) || pendingTorrent(err) != "555" {
 			t.Fatalf("got %v", err)
 		}
-		if f.uploads != 1 || len(f.deleted) != 1 || f.deleted[0] != "555" {
+		if f.uploads != 1 || len(f.deleted) != 0 {
 			t.Fatalf("uploads %d, deleted %v", f.uploads, f.deleted)
 		}
 	})

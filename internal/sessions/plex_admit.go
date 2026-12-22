@@ -236,6 +236,10 @@ func (b *Broker) reusePlexSession(ctx context.Context, v *core.Viewer, req front
 	old := *current
 	b.mu.Unlock()
 
+	if core.PlexDecisionHEAD(ctx) {
+		return old.public, true, nil
+	}
+
 	// A reused transcode ID can identify a different title. Release the old
 	// encoder and source before publishing a fresh grant and timeline.
 	if old.public.Item != p.request.Item || old.public.Channel != p.request.Channel {
@@ -445,7 +449,7 @@ func (b *Broker) NotePlexEncoder(id string, format frontend.StreamFormat, decisi
 		b.bindings.Put(entry)
 	}
 	b.mu.Unlock()
-	b.recordPlaybackDecision(playID, decision)
+	b.recordPlaybackDecision(context.Background(), playID, decision)
 }
 
 // StopProtocol releases every local session for one mounted surface.

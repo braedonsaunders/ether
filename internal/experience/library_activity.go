@@ -293,7 +293,7 @@ func (s *Service) latestFromMixedLibrary(ctx context.Context, v *core.User, lib 
 				}
 			}
 			for _, item := range pers {
-				if !TitleAllowed(s.d.Visibility.Policy, v, &item.Title) {
+				if !TitleAllowedContext(ctx, s.d.Visibility.Policy, v, &item.Title) {
 					continue
 				}
 				if filterPlayed && watched[item.Title.Key] != playedOnly {
@@ -425,8 +425,9 @@ func (s *Service) latestIndexed(ctx context.Context, v *core.User, filter core.F
 		items, err = s.allowTitles(s.preparePageVisibility(ctx, v, items), v, items)
 	} else {
 		vis := withoutSectionCheck(s.d.Visibility)
-		items = vis.Available(s.preparePageVisibility(ctx, v, items), v, items)
-		items = slices.DeleteFunc(slices.Clone(items), func(t core.Title) bool { return !vis.Playable(ctx, v, &t) })
+		visibilityCtx := s.preparePageVisibility(ctx, v, items)
+		items = vis.Available(visibilityCtx, v, items)
+		items = slices.DeleteFunc(slices.Clone(items), func(t core.Title) bool { return !vis.Playable(visibilityCtx, v, &t) })
 	}
 	if err != nil {
 		return nil, err
@@ -601,14 +602,27 @@ func (s *Service) Resume(ctx context.Context, viewer *core.Viewer, dev core.Devi
 	processed := 0
 	var items []core.Title
 	seenShows := map[core.RatingKey]bool{}
+	// Titles are checked in growing slices of the viewer's window. The
+	// window is read at most twice: the first slice, then the whole scan
+	// limit once when hidden titles leave the page short.
+	var window []core.WatchStatus
+	read := 0
 	for {
-		states, err := s.d.State.InProgress(ctx, v.ID, fetch)
-		if err != nil {
-			return page, err
+		if fetch > read && len(window) >= read {
+			next := fetch
+			if read > 0 {
+				next = activityScanLimit + 1
+			}
+			statuses, err := s.d.State.InProgress(ctx, v.ID, next)
+			if err != nil {
+				return page, err
+			}
+			if len(statuses) < processed {
+				return page, errors.New("experience: resume state changed during scan")
+			}
+			window, read = statuses, next
 		}
-		if len(states) < processed {
-			return page, errors.New("experience: resume state changed during scan")
-		}
+		states := window[:min(fetch, len(window))]
 		// The batch's titles and their series in two reads, not one read
 		// (and one hydration) per in-progress title.
 		readTitles := s.d.CachedGetMany

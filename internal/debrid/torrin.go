@@ -219,16 +219,25 @@ func torrinJobPath(id string) string {
 	return torrinJobsPath + "/" + url.PathEscape(id)
 }
 
+// job is Play's job read: readJob, then the forget of a job reported gone.
 func (p *torrin) job(ctx context.Context, id string) (torrinJob, error) {
+	job, err := p.readJob(ctx, id, nil)
+	if errors.Is(err, ErrGone) && torrinJobPath(id) != "" {
+		p.list.forget(id)
+	}
+	return job, err
+}
+
+// readJob is the job request and decode Play's job and Keep share; it
+// refuses an answer for another id and forgets nothing. reply, when set,
+// receives the answer.
+func (p *torrin) readJob(ctx context.Context, id string, reply *apiReply) (torrinJob, error) {
 	var job torrinJob
 	path := torrinJobPath(id)
 	if path == "" {
 		return job, ErrGone
 	}
-	_, err := p.do(ctx, apiRequest{method: http.MethodGet, path: path}, &job)
-	if errors.Is(err, ErrGone) {
-		p.list.forget(id)
-	}
+	_, err := p.do(ctx, apiRequest{method: http.MethodGet, path: path, reply: reply}, &job)
 	if err == nil && job.ID != id {
 		return job, ErrTransient
 	}
@@ -387,7 +396,16 @@ func (p *torrin) Remove(ctx context.Context, id string) error {
 	if path == "" {
 		return ErrGone
 	}
-	_, err := p.do(ctx, apiRequest{method: http.MethodDelete, path: path}, nil)
+	var reply apiReply
+	status, err := p.do(ctx, apiRequest{method: http.MethodDelete, path: path, reply: &reply}, nil)
+	if err == nil && status != http.StatusNoContent {
+		var receipt struct {
+			Status string `json:"status"`
+		}
+		if status != http.StatusOK || json.Unmarshal(reply.body, &receipt) != nil || receipt.Status != "deleted" {
+			return fmt.Errorf("torrin: removal not confirmed (HTTP %d): %w", status, ErrTransport)
+		}
+	}
 	if err == nil || errors.Is(err, ErrGone) {
 		p.list.forget(id)
 	}

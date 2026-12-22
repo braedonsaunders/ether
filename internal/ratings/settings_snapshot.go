@@ -5,6 +5,7 @@ import (
 	"maps"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	ratingkit "github.com/braedonsaunders/ether/internal/frontend/kit/ratings"
 )
 
 type settingsSnapshotKey struct{ service *Service }
@@ -71,4 +72,35 @@ func (s *Service) WithPage(ctx context.Context, titles []core.Title) context.Con
 	}
 	maps.Copy(rows, prev.rows)
 	return context.WithValue(ctx, pageSnapshotKey{s}, pageSnapshot{provider: provider, rows: rows})
+}
+
+// NeedsPosterLookup uses the render's existing cache snapshot. A fresh empty
+// result is a provider answer, so it does not keep demanding new lookups.
+func (s *Service) NeedsPosterLookup(ctx context.Context, title *core.Title, sources []string) bool {
+	snapshot, _ := ctx.Value(pageSnapshotKey{s}).(pageSnapshot)
+	row, checked := snapshot.rows[title.Key]
+	if !checked {
+		return false
+	}
+	cfg, err := s.settings(ctx)
+	if err != nil || !cfg.Enabled || snapshot.provider != cacheProvider(cfg) || row.servable(cfg, sourceOf(title), s.o.Now()) {
+		return false
+	}
+	if sources == nil {
+		sources = []string{cfg.Critic, cfg.Audience}
+	}
+	for _, provider := range []string{cfg.Provider, cfg.BackupProvider} {
+		if !eligible(title, provider) {
+			continue
+		}
+		for _, source := range sources {
+			if source == CataloguePosterSource() && ratingkit.CatalogueBadge(title) != nil {
+				continue
+			}
+			if suppliesPosterRating(provider, source) {
+				return true
+			}
+		}
+	}
+	return false
 }

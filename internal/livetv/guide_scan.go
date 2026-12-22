@@ -43,7 +43,7 @@ func (s *Service) ScanGuide(ctx context.Context, u *core.User, channels []Channe
 	}
 	var ready map[string]bool
 	if partialVirtual {
-		ctx, ready, err = s.withOnNowVirtual(ctx, channels)
+		ctx, ready, err = s.withWarmVirtual(ctx, channels)
 	} else {
 		ctx, err = s.withVirtualGuide(ctx, channels)
 	}

@@ -33,19 +33,16 @@ func TestPlayPreparationsWaitIsBoundedAndNeverDrops(t *testing.T) {
 	case <-time.After(30 * time.Millisecond):
 	}
 	endOther()
-	select {
-	case waited := <-released:
-		if waited < 0 {
-			t.Fatal("wait not reported as deferred")
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("not released when the last preparation ended")
+	// Released when the last preparation ends; a wait that is never
+	// released fails on the test timeout, not on a wall-clock budget.
+	if waited := <-released; waited < 0 {
+		t.Fatal("wait not reported as deferred")
 	}
 
 	stuck := plays.begin()
 	defer stuck()
-	start := time.Now()
-	if _, deferred := plays.waitIdle(context.Background(), 20*time.Millisecond); !deferred || time.Since(start) > 3*time.Second {
+	// stuck never ends, so this returns only through its own limit.
+	if _, deferred := plays.waitIdle(context.Background(), 20*time.Millisecond); !deferred {
 		t.Fatal("bounded wait did not return at its limit")
 	}
 	ctx, cancel := context.WithCancel(context.Background())

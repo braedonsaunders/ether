@@ -2,6 +2,7 @@ package backup
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -26,6 +27,13 @@ import (
 // each node keeps Retain bundles of its own, the shared directory keeps
 // Retain in total.
 
+func backupLocationLock(node Node, dir string, shared bool) string {
+	if shared {
+		return "backup:shared:" + filepath.Clean(dir)
+	}
+	return "backup:node:" + node.ID
+}
+
 // record reconciles the rows for the bundles in dir (this node's own
 // directory, or the shared one) with the files present.
 func (s *Service) record(ctx context.Context, node Node, dir string, shared bool) error {
@@ -34,16 +42,19 @@ func (s *Service) record(ctx context.Context, node Node, dir string, shared bool
 		return err
 	}
 	defer tx.Rollback()
-	lockKey := "backup:node:" + node.ID
-	if shared {
-		lockKey = "backup:shared:" + filepath.Clean(dir)
-	}
 	// Every node must agree which shared bundles are already recorded.
 	// Take the filesystem snapshot after the lock too, so a waiter cannot
 	// delete newer records based on a directory listing from before its wait.
-	if err := store.LockKey(ctx, store.DialectOf(s.db), tx, lockKey); err != nil {
+	if err := store.LockKey(ctx, store.DialectOf(s.db), tx, backupLocationLock(node, dir, shared)); err != nil {
 		return err
 	}
+	if err := recordBackupFiles(ctx, tx, node, dir, shared); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func recordBackupFiles(ctx context.Context, tx *sql.Tx, node Node, dir string, shared bool) error {
 	snaps, err := listDir(dir)
 	if err != nil {
 		return err
@@ -113,7 +124,7 @@ ON CONFLICT(node_id,name) DO UPDATE SET node_name=excluded.node_name, dir=exclud
 			return err
 		}
 	}
-	return tx.Commit()
+	return nil
 }
 
 // ReconcileSnapshots publishes bundles in the locations this node can see.

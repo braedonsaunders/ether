@@ -52,16 +52,18 @@ func (r *KindResolver) resolveSourcesFlight(ctx context.Context, rec pluginitems
 	hostRefused, _ := ctx.Value(hostRefusedKey{}).([]string)
 	callCap, _ := ctx.Value(resolveCallCapKey{}).(time.Duration)
 	priorityProbe := ctx.Value(kindPriorityProbeKey{}) != nil
+	_, refreshWinner := ctx.Value(kindPriorityProbeKey{}).(kindSavedVideoRefresh)
 	trackPlay := play && callCap == 0 && isKindTrack(rec, lib, item)
 	if play || len(accept) > 0 || len(exclude) > 0 || len(hostRefused) > 0 || callCap > 0 || priorityProbe {
 		variant, _ := json.Marshal(struct {
 			Priority    bool `json:",omitempty"`
+			Refresh     bool `json:",omitempty"`
 			Play        bool
 			Accept      []string
 			Exclude     []string
 			HostRefused []string      `json:",omitempty"`
 			Cap         time.Duration `json:",omitempty"`
-		}{priorityProbe, play, accept, exclude, hostRefused, callCap})
+		}{priorityProbe, refreshWinner, play, accept, exclude, hostRefused, callCap})
 		key.variant = string(variant)
 	}
 
@@ -154,7 +156,7 @@ func (r *KindResolver) resolveSourcesFlight(ctx context.Context, rec pluginitems
 			}
 			// A mixed reply includes a request-bound fallback. Resolve again on
 			// the next play so a completed job can supply its prepared source.
-			if !priorityProbe && callCap == 0 && len(hostRefused) == 0 && fl.result.pendingFallback == nil && (source == "" || play) && fl.err == nil && len(fl.result.sources) > 0 && rctx.Err() == nil && !state.answeredPartial() {
+			if (!priorityProbe || refreshWinner) && callCap == 0 && len(hostRefused) == 0 && fl.result.pendingFallback == nil && (source == "" || play) && fl.err == nil && len(fl.result.sources) > 0 && rctx.Err() == nil && !state.answeredPartial() {
 				if source == "" && len(exclude) == 0 && r.items != nil {
 					err := r.items.SavePartCandidates(rctx, item.Ref, partIdx, fl.result.sources,
 						func(saved, cand core.PlayableSource) bool {
@@ -163,8 +165,17 @@ func (r *KindResolver) resolveSourcesFlight(ctx context.Context, rec pluginitems
 					if err == nil {
 						r.storeCandidates(fk, fl.result.sources)
 					}
-				} else {
+				} else if source != "" {
 					r.storeBoundCandidates(rctx, item, partIdx, fk, fl.result.sources)
+				} else if r.items != nil {
+					if err := r.items.PublishCandidateParts(rctx, candidateParts(item, partIdx, fl.result.sources)); err == nil {
+						changed, _ := r.items.AppendPartCandidates(rctx, item.Ref, partIdx, fl.result.sources, func(src core.PlayableSource) string {
+							return playableSourceRelease(src, item.Title).ID
+						})
+						if changed {
+							r.deleteCandidates(fk)
+						}
+					}
 				}
 			}
 		}()

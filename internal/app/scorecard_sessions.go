@@ -24,6 +24,8 @@ type scorecardSessionWrapper struct {
 	app *App
 }
 
+var _ frontend.SessionRuntime = scorecardSessionWrapper{}
+
 func scorecardSessions(a *App, s frontend.Sessions) frontend.Sessions {
 	return scorecardSessionWrapper{embeddedScorecardSessions: s, app: a}
 }
@@ -375,6 +377,12 @@ func (s scorecardSessionWrapper) NewDownloadQueuePersistence(queue frontend.Down
 		return rt.NewDownloadQueuePersistence(queue, db, artifacts, log, expiry, storageID, users)
 	}
 	return nil
+}
+func (s scorecardSessionWrapper) AwaitKindSource(ctx context.Context, viewer *core.Viewer, key core.RatingKey) (context.Context, error) {
+	if rt := s.runtime(); rt != nil {
+		return rt.AwaitKindSource(ctx, viewer, key)
+	}
+	return ctx, core.ErrNotAvailable
 }
 func (s scorecardSessionWrapper) PrepareSource(ctx context.Context, viewer *core.User, key core.RatingKey, caps core.ClientCaps, release string, exact bool, wait time.Duration) (*core.PlaySession, error) {
 	if rt := s.runtime(); rt != nil {

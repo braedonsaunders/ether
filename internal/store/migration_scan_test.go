@@ -95,3 +95,43 @@ func TestUpgradeScanYieldsAndResumes(t *testing.T) {
 		t.Fatal("completed scan left marker")
 	}
 }
+
+func TestUpgradeScanReleasesWALHold(t *testing.T) {
+	if upgradeThreadID() == 0 {
+		t.Skip("no native thread ID for pausing a WAL reader")
+	}
+	db, gate, path := openHoldDB(t)
+	marker := path + PreMigrateSuffix + preMigrateIncomplete
+	if err := os.WriteFile(marker, []byte(migrationScanPending), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	entered := make(chan struct{})
+	var once sync.Once
+	done := make(chan error, 1)
+	go func() {
+		_, err := CheckUpgrade(ctx, db, path, func() bool {
+			once.Do(func() { close(entered) })
+			return true // a client makes this scan pause with its snapshot pinned
+		})
+		done <- err
+	}()
+	select {
+	case <-entered:
+	case err := <-done:
+		t.Fatalf("scan exited before taking its snapshot: %v", err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	holdBehind(t, db, gate)
+	if err := <-done; !errors.Is(err, context.Canceled) || ctx.Err() != nil {
+		t.Fatalf("scan did not yield its snapshot to the WAL hold: %v", err)
+	}
+	if err := holdChunk(ctx, db); err != nil {
+		t.Fatalf("upgrade chunk did not resume after the integrity reader left: %v", err)
+	}
+	if !MigrationScanPending(path) {
+		t.Fatal("interrupted integrity check cleared the retry marker")
+	}
+}

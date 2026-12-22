@@ -25,8 +25,23 @@ const (
 )
 
 func init() {
-	store.Register("resolver", 21, "SELECT 1;")
-	store.RegisterApply("resolver", 21, compactStoredHistory)
+	// Compaction reads every trace, so it runs after the server listens;
+	// DecodeHistoryTrace reads both forms meanwhile.
+	store.Register("resolver", 21, store.BackfillPending(historyCompactBackfill))
+	store.RegisterBackfill(historyCompactBackfill, "resolver", 21, compactHistoryChunk, compactHistoryChunk)
+}
+
+const historyCompactBackfill = "resolver_history_compact_backfill"
+
+func compactHistoryChunk(ctx context.Context, tx *sql.Tx, cursor string) (string, bool, error) {
+	r, err := store.NextKeyRange(ctx, tx, "resolver_history", "resolver_history", "id", cursor, 256)
+	if err != nil {
+		return "", false, err
+	}
+	if err := compactHistoryRange(ctx, tx, r.Where, r.Args); err != nil {
+		return "", false, err
+	}
+	return r.Next, r.Last, nil
 }
 
 // DecodeHistoryTrace reads the same persisted trace for history, support
@@ -142,64 +157,54 @@ func packHistoryTrace(raw []byte, tr Trace) string {
 	return store.PackJSONText(raw, historyTraceLimit, historyDecodedLimit)
 }
 
-func compactStoredHistory(ctx context.Context, tx *sql.Tx) error {
-	// Scan only the history table. SQLite can evaluate octet_length from
-	// the record header. Batch the qualifying reads, then release the
-	// cursor before updating the same pages on the transaction's connection.
-	update, err := tx.PrepareContext(ctx, `UPDATE resolver_history SET trace=? WHERE id=?`)
+// compactHistoryRange packs the oversized traces of the history rows that
+// match where.
+func compactHistoryRange(ctx context.Context, tx *sql.Tx, where string, args []any) error {
+	// SQLite can evaluate octet_length from the record header. Read the
+	// qualifying rows, then release the cursor before updating the same
+	// pages on the transaction's connection.
+	type traceRow struct {
+		id  int64
+		raw string
+	}
+	var batch []traceRow
+	rows, err := tx.QueryContext(ctx, `SELECT id, trace FROM resolver_history
+		WHERE `+where+` AND octet_length(trace)>? ORDER BY id`, append(append([]any(nil), args...), historyTraceLimit)...)
 	if err != nil {
 		return err
 	}
-	defer update.Close()
-
-	var after int64 = -1 << 63
-	for {
-		type traceRow struct {
-			id  int64
-			raw string
-		}
-		var batch []traceRow
-		rows, err := tx.QueryContext(ctx, `SELECT id, trace FROM resolver_history
-			WHERE id>? AND octet_length(trace)>? ORDER BY id LIMIT 16`, after, historyTraceLimit)
-		if err != nil {
-			return err
-		}
-		for rows.Next() {
-			var row traceRow
-			if err := rows.Scan(&row.id, &row.raw); err != nil {
-				_ = rows.Close()
-				return err
-			}
-			batch = append(batch, row)
-		}
-		if err := rows.Err(); err != nil {
+	for rows.Next() {
+		var row traceRow
+		if err := rows.Scan(&row.id, &row.raw); err != nil {
 			_ = rows.Close()
 			return err
 		}
-		if err := rows.Close(); err != nil {
+		batch = append(batch, row)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	for _, row := range batch {
+		raw := []byte(row.raw)
+		packed := store.PackJSONText(raw, historyTraceLimit, historyDecodedLimit)
+		if packed == "" {
+			var tr Trace
+			if unmarshalHistoryTrace(raw, &tr) == nil {
+				packed = packHistoryTrace(nil, tr)
+			}
+		}
+		if packed == "" {
+			continue
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE resolver_history SET trace=? WHERE id=?`, packed, row.id); err != nil {
 			return err
 		}
-		if len(batch) == 0 {
-			return nil
-		}
-		after = batch[len(batch)-1].id
-		for _, row := range batch {
-			raw := []byte(row.raw)
-			packed := store.PackJSONText(raw, historyTraceLimit, historyDecodedLimit)
-			if packed == "" {
-				var tr Trace
-				if unmarshalHistoryTrace(raw, &tr) == nil {
-					packed = packHistoryTrace(nil, tr)
-				}
-			}
-			if packed == "" {
-				continue
-			}
-			if _, err := update.ExecContext(ctx, packed, row.id); err != nil {
-				return err
-			}
-		}
 	}
+	return nil
 }
 
 // HistoryRecord is one persisted resolution outcome.
@@ -324,7 +329,13 @@ func (s *Service) RecordKindDecision(ctx context.Context, tr Trace, redact func(
 		return
 	}
 	tr.At = s.now()
-	s.queueHistory(tr, redact)
+	s.queueResolveHistory(ctx, tr, redact)
+}
+
+func (s *Service) queueResolveHistory(ctx context.Context, tr Trace, redact func(context.Context, string) string) {
+	if !core.RetainPlexDecisionHistory(ctx, func() { s.queueHistory(tr, redact) }) {
+		s.queueHistory(tr, redact)
+	}
 }
 
 // RecordDeliveredRelease persists the actual source independently of the
@@ -462,6 +473,13 @@ func (s *Service) writeHistory(ctx context.Context, work []historyWork) error {
 		{`background=1 AND id<=(SELECT id FROM resolver_history WHERE background=1 ORDER BY id DESC LIMIT 1 OFFSET ?)`, []any{backgroundHistoryMax}, background},
 	} {
 		if !q.run {
+			continue
+		}
+		// Below the retention limits there is no writer work. Keep the
+		// predicate on the delete too, since another node may prune between
+		// this check and the write.
+		found, err := store.HasWork(ctx, s.db, `SELECT 1 FROM resolver_history WHERE `+q.where, q.args...)
+		if err == nil && !found {
 			continue
 		}
 		if _, err := s.db.ExecContext(ctx, `DELETE FROM resolver_history WHERE id IN (
@@ -614,7 +632,7 @@ func (s *Service) History(ctx context.Context, f HistoryFilter) ([]HistoryRecord
 		if len(all) > f.Limit {
 			all = all[:f.Limit]
 		}
-		s.projectHistoryPayloadSizes(all)
+		s.projectHistoryPayloadSizes(ctx, all)
 		s.markKept(ctx, all)
 		return all, total, nil
 	}
@@ -660,7 +678,7 @@ func (s *Service) History(ctx context.Context, f HistoryFilter) ([]HistoryRecord
 	if err := rows.Err(); err != nil {
 		return nil, 0, err
 	}
-	s.projectHistoryPayloadSizes(out)
+	s.projectHistoryPayloadSizes(ctx, out)
 	s.markKept(ctx, out)
 	return out, total, nil
 }
@@ -680,7 +698,7 @@ func (s *Service) HistoryEntry(ctx context.Context, id int64) (HistoryRecord, er
 					trace.Candidates = slices.Clone(trace.Candidates)
 					page[0].Trace = &trace
 				}
-				s.projectHistoryPayloadSizes(page)
+				s.projectHistoryPayloadSizes(ctx, page)
 				s.markKept(ctx, page)
 				return page[0], nil
 			}
@@ -695,7 +713,7 @@ func (s *Service) HistoryEntry(ctx context.Context, id int64) (HistoryRecord, er
 	}
 	if err == nil {
 		page := []HistoryRecord{h}
-		s.projectHistoryPayloadSizes(page)
+		s.projectHistoryPayloadSizes(ctx, page)
 		s.markKept(ctx, page)
 		h = page[0]
 	}
@@ -720,7 +738,7 @@ func (s *Service) HistorySearch(ctx context.Context, id int64) ([]SearchCandidat
 
 // projectHistoryPayloadSizes refreshes the displayed bytes of existing history
 // rows with matching probe facts. Repeated rows for the same release share a lookup.
-func (s *Service) projectHistoryPayloadSizes(page []HistoryRecord) {
+func (s *Service) projectHistoryPayloadSizes(ctx context.Context, page []HistoryRecord) {
 	type releaseKey struct {
 		title core.RatingKey
 		id    string
@@ -744,7 +762,7 @@ func (s *Service) projectHistoryPayloadSizes(page []HistoryRecord) {
 				}
 			}
 			if rel.ID != "" {
-				if info, ok := s.probedMediaFor(rel); ok {
+				if info, ok := s.probedMediaIn(ctx, rel); ok {
 					size = core.VersionPayloadSize(0, info)
 				}
 			}

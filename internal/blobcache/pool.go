@@ -529,30 +529,45 @@ func (c *Cache) ProtectedBytes() int64 {
 
 // DiskSpace counts resident bytes and the subset that eviction must preserve.
 func (c *Cache) DiskSpace() (retained, protected int64, err error) {
+	inventory, err := c.Inventory(false)
+	return inventory.Retained, inventory.Protected, err
+}
+
+type FileInventory struct {
+	Retained, Protected int64
+	Files               []FileInfo
+}
+
+// Inventory reads byte counts and, on request, file rows under one volume guard.
+func (c *Cache) Inventory(includeFiles bool) (FileInventory, error) {
 	unlock, err := c.readGuard()
 	if err != nil {
-		return 0, 0, err
+		return FileInventory{}, err
 	}
 	defer unlock()
+	var out FileInventory
 	for _, n := range c.listNamespaces() {
 		n.mu.Lock()
-		retained += n.used
-		protected += n.retainedBytes
+		out.Retained += n.used
+		out.Protected += n.retainedBytes
 		for h := range n.busyReadersLocked() {
 			if e := n.blobs[h]; e != nil && fileDisposition(e, true) == fileReading {
-				protected += e.Size
+				out.Protected += e.Size
 			}
 		}
 		for id, pe := range n.partials {
 			size := pe.Size - pe.Holes
-			retained += size
+			out.Retained += size
 			if n.partialDispositionLocked(id) != fileIdle {
-				protected += size
+				out.Protected += size
 			}
 		}
 		n.mu.Unlock()
 	}
-	return retained, protected, nil
+	if includeFiles {
+		out.Files = c.filesLocked()
+	}
+	return out, nil
 }
 
 func (c *Cache) filesLocked() []FileInfo {

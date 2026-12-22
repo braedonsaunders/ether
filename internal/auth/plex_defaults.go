@@ -94,6 +94,31 @@ func mergePlexDefaults(have, incoming PlexViewerDefaults) PlexViewerDefaults {
 	return have
 }
 
+// plexDefaultsCurrent reports that upsertPlexDefaultsTx would write nothing.
+func plexDefaultsCurrent(ctx context.Context, db *sql.DB, userID, plexID int64, d PlexViewerDefaults) (bool, error) {
+	if userID <= 0 || d.empty() {
+		return true, nil
+	}
+	var haveID int64
+	var raw string
+	err := db.QueryRowContext(ctx, `SELECT plex_id,payload FROM auth_plex_defaults WHERE user_id=?`, userID).Scan(&haveID, &raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	var have PlexViewerDefaults
+	if json.Unmarshal([]byte(raw), &have) == nil {
+		d = mergePlexDefaults(have, d)
+	}
+	body, err := json.Marshal(d)
+	if err != nil {
+		return false, err
+	}
+	return haveID == plexID && raw == string(body), nil
+}
+
 func upsertPlexDefaultsTx(ctx context.Context, tx *sql.Tx, userID, plexID, now int64, d PlexViewerDefaults) (bool, error) {
 	if userID <= 0 || d.empty() {
 		return false, nil

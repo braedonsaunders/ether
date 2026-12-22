@@ -30,6 +30,7 @@ type surfaceIdentity struct {
 	quick       *identity.QuickConnect
 	times       *identity.ViewerTimes
 	login, poll *identity.LoginLimiter
+	appLogin    *identity.LoginLimiter
 }
 
 func (s surfaceIdentity) Resolve(ctx context.Context, credential string) (*core.Viewer, error) {
@@ -433,14 +434,18 @@ func (s surfaceIdentity) VerifyRefreshDevice(ctx context.Context, token string, 
 	return s.grants.VerifyRefreshDevice(ctx, string(s.surface), token, device)
 }
 func (s surfaceIdentity) Refresh(ctx context.Context, token string, device core.Device) (string, string, error) {
-	if err := s.allowApp(ctx, s.poll, "refresh", s.surfaceAppName(device)); err != nil {
-		return "", "", err
-	}
-	access, refresh, err := s.grants.Refresh(ctx, string(s.surface), token, device)
+	access, refresh, _, err := s.RefreshDevice(ctx, token, device)
 	if err == nil {
 		_, _ = s.Resolve(ctx, access)
 	}
 	return access, refresh, err
+}
+
+func (s surfaceIdentity) RefreshDevice(ctx context.Context, token string, device core.Device) (string, string, time.Time, error) {
+	if err := s.allowApp(ctx, s.poll, "refresh", s.surfaceAppName(device)); err != nil {
+		return "", "", time.Time{}, err
+	}
+	return s.grants.RefreshWithExpiry(ctx, string(s.surface), token, device)
 }
 func (s surfaceIdentity) QuickConnectInitiate(ctx context.Context, device core.Device) (string, string, error) {
 	if s.policy.ExternalIdentity {
@@ -555,13 +560,25 @@ func appLoginSurface(surface frontend.Protocol) bool {
 	return surface == "xtream" || strings.HasPrefix(string(surface), "plugin:")
 }
 
+func (s surfaceIdentity) checkAppLogin(ctx context.Context) error {
+	ip, ok := frontend.ClientIP(ctx)
+	if !appLoginSurface(s.surface) || s.appLogin == nil || !ok || ip.IsUnspecified() || ip.IsMulticast() {
+		return core.ErrUnauthorized
+	}
+	retry, err := s.appLogin.RetryAfter(ctx, string(s.surface), ip)
+	if err != nil {
+		return err
+	}
+	if retry > 0 {
+		return &frontend.IdentityRateLimitError{RetryAfter: retry}
+	}
+	return nil
+}
+
 // AuthenticateAppPassword never accepts a household password or issues a new grant.
 func (s surfaceIdentity) AuthenticateAppPassword(ctx context.Context, username, password string) (*core.Viewer, error) {
-	if !appLoginSurface(s.surface) || s.login == nil {
-		return nil, core.ErrUnauthorized
-	}
-	if ip, ok := frontend.ClientIP(ctx); !ok || ip.IsUnspecified() || ip.IsMulticast() {
-		return nil, core.ErrUnauthorized
+	if err := s.checkAppLogin(ctx); err != nil {
+		return nil, err
 	}
 	// Valid app passwords authenticate each API/Range request. Charging those
 	// against the interactive sign-in budget would lock out a normal startup.
@@ -575,7 +592,7 @@ func (s surfaceIdentity) AuthenticateAppPassword(ctx context.Context, username, 
 			return viewer, nil
 		}
 	}
-	if err := s.allow(ctx, s.login, string(s.surface)); err != nil {
+	if err := s.allow(ctx, s.appLogin, string(s.surface)); err != nil {
 		return nil, err
 	}
 	return nil, core.ErrUnauthorized
@@ -585,11 +602,11 @@ func (s surfaceIdentity) AuthenticateAppPassword(ctx context.Context, username, 
 // Like AuthenticateAppPassword it never accepts a household password, and only
 // failed proofs charge the login limiter.
 func (s surfaceIdentity) AuthenticateAppToken(ctx context.Context, username, token, salt string) (*core.Viewer, error) {
-	if !appLoginSurface(s.surface) || s.login == nil || s.grants == nil {
+	if s.grants == nil {
 		return nil, core.ErrUnauthorized
 	}
-	if ip, ok := frontend.ClientIP(ctx); !ok || ip.IsUnspecified() || ip.IsMulticast() {
-		return nil, core.ErrUnauthorized
+	if err := s.checkAppLogin(ctx); err != nil {
+		return nil, err
 	}
 	if credential, ok := s.grants.AppLoginTokenCredential(ctx, string(s.surface), username, token, salt); ok {
 		viewer, err := s.Resolve(ctx, credential)
@@ -597,7 +614,7 @@ func (s surfaceIdentity) AuthenticateAppToken(ctx context.Context, username, tok
 			return viewer, nil
 		}
 	}
-	if err := s.allow(ctx, s.login, string(s.surface)); err != nil {
+	if err := s.allow(ctx, s.appLogin, string(s.surface)); err != nil {
 		return nil, err
 	}
 	return nil, core.ErrUnauthorized

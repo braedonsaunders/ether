@@ -313,40 +313,10 @@ export type ProfileMedia = typeof MEDIA_MOVIE | typeof MEDIA_TV;
  */
 export const PROFILE_MEDIA: readonly ProfileMedia[] = [MEDIA_MOVIE, MEDIA_TV];
 
-/** A profile's media. */
-export function profileMediaType(profile: { mediaType?: string }): string {
-  return profile.mediaType ?? MEDIA_ANY;
-}
-
 /** Whether a profile or rule scope applies when choosing for media ("" = unknown). */
 export function mediaApplies(scope: string | undefined, media: string | undefined): boolean {
   if (!media) return true;
   return !scope || scope === media;
-}
-
-/** "Movies", "Shows", or "Movies & shows" (a rule for every media). */
-export function mediaLabel(media: string | undefined): string {
-  if (media === MEDIA_MOVIE) return t("Movies");
-  if (media === MEDIA_TV) return t("Shows");
-  return t("Movies & shows");
-}
-
-/**
- * Profile names a client rule for media can pick. A movie and a TV profile
- * may share a name; a rule for every media names one that each media has,
- * and each media uses its own profile of that name.
- */
-export function ruleProfileNames(
-  profiles: { name: string; mediaType?: string }[] | null | undefined,
-  media: string | undefined,
-): string[] {
-  const list = profiles ?? [];
-  const names = [...new Set(list.map((p) => p.name))];
-  return names.filter((name) =>
-    (media ? [media] : PROFILE_MEDIA).every((m) =>
-      list.some((p) => p.name === name && p.mediaType === m),
-    ),
-  );
 }
 
 /** The media an import app's profiles describe. */
@@ -359,14 +329,6 @@ export function appForMedia(media: string | undefined): StarrApp | null {
   if (media === MEDIA_MOVIE) return "radarr";
   if (media === MEDIA_TV) return "sonarr";
   return null;
-}
-
-/** Profiles that apply to media, in their original order. */
-export function compatibleProfiles<T extends { mediaType?: string }>(
-  profiles: T[] | null | undefined,
-  media: string | undefined,
-): T[] {
-  return (profiles ?? []).filter((p) => mediaApplies(p.mediaType, media));
 }
 
 /** A TRaSH Guides or Profilarr (Dictionarry) quality profile offered for import. */
@@ -656,11 +618,6 @@ export function qualityGateLabel(gate: string): string {
   const [source = "", height = ""] = gate.split("-");
   const name = SOURCES[source] ?? source;
   return source === "dvd" ? name : `${name} ${height === "2160" ? "4K" : `${height}p`}`;
-}
-
-/** "Blu-ray" for a source key. */
-export function sourceLabel(source: string): string {
-  return SOURCES[source] ?? source;
 }
 
 /** "4K", "1080p", or "SD" for unknown heights. */

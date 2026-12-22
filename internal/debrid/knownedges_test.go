@@ -72,9 +72,15 @@ func checkKnownEdgeRecovery(t *testing.T, background bool) {
 
 func TestKnownEdgesBoundedExpiredAndAccountScoped(t *testing.T) {
 	h := newHarness(t, 4<<20, "torbox")
+	h.svc.opts.ProviderLinkKey = []byte("test installation key")
+	provider := newTorBox(h.svc.entryByID("torbox-0").config().APIKey, ProviderOptions{})
 	ctx := context.Background()
 	for i := 0; i < knownEdgeLimit+8; i++ {
-		h.svc.savePayload(ctx, Payload{Provider: "torbox-0", Kind: "torbox", URL: fmt.Sprintf("https://nexus-%03d.example.test/dld/a?token=secret", i)})
+		host := fmt.Sprintf("nexus-%03d.wnam.tb-cdn.io", i)
+		p := Payload{Provider: "torbox-0", Kind: "torbox", TorBoxTokenHost: host,
+			URL: "https://" + host + "/123/01234567-89ab-cdef-0123-456789abcdef?token="}
+		h.svc.attestProviderLink(provider, &p)
+		h.svc.savePayload(ctx, p)
 	}
 	got := h.svc.knownCDNHosts(ctx, "torbox-0")
 	if len(got) != knownEdgeLimit {

@@ -934,7 +934,6 @@ function PageEditor({
   const [dedupeMove, setDedupeMove] = useState<{ context: string; preview: PagePreview } | null>(
     null,
   );
-  const [unfinishedChild, setUnfinishedChild] = useState<number | null>(null);
   const [hidePreview, setHidePreview] = useState<{
     context: string;
     before: PagePreview;
@@ -2719,13 +2718,13 @@ function PageEditor({
           </Button>
           <Button
             size="sm"
-            className="h-8 gap-1.5 px-1.5 max-sm:w-8"
+            className="h-8 gap-1.5 px-1.5 max-md:min-w-10"
             aria-label={t("Add a row")}
             title={t("Add a row")}
             disabled={!draft}
             onClick={openRecommendedAdd}
           >
-            <Plus size={15} aria-hidden />
+            <Plus size={14} aria-hidden />
             <span className="hidden sm:inline">{t("Add a row")}</span>
           </Button>
           <ActionMenu
@@ -3193,16 +3192,6 @@ function PageEditor({
           })}
         </p>
       ) : null}
-      {shownViewerId &&
-      (unfinishedChild === shownViewerId || unfinishedSetup(shownViewerId)) &&
-      !childSetup ? (
-        <p
-          role="status"
-          className="mb-3 rounded-lg border border-warning/40 bg-warning-subtle px-3 py-2 text-sm"
-        >
-          {t("{viewer} isn’t set up yet", { viewer: shownName ?? "" })}
-        </p>
-      ) : null}
       {conflict ? (
         <div className="mb-3 flex flex-wrap items-center gap-3 rounded-xl border border-warning/40 bg-warning-subtle px-4 py-3 text-sm">
           <AlertTriangle size={16} className="text-warning" />
@@ -3277,7 +3266,7 @@ function PageEditor({
       <Workspace
         title={workspaceTitle}
         actions={toolbar}
-        status={!settingsOpen && !drawer && !collectionPlacement ? scopePrompt : null}
+        notices={!settingsOpen && !drawer && !collectionPlacement ? scopePrompt : null}
       >
         {selecting &&
         !childSetup &&
@@ -3558,28 +3547,29 @@ function PageEditor({
             })
             .sort((a, b) => a.order - b.order)}
           onClose={() => {
-            rememberUnfinishedSetup(editingViewer.id, true);
-            setUnfinishedChild(editingViewer.id);
             setChildSetup(false);
             if (params.has("task")) setQuery({ task: null });
           }}
           onComplete={() => {
-            rememberUnfinishedSetup(editingViewer.id, false);
-            setUnfinishedChild(null);
             setChildSetup(false);
             if (params.has("task")) setQuery({ task: null });
           }}
-          onSavePage={async (rating, onlyFixed, selectedRows, libraryRows) => {
+          onSavePage={async (rating, onlyFixed, selectedRows, libraryRows, recordSave) => {
             const viewer = editingViewer.id;
-            if (libraryRows)
-              await Promise.all(
+            if (libraryRows) {
+              const results = await Promise.allSettled(
                 libraryRows.keys.map(async (key) => {
                   const { page } = await api.page(key);
                   const previous = variantFor(page, viewer)?.onlyFixed ?? page.onlyFixed ?? false;
-                  if (previous !== libraryRows.onlyFixed)
+                  if (previous !== libraryRows.onlyFixed) {
                     await api.putPage(withOnlyFixed(page, viewer, libraryRows.onlyFixed), viewer);
+                    recordSave();
+                  }
                 }),
               );
+              const failed = results.find((result) => result.status === "rejected");
+              if (failed) throw failed.reason;
+            }
             const latest = await api.page(saved.key);
             const current = live.current.draft;
             const commitViewerDraft =
@@ -3589,9 +3579,11 @@ function PageEditor({
               : latest.page;
             if (!rebased) throw new Error(t("Someone else saved this page"));
             const proposed = withChildHomeRows(rebased, viewer, onlyFixed, selectedRows);
-            const next = hasPageChanges(latest.page, proposed)
-              ? await api.putPage(proposed, viewer)
-              : latest;
+            let next = latest;
+            if (hasPageChanges(latest.page, proposed)) {
+              next = await api.putPage(proposed, viewer);
+              recordSave();
+            }
             if (commitViewerDraft || !current || !hasPageChanges(saved, current)) {
               clearSubmittedDrafts(saved.key, next.page.revision);
               setRecovery(null);
@@ -3607,14 +3599,6 @@ function PageEditor({
             setLimits((current) => ({ ...current, [viewer]: rating }));
             setPreviewRefresh((revision) => revision + 1);
             doc.setData(next);
-            setSaveSummary({
-              previewViewer: viewer,
-              message: t("Saved. {viewer}’s {page} updated.", {
-                viewer: viewerName(editingViewer),
-                page: pageName,
-              }),
-              shared: [],
-            });
           }}
         />
       ) : null}
@@ -3979,22 +3963,4 @@ function previewTitleOwners(preview: PagePreview) {
     }
   }
   return owners;
-}
-
-function unfinishedSetup(viewer: number): boolean {
-  try {
-    return localStorage.getItem(`ether.childSetup.pending:${viewer}`) === "yes";
-  } catch {
-    return false;
-  }
-}
-
-function rememberUnfinishedSetup(viewer: number, pending: boolean) {
-  try {
-    const key = `ether.childSetup.pending:${viewer}`;
-    if (pending) localStorage.setItem(key, "yes");
-    else localStorage.removeItem(key);
-  } catch {
-    /* Storage may be unavailable. */
-  }
 }

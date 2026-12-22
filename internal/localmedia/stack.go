@@ -247,7 +247,7 @@ func retainedStackParts(ctx context.Context, tx *sql.Tx, f File, parts []string)
 // selectSplitStackDirs repairs groups indexed separately by older versions.
 func (s *Service) selectSplitStackDirs(ctx context.Context, rootID int64, selectDir func(string) error) error {
 	rows, err := s.db.QueryContext(ctx, `SELECT dir, relpath FROM local_files f
-		WHERE root_id=? AND kind IN (?,?) AND missing_since=0 AND unreadable=0 AND manual=0
+		WHERE root_id=? AND kind IN (?,?) AND missing_since=0 AND unreadable=0 AND manual=0 AND match_source NOT IN ('owner','manual')
 		AND match_state IN ('matched','personal')
 		AND (lower(relpath) LIKE '%cd%.%' OR lower(relpath) LIKE '%disc%.%' OR lower(relpath) LIKE '%disk%.%'
 			OR lower(relpath) LIKE '%dvd%.%' OR lower(relpath) LIKE '%pt%.%' OR lower(relpath) LIKE '%part%.%')

@@ -84,7 +84,10 @@ func (c *Catalog) cachedPortraitTitles(ctx context.Context, subjects map[core.Ra
 			return nil, err
 		}
 	}
-	for part := range store.Chunks(keys, 100) {
+	// One read for every requested title: the rows are read by one bound
+	// key list, so splitting the list would only add statements as more
+	// people match.
+	if part := keys; len(part) > 0 {
 		args := make([]any, len(part))
 		for i, k := range part {
 			args[i] = int64(k)

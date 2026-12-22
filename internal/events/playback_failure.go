@@ -301,7 +301,7 @@ func (b *Bus) PublishPlaybackAttemptFailure(ctx context.Context, stage string, u
 	p.SetPlaybackFailureReason(err, title)
 	_ = b.PublishTyped(EventPlaybackSessionFailed, p, WithCorrelation(Correlation{
 		ViewerID: p.Viewer.ID, TitleID: p.TitleKey, DeviceID: caps.ClientID,
-	}))
+	}), WithPlaybackQueryStats(ctx))
 }
 
 // AttemptOutcome exposes the same reason already sent to event subscribers.

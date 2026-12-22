@@ -16,7 +16,7 @@ func TestConsoleConfigSections(t *testing.T) {
 	sections := []string{
 		"availability", "cache", "catalog", "clientIdentity", "clients",
 		"debrid", "indexerSites", "indexers", "livetv", "llm", "markers",
-		"mdblist", "opensubtitles", "outbound", "plex", "plexservers",
+		"mdblist", "mediux", "napiprojekt", "napisy24", "opensubtitles", "outbound", "plex", "plexservers",
 		"quality", "remuxdb", "resolver", "server", "simkl", "spike", "subdl",
 		"subsource", "telemetry", "trakt", "transcode", "updates", "usenet",
 	}

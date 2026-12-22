@@ -367,14 +367,14 @@ func (s *Service) Cached(ctx context.Context, t *core.Title) ([]Badge, error) {
 	}
 	if snap, ok := ctx.Value(pageSnapshotKey{s}).(pageSnapshot); ok && snap.provider == cacheProvider(cfg) {
 		if row, checked := snap.rows[t.Key]; checked {
-			if row.fresh(cfg, sourceOf(t), s.o.Now()) {
+			if row.servable(cfg, sourceOf(t), s.o.Now()) {
 				return append([]Badge{}, row.entry.Badges...), nil
 			}
 			return nil, nil
 		}
 	}
 	row, err := s.readCache(ctx, t.Key, cacheProvider(cfg))
-	if err != nil || !row.fresh(cfg, sourceOf(t), s.o.Now()) {
+	if err != nil || !row.servable(cfg, sourceOf(t), s.o.Now()) {
 		return nil, err
 	}
 	return row.entry.Badges, nil
@@ -408,7 +408,7 @@ func (s *Service) CachedMany(ctx context.Context, titles []core.Title) (map[core
 	}
 	now := s.o.Now()
 	for key, row := range rows {
-		if row.fresh(cfg, seen[key], now) {
+		if row.servable(cfg, seen[key], now) {
 			out[key] = row.entry.Badges
 		}
 	}

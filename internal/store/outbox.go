@@ -11,6 +11,8 @@ import (
 	"slices"
 	"sync"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/perftrace"
 )
 
 // Outbox defaults.
@@ -91,6 +93,7 @@ type Outbox[K comparable, V any] struct {
 	closed   bool
 	seq      uint64 // orders Write calls
 	direct   map[K]*outboxDirect
+	idle     []chan struct{} // closed when the queue empties
 
 	kick      chan struct{}
 	stop      chan struct{}
@@ -353,6 +356,7 @@ func (ob *Outbox[K, V]) commitLocked(key K, seq uint64) []V {
 		if e.seq != 0 {
 			discarded = append(discarded, ob.deferDiscardLocked(e, e.val)...)
 		}
+		ob.releaseIdleLocked()
 	}
 	return discarded
 }
@@ -464,7 +468,9 @@ func (ob *Outbox[K, V]) loop() {
 			timer.Stop()
 			timer = nil
 		}
-		ctx, cancel := context.WithCancel(context.Background())
+		// Nobody waits on a replay: its writers returned when they queued
+		// it. It takes background turns, behind clients and index builds.
+		ctx, cancel := context.WithCancel(MaintenanceWrite(perftrace.WithOrigin(context.Background(), "outbox: "+ob.o.Name)))
 		go func() {
 			select {
 			case <-ob.abort:
@@ -567,6 +573,7 @@ func (ob *Outbox[K, V]) flush(ctx context.Context, closing bool) (result outboxF
 			}
 			ob.order.Remove(front)
 			delete(ob.entries, key)
+			ob.releaseIdleLocked()
 		} else if ok && el == front {
 			// Merged with a newer value while writing: move it to the back
 			// so one busy key cannot starve the rest.
@@ -592,6 +599,9 @@ func (ob *Outbox[K, V]) flush(ctx context.Context, closing bool) (result outboxF
 
 // Pending returns a value that has yet to finish replay, including an
 // active attempt. Use this only for queues that enqueue without direct writes.
+// Call it before reading the rows the write lands in: a value leaves the
+// queue only after its write commits, so a caller that reads the rows first
+// can miss a write that finishes in between.
 func (ob *Outbox[K, V]) Pending(key K) (V, bool) {
 	ob.mu.Lock()
 	defer ob.mu.Unlock()
@@ -624,6 +634,30 @@ func (ob *Outbox[K, V]) CountPending(matches func(V) bool) (total, matching int)
 		}
 	}
 	return len(ob.entries), matching
+}
+
+// Idle returns a channel that closes once every queued write has been
+// written or dropped, or nil when nothing is queued. A direct Write belongs
+// to its caller and is not waited for.
+func (ob *Outbox[K, V]) Idle() <-chan struct{} {
+	ob.mu.Lock()
+	defer ob.mu.Unlock()
+	if ob.closed || ob.order.Len() == 0 {
+		return nil
+	}
+	ch := make(chan struct{})
+	ob.idle = append(ob.idle, ch)
+	return ch
+}
+
+func (ob *Outbox[K, V]) releaseIdleLocked() {
+	if !ob.closed && ob.order.Len() > 0 {
+		return
+	}
+	for _, ch := range ob.idle {
+		close(ch)
+	}
+	ob.idle = nil
 }
 
 // Depth is the number of queued keys.
@@ -671,6 +705,7 @@ func (ob *Outbox[K, V]) Close(ctx context.Context) error {
 	}
 	ob.closed = true
 	before := ob.rejected
+	ob.releaseIdleLocked()
 	ob.mu.Unlock()
 	close(ob.stop)
 	select {

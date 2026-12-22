@@ -79,6 +79,10 @@ func (s *Service) subtitleVerdicts(ctx context.Context, ids []string) map[string
 	}
 	slices.Sort(missing)
 	missing = slices.Compact(missing)
+	// A page of cards reads its verdicts once; later ranking passes in the
+	// request take them from the page.
+	page := requestReleaseFactsPage(ctx)
+	missing = page.subtitlesRead(missing, out)
 	for batch := range store.Chunks(missing, 500) {
 		args := make([]any, len(batch))
 		for n, id := range batch {
@@ -106,6 +110,7 @@ func (s *Service) subtitleVerdicts(ctx context.Context, ids []string) map[string
 			core.NoteKeepEvidenceGap(ctx)
 			continue
 		}
+		page.recordSubtitles(batch, found)
 		s.mu.Lock()
 		if s.subVerdicts == nil {
 			s.subVerdicts = map[string]bool{}

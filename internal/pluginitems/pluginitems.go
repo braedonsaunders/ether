@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/perftrace"
 	"github.com/braedonsaunders/ether/internal/plugins"
 	"github.com/braedonsaunders/ether/internal/store"
 )
@@ -63,7 +64,28 @@ INSERT INTO plugin_catalogue_revision (id, revision) VALUES (1, 0) ON CONFLICT(i
 	// Repair them as part of the restore write, before the service opens.
 	store.RegisterRestore("pluginitems_search", func(ctx context.Context, tx *sql.Tx) (func(context.Context, *sql.Tx) error, error) {
 		return func(ctx context.Context, tx *sql.Tx) error {
-			if err := repairPluginProjectionsTx(ctx, tx, store.RestoreDialect(ctx) == store.Postgres); err != nil {
+			repair := func() error {
+				return repairPluginProjectionsTx(ctx, tx, store.RestoreDialect(ctx) == store.Postgres)
+			}
+			if store.RestoreDialect(ctx) == store.Postgres {
+				// A dump never carries search_tsv or title_fold, so every item
+				// is rewritten. A current dump needs nothing else; an older one
+				// gets the full projection repair, which reads items by
+				// reference and external id only.
+				current, err := restoreSearchCurrent(ctx, tx)
+				if err != nil {
+					return err
+				}
+				repair = func() error {
+					return store.WithRestoreIndexesDeferred(ctx, tx, []string{"plugin_items"}, func() error {
+						if current {
+							return rebuildPostgresSearchColumns(ctx, tx)
+						}
+						return repairPluginProjectionsTx(ctx, tx, true)
+					})
+				}
+			}
+			if err := repair(); err != nil {
 				return err
 			}
 			pluginItemsRestoreGen.Add(1)
@@ -253,6 +275,11 @@ CREATE INDEX plugin_item_fields_fold ON plugin_item_fields(field, v_fold, v_text
 	store.RegisterPostgresApply("pluginitems", 3, applyMigration3Postgres)
 
 	store.Register("pluginitems", 2, `ALTER TABLE plugin_items ADD COLUMN unavailable TEXT NOT NULL DEFAULT '';`)
+	store.Register("pluginitems", 91, `ALTER TABLE plugin_items ADD COLUMN item_flags INTEGER NOT NULL DEFAULT 0;`)
+	store.Register("pluginitems", 93, `
+ALTER TABLE plugin_item_art ADD COLUMN blob_ref TEXT NOT NULL DEFAULT '';
+ALTER TABLE plugin_item_art ADD COLUMN revision TEXT NOT NULL DEFAULT '';
+`)
 	store.Register("pluginitems", 1, `
 CREATE TABLE plugin_kinds (
 	plugin_id      TEXT    NOT NULL,
@@ -536,9 +563,17 @@ type Options struct {
 	OnSyncEvent func(SyncEvent)
 	// OnPushCatalogueWrite publishes host viewer policy after a push mutation commits.
 	OnPushCatalogueWrite func(context.Context, core.LibraryID)
+	// PublishShelves starts publishing the viewer policies of a library whose
+	// shelf index nothing has published yet, and calls done when it has
+	// finished. It reports false when it cannot start.
+	PublishShelves func(library core.LibraryID, done func()) bool
 	// DisableWriteChunkBudget lets fixtures use the caller's context for
 	// SQLite writes when they are exercising behavior outside the write budget.
 	DisableWriteChunkBudget bool
+	// Started, when set, holds the backfills that read every playlist
+	// (the playlist order, and its PostgreSQL index) until it closes: a
+	// server closes it once it listens.
+	Started <-chan struct{}
 }
 
 // SyncEvent describes a plugin library sync lifecycle transition.
@@ -571,6 +606,9 @@ type Service struct {
 	onAttention       func(ctx context.Context, pluginID, reason string)
 	onSyncEvent       func(SyncEvent)
 	onPushWrite       func(context.Context, core.LibraryID)
+	shelfPublish      func(core.LibraryID, func()) bool
+	shelfPublishMu    sync.Mutex
+	shelfPublished    map[core.LibraryID]bool // false while publishing
 	metadataObserver  atomic.Pointer[func(context.Context, []core.RatingKey)]
 	maxPluginItems    int
 	maxPluginItemsFor func(pluginID string) int
@@ -652,6 +690,7 @@ func New(ctx context.Context, db *sql.DB, o Options) (*Service, error) {
 		onAttention:       o.OnAttention,
 		onSyncEvent:       o.OnSyncEvent,
 		onPushWrite:       o.OnPushCatalogueWrite,
+		shelfPublish:      o.PublishShelves,
 		maxPluginItems:    o.MaxPluginItems,
 		maxPluginItemsFor: o.MaxPluginItemsFor,
 		kindCacheGen:      pluginItemsRestoreGen.Load(),
@@ -687,12 +726,35 @@ func New(ctx context.Context, db *sql.DB, o Options) (*Service, error) {
 	}
 	s.stats = newStatsRefresher(ctx, db, s.log, s.now, s.leader)
 	go s.runPinWorker()
+	started := func() bool {
+		if o.Started == nil {
+			return true
+		}
+		select {
+		case <-o.Started:
+			return true
+		case <-s.bgCtx.Done():
+			return false
+		}
+	}
 	if store.DialectOf(db) == store.Postgres {
 		s.playlistIndexDone = make(chan struct{})
-		go s.runPlaylistIndexWorker()
+		go func() {
+			if !started() {
+				close(s.playlistIndexDone)
+				return
+			}
+			s.runPlaylistIndexWorker()
+		}()
 	}
 	s.playlistOrderDone = make(chan struct{})
-	go s.backfillPlaylistOrder()
+	go func() {
+		if !started() {
+			close(s.playlistOrderDone)
+			return
+		}
+		s.backfillPlaylistOrder()
+	}()
 	return s, nil
 }
 
@@ -836,11 +898,18 @@ func (s *Service) runPinWorker() {
 		case ref := <-s.pinCh:
 			// PG followers share the writable database with the leader.
 			// Avoid a persistent cache there: another node can recreate a ref.
-			ctx, cancel := context.WithTimeout(s.bgCtx, 5*time.Second)
-			mu := s.kindLock(ref.Plugin(), ref.Kind())
-			mu.Lock()
+			// A viewer opening the item queued the pin.
+			ctx, cancel := context.WithTimeout(perftrace.WithOrigin(s.bgCtx, "plugin item pins"), 5*time.Second)
+			ctx, unlock, err := s.lockKind(ctx, ref.Plugin(), ref.Kind())
+			if err != nil {
+				cancel()
+				s.pinMu.Lock()
+				delete(s.pinPending, ref)
+				s.pinMu.Unlock()
+				continue
+			}
 			var pinned int
-			err := s.db.QueryRowContext(ctx,
+			err = s.db.QueryRowContext(ctx,
 				`UPDATE plugin_items SET pinned = 1 WHERE item_ref = ? AND pinned = 0 RETURNING pinned`,
 				string(ref)).Scan(&pinned)
 			if store.DialectOf(s.db) == store.SQLite {
@@ -856,7 +925,7 @@ func (s *Service) runPinWorker() {
 			s.pinMu.Lock()
 			delete(s.pinPending, ref)
 			s.pinMu.Unlock()
-			mu.Unlock()
+			unlock()
 		}
 	}
 }
@@ -930,6 +999,20 @@ func (s *Service) KindBackends() plugins.KindBackends {
 		KindItemsByID:   s.KindItemsByID,
 		KindItemCount:   s.PluginItemCount,
 	}
+}
+
+// lockKind takes the kind's mutex for ctx's work and returns the context
+// to run it with. Background work first waits out a hold on background
+// writers (store.BackgroundSection), so a hold never parks it while it
+// holds the mutex that client work (a pin, a facet expansion) waits on.
+func (s *Service) lockKind(ctx context.Context, pluginID, kindKey string) (context.Context, func(), error) {
+	ctx, err := store.BackgroundSection(ctx, s.db)
+	if err != nil {
+		return ctx, nil, err
+	}
+	mu := s.kindLock(pluginID, kindKey)
+	mu.Lock()
+	return ctx, mu.Unlock, nil
 }
 
 func (s *Service) kindLock(pluginID, kindKey string) *sync.Mutex {

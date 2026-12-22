@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"sync"
 	"testing"
 	"time"
 
@@ -11,12 +12,22 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend"
 )
 
+// listProbePlayback is shared by concurrent renders: a detail page and its
+// related hubs both preload resumes, as the real Manager allows.
 type listProbePlayback struct {
 	core.Playback
-	resumed      map[core.RatingKey]listResumedEntry
-	warm         map[core.RatingKey]core.MediaInfo
+	resumed map[core.RatingKey]listResumedEntry
+	warm    map[core.RatingKey]core.MediaInfo
+
+	mu           sync.Mutex
 	preloadCalls int
 	preloadedLen int
+}
+
+func (p *listProbePlayback) preloadStats() (calls, keys int) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.preloadCalls, p.preloadedLen
 }
 
 type listResumedEntry struct {
@@ -26,8 +37,10 @@ type listResumedEntry struct {
 }
 
 func (p *listProbePlayback) PreloadResumes(ctx context.Context, _ *core.User, keys []core.RatingKey) (context.Context, []core.RatingKey) {
+	p.mu.Lock()
 	p.preloadCalls++
 	p.preloadedLen += len(keys)
+	p.mu.Unlock()
 	var hits []core.RatingKey
 	for _, k := range keys {
 		if _, ok := p.resumed[k]; ok {
@@ -182,7 +195,11 @@ func TestCatalogueDetailPlaceholderAndSavedProbe(t *testing.T) {
 								t.Fatalf("detail missing placeholder video and audio: %+v", tracks)
 							}
 							audio := tracks[1].(map[string]any)
-							if audio["streamType"] != float64(2) || audio["languageCode"] != nil || audio["displayTitle"] != "Unknown" {
+							want := "Unknown"
+							if client.platform == "Android" {
+								want = "Auto"
+							}
+							if audio["streamType"] != float64(2) || audio["languageCode"] != nil || audio["displayTitle"] != want {
 								t.Fatalf("detail audio placeholder: %+v", audio)
 							}
 							continue
@@ -442,8 +459,8 @@ func TestSectionListingReportsProbedAndClaimedMediaBatched(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d: %s", rec.Code, rec.Body.String())
 	}
-	if pb.preloadCalls != 1 || pb.preloadedLen != 4 {
-		t.Fatalf("PreloadResumes calls=%d keys=%d, want 1 batch call for 4 movies", pb.preloadCalls, pb.preloadedLen)
+	if calls, keys := pb.preloadStats(); calls != 1 || keys != 4 {
+		t.Fatalf("PreloadResumes calls=%d keys=%d, want 1 batch call for 4 movies", calls, keys)
 	}
 
 	items := decodeSectionItemsRaw(t, rec.Body.Bytes())

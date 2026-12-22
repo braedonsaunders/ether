@@ -85,7 +85,7 @@ func (b *Broker) withSourceDecision(ctx context.Context, req frontend.PlanReques
 		},
 		Compatibility: func(info core.MediaInfo, res *core.Resolution, caps core.ClientCaps) core.Decision {
 			request := candidate
-			b.clearRememberedSDRViewport(&request.Intent.Options, res, title, candidate.Viewer.ID)
+			b.clearRememberedSDRViewport(ctx, &request.Intent.Options, res, title, candidate.Viewer.ID)
 			request.Caps = caps
 			request.Intent.Options.MaxWidth = 0
 			request.Intent.Options.MaxHeight = 0
@@ -96,7 +96,7 @@ func (b *Broker) withSourceDecision(ctx context.Context, req frontend.PlanReques
 		Decide: func(info core.MediaInfo, res *core.Resolution) core.Decision {
 			probe := &core.PlaySession{Info: info, Resolution: res}
 			request := candidate
-			b.clearRememberedSDRViewport(&request.Intent.Options, res, title, candidate.Viewer.ID)
+			b.clearRememberedSDRViewport(ctx, &request.Intent.Options, res, title, candidate.Viewer.ID)
 			if info.Estimated {
 				d, _ := b.decideProfile(probe, request)
 				return d
@@ -119,7 +119,7 @@ func (b *Broker) withVideoCopyAdmission(ctx context.Context, req frontend.PlanRe
 	candidate := copyRequest(req)
 	selection.CheckVideoCopy = func(ctx context.Context, ps *core.PlaySession) error {
 		request := copyRequest(candidate)
-		b.clearRememberedSDRViewport(&request.Intent.Options, ps.Resolution, title, candidate.Viewer.ID)
+		b.clearRememberedSDRViewport(ctx, &request.Intent.Options, ps.Resolution, title, candidate.Viewer.ID)
 		request.Caps.NoVideoTranscode = true
 		if err := b.selectPlanTracks(ctx, &request, title, ps); err != nil {
 			return err
@@ -137,7 +137,7 @@ func (b *Broker) withOriginalSource(ctx context.Context, req frontend.PlanReques
 	}
 	selection.DirectPlayCheck = func(info core.MediaInfo, release core.Release, caps core.ClientCaps) (string, bool) {
 		request := req
-		b.clearRememberedSDRViewport(&request.Intent.Options, &core.Resolution{Release: release}, title, req.Viewer.ID)
+		b.clearRememberedSDRViewport(ctx, &request.Intent.Options, &core.Resolution{Release: release}, title, req.Viewer.ID)
 		request.Caps = caps
 		if err := bindSourceTracks(&request.Intent, info); err != nil {
 			return "", false

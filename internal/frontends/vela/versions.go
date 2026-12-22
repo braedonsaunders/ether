@@ -77,7 +77,9 @@ func (i *instance) versions(w http.ResponseWriter, r *http.Request) {
 		fail(w, err, r)
 		return
 	}
-	proj, err := i.titleVersionsProjection(frontend.WithTitleTrackDetail(r.Context(), d.Title.Key), v, dev, d.Title, declared.Client, activeVersion{intent: versionDeliveryIntent(c, negotiated)})
+	ctx := frontend.WithTitleTrackDetail(r.Context(), d.Title.Key)
+	ctx = frontend.WithVersionPicker(ctx, d.Title.Key)
+	proj, err := i.titleVersionsProjection(ctx, v, dev, d.Title, declared.Client, activeVersion{intent: versionDeliveryIntent(c, negotiated)})
 	if err != nil {
 		fail(w, err, r)
 		return
@@ -252,8 +254,6 @@ func (i *instance) attachActivePlaybackVersion(ctx context.Context, v *frontend.
 		caps.ClientID = frontend.PlaybackClientID("vela", dev.ID)
 	}
 	scope := frontend.VersionScope{Viewer: v, Device: dev, Protocol: "vela", Caps: caps}
-	ctx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
-	defer cancel()
 	handles := i.issueVersionHandles(ctx, scope, item, []frontend.ReleaseVariant{variant})
 	if handle := handles[active.release.ID]; handle != "" {
 		plan["selectedVersionId"], plan["playingVersionId"] = handle, handle
@@ -337,7 +337,14 @@ func (i *instance) titleVersionsProjection(ctx context.Context, v *frontend.View
 	if activeHandle == "" {
 		req.PresentedAudioLanguages = language.ProbedAudioLanguages(active.media)
 	}
-	ctx = frontend.WithLocalResponse(frontend.WithColdDetail(ctx, title.Key))
+	ctx = frontend.WithColdDetail(ctx, title.Key)
+	pluginVideo := title.Key.IsPluginKey() && (title.MediaClass == frontend.MediaClassVideo ||
+		title.MediaClass == "" && (title.Type == frontend.TypeMovie || title.Type == frontend.TypeEpisode))
+	// Explicitly opening the video version picker can refresh its offers.
+	// Session snapshots and other detail projections read the saved menu.
+	if !pluginVideo || !frontend.IsVersionPicker(ctx, title.Key) {
+		ctx = frontend.WithLocalResponse(ctx)
+	}
 	var variants []frontend.ReleaseVariant
 	var err error
 	if slots, ok := i.host.Editions.(frontend.VersionSlots); ok {
@@ -362,7 +369,7 @@ func (i *instance) titleVersionsProjection(ctx context.Context, v *frontend.View
 	autoID := ""
 	autoIdx := -1
 	anyRemembered := false
-	cold := false
+	cold := pluginVideo && len(variants) == 0
 	usedLabels := make(map[string]bool, len(variants))
 	for _, variant := range variants {
 		selector := variantSelectorID(variant)
@@ -518,7 +525,7 @@ func (i *instance) titleVersionsProjection(ctx context.Context, v *frontend.View
 		case !pickListed(listed, autoIdx):
 			// Catalogue menus give Auto's pick no row of its own; name it
 			// as Auto's pick rather than hide it.
-			label = "Auto · " + pickLabel
+			label = "Auto · " + strings.TrimPrefix(pickLabel, "Auto · ")
 		}
 		if selectedID == autoID && playingLabel != "" {
 			// Auto is playing: its facts are the release it plays now,
@@ -547,7 +554,14 @@ func (i *instance) titleVersionsProjection(ctx context.Context, v *frontend.View
 		}
 		auto["label"] = label
 		if activeReleaseID == "" {
-			addVersionTracks(auto, listed[autoIdx])
+			variant := listed[autoIdx]
+			if frontend.IsVersionPicker(ctx, title.Key) {
+				variant.Info = frontend.ProjectSourceTracks(ctx, i.host.Subtitles, frontend.SourceTrackRequest{
+					Access: frontend.SessionAccess{Viewer: v, Device: dev, Protocol: "vela"},
+					Title:  &title, Media: variant.Info, ReleaseID: variant.Release.ID, ReleaseName: variant.Release.Name,
+				})
+			}
+			addVersionTracks(auto, variant)
 		}
 	}
 

@@ -6,7 +6,14 @@ import {
   type ContextMenuEntry,
 } from "@braedonsaunders/appkit-ui";
 import { MoreHorizontal } from "lucide-react";
-import { useEffect, useRef, useState, type ReactNode, type MouseEvent } from "react";
+import {
+  useEffect,
+  useRef,
+  useState,
+  type ReactNode,
+  type MouseEvent,
+  type RefObject,
+} from "react";
 import { createPortal } from "react-dom";
 import { useAnchoredPanel } from "./AnchoredPanel";
 import { t } from "../i18n";
@@ -23,6 +30,7 @@ export function ActionMenu({
   card = false,
   disabled,
   footer,
+  triggerRef,
 }: {
   items: ContextMenuEntry[];
   label?: string;
@@ -35,9 +43,11 @@ export function ActionMenu({
   card?: boolean;
   disabled?: boolean;
   footer?: ReactNode;
+  triggerRef?: RefObject<HTMLButtonElement | null>;
 }) {
   const menu = useContextMenu();
-  const trigger = useRef<HTMLButtonElement>(null);
+  const ownTrigger = useRef<HTMLButtonElement>(null);
+  const trigger = triggerRef ?? ownTrigger;
   const panel = useRef<HTMLDivElement>(null);
   const [open, setOpen] = useState(false);
   const style = useAnchoredPanel(trigger, open, 260, 440);
@@ -63,7 +73,7 @@ export function ActionMenu({
     };
     container?.addEventListener("contextmenu", openFromCard);
     return () => container?.removeEventListener("contextmenu", openFromCard);
-  }, [card, openAt]);
+  }, [card, openAt, trigger]);
   useEffect(() => {
     if (!open) return;
     panel.current
@@ -86,7 +96,7 @@ export function ActionMenu({
       document.removeEventListener("pointerdown", closeOutside);
       document.removeEventListener("keydown", closeOnEscape);
     };
-  }, [open, Boolean(style)]);
+  }, [open, Boolean(style), trigger]);
   return (
     <>
       <Button

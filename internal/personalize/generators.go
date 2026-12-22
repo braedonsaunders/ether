@@ -89,13 +89,17 @@ func (b *builder) genFavorites() []*candRow {
 		}
 	}
 	preloadTitles(b.ctx, b.e.catalog, keys)
-	var items []candItem
-	for _, favorite := range favorites {
-		if favorite.Key == 0 {
-			continue
+	titles := make([]core.Title, 0, len(keys))
+	for _, key := range keys {
+		if title, err := b.e.catalog.Get(b.ctx, key); err == nil && title != nil && !title.Adult {
+			titles = append(titles, *title)
 		}
-		title, err := b.e.catalog.Get(b.ctx, favorite.Key)
-		if err != nil || title == nil || title.Adult || (b.e.opts.Allowed != nil && !b.e.opts.Allowed(&b.user, title)) {
+	}
+	allowed := b.e.policyFor(b.ctx, &b.user, titles)
+	var items []candItem
+	for i := range titles {
+		title := &titles[i]
+		if allowed != nil && !allowed(title) {
 			continue
 		}
 		items = append(items, candItem{t: *title, base: rankScore(len(items), len(favorites)), qual: quality(title), reason: "A favorite"})
@@ -148,7 +152,15 @@ func (e *Engine) continueFrom(ctx context.Context, sts []core.WatchStatus) []can
 			keys = append(keys, ws.Key)
 		}
 	}
-	preloadTitles(ctx, e.catalog, keys)
+	if len(keys) > 1 {
+		if batch, ok := e.catalog.(interface {
+			PreloadResumeTitles(context.Context, []core.RatingKey)
+		}); ok {
+			batch.PreloadResumeTitles(ctx, keys)
+		} else {
+			preloadTitles(ctx, e.catalog, keys)
+		}
+	}
 	var out []candItem
 	for i, ws := range sts {
 		if core.ReachedWatchedThreshold(ws.ViewOffset, ws.Duration) {
@@ -1215,6 +1227,10 @@ func (b *builder) genLLM() []*candRow {
 	return rows
 }
 
+// traktWatchlistRead is how many Trakt watchlist titles the row is built from,
+// as many as the row window published to Plex.
+const traktWatchlistRead = 200
+
 func (b *builder) genTrakt() []*candRow {
 	if b.e.trakt == nil || b.generic {
 		return nil
@@ -1228,7 +1244,7 @@ func (b *builder) genTrakt() []*candRow {
 		}, false)
 		rows = append(rows, newRow(KindTraktRecs, "trakt.recommendations", "Trakt Recommendations", "From your connected Trakt account.", items))
 	}
-	if wl, err := b.e.trakt.Watchlist(ctx, b.user.ID, 60); err == nil && len(wl) > 0 {
+	if wl, err := b.e.trakt.Watchlist(ctx, b.user.ID, traktWatchlistRead); err == nil && len(wl) > 0 {
 		b.loadStatuses(wl)
 		var items []candItem
 		for _, t := range wl {

@@ -100,6 +100,7 @@ func (h *Handler) collectionRoutes(mux *route.Mux, api func(string, http.Handler
 	api("GET /api/catalog/lookup", h.handleCatalogLookup)
 	api("POST /api/catalog/external", h.handleCatalogExternal)
 	h.manualTitleRoutes(api)
+	h.mediuxRoutes(api)
 	api("POST /api/catalog/title/{key}", h.handleCatalogTitle)
 	api("POST /api/catalog/title/{key}/refresh", h.handleCatalogTitleManagement)
 	api("GET /api/catalog/title/{key}/matches", h.handleCatalogTitleManagement)
@@ -124,6 +125,7 @@ func (h *Handler) collectionRoutes(mux *route.Mux, api func(string, http.Handler
 // collectionView is a spec plus browser-loadable artwork.
 type collectionView struct {
 	core.CollectionSpec
+	Key          string                  `json:"key,omitempty"`
 	Favorite     bool                    `json:"favorite,omitempty"`
 	ArtworkURL   string                  `json:"artworkUrl,omitempty"`
 	VisibleCount *collectionVisibleCount `json:"visibleCount,omitempty"`
@@ -150,7 +152,7 @@ func viewOf(s core.CollectionSpec) collectionView {
 		}
 		s.Sources = srcs
 	}
-	v := collectionView{CollectionSpec: s}
+	v := collectionView{CollectionSpec: s, Key: s.RatingKey}
 	if s.ID != "" {
 		stamp := ""
 		if s.LastBuiltAt != nil {
@@ -576,6 +578,9 @@ func (h *Handler) handlePreviewCollection(w http.ResponseWriter, r *http.Request
 	}
 	p, err := preview(ctx, spec, n)
 	if err != nil {
+		if errors.Is(err, context.Canceled) && errors.Is(r.Context().Err(), context.Canceled) {
+			return
+		}
 		h.writeServiceError(w, err)
 		return
 	}

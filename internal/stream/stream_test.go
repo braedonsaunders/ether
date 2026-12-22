@@ -501,6 +501,16 @@ func TestSegmentEncoding(t *testing.T) {
 	if _, ok := decodeSegment([]byte("nope")); ok {
 		t.Fatal("decoded garbage")
 	}
+	s.tag("<part1@example>")
+	b := encodeSegment(s)
+	got, ok = decodeSegment(b)
+	if string(b[:4]) != taggedSegMagic || !ok || got.article != s.article || got.article == 0 || !bytes.Equal(got.data, s.data) || got.name != s.name {
+		t.Fatalf("tagged round trip = %q %+v %v", b[:4], got, ok)
+	}
+	s.repairedSpan = true // a span covers several articles: never tagged
+	if b := encodeSegment(s); string(b[:4]) != repairedSegMagic {
+		t.Fatalf("repaired span magic = %q", b[:4])
+	}
 }
 
 func TestHotBufferBounded(t *testing.T) {

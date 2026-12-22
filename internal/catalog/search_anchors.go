@@ -66,7 +66,7 @@ func (c *Catalog) readRankedSearchSlice(ctx context.Context, queryText, scoredSQ
 		)
 		SELECT s.total,s.exact,s.named,p.key,p.name_rank,p.score,p.live_index,p.collection_library
 		FROM summary s LEFT JOIN selected p ON 1=1 ORDER BY p.ordinal`
-	rows, err := store.QueryRead(ctx, c.metadataReader(ctx), query,
+	rows, err := store.QueryReadWithoutJIT(ctx, c.metadataReader(ctx), query,
 		append(args, anchor, int(core.ExactTitleName), max(0, limit), max(0, offset))...)
 	if err != nil {
 		return page, err

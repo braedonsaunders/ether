@@ -41,7 +41,7 @@ func (s VibeSearch) filterItems(ctx context.Context, viewer *core.User, items []
 	filtered := make([]core.Title, 0, len(items))
 	if s.Unrestricted != nil && s.Unrestricted(viewer) {
 		for i := range items {
-			if s.Visibility.TitleAllowed(viewer, &items[i]) {
+			if s.Visibility.TitleAllowedContext(ctx, viewer, &items[i]) {
 				filtered = append(filtered, items[i])
 			}
 		}

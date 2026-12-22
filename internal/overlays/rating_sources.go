@@ -6,12 +6,32 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/ratings"
 )
 
 type ratingSourceRegistry struct {
 	Sources      []ratings.Source `json:"sources"`
 	DefaultOrder []string         `json:"defaultOrder"`
+}
+
+// NeedsPosterRating checks whether an active poster layer depends on a
+// missing provider lookup. It only reads facts already prepared for the page.
+func (s *Service) NeedsPosterRating(ctx context.Context, title *core.Title) bool {
+	if s.o.Ratings == nil || title.Key == 0 || title.Adult ||
+		(title.Type != core.TypeMovie && title.Type != core.TypeShow) {
+		return false
+	}
+	cfg, err := s.resolvedSettings(ctx)
+	if err != nil || !cfg.Enabled || !(cfg.Ratings || cfg.Status && cfg.RibbonTrigger == RibbonTriggerTopRated) {
+		return false
+	}
+	return s.o.Ratings.NeedsPosterLookup(ctx, title, cfg.RatingSources)
+}
+
+// QueuePosterRating submits an already selected row poster to the ratings worker.
+func (s *Service) QueuePosterRating(title core.Title) bool {
+	return s.o.Ratings.QueueVisible(title)
 }
 
 func (s *Service) ratingSources(ctx context.Context) (ratingSourceRegistry, error) {

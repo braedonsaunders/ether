@@ -17,13 +17,18 @@ var openCLProbes sync.Map // FFmpeg path and version to *openCLProbe
 type openCLProbe struct {
 	check       func() bool
 	once        sync.Once
+	ready       atomic.Bool
 	unavailable atomic.Bool
 }
 
 func newOpenCLProbe(d hwDetector) *openCLProbe {
+	return newOpenCLProbeFor(context.Background(), d)
+}
+
+func newOpenCLProbeFor(ctx context.Context, d hwDetector) *openCLProbe {
 	d.background = true
 	return &openCLProbe{check: func() bool {
-		return d.testRun(context.Background(), []string{
+		return d.testRun(ctx, []string{
 			"-hide_banner", "-nostdin", "-loglevel", "error",
 			"-init_hw_device", openCLDevice,
 			"-f", "lavfi", "-i", "nullsrc=s=16x16", "-frames:v", "1", "-f", "null", "-",
@@ -44,6 +49,7 @@ func (f features) canOpenCLToneMap() bool {
 		if !p.check() {
 			p.unavailable.Store(true)
 		}
+		p.ready.Store(true)
 	})
 	return !p.unavailable.Load()
 }

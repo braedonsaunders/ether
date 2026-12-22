@@ -124,10 +124,6 @@ func HLSVideoCopyOK(caps ClientCaps, codec string) bool {
 	return transcode.HLSVideoCopyOK(caps, codec)
 }
 
-func SegmentedVideoCopyOK(caps ClientCaps, codec string) bool {
-	return transcode.SegmentedVideoCopyOK(caps, codec)
-}
-
 func SegmentedAudioCopyOK(caps ClientCaps, codec string) bool {
 	return transcode.SegmentedAudioCopyOK(caps, codec)
 }

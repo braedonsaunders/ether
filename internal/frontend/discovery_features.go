@@ -12,6 +12,7 @@ type DiscoveryArtworkSelection struct {
 	Title                                       *core.Title
 	Enabled                                     bool
 	BackdropPath                                string
+	PinnedChildPath                             string
 	BackdropPinned                              bool
 	ReleaseFrame                                bool
 	ReleaseLabel                                string
@@ -87,6 +88,7 @@ type DiscoveryFeatures struct {
 	// the item. A library row passes false and must not call a model.
 	OverviewTranslate func(ctx context.Context, t *core.Title, lang string, detail bool) (summary, tagline string, ok bool)
 	SelectArtworkFn   func(ctx context.Context, viewer *core.User, t *core.Title, lang string) DiscoveryArtworkSelection
+	RecoverArtworkFn  func(ctx context.Context, t *core.Title, lang string) (context.Context, bool)
 	PrepareArtworkFn  func(ctx context.Context, viewer *core.User, t *core.Title, lang string) (*core.Title, string, error)
 	RenderArtworkFn   func(ctx context.Context, viewer *core.User, t *core.Title, kind, lang string, width int) ([]byte, string, error)
 	CachedRecapFn     func(viewer *core.User, t *core.Title, state core.State, now time.Time) string

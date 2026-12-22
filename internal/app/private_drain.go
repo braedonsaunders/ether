@@ -33,6 +33,21 @@ func (d *autoDistributedHLS) Supports(q core.HLSRequest) bool {
 	return ok && rt.Supports(q)
 }
 
+// UnsupportedReason explains a false Supports for logs.
+func (d *autoDistributedHLS) UnsupportedReason(q core.HLSRequest) string {
+	active := d.active()
+	if active == nil {
+		return "node link not ready"
+	}
+	if rt, ok := active.(interface{ UnsupportedReason(core.HLSRequest) string }); ok {
+		return rt.UnsupportedReason(q)
+	}
+	if rt, ok := active.(sessions.DistributedHLS); !ok || !rt.Supports(q) {
+		return "not supported by the node link"
+	}
+	return ""
+}
+
 func (d *autoDistributedHLS) Allocated(id string) bool {
 	rt, ok := d.active().(sessions.DistributedHLS)
 	return ok && rt.Allocated(id)

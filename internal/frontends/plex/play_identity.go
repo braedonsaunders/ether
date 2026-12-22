@@ -250,6 +250,19 @@ func (p *playIdentities) admittedPlayID(k playIdentityKey) string {
 	return ""
 }
 
+// admitted returns the Media id and play ID of the session admitted for k.
+func (p *playIdentities) admitted(k playIdentityKey) (int64, string) {
+	if p == nil || !k.valid() {
+		return 0, ""
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if e := p.m[k]; e != nil {
+		return e.selected, e.admittedPlayID
+	}
+	return 0, ""
+}
+
 // admittedPartRelease returns the source actually selected for this Media.
 func (p *playIdentities) admittedPartRelease(k playIdentityKey, mediaID int64) (string, bool) {
 	if p == nil || !k.valid() {

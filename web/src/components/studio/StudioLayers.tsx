@@ -312,19 +312,42 @@ export function StudioLayers({
                 <span
                   title={node.label}
                   className={`line-clamp-2 w-full break-words text-xs font-medium leading-tight ${
-                    node.hidden ? "text-fg-muted line-through" : "text-fg"
+                    node.hidden
+                      ? "text-fg-muted line-through"
+                      : node.status
+                        ? "text-fg-muted"
+                        : "text-fg"
                   }`}
                 >
                   {node.label}
                 </span>
-                {node.subtitle && (
+                {node.status ? (
+                  <span className="mt-0.5 flex w-full min-w-0 flex-wrap items-center gap-1">
+                    <span className="max-w-full break-words rounded border border-border bg-bg-subtle px-1 py-px text-[10px] font-medium leading-tight text-fg-muted">
+                      {node.status.label}
+                    </span>
+                    {node.subtitle ? (
+                      <span
+                        title={node.subtitle}
+                        className="min-w-0 truncate text-[10px] leading-tight text-fg-muted"
+                      >
+                        {node.subtitle}
+                      </span>
+                    ) : null}
+                    {node.status.hint ? (
+                      <span className="w-full break-words text-[10px] leading-tight text-fg-muted">
+                        {node.status.hint}
+                      </span>
+                    ) : null}
+                  </span>
+                ) : node.subtitle ? (
                   <span
                     title={node.subtitle}
                     className="w-full truncate text-[10px] leading-tight text-fg-muted"
                   >
                     {node.subtitle}
                   </span>
-                )}
+                ) : null}
               </button>
             )}
 

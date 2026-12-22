@@ -62,8 +62,18 @@ func SetAccountLanguageFallback(ctx context.Context, db *sql.DB, language string
 
 func setAccountLanguageFallback(ctx context.Context, q interface {
 	ExecContext(context.Context, string, ...any) (sql.Result, error)
+	QueryRowContext(context.Context, string, ...any) *sql.Row
 }, language string) (bool, error) {
 	languages := fallbackLanguageJSON(language)
+	// Every start sets the fallback; an unchanged one writes nothing.
+	var current string
+	err := q.QueryRowContext(ctx, `SELECT languages FROM auth_language_fallback WHERE id=1`).Scan(&current)
+	if errors.Is(err, sql.ErrNoRows) || (err == nil && current == languages) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
 	res, err := q.ExecContext(ctx, `UPDATE auth_language_fallback SET languages=? WHERE id=1 AND languages<>?`, languages, languages)
 	if err != nil {
 		return false, err

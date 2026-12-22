@@ -244,6 +244,80 @@ SELECT 'again', provider_id, provider_kind, account_fp, info_hash, install_id, p
 	}
 }
 
+func TestRemovalCrashRestartRequiresStrongCreationProof(t *testing.T) {
+	for _, tc := range []struct {
+		name, kind, proof string
+		baseline          bool
+		status            int
+		wantDeletes       int32
+	}{
+		{"realdebrid-strong", config.DebridRealDebrid, proofStrong, false, 0, 1},
+		{"alldebrid-old-partial", config.DebridAllDebrid, proofPartial, true, 0, 0},
+		{"alldebrid-fresh", config.DebridAllDebrid, proofADFresh, true, 1, 1},
+		{"alldebrid-fresh-but-now-ready", config.DebridAllDebrid, proofADFresh, true, 4, 0},
+		{"alldebrid-missing-baseline", config.DebridAllDebrid, proofADFresh, false, 0, 0},
+		{"torbox-partial", config.DebridTorBox, proofPartial, false, 0, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var reads, deletes atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == http.MethodGet && r.URL.Path == "/torrents/info/77":
+					fmt.Fprintf(w, `{"id":"77","hash":%q}`, testHash)
+				case r.Method == http.MethodDelete && r.URL.Path == "/torrents/delete/77":
+					deletes.Add(1)
+					w.WriteHeader(http.StatusNoContent)
+				case r.Method == http.MethodGet && r.URL.Path == "/v4.1/magnet/status" && r.URL.Query().Get("id") == "77":
+					reads.Add(1)
+					fmt.Fprintf(w, `{"status":"success","data":{"magnets":{"id":77,"hash":%q,"statusCode":%d}}}`, testHash, tc.status)
+				case r.Method == http.MethodPost && r.URL.Path == "/v4/magnet/delete":
+					if err := r.ParseForm(); err != nil || r.PostForm.Get("id") != "77" {
+						t.Errorf("delete did not name the saved item: %v", err)
+					}
+					deletes.Add(1)
+					fmt.Fprint(w, `{"status":"success","data":{"message":"Magnet was successfully deleted"}}`)
+				default:
+					t.Errorf("unexpected provider request %s %s", r.Method, r.URL.Path)
+					http.NotFound(w, r)
+				}
+			}))
+			defer srv.Close()
+			db := store.OpenTest(t)
+			provider := config.DebridProvider{ID: "test", Kind: tc.kind, APIKey: testKey, Enabled: true}
+			stamp := claimTestNow.UnixMilli()
+			baseline := int64(0)
+			if tc.baseline {
+				baseline = stamp - 5
+			}
+			if _, err := db.Exec(`INSERT INTO debrid_claims
+(claim_id, provider_id, provider_kind, account_fp, info_hash, install_id, purpose, state, sent_at, acked_at, item_id, item_kind, origin, proof, baseline_at, baseline_complete, outcome, cached_only, cleanup_due, remove_state)
+VALUES ('earlier', ?, ?, ?, ?, ?, 'trial', 'acked', ?, ?, '77', 'torrent', 'created', ?, ?, ?, 'not-cached', 1, ?, 'due')`,
+				provider.ID, provider.Kind, newEntry(provider, 1).accountFP(), testHash, claimTestInstall,
+				stamp-1, stamp, tc.proof, baseline, boolInt(tc.baseline), claimTestNow.Add(claimCleanupWindow).UnixMilli()); err != nil {
+				t.Fatal(err)
+			}
+			svc := NewService(config.Debrid{CachedOnly: true, RemoveUncached: true, Providers: []config.DebridProvider{provider}}, Options{
+				DB: db, InstallID: claimTestInstall, Now: func() time.Time { return claimTestNow.Add(time.Second) },
+				NewProvider: func(cfg config.DebridProvider, _ ProviderOptions) (Provider, error) {
+					return NewProvider(cfg, fastOpts(srv.URL))
+				},
+			})
+			svc.cleanups.Wait()
+			flushClaims(t, svc.claims)
+			svc.Close()
+			if got := deletes.Load(); got != tc.wantDeletes {
+				t.Fatalf("provider deletes %d, want %d", got, tc.wantDeletes)
+			}
+			if got, want := reads.Load(), int32(boolInt(tc.status != 0)); got != want {
+				t.Fatalf("AllDebrid final status calls %d, want %d", got, want)
+			}
+			if row := readCrashRow(t, db); tc.wantDeletes == 0 && (row.due != 0 || row.removeState != removeKept || row.removedBy != "") {
+				t.Fatalf("persisted unproven claim was not kept: %+v", row)
+			}
+		})
+	}
+}
+
 // startRunOff is startRun with removal optionally switched off.
 func startRunOff(t *testing.T, db *sql.DB, f *fakeRD, url string, now time.Time, node clusterbus.Node, off bool) *Service {
 	t.Helper()

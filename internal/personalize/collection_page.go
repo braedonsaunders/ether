@@ -230,8 +230,15 @@ func (e *Engine) previewCollectionPage(ctx context.Context, viewer *core.User, r
 		if err != nil {
 			return nil, err
 		}
+		batch := make([]core.Title, 0, len(found))
 		for _, key := range part {
-			if title, ok := found[key]; ok && (e.opts.Allowed == nil || e.opts.Allowed(user, &title)) {
+			if title, ok := found[key]; ok {
+				batch = append(batch, title)
+			}
+		}
+		allowed := e.policyFor(ctx, user, batch)
+		for _, key := range part {
+			if title, ok := found[key]; ok && (allowed == nil || allowed(&title)) {
 				titles = append(titles, title)
 			}
 		}

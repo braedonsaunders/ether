@@ -13,6 +13,7 @@ import (
 	"github.com/gorilla/websocket"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/reqmemo"
 	"github.com/braedonsaunders/ether/internal/frontends/plex/model"
 )
 
@@ -40,6 +41,9 @@ type playEntry struct {
 	// Set on entries another cluster node serves (read from plex_sessions).
 	node     string
 	remoteTS *model.TranscodeSess
+
+	// Set only on read-only Vela projections, never on Plex tracker rows.
+	vela *frontend.PlaySession
 }
 
 // sessionActivities reads and writes the mounted broker. A server that is
@@ -393,12 +397,18 @@ func (s *Server) handleWebsocket(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer c.Close()
-	sub, ok := s.notifier.subscribe(notificationFilters(r), FromContext(r.Context()).User, notificationLanguage(r))
+	viewer := FromContext(r.Context()).User
+	sub, ok := s.notifier.subscribe(notificationFilters(r), viewer, notificationLanguage(r))
 	if !ok {
 		_ = c.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseGoingAway, "server shutting down"), time.Now().Add(time.Second))
 		return
 	}
 	defer s.notifier.unsubscribe(sub)
+	vela := s.velaPlayingEvents(r.Context(), viewer, sub)
+	write := func(msg notification) error {
+		_ = c.SetWriteDeadline(time.Now().Add(10 * time.Second))
+		return c.WriteMessage(websocket.TextMessage, msg.data)
+	}
 	readDone := make(chan struct{})
 	go func() {
 		defer close(readDone)
@@ -436,8 +446,15 @@ func (s *Server) handleWebsocket(w http.ResponseWriter, r *http.Request) {
 			if s.activeViewer(r.Context(), sub.userID) == nil {
 				return
 			}
-			_ = c.SetWriteDeadline(time.Now().Add(10 * time.Second))
-			if err := c.WriteMessage(websocket.TextMessage, msg.data); err != nil {
+			if err := write(msg); err != nil {
+				return
+			}
+		case event, ok := <-vela:
+			if !ok {
+				vela = nil
+				continue
+			}
+			if msg, ok := velaPlayingNotification(event); ok && write(msg) != nil {
 				return
 			}
 		}
@@ -545,6 +562,10 @@ func (s *Server) notifyPlaying(e playEntry, state string) {
 // update. A playing notification only updates session status; clients can keep
 // their cached Continue Watching shelf until a library timeline event arrives.
 func (s *Server) WatchStateChanged(userID int64, key frontend.RatingKey) {
+	s.watchStateChanged(reqmemo.With(s.ctx), userID, key)
+}
+
+func (s *Server) watchStateChanged(ctx context.Context, userID int64, key frontend.RatingKey) {
 	var kind frontend.MediaType
 	switch key.Kind() {
 	case frontend.KindMovie:
@@ -554,7 +575,7 @@ func (s *Server) WatchStateChanged(userID int64, key frontend.RatingKey) {
 	default:
 		return
 	}
-	s.notifyTimeline(key, kind, "", userID)
+	s.publishNotification(s.timelineNotification(ctx, key, kind, ""), userID)
 }
 
 // watchDetailProbe runs after the detail response has been written. Playback
@@ -583,7 +604,7 @@ func (s *Server) watchDetailProbe(pr *Request, t *frontend.Title) {
 }
 
 func (s *Server) notifyDetailMedia(key frontend.RatingKey, kind frontend.MediaType, title string, userID int64) {
-	msg, ok := encodeNotification(s.timelineNotification(key, kind, title))
+	msg, ok := encodeNotification(s.timelineNotification(context.Background(), key, kind, title))
 	if !ok {
 		return
 	}
@@ -595,18 +616,18 @@ func (s *Server) notifyDetailMedia(key frontend.RatingKey, kind frontend.MediaTy
 
 // notifyTimeline publishes a completed metadata change (watch state or versions).
 func (s *Server) notifyTimeline(key frontend.RatingKey, t frontend.MediaType, title string, userID int64) int {
-	return s.publishNotification(s.timelineNotification(key, t, title), userID)
+	return s.publishNotification(s.timelineNotification(context.Background(), key, t, title), userID)
 }
 
 // PMS terminal state 5 must omit metadataState/mediaState: carrying "created"
 // is a processing hint, not the completed invalidation native detail pages need.
-func (s *Server) timelineNotification(key frontend.RatingKey, t frontend.MediaType, title string) model.NotificationContainer {
-	sec, _ := s.sectionFor(t)
+func (s *Server) timelineNotification(ctx context.Context, key frontend.RatingKey, t frontend.MediaType, title string) model.NotificationContainer {
+	sec, _ := s.sectionForCtx(ctx, t)
 	switch key.Kind() {
 	case frontend.KindMovie, frontend.KindShow, frontend.KindSeason, frontend.KindEpisode:
 		// The section that lists the title, so a client refreshes the
 		// library it shows the title in (#788).
-		if listed, ok := s.sectionForKey(context.Background(), key); ok && !key.IsPluginKey() {
+		if listed, ok := s.sectionForKey(ctx, key); ok && !key.IsPluginKey() {
 			sec = listed
 		}
 	}
@@ -616,7 +637,6 @@ func (s *Server) timelineNotification(key frontend.RatingKey, t frontend.MediaTy
 	var parent, root string
 	switch key.Kind() {
 	case frontend.KindEpisode, frontend.KindSeason:
-		ctx := context.Background()
 		var row *frontend.Title
 		if cached, ok := s.catalog().(frontend.CachedTitleReader); ok {
 			row, _ = cached.CachedGet(ctx, key)

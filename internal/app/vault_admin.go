@@ -18,6 +18,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/newznab"
+	"github.com/braedonsaunders/ether/internal/plugins"
 	"github.com/braedonsaunders/ether/internal/vault"
 	"github.com/braedonsaunders/ether/internal/vault/importer"
 )
@@ -60,11 +61,28 @@ func (a *App) vaultSourceNames(ctx context.Context, configured []config.Indexer)
 			}
 		}
 	}
+	// Source names are the whole inventory: a source missing here loses its
+	// stored name and its titles are re-sorted. Before the plugin host
+	// starts (sources are built first), read the installed add-ons from the
+	// database, so start-up names every add-on source as the running host
+	// will, rather than dropping them and adding them back a moment later.
+	var recs []plugins.Record
 	if mgr := a.pluginManager(); mgr != nil {
-		recs, err := mgr.List(ctx)
+		var err error
+		if recs, err = mgr.List(ctx); err != nil {
+			return names, err
+		}
+	} else if a.db != nil && a.cfg != nil {
+		loaded, unreadable, err := plugins.LoadSourceUpgradeRecords(ctx, a.db, a.cfg)
+		if err == nil {
+			err = unreadable
+		}
 		if err != nil {
 			return names, err
 		}
+		recs = loaded
+	}
+	{
 		for _, rec := range recs {
 			name := strings.TrimSpace(rec.Name)
 			if name == "" || rec.ID == "" {

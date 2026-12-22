@@ -12,8 +12,10 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/reqmemo"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/responseexpiry"
+	"github.com/braedonsaunders/ether/internal/perftrace"
 )
 
 type mediaHomeCache struct {
@@ -50,6 +52,11 @@ type mediaHomePage struct {
 	checks  responseexpiry.Checks
 	deliver func(*http.Request)
 }
+
+// mediaHomeRowTimeoutKey marks a Home build in which a row read ran out of
+// time. That row is not waiting on deferred work that will settle, so the
+// page is not kept.
+type mediaHomeRowTimeoutKey struct{}
 
 func mediaHomeStamps(f frontend.PageFreshness) (frontend.PageFreshness, frontend.PageFreshness) {
 	soft := frontend.PageFreshness{Images: f.Images, Screens: f.Screens}
@@ -130,9 +137,9 @@ func (i *instance) homeRoute(next http.HandlerFunc, latest bool) http.HandlerFun
 				e.flight.cancel()
 			}
 		}
-		page := e.page
+		cachedPage := e.page
 		c.mu.Unlock()
-		valid := page != nil && responseexpiry.Valid(page.until, i.host.BrowseClock()) && page.checks.Valid(r.Context())
+		valid := cachedPage != nil && responseexpiry.Valid(cachedPage.until, i.host.BrowseClock()) && cachedPage.checks.Valid(r.Context())
 
 		c.mu.Lock()
 		if e.hard != hard || c.entries[key] != e {
@@ -140,7 +147,7 @@ func (i *instance) homeRoute(next http.HandlerFunc, latest bool) http.HandlerFun
 			i.writePendingMediaHome(w, r, nil, latest)
 			return
 		}
-		if e.page == page && !valid {
+		if e.page == cachedPage && !valid {
 			e.page = nil
 		}
 		if r.Method == http.MethodGet && e.flight == nil && time.Since(e.failedAt) >= 5*time.Second &&
@@ -177,6 +184,11 @@ func (i *instance) homeRoute(next http.HandlerFunc, latest bool) http.HandlerFun
 			}
 			c.mu.Unlock()
 			if page != nil && (page.code != http.StatusOK || responseexpiry.Valid(page.until, i.host.BrowseClock()) && page.checks.Valid(r.Context())) {
+				// Cached pending pages are reused until their inputs settle.
+				// They remain no-store to clients.
+				if page == cachedPage && page.code == http.StatusOK {
+					perftrace.CacheHit(r.Context())
+				}
 				for name, values := range page.header {
 					w.Header()[name] = values
 				}
@@ -266,6 +278,13 @@ func (i *instance) buildMediaHome(parent context.Context, r *http.Request, next 
 		close(f.updated)
 		c.mu.Unlock()
 	}()
+	if number, err := ids.ParseGUID(ids.View, firstLibraryParent(r)); err == nil && ids.PersonalView(number) {
+		// A personal folder's page waits for the shelf build here. Waiting with
+		// a slot taken could leave the shelf build without one.
+		if v, _, err := i.viewer(r); err == nil && v != nil {
+			i.personalByNumber(r, v, number)
+		}
+	}
 	ctx, finish, ok := frontend.StartHomeBuild(parent, func(row string) {
 		if i.host.Log != nil {
 			i.host.Log.Warn("Home took too long to build", "protocol", i.protocol, "route", r.URL.Path, "row", row, "problem", "home-build-timeout")
@@ -277,6 +296,8 @@ func (i *instance) buildMediaHome(parent context.Context, r *http.Request, next 
 	defer finish()
 	ctx, expiry := i.host.TrackScopedBrowseExpiry(ctx)
 	ctx = frontend.WithFullHomeWorkPending(frontend.WithHomeSourceReporter(ctx, i.host.ReportHomeSourceFailure), func() { pending.Store(true) })
+	var rowTimedOut atomic.Bool
+	ctx = context.WithValue(ctx, mediaHomeRowTimeoutKey{}, &rowTimedOut)
 	var deliver func(*http.Request)
 	ctx = context.WithValue(ctx, mediaHomeDeliveryKey{}, &deliver)
 	ctx = frontend.WithHomePartial(ctx, func(body []byte) {
@@ -302,6 +323,19 @@ func (i *instance) buildMediaHome(parent context.Context, r *http.Request, next 
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if ctx.Err() != nil || w.code == 0 {
+		return
+	}
+	if pending.Load() && w.code == http.StatusOK && !rowTimedOut.Load() {
+		// Only deferred work is missing. Keep the page until some of it
+		// settles (core.HomeWorkSettled): building again before then reads
+		// the same unfinished inputs. Clients still must not store it.
+		expiry.MarkPartial()
+		header := w.header.Clone()
+		header.Set("Cache-Control", "no-store")
+		header.Del("ETag")
+		e.page = &mediaHomePage{header: header, code: w.code, body: w.body.Bytes(), until: until, checks: expiry.Checks(), deliver: deliver}
+		e.partial = nil
+		e.at = time.Now()
 		return
 	}
 	if pending.Load() || w.code >= 500 {
@@ -335,6 +369,9 @@ func readMediaHomeRow[T any](r *http.Request, name string, read func(*http.Reque
 	row := read(r.WithContext(ctx))
 	if ctx.Err() == nil {
 		return row, true
+	}
+	if timedOut, ok := r.Context().Value(mediaHomeRowTimeoutKey{}).(*atomic.Bool); ok {
+		timedOut.Store(true)
 	}
 	frontend.ReportHomeWorkPending(r.Context())
 	var empty T

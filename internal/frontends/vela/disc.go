@@ -699,6 +699,11 @@ func isDiscTVPlatform(platform string) bool {
 	}
 }
 
+func discMediaGrant(tail string) (string, bool) {
+	grant, resource, ok := strings.Cut(tail, "/")
+	return grant, ok && strings.HasPrefix(resource, "disc/")
+}
+
 func (i *instance) serveDiscMedia(w http.ResponseWriter, r *http.Request, id, grant string) (string, bool) {
 	if i.discs == nil || (r.Method != http.MethodGet && r.Method != http.MethodHead) {
 		http.NotFound(w, r)

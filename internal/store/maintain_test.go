@@ -2,9 +2,10 @@ package store
 
 import (
 	"context"
-	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/braedonsaunders/ether/internal/livestat"
 )
 
 func TestOpenSetsJournalSizeLimitAndMaintainRetainsBoundedWAL(t *testing.T) {
@@ -51,7 +52,7 @@ func TestOpenSetsJournalSizeLimitAndMaintainRetainsBoundedWAL(t *testing.T) {
 		}
 	}
 	wal := filepath.Join(dir, "ether.db-wal")
-	if st, err := os.Stat(wal); err != nil || st.Size() == 0 {
+	if st, err := livestat.Stat(wal); err != nil || st.Size() == 0 {
 		t.Fatalf("expected a non-empty WAL before maintenance: %v", err)
 	}
 	if err := Maintain(ctx, db); err != nil {
@@ -59,7 +60,7 @@ func TestOpenSetsJournalSizeLimitAndMaintainRetainsBoundedWAL(t *testing.T) {
 	}
 	// PASSIVE copies frames without taking the checkpoint writer lock. It
 	// retains this small reusable file instead of demanding a zero-byte WAL.
-	if st, err := os.Stat(wal); err != nil || st.Size() > journalSizeLimit {
+	if st, err := livestat.Stat(wal); err != nil || st.Size() > journalSizeLimit {
 		t.Fatalf("WAL after Maintain: stat=%v err=%v; retention limit=%d", st, err, journalSizeLimit)
 	}
 	var busy, frames, copied int
@@ -92,7 +93,7 @@ func TestMaintainWALRetentionAppliesOnReuse(t *testing.T) {
 		t.Fatal(err)
 	}
 	wal := path + "-wal"
-	before, err := os.Stat(wal)
+	before, err := livestat.Stat(wal)
 	if err != nil || before.Size() <= limit {
 		t.Fatalf("fixture must exceed scaled retention: %v %v", before, err)
 	}
@@ -108,7 +109,7 @@ func TestMaintainWALRetentionAppliesOnReuse(t *testing.T) {
 	if _, err := db.ExecContext(ctx, `INSERT INTO wal_reuse VALUES(2,x'01')`); err != nil {
 		t.Fatal(err)
 	}
-	after, err := os.Stat(wal)
+	after, err := livestat.Stat(wal)
 	if err != nil || after.Size() <= 0 || after.Size() > limit {
 		t.Fatalf("recycled WAL size: %v %v; limit=%d", after, err, limit)
 	}

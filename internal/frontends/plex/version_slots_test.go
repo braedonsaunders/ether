@@ -168,11 +168,12 @@ func TestCompactPlexPickerSourceFactsAndMobileManualOffers(t *testing.T) {
 			if err := xml.Unmarshal(rec.Body.Bytes(), &body); err != nil || rec.Code != http.StatusOK || len(body.Media) != 5 {
 				t.Fatalf("picker: HTTP %d, %v, %s", rec.Code, err, rec.Body.String())
 			}
-			// Configured menus keep Auto first, then sort by resolution descending (4K before 1080p).
-			first, pick, noRate, rate, empty := body.Media[0], body.Media[1], body.Media[2], body.Media[3], body.Media[4]
+			// The resolver lists a configured menu in its one layout; Plex
+			// keeps that order (a row re-sorted by its facts would move).
+			first, empty, pick, noRate, rate := body.Media[0], body.Media[1], body.Media[2], body.Media[3], body.Media[4]
 			if first.Selected != 1 || first.Resolution != "1080" ||
 				pick.Resolution != "4k" || noRate.Resolution != "4k" || rate.Resolution != "4k" || empty.Resolution != "1080" {
-				t.Fatalf("expected Auto first and descending resolution order, got %+v", body.Media)
+				t.Fatalf("expected Auto first and the rows in the order the resolver listed them, got %+v", body.Media)
 			}
 			for i, m := range body.Media {
 				if utf8.RuneCountInString(m.Title) > 28 {
@@ -349,24 +350,32 @@ func TestPlexWatchVersionStarBlazersMenuAndSelectionAcrossClients(t *testing.T) 
 		hasBluRay bool
 	}{
 		{
-			name:      "star_blazers_single_1080p_copy",
-			releases:  []core.Release{rel2160Web, rel1080Web, rel1080WebRepost, rel720Web},
-			warm:      true,
-			wantCount: 3, // Auto (1080p Ready), 4K (fetch), 720p (fetch)
+			name:     "star_blazers_single_1080p_copy",
+			releases: []core.Release{rel2160Web, rel1080Web, rel1080WebRepost, rel720Web},
+			warm:     true,
+			// Auto (1080p Ready), 4K (fetch), 1080p (the same Ready copy:
+			// a tier row is always listed, so its position never depends on
+			// which file Auto shows), 720p (fetch).
+			wantCount: 4,
 			hasBluRay: false,
 		},
 		{
-			name:      "same_resolution_distinct_source",
-			releases:  []core.Release{rel2160Web, rel1080Web, rel1080WebRepost, rel1080BluRay, rel720Web},
-			warm:      true,
-			wantCount: 4, // Auto (1080p WEB Ready), 4K, 1080p BluRay, 720p
+			name:     "same_resolution_distinct_source",
+			releases: []core.Release{rel2160Web, rel1080Web, rel1080WebRepost, rel1080BluRay, rel720Web},
+			warm:     true,
+			// Auto, 4K, 1080p BluRay, 720p, and the Ready WEB copy on its own
+			// exact row whichever file Auto shows (it never folds into Auto).
+			wantCount: 5,
 			hasBluRay: true,
 		},
 		{
-			name:      "cold_cache_before_refill",
-			releases:  []core.Release{rel1080Web, rel720Web},
-			warm:      false,
-			wantCount: 5, // Auto, 4K cold, 1080p Ready vault copy, 1080p cold, 720p cold (zero Alt ghosts)
+			name:     "cold_cache_before_refill",
+			releases: []core.Release{rel1080Web, rel720Web},
+			warm:     false,
+			// Before the search completes Auto (the Ready vault copy) is
+			// listed alone: an empty row is never listed (#1730), and every
+			// later list starts with this one.
+			wantCount: 1,
 			hasBluRay: false,
 		},
 	} {
@@ -385,7 +394,11 @@ func TestPlexWatchVersionStarBlazersMenuAndSelectionAcrossClients(t *testing.T) 
 					cfg.Cache.DisableSpeculation = true
 					cfg.Cache.DetailWarmup = "off"
 
-					rs := resolver.New(&plezyMultiReleaseIndexer{releases: scenario.releases}, nil, nil, cfg, resolver.Options{})
+					// Every copy here is saved (verified, or the vault's). Plex
+					// rows come from the title's release set (the completed
+					// search), never from which copies are saved.
+					saved := func(context.Context, *core.Title) []core.Release { return slices.Clone(scenario.releases) }
+					rs := resolver.New(&plezyMultiReleaseIndexer{releases: scenario.releases}, nil, nil, cfg, resolver.Options{SavedVersionCandidates: saved})
 					defer rs.Close()
 					if scenario.warm {
 						if done := rs.RefillSearchCache(&bbE1); done != nil {
@@ -406,7 +419,14 @@ func TestPlexWatchVersionStarBlazersMenuAndSelectionAcrossClients(t *testing.T) 
 					// it and hide ReleaseChoiceSource (production binds h.Editions, which
 					// implements both). Its src is the bare fake, as the wrapper used to
 					// be, so search-cache refill and availability stay inert here.
-					choices := []core.ReleaseVariant{vaultChoice}
+					// The resolver ranks its choices over the completed search
+					// only: a cold read has no exact rows.
+					choice := vaultChoice
+					choice.MenuRanked, choice.MenuKnown = true, scenario.warm
+					if scenario.warm {
+						choice.MenuRank = 1
+					}
+					choices := []core.ReleaseVariant{choice}
 					f.srv.setVariants(starBlazersVariants{testEditions: testEditions{src: starBlazersVariants{rs: rs, choices: choices}}, rs: rs, choices: choices})
 					f.srv.setTestPolicy(testReleaseChoicePolicy{})
 
@@ -465,13 +485,40 @@ func TestPlexWatchVersionStarBlazersMenuAndSelectionAcrossClients(t *testing.T) 
 							t.Fatalf("Media[0] title = %q, want %q: %+v", detail.Media[0].Title, wantAuto, detail.Media)
 						}
 					}
-					for i := 1; i < len(detail.Media); i++ {
-						if i > 1 {
-							prevRank := resRank(detail.Media[i-1].Resolution, detail.Media[i-1].Title)
-							currRank := resRank(detail.Media[i].Resolution, detail.Media[i].Title)
-							if currRank > prevRank {
-								t.Fatalf("non-Auto rows out of descending resolution order at %d: %+v", i, detail.Media)
-							}
+					if !scenario.warm {
+						// Auto alone is the item's one Media, as PMS lists a
+						// single file: no picker, and no rows to compare.
+						if m := detail.Media[0]; len(m.Part) != 1 || m.Part[0].Key == "" || m.Bitrate == "" || m.Bitrate == "0" {
+							t.Fatalf("cold Auto has no playable Part or rate: %+v", m)
+						}
+						return
+					}
+					// The resolution tiers come first, highest first; every
+					// other row (an alternative, an exact release) follows them,
+					// so a row that comes and goes never moves a tier.
+					issued := f.srv.playIDs.pinned(playIdentityKey{userID: ownerUser.ID, clientID: clientID, key: bbE1.Key}, false, f.srv.now()).variants
+					if len(issued) != len(detail.Media) {
+						t.Fatalf("issued %d rows for %d Media", len(issued), len(detail.Media))
+					}
+					tiersEnd := 1
+					for tiersEnd < len(issued) {
+						slot, ok := core.ParseVersionSlotSelector(issued[tiersEnd].ID)
+						if !ok || slot.Kind != "tier" || slot.Ordinal != 0 {
+							break
+						}
+						tiersEnd++
+					}
+					if tiersEnd == 1 {
+						t.Fatalf("no tier rows after Auto: %+v", issued)
+					}
+					for i := 2; i < tiersEnd; i++ {
+						if resRank(detail.Media[i].Resolution, detail.Media[i].Title) > resRank(detail.Media[i-1].Resolution, detail.Media[i-1].Title) {
+							t.Fatalf("tier rows out of descending resolution order at %d: %+v", i, detail.Media)
+						}
+					}
+					for i := tiersEnd; i < len(issued); i++ {
+						if slot, ok := core.ParseVersionSlotSelector(issued[i].ID); ok && slot.Kind == "tier" && slot.Ordinal == 0 {
+							t.Fatalf("tier row %d after a row that is not a tier: %+v", i, issued)
 						}
 					}
 
@@ -483,8 +530,8 @@ func TestPlexWatchVersionStarBlazersMenuAndSelectionAcrossClients(t *testing.T) 
 						if strings.Contains(m.Title, "Needs download") || strings.Contains(m.Title, "Alt") || strings.Contains(m.Title, "Ready to play") {
 							t.Fatalf("Media[%d] title %q contains banned filler", i, m.Title)
 						}
-						if scenario.warm && i > 0 && strings.Contains(m.Title, "Ready") && !bluRayAuto {
-							t.Fatalf("Media[%d] duplicated Ready copy or showed Ready on fetch copy: %+v", i, m)
+						if i > 0 && strings.Contains(m.Title, "Ready") && (i >= len(issued) || issued[i].Release.Name != rel1080WebName) {
+							t.Fatalf("Media[%d] showed Ready on a fetch copy: %+v", i, m)
 						}
 						if m.Bitrate == "0" || len(m.Part) != 1 || m.Part[0].Bitrate == "0" || m.Part[0].Key == "" {
 							t.Fatalf("Media[%d] invalid Part or zero bitrate: %+v", i, m)
@@ -521,13 +568,16 @@ func TestPlexWatchVersionStarBlazersMenuAndSelectionAcrossClients(t *testing.T) 
 							t.Fatalf("expected differential WEB vs BluRay source facts on 1080p rows: %+v", detail.Media)
 						}
 					} else if scenario.warm && client.appendsRes {
-						if detail.Media[0].Title != "Auto · Ready" || detail.Media[1].Title != "" || detail.Media[2].Title != "" {
-							t.Fatalf("expected clean single-copy labels ('Auto · Ready' and omitted 4K/720p titles), got %+v", detail.Media)
+						if detail.Media[0].Title != "Auto · Ready" || detail.Media[1].Title != "" || detail.Media[2].Title != "Ready" || detail.Media[3].Title != "" {
+							t.Fatalf("expected clean single-copy labels ('Auto · Ready', the 1080p row 'Ready', omitted 4K/720p titles), got %+v", detail.Media)
 						}
 					} else if !scenario.warm {
-						// Within 1080p, the Ready vault copy sorts ahead of the cold 1080p placeholder.
-						if !strings.Contains(detail.Media[2].Title, "Ready") || strings.Contains(detail.Media[3].Title, "Ready") {
-							t.Fatalf("expected Ready 1080p copy sorted before cold 1080p placeholder, got %+v", detail.Media)
+						// The cold menu is the saved rows: Auto is the Ready vault
+						// copy, and no other row claims to be ready.
+						if !strings.Contains(detail.Media[0].Title, "Ready") || slices.ContainsFunc(detail.Media[1:], func(m xmlMedia) bool {
+							return strings.Contains(m.Title, "Ready")
+						}) {
+							t.Fatalf("expected Auto as the only Ready row, got %+v", detail.Media)
 						}
 					}
 
@@ -777,8 +827,13 @@ func TestConfiguredAutoDetailUsesProbedReleaseWhilePickedSlotPlays(t *testing.T)
 		start := httptest.NewRequest(http.MethodGet, strings.Replace(base, "/decision?", "/start.m3u8?", 1)+"&session=remux", nil)
 		pr := &Request{User: &ownerUser, ClientID: "client-1"}
 		play, err := f.srv.parsePlayRequest(start.WithContext(withRequest(start.Context(), pr)))
-		if err != nil || play.partReleaseID != plan[2].ID {
-			t.Fatalf("start with the same stale position: selector %q, error %v", play.partReleaseID, err)
+		// The Part names the file the row listed; while the issued row still
+		// lists it, the pick opens as that row's slot.
+		if err != nil || play.partReleaseID != plan[2].Release.ID {
+			t.Fatalf("start with the same stale position: Part names %q, error %v", play.partReleaseID, err)
+		}
+		if got := f.srv.resolveVariantSelection(start.Context(), pr, &play); got != plan[2].ID {
+			t.Fatalf("the Part for %s selects %q, want its row %q", plan[2].Release.ID, got, plan[2].ID)
 		}
 		rec = f.get(t, base+"&session=uhd&mediaID="+fmt.Sprint(media[1].ID), headers...)
 		if rec.Code != http.StatusOK || len(pb.variantCalls) != 2 || pb.variantCalls[1] != plan[1].Release.ID {

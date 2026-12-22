@@ -9,7 +9,7 @@ import {
 } from "@braedonsaunders/appkit-ui";
 import { ArrowDown, ArrowUp, Plus, Trash2 } from "lucide-react";
 import { useState } from "react";
-import { PageTabBar } from "../../../components/layout";
+import { SubtabNav } from "../../../components/layout";
 import { t } from "../../../i18n";
 import { apiFetch } from "../../../lib/api";
 import { useMediaQuery } from "../../../lib/hooks";
@@ -164,7 +164,7 @@ export function ManualEpisodes({
 
   return (
     <div className="grid gap-4">
-      <PageTabBar
+      <SubtabNav
         ariaLabel={t("Episodes")}
         active={generating ? "files" : "episodes"}
         tabs={[

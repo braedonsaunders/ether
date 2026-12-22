@@ -199,7 +199,8 @@ func (m *Manager) enhanceDecision(info core.MediaInfo, caps core.ClientCaps, opt
 		return reject("fallback", "enhancement concurrency cap reached")
 	}
 	m.mu.Lock()
-	atEncoderCap := cfg.MaxTranscodes > 0 && m.encodingLocked("") >= cfg.MaxTranscodes
+	limit := m.encoderLimitLocked()
+	atEncoderCap := limit > 0 && m.encodingLocked("") >= limit
 	m.mu.Unlock()
 	if atEncoderCap {
 		return reject("fallback", "ordinary encoder concurrency cap reached")

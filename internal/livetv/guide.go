@@ -1247,19 +1247,39 @@ func (s *Service) planRefresh(ctx context.Context, srcs []Source) error {
 	return s.planRefreshWith(ctx, srcs, nil)
 }
 
+// refreshGuideKeys is the guide channels enabled IPTV channels follow
+// (guideSource, GuideID). The refresh planner reads just these columns: it
+// never decodes the lineup, nor fills the decoded lineup requests share, so a
+// planning pass at start-up costs a request nothing and changes nothing it
+// reads.
+func (s *Service) refreshGuideKeys(ctx context.Context) (map[guideKey]bool, error) {
+	d := store.DialectOf(s.o.DB)
+	guide := store.JSONText(d, "data", "guideId")
+	rows, err := s.o.DB.QueryContext(ctx, `SELECT DISTINCT COALESCE(NULLIF(`+store.JSONText(d, "data", "guideSourceId")+`,''), `+store.JSONText(d, "data", "sourceId")+`, ''), `+guide+`
+		FROM livetv_channels
+		WHERE `+store.JSONText(d, "data", "kind")+`='iptv' AND CAST(`+store.JSONText(d, "data", "enabled")+` AS TEXT) IN ('true','1') AND COALESCE(`+guide+`,'')<>''`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	used := map[guideKey]bool{}
+	for rows.Next() {
+		var k guideKey
+		if err := rows.Scan(&k.source, &k.guide); err != nil {
+			return nil, err
+		}
+		used[k] = true
+	}
+	return used, rows.Err()
+}
+
 func (s *Service) planRefreshWith(ctx context.Context, srcs []Source, progEnds map[guideKey]int64) error {
 	if err := s.overlayRefreshStamps(ctx, srcs); err != nil {
 		return err
 	}
-	cs, err := s.Channels(ctx)
+	used, err := s.refreshGuideKeys(ctx)
 	if err != nil {
 		return err
-	}
-	used := map[guideKey]bool{}
-	for _, c := range cs {
-		if c.Kind == "iptv" && c.Enabled && c.GuideID != "" {
-			used[guideKey{guideSource(c), c.GuideID}] = true
-		}
 	}
 	updated := map[string]int64{}
 	for _, src := range srcs {

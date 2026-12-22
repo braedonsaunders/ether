@@ -69,7 +69,11 @@ func TestHomeMemoExpiresAndEvictsWithoutTruncatingRows(t *testing.T) {
 	}
 	clock.Set(clock.Now().Add(memoTTL))
 	e.presentations = map[memoKey]presentation{{user: 1}: {at: clock.Now().Add(-presentationTTL)}}
+	e.shared.entries = map[string]sharedBrowse{"old": {at: time.Now().Add(-sharedBrowseTTL)}, "new": {at: time.Now()}}
 	e.pruneMemos(clock.Now())
+	if _, ok := e.shared.entries["new"]; !ok || len(e.shared.entries) != 1 {
+		t.Fatalf("%d shared lists are left, want only the one still valid", len(e.shared.entries))
+	}
 	if len(e.memo) != 0 {
 		t.Fatalf("expired entries retained: %d", len(e.memo))
 	}
@@ -151,5 +155,70 @@ func TestAssembledScreensAreMemoised(t *testing.T) {
 	h.e.HomeHubsFor(ctx, &u, hc, 12)
 	if memoForLayout(layout) != entry {
 		t.Fatal("a repeated Home load replaced the assembly for the same layout revision")
+	}
+}
+
+// A viewer who stays away does not keep a model in memory: it is several
+// megabytes for each of them. Their next Home reads the same one again.
+func TestAbsentViewersModelLeavesMemory(t *testing.T) {
+	h := newHarness(t, nil)
+	ctx := context.Background()
+	sciFiFan(h, 1)
+	sciFiFan(h, 2)
+	away, active := core.User{ID: 1}, core.User{ID: 2}
+	h.rebuild(away)
+	h.rebuild(active)
+	held := func(id int64) *userModel {
+		h.e.mu.Lock()
+		defer h.e.mu.Unlock()
+		return h.e.models[id]
+	}
+	settle := func() {
+		for {
+			h.e.mu.Lock()
+			var pending *flight
+			for _, pending = range h.e.flights {
+				break
+			}
+			h.e.mu.Unlock()
+			if pending == nil {
+				return
+			}
+			<-pending.done
+		}
+	}
+	visit := func(u core.User) *userModel {
+		m, _ := h.e.modelForPage(ctx, &u, hubContext(h.clock.Now(), core.DeviceTV), "", false)
+		return m
+	}
+	visit(away)
+	visit(active)
+	settle()
+	if err := waitGenericReady(h.e, ctx); err != nil {
+		t.Fatal(err)
+	}
+	h.clock.Set(h.clock.Now().Add(modelIdle - time.Minute))
+	visit(active)
+	settle()
+	h.e.pruneMemos(h.clock.Now())
+	if held(1) == nil {
+		t.Fatal("a viewer's model went before a day without a request was over")
+	}
+	h.clock.Set(h.clock.Now().Add(time.Minute))
+	h.e.pruneMemos(h.clock.Now())
+	if held(1) != nil {
+		t.Fatal("the model of a viewer away for a day is still in memory")
+	}
+	if held(2) == nil || held(genericID) == nil {
+		t.Fatalf("a model in use went: viewer %t, shared %t", held(2) == nil, held(genericID) == nil)
+	}
+	// A change of the library rebuilds it, but does not bring it back to stay.
+	last := h.rebuild(away)
+	h.e.pruneMemos(h.clock.Now())
+	if held(1) != nil {
+		t.Fatal("a background rebuild keeps an absent viewer's model in memory")
+	}
+	if m := visit(away); m == nil || m.version != last.version || len(m.rows) != len(last.rows) {
+		t.Fatal("the first page after the pause does not use the viewer's own model")
 	}
 }

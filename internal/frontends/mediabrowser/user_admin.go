@@ -168,20 +168,25 @@ func (i *instance) managedUsersPage(r *http.Request, callerToken string, offset,
 	}
 	wantHidden, filterHidden := optionalQueryBool(r, "isHidden")
 	wantDisabled, filterDisabled := optionalQueryBool(r, "isDisabled")
-	pageIDs := make([]int64, 0, len(viewers))
-	for _, mv := range viewers {
+	pageViewers := make([]*frontend.Viewer, 0, len(viewers))
+	for idx := range viewers {
+		mv := &viewers[idx]
 		if filterDisabled && (!mv.Active || !mv.OwnerEnabled) != wantDisabled {
 			continue
 		}
-		pageIDs = append(pageIDs, mv.User.ID)
+		pageViewers = append(pageViewers, &mv.User)
 	}
 	if !filterHidden {
-		start := min(offset, len(pageIDs))
-		end := len(pageIDs)
+		start := min(offset, len(pageViewers))
+		end := len(pageViewers)
 		if hasLimit {
 			end = start + min(limit, end-start)
 		}
-		pageIDs = pageIDs[start:end]
+		pageViewers = pageViewers[start:end]
+	}
+	pageIDs := make([]int64, len(pageViewers))
+	for idx, viewer := range pageViewers {
+		pageIDs[idx] = viewer.ID
 	}
 	var pageTimes map[int64]frontend.ViewerTimes
 	if batch, ok := i.host.Identity.(interface {
@@ -206,6 +211,13 @@ func (i *instance) managedUsersPage(r *http.Request, callerToken string, offset,
 		WithManagedViewerPolicies(context.Context, []int64) context.Context
 	}); ok && len(pageIDs) > 0 {
 		r = r.WithContext(batch.WithManagedViewerPolicies(r.Context(), pageIDs))
+	}
+	r = r.WithContext(i.withSavedPersonalHomes(r.Context(), pageIDs))
+	if live, ok := i.host.LiveTV.(interface {
+		VisibleToMany(context.Context, []*frontend.Viewer) map[int64]bool
+	}); ok && len(pageViewers) > 0 {
+		visible := live.VisibleToMany(r.Context(), pageViewers)
+		r = r.WithContext(context.WithValue(r.Context(), managedLiveTVPageKey{}, visible))
 	}
 
 	out := make([]any, 0, len(viewers))
@@ -431,14 +443,13 @@ func (i *instance) updateUserPolicy(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 			if len(libs) == 0 {
-				// Empty AllowedLibraries means all libraries in Ether; keep access
-				// intact and log once rather than widening access to all libraries.
-				i.warnUnsupportedPolicyField("EnabledFolders(empty)")
-			} else {
-				update.AllowedLibraries = &libs
+				mediaBrowserProblem(w, r, http.StatusUnprocessableEntity, "Select at least one folder or enable all folders.")
+				return
 			}
+			update.AllowedLibraries = &libs
 		} else if hasEnableAll && !enableAll {
-			i.warnUnsupportedPolicyField("EnableAllFolders(false without EnabledFolders)")
+			mediaBrowserProblem(w, r, http.StatusUnprocessableEntity, "EnabledFolders is required when EnableAllFolders is false.")
+			return
 		}
 	}
 
@@ -456,6 +467,21 @@ func (i *instance) updateUserPolicy(w http.ResponseWriter, r *http.Request) {
 		}
 		if cur, ok := currentLower[lower]; ok && policyValuesEqual(cur, f.val) {
 			continue
+		}
+		switch lower {
+		case "maxparentalrating":
+			if f.val == nil && currentLower[lower] == nil {
+				continue
+			}
+		case "blockedtags":
+			if tags, ok := f.val.([]any); ok && len(tags) == 0 && currentLower[lower] == nil {
+				continue
+			}
+		}
+		switch lower {
+		case "maxparentalrating", "blockedtags", "enableremoteaccess":
+			mediaBrowserProblem(w, r, http.StatusUnprocessableEntity, f.name+" can only be changed in Ether's viewer settings.")
+			return
 		}
 		i.warnUnsupportedPolicyField(f.name)
 	}

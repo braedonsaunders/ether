@@ -40,7 +40,7 @@ func main() {
 		return
 	}
 	if len(os.Args) > 1 && os.Args[1] == "version" {
-		fmt.Printf("ether %s (%s, %s)\n", updater.Version, updater.Commit, updater.Date)
+		fmt.Printf("ether %s (commit %s, commit date %s)\n", updater.Version, updater.Commit, updater.Date)
 		return
 	}
 

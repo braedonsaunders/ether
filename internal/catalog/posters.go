@@ -105,9 +105,6 @@ func (r *posterResolver) slots() chan struct{} {
 	return r.workers
 }
 
-// PosterLookups reports how many TMDB poster lookups this catalogue started.
-func (c *Catalog) PosterLookups() int64 { return c.posters.lookups.Load() }
-
 // FillPosters sets PosterPath on movies and shows that have none and whose
 // poster is unknown (unknown reports which), from the poster cache or a TMDB
 // lookup that answers within wait. Titles without one after that keep an

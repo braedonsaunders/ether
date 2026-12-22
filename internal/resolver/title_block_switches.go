@@ -48,6 +48,11 @@ type TitleBlockSwitch struct {
 
 // TakeTitleBlockSwitches claims a batch of one-time switch attempts for a node.
 func (s *Service) TakeTitleBlockSwitches(ctx context.Context, node string, limit int) ([]TitleBlockSwitch, error) {
+	// Usually nothing is queued; a claim would still be a write.
+	var queued bool
+	if err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM resolver_title_block_switches WHERE node_id=?)`, node).Scan(&queued); err != nil || !queued {
+		return nil, err
+	}
 	rows, err := s.db.QueryContext(ctx, `DELETE FROM resolver_title_block_switches
 		WHERE node_id=? AND (rating_key,release_id) IN (
 			SELECT rating_key,release_id FROM resolver_title_block_switches WHERE node_id=?

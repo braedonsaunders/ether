@@ -58,6 +58,8 @@ export type Play = {
   id: string;
   releaseId?: string;
   releaseName?: string;
+  /** Whether the release that played came from Usenet or a torrent. */
+  sourceKind?: "usenet" | "torrent";
   qualityFallback?: string;
   userId: number;
   ratingKey?: number;

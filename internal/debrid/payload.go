@@ -74,6 +74,9 @@ type Payload struct {
 	OnReplayEdge bool `json:"onReplayEdge,omitempty"`
 	// ProviderLinkProof authenticates the exact URL issued by the provider.
 	ProviderLinkProof string `json:"providerLinkProof,omitempty"`
+	// TorBoxTokenHost is the original authenticated answer's host. URL has
+	// an empty token slot. The proof binds both to the configured account.
+	TorBoxTokenHost string `json:"torBoxTokenHost,omitempty"`
 	// PlainAddonStream records that the add-on declared no request headers.
 	PlainAddonStream bool `json:"plainAddonStream,omitempty"`
 	// DirectRedirectUnsafe marks a direct HTTP stream whose redirect chain
@@ -111,7 +114,7 @@ func IsPayload(b []byte) bool { return bytes.HasPrefix(b, []byte(payloadMagic)) 
 // Encode serializes p with the payload prefix.
 func (p Payload) Encode() []byte {
 	if p.noCache {
-		p.URL, p.Link, p.ProviderLinkProof = "", "", ""
+		p.URL, p.Link, p.ProviderLinkProof, p.TorBoxTokenHost = "", "", "", ""
 	}
 	body, _ := json.Marshal(p)
 	return append([]byte(payloadMagic), body...)
@@ -144,7 +147,7 @@ func DecodePayload(b []byte) (Payload, error) {
 			if z.CompSize != p.Size {
 				return Payload{}, errors.New("debrid: stored zip member size mismatch")
 			}
-		case archive.ZIPMethodDeflate:
+		case archive.ZIPMethodDeflate, archive.ZIPMethodZstd:
 		default:
 			return Payload{}, fmt.Errorf("debrid: unsupported zip member method %d", z.Method)
 		}
@@ -163,7 +166,7 @@ func (p Payload) isCompressedZip() bool {
 }
 
 // streamSize is the byte length exposed by remoteFile (the member size for
-// loose files and stored zip members; the compressed byte extent for deflate
+// loose files and stored zip members; the compressed byte extent for compressed
 // zip members).
 func (p Payload) streamSize() int64 {
 	if p.isCompressedZip() {

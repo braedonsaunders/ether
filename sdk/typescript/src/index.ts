@@ -148,6 +148,7 @@ export {
   candidateRef,
   requestNzb,
   streamUrl,
+  artUrl,
   reportPlayback,
   kindsVisible,
   kindsBrowse,

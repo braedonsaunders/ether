@@ -167,7 +167,7 @@ func (m *Manager) resolveVelaReplay(ctx context.Context, s *session, profile cor
 		b.AudioStream >= 0 || b.SubtitleStream >= 0 {
 		return nil, "playback settings also changed"
 	}
-	if id, _ := m.preferredRelease(s); id != "" || m.hasAuthoritativeAutoChoice(s, "") {
+	if id, _ := m.preferredRelease(s); id != "" || m.hasAuthoritativeAutoChoice(ctx, s, "") {
 		return nil, "a saved source choice applies"
 	}
 	ranker, ok := m.deps.Resolver.(velaReplayRanker)
@@ -181,7 +181,7 @@ func (m *Manager) resolveVelaReplay(ctx context.Context, s *session, profile cor
 	m.mu.Unlock()
 	for _, r := range previous.candidates {
 		id := r.Release.ID
-		if failures[id] || m.isReleaseStale(s.ident.key, id) || m.releaseNeedsStallVerification(s.ident.key, id) ||
+		if failures[id] || m.isReleaseStale(ctx, s.ident.key, id) || m.releaseNeedsStallVerification(s.ident.key, id) ||
 			m.releaseBlockedLocally(id) || m.alternateUnreachable(r.Release) || !m.sourceAllowedByAlwaysUsenet(r.Release) {
 			continue
 		}

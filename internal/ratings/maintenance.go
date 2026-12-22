@@ -13,6 +13,8 @@ const (
 	backfillEvery = 10 * time.Minute
 	backfillBatch = 4
 	backfillScan  = 200
+	// Row traffic shares only this many slots with direct title requests.
+	visibleQueueLimit = 4
 )
 
 type queueRetry struct {
@@ -34,7 +36,7 @@ func (s *Service) RefreshMissing(ctx context.Context) error {
 // Backfill submits one batch to the title queue.
 func (s *Service) Backfill(ctx context.Context) {
 	_ = s.backfill(ctx, func(t core.Title) (bool, error) {
-		return s.enqueue(t), nil
+		return s.enqueue(t, false), nil
 	})
 }
 
@@ -99,11 +101,21 @@ func (s *Service) backfill(ctx context.Context, refresh func(core.Title) (bool, 
 
 // Queue is bounded, deduplicated and nonblocking. The channel carries a
 // title's slot, and queued holds the latest inputs for that slot.
-func (s *Service) Queue(t core.Title) { s.enqueue(t) }
+func (s *Service) Queue(t core.Title) { s.enqueue(t, false) }
 
-func (s *Service) enqueue(t core.Title) bool {
+// QueueVisible submits a low-priority lookup for a displayed poster. Leave
+// room for title opens and never replace the inputs of work already underway.
+func (s *Service) QueueVisible(t core.Title) bool { return s.enqueue(t, true) }
+
+func (s *Service) enqueue(t core.Title, visible bool) bool {
 	s.qmu.Lock()
 	defer s.qmu.Unlock()
+	if visible {
+		_, queued := s.queued[t.Key]
+		if len(s.queued) >= visibleQueueLimit || queued || s.active[t.Key] != nil {
+			return false
+		}
+	}
 	source := sourceOf(&t)
 	if state := s.active[t.Key]; state != nil {
 		state.update(source)

@@ -224,15 +224,18 @@ function SetupReadyInner({ initialConfig = null, metadataAvailable }: SetupReady
     metadataAvailable ??
     Boolean(
       (!cfg?.catalog?.tmdbDisabled && cfg?.catalog?.tmdbKey?.trim()) ||
-      cfg?.catalog?.tvdbKey?.trim(),
+      cfg?.catalog?.tvdbKey?.trim() ||
+      (!cfg?.catalog?.tvdbDisabled && cfg?.catalog?.tvdbBuiltIn),
     );
 
-  const pills: { label: string; to: string }[] = [];
+  const pills: { label: string; to: string }[] = [
+    { label: t("Add local files"), to: "/libraries?new=folder" },
+  ];
   if (!hasMetadata) {
     pills.push({ label: t("Add a metadata source"), to: "/services/overview" });
   }
   if (!debridOn && !usenetOn) {
-    pills.push({ label: t("Add a debrid account"), to: "/sources" });
+    pills.push({ label: t("Add a streaming source"), to: "/sources" });
   }
   if (plexEnabled && !plexClaimed) {
     pills.push({ label: t("Connect Plex"), to: "/apps/plex/account" });
@@ -246,11 +249,6 @@ function SetupReadyInner({ initialConfig = null, metadataAvailable }: SetupReady
     label: t("Playback quality: {profile} at home · change", { profile: defaultProfile }),
     to: "/releases/rules",
   });
-
-  const summaryLine =
-    debridOn || usenetOn
-      ? t("Your settings are saved and Ether is running. Pick a next step below.")
-      : t("Your settings are saved. Add a debrid or Usenet account so titles can play.");
 
   return (
     <section
@@ -284,7 +282,7 @@ function SetupReadyInner({ initialConfig = null, metadataAvailable }: SetupReady
             ref={subtitleRef}
             className="ether-ready-subtitle mt-2.5 max-w-md text-sm leading-relaxed text-fg-muted"
           >
-            {summaryLine}
+            {t("Your settings are saved and Ether is running. Pick a next step below.")}
           </p>
 
           <div ref={ctaRef} className="ether-ready-cta mt-6">

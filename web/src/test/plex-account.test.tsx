@@ -2,7 +2,7 @@ import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { api, ApiError } from "../lib/api";
 import { claimFailureMessage, plexAccountClaimed } from "../pages/apps/plex-account";
-import { calls, renderApp } from "./harness";
+import { calls, renderApp, openSection } from "./harness";
 
 const WAIT = { timeout: 8000 };
 
@@ -70,7 +70,7 @@ describe("plex claim actions", () => {
     await waitFor(() => expect(calls(fake, "POST", "/plex/claim")).toHaveLength(1), WAIT);
     expect(calls(fake, "POST", "/plex/pin").filter((c) => c.path === "/plex/pin")).toHaveLength(1);
     expect(
-      (await screen.findAllByText("Claimed by Plex account Braedon", {}, WAIT)).length,
+      (await screen.findAllByText("Claimed by Plex account Morgan", {}, WAIT)).length,
     ).toBeGreaterThan(0);
     expect(screen.queryByRole("switch", { name: "Claimed" })).toBeNull();
     expect(screen.queryByLabelText("Owner token")).toBeNull();
@@ -108,7 +108,7 @@ describe("plex claim actions", () => {
     const dialog = await screen.findByRole("dialog", {}, WAIT);
     fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
     expect(calls(fake, "PUT", "/config/plex")).toHaveLength(0);
-    expect(screen.getAllByText("Claimed by Plex account Braedon").length).toBeGreaterThan(0);
+    expect(screen.getAllByText("Claimed by Plex account Morgan").length).toBeGreaterThan(0);
   });
 
   it("signs the server out after confirmation", async () => {
@@ -132,11 +132,11 @@ describe("plex claim actions", () => {
     fireEvent.click(remote);
     expect(screen.getByRole("spinbutton", { name: "Port" })).toBeInTheDocument();
     expect(screen.queryByText("Server identity")).not.toBeInTheDocument();
-    fireEvent.click(screen.getByRole("tab", { name: "Account" }));
+    await openSection("Account", "Plex settings");
     expect(
       await screen.findByRole("button", { name: "Sign out of Plex" }, WAIT),
     ).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("tab", { name: "Remote access" }));
+    await openSection("Remote access", "Plex settings");
     expect(
       ((await screen.findByLabelText("Allow remote access", {}, WAIT)) as HTMLInputElement).checked,
     ).toBe(!before);

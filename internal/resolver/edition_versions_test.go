@@ -60,7 +60,7 @@ func TestEditionVersionsKeepOrdinarySlotsAndUseBestCopy(t *testing.T) {
 	}
 	got[0].Release = theatrical
 	got[0].EditionSlot = false
-	got = labelEditionAuto(got)
+	got = labelEditionAuto(got, false)
 	if got[0].MenuEdition != "Theatrical" || !got[0].EditionSlot || len(got) != core.MaxVariants {
 		t.Errorf("Auto did not absorb the duplicate theatrical row: %+v", got)
 	}

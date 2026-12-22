@@ -11,7 +11,10 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/lifecycle"
+	"github.com/braedonsaunders/ether/internal/perftrace"
 	"github.com/braedonsaunders/ether/internal/playback"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 type fakeCatalog struct {
@@ -103,6 +106,7 @@ func (e *fakeEngine) got() []call {
 }
 
 type fakeHints struct {
+	onResume   func(context.Context)
 	mu         sync.Mutex
 	points     map[[2]int64]*playback.ResumePoint
 	remembered []core.RatingKey
@@ -111,6 +115,9 @@ type fakeHints struct {
 }
 
 func (h *fakeHints) ResumePoint(ctx context.Context, userID int64, key core.RatingKey) (*playback.ResumePoint, error) {
+	if h.onResume != nil {
+		h.onResume(ctx)
+	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	return h.points[[2]int64{userID, int64(key)}], nil
@@ -634,5 +641,65 @@ func TestWarmResumeFollowsOwnerPreference(t *testing.T) {
 				t.Fatalf("preference request = %+v", q)
 			}
 		})
+	}
+}
+
+func TestTimelineStopResumeLookupKeepsQueryStats(t *testing.T) {
+	db := store.OpenTest(t)
+	lookup := make(chan error, 1)
+	entered, release := make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+	f := newFixture(t, Options{}, func(f *fixture) {
+		f.hints.onResume = func(ctx context.Context) {
+			close(entered)
+			<-release
+			var one int
+			lookup <- db.QueryRowContext(ctx, "SELECT 1").Scan(&one)
+		}
+	})
+	cfg := f.p.config()
+	cfg.KeepInProgressWarm = true
+	f.p.SetConfig(cfg)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	ctx, queries := store.WithQueryStats(ctx)
+	queries.TrackOpenStatements()
+	var work lifecycle.Activity
+	cancel()
+	f.p.OnTimelineContext(perftrace.WithBackgroundWork(ctx, &work), user, ep1, time.Second, time.Minute, "stopped")
+	wait, stop := context.WithTimeout(t.Context(), 5*time.Second)
+	defer stop()
+	select {
+	case <-entered:
+	case <-wait.Done():
+		t.Fatal("timeline stop never started looking up the resume point")
+	}
+	idle := work.Idle()
+	if idle == nil {
+		t.Fatal("request settled before its queued resume lookup completed")
+	}
+	var duplicate lifecycle.Activity
+	f.p.OnTimelineContext(perftrace.WithBackgroundWork(ctx, &duplicate), user, ep1, time.Second, time.Minute, "stopped")
+	if duplicate.Idle() != nil {
+		t.Fatal("duplicate resume lookup kept a measurement pending")
+	}
+	unblock()
+	select {
+	case <-idle:
+	case <-wait.Done():
+		t.Fatal("resume lookup never settled")
+	}
+	select {
+	case err := <-lookup:
+		if err != nil || queries.Queries() != 1 {
+			t.Fatalf("resume lookup = %v, request SQL = %d", err, queries.Queries())
+		}
+	default:
+		t.Fatal("timeline stop never looked up the resume point")
+	}
+	statements := queries.Statements()
+	if len(statements) != 1 || statements[0].Count != 1 || statements[0].Open != 0 {
+		t.Fatalf("settled resume statements = %+v", statements)
 	}
 }

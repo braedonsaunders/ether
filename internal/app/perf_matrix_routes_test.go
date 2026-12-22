@@ -214,7 +214,8 @@ func matrixRouteExceptions() map[perfharness.MatrixRouteKey]string {
 	add("vela", http.MethodGet, "requires a trailer provider and an active trailer preview", "/vela/v0/titles/{id}/trailer-preview")
 	add("console", http.MethodPost, "requires live upstream credentials or an outbound server test endpoint",
 		"/ether/api/test/debrid", "/ether/api/test/indexer", "/ether/api/test/indexer-identity",
-		"/ether/api/test/introdb", "/ether/api/test/llm", "/ether/api/test/opensubtitles",
+		"/ether/api/test/introdb", "/ether/api/test/llm", "/ether/api/test/napiprojekt",
+		"/ether/api/test/napisy24", "/ether/api/test/opensubtitles",
 		"/ether/api/test/skipdb", "/ether/api/test/subdl", "/ether/api/test/subsource",
 		"/ether/api/test/tmdb", "/ether/api/test/trakt", "/ether/api/test/tvdb",
 		"/ether/api/test/usenet", "/ether/api/test/{kind}/{id}/speed")

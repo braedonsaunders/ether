@@ -266,6 +266,11 @@ func (s *Server) projectTitlePageFacts(pr *Request, t *frontend.Title, md *model
 				stream.ExtendedDisplayTitle = extendedTitle(*video, stream.DisplayTitle, plexCodec(video.Codec))
 			}
 		case 2:
+			// Page hints can come from a different ranked release. Keep
+			// Android's Auto choice until a file supplies its tracks.
+			if s.androidTrackPicker(pr) && (info.Estimated || info.StreamListIncomplete) {
+				continue
+			}
 			if !audioShown && audio >= 0 && audio < len(info.Streams) && info.Streams[audio].Codec != "" {
 				audioShown = true
 				track := info.Streams[audio]

@@ -866,9 +866,9 @@ func viewerCatalogRulesSetTool(d Deps) tools.Tool {
 				return tools.Result{}, err
 			}
 			if validator, ok := d.Viewers.(interface {
-				ValidateViewerRules(catalog.ViewerRules) error
+				ValidateViewerRules(context.Context, catalog.ViewerRules) error
 			}); ok {
-				err = validator.ValidateViewerRules(rules)
+				err = validator.ValidateViewerRules(ctx, rules)
 			} else if rules.Mode == "custom" {
 				_, err = libraryfilter.CompilePolicy(rules.Exclusions, rules.VisibilityDefault)
 			}

@@ -456,18 +456,19 @@ func TestBodyRecoveryPersistentTruncationIsBounded(t *testing.T) {
 	s := nntptest.Start(t, nntptest.Options{})
 	addSeg(t, s, "bad@test", bytes.Repeat([]byte("bad"), 4096))
 	s.SetFault(func(cmd, id string) nntptest.Fault { return nntptest.Fault{Truncate: cmd == "BODY"} })
-	// One socket and a single retry: the first BODY opens the breaker, the
-	// retry observes backoff, and recovery then uses its fixed pass budget.
-	f := newFetcher(t, []config.UsenetProvider{s.Provider("p", 1)}, Options{FailThreshold: 1, BackoffMin: 20 * time.Millisecond, BackoffMax: 20 * time.Millisecond, Retries: 1})
+	// Three failed sockets establish a transport outage and let us check
+	// that recovery spends only its fixed number of passes.
+	f := newFetcher(t, []config.UsenetProvider{s.Provider("p", 1)}, Options{
+		FailThreshold: 1, BackoffMin: 20 * time.Millisecond, BackoffMax: 20 * time.Millisecond, Retries: 2,
+	})
 	_, err := f.Body(context.Background(), "bad@test", nil, core.PriorityLive)
 	if err == nil || errors.Is(err, core.ErrArticleMissing) {
 		t.Fatalf("wrong error %v", err)
 	}
-	// The opening BODY trips the breaker. Recovery then allows eight passes
-	// (see Fetcher.each), so a persistent truncation is exactly nine BODY
-	// commands and finishes inside the recovery deadline.
+	// Recovery allows eight passes after the initial attempts establish
+	// the outage, and it finishes inside the recovery deadline.
 	requests := s.BodyRequests("bad@test")
-	if requests != 9 {
+	if requests != minCommandSocketFailures+8 {
 		t.Fatalf("recovery request bound: %d", requests)
 	}
 }

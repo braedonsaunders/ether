@@ -1,7 +1,7 @@
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { presetForFreeBytes } from "../pages/cache/presets";
-import { calls, renderApp } from "./harness";
+import { calls, renderApp, openSection } from "./harness";
 import { renderAppWith } from "./routes";
 
 const WAIT = { timeout: 4000 };
@@ -194,6 +194,43 @@ describe("Cache management", () => {
     await waitFor(() => expect(fake.state.config.cache.mode).toBe("off"));
     expect(screen.getByRole("button", { name: "Read ahead while playing" })).toBeDisabled();
   });
+  it("shows the automatic opening-window default and saves it again after a fixed size", async () => {
+    const { fake } = renderApp("/cache/preloading", {}, (server) => {
+      delete server.state.config.cache.detailBytes;
+    });
+    fireEvent.click(
+      await screen.findByRole("button", { name: "More options: Opening & playback warming" }, WAIT),
+    );
+    const mode = screen.getByRole("button", { name: "Opening window" });
+    const about = screen.getByRole("button", { name: "About Opening window" });
+    expect(mode).toHaveTextContent("Automatic");
+    expect(screen.queryByRole("spinbutton", { name: "Fixed size" })).toBeNull();
+    fireEvent.click(about);
+    const info = await screen.findByRole("dialog", { name: "Opening window" }, WAIT);
+    expect(within(info).getByRole("heading", { name: "Default" })).toBeVisible();
+    expect(
+      within(info).getByText("Automatic: about 40 seconds of the source, capped at 256 MiB."),
+    ).toBeVisible();
+    fireEvent.keyDown(info, { key: "Escape" });
+    await pickToolbarOption("Opening window", "Fixed size");
+    const size = screen.getByRole("spinbutton", { name: "Fixed size" });
+    expect(size).toHaveValue(32);
+    fireEvent.change(size, { target: { value: "8" } });
+    await pickToolbarOption("Opening window", "Fixed size");
+    expect(size).toHaveValue(8);
+    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+    await waitFor(() => expect(fake.state.config.cache.detailBytes).toBe(8 * 1024 ** 2));
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Save changes" })).toBeNull());
+
+    await pickToolbarOption("Opening window", "Automatic");
+    expect(mode).toHaveTextContent("Automatic");
+    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+    await waitFor(() => expect(fake.state.config.cache.detailBytes).toBe(0));
+    expect(calls(fake, "PATCH", "/config/cache").map((call) => call.body)).toEqual([
+      { detailBytes: 8 * 1024 ** 2 },
+      { detailBytes: 0 },
+    ]);
+  });
   it("finds whole library files beside releases and clears only the selected file", async () => {
     const { fake } = renderApp("/cache/explorer");
     expect(await screen.findByText("Archive-one.iso", {}, WAIT)).toBeInTheDocument();
@@ -282,7 +319,7 @@ describe("Cache management", () => {
     expect(fake.state.config.cache.preloadHouseholdWeight).toBe(80);
     expect(fake.state.config.cache.preloadSource).toBe("popular");
     expect(fake.state.config.cache.preloadHouseholdScope).toBe("all");
-    fireEvent.click(screen.getByRole("tab", { name: "Preload selection" }));
+    await openSection("Preload selection", "Preloading");
     expect((await screen.findAllByText(/Severance · S02E04/)).length).toBeGreaterThan(0);
     expect(screen.getByText(/Next in a household viewing sequence/)).toBeInTheDocument();
   });
@@ -404,10 +441,10 @@ describe("Cache management", () => {
   });
   it("shows cached, queued, and failed shelf states", async () => {
     const { fake } = renderApp("/cache/preloading");
-    const activity = await screen.findByRole("tab", { name: "Preload activity" }, WAIT);
-    fireEvent.click(activity);
+    await screen.findByRole("tab", { name: "Preloading · Settings", selected: true }, WAIT);
+    await openSection("Preload activity", "Preloading");
     expect(await screen.findByText("Shelf manifest", {}, WAIT)).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("tab", { name: "Preload selection" }));
+    await openSection("Preload selection", "Preloading");
     expect(screen.queryByText("Shelf manifest")).not.toBeInTheDocument();
     expect(screen.getAllByText("Cached").length).toBeGreaterThan(0);
     expect(screen.getAllByText("Queued").length).toBeGreaterThan(0);
@@ -415,6 +452,120 @@ describe("Cache management", () => {
     expect(screen.getByText(/^Selected .+ · 3 viewers considered$/)).toBeInTheDocument();
     expect(calls(fake, "GET", "/cache/").length).toBeGreaterThan(0);
   });
+  it("keeps Explorer visible during a cold drive read and shows available releases", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    let reads = 0;
+    renderAppWith("/cache/explorer", (method, path, _body, query) => {
+      if (method !== "GET" || path !== "/cache/" || query.get("files") !== "1") return;
+      reads++;
+      if (reads === 1) {
+        return Response.json({ pending: true }, { status: 202, headers: { "Retry-After": "1" } });
+      }
+      const releases =
+        reads === 2
+          ? [{ ReleaseID: "known", Title: "Known release", Bytes: 100, Size: 100, Pins: [] }]
+          : [];
+      return {
+        readingDrive: reads === 2,
+        releases,
+        files: reads === 2 ? null : [],
+        preload: {},
+      };
+    });
+    const explorer = await screen.findByRole("region", { name: "Cache explorer" }, WAIT);
+    expect(await within(explorer).findByText("Still reading this drive", {}, WAIT)).toBeVisible();
+    expect(within(explorer).getByLabelText("Search cached media")).toBeVisible();
+    expect(within(explorer).queryByText("0 items")).toBeNull();
+    expect(within(explorer).queryByText("No retained media yet")).toBeNull();
+
+    await act(async () => {
+      vi.advanceTimersByTime(1000);
+    });
+    expect(await within(explorer).findByText("Known release", {}, WAIT)).toBeVisible();
+    expect(within(explorer).getByText("1 item")).toBeVisible();
+    expect(within(explorer).getByText("Still reading this drive")).toBeVisible();
+
+    await act(async () => {
+      vi.advanceTimersByTime(5000);
+    });
+    expect(await within(explorer).findByText("No retained media yet", {}, WAIT)).toBeVisible();
+    expect(within(explorer).queryByText("Still reading this drive")).toBeNull();
+  });
+
+  it("retains known Explorer rows during a partial refresh and replaces them when ready", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    let reads = 0;
+    renderAppWith("/cache/explorer", (method, path) => {
+      if (method !== "GET" || path !== "/cache/") return;
+      const warm = ++reads === 1;
+      return {
+        directory: "/fixture/cache",
+        readingDrive: reads === 2,
+        releases: warm
+          ? [{ ReleaseID: "retained", Title: "Retained release", Bytes: 100, Size: 100, Pins: [] }]
+          : [],
+        files: warm
+          ? [
+              {
+                libraryKey: "fixture",
+                library: "Review",
+                ref: "fixture",
+                name: "Retained file.iso",
+                size: 20,
+                inUse: false,
+              },
+            ]
+          : reads === 2
+            ? null
+            : [],
+        preload: {},
+      };
+    });
+    const explorer = await screen.findByRole("region", { name: "Cache explorer" }, WAIT);
+    expect(await within(explorer).findByText("Retained file.iso", {}, WAIT)).toBeVisible();
+    await act(async () => {
+      vi.advanceTimersByTime(5000);
+    });
+    expect(await within(explorer).findByText("Still reading this drive", {}, WAIT)).toBeVisible();
+    expect(within(explorer).getByText("Retained release")).toBeVisible();
+    expect(within(explorer).getByText("Retained file.iso")).toBeVisible();
+    await act(async () => {
+      vi.advanceTimersByTime(5000);
+    });
+    expect(await within(explorer).findByText("No retained media yet", {}, WAIT)).toBeVisible();
+    expect(within(explorer).queryByText("Retained file.iso")).toBeNull();
+  });
+
+  it("marks unknown disk usage and shows known totals while the drive is still reading", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    let reads = 0;
+    renderAppWith("/cache", (method, path) => {
+      if (method !== "GET" || path !== "/cache/") return;
+      const ready = ++reads > 1;
+      return {
+        readingDrive: true,
+        used: ready ? 1024 ** 3 : 0,
+        budget: 2 * 1024 ** 3,
+        protectedBytes: 0,
+        releases: ready ? [{ Title: "Known release", Bytes: 1024 ** 3, Pins: [] }] : [],
+        preload: {},
+        prefetch: {},
+        metrics: { hits: 0, misses: 0, servedBytes: 0, evictedBytes: 0 },
+      };
+    });
+    expect(await screen.findByText("Still reading this drive", {}, WAIT)).toBeVisible();
+    const disk = screen.getByText("On disk").parentElement!;
+    expect(within(disk).getAllByText("—")).toHaveLength(2);
+    expect(within(disk).queryByText(/0 releases/)).toBeNull();
+    await act(async () => {
+      vi.advanceTimersByTime(5000);
+    });
+    expect(await within(disk).findByText("1 release on this node", {}, WAIT)).toBeVisible();
+    expect(within(disk).getByText("1.0 GiB")).toBeVisible();
+    expect(within(disk).queryByText("—")).toBeNull();
+    expect(screen.getByText("Still reading this drive")).toBeVisible();
+  });
+
   it("refreshes explorer releases and totals without losing the filter", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     let count = 0;

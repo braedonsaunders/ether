@@ -81,6 +81,10 @@ func resolveEdition(explicit, tokens string, metadata bool) string {
 	return ""
 }
 
+// DefaultVersionEdition names the cut of a release that names none, in a
+// menu that lists several cuts.
+const DefaultVersionEdition = "Theatrical"
+
 // VersionEditionLabel normalizes a detected or explicitly tagged edition.
 // Match the entire label so custom tags cannot be mistaken for known cuts.
 func VersionEditionLabel(edition string) string {

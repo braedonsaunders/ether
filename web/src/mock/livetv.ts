@@ -517,6 +517,16 @@ export function createLiveTVMock(titles: FakeTitle[], empty = false) {
       addMockGroupChannel(regional.id, group, 500 + i),
     );
   }
+  // Opt-in: the last refresh couldn't use some channels' new streams.
+  if (new URLSearchParams(window.location.search).get("keptChannelsFixture")) {
+    Object.assign(
+      sources.find((s) => s.id === "demo-fast")!,
+      {
+        keptChannels: ["Sci-Fi 24/7", "Retro Cartoons"],
+        keptChannelCount: 2,
+      },
+    );
+  }
   if (empty) channels.length = 0;
   // Two channels have a guide id their own source doesn't carry.
   const unlisted = new Set(["iptv-4", "iptv-10", "iptv-11", "iptv-16"]);

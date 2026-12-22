@@ -12,20 +12,21 @@ func (b *Broker) selectPlanTracks(ctx context.Context, req *frontend.PlanRequest
 	audioSet, subtitleSet := req.Intent.AudioSet, req.Intent.SubtitleSet
 	opts := &req.Intent.Options
 	if defaults := ps.AudioFallback; defaults != nil {
-		if !audioSet && defaults.Audio >= 0 {
+		if !audioSet && defaults.Audio >= 0 && pickedLanguageTrack(req.Intent, ps.Info) < 0 {
 			opts.AudioStream, audioSet = defaults.Audio, true
 		}
 		if !subtitleSet && defaults.Subtitle >= 0 {
 			opts.SubtitleStream, subtitleSet = defaults.Subtitle, true
 		}
 	}
-	var err error
-	if b.deps.SelectScopedTracks != nil {
-		*opts, err = b.deps.SelectScopedTracks(ctx, req.Viewer, req.Device, title, ps.Info, *opts, audioSet, subtitleSet)
-	} else if b.deps.SelectTracks != nil {
-		*opts, err = b.deps.SelectTracks(ctx, req.Viewer, title, ps.Info, *opts, audioSet, subtitleSet)
-	}
-	return err
+	return selectInPickedLanguage(&req.Intent, ps.Info, audioSet, func(opts core.DecideOptions, audioSet bool) (core.DecideOptions, error) {
+		if b.deps.SelectScopedTracks != nil {
+			return b.deps.SelectScopedTracks(ctx, req.Viewer, req.Device, title, ps.Info, opts, audioSet, subtitleSet)
+		} else if b.deps.SelectTracks != nil {
+			return b.deps.SelectTracks(ctx, req.Viewer, title, ps.Info, opts, audioSet, subtitleSet)
+		}
+		return opts, nil
+	})
 }
 
 // pinRequestedTracks binds a plan to the exact source revision when the

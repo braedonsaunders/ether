@@ -188,7 +188,7 @@ func ownerReadRegistration(set *token.FileSet, file, function string, n ast.Node
 }
 
 func trackedOwnerRequest(function, path string) bool {
-	if function == "manualTitleRoutes" {
+	if function == "manualTitleRoutes" || function == "mediuxRoutes" || function == "mediuxLibraryRoutes" {
 		return true
 	}
 	switch path {

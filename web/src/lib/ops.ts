@@ -27,6 +27,8 @@ export type StartupFailureCode =
   | "migration_failed"
   | "credential_key"
   | "restore_failed"
+  | "restore_unfinished"
+  | "restore_unfinished_updated"
   | "config"
   | "unknown";
 

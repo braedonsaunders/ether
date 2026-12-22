@@ -9,7 +9,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/events"
@@ -186,7 +185,7 @@ type liveFrame struct {
 	copy bool
 }
 
-var packRemoval sync.Mutex
+var packRemoval = make(chan struct{}, 1)
 
 // PinPacks postpones compaction unlinks while a backup captures the database
 // and the packs it references. Appends and pointer relocation can continue.
@@ -194,8 +193,12 @@ func PinPacks(ctx context.Context, db *sql.DB) (func(), error) {
 	if store.DialectOf(db) == store.Postgres {
 		return store.SessionLock(ctx, db, "vault:pack-removal")
 	}
-	packRemoval.Lock()
-	return packRemoval.Unlock, nil
+	select {
+	case packRemoval <- struct{}{}:
+		return func() { <-packRemoval }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 // Compact serializes relocation with every node's writer. Old packs are

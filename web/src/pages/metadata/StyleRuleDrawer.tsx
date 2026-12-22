@@ -6,7 +6,7 @@ import { t } from "../../i18n";
 import { searchSelectLabels } from "../../i18n/appkit-labels";
 import {
   CLIENT_OPTIONS,
-  STUDIO_PRESETS,
+  availableBuiltinPresets,
   clientLabel,
   type ArtworkMode,
   type QualityStyle,
@@ -26,10 +26,13 @@ export function ruleDisplayName(rule: StyleRule): string {
   return parts.length ? parts.join(" · ") : t("Custom rule");
 }
 
-export function ruleSummary(rule: StyleRule): string {
+export function ruleSummary(rule: StyleRule, customPresets: readonly StudioPreset[]): string {
   const parts: string[] = [];
   if (rule.preset) {
-    const preset = STUDIO_PRESETS.find((p) => p.id === rule.preset);
+    const id = rule.preset.toLowerCase();
+    const preset = [...customPresets, ...availableBuiltinPresets(customPresets)].find(
+      (preset) => preset.id.toLowerCase() === id,
+    );
     parts.push(preset ? preset.name : rule.preset);
   }
   const ov = rule.override;
@@ -221,7 +224,7 @@ export function StyleRuleDrawer({
                   label: p.name,
                   hint: p.description || t("Your presets"),
                 })),
-                ...STUDIO_PRESETS.map((p) => ({
+                ...availableBuiltinPresets(customPresets).map((p) => ({
                   value: p.id,
                   label: p.name,
                   hint: p.description,
@@ -245,6 +248,7 @@ export function StyleRuleDrawer({
                 options={[
                   { value: "", label: t("Inherit") },
                   { value: "textless", label: t("Textless + clearlogo") },
+                  { value: "textless_only", label: t("Logoless") },
                   { value: "original", label: t("Original art") },
                 ]}
                 onChange={(v) => setOverride({ artworkMode: v as ArtworkMode })}
@@ -268,6 +272,7 @@ export function StyleRuleDrawer({
                   { value: "minimalist", label: t("Minimalist") },
                   { value: "clean", label: t("Clean text") },
                   { value: "pills", label: t("Source pills") },
+                  { value: "outlined_pills", label: t("Outlined pills") },
                   { value: "off", label: t("Off") },
                 ]}
                 onChange={(v) =>
@@ -322,6 +327,9 @@ export function StyleRuleDrawer({
                   { value: "edge_pill", label: t("Edge pill") },
                   { value: "quality_age", label: t("Quality + age pill") },
                   { value: "icon_row", label: t("Badge row") },
+                  { value: "media_badges", label: t("Media emblems") },
+                  { value: "glass_stack", label: t("Glass stack") },
+                  { value: "minimal_icons", label: t("Minimal icons") },
                   { value: "age_only", label: t("Age rating only") },
                   { value: "off", label: t("Off") },
                 ]}

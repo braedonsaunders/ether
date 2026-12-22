@@ -860,36 +860,6 @@ func (c *Client) streamAnthropic(ctx context.Context, base string, cfg config.LL
 
 // --- Google Gemini (native) ---
 
-func geminiSchema(raw json.RawMessage) json.RawMessage {
-	var v any
-	if json.Unmarshal(schemaOrEmpty(raw), &v) != nil {
-		return schemaOrEmpty(raw)
-	}
-	var strip func(x any) any
-	strip = func(x any) any {
-		switch t := x.(type) {
-		case map[string]any:
-			out := map[string]any{}
-			for k, val := range t {
-				if k == "$schema" || k == "additionalProperties" {
-					continue
-				}
-				out[k] = strip(val)
-			}
-			return out
-		case []any:
-			for i := range t {
-				t[i] = strip(t[i])
-			}
-			return t
-		default:
-			return x
-		}
-	}
-	b, _ := json.Marshal(strip(v))
-	return b
-}
-
 func (c *Client) streamGemini(ctx context.Context, base string, cfg config.LLM, req ToolRequest, out chan<- Event) error {
 	type part struct {
 		Text             string `json:"text,omitempty"`
@@ -940,7 +910,11 @@ func (c *Client) streamGemini(ctx context.Context, base string, cfg config.LLM, 
 	}
 	decls := []map[string]any{}
 	for _, t := range req.Tools {
-		decls = append(decls, map[string]any{"name": t.Name, "description": t.Description, "parameters": geminiSchema(t.InputSchema)})
+		decl := map[string]any{"name": t.Name, "description": t.Description}
+		if params := GeminiSchema(t.InputSchema); params != nil {
+			decl["parameters"] = params
+		}
+		decls = append(decls, decl)
 	}
 	body := map[string]any{"contents": contents}
 	if req.System != "" {

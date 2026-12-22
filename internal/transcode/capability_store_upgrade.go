@@ -11,88 +11,120 @@ import (
 	"github.com/google/uuid"
 )
 
+const capabilityKeysBackfill = "transcode_capability_keys_backfill"
+
 func init() {
-	store.Register("transcode", 6, "")
-	store.RegisterSQLiteApply("transcode", 6, func(ctx context.Context, tx *sql.Tx) error {
-		return upgradeCapabilityKeys(ctx, tx, "-rowid", "CAST(rowid AS TEXT)", "rowid=CAST(? AS BIGINT)", false)
-	})
-	store.RegisterPostgresApply("transcode", 6, func(ctx context.Context, tx *sql.Tx) error {
-		return upgradeCapabilityKeys(ctx, tx, "CAST(age(xmin) AS BIGINT)", "CAST(ctid AS TEXT)", "ctid=CAST(? AS tid)", true)
-	})
+	// The legacy rows are rekeyed after the server listens. A lookup that
+	// misses a legacy row measures again; the measurement it saves wins
+	// over the legacy row, as a previously adopted result always did.
+	store.Register("transcode", 6, store.BackfillPending(capabilityKeysBackfill))
+	store.RegisterBackfill(capabilityKeysBackfill, "transcode", 6,
+		capabilityKeysChunk("-rowid", "CAST(rowid AS TEXT)", "rowid=CAST(? AS BIGINT)", false),
+		capabilityKeysChunk("CAST(age(xmin) AS BIGINT)", "CAST(ctid AS TEXT)", "ctid=CAST(? AS tid)", true))
+}
+
+var capabilityTables = []struct{ name, scope, columns string }{
+	{"transcode_decode_caps", "source", "supported, reason, retry_at, attempts"},
+	{"transcode_tone_speed", "device_scope", `source_range, encoder, ten_bit, full_range, input_height, output_height, fps,
+			gpu_method, cpu_factor, gpu_factor, software_decode, hardware_scale`},
+}
+
+// capabilityKeysCursor is where the rekeying stopped: the table, and in it
+// the last SQLite row read, or how many PostgreSQL legacy rows were kept
+// because they have no stable key.
+type capabilityKeysCursor struct {
+	Table   int    `json:"t"`
+	Recency int64  `json:"r"`
+	Locator string `json:"l"`
+	Kept    int    `json:"k"`
 }
 
 // Legacy rows have no measurement timestamp. Visit SQLite rows in reverse
 // insertion order and PostgreSQL rows in reverse transaction order, using the
 // physical location to break ties. A previously adopted result takes priority.
-func upgradeCapabilityKeys(ctx context.Context, tx *sql.Tx, order, locator, locate string, postgres bool) error {
-	for _, table := range []struct{ name, scope, columns string }{
-		{"transcode_decode_caps", "source", "supported, reason, retry_at, attempts"},
-		{"transcode_tone_speed", "device_scope", `source_range, encoder, ten_bit, full_range, input_height, output_height, fps,
-			gpu_method, cpu_factor, gpu_factor, software_decode, hardware_scale`},
-	} {
-		read := fmt.Sprintf(`SELECT scope, recency, locator FROM (
-			SELECT %s AS scope, %s AS recency, %s AS locator FROM %s WHERE %s LIKE '[4,%%'
-		) AS legacy WHERE (recency, locator) > (?, ?) ORDER BY recency, locator LIMIT 128`,
+// A moved row is deleted, so PostgreSQL, whose transaction ages and row
+// locations move between chunks, skips only the rows it kept.
+func capabilityKeysChunk(order, locator, locate string, postgres bool) store.BackfillChunk {
+	return func(ctx context.Context, tx *sql.Tx, raw string) (string, bool, error) {
+		cursor := capabilityKeysCursor{Recency: -1 << 63}
+		if raw != "" {
+			if err := json.Unmarshal([]byte(raw), &cursor); err != nil {
+				return "", false, fmt.Errorf("transcode: capability key cursor %q: %w", raw, err)
+			}
+		}
+		table := capabilityTables[cursor.Table]
+		limit := store.ChunkRows(ctx, 128)
+		legacy := fmt.Sprintf(`SELECT %s AS scope, %s AS recency, %s AS locator FROM %s WHERE %s LIKE '[4,%%'`,
 			table.scope, order, locator, table.name, table.scope)
-		copyRow := fmt.Sprintf(`INSERT INTO %s (build, %s, %s)
-			SELECT build, ?, %s FROM %s WHERE %s ON CONFLICT DO NOTHING`,
-			table.name, table.scope, table.columns, table.columns, table.name, locate)
-		deleteRow := fmt.Sprintf("DELETE FROM %s WHERE %s", table.name, locate)
+		read := "SELECT scope, recency, locator FROM (" + legacy + ") AS legacy WHERE (recency, locator) > (?, ?) ORDER BY recency, locator LIMIT ?"
+		args := []any{cursor.Recency, cursor.Locator, limit}
+		if postgres {
+			read = "SELECT scope, recency, locator FROM (" + legacy + ") AS legacy ORDER BY recency, locator OFFSET ? LIMIT ?"
+			args = []any{cursor.Kept, limit}
+		}
 		type legacyRow struct {
 			scope, locator string
 			recency        int64
 		}
-		cursor := legacyRow{recency: -1 << 63}
-		for {
-			rows, err := tx.QueryContext(ctx, read, cursor.recency, cursor.locator)
-			if err != nil {
-				return err
+		rows, err := tx.QueryContext(ctx, read, args...)
+		if err != nil {
+			return "", false, err
+		}
+		var batch []legacyRow
+		for rows.Next() {
+			var row legacyRow
+			if err := rows.Scan(&row.scope, &row.recency, &row.locator); err != nil {
+				rows.Close()
+				return "", false, err
 			}
-			var batch []legacyRow
-			for rows.Next() {
-				var row legacyRow
-				if err := rows.Scan(&row.scope, &row.recency, &row.locator); err != nil {
-					rows.Close()
-					return err
+			batch = append(batch, row)
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return "", false, err
+		}
+		if postgres {
+			keys := make([]capabilityUpgradeRow, 0, len(batch))
+			for _, row := range batch {
+				if key, ok := stableLegacyCapabilityKey(row.scope); ok {
+					keys = append(keys, capabilityUpgradeRow{row.locator, key, len(keys)})
 				}
-				batch = append(batch, row)
 			}
-			rows.Close()
-			if err := rows.Err(); err != nil {
-				return err
+			if err := upgradePostgresCapabilityBatch(ctx, tx, table.name, table.scope, table.columns, keys); err != nil {
+				return "", false, err
 			}
-			if len(batch) == 0 {
-				break
-			}
-			if postgres {
-				keys := make([]capabilityUpgradeRow, 0, len(batch))
-				for _, row := range batch {
-					if key, ok := stableLegacyCapabilityKey(row.scope); ok {
-						keys = append(keys, capabilityUpgradeRow{row.locator, key, len(keys)})
-					}
-				}
-				if err := upgradePostgresCapabilityBatch(ctx, tx, table.name, table.scope, table.columns, keys); err != nil {
-					return err
-				}
-				cursor = batch[len(batch)-1]
-				continue
-			}
+			cursor.Kept += len(batch) - len(keys)
+		} else {
+			copyRow := fmt.Sprintf(`INSERT INTO %s (build, %s, %s)
+			SELECT build, ?, %s FROM %s WHERE %s ON CONFLICT DO NOTHING`,
+				table.name, table.scope, table.columns, table.columns, table.name, locate)
+			deleteRow := fmt.Sprintf("DELETE FROM %s WHERE %s", table.name, locate)
 			for _, row := range batch {
 				key, ok := stableLegacyCapabilityKey(row.scope)
 				if !ok {
 					continue
 				}
 				if _, err := tx.ExecContext(ctx, copyRow, key, row.locator); err != nil {
-					return err
+					return "", false, err
 				}
 				if _, err := tx.ExecContext(ctx, deleteRow, row.locator); err != nil {
-					return err
+					return "", false, err
 				}
 			}
-			cursor = batch[len(batch)-1]
 		}
+		if len(batch) > 0 {
+			last := batch[len(batch)-1]
+			cursor.Recency, cursor.Locator = last.recency, last.locator
+		}
+		if len(batch) < limit {
+			if cursor.Table+1 == len(capabilityTables) {
+				return raw, true, nil
+			}
+			cursor = capabilityKeysCursor{Table: cursor.Table + 1, Recency: -1 << 63}
+		}
+		next, err := json.Marshal(cursor)
+		return string(next), false, err
 	}
-	return nil
 }
 
 type capabilityUpgradeRow struct {

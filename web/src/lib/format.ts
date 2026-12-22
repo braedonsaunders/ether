@@ -154,7 +154,6 @@ function weekdays(width: "short" | "long"): string[] {
   return Array.from({ length: 7 }, (_, i) => fmt.format(Date.UTC(1970, 0, 4 + i)));
 }
 
-export const WEEKDAYS = localized(() => weekdays("short"));
 export const WEEKDAYS_LONG = localized(() => weekdays("long"));
 
 export function formatHour(h: number): string {

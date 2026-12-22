@@ -16,6 +16,7 @@ export function IntegrationTab({
   statusVariant,
   onToggle,
   toggleHelp,
+  attribution,
   disabled,
   test,
   href,
@@ -34,6 +35,8 @@ export function IntegrationTab({
   onToggle?: (on: boolean) => void;
   disabled?: boolean;
   toggleHelp?: string;
+  /** The credit the provider's terms require. */
+  attribution?: ReactNode;
   test?: ReactNode;
   href?: string;
   usage?: string;
@@ -57,6 +60,7 @@ export function IntegrationTab({
             {!enabled ? t("Off") : (statusLabel ?? (ready ? t("Connected") : t("Needs a key")))}
           </Badge>
           {toggleHelp ? <p className="text-xs text-fg-muted">{toggleHelp}</p> : null}
+          {attribution}
         </div>
         <div className="contents sm:flex sm:items-center sm:gap-3">
           {test ? <div className="col-span-full row-start-2 justify-self-end">{test}</div> : null}

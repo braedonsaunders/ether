@@ -210,19 +210,13 @@ export const entries: Record<string, Explain> = {
       return t("Listen address");
     },
     get summary() {
-      return t("The network interface Ether listens on. 0.0.0.0 listens on every interface.");
+      return t(
+        "0.0.0.0 means every network. This covers Ether’s main port and the Console port if you set one. Apps such as Jellyfin and Emby use their own ports.",
+      );
     },
     tier: "expert",
     aliases: ["0.0.0.0", "interface", "ip address", "localhost only", "listen ip"],
     config: "server.bindAddress",
-    get what() {
-      return t(
-        "The network address Ether listens on. 0.0.0.0 means every network connection on the machine.",
-      );
-    },
-    get impact() {
-      return t("Choosing a single address stops other networks from reaching Ether.");
-    },
     get avoidWhen() {
       return t("You do not know your network layout: a wrong value can lock out apps.");
     },

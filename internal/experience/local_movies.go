@@ -55,7 +55,7 @@ func (s *Service) ReadLocalMovieTitles(ctx context.Context, viewer *core.Viewer,
 	if err != nil {
 		return nil, err
 	}
-	return s.localMovieTitles(ctx, v, keys)
+	return frontend.ReadLocalMovieAdmission(ctx, v, keys, s.localMovieTitles)
 }
 
 // localMovieTitles authorizes only the supplied keys against published local
@@ -134,8 +134,10 @@ func (s *Service) readLocalMovies(ctx context.Context, v *core.User, lib core.Li
 	return out, nil
 }
 
+// localMovieTitle reads through the request's local admission, so a detail
+// or item lookup reuses what the request's lists already read.
 func (s *Service) localMovieTitle(ctx context.Context, v *core.User, key core.RatingKey) (*core.Title, error) {
-	rows, err := s.localMovieTitles(ctx, v, []core.RatingKey{key})
+	rows, err := frontend.ReadLocalMovieAdmission(ctx, v, []core.RatingKey{key}, s.localMovieTitles)
 	if title, ok := rows[key]; ok {
 		return &title, nil
 	}

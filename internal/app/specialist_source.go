@@ -28,7 +28,7 @@ func (a *App) buildSourceRole(ctx context.Context, cfg config.Config) error {
 	if err = a.buildCatalogue(ctx, cfg); err != nil {
 		return err
 	}
-	a.safety.SetContextCatalogPolicy(a.catalog.VisibleForViewerContext, a.catalog.DiscoveryVisibleForViewerContext)
+	a.safety.SetContextCatalogPolicy(a.catalog.VisibleForViewerContext, a.catalog.DiscoveryVisibleForViewerContext, a.catalog.PrepareVisibilityEvidence)
 	a.safety.SetOwnerTags(a.catalog)
 	a.users, err = auth.New(ctx, a.db, auth.Options{Logger: a.log.With("component", "auth")})
 	if err != nil {
@@ -55,7 +55,7 @@ func (a *App) buildSourceRole(ctx context.Context, cfg config.Config) error {
 		if err != nil {
 			return false
 		}
-		return a.safety.PolicyAllowed(owner, t)
+		return a.safety.PolicyAllowedContext(ctx, owner, t)
 	})
 	bus := a.clusterNode()
 	a.users.SetBus(bus)

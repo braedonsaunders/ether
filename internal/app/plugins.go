@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -45,6 +46,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/plugins/remote"
 	"github.com/braedonsaunders/ether/internal/plugins/studio"
 	"github.com/braedonsaunders/ether/internal/plugins/wasm"
+	"github.com/braedonsaunders/ether/internal/reqmemo"
 	"github.com/braedonsaunders/ether/internal/screens"
 	"github.com/braedonsaunders/ether/internal/state"
 	"github.com/braedonsaunders/ether/internal/transcode"
@@ -515,8 +517,10 @@ func (a *App) buildPlugins(ctx context.Context, cfg config.Config) (*pluginRunti
 	runCtx, cancelRun := context.WithCancel(context.Background())
 
 	itemsSvc, err := pluginitems.New(ctx, a.db, pluginitems.Options{
+		Started:                 a.listening.channel(),
 		DisableWriteChunkBudget: a.opts.fixtureDisablePluginWriteChunkBudget,
 		OnPushCatalogueWrite:    a.publishPluginShelfAdmissionOnFirstPush,
+		PublishShelves:          a.publishUnpublishedPluginShelves,
 		Now:                     a.fixtureClock(),
 
 		Caller:            mgr,
@@ -612,6 +616,9 @@ func (a *App) buildPlugins(ctx context.Context, cfg config.Config) (*pluginRunti
 			_, err := a.pluginPlayableTitle(ctx, kindCatalog, viewer, key)
 			return err
 		},
+		AuthorizeViews: func(ctx context.Context, viewer *core.Viewer, views map[core.RatingKey]experience.PluginItemView) (map[core.RatingKey]bool, error) {
+			return a.pluginPlayableViews(ctx, kindCatalog, viewer, views), nil
+		},
 		ProbeCache:  a.playback,
 		ProbeStream: probeStream,
 		FFmpegPath: func() string {
@@ -622,8 +629,9 @@ func (a *App) buildPlugins(ctx context.Context, cfg config.Config) (*pluginRunti
 			path, _, _ := transcode.FindMediaTools(cfg.FFmpegPath, cfg.FFprobePath)
 			return path
 		},
-		Logger:        a.log.With("component", "kind-resolver"),
-		PreparingWait: adapters.DefaultKindPreparingWait,
+		Logger:         a.log.With("component", "kind-resolver"),
+		SubtitleSealer: a.cfg,
+		PreparingWait:  adapters.DefaultKindPreparingWait,
 	})
 	cachePut, cacheOpen, cacheDelete := blobs.HostBackends(kindCatalog.QuotaFor)
 	cachePartial := blobs.HostPartialBackend(kindCatalog.QuotaFor)
@@ -683,6 +691,7 @@ func (a *App) buildPlugins(ctx context.Context, cfg config.Config) (*pluginRunti
 		StreamURL:        a.adapterStreamURL(adapterTickets),
 		StreamPartURL:    a.adapterStreamPartURL(adapterTickets),
 		StreamURLOptions: a.adapterStreamURLOptions(adapterTickets),
+		ArtURL:           a.adapterArtURL(adapterTickets),
 		ReportPlayback:   a.reportAdapterPlayback,
 		MediaProbe:       kindResolver.ProbeMedia,
 	})
@@ -778,8 +787,8 @@ func (a *App) buildPlugins(ctx context.Context, cfg config.Config) (*pluginRunti
 	}
 
 	// Event sources (SPEC §5.7): playback, watch state and notifications.
-	publish := func(ev plugins.Event) {
-		pctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	publish := func(ctx context.Context, ev plugins.Event) {
+		pctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		defer cancel()
 		mgr.Publish(pctx, ev)
 	}
@@ -807,7 +816,7 @@ func (a *App) buildPlugins(ctx context.Context, cfg config.Config) (*pluginRunti
 					"kind": ev.Kind, "ratingKey": int64(ev.Session.Key),
 				})
 			}
-			publish(plugins.Event{Name: name, At: ev.At, ViewerID: viewer, Payload: payload})
+			publish(context.Background(), plugins.Event{Name: name, At: ev.At, ViewerID: viewer, Payload: payload})
 		})
 	}
 	stopState := func() {}
@@ -831,7 +840,7 @@ func (a *App) buildPlugins(ctx context.Context, cfg config.Config) (*pluginRunti
 				return
 			}
 			payload, _ := json.Marshal(map[string]any{"ratingKey": int64(ev.Key), "completed": ev.Completed})
-			publish(plugins.Event{Name: name, At: ev.At, ViewerID: ev.UserID, Payload: payload})
+			publish(ev.WithQueryStats(context.Background()), plugins.Event{Name: name, At: ev.At, ViewerID: ev.UserID, Payload: payload})
 		})
 	}
 	stopNotify := func() {}
@@ -844,7 +853,7 @@ func (a *App) buildPlugins(ctx context.Context, cfg config.Config) (*pluginRunti
 			if ev.Kind == "title.available" {
 				payload, _ = json.Marshal(map[string]any{"title": ev.Title, "message": ev.Message})
 			}
-			publish(plugins.Event{Name: plugins.NormalizeNotify(ev.Kind), At: ev.At, Payload: payload})
+			publish(context.Background(), plugins.Event{Name: plugins.NormalizeNotify(ev.Kind), At: ev.At, Payload: payload})
 		})
 	}
 
@@ -852,16 +861,16 @@ func (a *App) buildPlugins(ctx context.Context, cfg config.Config) (*pluginRunti
 	// The scheduler syncs plugins and the revocation refresh fetches and
 	// writes on their own timers. Neither starts before the server listens.
 	if !a.opts.fixtureDisablePluginScheduler {
-		pluginWorkers.start(func() {
-			if a.listening.wait(runCtx) {
-				mgr.Run(runCtx)
+		pluginWorkers.run(runCtx, "plugin lifecycle", func(ctx context.Context) {
+			if a.listening.wait(ctx) {
+				mgr.Run(ctx)
 			}
 		})
 	}
 	if !a.opts.fixtureDisablePluginScheduler && a.cfg.OperatorPolicy().Allows(operatorpolicy.Marketplace) {
-		pluginWorkers.start(func() {
-			if a.listening.wait(runCtx) {
-				cat.RunRevocations(runCtx, catalogue.DefaultRefreshInterval)
+		pluginWorkers.run(runCtx, "plugin revocations", func(ctx context.Context) {
+			if a.listening.wait(ctx) {
+				cat.RunRevocations(ctx, catalogue.DefaultRefreshInterval)
 			}
 		})
 	}
@@ -1073,17 +1082,45 @@ func (a *App) pluginPlayableTitle(ctx context.Context, kindCatalog *adapters.Kin
 	if err != nil {
 		return nil, core.ErrNotFound
 	}
-	if !a.pluginLibraryGrantsItem(ctx, kindCatalog, u, piv) {
-		return nil, core.ErrNotFound
-	}
-	if u.MaxContentRating != "" && piv.Title.ContentRating != "" && contentrating.Exceeds(piv.Title.ContentRating, u.MaxContentRating) {
-		return nil, core.ErrNotFound
-	}
-	if !experience.TitleAllowed(a.safety, u, &piv.Title) {
+	if !a.pluginLibraryGrantsItem(ctx, kindCatalog, u, piv) || !a.pluginTitlePolicyAllows(ctx, u, &piv.Title) {
 		return nil, core.ErrNotFound
 	}
 	t := piv.Title
 	return &t, nil
+}
+
+// pluginPlayableViews is pluginPlayableTitle for a page of items the caller
+// already read: the viewer's policy and the library grants are each read
+// once for the page, so a listing's statements do not grow with its card
+// count.
+func (a *App) pluginPlayableViews(ctx context.Context, kindCatalog *adapters.KindCatalog, viewer *core.Viewer, views map[core.RatingKey]experience.PluginItemView) map[core.RatingKey]bool {
+	allowed := make(map[core.RatingKey]bool, len(views))
+	if viewer == nil || viewer.ID <= 0 || a.users == nil || kindCatalog == nil || len(views) == 0 {
+		return allowed
+	}
+	// A catalog page checks several windows or rows; the request reads the
+	// viewer's durable policy once for all of them.
+	u, err := reqmemo.Do(ctx, "plugin-playable:policy:"+strconv.FormatInt(viewer.ID, 10), func() (*core.User, error) {
+		return a.users.PolicyUser(ctx, viewer.ID)
+	})
+	if err != nil || u == nil {
+		return allowed
+	}
+	for key, granted := range a.pluginLibraryGrants(ctx, kindCatalog, u, views) {
+		if view := views[key]; granted && a.pluginTitlePolicyAllows(ctx, u, &view.Title) {
+			allowed[key] = true
+		}
+	}
+	return allowed
+}
+
+// pluginTitlePolicyAllows applies the viewer's rating limit and safety
+// policy to a plugin item the viewer's libraries already grant.
+func (a *App) pluginTitlePolicyAllows(ctx context.Context, u *core.User, title *core.Title) bool {
+	if u.MaxContentRating != "" && title.ContentRating != "" && contentrating.Exceeds(title.ContentRating, u.MaxContentRating) {
+		return false
+	}
+	return experience.TitleAllowedContext(ctx, a.safety, u, title)
 }
 
 // pluginLibraryGrantsItem applies app publication and library membership to

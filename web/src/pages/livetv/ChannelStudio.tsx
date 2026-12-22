@@ -29,7 +29,7 @@ import { errorMessage, isAbort } from "../../lib/api";
 import type { CollectionSpec } from "../../lib/contract";
 import type { EtherUser } from "../../lib/types";
 import { getLocale, localized, t, tn, tx } from "../../i18n";
-import { relativeTime } from "../../lib/format";
+import { formatBitrate, relativeTime } from "../../lib/format";
 import { useDebouncedValue } from "../../lib/hooks";
 import { ChannelApps } from "./ChannelApps";
 import { ChannelLogo } from "./ChannelLogo";
@@ -56,6 +56,7 @@ import {
   compileOwnerGroupRegExp,
   type Channel,
   type ChannelMergePreview,
+  type ChannelUsage,
   type OwnerGroupMatch,
   type OwnerGroupRule,
   type ChannelSummary,
@@ -156,6 +157,33 @@ export function compose(d: StudioDraft): Channel {
  * schedule as a ribbon, and tabs for programming, schedule, guide, access
  * and details.
  */
+function useChannelPicture(channelId: string): ChannelUsage | undefined {
+  const [picture, setPicture] = useState<ChannelUsage>();
+  useEffect(() => {
+    if (!channelId) return;
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout>;
+    async function poll() {
+      try {
+        const usage = await tv.usage(controller.signal);
+        if (!controller.signal.aborted) {
+          setPicture(usage.watching.find((channel) => channel.channelId === channelId));
+        }
+      } catch {
+        if (!controller.signal.aborted) setPicture(undefined);
+      } finally {
+        if (!controller.signal.aborted) timer = setTimeout(poll, 5000);
+      }
+    }
+    void poll();
+    return () => {
+      controller.abort();
+      clearTimeout(timer);
+    };
+  }, [channelId]);
+  return picture?.channelId === channelId ? picture : undefined;
+}
+
 export function ChannelStudio({
   draft,
   onChange,
@@ -189,6 +217,7 @@ export function ChannelStudio({
   const c = draft.channel;
   const set = (patch: Partial<Channel>) => onChange({ ...draft, channel: { ...c, ...patch } });
   const virtual = c.kind === "virtual";
+  const picture = useChannelPicture(!isNew && virtual && c.enabled ? c.id : "");
   const [tab, setTab] = useState(virtual ? "programming" : "stream");
   const [watching, setWatching] = useState(false);
   const [selectedElement, setSelectedElement] = useState<
@@ -416,6 +445,22 @@ export function ChannelStudio({
                     : t("Live stream")}
               </p>
             )}
+            {picture?.pictureHeight ? (
+              <p className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5 text-sm text-fg-muted">
+                <span className="font-medium tabular-nums text-fg">
+                  {picture.pictureHeight >= 2160
+                    ? `4K (${t("{height}p", { height: picture.pictureHeight })})`
+                    : t("{height}p", { height: picture.pictureHeight })}
+                  {picture.pictureBitrateKbps && picture.pictureBitrateKbps > 0 ? (
+                    <>
+                      {" · "}
+                      {formatBitrate(picture.pictureBitrateKbps * 1000)}
+                    </>
+                  ) : null}
+                </span>
+                {picture.pictureReason ? <span>{picture.pictureReason}</span> : null}
+              </p>
+            ) : null}
           </div>
           <div className="flex shrink-0 items-center gap-3">
             {!isNew ? (

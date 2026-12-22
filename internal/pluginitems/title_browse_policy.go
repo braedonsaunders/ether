@@ -38,7 +38,10 @@ type TitleRankPolicy struct {
 	ProbeGenreByItem  bool
 	CollectionCard    bool
 	IndexedGenreFacts bool
-	SaferPlexRating   bool
+	// TitleGenresIndexed says plugin_title_genres holds every item's
+	// genres (titleGenreBackfill); until then they are read from the fields.
+	TitleGenresIndexed bool
+	SaferPlexRating    bool
 }
 
 // DurationFields returns the plugin fields used by title runtime projection.
@@ -60,7 +63,8 @@ func (s *Service) ProjectedListingVisibility(ctx context.Context, rank TitleRank
 	isPG := dialect == store.Postgres
 	// An upgrade fills the facts after the server listens. Apply the
 	// equivalent projected policy until every fact is indexed.
-	rank.IndexedGenreFacts, _ = store.Applied(ctx, s.db, projectedTextSeek, 1)
+	rank.IndexedGenreFacts, _ = s.catalogueApplied(ctx, projectedTextSeek, 1)
+	rank.TitleGenresIndexed = s.titleGenresIndexed(ctx)
 	// Use the collection-card level mapping for listings of non-video kinds.
 	rank.CollectionCard = true
 	key := memberKeySQL(collection)
@@ -82,6 +86,9 @@ func (p TitleRankPolicy) predicate(d store.Dialect, key, popularity, duration st
 	viewer := p.Viewer
 	extraGenres := extraTitleGenreFields(p.Decl)
 	genreList := "SELECT g.genre AS value FROM plugin_title_genres g WHERE g.item_ref=i.item_ref"
+	if !p.TitleGenresIndexed {
+		genreList = projectedTextValues(d, titleGenreAliases)
+	}
 	if p.IndexedGenreFacts {
 		var names []string
 		for _, name := range projectedGenreFields(p.Decl) {
@@ -109,7 +116,7 @@ func (p TitleRankPolicy) predicate(d store.Dialect, key, popularity, duration st
 		common = append(common, "i.playable<>0 AND i.unavailable=''")
 	}
 	if p.SearchFilter != nil {
-		if where, bind := pluginTitleRequestPredicate(d, BrowseQuery{TitleFilter: p.SearchFilter, CollectionID: p.SearchCollection}, p.Decl); where != "" {
+		if where, bind := pluginTitleRequestPredicate(d, BrowseQuery{TitleFilter: p.SearchFilter, CollectionID: p.SearchCollection}, p.Decl, p.TitleGenresIndexed); where != "" {
 			common = append(common, where)
 			args = append(args, bind...)
 		}
@@ -154,7 +161,7 @@ func (p TitleRankPolicy) predicate(d store.Dialect, key, popularity, duration st
 			match, bind = store.FoldInSQL(d, "genres.value", foldProjectionValues(viewer.BlockedGenres))
 			match = "EXISTS (SELECT 1 FROM (" + genreList + ") genres WHERE " + match + ")"
 		} else {
-			match, bind = titleGenrePredicate(d, extraGenres, viewer.BlockedGenres, p.ProbeGenreByItem)
+			match, bind = titleGenrePredicate(d, p.TitleGenresIndexed, extraGenres, viewer.BlockedGenres, p.ProbeGenreByItem)
 		}
 		common = append(common, "NOT ("+match+")")
 		args = append(args, bind...)
@@ -399,8 +406,9 @@ func projectedTextValues(d store.Dialect, fields []string) string {
 
 // CollectionCardRank applies a live browse policy to an indexed plugin item
 // reference even when this viewer has no published shelf generation yet.
-func (s *Service) CollectionCardRank(rank TitleRankPolicy) (string, []any, error) {
+func (s *Service) CollectionCardRank(ctx context.Context, rank TitleRankPolicy) (string, []any, error) {
 	d := store.DialectOf(s.db)
+	rank.TitleGenresIndexed = s.titleGenresIndexed(ctx)
 	rank.ProbeGenreByItem = true
 	rank.CollectionCard = true
 	predicate, args := rank.predicate(d, pluginRatingKeySQL("i.seq"),

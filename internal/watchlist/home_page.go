@@ -2,6 +2,7 @@ package watchlist
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"strings"
 	"time"
@@ -32,8 +33,34 @@ CREATE TABLE watchlist_home_items (
 CREATE INDEX watchlist_home_recent ON watchlist_home_items(user_id,ready,added DESC,source_order,ordinal,item_key);
 CREATE INDEX watchlist_home_media_recent ON watchlist_home_items(user_id,ready,media,added DESC,source_order,ordinal,item_key);`
 
+const watchlistHomeBackfill = "watchlist_home_page_backfill"
+
+// watchlistHomeRows is the most saved items one backfill chunk reads.
+const watchlistHomeRows = 2000
+
+var homePageChunks = map[store.Dialect]string{}
+
+func watchlistHomeChunk(d store.Dialect) store.BackfillChunk {
+	return func(ctx context.Context, tx *sql.Tx, cursor string) (string, bool, error) {
+		r, err := store.NextKeyRange(ctx, tx, "watchlist_items", "w", "user_id,item_key,source", cursor, watchlistHomeRows)
+		if err != nil {
+			return "", false, err
+		}
+		if d == store.Postgres {
+			// The triggers rewrite a title's row when one of its saved
+			// items changes; hold the range's items still meanwhile.
+			if _, err := tx.ExecContext(ctx, "SELECT 1 FROM watchlist_items w WHERE "+r.Where+" ORDER BY user_id,item_key,source FOR SHARE", r.Args...); err != nil {
+				return "", false, err
+			}
+		}
+		_, err = tx.ExecContext(ctx, strings.Replace(homePageChunks[d], "$range", r.Where, 1), r.Args...)
+		return r.Next, r.Last, err
+	}
+}
+
 func init() {
 	store.RegisterAfter("watchlist_home_page", "watchlist")
+	store.RegisterBackfill(watchlistHomeBackfill, "watchlist_home_page", 1, watchlistHomeChunk(store.SQLite), watchlistHomeChunk(store.Postgres))
 	for _, dialect := range []store.Dialect{store.SQLite, store.Postgres} {
 		media := "CASE WHEN json_valid(w.title) THEN json_extract(w.title,'$.type') END"
 		var mediaFunction string
@@ -55,10 +82,6 @@ END; $$;`
 		 WHERE x.user_id=w.user_id AND x.item_key=w.item_key AND x.available>0),0)`
 		base := `SELECT w.user_id,w.item_key,COALESCE(` + media + `,''),w.title,` + source + `,
  COALESCE(w.source_ordinal,-1),w.added,` + available + `,CASE WHEN ` + available + `>0 THEN 1 ELSE 0 END FROM watchlist_items w`
-		backfill := `INSERT INTO watchlist_home_items ` + base + `
- WHERE w.source=(SELECT first.source FROM watchlist_items first WHERE first.user_id=w.user_id AND first.item_key=w.item_key
- ORDER BY first.added DESC,CASE WHEN first.source_ordinal IS NOT NULL THEN first.source ELSE '' END,
- COALESCE(first.source_ordinal,-1),first.source LIMIT 1);`
 		refresh := func(row string) string {
 			match := "user_id=" + row + ".user_id AND item_key=" + row + ".item_key"
 			return " DELETE FROM watchlist_home_items WHERE " + match + "; INSERT INTO watchlist_home_items " +
@@ -85,7 +108,14 @@ END; $$;
 CREATE TRIGGER watchlist_home_change AFTER INSERT OR DELETE OR UPDATE OF user_id,item_key,source,title,source_ordinal,added,available
  ON watchlist_items FOR EACH ROW EXECUTE FUNCTION update_watchlist_home();`
 		}
-		store.RegisterDialect("watchlist_home_page", 1, dialect, watchlistHomeSchema+mediaFunction+backfill+triggers)
+		// The page is filled after the server listens, in chunks of saved
+		// items; until then Home reads the saved items as v0.4.1 did.
+		chunkInsert := `INSERT INTO watchlist_home_items ` + base + `
+ WHERE $range AND w.source=(SELECT first.source FROM watchlist_items first WHERE first.user_id=w.user_id AND first.item_key=w.item_key
+ ORDER BY first.added DESC,CASE WHEN first.source_ordinal IS NOT NULL THEN first.source ELSE '' END,
+ COALESCE(first.source_ordinal,-1),first.source LIMIT 1) ON CONFLICT(user_id,item_key) DO NOTHING`
+		homePageChunks[dialect] = chunkInsert
+		store.RegisterDialect("watchlist_home_page", 1, dialect, watchlistHomeSchema+mediaFunction+triggers+store.BackfillPending(watchlistHomeBackfill))
 		store.RegisterDialect("watchlist_home_page", 2, dialect, mediaFunction+dropTriggers+triggers)
 	}
 }
@@ -93,6 +123,13 @@ CREATE TRIGGER watchlist_home_change AFTER INSERT OR DELETE OR UPDATE OF user_id
 // homeItems reads the leading unique saved titles in display order. The
 // separate availability lanes keep one split shelf from crowding out the other.
 func (s *Service) homeItems(ctx context.Context, viewer *core.User, limit int, rowLibraries []core.LibraryID) ([]Item, error) {
+	if ready, err := store.Applied(ctx, s.db, watchlistHomeBackfill, 1); err != nil {
+		return nil, err
+	} else if !ready {
+		// The page is still being filled after an upgrade: read the saved
+		// items as v0.4.1 did.
+		return s.itemsForUser(ctx, viewer.ID, viewer, 0, true)
+	}
 	media, _ := ctx.Value(homeMediaKey{}).(core.MediaType)
 	var predicates []string
 	var filters []any
@@ -149,7 +186,7 @@ func (s *Service) homeItems(ctx context.Context, viewer *core.User, limit int, r
 		return nil, err
 	}
 	defer rows.Close()
-	var out []Item
+	var read []Item
 	for rows.Next() {
 		var item Item
 		var raw string
@@ -160,14 +197,15 @@ func (s *Service) homeItems(ctx context.Context, viewer *core.User, limit int, r
 		if err := json.Unmarshal([]byte(raw), &item.Title); err != nil {
 			continue
 		}
-		if !s.allowedForSet(viewer, &item.Title) {
-			continue
-		}
 		item.AddedAt = time.Unix(added, 0)
 		if available > 0 {
 			item.AvailableAt = time.Unix(available, 0)
 		}
-		out = append(out, item)
+		read = append(read, item)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	// The page's titles are checked against one read of policy evidence.
+	return s.allowedItems(ctx, viewer, read), nil
 }

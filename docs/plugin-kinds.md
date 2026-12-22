@@ -57,8 +57,8 @@ the `catalog_provider` / `kind_resolver` capabilities (plus optional
 }
 ```
 
-Rules that will bite if ignored: at least one level must be
-`playable` or `launchable`. Facet fields must be `indexed` (except `people`, which is
+At least one level must be `playable` or `launchable` unless the kind
+declares `"metadataOnly": true`. Facet fields must be `indexed` (except `people`, which is
 always indexed); `enum` fields declare a closed `enum` list, while
 `strings` fields may declare an optional `values` vocabulary shown in the
 rules editor even before any item carries them; field keys may not reuse
@@ -71,6 +71,34 @@ library facet pickers. Existing rules, stored values, and indexed lookups
 through `kinds.browse` still work. Add this flag on an update to keep a
 retired field declared while the plugin stops writing it, or set it on an
 internal lookup field the plugin continues to populate.
+
+### Metadata-only kinds
+
+Set `"metadataOnly": true` on a kind that provides records such as a people
+directory. Leave playback and launch disabled on every level and omit built-in
+app mappings and live playback tabs. The library supports catalogue sync,
+indexed fields, owner browse, and any declared frontend adapter. Ether keeps it
+out of built-in apps even when an earlier owner setting enabled publication.
+
+A legacy kind can become metadata-only and clear its playback and launch flags
+in place. Keep the same kind key, level structure, and field declarations.
+Existing IDs, sequences, and viewer state survive. Ether stops opening stored
+playback sources from that library. Continue to declare protocol 1 and set the
+package's `minEther` to the first Ether version that supports `metadataOnly`.
+
+### Sparse presence facets
+
+Declare an indexed bool with `"presence": true` and list its key in
+`browse.facets`. Upserts store only `true`. An omitted field and explicit
+`false` both write zero index rows and are omitted from item reads. The picker
+offers the positive bucket. In adapter queries, use
+`facets: {hasLocalFile: ["true"]}` for matching items and
+`empty: {hasLocalFile: true}` for items where the field is false or absent.
+Use a new key when adding presence semantics to an existing kind.
+
+For an ordinary enum, `"facetValues": ["yes"]` restricts the picker to that
+subset of the enum. All enum values remain valid for writes, Rules, and
+explicit queries. An omitted field remains distinct from an explicit value.
 
 ### Sort by an indexed field
 
@@ -470,6 +498,17 @@ opens it, declare `browse.expand`:
 
 ## Resolving bytes
 
+Set `"allowStereo": true` on a kind item to make compatible 3D sources
+eligible for automatic Play. Ether uses the same policy for fresh and cached
+sources, retries, and the Vela version menu. Explicit profile and device
+settings still apply. The version picker shows the existing 3D badge with the
+source's stereo layout. If a plugin discovers stereo only at resolve time,
+it can add `"allowStereo": true` to the resolve reply. The opt-in applies to
+the source Ether selects from that reply, including when the saved source is
+reopened. An omitted flag preserves the existing item and playback profile
+policy, including automatic 3D on Meta Quest. Viewers can still choose a
+specific version.
+
 ### Hosted byte sources
 
 A hosted resolver may return `pattern: "plugin"` with a positive, exact
@@ -536,9 +575,10 @@ routing setting (`auto`, `usenet`, `debrid`), measured protocol startup
 times (fed by both core and plugin release opens), known-cached debrid
 copies, Usenet backoff, and stall-backed delivery demotion — and lets
 candidates in the same tier overtake each other after the grace period
-or take widened slots. Sources in different tiers always keep the
-plugin's tier order (Ether never swaps a lower tier ahead of a higher
-tier), and omitting `tier` keeps the plugin's exact order.
+or take widened slots. Different tiers and sources without a tier keep
+the plugin's starting order. If a higher-resolution video is still
+opening after eight seconds, a ready lower-resolution copy can take
+over, including across tier boundaries.
 
 Patterns:
 
@@ -823,6 +863,16 @@ List, with no port change or HTTPS→HTTP downgrade), or hosts listed in
 optional `keepHeadersOnRedirect` (still within granted network hosts and
 never across HTTPS→HTTP downgrades). Returning zero
 sources means "not available right now" and is cached briefly.
+
+A source can list external subtitle files (SubRip `.srt` or WebVTT `.vtt`)
+in `subtitles`: `[{"url": "https://files.example.org/ep1.en.srt",
+"language": "en", "label": "English (CC)", "forced": false}]`. `language` is
+a BCP 47 or ISO 639 tag; leave it empty for a file whose language is unknown.
+`label` is the track name players show. Each URL must be inside the plugin's
+network grants, as the source URL is; Ether leaves out any other file and logs
+it. Ether fetches a file only when a player picks the track, checking the URL
+and every redirect against the plugin's grants again, and offers it to every
+frontend in both formats. At most 16 files per source are listed.
 
 For an HTTPS share that requires HTTP Basic auth, return a `range` source
 with setting names in `httpBasicAuth`:
@@ -1766,6 +1816,35 @@ and library visibility before anything is written. A hosted adapter's
 string `body` is the document itself (XML, HTML, text) and is written
 unquoted; object and array bodies are JSON.
 
+For a thumbnail generated by the plugin, store a raster image in the item's
+library cache or your plugin's durable storage. Put the returned handle in the
+item upsert as `art: [{role: "thumb", blobRef: handle}]`. Each entry supplies
+either `blobRef` or the existing `url`. Ether opens the item's library cache
+or the owning plugin's durable namespace using the current grant.
+
+For clients whose image loader omits authorization headers, mint a URL in
+the authenticated adapter handler. Hosted JavaScript uses
+`ether.frontend.artURL(itemRef, {role: "thumb", absolute: true}).url`.
+TypeScript uses `await artUrl(ctx, itemRef, {role: "thumb", absolute: true})`,
+Go uses `ctx.ArtURL(itemRef, ArtURLOptions{Role: "thumb", Absolute: true})`,
+and Python uses `ctx.art_url(item_ref, role="thumb", absolute=True)`.
+Remote clients forward the request's Ether viewer token automatically.
+Omit the role to select the first stored entry.
+
+The returned URL grants GET and HEAD for one stored image revision for 20
+minutes. Treat it as a credential. Ether rechecks the viewer, adapter,
+library, item and current art reference on every redemption. Mint a fresh
+URL following replacement or expiry. Use a raster logo or thumbnail for
+ticket delivery.
+
+For a directory image with no kind item, call
+`ether.frontend.artURL({blobRef, absolute: true}).url`. TypeScript accepts
+the same object in `artUrl(ctx, {blobRef, absolute: true})`. In Go use
+`ctx.ArtURL("", ArtURLOptions{BlobRef: ref, Absolute: true})`, and in Python
+use `ctx.art_url(blob_ref=ref, absolute=True)`. The blob must be in the
+plugin's durable storage or an adapter library the viewer can access. Ether
+rechecks ownership and the content revision when the image is fetched.
+
 ## Matching
 
 Matching is yours; persistence and the console are Ether's. A manual
@@ -2011,6 +2090,14 @@ The form submits the selected value or array of values to its action.
 Fields with unsupported kinds are skipped when rendering the form.
 
 ### Item availability
+
+Set `"hidden": true` on an item to omit it and its descendants from built-in
+browse, search, and shelves. Ether retains the stored item, its sequence and
+the viewer state attached to it. Upsert the same ID with false or with the
+flag omitted to list it again. Raw `kinds.items`, viewer-scoped adapter
+queries and authorized direct access still see the item. An adapter can apply
+its own listing policy. Owner catalogue requests can include such records
+with `includeUnlisted=1`.
 
 An upsert can carry
 `"unavailable":{"code":"no_verified_source","detail":"No source matched the DAT record"}`.

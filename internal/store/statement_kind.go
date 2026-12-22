@@ -29,6 +29,13 @@ func classifySQL(query string, postgres bool) statementKind {
 	return kind
 }
 
+// MutatesSQL reports whether query changes data, including several
+// statements submitted in one call and PostgreSQL data-modifying CTEs.
+func MutatesSQL(query string, postgres bool) bool {
+	_, writes, _ := statementCounts(query, postgres)
+	return writes > 0
+}
+
 // statementCounts counts attempted SQL work, including multiple mutations
 // submitted in one driver call and PostgreSQL data-modifying CTEs.
 func statementCounts(query string, postgres bool) (reads, writes, transactions int64) {

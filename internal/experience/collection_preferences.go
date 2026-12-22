@@ -3,6 +3,7 @@ package experience
 import (
 	"context"
 	"errors"
+	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -61,6 +62,9 @@ func collectionLimit(q frontend.CollectionQuery) int {
 	if q.CountOnly {
 		return 0
 	}
+	if q.All {
+		return math.MaxInt32
+	}
 	return normalizeListLimit(q.Limit)
 }
 
@@ -86,6 +90,11 @@ func (s *Service) Collections(ctx context.Context, viewer *core.Viewer, _ core.D
 	if q.CountOnly {
 		q.NoTotal, q.After = false, 0
 	}
+	if q.All {
+		// One pass over every collection: no page to seek from, and the
+		// total is the listing's own length.
+		q.NoTotal, q.After, q.Offset, q.Revision = true, 0, 0, ""
+	}
 	mode, revision, err := s.collectionTabState(ctx)
 	if err != nil {
 		return frontend.CollectionPage{}, err
@@ -99,8 +108,16 @@ func (s *Service) Collections(ctx context.Context, viewer *core.Viewer, _ core.D
 		order = core.CollectionOrderRequest{Mode: core.CollectionOrderExisting}
 	}
 	ctx = core.WithCollectionOrder(ctx, order)
-	if q.MatchTitle != nil || q.CountOnly || q.ExistsOnly {
-		ctx = core.WithCollectionListOptions(ctx, core.CollectionListOptions{MatchTitle: q.MatchTitle, CountOnly: q.CountOnly || q.ExistsOnly, ExistsOnly: q.ExistsOnly})
+	if q.MatchTitle != nil || q.CountOnly || q.ExistsOnly || q.NamesOnly || q.ServerOnly {
+		ctx = core.WithCollectionListOptions(ctx, core.CollectionListOptions{
+			MatchTitle: q.MatchTitle,
+			CountOnly:  q.CountOnly || q.ExistsOnly || q.NamesOnly,
+			ExistsOnly: q.ExistsOnly,
+			// A names-only listing needs the visible count for a client-requested
+			// size sort. Server-wide order uses the stored spec values instead.
+			MemberPresenceOnly: q.NamesOnly && q.Order.Mode != core.CollectionOrderSize,
+			ServerOnly:         q.ServerOnly,
+		})
 	}
 	pageRevision := collectionPageRevision(order, revision)
 	if q.Revision != "" && q.Revision != pageRevision {
@@ -579,12 +596,15 @@ func (s *Service) viewCollectionsPageFirst(ctx context.Context, v *core.User, ty
 		}
 	}
 	var ownedVisible []core.Collection
-	if !q.AuthoredOnly && !q.Order.Mode.Valid() && q.NoTotal && !q.ExistsOnly && q.After.Kind() == core.KindSmart && !q.After.IsEphemeral() {
+	if !q.Order.Mode.Valid() && q.NoTotal && !q.ExistsOnly && q.After.Kind() == core.KindSmart && !q.After.IsEphemeral() {
+		// Continue from the previous page's last owned collection instead
+		// of walking every earlier one again. Authored-only listings end
+		// with the owned collections.
 		seek := q
 		seek.Offset = 0
 		found, err := s.visitVisibleOwned(ctx, v, typ, stored, seek, make(map[core.RatingKey]bool), &ownedVisible)
 		if err == nil {
-			if !found || typ != core.TypeMovie {
+			if !found || typ != core.TypeMovie || q.AuthoredOnly {
 				return frontend.CollectionPage{Items: ownedVisible[:min(len(ownedVisible), collectionLimit(q))], Total: q.Offset + len(ownedVisible)}, true, nil
 			}
 			page, handled, err := s.combineOwnedAndFranchises(ctx, v, stored, ownedVisible, seek)
@@ -653,7 +673,18 @@ func (s *Service) visitVisibleOwned(ctx context.Context, v *core.User, typ core.
 	if visitor, ok := s.d.Collections.(interface {
 		VisitOwned(context.Context, *core.User, core.MediaType, string, int, core.RatingKey, func([]core.Collection) (bool, error)) (bool, error)
 	}); ok {
-		includeFranchises, err = visitor.VisitOwned(ctx, v, typ, strings.ToLower(strings.TrimSpace(q.Query)), min(normalizeListLimit(q.Limit), 200), q.After, visit)
+		batch := min(normalizeListLimit(q.Limit), 200)
+		if q.All {
+			// Every spec in one read, and one visibility pass for the set.
+			batch = math.MaxInt32
+		}
+		if q.ExistsOnly {
+			// "Is any collection visible?" asks for one, but a viewer who
+			// sees few collections would otherwise be probed one
+			// collection at a time. A page-sized batch answers in one pass.
+			batch = 100
+		}
+		includeFranchises, err = visitor.VisitOwned(ctx, v, typ, strings.ToLower(strings.TrimSpace(q.Query)), batch, q.After, visit)
 	} else {
 		err = core.ErrNotAvailable
 	}
@@ -719,6 +750,9 @@ func (s *Service) visitPublishedCollections(ctx context.Context, v *core.User, t
 			// The caller applies the offset to the combined owned/franchise
 			// stream. Retain its owned prefix so the crossover stays exact.
 			limit := max(q.Offset, 0) + normalizeListLimit(q.Limit)
+			if q.All {
+				limit = math.MaxInt32
+			}
 			cards, franchises, err := pager.PublishedCollectionPage(ctx, v, typ, scope, q.After, 0, limit, counter)
 			if !errors.Is(err, core.ErrNotAvailable) {
 				*out = append(*out, cards...)
@@ -727,7 +761,11 @@ func (s *Service) visitPublishedCollections(ctx context.Context, v *core.User, t
 		}
 	}
 	limit := normalizeListLimit(q.Limit)
-	return visitor.VisitSharedCollections(ctx, v, typ, strings.ToLower(strings.TrimSpace(q.Query)), min(limit, 100), q.After, func(cols []core.Collection) (bool, error) {
+	batch := min(limit, 100)
+	if q.All {
+		limit, batch = math.MaxInt32, math.MaxInt32
+	}
+	return visitor.VisitSharedCollections(ctx, v, typ, strings.ToLower(strings.TrimSpace(q.Query)), batch, q.After, func(cols []core.Collection) (bool, error) {
 		var counts map[int64]int
 		if counter != nil {
 			var err error
@@ -786,7 +824,12 @@ func (s *Service) visibleOwnedBatch(ctx context.Context, v *core.User, typ core.
 	var unchecked, needScopedItems []core.Collection
 	scoped := stored != nil && filterHasLibraryScope(s.libraryBrowseFilter(ctx, v, *stored, core.Filter{}))
 	for _, c := range eligible {
-		if counts[ownedCountID(c)] > 0 {
+		if n := counts[ownedCountID(c)]; n > 0 {
+			if q.ExistsOnly {
+				seenColKey[c.Key] = true
+				c.ChildCount = cappedCollectionCount(c, n)
+				return []core.Collection{c}, nil
+			}
 			continue
 		}
 		if scoped && counter != nil && ownedCountID(c) != 0 {
@@ -804,6 +847,10 @@ func (s *Service) visibleOwnedBatch(ctx context.Context, v *core.User, typ core.
 		} else {
 			needScopedItems = append(needScopedItems, c)
 		}
+	}
+	unchecked, err := s.excludeCollectionsByShareLabels(ctx, v, typ, unchecked)
+	if err != nil {
+		return nil, err
 	}
 	probes, err := s.collectionVisibleProbes(ctx, v, unchecked)
 	if err != nil {
@@ -901,6 +948,32 @@ func cappedCollectionCount(c core.Collection, count int) int {
 	return count
 }
 
+func (s *Service) excludeCollectionsByShareLabels(ctx context.Context, viewer *core.User, typ core.MediaType, collections []core.Collection) ([]core.Collection, error) {
+	policy, ok := s.d.Visibility.Policy.(interface {
+		CollectionsExcludedByShareLabels(context.Context, *core.User, core.MediaType, []int64) (map[int64]bool, error)
+	})
+	if !ok || len(collections) == 0 {
+		return collections, nil
+	}
+	var ids []int64
+	for _, c := range collections {
+		if id := ownedCountID(c); id != 0 && c.SharedCatalogueMembers {
+			ids = append(ids, id)
+		}
+	}
+	excluded, err := policy.CollectionsExcludedByShareLabels(ctx, viewer, typ, ids)
+	if err != nil {
+		return nil, err
+	}
+	keep := collections[:0]
+	for _, c := range collections {
+		if !excluded[ownedCountID(c)] {
+			keep = append(keep, c)
+		}
+	}
+	return keep, nil
+}
+
 func ownedCountID(c core.Collection) int64 {
 	key, _ := c.Key.CollectionSection()
 	if c.Upcoming || c.Key.IsEphemeral() || key.Kind() != core.KindSmart {
@@ -936,6 +1009,9 @@ func (s *Service) ownedMemberBatchCounter(ctx context.Context, v *core.User, sto
 			if id := ownedCountID(c); id != 0 {
 				ids = append(ids, id)
 			}
+		}
+		if core.RequestedCollectionListOptions(ctx).MemberPresenceOnly && s.d.CollectionMemberPresence != nil {
+			return s.d.CollectionMemberPresence(ctx, f, ids)
 		}
 		return s.d.CollectionMemberCounts(ctx, f, ids)
 	}, nil
@@ -1404,7 +1480,7 @@ func (s *Service) pageFranchises(ctx context.Context, v *core.User, stored *core
 	triedSmallFilter := base.CollectionMembers != 0
 	var kept []core.Collection
 	if !existsOnly && limit > 0 {
-		kept = make([]core.Collection, 0, limit)
+		kept = make([]core.Collection, 0, min(limit, maxListLimit))
 	}
 	for {
 		var batch []core.Collection

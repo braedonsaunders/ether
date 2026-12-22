@@ -2,6 +2,8 @@ package lifecycle
 
 import (
 	"context"
+	"log/slog"
+	"runtime/debug"
 	"sync"
 )
 
@@ -15,15 +17,25 @@ type Group struct {
 	work   Activity
 }
 
+// Start runs work on its own goroutine. A panic in the work is logged with
+// its stack and ends only that job: one broken background job must not take
+// the whole server down with it.
 func (g *Group) Start(run func(context.Context)) bool {
 	ctx, done, ok := g.Enter(context.Background())
 	if ok {
 		go func() {
 			defer done()
+			defer recoverJob()
 			run(ctx)
 		}()
 	}
 	return ok
+}
+
+func recoverJob() {
+	if v := recover(); v != nil {
+		slog.Error("background job panicked", "component", "lifecycle", "panic", v, "stack", string(debug.Stack()))
+	}
 }
 
 // Enter tracks work with a caller-owned context until its returned cleanup runs.

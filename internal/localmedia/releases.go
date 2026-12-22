@@ -1,6 +1,7 @@
 package localmedia
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"database/sql"
@@ -200,10 +201,9 @@ func releaseFilesSQL(episode bool) string {
 	const fields = `SELECT f.*, r.library_id, r.path, r.device_id, `
 	if episode {
 		return fields + `COALESCE(ep.season, -1) AS episode_season, COALESCE(ep.episode, 0) AS episode_number, COALESCE(ep.absolute, 0) AS episode_absolute` + files + `
-			LEFT JOIN local_file_episodes ep ON ep.file_id=f.id
-			ORDER BY f.size DESC, f.id, ep.season, ep.episode`
+			LEFT JOIN local_file_episodes ep ON ep.file_id=f.id`
 	}
-	return fields + `-1 AS episode_season, 0 AS episode_number, 0 AS episode_absolute` + files + ` ORDER BY f.size DESC, f.id`
+	return fields + `-1 AS episode_season, 0 AS episode_number, 0 AS episode_absolute` + files
 }
 
 type releaseIdentity struct {
@@ -225,8 +225,17 @@ type releaseHit struct {
 	rootPath string
 }
 
+// scanReleaseHits groups rows by request slot and file, then orders each
+// slot's files largest first with their episodes in order. The queries carry
+// no ORDER BY: sorting the handful of hits here keeps the database from
+// building a sort whose estimate grows with the whole local file table.
 func scanReleaseHits(rows *sql.Rows, batched bool) (map[int][]releaseHit, error) {
+	type fileSlot struct {
+		slot int
+		id   int64
+	}
 	hits := map[int][]releaseHit{}
+	index := map[fileSlot]int{}
 	for rows.Next() {
 		var ep EpisodeRef
 		var physical physicalRelease
@@ -241,8 +250,8 @@ func scanReleaseHits(rows *sql.Rows, batched bool) (map[int][]releaseHit, error)
 		if err != nil {
 			return nil, err
 		}
-		group := hits[slot]
-		if len(group) == 0 || group[len(group)-1].ID != f.ID {
+		at, seen := index[fileSlot{slot, f.ID}]
+		if !seen {
 			physical.key, physical.size, physical.mtime, physical.kind = f.Key, f.Size, timeNano(f.ModTime), f.Kind
 			if f.Key.Index == 0 {
 				disk := f.DiskRelPath
@@ -251,15 +260,35 @@ func scanReleaseHits(rows *sql.Rows, batched bool) (map[int][]releaseHit, error)
 				}
 				physical.path = filepath.Join(rootPath, filepath.FromSlash(disk))
 			}
-			group = append(group, releaseHit{File: f, library: library, physical: physical, rootPath: rootPath})
+			at = len(hits[slot])
+			index[fileSlot{slot, f.ID}] = at
+			hits[slot] = append(hits[slot], releaseHit{File: f, library: library, physical: physical, rootPath: rootPath})
 		}
 		if ep.Season >= 0 {
-			hit := &group[len(group)-1]
+			hit := &hits[slot][at]
 			hit.Episodes = append(hit.Episodes, ep)
 		}
-		hits[slot] = group
 	}
-	return hits, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	for _, group := range hits {
+		slices.SortFunc(group, func(a, b releaseHit) int {
+			if c := cmp.Compare(b.Size, a.Size); c != 0 {
+				return c
+			}
+			return cmp.Compare(a.ID, b.ID)
+		})
+		for i := range group {
+			slices.SortFunc(group[i].Episodes, func(a, b EpisodeRef) int {
+				if c := cmp.Compare(a.Season, b.Season); c != 0 {
+					return c
+				}
+				return cmp.Compare(a.Episode, b.Episode)
+			})
+		}
+	}
+	return hits, nil
 }
 
 func (s *Service) releaseStacks(ctx context.Context, groups map[int][]releaseHit) (map[int64]stackResult, error) {
@@ -504,8 +533,7 @@ func (s *Service) loadReleasePage(ctx context.Context, identities []releaseIdent
 		AND f.kind IN (?,?,?) AND f.extra_type=''
 		AND ((w.season<0 AND f.match_kind='movie' AND (` + unrestricted + ` OR r.library_id IN (` + libraries + `)))
 			OR (w.season>=0 AND f.match_kind='episode' AND (` + unrestricted + ` OR r.library_id IN (` + libraries + `))
-				AND EXISTS (SELECT 1 FROM local_file_episodes e WHERE e.file_id=f.id AND e.season=w.season AND e.episode=w.episode LIMIT 1 OFFSET 0)))
-		ORDER BY w.slot,f.size DESC,f.id,ep.season,ep.episode`
+				AND EXISTS (SELECT 1 FROM local_file_episodes e WHERE e.file_id=f.id AND e.season=w.season AND e.episode=w.episode LIMIT 1 OFFSET 0)))`
 	rows, err := store.CatalogueReader(ctx, s.db).QueryContext(ctx, q, string(encoded), s.nodeID, int(KindDisc), int(KindVideo), int(KindDisc), int(KindStrm),
 		restricted, string(movieLibraries), restricted, string(episodeLibraries))
 	if err != nil {

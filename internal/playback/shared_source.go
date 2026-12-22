@@ -117,6 +117,7 @@ func (m *Manager) openShared(ctx context.Context, res *core.Resolution) (core.Me
 			}
 			winner.hold.refs++
 			m.sharedMu.Unlock()
+			m.withdrawSharedReadAheadLead(winner.inner) // until a direct-play report republishes it
 			return &sharedSource{inner: winner.inner, hold: winner.hold, m: m, key: key}, nil
 		}
 		h := m.shared[key]
@@ -132,6 +133,7 @@ func (m *Manager) openShared(ctx context.Context, res *core.Resolution) (core.Me
 			}
 			h.refs++
 			m.sharedMu.Unlock()
+			m.withdrawSharedReadAheadLead(h.src) // until a direct-play report republishes it
 			return &sharedSource{inner: h.src, hold: h, m: m, key: key}, nil
 		}
 		var competing *sharedHold

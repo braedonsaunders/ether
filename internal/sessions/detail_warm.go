@@ -61,38 +61,11 @@ type warmDiscarder interface {
 }
 
 // capsWiden reports whether a new declaration allows something the earlier
-// one did not: a warm pick made under the earlier caps may then be lower than
-// what Play would select now (a raised bitrate or resolution limit, HDR or
-// Dolby Vision turned on, another codec). Narrower caps are safe: Prepare's
-// own acceptance check rejects a warm release the device cannot play.
-func capsWiden(next, prev core.ClientCaps) bool {
-	if prev.NoVideoTranscode && !next.NoVideoTranscode {
-		return true
-	}
-	if prev.MaxBitrateKbps > 0 && (next.MaxBitrateKbps == 0 || next.MaxBitrateKbps > prev.MaxBitrateKbps) {
-		return true
-	}
-	if prev.MaxHeight > 0 && (next.MaxHeight == 0 || next.MaxHeight > prev.MaxHeight) {
-		return true
-	}
-	if (next.HDR10 && !prev.HDR10) || (next.DolbyVision && !prev.DolbyVision) {
-		return true
-	}
-	if next.OriginalPlayback.Valid() && !reflect.DeepEqual(next.OriginalPlayback, prev.OriginalPlayback) {
-		return true
-	}
-	if len(prev.VideoCodecs) > 0 {
-		if len(next.VideoCodecs) == 0 {
-			return true
-		}
-		for _, c := range next.VideoCodecs {
-			if !prev.SupportsVideo(c) {
-				return true
-			}
-		}
-	}
-	return false
-}
+// one did not (core.ClientCaps.Widens). A warm pick made under the earlier
+// caps may then be lower than what Play would select now. Narrower caps are
+// safe: Prepare's own acceptance check rejects a warm release the device
+// cannot play.
+func capsWiden(next, prev core.ClientCaps) bool { return next.Widens(prev) }
 
 // rememberPlayCaps keeps the latest declared caps (before owner limits) of
 // one viewer's device on one surface. When the declaration widened since the

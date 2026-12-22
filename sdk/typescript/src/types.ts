@@ -882,6 +882,10 @@ export interface KindField {
   label: string;
   indexed?: boolean;
   enum?: string[];
+  /** An indexed bool storing only true. An absent value is false. */
+  presence?: boolean;
+  /** Subset of enum values shown in facet pickers. */
+  facetValues?: string[];
   values?: string[];
   /** Set false to hide this field from rule and facet pickers. */
   rules?: boolean;
@@ -1012,6 +1016,8 @@ export interface MediaKindMeta {
   key: string;
   label: string;
   media?: MediaClass;
+  /** Expose metadata to the console and adapters. All levels must lack playback and launch. */
+  metadataOnly?: boolean;
   library: KindLibraryDecl;
   levels: KindLevel[];
   fields?: KindField[];
@@ -1216,6 +1222,10 @@ export interface SetupMeta {
 
 /** The standardised plugin item envelope. */
 export interface KindItem {
+  /** Unlist from built-in catalogue discovery while keeping the same item identity. */
+  hidden?: boolean;
+  /** Allow compatible stereo sources in automatic Play. */
+  allowStereo?: boolean;
   unavailable?: { code: string; detail?: string };
   id: string;
   level: string;
@@ -1230,7 +1240,8 @@ export interface KindItem {
   playable?: boolean;
   childCount?: number;
   leafCount?: number;
-  art?: Array<{ role: string; url: string; width?: number; height?: number }>;
+  art?: Array<{ role: string; url: string; blobRef?: never; width?: number; height?: number } |
+              { role: string; blobRef: string; url?: never; width?: number; height?: number }>;
   fields?: Record<string, unknown>;
   hints?: Record<string, unknown>;
   /** The work this item is a copy of, the same on every release that carries it (music: "isrc:<ISRC>"). Apps group duplicates by it. */
@@ -1616,8 +1627,10 @@ export interface PlayableSource {
    * Optional quality-tier marker for interchangeable sources. Sources sharing
    * the same `tier` may be reordered by Ether's source routing (auto/usenet/
    * debrid, measured startup, and stall demotion) and may overtake each other
-   * after the ranked open grace period. Distinct tiers keep the plugin's tier
-   * order; omitting `tier` keeps the plugin's exact order.
+   * after the ranked open grace period. Distinct tiers and sources without a
+   * tier keep the plugin's starting order. After eight seconds, a ready
+   * lower-resolution video can take over from a higher-resolution video
+   * that is still opening, including across tier boundaries.
    */
   tier?: number;
   size?: number;
@@ -1685,6 +1698,18 @@ export interface PlayableSource {
     fileCount?: number;
   };
   parts?: KindItemPart[];
+  /** External subtitle files (SubRip or WebVTT) offered with this source. Each URL must be inside the plugin's network grants. */
+  subtitles?: SourceSubtitle[];
+}
+
+/** One external subtitle file of a PlayableSource. */
+export interface SourceSubtitle {
+  url: string;
+  /** BCP 47 or ISO 639 tag; empty when unknown. */
+  language: string;
+  /** Track name players show. */
+  label?: string;
+  forced?: boolean;
 }
 
 export interface KindResolveClient extends Record<string, unknown> {
@@ -1716,6 +1741,16 @@ export interface FrontendPlaybackReport {
   deviceName?: string;
 }
 
+export interface ArtUrlOptions {
+  role?: string;
+  absolute?: boolean;
+}
+
+export interface DirectoryArtUrlOptions {
+  blobRef: string;
+  absolute?: boolean;
+}
+
 export interface StreamUrlOptions {
   deviceName?: string;
   /** Try the remaining sources for this part if the named source fails. */
@@ -1739,6 +1774,8 @@ export interface PendingReply {
 }
 
 export interface KindResolveResponse {
+  /** Allow compatible stereo when a source from this reply is selected. */
+  allowStereo?: boolean;
   /** With sources, defer only if cache policy blocks every source. */
   pending?: boolean;
   retryInMs?: number;
@@ -2052,6 +2089,8 @@ export interface SubtitleItem {
   label?: string;
   format?: string;
   hearingImpaired?: boolean;
+  /** The provider reports the file as AI or machine translated. Ether names it in the track label and does not choose it for automatic subtitles. */
+  aiTranslated?: boolean;
 }
 
 export interface SubtitlesRequest {

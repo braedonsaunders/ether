@@ -98,7 +98,7 @@ func kindClass(kind string) lane.Class {
 		return lane.AddOnly
 	case config.DebridTorBox, config.DebridTorrin, config.DebridOffcloud:
 		return lane.CacheChecked
-	case config.DebridPremiumize:
+	case config.DebridPremiumize, config.DebridEasyDebrid, config.DebridDebrider:
 		return lane.NoItem
 	case config.DebridDebridge:
 		return lane.StreamProvision

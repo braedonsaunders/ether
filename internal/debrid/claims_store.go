@@ -130,6 +130,7 @@ const (
 	originUnknown    = "unknown"
 
 	proofStrong  = "strong"
+	proofADFresh = "ad-fresh-absence"
 	proofPartial = "partial"
 	proofWeak    = "weak"
 	proofNone    = "none"
@@ -265,6 +266,11 @@ type claimOp struct {
 	kind  string // what the statement does, for the drop counters
 	query string
 	args  []any
+	// exec optionally runs the statement with a fence.
+	exec func(context.Context, string, ...any) (sql.Result, error)
+	// notifyTx optionally publishes when the statement changes rows, in the
+	// same transaction on the writer's goroutine.
+	notifyTx func(context.Context, *sql.Tx) error
 	// withTimeout lets tests expire the statement context on demand.
 	withTimeout func(context.Context, time.Duration) (context.Context, context.CancelFunc)
 	// after hears the statement's result, on the writer's goroutine (or
@@ -273,6 +279,9 @@ type claimOp struct {
 	// gate, when set, may rewrite the statement right before it runs (an
 	// attempt whose earlier statement was lost writes only "unclear").
 	gate func(*claimOp)
+	// existsQuery checks for rows to update using args[1:]. Only the writer
+	// runs it, and only a successful check finding no rows skips the update.
+	existsQuery string
 	// rows, when set, hears how many rows a statement that succeeded
 	// changed, on the writer's goroutine. It must not block.
 	rows func(int64)
@@ -364,6 +373,12 @@ func (w *claimWriter) run() {
 		if op.gate != nil {
 			op.gate(&op)
 		}
+		if op.existsQuery != "" {
+			var found bool
+			if err := w.db.QueryRowContext(w.ctx, op.existsQuery, op.args[1:]...).Scan(&found); err == nil && !found {
+				op.query = ""
+			}
+		}
 		write := hook == nil || hook(context.WithValue(w.ctx, claimOpKindKey{}, op.kind))
 		var err error
 		if !write {
@@ -391,7 +406,7 @@ func (w *claimWriter) run() {
 	}
 }
 
-// exec runs one statement without ever queueing at the store's write
+// exec runs a claim operation without ever queueing at the store's write
 // gate: when another writer holds it, the statement stays at the head of
 // this queue and is tried again after a pause, so the claims record never
 // waits ahead of anyone. Once it holds the gate the statement has the
@@ -403,9 +418,36 @@ func (w *claimWriter) exec(op claimOp) (sql.Result, error) {
 	if withTimeout == nil {
 		withTimeout = context.WithTimeout
 	}
+	exec := op.exec
+	switch {
+	case op.notifyTx != nil:
+		exec = func(ctx context.Context, query string, args ...any) (sql.Result, error) {
+			tx, err := w.db.BeginTx(ctx, nil)
+			if err != nil {
+				return nil, err
+			}
+			defer tx.Rollback()
+			res, err := tx.ExecContext(ctx, query, args...)
+			if err != nil {
+				return nil, err
+			}
+			n, err := res.RowsAffected()
+			if err != nil {
+				return nil, err
+			}
+			if n != 0 {
+				if err := op.notifyTx(ctx, tx); err != nil {
+					return nil, err
+				}
+			}
+			return res, tx.Commit()
+		}
+	case exec == nil:
+		exec = w.db.ExecContext
+	}
 	for {
 		ctx, cancel := withTimeout(store.WithoutSQLiteWriterWait(w.ctx), w.timeout)
-		res, err := w.db.ExecContext(ctx, op.query, op.args...)
+		res, err := exec(ctx, op.query, op.args...)
 		cancel()
 		// The gate refused at once. A write that waited at the gate until
 		// its deadline also reports a writer wait, with the deadline: that
@@ -508,12 +550,25 @@ func (w *claimWriter) markStale(installID, nodeID string, start time.Time) {
 		return // nothing tells this run's rows from another's
 	}
 	if installID != "" {
-		w.write("stale", `UPDATE debrid_claims SET state=?, revision=revision+1 WHERE state=? AND install_id=? AND sent_at<?`,
+		w.writeIfAny("stale", `SELECT EXISTS(SELECT 1 FROM debrid_claims WHERE state=? AND install_id=? AND sent_at<?)`,
+			`UPDATE debrid_claims SET state=?, revision=revision+1 WHERE state=? AND install_id=? AND sent_at<?`,
 			claimUnclear, claimSent, installID, start.UnixMilli())
 		return
 	}
-	w.write("stale", `UPDATE debrid_claims SET state=?, revision=revision+1 WHERE state=? AND install_id='' AND node_id=? AND sent_at<?`,
+	w.writeIfAny("stale", `SELECT EXISTS(SELECT 1 FROM debrid_claims WHERE state=? AND install_id='' AND node_id=? AND sent_at<?)`,
+		`UPDATE debrid_claims SET state=?, revision=revision+1 WHERE state=? AND install_id='' AND node_id=? AND sent_at<?`,
 		claimUnclear, claimSent, nodeID, start.UnixMilli())
+}
+
+// writeIfAny queues an update whose first argument is the value it sets;
+// right before it runs, exists (taking the remaining arguments) decides
+// whether any row would change, so a start with nothing stale writes
+// nothing. A failed check runs the update.
+func (w *claimWriter) writeIfAny(kind, exists, query string, args ...any) {
+	if w == nil {
+		return
+	}
+	w.enqueue(claimOp{kind: kind, query: query, args: args, existsQuery: exists})
 }
 
 // Writer counters, logged with the removal shadow's summary.

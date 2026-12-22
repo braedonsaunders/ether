@@ -1,6 +1,7 @@
 package mediabrowser
 
 import (
+	"cmp"
 	"context"
 	"encoding/hex"
 	"encoding/json"
@@ -449,6 +450,7 @@ func (i *instance) playbackInfo(w http.ResponseWriter, r *http.Request) {
 	timings := newPlaybackInfoTimings(r)
 	defer i.logPlaybackInfoTimings(r, timings)
 	versionFromItem := ""
+	staleVersionFromItem := false
 	// itemSource is the version an item id that is itself a version handle
 	// resolved to; the version check below reuses it rather than resolving
 	// the same handle for the same item again.
@@ -464,6 +466,7 @@ func (i *instance) playbackInfo(w http.ResponseWriter, r *http.Request) {
 			key = staleItem
 			if staleVersion {
 				versionFromItem = wireID
+				staleVersionFromItem = true
 			}
 		}
 		if key == 0 && versionFromItem == "" {
@@ -555,6 +558,7 @@ func (i *instance) playbackInfo(w http.ResponseWriter, r *http.Request) {
 		opts.SubtitleStream = *body.SubtitleStreamIndex
 	}
 	audioSet, subtitleSet := body.AudioStreamIndex != nil && *body.AudioStreamIndex >= 0, body.SubtitleStreamIndex != nil
+	audioFromBody, subtitleFromBody := audioSet, subtitleSet
 	// A subtitle index Jellyfin Web copied from its menu (a quoted body
 	// value); a query parameter below replaces it with an explicit one.
 	subtitleFromMenu := subtitleSet && body.SubtitleIndexQuoted
@@ -578,6 +582,9 @@ func (i *instance) playbackInfo(w http.ResponseWriter, r *http.Request) {
 			*field.set = field.name != "AudioStreamIndex" || n >= 0
 			if field.name == "SubtitleStreamIndex" {
 				subtitleFromMenu = false
+				subtitleFromBody = false
+			} else {
+				audioFromBody = false
 			}
 		}
 	}
@@ -662,6 +669,9 @@ func (i *instance) playbackInfo(w http.ResponseWriter, r *http.Request) {
 		)
 		prefixResolver, canResolvePrefix := i.host.VersionHandles.(frontend.ListedVersionPrefixResolver)
 		switch {
+		case staleVersionFromItem:
+			i.playbackInfoFailure(w, r, v, "plan", frontend.ErrVersionUnavailable)
+			return
 		case canResolvePrefix && len(version) == 8 && versionFromItem == "" &&
 			i.protocol == "jellyfin" && key.IsLocalFileKey() && frontend.InfuseJellyfin(product):
 			var full string
@@ -672,7 +682,7 @@ func (i *instance) playbackInfo(w http.ResponseWriter, r *http.Request) {
 			}
 		case storedLookup != nil && version == storedHandle:
 			target, kind, tag, e = i.finishPlaybackSource(r, scope, key, version, <-storedLookup)
-		case itemSource != nil && version == versionFromItem && itemSource.target == key:
+		case itemSource != nil && sameVersionHandle(version, versionFromItem) && itemSource.target == key:
 			target, kind, tag = itemSource.target, itemSource.kind, itemSource.tag
 		default:
 			target, kind, tag, e = i.resolvePlaybackSource(r, scope, key, version)
@@ -722,9 +732,24 @@ func (i *instance) playbackInfo(w http.ResponseWriter, r *http.Request) {
 	// viewer's rules decide. Clients that send a number keep their explicit
 	// choice, Emby's included: native Emby apps and Infuse send Off from list
 	// endpoints that never record a list here.
-	if i.protocol == "jellyfin" && subtitleFromMenu && opts.SubtitleStream < 0 && channel == "" && !i.subtitleLists.shown(v, key, time.Now()) {
-		subtitleSet = false
-		intent.SubtitleSet = false
+	if i.protocol == "jellyfin" && channel == "" && (audioFromBody || subtitleFromBody) {
+		page := i.subtitleLists.recent(v, key, dev.ID, time.Now())
+		if subtitleFromMenu && opts.SubtitleStream < 0 && !page.listed {
+			subtitleSet, intent.SubtitleSet = false, false
+		}
+		// Nor is what the menus of a page sent before the file was read hold
+		// when they offered no choice. The Android app's native player posts
+		// those values as numbers.
+		if playback && jellyfinDetailMenuClient(product) && body.PlaySessionId == "" {
+			source := cmp.Or(version, detailSource, ids.RatingKeyGUID(key))
+			audioRepeated, subtitleRepeated := page.repeats(source, opts.AudioStream, opts.SubtitleStream)
+			if audioFromBody && audioRepeated {
+				intent.AudioSet, intent.Options.AudioStream = false, -1
+			}
+			if subtitleFromBody && subtitleRepeated {
+				subtitleSet, intent.SubtitleSet, intent.Options.SubtitleStream = false, false, -1
+			}
+		}
 	}
 	autoSwitchedRelease := ""
 	capability.Client.ExplicitMaxBitrate = body.ExplicitMaxBitrate || infuseCapped
@@ -876,7 +901,8 @@ func (i *instance) playbackInfo(w http.ResponseWriter, r *http.Request) {
 		timings.decision = string(plan.Decision.Kind)
 		openStarted := time.Now()
 		session, err := i.host.Sessions.Open(r.Context(), frontend.OpenRequest{Protocol: i.protocol, PlanID: plan.ID, Viewer: v, Device: dev})
-		timings.open = time.Since(openStarted)
+		openedAt := time.Now()
+		timings.open = openedAt.Sub(openStarted)
 		if err != nil {
 			if channel != "" {
 				i.liveTuneError(w, r, err)
@@ -907,7 +933,7 @@ func (i *instance) playbackInfo(w http.ResponseWriter, r *http.Request) {
 			if channel == "" {
 				// The preferred subtitle lookup runs beside the stream start;
 				// AddStartupSubtitle below claims it once the stream is up.
-				frontend.BeginStartupSubtitle(r.Context(), i.host.Sessions, frontend.SessionAccess{Viewer: v, Device: dev, Protocol: i.protocol}, session.ID, &plan, requested)
+				frontend.BeginStartupSubtitle(r.Context(), i.host.Sessions, frontend.SessionAccess{Viewer: v, Device: dev, Protocol: i.protocol}, session.ID, &plan, requested, openedAt)
 			}
 			format := frontend.StreamDirect
 			audioOnly := channel == "" && plan.Media.Video() == nil && plan.Media.HasPlayableMedia()
@@ -987,8 +1013,11 @@ func (i *instance) playbackInfo(w http.ResponseWriter, r *http.Request) {
 				} else if subtitleService := i.host.Sessions; subtitleService != nil {
 					subAccess := frontend.SessionAccess{Viewer: v, Device: dev, Protocol: i.protocol}
 					subStarted := time.Now()
-					frontend.AddStartupSubtitle(r.Context(), subtitleService, subAccess, session.ID, &plan)
+					subCtx := frontend.WithStartupTrackDeadline(r.Context(), requested, openedAt)
+					plannedSubtitle := plan.SubtitleStream()
+					frontend.AddStartupSubtitle(subCtx, subtitleService, subAccess, session.ID, &plan)
 					timings.subtitle = time.Since(subStarted)
+					selectedSubtitle := plan.SubtitleStream()
 					media.Streams = plan.Media.Streams
 					streams := i.mediaStreams(media.Streams)
 					type subSlot struct {
@@ -1034,7 +1063,7 @@ func (i *instance) playbackInfo(w http.ResponseWriter, r *http.Request) {
 						}
 						if slot.delivery == frontend.SubtitleRendition || slot.delivery == frontend.SubtitleExternal {
 							slot.vttReqIdx = len(reqs)
-							reqs = append(reqs, frontend.SubtitleURLRequest{Index: stream.Index, Format: "vtt"})
+							reqs = append(reqs, frontend.SubtitleURLRequest{Index: stream.Index, Format: jellyfinTextFormat(dev, body.DeviceProfile, stream)})
 						}
 						slots = append(slots, slot)
 					}
@@ -1056,6 +1085,11 @@ func (i *instance) playbackInfo(w http.ResponseWriter, r *http.Request) {
 					}
 					for _, slot := range slots {
 						dto := streams[slot.dtoIndex].(map[string]any)
+						if selectedSubtitle >= 0 && selectedSubtitle != plannedSubtitle {
+							// Clients can read either the selected index or the
+							// stream flag. A startup choice supersedes the file flag.
+							dto["IsDefault"] = slot.stream.Index == selectedSubtitle
+						}
 						// A track the HLS stream carries as a rendition is
 						// delivered there, as Jellyfin does for "Hls" clients.
 						if slot.hlsReqIdx >= 0 && slot.hlsReqIdx < len(urls) && urls[slot.hlsReqIdx] != "" {
@@ -1218,7 +1252,11 @@ func (i *instance) playbackInfo(w http.ResponseWriter, r *http.Request) {
 				delete(file, "Chapters")
 			}
 		}
-		i.subtitleLists.note(v, key, sources, time.Now())
+		if playID != "" {
+			i.subtitleLists.notePlay(v, key, dev.ID, sources, playID, intent.AudioSet || intent.SubtitleSet, time.Now())
+		} else {
+			i.subtitleLists.note(v, key, dev.ID, sources, !playback && media.Estimated, time.Now())
+		}
 	}
 	jsonReply(w, map[string]any{"MediaSources": sources, "PlaySessionId": playID})
 }
@@ -1872,6 +1910,7 @@ func (i *instance) timeline(w http.ResponseWriter, r *http.Request, stopped, sta
 	}
 	if item, ok := timelineItem(body); ok || !stopped {
 		i.noteAnonymousTimeline(r, v, access.Device, item, stopped)
+		i.subtitleLists.report(v, item, access.Device.ID, body.PlaySessionId, body.AudioStreamIndex, body.SubtitleStreamIndex, stopped, time.Now())
 	}
 	state := "playing"
 	if body.IsPaused {

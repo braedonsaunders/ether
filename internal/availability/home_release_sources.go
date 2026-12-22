@@ -3,6 +3,7 @@ package availability
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -11,50 +12,83 @@ import (
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
+const homeReleaseSourcesBackfill = "availability_home_release_sources_backfill"
+
+// homeReleaseSourceRows is the most observations one backfill chunk reads.
+const homeReleaseSourceRows = 500
+
 func init() {
 	const component = "availability_home_release_sources"
 	store.RegisterAfter(component, "availability", "catalog_home_release_sources")
-	store.Register(component, 1, "SELECT 1;")
-	store.RegisterApply(component, 1, backfillHomeReleaseSources)
+	// Reading every observation is proportional to the library, so it runs
+	// after the server listens, in chunks. A movie not reached yet is judged
+	// as v0.4.1 judged it, without its observed home release.
+	store.Register(component, 1, store.BackfillPending(homeReleaseSourcesBackfill))
+	store.RegisterBackfill(homeReleaseSourcesBackfill, component, 1,
+		homeReleaseSourcesChunk(store.SQLite), homeReleaseSourcesChunk(store.Postgres))
 }
 
 // Older observations already hold their original names, even if they were
-// never checked. Import them once using the same source parser as new results.
-func backfillHomeReleaseSources(ctx context.Context, tx *sql.Tx) error {
-	var lastKey int64
-	var lastID, lastSource string
-	for {
-		rows, err := tx.QueryContext(ctx, `SELECT rating_key,id,source_id,name
-FROM availability_releases WHERE (id,rating_key,source_id)>(?,?,?)
-ORDER BY id,rating_key,source_id LIMIT 500`, lastID, lastKey, lastSource)
-		if err != nil {
-			return err
+// never checked. Import them once using the same source parser as new
+// results, skipping movies still awaiting their home release as the
+// publication check (availability_movie_publication) does.
+func homeReleaseSourcesChunk(d store.Dialect) store.BackfillChunk {
+	return func(ctx context.Context, tx *sql.Tx, cursor string) (string, bool, error) {
+		var last struct {
+			ID     string `json:"id"`
+			Key    int64  `json:"key"`
+			Source string `json:"source"`
 		}
-		var keys []core.RatingKey
+		where := ""
+		var args []any
+		if cursor != "" {
+			if err := json.Unmarshal([]byte(cursor), &last); err != nil {
+				return "", false, err
+			}
+			where = "WHERE (id,rating_key,source_id)>(?,?,?) "
+			args = []any{last.ID, last.Key, last.Source}
+		}
+		limit := store.ChunkRows(ctx, homeReleaseSourceRows)
+		rows, err := tx.QueryContext(ctx, `SELECT rating_key,id,source_id,name FROM availability_releases `+where+
+			`ORDER BY id,rating_key,source_id LIMIT ?`, append(args, limit)...)
+		if err != nil {
+			return "", false, err
+		}
+		var keys []int64
 		count := 0
 		for rows.Next() {
 			var name string
-			if err := rows.Scan(&lastKey, &lastID, &lastSource, &name); err != nil {
+			if err := rows.Scan(&last.Key, &last.ID, &last.Source, &name); err != nil {
 				rows.Close()
-				return err
+				return "", false, err
 			}
-			key := core.RatingKey(lastKey)
+			key := core.RatingKey(last.Key)
 			if key.Kind() == core.KindMovie && releasepolicy.IsHomeVideoSource(releaseparse.Parse(name).Source) {
-				keys = append(keys, key)
+				keys = append(keys, last.Key)
 			}
 			count++
 		}
 		err = rows.Err()
 		rows.Close()
 		if err != nil {
-			return err
+			return "", false, err
 		}
-		if _, err := insertHomeReleaseSources(ctx, tx, keys); err != nil {
-			return err
+		keys, err = withoutPendingMovies(ctx, tx, d, keys)
+		if err != nil {
+			return "", false, err
 		}
-		if count < 500 {
-			return nil
+		ratingKeys := make([]core.RatingKey, len(keys))
+		for i, key := range keys {
+			ratingKeys[i] = core.RatingKey(key)
 		}
+		if _, err := insertHomeReleaseSources(ctx, tx, ratingKeys); err != nil {
+			return "", false, err
+		}
+		if count < limit {
+			return "", true, nil
+		}
+		next, err := json.Marshal(last)
+		return string(next), false, err
 	}
 }
 

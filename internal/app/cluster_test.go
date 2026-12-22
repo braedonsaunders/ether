@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -60,11 +61,34 @@ func TestClusterStatusStandalone(t *testing.T) {
 // fakeMembers is a clustered runtime whose membership the test controls.
 type fakeMembers struct {
 	*cluster.Solo
+	pendingJoin
 	nodes []cluster.Node
 }
 
-func (f *fakeMembers) Mode() string { return cluster.ModePostgres }
-func (f *fakeMembers) AllNodes(context.Context) ([]cluster.Node, error) {
+func (f *fakeMembers) Mode() string { return f.mode() }
+
+// pendingJoin lets a fake clustered runtime be installed through
+// Options.fixtureCluster, before New starts anything that reads a.cluster,
+// while the app still builds as a standalone server (there is no shared
+// PostgreSQL to attach to). It reports standalone until the test calls join,
+// then clustered; until then the fakes also report the standalone
+// membership. The zero value is already joined. The flag is atomic
+// because background workers read Mode while the test runs.
+type pendingJoin struct{ pending atomic.Bool }
+
+func (p *pendingJoin) mode() string {
+	if p.pending.Load() {
+		return cluster.ModeSolo
+	}
+	return cluster.ModePostgres
+}
+
+func (p *pendingJoin) holdJoin() { p.pending.Store(true) }
+func (p *pendingJoin) join()     { p.pending.Store(false) }
+func (f *fakeMembers) AllNodes(ctx context.Context) ([]cluster.Node, error) {
+	if f.pending.Load() {
+		return f.Solo.AllNodes(ctx)
+	}
 	return f.nodes, nil
 }
 

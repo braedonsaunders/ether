@@ -84,7 +84,7 @@ func (s *Service) resolveReadyAuto(ctx context.Context, req core.ResolveRequest,
 			if strings.HasPrefix(rejectIdentity(r, req.Title, search, lang), "title mismatch") &&
 				s.titleMismatchIdentityOnly(core.KeepWork(ctx), r, req.Title, search, lang) &&
 				s.titleMismatchPolicyOK(r, req.Title, profile, rcfg, req, false) {
-				if info, ok := s.probedMediaFor(r); ok && info.Video() != nil {
+				if info, ok := s.probedMediaIn(ctx, r); ok && info.Video() != nil {
 					aliases = append(aliases, r)
 				}
 			}

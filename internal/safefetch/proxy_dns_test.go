@@ -77,3 +77,19 @@ func TestConfiguredSourceProxyDNS(t *testing.T) {
 		t.Fatalf("blocked requests: got %d total lookups and %d dials, want 1 and 2", lookups.Load(), dials.Load())
 	}
 }
+
+func TestProxyAndRedirectPolicyRecognizeLocalNames(t *testing.T) {
+	for _, name := range []string{"printer.local", "router.lan", "host.home.arpa", "host.internal"} {
+		u := &url.URL{Scheme: "https", Host: name}
+		if err := validateProxyDestination(u); !errors.Is(err, ErrBlocked) {
+			t.Errorf("proxy policy for %s = %v, want blocked", name, err)
+		}
+		if isPublicRegistrableHost(name) {
+			t.Errorf("redirect policy classified %s as public", name)
+		}
+	}
+	const name = "cdn.example.org"
+	if err := validateProxyDestination(&url.URL{Scheme: "https", Host: name}); err != nil || !isPublicRegistrableHost(name) {
+		t.Errorf("public policy for %s: %v", name, err)
+	}
+}

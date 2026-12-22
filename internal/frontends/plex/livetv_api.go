@@ -248,7 +248,7 @@ func (s *Server) registerLiveTVRoutes(r chi.Router) {
 	get("/livetv/sessions", s.handleLiveSessions)
 	get("/livetv/sessions/{session}", s.handleLiveSession)
 	r.Delete("/livetv/sessions/{session}", guard(func(w http.ResponseWriter, r *http.Request) {
-		err := s.svc().liveTV.Stop(r.Context(), chi.URLParam(r, "session"), FromContext(r.Context()).User)
+		err := s.stopLiveSession(r.Context(), chi.URLParam(r, "session"), FromContext(r.Context()))
 		if err != nil {
 			s.writeErr(w, r, err)
 			return
@@ -1111,10 +1111,10 @@ func (s *Server) liveCategoryHubs(r *http.Request) []model.Hub {
 	return out
 }
 func (s *Server) liveSessionMetadata(r *http.Request, info frontend.LiveTVSessionInfo) model.Metadata {
-	return s.liveSessionMetadataWithLogo(info, s.liveGuideLogo(r, info.Channel))
+	return s.liveSessionMetadataWithLogo(info, s.liveGuideLogo(r, info.Channel), true)
 }
 
-func (s *Server) liveSessionMetadataWithLogo(info frontend.LiveTVSessionInfo, logo string) model.Metadata {
+func (s *Server) liveSessionMetadataWithLogo(info frontend.LiveTVSessionInfo, logo string, bindStreams bool) model.Metadata {
 	md := model.Metadata{RatingKey: info.ID, Key: "/livetv/sessions/" + info.ID, GUID: "plex://livetv/session/" + info.ID, Type: "clip", Title: info.Channel.Name, Summary: "", Extra: []model.Attr{model.A("live", true), model.A("genuineMediaAnalysis", false)}}
 	if info.Programme != nil {
 		md.Title = info.Programme.Item.Title
@@ -1135,7 +1135,9 @@ func (s *Server) liveSessionMetadataWithLogo(info frontend.LiveTVSessionInfo, lo
 		m.Duration = 0
 		m.Part[0] = live.Part[0]
 		m.Part[0].ID = m.ID
-		m.Part[0].Stream = s.buildStreams(0, *info.MediaInfo, selection{}, nil)
+		if bindStreams {
+			m.Part[0].Stream = s.buildStreams(0, *info.MediaInfo, selection{}, nil)
+		}
 		md.Media = []model.Media{m}
 	}
 	return md
@@ -1163,6 +1165,7 @@ func (s *Server) handleLiveTune(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.log.Info("live tune ready", "channel", info.Channel.Name, "session", info.ID, "client", pr.ClientID, "product", pr.Product, "analyzed", info.MediaInfo != nil)
+	s.noteLiveTimeline(info.ID, pr, "buffering", 0)
 	s.writeLiveSubscription(w, r, info)
 }
 func (s *Server) handleLiveSessions(w http.ResponseWriter, r *http.Request) {
@@ -1182,6 +1185,15 @@ func (s *Server) handleLiveSession(w http.ResponseWriter, r *http.Request) {
 	s.write(w, r, &model.MediaContainer{Size: 1, Identifier: frontend.LiveTVProvider, Metadata: []model.Metadata{s.liveSessionMetadata(r, info)}})
 }
 
+// livePlaybackQuality reads the request's output ceilings independently of
+// decoder limits and device defaults already used on tune.
+func livePlaybackQuality(q url.Values) frontend.LiveTVPlaybackQuality {
+	var requested frontend.ClientCaps
+	applyDecisionQuery(&requested, q)
+	width, _, _ := parseResolutionDimensions(strings.TrimSpace(q.Get("videoResolution")))
+	return frontend.LiveTVPlaybackQuality{MaxWidth: width, MaxHeight: requested.MaxHeight, MaxBitrateKbps: requested.MaxBitrateKbps}
+}
+
 // handleLiveTVPlayback hooks the universal decision/start endpoints before the
 // catalogue parser. Plex passes the tune response's /livetv/sessions key here.
 func (s *Server) handleLiveTVPlayback(w http.ResponseWriter, r *http.Request) bool {
@@ -1191,7 +1203,8 @@ func (s *Server) handleLiveTVPlayback(w http.ResponseWriter, r *http.Request) bo
 	if s.refuseCapability(w, r) {
 		return true
 	}
-	path := r.URL.Query().Get("path")
+	q := r.URL.Query()
+	path := q.Get("path")
 	if !strings.HasPrefix(path, "/livetv/sessions/") {
 		return false
 	}
@@ -1209,7 +1222,15 @@ func (s *Server) handleLiveTVPlayback(w http.ResponseWriter, r *http.Request) bo
 		writeHTTPError(w, 404)
 		return true
 	}
-	info, err := s.svc().liveTV.Session(r.Context(), id, FromContext(r.Context()).User)
+	live := s.svc().liveTV
+	quality := livePlaybackQuality(q)
+	var info frontend.LiveTVSessionInfo
+	var err error
+	if negotiate, ok := live.(frontend.LiveTVQualityNegotiator); ok && r.Method == http.MethodGet && quality != (frontend.LiveTVPlaybackQuality{}) {
+		info, err = negotiate.SessionWithQuality(r.Context(), id, pr.User, quality)
+	} else {
+		info, err = live.Session(r.Context(), id, pr.User)
+	}
 	if err != nil {
 		s.writeErr(w, r, err)
 		return true
@@ -1221,14 +1242,14 @@ func (s *Server) handleLiveTVPlayback(w http.ResponseWriter, r *http.Request) bo
 	}
 	if strings.HasSuffix(r.URL.Path, "/start.mpd") {
 		s.noteLiveSessionAlias(r, id, pr)
-		if err := s.svc().liveTV.ServeDASH(w, r, id, pr.User); err != nil {
+		if err := live.ServeDASH(w, r, id, pr.User); err != nil {
 			s.writeLiveDASHError(w, r, info, err)
 		}
 		return true
 	}
-	if strings.HasSuffix(r.URL.Path, "/start") && r.URL.Query().Get("protocol") == frontend.ProtocolHTTP {
+	if strings.HasSuffix(r.URL.Path, "/start") && q.Get("protocol") == frontend.ProtocolHTTP {
 		s.noteLiveSessionAlias(r, id, pr)
-		if err := s.svc().liveTV.ServeHTTP(w, r, id, pr.User); err != nil {
+		if err := live.ServeHTTP(w, r, id, pr.User); err != nil {
 			s.writeErr(w, r, err)
 		}
 		return true
@@ -1236,7 +1257,7 @@ func (s *Server) handleLiveTVPlayback(w http.ResponseWriter, r *http.Request) bo
 	// Native players can retry this endpoint without following a redirect.
 	// The Live TV playlist already uses rooted, authenticated child URLs.
 	s.noteLiveManifestServed(r, id, pr)
-	s.svc().liveTV.ServePlaylist(w, r, id, pr.User)
+	live.ServePlaylist(w, r, id, pr.User)
 	return true
 }
 
@@ -1408,7 +1429,7 @@ type liveSubscriptionContainer struct {
 
 func (s *Server) liveSubscriptionFor(r *http.Request, info frontend.LiveTVSessionInfo) liveSubscription {
 	logo := s.liveGuideLogo(r, info.Channel)
-	md := s.liveSessionMetadataWithLogo(info, logo)
+	md := s.liveSessionMetadataWithLogo(info, logo, true)
 	timeline := md
 	if info.Programme != nil {
 		timeline = s.liveProgrammeMetadata(info.Channel, *info.Programme, true, logo)
@@ -1470,7 +1491,7 @@ func (s *Server) handleLiveSubscriptionStop(w http.ResponseWriter, r *http.Reque
 	}
 	info, err := s.liveSubscriptionSession(r, chi.URLParam(r, "subscription"))
 	if err == nil {
-		err = s.svc().liveTV.Stop(r.Context(), info.ID, FromContext(r.Context()).User)
+		err = s.stopLiveSession(r.Context(), info.ID, FromContext(r.Context()))
 	}
 	if err != nil {
 		s.writeErr(w, r, err)
@@ -1500,7 +1521,7 @@ func (s *Server) handleLiveOperationStop(w http.ResponseWriter, r *http.Request)
 		s.handleDVROperation(w, r)
 		return
 	}
-	err := s.svc().liveTV.Stop(r.Context(), chi.URLParam(r, "operation"), FromContext(r.Context()).User)
+	err := s.stopLiveSession(r.Context(), chi.URLParam(r, "operation"), FromContext(r.Context()))
 	if err != nil {
 		s.writeErr(w, r, err)
 		return

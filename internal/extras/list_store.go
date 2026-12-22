@@ -51,6 +51,10 @@ type storedExtra struct {
 	Size              int            `json:"sz,omitempty"`
 	DurationMs        int64          `json:"dm,omitempty"`
 	Source            string         `json:"src"`
+	Container         string         `json:"ct,omitempty"`
+	VideoCodec        string         `json:"vc,omitempty"`
+	AudioCodec        string         `json:"ac,omitempty"`
+	BitrateKbps       int            `json:"br,omitempty"`
 	Partial           bool           `json:"partial,omitempty"`
 	Identity          string         `json:"id"`
 }
@@ -77,6 +81,10 @@ func toStoredExtra(e Extra) storedExtra {
 		Size:        e.Size,
 		DurationMs:  e.Duration.Milliseconds(),
 		Source:      e.Source,
+		Container:   e.Container,
+		VideoCodec:  e.VideoCodec,
+		AudioCodec:  e.AudioCodec,
+		BitrateKbps: e.BitrateKbps,
 		Identity:    e.identity,
 		Partial:     e.partial,
 	}
@@ -113,6 +121,10 @@ func (se storedExtra) toExtra() Extra {
 		Size:        se.Size,
 		Duration:    time.Duration(se.DurationMs) * time.Millisecond,
 		Source:      se.Source,
+		Container:   se.Container,
+		VideoCodec:  se.VideoCodec,
+		AudioCodec:  se.AudioCodec,
+		BitrateKbps: se.BitrateKbps,
 		identity:    id,
 		partial:     se.Partial,
 	}

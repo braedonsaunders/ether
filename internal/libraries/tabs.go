@@ -96,7 +96,7 @@ func (s *Service) ValidateTabs(ctx context.Context, lib core.Library, tabs []cor
 
 	compileFilter := s.compileCatalogueRules
 	if lib.Source == core.LibraryPlugin {
-		compileFilter = func(specs []core.LibraryExclusion, fallback string) (*libraryfilter.Filter, error) {
+		compileFilter = func(ctx context.Context, specs []core.LibraryExclusion, fallback string) (*libraryfilter.Filter, error) {
 			if s.compilePluginPolicy != nil {
 				return s.compilePluginPolicy(ctx, lib.ID, specs, fallback)
 			}
@@ -304,7 +304,7 @@ func (s *Service) ValidateTabs(ctx context.Context, lib core.Library, tabs []cor
 				return nil, fmt.Errorf("%w: tab %q of kind %s cannot set filters", ErrInvalid, t.Key, t.Kind)
 			}
 			specs, fallback := t.Filters.ToPolicy(pinnedMedia)
-			if _, err := compileFilter(specs, fallback); err != nil {
+			if _, err := compileFilter(ctx, specs, fallback); err != nil {
 				return nil, fmt.Errorf("%w: tab %q filters: %v", ErrInvalid, t.Key, err)
 			}
 		}

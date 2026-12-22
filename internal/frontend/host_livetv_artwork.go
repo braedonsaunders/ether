@@ -81,14 +81,17 @@ type ArtworkCollectionArt interface {
 
 // ArtworkPaletteCache is the persistent title palette store used by UltraBlur.
 type ArtworkPaletteCache interface {
+	// Lookup returns known colours only; Request also computes missing ones
+	// for a client that asked for them.
 	Lookup(key RatingKey, path string) *ArtworkPalette
+	Request(key RatingKey, path string) *ArtworkPalette
 	Preload(ctx context.Context, wants []ArtworkPaletteWant)
 	PersistFor(persist func(context.Context, RatingKey) bool)
 }
 
 // PluginArtworkPaletteReader looks up palettes scoped to the plugin that supplied the artwork.
 type PluginArtworkPaletteReader interface {
-	LookupPluginArtwork(key RatingKey, path, pluginID string) *ArtworkPalette
+	LookupPluginArtwork(key RatingKey, path, pluginID string, request bool) *ArtworkPalette
 }
 
 // ProjectedPluginArtworkReader reads an artwork path scoped to its projecting plugin.

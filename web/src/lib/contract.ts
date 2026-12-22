@@ -201,14 +201,13 @@ export type CollectionSort =
 
 export type Refresh = "live" | "hourly" | "daily" | "weekly";
 export type ArtworkMode = "auto" | "collage" | "backdrop" | "tmdb" | "custom";
-export type DeviceClass = "tv" | "mobile" | "web" | "desktop";
-
 export type PluginCollectionKind = `plugin:${string}:${string}`;
 
 export type CollectionOrder =
   "existing" | "alphabetical" | "newest" | "updated" | "size" | "custom";
 
 export interface CollectionSpec {
+  key?: string;
   watchOrder?: boolean;
   sortTitle?: string;
   favorite?: boolean;
@@ -369,6 +368,7 @@ export interface AddonCatalogImportItem {
 }
 
 export interface AddonCatalogImportRequest {
+  lan?: boolean;
   url?: string;
   addonId?: string;
   folder?: string;
@@ -568,8 +568,6 @@ export interface TasteProfile {
   };
   overrides: TasteOverride[];
 }
-
-export type Daypart = "morning" | "afternoon" | "evening" | "late";
 
 interface RankerFeature {
   name: string;

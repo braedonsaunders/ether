@@ -52,6 +52,9 @@ finish_ci_checks() {
 }
 
 publish_ci_summary() {
+    local work_path=${ETHER_TEST_WORK_REPORT_DIR:-}
+    local file
+    local -a work_reports
     {
         printf '### Test failure summary\n\n'
         if [[ -s "$ci_report" ]]; then
@@ -60,6 +63,18 @@ publish_ci_summary() {
             sed 's/^/    /' "$ci_report"
         else
             printf 'No test command failures were recorded.\n'
+        fi
+        if [[ -n "$work_path" ]]; then
+            # Git Bash needs slash-normalized paths from the runner.
+            work_path=${work_path//\\/\/}
+            work_reports=("$work_path"/work-*.txt)
+            if [[ -f "${work_reports[0]}" ]]; then
+                printf '\n### Report-only database work budgets\n\n'
+                printf '%d findings. The work-budget artifact contains the full details.\n\n' "${#work_reports[@]}"
+                for file in "${work_reports[@]:0:20}"; do
+                    sed -n '1,6s/^/    /p' "$file"
+                done
+            fi
         fi
     } | tee -a "$GITHUB_STEP_SUMMARY"
 }

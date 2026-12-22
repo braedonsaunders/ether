@@ -31,6 +31,7 @@ type GuideWatchQuery struct {
 	Callsigns          []string
 	EventQueries       []livetv.WatchEventQuery
 	FavoriteChannelIDs []string
+	EventWindows       []livetv.WatchWindow
 }
 
 // GuideSource provides bounded indexed Live TV guide and channel access for A5 and A6.
@@ -77,6 +78,7 @@ func (g *LiveTVGuideSource) WatchCandidates(ctx context.Context, viewer *core.Us
 		Callsigns:          q.Callsigns,
 		EventQueries:       q.EventQueries,
 		FavoriteChannelIDs: q.FavoriteChannelIDs,
+		EventWindows:       q.EventWindows,
 	})
 	if err != nil {
 		return nil, "", err
@@ -123,6 +125,8 @@ func guideCandidateFromLiveTV(e livetv.WatchGuideEntry) GuideCandidate {
 		Start:         e.Programme.Start,
 		End:           e.Programme.End,
 		Live:          e.Live,
+
+		fallbackWindows: e.FallbackWindows,
 	}
 }
 
@@ -182,7 +186,6 @@ func NewWatchMatcher(opts WatchMatcherOptions) *WatchMatcher {
 const (
 	watchBatchMaxSpan         = 6 * time.Hour
 	watchBatchPrimaryCapGuard = 1800
-	watchBatchMaxEvents       = 32
 )
 
 // eventWatchWindow returns the guide overlap window for ev.
@@ -365,7 +368,7 @@ func (m *WatchMatcher) WatchTargetsBatch(ctx context.Context, events []core.Live
 	}
 
 	// Partition windowed missed events into time-compact buckets (<= 6h span
-	// and <= watchBatchMaxEvents) so even week-long screens execute a tiny
+	// and <= WatchBatchMaxEvents) so even week-long screens execute a tiny
 	// bounded number of indexed queries without crowding out any event.
 	var unwindowed []pendingEvent
 	var windowed []pendingEvent
@@ -410,7 +413,7 @@ func (m *WatchMatcher) WatchTargetsBatch(ctx context.Context, events []core.Live
 		if p.winUntil.After(candMax) {
 			candMax = p.winUntil
 		}
-		if len(last) < watchBatchMaxEvents && candMax.Sub(minFrom) <= watchBatchMaxSpan {
+		if len(last) < livetv.WatchBatchMaxEvents && candMax.Sub(minFrom) <= watchBatchMaxSpan {
 			buckets[len(buckets)-1] = append(last, p)
 		} else {
 			buckets = append(buckets, []pendingEvent{p})
@@ -444,12 +447,20 @@ func (m *WatchMatcher) WatchTargetsBatch(ctx context.Context, events []core.Live
 			}
 		}
 
+		var eventWindows []livetv.WatchWindow
+		if len(bucket) > 1 {
+			eventWindows = make([]livetv.WatchWindow, len(bucket))
+			for i, p := range bucket {
+				eventWindows[i] = livetv.WatchWindow{From: p.winFrom, Until: p.winUntil}
+			}
+		}
 		cands, rev, err := m.guide.WatchCandidates(ctx, viewer, GuideWatchQuery{
 			From:               minFrom,
 			Until:              maxUntil,
 			Callsigns:          unionCallsigns,
 			EventQueries:       unionEventQueries,
 			FavoriteChannelIDs: favIDs,
+			EventWindows:       eventWindows,
 		})
 		if err != nil {
 			return nil, err
@@ -470,11 +481,11 @@ func (m *WatchMatcher) WatchTargetsBatch(ctx context.Context, events []core.Live
 		}
 		batchUsable := progCount < watchBatchPrimaryCapGuard
 
-		for _, p := range bucket {
+		for i, p := range bucket {
 			var evCands []GuideCandidate
 			evRev := batchRev
 			if batchUsable {
-				evCands = filterCandidatesForWindow(cands, p.winFrom, p.winUntil)
+				evCands = filterCandidatesForWindow(cands, p.winFrom, p.winUntil, i)
 			} else {
 				q := GuideWatchQuery{
 					From:               p.winFrom,
@@ -504,14 +515,17 @@ func (m *WatchMatcher) WatchTargetsBatch(ctx context.Context, events []core.Live
 	return out, nil
 }
 
-func filterCandidatesForWindow(all []GuideCandidate, from, until time.Time) []GuideCandidate {
+func filterCandidatesForWindow(all []GuideCandidate, from, until time.Time, windowIndex int) []GuideCandidate {
 	if len(all) == 0 {
 		return nil
 	}
 	out := make([]GuideCandidate, 0, len(all))
+	window := uint32(1) << windowIndex
 	for _, c := range all {
 		if c.ChannelOnly {
-			out = append(out, c)
+			if c.fallbackWindows == 0 || c.fallbackWindows&window != 0 {
+				out = append(out, c)
+			}
 			continue
 		}
 		if c.Start.IsZero() && c.End.IsZero() {

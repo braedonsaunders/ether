@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -27,8 +28,6 @@ import (
 
 func init() {
 	store.Register("markers", 1, `CREATE TABLE markers_cache(rating_key INTEGER NOT NULL,runtime_ms INTEGER NOT NULL,ranges TEXT NOT NULL,expires_at INTEGER NOT NULL,PRIMARY KEY(rating_key,runtime_ms));`)
-	// Older rows cannot distinguish an explicit whole-title range from empty endpoints.
-	store.Register("markers", 5, `DELETE FROM markers_cache;`)
 }
 
 type Marker = frontend.MarkerRange
@@ -106,6 +105,25 @@ type Service struct {
 
 	logMu  sync.Mutex
 	logged map[markerLogKey]struct{}
+
+	// sourceGate reports whether a plugin source may answer; nil allows all.
+	sourceGate atomic.Pointer[func(string) bool]
+}
+
+// SetSourceGate installs the check for plugin sources that are no longer
+// active: their cached results are not served, whether or not their rows
+// have been deleted yet.
+func (s *Service) SetSourceGate(allowed func(source string) bool) {
+	if allowed == nil {
+		s.sourceGate.Store(nil)
+		return
+	}
+	s.sourceGate.Store(&allowed)
+}
+
+func (s *Service) sourceAllowed(source string) bool {
+	gate := s.sourceGate.Load()
+	return gate == nil || (*gate)(source)
 }
 
 func New(o Options) *Service {
@@ -392,7 +410,7 @@ func (s *Service) WithCachedMarkerPage(ctx context.Context, keys []core.RatingKe
 		keysSQL = `SELECT CAST(value AS BIGINT) FROM json_array_elements_text(CAST(? AS JSON))`
 	}
 	rows, err := store.QueryRead(ctx, store.CatalogueReader(ctx, s.o.DB),
-		`SELECT rating_key,runtime_ms,ranges FROM markers_cache WHERE rating_key IN (`+keysSQL+`) AND expires_at>?`,
+		`SELECT rating_key,runtime_ms,ranges FROM markers_cache WHERE rating_key IN (`+keysSQL+`) AND expires_at>? AND `+currentMarkerCache,
 		string(encoded), s.o.Now().Unix())
 	if err != nil {
 		return ctx
@@ -432,7 +450,7 @@ func (s *Service) cached(ctx context.Context, key core.RatingKey, d time.Duratio
 	}
 	var raw string
 	var exp int64
-	err := s.o.DB.QueryRowContext(ctx, `SELECT ranges,expires_at FROM markers_cache WHERE rating_key=? AND runtime_ms=?`, int64(key), d.Milliseconds()).Scan(&raw, &exp)
+	err := s.o.DB.QueryRowContext(ctx, `SELECT ranges,expires_at FROM markers_cache WHERE rating_key=? AND runtime_ms=? AND `+currentMarkerCache, int64(key), d.Milliseconds()).Scan(&raw, &exp)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, false, nil
 	}
@@ -466,7 +484,9 @@ func (s *Service) putIntroDB(ctx context.Context, key core.RatingKey, d time.Dur
 	if err != nil {
 		return err
 	}
-	_, err = s.o.DB.ExecContext(ctx, `INSERT INTO markers_cache VALUES(?,?,?,?) ON CONFLICT(rating_key,runtime_ms) DO UPDATE SET ranges=excluded.ranges,expires_at=excluded.expires_at`, int64(key), d.Milliseconds(), string(b), s.o.Now().Add(s.o.TTL).Unix())
+	_, err = s.o.DB.ExecContext(ctx, `INSERT INTO markers_cache(rating_key,runtime_ms,ranges,expires_at,cache_format) VALUES(?,?,?,?,1)
+ON CONFLICT(rating_key,runtime_ms) DO UPDATE SET ranges=excluded.ranges,expires_at=excluded.expires_at,cache_format=excluded.cache_format`,
+		int64(key), d.Milliseconds(), string(b), s.o.Now().Add(s.o.TTL).Unix())
 	return err
 }
 

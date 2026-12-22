@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"sync/atomic"
 	"time"
@@ -10,89 +11,157 @@ import (
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
+// upgradeHeadStart is how long the first clients after a start have the disk
+// to themselves before an unfinished upgrade goes on. The upgrade reads whole
+// tables and indexes, and on a slow disk with nothing cached that took the
+// first Home past the 15 seconds Plex on Fire TV waits for it.
+const upgradeHeadStart = 45 * time.Second
+
+// restUpgrade holds an unfinished upgrade back for upgradeHeadStart, except
+// for the small steps pages wait for.
+func (a *App) restUpgrade(ctx context.Context, background *backgroundGroup) {
+	if a.db == nil || store.DialectOf(a.db) != store.SQLite || a.opts.fixtureFakeClock {
+		return
+	}
+	goOn := store.RestOnlineUpgrade(ctx, a.db)
+	background.run(ctx, "upgrade head start", func(ctx context.Context) {
+		timer := time.NewTimer(upgradeHeadStart)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+		case <-timer.C:
+			goOn()
+		}
+	})
+}
+
+// Give serving upgrade work its own cancellation so it can yield before
+// the rest of shutdown waits for HTTP, clients or component joins.
+func (a *App) startUpgradeWorkers(ctx context.Context, background *backgroundGroup) context.CancelFunc {
+	ctx, stop := context.WithCancel(ctx)
+	a.watchStop.mu.Lock()
+	if a.watchStop.stopping {
+		stop()
+	} else {
+		a.watchStop.stopUpgrade = stop
+	}
+	a.watchStop.mu.Unlock()
+	a.restUpgrade(ctx, background)
+	background.run(ctx, "upgrade work", a.runUpgradeWork)
+	background.run(ctx, "online work", a.serveOnlineWork)
+	return stop
+}
+
 // runUpgradeWork is owned by the server's shutdown group. A separate
 // sampler keeps session enumeration out of the SQLite page-cache callback.
 //
-// It finishes what an upgrade left for after listening, in this order: the
-// copy of the database from before the upgrade (backfills wait for it), the
-// indexes the online upgrade and the client sort need, and the integrity
-// check. Backfills themselves run in serveOnlineWork.
+// It finishes what an upgrade left for after listening: the copy of the
+// database from before the upgrade (backfills wait for it), then it hands the
+// client sort indexes to the online work queue once the catalogue can take
+// them, reports the end of the online upgrade, rebuilds the indexes the
+// database lacks once nothing of the upgrade is left (on every start), and
+// runs the integrity check once the server is quiet. Every backfill and index build is online work
+// (serveOnlineWork): none of it waits for a quiet server, and no client
+// interrupts it.
 func (a *App) runUpgradeWork(ctx context.Context) {
 	if a.db == nil || store.DialectOf(a.db) != store.SQLite {
 		return
 	}
 	path := filepath.Join(a.opts.DataDir, "ether.db")
 	if store.UpgradeSnapshotPending(ctx, a.db) {
-		// Reading the file competes with nothing a client waits for, and
-		// the rest of the upgrade cannot start before it is done.
-		if err := store.FinishUpgradeSnapshot(ctx, a.db); err != nil {
+		// It begins after upgradeHeadStart, and the rest of the upgrade
+		// cannot start before it is done.
+		// A copy that cannot be written is given up and logged, and the
+		// upgrade goes on without it: so does the rest of this work, the
+		// start's missing-index pass included. Only a server that is
+		// stopping leaves it for the next start.
+		if err := store.FinishUpgradeSnapshot(ctx, a.db); err != nil && ctx.Err() != nil {
 			return
 		}
 	}
-	online := store.OnlineUpgrade(ctx, a.db)
-	if !store.MigrationScanPending(path) && !a.catalog.ClientSortPending() && !online.Pending() {
-		return
+	upgrading := store.OnlineUpgrade(ctx, a.db).Pending()
+	if !upgrading && a.availability != nil {
+		a.availability.WakeSeasonRevisits()
 	}
-	upgrading := online.Pending()
-	var starved time.Time
-	for ctx.Err() == nil {
-		quiet, ok := a.waitUpgradeIdle(ctx, &starved)
-		if !ok {
-			return
-		}
-		if store.OnlineIndexPending(ctx, a.db) {
-			err := a.buildUpgradeIndexes(ctx, quiet, func(build context.Context) error {
-				return store.BuildOnlineIndexes(build, a.db)
-			})
-			if ctx.Err() != nil {
-				return
+	scan := store.MigrationScanPending(path)
+	repaired := false
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	idle := 0
+	problem := ""
+	lastProgress := time.Now()
+	var lastSpaceError string
+	for {
+		if upgrading {
+			status := store.OnlineUpgrade(ctx, a.db)
+			problem = a.reportUpgradeProblem(problem, upgradeProblem(status, store.OnlineTableSwaps(ctx, a.db)))
+			if status.Pending() && time.Since(lastProgress) >= 30*time.Second {
+				lastProgress = time.Now()
+				a.publishDashboard()
 			}
-			if err != nil {
-				if !errors.Is(err, context.Canceled) && !errors.Is(err, store.ErrWriteGateBusy) {
-					a.log.Warn("database: will retry upgrade indexes", "err", err)
-				}
-				continue
-			}
-			starved = time.Time{}
 		}
-		online = store.OnlineUpgrade(ctx, a.db)
-		if upgrading && !online.Pending() {
+		if upgrading && !store.OnlineUpgrade(ctx, a.db).Pending() {
 			upgrading = false
-			a.log.Info("database: the upgrade finished in the background", "steps", online.Steps)
+			problem = a.reportUpgradeProblem(problem, "")
+			a.log.Info("database: the upgrade finished in the background", "steps", store.OnlineUpgrade(ctx, a.db).Steps)
 			// The console drops its progress line now rather than at its next poll.
 			a.publishDashboard()
 			// New tables and indexes are planned with real statistics from
 			// the next maintenance pass rather than from defaults.
 			a.catalog.WakePlannerStats()
-		}
-		if !quiet {
-			// Only the upgrade's own indexes are built while clients are
-			// active; the optional work below waits for a quiet server.
-			continue
-		}
-		if a.catalog.ClientSortPending() && a.catalog.TierMigrationDone(ctx) {
-			err := a.buildUpgradeIndexes(ctx, true, a.catalog.BuildClientSortIndexes)
-			if ctx.Err() != nil {
-				return
-			}
-			if err != nil {
-				if !errors.Is(err, context.Canceled) && !errors.Is(err, store.ErrWriteGateBusy) {
-					a.log.Warn("database: will retry client sort indexes", "err", err)
-				}
-				continue
+			if a.availability != nil {
+				a.availability.WakeSeasonRevisits()
 			}
 		}
-		if !store.MigrationScanPending(path) {
-			if a.catalog.ClientSortPending() || online.Pending() {
-				continue
-			}
+		if err := a.catalog.LoadTitleIndexes(ctx); err != nil && ctx.Err() == nil {
+			a.log.Warn("catalog: read the title indexes", "err", err)
+		}
+		if !repaired && !upgrading && !a.upgradeSpacePending.Load() {
+			// The schema is the one this release describes: the indexes
+			// the database should have and lacks are rebuilt, on every
+			// start, as on PostgreSQL (runDeferredPostgresIndexes).
+			repaired = true
+			a.repairMissingIndexes()
+		}
+		if !upgrading && !scan && !a.upgradeSpacePending.Load() {
 			return
 		}
-		if !a.integrityChecking.CompareAndSwap(false, true) {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+		if store.OnlineUpgrade(ctx, a.db).Pending() {
+			idle = 0
+			continue
+		}
+		if a.upgradeSpacePending.Load() {
+			idle = 0
+			if err := a.releaseUpgradeSpace(ctx, path); err != nil && ctx.Err() == nil {
+				if detail := err.Error(); detail != lastSpaceError {
+					a.log.Warn("database: will retry returning space after the upgrade", "err", err)
+					lastSpaceError = detail
+				}
+			} else {
+				lastSpaceError = ""
+			}
+			continue
+		}
+		if !scan {
+			continue
+		}
+		// Once the upgrade is complete, wait for thirty quiet seconds before
+		// opening a full-file read snapshot.
+		if a.sqliteReadGate.ClientBusy() || a.activeSessionCount() > 0 {
+			idle = 0
+			continue
+		}
+		if idle++; idle < 30 || !a.integrityChecking.CompareAndSwap(false, true) {
 			continue
 		}
 		result, err := a.checkUpgrade(ctx, path)
 		a.integrityChecking.Store(false)
+		idle = 0
 		if ctx.Err() != nil {
 			return
 		}
@@ -101,7 +170,8 @@ func (a *App) runUpgradeWork(ctx context.Context) {
 			continue
 		}
 		a.recordIntegrity(result)
-		if !result.OK || (!a.catalog.ClientSortPending() && !online.Pending()) {
+		scan = store.MigrationScanPending(path)
+		if !result.OK {
 			return
 		}
 	}
@@ -116,46 +186,16 @@ func (a *App) serveOnlineWork(ctx context.Context) {
 	store.ServeOnlineWork(ctx, a.db, func(work string, err error) {
 		if !errors.Is(err, context.Canceled) && !errors.Is(err, store.ErrWriteGateBusy) {
 			a.log.Warn("database: will retry online work", "work", work, "err", err)
+			// A step of an upgrade that fails shows in the console now.
+			a.publishDashboard()
 		}
 	})
 }
 
-// An upgrade that needs an index to finish does not wait for a quiet server
-// for ever. After this long it builds that index while clients are active;
-// a foreground writer still interrupts the build.
-const upgradeIndexPatience = 10 * time.Minute
-
-// waitUpgradeIdle returns once the server has been quiet for thirty seconds
-// (quiet), or once an index the online upgrade is ready for has waited
-// upgradeIndexPatience since starved. ok is false when ctx ended.
-func (a *App) waitUpgradeIdle(ctx context.Context, starved *time.Time) (quiet, ok bool) {
-	ticker := time.NewTicker(time.Second)
-	defer ticker.Stop()
-	idle := 0
-	for idle < 30 {
-		select {
-		case <-ctx.Done():
-			return false, false
-		case now := <-ticker.C:
-			if a.sqliteReadGate.ClientBusy() || a.activeSessionCount() > 0 {
-				idle = 0
-			} else {
-				idle++
-			}
-			switch {
-			case !store.OnlineIndexPending(ctx, a.db):
-				*starved = time.Time{}
-			case starved.IsZero():
-				*starved = now
-			case now.Sub(*starved) >= upgradeIndexPatience:
-				return false, true
-			}
-		}
-	}
-	return true, true
-}
-
 func (a *App) checkUpgrade(ctx context.Context, path string) (store.Integrity, error) {
+	if a.databaseIntegrityDeferred(ctx) {
+		return store.Integrity{}, errIntegrityDeferred
+	}
 	scan, cancel := context.WithCancel(ctx)
 	var playing atomic.Bool
 	done := make(chan struct{})
@@ -176,41 +216,33 @@ func (a *App) checkUpgrade(ctx context.Context, path string) (store.Integrity, e
 	return store.CheckUpgrade(scan, a.db, path, func() bool { return playing.Load() || a.sqliteReadGate.ClientBusy() })
 }
 
-// Each analysed index commits independently. With yield, client reads and
-// playback stop the pass; queued foreground writers always interrupt the
-// current index.
-func (a *App) buildUpgradeIndexes(ctx context.Context, yield bool, work func(context.Context) error) error {
-	build, cancel := context.WithCancel(ctx)
-	defer cancel()
-	done := make(chan struct{})
-	if yield {
-		defer a.sqliteReadGate.WatchIndexBuild(cancel)()
-		go func() {
-			defer close(done)
-			ticker := time.NewTicker(250 * time.Millisecond)
-			defer ticker.Stop()
-			for {
-				select {
-				case <-build.Done():
-					return
-				case <-ticker.C:
-					if a.activeSessionCount() > 0 {
-						cancel()
-						return
-					}
-				}
-			}
-		}()
+// upgradeProblem says why the online upgrade is not getting anywhere, "" when
+// it is: no turn of its work has succeeded for a long time (store's
+// upgradeStallAfter), or a table's rebuild keeps starting over because
+// something changes the table under it.
+func upgradeProblem(status store.OnlineUpgradeStatus, swaps []store.TableSwapStats) string {
+	if status.Stalled > 0 {
+		return fmt.Sprintf("the database upgrade has made no progress for %s (%d of %d steps done)", status.Stalled.Round(time.Minute), status.Done, status.Steps)
+	}
+	for _, swap := range swaps {
+		if swap.Restarts >= store.SwapRestartsProblem {
+			return fmt.Sprintf("the database upgrade's rebuild of %s has started over %d times", swap.Table, swap.Restarts)
+		}
+	}
+	return ""
+}
+
+// reportUpgradeProblem logs and raises a problem when it begins or changes,
+// clears it when it ends, and returns the problem now reported.
+func (a *App) reportUpgradeProblem(reported, problem string) string {
+	if problem == reported {
+		return reported
+	}
+	if problem != "" {
+		a.log.Warn("database: "+problem, "component", "database_upgrade")
+		a.observeSystemHealth("database_upgrade", "degraded", problem)
 	} else {
-		close(done)
+		a.observeSystemHealth("database_upgrade", "ok", "the database upgrade is making progress")
 	}
-	var err error
-	store.RunUpgradeIO(func() { err = work(build) })
-	stopped := build.Err()
-	cancel()
-	<-done
-	if stopped != nil {
-		return stopped
-	}
-	return err
+	return problem
 }

@@ -455,6 +455,7 @@ func (s *Service) searchSplitLabels(ctx context.Context, req core.SearchRequest,
 func (s *Service) keepSeasonSplit(req core.SearchRequest, results []core.Release, write *searchWrite) {
 	key := searchCacheKey(req)
 	changed := false
+	var joined []core.Release
 	s.mu.Lock()
 	if e, ok := s.searchCache[key]; ok && !e.forgotten && !write.forgotten {
 		merged := slices.Clone(e.results)
@@ -476,10 +477,14 @@ func (s *Service) keepSeasonSplit(req core.SearchRequest, results []core.Release
 		if changed {
 			e.results = merged
 			s.searchCache[key] = e
+			if e.completeForVersionSlots() {
+				joined = merged
+			}
 		}
 	}
 	s.mu.Unlock()
 	if changed {
+		s.unionReleaseSet(req.ItemKey, joined)
 		s.InvalidateDetailVariants()
 	}
 }

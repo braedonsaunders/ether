@@ -26,7 +26,7 @@ func (s *Service) submitShelfWork(libraries ...core.LibraryID) {
 	}
 	d := store.DialectOf(s.db)
 	for _, library := range libraries {
-		store.SubmitOnlineWork(s.db, shelfWorkKey(library), shelfLibraryStep(d, library))
+		store.SubmitHomeOnlineWork(s.db, shelfWorkKey(library), shelfLibraryStep(d, library))
 	}
 }
 
@@ -188,7 +188,7 @@ func resumeShelfWork(ctx context.Context, db *sql.DB) error {
 	libraries = append(libraries, marked...)
 	slices.Sort(libraries)
 	for _, library := range slices.Compact(libraries) {
-		store.SubmitOnlineWork(db, shelfWorkKey(library), shelfLibraryStep(d, library))
+		store.SubmitHomeOnlineWork(db, shelfWorkKey(library), shelfLibraryStep(d, library))
 	}
 	return nil
 }

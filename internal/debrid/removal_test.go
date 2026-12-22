@@ -278,8 +278,8 @@ func TestRemovalDecisions(t *testing.T) {
 		veto          string
 	}{
 		{config.DebridRealDebrid, reasonUncachedTrial, originCreated, proofStrong, true, true, ""},
-		{config.DebridAllDebrid, reasonUncachedTrial, originCreated, proofPartial, true, true, ""},
-		{config.DebridTorBox, reasonUncachedTrial, originCreated, proofPartial, true, true, ""},
+		{config.DebridAllDebrid, reasonUncachedTrial, originCreated, proofPartial, false, false, ""},
+		{config.DebridTorBox, reasonUncachedTrial, originCreated, proofPartial, false, false, ""},
 		{config.DebridTorrin, reasonUncachedTrial, originCreated, proofStrong, true, true, ""},
 		{config.DebridDebridLink, reasonUncachedTrial, originUnknown, proofNone, false, false, ""},
 		{config.DebridOffcloud, reasonUncachedTrial, originUnknown, proofNone, false, false, ""},
@@ -421,13 +421,13 @@ func TestRemovalSharedTrial(t *testing.T) {
 }
 
 func TestRemovalProofAtDecision(t *testing.T) {
-	scope := claimTestScope(store.OpenTest(t), config.DebridTorBox, true)
+	scope := claimTestScope(store.OpenTest(t), config.DebridRealDebrid, true)
 	a := scope.begin()
 	a.send(t.Context())
 	a.ack(claimAnswer{itemID: "T1", itemKind: itemTorrent})
 	flushClaims(t, scope.w)
 	release := stallWriter(t, scope.w)
-	a.prove(originCreated, proofPartial, nil)
+	a.prove(originCreated, proofStrong, nil)
 	check := func(id string, age time.Duration, want bool) {
 		t.Helper()
 		scope.now = func() time.Time { return claimTestNow.Add(age) }
@@ -488,7 +488,7 @@ func TestRemovalLostAck(t *testing.T) {
 		why                 string
 	}{
 		{config.DebridRealDebrid, originCreated, proofStrong, false, "proven trial"},
-		{config.DebridAllDebrid, originCreated, proofPartial, false, "proven trial"},
+		{config.DebridAllDebrid, originCreated, proofPartial, false, "proof not strong"},
 		{config.DebridTorBox, originUnknown, proofNone, true, "creation not committed"},
 	} {
 		t.Run(tc.kind, func(t *testing.T) {
@@ -519,7 +519,7 @@ func TestRemovalProofWrite(t *testing.T) {
 		why       string
 		committed bool
 	}{
-		{"written", 0, "proven trial", true},
+		{"written", 0, "proof not strong", true},
 		{"proof dropped", 3, "creation not committed", true},
 		{"row never saved", 1, "creation not committed", false},
 	} {
@@ -569,7 +569,7 @@ func TestRemovalProofWrite(t *testing.T) {
 		check("creation not committed")
 		proceed <- true
 		flushClaims(t, scope.w)
-		check("proven trial")
+		check("proof not strong")
 	})
 }
 

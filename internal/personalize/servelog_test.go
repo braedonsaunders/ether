@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 func (h *harness) flushServes() {
@@ -121,6 +122,28 @@ func TestServeLogCapturesAssemblyFeatures(t *testing.T) {
 	if n := h.count(`SELECT COUNT(*) FROM personalize_serves WHERE user_id = 99`); n != 0 {
 		t.Fatalf("unassembled page logged %d serves", n)
 	}
+}
+
+func TestRankerRefreshHasMaintenanceOrigin(t *testing.T) {
+	h := newHarness(t, func(o *Options) { o.Ranker.Disabled = true })
+	// Run a single refresh synchronously. None of the three exposure
+	// queries should disappear from accounting when no request owns it.
+	rs := &rankerState{db: h.db, statsDemand: make(chan struct{})}
+	e := &Engine{opts: h.e.opts, log: h.e.log, rk: rs}
+	census := store.StartCensus()
+	defer census.Stop()
+	close(rs.statsDemand)
+	e.wg.Add(1)
+	e.rankerLoop(t.Context())
+	for _, origin := range census.Origins() {
+		if origin.Origin == "personalize ranker maintenance" {
+			if origin.Unattributed || origin.Reads != 3 || origin.Writes != 0 {
+				t.Fatalf("ranker refresh counts: %+v", origin.CensusCounts)
+			}
+			return
+		}
+	}
+	t.Fatal("ranker maintenance missing from database census")
 }
 
 func TestRankerStatsRefreshPreservesPendingExposure(t *testing.T) {

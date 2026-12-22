@@ -44,7 +44,7 @@ func (m *Manager) guardDecode(spec *runSpec, release string) {
 	// The VCN 3 decoder can hang on a UHD Main10 VOD opening even at
 	// offset zero. Pick software decode before FFmpeg submits frames.
 	// The process watchdog cannot recover a wedged GPU.
-	if !spec.LiveInput && isUHDMain10HEVC(v) && amdVAAPIMain10Unsafe(vaapiDevice(spec.Accel)) {
+	if !spec.LiveInput && isUHDMain10HEVC(v) && spec.Features.drmGraphics(spec.Accel).main10Unsafe() {
 		spec.SoftwareDecode = true
 		return
 	}
@@ -65,6 +65,22 @@ func (m *Manager) guardDecode(spec *runSpec, release string) {
 func (s runSpec) vaapiLiveOpening() bool {
 	return s.LiveInput && s.Accel.Name == AccelVAAPI && s.Start == 0 &&
 		(s.LiveKeyframeInput || s.LiveKeyframeOpening && s.Info.Container == "mpegts")
+}
+
+// rememberUnsupportedSource records a hardware decoder's refusal of a source.
+// For a source whose chroma was only assumed to be 4:2:0 (its stored facts
+// carry codec and bit depth but no pixel format), the refusal most likely
+// means 4:2:2 or 4:4:4. It must not withdraw the format verdict that ordinary
+// 4:2:0 sources share, so the release alone starts in software from then on.
+func (m *Manager) rememberUnsupportedSource(spec runSpec, release string) {
+	v := spec.Info.Video()
+	if !sourceChromaAssumed(spec.Accel, v) {
+		spec.Features.rememberUnsupportedDecode(spec.Accel, v)
+		return
+	}
+	if release != "" {
+		m.softwareDecodeReleases.Store(release, struct{}{})
+	}
 }
 
 func (m *Manager) recordDecodeFallback(log *slog.Logger, spec runSpec, session, release, reason, line string) {

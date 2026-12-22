@@ -215,6 +215,12 @@ func (p *accountPacer) writeAnswer(ctx context.Context, key answerKey, a learned
 	if key.hash == "" || len(key.hash) > 128 {
 		return
 	}
+	credential, _ := ctx.Value(providerResponseCredentialKey{}).(string)
+	if providerCredentialEcho(credential, a.torrentID) || slices.ContainsFunc(a.files, func(f answerFile) bool {
+		return providerCredentialEcho(credential, f.ID) || providerCredentialEcho(credential, f.Path)
+	}) {
+		return
+	}
 	switch a.verdict {
 	case answerCached:
 		a.expires = now.Add(24 * time.Hour)
@@ -676,6 +682,11 @@ func (p *accountPacer) acquireLocked(ctx context.Context, req AcquireRequest, no
 	}
 	req.selectedFiles = func(raw []File) { files = answerFiles(raw) }
 	got, err := acquire(ctx, req)
+	credential, _ := ctx.Value(providerResponseCredentialKey{}).(string)
+	if got != nil && providerCredentialEcho(credential, got.TorrentID) ||
+		providerCredentialEcho(credential, pendingTorrent(err)) {
+		return nil, errProviderCredentialEcho
+	}
 	keepNoteAnswer(ctx, err) // as the provider answered, before the rewrites below
 	var untracked *untrackedPending
 	_, queued := pendingQueue(err)

@@ -13,6 +13,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/handles/capability"
+	"github.com/braedonsaunders/ether/internal/langtag"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -90,7 +91,7 @@ func (s *sourceOffers) selectOffer(ctx context.Context, tx *sql.Tx, scope fronte
 	}
 	if target.DetailSource != "" {
 		kind, reference, revision = "detail", normalizeDetailSource(target.DetailSource), target.ETag
-		if reference == "" || revision == "" || len(revision) > 512 || target.ListedRelease != "" {
+		if reference == "" || revision == "" || len(revision) > 512 || target.ListedRelease != "" || target.EstimatedAudio != "" {
 			return offerSelector{}, 0, core.ErrNotFound
 		}
 		if strings.HasPrefix(reference, detailSourceTokenPrefix) {
@@ -129,6 +130,7 @@ func (s *sourceOffers) selectOffer(ctx context.Context, tx *sql.Tx, scope fronte
 		if err != nil {
 			return offerSelector{}, 0, err
 		}
+		listed := ""
 		item, expires = int64(target.Item), until
 		if versionExpires != 0 {
 			expires = min(expires, versionExpires)
@@ -142,8 +144,17 @@ func (s *sourceOffers) selectOffer(ctx context.Context, tx *sql.Tx, scope fronte
 			}
 			// Include the advertised release in the identity so reranking issues a new ID
 			// and leaves the previous offer usable until it expires.
-			reference += "|" + target.ListedRelease
+			listed = "|" + target.ListedRelease
 		}
+		// The audio list is part of the identity too: once the version is
+		// probed it gets a new ID, and the previous one keeps its meaning.
+		if target.EstimatedAudio != "" {
+			if !validEstimatedAudio(target.EstimatedAudio) {
+				return offerSelector{}, 0, core.ErrNotFound
+			}
+			reference += "~" + target.EstimatedAudio
+		}
+		reference += listed
 	}
 	if core.RatingKey(item) != target.Item {
 		return offerSelector{}, 0, core.ErrNotFound
@@ -218,7 +229,8 @@ func (s *sourceOffers) IssueListedSourceOffers(ctx context.Context, scope fronte
 			continue
 		}
 		target := frontend.SourceOfferTarget{Item: item,
-			VersionHandle: encodeVersionHandle(handles.key, s.protocol, versionClaims{item: item, release: version.ID, week: week})}
+			VersionHandle:  encodeVersionHandle(handles.key, s.protocol, versionClaims{item: item, release: version.ID, week: week}),
+			EstimatedAudio: frontend.EstimatedAudioLanguages(version.Media)}
 		if version.ReleaseID != version.ID && !strings.HasPrefix(version.ReleaseID, frontend.VersionSelectorPrefix) {
 			target.ListedRelease = version.ReleaseID
 		}
@@ -273,9 +285,23 @@ func (s offerSelector) target(item core.RatingKey) frontend.SourceOfferTarget {
 	if s.kind == "detail" {
 		out.DetailSource, out.ETag = s.reference, s.revision
 	} else {
-		out.VersionHandle, out.ListedRelease, _ = strings.Cut(s.reference, "|")
+		var version string
+		version, out.ListedRelease, _ = strings.Cut(s.reference, "|")
+		out.VersionHandle, out.EstimatedAudio, _ = strings.Cut(version, "~")
 	}
 	return out
+}
+
+func validEstimatedAudio(languages string) bool {
+	if len(languages) > 512 {
+		return false
+	}
+	for _, language := range strings.Split(languages, ",") {
+		if language == "" || langtag.CanonicalBCP47(language) != language {
+			return false
+		}
+	}
+	return true
 }
 
 func sourceOfferDigest(id string) string {

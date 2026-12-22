@@ -4,6 +4,8 @@ import (
 	"context"
 	"sort"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/core"
 )
 
 // Usage is the Live TV console's live picture: who is watching which
@@ -18,8 +20,11 @@ type Usage struct {
 
 // ChannelUsage is one channel being watched.
 type ChannelUsage struct {
-	ChannelID string `json:"channelId"`
-	Viewers   int    `json:"viewers"`
+	ChannelID          string `json:"channelId"`
+	Viewers            int    `json:"viewers"`
+	PictureHeight      int    `json:"pictureHeight,omitempty"`
+	PictureBitrateKbps int    `json:"pictureBitrateKbps,omitempty"`
+	PictureReason      string `json:"pictureReason,omitempty"`
 }
 
 // SourceUsage is one source's provider connections and stream starts.
@@ -50,8 +55,20 @@ func (s *Service) LiveUsage(_ context.Context) (Usage, error) {
 	}
 	s.mu.Unlock()
 	u.Viewers = len(viewers)
+	// The pipeline can land independently of the Console projection.
+	pictures, _ := any(s).(interface {
+		ChannelPicture(string) (core.ChannelPicture, bool)
+	})
 	for id, vs := range byChannel {
-		u.Watching = append(u.Watching, ChannelUsage{ChannelID: id, Viewers: len(vs)})
+		row := ChannelUsage{ChannelID: id, Viewers: len(vs)}
+		if pictures != nil {
+			if picture, running := pictures.ChannelPicture(id); running && picture.Height > 0 {
+				row.PictureHeight = picture.Height
+				row.PictureBitrateKbps = picture.BitrateKbps
+				row.PictureReason = picture.Reason
+			}
+		}
+		u.Watching = append(u.Watching, row)
 	}
 	sort.Slice(u.Watching, func(i, j int) bool {
 		if u.Watching[i].Viewers != u.Watching[j].Viewers {

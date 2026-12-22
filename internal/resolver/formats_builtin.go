@@ -223,9 +223,15 @@ func languageFormats(info core.ReleaseInfo, sourceLang string, prefs []string, o
 		}
 	}
 	for _, l := range info.SubtitleLanguages {
+		lang := releaseparse.LanguageName(l)
 		matched := false
 		for _, pref := range prefs {
-			matched = matched || releaseparse.LanguageMatch(l, pref) == releaseparse.LanguageExactMatch
+			match := releaseparse.LanguageMatch(lang, pref)
+			// Generic French subtitle tags such as VOSTFR cover both French preferences.
+			if match == releaseparse.LanguageExactMatch || (match == releaseparse.LanguageBaseMatch && lang == "french") {
+				matched = true
+				break
+			}
 		}
 		if matched {
 			out = append(out, core.FormatPreferredSubtitles)

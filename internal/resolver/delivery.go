@@ -249,20 +249,23 @@ func mbps(bitsPerSecond float64) string {
 
 // ChannelSourceAllowed applies the hard channel source envelope first.
 // Recent source stalls can reject an encode inside the envelope.
-func (s *Service) ChannelSourceAllowed(r core.Release, caps core.ClientCaps, title *core.Title) bool {
+func (s *Service) ChannelSourceAllowed(ctx context.Context, r core.Release, caps core.ClientCaps, title *core.Title) bool {
 	if caps.BroadcastBitrateKbps <= 0 {
 		return true
 	}
-	if probe, ok := s.probedMediaFor(r); ok {
+	if probe, ok := s.probedMediaIn(ctx, r); ok {
+		if caps.PreloadsChannelSource() && probe.Video() != nil && !releasepolicy.ChannelPreloadMediaAllowed(r, "", probe, caps) {
+			return false
+		}
 		r.Info.Stereo3D = releaseparse.StereoLayout(r, "", probe)
 	}
-	if title == nil || title.Runtime <= 0 || !releasepolicy.ChannelSourceAllowed(r, title.Runtime, caps.BroadcastBitrateKbps) {
+	if title == nil || !releasepolicy.ChannelSourceAllowed(r, title.Runtime, caps) {
 		return false
 	}
 	// Pack and direct-link listings may not have an individual file size.
 	// Playback rechecks this gate with the selected file before admission.
-	if r.Size <= 0 {
-		return true
+	if r.Size <= 0 || title.Runtime <= 0 {
+		return caps.PreloadsChannelSource() || title.Runtime > 0
 	}
 	required := float64(r.Size) / title.Runtime.Seconds()
 	now := s.now()

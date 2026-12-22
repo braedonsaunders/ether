@@ -11,6 +11,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/perftrace"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -178,7 +179,7 @@ func (s *PlayQueues) Expire(now time.Time, ttl time.Duration) {
 	}
 	if s.cl != nil {
 		// Idempotent on every node; no leader needed.
-		ctx, cancel := context.WithTimeout(context.Background(), playQueueDBTimeout)
+		ctx, cancel := context.WithTimeout(perftrace.WithOrigin(context.Background(), "plex play queue expiry"), playQueueDBTimeout)
 		defer cancel()
 		expired, err := hasExpiredPlayQueues(ctx, s.cl.DB, cutoff)
 		if err == nil && expired {

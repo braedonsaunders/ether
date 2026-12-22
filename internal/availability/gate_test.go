@@ -548,7 +548,7 @@ func TestEpisodeAirTime2000OpensWithin30mAfter2200Upload(t *testing.T) {
 	}
 }
 
-func TestRetryScheduleDueOrderAndPerTypeModeFor(t *testing.T) {
+func TestPerTypeModeFor(t *testing.T) {
 	// 1. Per-type ModeFor behavior.
 	cfg := config.Availability{Mode: config.ModePlayable}
 	if cfg.ModeFor("movie") != config.ModePlayable || cfg.ModeFor("show") != config.ModePlayable || cfg.ModeFor("episode") != config.ModePlayable {
@@ -558,46 +558,6 @@ func TestRetryScheduleDueOrderAndPerTypeModeFor(t *testing.T) {
 	cfg.ShowMode = config.ModeImmediate
 	if cfg.ModeFor("movie") != config.ModeDigital || cfg.ModeFor("show") != config.ModeImmediate || cfg.ModeFor("episode") != config.ModeImmediate {
 		t.Fatalf("per-type ModeFor wrong: movie=%s show=%s ep=%s", cfg.ModeFor("movie"), cfg.ModeFor("show"), cfg.ModeFor("episode"))
-	}
-
-	// 3. Partial index returns due rows in priority DESC, next_check ASC order.
-	x := setup(t)
-	ctx := t.Context()
-	nowTS := x.now.Unix()
-	rows := []struct {
-		key  core.RatingKey
-		next int64
-		prio float64
-	}{
-		{core.MovieKey(10), nowTS - 60, 10},
-		{core.MovieKey(20), nowTS, 500},       // higher priority wins
-		{core.MovieKey(30), nowTS - 120, 500}, // earlier next_check breaks ties
-		{core.MovieKey(40), 0, 9999},          // next_check=0 excluded from partial index
-		{core.MovieKey(50), nowTS + 60, 9999}, // future next_check excluded
-	}
-	for _, r := range rows {
-		if _, err := x.s.db.ExecContext(ctx, `INSERT INTO availability_title_checks(rating_key,kind,checked_at,next_check,anchor_ts,window_end_ts,priority,state) VALUES(?,?,?,?,?,?,?,'searching')`,
-			int64(r.key), "movie", nowTS-300, r.next, nowTS-3600, nowTS+86400, r.prio); err != nil {
-			t.Fatal(err)
-		}
-	}
-	q := `SELECT rating_key FROM availability_title_checks WHERE next_check>0 AND next_check<=? ORDER BY priority DESC,next_check ASC LIMIT 10`
-	res, err := x.s.db.QueryContext(ctx, q, nowTS)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var got []core.RatingKey
-	for res.Next() {
-		var k int64
-		if err := res.Scan(&k); err != nil {
-			t.Fatal(err)
-		}
-		got = append(got, core.RatingKey(k))
-	}
-	res.Close()
-	want := []core.RatingKey{core.MovieKey(30), core.MovieKey(20), core.MovieKey(10)}
-	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] || got[2] != want[2] {
-		t.Fatalf("due order = %v, want %v", got, want)
 	}
 }
 
@@ -663,8 +623,6 @@ func TestScale50kBrowseIndexPlanAndIdleTickCost(t *testing.T) {
 	nowTS := x.now.Unix()
 	relBase := x.now.Add(-30 * 24 * time.Hour).Unix()
 	nextCheckVerified := x.now.Add(6 * time.Hour).Unix()
-	nextRetryFuture := x.now.Add(12 * time.Hour).Unix()
-	windowEnd := x.now.Add(30 * 24 * time.Hour).Unix()
 	movieKeyBase := int64(core.MovieKey(0))
 
 	seedStart := time.Now()
@@ -705,16 +663,6 @@ SELECT ?,?+i,?,'f',? FROM seq`,
 		t.Fatal(err)
 	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO availability_gate_policy(policy,seeded_at) VALUES(?,?) ON CONFLICT(policy) DO NOTHING`, gp, nowTS); err != nil {
-		tx.Rollback()
-		t.Fatal(err)
-	}
-	if _, err := tx.ExecContext(ctx, `
-WITH RECURSIVE seq(i) AS (
-  SELECT 1 UNION ALL SELECT i+1 FROM seq WHERE i<?
-)
-INSERT INTO availability_title_checks(rating_key,kind,checked_at,next_check,anchor_ts,window_end_ts,priority,state,gate_policy)
-SELECT ?+i,'movie',?,CASE WHEN i<=? THEN 0 ELSE ? END,?+(i%86400),?,CAST(i AS REAL),CASE WHEN i<=? THEN 'found' ELSE 'none' END,? FROM seq`,
-		totalN, movieKeyBase, nowTS, evidencedN, nextRetryFuture, relBase, windowEnd, evidencedN, gp); err != nil {
 		tx.Rollback()
 		t.Fatal(err)
 	}
@@ -787,14 +735,6 @@ SELECT ?+i,'movie',?,CASE WHEN i<=? THEN 0 ELSE ? END,?+(i%86400),?,CAST(i AS RE
 	}
 	if !strings.Contains(browsePlan, "availability_gate_open_title") || !strings.Contains(browsePlan, "sqlite_autoindex_availability_gate_1") {
 		t.Fatalf("browse query did not use indexes for historical admissions and current closures:\n%s", browsePlan)
-	}
-
-	// Also verify due-retry query plan uses availability_title_checks_due partial index.
-	dueSQL := `SELECT rating_key,kind,anchor_ts,window_end_ts,priority FROM availability_title_checks WHERE next_check>0 AND next_check<=? ORDER BY priority DESC,next_check ASC LIMIT ?`
-	duePlan := queryPlanText(t, x, dueSQL, x.now.Unix(), 10)
-	t.Logf("Due-retry EXPLAIN QUERY PLAN:\n%s", duePlan)
-	if !strings.Contains(duePlan, "SEARCH") || !strings.Contains(duePlan, "availability_title_checks_due") {
-		t.Fatalf("due-retry query did not use availability_title_checks_due index:\n%s", duePlan)
 	}
 
 	// --- Proof 2: Idle 1-minute tick query stats & heap allocation budget (< 64 KB) ---

@@ -325,13 +325,32 @@ function statusCell(p: Play) {
   );
 }
 
+function sourceKindLabel(kind: Play["sourceKind"]): string {
+  switch (kind) {
+    case "usenet":
+      return t("Usenet");
+    case "torrent":
+      return t("Torrent");
+    default:
+      return "";
+  }
+}
+
 function RecordedTitle({ play }: { play: Play }) {
   const media = useTitle(play.pluginItem && play.ratingKey ? String(play.ratingKey) : undefined);
   const subtitle = media?.audiobookPart ? activityMediaSubtitle(media) : "";
   const connection = viewerConnectionFallback(play.qualityFallback);
+  const source = sourceKindLabel(play.sourceKind);
   return (
     <>
-      <p className="font-medium text-fg">{media?.audiobookPart ? media.title : play.title}</p>
+      <p className="font-medium text-fg">
+        <span>{media?.audiobookPart ? media.title : play.title}</span>
+        {source ? (
+          <Badge variant="secondary" className="ml-1.5 align-middle">
+            {source}
+          </Badge>
+        ) : null}
+      </p>
       {subtitle ? <p className="text-xs text-fg-muted">{subtitle}</p> : null}
       <p className="text-xs text-fg-muted">{play.username || t("Unknown viewer")}</p>
       {connection ? <p className="text-xs text-fg-muted">{connection}</p> : null}

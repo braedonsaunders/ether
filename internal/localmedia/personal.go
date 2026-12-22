@@ -240,21 +240,6 @@ func probeDuration(raw string) time.Duration {
 	return 0
 }
 
-// HasPersonalItems reports whether libraryID currently holds any personal video
-// items visible to ctx's viewer. One indexed probe.
-func (s *Service) HasPersonalItems(ctx context.Context, libraryID core.LibraryID) (bool, error) {
-	if s == nil || !libraryAllowed(ctx, libraryID) {
-		return false, nil
-	}
-	var one int
-	err := s.db.QueryRowContext(ctx,
-		`SELECT 1 FROM local_personal WHERE library_id=? LIMIT 1`, int64(libraryID)).Scan(&one)
-	if errors.Is(err, sql.ErrNoRows) {
-		return false, nil
-	}
-	return err == nil && one == 1, err
-}
-
 // CountPersonalItems counts the personal video leaves of libraryID visible to
 // ctx's viewer.
 func (s *Service) CountPersonalItems(ctx context.Context, libraryID core.LibraryID) (int, error) {
@@ -422,21 +407,6 @@ func (s *Service) ListPersonalDirectoryFiltered(ctx context.Context, libraryID c
 	})
 }
 
-// ListPersonalFolders lists personal subfolders under parentPath ("" for root),
-// optionally recursively across the folder subtree, paged in SQL.
-func (s *Service) ListPersonalFolders(ctx context.Context, libraryID core.LibraryID, parentPath string, recursive bool, limit, offset int) ([]PersonalFolder, int, error) {
-	page, err := s.browsePersonalPath(ctx, libraryID, PersonalBrowse{
-		Scope: parentPath, Folders: true, Recursive: recursive, Limit: limit, Offset: offset,
-	})
-	return page.Folders, page.FolderTotal, err
-}
-
-// ListPersonalVideos lists all personal video leaves of a library across every
-// folder, ordered by title or mtime descending, paged in SQL.
-func (s *Service) ListPersonalVideos(ctx context.Context, libraryID core.LibraryID, sortByMtimeDesc bool, limit, offset int) ([]PersonalItem, int, error) {
-	return s.ListPersonalSubtreeVideos(ctx, libraryID, "", sortByMtimeDesc, limit, offset)
-}
-
 // ListPersonalSubtreeVideos lists personal video leaves recursively under
 // parentPath ("" for the entire library), ordered by title or mtime descending.
 func (s *Service) ListPersonalSubtreeVideos(ctx context.Context, libraryID core.LibraryID, parentPath string, sortByMtimeDesc bool, limit, offset int) ([]PersonalItem, int, error) {
@@ -467,20 +437,40 @@ func (s *Service) browsePersonalPath(ctx context.Context, libraryID core.Library
 // ListRecentPersonal returns the most-recent personal video leaves of libraryID
 // ordered by file mtime descending (standing Recently added fallback when no
 // release date exists). Uses local_personal_mtime index.
-func (s *Service) ListRecentPersonal(ctx context.Context, libraryID core.LibraryID, limit int) ([]PersonalItem, error) {
+func (s *Service) ListRecentPersonal(ctx context.Context, libraryID core.LibraryID, limit int, excluded ...core.RatingKey) ([]PersonalItem, error) {
 	if s == nil || !libraryAllowed(ctx, libraryID) {
 		return nil, nil
 	}
 	limit, _ = normalizePersonalPageBounds(limit, 0)
+	args := []any{int64(libraryID)}
+	var ids []int64
+	for _, key := range excluded {
+		if id, ok := key.LocalFileID(); ok {
+			ids = append(ids, id)
+		}
+	}
+	var omit string
+	if len(ids) > 0 {
+		bind, err := json.Marshal(ids)
+		if err != nil {
+			return nil, err
+		}
+		keys := "SELECT value FROM json_each(?)"
+		if store.DialectOf(s.db) == store.Postgres {
+			keys = "SELECT CAST(value AS BIGINT) FROM json_array_elements_text(CAST(? AS JSON))"
+		}
+		omit = " AND p.file_id NOT IN (" + keys + ")"
+		args = append(args, string(bind))
+	}
 	return queryPersonalItems(ctx, s.db,
 		`SELECT p.file_id, f.root_id, p.library_id, p.parent_path, f.relpath, p.folder_chain, p.title, f.size, p.mtime, f.probe, COALESCE(pf.id, 0), f.mtime, f.key_volume, f.key_index,
 		COALESCE(f.identity_mtime,f.mtime), COALESCE(f.identity_volume,f.key_volume), COALESCE(f.identity_index,f.key_index)
 		FROM local_personal p
 		JOIN local_files f ON f.id=p.file_id
 		LEFT JOIN local_personal_folders pf ON pf.library_id=p.library_id AND pf.path=p.parent_path
-		WHERE p.library_id=?
+		WHERE p.library_id=?`+omit+`
 		ORDER BY p.mtime DESC, p.file_id DESC
-		LIMIT ?`, int64(libraryID), limit)
+		LIMIT ?`, append(args, limit)...)
 }
 
 // PersonalRecentByIDs hydrates just the personal video keys on a recent page.

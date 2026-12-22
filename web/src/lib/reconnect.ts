@@ -59,13 +59,12 @@ export function reconnect(state: ReconnectState, event: ReconnectEvent): Reconne
       return reconnectInit(event.baseline, event.waitForIdle, event.at);
     case "tick": {
       const since = state.stopObservedAt ?? state.since;
-      return {
-        ...state,
-        slow:
-          state.step !== "waiting" &&
-          !FINISHED.includes(state.step) &&
-          event.at - since > SLOW_AFTER_MS,
-      };
+      const slow =
+        state.step !== "waiting" &&
+        !FINISHED.includes(state.step) &&
+        event.at - since > SLOW_AFTER_MS;
+      // The same state when nothing changed, so a tick re-renders nothing.
+      return slow === state.slow ? state : { ...state, slow };
     }
     case "unreachable":
       if (state.step === "waiting" || state.step === "done") return state;

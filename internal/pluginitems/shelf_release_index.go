@@ -50,9 +50,9 @@ func shelfGenresAllBlocked(values, blocked []string) bool {
 // either database, and records the version when the fill is done; until then
 // the reader counts the items themselves.
 func (s *Service) shelfProjectionReady(ctx context.Context, version int) (bool, error) {
-	ready, err := store.Applied(ctx, s.db, shelfProjectionBackfill, version)
+	ready, err := s.catalogueApplied(ctx, shelfProjectionBackfill, version)
 	if err != nil || !ready || version != 1 {
 		return ready, err
 	}
-	return store.Applied(ctx, s.db, "plugin_shelf_projection_seek", 1)
+	return s.catalogueApplied(ctx, "plugin_shelf_projection_seek", 1)
 }

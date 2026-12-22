@@ -48,7 +48,7 @@ func (e *Engine) endCacheWrite(rel *release, id string) {
 	if e.cacheWriters[id]--; e.cacheWriters[id] == 0 {
 		delete(e.cacheWriters, id)
 	}
-	rel.refs--
+	rel.unrefLocked()
 	e.trimReleasesLocked()
 }
 

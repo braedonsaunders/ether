@@ -10,7 +10,8 @@ import (
 func init() {
 	const component = "emby_plugin_facet_ids"
 	store.RegisterAfter(component, "pluginitems", "frontend_compact_ids_emby_facet", "emby_catalog_facet_ids")
-	var seedRefs, sqliteTriggers, postgresTriggers []string
+	var sources []compactids.SeedSource
+	var sqliteTriggers, postgresTriggers []string
 	for _, facet := range []struct{ kind, fields string }{
 		{"genre", "('genre','genres','tag','tags')"},
 		{"musicgenre", "('genre','genres','tag','tags')"},
@@ -18,7 +19,8 @@ func init() {
 		{"tag", "('tag','tags')"},
 	} {
 		prefix := "'" + facet.kind + ":'||"
-		seedRefs = append(seedRefs, "SELECT "+prefix+"v_text AS ref FROM plugin_item_field_tally WHERE cnt>0 AND v_text<>'' AND field IN "+facet.fields)
+		sources = append(sources, compactids.SeedSource{Table: "plugin_item_field_tally", Order: "library_id,level,field,v_text",
+			Ref: prefix + "r.v_text", Where: "r.cnt>0 AND r.v_text<>'' AND r.field IN " + facet.fields})
 		ref := prefix + "NEW.v_text"
 		when := "NEW.cnt>0 AND NEW.v_text<>'' AND NEW.field IN " + facet.fields
 		name := "emby_plugin_facet_" + facet.kind
@@ -31,7 +33,12 @@ func init() {
 		postgresTriggers = append(postgresTriggers, "CREATE TRIGGER "+name+" AFTER INSERT ON plugin_item_field_tally"+
 			" FOR EACH ROW WHEN ("+when+") EXECUTE FUNCTION emby_catalog_allocate_facet('"+facet.kind+"','v_text');\n")
 	}
-	seed := compactids.SeedSQL("emby", "facet-named", strings.Join(seedRefs, " UNION ALL "))
+	// Seeding reads every tallied value, so it runs after the server
+	// listens. Until it reaches a value, the value is numbered when first
+	// published, or goes by its fallback ID.
+	const backfill = component + "_backfill"
+	seed := compactids.SeedPending("emby", "facet-named", backfill)
+	compactids.RegisterSeedBackfill(backfill, component, 1, "emby", "facet-named", sources)
 	store.Register(component, 1, seed+strings.Join(sqliteTriggers, ""))
 	store.RegisterDialect(component, 1, store.Postgres, seed+strings.Join(postgresTriggers, ""))
 }

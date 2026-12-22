@@ -16,6 +16,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/homepublish"
+	"github.com/braedonsaunders/ether/internal/perftrace"
 	"github.com/braedonsaunders/ether/internal/recommend"
 	"github.com/braedonsaunders/ether/internal/reqmemo"
 	"github.com/braedonsaunders/ether/internal/schedule"
@@ -148,7 +149,7 @@ func (e *Engine) worker(ctx context.Context) {
 				}
 			}
 		case id := <-e.queue:
-			if e.runModelFlight(ctx, id) {
+			if e.runModelFlight(perftrace.WithOrigin(ctx, "personalize model build"), id) {
 				// A busy viewer's follow-up takes its turn behind other viewers.
 				e.enqueueModel(id)
 			}
@@ -316,10 +317,16 @@ FROM personalize_plays WHERE user_id = ?`, userID, userID, userID).Scan(&watchRe
 		return nil, err
 	}
 	e.mu.Lock()
+	installed := false
 	if old := e.models[userID]; old == nil || old.version < m.version {
 		e.models[userID] = m
+		installed = true
 	}
 	e.mu.Unlock()
+	if installed {
+		// Home built without this model reported it as pending.
+		core.HomeWorkSettled()
+	}
 	e.log.Debug("personalize: model built", "user", userID, "rows", len(m.rows), "took", m.took,
 		"confidence", fmt.Sprintf("%.2f", m.taste.Confidence))
 	// Warm the shared ranking statistics before the build finishes. Publish
@@ -343,6 +350,12 @@ FROM personalize_plays WHERE user_id = ?`, userID, userID, userID).Scan(&watchRe
 }
 
 func (e *Engine) modelStale(m *userModel, now time.Time) bool {
+	// Keep serving the saved rows during the database upgrade. The next
+	// read can request a refresh once the upgrade finishes. Never replace
+	// a newer node's model just because its rules differ from ours.
+	if !m.publishedInputAt.IsZero() && m.rules < modelRules {
+		return !store.UpgradeProgress(e.ctx, e.opts.DB).Pending()
+	}
 	ttl := e.opts.ModelTTL
 	if m.degraded {
 		ttl = min(ttl, modelRetryDelay)
@@ -399,8 +412,8 @@ func (e *Engine) modelForPage(ctx context.Context, user *core.User, hc core.HubC
 		generic := e.readyGenericModel()
 		return generic, generic
 	}
-	e.loadPageModels(ctx, user.ID)
-	model, shared := e.selectPageModel(user, hc.Now, exclusions, needShared)
+	libraryRevision := e.loadPageModels(ctx, user.ID)
+	model, shared := e.selectPageModel(user, hc.Now, exclusions, needShared, libraryRevision)
 	if pending, ok := ctx.Value(pageFallbackObserverKey{}).(*atomic.Bool); ok && pending != nil && (model == nil || model.generic) {
 		pending.Store(true)
 	}
@@ -454,16 +467,19 @@ func (e *Engine) pageTasteModel(ctx context.Context, user *core.User, hc core.Hu
 // use their first personal model as soon as it is ready. During a policy
 // rebuild, keep the generic selection until the next minute.
 func (e *Engine) pageModelFor(user *core.User, at time.Time, exclusions string) (*userModel, *userModel) {
-	return e.selectPageModel(user, at, exclusions, true)
+	return e.selectPageModel(user, at, exclusions, true, 0)
 }
 
-func (e *Engine) selectPageModel(user *core.User, at time.Time, exclusions string, needShared bool) (*userModel, *userModel) {
+func (e *Engine) selectPageModel(user *core.User, at time.Time, exclusions string, needShared bool, libraryRevision uint64) (*userModel, *userModel) {
 	var rules int64
 	if e.opts.CatalogRulesRevision != nil {
 		rules = e.opts.CatalogRulesRevision(user)
 	}
 	minute := at.Unix() / 60
 	now := e.now()
+	sharedStale := func(shared *userModel) bool {
+		return shared == nil || shared.libraryRevision < libraryRevision || e.modelStale(shared, now)
+	}
 	libraryCatalogue := e.libraryCandidateSource().catalogue
 	e.mu.Lock()
 	e.users[user.ID] = *user
@@ -471,7 +487,7 @@ func (e *Engine) selectPageModel(user *core.User, at time.Time, exclusions strin
 		selected.minute == minute && selected.rules == rules && selected.exclusions == exclusions {
 		shared := e.models[genericID]
 		e.mu.Unlock()
-		if needShared && (shared == nil || e.modelStale(shared, now)) {
+		if (needShared || selected.model == nil || selected.model.generic) && sharedStale(shared) {
 			e.ensureModel(genericID)
 		}
 		return selected.model, selected.shared
@@ -493,7 +509,7 @@ func (e *Engine) selectPageModel(user *core.User, at time.Time, exclusions strin
 	if pending == nil && (m == nil || m.generic || e.modelStale(m, now)) {
 		e.ensureModel(user.ID)
 	}
-	if (needShared || m == nil || m.generic) && (shared == nil || e.modelStale(shared, now)) {
+	if (needShared || m == nil || m.generic) && sharedStale(shared) {
 		e.ensureModel(genericID)
 	}
 	return m, shared
@@ -506,9 +522,9 @@ func (e *Engine) PreparePageListing(ctx context.Context, viewer *core.User, at t
 	if err != nil {
 		return "", err
 	}
-	e.loadPageModels(ctx, viewer.ID)
+	libraryRevision := e.loadPageModels(ctx, viewer.ID)
 	needShared := e.planFor(ctx, viewer.ID, surfHome).usesSharedChart(viewer.ID, core.HubContext{Now: at}, "")
-	model, shared := e.selectPageModel(viewer, at, exclusions, needShared)
+	model, shared := e.selectPageModel(viewer, at, exclusions, needShared, libraryRevision)
 	_, intent := e.intentFor(viewer.ID, at)
 	revision := e.pageListingRevision(at, model, shared)
 	return revision + "." + strconv.FormatUint(intent, 36), nil
@@ -561,16 +577,21 @@ func (e *Engine) ModelReady(userID int64) bool {
 // waits for the viewer's own build instead.
 func (e *Engine) modelFor(ctx context.Context, user *core.User, wait bool) *userModel {
 	ctx = core.WithCatalogViewer(ctx, user)
-	e.loadPageModels(ctx, userID(user))
+	libraryRevision := e.loadPageModels(ctx, userID(user))
+	e.mu.Lock()
+	shared := e.models[genericID]
+	e.mu.Unlock()
+	if shared != nil && shared.libraryRevision < libraryRevision {
+		e.ensureModel(genericID)
+	}
 	if user == nil || user.ID <= 0 {
 		// Unidentified callers and the Home Designer's "Typical viewer"
 		// preview (user.ID == 0) have no personal history: serve the
 		// pre-warmed generic model instead of queuing a separate user 0 build.
 		e.mu.Lock()
 		g := e.models[genericID]
-		stale := g != nil && e.modelStale(g, e.now())
 		e.mu.Unlock()
-		if g != nil && !stale {
+		if g != nil && !e.modelStale(g, e.now()) {
 			return g
 		}
 		gf := e.ensureModel(genericID)
@@ -646,9 +667,8 @@ func (e *Engine) modelFor(ctx context.Context, user *core.User, wait bool) *user
 	if !revisionOK || (m != nil && e.opts.NotInterestedSnapshot != nil && m.preferenceSignature != signature) {
 		m = nil
 	}
-	stale := m != nil && e.modelStale(m, e.now())
 	e.mu.Unlock()
-	if m != nil && !stale {
+	if m != nil && !e.modelStale(m, e.now()) {
 		return m
 	}
 	f := e.ensureModel(user.ID)
@@ -756,14 +776,6 @@ func (e *Engine) scheduler(ctx context.Context) {
 			return
 		}
 	}
-	refreshStats := func() {
-		if ctx.Err() != nil {
-			return
-		}
-		if err := e.refreshViewerStats(ctx); err != nil && ctx.Err() == nil {
-			e.log.Warn("refresh viewer statistics", "err", err)
-		}
-	}
 	deadline := schedule.New(e.now(), e.opts.RefreshEvery)
 
 	lastPurge := time.Time{}
@@ -786,11 +798,7 @@ func (e *Engine) scheduler(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-wake:
-			var present bool
-			stamp, err := homepublish.Read(store.WithBackgroundDB(ctx), e.opts.DB, viewerStatsOutputKind, "", 0, &present)
-			if err == nil && (e.viewerStatsRepair.Swap(false) || !present || e.now().Sub(stamp.At) >= e.opts.RefreshEvery) {
-				refreshStats()
-			}
+			e.refreshViewerStatsIfNeeded(ctx)
 		case <-timer.C:
 			if ctx.Err() == nil && deadline.Remaining(e.now()) == 0 {
 				tick()
@@ -798,6 +806,23 @@ func (e *Engine) scheduler(ctx context.Context) {
 			}
 			timer.Reset(min(deadline.Remaining(e.now()), schedule.MaxWait))
 		}
+	}
+}
+
+// ViewerStats returns the published snapshot immediately. Only the scheduler
+// consumes the coalesced wake and checks whether another node refreshed it.
+func (e *Engine) refreshViewerStatsIfNeeded(ctx context.Context) {
+	ctx = perftrace.WithOrigin(ctx, "personalize viewer statistics")
+	var present bool
+	stamp, err := homepublish.Read(store.WithBackgroundDB(ctx), e.opts.DB, viewerStatsOutputKind, "", 0, &present)
+	if err != nil || ctx.Err() != nil {
+		return
+	}
+	if !e.viewerStatsRepair.Swap(false) && present && e.now().Sub(stamp.At) < e.opts.RefreshEvery {
+		return
+	}
+	if err := e.refreshViewerStats(ctx); err != nil && ctx.Err() == nil {
+		e.log.Warn("refresh viewer statistics", "err", err)
 	}
 }
 
@@ -863,7 +888,7 @@ func (e *Engine) buildModel(ctx context.Context, user core.User, generic bool) (
 	b.ctx = features
 	crowd, buzz := b.crowd().features(), b.buzz().scores()
 	m := &userModel{librarySource: librarySource, sharedGate: sharedGate, catalogRulesRevision: ruleRevision, user: user, generic: generic, taste: b.taste, rows: rows, fatigue: fatigue, builtAt: start, preferenceRevision: preferenceRevision, preferenceSignature: preferenceSignature,
-		degraded: b.sourceFailed || features.Err() != nil, crowd: crowd, buzz: buzz}
+		degraded: b.sourceFailed || features.Err() != nil, crowd: crowd, buzz: buzz, rules: modelRules}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -1300,6 +1325,7 @@ func (e *Engine) clearOwnerRows() {
 	}
 	e.layoutVer++
 	e.ownerVer++
+	e.ownerServed = false
 	e.mu.Unlock()
 	e.memoMu.Lock()
 	e.memo = map[memoKey]*memoEntry{}
@@ -1332,6 +1358,7 @@ func (e *Engine) clearViewerOwnerRows(viewerID int64) {
 	}
 	e.layoutVer++
 	e.ownerVer++
+	e.ownerServed = false
 }
 
 func (e *Engine) ownerViewerScope(user *core.User, pl *pagePlan) (prefix, viewerScope string) {
@@ -1397,6 +1424,7 @@ func (s ownerSources) key(id string) string {
 // any page, then rows the same page published for an earlier placed set,
 // while this placed set is loading.
 func (e *Engine) standInOwnerRowsLocked(prefix, day, prevDay, viewerScope string, placed []string, sources ownerSources) ([]core.CollectionRow, time.Time) {
+	e.ownerServed = true
 	byID := make(map[string]core.CollectionRow, len(placed))
 	atByID := make(map[string]time.Time, len(placed))
 	missing := make(map[string]bool, len(placed))
@@ -1550,9 +1578,20 @@ func (e *Engine) ownerRows(ctx context.Context, user *core.User, hc core.HubCont
 	if e.opts.Collections == nil || len(placed) == 0 {
 		return nil, 0
 	}
+	requests, scopeKey := e.ownerRowScopes(pl, user)
+	leadRead, _ := ctx.Value(homeLeadReadKey{}).(bool)
+	movieOverlap := plexMoviesSectionScope(ctx) && (AppPageKeysOnly(ctx) || leadRead)
+	if !wait && (core.LiveApp(ctx) == "vela" && core.LocalResponse(ctx) ||
+		movieOverlap && core.PublishedCollectionReads(ctx)) {
+		if rows, complete := e.materializedOwnerRows(ctx, user, section, placed, requests, model); complete {
+			// A materialized collection already has a shared publication and
+			// its own refresh schedule. Publishing a viewer's copy would move
+			// Home's revision while assembling the same saved members.
+			return rows, -1
+		}
+	}
 	prefix, scope := e.ownerScopeKey(user, pl)
 	_, viewerScope := e.ownerViewerScope(user, pl)
-	requests, scopeKey := e.ownerRowScopes(pl, user)
 	scope += scopeKey
 	var revisions map[string]string
 	if source, ok := e.opts.Collections.(interface {
@@ -1580,7 +1619,6 @@ func (e *Engine) ownerRows(ctx context.Context, user *core.User, hc core.HubCont
 	sources := e.ownerSourcesFor(user, revisions, requests)
 	day := hc.Now.Format("2006-01-02")
 	prevDay := hc.Now.AddDate(0, 0, -1).Format("2006-01-02")
-	leadRead, _ := ctx.Value(homeLeadReadKey{}).(bool)
 	cachedOnly := false
 	e.mu.Lock()
 	if pl.seasonalOnly != "" {
@@ -1665,6 +1703,39 @@ func (e *Engine) ownerRows(ctx context.Context, user *core.User, hc core.HubCont
 		}
 	}
 	return out, version
+}
+
+func (e *Engine) materializedOwnerRows(ctx context.Context, user *core.User, section core.MediaType, placed []string, scopes map[string]core.CollectionRowScopes, model *userModel) ([]*candRow, bool) {
+	reader, ok := e.opts.Collections.(interface {
+		LayoutMaterializedRow(context.Context, *core.User, string) (*core.CollectionRow, bool)
+	})
+	if !ok {
+		return nil, false
+	}
+	var taste *Taste
+	if model != nil {
+		taste = model.taste
+	}
+	var rows []*candRow
+	for _, id := range placed {
+		if strings.HasPrefix(id, seasonalTemplateRef) {
+			return nil, false
+		}
+		read := ctx
+		if scope := scopes[id]; scope.Select != nil {
+			read = core.WithCollectionRowScopes(read, scope)
+		}
+		row, complete := reader.LayoutMaterializedRow(read, user, id)
+		if !complete {
+			return nil, false
+		}
+		if row != nil {
+			if candidate := e.ownerCandidate(*row, section, taste); candidate != nil {
+				rows = append(rows, candidate)
+			}
+		}
+	}
+	return rows, true
 }
 
 func (g ownerGoodEntry) served() (core.CollectionRow, time.Time, bool) {
@@ -1773,7 +1844,19 @@ func (e *Engine) fetchOwnerRows(key string, sources ownerSources, user *core.Use
 		}
 	}
 	e.trimOwnerRowsLocked(key, sources, placed)
-	e.ownerVer++
+	e.ownerChangedLocked()
+}
+
+// ownerChangedLocked moves the owner-row version after new rows land in
+// memory, so screens and memo entries built from the old rows are rebuilt.
+// Rows no page has read since the version last moved cannot be in any of
+// them: a cold start loading the durable publication would otherwise
+// invalidate the very Home visit that loaded it. Caller holds e.mu.
+func (e *Engine) ownerChangedLocked() {
+	if e.ownerServed {
+		e.ownerVer++
+		e.ownerServed = false
+	}
 }
 
 func (e *Engine) publishOwnerRowLocked(key string, sources ownerSources, day string, attempt uint64, ent *ownerEntry, res fetchedOwnerRow) {

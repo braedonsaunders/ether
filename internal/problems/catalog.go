@@ -34,6 +34,7 @@ const (
 	TypeLiveProviderAuth     = "livetv.provider_auth"
 	TypeLiveProviderLimit    = "livetv.provider_limit"
 	TypeLiveGuide            = "livetv.guide"
+	TypeLiveUHDPaused        = "livetv.uhd_paused"
 	TypeLibrarySourceMissing = "library.source_missing"
 	TypeLibrarySync          = "library.sync"
 	TypeMetadata             = "library.metadata"
@@ -44,7 +45,9 @@ const (
 	TypeCacheFolder          = "cache.folder_unavailable"
 	TypeCacheFull            = "cache.full"
 	TypeDBSharedFolder       = "system.database_shared_folder"
+	TypeDatabaseMoveWaiting  = "system.database_move_waiting"
 	TypeDiskLow              = "system.disk_low"
+	TypeDatabaseReaderHeld   = "system.database_reader_held"
 	TypeNodeLost             = "cluster.node_lost"
 	TypeDatabase             = "cluster.database"
 	TypeFlowFailed           = "flows.failed"
@@ -134,6 +137,8 @@ var (
 	failedSummary           = def("playback.failed.summary", "Playback on {name} stopped partway through. The last reason was: {reason}.")
 	failedSummaryBare       = def("playback.failed.summary_no_reason", "Playback on {name} stopped partway through.")
 	stallsSummary           = defN("playback.stalls.summary", "Playback on {name} stopped to load more video {count} time. This usually means the connection to that device is too slow for the picture quality.", "Playback on {name} stopped to load more video {count} times. This usually means the connection to that device is too slow for the picture quality.")
+	stallsLocalSummary      = defN("playback.stalls.summary_local", "Playback on {name} stopped to load more video {count} time. The device is on your home network, so the source Ether plays from may be too slow. A weak Wi-Fi signal can also cause this.", "Playback on {name} stopped to load more video {count} times. The device is on your home network, so the source Ether plays from may be too slow. A weak Wi-Fi signal can also cause this.")
+	stallsPlaysFix          = link(def("playback.stalls.fix.plays", "Look at this device's Plays"), "/activity/experience")
 	slowStartSummary        = def("playback.slow_start.summary", "Titles on {name} took about {seconds} seconds to show a picture, much longer than usual.")
 	slowStartSummaryBare    = def("playback.slow_start.summary_no_seconds", "Titles on {name} took much longer than usual to show a picture.")
 	slowStartGaveUp         = defN("playback.slow_start.summary_gave_up", "Titles on {name} were slow to show a picture. Once, the viewer gave up before it appeared.", "Titles on {name} were slow to show a picture. Viewers gave up before it appeared {count} times.")
@@ -183,8 +188,12 @@ var (
 	forcedStopHeadline      = def("server.forced_stop.headline", "Ether was stopped before it finished closing")
 	forcedStopHeadlineUp    = def("server.forced_stop.headline_update", "Ether was stopped before it finished closing for an update")
 	forcedStopHeadlineHost  = def("server.forced_stop.headline_host", "The computer restarted before Ether finished closing")
-	forcedStopSummary       = def("server.forced_stop.summary", "Ether was asked to stop, then ended before it finished closing. It didn't crash. In Docker, a longer stop_grace_period gives it time to finish.")
-	forcedStopSummaryUp     = def("server.forced_stop.summary_update", "Ether was asked to stop and started again on a new version ({from} to {to}), but was ended before it finished closing. It didn't crash. In Docker, a longer stop_grace_period gives it time to finish.")
+	forcedStopSummary       = def("server.forced_stop.summary", "Ether was asked to stop, then ended before it finished closing.")
+	forcedStopSummaryUp     = def("server.forced_stop.summary_update", "Ether was asked to stop and started again on a new version ({from} to {to}), but was ended before it finished closing.")
+	forcedStopAdviceDocker  = def("server.forced_stop.advice_docker", "Give Ether more time to close in Docker by increasing stop_grace_period.")
+	forcedStopAdviceWindows = def("server.forced_stop.advice_windows", "Before restarting Windows, stop Ether from the tray and wait for it to close.")
+	forcedStopAdviceSystemd = def("server.forced_stop.advice_systemd", "Give the Ether service more time to close by increasing TimeoutStopSec.")
+	forcedStopAdviceMac     = def("server.forced_stop.advice_macos", "Quit Ether and wait for it to finish closing before restarting your Mac.")
 	serverStartedAgain      = def("server.crashed.done.restarted", "Started again")
 	serverCheckUpdates      = def("server.crashed.fix.updates", "Check for updates")
 	crashedHeadlineMany     = defN("server.crashed.headline_repeated", "Ether stopped unexpectedly {count} time", "Ether stopped unexpectedly {count} times")
@@ -241,6 +250,17 @@ func counted(tp template, n func(*record) int) func(*record) text {
 
 func occurrences(r *record) int { return r.Occurrences }
 
+// stalledLocally reports whether the device that paused last was on the
+// owner's own network, where the connection to it is rarely the slow part.
+func stalledLocally(r *record) bool { return r.Facts["network"] == "lan" }
+
+func stallsSummaryFor(r *record) text {
+	if stalledLocally(r) {
+		return counted(stallsLocalSummary, occurrences)(r)
+	}
+	return counted(stallsSummary, occurrences)(r)
+}
+
 var (
 	groupedStartHeadline = def("playback.never_started.grouped_headline", "Couldn't start playing ({count} attempts): {reason}")
 	groupedStopHeadline  = def("playback.failed.grouped_headline", "Stopped playing ({count} attempts): {reason}")
@@ -278,6 +298,32 @@ func displayedSpec(r *record) spec {
 	return specFor(r.Type)
 }
 
+func (s *Service) problemSummary(r *record) text {
+	summary := problemSummary(r)
+	if r.Type != TypeForcedStop {
+		return summary
+	}
+	installation := r.Facts["installation"]
+	if installation == "" {
+		installation = s.opts.Installation
+	}
+	advice, ok := map[string]template{
+		"container":       forcedStopAdviceDocker,
+		"windows-service": forcedStopAdviceWindows,
+		"systemd":         forcedStopAdviceSystemd,
+		"launchd":         forcedStopAdviceMac,
+	}[installation]
+	if !ok {
+		return summary
+	}
+	if summary.params == nil {
+		summary.params = make(map[string]any)
+	}
+	summary.params["adviceKey"] = advice.key
+	summary.english += " " + advice.other
+	return summary
+}
+
 func problemSummary(r *record) text {
 	if r.Type == TypeRecorded && r.Facts["clientReport"] != "" {
 		return text{english: clientDiagnosticsLabel}
@@ -290,8 +336,8 @@ func problemSummary(r *record) text {
 
 func quietFor(typ string) time.Duration {
 	switch typ {
-	case TypeDiskLow:
-		return 0 // The detector resolves the row once capacity recovers.
+	case TypeDiskLow, TypeDatabaseReaderHeld:
+		return 0 // The detector resolves the row once the condition clears.
 	case TypePlaybackNeverStarted, TypePlaybackFailed, TypePlaybackSlowStart, TypeProviderSaturated:
 		return 3 * time.Hour
 	case TypeBackupFailed, TypeRecorded:
@@ -334,10 +380,10 @@ var catalog = map[string]spec{
 	},
 	TypePlaybackStalls: {severity: Warning, quiet: 6 * time.Hour,
 		headline:    fixed(def("playback.stalls.headline", "{name} keeps pausing to buffer")),
-		summary:     counted(stallsSummary, occurrences),
+		summary:     stallsSummaryFor,
 		alreadyDone: []template{def("playback.stalls.done.measured", "Kept the stream going and measured each pause")},
 		fixes: []fixSpec{
-			link(def("playback.stalls.fix.plays", "Look at this device's Plays"), "/activity/experience"),
+			stallsPlaysFix,
 			link(def("playback.stalls.fix.remote_quality", "Lower quality for remote viewers"), "/playback"),
 		},
 	},
@@ -486,6 +532,12 @@ var catalog = map[string]spec{
 		alreadyDone: []template{def("livetv.provider_limit.done.kept", "Kept the channels already playing")},
 		fixes:       []fixSpec{link(def("livetv.provider_limit.fix.limit", "Change the connection limit"), "/sources/iptv")},
 	},
+	TypeLiveUHDPaused: {severity: Warning, // resolved when a 4K channel plays again
+		headline:    fixed(def("livetv.uhd_paused.headline", "4K channels are paused for an hour")),
+		summary:     fixed(def("livetv.uhd_paused.summary", "The graphics hardware stopped making 4K video twice in a short time, so new channels start at 1080p. Ether tries 4K again in an hour. If this keeps happening, update the graphics driver.")),
+		alreadyDone: []template{def("livetv.uhd_paused.done.kept", "Kept channels playing at 1080p")},
+		fixes:       []fixSpec{link(fixChannels, "/livetv/channels")},
+	},
 	TypeLiveGuide: {severity: Warning, action: ActionRefreshGuide,
 		headline: fixed(def("livetv.guide.headline", "The guide from {name} isn't updating")),
 		summary: func(r *record) text {
@@ -578,6 +630,18 @@ var catalog = map[string]spec{
 		},
 		alreadyDone: []template{def("system.database_shared_folder.done.safer_settings", "Switched to safer database settings for this folder")},
 		fixes:       []fixSpec{link(def("system.database_shared_folder.fix.guide", "Open the storage setup guide"), "https://github.com/braedonsaunders/ether/blob/main/docs/install.md#docker")},
+	},
+	TypeDatabaseMoveWaiting: {severity: Warning,
+		headline:    fixed(def("system.database_move_waiting.headline", "Database move is waiting for heavy background work")),
+		summary:     fixed(def("system.database_move_waiting.summary", "Ether is copying your data to PostgreSQL and keeps working on SQLite meanwhile. The database is changing faster than the copy can catch up, so the switch waits until that slows down.")),
+		alreadyDone: []template{def("system.database_move_waiting.done.held", "Paused background work until the switch")},
+		fixes:       []fixSpec{link(def("system.database_move_waiting.fix.progress", "See the move's progress"), "/maintenance/database")},
+	},
+	TypeDatabaseReaderHeld: {severity: Warning,
+		headline:    fixed(def("system.database_reader_held.headline", "Something is keeping Ether's database busy")),
+		summary:     fixed(def("system.database_reader_held.summary", "A program is taking a long time to finish reading the database. If you have the database open in another app, close it there. Library updates will resume when the database is ready.")),
+		alreadyDone: []template{def("system.database_reader_held.done.paused", "Paused background updates while the database is busy")},
+		fixes:       []fixSpec{link(def("system.database_reader_held.fix.settings", "Open database settings"), "/maintenance/database")},
 	},
 	TypeDiskLow: {severity: Critical,
 		headline: diskHeadline,
@@ -783,6 +847,9 @@ func (s *Service) fixesFor(r *record) []Fix {
 	sp := displayedSpec(r)
 	if r.Type == TypeDiskLow && (r.Subject.ID != "data" || r.Facts["cacheBlocked"] == "true") {
 		sp.fixes = []fixSpec{link(diskCacheFix, "/cache")}
+	}
+	if r.Type == TypePlaybackStalls && stalledLocally(r) {
+		sp.fixes = []fixSpec{stallsPlaysFix, link(fixCheckSources, "/sources")}
 	}
 	if r.Subject.Kind == "cause" {
 		switch r.Facts["cause"] {

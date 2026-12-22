@@ -1,6 +1,7 @@
 package sessions
 
 import (
+	"context"
 	"slices"
 	"strings"
 
@@ -195,15 +196,25 @@ func sourceRequiresRemux(playback core.Playback, ps *core.PlaySession) bool {
 // stale direct read or none at all. A remux or transcode also satisfies
 // a pending RequiresRemux on the playback session. Callers must not hold
 // the broker lock: the playback manager notifies its own subscribers.
-func (b *Broker) recordPlaybackDecision(playID string, dec core.Decision, opening ...core.VelaOpeningDecision) {
+func (b *Broker) recordPlaybackDecision(ctx context.Context, playID string, dec core.Decision, opening ...core.VelaOpeningDecision) {
 	if b == nil || playID == "" || dec.Kind == "" {
 		return
 	}
+	var admitted core.VelaOpeningDecision
 	if len(opening) > 0 && opening[0].Reason != "" {
+		admitted = opening[0]
+	}
+	if rec, ok := b.deps.Playback.(interface {
+		SetVelaOpeningDecisionContext(context.Context, string, core.Decision, core.VelaOpeningDecision)
+	}); ok {
+		rec.SetVelaOpeningDecisionContext(ctx, playID, dec, admitted)
+		return
+	}
+	if admitted.Reason != "" {
 		if rec, ok := b.deps.Playback.(interface {
 			SetVelaOpeningDecision(string, core.Decision, core.VelaOpeningDecision)
 		}); ok {
-			rec.SetVelaOpeningDecision(playID, dec, opening[0])
+			rec.SetVelaOpeningDecision(playID, dec, admitted)
 			return
 		}
 	}

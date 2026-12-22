@@ -49,7 +49,7 @@ type Engine interface {
 
 type Deps struct {
 	WatchlistPosition func(context.Context, int64, core.RatingKey) (core.WatchStatus, error)
-	Allowed           func(*core.User, *core.Title) bool
+	Allowed           func(context.Context, *core.User, *core.Title) bool
 	WatchlistIntents  func(context.Context) ([]WarmIntent, error)
 	WatchlistDone     func(context.Context, WarmIntent) error
 	WatchlistDefer    func(context.Context, []WarmIntent) error

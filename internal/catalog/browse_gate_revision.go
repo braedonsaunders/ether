@@ -30,12 +30,12 @@ func (c *Catalog) trackBrowseGate(ctx context.Context, f core.Filter, now int64)
 	withoutEvidence := f
 	withoutEvidence.GatePolicy = withoutGateEvidence
 	cfg := c.config()
-	actual, args, err := c.browseWhereTier(f, false, browseAllTiers, cfg, now)
+	actual, args, err := c.browseWhereTier(ctx, f, false, browseAllTiers, cfg, now)
 	if err != nil {
 		expiry.RequireAvailabilityFallback()
 		return
 	}
-	absent, absentArgs, err := c.browseWhereTier(withoutEvidence, false, browseAllTiers, cfg, now)
+	absent, absentArgs, err := c.browseWhereTier(ctx, withoutEvidence, false, browseAllTiers, cfg, now)
 	if err != nil {
 		expiry.RequireAvailabilityFallback()
 		return
@@ -51,8 +51,17 @@ func (c *Catalog) trackBrowseGate(ctx context.Context, f core.Filter, now int64)
 	default:
 		bind = []any{f.MovieGateCutoff, f.ShowGateCutoff}
 	}
-	query := "SELECT t.key FROM catalog_titles t WHERE " + recent + " AND (" + actual + ") AND NOT (" + absent + ") ORDER BY t.key"
-	bind = append(bind, args...)
+	// The titles the filter admits less those it admits without the gate's
+	// evidence, as a set difference. "actual AND NOT (absent)" put absent's
+	// subqueries (a genre's EXISTS, say) under NOT, where PostgreSQL cannot
+	// plan them as semi-joins and may hash all of their table instead. Each
+	// side here keeps them top-level. A title absent cannot decide (NULL) is
+	// kept rather than dropped, which only tracks more titles.
+	query := "SELECT t.key FROM catalog_titles t WHERE " + recent + " AND (" + actual + ")" +
+		" EXCEPT SELECT t.key FROM catalog_titles t WHERE " + recent + " AND (" + absent + ") ORDER BY 1"
+	recentArgs := bind
+	bind = append(append([]any{}, recentArgs...), args...)
+	bind = append(bind, recentArgs...)
 	bind = append(bind, absentArgs...)
 	revision := c.consoleGateGen.Load()
 	original, err := c.hashEvidenceKeys(ctx, query, bind)

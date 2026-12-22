@@ -379,3 +379,54 @@ func TestPlaybackRechecksReconnectedRoot(t *testing.T) {
 		})
 	}
 }
+
+// One fixed statement serves any number of episodes in a page.
+func TestEpisodeSidecarPage(t *testing.T) {
+	ctx := context.Background()
+	svc, root := newSvc(t)
+	add(t, svc, root.ID, "show/s01e01.mkv", 1)
+	add(t, svc, root.ID, "show/s01e02.mkv", 2)
+	if err := svc.ApplyProposals(ctx, root.ID, []localmedia.Proposal{
+		{RelPath: "show/s01e01.mkv", Kind: "episode", Confidence: 0.95, Source: "nfo", Season: 1, Episodes: []int{1},
+			Candidates: []localmedia.Candidate{{TMDB: 1396, Kind: "episode"}},
+			Sidecars:   []localmedia.Sidecar{{RelPath: "show/s01e01.en.srt", Language: "en"}}},
+		{RelPath: "show/s01e02.mkv", Kind: "episode", Confidence: 0.95, Source: "nfo", Season: 1, Episodes: []int{2},
+			Candidates: []localmedia.Candidate{{TMDB: 1396, Kind: "episode"}},
+			Sidecars:   []localmedia.Sidecar{{RelPath: "show/s01e02.fr.srt", Language: "fr"}}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	show := localmedia.IdentityFromIDs(core.IDs{TMDB: 1396}, "episode")
+	targets := []localmedia.EpisodeSidecarTarget{
+		{Identity: show, Season: 1, Episode: 2},
+		{Identity: show, Season: 1, Episode: 3},
+		{Identity: show, Season: 1, Episode: 1},
+		{Identity: localmedia.IdentityFromIDs(core.IDs{TMDB: 7}, "episode"), Season: 1, Episode: 1},
+	}
+	page, err := svc.EpisodeSidecarPage(ctx, targets)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(page) != len(targets) {
+		t.Fatalf("page has %d targets, want %d", len(page), len(targets))
+	}
+	languages := func(target localmedia.EpisodeSidecarTarget) []string {
+		var out []string
+		for _, stream := range page[target] {
+			out = append(out, stream.Language)
+		}
+		return out
+	}
+	if got := languages(targets[0]); len(got) != 1 || got[0] != "fr" {
+		t.Fatalf("S01E02 sidecars = %v, want [fr]", got)
+	}
+	if got := languages(targets[2]); len(got) != 1 || got[0] != "en" {
+		t.Fatalf("S01E01 sidecars = %v, want [en]", got)
+	}
+	if got := languages(targets[1]); len(got) != 0 {
+		t.Fatalf("S01E03 sidecars = %v, want none", got)
+	}
+	if got := languages(targets[3]); len(got) != 0 {
+		t.Fatalf("other show sidecars = %v, want none", got)
+	}
+}

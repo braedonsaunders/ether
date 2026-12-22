@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -60,6 +61,32 @@ func TestGenerateSeedsPluginLibraryBrowsable(t *testing.T) {
 	s.PluginItems = 500
 	if err := Generate(ctx, db, s, time.Now()); err != nil {
 		t.Fatal(err)
+	}
+	if err := CheckPluginShelfFixture(ctx, db, s.PluginItems); err != nil {
+		t.Fatal(err)
+	}
+	// Each stale copy has the expected number of items. Test the source
+	// independently of the cached length rows and declaration receipt.
+	for _, tc := range []struct{ name, change, want string }{
+		{"legacy declaration", `UPDATE plugin_kinds SET decl_hash='fixture'`, "stale plugin fixture"},
+		{"pending search", `UPDATE plugin_kinds SET fts_version=0`, "unfinished search index"},
+		{"missing source", `UPDATE plugin_items SET fields='{"genre":"Adventure"}' WHERE seq=1`, "length"},
+		{"missing rating", `UPDATE plugin_items SET fields='{"length":2}' WHERE seq=1`, "contentRating"},
+		{"missing index", `DELETE FROM plugin_item_fields WHERE field='length' AND item_ref=(SELECT item_ref FROM plugin_items WHERE seq=1)`, "length"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tx, err := db.BeginTx(ctx, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tx.Rollback()
+			if _, err := tx.ExecContext(ctx, tc.change); err != nil {
+				t.Fatal(err)
+			}
+			if err := CheckPluginShelfFixture(ctx, tx, s.PluginItems); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("stale fixture error = %v, want %q", err, tc.want)
+			}
+		})
 	}
 	items, err := pluginitems.New(ctx, db, pluginitems.Options{})
 	if err != nil {
@@ -183,6 +210,13 @@ func TestGenerateMatchesLiveTriggers(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { db.Close() })
+		if live {
+			// The migration starts the live horizon from SQLite's clock.
+			// Use the rebuild's clock before inserting any titles.
+			if _, err := db.ExecContext(ctx, `UPDATE catalog_tally_horizon SET ts=? WHERE id=1`, now.Unix()); err != nil {
+				t.Fatalf("set live tally horizon: %v", err)
+			}
+		}
 		if err := generate(ctx, db, s, now, live, false); err != nil {
 			t.Fatal(err)
 		}
@@ -216,6 +250,13 @@ func TestGenerateMatchesLiveTriggers(t *testing.T) {
 		delete(tables, name+"_delta")
 		tables[name] = `SELECT ` + dims + `,SUM(n) FROM (SELECT ` + dims + `,n FROM ` + name + ` UNION ALL SELECT ` + dims + `,d FROM ` + name + `_delta) GROUP BY ` + dims + ` HAVING SUM(n)<>0`
 	}
+	// The rebuild backfills the tally and groups its staged corrections.
+	// Live writes can leave a different set of raw deltas.
+	// Compare each folded jump bucket, including empty and unaired buckets.
+	tables["catalog_jump_delta"] = `SELECT type,value,SUM(n) FROM (
+ SELECT type,value,n FROM catalog_facet_tally WHERE facet='first'
+ UNION ALL SELECT type,value,d FROM catalog_jump_delta
+ ) counts GROUP BY type,value`
 	// The facet presence mirrors the folded tally, compared above as the
 	// sums a read takes; the live tally is not folded. Live vocabulary rows
 	// wait in the queue for the catalogue's fold loop to name them.
@@ -229,6 +270,12 @@ func TestGenerateMatchesLiveTriggers(t *testing.T) {
 	}
 	// A series' rating that no episode carries any more keeps a zero row.
 	tables["catalog_show_episode_ratings"] = `SELECT * FROM catalog_show_episode_ratings WHERE known<>0`
+	// A search name's ID only orders it among its title's names (which
+	// alternate titles make the search name limit). The rebuild numbers
+	// names as their rows were written and a live write numbers its names
+	// when it commits, so compare the order each gives a title's names.
+	tables["catalog_search_lexemes"] = `SELECT key,field,name,words,ROW_NUMBER() OVER (PARTITION BY key ORDER BY field,id)
+		FROM catalog_search_lexemes`
 	// The search indexes hold the same terms.
 	for name, q := range map[string]string{
 		"catalog_titles_fts":       `SELECT rowid FROM catalog_titles_fts WHERE title LIKE '%pisode%'`,
@@ -243,6 +290,7 @@ func TestGenerateMatchesLiveTriggers(t *testing.T) {
 		}
 	}
 	dump := func(db *sql.DB, q string) []string {
+		t.Helper()
 		rows, err := db.QueryContext(ctx, q)
 		if err != nil {
 			t.Fatal(q, err)
@@ -261,8 +309,34 @@ func TestGenerateMatchesLiveTriggers(t *testing.T) {
 			}
 			out = append(out, fmt.Sprint(vals...))
 		}
+		if err := rows.Err(); err != nil {
+			t.Fatal(q, err)
+		}
 		slices.Sort(out)
 		return out
+	}
+	// Like logical restore, validate each local summary before comparing the
+	// folded counts. Every raw row counts toward the budget, including when
+	// signed changes cancel. Empty buckets must exist for future writes.
+	const jumpSummaryMismatch = `WITH RECURSIVE positions(i) AS (
+ SELECT 1 UNION ALL SELECT i+1 FROM positions WHERE i<28
+ ), types(type) AS (VALUES ('movie'),('show'),('show_unaired')),
+ buckets AS (
+  SELECT type,substr('#ABCDEFGHIJKLMNOPQRSTUVWXYZ~',i,1) AS value FROM types CROSS JOIN positions
+ ), raw AS (
+  SELECT type,value,COUNT(*) AS pending,SUM(d) AS d
+  FROM catalog_facet_tally_delta WHERE facet='first' GROUP BY type,value
+ )
+ SELECT COALESCE(b.type,j.type,r.type),COALESCE(b.value,j.value,r.value),
+        COALESCE(r.pending,0),j.pending,COALESCE(r.d,0),j.d
+ FROM buckets b FULL JOIN catalog_jump_delta j USING(type,value)
+ FULL JOIN raw r USING(type,value)
+ WHERE b.type IS NULL OR j.pending IS NOT COALESCE(r.pending,0) OR j.d IS NOT COALESCE(r.d,0)`
+	if diff := dump(rebuilt, jumpSummaryMismatch); len(diff) != 0 {
+		t.Errorf("rebuilt jump summary mismatch (type, bucket, expected pending, actual pending, expected delta, actual delta): %q", diff)
+	}
+	if diff := dump(live, jumpSummaryMismatch); len(diff) != 0 {
+		t.Errorf("live jump summary mismatch (type, bucket, expected pending, actual pending, expected delta, actual delta): %q", diff)
 	}
 	nonEmpty := 0
 	for name, q := range tables {

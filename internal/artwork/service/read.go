@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"html"
 	"io/fs"
+	"slices"
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/artwork"
@@ -14,13 +15,16 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend"
 	kitimages "github.com/braedonsaunders/ether/internal/frontend/kit/images"
 	"github.com/braedonsaunders/ether/internal/livetv"
+	"github.com/braedonsaunders/ether/internal/reqmemo"
 )
 
 // Read re-enumerates under current policy and descriptors before touching bytes.
 func (a Source) Read(ctx context.Context, req frontend.ArtworkRequest, img frontend.Image, transform frontend.ArtworkTransform) ([]byte, string, error) {
 	ctx = kitimages.TrackCachePolicy(ctx)
 	ctx = artwork.WithArtworkRole(ctx, img.Kind)
-	if a.Keep != nil && req.Viewer != nil && req.Item != 0 && a.Keep(ctx, req.Item) {
+	// The hashing worker reads an image a client was just served; the keep
+	// decision was made for that read.
+	if a.Keep != nil && req.Viewer != nil && req.Item != 0 && !metadataRead(ctx) && a.Keep(ctx, req.Item) {
 		ctx = artwork.WithKeptArtwork(ctx)
 	}
 	viewerLang := req.Device.Language
@@ -125,7 +129,8 @@ func (a Source) Read(ctx context.Context, req frontend.ArtworkRequest, img front
 		}
 		return a.transform(ctx, img.Path, data, "image/jpeg", transform)
 	}
-	if req.Item.IsPluginKey() && (strings.HasPrefix(img.Path, "https://") || strings.HasPrefix(img.Path, "http://")) {
+	if req.Item.IsPluginKey() && (strings.HasPrefix(img.Path, core.KindArtworkBlobPrefix) ||
+		strings.HasPrefix(img.Path, "https://") || strings.HasPrefix(img.Path, "http://")) {
 		return a.readPluginItemArt(ctx, req, img, transform)
 	}
 	if img.Subject == frontend.CollectionCardArtworkSubject {
@@ -134,9 +139,30 @@ func (a Source) Read(ctx context.Context, req frontend.ArtworkRequest, img front
 	if req.Item.IsHomeNetwork() {
 		ctx = context.WithValue(ctx, includeNetworkFallbackKey{}, true)
 	}
-	entries, _, err := a.entries(ctx, req)
+	var title *core.Title
+	var coldTitle **core.Title
+	if (img.Kind == frontend.ImagePoster || img.Kind == frontend.ImageThumb) && req.Device.Language != "" &&
+		!metadataRead(ctx) && a.RefreshArtworkAccess != nil && a.Discovery != nil && a.Discovery.RecoverArtworkFn != nil {
+		coldTitle = &title
+	}
+	entries, _, err := a.entriesForPageViewer(ctx, req, nil, coldTitle)
 	if err != nil {
 		return nil, "", err
+	}
+	if title != nil && !slices.ContainsFunc(entries, func(e frontendArtworkEntry) bool { return frontend.SameImage(e.image, img) }) {
+		if recovered, ok := a.Discovery.RecoverArtworkFn(ctx, title, req.Device.Language); ok {
+			// The lookup may have crossed provider I/O. Recheck durable access
+			// and the current title before comparing the same image descriptor.
+			ctx = context.WithValue(frontend.WithFreshRequestMemo(reqmemo.With(recovered)), visMemoKey{}, &visMemo{})
+			ctx, req.Viewer, err = a.RefreshArtworkAccess(ctx, req)
+			if err != nil {
+				return nil, "", err
+			}
+			entries, _, err = a.entries(ctx, req)
+			if err != nil {
+				return nil, "", err
+			}
+		}
 	}
 	for _, entry := range entries {
 		if !frontend.SameImage(entry.image, img) {
@@ -377,6 +403,14 @@ func (a Source) readEntry(ctx context.Context, req frontend.ArtworkRequest, entr
 		}
 		return a.remote(ctx, entry.programmePath, width)
 	case entry.ownerKind != "":
+		if entry.discovery && a.Discovery != nil {
+			if t, err := a.title(ctx, req.Item); err == nil && a.visible(ctx, req.Viewer, t) {
+				ctx := a.Discovery.WithArtworkCredits(ctx, t)
+				if data, ct, err := a.Discovery.RenderArtworkSized(ctx, req.Viewer, t, "poster", req.Device.Language, kitimages.PosterWidthBucket(width)); err == nil {
+					return data, ct, nil
+				}
+			}
+		}
 		return a.OwnerArtwork(ctx, req, entry.ownerKind)
 	case entry.channel != nil:
 		// Recheck this channel only. Listing every channel here made a home
@@ -387,6 +421,9 @@ func (a Source) readEntry(ctx context.Context, req frontend.ArtworkRequest, entr
 		}
 		return []byte(fmt.Sprintf(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 360"><rect width="640" height="360" rx="24" fill="#182d45"/><text x="40" y="125" fill="#64dfc7" font-size="68" font-family="sans-serif">%s</text><text x="40" y="220" fill="white" font-size="30" font-family="sans-serif">%s</text></svg>`, html.EscapeString(c.Number), html.EscapeString(c.Name))), "image/svg+xml", nil
 	case entry.remotePath != "":
+		if strings.HasPrefix(entry.remotePath, core.KindArtworkBlobPrefix) && entry.pluginLibrary > 0 && a.PluginArtworkURL != nil {
+			return a.PluginArtworkURL(ctx, entry.pluginLibrary, entry.remotePath)
+		}
 		hasQuerySecret := core.HasPluginQuerySecret(entry.remotePath)
 		if strings.HasPrefix(entry.remotePath, "https://") || strings.HasPrefix(entry.remotePath, "http://") {
 			if entry.pluginID != "" && a.PluginItemArtwork != nil {
@@ -422,7 +459,7 @@ func (a Source) readEntry(ctx context.Context, req frontend.ArtworkRequest, entr
 			_, path := a.Discovery.Overlays.Paths(ctx, req.Viewer, t, req.Device.Language)
 			return a.remote(ctx, path, width)
 		}
-		if entry.image.Kind == frontend.ImageThumb && (a.OrderedPosters == nil || !a.OrderedPosters() ||
+		if entry.image.Kind == frontend.ImageThumb && (!a.UsesOrderedPosters() ||
 			(t.Type != core.TypeMovie && t.Type != core.TypeShow)) {
 			path, _ := a.Discovery.Overlays.Paths(ctx, req.Viewer, t, req.Device.Language)
 			return a.remote(ctx, path, width)
@@ -534,10 +571,11 @@ func (a Source) readPluginItemArt(ctx context.Context, req frontend.ArtworkReque
 	var t *core.Title
 	var rawImages []frontend.Image
 	var err error
-	if a.PluginItemArtwork != nil && a.PluginItem == nil {
+	pluginOwned := a.PluginItemArtwork != nil || strings.HasPrefix(img.Path, core.KindArtworkBlobPrefix)
+	if pluginOwned && a.PluginItem == nil {
 		return nil, "", core.ErrNotAvailable
 	}
-	if a.PluginItem != nil && (req.PluginNetwork || a.PluginItemArtwork != nil) {
+	if a.PluginItem != nil && (req.PluginNetwork || pluginOwned) {
 		t, rawImages, err = a.PluginItem(ctx, req.Viewer, req.Device, req.Item)
 	} else {
 		t, err = a.title(ctx, req.Item)

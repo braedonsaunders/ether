@@ -46,7 +46,7 @@ func TestHomeNetworkIndexBackfillsExistingCatalogue(t *testing.T) {
 	}
 	for _, scope := range []string{"nonmanual", "arr:fixture"} {
 		var titles int
-		if err := db.QueryRowContext(ctx, `SELECT titles FROM network_index_counts
+		if err := db.QueryRowContext(ctx, `SELECT titles FROM network_index_count_totals
 			WHERE scope=? AND studio='harbor tv' AND rating_rank=1 AND eligible=1`, scope).Scan(&titles); err != nil || titles != 1 {
 			t.Fatalf("%s count=%d err=%v", scope, titles, err)
 		}

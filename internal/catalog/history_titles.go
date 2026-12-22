@@ -2,9 +2,48 @@ package catalog
 
 import (
 	"context"
+	"sync"
 
 	"github.com/braedonsaunders/ether/internal/core"
 )
+
+// RankedHistoryTitles resolves a bounded top-history window with Get's normal
+// refresh and visibility rules. Submit the window to the year checker once.
+func (c *Catalog) RankedHistoryTitles(ctx context.Context, keys []core.RatingKey) []core.Title {
+	if len(keys) > 4 {
+		c.PreloadStored(ctx, keys)
+	}
+	type result struct {
+		title *core.Title
+		err   error
+	}
+	results := make([]result, len(keys))
+	slots := make(chan struct{}, 8)
+	var reads sync.WaitGroup
+	for i, key := range keys {
+		slots <- struct{}{}
+		reads.Go(func() {
+			defer func() { <-slots }()
+			results[i].title, results[i].err = c.getVisibleTitle(ctx, key)
+		})
+	}
+	reads.Wait()
+	titles := make([]core.Title, 0, len(results))
+	var movies []core.Title
+	for _, r := range results {
+		if r.title == nil {
+			continue
+		}
+		if r.title.Type == core.TypeMovie {
+			movies = append(movies, *r.title)
+		}
+		if r.err == nil {
+			titles = append(titles, *r.title)
+		}
+	}
+	c.kickMovieYears(movies)
+	return titles
+}
 
 // StoredHistoryTitles resolves a history window from the mirror in batches.
 // The history renderer applies the viewer's current policy and may fall back

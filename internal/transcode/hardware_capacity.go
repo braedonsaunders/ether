@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"math"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -49,7 +50,7 @@ func (s runSpec) hardwareLoad() hardwareLoad {
 		w, h = s.Target.width, s.Target.height
 	}
 	load := hardwareLoad{width: w, height: h, tenBit: pic.tenBit}
-	load.amdUHDDecode = !s.SoftwareDecode && s.Decision.EncodesVideo(s.Info) && amdVAAPIUHDHEVC(s.Accel, v)
+	load.amdUHDDecode = !s.SoftwareDecode && s.Decision.EncodesVideo(s.Info) && s.Features.amdVAAPIUHDHEVC(s.Accel, v)
 	// CPU tone-map speed represents the entire hybrid pipeline and can
 	// be limited by software decode or filters. Its CPU admission is
 	// tracked separately. Charge its VAAPI encode by output pixels.
@@ -464,6 +465,8 @@ type hardwareRunner struct {
 	Runner
 	gate *hardwareCapacity
 	log  *slog.Logger
+	// channels is charged for software encodes that Live TV must leave room for.
+	channels *channelLedger
 }
 
 func (r hardwareRunner) Start(c Command) (Process, error) {
@@ -510,6 +513,21 @@ func (r hardwareRunner) startUsing(ctx context.Context, c Command, start func(Co
 	}
 	if err != nil {
 		return nil, err
+	}
+	if r.channels != nil && !c.channelWork && softwareEncode(c) {
+		// Charge before launch, so optional channel pictures start yielding
+		// ahead of the first encoded picture. Never refuse or delay the encode.
+		uncharge := r.channels.addOnDemand(c, softwareThreadBudget(c.hardwareLoad.width, c.hardwareLoad.height, runtime.GOMAXPROCS(0)))
+		launch := start
+		start = func(c Command) (Process, error) {
+			p, err := launch(c)
+			if p == nil {
+				uncharge()
+				return p, err
+			}
+			go func() { <-p.Done(); uncharge() }()
+			return p, err
+		}
 	}
 	p, err := start(c)
 	if res == nil {
@@ -614,7 +632,20 @@ func skipHardwareCooldown(s runSpec, stderr string) bool {
 	if (hardwareInitCheck{device: true}).failed(stderr) {
 		return false
 	}
-	return safeHardwareParameterRetry(s, stderr) || !looksLikeEncoderFailure(stderr, s)
+	return safeHardwareParameterRetry(s, stderr) || rateControlFailure(s, stderr) || qsvEncodeFailed(s, stderr) || !looksLikeEncoderFailure(stderr, s)
+}
+
+// rateControlFailure reports an encode that the encoder's own rate control
+// stopped: the device worked, but the run's rate settings could not be met.
+// FFmpeg's QSV wrapper fails with "Invalid FrameType:0" when the Intel BRC
+// returns an empty picture instead of overflowing the VBV buffer (#1741).
+// That is a property of this run's rate plan and source, not a device fault,
+// so it must not cool down the GPU or mark it unhealthy for other sessions.
+func rateControlFailure(s runSpec, stderr string) bool {
+	if (hardwareInitCheck{device: true}).failed(stderr) {
+		return false
+	}
+	return s.Accel.Name == AccelQSV && strings.Contains(strings.ToLower(stderr), "invalid frametype")
 }
 
 func safeHardwareParameterRetry(s runSpec, stderr string) bool {

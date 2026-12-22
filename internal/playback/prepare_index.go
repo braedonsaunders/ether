@@ -47,7 +47,7 @@ func (m *Manager) snapshotForAdmission(ctx context.Context, s *session, caps cor
 					case <-timer.C:
 					}
 					timer.Stop()
-					m.log.Debug("playback admission index wait", "session", s.id, "release", g.releaseID(),
+					m.log.DebugContext(ctx, "playback admission index wait", "session", s.id, "release", g.releaseID(),
 						"wait_ms", time.Since(waitStarted).Milliseconds())
 				}
 			}

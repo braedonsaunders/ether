@@ -313,3 +313,76 @@ func TestProgrammeAcquisitionTimeoutAdvancesToColdStandIn(t *testing.T) {
 		}
 	})
 }
+
+func TestNextProgrammeUsesItsBestCopy(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		starts  time.Duration // from now
+		delay   time.Duration // to open any copy
+		refuse  bool          // the best copy does not open
+		full    []bool        // BroadcastPreloadSource per attempt
+		readyBy time.Duration
+	}{
+		{name: "prepared before it starts", starts: 3 * time.Minute, delay: 20 * time.Second, full: []bool{true}, readyBy: 20 * time.Second},
+		{name: "on air already", starts: -time.Minute, full: []bool{false}, readyBy: 0},
+		{name: "starts too soon", starts: 40 * time.Second, full: []bool{false}, readyBy: 0},
+		{name: "does not open", starts: 3 * time.Minute, refuse: true, full: []bool{true, false}, readyBy: 0},
+		{name: "never finishes opening", starts: 3 * time.Minute, delay: 2 * time.Minute, full: []bool{true, false}, readyBy: 73 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				now := time.Now()
+				f := smallBroadcastFormat()
+				key := core.MovieKey(1)
+				pb := &bestCopyPlayback{refuse: tc.refuse, programmeSourcePlayback: programmeSourcePlayback{ready: map[core.RatingKey]string{}, delays: map[core.RatingKey]time.Duration{key: tc.delay}}}
+				s := testService(t, Options{Playback: pb})
+				c := testChannel()
+				if _, err := s.SaveChannel(t.Context(), c); err != nil {
+					t.Fatal(err)
+				}
+				runner := &broadcastFakeRunner{decoder: func(context.Context, transcode.DecoderRequest) (transcode.Decoder, error) {
+					return &programmeSourceDecoder{broadcastFakeDecoder: &broadcastFakeDecoder{format: f, closed: make(chan struct{}), value: 90}, life: t.Context()}, nil
+				}}
+				p := &scheduleBroadcastPlanner{s: s, channel: c, user: core.User{ID: 1, IsOwner: true}, format: f, runner: runner, sourceKbps: 3000}
+				d, release, err := p.programme(Programme{ID: "next", ChannelID: c.ID, Start: now.Add(tc.starts), End: now.Add(time.Hour), Item: c.Items[0]}).open(t.Context())
+				took := time.Since(now)
+				if err == nil {
+					d.Close()
+					release()
+				} else if tc.delay < time.Minute {
+					t.Fatal(err)
+				}
+				var full []bool
+				pb.sourceMu.Lock()
+				for _, caps := range pb.caps {
+					full = append(full, caps.BroadcastPreloadSource)
+					if caps.BroadcastBitrateKbps != 3000 {
+						t.Fatalf("channel limit changed to %d", caps.BroadcastBitrateKbps)
+					}
+				}
+				pb.sourceMu.Unlock()
+				if fmt.Sprint(full) != fmt.Sprint(tc.full) || took > tc.readyBy+time.Second {
+					t.Fatalf("attempts %v after %s, want %v within %s", full, took, tc.full, tc.readyBy)
+				}
+				if tc.starts > 0 && time.Now().After(now.Add(tc.starts)) {
+					t.Fatal("preparation ran past the programme's start")
+				}
+			})
+		})
+	}
+}
+
+type bestCopyPlayback struct {
+	programmeSourcePlayback
+	refuse bool
+}
+
+func (p *bestCopyPlayback) PrepareChannel(ctx context.Context, u *core.User, k core.RatingKey, c core.ClientCaps, g string) (*core.PlaySession, error) {
+	if p.refuse && c.BroadcastPreloadSource {
+		p.sourceMu.Lock()
+		p.caps = append(p.caps, c)
+		p.sourceMu.Unlock()
+		return nil, core.ErrNotAvailable
+	}
+	return p.programmeSourcePlayback.PrepareChannel(ctx, u, k, c, g)
+}

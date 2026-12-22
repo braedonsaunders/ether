@@ -230,6 +230,29 @@ https://example.invalid/plain.ts
 	clock.Store(now.Add(13*time.Hour + time.Millisecond).UnixNano())
 	refresh(0)
 }
+func TestGuideImportPaceAdaptsToWriterHold(t *testing.T) {
+	var pace guideImportPace
+	if rows := pace.rows(); rows != 8 {
+		t.Fatalf("initial writer turn: %d rows, want 8", rows)
+	}
+	pace.observe(8, 600*time.Millisecond)
+	if rows := pace.rows(); rows != 2 {
+		t.Fatalf("writer turn after a slow batch: %d rows, want 2", rows)
+	}
+	pace.observe(2, 2*time.Second)
+	if rows := pace.rows(); rows != 1 {
+		t.Fatalf("writer turn after a slower batch: %d rows, want 1", rows)
+	}
+	pace.observe(1, 10*time.Millisecond)
+	if rows := pace.rows(); rows != 2 {
+		t.Fatalf("writer turn after one fast row: %d rows, want 2", rows)
+	}
+	pace.observe(guideImportBatch, 10*time.Millisecond)
+	if rows := pace.rows(); rows != guideImportBatch {
+		t.Fatalf("writer turn above ceiling: %d rows, want %d", rows, guideImportBatch)
+	}
+}
+
 func TestSQLiteStagedGuideRemainsPrivateUntilPublication(t *testing.T) {
 	ctx := t.Context()
 	db := store.OpenTest(t)

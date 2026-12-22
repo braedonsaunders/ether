@@ -2,8 +2,8 @@ import { Badge, Button, Select, toast } from "@braedonsaunders/appkit-ui";
 import { CheckCircle2, CircleAlert, CircleDashed, SkipForward } from "lucide-react";
 import { useEffect, useId, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import ReactMarkdown from "react-markdown";
-import { useNavigate } from "react-router-dom";
+import ReactMarkdown, { type Components } from "react-markdown";
+import { Link, useNavigate } from "react-router-dom";
 import { PairingCodeField, PairingRequests, useConnectApps } from "../../components/AdapterPairing";
 import { CopyButton } from "../../components/CopyButton";
 import { Drawer } from "../../components/Drawer";
@@ -21,10 +21,47 @@ import { SchemaField, type FieldDef } from "../settings/SchemaForm";
 import { SetupPairingPanel, useSetupPairing } from "./SetupPairing";
 import { librariesApi, type PluginSetup, type SetupStep } from "./api";
 
+const setupCopyComponents: Components = {
+  a: ({ href, title, children }) => {
+    let url: URL | undefined;
+    try {
+      if (href) url = new URL(href, window.location.href);
+    } catch {
+      // Leave malformed links to the browser.
+    }
+    if (url?.origin === window.location.origin) {
+      const { pathname, search, hash } = url;
+      const route = pathname.slice("/ether".length) || "/";
+      if (
+        (pathname === "/ether" || pathname.startsWith("/ether/")) &&
+        !route.startsWith("//") &&
+        route !== "/api" &&
+        !route.startsWith("/api/")
+      ) {
+        return (
+          <Link to={{ pathname: route, search, hash }} title={title}>
+            {children}
+          </Link>
+        );
+      }
+    }
+    return (
+      <a href={href} title={title}>
+        {children}
+      </a>
+    );
+  },
+};
+
 function SetupCopy({ copy }: { copy: string }) {
   return (
     <div className="space-y-2 break-words text-sm text-fg-muted [&_a]:underline">
-      <ReactMarkdown skipHtml allowedElements={["p", "a"]} unwrapDisallowed>
+      <ReactMarkdown
+        skipHtml
+        allowedElements={["p", "a"]}
+        unwrapDisallowed
+        components={setupCopyComponents}
+      >
         {copy}
       </ReactMarkdown>
     </div>
@@ -107,6 +144,12 @@ function SetupSteps({
   const savedStep = data.steps.findIndex((s) => s.key === initialStep);
   const [active, setActive] = useState(savedStep >= 0 ? savedStep : Math.max(firstOpen, 0));
   const [values, setValues] = useState<Record<string, unknown>>(data.settings);
+  const conditionValues = { ...values };
+  for (const [key, present] of Object.entries(data.integrationSettingPresence ?? {})) {
+    conditionValues[key] = Object.hasOwn(values, key)
+      ? values[key] != null && values[key] !== ""
+      : present;
+  }
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [busy, setBusy] = useState(false);
   const running = useRef(false);
@@ -341,7 +384,7 @@ function SetupSteps({
                     errors={fieldErrors}
                     loadOptions={searchOptions}
                     searchOptions={searchOptions}
-                    formValues={values}
+                    formValues={conditionValues}
                     value={values[key]}
                     error={fieldErrors[key]}
                     onChange={(v) => {

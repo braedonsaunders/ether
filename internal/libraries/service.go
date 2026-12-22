@@ -254,7 +254,7 @@ func (s *Service) CreateWithSources(ctx context.Context, name string, mediaType 
 	if err := validatePresentations(p); err != nil {
 		return core.Library{}, err
 	}
-	if _, err := s.compileCatalogueRules(rules, fallback); err != nil {
+	if _, err := s.compileCatalogueRules(ctx, rules, fallback); err != nil {
 		return core.Library{}, fmt.Errorf("%w: %v", ErrInvalid, err)
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -679,14 +679,14 @@ func (s *Service) SetRuleSettings(ctx context.Context, id core.LibraryID, rules 
 	}
 	compile := s.compileCatalogueRules
 	if lib.IsPluginBacked() {
-		compile = func(specs []core.LibraryExclusion, fallback string) (*libraryfilter.Filter, error) {
+		compile = func(ctx context.Context, specs []core.LibraryExclusion, fallback string) (*libraryfilter.Filter, error) {
 			if s.compilePluginPolicy != nil {
 				return s.compilePluginPolicy(ctx, lib.ID, specs, fallback)
 			}
 			return libraryfilter.CompilePluginPolicy(specs, fallback, nil)
 		}
 	}
-	if _, err := compile(normalized, visibilityDefault); err != nil {
+	if _, err := compile(ctx, normalized, visibilityDefault); err != nil {
 		return fmt.Errorf("%w: %s", ErrInvalid, err.Error())
 	}
 	if err := validateLibraryReferences(normalized, id); err != nil {

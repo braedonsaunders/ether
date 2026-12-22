@@ -11,6 +11,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/plextimeline"
+	"github.com/braedonsaunders/ether/internal/homepublish"
 	"github.com/braedonsaunders/ether/internal/state"
 )
 
@@ -103,6 +104,36 @@ func TestEngineHubsServedFromCache(t *testing.T) {
 	h.e.mu.Unlock()
 	if fresh == old || !fresh.builtAt.After(old.builtAt) {
 		t.Fatal("stale model was not rebuilt in the background")
+	}
+}
+
+func TestPageRefreshesSharedModelOnlyWhenNeeded(t *testing.T) {
+	ready := make(chan struct{})
+	h := newHarness(t, func(o *Options) { o.Ready = ready })
+	ctx := t.Context()
+	if err := homepublish.LibraryChanged(ctx, h.db); err != nil {
+		t.Fatal(err)
+	}
+	viewer := &core.User{ID: 1}
+	personal := &userModel{user: *viewer, builtAt: testNow, libraryRevision: 1}
+	shared := &userModel{generic: true, builtAt: testNow}
+	h.e.mu.Lock()
+	h.e.models[viewer.ID], h.e.models[genericID] = personal, shared
+	h.e.mu.Unlock()
+
+	hc := hubContext(testNow, core.DeviceTV)
+	hc.SectionID = 1
+	got, _ := h.e.modelForPage(ctx, viewer, hc, "", false)
+	if got != personal || h.e.BackgroundBusy() != 0 {
+		t.Fatalf("page using the personal model queued work: selected personal = %t, busy = %d", got == personal, h.e.BackgroundBusy())
+	}
+
+	h.e.modelForPage(ctx, viewer, hc, "", true)
+	h.e.mu.Lock()
+	queued := h.e.flights[genericID] != nil
+	h.e.mu.Unlock()
+	if !queued {
+		t.Fatal("page using the shared chart did not queue a refresh for its old library revision")
 	}
 }
 

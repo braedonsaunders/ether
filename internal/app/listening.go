@@ -17,6 +17,22 @@ type listenLatch struct {
 	mu   sync.Mutex
 	ch   chan struct{}
 	open bool
+	// held is work queued until the latch opens (afterListening).
+	held []func()
+}
+
+// afterListening runs fn once the server listens: at once when it already
+// does, otherwise on its own goroutine when the latch opens. Work queued
+// by a server that never listens is dropped with it.
+func (l *listenLatch) afterListening(fn func()) {
+	l.mu.Lock()
+	if !l.open {
+		l.held = append(l.held, fn)
+		l.mu.Unlock()
+		return
+	}
+	l.mu.Unlock()
+	fn()
 }
 
 func (l *listenLatch) channel() chan struct{} {
@@ -41,6 +57,14 @@ func (l *listenLatch) release() {
 	if l.ch != nil {
 		close(l.ch)
 	}
+	if held := l.held; len(held) > 0 {
+		l.held = nil
+		go func() {
+			for _, fn := range held {
+				fn()
+			}
+		}()
+	}
 }
 
 // wait blocks until the server listens. It reports false when ctx ended first.
@@ -56,6 +80,9 @@ func (l *listenLatch) wait(ctx context.Context) bool {
 // nowListening releases everything that was held for the listening moment:
 // the latch, and the catalogue's metadata refreshes.
 func (a *App) nowListening() {
+	if a.opts.fixtureBeforeListening != nil {
+		a.opts.fixtureBeforeListening()
+	}
 	a.listening.release()
 	if a.catalog != nil {
 		a.catalog.ReleaseHydration()

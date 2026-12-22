@@ -119,6 +119,32 @@ func TestClaimWriterKeepsOrder(t *testing.T) {
 	}
 }
 
+func TestClaimWriterConditionalWrite(t *testing.T) {
+	const exists = `SELECT EXISTS(SELECT 1 FROM debrid_claims WHERE claim_id=?)`
+	for _, tc := range []struct {
+		name, exists, id, want string
+	}{
+		{name: "sees earlier queued insert", exists: exists, id: "c", want: claimUnclear},
+		{name: "skips write with no match", exists: exists, id: "absent", want: claimSent},
+		{name: "writes after check error", exists: `SELECT EXISTS(SELECT 1 FROM missing_claims WHERE claim_id=?)`, id: "c", want: claimUnclear},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := store.OpenTest(t)
+			w := newClaimWriter(db, nil)
+			release := stallWriter(t, w)
+			w.write("insert", `INSERT INTO debrid_claims (claim_id, provider_id, provider_kind, account_fp, info_hash, purpose, state, sent_at) VALUES ('c', 'p', 'k', 'fp', 'h', 'trial', 'sent', 1)`)
+			// The update changes the row whenever it runs, so the no-match
+			// case detects even an unnecessary call to execute the update.
+			w.writeIfAny("stale", tc.exists, `UPDATE debrid_claims SET state=? WHERE CAST(? AS TEXT) <> ''`, claimUnclear, tc.id)
+			release()
+			flushClaims(t, w)
+			if got := claimIDs(t, db, `SELECT claim_id, state FROM debrid_claims`)["c"]; got != tc.want {
+				t.Fatalf("state %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
 // Shutdown with the database stuck returns once its context ends: the
 // statement in flight is cancelled and the rest are abandoned and counted;
 // every one of them still hears its result.

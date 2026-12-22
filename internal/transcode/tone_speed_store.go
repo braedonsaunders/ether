@@ -80,7 +80,17 @@ func (c *vaapiSpeedCache) loadStored(ctx context.Context, cache *decodeProbeCach
 		}
 		done := make(chan struct{})
 		close(done)
-		c.runs[key] = &vaapiSpeedEntry{done: done, result: result}
+		c.mu.Lock()
+		if c.runs[key] == nil {
+			c.runs[key] = &vaapiSpeedEntry{done: done, result: result}
+			c.m.hardwareSpeedRevision.Add(1)
+			if c.m.opts.hardwareCachePath != "" {
+				if higher, ok := higherToneSpeedKey(key, result); ok && c.runs[higher] == nil {
+					c.observeLocked(higher)
+				}
+			}
+		}
+		c.mu.Unlock()
 	}
 	c.logStoreError(ctx, "load", rows.Err())
 }

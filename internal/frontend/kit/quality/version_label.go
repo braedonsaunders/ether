@@ -9,6 +9,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/rowtext"
 	"github.com/braedonsaunders/ether/internal/releaseparse"
+	"github.com/braedonsaunders/ether/internal/releasepolicy"
 )
 
 // VersionLabel describes the structured facts for a version picker.
@@ -31,6 +32,11 @@ func VersionReleaseInfo(name string) core.ReleaseInfo {
 	return releaseparse.Parse(name)
 }
 
+// VideoDynamicRange classifies the transfer and HDR metadata of a video track.
+func VideoDynamicRange(video *core.StreamInfo) string {
+	return releasepolicy.VideoDynamicRange(video)
+}
+
 func DiscSourceLabel(release core.Release, format string) string {
 	return releaseparse.DiscSourceLabel(release, format)
 }
@@ -43,6 +49,16 @@ func VersionAudioLabel(info core.ReleaseInfo) string { return core.VersionAudioL
 func VersionLanguageLabel(info core.ReleaseInfo) string {
 	return releaseparse.LanguageCodesLabel(info.Languages)
 }
+
+// VersionLanguageName gives the display name of one known release language.
+// Unknown values and tags that describe multiple languages return no name.
+func VersionLanguageName(lang string) string {
+	if releaseparse.LanguageCode(lang) == "" {
+		return ""
+	}
+	return releaseparse.LanguageDisplayName(lang)
+}
+
 func VersionPayloadSize(releaseSize int64, media core.MediaInfo) int64 {
 	return core.VersionPayloadSize(releaseSize, media)
 }

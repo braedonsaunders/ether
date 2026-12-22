@@ -338,37 +338,62 @@ func (e *Engine) detailedTaste(ctx context.Context, m *userModel) *Taste {
 		return m.taste
 	}
 	id := m.taste.UserID
-	taste, _ := reqmemo.Do(ctx, fmt.Sprintf("personalize:taste-detail:%p:%d:%d", e, id, m.version), func() (*Taste, error) {
+	taste, _ := reqmemo.Do(ctx, tasteDetailMemoKey(e, id, m.version), func() (*Taste, error) {
 		var detail outputTasteDetail
 		stamp, err := homepublish.Read(ctx, e.opts.DB, tasteDetailOutputKind, modelOutputScope(id), 0, &detail)
 		if err != nil {
 			return nil, err
 		}
-		if stamp.Revision == 0 {
-			e.request(id)
-			return nil, nil
-		}
-		if stamp.Revision != m.version {
-			e.ensureModel(id)
-			return nil, nil
-		}
-		full := *m.taste
-		full.People = mapOutputValues(detail.People, decodeOutputPerson)
-		full.Evidence = mapOutput(detail.Evidence, decodeOutputEvidence)
-		full.Overrides = mapOutput(detail.Overrides, decodeOutputTasteOverride)
-		decodeEvidence := func(v *outputEvidence) *Evidence { return mapOutputPointer(v, decodeOutputEvidence) }
-		full.playbackByKey = mapOutputValues(detail.PlaybackByKey, decodeEvidence)
-		full.evidenceByKey = mapOutputValues(detail.EvidenceByKey, decodeEvidence)
-		e.mu.Lock()
-		if current := e.models[id]; current != nil && current.version == m.version && !current.tasteComplete {
-			complete := *current
-			complete.taste, complete.tasteComplete = &full, true
-			e.models[id] = &complete
-		}
-		e.mu.Unlock()
-		return &full, nil
+		return e.completeTaste(id, m, stamp, &detail), nil
 	})
 	return taste
+}
+
+func tasteDetailMemoKey(e *Engine, id int64, version uint64) string {
+	return fmt.Sprintf("personalize:taste-detail:%p:%d:%d", e, id, version)
+}
+
+// completeTaste installs a published taste detail on the model it was
+// published with. Without a matching detail the model is rebuilt.
+func (e *Engine) completeTaste(id int64, m *userModel, stamp homepublish.Stamp, detail *outputTasteDetail) *Taste {
+	if stamp.Revision == 0 {
+		e.request(id)
+		return nil
+	}
+	if stamp.Revision != m.version {
+		e.ensureModel(id)
+		return nil
+	}
+	full := *m.taste
+	full.People = mapOutputValues(detail.People, decodeOutputPerson)
+	full.Evidence = mapOutput(detail.Evidence, decodeOutputEvidence)
+	full.Overrides = mapOutput(detail.Overrides, decodeOutputTasteOverride)
+	decodeEvidence := func(v *outputEvidence) *Evidence { return mapOutputPointer(v, decodeOutputEvidence) }
+	full.playbackByKey = mapOutputValues(detail.PlaybackByKey, decodeEvidence)
+	full.evidenceByKey = mapOutputValues(detail.EvidenceByKey, decodeEvidence)
+	e.mu.Lock()
+	if current := e.models[id]; current != nil && current.version == m.version && !current.tasteComplete {
+		complete := *current
+		complete.taste, complete.tasteComplete = &full, true
+		e.models[id] = &complete
+	}
+	e.mu.Unlock()
+	return &full
+}
+
+type tasteDetailKey struct{}
+
+// withTasteDetail marks a request that reads the viewer's full taste, such
+// as a detail page's match line. The model read then brings the taste
+// detail in the same statement, so the page's queries do not depend on
+// which node built the model or on how long the model took to decode.
+func withTasteDetail(ctx context.Context) context.Context {
+	return context.WithValue(ctx, tasteDetailKey{}, true)
+}
+
+func wantsTasteDetail(ctx context.Context) bool {
+	want, _ := ctx.Value(tasteDetailKey{}).(bool)
+	return want
 }
 
 type outputAffinities struct {
@@ -453,6 +478,7 @@ type outputModel struct {
 	PreferenceRevision   uint64
 	PreferenceSignature  string
 	Degraded             bool
+	Rules                int
 }
 
 func encodeOutputModel(v *userModel) *outputModel {
@@ -479,6 +505,7 @@ func encodeOutputModel(v *userModel) *outputModel {
 		PreferenceRevision:   v.preferenceRevision,
 		PreferenceSignature:  v.preferenceSignature,
 		Degraded:             v.degraded,
+		Rules:                v.rules,
 	}
 }
 func decodeOutputModel(v *outputModel) *userModel {
@@ -505,6 +532,7 @@ func decodeOutputModel(v *outputModel) *userModel {
 		preferenceRevision:   v.PreferenceRevision,
 		preferenceSignature:  v.PreferenceSignature,
 		degraded:             v.Degraded,
+		rules:                v.Rules,
 	}
 
 	return result

@@ -131,6 +131,8 @@ type KindItem struct {
 	Released    int64                      `json:"released,omitempty"` // unix seconds
 	Rating      float64                    `json:"rating,omitempty"`
 	Playable    bool                       `json:"playable,omitempty"`
+	AllowStereo bool                       `json:"allowStereo,omitempty"` // allow compatible stereo sources in automatic Play
+	Hidden      bool                       `json:"hidden,omitempty"`      // unlisted in built-in catalogue discovery
 	ChildCount  int                        `json:"childCount,omitempty"`
 	LeafCount   int                        `json:"leafCount,omitempty"`
 	Art         []KindArtRef               `json:"art,omitempty"`
@@ -369,10 +371,31 @@ func ExtractKindItemChapters(hints json.RawMessage) []Chapter {
 
 // KindArtRef is one artwork reference on a KindItem.
 type KindArtRef struct {
-	Role   string `json:"role"`
-	URL    string `json:"url"`
-	Width  int    `json:"width,omitempty"`
-	Height int    `json:"height,omitempty"`
+	Role     string `json:"role"`
+	URL      string `json:"url,omitempty"`
+	BlobRef  string `json:"blobRef,omitempty"`
+	Width    int    `json:"width,omitempty"`
+	Height   int    `json:"height,omitempty"`
+	Revision string `json:"-"` // identifies this stored artwork entry for scoped grants
+}
+
+// Source is the stored image locator used by the artwork pipeline.
+func (a KindArtRef) Source() string {
+	if a.BlobRef != "" {
+		return a.BlobRef
+	}
+	return a.URL
+}
+
+const KindArtworkBlobPrefix = "ether-kind-art:"
+
+// ProjectedPath carries the blob locator through existing item artwork
+// projection. Its bytes are only available via authorized artwork readers.
+func (a KindArtRef) ProjectedPath() string {
+	if a.BlobRef != "" {
+		return KindArtworkBlobPrefix + a.BlobRef
+	}
+	return a.URL
 }
 
 // KindPage is one page of kind items.
@@ -1026,6 +1049,10 @@ type PlayableAudioFacts struct {
 // PlayableSource is one candidate way to acquire bytes for a KindItem or one of
 // its parts (spec §4.1). Multiple sources are tried in order.
 type PlayableSource struct {
+	// ResolveAllowStereo is copied by the host from the originating reply.
+	// It travels through the saved source so a different reply cannot inherit it.
+	ResolveAllowStereo bool `json:"resolveAllowStereo,omitempty"`
+
 	ByteSourceRef  string         `json:"byteSourceRef,omitempty"`
 	ByteSourceName string         `json:"byteSourceName,omitempty"`
 	HTTPBasicAuth  *HTTPBasicAuth `json:"httpBasicAuth,omitempty"`
@@ -1040,9 +1067,10 @@ type PlayableSource struct {
 	// Tier optionally marks interchangeable sources of the same quality tier.
 	// Sources sharing a non-nil Tier may be reordered by Ether's source routing
 	// (owner preference, measured startup, and stall demotion) and may overtake
-	// each other after the ranked open grace period. Sources in different tiers
-	// keep the plugin's tier order; when Tier is nil, the plugin's exact order
-	// is kept.
+	// each other after the ranked open grace period. Distinct tiers and sources
+	// without a tier keep the plugin's starting order. After eight seconds, a
+	// ready lower-resolution video can take over from a higher-resolution
+	// video that is still opening, including across tier boundaries.
 	Tier *int  `json:"tier,omitempty"`
 	Size int64 `json:"size,omitempty"`
 	// SizeApproximate marks Size as an approximate hint (for example from a
@@ -1084,6 +1112,19 @@ type PlayableSource struct {
 	Container *ContainerRef  `json:"container,omitempty"`
 	Release   *ReleaseHint   `json:"release,omitempty"`
 	Parts     []KindItemPart `json:"parts,omitempty"`
+	// Subtitles lists external subtitle files (SubRip or WebVTT) offered with
+	// this source. Each URL must be inside the plugin's network grants.
+	Subtitles []SourceSubtitle `json:"subtitles,omitempty"`
+}
+
+// SourceSubtitle is one external subtitle file of a PlayableSource. Language
+// is a BCP 47 or ISO 639 tag; empty or "und" lists the file without one.
+// Label is the track name clients show.
+type SourceSubtitle struct {
+	URL      string `json:"url"`
+	Language string `json:"language"`
+	Label    string `json:"label,omitempty"`
+	Forced   bool   `json:"forced,omitempty"`
 }
 
 // ContainerRef describes an archive member inside one or more volume streams
@@ -1159,6 +1200,9 @@ type KindResolveRequest struct {
 // KindResolveResponse is the response returned by a plugin's kind_resolve
 // handler (spec §4.1).
 type KindResolveResponse struct {
+	// AllowStereo opts sources in this reply into compatible automatic 3D playback.
+	AllowStereo bool `json:"allowStereo,omitempty"`
+
 	// With sources, Pending is a fallback if cache policy blocks every source.
 	Pending   bool             `json:"pending,omitempty"`
 	RetryInMS int64            `json:"retryInMs,omitempty"`

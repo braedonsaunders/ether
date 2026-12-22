@@ -19,6 +19,7 @@ import {
   ListChecks,
   Folder,
   Heart,
+  ImageIcon,
   Layers,
   LayoutGrid,
   LayoutTemplate,
@@ -56,6 +57,7 @@ import { StremioImportDrawer } from "./StremioImportDrawer";
 import { isBlankCollectionSpec, newCollectionHref } from "./links";
 import { DragHandle, SortableList, type DragHandleProps } from "../../components/Sortable";
 import { librariesApi, type Library } from "../libraries/api";
+import { TitleArtworkDrawer, useCanChangeArtwork } from "../metadata/studio/TitleArtworkDrawer";
 
 // Use the declared scope, as the console's library tab preview does.
 function collectionMatchesLibrary(spec: CollectionSpec, library: Library) {
@@ -118,6 +120,12 @@ function loadUnsavedNewDrafts() {
   });
 }
 
+function toggled(set: Set<string>, value: string) {
+  const next = new Set(set);
+  if (!next.delete(value)) next.add(value);
+  return next;
+}
+
 export default function CollectionsGallery({
   browseSearch,
   active = true,
@@ -132,6 +140,9 @@ export default function CollectionsGallery({
   const [q, setQ] = useState("");
   const [filter, setFilter] = useState<Filter>("all");
   const [libraryFilter, setLibraryFilter] = useState(0);
+  const canChangeArtwork = useCanChangeArtwork();
+  const [artworkKey, setArtworkKey] = useState<string | null>(null);
+  const collectionActions = useRef<HTMLButtonElement>(null);
   const libraries = useAsync((signal) => librariesApi.list(signal), []);
   const selectedLibrary = libraries.data?.find((library) => library.id === libraryFilter);
   const [describe, setDescribe] = useState(false);
@@ -139,6 +150,7 @@ export default function CollectionsGallery({
     open: false,
   });
   const [collapsedFolders, setCollapsedFolders] = useState<Set<string>>(() => new Set());
+  const [collapsedPinned, setCollapsedPinned] = useState<Set<string>>(() => new Set());
   const [selecting, setSelecting] = useState(false);
   const [checked, setChecked] = useState<Set<string>>(() => new Set());
   const selectionAnchor = useRef<string | null>(null);
@@ -158,13 +170,17 @@ export default function CollectionsGallery({
   const order = useAsync(() => api.collectionOrder(), []);
   const [savingOrder, setSavingOrder] = useState(false);
   const mode = order.data?.mode ?? "existing";
-  const saveOrder = async (nextMode: CollectionOrder, ids?: string[]) => {
-    setSavingOrder(true);
+  // The preview defaults to the first row, so hold it in place before rows move.
+  const keepPreview = () => {
     if (!compact && selected?.id && !params.has("collection")) {
       const next = new URLSearchParams(params);
       next.set("collection", selected.id);
       setParams(next, { replace: true });
     }
+  };
+  const saveOrder = async (nextMode: CollectionOrder, ids?: string[]) => {
+    setSavingOrder(true);
+    keepPreview();
     try {
       order.setData(await api.setCollectionOrder(nextMode, ids));
       await collections.reload();
@@ -209,6 +225,7 @@ export default function CollectionsGallery({
       const id = c.id!;
       if (pendingFavorites.has(id)) return;
       const favorite = !c.favorite;
+      keepPreview();
       setPendingFavorites((previous) => new Map(previous).set(id, favorite));
       try {
         await api.setCollectionFavorite(id, favorite);
@@ -242,7 +259,12 @@ export default function CollectionsGallery({
       (filter === "all" ||
         (filter === "favorites" ? c.favorite : c.browseInApps === (filter === "shown"))),
   );
-  const ordered = items;
+  // Favorites belong to one console account, while the order is shared with apps.
+  // Pin them for display only, and leave an owner's custom order alone.
+  const pinning = filter !== "favorites" && order.data != null && mode !== "custom";
+  const pinned = pinning ? items.filter((c) => c.favorite) : [];
+  const unpinned = pinning ? items.filter((c) => !c.favorite) : items;
+  const ordered = [...pinned, ...unpinned];
   const reorder = (nextItems: CollectionSpec[]) => {
     const visible = new Set(nextItems.map((c) => c.id));
     let index = 0;
@@ -314,6 +336,20 @@ export default function CollectionsGallery({
         toggle: (id, range) => toggleChecked(id, matchedIds, range),
       }
     : undefined;
+  const listSelection: CardSelection | undefined = selection && {
+    ...selection,
+    toggle: (id, range) => {
+      const visible = [
+        ...collectionGroups(pinned, t("Favourites")).filter((g) => !collapsedPinned.has(g.folder)),
+        ...collectionGroups(unpinned).filter((g) => !collapsedFolders.has(g.folder)),
+      ];
+      toggleChecked(
+        id,
+        visible.flatMap((group) => group.items.map((c) => c.id!)),
+        range,
+      );
+    },
+  };
   const bulkAct = async (action: CollectionBulkAction) => {
     const targets = action === "delete" ? deletableItems : selectedItems;
     if (busy || !targets.length) return;
@@ -735,21 +771,34 @@ export default function CollectionsGallery({
                 </div>
               ) : (
                 <>
+                  {pinned.length > 0 && (
+                    <CollectionList
+                      label={t("Favourites")}
+                      items={pinned}
+                      favorites={favorites}
+                      viewerName={viewerName}
+                      selectedId={compact && !showDetail ? undefined : selected?.id}
+                      selection={listSelection}
+                      collapsedFolders={collapsedPinned}
+                      onToggleFolder={(folder) =>
+                        setCollapsedPinned((prev) => toggled(prev, folder))
+                      }
+                      onSelect={(id) => select(id)}
+                      onManageAddon={(addonId) => setImportDrawer({ open: true, addonId })}
+                      custom={false}
+                      canReorder={false}
+                      onReorder={reorder}
+                    />
+                  )}
                   <CollectionList
-                    items={items}
+                    items={unpinned}
                     favorites={favorites}
                     viewerName={viewerName}
                     selectedId={compact && !showDetail ? undefined : selected?.id}
-                    selection={selection}
-                    onToggleChecked={toggleChecked}
+                    selection={listSelection}
                     collapsedFolders={collapsedFolders}
                     onToggleFolder={(folder) =>
-                      setCollapsedFolders((prev) => {
-                        const next = new Set(prev);
-                        if (next.has(folder)) next.delete(folder);
-                        else next.add(folder);
-                        return next;
-                      })
+                      setCollapsedFolders((prev) => toggled(prev, folder))
                     }
                     onSelect={(id) => select(id)}
                     onManageAddon={(addonId) => setImportDrawer({ open: true, addonId })}
@@ -796,6 +845,19 @@ export default function CollectionsGallery({
               actions={
                 selectMode ? undefined : (
                   <>
+                    {canChangeArtwork && selected.key ? (
+                      <TitleArtworkDrawer
+                        open={artworkKey === selected.key}
+                        fixedTarget={{
+                          key: selected.key,
+                          type: "collection",
+                          label: selected.name,
+                        }}
+                        restoreFocusTo={() => collectionActions.current}
+                        onClose={() => setArtworkKey(null)}
+                        onSaved={() => void collections.reload()}
+                      />
+                    ) : null}
                     <Button size="sm" onClick={() => edit(selected)}>
                       <Pencil size={14} /> {t("Edit collection")}
                     </Button>
@@ -810,10 +872,21 @@ export default function CollectionsGallery({
                     <AddToPageButton spec={selected} variant="button" />
                     <PluginActionMenu
                       slot="actionMenu.collection"
+                      triggerRef={collectionActions}
                       recordId={String(selected.id)}
                       onRefresh={() => void collections.reload()}
                       label={t("Collection actions")}
                       items={[
+                        ...(canChangeArtwork && selected.key
+                          ? [
+                              {
+                                key: "change-title-artwork",
+                                label: t("Change artwork…"),
+                                icon: ImageIcon,
+                                onSelect: () => setArtworkKey(selected.key ?? null),
+                              },
+                            ]
+                          : []),
                         ...(narrow
                           ? [
                               {
@@ -904,43 +977,16 @@ const ROW =
 const ACTIVE = "bg-primary-subtle text-fg ring-1 ring-inset ring-primary/30";
 const INACTIVE = "text-fg hover:bg-surface-hover";
 
-function CollectionList({
-  items,
-  favorites,
-  viewerName,
-  selectedId,
-  selection,
-  onToggleChecked,
-  collapsedFolders,
-  onToggleFolder,
-  onSelect,
-  onManageAddon,
-  custom,
-  canReorder,
-  onReorder,
-}: {
-  items: CollectionSpec[];
-  favorites: FavoriteControls;
-  viewerName: (id: number) => string;
-  selectedId?: string;
-  selection?: CardSelection;
-  onToggleChecked: (id: string, order: string[], range?: boolean) => void;
-  collapsedFolders: Set<string>;
-  onToggleFolder: (folder: string) => void;
-  onSelect: (id: string) => void;
-  onManageAddon: (addonId: string) => void;
-  custom: boolean;
-  canReorder: boolean;
-  onReorder: (items: CollectionSpec[]) => void;
-}) {
+function collectionGroups(items: CollectionSpec[], pinnedLabel?: string) {
   const category = (c: CollectionSpec) =>
-    c.rowPluginId
+    pinnedLabel ??
+    (c.rowPluginId
       ? t("From {plugin}", { plugin: c.rowPluginName || c.rowPluginId })
       : c.builtIn
         ? t("Built in")
         : c.ownerUserId
           ? t("Viewers’ own collections")
-          : t("Your library");
+          : t("Your library"));
   const groups: { category: string; folder: string; start: number; items: CollectionSpec[] }[] = [];
   for (const [index, c] of items.entries()) {
     const label = category(c);
@@ -952,15 +998,39 @@ function CollectionList({
       groups.push({ category: label, folder, start: index, items: [c] });
     }
   }
-  const rowSelection = selection && {
-    ...selection,
-    toggle: (id: string, range?: boolean) =>
-      onToggleChecked(
-        id,
-        groups.flatMap((g) => (collapsedFolders.has(g.folder) ? [] : g.items.map((c) => c.id!))),
-        range,
-      ),
-  };
+  return groups;
+}
+
+function CollectionList({
+  label: pinnedLabel,
+  items,
+  favorites,
+  viewerName,
+  selectedId,
+  selection,
+  collapsedFolders,
+  onToggleFolder,
+  onSelect,
+  onManageAddon,
+  custom,
+  canReorder,
+  onReorder,
+}: {
+  label?: string;
+  items: CollectionSpec[];
+  favorites: FavoriteControls;
+  viewerName: (id: number) => string;
+  selectedId?: string;
+  selection?: CardSelection;
+  collapsedFolders: Set<string>;
+  onToggleFolder: (folder: string) => void;
+  onSelect: (id: string) => void;
+  onManageAddon: (addonId: string) => void;
+  custom: boolean;
+  canReorder: boolean;
+  onReorder: (items: CollectionSpec[]) => void;
+}) {
+  const groups = collectionGroups(items, pinnedLabel);
 
   return (
     <SortableList
@@ -976,7 +1046,7 @@ function CollectionList({
             favorites={favorites}
             owner={c.ownerUserId ? viewerName(c.ownerUserId) : undefined}
             selected={selectedId === c.id}
-            selection={rowSelection}
+            selection={selection}
             onSelect={onSelect}
             handle={canReorder || custom ? handle : undefined}
             custom={custom}
@@ -1092,7 +1162,7 @@ function CollectionRow({
         className={cn(
           ROW,
           (selection ? selection.checked.has(c.id!) : selected) ? ACTIVE : INACTIVE,
-          (selection || handle) && "ps-10",
+          "ps-10",
           c.id && "pe-11",
         )}
       >

@@ -66,9 +66,10 @@ func (m *Manager) SourcePlaybackProgress(ctx context.Context, id, revision strin
 	if state == "paused" && s.cur != nil {
 		pausedRelease = s.cur.releaseID()
 	}
+	reserve := s.reserveRequestLocked(position, state)
 	s.mu.Unlock()
 	if redirectGen != nil {
-		m.recordDeliveredRelease(s, redirectGen)
+		m.recordDeliveredRelease(ctx, s, redirectGen)
 	}
 	if prevState == "playing" && state == "playing" && position > prevPos {
 		m.queueVideoLoudness(s, prevPos, position)
@@ -80,6 +81,6 @@ func (m *Manager) SourcePlaybackProgress(ctx context.Context, id, revision strin
 	}
 	m.startSubtitleCheck(s)
 	m.noteCause(pausedRelease, core.CacheCausePaused)
-	m.maintainReserve(s, position, state)
+	m.maintainReserve(s, reserve)
 	return nil
 }

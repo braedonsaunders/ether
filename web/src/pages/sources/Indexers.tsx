@@ -28,7 +28,9 @@ import {
   TestButton,
   type TestState,
 } from "../../components/fields";
-import { Section, SubtabNav } from "../../components/layout";
+import { Section } from "../../components/layout";
+import { PageSections } from "../../components/PageHeader";
+import { metadataSourcesOverview } from "../../lib/metadataSources";
 import { SortableList } from "../../components/Sortable";
 import { SaveBar, useDraft } from "../../components/SaveBar";
 import { SettingsRow } from "../../components/SettingsRow";
@@ -692,7 +694,7 @@ export function IndexerList({
 
   return (
     <>
-      <SubtabNav
+      <PageSections
         ariaLabel={t("Indexers")}
         active={definitionsTab ? "definitions" : "indexers"}
         onSelect={(key) => setParams(key === "definitions" ? { section: key } : {})}
@@ -958,6 +960,10 @@ export function IndexerList({
             onUpload={() => {
               setPicking(false);
               setUploading("add");
+            }}
+            onOpenDefinitions={() => {
+              setPicking(false);
+              setParams({ section: "definitions" });
             }}
           />
         )}
@@ -1457,6 +1463,8 @@ export function AddonStreamsSection() {
     [resolver],
   );
   const { draft, setDraft, dirty, reset } = useDraft<boolean>(saved);
+  // Cinemeta numbers specials for add-on streams.
+  const cinemeta = useAsync(metadataSourcesOverview, []).data?.endpoints?.cinemeta;
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<unknown>(null);
   if (config.error) return <ErrorPanel error={config.error} onRetry={() => void config.reload()} />;
@@ -1486,6 +1494,11 @@ export function AddonStreamsSection() {
         )}
         onChange={setDraft}
       />
+      {cinemeta ? (
+        <p className="px-4 py-3 [overflow-wrap:anywhere] text-xs text-fg-muted sm:px-5">
+          {t("Cinemeta uses a custom endpoint ({variable}): {url}", { ...cinemeta })}
+        </p>
+      ) : null}
       <SaveBar
         dirty={dirty}
         saving={saving}

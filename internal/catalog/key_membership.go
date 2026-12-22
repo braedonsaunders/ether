@@ -97,8 +97,8 @@ func (c *Catalog) stepAsideCondition(heldColumn, itemColumn string, f core.Filte
 
 // HomeMembershipWhere compiles indexed catalogue membership for a caller's
 // correlated point lookup against catalog_titles t.
-func (c *Catalog) HomeMembershipWhere(f core.Filter) (string, []any, error) {
-	return c.browseWhereForCandidates(membershipFilter(f), true, browseAllTiers, c.config(), c.now().Unix(), false, true)
+func (c *Catalog) HomeMembershipWhere(ctx context.Context, f core.Filter) (string, []any, error) {
+	return c.browseWhereForCandidates(ctx, membershipFilter(f), true, browseAllTiers, c.config(), c.now().Unix(), false, true)
 }
 
 // CatchUpTitleAdmission checks a linked guide title and its parent under the
@@ -109,12 +109,12 @@ func (c *Catalog) CatchUpTitleAdmission(ctx context.Context, key string, filters
 	for _, f := range filters {
 		f = c.viewerPaging(ctx, normalizeConsoleFilter(f))
 		child := f.Type == core.TypeEpisode || f.Type == core.TypeSeason
-		where, bind, err := c.browseWhereForCandidates(f, child, browseAllTiers, c.config(), c.now().Unix(), false, true)
+		where, bind, err := c.browseWhereForCandidates(ctx, f, child, browseAllTiers, c.config(), c.now().Unix(), false, true)
 		if err != nil {
 			return "", nil, err
 		}
 		if child {
-			rules, ruleArgs := c.browseViewerRules(f)
+			rules, ruleArgs := c.browseViewerRules(ctx, f)
 			if len(rules) != 0 {
 				where += " AND " + strings.Join(rules, " AND ")
 				bind = append(bind, ruleArgs...)

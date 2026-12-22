@@ -42,6 +42,8 @@ func (e *Engine) completedOpeningSegment(pf *postedFile, slot int, head *opening
 		if len(head.data) > 0 && pf.validateArticleIdentity(slot, head.data, head.part) == nil {
 			seg, err := e.normalize(pf, slot, head.data, head.part)
 			if err == nil {
+				seg.tag(head.id)
+				seg.fetchedBy(nil) // fetched while opening, for no session yet
 				return seg
 			}
 		}

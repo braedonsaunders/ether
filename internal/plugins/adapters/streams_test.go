@@ -930,6 +930,12 @@ func (s *stubControlledIndexer) SearchWithOptions(ctx context.Context, req core.
 }
 
 func TestLocalFileReleasesSkipsDuplicateLocalPreservesCacheAndBoundsSlowPlugin(t *testing.T) {
+	// The resolver's startup read can return the only SQLite connection
+	// to the folder lookup. Keep both sides of that handoff in one bubble.
+	synctest.Test(t, testLocalFileReleases)
+}
+
+func testLocalFileReleases(t *testing.T) {
 	env := newStreamTestEnv(t)
 	ctx := context.Background()
 	stub := &stubControlledIndexer{}
@@ -984,16 +990,14 @@ func TestLocalFileReleasesSkipsDuplicateLocalPreservesCacheAndBoundsSlowPlugin(t
 	}
 
 	stub.hang = true
-	synctest.Test(t, func(t *testing.T) {
-		bg := core.WithIndexerPurpose(t.Context(), core.IndexerPurposeAvailability)
-		start := time.Now()
-		_, complete := sources.LocalFileReleases(bg, req)
-		elapsed := time.Since(start)
-		if !complete {
-			t.Fatal("timed-out folder lookup must return complete=true so remote search is not stalled")
-		}
-		if want := core.BackgroundFileProbeTimeout; elapsed != want || stub.lastOpts.WaitTimeout != want {
-			t.Fatalf("background lookup elapsed=%v WaitTimeout=%v, want %v", elapsed, stub.lastOpts.WaitTimeout, want)
-		}
-	})
+	bg := core.WithIndexerPurpose(t.Context(), core.IndexerPurposeAvailability)
+	start := time.Now()
+	_, complete = sources.LocalFileReleases(bg, req)
+	elapsed := time.Since(start)
+	if !complete {
+		t.Fatal("timed-out folder lookup must return complete=true so remote search is not stalled")
+	}
+	if want := core.BackgroundFileProbeTimeout; elapsed != want || stub.lastOpts.WaitTimeout != want {
+		t.Fatalf("background lookup elapsed=%v WaitTimeout=%v, want %v", elapsed, stub.lastOpts.WaitTimeout, want)
+	}
 }

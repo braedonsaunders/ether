@@ -15,6 +15,10 @@ type seriesCandidate struct {
 }
 
 func (s *State) readSeriesCandidates(ctx context.Context, query string, args []any) ([]seriesCandidate, error) {
+	query, err := ContinueTables(ctx, s.db, query)
+	if err != nil {
+		return nil, err
+	}
 	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err

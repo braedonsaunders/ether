@@ -47,6 +47,9 @@ func (a *App) buildDocRegistry(mgr *plugins.Manager) *screens.DocRegistry {
 		},
 	})
 	sync := func(ctx context.Context, r plugins.Record) {
+		// Home built while this plugin's documents had failed reported them
+		// as pending; a sync can change that either way.
+		defer frontend.HomeWorkSettled()
 		if !plugins.ScreensUseDocuments(r.Manifest) {
 			reg.Remove(r.ID)
 			reg.SetDocumentFailure(r.ID, false)

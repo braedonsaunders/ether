@@ -9,7 +9,6 @@ import (
 	"errors"
 	"math/big"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -29,13 +28,7 @@ type sourceOfferWrite struct {
 }
 
 func (w sourceOfferWrite) offer() frontend.SourceOffer {
-	target := frontend.SourceOfferTarget{Item: w.item}
-	if w.selector.kind == "detail" {
-		target.DetailSource, target.ETag = w.selector.reference, w.selector.revision
-	} else {
-		target.VersionHandle, target.ListedRelease, _ = strings.Cut(w.selector.reference, "|")
-	}
-	return frontend.SourceOffer{ID: w.wire, Target: target, ExpiresAt: time.UnixMilli(w.header.ExpiresMillis).UTC()}
+	return frontend.SourceOffer{ID: w.wire, Target: w.selector.target(w.item), ExpiresAt: time.UnixMilli(w.header.ExpiresMillis).UTC()}
 }
 
 func (s *sourceOffers) localOffers() bool {

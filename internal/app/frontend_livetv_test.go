@@ -274,6 +274,7 @@ func TestM3UGuideOver4096Channels(t *testing.T) {
 	if err = tx.Commit(); err != nil {
 		t.Fatal(err)
 	}
+	a.livetv.LineupWritten(ctx) // channels written in SQL, outside the service
 	inst, err := (m3u.Frontend{}).Mount(ctx, frontend.Host{Identity: frontendtest.Identity{ResolveFunc: func(context.Context, string) (*frontend.Viewer, error) { return owner, nil }}, LiveTV: surfaceLiveTV{app: a}, Sessions: frontendtest.Sessions{}})
 	if err != nil {
 		t.Fatal(err)

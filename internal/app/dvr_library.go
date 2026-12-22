@@ -16,6 +16,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/libraries"
 	"github.com/braedonsaunders/ether/internal/livetv/dvr"
+	"github.com/braedonsaunders/ether/internal/perftrace"
 	"github.com/braedonsaunders/ether/internal/pluginitems"
 	"github.com/braedonsaunders/ether/internal/plugins"
 	"github.com/braedonsaunders/ether/internal/plugins/adapters"
@@ -209,6 +210,7 @@ func (l *dvrLibrary) changed() {
 	l.running = true
 	l.mu.Unlock()
 	accepted := l.a.background.Start(func(parent context.Context) {
+		parent = perftrace.WithOrigin(parent, "recordings library sync")
 		for {
 			ctx, cancel := context.WithTimeout(parent, 2*time.Minute)
 			more, err := l.sync(ctx)
@@ -397,7 +399,15 @@ func dvrLibraryItems(recs []dvr.Recording) (tv, movies []core.KindItem) {
 // recordings folder.
 func (l *dvrLibrary) resolve(ctx context.Context, item core.KindItem) ([]core.PlayableSource, error) {
 	sources, err := dvrResolve(ctx, item)
-	if err == nil || !l.a.liveTVRemote() {
+	if err == nil {
+		return sources, nil
+	}
+	if !l.a.liveTVRemote() {
+		// Serving Live TV in place of the dedicated node: a recording that
+		// is not on this node's disk was made there.
+		if node := l.a.offlineLiveTVNodeName(ctx); node != "" {
+			return nil, &core.RecordingNodeOfflineError{Node: node}
+		}
 		return sources, err
 	}
 	id, ok := strings.CutPrefix(item.Ref.External(), "rec-")

@@ -86,7 +86,7 @@ func (s *Service) ApplyImportedMatches(ctx context.Context, rootID int64) (int, 
 		// both SQLite and PostgreSQL count Unicode characters in substr()
 		// and length(), so non-ASCII folder names match accurately.
 		rows, err := s.db.QueryContext(ctx, `SELECT id FROM local_files
-			WHERE root_id=? AND manual=0 AND missing_since=0 AND kind IN (?,?,?)
+			WHERE root_id=? AND manual=0 AND match_source NOT IN ('owner','manual') AND missing_since=0 AND kind IN (?,?,?)
 			AND (relpath=? OR substr(relpath,1,length(?))=?) ORDER BY relpath`,
 			rootID, int(KindVideo), int(KindDisc), int(KindStrm), m.Dir, prefix, prefix)
 		if err != nil {

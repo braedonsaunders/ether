@@ -194,6 +194,7 @@ func (s *Server) decorateDiscoveryMetadata(ctx context.Context, pr *Request, t, 
 
 	if selected.PosterVersion != "" {
 		m.Thumb = discoveryArtworkURL(t.Key, "poster", selected.PosterVersion, pr.Language)
+		notePosterRating(ctx, t, m.RatingKey)
 		if t.Type != frontend.TypeEpisode {
 			hasPoster := false
 			for i := range m.Image {

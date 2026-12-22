@@ -391,6 +391,9 @@ type BrowseQuery struct {
 	// ListPolicyFacts reads title rows and only the extra facts the active
 	// catalogue and viewer policies need. Use it for cards with no fact filters.
 	ListPolicyFacts bool
+	// VoteCountSample reads the ordered popularity window for a rating
+	// threshold. Its rows are for sampling vote counts, not for display.
+	VoteCountSample bool
 }
 
 // ListRows asks a key-ordered Browse page for a whole-library export's rows:
@@ -578,6 +581,9 @@ type Collection struct {
 	CreatedAt           time.Time `json:"-"`
 	GeneratedPoster     bool      `json:"-"`
 	NetworkFallbackLogo string    `json:"-"`
+	// SharedCatalogueMembers means serving can only narrow the published
+	// shared catalogue membership.
+	SharedCatalogueMembers bool `json:"-"`
 }
 
 // OwnedCollectionLister lists the collections the owner made or can browse,
@@ -1158,6 +1164,15 @@ type OriginSource interface {
 	Origin() string
 }
 
+// SessionSourceReporter is implemented by a MediaSource that can tell, for one
+// playback session (PlaybackRead.PlayID), how many article bytes its reads
+// obtained, each article once however often it was re-read: fetched from
+// providers for the session, or from a cache (stored on disk earlier, another
+// listing's copy, or fetched for another viewer of the same file).
+type SessionSourceReporter interface {
+	SessionSourceBytes(playID string) (fetched, cached int64)
+}
+
 // MIMESource is implemented by a MediaSource that knows its declared media
 // MIME type (for example a plugin kind stream declaring audio/flac or
 // application/epub+zip).
@@ -1290,6 +1305,9 @@ type StreamInfo struct {
 	Width              int     `json:"width,omitempty"`
 	Height             int     `json:"height,omitempty"`
 	FrameRate          float64 `json:"frameRate,omitempty"`
+	// MachineTranslated marks a subtitle its provider reports as AI or
+	// machine translated. Frontends name it in the track label.
+	MachineTranslated bool `json:"machineTranslated,omitempty"`
 	// Optional probe facts are nil/empty when the source did not report them.
 	AverageFrameRate   *float64 `json:"averageFrameRate,omitempty"`
 	ReferenceFrameRate *float64 `json:"referenceFrameRate,omitempty"`
@@ -1354,6 +1372,9 @@ type StreamInfo struct {
 	ProviderTitle  string `json:"providerTitle,omitempty"`
 	External       bool   `json:"external,omitempty"` // sidecar subtitle (OpenSubtitles)
 	ExternalURL    string `json:"externalUrl,omitempty"`
+	// PreparedSubtitleCacheURL lets a selection follow a provider track
+	// between its prepared and materialized representation.
+	PreparedSubtitleCacheURL string `json:"-"`
 
 	// DolbyVisionProfile is the DV profile (5, 7, 8...) from the DOVI
 	// configuration record; 0 when unknown or not Dolby Vision.

@@ -1,11 +1,11 @@
 package store
 
 import (
-	"os"
 	"strconv"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/hoststat"
+	"github.com/braedonsaunders/ether/internal/livestat"
 )
 
 // SQLite page-cache sizing (#643). cache_size is per connection, so a fixed
@@ -72,7 +72,7 @@ func sqliteMmapBytes(dbBytes int64) int64 {
 // (absent or empty file: the floors).
 func sqliteCachePragmas(path string) (cacheKiB, mmapBytes int64) {
 	var dbBytes int64
-	if st, err := os.Stat(path); err == nil {
+	if st, err := livestat.Stat(path); err == nil {
 		dbBytes = st.Size()
 	}
 	capacity := hoststat.ResolveMemoryCapacity("", hoststat.PhysicalMemory())

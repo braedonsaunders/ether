@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/perftrace"
 	"github.com/braedonsaunders/ether/internal/state"
 )
 
@@ -73,6 +74,7 @@ func (e *Engine) onEvent(ev state.Event) {
 
 // eventLoop processes watch-state events in order.
 func (e *Engine) eventLoop(ctx context.Context) {
+	ctx = perftrace.WithOrigin(ctx, "personalize playback events")
 	defer e.wg.Done()
 	for {
 		select {

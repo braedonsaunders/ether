@@ -353,8 +353,9 @@ func (s *Session) rungsLocked() []core.HLSRung {
 		video, videoPeak, codec, dr := qualityMetadata(s.info, r)
 		avg := r.avgKbps
 		if s.boundedHLSVideo(r.decision) {
+			// The steady segments carry the average and the VBR peak.
 			rp := runPlan{decision: r.decision}
-			s.boundHLSRateLocked(t, &rp)
+			s.boundHLSRateLocked(t, s.velaOpeningEndLocked(), &rp)
 			if rate := rp.rate; rate.TargetKbps > 0 {
 				avg = hlsMuxKbps(float64(rate.TargetKbps + decisionAudioKbps(s.info, r.decision)))
 				video, videoPeak = rate.TargetKbps*1000, rate.MaxrateKbps*1000
@@ -945,9 +946,27 @@ func setAdaptiveHEVCLevel(r *rung, v *core.StreamInfo, constraint string) {
 	setRungVideoCodec(r, video)
 }
 
-// hlsPeakWindowLocked is the shortest RFC8216 peak measurement window.
+// hlsPeakWindowLocked is the shortest peak measurement window of any segment
+// in the session. Declared peaks must hold for all of them.
 func (s *Session) hlsPeakWindowLocked() time.Duration {
-	if s.velaOpening != nil && s.plan != nil && s.plan.shortOpening && !s.decision.VideoCopy {
+	return s.hlsRunPeakWindowLocked(0)
+}
+
+// velaOpeningEndLocked is the first segment after Vela's short opening cuts,
+// whose own peaks are bounded segment by segment; 0 without them.
+func (s *Session) velaOpeningEndLocked() int {
+	if s.velaOpening == nil || s.plan == nil || !s.plan.shortOpening || s.decision.VideoCopy {
+		return 0
+	}
+	return s.plan.openingSegs
+}
+
+// hlsRunPeakWindowLocked is the shortest RFC8216 peak measurement window
+// among the segments a run starting at seg produces. Only the half-second
+// opening cuts need the half-second window; a run after them gets the
+// steady window, and with it a higher rate under the same declared peak.
+func (s *Session) hlsRunPeakWindowLocked(seg int) time.Duration {
+	if seg < s.velaOpeningEndLocked() {
 		return min(500*time.Millisecond, s.plan.Dur(0))
 	}
 	target := s.segDur

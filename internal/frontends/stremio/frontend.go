@@ -209,7 +209,9 @@ func (i *instance) manifest(w http.ResponseWriter, r *http.Request) {
 	}
 	catalogs := []any{}
 	genres := map[string][]string{}
-	genreCtx, cancelGenres := context.WithTimeout(frontend.WithIndexedFacetReads(r.Context()), 250*time.Millisecond)
+	// Genres are read in full on the request's own context from the
+	// maintained facet tallies: a picker is never cut short by a timer.
+	genreCtx := frontend.WithIndexedFacetReads(r.Context())
 	for _, catalog := range catalogDescriptors(views) {
 		extras := make([]any, 0, len(catalog.extras))
 		for _, name := range catalog.extras {
@@ -219,7 +221,12 @@ func (i *instance) manifest(w http.ResponseWriter, r *http.Request) {
 				// its options; without them Discover offers no genre filter.
 				options, ok := genres[catalog.typ]
 				if !ok {
-					options = i.genreOptions(genreCtx, viewer, deviceFor(credential), views, catalog.typ)
+					options, err = i.genreOptions(genreCtx, viewer, deviceFor(credential), views, catalog.typ)
+					if err != nil {
+						slog.Error("read genre options", "component", "stremio", "type", catalog.typ, "err", err)
+						http.Error(w, "Unavailable", http.StatusServiceUnavailable)
+						return
+					}
 					genres[catalog.typ] = options
 				}
 				if len(options) > 0 {
@@ -230,7 +237,6 @@ func (i *instance) manifest(w http.ResponseWriter, r *http.Request) {
 		}
 		catalogs = append(catalogs, map[string]any{"type": catalog.typ, "id": catalog.id, "name": catalog.name, "extra": extras})
 	}
-	cancelGenres()
 	collections, err := i.collectionCatalogs(r, viewer, deviceFor(credential))
 	if err != nil {
 		http.Error(w, "Unavailable", http.StatusServiceUnavailable)
@@ -249,24 +255,25 @@ func (i *instance) manifest(w http.ResponseWriter, r *http.Request) {
 const maxGenreOptions = 100
 
 // genreOptions lists the genres of the catalogue libraries of one Stremio
-// type, as the values the catalog's genre extra filters by. A library whose
-// genres cannot be read is left out; no genres leaves the extra as it was.
-func (i *instance) genreOptions(ctx context.Context, viewer *frontend.Viewer, device frontend.Device, views []frontend.View, typ string) []string {
+// type, as the values the catalog's genre extra filters by. A library
+// without a genre facet adds none; no genres leaves the extra as it was. Any
+// other read failure fails the manifest rather than listing genres missing.
+func (i *instance) genreOptions(ctx context.Context, viewer *frontend.Viewer, device frontend.Device, views []frontend.View, typ string) ([]string, error) {
 	read := i.host.Experience.Facets
 	if reader, ok := i.host.Experience.(frontend.FilterFacetReader); ok {
 		read = reader.FilterFacets
 	}
 	counts := make(map[string]int)
 	for _, view := range views {
-		if ctx.Err() != nil {
-			break
-		}
 		if view.PluginID != "" || stremioLibraryType(view) != typ {
 			continue
 		}
 		facets, err := read(ctx, viewer, device, view.ID, "genre")
-		if err != nil || ctx.Err() != nil {
+		if errors.Is(err, frontend.ErrNotFound) || errors.Is(err, frontend.ErrNotAvailable) {
 			continue
+		}
+		if err != nil {
+			return nil, err
 		}
 		for _, facet := range facets {
 			if facet.Key != "" {
@@ -288,5 +295,5 @@ func (i *instance) genreOptions(ctx context.Context, viewer *frontend.Viewer, de
 		out = out[:maxGenreOptions]
 	}
 	slices.Sort(out)
-	return out
+	return out, nil
 }

@@ -88,7 +88,7 @@ func (s *Service) Generate(ctx context.Context, prompt, mediaType string) (*core
 	case MediaMovie, MediaShow, MediaMixed:
 		user += " Media type: " + mediaType + "."
 	}
-	msgs := []llm.Message{{Role: "system", Content: generatorSystem}, {Role: "user", Content: user}}
+	msgs := []llm.Message{{Role: "system", Content: generatorSystem + HomeQualityDraftGuide()}, {Role: "user", Content: user}}
 	var lastErr error
 	for attempt := 0; attempt < 2; attempt++ {
 		out, err := chat.Chat(ctx, msgs, true)
@@ -219,6 +219,7 @@ func (s *Service) Draft(ctx context.Context, raw, mediaType string) (*core.Colle
 
 // draftSpec is the lenient shape models produce.
 type draftSpec struct {
+	TemplateID  string            `json:"templateId"`
 	Name        string            `json:"name"`
 	Title       string            `json:"title"`
 	Description string            `json:"description"`
@@ -257,6 +258,24 @@ func (s *Service) parseDraft(ctx context.Context, content, mediaType string) (*c
 	dec.UseNumber()
 	if err := dec.Decode(&d); err != nil {
 		return nil, "", nil, fmt.Errorf("spec is not an object: %v", err)
+	}
+	if id := strings.TrimSpace(d.TemplateID); id != "" {
+		sp := homeQualityDraft(id)
+		if sp == nil {
+			return nil, "", nil, fmt.Errorf("unknown Home template %q", id)
+		}
+		if (mediaType == MediaMovie || mediaType == MediaShow) && sp.MediaType != mediaType {
+			return nil, "", nil, errors.New("the Home template doesn't match the selected media type")
+		}
+		if ctx.Value(describeAudienceKey{}) != nil {
+			sp.TemplateID = ""
+			applyDescribeAudience(ctx, sp)
+		}
+		Normalize(sp)
+		if err := s.validate(sp); err != nil {
+			return nil, "", nil, err
+		}
+		return sp, strings.TrimSpace(explanation), nil, nil
 	}
 	var notes []string
 	sp := core.CollectionSpec{

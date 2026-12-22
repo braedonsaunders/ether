@@ -74,7 +74,7 @@ func (s *Server) handleStartDASH(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.logPlaybackStart(r, p)
-	if !s.decisionArmed(pr, p.key) {
+	if !s.startDecisionArmed(r, pr, p) {
 		// admitStart decided; a stop since then ended this delivery.
 		writePlaybackStatus(w, http.StatusBadRequest)
 		return
@@ -215,6 +215,11 @@ func (s *Server) handleStartDASH(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	dec = liveSessionDecision(hs, dec)
+	startupOffset := p.offset
+	if startupOffset == 0 {
+		startupOffset = firstSegmentAt
+	}
+	s.notePlexStartOffset(ps.ID, startupOffset)
 	s.bindTranscodeStarted(entry, dec, p.offset)
 	s.notePlexEncoder(p.sessionID, frontend.StreamDASH, dec, p.offset)
 	s.noteManifestServed(p.sessionID, pr)

@@ -127,6 +127,19 @@ func sweepContractSteps(client Client) []Step {
 		)
 	}
 	switch client.Name {
+	case "plex-appletv":
+		const page = "X-Plex-Container-Start=0&X-Plex-Container-Size=24"
+		for _, path := range []string{
+			"/hubs/sections/{showSection}?includeMeta=1&count=12",
+			"/hubs/sections/{showSection}/continueWatching/items?" + page,
+			"/hubs/sections/{showSection}/popular?" + page,
+			"/library/sections/{showSection}/onDeck?" + page,
+		} {
+			steps = append(steps,
+				Step{Name: "show section GET " + path, Method: http.MethodGet, Path: path, Class: classHome},
+				Step{Name: "show section HEAD " + path, Method: http.MethodHead, Path: path, Class: classHome},
+			)
+		}
 	case "plex-web":
 		// Plex Web's Collections tab, plus the section dispatcher leaves
 		// and browse/detail requests checked by the PMS and Plex goldens.

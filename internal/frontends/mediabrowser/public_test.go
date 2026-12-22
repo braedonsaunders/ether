@@ -157,7 +157,7 @@ func TestSystemEndpointReportsCallerNetwork(t *testing.T) {
 		path, remote string
 		local, lan   bool
 	}{
-		{"/System/Endpoint", "192.168.68.70:51000", false, true},
+		{"/System/Endpoint", "192.168.1.70:51000", false, true},
 		{"/emby/System/Endpoint", "127.0.0.1:51000", true, true},
 		{"/emby/System/Endpoint", "[fe80::1]:51000", false, true},
 		{"/System/Endpoint", "100.64.1.10:51000", false, true},

@@ -319,7 +319,10 @@ func TestBedrockPlayQueueProbesVersionsConcurrentlyWithAuto(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	rs := resolver.New(idx, nil, nil, cfg, resolver.Options{Now: nowFn})
+	// These copies are saved (verified, or cached on the debrid): Plex
+	// configured rows are filled from saved copies only.
+	saved := func(context.Context, *core.Title) []core.Release { return []core.Release{rel1080, rel4K} }
+	rs := resolver.New(idx, nil, nil, cfg, resolver.Options{Now: nowFn, SavedVersionCandidates: saved})
 	defer rs.Close()
 
 	db, err := store.Open(context.Background(), dir)
@@ -442,7 +445,7 @@ func TestBedrockPlayQueueProbesVersionsConcurrentlyWithAuto(t *testing.T) {
 	var selector string
 	for _, v := range pin.variants {
 		if !v.Auto && v.Release.ID == rel4K.ID {
-			selector = versionIdentity(v)
+			selector = versionPartIdentity(v) // the id its Media is keyed by
 			if v.Release.Size != rel4K.Size {
 				t.Fatalf("4K offer lost its advertised source size: %+v", v.Release)
 			}
@@ -552,6 +555,111 @@ func TestQueuePlayIntentSharesProbeDeadline(t *testing.T) {
 	}
 }
 
+type shieldQueueReplacementPlayback struct {
+	*fakePlayback
+	active       bool
+	sharedJoinAt time.Time
+	probes       int
+}
+
+func (*shieldQueueReplacementPlayback) WarmProbeInfo(*core.User, core.ClientCaps, core.RatingKey) (core.MediaInfo, bool) {
+	return postPlayProbe, true
+}
+
+func (p *shieldQueueReplacementPlayback) HasActivePrepare(*core.User, core.RatingKey, core.ClientCaps) bool {
+	return p.active
+}
+
+func (p *shieldQueueReplacementPlayback) ProbePlexPlayHeaders(ctx context.Context, user *core.User, key core.RatingKey, caps core.ClientCaps, version string, schedule bool) error {
+	p.probes++
+	if !core.QueuePlayProbe(ctx) || version != "" || schedule {
+		return core.ErrPrepareSlow
+	}
+	p.sharedJoinAt, _ = ctx.Deadline()
+	info := core.CloneMediaInfo(postPlayProbe)
+	info.Streams[0].Codec = "hevc"
+	info.Streams[1].Language = "jpn"
+	info.Streams[2].Language = "fre"
+	p.mu.Lock()
+	p.sessions["replacement-1663"] = &core.PlaySession{
+		ID: "replacement-1663", UserID: user.ID, ClientID: caps.ClientID, Key: key, Info: info,
+		Resolution: &core.Resolution{Release: core.Release{ID: "replacement", Name: "Fjord.Harbor.1080p.HEVC"}},
+	}
+	p.mu.Unlock()
+	return nil
+}
+
+func TestShieldQueueWithCachedTracksJoinsActiveDecision(t *testing.T) {
+	checkAndroidQueueReplacement(t, "Plex for Android (TV)", "SHIELD Android TV")
+}
+
+func TestFireTVQueueWithCachedTracksJoinsActiveDecision(t *testing.T) {
+	checkAndroidQueueReplacement(t, "Plex for Amazon FireTV", "AFTMA08C15")
+}
+
+func TestGoogleTVQueueWithCachedTracksJoinsActiveDecision(t *testing.T) {
+	checkAndroidQueueReplacement(t, "Plex for Android (TV)", "Google TV Streamer")
+}
+
+func TestMobileQueueWithCachedTracksJoinsActiveDecision(t *testing.T) {
+	checkAndroidQueueReplacement(t, "Plex for Android (Mobile)", "SM-F956U")
+}
+
+func checkAndroidQueueReplacement(t *testing.T, product, device string) {
+	t.Helper()
+	f := newFixture()
+	defer f.srv.Close()
+	pb := &shieldQueueReplacementPlayback{fakePlayback: f.playback}
+	f.srv.setPlayback(pb)
+	f.srv.setVariants(&listSlotVariants{byKey: map[core.RatingKey][]core.ReleaseVariant{
+		fightClub.Key: {{ID: core.KindAutoVersionID, Auto: true, Info: postPlayProbe,
+			Release: core.Release{ID: "lead", Name: "Fjord.Harbor.1080p.H264"}}},
+	}})
+	const clientID = "shield-replacement-1663"
+	headers := map[string]string{
+		"Accept": "application/json", "X-Plex-Product": product,
+		"X-Plex-Platform": "Android", "X-Plex-Device": device, "X-Plex-Client-Identifier": clientID,
+	}
+	path := "/library/metadata/" + fightClub.Key.String()
+	uri := url.QueryEscape("server://" + f.srv.identity().MachineIdentifier + "/com.plexapp.plugins.library" + path)
+	post := f.request(t, http.MethodPost, "/playQueues?type=video&uri="+uri, headers)
+	if post.Code != http.StatusOK || pb.probes != 0 {
+		t.Fatalf("POST with verified tracks and no active decision: status=%d probes=%d", post.Code, pb.probes)
+	}
+	if video, audio, subs := trackFacts(t, decodeSectionItemsRaw(t, post.Body.Bytes())[fightClub.Key.String()]); video != "h264" || audio != "eng" || subs != 1 {
+		t.Fatalf("initial Auto tracks: video=%q audio=%q subtitles=%d, want h264, English and one subtitle", video, audio, subs)
+	}
+	queue := decodeJSON(t, post)
+	itemID := int64(queue["playQueueSelectedItemID"].(float64))
+	key := queueProbeKey{ownerUser.ID, clientID, itemID}
+	deadline, ok := f.srv.queueProbeWaits.items.Get(key)
+	if !ok {
+		t.Fatal("queue creation did not store the shared deadline")
+	}
+	pb.active = true
+	queuePath := fmt.Sprintf("/playQueues/%.0f?own=1", queue["playQueueID"])
+	get := f.request(t, http.MethodGet, queuePath, headers)
+	if get.Code != http.StatusOK || pb.probes != 1 || !pb.sharedJoinAt.Equal(deadline) {
+		t.Fatalf("queue reread: status=%d probes=%d joined until %v, want one join until %v", get.Code, pb.probes, pb.sharedJoinAt, deadline)
+	}
+	media, part := firstRawMediaAndPart(t, decodeSectionItemsRaw(t, get.Body.Bytes())[fightClub.Key.String()])
+	if media["id"] != float64(fightClub.Key) || media["selected"] != true || part["selected"] != true {
+		t.Fatalf("queue reread did not select the Auto Media and Part: %s", get.Body.String())
+	}
+	tracks, _ := part["Stream"].([]any)
+	want := []struct{ codec, language string }{{"hevc", ""}, {"eac3", "jpn"}, {"srt", "fra"}}
+	if len(tracks) != len(want) {
+		t.Fatalf("selected Auto Part has extra or missing tracks: %+v", tracks)
+	}
+	for i, expected := range want {
+		track := tracks[i].(map[string]any)
+		language, _ := track["languageCode"].(string)
+		if track["streamType"] != float64(i+1) || track["codec"] != expected.codec || language != expected.language {
+			t.Fatalf("selected Auto track %d = %+v, want %+v", i+1, track, expected)
+		}
+	}
+}
+
 // blockedAutoPick holds the first episode's playback Auto pick after discovery.
 type blockedAutoPick struct {
 	core.Resolver
@@ -581,13 +689,14 @@ func (r *blockedAutoPick) Resolve(ctx context.Context, req core.ResolveRequest) 
 
 type queueSubtitleJoinObserver struct {
 	*playback.Manager
-	joining chan struct{}
+	joining chan time.Time
 }
 
 func (p *queueSubtitleJoinObserver) ProbePlexPlayHeaders(ctx context.Context, user *core.User, key core.RatingKey, caps core.ClientCaps, version string, schedule bool) error {
 	if key == bbE1.Key && !schedule && core.QueuePlayProbe(ctx) {
+		deadline, _ := ctx.Deadline()
 		select {
-		case p.joining <- struct{}{}:
+		case p.joining <- deadline:
 		default:
 		}
 	}
@@ -625,6 +734,29 @@ func TestDirectPlayFirstPlayExposesEmbeddedSubtitlesAndSelectsAlwaysOn(t *testin
 				"X-Plex-Device", "OSX",
 				"X-Plex-Client-Identifier", "plex-mac-758",
 				"X-Plex-Session-Identifier", "sess-mac-758",
+			},
+		},
+		{
+			name: "plex-for-fire-tv",
+			headers: []string{
+				"X-Plex-Product", "Plex for Amazon FireTV",
+				"X-Plex-Platform", "Android",
+				"X-Plex-Device", "AFTMA08C15",
+				"X-Plex-Client-Identifier", "plex-firetv-1663",
+				"X-Plex-Session-Identifier", "sess-firetv-1663",
+			},
+		},
+		{
+			// The Streamer omits the profile on its queue and reads metadata
+			// before /decision. Both responses feed its first track menu.
+			name: "plex-for-android-tv-streamer",
+			headers: []string{
+				"X-Plex-Product", "Plex for Android (TV)",
+				"X-Plex-Platform", "Android",
+				"X-Plex-Device", "Google TV Streamer",
+				"X-Plex-Model", "kirkwood",
+				"X-Plex-Client-Identifier", "plex-streamer-1663",
+				"X-Plex-Session-Identifier", "sess-streamer-1663",
 			},
 		},
 		{
@@ -712,7 +844,7 @@ func TestDirectPlayFirstPlayExposesEmbeddedSubtitlesAndSelectsAlwaysOn(t *testin
 			}
 			var sourceResolver core.Resolver = rs
 			var pick *blockedAutoPick
-			if client.name == "plex-for-android-tv-shield" {
+			if client.name == "plex-for-android-tv-shield" || client.name == "plex-for-android-tv-streamer" || client.name == "plex-for-fire-tv" {
 				pick = &blockedAutoPick{Resolver: rs, ready: make(chan struct{}), release: make(chan struct{})}
 				sourceResolver = pick
 			}
@@ -748,7 +880,7 @@ func TestDirectPlayFirstPlayExposesEmbeddedSubtitlesAndSelectsAlwaysOn(t *testin
 			var player core.Playback = mgr
 			var observer *queueSubtitleJoinObserver
 			if pick != nil {
-				observer = &queueSubtitleJoinObserver{Manager: mgr, joining: make(chan struct{}, 1)}
+				observer = &queueSubtitleJoinObserver{Manager: mgr, joining: make(chan time.Time, 1)}
 				player = observer
 			}
 			f.srv.setPlayback(player)
@@ -756,6 +888,43 @@ func TestDirectPlayFirstPlayExposesEmbeddedSubtitlesAndSelectsAlwaysOn(t *testin
 
 			ep1Key := bbE1.Key.String()
 			ep2Key := bbE2.Key.String()
+
+			// Android TV can request a conversion before the decision when
+			// its first Auto row lacks video or names the audio as unknown.
+			// Tracks on a different version or the next episode don't help.
+			checkShieldAuto := func(stage, body string) {
+				t.Helper()
+				var queue struct {
+					Videos []struct {
+						Key   string `xml:"ratingKey,attr"`
+						Media []struct {
+							ID   string `xml:"id,attr"`
+							Body string `xml:",innerxml"`
+						} `xml:"Media"`
+					} `xml:"Video"`
+				}
+				if err := xml.Unmarshal([]byte(body), &queue); err != nil {
+					t.Fatalf("%s: %v", stage, err)
+				}
+				for _, item := range queue.Videos {
+					if item.Key != ep1Key {
+						continue
+					}
+					for _, media := range item.Media {
+						if media.ID != ep1Key {
+							continue
+						}
+						video, audio := streamTagsOfType(media.Body, "1"), audioTags(media.Body)
+						if len(video) != 1 || streamAttr(video[0], "codec") != "hevc" ||
+							len(audio) != 1 || streamAttr(audio[0], "codec") != "eac3" ||
+							streamAttr(audio[0], "languageCode") != "eng" || len(subtitleTags(media.Body)) != 2 {
+							t.Fatalf("%s: expected Auto's HEVC video, English EAC3 and two subtitles: %s", stage, media.Body)
+						}
+						return
+					}
+				}
+				t.Fatalf("%s: missing Auto media for episode %s", stage, ep1Key)
+			}
 
 			checkEmbeddedSubs := func(stage, body string) {
 				t.Helper()
@@ -791,6 +960,7 @@ func TestDirectPlayFirstPlayExposesEmbeddedSubtitlesAndSelectsAlwaysOn(t *testin
 			if pick == nil {
 				pq = f.request(t, http.MethodPost, queuePath, headerMap(client.headers...))
 			} else {
+				started := time.Now()
 				queueDone := make(chan *httptest.ResponseRecorder, 1)
 				go func() {
 					queueDone <- f.request(t, http.MethodPost, queuePath, headerMap(client.headers...))
@@ -807,8 +977,11 @@ func TestDirectPlayFirstPlayExposesEmbeddedSubtitlesAndSelectsAlwaysOn(t *testin
 					metaDone <- f.get(t, metadataPath, client.headers...)
 				}()
 				select {
-				case <-observer.joining:
+				case deadline := <-observer.joining:
 					close(pick.release)
+					if deadline.Before(started.Add(core.SelectedSourcePreparationTimeout)) {
+						t.Errorf("metadata loses the selected probe before it finishes: budget %v, want at least %v", deadline.Sub(started), core.SelectedSourcePreparationTimeout)
+					}
 					meta1 = <-metaDone
 					pq = <-queueDone
 				case early := <-metaDone:
@@ -834,6 +1007,10 @@ func TestDirectPlayFirstPlayExposesEmbeddedSubtitlesAndSelectsAlwaysOn(t *testin
 				t.Fatalf("GET /library/metadata ep1 %d: %s", meta1.Code, meta1.Body.String())
 			}
 			checkEmbeddedSubs("GET /library/metadata ep1", meta1.Body.String())
+			if pick != nil {
+				checkShieldAuto("POST /playQueues", pq.Body.String())
+				checkShieldAuto("GET /library/metadata ep1", meta1.Body.String())
+			}
 
 			partHeaders := headerMap(client.headers...)
 			partHeaders["Range"] = "bytes=0-15"
@@ -1031,5 +1208,83 @@ func TestMetadataReadDuringActivePrepareJoinsProbedSubtitles(t *testing.T) {
 	}
 	if idx.playSearches.Load() != 1 || probes.Load() != 1 {
 		t.Fatalf("active Prepare join repeated work: searches=%d probes=%d, want 1/1", idx.playSearches.Load(), probes.Load())
+	}
+}
+
+// Pair the probe with the actual Auto release as playback.Manager does.
+// A probe without a release ID cannot safely replace a concrete menu row.
+type coldAndroidAutoPlayback struct{ *shieldMetadataPlayback }
+
+func (p *coldAndroidAutoPlayback) WarmProbeRelease(*core.User, core.ClientCaps, core.RatingKey) (core.MediaInfo, string, bool) {
+	return p.facts, "lead", p.ready
+}
+
+type fireTVHeaderPlayback struct{ *coldAndroidAutoPlayback }
+
+func (p *fireTVHeaderPlayback) ProbePlexPlayHeaders(ctx context.Context, u *core.User, k core.RatingKey, caps core.ClientCaps, _ string, _ bool) error {
+	return p.ProbeMetadata(ctx, u, k, caps)
+}
+
+func TestAndroidColdAudioStaysOutOfFirstPlayPicker(t *testing.T) {
+	for _, tc := range []struct{ product, language string }{
+		{"Plex for Android (TV)", ""},
+		{"Plex for Android (Mobile)", ""},
+		{"Plex for Android (Mobile)", "en"},
+		{"Plex for Android (Mobile)", "und"},
+		{"Plex for Amazon FireTV", ""},
+	} {
+		t.Run(strings.TrimSpace(tc.product+" "+tc.language), func(t *testing.T) {
+			f := newFixture()
+			defer f.srv.Close()
+			product := tc.product
+			estimate := issue624PlaceholderInfo()
+			estimate.Streams[1].Language = tc.language
+			pb := &shieldMetadataPlayback{Playback: f.playback, facts: estimate, err: core.ErrPrepareSlow}
+			cold := &coldAndroidAutoPlayback{pb}
+			if product == "Plex for Amazon FireTV" {
+				f.srv.setPlayback(&fireTVHeaderPlayback{cold})
+			} else {
+				f.srv.setPlayback(cold)
+			}
+			f.srv.setVariants(&listSlotVariants{byKey: map[core.RatingKey][]core.ReleaseVariant{
+				fightClub.Key: {{ID: core.KindAutoVersionID, Auto: true, Release: core.Release{ID: "lead", Name: "Fjord.Harbor.1080p.H264"}, Info: estimate}},
+			}})
+			headers := map[string]string{"Accept": "application/json", "X-Plex-Product": product, "X-Plex-Platform": "Android", "X-Plex-Client-Identifier": "cold-player"}
+			path := "/library/metadata/" + fightClub.Key.String()
+			read := func(method, target string) map[string]any {
+				t.Helper()
+				r := f.request(t, method, target, headers)
+				if r.Code != http.StatusOK {
+					t.Fatalf("%s: %d %s", target, r.Code, r.Body.String())
+				}
+				return decodeSectionItemsRaw(t, r.Body.Bytes())[fightClub.Key.String()]
+			}
+			_, part := firstRawMediaAndPart(t, read(http.MethodGet, path))
+			streams, _ := part["Stream"].([]any)
+			if tc.language == "en" {
+				if len(streams) != 2 || streams[1].(map[string]any)["languageCode"] != "eng" {
+					t.Fatalf("mapped detail lost its release language: %+v", streams)
+				}
+			} else if len(streams) != 2 || streams[1].(map[string]any)["displayTitle"] != "Auto" || streams[1].(map[string]any)["languageCode"] != nil {
+				t.Fatalf("cold detail claimed a track: %+v", streams)
+			}
+			uri := url.QueryEscape("server://" + f.srv.identity().MachineIdentifier + "/com.plexapp.plugins.library" + path)
+			for _, item := range []map[string]any{read(http.MethodPost, "/playQueues?type=video&uri="+uri), read(http.MethodGet, path)} {
+				_, part := firstRawMediaAndPart(t, item)
+				rows, _ := part["Stream"].([]any)
+				for _, row := range rows {
+					if row.(map[string]any)["streamType"] == float64(2) {
+						t.Fatalf("estimated audio in player picker: %+v", row)
+					}
+				}
+			}
+			pb.facts = core.CloneMediaInfo(postPlayProbe)
+			pb.facts.Streams[1].Language = "jpn"
+			pb.ready = true
+			pb.err = nil
+			if video, audio, subs := trackFacts(t, read(http.MethodGet, path)); video != "h264" || audio != "jpn" || subs != 1 {
+				t.Fatalf("completed read: %q %q %d", video, audio, subs)
+			}
+		})
 	}
 }

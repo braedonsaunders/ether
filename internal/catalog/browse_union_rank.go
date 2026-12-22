@@ -12,12 +12,15 @@ import (
 )
 
 type titleUnionPlan struct {
-	sources      []titleUnionSource
-	nativeRanks  []titleUnionSource
-	nativeCounts []titleUnionCountScope
-	hasPlugins   bool
-	collections  []int64
-	clock        titleUnionClock
+	sources                []titleUnionSource
+	nativeRanks            []titleUnionSource
+	nativeCounts           []titleUnionCountScope
+	moviePopularityWhere   string
+	boundedNativeCountSQL  string
+	boundedNativeCountArgs []any
+	hasPlugins             bool
+	collections            []int64
+	clock                  titleUnionClock
 }
 
 type titleUnionCountScope struct {
@@ -29,6 +32,7 @@ type titleUnionCountScope struct {
 type titleUnionSource struct {
 	core.TitleBrowseRank
 	partsOnly bool
+	order     string
 }
 
 func newTitleUnionPlan(catalogue core.TitleBrowseRank, plugins []core.TitleBrowseRank) titleUnionPlan {
@@ -127,6 +131,11 @@ func (c *Catalog) titleUnionTotal(ctx context.Context, plan titleUnionPlan, boun
 		if i == 0 && useNativeTallies {
 			continue
 		}
+		if i == 0 && bounded && plan.boundedNativeCountSQL != "" {
+			parts = append(parts, "("+plan.boundedNativeCountSQL+")")
+			args = append(args, plan.boundedNativeCountArgs...)
+			continue
+		}
 		exclude, binds := plan.overlapExclusions(i, nil)
 		if !bounded && !rank.partsOnly && exclude == "" && rank.CountSQL != "" {
 			parts = append(parts, "("+rank.CountSQL+")")
@@ -194,12 +203,20 @@ func (c *Catalog) rankTitleUnion(ctx context.Context, plan titleUnionPlan, q cor
 	} else {
 		seeks = []titleUnionSeek{{}}
 	}
-	if len(plan.nativeRanks) > 0 {
+	if len(plan.nativeRanks) > 0 && (after == nil || q.Sort != core.SortRating) {
 		plan.sources = append(append([]titleUnionSource(nil), plan.nativeRanks...), plan.sources[1:]...)
 	}
 	parts := make([]string, 0, len(plan.sources))
 	var args []any
 	for i, rank := range plan.sources {
+		if i == 0 && plan.moviePopularityWhere != "" && after == nil &&
+			prefix <= core.ItemTotalMatchLimit {
+			candidate, values := c.moviePopularityRankPage(plan.moviePopularityWhere, rank.Args, prefix)
+			parts = append(parts, "SELECT * FROM ("+candidate+order+" LIMIT ?) source_page")
+			args = append(args, values...)
+			args = append(args, prefix)
+			continue
+		}
 		candidate := rank.SQL
 		if rank.partsOnly {
 			candidate = rank.PartsSQL
@@ -216,9 +233,13 @@ func (c *Catalog) rankTitleUnion(ctx context.Context, plan titleUnionPlan, q cor
 				source = "SELECT * FROM (" + source + ") seek_source WHERE " + seek.where
 				args = append(args, seek.args...)
 			}
-			if len(plan.sources) > 1 || len(seeks) > 1 {
+			if len(plan.sources) > 1 || len(seeks) > 1 || rank.order != "" {
 				// The per-source indexes bound the inputs to the final merge.
-				source = "SELECT * FROM (" + source + order + " LIMIT ?) source_page"
+				sourceOrder := order
+				if rank.order != "" {
+					sourceOrder = rank.order
+				}
+				source = "SELECT * FROM (" + source + sourceOrder + " LIMIT ?) source_page"
 				args = append(args, prefix)
 			}
 			parts = append(parts, source)

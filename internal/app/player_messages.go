@@ -171,7 +171,7 @@ func (a *App) consoleMessageSession(ctx context.Context, id, message string, sto
 	if !valid {
 		return nil, false, errors.New("write a message of 1 to 4096 characters")
 	}
-	s, ok := (ownerPlayback{Playback: a.playback, app: a}).Session(id)
+	s, ok := (ownerPlayback{Playback: a.playback, app: a}).Session(ctx, id)
 	if !ok || s == nil {
 		return streamMessageResult{}, false, nil
 	}
@@ -191,7 +191,7 @@ func (a *App) consoleActorID(ctx context.Context) int64 {
 // messageViewer messages every stream of one viewer.
 func (a *App) messageViewer(ctx context.Context, actorID, viewerID int64, text string, stop bool) streamMessageResult {
 	out := streamMessageResult{Found: true}
-	for _, s := range (ownerPlayback{Playback: a.playback, app: a}).Sessions() {
+	for _, s := range (ownerPlayback{Playback: a.playback, app: a}).Sessions(ctx) {
 		if s == nil || s.UserID != viewerID {
 			continue
 		}

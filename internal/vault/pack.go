@@ -51,6 +51,9 @@ type library struct {
 	sourceCacheRows int
 	pgTrgmReady     atomic.Bool
 	pgTrgmCheckedAt atomic.Int64
+	// sourceNames are the source names this process last applied.
+	sourceNamesMu sync.Mutex
+	sourceNames   map[string]string
 }
 
 func (v *library) publishEvent(eventType string, payload any, opts ...events.EnvelopeOption) {

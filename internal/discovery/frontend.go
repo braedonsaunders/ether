@@ -17,6 +17,7 @@ func (d *Features) Frontend() *frontend.DiscoveryFeatures {
 	out := &frontend.DiscoveryFeatures{
 		OverviewTranslate: d.OverviewTranslate,
 		SelectArtworkFn:   d.SelectArtwork,
+		RecoverArtworkFn:  d.RecoverArtwork,
 		PrepareArtworkFn:  d.PrepareArtwork,
 		RenderArtworkFn:   d.RenderArtworkSized,
 		CachedRecapFn:     d.CachedRecap,

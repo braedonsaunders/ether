@@ -19,10 +19,18 @@ const journalSizeLimit = 64 << 20
 // whole file under the write lock; legacy conversion requires a separately coordinated generation transition.
 //
 // On PostgreSQL the server manages its own WAL and autovacuum; Maintain only
-// refreshes planner statistics with ANALYZE.
+// refreshes planner statistics with ANALYZE. SKIP_LOCKED passes over a
+// table it cannot lock at once, such as one an index is being built on
+// (CREATE INDEX CONCURRENTLY): an ANALYZE that waited for it would hold a
+// snapshot the build waits for, and PostgreSQL would end one of them as a
+// deadlock. It also passes over a table autovacuum is processing at that
+// moment, where a waiting ANALYZE used to have autovacuum cancelled and then
+// analyzed the table itself; autovacuum analyzes such a table on its own.
+// Stale statistics on one table for a day can come from either. Autovacuum,
+// or the next day's pass, analyzes that table.
 func Maintain(ctx context.Context, db *sql.DB) error {
 	if DialectOf(db) == Postgres {
-		if _, err := db.ExecContext(ctx, `ANALYZE`); err != nil {
+		if _, err := db.ExecContext(ctx, `ANALYZE (SKIP_LOCKED)`); err != nil {
 			return fmt.Errorf("analyze: %w", err)
 		}
 		return nil

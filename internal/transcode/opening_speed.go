@@ -96,7 +96,7 @@ func (s *Session) canPrimeMeasuredHDRLocked(candidate core.HLSRung) bool {
 	}
 	hw := s.hardware()
 	plan := s.trackRatePlanLocked(track, s.decision, s.budgetCapKbps, s.budgetRung, steadyTrackPlan)
-	s.boundHLSRateLocked(track, &plan.runPlan)
+	s.boundHLSRateLocked(track, s.startupSegment, &plan.runPlan)
 	spec := runSpec{
 		Info: s.info, Decision: plan.decision, Accel: hw.hw, Start: s.segStart(s.startupSegment),
 		Features: s.featuresForLocked(hw), SoftwareDecode: s.softwareDecode,

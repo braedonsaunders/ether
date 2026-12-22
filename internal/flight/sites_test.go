@@ -3,6 +3,7 @@ package flight
 import (
 	"bytes"
 	"go/ast"
+	"go/format"
 	"go/parser"
 	"go/token"
 	"io/fs"
@@ -127,6 +128,72 @@ func TestKeepWaitSites(t *testing.T) {
 	for key := range registered {
 		t.Errorf("stale %s", key)
 	}
+}
+
+// These selects keep the registry's catalogue and Live TV decisions true.
+// Each set of cases must belong to one select so an unrelated cancellation
+// or default elsewhere in the function cannot satisfy the check.
+func TestKeepWaitSiteCancellation(t *testing.T) {
+	for _, check := range []struct {
+		file, function string
+		cases          []string
+	}{
+		{"catalog/write_generation.go", "Add", []string{"g.folds <- struct{}{}", "default"}},
+		{"catalog/browse_tally.go", "foldLibraryTalliesLoop", []string{"<-c.writeGen.folds", "<-ctx.Done()", "<-release.C"}},
+		{"livetv/app_availability.go", "enqueueLocked", []string{"c.wake <- struct{}{}", "default"}},
+		{"livetv/app_availability.go", "runAppAvailability", []string{"<-s.appAvailability.wake", "<-s.appAvailabilityContext.Done()"}},
+		{"livetv/app_availability.go", "WaitForAppAvailability", []string{"<-check.done", "<-ctx.Done()", "<-s.appAvailabilityDone"}},
+		{"livetv/auth.go", "loadSourceEntry", []string{"r := <-ch", "<-ctx.Done()"}},
+		{"livetv/broadcast_registry.go", "awaitLimit", []string{"<-change.done", "<-wait.Done()"}},
+		{"livetv/broadcast_quality.go", "watchPicture", []string{"<-change.done", "<-ctx.Done()"}},
+	} {
+		t.Run(check.function, func(t *testing.T) {
+			fset := token.NewFileSet()
+			file, err := parser.ParseFile(fset, "../"+check.file, nil, parser.SkipObjectResolution)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, decl := range file.Decls {
+				fn, ok := decl.(*ast.FuncDecl)
+				if ok && fn.Name.Name == check.function && hasSelectCases(t, fset, fn.Body, check.cases) {
+					return
+				}
+			}
+			t.Errorf("%s must select on %q together", check.file, check.cases)
+		})
+	}
+}
+
+func hasSelectCases(t *testing.T, fset *token.FileSet, body *ast.BlockStmt, want []string) bool {
+	t.Helper()
+	found := false
+	ast.Inspect(body, func(n ast.Node) bool {
+		stmt, ok := n.(*ast.SelectStmt)
+		if found || !ok {
+			return !found
+		}
+		cases := make(map[string]bool, len(stmt.Body.List))
+		for _, item := range stmt.Body.List {
+			clause := item.(*ast.CommClause)
+			if clause.Comm == nil {
+				cases["default"] = true
+				continue
+			}
+			var formatted bytes.Buffer
+			if err := format.Node(&formatted, fset, clause.Comm); err != nil {
+				t.Fatal(err)
+			}
+			cases[formatted.String()] = true
+		}
+		for _, required := range want {
+			if !cases[required] {
+				return true
+			}
+		}
+		found = true
+		return false
+	})
+	return found
 }
 
 // The paths that carry decisions even without an explicit wait field.

@@ -8,9 +8,13 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"modernc.org/sqlite"
+
+	"github.com/braedonsaunders/ether/internal/datafs"
+	"github.com/braedonsaunders/ether/internal/livestat"
 )
 
 // The fenced pre-migrate snapshot.
@@ -36,9 +40,9 @@ import (
 //
 // The fence survives a crash and a restart: the marker is durable before
 // the first migration writes, a start that finds it puts the fence back
-// before it opens the pool, and the copy starts again. Backfills and index
-// builds wait for the copy, so the WAL holds only the schema changes and
-// what clients write in the meantime.
+// before it opens the pool, and the copy starts again. Upgrade backfills
+// and index builds wait for the copy. Other bulk work yields between
+// batches once the WAL crosses its budget. Clients can keep writing.
 //
 // What it cannot survive is another program checkpointing the file first: an
 // older Ether started on the database before the copy finished, or a tool.
@@ -49,10 +53,11 @@ import (
 const snapshotCopying = "copying pre-migrate snapshot\n"
 
 type fencedSnapshot struct {
-	path string
-	mark string
-	mu   sync.Mutex // one copier
-	hold *sql.DB
+	path    string
+	mark    string
+	copying atomic.Pointer[chan struct{}] // the serving copier's completion signal
+	mu      sync.Mutex                    // one copier
+	hold    *sql.DB
 }
 
 func (g *writeGate) snapshotFenced() bool {
@@ -132,7 +137,7 @@ func (f *fencedSnapshot) copy(ctx context.Context, tmp string) error {
 	defer conn.Close()
 	want := strings.TrimSuffix(strings.TrimPrefix(f.mark, snapshotCopying), "\n")
 	unchanged := func() error {
-		st, err := os.Stat(f.path)
+		st, err := livestat.Stat(f.path)
 		if err != nil {
 			return err
 		}
@@ -191,7 +196,8 @@ func UpgradeSnapshotPending(ctx context.Context, db *sql.DB) bool {
 
 // FinishUpgradeSnapshot writes the pre-migrate snapshot an online upgrade
 // fenced, publishes it and lets the upgrade's backfills start. A server calls
-// it once it listens. It returns ctx's error when interrupted, leaving the
+// it once it listens. A resting upgrade (RestOnlineUpgrade) copies when its
+// rest ends. It returns ctx's error when interrupted, leaving the
 // fence for the next start. Any other failure gives the snapshot up, as a
 // snapshot that cannot be written never stopped an upgrade, and is logged.
 func FinishUpgradeSnapshot(ctx context.Context, db *sql.DB) error {
@@ -209,21 +215,51 @@ func finishFencedSnapshot(ctx context.Context, gate *writeGate, db *sql.DB, mark
 	}
 	dst := f.path + PreMigrateSuffix
 	tmp := dst + ".tmp"
-	start := time.Now()
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if gate.snapshot.Load() != f {
 		return nil
 	}
+	// An interrupted fence may be installed before the server listens.
+	// No writer can depend on a copy that has yet to start.
+	if db != nil {
+		done := make(chan struct{})
+		f.copying.Store(&done)
+		defer func() {
+			f.copying.Swap(nil)
+			close(done)
+		}()
+		// Bulk writers already keep to the WAL budget. Nothing changes the
+		// main file while it is fenced, however long the copy waits.
+		if err := onlineWorkOf(db).awaitRested(ctx); err != nil {
+			return err
+		}
+	}
+	start := time.Now()
 	_ = os.Remove(tmp)
 	// A volume without room for a second copy gives up the snapshot of an
 	// earlier upgrade first, as a copy made before listening always has.
-	if st, statErr := os.Stat(f.path); statErr == nil && snapshotVolumeShort(tmp, st.Size()) {
-		_ = os.Remove(dst)
-		_ = os.RemoveAll(dst + PreMigrateFilesSuffix)
+	st, err := livestat.Stat(f.path)
+	if err == nil {
+		var budget int64
+		if db != nil {
+			budget = gate.walBudget.Load()
+		}
+		wal := gate.walPath()
+		if wal == "" {
+			wal = walFileOf(f.path)
+		}
+		var short bool
+		short, err = fencedSnapshotSpace(tmp, wal, st.Size(), budget, datafs.Usage)
+		if short {
+			_ = os.Remove(dst)
+			_ = os.RemoveAll(dst + PreMigrateFilesSuffix)
+			_, err = fencedSnapshotSpace(tmp, wal, st.Size(), budget, datafs.Usage)
+		}
 	}
-	var err error
-	RunUpgradeIO(func() { err = f.copy(ctx, tmp) })
+	if err == nil {
+		RunUpgradeIO(func() { err = f.copy(ctx, tmp) })
+	}
 	published := false
 	if err == nil {
 		published, err = publishPreMigrate(dst, nil, true, marker)
@@ -242,6 +278,10 @@ func finishFencedSnapshot(ctx context.Context, gate *writeGate, db *sql.DB, mark
 		storeLog().Info("store: wrote pre-migrate snapshot", "path", dst, "method", "background copy", "duration", time.Since(start))
 	}
 	gate.snapshot.Store(nil)
+	// Checkpoints may run again. No hold begins under the fence, so the
+	// next chunk is what measures the WAL the copy left behind; this is for
+	// a hold that the fence found already there (wal_hold.go).
+	gate.kickReclaim()
 	if f.hold != nil {
 		_ = f.hold.Close()
 		f.hold = nil

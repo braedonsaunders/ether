@@ -119,20 +119,6 @@ type ImagePageSigner interface {
 	SignPage(context.Context, ImagePageRequest) ([]ImageBatchItem, error)
 }
 
-// ImagePageRenewal re-arms images SignPage sealed earlier, for Credential.
-// Items are SignPage results, unchanged.
-type ImagePageRenewal struct {
-	Credential string
-	Device     core.Device
-	Items      []ImageBatchItem
-}
-
-// ImagePageRenewer is an optional listing-cache extension for implementations
-// whose page image tokens require periodic renewal.
-type ImagePageRenewer interface {
-	RenewPage(context.Context, ImagePageRenewal) error
-}
-
 // ItemArtwork is an optional cache-only authorization path for issuing grid
 // artwork without computing playback versions or tracks.
 type ItemArtwork interface {
@@ -156,7 +142,7 @@ func DirectMetadataArtworkURL(path, tmdbBase string) string {
 		return tmdbBase + path
 	}
 	u, err := url.Parse(path)
-	if err == nil && u.Scheme == "https" && u.Host == "artworks.thetvdb.com" && u.User == nil && u.Path != "" {
+	if err == nil && u.Scheme == "https" && (u.Host == "artworks.thetvdb.com" || u.Host == "assets.fanart.tv") && u.User == nil && !u.ForceQuery && u.RawQuery == "" && u.Fragment == "" && u.Path != "" {
 		return u.String()
 	}
 	return ""
@@ -360,6 +346,13 @@ func WithArtworkRows(ctx context.Context) context.Context {
 	if ArtworkRowsFrom(ctx) != nil {
 		return ctx
 	}
+	return context.WithValue(ctx, artworkRowsKey{}, &ArtworkRows{})
+}
+
+// WithFreshArtworkRows drops the title and local-library admissions from an
+// earlier authorization pass before checking the same request again.
+func WithFreshArtworkRows(ctx context.Context) context.Context {
+	ctx = context.WithValue(ctx, artworkTitleKey{}, (*core.Title)(nil))
 	return context.WithValue(ctx, artworkRowsKey{}, &ArtworkRows{})
 }
 

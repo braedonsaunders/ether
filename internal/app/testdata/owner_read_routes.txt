@@ -118,6 +118,7 @@ admin/collections_api.go collectionRoutes PUT /api/collections/{id}/favorite | a
 admin/flows.go flowsRoutes * /api/flows | mount
 admin/flows.go flowsRoutes * /api/flows/ | mount
 admin/flows.go flowsRoutes * /api/flows/hooks/ | protocol
+admin/manual_titles.go manualTitleRoutes DELETE /api/catalog/title/{key}/manual-artwork/{kind} | action
 admin/manual_titles.go manualTitleRoutes GET /api/catalog/title/{key}/edits | read
 admin/manual_titles.go manualTitleRoutes GET /api/catalog/title/{key}/manual-artwork/{kind} | read
 admin/manual_titles.go manualTitleRoutes GET /api/catalog/title/{key}/manual-hierarchy | read
@@ -131,6 +132,21 @@ admin/manual_titles.go manualTitleRoutes POST /api/metadata/manual-files | actio
 admin/manual_titles.go manualTitleRoutes POST /api/metadata/manual-titles | action
 admin/manual_titles.go manualTitleRoutes POST /api/metadata/manual-titles/link-preview | action
 admin/manual_titles.go manualTitleRoutes PUT /api/metadata/manual-files/match | action
+admin/mediux.go mediuxRoutes DELETE /api/artwork/mediux/applications/{id} | action
+admin/mediux.go mediuxRoutes GET /api/artwork/mediux/applications | read
+admin/mediux.go mediuxRoutes GET /api/artwork/mediux/previews/{preview}/images/{asset} | read
+admin/mediux.go mediuxRoutes GET /api/artwork/mediux/sets | read
+admin/mediux.go mediuxRoutes GET /api/artwork/mediux/thumbnails/{kind}/{id} | read
+admin/mediux.go mediuxRoutes PATCH /api/artwork/mediux/applications/{id} | action
+admin/mediux.go mediuxRoutes POST /api/artwork/mediux/applications/{id}/revert | action
+admin/mediux.go mediuxRoutes POST /api/artwork/mediux/applications/{id}/sync | action
+admin/mediux.go mediuxRoutes POST /api/artwork/mediux/apply | action
+admin/mediux.go mediuxRoutes POST /api/artwork/mediux/preview | action
+admin/mediux_library.go mediuxLibraryRoutes GET /api/artwork/mediux/libraries | read
+admin/mediux_library.go mediuxLibraryRoutes GET /api/artwork/mediux/libraries/languages | read
+admin/mediux_library.go mediuxLibraryRoutes GET /api/artwork/mediux/libraries/{job}/images/{key} | read
+admin/mediux_library.go mediuxLibraryRoutes POST /api/artwork/mediux/libraries | action
+admin/mediux_library.go mediuxLibraryRoutes POST /api/artwork/mediux/libraries/{job} | action
 admin/pages_api.go pageRoutes GET /api/collections/{id}/usage | read
 admin/pages_api.go pageRoutes GET /api/pages | read
 admin/pages_api.go pageRoutes GET /api/pages/{key} | read
@@ -249,6 +265,7 @@ app/libraries_console.go handler GET /{id}/cache | read
 app/libraries_console.go handler GET /{id}/chapter/{key} | read
 app/libraries_console.go handler GET /{id}/facets/{field...} | derived
 app/libraries_console.go handler GET /{id}/item/{ref} | read
+app/libraries_console.go handler GET /{id}/item/{ref}/art/{role} | read
 app/libraries_console.go handler GET /{id}/item/{ref}/match | read
 app/libraries_console.go handler GET /{id}/live/sessions/{session}/index.m3u8 | media
 app/libraries_console.go handler GET /{id}/live/sessions/{session}/relay/{segment} | media
@@ -386,6 +403,7 @@ overlays/http.go Router GET /badge-sets | read
 overlays/http.go Router GET /cache | read
 overlays/http.go Router GET /canvas/{key} | read
 overlays/http.go Router GET /explain/{key} | read
+overlays/http.go Router GET /fonts | read
 overlays/http.go Router GET /poster-sources | read
 overlays/http.go Router GET /presets | read
 overlays/http.go Router GET /preview/{key} | read

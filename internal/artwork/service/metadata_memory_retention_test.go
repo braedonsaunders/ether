@@ -52,14 +52,14 @@ func TestUnpersistedArtworkNeverQueuesRetentionTouch(t *testing.T) {
 	t.Cleanup(func() { cancel(); q.Wait() })
 	req := frontend.ArtworkRequest{Viewer: &core.User{ID: 7}, Item: core.MovieKey(43)}
 	ref := frontend.Image{Kind: frontend.ImagePoster, Path: "generated", Tag: "v1"}
-	q.Get(ctx, req, ref)
+	getObserved(q, ctx, req, ref)
 	wait, stop := context.WithTimeout(ctx, 2*time.Second)
 	defer stop()
 	if err := q.WaitIdle(wait); err != nil {
 		t.Fatal(err)
 	}
 	for i := 0; i < 20; i++ {
-		got := q.Get(ctx, req, ref)
+		got := getObserved(q, ctx, req, ref)
 		if got.BlurHash == "" || got.ThumbHash == "" || got.Width != 8 || got.Height != 6 {
 			t.Fatalf("memory metadata unavailable on read %d: %+v", i, got)
 		}
@@ -84,7 +84,7 @@ func TestUnpersistedArtworkNeverQueuesRetentionTouch(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i := 0; i < 20; i++ {
-		if got := q.Get(ctx, persisted, ref); got.ThumbHash != "thumb" {
+		if got := getObserved(q, ctx, persisted, ref); got.ThumbHash != "thumb" {
 			t.Fatalf("persisted metadata unavailable: %+v", got)
 		}
 	}
@@ -104,7 +104,7 @@ func TestUnpersistedArtworkNeverQueuesRetentionTouch(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i := 0; i < 20; i++ {
-		if got := q.Get(ctx, req, stale); got.ThumbHash != "old-thumb" {
+		if got := getObserved(q, ctx, req, stale); got.ThumbHash != "old-thumb" {
 			t.Fatalf("old metadata unavailable: %+v", got)
 		}
 	}
@@ -118,7 +118,7 @@ func TestUnpersistedArtworkNeverQueuesRetentionTouch(t *testing.T) {
 	q.memory.Remove(staleKey)
 	q.cache[staleKey] = artworkMetadata{width: 8, height: 6, blurhash: "hash", thumbhash: "old-thumb", usedAt: 1}
 	q.mu.Unlock()
-	if got := q.Get(ctx, req, stale); got.ThumbHash != "old-thumb" {
+	if got := getObserved(q, ctx, req, stale); got.ThumbHash != "old-thumb" {
 		t.Fatalf("previously cached metadata unavailable: %+v", got)
 	}
 	select {

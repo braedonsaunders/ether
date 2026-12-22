@@ -215,18 +215,6 @@ func (c *Cache) Remove(key Key) {
 	c.remove(key)
 }
 
-// RemoveRelease drops shared source bytes for one release.
-func (c *Cache) RemoveRelease(id string) {
-	if c == nil || id == "" {
-		return
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	for key := range c.sourceKeys[id] {
-		c.remove(key)
-	}
-}
-
 func (c *Cache) Put(key Key, value any, size int64) {
 	if c == nil || c.requested.Load() == 0 {
 		return

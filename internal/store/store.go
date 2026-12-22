@@ -23,7 +23,9 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -39,18 +41,34 @@ import (
 )
 
 type migration struct {
-	component     string
-	version       int
-	sql           string
-	registered    bool
-	overrides     map[Dialect]string
-	sqliteApply   func(context.Context, *sql.Tx) error
+	component   string
+	version     int
+	sql         string
+	registered  bool
+	overrides   map[Dialect]string
+	sqliteApply func(context.Context, *sql.Tx) error
+	// sqliteSchema holds the statements Go code of the migration runs on
+	// SQLite that create, drop or rename an index or a table by name
+	// (RegisterSQLiteSchemaChanges). An online upgrade reads them as it
+	// reads a script.
+	sqliteSchema  string
 	sqliteChunk   func(context.Context, *sql.Tx, string) (string, bool, error)
 	sqliteRepair  *sqliteRepair
 	sqliteIndexes []SQLiteIndex
-	pgApply       func(context.Context, *sql.Tx) error
-	pgChunk       func(context.Context, *sql.Tx, string) (string, bool, error)
-	pgTrigram     *upgradeIndex
+	// sqliteFill does an online upgrade's share of sqliteChunk another way
+	// (RegisterSQLiteFill).
+	sqliteFill func(*sql.DB) SQLiteFill
+	pgApply    func(context.Context, *sql.Tx) error
+	pgChunk    func(context.Context, *sql.Tx, string) (string, bool, error)
+	pgTrigram  *upgradeIndex
+	// pgIndexDrops are the indexes a PostgreSQL migration drops
+	// (RegisterPostgresIndexDrop).
+	pgIndexDrops []string
+	// retires marks the migration that drops retired indexes
+	// (RetireIndexes): its script is the only one that still names them.
+	retires bool
+	// pgIndexReplacementReady recognises an index already in its new shape.
+	pgIndexReplacementReady func(context.Context, Querier, string) (bool, error)
 }
 
 var (
@@ -141,7 +159,9 @@ func RegisterDialect(component string, version int, d Dialect, sql string) {
 // failure use the same version bookkeeping as every other migration: the
 // schema_migrations row is inserted only after apply returns nil, and an
 // error rolls the version's transaction back with no row written. apply does
-// not disable foreign keys.
+// not disable foreign keys. An apply that creates or drops an index, or drops
+// or renames a table or a column, by name declares those statements with
+// RegisterSQLiteSchemaChanges: an online upgrade cannot read them otherwise.
 func RegisterSQLiteApply(component string, version int, apply func(context.Context, *sql.Tx) error) {
 	if apply == nil {
 		panic("store: RegisterSQLiteApply requires a function")
@@ -158,6 +178,35 @@ func RegisterSQLiteApply(component string, version int, apply func(context.Conte
 		}
 	}
 	panic("store: RegisterSQLiteApply " + component + "/" + strconv.Itoa(version) + " is not registered")
+}
+
+// RegisterSQLiteSchemaChanges declares what Go code of a migration
+// (RegisterSQLiteApply, RegisterSQLiteChunks) does to SQLite's schema by
+// name: the statements it runs that create or drop an index, or drop or
+// rename a table or one of its columns. They are never run from here.
+//
+// An online upgrade defers a migration that only builds indexes until after
+// the server listens, unless a migration the upgrade applies after it was
+// written to run after it (keepsItsPlace). It finds those by reading their
+// scripts, and Go code has no script to read: an index-only migration whose
+// index a later migration drops in Go would be built after that migration
+// instead of before it, and the drop would fail, or the index would survive
+// it. Every such statement of a Go-applied migration must be declared here,
+// in its own migration's init, next to the code that runs it. Statements on
+// a table the migration creates itself, and on virtual tables, need not be.
+func RegisterSQLiteSchemaChanges(component string, version int, statements string) {
+	regMu.Lock()
+	defer regMu.Unlock()
+	for i := range migrations {
+		if migrations[i].component == component && migrations[i].version == version {
+			if migrations[i].sqliteSchema != "" {
+				panic("store: RegisterSQLiteSchemaChanges " + component + "/" + strconv.Itoa(version) + " already declared")
+			}
+			migrations[i].sqliteSchema = statements
+			return
+		}
+	}
+	panic("store: RegisterSQLiteSchemaChanges " + component + "/" + strconv.Itoa(version) + " is not registered")
 }
 
 // RegisterPostgresApply binds apply to a migration Register or
@@ -184,6 +233,38 @@ func RegisterPostgresApply(component string, version int, apply func(context.Con
 	}
 	panic("store: RegisterPostgresApply " + component + "/" + strconv.Itoa(version) + " is not registered")
 }
+
+// RegisterPostgresIndexDrop registers a migration that drops indexes on
+// PostgreSQL and changes nothing on SQLite. A server that upgrades a
+// populated database drops them after it listens, with DROP INDEX
+// CONCURRENTLY in the index-build session (RunDeferredPostgresIndexes), so
+// no request waits on the drop; a fresh schema drops them while it is
+// created. Only an index nothing pins by name, such as a duplicate of
+// another, may be dropped this way.
+func RegisterPostgresIndexDrop(component string, version int, names ...string) {
+	if len(names) == 0 {
+		panic("store: RegisterPostgresIndexDrop requires an index")
+	}
+	drops := make([]string, len(names))
+	for i, name := range names {
+		if !postgresIndexIdent.MatchString(name) {
+			panic("store: RegisterPostgresIndexDrop: invalid index name " + name)
+		}
+		drops[i] = "DROP INDEX IF EXISTS " + name + ";"
+	}
+	Register(component, version, `SELECT 1;`)
+	RegisterDialect(component, version, Postgres, strings.Join(drops, "\n"))
+	regMu.Lock()
+	defer regMu.Unlock()
+	for i := range migrations {
+		if migrations[i].component == component && migrations[i].version == version {
+			migrations[i].pgIndexDrops = slices.Clone(names)
+			return
+		}
+	}
+}
+
+var postgresIndexIdent = regexp.MustCompile(`^[a-z_][a-z_0-9]*$`)
 
 // RegisterPostgresConcurrentTrigramIndex builds an optional pg_trgm index
 // after schema and data migrations, with a qualified operator class.
@@ -215,6 +296,45 @@ func RegisterSQLiteChunks(component string, version int, chunk func(context.Cont
 		}
 	}
 	panic("store: RegisterSQLiteChunks migration is not registered")
+}
+
+// sqliteSettles end work on the schema that a release left half done.
+var sqliteSettles []func(context.Context, *sql.DB) error
+
+// RegisterSQLiteSettle adds one of them. It runs whenever a database has
+// migrations to apply, before the first, and must cost nothing when there is
+// nothing to end. Call it from init.
+func RegisterSQLiteSettle(settle func(context.Context, *sql.DB) error) {
+	sqliteSettles = append(sqliteSettles, settle)
+}
+
+// SQLiteFill is one run of a fill (RegisterSQLiteFill). Next takes the next
+// slice of the work, so that other online work has its turn between two of
+// them, and reports whether any is left. Close releases what the run holds; a
+// run that was not finished is over then.
+type SQLiteFill interface {
+	Next(ctx context.Context) (done bool, err error)
+	Close() error
+}
+
+// RegisterSQLiteFill registers what does the work of a chunked migration after
+// its first chunk, which installs the schema: after the server listens, or at
+// once in an offline upgrade. begin starts a run. The chunks follow it and find
+// nothing left. They do the work only in a database that has no file.
+//
+// A run that ends early, at any point and for any reason, is started over by a
+// new run. So the first thing a run commits is that nothing is stored yet.
+func RegisterSQLiteFill(component string, version int, begin func(*sql.DB) SQLiteFill) {
+	regMu.Lock()
+	defer regMu.Unlock()
+	for i := range migrations {
+		m := &migrations[i]
+		if m.component == component && m.version == version && m.sqliteChunk != nil && m.sqliteFill == nil && begin != nil {
+			m.sqliteFill = begin
+			return
+		}
+	}
+	panic("store: invalid SQLite fill registration")
 }
 
 // RegisterSQLiteRepair binds durable repair work to the migration that
@@ -263,15 +383,20 @@ func RegisterApply(component string, version int, apply func(context.Context, *s
 	RegisterPostgresApply(component, version, apply)
 }
 
-// sqlFor returns the migration text to run on dialect d.
+// sqlFor returns the migration text to run on dialect d, without what it
+// does to indexes retired since (retired_indexes.go).
 func (m migration) sqlFor(d Dialect) string {
-	if s, ok := m.overrides[d]; ok {
-		return s
+	script, ok := m.overrides[d]
+	if !ok {
+		script = m.sql
 	}
-	if d == Postgres {
-		return TranslateDDL(m.sql)
+	if !m.retires {
+		script = WithoutRetired(d, script)
 	}
-	return m.sql
+	if !ok && d == Postgres {
+		return TranslateDDL(script)
+	}
+	return script
 }
 
 // Options selects and configures the database backend.
@@ -563,6 +688,14 @@ func openSQLiteWithOptions(ctx context.Context, path string, opts Options) (*sql
 			return nil, fmt.Errorf("store: could not enable %s journal mode (got %q)", journalMode, mode)
 		}
 	}
+	// A move that was running when the server stopped records changes
+	// again before anything writes (armCaptureAtOpen). Only a database
+	// that has the record pays for the receipt count.
+	var resumedCapture *moveCapture
+	var receipts int64
+	if path != ":memory:" && existing {
+		resumedCapture, receipts = pendingMoveCapture(ctx, db, log)
+	}
 	if path != ":memory:" {
 		var background *writeGate
 		if backgroundSnapshot {
@@ -615,6 +748,29 @@ func openSQLiteWithOptions(ctx context.Context, path string, opts Options) (*sql
 			return nil, err
 		}
 		warnSchemaAhead(ctx, db, log, path+PreMigrateSuffix)
+		if resumedCapture != nil {
+			var after int64
+			err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations`).Scan(&after)
+			if err == nil {
+				pending := plan != nil && (len(plan.steps) != 0 || len(plan.repairs) != 0)
+				err = armCaptureAtOpen(ctx, db, resumedCapture, after != receipts || pending, plan != nil)
+			}
+			if err != nil {
+				db.Close()
+				return nil, fmt.Errorf("store: record changes for the earlier database move: %w", err)
+			}
+		}
+		if err := forgetOnlineProgress(ctx, db, path, plan == nil); err != nil {
+			db.Close()
+			return nil, err
+		}
+		if plan != nil && len(plan.steps) == 0 && len(plan.repairs) == 0 {
+			// Nothing will use a side file any more: delete one that could not
+			// be deleted when its fill ended.
+			if err := removeSideFiles(ctx, db, path); err != nil {
+				log.Warn("store: could not look for scratch files of an upgrade", "err", err)
+			}
+		}
 		// Finish the transition from the old numbered snapshot format.
 		// Retiring the current recovery snapshot by age is scheduled upkeep.
 		removeOlderPreMigrate(path + PreMigrateSuffix)
@@ -623,9 +779,11 @@ func openSQLiteWithOptions(ctx context.Context, path string, opts Options) (*sql
 	// Routine refreshes of existing statistics wait for maintenance.
 	if !opts.DeferPlannerStats {
 		WorkProgress(ctx, "optimizing", 0, 0)
+		_, restoreStep := accountStep(ctx, db, "statistics")
 		if _, err := refreshStatistics(ctx, db, true); err != nil {
 			log.Warn("store: could not refresh planner statistics", "err", err)
 		}
+		restoreStep()
 	}
 	if path != ":memory:" {
 		if err := db.PingContext(ctx); err != nil {
@@ -633,7 +791,10 @@ func openSQLiteWithOptions(ctx context.Context, path string, opts Options) (*sql
 			return nil, err
 		}
 		// The plan belongs to the file: every open replaces the one before.
+		// So does the pool that repairs commit work left queued by a
+		// connection without it.
 		if gate := gateOfDB(ctx, db); gate != nil {
+			gate.serveOrphans(db)
 			if plan != nil && len(plan.steps) == 0 && len(plan.repairs) == 0 {
 				plan = nil
 			}
@@ -813,25 +974,43 @@ func migrateSQLitePlan(ctx context.Context, db *sql.DB, log *slog.Logger, progre
 	if _, err := db.ExecContext(ctx, createMigrationsTable); err != nil {
 		return err
 	}
+	// Asking what is recorded writes nothing, and until the schema is
+	// complete a connection prepares for title writes at every checkout.
+	read := withoutSQLiteSession(ctx)
 	applied := func(m migration) (bool, error) {
 		var n int
-		err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations WHERE component=? AND version=?`,
+		err := db.QueryRowContext(read, `SELECT COUNT(*) FROM schema_migrations WHERE component=? AND version=?`,
 			m.component, m.version).Scan(&n)
 		if err != nil || n > 0 || len(m.sqliteIndexes) == 0 {
 			return n > 0, err
 		}
-		return sqliteIndexesReady(ctx, db, m.sqliteIndexes)
+		return sqliteIndexesReady(read, db, m.sqliteIndexes)
+	}
+	recorded, err := recordedMigrations(read, db)
+	if err != nil {
+		return err
 	}
 	// Counted up front for progress; each is checked again right before it
 	// runs, because a migration may record another as applied.
 	var pending []migration
 	for _, m := range steps {
-		done, err := applied(m)
-		if err != nil {
-			return err
+		if recorded[migrationVersion{m.component, m.version}] {
+			continue
 		}
-		if !done {
-			pending = append(pending, m)
+		if len(m.sqliteIndexes) != 0 {
+			if ready, err := sqliteIndexesReady(read, db, m.sqliteIndexes); err != nil {
+				return err
+			} else if ready {
+				continue
+			}
+		}
+		pending = append(pending, m)
+	}
+	if len(pending) != 0 {
+		for _, settle := range append([]func(context.Context, *sql.DB) error{settleTableSwaps}, sqliteSettles...) {
+			if err := settle(ctx, db); err != nil {
+				return err
+			}
 		}
 	}
 	for i, m := range pending {
@@ -840,43 +1019,12 @@ func migrateSQLitePlan(ctx context.Context, db *sql.DB, log *slog.Logger, progre
 		} else if done {
 			continue
 		}
-		if plan != nil {
-			handled, err := plan.admit(ctx, db, m, pending[i+1:])
-			if err != nil {
-				return fmt.Errorf("migration %s/%d: %w", m.component, m.version, err)
-			}
-			if handled {
-				continue
-			}
-		}
-		report(progress, Progress{Stage: StageMigrate, Name: fmt.Sprintf("%s/%d", m.component, m.version), Done: i, Total: len(pending)})
-		debug := debuggate.Enabled(ctx, log)
-		var stepStart time.Time
-		if debug {
-			log.Debug("store: applying migration", "dialect", "sqlite", "component", m.component, "version", m.version, "step", i+1, "total", len(pending))
-			stepStart = time.Now()
-		}
-		gate.extendMaintenance(time.Now().Add(maintenanceHold))
-		if m.sqliteChunk != nil {
-			if err := migrateSQLiteChunks(ctx, db, m); err != nil {
-				return fmt.Errorf("migration %s/%d: %w", m.component, m.version, err)
-			}
-			continue
-		}
-		tx, err := db.BeginTx(ctx, nil)
-		if err != nil {
+		stepCtx, restoreStep := accountStep(ctx, db, migrationName(m))
+		if err := applySQLiteStep(stepCtx, db, log, progress, gate, plan, m, i, pending); err != nil {
+			restoreStep()
 			return err
 		}
-		if err := applySQLiteMigration(ctx, tx, m); err != nil {
-			tx.Rollback()
-			return fmt.Errorf("migration %s/%d: %w", m.component, m.version, err)
-		}
-		if err := tx.Commit(); err != nil {
-			return err
-		}
-		if debug {
-			log.Debug("store: applied migration", "dialect", "sqlite", "component", m.component, "version", m.version, "duration", time.Since(stepStart))
-		}
+		restoreStep()
 	}
 	for _, m := range steps {
 		if m.sqliteRepair == nil {
@@ -889,7 +1037,10 @@ func migrateSQLitePlan(ctx context.Context, db *sql.DB, log *slog.Logger, progre
 			after := plan.stepFor(m)
 			queued := after != nil
 			if !queued {
-				if err := db.QueryRowContext(ctx, m.sqliteRepair.pendingSQL).Scan(&queued); err != nil {
+				_, restoreStep := accountStep(ctx, db, migrationName(m)+" repair")
+				err := db.QueryRowContext(ctx, m.sqliteRepair.pendingSQL).Scan(&queued)
+				restoreStep()
+				if err != nil {
 					return fmt.Errorf("migration %s/%d repair: %w", m.component, m.version, err)
 				}
 			}
@@ -905,6 +1056,51 @@ func migrateSQLitePlan(ctx context.Context, db *sql.DB, log *slog.Logger, progre
 	return nil
 }
 
+// applySQLiteStep applies pending[i], or leaves it to plan.
+func applySQLiteStep(ctx context.Context, db *sql.DB, log *slog.Logger, progress func(Progress), gate *writeGate, plan *onlineUpgrade, m migration, i int, pending []migration) error {
+	if plan != nil {
+		handled, err := plan.admit(ctx, db, m, pending[i+1:])
+		if err != nil {
+			return fmt.Errorf("migration %s/%d: %w", m.component, m.version, err)
+		}
+		if handled {
+			return nil
+		}
+	}
+	report(progress, Progress{Stage: StageMigrate, Name: fmt.Sprintf("%s/%d", m.component, m.version), Done: i, Total: len(pending)})
+	debug := debuggate.Enabled(ctx, log)
+	var stepStart time.Time
+	if debug {
+		log.Debug("store: applying migration", "dialect", "sqlite", "component", m.component, "version", m.version, "step", i+1, "total", len(pending))
+		stepStart = time.Now()
+	}
+	gate.extendMaintenance(time.Now().Add(maintenanceHold))
+	if m.sqliteChunk != nil {
+		if err := migrateSQLiteChunks(ctx, db, m); err != nil {
+			return fmt.Errorf("migration %s/%d: %w", m.component, m.version, err)
+		}
+		return nil
+	}
+	if schemaOnly(m) {
+		ctx = withoutSQLiteSession(ctx)
+	}
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	if err := applySQLiteMigration(ctx, tx, m); err != nil {
+		tx.Rollback()
+		return fmt.Errorf("migration %s/%d: %w", m.component, m.version, err)
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	if debug {
+		log.Debug("store: applied migration", "dialect", "sqlite", "component", m.component, "version", m.version, "duration", time.Since(stepStart))
+	}
+	return nil
+}
+
 // analyseNewIndexes gives planner statistics to indexes a migration just
 // created on tables that already have them. Without statistics such an
 // index carries SQLite's default estimates beside analysed siblings and can
@@ -916,43 +1112,74 @@ func migrateSQLitePlan(ctx context.Context, db *sql.DB, log *slog.Logger, progre
 // of using its per-show index. A fresh database has no statistics; every index is then
 // estimated alike and nothing is analysed. Statistics that count no rows
 // are no statistics either, nor is a targeted ANALYZE of a partial index
-// alone (such as catalog_unicode_fold) whole-table statistics. ANALYZE of an
-// empty table records zero counts for its partial indexes only (catalog/43
-// does that on a new database); its other indexes never gain a row, so every
-// later migration analysed them again and reloaded the whole database's
-// statistics each time.
+// alone (such as catalog_unicode_fold) whole-table statistics.
 func analyseNewIndexes(ctx context.Context, tx *sql.Tx) error {
 	var stats int
 	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_schema WHERE name='sqlite_stat1'`).Scan(&stats); err != nil || stats == 0 {
 		return err
 	}
-	// Each migration asks, so the question must not cost the schema times
-	// the statistics: the subqueries are uncorrelated and built once.
-	rows, err := tx.QueryContext(ctx, `SELECT name FROM sqlite_schema WHERE type='index'
-		AND tbl_name IN (
-			SELECT s.tbl FROM sqlite_stat1 s
-			WHERE CAST(s.stat AS INTEGER) > 0
+	// Only look up whole-table statistics on tables with a missing index.
+	rows, err := tx.QueryContext(ctx, `WITH missing AS MATERIALIZED (
+		SELECT tbl_name, name FROM main.sqlite_schema WHERE type='index'
+		AND name NOT IN (SELECT idx FROM main.sqlite_stat1 WHERE idx IS NOT NULL)
+	)
+	SELECT m.tbl_name, m.name, i.partial FROM missing m
+	CROSS JOIN pragma_index_list(m.tbl_name, 'main') i
+	WHERE i.name = m.name
+		AND m.tbl_name IN (
+			SELECT s.tbl FROM main.sqlite_stat1 s
+			WHERE s.tbl IN (SELECT tbl_name FROM missing)
+			  AND CAST(s.stat AS INTEGER) > 0
 			  AND (s.idx IS NULL OR s.idx = s.tbl OR EXISTS (
-				SELECT 1 FROM pragma_index_list(s.tbl) i
-				WHERE i.partial = 0 AND i.name = s.idx
+				SELECT 1 FROM pragma_index_list(s.tbl, 'main') existing
+				WHERE existing.partial = 0 AND existing.name = s.idx
 			  ))
-		)
-		AND name NOT IN (SELECT idx FROM sqlite_stat1 WHERE idx IS NOT NULL)`)
+		)`)
 	if err != nil {
 		return err
 	}
-	var names []string
+	type index struct {
+		table, name string
+		partial     bool
+	}
+	var missing []index
 	for rows.Next() {
-		var n string
-		if err := rows.Scan(&n); err != nil {
+		var idx index
+		if err := rows.Scan(&idx.table, &idx.name, &idx.partial); err != nil {
 			rows.Close()
 			return err
 		}
-		names = append(names, n)
+		missing = append(missing, idx)
 	}
 	rows.Close()
-	if err := rows.Err(); err != nil || len(names) == 0 {
+	if err := rows.Err(); err != nil {
 		return err
+	}
+	// An earlier migration can empty a table while its existing statistics
+	// still claim it has rows. ANALYZE writes no entry for an empty full
+	// index but still reloads the database's statistics on this connection.
+	// Check each affected table once in this transaction. A partial index
+	// can record zero, so let SQLite analyse it even on an empty table.
+	hasRows := make(map[string]bool)
+	var names []string
+	for _, idx := range missing {
+		if !idx.partial {
+			populated, checked := hasRows[idx.table]
+			if !checked {
+				query := `SELECT EXISTS(SELECT 1 FROM main.` + quoteIdent(idx.table) + ` NOT INDEXED)`
+				if err := tx.QueryRowContext(ctx, query).Scan(&populated); err != nil {
+					return err
+				}
+				hasRows[idx.table] = populated
+			}
+			if !populated {
+				continue
+			}
+		}
+		names = append(names, idx.name)
+	}
+	if len(names) == 0 {
+		return nil
 	}
 	var limit int
 	if err := tx.QueryRowContext(ctx, `PRAGMA analysis_limit`).Scan(&limit); err != nil {
@@ -962,7 +1189,7 @@ func analyseNewIndexes(ctx context.Context, tx *sql.Tx) error {
 		return err
 	}
 	for _, n := range names {
-		if _, err := tx.ExecContext(ctx, `ANALYZE "`+strings.ReplaceAll(n, `"`, `""`)+`"`); err != nil {
+		if _, err := tx.ExecContext(ctx, `ANALYZE `+quoteIdent(n)); err != nil {
 			return err
 		}
 	}
@@ -1007,8 +1234,10 @@ type RetryOptions struct {
 // cannot be reached (refused, timed out, shutting down), with backoff,
 // until it opens or ctx ends. It gives up at once on errors retrying cannot
 // fix: an invalid URL, failed authentication, a database that does not
-// exist, an unsupported server or a failing migration. SQLite is opened
-// once, as by OpenWith.
+// exist, an unsupported server or a failing migration. A deadlock (40P01)
+// is retried too: PostgreSQL rolled the open's transaction back, and the
+// work it deadlocked with (an index build of another node, say) ends. SQLite
+// is opened once, as by OpenWith.
 func OpenWithRetry(ctx context.Context, o Options, r RetryOptions) (*sql.DB, Dialect, error) {
 	if r.MinBackoff <= 0 {
 		r.MinBackoff = time.Second
@@ -1019,7 +1248,7 @@ func OpenWithRetry(ctx context.Context, o Options, r RetryOptions) (*sql.DB, Dia
 	wait := r.MinBackoff
 	for attempt := 1; ; attempt++ {
 		db, d, err := OpenWith(ctx, o)
-		retry := IsUnavailable(err) || errors.Is(err, ErrMigrationDeferred)
+		retry := IsUnavailable(err) || errors.Is(err, ErrMigrationDeferred) || postgresDeadlock(err)
 		if err == nil || d != Postgres || IsPermanent(err) || !retry {
 			return db, d, err
 		}

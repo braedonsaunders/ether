@@ -13,7 +13,8 @@ import (
 // pluginTitleRequestPredicate filters the title as it is projected for
 // MediaBrowser. A collection's picked rows use the same facts as their
 // source titles, with the picked part's sort name and runtime when present.
-func pluginTitleRequestPredicate(d store.Dialect, q BrowseQuery, decl plugins.MediaKindMeta) (string, []any) {
+// genresIndexed is TitleRankPolicy.TitleGenresIndexed.
+func pluginTitleRequestPredicate(d store.Dialect, q BrowseQuery, decl plugins.MediaKindMeta, genresIndexed bool) (string, []any) {
 	f := q.TitleFilter
 	name := "i.sort_title"
 	if q.CollectionID > 0 {
@@ -42,7 +43,7 @@ func pluginTitleRequestPredicate(d store.Dialect, q BrowseQuery, decl plugins.Me
 		}
 	}
 	if len(f.Genres) > 0 {
-		match, bind := titleGenrePredicate(d, extraTitleGenreFields(decl), f.Genres)
+		match, bind := titleGenrePredicate(d, genresIndexed, extraTitleGenreFields(decl), f.Genres)
 		add(match, bind...)
 	}
 	if f.Studio != "" || len(f.Studios) > 0 {

@@ -23,6 +23,18 @@ async function openSearch() {
 describe("Command search: settings", () => {
   beforeEach(() => resetChangedSettings());
 
+  it("finds Posters Studio through each artwork search term", async () => {
+    renderApp("/");
+    const input = await openSearch();
+    for (const value of ["mediux", "artwork", "poster", "title card"]) {
+      fireEvent.change(input, { target: { value } });
+      const listbox = await screen.findByRole("listbox", {}, { timeout: 5000 });
+      expect(
+        await within(listbox).findByRole("option", { name: /^Artwork.*Metadata/ }),
+      ).toBeVisible();
+    }
+  });
+
   it("finds a setting with a typo, and shows its page and full summary", async () => {
     renderApp("/");
     const input = await openSearch();

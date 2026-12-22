@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log/slog"
 	"net"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -24,7 +25,7 @@ const resetCooldown = 3 * time.Minute
 
 // connCap counts open connections per dial address and makes a dial wait,
 // after asking the transports to drop idle connections, rather than exceed
-// the limit.
+// the limit. A dial that waits only for its spacing leaves them alone.
 type connCap struct {
 	limit     int
 	closeIdle func()
@@ -45,12 +46,20 @@ func newConnCap(limit int) *connCap {
 	return &connCap{limit: limit, now: time.Now, open: map[string]int{}, nextDial: map[string]time.Time{}, reduced: map[string]time.Time{}, freed: make(chan struct{}), waiters: map[string][]*dialWaiter{}}
 }
 
+// torBoxCDNHost reports a host name of TorBox's CDN. Its regions use several
+// endings: tb-cdn.io, .st, .cx, .pw and .earth.
+func torBoxCDNHost(host string) bool {
+	labels := strings.Split(strings.ToLower(strings.TrimSuffix(host, ".")), ".")
+	n := len(labels) - 2
+	return n >= 1 && labels[n] == "tb-cdn" && !slices.Contains(labels, "")
+}
+
 // limitLocked is addr's effective cap and, while it is reduced, when the
 // reduction ends.
 func (c *connCap) limitLocked(addr string) (int, time.Time) {
 	limit := c.limit
 	host, _, err := net.SplitHostPort(addr)
-	if err == nil && strings.HasSuffix(strings.TrimSuffix(strings.ToLower(host), "."), ".tb-cdn.io") {
+	if err == nil && torBoxCDNHost(host) {
 		limit = min(limit, torBoxCDNConnections)
 	}
 	until, ok := c.reduced[addr]
@@ -228,10 +237,13 @@ func (c *connCap) acquire(ctx context.Context, addr string) error {
 			until = c.nextDial[addr]
 		}
 		waited = true
+		full := c.open[addr] >= lim
 		freed := c.freed
 		c.mu.Unlock()
-		if !asked && c.closeIdle != nil {
-			// Idle keep-alives are the cheapest connections to give back.
+		if full && !asked && c.closeIdle != nil {
+			// Idle keep-alives are the cheapest connections to give back. A
+			// dial that only waits for its spacing needs no slot: closing
+			// them for it makes the next requests dial again too.
 			asked = true
 			go c.closeIdle()
 		}

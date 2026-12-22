@@ -15,9 +15,6 @@ import (
 // console; they are not sentences.
 type TitleEvidence struct {
 	Code       string                 `json:"code"`
-	CheckedAt  int64                  `json:"checkedAt,omitempty"`
-	NextCheck  int64                  `json:"nextCheck,omitempty"`
-	Reason     string                 `json:"reason,omitempty"`
 	Rejections []observationRejection `json:"rejections,omitempty"`
 }
 
@@ -96,19 +93,12 @@ func (s *Service) explainTitle(ctx context.Context, t *core.Title, input discove
 		}
 		return TitleEvidence{Code: "home_release_wait"}, nil
 	}
-	ageAdmitted := input.catalogDigital && t.HomeReleased.IsZero() && catalog.HomeReleaseAgeAdmitted(t, input.now)
+	ageAdmitted := input.availability.ModeFor(hiddenMovies) == config.ModeDigital && t.HomeReleased.IsZero() && catalog.HomeReleaseAgeAdmitted(t, input.now)
 	if holdCode == "" && (!needsEvidence || ageAdmitted) {
 		return TitleEvidence{Code: "outside"}, nil
 	}
 	visible := holdCode == "" && len(s.FilterDiscovery(ctx, []core.Title{*t})) == 1
-	check, err := s.readTitleCheck(ctx, key, input.gatePolicy)
-	if err != nil {
-		return TitleEvidence{}, err
-	}
-	out := TitleEvidence{Reason: check.reason}
-	if !check.checked.IsZero() {
-		out.CheckedAt = check.checked.Unix()
-	}
+	var out TitleEvidence
 	if visible {
 		if s.isGateOpenFor(ctx, input.gatePolicy, key, true) || s.hasPlayableObservation(ctx, key) {
 			out.Code = "playable"
@@ -116,10 +106,6 @@ func (s *Service) explainTitle(ctx context.Context, t *core.Title, input discove
 		}
 		if s.isGateOpen(ctx, input.gatePolicy, key) {
 			return TitleEvidence{Code: "search"}, nil
-		}
-		if check.state == "found" {
-			out.Code = "playable"
-			return out, nil
 		}
 		if t.Type == core.TypeMovie && input.availability.ModeFor(hiddenMovies) == config.ModeDigital {
 			observed := map[core.RatingKey]bool{}
@@ -129,10 +115,6 @@ func (s *Service) explainTitle(ctx context.Context, t *core.Title, input discove
 			}
 		}
 		out.Code = "digital"
-		return out, nil
-	}
-	if check.state == "quality" {
-		out.Code = "quality"
 		return out, nil
 	}
 	if input.availability.ModeFor(hiddenMovies) == config.ModeDigital && !catalog.HomeReleaseAgeAdmitted(t, input.now) && s.theatricalOnlyMovies(ctx, []core.RatingKey{key})[key] {

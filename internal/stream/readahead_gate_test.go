@@ -272,7 +272,7 @@ func TestForwardJumpPausesRaisedReadAhead(t *testing.T) {
 	c.window = s.plan.size
 	c.frontier = s.plan.size // keep this test on cursor state, without network work
 	jump := s.plan.size / 2
-	cursor, afterJump := s.readAheadPast(jump, 1, 0)
+	cursor, afterJump := s.readAheadPast(jump, 1, 0, nil)
 	if cursor != c || !afterJump {
 		t.Fatal("the short jump must stay on the existing cursor and mark demand")
 	}

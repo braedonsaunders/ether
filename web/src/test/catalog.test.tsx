@@ -1,5 +1,5 @@
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { renderAppWith } from "./routes";
 import { calls, renderApp } from "./harness";
 
@@ -13,6 +13,34 @@ const title = {
 };
 
 describe("Catalog workspace", () => {
+  it("credits the applied poster beside its year in the grid and inspector", async () => {
+    vi.stubGlobal("IntersectionObserver", undefined);
+    const poster = `/catalog/title/${title.key}/manual-artwork/poster`;
+    const item = { ...title, poster: "/ether/api" + poster };
+    renderAppWith("/catalog", (_method, path) => {
+      if (path === "/catalog/browse") return { items: [item], total: 1, hasMore: false };
+      if (path === `/catalog/title/${title.key}`) return item;
+      if (path === poster) {
+        return new Response("image", {
+          headers: { "Content-Type": "image/png", "X-Ether-Mediux-Creator": "RuviLev" },
+        });
+      }
+    });
+    const card = await screen.findByRole("button", { name: "Inspect Seven" });
+    const credit = await within(card).findByText("· by RuviLev");
+    expect(credit.parentElement).toHaveTextContent("1995 · by RuviLev");
+    const gridImage = card.querySelector("img")!;
+    expect(gridImage).toHaveClass("size-full", "object-contain");
+    expect(gridImage).not.toHaveClass("flex-1");
+
+    fireEvent.click(card);
+    const inspector = await screen.findByRole("dialog", { name: "Seven" });
+    expect(await within(inspector).findByText("1995 · by RuviLev")).toBeVisible();
+    const titleImage = within(inspector).getByRole("img", { name: "Seven poster" });
+    expect(titleImage).toHaveClass("size-full", "object-contain");
+    expect(titleImage).not.toHaveClass("flex-1");
+  });
+
   it("browses pages, filters, views and title details", async () => {
     const { fake } = renderAppWith("/catalog", (_method, path, _body, query) => {
       if (path === "/catalog/browse")

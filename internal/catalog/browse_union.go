@@ -36,9 +36,17 @@ func (c *Catalog) browseTitleUnion(ctx context.Context, q core.BrowseQuery, filt
 		return page, nil
 	}
 	cfg, now := c.config(), c.now()
+	person := sharedTitleUnionPerson(filters)
 	predicates := make([]string, 0, len(filters))
 	var args []any
 	var countScopes []titleUnionCountScope
+	var ratingScopes []titleUnionCountScope
+	var releaseScopes []titleUnionCountScope
+	ratingOrder := q.Sort == core.SortRating && !q.SortLastViewed && len(q.SecondarySorts) == 0 && len(q.SortTerms) == 0
+	boundedTotals := core.BoundedItemTotals(ctx) || q.NoTotal
+	releaseOrder := boundedTotals && person == 0 && q.Sort == core.SortReleased &&
+		!q.SortLastViewed && q.AfterKey == 0 && len(q.SecondarySorts) == 0 && len(q.SortTerms) == 0 &&
+		store.DialectOf(c.db) == store.Postgres
 	types := make(map[core.MediaType]bool)
 	filterKeys := make([]string, 0, len(filters))
 	for _, f := range filters {
@@ -58,16 +66,28 @@ func (c *Catalog) browseTitleUnion(ctx context.Context, q core.BrowseQuery, filt
 			}
 			filterKeys = append(filterKeys, key)
 		}
-		where, values, err := c.browseWhereTier(f, false, browseAllTiers, cfg, now.Unix())
+		conditions, values, err := c.browseConditionsWithPerson(ctx, f, false, browseAllTiers, cfg, now.Unix(), false, f.IncludeKeys != nil, nil, person == 0)
 		if err != nil {
 			return core.Page{}, err
 		}
+		where := strings.Join(conditions, " AND ")
 		if n := len(f.Genres); n > 0 {
 			where = strings.Replace(where, genreExistsSQL(n), "t.key IN (SELECT g.key FROM catalog_genres g WHERE g.genre IN ("+placeholders(n)+"))", 1)
 		}
 		predicates = append(predicates, "("+where+")")
 		args = append(args, values...)
+		if ratingOrder {
+			ratingScopes = append(ratingScopes, titleUnionCountScope{f, where, values})
+		}
+		if releaseOrder {
+			releaseScopes = append(releaseScopes, titleUnionCountScope{f, where, values})
+		}
 		if f.Type != "" && !types[f.Type] {
+			if person != 0 {
+				// A tally scope has its own predicate outside the union.
+				where += " AND " + browsePersonSQL
+				values = append(values, person)
+			}
 			countScopes = append(countScopes, titleUnionCountScope{f, where, values})
 			types[f.Type] = true
 		}
@@ -75,11 +95,14 @@ func (c *Catalog) browseTitleUnion(ctx context.Context, q core.BrowseQuery, filt
 
 	const from = " FROM catalog_titles t"
 	where := " WHERE (" + strings.Join(predicates, " OR ") + ")"
+	if person != 0 {
+		where += " AND " + browsePersonSQL
+		args = append(args, person)
+	}
 	var countIndex string
 	if len(filters) > 0 {
 		where, args, countIndex = sharedTitleUnionBounds(where, args, filters)
 	}
-	boundedTotals := core.BoundedItemTotals(ctx) || q.NoTotal
 	if boundedTotals || cache || q.DirectTitleUnion || len(pluginRanks) > 0 || q.Sort == core.SortAdded {
 		var catalogueRank core.TitleBrowseRank
 		if len(predicates) > 0 {
@@ -94,8 +117,17 @@ func (c *Catalog) browseTitleUnion(ctx context.Context, q core.BrowseQuery, filt
 		if len(countScopes) == len(filters) {
 			plan.nativeCounts = countScopes
 		}
+		if boundedTotals && moviePopularityUnion(q, filters) {
+			plan.moviePopularityWhere = where
+		}
 		if q.Sort == core.SortAdded && catalogueRank.SQL != "" {
 			plan.nativeRanks = c.catalogueAddedRanks(q, where, args, filters, now)
+		}
+		if len(ratingScopes) > 0 {
+			c.planTitleUnionRating(ctx, q, &plan, ratingScopes, filters, person, countIndex)
+		}
+		if len(releaseScopes) > 0 {
+			planTitleUnionRelease(q, &plan, releaseScopes, filters, countIndex)
 		}
 		if q.NoTotal {
 			// These pages carry no exact total. Keep them out of the shared
@@ -166,6 +198,21 @@ func (c *Catalog) browseTitleUnion(ctx context.Context, q core.BrowseQuery, filt
 	return page, nil
 }
 
+// One person predicate outside the library OR can drive title lookups from
+// the credit index without hashing the same filmography for each library.
+func sharedTitleUnionPerson(filters []core.Filter) int64 {
+	if len(filters) == 0 || filters[0].Person <= 0 {
+		return 0
+	}
+	person := filters[0].Person
+	for _, f := range filters {
+		if f.Person != person || len(f.Credits) != 0 {
+			return 0
+		}
+	}
+	return person
+}
+
 // Putting a request-wide restriction outside the library OR lets the
 // engine walk the eligible rating or year range even with several sources.
 func sharedTitleUnionBounds(where string, args []any, filters []core.Filter) (string, []any, string) {
@@ -173,15 +220,6 @@ func sharedTitleUnionBounds(where string, args []any, filters []core.Filter) (st
 	var countIndex string
 	add := func(clause string) {
 		where += " AND t.type IN ('movie','show') AND t.adult=0 AND " + clause
-	}
-	// A root filmography carries the same person filter in each library.
-	// Put it outside the OR too, so the credit index can drive title lookups
-	// even when the sources have distinct visibility and availability rules.
-	if first.Person > 0 && len(first.Credits) == 0 && !slices.ContainsFunc(filters, func(f core.Filter) bool {
-		return f.Person != first.Person || len(f.Credits) != 0
-	}) {
-		where += " AND t.key IN (SELECT key FROM catalog_credits WHERE person_tmdb=?)"
-		args = append(args, first.Person)
 	}
 	if len(first.Years) > 0 && !slices.ContainsFunc(filters, func(f core.Filter) bool {
 		return !slices.Equal(first.Years, f.Years)
@@ -207,6 +245,12 @@ func sharedTitleUnionBounds(where string, args []any, filters []core.Filter) (st
 
 // catalogueTitleRank projects the same sort values as the standalone page.
 // Only the selected keys are hydrated after the combined OFFSET/LIMIT.
+// Popularity needs the live value: an update can move a title from outside
+// any catalog_rank prefix into the page before the next rebuild. After the
+// title index swap, PostgreSQL has no general movie/show index ordered by
+// NULLIF(popularity,0) NULLS LAST, key ASC. Its key-ordered covering index
+// only includes popularity as payload. A bounded ordered read needs a live
+// access path with the same order, including the zero tail and both directions.
 func (c *Catalog) catalogueTitleRank(q core.BrowseQuery, scope string, args []any) core.TitleBrowseRank {
 	value := browseSortColumn("t", "", q.Sort)
 	membershipArgs := args
@@ -234,9 +278,12 @@ func (c *Catalog) catalogueTitleRank(q core.BrowseQuery, scope string, args []an
 func (c *Catalog) catalogueAddedRanks(q core.BrowseQuery, where string, args []any, filters []core.Filter, now time.Time) []titleUnionSource {
 	// Repair the rank of episodes that aired after the projection cursor,
 	// without recomputing the latest episode for every show in the listing.
-	pending := "SELECT DISTINCT e.show_key FROM catalog_show_added_cursor a CROSS JOIN catalog_titles e" +
+	// The exception list deduplicates the shows reached by the date range.
+	postgres := store.DialectOf(c.db) == store.Postgres
+	const pendingEpisode = "e.type='episode' AND e.release_known=1 AND e.show_key<>0"
+	pending := "SELECT e.show_key FROM catalog_show_added_cursor a CROSS JOIN catalog_titles e" +
 		c.indexedBy("catalog_titles_episode_recent") +
-		" WHERE a.id=1 AND e.type='episode' AND e.release_known=1 AND e.show_key<>0 AND e.released_ts>=a.ts AND e.released_ts<=?"
+		" WHERE a.id=1 AND " + pendingEpisode + " AND e.released_ts>=a.ts AND e.released_ts<=?"
 	var ranks []titleUnionSource
 	for _, typ := range []core.MediaType{core.TypeMovie, core.TypeShow} {
 		if !slices.ContainsFunc(filters, func(f core.Filter) bool { return f.Type == "" || f.Type == typ }) {
@@ -256,24 +303,42 @@ func (c *Catalog) catalogueAddedRanks(q core.BrowseQuery, where string, args []a
 		plainArgs := append(slices.Clone(args), now.Unix())
 		exceptionValue := "CAST(NULL AS BIGINT)"
 		var exceptionArgs []any
-		extra := " AND t.key IN (SELECT x.key FROM catalog_titles x WHERE x.type='movie' AND x.release_known=0" +
-			" UNION ALL SELECT x.key FROM catalog_titles x WHERE x.type='movie' AND x.released_ts>?)"
+		// The undated and future-dated titles are a short list read from
+		// their own indexes. Start from that list and look each title up by
+		// key: filtering the listing first would walk every title of the type.
+		keys := "SELECT x.key FROM catalog_titles x" + c.indexedBy("catalog_titles_union_movie_unknown_added") +
+			" WHERE x.type='movie' AND x.release_known=0" +
+			" UNION ALL SELECT x.key FROM catalog_titles x" + c.indexedBy("catalog_titles_union_movie_added") +
+			" WHERE x.type='movie' AND x.released_ts>?"
+		keyArgs := []any{now.Unix()}
 		if typ == core.TypeShow {
-			plain += " AND t.key NOT IN (" + pending + ")"
+			if postgres {
+				// Probe the show's aired-episode index while walking the
+				// projected ranks. Keep the cursor in this statement's snapshot.
+				plain += " AND NOT EXISTS (SELECT 1 FROM catalog_titles e WHERE e.show_key=t.key AND " + pendingEpisode +
+					" AND e.released_ts>=(SELECT a.ts FROM catalog_show_added_cursor a WHERE a.id=1) AND e.released_ts<=? LIMIT 1 OFFSET 0)"
+			} else {
+				plain += " AND t.key NOT IN (" + pending + ")"
+			}
 			plainArgs = append(plainArgs, now.Unix())
 			exceptionValue = c.airAddedProjection()
 			exceptionArgs = airAddedArgs(now)
-			extra = " AND t.key IN (SELECT x.key FROM catalog_titles x WHERE x.type='show' AND x.show_added_ts=0" +
-				" UNION ALL SELECT x.key FROM catalog_titles x WHERE x.type='show' AND x.show_added_ts>?" +
-				" UNION ALL " + pending + ")"
+			showAdded := c.indexedBy("catalog_titles_union_show_added")
+			keys = "SELECT x.key FROM catalog_titles x" + showAdded + " WHERE x.type='show' AND x.show_added_ts=0" +
+				" UNION ALL SELECT x.key FROM catalog_titles x" + showAdded + " WHERE x.type='show' AND x.show_added_ts>?" +
+				" UNION ALL " + pending
+			keyArgs = append(keyArgs, now.Unix())
 		}
-		exceptionArgs = append(append(exceptionArgs, args...), now.Unix())
-		if typ == core.TypeShow {
-			exceptionArgs = append(exceptionArgs, now.Unix())
+		// A title can be in more than one of the lists.
+		join := " CROSS JOIN catalog_titles t ON t.key=exception_keys.key"
+		if postgres {
+			join = " JOIN catalog_titles t ON t.key=exception_keys.key"
 		}
+		exceptionFrom := " AS sort_value, t.sort_title FROM (SELECT DISTINCT key FROM (" + keys + ") exception_candidates) exception_keys" + join
+		exceptionArgs = append(append(exceptionArgs, keyArgs...), args...)
 		ranks = append(ranks,
 			titleUnionSource{TitleBrowseRank: core.TitleBrowseRank{SQL: plain, Args: plainArgs}},
-			titleUnionSource{TitleBrowseRank: core.TitleBrowseRank{SQL: prefix + exceptionValue + projection + typeWhere + extra, Args: exceptionArgs}},
+			titleUnionSource{TitleBrowseRank: core.TitleBrowseRank{SQL: prefix + exceptionValue + exceptionFrom + typeWhere, Args: exceptionArgs}},
 		)
 	}
 	return ranks

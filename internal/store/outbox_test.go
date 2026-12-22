@@ -309,19 +309,37 @@ func TestOutboxFailedDirectWriteDoesNotOverwriteNewerQueued(t *testing.T) {
 	db := map[string]int{}
 	inFlight := make(chan struct{})
 	release := make(chan struct{})
-	blocked := false // Apply runs one call at a time here
+	replayInFlight := make(chan struct{})
+	releaseReplay := make(chan struct{})
+	stopDirect := sync.OnceFunc(func() { close(release) })
+	stopReplay := sync.OnceFunc(func() { close(releaseReplay) })
+	var firstDirect, firstReplay, reachable atomic.Bool
+	done := make(chan struct{})
 	ob := NewOutbox(OutboxOptions[string, int]{
 		Name: "t", Availability: avail, Timeout: time.Minute,
-		MinBackoff: time.Millisecond, MaxBackoff: time.Millisecond, // replays fail until avail.OK below
+		MinBackoff: time.Millisecond, MaxBackoff: time.Millisecond,
 		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
 		Apply: func(ctx context.Context, k string, v int) error {
-			if v == 1 && !blocked {
-				blocked = true
+			if v == 1 && firstDirect.CompareAndSwap(false, true) {
 				close(inFlight)
-				<-release
-				return syscall.ECONNREFUSED
+				select {
+				case <-release:
+					return syscall.ECONNREFUSED
+				case <-ctx.Done():
+					return ctx.Err()
+				}
 			}
-			if avail.Down() {
+			// Connection attempts use the transport's state. The outbox's
+			// availability observation may lag behind an actual recovery.
+			if !reachable.Load() {
+				if firstReplay.CompareAndSwap(false, true) {
+					close(replayInFlight)
+					select {
+					case <-releaseReplay:
+					case <-ctx.Done():
+						return ctx.Err()
+					}
+				}
 				return syscall.ECONNREFUSED
 			}
 			mu.Lock()
@@ -330,30 +348,51 @@ func TestOutboxFailedDirectWriteDoesNotOverwriteNewerQueued(t *testing.T) {
 			return nil
 		},
 	})
-	defer ob.Close(context.Background())
+	t.Cleanup(func() {
+		stopDirect()
+		stopReplay()
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		select {
+		case <-done:
+		case <-ctx.Done():
+			t.Error("direct write did not finish during cleanup")
+		}
+		if err := ob.Close(ctx); err != nil {
+			t.Errorf("close outbox: %v", err)
+		}
+	})
+	await := func(done <-chan struct{}, failure string) {
+		t.Helper()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatal(failure)
+		}
+	}
 
-	done := make(chan struct{})
 	go func() {
 		defer close(done)
 		if queued, err := ob.Write(context.Background(), "k", 1); !queued || err != nil {
 			t.Errorf("first write: queued=%v err=%v", queued, err)
 		}
 	}()
-	<-inFlight
+	await(inFlight, "first write did not start directly")
 	avail.Fail(syscall.ECONNREFUSED) // another writer saw the outage
 	if queued, err := ob.Write(context.Background(), "k", 2); !queued || err != nil {
 		t.Fatalf("second write: queued=%v err=%v", queued, err)
 	}
-	close(release)
-	<-done
+	await(replayInFlight, "queued write did not start a replay during the outage")
+	stopDirect()
+	await(done, "first write did not return after the outage")
 
-	avail.OK() // replay
-	deadline := time.Now().Add(5 * time.Second)
-	for ob.Depth() > 0 {
-		if time.Now().After(deadline) {
-			t.Fatal("held write not replayed")
-		}
-		time.Sleep(5 * time.Millisecond)
+	// Deliver the first replay failure after the recovery notification. A
+	// retry still has to reach the recovered transport and write value 2.
+	reachable.Store(true)
+	avail.OK()
+	stopReplay()
+	if idle := ob.Idle(); idle != nil {
+		await(idle, "held write not replayed")
 	}
 	mu.Lock()
 	defer mu.Unlock()

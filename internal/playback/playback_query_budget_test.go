@@ -13,6 +13,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/releaseparse"
 	"github.com/braedonsaunders/ether/internal/resolver"
 	"github.com/braedonsaunders/ether/internal/store"
+	"github.com/braedonsaunders/ether/internal/testutil/perfbudget"
 )
 
 type queryBudgetCatalog struct {
@@ -153,7 +154,7 @@ func TestEpisodePreparationQueryBudget(t *testing.T) {
 				}
 			}
 			if stats.Queries() > 30 {
-				t.Fatalf("preparation used %d queries, exceeding the 30-query ceiling", stats.Queries())
+				perfbudget.Exceeded(t, "preparation used %d queries, exceeding the 30-query ceiling", stats.Queries())
 			}
 		})
 	}

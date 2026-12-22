@@ -123,7 +123,7 @@ func (c *Catalog) searchByPopularity(ctx context.Context, query string, n int, u
 			var max *float64
 			maxQ := `SELECT MAX(popularity) FROM catalog_titles WHERE type='` + typ + `' AND browsable=?`
 			if rankStream(typ) {
-				maxQ = `SELECT -MIN(rk) FROM catalog_rank WHERE type='` + typ + `' AND browsable=?`
+				maxQ = `SELECT CAST(-MIN(rk) AS DOUBLE PRECISION) FROM catalog_rank WHERE type='` + typ + `' AND browsable=?`
 			}
 			if err := c.db.QueryRowContext(ctx, maxQ, b).Scan(&max); err != nil {
 				return nil, false, err
@@ -161,9 +161,9 @@ func (c *Catalog) searchByPopularity(ctx context.Context, query string, n int, u
 			if adult != "" {
 				radult = ` AND r.adult=0`
 			}
-			q = `SELECT r.key, -r.rk FROM catalog_rank r` + c.orderedJoin() + `catalog_titles ON catalog_titles.key=r.key WHERE r.type='` + s.typ + `' AND r.browsable=?` + radult + ` AND ` + searchWithoutAlias("catalog_titles.key") + ` AND ` + match + gateWhere
+			q = `SELECT r.key, CAST(-r.rk AS DOUBLE PRECISION) FROM catalog_rank r` + c.orderedJoin() + `catalog_titles ON catalog_titles.key=r.key WHERE r.type='` + s.typ + `' AND r.browsable=?` + radult + ` AND ` + searchWithoutAlias("catalog_titles.key") + ` AND ` + match + gateWhere
 			if s.started {
-				q += ` AND r.rk>=? AND (r.rk>? OR r.key>?)`
+				q += ` AND r.rk>=CAST(? AS DOUBLE PRECISION) AND (r.rk>CAST(? AS DOUBLE PRECISION) OR r.key>?)`
 				args = append(args, -s.lastPop, -s.lastPop, s.lastKey)
 			}
 			q += ` ORDER BY r.rk ASC, r.key ASC LIMIT ?`

@@ -218,17 +218,22 @@ func TestPMSDecisionArmsAreProcessScoped(t *testing.T) {
 	f := newFixture(func(d *testServerDeps) { d.DB = db })
 	defer f.srv.Close()
 	pr := &Request{User: &ownerUser, ClientID: "client", SessionID: "play"}
-	f.srv.armDecision(pr, fightClub.Key)
-	var n int
-	if err := db.QueryRow(`SELECT count(*) FROM plex_decision_arms WHERE node_id='standalone'`).Scan(&n); err != nil || n != 1 {
-		t.Fatalf("arm not durable: %d %v", n, err)
-	}
 	if _, err := db.Exec(`INSERT INTO plex_decision_arms(user_id,client_id,session_id,title_key,expires,node_id) VALUES(1,'remote','remote',?,?,'other-node')`, fightClub.Key, time.Now().Add(time.Minute).UnixMilli()); err != nil {
 		t.Fatal(err)
 	}
+	f.srv.armDecision(pr, fightClub.Key)
+	if !f.srv.decisionArmed(pr, fightClub.Key) {
+		t.Fatal("standalone arm not kept in memory")
+	}
+	var n int
+	// A standalone server has no peer to read an arm: deciding writes
+	// nothing, and closing leaves another node's rows alone.
+	if err := db.QueryRow(`SELECT count(*) FROM plex_decision_arms WHERE node_id='standalone'`).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("standalone arm written: %d %v", n, err)
+	}
 	f.srv.Close()
 	if err := db.QueryRow(`SELECT count(*) FROM plex_decision_arms`).Scan(&n); err != nil || n != 1 {
-		t.Fatalf("process cleanup removed another node or left own arms: %d %v", n, err)
+		t.Fatalf("process cleanup removed another node's arms: %d %v", n, err)
 	}
 }
 

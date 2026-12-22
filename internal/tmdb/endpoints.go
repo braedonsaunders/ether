@@ -225,13 +225,6 @@ func (c *Client) SeasonDetailsFresh(ctx context.Context, tvID int64, season int)
 	return &out, err
 }
 
-// EpisodeDetails fetches one episode.
-func (c *Client) EpisodeDetails(ctx context.Context, tvID int64, season, episode int) (*Episode, error) {
-	var out Episode
-	err := c.getJSON(ctx, fmt.Sprintf("/tv/%d/season/%d/episode/%d", tvID, season, episode), url.Values{}, &out)
-	return &out, err
-}
-
 // EpisodeExternalIDs fetches external ids for one episode.
 func (c *Client) EpisodeExternalIDs(ctx context.Context, tvID int64, season, episode int) (*ExternalIDs, error) {
 	var out ExternalIDs
@@ -466,11 +459,6 @@ type UserListPage struct {
 type UserListItem struct {
 	ID        int64  `json:"id"`
 	MediaType string `json:"media_type"`
-}
-
-// UserList retrieves one page using the configured TMDB credentials and cache.
-func (c *Client) UserList(ctx context.Context, id int64, page int) (UserListPage, error) {
-	return GetUserListPage(ctx, c, id, page)
 }
 
 // GetUserListPage retrieves a page through a rate-limited TMDB JSON client.

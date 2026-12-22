@@ -39,6 +39,8 @@ type Thumbnails struct {
 	maxReleases  int
 	retryBackoff time.Duration
 
+	seekSheetTimeout time.Duration
+
 	ctx    context.Context
 	cancel context.CancelFunc
 	sem    chan struct{}
@@ -92,6 +94,8 @@ type ThumbOptions struct {
 	MaxBytes      int64         // total stored JPEG bytes, LRU-evicted (default 256MiB)
 	MaxReleases   int           // releases kept, LRU-evicted (default 32)
 	RetryBackoff  time.Duration // pause before retrying a failed release (default 2m)
+
+	SeekSheetTimeout time.Duration // seek sheet extraction cap (default 1350ms), also bounded by FrameTimeout
 }
 
 type thumbJob struct {
@@ -147,6 +151,9 @@ func NewThumbnails(o ThumbOptions) *Thumbnails {
 	if o.FrameTimeout <= 0 {
 		o.FrameTimeout = 25 * time.Second
 	}
+	if o.SeekSheetTimeout <= 0 {
+		o.SeekSheetTimeout = 1350 * time.Millisecond
+	}
 	if o.BatchFrames <= 0 {
 		o.BatchFrames = 12
 	}
@@ -178,6 +185,7 @@ func NewThumbnails(o ThumbOptions) *Thumbnails {
 		maxBytes: o.MaxBytes, maxReleases: o.MaxReleases, retryBackoff: o.RetryBackoff,
 		ctx: ctx, cancel: cancel, sem: make(chan struct{}, o.MaxConcurrent),
 		entries: map[string]*thumbEntry{}, running: map[string]*thumbJob{},
+		seekSheetTimeout: o.SeekSheetTimeout,
 	}
 }
 

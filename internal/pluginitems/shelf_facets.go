@@ -25,9 +25,11 @@ func (s *Service) ShelfFacetBuckets(ctx context.Context, lib core.Library, rec K
 	}
 	base, _ := libraryfilter.SplitDateDecadeFacet(field)
 	var fieldType, baseType string
+	var pickerValues []string
 	for _, f := range rec.Decl.Fields {
 		if f.Key == field {
 			fieldType = f.Type
+			pickerValues = f.FacetValues
 		}
 		if f.Key == base {
 			baseType = f.Type
@@ -70,14 +72,14 @@ func (s *Service) ShelfFacetBuckets(ctx context.Context, lib core.Library, rec K
 	}
 
 	var query string
-	args := []any{rec.LibraryID, level, field, limit}
+	args := []any{rec.LibraryID, level, field}
 	pg := store.DialectOf(s.db) == store.Postgres
 	switch {
 	case lib.CollectionID > 0:
+		args = []any{lib.CollectionID, rec.LibraryID, field}
 		query = `SELECT value, total FROM plugin_collection_facet_counts
 			WHERE collection_id=? AND library_id=? AND field=?
-			ORDER BY total DESC,value LIMIT ?`
-		args = []any{lib.CollectionID, rec.LibraryID, field, limit}
+			` + facetPickerPredicate("value", pickerValues, &args) + ` ORDER BY total DESC,value LIMIT ?`
 	case fieldType == "people":
 		order := "cnt DESC,label_lower,label,v_int"
 		if pg {
@@ -91,11 +93,11 @@ func (s *Service) ShelfFacetBuckets(ctx context.Context, lib core.Library, rec K
 			order = "cnt DESC,left(v_lower,256)"
 		}
 		query = `SELECT v_text,cnt FROM plugin_item_field_tally
-			WHERE library_id=? AND level=? AND field=? ORDER BY ` + order + " LIMIT ?"
+			WHERE library_id=? AND level=? AND field=?` + facetPickerPredicate("v_text", pickerValues, &args) + " ORDER BY " + order + " LIMIT ?"
 	default:
 		return nil, nil
 	}
-	rows, err := reader.QueryContext(ctx, query, args...)
+	rows, err := reader.QueryContext(ctx, query, append(args, limit)...)
 	if err != nil {
 		return nil, err
 	}

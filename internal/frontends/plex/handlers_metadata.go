@@ -491,8 +491,9 @@ func (s *Server) handleMetadata(w http.ResponseWriter, r *http.Request) {
 			includeRelated := metadataOptionOn(q.Get("includeRelated"))
 			if includeRelated {
 				// Start from a separate request copy before rendering can change pr.
-				// Lookup and render each have their own cap inside this shared window.
-				relatedCtx, cancel := frontend.WithDetailEnrichmentBudget(reqmemo.With(ctx), 330*time.Millisecond)
+				// The shelves share the request's memo: a fresh one here read the
+				// viewer, plugin kinds and other request rows a second time.
+				relatedCtx, cancel := frontend.WithDetailEnrichment(ctx)
 				relatedCtx, relatedRequest := withOptionalDetailRequest(relatedCtx, pr)
 				result := make(chan *model.Related, 1)
 				relatedResult = result
@@ -501,7 +502,6 @@ func (s *Server) handleMetadata(w http.ResponseWriter, r *http.Request) {
 					result <- s.detailRelatedBlock(relatedCtx, relatedCtx, relatedRequest, t)
 				}()
 			}
-			pr.metadataRenderUntil = time.Now().Add(optionalPlexReadBudget)
 			detailCtx := ctx
 			if r.Method == http.MethodGet && !pr.playbackMetadata && pr.playIntentVersionKey != t.Key {
 				detailCtx = frontend.WithTitleTrackDetail(ctx, t.Key)
@@ -846,7 +846,7 @@ func (s *Server) handleMetadataBatch(ctx context.Context, w http.ResponseWriter,
 	if pending {
 		markDetailPending(w, mc)
 	}
-	optionalCtx, cancel := frontend.WithDetailEnrichmentBudget(ctx, optionalPlexReadBudget)
+	optionalCtx, cancel := frontend.WithDetailEnrichment(ctx)
 	defer cancel()
 	for _, slot := range slots {
 		if !slot.isTitle {
@@ -872,7 +872,7 @@ func (s *Server) detail(ctx context.Context, pr *Request, t *frontend.Title, chi
 	s.rememberTitle(t)
 	memo := showEpisodes{}
 	ts := []frontend.Title{*t}
-	items := s.renderTitles(ctx, pr, ts, renderOpts{detail: true, media: true})
+	items := s.renderTitles(ctx, pr, ts, renderOpts{detail: true, media: true, opened: true})
 	if len(items) == 0 {
 		return model.Metadata{}
 	}
@@ -986,14 +986,8 @@ func (s *Server) detailRelatedBlock(ctx, lookupCtx context.Context, pr *Request,
 }
 
 func (s *Server) projectDetailBlocks(ctx, optionalCtx context.Context, pr *Request, t *frontend.Title, md *model.Metadata, memo showEpisodes, children, onDeck, related, extras bool, extraTypes string) {
-	extrasCtx := optionalCtx
-	if extras && !pr.metadataRenderUntil.IsZero() {
-		var cancel context.CancelFunc
-		extrasCtx, cancel = context.WithDeadline(optionalCtx, pr.metadataRenderUntil)
-		defer cancel()
-	}
 	if extras {
-		ex := s.projectDetailExtras(extrasCtx, pr, t, extraTypes, false)
+		ex := s.projectDetailExtras(optionalCtx, pr, t, extraTypes, false)
 		md.Extras = ex
 		if len(ex.Metadata) > 0 {
 			md.PrimaryExtraKey = "/library/metadata/" + ex.Metadata[0].RatingKey
@@ -1037,7 +1031,7 @@ func (s *Server) projectDetailBlocks(ctx, optionalCtx context.Context, pr *Reque
 			renderCtx, renderRequest := withOptionalDetailRequest(ctx, pr)
 			if items := s.renderTitles(renderCtx, renderRequest, []frontend.Title{*ep}, renderOpts{media: true, state: st}); len(items) > 0 {
 				if extras {
-					items[0].Extras = s.projectDetailExtras(extrasCtx, pr, ep, extraTypes, frontend.ColdDetail(optionalCtx, t.Key))
+					items[0].Extras = s.projectDetailExtras(optionalCtx, pr, ep, extraTypes, frontend.ColdDetail(optionalCtx, t.Key))
 				}
 				md.OnDeck = &model.OnDeck{Metadata: items[0]}
 			}
@@ -1119,9 +1113,15 @@ func (s *Server) sameDayUnavailableFunc(ctx context.Context, pr *Request, items 
 
 // showOnDeck picks the episode to resume or start next.
 func (s *Server) showOnDeck(ctx context.Context, pr *Request, show frontend.RatingKey, memo showEpisodes) (*frontend.Title, map[frontend.RatingKey]frontend.WatchStatus) {
+	eps := s.showOnDeckEpisodes(ctx, pr, show, memo)
+	st := s.stateFor(ctx, pr, eps)
+	return s.selectShowOnDeck(ctx, pr, eps, st), st
+}
+
+func (s *Server) showOnDeckEpisodes(ctx context.Context, pr *Request, show frontend.RatingKey, memo showEpisodes) []frontend.Title {
 	eps, err := s.episodesOfShow(ctx, pr, memo, show)
 	if err != nil {
-		return nil, nil
+		return nil
 	}
 	if len(eps) == 0 && frontend.ColdDetail(ctx, show) {
 		seasons, _ := s.metadataChildren(ctx, pr, show)
@@ -1137,21 +1137,26 @@ func (s *Server) showOnDeck(ctx context.Context, pr *Request, show frontend.Rati
 		}
 	}
 	if len(eps) == 0 {
-		return nil, nil
+		return nil
 	}
 	vis := frontend.Visibility{Policy: s.policy()}
-	eps = vis.Listed(frontend.WithCatalogViewer(ctx, pr.User), eps)
-	st := s.stateFor(ctx, pr, eps)
+	return vis.Listed(frontend.WithCatalogViewer(ctx, pr.User), eps)
+}
+
+func (s *Server) selectShowOnDeck(ctx context.Context, pr *Request, eps []frontend.Title, st map[frontend.RatingKey]frontend.WatchStatus) *frontend.Title {
+	if len(eps) == 0 {
+		return nil
+	}
 	next := s.exp().ShowOnDeck(eps, st, nil)
 	if next == nil || st[next.Key].CurrentResume() {
-		return next, st
+		return next
 	}
 	if !s.sameDayUnavailableFunc(ctx, pr, []frontend.Title{*next})(next) {
-		return next, st
+		return next
 	}
 	// The next ordered episode is gated. Check its alternatives in one
 	// batch so a series with many held episodes never opens them one by one.
-	return s.exp().ShowOnDeck(eps, st, s.sameDayUnavailableFunc(ctx, pr, eps)), st
+	return s.exp().ShowOnDeck(eps, st, s.sameDayUnavailableFunc(ctx, pr, eps))
 }
 
 const detailWarmWaitBudget = 1500 * time.Millisecond
@@ -2090,6 +2095,11 @@ func (s *Server) collectionMetadata(c *frontend.Collection, contexts ...context.
 
 func (s *Server) collectionMetadataInSection(c *frontend.Collection, section *Section, contexts ...context.Context) model.Metadata {
 	rk := c.Key.String()
+	ctx := context.Background()
+	if len(contexts) > 0 {
+		ctx = contexts[0]
+	}
+	poster, art, logo := s.collectionArtworkStamps(ctx, c)
 	m := model.Metadata{
 		RatingKey: rk,
 		Key:       "/library/collections/" + rk + "/children",
@@ -2100,7 +2110,7 @@ func (s *Server) collectionMetadataInSection(c *frontend.Collection, section *Se
 		Subtype:   string(c.Type),
 		Summary:   c.Summary,
 		Index:     model.Ptr(0),
-		Thumb:     "/library/metadata/" + rk + "/thumb/" + collectionStamp(c),
+		Thumb:     "/library/metadata/" + rk + "/thumb/" + poster,
 		AddedAt:   s.now().Unix(),
 		UpdatedAt: s.now().Unix(),
 	}
@@ -2111,8 +2121,8 @@ func (s *Server) collectionMetadataInSection(c *frontend.Collection, section *Se
 	if c.ChildCount > 0 {
 		m.ChildCount = model.Ptr(c.ChildCount)
 	}
-	if c.BackdropPath != "" {
-		m.Art = "/library/metadata/" + rk + "/art/" + collectionStamp(c)
+	if art != "" {
+		m.Art = "/library/metadata/" + rk + "/art/" + art
 	}
 	// PMS reports a collection's smart flag as the string "1"/"0".
 	smart := "0"
@@ -2124,10 +2134,6 @@ func (s *Server) collectionMetadataInSection(c *frontend.Collection, section *Se
 		// Ether evaluates these rules itself, so the content URI opens the
 		// evaluated membership through the same authorized children route.
 		m.Extra = append(m.Extra, model.A("content", "server://"+s.identity().MachineIdentifier+"/com.plexapp.plugins.library"+m.Key))
-	}
-	ctx := context.Background()
-	if len(contexts) > 0 {
-		ctx = contexts[0]
 	}
 	var sec Section
 	var ok bool
@@ -2150,7 +2156,10 @@ func (s *Server) collectionMetadataInSection(c *frontend.Collection, section *Se
 	if m.Art != "" {
 		m.Image = append(m.Image, model.Image{Alt: c.Title, Type: "background", URL: m.Art})
 	}
-	m.UltraBlurColors = s.ultraBlurFor(c.Key, c.BackdropPath, "")
+	if logo != "" {
+		m.Image = append(m.Image, model.Image{Alt: c.Title, Type: "clearLogo", URL: "/library/metadata/" + rk + "/clearLogo/" + logo})
+	}
+	m.UltraBlurColors = s.ultraBlurFor(c.Key, c.BackdropPath, "", false)
 	if len(contexts) > 0 {
 		s.applyListWatch(contexts[0], &m, c.Key)
 	}
@@ -2207,6 +2216,7 @@ func (s *Server) collectionRows(ctx context.Context, cs []frontend.Collection, s
 		network bool
 	}
 	sections := make(map[sectionLookup]*Section)
+	artCtx := s.withCollectionArtworkPage(context.Background(), cs)
 	out := make([]model.Metadata, 0, len(cs))
 	for i := range cs {
 		itemSection := sec
@@ -2220,7 +2230,7 @@ func (s *Server) collectionRows(ctx context.Context, cs []frontend.Collection, s
 			}
 			itemSection = resolved
 		}
-		m := s.collectionMetadataInSection(&cs[i], itemSection)
+		m := s.collectionMetadataInSection(&cs[i], itemSection, artCtx)
 		if state != nil {
 			st := state[cs[i].Key]
 			m.UserRating = st.UserRating
@@ -2527,7 +2537,7 @@ func (s *Server) collectionItems(w http.ResponseWriter, r *http.Request, k front
 		return
 	}
 	offset, size := pr.pageOf(0)
-	mc := s.collectionItemsContainer(c, k)
+	mc := s.collectionItemsContainer(ctx, c, k)
 	if strings.HasPrefix(r.URL.Path, "/library/metadata/") {
 		mc.SetSyncProjection(true)
 	}
@@ -2594,7 +2604,7 @@ func (s *Server) collectionItems(w http.ResponseWriter, r *http.Request, k front
 func (s *Server) writeOrderedCollectionPage(w http.ResponseWriter, r *http.Request, c *frontend.Collection, k frontend.RatingKey, page frontend.Page, offset int) {
 	ctx := r.Context()
 	pr := FromContext(ctx)
-	mc := s.collectionItemsContainer(c, k)
+	mc := s.collectionItemsContainer(ctx, c, k)
 	if strings.HasPrefix(r.URL.Path, "/library/metadata/") {
 		mc.SetSyncProjection(true)
 	}
@@ -2655,7 +2665,7 @@ func (s *Server) collectionMemberPage(w http.ResponseWriter, r *http.Request, c 
 		return
 	}
 	offset = min(offset, total)
-	mc := s.collectionItemsContainer(c, k)
+	mc := s.collectionItemsContainer(ctx, c, k)
 	if strings.HasPrefix(r.URL.Path, "/library/metadata/") {
 		mc.SetSyncProjection(true)
 	}
@@ -2793,13 +2803,13 @@ func (s *Server) collectionSelectionDetails(ctx context.Context, key frontend.Ra
 	return items, nil
 }
 
-func (s *Server) collectionItemsContainer(c *frontend.Collection, k frontend.RatingKey) *model.MediaContainer {
+func (s *Server) collectionItemsContainer(ctx context.Context, c *frontend.Collection, k frontend.RatingKey) *model.MediaContainer {
 	mc := s.itemContainer(c.Type)
 	mc.Key = k.String()
 	mc.Title1 = c.Title
 	mc.Title2 = c.Title
 	mc.Summary = c.Summary
-	mc.Thumb = "/library/metadata/" + k.String() + "/thumb/" + collectionStamp(c)
+	mc.Thumb = "/library/metadata/" + k.String() + "/thumb/" + s.collectionPosterStamp(ctx, c)
 	mc.ViewGroup = string(c.Type)
 	mc.ViewMode = viewModeList
 	return mc

@@ -35,6 +35,7 @@ export type PosterLayerEntry = {
 };
 
 export const DEFAULT_LAYER_ORDER: readonly (BuiltinLayerId | CanvasElementKind)[] = [
+  "landscape-shade",
   "vignette",
   "logo",
   "network",
@@ -48,6 +49,7 @@ export const DEFAULT_LAYER_ORDER: readonly (BuiltinLayerId | CanvasElementKind)[
 ] as const;
 
 const BUILTIN_IDS: readonly BuiltinLayerId[] = [
+  "landscape-shade",
   "vignette",
   "logo",
   "network",
@@ -68,6 +70,8 @@ function clamp(v: number, min: number, max: number): number {
 
 function builtinLayerName(id: BuiltinLayerId): string {
   switch (id) {
+    case "landscape-shade":
+      return t("Landscape shade");
     case "vignette":
       return t("Vignette");
     case "logo":
@@ -105,8 +109,18 @@ function shapeLabel(shape: CanvasShapeKind | undefined): string {
 
 function isBuiltinActive(settings: Overlays, id: BuiltinLayerId): boolean {
   switch (id) {
+    case "landscape-shade":
+      return (
+        settings.canvas?.landscapeLook?.shade === "black" ||
+        settings.canvas?.landscapeLook?.shade === "colored"
+      );
     case "vignette":
-      return settings.vignette === "dark" || settings.vignette === "tinted";
+      return (
+        settings.vignette === "dark" ||
+        settings.vignette === "tinted" ||
+        Boolean(settings.layers?.topShade) ||
+        Boolean(settings.layers?.bottomShade)
+      );
     case "logo":
       return settings.artworkMode === "textless";
     case "credits":
@@ -142,6 +156,7 @@ function cloneCanvas(canvas: CanvasDesign | undefined): CanvasDesign {
     }
   }
   return {
+    ...(canvas?.landscapeLook ? { landscapeLook: { ...canvas.landscapeLook } } : {}),
     ...(canvas?.creditsIcon !== undefined ? { creditsIcon: canvas.creditsIcon } : {}),
     ...(canvas?.creditsBackdrop !== undefined ? { creditsBackdrop: canvas.creditsBackdrop } : {}),
     ...(canvas?.networkColor !== undefined ? { networkColor: canvas.networkColor } : {}),
@@ -161,10 +176,18 @@ function compactCanvas(canvas: CanvasDesign): CanvasDesign | undefined {
   const hasObjects = Object.keys(objects).length > 0;
   const hasElements = elements.length > 0;
   const hasOrder = order.length > 0;
-  if (!hasObjects && !hasElements && !hasOrder && !canvas.text && !canvas.shape) {
+  if (
+    !hasObjects &&
+    !hasElements &&
+    !hasOrder &&
+    !canvas.text &&
+    !canvas.shape &&
+    !canvas.landscapeLook
+  ) {
     return undefined;
   }
   const out: CanvasDesign = {};
+  if (canvas.landscapeLook) out.landscapeLook = canvas.landscapeLook;
   if (hasObjects) out.objects = objects;
   if (hasElements) out.elements = elements;
   if (hasOrder) out.order = order;
@@ -241,14 +264,9 @@ export function listPosterLayers(settings: Overlays): PosterLayerEntry[] {
     const missing = [...entries.values()]
       .filter((entry) => !placed.has(entry.id))
       .sort((a, b) => defaultRank(a.kind) - defaultRank(b.kind));
-    for (const entry of missing) {
-      if (entry.id === "vignette") {
-        ordered.unshift(entry);
-      } else {
-        ordered.push(entry);
-      }
-    }
-    return ordered;
+    const isShade = (entry: PosterLayerEntry) =>
+      entry.id === "vignette" || entry.id === "landscape-shade";
+    return [...missing.filter(isShade), ...ordered, ...missing.filter((entry) => !isShade(entry))];
   }
 
   return [...entries.values()].sort((a, b) => defaultRank(a.kind) - defaultRank(b.kind));
@@ -478,8 +496,12 @@ export function removePosterElement(settings: Overlays, id: string): Overlays {
       case "logo":
         patch.artworkMode = "original";
         break;
+      case "landscape-shade":
+        if (canvas.landscapeLook) canvas.landscapeLook.shade = "off";
+        break;
       case "vignette":
         patch.vignette = "none";
+        patch.layers = { ...settings.layers, topShade: undefined, bottomShade: undefined };
         break;
     }
     delete objects[id];
@@ -688,6 +710,9 @@ export function clearAllOverlays(settings: Overlays): Overlays {
     quality: false,
     ratings: false,
     details: false,
+    localize: false,
+    personalize: false,
+    landscape: false,
     artworkMode: "original",
     vignette: "none",
     ratingLayout: "off",
@@ -699,5 +724,6 @@ export function clearAllOverlays(settings: Overlays): Overlays {
     qualityStyle: "off",
     ageStyle: "",
     canvas: { objects: {}, elements: [], order: [] },
+    layers: undefined,
   });
 }

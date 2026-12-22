@@ -60,6 +60,12 @@ type Extra struct {
 	Size        int // vertical resolution when known
 	Duration    time.Duration
 	Source      string // SourcePlexDiscover, SourceCommand or SourceClientYouTube
+	// What the source reports about the listed media, "" or 0 when it does
+	// not (Plex Discover reports them; TMDB videos do not).
+	Container   string // mp4
+	VideoCodec  string // h264
+	AudioCodec  string // aac
+	BitrateKbps int
 
 	identity      string // registry identity (collision detection)
 	lookupExpires time.Time
@@ -390,6 +396,18 @@ func (s *Service) listRequest(ctx context.Context, parent *core.Title, lang stri
 	}
 
 	return listRequest{cacheKey: cacheKey, discoverHex: discoverHex, iso: iso, discoverOn: discoverOn, cmdOn: cmdOn, clientOnly: clientOnly}
+}
+
+// PendingList returns a completion signal for one active list fetch, or
+// nil if none is active. Recheck after each completion for concurrent fills.
+// A list can be visible in memory before its database write finishes.
+func (s *Service) PendingList() <-chan struct{} {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, flight := range s.listFlights {
+		return flight.done
+	}
+	return nil
 }
 
 // List returns the extras for a title in client preference order.

@@ -43,6 +43,15 @@ func NewLinkResolver(roots []string, paths LinkPaths) LinkResolver {
 	return r
 }
 
+// scope names the allowed folders and where they lead.
+func (r LinkResolver) scope() string {
+	var b strings.Builder
+	for _, root := range r.roots {
+		b.WriteString(root.path + "\x00" + root.real + "\x00")
+	}
+	return b.String()
+}
+
 // ErrLinkOutside marks a link that leads outside all allowed folders.
 var ErrLinkOutside = errors.New("link target is outside the allowed folders")
 

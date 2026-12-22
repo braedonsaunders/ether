@@ -189,7 +189,7 @@ func (s *Service) ownerSession(ctx context.Context, token string, deferredRenewa
 			s.log.Warn("owner session renewal", "err", err)
 		}
 	}
-	r, err := scanRow(s.db.QueryRowContext(ctx, `SELECT `+userCols+` FROM auth_users WHERE id=? AND is_owner=1 AND active=1`, id))
+	r, err := scanRow(s.db.QueryRowContext(ctx, `SELECT `+userColumns(ctx, s.db)+` FROM auth_users WHERE id=? AND is_owner=1 AND active=1`, id))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, core.ErrUnauthorized
 	}

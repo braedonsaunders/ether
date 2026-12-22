@@ -11,6 +11,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/paging"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/reqmemo"
+	"github.com/braedonsaunders/ether/internal/perftrace"
 )
 
 const (
@@ -33,10 +34,11 @@ type searchSequencePage struct {
 func (i *instance) writeSearchSequence(w http.ResponseWriter, r *http.Request, v *frontend.Viewer, token, term string, q frontend.ItemQuery, hints, personsEndpoint bool) {
 	r = r.WithContext(frontend.WithSearchMemo(frontend.WithPublishedAvailability(reqmemo.WithPageSnapshot(r.Context()))))
 	page, err := i.searchSequence(r, v, token, term, q, hints, personsEndpoint)
-	if err != nil {
+	if err != nil || hints && r.Context().Err() != nil {
 		http.Error(w, "Unavailable", http.StatusServiceUnavailable)
 		return
 	}
+	searchHintsPhase(r.Context(), hints, "search_hints_assembly")
 	if !beginItemPage(w, r) {
 		return
 	}
@@ -47,6 +49,7 @@ func (i *instance) writeSearchSequence(w http.ResponseWriter, r *http.Request, v
 	}
 	people := i.renderSearchPeople(r, page.people, hints)
 	if hints {
+		perftrace.CataloguePhase(r.Context(), "search_hints_artwork")
 		for _, raw := range page.live {
 			if dto, ok := raw.(map[string]any); ok {
 				dto["ItemId"] = dto["Id"]
@@ -57,12 +60,34 @@ func (i *instance) writeSearchSequence(w http.ResponseWriter, r *http.Request, v
 		items = append(items, titles[:page.exact]...)
 		items = append(items, people...)
 		items = append(items, titles[page.exact:]...)
+		if r.Context().Err() != nil {
+			http.Error(w, "Unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		perftrace.CataloguePhase(r.Context(), "search_hints_response")
 		i.replyItems(w, r, map[string]any{"SearchHints": items, "TotalRecordCount": page.total})
 		return
 	}
 	titles := i.renderTitlePage(r, v, page.titles, 0, "", page.exact, people)
 	items := append(page.live, titles...)
 	i.replyItems(w, r, i.queryResult(items, page.total+len(titles)-len(page.titles)-len(people), q.Offset))
+}
+
+func searchHintsPhase(ctx context.Context, hints bool, phase string) {
+	if hints {
+		perftrace.CataloguePhase(ctx, phase)
+	}
+}
+
+func startSearchSequenceRead[T any](ctx context.Context, hints bool, phase string, read func(context.Context) T) <-chan T {
+	if !hints {
+		return frontend.StartSearchRead(ctx, read)
+	}
+	return frontend.StartSearchRead(ctx, func(ctx context.Context) T {
+		ctx, finish := perftrace.WithCatalogueBranch(ctx, phase)
+		defer finish()
+		return read(ctx)
+	})
 }
 
 func (i *instance) searchSequence(r *http.Request, v *frontend.Viewer, token, term string, q frontend.ItemQuery, hints, personsEndpoint bool) (searchSequencePage, error) {
@@ -82,7 +107,7 @@ func (i *instance) searchSequence(r *http.Request, v *frontend.Viewer, token, te
 	var liveRead <-chan []any
 	if includeMedia && !personsEndpoint && !onlyPeople {
 		sources := planLiveSearch(r, q)
-		liveRead = frontend.StartSearchRead(ctx, func(ctx context.Context) []any {
+		liveRead = startSearchSequenceRead(ctx, hints, "search_hints_live", func(ctx context.Context) []any {
 			return i.liveSearchItems(r.WithContext(ctx), v, token, term, sources)
 		})
 	}
@@ -94,7 +119,7 @@ func (i *instance) searchSequence(r *http.Request, v *frontend.Viewer, token, te
 		}
 		peopleQuery := i.peopleQuery(r, v, term, pool)
 		peopleQuery.IndexedOnly = true
-		peopleRead = frontend.StartSearchRead(ctx, func(ctx context.Context) []frontend.PersonDetail {
+		peopleRead = startSearchSequenceRead(ctx, hints, "search_hints_people", func(ctx context.Context) []frontend.PersonDetail {
 			found, err := reader.People(ctx, v, device(r), peopleQuery)
 			if err != nil {
 				i.logFacetFailure("person", err)
@@ -130,7 +155,7 @@ func (i *instance) searchSequence(r *http.Request, v *frontend.Viewer, token, te
 		err  error
 	}
 	startTitles := func(query frontend.ItemQuery) <-chan titleRead {
-		return frontend.StartSearchRead(ctx, func(ctx context.Context) titleRead {
+		return startSearchSequenceRead(ctx, hints, "search_hints_titles", func(ctx context.Context) titleRead {
 			page, err := read(query, r.WithContext(ctx))
 			return titleRead{page, err}
 		})
@@ -144,6 +169,7 @@ func (i *instance) searchSequence(r *http.Request, v *frontend.Viewer, token, te
 	var people []frontend.PersonDetail
 	var live []any
 	if peopleRead != nil {
+		searchHintsPhase(ctx, hints, "search_hints_wait_people")
 		people = frontend.ReadSearchResult(ctx, peopleRead)
 	}
 	if personsEndpoint || onlyPeople {
@@ -152,6 +178,7 @@ func (i *instance) searchSequence(r *http.Request, v *frontend.Viewer, token, te
 		return page, nil
 	}
 	if liveRead != nil {
+		searchHintsPhase(ctx, hints, "search_hints_wait_live")
 		live = frontend.ReadSearchResult(ctx, liveRead)
 	}
 	if !includeMedia || liveSearchTypesOnly(r) {
@@ -179,8 +206,12 @@ func (i *instance) searchSequence(r *http.Request, v *frontend.Viewer, token, te
 	} else {
 		titleQuery.Offset = 0
 	}
-	answer := frontend.ReadSearchResult(ctx, resultRead)
-	if answer.err != nil && ctx.Err() == nil {
+	searchHintsPhase(ctx, hints, "search_hints_wait_titles")
+	answer, err := frontend.AwaitSearchRead(ctx, resultRead)
+	if err != nil {
+		return page, err
+	}
+	if answer.err != nil {
 		return page, answer.err
 	}
 	result := answer.page

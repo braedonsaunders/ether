@@ -12,7 +12,12 @@ import (
 // Live and complete indexer answers publish their exact, normalized IDs
 // before exposing the answer to detail readers. Availability observation is
 // asynchronous and intentionally skips some otherwise selectable releases.
-func (s *Service) publishSearchParts(key core.RatingKey, results []core.Release) bool {
+//
+// Releases stay out of the search cache and pre-play offers until this
+// succeeds (#1730). Most answers repeat releases that are already published,
+// so it reads first and takes the writer only for the new ones. The write
+// goes ahead of background chunks and can wait up to partsPublishWait.
+func (s *Service) publishSearchParts(ctx context.Context, key core.RatingKey, results []core.Release) bool {
 	if s.db == nil || !key.Valid() || len(results) == 0 {
 		return true
 	}
@@ -22,24 +27,37 @@ func (s *Service) publishSearchParts(key core.RatingKey, results []core.Release)
 			ids = append(ids, release.ID)
 		}
 	}
-	ctx, cancel := context.WithTimeout(s.bgCtx, time.Second)
+	ctx, cancel := context.WithTimeout(ctx, partsPublishWait)
 	defer cancel()
-	if err := partids.Publish(ctx, s.db, key, ids); err != nil {
+	missing, err := partids.Unpublished(ctx, s.db, key, ids)
+	if err == nil && len(missing) > 0 {
+		err = partids.Publish(store.WithSQLiteWriterTurn(ctx), s.db, key, missing)
+	}
+	if err != nil {
 		s.log.Warn("publish search release Parts", "err", err)
 		return false
 	}
 	return true
 }
 
+// partsPublishWait bounds a Parts publish. A foreground writer goes ahead
+// of the next background catalogue chunk, which holds the writer for a few
+// tens of milliseconds, so no normal run comes near it: it is reached only
+// when another process holds the database or the disk stalls.
+const partsPublishWait = 10 * time.Second
+
 func init() {
 	const component = "resolver_plex_parts"
 	store.RegisterAfter(component, "resolver", "plex_release_parts")
-	const backfill = `
-	INSERT INTO plex_release_parts(rating_key,release_id)
-		SELECT rating_key,release_id FROM resolver_pins WHERE release_id<>''
-		UNION SELECT rating_key,release_id FROM resolver_viewer_choices WHERE scope='title' AND release_id<>''
-		UNION SELECT rating_key,release_id FROM resolver_history WHERE release_id<>'' AND rating_key>0
-		ON CONFLICT(rating_key,release_id) DO NOTHING;`
+	// Publishing every pinned, chosen and played release is proportional to
+	// the library, so it runs after the server listens, in chunks.
+	backfill := store.BackfillPending(component + "_backfill")
+	partids.RegisterPublishBackfill(component+"_backfill", component, 1, []partids.Source{
+		{Table: "resolver_pins", Order: "rating_key", Key: "r.rating_key", Release: "r.release_id", Where: "r.release_id<>''"},
+		{Table: "resolver_viewer_choices", Order: "user_id,rating_key", Key: "r.rating_key", Release: "r.release_id",
+			Where: "r.scope='title' AND r.release_id<>''"},
+		{Table: "resolver_history", Order: "id", Key: "r.rating_key", Release: "r.release_id", Where: "r.release_id<>'' AND r.rating_key>0"},
+	})
 	sqlite, postgres := backfill, backfill+`
 	CREATE FUNCTION resolver_publish_plex_part() RETURNS trigger LANGUAGE plpgsql AS $$
 	BEGIN

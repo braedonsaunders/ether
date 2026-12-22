@@ -453,8 +453,9 @@ extracts only requested windows.
 
 The first request may wait for extraction. Concurrent requests for the same
 window and requests made while extraction capacity is occupied get the retry
-hint. The window error applies to that request. Invalid indices return 400 and
-old or unauthorized grants return 404.
+hint. A PGS request that reaches its extraction deadline also gets the retry
+hint and can request the same window again. Invalid indices return 400 and old
+or unauthorized grants return 404.
 
 When `canBurnIn` is present and true, the client can explicitly request the
 existing fallback:

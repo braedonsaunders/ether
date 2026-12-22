@@ -3,12 +3,12 @@ import { Button } from "@braedonsaunders/appkit-ui";
 import { Import, Plus } from "lucide-react";
 import { useEffect, useState } from "react";
 import { useNavigate, useParams, useSearchParams } from "react-router-dom";
-import { DomainPage, SubtabNav } from "../../components/layout";
+import { DomainPage } from "../../components/layout";
+import { PageSections } from "../../components/PageHeader";
 import { ResponsiveActions } from "../../components/ResponsiveActions";
 import { ProwlarrImportDrawer } from "../../components/ProwlarrImport";
 import { IPTVProviders } from "./IPTV";
 import { DebridSources } from "./Debrid";
-import { HealthStrip } from "./form";
 import { AddonStreamsSection, IndexerList } from "./Indexers";
 import { NewReleaseBudgetSection } from "../libraries/browser/NewReleasesSettings";
 import { ReleaseHealthSection } from "./ReleaseHealthSettings";
@@ -18,7 +18,7 @@ import { ProviderImportDrawer } from "./ProviderImport";
 import { SourceStatistics, StatisticsPeriod } from "./statistics/Statistics";
 import { AddSourceGallery, type GalleryChoice } from "./cards";
 import type { DebridKind } from "../../lib/types";
-import { debridHealth, iptvHealth } from "../../lib/health";
+import { debridHealth, iptvHealth, type HealthItem } from "../../lib/health";
 import { useApp } from "../../app-context";
 import { tv, type Source as TVSource } from "../livetv/model";
 
@@ -86,8 +86,7 @@ export default function Sources() {
       base="/sources"
       tabs={TABS}
       active={top}
-      status={<SourcesHealth />}
-      tabActions={stats ? <StatisticsPeriod /> : undefined}
+      status={useSourcesHealth()}
       // Statistics and Usage share one period, so switching between them keeps it.
       tabHref={(key) =>
         period && (key === "statistics" || key === "usage")
@@ -95,7 +94,9 @@ export default function Sources() {
           : `/sources/${key}`
       }
       actions={
-        !stats ? (
+        stats ? (
+          <StatisticsPeriod />
+        ) : (
           <ResponsiveActions
             breakpoint="md"
             primary={
@@ -123,7 +124,7 @@ export default function Sources() {
                 : []
             }
           />
-        ) : null
+        )
       }
     >
       {top === "debrid" ? (
@@ -132,7 +133,7 @@ export default function Sources() {
       {top === "iptv" ? <IPTVProviders /> : null}
       {top === "usenet" ? (
         <>
-          <SubtabNav
+          <PageSections
             ariaLabel={t("Usenet")}
             active={releaseHealth ? "release-health" : "providers"}
             tabs={[
@@ -180,9 +181,9 @@ export default function Sources() {
   );
 }
 
-/** Debrid, Usenet, IPTV and indexer health above every Sources tab. */
-function SourcesHealth() {
-  const { dashboard } = useApp();
+/** Debrid, Usenet, IPTV and indexer health, one item per tab. Only what the owner uses. */
+function useSourcesHealth(): HealthItem[] {
+  const { health, dashboard } = useApp();
   const [iptv, setIptv] = useState<TVSource[] | null>(null);
   useEffect(() => {
     let live = true;
@@ -193,9 +194,12 @@ function SourcesHealth() {
       live = false;
     };
   }, [dashboard]);
+  if (!dashboard) return [];
   // Debrid health shows here only; it does not count toward server health.
-  const extra = [debridHealth(dashboard?.sections?.debrid), iptvHealth(iptv)].filter(
-    (h) => h !== null,
-  );
-  return <HealthStrip ids={["debrid", "usenet", "iptv", "indexers"]} extra={extra} />;
+  return [
+    debridHealth(dashboard.sections?.debrid),
+    health.find((h) => h.id === "usenet"),
+    iptvHealth(iptv),
+    health.find((h) => h.id === "indexers"),
+  ].filter((h): h is HealthItem => !!h && h.level !== "off");
 }

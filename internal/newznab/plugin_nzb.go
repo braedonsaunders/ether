@@ -471,7 +471,24 @@ func (m *Manager) RequestPluginNZB(ctx context.Context, ref string, hint core.Re
 			}
 		}
 		// A successful central grab must have reached durable storage.
-		if _, err := m.opts.Vault.Entry(ctx, key); err != nil {
+		_, entryErr := m.opts.Vault.Entry(ctx, key)
+		if errors.Is(entryErr, vault.ErrNotFound) && !isPluginSearchNZB(hint) {
+			// SQLite playback can return bytes while its vault write is
+			// queued. The plugin needs a durable reference, so commit those
+			// same bytes here with the originating indexer's policy.
+			client, bound, err := m.boundClient(hint)
+			if err != nil || client.cacheWriter == nil || store.DialectOf(client.db) != store.SQLite {
+				return nil, "", errPluginNZB
+			}
+			entryErr = client.persistPlaybackNZB(ctx, bound, data)
+			if entryErr == nil {
+				_, entryErr = m.opts.Vault.Entry(ctx, key)
+			}
+		}
+		if ctx.Err() != nil {
+			return nil, "", ctx.Err()
+		}
+		if entryErr != nil {
 			return nil, "", errPluginNZB
 		}
 	}

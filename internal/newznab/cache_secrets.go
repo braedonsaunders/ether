@@ -22,13 +22,16 @@ import (
 // always hydrated with the values the result was fetched with, and
 // FetchNZB authenticates exactly as it would with a fresh result.
 //
-// Rows are stored as {"format":3,"releases":[...]}. Releases before this
+// Rows are stored as {"format":4,"releases":[...]}. Releases before this
 // format read a row as a bare array; they treat the object as a cache miss
 // instead of fetching a tokenized link. Legacy array rows are rejected and purged at startup.
 // Format 3 adds privateHashes, the private copies the search saw (core.PrivateHashes);
 // a format 2 row may have dropped one, so it is a miss.
+// Format 4 marks tokens with cacheTokenMark. Format 3 marked them with NUL,
+// which the store drops from every value it writes, so a format 3 row may
+// hold a token it can no longer recognise: it is a miss.
 
-const cacheFormat = 3
+const cacheFormat = 4
 
 type cachedResults struct {
 	Origins       map[string]*core.ReleaseOrigin `json:"origins,omitempty"`
@@ -54,9 +57,25 @@ func (doc cachedResults) releaseOrigin(row int) *core.ReleaseOrigin {
 const minAddonSecret = 12
 
 // cacheSecret is one stored form of a secret and the token replacing it.
-// Tokens are delimited by NUL, which never occurs in a link (results
-// containing NUL are not cached).
+// Tokens are delimited by cacheTokenMark.
 type cacheSecret struct{ token, text string }
+
+// cacheTokenMark delimits a token in a stored link. It is U+FFFF, a Unicode
+// noncharacter, reserved for a program's internal use: indexers do not send
+// it, and both databases keep it, where the store drops NUL from every value
+// it writes (store.storableText). A link holding either is not cached
+// (cacheUnsafe), so a stored link never carries one that is not a token's.
+const cacheTokenMark = '\uffff'
+
+// cacheUnsafe reports whether v cannot be stored as a link: it holds a
+// token mark, or NUL, which the store would drop.
+func cacheUnsafe(v string) bool {
+	return strings.ContainsRune(v, 0) || strings.ContainsRune(v, cacheTokenMark)
+}
+
+func cacheToken(name, form string) string {
+	return string(cacheTokenMark) + name + "|" + form + string(cacheTokenMark)
+}
 
 // cacheSecrets lists the forms of this indexer's secrets a link may carry,
 // longest first.
@@ -94,7 +113,9 @@ func cacheSecretsFor(cfg config.Indexer, extra ...namedSecret) []cacheSecret {
 	var out []cacheSecret
 	seen := map[string]bool{}
 	add := func(name, v string) {
-		if v == "" || strings.ContainsRune(v, 0) {
+		// A secret the store cannot keep in a link is never tokenized: a
+		// link holding it is cacheUnsafe, so it is not cached at all.
+		if v == "" || cacheUnsafe(v) {
 			return
 		}
 		for _, f := range []struct{ form, text string }{{"raw", v}, {"query", url.QueryEscape(v)}, {"path", url.PathEscape(v)}} {
@@ -102,7 +123,7 @@ func cacheSecretsFor(cfg config.Indexer, extra ...namedSecret) []cacheSecret {
 				continue
 			}
 			seen[f.text] = true
-			out = append(out, cacheSecret{token: "\x00" + name + "|" + f.form + "\x00", text: f.text})
+			out = append(out, cacheSecret{token: cacheToken(name, f.form), text: f.text})
 		}
 	}
 	add("apikey", cfg.APIKey)
@@ -143,9 +164,9 @@ func cacheSecretsFor(cfg config.Indexer, extra ...namedSecret) []cacheSecret {
 }
 
 // redactLink replaces the secrets in v with their tokens; ok is false
-// when v cannot be tokenized (it contains NUL).
+// when v cannot be stored (cacheUnsafe).
 func redactLink(v string, secrets []cacheSecret) (string, bool) {
-	if strings.ContainsRune(v, 0) {
+	if cacheUnsafe(v) {
 		return "", false
 	}
 	if v == "" || len(secrets) == 0 {
@@ -172,15 +193,15 @@ func redactLink(v string, secrets []cacheSecret) (string, bool) {
 
 // hydrateLink reverses redactLink; ok is false for an unknown token.
 func hydrateLink(v string, secrets []cacheSecret) (string, bool) {
-	if !strings.ContainsRune(v, 0) {
+	if !strings.ContainsRune(v, cacheTokenMark) {
 		return v, true
 	}
-	parts := strings.Split(v, "\x00")
+	parts := strings.Split(v, string(cacheTokenMark))
 	if len(parts)%2 == 0 {
 		return "", false
 	}
 	for i := 1; i < len(parts); i += 2 {
-		token, found := "\x00"+parts[i]+"\x00", false
+		token, found := string(cacheTokenMark)+parts[i]+string(cacheTokenMark), false
 		for _, s := range secrets {
 			if s.token == token {
 				parts[i], found = s.text, true
@@ -290,12 +311,20 @@ func (c *Client) decodeCachedPrivate(raw string) ([]core.Release, []string, bool
 
 // PurgeLegacyCache deletes search-cache rows written before cached links
 // were tokenized (they contain indexer API keys) and returns how many it
-// removed. Call it once no node running an older release writes the cache.
+// removed. A peer on an older release can add more rows between starts.
 func (m *Manager) PurgeLegacyCache(ctx context.Context) (int64, error) {
 	if m.db == nil {
 		return 0, nil
 	}
-	res, err := m.db.ExecContext(ctx, `DELETE FROM newznab_cache WHERE results NOT LIKE '{%' AND results NOT LIKE ? AND results<>?`, store.CompressedJSONPrefix+"%", searchCachePartsMarker)
+	const legacyRows = `FROM newznab_cache WHERE results NOT LIKE '{%' AND results NOT LIKE ? AND results<>?`
+	compressed := store.CompressedJSONPrefix + "%"
+	var pending bool
+	if err := m.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 `+legacyRows+`)`, compressed, searchCachePartsMarker).Scan(&pending); err != nil || !pending {
+		return 0, err
+	}
+	// Recheck the predicate in DELETE in case a peer refreshed a row after
+	// the read. Each PostgreSQL startup still checks for newly written rows.
+	res, err := m.db.ExecContext(ctx, `DELETE `+legacyRows, compressed, searchCachePartsMarker)
 	if err != nil {
 		return 0, err
 	}

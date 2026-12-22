@@ -8,6 +8,28 @@ import (
 	"time"
 )
 
+// idlePeerClosed checks the transport without reading from the NNTP or TLS
+// stream. Dial wrappers without a visible TCP socket can still fail on reuse.
+func (c *Conn) idlePeerClosed() bool {
+	conn := c.wireConn.Conn
+	if budgeted, ok := conn.(*budgetedSocket); ok {
+		conn = budgeted.Conn
+	}
+	tcp, ok := conn.(*net.TCPConn)
+	if !ok {
+		return false
+	}
+	raw, err := tcp.SyscallConn()
+	if err != nil {
+		return false
+	}
+	var closed bool
+	err = raw.Control(func(fd uintptr) {
+		closed = tcpPeerClosed(fd)
+	})
+	return err == nil && closed
+}
+
 // idleReadConn keeps the absolute operation deadline set by begin/context
 // cancellation, while renewing the shorter inactivity window on each wire read.
 // The mutex prevents a read from overwriting a concurrent cancellation deadline.

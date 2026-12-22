@@ -163,6 +163,13 @@ func (s *Server) readPublishedHub(ctx context.Context, pr *Request, id, revision
 		if err != nil {
 			return hubSpec{}, false, err
 		}
+		if total < 0 { // Written before plex_shelf_generations/2 counted members.
+			recovered, ok := s.recoverShelf(ctx, generation)
+			if !ok {
+				return hubSpec{}, false, nil
+			}
+			g.items, g.keys, total = recovered.items, recovered.keys, len(recovered.keys)
+		}
 	}
 
 	var presentation publishedHubPresentation

@@ -9,7 +9,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
-	_ "github.com/braedonsaunders/ether/internal/state"
+	"github.com/braedonsaunders/ether/internal/state"
 )
 
 func TestPlexShelfDeepPageAndCount(t *testing.T) {
@@ -179,6 +179,115 @@ func TestPlexOnDeckWindow(t *testing.T) {
 			t.Fatalf("windowed deck %v lacks %v", page.Items, key)
 		}
 	}
+}
+
+func TestPlexOnDeckActiveWatchParity(t *testing.T) {
+	ctx := t.Context()
+	c := newChunkTestCatalog(t)
+	t.Cleanup(c.Close)
+	start := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	c.SetNow(func() time.Time { return start })
+	now := start
+	s := state.New(c.db, state.Options{Now: func() time.Time { return now }})
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Cleanup(func() { must(s.Close(context.Background())) })
+
+	const viewer, other = 1, 2
+	since := start.Add(-16 * 7 * 24 * time.Hour)
+	old := since.Add(-time.Hour)
+	show := core.ShowKey(700)
+	e1, e2, e3, e4 := core.EpisodeKey(700, 1, 1), core.EpisodeKey(700, 1, 2), core.EpisodeKey(700, 1, 3), core.EpisodeKey(700, 1, 4)
+	m1, m2, m3 := core.MovieKey(801), core.MovieKey(802), core.MovieKey(803)
+	must(c.UpsertTitle(ctx, core.Title{Key: show, Type: core.TypeShow, Title: "Show", Released: old}, true))
+	for i, key := range []core.RatingKey{e1, e2, e3, e4} {
+		must(c.UpsertTitle(ctx, core.Title{Key: key, Type: core.TypeEpisode, ShowKey: show, Season: 1, Episode: i + 1, Title: "Episode", Released: old}, false))
+	}
+	for _, key := range []core.RatingKey{m1, m2, m3} {
+		must(c.UpsertTitle(ctx, core.Title{Key: key, Type: core.TypeMovie, Title: "Movie", Released: old}, true))
+	}
+	watch := func(uid int64, key core.RatingKey, offset time.Duration, count int, viewed, updated time.Time) {
+		t.Helper()
+		_, err := c.db.ExecContext(ctx, `INSERT INTO state_watch(user_id,rating_key,view_offset_ns,duration_ns,view_count,last_viewed_at,updated_at)
+			VALUES(?,?,?,?,?,?,?)`, uid, key, offset.Nanoseconds(), (100 * time.Minute).Nanoseconds(), count, viewed.UnixNano(), updated.UnixNano())
+		must(err)
+	}
+	watch(viewer, e1, 20*time.Minute, 0, old, start)
+	watch(viewer, e2, 30*time.Minute, 0, old, old)
+	watch(viewer, e3, 0, 1, since, since)
+	watch(viewer, m1, 20*time.Minute, 0, since, since)
+	watch(viewer, m2, 20*time.Minute, 0, since, start)
+	watch(viewer, m3, 90*time.Minute, 0, start, start)
+	watch(other, e4, 0, 1, start, start)
+	watch(other, m1, 20*time.Minute, 0, start, start)
+
+	type deckRow struct {
+		key             core.RatingKey
+		viewed, updated time.Time
+	}
+	check := func(uid int64, f core.Filter, window time.Time, offset, size, total int, want ...deckRow) {
+		t.Helper()
+		page, err := c.OnDeckPageSince(ctx, uid, offset, size, f, false, window)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if page.Total != total || len(page.Items) != len(want) || len(page.Anchors) != len(want) {
+			t.Fatalf("viewer %d offset %d: total %d, items %v, anchors %v, want total %d and %v", uid, offset, page.Total, page.Items, page.Anchors, total, want)
+		}
+		for i, w := range want {
+			key := page.Items[i].Key
+			a := page.Anchors[key]
+			if key != w.key || a.Key != w.key || !a.LastViewedAt.Equal(w.viewed) || !a.UpdatedAt.Equal(w.updated) {
+				t.Fatalf("viewer %d row %d: key %v, anchor %+v, want %+v", uid, offset+i, key, a, w)
+			}
+		}
+	}
+	all := core.Filter{}
+	firstMovie, secondMovie := deckRow{m1, since, since}, deckRow{m2, since, start}
+	firstResume := deckRow{e1, old, start}
+	// A completion at the cutoff keeps both older resumes eligible, and
+	// updated_at breaks their tie. The outer deck breaks its tie by key.
+	check(viewer, all, since, 0, 10, 3, firstMovie, secondMovie, firstResume)
+	check(viewer, all, since, 2, 1, 3, firstResume)
+	check(viewer, all, since, 3, 1, 3)
+	check(other, all, since, 0, 10, 1, deckRow{m1, start, start})
+	blocked := core.Filter{ExcludeKeys: []core.RatingKey{e3}}
+	check(viewer, blocked, since, 0, 10, 2, firstMovie, secondMovie)
+	check(viewer, blocked, time.Time{}, 0, 10, 3, firstMovie, secondMovie, firstResume)
+
+	// Rating changes the update clock without changing playback recency.
+	// Once both resume clocks match, the higher episode key wins.
+	must(s.Rate(ctx, viewer, e2, 8))
+	secondResume := deckRow{e2, old, start}
+	check(viewer, all, since, 0, 10, 3, firstMovie, secondMovie, secondResume)
+	must(s.HideContinue(ctx, viewer, e2))
+	check(viewer, all, since, 0, 10, 2, firstMovie, secondMovie)
+	must(s.RestoreContinue(ctx, viewer, e2))
+	check(viewer, all, since, 0, 10, 3, firstMovie, secondMovie, secondResume)
+
+	now = start.Add(time.Hour)
+	completed := now
+	must(s.ScrobbleMany(ctx, viewer, []core.RatingKey{e1, e2}))
+	now = now.Add(time.Hour)
+	must(s.Rate(ctx, viewer, e1, 7))
+	// Completed episode ties ignore updated_at. The next episode keeps
+	// the winning anchor's clocks and is unwatched for this viewer.
+	check(viewer, all, since, 0, 10, 3, deckRow{e4, completed, completed}, firstMovie, secondMovie)
+	check(viewer, core.Filter{ExcludeKeys: []core.RatingKey{e4}}, since, 0, 10, 2, firstMovie, secondMovie)
+	must(s.UnscrobbleMany(ctx, viewer, []core.RatingKey{e1, e2, e3}))
+	check(viewer, all, since, 0, 10, 2, firstMovie, secondMovie)
+	history, err := s.History(ctx, viewer, time.Time{}, 10)
+	must(err)
+	if len(history) != 2 || !history[0].Completed || !history[1].Completed {
+		t.Fatalf("unscrobbling changed completion history: %+v", history)
+	}
+	now = now.Add(time.Hour)
+	must(s.Progress(ctx, viewer, e2, 20*time.Minute, 100*time.Minute, "paused"))
+	check(viewer, all, since, 0, 10, 3, deckRow{e2, now, now}, firstMovie, secondMovie)
 }
 
 // The windowed deck reads only the candidates the window can admit; it must

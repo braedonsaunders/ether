@@ -3,7 +3,6 @@ package store
 import (
 	"context"
 	"database/sql"
-	"encoding/base64"
 	"errors"
 	"fmt"
 	"math"
@@ -44,39 +43,65 @@ func (f *sqliteFixtureCopy) next(ctx context.Context) (*logicalTable, error) {
 	return head, rows.Err()
 }
 
-func (f *sqliteFixtureCopy) copyRows(ctx context.Context, conn *sql.Conn, head *logicalTable, sourceCols, kinds []string, keep []int, onRows func(int64)) (int64, error) {
-	cols := make([]string, len(keep))
-	values := make([]any, len(keep))
-	ptrs := make([]any, len(keep))
-	for i, src := range keep {
-		cols[i] = quoteIdent(sourceCols[src])
+func (f *sqliteFixtureCopy) copyRows(ctx context.Context, conn *sql.Conn, l tableLoad) (int64, int64, error) {
+	head := l.head
+	cols := make([]string, len(l.keep))
+	values := make([]any, len(l.keep))
+	ptrs := make([]any, len(l.keep))
+	for i, src := range l.keep {
+		cols[i] = quoteIdent(l.sourceCols[src])
 		ptrs[i] = &values[i]
 	}
 	rows, err := f.tx.QueryContext(ctx, "SELECT "+strings.Join(cols, ",")+" FROM "+quoteIdent(head.Table))
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 	defer rows.Close()
 	var n int64
-	source := pgx.CopyFromFunc(func() ([]any, error) {
-		if !rows.Next() {
-			return nil, rows.Err()
-		}
-		if err := rows.Scan(ptrs...); err != nil {
-			return nil, err
-		}
-		for i, value := range values {
-			converted, err := fixtureCopyValue(value, kinds[i])
-			if err != nil {
-				return nil, fmt.Errorf("row %d column %s: %w", n+1, head.Columns[i], err)
+	var held []any
+	var heldOrdinals []int64
+	next := func() ([]any, error) {
+		for {
+			if !rows.Next() {
+				return nil, rows.Err()
 			}
-			values[i] = converted
+			if err := rows.Scan(ptrs...); err != nil {
+				return nil, err
+			}
+			for i, value := range values {
+				converted, err := fixtureCopyValue(value, l.columns[i].kind)
+				if err != nil {
+					return nil, &CopyValueError{Table: head.Table, Column: head.Columns[i], Row: fmt.Sprintf("row %d", n+1), Err: err}
+				}
+				values[i] = converted
+			}
+			collides, err := l.fitRow(values, n)
+			if err != nil {
+				return nil, err
+			}
+			n++
+			if l.onRows != nil && n%restoreBatchRows == 0 {
+				l.onRows(n)
+			}
+			if collides {
+				held = append(held, values...)
+				heldOrdinals = append(heldOrdinals, n)
+				continue
+			}
+			for i, v := range values {
+				if s, ok := v.(string); ok && l.columns[i].boolean {
+					values[i] = s == "true" // COPY encodes a Go bool
+				}
+			}
+			return values, nil
 		}
-		n++
-		if onRows != nil && n%restoreBatchRows == 0 {
-			onRows(n)
-		}
-		return values, nil
+	}
+	// pgx reports a source error to the server as text; keep the original.
+	var sourceErr error
+	source := pgx.CopyFromFunc(func() ([]any, error) {
+		values, err := next()
+		sourceErr = err
+		return values, err
 	})
 	var copied int64
 	err = conn.Raw(func(driverConn any) error {
@@ -89,10 +114,21 @@ func (f *sqliteFixtureCopy) copyRows(ctx context.Context, conn *sql.Conn, head *
 		copied, err = pg.PgxConn().CopyFrom(ctx, pgx.Identifier{head.Table}, head.Columns, source)
 		return err
 	})
-	if err == nil && copied != n {
-		err = fmt.Errorf("COPY wrote %d of %d source rows", copied, n)
+	if err != nil && sourceErr != nil {
+		err = sourceErr
 	}
-	return copied, err
+	if err == nil && copied != n-int64(len(heldOrdinals)) {
+		err = fmt.Errorf("COPY wrote %d of %d source rows", copied, n-int64(len(heldOrdinals)))
+	}
+	if err != nil {
+		var already *CopyValueError
+		if !errors.As(err, &already) {
+			err = &CopyValueError{Table: head.Table, Err: err}
+		}
+		return n, 0, err
+	}
+	merged, err := l.insertCollisions(ctx, held, heldOrdinals)
+	return n, merged, err
 }
 
 // SQLite reports the storage type of each value, which may differ from the
@@ -128,7 +164,8 @@ func fixtureCopyValue(value any, kind string) (any, error) {
 	case string:
 		switch kind {
 		case kindBlob:
-			return base64.StdEncoding.DecodeString(v)
+			// SQLite keeps text stored in a BLOB column as text.
+			return []byte(v), nil
 		case kindInteger:
 			if n, err := strconv.ParseInt(v, 10, 64); err == nil {
 				return n, nil

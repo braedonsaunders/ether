@@ -3,7 +3,8 @@ import { toast } from "@braedonsaunders/appkit-ui";
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 import { Segmented } from "../../components/fields";
 import { ToolbarPicker } from "../../components/ToolbarPicker";
-import { t } from "../../i18n";
+import { t, tn } from "../../i18n";
+import { PageStatusLine } from "../../components/PageHeader";
 import { useLocale } from "../../i18n/react";
 import { errorMessage } from "../../lib/api";
 import { formatNumber } from "../../lib/format";
@@ -282,6 +283,25 @@ export function GuidePage({
         </div>
       ) : null}
 
+      {sub === "grid" && missingCount ? (
+        <div className="shrink-0 border-b border-border bg-surface px-3 py-2 sm:px-4">
+          <PageStatusLine
+            active="guide"
+            status={[
+              {
+                id: "guide",
+                level: "warn",
+                summary: tn(
+                  missingCount,
+                  "{count} channel needs a guide",
+                  "{count} channels need a guide",
+                ),
+                onOpen: () => setSub("mapping"),
+              },
+            ]}
+          />
+        </div>
+      ) : null}
       {sub === "grid" ? (
         <TVGuide
           channels={guideChannels}

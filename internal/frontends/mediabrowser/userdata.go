@@ -28,17 +28,18 @@ func (i *instance) mutate(w http.ResponseWriter, r *http.Request, kind string) {
 		http.Error(w, "Unavailable", 503)
 		return
 	}
-	key, err := ids.ParseRatingKeyGUID(r.PathValue("itemId"))
+	key, err := i.resolveItemKey(r, v, r.PathValue("itemId"))
 	if err != nil {
 		http.NotFound(w, r)
 		return
 	}
+	ctx := frontend.WithWatchOrigin(i.identityContext(r), frontend.WatchOrigin{Surface: i.protocol, ClientID: device(r).ID})
 	switch kind {
 	case "played":
 		if r.Method == "POST" {
-			err = i.host.Experience.SetPlayed(r.Context(), v, key)
+			err = i.host.Experience.SetPlayed(ctx, v, key)
 		} else {
-			err = i.host.Experience.SetUnplayed(r.Context(), v, key)
+			err = i.host.Experience.SetUnplayed(ctx, v, key)
 		}
 	case "likes":
 		var likes *bool
@@ -57,9 +58,9 @@ func (i *instance) mutate(w http.ResponseWriter, r *http.Request, kind string) {
 				likes = &val
 			}
 		}
-		err = i.host.Experience.SetLikes(r.Context(), v, key, likes)
+		err = i.host.Experience.SetLikes(ctx, v, key, likes)
 	case "favorite":
-		err = i.host.Experience.SetFavorite(r.Context(), v, key, r.Method == "POST")
+		err = i.host.Experience.SetFavorite(ctx, v, key, r.Method == "POST")
 	}
 	if err != nil {
 		if kind == "played" && key.Kind() == frontend.KindShow {
@@ -161,7 +162,7 @@ func (i *instance) updateUserItemData(w http.ResponseWriter, r *http.Request) {
 		writeUserDataError(w, r, frontend.ErrNotAvailable)
 		return
 	}
-	key, err := ids.ParseRatingKeyGUID(id)
+	key, err := i.resolveItemKey(r, v, id)
 	if err != nil {
 		http.NotFound(w, r)
 		return

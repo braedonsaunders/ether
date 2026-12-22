@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/releaseparse"
 )
 
 var _ core.KindPlayback = (*Manager)(nil)
@@ -64,11 +65,19 @@ func (m *Manager) prepareKind(ctx context.Context, user *core.User, in core.Kind
 		prefer = ""
 	}
 	exact := in.Exact && prefer != ""
+	isPluginKind := in.Title.Key.IsPluginKey()
+	var stereoMode string
+	stereoModeSelected := isPluginKind && in.Title.KindAllowStereo
+	if stereoModeSelected {
+		stereoMode = m.selectProfile(caps, user, in.Title.Key).ThreeDMode
+	}
 	deferSupersession := in.DeferSupersession
 	id := identity{userID: user.ID, clientID: caps.ClientID, key: in.Title.Key, surface: m.playbackSurface(string(caps.Protocol)), staticRead: caps.StaticRead, discNavigation: core.DiscNavigation(ctx), automaticVersion: exact && core.AutomaticVersion(ctx)}
+	id.decisionHead = core.PlexDecisionHEAD(ctx)
 	if deferSupersession {
 		id.variant, id.exact = prefer, exact
 	}
+checkExisting:
 	m.mu.Lock()
 	if m.closed {
 		m.mu.Unlock()
@@ -80,8 +89,19 @@ func (m *Manager) prepareKind(ctx context.Context, user *core.User, in core.Kind
 	if s := m.byIdent[id]; s != nil && !s.closed {
 		g := s.current()
 		fits := (!fullProbe || g == nil || !g.pluginAudioHeader) && m.sessionFitsSelection(ctx, s, caps, prefer, exact)
+		if fits && isPluginKind && (!exact || id.automaticVersion) && g != nil && g.res != nil {
+			stereo := releaseparse.StereoLayout(g.res.Release, "", g.info)
+			allowStereo := in.Title.KindAllowStereo || g.res.Release.KindAllowStereo
+			if (allowStereo || releaseparse.IsStereo(stereo)) && !stereoModeSelected {
+				m.mu.Unlock()
+				stereoMode = m.selectProfile(caps, user, in.Title.Key).ThreeDMode
+				stereoModeSelected = true
+				goto checkExisting
+			}
+			fits = releaseparse.KindAutoSource(stereo, allowStereo, core.KindStereoPolicy{Client: caps, Mode: stereoMode})
+		}
 		if fits && prefer == "" {
-			if g := s.current(); g != nil && !m.rememberedChoiceAllows(s, g.releaseID()) {
+			if g := s.current(); g != nil && !m.rememberedChoiceAllows(ctx, s, g.releaseID()) {
 				fits = false
 			}
 		}
@@ -106,7 +126,7 @@ func (m *Manager) prepareKind(ctx context.Context, user *core.User, in core.Kind
 			return nil, errors.New("playback: shutting down")
 		}
 	}
-	fk := flightKey{id: id, reuseID: reuseID, prefer: prefer, exact: exact, deferSupersession: deferSupersession, noVideoTranscode: caps.NoVideoTranscode, clientCopyOnly: core.ClientConversionDisabled(ctx), fullKindProbe: fullProbe}
+	fk := flightKey{id: id, reuseID: reuseID, prefer: prefer, exact: exact, deferSupersession: deferSupersession, noVideoTranscode: caps.NoVideoTranscode, clientCopyOnly: core.ClientConversionDisabled(ctx), fullKindProbe: fullProbe, kindAllowStereo: in.Title.KindAllowStereo, kindStereoMode: stereoMode}
 	m.admitForegroundWarmLocked(id)
 	f := m.flights[fk]
 	if f == nil {
@@ -120,7 +140,7 @@ func (m *Manager) prepareKind(ctx context.Context, user *core.User, in core.Kind
 		f = &flight{sources: newSourceLifetime(user.ID, string(caps.Protocol), caps.ClientID), done: make(chan struct{}), cancel: cancel, kind: &kindCopy, play: markPlay}
 		m.flights[fk] = f
 		u := *user
-		go m.runFlight(wctx, f, fk, &u, caps)
+		m.startFlight(wctx, f, fk, &u, caps)
 	}
 	if f.play != nil && core.ExplicitPlay(ctx) {
 		f.play()
@@ -233,6 +253,7 @@ func (m *Manager) openKindCandidateWatched(ctx context.Context, s *session, excl
 		return nil, nil, false, fmt.Errorf("playback: session %s is not a kind session", s.id)
 	}
 	ctx = observeUsenetOpen(ctx)
+	ctx = core.WithKindStereoPolicy(ctx, core.KindStereoPolicy{Client: s.caps, Mode: s.threeDMode, ProfileSelected: true})
 	var (
 		src core.MediaSource
 		rel core.Release
@@ -312,7 +333,7 @@ func (m *Manager) openKindCandidateWatched(ctx context.Context, s *session, excl
 	if g != nil {
 		m.dropGeneration(g)
 	}
-	m.noteSlowStartupSource(s, res, timeout)
+	m.noteSlowStartupSource(ctx, s, res, timeout)
 	return nil, res, true, core.ErrPlaybackSourceTimeout
 }
 
@@ -367,7 +388,7 @@ func (m *Manager) openKindInitial(ctx context.Context, s *session, admit func(*g
 	if !s.isKind() {
 		return nil, fmt.Errorf("playback: session %s is not a kind session", s.id)
 	}
-	m.recordTimeline(s, TimelineEvent{
+	m.recordTimelineContext(ctx, s, TimelineEvent{
 		Kind:    "resolve",
 		Level:   "info",
 		Message: "Opening plugin stream",
@@ -401,7 +422,7 @@ func (m *Manager) openKindInitial(ctx context.Context, s *session, admit func(*g
 		if errors.Is(err, core.ErrStreamLimit) {
 			limitErr = err
 		}
-		if err == nil || s.exact || res == nil || !(timedOut || errors.Is(err, core.ErrReleaseRejected) || errors.Is(err, core.ErrStereoRequiresVersion) || errors.Is(err, core.ErrStreamLimit) ||
+		if err == nil || s.exact || res == nil || !(timedOut || errors.Is(err, core.ErrReleaseRejected) || errors.Is(err, core.ErrStereoRequiresVersion) || errors.Is(err, core.ErrStereoVideoEncode) || errors.Is(err, core.ErrStreamLimit) ||
 			res.Release.GrantedLocalFile() && (errors.Is(err, core.ErrLocalRootOffline) || errors.Is(err, core.ErrSourceUnavailable))) {
 			break
 		}
@@ -416,21 +437,21 @@ func (m *Manager) openKindInitial(ctx context.Context, s *session, admit func(*g
 		}
 		if ctx.Err() == nil {
 			if errors.Is(err, core.ErrPreparing) {
-				m.recordTimeline(s, TimelineEvent{
+				m.recordTimelineContext(ctx, s, TimelineEvent{
 					Kind:    "candidate",
 					Level:   "info",
 					Message: "Plugin stream is still preparing",
 					Detail:  s.kindSourceID,
 				})
 			} else if errors.Is(err, core.ErrJobsBusy) {
-				m.recordTimeline(s, TimelineEvent{
+				m.recordTimelineContext(ctx, s, TimelineEvent{
 					Kind:    "candidate",
 					Level:   "info",
 					Message: "Plugin preparation jobs are all busy",
 					Detail:  core.JobsBusyMessage(err),
 				})
 			} else {
-				m.recordTimeline(s, TimelineEvent{
+				m.recordTimelineContext(ctx, s, TimelineEvent{
 					Kind:    "candidate",
 					Level:   "warn",
 					Failing: true,
@@ -446,7 +467,7 @@ func (m *Manager) openKindInitial(ctx context.Context, s *session, admit func(*g
 		if res.Release.Indexer != "" {
 			message = "Resolved " + releaseLabel(res.Release) + " via " + res.Release.Indexer
 		}
-		m.recordTimeline(s, TimelineEvent{
+		m.recordTimelineContext(ctx, s, TimelineEvent{
 			Kind:    "candidate",
 			Level:   "info",
 			Message: message,

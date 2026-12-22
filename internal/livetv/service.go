@@ -22,12 +22,14 @@ import (
 	"unicode/utf8"
 
 	"github.com/braedonsaunders/ether/internal/artwork"
+	"github.com/braedonsaunders/ether/internal/clusterbus"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/contentrating"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/egress"
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/lru"
+	"github.com/braedonsaunders/ether/internal/perftrace"
 	"github.com/braedonsaunders/ether/internal/safefetch"
 	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/transcode"
@@ -50,7 +52,10 @@ type Service struct {
 	searchVirtualSnapshots                    map[string]virtualSearchIndexedSnapshot
 	searchMu                                  sync.Mutex
 	searchBuilding, searchReady, searchClosed bool
-	searchDone                                chan struct{}
+	// searchBuilt: the on-demand build (personal and virtual schedules, and
+	// the imported guide's backfill when it had none) finished.
+	searchBuilt bool
+	searchDone  chan struct{}
 
 	pluginStreamClient *http.Client
 	pluginStreamOpen   singleflight.Group
@@ -75,6 +80,7 @@ type Service struct {
 	lifetimeDone           chan struct{}
 	lifetimeWake           chan struct{}
 	hasChannels            atomic.Bool
+	lineupBus              atomic.Pointer[clusterbus.Invalidator] // tells other nodes the lineup changed (SetBus)
 	lifecycleMu            sync.Mutex
 	running                bool
 	workWasAllowed         bool
@@ -113,6 +119,9 @@ type Service struct {
 	personalClocks        map[personalKey]*personalClock
 	broadcasts            broadcastRegistry
 	broadcastReclaimMu    sync.Mutex
+	libraryStartMu        sync.Mutex
+	uhdFailures           uhdFailures // 4K encoders that stopped or did not start
+	libraryStarts         map[broadcastKey]*libraryStart
 	broadcastProviders    map[string]map[string]string
 	providerWait          providerWaitQueue
 	chanSnap              channelSnapshot // decoded lineup shared by request paths (channel_cache.go)
@@ -220,7 +229,7 @@ func New(o Options) (*Service, error) {
 	}
 	pluginClient := (&safefetch.Guard{}).Client(o.HTTPClient)
 	o.HTTPClient = sourceHTTPClient(o.HTTPClient)
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := liveTVContext()
 	var exists bool
 	if err := o.DB.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM livetv_channels LIMIT 1)`).Scan(&exists); err != nil {
 		cancel()
@@ -261,7 +270,7 @@ func New(o Options) (*Service, error) {
 	s.broadcasts.onAcquire = s.wakeMaintenance
 	s.broadcasts.reclaimViewers = s.reclaimAbandonedBroadcastViewers
 	s.virtualGuide.wake = make(chan struct{}, 1)
-	s.appAvailability = appAvailabilityCache{entries: make(map[appAudience]*appAvailabilityEntry), work: make(chan func(), 32)}
+	s.appAvailability = appAvailabilityCache{entries: make(map[appAudience]*appAvailabilityEntry), wake: make(chan struct{}, 1)}
 	s.appAvailabilityContext, s.appAvailabilityCancel = context.WithCancel(context.Background())
 	s.appAvailabilityDone = make(chan struct{})
 	go s.runAppAvailability()
@@ -291,14 +300,28 @@ func New(o Options) (*Service, error) {
 	return s, nil
 }
 
-// Enabled is shared by protocol surfaces and all background work admission.
-// An indexed existence probe also sees channels committed by another cluster node.
-// It never decodes a lineup or scans the media library. Changes wake the sleeping
-// lifetime controller; workers never wait for themselves to drain.
+// Enabled is shared by protocol surfaces and all background work admission:
+// whether Live TV has any channel. It reads no database: the answer is kept
+// in step by enabled, which runs when the lineup changes here or on another
+// cluster node. Changes wake the sleeping lifetime controller; workers never
+// wait for themselves to drain.
 func (s *Service) Enabled() bool {
-	return s.enabled(context.Background())
+	return s.hasChannels.Load()
 }
 
+// LineupWritten re-reads whether Live TV has channels after livetv_channels
+// was written outside this service: by another cluster node (SetBus), or by
+// SQL that bypassed it. The service's own commits do this themselves.
+func (s *Service) LineupWritten(ctx context.Context) {
+	if s != nil {
+		s.enabled(ctx)
+	}
+}
+
+// enabled reads whether any channel exists and updates Enabled, waking the
+// lifetime controller when it changed. New reads it once; after that it runs
+// only when the lineup changed: after a commit on this node (bumpLineup) and
+// when another cluster node reports one (SetBus).
 func (s *Service) enabled(ctx context.Context) bool {
 	var exists bool
 	if err := s.o.DB.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM livetv_channels LIMIT 1)`).Scan(&exists); err != nil {
@@ -369,7 +392,7 @@ func (s *Service) ReconcileEnabled() {
 		if !workAllowed {
 			// Passive guide reads can still fetch immutable snapshots from the owner.
 			s.ctxMu.Lock()
-			s.ctx, s.cancel = context.WithCancel(context.Background())
+			s.ctx, s.cancel = liveTVContext()
 			s.ctxMu.Unlock()
 		}
 		return
@@ -379,7 +402,7 @@ func (s *Service) ReconcileEnabled() {
 	// replacement context.
 	s.ctxMu.Lock()
 	if s.ctx.Err() != nil {
-		s.ctx, s.cancel = context.WithCancel(context.Background())
+		s.ctx, s.cancel = liveTVContext()
 	}
 	s.ctxMu.Unlock()
 	s.broadcasts.mu.Lock()
@@ -775,7 +798,7 @@ type queryer interface {
 // channels reads every channel in number order straight from db (a
 // transaction sees its own writes). Request paths use allChannels.
 func channels(ctx context.Context, db store.Querier) ([]Channel, error) {
-	rows, err := store.QueryRead(ctx, db, `SELECT data FROM livetv_channels ORDER BY id`)
+	rows, err := store.QueryRead(ctx, db, `SELECT id,data FROM livetv_channels ORDER BY id`)
 	if err != nil {
 		return nil, err
 	}
@@ -813,6 +836,12 @@ func (s *Service) Channel(ctx context.Context, id string) (Channel, error) {
 	var c Channel
 	if err == nil {
 		err = json.Unmarshal(b, &c)
+	}
+	if err == nil {
+		var derived []Channel
+		if derived, err = derivedStreamArchives(ctx, s.o.DB, s.o.DB, []Channel{c}); err == nil {
+			c = derived[0]
+		}
 	}
 	return c, err
 }
@@ -1417,7 +1446,10 @@ func (s *Service) LineupChanged() time.Time {
 }
 
 func (s *Service) bumpLineup() {
-	s.Enabled() // reconcile channel existence after every committed lineup change
+	// Reconcile channel existence after every committed lineup change, here
+	// and on the other cluster nodes.
+	s.enabled(context.Background())
+	s.lineupBus.Load().Notify("lineup")
 	s.wakeVirtualGuide()
 	select {
 	case s.graphicsWake <- struct{}{}:
@@ -1493,6 +1525,18 @@ func (s *Service) withPolicy(ctx context.Context, u *core.User) (context.Context
 	if loaded, ok := ctx.Value(loadedPolicyKey{}).(loadedPolicy); ok && loaded.id == u.ID {
 		return ctx, loaded.pol, nil
 	}
+	if batch, _ := ctx.Value(appAvailabilityBatchKey{}).(*appAvailabilityBatch); batch != nil {
+		if raw, ok := batch.policies[u.ID]; ok {
+			pol := Policy{UserID: u.ID}
+			if raw != "" {
+				if err := json.Unmarshal([]byte(raw), &pol); err != nil {
+					return ctx, Policy{}, err
+				}
+				pol.UserID = u.ID
+			}
+			return withLoadedPolicy(ctx, u, pol, batch.groups)
+		}
+	}
 	s.policyReads.Add(1)
 	prevGroupRev, prevGroupIdx := s.getOwnerGroupCacheState()
 	prevHasGroups := 0
@@ -1530,6 +1574,10 @@ func (s *Service) withPolicy(ctx context.Context, u *core.User) (context.Context
 			s.setOwnerGroupCacheState(rev, groupIdx)
 		}
 	}
+	return withLoadedPolicy(ctx, u, pol, groupIdx)
+}
+
+func withLoadedPolicy(ctx context.Context, u *core.User, pol Policy, groupIdx *ownerGroupIndex) (context.Context, Policy, error) {
 	pol.indexChannels()
 	ctx = contextWithOwnerGroupIndex(ctx, groupIdx)
 	return context.WithValue(ctx, loadedPolicyKey{}, loadedPolicy{id: u.ID, user: u, pol: pol}), pol, nil
@@ -1616,7 +1664,7 @@ func (s *Service) allowedProgrammeContent(ctx context.Context, u *core.User, c C
 					return false
 				}
 			}
-			if s.o.Allowed != nil && !s.o.Allowed(u, t) {
+			if s.o.Allowed != nil && !s.o.Allowed(ctx, u, t) {
 				return false
 			}
 			return true
@@ -1692,7 +1740,7 @@ func (s *Service) allowedChannels(ctx context.Context, u *core.User, ids []strin
 	var cs []Channel
 	if ids == nil {
 		cs, err = s.Channels(ctx)
-		if err == nil {
+		if err == nil && ctx.Value(appAvailabilityBatchKey{}) == nil {
 			if _, idx := s.getOwnerGroupCacheState(); idx != nil {
 				ctx = contextWithOwnerGroupIndex(ctx, idx)
 			}
@@ -1720,7 +1768,7 @@ func (s *Service) filterAllowedChannels(ctx context.Context, u *core.User, pol P
 // image grants even when the viewer has no channel rating limit.
 func (s *Service) filterLineup(ctx context.Context, u *core.User, pol Policy, cs []Channel, logos map[string]bool, guide bool) ([]Channel, error) {
 	rated := u != nil && (strings.TrimSpace(u.MaxContentRating) != "" || strings.TrimSpace(pol.MaxRating) != "")
-	now := s.o.Now()
+	now := s.availabilityNow(ctx)
 	var guided []Channel
 	var positions []int
 	audience := make([]bool, len(cs))
@@ -1735,19 +1783,11 @@ func (s *Service) filterLineup(ctx context.Context, u *core.User, pol Policy, cs
 			positions = append(positions, i)
 		}
 	}
-	// Jellyfin channel listings are paged by clients such as Roku. Return
-	// available channels while cold virtual schedules prepare in the background.
-	var ready map[string]bool
-	var current map[int]Programme
-	var err error
-	if logos == nil && core.LiveApp(ctx) == "jellyfin" {
-		ctx, ready, err = s.withOnNowVirtual(ctx, guided)
-		if err == nil {
-			current, err = s.readProgrammesAt(ctx, guided, now, ready)
-		}
-	} else {
-		current, err = s.programmesAt(ctx, guided, now)
-	}
+	// A lineup needs no schedule, only the programme airing now where a policy
+	// reads it. Never wait for a cold virtual schedule here; its build starts
+	// in the background and the channel is decided from durable state by
+	// unknownProgrammeHides and coldCheck.
+	current, cold, err := s.currentProgrammes(ctx, guided, now)
 	if err != nil {
 		return nil, err
 	}
@@ -1761,9 +1801,10 @@ func (s *Service) filterLineup(ctx context.Context, u *core.User, pol Policy, cs
 	}
 	out := []Channel{}
 	for i, c := range cs {
-		if !audience[i] || (ready != nil && c.Kind == "virtual" && !ready[c.ID]) {
+		if !audience[i] || s.unknownProgrammeHides(u, c, cold) {
 			continue
 		}
+		check := coldCheck(c, cold)
 		var programme *Programme
 		if p, ok := airing[i]; ok {
 			programme = &p
@@ -1773,18 +1814,18 @@ func (s *Service) filterLineup(ctx context.Context, u *core.User, pol Policy, cs
 			// Vela can offer a PIN prompt using just the channel ID. Its guide
 			// and artwork still use the normal programme visibility checks.
 			listCtx := context.WithValue(ctx, channelPINKey{}, channelPINGrant{channel: c.ID, wholeChannel: true})
-			if s.allowedProgrammeWithLookup(listCtx, u, c, programme, lookup) {
+			if s.allowedProgrammeWithLookup(listCtx, u, check, programme, lookup) {
 				out = append(out, Channel{ID: c.ID, Number: c.Number, Name: c.Name, Kind: c.Kind, PINLocked: true})
 			}
 			continue
 		}
 		if logos != nil {
-			logos[c.ID] = s.allowedProgrammeWithLookup(ctx, u, c, programme, lookup)
+			logos[c.ID] = s.allowedProgrammeWithLookup(ctx, u, check, programme, lookup)
 			if !rated && c.Kind != "virtual" {
 				programme = nil
 			}
 		}
-		if s.allowedProgrammeWithLookup(ctx, u, c, programme, lookup) {
+		if s.allowedProgrammeWithLookup(ctx, u, check, programme, lookup) {
 			c.Health = s.sweepState(c)
 			c.StreamURL = ""
 			c.redactArchiveSource()
@@ -1924,7 +1965,7 @@ func (s *Service) PermittedChannels(ctx context.Context, u *core.User, ids []str
 	if err != nil {
 		return nil, err
 	}
-	selected, err := s.readChannelsByIDs(ctx, ids, make(map[string]Channel, len(ids)))
+	selected, err := s.rowChannelsByIDs(ctx, u.ID, ids)
 	if err != nil {
 		return nil, err
 	}
@@ -1937,7 +1978,7 @@ func (s *Service) PermittedChannels(ctx context.Context, u *core.User, ids []str
 	if len(channels) == 0 {
 		return out, nil
 	}
-	programmes, err := s.programmesAt(ctx, channels, s.o.Now())
+	programmes, cold, err := s.currentProgrammes(ctx, channels, s.o.Now())
 	if err != nil {
 		return nil, err
 	}
@@ -1946,11 +1987,14 @@ func (s *Service) PermittedChannels(ctx context.Context, u *core.User, ids []str
 		return nil, err
 	}
 	for i, channel := range channels {
+		if s.unknownProgrammeHides(u, channel, cold) {
+			continue
+		}
 		var current *Programme
 		if p, ok := programmes[i]; ok {
 			current = &p
 		}
-		if s.allowedProgrammeWithLookup(ctx, u, channel, current, policy.lookup(channel)) {
+		if s.allowedProgrammeWithLookup(ctx, u, coldCheck(channel, cold), current, policy.lookup(channel)) {
 			channel.StreamURL = ""
 			channel.redactArchiveSource()
 			channel.StreamSources = nil
@@ -2073,10 +2117,59 @@ func (s *Service) programmesAt(ctx context.Context, cs []Channel, at time.Time) 
 	return s.readProgrammesAt(ctx, cs, at, nil)
 }
 
+// currentProgrammes is programmesAt for lineup and permission checks: it
+// reads warm virtual snapshots and never waits for a cold one. A channel whose
+// schedule is still building has no current programme in the result; cold
+// maps it to its schedule rating bound, read from durable state.
+func (s *Service) currentProgrammes(ctx context.Context, cs []Channel, at time.Time) (map[int]Programme, map[string]string, error) {
+	ctx, ready, err := s.withWarmVirtual(ctx, cs)
+	if err != nil {
+		return nil, nil, err
+	}
+	cold, err := s.coldScheduleBounds(ctx, cs, ready)
+	if err != nil {
+		return nil, nil, err
+	}
+	current, err := s.readProgrammesAt(ctx, cs, at, ready)
+	return current, cold, err
+}
+
+// coldCheck returns the copy of c that programme checks read while its
+// schedule builds: a rating limit then reads the channel's schedule rating
+// bound, so the answer is the same cold or warm whenever every programme the
+// channel can air is inside the limit.
+func coldCheck(c Channel, cold map[string]string) Channel {
+	if bound, ok := cold[c.ID]; ok {
+		c.scheduleBound = &bound
+	}
+	return c
+}
+
+// unknownProgrammeHides covers the restrictions that need the programme airing
+// now itself rather than its rating. While a virtual channel's schedule is
+// building that programme is unknown, so the channel stays hidden from a
+// viewer any such restriction could hide it from: a library limit, their own
+// title rules, or a PIN on some of the channel's titles. A rating limit reads
+// the schedule rating bound instead (see coldCheck). Viewers with none of
+// these see it at once.
+func (s *Service) unknownProgrammeHides(u *core.User, c Channel, cold map[string]string) bool {
+	if _, ok := cold[c.ID]; !ok {
+		return false
+	}
+	if u == nil || len(c.PINLockedTitles) > 0 || len(u.AllowedLibraries) > 0 || u.PlexRestricted {
+		return true
+	}
+	if s.o.TitlesRestricted != nil {
+		return s.o.TitlesRestricted(u)
+	}
+	return s.o.Allowed != nil && !u.IsOwner
+}
+
 // readProgrammesAt reads existing snapshots and indexed guide rows. A non-nil
 // ready set limits virtual reads to snapshots validated by the caller.
 func (s *Service) readProgrammesAt(ctx context.Context, cs []Channel, at time.Time, ready map[string]bool) (map[int]Programme, error) {
 	out := make(map[int]Programme, len(cs))
+	batch, _ := ctx.Value(appAvailabilityBatchKey{}).(*appAvailabilityBatch)
 	type pair struct{ source, channel string }
 	want := map[pair][]int{}
 	var order []pair
@@ -2096,6 +2189,20 @@ func (s *Service) readProgrammesAt(ctx context.Context, cs []Channel, at time.Ti
 			continue
 		}
 		k := pair{guideSource(c), c.GuideID}
+		if batch != nil && at.Equal(batch.at) {
+			if row, ok := batch.guide[guideKey{k.source, k.channel}]; ok {
+				if row.current != nil {
+					var p Programme
+					if err := json.Unmarshal(row.current, &p); err != nil {
+						return nil, err
+					}
+					if p.End.After(at) {
+						out[i] = programmeForGuideKey(p, c, k.source)
+					}
+				}
+				continue
+			}
+		}
 		if _, ok := want[k]; !ok {
 			order = append(order, k)
 		}
@@ -2138,11 +2245,7 @@ SELECT ch.source_id, ch.channel_id, (SELECT p.data FROM livetv_programmes p WHER
 			continue
 		}
 		for _, i := range want[k] {
-			q := p
-			q.ChannelID = cs[i].ID
-			q.guideArtworkSource = k.source
-			q.ID = fmt.Sprintf("%s-%d", cs[i].ID, q.Start.UnixMilli())
-			out[i] = q
+			out[i] = programmeForGuideKey(p, cs[i], k.source)
 		}
 	}
 	return out, rows.Err()
@@ -2341,6 +2444,20 @@ func (s *Service) ExportGuide(ctx context.Context, u *core.User, from, until tim
 	ctx, err = s.withExportPersonalGuide(ctx, u, all, personalFrom, personalUntil)
 	if err != nil {
 		return nil, nil, err
+	}
+	// The export carries every schedule, so it waits for the viewer's virtual
+	// schedules here; the lineup filter then decides them from the programme
+	// airing now, exactly as it does once they are warm.
+	var exported []Channel
+	for _, c := range all {
+		if c.Kind == "virtual" && s.audienceAllowed(ctx, u, c) {
+			exported = append(exported, c)
+		}
+	}
+	if len(exported) > 0 {
+		if ctx, err = s.withVirtualGuide(ctx, exported); err != nil {
+			return nil, nil, err
+		}
 	}
 	allowed, err := s.filterLineup(ctx, u, pol, all, logos, false)
 	if err != nil {
@@ -2601,7 +2718,7 @@ func (s *Service) onNow(ctx context.Context, u *core.User, now, until time.Time,
 		cs, err = s.Channels(ctx)
 	} else {
 		var selected map[string]Channel
-		selected, _, err = s.guideWindowChannels(ctx, ids)
+		selected, err = s.rowChannelsByIDs(ctx, u.ID, ids)
 		for _, id := range ids {
 			if c, ok := selected[id]; ok {
 				cs = append(cs, c)
@@ -2611,7 +2728,7 @@ func (s *Service) onNow(ctx context.Context, u *core.User, now, until time.Time,
 	if err != nil {
 		return nil, nil, err
 	}
-	if _, idx := s.getOwnerGroupCacheState(); ids == nil && idx != nil {
+	if _, idx := s.getOwnerGroupCacheState(); ids == nil && idx != nil && ctx.Value(appAvailabilityBatchKey{}) == nil {
 		ctx = contextWithOwnerGroupIndex(ctx, idx)
 	}
 	channels := make([]Channel, 0, min(len(cs), max(limit, 1)))
@@ -2641,7 +2758,7 @@ func (s *Service) onNow(ctx context.Context, u *core.User, now, until time.Time,
 		}
 		start = end
 		var readyVirtual map[string]bool
-		ctx, readyVirtual, err = s.withOnNowVirtual(ctx, chunk)
+		ctx, readyVirtual, err = s.withWarmVirtual(ctx, chunk)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -2714,6 +2831,10 @@ func (s *Service) onNow(ctx context.Context, u *core.User, now, until time.Time,
 func (s *Service) guideNowNext(ctx context.Context, cs []Channel, now, until time.Time) (map[int][]Programme, error) {
 	out := make(map[int][]Programme, len(cs))
 	want := map[guideKey][]int{}
+	var prepared map[guideKey]guideNowNextRows
+	if batch, _ := ctx.Value(appAvailabilityBatchKey{}).(*appAvailabilityBatch); batch != nil && now.Equal(batch.at) && until.Equal(batch.at.Add(24*time.Hour)) {
+		prepared = batch.guide
+	}
 	var keys [][2]string
 	for i, c := range cs {
 		if c.Personal != nil || c.Kind == "virtual" {
@@ -2725,13 +2846,58 @@ func (s *Service) guideNowNext(ctx context.Context, cs []Channel, now, until tim
 			continue
 		}
 		if _, ok := want[k]; !ok {
-			keys = append(keys, [2]string{k.source, k.guide})
+			if _, covered := prepared[k]; !covered {
+				keys = append(keys, [2]string{k.source, k.guide})
+			}
 		}
 		want[k] = append(want[k], i)
 	}
-	if len(keys) == 0 {
-		return out, nil
+	var airings map[guideKey]guideNowNextRows
+	if len(keys) > 0 {
+		var err error
+		airings, err = s.readGuideNowNext(ctx, keys, now, until)
+		if err != nil {
+			return nil, err
+		}
 	}
+	for k, positions := range want {
+		row, ok := prepared[k]
+		if !ok {
+			row = airings[k]
+		}
+		for _, data := range [2][]byte{row.current, row.next} {
+			if data == nil {
+				continue
+			}
+			var p Programme
+			if err := json.Unmarshal(data, &p); err != nil {
+				return nil, err
+			}
+			// The SQL bound rounds up to whole milliseconds; keep the
+			// upper bound exclusive at full precision.
+			if !p.Start.Before(until) {
+				continue
+			}
+			for _, i := range positions {
+				out[i] = append(out[i], programmeForGuideKey(p, cs[i], k.source))
+			}
+		}
+	}
+	return out, nil
+}
+
+func programmeForGuideKey(p Programme, channel Channel, source string) Programme {
+	p.guideArtworkSource = source
+	p.ChannelID = channel.ID
+	p.ID = fmt.Sprintf("%s-%d", p.ChannelID, p.Start.UnixMilli())
+	return p
+}
+
+type guideNowNextRows struct {
+	current, next []byte
+}
+
+func (s *Service) readGuideNowNext(ctx context.Context, keys [][2]string, now, until time.Time) (map[guideKey]guideNowNextRows, error) {
 	payload, err := json.Marshal(keys)
 	if err != nil {
 		return nil, err
@@ -2750,33 +2916,14 @@ FROM ch`, string(payload), now.UnixMilli(), now.UnixMilli(), now.UnixMilli(), no
 		return nil, err
 	}
 	defer rows.Close()
+	out := make(map[guideKey]guideNowNextRows, len(keys))
 	for rows.Next() {
 		var k guideKey
-		var current, next []byte
-		if err := rows.Scan(&k.source, &k.guide, &current, &next); err != nil {
+		var row guideNowNextRows
+		if err := rows.Scan(&k.source, &k.guide, &row.current, &row.next); err != nil {
 			return nil, err
 		}
-		for _, data := range [2][]byte{current, next} {
-			if data == nil {
-				continue
-			}
-			var p Programme
-			if err := json.Unmarshal(data, &p); err != nil {
-				return nil, err
-			}
-			// The SQL bound rounds up to whole milliseconds; keep the
-			// upper bound exclusive at full precision.
-			if !p.Start.Before(until) {
-				continue
-			}
-			p.guideArtworkSource = k.source
-			for _, i := range want[k] {
-				q := p
-				q.ChannelID = cs[i].ID
-				q.ID = fmt.Sprintf("%s-%d", q.ChannelID, q.Start.UnixMilli())
-				out[i] = append(out[i], q)
-			}
-		}
+		out[k] = row
 	}
 	return out, rows.Err()
 }
@@ -3001,6 +3148,7 @@ func (s *Service) importSource(ctx context.Context, src Source) (Source, error) 
 	}
 	progress := importProgress(ctx)
 	src.SkippedVOD = 0
+	src.KeptChannels, src.KeptChannelCount = nil, 0
 	src.PlaylistGuide = false
 	// Account and groups are what this fetch reports; a source body from the
 	// owner API carries stale read-only copies.
@@ -3074,10 +3222,12 @@ func (s *Service) saveSourceImport(ctx context.Context, src Source, fetched Fetc
 				return src, err
 			}
 		}
-		stored, err = s.prepareImportedChannels(src, fetched, cs, oldByID)
+		var kept []string
+		stored, kept, err = s.prepareImportedChannels(src, fetched, cs, oldByID)
 		if err != nil {
 			return src, err
 		}
+		src.KeptChannelCount, src.KeptChannels = len(kept), kept[:min(len(kept), maxKeptChannelNames)]
 		if !needsMergeReconcile(stored) && !needsMergeReconcile(old) {
 			ids, encoded, err = encodeImportedChannels(stored)
 			if err != nil {
@@ -3143,10 +3293,12 @@ func (s *Service) saveSourceImport(ctx context.Context, src Source, fetched Fetc
 				return src, err
 			}
 		}
-		stored, err = s.prepareImportedChannels(src, fetched, cs, oldByID)
+		var kept []string
+		stored, kept, err = s.prepareImportedChannels(src, fetched, cs, oldByID)
 		if err != nil {
 			return src, err
 		}
+		src.KeptChannelCount, src.KeptChannels = len(kept), kept[:min(len(kept), maxKeptChannelNames)]
 		storage, err = currentGuideStorage(ctx, tx, src.ID)
 		if err != nil {
 			return src, err
@@ -3333,15 +3485,28 @@ func importChannelsByID(source string, channels []Channel) map[string]Channel {
 	return out
 }
 
-func (s *Service) prepareImportedChannels(src Source, fetched Fetched, cs []Channel, oldByID map[string]Channel) ([]Channel, error) {
+// maxKeptChannelNames bounds the channel names an import reports as kept.
+const maxKeptChannelNames = 20
+
+// prepareImportedChannels merges a fetched lineup with the stored channels.
+// A channel whose refreshed inputs are not valid keeps its earlier inputs;
+// kept names those channels so the source can report them.
+func (s *Service) prepareImportedChannels(src Source, fetched Fetched, cs []Channel, oldByID map[string]Channel) (stored []Channel, kept []string, err error) {
 	g := fetched.Guide
-	stored := make([]Channel, 0, len(cs))
+	kind := importedPlaylist
+	switch {
+	case fetched.AddonInputs:
+		kind = importedAddonInputs
+	case strings.HasPrefix(src.Kind, "plugin:"):
+		kind = importedPluginStreams
+	}
+	stored = make([]Channel, 0, len(cs))
 	for _, c := range cs {
 		if !fetched.cachedLineup {
 			c.GuideID = g.canonicalIDs.canonical(c.GuideID)
 			c.ProviderGuideID = c.GuideID
 			if err := s.sealArchive(&c, oldByID[c.ID]); err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			c.StreamSources = slices.Clone(c.StreamSources)
 			for i := range c.StreamSources {
@@ -3349,6 +3514,7 @@ func (s *Service) prepareImportedChannels(src Source, fetched Fetched, cs []Chan
 					c.StreamSources[i].setArchive(c.nativeArchive(src.ArchiveTimezone))
 				}
 			}
+			c.ImportedInputs = recordImportedInputs(c)
 		}
 		if previous, ok := oldByID[c.ID]; ok {
 			if fetched.cachedLineup {
@@ -3381,31 +3547,27 @@ func (s *Service) prepareImportedChannels(src Source, fetched Fetched, cs []Chan
 			c.InputMerge = previous.InputMerge
 			c.SuppressedAutoBackups = slices.Clone(previous.SuppressedAutoBackups)
 			c.OwnerStreamSources = previous.OwnerStreamSources
+			keepPrevious := func() {
+				c.StreamSources, c.StreamURL = previous.StreamSources, previous.StreamURL
+				c.Archive, c.ImportedInputs = previous.Archive, previous.ImportedInputs
+			}
 			if fetched.cachedLineup {
 				// A fallback fetch contains no new provider inputs. Use the
 				// latest stored inputs, including edits made during the fetch.
-				c.StreamSources, c.StreamURL = previous.StreamSources, previous.StreamURL
-				c.Archive = previous.Archive
-			} else if fetched.AddonInputs {
-				c.StreamSources = mergeAddonStreams(c.StreamSources, previous.StreamSources)
+				keepPrevious()
 			} else {
-				c.StreamSources = mergeImportedStreams(c, previous)
+				c.StreamSources = mergeImportedInputs(c, previous, kind)
 			}
-			if hasInputMergeRules(c) {
-				// Validate the refreshed native inputs before rebuilding
-				// the bounded projection. The old attachments can now
-				// duplicate a refreshed URL or compete for its slot.
-				native := c
-				native.StreamSources = channelOwnBaseStreams(c)
-				native.Enabled = false
-				if len(native.StreamSources) > 0 {
-					if err := normalizeStreamSources(&native); err != nil {
-						return nil, err
-					}
+			if err := validateImportedInputs(&c); err != nil {
+				if fetched.cachedLineup {
+					return nil, nil, err
 				}
-			} else if len(c.StreamSources) > 0 {
-				if err := normalizeStreamSources(&c); err != nil {
-					return nil, err
+				// One channel's inputs must not hold back the whole source.
+				s.logger().Warn("Live TV channel keeps its earlier streams", "source", src.ID, "channel", c.ID, "name", c.Name, "error", err)
+				kept = append(kept, c.Name)
+				keepPrevious()
+				if err := validateImportedInputs(&c); err != nil {
+					return nil, nil, err
 				}
 			}
 		}
@@ -3423,7 +3585,27 @@ func (s *Service) prepareImportedChannels(src Source, fetched Fetched, cs []Chan
 		}
 		stored = append(stored, c)
 	}
-	return stored, nil
+	return stored, kept, nil
+}
+
+// validateImportedInputs normalizes a refreshed channel's inputs. With input
+// merge rules only the channel's own inputs are checked before the bounded
+// projection is rebuilt: the old attachments can now duplicate a refreshed
+// URL or compete for its slot.
+func validateImportedInputs(c *Channel) error {
+	if hasInputMergeRules(*c) {
+		native := *c
+		native.StreamSources = channelOwnBaseStreams(*c)
+		native.Enabled = false
+		if len(native.StreamSources) == 0 {
+			return nil
+		}
+		return normalizeStreamSources(&native)
+	}
+	if len(c.StreamSources) == 0 {
+		return nil
+	}
+	return normalizeStreamSources(c)
 }
 
 func importArchiveWindows(sourceID string, now time.Time, old, stored []Channel) map[string]int64 {
@@ -3843,6 +4025,12 @@ func (s *Service) hasBroadcastOutput(channel string) bool {
 
 // serviceContext snapshots the current worker lifetime. Requests can read it
 // while the lifetime controller starts or restarts workers.
+// liveTVContext is the context of a Live TV lifetime: its loops' database
+// work is named "live tv" (perftrace.WithOrigin).
+func liveTVContext() (context.Context, context.CancelFunc) {
+	return context.WithCancel(perftrace.WithOrigin(context.Background(), "live tv"))
+}
+
 func (s *Service) serviceContext() context.Context {
 	s.ctxMu.RLock()
 	ctx := s.ctx

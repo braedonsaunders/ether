@@ -56,15 +56,38 @@ func (e *Engine) loadPublishedModel(ctx context.Context, id int64) (*userModel, 
 	e.mu.Lock()
 	previous := e.models[id]
 	e.mu.Unlock()
-	var known uint64
+	var known, detailKnown uint64
 	if previous != nil {
 		known = previous.version
+		if previous.tasteComplete {
+			detailKnown = previous.version
+		}
 	}
+	wantDetail := id > 0 && wantsTasteDetail(ctx)
 	var output outputModel
-	stamp, err := homepublish.Read(ctx, e.opts.DB, modelOutputKind, modelOutputScope(id), known, &output)
+	var detail outputTasteDetail
+	stamp, detailStamp, detailRead, err := homepublish.ReadWithDetail(ctx, e.opts.DB, modelOutputKind, tasteDetailOutputKind,
+		modelOutputScope(id), known, detailKnown, wantDetail, &output, &detail)
 	if err != nil {
 		return previous, err
 	}
+	model := e.installPublishedModel(id, previous, known, stamp, &output)
+	if wantDetail && model != nil && model.taste != nil && !model.tasteComplete && !model.publishedInputAt.IsZero() &&
+		(detailRead || detailStamp.Revision != model.version) {
+		taste := e.completeTaste(id, model, detailStamp, &detail)
+		_, _ = reqmemo.Do(ctx, tasteDetailMemoKey(e, id, model.version), func() (*Taste, error) { return taste, nil })
+		e.mu.Lock()
+		if current := e.models[id]; current != nil && current.version == model.version {
+			model = current
+		}
+		e.mu.Unlock()
+	}
+	return model, nil
+}
+
+// installPublishedModel keeps the newest of the published and the
+// installed model.
+func (e *Engine) installPublishedModel(id int64, previous *userModel, known uint64, stamp homepublish.Stamp, output *outputModel) *userModel {
 	invalid := stamp.Invalid || stamp.Revision != known && stamp.Revision != 0 && output.Taste.Affinities == nil
 	if (stamp.Revision == 0 || invalid) && previous != nil && !previous.publishedInputAt.IsZero() {
 		e.mu.Lock()
@@ -74,27 +97,38 @@ func (e *Engine) loadPublishedModel(ctx context.Context, id int64) (*userModel, 
 		}
 		replacement := e.models[id]
 		e.mu.Unlock()
-		return replacement, nil
+		return replacement
 	}
 	if stamp.Revision == known || stamp.Revision == 0 || invalid {
-		return previous, nil
+		return previous
 	}
-	model := decodeOutputModel(&output)
+	model := decodeOutputModel(output)
 	model.version, model.publishedInputAt = stamp.Revision, stamp.At
 	model.user.ID = id
 	model.librarySource = e.libraryCandidateSource()
 	e.mu.Lock()
+	installed := false
 	if current := e.models[id]; current == nil || current.version < model.version {
 		e.models[id] = model
+		installed = true
 	} else {
 		model = current
 	}
 	e.mu.Unlock()
-	return model, nil
+	if installed {
+		// Another node published it; Home built without it reported it as pending.
+		core.HomeWorkSettled()
+	}
+	return model
 }
 
 func (e *Engine) readPublishedModel(ctx context.Context, id int64) {
-	_, err := reqmemo.Do(ctx, fmt.Sprintf("personalize:published:%p:%d", e, id), func() (*userModel, error) {
+	if id > 0 && e.opts.DB != nil {
+		e.mu.Lock()
+		e.modelUsed[id] = e.now()
+		e.mu.Unlock()
+	}
+	_, err := reqmemo.Do(ctx, fmt.Sprintf("personalize:published:%p:%d:%t", e, id, id > 0 && wantsTasteDetail(ctx)), func() (*userModel, error) {
 		return e.loadPublishedModel(ctx, id)
 	})
 	if err != nil && ctx.Err() == nil {
@@ -102,24 +136,24 @@ func (e *Engine) readPublishedModel(ctx context.Context, id int64) {
 	}
 }
 
-func (e *Engine) loadPageModels(ctx context.Context, id int64) {
+// loadPageModels returns the committed library revision. The caller decides
+// whether it needs to refresh the shared model after choosing its inputs.
+func (e *Engine) loadPageModels(ctx context.Context, id int64) uint64 {
 	if id > 0 {
 		e.readPublishedModel(ctx, id)
 	}
 	e.readPublishedModel(ctx, genericID)
 	revision, err := e.libraryInput(ctx)
 	if err != nil {
-		return
+		return 0
 	}
 	e.mu.Lock()
-	viewer, shared := e.models[id], e.models[genericID]
+	viewer := e.models[id]
 	e.mu.Unlock()
 	if viewer != nil && (viewer.libraryRevision < revision || e.watchMembershipChanged(ctx, id, viewer.watchMembership)) {
 		e.ensureModel(id)
 	}
-	if shared != nil && shared.libraryRevision < revision {
-		e.ensureModel(genericID)
-	}
+	return revision
 }
 
 // Detect a committed watch change whose notification was missed, including
@@ -242,7 +276,7 @@ func (e *Engine) installPublishedOwner(ent *ownerEntry, output outputOwnerRows, 
 			install(sources.key(id), ownerGoodEntry{gone: true, lastAttempt: stamp.At, day: output.Day, nextRetry: ent.nextRetry})
 		}
 	}
-	e.ownerVer++
+	e.ownerChangedLocked()
 }
 
 func (e *Engine) refreshOwnerPublication(key, durableKey string, sources ownerSources, user *core.User, hc core.HubContext, ent *ownerEntry, placed []string) {

@@ -20,7 +20,7 @@ type pluginVariantsEntry struct {
 }
 
 // pluginVariantsCache keeps bounded positive and negative artwork variant
-// responses from external image-capable metadata plugins (such as fanart.tv)
+// responses from external image-capable metadata plugins
 // so wide-card reads never make synchronous per-item plugin calls.
 type pluginVariantsCache struct {
 	mu      sync.Mutex
@@ -77,8 +77,10 @@ func (a *App) externalImageMetadataSources() []core.MetadataSource {
 		return nil
 	}
 	var out []core.MetadataSource
+	// Fanart.tv is an ordered poster provider. The Studio picker has an
+	// explicit lookup for its manual variants.
 	for _, src := range sources.Configured() {
-		if src == nil || src.ID() == core.MetadataTMDB || src.ID() == core.MetadataTVDB {
+		if src == nil || src.ID() == core.MetadataTMDB || src.ID() == core.MetadataTVDB || src.ID() == core.MetadataFanart {
 			continue
 		}
 		if src.Capabilities().Images {

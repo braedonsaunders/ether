@@ -108,7 +108,8 @@ func (v *versionHandles) versionOffers(ctx context.Context, scope frontend.Versi
 		if v.broker.deps.KindVersions == nil {
 			return nil, nil, core.ErrNotFound
 		}
-		offered, err := v.broker.deps.KindVersions(core.WithLiveApp(ctx, string(scope.Protocol)), viewer, item)
+		vctx := core.WithKindStereoPolicy(core.WithLiveApp(ctx, string(scope.Protocol)), core.KindStereoPolicy{Client: caps})
+		offered, err := v.broker.deps.KindVersions(vctx, viewer, item)
 		if err != nil {
 			return nil, nil, err
 		}

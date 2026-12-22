@@ -1,6 +1,8 @@
 package catalog
 
 import (
+	"context"
+	"database/sql"
 	"database/sql/driver"
 	"encoding/json"
 	"fmt"
@@ -8,21 +10,13 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/braedonsaunders/ether/internal/store"
 	"modernc.org/sqlite"
 )
 
-const storedSearchPostingSchema = `
-CREATE TABLE IF NOT EXISTS catalog_search_postings (
- gram TEXT NOT NULL,
- key BIGINT NOT NULL,
- tier INTEGER NOT NULL,
- kind TEXT NOT NULL,
- year INTEGER NOT NULL,
- undated INTEGER NOT NULL,
- band INTEGER NOT NULL,
- PRIMARY KEY(gram,key)
-);
-CREATE TABLE IF NOT EXISTS catalog_search_frequency (
+// The posting table differs by database (storedSearchPostingTable).
+const (
+	searchFrequencyColumns = ` (
  gram TEXT PRIMARY KEY,
  documents BIGINT NOT NULL,
  movies BIGINT NOT NULL DEFAULT 0,
@@ -31,34 +25,99 @@ CREATE TABLE IF NOT EXISTS catalog_search_frequency (
  episodes BIGINT NOT NULL DEFAULT 0,
  undated_movies BIGINT NOT NULL DEFAULT 0,
  undated_shows BIGINT NOT NULL DEFAULT 0
-);
+)`
+	searchSpellingColumns = ` (
+ signature TEXT NOT NULL,
+ word TEXT NOT NULL,
+ PRIMARY KEY(signature,word)
+)`
+)
+
+// storedSearchPostingSchema is what is stored beside the postings. On SQLite
+// the frequencies and the spellings are their primary key's b-tree: with a
+// rowid each was stored twice. A library an earlier release filled keeps the
+// tables it has.
+func storedSearchPostingSchema(dialect store.Dialect) string {
+	end := ";"
+	if dialect == store.SQLite {
+		end = " WITHOUT ROWID;"
+	}
+	return `
+CREATE TABLE IF NOT EXISTS catalog_search_frequency` + searchFrequencyColumns + end + `
 CREATE TABLE IF NOT EXISTS catalog_search_franchise_members (
  key BIGINT PRIMARY KEY,
  collection_id BIGINT NOT NULL
 );
-CREATE TABLE IF NOT EXISTS catalog_search_spellings (
- signature TEXT NOT NULL,
- word TEXT NOT NULL,
- PRIMARY KEY(signature,word)
+CREATE TABLE IF NOT EXISTS catalog_search_spellings` + searchSpellingColumns + end + `
+`
+}
+
+// storedSearchPostingTable is the posting table of a new database.
+//
+// On SQLite the table is clustered in the order a page walks it: a gram's
+// postings by tier, then stored rank (highest first), then key. A walk is a
+// range of the table itself (renderRankedPostingRanks), and the only other
+// index is the unique (key,gram) that writers address a posting by (its
+// conflict target, and every delete and rank change of a title).
+//
+// PostgreSQL keeps a heap with the (gram,key) primary key, the (key,gram)
+// index and the rank index (storedSearchPostingRankIndex).
+func storedSearchPostingTable(dialect store.Dialect) string {
+	if dialect == store.Postgres {
+		return postgresSearchPostingTable + storedSearchPostingKeyIndex + storedSearchPostingRankIndex
+	}
+	return sqliteSearchPostingTable("catalog_search_postings", "catalog_search_postings_entry")
+}
+
+func sqliteSearchPostingTable(table, entry string) string {
+	return `
+CREATE TABLE IF NOT EXISTS ` + table + sqliteSearchPostingColumns + `
+CREATE UNIQUE INDEX IF NOT EXISTS ` + entry + ` ON ` + table + `(key,gram);
+`
+}
+
+const sqliteSearchPostingColumns = ` (
+ gram TEXT NOT NULL,
+ tier INTEGER NOT NULL,
+ impact INTEGER NOT NULL,
+ key BIGINT NOT NULL,
+ kind TEXT NOT NULL,
+ year INTEGER NOT NULL,
+ undated INTEGER NOT NULL,
+ band INTEGER NOT NULL,
+ PRIMARY KEY(gram,tier,impact DESC,key)
+) WITHOUT ROWID;`
+
+const postgresSearchPostingTable = `
+CREATE TABLE IF NOT EXISTS catalog_search_postings (
+ gram TEXT NOT NULL,
+ key BIGINT NOT NULL,
+ tier INTEGER NOT NULL,
+ kind TEXT NOT NULL,
+ year INTEGER NOT NULL,
+ undated INTEGER NOT NULL,
+ band INTEGER NOT NULL,
+ impact INTEGER NOT NULL DEFAULT 0,
+ PRIMARY KEY(gram,key)
 );
 `
 
-const storedSearchPostingImpact = `
-CREATE INDEX IF NOT EXISTS catalog_search_postings_impact
- ON catalog_search_postings(gram,band DESC,tier,key,kind,year);
+const storedSearchPostingKeyIndex = `
+CREATE INDEX IF NOT EXISTS catalog_search_postings_key ON catalog_search_postings(key,gram,tier);
 `
 
+// storedSearchPostingRankIndex serves the exact page walk on PostgreSQL:
+// each tier of a posting list in stored rank order, and keys in order within
+// one rank. (A SQLite table is clustered in this order.)
+const storedSearchPostingRankIndex = `
+CREATE INDEX IF NOT EXISTS catalog_search_postings_rank
+ ON catalog_search_postings(gram,tier,impact DESC,key,kind,year);
+`
+
+// Spellings are found by signature, and removed by the signatures of the
+// word (no index on the word).
 const storedSearchPostingIndexes = `
 CREATE INDEX IF NOT EXISTS catalog_search_franchise_members_lookup ON catalog_search_franchise_members(collection_id,key);
-CREATE INDEX IF NOT EXISTS catalog_search_postings_key ON catalog_search_postings(key,gram,tier);
-CREATE INDEX IF NOT EXISTS catalog_search_spellings_word ON catalog_search_spellings(word,signature);
-`
-
-// This covering index proves that all rows in a simple root scope have
-// known, admitted dates without walking a term's posting list.
-const storedSearchScopeIndex = `
-CREATE INDEX IF NOT EXISTS catalog_search_root_release_scope
- ON catalog_titles(type,adult,release_known,released_ts,key);
 `
 
 // postgresStoredSearchAdmissionIndexDef covers restricted search admission
@@ -82,6 +141,30 @@ func searchImpactBand(alias string) string {
 
 func quantizeSearchImpactBand(popularity float64, votes int) int64 {
 	return int64(math.Floor(100.0*popularityPrior(float64(float32(popularity)), votes) + 1e-9))
+}
+
+// Stored search ranking.
+//
+// A stored posting's score is its tier's base (storedPostingRank) plus its
+// title's stored rank divided by 1000. The stored rank is the popularity and
+// vote prior ([0, 0.10]) quantized to thousandths: an integer from 0 to 100
+// (searchImpactRank). Results are ordered by name rank, then score, then
+// catalogue key, so two titles with the same tier and stored rank are in key
+// order. The stored rank is the ranking definition, not an estimate of a live
+// value: the page is exact against it, and the index on (gram, tier, rank
+// DESC, key) serves it in that order (renderStoredPostingRanks).
+//
+// A posting's stored rank changes only when its title's quantized prior
+// does, in the catalogue write that changes the title (the impact queue on
+// SQLite, ether_refresh_search_impact on PostgreSQL). Franchise postings
+// address a collection and store 0; a franchise member is ranked by its own
+// title's rank, computed by the same function (searchImpactRank).
+func searchImpactRank(alias string) string {
+	return "ether_search_rank(CAST(" + alias + ".popularity AS DOUBLE PRECISION)," + alias + ".vote_count)"
+}
+
+func quantizeSearchImpactRank(popularity float64, votes int) int64 {
+	return int64(math.Floor(1000.0*popularityPrior(float64(float32(popularity)), votes) + 1e-9))
 }
 
 type storedPosting struct {
@@ -251,6 +334,12 @@ func init() {
 			votes, _ := args[1].(int64)
 			return quantizeSearchImpactBand(popularity, int(votes)), nil
 		})
+	sqlite.MustRegisterDeterministicScalarFunction("ether_search_rank", 2,
+		func(_ *sqlite.FunctionContext, args []driver.Value) (driver.Value, error) {
+			popularity, _ := args[0].(float64)
+			votes, _ := args[1].(int64)
+			return quantizeSearchImpactRank(popularity, int(votes)), nil
+		})
 	sqlite.MustRegisterDeterministicScalarFunction("ether_rank_distance", 3,
 		func(_ *sqlite.FunctionContext, args []driver.Value) (driver.Value, error) {
 			a, _ := args[0].(string)
@@ -273,9 +362,15 @@ func (c *Catalog) sqliteBoundedPostingsSQL(keys string, franchise bool) string {
 }
 
 func projectStoredPostings(keys, lexemes, join string, franchise, postgres bool) string {
+	return projectStoredPostingsOf(keys, lexemes, join, "n.field<4", franchise, postgres)
+}
+
+// projectStoredPostingsOf is projectStoredPostings with the predicate that
+// selects a title's searched names (fields 0 to 3) given by the caller.
+func projectStoredPostingsOf(keys, lexemes, join, titleFields string, franchise, postgres bool) string {
 	from := "CROSS JOIN json_each(ether_lexeme_terms(n.words," + fmt.Sprint(flagInt(franchise)) + ")) AS term"
 	gram, tier := `term.value->>'Gram'`, `CAST(term.value->>'Tier' AS INTEGER)`
-	fields := "n.field<4 AND " + searchWithoutAlias("n.key")
+	fields := titleFields + " AND " + searchWithoutAlias("n.key")
 	group := ",t.type,t.year,t.released_ts,t.release_epoch,t.manual_type,t.popularity,t.vote_count"
 	kind, year, undated, collation := "t.type", "t.year", searchPostingUndated("t"), ""
 	if postgres {
@@ -284,10 +379,10 @@ func projectStoredPostings(keys, lexemes, join string, franchise, postgres bool)
 		collation = postgresLexemeCollation
 	}
 	minTier := "MIN(" + tier + ")"
-	band := searchImpactBand("t")
+	band, rank := searchImpactBand("t"), searchImpactRank("t")
 	if franchise {
 		fields = "n.field=5"
-		join, group, kind, year, undated, band = "", "", "''", "0", "0", "0"
+		join, group, kind, year, undated, band, rank = "", "", "''", "0", "0", "0", "0"
 	}
 	keyFilter := ""
 	if keys != "" {
@@ -304,7 +399,7 @@ func projectStoredPostings(keys, lexemes, join string, franchise, postgres bool)
 			"FROM " + lexemes + " WHERE " + keyFilter + fields
 	}
 	return "SELECT " + gram + " AS gram,n.key AS key," + minTier + " AS tier," + kind + " AS kind," + year + " AS year," + undated + " AS undated," +
-		band + " AS band FROM (" + wordSource + ") n" + join +
+		band + " AS band," + rank + " AS impact FROM (" + wordSource + ") n" + join +
 		" " + from + " GROUP BY " + gram + ",n.key" + group
 }
 
@@ -325,11 +420,11 @@ func storedPostingsChanges(index, keys, projected string, franchise, postgres bo
 	// spelling signatures only change when a document joins or leaves a range.
 	deleteSQL := "DELETE FROM catalog_search_postings" + index + " WHERE (key" + keys + ") AND " + scope +
 		" AND (key,gram" + collation + ") NOT IN (SELECT next_postings.key,next_postings.gram" + collation + " FROM (" + projected + ") next_postings)"
-	insertSQL := "INSERT INTO catalog_search_postings(gram,key,tier,kind,year,undated,band) " + projected +
+	insertSQL := "INSERT INTO catalog_search_postings(gram,key,tier,kind,year,undated,band,impact) " + projected +
 		" ORDER BY 1,2 ON CONFLICT(gram,key) DO UPDATE SET tier=excluded.tier,kind=excluded.kind,year=excluded.year,undated=excluded.undated," +
-		"band=excluded.band WHERE " +
-		"(catalog_search_postings.tier,catalog_search_postings.kind,catalog_search_postings.year,catalog_search_postings.undated,catalog_search_postings.band)" +
-		" IS DISTINCT FROM (excluded.tier,excluded.kind,excluded.year,excluded.undated,excluded.band)"
+		"band=excluded.band,impact=excluded.impact WHERE " +
+		"(catalog_search_postings.tier,catalog_search_postings.kind,catalog_search_postings.year,catalog_search_postings.undated,catalog_search_postings.band,catalog_search_postings.impact)" +
+		" IS DISTINCT FROM (excluded.tier,excluded.kind,excluded.year,excluded.undated,excluded.band,excluded.impact)"
 	return deleteSQL, insertSQL
 }
 
@@ -368,8 +463,6 @@ CREATE TRIGGER IF NOT EXISTS catalog_search_postings_delete AFTER DELETE ON cata
   undated_movies=undated_movies-CASE WHEN OLD.kind='movie' THEN OLD.undated ELSE 0 END,
   undated_shows=undated_shows-CASE WHEN OLD.kind='show' THEN OLD.undated ELSE 0 END
  WHERE gram=OLD.gram;
- DELETE FROM catalog_search_spellings WHERE word=substr(OLD.gram,3) AND substr(OLD.gram,1,2)='v:'
- AND (SELECT documents FROM catalog_search_frequency WHERE gram=OLD.gram)=0;
  DELETE FROM catalog_search_frequency WHERE gram=OLD.gram AND documents=0;
 END;
 CREATE TRIGGER IF NOT EXISTS catalog_search_postings_change_kind AFTER UPDATE OF kind,undated ON catalog_search_postings
@@ -385,9 +478,14 @@ CREATE TRIGGER IF NOT EXISTS catalog_search_postings_change_kind AFTER UPDATE OF
 END;
 `
 
-// A frequency row is inserted only for the first posting with that gram.
-// Attaching spelling maintenance to that insertion avoids both a counter
-// lookup per posting and any ordering dependency with the frequency trigger.
+// A frequency row is inserted only for the first posting with that gram
+// and deleted with the last. Attaching spelling maintenance to those two
+// writes avoids both a counter lookup per posting and any ordering
+// dependency with the frequency triggers. Both are TEMP triggers: they call
+// ether_lexeme_signatures, which only Ether's connections register, so a
+// plain SQLite writer never fails on them. A spelling such a writer leaves
+// behind names a word without a frequency row, and spelling reads join the
+// frequency row, so it is never offered; the word's next insertion keeps it.
 const sqliteTempSpellingTrigger = `
 CREATE TEMP TRIGGER IF NOT EXISTS catalog_search_spellings_insert AFTER INSERT ON main.catalog_search_frequency
 WHEN substr(NEW.gram,1,2)='v:' AND length(NEW.gram) BETWEEN 5 AND 22 BEGIN
@@ -396,6 +494,29 @@ WHEN substr(NEW.gram,1,2)='v:' AND length(NEW.gram) BETWEEN 5 AND 22 BEGIN
  FROM json_each(ether_lexeme_signatures(substr(NEW.gram,3))) AS signature
  WHERE 1 ON CONFLICT(signature,word) DO NOTHING;
 END;
+CREATE TEMP TRIGGER IF NOT EXISTS catalog_search_spellings_delete AFTER DELETE ON main.catalog_search_frequency
+WHEN substr(OLD.gram,1,2)='v:' AND length(OLD.gram) BETWEEN 5 AND 22 BEGIN
+ DELETE FROM catalog_search_spellings WHERE word=substr(OLD.gram,3)
+ AND signature IN (SELECT value FROM json_each(ether_lexeme_signatures(substr(OLD.gram,3))));
+END;
+`
+
+// PostgreSQL plans the body of a set-returning SQL function without its
+// arguments, so the generate_series and unnest calls in these two are
+// estimated at their default row counts and the plan at 180,000 to 250,000
+// cost units, above jit_above_cost (100,000). The function runs once per
+// name or word and starts a new executor each time, so a server with JIT on
+// (the default wherever PostgreSQL is built with LLVM) compiled the plan
+// again for every call: tens of milliseconds for a body that runs in tens of
+// microseconds. One title write calls them several times, and a restore
+// once per name in the library.
+const postgresLexemeFunctionNoJIT = "SET jit = off"
+
+// postgresLexemeFunctionsNoJIT applies it to the functions of a database
+// that created them without.
+const postgresLexemeFunctionsNoJIT = `
+ALTER FUNCTION ether_lexeme_terms(TEXT,BOOLEAN) ` + postgresLexemeFunctionNoJIT + `;
+ALTER FUNCTION ether_lexeme_signatures(TEXT) ` + postgresLexemeFunctionNoJIT + `;
 `
 
 func postgresStoredPostingFunctions() string {
@@ -413,13 +534,17 @@ CREATE OR REPLACE FUNCTION ether_search_band(pop DOUBLE PRECISION,votes BIGINT)
 RETURNS INTEGER LANGUAGE SQL IMMUTABLE STRICT PARALLEL SAFE AS $$
  SELECT CAST(FLOOR(100.0*ether_search_impact(pop,votes)+1e-9) AS INTEGER)
 $$;
+CREATE OR REPLACE FUNCTION ether_search_rank(pop DOUBLE PRECISION,votes BIGINT)
+RETURNS INTEGER LANGUAGE SQL IMMUTABLE STRICT PARALLEL SAFE AS $$
+ SELECT CAST(FLOOR(1000.0*ether_search_impact(pop,votes)+1e-9) AS INTEGER)
+$$;
 DO $$
 BEGIN
  CREATE DOMAIN ether_search_gram AS TEXT COLLATE "C";
 EXCEPTION WHEN duplicate_object THEN NULL;
 END $$;
 CREATE OR REPLACE FUNCTION ether_lexeme_terms(words TEXT,franchise BOOLEAN) RETURNS TABLE(gram ether_search_gram,tier INTEGER)
-LANGUAGE SQL IMMUTABLE STRICT PARALLEL SAFE AS $$
+LANGUAGE SQL IMMUTABLE STRICT PARALLEL SAFE ` + postgresLexemeFunctionNoJIT + ` AS $$
  WITH parts AS (
   SELECT string_to_array(words COLLATE "C",' ') AS terms,replace(words COLLATE "C",' ','') AS joined
  ), names AS (
@@ -469,7 +594,7 @@ LANGUAGE SQL IMMUTABLE STRICT PARALLEL SAFE AS $$
  FROM postings GROUP BY postings.gram
 $$;
 CREATE OR REPLACE FUNCTION ether_lexeme_signatures(word TEXT) RETURNS SETOF TEXT
-LANGUAGE SQL IMMUTABLE STRICT PARALLEL SAFE AS $$
+LANGUAGE SQL IMMUTABLE STRICT PARALLEL SAFE ` + postgresLexemeFunctionNoJIT + ` AS $$
  SELECT word COLLATE "C"
  UNION SELECT (left(word,i-1)||substr(word,i+1)) COLLATE "C" FROM generate_series(1,length(word)) i
  UNION SELECT (left(word,i-1)||substr(word,i+1,j-i-1)||substr(word,j+1)) COLLATE "C"
@@ -555,7 +680,11 @@ BEGIN
  )
  SELECT array_agg(gram) INTO emptied FROM applied WHERE documents=0;
  IF emptied IS NOT NULL THEN
-  DELETE FROM catalog_search_spellings WHERE word IN (SELECT substr(g,3) FROM unnest(emptied) AS g WHERE substr(g,1,2)='v:');
+  DELETE FROM catalog_search_spellings s USING (
+   SELECT substr(g,3) AS word,signatures.term FROM unnest(emptied) AS g
+   CROSS JOIN LATERAL ether_lexeme_signatures(substr(g,3)) AS signatures(term)
+   WHERE substr(g,1,2)='v:' AND length(g) BETWEEN 5 AND 22
+  ) gone WHERE s.signature=gone.term AND s.word=gone.word;
   DELETE FROM catalog_search_frequency WHERE gram=ANY(emptied) AND documents=0;
  END IF;
  RETURN NULL;
@@ -572,4 +701,100 @@ DROP TRIGGER IF EXISTS catalog_search_frequency_fold ON catalog_search_frequency
 CREATE CONSTRAINT TRIGGER catalog_search_frequency_fold AFTER INSERT ON catalog_search_frequency_fold
  DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION ether_fold_stored_posting_frequency();
 `
+}
+
+// postgresSearchFrequencyFoldSQL takes the frequency fold out of the
+// writer. The posting statements still append per-gram deltas, and the
+// writer's commit wakes the fold through catalog_queue_commit.
+//
+// Concurrent folds claim disjoint delta rows, and the rows of one gram may
+// land in different folds in any order, so a counter can pass through
+// zero or below before every delta is moved. Spellings therefore follow the
+// sign of the count before and after each fold, and only a row whose count
+// is exactly zero is removed. The retired fold table stays, inert, so the
+// migration is additive for nodes still on the previous version.
+const postgresSearchFrequencyFoldSQL = `
+DROP TRIGGER IF EXISTS catalog_search_frequency_fold ON catalog_search_frequency_fold;
+DROP FUNCTION IF EXISTS ether_fold_stored_posting_frequency();
+CREATE INDEX IF NOT EXISTS catalog_search_frequency_delta_gram ON catalog_search_frequency_delta(gram);
+CREATE OR REPLACE FUNCTION ether_queue_stored_posting_frequency() RETURNS void LANGUAGE plpgsql AS $$
+BEGIN
+ PERFORM catalog_queue_commit(current_schema());
+END $$;
+CREATE OR REPLACE FUNCTION ether_fold_search_frequency(batch_limit INTEGER) RETURNS INTEGER LANGUAGE plpgsql
+` + postgresLexemeFunctionNoJIT + ` AS $$
+DECLARE claimed tid[]; died TEXT[]; emptied TEXT[];
+BEGIN
+ SELECT ARRAY(SELECT ctid FROM catalog_search_frequency_delta LIMIT batch_limit FOR UPDATE SKIP LOCKED) INTO claimed;
+ IF cardinality(claimed)=0 THEN
+  RETURN 0;
+ END IF;
+ WITH taken AS (DELETE FROM catalog_search_frequency_delta WHERE ctid=ANY(claimed) RETURNING *),
+ summed AS (
+  SELECT gram,SUM(documents) AS documents,SUM(movies) AS movies,SUM(shows) AS shows,SUM(seasons) AS seasons,
+   SUM(episodes) AS episodes,SUM(undated_movies) AS undated_movies,SUM(undated_shows) AS undated_shows
+  FROM taken GROUP BY gram
+ ), applied AS (
+  INSERT INTO catalog_search_frequency AS f(gram,documents,movies,shows,seasons,episodes,undated_movies,undated_shows)
+  SELECT gram,documents,movies,shows,seasons,episodes,undated_movies,undated_shows FROM summed ORDER BY gram
+  ON CONFLICT(gram) DO UPDATE SET documents=f.documents+excluded.documents,
+   movies=f.movies+excluded.movies,shows=f.shows+excluded.shows,
+   seasons=f.seasons+excluded.seasons,episodes=f.episodes+excluded.episodes,
+   undated_movies=f.undated_movies+excluded.undated_movies,undated_shows=f.undated_shows+excluded.undated_shows
+  RETURNING f.gram,f.documents
+ ), moved AS (
+  SELECT applied.gram,applied.documents AS after,applied.documents-summed.documents AS before
+  FROM applied JOIN summed ON summed.gram=applied.gram
+ ), born AS (
+  -- A gram that gains its first document adds its spelling signatures.
+  INSERT INTO catalog_search_spellings(signature,word)
+  SELECT signatures.term,substr(moved.gram,3) FROM moved
+  CROSS JOIN LATERAL ether_lexeme_signatures(substr(moved.gram,3)) AS signatures(term)
+  WHERE moved.after>0 AND moved.before<=0
+   AND substr(moved.gram,1,2)='v:' AND length(moved.gram) BETWEEN 5 AND 22
+  ON CONFLICT(signature,word) DO NOTHING
+ )
+ SELECT array_agg(gram) FILTER (WHERE after<=0 AND before>0),array_agg(gram) FILTER (WHERE after=0)
+ INTO died,emptied FROM moved;
+ IF died IS NOT NULL THEN
+  DELETE FROM catalog_search_spellings WHERE word IN (SELECT substr(g,3) FROM unnest(died) AS g WHERE substr(g,1,2)='v:');
+ END IF;
+ IF emptied IS NOT NULL THEN
+  DELETE FROM catalog_search_frequency WHERE gram=ANY(emptied) AND documents=0;
+ END IF;
+ RETURN cardinality(claimed);
+END $$;
+`
+
+// searchFrequencyFoldBatch bounds the delta rows one fold transaction moves.
+const searchFrequencyFoldBatch = 4096
+
+func foldSearchFrequency(ctx context.Context, db *sql.DB) (int, error) {
+	var n int
+	err := db.QueryRowContext(ctx, `SELECT ether_fold_search_frequency(?)`, searchFrequencyFoldBatch).Scan(&n)
+	return n, err
+}
+
+// searchFrequencyFrom is the relation a reader takes a gram's counters from,
+// with an optional alias. On PostgreSQL it adds the committed deltas the
+// fold has not moved, in the reader's snapshot. A filter on gram reaches
+// both tables' gram indexes; a join must probe it per gram (a LATERAL
+// subquery kept apart with OFFSET 0), never join it whole. SQLite folds in the writer, so its
+// statements are unchanged.
+func searchFrequencyFrom(dialect store.Dialect, alias string) string {
+	if dialect != store.Postgres {
+		if alias == "" {
+			return "catalog_search_frequency"
+		}
+		return "catalog_search_frequency " + alias
+	}
+	if alias == "" {
+		alias = "frequency"
+	}
+	const columns = "gram,documents,movies,shows,seasons,episodes,undated_movies,undated_shows"
+	sum := func(column string) string { return "CAST(SUM(" + column + ") AS BIGINT) AS " + column }
+	return "(SELECT gram," + sum("documents") + "," + sum("movies") + "," + sum("shows") + "," + sum("seasons") + "," +
+		sum("episodes") + "," + sum("undated_movies") + "," + sum("undated_shows") +
+		" FROM (SELECT " + columns + " FROM catalog_search_frequency UNION ALL SELECT " + columns +
+		" FROM catalog_search_frequency_delta) frequency_parts GROUP BY gram) " + alias
 }

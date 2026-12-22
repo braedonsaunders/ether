@@ -19,6 +19,11 @@ const defaultBudgetLeaseTimeout = config.MaxIndexerTimeoutSeconds * time.Second
 func reapBudgetLeases(ctx context.Context, db *sql.DB, now time.Time) error {
 	// The matching provisional charges are excluded from completed usage.
 	// Dropping an expired lease is enough to stop it holding capacity.
+	// Look first: most runs find nothing expired and should not write.
+	var expired bool
+	if err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM newznab_budget_leases WHERE expires_at<=?)`, now.UnixNano()).Scan(&expired); err != nil || !expired {
+		return err
+	}
 	_, err := db.ExecContext(ctx, `DELETE FROM newznab_budget_leases WHERE expires_at<=?`, now.UnixNano())
 	return err
 }
@@ -91,7 +96,7 @@ func (c *Client) reserveDBBudget(ctx context.Context, ep quotaEndpoint, day, kin
 			defer cancel()
 			return c.settleBudgetLease(wctx, lease, ep.id, day, kind, feed, sent)
 		}
-		if !playbackAccounting(ctx) || store.DialectOf(c.db) != store.SQLite {
+		if !c.playbackAccounting(ctx) || store.DialectOf(c.db) != store.SQLite {
 			return settle(context.WithoutCancel(ctx), 2*time.Second)
 		}
 		// Use a fresh context. The immediate admission policy must not be

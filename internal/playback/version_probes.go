@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -17,6 +18,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/langtag"
 	"github.com/braedonsaunders/ether/internal/lru"
 	"github.com/braedonsaunders/ether/internal/nzb"
+	"github.com/braedonsaunders/ether/internal/perftrace"
 	"github.com/braedonsaunders/ether/internal/releaseparse"
 	"github.com/braedonsaunders/ether/internal/reqmemo"
 	"github.com/braedonsaunders/ether/internal/store"
@@ -424,6 +426,8 @@ func (m *Manager) CachedProbesByKeys(ctx context.Context, keys []string) map[str
 	out := make(map[string]core.MediaInfo)
 	var missing []string
 	seen := make(map[string]bool)
+	generation := releaseProbePublication.generation.Load()
+	page := requestReleaseProbePage(ctx)
 	m.releaseProbeMu.RLock()
 	for _, key := range keys {
 		if seen[key] {
@@ -432,13 +436,18 @@ func (m *Manager) CachedProbesByKeys(ctx context.Context, keys []string) map[str
 		seen[key] = true
 		if info, ok := m.recentReleaseProbeLocked(key); ok {
 			out[key] = core.CloneMediaInfo(info)
+		} else if info, ok := preloadedProbe(ctx, page, key, generation); ok {
+			if len(info.Streams) != 0 {
+				out[key] = core.CloneMediaInfo(info)
+			}
 		} else {
 			missing = append(missing, key)
 		}
 	}
 	m.releaseProbeMu.RUnlock()
 	if len(missing) != 0 && m.deps.DB != nil {
-		probes, _ := m.readReleaseProbeKeys(ctx, missing, releaseProbePublication.generation.Load())
+		probes, _ := m.readReleaseProbeKeys(ctx, missing, generation)
+		page.add(probes, generation)
 		for key, info := range probes {
 			if len(info.Streams) != 0 {
 				out[key] = info
@@ -449,11 +458,8 @@ func (m *Manager) CachedProbesByKeys(ctx context.Context, keys []string) map[str
 }
 
 func (m *Manager) cachedProbeByKeys(ctx context.Context, keys []string) (core.MediaInfo, bool) {
-	batch, _ := ctx.Value(preloadedReleaseProbesKey{}).(preloadedReleaseProbes)
-	var preloaded map[string]core.MediaInfo
-	if batch.generation == releaseProbePublication.generation.Load() {
-		preloaded = batch.facts
-	}
+	generation := releaseProbePublication.generation.Load()
+	page := requestReleaseProbePage(ctx)
 	m.releaseProbeMu.RLock()
 	var fallback core.MediaInfo
 	var missing []string
@@ -465,7 +471,7 @@ func (m *Manager) cachedProbeByKeys(ctx context.Context, keys []string) (core.Me
 			fallback = info
 			break
 		}
-		if info, ok := preloaded[key]; ok {
+		if info, ok := preloadedProbe(ctx, page, key, generation); ok {
 			if len(info.Streams) != 0 {
 				fallback = info
 				break
@@ -477,8 +483,8 @@ func (m *Manager) cachedProbeByKeys(ctx context.Context, keys []string) (core.Me
 	m.releaseProbeMu.RUnlock()
 
 	if len(missing) != 0 && m.deps.DB != nil {
-		generation := releaseProbePublication.generation.Load()
 		probes, err := m.readReleaseProbeKeys(ctx, missing, generation)
+		page.add(probes, generation)
 		if err == nil {
 			for _, key := range missing {
 				if info := probes[key]; len(info.Streams) != 0 {
@@ -644,12 +650,14 @@ func (m *Manager) WithReleaseProbePage(ctx context.Context, pool []core.Release)
 	if !ok {
 		return ctx
 	}
+	// Targets an enclosing page already read are not read again.
+	outer, _ := ctx.Value(preloadedVaultTracksKey{}).(map[vault.TrackTarget]core.MediaInfo)
 	var targets []vault.TrackTarget
 	seen := make(map[vault.TrackTarget]bool)
 	for _, rel := range pool {
 		key, season, episode := vaultTrackTarget(rel, nil, m.deps.ContentIDOf)
 		target := vault.TrackTarget{Key: key, Season: season, Episode: episode}
-		if key != "" && !seen[target] {
+		if _, read := outer[target]; key != "" && !read && !seen[target] {
 			seen[target] = true
 			targets = append(targets, target)
 		}
@@ -664,6 +672,11 @@ func (m *Manager) WithReleaseProbePage(ctx context.Context, pool []core.Release)
 	for _, target := range targets {
 		if _, ok := facts[target]; !ok {
 			facts[target] = core.MediaInfo{}
+		}
+	}
+	for target, info := range outer {
+		if _, ok := facts[target]; !ok {
+			facts[target] = info
 		}
 	}
 	return context.WithValue(ctx, preloadedVaultTracksKey{}, facts)
@@ -694,21 +707,45 @@ func (m *Manager) withPreloadedReleaseProbes(ctx context.Context, pool []core.Re
 			}
 		}
 	}
+	generation := releaseProbePublication.generation.Load()
+	page := requestReleaseProbePage(ctx)
+	outer, _ := ctx.Value(preloadedReleaseProbesKey{}).(preloadedReleaseProbes)
+	if outer.generation != generation {
+		outer = preloadedReleaseProbes{}
+	}
+	// Keys this request already read, on an enclosing page of cards or an
+	// earlier ranking pass, are not read again.
+	read := make(map[string]core.MediaInfo)
 	m.releaseProbeMu.RLock()
 	keys = slices.DeleteFunc(keys, func(key string) bool {
-		_, resident := m.recentReleaseProbeLocked(key)
-		return resident
+		if _, resident := m.recentReleaseProbeLocked(key); resident {
+			return true
+		}
+		if _, ok := outer.facts[key]; ok {
+			return true
+		}
+		if info, ok := page.lookup(key, generation); ok {
+			read[key] = info
+			return true
+		}
+		return false
 	})
 	m.releaseProbeMu.RUnlock()
-	if len(keys) == 0 {
+	if len(keys) == 0 && len(read) == 0 {
 		return ctx
 	}
-	generation := releaseProbePublication.generation.Load()
-	probes, err := m.readReleaseProbeKeys(ctx, keys, generation)
-	if err != nil {
-		return ctx
+	if len(keys) != 0 {
+		probes, err := m.readReleaseProbeKeys(ctx, keys, generation)
+		if err != nil {
+			return ctx
+		}
+		page.add(probes, generation)
+		maps.Copy(read, probes)
 	}
-	return context.WithValue(ctx, preloadedReleaseProbesKey{}, preloadedReleaseProbes{generation: generation, facts: probes})
+	facts := make(map[string]core.MediaInfo, len(outer.facts)+len(read))
+	maps.Copy(facts, outer.facts)
+	maps.Copy(facts, read)
+	return context.WithValue(ctx, preloadedReleaseProbesKey{}, preloadedReleaseProbes{generation: generation, facts: facts})
 }
 
 // readReleaseProbeKeys fills the hot cache with the facts a request needs.
@@ -1412,22 +1449,28 @@ func (m *Manager) closeVersionProbes() {
 	}
 }
 
+// episodeVersionMenuContext carries only accounting from a Plex episode read
+// into a worker that can enumerate the menu after the response has returned.
+func episodeVersionMenuContext(ctx, request context.Context, key core.RatingKey, caps core.ClientCaps) context.Context {
+	if caps.Protocol == "plex" && key.Kind() == core.KindEpisode {
+		ctx = store.CaptureQueryAttribution(request).WithContext(ctx)
+		ctx = perftrace.CarryBackgroundWork(ctx, request)
+	}
+	return ctx
+}
+
+func (m *Manager) supportsVersionProbes() bool {
+	_, variants := m.deps.Resolver.(core.VariantResolver)
+	return variants && m.deps.Catalog != nil && (m.deps.OpenVaulted != nil || m.deps.OpenCachedDebrid != nil)
+}
+
 // scheduleVersionProbes launches a single low-priority, bounded container
 // header probe pass for a title's Play Version menu entries when a viewer opens
 // the title's details page. It never searches indexers, never grabs NZBs, runs
 // at most one probe at a time per title (and globally), and yields immediately
 // to active playback.
-func (m *Manager) scheduleVersionProbes(user *core.User, key core.RatingKey, caps core.ClientCaps) {
-	if m == nil || user == nil || key == 0 {
-		return
-	}
-	if m.deps.OpenVaulted == nil && m.deps.OpenCachedDebrid == nil {
-		return
-	}
-	if m.deps.Catalog == nil || m.deps.Resolver == nil {
-		return
-	}
-	if _, ok := m.deps.Resolver.(core.VariantResolver); !ok {
+func (m *Manager) scheduleVersionProbes(request context.Context, user *core.User, key core.RatingKey, caps core.ClientCaps) {
+	if m == nil || user == nil || key == 0 || !m.supportsVersionProbes() {
 		return
 	}
 	cfg := m.config().Cache
@@ -1454,6 +1497,8 @@ func (m *Manager) scheduleVersionProbes(user *core.User, key core.RatingKey, cap
 	m.versionProbeMu.Unlock()
 
 	u := *user
+	menu := episodeVersionMenuContext(m.ctx, request, key, caps)
+	finishMenu := sync.OnceFunc(perftrace.BeginBackgroundWork(menu))
 	go func() {
 		defer m.versionProbeWG.Done()
 		defer func() {
@@ -1461,7 +1506,8 @@ func (m *Manager) scheduleVersionProbes(user *core.User, key core.RatingKey, cap
 			delete(m.versionProbes, key)
 			m.versionProbeMu.Unlock()
 		}()
-		m.runVersionProbes(&u, key, caps)
+		defer finishMenu()
+		m.runVersionProbes(menu, finishMenu, &u, key, caps)
 	}()
 }
 
@@ -1645,7 +1691,7 @@ func (m *Manager) isShuttingDown() bool {
 	return m.closed || m.draining
 }
 
-func (m *Manager) runVersionProbes(user *core.User, key core.RatingKey, caps core.ClientCaps) {
+func (m *Manager) runVersionProbes(menu context.Context, finishMenu func(), user *core.User, key core.RatingKey, caps core.ClientCaps) {
 	// Acquire the single global background header-probe slot, yielding if
 	// playback starts or the manager closes while waiting.
 	select {
@@ -1680,11 +1726,15 @@ func (m *Manager) runVersionProbes(user *core.User, key core.RatingKey, caps cor
 	}
 
 	localCtx := reqmemo.With(core.WithLocalResponse(runCtx))
-	title, err := m.deps.Catalog.Get(localCtx, key)
+	menuCtx := episodeVersionMenuContext(localCtx, menu, key, caps)
+	title, err := m.deps.Catalog.Get(menuCtx, key)
 	if err != nil || title == nil {
 		return
 	}
-	variants, err := m.offeredVariantsForProbing(localCtx, user, title, caps)
+	variants, err := m.offeredVariantsForProbing(menuCtx, user, title, caps)
+	// Menu enumeration can start a resolver refresh with its own completion
+	// signal. Subsequent header reads use the probe worker's context.
+	finishMenu()
 	if err != nil {
 		m.log.Debug("version enumeration failed", "key", key, "err", err)
 	}

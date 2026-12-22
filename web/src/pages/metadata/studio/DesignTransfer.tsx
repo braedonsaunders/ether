@@ -11,18 +11,34 @@ import {
   type StyleOverride,
 } from "../model";
 
-export type DesignImportFormat = "ether" | "kometa";
+export type DesignImportFormat = "ether" | "kometa" | "postersplus";
 
 type ImportResult = {
   design: StyleOverride;
   ratingSources: string[] | null;
   report?: OverlayImport[];
+  /** Names (never values) of keys and title ids left out of a PostersPlus link. */
+  removed?: string[];
 };
 
 type OverlayImport = {
   name: string;
   status: "ready" | "adjusted" | "skipped";
-  reason?: "age_rating" | "closest" | "condition" | "external_file" | "no_match";
+  reason?:
+    | "age_rating"
+    | "closest"
+    | "condition"
+    | "external_file"
+    | "no_match"
+    | "data_source"
+    | "font"
+    | "gradient"
+    | "instance"
+    | "landscape"
+    | "logo_geometry"
+    | "no_art"
+    | "printed_title"
+    | "unused";
 };
 
 type ImportReview = ImportResult & {
@@ -58,11 +74,14 @@ export function importStudioDraft(
   format: DesignImportFormat,
   result: ImportResult,
 ): Overlays {
-  if (format === "ether") {
+  if (format === "ether" || format === "postersplus") {
     const preset = { id: "imported", name: "", description: "", override: result.design };
     return {
       ...applyPresetById(settings, preset.id, [preset]),
-      ratingSources: result.ratingSources,
+      ratingSources:
+        format === "postersplus"
+          ? (result.ratingSources ?? settings.ratingSources)
+          : result.ratingSources,
     };
   }
   const current = settings.canvas;
@@ -90,6 +109,24 @@ function overlayImportDetail(reason: OverlayImport["reason"]) {
       return t("This overlay is in another file.");
     case "no_match":
       return t("Ether has no matching overlay.");
+    case "data_source":
+      return t("Ether uses its own ratings and title facts.");
+    case "font":
+      return t("Ether draws this in its own font.");
+    case "gradient":
+      return t("Ether draws its own shade here.");
+    case "instance":
+      return t("This only works on the server that made the link.");
+    case "landscape":
+      return t("Ether uses its own wide layout.");
+    case "logo_geometry":
+      return t("Ether sizes and places the logo its own way.");
+    case "no_art":
+      return t("Titles with no artwork use Ether’s own background.");
+    case "printed_title":
+      return t("Shading is left out when the poster already has its title printed on it");
+    case "unused":
+      return t("Nothing in this design uses it.");
   }
 }
 
@@ -103,6 +140,8 @@ export function DesignImportDrawer({
   onApply: (result: ImportResult) => void;
 }) {
   const kometa = format === "kometa";
+  const postersPlus = format === "postersplus";
+  const showsReport = format !== "ether";
   const fileID = useId();
   const pasteID = useId();
   const libraryID = useId();
@@ -165,33 +204,45 @@ export function DesignImportDrawer({
       open
       onClose={onClose}
       size="md"
-      title={kometa ? t("Import from Kometa") : t("Import Ether preset")}
+      title={
+        kometa
+          ? t("Import from Kometa")
+          : postersPlus
+            ? t("Import from PostersPlus")
+            : t("Import Ether preset")
+      }
     >
       <div className="space-y-4 p-4">
-        <div className="space-y-2">
-          <label htmlFor={fileID} className="text-sm font-medium">
-            {kometa ? t("Choose a YAML file") : t("Choose a preset file")}
-          </label>
-          <Input
-            id={fileID}
-            type="file"
-            accept={kometa ? ".yaml,.yml" : ".json"}
-            disabled={busy}
-            onChange={(event) => {
-              setFile(event.currentTarget.files?.[0]);
-              setReviewed(undefined);
-              setError("");
-            }}
-          />
-        </div>
+        {postersPlus ? null : (
+          <div className="space-y-2">
+            <label htmlFor={fileID} className="text-sm font-medium">
+              {kometa ? t("Choose a YAML file") : t("Choose a preset file")}
+            </label>
+            <Input
+              id={fileID}
+              type="file"
+              accept={kometa ? ".yaml,.yml" : ".json"}
+              disabled={busy}
+              onChange={(event) => {
+                setFile(event.currentTarget.files?.[0]);
+                setReviewed(undefined);
+                setError("");
+              }}
+            />
+          </div>
+        )}
         {!file ? (
           <div className="space-y-2">
             <label htmlFor={pasteID} className="text-sm font-medium">
-              {kometa ? t("Or paste Kometa YAML") : t("Or paste an Ether preset")}
+              {kometa
+                ? t("Or paste Kometa YAML")
+                : postersPlus
+                  ? t("Paste a PostersPlus poster or share link")
+                  : t("Or paste an Ether preset")}
             </label>
             <Textarea
               id={pasteID}
-              rows={9}
+              rows={postersPlus ? 5 : 9}
               value={paste}
               maxLength={256 * 1024}
               disabled={busy}
@@ -206,6 +257,11 @@ export function DesignImportDrawer({
         {kometa ? (
           <p className="text-sm text-fg-muted">
             {t("Remove passwords and API keys before importing.")}
+          </p>
+        ) : null}
+        {postersPlus ? (
+          <p className="text-sm text-fg-muted">
+            {t("Ether reads the settings in the link. It never opens the link.")}
           </p>
         ) : null}
         {error ? (
@@ -235,10 +291,13 @@ export function DesignImportDrawer({
             </Select>
           </div>
         ) : null}
-        {result && kometa ? (
+        {result && showsReport ? (
           <div className="space-y-2 text-sm" role="status">
             {report.every((row) => row.status === "skipped") ? (
               <p>{t("No overlays could be added.")}</p>
+            ) : null}
+            {result.removed?.length ? (
+              <p className="text-fg-muted">{t("Keys and title IDs in the link were left out.")}</p>
             ) : null}
             <ul className="divide-y divide-line">
               {report.map((row, index) => {
@@ -270,9 +329,9 @@ export function DesignImportDrawer({
             disabled={busy || (!file && !paste.trim())}
             onClick={() => void review()}
           >
-            {busy ? t("Reading file…") : t("Review import")}
+            {busy ? (postersPlus ? t("Reading link…") : t("Reading file…")) : t("Review import")}
           </Button>
-          {result && (!kometa || report.some((row) => row.status !== "skipped")) ? (
+          {result && (!showsReport || report.some((row) => row.status !== "skipped")) ? (
             <Button onClick={() => onApply(result)}>{t("Use design")}</Button>
           ) : null}
         </div>

@@ -120,7 +120,14 @@ func TestPluginArtworkTransientFailureUsesShortBackoff(t *testing.T) {
 			}
 		case "/slow.png":
 			if slowFirst.Swap(false) {
-				time.Sleep(80 * time.Millisecond)
+				// Hold only the first response until the real client times out.
+				// The retry must not depend on a 25 ms scheduling window.
+				select {
+				case <-r.Context().Done():
+				case <-time.After(5 * time.Second):
+					t.Error("the client did not cancel the first slow request")
+				}
+				return
 			}
 		}
 		w.Header().Set("Content-Type", "image/png")
@@ -130,7 +137,7 @@ func TestPluginArtworkTransientFailureUsesShortBackoff(t *testing.T) {
 
 	clock := newFakeClock()
 	images := NewImages(ImagesOptions{
-		HTTPClient: &http.Client{Timeout: 25 * time.Millisecond},
+		HTTPClient: &http.Client{Timeout: time.Second},
 		Guard:      testGuard(map[string]*httptest.Server{"covers.example.test": srv}),
 		Now:        clock.Now,
 	})
@@ -158,8 +165,8 @@ func TestPluginArtworkTransientFailureUsesShortBackoff(t *testing.T) {
 	}
 
 	// 3. First-request timeout is not negative-cached.
-	if _, _, err := images.GetPluginArtworkURL(ctx, "http://covers.example.test/slow.png", "scope", authorize); err == nil {
-		t.Fatal("expected initial timeout to fail")
+	if _, _, err := images.GetPluginArtworkURL(ctx, "http://covers.example.test/slow.png", "scope", authorize); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("first slow request: got %v, want a timeout", err)
 	}
 	if got, ct, err := images.GetPluginArtworkURL(ctx, "http://covers.example.test/slow.png", "scope", authorize); err != nil || ct != "image/png" || !bytes.Equal(got, data) {
 		t.Fatalf("immediate retry after timeout: ct=%q err=%v, want 200 PNG", ct, err)

@@ -373,6 +373,10 @@ func (f *Fetcher) replacePoolsLocked(providers []config.UsenetProvider) []*pool 
 	}
 	f.retired = append(f.retired, retired...)
 	for _, p := range created {
+		// A replacement starts with the ghosts of the pools on its account
+		// that came before it: the server may still count their closed
+		// sockets.
+		p.inheritGhosts(old, f.retired)
 		p.startJanitor()
 	}
 	f.pools = next
@@ -521,7 +525,7 @@ func (f *Fetcher) fetchPart(ctx context.Context, messageID string, groups []stri
 	if clampPriority(prio) == core.PriorityLive && !core.IsBackgroundCheck(ctx) {
 		return f.bodyLive(ctx, id, groups, progress)
 	}
-	return f.bodyChain(ctx, id, groups, prio, nil, nil)
+	return f.bodyChain(ctx, id, groups, prio, nil, nil, nil)
 }
 
 func articlePart(part *yenc.Part) core.ArticlePart {
@@ -600,7 +604,7 @@ func (f *Fetcher) logBodyFetch(p *pool, prio core.Priority, part *yenc.Part, byt
 
 // bodyChain fetches one article through the ordinary coalesced provider
 // chain. serving, when set, tracks the provider currently being asked.
-func (f *Fetcher) bodyChain(ctx context.Context, id string, groups []string, prio core.Priority, serving *atomic.Pointer[bodyServing], progress *core.ArticleProgress) (*yenc.Part, error) {
+func (f *Fetcher) bodyChain(ctx context.Context, id string, groups []string, prio core.Priority, serving *atomic.Pointer[bodyServing], progress *core.ArticleProgress, startup *hedgeRace) (*yenc.Part, error) {
 	var part *yenc.Part
 	rprio := routePriority(ctx, prio)
 	req := routeReq{prio: rprio}
@@ -608,7 +612,19 @@ func (f *Fetcher) bodyChain(ctx context.Context, id string, groups []string, pri
 	if !metered {
 		req.joinable = func(p *pool) bool { return p.joinableLimited(id, groups, rprio, articleDecodeLimit(ctx)) }
 	}
+	req.race = func(ctx context.Context, rest []*pool, known []string) raceOutcome {
+		out := f.startupBodyRace(ctx, id, groups, prio, rest, known, startup)
+		if out.winner != nil {
+			part = out.part
+		}
+		return out
+	}
 	err := f.each(ctx, id, "fetch-body", req, func(ctx context.Context, p *pool) error {
+		if startup != nil && (p.cfg.Backfill || p.cfg.Metered) {
+			if err := startup.beforePaid(ctx); err != nil {
+				return err
+			}
+		}
 		if core.IsBackgroundCheck(ctx) {
 			prio = core.PriorityPrefetch
 		}
@@ -680,7 +696,7 @@ func (p *pool) meteredBody(ctx context.Context, id string, groups []string, prio
 	if telemetry.Enabled() {
 		waitStart = time.Now()
 	}
-	err := p.withConn(ctx, prio, false, func(ctx context.Context, c *Conn) (err error) {
+	err := p.withConn(ctx, prio, false, 2, func(ctx context.Context, c *Conn) (err error) {
 		var poolWait time.Duration
 		if !waitStart.IsZero() {
 			poolWait = time.Since(waitStart)
@@ -1479,7 +1495,23 @@ func (f *Fetcher) eachOnce(ctx context.Context, id, kind string, req routeReq, o
 		hint = core.ProviderMissHintFrom(ctx)
 	}
 	ordered, balanced := f.orderSnapshot()
-	pools, spill := routePools(ctx, req, known, ordered, balanced)
+	routeOrder := ordered
+	var paid []*pool
+	if kind == "fetch-body" && core.IsStartupArticle(ctx) {
+		unmetered := make([]*pool, 0, len(ordered))
+		for _, p := range ordered {
+			if p.cfg.Backfill || p.cfg.Metered {
+				paid = append(paid, p)
+			} else {
+				unmetered = append(unmetered, p)
+			}
+		}
+		routeOrder = unmetered
+		paid, _ = demoteBeyondRetention(postAge(core.PostedAtFrom(ctx)), paid)
+		paid = demoteMissed(hint, paid, balanced)
+	}
+	pools, spill := routePools(ctx, req, known, routeOrder, balanced)
+	pools = append(pools, paid...)
 	blockExcluded := false
 	if unmeteredPrefetch(ctx, kind) {
 		pools = slices.DeleteFunc(slices.Clone(pools), func(p *pool) bool {
@@ -1519,6 +1551,56 @@ func (f *Fetcher) eachOnce(ctx context.Context, id, kind string, req routeReq, o
 		prevReason  string
 	)
 	debug := debuggate.Enabled(ctx, f.log)
+	// After a refusal, opening articles can race spare unmetered connections.
+	raceable := req.race != nil && startupRaceWanted(ctx, kind)
+	refusals := 0
+	race := func(from int) (served bool, err error) {
+		raceable = false
+		out := req.race(ctx, pools[from:], known)
+		for _, m := range out.missing {
+			// The same bookkeeping as a "no" in the loop below. The loop
+			// counts these providers when it skips them as known.
+			q := m.p
+			directMisses++
+			lastMissing = m.err
+			// A provider skipped for capacity or policy did not answer
+			// this race. Leave it eligible for the ordinary loop.
+			f.misses.add(id, q.key)
+			known = append(known, q.key)
+			if hint != nil {
+				hint.Miss(q.key)
+				if age > 0 && hint.WholeFileMiss(q.key) {
+					q.retention.noteWholeMiss(age)
+				}
+			}
+		}
+		w := out.winner
+		if w == nil {
+			if cerr := ctxErr(ctx); cerr != nil {
+				core.StatTraceFrom(ctx).Update(func(s *core.StatTraceStats) { s.Undecided = true })
+				return false, cerr
+			}
+			return false, nil
+		}
+		evidence.NoteHost(w.cfg.Host)
+		if hint != nil {
+			hint.Hit(w.key)
+			w.retention.noteHit(age)
+		}
+		return true, nil
+	}
+	if raceable {
+		for _, p := range pools {
+			if slices.Contains(known, p.key) {
+				refusals++
+			}
+		}
+		if refusals >= startupRaceAfter {
+			if served, err := race(0); served || err != nil {
+				return err
+			}
+		}
+	}
 	var claim func()
 providers:
 	for i := 0; i < len(pools); i++ {
@@ -1669,6 +1751,11 @@ providers:
 				}
 				if debug {
 					prevReason = "missing"
+				}
+				if refusals++; raceable && refusals >= startupRaceAfter {
+					if served, err := race(i + 1); served || err != nil {
+						return err
+					}
 				}
 				break attempts
 			case errors.Is(err, ErrInvalidMessageID):

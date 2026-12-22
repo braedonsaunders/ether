@@ -33,37 +33,102 @@ var vaultListCommonIndexes = []string{
 	`CREATE INDEX vault_list_kind_health_last_used ON vault_releases(kind, health, last_used DESC, key DESC) WHERE dead=0`,
 }
 
-func migrateVaultListPostgres(ctx context.Context, tx *sql.Tx) error {
-	if _, err := tx.ExecContext(ctx, namematch.PostgresFoldFunction()); err != nil {
-		return err
-	}
-	if _, err := tx.ExecContext(ctx, `ALTER TABLE vault_releases ADD COLUMN name_sort TEXT COLLATE "C" NOT NULL DEFAULT ''`); err != nil {
-		return err
-	}
-	// Pure 7-bit ASCII rows fold identically via translate('A..Z','a..z') and namematch.Fold;
-	// non-ASCII rows use namematch_fold(name), the exact SQL twin of namematch.Fold.
-	if _, err := tx.ExecContext(ctx, `UPDATE vault_releases
-		SET name_sort = CASE
-			WHEN octet_length(name) = length(name) THEN translate(name, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz')
-			ELSE namematch_fold(name)
-		END
-		WHERE name <> '' AND name_sort = ''`); err != nil {
-		return err
-	}
+const nameSortBackfill = "vault_name_sort_backfill"
+
+// nameSortRows is the most releases one name_sort chunk covers.
+const nameSortRows = 1000
+
+func vaultListIndexes(name string) string {
+	var sql strings.Builder
 	for _, ddl := range vaultListCommonIndexes {
-		if _, err := tx.ExecContext(ctx, ddl); err != nil {
-			return err
+		sql.WriteString(strings.Replace(ddl, "CREATE INDEX ", "CREATE INDEX IF NOT EXISTS ", 1) + ";\n")
+	}
+	sql.WriteString("CREATE INDEX IF NOT EXISTS vault_list_name ON vault_releases(" + name + ", key) WHERE dead=0;\n")
+	return sql.String()
+}
+
+// nameSortChunk fills name_sort for the next range of releases. A name
+// filled here reaches the full-text index through its update trigger.
+func nameSortChunk(d store.Dialect) store.BackfillChunk {
+	return func(ctx context.Context, tx *sql.Tx, cursor string) (string, bool, error) {
+		r, err := store.NextKeyRange(ctx, tx, "vault_releases", "", "key", cursor, nameSortRows)
+		if err != nil {
+			return "", false, err
 		}
+		if d == store.Postgres {
+			// Pure 7-bit ASCII names fold identically via translate and
+			// namematch.Fold; namematch_fold is the SQL twin of the rest.
+			_, err := tx.ExecContext(ctx, `UPDATE vault_releases SET name_sort = CASE
+			WHEN octet_length(name) = length(name) THEN translate(name, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz')
+			ELSE namematch_fold(name) END
+			WHERE `+r.Where+` AND name <> '' AND name_sort = ''`, r.Args...)
+			return r.Next, r.Last, err
+		}
+		// Pure 7-bit ASCII rows fold identically in SQLite's lower() and
+		// namematch.Fold; the rest fold in Go with the write path's helper.
+		if _, err := tx.ExecContext(ctx, `UPDATE vault_releases SET name_sort=lower(name) WHERE `+r.Where+
+			` AND name<>'' AND name_sort='' AND name NOT GLOB '`+store.SQLiteNonASCIIGlob+`'`, r.Args...); err != nil {
+			return "", false, err
+		}
+		rows, err := tx.QueryContext(ctx, `SELECT key,name FROM vault_releases WHERE `+r.Where+
+			` AND name_sort='' AND name GLOB '`+store.SQLiteNonASCIIGlob+`'`, r.Args...)
+		if err != nil {
+			return "", false, err
+		}
+		folded := map[string]string{}
+		for rows.Next() {
+			var key, name string
+			if err := rows.Scan(&key, &name); err != nil {
+				rows.Close()
+				return "", false, err
+			}
+			folded[key] = foldNameSort(name)
+		}
+		err = rows.Err()
+		rows.Close()
+		if err != nil {
+			return "", false, err
+		}
+		for key, name := range folded {
+			if _, err := tx.ExecContext(ctx, `UPDATE vault_releases SET name_sort=? WHERE key=?`, name, key); err != nil {
+				return "", false, err
+			}
+		}
+		// A name filled above reached the full-text index through its
+		// update trigger; index the range's other rows (empty names) here.
+		// The triggers only remove a row the index holds.
+		if _, err := tx.ExecContext(ctx, `INSERT INTO vault_releases_fts(rowid, name_sort)
+ SELECT rowid,name_sort FROM vault_releases WHERE `+r.Where+`
+ AND NOT EXISTS (SELECT 1 FROM vault_releases_fts_docsize d WHERE d.id=vault_releases.rowid)`, r.Args...); err != nil {
+			return "", false, err
+		}
+		return r.Next, r.Last, nil
 	}
-	if _, err := tx.ExecContext(ctx, `CREATE INDEX vault_list_name ON vault_releases(name_sort COLLATE "C", key) WHERE dead=0`); err != nil {
-		return err
+}
+
+// unfilledNameSearchPlan matches folded against the folded names while
+// name_sort and its full-text index are filled after an upgrade.
+func (v *library) unfilledNameSearchPlan(ctx context.Context, folded string) searchPlan {
+	name := v.nameSortSQL(ctx, "name_sort")
+	if store.DialectOf(v.DB) == store.Postgres {
+		return searchPlan{fromSQL: "vault_releases", whereParts: []string{"strpos(" + name + ", ?) > 0"}, args: []any{folded}}
 	}
-	// Populate planner statistics for the newly backfilled name_sort column
-	// immediately so LIKE and sort plans do not fall back to unanalyzed defaults.
-	if _, err := tx.ExecContext(ctx, `ANALYZE vault_releases`); err != nil {
-		return err
+	return searchPlan{fromSQL: "vault_releases", whereParts: []string{name + ` LIKE ? ESCAPE '\'`}, args: []any{"%" + escapeLike(folded) + "%"}}
+}
+
+// nameSortSQL is what readers read for a release's folded name: name_sort,
+// or until it is filled after an upgrade, the name folded in SQL. SQLite's
+// lower() folds ASCII as name_sort does and case only for the rest.
+func (v *library) nameSortSQL(ctx context.Context, column string) string {
+	if v.libraryReady(ctx, nameSortBackfill) {
+		return column
 	}
-	return nil
+	name := strings.TrimSuffix(column, "name_sort") + "name"
+	fold := "lower(" + name + ")"
+	if store.DialectOf(v.DB) == store.Postgres {
+		fold = "namematch_fold(" + name + ")"
+	}
+	return "(CASE WHEN " + column + "<>'' THEN " + column + " ELSE " + fold + " END)"
 }
 
 func backfillVaultNameSortSQLite(ctx context.Context, tx *sql.Tx, batchSize int) error {
@@ -132,24 +197,6 @@ func backfillVaultNameSortSQLite(ctx context.Context, tx *sql.Tx, batchSize int)
 	return nil
 }
 
-func migrateVaultListSQLite(ctx context.Context, tx *sql.Tx) error {
-	if _, err := tx.ExecContext(ctx, `ALTER TABLE vault_releases ADD COLUMN name_sort TEXT NOT NULL DEFAULT ''`); err != nil {
-		return err
-	}
-	if err := backfillVaultNameSortSQLite(ctx, tx, 1000); err != nil {
-		return err
-	}
-	for _, ddl := range vaultListCommonIndexes {
-		if _, err := tx.ExecContext(ctx, ddl); err != nil {
-			return err
-		}
-	}
-	if _, err := tx.ExecContext(ctx, `CREATE INDEX vault_list_name ON vault_releases(name_sort, key) WHERE dead=0`); err != nil {
-		return err
-	}
-	return nil
-}
-
 func init() {
 	store.RegisterAfter("vault", "search_unicode")
 	store.Register("vault", 1, `
@@ -197,20 +244,29 @@ CREATE INDEX vault_catalog_key ON vault_releases(catalog_key);
 CREATE INDEX vault_tvdb ON vault_releases(tvdb);
 CREATE INDEX vault_imdb ON vault_releases(imdb);
 `)
-	store.Register("vault", 9, `SELECT 1;`)
-	store.RegisterSQLiteApply("vault", 9, migrateVaultListSQLite)
-	store.RegisterPostgresApply("vault", 9, migrateVaultListPostgres)
+	// name_sort is added before the server listens and filled after it, in
+	// chunks (nameSortChunk), once vault/10's full-text triggers index each
+	// name as it is filled. Until then readers fold name themselves
+	// (nameSortSQL). The list indexes are built after listening too.
+	store.Register("vault", 9, `ALTER TABLE vault_releases ADD COLUMN name_sort TEXT NOT NULL DEFAULT '';`+store.BackfillPending(nameSortBackfill))
+	store.RegisterDialect("vault", 9, store.Postgres, namematch.PostgresFoldFunction()+";"+
+		`ALTER TABLE vault_releases ADD COLUMN name_sort TEXT COLLATE "C" NOT NULL DEFAULT '';`+store.BackfillPending(nameSortBackfill))
+	store.Register("vault_list_indexes", 1, vaultListIndexes(`name_sort`))
+	store.RegisterDialect("vault_list_indexes", 1, store.Postgres, vaultListIndexes(`name_sort COLLATE "C"`))
+	store.RegisterAfterVersion("vault_list_indexes", 1, "vault", 9)
+	store.RegisterBackfill(nameSortBackfill, "vault", 10, nameSortChunk(store.SQLite), nameSortChunk(store.Postgres))
 	store.Register("vault", 10, `
 CREATE VIRTUAL TABLE vault_releases_fts USING fts5(name_sort, content='vault_releases', tokenize='trigram');
-INSERT INTO vault_releases_fts(vault_releases_fts) VALUES('rebuild');
 CREATE TRIGGER vault_releases_fts_insert AFTER INSERT ON vault_releases BEGIN
  INSERT INTO vault_releases_fts(rowid, name_sort) VALUES (new.rowid, new.name_sort);
 END;
-CREATE TRIGGER vault_releases_fts_delete AFTER DELETE ON vault_releases BEGIN
+CREATE TRIGGER vault_releases_fts_delete AFTER DELETE ON vault_releases
+WHEN EXISTS (SELECT 1 FROM vault_releases_fts_docsize WHERE id=old.rowid) BEGIN
  INSERT INTO vault_releases_fts(vault_releases_fts, rowid, name_sort) VALUES ('delete', old.rowid, old.name_sort);
 END;
 CREATE TRIGGER vault_releases_fts_update AFTER UPDATE OF name_sort ON vault_releases WHEN old.name_sort IS NOT new.name_sort BEGIN
- INSERT INTO vault_releases_fts(vault_releases_fts, rowid, name_sort) VALUES ('delete', old.rowid, old.name_sort);
+ INSERT INTO vault_releases_fts(vault_releases_fts, rowid, name_sort)
+  SELECT 'delete', old.rowid, old.name_sort WHERE EXISTS (SELECT 1 FROM vault_releases_fts_docsize WHERE id=old.rowid);
  INSERT INTO vault_releases_fts(rowid, name_sort) VALUES (new.rowid, new.name_sort);
 END;`+vaultSearchGenSchema+`
 CREATE TRIGGER vault_releases_search_gen_insert AFTER INSERT ON vault_releases BEGIN
@@ -586,6 +642,9 @@ func (v *library) resolveSearchPlan(ctx context.Context, q string) (searchPlan, 
 		return searchPlan{fromSQL: "vault_releases"}, nil
 	}
 	folded := foldNameSort(q)
+	if !v.libraryReady(ctx, nameSortBackfill) {
+		return v.unfilledNameSearchPlan(ctx, folded), nil
+	}
 	if store.DialectOf(v.DB) == store.SQLite {
 		probeTerm, probeRunes := longestLiteralRun(folded)
 		if probeRunes >= 3 {
@@ -635,6 +694,9 @@ func (v *library) resolveSourceSearchPlanWithGen(ctx context.Context, q string, 
 		return searchPlan{fromSQL: "vault_releases"}, nil
 	}
 	folded := foldNameSort(q)
+	if !v.libraryReady(ctx, nameSortBackfill) {
+		return v.unfilledNameSearchPlan(ctx, folded), nil
+	}
 	if store.DialectOf(v.DB) == store.SQLite {
 		probeTerm, probeRunes := longestLiteralRun(folded)
 		if probeRunes >= 3 {
@@ -814,16 +876,37 @@ func (v *library) queryPageRows(ctx context.Context, query string, args ...any) 
 	return out, rows.Err()
 }
 func (v *library) Search(ctx context.Context, r core.SearchRequest) ([]Entry, error) {
-	q, a := matchBinding(BindingForSearch(r), releaseparse.NormalizeTitle(r.Title), r.Year, false)
+	q, a := vaultSearchScopeFor(r).predicate()
+	return v.entries(ctx, q+" ORDER BY last_used DESC,key", a...)
+}
+
+type vaultSearchScope struct {
+	binding TitleBinding
+	name    string
+	year    int
+	season  int
+	episode int
+}
+
+func vaultSearchScopeFor(r core.SearchRequest) vaultSearchScope {
+	scope := vaultSearchScope{binding: BindingForSearch(r), name: releaseparse.NormalizeTitle(r.Title), year: r.Year}
 	if r.Episode > 0 {
+		scope.season, scope.episode = r.Season, r.Episode
+	}
+	return scope
+}
+
+func (s vaultSearchScope) predicate() (string, []any) {
+	q, a := matchBinding(s.binding, s.name, s.year, false)
+	if s.episode > 0 {
 		q += ` AND (
 			(season=? AND episode=?)
 			OR EXISTS(SELECT 1 FROM vault_members m WHERE m.key=vault_releases.key AND m.season=? AND m.episode=?)
 			OR EXISTS(SELECT 1 FROM vault_member_episodes m WHERE m.key=vault_releases.key AND m.season=? AND m.episode=?)
 		)`
-		a = append(a, r.Season, r.Episode, r.Season, r.Episode, r.Season, r.Episode)
+		a = append(a, s.season, s.episode, s.season, s.episode, s.season, s.episode)
 	}
-	return v.entries(ctx, q+" ORDER BY last_used DESC,key", a...)
+	return q, a
 }
 
 func (v *library) buildListQuery(ctx context.Context, q string, k Kind, h *Health, limit int, cursor string) (string, []any, error) {
@@ -945,6 +1028,7 @@ func (v *library) buildListPageQuery(ctx context.Context, q ListQuery) (string, 
 	if plan.useFTS {
 		nameSortCol = "vault_releases.name_sort"
 	}
+	nameSortCol = v.nameSortSQL(ctx, nameSortCol)
 	where := append([]string{"dead=0"}, plan.whereParts...)
 	args := append([]any(nil), plan.args...)
 	if q.Kind != "" {
@@ -1924,6 +2008,15 @@ func (v *library) Purge(ctx context.Context, k Key) error {
 }
 func (v *library) Stats(ctx context.Context) (Stats, error) {
 	s := Stats{CapBytes: v.capBytes()}
+	if !v.libraryReady(ctx, libraryCountsBackfill) {
+		// The totals are still being counted after an upgrade: count the
+		// releases, as v0.4.1 did.
+		e := v.DB.QueryRowContext(ctx, `SELECT count(CASE WHEN dead=0 THEN 1 END),COALESCE(sum(CASE WHEN dead=0 THEN len ELSE 0 END),0),
+			COALESCE(sum(avoided),0),COALESCE(sum(searches_avoided),0),count(DISTINCT CASE WHEN dead=0 THEN `+libraryTitleKey+` END)
+			FROM vault_releases WHERE NOT (`+pluginNZBKeyFilter+`)`).
+			Scan(&s.Releases, &s.Bytes, &s.GrabsAvoided, &s.SearchesAvoided, &s.Titles)
+		return s, e
+	}
 	// The overview tracks the main vault quota. A title shared with an
 	// indexer record still belongs in these totals.
 	e := v.DB.QueryRowContext(ctx, `WITH plugin_groups AS (

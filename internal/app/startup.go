@@ -9,6 +9,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
+
 	"github.com/braedonsaunders/ether/internal/backup"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/identity"
@@ -59,6 +61,38 @@ func openFailure(err error, postgres bool) string {
 	default:
 		return startup.FailUnknown
 	}
+}
+
+func (a *App) reportDatabaseOpenRetry(db config.Database, attempt int, wait time.Duration, err error) {
+	a.tracker.Waiting(startup.PhaseWaitingDatabase, attempt, wait, err)
+	log := a.log.With("url", db.Redacted().URL, "attempt", attempt, "retry", wait, "err", err)
+	if postgresStillStarting(err) {
+		log.Warn("database: PostgreSQL is still starting; waiting for it to be ready")
+		return
+	}
+	log.Error("database: PostgreSQL is unreachable; waiting for it before starting")
+}
+
+// 57P03 also covers other reasons PostgreSQL may refuse connections. pgx can
+// join errors from multiple connection attempts, so require every cause to
+// confirm startup before lowering the level of the retry log.
+func postgresStillStarting(err error) bool {
+	for err != nil {
+		switch e := err.(type) {
+		case *pgconn.PgError:
+			return e.Code == "57P03" && e.Message == "the database system is starting up"
+		case interface{ Unwrap() []error }:
+			causes := e.Unwrap()
+			for _, cause := range causes {
+				if !postgresStillStarting(cause) {
+					return false
+				}
+			}
+			return len(causes) > 0
+		}
+		err = errors.Unwrap(err)
+	}
+	return false
 }
 
 // isMigrationError matches store's "migration component/version: ..." error.
@@ -276,7 +310,7 @@ func (a *App) checkRestoredIntegrity(ctx context.Context) error {
 // importRestoredDump imports a restored PostgreSQL-style dump.
 func (a *App) importRestoredDump(ctx context.Context) error {
 	if _, err := os.Stat(filepath.Join(a.opts.DataDir, backup.LogicalDumpFile)); err != nil {
-		return nil
+		return a.refuseUnfinishedRestore(ctx)
 	}
 	a.tracker.Set(startup.PhaseImporting)
 	ctx = store.WithWorkProgress(ctx, func(name string, done, total int) {
@@ -291,7 +325,14 @@ func (a *App) importRestoredDump(ctx context.Context) error {
 	imported, err := backup.ImportPending(ctx, a.db, a.opts.DataDir)
 	a.tracker.Work("", 0, 0)
 	if err != nil {
+		if code := unfinishedRestoreCode(store.CheckRestoreFinished(ctx, a.db)); code != "" {
+			// The import stopped and could not undo itself.
+			return startFail(code, fmt.Errorf("database: %w", err))
+		}
 		return startFail(startup.FailRestore, fmt.Errorf("database: %w", err))
+	}
+	if err := a.refuseUnfinishedRestore(ctx); err != nil {
+		return err
 	}
 	if imported {
 		a.dumpImported = true
@@ -301,6 +342,31 @@ func (a *App) importRestoredDump(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+// refuseUnfinishedRestore stops the start on a PostgreSQL database whose
+// restore or copy stopped part way: its tables hold only some of the rows.
+func (a *App) refuseUnfinishedRestore(ctx context.Context) error {
+	err := store.CheckRestoreFinished(ctx, a.db)
+	if code := unfinishedRestoreCode(err); code != "" {
+		return startFail(code, err)
+	}
+	if err != nil {
+		return startFail(startup.FailRestore, fmt.Errorf("database: %w", err))
+	}
+	return nil
+}
+
+// unfinishedRestoreCode is the failure code for store.CheckRestoreFinished's
+// refusals, or "" for any other result.
+func unfinishedRestoreCode(err error) string {
+	switch {
+	case errors.Is(err, store.ErrRestoreSchemaChanged):
+		return startup.FailRestoreUnfinishedUpdated
+	case errors.Is(err, store.ErrRestoreUnfinished):
+		return startup.FailRestoreUnfinished
+	}
+	return ""
 }
 
 // restoreCheckpoint is store.CheckpointFull; tests replace it.
@@ -345,6 +411,7 @@ func (a *App) revokeRestoredOwnerAPI(ctx context.Context) error {
 // once, with what to do about it.
 func (a *App) recordIntegrity(res store.Integrity) {
 	a.integrity.Store(&res)
+	a.integrityCheckFailed.Store(nil)
 	a.observeIntegrityResult(res)
 	a.publishDashboard()
 	if res.OK {
@@ -361,7 +428,7 @@ func (a *App) upgradeProgress(name string, done, total int) {
 		return
 	}
 	a.tracker.Work(name, done, total)
-	if done == 0 || done == total || done%5000 == 0 {
+	if total > 0 && (done == 0 || done == total || done%5000 == 0) {
 		a.log.Info("startup: upgrade progress", "task", name, "done", done, "total", total)
 	}
 }

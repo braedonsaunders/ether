@@ -88,6 +88,8 @@ func TestMultiSeasonPack(t *testing.T) {
 	}
 }
 
+func noRemoval(context.Context, string, string, string) (bool, error) { return false, nil }
+
 func fixture(t *testing.T) (Sources, keep.Job) {
 	ctx := t.Context()
 	db := store.OpenTest(t)
@@ -95,7 +97,7 @@ func fixture(t *testing.T) (Sources, keep.Job) {
 	v := must(vault.Open(ctx, vault.Options{Dir: t.TempDir(), DB: db}))
 	k := must(s.Add(ctx, keep.Keep{TitleKey: episode.Key, Profile: "HD"}, keep.Reason{Reason: "owner", Source: "1"}))
 	j := must(s.AddJob(ctx, keep.Job{KeepID: k.ID, Kind: keep.JobAdd}))
-	return Sources{Store: s, Vault: v, Title: func(context.Context, core.RatingKey) (*core.Title, error) { return &episode, nil },
+	return Sources{RemovalStarted: noRemoval, Store: s, Vault: v, Title: func(context.Context, core.RatingKey) (*core.Title, error) { return &episode, nil },
 		Search:      func(context.Context, *core.Title, string) ([]core.Release, error) { return []core.Release{pack}, nil },
 		Inventories: func(context.Context) []debrid.KeepInventory { return nil }}, j
 }
@@ -132,7 +134,7 @@ func TestOverlap(t *testing.T) {
 	s.Inventories = func(ctx context.Context) []debrid.KeepInventory {
 		checkLane(ctx)
 		lists++
-		return []debrid.KeepInventory{{ProviderID: "one", Fingerprint: "a", Err: debrid.ErrListIncomplete, Items: map[string][]debrid.KeepItem{fixtureHash: {{ID: "left"}, {ID: "right"}}},
+		return []debrid.KeepInventory{{ProviderID: "one", CredentialFP: "cred", Fingerprint: "a", Err: debrid.ErrListIncomplete, Items: map[string][]debrid.KeepItem{fixtureHash: {{ID: "left"}, {ID: "right"}}},
 			Files: func(ctx context.Context, h, id string) ([]debrid.KeepFile, error) {
 				checkLane(ctx)
 				reads++
@@ -140,7 +142,7 @@ func TestOverlap(t *testing.T) {
 			}}}
 	}
 	c := cluster.NewSolo(cluster.Local{Roles: config.NodeRoles{config.RoleServer}, Identity: cluster.Identity{NodeID: "node"}}, nil)
-	runner.Runner{Store: s.Store, Cluster: c, NewPass: s.NewPass}.Run(ctx)
+	runner.Runner{Store: s.Store, Cluster: c, NewPass: s.LeaderPass}.Run(ctx)
 	ctx = t.Context()
 	if searches != 1 || lists != 1 || reads != 2 {
 		t.Fatal(searches, lists, reads)
@@ -174,7 +176,7 @@ func TestNegativeEvidence(t *testing.T) {
 		{"busy", debrid.KeepInventory{ProviderID: "p", Err: core.ErrWaitingForSlot}, runner.Retry},
 		{"unknown identity", debrid.KeepInventory{ProviderID: "p"}, runner.AccountUnreadable},
 		{"truncated", debrid.KeepInventory{ProviderID: "p", Fingerprint: "f", Err: debrid.ErrListIncomplete}, runner.AccountUnreadable},
-		{"pending", debrid.KeepInventory{ProviderID: "p", Fingerprint: "f", Items: map[string][]debrid.KeepItem{fixtureHash: {{ID: "x", Pending: true}}}}, runner.Downloading},
+		{"pending", debrid.KeepInventory{ProviderID: "p", CredentialFP: "cred", Fingerprint: "f", Items: map[string][]debrid.KeepItem{fixtureHash: {{ID: "x", Pending: true}}}}, runner.Downloading},
 		{"no match", debrid.KeepInventory{ProviderID: "p", Fingerprint: "f"}, runner.AwaitingAdd},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -206,6 +208,7 @@ func TestNegativeEvidence(t *testing.T) {
 func TestIdentityAndBudget(t *testing.T) {
 	ctx := t.Context()
 	s, j := fixture(t)
+	j = leaseJob(t, s, j)
 	current := true
 	var items []debrid.KeepItem
 	for i := range maxDetails + 1 {
@@ -213,7 +216,7 @@ func TestIdentityAndBudget(t *testing.T) {
 	}
 	hits := 0
 	s.Inventories = func(context.Context) []debrid.KeepInventory {
-		return []debrid.KeepInventory{{ProviderID: "p", Fingerprint: "fp", Items: map[string][]debrid.KeepItem{fixtureHash: items},
+		return []debrid.KeepInventory{{ProviderID: "p", CredentialFP: "cred", Fingerprint: "fp", Items: map[string][]debrid.KeepItem{fixtureHash: items},
 			Current: func() bool { return current }, Files: func(_ context.Context, h, id string) ([]debrid.KeepFile, error) {
 				hits++
 				if id == fmt.Sprint(maxDetails) {
@@ -291,9 +294,10 @@ func TestUsenetMember(t *testing.T) {
 func TestVaultEvictionAndRecovery(t *testing.T) {
 	ctx := t.Context()
 	s, j := fixture(t)
+	j = leaseJob(t, s, j)
 	s.Vault.(vault.Capper).SetCapBytes(1)
 	s.Inventories = func(context.Context) []debrid.KeepInventory {
-		return []debrid.KeepInventory{{ProviderID: "p", Fingerprint: "fp", Items: map[string][]debrid.KeepItem{fixtureHash: {{ID: "a"}}}, Files: func(context.Context, string, string) ([]debrid.KeepFile, error) {
+		return []debrid.KeepInventory{{ProviderID: "p", CredentialFP: "cred", Fingerprint: "fp", Items: map[string][]debrid.KeepItem{fixtureHash: {{ID: "a"}}}, Files: func(context.Context, string, string) ([]debrid.KeepFile, error) {
 			return []debrid.KeepFile{file(member)}, nil
 		}}}
 	}
@@ -332,6 +336,7 @@ func TestVaultEvictionAndRecovery(t *testing.T) {
 func TestProfileAndAccountIsolation(t *testing.T) {
 	ctx := t.Context()
 	s, j := fixture(t)
+	j = leaseJob(t, s, j)
 	show := must(s.Store.Add(ctx, keep.Keep{TitleKey: core.ShowKey(2), Scope: keep.ScopeShow, Profile: "4K"}, keep.Reason{Reason: "owner"}))
 	other := must(s.Store.AddJob(ctx, keep.Job{KeepID: show.ID, TitleKey: j.TitleKey, Kind: keep.JobAdd}))
 	s.Search = func(_ context.Context, _ *core.Title, profile string) ([]core.Release, error) {
@@ -343,7 +348,7 @@ func TestProfileAndAccountIsolation(t *testing.T) {
 	s.Inventories = func(context.Context) []debrid.KeepInventory {
 		var out []debrid.KeepInventory
 		for _, fp := range []string{"old", "new"} {
-			out = append(out, debrid.KeepInventory{ProviderID: "p", Fingerprint: fp, Items: map[string][]debrid.KeepItem{fixtureHash: {{ID: "a"}}},
+			out = append(out, debrid.KeepInventory{ProviderID: "p", CredentialFP: "cred", Fingerprint: fp, Items: map[string][]debrid.KeepItem{fixtureHash: {{ID: "a"}}},
 				Files: func(context.Context, string, string) ([]debrid.KeepFile, error) {
 					if fp == "old" {
 						return []debrid.KeepFile{file("wrong.mkv")}, nil
@@ -372,6 +377,7 @@ func TestProfileAndAccountIsolation(t *testing.T) {
 func TestCandidateContinuation(t *testing.T) {
 	ctx := t.Context()
 	s, j := fixture(t)
+	j = leaseJob(t, s, j)
 	releases := make([]core.Release, maxCandidates+1)
 	for i := range releases {
 		r := pack
@@ -381,7 +387,7 @@ func TestCandidateContinuation(t *testing.T) {
 	}
 	s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return releases, nil }
 	s.Inventories = func(context.Context) []debrid.KeepInventory {
-		return []debrid.KeepInventory{{ProviderID: "p", Fingerprint: "fp", Items: map[string][]debrid.KeepItem{releases[maxCandidates].InfoHash: {{ID: "last"}}},
+		return []debrid.KeepInventory{{ProviderID: "p", CredentialFP: "cred", Fingerprint: "fp", Items: map[string][]debrid.KeepItem{releases[maxCandidates].InfoHash: {{ID: "last"}}},
 			Files: func(context.Context, string, string) ([]debrid.KeepFile, error) {
 				return []debrid.KeepFile{file(member)}, nil
 			}}}
@@ -423,7 +429,7 @@ func TestPickedSource(t *testing.T) {
 
 func TestDetailCeiling(t *testing.T) {
 	p := Sources{}.NewPass().(*pass)
-	a := debrid.KeepInventory{Fingerprint: "account", ProviderID: "p", Files: func(context.Context, string, string) ([]debrid.KeepFile, error) {
+	a := debrid.KeepInventory{CredentialFP: "cred", Fingerprint: "account", ProviderID: "p", Files: func(context.Context, string, string) ([]debrid.KeepFile, error) {
 		return []debrid.KeepFile{file(member)}, nil
 	}}
 	for i := range 1050 {
@@ -445,7 +451,7 @@ func TestDescriptorRequiresReadback(t *testing.T) {
 	ctx := t.Context()
 	s, j := fixture(t)
 	s.Inventories = func(context.Context) []debrid.KeepInventory {
-		return []debrid.KeepInventory{{ProviderID: "p", Fingerprint: "fp", Items: map[string][]debrid.KeepItem{fixtureHash: {{ID: "a"}}}, Files: func(context.Context, string, string) ([]debrid.KeepFile, error) {
+		return []debrid.KeepInventory{{ProviderID: "p", CredentialFP: "cred", Fingerprint: "fp", Items: map[string][]debrid.KeepItem{fixtureHash: {{ID: "a"}}}, Files: func(context.Context, string, string) ([]debrid.KeepFile, error) {
 			return []debrid.KeepFile{file(member)}, nil
 		}}}
 	}
@@ -476,7 +482,7 @@ func TestProbeIdentityChange(t *testing.T) {
 	}
 	fp := "old"
 	s.Inventories = func(context.Context) []debrid.KeepInventory {
-		return []debrid.KeepInventory{{ProviderID: "p", Fingerprint: fp, Items: map[string][]debrid.KeepItem{fixtureHash: items}, Files: func(context.Context, string, string) ([]debrid.KeepFile, error) {
+		return []debrid.KeepInventory{{ProviderID: "p", CredentialFP: "cred", Fingerprint: fp, Items: map[string][]debrid.KeepItem{fixtureHash: items}, Files: func(context.Context, string, string) ([]debrid.KeepFile, error) {
 			return []debrid.KeepFile{file("wrong.mkv")}, nil
 		}}}
 	}

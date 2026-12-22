@@ -9,8 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"net/url"
-	"path/filepath"
 	"runtime"
 	"slices"
 	"strconv"
@@ -18,6 +16,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"weak"
 
 	"github.com/braedonsaunders/ether/internal/debuggate"
 )
@@ -37,6 +36,8 @@ import (
 // already run something on it: its connection-local state has to stay with
 // the write, so it waits with that one connection.
 type writeGate struct {
+	// path is the database file the gate belongs to.
+	path string
 	slot chan struct{}
 	// The slot stays reserved during handoff. Waiters of the same
 	// priority run in arrival order.
@@ -48,21 +49,22 @@ type writeGate struct {
 	bg chan struct{}
 	// pausedUntil, while a maintenance rewrite holds the gate (pause),
 	// is how long a writer waits for it instead of writeGateWait.
-	pausedUntil time.Time
+	pausedUntil     time.Time
+	pauseForeground func()
 	// maintRefs counts maintenance holds (MaintenanceHold, migration):
 	// startup work that writes through the gate itself in many steps.
 	// While any hold is active, other writers queue until maintUntil
 	// instead of failing at writeGateWait. Unlike pausedUntil it is not
 	// cleared by a holder's release, only when the last hold ends.
-	maintRefs   int
-	maintUntil  time.Time
-	mu          sync.Mutex
-	yieldIndex  context.CancelCauseFunc
-	holder      string
-	started     time.Time
-	watchdog    *time.Timer
-	ioErrors    int64
-	lastIOError *sqliteIOError
+	maintRefs          int
+	maintUntil         time.Time
+	mu                 sync.Mutex
+	holder             string
+	started            time.Time
+	watchdog           *time.Timer
+	ioErrors           int64
+	lastIOError        *sqliteIOError
+	nextUpgradeScratch time.Time
 	// online is the upgrade work this database file's last open left for
 	// after the server listens; nil when there is none (see online_upgrade.go).
 	online atomic.Pointer[onlineUpgrade]
@@ -72,6 +74,67 @@ type writeGate struct {
 	// work counts the pages each statement reads while a test accounts for
 	// the work an open does (see sqlite_work.go).
 	work atomic.Pointer[sqliteWork]
+	// orphans is the pool whose online work drains commit work that a
+	// connection without it left queued (see serveOrphans).
+	orphans atomic.Pointer[weak.Pointer[sql.DB]]
+	// capture is an online move's change capture while it is on: every
+	// connection installs it before it writes (online_move_capture.go).
+	// captureLost says why the last one stopped recording.
+	capture     atomic.Pointer[moveCapture]
+	captureLost atomic.Pointer[string]
+	// converting is set while a goroutine gives idle connections the
+	// current capture; captureAgain asks it for one more pass.
+	converting, captureAgain atomic.Bool
+	// captureInTurn counts connections that installed the capture inside
+	// a write turn, for want of an idle one that had it.
+	captureInTurn atomic.Int64
+
+	// The WAL budget of chunk writers (see wal_hold.go). holderChunk says
+	// the holder's turn is a chunk's: its end measures the WAL. walFile is
+	// the WAL of the file SQLite opened, set by every connection that opens
+	// it (walPath). walTruncated says the holder's turn truncated the WAL,
+	// so its end knows the size without a measure. walHold is
+	// set while chunk turns are held and walHolds counts the holds so far;
+	// walHolding mirrors walHold for callers without mu. walEvents counts
+	// the events that can let a held WAL be truncated and walKick wakes
+	// the reclaimer for one. The reclaimer runs while reclaiming is set.
+	// walMeasure, when a test sets it, measures the WAL in place of
+	// measureWAL; it is nil otherwise.
+	holderChunk  bool
+	walFile      atomic.Pointer[string]
+	walMeasure   atomic.Pointer[func(path string) (int64, error)]
+	walTruncated bool
+	walBudget    atomic.Int64
+	walHold      *walHold
+	walHolds     int
+	walHolding   atomic.Bool
+	walEvents    atomic.Int64
+	walKick      chan struct{}
+	reclaiming   bool
+	// walReporter hears of holds a reader keeps going (SetWALHoldReporter).
+	walReporter  atomic.Pointer[func(WALHoldReport)]
+	walLongReads map[chan struct{}]string // guarded by mu
+	walReadEnded time.Time                // when the last announced read ended, guarded by mu
+	// indexBuilds counts the index builds of online work (buildIndexTurn).
+	indexBuilds indexBuildCounts
+	// idlePasses counts the times in a row the waiting index build was
+	// passed over (withSQLiteIdleWriter).
+	idlePasses int
+	// swaps is what the online index swaps of this database share
+	// (sqlite_table_swap.go).
+	swaps swapRegistry
+
+	// schemaChanged is when online work last committed a change of the
+	// schema, and schemaCommits how many it has (schema_group.go).
+	schemaChanged, schemaCommits atomic.Int64
+	// holderIndexBuild says the holder's turn serves an online index build.
+	holderIndexBuild bool
+	// bgHeld, while background writers are held (holdBackground), is
+	// closed when the last hold ends; bgHolds counts the holds and
+	// bgWaits the writers that waited for one.
+	bgHeld  chan struct{}
+	bgHolds int
+	bgWaits atomic.Int64
 }
 
 // queueWaitLocked is how long a new writer waits for the gate: the plain
@@ -99,12 +162,26 @@ func (g *writeGate) beginMaintenance(until time.Time) {
 	if g == nil {
 		return
 	}
+	// No hold on chunk turns in maintenance mode (see wal_hold.go): the
+	// work that holds the gate here checkpoints by itself.
+	var size int64
+	var sizeErr error
+	if g.walHolding.Load() {
+		size, sizeErr = g.walSize()
+	}
 	g.mu.Lock()
 	g.maintRefs++
 	if until.After(g.maintUntil) {
 		g.maintUntil = until
 	}
+	var report func()
+	if g.walHold != nil {
+		report = g.endHoldLocked(size, sizeErr)
+	}
 	g.mu.Unlock()
+	if report != nil {
+		report()
+	}
 }
 
 func (g *writeGate) extendMaintenance(until time.Time) {
@@ -188,35 +265,29 @@ var (
 // DSN names. In-memory databases are private to their connection and
 // ungated.
 func gateFor(dsn string) *writeGate {
-	path, params, _ := strings.Cut(dsn, "?")
-	if uri, ok := strings.CutPrefix(path, "file:"); ok {
-		options, _ := url.ParseQuery(params)
-		if options.Get("mode") == "memory" {
-			return nil
-		}
-		// SQLite decodes the path in a file URI and accepts localhost.
-		if strings.HasPrefix(uri, "//localhost/") {
-			uri = strings.TrimPrefix(uri, "//localhost")
-		}
-		if decoded, err := url.PathUnescape(uri); err == nil {
-			uri = decoded
-		}
-		path = uri
-	}
-	if path == "" || path == ":memory:" {
+	path := sqliteDSNFile(dsn)
+	if path == "" {
 		return nil
-	}
-	if abs, err := filepath.Abs(filepath.FromSlash(path)); err == nil {
-		path = abs
 	}
 	gatesMu.Lock()
 	defer gatesMu.Unlock()
 	g := gates[path]
 	if g == nil {
-		g = &writeGate{slot: make(chan struct{}, 1), bg: make(chan struct{}, backgroundWriters)}
+		g = &writeGate{path: path, slot: make(chan struct{}, 1), bg: make(chan struct{}, backgroundWriters),
+			walKick: make(chan struct{}, 1)}
+		g.walBudget.Store(journalSizeLimit)
 		gates[path] = g
 	}
 	return g
+}
+
+// lineageDomain names the gate's database for request lineage
+// (lineage.go). Ungated in-memory databases share the empty name.
+func (g *writeGate) lineageDomain() string {
+	if g == nil {
+		return ""
+	}
+	return "sqlite:" + g.path
 }
 
 // backgroundWriters bounds how many of the batch writers that call
@@ -259,13 +330,21 @@ func BackgroundWrite(ctx context.Context, db *sql.DB) (release func(), err error
 
 // RunBackgroundTx admits one batch, which then takes its turn at the gate
 // and only after that a connection. The batch gives up its writer turn at
-// commit or rollback.
+// commit or rollback. It never waits for the WAL: a long run of chunks that
+// has to keep the WAL within its budget uses RunChunkTx.
 func RunBackgroundTx(ctx context.Context, db *sql.DB, write func(*sql.Tx) error) error {
 	release, err := BackgroundWrite(ctx, db)
 	if err != nil {
 		return err
 	}
 	defer release()
+	return runBackgroundWriterTx(ctx, db, write)
+}
+
+// runBackgroundWriterTx takes a background writer turn. Ordinary callers
+// must hold an admission slot first. Online move journal trim can run while
+// ordinary writers are held and all admission slots are occupied.
+func runBackgroundWriterTx(ctx context.Context, db *sql.DB, write func(*sql.Tx) error) error {
 	tx, err := db.BeginTx(WithSQLiteBackgroundWriter(ctx), nil)
 	if err != nil {
 		return err
@@ -298,6 +377,107 @@ func (g *writeGate) admitBackground(ctx context.Context) error {
 }
 
 func (g *writeGate) endBackground() { <-g.bg }
+
+// holdBackground keeps every background writer (one whose context is
+// marked WithSQLiteBackgroundWriter: catalogue syncs, folds, backfills,
+// index builds) from taking a new writer turn until release. Foreground
+// writers, the ones serving clients, are not held. A background
+// transaction that already holds its turn finishes it.
+func (g *writeGate) holdBackground() (release func()) {
+	g.mu.Lock()
+	if g.bgHolds == 0 {
+		g.bgHeld = make(chan struct{})
+	}
+	g.bgHolds++
+	g.mu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			g.mu.Lock()
+			if g.bgHolds--; g.bgHolds == 0 {
+				close(g.bgHeld)
+				g.bgHeld = nil
+			}
+			g.mu.Unlock()
+		})
+	}
+}
+
+// backgroundHoldExemptKey marks the background writes of the work that
+// took a hold (the online move trimming its journal): they pass it.
+type backgroundHoldExemptKey struct{}
+
+func passBackgroundHold(ctx context.Context) context.Context {
+	return context.WithValue(ctx, backgroundHoldExemptKey{}, true)
+}
+
+// waitBackgroundHold waits while background writers are held, holding
+// nothing.
+func (g *writeGate) waitBackgroundHold(ctx context.Context) error {
+	if ctx.Value(backgroundHoldExemptKey{}) != nil {
+		return nil
+	}
+	g.mu.Lock()
+	held := g.bgHeld
+	g.mu.Unlock()
+	if held == nil {
+		return nil
+	}
+	g.bgWaits.Add(1)
+	censusBackgroundHoldWait(ctx)
+	if finish := trackQueryWait(ctx, backgroundAdmission); finish != nil {
+		defer finish()
+	}
+	select {
+	case <-held:
+		return nil
+	case <-ctx.Done():
+		return writerWaitError(ctx.Err())
+	}
+}
+
+// HoldBackgroundWriters holds db's background writers (holdBackground)
+// until release. On PostgreSQL and in-memory databases it holds nothing.
+func HoldBackgroundWriters(ctx context.Context, db *sql.DB) (release func()) {
+	g := gateOfDB(ctx, db)
+	if g == nil {
+		return func() {}
+	}
+	return g.holdBackground()
+}
+
+// BackgroundSection readies a bounded run of background writes made while
+// holding a lock that client work also takes (pluginitems' per-kind
+// mutex). Call it before taking the lock: it waits, holding nothing, while
+// background writers are held, and returns a context whose writes pass a
+// hold that begins later. A held writer parked inside such a lock would
+// park every client waiting on the lock until the hold ends; a section is
+// one bounded unit, so a hold that begins during it still drains what it
+// holds once the section ends. A context not marked
+// WithSQLiteBackgroundWriter, or a database without a write gate, comes
+// back unchanged.
+func BackgroundSection(ctx context.Context, db *sql.DB) (context.Context, error) {
+	if !SQLiteBackgroundWriter(ctx) || ctx.Value(backgroundHoldExemptKey{}) != nil {
+		return ctx, nil
+	}
+	g := gateOfDB(ctx, db)
+	if g == nil {
+		return ctx, nil
+	}
+	if err := g.waitBackgroundHold(ctx); err != nil {
+		return ctx, err
+	}
+	return passBackgroundHold(ctx), nil
+}
+
+// BackgroundHoldWaits counts the background writers of db that waited for
+// a hold (HoldBackgroundWriters) so far.
+func BackgroundHoldWaits(ctx context.Context, db *sql.DB) int64 {
+	if g := gateOfDB(ctx, db); g != nil {
+		return g.bgWaits.Load()
+	}
+	return 0
+}
 
 // ErrWriteGateBusy is the error of a write run under
 // WithoutSQLiteWriterWait while this process's other writer holds the
@@ -336,11 +516,44 @@ func SQLiteBackgroundWriter(ctx context.Context) bool {
 	return ctx.Value(sqliteBackgroundWriterKey{}) != nil
 }
 
-type sqliteYieldIndexKey struct{}
+type sqliteIdleWriterKey struct{}
+
+// idlePromoteAfter is how many times in a row a waiting index build gives
+// its turn to a foreground writer. The next turn is the build's: on a
+// server that always has a writer waiting it would never come otherwise
+// (#1744). Only a table that cannot be rebuilt beside itself is built this
+// way (sqlite_table_swap.go).
+const idlePromoteAfter = 20
+
+// withSQLiteIdleWriter marks a background writer that is admitted only while
+// no foreground writer waits: an index build, which holds the writer for its
+// whole statement and is never interrupted. A foreground writer that is
+// waiting when the turn is handed on always goes first, and one that arrives
+// during the build waits for the build's commit.
+func withSQLiteIdleWriter(ctx context.Context) context.Context {
+	return context.WithValue(ctx, sqliteIdleWriterKey{}, true)
+}
+
+type sqliteIndexBuildKey struct{}
+
+// withSQLiteIndexBuild identifies a build's writer turn for the census.
+// It keeps the usual queue policy for in-place builds and table copies.
+func withSQLiteIndexBuild(ctx context.Context) context.Context {
+	return context.WithValue(ctx, sqliteIndexBuildKey{}, true)
+}
 
 type writerWaiter struct {
 	ready    chan struct{}
 	sequence uint64
+	// held is closed, instead of ready, when a chunk under the WAL budget
+	// loses its place in the queue to a hold. Nil for every other writer.
+	held chan struct{}
+	// idle is a background writer that the handoff passes over while a
+	// foreground writer waits (withSQLiteIdleWriter).
+	idle bool
+	// origin is the census origin of a foreground writer, set only while a
+	// census runs (see census.go).
+	origin string
 }
 
 // takeSlotLocked reserves a free gate. release hands the existing slot
@@ -359,7 +572,7 @@ func (g *writeGate) tryAcquire() bool {
 	taken := g.takeSlotLocked()
 	g.mu.Unlock()
 	if taken {
-		g.held(nil)
+		g.held(false)
 	}
 	return taken
 }
@@ -368,13 +581,41 @@ func (g *writeGate) acquire(ctx context.Context) (err error) {
 	if err := ctx.Err(); err != nil {
 		return writerWaitError(err)
 	}
-	start := time.Now()
 	lowPriority := ctx.Value(sqliteBackgroundWriterKey{}) != nil
-	yield, _ := ctx.Value(sqliteYieldIndexKey{}).(context.CancelCauseFunc)
+	switch {
+	case lowPriority && QueryStatsFrom(ctx) != nil:
+		// A request waits on this write: it is a client's, whatever its
+		// context says. The census fails it (see RequestBackgroundTurns),
+		// and a hold on background writers does not park it.
+		censusRequestBackgroundTurn(ctx)
+	case lowPriority:
+		if ctx.Value(bulkMaintenanceWriterKey{}) != nil {
+			if err := g.waitSnapshotWAL(ctx); err != nil {
+				return writerWaitError(err)
+			}
+		}
+		if err := g.waitBackgroundHold(ctx); err != nil {
+			return err
+		}
+	}
+	// The wait for a turn starts here: time held by a hold is not queueing.
+	start := time.Now()
+	// While the WAL is over its budget a chunk gets no turn and no place
+	// in the queue: its caller waits for the WAL holding nothing (see
+	// wal_hold.go).
+	chunk := lowPriority && ctx.Value(sqliteChunkWriterKey{}) != nil
+	idle := lowPriority && ctx.Value(sqliteIdleWriterKey{}) != nil
+	indexBuild := idle || (lowPriority && ctx.Value(sqliteIndexBuildKey{}) != nil)
 	g.mu.Lock()
-	if g.takeSlotLocked() {
+	if chunk && g.walHold != nil {
 		g.mu.Unlock()
-		g.held(yield)
+		return errWALHeld
+	}
+	if g.takeSlotLocked() {
+		// A free slot means no writer waits, foreground or background.
+		g.mu.Unlock()
+		g.held(chunk)
+		g.holdIndexBuild(ctx, lowPriority, indexBuild)
 		return nil
 	}
 	if ctx.Value(noSQLiteWriterWaitKey{}) != nil {
@@ -385,18 +626,33 @@ func (g *writeGate) acquire(ctx context.Context) (err error) {
 	if lowPriority {
 		queue = &g.background
 	}
-	waiter := writerWaiter{ready: make(chan struct{})}
+	waiter := writerWaiter{ready: make(chan struct{}), idle: idle}
+	if chunk {
+		waiter.held = make(chan struct{})
+	}
 	if !lowPriority {
 		g.foregroundSequence++
 		waiter.sequence = g.foregroundSequence
+		waiter.origin = censusOriginOf(ctx)
 	}
 	entry := queue.PushBack(waiter)
-	if !lowPriority {
-		g.yieldIndexLocked()
-	}
 	prior, priorStart := g.holder, g.started
 	wait := g.queueWaitLocked()
+	behindBuild := g.holderIndexBuild
+	interrupt := g.pauseForeground
 	g.mu.Unlock()
+	if interrupt != nil && !lowPriority {
+		interrupt()
+	}
+	if behindBuild {
+		// A background writer waiting behind the build is the order the
+		// gate wants; it is counted apart from a client queued there.
+		if lowPriority {
+			censusBackgroundBehindBuild(ctx)
+		} else {
+			censusQueuedBehindBuild(ctx)
+		}
+	}
 	defer func() {
 		if err == nil {
 			return
@@ -411,6 +667,7 @@ func (g *writeGate) acquire(ctx context.Context) (err error) {
 		}
 		g.mu.Unlock()
 	}()
+	censusWriterWait(ctx)
 	if finish := trackQueryWait(ctx, writerGate); finish != nil {
 		defer finish()
 	}
@@ -427,7 +684,8 @@ func (g *writeGate) acquire(ctx context.Context) (err error) {
 			if err := ctx.Err(); err != nil {
 				return writerWaitError(err)
 			}
-			g.held(yield)
+			g.held(chunk)
+			g.holdIndexBuild(ctx, lowPriority, indexBuild)
 			wait := time.Since(start)
 			args := []any{"wait", wait}
 			if prior != "" && !priorStart.IsZero() {
@@ -443,6 +701,10 @@ func (g *writeGate) acquire(ctx context.Context) (err error) {
 				}
 			}
 			return nil
+		case <-waiter.held:
+			// The hold took this chunk out of the queue, so the cleanup
+			// above finds nothing left to remove.
+			return errWALHeld
 		case <-ctx.Done():
 			g.logHolder(time.Since(start))
 			return writerWaitError(ctx.Err())
@@ -462,6 +724,7 @@ func (g *writeGate) acquire(ctx context.Context) (err error) {
 
 // handoffLocked runs after a release or a canceled reservation.
 func (g *writeGate) handoffLocked() {
+	var next *list.Element
 	queue := &g.foreground
 	if g.background.Len() == 0 {
 		g.foregroundThrough = 0
@@ -473,12 +736,36 @@ func (g *writeGate) handoffLocked() {
 		}
 		first := g.foreground.Front()
 		if first == nil || first.Value.(writerWaiter).sequence > g.foregroundThrough {
-			queue = &g.background
-			g.foregroundThrough = 0
+			// The background's turn. An index build is passed over while
+			// any foreground writer waits, idlePromoteAfter times at most;
+			// without another background writer the turn goes to the
+			// foreground.
+			for e := g.background.Front(); e != nil; e = e.Next() {
+				idle := e.Value.(writerWaiter).idle
+				if !idle || g.foreground.Len() == 0 || g.idlePasses >= idlePromoteAfter {
+					if idle {
+						if g.foreground.Len() != 0 {
+							g.indexBuilds.promoted.Add(1)
+						}
+						g.idlePasses = 0
+					}
+					queue, next = &g.background, e
+					g.foregroundThrough = 0
+					break
+				}
+				// An index build gives way to the foreground writer
+				// that waits: count it, and who took the turn.
+				g.idlePasses++
+				g.indexBuilds.passedOver.Add(1)
+				censusPassedOver(g.foreground.Front().Value.(writerWaiter).origin)
+			}
 		}
 	}
-	if first := queue.Front(); first != nil {
-		waiter := queue.Remove(first).(writerWaiter)
+	if next == nil {
+		next = queue.Front()
+	}
+	if next != nil {
+		waiter := queue.Remove(next).(writerWaiter)
 		close(waiter.ready)
 		return
 	}
@@ -489,31 +776,39 @@ func (g *writeGate) handoffLocked() {
 // runs under its own write lock: this process's writers then queue on the
 // gate, in order, for up to until, instead of failing on busy_timeout
 // after 10 s. release ends the pause.
-func (g *writeGate) pause(ctx context.Context, until time.Time) (release func(), err error) {
+func (g *writeGate) pause(ctx context.Context, until time.Time, foreground func()) (release func(), err error) {
 	if err := g.acquire(WithSQLiteWriterTurn(ctx)); err != nil {
 		return nil, err
 	}
 	g.mu.Lock()
 	g.pausedUntil = until
+	g.pauseForeground = foreground
+	waiting := g.foreground.Len() != 0
 	g.mu.Unlock()
+	if waiting && foreground != nil {
+		foreground()
+	}
 	return func() {
 		g.mu.Lock()
 		g.pausedUntil = time.Time{}
+		g.pauseForeground = nil
 		g.mu.Unlock()
 		g.release()
 	}, nil
 }
 
-// A foreground writer requests cancellation, but the index still owns the
-// gate until SQLite finishes commit or rollback and the usual handoff runs.
-func (g *writeGate) yieldIndexLocked() {
-	if g.yieldIndex != nil {
-		g.yieldIndex(ErrWriteGateBusy)
-		g.yieldIndex = nil
+// holdIndexBuild notes the class of the turn just taken: whether it is an
+// index build's, for the writers that queue behind it, and for a census.
+func (g *writeGate) holdIndexBuild(ctx context.Context, background, indexBuild bool) {
+	if indexBuild {
+		g.mu.Lock()
+		g.holderIndexBuild = true
+		g.mu.Unlock()
 	}
+	censusTurn(ctx, background, indexBuild)
 }
 
-func (g *writeGate) held(yield context.CancelCauseFunc) {
+func (g *writeGate) held(chunk bool) {
 	var pcs [32]uintptr
 	n := runtime.Callers(3, pcs[:])
 	frames := runtime.CallersFrames(pcs[:n])
@@ -535,13 +830,7 @@ func (g *writeGate) held(yield context.CancelCauseFunc) {
 	id, _, _ := bytes.Cut(header[:nHeader], []byte(" ["))
 	started := time.Now()
 	g.mu.Lock()
-	g.yieldIndex = yield
-	// A writer can enqueue before the new holder publishes the hook.
-	// A fairness round can also hand off to us with foreground queued.
-	if g.foreground.Len() != 0 {
-		g.yieldIndexLocked()
-	}
-	g.holder, g.started = label, started
+	g.holder, g.started, g.holderChunk = label, started, chunk
 	g.watchdog = time.AfterFunc(writerStallThreshold, func() {
 		g.logStall(label, started, string(id), pcs[:n])
 	})
@@ -611,23 +900,58 @@ func (g *writeGate) extendHeld(until time.Time) {
 	g.mu.Unlock()
 }
 
-func (g *writeGate) release() {
+func (g *writeGate) release() { g.releaseTurn(true) }
+
+// releaseTurn ends the holder's turn. After a chunk's turn, and after any
+// turn while chunk turns are held, it measures the WAL before the next
+// writer goes: a chunk that left it over its budget begins a hold, and a
+// turn that finds it within budget again ends one (see wal_hold.go). wake
+// tells the reclaimer that a writer has finished. The reclaimer's own
+// fenced truncate passes false: its work is never its own event.
+func (g *writeGate) releaseTurn(wake bool) {
+	g.mu.Lock()
+	chunk, holding, truncated := g.holderChunk, g.walHold != nil, g.walTruncated
+	g.walTruncated = false
+	g.mu.Unlock()
+	// The holder still has the turn: no writer of this process adds to the
+	// WAL between this measure and the handoff. A turn that truncated the
+	// WAL left it empty, which a WAL that cannot be measured needs to know.
+	var size int64
+	var sizeErr error
+	if chunk || holding {
+		size, sizeErr = g.walSize()
+		if sizeErr != nil && truncated {
+			size, sizeErr = 0, nil
+		}
+	}
 	g.mu.Lock()
 	label, started := g.holder, g.started
 	if g.watchdog != nil {
 		g.watchdog.Stop()
 		g.watchdog = nil
 	}
-	g.holder, g.started = "", time.Time{}
-	g.yieldIndex = nil
+	g.holder, g.started, g.holderChunk, g.holderIndexBuild = "", time.Time{}, false, false
 	g.pausedUntil = time.Time{}
+	var report func()
+	if chunk || holding {
+		report = g.settleWALLocked(size, sizeErr, chunk)
+	}
+	// A hold that this release began needs no event: its reclaimer starts
+	// with an attempt of its own.
+	wake = wake && holding && g.walHold != nil
 	g.handoffLocked()
 	g.mu.Unlock()
+	if report != nil {
+		report()
+	}
+	if wake {
+		g.kickReclaim()
+	}
 	if started.IsZero() {
 		return
 	}
 	elapsed := time.Since(started)
-	writeGateHolds.add(elapsed)
+	writeGateHolds.add(label, elapsed)
 	if elapsed >= time.Second {
 		storeLog().Warn("sqlite writer held", "holder", label, "duration", elapsed)
 	} else if elapsed >= 50*time.Millisecond && debuggate.Enabled(context.Background(), slog.Default()) {
@@ -650,11 +974,14 @@ var writeGateHolds gateHoldStats
 type gateHoldStats struct {
 	mu sync.Mutex
 	s  WriteGateHolds
+	// samples, while a benchmark records them, is every hold's duration
+	// by holder (RecordWriteGateHoldSamples).
+	samples map[string][]time.Duration
 }
 
 var gateHoldBounds = [5]time.Duration{time.Millisecond, 5 * time.Millisecond, 20 * time.Millisecond, 100 * time.Millisecond, time.Second}
 
-func (g *gateHoldStats) add(d time.Duration) {
+func (g *gateHoldStats) add(holder string, d time.Duration) {
 	b := len(gateHoldBounds)
 	for i, bound := range gateHoldBounds {
 		if d < bound {
@@ -667,7 +994,34 @@ func (g *gateHoldStats) add(d time.Duration) {
 	g.s.Held += d
 	g.s.Max = max(g.s.Max, d)
 	g.s.Buckets[b]++
+	if g.samples != nil {
+		g.samples[holder] = append(g.samples[holder], d)
+	}
 	g.mu.Unlock()
+}
+
+// RecordWriteGateHoldSamples starts (on) or stops keeping every hold's
+// duration by holder, for benchmarks that report percentiles. Starting
+// drops the samples kept so far.
+func RecordWriteGateHoldSamples(on bool) {
+	writeGateHolds.mu.Lock()
+	writeGateHolds.samples = nil
+	if on {
+		writeGateHolds.samples = map[string][]time.Duration{}
+	}
+	writeGateHolds.mu.Unlock()
+}
+
+// WriteGateHoldSamples returns the holds recorded since
+// RecordWriteGateHoldSamples, by holder (the function that took the turn).
+func WriteGateHoldSamples() map[string][]time.Duration {
+	writeGateHolds.mu.Lock()
+	defer writeGateHolds.mu.Unlock()
+	out := make(map[string][]time.Duration, len(writeGateHolds.samples))
+	for k, v := range writeGateHolds.samples {
+		out[k] = slices.Clone(v)
+	}
+	return out
 }
 
 // ResetWriteGateHolds starts the counts again.
@@ -689,14 +1043,23 @@ func writes(query string) bool {
 	return classifySQL(query, false)&sqliteWriter != 0
 }
 
-// gatedTx releases the gate when its transaction ends.
+// gatedTx is a write transaction. It runs the connection's queued commit
+// work before it commits, and releases the gate when it ends.
 type gatedTx struct {
 	driver.Tx
 	conn *stmtConn
+	// ctx is the context the transaction began with; database/sql gives
+	// Commit none.
+	ctx context.Context
 }
 
 func (t gatedTx) Commit() error {
 	defer t.conn.endTx()
+	if err := t.conn.commitWork(t.ctx); err != nil {
+		// The rows are not committed without their maintenance.
+		_ = t.Tx.Rollback()
+		return t.conn.observeIO(err)
+	}
 	return t.conn.txGate.observeIO(t.Tx.Commit())
 }
 
@@ -709,12 +1072,23 @@ func (t gatedTx) Rollback() error {
 // (INSERT ... RETURNING).
 type gatedRows struct {
 	rowsExtras
+	// release ends the query's turn; nil when it took none (only the
+	// commit work keeps the rows here).
 	release func()
-	once    sync.Once
+	// finish runs the commit work the query queued; see beginWork.
+	finish func(error) error
+	once   sync.Once
 }
 
 func (r *gatedRows) Close() error {
 	err := r.Rows.Close()
-	r.once.Do(r.release)
+	r.once.Do(func() {
+		if r.finish != nil {
+			err = r.finish(err)
+		}
+		if r.release != nil {
+			r.release()
+		}
+	})
 	return err
 }

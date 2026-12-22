@@ -1,6 +1,6 @@
 # Ether on Kubernetes
 
-This chart packages the v0.3.5 deployment runtime. Use an image that implements
+This chart needs the deployment runtime from v0.3.5 or newer. Use an image that implements
 `ETHER_DEPLOYMENT_FILE`, role isolation, authenticated private transport and the
 probe/drain contract below. Older Ether images are incompatible. The integration
 runtime composes server,
@@ -41,7 +41,8 @@ its CA is private. Database TLS roots and Ether's private transport roots are
 independent. The chart does not configure an external database or provision its
 CA. Use a direct database connection or a session-mode pool: bootstrap/migrations
 use PostgreSQL **session** advisory locks, so transaction-mode pooling is unsafe.
-Budget database connections for all pool replicas and migrations.
+Include all role replicas and any overlapping replacements in the
+[PostgreSQL connection budget](install.md#budget-postgresql-connections).
 
 `cluster-key` must be exactly 32 raw random bytes, not base64 text, a hex string,
 or a PEM file. `ca.key` is an independent PKCS8 Ed25519 issuer private key;

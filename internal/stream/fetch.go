@@ -86,6 +86,11 @@ type flight struct {
 	// is closed.
 	putErr error
 
+	// article is this flight's entry in Engine.articleFlights when indexed.
+	// Guarded by Engine.mu.
+	article articleRef
+	indexed bool
+
 	liveWaiters int
 	liveCtx     context.Context
 	liveCancel  context.CancelFunc
@@ -122,6 +127,8 @@ type fetchOpts struct {
 	onMissing        func() bool           // speculative caller found a gap, before repair
 	cacheID          string                // release ID for the disk cache; "" = don't use it
 	meter            *deliveryMeter        // the source this fetch delivers for; nil = none
+	tally            *sessionTally         // the playback session a provider fetch is for; nil = none
+	reader           *sessionTally         // the playback session whose read this is; counts what it obtains
 	afterJump        bool                  // let a forward jump bypass the stream wait on a raised flight
 	opening          *openingArticle       // bounded descriptor-prefix read of this exact article
 	prefix           *articlePrefix        // a live flight this fetch starts publishes its decoded prefix here
@@ -137,6 +144,7 @@ type fetchOpts struct {
 	deferObserve bool // readFile observes assembled segments in file order
 	noRepair     bool // dependency reads must never recursively enter repair
 	noHot        bool // don't fill the hot buffer (background prefetch)
+	hedged       bool // a live read already waited out the hedge delay on a lower lane
 	// drain keeps a slot charged through persistence if the waiter started
 	// the flight or is its last waiter. Other waiters may still use the data.
 	drain bool
@@ -150,11 +158,15 @@ func (e *Engine) segmentRaw(ctx context.Context, rel *release, pf *postedFile, i
 		prio = core.PriorityPrefetch
 		fo.burstUntil = time.Time{}
 	}
-	if prio == core.PriorityLive {
-		independent := false
-		if seg, handled, err := e.hedgeSpeculative(ctx, rel, pf, i, fo, &independent); handled {
+hedge:
+	if prio == core.PriorityLive && !fo.hedged {
+		independent, waited := false, false
+		if seg, handled, err := e.hedgeSpeculative(ctx, rel, pf, i, fo, &independent, &waited); handled {
 			return seg, err
 		}
+		// After waiting out the hedge delay on a slower read-ahead copy, the
+		// live read fetches its own (only then, never by racing one).
+		fo.hedged = waited
 		if independent {
 			ctx = core.WithIndependentUsenetLive(ctx)
 		}
@@ -162,8 +174,15 @@ func (e *Engine) segmentRaw(ctx context.Context, rel *release, pf *postedFile, i
 			e.testHook(hookAfterHedge, prio)
 		}
 	}
+	// Another listing of the same posting may be fetching this article.
+	if seg, handled, err := e.joinListingFlight(ctx, rel, pf, i, prio, fo); handled {
+		return seg, err
+	}
 	for {
 		seg, abandoned, err := e.segmentOnce(ctx, rel, pf, i, prio, fo)
+		if errors.Is(err, errLowerFlight) {
+			goto hedge // a read-ahead copy started meanwhile: wait on it
+		}
 		if !abandoned {
 			return seg, err
 		}
@@ -180,6 +199,9 @@ func (e *Engine) segmentOnce(ctx context.Context, rel *release, pf *postedFile, 
 		return nil, false, err
 	}
 	id := pf.msgID(i)
+	// The file's identity indexes the flight under e.mu below; hash the
+	// article list (once per file) before taking the lock.
+	pf.identity()
 
 	key := segKey{rel.digest, pf.cacheSlot(i)}
 	if seg, ok := e.hot.get(key); ok {
@@ -222,7 +244,7 @@ func (e *Engine) segmentOnce(ctx context.Context, rel *release, pf *postedFile, 
 		e.learnHot(rel, pf, i, seg)
 		return seg, false, nil
 	}
-	if p := e.persisting[persistKey{key, fo.cacheID}]; p != nil && p.settled && !fo.noHot {
+	if p := e.persisting[persistKey{key, fo.cacheID}]; p != nil && !fo.noHot {
 		e.mu.Unlock()
 		e.learnHot(rel, pf, i, p.seg)
 		return p.seg, false, nil
@@ -259,6 +281,13 @@ func (e *Engine) segmentOnce(ctx context.Context, rel *release, pf *postedFile, 
 			return nil, false, ctx.Err()
 		}
 	}
+	if !joined && prio == core.PriorityLive && !fo.hedged && e.lowerFlightLocked(key, fo) != nil {
+		// A read-ahead copy registered after this read's hedge check. The
+		// check and the new flight are decided under one lock hold, so a
+		// read and its read-ahead never both fetch the article.
+		e.mu.Unlock()
+		return nil, true, errLowerFlight
+	}
 	if joined {
 		if prio != core.PriorityLive && fl.backoffErr != nil {
 			berr := fl.backoffErr
@@ -280,6 +309,11 @@ func (e *Engine) segmentOnce(ctx context.Context, rel *release, pf *postedFile, 
 		parent := core.WithStreamKey(core.InheritBackground(e.ctx, ctx), core.StreamKey(ctx))
 		if core.IsUsenetCacheFill(ctx) {
 			parent = core.WithUsenetCacheFill(parent)
+		}
+		// The race for an opening article must survive the shared fetch's
+		// own context; a marked reader joining an unmarked flight gets none.
+		if core.IsStartupArticle(ctx) {
+			parent = core.WithStartupArticle(parent)
 		}
 		if prio == core.PriorityPrefetch && core.InterruptiblePrefetch(ctx) {
 			parent = core.WithInterruptiblePrefetch(parent)
@@ -337,6 +371,7 @@ func (e *Engine) segmentOnce(ctx context.Context, rel *release, pf *postedFile, 
 			}
 		}
 		e.flights[fkey] = fl
+		e.indexArticleFlightLocked(fl, fkey, pf, i)
 		rel.refs++ // pin this untrimmed instance through hot and disk publication
 		e.wg.Add(1)
 		fctx = core.WithSourceProgress(fctx, &core.SourceProgress{Received: fl.transfer.Receive})
@@ -465,7 +500,27 @@ func (e *Engine) setFlightBackoff(fl *flight, err error) {
 // window, saving a duplicate article without sacrificing a reserved live lane.
 const liveHedgeDelay = 250 * time.Millisecond
 
-func (e *Engine) hedgeSpeculative(ctx context.Context, rel *release, pf *postedFile, i int, fo fetchOpts, independent *bool) (*segData, bool, error) {
+// lowerFlightLocked returns the read-ahead or prefetch flight for key that a
+// live read waits on (for up to the hedge delay) instead of fetching the
+// article itself, or nil. e.mu must be held.
+func (e *Engine) lowerFlightLocked(key segKey, fo fetchOpts) *flight {
+	for p := core.PriorityReadahead; p <= core.PriorityPrefetch; p++ {
+		if fl := e.flights[flightKey{key, p}]; fl != nil && fl.waiters > 0 {
+			if fo.afterJump && fl.raised && !fl.encoderWarm && !fl.decodedClosed {
+				// Let the provider race a pipeline tail against the next
+				// live socket immediately. The stream's ordinary hedge
+				// delay would otherwise hide a free socket for up to 250 ms.
+				return nil
+			}
+			return fl
+		}
+	}
+	return nil
+}
+
+// hedgeSpeculative waits, for up to the hedge delay, on a read-ahead or
+// prefetch flight already fetching slot i. waited reports that it found one.
+func (e *Engine) hedgeSpeculative(ctx context.Context, rel *release, pf *postedFile, i int, fo fetchOpts, independent, waited *bool) (*segData, bool, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, true, err
 	}
@@ -485,20 +540,12 @@ func (e *Engine) hedgeSpeculative(ctx context.Context, rel *release, pf *postedF
 		e.mu.Unlock()
 		return nil, false, nil
 	}
-	var lower *flight
-	for p := core.PriorityReadahead; p <= core.PriorityPrefetch; p++ {
-		if fl := e.flights[flightKey{key, p}]; fl != nil && fl.waiters > 0 {
-			lower = fl
-			break
-		}
-	}
-	if lower == nil || (fo.afterJump && lower.raised && !lower.encoderWarm && !lower.decodedClosed) {
-		// Let the provider race a pipeline tail against the next live
-		// socket immediately. The stream's ordinary hedge delay would
-		// otherwise hide a free socket for up to 250 ms.
+	lower := e.lowerFlightLocked(key, fo)
+	if lower == nil {
 		e.mu.Unlock()
 		return nil, false, nil
 	}
+	*waited = true
 	lower.waiters++
 	releaseDemand := lower.promoteWarm(ctx)
 	e.mu.Unlock()
@@ -660,8 +707,9 @@ type persisting struct {
 	seg  *segData
 	from *flight // the flight that registered it
 	n    int     // disk writes in progress for the key
-	// settled: its flight was raised or settled another. Only then do
-	// readers take it; otherwise only a raised grant does.
+	// settled: its flight was raised or settled another. Any reader of the
+	// namespace takes the article while it is written, so a read that the
+	// hot buffer no longer serves does not fetch it a second time.
 	settled bool
 }
 
@@ -674,6 +722,10 @@ const (
 	hookAfterPublish                   // a fetch has published its result
 	hookSettledWait                    // a settled flight waits for the winner's disk write
 )
+
+// errLowerFlight sends a live read back to wait on a read-ahead or prefetch
+// copy of its article that started after its hedge check.
+var errLowerFlight = errors.New("stream: a lower lane is fetching the article")
 
 // errFlightAbandoned is published by a fetch that ended without a result.
 var errFlightAbandoned = errors.New("stream: segment fetch ended without a result")
@@ -698,6 +750,7 @@ func (e *Engine) closeFlightLocked(fl *flight, key flightKey) {
 	if e.flights[key] == fl {
 		delete(e.flights, key)
 	}
+	e.forgetArticleFlightLocked(fl)
 	e.publishLocked(fl, nil, errFlightAbandoned)
 	if !fl.doneClosed {
 		fl.doneClosed = true
@@ -893,6 +946,16 @@ func (e *Engine) loadFlight(ctx context.Context, fl *flight, pf *postedFile, i i
 			e.cacheHits.Add(1)
 			return seg, true, nil
 		}
+		// Another indexer's listing of the same posting may hold it.
+		if seg, ok := e.sharedFileSegment(ctx, fo.cacheID, pf, i); ok {
+			e.cacheHits.Add(1)
+			return seg, true, nil
+		}
+	}
+	// A flight settled by another lane while it looked in the cache (its
+	// context canceled, so the lookup missed) asks no provider.
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
 	}
 	if admit := core.UsenetRead(ctx); admit != nil {
 		if err := admit(ctx); err != nil {
@@ -925,6 +988,8 @@ func (e *Engine) loadFlight(ctx context.Context, fl *flight, pf *postedFile, i i
 		data, part, err := e.bodyPart(ctx, pf, i, id, prio, fo)
 		if err == nil {
 			seg, err := e.normalize(pf, i, data, part)
+			seg.tag(id)
+			fo.tally.fetchedSlot(pf, i, seg)
 			return seg, false, err
 		}
 		if prio == core.PriorityLive && fl != nil {
@@ -950,6 +1015,8 @@ func (e *Engine) loadFlight(ctx context.Context, fl *flight, pf *postedFile, i i
 					data, part, err = e.bodyPart(ctx, pf, i, id, prio, fo)
 					if err == nil {
 						seg, nerr := e.normalize(pf, i, data, part)
+						seg.tag(id)
+						fo.tally.fetchedSlot(pf, i, seg)
 						return seg, false, nerr
 					}
 					if !bw.IsProviderBackoff(err) {
@@ -1113,6 +1180,8 @@ func (e *Engine) loadAlternate(ctx context.Context, pf *postedFile, i int, prio 
 			continue
 		}
 		seg, err := e.normalize(pf, i, data, part)
+		seg.tag(alt)
+		fo.tally.fetchedSlot(pf, i, seg)
 		if err != nil || !pf.fitsSlot(i, seg) {
 			if debuggate.Enabled(ctx, e.log) {
 				e.log.Debug("repost article does not match its part", "part", i+1, "outcome", logredact.ErrorKind(err))
@@ -1235,10 +1304,14 @@ func (e *Engine) normalize(pf *postedFile, i int, data []byte, part core.Article
 // position in the posted file without the article.
 //
 //	"ETS4" | begin u64 | fileSize u64 | total u32 | nameLen u16 | flags u8 | name | data
+//	"ETS6" | begin u64 | fileSize u64 | total u32 | nameLen u16 | flags u8 | article u64 | name | data
 //
 // Multi-article repaired spans use ETS5 so older binaries ignore those entries.
+// ETS6 adds the article tag (segData.article) of the message the bytes came
+// from; older binaries ignore those entries too.
 const (
 	segMagic            = "ETS4"
+	taggedSegMagic      = "ETS6"
 	repairedSegMagic    = "ETS5"
 	oldSegMagic         = "ETS2"
 	oldRepairedSegMagic = "ETS3"
@@ -1248,7 +1321,16 @@ func encodeSegment(s *segData) []byte {
 	return append(appendSegmentHeader(make([]byte, 0, segmentHeaderSize(s)+len(s.data)), s), s.data...)
 }
 
-func segmentHeaderSize(s *segData) int { return 4 + 8 + 8 + 4 + 2 + 1 + min(len(s.name), 1024) }
+func segmentHeaderSize(s *segData) int {
+	n := 4 + 8 + 8 + 4 + 2 + 1 + min(len(s.name), 1024)
+	if s.tagged() {
+		n += 8
+	}
+	return n
+}
+
+// tagged reports whether s is written with its article tag.
+func (s *segData) tagged() bool { return s.article != 0 && !s.repairedSpan }
 
 // appendSegmentHeader appends everything that precedes the data.
 func appendSegmentHeader(b []byte, s *segData) []byte {
@@ -1267,12 +1349,18 @@ func appendSegmentHeader(b []byte, s *segData) []byte {
 	if s.untrustedMeta {
 		flags |= 4
 	}
+	if s.tagged() {
+		magic = taggedSegMagic
+	}
 	b = append(b, magic...)
 	b = binary.LittleEndian.AppendUint64(b, uint64(s.begin))
 	b = binary.LittleEndian.AppendUint64(b, uint64(s.fileSize))
 	b = binary.LittleEndian.AppendUint32(b, uint32(s.total))
 	b = binary.LittleEndian.AppendUint16(b, uint16(len(name)))
 	b = append(b, flags)
+	if s.tagged() {
+		b = binary.LittleEndian.AppendUint64(b, s.article)
+	}
 	return append(b, name...)
 }
 
@@ -1363,9 +1451,13 @@ func decodeSegment(b []byte) (*segData, bool) {
 		return nil, false
 	}
 	hasUntrustedFlag := false
+	head := 27
 	switch string(b[:4]) {
 	case segMagic, repairedSegMagic:
 		hasUntrustedFlag = true
+	case taggedSegMagic:
+		hasUntrustedFlag = true
+		head += 8
 	case oldSegMagic, oldRepairedSegMagic:
 	default:
 		return nil, false
@@ -1374,10 +1466,17 @@ func decodeSegment(b []byte) (*segData, bool) {
 	size := int64(binary.LittleEndian.Uint64(b[12:]))
 	total := int(binary.LittleEndian.Uint32(b[20:]))
 	nl := int(binary.LittleEndian.Uint16(b[24:]))
-	if begin < 0 || size < 0 || 27+nl > len(b) || begin >= math.MaxInt64-int64(len(b)-(27+nl)) {
+	if begin < 0 || size < 0 || head+nl > len(b) || begin >= math.MaxInt64-int64(len(b)-(head+nl)) {
 		return nil, false
 	}
-	return &segData{begin: begin, fileSize: size, total: total, name: string(b[27 : 27+nl]), data: b[27+nl:], rangeExact: b[26]&1 != 0, repairedSpan: b[26]&2 != 0, untrustedMeta: hasUntrustedFlag && b[26]&4 != 0}, true
+	seg := &segData{begin: begin, fileSize: size, total: total, name: string(b[head : head+nl]), data: b[head+nl:], rangeExact: b[26]&1 != 0, repairedSpan: b[26]&2 != 0, untrustedMeta: hasUntrustedFlag && b[26]&4 != 0}
+	if head > 27 {
+		if seg.repairedSpan {
+			return nil, false
+		}
+		seg.article = binary.LittleEndian.Uint64(b[27:])
+	}
+	return seg, true
 }
 
 // readFile fills p from posted file pf at off, fetching the covering
@@ -1535,6 +1634,7 @@ func (e *Engine) readFile(ctx context.Context, rel *release, pf *postedFile, p [
 		} else {
 			c = copy(p[n:], seg.data[cur-seg.begin:])
 		}
+		fo.reader.obtained(pf, i, seg, c)
 		n += c
 		cur += int64(c)
 	}

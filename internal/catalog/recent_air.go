@@ -98,10 +98,9 @@ func (c *Catalog) recentMovieKeys(ctx context.Context, now int64, exclude []core
 		args = append(args, f.HiddenMovieSeq, f.HiddenMovieSeq)
 	}
 	if f.DigitalDiscovery && f.HiddenMovieSeq == 0 {
-		digital, digitalArgs := digitalEvidenceSQL("catalog_titles", f, time.Unix(now, 0).UTC())
-		args = append(args, int64(core.LocalKey(0)), int64(core.LocalKey(0))+1000000000000000)
+		digital, digitalArgs := c.digitalDiscoverySQL("catalog_titles", f, time.Unix(now, 0).UTC(), now)
 		args = append(args, digitalArgs...)
-		notIn += " AND ((key>=? AND key<?) OR " + digital + ")"
+		notIn += " AND " + digital
 	}
 	// A very long list would pass the statement's variable limit; the
 	// caller still filters, so the window only fills slower.
@@ -206,7 +205,7 @@ func scanAirKeys(rows interface {
 func (c *Catalog) LatestGroupedBrowse(ctx context.Context, f core.Filter, limit int) ([]core.Title, error) {
 	now := c.now().Unix()
 	f.KnownAddedDate = false // An aired episode is the date source for this feed.
-	conditions, rootArgs, err := c.browseConditions(f, true, browseAllTiers, c.config(), now, false, f.IncludeKeys != nil, nil)
+	conditions, rootArgs, err := c.browseConditions(ctx, f, true, browseAllTiers, c.config(), now, false, f.IncludeKeys != nil, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -215,7 +214,7 @@ func (c *Catalog) LatestGroupedBrowse(ctx context.Context, f core.Filter, limit 
 		conditions = append(conditions, gate)
 		rootArgs = append(rootArgs, gateArgs...)
 	}
-	rules, ruleArgs := c.browseViewerRules(f)
+	rules, ruleArgs := c.browseViewerRules(ctx, f)
 	conditions = append(conditions, rules...)
 	rootArgs = append(rootArgs, ruleArgs...)
 	leaf := "x.type='episode' AND x.adult=0 AND x.release_known=1 AND x.released_ts<=?"

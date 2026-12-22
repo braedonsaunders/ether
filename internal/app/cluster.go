@@ -55,7 +55,7 @@ func (a *App) buildCluster(dialect store.Dialect) error {
 	a.peers = &peerSet{}
 	a.egress = &egressIP{}
 	if dialect != store.Postgres || a.dbConfig.Mode == config.DatabaseModeStandalone {
-		a.cluster = cluster.NewSolo(local, log)
+		a.cluster = a.installCluster(cluster.NewSolo(local, log))
 		return nil
 	}
 	a.clusterFatal = make(chan error, 1)
@@ -80,12 +80,23 @@ func (a *App) buildCluster(dialect store.Dialect) error {
 	if err != nil {
 		return err
 	}
-	a.cluster = pg
+	a.cluster = a.installCluster(pg)
 	// Registered after the database closer, so it runs first: leave the
 	// cluster (drop the heartbeat row, release leadership) while the
 	// database is still open.
 	a.closers = append(a.closers, func() { _ = pg.Close() })
 	return nil
+}
+
+// installCluster is the one place a.cluster is chosen. It is set once,
+// before anything that reads it (handlers, problem watchers, leader work)
+// starts, and never replaced afterwards, so readers need no lock. A test
+// fixture may stand in for the runtime here, never later.
+func (a *App) installCluster(c cluster.Cluster) cluster.Cluster {
+	if a.opts.fixtureCluster != nil {
+		return a.opts.fixtureCluster(c)
+	}
+	return c
 }
 
 // clusterStartRetryMin / Max bound the backoff while joining the cluster
@@ -191,7 +202,7 @@ func (a *App) nodeCaps() cluster.Caps {
 		caps.VideoTranscoding = "off"
 	}
 	if a.transcoder != nil {
-		caps.Transcode, caps.HWAccel = true, a.transcoder.HWAccel().Name
+		caps.Transcode, caps.HWAccel = true, a.transcoder.CurrentHWAccel().Name
 		caps.HardwareDevices = a.transcoder.HardwareDevices()
 		caps.HardwareEncoderWorking = a.transcoder.WorkingHardwareEncoder()
 	}
@@ -203,10 +214,14 @@ func (a *App) nodeCaps() cluster.Caps {
 			caps.HardwareEncoderWorking = a.deployment.encoder.WorkingHardwareEncoder()
 		}
 	}
-	if cfg.Server.NodeRoles.Has(config.RoleLiveTV) && a.livetv != nil && a.liveTVWorkAllowed() {
+	// Every node serving Live TV says so, including full servers standing in
+	// for an unavailable dedicated node. Requests are only ever sent to a
+	// node with the Live TV role (findLiveTVWorker).
+	if a.livetv != nil && a.clustered() && a.liveTVWorkAllowed() {
 		caps.LiveTVWorker = true
 		caps.LiveTVSessions, caps.LiveTVRecordings = a.livetv.ActiveWork()
 	}
+	caps.LiveTVWaiting = a.liveTVLockWait.Load()
 	caps.Diagnostics = a.nodeDiagnostics()
 	if a.onair != nil {
 		caps.OnAirAssets = onair.AssetFilesVersion
@@ -313,12 +328,13 @@ func (a *App) watchMembers(ctx context.Context, epoch int64) {
 	defer t.Stop()
 	statusTick := time.NewTicker(2 * time.Second)
 	defer statusTick.Stop()
+	var snapshot remoteSnapshot
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-statusTick.C:
-			a.writeRemoteSnapshot(ctx, epoch)
+			a.writeRemoteSnapshot(ctx, epoch, &snapshot)
 			continue
 		case <-t.C:
 		case <-poke:
@@ -389,9 +405,12 @@ func (a *App) clusterHandler() http.Handler {
 		}
 		st.Nodes = nodes
 		if a.clustered() && a.cfg != nil {
-			id := a.cfg.Get().LiveTV.NodeID
-			worker, available := findLiveTVWorker(nodes, id, false)
-			st.LiveTV = &clusterLiveTVStatus{NodeID: id, Available: available, Sessions: worker.Caps.LiveTVSessions, Recordings: worker.Caps.LiveTVRecordings}
+			placement := describeLiveTVPlacement(nodes, a.cfg.Get().LiveTV.NodeID, time.Now())
+			if err != nil {
+				// Without membership nothing is known about placement.
+				placement = clusterLiveTVStatus{NodeID: placement.NodeID, ServedBy: []string{}, State: "unknown"}
+			}
+			st.LiveTV = &placement
 		}
 		if st.Nodes == nil {
 			st.Nodes = []cluster.Node{}

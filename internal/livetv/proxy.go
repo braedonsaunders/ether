@@ -161,8 +161,8 @@ func (s *Service) ServeResource(w http.ResponseWriter, r *http.Request, id, key 
 		return
 	}
 	if shared {
-		if key == transcode.InitSegmentName {
-			s.serveBroadcastInit(w, r, ss)
+		if _, ok := deliveryInitNumber(key); ok {
+			s.serveBroadcastInit(w, r, ss, key)
 			return
 		}
 		writeStreamError(w, core.ErrNotFound)

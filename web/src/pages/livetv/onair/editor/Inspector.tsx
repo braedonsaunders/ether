@@ -4,6 +4,7 @@ import { useEffect, useState } from "react";
 import { Button, Input, Select, Textarea, Popover } from "@braedonsaunders/appkit-ui";
 import { Link2, Plus, SlidersHorizontal, Type, Layers, Volume2, Minus } from "lucide-react";
 import { InspectorSection, ScrubNumber } from "../../../../components/studio";
+import { NativeColorPicker } from "../../../../components/ColorPicker";
 import { t } from "../../../../i18n";
 import {
   studio,
@@ -382,22 +383,22 @@ export function Inspector(p: {
     const g = raw && typeof raw === "object" && "stops" in raw ? raw : undefined;
     return (
       <div className="space-y-2">
-        <div className="flex h-9 items-center gap-2 rounded-md border border-border bg-bg-subtle px-2">
-          <input
-            type="color"
-            className="h-5 w-5 shrink-0 cursor-pointer overflow-hidden rounded border-0 bg-transparent p-0"
-            aria-label={t("Choose {field}", { field: label })}
+        <div className="flex min-w-0 items-center gap-2">
+          <NativeColorPicker
+            label={label}
+            ariaLabel={t("Choose {field}", { field: label })}
+            className="max-w-[45%]"
             value={/^#[\da-f]{6}$/i.test(value) ? value : "#ffffff"}
-            onChange={(e) => set(key, e.target.value)}
+            onChange={(next) => set(key, next)}
           />
-          <span className="w-10 text-[10px] text-fg-muted">{label}</span>
           <Popover
             open={gradient === key}
             onOpenChange={(open) => setGradient(open ? key : "")}
             className="w-64 space-y-3 p-3"
             trigger={
               <button
-                className="min-w-0 flex-1 truncate text-left text-[11px]"
+                type="button"
+                className="h-8 min-w-0 flex-1 truncate rounded-md border border-border bg-bg-subtle px-1.5 text-left text-[11px] hover:bg-surface-hover"
                 onClick={() => setGradient(gradient === key ? "" : key)}
               >
                 {g

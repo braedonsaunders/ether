@@ -31,17 +31,24 @@ INSERT INTO vault_library_stats SELECT 1, (SELECT count(*) FROM vault_library_co
  count(CASE WHEN dead=0 THEN 1 END), COALESCE(sum(CASE WHEN dead=0 THEN len ELSE 0 END),0),
  COALESCE(sum(avoided),0), COALESCE(sum(searches_avoided),0) FROM vault_releases;
 `
-	refresh := func(key string) string {
+	refreshWhen := func(key, gate string) string {
 		return `
  UPDATE vault_library_counts SET (last_used,latest_release)=(
   SELECT last_used,key FROM vault_releases WHERE dead=0
-   AND ` + libraryTitleKey + `=vault_library_counts.title_key ORDER BY last_used DESC,key DESC LIMIT 1
- ) WHERE releases>0 AND title_key=` + key + `
+   AND ` + libraryTitleKey + `=$counts ORDER BY last_used DESC,key DESC LIMIT 1
+ ) WHERE releases>0 AND title_key=` + key + gate + `
   AND EXISTS (SELECT 1 FROM vault_releases WHERE dead=0
-   AND ` + libraryTitleKey + `=vault_library_counts.title_key);
+   AND ` + libraryTitleKey + `=$counts);
 `
 	}
-	rebuildCounts := insertCounts + refresh("vault_library_counts.title_key")
+	refresh := func(key string) string { return refreshWhen(key, "") }
+	// The lookup by title reads every release until vault_library_indexes
+	// builds the title index after the server listens. The triggers skip
+	// it until then; the counts backfill, which runs after that index, sets
+	// every title's latest release. On a table swap's copy the index is not
+	// there yet (store.SQLiteIndexExists).
+	const sqliteIndexed = " AND EXISTS (SELECT 1 FROM sqlite_master WHERE type='index' AND name='vault_library_title' AND tbl_name='vault_releases')"
+	const postgresIndexed = " AND to_regclass('vault_library_title') IS NOT NULL"
 	oldKey := strings.ReplaceAll(titleKeyExpression, "@", "old.")
 	newKey := strings.ReplaceAll(titleKeyExpression, "@", "new.")
 	remove := `
@@ -54,7 +61,7 @@ INSERT INTO vault_library_stats SELECT 1, (SELECT count(*) FROM vault_library_co
  bytes=bytes-CASE WHEN old.dead=0 THEN old.len ELSE 0 END,
  grabs=grabs-old.avoided, searches=searches-old.searches_avoided WHERE id=1;
  DELETE FROM vault_library_counts WHERE title_key=` + oldKey + ` AND releases=0;
-` + refresh(oldKey)
+` + refreshWhen(oldKey, "$indexed")
 	add := `
  INSERT INTO vault_library_counts(title_key,releases) SELECT ` + newKey + `, 1 WHERE new.dead=0
  ON CONFLICT(title_key) DO UPDATE SET releases=vault_library_counts.releases+1;
@@ -65,18 +72,35 @@ INSERT INTO vault_library_stats SELECT 1, (SELECT count(*) FROM vault_library_co
  releases=releases+CASE WHEN new.dead=0 THEN 1 ELSE 0 END,
  bytes=bytes+CASE WHEN new.dead=0 THEN new.len ELSE 0 END,
  grabs=grabs+new.avoided, searches=searches+new.searches_avoided WHERE id=1;
-` + refresh(newKey)
+` + refreshWhen(newKey, "$indexed")
 	unchanged := `old.dead=new.dead AND old.len=new.len AND old.avoided=new.avoided AND old.last_used=new.last_used
  AND old.searches_avoided=new.searches_avoided AND ` + oldKey + `=` + newKey
 
-	store.Register("vault", 12, schema+rebuildCounts+rebuildStats+`
+	// The counts and the totals are filled after the server listens
+	// (library_backfill.go). Until then the totals row does not exist, so the
+	// triggers below leave it alone, and the backfill keeps its own.
+	sqliteAdd, sqliteRemove := strings.ReplaceAll(add, "$indexed", sqliteIndexed), strings.ReplaceAll(remove, "$indexed", sqliteIndexed)
+	sqliteAdd, sqliteRemove = libraryCountsColumn(sqliteAdd, store.SQLite), libraryCountsColumn(sqliteRemove, store.SQLite)
+	add, remove = strings.ReplaceAll(add, "$indexed", postgresIndexed), strings.ReplaceAll(remove, "$indexed", postgresIndexed)
+	add, remove = libraryCountsColumn(add, store.Postgres), libraryCountsColumn(remove, store.Postgres)
+	sqliteTriggers := `
 CREATE TRIGGER vault_library_stats_insert AFTER INSERT ON vault_releases
-BEGIN`+add+`END;
+BEGIN` + sqliteAdd + `END;
 CREATE TRIGGER vault_library_stats_delete AFTER DELETE ON vault_releases
-BEGIN`+remove+`END;
+BEGIN` + sqliteRemove + `END;
 CREATE TRIGGER vault_library_stats_update AFTER UPDATE ON vault_releases
-WHEN NOT (`+unchanged+`) BEGIN`+remove+add+`END;
-`)
+WHEN NOT (` + unchanged + `) BEGIN` + sqliteRemove + sqliteAdd + `END;
+`
+	store.Register("vault", 12, schema+libraryStatsBackfillSchema(store.SQLite)+sqliteTriggers)
+	// Beta 8 wrote the triggers of vault/12 with a lookup by title that
+	// could not use the title index (libraryCountsColumn), so every write
+	// to a release read every release. They are written again here.
+	store.Register("vault", 25, `
+DROP TRIGGER vault_library_stats_insert;
+DROP TRIGGER vault_library_stats_delete;
+DROP TRIGGER vault_library_stats_update;
+`+sqliteTriggers)
+	store.RegisterDialect("vault", 25, store.Postgres, "")
 	postgresFunction := `
 CREATE OR REPLACE FUNCTION vault_update_library_stats() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
@@ -91,10 +115,10 @@ BEGIN
 END;
 $$;
 `
-	store.RegisterDialect("vault", 12, store.Postgres, schema+rebuildCounts+rebuildStats+postgresFunction+`
+	store.RegisterDialect("vault", 12, store.Postgres, schema+postgresFunction+`
 CREATE TRIGGER vault_library_stats_change AFTER INSERT OR UPDATE OR DELETE ON vault_releases
  FOR EACH ROW EXECUTE FUNCTION vault_update_library_stats();
-`)
+`+libraryStatsBackfillSchema(store.Postgres))
 	// PostgreSQL runs row triggers after the whole statement, so a title whose
 	// releases all leave it at once has none left while its count is still
 	// falling. Replace the function on servers that already ran vault/12.
@@ -119,7 +143,8 @@ CREATE TRIGGER vault_library_write_lock BEFORE INSERT OR UPDATE OR DELETE ON vau
 	store.RegisterLocalTable("vault_library_stats")
 	store.RegisterRestore("vault_library_stats", func(context.Context, *sql.Tx) (func(context.Context, *sql.Tx) error, error) {
 		return func(ctx context.Context, tx *sql.Tx) error {
-			for _, query := range []string{"DELETE FROM vault_library_counts", "DELETE FROM vault_library_stats", insertCounts, refresh("vault_library_counts.title_key"), rebuildStats} {
+			for _, query := range []string{"DELETE FROM vault_library_counts", "DELETE FROM vault_library_stats", insertCounts,
+				libraryCountsColumn(refresh("vault_library_counts.title_key"), store.RestoreDialect(ctx)), rebuildStats} {
 				if _, err := tx.ExecContext(ctx, query); err != nil {
 					return err
 				}
@@ -171,4 +196,17 @@ $$;
 CREATE TRIGGER vault_library_stats_insert AFTER INSERT ON vault_releases
  REFERENCING NEW TABLE AS new_releases FOR EACH STATEMENT EXECUTE FUNCTION vault_insert_library_stats();
 `
+}
+
+// libraryCountsColumn writes the title of the vault_library_counts row being
+// updated where query says $counts. On SQLite the column's TEXT affinity
+// would be applied to the title expression it is compared with, and the
+// title index, built on the expression, could not serve the lookup: every
+// release would be read for each title. A unary plus removes the affinity.
+func libraryCountsColumn(query string, d store.Dialect) string {
+	column := "vault_library_counts.title_key"
+	if d == store.SQLite {
+		column = "+" + column
+	}
+	return strings.ReplaceAll(query, "$counts", column)
 }

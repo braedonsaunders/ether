@@ -97,7 +97,7 @@ func (s *Service) SetCluster(node clusterbus.Node) {
 		// Without an installation id the stale sweep keys on the node.
 		s.claims.markStale("", node.NodeID(), s.claimsStart)
 	}
-	if node != nil {
+	if node != nil && s.opts.KeepRemovalNotifyTx == nil {
 		s.startClaimCleanup(node.NodeID())
 	}
 	old.Close()

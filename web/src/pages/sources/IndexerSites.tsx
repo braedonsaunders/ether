@@ -263,6 +263,7 @@ export function SitePicker({
   onPick,
   onInstalled,
   onUpload,
+  onOpenDefinitions,
   inUse,
 }: {
   definitions: SiteDefinition[];
@@ -272,6 +273,8 @@ export function SitePicker({
   onInstalled: () => void;
   /** Upload a definition file, then add it. */
   onUpload: () => void;
+  /** Leave the picker for the Site definitions settings. */
+  onOpenDefinitions?: () => void;
 }) {
   const [query, setQuery] = useState("");
   const [tab, setTab] = useState("installed");
@@ -296,6 +299,27 @@ export function SitePicker({
   useEffect(() => {
     void loadCatalog();
   }, []);
+  // With nothing installed, the source's sites are the only ones to pick.
+  const startOnSource = definitions.length === 0 && (catalog?.length ?? 0) > 0;
+  useEffect(() => {
+    if (startOnSource) setTab("source");
+  }, [startOnSource]);
+  const noSiteList = definitions.length === 0 && catalogState === "none" && (
+    <Alert>
+      <AlertDescription className="space-y-3">
+        <p>
+          {t(
+            "No site list yet. Ether doesn't come with one: add a definitions source you trust in Site definitions, and its sites appear here.",
+          )}
+        </p>
+        {onOpenDefinitions ? (
+          <Button size="sm" variant="outline" onClick={onOpenDefinitions}>
+            {t("Open site definitions")}
+          </Button>
+        ) : null}
+      </AlertDescription>
+    </Alert>
+  );
 
   const q = query.trim().toLowerCase();
   const installed = definitions.filter(
@@ -348,7 +372,9 @@ export function SitePicker({
         ]}
       />
       <section hidden={tab !== "installed"} aria-label={t("Installed sites")} className="space-y-2">
-        {definitions.length === 0 ? (
+        {noSiteList ? (
+          noSiteList
+        ) : definitions.length === 0 ? (
           <p className="text-sm text-fg-muted">
             {tn(0, "{count} definition installed.", "{count} definitions installed.")}
           </p>
@@ -397,7 +423,7 @@ export function SitePicker({
           ) : null}
         </div>
         {catalogState === "none" ? (
-          <p className="text-sm text-fg-muted">{t("Not configured")}</p>
+          noSiteList || <p className="text-sm text-fg-muted">{t("Not configured")}</p>
         ) : catalogState === "error" ? (
           <MutationError error={catalogError} />
         ) : catalogState === "loading" ? (
@@ -517,6 +543,10 @@ export function UploadDrawer({
  * an indexer uses is shown in that indexer's drawer instead, so a site is
  * never listed twice on the page.
  */
+/** Prowlarr's public site list, in the definition format Ether reads. Named as an
+ *  example only: the owner chooses whether to use it. */
+const PROWLARR_DEFINITIONS = "https://github.com/Prowlarr/Indexers/tree/master/definitions/v11";
+
 const SITE_CONNECTIONS: FieldGroup[] = localized(() => [
   {
     title: t("Connections"),
@@ -524,6 +554,10 @@ const SITE_CONNECTIONS: FieldGroup[] = localized(() => [
       {
         key: "definitionsUrl",
         label: t("Definitions source"),
+        help: t(
+          "Where Ether downloads site definitions from. Ether doesn't come with any; Prowlarr's public list works: {url}",
+          { url: PROWLARR_DEFINITIONS },
+        ),
         kind: "url",
         placeholder: "https://…/definitions/",
       },

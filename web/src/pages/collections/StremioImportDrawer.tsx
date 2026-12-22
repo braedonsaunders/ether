@@ -25,6 +25,7 @@ import {
 import { useEffect, useId, useMemo, useState } from "react";
 import { Artwork } from "../../components/Artwork";
 import { Drawer } from "../../components/Drawer";
+import { addonLinksShareOrigin } from "../../components/addons/addons";
 import { ErrorPanel, LoadingRows, MutationError } from "../../components/feedback";
 import { Field, NumberInput, Segmented } from "../../components/fields";
 import { t, tn } from "../../i18n";
@@ -106,13 +107,13 @@ export function StremioImportDrawer({
   );
 
   const [url, setUrl] = useState("");
+  const [lan, setLAN] = useState(false);
   const [preview, setPreview] = useState<AddonCatalogPreview | null>(null);
   const [busy, setBusy] = useState(false);
   const [syncingId, setSyncingId] = useState<string | null>(null);
   const [error, setError] = useState<unknown>(null);
   const [settingUp, setSettingUp] = useState(false);
   const [touched, setTouched] = useState<Record<string, unknown>>({});
-  const [pendingLink, setPendingLink] = useState("");
 
   // Import configuration state
   const [folder, setFolder] = useState("");
@@ -165,7 +166,7 @@ export function StremioImportDrawer({
     setBusy(true);
     setError(null);
     try {
-      const p = await api.previewAddonCatalogImport(req);
+      const p = await api.previewAddonCatalogImport({ ...req, lan: Boolean(req.url) && lan });
       applyPreviewState(p);
     } catch (e) {
       setError(e);
@@ -177,11 +178,11 @@ export function StremioImportDrawer({
   useEffect(() => {
     if (!open) {
       setUrl("");
+      setLAN(false);
       setPreview(null);
       setError(null);
       setSettingUp(false);
       setTouched({});
-      setPendingLink("");
       return;
     }
     if (initialAddonId) {
@@ -189,26 +190,23 @@ export function StremioImportDrawer({
     }
   }, [open, initialAddonId]);
 
-  useEffect(() => {
-    if (!pendingLink) return;
-    setPendingLink("");
-    void inspect({ url: pendingLink });
-  }, [pendingLink]);
-
   // Generic Stremio settings decoder/relay for add-ons requiring configuration first.
   const openConfigure = () =>
     apiFetch<{ page: string }>("/plugins/addons/configure-page", {
       method: "POST",
-      body: JSON.stringify({ url: url.trim() }),
+      body: JSON.stringify({ url: url.trim(), lan }),
     }).then((r) => r.page);
   const live = useLiveForm(openConfigure, open && preview?.configureFirst ? 1 : 0);
 
-  const useConfiguredLink = (link: string) => {
+  const useConfiguredLink = async (link: string) => {
+    if (!addonLinksShareOrigin(url, link)) {
+      throw new Error(t("Use a settings link from the plugin's current address."));
+    }
     setSettingUp(false);
     setTouched({});
     setUrl(link);
     setPreview(null);
-    setPendingLink(link);
+    await inspect({ url: link });
   };
 
   const continueSetup = async () => {
@@ -216,13 +214,15 @@ export function StremioImportDrawer({
     setError(null);
     try {
       const link = await live.commit();
-      if (link) useConfiguredLink(link);
+      if (link) await useConfiguredLink(link);
       else
         setError(
           new Error(
             t("{host} didn't give a link for these settings yet.", { host: preview?.host ?? "" }),
           ),
         );
+    } catch (e) {
+      setError(e);
     } finally {
       setBusy(false);
     }
@@ -281,7 +281,7 @@ export function StremioImportDrawer({
     setError(null);
     try {
       const res = await api.applyAddonCatalogImport({
-        ...(preview.installed ? { addonId: preview.addonId } : { url: url.trim() }),
+        ...(preview.installed ? { addonId: preview.addonId } : { url: url.trim(), lan }),
         folder: folder.trim(),
         nameMode,
         nameAffix: nameAffix.trim(),
@@ -380,7 +380,7 @@ export function StremioImportDrawer({
       host={preview.host ?? ""}
       useLabel={t("Continue")}
       openPage={openConfigure}
-      onUse={async (link) => useConfiguredLink(link)}
+      onUse={useConfiguredLink}
       onClose={() => setSettingUp(false)}
     />
   ) : null;
@@ -484,6 +484,7 @@ export function StremioImportDrawer({
                       className="pl-9"
                       onChange={(e) => {
                         setUrl(e.currentTarget.value);
+                        setLAN(false);
                         setError(null);
                       }}
                       onKeyDown={(e) => {
@@ -496,6 +497,15 @@ export function StremioImportDrawer({
                   </div>
                 </div>
               </Field>
+              <label className="flex items-center gap-2 text-sm">
+                <Switch
+                  checked={lan}
+                  disabled={!url.trim() || busy}
+                  onChange={(e) => setLAN(e.currentTarget.checked)}
+                  aria-label={t("Allow local network address")}
+                />
+                {t("Allow local network address")}
+              </label>
               {error ? <MutationError error={error} /> : null}
             </div>
 

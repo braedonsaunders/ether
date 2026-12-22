@@ -783,6 +783,9 @@ func (s *Service) validateRanked(ctx context.Context, cands []candidate, tr *Tra
 			}
 		},
 		OnReadyWaiting: func(_, ready int, v validation) {
+			if series, _ := ctx.Value(savedSeriesKey{}).(*savedSeriesChecks); series != nil {
+				series.waiting(ready, v)
+			}
 			if !playbackSearch(ctx) {
 				return
 			}
@@ -816,11 +819,7 @@ func (s *Service) validateRanked(ctx context.Context, cands []candidate, tr *Tra
 			ct.Route = strings.TrimPrefix(strings.TrimSpace(ct.Route+"; healthy equivalent backup after preferred source exceeded grace"), "; ")
 			tr.Candidates[cands[outcome.Lead].trace].Attempted = true
 		}
-		if v.healthChecked && !v.healthCached && v.stagedHealth == nil {
-			s.markVerifiedKeys(ctx, s.allVerificationKeys(cands[v.index].rel, v.extraContentKeys...))
-			s.noteStartup(cands[v.index].rel, max(v.fetchDuration+v.healthDuration, time.Microsecond))
-		}
-		s.recordReputation(ctx, cands[v.index].rel.Indexer, true)
+		s.noteWinner(ctx, cands[v.index], v)
 		return v.index, v.nzb, nil
 	}
 	if foregroundOnly {
@@ -830,6 +829,15 @@ func (s *Service) validateRanked(ctx context.Context, cands []candidate, tr *Tra
 		return -1, nil, errHealthBudget
 	}
 	return -1, nil, transient
+}
+
+// noteWinner remembers what the check of a chosen candidate showed.
+func (s *Service) noteWinner(ctx context.Context, c candidate, v validation) {
+	if v.healthChecked && !v.healthCached && v.stagedHealth == nil {
+		s.markVerifiedKeys(ctx, s.allVerificationKeys(c.rel, v.extraContentKeys...))
+		s.noteStartup(c.rel, max(v.fetchDuration+v.healthDuration, time.Microsecond))
+	}
+	s.recordReputation(ctx, c.rel.Indexer, true)
 }
 
 // logRankedDecision logs how the ranked window decided, with its timing:

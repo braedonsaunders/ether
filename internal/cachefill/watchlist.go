@@ -96,7 +96,7 @@ func (m *Manager) watchlistCandidates(ctx context.Context, _ config.Cache, inten
 			}
 			continue
 		}
-		if title.Adult || !title.IsReleased(now) || (m.deps.Allowed != nil && !m.deps.Allowed(&intent.User, title)) {
+		if title.Adult || !title.IsReleased(now) || (m.deps.Allowed != nil && !m.deps.Allowed(ctx, &intent.User, title)) {
 			ackErr = errors.Join(ackErr, m.finishIntent(ctx, intent))
 			continue
 		}

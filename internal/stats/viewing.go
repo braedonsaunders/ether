@@ -142,8 +142,11 @@ func (p viewingPart) add(o viewingPart) viewingPart {
 // viewingStart is the viewing's start experience across its sessions: the
 // first play request, the first picture, and why a start failed.
 type viewingStart struct {
-	requested      bool
-	requestedAt    time.Time
+	requested   bool
+	requestedAt time.Time
+	// newPlayAt is the latest Play pressed again after an attempt that
+	// never showed a picture; earlier requests are that attempt's.
+	newPlayAt      time.Time
 	pictured       bool
 	startupStalled bool
 	picturedAt     time.Time
@@ -186,10 +189,17 @@ func (s *viewingStart) observe(e *core.PlayExperience, outcome core.AttemptOutco
 	if e == nil {
 		return
 	}
+	if e.NewPlayAt.After(s.newPlayAt) && (s.picturedAt.IsZero() || s.picturedAt.After(e.NewPlayAt)) {
+		// The viewer pressed Play again after an attempt that showed no
+		// picture: the row's start counts from that Play, not from the
+		// abandoned attempt's first request. A row that already showed a
+		// picture before it keeps its measured start.
+		s.newPlayAt, s.requestedAt = e.NewPlayAt, time.Time{}
+	}
 	s.requested = s.requested || e.Requested
 	s.pictured = s.pictured || e.Pictured
 	s.startupStalled = s.startupStalled || e.StartupStalled || e.Buffering >= 3*time.Second
-	if !e.RequestedAt.IsZero() && (s.requestedAt.IsZero() || e.RequestedAt.Before(s.requestedAt)) {
+	if !e.RequestedAt.IsZero() && !e.RequestedAt.Before(s.newPlayAt) && (s.requestedAt.IsZero() || e.RequestedAt.Before(s.requestedAt)) {
 		s.requestedAt = e.RequestedAt
 	}
 	if e.Pictured && !e.PicturedAt.IsZero() && (s.picturedAt.IsZero() || e.PicturedAt.Before(s.picturedAt)) {
@@ -737,7 +747,9 @@ func (vs *viewings) observe(p core.PlaySession, now time.Time, ended bool, probl
 		watchedMS: t.watchedMS, completed: t.completed, chapters: p.ProbedChapterCount(),
 		measure:   measure(&row, cmp.Or(liveRelease(&p), v.latest.measure.release)),
 		releaseID: cmp.Or(p.SourceReleaseID(), v.latest.releaseID),
-		delivery:  v.latest.delivery,
+		// Only a missing observation inherits the previous source kind.
+		sourceKind: cmp.Or(playSourceKind(&p), v.latest.sourceKind),
+		delivery:   v.latest.delivery,
 	}
 	if isLive {
 		r.channelID = cmp.Or(p.LiveChannel.ID, p.LiveChannel.Name)

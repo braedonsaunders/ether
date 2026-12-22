@@ -150,7 +150,7 @@ func (m *Manager) HandleBusEvent(ctx context.Context, env events.Envelope) {
 	if len(payload) == 0 {
 		payload = json.RawMessage(`{}`)
 	}
-	m.fanOutEvent(ctx, env.Type, names, Event{
+	m.fanOutEvent(env.CarryQueryStats(ctx), env.Type, names, Event{
 		ID:       id,
 		Name:     env.Type,
 		At:       at,
@@ -547,7 +547,7 @@ func (m *Manager) Run(ctx context.Context) {
 	inspectorTick := time.NewTicker(250 * time.Millisecond)
 	defer inspectorTick.Stop()
 	defer func() {
-		flushCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		flushCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
 		m.flushFetchTraffic(flushCtx)
 		m.flushAdapterCalls(flushCtx)
@@ -623,6 +623,7 @@ func (m *Manager) runOnce(ctx context.Context, lastHealth map[string]time.Time) 
 	}
 	cancelRetries()
 	m.refreshOnAir(ctx, recs, now)
+	var pendingOutbox map[string]bool
 	for _, r := range recs {
 		if !m.deps.ScheduleManifestRefreshExternally && r.Enabled && r.Manifest.IsStremioOnly() && r.SourceKind == "url" && m.isLeader() {
 			// Stremio add-ons change catalogs and resources without a
@@ -710,7 +711,14 @@ func (m *Manager) runOnce(ctx context.Context, lastHealth map[string]time.Time) 
 			m.mu.Unlock()
 			go m.runScheduledCall(callCtx, flight, r.ID, job.Call, key)
 		}
-		_ = m.DeliverOutbox(ctx, r.ID)
+		// Read the durable queue once per pass. Old events and events queued
+		// by another node are picked up even without a local subscription.
+		if pendingOutbox == nil {
+			pendingOutbox = m.store.pendingOutboxPlugins(ctx)
+		}
+		if pendingOutbox[r.ID] {
+			_ = m.DeliverOutbox(ctx, r.ID)
+		}
 		// Capability refreshes ride the schedule: list sources and
 		// channels declare their own refresh in contributes.
 		m.maybeRefresh(ctx, r, now)

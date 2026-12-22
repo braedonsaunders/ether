@@ -130,7 +130,11 @@ export function createOpsMock(opts: OpsOptions) {
           ? "dial tcp 10.0.0.12:5432: connect: connection refused"
           : code === "database_corrupt"
             ? "database: migration catalog/14: database disk image is malformed (11)"
-            : "migration playback/9: no such column: resume_ms";
+            : code === "restore_unfinished"
+              ? "store: an earlier restore into this database did not finish; restore the backup again, or use a new, empty database"
+              : code === "restore_unfinished_updated"
+                ? "store: Ether was updated after this restore stopped; restore the backup into a new, empty database"
+                : "migration playback/9: no such column: resume_ms";
     timeline = {
       at: Date.now(),
       segments: [
@@ -496,11 +500,30 @@ export function createOpsMock(opts: OpsOptions) {
           : rest[1] === "undo"
             ? (report?.source ?? "")
             : "upload.etherbackup");
-      play([
-        { paces: 1.5, phase: "restoring", fresh: true, restoring: name },
-        { paces: 1.2, phase: "checking_integrity", fresh: true },
-        { paces: 0.8, phase: "starting_services", fresh: true },
-      ]);
+      // Pinned on an unfinished restore (`?startup=failed:restore_unfinished`),
+      // the restored backup stops the same way, previewing that reason.
+      const pinned = opts.startup?.split(":")[1];
+      const unfinished =
+        pinned === "restore_unfinished" || pinned === "restore_unfinished_updated"
+          ? pinned
+          : undefined;
+      play(
+        unfinished
+          ? [
+              { paces: 1.5, phase: "restoring", fresh: true, restoring: name },
+              { paces: 1.2, phase: "importing", fresh: true },
+              {
+                paces: Infinity,
+                phase: "failed",
+                failure: { code: unfinished, recoverable: true },
+              },
+            ]
+          : [
+              { paces: 1.5, phase: "restoring", fresh: true, restoring: name },
+              { paces: 1.2, phase: "checking_integrity", fresh: true },
+              { paces: 0.8, phase: "starting_services", fresh: true },
+            ],
+      );
       return { status: 202, body: { id: "restored-x", source: name } };
     }
     return { status: 404, body: { error: { code: "not_found", message: "no such endpoint" } } };

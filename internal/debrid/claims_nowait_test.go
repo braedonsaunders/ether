@@ -71,9 +71,9 @@ func TestClaimsNeverDelayOrRefuseAdds(t *testing.T) {
 						defer parked()
 					}
 					log, _, acq, err := runBaseLog(t, tc, ctx, func(r *AcquireRequest) { r.claims = scope })
-					// A delete decided while the claim is queued leaves only
-					// once it is known: compare it once the writer ran.
-					got := ruleTrace(log.snapshot(), true, false)
+					// A committed claim may have started or completed cleanup
+					// when Acquire returns. Check the full trace after it settles.
+					got := log.snapshot()
 					if parked != nil {
 						if where := parked(); where != "" {
 							t.Fatalf("an add waited in a claim hook with the writer stuck:\n%s", where)
@@ -87,7 +87,13 @@ func TestClaimsNeverDelayOrRefuseAdds(t *testing.T) {
 					if acq != nil {
 						torrent = acq.TorrentID
 					}
-					if before := ruleTrace(want.Requests, true, false); !slices.Equal(got, before) || errText(err) != want.Err || torrent != want.Torrent {
+					before := ruleTrace(want.Requests, tc.ruleKeeps, false)
+					traceOK := slices.Equal(got, before)
+					if dbState == "ok" && len(got) > len(before) {
+						after := ruleTrace(want.Requests, tc.ruleKeeps, true)
+						traceOK = len(got) <= len(after) && slices.Equal(got, after[:len(got)])
+					}
+					if !traceOK || errText(err) != want.Err || torrent != want.Torrent {
 						t.Fatalf("requests %q (%v, torrent %q)\nbefore claims %q (%s, torrent %q)", got, err, torrent, before, want.Err, want.Torrent)
 					}
 					if claimsUntracked.Load() != untracked {

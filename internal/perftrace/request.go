@@ -4,6 +4,7 @@ package perftrace
 import (
 	"context"
 	"net/http"
+	"sync/atomic"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/lifecycle"
@@ -12,9 +13,35 @@ import (
 type requestKey struct{}
 type intentionalWaitKey struct{}
 type backgroundWorkKey struct{}
+type cacheHitKey struct{}
+
+// WithCacheHitTracking observes a request that serves a cached response or
+// Home snapshot. It does not change the response sent to the client.
+func WithCacheHitTracking(ctx context.Context) (context.Context, *atomic.Bool) {
+	hit := &atomic.Bool{}
+	return context.WithValue(ctx, cacheHitKey{}, hit), hit
+}
+
+func CacheHit(ctx context.Context) {
+	if hit, ok := ctx.Value(cacheHitKey{}).(*atomic.Bool); ok {
+		hit.Store(true)
+	}
+}
 
 func WithBackgroundWork(ctx context.Context, work *lifecycle.Activity) context.Context {
 	return context.WithValue(ctx, backgroundWorkKey{}, work)
+}
+
+// CarryBackgroundWork lets a detached worker register follow-up work with
+// the initiating measurement while keeping the worker's own lifetime.
+func CarryBackgroundWork(ctx, request context.Context) context.Context {
+	if request == nil {
+		return ctx
+	}
+	if work, ok := request.Value(backgroundWorkKey{}).(*lifecycle.Activity); ok {
+		return WithBackgroundWork(ctx, work)
+	}
+	return ctx
 }
 
 // BeginBackgroundWork lets a measurement join work that can outlive the

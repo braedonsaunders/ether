@@ -26,7 +26,7 @@ import {
   FolderSourceBrowserFooter,
   useFolderSourceBrowser,
 } from "./FolderSourceBrowser";
-import { localFoldersApi, type LocalPreviewCounts } from "./localFoldersApi";
+import type { LocalPreviewCounts } from "./localFoldersApi";
 import { TitlesComeFrom } from "./TitlesComeFrom";
 import { libraryListSourceID, LibraryListSourceFields } from "./LibraryListSource";
 import { LibraryCollectionSourceRow } from "./LibraryCollectionSourceRow";
@@ -61,10 +61,12 @@ function inferFolderMediaType(
  * then either add visible rules, pick folders, or walk the plugin's setup wizard.
  */
 export function NewLibraryDrawer({
+  startWithFolder = false,
   onClose,
   onCreated,
   onPluginOpened,
 }: {
+  startWithFolder?: boolean;
   onClose: () => void;
   onCreated: (lib: Library) => void;
   onPluginOpened: (libId?: number) => void;
@@ -77,7 +79,7 @@ export function NewLibraryDrawer({
   const [picked, setPicked] = useState<CatalogueSource[]>([]);
   const [folderPaths, setFolderPaths] = useState<string[]>([]);
   const [folderPreviews, setFolderPreviews] = useState<Record<string, LocalPreviewCounts>>({});
-  const [browsing, setBrowsing] = useState(false);
+  const [browsing, setBrowsing] = useState(startWithFolder);
   const selected = picked[0];
   const [pluginChoice, setPluginChoice] = useState<{ library: Library; sources: string[] } | null>(
     null,
@@ -98,14 +100,7 @@ export function NewLibraryDrawer({
     onClose: () => setBrowsing(false),
     onSave: async (path, preview) => {
       setFolderPaths((current) => (current.includes(path) ? current : [...current, path]));
-      if (preview) {
-        setFolderPreviews((current) => ({ ...current, [path]: preview }));
-      } else {
-        void localFoldersApi
-          .preview(path)
-          .then((counts) => setFolderPreviews((current) => ({ ...current, [path]: counts })))
-          .catch(() => {});
-      }
+      setFolderPreviews((current) => ({ ...current, [path]: preview }));
     },
   });
   const registeredKinds = registry.data?.kinds;

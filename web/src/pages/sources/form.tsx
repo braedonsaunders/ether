@@ -2,15 +2,11 @@ import { t } from "../../i18n";
 import { Button, Input, Switch, toast } from "@braedonsaunders/appkit-ui";
 import { ArrowDown, ArrowUp, Pencil, Trash2 } from "lucide-react";
 import { useCallback, useState, type ReactNode } from "react";
-import { Link } from "react-router-dom";
-import { useApp } from "../../app-context";
 import { Drawer } from "../../components/Drawer";
 import { MutationError } from "../../components/feedback";
 import { NumberInput, type TestState } from "../../components/fields";
-import { LevelBadge, StatusDot } from "../../components/status";
 import { SettingsRow } from "../../components/SettingsRow";
 import { ApiError, errorMessage } from "../../lib/api";
-import type { HealthItem } from "../../lib/health";
 
 /** Shared building blocks for the Streaming pages (Sources, Releases, Playback). */
 
@@ -283,51 +279,6 @@ export function useTests() {
     });
   }, []);
   return { tests, runTest, reset };
-}
-
-/** Live health for the parts of the server a page controls, shown above its tabs. */
-export function HealthStrip({
-  ids,
-  extra = [],
-}: {
-  ids: HealthItem["id"][];
-  extra?: HealthItem[];
-}) {
-  const { health, dashboard } = useApp();
-  if (!dashboard) return null;
-  // Only what the owner uses: an unused source ("off") is left out.
-  const items = ids
-    .map((id) => extra.find((h) => h.id === id) ?? health.find((h) => h.id === id))
-    .filter((h): h is HealthItem => !!h && h.level !== "off");
-  if (!items.length) return null;
-  return (
-    <ul
-      aria-label={t("Status")}
-      className={`grid gap-2 sm:grid-cols-2 sm:gap-3 ${items.length >= 2 ? "grid-cols-2" : ""} ${items.length >= 3 ? "xl:grid-cols-4" : ""}`}
-    >
-      {items.map((h) => (
-        <li key={h.id}>
-          <Link
-            to={h.href}
-            className="grid h-full grid-cols-[auto_minmax(0,1fr)] items-start gap-x-2 gap-y-1 rounded-xl border border-border bg-surface px-2.5 py-2 transition-colors hover:bg-surface-hover sm:flex sm:gap-3 sm:px-4 sm:py-3"
-          >
-            <StatusDot level={h.level} className="mt-1.5" />
-            <span className="contents sm:block sm:min-w-0 sm:flex-1">
-              <span className="contents text-sm font-medium text-fg sm:flex sm:flex-nowrap sm:items-center sm:justify-between sm:gap-2">
-                <span className="text-sm font-medium text-fg sm:contents">{h.label}</span>
-                <span className="col-span-full sm:contents">
-                  <LevelBadge level={h.level} label={h.statusLabel} />
-                </span>
-              </span>
-              <span className="col-span-full block text-xs leading-snug text-pretty text-fg-muted sm:mt-0.5">
-                {h.summary}
-              </span>
-            </span>
-          </Link>
-        </li>
-      ))}
-    </ul>
-  );
 }
 
 /**

@@ -839,6 +839,11 @@ func (c *Client) budgetedDo(hc *http.Client, req *http.Request, kind string) (*h
 	}
 	var finish func(bool) error
 	var err error
+	flight, _ := ctx.Value(searchAdmittedKey{}).(*searchFlight)
+	var stageStarted time.Time
+	if flight != nil {
+		stageStarted = time.Now()
+	}
 	if keepFlight(ctx) && kind == "hit" {
 		finish, err = c.keepDispatch(ctx, req.URL.String())
 	} else {
@@ -848,6 +853,9 @@ func (c *Client) budgetedDo(hc *http.Client, req *http.Request, kind string) (*h
 				_ = finish(false)
 			}
 		}
+	}
+	if flight != nil {
+		flight.budgetTime.Add(int64(time.Since(stageStarted)))
 	}
 	if err != nil {
 		return nil, false, err
@@ -866,9 +874,21 @@ func (c *Client) budgetedDo(hc *http.Client, req *http.Request, kind string) (*h
 			}
 		},
 	}
+	if flight != nil {
+		stageStarted = time.Now()
+	}
 	resp, err := hc.Do(req.WithContext(httptrace.WithClientTrace(ctx, trace)))
+	if flight != nil {
+		now := time.Now()
+		flight.headerTime.Add(int64(now.Sub(stageStarted)))
+		stageStarted = now
+	}
 	sent := resp != nil || wrote.Load()
-	if settleErr := finish(sent); settleErr != nil {
+	settleErr := finish(sent)
+	if flight != nil {
+		flight.settlementTime.Add(int64(time.Since(stageStarted)))
+	}
+	if settleErr != nil {
 		if resp != nil && store.IsWriteContention(settleErr) {
 			// The charge was reserved before sending. A late accounting
 			// update cannot invalidate a response the indexer already sent.
@@ -1188,7 +1208,9 @@ func cacheKey(c *Client, req core.SearchRequest) string {
 	// v7: Usenet poster and upload date preserved for cross-indexer content identity.
 	// v8: Brazilian/Portuguese release language variants (PT.BR, PTBR, Dublado/Legendado, slash/plus delimiters).
 	// v9: discard misses accepted from invalid feeds and separate typed lookup keys.
-	fmt.Fprint(h, "release-parse-v9|")
+	// v10: Newznab "language" attributes as indexer-stated audio languages.
+	// v11: cinema-copy tags and R6 screeners use the existing pre-release policy.
+	fmt.Fprint(h, "release-parse-v11|")
 	if mode := c.currentSearchCatMode(); mode != searchCatDefault {
 		fmt.Fprintf(h, "catmode:%d|", mode)
 	}
@@ -4116,7 +4138,7 @@ func (c *Client) keptNZB(ctx context.Context, r core.Release) ([]byte, error) {
 		if record.NZB.HasExecutablePayload() {
 			return nil, core.ErrNotMediaFile
 		}
-		if c.cacheWriter != nil && playbackAccounting(ctx) {
+		if c.cacheWriter != nil && c.playbackAccounting(ctx) {
 			c.queueUsageJob(func(ctx context.Context) error { return c.vault.Touch(ctx, key, true) })
 		} else {
 			touchVaultForRead(ctx, c.vault, key)

@@ -61,7 +61,7 @@ SELECT 'plex',key FROM catalog_titles WHERE type='movie' AND tmdb_id%9=0`)
 	}
 	reference := func(viewer context.Context, q core.BrowseQuery) ([]row, []any) {
 		t.Helper()
-		where, args, err := c.browseWhereTier(c.viewerPaging(viewer, q.Filter), false, browseAllTiers, c.config(), now.Unix())
+		where, args, err := c.browseWhereTier(ctx, c.viewerPaging(viewer, q.Filter), false, browseAllTiers, c.config(), now.Unix())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -181,7 +181,7 @@ func assertSmallSectionTitlePlan(t *testing.T, db *sql.DB, query string, args []
 	}
 	plan := strings.Join(steps, "\n")
 	if !strings.Contains(plan, "SEARCH t USING") ||
-		!strings.Contains(plan, "catalog_titles_type_browse_sort") ||
+		!strings.Contains(plan, "catalog_plex_cover_sort_title_asc") ||
 		strings.Contains(plan, "TEMP B-TREE") {
 		t.Fatalf("expected a title index range without a sort:\n%s", plan)
 	}

@@ -71,10 +71,32 @@ func SpeculativeIndexerWork(ctx context.Context) bool {
 	return false
 }
 
+type admittedBackgroundSearchKey struct{}
+
+// WithAdmittedBackgroundSearch marks a background search that a quota budget
+// (WithQuotaBudget) admits request by request: the season search for an
+// episode a viewer is following that the release feeds have not shown. Its
+// requests go out live, each one charged to that budget, and as speculative
+// work it asks only the primary query.
+func WithAdmittedBackgroundSearch(ctx context.Context) context.Context {
+	return context.WithValue(ctx, admittedBackgroundSearchKey{}, true)
+}
+
+// AdmittedBackgroundSearch reports a search marked
+// WithAdmittedBackgroundSearch that carries the quota budget admitting it.
+func AdmittedBackgroundSearch(ctx context.Context) bool {
+	v, _ := ctx.Value(admittedBackgroundSearchKey{}).(bool)
+	return v && HasQuotaBudget(ctx)
+}
+
 // UnattendedIndexerSearch identifies work that can reuse known releases, but
 // cannot spend an indexer request. An explicit detail search keeps its own
-// allowance. A warm-up taken over by Play uses the foreground path.
+// allowance. A warm-up taken over by Play uses the foreground path. A search
+// a quota budget admits request by request may spend.
 func UnattendedIndexerSearch(ctx context.Context) bool {
+	if AdmittedBackgroundSearch(ctx) {
+		return false
+	}
 	return IsUnattendedSearch(ctx) || IsBackgroundCheck(ctx) || IsBackgroundAnalysis(ctx) ||
 		(PrerollPreparation(ctx) && !ExplicitPlay(ctx)) || IndexerPurpose(ctx) == IndexerPurposeAvailability
 }

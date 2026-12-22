@@ -1,4 +1,3 @@
-import { PageTabBar } from "../../components/layout";
 import { ChannelDescribeDialog } from "./ChannelDescribeDialog";
 import Library, { LibraryAside } from "./library/Library";
 import { styleCopy, stylesName } from "./onair/naming";
@@ -29,7 +28,7 @@ import {
   UserRound,
 } from "lucide-react";
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
+import { useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { Drawer } from "../../components/Drawer";
 import { ErrorPanel } from "../../components/feedback";
 import { Workspace } from "../../components/workspace";
@@ -150,7 +149,6 @@ export default function LiveTV() {
     reels,
     reload: reloadLooks,
   } = useLooks(activeTab === "looks" || params.has("look"), activeTab === "looks");
-  const [mappingJumpNonce, setMappingJumpNonce] = useState(0);
   const [bulkBusy, setBulkBusy] = useState(false);
   const [addingDecades, setAddingDecades] = useState(false);
   const bulkLock = useRef(false);
@@ -411,7 +409,6 @@ export default function LiveTV() {
     () => (allChannels ? allChannels.filter((c) => c.enabled).length : null),
     [allChannels],
   );
-  const showHeaderStatus = useMediaQuery("(min-width: 640px)");
   const missingCount = useMemo(() => {
     if (!allChannels) return null;
     return allChannels.filter((c) => {
@@ -1123,45 +1120,39 @@ export default function LiveTV() {
       ) : (
         <Workspace
           title={t("Live TV")}
-          actions={
-            showHeaderStatus && liveCount !== null ? (
-              <p className="text-sm text-fg-muted">
-                {tn(liveCount, "{count} channel on air", "{count} channels on air")}
-                {missingCount && missingCount > 0 ? (
-                  <>
-                    {" · "}
-                    <Link
-                      to="/livetv/guide-data"
-                      onClick={() => setMappingJumpNonce((n) => n + 1)}
-                      className="font-medium text-warning underline-offset-2 hover:underline"
-                    >
-                      {tn(missingCount, "{count} needs a guide", "{count} need a guide")}
-                    </Link>
-                  </>
-                ) : null}
-              </p>
-            ) : undefined
+          status={
+            missingCount
+              ? [
+                  {
+                    id: "guide",
+                    level: "warn",
+                    summary: tn(
+                      missingCount,
+                      "{count} channel needs a guide",
+                      "{count} channels need a guide",
+                    ),
+                  },
+                ]
+              : []
           }
-          tabs={
-            <PageTabBar
-              ariaLabel={t("Live TV")}
-              active={activeTab}
-              onSelect={(next) => {
-                if (next === "library") navigate("/livetv/library");
-                else if (next === "looks") navigate("/livetv/looks");
-                else if (next === "guide") navigate("/livetv/guide");
-                else if (next === "recordings") navigate("/livetv/recordings");
-                else navigate("/livetv");
-              }}
-              tabs={[
-                { key: "channels", label: t("Channels") },
-                { key: "guide", label: t("Guide") },
-                { key: "looks", label: stylesName() },
-                { key: "library", label: t("Library") },
-                { key: "recordings", label: t("Recordings") },
-              ]}
-            />
-          }
+          tabs={{
+            ariaLabel: t("Live TV"),
+            active: activeTab,
+            onSelect: (next) => {
+              if (next === "library") navigate("/livetv/library");
+              else if (next === "looks") navigate("/livetv/looks");
+              else if (next === "guide") navigate("/livetv/guide");
+              else if (next === "recordings") navigate("/livetv/recordings");
+              else navigate("/livetv");
+            },
+            tabs: [
+              { key: "channels", label: t("Channels"), count: liveCount ?? undefined },
+              { key: "guide", label: t("Guide") },
+              { key: "looks", label: stylesName() },
+              { key: "library", label: t("Library") },
+              { key: "recordings", label: t("Recordings") },
+            ],
+          }}
           asideLabel={t("Lineup")}
           asideClassName={cn(
             "[scrollbar-gutter:auto] lg:overflow-hidden",
@@ -1189,7 +1180,7 @@ export default function LiveTV() {
               </div>
             ) : activeTab === "guide" ? (
               <GuidePage
-                key={tab === "guide-data" ? `mapping-${mappingJumpNonce}` : "grid"}
+                key={tab === "guide-data" ? "mapping" : "grid"}
                 initialSub={tab === "guide-data" ? "mapping" : "grid"}
                 channels={sorted}
                 sources={sources}

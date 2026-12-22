@@ -113,10 +113,15 @@ func sameTier(a, b candidate) bool {
 		return a.keys.addonOrder == b.keys.addonOrder
 	}
 	return a.keys.position == b.keys.position &&
-		qualityTier(a.rel.Info) == qualityTier(b.rel.Info) &&
+		SameVideoTier(a.rel.Info, b.rel.Info) &&
 		a.starved == b.starved &&
 		a.langOK == b.langOK &&
 		a.langRank == b.langRank
+}
+
+// SameVideoTier compares the picture quality used by the ranked release race.
+func SameVideoTier(a, b core.ReleaseInfo) bool {
+	return qualityTier(a) == qualityTier(b)
 }
 
 // sameQuality reports releases that are interchangeable for source

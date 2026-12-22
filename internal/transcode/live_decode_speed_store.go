@@ -114,6 +114,9 @@ func (s *liveDecodeSpeeds) persist(key liveDecodeSpeedKey, until, trialExpiry in
 	if c.ctx.Err() != nil {
 		return
 	}
+	if c.nonblocking && (c.build == "" || c.deviceIdentity == "") {
+		return // The playback path never runs identity probes.
+	}
 	c.wg.Go(func() {
 		c.buildOnce.Do(c.identifyBuild)
 		if c.build == "" || c.deviceIdentity == "" {

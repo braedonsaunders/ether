@@ -12,12 +12,15 @@ import (
 	"github.com/braedonsaunders/ether/internal/contentrating"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/libraryfilter"
+	"github.com/braedonsaunders/ether/internal/networkindex"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
 // HomeNetworkPresence batches visible membership checks across all aliases.
 func (c *Catalog) HomeNetworkPresence(ctx context.Context, filters []core.Filter, names []string) (map[string]core.RatingKey, error) {
-	if len(filters) == 0 || len(names) == 0 {
+	// Until the index is filled after an upgrade, Home shows no network rows,
+	// as the release before it did, rather than rows missing titles.
+	if len(filters) == 0 || len(names) == 0 || !networkindex.Ready(ctx, c.db) {
 		return nil, nil
 	}
 	now := c.now().Unix()
@@ -161,12 +164,12 @@ func (c *Catalog) networkPlan(ctx context.Context, filter core.Filter, now int64
 	rest.HiddenMovieSeq, rest.HiddenEpisodeSeq = 0, 0
 	rest.DigitalDiscovery, rest.DigitalDateEvidence, rest.HomeReleaseOffsetDays = false, false, 0
 	clearGateFields(&rest)
-	policy := c.libraryViewerPolicy(f, f.CatalogViewerID, false)
+	policy := c.libraryViewerPolicy(ctx, f, f.CatalogViewerID, false)
 	passive := policy == nil || policy.Passive()
 	gate, _ := c.showGateSQL("t", f, now)
 	pinned := false
 	if c.playbackPins.Load() != nil {
-		pins := c.pinSnapshot()
+		pins := c.pinSnapshot(ctx)
 		pinned = len(pins.shows)+len(pins.keys) > 0
 	}
 	arr := arrLibrarySource(f)
@@ -176,7 +179,7 @@ func (c *Catalog) networkPlan(ctx context.Context, filter core.Filter, now int64
 		return p, nil
 	}
 	var err error
-	p.where, p.params, err = c.browseWhereForCandidates(f, false, browseAllTiers, c.config(), now, false, true)
+	p.where, p.params, err = c.browseWhereForCandidates(ctx, f, false, browseAllTiers, c.config(), now, false, true)
 	if err != nil {
 		return p, err
 	}
@@ -185,7 +188,7 @@ func (c *Catalog) networkPlan(ctx context.Context, filter core.Filter, now int64
 		p.params = append(p.params, args...)
 	}
 	p.indexedBy = c.indexedBy
-	p.seeks, err = c.networkSeeks(f, p.dialect)
+	p.seeks, err = c.networkSeeks(ctx, f, p.dialect)
 	if p.cacheableKeyword() {
 		p.cachePolicy = networkPresencePolicy{
 			Viewer: f.CatalogViewerID, Revision: f.CatalogRuleRevision,
@@ -290,7 +293,7 @@ func (p networkReadPlan) policyMembers(alias, name string) (string, string, []an
 	return "(" + strings.Join(queries, " UNION ALL ") + ") m", "1=1", args
 }
 
-func (c *Catalog) networkSeeks(f core.Filter, dialect store.Dialect) ([]libraryfilter.NetworkFacetSeek, error) {
+func (c *Catalog) networkSeeks(ctx context.Context, f core.Filter, dialect store.Dialect) ([]libraryfilter.NetworkFacetSeek, error) {
 	var seeks []libraryfilter.NetworkFacetSeek
 	for _, group := range []struct {
 		rules    []core.LibraryExclusion
@@ -299,11 +302,11 @@ func (c *Catalog) networkSeeks(f core.Filter, dialect store.Dialect) ([]libraryf
 		if group.fallback != "hide" {
 			continue
 		}
-		policy, err := c.compileLibraryRulesModeForViewer(group.rules, group.fallback, false, f.CatalogViewerID)
+		policy, err := c.compileLibraryRulesModeForViewer(ctx, group.rules, group.fallback, false, f.CatalogViewerID)
 		if err != nil {
 			return nil, err
 		}
-		covered := c.libraryBrowsePolicy(f, policy).ForDialect(dialect).NetworkFacetSeeks()
+		covered := c.libraryBrowsePolicy(ctx, f, policy).ForDialect(dialect).NetworkFacetSeeks()
 		switch {
 		case covered == nil || len(covered) > 64:
 			continue
@@ -431,7 +434,7 @@ func (p networkReadPlan) bucketWitness(alias, name string) (string, []any) {
 	}
 	args = append(append(slices.Clone(witnessArgs), args...), witnessArgs...)
 	witness += " ORDER BY m.released_ts,m.key LIMIT 1)"
-	return "SELECT " + witness + " FROM network_index_counts b WHERE " + dims +
+	return "SELECT " + witness + " FROM " + networkindex.CountTotals + " b WHERE " + dims +
 		" AND " + witness + " IS NOT NULL LIMIT 1", args
 }
 
@@ -448,7 +451,7 @@ type networkWindowBucket struct {
 // and aliases. A bucket contains each title at most once, so its first limit
 // distinct titles suffice for the final deduplicated top limit.
 func (c *Catalog) HomeNetworkWindow(ctx context.Context, filters []core.Filter, names []string, limit int) ([]core.Title, error) {
-	if len(filters) == 0 || len(names) == 0 || limit <= 0 {
+	if len(filters) == 0 || len(names) == 0 || limit <= 0 || !networkindex.Ready(ctx, c.db) {
 		return nil, nil
 	}
 	now := c.now().Unix()
@@ -467,7 +470,7 @@ func (c *Catalog) HomeNetworkWindow(ctx context.Context, filters []core.Filter, 
 				dims += " AND b.eligible=1"
 			}
 			bucketQueries = append(bucketQueries, "SELECT b.scope,b.studio,b.eligible,b.rating_rank,"+
-				strconv.Itoa(i)+" FROM network_index_counts b WHERE b.titles>0 AND "+dims)
+				strconv.Itoa(i)+" FROM "+networkindex.CountTotals+" b WHERE b.titles>0 AND "+dims)
 			bucketArgs = append(bucketArgs, args)
 		}
 	}

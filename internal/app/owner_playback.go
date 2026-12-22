@@ -8,6 +8,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/events"
 	"github.com/braedonsaunders/ether/internal/playback"
+	"github.com/braedonsaunders/ether/internal/reqmemo"
 )
 
 // Owner status presents one row per viewer, including passthrough IPTV.
@@ -17,40 +18,51 @@ type ownerPlayback struct {
 	app *App
 }
 
-func (p ownerPlayback) Sessions() []*core.PlaySession {
-	return p.sessionsWhere(core.SessionVisible)
+// Sessions lists every node's visible sessions for a request.
+func (p ownerPlayback) Sessions(ctx context.Context) []*core.PlaySession {
+	return p.sessionsWhere(ctx, core.SessionVisible)
 }
 
-func (p ownerPlayback) consoleSessions() []*core.PlaySession {
-	return p.sessionsWhere(core.SessionConsoleVisible)
+// frontendActivitySessions shares one source snapshot across the native and
+// projected protocol views of the same request.
+func (a *App) frontendActivitySessions(ctx context.Context) []*core.PlaySession {
+	rows, _ := reqmemo.Do(ctx, "frontend:activity-sessions", func() ([]*core.PlaySession, error) {
+		return (ownerPlayback{Playback: a.playback, app: a}).Sessions(ctx), nil
+	})
+	return rows
 }
 
-func (p ownerPlayback) sessionsWhere(keep func(*core.PlaySession) bool) []*core.PlaySession {
+func (p ownerPlayback) consoleSessions(ctx context.Context) []*core.PlaySession {
+	return p.sessionsWhere(ctx, core.SessionConsoleVisible)
+}
+
+// sessionsWhere is this node's sessions plus the other nodes' ones. The
+// shared session registry is the one source for other nodes, a placed Live
+// TV node included: that node writes each viewing unit there under its own
+// node ID. Asking the Live TV node for its viewers as well listed every
+// placed stream twice and doubled every count built on this list (#1740).
+func (p ownerPlayback) sessionsWhere(ctx context.Context, keep func(*core.PlaySession) bool) []*core.PlaySession {
 	out := p.localSessionsWhere(keep)
-	if p.app != nil && p.app.liveTVRemote() {
-		for _, s := range p.app.placedViewingSessions() {
-			if keep(s) {
-				out = append(out, s)
-			}
-		}
-	}
 	// Other cluster nodes' streams (nil on a standalone server).
 	if p.app != nil && p.app.playback != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
 		for _, s := range p.app.playback.RemoteSessions(ctx) {
 			if keep(s) {
 				out = append(out, s)
 			}
 		}
-		cancel()
 	}
 	return out
 }
 
 // activeSessions returns only actively playing sessions under the shared
 // liveness rule (excluding paused, away, starting/abandoned, idle, and stopped).
-func (p ownerPlayback) activeSessions() []*core.PlaySession {
-	all := p.Sessions()
+func (p ownerPlayback) activeSessions(ctx context.Context) []*core.PlaySession {
+	all := p.Sessions(ctx)
 	out := make([]*core.PlaySession, 0, len(all))
 	for _, s := range all {
 		if core.SessionActiveStream(s) && !liveProgrammeSource(s) {
@@ -215,8 +227,8 @@ func liveProgrammeSource(s *core.PlaySession) bool {
 	return strings.HasPrefix(s.ClientID, "channel-input/") || strings.HasPrefix(s.Client.ClientID, "channel-input/")
 }
 
-func (p ownerPlayback) Session(id string) (*core.PlaySession, bool) {
-	for _, s := range p.consoleSessions() {
+func (p ownerPlayback) Session(ctx context.Context, id string) (*core.PlaySession, bool) {
+	for _, s := range p.consoleSessions(ctx) {
 		if s.ID == id {
 			return s, true
 		}
@@ -246,7 +258,7 @@ func (a *App) terminateSession(ctx context.Context, id, actor, reason, message s
 		ctx = context.Background()
 	}
 	var viewerID int64
-	if ps, ok := (ownerPlayback{Playback: a.playback, app: a}).Session(id); ok && ps != nil {
+	if ps, ok := (ownerPlayback{Playback: a.playback, app: a}).Session(ctx, id); ok && ps != nil {
 		viewerID = ps.UserID
 	}
 	if a.frontends != nil {

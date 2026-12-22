@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/frontend"
 )
 
 const (
@@ -211,12 +212,13 @@ func favoriteAllowedTitleKeys(ctx context.Context, viewer *core.User, keys []cor
 func FavoriteVisibleTitleKeys(ctx context.Context, viewer *core.User, titles []core.Title, visibility Visibility) map[core.RatingKey]bool {
 	allowed := make(map[core.RatingKey]bool, len(titles))
 	if visibility.TitleScope != nil {
-		for i := range titles {
-			if visibility.Visible(ctx, viewer, &titles[i]) {
-				allowed[titles[i].Key] = true
-			}
+		for _, title := range visibility.VisibleTitles(ctx, viewer, titles) {
+			allowed[title.Key] = true
 		}
 		return allowed
+	}
+	if preparer, ok := visibility.Policy.(frontend.VisibilityEvidencePreparer); ok && len(titles) > 0 {
+		ctx = preparer.PrepareVisibilityEvidence(ctx, viewer, titles)
 	}
 	candidates := make([]core.Title, 0, len(titles))
 	for i := range titles {

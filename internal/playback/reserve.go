@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -51,25 +53,68 @@ func (w *swapLatencyWindow) target() time.Duration {
 	return min(2*time.Minute, max(playableReserve, 2*slowest+20*time.Second))
 }
 
-type reserveState struct {
-	mu         sync.Mutex
-	from       time.Duration
-	until      time.Duration
+type readAheadReport struct {
+	source         core.ReadAheadLeadSetter
+	playID         string
+	position, lead int64
+}
+
+func (r *readAheadReport) driving() bool {
+	return r.source != nil && r.source.DrivingReadAhead(r.playID, r.position, r.lead)
+}
+
+type reserveRequest struct {
 	generation *generation
-	running    bool
-	cancel     context.CancelFunc
+	revision   uint64
+	position   time.Duration
+	state      string
+}
+
+func (s *session) reserveRequestLocked(position time.Duration, state string) reserveRequest {
+	return reserveRequest{s.cur, s.reserveRevision, position, state}
+}
+
+func (s *session) acceptsReserveLocked(q reserveRequest) bool {
+	return !s.closed && s.cur == q.generation && s.reserveRevision == q.revision &&
+		s.viewerState == q.state
+}
+
+type reserveState struct {
+	mu            sync.Mutex
+	from          time.Duration
+	until         time.Duration
+	generation    *generation
+	running       bool
+	cancel        context.CancelFunc
+	ctx           context.Context
+	next          int64
+	planned       time.Duration
+	report        *atomic.Pointer[readAheadReport]
+	configVersion uint64
 }
 
 func (r *reserveState) stop() {
 	r.mu.Lock()
-	if r.cancel != nil {
-		r.cancel()
+	defer r.mu.Unlock()
+	r.clearLocked(false)
+}
+
+func (r *reserveState) clearLocked(handover bool) {
+	if handover && r.report != nil {
+		// Let issued articles drain under the original deadline. Pause,
+		// stop and a new reserve can still cancel them.
+		r.report.Store(nil)
+	} else {
+		if r.cancel != nil {
+			r.cancel()
+		}
+		r.cancel, r.report = nil, nil
 	}
-	r.cancel = nil
+	r.ctx = nil
+	r.next, r.planned = 0, 0
 	r.generation = nil
 	r.running = false
 	r.from, r.until = 0, 0
-	r.mu.Unlock()
 }
 
 type standbyState struct {
@@ -83,24 +128,25 @@ type standbyState struct {
 // Source-cache reserve, independent of the player's own buffering policy. All
 // reads use Engine.Prefetch's background priority and are capped at 256 MiB;
 // the media-sized window is not held in RAM. No startup waits on this.
-func (m *Manager) maintainReserve(s *session, position time.Duration, state string) {
-	if state != "playing" {
-		if state == "paused" || state == "stopped" {
-			s.reserve.stop()
+func (m *Manager) maintainReserve(s *session, q reserveRequest) {
+	version := m.reserveConfigVersion.Load()
+	if q.state != "playing" {
+		if q.state == "paused" || q.state == "stopped" {
+			m.clearReserveRequest(s, q, version, true, false)
 		}
 		return
 	}
 	if !m.sessionCountsForLimit(s, m.now()) {
-		s.reserve.stop()
+		m.clearReserveRequest(s, q, version, true, false)
 		return
 	}
-	version := m.reserveConfigVersion.Load()
 	config := m.config()
 	cfg := config.Cache
 	if m.deps.Cache == nil || cfg.Mode == "off" || cfg.PlaybackReadAhead() == 0 {
+		m.clearReserveRequest(s, q, version, false, true)
 		return
 	}
-	g := s.current()
+	g, position := q.generation, q.position
 	if g == nil || g.src == nil {
 		return
 	}
@@ -120,13 +166,49 @@ func (m *Manager) maintainReserve(s *session, position time.Duration, state stri
 		}
 	}
 	info := g.infoSnapshot()
+	var report *readAheadReport
+	if info.Duration > 0 {
+		report = m.publishReadAheadLead(s, q, version, info.Duration, cfg.PlaybackReadAhead())
+	}
+	r := &s.reserve
+	if _, ok := g.src.(core.ReadAheadLeadSetter); ok {
+		// Even a remux can switch to direct play in this generation.
+		// An empty report keeps the worker eligible. Only handover stores nil.
+		if report == nil {
+			report = &readAheadReport{}
+		}
+		// Update the running worker even when speed or range prevents a refill.
+		s.mu.Lock()
+		if !s.acceptsReserveLocked(q) || version != m.reserveConfigVersion.Load() {
+			s.mu.Unlock()
+			return
+		}
+		r.mu.Lock()
+		if r.generation == g && r.report != nil {
+			r.report.Store(report)
+		}
+		r.mu.Unlock()
+		s.mu.Unlock()
+	}
 	if info.Duration <= 0 {
+		m.clearReserveRequest(s, q, version, false, false)
+		return
+	}
+	if report != nil && report.driving() {
+		s.mu.Lock()
+		r.mu.Lock()
+		if s.acceptsReserveLocked(q) && version == m.reserveConfigVersion.Load() &&
+			r.generation == g && r.report != nil && r.report.Load() == report {
+			r.clearLocked(true)
+		}
+		r.mu.Unlock()
+		s.mu.Unlock()
 		return
 	}
 	reserve := min(m.swapLatency.target(), cfg.PlaybackReadAhead())
 	tm := g.timeMapSnapshot()
 	source, playbackPrefetch := g.src.(interface {
-		PrefetchPlaybackRange(context.Context, int64, int64) error
+		PrefetchPlaybackRange(context.Context, *core.WarmReadWindow, int64, int64) (int64, error)
 	})
 	deadline := 45 * time.Second
 	media := replacementBps(g, 0)
@@ -137,7 +219,8 @@ func (m *Manager) maintainReserve(s *session, position time.Duration, state stri
 		if !active {
 			return
 		}
-		maxBytes, deadline = sourceReserveBudget(maxBytes, media, evidence.sourceRate())
+		reserve = cfg.PlaybackReadAhead()
+		maxBytes = sourceReserveBytes(maxBytes, reserve, media, evidence.sourceRate())
 	} else {
 		s.speedMu.Lock()
 		rate, known := s.speed.rate(m.now())
@@ -148,7 +231,7 @@ func (m *Manager) maintainReserve(s *session, position time.Duration, state stri
 	}
 	lo := tm.WarmOffsetAt(position)
 	if playbackPrefetch {
-		lo = tm.OffsetAt(position)
+		lo = max(tm.OffsetAt(position), g.warmReads.Offset())
 	}
 	// A small configured reserve must still reach the current position.
 	if current := tm.OffsetAt(position); current-lo >= maxBytes {
@@ -156,42 +239,82 @@ func (m *Manager) maintainReserve(s *session, position time.Duration, state stri
 	}
 	wantedUntil := min(info.Duration, position+reserve)
 	hi := tm.OffsetAt(min(info.Duration, wantedUntil+4*time.Second))
+	if adaptiveReserve {
+		// Size ahead of the bytes the client is asking for, even when its
+		// own buffer puts those requests ahead of the reported playhead.
+		wantedUntil = min(info.Duration, max(position, tm.TimeAt(lo))+reserve)
+		hi = tm.OffsetAt(wantedUntil)
+	}
 	n := min(max(0, hi-lo), maxBytes)
 	until := min(wantedUntil, tm.TimeAt(lo+n))
 	if n <= 0 || until <= position {
 		return
 	}
-	r := &s.reserve
-	r.mu.Lock()
-	if version != m.reserveConfigVersion.Load() {
-		r.mu.Unlock()
+	s.mu.Lock()
+	if !s.acceptsReserveLocked(q) || s.preparedOnly || s.stoppedBySurface || s.awayReleased ||
+		version != m.reserveConfigVersion.Load() {
+		s.mu.Unlock()
 		return
 	}
+	r.mu.Lock()
 	from, refill := r.until-reserve, 30*time.Second
 	if adaptiveReserve {
 		from = r.from
 		refill = min(refill, (r.until-r.from)/2)
+		if r.generation == g && position >= from && position < r.planned && r.running {
+			r.mu.Unlock()
+			s.mu.Unlock()
+			return
+		}
 	}
 	if r.generation == g && position >= from && position < r.until &&
 		(r.running || position+refill <= r.until) {
 		r.mu.Unlock()
+		s.mu.Unlock()
 		return
+	}
+	var ctx context.Context
+	var cancel context.CancelFunc
+	parent := core.WithReadOrigin(g.ctx, "playback.reserve", "resume")
+	if adaptiveReserve {
+		ctx, cancel = context.WithCancel(parent)
+		if r.generation == g && position >= from && r.next > lo && r.next < lo+n {
+			n -= r.next - lo
+			lo = r.next
+		} else {
+			r.from, r.until, r.next = position, position, lo
+		}
+	} else {
+		ctx, cancel = context.WithTimeout(core.WithWarmReadWindow(parent, g.warmReads), deadline)
+		r.from, r.until = position, until
 	}
 	if r.cancel != nil {
 		r.cancel()
 	}
-	ctx, cancel := context.WithTimeout(core.WithWarmReadWindow(core.WithReadOrigin(g.ctx, "playback.reserve", "resume"), g.warmReads), deadline)
+	var current *atomic.Pointer[readAheadReport]
+	if report != nil {
+		current = new(atomic.Pointer[readAheadReport])
+		current.Store(report)
+		ctx = core.WithPlaybackReserve(ctx, func() bool {
+			latest := current.Load()
+			return latest == nil || latest.driving()
+		})
+	}
+	r.report = current
+	r.configVersion = version
 	r.generation = g
-	r.from, r.until = position, until
 	r.running = true
-	r.cancel = cancel
+	r.ctx, r.cancel, r.planned = ctx, cancel, until
 	r.mu.Unlock()
+	s.mu.Unlock()
 	if !g.acquire() {
 		cancel()
 		r.mu.Lock()
-		if r.generation == g && r.until == until {
+		if r.ctx == ctx {
 			r.running = false
-			r.until = position
+			if !adaptiveReserve {
+				r.until = position
+			}
 		}
 		r.mu.Unlock()
 		return
@@ -202,9 +325,11 @@ func (m *Manager) maintainReserve(s *session, position time.Duration, state stri
 		cancel()
 		g.release()
 		r.mu.Lock()
-		if r.generation == g && r.until == until {
+		if r.ctx == ctx {
 			r.running = false
-			r.until = position
+			if !adaptiveReserve {
+				r.until = position
+			}
 		}
 		r.mu.Unlock()
 		return
@@ -222,17 +347,23 @@ func (m *Manager) maintainReserve(s *session, position time.Duration, state stri
 		m.log.Debug("source reserve planned", "session", s.id, "position", position, "offset", lo, "bytes", n, "indexPoints", len(tm.Points), "estimatedOffset", tm.OffsetAt(position))
 		started := time.Now()
 		var err error
+		next := lo
 		if playbackPrefetch {
-			err = source.PrefetchPlaybackRange(ctx, lo, n)
+			next, err = source.PrefetchPlaybackRange(ctx, g.warmReads, lo, n)
+			if adaptiveReserve && err != nil && ctx.Err() == nil && next < lo+n && core.SourceRetryAt(err).IsZero() {
+				next, err = source.PrefetchPlaybackRange(ctx, g.warmReads, next, lo+n-next)
+			}
 		} else {
 			err = m.deps.Engine.Prefetch(ctx, g.releaseID(), g.res.NZB, lo, n)
 		}
 		m.log.Debug("source reserve finished", "session", s.id, "release", g.releaseID(), "position", position,
 			"bytes", n, "prefetch_ms", time.Since(started).Milliseconds(), "ok", err == nil)
 		r.mu.Lock()
-		if r.generation == g && r.until == until {
+		if r.ctx == ctx {
 			r.running = false
-			if err != nil {
+			if adaptiveReserve {
+				r.next, r.until = next, min(until, tm.TimeAt(next))
+			} else if err != nil {
 				r.until = position
 			}
 		}
@@ -240,18 +371,170 @@ func (m *Manager) maintainReserve(s *session, position time.Duration, state stri
 	}()
 }
 
-// sourceReserveBudget gives a cold source a small initial reserve, then sizes
-// later work for both the file's input bitrate and recent network delivery.
-func sourceReserveBudget(limit int64, media, rate float64) (int64, time.Duration) {
-	const deadline = 18 * time.Second
-	if rate <= 0 {
-		return min(limit, 8<<20), deadline
+// publishReadAheadLead hands direct play's read-ahead to a source whose own
+// read-ahead takes a lead (the Usenet engine): max(floor, read-ahead) of
+// media, turned into bytes with the time map around the playhead; the source
+// fills it in the background within its share of the room its cache can
+// admit. The source can take the lead before it has a reader, for example
+// on a cached opening. Nothing here reads or waits on the cache. While a
+// session on the backend, this one included, is not direct play, the lead
+// is withdrawn and the reserve applies as before.
+func (m *Manager) publishReadAheadLead(s *session, q reserveRequest, version uint64, duration, readAhead time.Duration) *readAheadReport {
+	g := q.generation
+	setter, ok := g.src.(core.ReadAheadLeadSetter)
+	if !ok {
+		return nil
 	}
-	bytes := rate * deadline.Seconds() * downFailoverHeadroom
-	if media > 0 {
-		bytes = min(bytes, media*deadline.Seconds())
+	from, end := directPlayGoal(g.timeMapSnapshot(), duration, q.position, max(m.swapLatency.target(), readAhead))
+	m.readAheadLeadMu.Lock()
+	defer m.readAheadLeadMu.Unlock()
+	_, encoder := m.backendUse(s, g.src)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.acceptsReserveLocked(q) || s.preparedOnly || s.stoppedBySurface || s.awayReleased ||
+		s.decision != core.DecisionDirectPlay || version != m.reserveConfigVersion.Load() {
+		return nil
 	}
-	return min(limit, int64(bytes)), deadline
+	if encoder {
+		// Keep the reserve ready to yield if the encoder leaves.
+		setter.SetReadAheadLead(0, 0)
+	} else if !setter.SetReadAheadLead(from, end-from) || end <= from {
+		return nil
+	}
+	return &readAheadReport{source: setter, playID: s.id, position: from, lead: end - from}
+}
+
+// clearReserveRequest applies only to the report that decided to withdraw.
+// Take the shared lead lock before checking sibling sessions and withdrawing.
+func (m *Manager) clearReserveRequest(s *session, q reserveRequest, version uint64, stop, force bool) {
+	m.readAheadLeadMu.Lock()
+	defer m.readAheadLeadMu.Unlock()
+	var src core.MediaSource
+	if q.generation != nil {
+		src = q.generation.src
+	}
+	var playing bool
+	if _, ok := src.(core.ReadAheadLeadSetter); ok && !force {
+		playing, _ = m.backendUse(s, src)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	// Pause and stop still cancel this report's reserve across config
+	// changes. Only playing reports make config-dependent decisions here.
+	if !s.acceptsReserveLocked(q) || (q.state == "playing" && version != m.reserveConfigVersion.Load()) {
+		return
+	}
+	if stop {
+		s.reserve.stop()
+	}
+	if !playing {
+		withdrawReadAheadLead(src)
+	}
+}
+
+// releaseReadAheadLead withdraws the lead of a session that stopped playing,
+// unless another viewer of the backend still plays.
+func (m *Manager) releaseReadAheadLead(s *session) {
+	m.readAheadLeadMu.Lock()
+	defer m.readAheadLeadMu.Unlock()
+	if g := s.current(); g != nil {
+		if _, ok := g.src.(core.ReadAheadLeadSetter); ok {
+			if playing, _ := m.backendUse(s, g.src); !playing {
+				s.mu.Lock()
+				if s.cur == g && (s.closed || s.viewerState == "paused" || s.viewerState == "stopped") {
+					withdrawReadAheadLead(g.src)
+				}
+				s.mu.Unlock()
+			}
+		}
+	}
+}
+
+// backendUse reports, from the sessions in memory reading src, whether one
+// other than s is playing, and whether one (s included) is not direct play.
+func (m *Manager) backendUse(s *session, src core.MediaSource) (othersPlaying, encoder bool) {
+	m.mu.Lock()
+	sessions := slices.Collect(maps.Values(m.sessions))
+	m.mu.Unlock()
+	for _, o := range sessions {
+		o.mu.Lock()
+		if o.cur != nil && o.cur.src == src && o.readAheadHolderLocked() {
+			encoder = encoder || o.decision != "" && o.decision != core.DecisionDirectPlay
+			othersPlaying = othersPlaying || o != s && o.viewerState == "playing"
+		}
+		o.mu.Unlock()
+	}
+	return othersPlaying, encoder
+}
+
+func (s *session) readAheadHolderLocked() bool {
+	return !s.closed && !s.preparedOnly && !s.stoppedBySurface && !s.awayReleased && s.stopAt.IsZero()
+}
+
+// directPlayGoal is a direct-play lead of target as source bytes: from the
+// playhead's offset to the offset of position+target on the time map, so
+// variable bitrate is followed; a lead past the end of the media takes the
+// rest of the file. It has no clock.
+func directPlayGoal(tm TimeMap, duration, position, target time.Duration) (from, end int64) {
+	position = max(0, position)
+	from = tm.OffsetAt(position)
+	if target >= duration-position {
+		return from, tm.Size
+	}
+	return from, max(from, tm.OffsetAt(position+target))
+}
+
+func (m *Manager) withdrawSessionReadAheadLead(s *session, g *generation) {
+	if g == nil {
+		return
+	}
+	setter, ok := g.src.(core.ReadAheadLeadSetter)
+	if !ok {
+		return
+	}
+	m.readAheadLeadMu.Lock()
+	defer m.readAheadLeadMu.Unlock()
+	playing, _ := m.backendUse(s, g.src)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || s.cur != g {
+		return
+	}
+	// An active encoder still vetoes shared read-ahead. A parked or stopped
+	// holder can only withdraw when there is no live sibling to take over.
+	if s.readAheadHolderLocked() {
+		if s.decision == "" || s.decision == core.DecisionDirectPlay {
+			return
+		}
+	} else if playing {
+		return
+	}
+	setter.SetReadAheadLead(0, 0)
+}
+
+func (m *Manager) withdrawSharedReadAheadLead(src core.MediaSource) {
+	m.readAheadLeadMu.Lock()
+	defer m.readAheadLeadMu.Unlock()
+	withdrawReadAheadLead(src)
+}
+
+func withdrawReadAheadLead(src core.MediaSource) {
+	if setter, ok := src.(core.ReadAheadLeadSetter); ok {
+		setter.SetReadAheadLead(0, 0)
+	}
+}
+
+// A source keeping up can fill the configured window. On a slower source,
+// bound the work to the bytes it can deliver over that same span.
+func sourceReserveBytes(limit int64, target time.Duration, media, rate float64) int64 {
+	bps := media
+	if rate > 0 && (bps <= 0 || rate < bps) {
+		bps = rate
+	}
+	if bps <= 0 {
+		return limit
+	}
+	return int64(min(float64(limit), max(1, bps*target.Seconds())))
 }
 
 // Prepare one replacement while the current encoder and delivered buffer keep

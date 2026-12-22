@@ -1,10 +1,13 @@
 package debrid
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -14,6 +17,80 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
 )
+
+func TestAutomaticRemovalAuditRequiresConfirmation(t *testing.T) {
+	for _, tc := range []struct {
+		kind      string
+		label     string
+		status    int
+		body      string
+		confirmed bool
+	}{
+		{config.DebridRealDebrid, "confirmed", http.StatusNoContent, "", true},
+		{config.DebridRealDebrid, "accepted only", http.StatusAccepted, "", false},
+		{config.DebridRealDebrid, "already gone", http.StatusNotFound, `{"error":"unknown_ressource","error_code":7}`, false},
+		{config.DebridTorrin, "confirmed", http.StatusOK, `{"status":"deleted"}`, true},
+		{config.DebridTorrin, "ambiguous", http.StatusOK, `{"status":"pending"}`, false},
+		{config.DebridAllDebrid, "confirmed", http.StatusOK, `{"status":"success","data":{"message":"Magnet was successfully deleted"}}`, true},
+		{config.DebridAllDebrid, "ambiguous", http.StatusOK, `{"status":"success","data":{}}`, false},
+	} {
+		t.Run(tc.kind+"/"+tc.label, func(t *testing.T) {
+			const id = "555"
+			var calls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if tc.kind == config.DebridAllDebrid && r.Method == http.MethodGet && r.URL.Path == "/v4.1/magnet/status" {
+					fmt.Fprintf(w, `{"status":"success","data":{"magnets":{"id":555,"hash":%q,"statusCode":1}}}`, testHash)
+					return
+				}
+				if r.Method != http.MethodDelete && !(tc.kind == config.DebridAllDebrid && r.Method == http.MethodPost && r.URL.Path == "/v4/magnet/delete") {
+					t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+				}
+				calls.Add(1)
+				w.WriteHeader(tc.status)
+				fmt.Fprint(w, tc.body)
+			}))
+			defer srv.Close()
+			cfg := config.DebridProvider{ID: "fixture", Kind: tc.kind, Name: "Home " + testKey + " https://example.invalid/link", APIKey: testKey, Enabled: true}
+			provider, err := NewProvider(cfg, fastOpts(srv.URL))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var entries bytes.Buffer
+			scope := claimTestScope(store.OpenTest(t), tc.kind, true)
+			scope.svc = &Service{cfg: removalOn, log: slog.New(slog.NewJSONHandler(&entries, nil))}
+			scope.entry = newEntry(cfg, 1)
+			a := scope.begin()
+			ctx := core.WithExplicitPlay(t.Context())
+			a.send(ctx)
+			proof := proofStrong
+			if tc.kind == config.DebridAllDebrid {
+				proof = proofADFresh
+				a.deferred = true
+			}
+			a.ack(claimAnswer{itemID: id, itemKind: itemTorrent, origin: originCreated, proof: proof})
+			flushClaims(t, scope.w)
+			_, err = removeProviderItem(ctx, a, reasonUncachedTrial, id, true, nil, provider.Remove)
+			if calls.Load() != 1 || (err == nil) != tc.confirmed {
+				t.Fatalf("delete calls %d, returned %v", calls.Load(), err)
+			}
+			got := entries.String()
+			if !tc.confirmed {
+				if got != "" {
+					t.Fatalf("unconfirmed deletion was audited: %s", got)
+				}
+				return
+			}
+			for _, want := range []string{"automatic provider item removed", tc.kind, "Home", testHash, string(reasonUncachedTrial)} {
+				if !strings.Contains(got, want) {
+					t.Errorf("missing %q in audit record %s", want, got)
+				}
+			}
+			if strings.Contains(got, testKey) || strings.Contains(got, "example.invalid") {
+				t.Fatalf("audit record leaked an account secret or URL: %s", got)
+			}
+		})
+	}
+}
 
 // The removal rule's last check runs where the delete request leaves:
 // after the account's pacing, after any retry. A window that passes or a
@@ -26,7 +103,7 @@ func TestRemovalLastCheckAtTheWire(t *testing.T) {
 		mk           func(url string) (Provider, *accountPacer)
 	}{
 		{config.DebridRealDebrid, ``, true, func(u string) (Provider, *accountPacer) { p := newRealDebrid(testKey, fastOpts(u)); return p, p.pace }},
-		{config.DebridAllDebrid, `{"status":"success","data":{"message":"ok"}}`, true, func(u string) (Provider, *accountPacer) {
+		{config.DebridAllDebrid, `{"status":"success","data":{"message":"Magnet was successfully deleted"}}`, true, func(u string) (Provider, *accountPacer) {
 			p := newAllDebrid(testKey, fastOpts(u))
 			return p, p.pace
 		}},
@@ -34,7 +111,7 @@ func TestRemovalLastCheckAtTheWire(t *testing.T) {
 			p := newTorBox(testKey, fastOpts(u))
 			return p, p.api
 		}},
-		{config.DebridTorrin, `{}`, true, func(u string) (Provider, *accountPacer) { p := newTorrin(testKey, fastOpts(u)); return p, p.api }},
+		{config.DebridTorrin, `{"status":"deleted"}`, true, func(u string) (Provider, *accountPacer) { p := newTorrin(testKey, fastOpts(u)); return p, p.api }},
 	}
 	type env struct {
 		scope  *claimScope
@@ -69,6 +146,10 @@ func TestRemovalLastCheckAtTheWire(t *testing.T) {
 				var once sync.Once
 				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					if r.Method == http.MethodGet {
+						if k.kind == config.DebridAllDebrid && r.URL.Path == "/v4.1/magnet/status" {
+							fmt.Fprintf(w, `{"status":"success","data":{"magnets":{"id":555,"hash":%q,"statusCode":1}}}`, testHash)
+							return
+						}
 						http.NotFound(w, r)
 						return
 					}
@@ -99,7 +180,12 @@ func TestRemovalLastCheckAtTheWire(t *testing.T) {
 				ctx := core.WithExplicitPlay(t.Context())
 				a := e.scope.begin()
 				a.send(ctx)
-				a.ack(claimAnswer{itemID: "555", itemKind: itemTorrent, origin: originCreated, proof: proofStrong})
+				proof := proofStrong
+				if k.kind == config.DebridAllDebrid {
+					proof = proofADFresh
+					a.deferred = true
+				}
+				a.ack(claimAnswer{itemID: "555", itemKind: itemTorrent, origin: originCreated, proof: proof})
 				a.noteTrial(reasonUncachedTrial)
 				flushClaims(t, e.scope.w)
 				// The pacer's clock is fake and its wait for a slot is the

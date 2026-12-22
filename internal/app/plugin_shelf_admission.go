@@ -158,6 +158,17 @@ func (a *App) publishPluginShelfAdmissionOnFirstPush(ctx context.Context, id cor
 	}
 }
 
+// A library upgraded from before the shelf index, or restored, has nothing
+// published until its next sync. Its first read publishes it instead, so
+// pages read the index once online work has built it rather than reading
+// every match of each shelf meanwhile.
+func (a *App) publishUnpublishedPluginShelves(id core.LibraryID, done func()) bool {
+	return a.background.Start(func(ctx context.Context) {
+		defer done()
+		a.publishPluginShelfAdmissionOnFirstPush(ctx, id)
+	})
+}
+
 func (a *App) removeViewerPluginShelfAdmission(ctx context.Context, viewerID int64) {
 	if a.pluginsRT != nil && a.pluginsRT.pluginitems != nil {
 		if err := a.pluginsRT.pluginitems.RemoveShelfAdmissionViewer(ctx, viewerID); err != nil {

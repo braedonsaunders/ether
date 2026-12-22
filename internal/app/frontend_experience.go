@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -20,6 +21,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend/kit/quality"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/reqmemo"
 	"github.com/braedonsaunders/ether/internal/frontends/vela"
+	"github.com/braedonsaunders/ether/internal/perftrace"
 	"github.com/braedonsaunders/ether/internal/personalize"
 	"github.com/braedonsaunders/ether/internal/plugins/adapters"
 	"github.com/braedonsaunders/ether/internal/resolver"
@@ -354,7 +356,9 @@ func (a *App) newSurfaceExperience(protocol core.Protocol, artwork ...frontend.A
 		return a.cachedOrLocalPersonalGet(titleContext(ctx), key)
 	}, GetScopeTitles: func(ctx context.Context, keys []core.RatingKey) (map[core.RatingKey]core.Title, error) {
 		return a.cachedOrLocalPersonalGetMany(titleContext(ctx), keys)
-	}, AllowEntry: entryPolicy.Subject, Collections: cols, ChannelPermissions: channelPermissions, PlaylistExistsBatch: playlistExistsBatch, CollectionMembers: func(ctx context.Context, u *core.User, key core.RatingKey, entries []core.NeutralEntryRef) bool {
+	}, AllowEntry: entryPolicy.Subject, AllowTitles: func(ctx context.Context, u *core.User, keys []core.RatingKey) map[core.RatingKey]bool {
+		return a.favoriteStoredTitleKeys(titleContext(ctx), u, keys, rowVis)
+	}, Collections: cols, ChannelPermissions: channelPermissions, PlaylistExistsBatch: playlistExistsBatch, CollectionMembers: func(ctx context.Context, u *core.User, key core.RatingKey, entries []core.NeutralEntryRef) bool {
 		return rowViewCollectionMembers(ctx, a.collections, u, key, entries)
 	}, Impression: a.personalize.RecordNeutralImpression, EntryImpression: a.personalize.RecordNeutralEntryImpression, DetailOpen: a.personalize.RecordDetailOpen}
 	if protocol == "vela" {
@@ -468,7 +472,7 @@ func (a *App) newSurfaceExperience(protocol core.Protocol, artwork ...frontend.A
 			return false, nil
 		}
 		return a.episodeorder.Customized(ctx, u)
-	}}, AddedTimes: a.catalog.CachedAddedTimes, PlayedEpisodes: experience.PlayedEpisodeDeps{Page: a.catalog.PlayedEpisodesByLastViewed, Count: a.catalog.CountPlayedEpisodes}, FavoriteEpisodes: experience.FavoriteEpisodeDeps{Page: a.catalog.FavoriteEpisodesByKey, Count: a.catalog.CountFavoriteEpisodes}, LatestGroupedBrowse: a.catalog.LatestGroupedBrowse, CountUnplayedAired: a.catalog.CountUnplayedAired, SimilarSource: a.catalog.Similar, FilterRecommendations: a.personalize.FilterRecommendations, Collections: a.collections, Franchises: a.catalog, CollectionMemberCounts: a.catalog.CollectionMemberCounts, Playlists: a.playlists, StoredPlaylistPage: a.catalog.StoredPlaylistPage, Scheduled: a.scheduledEpisodes, ScheduledSeasonBatch: a.catalog.ScheduledSeasonBatch, UpcomingEpisodesEnabled: func() bool { return a.cfg.Read().Catalog.ShowUpcomingEpisodes }, Grouped: a.groupedShows, Search: a.experienceSearch(vis, stepAside), CachedGet: a.catalog.CachedGet, CachedGetMany: a.catalog.CachedGetMany, ArtworkGet: a.catalog.ArtworkTitle, ArtworkGetMany: a.catalog.ArtworkTitles, ArtworkRows: a.catalog.ArtworkRows, VisibilityRows: a.catalog.CachedVisibilityRows, PlaylistVisibilityRows: a.catalog.CachedPlaylistVisibilityRows, ParentTitles: a.catalog.ResolveStoredShowParents, Get: func(ctx context.Context, u *core.User, k core.RatingKey) (*core.Title, error) {
+	}}, AddedTimes: a.catalog.CachedAddedTimes, PlayedEpisodes: experience.PlayedEpisodeDeps{Page: a.catalog.PlayedEpisodesByLastViewed, Count: a.catalog.CountPlayedEpisodes}, FavoriteEpisodes: experience.FavoriteEpisodeDeps{Page: a.catalog.FavoriteEpisodesByKey, Count: a.catalog.CountFavoriteEpisodes}, LatestGroupedBrowse: a.catalog.LatestGroupedBrowse, CountUnplayedAired: a.catalog.CountUnplayedAired, SimilarSource: a.catalog.Similar, FilterRecommendations: a.personalize.FilterRecommendations, Collections: a.collections, Franchises: a.catalog, CollectionMemberCounts: a.catalog.CollectionMemberCounts, CollectionMemberPresence: a.catalog.CollectionMemberPresence, Playlists: a.playlists, StoredPlaylistPage: a.catalog.StoredPlaylistPage, Scheduled: a.scheduledEpisodes, ScheduledSeasonBatch: a.catalog.ScheduledSeasonBatch, UpcomingEpisodesEnabled: func() bool { return a.cfg.Read().Catalog.ShowUpcomingEpisodes }, Grouped: a.groupedShows, Search: a.experienceSearch(vis, stepAside), CachedGet: a.catalog.CachedGet, CachedGetMany: a.catalog.CachedGetMany, ArtworkGet: a.catalog.ArtworkTitle, ArtworkGetMany: a.catalog.ArtworkTitles, ArtworkRows: a.studioArtworkRows, VisibilityRows: a.catalog.CachedVisibilityRows, PlaylistVisibilityRows: a.catalog.CachedPlaylistVisibilityRows, ParentTitles: a.catalog.ResolveStoredShowParents, Get: func(ctx context.Context, u *core.User, k core.RatingKey) (*core.Title, error) {
 		if a.episodeorder != nil {
 			return a.episodeorder.Get(ctx, u, k)
 		}
@@ -846,7 +850,7 @@ func (a *App) newSurfaceExperience(protocol core.Protocol, artwork ...frontend.A
 	}
 	deps.VibeSearch = a.collections
 	deps.SearchSources = a.searchSourcesFor(stepAside)
-	deps.FavoriteShows = a.favoriteShows
+	deps.FavoriteShowsFor = a.favoriteShowsFor
 	deps.PrioritizeAvailable = func(ctx context.Context, items []core.Title) []core.Title {
 		if a.availability == nil {
 			return items
@@ -1000,6 +1004,8 @@ func (a *App) newSurfaceExperience(protocol core.Protocol, artwork ...frontend.A
 				revision, err = experience.ReadPlexHomeRevision(ctx, db, u.ID, pending, policy, sources, collectionID)
 				revision.SectionGateFallback, revision.SectionUsesRules = fallback, usesRules
 				revision.SharedSectionGate = frontend.PostgresDatabase(db)
+			} else if protocol == "vela" {
+				revision, err = experience.ReadVelaHomeRevision(ctx, db, u.ID, pending)
 			} else {
 				var viewerRevision experience.ViewerRevision
 				viewerRevision, err = experience.ReadViewerRevision(ctx, db, u.ID, pending)
@@ -1008,7 +1014,7 @@ func (a *App) newSurfaceExperience(protocol core.Protocol, artwork ...frontend.A
 			if err != nil {
 				return frontend.HomeRevision{}, err
 			}
-			if a.personalize != nil {
+			if a.personalize != nil && (protocol != "vela" || revision.Recommendations == 0) {
 				revision.Recommendations = a.personalize.RecommendationRevisionContext(ctx, u.ID)
 			}
 			if protocol == "plex" || protocol == "vela" {
@@ -1035,6 +1041,9 @@ func (a *App) newSurfaceExperience(protocol core.Protocol, artwork ...frontend.A
 	}
 	if protocol == "vela" {
 		deps.CollectionLayout = a.personalize
+	}
+	if protocol == "jellyfin" || protocol == "emby" {
+		deps.FacetFilter = a.catalog.MediaBrowserFacetFilter
 	}
 	service, err := experience.NewService(deps)
 	if err != nil {
@@ -1332,7 +1341,8 @@ func (s *surfaceExperience) ListRowViews(ctx context.Context, req frontend.RowVi
 
 // BeginBootstrapRead is used only by Vela's outer before/after revision fence.
 func (s *surfaceExperience) BeginBootstrapRead(ctx context.Context, viewer *frontend.Viewer, revision frontend.HomeRevision) context.Context {
-	return experience.WithBootstrapProof(frontend.WithSearchMemo(ctx), viewer.ID, revision.Policy)
+	ctx = catalog.WithFreshPageTitleSnapshots(frontend.WithSearchMemo(ctx))
+	return experience.WithBootstrapProof(ctx, viewer.ID, revision.Policy)
 }
 
 func (s *surfaceExperience) ResolveRowViews(ctx context.Context, reqs []frontend.RowViewPageRequest) ([]frontend.RowViewPage, error) {
@@ -1504,6 +1514,31 @@ func (s *surfaceExperience) ItemArtworkPage(ctx context.Context, viewer *core.Vi
 				return nil, err
 			}
 			ctx = prepared
+			// A playlist cover comes from its first members. Read the add-on
+			// members among them in one batch, as their own cards are read,
+			// instead of one full item view per member and artwork kind.
+			var pluginMembers []core.RatingKey
+			for _, key := range candidates {
+				if key.IsPluginKey() {
+					pluginMembers = append(pluginMembers, key)
+				}
+			}
+			if len(pluginMembers) > 0 && s.pluginLibs != nil {
+				pivs, err := s.pluginLibs.ItemsMany(core.WithNoContainerExpand(ctx), pluginMembers)
+				if err == nil {
+					titles := make(map[core.RatingKey]*core.Title, len(pluginMembers))
+					for _, key := range pluginMembers {
+						titles[key] = nil
+						if piv, ok := pivs[key]; ok {
+							title := piv.Title
+							titles[key] = &title
+						}
+					}
+					ctx = withPluginArtworkTitlePage(ctx, titles)
+				} else if ctxErr := ctx.Err(); ctxErr != nil {
+					return nil, ctxErr
+				}
+			}
 			if s.preloadArtworkTitles != nil {
 				for _, key := range candidates {
 					parent := key.Parent()
@@ -1865,6 +1900,14 @@ type rowCacheSlot struct {
 	rows  []frontend.Row
 	ready bool
 	busy  bool
+	// pending rows lack what deferred work had not produced. They stay
+	// fresh until some of that work settles, which advances epoch.
+	pending bool
+	epoch   uint64
+}
+
+func (slot rowCacheSlot) current() bool {
+	return !slot.pending || slot.epoch == core.HomeWorkEpoch()
 }
 
 const homeRowCacheTTL = 15 * time.Second
@@ -1971,23 +2014,34 @@ func (s *surfaceExperience) readRows(ctx context.Context, req frontend.RowReques
 
 	s.rowMu.Lock()
 	slot := s.rowCache[key]
-	fresh := slot.ready && slot.gen == gen && time.Since(slot.at) < homeRowCacheTTL
+	fresh := slot.ready && slot.gen == gen && time.Since(slot.at) < homeRowCacheTTL && slot.current()
 	if fresh || (slot.ready && slot.gen == gen && slot.busy) {
 		rows := cloneHomeRows(slot.rows)
 		s.rowMu.Unlock()
+		if slot.pending {
+			frontend.ReportHomeWorkPending(ctx)
+		}
 		return rows, nil
 	}
 	stale := slot.ready && slot.gen == gen
 	if stale {
+		if slot.pending {
+			frontend.ReportHomeWorkPending(ctx)
+		}
 		slot.busy = true
 		s.rowCache[key] = slot
 		rows := cloneHomeRows(slot.rows)
+		request := ctx
+		done := perftrace.BeginBackgroundWork(request)
 		if !s.background.Start(func(ctx context.Context) {
+			defer done()
+			ctx = frontend.CarryQueryStats(ctx, request)
 			if project != nil {
 				ctx = frontend.WithRowSnapshotProjection(ctx, projection, project)
 			}
 			s.refreshRows(ctx, key, gen, req, issue)
 		}) {
+			done()
 			slot.busy = false
 			s.rowCache[key] = slot
 		}
@@ -1995,6 +2049,7 @@ func (s *surfaceExperience) readRows(ctx context.Context, req frontend.RowReques
 		return rows, nil
 	}
 	s.rowMu.Unlock()
+	epoch := core.HomeWorkEpochFor(ctx)
 	var pending atomic.Bool
 	observed := frontend.WithFullHomeWorkPending(ctx, func() {
 		pending.Store(true)
@@ -2009,8 +2064,10 @@ func (s *surfaceExperience) readRows(ctx context.Context, req frontend.RowReques
 	}
 	// A model can finish while a cold snapshot uses the previous model.
 	// Serve this policy-checked response and let the next read use the new model.
-	if !pending.Load() && s.rowRecommendationRevision(req) == gen.recommendations {
-		s.storeRows(key, viewerID, gen, rows)
+	// Rows that lack only deferred work are kept until that work settles;
+	// loading them again before then reads the same unfinished inputs.
+	if s.rowRecommendationRevision(req) == gen.recommendations {
+		s.storeRows(key, viewerID, gen, rows, pending.Load(), epoch)
 	}
 	return rows, nil
 }
@@ -2063,19 +2120,20 @@ func (s *surfaceExperience) refreshRows(parent context.Context, key string, gen 
 	if s.rowRecommendationRevision(req) != gen.recommendations {
 		return
 	}
+	epoch := core.HomeWorkEpochFor(ctx)
 	var pending atomic.Bool
 	rows, err := s.loadRows(frontend.WithFullHomeWorkPending(ctx, func() { pending.Store(true) }), req, issue)
-	if err != nil || pending.Load() || s.checkRowCacheRevision(ctx, req, gen) != nil {
+	if err != nil || s.checkRowCacheRevision(ctx, req, gen) != nil {
 		return
 	}
 	var viewerID int64
 	if req.Viewer != nil {
 		viewerID = req.Viewer.ID
 	}
-	s.storeRows(key, viewerID, gen, rows)
+	s.storeRows(key, viewerID, gen, rows, pending.Load(), epoch)
 }
 
-func (s *surfaceExperience) storeRows(key string, viewerID int64, gen rowCacheRevision, rows []frontend.Row) {
+func (s *surfaceExperience) storeRows(key string, viewerID int64, gen rowCacheRevision, rows []frontend.Row, pending bool, epoch uint64) {
 	s.rowMu.Lock()
 	defer s.rowMu.Unlock()
 	if s.rowWatchMarks[viewerID] != gen.watchMark {
@@ -2084,7 +2142,7 @@ func (s *surfaceExperience) storeRows(key string, viewerID int64, gen rowCacheRe
 	if s.rowCache == nil {
 		s.rowCache = map[string]rowCacheSlot{}
 	}
-	s.rowCache[key] = rowCacheSlot{gen: gen, at: time.Now(), rows: cloneHomeRows(rows), ready: true}
+	s.rowCache[key] = rowCacheSlot{gen: gen, at: time.Now(), rows: cloneHomeRows(rows), ready: true, pending: pending, epoch: epoch}
 }
 
 func (s *surfaceExperience) rowCacheKey(req frontend.RowRequest) (string, uint64) {
@@ -2164,19 +2222,31 @@ func (s *surfaceExperience) loadRows(ctx context.Context, req frontend.RowReques
 	}
 	channelCtx := core.WithLiveApp(ctx, string(s.protocol))
 	channelImages := s.protocol != "stremio" || issue
-	if batch, ok := s.artwork.(interface {
+	prepare, canPrepare := s.artwork.(interface {
 		PrepareChannelArtwork(context.Context, *core.Viewer, []string) (context.Context, error)
-	}); ok && active != nil && channelImages {
+	})
+	batch, canBatch := s.artwork.(interface {
+		ListChannelPage(context.Context, *core.Viewer, core.Device, []string) map[string][]frontend.Image
+	})
+	var channelPage map[string][]frontend.Image
+	if active != nil && channelImages && (canPrepare || canBatch) {
 		var ids []string
+		seen := make(map[string]bool)
 		for _, row := range rows {
 			for _, entry := range row.Entries {
-				if entry.LiveChannel != nil {
-					ids = append(ids, entry.LiveChannel.ID)
+				if channel := entry.LiveChannel; channel != nil && !seen[channel.ID] {
+					seen[channel.ID] = true
+					ids = append(ids, channel.ID)
 				}
 			}
 		}
-		if prepared, err := batch.PrepareChannelArtwork(channelCtx, active, ids); err == nil {
-			channelCtx = prepared
+		if canPrepare {
+			if prepared, err := prepare.PrepareChannelArtwork(channelCtx, active, ids); err == nil {
+				channelCtx = prepared
+			}
+		}
+		if canBatch {
+			channelPage = batch.ListChannelPage(channelCtx, active, req.Device, ids)
 		}
 	}
 	for _, row := range rows {
@@ -2191,8 +2261,11 @@ func (s *surfaceExperience) loadRows(ctx context.Context, req frontend.RowReques
 				channel.Logo = ""
 				// Stremio Home snapshots feed title-only catalogues.
 				if active != nil && s.artwork != nil && channelImages {
-					images, complete, e := s.artwork.List(channelCtx, frontend.ArtworkRequest{Viewer: active, Device: req.Device, Channel: channel.ID})
-					if e == nil && complete {
+					if canBatch {
+						if images, ok := channelPage[channel.ID]; ok {
+							channel.Images = slices.Clone(images)
+						}
+					} else if images, complete, err := s.artwork.List(channelCtx, frontend.ArtworkRequest{Viewer: active, Device: req.Device, Channel: channel.ID}); err == nil && complete {
 						channel.Images = images
 					}
 				}

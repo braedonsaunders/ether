@@ -26,6 +26,9 @@ func (s *Service) RememberedReleaseAllowed(ctx context.Context, t *core.Title, r
 	}
 	req := s.numberedRequest(ctx, s.searchRequest(ctx, t), true)
 	req = s.withBroadcastEpisodes(ctx, req, []core.Release{rel})
+	if req.Type == core.TypeMovie {
+		rel = withMovieSourceIdentity(rel)
+	}
 	if rel.Info.Title == "" {
 		rel.Info = releaseparse.Parse(rel.Name)
 	}

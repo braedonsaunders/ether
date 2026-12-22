@@ -24,7 +24,8 @@ import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import { Artwork } from "../../components/Artwork";
 import { ErrorPanel } from "../../components/feedback";
-import { DomainPage, useRouteTab, type PageTab } from "../../components/layout";
+import { DomainPage, useRouteTab } from "../../components/layout";
+import type { PageTab } from "../../components/PageHeader";
 import { ResponsiveActions } from "../../components/ResponsiveActions";
 import { LevelBadge } from "../../components/status";
 import { t } from "../../i18n";
@@ -66,7 +67,10 @@ export default function Plugins() {
       setParams(next, { replace: true });
     }
   };
-  const [installUrl, setInstallUrl] = useState<string | null>(null);
+  // ?add=link opens the drawer that adds one from its address (the library picker links here).
+  const [installUrl, setInstallUrl] = useState<string | null>(() =>
+    params.get("add") === "link" ? "" : null,
+  );
   const [installMode, setInstallMode] = useState<"link" | "file">("link");
   const [browsing, setBrowsing] = useState(false);
   const [logRevision, setLogRevision] = useState(0);
@@ -253,7 +257,10 @@ export default function Plugins() {
         open={installUrl !== null}
         initialUrl={installUrl ?? ""}
         mode={installMode}
-        onClose={() => setInstallUrl(null)}
+        onClose={() => {
+          setInstallUrl(null);
+          if (params.has("add")) navigate("/plugins", { replace: true });
+        }}
         onInstalled={(id) => void installed(id)}
       />
       {browsing ? (

@@ -215,15 +215,30 @@ func (s *State) cachedHiddenRecordings(ctx context.Context, uid int64) ([]core.R
 	if ok && row.generation == generation && (s.hiddenTTL == 0 || now.Before(row.expires)) {
 		return row.keys, nil
 	}
-	// Cache only committed rows from the primary. A lagging catalogue
-	// reader could otherwise repopulate the cache after an invalidation.
-	keys, err := s.hiddenRecordingCopies(ctx, uid)
-	if err == nil {
-		s.hiddenMu.Lock()
-		if s.hiddenGeneration.Load() == generation {
-			s.hiddenCache.Add(uid, hiddenRecordings{keys, generation, now.Add(s.hiddenTTL)})
+	// The painters of one response ask at the same time when the cache is
+	// cold; they share one read. A read started before an invalidation is
+	// not shared with callers that arrive after it.
+	flight := strconv.FormatInt(uid, 10) + ":" + strconv.FormatUint(generation, 10)
+	loaded := s.hiddenLoads.DoChan(flight, func() (any, error) {
+		// Cache only committed rows from the primary. A lagging catalogue
+		// reader could otherwise repopulate the cache after an invalidation.
+		keys, err := s.hiddenRecordingCopies(context.WithoutCancel(ctx), uid)
+		if err == nil {
+			s.hiddenMu.Lock()
+			if s.hiddenGeneration.Load() == generation {
+				s.hiddenCache.Add(uid, hiddenRecordings{keys, generation, now.Add(s.hiddenTTL)})
+			}
+			s.hiddenMu.Unlock()
 		}
-		s.hiddenMu.Unlock()
+		return keys, err
+	})
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case r := <-loaded:
+		if r.Err != nil {
+			return nil, r.Err
+		}
+		return r.Val.([]core.RatingKey), nil
 	}
-	return keys, err
 }

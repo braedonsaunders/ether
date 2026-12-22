@@ -34,10 +34,82 @@ BEGIN PERFORM catalog_queue_section_hub_revision('movie', 0); RETURN NULL; END; 
 	// inserts are also queued once per statement.
 	store.Register(component, 2, "SELECT 1;")
 	store.RegisterDialect(component, 2, store.Postgres, sectionHubAppendOnlySQL)
+	// Version 3 (#1729) publishes the queue after the writer commits, in a
+	// short transaction of its own (foldSectionHubRevisions). Folding at
+	// commit updated the two counter rows inside every writer, so two
+	// catalogue writers met on them: a REPEATABLE READ sync chunk failed
+	// with 40001 at COMMIT whenever another writer had published first.
+	// Writers now only append; readers add the committed queue to the
+	// counters (SectionHubRevisionSQL).
+	store.Register(component, 3, "SELECT 1;")
+	store.RegisterDialect(component, 3, store.Postgres, sectionHubFoldSQL)
+	store.RegisterAfterVersion(component, 3, "catalog_browse_invalidation", 3)
+	// An older dump may still carry the commit marker table.
 	store.RegisterLocalTable("catalog_section_hub_publish")
-	store.RegisterRestore("catalog_section_hub_publish", func(context.Context, *sql.Tx) (func(context.Context, *sql.Tx) error, error) {
-		return nil, nil
-	}, "catalog_section_hub_publish")
+}
+
+// sectionHubFoldSQL moves publication out of the writer. The queue keeps a
+// row per change; a writer's commit wakes the fold (catalog_queue_commit).
+// The retired commit marker table stays, inert and empty, so the migration
+// is additive for nodes still on the previous version.
+const sectionHubFoldSQL = `
+DROP TRIGGER IF EXISTS catalog_publish_section_hub_revision ON catalog_section_hub_publish;
+DROP FUNCTION IF EXISTS catalog_publish_section_hub_revision();
+CREATE OR REPLACE FUNCTION catalog_queue_section_hub_revisions(kind TEXT, changes BIGINT, loss BIGINT) RETURNS void LANGUAGE plpgsql AS $$
+BEGIN
+ INSERT INTO catalog_section_hub_pending
+ VALUES (txid_current(), CASE WHEN kind='movie' THEN changes ELSE 0 END, CASE WHEN kind='movie' THEN loss ELSE 0 END,
+                         CASE WHEN kind='show' THEN changes ELSE 0 END, CASE WHEN kind='show' THEN loss ELSE 0 END);
+ PERFORM catalog_queue_commit(current_schema());
+END $$;
+-- Concurrent folds claim disjoint rows. Each moves its rows into the
+-- counters in one transaction, so a reader adding the queue to the
+-- counters sees every change once.
+CREATE OR REPLACE FUNCTION catalog_fold_section_hub_revisions(batch_limit INTEGER) RETURNS INTEGER LANGUAGE plpgsql AS $$
+DECLARE claimed tid[]; movie_changes BIGINT; movie_loss BIGINT; show_changes BIGINT; show_loss BIGINT;
+BEGIN
+ SELECT ARRAY(SELECT ctid FROM catalog_section_hub_pending LIMIT batch_limit FOR UPDATE SKIP LOCKED) INTO claimed;
+ IF cardinality(claimed)=0 THEN
+  RETURN 0;
+ END IF;
+ WITH taken AS (DELETE FROM catalog_section_hub_pending WHERE ctid=ANY(claimed) RETURNING *)
+ SELECT COALESCE(SUM(taken.movie_generation),0),COALESCE(SUM(taken.movie_visibility),0),
+  COALESCE(SUM(taken.show_generation),0),COALESCE(SUM(taken.show_visibility),0)
+ INTO movie_changes,movie_loss,show_changes,show_loss FROM taken;
+ -- Movie first, as every fold does.
+ IF movie_changes>0 THEN
+  UPDATE catalog_section_hub_revision
+  SET generation=generation+movie_changes, visibility=visibility+movie_loss
+  WHERE media='movie';
+ END IF;
+ IF show_changes>0 THEN
+  UPDATE catalog_section_hub_revision
+  SET generation=generation+show_changes, visibility=visibility+show_loss
+  WHERE media='show';
+ END IF;
+ RETURN cardinality(claimed);
+END $$;
+`
+
+// SectionHubRevisionSQL reads one media type's published counter (column
+// generation or visibility). On PostgreSQL it adds the committed changes
+// the fold has not moved yet, in the same snapshot, so a reader never waits
+// for the fold and never sees a change twice.
+func SectionHubRevisionSQL(dialect store.Dialect, media, column string) string {
+	base := "(SELECT " + column + " FROM catalog_section_hub_revision WHERE media='" + media + "')"
+	if dialect != store.Postgres {
+		return base
+	}
+	return "(" + base + "+(SELECT CAST(COALESCE(SUM(" + media + "_" + column + "),0) AS BIGINT) FROM catalog_section_hub_pending))"
+}
+
+// sectionHubFoldBatch bounds the queue rows one fold transaction moves.
+const sectionHubFoldBatch = 4096
+
+func foldSectionHubRevisions(ctx context.Context, db *sql.DB) (int, error) {
+	var n int
+	err := db.QueryRowContext(ctx, `SELECT catalog_fold_section_hub_revisions(?)`, sectionHubFoldBatch).Scan(&n)
+	return n, err
 }
 
 // The queue is empty outside a transaction, so changing its key is O(1).

@@ -14,6 +14,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/atomicfile"
 	"github.com/braedonsaunders/ether/internal/hoststat"
+	"github.com/braedonsaunders/ether/internal/livestat"
 	"modernc.org/sqlite"
 )
 
@@ -324,7 +325,7 @@ func snapshotBeforeUpgrade(ctx context.Context, db *sql.DB, path string, ms []mi
 		// Keep the previous low-space behavior for the SQLite fallback.
 		// A reflink can succeed without needing to reclaim the old copy.
 		compact := false
-		if st, err := os.Stat(path); err == nil && snapshotVolumeShort(path, st.Size()) {
+		if st, err := livestat.Stat(path); err == nil && snapshotVolumeShort(path, st.Size()) {
 			compact = true
 			_ = os.Remove(dst)
 			_ = os.RemoveAll(dst + PreMigrateFilesSuffix)

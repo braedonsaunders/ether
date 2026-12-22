@@ -37,13 +37,25 @@ func applySourcePlayChanges(changes string) string {
 		failed=stats_source_play_hours.failed+excluded.failed;`
 }
 
+// sourcePlayBackfill totals the plays a server held when it installed
+// stats_source_play_hours (play_rollup_backfill.go). Until it is done the
+// source report totals the plays themselves (sourcePlayHours).
+const sourcePlayBackfill = "stats_source_play_backfill"
+
+func sourcePlayTotals(where string) string {
+	return applySourcePlayChanges(sourcePlayChanges("stats_plays", "1") + ` AND ` + where)
+}
+
 func init() {
 	const component = "stats_source_play_rollup"
 	store.RegisterAfter(component, "stats")
-	backfill := applySourcePlayChanges(sourcePlayChanges("stats_plays", "1"))
-	store.Register(component, 1, sourcePlayRollupSchema+backfill+sqliteSourcePlayRollup())
-	store.RegisterDialect(component, 1, store.Postgres, "LOCK TABLE stats_plays IN SHARE ROW EXCLUSIVE MODE;"+
-		sourcePlayRollupSchema+backfill+postgresSourcePlayRollup())
+	backfill := sourcePlayTotals("1=1")
+	pending := store.BackfillPending(sourcePlayBackfill)
+	store.Register(component, 1, sourcePlayRollupSchema+sqliteSourcePlayRollup()+pending)
+	store.RegisterDialect(component, 1, store.Postgres, sourcePlayRollupSchema+postgresSourcePlayRollup()+pending)
+	registerPlayRollupBackfill(sourcePlayBackfill, component, 1, playRollup{
+		table: "stats_source_play_hours", bucket: "hour", seconds: 3600, total: sourcePlayTotals,
+	})
 	store.RegisterLocalTable("stats_source_play_hours")
 	store.RegisterRestore("stats_source_play_hours", func(context.Context, *sql.Tx) (func(context.Context, *sql.Tx) error, error) {
 		return func(ctx context.Context, tx *sql.Tx) error {
@@ -85,11 +97,11 @@ func postgresSourcePlayRollup() string {
 		WHERE h.hour=p.hour AND h.day=p.day AND h.origin=p.origin AND h.plays=0;`
 	return `
 CREATE FUNCTION stats_source_play_insert() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
-	` + applySourcePlayChanges(add) + ` RETURN NULL; END $$;
+	` + store.BackfillHold(sourcePlayBackfill) + applySourcePlayChanges(add) + ` RETURN NULL; END $$;
 CREATE FUNCTION stats_source_play_delete() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
-	` + applySourcePlayChanges(remove) + prune + ` RETURN NULL; END $$;
+	` + store.BackfillHold(sourcePlayBackfill) + applySourcePlayChanges(remove) + prune + ` RETURN NULL; END $$;
 CREATE FUNCTION stats_source_play_update() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
-	` + applySourcePlayChanges(remove+" UNION ALL "+add) + prune + ` RETURN NULL; END $$;
+	` + store.BackfillHold(sourcePlayBackfill) + applySourcePlayChanges(remove+" UNION ALL "+add) + prune + ` RETURN NULL; END $$;
 CREATE FUNCTION stats_source_play_truncate() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
 	TRUNCATE stats_source_play_hours; RETURN NULL; END $$;
 CREATE TRIGGER stats_source_play_insert AFTER INSERT ON stats_plays
@@ -100,4 +112,27 @@ CREATE TRIGGER stats_source_play_update AFTER UPDATE ON stats_plays
 	REFERENCING OLD TABLE AS removed NEW TABLE AS added FOR EACH STATEMENT EXECUTE FUNCTION stats_source_play_update();
 CREATE TRIGGER stats_source_play_truncate AFTER TRUNCATE ON stats_plays
 	FOR EACH STATEMENT EXECUTE FUNCTION stats_source_play_truncate();`
+}
+
+// sourcePlayHours is the table of hourly play totals by source from the hour
+// from up to the hour to (no end when to is 0), as a table expression named
+// hours, with its arguments. Until the backfill is done it totals the plays.
+func (s *Service) sourcePlayHours(ctx context.Context, from, to int64) (string, []any, error) {
+	ready, err := store.Applied(ctx, s.db, sourcePlayBackfill, 1)
+	if err != nil {
+		return "", nil, err
+	}
+	if ready {
+		where, args := "hour>=?", []any{from}
+		if to != 0 {
+			where, args = where+" AND hour<?", append(args, to)
+		}
+		return `(SELECT hour,day,origin,plays,failovers,failed FROM stats_source_play_hours WHERE ` + where + `) AS hours`, args, nil
+	}
+	where, args := "started>=?", []any{from * 3600}
+	if to != 0 {
+		where, args = where+" AND started<?", append(args, to*3600)
+	}
+	return `(SELECT hour,day,origin,SUM(plays) AS plays,SUM(failovers) AS failovers,SUM(failed) AS failed FROM (` +
+		sourcePlayChanges("stats_plays", "1") + ` AND ` + where + `) AS p GROUP BY hour,day,origin) AS hours`, args, nil
 }

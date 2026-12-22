@@ -550,7 +550,7 @@ func (s *Service) finishImportedGuide(ctx context.Context, write guideImportWrit
 		if err := s.o.DB.QueryRowContext(ctx, `SELECT generation FROM livetv_channel_epoch WHERE id=1`).Scan(&generation); err != nil {
 			return false, nil, err
 		}
-		rows, err := s.o.DB.QueryContext(ctx, `SELECT data FROM livetv_channels WHERE `+store.JSONText(store.DialectOf(s.o.DB), "data", "kind")+`='iptv' ORDER BY id`)
+		rows, err := s.o.DB.QueryContext(ctx, `SELECT id,data FROM livetv_channels WHERE `+store.JSONText(store.DialectOf(s.o.DB), "data", "kind")+`='iptv' ORDER BY id`)
 		if err != nil {
 			return false, nil, err
 		}

@@ -176,7 +176,7 @@ const identifyEligible = ` FROM local_files
 func (s *Service) selectIdentifyDirs(ctx context.Context, rootID int64, refreshLegacy bool, selectDir func(string) error) error {
 	args := []any{rootID, int(KindVideo), int(KindDisc), int(KindStrm)}
 	rows, err := s.db.QueryContext(ctx, "SELECT DISTINCT dir"+identifyEligible+` AND match_state<>'ignored'
-			AND ((?=1 AND match_evidence='') OR (manual=0 AND match_source<>'arr'
+			AND ((?=1 AND match_evidence='') OR (manual=0 AND match_source NOT IN ('arr','owner','manual')
 			AND (match_state='unmatched' OR (match_state='needs_look' AND match_evidence NOT LIKE 'review:%')
 			OR (match_state='matched' AND match_source='nfo' AND title_key=0)
 			OR (`+missingEpisodeCoordinates+`) OR match_evidence LIKE 'moved:%' OR match_evidence LIKE 'retry:%')))`, append(args, b2i(refreshLegacy))...)
@@ -226,7 +226,7 @@ func (s *Service) dirsNeedingIdentify(ctx context.Context, rootID int64, arr map
 			return nil
 		}
 		query := "SELECT relpath,dir,match_state,match_source,title_key,arr_evidence" + identifyEligible +
-			` AND manual=0 AND relpath IN (` + strings.TrimSuffix(strings.Repeat("?,", len(values)), ",") + ")"
+			` AND manual=0 AND match_source NOT IN ('owner','manual') AND relpath IN (` + strings.TrimSuffix(strings.Repeat("?,", len(values)), ",") + ")"
 		rows, err := s.db.QueryContext(ctx, query, append(args, values...)...)
 		if err != nil {
 			return err

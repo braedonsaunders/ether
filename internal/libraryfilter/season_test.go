@@ -1,6 +1,7 @@
 package libraryfilter
 
 import (
+	"context"
 	"encoding/json"
 	"testing"
 
@@ -58,7 +59,7 @@ func TestSeasonRulesStayOutOfTitleRules(t *testing.T) {
 		t.Fatalf("rules=%d seasonRules=%d, want 1 and 1", len(f.rules), len(f.seasonRules))
 	}
 	show := &core.Title{Type: core.TypeShow, Title: "Bluey", Genres: []string{"animation"}}
-	if f.Hidden(show) {
+	if f.Hidden(context.Background(), show) {
 		t.Fatal("a season rule hid a show")
 	}
 	kept, idx := PreviewableRules([]core.LibraryExclusion{hideSpecialsGroup(), horror})

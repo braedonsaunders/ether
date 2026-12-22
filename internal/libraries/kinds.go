@@ -19,17 +19,6 @@ func CatalogueKinds() []CatalogueKind {
 	}
 }
 
-// CatalogueKindKeys returns the media-type keys of all registered catalogue
-// and collection library content kinds.
-func CatalogueKindKeys() []core.MediaType {
-	kinds := CatalogueKinds()
-	out := make([]core.MediaType, len(kinds))
-	for i, kind := range kinds {
-		out[i] = kind.Key
-	}
-	return out
-}
-
 // SupportsCatalogueKind reports whether mediaType is a registered catalogue or
 // collection library content kind.
 func SupportsCatalogueKind(mediaType core.MediaType) bool {

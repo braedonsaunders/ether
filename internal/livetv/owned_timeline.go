@@ -262,8 +262,12 @@ func (t *ownedTimeline) producerChanging() {
 	t.warmSlate()
 }
 
-func (t *ownedTimeline) setCopyOutputDeadline(copyVideo, holdCopyCut bool) {
+func (t *ownedTimeline) setRelayOutputDeadline(guardEncoded, copyVideo, holdCopyCut bool) {
 	t.mu.Lock()
+	// A relay that starts in copy mode can begin encoding mid-session.
+	// Keep the deadline after its first cut clears changingProducer and
+	// preserve the coverage of timelines inherited from passthrough.
+	t.guardOutputDeadline = t.guardOutputDeadline || guardEncoded
 	t.copyOutputDeadline = copyVideo
 	t.holdCopyCut = holdCopyCut
 	t.mu.Unlock()

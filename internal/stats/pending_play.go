@@ -51,6 +51,10 @@ func (r playSnapshot) historyPlay() Play {
 		ChannelNumber: r.channelNumber, LiveSourceName: r.liveSourceName,
 		LiveLoginLabel: r.liveLoginLabel, LiveLoginNumber: r.liveLoginNumber,
 	}
+	if r.sourceKind != nil {
+		row.SourceKind = *r.sourceKind
+		row.sourceKindKnown = true
+	}
 	if p.Client.ClientIP != "" {
 		row.IP = &p.Client.ClientIP
 	}
@@ -133,6 +137,9 @@ func mergeHistory(rows, pending []Play, limit int) []Play {
 			row.Completed = row.Completed || old.Completed
 			row.ReleaseID = cmp.Or(row.ReleaseID, old.ReleaseID)
 			row.ReleaseName = cmp.Or(row.ReleaseName, old.ReleaseName)
+			if !row.sourceKindKnown {
+				row.SourceKind = old.SourceKind
+			}
 			if row.TranscodeNodeID == "" {
 				row.TranscodeNodeID = old.TranscodeNodeID
 				row.TranscodeNodeName = old.TranscodeNodeName

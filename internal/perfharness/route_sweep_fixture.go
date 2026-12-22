@@ -1,9 +1,14 @@
 package perfharness
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"maps"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -25,6 +30,8 @@ const SweepStudio = "Sweep Studio"
 
 // SweepVelaTitleRow is the stocked Home title row visited by the sweep.
 const SweepVelaTitleRow = "rmatmovi0"
+
+const plexMovieSectionHubs = "/hubs/sections/{movieSection}?count=12&includeMeta=1&excludeFields=summary&includeLibraryPlaylists=1"
 
 func sweepFixtureSteps(client Client) []Step {
 	switch client.Surface {
@@ -65,7 +72,7 @@ func sweepFixtureSteps(client Client) []Step {
 		}
 	case "plex":
 		return []Step{
-			{Name: "sweep movie studio", Path: "/library/sections/{movieSection}/studio?type=1", Discover: discoverSweepPlexStudio},
+			{Name: "sweep movie studio", Path: "/library/metadata/" + core.MovieKey(SweepAnchorMovie).String(), Discover: discoverSweepPlexStudio},
 			{Name: "sweep named movie collection",
 				Path: "/library/sections/{movieSection}/collection?title=Fixture+collection+001&X-Plex-Container-Size=1",
 				Discover: func(vars map[string]string, body []byte) {
@@ -92,21 +99,27 @@ func sweepFixtureSteps(client Client) []Step {
 	return nil
 }
 
+// discoverSweepPlexStudio reads the studio from the anchor movie's detail,
+// as a client following a title's studio does. The section's "By Studio"
+// directory is capped to the busiest studios, and at 10x the fixture's
+// studio, whose titles stay the same at both sizes, is not among them.
+// A studio's directory key is its name; percent-encoded spaces work in both
+// the facet path and a query. A miss leaves the parameter unset, so the
+// sweep reports it instead of measuring another studio's escaped name.
 func discoverSweepPlexStudio(vars map[string]string, body []byte) {
+	delete(vars, "studio")
 	var response struct {
 		MediaContainer struct {
-			Directory []struct{ Title, Key string }
+			Metadata []struct {
+				Studio string `json:"studio"`
+			}
 		}
 	}
-	if json.Unmarshal(body, &response) != nil {
+	if json.Unmarshal(body, &response) != nil || len(response.MediaContainer.Metadata) != 1 {
 		return
 	}
-	for _, studio := range response.MediaContainer.Directory {
-		if studio.Title == SweepStudio && studio.Key != "" {
-			// Percent-encoded spaces work in both the facet path and query.
-			vars["studio"] = url.PathEscape(studio.Key)
-			return
-		}
+	if studio := response.MediaContainer.Metadata[0].Studio; studio == SweepStudio {
+		vars["studio"] = url.PathEscape(studio)
 	}
 }
 
@@ -159,47 +172,112 @@ func sweepPlexHubDiscovery() Step {
 		Discover: DiscoverStockedPlexHub}
 }
 
-// DiscoverStockedPlexHub follows the advertised Recently Added movie shelf.
-// Both fixture sizes stock that shelf; arbitrary "more" rows may end at page one.
+// DiscoverStockedPlexHub follows the movie section's newest-titles shelf to
+// its "more" pages: Recently Added, or New Releases when the section's
+// final layout leaves Recently Added out (the sweep fixture's does). Both
+// are fixed shelves, stocked at both sizes, whose pages grow with the
+// library; a data-named shelf (a genre, a person) can differ between sizes.
 func DiscoverStockedPlexHub(vars map[string]string, body []byte) {
+	discoverMovieHubPages(vars, body, false)
+}
+
+// DiscoverFullPlexHubPages selects a section shelf for Mode 1's two full
+// pages. The ordinary sweep also accepts a nonempty partial second page.
+func DiscoverFullPlexHubPages(vars map[string]string, body []byte) {
+	// A Home fallback or a previous pass cannot stand in for this Movies
+	// response. Rediscover both links together and leave them unset on a miss.
+	delete(vars, "hubMore")
+	delete(vars, "hubMoreP2")
+	discoverMovieHubPages(vars, body, true)
+}
+
+func discoverMovieHubPages(vars map[string]string, body []byte, full bool) {
 	var response struct {
 		MediaContainer struct {
 			Hub []struct {
-				Key  string `json:"key"`
-				ID   string `json:"hubIdentifier"`
-				More bool   `json:"more"`
+				Key   string `json:"key"`
+				ID    string `json:"hubIdentifier"`
+				More  bool   `json:"more"`
+				Total int    `json:"totalSize"`
 			}
 		}
 	}
 	if json.Unmarshal(body, &response) != nil {
 		return
 	}
+	var more *url.URL
+	rank := 0
 	for _, hub := range response.MediaContainer.Hub {
 		if strings.HasPrefix(hub.ID, "movie.toprated.genre.") {
 			setOnce(vars, "movieGenreHub", url.PathEscape(hub.ID))
 		}
-		id, _, _ := strings.Cut(hub.ID, "@")
-		if id != "movie.recentlyadded."+vars["movieSection"] || !hub.More || !strings.HasPrefix(hub.Key, "/") {
+		if !hub.More || !strings.HasPrefix(hub.Key, "/") {
 			continue
 		}
 		link, err := url.Parse(hub.Key)
 		if err != nil || link.Host != "" {
 			continue
 		}
-		for _, page := range []struct{ variable, start string }{{"hubMore", "0"}, {"hubMoreP2", "24"}} {
-			query := link.Query()
-			query.Set("X-Plex-Container-Start", page.start)
-			query.Set("X-Plex-Container-Size", "24")
-			link.RawQuery = query.Encode()
-			setOnce(vars, page.variable, link.String())
+		id, _, _ := strings.Cut(hub.ID, "@")
+		shelf := 0
+		switch {
+		case full && hub.Total >= 48 && strings.HasPrefix(link.Path, "/library/collections/") && strings.HasSuffix(link.Path, "/children"):
+			// Mode 1 stocks a native collection on the Movies tab.
+			shelf = 4
+		case full && id == "movie.acclaimed" && hub.Total >= 48:
+			// New Releases is capped at 40. Follow the actual advertised
+			// link for a stable movie shelf that can fill both pages.
+			shelf = 3
+		case id == "movie.recentlyadded."+vars["movieSection"]:
+			shelf = 2
+		case !full && id == "movie.newreleases":
+			shelf = 1
+		}
+		if shelf > rank {
+			more, rank = link, shelf
 		}
 	}
+	if more == nil {
+		return
+	}
+	for _, page := range []struct{ variable, start string }{{"hubMore", "0"}, {"hubMoreP2", "24"}} {
+		query := more.Query()
+		query.Set("X-Plex-Container-Start", page.start)
+		query.Set("X-Plex-Container-Size", "24")
+		more.RawQuery = query.Encode()
+		// Global Home may already have discovered a shorter, unrelated shelf.
+		// Replace both pages with links from the same movie section shelf.
+		vars[page.variable] = more.String()
+	}
+}
+
+type sweepSectionEvidence struct {
+	JSON    bool
+	Hubs    int
+	Partial bool
+}
+
+func readSweepSectionEvidence(body []byte, partial bool) sweepSectionEvidence {
+	var page struct {
+		MediaContainer struct {
+			Hub []json.RawMessage
+		}
+	}
+	if json.Unmarshal(body, &page) != nil {
+		return sweepSectionEvidence{Partial: partial}
+	}
+	return sweepSectionEvidence{JSON: true, Hubs: len(page.MediaContainer.Hub), Partial: partial}
 }
 
 // Fixture-backed reads must exercise the populated route, including the
 // second hub page. Leave ordinary sweep status and body checks in place.
-func sweepFixtureContract(step Step) Step {
+func sweepFixtureContract(request sweepRequest) Step {
+	step := request.step
 	switch {
+	case request.restricted && request.key.Surface == "plex" && request.key.Method == http.MethodGet &&
+		step.Path == plexMovieSectionHubs && (request.client.Name == "plex-web" || request.client.Name == "plex-android"):
+		step.ExpectedStatus = http.StatusOK
+		step.requiredSectionHubs = 3
 	case step.Path == "{hubMore}" || step.Path == "{hubMoreP2}" ||
 		strings.Contains(step.Path, "{studio}"):
 		step.ExpectedStatus = http.StatusOK
@@ -253,6 +331,13 @@ func sweepClientFixtureSteps(request sweepRequest, vars map[string]string) []Ste
 			return []Step{firstPaint, discover}
 		}
 	case "vela":
+		if strings.Contains(path, "{velaEntry}") {
+			// Move and remove run on separate restored workers. Discover
+			// the second entry on the worker that will edit the playlist.
+			delete(vars, "velaPlaylist")
+			delete(vars, "velaEntry")
+			return sweepNamedFixtureSteps(request.client, "scratch playlist create", "scratch playlist add entry", "scratch playlist detail")
+		}
 		if request.key.Method != http.MethodPost {
 			break
 		}
@@ -271,6 +356,13 @@ func sweepClientFixtureSteps(request sweepRequest, vars map[string]string) []Ste
 			return []Step{sweepVelaScratchSignIn()}
 		}
 	case "jellyfin", "emby":
+		if strings.Contains(path, "{matrixPlaylistEntry}") {
+			// The first saved playlist can be empty. Stock two entries so
+			// moving the first to position one changes the order.
+			delete(vars, "matrixPlaylist")
+			delete(vars, "matrixPlaylistEntry")
+			return sweepNamedFixtureSteps(request.client, "fixture POST create playlist", "fixture POST add playlist item", "fixture GET playlist items")
+		}
 		for _, method := range []string{http.MethodPost, http.MethodDelete} {
 			variable := "matrixMB" + method
 			if strings.Contains(path, "{"+variable+"}") {
@@ -382,6 +474,9 @@ func sweepSpecialPath(key MatrixRouteKey) string {
 		return "/discovery/overlays/canvas/{consoleMovieKey}?userId={viewerId}"
 	case "/ether/api/viewers/{id}/contact-info":
 		return "/viewers/{sweepContactViewer}/contact-info"
+	case "/ether/api/libraries/{id}/item/{ref}/art/{role}":
+		ref := core.NewItemRef("community.example.matrixcatalogue", "music", "track-1")
+		return "/libraries/{consoleLiveLibrary}/item/" + url.PathEscape(ref.String()) + "/art/poster"
 	case "/playQueues/{pq}":
 		return "/playQueues/{playQueueID}"
 	case "/status/sessions/history/{history}":
@@ -407,4 +502,104 @@ func sweepSpecialPath(key MatrixRouteKey) string {
 		}
 	}
 	return ""
+}
+
+// prepareSweepRequest restores the worker and discovers any handles specific
+// to that cold application. A timing confirmation uses the same preparation
+// with a restart that always restores the fixture.
+func (r *Runner) prepareSweepRequest(ctx context.Context, worker SweepWorker, viewer Viewer, request sweepRequest, repeat bool) (*session, string, bool, error) {
+	prepared := r.session(viewer, request.client)
+	s := &session{Viewer: prepared.Viewer, vars: maps.Clone(prepared.vars)}
+	queue := request.key.Surface == "plex" && (request.key.Pattern == "/playQueues/{pq}" || strings.HasPrefix(request.step.Path, "/playQueues/{") || strings.Contains(request.step.Path, "{playQueueItemID}"))
+	row := request.key.Surface == "vela" && (request.key.Pattern == "/vela/v0/rows/{id}" || strings.HasPrefix(request.step.Path, "/rows/{"))
+	quick := strings.HasPrefix(request.step.Path, "/QuickConnect/Connect?") && strings.Contains(request.step.Path, "{sweepQuickSecret}")
+	var velaHandle Step
+	if request.key.Surface == "vela" {
+		path, _, _ := strings.Cut(request.step.Path, "?")
+		switch {
+		case strings.Contains(request.step.Path, "cursor={collectionsCursor}"):
+			delete(s.vars, "collectionsCursor")
+			velaHandle = Step{Name: "sweep first collection page", Path: "/libraries/{movieLibrary}/collections?limit=100", Discover: discoverVelaCollectionsCursor}
+		case path == "/interactions":
+			delete(s.vars, "velaRowReceipt")
+			velaHandle = Step{Name: "sweep visible row item", Path: "/rows?limit=24", Discover: discoverMatrixVelaRows}
+		}
+	}
+	prerequisites := sweepClientFixtureSteps(request, s.vars)
+	webCode := strings.Contains(request.step.Body, "{mbWebCode}")
+	if repeat {
+		if queue || quick || row || webCode || velaHandle.Path != "" || slices.ContainsFunc(prerequisites, func(step Step) bool {
+			return sweepMethod(step) != http.MethodGet || step.Body != "" || step.Stream != 0
+		}) {
+			return s, "", false, errors.New("request needs stateful fixture setup")
+		}
+	}
+	_, missing, pathOK := expand(request.step.Path, s.vars)
+	var coldErr error
+	needsCold := request.skip == "" && (pathOK || queue || row || quick || webCode || velaHandle.Path != "" || len(prerequisites) != 0)
+	if needsCold {
+		coldErr = worker.Cold(repeat)
+	}
+	if needsCold && coldErr == nil {
+		// These handles refer to memory that is lost on restart.
+		handle := velaHandle
+		switch {
+		case queue:
+			delete(s.vars, "playQueueID")
+			delete(s.vars, "playQueueItemID")
+			handle = sweepPlexQueue(s.vars)
+		case quick:
+			// Poll secrets expire against the real clock. Start the
+			// flow on the clone immediately before measuring it.
+			delete(s.vars, "sweepQuickSecret")
+			handle = sweepQuickConnect()
+		case row:
+			handle = Step{Name: "sweep row handle", Path: "/rows?limit=24", Discover: discoverSweepVelaRows}
+			delete(s.vars, "velaHomeRow")
+			if strings.Contains(request.step.Path, "{matrixVelaRow}") {
+				delete(s.vars, "matrixVelaRow")
+				delete(s.vars, "matrixVelaRowCursor")
+				handle = Step{Name: "sweep bootstrap handle", Path: "/bootstrap", Discover: discoverMatrixVelaRow}
+			}
+			// Settle the first visit's background work before obtaining
+			// the revision-bound handle used by the measured request.
+			prime := handle
+			prime.Name = "sweep prime row visit"
+			prime.Discover = nil
+			prerequisites = append(prerequisites, prime)
+		}
+		if handle.Path != "" {
+			prerequisites = append(prerequisites, handle)
+		}
+		for _, handle := range prerequisites {
+			res := r.doAt(ctx, "sweep-setup", request.client, s, handle, worker.Port)
+			trace, _, err := worker.Trace(res.Tag)
+			switch {
+			case res.Skipped != "" || !res.outcome().success() || res.Status < 200 || res.Status >= 300:
+				coldErr = fmt.Errorf("%s failed (HTTP %d)", handle.Name, res.Status)
+			case repeat && (res.partialHome || res.sweepNoStore || res.retryAfter || res.Status == http.StatusPartialContent):
+				coldErr = fmt.Errorf("%s did not return a complete response", handle.Name)
+			case err != nil:
+				coldErr = fmt.Errorf("%s: %w", handle.Name, err)
+			case trace.Tag == "":
+				coldErr = fmt.Errorf("%s has no database trace", handle.Name)
+			case handle.Path == "/auth/sign-in" && s.vars["velaScratchAccess"] == "":
+				coldErr = fmt.Errorf("%s did not return an access grant", handle.Name)
+			case trace.Unsettled:
+				coldErr = fmt.Errorf("%s background work did not settle", handle.Name)
+			}
+			if coldErr != nil {
+				break
+			}
+		}
+		if coldErr == nil && webCode {
+			if worker.IssueWebCode == nil {
+				coldErr = errors.New("worker has no web sign-in code issuer")
+			} else {
+				s.vars["mbWebCode"], coldErr = worker.IssueWebCode(ctx, s.Viewer.ID)
+			}
+		}
+		_, missing, pathOK = expand(request.step.Path, s.vars)
+	}
+	return s, missing, pathOK, coldErr
 }

@@ -922,10 +922,7 @@ func (s *Session) startRunAttemptLocked(ctx context.Context, seg int, bigProbe, 
 	if s.info.Video() != nil && !rp.decision.VideoCopy && s.videoTranscodingOff() {
 		return ErrVideoTranscodingDisabled
 	}
-	s.boundHLSRateLocked(s.wantTrack, &rp)
-	if s.sourceLimitKbps > 0 && rp.decision.EncodesVideo(s.info) {
-		rp.rate = boundedHLSRate(s.info, rp.decision, rp.rate, s.sourceLimitKbps, s.hlsPeakWindowLocked())
-	}
+	s.fitRunRateLocked(s.wantTrack, seg, &rp)
 	plannedRate := rp.rate
 	if warm == nil {
 		s.seekRampSeg = -1
@@ -1069,10 +1066,13 @@ func (s *Session) startRunAttemptLocked(ctx context.Context, seg int, bigProbe, 
 			if retry := s.qsvRetries[routeFor(st.hw)]; spec.Decision.VideoCodec == retry.codec && spec.Rate.Quality == retry.quality {
 				spec.QSVMode = retry.mode
 			}
+			if mode := s.m.qsvModeFor(*spec); mode != "" {
+				spec.QSVMode = mode
+			}
 			// This short encode only primes a copy session. Keep its UHD Main10
 			// input off Radeon VCN even if it arrives before any competing run.
 			if rp.mode == ModeFastStart && s.decision.VideoCopy && !spec.Decision.VideoCopy &&
-				amdVAAPIUHDHEVC(spec.Accel, spec.Info.Video()) {
+				spec.Features.amdVAAPIUHDHEVC(spec.Accel, spec.Info.Video()) {
 				spec.SoftwareDecode = true
 			}
 			s.m.guardDecode(spec, s.releaseID)
@@ -1186,11 +1186,8 @@ func (s *Session) startRunAttemptLocked(ctx context.Context, seg int, bigProbe, 
 		spec.Decision.BitrateKbps != rp.decision.BitrateKbps || spec.Rate != plannedRate || s.adaptiveHLS && spec.Rate.MaxrateKbps == 0) {
 		adjusted := rp
 		adjusted.decision, adjusted.rate = spec.Decision, spec.Rate
-		s.boundHLSRateLocked(s.wantTrack, &adjusted)
-		spec.Rate = adjusted.rate
-		if s.sourceLimitKbps > 0 {
-			spec.Rate = boundedHLSRate(s.info, spec.Decision, spec.Rate, s.sourceLimitKbps, s.hlsPeakWindowLocked())
-		}
+		s.fitRunRateLocked(s.wantTrack, seg, &adjusted)
+		spec.Rate, rp.planEnd = adjusted.rate, adjusted.planEnd
 	}
 	var dr *dashRun
 	if s.isDASH() {
@@ -1635,8 +1632,8 @@ func (s *Session) startRunAttemptLocked(ctx context.Context, seg int, bigProbe, 
 	// Run age excludes source preparation, admission and the process start call.
 	r.started = time.Now()
 	launchTime := r.started.Sub(launchStarted)
-	if spec.Protocol == core.ProtocolDASH && len(spec.InputScopeHeaders) != 0 {
-		r.startupInput, _ = inputLease.(interface{ EncoderInputWaitingForData() bool })
+	if len(spec.InputScopeHeaders) != 0 {
+		r.inputWait, _ = inputLease.(interface{ EncoderInputWaitingForData() bool })
 	}
 	r.hardwareInit = hardwareInitCheckFor(args)
 	r.hardwareInit.device = r.hardwareInit.device || spec.usesHardwarePipeline() && !r.rtx
@@ -1821,7 +1818,7 @@ func (s *Session) startRunAttemptLocked(ctx context.Context, seg int, bigProbe, 
 	if s.info.Video() != nil {
 		startLog.Info("ffmpeg started", "segment", seg, "at", spec.Start, "track", r.track, "kind", spec.Decision.Kind,
 			"videoCopy", spec.Decision.VideoCopy, "audioCopy", spec.Decision.AudioCopy, "hw", r.hw, "accel", spec.Accel.Name, "encoder", encoder,
-			"softwareDecode", spec.SoftwareDecode || (!r.rtx && !spec.Decision.VideoCopy && !hasHardwareDecode(args)),
+			"softwareDecode", resolvedSoftwareDecode(spec, args, r.rtx),
 			"target_kbps", spec.Rate.TargetKbps, "maxrate_kbps", spec.Rate.MaxrateKbps, "vbv_kbits", spec.Rate.BufsizeKbps,
 			"prepare_ms", launchStarted.Sub(runRequested).Milliseconds(), "gpu_wait_ms", hardwareWait.Milliseconds(),
 			"launch_ms", (launchTime - hardwareWait).Milliseconds())
@@ -1852,6 +1849,7 @@ func (s *Session) startRunAttemptLocked(ctx context.Context, seg int, bigProbe, 
 		runLog.Info("ffmpeg run", "event", "start", "reason", cause, "qualityReason", qualityReason, "measuredSpeed", spec.qualityRejectedSpeed, "segment", seg, "playhead", s.lastReq, "oldest", s.oldestFetchLocked())
 	}
 	startLog.Debug("ffmpeg args", "args", spec.redactedEncoderArgs(args))
+	r.args = args
 	s.noteEncoder(true, spec, args)
 	s.watchers.Add(1)
 	go s.watch(r, stderr)

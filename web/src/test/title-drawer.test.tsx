@@ -289,7 +289,7 @@ describe("Catalog title drawer", () => {
 
     const episodeDrawer = await screen.findByRole("dialog", { name: "Part 2" });
     fireEvent.click(within(episodeDrawer).getByRole("button", { name: "More actions" }));
-    fireEvent.click(await screen.findByRole("button", { name: "Add NZB" }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Add NZB" }));
 
     const addDrawer = await screen.findByRole("dialog", { name: "Add NZB" });
     expect(episodeDrawer).not.toBeInTheDocument();

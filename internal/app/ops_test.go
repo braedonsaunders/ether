@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -43,6 +44,11 @@ func freePort(t *testing.T) int {
 // serveInBackground runs Serve on dataDir at port until the test ends.
 func serveInBackground(t *testing.T, dataDir string, port int) (base string, stop func() error) {
 	t.Helper()
+	return serveInBackgroundWithLogger(t, dataDir, port, quietLog())
+}
+
+func serveInBackgroundWithLogger(t *testing.T, dataDir string, port int, logger *slog.Logger) (base string, stop func() error) {
+	t.Helper()
 	t.Setenv("ETHER_PORT", strconv.Itoa(port))
 	cfg, err := config.Open(dataDir)
 	if err != nil {
@@ -57,7 +63,7 @@ func serveInBackground(t *testing.T, dataDir string, port int) (base string, sto
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	go func() { done <- Serve(ctx, Options{DataDir: dataDir, Logger: quietLog(), Version: "9.9.9"}) }()
+	go func() { done <- Serve(ctx, Options{DataDir: dataDir, Logger: logger, Version: "9.9.9"}) }()
 	stop = sync.OnceValue(func() error {
 		cancel()
 		select {

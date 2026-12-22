@@ -2,9 +2,13 @@ package app
 
 import (
 	"context"
+	"slices"
 	"testing"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/auth"
+	"github.com/braedonsaunders/ether/internal/catalog"
+	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -96,6 +100,21 @@ VALUES('source-recording',?,'source-job','source-match','','recording',100,'{}',
 	if n := count(`SELECT plays FROM state_completed_year_title WHERE user_id=? AND year=1970 AND title_key=1000000000000010`, dst); n != 2 {
 		t.Fatalf("target plays of the shared movie=%d, want 2", n)
 	}
+	// PostgreSQL folds member writes after commit. The reader must see
+	// the new ownership immediately, even with that work still pending.
+	checkCollections := func(owner int64, want ...int64) {
+		t.Helper()
+		selection := catalog.NewMirror(db, func() time.Time { return time.Unix(500, 0) }).OwnedCollectionSelection(owner, core.TypeMovie)
+		ids, total, err := selection.Page(ctx, nil, 0, 10)
+		slices.Sort(ids)
+		if err != nil || total != len(want) || !slices.Equal(ids, want) {
+			t.Fatalf("collections for owner %d = %v, total %d, err %v, want %v", owner, ids, total, err, want)
+		}
+	}
+	checkCollections(dst, 5, 6, 7)
+	checkCollections(src, 7)
+	foldCommittedTestCounters(t, db)
+	checkCollections(dst, 5, 6, 7)
 	if n := count(`SELECT total FROM collections_release_totals WHERE owner_user_id=? AND browse_type='movie' AND release_at=200`, dst); n != 2 {
 		t.Fatalf("target released collections=%d, want 2", n)
 	}
@@ -140,6 +159,7 @@ VALUES('source-recording',?,'source-job','source-match','','recording',100,'{}',
 		"identity_links": "viewer_id", "identity_grants": "viewer_id", "collections_specs": "owner_user_id",
 		"state_completed_year_event": "user_id", "state_completed_year_title": "user_id", "state_completed_year_count": "user_id",
 		"collections_release_projection": "owner_user_id", "collections_release_totals": "owner_user_id",
+		"collections_scope_projection": "owner_user_id", "collections_scope_totals": "owner_user_id",
 	}
 	for table, col := range left {
 		if n := count(`SELECT COUNT(*) FROM `+table+` WHERE `+col+`=?`, src); n != 0 {
@@ -151,6 +171,7 @@ VALUES('source-recording',?,'source-job','source-match','','recording',100,'{}',
 	if err := users.RemoveViewer(ctx, dst); err != nil {
 		t.Fatal(err)
 	}
+	checkCollections(0, 5, 6, 7)
 	for table, col := range left {
 		if table == "collections_specs" {
 			continue

@@ -74,6 +74,32 @@ func TestOwnerCollectionMatchSQLiteListOncePerStatement(t *testing.T) {
 	if !strings.Contains(plan, "LIST SUBQUERY") || strings.Contains(plan, "CORRELATED") {
 		t.Fatalf("owner collection labels must be one uncorrelated list per statement, got:\n%s", plan)
 	}
+
+	// The page-bounded probe matches the same keys, seeking by member key
+	// and checking each matching membership's spec by primary key.
+	probe, probeArgs := OwnerCollectionProbeSQL(store.SQLite, "titles.key", labels)
+	rows, err = db.QueryContext(ctx, "SELECT titles.key, "+probe+", "+pred+" FROM titles ORDER BY titles.key", append(append([]any(nil), probeArgs...), args...)...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for rows.Next() {
+		var key sql.NullInt64
+		var got, want bool
+		if err := rows.Scan(&key, &got, &want); err != nil {
+			t.Fatal(err)
+		}
+		if got != want {
+			t.Errorf("key %v: probe %v, list match %v", key, got, want)
+		}
+	}
+	if err := rows.Close(); err != nil {
+		t.Fatal(err)
+	}
+	plan = explainPlan(t, ctx, db, "SELECT titles.key FROM titles WHERE "+probe, probeArgs...)
+	if !strings.Contains(plan, "USING INDEX collections_members_title (key=?)") ||
+		!strings.Contains(plan, "SEARCH cs USING INTEGER PRIMARY KEY (rowid=?)") || strings.Contains(plan, "LIST SUBQUERY") {
+		t.Fatalf("owner collection probe must seek by member key and spec primary key, got:\n%s", plan)
+	}
 }
 
 func explainPlan(t *testing.T, ctx context.Context, db *sql.DB, query string, args ...any) string {

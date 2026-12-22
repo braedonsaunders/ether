@@ -148,6 +148,15 @@ CROSS JOIN LATERAL (
 // FilterVisibleRefs evaluates lib's visibility policy for refs in one batched
 // SQL query per chunk, returning the subset of refs that are NOT hidden.
 func (s *Service) FilterVisibleRefs(ctx context.Context, lib core.Library, refs []core.ItemRef) (map[core.ItemRef]bool, error) {
+	return s.filterVisibleRefs(ctx, lib, refs, false)
+}
+
+// FilterDiscoveredRefs applies unlisting in addition to the library's Rules.
+func (s *Service) FilterDiscoveredRefs(ctx context.Context, lib core.Library, refs []core.ItemRef) (map[core.ItemRef]bool, error) {
+	return s.filterVisibleRefs(ctx, lib, refs, true)
+}
+
+func (s *Service) filterVisibleRefs(ctx context.Context, lib core.Library, refs []core.ItemRef, discovery bool) (map[core.ItemRef]bool, error) {
 	visible := make(map[core.ItemRef]bool, len(refs))
 	if s == nil || s.db == nil || len(refs) == 0 {
 		return visible, nil
@@ -155,6 +164,12 @@ func (s *Service) FilterVisibleRefs(ctx context.Context, lib core.Library, refs 
 	policy, err := s.LibraryPolicy(ctx, lib)
 	if err != nil {
 		return nil, err
+	}
+	if discovery {
+		policy, err = s.ApplyDiscoveryScope(ctx, lib.ID, policy)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if policy.Passive() {
 		for _, r := range refs {

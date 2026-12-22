@@ -32,9 +32,9 @@ type claimFacts struct {
 	withinWindow bool // still inside the cleanup window
 }
 
-// Only the inline uncached result can qualify. A queued id is not a
-// created item. AllDebrid and TorBox record partial creation evidence
-// from their existing list reads. A missing or reused id never qualifies.
+// Only this installation's own uncached trial can qualify. AllDebrid
+// needs the bounded baseline and exact upload receipt; other providers
+// need a creation receipt. A listing or timestamp alone is insufficient.
 func gateWouldRemove(reason claimReason, f claimFacts) (bool, string) {
 	switch {
 	case reason != reasonUncachedTrial && reason != reasonQueuedTrial:
@@ -53,7 +53,8 @@ func gateWouldRemove(reason claimReason, f claimFacts) (bool, string) {
 		return false, "sharing possible"
 	case f.proofPending:
 		return false, "creation not committed"
-	case f.proof != proofStrong && !(f.proof == proofPartial && (f.kind == config.DebridAllDebrid || f.kind == config.DebridTorBox)):
+	case f.kind == config.DebridAllDebrid && f.proof != proofADFresh,
+		f.kind != config.DebridAllDebrid && f.proof != proofStrong:
 		return false, "proof not strong"
 	case !f.withinWindow:
 		return false, "window passed"

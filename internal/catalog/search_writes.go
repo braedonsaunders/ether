@@ -223,12 +223,11 @@ func (st *searchIndexState) recordSearchKeys(keys []int64, seq uint64) {
 
 // searchKeys ranks the snapshot and its updates in one result list.
 func (c *Catalog) searchKeys(q searchQuery, wantMovie, wantShow bool, n int, scoped bool) ([]core.RatingKey, map[core.RatingKey]float64, map[core.RatingKey]string) {
-	keys, scores, exact, _ := c.searchKeyRanks(q, wantMovie, wantShow, n, scoped, nil)
+	keys, scores, exact, _ := c.searchIx.searchKeyRanks(q, wantMovie, wantShow, n, scoped, nil)
 	return keys, scores, exact
 }
 
-func (c *Catalog) searchKeyRanks(q searchQuery, wantMovie, wantShow bool, n int, scoped bool, names func(core.Title) TitleNameRank) ([]core.RatingKey, map[core.RatingKey]float64, map[core.RatingKey]string, bool) {
-	st := &c.searchIx
+func (st *searchIndexState) searchKeyRanks(q searchQuery, wantMovie, wantShow bool, n int, scoped bool, names func(core.Title) TitleNameRank) ([]core.RatingKey, map[core.RatingKey]float64, map[core.RatingKey]string, bool) {
 	st.freshMu.RLock()
 	defer st.freshMu.RUnlock()
 	ix := st.ix.Load()

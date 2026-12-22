@@ -54,6 +54,35 @@ func (a *App) favoriteAllowedStored(ctx context.Context, u *core.User, subject f
 	return a.viewerTitleAllowed(ctx, u, key, visibility, true)
 }
 
+// favoriteStoredTitleKeys is favoriteAllowedStored for a batch of
+// catalogue titles: one cached read of the titles and their parents and one
+// read of their policy evidence, instead of each per title. It decides
+// catalogue keys only; plugin and personal keys, and every key when a read
+// fails, are left to the check of one subject.
+func (a *App) favoriteStoredTitleKeys(ctx context.Context, u *core.User, keys []core.RatingKey, visibility experience.Visibility) map[core.RatingKey]bool {
+	if u == nil || a.catalog == nil {
+		return nil
+	}
+	catalogue := make([]core.RatingKey, 0, len(keys))
+	for _, key := range keys {
+		if !key.IsPluginKey() && !a.isPersonalLocalKey(key) {
+			catalogue = append(catalogue, key)
+		}
+	}
+	if len(catalogue) == 0 {
+		return nil
+	}
+	allowed, err := a.viewerTitleKeysCached(ctx, u, catalogue, visibility)
+	if err != nil {
+		return nil
+	}
+	decided := make(map[core.RatingKey]bool, len(catalogue))
+	for _, key := range catalogue {
+		decided[key] = allowed[key]
+	}
+	return decided
+}
+
 func (a *App) favoriteEntityAllowed(ctx context.Context, viewer *core.User, rawKey string) (bool, error) {
 	if a == nil || viewer == nil || a.pluginsRT == nil {
 		return false, nil
@@ -178,7 +207,7 @@ func (a *App) pluginReceiptTitlesAllowed(ctx context.Context, viewer *core.User,
 	grants := a.pluginLibraryGrants(ctx, catalog, viewer, items)
 	allowed := make(map[core.RatingKey]bool, len(items))
 	for key, item := range items {
-		allowed[key] = item.Title.Key == key && grants[key] && experience.TitleAllowed(a.safety, viewer, &item.Title)
+		allowed[key] = item.Title.Key == key && grants[key] && experience.TitleAllowedContext(ctx, a.safety, viewer, &item.Title)
 	}
 	return allowed
 }

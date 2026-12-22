@@ -74,8 +74,10 @@ func prerollStamp(clip frontend.PrerollClip) string {
 }
 
 // prerollMetadata renders a pre-roll as a trailer clip with its own
-// thumbnail; it has no parent.
-func (s *Server) prerollMetadata(e frontend.ExtraClip, clip frontend.PrerollClip, withMedia bool) model.Metadata {
+// thumbnail; it has no parent. With media it carries the analyzed
+// Media/Part/Stream description PMS gives a local file: Plex apps refuse an
+// item whose Part has no streams as one "the server hasn't analyzed" (#1691).
+func (s *Server) prerollMetadata(pr *Request, e frontend.ExtraClip, clip frontend.PrerollClip, withMedia bool) model.Metadata {
 	key := e.Key.String()
 	thumb := "/library/metadata/" + key + "/thumb/" + prerollStamp(clip)
 	md := model.Metadata{
@@ -94,7 +96,13 @@ func (s *Server) prerollMetadata(e frontend.ExtraClip, clip frontend.PrerollClip
 		syn := &frontend.Title{Key: e.Key, Type: frontend.TypeMovie, Title: e.Title, Runtime: e.Duration}
 		info := frontend.PrerollMediaInfo(clip)
 		file := displayPartFile(syn, "", frontend.ReleaseVariant{Info: info})
-		md.Media = []model.Media{buildFileMedia(syn, info, 1, file)}
+		media := buildFileMedia(syn, info, 1, file)
+		var viewer *frontend.User
+		if pr != nil {
+			viewer = pr.User
+		}
+		media.Part[0].Stream = s.issuedStreams(e.Key, playIdentityKey{}, media.ID, info, selection{subtitle: -1}, viewer, pr)
+		md.Media = []model.Media{media}
 	}
 	return md
 }

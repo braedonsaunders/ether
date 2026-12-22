@@ -6,6 +6,7 @@ import (
 	"net"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/config"
@@ -35,6 +36,12 @@ type socketBudget struct {
 	open   map[socketOwner]int
 	wake   chan struct{}
 	recent []socketClose
+	// closed lists the newest sockets released after the server admitted
+	// them, numbered by closeSeq. Pools on the same account take the ones
+	// they did not close as ghosts (see otherPoolSocketsLocked), however
+	// long ago they closed.
+	closed   []closedSocket
+	closeSeq uint64
 
 	bodyMu   sync.Mutex
 	bodyWake chan struct{}
@@ -72,6 +79,15 @@ type socketClose struct {
 	until time.Time
 }
 
+type closedSocket struct {
+	owner socketOwner
+	seq   uint64
+}
+
+// maxClosedSockets bounds socketBudget.closed. A pool never holds more ghosts
+// than its size, so older closes could not change a decision.
+const maxClosedSockets = 256
+
 func (b *socketBudget) prune(now time.Time) {
 	n := 0
 	for _, c := range b.recent {
@@ -91,6 +107,16 @@ func socketAdmissionError(err error) bool {
 
 type socketDialPolicy struct {
 	hedge, wakeIdle bool
+	// opened, when set, records that this dial got a socket from the
+	// network: the server has admitted it unless it refuses the greeting.
+	opened *atomic.Bool
+}
+
+// admitted reports whether a dial that failed with err leaves behind a socket
+// the server admitted, and may still count until it tears it down. A
+// capacity refusal is a socket the server turned away.
+func (d socketDialPolicy) admitted(err error) bool {
+	return d.opened != nil && d.opened.Load() && !errors.Is(err, ErrConnectionLimit)
 }
 
 type socketDialPolicyKey struct{}
@@ -105,6 +131,9 @@ func (p *pool) boundedDial(dial func(context.Context, string, string) (net.Conn,
 		if err != nil {
 			p.sockets.release(p.socketOwner, 0)
 			return nil, err
+		}
+		if policy.opened != nil {
+			policy.opened.Store(true)
 		}
 		return &budgetedSocket{Conn: c, release: func() {
 			p.sockets.release(p.socketOwner, p.o.limits.teardownGrace)
@@ -208,10 +237,16 @@ func (b *socketBudget) release(owner socketOwner, grace time.Duration) {
 	if b.open[owner] == 0 {
 		delete(b.open, owner)
 	}
-	if grace > 0 {
+	if grace > 0 { // a socket was opened, not only reserved
 		now := time.Now()
 		b.prune(now)
 		b.recent = append(b.recent, socketClose{owner, now.Add(grace)})
+		if len(b.closed) >= maxClosedSockets {
+			n := copy(b.closed, b.closed[1:])
+			b.closed = b.closed[:n]
+		}
+		b.closeSeq++
+		b.closed = append(b.closed, closedSocket{owner, b.closeSeq})
 	}
 	b.signalLocked()
 	b.mu.Unlock()

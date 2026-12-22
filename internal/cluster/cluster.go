@@ -62,11 +62,14 @@ var (
 
 // Caps are a node's capabilities.
 type Caps struct {
-	LiveTVPlacement  bool         `json:"liveTVPlacement,omitempty"`
-	LiveTVRecordings int          `json:"liveTVRecordings,omitempty"`
-	LiveTVWorker     bool         `json:"liveTVWorker,omitempty"`
-	LiveTVSessions   int          `json:"liveTVSessions,omitempty"`
-	Diagnostics      *Diagnostics `json:"diagnostics,omitempty"`
+	LiveTVPlacement  bool `json:"liveTVPlacement,omitempty"`
+	LiveTVRecordings int  `json:"liveTVRecordings,omitempty"`
+	LiveTVWorker     bool `json:"liveTVWorker,omitempty"`
+	LiveTVSessions   int  `json:"liveTVSessions,omitempty"`
+	// LiveTVWaiting reports a node that should serve Live TV but cannot yet
+	// take the placement lock because another node still holds it.
+	LiveTVWaiting bool         `json:"liveTVWaiting,omitempty"`
+	Diagnostics   *Diagnostics `json:"diagnostics,omitempty"`
 	// Roles describes configured responsibilities. Empty means full server.
 	// Local.Roles is the sole source of truth for locally published roles.
 	Roles config.NodeRoles `json:"roles,omitempty"`

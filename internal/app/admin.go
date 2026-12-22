@@ -57,6 +57,7 @@ func (a *App) buildAdmin() http.Handler {
 		frontends = a.frontends.control
 	}
 	deps := admin.Deps{
+		SeedInitialHome: a.seedInitialHome,
 		DiskUsage: func(path string) (int64, int64, error) {
 			if a.cache != nil && path == a.cache.Directory() {
 				if usage := a.cache.NASDiskUsage(); usage != nil {
@@ -82,7 +83,7 @@ func (a *App) buildAdmin() http.Handler {
 		NotInterested:    notInterestedPortal{a},
 		ViewerContacts:   contactinfo.Store{DB: a.db},
 		ViewerAlerts:     &notify.ViewerAlerts{DB: a.db, Active: a.users.ActiveUser},
-		ActiveViewer:     a.users.ActiveUser,
+		ActiveViewer:     a.users.PolicyUser,
 		AppAddress:       a.frontends.appAddress,
 		ConsoleListener:  a.consoleListenerStatus,
 		ViewerPortalURL:  a.frontends.viewerPortalURL,
@@ -240,6 +241,8 @@ func (a *App) buildAdmin() http.Handler {
 		TestOpenSubtitles: subtitles.Test,
 		TestSubDL:         subtitles.TestSubDL,
 		TestSubSource:     subtitles.TestSubSource,
+		TestNapisy24:      subtitles.TestNapisy24,
+		TestNapiProjekt:   subtitles.TestNapiProjekt,
 		TestTrakt:         trakt.Test,
 		TestIntroDB: func(ctx context.Context, apiKey string) error {
 			return markers.Probe(ctx, "", apiKey)
@@ -262,8 +265,8 @@ func (a *App) buildAdmin() http.Handler {
 			}
 			return out, err
 		},
-		SessionsStatus: func(context.Context) any {
-			return a.ownerSessionStatusesWithBudget((ownerPlayback{Playback: a.playback, app: a}).consoleSessions())
+		SessionsStatus: func(ctx context.Context) any {
+			return a.ownerSessionStatusesWithBudget((ownerPlayback{Playback: a.playback, app: a}).consoleSessions(ctx))
 		},
 		CacheStatus:          a.cacheStatus,
 		CacheRestartRequired: a.cacheRestartRequired,
@@ -304,8 +307,10 @@ func (a *App) buildAdmin() http.Handler {
 			if a.transcoder == nil {
 				return map[string]string{"error": "ffmpeg not found"}
 			}
-			accel := a.transcoder.HWAccel()
-			hw := map[string]any{"os": runtime.GOOS, "arch": runtime.GOARCH, "hwaccel": accel, "ffmpeg": a.transcoder.Version(), "enhancement": a.transcoder.EnhancementStatus(), "videoEncoderLimit": a.transcoder.VideoEncoderLimit()}
+			accel := a.transcoder.CurrentHWAccel()
+			limit := a.transcoder.EncoderLimitStatus()
+			hw := map[string]any{"os": runtime.GOOS, "arch": runtime.GOARCH, "hwaccel": accel, "ffmpeg": a.transcoder.Version(), "enhancement": a.transcoder.EnhancementStatus(),
+				"videoEncoderLimit": limit.Effective, "videoEncoderLimitAutomatic": limit.Automatic, "videoEncoderLimitMeasured": limit.Measured}
 			if vendor := transcode.GPUVendor(accel.Device); vendor != "" {
 				hw["vendor"] = vendor
 			}
@@ -447,6 +452,7 @@ func (a *App) buildAdmin() http.Handler {
 			return a.images.GetCatalogPoster(ctx, title, title.PosterPath, title.Language, width)
 		},
 		TitlePosters:          a.titlePosters(),
+		MediUX:                a.mediuxArtwork(),
 		OwnerArtwork:          a.artwork,
 		PlexWatch:             a.plexWatchAPI(),
 		Trakt:                 a.traktAPI(),
@@ -512,8 +518,15 @@ func (a *App) buildAdmin() http.Handler {
 		deps.OwnerReset = reset.serve
 	}
 	cfg := a.cfg.Read()
-	deps.SetupCode = admin.NewSetupCode(a.opts.DataDir, a.log,
-		a.proxyAuth == nil && !cfg.SetupComplete && !cfg.Plex.Claimed && !deps.OwnerConfigured(context.Background()))
+	if carry := a.opts.setupCode; carry != nil && carry.code != nil && a.proxyAuth == nil && !cfg.SetupComplete {
+		deps.SetupCode = carry.code
+	} else {
+		deps.SetupCode = admin.NewSetupCode(a.opts.DataDir, a.log,
+			a.proxyAuth == nil && !cfg.SetupComplete && !cfg.Plex.Claimed && !deps.OwnerConfigured(context.Background()))
+		if carry != nil {
+			carry.code = deps.SetupCode
+		}
+	}
 	if a.streamRT != nil {
 		deps.ConsoleStream = a.streamRT.hub
 	}

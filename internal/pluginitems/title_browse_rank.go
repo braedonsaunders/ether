@@ -40,7 +40,7 @@ func (s *Service) TitleBrowseRank(ctx context.Context, q BrowseQuery, sort core.
 		where += " AND EXISTS (SELECT 1 FROM state_watch w WHERE w.user_id=? AND w.rating_key=" + key + " AND w.view_offset_ns>0)"
 		args = append(append([]any(nil), args...), plan.viewerID)
 	}
-	popularity := positiveRankField(isPG, []string{"popularity", "fans", "listeners"}, false)
+	popularity := titleRankPopularitySQL(isPG, "i.fields")
 	duration := positiveRankField(isPG, durationFields, true)
 	parentTitle := "COALESCE((SELECT lower(parent.title) FROM plugin_items parent WHERE parent.item_ref=i.parent_ref),'')"
 	parentKey := "COALESCE((SELECT " + pluginRatingKeySQL("parent.seq") + " FROM plugin_items parent WHERE parent.item_ref=i.parent_ref),0)"
@@ -153,12 +153,27 @@ func (s *Service) TitleBrowseRank(ctx context.Context, q BrowseQuery, sort core.
 		value = "(SELECT w.last_viewed_at FROM state_watch w WHERE w.user_id=? AND w.rating_key=" + key + " AND w.last_viewed_at>0)"
 		args = append([]any{plan.viewerID}, args...)
 	}
-	selectRank := "SELECT " + key + " AS rating_key, " + value + " AS sort_value, " + sortTitle + " AS sort_title FROM "
 	rank.Args = args
-	rank.SQL = selectRank + titleRankIndexSource(isPG, q.CollectionID > 0, sort, desc, from) + " WHERE " + where
-	rank.LookupRankSQL = selectRank + from + " WHERE " + where + " AND " + lookup
+	rankFrom := titleRankIndexSource(isPG, q.CollectionID > 0, sort, desc, from)
+	rankValue := value
+	if sort == core.SortPopularity && q.CollectionID == 0 {
+		// The online build publishes its receipt after the indexes are
+		// usable. During upgrades the same ranks come from the JSON fields.
+		if ready, err := s.catalogueApplied(ctx, titleRankPopularityMigration, titleRankPopularityVersion); err == nil && ready {
+			if isPG {
+				rankValue = titleRankPopularityFunction + "(i.fields)"
+			} else {
+				rankFrom += " INDEXED BY " + titleRankPopularityIndex(false)
+			}
+		}
+	}
+	selectRank := func(value string) string {
+		return "SELECT " + key + " AS rating_key, " + value + " AS sort_value, " + sortTitle + " AS sort_title FROM "
+	}
+	rank.SQL = selectRank(rankValue) + rankFrom + " WHERE " + where
+	rank.LookupRankSQL = selectRank(value) + from + " WHERE " + where + " AND " + lookup
 	if q.CollectionID > 0 {
-		rank.PartsSQL = selectRank + from + " WHERE " + where + " AND r.part_key>0"
+		rank.PartsSQL = selectRank(value) + from + " WHERE " + where + " AND r.part_key>0"
 		rank.PartsCountSQL = membershipSQL + " AND r.part_key>0"
 	}
 	return rank, nil
@@ -211,14 +226,18 @@ func pluginReleaseTransitionSQL(library core.LibraryID, policy libraryfilter.Plu
 // positiveRankField mirrors the first positive projected popularity or
 // duration field. Legacy numeric strings are stored alongside JSON numbers.
 func positiveRankField(postgres bool, fields []string, integral bool) string {
+	return positiveRankFieldSQL(postgres, "i.fields", fields, integral)
+}
+
+func positiveRankFieldSQL(postgres bool, document string, fields []string, integral bool) string {
 	values := make([]string, 0, len(fields)+1)
 	for _, field := range fields {
 		literal := "'" + strings.ReplaceAll(field, "'", "''") + "'"
 		path := "'" + strings.ReplaceAll("$."+strconv.Quote(field), "'", "''") + "'"
-		text := "trim(CAST(json_extract(i.fields," + path + ") AS TEXT))"
+		text := "trim(CAST(json_extract(" + document + "," + path + ") AS TEXT))"
 		raw := "CASE WHEN json_valid(" + text + ") THEN CASE WHEN json_type(" + text + ") IN ('integer','real') THEN CAST(" + text + " AS DOUBLE PRECISION) END END"
 		if postgres {
-			text = "trim(i.fields::jsonb ->> " + literal + ")"
+			text = "trim(" + document + "::jsonb ->> " + literal + ")"
 			// PostgreSQL caps regex repetition counts at 255. Bound the
 			// input before casting so legacy strings stay safe to parse.
 			raw = "CASE WHEN length(" + text + ")<=608 AND " + text + " ~ '^[+]?[0-9]+([.][0-9]+)?([eE][+-]?[0-9]{1,3})?$' THEN CAST(" + text + " AS NUMERIC) END"

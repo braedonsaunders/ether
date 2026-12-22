@@ -25,7 +25,7 @@ func (s *Service) DurableOwnerToken(ctx context.Context, token string) (*core.Us
 	if s == nil || s.db == nil || token == "" || core.IsGrantCredential(token) || core.IsAPIKeyCredential(token) || IsOwnerSession(token) {
 		return nil, core.ErrUnauthorized
 	}
-	row, err := scanRow(s.db.QueryRowContext(ctx, `SELECT `+userCols+` FROM auth_users WHERE active=1 AND is_owner=1 AND id=(SELECT user_id FROM auth_tokens WHERE token_hash=?)`, HashToken(token)))
+	row, err := scanRow(s.db.QueryRowContext(ctx, `SELECT `+userColumns(ctx, s.db)+` FROM auth_users WHERE active=1 AND is_owner=1 AND id=(SELECT user_id FROM auth_tokens WHERE token_hash=?)`, HashToken(token)))
 	if err != nil {
 		return nil, core.ErrUnauthorized
 	}

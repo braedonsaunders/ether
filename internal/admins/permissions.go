@@ -130,6 +130,10 @@ func Permission(method, pattern string) string {
 	switch area {
 	case "openapi.json":
 		return OwnerOnly
+	case "artwork":
+		if tail == "mediux" || strings.HasPrefix(tail, "mediux/") {
+			return OwnerOnly
+		}
 	case "playback":
 		if tail == "prowlarr" || strings.HasPrefix(tail, "prowlarr/") {
 			return OwnerOnly

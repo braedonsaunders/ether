@@ -33,6 +33,10 @@ func (s *State) writePlexTree(ctx context.Context, user int64, keys []core.Ratin
 	if err != nil {
 		return err
 	}
+	queryStats := store.CarryQueryStats(context.Background(), ctx)
+	for i := range events {
+		events[i].queryStats = queryStats
+	}
 	s.publishWatchEvents(ctx, events, true)
 	return nil
 }
@@ -135,7 +139,7 @@ ON CONFLICT(user_id, rating_key) DO UPDATE SET
 			return nil, err
 		}
 		if _, err := tx.ExecContext(ctx, `INSERT INTO state_history(user_id, rating_key, viewed_at, completed, view_type, device_id, snapshot)
-SELECT CAST(? AS BIGINT), key, CAST(? AS BIGINT), 1, CAST(? AS BIGINT), CAST(? AS TEXT), CAST(? AS TEXT)
+SELECT CAST(? AS BIGINT), key, CAST(? AS BIGINT), 1, CAST(? AS BIGINT), CAST(? AS BIGINT), CAST(? AS TEXT)
 FROM (`+plexTreeKeySource(pg)+`) AS keys ORDER BY ordinal`, user, at, historyViewType(ctx), originFrom(ctx).DeviceID, historySnapshot(ctx), string(data)); err != nil {
 			return nil, err
 		}

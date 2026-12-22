@@ -101,7 +101,7 @@ func (m *Manager) startContinuousCommand(ctx context.Context, cmd Command, drain
 		}
 	}
 	if cmd.Path == "" {
-		cmd.Path = m.hardware().ffmpeg
+		cmd.Path = m.currentHardware().ffmpeg
 	}
 	stderrLines := &lineWriter{fn: func(line string) {
 		for _, observe := range observers {
@@ -119,6 +119,7 @@ func (m *Manager) startContinuousCommand(ctx context.Context, cmd Command, drain
 			return rejected()
 		}
 	}
+	cmd.channelWork = true
 	p, e := startHardwareCommand(ctx, m.runner, cmd)
 	if e != nil {
 		cancel()

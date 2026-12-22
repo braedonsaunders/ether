@@ -1,4 +1,4 @@
-// Package runner drives read-only Keep matching under cluster leadership.
+// Package runner drives Keep jobs under cluster leadership.
 package runner
 
 import (
@@ -9,15 +9,17 @@ import (
 	"math/rand/v2"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/cluster"
+	"github.com/braedonsaunders/ether/internal/debrid"
 	"github.com/braedonsaunders/ether/internal/keep"
 )
 
 type Publication func(context.Context, *keep.Store, keep.Job) error
 
-// Step must honor cancellation. Return local writes in Result.Publish so
+// Step must honor cancellation. Return publication or settlement so
 // the runner can commit them with the decision using the latest lease.
 type Step interface {
 	Run(context.Context, keep.Job) Result
@@ -26,9 +28,13 @@ type Step interface {
 type Runner struct {
 	Store   *keep.Store
 	Cluster cluster.Cluster
-	// NewPass creates a step with shared inventory and search results.
+	// NewPass creates a step with the leader store and shared inventory.
 	// Long passes refresh it independently of SQL page boundaries.
-	NewPass func() Step
+	NewPass func(*keep.Store) Step
+	// Reconcile, when set, settles what interrupted Keep requests left at
+	// the start of each leader turn (see Reconcile); its deadlines join the
+	// runner's. Nil: none.
+	Reconcile *Reconcile
 
 	seams *seams // tests only
 }
@@ -39,7 +45,7 @@ const Topic = "keep:wake"
 const (
 	pageSize = 64
 	// Refresh before starting a job once a download recheck interval has elapsed.
-	readLifetime = 5 * time.Minute
+	readLifetime = keep.DownloadRecheck
 	// A failed turn is retried after 30 s, doubling to 30 min, seven times
 	// in all; then only a wake or the last deadline read runs it again.
 	retryFirst = 30 * time.Second
@@ -92,11 +98,22 @@ func (s *seams) note(name string) {
 func (r Runner) Run(ctx context.Context) {
 	wake := newSignal()
 	poke := func([]byte) { wake.poke() }
+	var removalGen atomic.Uint64
+	pokeRemoval := func() {
+		removalGen.Add(1)
+		wake.poke()
+	}
 	// Subscribe before the first read: a change committed meanwhile still
 	// wakes the loop. A resync means this node's listener reconnected and
 	// may have missed notifications.
 	defer r.Cluster.Subscribe(Topic, poke)()
-	defer r.Cluster.Subscribe(cluster.TopicResync, poke)()
+	defer r.Cluster.Subscribe(cluster.TopicResync, func([]byte) { pokeRemoval() })()
+	if r.Reconcile != nil && r.Reconcile.Removals != nil {
+		defer r.Cluster.Subscribe(debrid.TopicKeepRemoval, func([]byte) { pokeRemoval() })()
+		if subscribe := r.Reconcile.SubscribeRemovals; subscribe != nil {
+			defer subscribe(pokeRemoval)()
+		}
+	}
 	if tp, ok := r.Cluster.(cluster.TxPublisher); ok {
 		// Other nodes hear of a change through its own transaction: the
 		// notification commits with the change, and one that cannot be
@@ -112,7 +129,7 @@ func (r Runner) Run(ctx context.Context) {
 	if r.seams != nil && r.seams.ready != nil {
 		r.seams.ready()
 	}
-	r.Cluster.RunAsLeader(ctx, "keep", func(ctx context.Context) { r.lead(ctx, wake) })
+	r.Cluster.RunAsLeader(ctx, "keep", func(ctx context.Context) { r.lead(ctx, wake, removalGen.Load) })
 }
 
 // publish tells this node's runner about a change on a single node.
@@ -151,8 +168,8 @@ type verdict struct {
 // that starts after the generation moved, whatever started it, starts both
 // counts afresh. So the loop sleeps with no timer while work is due only
 // once the scheduled row retries or store retries are used up.
-func (r Runner) lead(ctx context.Context, wake *signal) {
-	w := worker{store: r.Store, node: r.Cluster.Self().ID, wake: wake, seams: r.seams}
+func (r Runner) lead(ctx context.Context, wake *signal, removalGeneration func() uint64) {
+	w := worker{store: r.Store, node: r.Cluster.Self().ID, wake: wake, seams: r.seams, rec: r.Reconcile, rs: &reconState{}}
 	if r.Cluster.Mode() == cluster.ModePostgres {
 		w.epoch = r.Cluster.Epoch()
 		if w.epoch == 0 {
@@ -172,6 +189,7 @@ func (r Runner) lead(ctx context.Context, wake *signal) {
 	}
 	started, rows, stored := false, 0, 0
 	_, seen := wake.take()
+	seenRemovals := removalGeneration()
 	for ctx.Err() == nil {
 		// The one place a turn starts, whether a wake, a timer or a repeat
 		// led here: a wake since the last turn started ends both counts.
@@ -179,7 +197,11 @@ func (r Runner) lead(ctx context.Context, wake *signal) {
 		if gen != seen {
 			rows, stored, seen = 0, 0, gen
 		}
-		v := w.turn(ctx, &started, r.NewPass)
+		if gen := removalGeneration(); gen != seenRemovals {
+			w.rs.after, w.rs.walking = "", time.Time{}
+			seenRemovals = gen
+		}
+		v := w.turn(ctx, &started, func() Step { return r.NewPass(w.store) })
 		d, err := v.d, v.err
 		failed := err != nil && !v.left // the store or a recovery failed
 		if !failed {
@@ -300,19 +322,54 @@ func (w worker) turn(ctx context.Context, started *bool, newPass func() Step) ve
 		}
 		changed, recovered = n, at
 	}
+	// Reconciliation runs before the walk, which then meets a job it made
+	// due (an adoption, a closed add) in the same turn. Its store errors
+	// fail the turn, after the walk.
+	var reconErr error
+	more := false
+	if w.rec != nil {
+		r, err := w.reconcile(ctx)
+		if errors.Is(err, keep.ErrNotLeader) || ctx.Err() != nil {
+			return verdict{err: err}
+		}
+		changed, more, reconErr = changed+r.progress, r.more, err
+	}
 	w.seams.note("walk")
 	walked, handled, failed, err := w.pass(ctx, time.Now, newPass)
 	if errors.Is(err, keep.ErrNotLeader) || ctx.Err() != nil {
 		return verdict{err: err}
 	}
 	changed += handled
-	left := err == nil && failed > 0
+	left := err == nil && reconErr == nil && failed > 0
+	err = errors.Join(err, reconErr)
 	if left {
 		err = errLeft
 	}
 	// Read even after a failed pass: the retries then know the deadlines.
 	w.seams.note("deadlines")
 	d, readErr := w.store.NextDeadlines(ctx, walked, recovered)
+	// Reconciliation's deadlines: the removal walk's next page or its
+	// earliest record, and the earliest open add a pass may settle. Ahead
+	// of d.Now they are wake times; at or before it they are due work.
+	// Every row a pass settles or defers reads again after the pass, and
+	// a row it skips belongs to a running job, which the read leaves out.
+	// A failed read of the open adds' deadline fails the turn like a store
+	// error and keeps the deadlines read: the runner still wakes for them.
+	dueRecon := false
+	if w.rec != nil && readErr == nil {
+		dueRecon = more || due(&d, w.rs.next)
+		if w.rec.Evidence != nil {
+			w.seams.note("dispatch-deadline")
+			if at, err2 := w.store.EarliestDispatchRead(ctx); err2 != nil {
+				if left {
+					err = nil // errLeft: the store failure decides
+				}
+				left, err = false, errors.Join(err, err2)
+			} else {
+				dueRecon = due(&d, at) || dueRecon
+			}
+		}
+	}
 	switch {
 	case readErr != nil:
 		return verdict{err: errors.Join(err, readErr)}
@@ -321,7 +378,7 @@ func (w worker) turn(ctx context.Context, started *bool, newPass func() Step) ve
 		return verdict{d: d, read: true, again: true, left: left, err: err}
 	case err != nil && !left:
 		return verdict{d: d, read: true, err: err}
-	case (d.Due || d.Expired) && changed > 0:
+	case (d.Due || d.Expired || dueRecon) && changed > 0:
 		// A turn that made progress and still finds work runs again: work
 		// that ran may stand in front of work added meanwhile.
 		return verdict{d: d, read: true, again: true, left: left, err: err}
@@ -330,11 +387,12 @@ func (w worker) turn(ctx context.Context, started *bool, newPass func() Step) ve
 	case d.Survived:
 		// A lease that had expired when the recovery ran is still there.
 		return verdict{d: d, read: true, left: true, err: errLeft}
-	case d.Due || d.Expired:
+	case d.Due || d.Expired || dueRecon:
 		// Due work the walk did not meet: added after it read the highest
 		// id, or moved behind its cursor while it ran. Each needs a write,
 		// and so a wake, that the next walk sees; an expired lease here has
-		// Fell or Survived.
+		// Fell or Survived. Reconciliation's work here fell due after its
+		// pass read it, or is the removal walk's next page.
 		return verdict{d: d, read: true, again: true}
 	}
 	return verdict{d: d, read: true}
@@ -352,6 +410,8 @@ type worker struct {
 	epoch int64
 	wake  *signal
 	seams *seams
+	rec   *Reconcile  // nil: no reconciliation
+	rs    *reconState // the term's, with rec
 }
 
 // pass visits the jobs due at the database time it returns, from the start
@@ -509,9 +569,16 @@ func (w worker) run(ctx context.Context, j keep.Job, step Step, invalid <-chan s
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			_, err = w.advance(ctx, j, finish, r)
-			if r.Publish != nil && errors.Is(err, keep.ErrStale) {
-				// Publication rolled back. Retry only under the original lease and
+			if r.Settle != nil {
+				in := *r.Settle
+				in.Jitter = rand.Float64()
+				_, err = w.store.SettleDispatch(ctx, keep.Settler{Node: w.node, Epoch: w.epoch, Owner: j}, in, Continuation(r))
+			} else {
+				_, err = w.advance(ctx, j, finish, r)
+			}
+			if r.Publish != nil && r.Settle == nil && errors.Is(err, keep.ErrStale) || r.Settle != nil && (errors.Is(err, keep.ErrStale) || errors.Is(err, keep.ErrNotFound)) {
+				// Publication or settlement rolled back (a settlement's row is
+				// left for a later one). Retry only under the original lease and
 				// epoch so a successor can never be parked by the old worker.
 				_, err = w.advance(ctx, j, finish, Result{Verdict: Retry})
 			}

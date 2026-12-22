@@ -105,7 +105,7 @@ func (c *Catalog) playedEpisodesWhere(ctx context.Context, show core.Filter, sho
 		return "", nil, err
 	}
 	show = c.viewerPaging(ctx, show)
-	where, args, err := c.storedEpisodesWhere(show)
+	where, args, err := c.storedEpisodesWhere(ctx, show)
 	if err != nil {
 		return "", nil, err
 	}

@@ -48,7 +48,7 @@ func (a *App) buildLiveTVRole(ctx context.Context, cfg config.Config) error {
 			return err
 		}
 	}
-	a.safety.SetContextCatalogPolicy(a.catalog.VisibleForViewerContext, a.catalog.DiscoveryVisibleForViewerContext)
+	a.safety.SetContextCatalogPolicy(a.catalog.VisibleForViewerContext, a.catalog.DiscoveryVisibleForViewerContext, a.catalog.PrepareVisibilityEvidence)
 	a.safety.SetOwnerTags(a.catalog)
 	a.buildUploadBudget()
 	a.stats = stats.New(a.db, stats.Options{AsyncObservations: true, Availability: a.dbAvail, NodeID: a.clusterNodeID(), LiveSessions: a.placedViewingSessions, OwnsLiveSamples: a.liveTVWorkAllowed, Logger: a.log.With("component", "stats")})
@@ -128,12 +128,54 @@ func (a *App) admitLiveTVWork(ctx context.Context) (context.Context, func(), err
 	return ctx, done, nil
 }
 
+// liveTVWanted reports whether this node should serve Live TV. The saved
+// dedicated node is a preference: while it is not a live placement candidate,
+// full servers stand in for it with the shared lock, exactly as when Live TV
+// runs on server nodes. The dedicated node takes the same lock exclusively,
+// so the database never lets both serve at once.
 func (a *App) liveTVWanted() (wanted, dedicated bool) {
 	cfg := a.cfg.Get()
 	if cfg.LiveTV.NodeID == "" {
 		return cfg.Server.NodeRoles.FullServer(), false
 	}
-	return cfg.Server.NodeRoles.Has(config.RoleLiveTV) && cfg.LiveTV.NodeID == a.cluster.Self().ID, true
+	if cfg.Server.NodeRoles.Has(config.RoleLiveTV) {
+		return cfg.LiveTV.NodeID == a.cluster.Self().ID, true
+	}
+	return cfg.Server.NodeRoles.FullServer() && a.liveTVStandIn.Load(), false
+}
+
+// liveTVServedHere reports that this full server currently serves Live TV in
+// place of an unavailable dedicated node. Requests then stay local instead of
+// going to the dedicated node; they go there again once the local lock is
+// released.
+func (a *App) liveTVServedHere() bool {
+	return a.liveTVStandIn.Load() && a.liveTVWorker.Load()
+}
+
+// liveTVDedicatedAvailable checks cluster membership for the saved dedicated
+// node, using the same test that admitted it as a placement.
+func liveTVDedicatedAvailable(nodes []cluster.Node, id string) bool {
+	return id != "" && slices.ContainsFunc(nodes, func(n cluster.Node) bool {
+		return n.ID == id && liveTVPlacementCandidate(n)
+	})
+}
+
+// refreshLiveTVStandIn decides whether this full server should stand in for
+// the dedicated node. A failed membership read keeps the previous decision:
+// losing the database also loses the lock, and the placement loop stops.
+func (a *App) refreshLiveTVStandIn(ctx context.Context) {
+	cfg := a.cfg.Get()
+	if cfg.LiveTV.NodeID == "" || !cfg.Server.NodeRoles.FullServer() {
+		a.liveTVStandIn.Store(false)
+		return
+	}
+	read, cancel := context.WithTimeout(ctx, time.Second)
+	nodes, err := a.cluster.AllNodes(read)
+	cancel()
+	if err != nil {
+		return
+	}
+	a.liveTVStandIn.Store(!liveTVDedicatedAvailable(nodes, cfg.LiveTV.NodeID))
 }
 
 func liveTVPlacementSupported(nodes []cluster.Node) bool {
@@ -176,7 +218,9 @@ func (a *App) autoAssignLiveTV(ctx context.Context) {
 
 // The default mode allows the existing local service on each full server. A
 // dedicated worker takes the same lock exclusively, after those workers drain.
-// Neither draining nor losing the chosen node removes the saved placement.
+// Neither draining nor losing the chosen node removes the saved placement:
+// while it is unavailable, full servers serve Live TV, and they hand it back
+// when it returns.
 func (a *App) startLiveTVPlacement(ctx context.Context) func() {
 	if !a.clustered() || a.livetv == nil {
 		return func() {}
@@ -185,53 +229,12 @@ func (a *App) startLiveTVPlacement(ctx context.Context) func() {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		var unlock func()
-		stop := func() {
-			if unlock == nil {
-				return
-			}
-			a.liveTVWorker.Store(false)
-			requests := a.liveTVRequests.Swap(nil)
-			var drained <-chan struct{}
-			if requests != nil {
-				drained = requests.Stop()
-			}
-			a.onair.SetEnabled(false)
-			if drained != nil {
-				<-drained
-			}
-			// Stop sessions after their admitted creators have exited.
-			a.livetv.ReconcileEnabled()
-			unlock()
-			unlock = nil
-		}
-		defer stop()
+		placer := &liveTVPlacer{a: a}
+		defer placer.release()
 		ticker := time.NewTicker(time.Second)
 		defer ticker.Stop()
 		for {
-			a.autoAssignLiveTV(ctx)
-			wanted, dedicated := a.liveTVWanted()
-			if !wanted || a.dbAvail.Down() {
-				stop()
-			} else if unlock == nil {
-				try := store.TrySharedSessionLock
-				if dedicated {
-					try = store.TrySessionLock
-				}
-				attempt, cancel := context.WithTimeout(ctx, time.Second)
-				release, acquired, err := try(attempt, a.db, liveTVPlacementLock)
-				cancel()
-				if err == nil && acquired {
-					unlock = release
-					a.liveTVRequests.Store(&lifecycle.Group{})
-					a.liveTVWorker.Store(true)
-					a.livetv.ReconcileEnabled()
-					a.onair.SetEnabled(a.livetv.Enabled())
-					if pg, ok := a.cluster.(*cluster.Postgres); ok {
-						pg.Beat()
-					}
-				}
-			}
+			placer.step(ctx)
 			select {
 			case <-ctx.Done():
 				return
@@ -242,11 +245,188 @@ func (a *App) startLiveTVPlacement(ctx context.Context) func() {
 	return func() { cancel(); <-done }
 }
 
+// liveTVPlacer owns this node's Live TV placement lock. Only the placement
+// loop calls it; tests drive step directly.
+type liveTVPlacer struct {
+	a      *App
+	unlock func()
+}
+
+// step reconciles this node's Live TV ownership with placement once.
+func (p *liveTVPlacer) step(ctx context.Context) {
+	a := p.a
+	a.autoAssignLiveTV(ctx)
+	a.refreshLiveTVStandIn(ctx)
+	wanted, dedicated := a.liveTVWanted()
+	if !wanted || a.dbAvail.Down() || p.drainReleased(dedicated) {
+		p.release()
+		a.liveTVLockWait.Store(false)
+		return
+	}
+	if p.unlock != nil {
+		return
+	}
+	attempt, cancel := context.WithTimeout(ctx, time.Second)
+	release, acquired, err := store.TryWorkerSessionLock(attempt, a.db, liveTVPlacementLock, !dedicated)
+	cancel()
+	if err != nil {
+		return
+	}
+	if !acquired {
+		// Another node holds the lock: the dedicated node while it still
+		// serves, or full servers that have not handed Live TV back yet.
+		a.liveTVLockWait.Store(true)
+		return
+	}
+	a.liveTVLockWait.Store(false)
+	p.unlock = release
+	a.liveTVRequests.Store(&lifecycle.Group{})
+	a.liveTVWorker.Store(true)
+	a.livetv.InvalidatePlacedGuide()
+	a.livetv.ReconcileEnabled()
+	a.onair.SetEnabled(a.livetv.Enabled())
+	a.beatLiveTVPlacement()
+}
+
+// drainReleased lets a draining dedicated node hand Live TV over: it keeps
+// the lock while it still has streams or recordings, then releases it and does
+// not take it again until it stops draining.
+func (p *liveTVPlacer) drainReleased(dedicated bool) bool {
+	a := p.a
+	if !dedicated || !a.nodeDraining() {
+		return false
+	}
+	if p.unlock == nil {
+		return true
+	}
+	sessions, recordings := a.livetv.ActiveWork()
+	return sessions == 0 && recordings == 0
+}
+
+// release drains admitted Live TV work and gives up the placement lock.
+func (p *liveTVPlacer) release() {
+	if p.unlock == nil {
+		return
+	}
+	a := p.a
+	a.liveTVWorker.Store(false)
+	requests := a.liveTVRequests.Swap(nil)
+	var drained <-chan struct{}
+	if requests != nil {
+		drained = requests.Stop()
+	}
+	a.onair.SetEnabled(false)
+	if drained != nil {
+		<-drained
+	}
+	// Stop sessions after their admitted creators have exited.
+	a.livetv.ReconcileEnabled()
+	a.livetv.InvalidatePlacedGuide()
+	p.unlock()
+	p.unlock = nil
+	a.beatLiveTVPlacement()
+}
+
+func (a *App) beatLiveTVPlacement() {
+	if pg, ok := a.cluster.(*cluster.Postgres); ok {
+		pg.Beat()
+	}
+}
+
+// clusterLiveTVStatus describes Live TV placement for the Cluster page.
+// NodeID is the saved dedicated node ("" runs Live TV on server nodes) and
+// Available reports that it is serving. ServedBy lists the nodes serving Live
+// TV now, and Sessions and Recordings add up their work. State is one of:
+//   - "dedicated": the dedicated node serves Live TV;
+//   - "serverNodes": server nodes serve Live TV, as chosen;
+//   - "failover": the dedicated node is unavailable (Reason says why) and
+//     ServedBy serve Live TV in its place;
+//   - "handingOver": the dedicated node is draining and finishes its streams
+//     and recordings before server nodes take over;
+//   - "returning": the dedicated node is back and is taking Live TV over;
+//   - "waiting": a node should serve Live TV but another node still holds
+//     the placement lock (Waiting lists the nodes that cannot start);
+//   - "unavailable": no node can serve Live TV (Reason says why);
+//   - "unknown": membership could not be read.
 type clusterLiveTVStatus struct {
 	NodeID     string `json:"nodeId"`
 	Available  bool   `json:"available"`
 	Sessions   int    `json:"sessions"`
 	Recordings int    `json:"recordings"`
+	// HeartbeatAgeMS is the dedicated node's last heartbeat age; nil when it
+	// has no membership row.
+	HeartbeatAgeMS *int64   `json:"heartbeatAgeMs,omitempty"`
+	ServedBy       []string `json:"servedBy"`
+	Waiting        []string `json:"waiting,omitempty"`
+	State          string   `json:"state"`
+	// Reason is the dedicated node's problem: "offline", "draining",
+	// "notReady" or "missing"; or "noServer" when nothing can serve.
+	Reason string `json:"reason,omitempty"`
+}
+
+// describeLiveTVPlacement reads placement from membership alone, so every
+// node reports the same answer.
+func describeLiveTVPlacement(nodes []cluster.Node, selected string, now time.Time) clusterLiveTVStatus {
+	st := clusterLiveTVStatus{NodeID: selected, ServedBy: []string{}}
+	for _, n := range nodes {
+		if n.Live && n.Caps.LiveTVWorker {
+			st.ServedBy = append(st.ServedBy, n.ID)
+			st.Sessions += n.Caps.LiveTVSessions
+			st.Recordings += n.Caps.LiveTVRecordings
+		} else if n.Live && n.Caps.LiveTVWaiting {
+			st.Waiting = append(st.Waiting, n.ID)
+		}
+	}
+	reason := ""
+	if selected != "" {
+		_, ok := findLiveTVWorker(nodes, selected, false)
+		st.Available = ok
+		if i := slices.IndexFunc(nodes, func(n cluster.Node) bool { return n.ID == selected }); i < 0 {
+			reason = "missing"
+		} else {
+			n := nodes[i]
+			age := n.LastSeenAge(now).Milliseconds()
+			st.HeartbeatAgeMS = &age
+			switch {
+			case !n.Live:
+				reason = "offline"
+			case n.Draining:
+				reason = "draining"
+			case !liveTVPlacementCandidate(n):
+				reason = "notReady"
+			}
+		}
+		if ok {
+			st.State = "dedicated"
+			return st
+		}
+		if slices.Contains(st.ServedBy, selected) {
+			// A draining dedicated node finishes its streams and
+			// recordings before server nodes take over.
+			st.State, st.Reason = "handingOver", reason
+			return st
+		}
+		if reason == "" {
+			// The dedicated node is a candidate again: server nodes hand
+			// Live TV back and it takes the lock.
+			st.State = "returning"
+			return st
+		}
+	}
+	switch {
+	case len(st.ServedBy) > 0 && selected != "":
+		st.State, st.Reason = "failover", reason
+	case len(st.ServedBy) > 0:
+		st.State = "serverNodes"
+	case len(st.Waiting) > 0:
+		st.State, st.Reason = "waiting", reason
+	default:
+		st.State, st.Reason = "unavailable", reason
+		if reason == "" {
+			st.Reason = "noServer"
+		}
+	}
+	return st
 }
 
 func (a *App) setClusterLiveTVPlacement(w http.ResponseWriter, r *http.Request) {

@@ -39,6 +39,10 @@ CREATE INDEX artwork_entries_digest ON artwork_entries(node,digest,kept);
 CREATE TABLE artwork_home_titles (key BIGINT PRIMARY KEY);
 CREATE TABLE artwork_budget (node TEXT PRIMARY KEY, bytes BIGINT NOT NULL);
 `)
+	// Home membership is held in memory. Retain the table for older nodes.
+	store.Register("artwork_vault", 2, `SELECT 1;`)
+	// Repair databases that already ran the original version 2.
+	store.Register("artwork_vault", 3, `CREATE TABLE IF NOT EXISTS artwork_home_titles (key BIGINT PRIMARY KEY);`)
 }
 
 type ArtworkStorage struct {
@@ -72,11 +76,16 @@ type packStore struct {
 	files         map[string]*os.File
 	ready         atomic.Bool
 	wake          chan struct{}
-	touches       chan string
-	keeps         chan string // kept promotions; written by run, never by a request
-	initialized   chan struct{}
-	syncPack      func(*os.File) error
-	queue         packQueue
+	// dirty marks a change the maintenance pass has not seen: a write, a
+	// use or keep, a budget or clear action, left-over eviction, or less
+	// free disk. An idle vault runs no pass and reads nothing.
+	dirty       atomic.Bool
+	lastFree    atomic.Int64
+	touches     chan string
+	keeps       chan string // kept promotions; written by run, never by a request
+	initialized chan struct{}
+	syncPack    func(*os.File) error
+	queue       packQueue
 }
 
 func (v *packStore) run(ctx context.Context, legacy string) {
@@ -111,7 +120,17 @@ func (v *packStore) run(ctx context.Context, legacy string) {
 	defer func() { <-writerDone }()
 	ticker := time.NewTicker(30 * time.Second)
 	defer ticker.Stop()
+	v.noteFree()
 	for ctx.Err() == nil {
+		if !v.dirty.Swap(false) && legacy == "" {
+			select {
+			case <-ctx.Done():
+			case <-v.wake:
+			case <-ticker.C:
+				v.checkDisk()
+			}
+			continue
+		}
 		if legacy != "" {
 			if err := v.migrate(ctx, legacy); err == nil {
 				legacy = ""
@@ -132,10 +151,15 @@ func (v *packStore) run(ctx context.Context, legacy string) {
 		} else if err := v.maintain(ctx); err != nil && ctx.Err() == nil {
 			v.log.Warn("artwork vault maintenance failed", "error", err)
 		}
+		v.noteFree()
+		if kept != nil {
+			v.markDirty()
+		}
 		select {
 		case <-ctx.Done():
 		case <-v.wake:
 		case <-ticker.C:
+			v.checkDisk()
 		}
 	}
 	// Promotions queued after the last pass still belong in the index. The
@@ -518,7 +542,33 @@ func (v *packStore) updateBudget(ctx context.Context) {
 	v.limit.Store(target)
 }
 
+func (v *packStore) markDirty() { v.dirty.Store(true) }
+
+// noteFree records the free disk space the last pass budgeted against.
+func (v *packStore) noteFree() {
+	if v.diskUsage == nil {
+		return
+	}
+	if _, free, err := v.diskUsage(); err == nil {
+		v.lastFree.Store(free)
+	}
+}
+
+// checkDisk marks the vault dirty when free disk space has dropped by more
+// than 1% of the volume since the last pass, so the budget shrinks with the
+// disk without a pass on every tick.
+func (v *packStore) checkDisk() {
+	if v.diskUsage == nil {
+		return
+	}
+	total, free, err := v.diskUsage()
+	if err == nil && v.lastFree.Load()-free > total/100 {
+		v.markDirty()
+	}
+}
+
 func (v *packStore) signal() {
+	v.markDirty()
 	select {
 	case v.wake <- struct{}{}:
 	default:
@@ -630,11 +680,14 @@ func (v *packStore) maintain(ctx context.Context) error {
 	excess := stats.KeptBytes + stats.WorkingBytes - v.limit.Load()
 	if excess > 0 && stats.WorkingBytes > 0 {
 		// Limit the index transaction and let the next pass continue.
-		_, err = v.db.ExecContext(ctx, `DELETE FROM artwork_entries WHERE node=? AND kept=0 AND key IN (
+		res, err := v.db.ExecContext(ctx, `DELETE FROM artwork_entries WHERE node=? AND kept=0 AND key IN (
 SELECT key FROM (SELECT key, SUM(bytes) OVER (ORDER BY used,key ROWS UNBOUNDED PRECEDING)-bytes AS prior
 FROM artwork_entries WHERE node=? AND kept=0) ranked WHERE prior<? LIMIT 512)`, v.node, v.node, excess)
 		if err != nil {
 			return err
+		}
+		if n, err := res.RowsAffected(); err == nil && n >= 512 {
+			v.markDirty() // the next pass evicts the rest
 		}
 	}
 	return v.compactOne(ctx)
@@ -745,6 +798,7 @@ ORDER BY COALESCE(SUM(e.bytes),0) LIMIT 1`, v.node, active).Scan(&pack, &live)
 	if err := tx.Commit(); err != nil {
 		return err
 	}
+	v.markDirty() // another pack may be sparse too
 	v.filesMu.Lock()
 	defer v.filesMu.Unlock()
 	if file := v.files[pack]; file != nil {

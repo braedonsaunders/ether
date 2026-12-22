@@ -110,8 +110,13 @@ func TestPlexWebAutoWithVideoEncodeDisabled(t *testing.T) {
 			if strings.Contains(body, " · 0.0 GB · ") {
 				t.Fatalf("Play Version showed a rounded zero size: %s", body)
 			}
-			if !strings.Contains(uhd, "<Part ") || strings.Contains(uhd, "videoResolution=") || strings.Contains(uhd, "bitrate=") {
-				t.Fatalf("empty 4K slot should keep its Part without claiming file facts: %s", uhd)
+			// The 4K row names the 4K file the title's release set holds
+			// (its rows come from release descriptors, not from what this
+			// browser can play). Web cannot play it without video encode,
+			// so it is a picker-only offer: its Part and source rate, no
+			// resolution, codec or container for Web's own choice to use.
+			if !strings.Contains(uhd, "<Part ") || strings.Contains(uhd, "videoResolution=") || strings.Contains(uhd, "videoCodec=") || strings.Contains(uhd, "container=") {
+				t.Fatalf("the 4K row should keep its Part without claiming file facts: %s", uhd)
 			}
 		})
 	}

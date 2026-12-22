@@ -3,11 +3,14 @@ package experience
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"strconv"
 	"strings"
 
+	"github.com/braedonsaunders/ether/internal/catalog"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/reqmemo"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -70,14 +73,39 @@ type ViewerMembershipRevision struct {
 }
 
 func ReadViewerRevision(ctx context.Context, db *sql.DB, id int64, pending uint64) (ViewerRevision, error) {
-	return readViewerRevision(ctx, db, id, pending, nil, nil)
+	return readViewerRevision(ctx, db, id, pending, nil, nil, nil)
+}
+
+type velaHomeInputs struct {
+	viewer         ViewerRevision
+	layout         string
+	recommendation uint64
+}
+
+func velaHomeInputsKey(db *sql.DB, id int64, pending uint64) string {
+	return fmt.Sprintf("experience:vela-home:%p:%d:%d", db, id, pending)
+}
+
+// ReadVelaHomeRevision reads the wire and row-view inputs together. Row
+// validation can reuse the exact membership and layout observed by this
+// phase. Bootstrap opens a new memo for the final check after assembly.
+func ReadVelaHomeRevision(ctx context.Context, db *sql.DB, id int64, pending uint64) (HomeRevision, error) {
+	inputs, err := reqmemo.Do(ctx, velaHomeInputsKey(db, id, pending), func() (velaHomeInputs, error) {
+		var inputs velaHomeInputs
+		var err error
+		inputs.viewer, err = readViewerRevision(ctx, db, id, pending, nil, &inputs.layout, &inputs.recommendation)
+		return inputs, err
+	})
+	rev := inputs.viewer.Home()
+	rev.Recommendations = inputs.recommendation
+	return rev, err
 }
 
 // ReadPlexHomeRevision folds the two catalogue counters into the existing
 // viewer read, so a warm section response still needs one database query.
 func ReadPlexHomeRevision(ctx context.Context, db *sql.DB, id int64, pending uint64, gatePolicy string, sources []string, collectionID int64) (HomeRevision, error) {
 	section := sectionHubRead{gatePolicy: gatePolicy, sources: sources, collectionID: collectionID}
-	viewer, err := readViewerRevision(ctx, db, id, pending, &section, nil)
+	viewer, err := readViewerRevision(ctx, db, id, pending, &section, nil, nil)
 	rev := viewer.Home()
 	rev.SectionViewer, rev.SectionGatePolicy = rev.Listing, gatePolicy
 	rev.MovieHubs, rev.ShowHubs, rev.ScopedSectionHubs = section.media[0], section.media[1], true
@@ -95,7 +123,7 @@ type sectionHubRead struct {
 	collectionHash   string
 }
 
-func readViewerRevision(ctx context.Context, db *sql.DB, id int64, pending uint64, section *sectionHubRead, layout *string) (ViewerRevision, error) {
+func readViewerRevision(ctx context.Context, db *sql.DB, id int64, pending uint64, section *sectionHubRead, layout *string, recommendation *uint64) (ViewerRevision, error) {
 	rev := ViewerRevision{Watch: WatchRevision{Pending: pending}}
 	m := &rev.Membership
 	m.PendingWatch = pending
@@ -112,8 +140,9 @@ COALESCE((SELECT generation FROM viewer_policy_generation WHERE id=1),0)`
 	dest := []any{&rev.Watch.Persisted, &m.Watch, &m.Hidden, &m.Playlists, &m.Watchlist, &m.Favorites, &m.Exclusions, &m.Rules, &rev.Policy}
 	args := []any{id, id, id, id, id, id, id, id}
 	if section != nil {
+		dialect := store.DialectOf(db)
 		for i, media := range []string{"movie", "show"} {
-			query += ",(SELECT generation FROM catalog_section_hub_revision WHERE media='" + media + "'),(SELECT visibility FROM catalog_section_hub_revision WHERE media='" + media + "')"
+			query += "," + catalog.SectionHubRevisionSQL(dialect, media, "generation") + "," + catalog.SectionHubRevisionSQL(dialect, media, "visibility")
 			query += ",COALESCE((SELECT SUM(generation) FROM availability_section_hub_revision WHERE media='" + media + "' AND policy IN ('',?)),0),COALESCE((SELECT SUM(visibility) FROM availability_section_hub_revision WHERE media='" + media + "' AND policy IN ('',?)),0)"
 			args = append(args, section.gatePolicy, section.gatePolicy)
 			dest = append(dest, &section.media[i].Generation, &section.media[i].Visibility, &section.media[i].Admissions, &section.media[i].Revocations)
@@ -144,6 +173,10 @@ COALESCE((SELECT generation FROM viewer_policy_generation WHERE id=1),0)`
 		}
 		query += ",COALESCE((SELECT " + aggregate + " FROM personalize_pages),'')"
 		dest = append(dest, layout)
+	}
+	if recommendation != nil {
+		query += ",COALESCE((SELECT revision FROM home_publish_revision WHERE id=1),0)"
+		dest = append(dest, recommendation)
 	}
 	err := store.ScanRead(ctx, store.CatalogueReader(ctx, db), query, args, dest...)
 	return rev, err

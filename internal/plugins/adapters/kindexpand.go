@@ -262,18 +262,24 @@ func (c *KindCatalog) MaybeExpand(ctx context.Context, lib core.Library, q front
 			wait = rem
 		}
 	}
-	timer := time.NewTimer(wait)
-	defer timer.Stop()
-	for _, ws := range waits {
-		select {
-		case <-ws.firstPage:
-		case <-timer.C:
-			return true
-		case <-ctx.Done():
-			return true
+	timedOut := true
+	// The viewer's admission is free for its other pages while the plugin answers.
+	waitErr := core.DuringPublicationWait(ctx, func() error {
+		timer := time.NewTimer(wait)
+		defer timer.Stop()
+		for _, ws := range waits {
+			select {
+			case <-ws.firstPage:
+			case <-timer.C:
+				return nil
+			case <-ctx.Done():
+				return nil
+			}
 		}
-	}
-	return hasExpiredInflight || capacityPending
+		timedOut = false
+		return nil
+	})
+	return timedOut || waitErr != nil || hasExpiredInflight || capacityPending
 }
 
 func (c *KindCatalog) runFacetExpansion(ctx context.Context, run *plugins.ExpandJobRunner, rec pluginitems.KindRecord, libID core.LibraryID, routePath string, target expandTarget, firstPage func()) error {
@@ -316,15 +322,17 @@ func containerExpandDedupKey(pluginID, kindKey string, itemRef core.ItemRef) str
 // container currently has 0 stored direct children, unless a recent failure
 // recorded on plugin_facet_expansions is still within expansionErrorCooldown.
 // Concurrent opens of the same (plugin, kind, itemRef) share one single-flight
-// expand job via the manager. Callers wait at most the remaining
-// firstOpenWait window from the job's start (clamped by ctx.Deadline()) for
-// page 1 to upsert, while later pages continue in the background through the
-// expand job.
+// expand job via the manager. A container with stored children never waits:
+// the refresh runs at background priority and publishes behind the viewer.
+// A container with nothing stored waits at most the remaining firstOpenWait
+// window from the job's start (clamped by ctx.Deadline()) for page 1 to
+// upsert, without holding the request's admission, while later pages
+// continue in the background through the expand job.
 //
-// Returns (didExpand, timedOut): didExpand is true if an expand job was
+// Returns (didExpand, pending): didExpand is true if an expand job was
 // launched or joined (so Item callers should re-read the container for any
-// self-refresh), and timedOut is true when page 1 did not finish within the
-// bounded wait.
+// self-refresh), and pending is true when the response misses work that is
+// still queued or running.
 func (c *KindCatalog) maybeExpandContainer(ctx context.Context, rec pluginitems.KindRecord, lib core.Library, container core.KindItem) (bool, bool) {
 	if c == nil || c.items == nil || c.mgr == nil || core.NoContainerExpand(ctx) {
 		return false, false
@@ -344,15 +352,20 @@ func (c *KindCatalog) maybeExpandContainer(ctx context.Context, rec pluginitems.
 	routePath := "/ether/v1/kinds/" + rec.KindKey + "/expand"
 	dedupKey := containerExpandDedupKey(rec.PluginID, rec.KindKey, container.Ref)
 
-	if c.containerExpansionCurrent(ctx, rec, lib.ID, container, ttl, errCooldown, false) {
+	current, published := c.containerExpansionCurrent(ctx, rec, lib.ID, container, ttl, errCooldown, false)
+	if current {
 		return false, false
 	}
 
-	interactive := rec.PluginID != "ether.music" || !core.LocalResponse(ctx)
-	started, pending, _ := c.startContainerFill(ctx, rec, dedupKey, routePath, interactive, func(jobCtx context.Context, run *plugins.ExpandJobRunner, signal func()) error {
+	// A container with published children serves them and refreshes behind
+	// the viewer at background priority (#1566: sixteen album opens each
+	// waited on a refresh that added nothing, holding the viewer's listing
+	// slots). Only a container with nothing to show waits for its first page.
+	interactive := !published && (rec.PluginID != "ether.music" || !core.LocalResponse(ctx))
+	started, waited, _ := c.startContainerFill(ctx, rec, dedupKey, routePath, interactive, func(jobCtx context.Context, run *plugins.ExpandJobRunner, signal func()) error {
 		return c.runContainerExpansion(jobCtx, run, rec, lib.ID, routePath, container, signal)
 	})
-	return started, pending
+	return started, waited || started && published
 }
 
 func (c *KindCatalog) startContainerFill(ctx context.Context, rec pluginitems.KindRecord, dedupKey, routePath string, interactive bool, fill func(context.Context, *plugins.ExpandJobRunner, func()) error) (bool, bool, error) {
@@ -365,7 +378,7 @@ func (c *KindCatalog) startContainerFill(ctx context.Context, rec pluginitems.Ki
 		v, _ := expandReady.Load(dedupKey)
 		ws, _ := v.(*expandWaitState)
 		expandLaunchMu.Unlock()
-		return true, interactive && (ws == nil || c.waitFirstOpen(ctx, ws)), nil
+		return true, interactive && (ws == nil || c.awaitFirstPage(ctx, ws)), nil
 	}
 
 	ready := make(chan struct{})
@@ -389,7 +402,27 @@ func (c *KindCatalog) startContainerFill(ctx context.Context, rec pluginitems.Ki
 	if err != nil || !started {
 		return false, interactive, err
 	}
-	return true, interactive && c.waitFirstOpen(ctx, ws), nil
+	return true, interactive && c.awaitFirstPage(ctx, ws), nil
+}
+
+// awaitFirstPage waits for a fill's first stored page without holding the
+// request's admission, so the viewer's other pages are served while the
+// plugin answers. It reports whether the page is still missing.
+func (c *KindCatalog) awaitFirstPage(ctx context.Context, ws *expandWaitState) bool {
+	if ws == nil || ws.firstPage == nil {
+		return false
+	}
+	select {
+	case <-ws.firstPage:
+		return false
+	default:
+	}
+	timedOut := true
+	err := core.DuringPublicationWait(ctx, func() error {
+		timedOut = c.waitFirstOpen(ctx, ws)
+		return nil
+	})
+	return timedOut || err != nil
 }
 
 // Expansion state is persisted by the admitted job. The viewer's request
@@ -570,48 +603,54 @@ func (c *KindCatalog) runContainerExpansion(ctx context.Context, run *plugins.Ex
 
 // containerExpansionCurrent checks failure cooldown separately from child
 // completeness. The parent tally has one row per child level, so checking
-// declared counts stays bounded even for very large containers.
+// declared counts stays bounded even for very large containers. published
+// reports whether the stored children are a whole set to serve while a
+// refresh runs: an earlier expansion stored them, or every child the
+// container declares is stored. A few children stored by search or sync
+// before the first open are not.
 func (c *KindCatalog) containerExpansionCurrent(ctx context.Context, rec pluginitems.KindRecord, libID core.LibraryID,
 	parent core.KindItem, ttl, cooldown time.Duration, allowStored bool,
-) bool {
+) (current, published bool) {
 	now := c.items.Now()
 	exp, hasExp, err := c.items.GetFacetExpansion(ctx, rec.PluginID, rec.KindKey, containerExpansionFacet(rec, parent.Level), parent.ID)
 	if err != nil {
-		return false
+		return false, false
 	}
 	if hasExp && exp.IsInErrorCooldown(now, cooldown) {
-		return true
-	}
-	if (hasExp && !exp.IsFresh(now, ttl)) || (!hasExp && !allowStored) {
-		return false
+		return true, false
 	}
 	counts, err := c.items.ParentCountsMany(ctx, libID, []core.ItemRef{parent.Ref})
 	if err != nil {
-		return false
+		return false, false
 	}
 	stored := counts[parent.Ref].ChildCount
+	published = stored > 0 && (hasExp || stored >= parent.ChildCount)
+	if (hasExp && !exp.IsFresh(now, ttl)) || (!hasExp && !allowStored) {
+		return false, published
+	}
 	if hasExp {
 		// A terminal response can confirm an overstated child count. Reopen
 		// when the provider announces more children or stored children disappear.
 		if stored < parent.ChildCount && (parent.ChildCount > exp.DeclaredChildren || stored < exp.StoredChildren) {
-			return false
+			return false, published
 		}
-		return allowStored || stored > 0
+		return allowStored || published, published
 	}
 	if stored < max(1, parent.ChildCount) {
-		return false
+		return false, published
 	}
 	_, sampleAt, err := c.items.ChildrenFreshness(ctx, libID, parent.Ref)
-	return err == nil && !sampleAt.IsZero() && now.Sub(sampleAt) < ttl
+	return err == nil && !sampleAt.IsZero() && now.Sub(sampleAt) < ttl, published
 }
 
 // maybeHydrateContainer checks in O(1) whether an opened container (with
 // ChildCount > 0) has missing or stale children past the kind's expand TTL.
 // When hydration is needed, it launches a per-container deduplicated fetch
 // via POST /ether/v1/kinds/{kind}/expand with {parentId, level} (falling back
-// to POST /ether/v1/kinds/{kind}/browse with parentId), waits up to
-// firstOpenWait (clamped by ctx) for the first page to commit,
-// and lets remaining pages finish in the background.
+// to POST /ether/v1/kinds/{kind}/browse with parentId). Stored children are
+// served while a refresh runs behind the viewer; a container with none waits
+// up to firstOpenWait (clamped by ctx, without holding admission) for the
+// first page to commit, and lets remaining pages finish in the background.
 func (c *KindCatalog) maybeHydrateContainer(ctx context.Context, rec pluginitems.KindRecord, lib core.Library, parentItem core.KindItem, levelIdx int) bool {
 	if c == nil || c.items == nil || c.mgr == nil {
 		return false
@@ -634,18 +673,20 @@ func (c *KindCatalog) maybeHydrateContainer(ctx context.Context, rec pluginitems
 		errCooldown = ttl
 	}
 
-	if c.containerExpansionCurrent(ctx, rec, lib.ID, parentItem, ttl, errCooldown, true) {
+	current, published := c.containerExpansionCurrent(ctx, rec, lib.ID, parentItem, ttl, errCooldown, true)
+	if current {
 		return false
 	}
 
 	dedupKey := containerExpandDedupKey(rec.PluginID, rec.KindKey, parentItem.Ref)
 	routePath := "/ether/v1/kinds/" + rec.KindKey + "/expand"
-	_, pending, _ := c.startContainerFill(ctx, rec, dedupKey, routePath, true, func(jobCtx context.Context, run *plugins.ExpandJobRunner, signalFirst func()) error {
+	// Published children are served while the refresh runs behind the viewer.
+	started, waited, _ := c.startContainerFill(ctx, rec, dedupKey, routePath, !published, func(jobCtx context.Context, run *plugins.ExpandJobRunner, signalFirst func()) error {
 		bgCtx, cancel := context.WithTimeout(jobCtx, containerHydrateBGTimeout)
 		defer cancel()
 		return c.runContainerHydration(bgCtx, run, rec, lib.ID, parentItem, signalFirst)
 	})
-	return pending
+	return waited || started && published
 }
 
 func (c *KindCatalog) runContainerHydration(

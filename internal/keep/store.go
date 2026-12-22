@@ -118,6 +118,7 @@ const (
 )
 
 // Route is one provider account holding or serving a hold.
+// Provider aliases with the same AccountFP count as one place holding a file.
 type Route struct {
 	HoldID         int64
 	ProviderID     string
@@ -218,7 +219,8 @@ type Store struct {
 	// fencing and publication took that long) is stored just after the
 	// write instead, so a cooldown is never stored already due.
 	stepAt time.Time
-	// leader and epoch fence the runner's recoveries (AsLeader).
+	// leader and epoch fence the runner's recoveries and the dispatch
+	// gates (AsLeader).
 	leader string
 	epoch  int64
 }

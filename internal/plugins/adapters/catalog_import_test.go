@@ -172,7 +172,6 @@ func newImportTestHarness(t *testing.T, colOpts ...collections.Option) *importTe
 	background := &lifecycle.Group{}
 	t.Cleanup(background.Close)
 	opts := append([]collections.Option{
-		collections.WithIndexTTL(time.Hour),
 		collections.WithLiveTTL(time.Hour),
 		collections.WithBackground(background),
 	}, colOpts...)
@@ -306,7 +305,7 @@ func TestStremioAddonImportPagingIDMappingAndManifestSync(t *testing.T) {
 
 	// 1. Preview via admin API never installs yet and never leaks the secret URL.
 	prevBody := mustAdminJSON(t, h.adminH, http.MethodPost, "/ether/api/collections/addon-imports/preview",
-		map[string]any{"url": adultsURL})
+		core.AddonCatalogPreviewRequest{URL: adultsURL, LAN: true})
 	if strings.Contains(string(prevBody), secretAdults) {
 		t.Fatalf("preview response leaked secret token: %s", prevBody)
 	}
@@ -335,6 +334,7 @@ func TestStremioAddonImportPagingIDMappingAndManifestSync(t *testing.T) {
 	applyBody := mustAdminJSON(t, h.adminH, http.MethodPost, "/ether/api/collections/addon-imports",
 		core.AddonCatalogImportRequest{
 			URL:            adultsURL,
+			LAN:            true,
 			Folder:         "AIOMetadata",
 			NameMode:       core.AddonImportNameAutoType,
 			FollowManifest: true,
@@ -400,12 +400,13 @@ func TestStremioAddonImportPagingIDMappingAndManifestSync(t *testing.T) {
 	}
 
 	// 3. Second config of the SAME add-on for kids (targets.users = [2]) stays completely independent.
-	kidsPrev, err := h.importer.Preview(ctx, core.AddonCatalogPreviewRequest{URL: kidsURL})
+	kidsPrev, err := h.importer.Preview(ctx, core.AddonCatalogPreviewRequest{URL: kidsURL, LAN: true})
 	if err != nil || kidsPrev.AddonID == applied.AddonID {
 		t.Fatalf("kids preview should yield distinct addon ID: %+v err=%v", kidsPrev, err)
 	}
 	kidsApplied, err := h.importer.Apply(ctx, core.AddonCatalogImportRequest{
 		URL:            kidsURL,
+		LAN:            true,
 		Folder:         "Kids",
 		FollowManifest: false,
 		Refresh:        collections.RefreshDaily,
@@ -608,7 +609,7 @@ func TestScheduledRunDueRespectsPerAddonBuildBudget(t *testing.T) {
 		h.fake.catalogs[fmt.Sprintf("/bulk/catalog/movie/c%d.json", i)] = `{"metas":[{"id":"tt0133093","type":"movie"}]}`
 	}
 
-	prev, err := h.importer.Preview(ctx, core.AddonCatalogPreviewRequest{URL: h.srv.URL + "/bulk/manifest.json"})
+	prev, err := h.importer.Preview(ctx, core.AddonCatalogPreviewRequest{URL: h.srv.URL + "/bulk/manifest.json", LAN: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -618,6 +619,7 @@ func TestScheduledRunDueRespectsPerAddonBuildBudget(t *testing.T) {
 	}
 	res, err := h.importer.Apply(ctx, core.AddonCatalogImportRequest{
 		URL:     h.srv.URL + "/bulk/manifest.json",
+		LAN:     true,
 		Folder:  "Bulk",
 		Refresh: collections.RefreshDaily,
 

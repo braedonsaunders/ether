@@ -77,7 +77,11 @@ export default function CollectionTemplates({ active = true }: { active?: boolea
   const originPage = origin.get("page") ?? start?.page ?? null;
   const viewer = origin.get("editing") ?? start?.editing ?? null;
   const viewerContext = Boolean(viewer && viewer !== "everyone");
-  const placement = viewer ? { viewer } : undefined;
+  const position = origin.get("position") ?? undefined;
+  const placement =
+    viewer || originPage
+      ? { viewer: viewer ?? "", page: originPage ?? undefined, position }
+      : undefined;
   const pages = useAsync(
     () => (originPage || start?.fromLibrary ? api.pages() : Promise.resolve([])),
     [originPage, start?.fromLibrary],

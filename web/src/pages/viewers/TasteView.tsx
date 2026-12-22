@@ -1,5 +1,5 @@
 import { ConsoleAvatar } from "../../components/ConsoleImage";
-import { SubtabNav } from "../../components/layout";
+import { PageSections } from "../../components/PageHeader";
 import { Drawer } from "../../components/Drawer";
 import { DashboardPanel } from "@braedonsaunders/appkit-dashboard/primitives";
 import { Badge, Button, EmptyState, Slider, toast, cn } from "@braedonsaunders/appkit-ui";
@@ -395,7 +395,7 @@ export function TasteView({
 
   return (
     <div className="space-y-6">
-      <SubtabNav
+      <PageSections
         ariaLabel={t("Taste details")}
         active={tab}
         onSelect={setTab}

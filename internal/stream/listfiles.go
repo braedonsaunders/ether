@@ -100,6 +100,7 @@ func (e *Engine) ListFilesWith(ctx context.Context, releaseID string, nzbData []
 	probeStart = time.Now()
 	probeCtx, cancel := listFilesProbeContext(ctx)
 	defer cancel()
+	probeCtx = core.WithStartupArticle(probeCtx)
 
 	prio := core.PriorityLive
 	if core.IsBackgroundCheck(probeCtx) {

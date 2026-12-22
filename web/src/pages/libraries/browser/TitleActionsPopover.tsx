@@ -1,6 +1,6 @@
 import { Button } from "@braedonsaunders/appkit-ui";
 import { Ellipsis, RefreshCw } from "lucide-react";
-import { useEffect, useId, useRef, type ReactNode } from "react";
+import { useEffect, useId, useRef, type ReactNode, type RefObject } from "react";
 import { createPortal } from "react-dom";
 import { useAnchoredPanel } from "../../../components/AnchoredPanel";
 import { t } from "../../../i18n";
@@ -9,17 +9,29 @@ export function TitleActionsPopover({
   open,
   onOpenChange,
   refreshing = false,
+  triggerRef,
   children,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   refreshing?: boolean;
+  triggerRef?: RefObject<HTMLButtonElement | null>;
   children: ReactNode;
 }) {
-  const trigger = useRef<HTMLButtonElement>(null);
+  const ownTrigger = useRef<HTMLButtonElement>(null);
+  const trigger = triggerRef ?? ownTrigger;
   const panel = useRef<HTMLDivElement>(null);
   const id = useId();
   const style = useAnchoredPanel(trigger, open, 192, 440, "end");
+  const visible = open && !!style;
+
+  useEffect(() => {
+    if (visible) {
+      panel.current
+        ?.querySelector<HTMLButtonElement>("button:not([disabled])")
+        ?.focus({ preventScroll: true });
+    }
+  }, [visible]);
 
   useEffect(() => {
     if (!open) return;
@@ -41,7 +53,7 @@ export function TitleActionsPopover({
       document.removeEventListener("pointerdown", closeOutside);
       document.removeEventListener("keydown", closeOnEscape);
     };
-  }, [open, onOpenChange]);
+  }, [open, onOpenChange, trigger]);
 
   return (
     <>
@@ -71,6 +83,21 @@ export function TitleActionsPopover({
             data-ui-overlay
             style={style}
             className="catalog-title-actions z-[60] grid gap-0.5 rounded-md border border-border bg-elevated p-1 shadow-lg"
+            onKeyDown={(event) => {
+              if (event.key !== "Tab") return;
+              const buttons =
+                event.currentTarget.querySelectorAll<HTMLButtonElement>("button:not([disabled])");
+              const first = buttons[0];
+              const last = buttons[buttons.length - 1];
+              event.stopPropagation();
+              if (event.shiftKey && event.target === first) {
+                event.preventDefault();
+                last?.focus();
+              } else if (!event.shiftKey && event.target === last) {
+                event.preventDefault();
+                first?.focus();
+              }
+            }}
           >
             {children}
           </div>,

@@ -185,7 +185,7 @@ waitForCandidate:
 		entry.playOpenRacers++
 	}
 	var resolution *core.Resolution
-	if entry.opening != nil && (s.exact || entry.openingPinned || !m.preparedSourceCoolingDownLocked(s.ident.key, s.prefer, entry.opening, m.now())) {
+	if entry.opening != nil && (s.exact || entry.openingPinned || !m.preparedSourceCoolingDownLocked(ctx, s.ident.key, s.prefer, entry.opening, m.now())) {
 		snapshot := *entry.opening
 		if snapshot.ProfileIdentity == "" {
 			snapshot.ProfileIdentity = entry.profileKey

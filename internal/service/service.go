@@ -266,7 +266,7 @@ func (s *Service) Run() error {
 	if Interactive() {
 		return s.runInteractive()
 	}
-	if err := s.svc.Run(); err != nil {
+	if err := s.runManaged(); err != nil {
 		return err
 	}
 	return s.prog.result()
@@ -417,13 +417,14 @@ type program struct {
 	// at once, a container keeps running). It returns only on failure.
 	inPlace func() error
 
-	mu         sync.Mutex
-	cancel     context.CancelFunc
-	done       chan struct{}
-	err        error
-	stopping   bool
-	watchdog   bool
-	forcedStop chan struct{}
+	mu           sync.Mutex
+	cancel       context.CancelFunc
+	done         chan struct{}
+	err          error
+	stopping     bool
+	watchdog     bool
+	forcedStop   chan struct{}
+	stopProgress chan struct{}
 }
 
 // Exit codes used when the RunFunc ends without a stop request.
@@ -517,7 +518,7 @@ type watchdogKey struct{}
 func WindowsService() bool { return runtime.GOOS == "windows" && !Interactive() }
 
 // UseShutdownWatchdog lets the application own the shutdown timeout. The
-// returned function can finish an SCM stop via kardianos' normal stop return.
+// returned function can finish an SCM stop via the normal stop return.
 func UseShutdownWatchdog(ctx context.Context) func() bool {
 	p, _ := ctx.Value(watchdogKey{}).(*program)
 	if p == nil {
@@ -534,6 +535,20 @@ func UseShutdownWatchdog(ctx context.Context) func() bool {
 		}
 		close(p.forcedStop)
 		return true
+	}
+}
+
+// ReportShutdownProgress advances the service manager's checkpoint after an
+// application shutdown step starts. The SCM loop owns all status writes.
+func ReportShutdownProgress(ctx context.Context) {
+	p, _ := ctx.Value(watchdogKey{}).(*program)
+	if p == nil || p.stopProgress == nil {
+		return
+	}
+	select {
+	case p.stopProgress <- struct{}{}:
+	default:
+		// A queued checkpoint already wakes the status loop.
 	}
 }
 

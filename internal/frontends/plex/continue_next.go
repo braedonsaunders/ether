@@ -2,6 +2,7 @@ package plex
 
 import (
 	"context"
+	"slices"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/reqmemo"
@@ -10,6 +11,31 @@ import (
 
 type indexedContinueKey struct{}
 
+type onDeckFallbackPageKey struct{}
+
+type onDeckFallbackPage struct {
+	episodes map[frontend.RatingKey][]frontend.Title
+	state    map[frontend.RatingKey]frontend.WatchStatus
+}
+
+// prepareOnDeckFallbackState reads watch state for the uncovered shows in
+// this history window. Use the same listed episodes as the per-show path,
+// including its owned-library scope and episode order.
+func (s *Server) prepareOnDeckFallbackState(ctx context.Context, pr *Request, shows []frontend.RatingKey) context.Context {
+	page := onDeckFallbackPage{episodes: make(map[frontend.RatingKey][]frontend.Title, len(shows))}
+	episodeLists := make([][]frontend.Title, 0, len(shows))
+	for _, show := range shows {
+		if _, loaded := page.episodes[show]; loaded {
+			continue
+		}
+		episodes := s.showOnDeckEpisodes(ctx, pr, show, nil)
+		page.episodes[show] = episodes
+		episodeLists = append(episodeLists, episodes)
+	}
+	page.state = s.stateFor(ctx, pr, episodeLists...)
+	return context.WithValue(ctx, onDeckFallbackPageKey{}, page)
+}
+
 func indexedContinue(ctx context.Context) bool {
 	_, global := ctx.Value(indexedContinueKey{}).(struct{})
 	return global || buildingHomeScreen(ctx)
@@ -17,6 +43,29 @@ func indexedContinue(ctx context.Context) bool {
 
 func (s *Server) continueExperience(pr *Request) frontend.Continue {
 	return s.continueExperienceForSection(pr, Section{})
+}
+
+// prepareProgressVisibility includes the actual show rows used by inherited
+// policy checks. A show's label facts can differ from those on its episode.
+func prepareProgressVisibility(ctx context.Context, vis frontend.Visibility, viewer *frontend.User, titles []frontend.Title) context.Context {
+	parents, _ := ctx.Value(seriesRowsKey{}).(map[frontend.RatingKey]frontend.Title)
+	var candidates []frontend.Title
+	seen := make(map[frontend.RatingKey]bool)
+	for _, title := range titles {
+		parent := parents[title.ShowKey]
+		if parent.Key == 0 || seen[parent.Key] {
+			continue
+		}
+		seen[parent.Key] = true
+		if candidates == nil {
+			candidates = slices.Clone(titles)
+		}
+		candidates = append(candidates, parent)
+	}
+	if candidates == nil {
+		candidates = titles
+	}
+	return vis.PrepareTitles(ctx, viewer, candidates)
 }
 
 func (s *Server) continueExperienceForSection(pr *Request, scope Section) frontend.Continue {
@@ -42,12 +91,34 @@ func (s *Server) continueExperienceForSection(pr *Request, scope Section) fronte
 			return s.sameDayUnavailableFunc(ctx, pr, titles)
 		},
 		Fallback: func(ctx context.Context, show frontend.RatingKey, eps []frontend.Title, prepared bool) (*frontend.Title, map[frontend.RatingKey]frontend.WatchStatus) {
+			if page, ok := ctx.Value(onDeckFallbackPageKey{}).(onDeckFallbackPage); ok && !prepared {
+				if episodes, loaded := page.episodes[show]; loaded {
+					var states map[frontend.RatingKey]frontend.WatchStatus
+					if page.state != nil && len(episodes) > 0 {
+						// Recency belongs to this show's episodes only.
+						states = make(map[frontend.RatingKey]frontend.WatchStatus, len(episodes))
+						for _, episode := range episodes {
+							if status, ok := page.state[episode.Key]; ok {
+								states[episode.Key] = status
+							}
+						}
+					}
+					return s.selectShowOnDeck(ctx, pr, episodes, states), states
+				}
+			}
 			var memo showEpisodes
 			if prepared {
 				memo = showEpisodes{show: {eps: eps}}
 			}
 			return s.showOnDeck(ctx, pr, show, memo)
 		},
+	}
+	facts, hasFacts := s.catalog().(frontend.ProgressReleaseFactsBatch)
+	deckOpts.PrepareFallback = func(ctx context.Context, shows []frontend.RatingKey) context.Context {
+		if hasFacts {
+			ctx = facts.WithProgressReleaseFacts(ctx, shows)
+		}
+		return s.prepareOnDeckFallbackState(ctx, pr, shows)
 	}
 	if order := s.episodeOrder(); order != nil {
 		deckOpts.PrepareOrder = func(ctx context.Context, shows []frontend.RatingKey) context.Context {
@@ -73,13 +144,15 @@ func (s *Server) continueExperienceForSection(pr *Request, scope Section) fronte
 		return vis.Listed(frontend.WithCatalogViewer(ctx, pr.User), eps), nil
 	}
 	deck := s.exp().NewContinueDeck(deckOpts)
-	opts := frontend.ContinueOptions{ShowOnDeck: deck.Select, PrepareShowOnDeck: deck.Prepare, State: s.state(), Now: s.now, FavoriteShows: s.favoriteShows(),
+	opts := frontend.ContinueOptions{ShowOnDeck: deck.Select, PrepareShowOnDeck: deck.Prepare, State: s.state(), Now: s.now, FavoriteShowsFor: s.favoriteShowsFor(),
 		Grandchildren: func(ctx context.Context, k frontend.RatingKey) ([]frontend.Title, error) {
 			return s.metadataGrandchildren(frontend.WithNoContainerExpand(ctx), pr, k)
 		},
 		Listed: func(ctx context.Context, titles []frontend.Title) []frontend.Title {
 			return vis.Listed(frontend.WithCatalogViewer(ctx, pr.User), titles)
-		}, PrepareVisibility: vis.PrepareTitles,
+		}, PrepareVisibility: func(ctx context.Context, viewer *frontend.User, titles []frontend.Title) context.Context {
+			return prepareProgressVisibility(ctx, vis, viewer, titles)
+		},
 		Unrestricted: func(u *frontend.Viewer) bool { return !s.viewerRestricted(u) },
 		NextEpisode: func(ctx context.Context, k frontend.RatingKey) (*frontend.Title, error) {
 			if local, ok := s.catalog().(frontend.ContinueEpisodesCatalog); ok {
@@ -115,7 +188,9 @@ func (s *Server) continueExperienceForSection(pr *Request, scope Section) fronte
 		opts.Listed = func(ctx context.Context, titles []frontend.Title) []frontend.Title {
 			return vis.Listed(frontend.WithCatalogViewer(ctx, pr.User), titles)
 		}
-		opts.PrepareVisibility = vis.PrepareTitles
+		opts.PrepareVisibility = func(ctx context.Context, viewer *frontend.User, titles []frontend.Title) context.Context {
+			return prepareProgressVisibility(ctx, vis, viewer, titles)
+		}
 		opts.Visible = func(ctx context.Context, u *frontend.User, t *frontend.Title) bool {
 			return s.visibleTitleWith(ctx, vis, u, t)
 		}
@@ -130,6 +205,11 @@ func (s *Server) continueExperienceForSection(pr *Request, scope Section) fronte
 	// Keep Get's normal freshness and policy checks after this stored preload.
 	if pre, ok := s.catalog().(frontend.StoredTitlePreloader); ok {
 		opts.PrefetchTitles = pre.PreloadStored
+	}
+	// The stored-title preload can resolve each show's library default while
+	// loading episode orders. Give it the same membership batch as the deck.
+	if members, ok := s.catalog().(frontend.ProgressSeriesMembershipCatalog); ok {
+		opts.WithOnDeckContext = members.WithProgressSeriesMembership
 	}
 	if s.discovery() != nil && s.discovery().Personal != nil {
 		opts.Filter = s.discovery().Personal.FilterContinue

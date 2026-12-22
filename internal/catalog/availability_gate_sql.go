@@ -219,8 +219,8 @@ func (c *Catalog) showGateSQL(alias string, f core.Filter, nowTS int64) (string,
 
 // A playback pin can provide premiere evidence for a show that has aired.
 // Keep the requirement for prior airing outside the pin bypass in discovery.
-func (c *Catalog) gateWithPlaybackPins(alias, predicate string, f core.Filter, nowTS int64, args []any) (string, []any) {
-	gate := c.orPlaybackPin(alias, predicate)
+func (c *Catalog) gateWithPlaybackPins(ctx context.Context, alias, predicate string, f core.Filter, nowTS int64, args []any) (string, []any) {
+	gate := c.orPlaybackPin(ctx, alias, predicate)
 	if gate != predicate && f.GateShowAired && (f.Type == "" || f.Type == core.TypeShow) {
 		gNow := gateNowTS(f, nowTS)
 		summary, summaryArgs := c.settledShowSummarySQL(alias, f.ShowGateCutoff, gNow)
@@ -327,17 +327,9 @@ func (c *Catalog) searchGateConds(ctx context.Context, alias string) (string, []
 		}
 	}
 	if f.DigitalDiscovery && f.HiddenMovieSeq == 0 {
-		digital, digitalArgs := digitalEvidenceSQL(alias, f, c.now())
-		if len(f.AvailabilityKeepKeys) > 0 {
-			digital += " OR " + alias + ".key IN (" + placeholders(len(f.AvailabilityKeepKeys)) + ")"
-		}
-		localStart := int64(core.LocalKey(0))
-		parts = append(parts, "("+alias+".type<>'movie' OR "+alias+".manual_type<>'' OR ("+alias+".key>=? AND "+alias+".key<?) OR ("+alias+".release_known=1 AND "+alias+".released_ts>? AND ?<>0) OR ("+digital+"))")
-		args = append(args, localStart, localStart+1_000_000_000_000_000, nowTS, flagInt(c.config().ShowUpcomingMovies))
+		digital, digitalArgs := c.digitalDiscoverySQL(alias, f, c.now(), nowTS)
+		parts = append(parts, digital)
 		args = append(args, digitalArgs...)
-		for _, k := range f.AvailabilityKeepKeys {
-			args = append(args, k)
-		}
 	}
 	for _, hidden := range []struct {
 		kind string
@@ -355,22 +347,22 @@ func (c *Catalog) searchGateConds(ctx context.Context, alias string) (string, []
 	if len(parts) == 0 {
 		return "", nil
 	}
-	return c.gateWithPlaybackPins(alias, "("+strings.Join(parts, " AND ")+")", f, nowTS, args)
+	return c.gateWithPlaybackPins(ctx, alias, "("+strings.Join(parts, " AND ")+")", f, nowTS, args)
 }
 
 // publishedShowRows probes the requested keys before evaluating the shared
 // paging gate. This keeps either engine from driving the query by release
 // date or scanning other shows for a small response.
-func (c *Catalog) publishedShowRows(keys []core.RatingKey, f core.Filter, columns string) (string, []any) {
-	gate, gateArgs := c.publishedShowCondition("t", f)
+func (c *Catalog) publishedShowRows(ctx context.Context, keys []core.RatingKey, f core.Filter, columns string) (string, []any) {
+	gate, gateArgs := c.publishedShowCondition(ctx, "t", f)
 	return keyedTitleRows(c.db, columns, "", gate) + " /* published discovery shows */", append([]any{ratingKeyJSON(keys)}, gateArgs...)
 }
 
-func (c *Catalog) publishedShowCondition(alias string, f core.Filter) (string, []any) {
+func (c *Catalog) publishedShowCondition(ctx context.Context, alias string, f core.Filter) (string, []any) {
 	now := c.now().Unix()
 	gate, gateArgs := c.showGateSQL(alias, f, now)
 	if f.GateShowAired {
-		gate, gateArgs = c.gateWithPlaybackPins(alias, gate, f, now, gateArgs)
+		gate, gateArgs = c.gateWithPlaybackPins(ctx, alias, gate, f, now, gateArgs)
 	}
 	return gate, gateArgs
 }
@@ -402,7 +394,7 @@ func (c *Catalog) PublishedDiscoveryEvidence(ctx context.Context, shows, release
 	var queries []string
 	var args []any
 	if len(shows) > 0 {
-		query, showArgs := c.publishedShowRows(shows, f, "t.key,TRUE,FALSE,CAST(0 AS BIGINT),FALSE")
+		query, showArgs := c.publishedShowRows(ctx, shows, f, "t.key,TRUE,FALSE,CAST(0 AS BIGINT),FALSE")
 		queries = append(queries, query)
 		args = append(args, showArgs...)
 	}
@@ -459,7 +451,7 @@ func (c *Catalog) PublishedDiscoveryShows(ctx context.Context, keys []core.Ratin
 	if len(keys) == 0 {
 		return visible, nil
 	}
-	query, args := c.publishedShowRows(keys, f, "t.key")
+	query, args := c.publishedShowRows(ctx, keys, f, "t.key")
 	rows, err := store.QueryRead(ctx, c.metadataReader(ctx), query, args...)
 	if err != nil {
 		return nil, err

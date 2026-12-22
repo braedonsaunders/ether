@@ -68,14 +68,20 @@ function approvalUrl(raw?: string): string {
 }
 
 /**
- * One viewer's Plex watch-sync area on their Limits tab: their own Plex
- * account on plex.tv (when they have a Plex account id) and a read-only view
- * of their owner-run Plex Media Server mappings.
+ * One viewer's Plex account sync and their independent Plex Media Server mappings.
  */
-export function PlexWatchSync({ viewerId, plexId }: { viewerId: number; plexId: number }) {
+export function PlexWatchSync({
+  viewerId,
+  plexId,
+  plexEnabled,
+}: {
+  viewerId: number;
+  plexId: number;
+  plexEnabled: boolean;
+}) {
   return (
     <>
-      {plexId > 0 ? <PlexAccountSync viewerId={viewerId} /> : null}
+      {plexEnabled && plexId > 0 ? <PlexAccountSync viewerId={viewerId} /> : null}
       <ViewerPlexServers viewerId={viewerId} />
     </>
   );

@@ -418,7 +418,7 @@ func (s *Service) ContinueAfterApproval(ctx context.Context, p tools.Principal, 
 }
 
 func (s *Service) claimApprovalFollowup(appr Approval) bool {
-	return s.model != nil && s.store != nil && s.catalogue != nil && appr.ThreadID != "" && s.claimThread(appr.ThreadID)
+	return s.store != nil && s.catalogue != nil && appr.ThreadID != "" && s.Status().Enabled && s.claimThread(appr.ThreadID)
 }
 
 func (s *Service) runApprovalFollowup(ctx context.Context, p tools.Principal, appr Approval, tc TurnContext) error {

@@ -5,7 +5,6 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
-	"slices"
 	"strings"
 	"time"
 
@@ -15,6 +14,31 @@ import (
 )
 
 const guideImportBatch = 100
+
+// Guide staging and cleanup have their own short SQLite writer turns.
+// Start with a small sample and learn the cost from time inside the writer,
+// including commit. A slow turn cuts the next batch immediately.
+const (
+	guideImportStartRows  = 8
+	guideImportHoldTarget = 150 * time.Millisecond
+)
+
+type guideImportPace struct{ next int }
+
+func (p *guideImportPace) rows() int {
+	if p.next == 0 {
+		return guideImportStartRows
+	}
+	return p.next
+}
+
+func (p *guideImportPace) observe(rows int, held time.Duration) {
+	next := rows + (rows+1)/2
+	if held > 0 {
+		next = min(next, int(int64(rows)*int64(guideImportHoldTarget)/int64(held)))
+	}
+	p.next = min(max(next, 1), guideImportBatch)
+}
 
 // Generation keys occupy the existing tables' source_id key space. This
 // keeps their window, title and full-text indexes usable during staging.
@@ -135,45 +159,28 @@ func (s *Service) prepareGuideGeneration(ctx context.Context, src Source, plan p
 	if _, err := db.ExecContext(ctx, `INSERT INTO livetv_guide_generations(storage_id,source_id) VALUES(?,?)`, gen.staged, src.ID); err != nil {
 		return gen, err
 	}
-	count := 0
-	for batch := range slices.Chunk(programmes, guideImportBatch) {
-		args := make([]any, 0, len(batch)*6)
-		for _, p := range batch {
-			args = append(args, gen.staged, p.channel, p.start, p.end, p.data, p.title)
-		}
-		if err := execGuideImportBatch(ctx, db, `INSERT INTO livetv_programmes(source_id,channel_id,start_ms,end_ms,data,title_key) VALUES `+
-			batchValues("(?,?,?,?,?,?)", len(batch)), args...); err != nil {
-			return gen, err
-		}
-		if saved != nil {
-			count += len(batch)
-			saved(count)
-		}
+	if err := stageGuideImportRows(ctx, db, programmes, `INSERT INTO livetv_programmes(source_id,channel_id,start_ms,end_ms,data,title_key) VALUES `,
+		"(?,?,?,?,?,?)", func(args []any, p generationProgramme) []any {
+			return append(args, gen.staged, p.channel, p.start, p.end, p.data, p.title)
+		}, saved); err != nil {
+		return gen, err
 	}
 	ids := make([]string, 0, len(want))
 	for id := range want {
 		ids = append(ids, id)
 	}
-	for batch := range slices.Chunk(ids, guideImportBatch) {
-		args := make([]any, 0, len(batch)*5)
-		for _, id := range batch {
+	if err := stageGuideImportRows(ctx, db, ids, `INSERT INTO livetv_guide_channels(source_id,guide_id,name,logo,names) VALUES `,
+		"(?,?,?,?,?)", func(args []any, id string) []any {
 			r := want[id]
-			args = append(args, gen.staged, id, r.name, r.logo, r.names)
-		}
-		if err := execGuideImportBatch(ctx, db, `INSERT INTO livetv_guide_channels(source_id,guide_id,name,logo,names) VALUES `+
-			batchValues("(?,?,?,?,?)", len(batch)), args...); err != nil {
-			return gen, err
-		}
+			return append(args, gen.staged, id, r.name, r.logo, r.names)
+		}, nil); err != nil {
+		return gen, err
 	}
-	for batch := range slices.Chunk(logins, guideImportBatch) {
-		args := make([]any, 0, len(batch)*4)
-		for _, login := range batch {
-			args = append(args, gen.staged, login.id, login.key, login.sealed)
-		}
-		if err := execGuideImportBatch(ctx, db, `INSERT INTO livetv_login_streams(source_id,login_id,stream_key,url) VALUES `+
-			batchValues("(?,?,?,?)", len(batch)), args...); err != nil {
-			return gen, err
-		}
+	if err := stageGuideImportRows(ctx, db, logins, `INSERT INTO livetv_login_streams(source_id,login_id,stream_key,url) VALUES `,
+		"(?,?,?,?)", func(args []any, login importLoginRow) []any {
+			return append(args, gen.staged, login.id, login.key, login.sealed)
+		}, nil); err != nil {
+		return gen, err
 	}
 	return gen, nil
 }
@@ -326,20 +333,16 @@ func (s *Service) cleanGuideGenerations(ctx context.Context, source string) erro
 }
 
 func deleteGuideImportBatches(ctx context.Context, db *sql.DB, table, where string, key any) error {
+	var pace guideImportPace
 	for {
-		release, err := store.BackgroundWrite(ctx, db)
+		limit := pace.rows()
+		n, err := pace.exec(ctx, db, limit, `DELETE FROM `+table+` WHERE rowid IN
+			(SELECT rowid FROM `+table+` WHERE `+where+` LIMIT ?)`, key, limit)
 		if err != nil {
 			return err
 		}
-		result, err := db.ExecContext(store.WithSQLiteBackgroundWriter(ctx), `DELETE FROM `+table+` WHERE rowid IN
-			(SELECT rowid FROM `+table+` WHERE `+where+` LIMIT ?)`, key, guideImportBatch)
-		release()
-		if err != nil {
-			return err
-		}
-		n, err := result.RowsAffected()
-		if err != nil || n < guideImportBatch {
-			return err
+		if n < int64(limit) {
+			return nil
 		}
 	}
 }
@@ -425,14 +428,41 @@ func batchValues(tuple string, n int) string {
 	return strings.TrimSuffix(strings.Repeat(tuple+",", n), ",")
 }
 
-func execGuideImportBatch(ctx context.Context, db *sql.DB, query string, args ...any) error {
-	release, err := store.BackgroundWrite(ctx, db)
-	if err != nil {
-		return err
+func stageGuideImportRows[T any](ctx context.Context, db *sql.DB, rows []T, query, tuple string, bind func([]any, T) []any, saved func(int)) error {
+	var pace guideImportPace
+	for count := 0; count < len(rows); {
+		batch := rows[count:min(count+pace.rows(), len(rows))]
+		args := make([]any, 0, len(batch)*strings.Count(tuple, "?"))
+		for _, row := range batch {
+			args = bind(args, row)
+		}
+		if _, err := pace.exec(ctx, db, len(batch), query+batchValues(tuple, len(batch)), args...); err != nil {
+			return err
+		}
+		count += len(batch)
+		if saved != nil {
+			saved(count)
+		}
 	}
-	_, err = db.ExecContext(store.WithSQLiteBackgroundWriter(ctx), query, args...)
-	release()
-	return err
+	return nil
+}
+
+func (p *guideImportPace) exec(ctx context.Context, db *sql.DB, rows int, query string, args ...any) (int64, error) {
+	var began time.Time
+	var changed int64
+	err := store.RunBackgroundTx(ctx, db, func(tx *sql.Tx) error {
+		began = time.Now()
+		result, err := tx.ExecContext(ctx, query, args...)
+		if err != nil {
+			return err
+		}
+		changed, err = result.RowsAffected()
+		return err
+	})
+	if err == nil {
+		p.observe(rows, time.Since(began))
+	}
+	return changed, err
 }
 
 // SQLite admits short follow-up writes through the background writer gate.

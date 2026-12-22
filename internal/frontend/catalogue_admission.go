@@ -4,6 +4,9 @@ import (
 	"context"
 	"net/http"
 	"sync"
+
+	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/perftrace"
 )
 
 type catalogueViewerAdmissionKey struct{}
@@ -15,6 +18,10 @@ func WithCatalogueViewerAdmission(ctx context.Context, acquire func(context.Cont
 	return context.WithValue(ctx, catalogueViewerAdmissionKey{}, acquire)
 }
 
+// ServeCatalogueViewer holds the viewer's admission for the request. While
+// the request waits on a plugin or provider to publish (core.DuringPublicationWait),
+// the admission is given back and taken again before the request reads what
+// was published, so one slow open never holds the viewer's other pages.
 func ServeCatalogueViewer(w http.ResponseWriter, r *http.Request, viewerID int64, next http.Handler) {
 	if acquire, ok := r.Context().Value(catalogueViewerAdmissionKey{}).(func(context.Context, int64) (func(), error)); ok {
 		release, err := acquire(r.Context(), viewerID)
@@ -23,11 +30,71 @@ func ServeCatalogueViewer(w http.ResponseWriter, r *http.Request, viewerID int64
 			http.Error(w, http.StatusText(http.StatusServiceUnavailable), http.StatusServiceUnavailable)
 			return
 		}
-		release = sync.OnceFunc(release)
-		defer release()
-		r = r.WithContext(context.WithValue(r.Context(), catalogueViewerReleaseKey{}, release))
+		a := &viewerAdmission{release: release}
+		defer a.end()
+		requestCtx := r.Context()
+		ctx := context.WithValue(requestCtx, catalogueViewerReleaseKey{}, a.end)
+		ctx = core.WithPublicationWaitScope(ctx, func(wait func() error) error {
+			if !a.yield() {
+				return wait()
+			}
+			perftrace.CataloguePhase(requestCtx, "publication_wait")
+			err := wait()
+			if cerr := requestCtx.Err(); cerr != nil {
+				return cerr
+			}
+			again, aerr := acquire(requestCtx, viewerID)
+			if aerr != nil {
+				return aerr
+			}
+			a.resume(again)
+			perftrace.CataloguePhase(requestCtx, "handler")
+			return err
+		})
+		r = r.WithContext(ctx)
 	}
 	next.ServeHTTP(w, r)
+}
+
+// viewerAdmission is one request's hold on its viewer's admission.
+type viewerAdmission struct {
+	mu      sync.Mutex
+	release func()
+	ended   bool
+}
+
+// yield gives the admission back for a wait. It reports false when the
+// request holds none.
+func (a *viewerAdmission) yield() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.release == nil {
+		return false
+	}
+	a.release()
+	a.release = nil
+	return true
+}
+
+func (a *viewerAdmission) resume(release func()) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.ended {
+		release()
+		return
+	}
+	a.release = release
+}
+
+// end gives the admission back for the rest of the request.
+func (a *viewerAdmission) end() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.ended = true
+	if a.release != nil {
+		a.release()
+		a.release = nil
+	}
 }
 
 // ReleaseCatalogueViewer ends request admission after the viewer and scope

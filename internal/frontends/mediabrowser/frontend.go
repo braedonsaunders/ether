@@ -375,7 +375,11 @@ func (i *instance) Close(context.Context) error {
 	if i.personal.issueTimer != nil {
 		i.personal.issueTimer.Stop()
 	}
+	pending := i.takePersonalCreditsLocked()
 	i.personal.mu.Unlock()
+	for _, credit := range pending {
+		credit.done()
+	}
 	i.flushBackground()
 	return nil
 }

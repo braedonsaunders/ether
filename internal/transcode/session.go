@@ -471,6 +471,8 @@ type run struct {
 	speedSampler         encodeSpeedSampler
 	speedCommand         Command
 	speedReservation     *hardwareReservation
+	speedInputWaiting    bool      // guarded by Session.mu
+	speedInputReadyAt    time.Time // guarded by Session.mu
 	requested            time.Time
 	firstFragmentAt      time.Time
 	firstFragmentTrack   int
@@ -480,7 +482,7 @@ type run struct {
 	decodeInput         decodeInput
 	hardwareInit        hardwareInitCheck
 	hardwareFailure     string
-	startupInput        interface{ EncoderInputWaitingForData() bool }
+	inputWait           interface{ EncoderInputWaitingForData() bool }
 	textBurn            bool
 	burnInput           consumedInput
 	decodeFallback      string // guarded by Session.mu
@@ -506,6 +508,7 @@ type run struct {
 	startSeg           int
 	warmCatchupSegment int // requested segment a promoted warm is producing toward
 	spec               runSpec
+	args               []string // the started ffmpeg command, for fallback diagnostics
 	proc               Process
 	watchWork          *encoderWork
 	stopWork           *encoderWork

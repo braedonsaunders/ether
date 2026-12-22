@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -509,15 +510,46 @@ func (s *Service) channelsByIDs(ctx context.Context, ids []string) (map[string]C
 }
 
 func (s *Service) readChannelsByIDs(ctx context.Context, ids []string, out map[string]Channel) (map[string]Channel, error) {
-	for start := 0; start < len(ids); start += channelPageChunk {
-		end := min(start+channelPageChunk, len(ids))
-		marks := make([]string, 0, end-start)
-		args := make([]any, 0, end-start)
-		for _, id := range ids[start:end] {
-			marks = append(marks, "?")
-			args = append(args, id)
+	dialect := store.DialectOf(s.o.DB)
+	for batch := range slices.Chunk(ids, channelPageChunk) {
+		var query string
+		var args []any
+		if dialect == store.Postgres {
+			payload, err := json.Marshal(batch)
+			if err != nil {
+				return nil, err
+			}
+			// Keep the requested IDs on the outside of primary-key lookups.
+			// PostgreSQL can scan the lineup for an equivalent IN predicate.
+			query = `SELECT c.id, c.data
+				FROM (SELECT DISTINCT value AS id FROM json_array_elements_text(CAST(? AS json))) wanted
+				CROSS JOIN LATERAL (
+					SELECT id, data FROM livetv_channels WHERE id=wanted.id LIMIT 1
+				) c`
+			args = []any{string(payload)}
+		} else {
+			vela := core.LiveApp(ctx) == "vela"
+			mark := "?"
+			if vela {
+				mark = "(?)"
+			}
+			marks := make([]string, 0, len(batch))
+			args = make([]any, 0, len(batch))
+			for _, id := range batch {
+				marks = append(marks, mark)
+				args = append(args, id)
+			}
+			if vela {
+				// Vela bootstrap can scan the lineup with a large IN list on SQLite.
+				// Drive the join from the page keys and look up each primary key.
+				query = `WITH wanted(id) AS (VALUES ` + strings.Join(marks, ",") + `)
+					SELECT c.id, c.data FROM (SELECT DISTINCT id FROM wanted) AS w
+					CROSS JOIN livetv_channels AS c ON c.id = w.id`
+			} else {
+				query = `SELECT id, data FROM livetv_channels WHERE id IN (` + strings.Join(marks, ",") + `)`
+			}
 		}
-		rows, err := store.QueryRead(ctx, store.CatalogueReader(ctx, s.o.DB), `SELECT id, data FROM livetv_channels WHERE id IN (`+strings.Join(marks, ",")+`)`, args...)
+		rows, err := store.QueryRead(ctx, store.CatalogueReader(ctx, s.o.DB), query, args...)
 		if err != nil {
 			return nil, err
 		}

@@ -287,9 +287,11 @@ func (c *Catalog) MaintainWithRetry(ctx context.Context, retryAt time.Time) erro
 	}
 	if c.rankDue(ctx) {
 		_, err := c.RebuildRank(ctx)
-		errs = append(errs, err)
+		if !errors.Is(err, store.ErrMoveTableRebuildDeferred) {
+			errs = append(errs, err)
+		}
 	}
-	return errors.Join(append(errs, c.swapTitleIndexes(ctx), c.buildDeferredKeywordFoldIndexes(ctx))...)
+	return errors.Join(append(errs, c.buildDeferredKeywordFoldIndexes(ctx))...)
 }
 
 func (c *Catalog) refreshInterval() time.Duration {
@@ -386,7 +388,7 @@ func (c *Catalog) reserveSync(ctx context.Context, trigger string) (func(), erro
 func (c *Catalog) runSync(ctx context.Context, nextRetry func(error) time.Time) error {
 	c.fill.batch.Lock()
 	defer c.fill.batch.Unlock()
-	ctx = tmdb.Background(store.WithBackgroundDB(ctx))
+	ctx = untilWritten(tmdb.Background(store.WithBackgroundDB(ctx)))
 	attempt := c.SyncProgress()
 	if attempt.Trigger == "manual" {
 		ctx = context.WithValue(ctx, manualSyncKey{}, true)
@@ -397,32 +399,24 @@ func (c *Catalog) runSync(ctx context.Context, nextRetry func(error) time.Time) 
 		alarm := c.getMeta(ctx, "sync_error")
 		c.setProgress(func(p *SyncProgress) { p.alarmError = alarm })
 	}
-	var err error
-	if attempt.Trigger == "manual" {
-		_, err = store.WorkDB(ctx, c.db).ExecContext(ctx, `DELETE FROM catalog_meta WHERE k='sync_resume'`)
-	}
+	// Every sync, manual ones too, continues the pass an earlier attempt
+	// left unfinished from its last stored batch: a failed attempt keeps
+	// what it read. A pass that finished cleared its resume point, so the
+	// next sync starts a fresh one. Changed settings start one too (the
+	// resume point's fingerprint).
+	resumeCtx, err := c.resumeSync(ctx)
 	if err == nil {
-		var resumeCtx context.Context
-		resumeCtx, err = c.resumeSync(ctx)
-		if err == nil {
-			err = c.syncLocked(resumeCtx, attempt.Trigger == "manual")
-		}
+		err = c.syncLocked(resumeCtx, attempt.Trigger == "manual")
 	}
 	if err == nil {
 		c.setProgress(func(p *SyncProgress) { p.Phase = "saving" })
-		tx, txErr := store.WorkDB(ctx, c.db).BeginTx(ctx, nil)
-		if txErr == nil {
-			_, txErr = tx.ExecContext(ctx, `DELETE FROM catalog_meta WHERE k IN ('sync_resume','sync_error')`)
-			if txErr == nil {
-				_, txErr = tx.ExecContext(ctx, `INSERT INTO catalog_meta(k,v) VALUES('last_sync',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`, strconv.FormatInt(c.now().Unix(), 10))
+		err = c.runWriteChunk(ctx, func(ctx context.Context, tx *sql.Tx) error {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM catalog_meta WHERE k IN ('sync_resume','sync_error')`); err != nil {
+				return err
 			}
-			if txErr == nil {
-				txErr = tx.Commit()
-			} else {
-				_ = tx.Rollback()
-			}
-		}
-		err = txErr
+			_, err := tx.ExecContext(ctx, `INSERT INTO catalog_meta(k,v) VALUES('last_sync',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`, strconv.FormatInt(c.now().Unix(), 10))
+			return err
+		})
 	}
 	var retryAt time.Time
 	if nextRetry != nil {
@@ -815,10 +809,8 @@ func (c *Catalog) WarmDetails(ctx context.Context, limit int) (int, error) {
 	// every browsable title on every pass: 1.3M rows every 90 seconds on a
 	// full mirror.
 	//
-	// Only types with a TMDB library are read. With both, the shared queue
-	// serves; with one, that type's own partial queue does, because the
-	// shared queue cannot seek by type and would be walked past every
-	// undetailed title of the type nobody wants.
+	// Only types with a TMDB library are read, each from its own partial
+	// queue.
 	var typeTerm string
 	switch {
 	case demand.Movies && demand.Shows:
@@ -833,17 +825,13 @@ func (c *Catalog) WarmDetails(ctx context.Context, limit int) (int, error) {
 	for _, key := range keys {
 		seen[key] = true
 	}
-	type warmQuery struct {
-		sql  string
-		args []any
-	}
 	queries := []warmQuery{
 		{`SELECT key FROM catalog_titles WHERE detail=0 AND` + eligible + ` AND released_ts>=?
 			ORDER BY popularity DESC, vote_count DESC, key ASC LIMIT ?`, []any{now.Unix(), recentCutoff}},
-		{c.warmQueueSQL(demand, eligible), []any{now.Unix()}},
+		c.warmQueue(demand, eligible, now, limit),
 	}
 	if demand.Shows {
-		queries = append(queries, warmQuery{`SELECT key FROM catalog_titles` + c.indexHint("catalog_titles_warm_stale") + ` WHERE type='show' AND status='Returning Series' AND detail=1 AND detail_at>0 AND detail_at<? AND` + eligible + `
+		queries = append(queries, warmQuery{`SELECT key FROM catalog_titles` + c.indexedBy("catalog_titles_warm_stale") + ` WHERE type='show' AND status='Returning Series' AND detail=1 AND detail_at>0 AND detail_at<? AND` + eligible + `
 			ORDER BY popularity DESC, vote_count DESC, key ASC LIMIT ?`, []any{staleCutoff, now.Unix()}})
 	}
 	for _, q := range queries {
@@ -879,44 +867,94 @@ func (c *Catalog) WarmDetails(ctx context.Context, limit int) (int, error) {
 	return warmed, err
 }
 
+// collectionDetailBatch bounds one pass of warmCollectionDetailsLoop. While
+// passes come back full, the next one follows after collectionDetailBacklog
+// instead of the hourly wait.
+const (
+	collectionDetailBatch   = 25
+	collectionDetailBacklog = 2 * time.Minute
+)
+
 // The app runs feature workers independently of the full catalogue scheduler.
 func (c *Catalog) warmCollectionDetailsLoop(ctx context.Context) {
-	const batch = 25
 	var after core.RatingKey
 	for ctx.Err() == nil {
-		if c.TMDBConfigured() && !c.syncing.Load() {
-			keys, err := c.collectionDetailKeys(ctx, c.now().Unix(), after, batch)
-			if err == nil {
-				// Move past titles whose details could not be fetched, and
-				// retry them on the next pass through the collection.
-				after = 0
-				if len(keys) == batch {
-					after = keys[len(keys)-1]
-				}
-				_, err = c.warmKeys(ctx, keys)
-			}
-			if err != nil && ctx.Err() == nil {
-				c.log.Warn("catalog: warm collection library details", "err", err)
-			}
-		}
-		if !sleepCtx(ctx, time.Hour) {
+		var wait time.Duration
+		after, wait = c.collectionDetailPass(ctx, after)
+		if !sleepCtx(ctx, wait) {
 			return
 		}
 	}
 }
 
+func (c *Catalog) collectionDetailPass(ctx context.Context, after core.RatingKey) (core.RatingKey, time.Duration) {
+	// Keep the cursor while the upgrade owns the background work budget.
+	if store.UpgradeProgress(ctx, c.db).Pending() {
+		return after, collectionDetailBacklog
+	}
+	if !c.TMDBConfigured() || c.syncing.Load() {
+		return after, time.Hour
+	}
+	next, err := c.warmCollectionDetails(ctx, after)
+	if err == nil && next != 0 {
+		return next, collectionDetailBacklog
+	}
+	if err != nil && ctx.Err() == nil {
+		c.log.Warn("catalog: warm collection details", "err", err)
+	}
+	return next, time.Hour
+}
+
+// warmCollectionDetails fetches details for one batch of collection members
+// after the given key. It returns the key to resume from, or 0 when the
+// batch reached the end of the list.
+func (c *Catalog) warmCollectionDetails(ctx context.Context, after core.RatingKey) (core.RatingKey, error) {
+	keys, err := c.collectionDetailKeys(ctx, c.now().Unix(), after, collectionDetailBatch)
+	if err != nil {
+		return after, err
+	}
+	if len(keys) == 0 {
+		return 0, nil
+	}
+	// Move past titles whose details could not be fetched, and retry them
+	// on the next pass through the collections.
+	var next core.RatingKey
+	if len(keys) == collectionDetailBatch {
+		next = keys[len(keys)-1]
+	}
+	warmed, err := c.warmKeys(ctx, keys)
+	c.log.Info("catalog: warm collection details", "candidates", len(keys), "warmed", warmed, "more", next != 0)
+	return next, err
+}
+
 // Collection libraries can publish released summaries from hand-picked lists
 // even when no full TMDB library is enabled. Fetch the facts that restricted
 // viewers need for catalogue and rating checks through the same detail writer.
+//
+// Series in any built collection are included too. List sources store bare
+// summaries, and the aired-series gate lists a series only once its details
+// (last air date, seasons) show it has aired, so without them a collection
+// row hides series that aired long ago.
 func (c *Catalog) collectionDetailKeys(ctx context.Context, now int64, after core.RatingKey, limit int) ([]core.RatingKey, error) {
 	tables, err := existingTables(ctx, c.db, store.DialectOf(c.db))
-	if err != nil || !tables["libraries"] || !tables["collections_members"] {
+	if err != nil || !tables["collections_members"] {
 		return nil, err
 	}
+	var sources []string
+	if tables["libraries"] {
+		sources = append(sources, `EXISTS (SELECT 1 FROM libraries l WHERE l.collection_id=cm.spec_id
+			AND l.source='collection' AND l.hidden=0 AND l.deleted=0 AND l.media_type=t.type)`)
+	}
+	if tables["collections_specs"] {
+		sources = append(sources, `(t.type='show' AND EXISTS (SELECT 1 FROM collections_specs s
+			WHERE s.id=cm.spec_id AND s.last_built_at>0))`)
+	}
+	if len(sources) == 0 {
+		return nil, nil
+	}
 	rows, err := store.WorkDB(ctx, c.db).QueryContext(ctx, `SELECT DISTINCT t.key
-		FROM libraries l JOIN collections_members cm ON cm.spec_id=l.collection_id
-		JOIN catalog_titles t ON t.key=cm.key AND t.type=l.media_type
-		WHERE l.source='collection' AND l.hidden=0 AND l.deleted=0 AND cm.shared=1
+		FROM collections_members cm JOIN catalog_titles t ON t.key=cm.key
+		WHERE cm.shared=1 AND (`+strings.Join(sources, " OR ")+`)
 		AND t.browsable=1 AND t.detail=0 AND t.adult=0 AND t.tmdb_id>0 AND t.manual_type=''
 		AND t.release_known=1 AND t.released_ts<=? AND t.key>?
 		ORDER BY t.key LIMIT ?`, now, after, limit)
@@ -935,19 +973,32 @@ func (c *Catalog) collectionDetailKeys(ctx context.Context, now int64, after cor
 	return keys, rows.Err()
 }
 
-// warmQueueSQL is the undetailed-by-popularity read of WarmDetails. The
-// per-type partial queues repeat their WHERE terms literally so SQLite
-// (and PostgreSQL) can use them.
-func (c *Catalog) warmQueueSQL(demand TMDBDemand, eligible string) string {
-	hint := c.indexHint("catalog_titles_browse_warm")
-	switch {
-	case demand.Movies && !demand.Shows:
-		hint = c.indexedBy("catalog_titles_warm_queue_movie")
-	case demand.Shows && !demand.Movies:
-		hint = c.indexedBy("catalog_titles_warm_queue_show")
+// warmQuery is one read of WarmDetails; its limit is the last argument, which
+// the caller adds.
+type warmQuery struct {
+	sql  string
+	args []any
+}
+
+// warmQueue is the undetailed-by-popularity read of WarmDetails: the first
+// limit titles of each wanted type's partial queue, merged. Each read repeats
+// its queue's WHERE terms literally so SQLite (and PostgreSQL) can use it.
+func (c *Catalog) warmQueue(demand TMDBDemand, eligible string, now time.Time, limit int) warmQuery {
+	const order = ` ORDER BY popularity DESC, vote_count DESC, key ASC LIMIT ?`
+	var parts []string
+	var args []any
+	add := func(kind, index string) {
+		parts = append(parts, `SELECT * FROM (SELECT key,popularity,vote_count FROM catalog_titles`+c.indexedBy(index)+
+			` WHERE detail=0 AND type='`+kind+`' AND`+eligible+order+`) AS `+kind+`s`)
+		args = append(args, now.Unix(), limit)
 	}
-	return `SELECT key FROM catalog_titles` + hint + ` WHERE detail=0 AND` + eligible + `
-			ORDER BY popularity DESC, vote_count DESC, key ASC LIMIT ?`
+	if demand.Movies {
+		add("movie", "catalog_titles_warm_queue_movie")
+	}
+	if demand.Shows {
+		add("show", "catalog_titles_warm_queue_show")
+	}
+	return warmQuery{`SELECT key FROM (` + strings.Join(parts, " UNION ALL ") + `) AS queue` + order, args}
 }
 
 // warmDetailsWorkers is how many detail fetches WarmDetails keeps in flight.

@@ -18,7 +18,7 @@ func (s cacheDiskSpace) available(total, free int64) int64 {
 	return free + min(s.reclaimable, total-free)
 }
 
-func (a *App) checkDiskSpace() {
+func (a *App) checkDiskSpace(ctx context.Context) {
 	if a == nil || a.eventBus == nil {
 		return
 	}
@@ -115,24 +115,24 @@ func (a *App) checkDiskSpace() {
 			total, free, space, ok = measure(v)
 		}
 		if ok {
-			a.evaluateDiskSpace(v.id, v.path, total, free, space)
+			a.evaluateDiskSpace(ctx, v.id, v.path, total, free, space)
 		} else {
-			a.setDiskProblem(v.id, v.path, 0, 0, false, false)
+			a.setDiskProblem(ctx, v.id, v.path, 0, 0, false, false)
 		}
 	}
 
 	for _, id := range []string{"data", "cache", "cache-files", "cache-nas", "cache-posters"} {
 		if !checked[id] {
-			a.setDiskProblem(id, "", 0, 0, false, false)
+			a.setDiskProblem(ctx, id, "", 0, 0, false, false)
 		}
 	}
 }
 
 func (a *App) evaluateDiskVolume(volume, path string, total, free int64) {
-	a.evaluateDiskSpace(volume, path, total, free, cacheDiskSpace{})
+	a.evaluateDiskSpace(context.Background(), volume, path, total, free, cacheDiskSpace{})
 }
 
-func (a *App) evaluateDiskSpace(volume, path string, total, free int64, space cacheDiskSpace) {
+func (a *App) evaluateDiskSpace(ctx context.Context, volume, path string, total, free int64, space cacheDiskSpace) {
 	if total <= 0 {
 		return
 	}
@@ -143,13 +143,13 @@ func (a *App) evaluateDiskSpace(volume, path string, total, free int64, space ca
 	protected := space.protected > 0 && space.protected >= floor-available
 	switch {
 	case available < floor:
-		a.setDiskProblem(volume, path, total, available, true, protected)
+		a.setDiskProblem(ctx, volume, path, total, available, true, protected)
 	case available >= floor+min(256<<20, floor/4):
-		a.setDiskProblem(volume, path, total, available, false, false)
+		a.setDiskProblem(ctx, volume, path, total, available, false, false)
 	}
 }
 
-func (a *App) setDiskProblem(volume, path string, total, free int64, low, protected bool) {
+func (a *App) setDiskProblem(ctx context.Context, volume, path string, total, free int64, low, protected bool) {
 	if a == nil || a.eventBus == nil {
 		return
 	}
@@ -164,7 +164,7 @@ func (a *App) setDiskProblem(volume, path string, total, free int64, low, protec
 	component := "disk:" + volume
 	svc := a.problemsService()
 	if svc != nil {
-		svc.Recover(context.Background(), problems.TypeHealth, component, "")
+		svc.RecoverOnPoll(ctx, problems.TypeHealth, component)
 	}
 	if low {
 		if !wasLow || protected != wasProtected {
@@ -183,6 +183,6 @@ func (a *App) setDiskProblem(volume, path string, total, free int64, low, protec
 	// Recover also on the first healthy sample after an upgrade or restart.
 	// The in-memory edge tracker cannot know about an existing Problems row.
 	if svc != nil {
-		svc.Recover(context.Background(), problems.TypeDiskLow, volume, "")
+		svc.RecoverOnPoll(ctx, problems.TypeDiskLow, volume)
 	}
 }

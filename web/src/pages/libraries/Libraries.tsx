@@ -57,9 +57,17 @@ export default function Libraries() {
 function LibrariesIndex() {
   const [params, setParams] = useSearchParams();
   const titleKey = params.get("title");
+  const startWithFolder = params.get("new") === "folder";
   return (
     <>
-      <LibrariesList />
+      <LibrariesList
+        startWithFolder={startWithFolder}
+        onDismissFolder={() => {
+          const next = new URLSearchParams(params);
+          next.delete("new");
+          setParams(next, { replace: true });
+        }}
+      />
       {titleKey ? (
         <TitleInspector
           key={titleKey}
@@ -131,7 +139,13 @@ export function formatLibrarySyncError(raw: string, sync?: LibrarySync | null): 
   return raw.replace(/^plugins:\s*/i, "");
 }
 
-function LibrariesList() {
+function LibrariesList({
+  startWithFolder,
+  onDismissFolder,
+}: {
+  startWithFolder: boolean;
+  onDismissFolder: () => void;
+}) {
   const navigate = useNavigate();
   const { health } = useApp();
   const list = useAsync((signal) => librariesApi.list(signal), []);
@@ -426,7 +440,7 @@ function LibrariesList() {
                           void act(() => librariesApi.patch(lib.id, { hidden: e.target.checked }))
                         }
                       />
-                      <span>{t("Hidden")}</span>
+                      <span>{t("Hide from apps")}</span>
                     </label>
                     <span className="flex-1" />
                     {libs.length > 1 ? (
@@ -444,18 +458,24 @@ function LibrariesList() {
           }}
         />
       )}
-      {creating ? (
+      {creating || startWithFolder ? (
         <NewLibraryDrawer
-          onClose={() => setCreating(false)}
+          key={startWithFolder ? "folder" : "new"}
+          startWithFolder={startWithFolder}
+          onClose={() => {
+            setCreating(false);
+            if (startWithFolder) onDismissFolder();
+          }}
           onCreated={(lib) => {
             setCreating(false);
             void list.reload();
-            navigate(`/libraries/${lib.id}`);
+            navigate(`/libraries/${lib.id}`, { replace: startWithFolder });
           }}
           onPluginOpened={(libId) => {
             setCreating(false);
             void list.reload();
-            if (libId) navigate(`/libraries/${libId}`);
+            if (libId) navigate(`/libraries/${libId}`, { replace: startWithFolder });
+            else if (startWithFolder) onDismissFolder();
           }}
         />
       ) : null}

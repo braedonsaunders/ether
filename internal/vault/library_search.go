@@ -47,7 +47,8 @@ CREATE INDEX vault_library_search_release ON vault_library_search_grams(release_
 	}
 	remove := "DELETE FROM " + librarySearchTable + " WHERE release_key=old.key;"
 	change := `old.dead<>new.dead OR old.name_sort<>new.name_sort OR old.title_key<>new.title_key OR old.library_name<>new.library_name`
-	store.Register("vault", 14, schema+rebuild("lower")+`;
+	// The postings are filled after the server listens (library_backfill.go).
+	store.Register("vault", 14, schema+store.BackfillPending(librarySearchBackfill)+`
 CREATE TRIGGER vault_library_search_insert AFTER INSERT ON vault_releases WHEN new.dead=0
 BEGIN `+add("lower")+` END;
 CREATE TRIGGER vault_library_search_delete AFTER DELETE ON vault_releases WHEN old.dead=0
@@ -56,7 +57,7 @@ CREATE TRIGGER vault_library_search_update AFTER UPDATE OF dead,name_sort,title_
 WHEN `+change+`
 BEGIN `+remove+add("lower")+` END;
 `)
-	store.RegisterDialect("vault", 14, store.Postgres, schema+rebuild("ether_search_lower")+`;
+	store.RegisterDialect("vault", 14, store.Postgres, schema+store.BackfillPending(librarySearchBackfill)+`
 CREATE FUNCTION vault_refresh_library_search() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
  IF TG_OP='UPDATE' THEN
@@ -191,6 +192,9 @@ func librarySearchGrams(term string) []string {
 // Probe up to eight postings with a capped count. Walking the rarest posting
 // avoids sorting the entire library, even when a query has no exact matches.
 func (v *library) librarySearchCandidates(ctx context.Context, term string) ([]Key, bool, error) {
+	if !v.libraryReady(ctx, librarySearchBackfill) || !v.libraryReady(ctx, nameSortBackfill) {
+		return v.librarySearchScan(ctx, term)
+	}
 	grams := librarySearchGrams(term)
 	var values []string
 	var args []any
@@ -227,6 +231,37 @@ func (v *library) librarySearchCandidates(ctx context.Context, term string) ([]K
 	return keys, false, nil
 }
 
+// librarySearchScan finds the candidates in the releases themselves while an
+// upgrade's backfill is still writing the postings.
+func (v *library) librarySearchScan(ctx context.Context, term string) ([]Key, bool, error) {
+	d := store.DialectOf(v.DB)
+	lower := "lower"
+	if d == store.Postgres {
+		lower = "ether_search_lower"
+	}
+	rows, err := v.DB.QueryContext(ctx, `SELECT key FROM vault_releases WHERE dead=0 AND `+
+		store.Contains(d, strings.Replace(librarySearchBody("", lower), "name_sort", v.nameSortSQL(ctx, "name_sort"), 1), "?")+` ORDER BY key LIMIT ?`, term, librarySearchLimit+1)
+	if err != nil {
+		return nil, false, err
+	}
+	defer rows.Close()
+	var keys []Key
+	for rows.Next() {
+		var key Key
+		if err := rows.Scan(&key); err != nil {
+			return nil, false, err
+		}
+		keys = append(keys, key)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, false, err
+	}
+	if len(keys) > librarySearchLimit {
+		return keys[:librarySearchLimit], true, nil
+	}
+	return keys, false, nil
+}
+
 func (v *library) listLibrarySearch(ctx context.Context, q ListQuery, sortBy ListSort, cur *listCursor, limit int) (ListPageResult, error) {
 	term := foldNameSort(strings.TrimSpace(q.Q))
 	if term == "" {
@@ -236,7 +271,7 @@ func (v *library) listLibrarySearch(ctx context.Context, q ListQuery, sortBy Lis
 	if err != nil || len(keys) == 0 {
 		return ListPageResult{}, err
 	}
-	order := libraryOrder(sortBy)
+	order := strings.ReplaceAll(libraryOrder(sortBy), "name_sort", v.nameSortSQL(ctx, "name_sort"))
 	if sortBy == SortSource {
 		order = librarySourceSort("vault_releases.source")
 	}
@@ -256,7 +291,7 @@ func (v *library) listLibrarySearch(ctx context.Context, q ListQuery, sortBy Lis
 	}
 	where, filterArgs := libraryFilters(q)
 	args = append(args, filterArgs...)
-	where += " AND (" + store.Contains(store.DialectOf(v.DB), "name_sort", "?") +
+	where += " AND (" + store.Contains(store.DialectOf(v.DB), v.nameSortSQL(ctx, "name_sort"), "?") +
 		" OR " + store.Contains(store.DialectOf(v.DB), "title_key", "?") +
 		" OR " + store.Contains(store.DialectOf(v.DB), lower+"(library_name)", "?") + ")"
 	args = append(args, term, term, term)

@@ -43,6 +43,7 @@ type release struct {
 	partSize atomic.Int64 // first learned uniform part size, shared default
 
 	refs    int                 // guarded by e.mu
+	unused  time.Time           // when refs last fell to zero, guarded by e.mu
 	trimmed bool                // guarded by e.mu; this instance can never publish again
 	aliases map[string]struct{} // external IDs, guarded by e.mu
 
@@ -142,6 +143,8 @@ func (r *release) ensurePlan(ctx context.Context, prio core.Priority, cacheID st
 // reading its archive layout. Health checks can inspect its articles while
 // planning continues. The callback must not block or call back into planning.
 func (r *release) ensurePlanWithCandidate(ctx context.Context, prio core.Priority, cacheID string, ready func([]*postedFile)) (*plan, error) {
+	// Opening reads headers too: let them find another listing's copy.
+	r.e.registerHomes(ctx, r, cacheID)
 	select {
 	case r.planGate <- struct{}{}:
 	case <-ctx.Done():
@@ -470,14 +473,23 @@ func (b *builder) candidates(files []*postedFile) []candidate {
 	}
 	b.rel.infoMu.RLock()
 	defer b.rel.infoMu.RUnlock()
-	var out []candidate
+	var out, possible []candidate
+	add := func(c candidate, info nzb.FileInfo) {
+		switch {
+		case info.Sample || info.Extra:
+		case info.PossibleExtra:
+			possible = append(possible, c)
+		default:
+			out = append(out, c)
+		}
+	}
 	for _, pf := range files {
 		if b.rel.targetFiles != nil && !b.rel.targetFiles[pf] {
 			continue
 		}
 		f := pf.file
-		if (f.Info.Kind == nzb.KindVideo || f.Info.Kind == nzb.KindISO) && !f.Info.Sample && !f.Info.Extra {
-			out = append(out, candidate{kind: f.Info.Kind, files: []*postedFile{pf}, bytes: f.Bytes()})
+		if f.Info.Kind == nzb.KindVideo || f.Info.Kind == nzb.KindISO {
+			add(candidate{kind: f.Info.Kind, files: []*postedFile{pf}, bytes: f.Bytes()}, f.Info)
 		}
 	}
 	archives := b.rel.playbackArchivePlanLocked()
@@ -489,11 +501,12 @@ func (b *builder) candidates(files []*postedFile) []candidate {
 				continue // e.g. a split .iso; "name.2024.001" stays (sniffed)
 			}
 		}
-		if len(s.Volumes) > 0 && s.Volumes[0].Info.Sample {
-			continue
+		if len(s.Volumes) > 0 {
+			add(candidate{kind: s.Kind, set: s.Set, bytes: s.Bytes(), files: s.files}, s.Volumes[0].Info)
 		}
-		c := candidate{kind: s.Kind, set: s.Set, bytes: s.Bytes(), files: s.files}
-		out = append(out, c)
+	}
+	if len(out) == 0 && len(possible) == 1 {
+		out = possible
 	}
 	for i := range out {
 		out[i].stereo = releaseparse.IsStereo(releaseparse.StereoName(out[i].files[0].Name()))

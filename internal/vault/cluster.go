@@ -336,6 +336,13 @@ func (s *clusteredStore) Tracks(ctx context.Context, key Key, season, episode in
 	return core.MediaInfo{}, false, nil
 }
 
+func (s *clusteredStore) ReadVersionSourcePage(ctx context.Context, requests []core.SearchRequest) (VersionSourcePage, error) {
+	if reader, ok := s.ReplicaStore.(VersionSourcePageReader); ok {
+		return reader.ReadVersionSourcePage(ctx, requests)
+	}
+	return nil, nil
+}
+
 func (s *clusteredStore) TracksMany(ctx context.Context, targets []TrackTarget) (map[TrackTarget]core.MediaInfo, error) {
 	if ts, ok := s.ReplicaStore.(BatchTrackStore); ok {
 		return ts.TracksMany(ctx, targets)

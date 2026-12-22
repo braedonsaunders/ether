@@ -16,16 +16,6 @@ func init() {
 		ON state_history(user_id, viewed_at DESC, rating_key) WHERE completed=1;`)
 }
 
-// CompletedHomeWindow checks the raw event bound before the grouped Home
-// review read. The probe walks only a prefix of this viewer's completed year.
-func (s *State) CompletedHomeWindow(ctx context.Context, userID int64, from, to time.Time, limit int) (bool, error) {
-	var tooMany bool
-	err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM state_history
-		WHERE user_id=? AND completed=1 AND viewed_at>=? AND viewed_at<?
-		ORDER BY viewed_at DESC LIMIT 1 OFFSET ?)`, userID, from.UnixNano(), to.UnixNano(), limit).Scan(&tooMany)
-	return !tooMany, err
-}
-
 // Walk the completion window in output order. A point/range lookup on
 // the per-title index skips repeat plays, so a page can stop without
 // grouping and sorting the viewer's entire window.
@@ -89,6 +79,12 @@ func (s *State) CompletedCounts(ctx context.Context, userID int64, from, to time
 		return 0, 0, nil
 	}
 	year := from.Year()
+	if ready, err := store.Applied(ctx, s.db, completedYearBackfill, 1); err != nil {
+		return 0, 0, err
+	} else if !ready {
+		err = s.db.QueryRowContext(ctx, completedCountsQuery, userID, from.UnixNano(), to.UnixNano()).Scan(&movies, &shows)
+		return movies, shows, err
+	}
 	if from.Equal(time.Date(year, 1, 1, 0, 0, 0, 0, from.Location())) && to.Equal(from.AddDate(1, 0, 0)) {
 		utc := time.Date(year, 1, 1, 0, 0, 0, 0, time.UTC)
 		utcEnd := utc.AddDate(1, 0, 0)

@@ -9,6 +9,7 @@ import (
 	"container/list"
 	"context"
 	"crypto/sha1"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
@@ -37,6 +38,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/hostbackoff"
 	"github.com/braedonsaunders/ether/internal/httpclient"
 	"github.com/braedonsaunders/ether/internal/lru"
+	"github.com/braedonsaunders/ether/internal/perftrace"
 	"github.com/braedonsaunders/ether/internal/safefetch"
 	"github.com/braedonsaunders/ether/internal/segcache"
 )
@@ -121,6 +123,8 @@ type ImagesOptions struct {
 	DiskBytes int64
 	// HTTPClient fetches images (default: 20 s timeout).
 	HTTPClient *http.Client
+	// MediUXFixtureTransport supplies recorded CDN responses in integration tests.
+	MediUXFixtureTransport http.RoundTripper
 	// Guard guards untrusted URL fetches; nil uses a zero safefetch.Guard.
 	Guard *safefetch.Guard
 	// ImageURL builds TMDB URLs (default image.tmdb.org).
@@ -248,7 +252,7 @@ func NewImages(o ImagesOptions) *Images {
 	if guard == nil {
 		guard = &safefetch.Guard{}
 	}
-	bgCtx, bgCancel := context.WithCancel(context.Background())
+	bgCtx, bgCancel := context.WithCancel(perftrace.WithOrigin(context.Background(), "artwork"))
 	im := &Images{
 		immutableSlots:     make(chan struct{}, maxImmutableFetches),
 		pluginArtworkSlots: make(chan struct{}, maxPluginArtworkFetches),
@@ -410,6 +414,38 @@ func (im *Images) GetURL(ctx context.Context, rawURL string) ([]byte, string, er
 // as PNG after validation and rendering, including on cache hits.
 func (im *Images) GetUntrustedURL(ctx context.Context, rawURL string) ([]byte, string, error) {
 	data, ct, err := im.getUntrustedURL(ctx, rawURL)
+	return im.rasterizeURLImage(ctx, data, ct, err)
+}
+
+// GetMediUXImage uses the artwork cache and guarded transport for public
+// MediUX assets. An upstream redirect cannot leave the designated CDN.
+func (im *Images) GetMediUXImage(ctx context.Context, rawURL string) ([]byte, string, error) {
+	u, err := url.Parse(rawURL)
+	if err != nil || u.Scheme != "https" || u.Host != "img.mediux.io" || u.User != nil ||
+		u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.RawPath != "" ||
+		!strings.HasPrefix(u.Path, "/assets/") {
+		return nil, "", ErrInvalidPath
+	}
+	client := *im.guardedClient
+	if im.o.MediUXFixtureTransport != nil {
+		client.Transport = im.o.MediUXFixtureTransport
+	}
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	sum := sha256.Sum256([]byte(rawURL))
+	cacheKey := hex.EncodeToString(sum[:])
+	if strings.HasPrefix(u.Path, "/assets/w300/") || strings.HasPrefix(u.Path, "/assets/placeholder/") {
+		if !mediuxThumbnailPath.MatchString(u.Path) {
+			return nil, "", ErrInvalidPath
+		}
+		return im.getImmutableURLWithPolicy(ctx, "mediux-thumb-v1/"+cacheKey, &client, rawURL, &mediuxThumbnailPolicy)
+	}
+	if strings.HasPrefix(u.Path, "/assets/original/") && strings.HasSuffix(u.Path, ".avif") {
+		if !mediuxOriginalAVIFPath.MatchString(u.Path) {
+			return nil, "", ErrInvalidPath
+		}
+		return im.getImmutableURLWithPolicy(ctx, "mediux-original-avif/"+cacheKey, &client, rawURL, &mediuxOriginalAVIFPolicy)
+	}
+	data, ct, err := im.getImmutableURL(ctx, "mediux/"+cacheKey, &client, rawURL)
 	return im.rasterizeURLImage(ctx, data, ct, err)
 }
 
@@ -641,7 +677,22 @@ func (im *Images) loadShared(ctx context.Context, key string, load func(context.
 }
 
 func (im *Images) getImmutableURL(ctx context.Context, key string, client *http.Client, rawURL string) ([]byte, string, error) {
+	return im.getImmutableURLWithPolicy(ctx, key, client, rawURL, nil)
+}
+
+func (im *Images) getImmutableURLWithPolicy(ctx context.Context, key string, client *http.Client, rawURL string, policy *imageFetchPolicy) ([]byte, string, error) {
 	defer im.recordVaultUse(ctx, key)
+	read := func() ([]byte, string, bool) {
+		if policy == nil {
+			return im.readDisk(key)
+		}
+		entry, ok := im.readDiskEntry(key)
+		if !ok {
+			return nil, "", false
+		}
+		ct := policy.contentType(entry.data)
+		return entry.data, ct, ct != ""
+	}
 	im.mu.Lock()
 	if img, ok := im.items.Get(key); ok {
 		im.mu.Unlock()
@@ -659,7 +710,7 @@ func (im *Images) getImmutableURL(ctx context.Context, key string, client *http.
 	im.mu.Unlock()
 
 	// A disk hit needs no download slot, even when the CDN queue is full.
-	if data, ct, ok := im.readDisk(key); ok {
+	if data, ct, ok := read(); ok {
 		img := &memImage{key: key, data: data, ct: ct}
 		im.mu.Lock()
 		im.addLocked(img)
@@ -708,7 +759,7 @@ func (im *Images) getImmutableURL(ctx context.Context, key string, client *http.
 		defer im.bg.Done()
 
 		// A previous flight may have filled the disk cache before we joined.
-		if data, ct, ok := im.readDisk(key); ok {
+		if data, ct, ok := read(); ok {
 			img := &memImage{key: key, data: data, ct: ct}
 			im.mu.Lock()
 			im.addLocked(img)
@@ -729,7 +780,7 @@ func (im *Images) getImmutableURL(ctx context.Context, key string, client *http.
 		if err := fctx.Err(); err != nil { // cancelled while a slot freed
 			return nil, err
 		}
-		res := im.fetchURL(fctx, client, rawURL, nil, false)
+		res := im.fetchURLWithPolicy(fctx, client, rawURL, nil, false, policy)
 		if res.err != nil {
 			if !res.hostPaused && !errors.Is(res.err, context.Canceled) && !errors.Is(res.err, context.DeadlineExceeded) {
 				if !res.permanent && !res.hasRetry {
@@ -934,6 +985,15 @@ type fetchResult struct {
 }
 
 func (im *Images) fetchURL(ctx context.Context, client *http.Client, rawURL string, old *memImage, withValidators bool) fetchResult {
+	return im.fetchURLWithPolicy(ctx, client, rawURL, old, withValidators, nil)
+}
+
+type imageFetchPolicy struct {
+	maxBytes    int
+	contentType func([]byte) string
+}
+
+func (im *Images) fetchURLWithPolicy(ctx context.Context, client *http.Client, rawURL string, old *memImage, withValidators bool, policy *imageFetchPolicy) fetchResult {
 	host := urlHost(rawURL)
 	transport, _ := client.Transport.(pluginArtworkTransport)
 	noteHost := func(host string, result fetchResult) {
@@ -1028,14 +1088,21 @@ func (im *Images) fetchURL(ctx context.Context, client *http.Client, rawURL stri
 		return fetchResult{status: resp.StatusCode, err: fmt.Errorf("artwork: fetch %s: %s", rawURL, resp.Status)}
 	}
 
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxImageBytes+1))
+	limit := maxImageBytes
+	if policy != nil {
+		limit = policy.maxBytes
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, int64(limit)+1))
 	if err != nil {
 		return fetchResult{err: err}
 	}
-	if len(data) > maxImageBytes {
+	if len(data) > limit {
 		return fetchResult{status: http.StatusOK, permanent: true, err: fmt.Errorf("artwork: %s is too large", rawURL)}
 	}
 	ct := sniff(data)
+	if policy != nil {
+		ct = policy.contentType(data)
+	}
 	if _, pluginArtwork := client.Transport.(pluginArtworkTransport); pluginArtwork && len(data) != 0 {
 		ct, err = validatedPluginArtworkType(data, ct)
 		if err != nil {
@@ -1064,6 +1131,21 @@ func validatedPluginArtworkType(data []byte, contentType string) (string, error)
 		return "", err
 	}
 	return "image/" + format, nil
+}
+
+// PluginRasterType checks the raster envelope before delivering plugin-owned
+// bytes. This also bounds decoded pixel allocation when a transform is used.
+func PluginRasterType(data []byte) (string, error) {
+	cfg, format, err := image.DecodeConfig(bytes.NewReader(data))
+	if err != nil || !kitimages.WithinRasterBudget(cfg) {
+		return "", errors.New("invalid raster artwork")
+	}
+	switch format {
+	case "png", "jpeg", "webp", "gif":
+		return "image/" + format, nil
+	default:
+		return "", errors.New("unsupported raster artwork")
+	}
 }
 
 func (im *Images) negErrorLocked(key string, now time.Time) (error, bool) {
@@ -1208,12 +1290,13 @@ func (im *Images) readDiskRaw(key string) ([]byte, time.Time, bool) {
 func (im *Images) readDisk(key string) ([]byte, string, bool) {
 	if im.vault != nil {
 		data, ct, _, ok := im.vaultRead(key)
-		return data, ct, ok
+		return artworkPayload(data), ct, ok
 	}
 	data, _, ok := im.readDiskRaw(key)
 	if !ok {
 		return nil, "", false
 	}
+	data = artworkPayload(data)
 	return data, sniff(data), true
 }
 

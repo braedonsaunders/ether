@@ -354,6 +354,10 @@ func (m *Manager) emitSessionStopped(s *session, snap *core.PlaySession) {
 }
 
 func (m *Manager) emitSessionFailed(s *session, snap *core.PlaySession, stage string, err error) {
+	m.emitSessionFailedContext(context.Background(), s, snap, stage, err)
+}
+
+func (m *Manager) emitSessionFailedContext(request context.Context, s *session, snap *core.PlaySession, stage string, err error) {
 	if m == nil || m.deps.Events == nil || s == nil || !events.ReportablePlaybackFailure(context.Background(), s.caps, err) {
 		return
 	}
@@ -377,7 +381,7 @@ func (m *Manager) emitSessionFailed(s *session, snap *core.PlaySession, stage st
 		PlaybackSessionContext: ctx,
 	}
 	failure.SetPlaybackFailureReason(err, s.title)
-	m.publishDomainEvent(events.EventPlaybackSessionFailed, failure, playbackCorrelation(s, snap))
+	m.publishDomainEvent(events.EventPlaybackSessionFailed, failure, playbackCorrelation(s, snap), events.WithPlaybackQueryStats(request))
 }
 
 func (m *Manager) emitSourceFailover(s *session, from, to *generation, down bool, reason string) {

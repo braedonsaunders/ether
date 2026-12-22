@@ -1700,6 +1700,23 @@ func (s *Service) StopPluginSync(pluginID string) {
 	}
 }
 
+// ReindexIdle returns a channel that closes when a running background kind
+// reindex finishes, or nil when none is running. A caller that needs every
+// reindex finished waits on it and asks again.
+func (s *Service) ReindexIdle() <-chan struct{} {
+	if s == nil {
+		return nil
+	}
+	s.workersMu.Lock()
+	defer s.workersMu.Unlock()
+	for _, rw := range s.reindexers {
+		if rw != nil {
+			return rw.done
+		}
+	}
+	return nil
+}
+
 // Close stops all background sync workers, reindexers, and planner statistics refreshes.
 func (s *Service) Close() {
 	if s == nil {

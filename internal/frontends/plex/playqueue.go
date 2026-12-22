@@ -53,6 +53,7 @@ func (s *Server) handlePlayQueueCreate(w http.ResponseWriter, r *http.Request) {
 		writeHTTPError(w, http.StatusUnauthorized)
 		return
 	}
+	pr.sourceTrackRequestAt = started
 	q := r.URL.Query()
 	shuffle, valid := queueFlag(q, "shuffle")
 	_, repeatValid := queueFlag(q, "repeat")
@@ -286,7 +287,7 @@ func (s *Server) handlePlayQueueCreate(w http.ResponseWriter, r *http.Request) {
 			p.Selected = rand.IntN(len(p.Items))
 			frontend.ShuffleQueue(p)
 		}
-		if usesSharedSubtitleProbe(pr) && p.Selected >= 0 && p.Selected < len(p.Items) {
+		if s.usesSharedSubtitleProbe(pr) && p.Selected >= 0 && p.Selected < len(p.Items) {
 			finishCreation = s.queueProbeWaits.beginCreation(queueProbeKey{pr.User.ID, pr.ClientID, p.Items[p.Selected].ID})
 		}
 	})
@@ -927,6 +928,7 @@ func (s *Server) writePlayQueue(w http.ResponseWriter, r *http.Request, pq playQ
 			queuePlay.URL.RawQuery = queueFeatureQuery(r, targetItem.Key, pq.SourceURI).Encode()
 			if p, err := s.parsePlayRequest(queuePlay); err == nil && p.key == targetItem.Key {
 				play = &p
+				pr.sourceTrackSubtitles = p.subtitles
 			}
 		}
 		if !(playIntent && s.probePlayIntent(probeCtx, pr, targetTitle, targetItem.ID, play)) {
@@ -1008,6 +1010,7 @@ func (s *Server) writePlayQueue(w http.ResponseWriter, r *http.Request, pq playQ
 	state := s.stateFor(ctx, pr, page)
 	ctx = s.withCachedPlexMeta(ctx, page)
 	ctx = s.host.WithReleaseSummaryPage(ctx, page, now)
+	ctx = s.withDetailedReleasePage(ctx, pr, page)
 	ctx = s.withHubVersionPage(ctx, pr, page)
 	ctx = s.withOwnerArtworkPage(ctx, page)
 	s.sectionsForTitles(ctx, page)

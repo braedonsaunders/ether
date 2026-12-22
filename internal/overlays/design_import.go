@@ -479,9 +479,12 @@ func importStudioDesign(w http.ResponseWriter, r *http.Request) {
 	}
 	var v any
 	reader := strings.NewReader(*input.Text)
-	if chi.URLParam(r, "format") == "kometa" {
+	switch chi.URLParam(r, "format") {
+	case "kometa":
 		v, err = readKometaDesign(reader)
-	} else {
+	case "postersplus":
+		v, err = readPostersPlusDesign(reader)
+	default:
 		v, err = readEtherDesign(reader)
 	}
 	if err != nil {

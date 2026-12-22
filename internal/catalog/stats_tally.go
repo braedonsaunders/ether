@@ -73,13 +73,12 @@ CREATE TRIGGER catalog_stats_tally_sqlite_fold AFTER INSERT ON catalog_stats_tal
  WHERE kind=NEW.kind AND browsable=NEW.browsable AND home=NEW.home AND year_pending=NEW.year_pending AND n=0;
  DELETE FROM catalog_stats_tally_delta WHERE id=NEW.id;
 END;`
-	store.Register(component, 1, `
-INSERT INTO catalog_stats_tally(kind,browsable,home,year_pending,n)
- SELECT kind,browsable,home,year_pending,SUM(d) FROM catalog_stats_tally_delta
- GROUP BY kind,browsable,home,year_pending
- ON CONFLICT(kind,browsable,home,year_pending) DO UPDATE SET n=catalog_stats_tally.n+excluded.n;
-DELETE FROM catalog_stats_tally_delta;`+fold)
+	// Deltas written before the fold trigger are folded after the server
+	// listens, in chunks. Readers sum the tally and the deltas, so they read
+	// the same numbers before, during and after.
+	store.Register(component, 1, fold+store.BackfillPending(component+"_backfill"))
 	store.RegisterDialect(component, 1, store.Postgres, "")
+	store.RegisterBackfill(component+"_backfill", component, 1, foldStatsDeltas, nil)
 	// Existing SQLite databases can have empty buckets but no pending
 	// deltas, so the background fold would never visit those buckets.
 	store.Register(component, 2, `
@@ -87,6 +86,31 @@ DELETE FROM catalog_stats_tally WHERE n=0;
 DROP TRIGGER catalog_stats_tally_sqlite_fold;
 `+fold)
 	store.RegisterDialect(component, 2, store.Postgres, "")
+}
+
+// statsDeltaRows is the most deltas one chunk folds.
+const statsDeltaRows = 5000
+
+func foldStatsDeltas(ctx context.Context, tx *sql.Tx, cursor string) (string, bool, error) {
+	r, err := store.NextKeyRange(ctx, tx, "catalog_stats_tally_delta", "", "id", cursor, statsDeltaRows)
+	if err != nil {
+		return "", false, err
+	}
+	for _, statement := range []string{
+		`INSERT INTO catalog_stats_tally(kind,browsable,home,year_pending,n)
+ SELECT kind,browsable,home,year_pending,SUM(d) FROM catalog_stats_tally_delta WHERE ` + r.Where + `
+ GROUP BY kind,browsable,home,year_pending
+ ON CONFLICT(kind,browsable,home,year_pending) DO UPDATE SET n=catalog_stats_tally.n+excluded.n`,
+		`DELETE FROM catalog_stats_tally_delta WHERE ` + r.Where,
+	} {
+		if _, err := tx.ExecContext(ctx, statement, r.Args...); err != nil {
+			return "", false, err
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM catalog_stats_tally WHERE n=0`); err != nil {
+		return "", false, err
+	}
+	return r.Next, r.Last, nil
 }
 
 func statsBackfill(d store.Dialect) string {

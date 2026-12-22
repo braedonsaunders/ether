@@ -63,9 +63,23 @@ func (s *SharedStore) tx(ctx context.Context, fn func(*sql.Tx, int64) error) err
 	return tx.Commit()
 }
 func (s *SharedStore) acquire(ctx context.Context) error {
+	// Read before write: another node's lease or a schedule ahead is the
+	// usual answer, found without taking a write transaction.
+	clock := `CAST(strftime('%s','now') AS INTEGER)`
+	if store.DialectOf(s.db) == store.Postgres {
+		clock = `CAST(EXTRACT(EPOCH FROM clock_timestamp()) AS BIGINT)`
+	}
+	var leased bool
+	err := s.db.QueryRowContext(ctx, `SELECT (owner<>'' AND expires>`+clock+`) OR (owner='' AND next_run>`+clock+`) FROM cachefill_shared WHERE id=1`).Scan(&leased)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	if err == nil && leased {
+		return errLease
+	}
 	var epoch, revision int64
 	var explicitWake bool
-	err := s.tx(ctx, func(tx *sql.Tx, now int64) error {
+	err = s.tx(ctx, func(tx *sql.Tx, now int64) error {
 		if _, err := tx.ExecContext(ctx, `INSERT INTO cachefill_shared(id) VALUES(1) ON CONFLICT(id) DO NOTHING`); err != nil {
 			return err
 		}

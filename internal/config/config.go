@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -66,10 +67,13 @@ type Config struct {
 	Trakt         Trakt         `json:"trakt"`
 	Simkl         Simkl         `json:"simkl"`
 	MDBList       MDBList       `json:"mdblist"`
+	MediUX        MediUX        `json:"mediux"`
 	PlexServers   PlexServers   `json:"plexServers"`
 	OpenSubtitles OpenSubtitles `json:"openSubtitles"`
 	SubDL         SubDL         `json:"subdl"`
 	SubSource     SubSource     `json:"subsource"`
+	Napisy24      Napisy24      `json:"napisy24"`
+	NapiProjekt   NapiProjekt   `json:"napiprojekt"`
 
 	ArrIntegrations []ArrIntegration `json:"arrIntegrations,omitempty"`
 
@@ -99,6 +103,12 @@ type Config struct {
 	// Outbound is this computer's optional proxy for source traffic.
 	Outbound      Outbound `json:"outbound"`
 	SetupComplete bool     `json:"setupComplete"`
+}
+
+// MediUX controls importing and updating artwork from the public service.
+// Older configurations default to allowing it.
+type MediUX struct {
+	Disabled bool `json:"disabled"`
 }
 
 // DiscMenus contains the global disc-menu preference and optional runtimes.
@@ -356,8 +366,8 @@ type Usenet struct {
 	// buffer filling and other background downloads may hold at once
 	// (0 = 25, otherwise 5 to 90). The rest stays free for viewers' reads.
 	PrefetchSharePercent int `json:"prefetchSharePercent,omitempty"`
-	// ServeArticlePrefix lets the first read of a direct-play range return
-	// the decoded start of the article it waits on while the rest arrives,
+	// ServeArticlePrefix lets direct playback, WebDAV, and Arr streams return
+	// the decoded start of the first article they read while the rest arrives,
 	// before the article's CRC is checked (off by default). The rest of the
 	// response and anything cached still wait for the check; if the checked
 	// article differs from what was sent, the response is ended.
@@ -671,9 +681,12 @@ type Cache struct {
 	PreloadSource          string `json:"preloadSource,omitempty"`          // smart (household only, default), popular, recent
 	PreloadContent         string `json:"preloadContent,omitempty"`         // mixed (default), movies, tv
 	PreloadHouseholdWeight *int   `json:"preloadHouseholdWeight,omitempty"` // 0–100; nil = 65
-	PreloadHouseholdScope  string `json:"preloadHouseholdScope,omitempty"`  // home (default), all
-	PreloadEpisodesAhead   int    `json:"preloadEpisodesAhead,omitempty"`   // per-show shelf window; 0 = 3
-	PreloadHistoryDays     int    `json:"preloadHistoryDays,omitempty"`     // 0 = 90
+	PreloadHouseholdScope  string `json:"preloadHouseholdScope,omitempty"`  // home (default), all, viewers
+	// PreloadHouseholdViewers are the viewer IDs the shelf learns from when
+	// PreloadHouseholdScope is "viewers".
+	PreloadHouseholdViewers []int64 `json:"preloadHouseholdViewers,omitempty"`
+	PreloadEpisodesAhead    int     `json:"preloadEpisodesAhead,omitempty"` // per-show shelf window; 0 = 3
+	PreloadHistoryDays      int     `json:"preloadHistoryDays,omitempty"`   // 0 = 90
 
 	// Mode: empty/demand retains fetched bytes; adaptive favours replayed titles;
 	// off bypasses persistent media writes. Zero budget remains unlimited.
@@ -735,12 +748,18 @@ type Catalog struct {
 	TMDBKey           string                  `json:"tmdbKey"`      // owner override
 	TMDBDisabled      bool                    `json:"tmdbDisabled"` // explicit opt-out, including the bundled key
 	TVDBDisabled      bool                    `json:"tvdbDisabled,omitempty"`
-	Language          string                  `json:"language"` // TMDB language, e.g. "en-US"
-	Region            string                  `json:"region"`
-	MinPopularity     float64                 `json:"minPopularity"`
-	MinVotes          int                     `json:"minVotes"`
-	IncludeAdult      bool                    `json:"includeAdult"`
-	RefreshInterval   Duration                `json:"refreshInterval"`
+	FanartKey         string                  `json:"fanartKey,omitempty"`
+	FanartDisabled    bool                    `json:"fanartDisabled,omitempty"`
+	// TVDBBuiltIn records that the owner turned TheTVDB on with the key Ether
+	// ships. A build's key only makes TheTVDB available: it never turns the
+	// source on, so it never changes a server's provider or episode order.
+	TVDBBuiltIn     bool     `json:"tvdbBuiltIn,omitempty"`
+	Language        string   `json:"language"` // TMDB language, e.g. "en-US"
+	Region          string   `json:"region"`
+	MinPopularity   float64  `json:"minPopularity"`
+	MinVotes        int      `json:"minVotes"`
+	IncludeAdult    bool     `json:"includeAdult"`
+	RefreshInterval Duration `json:"refreshInterval"`
 }
 
 // The library's floor when the owner turns "Hide obscure titles" off
@@ -1009,7 +1028,10 @@ type Transcode struct {
 	VAAPIDevice         string `json:"vaapiDevice"`
 	TempDir             string `json:"tempDir"`
 	PauseReleaseMinutes int    `json:"pauseReleaseMinutes"` // 0 uses the 15-minute default
-	MaxTranscodes       int    `json:"maxTranscodes"`
+	MaxTranscodes       int    `json:"maxTranscodes"`       // AutomaticTranscodes, 0 for no limit, or the owner's number
+	// AutomaticLimitMigrated records that the former default of 2 became
+	// automatic once, so a 2 saved later is the owner's own.
+	AutomaticLimitMigrated bool `json:"automaticLimitMigrated,omitempty"`
 	// AcceptRemoteTranscodes opts this full-server node into serving video
 	// transcodes for other cluster nodes when a working hardware encoder is available.
 	AcceptRemoteTranscodes bool `json:"acceptRemoteTranscodes,omitempty"`
@@ -1128,6 +1150,17 @@ type SubSource struct {
 	APIKey  string `json:"apiKey"`
 }
 
+// Napisy24 provides Polish subtitles through its public title search.
+type Napisy24 struct {
+	Enabled bool `json:"enabled"`
+}
+
+// NapiProjekt is the NapiProjekt (napiprojekt.pl) provider of Polish subtitles,
+// looked up by the MD5 of a file's first 10 MiB. It needs no account.
+type NapiProjekt struct {
+	Enabled bool `json:"enabled"`
+}
+
 // Subtitle provider kinds (SubtitleProvider.Kind). An installed add-on's
 // subtitles are kind "plugin:<id>/subtitles".
 const (
@@ -1136,6 +1169,10 @@ const (
 	SubtitleProviderSubDL = "subdl"
 	// SubtitleProviderSubSource is the SubSource (subsource.net) subtitle provider.
 	SubtitleProviderSubSource = "subsource"
+	// SubtitleProviderNapisy24 is the Napisy24 (napisy24.pl) subtitle provider.
+	SubtitleProviderNapisy24 = "napisy24"
+	// SubtitleProviderNapiProjekt is the NapiProjekt (napiprojekt.pl) subtitle provider.
+	SubtitleProviderNapiProjekt = "napiprojekt"
 	// SubtitleProviderStremio is the retired kind of a subtitle add-on
 	// entered with its link (URL, sealed at rest and redacted). Such
 	// entries are migrated once into installed add-ons and never written.
@@ -1515,7 +1552,8 @@ func openStore(dataDir string, restored bool) (*Store, error) {
 			s.legacyTVShowsLibraryName = strings.TrimSpace(legacyDoc.Server.TVShowsLibraryName)
 		}
 		var dropped bool
-		if cfg, dropped, err = decodeStartupConfig(cfg, plain); err != nil {
+		previous, _ := os.ReadFile(filepath.Join(dataDir, previousSettingsFile))
+		if cfg, dropped, err = decodeStartupConfig(cfg, plain, previous); err != nil {
 			return nil, fmt.Errorf("parse %s: %w", s.path, err)
 		}
 		if err := normalizeArrIntegrations(cfg.ArrIntegrations); err != nil {
@@ -1647,6 +1685,7 @@ func decodeOverDefaults(defaults Config, b []byte) (Config, bool, error) {
 	upgradeFrontendPublishedAddresses(file)
 	keepStoredAutoUpdate(file)
 	migrateMediaDelivery(file)
+	decodeStoredEncoderLimit(file)
 	doc := toDoc(defaults)
 	mergeDoc(doc, file)
 	cfg, err := fromDoc(doc)
@@ -1667,6 +1706,62 @@ func keepStoredAutoUpdate(file map[string]any) {
 	if _, set := updates["autoUpdate"]; !set {
 		updates["autoUpdate"] = false
 	}
+}
+
+// AutomaticTranscodes lets Ether work out how many videos it can convert at once.
+const AutomaticTranscodes = -1
+
+const automaticTranscodesFallback = 2
+
+// Only persisted settings use a positive fallback and a mode marker. The
+// settings API and runtime still use AutomaticTranscodes for Automatic.
+func decodeStoredEncoderLimit(file map[string]any) (needsRewrite bool) {
+	transcode, _ := file["transcode"].(map[string]any)
+	number, _ := transcode["maxTranscodes"].(json.Number)
+	automatic, _ := transcode["automaticEncoderLimit"].(bool)
+	if number == json.Number(strconv.Itoa(AutomaticTranscodes)) {
+		// Re-save files written by the first Automatic implementation.
+		return true
+	}
+	if automatic && number == json.Number(strconv.Itoa(automaticTranscodesFallback)) {
+		transcode["maxTranscodes"] = json.Number(strconv.Itoa(AutomaticTranscodes))
+	}
+	return false
+}
+
+// migrateAutomaticLimit turns the former default of 2 into the automatic limit
+// once. That default was written to every settings file, so it does not show a
+// choice; any other number does, and so does a 2 that replaced one.
+func migrateAutomaticLimit(file map[string]any, previous []byte) bool {
+	transcode, ok := file["transcode"].(map[string]any)
+	if !ok {
+		return false
+	}
+	if done, _ := transcode["automaticLimitMigrated"].(bool); done {
+		return false
+	}
+	transcode["automaticLimitMigrated"] = true
+	number := func(v any) string { return fmt.Sprint(v) }
+	if v, set := transcode["maxTranscodes"]; set && number(v) != "2" {
+		return true
+	}
+	var before struct {
+		Transcode struct {
+			MaxTranscodes          *json.Number `json:"maxTranscodes"`
+			AutomaticLimitMigrated bool         `json:"automaticLimitMigrated"`
+			AutomaticEncoderLimit  bool         `json:"automaticEncoderLimit"`
+		} `json:"transcode"`
+	}
+	if json.Unmarshal(previous, &before) == nil && before.Transcode.MaxTranscodes != nil {
+		prior := before.Transcode
+		// A rollback writer drops both markers. Its previous-settings
+		// copy can still distinguish Automatic from an explicit two.
+		if prior.MaxTranscodes.String() != "2" || (prior.AutomaticLimitMigrated && !prior.AutomaticEncoderLimit) {
+			return true
+		}
+	}
+	transcode["maxTranscodes"] = json.Number(strconv.Itoa(AutomaticTranscodes))
+	return true
 }
 
 // migrateExtrasDefaultOn switches stored pre-v0.3.19 configs from the old
@@ -1695,7 +1790,7 @@ func migrateExtrasDefaultOn(file map[string]any) bool {
 // "Apple TV" product.
 // decodeStartupConfig converts stored v0.3.x settings once before Open saves
 // the current shape atomically. Read and request decoding never run upgrades.
-func decodeStartupConfig(defaults Config, b []byte) (Config, bool, error) {
+func decodeStartupConfig(defaults Config, b, previous []byte) (Config, bool, error) {
 	dec := json.NewDecoder(bytes.NewReader(b))
 	dec.UseNumber()
 	var file map[string]any
@@ -1740,6 +1835,12 @@ func decodeStartupConfig(defaults Config, b []byte) (Config, bool, error) {
 		dropped = true
 	}
 	if migrateExtrasDefaultOn(file) {
+		dropped = true
+	}
+	if decodeStoredEncoderLimit(file) {
+		dropped = true
+	}
+	if migrateAutomaticLimit(file, previous) {
 		dropped = true
 	}
 	doc := toDoc(defaults)
@@ -1933,18 +2034,29 @@ func (s *Store) save() error {
 }
 
 func (s *Store) saveCfg(cfg Config) error {
+	type storedTranscode struct {
+		Transcode
+		AutomaticEncoderLimit bool `json:"automaticEncoderLimit,omitempty"`
+	}
+	transcode := storedTranscode{Transcode: cfg.Transcode}
+	if transcode.MaxTranscodes == AutomaticTranscodes {
+		transcode.MaxTranscodes = automaticTranscodesFallback
+		transcode.AutomaticEncoderLimit = true
+	}
 	// Keep the retired names on disk until the library database has them.
-	var doc any = cfg
-	if s.legacyMoviesLibraryName != "" || s.legacyTVShowsLibraryName != "" {
-		type legacyServer struct {
-			Server
-			MoviesLibraryName  string `json:"moviesLibraryName,omitempty"`
-			TVShowsLibraryName string `json:"tvShowsLibraryName,omitempty"`
-		}
-		doc = struct {
-			Config
-			Server legacyServer `json:"server"`
-		}{cfg, legacyServer{cfg.Server, s.legacyMoviesLibraryName, s.legacyTVShowsLibraryName}}
+	type legacyServer struct {
+		Server
+		MoviesLibraryName  string `json:"moviesLibraryName,omitempty"`
+		TVShowsLibraryName string `json:"tvShowsLibraryName,omitempty"`
+	}
+	doc := struct {
+		Config
+		Server    legacyServer    `json:"server"`
+		Transcode storedTranscode `json:"transcode"`
+	}{
+		Config:    cfg,
+		Server:    legacyServer{cfg.Server, s.legacyMoviesLibraryName, s.legacyTVShowsLibraryName},
+		Transcode: transcode,
 	}
 	b, err := json.MarshalIndent(doc, "", "  ")
 	if err != nil {

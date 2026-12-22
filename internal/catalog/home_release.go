@@ -36,16 +36,16 @@ func MovieEvidenceCutoff(now time.Time, evidenceDays int) int64 {
 	return max(now.Add(-time.Duration(evidenceDays)*24*time.Hour).Unix(), homeReleaseCutoff(now)-1)
 }
 
-// digitalEvidenceSQL is shared by viewer browse, search, and recently
-// released rows. The catalogue's home-date policy is applied separately.
-func digitalEvidenceSQL(alias string, f core.Filter, now time.Time) (string, []any) {
-	sql := "(" + alias + ".release_known=1 AND " + alias + ".released_ts<?) OR " + observedHomeReleaseSQL(alias+".key")
-	args := []any{homeReleaseCutoff(now)}
-	if f.DigitalDateEvidence {
-		sql += " OR EXISTS (SELECT 1 FROM catalog_home_release dh WHERE dh.key=" + alias + ".key AND dh.checked=1 AND dh.earliest_ts<>0 AND dh.earliest_ts<=? LIMIT 1 OFFSET 0)"
-		args = append(args, homeReleaseDeadline(now, f.HomeReleaseOffsetDays))
+// MovieHomeReleaseAdmitted is the one digital-mode release rule for a movie,
+// shared by the catalogue gate and viewer discovery (homeReleaseAdmissionSQL
+// is its SQL form). home is the stored earliest digital or physical date,
+// zero when none is known. A known date decides, shifted by offsetDays; only
+// without one does a cinema release older than homeReleaseAge stand in.
+func MovieHomeReleaseAdmitted(t *core.Title, home, now time.Time, offsetDays int) bool {
+	if !home.IsZero() {
+		return !HomeReleaseAdmission(home, offsetDays).After(now)
 	}
-	return sql, args
+	return HomeReleaseAgeAdmitted(t, now)
 }
 
 func homeReleaseCutoff(now time.Time) int64 {
@@ -69,9 +69,8 @@ func homeReleaseDeadline(now time.Time, offsetDays int) int64 {
 	return now.Add(-time.Duration(offsetDays) * 24 * time.Hour).Unix()
 }
 
-// homeReleaseVisible accepts a passed home date. Only when no home date is
-// known does the cinema-age admission stand in for one: a known future
-// digital date is never overridden.
+// homeReleaseVisible applies MovieHomeReleaseAdmitted to a hydrated title:
+// a known future digital date is never overridden by cinema age.
 func homeReleaseVisible(t *core.Title, now time.Time, offsetDays int) bool {
 	if t.ManualType != "" {
 		return t.IsReleased(now)
@@ -79,10 +78,11 @@ func homeReleaseVisible(t *core.Title, now time.Time, offsetDays int) bool {
 	if t.Type != core.TypeMovie {
 		return true
 	}
-	if t.HomeReleaseChecked && !t.HomeReleased.IsZero() {
-		return !HomeReleaseAdmission(t.HomeReleased, offsetDays).After(now)
+	var home time.Time
+	if t.HomeReleaseChecked {
+		home = t.HomeReleased
 	}
-	return HomeReleaseAgeAdmitted(t, now)
+	return MovieHomeReleaseAdmitted(t, home, now, offsetDays)
 }
 
 func (c *Catalog) homeVisible(t *core.Title) bool {
@@ -94,12 +94,43 @@ func (c *Catalog) homeVisibleAt(ctx context.Context, t *core.Title, now time.Tim
 		t.Type == core.TypeMovie && t.IsReleased(now) && c.observedHomeRelease(ctx, t.Key)
 }
 
-// homeReleaseSQL's EXISTS sit inside an OR; LIMIT 1 OFFSET 0 keeps each a
-// per-row key probe on PostgreSQL, which otherwise hashes it and reads the
-// whole of catalog_home_release per request. SQLite probes by key either
-// way and needs the LIMIT for the OFFSET.
-func homeReleaseSQL(alias string) string {
-	return "(" + alias + ".type<>'movie' OR " + alias + ".manual_type<>'' OR (" + alias + ".release_known=1 AND " + alias + ".released_ts<? AND NOT EXISTS (SELECT 1 FROM catalog_home_release hk WHERE hk.key=" + alias + ".key AND hk.checked=1 AND hk.earliest_ts<>0 LIMIT 1 OFFSET 0)) OR EXISTS (SELECT 1 FROM catalog_home_release hr WHERE hr.key=" + alias + ".key AND hr.checked=1 AND hr.earliest_ts<>0 AND hr.earliest_ts<=? LIMIT 1 OFFSET 0) OR " + observedHomeReleaseSQL(alias+".key") + ")"
+// homeReleaseAdmissionSQL is MovieHomeReleaseAdmitted for the movie row
+// alias, plus an observed home release. The catalogue gate and viewer
+// discovery both use it, so pages, totals and continuations agree with the
+// in-process checks.
+//
+// Its EXISTS sit inside an OR; LIMIT 1 OFFSET 0 keeps each a per-row key
+// probe on PostgreSQL, which otherwise hashes it and reads the whole of
+// catalog_home_release per request. SQLite probes by key either way and
+// needs the LIMIT for the OFFSET.
+func homeReleaseAdmissionSQL(alias string, now time.Time, offsetDays int) (string, []any) {
+	return "(" + alias + ".release_known=1 AND " + alias + ".released_ts<? AND NOT EXISTS (SELECT 1 FROM catalog_home_release hk WHERE hk.key=" + alias + ".key AND hk.checked=1 AND hk.earliest_ts<>0 LIMIT 1 OFFSET 0)) OR EXISTS (SELECT 1 FROM catalog_home_release hr WHERE hr.key=" + alias + ".key AND hr.checked=1 AND hr.earliest_ts<>0 AND hr.earliest_ts<=? LIMIT 1 OFFSET 0) OR " + observedHomeReleaseSQL(alias+".key"),
+		[]any{homeReleaseCutoff(now), homeReleaseDeadline(now, offsetDays)}
+}
+
+// digitalDiscoverySQL is the viewer's digital-mode discovery gate for the
+// row alias: movies pass by homeReleaseAdmissionSQL, the same rule the
+// catalogue gate applies. Manual, local, upcoming (when shown) and actively
+// playing movies bypass it, as in the availability service. upcomingAt is
+// the caller's clock for the upcoming-movie window.
+func (c *Catalog) digitalDiscoverySQL(alias string, f core.Filter, now time.Time, upcomingAt int64) (string, []any) {
+	localStart := int64(core.LocalKey(0))
+	admit, admitArgs := homeReleaseAdmissionSQL(alias, now, f.HomeReleaseOffsetDays)
+	if len(f.AvailabilityKeepKeys) > 0 {
+		admit += " OR " + alias + ".key IN (" + placeholders(len(f.AvailabilityKeepKeys)) + ")"
+	}
+	args := []any{localStart, localStart + 1_000_000_000_000_000, upcomingAt, flagInt(c.config().ShowUpcomingMovies)}
+	args = append(args, admitArgs...)
+	for _, key := range f.AvailabilityKeepKeys {
+		args = append(args, key)
+	}
+	return "(" + alias + ".type<>'movie' OR " + alias + ".manual_type<>'' OR (" + alias + ".key>=? AND " + alias + ".key<?) OR (" + alias + ".release_known=1 AND " + alias + ".released_ts>? AND ?<>0) OR (" + admit + "))", args
+}
+
+// homeReleaseSQL is the catalogue's digital-mode gate for every row type.
+func homeReleaseSQL(alias string, now time.Time, offsetDays int) (string, []any) {
+	admit, args := homeReleaseAdmissionSQL(alias, now, offsetDays)
+	return "(" + alias + ".type<>'movie' OR " + alias + ".manual_type<>'' OR " + admit + ")", args
 }
 
 func (c *Catalog) hydrateHomeRelease(ctx context.Context, items []core.Title) error {
@@ -304,6 +335,9 @@ func (c *Catalog) checkExactSearchMovieHomeRelease(ctx context.Context, q search
 // own commit like any detail refresh: the release gate reads the stored
 // dates, and a slow local commit must not hide a released movie.
 func (c *Catalog) hydrateSearchMovieDetails(ctx context.Context, key string, id int64) error {
+	if providerAwaited(ctx) {
+		return c.awaitSearchMovieDetails(ctx, key, id)
+	}
 	budget, ok := ctx.Value(waitBudgetKey{}).(*waitBudget)
 	if !ok {
 		return c.hydrate(ctx, key, searchRemoteWait, func(ctx context.Context) error {
@@ -339,6 +373,57 @@ func (c *Catalog) hydrateSearchMovieDetails(ctx context.Context, key string, id 
 	case <-timer.C:
 		budget.remaining.Add(-int64(allowance))
 		return errHydrating
+	}
+}
+
+// awaitSearchMovieDetails is the release check for a search whose response
+// waits for the provider (providerAwaited). TMDB's answer is bounded by the
+// provider request allowance, as every search lookup is; once TMDB has
+// answered, the check waits for the title's commit however long the server
+// takes, because the release gate reads the stored dates.
+func (c *Catalog) awaitSearchMovieDetails(ctx context.Context, key string, id int64) error {
+	answered := make(chan struct{})
+	var once sync.Once
+	h := c.startHydration(ctx, key, true, nil, func(ctx context.Context) (any, error) {
+		return nil, c.fetchMovieDetailsThen(ctx, id, func() { once.Do(func() { close(answered) }) })
+	})
+	if h == nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return errHydrating
+	}
+	finished := func() error {
+		select {
+		case <-h.published:
+			return nil
+		case <-h.done:
+			if h.isPublished() {
+				return nil
+			}
+			return h.err
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	// A joined refresh started elsewhere never reports its TMDB answer;
+	// the provider allowance then bounds the whole wait.
+	provider := time.NewTimer(explicitTMDBSearchWait)
+	defer provider.Stop()
+	select {
+	case <-answered:
+		return finished()
+	case <-h.published:
+		return nil
+	case <-h.done:
+		if h.isPublished() {
+			return nil
+		}
+		return h.err
+	case <-provider.C:
+		return errHydrating
+	case <-ctx.Done():
+		return ctx.Err()
 	}
 }
 

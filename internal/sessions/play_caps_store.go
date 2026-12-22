@@ -419,8 +419,12 @@ func (b *Broker) updateStartupVideoFailures(ctx context.Context, s *brokerSessio
 	}
 	at := b.deps.Now()
 	b.mu.Unlock()
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+	// A startup failure is evidence the device's next start depends on, and
+	// it often arrives as the player gives up. Record it however long a busy
+	// database takes: detached from the request, bounded by the broker.
+	ctx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	defer cancel()
+	defer context.AfterFunc(b.lifetime(), cancel)()
 	caps := s.caps
 	if entry.failureIdentity != "" {
 		caps = entry.caps

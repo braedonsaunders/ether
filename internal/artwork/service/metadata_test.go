@@ -18,6 +18,43 @@ import (
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
+// getObserved is a client's image load followed by a listing that reads the
+// image's metadata: Observe starts hashing, Get only reads.
+func getObserved(q *MetadataQueue, ctx context.Context, req frontend.ArtworkRequest, img frontend.Image) frontend.Image {
+	if !frontend.StoredArtwork(ctx) {
+		q.Observe(ctx, req, img)
+	}
+	return q.Get(ctx, req, img)
+}
+
+// A listing reads stored metadata and never starts hashing an image no
+// client has loaded.
+func TestArtworkMetadataListingHashesNothing(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	db := store.OpenTest(t)
+	var calls atomic.Int32
+	active := func(_ context.Context, id int64) (*core.User, error) { return &core.User{ID: id}, nil }
+	q := NewMetadataQueue(ctx, db, active, func(context.Context, frontend.ArtworkRequest, frontend.Image, frontend.ArtworkTransform) ([]byte, string, error) {
+		calls.Add(1)
+		return nil, "", core.ErrNotAvailable
+	})
+	req := frontend.ArtworkRequest{Viewer: &core.User{ID: 1}, Item: core.MovieKey(1)}
+	ref := frontend.Image{Kind: "poster", Path: "opaque", Tag: "v1"}
+	budget := frontend.WithSynchronousArtworkMetadata(ctx, 50*time.Millisecond)
+	for i := 0; i < 3; i++ {
+		if got := q.Get(budget, req, ref); got.BlurHash != "" {
+			t.Fatalf("listing fabricated metadata: %+v", got)
+		}
+	}
+	q.mu.Lock()
+	pending := len(q.pending)
+	q.mu.Unlock()
+	if pending != 0 || calls.Load() != 0 {
+		t.Fatalf("listing queued %d hashes and read %d images", pending, calls.Load())
+	}
+}
+
 func TestArtworkMetadataQueuedAndPersisted(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -47,7 +84,7 @@ func TestArtworkMetadataQueuedAndPersisted(t *testing.T) {
 	if _, err := db.ExecContext(ctx, `INSERT INTO artwork_image_metadata_claims(image_key,token,expires_at) VALUES(?,?,?)`, key, "legacy", time.Now().Add(time.Hour).Unix()); err != nil {
 		t.Fatal(err)
 	}
-	got := q.Get(ctx, req, ref)
+	got := getObserved(q, ctx, req, ref)
 	if got.Width != 0 || got.BlurHash != "" || got.ThumbHash != "" {
 		t.Fatalf("cold read fabricated metadata: %+v", got)
 	}
@@ -57,7 +94,7 @@ func TestArtworkMetadataQueuedAndPersisted(t *testing.T) {
 		t.Fatal("worker did not start")
 	}
 	for i := 0; i < 5; i++ {
-		q.Get(ctx, req, ref)
+		getObserved(q, ctx, req, ref)
 	}
 	if calls.Load() != 1 {
 		t.Fatalf("duplicate jobs: %d", calls.Load())
@@ -65,7 +102,7 @@ func TestArtworkMetadataQueuedAndPersisted(t *testing.T) {
 	close(release)
 	deadline := time.After(2 * time.Second)
 	for {
-		got = q.Get(ctx, req, ref)
+		got = getObserved(q, ctx, req, ref)
 		if got.BlurHash != "" {
 			break
 		}
@@ -92,7 +129,7 @@ func TestArtworkMetadataQueuedAndPersisted(t *testing.T) {
 	// A new node loads the persisted metadata in its worker, without any
 	// request-path DB call or source fetch.
 	for {
-		again := q2.Get(ctx, req, ref)
+		again := getObserved(q2, ctx, req, ref)
 		if again.BlurHash != "" {
 			if again != got {
 				t.Fatalf("persisted mismatch: %+v", again)
@@ -129,7 +166,7 @@ func TestArtworkMetadataQueuedAndPersisted(t *testing.T) {
 	if artworkMetadataKey(otherDevice, ref) != base {
 		t.Fatal("identical descriptor was not shared across devices")
 	}
-	if shared := q2.Get(ctx, otherDevice, ref); shared != got {
+	if shared := getObserved(q2, ctx, otherDevice, ref); shared != got {
 		t.Fatalf("cross-device metadata was not reused: %+v", shared)
 	}
 }
@@ -144,7 +181,7 @@ func TestArtworkMetadataBoundsAndViewerRevalidation(t *testing.T) {
 	})
 	req := frontend.ArtworkRequest{Viewer: &core.User{ID: 3}}
 	ref := frontend.Image{Kind: "poster", Path: "bounds"}
-	q.Get(ctx, req, ref)
+	getObserved(q, ctx, req, ref)
 	waitMetadata(t, q)
 	var oversized bytes.Buffer
 	if err := png.Encode(&oversized, image.NewNRGBA(image.Rect(0, 0, 4001, 1))); err != nil {
@@ -155,7 +192,7 @@ func TestArtworkMetadataBoundsAndViewerRevalidation(t *testing.T) {
 	}, func(context.Context, frontend.ArtworkRequest, frontend.Image, frontend.ArtworkTransform) ([]byte, string, error) {
 		return oversized.Bytes(), "image/png", nil
 	})
-	q2.Get(ctx, req, ref)
+	getObserved(q2, ctx, req, ref)
 	waitMetadata(t, q2)
 	retry, err := q2.loadRetry(ctx, artworkMetadataKey(req, ref))
 	if err != nil || retry.failures != 1 {
@@ -180,7 +217,7 @@ func TestArtworkMetadataRequestDoesNotWaitForDatabase(t *testing.T) {
 	})
 	done := make(chan frontend.Image, 1)
 	go func() {
-		done <- q.Get(ctx, frontend.ArtworkRequest{Viewer: &core.User{ID: 1}, Item: core.MovieKey(1)}, frontend.Image{Kind: "poster", Path: "opaque"})
+		done <- getObserved(q, ctx, frontend.ArtworkRequest{Viewer: &core.User{ID: 1}, Item: core.MovieKey(1)}, frontend.Image{Kind: "poster", Path: "opaque"})
 	}()
 	select {
 	case got := <-done:
@@ -229,11 +266,11 @@ func TestArtworkMetadataPersistsBackoffAfterEvictionAndRestart(t *testing.T) {
 	missing := frontend.Image{Kind: "poster", Path: "404"}
 	outage := frontend.Image{Kind: "poster", Path: "outage"}
 	for _, ref := range []frontend.Image{temporary, missing, outage} {
-		q.Get(ctx, req, ref)
+		getObserved(q, ctx, req, ref)
 		waitMetadata(t, q)
 	}
 	before := stats.WriteTransactions()
-	q.Get(ctx, req, temporary)
+	getObserved(q, ctx, req, temporary)
 	waitMetadata(t, q)
 	if got := calls.Load(); got != 3 {
 		t.Fatalf("evicted failure fetched again: %d total reads", got)
@@ -256,7 +293,7 @@ func TestArtworkMetadataPersistsBackoffAfterEvictionAndRestart(t *testing.T) {
 	ctx2, cancel2 := context.WithCancel(context.Background())
 	q2 := NewMetadataQueue(ctx2, db, active, read)
 	t.Cleanup(func() { cancel2(); q2.Wait() })
-	q2.Get(ctx2, req, outage)
+	getObserved(q2, ctx2, req, outage)
 	waitMetadata(t, q2)
 	if got := calls.Load(); got != 3 {
 		t.Fatalf("restart retried early: %d total reads", got)
@@ -264,7 +301,7 @@ func TestArtworkMetadataPersistsBackoffAfterEvictionAndRestart(t *testing.T) {
 	if _, err := db.ExecContext(ctx2, `UPDATE artwork_image_metadata_retry SET retry_at=0 WHERE image_key=?`, key); err != nil {
 		t.Fatal(err)
 	}
-	q2.Get(ctx2, req, temporary)
+	getObserved(q2, ctx2, req, temporary)
 	waitMetadata(t, q2)
 	retry, err := q2.loadRetry(ctx2, key)
 	if err != nil || calls.Load() != 4 || retry.failures != 2 || retry.until < time.Now().Add(110*time.Second).Unix() {
@@ -284,7 +321,7 @@ func TestArtworkMetadataPersistsBackoffAfterEvictionAndRestart(t *testing.T) {
 		return encoded.Bytes(), "image/png", nil
 	})
 	t.Cleanup(func() { cancel3(); q3.Wait() })
-	q3.Get(ctx3, req, temporary)
+	getObserved(q3, ctx3, req, temporary)
 	waitMetadata(t, q3)
 	if img := q3.Get(ctx3, req, temporary); img.Width != 8 || img.ThumbHash == "" {
 		t.Fatalf("recovered artwork missing metadata: %+v", img)
@@ -330,7 +367,7 @@ func TestArtworkMetadataUpgradesExistingBlurHash(t *testing.T) {
 	q := NewMetadataQueue(ctx, db, func(_ context.Context, id int64) (*core.User, error) { return &core.User{ID: id}, nil }, func(context.Context, frontend.ArtworkRequest, frontend.Image, frontend.ArtworkTransform) ([]byte, string, error) {
 		return encoded.Bytes(), "image/png", nil
 	})
-	q.Get(ctx, req, ref)
+	getObserved(q, ctx, req, ref)
 	waitMetadata(t, q)
 	metadata, err := q.load(ctx, key)
 	if err != nil || len(metadata.blurhash) != 28 || metadata.thumbhash != "1fsrB38I9wiIh4hwj3CI+AiIgIAICIgA" {
@@ -353,7 +390,7 @@ func TestArtworkMetadataKeepsExistingBlurHashWhenUpgradeFails(t *testing.T) {
 		calls++
 		return nil, "", core.ErrNotAvailable
 	})
-	q.Get(ctx, req, ref)
+	getObserved(q, ctx, req, ref)
 	waitMetadata(t, q)
 	if calls != 1 {
 		t.Fatalf("upgrade fetched %d times, want 1", calls)
@@ -379,7 +416,7 @@ func TestArtworkMetadataDoesNotBlockWithoutADeadline(t *testing.T) {
 		return nil, "", core.ErrNotAvailable
 	})
 	req := frontend.ArtworkRequest{Viewer: &core.User{ID: 1}, Item: core.MovieKey(1)}
-	got := q.Get(ctx, req, frontend.Image{Kind: frontend.ImagePerson, Path: "portrait", Subject: "tmdb:1"})
+	got := getObserved(q, ctx, req, frontend.Image{Kind: frontend.ImagePerson, Path: "portrait", Subject: "tmdb:1"})
 	if got.BlurHash != "" || got.ThumbHash != "" {
 		t.Fatalf("person image waited on hashing: %+v", got)
 	}
@@ -411,7 +448,7 @@ func TestArtworkMetadataHashesInsideTheRequestBudget(t *testing.T) {
 	req := frontend.ArtworkRequest{Viewer: &core.User{ID: 1}, Item: core.MovieKey(1)}
 	ref := frontend.Image{Kind: "poster", Path: "opaque", Tag: "v1"}
 	budget := frontend.WithSynchronousArtworkMetadata(ctx, time.Second)
-	got := q.Get(budget, req, ref)
+	got := getObserved(q, budget, req, ref)
 	if got.Width != 8 || got.Height != 6 || len(got.BlurHash) != 28 || got.ThumbHash == "" {
 		t.Fatalf("request budget did not hash the poster: %+v", got)
 	}
@@ -434,7 +471,7 @@ func TestArtworkMetadataPruneKeepsRowsInUse(t *testing.T) {
 	q := NewMetadataQueue(ctx, db, func(_ context.Context, id int64) (*core.User, error) { return &core.User{ID: id}, nil }, func(context.Context, frontend.ArtworkRequest, frontend.Image, frontend.ArtworkTransform) ([]byte, string, error) {
 		return nil, "", core.ErrNotAvailable
 	})
-	if got := q.Get(ctx, req, used); got.ThumbHash != "t" {
+	if got := getObserved(q, ctx, req, used); got.ThumbHash != "t" {
 		t.Fatalf("stored metadata was not joined: %+v", got)
 	}
 	deadline := time.After(2 * time.Second)

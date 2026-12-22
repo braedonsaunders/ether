@@ -55,7 +55,7 @@ func (c *Catalog) LeafPage(ctx context.Context, parent core.Title, f core.Filter
 	}
 	f.Type, f.EpisodeShowKey = core.TypeEpisode, show
 	f = c.viewerPaging(ctx, f)
-	where, args, err := c.storedEpisodesWhere(f)
+	where, args, err := c.storedEpisodesWhere(ctx, f)
 	if err != nil {
 		return core.Page{}, true, err
 	}
@@ -63,10 +63,15 @@ func (c *Catalog) LeafPage(ctx context.Context, parent core.Title, f core.Filter
 	// The canonical show listing uses only episodes from an aired season.
 	// A metadata-free mirror can also carry episodes with no season rows.
 	if parent.Type == core.TypeShow {
-		where += ` AND (EXISTS (SELECT 1 FROM catalog_titles sn WHERE sn.show_key=e.show_key AND sn.type='season' AND sn.season=e.season AND sn.released_ts<=?)`
-		args = append(args, c.now().Unix())
+		// Both the count and the page can look up this show's season set once.
+		// A correlated EXISTS can make PostgreSQL hash aired seasons across the catalog.
+		seasons := " FROM catalog_titles sn" + c.indexedBy("catalog_titles_show_seasons") +
+			" WHERE sn.show_key=? AND sn.type='season'"
+		where += " AND (" + c.keySubqueryCondition("e.season", "SELECT sn.season"+seasons+" AND sn.released_ts<=? ORDER BY sn.season")
+		args = append(args, show, c.now().Unix())
 		if !c.TMDBConfigured() {
-			where += ` OR NOT EXISTS (SELECT 1 FROM catalog_titles sn WHERE sn.show_key=e.show_key AND sn.type='season')`
+			where += " OR NOT EXISTS (SELECT 1" + seasons + " LIMIT 1)"
+			args = append(args, show)
 		}
 		where += ")"
 	}

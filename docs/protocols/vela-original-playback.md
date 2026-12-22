@@ -62,9 +62,9 @@ remote first. Values are HTTPS base origins without paths, query or fragments;
 unknown origins are omitted. There are no request-time network probes or
 hostnames synthesized from Host/forwarded headers.
 
-The coordinator verified this lab origin and certificate:
+An origin looks like this:
 
-`https://192-168-68-65.9cf6a8a376b9403baf1de133251c4c46.plex.direct:32550/vela`
+`https://192-168-1-65.0123456789abcdef0123456789abcdef.plex.direct:32550/vela`
 
 The shared listener serves Vela assets, SPA routes, `/vela/sw.js` (worker allowed
 scope `/vela`), API and relative media URLs there. `/vela/` redirects relatively

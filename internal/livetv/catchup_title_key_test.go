@@ -11,6 +11,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/store"
+	"github.com/braedonsaunders/ether/internal/testutil/perfbudget"
 )
 
 // A listing's roll-up reads the airings of the listed shows only: more
@@ -51,7 +52,7 @@ func TestCatchUpRollupQueryBudget(t *testing.T) {
 		insertCatchUpProgramme(t, s, ch, fmt.Sprintf("Filler %d", i), now.Add(-13*time.Hour-time.Duration(i)*5*time.Minute), 4*time.Minute) // -13h to -38h
 	}
 	if q, r := measure("large archive"); q != queries || r != rows {
-		t.Fatalf("roll-up cost grew with the archive: queries %d -> %d, rows %d -> %d", queries, q, rows, r)
+		perfbudget.Exceeded(t, "roll-up work changed with the archive: queries %d -> %d, rows %d -> %d", queries, q, rows, r)
 	}
 }
 

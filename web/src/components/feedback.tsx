@@ -55,10 +55,12 @@ export function ErrorPanel({
   onRetry,
   className,
   messageAsTitle = false,
+  retryLabel,
 }: {
   error: unknown;
   messageAsTitle?: boolean;
   onRetry?: () => void;
+  retryLabel?: string;
   className?: string;
 }) {
   const proxyAuthEnabled = useAppOptional()?.boot.proxyAuthEnabled;
@@ -88,7 +90,7 @@ export function ErrorPanel({
             ) : null}
             {onRetry ? (
               <Button variant="outline" size="sm" onClick={onRetry}>
-                <RefreshCw size={14} /> {t("Try again")}
+                <RefreshCw size={14} /> {retryLabel ?? t("Try again")}
               </Button>
             ) : null}
           </div>

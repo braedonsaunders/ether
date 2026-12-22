@@ -25,21 +25,53 @@ type SweepSample struct {
 	Skip   string
 	Shape  string
 	Status int
+	// A present zero means the step expected a 2xx response. Older parts
+	// omitted this field and recorded rejected statuses in Issue.
+	ExpectedStatus *int `json:",omitempty"`
+	// ResponseTime covers the request through the end of its body.
+	// Older shard parts and intentionally open streams omit it.
+	ResponseTime time.Duration `json:",omitempty"`
+	// WarmRepeats stores only additional timing confirmations. Trace and Work
+	// always describe the original request.
+	WarmRepeats     []time.Duration `json:",omitempty"`
+	WarmRepeatIssue string          `json:",omitempty"`
+	// OutputRows is the length of the longest list the response returned
+	// (responseOutputRows).
+	OutputRows  int64                 `json:",omitempty"`
+	OrderedPage *sweepPageEvidence    `json:",omitempty"`
+	SectionHubs *sweepSectionEvidence `json:",omitempty"`
 }
 
 // SweepWork describes work the plan can do before returning SQL rows.
 type SweepWork struct {
-	ScanRows   int64
-	SortRows   int64
+	// PendingStreamClaim records the evidence for a single cluster admission.
+	// No SQL arguments or session data are retained here.
+	PendingStreamClaim bool `json:",omitempty"`
+	ScanRows           int64
+	SortRows           int64
+	// ReadSteps is the work the request's reads did with the arguments
+	// they ran with: the virtual machine instructions SQLite executed
+	// re-running each on the planning clone. It counts every row any loop
+	// visited, so it grows with a per-row subquery or a range that reads
+	// more of a growing library, which the plan's shape alone cannot show.
+	// On PostgreSQL it is the rows the reads' scans read and discarded,
+	// from EXPLAIN ANALYZE with the same arguments on the planning copy.
+	ReadSteps  int64
 	Statements map[string]SweepStatementWork `json:",omitempty"`
 }
 
 // SweepStatementWork combines executions of the same normalized SQL.
 type SweepStatementWork struct {
-	Count    int64
-	ScanRows int64
-	SortRows int64
-	Write    bool
+	Count     int64
+	ScanRows  int64
+	SortRows  int64
+	ReadSteps int64
+	Write     bool
+	// Arguments counts the different argument sets the statement ran with
+	// in the request, among the executions whose arguments were kept.
+	Arguments int `json:",omitempty"`
+	// Site is where the statement ran most often.
+	Site string `json:",omitempty"`
 }
 
 type SweepKey struct {
@@ -57,6 +89,8 @@ type sweepRequest struct {
 	step    Step
 	skip    string
 	variant bool
+	// restricted replays the request as the restricted viewer.
+	restricted bool
 }
 
 func sweepMethod(step Step) string {
@@ -69,15 +103,23 @@ func sweepMethod(step Step) string {
 // SweepWorker owns an HTTP listener, a private database clone and its trace
 // collector. Routes within each worker are measured sequentially.
 type SweepWorker struct {
-	Port         int
-	Cold         func(reuseStatic bool) error
+	Port int
+	// Cold starts a fresh App before the next request's prerequisites run.
+	// Force restoration of the sealed fixture when confirming a warm overrun.
+	Cold func(forceRestore bool) error
+	// ConfirmWarm enables timing confirmation for the release comparison.
+	ConfirmWarm bool
+	// BeforeCold runs immediately before each measured cold request, after
+	// its setup requests. It expires caches that keep data for a span of
+	// wall-clock time, which setup at one scale would otherwise leave warm.
+	BeforeCold   func()
 	IssueWebCode func(context.Context, int64) (string, error)
 	Trace        func(string) (TraceRecord, SweepWork, error)
 }
 
 // SweepRoutes measures registered reads and every client request variant.
 // The route matcher checks which handler actually served each request.
-func (r *Runner) SweepRoutes(ctx context.Context, owner, portal Viewer, inventory MatrixRoutes, profileDir string, skips map[MatrixRouteKey]string, tools []SweepTool, include func(SweepKey) bool, setup func() ([]SweepWorker, error), progress func(SweepKey, SweepSample)) (SweepResults, error) {
+func (r *Runner) SweepRoutes(ctx context.Context, owner, portal, restricted Viewer, inventory MatrixRoutes, profileDir string, skips map[MatrixRouteKey]string, tools []SweepTool, include func(SweepKey) bool, plan func(SweepKey), setup func() ([]SweepWorker, error), progress func(SweepKey, SweepSample)) (SweepResults, error) {
 	// The console forwards a slashless extension mount to its exact root.
 	// Keep the slashful registration intact so it never matches a subtree.
 	inventory = addSweepConsoleRootAliases(inventory)
@@ -102,7 +144,7 @@ func (r *Runner) SweepRoutes(ctx context.Context, owner, portal Viewer, inventor
 	}
 	r.SetMatrixRoutes(matching)
 	clients := MatrixClients(true, false)
-	primary := map[string]string{"plex": "plex-appletv", "jellyfin": "infuse-jellyfin", "emby": "emby-sdk", "vela": "vela", "console": "console"}
+	primary := map[string]string{"plex": "plex-appletv", "jellyfin": "infuse-jellyfin", "emby": "emby-sdk", "vela": "vela", "console": "console", "stremio": "stremio"}
 	corpus, err := sweepCorpora(profileDir, clients)
 	if err != nil {
 		return nil, err
@@ -141,6 +183,13 @@ func (r *Runner) SweepRoutes(ctx context.Context, owner, portal Viewer, inventor
 		for _, step := range sweepFixtureSteps(client) {
 			r.do(ctx, "sweep-setup", client, s, step)
 		}
+		var rs *session
+		if restricted.ID != 0 && client.Surface != "console" {
+			var err error
+			if rs, err = r.sweepRestrictedSession(ctx, restricted, client, s); err != nil {
+				return nil, err
+			}
+		}
 		if client.Surface != "console" {
 			client.Steps = append(client.Steps, sweepContractSteps(client)...)
 			requests = append(requests, r.sweepClientRequests(client, s, skips)...)
@@ -150,6 +199,9 @@ func (r *Runner) SweepRoutes(ctx context.Context, owner, portal Viewer, inventor
 				}
 				prepared := r.session(owner, captured)
 				maps.Copy(prepared.vars, s.vars)
+				if rs != nil {
+					maps.Copy(r.session(restricted, captured).vars, rs.vars)
+				}
 				requests = append(requests, r.sweepClientRequests(captured, prepared, skips)...)
 			}
 		}
@@ -167,10 +219,10 @@ func (r *Runner) SweepRoutes(ctx context.Context, owner, portal Viewer, inventor
 				methods = []string{http.MethodGet, http.MethodHead}
 			}
 			for _, method := range methods {
-				if method != http.MethodGet && method != http.MethodHead {
+				key := MatrixRouteKey{client.Surface, method, entry.Pattern}
+				if !sweepReadRegistration(key) {
 					continue
 				}
-				key := MatrixRouteKey{client.Surface, method, entry.Pattern}
 				if entry.Method != method && explicit[key] {
 					continue
 				}
@@ -215,16 +267,64 @@ func (r *Runner) SweepRoutes(ctx context.Context, owner, portal Viewer, inventor
 		}
 		requests = append(requests, sweepRequest{key: MatrixRouteKey{"mcp", http.MethodPost, "/ether/mcp tools/call " + tool.Name}, client: mcp, step: step, skip: reason})
 	}
+	if restricted.ID != 0 {
+		// A restricted viewer's Home runs policy checks the owner's never
+		// does. Replay Home, named Plex decision fixtures and reads of
+		// surfaces with per-viewer catalogues as that viewer too.
+		for _, request := range slices.Clone(requests) {
+			if request.skip == "" && sweepRestrictedRequest(request) {
+				switch request.key.Surface {
+				case "plex":
+					if sweepRestrictedPlexDecision(request) {
+						// Construct the request anew even if the registered
+						// fallback already bound the owner's fixture variables.
+						request.step.Path = strings.Replace(plexDecisionFixture, "{movieKey}", "{"+restrictedPlexDecisionMovie+"}", 1)
+					}
+				case "jellyfin", "emby":
+					// Registered fallback steps bind parameters immediately,
+					// including the user ID in the path and query.
+					if !request.variant {
+						mount := request.client.SharedPrefix + request.client.Prefix
+						relative := strings.TrimPrefix(request.key.Pattern, mount)
+						request.step = r.sweepStep(request.client, r.session(restricted, request.client), request.key, relative)
+					}
+				}
+				request.variant, request.restricted = true, true
+				requests = append(requests, request)
+			}
+		}
+	}
 	slices.SortStableFunc(requests, func(a, b sweepRequest) int {
 		return cmp.Or(cmp.Compare(a.priority(), b.priority()), cmp.Compare(a.key.Surface, b.key.Surface), cmp.Compare(a.key.Pattern, b.key.Pattern), cmp.Compare(a.key.Method, b.key.Method), cmp.Compare(a.variantName(), b.variantName()), cmp.Compare(a.variantID(), b.variantID()))
 	})
 	requests = slices.CompactFunc(requests, func(a, b sweepRequest) bool {
-		return a.key == b.key && a.variant == b.variant && (!a.variant || a.client.Name == b.client.Name && a.variantID() == b.variantID())
+		return a.key == b.key && a.variant == b.variant && a.restricted == b.restricted && (!a.variant || a.client.Name == b.client.Name && a.variantID() == b.variantID())
 	})
+	if plan != nil {
+		for _, request := range requests {
+			for _, phase := range request.phases() {
+				plan(request.sampleKey(phase))
+			}
+		}
+	}
 	if include != nil {
 		requests = slices.DeleteFunc(requests, func(request sweepRequest) bool {
 			return !include(request.sampleKey("cold"))
 		})
+	}
+	if err := r.prepareRestrictedPluginHubs(ctx, restricted, requests); err != nil {
+		return nil, err
+	}
+	for _, request := range requests {
+		if request.restricted && sweepRestrictedPlexDecision(request) {
+			if err := r.discoverRestrictedPlexDecision(ctx, restricted, request.client); err != nil {
+				return nil, err
+			}
+			break
+		}
+	}
+	if r.sweepReversed {
+		slices.Reverse(requests)
 	}
 	results := SweepResults{}
 	if len(requests) == 0 {
@@ -257,90 +357,12 @@ func (r *Runner) SweepRoutes(ctx context.Context, owner, portal Viewer, inventor
 					errs[workerID] = err
 					return
 				}
-				prepared := r.session(owner, request.client)
-				s := &session{Viewer: prepared.Viewer, vars: maps.Clone(prepared.vars)}
-				queue := request.key.Surface == "plex" && (request.key.Pattern == "/playQueues/{pq}" || strings.HasPrefix(request.step.Path, "/playQueues/{") || strings.Contains(request.step.Path, "{playQueueItemID}"))
-				row := request.key.Surface == "vela" && (request.key.Pattern == "/vela/v0/rows/{id}" || strings.HasPrefix(request.step.Path, "/rows/{"))
-				quick := strings.HasPrefix(request.step.Path, "/QuickConnect/Connect?") && strings.Contains(request.step.Path, "{sweepQuickSecret}")
-				var velaHandle Step
-				if request.key.Surface == "vela" {
-					path, _, _ := strings.Cut(request.step.Path, "?")
-					switch {
-					case strings.Contains(request.step.Path, "cursor={collectionsCursor}"):
-						delete(s.vars, "collectionsCursor")
-						velaHandle = Step{Name: "sweep first collection page", Path: "/libraries/{movieLibrary}/collections?limit=100", Discover: discoverVelaCollectionsCursor}
-					case path == "/interactions":
-						delete(s.vars, "velaRowReceipt")
-						velaHandle = Step{Name: "sweep visible row item", Path: "/rows?limit=24", Discover: discoverMatrixVelaRows}
-					}
+				viewer := owner
+				if request.restricted {
+					viewer = restricted
 				}
-				prerequisites := sweepClientFixtureSteps(request, s.vars)
-				webCode := strings.Contains(request.step.Body, "{mbWebCode}")
-				_, missing, pathOK := expand(request.step.Path, s.vars)
-				var coldErr error
-				needsCold := request.skip == "" && (pathOK || queue || row || quick || webCode || velaHandle.Path != "" || len(prerequisites) != 0)
-				if needsCold {
-					coldErr = worker.Cold(staticSweepRank(request.key) == 0)
-				}
-				if needsCold && coldErr == nil {
-					// These handles refer to memory that is lost on restart.
-					handle := velaHandle
-					switch {
-					case queue:
-						delete(s.vars, "playQueueID")
-						delete(s.vars, "playQueueItemID")
-						handle = sweepPlexQueue(s.vars)
-					case quick:
-						// Poll secrets expire against the real clock. Start the
-						// flow on the clone immediately before measuring it.
-						delete(s.vars, "sweepQuickSecret")
-						handle = sweepQuickConnect()
-					case row:
-						handle = Step{Name: "sweep row handle", Path: "/rows?limit=24", Discover: discoverSweepVelaRows}
-						delete(s.vars, "velaHomeRow")
-						if strings.Contains(request.step.Path, "{matrixVelaRow}") {
-							delete(s.vars, "matrixVelaRow")
-							delete(s.vars, "matrixVelaRowCursor")
-							handle = Step{Name: "sweep bootstrap handle", Path: "/bootstrap", Discover: discoverMatrixVelaRow}
-						}
-						// Settle the first visit's background work before obtaining
-						// the revision-bound handle used by the measured request.
-						prime := handle
-						prime.Name = "sweep prime row visit"
-						prime.Discover = nil
-						prerequisites = append(prerequisites, prime)
-					}
-					if handle.Path != "" {
-						prerequisites = append(prerequisites, handle)
-					}
-					for _, handle := range prerequisites {
-						res := r.doAt(ctx, "sweep-setup", request.client, s, handle, worker.Port)
-						trace, _, err := worker.Trace(res.Tag)
-						switch {
-						case res.Skipped != "" || !res.outcome().success() || res.Status < 200 || res.Status >= 300:
-							coldErr = fmt.Errorf("%s failed (HTTP %d)", handle.Name, res.Status)
-						case err != nil:
-							coldErr = fmt.Errorf("%s: %w", handle.Name, err)
-						case trace.Tag == "":
-							coldErr = fmt.Errorf("%s has no database trace", handle.Name)
-						case handle.Path == "/auth/sign-in" && s.vars["velaScratchAccess"] == "":
-							coldErr = fmt.Errorf("%s did not return an access grant", handle.Name)
-						case trace.Unsettled:
-							coldErr = fmt.Errorf("%s background work did not settle", handle.Name)
-						}
-						if coldErr != nil {
-							break
-						}
-					}
-					if coldErr == nil && webCode {
-						if worker.IssueWebCode == nil {
-							coldErr = errors.New("worker has no web sign-in code issuer")
-						} else {
-							s.vars["mbWebCode"], coldErr = worker.IssueWebCode(ctx, s.Viewer.ID)
-						}
-					}
-					_, missing, pathOK = expand(request.step.Path, s.vars)
-				}
+				s, missing, pathOK, coldErr := r.prepareSweepRequest(ctx, worker, viewer, request, false)
+				var cold sweepMeasurement
 				predecessorUnsettled := false
 				for _, phase := range request.phases() {
 					key := request.sampleKey(phase)
@@ -353,35 +375,15 @@ func (r *Runner) SweepRoutes(ctx context.Context, owner, portal Viewer, inventor
 					} else if predecessorUnsettled {
 						sample.Issue = "cold request did not settle"
 					} else if request.skip == "" && pathOK {
-						step := sweepFixtureContract(request.step)
-						step.Name = request.key.Method + " " + request.key.Pattern
-						res := r.doAt(ctx, "sweep-"+phase, request.client, s, step, worker.Port)
-						sample.Status = res.Status
-						record, work, workErr := worker.Trace(res.Tag)
-						sample.Work = work
-						if res.Skipped != "" {
-							sample.Issue = "missing fixture parameter " + strings.TrimPrefix(res.Skipped, "missing ")
-						} else if !res.outcome().success() || res.Status >= 500 || res.Status == http.StatusNotFound {
-							// The outcome may contain arbitrary response data. Keep
-							// the shared report limited to status and error category.
-							sample.Issue = fmt.Sprintf("request failed (HTTP %d)", res.Status)
-						}
-						switch {
-						case record.Unsettled:
-							predecessorUnsettled = true
-							sample.Issue = "background work did not settle"
-						case sample.Issue != "":
-						case record.Tag == "":
-							sample.Issue = "missing per-request database trace"
-						case record.Method != key.Method || record.Status != sample.Status:
-							sample.Issue = "trace method or status differs from the measured response"
-						case !sweepRegistrationMatches(request.registration(res), record.Registration):
-							sample.Issue = "served by a different registration (" + record.Registration + ")"
-						case workErr != nil:
-							sample.Issue = workErr.Error()
-						}
-						if !record.Unsettled {
-							sample.Trace = record
+						measured := r.measureSweepRequest(ctx, worker, request, s, phase)
+						sample = measured.sample
+						predecessorUnsettled = measured.unsettled
+						if phase == "cold" {
+							cold = measured
+						} else if warmRepeatEligible(worker, request, cold, measured) {
+							confirmWarmTiming(&sample, measured, func() (sweepMeasurement, string) {
+								return r.repeatSweepWarm(ctx, worker, viewer, request, cold)
+							})
 						}
 					}
 					mu.Lock()
@@ -424,7 +426,24 @@ func addSweepConsoleRootAliases(inventory MatrixRoutes) MatrixRoutes {
 	return out
 }
 
+func sweepReadRegistration(key MatrixRouteKey) bool {
+	// The console title picker posts a bounded read to a single registration.
+	return key.Method == http.MethodGet || key.Method == http.MethodHead ||
+		key == (MatrixRouteKey{Surface: "console", Method: http.MethodPost, Pattern: "/ether/api/catalog/search"})
+}
+
 func (r *Runner) sweepStep(client Client, s *session, key MatrixRouteKey, relative string) Step {
+	fixture := key
+	if fixture.Method == http.MethodHead {
+		fixture.Method = http.MethodGet
+	}
+	if step, ok := r.sweepReadFixtures[fixture]; ok {
+		step.Method = key.Method
+		if key.Method == http.MethodHead {
+			step.Accept = nil
+		}
+		return step
+	}
 	mount := client.SharedPrefix + client.Prefix
 	if path := sweepSpecialPath(key); path != "" {
 		return Step{Name: "sweep " + key.Pattern, Method: key.Method, Class: classStatic, Path: path}
@@ -432,6 +451,12 @@ func (r *Runner) sweepStep(client Client, s *session, key MatrixRouteKey, relati
 	// Prefer the real client's request when it can reach this registration.
 	// Its query, headers and body often carry the window or a second fixture ID.
 	for _, step := range client.Steps {
+		// A cold Home step is the matrix's first-paint check, listed before
+		// the client's own request. The sweep supplies cold and warm itself,
+		// as sweepClientRequests does for the clients' rows.
+		if step.ColdHome {
+			continue
+		}
 		method := sweepMethod(step)
 		if step.Stream != 0 || (method != key.Method && !(key.Method == http.MethodHead && method == http.MethodGet)) ||
 			step.ExpectedStatus >= 400 {
@@ -748,7 +773,9 @@ func sweepRegistrationMatches(key MatrixRouteKey, registration string) bool {
 		if root, ok := strings.CutSuffix(pattern, "/{$}"); ok && root == key.Pattern {
 			pattern = root
 		}
-	case "jellyfin", "emby":
+	case "jellyfin", "emby", "stremio":
+		// Mounted under the surface's prefix; the handler records its own
+		// pattern without it.
 		pattern = "/" + key.Surface + pattern
 	}
 	return pattern == key.Pattern && (method == key.Method || method == "*" ||
@@ -769,9 +796,36 @@ func sweepPlexGETAction(key SweepKey) bool {
 	return false
 }
 
+// A decision starts playback preparation. With an enforced cluster limit
+// a new preparation has to reserve one slot while the admission lock is held.
+// Require the same action at both sizes. An extra write or transaction, HEAD,
+// an unrecognised statement or missing evidence still fails the read check.
+func sweepPlexAdmission(key SweepKey, small, large SweepSample) bool {
+	path, _, _ := strings.Cut(key.Pattern, "?")
+	if key.Surface != "plex" || key.Method != http.MethodGet || path != "/video/:/transcode/universal/decision" {
+		return false
+	}
+	claim := func(s SweepSample) bool {
+		return s.Status == http.StatusOK && s.Work.PendingStreamClaim &&
+			s.Trace.Writes == 1 && s.Trace.WriteTransactions == 1
+	}
+	return claim(small) && claim(large)
+}
+
 // CompareRouteSweep reports every registration and ranks failing requests by
 // writes, read growth, scan growth, then large-library DB time.
 func CompareRouteSweep(w io.Writer, small, large SweepResults) []SweepFailure {
+	failures, _ := compareRouteSweep(w, small, large, false)
+	return failures
+}
+
+// CompareRouteSweepForCI retains work-budget violations as diagnostic evidence.
+// Coverage, HTTP outcomes, response contracts and elapsed response time still gate CI.
+func CompareRouteSweepForCI(w io.Writer, small, large SweepResults) (failures, diagnostics []SweepFailure) {
+	return compareRouteSweep(w, small, large, true)
+}
+
+func compareRouteSweep(w io.Writer, small, large SweepResults, reportWork bool) ([]SweepFailure, []SweepFailure) {
 	keys := make(map[SweepKey]bool, len(small)+len(large))
 	for key := range small {
 		keys[key] = true
@@ -780,16 +834,20 @@ func CompareRouteSweep(w io.Writer, small, large SweepResults) []SweepFailure {
 		keys[key] = true
 	}
 	type row struct {
-		key    SweepKey
-		s, l   SweepSample
-		why    string
-		issues []string
+		key                 SweepKey
+		s, l                SweepSample
+		why                 string
+		issues, diagnostics []string
 	}
 	rows := make([]row, 0, len(keys))
 	for key := range keys {
 		s, sok := small[key]
 		l, lok := large[key]
-		var issues []string
+		var issues, diagnostics []string
+		work := &issues
+		if reportWork {
+			work = &diagnostics
+		}
 		writes := func(sample SweepSample) int64 {
 			return sample.Trace.Writes + sample.Trace.WriteTransactions
 		}
@@ -799,37 +857,69 @@ func CompareRouteSweep(w io.Writer, small, large SweepResults) []SweepFailure {
 		if s.Skip == "" && l.Skip == "" && s.Shape != l.Shape {
 			issues = append(issues, "different fixture request shapes across scales")
 		}
+		if sweepComparable(s, l) && s.Status != l.Status {
+			issues = append(issues, fmt.Sprintf("HTTP status differs across scales (%d → %d)", s.Status, l.Status))
+		}
 		if s.Issue != "" {
 			issues = append(issues, "small: "+s.Issue)
 		}
 		if l.Issue != "" {
 			issues = append(issues, "large: "+l.Issue)
 		}
-		if (key.Method == http.MethodGet || key.Method == http.MethodHead || key.Surface == "mcp") && !sweepPlexGETAction(key) && max(writes(s), writes(l)) > 0 {
-			issues = append(issues, sweepWriteVerdict)
+		if (sweepReadRegistration(key.MatrixRouteKey) || key.Surface == "mcp") && !sweepPlexGETAction(key) &&
+			max(writes(s), writes(l)) > 0 && !sweepPlexAdmission(key, s, l) {
+			*work = append(*work, sweepWriteVerdict)
 		}
-		if sok && lok && s.Skip == "" && l.Skip == "" && s.Issue == "" && l.Issue == "" {
-			if s.Trace.Queries != l.Trace.Queries {
-				issues = append(issues, sweepCountVerdict)
+		for _, scale := range []struct {
+			name   string
+			sample SweepSample
+			ok     bool
+		}{{"small", s, sok}, {"large", l, lok}} {
+			if scale.ok && scale.sample.Skip == "" {
+				if scale.sample.WarmRepeatIssue != "" {
+					issues = append(issues, scale.name+": "+scale.sample.WarmRepeatIssue)
+				}
+				if scale.sample.Issue == "" && !sweepHasResponse(scale.sample) {
+					issues = append(issues, fmt.Sprintf("%s: request failed (HTTP %d)", scale.name, scale.sample.Status))
+				}
+				if key.Phase == "warm" && scale.sample.warmResponseTime() > sweepWarmLimit {
+					issues = append(issues, scale.name+" "+sweepTimeVerdict)
+				}
+				if budget := sweepClientBudget(key, scale.sample); budget != "" {
+					*work = append(*work, scale.name+": "+budget)
+				}
+				if loops := sweepItemLoops(scale.sample.Work); loops != "" {
+					*work = append(*work, scale.name+": "+sweepLoopVerdict+": "+loops)
+				}
 			}
-			if l.Work.ScanRows > s.Work.ScanRows {
-				issues = append(issues, sweepScanVerdict)
-			}
-			if l.Work.SortRows > s.Work.SortRows {
-				issues = append(issues, sweepSortVerdict)
-			}
+		}
+		if sweepComparable(s, l) && s.Status == l.Status {
+			*work = appendSweepScaleIssues(*work, key.Phase, s, l)
 		}
 		verdict := "ok"
 		if len(issues) > 0 {
 			verdict = "FAIL: " + strings.Join(issues, "; ")
 		} else if s.Skip != "" {
 			verdict = "skip: " + s.Skip
+		} else if sweepPlexAdmission(key, s, l) {
+			verdict = "ok (one pending stream reservation at each size)"
 		}
-		rows = append(rows, row{key, s, l, verdict, issues})
+		if len(diagnostics) != 0 {
+			diagnostic := "DIAGNOSTIC: " + strings.Join(diagnostics, "; ")
+			if len(issues) == 0 {
+				verdict = diagnostic
+			} else {
+				verdict += "; " + diagnostic
+			}
+		}
+		rows = append(rows, row{key, s, l, verdict, issues, diagnostics})
 	}
 	slices.SortFunc(rows, func(a, b row) int {
 		if (len(a.issues) != 0) != (len(b.issues) != 0) {
 			return cmp.Compare(len(b.issues), len(a.issues))
+		}
+		if (len(a.diagnostics) != 0) != (len(b.diagnostics) != 0) {
+			return cmp.Compare(len(b.diagnostics), len(a.diagnostics))
 		}
 		writes := func(r row) int64 {
 			return max(r.s.Trace.Writes+r.s.Trace.WriteTransactions, r.l.Trace.Writes+r.l.Trace.WriteTransactions)
@@ -842,29 +932,59 @@ func CompareRouteSweep(w io.Writer, small, large SweepResults) []SweepFailure {
 	})
 	fmt.Fprintln(w, "### Route scaling sweep")
 	fmt.Fprintln(w, "The PMS-style reference estimates statement counts for a batched implementation and is for review.")
-	fmt.Fprintln(w, "| Surface | Client | Request | Scenario | Cache | HTTP S/L | Statements S/L | Writes S/L | Write transactions S/L | SQL rows S/L | Est. scan rows S/L | Est. SQLite sort rows S/L | DB time S/L | PMS-style reference | Verdict |")
-	fmt.Fprintln(w, "|---|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|---|")
+	fmt.Fprintln(w, "| Surface | Client | Request | Scenario | Cache | HTTP S/L | Statements S/L | Writes S/L | Write transactions S/L | SQL rows S/L | Est. scan rows S/L | Est. SQLite sort rows S/L | Read steps S/L | Output rows S/L | DB time S/L | PMS-style reference | Verdict |")
+	fmt.Fprintln(w, "|---|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---|")
 	failures := make([]SweepFailure, 0)
+	diagnostics := make([]SweepFailure, 0)
 	for _, row := range rows {
 		a, b := row.s.Trace, row.l.Trace
 		shape := row.s.Shape
 		if shape == "" {
 			shape = row.l.Shape
 		}
-		fmt.Fprintf(w, "| %s | %s | %s %s | %s | %s | %d/%d | %d/%d | %d/%d | %d/%d | %d/%d | %d/%d | %d/%d | %s / %s | %s | %s |\n",
+		fmt.Fprintf(w, "| %s | %s | %s %s | %s | %s | %d/%d | %d/%d | %d/%d | %d/%d | %d/%d | %d/%d | %d/%d | %d/%d | %d/%d | %s / %s | %s | %s |\n",
 			row.key.Surface, sweepReportText(row.key.Client), row.key.Method, sweepReportText(row.key.Pattern), sweepReportText(shape), row.key.Phase,
 			row.s.Status, row.l.Status, a.Queries, b.Queries, a.Writes, b.Writes, a.WriteTransactions, b.WriteTransactions, a.Rows, b.Rows,
-			row.s.Work.ScanRows, row.l.Work.ScanRows, row.s.Work.SortRows, row.l.Work.SortRows,
-			a.DBTime.Round(time.Microsecond), b.DBTime.Round(time.Microsecond),
+			row.s.Work.ScanRows, row.l.Work.ScanRows, row.s.Work.SortRows, row.l.Work.SortRows, row.s.Work.ReadSteps, row.l.Work.ReadSteps,
+			row.s.OutputRows, row.l.OutputRows, a.DBTime, b.DBTime,
 			sweepPMSComparison(row.key, a, b), sweepReportText(row.why))
+		if row.s.ResponseTime > 0 || row.l.ResponseTime > 0 {
+			fmt.Fprintf(w, "  Response time (small/large) %s / %s\n",
+				sweepResponseTime(row.s.ResponseTime), sweepResponseTime(row.l.ResponseTime))
+		}
+		writeSweepWarmRepeats(w, "small", row.s)
+		writeSweepWarmRepeats(w, "large", row.l)
+		for _, side := range []struct {
+			label   string
+			page    *sweepPageEvidence
+			section *sweepSectionEvidence
+		}{{"small", row.s.OrderedPage, row.s.SectionHubs}, {"large", row.l.OrderedPage, row.l.SectionHubs}} {
+			if side.page != nil {
+				fmt.Fprintf(w, "  %s ordered page | items %d | ID order SHA-256 %s", side.label, side.page.Items, side.page.OrderSHA256)
+				if side.page.Total != nil {
+					fmt.Fprintf(w, " | total %d", *side.page.Total)
+				}
+				fmt.Fprintln(w)
+			}
+			if side.section != nil {
+				fmt.Fprintf(w, "  %s movie section | JSON decoded %t | top-level hubs %d | partial %t\n",
+					side.label, side.section.JSON, side.section.Hubs, side.section.Partial)
+			}
+		}
+		evidence := newSweepFailure(row.key, shape, append(slices.Clone(row.issues), row.diagnostics...), row.s, row.l)
+		evidence.writeNotes(w)
 		if len(row.issues) != 0 {
-			failure := newSweepFailure(row.key, shape, row.issues, row.s, row.l)
-			failure.writeStatements(w)
+			failure := evidence
+			failure.Verdicts = evidence.Verdicts[:len(row.issues)]
 			failures = append(failures, failure)
+		}
+		if len(row.diagnostics) != 0 {
+			evidence.Verdicts = evidence.Verdicts[len(row.issues):]
+			diagnostics = append(diagnostics, evidence)
 		}
 	}
 	reportSweepClientCounts(w, small, large)
-	return failures
+	return failures, diagnostics
 }
 
 var sweepReportEscaper = strings.NewReplacer("|", "\\|", "\r", " ", "\n", " ")

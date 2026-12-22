@@ -2,6 +2,7 @@ package resolver
 
 import (
 	"context"
+	"slices"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/store"
@@ -47,6 +48,38 @@ func boundMap[K comparable, V any](m map[K]V, max int, expired func(V) bool) {
 			break
 		}
 		delete(m, k)
+	}
+}
+
+// boundSearchCacheLocked makes room for an answer with adding releases. Past
+// a bound it drops expired answers and then the oldest ones, down to three
+// quarters of it. The indexers' stored answers still serve a dropped one.
+// Callers hold s.mu.
+func (s *Service) boundSearchCacheLocked(now time.Time, adding int) {
+	limit := heldReleaseLimit()
+	held := adding
+	for _, e := range s.searchCache {
+		held += len(e.results)
+	}
+	if len(s.searchCache) < maxSearchCache && held <= limit {
+		return
+	}
+	keys := make([]string, 0, len(s.searchCache))
+	for key, e := range s.searchCache {
+		if !now.Before(e.expires) {
+			held -= len(e.results)
+			delete(s.searchCache, key)
+			continue
+		}
+		keys = append(keys, key)
+	}
+	slices.SortFunc(keys, func(a, b string) int { return s.searchCache[a].refreshed.Compare(s.searchCache[b].refreshed) })
+	for _, key := range keys {
+		if held <= limit*3/4 && len(s.searchCache) <= maxSearchCache*3/4 {
+			return
+		}
+		held -= len(s.searchCache[key].results)
+		delete(s.searchCache, key)
 	}
 }
 

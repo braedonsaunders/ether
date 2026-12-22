@@ -42,12 +42,12 @@ func (s *Service) BrowseBatch(ctx context.Context, queries []BrowseQuery) ([]Bro
 	if queries[0].ShelfPolicy != nil {
 		var done func()
 		var err error
-		ctx, done, err = s.beginCatalogueRead(ctx)
-		ctx = context.WithValue(ctx, shelfAdmissionMemoKey{}, make(map[string]*shelfIndexRead))
+		ctx, done, err = s.beginCatalogueReadWithGenreReceipt(ctx, true)
 		if err != nil {
 			return nil, err
 		}
 		defer done()
+		ctx = context.WithValue(ctx, shelfAdmissionMemoKey{}, make(map[string]*shelfIndexRead))
 	}
 	out := make([]BrowsePage, len(queries))
 	libID := queries[0].LibraryID
@@ -118,7 +118,7 @@ func (s *Service) BrowseBatch(ctx context.Context, queries []BrowseQuery) ([]Bro
 			}
 			if plan.empty {
 				e.empty = true
-				out[e.idx] = BrowsePage{Items: []core.KindItem{}}
+				out[e.idx] = BrowsePage{Items: []core.KindItem{}, admissionPending: plan.admissionPending}
 				continue
 			}
 			e.plan = plan
@@ -159,6 +159,11 @@ func (s *Service) BrowseBatch(ctx context.Context, queries []BrowseQuery) ([]Bro
 						continue
 					}
 					refsByEntry[ei] = append(refsByEntry[ei], ref)
+					// The extra key only tells us there is another page.
+					// The cursor uses the last item on the requested page.
+					if len(refsByEntry[ei]) > eligible[ei].limit {
+						continue
+					}
 					if _, ok := seenRef[ref]; !ok {
 						seenRef[ref] = struct{}{}
 						uniqueRefs = append(uniqueRefs, ref)
@@ -233,9 +238,7 @@ func (s *Service) BrowseBatch(ctx context.Context, queries []BrowseQuery) ([]Bro
 	return out, nil
 }
 
-// Each SQLite compound member reads one bounded page. Keeping the release
-// ranges as sibling arms avoids re-expanding earlier ranges through CTE counts.
-// The caller keeps the first limit+1 refs per shelf before hydrating any items.
+// Each SQLite compound member reads one bounded shelf page.
 func sqliteBrowseBatchSQL(entries []browseBatchEntry, active []int) (string, []any) {
 	var arms []string
 	var args []any
@@ -249,21 +252,39 @@ func sqliteBrowseBatchSQL(entries []browseBatchEntry, active []int) (string, []a
 		if e.col == "released" {
 			ranges = releaseBrowseRanges(plan, browseCursor{}, e.desc)
 		}
-		sortAsc, sortDesc, refDesc := "i."+e.col, "NULL", "NULL"
+		// Qualify the sort keys with the page alias, distinct from the
+		// item alias used inside the page.
+		sortAsc, sortDesc, refDesc := "arm."+e.col, "NULL", "NULL"
 		if e.desc {
 			sortAsc, sortDesc = "NULL", sortAsc
 			if e.col == "track_order" {
-				refDesc = "i.item_ref"
+				refDesc = "arm.item_ref"
 			}
 		}
+		args = append(args, ei)
+		pages := make([]string, 0, len(ranges))
 		for ri, span := range ranges {
 			page, pageArgs := plan.pageSQLAndArgs(false, "i.item_ref,i."+e.col, span.where, span.args,
 				browseOrderBy(e.col, e.desc), e.limit+1)
-			arms = append(arms, "SELECT ? AS shelf_idx, i.item_ref, ? AS range_idx, "+sortAsc+
-				" AS sort_asc, "+sortDesc+" AS sort_desc, "+refDesc+" AS ref_desc FROM ("+page+") i")
-			args = append(args, ei, ri)
+			if len(ranges) > 1 {
+				page = "SELECT dates.*, ? AS range_idx FROM (" + page + ") dates"
+				args = append(args, ri)
+			}
+			pages = append(pages, page)
 			args = append(args, pageArgs...)
 		}
+		page, rangeIdx := pages[0], "0"
+		if len(pages) > 1 {
+			// SQLite streams UNION ALL in arm order when it has no ORDER BY.
+			// One shared limit skips later ranges when the page fills. OFFSET
+			// 0 keeps the outer ORDER BY from flattening into this compound.
+			// Each range appears once, avoiding repeated CTE expansion.
+			page = strings.Join(pages, " UNION ALL ") + " LIMIT ? OFFSET 0"
+			args = append(args, e.limit+1)
+			rangeIdx = "arm.range_idx"
+		}
+		arms = append(arms, "SELECT ? AS shelf_idx, arm.item_ref, "+rangeIdx+" AS range_idx, "+sortAsc+
+			" AS sort_asc, "+sortDesc+" AS sort_desc, "+refDesc+" AS ref_desc FROM ("+page+") arm")
 	}
 	return strings.Join(arms, "\nUNION ALL\n") +
 		"\nORDER BY shelf_idx, range_idx, sort_asc, sort_desc DESC, ref_desc DESC, item_ref", args

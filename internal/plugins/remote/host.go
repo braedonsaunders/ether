@@ -166,6 +166,7 @@ func NewHostHandler(opts HostOptions) *HostHandler {
 	mux.HandleFunc("GET /ether/plugin-host/cache/{blobRef...}", h.cacheOpen)
 	mux.HandleFunc("DELETE /ether/plugin-host/cache/{blobRef...}", h.cacheDelete)
 	mux.HandleFunc("POST /ether/plugin-host/frontend/stream-url", h.frontendStreamURL)
+	mux.HandleFunc("POST /ether/plugin-host/frontend/art-url", h.frontendArtURL)
 	mux.HandleFunc("POST /ether/plugin-host/frontend/report-playback", h.frontendReportPlayback)
 	mux.HandleFunc("POST /ether/plugin-host/frontend/pairing/{operation}", h.frontendPairing)
 	mux.HandleFunc("GET /ether/plugin-host/settings", h.settings)
@@ -797,6 +798,27 @@ func (h *HostHandler) frontendStreamURL(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"url": u})
+}
+
+func (h *HostHandler) frontendArtURL(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		ItemRef string `json:"itemRef"`
+		plugins.ArtURLOptions
+	}
+	if !h.decode(w, r, maxHostBodyBytes, &body) {
+		return
+	}
+	host, ok := h.host.(interface {
+		ArtURL(context.Context, string, string, string, plugins.ArtURLOptions) (string, error)
+	})
+	if !ok {
+		writeHostError(w, http.StatusServiceUnavailable, "unavailable", "Artwork URLs are unavailable")
+		return
+	}
+	u, err := host.ArtURL(r.Context(), pluginIDOf(r), r.Header.Get(HeaderViewerToken), body.ItemRef, body.ArtURLOptions)
+	if h.finishErr(w, err) {
+		writeJSON(w, http.StatusOK, map[string]string{"url": u})
+	}
 }
 
 func (h *HostHandler) frontendReportPlayback(w http.ResponseWriter, r *http.Request) {

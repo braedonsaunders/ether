@@ -16,6 +16,7 @@ export function PosterCanvas({
   scopeLibrary = "",
   scopeClient = "",
   onSelectTitle,
+  aspect = "portrait",
 }: {
   title: TitleCard;
   neighbours: TitleCard[];
@@ -27,6 +28,8 @@ export function PosterCanvas({
   scopeLibrary?: string;
   scopeClient?: string;
   onSelectTitle?: (card: TitleCard) => void;
+  /** Landscape previews backdrops and episode title cards in every mode. */
+  aspect?: "portrait" | "landscape";
 }) {
   const active = inferOverlaysEnabled(settings);
   const scopeOpts = {
@@ -39,6 +42,7 @@ export function PosterCanvas({
     label: string,
     opts: { original?: boolean; landscape?: boolean; clickable?: boolean; selected?: boolean } = {},
   ) => {
+    if (aspect === "landscape") opts = { ...opts, landscape: true };
     const src = previewURL(
       opts.original ? { ...settings, enabled: false } : settings,
       item.key,
@@ -117,9 +121,17 @@ export function PosterCanvas({
             poster(item, item.title, { clickable: true, selected: item.key === title.key }),
           )
         ) : mode === "landscape" ? (
-          poster(title, active ? t("16:9 landscape card") : t("Original backdrop"), {
-            landscape: true,
-          })
+          poster(
+            title,
+            title.type === "episode"
+              ? t("Episode title card")
+              : active
+                ? t("16:9 landscape card")
+                : t("Original backdrop"),
+            {
+              landscape: true,
+            },
+          )
         ) : (
           poster(title, active ? t("Your design") : t("Original artwork"))
         )}

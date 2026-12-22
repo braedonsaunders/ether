@@ -134,13 +134,16 @@ func (a *App) newSessionBroker(events *sessions.EventBus) (*sessions.Broker, err
 			}
 			return sessions.PreviewSource{}, core.ErrNotFound
 		},
-		OnActualPlaying:     a.automaticSubtitleWork,
-		StartupSubtitleWait: a.opts.fixtureStartupSubtitleWait,
-		DistributedHLS:      a.distributedHLS(),
-		Trickplay:           a.trickplay.Borrow(),
-		Coordination:        a.sessionCoordination,
-		OnProfileDiagnostic: scorecardProfileDiagnostic(a),
-		DB:                  a.db, Cluster: a.clusterNode(), Live: live,
+		OnActualPlaying:         a.automaticSubtitleWork,
+		OpenPreparedSubtitle:    a.openPreparedSubtitle,
+		StartPreparedSubtitle:   a.startPreparedSubtitle,
+		MatchesPreparedSubtitle: a.matchesPreparedSubtitle,
+		StartupSubtitleWait:     a.opts.fixtureStartupSubtitleWait,
+		DistributedHLS:          a.distributedHLS(),
+		Trickplay:               a.trickplay.Borrow(),
+		Coordination:            a.sessionCoordination,
+		OnProfileDiagnostic:     scorecardProfileDiagnostic(a),
+		DB:                      a.db, Cluster: a.clusterNode(), Live: live,
 		Logger:               a.log.With("component", "sessions"),
 		Downloads:            a.downloadRemuxer,
 		DecisionTraces:       a.resolver,
@@ -252,12 +255,12 @@ func (a *App) newSessionBroker(events *sessions.EventBus) (*sessions.Broker, err
 		ReserveUploadCap:    a.uploadBudget.ReserveNewStream,
 		RecordUploadCap:     a.recordUploadCap,
 		VideoTranscodingOff: func() bool { return a.cfg.Read().Transcode.VideoTranscodingOff() },
-		OnTimeline: func(v *core.Viewer, key core.RatingKey, pos, dur time.Duration, playState string) {
+		OnTimelineContext: func(ctx context.Context, v *core.Viewer, key core.RatingKey, pos, dur time.Duration, playState string) {
 			if playState == "playing" && a.personalize != nil {
 				a.personalize.NotePlayback(v, key)
 			}
 			if a.prefetch != nil {
-				a.prefetch.OnTimeline(v, key, pos, dur, playState)
+				a.prefetch.OnTimelineContext(ctx, v, key, pos, dur, playState)
 			}
 		},
 		Events:              events,
@@ -337,7 +340,7 @@ func subscribeSessionState(watch *state.State, events *sessions.EventBus, onErro
 		if ev.Kind == state.EventPlayback || ev.Kind == state.EventProgress && ev.Completed {
 			return
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		ctx, cancel := context.WithTimeout(ev.WithQueryStats(context.Background()), 5*time.Second)
 		defer cancel()
 		event := frontend.Event{Type: "UserDataChanged", ViewerID: ev.UserID, Item: ev.Key, OriginProtocol: ev.Origin.Surface, OriginSessionID: ev.Origin.SessionID, OriginClientID: ev.Origin.ClientID}
 		switch ev.Kind {
@@ -498,5 +501,11 @@ func (a *App) sessionLocalMovie(ctx context.Context, viewer *core.User, key core
 type sessionSafetyPolicy struct{ app *App }
 
 func (p sessionSafetyPolicy) Allowed(v *core.User, t *core.Title) bool {
-	return p.app.safety.PolicyAllowed(v, t)
+	return p.AllowedInContext(context.Background(), v, t)
+}
+
+// AllowedInContext is Allowed on the caller's context, which
+// frontend.TitleAllowedContext prefers.
+func (p sessionSafetyPolicy) AllowedInContext(ctx context.Context, v *core.User, t *core.Title) bool {
+	return p.app.safety.PolicyAllowedContext(ctx, v, t)
 }

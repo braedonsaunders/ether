@@ -18,10 +18,9 @@ import (
 //
 //	gates       Only-play fallback tier, accepted audio language, fits the connection
 //	standard    quality position, revision, custom format score, preferred
-//	            protocol, soft source-delivery hint, indexer priority, seeders
-//	            and peers (torrents) or age (Usenet), size
-//	tie-breaks  played fine recently, indexer reliability, a single episode
-//	            over a season pack
+//	            protocol, audio-language rank, source-delivery hint, indexer priority
+//	tie-breaks  identity, single episode over season pack, source class,
+//	            seeders/peers or age, size, recent playback, indexer reliability
 //
 // Sonarr's season-pack, episode-count and first-episode keys are left out:
 // Sonarr prefers packs because it downloads whole seasons, while Ether
@@ -110,7 +109,10 @@ func compareCandidateRanks(a, b candidate, chapterTiebreak bool) bool {
 	if x.sourceBand != y.sourceBand {
 		return x.sourceBand < y.sourceBand
 	}
-	if x.addonOrder > 0 && y.addonOrder > 0 {
+	if x.addonOrder > 0 || y.addonOrder > 0 {
+		if (x.addonOrder > 0) != (y.addonOrder > 0) {
+			return x.addonOrder > 0
+		}
 		if x.addonOrder != y.addonOrder {
 			return x.addonOrder < y.addonOrder
 		}
@@ -137,13 +139,42 @@ func compareCandidateRanks(a, b candidate, chapterTiebreak bool) bool {
 	if x.protocol != y.protocol {
 		return x.protocol
 	}
-	if a.langRank == b.langRank && a.delivery != b.delivery {
+	if a.langRank != b.langRank {
+		if (a.langRank > 0) != (b.langRank > 0) {
+			return a.langRank > 0
+		}
+		return a.langRank < b.langRank
+	}
+	if a.delivery != b.delivery {
 		return a.delivery > b.delivery
 	}
 	if x.priority != y.priority {
 		return x.priority < y.priority
 	}
-	if x.torrent && y.torrent {
+	if a.identityConflict != b.identityConflict {
+		return !a.identityConflict
+	}
+	// Fix the source and shape before comparing their measurements.
+	// Switching keys based on the other candidate creates cycles.
+	if x.pack != y.pack {
+		return !x.pack
+	}
+	// Use reported swarm activity to break an otherwise equal source
+	// match. Group the remaining entries by source before comparing
+	// measurements specific to that source.
+	activeTorrent := func(c candidate) bool {
+		return c.keys.torrent && (c.rel.Seeders > 0 || c.rel.Peers > 0)
+	}
+	if aa, ba := activeTorrent(a), activeTorrent(b); aa != ba {
+		return aa
+	}
+	if x.usenet != y.usenet {
+		return x.usenet
+	}
+	if x.torrent != y.torrent {
+		return x.torrent
+	}
+	if x.torrent {
 		if x.seeders != y.seeders {
 			return x.seeders > y.seeders
 		}
@@ -151,30 +182,30 @@ func compareCandidateRanks(a, b candidate, chapterTiebreak bool) bool {
 			return x.peers > y.peers
 		}
 	}
-	if x.usenet && y.usenet && x.hasAge && y.hasAge && x.age != y.age {
-		return x.age > y.age
+	if x.usenet {
+		if x.hasAge != y.hasAge {
+			return x.hasAge
+		}
+		if x.age != y.age {
+			return x.age > y.age
+		}
 	}
-	// A pack's size is the whole season's, so it compares with no
-	// single-episode release.
-	if x.pack == y.pack && x.size != y.size {
+	// Sizes compare only within the same source and release shape.
+	if x.size != y.size {
 		return x.size > y.size
 	}
-	// Tie-breaks.
-	if a.identityConflict != b.identityConflict {
-		return !a.identityConflict
-	}
+	// Remembered playback only breaks a tie among candidates with the
+	// same rank. A higher-ranked source still gets its first attempt.
 	if a.verified != b.verified {
 		return a.verified
 	}
 	if x.reliability != y.reliability {
 		return x.reliability > y.reliability
 	}
-	// With nothing else to tell them apart, the single-episode release
-	// goes first: it is the episode's own file, not a season to open.
-	if x.pack != y.pack {
-		return !x.pack
+	if chapterTiebreak && x.chapters != y.chapters {
+		return x.chapters > y.chapters
 	}
-	return chapterTiebreak && x.chapters > y.chapters
+	return false
 }
 
 // compareFallbackRanks orders the profile gates shared by playback and plugin scoring.
@@ -236,10 +267,13 @@ func compareQualityRank(a, b qualityRank) int {
 // Profiles can group several heights together, and unlisted qualities all
 // have position zero. Keep those different heights out of the same audio tie.
 func compareAudioQualityHeight(a, b candidate) int {
-	if a.audioWithinQuality && b.audioWithinQuality {
-		return cmp.Compare(b.rel.Info.ResolutionTier(), a.rel.Info.ResolutionTier())
+	height := func(c candidate) int {
+		if c.audioWithinQuality {
+			return c.rel.Info.ResolutionTier()
+		}
+		return 0
 	}
-	return 0
+	return cmp.Compare(height(b), height(a))
 }
 
 func comparePreferred(a, b bool) int {

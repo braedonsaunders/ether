@@ -422,6 +422,7 @@ func tightenRating(current, extra string) string {
 // catalogue chunk, before the caller expands series or applies pagination.
 func (s *Service) visibleBrowseTitles(ctx context.Context, v *core.User, vis Visibility, titles []core.Title) []core.Title {
 	sections := s.sectionOrFilterAllowedBatch(ctx, v, titles, s.d.Visibility.SectionFor)
+	ctx = vis.PrepareLocalMovies(ctx, v, titles)
 	allowed := make([]core.Title, 0, len(titles))
 	for _, title := range titles {
 		if sections[title.Key] && vis.Playable(ctx, v, &title) {
@@ -462,6 +463,7 @@ func (s *Service) indexedPageHolds(ctx context.Context, v *core.User, items []co
 	for _, title := range kept {
 		have[title.Key] = true
 	}
+	ctx = vis.PrepareLocalMovies(ctx, v, items)
 	for i := range items {
 		title := items[i]
 		if !have[title.Key] || !vis.Playable(ctx, v, &title) {

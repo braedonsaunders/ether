@@ -18,7 +18,9 @@ type MigrationScript struct {
 
 	// Statements is the SQLite script split at its top-level semicolons,
 	// with every trigger kept whole. It runs in one transaction before the
-	// server listens, unless one of the three fields below is set.
+	// server listens, unless one of the three fields below is set. Of a
+	// migration an online open splits, it is the statements other than the
+	// plain indexes built after listening (sqlite_online_split.go).
 	Statements []string
 	// Chunked migrations run in chunks, and only the first of them before
 	// the server listens.
@@ -26,13 +28,15 @@ type MigrationScript struct {
 	// Coded migrations are applied by Go code in place of the script.
 	Coded bool
 	// IndexOnly migrations create and drop plain indexes and nothing else,
-	// and nothing the upgrade applies after them names one of those indexes.
-	// An online upgrade builds them after the server listens.
+	// and nothing the upgrade applies after them names one of those indexes
+	// or takes away what one of them is built on. An online upgrade builds
+	// them after the server listens.
 	IndexOnly bool
 
 	// Postgres is the PostgreSQL script split at its top-level semicolons.
 	// It runs in the upgrade transaction before the server listens, unless
-	// one of the two fields below is set.
+	// one of the two fields below is set. For a migration split by an online
+	// open, it contains only the startup statements (postgres_online_split.go).
 	Postgres []string
 	// PostgresCoded migrations are applied by Go code in place of the script.
 	PostgresCoded bool
@@ -50,6 +54,7 @@ type MigrationScript struct {
 func MigrationScripts(since map[string]int) []MigrationScript {
 	ms := registered()
 	_, chunked := splitPostgresChunkMigrations(ms)
+	postgresSplits := postgresSplitPlan(ms)
 	late := make(map[migrationVersion]bool, len(chunked))
 	for _, m := range chunked {
 		late[migrationVersion{m.component, m.version}] = true
@@ -73,11 +78,20 @@ func MigrationScripts(since map[string]int) []MigrationScript {
 			PostgresDeferred: late[migrationVersion{m.component, m.version}] || len(deferredPostgresIndexes(m)) != 0,
 		}
 		if !script.Released {
+			if split, ok := postgresSplits[migrationVersion{m.component, m.version}]; ok {
+				script.Postgres = sqlStatements(split.schema)
+			}
 			// An online upgrade applies an index-only migration in its place
-			// when one it has left to apply names an index of it (admit).
+			// when one it has left to apply was written to run after it
+			// (admit).
 			left = left[1:]
 			ops := onlineIndexOps(m)
-			script.IndexOnly = len(ops) != 0 && !namedLater(ops, left)
+			script.IndexOnly = len(ops) != 0 && !keepsItsPlace(m, ops, left)
+			// A split migration runs only its other statements before
+			// listening (sqlite_online_split.go).
+			if split, ok := sqliteSplitOf(m); ok && !keepsItsPlace(m, split.ops, left) {
+				script.Statements = split.schema
+			}
 		}
 		out = append(out, script)
 	}

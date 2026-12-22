@@ -33,8 +33,9 @@ import (
 const Protocol = 1
 
 // HostedAPIVersion tracks additive hosted APIs within EPP/1. An absent value
-// indicates the original API. Revision 2 adds Usenet wait controls and search purpose.
-const HostedAPIVersion = 2
+// indicates the original API. Revision 3 adds the catalogue item extensions
+// and scoped adapter artwork URLs.
+const HostedAPIVersion = 3
 
 // Kind decides where the owner meets a plugin (SPEC §5.1.1).
 type Kind string
@@ -688,7 +689,8 @@ type MediaKindMeta struct {
 	Key              string             `json:"key"` // ^[a-z][a-z0-9-]{0,31}$, unique in the plugin
 	SearchCategories []int              `json:"searchCategories,omitempty"`
 	Label            string             `json:"label"`
-	Media            string             `json:"media,omitempty"` // video|music|audiobook|book|podcast|photo
+	Media            string             `json:"media,omitempty"`        // video|music|audiobook|book|podcast|photo
+	MetadataOnly     bool               `json:"metadataOnly,omitempty"` // catalogue and adapters only; all levels lack playback and launch
 	Library          KindLibraryDecl    `json:"library,omitzero"`
 	Levels           []KindLevel        `json:"levels"`           // 1..5, first is the root
 	Fields           []KindField        `json:"fields,omitempty"` //
@@ -1176,6 +1178,9 @@ type KindLevel struct {
 	Members bool `json:"members,omitempty"`
 }
 
+// MaxKindFacetValues bounds the selectable values of an enum facet.
+const MaxKindFacetValues = 64
+
 // KindField is one declared item field.
 type KindField struct {
 	Key     string   `json:"key"`  // ^[a-z][a-zA-Z0-9_]{0,39}$
@@ -1183,6 +1188,10 @@ type KindField struct {
 	Label   string   `json:"label"`
 	Indexed bool     `json:"indexed,omitempty"` // gets a typed column in the item store
 	Enum    []string `json:"enum,omitempty"`
+	// Presence stores only true for an indexed bool. An absent value is false.
+	Presence bool `json:"presence,omitempty"`
+	// FacetValues restricts enum picker buckets to this subset of Enum.
+	FacetValues []string `json:"facetValues,omitempty"`
 	// Values optionally declares a known vocabulary for a "strings" field so
 	// the rules editor can offer those values before any item uses them.
 	Values []string `json:"values,omitempty"`
@@ -1803,6 +1812,20 @@ type StreamURLOptions struct {
 	Source     string            `json:"source,omitempty"`
 	Absolute   bool              `json:"absolute,omitempty"`
 	Wait       *StreamWaitPolicy `json:"wait,omitempty"`
+}
+
+// ArtURLOptions selects one stored kind artwork role. An empty role selects
+// the first artwork entry. Absolute preserves the active adapter origin.
+type ArtURLOptions struct {
+	// BlobRef selects a directory image from owned storage in place of an item.
+	BlobRef  string `json:"blobRef,omitempty"`
+	Role     string `json:"role,omitempty"`
+	Absolute bool   `json:"absolute,omitempty"`
+}
+
+// ArtURLHost is the optional artwork URL service for EPP/1 revision 3.
+type ArtURLHost interface {
+	ArtURL(context.Context, string, ArtURLOptions) (string, error)
 }
 
 // FrontendPlaybackReport describes a client's latest position on a stream URL

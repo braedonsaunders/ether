@@ -83,6 +83,7 @@ const (
 type vaapiToneKey struct {
 	source, encoder string
 	tenBit, full    bool
+	probeHeight     int
 }
 
 func (m vaapiToneMethod) usesVulkan() bool {
@@ -227,7 +228,11 @@ func (s runSpec) vaapiToneMethod(v *core.StreamInfo, pic picturePlan) vaapiToneM
 	if codec == "" {
 		codec = "h264"
 	}
-	return s.Features.vaapiToneMap(vaapiToneKey{source: encodedRange(v), encoder: codec + "_vaapi", tenBit: pic.tenBit, full: pictureOf(v).full})
+	key := vaapiToneKey{source: encodedRange(v), encoder: codec + "_vaapi", tenBit: pic.tenBit, full: pictureOf(v).full}
+	if cache, ok := s.Features.decode.(*decodeProbeCache); ok && cache.nonblocking && v != nil {
+		key.probeHeight = max(v.Height, v.Width*9/16)
+	}
+	return s.Features.vaapiToneMap(key)
 }
 
 func vaapiVulkanDirectCandidate(f features, hw core.HWAccel) bool {
@@ -236,7 +241,7 @@ func vaapiVulkanDirectCandidate(f features, hw core.HWAccel) bool {
 	// compute ring. Require a positively identified Intel render node before
 	// attempting the direct interop probe.
 	return !hw.NoGPUScale && f.hwaccels["vulkan"] && f.hasFilter("libplacebo") &&
-		f.hasFilter("hwmap") && f.hasFilter("scale_vaapi") && GPUVendor(vaapiDevice(hw)) == "intel"
+		f.hasFilter("hwmap") && f.hasFilter("scale_vaapi") && f.drmGraphics(hw).Vendor == "intel"
 }
 
 func vaapiToneGraph(method vaapiToneMethod, device string, w, h int, decode, tenBit, softwareOut bool) (input, chain []string, upload string) {
@@ -299,7 +304,7 @@ func vaapiToneGraph(method vaapiToneMethod, device string, w, h int, decode, ten
 // Register a fixed set of demand-only probes for this manager's device and
 // FFmpeg build. Concurrent sessions requesting the same conversion share it.
 func newVAAPIToneMapper(cache *decodeProbeCache, d hwDetector, f features, hw core.HWAccel, ffprobe, dir string) func(vaapiToneKey) vaapiToneMethod {
-	probes := map[vaapiToneKey]func() vaapiToneMethod{}
+	keys := map[vaapiToneKey]bool{}
 	if hw.Name == AccelVAAPI && !hw.NoGPUTonemap && f.hasEncoder("libx265") && f.hwaccels["vaapi"] {
 		for _, source := range []string{rangeHDR10, rangeHLG} {
 			for _, encoder := range hw.Encoders {
@@ -309,51 +314,53 @@ func newVAAPIToneMapper(cache *decodeProbeCache, d hwDetector, f features, hw co
 					}
 					for _, full := range []bool{false, true} {
 						key := vaapiToneKey{source: source, encoder: encoder, tenBit: tenBit, full: full}
-						candidates := vaapiToneCandidates(f, hw, key)
-						if len(candidates) > 0 {
-							probes[key] = func() vaapiToneMethod {
-								candidates := vaapiToneCandidates(f, hw, key)
-								if slices.Contains(candidates, vaapiToneOpenCL) && !f.canOpenCLToneMap() {
-									candidates = vaapiToneCandidates(f, hw, key)
-								}
-								if len(candidates) == 0 {
-									return ""
-								}
-								variant := fmt.Sprintf("%t:%t:%v", tenBit, full, candidates)
-								if amdVAAPIMain10Unsafe(vaapiDevice(hw)) {
-									variant += ":software-upload"
-								}
-								capKey := decodeKey{operation: "hdr-to-sdr", accel: AccelVAAPI, device: vaapiDevice(hw),
-									codec: encoder, profile: source, variant: variant}
-								ok, reason := cache.request(capKey, func() (bool, string) {
-									method := probeVAAPIToneMap(cache.ctx, d, hw, ffprobe, dir, key, candidates)
-									if method == "" {
-										return false, "synthetic HDR to SDR encode or BT.709 output validation failed"
-									}
-									return true, string(method) + ": synthetic HDR to SDR BT.709 probe passed"
-								}, 3*time.Second)
-								if !ok {
-									return ""
-								}
-								return vaapiToneMethod(capabilityMethod(reason))
-							}
+						if len(vaapiToneCandidates(f, hw, key)) > 0 {
+							keys[key] = true
 						}
 					}
 				}
 			}
 		}
 	}
-	if len(probes) == 0 {
+	if len(keys) == 0 {
 		return nil
 	}
 	return func(key vaapiToneKey) vaapiToneMethod {
-		if probe := probes[key]; probe != nil {
-			method := probe()
-			if !method.usesVulkan() || !d.vaapiVulkan.unavailable() {
-				return method
-			}
+		shape := key.probeHeight
+		key.probeHeight = 0
+		if !keys[key] {
+			return ""
 		}
-		return ""
+		candidates := vaapiToneCandidates(f, hw, key)
+		if slices.Contains(candidates, vaapiToneOpenCL) && !f.canOpenCLToneMap() {
+			candidates = vaapiToneCandidates(f, hw, key)
+		}
+		if len(candidates) == 0 {
+			return ""
+		}
+		variant := fmt.Sprintf("%t:%t:%v", key.tenBit, key.full, candidates)
+		if f.drmGraphics(hw).main10Unsafe() {
+			variant += ":software-upload"
+		}
+		legacy := decodeKey{operation: "hdr-to-sdr", accel: AccelVAAPI, device: vaapiDevice(hw),
+			codec: key.encoder, profile: key.source, variant: variant}
+		capKey := legacy
+		if cache.nonblocking {
+			key.probeHeight = capabilitySampleHeight(shape)
+			capKey.variant += fmt.Sprintf(":%dp", key.probeHeight)
+		}
+		ok, reason := cache.requestWithLegacy(capKey, legacy, func(ctx context.Context) (bool, string) {
+			method := probeVAAPIToneMap(ctx, d, hw, ffprobe, dir, key, candidates)
+			if method == "" {
+				return false, "synthetic HDR to SDR encode or BT.709 output validation failed"
+			}
+			return true, string(method) + ": synthetic HDR to SDR BT.709 probe passed"
+		}, 3*time.Second)
+		method := vaapiToneMethod(capabilityMethod(reason))
+		if !ok || method.usesVulkan() && d.vaapiVulkan.unavailable() {
+			return ""
+		}
+		return method
 	}
 }
 
@@ -391,7 +398,12 @@ func probeVAAPIToneMap(ctx context.Context, d hwDetector, hw core.HWAccel, ffpro
 	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
 	sample, out := filepath.Join(tmp, "hdr.mkv"), filepath.Join(tmp, "sdr.mkv")
-	src := vaapiHDRSample(key, 320, 240, 1, 30)
+	inputW, inputH, outputW, outputH, fps := 320, 240, 160, 120, 30.0
+	if key.probeHeight != 0 {
+		inputW, inputH = key.probeHeight*16/9, key.probeHeight
+		outputW, outputH, fps = inputW, inputH, 2
+	}
+	src := vaapiHDRSample(key, inputW, inputH, 1, fps)
 	prefix := []string{"-hide_banner", "-nostdin", "-loglevel", "error", "-xerror", "-abort_on", "empty_output"}
 	args := append(append([]string{}, prefix...), "-f", "lavfi", "-i", src, "-c:v", "libx265", "-preset", "ultrafast",
 		"-x265-params", "pools=none:frame-threads=1:log-level=error"+vaapiHDRMetadata(key.source), sample)
@@ -401,7 +413,7 @@ func probeVAAPIToneMap(ctx context.Context, d hwDetector, hw core.HWAccel, ffpro
 	}
 	codec := strings.TrimSuffix(key.encoder, "_vaapi")
 	spec := runSpec{Accel: hw, Rate: rateControl{TargetKbps: 1000}}
-	pic := picturePlan{w: 160, h: 120, tenBit: key.tenBit}
+	pic := picturePlan{w: outputW, h: outputH, tenBit: key.tenBit}
 	encode := planEncodeArgs(spec, pic, key.encoder, codec, true)
 	wantPixel := "yuv420p"
 	if key.tenBit {

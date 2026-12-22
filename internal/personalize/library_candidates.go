@@ -158,6 +158,10 @@ func (e *Engine) scopedLibraryPool(ctx context.Context, id core.LibraryID, media
 	}
 	if pool != nil {
 		p.cache.Add(key, pool)
+		if current == nil {
+			// Published elsewhere or before this process started.
+			core.HomeWorkSettled()
+		}
 	} else if err == nil {
 		p.cache.Remove(key)
 	}
@@ -263,6 +267,8 @@ func (e *Engine) finishLibraryPool(ctx context.Context, key libraryPoolKey, rev 
 	p.mu.Lock()
 	p.cache.Add(key, pool)
 	p.mu.Unlock()
+	// Library rows built without this pool reported it as pending.
+	core.HomeWorkSettled()
 	return true
 }
 
@@ -408,8 +414,9 @@ func (e *Engine) readLibraryTopRatedType(ctx context.Context, user *core.User, i
 	}
 	var keys []core.RatingKey
 	var titles []core.Title
+	allowed := e.policyFor(ctx, user, rated.Items)
 	for _, title := range rated.Items {
-		if e.opts.Allowed == nil || e.opts.Allowed(user, &title) {
+		if allowed == nil || allowed(&title) {
 			titles = append(titles, title)
 			keys = append(keys, title.Key)
 		}
@@ -418,6 +425,7 @@ func (e *Engine) readLibraryTopRatedType(ctx context.Context, user *core.User, i
 	if len(titles) > 0 {
 		popular, err := e.opts.BrowsePageLibrary(ctx, id, core.BrowseQuery{
 			Filter: core.Filter{Type: section}, Sort: core.SortPopularity, Desc: true, Limit: 200, NoTotal: true,
+			VoteCountSample: true,
 		})
 		if err != nil {
 			return nil
@@ -534,11 +542,16 @@ func (e *Engine) libraryViewerRows(ctx context.Context, user *core.User, model *
 			return nil, ""
 		}
 	}
+	candidates := make([]core.Title, 0, len(keys))
+	for _, key := range keys {
+		candidates = append(candidates, titles[key])
+	}
+	allowed := e.policyFor(ctx, user, candidates)
 	var blocked []core.RatingKey
 	fits := make(map[core.RatingKey]float64, len(keys))
 	for _, key := range keys {
 		title, status := titles[key], statuses[key]
-		if status.ViewCount != 0 || status.ViewOffset != 0 || e.opts.Allowed != nil && !e.opts.Allowed(user, &title) {
+		if status.ViewCount != 0 || status.ViewOffset != 0 || allowed != nil && !allowed(&title) {
 			blocked = append(blocked, key)
 			continue
 		}

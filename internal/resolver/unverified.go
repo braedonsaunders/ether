@@ -62,7 +62,9 @@ func (c *autoPlayChecks) noteStaged(stage *core.StagedHealth) {
 		stage.Cancel()
 		return
 	}
-	c.staged = append(c.staged, stage)
+	if !slices.Contains(c.staged, stage) {
+		c.staged = append(c.staged, stage)
+	}
 }
 
 func (c *autoPlayChecks) cancelLosingStages(winner *core.StagedHealth) {

@@ -421,6 +421,10 @@ export function createExperienceMock(
         ? { attemptOutcome: { state: "empty", code: "no_release", candidates: 148 } }
         : {}),
       failovers: p.failovers,
+      // Mock debrid plays stand in for torrents; Usenet plays come from NZBs.
+      ...(p.failed || !p.origin
+        ? {}
+        : { sourceKind: p.origin === "Usenet" ? ("usenet" as const) : ("torrent" as const) }),
       ...(sample && p === samplePlay ? { ...sample, release: sample.releaseName } : {}),
     };
   }

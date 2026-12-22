@@ -7,6 +7,8 @@ import (
 	"sort"
 	"sync"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/perftrace"
 )
 
 // BookkeepingKey identifies replaceable observations. Keys from different
@@ -31,10 +33,13 @@ type bookkeepingWriter struct {
 	mu       sync.Mutex
 	applying chan struct{}
 	pending  map[BookkeepingKey]*BookkeepingWrite
-	closed   bool
-	dropped  int
-	stop     chan context.Context
-	done     chan struct{}
+	// idle is open while observations are pending and closed once they
+	// are all committed (BookkeepingIdle).
+	idle    chan struct{}
+	closed  bool
+	dropped int
+	stop    chan context.Context
+	done    chan struct{}
 }
 
 var bookkeepingWriters sync.Map // *sql.DB -> *bookkeepingWriter
@@ -84,10 +89,37 @@ func QueueBookkeeping(db *sql.DB, key BookkeepingKey, write BookkeepingWrite) bo
 	if prior := w.pending[key]; prior == nil || write.ObservedAt >= prior.ObservedAt {
 		w.pending[key] = &write
 	}
+	if w.idle == nil {
+		w.idle = make(chan struct{})
+	}
 	return true
 }
 
+// BookkeepingIdle returns nil when db has no pending observations, or a
+// signal closed once the pending ones are committed.
+func BookkeepingIdle(db *sql.DB) <-chan struct{} {
+	entry, ok := bookkeepingWriters.Load(db)
+	if !ok {
+		return nil
+	}
+	w := entry.(*bookkeepingWriter)
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.idle
+}
+
+// settled closes the idle signal once nothing is pending.
+func (w *bookkeepingWriter) settled() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if len(w.pending) == 0 && w.idle != nil {
+		close(w.idle)
+		w.idle = nil
+	}
+}
+
 // PendingBookkeeping exposes an observation before it reaches durable storage.
+// Call it before reading the observation's row, as with Outbox.Pending.
 func PendingBookkeeping(db *sql.DB, key BookkeepingKey) (any, bool) {
 	entry, ok := bookkeepingWriters.Load(db)
 	if !ok {
@@ -147,7 +179,7 @@ func (w *bookkeepingWriter) run() {
 	for {
 		select {
 		case <-timer.C:
-			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			ctx, cancel := context.WithTimeout(perftrace.WithOrigin(context.Background(), "store bookkeeping"), time.Second)
 			w.flush(ctx)
 			cancel()
 		case ctx := <-w.stop:
@@ -248,6 +280,7 @@ func (w *bookkeepingWriter) apply(ctx context.Context, batch []bookkeepingEntry)
 		}
 	}
 	w.mu.Unlock()
+	defer w.settled()
 	called := make(map[string]bool)
 	for _, entry := range batch {
 		group := entry.write.CommitGroup

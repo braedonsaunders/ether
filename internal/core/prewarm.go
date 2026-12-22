@@ -202,6 +202,10 @@ func ReportMissingUsenetCheck(ctx context.Context, releaseID string, elapsed tim
 
 type plexTapPreparationKey struct{}
 
+// SelectedSourcePreparationTimeout bounds how long the queue and its track
+// menus wait for the selected file. The preparation can finish for Play.
+const SelectedSourcePreparationTimeout = 15 * time.Second
+
 // WithPlexTapPreparation marks a detached source resolve for a Plex Play tap.
 func WithPlexTapPreparation(ctx context.Context) context.Context {
 	return context.WithValue(ctx, plexTapPreparationKey{}, true)

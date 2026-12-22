@@ -21,6 +21,8 @@ function posterSourceLabel(id: string, fallback: string): string {
       return "TMDB";
     case "tvdb":
       return "TVDB";
+    case "fanart":
+      return "Fanart.tv";
     default:
       return fallback;
   }

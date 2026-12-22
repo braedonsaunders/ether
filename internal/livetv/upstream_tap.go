@@ -1207,14 +1207,14 @@ func (t *upstreamTap) dropReader(rd *tapReader) {
 
 // tapSource names the provider account behind a grant and its connection
 // limit; "" when the input does not belong to a capped source.
-func (s *Service) tapSource(g *inputGrant) (string, int) {
+func (s *Service) tapSource(ctx context.Context, g *inputGrant) (string, int) {
 	if g.login != nil {
 		return g.source + "/login/" + g.login.login, g.login.limit
 	}
 	if g.source == "" {
 		return "", 0
 	}
-	return g.source, s.sourceConnectionLimit(g.source)
+	return g.source, s.sourceConnectionLimit(ctx, g.source)
 }
 
 func (g *inputGrant) setTap(t *upstreamTap) {
@@ -1370,7 +1370,7 @@ func (s *Service) serveTapped(w http.ResponseWriter, r *http.Request, g *inputGr
 		if rng := r.Header.Get("Range"); rng != "" && rng != "bytes=0-" && !steadyTS && !g.finite {
 			return false
 		}
-		source, limit := s.tapSource(g)
+		source, limit := s.tapSource(r.Context(), g)
 		_, headers, mediaHeaders := g.requestScope()
 		var cm *cachedManifest
 		var created bool
@@ -2368,7 +2368,7 @@ func (s *Service) startTapRace(t *upstreamTap, decision tapStallDecision) bool {
 		return false
 	}
 
-	source, limit := s.tapSource(g)
+	source, limit := s.tapSource(g.ctx, g)
 	release, err := s.reserveParallelTapSlot(source, limit)
 	if err != nil {
 		return false
@@ -2838,7 +2838,7 @@ func (s *Service) sniffInputAttempt(ctx context.Context, ss *session, n int, ref
 		}
 		return []byte("<?xml"), "application/dash+xml", nil
 	}
-	source, limit := s.tapSource(g)
+	source, limit := s.tapSource(ctx, g)
 	_, headers, mediaHeaders := g.requestScope()
 	t, cm, created, err := r.taps.acquireOrManifest(g.rootTapKey(raw, headers, mediaHeaders), source, limit, g, func() *cachedManifest {
 		return g.peekManifest(raw)

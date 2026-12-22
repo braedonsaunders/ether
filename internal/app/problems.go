@@ -27,6 +27,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/playback"
 	"github.com/braedonsaunders/ether/internal/plugins"
 	"github.com/braedonsaunders/ether/internal/problems"
+	"github.com/braedonsaunders/ether/internal/service"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -76,6 +77,7 @@ func (a *App) problemsService() *problems.Service {
 			ResolveLibrarySyncNames: a.problemLibrarySyncNames,
 			RunMarker:               filepath.Join(a.opts.DataDir, "problems.running"),
 			Version:                 a.opts.Version,
+			Installation:            service.DetectRestart().Manager,
 			ActivePlays:             a.problemActivePlays,
 			Logger:                  logger.With("component", "problems"),
 		})
@@ -145,11 +147,12 @@ func (a *App) wireProblems() {
 	// The node ID is fixed by now; read it here so the background report
 	// never reads cluster state concurrently with later changes.
 	cacheIssueID := "cache-folder-" + a.cacheNodeID()
-	a.background.Start(func(ctx context.Context) { a.reportCacheStartupIssue(ctx, svc, cacheIssueID) })
-	a.background.Start(func(ctx context.Context) { a.checkDatabaseFolder(ctx, svc) })
+	a.background.Start(originated("cache folder check", func(ctx context.Context) { a.reportCacheStartupIssue(ctx, svc, cacheIssueID) }))
+	a.background.Start(originated("database folder check", func(ctx context.Context) { a.checkDatabaseFolder(ctx, svc) }))
+	a.watchDatabaseReaders(svc)
 	// The monitor runs until shutdown, so finite background work can drain
 	// while it waits for the next scan.
-	a.workers.Start(func(ctx context.Context) { a.watchLibrarySources(ctx, svc) })
+	a.workers.Start(originated("library source watch", func(ctx context.Context) { a.watchLibrarySources(ctx, svc) }))
 	a.closers = append(a.closers, svc.Close)
 	if a.playback != nil {
 		a.closers = append(a.closers, a.playback.Subscribe(a.observeProblemStart))
@@ -243,6 +246,12 @@ func (a *App) optionalStartup(ctx context.Context, id, name string, err error) {
 	if err != nil {
 		a.log.Warn("Optional feature unavailable", "feature", name, "err", err)
 	}
+	// Recording the outcome reads and may write the problem list. During
+	// startup that waits until the server listens.
+	a.listening.afterListening(func() { a.recordOptionalStartup(context.WithoutCancel(ctx), id, name, err) })
+}
+
+func (a *App) recordOptionalStartup(ctx context.Context, id, name string, err error) {
 	svc := a.problemsService()
 	if svc == nil {
 		return
@@ -258,10 +267,16 @@ func (a *App) optionalStartup(ctx context.Context, id, name string, err error) {
 	if a.cfg != nil {
 		reason = diagnostics.TextRedactor(supportSecrets(a.cfg.Read()))(reason)
 	}
+	facts := map[string]string{"reason": reason}
+	if open, err := svc.OpenWith(ctx, problems.TypeOptionalStartup, id, facts); err != nil || open {
+		// Still unavailable for the same reason: the open problem says so
+		// already, and a restart is not a new occurrence to write.
+		return
+	}
 	svc.Report(ctx, problems.Occurrence{
 		Type:    problems.TypeOptionalStartup,
 		Subject: problems.Subject{Kind: "integration", ID: id, Name: name},
-		Facts:   map[string]string{"reason": reason},
+		Facts:   facts,
 	})
 }
 
@@ -308,6 +323,80 @@ func (a *App) checkDatabaseFolder(ctx context.Context, svc *problems.Service) {
 	svc.Recover(ctx, problems.TypeDBSharedFolder, subjectID, "The shared folder is no longer used for the database")
 }
 
+const uhdChannelsSubject = "channels-4k"
+
+// resolveUHDPaused closes that problem once a 4K channel plays again.
+func (a *App) resolveUHDPaused() {
+	svc := a.problemsService()
+	if svc == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	svc.Recover(ctx, problems.TypeLiveUHDPaused, uhdChannelsSubject, "A 4K channel played again")
+}
+
+// reportUHDPaused tells the owner that Live TV holds new channels at 1080p.
+func (a *App) reportUHDPaused(until time.Time) {
+	svc := a.problemsService()
+	if svc == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	svc.Report(ctx, problems.Occurrence{
+		Type:    problems.TypeLiveUHDPaused,
+		Subject: problems.Subject{Kind: "encoder", ID: uhdChannelsSubject, Name: "4K channels"},
+		Detail:  map[string]string{"until": until.UTC().Format(time.RFC3339)},
+	})
+}
+
+// watchDatabaseReaders raises a problem while a reader keeps the built-in
+// database's write-ahead log from being truncated, so background writers
+// wait for it (store.SetWALHoldReporter), and resolves it when they start
+// again. One left open by the last run is resolved at start: no hold
+// outlives its process.
+func (a *App) watchDatabaseReaders(svc *problems.Service) {
+	if store.DialectOf(a.db) != store.SQLite {
+		return
+	}
+	const subjectID = "sqlite-database"
+	var latest atomic.Pointer[store.WALHoldReport]
+	changed := make(chan struct{}, 1)
+	remove := store.SetWALHoldReporter(context.Background(), a.db, func(r store.WALHoldReport) {
+		latest.Store(&r)
+		select {
+		case changed <- struct{}{}:
+		default:
+		}
+	})
+	a.closers = append(a.closers, remove)
+	a.workers.Start(originated("database reader watch", func(ctx context.Context) {
+		svc.Recover(ctx, problems.TypeDatabaseReaderHeld, subjectID, "")
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-changed:
+			}
+			r := latest.Load()
+			if r.Ended {
+				svc.Recover(ctx, problems.TypeDatabaseReaderHeld, subjectID, "")
+				continue
+			}
+			svc.Report(ctx, problems.Occurrence{
+				Type:    problems.TypeDatabaseReaderHeld,
+				Subject: problems.Subject{Kind: "database", ID: subjectID, Name: "Ether"},
+				Detail: map[string]string{
+					"wal":      r.WAL,
+					"walBytes": strconv.FormatInt(r.Bytes, 10),
+					"since":    r.Since.UTC().Format(time.RFC3339),
+				},
+			})
+		}
+	}))
+}
+
 // observeProblemStart reports how long a finished Play took to start, and
 // Plays the viewer gave up on before the picture came up.
 func (a *App) observeProblemStart(ev playback.Event) {
@@ -339,11 +428,11 @@ func (a *App) observeProblemStart(ev playback.Event) {
 		at = time.Now()
 	}
 	// The detector writes to the database; keep that off the playback path.
-	picturedAt := p.Experience.PicturedAt
+	requestedAt, picturedAt := p.Experience.RequestedAt, p.Experience.PicturedAt
 	a.background.Start(func(ctx context.Context) {
 		svc := a.problemsService()
 		svc.ObserveSuccessfulPlay(ctx, device, viewer, title, picturedAt)
-		svc.ObserveStart(ctx, device, viewer, title, took, at)
+		svc.ObserveStart(ctx, device, viewer, title, took, requestedAt, picturedAt, at)
 	})
 }
 

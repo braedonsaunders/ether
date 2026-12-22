@@ -343,8 +343,6 @@ func SourceIDProblem(id string, indexer bool) string {
 	return ""
 }
 
-func (s *Store) DeclaredSources() Config { return clone(s.sources) }
-
 func (c Config) SourceFileLocks() SourceFileLocks {
 	if c.sourceFileLocks == nil {
 		return SourceFileLocks{}

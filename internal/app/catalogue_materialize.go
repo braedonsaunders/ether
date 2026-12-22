@@ -298,11 +298,8 @@ func (a *App) wireCatalogueSourcesWithArr(arrOptions arrCatalogueOptions) {
 		}
 		return nil
 	}
-	// recordError keeps the error for the owner. A first load clears
-	// refreshed so the next use retries; a background refresh leaves the
-	// stored titles serving and retries in the background.
-	recordError := func(parent context.Context, id string, err error, firstLoad bool) {
-		errCtx, cancel := context.WithTimeout(context.WithoutCancel(parent), 5*time.Second)
+	storeError := func(parent context.Context, id string, err error, firstLoad bool) {
+		errCtx, cancel := context.WithTimeout(parent, 5*time.Second)
 		defer cancel()
 		key := core.CatalogueSourceStorageKey(id)
 		if core.IsArrCatalogueSource(id) {
@@ -323,6 +320,20 @@ func (a *App) wireCatalogueSourcesWithArr(arrOptions arrCatalogueOptions) {
 			return
 		}
 		_, _ = a.db.ExecContext(errCtx, `INSERT INTO libraries_catalogue_state(source_id,refreshed,item_count,last_error) VALUES(?,0,0,?) ON CONFLICT(source_id) DO UPDATE SET last_error=excluded.last_error`, key, err.Error())
+	}
+	// recordError keeps the error for the owner. A first load clears
+	// refreshed so the next use retries; a background refresh leaves the
+	// stored titles serving and retries in the background.
+	//
+	// No viewer waits on the error: when a library open found it, it is
+	// stored detached, as a background turn, after the open returns.
+	recordError := func(parent context.Context, id string, err error, firstLoad bool) {
+		if !core.ReadRequest(parent) && store.QueryStatsFrom(parent) == nil {
+			storeError(context.WithoutCancel(parent), id, err, firstLoad)
+			return
+		}
+		detached := store.MaintenanceWrite(store.DetachQueryStats(context.WithoutCancel(parent)))
+		startSync(func() { storeError(detached, id, err, firstLoad) })
 	}
 	readState := func(ctx context.Context, id string) (refreshed int64, limit int) {
 		_ = a.db.QueryRowContext(ctx, `SELECT refreshed,item_limit FROM libraries_catalogue_state WHERE source_id=?`, core.CatalogueSourceStorageKey(id)).Scan(&refreshed, &limit)
@@ -558,7 +569,17 @@ func (a *App) wireCatalogueSourcesWithArr(arrOptions arrCatalogueOptions) {
 				// TheTVDB is refreshed in this open library's context only.
 				// Keep the recorded membership if a refresh fails.
 				if id == string(core.MetadataTVDB) && !force && refreshed > 0 {
-					_ = syncSource(ctx, id, ref, false, false)
+					if core.ReadRequest(ctx) {
+						// Opening a library never writes: the refresh
+						// runs detached while the stored titles serve.
+						startSync(func() {
+							bg, bgCancel := context.WithTimeout(appCtx, 10*time.Minute)
+							defer bgCancel()
+							_ = syncSource(bg, id, ref, false, false)
+						})
+					} else {
+						_ = syncSource(ctx, id, ref, false, false)
+					}
 					result(nil)
 					return
 				}

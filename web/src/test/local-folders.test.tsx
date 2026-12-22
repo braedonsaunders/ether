@@ -1,4 +1,5 @@
-import { fireEvent, screen, within } from "@testing-library/react";
+import { act, fireEvent, screen, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { beforeAll, describe, expect, it } from "vitest";
 import { calls, renderApp, settleUi } from "./harness";
 
@@ -12,6 +13,78 @@ beforeAll(async () => {
 });
 
 describe("Local folders console UI", () => {
+  it("keeps a pasted path through a slow initial listing and previews that path before adding", async () => {
+    const user = userEvent.setup();
+    let finishInitialListing!: () => void;
+    const initialListing = new Promise<void>((resolve) => (finishInitialListing = resolve));
+    const { fake } = renderApp("/libraries", {}, (f) => {
+      const fetch = f.fetch;
+      f.fetch = async (input, init) => {
+        if (String(input).endsWith("/local-folders/folders")) await initialListing;
+        return fetch(input, init);
+      };
+    });
+    fireEvent.click(await screen.findByRole("button", { name: "New library" }, wait));
+    const picker = within(await screen.findByRole("dialog", { name: "New library" }));
+    fireEvent.click(await picker.findByRole("button", { name: "Folder on this server" }));
+    const path = picker.getByRole("textbox", { name: "Go to folder path" });
+    const add = picker.getByRole("button", { name: "Add folder" });
+    expect(add).toBeDisabled();
+    await user.click(path);
+    await user.paste("/fixture/videos");
+    await act(async () => finishInitialListing());
+    expect(path).toHaveValue("/fixture/videos");
+    expect(picker.getByText("Folder path").parentElement).toHaveTextContent("/fixture/videos");
+    fireEvent.click(add);
+    await picker.findByRole("button", { name: "/fixture/videos" }, wait);
+    expect(calls(fake, "POST", "/local-folders/preview").map((call) => call.body)).toEqual([
+      { path: "/fixture/videos" },
+    ]);
+    fireEvent.click(picker.getByRole("button", { name: "Continue" }));
+    fireEvent.click(picker.getByRole("button", { name: /Everything from this source/ }));
+    fireEvent.change(await screen.findByLabelText("Library name"), {
+      target: { value: "Local fixture" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Create library" }));
+    await screen.findByRole("heading", { name: "Local fixture", level: 1 }, wait);
+    expect(
+      calls(fake, "POST", "/libraries").find((call) => call.path === "/libraries")?.body,
+    ).toMatchObject({ folderPaths: ["/fixture/videos"] });
+  });
+
+  it("keeps an explicitly cleared path empty when a previous Enter listing completes", async () => {
+    const user = userEvent.setup();
+    let release!: () => void;
+    const delayed = new Promise<void>((resolve) => (release = resolve));
+    const { fake } = renderApp("/libraries", {}, (f) => {
+      const fetch = f.fetch;
+      f.fetch = async (input, init) => {
+        if (String(input).includes("path=%2Ffixture%2Fslow")) await delayed;
+        return fetch(input, init);
+      };
+    });
+    fireEvent.click(await screen.findByRole("button", { name: "New library" }, wait));
+    const picker = within(await screen.findByRole("dialog", { name: "New library" }));
+    fireEvent.click(await picker.findByRole("button", { name: "Folder on this server" }));
+    await picker.findByRole("list", { name: "Subfolders" }, wait);
+    const path = picker.getByRole("textbox", { name: "Go to folder path" });
+    await user.click(path);
+    await user.paste("/fixture/slow");
+    await user.keyboard("{Enter}");
+    expect(picker.getByRole("button", { name: "Go" })).toBeDisabled();
+    await user.clear(path);
+    await act(async () => release());
+    expect(path).toHaveValue("");
+    expect(picker.getByRole("button", { name: "Add folder" })).toBeDisabled();
+    expect(picker.getByRole("button", { name: "Preview" })).toBeDisabled();
+    expect(calls(fake, "POST", "/local-folders/preview")).toHaveLength(0);
+
+    await user.paste("/srv/media/Movies/");
+    await user.keyboard("{Enter}");
+    await settleUi(() => expect(path).toHaveValue("/srv/media/Movies"));
+    expect(picker.getByRole("button", { name: "Add folder" })).toBeEnabled();
+  });
+
   it("creates a library with TMDB and folders chosen in the same drawer", async () => {
     const { fake } = renderApp("/libraries", { latencyMs: 15 });
     fireEvent.click(await screen.findByRole("button", { name: "New library" }, wait));
@@ -21,8 +94,6 @@ describe("Local folders console UI", () => {
       fireEvent.click(await picker.findByRole("button", { name: "Folder on this server" }));
       await picker.findByRole("list", { name: "Subfolders" }, wait);
       const addFolder = picker.getByRole("button", { name: "Add folder" });
-      // Reopening can show the previous listing before the new request finishes.
-      await settleUi(() => expect(addFolder).toBeEnabled());
       fireEvent.change(picker.getByRole("textbox", { name: "Go to folder path" }), {
         target: { value: path },
       });

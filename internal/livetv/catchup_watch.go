@@ -539,8 +539,10 @@ func (s *Service) pruneSQLiteCatchUpWatch(ctx context.Context, source string, no
 			SELECT 1 FROM livetv_programmes p WHERE p.source_id=` + guideStorageFor("w.guide_source") + ` AND p.channel_id=w.guide_id AND p.start_ms=w.start_ms)`,
 			[]any{source}},
 	} {
+		var pace guideImportPace
 		for {
-			args := append(slices.Clone(where.args), guideImportBatch)
+			limit := pace.rows()
+			args := append(slices.Clone(where.args), limit)
 			rows, err := s.o.DB.QueryContext(ctx, `SELECT rowid FROM livetv_catchup_watch w WHERE `+where.predicate+` LIMIT ?`, args...)
 			if err != nil {
 				return err
@@ -562,11 +564,11 @@ func (s *Service) pruneSQLiteCatchUpWatch(ctx context.Context, source string, no
 				break
 			}
 			marks := strings.TrimSuffix(strings.Repeat("?,", len(ids)), ",")
-			if err := execGuideImportBatch(ctx, s.o.DB, `DELETE FROM livetv_catchup_watch AS w WHERE rowid IN (`+marks+`) AND `+where.predicate,
+			if _, err := pace.exec(ctx, s.o.DB, len(ids), `DELETE FROM livetv_catchup_watch AS w WHERE rowid IN (`+marks+`) AND `+where.predicate,
 				append(ids, where.args...)...); err != nil {
 				return err
 			}
-			if len(ids) < guideImportBatch {
+			if len(ids) < limit {
 				break
 			}
 		}

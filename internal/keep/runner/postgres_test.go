@@ -104,7 +104,7 @@ func TestWakeFromAnotherPostgresNode(t *testing.T) {
 	defer func() { cancel(); wg.Wait() }()
 	sa := keep.NewStore(dbA, nil)
 	sa.SetDatabaseClock(clock.database)
-	ra := Runner{Store: sa, Cluster: a, NewPass: func() Step {
+	ra := Runner{Store: sa, Cluster: a, NewPass: func(*keep.Store) Step {
 		return stepFunc(func(_ context.Context, j keep.Job) Result {
 			ran <- j.ID
 			return Result{Verdict: Matched}
@@ -121,7 +121,7 @@ func TestWakeFromAnotherPostgresNode(t *testing.T) {
 	// The follower's notification hook must be in place before its first
 	// write.
 	ready := make(chan struct{})
-	rb := Runner{Store: sb, Cluster: failingSender{b}, NewPass: func() Step { return nil }, seams: &seams{ready: func() { close(ready) }}}
+	rb := Runner{Store: sb, Cluster: failingSender{b}, NewPass: func(*keep.Store) Step { return nil }, seams: &seams{ready: func() { close(ready) }}}
 	wg.Add(2)
 	go func() { defer wg.Done(); ra.Run(ctx) }()
 	go func() { defer wg.Done(); rb.Run(ctx) }()

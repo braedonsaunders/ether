@@ -45,9 +45,13 @@ func (a *App) buildLiveTV() error {
 	if a.tmdb != nil {
 		imageURL = a.tmdb.ImageURL
 	}
-	svc, err := livetv.New(livetv.Options{CatchUpTitleAdmission: a.catchUpTitleAdmission, WorkAllowed: a.liveTVWorkAllowed, AdmitWork: a.admitLiveTVWork, PlacedVODSearch: a.searchPlacedVOD, PlacedGuide: a.loadPlacedGuide, CheckProfilePIN: func(ctx context.Context, viewer int64, pin core.LivePIN) error {
+	workAllowed, placedGuide := a.liveTVWorkAllowed, a.loadPlacedGuide
+	if a.opts.liveTVGuide != nil {
+		workAllowed, placedGuide = func() bool { return false }, a.opts.liveTVGuide
+	}
+	svc, err := livetv.New(livetv.Options{CatchUpTitleAdmission: a.catchUpTitleAdmission, WorkAllowed: workAllowed, AdmitWork: a.admitLiveTVWork, PlacedVODSearch: a.searchPlacedVOD, PlacedGuide: placedGuide, CheckProfilePIN: func(ctx context.Context, viewer int64, pin core.LivePIN) error {
 		return identity.CheckLivePIN(ctx, a.db, viewer, pin)
-	}, OperatorPolicy: a.cfg.OperatorPolicy(), ActivityChanged: a.onair.SetEnabled, SessionsChanged: a.notifySessionsChanged, SessionExpired: a.liveTVSessionExpired, ObserveSession: func(p *core.PlaySession, ended bool, problem string) {
+	}, OperatorPolicy: a.cfg.OperatorPolicy(), ActivityChanged: a.onair.SetEnabled, SessionsChanged: a.notifySessionsChanged, UHDPaused: a.reportUHDPaused, UHDWorks: a.resolveUHDPaused, SessionExpired: a.liveTVSessionExpired, VelaPlaybackEvent: a.publishVelaDirectLiveEvent, ObserveSession: func(p *core.PlaySession, ended bool, problem string) {
 		if a.stats == nil || p == nil {
 			return
 		}
@@ -77,7 +81,7 @@ func (a *App) buildLiveTV() error {
 		return markers.BreakScanPolicy{DailyBytes: c.BreakScanDailyBytes, ReleaseBytes: c.BreakScanReleaseBytes, LargeReleaseBytes: c.BreakScanLargeReleaseBytes, AllowLarge: c.BreakScanAllowLarge}
 	}}, GuideAI: a.llm, Reels: a.onairReelSnapshot, Graphics: a.onair, InputUser: a.liveTVInputUser, StyleScreens: a.onair.StyleScreens, AudioTrack: a.liveTVAudioTrack, PersonalChanged: func(viewer int64) {
 		a.frontends.notifyLiveLineup(viewer)
-	}, Picker: a.personalize, Watchlist: a.watchlist, State: a.state, Users: a.users, Logger: a.log.With("component", "livetv"), Events: a.eventBus, GuideProvider: &guide.Client{DB: a.db, HTTPClient: egress.Client(egress.CapDirect, 20*time.Second), Token: func() string { return a.cfg.Read().Plex.Token }}, Now: parityClock(), Showcase: parityShowcase(), DB: a.db, Sealer: a.cfg, Catalog: a.catalog, ImageURL: imageURL, Collections: a.collections, Playback: a.playback, Transcoder: tc, Availability: avail, CheckAvailability: func(ctx context.Context, key core.RatingKey) (bool, bool) {
+	}, Picker: a.personalize, Watchlist: a.watchlist, State: a.state, Users: a.users, Logger: a.log.With("component", "livetv"), Events: a.eventBus, GuideProvider: &guide.Client{DB: a.db, HTTPClient: egress.Client(egress.CapDirect, 20*time.Second), Token: func() string { return a.cfg.Read().Plex.Token }}, Now: a.fixtureClock(), Showcase: parityShowcase(), DB: a.db, Sealer: a.cfg, Catalog: a.catalog, ImageURL: imageURL, Collections: a.collections, Playback: a.playback, Transcoder: tc, Availability: avail, CheckAvailability: func(ctx context.Context, key core.RatingKey) (bool, bool) {
 		if a.resolver == nil {
 			return false, false
 		}
@@ -89,7 +93,7 @@ func (a *App) buildLiveTV() error {
 			ctx = a.availability.ChannelCheckContext(ctx)
 		}
 		return a.resolver.CheckChannelAvailability(ctx, title)
-	}, Allowed: a.safety.Allowed, CanPlay: a.safety.CanPlay, ConfirmAdmission: a.safety.ConfirmAdmission, LogoIndexURL: func() string { return a.cfg.Read().LiveTV.LogoIndexURL }, HealthSweepMinutes: func() int { return a.cfg.Read().LiveTV.HealthSweepMinutes }, LatencyProfile: func() string { return a.cfg.Read().LiveTV.LatencyProfile }, Stability: func() string { return a.cfg.Read().LiveTV.Stability }, StreamLimit: func(u *core.User) int { return playback.UserStreamLimit(a.cfg.Read(), a.safety.UserPolicy(u)) }, Warm: func(ctx context.Context, key core.RatingKey, at time.Duration) error {
+	}, Allowed: a.safety.ScheduledAllowedInContext, TitlesRestricted: a.liveTitlesRestricted, CanPlay: a.safety.CanPlay, ConfirmAdmission: a.safety.ConfirmAdmission, LogoIndexURL: func() string { return a.cfg.Read().LiveTV.LogoIndexURL }, HealthSweepMinutes: func() int { return a.cfg.Read().LiveTV.HealthSweepMinutes }, LatencyProfile: func() string { return a.cfg.Read().LiveTV.LatencyProfile }, Stability: func() string { return a.cfg.Read().LiveTV.Stability }, StreamLimit: func(u *core.User) int { return playback.UserStreamLimit(a.cfg.Read(), a.safety.UserPolicy(u)) }, Warm: func(ctx context.Context, key core.RatingKey, at time.Duration) error {
 		if !a.registrar.Status().PlexPass {
 			return core.ErrUnauthorized
 		}
@@ -114,7 +118,11 @@ func (a *App) buildLiveTV() error {
 	})
 	a.subscribeLiveTVConfig(svc)
 	a.onair.SetEnabled(svc.WorkAllowed() && svc.Enabled())
-	a.closers = append(a.closers, a.shutdownCloser("live TV tuners and workers", "live_tv", func() { svc.Close() }))
+	svc.SetBus(a.clusterNode())
+	a.closers = append(a.closers, a.shutdownCloser("live TV tuners and workers", "live_tv", func() {
+		svc.SetBus(nil)
+		svc.Close()
+	}))
 	a.subscribeLiveTVWorker()
 	return nil
 }
@@ -225,4 +233,13 @@ func (a *App) catchUpTitleAdmission(ctx context.Context, viewer *core.User, live
 		filters = append(filters, filter)
 	}
 	return a.catalog.CatchUpTitleAdmission(core.WithCatalogViewer(ctx, viewer), key, filters)
+}
+
+// liveTitlesRestricted reports whether the title policy behind safety.Allowed
+// has rules of u's own that can hide a title the owner would see.
+func (a *App) liveTitlesRestricted(u *core.User) bool {
+	if a.safety != nil && a.safety.RestrictsTitles(u) {
+		return true
+	}
+	return a.catalog != nil && a.catalog.StrictViewer(u)
 }

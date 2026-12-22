@@ -193,7 +193,7 @@ func (b *Broker) StartStream(ctx context.Context, a frontend.SessionAccess, id s
 			return "", core.ErrNotAvailable
 		}
 		if req.ReencodeVideo || req.MaxHeight != nil {
-			if req.ReencodeVideo && a.Protocol != "silo" {
+			if req.ReencodeVideo && a.Protocol != "silo" && a.Protocol != "vela" {
 				return "", core.ErrNotAvailable
 			}
 			return b.replanLive(ctx, viewer, s, req.MaxHeight, req.ReencodeVideo)
@@ -259,7 +259,7 @@ func (b *Broker) StartStream(ctx context.Context, a frontend.SessionAccess, id s
 		// The original file is what the client now plays, whatever the
 		// plan said; say so even if an encoder ran for this session before.
 		ps, _ := b.deps.Playback.Session(s.playID)
-		b.recordPlaybackDecision(s.playID, core.Decision{Kind: core.DecisionDirectPlay, VideoCopy: ps == nil || !ps.Info.AudioOnly(), AudioCopy: true}, req.VelaFileOpening)
+		b.recordPlaybackDecision(ctx, s.playID, core.Decision{Kind: core.DecisionDirectPlay, VideoCopy: ps == nil || !ps.Info.AudioOnly(), AudioCopy: true}, req.VelaFileOpening)
 		// The file URL is an in-memory grant. ServeMedia rechecks the viewer
 		// and the current policy on every byte. The durable delivery row is
 		// published beside that, not in front of the first byte.
@@ -397,7 +397,7 @@ func (b *Broker) StartStream(ctx context.Context, a frontend.SessionAccess, id s
 						entry.UpdatedAt = b.deps.Now()
 						b.bindings.Put(entry)
 					}
-					b.recordPlaybackDecision(s.playID, decision)
+					b.recordPlaybackDecision(ctx, s.playID, decision)
 					if req.StartedDecision != nil {
 						*req.StartedDecision = decision
 					}
@@ -430,7 +430,7 @@ func (b *Broker) StartStream(ctx context.Context, a frontend.SessionAccess, id s
 					b.mu.Unlock()
 				}
 				if entry, ok := b.bindings.Get(id); ok && entry.Started && !req.PrepareOnly {
-					b.recordPlaybackDecision(s.playID, entry.Decision)
+					b.recordPlaybackDecision(ctx, s.playID, entry.Decision)
 					if ps, ok := b.deps.Playback.Session(s.playID); ok && ps != nil {
 						mediaPath = b.openingPath(req, s, ps, hs, entry.Decision.EncodesVideo(ps.Info), adaptive, mediaPath, previousRendition, openingBudget)
 					}
@@ -845,6 +845,9 @@ func (b *Broker) StartStream(ctx context.Context, a frontend.SessionAccess, id s
 	request.TextSubtitleStreams = textSubtitleStreams(protocol, s.caps, ps.Info)
 	remote := b.deps.DistributedHLS
 	distributed := remote != nil && !request.QualityRungs && len(request.TextSubtitleStreams) == 0 && remote.Supports(request)
+	if !distributed {
+		b.logLocalConversion(id, remote, request, true)
+	}
 	var revision string
 	if distributed {
 		revision = sourceRevision(ps)
@@ -1116,7 +1119,7 @@ func (b *Broker) StartStream(ctx context.Context, a frontend.SessionAccess, id s
 	}
 	b.mu.Unlock()
 	if !req.PrepareOnly || s.format != frontend.StreamDirect {
-		b.recordPlaybackDecision(s.playID, dec, openingDecision)
+		b.recordPlaybackDecision(ctx, s.playID, dec, openingDecision)
 	}
 	if b.deliveryWrites != nil {
 		b.queueDeliveryAuthority(s, ps)

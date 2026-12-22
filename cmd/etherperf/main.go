@@ -98,6 +98,7 @@ func runReal(ctx context.Context, args []string) (int, error) {
 	conc := f.Int("concurrency", 8, "concurrent viewers in the concurrent phase")
 	concRounds := f.Int("concurrent-rounds", 2, "rounds per concurrent viewer")
 	background := f.Bool("background", true, "run a phase beside a catalogue-shaped background writer")
+	backgroundSync := f.Int("background-sync", 0, "also run a phase beside a real catalogue sync of this many new titles (etherperf syncbench's list phases, from this process)")
 	only := f.String("clients", "", "comma-separated client names (default all)")
 	stepNames := f.String("steps", "", "comma-separated substrings of step names to replay (default all)")
 	casesFile := f.String("plex-cases", "", "JSON file of named local Plex metadata/postplay paths to replay")
@@ -288,6 +289,18 @@ func runReal(ctx context.Context, args []string) (int, error) {
 		if noWriterLoad {
 			log("busy-writer phase delivered no writer load")
 		}
+	}
+	if *backgroundSync > 0 && *pgURL == "" {
+		log("sync: warm rounds beside a catalogue sync of %d titles", *backgroundSync)
+		report, err := runBackgroundSync(ctx, filepath.Join(data, "ether.db"), *backgroundSync, func(ctx context.Context) {
+			for ctx.Err() == nil {
+				r.Sequential(ctx, "sync", viewers, consoleOnlyOwner(cs))
+			}
+		})
+		if err != nil {
+			return 2, fmt.Errorf("background sync: %w", err)
+		}
+		meta = append(meta, "catalogue-sync phase: "+report)
 	}
 	srv.stop()
 	byTag, _, readErr := perfharness.ReadTrace(trace)

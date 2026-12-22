@@ -193,7 +193,16 @@ func (f *lifecycleAccount) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			_, _ = io.Copy(io.Discard, r.Body)
 			hook(r.Context())
 		}
-		send(`{"status":"success","success":true,"data":{},"value":{}}`)
+		switch f.kind {
+		case "realdebrid":
+			w.WriteHeader(http.StatusNoContent)
+		case "torrin":
+			send(`{"status":"deleted"}`)
+		case "alldebrid":
+			send(`{"status":"success","data":{"message":"Magnet was successfully deleted"}}`)
+		default:
+			send(`{"status":"success","success":true,"data":{},"value":{}}`)
+		}
 		return
 	}
 	if hook, _ := f.onItem.Load().(func(context.Context)); hook != nil && class == "info" &&
@@ -245,7 +254,7 @@ func (f *lifecycleAccount) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		send(`{"download":"https://cdn.example/film","filesize":2000000000}`)
 	case "/v4/magnet/upload":
-		send(`{"status":"success","data":{"magnets":[{"id":77,"ready":false}]}}`)
+		send(`{"status":"success","data":{"magnets":[{"id":77,"hash":%q,"ready":false}]}}`, f.cur())
 	case "/v4.1/magnet/status":
 		code := 1
 		if ready {

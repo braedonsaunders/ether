@@ -68,7 +68,8 @@ export const descriptors: Descriptor<SettingsSchemaMeta>[] = [
                   source: "Listen address",
                 },
                 help: {
-                  source: "0.0.0.0 listens on every network interface.",
+                  source:
+                    "0.0.0.0 means every network. This covers Ether’s main port and the Console port if you set one. Apps such as Jellyfin and Emby use their own ports.",
                 },
                 kind: "text",
               },
@@ -407,7 +408,7 @@ export const descriptors: Descriptor<SettingsSchemaMeta>[] = [
               {
                 help: {
                   source:
-                    "This setting applies to all playback apps. In Auto, an app can play straight from the source to save upload bandwidth or start sooner. Ether does not count this traffic in its bandwidth stats.",
+                    "This setting applies to all playback apps. In Auto, an app can play straight from the source to save upload bandwidth or start sooner. Ether does not count this traffic in its bandwidth stats. TorBox files always play through Ether.",
                 },
                 key: "mediaDelivery",
                 kind: "select",
@@ -1002,11 +1003,12 @@ export const descriptors: Descriptor<SettingsSchemaMeta>[] = [
                 },
                 help: {
                   source:
-                    "How many videos can be converted at once. Leave the default unless several people watch together and the computer struggles.",
+                    "Choose how many videos Ether can convert at once. Automatic uses the hardware test.",
                 },
                 kind: "number",
                 min: 0,
                 step: 1,
+                automaticValue: -1,
               },
               {
                 key: "pauseReleaseMinutes",
@@ -2146,7 +2148,8 @@ export const descriptors: Descriptor<SettingsSchemaMeta>[] = [
                   source: "Listen address",
                 },
                 help: {
-                  source: "0.0.0.0 listens on every network interface.",
+                  source:
+                    "0.0.0.0 means every network. This covers Ether’s main port and the Console port if you set one. Apps such as Jellyfin and Emby use their own ports.",
                 },
                 kind: "text",
               },

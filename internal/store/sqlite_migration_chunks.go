@@ -17,9 +17,32 @@ func migrateSQLiteChunks(ctx context.Context, db *sql.DB, m migration) error {
 	if _, err := db.ExecContext(ctx, createMigrationProgress); err != nil {
 		return err
 	}
+	if m.sqliteFill != nil {
+		if err := runSQLiteFill(ctx, db, m); err != nil {
+			return err
+		}
+	}
 	return runSQLiteMigrationChunks(ctx, db, func() (bool, error) {
 		return migrateSQLiteChunk(ctx, db, m)
 	})
+}
+
+// runSQLiteFill runs a migration's fill (RegisterSQLiteFill) from its beginning
+// to its end, after the chunk that installs the schema.
+func runSQLiteFill(ctx context.Context, db *sql.DB, m migration) (err error) {
+	var begun bool
+	if err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM schema_migration_progress WHERE component=? AND version=? AND cursor<>'')`,
+		m.component, m.version).Scan(&begun); err != nil {
+		return err
+	}
+	if !begun {
+		if done, err := migrateSQLiteChunk(ctx, db, m); err != nil || done {
+			return err
+		}
+	}
+	fill := m.sqliteFill(db)
+	defer func() { err = errors.Join(err, fill.Close()) }()
+	return runSQLiteMigrationChunks(ctx, db, func() (bool, error) { return fill.Next(ctx) })
 }
 
 func migrateSQLiteRepair(ctx context.Context, db *sql.DB, repair *sqliteRepair) error {
@@ -107,9 +130,9 @@ func migrateSQLiteChunkTx(ctx context.Context, tx *sql.Tx, m migration, online b
 			if err := analyseNewIndexes(ctx, tx); err != nil {
 				return false, err
 			}
-		}
-		if err := reloadSQLiteChunkStatistics(ctx, tx); err != nil {
-			return false, err
+			if err := reloadSQLiteChunkStatistics(ctx, tx); err != nil {
+				return false, err
+			}
 		}
 	case next == cursor:
 		return false, fmt.Errorf("chunk did not advance its cursor")

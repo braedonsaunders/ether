@@ -509,19 +509,39 @@ export const entries: Record<string, Explain> = {
     config: "cache.preloadHouseholdScope",
     get summary() {
       return t(
-        "Whose viewing guides the shelf: the owner and Plex Home members, or all active shared viewers.",
+        "Whose viewing guides the shelf: the owner and Plex Home members, all active shared viewers, or viewers you choose.",
       );
     },
     tier: "more",
     get what() {
       return t(
-        "Chooses whose viewing guides the shelf: the owner and Plex Home members, or all active shared viewers.",
+        "Chooses whose viewing guides the shelf: the owner and Plex Home members, all active shared viewers, or specific viewers you tick. Specific viewers suits a household whose members are shared accounts rather than Plex Home profiles.",
       );
     },
     get default() {
       return t("The owner and Plex Home members.");
     },
     related: ["selection-strategy", "household-influence"],
+  },
+  "learn-from-viewers": {
+    get label() {
+      return t("Viewers to learn from");
+    },
+    aliases: ["specific viewers", "chosen viewers", "household members"],
+    config: "cache.preloadHouseholdViewers",
+    get summary() {
+      return t("The viewers whose watching guides the shelf when Learn from is Specific viewers.");
+    },
+    tier: "more",
+    get what() {
+      return t(
+        "When Learn from is Specific viewers, only the ticked viewers' history and in-progress shows choose what is preloaded. Inactive viewers are skipped.",
+      );
+    },
+    get default() {
+      return t("None: tick at least one viewer.");
+    },
+    related: ["learn-from", "selection-strategy"],
   },
   "episode-window-per-show": {
     get label() {

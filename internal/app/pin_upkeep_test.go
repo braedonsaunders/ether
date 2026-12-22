@@ -58,7 +58,7 @@ func (f *upkeepRD) start() string {
 		w.Header().Set("X-Total-Count", strconv.Itoa(n))
 		var rows []map[string]string
 		for i := offset; i < min(n, offset+limit); i++ {
-			rows = append(rows, map[string]string{"id": fmt.Sprintf("%s-%d", key, i), "hash": upkeepHash(i), "status": "downloaded"})
+			rows = append(rows, map[string]string{"id": strconv.Itoa(i + 1), "hash": upkeepHash(i), "status": "downloaded"})
 		}
 		_ = json.NewEncoder(w).Encode(rows)
 	}))

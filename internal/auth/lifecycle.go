@@ -27,12 +27,8 @@ var (
 // plexManaged reports whether r is a Plex viewer managed on plex.tv.
 func (r *row) plexManaged() bool { return !r.IsOwner && r.HasPlex }
 
-type rowQuerier interface {
-	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
-}
-
-func loadRow(ctx context.Context, q rowQuerier, id int64) (*row, error) {
-	r, err := scanRow(q.QueryRowContext(ctx, `SELECT `+userCols+` FROM auth_users WHERE id=?`, id))
+func loadRow(ctx context.Context, db *sql.DB, id int64) (*row, error) {
+	r, err := scanRow(db.QueryRowContext(ctx, `SELECT `+userColumns(ctx, db)+` FROM auth_users WHERE id=?`, id))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, core.ErrNotFound
 	}
@@ -357,7 +353,7 @@ func (s *Service) commitViewerChange(ctx context.Context, cfg *config.Store, cha
 }
 
 func loadLifecycleRow(ctx context.Context, tx *sql.Tx, id int64, db *sql.DB) (*row, error) {
-	r, err := scanRow(tx.QueryRowContext(ctx, `SELECT `+userCols+` FROM auth_users WHERE id=?`+store.ForUpdate(store.DialectOf(db)), id))
+	r, err := scanRow(tx.QueryRowContext(ctx, `SELECT `+userColumns(ctx, db)+` FROM auth_users WHERE id=?`+store.ForUpdate(store.DialectOf(db)), id))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, core.ErrNotFound
 	}

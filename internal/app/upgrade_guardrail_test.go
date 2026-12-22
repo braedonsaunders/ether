@@ -58,6 +58,14 @@ const (
 	guardProgrammes  = 800 // of the Live TV guide
 )
 
+type beta7LibraryCounts struct {
+	movies, shows, pluginItems, programmes int
+}
+
+var guardLibraryCounts = beta7LibraryCounts{
+	movies: guardMovies, shows: guardShows, pluginItems: guardPluginItems, programmes: guardProgrammes,
+}
+
 // The same work may read a few more pages on a larger library: every lookup
 // passes one more level of a deeper tree, and pages come off the free list
 // in a different order. It may not read in proportion to it.
@@ -105,20 +113,16 @@ func TestUpgradeWorkBeforeListeningIsConstant(t *testing.T) {
 // slower for it.
 var upgradeRowWorkAllowed = map[store.Dialect]map[string]string{
 	store.SQLite: {
+		// A unique index follows the order backfill after the server listens.
+		"agent_message_order_index/1 agent_messages":        "a message of the owner's assistant",
+		"agent_message_order_index/1 agent_messages_thread": "a message of the owner's assistant (its index)",
 		"auth/18 auth_removed_plex_tokens":                  "a Plex sign-in that was removed",
-		"episodeorder_home_positions/1 episodeorder_groups": "an episode order someone saved for a show",
 		"keep/3 keep_jobs":                                  "a job of a kept title",
 		"keep/3 keep_jobs_due":                              "a job of a kept title (its index)",
-		"plex_shelf_generations/3 plex_shelf_generations":   "a published Plex shelf",
-		"watchlist_home_page/1 watchlist_items":             "a watchlist entry",
 	},
 	store.Postgres: {
-		"auth/18 auth_removed_plex_tokens":                         "a Plex sign-in that was removed",
-		"catalog_section_hub_commit/2 catalog_section_hub_pending": "what a transaction that is still open has changed",
-		"episodeorder_home_positions/1 episodeorder_groups":        "an episode order someone saved for a show",
-		"keep/3 keep_jobs": "a job of a kept title",
-		"plex_shelf_generations/3 plex_shelf_generations": "a published Plex shelf",
-		"watchlist_home_page/1 watchlist_items":           "a watchlist entry",
+		"auth/18 auth_removed_plex_tokens": "a Plex sign-in that was removed",
+		"keep/3 keep_jobs":                 "a job of a kept title",
 	},
 }
 
@@ -130,15 +134,24 @@ var upgradeCodedReviewed = map[store.Dialect]map[string]string{
 	store.SQLite: {
 		"arr_library_sources/1":             "reads the Arr connections and the libraries they fill",
 		"catalog_child_rating_projection/2": "drops and creates triggers",
+		"catalog_child_rating_projection/3": "creates an empty queue table, and drops and creates triggers",
+		"catalog_search_rank/1":             "reads catalog_search_postings' columns and adds one with a constant default",
 		"catalog_stored_search_lexicon/2":   "creates triggers",
+		"catalog_write_projections/7":       "creates three empty queue tables, and drops and creates triggers",
+		"localmedia_mixed/5":                "creates an empty queue table, and drops and creates triggers",
 		"localmedia_plex_parts/2":           "replaces a view",
+		"localmedia_plex_parts/4":           "creates an empty queue table, reads whether one trigger exists (sqlite_schema), and drops and creates two triggers",
+		"network_index/3":                   "creates an empty queue table, and drops and creates triggers",
 		"pluginitems/88":                    "adds a column to plugin_kinds",
 	},
 	store.Postgres: {
 		"arr_library_sources/1":           "reads the Arr connections and the libraries they fill",
+		"catalog_short_literal/5":         "replaces two functions, reads no rows: ether_literal_prefix_grams_chars is the old body renamed, and ether_literal_prefix_grams gains an ASCII path with the same lexemes, so its GIN indexes stay valid (catalog TestShortLiteralGramsMatchOldBody)",
 		"catalog_stored_search_lexicon/1": "creates the search tables, their functions and their triggers",
 		"catalog_stored_search_lexicon/3": "replaces functions and triggers, and creates two empty tables",
+		"catalog_stored_search_lexicon/4": "sets an option on two functions",
 		"localmedia_plex_parts/2":         "replaces a view",
+		"localmedia_plex_parts/3":         "reads whether one trigger function exists (to_regprocedure), and replaces it",
 		"pluginitems/86":                  "adds a column with a constant default and empties a table this upgrade created",
 		"pluginitems/88":                  "adds a column to plugin_kinds",
 	},
@@ -269,6 +282,15 @@ func TestOnlineBackfillChunksAreBounded(t *testing.T) {
 }
 
 func TestOnlineUpgradeMatchesOfflineUpgrade(t *testing.T) {
+	onlineUpgradeMatchesOffline(t, false)
+}
+
+// The same with every index given by a table swap (store.SwapEveryTable).
+func TestOnlineUpgradeBySwapsMatchesOfflineUpgrade(t *testing.T) {
+	onlineUpgradeMatchesOffline(t, true)
+}
+
+func onlineUpgradeMatchesOffline(t *testing.T, swapped bool) {
 	ctx := context.Background()
 	onlineDir := beta7Library(t, 1)
 	offlineDir := copyDatabase(t, onlineDir)
@@ -277,6 +299,10 @@ func TestOnlineUpgradeMatchesOfflineUpgrade(t *testing.T) {
 	defer online.Close()
 	if !store.OnlineUpgrade(ctx, online).Pending() {
 		t.Fatal("the upgrade left nothing for after listening; the fixture no longer exercises it")
+	}
+	if swapped {
+		store.SwapEveryTable(ctx, online)
+		defer wantTablesSwapped(t, online)
 	}
 	if err := store.FinishOnlineUpgrade(ctx, online); err != nil {
 		t.Fatalf("finish the online upgrade: %v", err)
@@ -397,6 +423,11 @@ func beta7Ceiling(t *testing.T) map[string]int {
 // them.
 func beta7Library(t *testing.T, scale int) string {
 	t.Helper()
+	return beta7LibraryWithCounts(t, scale, guardLibraryCounts)
+}
+
+func beta7LibraryWithCounts(t *testing.T, scale int, counts beta7LibraryCounts) string {
+	t.Helper()
 	built := t.TempDir()
 	ctx := context.Background()
 	db, _, err := store.OpenWith(store.WithMigrationCeiling(ctx, beta7Ceiling(t)),
@@ -404,7 +435,16 @@ func beta7Library(t *testing.T, scale int) string {
 	if err != nil {
 		t.Fatalf("create the beta 7 database: %v", err)
 	}
-	seedBeta7Library(t, db, scale)
+	// Migrations leave out the indexes retired since. Beta 7 had these, and its
+	// date triggers read a show's episodes by them: without, every episode that
+	// is added reads all of them.
+	if _, err := db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS catalog_titles_episode_aired ON catalog_titles(show_key, released_ts DESC) WHERE type='episode' AND release_known=1;
+CREATE INDEX IF NOT EXISTS catalog_titles_season_episode_aired ON catalog_titles(show_key, season, released_ts DESC) WHERE type='episode' AND release_known=1;
+CREATE INDEX IF NOT EXISTS catalog_titles_show ON catalog_titles(show_key, season, episode)`); err != nil {
+		db.Close()
+		t.Fatalf("give the beta 7 database its episode indexes: %v", err)
+	}
+	seedBeta7LibraryRows(t, db, scale, beta7SeedBatch, counts)
 	// Beta 7 gave every table complete planner statistics (planner_statistics/1).
 	if _, err := db.ExecContext(ctx, `PRAGMA analysis_limit=0; ANALYZE;`); err != nil {
 		db.Close()
@@ -437,26 +477,22 @@ func copyDatabase(t *testing.T, from string) string {
 
 func seedBeta7Library(t *testing.T, db *sql.DB, scale int) {
 	t.Helper()
+	seedBeta7LibraryWithBatch(t, db, scale, beta7SeedBatch)
+}
+
+func seedBeta7LibraryWithBatch(t *testing.T, db *sql.DB, scale, batchSize int) {
+	t.Helper()
+	seedBeta7LibraryRows(t, db, scale, batchSize, guardLibraryCounts)
+}
+
+func seedBeta7LibraryRows(t *testing.T, db *sql.DB, scale, batchSize int, counts beta7LibraryCounts) {
+	t.Helper()
 	ctx := context.Background()
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer tx.Rollback()
-	prepare := func(query string) *sql.Stmt {
-		t.Helper()
-		stmt, err := tx.PrepareContext(ctx, query)
-		if err != nil {
-			t.Fatalf("seed: %v\n%s", err, query)
-		}
-		return stmt
-	}
-	exec := func(stmt *sql.Stmt, args ...any) {
-		t.Helper()
-		if _, err := stmt.ExecContext(ctx, args...); err != nil {
-			t.Fatalf("seed: %v (%v)", err, args)
-		}
-	}
 	// Beta 7 ranked every rating on the scale this build uses and said so.
 	if _, err := tx.ExecContext(ctx, `INSERT INTO catalog_meta(k,v) VALUES('content_rating_ranked','3')
 		ON CONFLICT(k) DO UPDATE SET v=excluded.v`); err != nil {
@@ -477,54 +513,20 @@ func seedBeta7Library(t *testing.T, db *sql.DB, scale int) {
 		return title, original
 	}
 
-	title := prepare(`INSERT INTO catalog_titles
-		(key,type,tmdb_id,show_key,show_tmdb,season,episode,title,original_title,sort_title,summary,year,released_ts,
-		 content_rating,content_rating_rank,browsable,added_at)
-		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
-	add := func(key core.RatingKey, kind string, tmdb int64, show core.RatingKey, showTMDB int64, season, episode, n int, rating string, browsable int) {
-		text, original := name(n)
-		exec(title, int64(key), kind, tmdb, int64(show), showTMDB, season, episode, text, original, strings.ToLower(text),
-			"A "+kind+" called "+original+".", 1950+n%75, int64(315532800+n*86400),
-			rating, int(contentrating.LevelOf(rating)), browsable, int64(1700000000+n))
-	}
-	for i := 1; i <= guardMovies*scale; i++ {
-		add(core.MovieKey(int64(i)), "movie", int64(i), 0, 0, 0, 0, i, ratings[i%len(ratings)], 1)
-	}
-	// A server refreshes its planner statistics as its catalogue grows
-	// (Catalog.RunPlannerStats). Without any, SQLite takes an index that
-	// every episode shares to be as selective as a show's own, and the
-	// triggers that keep a show's and a season's dates can read every aired
-	// episode for each new title. The first shows tell the planner enough
-	// to plan the rest as a server would.
-	const statisticsAfterShows = 100
-	for i := 1; i <= guardShows*scale; i++ {
-		show := core.ShowKey(int64(i))
-		add(show, "show", int64(i), 0, 0, 0, 0, i, ratings[i%len(ratings)], 1)
-		// Beta 7 stored no rank on a season or an episode without a rating
-		// of its own; the rating projection gives them their show's.
-		add(core.SeasonKey(int64(i), 1), "season", 0, show, int64(i), 1, 0, i, "", 0)
-		for e := 1; e <= guardEpisodes; e++ {
-			add(core.EpisodeKey(int64(i), 1, e), "episode", 0, show, int64(i), 1, e, i*10+e, "", 0)
-		}
-		if i == statisticsAfterShows {
-			if _, err := tx.ExecContext(ctx, `PRAGMA analysis_limit=0; ANALYZE catalog_titles;`); err != nil {
-				t.Fatalf("seed: %v", err)
-			}
-		}
-	}
+	seedBeta7Titles(t, ctx, tx, counts.movies*scale, counts.shows*scale, batchSize, ratings, name)
 
-	item := prepare(`INSERT INTO plugin_items
+	item := newBeta7SeedInsert(t, ctx, tx, batchSize, `plugin_items
 		(item_ref,seq,plugin_id,kind_key,library_id,external_id,level,title,sort_title,year,released,rating_level,fields,
-		 added_at,updated_at,seen_at)
-		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
-	field := prepare(`INSERT INTO plugin_item_fields(item_ref,field,v_text,v_int,v_real) VALUES (?,?,?,?,0)`)
-	member := prepare(`INSERT INTO plugin_item_members(item_ref,position,member_ref) VALUES (?,?,?)`)
-	tally := prepare(`INSERT INTO plugin_facet_number_count(library_id,level,kind,field,bucket,cnt,search_label) VALUES (?,?,?,?,?,?,?)`)
+		 added_at,updated_at,seen_at)`, 16)
+	field := newBeta7SeedInsert(t, ctx, tx, batchSize, `plugin_item_fields(item_ref,field,v_text,v_int,v_real)`, 5)
+	member := newBeta7SeedInsert(t, ctx, tx, batchSize, `plugin_item_members(item_ref,position,member_ref)`, 3)
+	tally := newBeta7SeedInsert(t, ctx, tx, batchSize, `plugin_facet_number_count(library_id,level,kind,field,bucket,cnt,search_label)`, 7)
 	genres := []string{"Drama", "Comédie", "Mystery", "Western", "Noir", "Ciencia ficción", "Romance", "Thriller"}
 	// Fixed-width ids keep the references in the order they were added.
 	ref := func(n int) string { return string(core.NewItemRef("fixture", "film", fmt.Sprintf("%07d", n))) }
 	const library = 7
-	for n := 1; n <= guardPluginItems*scale; n++ {
+	lastItem := counts.pluginItems * scale
+	for n := 1; n <= lastItem; n++ {
 		text, _ := name(n)
 		first, second := genres[n%len(genres)], genres[(n+3)%len(genres)]
 		fields, err := json.Marshal(map[string]any{"genres": []string{first, second}, "studio": "Studio " + words[n%len(words)]})
@@ -532,25 +534,34 @@ func seedBeta7Library(t *testing.T, db *sql.DB, scale int) {
 			t.Fatal(err)
 		}
 		added := int64(1700000000 + n)
-		exec(item, ref(n), n, "fixture", "film", library, fmt.Sprintf("%07d", n), "movie", text, strings.ToLower(text),
+		itemRef := ref(n)
+		item.add(itemRef, n, "fixture", "film", library, fmt.Sprintf("%07d", n), "movie", text, strings.ToLower(text),
 			1950+n%75, int64(315532800+n*86400), n%5, string(fields), added, added, added)
-		exec(field, ref(n), "genre", first, 0)
-		exec(field, ref(n), "genre", second, 0)
-		exec(field, ref(n), "runtime", "", 60+n%120)
+		field.add(itemRef, "genre", first, 0, 0)
+		field.add(itemRef, "genre", second, 0, 0)
+		field.add(itemRef, "runtime", "", 60+n%120, 0)
 		if n%3 == 0 {
-			exec(member, ref(n), 0, ref(n-1))
-			exec(member, ref(n), 1, ref(n-2))
+			member.add(itemRef, 0, ref(n-1))
+			member.add(itemRef, 1, ref(n-2))
 		}
-		exec(tally, library, "movie", "int", "budget", n, 1+n%3, strconv.Itoa(n))
+		tally.add(library, "movie", "int", "budget", n, 1+n%3, strconv.Itoa(n))
+		if n%batchSize == 0 || n == lastItem {
+			// The legacy field triggers look up the item. Insert the items
+			// first, then write fields, list members and budget tallies in order.
+			item.flush()
+			field.flush()
+			member.flush()
+			tally.flush()
+		}
 	}
 
 	// A Live TV guide. Its programmes are stored as a guide import writes
 	// them: what a migration reads of one is in its data.
-	programme := prepare(`INSERT INTO livetv_programmes(source_id,channel_id,start_ms,end_ms,data) VALUES (?,?,?,?,?)`)
+	programme := newBeta7SeedInsert(t, ctx, tx, batchSize, `livetv_programmes(source_id,channel_id,start_ms,end_ms,data)`, 5)
 	kinds := []string{"episode", "movie", ""}
 	shelves := []string{"Sports", "News", "Kids", "Film", "Series", "Documentary"}
 	const halfHour = 30 * 60 * 1000
-	for n := 1; n <= guardProgrammes*scale; n++ {
+	for n := 1; n <= counts.programmes*scale; n++ {
 		text, _ := name(n)
 		data, err := json.Marshal(map[string]any{"item": map[string]any{
 			"title": text, "mediaType": kinds[n%len(kinds)], "rating": ratings[n%len(ratings)],
@@ -560,10 +571,151 @@ func seedBeta7Library(t *testing.T, db *sql.DB, scale int) {
 			t.Fatal(err)
 		}
 		start := int64(1700000000000) + int64(n)*halfHour
-		exec(programme, "guide", fmt.Sprintf("channel-%02d", n%40), start, start+halfHour, string(data))
+		programme.add("guide", fmt.Sprintf("channel-%02d", n%40), start, start+halfHour, string(data))
+		if n%batchSize == 0 {
+			programme.flush()
+		}
 	}
+	programme.flush()
 	if err := tx.Commit(); err != nil {
 		t.Fatalf("seed: %v", err)
+	}
+}
+
+// Batches let SQLite reuse its trigger frames within a statement. Every
+// insert still runs the legacy schema's row triggers and constraints.
+const beta7SeedBatch = 48
+
+type beta7SeedInsert struct {
+	t         *testing.T
+	ctx       context.Context
+	tx        *sql.Tx
+	target    string
+	tuple     string
+	columns   int
+	batchSize int
+	args      []any
+}
+
+func newBeta7SeedInsert(t *testing.T, ctx context.Context, tx *sql.Tx, batchSize int, target string, columns int) *beta7SeedInsert {
+	return &beta7SeedInsert{
+		t: t, ctx: ctx, tx: tx, target: target, tuple: "(" + store.Placeholders(columns) + ")",
+		columns: columns, batchSize: batchSize, args: make([]any, 0, batchSize*columns),
+	}
+}
+
+func (b *beta7SeedInsert) add(args ...any) {
+	b.args = append(b.args, args...)
+}
+
+func (b *beta7SeedInsert) flush() {
+	b.t.Helper()
+	for args := range store.Chunks(b.args, b.batchSize*b.columns) {
+		rows := len(args) / b.columns
+		query := "INSERT INTO " + b.target + " VALUES " + strings.Repeat(b.tuple+",", rows-1) + b.tuple
+		if _, err := b.tx.ExecContext(b.ctx, query, args...); err != nil {
+			b.t.Fatalf("seed beta 7 %s at %v (%d rows): %v", b.target, args[0], rows, err)
+		}
+	}
+	b.args = b.args[:0]
+}
+
+func seedBeta7Titles(t *testing.T, ctx context.Context, tx *sql.Tx, movies, shows, batchSize int, ratings []string, name func(int) (string, string)) {
+	t.Helper()
+	titles := newBeta7SeedInsert(t, ctx, tx, batchSize, `catalog_titles
+		(key,type,tmdb_id,show_key,show_tmdb,season,episode,title,original_title,sort_title,summary,year,released_ts,
+		 content_rating,content_rating_rank,browsable,added_at)`, 17)
+	add := func(key core.RatingKey, kind string, tmdb int64, show core.RatingKey, showTMDB int64, season, episode, n int, rating string, browsable int) {
+		text, original := name(n)
+		titles.add(int64(key), kind, tmdb, int64(show), showTMDB, season, episode, text, original, strings.ToLower(text),
+			"A "+kind+" called "+original+".", 1950+n%75, int64(315532800+n*86400),
+			rating, int(contentrating.LevelOf(rating)), browsable, int64(1700000000+n))
+		if len(titles.args) == batchSize*titles.columns {
+			titles.flush()
+		}
+	}
+	for i := 1; i <= movies; i++ {
+		add(core.MovieKey(int64(i)), "movie", int64(i), 0, 0, 0, 0, i, ratings[i%len(ratings)], 1)
+	}
+	// Give the planner real statistics once the first shows are in so
+	// the date triggers can choose the per-show episode indexes.
+	const statisticsAfterShows = 100
+	for i := 1; i <= shows; i++ {
+		show := core.ShowKey(int64(i))
+		add(show, "show", int64(i), 0, 0, 0, 0, i, ratings[i%len(ratings)], 1)
+		// Beta 7 stored no rank on a season or an episode without a rating
+		// of its own; the rating projection gives them their show's.
+		add(core.SeasonKey(int64(i), 1), "season", 0, show, int64(i), 1, 0, i, "", 0)
+		for e := 1; e <= guardEpisodes; e++ {
+			add(core.EpisodeKey(int64(i), 1, e), "episode", 0, show, int64(i), 1, e, i*10+e, "", 0)
+		}
+		if i == statisticsAfterShows {
+			titles.flush()
+			if _, err := tx.ExecContext(ctx, `PRAGMA analysis_limit=0; ANALYZE catalog_titles;`); err != nil {
+				t.Fatalf("analyse beta 7 titles while seeding: %v", err)
+			}
+		}
+	}
+	titles.flush()
+}
+
+func TestUpgradeBeta7SeedBatchMatchesSingleRowInserts(t *testing.T) {
+	ctx := context.Background()
+	ceiling := beta7Ceiling(t)
+	open := func() *sql.DB {
+		t.Helper()
+		db, _, err := store.OpenWith(store.WithMigrationCeiling(ctx, ceiling),
+			store.Options{DataDir: t.TempDir(), Logger: quietLog(), DeferPlannerStats: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { db.Close() })
+		return db
+	}
+	single, batched := open(), open()
+	seedBeta7LibraryWithBatch(t, single, 1, 1)
+	seedBeta7Library(t, batched, 1)
+
+	var count int
+	if err := batched.QueryRowContext(ctx, `SELECT count(*) FROM catalog_titles`).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if want := guardMovies + guardShows*(2+guardEpisodes); count != want {
+		t.Errorf("batched seed has %d titles, want %d", count, want)
+	}
+	const fixtureCounts = `SELECT (SELECT count(*) FROM plugin_items),
+		(SELECT count(*) FROM plugin_item_fields),
+		(SELECT count(*) FROM plugin_item_members),
+		(SELECT count(*) FROM plugin_facet_number_count WHERE library_id=7 AND level='movie' AND kind='int' AND field='budget'),
+		(SELECT count(*) FROM livetv_programmes)`
+	wantCounts := fmt.Sprintf("%d|%d|%d|%d|%d|\n",
+		guardPluginItems, 3*guardPluginItems, 2*(guardPluginItems/3), guardPluginItems, guardProgrammes)
+	if got := queryLines(t, batched, fixtureCounts); got != wantCounts {
+		t.Errorf("batched seed counts (items, fields, members, budget tallies, programmes) = %s, want %s",
+			strings.TrimSpace(got), strings.TrimSpace(wantCounts))
+	}
+	for _, query := range []string{
+		`SELECT type,name,tbl_name,sql FROM sqlite_schema ORDER BY type,name`,
+		`SELECT name,seq FROM sqlite_sequence ORDER BY name`,
+		`SELECT tbl,idx,stat FROM sqlite_stat1 WHERE tbl='catalog_titles' ORDER BY idx`,
+		`SELECT * FROM catalog_titles ORDER BY key`,
+		`SELECT * FROM catalog_show_episodes ORDER BY show_key`,
+		`SELECT * FROM catalog_episode_library_parent ORDER BY show_key`,
+		`SELECT rowid FROM catalog_titles_fts WHERE catalog_titles_fts MATCH 'lan' ORDER BY rowid`,
+		`SELECT * FROM plugin_items ORDER BY seq`,
+		`SELECT * FROM plugin_item_fields ORDER BY item_ref,field,v_text,v_int`,
+		`SELECT * FROM plugin_item_members ORDER BY item_ref,position`,
+		`SELECT * FROM plugin_facet_number_member ORDER BY item_ref,field,kind,bucket`,
+		`SELECT * FROM plugin_facet_number_count ORDER BY library_id,level,kind,field,bucket`,
+		`SELECT * FROM plugin_facet_number_block ORDER BY library_id,level,kind,field,frequency,start_key`,
+		`SELECT rowid,* FROM livetv_programmes ORDER BY source_id,channel_id,start_ms`,
+	} {
+		if got, want := queryLines(t, batched, query), queryLines(t, single, query); got != want {
+			t.Errorf("batched and single-row beta 7 fixtures differ for %q", query)
+		}
+	}
+	if violations := queryLines(t, batched, `PRAGMA foreign_key_check`); violations != "" {
+		t.Errorf("batched beta 7 fixture has foreign key violations:\n%s", violations)
 	}
 }
 
@@ -934,6 +1086,9 @@ func upgradedSchema(t *testing.T, db *sql.DB) map[string]string {
 		if err := rows.Scan(&kind, &name, &table, &statement); err != nil {
 			t.Fatal(err)
 		}
+		// SQLite quotes the names of an FTS table's own tables one way when it
+		// creates them and another when it renames them.
+		statement = strings.ReplaceAll(statement, "'"+name+"'", name)
 		schema[kind+" "+name] = table + ": " + strings.ReplaceAll(schemaSpace.ReplaceAllString(statement, " "), `"`, "")
 	}
 	if err := rows.Err(); err != nil {

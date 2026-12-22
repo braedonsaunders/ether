@@ -70,7 +70,7 @@ func (s *Service) appendSearchProjection(ctx context.Context, q SearchQuery, whe
 		if err != nil {
 			return err
 		}
-		predicate, bind := pluginTitleRequestPredicate(store.DialectOf(s.db), BrowseQuery{TitleFilter: q.TitleFilter}, rec.Decl)
+		predicate, bind := pluginTitleRequestPredicate(store.DialectOf(s.db), BrowseQuery{TitleFilter: q.TitleFilter}, rec.Decl, s.titleGenresIndexed(ctx))
 		if predicate != "" {
 			where.WriteString(" AND (" + predicate + ")")
 			*args = append(*args, bind...)

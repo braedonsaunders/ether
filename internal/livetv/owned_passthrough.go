@@ -73,9 +73,9 @@ func (l *ownedLease) close() {
 
 var errNeedsRelay = errors.New("livetv: provider variants need the relay")
 
-func (s *Service) acquirePassthrough(ss *session) *ownedLease {
+func (s *Service) acquirePassthrough(ctx context.Context, ss *session) *ownedLease {
 	c := ss.info.Channel
-	capped := ss.ephemeral || s.sourceConnectionLimit(providerSourceID(c, ss.inputSource)) > 0
+	capped := ss.ephemeral || s.sourceConnectionLimit(ctx, providerSourceID(c, ss.inputSource)) > 0
 	key := c.ID
 	if !capped {
 		// A capped provider account gets one timeline per channel, whatever

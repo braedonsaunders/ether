@@ -72,6 +72,7 @@ type rawItem struct {
 	size                                 int64
 	grabs                                int
 	subs                                 []string
+	audioLangs                           []string
 	password                             bool
 	private                              bool
 	category                             int
@@ -174,8 +175,9 @@ func (r rawItem) toRelease(indexer string) core.Release {
 		GUID: r.guid, GUIDAttr: refetch, Indexer: indexer, Name: name, NZBURL: nzbURL,
 		Size: r.size, EnclosureLength: length, PubDate: pub, UsenetDate: usenetDate, Poster: strings.TrimSpace(r.poster),
 		Grabs: r.grabs, Password: r.password, Category: r.category,
-		IndexerSubtitles: r.subs,
-		TitleIDs:         r.ids,
+		IndexerSubtitles:      r.subs,
+		IndexerAudioLanguages: r.audioLangs,
+		TitleIDs:              r.ids,
 	}
 	// The id keeps its original link-first input so stored releases, pins and
 	// cached NZBs keep their ids.
@@ -188,6 +190,9 @@ func (r rawItem) toRelease(indexer string) core.Release {
 	if name != "" {
 		rel.Info = releaseparse.Parse(name)
 	}
+	// The indexer's stated audio languages rank alongside languages the
+	// title names; probed tracks still replace both during selection.
+	rel.Info.Languages = releaseparse.MergeStatedAudio(rel.Info, r.audioLangs)
 	rel.Seeders, rel.Peers, rel.FileCount = r.seeders, r.peers, r.files
 	rel.DebridCached = r.debridCached
 	magnet := r.magnet
@@ -380,12 +385,12 @@ func (r *rawItem) applyElement(name, value string) {
 	}
 }
 
-// subtitleLanguages reads a Newznab "subs" value. Indexers separate the
-// languages with commas, semicolons, slashes or " - " and write names or ISO
-// codes ("English, French", "eng - spa"); anything that is not a language
-// ("None", "Yes") is dropped. ISO 639-2 codes are folded by releaseparse via
-// langtag.ParseBCP47.
-func subtitleLanguages(val string) []string {
+// attrLanguages reads a Newznab language list ("subs", "language").
+// Indexers separate the languages with commas, semicolons, slashes or " - "
+// and write names or ISO codes ("English, French", "eng - spa"); anything
+// that is not a language ("None", "Yes", "Multi") is dropped. ISO 639-2
+// codes ("ger", "deu") are folded by releaseparse via langtag.ParseBCP47.
+func attrLanguages(val string) []string {
 	fields := strings.FieldsFunc(strings.ReplaceAll(val, " - ", ","), func(r rune) bool {
 		return r == ',' || r == ';' || r == '/' || r == '|'
 	})
@@ -417,15 +422,10 @@ func applyAttr(r *rawItem, name, val string) {
 	case "indexerid":
 		r.originID = val
 	case "subs", "subtitles":
-		for _, l := range subtitleLanguages(val) {
-			dup := false
-			for _, have := range r.subs {
-				dup = dup || have == l
-			}
-			if !dup {
-				r.subs = append(r.subs, l)
-			}
-		}
+		r.subs = appendLanguages(r.subs, attrLanguages(val))
+	case "language", "languages":
+		// Audio languages; an item repeats the attribute once per language.
+		r.audioLangs = appendLanguages(r.audioLangs, attrLanguages(val))
 	case "imdb", "imdbid":
 		v := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(val)), "tt")
 		if n, err := strconv.ParseInt(v, 10, 64); err == nil && n > 0 && len(v) <= 10 {
@@ -486,6 +486,16 @@ func applyAttr(r *rawItem, name, val string) {
 			}
 		}
 	}
+}
+
+// appendLanguages adds the languages list does not already hold.
+func appendLanguages(list, langs []string) []string {
+	for _, l := range langs {
+		if !slices.Contains(list, l) {
+			list = append(list, l)
+		}
+	}
+	return list
 }
 
 // cachedOnKinds maps the Torznab cachedon codes to debrid kinds.

@@ -132,6 +132,7 @@ type BrokerDeps struct {
 	// ViewerVideoTranscodingOff is the per-viewer form of VideoTranscodingOff.
 	ViewerVideoTranscodingOff func(*core.Viewer) bool
 	OnTimeline                func(*core.Viewer, core.RatingKey, time.Duration, time.Duration, string)
+	OnTimelineContext         func(context.Context, *core.Viewer, core.RatingKey, time.Duration, time.Duration, string)
 	Events                    *EventBus
 	DomainEvents              *events.Bus
 	OnEventError              func(error)
@@ -139,11 +140,14 @@ type BrokerDeps struct {
 	// only; the callback receives no media, identity or client-supplied data.
 	OnProfileDiagnostic func(ProfileDiagnostic)
 	// SourceMarkers returns a complete marker set for the exact source revision.
-	SourceMarkers       func(context.Context, *core.Viewer, core.RatingKey, string, core.MediaInfo) ([]frontend.Marker, bool, error)
-	OpenSubtitle        func(string, string) (io.ReadCloser, string, error)
-	OpenSubtitleFrom    func(string, string, string) (io.ReadCloser, string, error)
-	OpenStartupSubtitle func(string, string, string) (io.ReadCloser, string, error)
-	ExtractSubtitle     func(context.Context, string, int, string, io.Writer) error
+	SourceMarkers           func(context.Context, *core.Viewer, core.RatingKey, string, core.MediaInfo) ([]frontend.Marker, bool, error)
+	OpenSubtitle            func(string, string) (io.ReadCloser, string, error)
+	OpenSubtitleFrom        func(string, string, string) (io.ReadCloser, string, error)
+	OpenStartupSubtitle     func(string, string, string) (io.ReadCloser, string, error)
+	OpenPreparedSubtitle    func(context.Context, *core.PlaySession, string, string) (io.ReadCloser, string, error)
+	StartPreparedSubtitle   func(playID, revision, id string)
+	MatchesPreparedSubtitle func(*core.PlaySession, string) bool
+	ExtractSubtitle         func(context.Context, string, int, string, io.Writer) error
 	// Trickplay is borrowed from the runtime owner (internal/trickplay/owner.go).
 	// It is the same provider Plex uses. The broker releases its own leases;
 	// only the runtime owner may Close the provider.
@@ -323,18 +327,22 @@ type Broker struct {
 	timelineCancel   context.CancelFunc
 	timelineDone     chan struct{}
 
-	previews             map[string]previewSession
-	shortMediaMu         sync.Mutex
-	shortMedia           map[string]shortMediaDelivery
-	endedPreviews        map[string]endedPreview
-	previewPreparations  map[previewSlot]*previewPreparation
-	previewWG            sync.WaitGroup
-	autoSubtitleWG       sync.WaitGroup
-	autoSubtitleRunning  int
-	sampleLimit          int
-	deps                 BrokerDeps
-	startSlots           chan struct{}
-	shutdownTimeout      time.Duration
+	previews            map[string]previewSession
+	shortMediaMu        sync.Mutex
+	shortMedia          map[string]shortMediaDelivery
+	endedPreviews       map[string]endedPreview
+	previewPreparations map[previewSlot]*previewPreparation
+	previewWG           sync.WaitGroup
+	autoSubtitleWG      sync.WaitGroup
+	autoSubtitleRunning int
+	sampleLimit         int
+	deps                BrokerDeps
+	startSlots          chan struct{}
+	shutdownTimeout     time.Duration
+	// life ends when Close's shutdown ends. Writes that must outlive the
+	// request that started them, but never the broker, are bounded by it.
+	life                 context.Context
+	endLife              context.CancelFunc
 	mu                   sync.Mutex
 	plans                map[string]brokerPlan
 	openingGuidePreviews map[string]*openingGuidePreview
@@ -406,7 +414,7 @@ type Broker struct {
 }
 
 func NewBroker(d BrokerDeps) (*Broker, error) {
-	if d.Lookup == nil || d.Playback == nil || d.ActiveViewer == nil || d.Events == nil || d.CanPlay == nil || d.BitrateLimit == nil || d.Progress == nil || d.OnTimeline == nil {
+	if d.Lookup == nil || d.Playback == nil || d.ActiveViewer == nil || d.Events == nil || d.CanPlay == nil || d.BitrateLimit == nil || d.Progress == nil || (d.OnTimeline == nil && d.OnTimelineContext == nil) {
 		return nil, errors.New("sessions: missing required dependency")
 	}
 	if d.Now == nil {
@@ -450,15 +458,17 @@ func NewBroker(d BrokerDeps) (*Broker, error) {
 		go func() { defer close(b.historyDone); b.runSourceHistory(ctx) }()
 	}
 
+	b.life, b.endLife = context.WithCancel(context.Background())
 	if remote, ok := b.deps.DistributedHLS.(neutralControl); ok {
 		if err := remote.BindNeutralControl(b.neutralControl); err != nil {
 			return nil, err
 		}
 	}
 	if d.DB != nil && d.Cluster == nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		wal, err := store.SQLiteWAL(ctx, d.DB)
-		cancel()
+		// Wait for the journal mode however long a busy database takes to
+		// answer: it is one pragma, and a broker that gave up after a fixed
+		// time would fail the server's start on a slow disk.
+		wal, err := store.SQLiteWAL(context.Background(), d.DB)
 		if err != nil {
 			b.Close(context.Background())
 			return nil, err
@@ -1295,7 +1305,7 @@ func (b *Broker) plan(ctx context.Context, req frontend.PlanRequest, play bool) 
 		ps, err = b.prepareSurface(prepareCtx, playback, v, req.Item, req.Caps, release, prepareExact)
 		if err != nil && !errors.Is(err, core.ErrPrepareSlow) && allowListedLookup && !req.Intent.KeepVersion && prepareExact && versionHandle != "" && !autoRelease && !core.IsAutoVersionSelector(selector) {
 			offered = b.listedVersionOffer(req.Item, release, versionDeliveryFacts(chosen, offered))
-			audio := ""
+			audio := req.Intent.AudioLanguage
 			if track, _ := selectedOfferedAudio(&req.Intent, offered.PlaybackFacts()); track != nil {
 				audio = track.Language
 			}
@@ -1447,7 +1457,7 @@ func (b *Broker) plan(ctx context.Context, req frontend.PlanRequest, play bool) 
 			}
 		}
 	}
-	b.clearRememberedSDRViewport(&req.Intent.Options, ps.Resolution, title, v.ID)
+	b.clearRememberedSDRViewport(ctx, &req.Intent.Options, ps.Resolution, title, v.ID)
 	admission := versionAdmission{caps: req.Caps, opts: req.Intent.Options}
 	// A later switch to Auto uses the viewport declared on the original request.
 	admission.opts.SDRViewportMaxWidth = viewportWidth
@@ -1473,7 +1483,9 @@ func (b *Broker) plan(ctx context.Context, req frontend.PlanRequest, play bool) 
 	if ps.Resolution != nil {
 		fulfilled = ps.Resolution.VersionSelector
 	}
-	applyLanguageSlotAudio(&req.Intent, ps.Info, fulfilled, chosenID, selector, req.Version)
+	if pickedLanguageTrack(req.Intent, ps.Info) < 0 {
+		applyLanguageSlotAudio(&req.Intent, ps.Info, fulfilled, chosenID, selector, req.Version)
+	}
 	if err := b.selectPlanTracks(ctx, &req, title, ps); err != nil {
 		return frontend.PlayPlan{}, err
 	}
@@ -1775,6 +1787,17 @@ func (b *Broker) Open(ctx context.Context, req frontend.OpenRequest) (openedSess
 		}
 		return frontend.Session{}, core.ErrNotAvailable
 	}
+	if req.Protocol == "plex" && p.external && core.PlexDecisionHEAD(ctx) {
+		id := p.request.Intent.ClientSessionID
+		unlockID, err := b.gates.Acquire(ctx, "broker/external/"+id)
+		if err != nil {
+			return frontend.Session{}, err
+		}
+		defer unlockID()
+		p.uploadReservation.Release()
+		probe, _, err := b.reusePlexSession(ctx, v, req, p, ps, id)
+		return probe, err
+	}
 	if reused, ok := b.reuseDirectFileSession(v, req, p, ps); ok {
 		// The deferred release drops the plan's own source reference; the
 		// kept session holds its own.
@@ -1922,6 +1945,7 @@ func (b *Broker) Open(ctx context.Context, req frontend.OpenRequest) (openedSess
 	}
 	s.uploadReservation = p.uploadReservation
 	s.uploadReservation.Update(plannedUploadDemand(ps.Info, p.decision), ps.ID, planLifetime)
+	startedEvent := activePlaybackEvent("SessionStarted", s, nil)
 	b.sessions[id] = s
 	if trackSource {
 		b.startSourceHistoryLocked(s, openedSource)
@@ -1955,9 +1979,9 @@ func (b *Broker) Open(ctx context.Context, req frontend.OpenRequest) (openedSess
 	if b.cluster != nil {
 		b.cluster.ownershipChanged(ctx)
 	}
-	b.publish(ctx, sessionEvent("SessionStarted", session, nil))
+	b.publish(ctx, startedEvent)
 	if b.deps.Logger != nil {
-		b.deps.Logger.Info("session open timing",
+		b.deps.Logger.InfoContext(ctx, "session open timing",
 			"protocol", string(req.Protocol),
 			"session", id,
 			"decision", string(p.decision.Kind),
@@ -2376,7 +2400,7 @@ func (b *Broker) Report(ctx context.Context, a frontend.SessionAccess, id string
 			if playback, ok := b.deps.Playback.(interface{ NotePlayerFailure(string) }); ok {
 				playback.NotePlayerFailure(s.playID)
 			}
-		} else {
+		} else if !s.live {
 			// An error report can still echo "playing" from the attempt
 			// that just failed. Let the next valid sample confirm playback.
 			return nil
@@ -2388,6 +2412,7 @@ func (b *Broker) Report(ctx context.Context, a frontend.SessionAccess, id string
 				TouchLiveSession(context.Context, *core.Viewer, string) error
 			}); ok {
 				liveCtx := core.WithLiveApp(ctx, string(s.public.Protocol))
+				liveCtx = core.WithVelaLivePlayback(liveCtx, core.VelaLivePlayback{State: t.State, Position: t.Position, Sequence: t.Sequence})
 				if t.AudioShaping != nil {
 					liveCtx = core.WithLiveAudioShaping(liveCtx, &core.LiveAudioShapingReport{State: *t.AudioShaping, Sequence: t.Sequence})
 				}
@@ -2397,7 +2422,7 @@ func (b *Broker) Report(ctx context.Context, a frontend.SessionAccess, id string
 				}
 			}
 		}
-		b.publish(ctx, sessionEvent("SessionUpdated", s.public, &t))
+		b.publish(ctx, activePlaybackEvent("SessionUpdated", s, &t))
 		if t.State == "stopped" {
 			return b.stopLocked(ctx, s)
 		}
@@ -2520,6 +2545,7 @@ func (b *Broker) Report(ctx context.Context, a frontend.SessionAccess, id string
 	}
 	if s.public.Protocol != "vela" {
 		b.applyTimelineEffects(ctx, s, v, t)
+		b.publish(ctx, activePlaybackEvent("SessionUpdated", s, &t))
 	} else {
 		b.enqueueTimelineEffect(s, v, t, notify)
 		reserved = false
@@ -2568,9 +2594,7 @@ func (b *Broker) recordItemTimeline(ctx context.Context, a frontend.SessionAcces
 	} else if progress, ok := b.deps.Playback.(core.PlaybackTimeline); ok {
 		progress.PlaybackProgress(viewer.ID, clientKey(a.Protocol, a.Device), item, t.Position, t.State)
 	}
-	if b.deps.OnTimeline != nil {
-		b.deps.OnTimeline(viewer, item, t.Position, t.Duration, t.State)
-	}
+	b.onTimeline(ctx, viewer, item, *t)
 	return nil
 }
 
@@ -2777,9 +2801,7 @@ func (b *Broker) ReportProgress(ctx context.Context, a frontend.SessionAccess, i
 	} else if progress, ok := b.deps.Playback.(core.PlaybackTimeline); ok {
 		progress.PlaybackProgress(viewer.ID, a.Device.ID, item, t.Position, t.State)
 	}
-	if b.deps.OnTimeline != nil {
-		b.deps.OnTimeline(viewer, item, t.Position, t.Duration, t.State)
-	}
+	b.onTimeline(ctx, viewer, item, t)
 	return nil
 }
 func (b *Broker) Stop(ctx context.Context, a frontend.SessionAccess, id string) error {
@@ -2835,8 +2857,19 @@ func (b *Broker) Stop(ctx context.Context, a frontend.SessionAccess, id string) 
 	if viewer.ID != s.public.ViewerID {
 		viewer, err = b.deps.ActiveViewer(ctx, s.public.ViewerID)
 	}
-	if err == nil && viewer != nil && !s.live && s.format != "" && !b.owners.StaleFor(s.ownerSurface(), s.public.ViewerID, s.clientID, s.public.Item, s.playbackID) && b.currentMediaPolicy(ctx, viewer, s) {
-		b.recordSourceHistory(ctx, s)
+	if err == nil && viewer != nil && !s.live && !b.owners.StaleFor(s.ownerSurface(), s.public.ViewerID, s.clientID, s.public.Item, s.playbackID) {
+		if s.format != "" {
+			if b.currentMediaPolicy(ctx, viewer, s) {
+				b.recordSourceHistory(ctx, s)
+			}
+		} else if stop := a.DecisionStop; stop != nil && !a.Owner && s.public.Protocol == "plex" &&
+			(stop.PlaybackID != "" || stop.SourceID != "") &&
+			(stop.PlaybackID == "" || stop.PlaybackID == s.playbackID) &&
+			(stop.SourceID == "" || stop.SourceID == s.playID) {
+			if tracks, ok := b.Playback().(frontend.PlaybackDecisionTracks); ok && b.currentMediaPolicy(ctx, viewer, s) {
+				tracks.RememberStoppedDecisionTracks(ctx, s.playID, s.public.ID, s.playbackID)
+			}
+		}
 	}
 	return b.stopLocked(ctx, s)
 }
@@ -2867,7 +2900,13 @@ func (b *Broker) forwardStop(ctx context.Context, a frontend.SessionAccess, id s
 		if a.Item != 0 && a.Item != r.session.Item {
 			return nil
 		}
-		payload, err := json.Marshal(remoteStop{Node: r.node, ID: id, ActorID: v.ID, DeviceID: a.Device.ID, Protocol: a.Protocol, Owner: owner, Item: a.Item})
+		var decisionStop *frontend.StoppedDecisionSource
+		if stop := a.DecisionStop; stop != nil && r.sourceID != "" &&
+			(stop.SourceID == "" || stop.SourceID == r.sourceID) &&
+			(stop.PlaybackID == "" || stop.PlaybackID == r.session.ClientSessionID) {
+			decisionStop = &frontend.StoppedDecisionSource{PlaybackID: r.session.ClientSessionID, SourceID: r.sourceID}
+		}
+		payload, err := json.Marshal(remoteStop{Node: r.node, ID: id, ActorID: v.ID, DeviceID: a.Device.ID, Protocol: a.Protocol, Owner: owner, Item: a.Item, DecisionStop: decisionStop})
 		if err != nil {
 			return err
 		}
@@ -2953,7 +2992,7 @@ func (b *Broker) stopSessionLocked(ctx context.Context, s *brokerSession, retire
 		}
 		b.settleRetirement(context.WithoutCancel(ctx), s, err == nil)
 		b.cleanupSampleReceipt(ctx, s)
-		b.publish(ctx, sessionEvent("SessionStopped", s.public, nil))
+		b.publish(ctx, activePlaybackEvent("SessionStopped", s, nil))
 		return err
 	}
 	// A superseded playback may share the replacement's source.
@@ -2966,7 +3005,7 @@ func (b *Broker) stopSessionLocked(ctx context.Context, s *brokerSession, retire
 	// Receipt retirement must follow encoder release. The queue may have
 	// closed during shutdown, when cleanup can fall back to the writer.
 	b.cleanupSampleReceipt(ctx, s)
-	b.publish(ctx, sessionEvent("SessionStopped", s.public, nil))
+	b.publish(ctx, activePlaybackEvent("SessionStopped", s, nil))
 	return nil
 }
 
@@ -3166,6 +3205,9 @@ func (b *Broker) Close(ctx context.Context) {
 	// canceled; bound the cleanup so an unresponsive gate cannot block forever.
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), b.shutdownTimeout)
 	defer cancel()
+	if b.endLife != nil {
+		context.AfterFunc(cleanupCtx, b.endLife)
+	}
 	if timelineDone != nil {
 		select {
 		case <-timelineDone:
@@ -3217,6 +3259,14 @@ func (b *Broker) Close(ctx context.Context) {
 	if firstClose && b.cluster != nil {
 		b.cluster.close()
 	}
+}
+
+// lifetime is the broker's own context; see Broker.life.
+func (b *Broker) lifetime() context.Context {
+	if b.life == nil {
+		return context.Background()
+	}
+	return b.life
 }
 
 func queueClose[K comparable, V any](q *store.Outbox[K, V]) func(context.Context) error {

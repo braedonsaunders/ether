@@ -34,8 +34,30 @@ const (
 	coldTVQueuePlayProbeWait = time.Second
 )
 
-func usesSharedSubtitleProbe(pr *Request) bool {
-	return plexMobileOrTVBedrockClient(pr) && !plexFireTV(pr) && !googleTVStreamer(pr)
+// Fire TV 2026.24.1 uses the queue's audio row in the player even when
+// /decision later returns real tracks. Only use a shared preparation when
+// playback can validate the same pick against the eventual playback profile.
+func (s *Server) androidTrackPicker(pr *Request) bool {
+	if plexAndroidClient(pr) {
+		return true
+	}
+	if pr == nil || !strings.EqualFold(pr.Product, "Plex for Amazon FireTV") {
+		return false
+	}
+	_, ok := s.playback().(plexPlayHeaderProber)
+	return ok
+}
+
+func (s *Server) usesSharedSubtitleProbe(pr *Request) bool {
+	if googleTVStreamer(pr) {
+		// Profile-less queues need a pick that /decision can validate.
+		_, ok := s.playback().(plexPlayHeaderProber)
+		return ok
+	}
+	if plexFireTV(pr) {
+		return s.androidTrackPicker(pr)
+	}
+	return plexMobileOrTVBedrockClient(pr)
 }
 
 func plexFireTV(pr *Request) bool {
@@ -126,7 +148,8 @@ func (s *Server) probePlayIntent(ctx context.Context, pr *Request, t *frontend.T
 		return true
 	}
 	_, _, exact := s.mediaInfoWithSource(ctx, pr, t)
-	if !exact && googleTVStreamer(pr) && (play == nil || pr.ProfileExtra == "") {
+	sharedTracks := s.usesSharedSubtitleProbe(pr)
+	if !exact && !sharedTracks && googleTVStreamer(pr) && (play == nil || pr.ProfileExtra == "") {
 		return s.joinActivePrepare(ctx, pr, t)
 	}
 	caps := s.clientCapsForKey(pr, t.Key)
@@ -152,11 +175,15 @@ func (s *Server) probePlayIntent(ctx context.Context, pr *Request, t *frontend.T
 		caps = preferFireTVSource(caps)
 	}
 	wait := queuePlayProbeWait
-	sharedTracks := usesSharedSubtitleProbe(pr)
-	if !sharedTracks && plexMobileOrTVBedrockClient(pr) {
+	if _, canShare := s.playback().(plexPlayHeaderProber); sharedTracks && canShare {
+		// Plex can freeze the track menu before it asks for a decision.
+		// Keep the selected queue and metadata on the same file lookup
+		// through validation. An earlier caller deadline still wins.
+		wait = frontend.SelectedSourcePreparationTimeout
+	} else if !sharedTracks && plexMobileOrTVBedrockClient(pr) {
 		wait = playIntentProbeWait
 	}
-	if !exact && (plexFireTV(pr) || googleTVStreamer(pr)) {
+	if !exact && !sharedTracks && (plexFireTV(pr) || googleTVStreamer(pr)) {
 		wait = coldTVQueuePlayProbeWait
 	}
 	deadline := s.queueProbeWaits.deadline(queueProbeKey{pr.User.ID, pr.ClientID, itemID}, time.Now(), wait)
@@ -186,10 +213,21 @@ func (s *Server) probePlayIntent(ctx context.Context, pr *Request, t *frontend.T
 		default:
 			return false
 		}
+	} else if sharedTracks && s.androidTrackPicker(pr) {
+		// Cached tracks can describe a source the decision is replacing.
+		// On a queue reread, join the existing preparation without starting
+		// one from an otherwise complete row.
+		prober, canJoin := s.playback().(plexPlayHeaderProber)
+		observer, canObserve := s.playback().(activePrepareObserver)
+		if canJoin && canObserve && observer.HasActivePrepare(pr.User, t.Key, caps) {
+			autoProbe = func(c context.Context) error {
+				return prober.ProbePlexPlayHeaders(frontend.WithQueuePlayProbe(c), pr.User, t.Key, caps, "", false)
+			}
+		}
 	}
 	versionTail := playIntentVersionWait
-	if plexAndroidClient(pr) {
-		versionTail = optionalPlexReadBudget
+	if s.androidTrackPicker(pr) {
+		versionTail = outsideJoinWait
 	}
 	s.runPlayIntentProbes(probeCtx, pr, t, autoProbe, playIntentProbeWait, versionTail)
 	return true
@@ -223,7 +261,7 @@ func (s *Server) joinActivePrepare(ctx context.Context, pr *Request, t *frontend
 	if !obs.HasActivePrepare(pr.User, t.Key, caps) {
 		return false
 	}
-	probeCtx, cancel := context.WithTimeout(ctx, optionalPlexReadBudget)
+	probeCtx, cancel := context.WithTimeout(ctx, outsideJoinWait)
 	defer cancel()
 	switch prober := s.playback().(type) {
 	case plexPlayHeaderProber:
@@ -252,7 +290,7 @@ func (s *Server) playIntentFirstPlay(ctx, reqCtx context.Context, pr *Request, t
 	if reqCtx == nil {
 		reqCtx = ctx
 	}
-	sharedTracks := usesSharedSubtitleProbe(pr)
+	sharedTracks := s.usesSharedSubtitleProbe(pr)
 	if !sharedTracks && s.joinActivePrepare(reqCtx, pr, t) {
 		return true
 	}
@@ -273,7 +311,7 @@ func (s *Server) playIntentFirstPlay(ctx, reqCtx context.Context, pr *Request, t
 				// Join its preparation or the decision within the same window.
 				key := queueProbeKey{pr.User.ID, pr.ClientID, itemID}
 				done := s.queueProbeWaits.creationDone(key)
-				deadline := s.queueProbeWaits.deadline(key, time.Now(), queuePlayProbeWait)
+				deadline := s.queueProbeWaits.deadline(key, time.Now(), frontend.SelectedSourcePreparationTimeout)
 				probeCtx, cancel := context.WithDeadline(reqCtx, deadline)
 				defer cancel()
 				probeCtx = frontend.WithQueuePlayProbe(probeCtx)

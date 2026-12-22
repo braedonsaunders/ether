@@ -45,11 +45,11 @@ func (m *Manager) PlaybackProgressAction(userID int64, clientID string, key core
 	m.mu.Unlock()
 	watching := viewingSession(sessions)
 	if state == "stopped" {
-		m.applyPlaybackProgressWithAction(sessions, watching, position, state, false, userAction, nil)
+		m.applyPlaybackProgressWithAction(sessions, watching, position, state, false, userAction, false, nil)
 	} else if watching != nil {
 		// An item report has no source identity. Give it to the current
 		// delivery only, so an older release or a plan cannot inherit its lease.
-		m.applyPlaybackProgressWithAction([]*session{watching}, watching, position, state, false, userAction, nil)
+		m.applyPlaybackProgressWithAction([]*session{watching}, watching, position, state, false, userAction, false, nil)
 	}
 }
 
@@ -61,7 +61,15 @@ func (m *Manager) PlaybackSessionProgress(id string, position time.Duration, sta
 
 func (m *Manager) PlaybackSessionProgressAction(id string, position time.Duration, state string, userAction bool) {
 	if s := m.lookup(id); s != nil {
-		m.applyPlaybackProgressWithAction([]*session{s}, s, position, state, false, userAction, nil)
+		m.applyPlaybackProgressWithAction([]*session{s}, s, position, state, false, userAction, false, nil)
+	}
+}
+
+// PlexSessionProgress keeps rejected playheads out of the startup estimate
+// while handling the report's playback state as usual.
+func (m *Manager) PlexSessionProgress(id string, position time.Duration, state string, userAction, rejectStartProgress bool) {
+	if s := m.lookup(id); s != nil {
+		m.applyPlaybackProgressWithAction([]*session{s}, s, position, state, false, userAction, rejectStartProgress, nil)
 	}
 }
 
@@ -73,15 +81,15 @@ func (m *Manager) JellyfinSessionProgress(id string, position time.Duration, sta
 
 func (m *Manager) JellyfinSessionProgressAction(id string, position time.Duration, state string, started bool, userAction bool) {
 	if s := m.lookup(id); s != nil {
-		m.applyPlaybackProgressWithAction([]*session{s}, s, position, state, started, userAction, nil)
+		m.applyPlaybackProgressWithAction([]*session{s}, s, position, state, started, userAction, false, nil)
 	}
 }
 
 func (m *Manager) applyPlaybackProgress(sessions []*session, watching *session, position time.Duration, state string, started bool, adapter *adapterTimelineReport) {
-	m.applyPlaybackProgressWithAction(sessions, watching, position, state, started, false, adapter)
+	m.applyPlaybackProgressWithAction(sessions, watching, position, state, started, false, false, adapter)
 }
 
-func (m *Manager) applyPlaybackProgressWithAction(sessions []*session, watching *session, position time.Duration, state string, started bool, userAction bool, adapter *adapterTimelineReport) {
+func (m *Manager) applyPlaybackProgressWithAction(sessions []*session, watching *session, position time.Duration, state string, started, userAction, rejectStartProgress bool, adapter *adapterTimelineReport) {
 	now := m.now()
 	for _, s := range sessions {
 		s.mu.Lock()
@@ -120,6 +128,9 @@ func (m *Manager) applyPlaybackProgressWithAction(sessions []*session, watching 
 				s.exp.observeJellyfinStart(now, newPos, state, started, s.startupMediaDeliveredLocked(), prevState == "playing")
 			}
 			s.observeRedirectPictureLocked(now)
+			if s.exp.pictureAt.IsZero() && rejectStartProgress {
+				s.exp.plexStartUncertain = true
+			}
 			s.exp.observe(now, !s.caps.InferBuffering && s.caps.Protocol != "jellyfin", newPos, state)
 		}
 		s.observeViewing(now, newPos, state, s == watching)
@@ -150,9 +161,10 @@ func (m *Manager) applyPlaybackProgressWithAction(sessions []*session, watching 
 		if state == "paused" && s.cur != nil {
 			pausedRelease = s.cur.releaseID()
 		}
+		reserve := s.reserveRequestLocked(position, state)
 		s.mu.Unlock()
 		if redirectGen != nil {
-			m.recordDeliveredRelease(s, redirectGen)
+			m.recordDeliveredRelease(context.Background(), s, redirectGen)
 		}
 		if s == watching && prevState == "playing" && newPos > prevPos && (state == "playing" || state == "stopped") {
 			m.queueVideoLoudness(s, prevPos, newPos)
@@ -161,12 +173,15 @@ func (m *Manager) applyPlaybackProgressWithAction(sessions []*session, watching 
 		m.observeProgressDomainEvents(s, prevState, prevPausedAt, prevPos, prevProgressAt, state, newPos, now)
 		m.noteTimelineStall(s, now)
 		m.observeTimelineStall(s, now, nil, playbackSpeedEvidence{})
+		if stateChanged && s.caps.Protocol == "vela" && state == "playing" {
+			m.reg.poke()
+		}
 		if stateChanged || adapter != nil {
 			m.emitEvent("progress", s, nil)
 		}
 		m.startSubtitleCheck(s)
 		m.noteCause(pausedRelease, core.CacheCausePaused)
-		m.maintainReserve(s, position, state)
+		m.maintainReserve(s, reserve)
 	}
 	if (state == "stopped" || state == "paused") && len(sessions) > 0 {
 		m.reg.poke()

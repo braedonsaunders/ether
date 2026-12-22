@@ -26,6 +26,7 @@ type Command struct {
 	// must not miss its segment deadline because the host is busy.
 	Background          bool
 	PreviewPriority     bool
+	channelWork         bool // charged by the channel ledger, not as on-demand work
 	hardwareLoad        hardwareLoad
 	hardwareDevice      string
 	hardwareTry         bool

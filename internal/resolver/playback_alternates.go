@@ -240,7 +240,7 @@ func (s *Service) preparedHDRRefresh(ctx context.Context, req core.ResolveReques
 	if !ok || !cached.serves(search) || !s.now().Before(cached.expires) || s.now().Sub(cached.refreshed) < freshReleaseCooloff {
 		return nil, false
 	}
-	probe, probed := s.probedMediaFor(prepared.Release)
+	probe, probed := s.probedMediaIn(ctx, prepared.Release)
 	caps, _ := devicePlaybackCaps(req.Client, 0, false)
 	hybrid := hasHybridDolbyVision(prepared.Release.Name, probe, probed)
 	if deviceRangeFit(prepared.Release, req.Title, caps, probe, probed, profile, hybrid) >= want {

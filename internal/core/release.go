@@ -225,6 +225,7 @@ type Release struct {
 	// PlaybackPluginName is set by the host for sources opened through a
 	// content plugin. It is separate from release discovery and indexer data.
 	PlaybackPluginName string `json:"-"`
+	KindAllowStereo    bool   `json:"-"` // This selected plugin source opted into compatible automatic 3D playback.
 	// PlaybackProvider is the actual debrid account, when known at playback.
 	PlaybackProvider string `json:"-"`
 	// PlaybackHTTPHost is the link authority for plugin sources that keep the URL separately.
@@ -254,6 +255,13 @@ type Release struct {
 	// release (the Newznab "subs" attribute), as release language names.
 	// Empty means the indexer said nothing, not that there are none (additive).
 	IndexerSubtitles []string `json:"indexerSubtitles,omitempty"`
+	// IndexerAudioLanguages are the audio languages the indexer states for
+	// the release (repeated Newznab "language" attributes), as release
+	// language names. The feed parser also merges them into Info.Languages,
+	// so they rank like languages named in the release title; languages
+	// verified from the file's own tracks replace both. Subtitle languages
+	// stay in IndexerSubtitles. Empty means the indexer said nothing (additive).
+	IndexerAudioLanguages []string `json:"indexerAudioLanguages,omitempty"`
 }
 
 // GrantedLocalFile identifies direct media from a native local file
@@ -288,6 +296,10 @@ type AddonSubtitle struct {
 	Language  string `json:"language"`
 	Reference string `json:"reference"`
 	Forced    bool   `json:"forced,omitempty"`
+	// Label is the track name to show; empty lets clients name the language.
+	Label string `json:"label,omitempty"`
+	// Codec is the file's format ("srt" or "webvtt"); empty is SubRip.
+	Codec string `json:"codec,omitempty"`
 }
 
 // DeliveryOrigin is the fallback delivery label when the source reports none.
@@ -304,6 +316,23 @@ func (r Release) DeliveryOrigin() string {
 		return "HTTP"
 	case "direct":
 		return r.Indexer
+	}
+	return ""
+}
+
+const (
+	PlaybackSourceUsenet  = "usenet"
+	PlaybackSourceTorrent = "torrent"
+)
+
+// PlaybackSourceKind identifies the release transport for play history.
+// A debrid service can deliver either kind, so a service name is insufficient.
+func (r Release) PlaybackSourceKind() string {
+	switch {
+	case r.Protocol == ProtocolTorrent || r.TorrentInfoHash() != "":
+		return PlaybackSourceTorrent
+	case (r.Protocol == ProtocolUsenet && r.DeliveryOrigin() == "Usenet") || strings.HasPrefix(r.GUID, "nzb:"):
+		return PlaybackSourceUsenet
 	}
 	return ""
 }

@@ -1,6 +1,7 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -240,17 +241,27 @@ func installPerfMatrixVelaCatalogue(ctx context.Context, a *App, viewer perfharn
 		{ID: "track-2", Level: "track", Title: "Fixture soundtrack 2", Playable: true, Released: 1577836800, Recording: "isrc:USAAA2600001", Fields: map[string]json.RawMessage{"genre": json.RawMessage(`"Drama"`), "contentRating": json.RawMessage(`"G"`)}},
 	}
 	if len(sweepFactor) != 0 {
-		const dramaTracks = 100
+		// The mounted Console artwork route reads a blob scoped to this
+		// installed kind's library. Both sweep sizes use the same track.
+		ref, err := mgr.HostFor(rec.ID).CachePut(ctx, core.PluginLibraryKey(rec.ID, "music"), "sweep-track-cover.jpg", bytes.NewReader(artwork))
+		if err != nil {
+			return fmt.Errorf("stocking sweep plugin artwork: %w", err)
+		}
+		items[0].Art = []core.KindArtRef{{Role: "poster", BlobRef: ref}}
+
+		// 100 tracks for each step of the sweep factor: one in ten Drama,
+		// the rest Classical. Both sizes hold the same two genres in the
+		// same proportions, so the library shows the same genre shelves at
+		// each size and only their counts scale.
+		const tracks, dramaTracks = 100, 10
 		classical := map[string]json.RawMessage{
 			"genre": json.RawMessage(`"Classical"`), "contentRating": json.RawMessage(`"G"`),
 		}
-		for i := 2; i < dramaTracks*sweepFactor[0]; i++ {
+		for i := 2; i < tracks*sweepFactor[0]; i++ {
 			item := items[1]
 			item.ID = fmt.Sprintf("sweep-track-%04d", i)
 			item.Title = fmt.Sprintf("Sweep track %04d", i)
-			if i >= dramaTracks {
-				// Keep the same Drama shelf while growing the music library.
-				// Otherwise cloning one track makes a narrow facet broad.
+			if i >= dramaTracks*sweepFactor[0] {
 				item.Fields = classical
 			}
 			items = append(items, item)

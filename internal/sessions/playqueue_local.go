@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/perftrace"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -110,7 +111,7 @@ func (s *PlayQueues) expireLocalQueues(cutoff int64) {
 		return op.rev > 0 && op.updated < cutoff
 	})
 	if pending == 0 {
-		ctx, cancel := context.WithTimeout(context.Background(), localPlayQueueWriteTimeout)
+		ctx, cancel := context.WithTimeout(perftrace.WithOrigin(context.Background(), "plex play queue expiry"), localPlayQueueWriteTimeout)
 		defer cancel()
 		expired, err := hasExpiredPlayQueues(ctx, s.localDB, cutoff)
 		if err == nil && !expired {

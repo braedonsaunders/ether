@@ -97,7 +97,7 @@ func (s *Service) localPersonalItemAllowed(ctx context.Context, v *core.User, it
 	if !allowedLib {
 		return false
 	}
-	return TitleAllowed(s.d.Visibility.Policy, v, &item.Title)
+	return TitleAllowedContext(ctx, s.d.Visibility.Policy, v, &item.Title)
 }
 
 func (s *Service) localPersonalItem(ctx context.Context, v *core.User, key core.RatingKey) (LocalPersonalItem, error) {
@@ -204,7 +204,7 @@ func (s *Service) localPersonalAncestors(ctx context.Context, v *core.User, key 
 		return nil, err
 	}
 	for i := range items {
-		if !TitleAllowed(s.d.Visibility.Policy, v, &items[i]) {
+		if !TitleAllowedContext(ctx, s.d.Visibility.Policy, v, &items[i]) {
 			return nil, core.ErrNotFound
 		}
 	}
@@ -306,7 +306,7 @@ func (s *Service) pageAndFilterPersonal(ctx context.Context, v *core.User, lib c
 		}
 		kept := page.Items[:0]
 		for i := range page.Items {
-			if TitleAllowed(s.d.Visibility.Policy, v, &page.Items[i]) {
+			if TitleAllowedContext(ctx, s.d.Visibility.Policy, v, &page.Items[i]) {
 				kept = append(kept, page.Items[i])
 			}
 		}
@@ -352,7 +352,7 @@ func (s *Service) pageAndFilterPersonal(ctx context.Context, v *core.User, lib c
 			return core.Page{}, err
 		}
 		for _, item := range page.Items {
-			if !TitleAllowed(s.d.Visibility.Policy, v, &item) {
+			if !TitleAllowedContext(ctx, s.d.Visibility.Policy, v, &item) {
 				continue
 			}
 			ok, err := s.matchesUserQuery(ctx, v, item, check)

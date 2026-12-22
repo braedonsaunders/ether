@@ -27,6 +27,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/clientnet"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/requestlog"
+	"github.com/braedonsaunders/ether/internal/logredact"
 	"github.com/braedonsaunders/ether/internal/sockerr"
 )
 
@@ -52,6 +53,11 @@ type frontendListeners struct {
 	discovery            *sharedDiscovery
 	discoveryEndpoint    func(context.Context, frontend.Protocol, netip.AddrPort) (string, error)
 	ephemeralPorts       bool
+	// listen, when set, opens dedicated listeners in place of net.Listen
+	// (Options.fixtureListen).
+	listen func(network, address string) (net.Listener, error)
+	// keep, when set, keeps the ports bound across an in-place App swap.
+	keep *listenerKeeper
 }
 type runningFrontend struct {
 	unauthorized            *requestlog.UnauthorizedSummary
@@ -152,7 +158,16 @@ func (m *frontendListeners) start(ctx context.Context, id frontend.Protocol) err
 			spec.Address = "127.0.0.1:0"
 		}
 		var ln net.Listener
-		ln, err = listenFrontend(id, spec.Address)
+		bind := net.Listen
+		if m.listen != nil {
+			bind = m.listen
+		}
+		if m.keep != nil {
+			address := spec.Address
+			ln, err = m.keep.listen(id, address, func() (net.Listener, error) { return listenFrontendWith(id, address, bind) })
+		} else {
+			ln, err = listenFrontendWith(id, spec.Address, bind)
+		}
 		if err != nil {
 			break
 		}
@@ -299,6 +314,9 @@ func (m *frontendListeners) sharedHandlerOn(path string, listener frontend.Proto
 	}
 	if instance, ok := m.registry.Instance(chosen); ok {
 		if listener != "" {
+			if matcher, ok := instance.(frontend.DedicatedSharedRouteMatcher); ok && !matcher.MatchesDedicatedSharedRoute(path) {
+				return nil
+			}
 			// Dedicated client URLs are rooted at this origin.
 			matchedPrefix = ""
 		}
@@ -439,12 +457,9 @@ func (m *frontendListeners) close(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
-// listenFrontend falls back only when a protocol's default port is busy; a
+// listenFrontendWith binds address with listen (net.Listen, or a test
+// fixture's). It falls back only when a protocol's default port is busy; a
 // custom port remains explicit. Plex retains its historical 32450-32459 range.
-func listenFrontend(id frontend.Protocol, address string) (net.Listener, error) {
-	return listenFrontendWith(id, address, net.Listen)
-}
-
 func listenFrontendWith(id frontend.Protocol, address string, listen func(string, string) (net.Listener, error)) (net.Listener, error) {
 	ln, err := listen("tcp", address)
 	if err == nil || !sockerr.IsAddrInUse(err) {
@@ -739,7 +754,7 @@ func (m *frontendListeners) observeTraffic(id frontend.Protocol, mountPrefix str
 				// Errors only: 304 revalidations and redirects are normal. Path only:
 				// query strings carry tokens. Infuse 503s were silent
 				// because this wrapper used to count 401s and ignore the rest.
-				m.log.Warn("frontend response", "frontend", id, "method", r.Method, "route", r.URL.Path, "status", status, "reason", recorder.reason())
+				m.log.Warn("frontend response", "frontend", id, "method", r.Method, "route", logredact.String(r.URL.Path), "status", status, "reason", recorder.reason())
 			}
 		} else {
 			ww := middleware.NewWrapResponseWriter(w, r.ProtoMajor)

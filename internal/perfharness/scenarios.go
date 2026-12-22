@@ -53,8 +53,9 @@ type Step struct {
 	// fills. The gate checks the bound instead of comparing scales.
 	RowsBound int
 	// WritesBound overrides protocol allowances, including an explicit zero.
-	WritesBound *int64
-	ColdHome    bool
+	WritesBound         *int64
+	ColdHome            bool
+	requiredSectionHubs int // exact complete shelf count, with the ordinary cache key
 	// Export marks a step whose response is the whole library by design
 	// (an IPTV app's VOD list): its work grows with what it renders, so
 	// the gate compares work per response byte instead of per request.
@@ -74,6 +75,9 @@ type Step struct {
 	sweepVariant   string
 	sweepSkip      string
 	OwnerOnly      bool // in the matrix, replay this step with the owner account
+
+	// nonOwnerExpectedStatus overrides ExpectedStatus for a signed-in non-owner.
+	nonOwnerExpectedStatus int
 }
 
 // client is one real client's request sequence against one protocol.
@@ -170,15 +174,21 @@ func addColdHomeSteps(client *Client) {
 						return false
 					}
 					if strings.HasPrefix(step.Name, "plugin ") {
-						var genre, numericRange bool
+						var added, genre, numericRange bool
 						for _, hub := range response.MediaContainer.Hubs {
 							if !strings.HasPrefix(hub.ID, "plugin:") || hub.Size <= 0 {
 								continue
 							}
+							added = added || strings.HasSuffix(hub.ID, ":added")
 							genre = genre || strings.Contains(hub.ID, ":facet:genre:")
 							numericRange = numericRange || strings.Contains(hub.ID, ":facet:length:") && strings.Contains(hub.ID, "..")
 						}
-						return genre && (step.Name == "plugin collection Recommended" || numericRange)
+						if step.Name == "plugin collection Recommended" {
+							// A collection view has no facet shelves: its
+							// presentation drops the kind's facets.
+							return added
+						}
+						return genre && numericRange
 					}
 					if step.Name == "/hubs" {
 						for _, hub := range response.MediaContainer.Hubs {
@@ -256,7 +266,7 @@ func plexClient(name, product, platform, device string) Client {
 		{Name: "plugin Home", Class: classHome, Path: "/hubs/promoted?contentDirectoryID={pluginSection}&pinnedContentDirectoryID={pluginSection}&count=12"},
 		{Name: "plugin Recommended", Class: classHome, Path: "/hubs/sections/{pluginSection}?count=12"},
 		{Name: "plugin collection Recommended", Class: classHome, Path: "/hubs/sections/{pluginCollectionSection}?count=12"},
-		{Name: "/hubs/sections/movies", Class: classHome, Path: "/hubs/sections/{movieSection}?count=12&includeMeta=1&excludeFields=summary&includeLibraryPlaylists=1", Discover: discoverPlexHubMore},
+		{Name: "/hubs/sections/movies", Class: classHome, Path: plexMovieSectionHubs, Discover: discoverPlexHubMore},
 		{Name: "/hubs/sections/shows", Class: classHome, Path: "/hubs/sections/{showSection}?count=12&includeMeta=1&excludeFields=summary"},
 		{Name: "movies all titleSort p1", Class: classBrowse, Path: "/library/sections/{movieSection}/all?type=1&sort=titleSort&X-Plex-Container-Start=0" + page, Discover: combineDiscover(discoverPlexItem("movieKey", "movie"), discoverPlexItemBatch("movieBatch100", "movie", 100))},
 		{Name: "movies all titleSort deep", Class: classBrowse, Path: "/library/sections/{movieSection}/all?type=1&sort=titleSort&X-Plex-Container-Start=6000" + page},
@@ -291,20 +301,30 @@ func plexClient(name, product, platform, device string) Client {
 	}, plexLibrarySteps(page)...)}
 }
 
-func discoverPlexSections(vars map[string]string, body []byte) {
+type plexSectionDirectory struct {
+	Key   string `json:"key"`
+	Type  string `json:"type"`
+	Title string `json:"title"`
+}
+
+func readPlexSections(body []byte) ([]plexSectionDirectory, bool) {
 	var c struct {
-		MediaContainer struct {
-			Directory []struct {
-				Key   string `json:"key"`
-				Type  string `json:"type"`
-				Title string `json:"title"`
-			} `json:"Directory"`
+		MediaContainer *struct {
+			Directory []plexSectionDirectory `json:"Directory"`
 		} `json:"MediaContainer"`
 	}
-	if json.Unmarshal(body, &c) != nil {
+	if json.Unmarshal(body, &c) != nil || c.MediaContainer == nil {
+		return nil, false
+	}
+	return c.MediaContainer.Directory, true
+}
+
+func discoverPlexSections(vars map[string]string, body []byte) {
+	sections, ok := readPlexSections(body)
+	if !ok {
 		return
 	}
-	for _, d := range c.MediaContainer.Directory {
+	for _, d := range sections {
 		switch d.Title {
 		case "Field Clips":
 			setOnce(vars, "pluginSection", d.Key)
@@ -552,7 +572,8 @@ func infuseJellyfin() Client {
 		{Name: "/Items/Latest movies", Class: classHome, Path: "/Items/Latest?fields=" + f + "&limit=20&parentId={moviesView}&userId={userId}"},
 		{Name: "/Items/Latest shows", Class: classHome, Path: "/Items/Latest?fields=" + f + "&limit=20&parentId={showsView}&userId={userId}"},
 		{Name: "/UserViews/GroupingOptions", Class: classStatic, Path: "/UserViews/GroupingOptions?userId={userId}"},
-		{Name: "/Library/VirtualFolders", Class: classStatic, Path: "/Library/VirtualFolders?userId={userId}"},
+		// Jellyfin lists virtual folders for the owner and denies other signed-in viewers.
+		{Name: "/Library/VirtualFolders", Class: classStatic, Path: "/Library/VirtualFolders?userId={userId}", ExpectedStatus: http.StatusOK, nonOwnerExpectedStatus: http.StatusForbidden},
 		{Name: "/DisplayPreferences/usersettings", Class: classStatic, Path: "/DisplayPreferences/usersettings?client=emby&userId={userId}"},
 		{Name: "movies p1 SortName", Class: classBrowse, Path: "/Items?excludeLocationTypes=Virtual&fields=" + f + "&includeItemTypes=Movie&limit=50&parentId={moviesView}&recursive=true&sortBy=SortName&sortOrder=Ascending&startIndex=0&userId={userId}", Discover: combineDiscover(discoverMBItem("movieId", "Movie"), discoverMBItemBatch("movieIds100", "Movie", 100))},
 		{Name: "movies deep SortName", Class: classBrowse, Path: "/Items?excludeLocationTypes=Virtual&fields=" + f + "&includeItemTypes=Movie&limit=50&parentId={moviesView}&recursive=true&sortBy=SortName&sortOrder=Ascending&startIndex=6000&userId={userId}"},
@@ -769,7 +790,7 @@ func siloAppleTV() Client {
 			{Name: "home/sections", Class: classHome, Path: "/api/v2/home/sections?" + img + "&item_limit=20", Discover: discoverSiloContent("movieId", "movie")},
 			{Name: "library movies sections", Class: classHome, Path: "/api/v2/library/{movieLibrary}/sections?" + img + "&item_limit=20"},
 			{Name: "library series sections", Class: classHome, Path: "/api/v2/library/{seriesLibrary}/sections?" + img + "&item_limit=20"},
-			{Name: "catalog movies title", Class: classBrowse, Path: "/api/v2/catalog?backdrop_width=2688&library_id={movieLibrary}&limit=100&match=all&poster_width=520&sort=title&source=query&type=movie", Discover: discoverSiloContent("movieId", "movie")},
+			{Name: "catalog movies title", Class: classBrowse, Path: siloMovieTitleCatalog, Discover: combineDiscover(discoverSiloContent("movieId", "movie"), discoverSiloWatchlistMovie)},
 			{Name: "catalog series title", Class: classBrowse, Path: "/api/v2/catalog?backdrop_width=2688&library_id={seriesLibrary}&limit=100&match=all&poster_width=520&sort=title&source=query&type=series", Discover: discoverSiloContent("seriesId", "series")},
 			{Name: "catalog item movie", Class: classDetail, Path: "/api/v2/catalog/items/{movieId}?backdrop_width=2688&logo_width=1760&photo_width=400&poster_width=920"},
 			{Name: "watch movie", Class: classDetail, Path: "/api/v2/watch/{movieId}"},
@@ -861,7 +882,23 @@ func vela() Client {
 	}
 }
 
-var stremioMetaID = regexp.MustCompile(`"id"\s*:\s*"((?:tmdb:|tt)[^"]+)"`)
+func discoverStremioCatalogID(variable, typ string) func(map[string]string, []byte) {
+	return func(vars map[string]string, body []byte) {
+		delete(vars, variable)
+		var catalog struct {
+			Metas []struct{ ID, Type string }
+		}
+		if json.Unmarshal(body, &catalog) != nil {
+			return
+		}
+		for _, meta := range catalog.Metas {
+			if meta.Type == typ && meta.ID != "" {
+				vars[variable] = url.PathEscape(meta.ID)
+				return
+			}
+		}
+	}
+}
 
 func stremio() Client {
 	return Client{Name: "stremio", Surface: "stremio", Prefix: "/stremio/{stremio}", Headers: func(*session) http.Header {
@@ -870,10 +907,10 @@ func stremio() Client {
 		return h
 	}, Steps: append([]Step{
 		{Name: "manifest", Class: classStatic, Path: "/manifest.json"},
-		{Name: "catalog movies", Class: classBrowse, Path: "/catalog/movie/ether-movies.json", Discover: discoverRegexp("movieMeta", stremioMetaID)},
+		{Name: "catalog movies", Class: classBrowse, Path: "/catalog/movie/ether-movies.json", Discover: discoverStremioCatalogID("movieMeta", "movie")},
 		{Name: "catalog movies skip=1000", Class: classBrowse, Path: "/catalog/movie/ether-movies/skip=1000.json"},
 		{Name: "catalog movies genre", Class: classBrowse, Path: "/catalog/movie/ether-movies/genre=Action.json"},
-		{Name: "catalog series", Class: classBrowse, Path: "/catalog/series/ether-series.json", Discover: discoverRegexp("seriesMeta", stremioMetaID)},
+		{Name: "catalog series", Class: classBrowse, Path: "/catalog/series/ether-series.json", Discover: discoverStremioCatalogID("seriesMeta", "series")},
 		{Name: "catalog continue", Class: classHome, Path: "/catalog/movie/ether-continue.json"},
 		{Name: "catalog recent", Class: classHome, Path: "/catalog/movie/ether-recent.json"},
 		{Name: "catalog recommendations", Class: classHome, Path: "/catalog/movie/ether-recommendations.json"},

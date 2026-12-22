@@ -466,7 +466,7 @@ func (a scanStateAdapter) IndexedFilePage(rootID, dir, after string, limit int) 
 		return nil, err
 	}
 	defer rows.Close()
-	page := make([]scan.Entry, 0, limit)
+	var page []scan.Entry // Nearly all folders hold far fewer files than limit.
 	for rows.Next() {
 		e := scan.Entry{RootID: rootID}
 		var mtime, volume, index int64

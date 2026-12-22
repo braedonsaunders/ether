@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/reqmemo"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -120,7 +121,7 @@ func valid(s Subject) bool {
 			return key.Kind() == core.KindCollection || key.Kind() == core.KindSmart
 		}
 		// A plugin library's items (a track, an album, an artist, a book) are titles like any other.
-		return key.IsPluginKey() || key.Kind() == core.KindMovie || key.Kind() == core.KindShow || key.Kind() == core.KindSeason || key.Kind() == core.KindEpisode
+		return key.IsPluginKey() || key.IsLocalFileKey() || key.Kind() == core.KindMovie || key.Kind() == core.KindShow || key.Kind() == core.KindSeason || key.Kind() == core.KindEpisode
 	}
 	return true
 }
@@ -758,17 +759,23 @@ func (s *Service) moveTitle(ctx context.Context, viewer *core.User, expected cor
 }
 
 // UpdatedAt reports the latest title favorite or order change.
+// It is read once per read request: every projection of the Favorites
+// playlist on a page asks for it.
 func (s *Service) UpdatedAt(ctx context.Context, viewerID int64) (time.Time, error) {
-	var at int64
-	err := s.o.DB.QueryRowContext(ctx, `SELECT updated_at FROM favorites_mirror WHERE viewer_id=?`, viewerID).Scan(&at)
-	if errors.Is(err, sql.ErrNoRows) {
-		return time.Time{}, nil
-	}
-	if err != nil {
-		return time.Time{}, err
-	}
-	if at == 0 {
-		return time.Time{}, nil
-	}
-	return time.Unix(0, at).UTC(), nil
+	return reqmemo.Do(ctx, fmt.Sprintf("%s%p:%d", updatedAtMemoPrefix, s, viewerID), func() (time.Time, error) {
+		var at int64
+		err := s.o.DB.QueryRowContext(ctx, `SELECT updated_at FROM favorites_mirror WHERE viewer_id=?`, viewerID).Scan(&at)
+		if errors.Is(err, sql.ErrNoRows) {
+			return time.Time{}, nil
+		}
+		if err != nil {
+			return time.Time{}, err
+		}
+		if at == 0 {
+			return time.Time{}, nil
+		}
+		return time.Unix(0, at).UTC(), nil
+	})
 }
+
+const updatedAtMemoPrefix = "favorites:updated-at:"

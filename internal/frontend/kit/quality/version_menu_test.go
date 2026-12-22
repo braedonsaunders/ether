@@ -1,47 +1,12 @@
 package quality
 
 import (
-	"slices"
 	"strings"
 	"testing"
 	"unicode/utf8"
 
 	"github.com/braedonsaunders/ether/internal/core"
 )
-
-func TestOrderedVersionMenuKeepsAutoFirstAndSortsDescending(t *testing.T) {
-	rows := []core.ReleaseVariant{
-		{ID: core.KindAutoVersionID, Auto: true, Availability: core.VersionCached, Release: core.Release{ID: "auto-1080", Info: core.ReleaseInfo{Height: 1080}}},
-		{ID: "fetch-720", Availability: core.VersionFetch, Release: core.Release{ID: "fetch-720", Info: core.ReleaseInfo{Height: 720}}},
-		{ID: core.VersionSelectorPrefix + "cold-1080", Availability: core.VersionFetch, Release: core.Release{ID: core.VersionSelectorPrefix + "cold-1080", Info: core.ReleaseInfo{Height: 1080}}},
-		{ID: "fetch-1080", Availability: core.VersionFetch, Release: core.Release{ID: "fetch-1080", Info: core.ReleaseInfo{Height: 1080}}},
-		{ID: "ready-1080", Availability: core.VersionInstant, Release: core.Release{ID: "ready-1080", Info: core.ReleaseInfo{Height: 1080}}},
-		{ID: "fetch-2160", Availability: core.VersionFetch, Release: core.Release{ID: "fetch-2160", Info: core.ReleaseInfo{Height: 2160}}},
-		{ID: "unavail-2160", Availability: core.VersionUnavailable, Release: core.Release{ID: "unavail-2160", Info: core.ReleaseInfo{Height: 2160}}},
-		{ID: "sd-480", Availability: core.VersionFetch, Release: core.Release{ID: "sd-480", Info: core.ReleaseInfo{Height: 480}}},
-		{ID: core.MoreVersionsSelector, Availability: core.VersionFetch},
-	}
-
-	ordered := OrderedVersionMenu(rows)
-	got := make([]string, len(ordered))
-	for i, v := range ordered {
-		got[i] = v.ID
-	}
-	want := []string{
-		core.KindAutoVersionID,
-		"fetch-2160",
-		"unavail-2160",
-		"ready-1080",
-		"fetch-1080",
-		core.VersionSelectorPrefix + "cold-1080",
-		"fetch-720",
-		"sd-480",
-		core.MoreVersionsSelector,
-	}
-	if !slices.Equal(got, want) {
-		t.Fatalf("OrderedVersionMenu = %v, want %v", got, want)
-	}
-}
 
 func TestCompactVersionMenuLabelsDifferentialFactsAndBudget(t *testing.T) {
 	rows := []VersionMenuRow{

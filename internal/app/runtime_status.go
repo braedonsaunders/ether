@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/cluster"
+	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/hoststat"
 	"github.com/braedonsaunders/ether/internal/placement"
@@ -30,6 +31,15 @@ type runtimeQuotaSnapshot struct {
 	Status    placement.QuotaStatus `json:"status"`
 }
 
+// runsNode reports whether the private runtime is the runtime this node
+// actually serves from, so its readiness is the node's readiness. Configured
+// deployments and auto-managed specialists (which never open the full
+// server's public listener) run on it. An auto-managed full server serves
+// from its public listener and only adds an optional private offload runtime.
+func (p *deploymentRuntime) runsNode() bool {
+	return p != nil && (!p.autoManaged || !p.settings.Roles.FullServer())
+}
+
 func (a *App) privateAdmissionReady() bool {
 	p := a.deployment
 	return p != nil && p.ready.Load() && p.quotaOpen.Load() && !a.nodeDraining() && a.privateClockReady()
@@ -48,7 +58,7 @@ func (p *deploymentRuntime) quotaStatus() *placement.QuotaStatus {
 // keeps each metric's original At/State; response time never refreshes its age.
 func (a *App) selfRuntimeSnapshot(self cluster.Node) *selfRuntimeStatus {
 	p := a.deployment
-	if p == nil || p.autoManaged || self.ID == "" || self.Incarnation == "" {
+	if !p.runsNode() || self.ID == "" || self.Incarnation == "" {
 		return nil
 	}
 	st := &selfRuntimeStatus{NodeID: self.ID, Boot: self.Incarnation, RuntimeSampledAt: time.Now().UTC(), Protocol: p.protocol.Load(), Started: p.started.Load(), ReadyExisting: p.ready.Load(), AcceptingNew: a.privateAdmissionReady(), Draining: a.nodeDraining()}
@@ -77,9 +87,12 @@ func (a *App) privateAdmissionReason() string {
 }
 
 // Diagnostics uses local observations only, without membership callbacks.
+// Each node reports the runtime it actually runs: a full server without its
+// own private runtime reports its public listener, every other node (including
+// an auto-managed specialist, which has no public listener) its private one.
 func (a *App) nodeDiagnostics() *cluster.Diagnostics {
 	p := a.deployment
-	if p == nil || p.autoManaged {
+	if !p.runsNode() {
 		if !a.clustered() {
 			return nil
 		}
@@ -88,6 +101,17 @@ func (a *App) nodeDiagnostics() *cluster.Diagnostics {
 	d := &cluster.Diagnostics{SampledAt: time.Now().UTC(), ReadyExisting: p.ready.Load(), AcceptingNew: a.privateAdmissionReady(), Draining: a.nodeDraining()}
 	if loss := p.readinessLoss.Load(); loss != nil {
 		d.ReadinessReason = string(loss.reason)
+	}
+	// Placement can leave a healthy Live TV specialist idle. Keep this
+	// independent of readiness so a failure is visible even while idle.
+	if p.settings.Roles.Has(config.RoleLiveTV) && a.cfg != nil && a.cluster != nil {
+		selected := a.cfg.Get().LiveTV.NodeID
+		switch {
+		case selected == "":
+			d.Inactive, d.InactiveReason = true, "liveTVServerNodes"
+		case selected != a.cluster.Self().ID:
+			d.Inactive, d.InactiveReason = true, "liveTVOtherNode"
+		}
 	}
 	a.addClockDiagnostics(d)
 	if p.settings.Roles.Has("transcode") && !p.settings.Roles.FullServer() {
@@ -146,10 +170,10 @@ func (a *App) addFullServerTranscodeDiagnostics(d *cluster.Diagnostics) {
 		return
 	}
 	var capacity int
-	if a.cfg != nil {
-		capacity = a.cfg.Read().Transcode.MaxTranscodes
-	} else if lim, ok := any(tc).(interface{ VideoEncoderLimit() int }); ok {
+	if lim, ok := any(tc).(interface{ VideoEncoderLimit() int }); ok {
 		capacity = lim.VideoEncoderLimit()
+	} else if a.cfg != nil {
+		capacity = max(0, a.cfg.Read().Transcode.MaxTranscodes)
 	}
 	d.TranscodeCapacity = &capacity
 	used := tc.EncodingCount()
@@ -158,7 +182,12 @@ func (a *App) addFullServerTranscodeDiagnostics(d *cluster.Diagnostics) {
 		remote := rc.RemoteEncodingCount()
 		d.RemoteTranscodes = &remote
 	}
-	d.Codecs = append([]string(nil), tc.HWAccel().Encoders...)
+	hw := tc.HWAccel
+	// Node status never waits for a hardware detection in progress.
+	if current, ok := tc.(interface{ CurrentHWAccel() core.HWAccel }); ok {
+		hw = current.CurrentHWAccel
+	}
+	d.Codecs = append([]string(nil), hw().Encoders...)
 }
 
 func (a *App) addSourceDiagnostics(d *cluster.Diagnostics) {
@@ -206,7 +235,7 @@ func (a *App) addClockDiagnostics(d *cluster.Diagnostics) {
 	}
 	sample := clock.ClockStatus()
 	d.OS = runtime.GOOS
-	bounded := (a.deployment != nil && !a.deployment.autoManaged) || sample.BoundKnown || sample.Bound > 0
+	bounded := a.deployment.runsNode() || sample.BoundKnown || sample.Bound > 0
 	if bounded || !sample.SampledAt.IsZero() {
 		d.Clock = &sample
 	}

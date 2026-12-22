@@ -108,7 +108,7 @@ func (c *Catalog) browseHistoryPage(ctx context.Context, q core.BrowseQuery, whe
 			order = storedChildOrder(alias, q)
 			if alias == "e" && len(q.SecondarySorts) == 0 && q.Filter.IncludeKeys == nil {
 				from = "catalog_titles " + alias + c.episodeOrderIndex(q)
-				probe, vals, err := c.storedEpisodesProbeWhere(q.Filter)
+				probe, vals, err := c.storedEpisodesProbeWhere(ctx, q.Filter)
 				if err != nil {
 					return nil, err
 				}

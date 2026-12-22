@@ -174,13 +174,6 @@ func (b *Backend) FetchNZB(ctx context.Context, r core.Release, reserve func(con
 	return FetchNZBWithIdentity(ctx, b.svc.nzb, b.origin(), b.instance, b.svc.clientIdentity(), r, reserve)
 }
 
-// FetchNZB downloads an add-on Usenet stream's NZB with client using Ether's
-// default identity. Callers with server-wide request identity rules use
-// FetchNZBWithIdentity.
-func FetchNZB(ctx context.Context, client *http.Client, origin string, r core.Release, reserve func(context.Context, string) error) ([]byte, error) {
-	return FetchNZBWithIdentity(ctx, client, origin, "", config.ClientIdentity{}, r, reserve)
-}
-
 // FetchNZBWithIdentity downloads an add-on Usenet stream's NZB with client,
 // resolving policy for RequestNZBDownload against indexerID and r.NZBURL, and
 // trusting only the add-on's own origin (see Backend.FetchNZB). Installed

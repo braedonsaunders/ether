@@ -24,34 +24,68 @@ const titleKeyExpression = `(CASE
 var libraryTitleKey = strings.ReplaceAll(titleKeyExpression, "@", "")
 
 func init() {
-	sql := `
+	// The columns are added before the server listens; the indexes on them
+	// read every release, so vault_library_indexes builds them after it
+	// listens, one at a time.
+	store.Register("vault", 11, `
 ALTER TABLE vault_releases ADD COLUMN library_catalog_key BIGINT NOT NULL DEFAULT 0;
 ALTER TABLE vault_releases ADD COLUMN library_name TEXT NOT NULL DEFAULT '';
-CREATE INDEX vault_library_title ON vault_releases(` + libraryTitleKey + `, last_used, key) WHERE dead=0;
-CREATE INDEX vault_library_members ON vault_releases(` + libraryTitleKey + `, key) WHERE dead=0;
-`
-	for _, sortBy := range []ListSort{SortLastUsed, SortName, SortKind, SortSize, SortAdded, SortUses, SortHealth} {
-		order := libraryOrder(sortBy)
-		sql += "CREATE INDEX vault_library_order_" + strings.ToLower(string(sortBy)) +
-			" ON vault_releases((" + order + "), " + libraryTitleKey + ") WHERE dead=0;\n"
-	}
-	store.Register("vault", 11, sql)
+`)
 	store.Register("vault", 19, "SELECT 1;")
-	store.RegisterDialect("vault", 19, store.Postgres, postgresLibraryOrderIndexes())
+	const indexes = "vault_library_indexes"
+	store.Register(indexes, 1, libraryIndexes(store.SQLite))
+	store.RegisterDialect(indexes, 1, store.Postgres, libraryIndexes(store.Postgres))
+	store.RegisterAfterVersion(indexes, 1, "vault", 19)
+
+	// Some databases built these in vault/11 with PostgreSQL's default null
+	// ordering. Replace those indexes in their owning component, including
+	// when version 1 has already been recorded.
+	var replace strings.Builder
+	for _, sortBy := range []ListSort{SortLastUsed, SortKind, SortSize, SortAdded, SortUses, SortHealth} {
+		name := libraryOrderIndexName(sortBy)
+		replace.WriteString("DROP INDEX IF EXISTS " + name + ";\n")
+		replace.WriteString("CREATE INDEX " + name + " ON " + libraryOrderIndexDefinition(store.Postgres, sortBy) + ";\n")
+	}
+	store.Register(indexes, 2, "SELECT 1;")
+	store.RegisterDialect(indexes, 2, store.Postgres, replace.String())
+	store.RegisterPostgresIndexReplacementCheck(indexes, 2, libraryOrderIndexReady)
+	store.RegisterAfterVersion(indexes, 2, "vault", 19)
 }
 
-func postgresLibraryOrderIndexes() string {
-	var sql strings.Builder
-	for _, sortBy := range []ListSort{SortLastUsed, SortKind, SortSize, SortAdded, SortUses, SortHealth} {
-		index := "vault_library_order_" + strings.ToLower(string(sortBy))
-		// The first column is NOT NULL. Distinguish the grouped and release
-		// pathkeys so a release page cannot choose a grouped prefix scan
-		// followed by an incremental sort on the release key.
-		sql.WriteString("DROP INDEX " + index + ";\n")
-		sql.WriteString("CREATE INDEX " + index + " ON vault_releases((" +
-			libraryOrder(sortBy) + ") NULLS FIRST, " + libraryTitleKey + ") WHERE dead=0;\n")
+func libraryIndexes(d store.Dialect) string {
+	sql := `CREATE INDEX IF NOT EXISTS vault_library_title ON vault_releases(` + libraryTitleKey + `, last_used, key) WHERE dead=0;
+CREATE INDEX IF NOT EXISTS vault_library_members ON vault_releases(` + libraryTitleKey + `, key) WHERE dead=0;
+`
+	for _, sortBy := range []ListSort{SortLastUsed, SortName, SortKind, SortSize, SortAdded, SortUses, SortHealth} {
+		sql += "CREATE INDEX IF NOT EXISTS " + libraryOrderIndexName(sortBy) + " ON " + libraryOrderIndexDefinition(d, sortBy) + ";\n"
 	}
-	return sql.String()
+	return sql
+}
+
+func libraryOrderIndexName(sortBy ListSort) string {
+	return "vault_library_order_" + strings.ToLower(string(sortBy))
+}
+
+func libraryOrderIndexDefinition(d store.Dialect, sortBy ListSort) string {
+	order := "(" + libraryOrder(sortBy) + ")"
+	if d == store.Postgres && sortBy != SortName {
+		// The first column is NOT NULL. Distinguish the grouped and
+		// release pathkeys so a release page cannot choose a grouped
+		// prefix scan followed by an incremental sort on the release key.
+		order += " NULLS FIRST"
+	}
+	return "vault_releases(" + order + ", " + libraryTitleKey + ") WHERE dead=0"
+}
+
+func libraryOrderIndexReady(ctx context.Context, q store.Querier, name string) (bool, error) {
+	var ready bool
+	err := q.QueryRowContext(ctx, `SELECT EXISTS (
+ SELECT 1 FROM pg_index
+ WHERE indexrelid=to_regclass(quote_ident(current_schema())||'.'||quote_ident(?)) AND indisvalid
+ AND pg_index_column_has_property(indexrelid, 1, 'asc')
+ AND pg_index_column_has_property(indexrelid, 1, 'nulls_first')
+)`, name).Scan(&ready)
+	return ready, err
 }
 
 // SetLibraryTitle records a verified playable identity without changing the
@@ -106,13 +140,19 @@ func (v *library) ListLibraryTitles(ctx context.Context, q ListQuery) (ListPageR
 	if strings.TrimSpace(q.Q) != "" {
 		return v.listLibrarySearch(ctx, q, sortBy, cur, limit)
 	}
-	if sortBy == SortLastUsed && q.Kind == "" && q.Health == nil {
+	// Until an upgrade's backfill has filled the title tables, titles are
+	// grouped from the releases themselves, as below.
+	if sortBy == SortLastUsed && q.Kind == "" && q.Health == nil && v.libraryReady(ctx, libraryCountsBackfill) {
 		return v.listRecentLibraryTitles(ctx, cur, q.Desc, limit)
 	}
-	if sortBy == SortSource {
+	if sortBy == SortSource && v.libraryReady(ctx, librarySourceBackfill) {
 		return v.listLibraryBySource(ctx, q, cur, limit)
 	}
-	order := libraryOrder(sortBy)
+	order := strings.ReplaceAll(libraryOrder(sortBy), "name_sort", v.nameSortSQL(ctx, "name_sort"))
+	innerOrder := order
+	if sortBy == SortSource {
+		order, innerOrder = librarySourceSort("outer_release.source"), librarySourceSort("inner_release.source")
+	}
 	where, filterArgs := libraryFilters(q)
 	dir, cmp := "ASC", ">"
 	if q.Desc {
@@ -132,8 +172,8 @@ func (v *library) ListLibraryTitles(ctx context.Context, q ListQuery) (ListPageR
 	args = append(args, limit+1)
 	query := "SELECT " + columns + ", title_group, sort_value, library_name FROM (SELECT " + columns + ", library_name, " +
 		libraryTitleKey + " AS " + groupAlias + ", " + order + " AS sort_value FROM vault_releases outer_release WHERE " +
-		where + " AND key=(SELECT key FROM vault_releases WHERE " + where + " AND " + libraryTitleKey +
-		"=" + strings.ReplaceAll(titleKeyExpression, "@", "outer_release.") + " ORDER BY " + order + " " + dir + ", key " + dir + " LIMIT 1)) grouped" +
+		where + " AND key=(SELECT key FROM vault_releases inner_release WHERE " + where + " AND " + libraryTitleKey +
+		"=" + strings.ReplaceAll(titleKeyExpression, "@", "outer_release.") + " ORDER BY " + innerOrder + " " + dir + ", key " + dir + " LIMIT 1)) grouped" +
 		" WHERE 1=1" + cursor + " ORDER BY sort_value " + groupOrder + ", title_group " + dir + " LIMIT ?"
 	return v.queryLibraryTitles(ctx, q, sortBy, limit, query, args...)
 }

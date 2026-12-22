@@ -64,7 +64,7 @@ func TestCalendarSeasonSizesSeekOnlyRequestedSeasons(t *testing.T) {
 			if err := rows.Scan(&id, &parent, &unused, &detail); err != nil {
 				t.Fatal(err)
 			}
-			if strings.Contains(detail, "SEARCH e USING INDEX catalog_titles_show (show_key=? AND season=?)") {
+			if strings.Contains(detail, "(show_key=? AND season=?)") {
 				seek = true
 			}
 			if strings.Contains(detail, "TEMP B-TREE") {

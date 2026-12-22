@@ -9,6 +9,7 @@ import type { AdminsSession } from "./admins";
 import { API_BASE, apiBlob, apiFetch } from "./api";
 import type { HealthLevel } from "./health";
 import { translateConfigMessage } from "./config-fields";
+import { formatNumber } from "./format";
 import { PROBLEM_TEXT } from "./problemText";
 import { differentTitleReason } from "./quality-fallback";
 import { useStreamEvent } from "./stream";
@@ -136,6 +137,12 @@ export const problemsApi = {
       method: "POST",
     });
   },
+  /** Resolves the selected problems that are still open; answers how many. */
+  resolveSelected: (ids: string[]) =>
+    apiFetch<{ resolved: number }>("/problems/resolve-all", {
+      method: "POST",
+      body: JSON.stringify({ ids }),
+    }),
   reopen: (id: string) =>
     apiFetch<Pick<Problem, "status">>(`/problems/${enc(id)}/reopen`, { method: "POST" }),
   mute: (id: string) =>
@@ -174,6 +181,22 @@ export function problemReason(reason: string): string {
   return reason === NO_COPY_FOUND ? t("No copy was found") : differentTitleReason(reason) || reason;
 }
 
+/** Timeline lines the server stores in English, in the active language. */
+export function timelineText(text: string): string {
+  if (text === "It happened again, so Ether reopened this problem")
+    return t("It happened again, so Ether reopened this problem");
+  const paused = /^(.+?) paused to buffer during (.+?)(?: \((\d+) times in a short while\))?$/.exec(
+    text,
+  );
+  if (!paused) return text;
+  const [, name, title, times] = paused;
+  const line =
+    title === "a title"
+      ? t("{name} paused to buffer", { name })
+      : t("{name} paused to buffer during {title}", { name, title });
+  return times ? `${line} ×${formatNumber(Number(times))}` : line;
+}
+
 /** Problem copy in the active language; the server's English when the key is unknown. */
 export function problemText(
   key: string | undefined,
@@ -188,9 +211,18 @@ export function problemText(
         ? translateConfigMessage(reason)
         : problemReason(reason)
       : undefined;
-  return PROBLEM_TEXT[key]!(
+  const summary = PROBLEM_TEXT[key]!(
     localizedReason !== undefined ? { ...params, reason: localizedReason } : (params ?? {}),
   );
+  const advice = params?.adviceKey;
+  if (
+    typeof advice === "string" &&
+    advice.startsWith("problems.server.forced_stop.advice_") &&
+    Object.hasOwn(PROBLEM_TEXT, advice)
+  ) {
+    return summary + " " + PROBLEM_TEXT[advice]!({});
+  }
+  return summary;
 }
 
 export const problemHeadline = (p: ProblemSummary) =>

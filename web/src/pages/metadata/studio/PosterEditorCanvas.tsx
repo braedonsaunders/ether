@@ -163,6 +163,7 @@ function stripGeometryForFetch(settings: Overlays): Overlays {
     });
 
     const out: CanvasDesign = {};
+    if (srcCanvas.landscapeLook) out.landscapeLook = srcCanvas.landscapeLook;
     if (Object.keys(objects).length > 0) out.objects = objects;
     if (elements.length > 0) out.elements = elements;
     if (srcCanvas.creditsIcon !== undefined) out.creditsIcon = srcCanvas.creditsIcon;
@@ -242,6 +243,7 @@ export function PosterEditorCanvas({
   const [canvas, setCanvas] = useState<CanvasPreviewResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<unknown>(null);
+  const [settledUrl, setSettledUrl] = useState<string>();
   const [retryTick, setRetryTick] = useState(0);
 
   const [hoverId, setHoverId] = useState<string | null>(null);
@@ -269,6 +271,7 @@ export function PosterEditorCanvas({
   const fetchUrl = useMemo(
     () =>
       canvasPreviewURL(fetchSettings, title.key, user, lang, nonce, {
+        aspect: fetchSettings.canvas?.landscapeLook ? "landscape" : undefined,
         library: scopeLibrary || undefined,
         client: scopeClient || undefined,
       }),
@@ -276,6 +279,7 @@ export function PosterEditorCanvas({
   );
 
   const debouncedUrl = useDebouncedValue(fetchUrl, 180);
+  const previewPending = loading || fetchUrl !== settledUrl;
 
   useEffect(() => {
     const controller = new AbortController();
@@ -285,15 +289,22 @@ export function PosterEditorCanvas({
       .then((res) => {
         if (controller.signal.aborted) return;
         setCanvas(res);
+        setSettledUrl(debouncedUrl);
         setLoading(false);
       })
       .catch((err: unknown) => {
         if (controller.signal.aborted) return;
         setError(err);
+        setSettledUrl(debouncedUrl);
         setLoading(false);
       });
     return () => controller.abort();
   }, [debouncedUrl, retryTick]);
+
+  const retryPreview = () => {
+    setLoading(true);
+    setRetryTick((n) => n + 1);
+  };
 
   // Clear inline text edit if selection leaves or element disappears.
   useEffect(() => {
@@ -409,9 +420,13 @@ export function PosterEditorCanvas({
 
   const canvasW = canvas?.width || 500;
   const canvasH = canvas?.height || 750;
+  const borderWidth = canvas?.border?.width ?? 0;
+  const framedW = canvasW + 2 * borderWidth;
+  const framedH = canvasH + 2 * borderWidth;
   const stageWidth = Math.max(120, Math.floor(fitWidth * zoom));
-  const stageHeight = Math.floor(stageWidth * (canvasH / canvasW));
-  const screenUnit = canvasW / stageWidth;
+  const stageHeight = Math.floor(stageWidth * (framedH / framedW));
+  const screenUnit = framedW / stageWidth;
+  const screenBorder = borderWidth / screenUnit;
   const touch = stageWidth < 360;
 
   const selectedItem = useMemo(
@@ -897,6 +912,13 @@ export function PosterEditorCanvas({
     [editingId, liveItems],
   );
 
+  const credit = canvas?.mediuxAttribution;
+  const creatorLink =
+    credit?.creatorURL?.startsWith("https://api.mediux.io/") ||
+    credit?.creatorURL?.startsWith("https://mediux.io/")
+      ? credit.creatorURL
+      : undefined;
+
   return (
     <div
       className="relative flex h-full min-h-0 w-full flex-1 flex-col overflow-hidden"
@@ -907,114 +929,157 @@ export function PosterEditorCanvas({
         }
       }}
     >
+      {canvas && previewPending ? (
+        <div
+          role="status"
+          className="pointer-events-none absolute top-3 right-3 z-10 rounded-md border border-border bg-surface px-2.5 py-1.5 text-xs text-fg shadow-sm"
+        >
+          {t("Loading poster…")}
+        </div>
+      ) : canvas && error ? (
+        <div className="absolute top-3 right-3 z-10 max-w-xs">
+          <ErrorPanel error={error} onRetry={retryPreview} />
+        </div>
+      ) : null}
       <StudioViewport
-        aspectRatio={canvasW / canvasH}
+        aspectRatio={framedW / framedH}
         fit
         zoom={zoom}
         minWidth={120}
         className="app-scroll relative flex h-full min-h-0 flex-1 overflow-auto p-4"
         onFitWidth={setFitWidth}
       >
-        {!canvas && loading ? (
+        {!canvas && previewPending ? (
           <div className="flex flex-col items-center justify-center gap-2 text-fg-muted">
             <Spinner size={24} label={t("Loading poster preview")} />
             <span className="text-xs">{t("Loading poster…")}</span>
           </div>
         ) : !canvas && error ? (
           <div className="max-w-sm">
-            <ErrorPanel error={error} onRetry={() => setRetryTick((n) => n + 1)} />
+            <ErrorPanel error={error} onRetry={retryPreview} />
           </div>
         ) : canvas ? (
           <div
-            ref={stageRef}
-            tabIndex={0}
-            role="application"
-            aria-label={t("Poster editor canvas")}
-            className="relative shrink-0 touch-none select-none rounded-lg bg-black shadow-2xl ring-1 ring-white/10 outline-none focus-visible:ring-2 focus-visible:ring-primary"
-            style={{ width: stageWidth, height: stageHeight }}
-            onPointerDown={handleStagePointerDown}
-            onPointerMove={handleStagePointerMove}
-            onPointerUp={endGesture}
-            onPointerCancel={endGesture}
-            onPointerLeave={() => {
-              if (!gestureRef.current) setHoverId(null);
+            className="relative shrink-0 rounded-lg bg-black shadow-2xl ring-1 ring-white/10"
+            style={{
+              width: stageWidth,
+              height: stageHeight,
+              backgroundColor: canvas.border?.color,
             }}
-            onDoubleClick={handleStageDoubleClick}
           >
-            <div className="pointer-events-none absolute inset-0 overflow-hidden rounded-lg">
-              <img
-                src={canvas.base}
-                alt={title.title}
-                draggable={false}
-                className="block h-full w-full select-none object-cover"
-              />
-              {liveItems.map((item) => (
+            <div
+              ref={stageRef}
+              tabIndex={0}
+              role="application"
+              aria-label={t("Poster editor canvas")}
+              aria-busy={previewPending}
+              className="absolute touch-none select-none outline-none focus-visible:ring-2 focus-visible:ring-primary"
+              style={{
+                inset: screenBorder,
+                borderRadius: borderWidth === 0 ? "inherit" : undefined,
+              }}
+              onPointerDown={handleStagePointerDown}
+              onPointerMove={handleStagePointerMove}
+              onPointerUp={endGesture}
+              onPointerCancel={endGesture}
+              onPointerLeave={() => {
+                if (!gestureRef.current) setHoverId(null);
+              }}
+              onDoubleClick={handleStageDoubleClick}
+            >
+              <div className="pointer-events-none absolute inset-0 overflow-hidden rounded-[inherit]">
                 <img
-                  key={item.layer.id}
-                  src={item.layer.src}
-                  alt=""
-                  aria-hidden="true"
+                  src={canvas.base}
+                  alt={title.title}
                   draggable={false}
-                  className="pointer-events-none absolute select-none"
+                  className={`block h-full w-full select-none ${credit ? "object-contain" : "object-cover"}`}
+                />
+                {liveItems.map((item) => (
+                  <img
+                    key={item.layer.id}
+                    src={item.layer.src}
+                    alt=""
+                    aria-hidden="true"
+                    draggable={false}
+                    className="pointer-events-none absolute select-none"
+                    style={{
+                      left: `${item.layer.x * 100}%`,
+                      top: `${item.layer.y * 100}%`,
+                      width: `${item.layer.width * 100}%`,
+                      height: `${item.layer.height * 100}%`,
+                      opacity: item.opacity,
+                    }}
+                  />
+                ))}
+              </div>
+
+              <StudioSelectionOverlay
+                width={canvasW}
+                height={canvasH}
+                screenUnit={screenUnit}
+                touch={touch}
+                safe={safeGuides}
+                safeInsets={[0.04, 0.08]}
+                hoverBox={hoverBox}
+                selectionBox={selectionBox}
+                guides={guides}
+              />
+
+              {selectedItem?.locked ? (
+                <div
+                  className="pointer-events-none absolute z-20 inline-flex items-center gap-1 rounded-full border border-white/15 bg-black/75 px-2 py-0.5 text-[10px] font-medium text-white shadow-md backdrop-blur-sm"
                   style={{
-                    left: `${item.layer.x * 100}%`,
-                    top: `${item.layer.y * 100}%`,
-                    width: `${item.layer.width * 100}%`,
-                    height: `${item.layer.height * 100}%`,
-                    opacity: item.opacity,
+                    left: `${clamp(selectedItem.layer.x * 100, 2, 76)}%`,
+                    top: `${clamp(selectedItem.layer.y * 100 - 5, 2, 92)}%`,
                   }}
-                />
-              ))}
+                >
+                  <Lock size={10} />
+                  {t("Locked")}
+                </div>
+              ) : null}
+
+              {editingItem ? (
+                <div
+                  className="absolute z-30"
+                  style={{
+                    left: `${clamp(editingItem.layer.x * 100, 2, 62)}%`,
+                    top: `${clamp(editingItem.layer.y * 100, 2, 86)}%`,
+                    width: `${clamp(Math.max(editingItem.layer.width, 0.36) * 100, 36, 94)}%`,
+                  }}
+                >
+                  <Input
+                    autoFocus
+                    aria-label={t("Edit custom text")}
+                    value={editingDraft}
+                    className="h-8 border-primary bg-black/85 text-center text-xs font-semibold text-white shadow-lg backdrop-blur-md"
+                    onChange={(e) => setEditingDraft(e.currentTarget.value)}
+                    onBlur={commitInlineText}
+                    onKeyDown={handleInlineInputKeyDown}
+                  />
+                </div>
+              ) : null}
             </div>
-
-            <StudioSelectionOverlay
-              width={canvasW}
-              height={canvasH}
-              screenUnit={screenUnit}
-              touch={touch}
-              safe={safeGuides}
-              safeInsets={[0.04, 0.08]}
-              hoverBox={hoverBox}
-              selectionBox={selectionBox}
-              guides={guides}
-            />
-
-            {selectedItem?.locked ? (
-              <div
-                className="pointer-events-none absolute z-20 inline-flex items-center gap-1 rounded-full border border-white/15 bg-black/75 px-2 py-0.5 text-[10px] font-medium text-white shadow-md backdrop-blur-sm"
-                style={{
-                  left: `${clamp(selectedItem.layer.x * 100, 2, 76)}%`,
-                  top: `${clamp(selectedItem.layer.y * 100 - 5, 2, 92)}%`,
-                }}
-              >
-                <Lock size={10} />
-                {t("Locked")}
-              </div>
-            ) : null}
-
-            {editingItem ? (
-              <div
-                className="absolute z-30"
-                style={{
-                  left: `${clamp(editingItem.layer.x * 100, 2, 62)}%`,
-                  top: `${clamp(editingItem.layer.y * 100, 2, 86)}%`,
-                  width: `${clamp(Math.max(editingItem.layer.width, 0.36) * 100, 36, 94)}%`,
-                }}
-              >
-                <Input
-                  autoFocus
-                  aria-label={t("Edit custom text")}
-                  value={editingDraft}
-                  className="h-8 border-primary bg-black/85 text-center text-xs font-semibold text-white shadow-lg backdrop-blur-md"
-                  onChange={(e) => setEditingDraft(e.currentTarget.value)}
-                  onBlur={commitInlineText}
-                  onKeyDown={handleInlineInputKeyDown}
-                />
-              </div>
-            ) : null}
           </div>
         ) : null}
       </StudioViewport>
+      {credit?.creatorUsername ? (
+        <p className="min-w-0 shrink-0 break-words px-4 pb-3 text-center text-xs text-fg-muted">
+          <span>MediUX</span>
+          {" · "}
+          {creatorLink ? (
+            <a
+              className="text-fg underline"
+              href={creatorLink}
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              {t("by {creator}", { creator: credit.creatorUsername })}
+            </a>
+          ) : (
+            t("by {creator}", { creator: credit.creatorUsername })
+          )}
+        </p>
+      ) : null}
     </div>
   );
 }

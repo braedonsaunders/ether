@@ -24,6 +24,8 @@ func (c *Catalog) savePersonMetadata(ctx context.Context, personID int64, p *tmd
 	if personID <= 0 || p == nil {
 		return
 	}
+	ctx, release := withoutProviderBudget(ctx)
+	defer release()
 	_, err := c.db.ExecContext(ctx, `INSERT INTO catalog_person_profiles(person_tmdb,known_for,biography,birthday,fetched_at)
 		VALUES(?,?,?,?,?) ON CONFLICT(person_tmdb) DO UPDATE SET known_for=excluded.known_for,
 		biography=excluded.biography,birthday=excluded.birthday,fetched_at=excluded.fetched_at`,
@@ -82,7 +84,7 @@ func (c *Catalog) ensurePersonMetadata(ctx context.Context, personID int64) {
 		defer cancel()
 		p, err := pd.PersonDetails(bctx, personID)
 		if err == nil && p != nil {
-			c.savePersonMetadata(bctx, personID, p)
+			c.savePersonMetadata(hctx, personID, p)
 		}
 		return nil
 	})

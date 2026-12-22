@@ -281,7 +281,7 @@ func (p *pool) checkBodyHeader(ctx context.Context, id string, groups []string, 
 		prio = core.PriorityPrefetch
 	}
 	var bodyStarted bool
-	err := p.withConn(ctx, prio, false, func(ctx context.Context, c *Conn) error {
+	err := p.withConn(ctx, prio, false, 2, func(ctx context.Context, c *Conn) error {
 		if p.o.UseGroup && len(groups) > 0 && !slices.Contains(groups, c.CurrentGroup()) {
 			if err := c.Group(ctx, groups[0]); err != nil && !errors.Is(err, ErrNoSuchGroup) {
 				return err
@@ -321,7 +321,7 @@ func (p *pool) verifyFullBody(ctx context.Context, id string, groups []string, p
 	}
 	var bodyStarted bool
 	var rtt, took time.Duration
-	err := p.withConn(ctx, prio, false, func(ctx context.Context, c *Conn) error {
+	err := p.withConn(ctx, prio, false, 2, func(ctx context.Context, c *Conn) error {
 		start := time.Now()
 		if p.o.UseGroup && len(groups) > 0 && !slices.Contains(groups, c.CurrentGroup()) {
 			if err := c.Group(ctx, groups[0]); err != nil && !errors.Is(err, ErrNoSuchGroup) {

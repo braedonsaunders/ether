@@ -85,10 +85,10 @@ GET /flows/catalogue/other
   body "{\"error\":{\"code\":\"method_not_allowed\",\"message\":\"method not allowed for this endpoint\"}}\n"
 GET /flows/templates
   200 Content-Type="application/json; charset=utf-8" Cache-Control="no-store"
-  body len=18339 sha256=eef7f91733d2319f "{\"templates\":[{\"id\":\"notify-critical-alerts\",\"name\":\"Critical server alerts\",\"description\":\"Notify immediately on provider/indexer outages, cache exhaustion, ba"...
+  body len=18771 sha256=9b9ccc4c6d5be47a "{\"templates\":[{\"id\":\"notify-critical-alerts\",\"name\":\"Critical server alerts\",\"description\":\"Notify immediately on provider/indexer outages, cache exhaustion, ba"...
 GET /flows/templates/
   200 Content-Type="application/json; charset=utf-8" Cache-Control="no-store"
-  body len=18339 sha256=eef7f91733d2319f "{\"templates\":[{\"id\":\"notify-critical-alerts\",\"name\":\"Critical server alerts\",\"description\":\"Notify immediately on provider/indexer outages, cache exhaustion, ba"...
+  body len=18771 sha256=9b9ccc4c6d5be47a "{\"templates\":[{\"id\":\"notify-critical-alerts\",\"name\":\"Critical server alerts\",\"description\":\"Notify immediately on provider/indexer outages, cache exhaustion, ba"...
 HEAD /flows/templates
   405 Allow="GET" Content-Type="application/json; charset=utf-8" Cache-Control="no-store"
   body "{\"error\":{\"code\":\"method_not_allowed\",\"message\":\"method not allowed for this endpoint\"}}\n"
@@ -325,7 +325,7 @@ GET /plugins/runtime-limits
   body "{\"runtimeLimits\":{}}\n"
 GET /plugins/community.example.dispatch/settings
   200 Content-Type="application/json; charset=utf-8" Cache-Control="no-store"
-  body "{\"schema\":{},\"settings\":{}}\n"
+  body "{\"integrationSettingPresence\":{},\"schema\":{},\"settings\":{}}\n"
 GET /plugins/community.example.dispatch/journal
   200 Content-Type="application/json; charset=utf-8" Cache-Control="no-store"
   body "{\"entries\":[]}\n"

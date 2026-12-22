@@ -309,7 +309,7 @@ func (idx *arrScanIndex) Page(ctx context.Context, dir, after string, limit int)
 		return nil, err
 	}
 	defer rows.Close()
-	out := make([]scan.IndexedEntry, 0, limit)
+	var out []scan.IndexedEntry // Nearly all folders hold far fewer files than limit.
 	for rows.Next() {
 		var e scan.IndexedEntry
 		if err := rows.Scan(&e.RelPath, &e.IndexKey, &e.IndexedSize, &e.PreviousPath, &e.DiskRelPath, &e.IndexRevision, &e.Reused); err != nil {

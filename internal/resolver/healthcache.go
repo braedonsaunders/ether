@@ -496,7 +496,11 @@ func (s *Service) verifiedAmongAt(ctx context.Context, ids []string, now time.Ti
 
 	slices.Sort(missing)
 	missing = slices.Compact(missing)
-	if !s.loadVerificationMisses(ctx, missing, now, window, epoch, out, hits) {
+	// A page of cards reads its stamps once; later ranking passes in the
+	// request take them from the page.
+	page := requestReleaseFactsPage(ctx)
+	missing = page.verifiedRead(missing, epoch, now, window, out, hits)
+	if len(missing) != 0 && !s.loadVerificationMisses(ctx, missing, now, window, epoch, out, hits, page) {
 		core.NoteKeepEvidenceGap(ctx)
 	}
 
@@ -514,7 +518,7 @@ func (s *Service) verifiedAmongAt(ctx context.Context, ids []string, now time.Ti
 // in one statement, independent of the number of cards sharing the lookup.
 // It reports false when the read failed or raced a revocation; the caller
 // records the evidence gap.
-func (s *Service) loadVerificationMisses(ctx context.Context, missing []string, now time.Time, window time.Duration, epoch uint64, out map[string]time.Time, hits map[string]*verificationGeneration) bool {
+func (s *Service) loadVerificationMisses(ctx context.Context, missing []string, now time.Time, window time.Duration, epoch uint64, out map[string]time.Time, hits map[string]*verificationGeneration, page *releaseFactsPage) bool {
 	pairs := make([][2]string, len(missing))
 	for i, id := range missing {
 		pairs[i] = [2]string{id, verificationScope(id)}
@@ -587,6 +591,7 @@ LEFT JOIN resolver_verified v ON v.release_id=wanted.id AND v.sample_version=1 A
 		}
 		s.boundVerifiedLocked(now)
 		s.verified[r.id] = entry
+		page.recordVerified(epoch, r.id, entry.at, current)
 	}
 	s.mu.Unlock()
 	return true

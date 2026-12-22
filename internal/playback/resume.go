@@ -215,6 +215,9 @@ func (s *resumeStore) nextSelectionVersion(at time.Time) int64 {
 type resumeStore struct {
 	db  *sql.DB
 	dir string
+	// mutations counts the writes this process starts on resume records and
+	// their indexes, so the pin loop can tell an idle pass from a changed one.
+	mutations atomic.Uint64
 	// held keeps resume records (and their keyframe indexes) through a
 	// database outage on a clustered node; nil writes synchronously.
 	held *store.Outbox[resumeKey, resumeWrite]
@@ -809,11 +812,11 @@ func (s *resumeStore) rememberedResolution(userID int64, key core.RatingKey, pro
 				file.Info.Height = max(file.Info.Height, core.ResolutionTier(video.Width, video.Height))
 			}
 		}
-		if !releasepolicy.ChannelSourceAllowed(file, got.duration, caps.BroadcastBitrateKbps) {
+		if !releasepolicy.ChannelSourceAllowed(file, got.duration, caps) || (caps.PreloadsChannelSource() && got.probe != nil && !releasepolicy.ChannelPreloadMediaAllowed(file, "", got.probe.info, caps)) {
 			return nil
 		}
 	}
-	if !rememberedOriginalAudioCurrent(profile, got.originalLanguage, original, got.res.Release) || !offlineSourceFits(got.res.Release, caps, got.size, got.duration) || !sourceFitsBitrate(got.size, got.duration, 0, caps.BroadcastBitrateKbps) {
+	if !rememberedOriginalAudioCurrent(profile, got.originalLanguage, original, got.res.Release) || !offlineSourceFits(got.res.Release, caps, got.size, got.duration) || !sourceFitsBitrate(got.size, got.duration, 0, caps.ChannelSourceBitrateLimit()) {
 		return nil
 	}
 	if got.probe != nil && !rememberedInfoCodecCurrent(got.probe.info, caps) {
@@ -964,6 +967,7 @@ func (s *resumeStore) readResumeNZB(ctx context.Context, rec *resumeRecord) ([]b
 }
 
 func (s *resumeStore) save(ctx context.Context, rec resumeRecord, nzb []byte) error {
+	s.mutations.Add(1)
 	forgetResume(ctx, rec.userID, rec.key)
 	if len(nzb) == 0 {
 		return errors.New("playback: empty nzb")
@@ -1184,6 +1188,7 @@ func (s *resumeStore) delete(ctx context.Context, userID int64, key core.RatingK
 // deleteRows deletes a viewer's resume row for a title and, with caches, the
 // keyframe indexes and probes of every release of it.
 func (s *resumeStore) deleteRows(ctx context.Context, userID int64, key core.RatingKey, caches bool) error {
+	s.mutations.Add(1)
 	// A concurrent sweep can see the SQL row disappear as soon as the
 	// delete commits, so drop the live choice before the delete as well as
 	// after it. Never hold freshMu across SQL: live readers sit on client
@@ -1211,6 +1216,7 @@ func (s *resumeStore) deleteRows(ctx context.Context, userID int64, key core.Rat
 // playing release reads them; the orphan sweep collects them after it ends),
 // and payloads no row references any more are collected.
 func (s *resumeStore) invalidateTitle(ctx context.Context, key core.RatingKey, sessions map[resumeKey]bool) error {
+	s.mutations.Add(1)
 	defer s.invalidateLocalTitle(ctx, key)
 	var drop []resumeRecord
 	single := key.Kind() != core.KindShow && key.Kind() != core.KindSeason
@@ -1313,6 +1319,7 @@ func (s *resumeStore) saveIndexForFile(ctx context.Context, userID int64, key co
 }
 
 func (s *resumeStore) writeIndex(ctx context.Context, userID int64, key core.RatingKey, releaseID string, points []core.KeyframePoint, source core.KeyframeIndexSource, matches func(resumeRecord) bool) error {
+	s.mutations.Add(1)
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err

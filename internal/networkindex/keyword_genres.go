@@ -56,7 +56,16 @@ func postgresKeywordMemberGenres(delta string) string {
 		" ORDER BY " + keywordGenreDims + keywordGenreUpsert
 }
 
-func postgresKeywordGenreTriggers() string {
+// keywordMemberGenreQueue appends the genre changes of a statement's
+// keyword member changes to the PostgreSQL queue (version 4).
+func keywordMemberGenreQueue(delta string) string {
+	return pgQueueCount(keywordGenrePendingTable, keywordGenreDims, delta,
+		"("+keywordGenresFromMembers+"changed"+keywordGenresJoin+") x") + pgQueueCommitted
+}
+
+// postgresKeywordGenreStatements upserts the genre buckets of catalog_genres
+// changes, or with queue appends them to the queue the fold moves.
+func postgresKeywordGenreStatements(queue bool) string {
 	var sql string
 	for _, event := range []struct{ name, tables, changes string }{
 		{"INSERT", "NEW TABLE AS added", "SELECT key,genre,1 AS n FROM added"},
@@ -79,6 +88,10 @@ func postgresKeywordGenreTriggers() string {
 			") e JOIN network_index_keyword_members m ON m.key=e.key WHERE v.titles=0 AND v.genre=e.genre" +
 			" AND v.keyword=m.keyword AND v.scope=m.scope AND v.studio=m.studio AND v.eligible=m.eligible AND v.rating_rank=m.rating_rank;"
 		body := "IF " + hasSavedKeywords + " THEN " + upsert + cleanup + " END IF;"
+		if queue {
+			body = "IF " + hasSavedKeywords + " THEN " + deltas + "INSERT INTO " + keywordGenrePendingTable + "(" + keywordGenreDims +
+				",titles) SELECT " + keywordGenreDims + ",titles FROM deltas WHERE titles<>0;" + pgQueueCommitted + " END IF;"
+		}
 		name := "network_keyword_genre_" + strings.ToLower(event.name)
 		sql += "CREATE FUNCTION " + name + "() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN " +
 			body + " RETURN NULL; END $$;" +

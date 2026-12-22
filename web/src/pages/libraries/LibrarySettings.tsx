@@ -232,7 +232,7 @@ function PresentationsEditor({
   setupBlocked: boolean;
   onChange: (value: AppSwitchPatch) => void;
 }) {
-  const adapterOnly = Boolean(switches.adapterOnly);
+  const adapterOnly = Boolean(resolved.metadataOnly || switches.adapterOnly);
   const byApp = new Map<PresentationAppKey, ResolvedAppPresentation>(
     resolved.apps.map((a) => [a.app, a]),
   );
@@ -253,9 +253,11 @@ function PresentationsEditor({
       description={
         setupBlocked
           ? t("This library stays hidden in apps until you finish plugin setup.")
-          : adapterOnly
-            ? t("This library is served only through the plugin’s own app.")
-            : undefined
+          : resolved.metadataOnly
+            ? t("This library contains metadata only.")
+            : adapterOnly
+              ? t("This library is served only through the plugin’s own app.")
+              : undefined
       }
     >
       {setupBlocked && library.pluginId ? (
@@ -300,7 +302,7 @@ function PresentationsEditor({
             />
           );
         })}
-      {library.source === "plugin" ? (
+      {library.source === "plugin" && !resolved.metadataOnly ? (
         <SettingsRow
           setting="library-own-app-only"
           title={t("Only in its own app")}

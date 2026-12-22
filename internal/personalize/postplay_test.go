@@ -153,7 +153,8 @@ func TestRuntimeFitByHour(t *testing.T) {
 }
 
 // The hook queue: franchise-next first with its reason, watched titles
-// excluded, cached per session.
+// excluded, cached per session. These tests rank through BuildPostPlay:
+// PostPlay is the same build under a client budget a cold rank can outlast.
 func TestPostPlayRanking(t *testing.T) {
 	h := newHarness(t, nil)
 	u := core.User{ID: 41, Username: "scifi"}
@@ -167,7 +168,7 @@ func TestPostPlayRanking(t *testing.T) {
 	ctx := context.Background()
 	hc := hubContext(testNow, core.DeviceTV)
 
-	picks, err := h.e.PostPlay(ctx, &u, movieKey(0, 4), hc, 12)
+	picks, err := h.e.BuildPostPlay(ctx, &u, movieKey(0, 4), hc, 12)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -222,7 +223,7 @@ func TestPostPlayRanking(t *testing.T) {
 	// Deterministic and session-cached: a second call serves the same
 	// ranking without another Similar round-trip.
 	simCalls := h.cat.callCount("similar")
-	again, err := h.e.PostPlay(ctx, &u, movieKey(0, 4), hc, 12)
+	again, err := h.e.BuildPostPlay(ctx, &u, movieKey(0, 4), hc, 12)
 	if err != nil || len(again) != len(picks) || again[0].Title.Key != picks[0].Title.Key {
 		t.Fatalf("cached ranking differs: %v", err)
 	}
@@ -238,7 +239,7 @@ func TestPostPlayRestrictions(t *testing.T) {
 	h.users.users = []core.User{u}
 	h.finish(u.ID, movieKey(5, 20), testNow.Add(-time.Hour)) // a Family film
 	h.rebuild(u)
-	picks, err := h.e.PostPlay(context.Background(), &u, movieKey(5, 20), hubContext(testNow, core.DeviceTV), 20)
+	picks, err := h.e.BuildPostPlay(context.Background(), &u, movieKey(5, 20), hubContext(testNow, core.DeviceTV), 20)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -255,7 +256,7 @@ func TestPostPlayColdViewer(t *testing.T) {
 	u := core.User{ID: 43, Username: "new"}
 	h.users.users = []core.User{u}
 	h.rebuild(u)
-	picks, err := h.e.PostPlay(context.Background(), &u, movieKey(1, 30), hubContext(testNow, core.DeviceTV), 8)
+	picks, err := h.e.BuildPostPlay(context.Background(), &u, movieKey(1, 30), hubContext(testNow, core.DeviceTV), 8)
 	if err != nil {
 		t.Fatal(err)
 	}

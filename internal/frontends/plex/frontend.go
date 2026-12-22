@@ -193,9 +193,9 @@ func (f Frontend) Mount(ctx context.Context, host frontend.Host) (frontend.Insta
 		listeners:  f.ListenersFunc,
 	}
 	if f.WatchRefresh != nil {
-		instance.unsubscribe = f.WatchRefresh(srv.WatchStateChanged, explicitOnly)
+		instance.unsubscribe = f.WatchRefresh(srv.ctx, srv.watchStateChanged, explicitOnly)
 	} else if host.WatchRefresh != nil {
-		instance.unsubscribe = host.WatchRefresh(srv.WatchStateChanged, explicitOnly)
+		instance.unsubscribe = host.WatchRefresh(srv.ctx, srv.watchStateChanged, explicitOnly)
 	}
 	return instance, nil
 }

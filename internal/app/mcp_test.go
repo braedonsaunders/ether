@@ -30,6 +30,9 @@ import (
 
 func TestMCPBuiltinToolsAndEndToEndWorkflow(t *testing.T) {
 	const proxyKey = "mcp-hosting-test-shared-secret"
+	const publicHost = "ether.example.com"
+	const publicOrigin = "https://" + publicHost
+	t.Setenv(config.PublicURLEnv, publicOrigin+":443")
 	t.Setenv("ETHER_PROXY_AUTH_HEADER", "X-Ether-Console-Key")
 	t.Setenv("ETHER_PROXY_AUTH_SECRET", proxyKey)
 	t.Setenv(config.TrustedProxiesEnv, "127.0.0.1/32")
@@ -76,6 +79,7 @@ func TestMCPBuiltinToolsAndEndToEndWorkflow(t *testing.T) {
 	}{
 		{"audit_log_list", true},
 		{"backup_list", true},
+		{"catalog_search", true},
 		{"client_diagnostics", true},
 		{"start_fresh", false},
 		{"arr_options", true},
@@ -256,45 +260,100 @@ func TestMCPBuiltinToolsAndEndToEndWorkflow(t *testing.T) {
 		t.Fatalf("console key without MCP grant: %d, %s", got.Code, got.Body.String())
 	}
 
-	// Pair through the public OAuth endpoints and authenticated console API.
-	reg, err := http.Post(srv.URL+"/ether/oauth/register", "application/json", strings.NewReader(`{"client_name":"Claude Desktop","redirect_uris":["http://127.0.0.1:9876/cb"]}`))
-	if err != nil {
-		t.Fatal(err)
+	// Simulate the HTTP request Traefik sends after terminating public HTTPS.
+	proxyCall := func(method, host, path, body string, headers map[string]string) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest(method, "http://"+host+path, strings.NewReader(body))
+		req.RemoteAddr = "127.0.0.1:4545"
+		req.Header.Set("X-Forwarded-For", "203.0.113.30")
+		req.Header.Set("X-Forwarded-Proto", "https")
+		for key, value := range headers {
+			req.Header.Set(key, value)
+		}
+		rec := httptest.NewRecorder()
+		a.Handler().ServeHTTP(rec, req)
+		return rec
 	}
-	defer reg.Body.Close()
+	for path, fields := range map[string]map[string]any{
+		"/.well-known/oauth-protected-resource": {
+			"resource": publicOrigin + "/ether/mcp", "authorization_servers": []any{publicOrigin},
+		},
+		"/.well-known/oauth-protected-resource/ether/mcp": {
+			"resource": publicOrigin + "/ether/mcp", "authorization_servers": []any{publicOrigin},
+		},
+		"/.well-known/oauth-authorization-server": {
+			"issuer":                 publicOrigin,
+			"authorization_endpoint": publicOrigin + "/ether/oauth/authorize",
+			"registration_endpoint":  publicOrigin + "/ether/oauth/register",
+			"token_endpoint":         publicOrigin + "/ether/oauth/token",
+		},
+	} {
+		rec := proxyCall(http.MethodGet, publicHost, path, "", nil)
+		var got map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil || rec.Code != http.StatusOK {
+			t.Fatalf("public discovery at %s: %d %s", path, rec.Code, rec.Body)
+		}
+		for key, want := range fields {
+			if !reflect.DeepEqual(got[key], want) {
+				t.Errorf("public discovery at %s %s = %v, want %v", path, key, got[key], want)
+			}
+		}
+	}
+	challenged := proxyCall(http.MethodPost, publicHost+":443", "/ether/mcp", "{}", map[string]string{"Origin": publicOrigin})
+	wantChallenge := `Bearer resource_metadata="` + publicOrigin + `/.well-known/oauth-protected-resource/ether/mcp"`
+	if challenged.Code != http.StatusUnauthorized || challenged.Header().Get("WWW-Authenticate") != wantChallenge {
+		t.Fatalf("public challenge: %d %q", challenged.Code, challenged.Header().Get("WWW-Authenticate"))
+	}
+	for _, tc := range []struct {
+		host, origin string
+		postStatus   int
+		allowOrigin  string
+	}{
+		{publicHost + ":443", publicOrigin, http.StatusUnauthorized, publicOrigin},
+		{publicHost, "http://" + publicHost, http.StatusForbidden, ""},
+		{publicHost, publicOrigin + ":8443", http.StatusForbidden, ""},
+		{"unlisted.example.net", "https://unlisted.example.net", http.StatusMisdirectedRequest, ""},
+	} {
+		headers := map[string]string{"Origin": tc.origin, "X-Forwarded-Host": publicHost}
+		if rec := proxyCall(http.MethodPost, tc.host, "/ether/mcp", "{}", headers); rec.Code != tc.postStatus {
+			t.Errorf("POST Host %s Origin %s: %d, want %d", tc.host, tc.origin, rec.Code, tc.postStatus)
+		}
+		rec := proxyCall(http.MethodOptions, tc.host, "/ether/mcp", "", headers)
+		if got := rec.Header().Get("Access-Control-Allow-Origin"); rec.Code != http.StatusNoContent || got != tc.allowOrigin {
+			t.Errorf("preflight Host %s Origin %s: %d %q, want 204 %q", tc.host, tc.origin, rec.Code, got, tc.allowOrigin)
+		}
+	}
+
+	// Pair through the public OAuth endpoints and authenticated console API.
+	reg := proxyCall(http.MethodPost, publicHost, "/ether/oauth/register",
+		`{"client_name":"Claude Desktop","redirect_uris":["http://127.0.0.1:9876/cb"]}`,
+		map[string]string{"Content-Type": "application/json"})
 	var registration struct {
 		ClientID string `json:"client_id"`
 	}
-	if err := json.NewDecoder(reg.Body).Decode(&registration); err != nil || reg.StatusCode != 201 {
-		t.Fatalf("registration %d %v", reg.StatusCode, err)
+	if err := json.Unmarshal(reg.Body.Bytes(), &registration); err != nil || reg.Code != http.StatusCreated {
+		t.Fatalf("registration %d %v", reg.Code, err)
 	}
 	verifier := strings.Repeat("v", 43)
 	sum := sha256.Sum256([]byte(verifier))
 	challenge := base64.RawURLEncoding.EncodeToString(sum[:])
 	redirect := "http://127.0.0.1:9876/cb"
-	params := url.Values{"response_type": {"code"}, "client_id": {registration.ClientID}, "redirect_uri": {redirect}, "code_challenge": {challenge}, "code_challenge_method": {"S256"}, "scope": {"full"}, "resource": {srv.URL + "/ether/mcp"}}
-	noRedirect := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	authorizeURL := srv.URL + "/ether/oauth/authorize?" + params.Encode()
-	blocked, err := noRedirect.Get(authorizeURL)
-	if err != nil {
-		t.Fatal(err)
+	params := url.Values{"response_type": {"code"}, "client_id": {registration.ClientID}, "redirect_uri": {redirect}, "code_challenge": {challenge}, "code_challenge_method": {"S256"}, "scope": {"full"}, "resource": {publicOrigin + ":443/ether/mcp"}}
+	authorizePath := "/ether/oauth/authorize?"
+	if blocked := proxyCall(http.MethodGet, publicHost, authorizePath+params.Encode(), "", nil); blocked.Code != http.StatusForbidden {
+		t.Fatalf("authorize without proxy admission: %d", blocked.Code)
 	}
-	defer blocked.Body.Close()
-	if blocked.StatusCode != http.StatusForbidden {
-		t.Fatalf("authorize without proxy admission: %d", blocked.StatusCode)
+	browserHeaders := map[string]string{"X-Ether-Console-Key": proxyKey, "Origin": publicOrigin}
+	params.Set("resource", "http://"+publicHost+"/ether/mcp")
+	if wrong := proxyCall(http.MethodGet, publicHost, authorizePath+params.Encode(), "", browserHeaders); wrong.Code != http.StatusBadRequest {
+		t.Fatalf("authorize with HTTP resource: %d", wrong.Code)
 	}
-	browserRequest, _ := http.NewRequest(http.MethodGet, authorizeURL, nil)
-	browserRequest.Header.Set("X-Ether-Console-Key", proxyKey)
-	browserRequest.Header.Set("X-Forwarded-For", "203.0.113.30")
-	auth, err := noRedirect.Do(browserRequest)
-	if err != nil {
-		t.Fatal(err)
+	params.Set("resource", publicOrigin+":443/ether/mcp")
+	auth := proxyCall(http.MethodGet, publicHost, authorizePath+params.Encode(), "", browserHeaders)
+	if auth.Code != http.StatusSeeOther {
+		t.Fatalf("authorize: %d %s", auth.Code, auth.Body)
 	}
-	defer auth.Body.Close()
-	if auth.StatusCode != 303 {
-		t.Fatalf("authorize: %d", auth.StatusCode)
-	}
-	location, err := url.Parse(auth.Header.Get("Location"))
+	location, err := url.Parse(auth.Header().Get("Location"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -319,17 +378,25 @@ func TestMCPBuiltinToolsAndEndToEndWorkflow(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	form := url.Values{"grant_type": {"authorization_code"}, "client_id": {registration.ClientID}, "redirect_uri": {redirect}, "code": {dest.Query().Get("code")}, "code_verifier": {verifier}, "resource": {srv.URL + "/ether/mcp"}}
-	exchange, err := http.PostForm(srv.URL+"/ether/oauth/token", form)
-	if err != nil {
-		t.Fatal(err)
+	form := url.Values{"grant_type": {"authorization_code"}, "client_id": {registration.ClientID}, "redirect_uri": {redirect}, "code": {dest.Query().Get("code")}, "code_verifier": {verifier}}
+	tokenPath := "/ether/oauth/token"
+	formHeaders := map[string]string{"Content-Type": "application/x-www-form-urlencoded"}
+	form.Set("resource", publicOrigin+":8443/ether/mcp")
+	if wrong := proxyCall(http.MethodPost, publicHost, tokenPath, form.Encode(), formHeaders); wrong.Code != http.StatusBadRequest {
+		t.Fatalf("exchange with wrong resource port: %d", wrong.Code)
 	}
-	defer exchange.Body.Close()
+	form.Set("resource", publicOrigin+"/ether/mcp")
+	if wrong := proxyCall(http.MethodPost, publicHost+":8443", tokenPath, form.Encode(), formHeaders); wrong.Code != http.StatusBadRequest {
+		t.Fatalf("exchange on wrong origin: %d", wrong.Code)
+	}
+	// The token endpoint can infer the same resource even when Host includes :443.
+	form.Del("resource")
+	exchange := proxyCall(http.MethodPost, publicHost+":443", tokenPath, form.Encode(), formHeaders)
 	var issued struct {
 		Token string `json:"access_token"`
 	}
-	if err := json.NewDecoder(exchange.Body).Decode(&issued); err != nil || exchange.StatusCode != 200 {
-		t.Fatalf("token %d %v", exchange.StatusCode, err)
+	if err := json.Unmarshal(exchange.Body.Bytes(), &issued); err != nil || exchange.Code != http.StatusOK {
+		t.Fatalf("token %d %v", exchange.Code, err)
 	}
 	mcpToken := issued.Token
 
@@ -610,9 +677,14 @@ func TestMCPBuiltinToolsAndEndToEndWorkflow(t *testing.T) {
 	if len(results) == 0 {
 		t.Fatalf("catalog_search returned no results: %v", searchRes)
 	}
-	foundKey := results[0].(map[string]any)["key"].(string)
+	first := results[0].(map[string]any)
+	foundKey := first["key"].(string)
 	if foundKey != fmt.Sprint(int64(movieKey)) {
 		t.Fatalf("catalog_search key = %q, want %d", foundKey, movieKey)
+	}
+	wantSelection := map[string]any{"key": float64(movieKey), "title": "Heat"}
+	if first["type"] != "movie" || first["title"] != "Heat" || !reflect.DeepEqual(first["selection"], wantSelection) {
+		t.Fatalf("catalog_search summary or selection changed: %v", first)
 	}
 
 	histRes := mcpCall("playback_history", map[string]any{"sinceHours": 24})

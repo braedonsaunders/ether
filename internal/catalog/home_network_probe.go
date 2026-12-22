@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/libraryfilter"
+	"github.com/braedonsaunders/ether/internal/networkindex"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -51,13 +52,13 @@ func (p networkReadPlan) keywordCandidates(alias, name string, seek libraryfilte
 		" (SELECT 1 FROM network_index_keywords k WHERE k.keyword=w.keyword))," +
 		" raw_words AS MATERIALIZED (SELECT w.keyword FROM unwatched w WHERE EXISTS" +
 		" (SELECT 1 FROM " + rawTable + " WHERE " + rawMatch + " LIMIT 1 OFFSET 0))," +
-		" raw_buckets AS MATERIALIZED (SELECT " + scope + " FROM raw_words w CROSS JOIN network_index_counts b" +
+		" raw_buckets AS MATERIALIZED (SELECT " + scope + " FROM raw_words w CROSS JOIN " + networkindex.CountTotals + " b" +
 		" WHERE " + dims + " AND b.titles>0)," +
 		" saved_buckets AS MATERIALIZED (SELECT " + scope + " FROM words w CROSS JOIN network_index_keyword_counts b" +
 		" WHERE b.keyword=w.keyword AND " + dims + " AND b.titles>0"
 	args = append(append(args, dimsArgs...), dimsArgs...)
 	if seek.GenreWhere != "" {
-		query += " AND EXISTS (SELECT 1 FROM network_index_keyword_genre_counts g" +
+		query += " AND EXISTS (SELECT 1 FROM " + networkindex.KeywordGenreTotals + " g" +
 			" WHERE g.keyword=w.keyword AND g.scope=b.scope AND g.studio=b.studio AND g.eligible=b.eligible" +
 			" AND g.rating_rank=b.rating_rank AND (" + strings.ReplaceAll(seek.GenreWhere, "f.genre", "g.genre") +
 			") AND g.titles>0 LIMIT 1 OFFSET 0)"
@@ -285,9 +286,9 @@ func (p networkReadPlan) valueCandidates(alias, name, table, index, where string
 	dims += " AND b.titles>0"
 	match := networkBucketMatch + " AND (" + where + ")"
 	if p.dialect == store.Postgres {
-		return "SELECT m.key FROM network_index_counts b CROSS JOIN LATERAL (SELECT m.key FROM " + table + " m WHERE " +
+		return "SELECT m.key FROM " + networkindex.CountTotals + " b CROSS JOIN LATERAL (SELECT m.key FROM " + table + " m WHERE " +
 			match + " OFFSET 0) m WHERE " + dims, append(append([]any{}, values...), args...)
 	}
-	return "SELECT m.key FROM network_index_counts b CROSS JOIN " + table + " m" + p.indexedBy(index) +
+	return "SELECT m.key FROM " + networkindex.CountTotals + " b CROSS JOIN " + table + " m" + p.indexedBy(index) +
 		" WHERE " + dims + " AND " + match, append(args, values...)
 }

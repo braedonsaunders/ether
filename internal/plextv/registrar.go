@@ -2,6 +2,8 @@ package plextv
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -15,6 +17,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/perftrace"
 	"github.com/braedonsaunders/ether/internal/remote"
 	"github.com/braedonsaunders/ether/internal/store"
 )
@@ -104,6 +107,10 @@ type Status struct {
 // collaborators get production defaults or are disabled.
 type RegistrarOptions struct {
 	Config ConfigStore
+	// OwnerCache keeps the owner's last verified Plex Pass state and
+	// features across restarts, so a server answers with them before its
+	// first plex.tv refresh after listening. Nil keeps nothing.
+	OwnerCache OwnerCache
 	// Client carries the server identity; built from Config when nil.
 	Client  *Client
 	BaseURL string // for the default client (tests)
@@ -320,7 +327,54 @@ func NewRegistrar(o RegistrarOptions) (*Registrar, error) {
 		OnChange:  r.notifyChange,
 	})
 	r.refreshConfigStatus(o.Config.Read())
+	r.restoreOwner()
 	return r, nil
+}
+
+// OwnerSnapshot is the owner's Plex Pass state and features as plex.tv last
+// confirmed them, for the account the token names.
+type OwnerSnapshot struct {
+	Account       string   `json:"account"`
+	PlexPass      bool     `json:"plexPass"`
+	OwnerFeatures []string `json:"ownerFeatures"`
+}
+
+// OwnerCache stores the last OwnerSnapshot.
+type OwnerCache interface {
+	Load() (OwnerSnapshot, bool)
+	Save(OwnerSnapshot) error
+}
+
+// ownerAccount identifies a sign-in in an OwnerSnapshot without keeping
+// its token.
+func ownerAccount(token string) string {
+	sum := sha256.Sum256([]byte("plextv-owner\x00" + token))
+	return hex.EncodeToString(sum[:16])
+}
+
+// restoreOwner serves the last verified owner state until RefreshOwner
+// replaces it. A snapshot of another sign-in is ignored.
+func (r *Registrar) restoreOwner() {
+	if r.o.OwnerCache == nil || r.claimedToken == "" {
+		return
+	}
+	snap, ok := r.o.OwnerCache.Load()
+	if !ok || snap.Account != ownerAccount(r.claimedToken) {
+		return
+	}
+	r.mu.Lock()
+	r.st.PlexPass = snap.PlexPass
+	r.st.OwnerFeatures = slices.Clone(snap.OwnerFeatures)
+	r.mu.Unlock()
+}
+
+func (r *Registrar) saveOwner(token string, pass bool, features []string) {
+	if r.o.OwnerCache == nil {
+		return
+	}
+	if err := r.o.OwnerCache.Save(OwnerSnapshot{Account: ownerAccount(token), PlexPass: pass, OwnerFeatures: slices.Clone(features)}); err != nil {
+		r.log.Warn("Could not keep the Plex Pass state for the next start", "err", err)
+	}
 }
 
 // Client returns the server-identity plex.tv client.
@@ -345,9 +399,9 @@ func (r *Registrar) Start(ctx context.Context) error {
 	done := make(chan struct{})
 	r.done = done
 	loopDone := make(chan struct{})
-	go r.loop(ctx, loopDone)
+	go r.loop(perftrace.WithOrigin(ctx, "plex.tv registrar"), loopDone)
 	presenceDone := make(chan struct{})
-	go func() { defer close(presenceDone); r.runPresence(ctx) }()
+	go func() { defer close(presenceDone); r.runPresence(perftrace.WithOrigin(ctx, "plex.tv presence")) }()
 	go func() { <-loopDone; <-presenceDone; close(done) }()
 	return nil
 }
@@ -2200,7 +2254,9 @@ func (r *Registrar) RefreshOwner(ctx context.Context) error {
 	r.st.PlexPass = pass
 	r.st.OwnerFeatures = ownerFeatures(features, acct.Subscription.Features)
 	r.next[taskOwner] = r.o.Now().Add(r.o.OwnerInterval)
+	saved := slices.Clone(r.st.OwnerFeatures)
 	r.mu.Unlock()
+	r.saveOwner(cfg.Plex.Token, pass, saved)
 	r.notifyChange()
 	return nil
 }

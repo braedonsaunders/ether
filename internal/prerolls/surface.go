@@ -73,12 +73,15 @@ func featureTitle(t *core.Title) string {
 	return t.Title
 }
 
+// clipOf describes a ready pre-roll from stored data only: the stream
+// description stored with its converted file, so clients see an analyzed
+// item (#1691). It never probes the file.
 func (s *Service) clipOf(p Preroll) core.PrerollClip {
 	return core.PrerollClip{
 		Key: p.Key(), Name: p.Name, Path: s.artifact(p, ".mp4"),
 		Duration: time.Duration(p.Video.DurationMs) * time.Millisecond,
 		Width:    p.Video.Width, Height: p.Video.Height, BitrateKbps: p.bitrate, Size: p.sizeBytes,
-		Order: p.Order, UpdatedAt: p.UpdatedAt,
+		Order: p.Order, UpdatedAt: p.UpdatedAt, Info: decodeClipMedia(p.media),
 	}
 }
 

@@ -1,4 +1,5 @@
 import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   FEATURED_BANNER,
@@ -653,6 +654,113 @@ describe("Recommendations designer", () => {
       Number(element.getAttribute("aria-label")?.match(/^#(\d+):/)?.[1]);
     expect(slot(south)).toBe(slot(north) + 1);
   });
+
+  it.each(["Cancel", "Escape"])("leaves child settings alone after %s", async (close) => {
+    const { fake } = renderApp("/recommendations?editing=3");
+    const user = userEvent.setup();
+    await screen.findByRole("region", { name: "#1: Continue Watching" }, WAIT);
+    fireEvent.click(screen.getByRole("button", { name: "Whose screen" }));
+    const exitingOverlay = document.createElement("div");
+    if (close === "Escape") {
+      exitingOverlay.setAttribute("data-ui-overlay", "");
+      document.body.append(exitingOverlay);
+    }
+    try {
+      fireEvent.click(screen.getByRole("menuitem", { name: "Set up a kid’s viewing" }));
+      const setup = await screen.findByRole("dialog", { name: "Set up The Kids as a child" }, WAIT);
+      fireEvent.click(within(setup).getByRole("radio", { name: "Young children" }));
+      if (close === "Escape") await user.keyboard("{Escape}");
+      else await user.click(within(setup).getByRole("button", { name: "Cancel" }));
+      await waitFor(() => expect(setup).not.toBeInTheDocument(), WAIT);
+      expect(calls(fake, "PATCH", "/users/3")).toHaveLength(0);
+      expect(calls(fake, "PUT", "/safety/policies/3")).toHaveLength(0);
+      expect(calls(fake, "PUT", "/pages/")).toHaveLength(0);
+      expect(localStorage.getItem("ether.childSetup.pending:3")).toBeNull();
+    } finally {
+      exitingOverlay.remove();
+    }
+  });
+
+  it("cleans old child setup storage at Console startup", async () => {
+    localStorage.setItem("ether.childSetup.pending", "yes");
+    localStorage.setItem("ether.childSetup.pending:3", "yes");
+    localStorage.setItem("ether.childSetup.pending:9", "yes");
+    localStorage.setItem("ether.recommendations.compact", "true");
+    renderApp("/");
+    await waitFor(() => {
+      expect(localStorage.getItem("ether.childSetup.pending")).toBeNull();
+      expect(localStorage.getItem("ether.childSetup.pending:3")).toBeNull();
+      expect(localStorage.getItem("ether.childSetup.pending:9")).toBeNull();
+    }, WAIT);
+    expect(localStorage.getItem("ether.recommendations.compact")).toBe("true");
+  });
+
+  it.each(["retry", "reopen"])(
+    "keeps a partial save inside child setup and can %s",
+    async (action) => {
+      let savedRating = false;
+      let rejectHomeRead = true;
+      const { fake } = renderApp("/recommendations?editing=3&task=child", {}, (fixture) => {
+        const fetch = fixture.fetch;
+        fixture.fetch = async (input, init) => {
+          const path = String(input);
+          if (savedRating && rejectHomeRead && path.endsWith("/pages/home") && !init?.method) {
+            rejectHomeRead = false;
+            return Response.json(
+              { error: { message: "Fixture Home save failed" } },
+              { status: 500 },
+            );
+          }
+          const response = await fetch(input, init);
+          if (init?.method === "PATCH" && path.endsWith("/users/3") && response.ok)
+            savedRating = true;
+          return response;
+        };
+      });
+      const setup = await screen.findByRole("dialog", { name: "Set up The Kids as a child" }, WAIT);
+      const wizard = within(setup);
+      fireEvent.click(wizard.getByRole("radio", { name: "Young children" }));
+      const next = wizard.getByRole("button", { name: "Next" });
+      for (let step = 0; step < 2; step++) {
+        await waitFor(() => expect(next).toBeEnabled(), WAIT);
+        fireEvent.click(next);
+      }
+      fireEvent.click(wizard.getByRole("switch", { name: "Only rows I choose" }));
+      fireEvent.click(next);
+      fireEvent.click(wizard.getByRole("button", { name: "Save" }));
+
+      const alert = await wizard.findByRole("alert", {}, WAIT);
+      expect(alert).toHaveTextContent("Some child settings were saved. Try again to finish setup.");
+      expect(alert).toHaveTextContent("Fixture Home save failed");
+      expect(wizard.getByRole("heading", { name: /Check what they’ll see/ })).toBeVisible();
+      expect(
+        wizard.getByText("Every page, search and library only shows TV-Y and below."),
+      ).toBeVisible();
+      expect(calls(fake, "PATCH", "/users/3")[0]?.body).toMatchObject({ maxContentRating: "TV-Y" });
+      expect(calls(fake, "PUT", "/pages/home")).toHaveLength(0);
+      expect(localStorage.getItem("ether.childSetup.pending:3")).toBeNull();
+
+      if (action === "retry") {
+        fireEvent.click(wizard.getByRole("button", { name: "Try again" }));
+        await waitFor(() => expect(setup).not.toBeInTheDocument(), WAIT);
+        expect(calls(fake, "PATCH", "/users/3")).toHaveLength(1);
+        expect(calls(fake, "PUT", "/pages/home")).toHaveLength(1);
+      } else {
+        fireEvent.click(wizard.getByRole("button", { name: "Cancel" }));
+        await waitFor(() => expect(setup).not.toBeInTheDocument(), WAIT);
+        fireEvent.click(screen.getByRole("button", { name: "Whose screen" }));
+        fireEvent.click(screen.getByRole("menuitem", { name: "Set up a kid’s viewing" }));
+        const reopened = within(
+          await screen.findByRole("dialog", { name: "Set up The Kids as a child" }, WAIT),
+        );
+        expect(
+          await reopened.findByRole("button", { name: "Content rating limit" }, WAIT),
+        ).toHaveTextContent("TV-Y");
+        expect(reopened.queryByRole("alert")).toBeNull();
+        expect(calls(fake, "PUT", "/pages/home")).toHaveLength(0);
+      }
+    },
+  );
 
   it("keeps saved safety settings when applying a child preset and opting in to its keyword blocks", async () => {
     const { fake } = renderApp("/recommendations?editing=3");

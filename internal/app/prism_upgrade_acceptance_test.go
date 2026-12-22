@@ -385,7 +385,7 @@ func TestPrismUpgradePostgresPreservesDeliveredRows(t *testing.T) {
 		}
 		// catalog/10 creates this index. It runs after auth/4. A collision
 		// must undo every pending migration, not leave a partial schema.
-		if _, err := db.ExecContext(ctx, `CREATE INDEX catalog_titles_episode_aired ON catalog_titles(key)`); err != nil {
+		if _, err := db.ExecContext(ctx, `CREATE INDEX catalog_titles_episode_global_aired ON catalog_titles(key)`); err != nil {
 			t.Fatal(err)
 		}
 		err = store.Migrate(ctx, db)
@@ -782,7 +782,9 @@ func openSQLiteRW(t *testing.T, path string) *sql.DB {
 	if err != nil {
 		t.Fatal(err)
 	}
-	db.SetMaxOpenConns(1)
+	// A search fill keeps one connection while its side file is attached and
+	// measures the WAL on another. A server has 16.
+	db.SetMaxOpenConns(2)
 	return db
 }
 

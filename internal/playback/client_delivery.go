@@ -31,7 +31,7 @@ func (m *Manager) ObserveClientThroughput(id string, bps float64) {
 // ranking, put releaseID in Auto: a strict pin, the preferred release itself,
 // or a viewer's remembered choice. Such a source is not replaced to fit an
 // estimate.
-func (m *Manager) hasAuthoritativeAutoChoice(s *session, releaseID string) bool {
+func (m *Manager) hasAuthoritativeAutoChoice(ctx context.Context, s *session, releaseID string) bool {
 	if pin, ok := m.deps.Resolver.(interface {
 		PinnedReleaseID(core.ResolveRequest) string
 	}); ok &&
@@ -42,7 +42,7 @@ func (m *Manager) hasAuthoritativeAutoChoice(s *session, releaseID string) bool 
 		return true
 	}
 	reader, ok := m.deps.Resolver.(viewerChoiceReader)
-	return ok && reader.ActiveViewerChoiceRelease(core.ResolveRequest{Title: s.title, Client: s.caps, User: &s.user}) != ""
+	return ok && reader.ActiveViewerChoiceRelease(ctx, core.ResolveRequest{Title: s.title, Client: s.caps, User: &s.user}) != ""
 }
 
 func (m *Manager) clientDeliveryBudget(s *session) int {
@@ -104,7 +104,7 @@ func (m *Manager) AutomaticSourceMatchesPin(ctx context.Context, title *core.Tit
 	}
 	choice := ""
 	if reader, ok := m.deps.Resolver.(viewerChoiceReader); ok {
-		choice = reader.ActiveViewerChoiceRelease(req)
+		choice = reader.ActiveViewerChoiceRelease(ctx, req)
 	}
 	if caps.Protocol == "vela" && choice != "" {
 		return choice == releaseID

@@ -116,7 +116,7 @@ func (p *playIdentities) liveVariantIDs() ([]int64, []variantRef) {
 		}
 		for _, v := range e.variants {
 			if !v.Auto {
-				refs = append(refs, variantRef{key: k.key, releaseID: versionIdentity(v)})
+				refs = append(refs, variantRef{key: k.key, releaseID: versionPartIdentity(v)})
 			}
 		}
 	}

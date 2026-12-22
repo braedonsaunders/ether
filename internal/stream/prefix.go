@@ -247,7 +247,8 @@ func (s *source) ReadAtProvisional(parent context.Context, p []byte, off int64) 
 		// source after this response is gone.
 		var c *cursor
 		if !core.IsPlaybackProbe(parent) && core.UsenetReadAheadAllowed(parent) && !s.isTailProbe(off, int64(len(p)), s.plan.size) {
-			c, _ = s.readAheadPast(off, int64(len(p)), headEnd)
+			tally := s.sessions.of(core.PlaybackReadFrom(parent).PlayID)
+			c, _ = s.readAheadPast(off, int64(len(p)), headEnd, tally)
 		}
 		return got, func(cctx context.Context) ([]byte, error) {
 			defer end()

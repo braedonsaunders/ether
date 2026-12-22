@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"sort"
@@ -30,8 +31,11 @@ import (
 	"github.com/braedonsaunders/ether/internal/debrid"
 	"github.com/braedonsaunders/ether/internal/debuggate"
 	"github.com/braedonsaunders/ether/internal/egress"
+	"github.com/braedonsaunders/ether/internal/experience"
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/hostbackoff"
 	"github.com/braedonsaunders/ether/internal/kindstream"
+	"github.com/braedonsaunders/ether/internal/langtag"
 	"github.com/braedonsaunders/ether/internal/libraries"
 	"github.com/braedonsaunders/ether/internal/logredact"
 	"github.com/braedonsaunders/ether/internal/newznab"
@@ -44,6 +48,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/releaseparse"
 	"github.com/braedonsaunders/ether/internal/resolver"
 	"github.com/braedonsaunders/ether/internal/safefetch"
+	"github.com/braedonsaunders/ether/internal/subtitles"
 	"golang.org/x/sync/singleflight"
 )
 
@@ -123,10 +128,17 @@ type KindResolverDeps struct {
 	Now           func() time.Time
 	HTTP          *http.Client
 	Authorize     func(ctx context.Context, viewer *core.Viewer, key core.RatingKey) error
-	ProbeCache    MediaProbeCache
-	ProbeStream   func(ctx context.Context, inputURL string) (*core.MediaInfo, error)
-	FFmpegPath    func() string
-	Logger        *slog.Logger
+	// AuthorizeViews is Authorize for a page of items the resolver already
+	// read. It returns the keys the viewer may open. RefsForKeys uses it
+	// when set.
+	AuthorizeViews func(ctx context.Context, viewer *core.Viewer, views map[core.RatingKey]experience.PluginItemView) (map[core.RatingKey]bool, error)
+	ProbeCache     MediaProbeCache
+	ProbeStream    func(ctx context.Context, inputURL string) (*core.MediaInfo, error)
+	FFmpegPath     func() string
+	Logger         *slog.Logger
+	// SubtitleSealer seals the subtitle files a source lists for the
+	// subtitle service. Nil leaves them out.
+	SubtitleSealer config.FieldSealer
 	// Optional release-open budget overrides (0 uses sensible production defaults).
 	NZBFetchTimeout      time.Duration
 	EngineOpenTimeout    time.Duration
@@ -196,10 +208,13 @@ type KindResolver struct {
 	now                  func() time.Time
 	http                 *http.Client
 	authorize            func(ctx context.Context, viewer *core.Viewer, key core.RatingKey) error
+	authorizeViews       func(ctx context.Context, viewer *core.Viewer, views map[core.RatingKey]experience.PluginItemView) (map[core.RatingKey]bool, error)
 	probeCache           MediaProbeCache
 	probeStream          func(ctx context.Context, inputURL string) (*core.MediaInfo, error)
 	ffmpegPath           func() string
+	subtitleSealer       config.FieldSealer
 	backoff              *kindstream.HostBackoff
+	videoRetry           *hostbackoff.Tracker
 	log                  *slog.Logger
 	nzbFetchTimeout      time.Duration
 	engineOpenTimeout    time.Duration
@@ -286,12 +301,21 @@ func (r *KindResolver) sourceURLAuthorizer(pluginID string) func(context.Context
 	if r.mgr == nil {
 		return nil
 	}
+	authorize := pluginURLAuthorizer(r.mgr)
 	return func(ctx context.Context, u *url.URL) (context.Context, error) {
+		return authorize(ctx, pluginID, u)
+	}
+}
+
+// pluginURLAuthorizer checks a URL a plugin supplied against its network
+// grants and returns the context to fetch it with.
+func pluginURLAuthorizer(mgr *plugins.Manager) func(context.Context, string, *url.URL) (context.Context, error) {
+	return func(ctx context.Context, pluginID string, u *url.URL) (context.Context, error) {
 		// The destination grant covers the host and port. Leave any URL
 		// credentials on the outgoing request for the upstream source.
 		target := *u
 		target.User = nil
-		ctx, _, err := r.mgr.AuthorizeLiveStreamURL(ctx, pluginID, &target)
+		ctx, _, err := mgr.AuthorizeLiveStreamURL(ctx, pluginID, &target)
 		return ctx, err
 	}
 }
@@ -345,10 +369,13 @@ func NewKindResolver(deps KindResolverDeps) *KindResolver {
 		now:                  nowFn,
 		http:                 hc,
 		authorize:            deps.Authorize,
+		authorizeViews:       deps.AuthorizeViews,
 		probeCache:           deps.ProbeCache,
 		probeStream:          deps.ProbeStream,
 		ffmpegPath:           deps.FFmpegPath,
+		subtitleSealer:       deps.SubtitleSealer,
 		backoff:              kindstream.NewHostBackoff(),
+		videoRetry:           hostbackoff.New(4096, kindVideoRetryDelay, kindVideoRetryDelay, 0),
 		log:                  log.With("component", "kindresolver"),
 		nzbFetchTimeout:      nzbFetchTimeout,
 		engineOpenTimeout:    engineOpenTimeout,
@@ -424,7 +451,7 @@ func (r *KindResolver) ResolveForMatch(ctx context.Context, lib core.Library, re
 	if r == nil || r.mgr == nil {
 		return nil, core.ErrSourceUnavailable
 	}
-	if item.Unavailable != nil {
+	if rec.Decl.MetadataOnly || item.Unavailable != nil {
 		return nil, core.ErrNotAvailable
 	}
 	lv, _, ok := rec.Decl.Level(item.Level)
@@ -540,10 +567,64 @@ func (r *KindResolver) openSingleSource(ctx context.Context, rec pluginitems.Kin
 
 func (r *KindResolver) kindPlaybackRelease(ctx context.Context, pluginID string, source core.PlayableSource, title string) core.Release {
 	rel := r.kindDiagnosticRelease(ctx, source, title)
+	rel.KindAllowStereo = source.ResolveAllowStereo
 	if rel.Protocol == core.ProtocolHTTP {
 		rel.PlaybackPluginName = r.playbackPluginName(ctx, pluginID)
 	}
+	rel.AddonSubtitles = r.sourceSubtitles(ctx, pluginID, source)
 	return rel
+}
+
+// maxSourceSubtitles bounds the subtitle files listed for one source.
+const maxSourceSubtitles = 16
+
+// sourceSubtitles seals a source's subtitle files for the subtitle service,
+// which fetches them only when a player asks for the track. A file must pass
+// the plugin's network grants, as the source's own media URL does; the seal
+// names the plugin, so the fetch checks its grants again (AttachSubtitles).
+func (r *KindResolver) sourceSubtitles(ctx context.Context, pluginID string, src core.PlayableSource) []core.AddonSubtitle {
+	if r.subtitleSealer == nil || len(src.Subtitles) == 0 {
+		return nil
+	}
+	authorize := r.sourceURLAuthorizer(pluginID)
+	if authorize == nil {
+		return nil
+	}
+	var out []core.AddonSubtitle
+	seen := map[string]bool{}
+	for _, sub := range src.Subtitles {
+		if len(out) == maxSourceSubtitles {
+			break
+		}
+		u, err := url.Parse(strings.TrimSpace(sub.URL))
+		if err != nil || u.User != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") || len(sub.URL) > 4096 || seen[u.String()] {
+			continue
+		}
+		if _, err := authorize(ctx, u); err != nil {
+			r.log.Info("kindresolver: subtitle file outside the plugin's network grants left out",
+				"plugin", pluginID, "host", u.Host)
+			continue
+		}
+		lang := langtag.Normalize(sub.Language)
+		ref, err := r.subtitleSealer.SealField(subtitles.PluginSubtitlePayload(pluginID, lang, u.String()), core.AddonSubtitleSealContext)
+		if err != nil {
+			continue
+		}
+		seen[u.String()] = true
+		out = append(out, core.AddonSubtitle{
+			Language: lang, Reference: ref, Forced: sub.Forced,
+			Label: strings.TrimSpace(sub.Label), Codec: subtitleFileCodec(u.Path),
+		})
+	}
+	return out
+}
+
+// subtitleFileCodec names a subtitle file's format from its extension.
+func subtitleFileCodec(p string) string {
+	if strings.EqualFold(path.Ext(p), ".vtt") {
+		return "webvtt"
+	}
+	return "srt"
 }
 
 func (r *KindResolver) playbackPluginName(ctx context.Context, id string) string {
@@ -878,6 +959,7 @@ func (r *KindResolver) AwaitKindSource(ctx context.Context, viewer *core.Viewer,
 	if err != nil || !playable {
 		return ctx, err
 	}
+	ctx = r.withKindStereoProfile(ctx, viewer, rec, lib, item)
 	// The opener checks source priority while it prepares the saved bytes.
 	// Preflight must not serialize those operations or reject a usable fallback.
 	if src, ok := r.reopenableSavedWinner(ctx, item, part); ok {
@@ -915,6 +997,7 @@ func (r *KindResolver) KindVersions(ctx context.Context, viewer *core.Viewer, ke
 	if err != nil || !playable {
 		return nil, err
 	}
+	ctx = r.withKindStereoProfile(ctx, viewer, rec, lib, item)
 	// Host kinds play their own files. They have no release menu, and their
 	// files are checked against the host root when playback opens them.
 	if r.catalog.lookupHostKind(rec.PluginID, rec.KindKey) != nil {
@@ -922,13 +1005,24 @@ func (r *KindResolver) KindVersions(ctx context.Context, viewer *core.Viewer, ke
 	}
 	fk := flightKeyForItem(item.Ref, partIdx)
 	speculative := core.SpeculativeIndexerWork(ctx)
+	pickerRefresh := false
+	if allowResolve && !core.LocalResponse(ctx) && core.IsVersionPicker(ctx, key) &&
+		core.IndexerPurpose(ctx) == core.IndexerPurposeDetail && !core.CachedIndexerSearch(ctx) {
+		saved, ok := r.reopenableSavedWinner(ctx, item, partIdx)
+		pickerRefresh = ok && savedKindVideo(saved, item)
+	}
 	if allowResolve && (speculative || core.CachedIndexerSearch(ctx)) && !core.LocalResponse(ctx) {
 		// A plugin can persist its own misses across tracks and requests.
 		// A detail request cannot establish that a release is missing for Play.
 		if plugin, err := r.mgr.Get(ctx, rec.PluginID); err == nil {
-			switch plugin.Manifest.EffectiveEther().Permissions.Sources {
-			case "search", "acquire":
-				allowResolve = false
+			permission := plugin.Manifest.EffectiveEther().Permissions.Sources
+			switch {
+			case permission == "search", permission == "acquire",
+				core.IsVersionPicker(ctx, key) && plugins.SourcesPermissionAllowsSearch(permission):
+				// An explicit picker may refresh an expired video menu using the
+				// detail allowance. Ordinary detail and unattended work still
+				// cannot leave a plugin-side miss that affects Play.
+				allowResolve = pickerRefresh
 			}
 		}
 	}
@@ -936,22 +1030,22 @@ func (r *KindResolver) KindVersions(ctx context.Context, viewer *core.Viewer, ke
 	localDetail := allowResolve && core.ColdDetail(ctx, key) && !speculative && !core.IsBackgroundCheck(ctx)
 	if allowResolve && !core.LocalResponse(ctx) {
 		if speculative {
-			if cached, hit, cerr := r.cachedCandidatesFor(ctx, item, partIdx); hit || cerr != nil {
+			if cached, hit, cerr := r.cachedVersionCandidates(ctx, item, partIdx); hit || cerr != nil {
 				sources, err = cached, cerr
 			} else if r.detailMissActive(fk) {
 				return nil, nil
 			} else {
-				sources, err = r.resolveCandidateList(ctx, rec, lib, item, partIdx, accept)
+				sources, err = r.resolveCandidateList(ctx, rec, lib, item, partIdx, accept, pickerRefresh)
 				if ctx.Err() == nil && (err != nil || len(sources) == 0) {
 					r.noteDetailMiss(fk)
 				}
 			}
 		} else {
-			sources, err = r.resolveCandidateList(ctx, rec, lib, item, partIdx, accept)
+			sources, err = r.resolveCandidateList(ctx, rec, lib, item, partIdx, accept, pickerRefresh)
 		}
 	} else {
 		var hit bool
-		sources, hit, err = r.cachedCandidatesFor(ctx, item, partIdx)
+		sources, hit, err = r.cachedVersionCandidates(ctx, item, partIdx)
 		if !hit && err == nil {
 			if !localDetail {
 				return nil, nil
@@ -1010,6 +1104,10 @@ func (r *KindResolver) KindVersions(ctx context.Context, viewer *core.Viewer, ke
 		}
 		seen[rel.ID] = true
 		variant := r.kindVariantFor(src, rel, itemDur)
+		if r.usenetPlaybackFailed(src) {
+			variant.Availability = core.VersionUnavailable
+			variant.AvailabilityNote = "Not available right now"
+		}
 		var info core.MediaInfo
 		var probed bool
 		if localStat != nil && r.probeCache != nil {
@@ -1036,10 +1134,15 @@ func (r *KindResolver) KindVersions(ctx context.Context, viewer *core.Viewer, ke
 		return nil, nil
 	}
 
-	isStereo := func(e entry) bool {
-		return releaseparse.IsStereo(releaseparse.StereoLayout(e.variant.Release, "", e.variant.Info))
+	autoAllowed := func(e entry) bool {
+		if e.variant.Availability == core.VersionUnavailable {
+			return false
+		}
+		layout := releaseparse.StereoLayout(e.variant.Release, "", e.variant.Info)
+		allowStereo := item.AllowStereo || e.source.ResolveAllowStereo
+		return releaseparse.KindAutoSource(layout, allowStereo, kindStereoPolicy(ctx, allowStereo || releaseparse.IsStereo(layout)))
 	}
-	autoIdx := slices.IndexFunc(entries, func(e entry) bool { return !isStereo(e) })
+	autoIdx := slices.IndexFunc(entries, autoAllowed)
 	autoRemembered := false
 	if r.resolver != nil {
 		title := r.projectedTitle(ctx, item, rec, lib)
@@ -1047,7 +1150,7 @@ func (r *KindResolver) KindVersions(ctx context.Context, viewer *core.Viewer, ke
 		for i, e := range entries {
 			rels[i] = e.variant.Release
 		}
-		if idx, _ := r.resolver.MatchViewerChoice(viewer.ID, title, rels); idx >= 0 && !isStereo(entries[idx]) {
+		if idx, _ := r.resolver.MatchViewerChoice(ctx, viewer.ID, title, rels); idx >= 0 && autoAllowed(entries[idx]) {
 			autoIdx = idx
 			autoRemembered = true
 		}
@@ -1065,11 +1168,11 @@ func (r *KindResolver) KindVersions(ctx context.Context, viewer *core.Viewer, ke
 				labelLocalKindVariant(&pick.variant)
 			}
 		}
-		if !isStereo(*pick) {
+		if autoAllowed(*pick) {
 			autoEntry = pick.variant
 		} else {
 			autoRemembered = false
-			autoIdx = slices.IndexFunc(entries, func(e entry) bool { return !isStereo(e) })
+			autoIdx = slices.IndexFunc(entries, autoAllowed)
 			if autoIdx >= 0 {
 				autoEntry = entries[autoIdx].variant
 			}
@@ -1339,6 +1442,7 @@ func (r *KindResolver) OpenKindExcluding(ctx context.Context, viewer *core.Viewe
 	if item.Unavailable != nil {
 		return nil, core.ErrNotAvailable
 	}
+	ctx = r.withKindStereoProfile(ctx, viewer, rec, lib, item)
 	lv, _, ok := rec.Decl.Level(item.Level)
 	if !ok {
 		return nil, core.ErrNotFound
@@ -1372,13 +1476,13 @@ func (r *KindResolver) OpenKindExcluding(ctx context.Context, viewer *core.Viewe
 						live := make([]core.PlayableSource, 0, len(sources))
 						rels := make([]core.Release, 0, len(sources))
 						for _, src := range sources {
-							if r.stereoKindSource(rec.PluginID, src, item.Title) || sourceExcluded(src, item.Title, refused) || (src.ExpiresAt > 0 && nowUnix >= src.ExpiresAt) {
+							if !r.kindAutoSource(ctx, rec.PluginID, item, src) || sourceExcluded(src, item.Title, refused) || (src.ExpiresAt > 0 && nowUnix >= src.ExpiresAt) {
 								continue
 							}
 							live = append(live, src)
 							rels = append(rels, playableSourceRelease(src, item.Title))
 						}
-						if idx, _ := r.resolver.MatchViewerChoice(viewer.ID, title, rels); idx >= 0 {
+						if idx, _ := r.resolver.MatchViewerChoice(ctx, viewer.ID, title, rels); idx >= 0 {
 							explicit := kindResolveResult{sources: sources, skipReason: result.skipReason}
 							if media, oerr := r.openSingleSource(ctx, rec, lib, item, partIdx, live[idx], false, explicit); oerr == nil {
 								media.Release.RememberedVersion = true
@@ -1475,6 +1579,7 @@ func (r *KindResolver) OpenKindPartExcluding(ctx context.Context, viewer *core.V
 	if item.Unavailable != nil {
 		return nil, core.ErrNotAvailable
 	}
+	ctx = r.withKindStereoProfile(ctx, viewer, rec, lib, item)
 	lv, _, ok := rec.Decl.Level(item.Level)
 	if !ok {
 		return nil, core.ErrNotFound
@@ -1555,6 +1660,7 @@ func (r *KindResolver) openStoredPartForViewer(ctx context.Context, viewer *core
 	if parentItem.Unavailable != nil {
 		return nil, core.ErrNotAvailable
 	}
+	ctx = r.withKindStereoProfile(ctx, viewer, rec, lib, parentItem)
 	kp := part.KindItemPart()
 	if kp.FileIndex != nil {
 		if media, ok, ferr := r.tryOpenPartFromParentRelease(ctx, rec, lib, parentItem, part.PartIndex, kp, accept, exclude); ok {
@@ -1625,7 +1731,7 @@ func (r *KindResolver) partSourceFromParent(ctx context.Context, parent core.Kin
 
 func (r *KindResolver) tryOpenPartFromParentRelease(ctx context.Context, rec pluginitems.KindRecord, lib core.Library, parent core.KindItem, partIndex int, part core.KindItemPart, accept, exclude []string) (*frontend.KindMedia, bool, error) {
 	partSrc, vaultedOnly, ok := r.partSourceFromParent(ctx, parent, part)
-	if !ok || needsPriorityProbe(r.playbackOrder(ctx, rec.PluginID), partSrc) {
+	if !ok || !r.kindAutoSource(ctx, rec.PluginID, parent, partSrc) || needsPriorityProbe(r.playbackOrder(ctx, rec.PluginID), partSrc) {
 		return nil, false, nil
 	}
 	rel := r.kindPlaybackRelease(ctx, rec.PluginID, partSrc, firstNonEmpty(part.Name, parent.Title))
@@ -1895,31 +2001,58 @@ func (r *KindResolver) KeyForRef(ctx context.Context, viewer *core.Viewer, ref c
 }
 
 // RefsForKeys implements frontend.KindRefKeys. It returns the ItemRef of each
-// key the viewer may see; unknown or unauthorized keys are omitted. The page
-// is caller-bounded, so this is a handful of indexed reads, never a walk.
+// key the viewer may see; unknown or unauthorized keys are omitted. The
+// page's items are read once and checked together, so the statements do
+// not grow with the number of keys.
 func (r *KindResolver) RefsForKeys(ctx context.Context, viewer *core.Viewer, keys []core.RatingKey) (map[core.RatingKey]core.ItemRef, error) {
 	out := make(map[core.RatingKey]core.ItemRef, len(keys))
-	if r == nil || r.items == nil || r.libs == nil || viewer == nil || viewer.ID <= 0 {
+	if r == nil || r.catalog == nil || viewer == nil || viewer.ID <= 0 {
 		return out, nil
 	}
+	// Only stored items have a ref; part and chapter keys never do.
+	itemKeys := make([]core.RatingKey, 0, len(keys))
 	for _, key := range keys {
-		if !key.IsPluginKey() {
+		if key.PluginSeq() > 0 {
+			itemKeys = append(itemKeys, key)
+		}
+	}
+	if len(itemKeys) == 0 {
+		return out, nil
+	}
+	views, err := r.catalog.ItemsMany(ctx, itemKeys)
+	if err != nil {
+		return nil, err
+	}
+	candidates := make(map[core.RatingKey]experience.PluginItemView, len(views))
+	for _, key := range itemKeys {
+		view, ok := views[key]
+		if !ok || view.Title.Key != key || !view.Title.ItemRef.Valid() || view.Library.Hidden || !viewer.AllowsLibrary(view.Library.ID) {
 			continue
 		}
-		item, libID, err := r.items.GetByKey(ctx, key)
-		if err != nil {
-			continue
+		candidates[key] = view
+	}
+	if len(candidates) == 0 {
+		return out, nil
+	}
+	allowed := make(map[core.RatingKey]bool, len(candidates))
+	switch {
+	case r.authorizeViews != nil:
+		if allowed, err = r.authorizeViews(ctx, viewer, candidates); err != nil {
+			return nil, err
 		}
-		lib, err := r.libs.Get(ctx, libID)
-		if err != nil || lib.Hidden || !viewer.AllowsLibrary(lib.ID) {
-			continue
+	case r.authorize != nil:
+		for key := range candidates {
+			allowed[key] = r.authorize(ctx, viewer, key) == nil
 		}
-		if r.authorize != nil {
-			if err := r.authorize(ctx, viewer, item.Key); err != nil {
-				continue
-			}
+	default:
+		for key := range candidates {
+			allowed[key] = true
 		}
-		out[key] = item.Ref
+	}
+	for key, view := range candidates {
+		if allowed[key] {
+			out[key] = view.Title.ItemRef
+		}
 	}
 	return out, nil
 }
@@ -2530,6 +2663,13 @@ func (r *KindResolver) ResolveSources(ctx context.Context, pluginID string, q co
 	if r == nil {
 		return nil, core.ErrNotAvailable
 	}
+	if _, refreshing := ctx.Value(kindPriorityProbeKey{}).(kindSavedVideoRefresh); refreshing &&
+		core.IndexerPurpose(ctx) == core.IndexerPurposeDetail {
+		switch q.Kind {
+		case "debrid_acquire", "nzb_request", "release_files", "usenet_check":
+			return nil, core.ErrForegroundOnly
+		}
+	}
 	switch q.Kind {
 	case "indexer_search", "indexer_search_results", "indexer_search_cancel", "indexers", "debrid":
 		res, err := r.ResolveSourcesWithResult(ctx, pluginID, q)
@@ -2945,6 +3085,9 @@ func (r *KindResolver) loadAuthorized(ctx context.Context, viewer *core.Viewer, 
 	if err != nil {
 		return core.KindItem{}, core.Library{}, pluginitems.KindRecord{}, core.ErrNotFound
 	}
+	if rec.Decl.MetadataOnly {
+		return core.KindItem{}, core.Library{}, pluginitems.KindRecord{}, core.ErrNotAvailable
+	}
 	if r.catalog != nil && !r.catalog.IsPluginLibraryActive(ctx, lib) {
 		return core.KindItem{}, core.Library{}, pluginitems.KindRecord{}, core.ErrNotFound
 	} else if r.catalog == nil && r.mgr != nil {
@@ -3207,6 +3350,7 @@ func (r *KindResolver) kindstreamDeps(ctx context.Context, rec pluginitems.KindR
 			if skipped != nil {
 				skipped.failures = append(skipped.failures, failures...)
 			}
+			r.pauseHigherVideoRetry(ctx, item, partIdx, failures, winning)
 			for _, f := range failures {
 				if r.log == nil {
 					break
@@ -3266,7 +3410,7 @@ func (r *KindResolver) reopenableSavedWinner(ctx context.Context, item core.Kind
 		return core.PlayableSource{}, false
 	}
 	refused := r.refused.get(refusedKey(item.Ref, partIdx), r.refusedNow())
-	return src, !stereoKindSource(src, item.Title) && !sourceExcluded(src, item.Title, refused) && !r.isSourceBackingOff(src)
+	return src, r.kindAutoSource(ctx, item.Ref.Plugin(), item, src) && !sourceExcluded(src, item.Title, refused) && !r.isSourceBackingOff(src)
 }
 
 func (r *KindResolver) openItemByteSourceExcluding(ctx context.Context, rec pluginitems.KindRecord, lib core.Library, item core.KindItem, partIdx *int, accept, exclude []string) (_ kindstream.ByteSource, winner core.PlayableSource, err error) {
@@ -3309,8 +3453,12 @@ func (r *KindResolver) openItemByteSourceExcluding(ctx context.Context, rec plug
 	ksDeps := r.kindstreamDeps(ctx, rec, lib, item, partIdx, skipped)
 	fk := flightKeyForItem(item.Ref, partIdx)
 	order := r.playbackOrder(ctx, rec.PluginID)
+	var refreshFallback *priorityFallback
 
 	saveAndReturn := func(bs kindstream.ByteSource, winning core.PlayableSource) (kindstream.ByteSource, core.PlayableSource, error) {
+		if refreshFallback != nil {
+			r.pauseHigherVideoRetry(ctx, item, partIdx, refreshFallback.failures, winning)
+		}
 		r.savePluginAudiobookParts(ctx, item, partIdx, bs)
 		if winning.Size <= 0 && bs.Size() > 0 {
 			winning.Size = bs.Size()
@@ -3363,15 +3511,13 @@ func (r *KindResolver) openItemByteSourceExcluding(ctx context.Context, rec plug
 	if err != nil {
 		return nil, core.PlayableSource{}, err
 	}
-	if ok {
-		if r.stereoKindSource(rec.PluginID, cachedSrc, item.Title) || sourceExcluded(cachedSrc, item.Title, exclude) {
-			_ = r.items.InvalidatePartResolution(ctx, item.Ref, partIdx)
-		} else if r.isSourceBackingOff(cachedSrc) {
+	if ok && r.kindAutoSource(ctx, rec.PluginID, item, cachedSrc) && !sourceExcluded(cachedSrc, item.Title, exclude) {
+		if r.isSourceBackingOff(cachedSrc) {
 			if !expired {
 				c := cachedSrc
 				backingOffCached = &c
 			}
-		} else {
+		} else if userFailover || !r.higherRankedVideoKnown(ctx, rec.PluginID, item, partIdx, cachedSrc, exclude, order) {
 			openCtx, openCancel := withHardTimeout(ctx, r.candidateOpenTimeout)
 			if expired {
 				openCtx = newznab.WithVaultedPluginNZB(openCtx)
@@ -3379,9 +3525,22 @@ func (r *KindResolver) openItemByteSourceExcluding(ctx context.Context, rec plug
 			cachedStart := time.Now()
 			var bs kindstream.ByteSource
 			var oerr error
-			if needsPriorityProbe(order, cachedSrc) {
+			refreshVideo := false
+			refreshKey := ""
+			if !userFailover && len(exclude) == 0 && !core.CachedIndexerSearch(ctx) &&
+				!core.SpeculativeIndexerWork(ctx) && savedKindVideo(cachedSrc, item) {
+				if _, known, _ := r.cachedVersionCandidates(ctx, item, partIdx); !known {
+					refreshKey = savedVideoRefreshKey(item, partIdx, playableSourceRelease(cachedSrc, item.Title).ID)
+					_, paused := r.videoRetry.Admit(refreshKey, r.now())
+					refreshVideo = paused.IsZero()
+				}
+			}
+			if refreshVideo || needsPriorityProbe(order, cachedSrc) {
 				// Keep the probe and fallback independent of either open's outcome.
-				attempt, upgraded := r.openWithSourcePriority(ctx, rec, lib, item, partIdx, accept, exclude, hostRefused, order, cachedSrc, expired)
+				attempt, upgraded := r.openWithSourcePriority(ctx, rec, lib, item, partIdx, accept, exclude, hostRefused, order, cachedSrc, expired, refreshVideo)
+				if refreshVideo && !upgraded && ctx.Err() == nil {
+					r.videoRetry.Pause(refreshKey, r.now(), kindVideoRetryDelay)
+				}
 				skipReason = attempt.skipReason
 				if upgraded {
 					openCancel()
@@ -3392,6 +3551,7 @@ func (r *KindResolver) openItemByteSourceExcluding(ctx context.Context, rec plug
 					return saveAndReturn(attempt.bytes, attempt.src)
 				}
 				bs, oerr = attempt.bytes, attempt.err
+				refreshFallback = attempt.fallback
 			} else {
 				bs, oerr = kindstream.Open(openCtx, cachedSrc, ksDeps)
 			}
@@ -3404,7 +3564,16 @@ func (r *KindResolver) openItemByteSourceExcluding(ctx context.Context, rec plug
 						cachedSrc.MIME = bs.MIME()
 					}
 					if !expired && !fromParent && order.Equal(r.playbackOrder(ctx, rec.PluginID)) {
-						_ = r.items.SavePartResolution(ctx, item.Ref, partIdx, cachedSrc)
+						sized := cachedSrc
+						if refreshVideo {
+							// The refresh beside this open may have stored a
+							// newer subtitle list on the saved winner.
+							if row, ok, _, err := r.savedWinnerForOpen(ctx, item, partIdx); err == nil && ok &&
+								playableSourceRelease(row, item.Title).ID == playableSourceRelease(cachedSrc, item.Title).ID {
+								sized.Subtitles = row.Subtitles
+							}
+						}
+						_ = r.items.SavePartResolution(ctx, item.Ref, partIdx, sized)
 					}
 				}
 				return bs, cachedSrc, nil
@@ -3416,12 +3585,13 @@ func (r *KindResolver) openItemByteSourceExcluding(ctx context.Context, rec plug
 				return nil, core.PlayableSource{}, ctx.Err()
 			}
 			if r.log != nil {
-				r.log.Warn("cached kind resolution failed to open; falling back to re-resolve",
+				r.log.Warn("cached kind resolution failed to open",
 					"plugin", rec.PluginID,
 					"library", lib.Key,
 					"item", item.ID,
 					"source", logredact.Source(cachedSrc.ID),
 					"pattern", logredact.Source(cachedSrc.Pattern),
+					"using_refreshed_offers", refreshFallback != nil,
 					"took", time.Since(cachedStart).Round(time.Millisecond),
 					"err", oerr,
 				)
@@ -3429,15 +3599,21 @@ func (r *KindResolver) openItemByteSourceExcluding(ctx context.Context, rec plug
 			if errors.Is(oerr, core.ErrBudgetExhausted) {
 				cachedBudgetErr = oerr
 			}
-			var grabRefusal *newznab.GrabRefusal
-			// A vault miss invalidates the saved row. Keep expired rows on
-			// transient open failures so a later play can still try the vault.
-			if !expired || errors.Is(oerr, core.ErrSourceUnavailable) {
-				_ = r.items.InvalidateExactResolution(ctx, item.Ref, partIdx)
-			}
-			if !errors.As(oerr, &grabRefusal) {
-				r.deleteCandidates(fk)
-				resolveAfterSavedFailure = true
+			if refreshFallback != nil {
+				// Discovery has already offered a replacement. Keep its menu
+				// and exclude the copy whose vault open failed for this Play.
+				exclude = mergeExclude(exclude, []string{playableSourceRelease(cachedSrc, item.Title).ID})
+			} else {
+				var grabRefusal *newznab.GrabRefusal
+				// A vault miss invalidates the saved row. Keep expired rows on
+				// transient open failures so a later play can still try the vault.
+				if !expired || errors.Is(oerr, core.ErrSourceUnavailable) {
+					_ = r.items.InvalidateExactResolution(ctx, item.Ref, partIdx)
+				}
+				if !errors.As(oerr, &grabRefusal) {
+					r.deleteCandidates(fk)
+					resolveAfterSavedFailure = true
+				}
 			}
 		}
 	}
@@ -3445,9 +3621,9 @@ func (r *KindResolver) openItemByteSourceExcluding(ctx context.Context, rec plug
 	// 2. On failover or provider backoff, try remaining candidates from the
 	// stored candidate list of the original kind resolve before re-calling
 	// the plugin runtime.
-	if !resolveAfterSavedFailure && (len(exclude) > 0 || backingOffCached != nil) {
+	if refreshFallback == nil && !resolveAfterSavedFailure && (len(exclude) > 0 || backingOffCached != nil) {
 		if stored, hasStored, cerr := r.cachedCandidatesFor(ctx, item, partIdx); cerr == nil && hasStored {
-			cands := r.filterAndOrderCandidates(rec.PluginID, stored, item.Title, exclude)
+			cands := r.filterAndOrderCandidates(ctx, rec.PluginID, item, stored, exclude)
 			hasReady := slices.ContainsFunc(cands, func(s core.PlayableSource) bool { return !r.isSourceBackingOff(s) })
 			if len(cands) > 0 && (backingOffCached == nil || hasReady) {
 				candidates = stored
@@ -3473,7 +3649,12 @@ func (r *KindResolver) openItemByteSourceExcluding(ctx context.Context, rec plug
 	}
 	// A matching outcome from this request can carry a pending fallback.
 	// Keep it even when the persisted winner and candidate cache went stale.
-	if outcome, ok := ctx.Value(kindOpenResultKey{fk}).(kindOpenOutcome); ok && slices.Equal(outcome.exclude, exclude) {
+	if refreshFallback != nil {
+		result = refreshFallback.answer
+		if len(result.parts) > 0 && partIdx == nil && r.items != nil {
+			_, _ = r.items.SaveParts(ctx, item.Ref, result.parts, "resolve")
+		}
+	} else if outcome, ok := ctx.Value(kindOpenResultKey{fk}).(kindOpenOutcome); ok && slices.Equal(outcome.exclude, exclude) {
 		result, err = outcome.result, outcome.err
 	} else if resolveAfterSavedFailure || len(exclude) > 0 {
 		result, err = r.resolveSourcesFlight(withHostRefused(ctx, hostRefused), rec, lib, item, partIdx, "", accept, exclude)
@@ -3499,7 +3680,7 @@ func (r *KindResolver) openItemByteSourceExcluding(ctx context.Context, rec plug
 	}
 
 	candidates, skipReason = result.sources, result.skipReason
-	cands := r.filterAndOrderCandidates(rec.PluginID, result.sources, item.Title, exclude)
+	cands := r.filterAndOrderCandidates(ctx, rec.PluginID, item, result.sources, exclude)
 	if len(cands) == 0 {
 		if backingOffCached != nil {
 			bs, oerr := kindstream.Open(ctx, *backingOffCached, ksDeps)
@@ -3634,7 +3815,7 @@ func (r *KindResolver) reaskAfterRefusal(ctx context.Context, rec pluginitems.Ki
 	if err != nil {
 		return kindResolveResult{}, took, err
 	}
-	result.sources = r.filterAndOrderCandidates(rec.PluginID, result.sources, item.Title, exclude)
+	result.sources = r.filterAndOrderCandidates(ctx, rec.PluginID, item, result.sources, exclude)
 	return result, took, nil
 }
 
@@ -4006,22 +4187,27 @@ func (r *KindResolver) noteSpeculativeSourceBudgetExhausted(ctx context.Context)
 	r.specBudgetMu.Unlock()
 }
 
-// cachedCandidatesFor checks the in-memory candidate cache first and falls
-// back to the persisted plugin_resolutions.candidates column. Expired sources
-// are filtered against r.now() so tests with fake clocks expire cleanly.
+// cachedCandidatesFor keeps sources that can still be tried by playback.
 func (r *KindResolver) cachedCandidatesFor(ctx context.Context, item core.KindItem, partIdx *int) ([]core.PlayableSource, bool, error) {
+	sources, ok, err := r.cachedVersionCandidates(ctx, item, partIdx)
+	if err != nil || !ok {
+		return sources, ok, err
+	}
+	// The menu retains failed copies, while Auto skips them until the
+	// temporary playback verdict expires (#665).
+	sources = slices.DeleteFunc(sources, r.usenetPlaybackFailed)
+	return sources, len(sources) > 0, nil
+}
+
+// cachedVersionCandidates reads the full candidate list from memory or disk.
+// A playback verdict must not change what either cache remembers.
+func (r *KindResolver) cachedVersionCandidates(ctx context.Context, item core.KindItem, partIdx *int) ([]core.PlayableSource, bool, error) {
 	fk := flightKeyForItem(item.Ref, partIdx)
 	nowUnix := r.now().Unix()
 	filterLive := func(srcs []core.PlayableSource) []core.PlayableSource {
 		live := make([]core.PlayableSource, 0, len(srcs))
 		for _, s := range srcs {
 			if s.ExpiresAt > 0 && nowUnix >= s.ExpiresAt {
-				continue
-			}
-			// A Usenet release that already failed in playback is not
-			// offered again from the cached candidate list (#665): the
-			// check and real playback must agree.
-			if r.usenetPlaybackFailed(s) {
 				continue
 			}
 			live = append(live, s)
@@ -4071,9 +4257,26 @@ func (r *KindResolver) resolveCandidates(ctx context.Context, rec pluginitems.Ki
 	return r.resolveSourcesFlight(ctx, rec, lib, item, partIdx, "", accept, nil)
 }
 
-func (r *KindResolver) resolveCandidateList(ctx context.Context, rec pluginitems.KindRecord, lib core.Library, item core.KindItem, partIdx *int, accept []string) ([]core.PlayableSource, error) {
-	result, err := r.resolveCandidates(ctx, rec, lib, item, partIdx, accept)
+func (r *KindResolver) resolveCandidateList(ctx context.Context, rec pluginitems.KindRecord, lib core.Library, item core.KindItem, partIdx *int, accept []string, pickerRefresh bool) ([]core.PlayableSource, error) {
+	if sources, ok, err := r.cachedVersionCandidates(ctx, item, partIdx); ok {
+		return sources, err
+	}
+	if outcome, ok := ctx.Value(kindOpenResultKey{flightKeyForItem(item.Ref, partIdx)}).(kindOpenOutcome); ok && len(outcome.exclude) == 0 {
+		return outcome.result.sources, outcome.err
+	}
+	if pickerRefresh {
+		var cancel context.CancelFunc
+		ctx, cancel = withHardTimeout(ctx, resolver.RankedVideoLeadGrace)
+		defer cancel()
+		ctx = context.WithValue(ctx, kindPriorityProbeKey{}, kindSavedVideoRefresh{})
+	}
+	result, err := r.resolveSourcesFlight(ctx, rec, lib, item, partIdx, "", accept, nil)
 	return result.sources, err
+}
+
+func savedKindVideo(src core.PlayableSource, item core.KindItem) bool {
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(src.MIME)), "video/") ||
+		playableSourceRelease(src, item.Title).Info.ResolutionTier() > 0
 }
 
 func (r *KindResolver) isUsenetBackingOff() bool {
@@ -4104,7 +4307,7 @@ func (r *KindResolver) isSourceBackingOff(src core.PlayableSource) bool {
 	return false
 }
 
-func (r *KindResolver) filterAndOrderCandidates(pluginID string, sources []core.PlayableSource, defaultTitle string, exclude []string) []core.PlayableSource {
+func (r *KindResolver) filterAndOrderCandidates(ctx context.Context, pluginID string, item core.KindItem, sources []core.PlayableSource, exclude []string) []core.PlayableSource {
 	if len(sources) == 0 {
 		return nil
 	}
@@ -4115,7 +4318,8 @@ func (r *KindResolver) filterAndOrderCandidates(pluginID string, sources []core.
 		if src.ExpiresAt > 0 && nowUnix >= src.ExpiresAt {
 			continue
 		}
-		if r.executableKindSource(src) || r.stereoKindSource(pluginID, src, defaultTitle) || sourceExcluded(src, defaultTitle, exclude) {
+		if r.executableKindSource(src) || r.usenetPlaybackFailed(src) ||
+			!r.kindAutoSource(ctx, pluginID, item, src) || sourceExcluded(src, item.Title, exclude) {
 			continue
 		}
 		if r.isSourceBackingOff(src) {
@@ -4189,7 +4393,12 @@ func (r *KindResolver) callPluginResolve(ctx context.Context, rec pluginitems.Ki
 		ctx, searchState = withResolveSearchState(ctx)
 	}
 	ctx = plugins.WithResolveSliceHook(ctx, searchState.beginSlice)
+	pickerRefresh, refreshing := ctx.Value(kindPriorityProbeKey{}).(kindSavedVideoRefresh)
+	pickerRefreshOnly := refreshing && core.IndexerPurpose(ctx) == core.IndexerPurposeDetail
 	ctx = plugins.WithResolveCallback(ctx, func(callbackCtx context.Context) context.Context {
+		if pickerRefreshOnly {
+			callbackCtx = context.WithValue(core.WithIndexerPurpose(callbackCtx, core.IndexerPurposeDetail), kindPriorityProbeKey{}, pickerRefresh)
+		}
 		return context.WithValue(callbackCtx, resolveSearchStateKey{}, searchState)
 	})
 	unit := resolveUnitKey{pluginID: rec.PluginID, library: lib.Key, parent: item.ParentID}
@@ -4296,6 +4505,7 @@ func (r *KindResolver) callPluginResolve(ctx context.Context, rec pluginitems.Ki
 				return kindResolveResult{}, err
 			}
 		}
+		src.ResolveAllowStereo = resolved.AllowStereo
 		sources = append(sources, src)
 	}
 	resolved.Sources = sources
@@ -4642,21 +4852,49 @@ func releaseFromSource(src core.PlayableSource, defaultTitle, fallbackMIME strin
 	return rel, nil
 }
 
-func stereoKindSource(src core.PlayableSource, title string) bool {
-	return releaseparse.IsStereo(releaseparse.StereoLayout(playableSourceRelease(src, title), "", core.MediaInfo{}))
-}
-
 func (r *KindResolver) executableKindSource(src core.PlayableSource) bool {
 	return r.resolver.ExecutableRelease(playableSourceRelease(src, ""))
 }
 
-func (r *KindResolver) stereoKindSource(pluginID string, src core.PlayableSource, title string) bool {
-	if info, ok := r.cachedSourceProbe(pluginID, src, "", 0); ok {
-		if video := info.Video(); video != nil && video.Stereo3D != "" {
-			return releaseparse.IsStereo(video.Stereo3D)
+func (r *KindResolver) kindAutoSource(ctx context.Context, pluginID string, item core.KindItem, src core.PlayableSource) bool {
+	info, _ := r.cachedSourceProbe(pluginID, src, "", 0)
+	layout := releaseparse.StereoLayout(playableSourceRelease(src, item.Title), "", info)
+	allowStereo := item.AllowStereo || src.ResolveAllowStereo
+	if layout == "" && allowStereo && info.Video() == nil {
+		// An unprobed source can still expose its layout in container metadata.
+		return true
+	}
+	return releaseparse.KindAutoSource(layout, allowStereo, kindStereoPolicy(ctx, allowStereo || releaseparse.IsStereo(layout)))
+}
+
+type kindStereoProfileKey struct{}
+
+func kindStereoPolicy(ctx context.Context, needsProfile bool) core.KindStereoPolicy {
+	policy := core.KindStereoPolicyFrom(ctx)
+	if needsProfile && !policy.ProfileSelected {
+		if mode, ok := ctx.Value(kindStereoProfileKey{}).(func() string); ok {
+			policy.Mode = mode()
+			policy.ProfileSelected = true
 		}
 	}
-	return stereoKindSource(src, title)
+	return policy
+}
+
+func (r *KindResolver) withKindStereoProfile(ctx context.Context, viewer *core.Viewer, rec pluginitems.KindRecord, lib core.Library, item core.KindItem) context.Context {
+	policy := core.KindStereoPolicyFrom(ctx)
+	if policy.ProfileSelected || r.resolver == nil {
+		return ctx
+	}
+	mode := sync.OnceValue(func() string {
+		return r.resolver.ProfileForTitle(ctx, policy.Client, viewer, r.projectedTitle(ctx, item, rec, lib)).ThreeDMode
+	})
+	if item.AllowStereo {
+		policy.Mode = mode()
+		policy.ProfileSelected = true
+		return core.WithKindStereoPolicy(ctx, policy)
+	}
+	// Flat candidates without an opt-in need no profile lookup.
+	return context.WithValue(ctx, kindStereoProfileKey{}, mode)
 }
 
 func candidateParts(item core.KindItem, part *int, sources []core.PlayableSource) []pluginitems.CandidateParts {
@@ -4684,7 +4922,13 @@ func playableSourceRelease(src core.PlayableSource, defaultTitle string) core.Re
 				rel.Size = src.Size
 			}
 			rel.FileName = firstNonEmpty(src.Release.File, src.Release.FileHint)
-			rel.Info = releaseparse.Parse(firstNonEmpty(rel.Name, rel.FileName, src.Label))
+			name := rel.Name
+			if rel.DisplayName != nil {
+				// The item title is synthetic here. A legacy source can name
+				// the actual release in its file or label.
+				name = firstNonEmpty(rel.FileName, src.Label, name)
+			}
+			rel.Info = releaseparse.Parse(name)
 			if cand := src.Release.Candidate; cand != nil {
 				if cand.Resolution > 0 {
 					rel.Info.Height = cand.Resolution

@@ -10,6 +10,7 @@ import {
 } from "lucide-react";
 import { useMemo, type ReactNode } from "react";
 import { Artwork } from "../../components/Artwork";
+import { NativeColorPicker } from "../../components/ColorPicker";
 import { Field, NumberInput } from "../../components/fields";
 import { TitleSearch } from "../../components/pickers";
 import type { ArtworkMode, CollectionSpec, TitleCard } from "../../lib/contract";
@@ -384,21 +385,12 @@ export function ArtworkPanel({
               />
             ))}
             {swatches.length ? (
-              <label className="flex items-center gap-1.5 text-xs text-fg-muted">
-                <input
-                  type="color"
-                  value={/^#[0-9a-f]{6}$/i.test(accent) ? accent : swatches[0]!.hex}
-                  onChange={(e) =>
-                    update(
-                      { artwork: { ...spec.artwork, accent: e.currentTarget.value } },
-                      "accent",
-                    )
-                  }
-                  className="size-8 cursor-pointer rounded-full border border-border bg-transparent p-0 max-md:size-10"
-                  aria-label={t("Custom accent colour")}
-                />
-                {t("Custom")}
-              </label>
+              <NativeColorPicker
+                label={t("Custom")}
+                ariaLabel={t("Custom accent colour")}
+                value={/^#[0-9a-f]{6}$/i.test(accent) ? accent : swatches[0]!.hex}
+                onChange={(accent) => update({ artwork: { ...spec.artwork, accent } }, "accent")}
+              />
             ) : null}
           </div>
         </Field>

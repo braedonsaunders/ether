@@ -32,7 +32,7 @@ func TestStoredEpisodeTotalBySeriesMatchesDirectCount(t *testing.T) {
 	}
 	direct := func(f core.Filter) int {
 		t.Helper()
-		where, args, err := c.storedEpisodesWhere(f)
+		where, args, err := c.storedEpisodesWhere(ctx, f)
 		if err != nil {
 			t.Fatal(err)
 		}

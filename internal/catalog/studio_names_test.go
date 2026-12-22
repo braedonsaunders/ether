@@ -62,7 +62,7 @@ func TestStudioFiltersMatchTheirNames(t *testing.T) {
 	rows.Close()
 	// The exact single-name filter must exercise the tally count.
 	pixar := core.Filter{Type: core.TypeMovie, StudioFilters: []core.StringFilter{{Op: "==", Value: "pixar"}}}
-	where, args, err := c.browseWhere(pixar)
+	where, args, err := c.browseWhere(ctx, pixar)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -141,7 +141,7 @@ func TestStudioPagePicksItsStrategyBySize(t *testing.T) {
 		if got := c.studioFilterTitles(ctx, f); (got >= studioProbeMinTitles) != tc.probe {
 			t.Fatalf("%s: studioFilterTitles=%d, want probe=%v", tc.studio, got, tc.probe)
 		}
-		where, _, err := c.browseWhere(f)
+		where, _, err := c.browseWhere(ctx, f)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -216,7 +216,7 @@ func TestPostgresRareStudiosBrowsePlan(t *testing.T) {
 			t.Fatalf("%v: unexpected studio matches %v", sort, keys)
 		}
 
-		query, args, err := c.rareStudioPageSQL(q, c.config(), c.now().Unix(), names)
+		query, args, err := c.rareStudioPageSQL(ctx, q, c.config(), c.now().Unix(), names)
 		if err != nil {
 			t.Fatal(err)
 		}

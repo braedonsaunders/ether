@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/perftrace"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -190,6 +191,7 @@ func (w *serveWriter) flush(ctx context.Context) {
 }
 
 func (rs *rankerState) runServeWriter(ctx context.Context) {
+	ctx = perftrace.WithOrigin(ctx, "personalize serve log")
 	w := rs.writer
 	t := time.NewTicker(w.every)
 	defer t.Stop()

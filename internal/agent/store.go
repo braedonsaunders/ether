@@ -47,20 +47,55 @@ CREATE INDEX agent_audit_created ON agent_audit(created_at);
 `)
 	// Older writers could allocate the same sequence. Keep their relative
 	// sequence order and break ties deterministically before enforcing it.
-	store.Register("agent", 2, `
-WITH ordered AS (
+	// The renumbering reads every message, so it runs after the server
+	// listens, a few threads at a time; the unique index follows it.
+	store.Register("agent", 2, store.BackfillPending(messageOrderBackfill))
+	store.RegisterBackfill(messageOrderBackfill, "agent", 2, messageOrderChunk, messageOrderChunk)
+	const unique = "agent_message_order_index"
+	store.Register(unique, 1, `DROP INDEX IF EXISTS agent_messages_thread;
+CREATE UNIQUE INDEX agent_messages_thread ON agent_messages(thread_id, seq);`)
+	store.RegisterAfterVersion(unique, 1, messageOrderBackfill, 1)
+	store.Register("agent", 3, `ALTER TABLE agent_approvals ADD COLUMN outcome TEXT NOT NULL DEFAULT '{}';`)
+	// Scrub decisions recorded by versions that retained the sealed
+	// credential: after the server listens, a range of approvals at a time.
+	const scrub = "agent_approval_scrub_backfill"
+	store.Register("agent", 4, store.BackfillPending(scrub))
+	store.RegisterRangeBackfill(scrub, "agent", 4, "agent_approvals", "id", 2000,
+		[]string{`UPDATE agent_approvals SET input=json_remove(input,'$.password') WHERE tool_name='viewer_create' AND status<>'pending' AND $range`},
+		[]string{`UPDATE agent_approvals SET input=((input::jsonb) - 'password')::text WHERE tool_name='viewer_create' AND status<>'pending' AND $range`})
+}
+
+const messageOrderBackfill = "agent_message_order_backfill"
+
+// messageOrderChunk renumbers the messages of the next threads, keeping
+// their relative order. The cursor is the last thread renumbered, as JSON.
+func messageOrderChunk(ctx context.Context, tx *sql.Tx, cursor string) (string, bool, error) {
+	var after string
+	if cursor != "" {
+		if err := json.Unmarshal([]byte(cursor), &after); err != nil {
+			return "", false, err
+		}
+	}
+	limit := store.ChunkRows(ctx, 64)
+	var last sql.NullString
+	var threads int
+	if err := tx.QueryRowContext(ctx, `SELECT MAX(thread_id), COUNT(*) FROM (SELECT DISTINCT thread_id FROM agent_messages
+ WHERE thread_id>? ORDER BY thread_id LIMIT ?) AS next_threads`, after, limit).Scan(&last, &threads); err != nil {
+		return "", false, err
+	}
+	if !last.Valid {
+		return cursor, true, nil
+	}
+	if _, err := tx.ExecContext(ctx, `WITH ordered AS (
   SELECT id, ROW_NUMBER() OVER (PARTITION BY thread_id ORDER BY seq, created_at, id) AS new_seq
-  FROM agent_messages
+  FROM agent_messages WHERE thread_id>? AND thread_id<=?
 )
 UPDATE agent_messages SET seq=ordered.new_seq FROM ordered
-WHERE agent_messages.id=ordered.id AND agent_messages.seq<>ordered.new_seq;
-DROP INDEX agent_messages_thread;
-CREATE UNIQUE INDEX agent_messages_thread ON agent_messages(thread_id, seq);
-`)
-	store.Register("agent", 3, `ALTER TABLE agent_approvals ADD COLUMN outcome TEXT NOT NULL DEFAULT '{}';`)
-	// Scrub decisions recorded by versions that retained the sealed credential.
-	store.Register("agent", 4, `UPDATE agent_approvals SET input=json_remove(input,'$.password') WHERE tool_name='viewer_create' AND status<>'pending';`)
-	store.RegisterDialect("agent", 4, store.Postgres, `UPDATE agent_approvals SET input=((input::jsonb) - 'password')::text WHERE tool_name='viewer_create' AND status<>'pending';`)
+WHERE agent_messages.id=ordered.id AND agent_messages.seq<>ordered.new_seq`, after, last.String); err != nil {
+		return "", false, err
+	}
+	next, err := json.Marshal(last.String)
+	return string(next), threads < limit, err
 }
 
 func newID(prefix string) string {

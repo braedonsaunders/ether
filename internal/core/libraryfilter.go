@@ -183,6 +183,19 @@ func DiscoveryRulesWaived(ctx context.Context) bool {
 	return ExplicitSearch(ctx) || DirectLookup(ctx)
 }
 
+type pluginDiscoveryKey struct{}
+
+// WithPluginDiscovery marks a built-in list or search. Direct lookup and
+// adapter host operations keep the ordinary viewer access checks.
+func WithPluginDiscovery(ctx context.Context) context.Context {
+	return context.WithValue(ctx, pluginDiscoveryKey{}, true)
+}
+
+func PluginDiscovery(ctx context.Context) bool {
+	enabled, _ := ctx.Value(pluginDiscoveryKey{}).(bool)
+	return enabled
+}
+
 type searchAffinityKey struct{}
 
 // Search affinity levels: someone on this server has a history with the

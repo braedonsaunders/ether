@@ -16,7 +16,7 @@ func init() {
 // HasBrowsable checks whether a library's browse scope has any matching title.
 func (c *Catalog) HasBrowsable(ctx context.Context, f core.Filter) (bool, error) {
 	f = c.viewerPaging(ctx, f)
-	where, args, err := c.browseWhere(f)
+	where, args, err := c.browseWhere(ctx, f)
 	if err != nil {
 		return false, err
 	}

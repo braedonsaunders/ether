@@ -78,19 +78,19 @@ func TestMeasuredDownFailoverRestartsOriginalAtOutputBudget(t *testing.T) {
 	}
 }
 
-func TestSourceReserveBudgetUsesMeasuredRateAndInputBitrate(t *testing.T) {
-	const maxReserve = 256 << 20
-	bytes, deadline := sourceReserveBudget(maxReserve, 5_000_000, 2_000_000)
-	if deadline >= 45*time.Second || bytes <= 0 || float64(bytes) > 2_000_000*deadline.Seconds()*downFailoverHeadroom {
-		t.Fatalf("slow-source reserve = %d bytes in %v", bytes, deadline)
+func TestSourceReserveTargetsConfiguredMediaTime(t *testing.T) {
+	const cap = 256 << 20
+	const target = 5 * time.Minute
+	for _, tc := range []struct {
+		rate float64
+		want int64
+	}{{0, 150 << 20}, {0.6 * (512 << 10), 90 << 20}, {1.2 * (512 << 10), 150 << 20}, {5 << 20, 150 << 20}} {
+		if got := sourceReserveBytes(cap, target, 512<<10, tc.rate); got != tc.want {
+			t.Errorf("rate %.0f: reserve = %d, want %d", tc.rate, got, tc.want)
+		}
 	}
-	fast, _ := sourceReserveBudget(maxReserve, 5_000_000, 100_000_000)
-	if fast <= bytes || fast > int64(5_000_000*deadline.Seconds()) {
-		t.Fatalf("fast-source reserve = %d bytes in %v", fast, deadline)
-	}
-	cold, _ := sourceReserveBudget(maxReserve, 5_000_000, 0)
-	if cold <= 0 || cold >= bytes {
-		t.Fatalf("unmeasured reserve = %d bytes", cold)
+	if got := sourceReserveBytes(cap, target, 2<<20, 3<<20); got != cap {
+		t.Errorf("reserve = %d, want byte cap %d", got, cap)
 	}
 }
 

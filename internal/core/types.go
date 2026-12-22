@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"slices"
 	"strings"
 	"time"
@@ -149,6 +150,7 @@ type Title struct {
 	CatalogAddedAt         int64                  `json:"-"` // catalogue insertion in Unix seconds
 	PluginAddedAt          int64                  `json:"-"`
 	KindLaunchable         bool                   `json:"-"` // a client runtime opens this item instead of a media stream
+	KindAllowStereo        bool                   `json:"-"`
 	KindPresentation       *KindTitlePresentation `json:"-"`
 	LandscapeCard          bool                   `json:"-"`
 	DateDisplay            string                 `json:"-"`
@@ -371,6 +373,11 @@ func CompareEpisodeSequence(a, b Title) int {
 func (t Title) HasEpisodeNumbering() bool {
 	return t.Type == TypeEpisode && (!t.Key.IsPluginKey() ||
 		t.MediaRole == MediaRoleEpisode && (t.MediaClass == "" || t.MediaClass == MediaClassVideo))
+}
+
+// IsPersonalHomeVideo identifies a native personal-library video leaf.
+func (t Title) IsPersonalHomeVideo() bool {
+	return t.Key.IsLocalFileKey() && t.KindLevel == "video" && t.MBItemType == "Video"
 }
 
 // EpisodeShowKey identifies the series of an episode, including episodes
@@ -826,6 +833,12 @@ type ClientCaps struct {
 	BroadcastBitrateKbps  int      `json:"-"`
 	BroadcastExclude      []string `json:"-"`
 	BroadcastReadyRelease string   `json:"-"`
+	// BroadcastPreloadSource prepares a larger channel source ahead of time,
+	// so the ordinary channel limit on source size does not apply.
+	BroadcastPreloadSource bool `json:"-"`
+	// BroadcastSourceMaxHeight is 2160 only for a fixed 4K channel whose
+	// source decoder can convert HDR to SDR. It applies to early preparation.
+	BroadcastSourceMaxHeight int `json:"-"`
 
 	// ClientAttemptID groups refusals for a client-chosen playback session.
 	ClientAttemptID string `json:"-"`
@@ -970,6 +983,10 @@ type ClientCaps struct {
 	// output target without declaring that it can play DTS audio.
 	SegmentedDTSOff bool `json:"segmentedDTSOff,omitempty"`
 
+	// MatroskaHLSLimitEAC3To51 marks a Plex player that stalls on copied
+	// E-AC-3 above 5.1 in Matroska HLS.
+	MatroskaHLSLimitEAC3To51 bool `json:"matroskaHlsLimitEac3To51,omitempty"`
+
 	// AlwaysEncodeVideo forces every transcoded or remuxed video stream for
 	// this client onto the encoded path (keyframes on segment boundaries)
 	// instead of stream-copying video. Direct play of the original file is
@@ -1019,6 +1036,39 @@ func FilterOutSurroundAudio(codecs []string) []string {
 		}
 	}
 	return kept
+}
+
+// Widens reports whether c allows something prev did not: a raised bitrate
+// or resolution limit, video conversion allowed again, HDR or Dolby Vision
+// turned on, another original-playback choice or another video codec. A
+// release picked under prev may then be lower than what c would select.
+func (c ClientCaps) Widens(prev ClientCaps) bool {
+	if prev.NoVideoTranscode && !c.NoVideoTranscode {
+		return true
+	}
+	if prev.MaxBitrateKbps > 0 && (c.MaxBitrateKbps == 0 || c.MaxBitrateKbps > prev.MaxBitrateKbps) {
+		return true
+	}
+	if prev.MaxHeight > 0 && (c.MaxHeight == 0 || c.MaxHeight > prev.MaxHeight) {
+		return true
+	}
+	if (c.HDR10 && !prev.HDR10) || (c.DolbyVision && !prev.DolbyVision) {
+		return true
+	}
+	if c.OriginalPlayback.Valid() && !reflect.DeepEqual(c.OriginalPlayback, prev.OriginalPlayback) {
+		return true
+	}
+	if len(prev.VideoCodecs) > 0 {
+		if len(c.VideoCodecs) == 0 {
+			return true
+		}
+		for _, codec := range c.VideoCodecs {
+			if !prev.SupportsVideo(codec) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // DeliveryVideoCodecs returns the containerized output decoder set.

@@ -87,7 +87,7 @@ func (e *Engine) RecordNeutralEntryImpression(user *core.User, imp core.NeutralI
 	index := -1
 	for n, ref := range imp.Entries {
 		if ref == entry {
-			index = n
+			index = imp.EntryOffset + n
 			break
 		}
 	}

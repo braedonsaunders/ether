@@ -17,6 +17,7 @@ import (
 // follows (interests) and their cached picks. Other filters read the
 // catalogue's dated window and narrow it afterwards.
 func (s *Service) ViewerWindow(ctx context.Context, q frontend.ReleaseCalendarQuery, picks map[core.RatingKey]bool, interests func() ([]core.RatingKey, error), allowed func([]core.Title) (map[core.RatingKey]bool, error), followed func([]core.RatingKey) (map[core.RatingKey]bool, error), userData func([]core.RatingKey) (map[core.RatingKey]core.WatchStatus, error)) ([]frontend.ReleaseEvent, error) {
+	s.WakeUpcoming()
 	if q.Personal && q.Filter == "picks" && len(picks) == 0 {
 		return nil, nil
 	}

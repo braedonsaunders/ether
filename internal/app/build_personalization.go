@@ -125,13 +125,7 @@ func (a *App) buildPersonalization(ctx context.Context, cfg config.Config) error
 	if err != nil {
 		return fmt.Errorf("favorites playlists: %w", err)
 	}
-	a.closers = append(a.closers, func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if err := a.state.Close(ctx); err != nil {
-			a.log.Warn("state: watch progress lost at shutdown", "err", err)
-		}
-	})
+	a.closers = append(a.closers, a.shutdownCloser("watch state", "clients", a.closeWatchState))
 	a.trakt = trakt.New(trakt.Options{
 		Config:           cfg.Trakt,
 		State:            a.state,
@@ -220,6 +214,7 @@ func (a *App) buildPersonalization(ctx context.Context, cfg config.Config) error
 	}
 	a.built = make(chan struct{})
 	personalizeOptions := personalize.Options{
+		CollectionTitlesWatched:       experience.NewTitleWatchLookup(a.state, a.catalog.CachedGetMany, a.catalog.WatchedTitles, a.catalog.AiredEpisodeTallies),
 		CatalogRegion:                 func() string { return a.cfg.Read().Catalog.Region },
 		ScheduleMaintenanceExternally: true,
 		Ready:                         a.built,
@@ -316,8 +311,8 @@ func (a *App) buildPersonalization(ctx context.Context, cfg config.Config) error
 		PageCandidates:  a.pluginPageCandidates,
 		AppPageRows:     a.recommendationAppRows,
 		TVDiscoveryRows: a.tvDiscoveryRows,
-		UserPolicy:      a.safety.UserPolicy, Allowed: a.safety.Allowed,
-		LLM: a.llm, Trakt: a.trakt, Playlists: a.playlists, Favorites: a.favoriteSignals, FavoriteShowsFor: a.favorites.HasTitles, NotInterested: a.notInterestedSignals, NotInterestedSnapshot: a.notInterestedSnapshot,
+		UserPolicy:      a.safety.UserPolicy, Allowed: a.safety.ScheduledAllowedInContext, PreparePolicy: a.safety.PrepareVisibilityEvidence,
+		LLM: a.llm, Trakt: a.trakt, Playlists: a.playlists, Favorites: a.favoriteSignals, FavoriteShowsFor: a.favoriteShowsFor, NotInterested: a.notInterestedSignals, NotInterestedSnapshot: a.notInterestedSnapshot,
 		ExtraHomeRows: a.extraHomeRows,
 		Dependencies: func(scorer core.PersonalScorer) (core.Recommender, core.CollectionLayoutSource, error) {
 			exclusions := newLibraryPageExclusionsFor(a, nil, "")
@@ -396,13 +391,15 @@ func (a *App) buildPersonalization(ctx context.Context, cfg config.Config) error
 	a.optionalStartup(ctx, "built-in-rows", "Built-in home screen rows", a.personalize.InitializeEtherCollections(ctx))
 	a.closers = append(a.closers, a.personalize.Close)
 	a.subtitles = subtitles.New(subtitles.Options{
-		Config:    cfg.OpenSubtitles,
-		SubDL:     cfg.SubDL,
-		SubSource: cfg.SubSource,
-		Providers: cfg.Subtitles.Providers,
-		CacheDir:  filepath.Join(dataDir, "subtitles"),
-		Logger:    log.With("component", "subtitles"),
-		UserAgent: "Ether v" + a.opts.Version,
+		Config:      cfg.OpenSubtitles,
+		SubDL:       cfg.SubDL,
+		SubSource:   cfg.SubSource,
+		Napisy24:    cfg.Napisy24,
+		NapiProjekt: cfg.NapiProjekt,
+		Providers:   cfg.Subtitles.Providers,
+		CacheDir:    filepath.Join(dataDir, "subtitles"),
+		Logger:      log.With("component", "subtitles"),
+		UserAgent:   "Ether v" + a.opts.Version,
 
 		AddonSubtitleSealer: a.cfg,
 	})

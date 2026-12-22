@@ -43,7 +43,7 @@ type testServerDeps struct {
 	Recommender         frontend.Recommender
 	VibeSearch          frontend.VibeSearcher
 	Search              frontend.SearchSources
-	FavoriteShows       func(context.Context, *frontend.User) (map[frontend.RatingKey]bool, error)
+	FavoriteShowsFor    func(context.Context, *frontend.User, []frontend.RatingKey) (map[frontend.RatingKey]bool, error)
 	FilterAvailable     func(context.Context, []frontend.Title) []frontend.Title
 	JudgedOnFacts       func(context.Context) func(frontend.Title) bool
 	PrioritizeAvailable func(context.Context, []frontend.Title) []frontend.Title
@@ -86,7 +86,7 @@ func (d testServerDeps) experienceService() frontend.Experience {
 		Recommender:         d.Recommender,
 		VibeSearch:          d.VibeSearch,
 		SearchSources:       d.Search,
-		FavoriteShows:       d.FavoriteShows,
+		FavoriteShowsFor:    d.FavoriteShowsFor,
 		FilterAvailable:     d.FilterAvailable,
 		JudgedOnFacts:       d.JudgedOnFacts,
 		PrioritizeAvailable: d.PrioritizeAvailable,
@@ -376,7 +376,7 @@ func (s *Server) currentTestDeps() testServerDeps {
 		Recommender:         s.recommender(),
 		VibeSearch:          s.vibeSearch(),
 		Search:              s.searchSources(),
-		FavoriteShows:       s.favoriteShows(),
+		FavoriteShowsFor:    s.favoriteShowsFor(),
 		FilterAvailable:     s.filterAvailable(),
 		JudgedOnFacts:       s.judgedOnFacts(),
 		PrioritizeAvailable: s.prioritizeAvailable(),

@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -20,6 +21,8 @@ func init() {
 	// One entry per eligible (person, title), regardless of how many roles
 	// the credit table records. The index serves top credits in popularity
 	// order without sorting every title that credits the person.
+	// The rows are filled after the server listens (personTitleRankChunk);
+	// the triggers keep every title current from now on.
 	store.Register("catalog", 105, `
 CREATE TABLE catalog_person_title_rank (
 	person_tmdb INTEGER NOT NULL,
@@ -28,7 +31,7 @@ CREATE TABLE catalog_person_title_rank (
 	popularity REAL NOT NULL,
 	PRIMARY KEY (key, person_tmdb)
 ) WITHOUT ROWID;
-`+personTitleRankBackfill+`
+`+store.BackfillPending(personTitleRankComponent)+`
 CREATE INDEX catalog_person_title_rank_top ON catalog_person_title_rank(person_tmdb,popularity DESC,key,type);
 
 CREATE TRIGGER catalog_person_title_rank_credit_insert AFTER INSERT ON catalog_credits
@@ -67,6 +70,8 @@ WHEN old.key<>new.key OR old.type<>new.type OR old.popularity<>new.popularity OR
 		ON CONFLICT(key,person_tmdb) DO NOTHING;
 END;`)
 	store.RegisterDialect("catalog", 105, store.Postgres, "")
+	// PostgreSQL fills its table after readiness itself (RunPostgresPersonTitleRank).
+	store.RegisterBackfill(personTitleRankComponent, "catalog", 105, personTitleRankChunk, nil)
 	const pgPersonRank = "catalog_person_title_rank_pg"
 	store.RegisterAfter(pgPersonRank, "catalog")
 	store.Register(pgPersonRank, 1, "")
@@ -164,6 +169,37 @@ DROP INDEX catalog_person_title_rank_top;`)
 	}, "catalog_person_title_rank")
 }
 
+const (
+	personTitleRankComponent = "catalog_person_title_rank_backfill"
+	personTitleRankTitles    = 500
+)
+
+// personTitleRankChunk adds the credits of a range of titles. A title's rows
+// are a function of the title and its credits, and the triggers write the
+// same rows, so a row already there is current.
+func personTitleRankChunk(ctx context.Context, tx *sql.Tx, cursor string) (string, bool, error) {
+	var after int64
+	if cursor != "" {
+		var err error
+		if after, err = strconv.ParseInt(cursor, 10, 64); err != nil {
+			return cursor, false, err
+		}
+	}
+	var last sql.NullInt64
+	if err := tx.QueryRowContext(ctx, `SELECT MAX(key) FROM (SELECT key FROM catalog_titles WHERE key>? ORDER BY key LIMIT ?) page`,
+		after, store.ChunkRows(ctx, personTitleRankTitles)).Scan(&last); err != nil || !last.Valid {
+		return cursor, err == nil, err
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO catalog_person_title_rank (person_tmdb,key,type,popularity)
+	SELECT DISTINCT cr.person_tmdb,t.key,t.type,t.popularity
+	FROM catalog_titles t JOIN catalog_credits cr ON cr.key=t.key
+	WHERE t.key>? AND t.key<=? AND cr.person_tmdb>0 AND t.adult=0
+	ON CONFLICT(key,person_tmdb) DO NOTHING`, after, last.Int64); err != nil {
+		return cursor, false, err
+	}
+	return strconv.FormatInt(last.Int64, 10), false, nil
+}
+
 func rebuildPersonTitleRank(ctx context.Context, tx *sql.Tx) error {
 	if _, err := tx.ExecContext(ctx, `DELETE FROM catalog_person_title_rank`); err != nil {
 		return err
@@ -173,6 +209,14 @@ func rebuildPersonTitleRank(ctx context.Context, tx *sql.Tx) error {
 }
 
 func personCreditKeysSQL(person int64, types []core.MediaType, limit int) (string, []any) {
+	return personTopCreditsSQL("?", []any{person}, types, limit)
+}
+
+// personTopCreditsSQL reads person's most popular credited titles of types
+// (at most limit), as rows (key, popularity). person is an SQL expression
+// with personArgs bound once per type, so the same statement reads one
+// bound person or, correlated, each person of a list.
+func personTopCreditsSQL(person string, personArgs []any, types []core.MediaType, limit int) (string, []any) {
 	var sources []string
 	var args []any
 	var seen []core.MediaType
@@ -183,10 +227,10 @@ func personCreditKeysSQL(person int64, types []core.MediaType, limit int) (strin
 		seen = append(seen, typ)
 		sources = append(sources, `SELECT * FROM (
 			SELECT r.canonical_key AS key,r.popularity FROM catalog_search_credits r
-			WHERE r.person_tmdb=? AND r.type=? AND `+searchWithoutAlias("r.canonical_key")+`
+			WHERE r.person_tmdb=`+person+` AND r.type=? AND `+searchWithoutAlias("r.canonical_key")+`
 			ORDER BY r.popularity DESC,r.canonical_key LIMIT ?
 		) AS typed_credits`)
-		args = append(args, person, string(typ), limit)
+		args = append(append(args, personArgs...), string(typ), limit)
 	}
 	// An item below the page in its own type cannot reach the merged page.
 	return strings.Join(sources, " UNION ALL ") + " ORDER BY popularity DESC,key LIMIT ?", append(args, limit)

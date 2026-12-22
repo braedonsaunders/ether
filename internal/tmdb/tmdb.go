@@ -44,8 +44,20 @@ var ErrNoKey = errors.New("tmdb: no API key configured")
 // HTTPError is a non-2xx TMDB response.
 type HTTPError struct {
 	StatusCode int
-	StatusMsg  string
-	Body       string
+	// TMDBCode is the API's status_code, distinct from the HTTP status.
+	TMDBCode  int
+	StatusMsg string
+	Body      string
+}
+
+// IsInvalidPage identifies TMDB error 22. Some proxies return the message
+// without the numeric code. Never treat an unrelated HTTP 400 as end of data.
+func IsInvalidPage(err error) bool {
+	var e *HTTPError
+	if !errors.As(err, &e) || e.StatusCode != http.StatusBadRequest {
+		return false
+	}
+	return e.TMDBCode == 22 || (e.TMDBCode == 0 && strings.HasPrefix(e.StatusMsg, "Invalid page: Pages start at 1 and max at "))
 }
 
 func (e *HTTPError) Error() string {

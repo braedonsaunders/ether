@@ -1008,7 +1008,7 @@ func (s *Service) annotateReleaseHealth(ctx context.Context, row *ConsoleRelease
 		return
 	}
 	row.Health = s.consoleHealth(ctx, row.Release, row.BlockReason, row.Blocked)
-	if info, ok := s.probedMediaFor(row.Release); ok {
+	if info, ok := s.probedMediaIn(ctx, row.Release); ok {
 		row.Release.Size = core.VersionPayloadSize(row.Release.Size, info)
 	}
 }
@@ -1348,6 +1348,9 @@ func (s *Service) Forget(ctx context.Context, t *core.Title) error {
 	delete(s.avail, int64(t.Key))
 	s.mu.Unlock()
 	s.bgMu.Unlock()
+	if err := s.forgetReleaseSet(ctx, t.Key); err != nil {
+		return err
+	}
 	s.InvalidateDetailVariants()
 	return s.forgetAvailability(ctx, t.Key)
 }

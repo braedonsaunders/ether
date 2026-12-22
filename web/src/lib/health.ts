@@ -1,12 +1,13 @@
 import { configFieldMessage, configFieldTarget } from "./config-fields";
 import { settingsIndex } from "./settings-index";
 import type { FieldError } from "./types";
-import { t, tn } from "../i18n";
+import { getLocale, t, tn } from "../i18n";
 import {
   formatBytes,
   formatDate,
   formatDateTime,
   formatNumber,
+  formatPercent,
   isPlainObject,
   parseTime,
   relativeTime,
@@ -35,6 +36,8 @@ export interface HealthItem {
   level: HealthLevel;
   summary: string;
   details: string[];
+  /** What an update finishing in the background is doing now. */
+  step?: HealthStep;
   /** Explain a known limitation without presenting it as a running check. */
   statusLabel?: string;
   /** Distinguishes rows that share an id, such as one row per cluster node. */
@@ -52,6 +55,15 @@ export interface HealthItem {
   countsOverall?: boolean;
   /** Expected on a new server: something to set up, not a failure. */
   setupGap?: boolean;
+}
+
+/** One step of work: plain words, and the technical name it has, if any. */
+export interface HealthStep {
+  label: string;
+  name?: string;
+  percent?: string;
+  progress?: string;
+  timing?: string;
 }
 
 const RANK: Record<HealthLevel, number> = { error: 4, warn: 3, unknown: 2, ok: 1, off: 0 };
@@ -963,19 +975,59 @@ export function transcodeHealth(v: unknown): HealthItem | null {
  *
  * While an update finishes in the background the line says how far it is.
  * It never replaces a line that reports a problem.
+ *
+ * A step of the update that did not work is a warning. The server keeps
+ * trying it, and "failed" lists what it reported at the last attempt. Only a
+ * line that reports a problem of its own is shown instead.
  */
 export function databaseHealth(v: unknown, now = new Date()): HealthItem | null {
   if (!isPlainObject(v)) return null;
-  const item = databaseState(v, now);
+  const lastCheck = databaseState(v, now);
+  const item = withIndexRepair(lastCheck, v);
   const upgrade = isPlainObject(v.upgrade) ? v.upgrade : null;
-  if (!upgrade || (item && item.level !== "ok")) return item;
+  if (!upgrade) return item;
   const steps = num(upgrade.steps);
   const done = Math.min(num(upgrade.done), steps);
   const counts = { done: formatNumber(done, 0), steps: formatNumber(steps, 0) };
-  return {
-    id: "database",
+  const longest = upgradeStep(upgrade.longestEstimate);
+  const step = longest
+    ? { ...longest, label: t("Longest estimated step") }
+    : upgradeStep(upgrade.step);
+  const base = {
+    id: "database" as const,
     label: t("Database"),
     href: item?.href ?? "/maintenance/database",
+    ...(step ? { step } : {}),
+  };
+  const state = item ? [item.summary, ...item.details].filter(Boolean) : [];
+  const failed = Array.isArray(upgrade.failed)
+    ? upgrade.failed.filter((line): line is string => typeof line === "string" && line !== "")
+    : [];
+  const indexMismatch = str(upgrade.indexMismatch);
+  if (failed.length > 0 && (indexMismatch || !item || RANK[item.level] < RANK.warn)) {
+    const failures = indexMismatch
+      ? [indexMismatch, ...failed.filter((line) => line !== indexMismatch).slice(0, 2)]
+      : failed.slice(0, 3);
+    const details = indexMismatch
+      ? lastCheck?.level === "error"
+        ? [lastCheck.summary, ...lastCheck.details].filter(Boolean)
+        : []
+      : state;
+    return {
+      ...base,
+      level: indexMismatch && lastCheck?.level === "error" ? "error" : "warn",
+      statusLabel:
+        steps > 0 ? t("Update not finished · {done} of {steps}", counts) : t("Update not finished"),
+      summary: t(
+        "A step of the update did not work. Ether keeps trying it, and everything keeps working meanwhile.",
+      ),
+      details: [...failures, ...details],
+      note: t("If this does not clear up, report it with the details shown here."),
+    };
+  }
+  if (item && item.level !== "ok") return item;
+  return {
+    ...base,
     level: "ok",
     statusLabel:
       steps > 0 ? t("Finishing update · {done} of {steps}", counts) : t("Finishing update"),
@@ -986,7 +1038,148 @@ export function databaseHealth(v: unknown, now = new Date()): HealthItem | null 
             counts,
           )
         : t("Finishing the update in the background. Everything keeps working."),
-    details: item ? [item.summary, ...item.details].filter(Boolean) : [],
+    details: state,
+  };
+}
+
+/**
+ * What the update finishing in the background is doing now, from the
+ * "step" of the database status: plain words, with the index or table (or,
+ * without one, the step) it works on as the technical name.
+ */
+export function upgradeStep(v: unknown): HealthStep | null {
+  if (!isPlainObject(v)) return null;
+  const label = upgradeActivityLabel(str(v.activity));
+  if (!label) return null;
+  const name = str(v.index) || str(v.table) || str(v.migration);
+  const step: HealthStep = name ? { label, name } : { label };
+  const progress = isPlainObject(v.progress) ? v.progress : {};
+  const rows = num(progress.rowsDone);
+  const total = num(progress.estimatedRows);
+  const chunks = num(progress.chunks);
+  if (rows > 0) {
+    const done = formatNumber(rows, 0);
+    if (progress.sinceOpen === true)
+      step.progress = t("{done} rows processed since startup", { done });
+    else if (total > rows) {
+      const fraction = Math.floor((rows / total) * 100) / 100;
+      step.percent = t("About {percent} complete", { percent: formatPercent(fraction) });
+      step.progress = t("{done} of about {total} rows processed", {
+        done,
+        total: formatNumber(total, 0),
+      });
+    } else step.progress = t("{done} rows processed", { done });
+  } else if (chunks > 0) {
+    step.progress = tn(chunks, "{count} batch committed", "{count} batches committed");
+  }
+  const eta = num(progress.etaSeconds);
+  const last = parseTime(progress.lastCommit);
+  const elapsed = num(v.elapsedSeconds);
+  if (v.waitingWAL === true) step.timing = t("Waiting for database writes to settle");
+  else if (eta > 0)
+    step.timing = t("About {time} left for this step", { time: upgradeDuration(eta) });
+  else if (last) step.timing = t("Last advanced {time}", { time: relativeTime(last) });
+  else if (elapsed >= 60)
+    step.timing = t("Current work started {time} ago", { time: upgradeDuration(elapsed) });
+  return step;
+}
+
+function upgradeDuration(seconds: number): string {
+  const value = (unit: Intl.NumberFormatOptions["unit"], count: number) =>
+    new Intl.NumberFormat(getLocale(), { style: "unit", unit, unitDisplay: "short" }).format(count);
+  if (seconds >= 86400) return value("day", Math.round(seconds / 86400));
+  if (seconds >= 3600) return value("hour", Math.round(seconds / 3600));
+  if (seconds >= 60) return value("minute", Math.round(seconds / 60));
+  return value("second", Math.round(seconds));
+}
+
+function upgradeActivityLabel(activity: string): string {
+  switch (activity) {
+    case "snapshot":
+      return t("Saving a copy of the database from before the update");
+    case "waiting_backup":
+      return t("Waiting for the backup to finish");
+    case "waiting_read":
+      return t("Waiting for the database");
+    case "index":
+      return t("Building a lookup index");
+    case "index_drop":
+      return t("Removing a lookup index that is no longer used");
+    case "table_rebuild":
+      return t("Rebuilding a large table");
+    case "backfill":
+      return t("Updating stored data");
+    case "migration":
+      return t("Changing how data is stored");
+    case "repair":
+      return t("Tidying up after the update");
+    default:
+      return "";
+  }
+}
+
+/**
+ * While Ether rebuilds database indexes of its own that went missing (an
+ * owner may have dropped them as unused), the line says which one, or that
+ * the rebuild waits for other index or schema work on the database. A build
+ * that failed is a warning: Ether tries it again at the next database check
+ * (the scheduled one, or Check again on the Database page), on either
+ * engine. A clustered server shows no Check again and only the leader runs
+ * the scheduled check, so its line says that instead. Neither replaces a
+ * line that reports a problem of its own.
+ */
+function withIndexRepair(item: HealthItem | null, v: Record<string, unknown>): HealthItem | null {
+  const repair = isPlainObject(v.indexRepair) ? v.indexRepair : null;
+  if (!repair || (item && RANK[item.level] >= RANK.warn)) return item;
+  const missing = num(repair.missing);
+  const name = str(repair.rebuilding);
+  const failed = str(repair.failed);
+  const base = {
+    id: "database" as const,
+    label: t("Database"),
+    href: item?.href ?? "/maintenance/database",
+  };
+  const state = item ? [item.summary, ...item.details].filter(Boolean) : [];
+  if (failed)
+    return {
+      ...base,
+      level: "warn",
+      statusLabel: t("Could not rebuild a missing index"),
+      summary:
+        v.clustered === true
+          ? t(
+              "Ether could not rebuild a missing database index. The cluster leader tries again at its next scheduled database check. Everything keeps working meanwhile.",
+            )
+          : t(
+              "Ether could not rebuild a missing database index. It tries again at the next database check, or when you choose Check again on the Database page. Everything keeps working meanwhile.",
+            ),
+      details: [failed, ...state],
+      note: t("If this does not clear up, report it with the details shown here."),
+    };
+  if (!name && repair.queued === true)
+    return {
+      ...base,
+      level: "ok",
+      statusLabel: t("Waiting to rebuild missing indexes"),
+      summary: tn(
+        missing,
+        "{count} database index is missing. Ether waits for other index or schema work on the database to finish before rebuilding it, and the next database check tries again too. Some things may be slower until then.",
+        "{count} database indexes are missing. Ether waits for other index or schema work on the database to finish before rebuilding them, and the next database check tries again too. Some things may be slower until then.",
+      ),
+      details: state,
+    };
+  return {
+    ...base,
+    level: "ok",
+    statusLabel: name
+      ? t("Rebuilding a missing index ({name})", { name })
+      : t("Rebuilding missing indexes"),
+    summary: tn(
+      missing,
+      "{count} database index was missing. Ether is rebuilding it in the background, and some things may be slower until it finishes.",
+      "{count} database indexes were missing. Ether is rebuilding them in the background, and some things may be slower until it finishes.",
+    ),
+    details: state,
   };
 }
 
@@ -1283,6 +1476,10 @@ export interface NowPlaying {
   releaseId?: string;
   /** Where the release streams from: "Usenet" or a debrid service such as "Real-Debrid". */
   origin: string;
+  /** Media bytes the source has served this session. */
+  sourceServedBytes?: number;
+  /** Of sourceServedBytes, the bytes that came from the cache instead of the origin. */
+  sourceCachedBytes?: number;
   failovers: number;
   /** The client's address, when the server reports it. */
   ip: string;
@@ -1340,6 +1537,17 @@ export function playbackOriginLabel(origin: string): string {
     default:
       return origin;
   }
+}
+
+/** The session's source, with the share of what it has read so far that came
+ * from the cache (stored earlier, or downloaded for another viewer of the same
+ * file) instead of from the source itself. */
+export function playbackSourceLabel(origin: string, servedBytes = 0, cachedBytes = 0): string {
+  const name = playbackOriginLabel(origin);
+  if (!name || servedBytes <= 0 || cachedBytes <= 0) return name;
+  const percent = Math.min(100, Math.round((cachedBytes / servedBytes) * 100));
+  if (percent < 1) return name;
+  return t("{source} · {percent}% from cache", { source: name, percent });
 }
 
 /** Sessions come from playback.Sessions() (Go field names, no JSON tags); accept camelCase too. */
@@ -1455,6 +1663,8 @@ export function normalizeSessions(v: unknown): NowPlaying[] {
         ? str(source.releaseName)
         : str(pick(release, "name", "Name")) || str(pick(s, "release", "Release")),
       origin: source ? str(source.sourceOrigin) : str(pick(s, "origin", "Origin")),
+      sourceServedBytes: num(pick(s, "sourceServedBytes", "SourceServedBytes")),
+      sourceCachedBytes: num(pick(s, "sourceCachedBytes", "SourceCachedBytes")),
       failovers: num(pick(s, "Failovers", "failovers")),
       ip:
         str(pick(s, "ip", "IP", "Ip")) ||

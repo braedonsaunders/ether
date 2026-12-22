@@ -311,6 +311,77 @@ func TestEncoderWarmYieldsFullFileSlotToUrgentHedge(t *testing.T) {
 	})
 }
 
+func TestEncoderWarmCancellationRetriesJoinedDemand(t *testing.T) {
+	for _, queued := range []bool{true, false} {
+		t.Run(fmt.Sprintf("queued=%t", queued), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				const start = pluginSeekOffset
+				const prefix = "warm"
+				wantOffset := int64(start)
+				want := strings.Repeat("z", testBlock)
+				if !queued {
+					wantOffset += int64(len(prefix))
+					want = prefix + want[len(prefix):]
+				}
+				warmStarted := make(chan struct{}, 1)
+				urgentRanges := make(chan string, 8)
+				src := newPluginFirstByteSource(t, false, func(req *http.Request) (io.ReadCloser, error) {
+					if core.IsEncoderWarm(req.Context()) {
+						warmStarted <- struct{}{}
+						return &gatedWarmBody{ctx: req.Context(), prefix: strings.NewReader(prefix)}, nil
+					}
+					urgentRanges <- req.Header.Get("Range")
+					return io.NopCloser(strings.NewReader(strings.Repeat("z", 64*testBlock))), nil
+				})
+				if queued {
+					for range cap(src.f.raSlots) {
+						src.f.raSlots <- struct{}{}
+					}
+				}
+				ctx, cancel := context.WithCancel(core.WithEncoderWarm(t.Context()))
+				defer cancel()
+				fl, started := src.f.startRun(ctx, start/testBlock, 1, fetchPrefetch, false)
+				if !started {
+					t.Fatal("warm flight did not register")
+				}
+				synctest.Wait()
+				if (len(warmStarted) == 0) != queued {
+					t.Fatal("warm flight did not reach the expected admission state")
+				}
+				buf := make([]byte, testBlock)
+				done := make(chan error, 1)
+				go func() {
+					_, err := src.ReadAtContext(t.Context(), buf, start)
+					done <- err
+				}()
+				synctest.Wait()
+				if !fl.demand.Load() {
+					t.Fatal("urgent read did not join the warm flight")
+				}
+
+				// Expose the warm child's cancellation first. The parent
+				// normally cancels both children without a defined order.
+				fl.encoderWarm.stop()
+				<-fl.done
+				if !errors.Is(fl.err, errRunCancelled) {
+					t.Errorf("abandoned warm published %v, want errRunCancelled", fl.err)
+				}
+				if err := <-done; err != nil || string(buf) != want {
+					t.Fatalf("joined read failed to resume, error %v", err)
+				}
+				select {
+				case got := <-urgentRanges:
+					if !strings.HasPrefix(got, fmt.Sprintf("bytes=%d-", wantOffset)) {
+						t.Fatalf("urgent retry requested %q, want offset %d", got, wantOffset)
+					}
+				default:
+					t.Fatal("urgent read did not request the unread bytes")
+				}
+			})
+		})
+	}
+}
+
 func TestUrgentFileAdmissionRetriesWarmPreemption(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {

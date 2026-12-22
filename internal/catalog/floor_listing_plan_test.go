@@ -44,7 +44,7 @@ func TestColdSectionListingPlans(t *testing.T) {
 				if err := rows.Scan(&id, &parent, &unused, &step); err != nil {
 					t.Fatal(err)
 				}
-				ordered = ordered || strings.Contains(step, "catalog_titles_season_updated")
+				ordered = ordered || strings.Contains(step, "catalog_plex_cover_fetched_at_asc")
 				if strings.Contains(step, "TEMP B-TREE FOR ORDER BY") {
 					t.Fatalf("season page sorts its candidates: %s", step)
 				}
@@ -69,7 +69,7 @@ func TestColdSectionListingPlans(t *testing.T) {
 			}
 		}
 		f := core.Filter{Type: core.TypeMovie, ManualLibraryID: 1, IncludeKeys: []core.RatingKey{1, 2, 3}}
-		where, args, err := c.browseWhere(f)
+		where, args, err := c.browseWhere(ctx, f)
 		if err != nil {
 			t.Fatal(err)
 		}

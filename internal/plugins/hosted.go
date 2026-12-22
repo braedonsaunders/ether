@@ -822,6 +822,29 @@ func (b hostBridge) CallHost(ctx context.Context, name string, raw json.RawMessa
 			return nil, mapHostError(err)
 		}
 		return result(map[string]any{"url": u}, nil)
+	case "frontend.artURL":
+		var opts ArtURLOptions
+		var itemRef string
+		valid := false
+		switch len(args) {
+		case 1:
+			valid = json.Unmarshal(args[0], &itemRef) == nil ||
+				(json.Unmarshal(args[0], &opts) == nil && opts.BlobRef != "")
+		case 2:
+			valid = json.Unmarshal(args[0], &itemRef) == nil && json.Unmarshal(args[1], &opts) == nil
+		}
+		if !valid {
+			return nil, &wasm.Fault{Code: "bad_arguments", Message: "Provide an item reference or an owned artwork blob reference"}
+		}
+		host, ok := b.h.(ArtURLHost)
+		if !ok {
+			return nil, mapHostError(ErrUnavailable)
+		}
+		u, err := host.ArtURL(ctx, itemRef, opts)
+		if err != nil {
+			return nil, mapHostError(err)
+		}
+		return result(map[string]any{"url": u}, nil)
 	case "frontend.reportPlayback":
 		var report FrontendPlaybackReport
 		if len(args) != 1 || json.Unmarshal(args[0], &report) != nil {

@@ -9,7 +9,7 @@ import {
   Tv,
   Upload,
 } from "lucide-react";
-import { useId, useState, type FormEvent, type ReactNode } from "react";
+import { useId, useState, type FormEvent, type ReactNode, type RefObject } from "react";
 import { Artwork } from "../../../components/Artwork";
 import { Drawer } from "../../../components/Drawer";
 import { t } from "../../../i18n";
@@ -34,6 +34,7 @@ export function TitleMetadataActions({
   manualSeed,
   onMatch,
   extraActions,
+  triggerRef,
 }: {
   title: TitleDetail;
   arr?: ArrTitle;
@@ -44,6 +45,7 @@ export function TitleMetadataActions({
   onAddNzb?: () => void;
   onMatch: (key: string) => void;
   extraActions: (close: () => void) => ReactNode;
+  triggerRef?: RefObject<HTMLButtonElement | null>;
 }) {
   const [create, setCreate] = useState<ManualTitleSeed>();
   const [open, setOpen] = useState(false);
@@ -65,7 +67,12 @@ export function TitleMetadataActions({
   }
   return (
     <>
-      <TitleActionsPopover open={menuOpen} onOpenChange={setMenuOpen} refreshing={refreshing}>
+      <TitleActionsPopover
+        open={menuOpen}
+        onOpenChange={setMenuOpen}
+        refreshing={refreshing}
+        triggerRef={triggerRef}
+      >
         <Button
           variant="ghost"
           size="sm"

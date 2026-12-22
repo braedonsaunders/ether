@@ -50,7 +50,7 @@ func TestBrowseResponseExpiresAtScopedRelease(t *testing.T) {
 	get("3051", 2)
 }
 
-func TestPartialHomeFeedSetsNoStoreBeforeSendingBody(t *testing.T) {
+func TestPartialHomeFeedIsNoStoreAndKeptUntilWorkSettles(t *testing.T) {
 	for _, path := range []string{"/Items/Latest", "/Items/Resume", "/Shows/NextUp"} {
 		t.Run(path, func(t *testing.T) {
 			builds := 0
@@ -62,7 +62,8 @@ func TestPartialHomeFeedSetsNoStoreBeforeSendingBody(t *testing.T) {
 				responseexpiry.From(r.Context()).MarkPartial()
 				_, _ = w.Write([]byte(`[]}`))
 			}), host, nil)
-			for range 2 {
+			get := func() {
+				t.Helper()
 				r := httptest.NewRequest(http.MethodGet, path, nil)
 				r = r.WithContext(context.WithValue(r.Context(), principalKey{}, principal{viewer: &frontend.Viewer{ID: 1}}))
 				w := httptest.NewRecorder()
@@ -74,8 +75,17 @@ func TestPartialHomeFeedSetsNoStoreBeforeSendingBody(t *testing.T) {
 					t.Fatalf("response = %d %v %s", response.StatusCode, response.Header, w.Body.String())
 				}
 			}
+			// The partial feed is kept, and still sent as no-store, until
+			// the deferred work it lacks settles.
+			get()
+			get()
+			if builds != 1 {
+				t.Fatalf("partial feed rebuilt before its pending work settled: %d builds", builds)
+			}
+			frontend.HomeWorkSettled()
+			get()
 			if builds != 2 {
-				t.Fatalf("partial feed was cached: %d builds", builds)
+				t.Fatalf("partial feed was not rebuilt after its pending work settled: %d builds", builds)
 			}
 		})
 	}

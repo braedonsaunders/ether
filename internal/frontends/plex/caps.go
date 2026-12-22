@@ -113,6 +113,9 @@ func (pr *Request) ClientCapsWith(remoteMaxKbps int, overrides []frontend.Client
 		}
 		c.SegmentedDTSOff = !declared.SupportsAudio("dts")
 	}
+	if frontend.HasQuirk(pr.Product, pr.Platform, pr.Device, pr.Model, pr.Version, "plex-fire-tv-karat-eac3-51") {
+		c.MatroskaHLSLimitEAC3To51 = !declaresMatroskaHLSJOC(pr.ProfileExtra)
+	}
 	c = frontend.ApplyForcedOverrides(c, pr.Model, overrides)
 	if pr.ClientCapabilities == "" && pr.ProfileExtra == "" {
 		c.ForcedOverrideApplied = false
@@ -199,7 +202,7 @@ func (s *Server) declaredCaps(pr *Request) frontend.ClientCaps {
 
 // profileExtraEvidence records affirmative codec/HDR claims and HDR denials
 // from X-Plex-Client-Profile-Extra. Omission is not support: listing hevc
-// alone never implies HDR10 (Braedon review of #136).
+// alone never implies HDR10 (review of #136).
 type profileExtraEvidence struct {
 	affirmativeHEVC        bool
 	affirmativeHDR10       bool // bitDepth>=10 and/or colorTrc allow-list includes smpte2084/arib-std-b67
@@ -879,6 +882,34 @@ func streamingAudioTarget(extra, protocol string) []string {
 		codecs = addUnique(codecs, splitList(a["audioCodec"])...)
 	}
 	return codecs
+}
+
+// A generic E-AC-3 target is also sent without a working Atmos path.
+// Check the raw JOC declaration on the Matroska HLS target before splitList
+// normalizes it to E-AC-3.
+func declaresMatroskaHLSJOC(extra string) bool {
+	declared := false
+	for _, d := range ParseProfileExtra(extra) {
+		switch d.Verb {
+		case "add-transcode-target", "add-transcode-target-codec", "append-transcode-target-codec", "add-transcode-target-audio-codec", "append-transcode-target-audio-codec":
+		default:
+			continue
+		}
+		a := d.Args
+		target := deviceMediaRule{protocol: a["protocol"], context: a["context"]}
+		if !target.streamsOver(frontend.ProtocolHLS) || (a["type"] != "" && a["type"] != "videoProfile") {
+			continue
+		}
+		if d.Verb == "add-transcode-target" && strings.EqualFold(a["replace"], "true") {
+			declared = false
+		}
+		if a["container"] == "" || profileContains(a["container"], frontend.ContainerMatroska) {
+			declared = declared || slices.ContainsFunc(strings.Split(a["audioCodec"], ","), func(codec string) bool {
+				return strings.EqualFold(strings.TrimSpace(codec), "eac3-joc")
+			})
+		}
+	}
+	return declared
 }
 
 func profileAudioChannelLimit(extra, protocol, codec string) int {

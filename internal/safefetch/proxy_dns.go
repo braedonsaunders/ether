@@ -52,9 +52,9 @@ func privateIPLiteral(host string) bool {
 	return err == nil && ip.IsPrivate() && ip.Zone() == ""
 }
 
-func localProxyName(host string) bool {
+func isLocalDNSName(host string) bool {
 	return host == "localhost" || strings.HasSuffix(host, ".localhost") ||
-		strings.HasSuffix(host, ".local") || strings.HasSuffix(host, ".lan") ||
+		strings.HasSuffix(host, ".local") || strings.HasSuffix(host, ".lan") || strings.HasSuffix(host, ".internal") ||
 		host == "home.arpa" || strings.HasSuffix(host, ".home.arpa")
 }
 
@@ -69,7 +69,7 @@ func validateProxyDestination(u *url.URL) error {
 	ascii, err := idna.Lookup.ToASCII(host)
 	ascii = strings.TrimSuffix(strings.ToLower(ascii), ".")
 	_, suffix, dotted := strings.Cut(ascii, ".")
-	if err == nil && dotted && suffix != "" && !localProxyName(ascii) {
+	if err == nil && dotted && suffix != "" && !isLocalDNSName(ascii) {
 		// Prevent alternate IP spellings such as abbreviated IPv4.
 		tld := ascii[strings.LastIndexByte(ascii, '.')+1:]
 		if tld != "" && tld[0] >= 'a' && tld[0] <= 'z' {

@@ -41,6 +41,8 @@ CREATE TABLE resolver_release_titles (
 );
 CREATE INDEX resolver_release_titles_expires ON resolver_release_titles(expires_at);
 CREATE INDEX resolver_release_titles_updated ON resolver_release_titles(updated_at);`)
+	// Older movie verdicts could come from a fuzzy provider search hit.
+	store.Register("resolver", 28, `ALTER TABLE resolver_release_titles ADD COLUMN movie_name_verified BOOLEAN NOT NULL DEFAULT FALSE;`)
 }
 
 type releaseTitleKey struct {
@@ -360,16 +362,19 @@ func (s *Service) saveReleaseTitleDB(ctx context.Context, key releaseTitleKey, i
 	}
 	wctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
+	// The PostgreSQL driver binds Go bools as integers. Compare the flag in
+	// SQL to produce a Boolean for movie_name_verified on both backends.
 	_, err := s.db.ExecContext(wctx,
-		`INSERT INTO resolver_release_titles(media_type, language, normalized_title, tmdb_id, imdb_id, tvdb_id, updated_at, expires_at)
-		 VALUES (?,?,?,?,?,?,?,?)
+		`INSERT INTO resolver_release_titles(media_type, language, normalized_title, tmdb_id, imdb_id, tvdb_id, updated_at, expires_at, movie_name_verified)
+		 VALUES (?,?,?,?,?,?,?,?,? <> 0)
 		 ON CONFLICT(media_type, language, normalized_title) DO UPDATE SET
 		   tmdb_id=excluded.tmdb_id,
 		   imdb_id=excluded.imdb_id,
 		   tvdb_id=excluded.tvdb_id,
 		   updated_at=excluded.updated_at,
-		   expires_at=excluded.expires_at`,
-		string(key.kind), key.language, key.title, ids.TMDB, ids.IMDB, ids.TVDB, now.Unix(), expires.Unix())
+		   expires_at=excluded.expires_at,
+		   movie_name_verified=excluded.movie_name_verified`,
+		string(key.kind), key.language, key.title, ids.TMDB, ids.IMDB, ids.TVDB, now.Unix(), expires.Unix(), store.BoolInt(key.kind == core.TypeMovie))
 	if err != nil {
 		return err
 	}
@@ -417,7 +422,7 @@ func (s *Service) loadReleaseTitles(ctx context.Context) {
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT media_type, language, normalized_title, tmdb_id, imdb_id, tvdb_id, expires_at
 		 FROM resolver_release_titles
-		 WHERE expires_at>?
+		 WHERE expires_at>? AND (media_type <> 'movie' OR movie_name_verified)
 		 ORDER BY updated_at DESC
 		 LIMIT ?`,
 		now.Unix(), s.releaseTitleCap())

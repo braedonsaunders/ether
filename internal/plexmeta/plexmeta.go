@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -13,7 +14,6 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/egress"
 	"github.com/braedonsaunders/ether/internal/store"
-	"strconv"
 )
 
 func init() {
@@ -242,8 +242,16 @@ func (s *Service) CachedMany(ctx context.Context, keys []core.RatingKey) map[cor
 		return nil
 	}
 	out := make(map[core.RatingKey]Cached, len(uniq))
-	source, arg := store.IntegerKeyRows(store.DialectOf(s.db), uniq)
-	rows, err := store.QueryRead(ctx, store.CatalogueReader(ctx, s.db), `SELECT rating_key,guid,payload,fetched_at FROM plexmeta_titles WHERE rating_key IN (`+source+`)`, arg)
+	dialect := store.DialectOf(s.db)
+	source, arg := store.IntegerKeyRows(dialect, uniq)
+	query := `SELECT rating_key,guid,payload,fetched_at FROM plexmeta_titles WHERE rating_key IN (` + source + `)`
+	if dialect == store.SQLite {
+		// The keys are already distinct. Drive rowid lookups directly from
+		// the input instead of building a temporary index for IN.
+		query = `SELECT p.rating_key,p.guid,p.payload,p.fetched_at FROM (` + source + `) keys
+			CROSS JOIN plexmeta_titles p ON p.rating_key=keys.value`
+	}
+	rows, err := store.QueryRead(ctx, store.CatalogueReader(ctx, s.db), query, arg)
 	if err != nil {
 		return out
 	}

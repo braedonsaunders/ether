@@ -80,6 +80,8 @@ export type Hardware = {
   playbackError?: string;
   filtersProbed?: boolean;
   videoEncoderLimit?: number;
+  videoEncoderLimitAutomatic?: boolean;
+  videoEncoderLimitMeasured?: boolean;
   hardwareToneMap?: boolean;
   hardwareVerdicts?: {
     operation: string;
@@ -108,6 +110,11 @@ export type Hardware = {
     active: number;
   };
 };
+
+export function automaticEncoderLimitText(data: Hardware | null): string | undefined {
+  if (!data?.videoEncoderLimitAutomatic || typeof data.videoEncoderLimit !== "number") return;
+  return t("Automatic ({count})", { count: data.videoEncoderLimit });
+}
 
 /** True when the server runs on Linux hardware that can use a VA-API render device. */
 export function canUseVaapi(hw?: Hardware | null): boolean {
@@ -517,9 +524,15 @@ export function HardwareStatus({ state }: { state?: AsyncState<Hardware | null> 
             {ffmpeg ? <HardwareField label={t("FFmpeg")}>{ffmpeg}</HardwareField> : null}
             {typeof data.videoEncoderLimit === "number" ? (
               <HardwareField label={t("Streams at once")}>
-                {data.videoEncoderLimit > 0
-                  ? new Intl.NumberFormat().format(data.videoEncoderLimit)
-                  : t("No limit")}
+                {automaticEncoderLimitText(data) ??
+                  (data.videoEncoderLimit > 0
+                    ? new Intl.NumberFormat().format(data.videoEncoderLimit)
+                    : t("No limit"))}
+                {data.videoEncoderLimitAutomatic && !data.videoEncoderLimitMeasured ? (
+                  <span className="block text-xs text-fg-muted">
+                    {t("Using the default limit.")}
+                  </span>
+                ) : null}
               </HardwareField>
             ) : null}
           </dl>
@@ -567,7 +580,7 @@ export function HardwareStatus({ state }: { state?: AsyncState<Hardware | null> 
                     data.enhancement.active > 0
                       ? tn(data.enhancement.active, "{count} active", "{count} active")
                       : data.enhancement.available
-                        ? t("Detected · idle")
+                        ? t("Ready")
                         : data.enhancement.setupState === "off"
                           ? t("Off")
                           : data.enhancement.setupState === "installing"
@@ -578,8 +591,10 @@ export function HardwareStatus({ state }: { state?: AsyncState<Hardware | null> 
                 })}
               </p>
               <p className="mt-1 text-xs text-fg-muted">
-                {data.enhancement.reason ||
-                  t("Detected support is verified when an eligible stream starts.")}
+                {data.enhancement.available
+                  ? t("RTX Video can be used for supported videos.")
+                  : data.enhancement.reason ||
+                    t("Detected support is verified when an eligible stream starts.")}
                 {data.enhancement.version ? ` · ${data.enhancement.version}` : ""}
               </p>
             </div>

@@ -30,6 +30,9 @@ const broadcastPrewarm = 20 * time.Second
 const programmePrewarm = 3 * time.Minute
 const broadcastStall = 1500 * time.Millisecond
 
+// broadcastMostLate is how far a 4K title may run behind the schedule.
+const broadcastMostLate = 10 * time.Second
+
 // broadcastStallReport is a pipeline delay worth naming in the log: a
 // quarter of the client's margin at 2 s segments.
 const broadcastStallReport = 250 * time.Millisecond
@@ -58,6 +61,14 @@ const broadcastStartup = 45 * time.Second
 // Its title holds while alternate releases and substitutes are prepared.
 const broadcastColdProgrammeWait = 20 * time.Second
 const broadcastIdle = 5 * time.Second
+
+// Decoded 4K pictures an input keeps ahead, whatever memory the server has.
+// With the six its decoder can hold, a programme is one second ahead at 30
+// pictures a second: 30 pictures or 373 MB, where three seconds took 1.3 GB.
+const (
+	largeProgrammePictures = 24
+	largeOtherPictures     = 4 // titles, screens and other graphics
+)
 const broadcastDVR = 30 * time.Minute
 
 // broadcastPlan is immutable. Open performs blocking resolution away from the
@@ -81,6 +92,7 @@ type broadcastPlanner interface {
 	plans(time.Time) (broadcastPlan, *broadcastPlan)
 }
 type broadcastRendition struct {
+	kbps         int // bitrate ceiling
 	audioEffects core.AudioEffects
 	startSeq     int64
 	origin       time.Time
@@ -95,6 +107,18 @@ type broadcastRendition struct {
 	// started is set on the first tick queued to this rendition; see
 	// tickCycle for why that tick must be in phase with tick zero.
 	started bool
+	// Below is guarded by broadcast.mu, except health, which only the
+	// rendition's watcher uses.
+	grant    *transcode.ChannelGrant
+	own      pictureStep // what it is for, and never exceeds
+	now      pictureStep // what it encodes
+	busy     bool        // now is held down because the server could not keep up
+	limits   map[int]int // bitrate limits of the viewers on it, and how many have each
+	stepSeq  int64       // first segment of the current bitrate
+	change   *stepChange
+	failures int
+	retryAt  time.Time // no change before this
+	health   pictureHealth
 }
 type broadcastMomentInput struct {
 	fallback bool
@@ -110,9 +134,12 @@ type broadcastInput struct {
 	wallStart               time.Time
 	parkedDuration          atomic.Int64
 	fpsNum, fpsDen          int
+	shifts                  bool          // a late picture moves this input's clock
+	shifted                 time.Duration // by this much so far
 	overlays                *programmeOverlays
 	started                 time.Time
-	lastFrameAt             time.Time
+	lastFrameAt             time.Time // on the output's clock
+	lastPictureAt           time.Time // the same picture in real time
 	stalledNoted            bool
 	plan                    broadcastPlan
 	decoder                 transcode.Decoder
@@ -207,9 +234,16 @@ func (i *broadcastInput) run(plan broadcastPlan) {
 			// Admit the first picture even when opening/decoding took longer
 			// than one frame. Otherwise a reader below real time discards every
 			// picture forever, so playout never starts its running stall timer.
-			if !i.readyAt.IsZero() && at.Add(frameDur).Before(now) {
-				frame.ReleaseVideo()
-				continue
+			if late := now.Sub(at.Add(frameDur)); late > 0 && !i.readyAt.IsZero() {
+				// A 4K decoder is hardly faster than the film. Dropping pictures
+				// until it is on time again would stop the film for seconds, so
+				// the film goes on where it is, a little behind the schedule.
+				if !i.shifts || i.shifted+late > broadcastMostLate {
+					frame.ReleaseVideo()
+					continue
+				}
+				i.shifted += late
+				i.parkedDuration.Add(int64(late))
 			}
 		}
 		if i.readyAt.IsZero() {
@@ -339,6 +373,16 @@ type broadcast struct {
 	// steadyBitrate is a provider output's full-quality bitrate ceiling,
 	// shared by every viewer that joins it.
 	steadyBitrate int
+	// picture is a library output's picture, chosen when it starts.
+	picture libraryPicture
+	// ladder is a library channel's shared pictures; empty for other outputs,
+	// which keep a rendition for each limit.
+	ladder       pictureLadder
+	uhdWorks     func()                         // a 4K encoder made its first piece
+	uhdFailed    func()                         // a 4K encoder stopped
+	reduced      atomic.Pointer[libraryPicture] // the 1080p picture a 4K channel went to
+	renditionID  func(height, kbps int, effects core.AudioEffects) string
+	pictureGrant *transcode.ChannelGrant // reserved with the picture, for its first encoder
 	// airedProgramme latches at the first programme picture. Before it, a
 	// cold programme holds the opening look until coldHoldUntil rather
 	// than falling to the screen (whose styled card is the off-air scene).
@@ -466,7 +510,7 @@ func (b *broadcast) dropIdleRenditions() bool {
 	}
 	b.mu.Unlock()
 	for _, r := range idle {
-		_ = r.encoder.Close()
+		b.closeEncoder(r)
 	}
 	return len(idle) > 0
 }
@@ -535,6 +579,15 @@ func (b *broadcast) attachRendition(ctx context.Context, id string, decision cor
 	if len(caps) > 0 {
 		clientCaps = caps[0]
 	}
+	return b.attachLocked(ctx, id, decision, clientCaps)
+}
+
+// attachLocked is attachRendition with startMu held.
+func (b *broadcast) attachLocked(ctx context.Context, id string, decision core.Decision, clientCaps core.ClientCaps) (*broadcastRendition, bool, error) {
+	if decision.MaxHeight > 1080 && b.reduced.Load() != nil {
+		// Chosen before the channel went to 1080p. It never goes back up.
+		id, decision = b.reducedStep(decision, clientCaps)
+	}
 	b.mu.Lock()
 	if b.closed || b.ctx.Err() != nil {
 		b.mu.Unlock()
@@ -542,10 +595,7 @@ func (b *broadcast) attachRendition(ctx context.Context, id string, decision cor
 	}
 	if r := b.renditions[id]; r != nil {
 		wasIdle := r.viewers <= 0
-		r.viewers++
-		b.viewers++
-		b.hadViewer = true
-		b.lastViewer = time.Now()
+		b.joinLocked(r, clientCaps)
 		enc := r.encoder
 		b.mu.Unlock()
 		if wasIdle {
@@ -555,7 +605,6 @@ func (b *broadcast) attachRendition(ctx context.Context, id string, decision cor
 		}
 		return r, true, nil
 	}
-	startSeq := b.nextStartSeqLocked()
 	var idle []*broadcastRendition
 	for rid, r := range b.renditions {
 		if r.viewers <= 0 {
@@ -567,58 +616,185 @@ func (b *broadcast) attachRendition(ctx context.Context, id string, decision cor
 	}
 	b.mu.Unlock()
 	for _, r := range idle {
-		_ = r.encoder.Close()
+		b.closeEncoder(r)
 	}
+	r, err := b.startRendition(ctx, id, decision, clientCaps)
+	if !b.shared() || !errors.Is(err, transcode.ErrTooManyTranscodes) || ctx.Err() != nil {
+		return r, false, err
+	}
+	// No encoder is free. The full picture is worth ending a spare smaller one
+	// for, and so is not lowering it; everyone else shares what runs.
+	full := b.steps().step(clientCaps).same(b.steps().full)
+	effects := decision.AppliedAudioEffects()
+	b.mu.Lock()
+	if place := b.placeLocked(effects, clientCaps); place != nil && !full && !b.isFull(place) {
+		b.joinLocked(place, clientCaps)
+		b.mu.Unlock()
+		return place, true, nil
+	}
+	spare := b.spareLocked()
+	b.mu.Unlock()
+	if spare != nil {
+		b.dropRendition(spare.id, spare)
+		b.closeEncoder(spare)
+		r, err = b.startRendition(ctx, id, decision, clientCaps)
+	}
+	if errors.Is(err, transcode.ErrTooManyTranscodes) && ctx.Err() == nil {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		if place := b.placeLocked(effects, clientCaps); place != nil {
+			b.joinLocked(place, clientCaps)
+			return place, true, nil
+		}
+	}
+	return r, false, err
+}
+
+// joinLocked adds a viewer to r and lowers it to their limit if it is above.
+func (b *broadcast) joinLocked(r *broadcastRendition, caps core.ClientCaps) {
+	b.watchLocked(r, caps.MaxBitrateKbps)
+	b.viewers++
+	b.hadViewer = true
+	b.lastViewer = time.Now()
+}
+
+func (b *broadcast) watchLocked(r *broadcastRendition, limit int) {
+	r.viewers++
+	if !b.shared() {
+		return
+	}
+	b.limitLocked(r, limit)
+	b.updateExtraLocked()
+}
+
+// limitLocked counts one viewer's bitrate limit on r and lowers it if needed.
+func (b *broadcast) limitLocked(r *broadcastRendition, limit int) {
+	if limit > 0 {
+		if r.limits == nil {
+			r.limits = map[int]int{}
+		}
+		r.limits[limit]++
+	}
+	if heading, busy := r.headingLocked(); b.wantLocked(r, busy).kbps < heading.kbps {
+		b.settleLocked(r, busy)
+	}
+}
+
+func (b *broadcast) unlimitLocked(r *broadcastRendition, limit int) {
+	if r.limits[limit] > 1 {
+		r.limits[limit]--
+	} else {
+		delete(r.limits, limit)
+	}
+}
+
+// closeEncoder waits for r's encoder to exit, then returns its reservation.
+func (b *broadcast) closeEncoder(r *broadcastRendition) {
+	_ = r.encoder.Close()
+	b.mu.Lock()
+	grant := r.grant
+	r.grant = nil
+	b.mu.Unlock()
+	grant.Release()
+}
+
+// reserveRendition takes the reservation a new encoder runs under.
+func (b *broadcast) reserveRendition(step pictureStep) (*transcode.ChannelGrant, error) {
+	if step.height == b.steps().full.height {
+		b.mu.Lock()
+		grant := b.pictureGrant
+		b.pictureGrant = nil
+		b.mu.Unlock()
+		if grant != nil {
+			return grant, grant.Replace(b.channelWork(step))
+		}
+	}
+	reserver, ok := b.runner.(channelReserver)
+	if !ok {
+		return nil, nil
+	}
+	grant, err := reserver.ReserveChannelWork(b.channelWork(step))
+	if errors.Is(err, transcode.ErrNoChannelCapacity) {
+		err = fmt.Errorf("%w: %w", err, transcode.ErrTooManyTranscodes)
+	}
+	return grant, err
+}
+
+// startRendition starts one encoder. startMu is held.
+func (b *broadcast) startRendition(ctx context.Context, id string, decision core.Decision, clientCaps core.ClientCaps) (*broadcastRendition, error) {
 	b.mu.Lock()
 	if b.closed || b.ctx.Err() != nil {
 		b.mu.Unlock()
-		return nil, false, core.ErrNotFound
+		return nil, core.ErrNotFound
 	}
-	if len(b.renditions) >= 3 {
+	if len(b.renditions) >= broadcastRenditionLimit {
 		b.mu.Unlock()
-		return nil, false, fmt.Errorf("channel rendition limit reached: %w", transcode.ErrTooManyTranscodes)
+		return nil, fmt.Errorf("channel rendition limit reached: %w", transcode.ErrTooManyTranscodes)
 	}
-	if next := b.nextStartSeqLocked(); next > startSeq {
-		startSeq = next
-	}
+	startSeq := b.nextStartSeqLocked()
 	b.mu.Unlock()
+	r := &broadcastRendition{audioEffects: decision.AppliedAudioEffects()}
+	step := pictureStep{height: decision.MaxHeight, kbps: decision.BitrateKbps}
+	step.optional = step.same(b.steps().full) && b.steps().full.optional
+	r.own = step
+	if limit := clientCaps.MaxBitrateKbps; b.shared() && limit > 0 {
+		r.limits = map[int]int{limit: 1}
+		if limit < step.kbps {
+			step.kbps, step.optional = limit, false
+			decision.BitrateKbps = limit
+		}
+	}
+	r.now = step
+	grant, err := b.reserveRendition(step)
+	if err != nil {
+		return nil, err
+	}
 	lifetime, cancel := context.WithCancel(b.ctx)
 	stop := context.AfterFunc(ctx, cancel)
-	encoder, err := b.runner.StartEncoder(lifetime, transcode.EncoderRequest{SessionID: id, Source: b.format, Decision: decision, ClientCaps: clientCaps, SegmentDuration: b.segment, DVRWindow: b.dvr, DVRCache: b.dvrCache, DVRLiveWindow: b.dvrLiveWindow, LiveSource: b.burstNoWait, StartSeq: startSeq})
+	encoder, err := b.runner.StartEncoder(lifetime, transcode.EncoderRequest{SessionID: id, Grant: grant, Source: b.format, Decision: decision, ClientCaps: clientCaps, SegmentDuration: b.segment, DVRWindow: b.dvr, DVRCache: b.dvrCache, DVRLiveWindow: b.dvrLiveWindow, LiveSource: b.burstNoWait, StartSeq: startSeq,
+		HardwareOnly: b.picture.hardware && decision.MaxHeight > 1080, KeepOneFree: clientCaps.GuidePreview && decision.MaxHeight > 1080 && b.shared()})
 	stop()
 	if err != nil {
 		cancel()
+		grant.Release()
 		if errors.Is(err, context.Canceled) && ctx.Err() != nil {
 			err = ctx.Err()
 		}
-		return nil, false, err
+		return nil, err
 	}
 	if ctx.Err() != nil || b.ctx.Err() != nil {
 		cancel()
 		encoder.Close()
+		grant.Release()
 		if ctx.Err() != nil {
-			return nil, false, ctx.Err()
+			return nil, ctx.Err()
 		}
-		return nil, false, context.Canceled
+		return nil, context.Canceled
 	}
-	r := &broadcastRendition{audioEffects: decision.AppliedAudioEffects(), startSeq: startSeq, originDone: make(chan struct{}), height: decision.MaxHeight, id: id, encoder: encoder, queue: newBroadcastFrameQueue((b.format.FPSNum + b.format.FPSDen - 1) / b.format.FPSDen), cancel: cancel, viewers: 1}
+	r.grant, r.startSeq, r.originDone, r.height, r.kbps, r.id, r.encoder, r.cancel, r.viewers = grant, startSeq, make(chan struct{}), decision.MaxHeight, decision.BitrateKbps, id, encoder, cancel, 1
+	r.queue = newBroadcastFrameQueue((b.format.FPSNum + b.format.FPSDen - 1) / b.format.FPSDen)
 	b.mu.Lock()
 	if b.closed || b.ctx.Err() != nil {
 		b.mu.Unlock()
 		cancel()
-		encoder.Close()
-		return nil, false, core.ErrNotFound
+		b.closeEncoder(r)
+		return nil, core.ErrNotFound
 	}
 	b.renditions[id] = r
 	b.viewers++
 	b.hadViewer = true
 	b.lastViewer = time.Now()
+	b.updateExtraLocked()
 	b.wg.Add(2)
+	if b.shared() {
+		b.wg.Add(1)
+		go func() { defer b.wg.Done(); b.watchPicture(lifetime, r) }()
+	}
 	b.mu.Unlock()
 	r.queue.guarantee(broadcastGuaranteedPictures, rawPictureBytes(b.format))
 	go func() {
 		defer b.wg.Done()
-		defer encoder.Close()
+		defer b.closeEncoder(r)
 		defer r.queue.close()
 		write := encoder.Write
 		if shared, ok := encoder.(interface {
@@ -636,6 +812,12 @@ func (b *broadcast) attachRendition(ctx context.Context, id string, decision cor
 			frame.ReleaseVideo()
 			if err != nil {
 				b.logger.Warn("broadcast rendition write stopped", "rendition", id, "reason", err)
+				if b.picture.height > 1080 && decision.MaxHeight > 1080 && lifetime.Err() == nil {
+					if b.uhdFailed != nil {
+						b.uhdFailed()
+					}
+					b.continueReduced(decision)
+				}
 				b.dropRendition(id, r)
 				return
 			}
@@ -677,6 +859,9 @@ func (b *broadcast) attachRendition(ctx context.Context, id string, decision cor
 		if err != nil {
 			return
 		}
+		if b.picture.height > 1080 && decision.MaxHeight > 1080 && b.uhdWorks != nil {
+			b.uhdWorks()
+		}
 		last := first
 		for _, count := range []int64{1, 3, 6} {
 			for last.Seq-first.Seq < count-1 {
@@ -690,7 +875,7 @@ func (b *broadcast) attachRendition(ctx context.Context, id string, decision cor
 				"publishedLead", time.Until(last.Start.Add(last.Duration)))
 		}
 	}()
-	return r, false, nil
+	return r, nil
 }
 func (b *broadcast) dropRendition(id string, r *broadcastRendition) {
 	b.mu.Lock()
@@ -699,10 +884,11 @@ func (b *broadcast) dropRendition(id string, r *broadcastRendition) {
 		delete(b.renditions, id)
 		r.cancel()
 		b.lastViewer = time.Now()
+		b.updateExtraLocked()
 	}
 	b.mu.Unlock()
 }
-func (b *broadcast) releaseRendition(id string, attached *broadcastRendition) {
+func (b *broadcast) releaseRendition(id string, attached *broadcastRendition, limit int) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.viewers > 0 {
@@ -710,14 +896,19 @@ func (b *broadcast) releaseRendition(id string, attached *broadcastRendition) {
 	}
 	b.lastViewer = time.Now()
 	if r := b.renditions[id]; r != nil && (attached == nil || attached == r) {
-		r.viewers--
 		b.lastViewer = time.Now()
-		if r.viewers <= 0 && len(b.renditions) > 1 {
-			b.noteRenditionSeqLocked(r)
-			delete(b.renditions, id)
-			r.cancel()
-		}
+		b.leaveLocked(r, limit)
 	}
+}
+func (b *broadcast) leaveLocked(r *broadcastRendition, limit int) {
+	r.viewers--
+	b.unlimitLocked(r, limit)
+	if r.viewers <= 0 && len(b.renditions) > 1 {
+		b.noteRenditionSeqLocked(r)
+		delete(b.renditions, r.id)
+		r.cancel()
+	}
+	b.updateExtraLocked()
 }
 func (b *broadcast) idle(now time.Time) bool {
 	b.mu.Lock()
@@ -898,6 +1089,10 @@ func (b *broadcast) noteFailure(p broadcastPlan, err error, now time.Time) {
 		retry = now.Add(time.Second)
 	} else if p.failed != nil {
 		retry = p.failed(err)
+		if p.mediaKey != 0 {
+			// The planner counts in real time, the output's clock runs ahead.
+			retry = retry.Add(max(0, time.Until(now)))
+		}
 	}
 	// Channels left in their idle grace still hold stream slots. A viewer who
 	// switches channels must not wait out that grace on a limited server.
@@ -963,6 +1158,14 @@ func (b *broadcast) run() {
 		if b.idle(now) {
 			return
 		}
+		if b.tick == 0 && b.format.LargePicture() && b.origin.Before(now) && now.Sub(b.created) < b.openingHoldBudget() {
+			// The output starts with its first picture. Otherwise that one
+			// stands still for as long as the 4K source took to open.
+			if !b.introUntil.IsZero() {
+				b.introUntil = b.introUntil.Add(now.Sub(b.origin))
+			}
+			b.origin = now
+		}
 		scheduled := b.origin.Add(b.format.FrameTime(b.tick))
 		// A live input's burst spends its provider backlog, the server
 		// reserve: it stops at its target lead, not at a published edge
@@ -975,6 +1178,11 @@ func (b *broadcast) run() {
 		b.bursting = !b.startupUntil.IsZero() && now.Before(b.startupUntil) && !b.startupOutputReady(now) && scheduled.Sub(now) < headroom
 		if !b.startupUntil.IsZero() && !b.bursting {
 			b.lead = max(0, min(headroom, scheduled.Sub(now)))
+			if b.format.LargePicture() {
+				// The burst took every picture as it came. A 4K decoder needs a
+				// moment to be ahead again, or the next one is missing.
+				b.lead = max(0, b.lead-250*time.Millisecond)
+			}
 			b.startupUntil = time.Time{}
 			b.logger.Info("broadcast startup burst finished", "lead", b.lead, "elapsed", now.Sub(b.origin))
 			// The burst may have armed an immediate wake for a tick that
@@ -1426,7 +1634,7 @@ func (b *broadcast) step(now time.Time) bool {
 						b.lastPodFrame = frame.RetainVideo()
 					}
 					b.freshAt = now
-					b.current.lastFrameAt = now
+					b.current.lastFrameAt, b.current.lastPictureAt = now, time.Now()
 					fresh = true
 					mode = current.id
 				}
@@ -1583,6 +1791,9 @@ func (b *broadcast) step(now time.Time) bool {
 		stalledFor = now.Sub(b.current.lastFrameAt)
 		if liveProgramme {
 			stalledFor = pictureAge
+		} else if current.mediaKey != 0 {
+			// The output's clock runs faster than real time while it starts.
+			stalledFor = min(stalledFor, time.Since(b.current.lastPictureAt))
 		}
 	}
 	stalled := stalledFor >= broadcastStall
@@ -2005,6 +2216,12 @@ func newSharedBroadcastInput(parent context.Context, plan broadcastPlan, d trans
 	if plan.programme {
 		capacity = max(capacity, 3*format.FPSNum/format.FPSDen)
 	}
+	if format.LargePicture() {
+		capacity = min(capacity, largeProgrammePictures)
+		if !plan.programme {
+			capacity = min(capacity, largeOtherPictures)
+		}
+	}
 	var frames chan transcode.RawFrame
 	var elastic *transcode.RawElastic
 	var releaseLookahead func()
@@ -2024,6 +2241,7 @@ func newSharedBroadcastInput(parent context.Context, plan broadcastPlan, d trans
 		input.wallStart = decoder.wallStart
 		input.fpsNum = decoder.format.FPSNum
 		input.fpsDen = decoder.format.FPSDen
+		input.shifts = plan.mediaKey != 0 && format.LargePicture()
 	}
 	return input
 }

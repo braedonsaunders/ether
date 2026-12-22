@@ -92,6 +92,20 @@ func TestContinuousHardwareRecovery(t *testing.T) {
 	})
 }
 
+// A 4K channel cannot move to the processor; it fails, and starts again smaller.
+func TestHardwareOnlyEncoderDoesNotUseTheProcessor(t *testing.T) {
+	runner := &continuousHardwareRunner{fakeRunner: newFakeRunner(), failLaunch: true}
+	m := newTestManager(t, runner.fakeRunner, config.Transcode{}, WithoutHWDetection(), WithRunner(runner))
+	m.editTestState(func(st *hardwareState) {
+		st.hw = core.HWAccel{Name: AccelNVENC, Encoders: []string{"h264_nvenc", "hevc_nvenc"}}
+	})
+	_, err := m.StartEncoder(t.Context(), EncoderRequest{HardwareOnly: true, Decision: core.Decision{VideoCodec: "hevc", MaxHeight: 2160},
+		Source: RawFormat{Width: 3840, Height: 2160, FPSNum: 30, FPSDen: 1, SampleRate: 48000, Channels: 2, PixelFormat: "yuv420p"}})
+	if err == nil || len(runner.args) != 1 {
+		t.Fatalf("err %v after %d starts", err, len(runner.args))
+	}
+}
+
 func TestContinuousVAAPIArgsAndLowLatencySegment(t *testing.T) {
 	for _, dev := range []string{"", "/dev/dri/renderD129"} {
 		wantDev := dev

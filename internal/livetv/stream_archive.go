@@ -122,106 +122,198 @@ const (
 )
 
 func init() {
+	// The inputs of existing channels are given their archives after the
+	// server listens, a page of channels at a time (streamArchiveChunk).
+	// Until then a channel read derives them (derivedStreamArchives).
 	const index = `CREATE INDEX IF NOT EXISTS livetv_stream_archive_channels ON livetv_channels(id) WHERE `
-	store.Register("livetv", 43, index+sqliteStreamArchive)
-	store.RegisterDialect("livetv", 43, store.Postgres, index+postgresStreamArchive)
-	store.RegisterSQLiteApply("livetv", 43, migrateStreamArchives(store.SQLite, index+sqliteStreamArchive))
-	store.RegisterPostgresApply("livetv", 43, migrateStreamArchives(store.Postgres, index+postgresStreamArchive))
+	pending := store.BackfillPending(streamArchiveBackfill)
+	store.Register("livetv", 43, index+sqliteStreamArchive+";"+pending)
+	store.RegisterDialect("livetv", 43, store.Postgres, index+postgresStreamArchive+";"+pending)
+	store.RegisterBackfill(streamArchiveBackfill, "livetv", 43, streamArchiveChunk(store.SQLite), streamArchiveChunk(store.Postgres))
 }
 
-func migrateStreamArchives(dialect store.Dialect, ddl string) func(context.Context, *sql.Tx) error {
-	return func(ctx context.Context, tx *sql.Tx) error {
+const streamArchiveBackfill = "livetv_stream_archive_backfill"
+
+// streamArchiveChunk gives the inputs of the next page of channels, in id
+// order, the archives they had before inputs carried their own, with no
+// provider requests. The cursor is the last channel id of the page.
+func streamArchiveChunk(dialect store.Dialect) store.BackfillChunk {
+	return func(ctx context.Context, tx *sql.Tx, after string) (string, bool, error) {
 		if err := store.LockKey(ctx, dialect, tx, channelWriterLockKey); err != nil {
-			return err
+			return "", false, err
 		}
-		if err := backfillStreamArchives(ctx, tx); err != nil {
-			return err
+		rows, err := tx.QueryContext(ctx, `SELECT id,data FROM livetv_channels WHERE id>? ORDER BY id LIMIT ?`, after, store.ChunkRows(ctx, 200))
+		if err != nil {
+			return "", false, err
 		}
-		_, err := tx.ExecContext(ctx, ddl)
-		return err
+		page, err := decodeChannelRows(rows)
+		if err != nil || len(page) == 0 {
+			return after, err == nil, err
+		}
+		derived, err := deriveStoredArchives(ctx, tx, page)
+		if err != nil {
+			return "", false, err
+		}
+		for _, ch := range derived {
+			if ch == nil {
+				continue
+			}
+			if err := writeMergeChannel(ctx, tx, *ch); err != nil {
+				return "", false, fmt.Errorf("backfill stream archives: %w", err)
+			}
+		}
+		return page[len(page)-1].ID, false, nil
 	}
 }
 
-// Backfill existing local and attached inputs once, with no provider requests.
-func backfillStreamArchives(ctx context.Context, tx *sql.Tx) error {
-	lineup, err := channels(ctx, tx)
-	if err != nil {
-		return err
+// derivedStreamArchives is the channels with the archives the backfill gives
+// their inputs while it has not finished (store.Applied), read from q: what
+// a reader of the channels sees then.
+func derivedStreamArchives(ctx context.Context, db *sql.DB, q store.Querier, list []Channel) ([]Channel, error) {
+	if done, err := store.Applied(ctx, db, streamArchiveBackfill, 1); err != nil || done {
+		return list, err
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT data FROM livetv_sources`)
+	derived, err := deriveStoredArchives(ctx, q, list)
 	if err != nil {
-		return err
+		return nil, err
+	}
+	var out []Channel
+	for i, ch := range derived {
+		if ch == nil {
+			continue
+		}
+		if out == nil {
+			out = slices.Clone(list)
+		}
+		out[i] = *ch
+	}
+	if out == nil {
+		return list, nil
+	}
+	return out, nil
+}
+
+// deriveStoredArchives works out, for each of page, the channel with the
+// archives its inputs had before inputs carried their own, or nil when it
+// gains none. The channels an input was merged or copied from are read from
+// q when page does not hold them, and the sources' archive time zones.
+func deriveStoredArchives(ctx context.Context, q store.Querier, page []Channel) ([]*Channel, error) {
+	byID := make(map[string]Channel, len(page))
+	var missing []any
+	hasIPTV := false
+	for _, ch := range page {
+		byID[ch.ID] = ch
+		hasIPTV = hasIPTV || ch.Kind == "iptv"
+	}
+	out := make([]*Channel, len(page))
+	if !hasIPTV {
+		return out, nil
+	}
+	wanted := map[string]bool{}
+	for _, ch := range page {
+		if ch.Kind != "iptv" {
+			continue
+		}
+		for _, input := range ch.StreamSources {
+			donor := input.MergedFrom
+			if donor == "" {
+				donor = input.AutoFrom
+			}
+			if input.archive == nil && donor != "" && !wanted[donor] {
+				if _, ok := byID[donor]; !ok {
+					wanted[donor] = true
+					missing = append(missing, donor)
+				}
+			}
+		}
+	}
+	for part := range slices.Chunk(missing, 500) {
+		rows, err := store.QueryRead(ctx, q, `SELECT id,data FROM livetv_channels WHERE id IN (`+store.Placeholders(len(part))+`)`, part...)
+		if err != nil {
+			return nil, err
+		}
+		donors, err := decodeChannelRows(rows)
+		if err != nil {
+			return nil, err
+		}
+		for _, ch := range donors {
+			byID[ch.ID] = ch
+		}
 	}
 	zones := make(map[string]string)
+	rows, err := store.QueryRead(ctx, q, `SELECT data FROM livetv_sources`)
+	if err != nil {
+		return nil, err
+	}
 	for rows.Next() {
 		var raw []byte
 		var src Source
 		if err := rows.Scan(&raw); err != nil {
 			rows.Close()
-			return err
+			return nil, err
 		}
 		if err := json.Unmarshal(raw, &src); err != nil {
 			rows.Close()
-			return err
+			return nil, err
 		}
 		zones[src.ID] = src.ArchiveTimezone
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
-		return err
+		return nil, err
 	}
+	for i, ch := range page {
+		if derived, ok := deriveInputArchives(ch, byID, zones); ok {
+			out[i] = &derived
+		}
+	}
+	return out, nil
+}
 
-	byID := make(map[string]Channel, len(lineup))
-	for _, ch := range lineup {
-		byID[ch.ID] = ch
+// deriveInputArchives gives ch's inputs the archive each had before inputs
+// carried their own: the channel's own for its first input, and for an
+// input merged or copied from another channel the archive of that
+// channel's native stream with the same URL. ok reports a change.
+func deriveInputArchives(ch Channel, byID map[string]Channel, zones map[string]string) (Channel, bool) {
+	if ch.Kind != "iptv" {
+		return ch, false
 	}
-	for _, ch := range lineup {
-		if ch.Kind != "iptv" {
+	ch.StreamSources = slices.Clone(ch.StreamSources)
+	if len(ch.StreamSources) == 0 && ch.Archive != nil {
+		ch.StreamSources = channelOwnBaseStreams(ch)
+		if len(ch.StreamSources) != 0 {
+			ch.StreamSources[0].setArchive(ch.nativeArchive(zones[ch.SourceID]))
+		}
+	}
+	changed := ch.Archive != nil && len(ch.StreamSources) != 0
+	for i := range ch.StreamSources {
+		input := &ch.StreamSources[i]
+		if input.archive != nil {
 			continue
 		}
-		ch.StreamSources = slices.Clone(ch.StreamSources)
-		if len(ch.StreamSources) == 0 && ch.Archive != nil {
-			ch.StreamSources = channelOwnBaseStreams(ch)
-			if len(ch.StreamSources) != 0 {
-				ch.StreamSources[0].setArchive(ch.nativeArchive(zones[ch.SourceID]))
-			}
+		origin := ch
+		donorID := input.MergedFrom
+		if donorID == "" {
+			donorID = input.AutoFrom
 		}
-		changed := ch.Archive != nil && len(ch.StreamSources) != 0
-		for i := range ch.StreamSources {
-			input := &ch.StreamSources[i]
-			if input.archive != nil {
+		if donorID != "" {
+			origin = byID[donorID]
+		}
+		for _, native := range channelOwnBaseStreams(origin) {
+			if native.URL != input.URL {
 				continue
 			}
-			origin := ch
-			donorID := input.MergedFrom
-			if donorID == "" {
-				donorID = input.AutoFrom
-			}
-			if donorID != "" {
-				origin = byID[donorID]
-			}
-			for _, native := range channelOwnBaseStreams(origin) {
-				if native.URL != input.URL {
-					continue
+			archive := origin.archiveForInput(native)
+			if archive != nil {
+				stored := *archive
+				if stored.Timezone == "" {
+					stored.Timezone = zones[origin.SourceID]
 				}
-				archive := origin.archiveForInput(native)
-				if archive != nil {
-					stored := *archive
-					if stored.Timezone == "" {
-						stored.Timezone = zones[origin.SourceID]
-					}
-					input.setArchive(&stored)
-					changed = true
-				}
-				break
+				input.setArchive(&stored)
+				changed = true
 			}
-		}
-		if !changed {
-			continue
-		}
-		if err := writeMergeChannel(ctx, tx, ch); err != nil {
-			return fmt.Errorf("backfill stream archives: %w", err)
+			break
 		}
 	}
-	return nil
+	return ch, changed
 }

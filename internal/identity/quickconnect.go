@@ -94,11 +94,6 @@ func NewQuickConnect(db *sql.DB, ttl, grantTTL time.Duration, now func() time.Ti
 		return nil, err
 	}
 	q := &QuickConnect{db: db, ttl: ttl, grantTTL: grantTTL, now: now, expire: expire, insert: insert}
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-	defer cancel()
-	// A committed cleanup parses the statement and flushes the journal before
-	// a viewer is waiting. Later browse traffic can evict an unpinned plan.
-	_, _ = expire.ExecContext(ctx, int64(0))
 	return q, nil
 }
 

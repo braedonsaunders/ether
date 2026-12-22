@@ -35,8 +35,11 @@ func inputFailure(id string, err error) TuneInputFailure {
 // TuneError retains machine-readable evidence without provider URLs, bodies or
 // headers. Unwrap preserves cancellation, availability and stream-limit handling.
 type TuneError struct {
-	Inputs         []TuneInputFailure
-	BlockedHost    string
+	Inputs      []TuneInputFailure
+	BlockedHost string
+	// PlaybackCDN marks a blocked public host the owner can allow with the
+	// source's Playback CDN domains.
+	PlaybackCDN    bool
 	Code           string
 	Stage          string
 	UpstreamStatus int
@@ -258,6 +261,9 @@ func (e *TuneError) LogAttrs() []any {
 	attrs := []any{"failure_code", e.Code, "stage", e.Stage, "upstream_status", e.UpstreamStatus, "retry_after", e.RetryAfter, "inputs", e.Inputs, "blocked_host", e.BlockedHost}
 	if e.ownerCause != nil {
 		attrs = append(attrs, "opening_error", e.ownerCause)
+	}
+	if e.PlaybackCDN {
+		attrs = append(attrs, "owner_fix", "add the blocked host to this Live TV source's Playback CDN domains")
 	}
 	return attrs
 }

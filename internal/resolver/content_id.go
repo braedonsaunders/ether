@@ -716,3 +716,16 @@ func expandReleaseFallbacks(in []core.Release) []core.Release {
 	}
 	return out
 }
+
+// manualBadRelease reports a release the owner marked bad by hand.
+func (s *Service) manualBadRelease(rel core.Release) (string, bool) {
+	if s == nil || rel.ID == "" {
+		return "", false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if m, ok := s.bad[rel.ID]; ok && m.manual {
+		return m.reason, true
+	}
+	return "", false
+}

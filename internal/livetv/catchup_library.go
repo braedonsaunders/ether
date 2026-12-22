@@ -33,7 +33,7 @@ func (s *Service) archiveChannelPredicate() string {
 }
 
 func (s *Service) searchArchiveChannels(ctx context.Context) ([]Channel, error) {
-	rows, err := s.o.DB.QueryContext(ctx, `SELECT data FROM livetv_channels WHERE `+s.archiveChannelPredicate()+` ORDER BY id`)
+	rows, err := s.o.DB.QueryContext(ctx, `SELECT id,data FROM livetv_channels WHERE `+s.archiveChannelPredicate()+` ORDER BY id`)
 	if err != nil {
 		return nil, err
 	}
@@ -99,7 +99,7 @@ func (h liveTVHost) CatchUpLibraryVisible(ctx context.Context, u *frontend.Viewe
 	// partial index and leave the full lineup snapshot to guide and tune reads.
 	// Close each page before evaluating policy, which can read the database.
 	const batch = 16
-	query := `SELECT data FROM livetv_channels WHERE ` + s.archiveChannelPredicate() + ` AND id>? ORDER BY id LIMIT ?`
+	query := `SELECT id,data FROM livetv_channels WHERE ` + s.archiveChannelPredicate() + ` AND id>? ORDER BY id LIMIT ?`
 	var after string
 	for {
 		rows, err := s.o.DB.QueryContext(ctx, query, after, batch)
@@ -174,6 +174,26 @@ func (h liveTVHost) CatchUpItem(ctx context.Context, u *frontend.Viewer, id stri
 	if groupKind == "" && !strings.HasPrefix(id, "catchup-show-") && !strings.HasPrefix(id, "catchup-season-") {
 		return frontend.CatchUpItem{}, core.ErrNotFound
 	}
+	// Every poster on a page of shows asks for its own show.
+	newest, found, err := h.newestCatchUpAiring(ctx, u, id)
+	if err != nil {
+		return frontend.CatchUpItem{}, err
+	}
+	if found {
+		kind := frontend.TypeShow
+		if groupKind == frontend.TypeSeason || strings.HasPrefix(id, "catchup-season-") {
+			kind = frontend.TypeSeason
+		}
+		return catchUpLibraryItem(newest, kind), nil
+	}
+	var unkeyed bool
+	if err := s.o.DB.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM livetv_programmes WHERE title_key IS NULL)`).Scan(&unkeyed); err != nil {
+		return frontend.CatchUpItem{}, err
+	}
+	if !unkeyed {
+		return frontend.CatchUpItem{}, core.ErrNotFound
+	}
+	// Rows stored before the title key are only found by reading the archive.
 	page, _, err := h.catchUpItems(ctx, u, frontend.CatchUpQuery{Limit: 1}, id)
 	if err != nil {
 		return frontend.CatchUpItem{}, err

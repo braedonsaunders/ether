@@ -605,7 +605,7 @@ func (c *librariesConsole) handleTabsPreview(w http.ResponseWriter, r *http.Requ
 					"sort":      effSort,
 					"direction": effDir,
 					"total":     page.Total,
-					"items":     c.kindDTOs(page.Items),
+					"items":     c.kindDTOs(page.Items, lib.ID),
 				})
 				return
 			}
@@ -631,7 +631,7 @@ func (c *librariesConsole) handleTabsPreview(w http.ResponseWriter, r *http.Requ
 				"sort":      effSort,
 				"direction": effDir,
 				"total":     page.Total,
-				"items":     c.kindDTOs(page.Items),
+				"items":     c.kindDTOs(page.Items, lib.ID),
 			})
 			return
 		}
@@ -724,7 +724,7 @@ func (c *librariesConsole) handleTabsPreview(w http.ResponseWriter, r *http.Requ
 				}
 				if col.NewestItem != nil {
 					it := *col.NewestItem
-					entry["newestItem"] = consoleKindItem(it, artworkKey)
+					entry["newestItem"] = consoleKindItem(it, artworkKey, lib.ID)
 				}
 				cols[i] = entry
 			}

@@ -3,6 +3,7 @@ package catalog
 import (
 	"context"
 	"database/sql"
+	"strings"
 	"testing"
 	"time"
 
@@ -10,6 +11,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/flight"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/reqmemo"
+	"github.com/braedonsaunders/ether/internal/perftrace"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -176,4 +178,44 @@ func TestCatalogueCommitMarkersAllowOverlappingRepeatableRead(t *testing.T) {
 	if got := revision(); got != after {
 		t.Fatalf("rollback or folding changed the visible revision from %d to %d", after, got)
 	}
+}
+
+func TestCatalogueBackgroundFoldOrigins(t *testing.T) {
+	c := newChunkTestCatalog(t)
+	if store.DialectOf(c.db) != store.Postgres {
+		t.Skip("PostgreSQL commit markers")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	census := store.StartCensus()
+	defer census.Stop()
+
+	done, wake := make(chan struct{}), make(chan struct{})
+	go c.foldCommitMarkers(ctx, nil, wake, done)
+	defer func() { cancel(); <-done }()
+	// An unbuffered second wake is accepted only after the first fold
+	// returned. No sleep or assumption about the worker's startup time.
+	for range 2 {
+		select {
+		case wake <- struct{}{}:
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+	}
+	c.runCounterFold(ctx, counterFold{name: "probe", run: func(ctx context.Context, db *sql.DB) (int, bool, error) {
+		if got := perftrace.Origin(ctx); got != "catalog fold probe" {
+			t.Errorf("counter fold origin = %q", got)
+		}
+		return 0, false, nil
+	}})
+	for _, origin := range census.Origins() {
+		if origin.Origin == "catalog commit markers" && !origin.Unattributed {
+			for _, stmt := range origin.SQL {
+				if strings.Contains(stmt.SQL, "viewer_policy_fold_pending") {
+					return
+				}
+			}
+		}
+	}
+	t.Fatal("viewer policy fold missing from commit marker census")
 }

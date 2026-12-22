@@ -55,7 +55,12 @@ type Options struct {
 	// DiscLayoutCacheDir persists expensive full RAR member listings used by
 	// disc navigation. Empty disables it.
 	DiscLayoutCacheDir string
-	Repair             config.Repair
+	// FileHomesDir keeps, across restarts, which cached releases hold each
+	// posted file, so another indexer's listing of a posting reads what was
+	// cached before the restart (file_homes_store.go). Empty keeps it in
+	// memory only.
+	FileHomesDir string
+	Repair       config.Repair
 	// HotBufferBytes bounds decoded segments kept in memory across all
 	// sources (default 256 MiB).
 	HotBufferBytes int64
@@ -177,6 +182,8 @@ type Stats struct {
 	CacheHits          int64 // segments served from the disk cache
 	Missing            int64 // articles missing on every provider
 	Coalesced          int64 // requests that joined an in-flight fetch
+	SharedHits         int64 // segments read from another listing's cached copy of the same posting
+	SharedJoins        int64 // requests that joined another listing's in-flight fetch of the same article
 	HotBytes           int64 // bytes currently in the hot buffer
 	OpenReleases       int   // release indexes held
 	ActiveSources      int64
@@ -192,6 +199,17 @@ type Stats struct {
 	Par2ProbesSaved int64
 	Par2Verified    int64
 	Par2Mismatches  int64
+}
+
+// releaseCachedFunc returns the cache's ReleaseCached (segcache has it), or
+// nil when the cache cannot tell.
+func releaseCachedFunc(cache core.SegmentCache) func(string) (bool, bool) {
+	if c, ok := cache.(interface {
+		ReleaseCached(string) (bool, bool)
+	}); ok {
+		return c.ReleaseCached
+	}
+	return nil
 }
 
 // hasCache is optionally implemented by a SegmentCache (segcache does) to
@@ -222,6 +240,7 @@ type Engine struct {
 	opts       Options
 	log        *slog.Logger
 	hot        *hotBuffer
+	homes      *fileHomes    // cache namespaces holding each posted file (shared_homes.go)
 	hedgeDelay time.Duration // bounded live wait on an existing speculative flight
 
 	// testHook, set only by tests, runs at the points named by hookPoint.
@@ -230,22 +249,29 @@ type Engine struct {
 	ctx    context.Context // cancelled by Close; parent of every fetch
 	cancel context.CancelFunc
 
-	mu           sync.Mutex
-	healthMu     sync.RWMutex
-	healthTrace  HealthTrace
-	releases     map[string]*list.Element // digest -> *release
-	relLRU       *list.List
-	flights      map[flightKey]*flight
-	persisting   map[persistKey]*persisting
-	cacheWriters map[string]int
-	persistBytes int64         // decoded bytes charged to active disk writes, guarded by mu
-	persistRoom  chan struct{} // closed when a writer releases its charge, guarded by mu
-	clearingDisk map[string]chan struct{}
-	wg           sync.WaitGroup // fetch and persistence work
-	memoryDone   chan struct{}  // lifetime of the cache trim loop
-	closed       bool
+	mu          sync.Mutex
+	healthMu    sync.RWMutex
+	healthTrace HealthTrace
+	releases    map[string]*list.Element // digest -> *release
+	relLRU      *list.List
+	flights     map[flightKey]*flight
+	// articleFlights indexes flights by article across listings
+	// (article_flights.go).
+	articleFlights map[articleRef][]articleFlight
+	persisting     map[persistKey]*persisting
+	cacheWriters   map[string]int
+	persistBytes   int64         // decoded bytes charged to active disk writes, guarded by mu
+	persistRoom    chan struct{} // closed when a writer releases its charge, guarded by mu
+	clearingDisk   map[string]chan struct{}
+	wg             sync.WaitGroup // fetch and persistence work
+	memoryDone     chan struct{}  // lifetime of the cache trim loop
+	closed         bool
 
 	fetches, fetchedBytes, hotHits, cacheHits, missing, coalesced, active atomic.Int64
+	// sharedHits counts cacheHits read from another listing of the same file.
+	sharedHits atomic.Int64
+	// sharedJoins counts fetches served by another listing's flight.
+	sharedJoins atomic.Int64
 
 	playAhead   atomic.Int64 // time.Duration of playback read-ahead; 0 = off
 	prefixOn    atomic.Bool  // Options.ArticlePrefix, changeable while running
@@ -341,6 +367,7 @@ func New(fetcher core.ArticleFetcher, cache core.SegmentCache, opts Options, log
 		opts:          opts,
 		log:           logger.With("component", "stream"),
 		hot:           newHotBuffer(opts.HotBufferBytes),
+		homes:         newFileHomes(opts.FileHomesDir, releaseCachedFunc(cache), logger.With("component", "stream")),
 		hedgeDelay:    liveHedgeDelay,
 		ctx:           ctx,
 		cancel:        cancel,
@@ -374,6 +401,8 @@ func (e *Engine) trimHotBuffer() {
 			return
 		case <-ticker.C:
 			e.hot.trim()
+			e.dropUnreadSegments(time.Now().Add(-hotIdle))
+			e.dropUnusedReleases(time.Now().Add(-releaseIdle))
 		}
 	}
 }
@@ -409,6 +438,34 @@ func (e *Engine) rollingPlayAhead() bool {
 	return e.readAheadParallel() > defaultReadAheadParallel || e.prefetchParallel() > defaultPrefetchParallel
 }
 
+// dropUnreadSegments gives back the buffered segments of releases no source
+// has open. A source opened meanwhile waits for e.mu and refills from disk.
+func (e *Engine) dropUnreadSegments(before time.Time) {
+	if e.hot.usage() == 0 {
+		return
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	open := make(map[string]bool)
+	for digest, el := range e.releases {
+		if el.Value.(*release).refs > 0 {
+			open[digest] = true
+		}
+	}
+	e.hot.evictUnread(before, open)
+}
+
+// releaseIdle is how long a parsed release stays after its last source
+// closed. One with a hundred thousand articles holds tens of megabytes. A
+// later open parses the NZB again and takes the stored layout.
+const releaseIdle = 15 * time.Minute
+
+func (e *Engine) dropUnusedReleases(before time.Time) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.dropReleasesLocked(before)
+}
+
 // Close cancels every in-flight fetch, makes open sources fail and waits
 // for background work (fetches, cache writes) to stop.
 func (e *Engine) Close() error {
@@ -417,6 +474,7 @@ func (e *Engine) Close() error {
 	e.mu.Unlock()
 	e.cancel()
 	e.wg.Wait()
+	e.homes.close()
 	if e.memoryDone != nil {
 		<-e.memoryDone
 	}
@@ -446,6 +504,8 @@ func (e *Engine) Stats() Stats {
 		CacheHits:          e.cacheHits.Load(),
 		Missing:            e.missing.Load(),
 		Coalesced:          e.coalesced.Load(),
+		SharedHits:         e.sharedHits.Load(),
+		SharedJoins:        e.sharedJoins.Load(),
 		HotBytes:           e.hot.usage(),
 		OpenReleases:       n,
 		ActiveSources:      e.active.Load(),
@@ -486,7 +546,9 @@ func (e *Engine) OpenForProbe(ctx context.Context, releaseID string, data []byte
 		return nil, err
 	}
 	ctx = context.WithValue(ctx, healthWorkKey{}, true)
-	p, err := rel.ensurePlan(context.WithValue(ctx, probeOpenKey{}, true), core.PriorityPrefetch, releaseID)
+	// Play's early warm reads the opening articles here, before Open does.
+	planCtx := core.WithStartupArticle(context.WithValue(ctx, probeOpenKey{}, true))
+	p, err := rel.ensurePlan(planCtx, core.PriorityPrefetch, releaseID)
 	if err != nil {
 		e.release(rel)
 		return nil, err
@@ -506,10 +568,13 @@ func (e *Engine) openRelease(ctx context.Context, releaseID, feedbackID string, 
 	liveStart, missingStart := rel.liveArticles.Load(), rel.missingEpoch.Load()
 	// The plan probe is the cold-start head of line: its reads are one stream.
 	priority := core.PriorityLive
+	planCtx := core.WithStreamKey(ctx, rel)
 	if core.DiscPrewarm(ctx) {
 		priority = core.PriorityPrefetch
+	} else {
+		planCtx = core.WithStartupArticle(planCtx)
 	}
-	p, err := rel.ensurePlan(core.WithStreamKey(ctx, rel), priority, releaseID)
+	p, err := rel.ensurePlan(planCtx, priority, releaseID)
 	if err != nil {
 		e.release(rel)
 		if ctx.Err() != nil {
@@ -696,15 +761,27 @@ func (e *Engine) retainRelease(rel *release, aliases ...string) *release {
 func (e *Engine) release(rel *release) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	rel.refs--
+	rel.unrefLocked()
 	e.trimReleasesLocked()
 }
 
-func (e *Engine) trimReleasesLocked() {
-	for el := e.relLRU.Back(); el != nil && e.relLRU.Len() > e.opts.MaxReleases; {
+// unrefLocked drops one reference. Callers hold e.mu.
+func (rel *release) unrefLocked() {
+	if rel.refs--; rel.refs <= 0 {
+		rel.unused = time.Now()
+	}
+}
+
+func (e *Engine) trimReleasesLocked() { e.dropReleasesLocked(time.Time{}) }
+
+// dropReleasesLocked drops parsed releases no source has open: the least
+// recently used past MaxReleases, and any unused since before.
+func (e *Engine) dropReleasesLocked(before time.Time) {
+	for el := e.relLRU.Back(); el != nil; {
 		prev := el.Prev()
 		rel := el.Value.(*release)
-		if rel.refs <= 0 && rel.repairMu.TryLock() {
+		drop := e.relLRU.Len() > e.opts.MaxReleases || rel.unused.Before(before)
+		if drop && rel.refs <= 0 && rel.repairMu.TryLock() {
 			rel.trimmed = true
 			e.relLRU.Remove(el)
 			delete(e.releases, rel.digest)

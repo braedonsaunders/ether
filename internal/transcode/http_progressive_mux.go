@@ -34,7 +34,7 @@ type progressiveMux struct {
 	pages   [progressiveWindow / progressiveReadSize][]byte
 	written int64
 	want    int64
-	readers map[*int64]struct{}
+	readers map[*int64]context.Context // non-nil after an open-ended reader writes media
 	done    bool
 	err     error
 }
@@ -231,6 +231,14 @@ func (s *httpSession) serveProgressiveMux(w http.ResponseWriter, r *http.Request
 	// Reject speculative forward seeks, but allow a replacement mux to
 	// regenerate an offset that belonged to the previous representation.
 	if !replay && start > written && (done || start >= progressiveProbeAhead) {
+		if !done && p.ctx.Err() == nil {
+			for _, ctx := range p.readers {
+				if ctx != nil && ctx.Err() == nil {
+					w.Header().Set("X-Ether-Media-Error", "range_while_streaming")
+					break
+				}
+			}
+		}
 		p.mu.Unlock()
 		s.mu.Unlock()
 		s.rejectProgressiveRange(w, start, written, done)
@@ -241,7 +249,7 @@ func (s *httpSession) serveProgressiveMux(w http.ResponseWriter, r *http.Request
 	}
 	paced := !done && (!ranged || end == 0 || end > written)
 	cursor := start
-	p.readers[&cursor] = struct{}{}
+	p.readers[&cursor] = nil
 	p.mu.Unlock()
 	s.lastAccess = s.m.now()
 	s.mu.Unlock()
@@ -328,6 +336,7 @@ func (s *httpSession) rejectProgressiveRange(w http.ResponseWriter, start, writt
 func (s *httpSession) writeProgressiveMux(w http.ResponseWriter, r *http.Request, p *progressiveMux, cursor *int64, end int64, status int) {
 	fw := flushWriter{ResponseWriter: w, s: s, timeout: s.m.opts.httpWriteTimeout, method: r.Method, status: status, encoder: p.encoder}
 	buf := make([]byte, progressiveReadSize)
+	started := false
 	for off := *cursor; end == 0 || off < end; {
 		index, offset := progressivePage(off)
 		demand := off + int64(len(buf)) - offset
@@ -358,6 +367,12 @@ func (s *httpSession) writeProgressiveMux(w http.ResponseWriter, r *http.Request
 		if _, err := fw.Write(buf[:n]); err != nil {
 			return
 		}
+		if end == 0 && n > 0 && !started {
+			p.mu.Lock()
+			p.readers[cursor] = r.Context()
+			p.mu.Unlock()
+			started = true
+		}
 	}
 }
 
@@ -366,7 +381,7 @@ func (s *httpSession) startProgressiveMuxLocked() (*progressiveMux, error) {
 	req := s.req
 	p := &progressiveMux{
 		etag: `"mkv-` + randomHex(16) + `"`, ctx: ctx, cancel: cancel,
-		changed: make(chan struct{}), readers: make(map[*int64]struct{}),
+		changed: make(chan struct{}), readers: make(map[*int64]context.Context),
 		encoder: deliveredEncoderStatus(req.Decision, req.Info, false),
 	}
 	work, err := s.life.reserve(1)

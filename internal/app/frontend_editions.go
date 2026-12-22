@@ -111,6 +111,7 @@ func (s surfaceEditions) Variants(ctx context.Context, req core.ResolveRequest, 
 		if core.IndexerPurpose(vctx) == core.IndexerPurposeOther {
 			vctx = core.WithIndexerPurpose(vctx, core.IndexerPurposeDetail)
 		}
+		vctx = core.WithKindStereoPolicy(vctx, core.KindStereoPolicy{Client: req.Client})
 		variants, err := s.app.pluginKindVersions(vctx, req.User, req.Title.Key)
 		if err != nil || len(variants) == 0 {
 			return nil, err
@@ -262,8 +263,31 @@ func (s surfaceEditions) WithHubVersionPage(ctx context.Context, viewer *core.Vi
 				return local.WithReleasePage(ctx, viewer, requests)
 			})
 		}
+		// Each card ranks its local files and cached streaming releases.
+		// Read their facts once for the page, after the local-file page.
+		ctx = s.app.resolver.WithVersionPage(ctx, viewer, titles)
+		ctx = s.app.resolver.WithVersionEpisodeIdentityPage(ctx, viewer, titles, s.surface == "plex", func(title *core.Title) bool {
+			return s.stepAsideHolds("", title)
+		}, s.app.catalog)
 	}
 	return ctx
+}
+
+func (s surfaceEditions) WithOnDeckVersionCandidates(ctx context.Context, titles []core.Title) context.Context {
+	if s.app == nil || s.app.availability == nil || s.app.resolver == nil {
+		return ctx
+	}
+	var keys []core.RatingKey
+	for i := range titles {
+		title := &titles[i]
+		if kind := title.Key.Kind(); kind != core.KindMovie && kind != core.KindEpisode {
+			continue
+		}
+		if !s.app.isKindPlaybackKey(title.Key) && !s.stepAsideHolds("plex", title) {
+			keys = append(keys, title.Key)
+		}
+	}
+	return s.app.availability.WithVersionCandidatePage(ctx, keys)
 }
 
 func (s surfaceEditions) EstimateReleaseMedia(t *core.Title, rel core.Release, wanted []string) core.MediaInfo {
@@ -305,12 +329,26 @@ func (s surfaceEditions) StoredKindMediaPage(ctx context.Context, viewer *core.V
 		for key, item := range items {
 			rating := item.Title.ContentRating
 			if (user.MaxContentRating != "" && rating != "" && contentrating.Exceeds(rating, user.MaxContentRating)) ||
-				!experience.TitleAllowed(a.safety, user, &item.Title) {
+				!experience.TitleAllowedContext(ctx, a.safety, user, &item.Title) {
 				delete(items, key)
 			}
 		}
 		return a.pluginLibraryGrants(ctx, catalog, user, items)
 	})
+}
+
+// PublishedVersionSlots is the list read (labels off) of a title whose
+// release set this process holds. Plugin and local items keep their own
+// list reads, which never call out (VersionSlots).
+func (s surfaceEditions) PublishedVersionSlots(ctx context.Context, req core.ResolveRequest, max int) ([]core.ReleaseVariant, bool) {
+	if s.app == nil {
+		return nil, true
+	}
+	if req.Title != nil && s.app.resolver != nil && !s.app.isKindPlaybackKey(req.Title.Key) && !s.app.resolver.ReleaseSetPublished(req.Title) {
+		return nil, false
+	}
+	versions, err := s.VersionSlots(core.WithLocalResponse(ctx), req, max, false)
+	return versions, err == nil
 }
 
 func (s surfaceEditions) VersionSlots(ctx context.Context, req core.ResolveRequest, max int, labels bool) ([]core.ReleaseVariant, error) {
@@ -333,6 +371,7 @@ func (s surfaceEditions) VersionSlots(ctx context.Context, req core.ResolveReque
 		if core.IndexerPurpose(vctx) == core.IndexerPurposeOther {
 			vctx = core.WithIndexerPurpose(vctx, core.IndexerPurposeDetail)
 		}
+		vctx = core.WithKindStereoPolicy(vctx, core.KindStereoPolicy{Client: req.Client})
 		variants, err := s.app.pluginKindVersions(vctx, req.User, req.Title.Key)
 		if err != nil || len(variants) == 0 {
 			return nil, err
@@ -438,6 +477,7 @@ func (s surfaceEditions) ReleaseChoices(ctx context.Context, req core.ResolveReq
 		if s.surface != "" {
 			vctx = core.WithLiveApp(vctx, s.surface)
 		}
+		vctx = core.WithKindStereoPolicy(vctx, core.KindStereoPolicy{Client: req.Client})
 		return s.app.pluginKindVersions(vctx, req.User, req.Title.Key)
 	}
 	if s.app.resolver == nil {
@@ -482,6 +522,7 @@ func (s surfaceEditions) DownloadVersionFacts(ctx context.Context, req core.Reso
 	var variants []core.ReleaseVariant
 	var err error
 	if req.Title.Key.IsPluginKey() && s.app.pluginsRT != nil && s.app.pluginsRT.kindResolver != nil {
+		ctx = core.WithKindStereoPolicy(ctx, core.KindStereoPolicy{Client: req.Client})
 		variants, err = s.app.pluginsRT.kindResolver.KindVersions(ctx, req.User, req.Title.Key, kindAccept, false)
 	} else {
 		variants, err = s.VersionSlots(ctx, req, core.MaxVariants, false)

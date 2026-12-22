@@ -159,7 +159,10 @@ type Channel struct {
 	DVRMinutes           int             `json:"dvrMinutes,omitempty"`
 	Personal             *PersonalRecipe `json:"personal,omitempty"`
 	personalViewer       *core.User
-	Screens              *ChannelScreens `json:"screens,omitempty"`
+	// scheduleBound, set on a check copy while the schedule builds, is the
+	// rating bound that stands in for the unknown programme airing now.
+	scheduleBound *string
+	Screens       *ChannelScreens `json:"screens,omitempty"`
 
 	Look *ChannelLook `json:"look,omitempty"`
 	// clipDuration is supplied on a channel copy; scheduling performs no I/O.
@@ -247,6 +250,12 @@ type Channel struct {
 
 	PlaylistIdentity *playlistIdentity `json:"playlistIdentity,omitempty"`
 
+	// ImportedInputs are the inputs the source supplied at the last import,
+	// in its order. A refresh compares them with StreamSources to tell the
+	// owner's changes (removed, renamed or reordered inputs) from the
+	// provider's. Empty when the import supplied only the playlist entry.
+	ImportedInputs []importedInput `json:"importedInputs,omitempty"`
+
 	// ProviderLogo is the logo the source (or logo index / guide fallback) gave
 	// this channel at the last import. While CustomLogo is false the channel
 	// follows provider logo updates; an owner edit sets CustomLogo and sticks
@@ -316,6 +325,11 @@ type Source struct {
 	// the last playlist import left out. It is persisted with the source so
 	// the console can report what the import dropped.
 	SkippedVOD int `json:"skippedVod,omitempty"`
+	// KeptChannels names (up to maxKeptChannelNames) the channels whose new
+	// streams the last import could not use; they keep their earlier
+	// streams. KeptChannelCount is how many there were in total.
+	KeptChannels     []string `json:"keptChannels,omitempty"`
+	KeptChannelCount int      `json:"keptChannelCount,omitempty"`
 	// Read-only statistics computed by Sources(); ignored on import.
 	HasPlaylist       bool       `json:"hasPlaylist"`
 	HasGuide          bool       `json:"hasGuide"`
@@ -471,12 +485,15 @@ type Options struct {
 	NewTimer        func(time.Duration) *time.Timer
 	NewTicker       func(time.Duration) *time.Ticker
 
-	VODChanged       func()                                                      // provider index or connection changed
-	VODSourceChanged func(providerID string, refreshIfStale bool)                // one Xtream source's VOD index or state changed
-	SessionsChanged  func()                                                      // viewer live sessions started, stopped or expired
-	SessionExpired   func(string)                                                // called with the live session ID after idle expiration
-	ObserveSession   func(session *core.PlaySession, ended bool, problem string) // called on media delivery, stop/expiry and tune failure
-	SourcesChanged   func()                                                      // IPTV source health or lineup changed
+	VODChanged        func()                                                      // provider index or connection changed
+	VODSourceChanged  func(providerID string, refreshIfStale bool)                // one Xtream source's VOD index or state changed
+	UHDPaused         func(until time.Time)                                       // 4K channels are held back after repeated failures
+	UHDWorks          func()                                                      // a 4K channel plays, so an earlier pause is over
+	SessionsChanged   func()                                                      // viewer live sessions started, stopped or expired
+	SessionExpired    func(string)                                                // called with the live session ID after idle expiration
+	VelaPlaybackEvent func(context.Context, string, *core.PlaySession)            // direct Vela tunes without broker events
+	ObserveSession    func(session *core.PlaySession, ended bool, problem string) // called on media delivery, stop/expiry and tune failure
+	SourcesChanged    func()                                                      // IPTV source health or lineup changed
 	// BreakInput opens an exclusive background playback source, never a viewer session.
 	// The final argument is an identity captured from an admitted save, never
 	// a request context. The callback must revalidate it on each background run.
@@ -526,7 +543,14 @@ type Options struct {
 	// Events receives Live TV domain events when non-nil.
 	Events *events.Bus
 	// Allowed applies additional owner title/genre policies to every surface.
-	Allowed func(*core.User, *core.Title) bool
+	Allowed func(context.Context, *core.User, *core.Title) bool
+	// TitlesRestricted reports whether this viewer has rules of their own in
+	// Allowed (blocked genres, keywords or tags, a share filter, custom
+	// catalogue rules) that can hide a title the owner would see. A lineup
+	// hides a channel whose programme is not known yet from such a viewer.
+	// When nil, every viewer except the owner counts as restricted whenever
+	// Allowed is set.
+	TitlesRestricted func(*core.User) bool
 	// Warm resolves/primes a title without opening a viewer stream.
 	Warm func(context.Context, core.RatingKey, time.Duration) error
 	// Availability is the resolver's cached playability. Known-unavailable

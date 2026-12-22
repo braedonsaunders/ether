@@ -31,6 +31,7 @@ type idleBootstrapExperience struct {
 	frontendtest.Experience
 	*experience.RowViewService
 	db            *sql.DB
+	validate      func()
 	staleBackfill bool
 	revisionReads int
 	churn         int
@@ -42,6 +43,13 @@ type idleBootstrapExperience struct {
 	playheadSeq  int
 	listing      string
 	listingChurn bool
+}
+
+func (f *idleBootstrapExperience) ValidateRowViews(ctx context.Context, reqs []frontend.RowViewPageRequest) error {
+	if f.validate != nil {
+		f.validate()
+	}
+	return f.RowViewService.ValidateRowViews(ctx, reqs)
 }
 
 func (f *idleBootstrapExperience) HomeRevision(ctx context.Context, _ *frontend.Viewer) (frontend.HomeRevision, bool, error) {
@@ -75,6 +83,248 @@ func (f *idleBootstrapExperience) ResolveRowViews(ctx context.Context, reqs []fr
 }
 
 type idleBootstrapImages struct{ frontend.ImageGrants }
+
+type restrictedBootstrapIdentity struct{ identityFake }
+
+func (restrictedBootstrapIdentity) ResolveDevice(context.Context, string, frontend.Device) (*frontend.Viewer, time.Time, error) {
+	return &frontend.Viewer{ID: 1, Username: "viewer", MaxContentRating: "PG-13"}, time.Now().Add(time.Hour), nil
+}
+
+func (restrictedBootstrapIdentity) GrantScopeCurrent(context.Context, string, frontend.Device) (*frontend.Viewer, error) {
+	return &frontend.Viewer{ID: 1, Username: "viewer", MaxContentRating: "PG-13"}, nil
+}
+
+type bootstrapRevisionExperience struct {
+	frontendtest.Experience
+	revision *frontend.HomeRevision
+}
+
+func (s bootstrapRevisionExperience) HomeRevision(context.Context, *frontend.Viewer) (frontend.HomeRevision, bool, error) {
+	return *s.revision, true, nil
+}
+
+func TestVelaBootstrapReusesRestrictedHeadAfterLiveTVSettles(t *testing.T) {
+	ctx := context.Background()
+	db := store.OpenTest(t)
+	visible := true
+	builds := 0
+	source := bootstrapRevisionExperience{revision: &frontend.HomeRevision{Viewer: "viewer", Listing: "home", Policy: 1}, Experience: frontendtest.Experience{
+		RowsFunc: func(_ context.Context, req frontend.RowRequest) ([]frontend.Row, error) {
+			if req.Placement != frontend.PlacementHome || req.Viewer.MaxContentRating != "PG-13" {
+				t.Fatalf("unexpected bootstrap row request: placement=%q rating=%q", req.Placement, req.Viewer.MaxContentRating)
+			}
+			builds++
+			// Live TV initially advertises availability while its audience
+			// check runs. An empty result can settle without changing rows.
+			visible = false
+			return nil, nil
+		},
+	}}
+	mounted, err := (Frontend{DB: db, ReplayKey: make([]byte, 32)}).Mount(ctx, frontend.Host{
+		Identity: restrictedBootstrapIdentity{}, Experience: source, Sessions: frontendtest.Sessions{},
+		LiveTV: frontendtest.LiveTV{VisibleToFunc: func(context.Context, *frontend.User) bool { return visible }},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = mounted.Close(ctx) })
+	request := func(method, tag string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, "/vela/v0/bootstrap", nil)
+		req.Header.Set("Authorization", "Bearer token")
+		req.Header.Set("X-Vela-Device-Id", "device")
+		req.Header.Set("If-None-Match", tag)
+		w := httptest.NewRecorder()
+		mounted.Handler().ServeHTTP(w, req)
+		return w
+	}
+
+	first := request(http.MethodHead, "")
+	tag := first.Header().Get("ETag")
+	if first.Code != http.StatusOK || tag == "" || builds != 2 {
+		t.Fatalf("cold HEAD status=%d ETag=%q assemblies=%d, want one retry with settled availability", first.Code, tag, builds)
+	}
+	warm := request(http.MethodHead, tag)
+	if warm.Code != http.StatusNotModified || warm.Header().Get("ETag") != tag || builds != 2 {
+		t.Fatalf("warm HEAD status=%d ETag=%q assemblies=%d, want cached 304", warm.Code, warm.Header().Get("ETag"), builds)
+	}
+	get := request(http.MethodGet, "")
+	if get.Code != http.StatusOK || get.Header().Get("ETag") != tag || builds != 2 {
+		t.Fatalf("GET status=%d ETag=%q assemblies=%d, want the same cached document", get.Code, get.Header().Get("ETag"), builds)
+	}
+	var wire struct {
+		Capabilities struct {
+			Features struct {
+				LiveTV *struct{ Available bool }
+			}
+		}
+	}
+	if err := json.Unmarshal(get.Body.Bytes(), &wire); err != nil {
+		t.Fatal(err)
+	}
+	if live := wire.Capabilities.Features.LiveTV; live == nil || live.Available {
+		t.Fatal("bootstrap did not report settled Live TV availability")
+	}
+}
+
+func TestVelaBootstrapRetainsRestrictedHeadAfterPublicationDuringAssembly(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		publish func(context.Context, *frontend.HomeRevision)
+	}{
+		{"pending work settles", func(ctx context.Context, _ *frontend.HomeRevision) {
+			frontend.ReportHomeWorkPending(ctx)
+			frontend.HomeWorkSettled()
+		}},
+		{"recommendations advance", func(_ context.Context, rev *frontend.HomeRevision) { rev.Recommendations++ }},
+		{"ranking model loads", func(_ context.Context, rev *frontend.HomeRevision) { rev.Ranking = "loaded" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			revision := frontend.HomeRevision{Viewer: "viewer", Listing: "home", Policy: 1}
+			visible := true
+			builds := 0
+			source := bootstrapRevisionExperience{revision: &revision, Experience: frontendtest.Experience{
+				RowsFunc: func(ctx context.Context, _ frontend.RowRequest) ([]frontend.Row, error) {
+					builds++
+					switch builds {
+					case 1:
+						// Live TV settles before the first attempt reaches its final check.
+						visible = false
+					case 2:
+						tc.publish(ctx, &revision)
+					}
+					return nil, nil
+				},
+			}}
+			mounted, err := (Frontend{DB: store.OpenTest(t), ReplayKey: make([]byte, 32)}).Mount(ctx, frontend.Host{
+				Identity: restrictedBootstrapIdentity{}, Experience: source, Sessions: frontendtest.Sessions{},
+				LiveTV: frontendtest.LiveTV{VisibleToFunc: func(context.Context, *frontend.User) bool { return visible }},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = mounted.Close(context.Background()) })
+			request := func(method, tag string) *httptest.ResponseRecorder {
+				req := httptest.NewRequestWithContext(ctx, method, "/vela/v0/bootstrap", nil)
+				req.Header.Set("Authorization", "Bearer token")
+				req.Header.Set("X-Vela-Device-Id", "device")
+				req.Header.Set("If-None-Match", tag)
+				w := httptest.NewRecorder()
+				mounted.Handler().ServeHTTP(w, req)
+				return w
+			}
+			cold := request(http.MethodHead, "")
+			tag := cold.Header().Get("ETag")
+			if cold.Code != http.StatusOK || tag == "" || builds != 3 {
+				t.Fatalf("cold HEAD status=%d ETag=%q assemblies=%d, want a retry for each publication before delivery", cold.Code, tag, builds)
+			}
+			for _, step := range []struct {
+				method, validator string
+				status            int
+			}{
+				{http.MethodHead, "", http.StatusOK},
+				{http.MethodHead, tag, http.StatusNotModified},
+				{http.MethodGet, "", http.StatusOK},
+			} {
+				w := request(step.method, step.validator)
+				if w.Code != step.status || w.Header().Get("ETag") != tag || builds != 3 {
+					t.Fatalf("%s with validator %q: status=%d ETag=%q assemblies=%d, want cached %d", step.method, step.validator, w.Code, w.Header().Get("ETag"), builds, step.status)
+				}
+			}
+		})
+	}
+}
+
+type bootstrapCurrentIdentity struct {
+	restrictedBootstrapIdentity
+	revoked bool
+	rating  string
+}
+
+func (f *bootstrapCurrentIdentity) ResolveDevice(ctx context.Context, token string, device frontend.Device) (*frontend.Viewer, time.Time, error) {
+	if f.revoked {
+		return nil, time.Time{}, frontend.ErrUnauthorized
+	}
+	v, until, err := f.restrictedBootstrapIdentity.ResolveDevice(ctx, token, device)
+	if f.rating != "" {
+		v.MaxContentRating = f.rating
+	}
+	return v, until, err
+}
+
+func TestVelaBootstrapGETDoesNotRebuildForUnscopedHomeWork(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		change     func(*frontend.HomeRevision, *bootstrapCurrentIdentity)
+		wantStatus int
+		wantBuilds int
+	}{
+		{"unrelated completion", func(*frontend.HomeRevision, *bootstrapCurrentIdentity) {}, http.StatusOK, 1},
+		{"listing changes", func(r *frontend.HomeRevision, _ *bootstrapCurrentIdentity) { r.Listing = "current" }, http.StatusOK, 2},
+		{"policy changes", func(r *frontend.HomeRevision, _ *bootstrapCurrentIdentity) { r.Policy++ }, http.StatusOK, 2},
+		{"profile changes", func(_ *frontend.HomeRevision, id *bootstrapCurrentIdentity) { id.rating = "PG" }, http.StatusOK, 2},
+		{"grant revoked", func(_ *frontend.HomeRevision, id *bootstrapCurrentIdentity) { id.revoked = true }, http.StatusUnauthorized, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			identity := &bootstrapCurrentIdentity{}
+			revision := frontend.HomeRevision{Viewer: "viewer", Listing: "home", Policy: 1}
+			builds := 0
+			ready := false
+			source := bootstrapRevisionExperience{revision: &revision, Experience: frontendtest.Experience{
+				RowsFunc: func(ctx context.Context, _ frontend.RowRequest) ([]frontend.Row, error) {
+					builds++
+					if !ready {
+						frontend.ReportHomeWorkPending(ctx)
+						frontend.HomeWorkSettled()
+						if builds == 1 {
+							tc.change(&revision, identity)
+						}
+					}
+					return []frontend.Row{{ID: "fixture", Kind: "trending", Title: fmt.Sprintf("visit-%d", builds)}}, nil
+				},
+			}}
+			mounted, err := (Frontend{DB: store.OpenTest(t), ReplayKey: make([]byte, 32)}).Mount(ctx, frontend.Host{
+				Identity: identity, Experience: source, Sessions: frontendtest.Sessions{},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = mounted.Close(context.Background()) })
+			get := func(tag string) *httptest.ResponseRecorder {
+				req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/vela/v0/bootstrap", nil)
+				req.Header.Set("Authorization", "Bearer token")
+				req.Header.Set("X-Vela-Device-Id", "device")
+				req.Header.Set("If-None-Match", tag)
+				w := httptest.NewRecorder()
+				mounted.Handler().ServeHTTP(w, req)
+				return w
+			}
+			first := get("")
+			if first.Code != tc.wantStatus || builds != tc.wantBuilds {
+				t.Fatalf("first status=%d builds=%d, want %d and %d", first.Code, builds, tc.wantStatus, tc.wantBuilds)
+			}
+			if first.Code != http.StatusOK {
+				if first.Header().Get("ETag") != "" || strings.Contains(first.Body.String(), "visit-") {
+					t.Fatalf("revoked grant received Home: %s", first.Body)
+				}
+				return
+			}
+			if want := fmt.Sprintf(`"name":"visit-%d"`, builds); !strings.Contains(first.Body.String(), want) {
+				t.Fatalf("first response lacks current row %s: %s", want, first.Body)
+			}
+			ready = true
+			settled := get(first.Header().Get("ETag"))
+			tag := settled.Header().Get("ETag")
+			if settled.Code != http.StatusOK || tag == "" || tag == first.Header().Get("ETag") || builds != tc.wantBuilds+1 {
+				t.Fatalf("settled status=%d ETag=%q builds=%d", settled.Code, tag, builds)
+			}
+			if cached := get(tag); cached.Code != http.StatusNotModified || builds != tc.wantBuilds+1 {
+				t.Fatalf("warm status=%d builds=%d", cached.Code, builds)
+			}
+		})
+	}
+}
 
 func TestBootstrapWireEntryExpiresAtBrowseBoundary(t *testing.T) {
 	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
@@ -300,7 +550,7 @@ func TestVelaBootstrapRevalidatesCachedRowIDs(t *testing.T) {
 func TestVelaIdleBootstrap(t *testing.T) {
 	db := store.OpenTest(t)
 	active := func(_ context.Context, id int64) (*core.User, error) {
-		return &core.User{ID: id, Username: "viewer"}, nil
+		return &core.User{ID: id, Username: "viewer", MaxContentRating: "PG-13"}, nil
 	}
 	receipts, err := experience.NewReceipts(experience.ReceiptOptions{DB: db, TTL: 30 * time.Minute, MaxPerDevice: 100, Active: active,
 		Allowed: func(context.Context, *core.User, core.Device, core.Protocol, experience.ReceiptSubject) bool {
@@ -357,7 +607,7 @@ func TestVelaIdleBootstrap(t *testing.T) {
 	var publishedViews []frontend.View
 	source.ViewsFunc = func(context.Context, *frontend.Viewer) ([]frontend.View, error) { return publishedViews, nil }
 	mounted, err := (Frontend{DB: db, ReplayKey: make([]byte, 32)}).Mount(context.Background(), frontend.Host{
-		Identity: identityFake{}, Experience: source, Sessions: frontendtest.Sessions{}, ImageGrants: idleBootstrapImages{},
+		Identity: restrictedBootstrapIdentity{}, Experience: source, Sessions: frontendtest.Sessions{}, ImageGrants: idleBootstrapImages{},
 		PageFreshness: func() frontend.PageFreshness {
 			freshness.KindSync++
 			if churnLayout {
@@ -396,6 +646,32 @@ func TestVelaIdleBootstrap(t *testing.T) {
 	if warm.Writes() != 0 {
 		t.Fatalf("idle writes=%d", warm.Writes())
 	}
+	reads := source.revisionReads
+	validations := 0
+	source.validate = func() { validations++ }
+	head := httptest.NewRequest(http.MethodHead, "/vela/v0/bootstrap", nil)
+	head.Header.Set("Authorization", "Bearer token")
+	head.Header.Set("X-Vela-Device-Id", "device")
+	response := httptest.NewRecorder()
+	headCtx, headStats := store.WithQueryStats(head.Context())
+	mounted.Handler().ServeHTTP(response, head.WithContext(headCtx))
+	if response.Code != http.StatusOK || response.Header().Get("ETag") == "" || source.revisionReads-reads != 1 || validations == 0 {
+		t.Fatalf("restricted warm HEAD status=%d ETag=%q revision reads=%d row validations=%d, want a revalidated cache hit",
+			response.Code, response.Header().Get("ETag"), source.revisionReads-reads, validations)
+	}
+	if headStats.Queries() > 25 || headStats.Writes() != 0 || headStats.WriteTransactions() != 0 {
+		t.Fatalf("restricted warm HEAD used %d statements, %d writes and %d write transactions", headStats.Queries(), headStats.Writes(), headStats.WriteTransactions())
+	}
+	conditional := head.Clone(head.Context())
+	conditional.Header.Set("If-None-Match", response.Header().Get("ETag"))
+	reads, validations = source.revisionReads, 0
+	notModified := httptest.NewRecorder()
+	mounted.Handler().ServeHTTP(notModified, conditional)
+	if notModified.Code != http.StatusNotModified || source.revisionReads-reads != 1 || validations == 0 {
+		t.Fatalf("conditional HEAD status=%d revision reads=%d row validations=%d, want a revalidated 304",
+			notModified.Code, source.revisionReads-reads, validations)
+	}
+	source.validate = nil
 	// Wire-grant refresh must also reuse live page receipts rather than fill
 	// the device quota. The response can carry newly sealed image/cursor grants.
 	inst.bootstrapMu.Lock()
@@ -444,6 +720,20 @@ func TestVelaIdleBootstrap(t *testing.T) {
 		mounted.Handler().ServeHTTP(changed, request)
 		if changed.Code != http.StatusOK || changed.Header().Get("ETag") == tag || builds != 4 {
 			t.Fatalf("changed ranked rows status=%d ETag=%q builds=%d", changed.Code, changed.Header().Get("ETag"), builds)
+		}
+	})
+	t.Run("availability changes during HEAD validation", func(t *testing.T) {
+		reads := source.revisionReads
+		// The wire was eligible at lookup. A publication during row
+		// validation still requires a fresh assembly.
+		source.validate = func() {
+			source.validate = nil
+			freshness.Availability++
+		}
+		w := httptest.NewRecorder()
+		mounted.Handler().ServeHTTP(w, head)
+		if w.Code != http.StatusOK || source.revisionReads-reads < 2 {
+			t.Fatalf("HEAD reused wire across availability change: status=%d revision reads=%d", w.Code, source.revisionReads-reads)
 		}
 	})
 	// Layout churn exhausts assembly retries. The previous visit is still

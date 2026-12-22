@@ -67,7 +67,7 @@ func (c *Catalog) CachedCreditTitles(ctx context.Context, keys []core.RatingKey,
 func (c *Catalog) creditTitleVisible(ctx context.Context, title *core.Title, cfg config.Catalog, now time.Time, filter *libraryfilter.Filter) bool {
 	upcoming := cfg.ShowUpcomingMovies && title.Type == core.TypeMovie && !title.Released.IsZero() && title.Released.After(now)
 	return !title.Adult && (upcoming || title.IsReleased(now)) &&
-		(c.isTitleOrShowOwnerIncluded(title) || !filter.Hidden(title)) &&
+		(c.isTitleOrShowOwnerIncluded(title) || !filter.Hidden(ctx, title)) &&
 		(upcoming || cfg.ReleaseMode != config.ModeDigital || c.homeVisibleAt(ctx, title, now, cfg.HomeReleaseOffsetDays)) &&
 		(title.Type != core.TypeSeason || listableSeason(title, now))
 }

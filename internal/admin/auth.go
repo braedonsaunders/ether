@@ -165,7 +165,24 @@ func (h *Handler) requireAuth(next http.HandlerFunc) http.HandlerFunc {
 			return
 		}
 		if member, ok := h.adminsAccess(r, tokenFromRequest(r)); ok {
-			if !h.admitAdministrator(r, member.role) {
+			read := r.Method == http.MethodGet || r.Method == http.MethodHead
+			if _, targeted := administratorViewerTarget(r, administratorRoutePattern(r), read); targeted && !read {
+				// A viewer cannot be turned into an administrator between
+				// the target check and the delegated write.
+				unlock, err := h.deps.Admins.Lock(r.Context())
+				if err != nil {
+					writeError(w, http.StatusServiceUnavailable, "admins_unavailable", "Administrator permissions are unavailable.")
+					return
+				}
+				defer unlock()
+				current, currentOK := h.adminsAccess(r, tokenFromRequest(r))
+				if !currentOK || current.id != member.id {
+					writeError(w, http.StatusForbidden, "admins_forbidden", "Your administrator role doesn't allow this.")
+					return
+				}
+				member = current
+			}
+			if !h.admitAdministrator(r, member.id, member.role) {
 				writeError(w, http.StatusForbidden, "admins_forbidden", "Your administrator role doesn't allow this.")
 				return
 			}

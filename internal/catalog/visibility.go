@@ -44,7 +44,7 @@ func (c *Catalog) visibilityFor(ctx context.Context) *libraryfilter.Filter {
 		return nil
 	}
 	if f, ok := core.LibraryVisibilityScope(ctx); ok {
-		return c.libraryViewerPolicy(f, core.CatalogViewerID(ctx), core.DiscoveryRulesWaived(ctx))
+		return c.libraryViewerPolicy(ctx, f, core.CatalogViewerID(ctx), core.DiscoveryRulesWaived(ctx))
 	}
 	return c.viewerFilter(core.CatalogViewerID(ctx), core.DiscoveryRulesWaived(ctx))
 }
@@ -56,41 +56,32 @@ func (c *Catalog) searchFilter() *libraryfilter.Filter {
 }
 
 // Visible applies every visibility rule, as browsing and recommendations do.
-func (c *Catalog) Visible(t *core.Title) bool {
+func (c *Catalog) Visible(ctx context.Context, t *core.Title) bool {
 	if c.isTitleOrShowOwnerIncluded(t) {
-		return c.visibleWith(nil, t)
+		return c.visibleWithContext(ctx, nil, t)
 	}
-	return c.visibleWith(c.visibilityFilter(), t)
-}
-
-// SearchVisible skips rules limited to browsing, for explicit search results.
-func (c *Catalog) SearchVisible(t *core.Title) bool {
-	return c.SearchVisibleInScope(context.Background(), t)
+	return c.visibleWithContext(ctx, c.visibilityFilter(), t)
 }
 
 // SearchVisibleInScope checks credited titles for ranked section search.
 func (c *Catalog) SearchVisibleInScope(ctx context.Context, t *core.Title) bool {
 	if scope, local := localSearchScope(ctx); local {
-		policy := c.libraryViewerPolicy(scope, core.CatalogViewerID(ctx), false)
+		policy := c.libraryViewerPolicy(ctx, scope, core.CatalogViewerID(ctx), false)
 		return c.strictOwnedVisible(ctx, policy, c.strictViewer(core.CatalogViewerID(ctx), core.CatalogViewerRestricted(ctx)), t)
 	}
 	if c.isTitleOrShowOwnerIncluded(t) {
-		return c.visibleWith(nil, t)
+		return c.visibleWithContext(ctx, nil, t)
 	}
 	policy := c.searchFilter()
 	if f, ok := core.LibraryVisibilityScope(ctx); ok {
-		policy = c.libraryBrowsePolicy(f, policy)
+		policy = c.libraryBrowsePolicy(ctx, f, policy)
 	}
-	return c.visibleWith(policy, t)
-}
-
-func (c *Catalog) visibleWith(f *libraryfilter.Filter, t *core.Title) bool {
-	return c.visibleWithContext(context.Background(), f, t)
+	return c.visibleWithContext(ctx, policy, t)
 }
 
 func (c *Catalog) visibleWithContext(ctx context.Context, f *libraryfilter.Filter, t *core.Title) bool {
 	cfg := c.config()
-	return !f.Hidden(t) && (core.DetailCollectionPolicy(ctx) || c.upcomingMovie(t) || cfg.ReleaseMode != config.ModeDigital ||
+	return !f.Hidden(ctx, t) && (core.DetailCollectionPolicy(ctx) || c.upcomingMovie(t) || cfg.ReleaseMode != config.ModeDigital ||
 		c.homeVisibleAt(ctx, t, c.now(), cfg.HomeReleaseOffsetDays))
 }
 
@@ -343,7 +334,7 @@ func (c *Catalog) FilterVisibility(ctx context.Context, ts []core.Title) []core.
 		if !included && strict && !detailed[i] && !f.Decidable(&out[i]) {
 			continue
 		}
-		if (included || !f.Hidden(&out[i])) && (c.upcomingMovie(&out[i]) || !digital || c.homeVisibleAt(ctx, &out[i], now, cfg.HomeReleaseOffsetDays)) {
+		if (included || !f.Hidden(ctx, &out[i])) && (c.upcomingMovie(&out[i]) || !digital || c.homeVisibleAt(ctx, &out[i], now, cfg.HomeReleaseOffsetDays)) {
 			keep = append(keep, out[i])
 		}
 	}
@@ -375,10 +366,10 @@ func (c *Catalog) PreviewVisibilityPolicy(ctx context.Context, specs []core.Libr
 	return c.PreviewVisibilityScoped(ctx, specs, fallback, nil)
 }
 
-func (c *Catalog) libraryBrowsePolicy(f core.Filter, policy *libraryfilter.Filter) *libraryfilter.Filter {
+func (c *Catalog) libraryBrowsePolicy(ctx context.Context, f core.Filter, policy *libraryfilter.Filter) *libraryfilter.Filter {
 	if localLibrarySource(f) != "" {
 		policy, _ = policy.ForLocalLibrary()
-		policy = c.bindLocalBrowsePolicy(policy, f.CatalogViewerID)
+		policy = c.bindLocalBrowsePolicy(ctx, policy, f.CatalogViewerID)
 	} else if ownedLibrarySource(f) {
 		policy, _ = policy.ForArrLibrary()
 	}
@@ -392,7 +383,7 @@ func (c *Catalog) PreviewVisibilityScoped(ctx context.Context, specs []core.Libr
 		}
 	}
 	keptSpecs, keptIndices := libraryfilter.PreviewableRules(specs)
-	f, err := c.compileLibraryRules(keptSpecs, fallback)
+	f, err := c.compileLibraryRules(ctx, keptSpecs, fallback)
 	if err != nil {
 		return nil, err
 	}
@@ -400,7 +391,7 @@ func (c *Catalog) PreviewVisibilityScoped(ctx context.Context, specs []core.Libr
 		var indices []int
 		if localLibrarySource(*scopeFilter) != "" {
 			f, indices = f.ForLocalLibrary()
-			f = c.bindLocalBrowsePolicy(f, scopeFilter.CatalogViewerID)
+			f = c.bindLocalBrowsePolicy(ctx, f, scopeFilter.CatalogViewerID)
 		} else {
 			f, indices = f.ForArrLibrary()
 		}
@@ -418,13 +409,14 @@ func (c *Catalog) PreviewVisibilityScoped(ctx context.Context, specs []core.Libr
 	if scopeFilter != nil {
 		sf := *scopeFilter
 		sf.RuleVisibility = "all"
-		scope, scopeArgs, err = c.browseWhere(sf)
+		scope, scopeArgs, err = c.browseWhere(ctx, sf)
 		if err != nil {
 			return nil, err
 		}
 	} else if cfg := c.config(); cfg.ReleaseMode == config.ModeDigital {
-		scope += " AND " + homeReleaseSQL("t")
-		scopeArgs = []any{homeReleaseCutoff(c.now()), homeReleaseDeadline(c.now(), cfg.HomeReleaseOffsetDays)}
+		gate, gateArgs := homeReleaseSQL("t", c.now(), cfg.HomeReleaseOffsetDays)
+		scope += " AND " + gate
+		scopeArgs = gateArgs
 	}
 	err = c.db.QueryRowContext(ctx, `SELECT COUNT(*),COALESCE(SUM(CASE WHEN NOT EXISTS(SELECT 1 FROM catalog_countries co WHERE co.key=t.key) THEN 1 ELSE 0 END),0) FROM catalog_titles t WHERE `+scope, scopeArgs...).Scan(&p.Total, &p.UnknownCountry)
 	if err != nil {
@@ -481,36 +473,36 @@ func (c *Catalog) PreviewVisibilityScoped(ctx context.Context, specs []core.Libr
 	return p, nil
 }
 
-func (c *Catalog) compileLibraryRules(rules []core.LibraryExclusion, fallback string) (*libraryfilter.Filter, error) {
-	return c.compileLibraryRulesModeForViewer(rules, fallback, false, 0)
+func (c *Catalog) compileLibraryRules(ctx context.Context, rules []core.LibraryExclusion, fallback string) (*libraryfilter.Filter, error) {
+	return c.compileLibraryRulesModeForViewer(ctx, rules, fallback, false, 0)
 }
 
-func (c *Catalog) compileLibraryRulesModeForViewer(rules []core.LibraryExclusion, fallback string, membershipOnly bool, viewerID int64) (*libraryfilter.Filter, error) {
+func (c *Catalog) compileLibraryRulesModeForViewer(ctx context.Context, rules []core.LibraryExclusion, fallback string, membershipOnly bool, viewerID int64) (*libraryfilter.Filter, error) {
 	f, err := libraryfilter.CompilePolicy(rules, fallback)
 	if err != nil {
 		return nil, libraryfilter.MarkInvalidFilter(err)
 	}
-	bound, err := c.bindLibraryRulesModeForViewer(f, membershipOnly, viewerID)
+	bound, err := c.bindLibraryRulesModeForViewer(ctx, f, membershipOnly, viewerID)
 	if err != nil {
 		return nil, libraryfilter.MarkInvalidFilter(err)
 	}
 	return bound, nil
 }
 
-func (c *Catalog) bindLibraryRules(f *libraryfilter.Filter) (*libraryfilter.Filter, error) {
-	return c.bindLibraryRulesModeForViewer(f, false, 0)
+func (c *Catalog) bindLibraryRules(ctx context.Context, f *libraryfilter.Filter) (*libraryfilter.Filter, error) {
+	return c.bindLibraryRulesModeForViewer(ctx, f, false, 0)
 }
 
-func (c *Catalog) bindLibraryRulesModeForViewer(f *libraryfilter.Filter, membershipOnly bool, viewerID int64) (*libraryfilter.Filter, error) {
-	return c.bindCataloguePredicates(f, membershipOnly, viewerID, c.bindLibraryMembership)
+func (c *Catalog) bindLibraryRulesModeForViewer(ctx context.Context, f *libraryfilter.Filter, membershipOnly bool, viewerID int64) (*libraryfilter.Filter, error) {
+	return c.bindCataloguePredicates(ctx, f, membershipOnly, viewerID, c.bindLibraryMembership)
 }
 
 // Local rules evaluate the saved predicate directly on the admitted file.
-func (c *Catalog) bindLocalBrowsePolicy(f *libraryfilter.Filter, viewerID int64) *libraryfilter.Filter {
+func (c *Catalog) bindLocalBrowsePolicy(ctx context.Context, f *libraryfilter.Filter, viewerID int64) *libraryfilter.Filter {
 	if f.Passive() {
 		return f
 	}
-	policy, err := c.bindCataloguePredicates(f, true, viewerID, nil)
+	policy, err := c.bindCataloguePredicates(ctx, f, true, viewerID, nil)
 	if err != nil {
 		c.log.Warn("catalog: bind local library rules", "err", err)
 		policy, _ = libraryfilter.CompilePolicy(nil, "hide")
@@ -518,7 +510,7 @@ func (c *Catalog) bindLocalBrowsePolicy(f *libraryfilter.Filter, viewerID int64)
 	return policy
 }
 
-func (c *Catalog) bindCataloguePredicates(f *libraryfilter.Filter, membershipOnly bool, viewerID int64, bindLibrary func(core.LibraryID, string) (string, []any, func(*core.Title) bool)) (*libraryfilter.Filter, error) {
+func (c *Catalog) bindCataloguePredicates(ctx context.Context, f *libraryfilter.Filter, membershipOnly bool, viewerID int64, bindLibrary func(core.LibraryID, string) (string, []any, func(context.Context, *core.Title) bool)) (*libraryfilter.Filter, error) {
 	return f.BindCatalogue(func(p core.Filter) (string, []any, error) {
 		if p.AnyOwnerTag || len(p.RequireAnyTags) > 0 {
 			predicate, args := ownerTagPredicate(p.RequireAnyTags)
@@ -531,27 +523,28 @@ func (c *Catalog) bindCataloguePredicates(f *libraryfilter.Filter, membershipOnl
 			g.UserID = viewerID
 			p.Group = &g
 		}
-		where, args, err := c.browseWhereMode(p, membershipOnly)
+		where, args, err := c.browseWhereMode(ctx, p, membershipOnly)
 		if err == nil && where == "" {
 			where = "1=1"
 		}
 		return where, args, err
-	}, func(q string, args []any, t *core.Title) bool {
+	}, func(ctx context.Context, q string, args []any, t *core.Title) bool {
 		if t == nil || t.Key == 0 {
 			return false
 		}
-		// Direct lookup decisions use one indexed point read. Browse, counts and
-		// facets evaluate the complete policy in their existing SQL statement.
+		// Direct lookup decisions use one indexed point read, on the
+		// request's context. Browse, counts and facets evaluate the complete
+		// policy in their existing SQL statement.
 		var count int
-		err := c.db.QueryRowContext(context.Background(), `SELECT COUNT(*) FROM catalog_titles t WHERE t.key=? AND (`+q+`)`, append([]any{int64(t.Key)}, args...)...).Scan(&count)
+		err := c.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM catalog_titles t WHERE t.key=? AND (`+q+`)`, append([]any{int64(t.Key)}, args...)...).Scan(&count)
 		return err == nil && count > 0
 	}, bindLibrary)
 }
 
 // CompileLibraryRules validates library writes using the same bound predicates
 // as startup and serving, without evaluating or fetching any title.
-func (c *Catalog) CompileLibraryRules(rules []core.LibraryExclusion, fallback string) (*libraryfilter.Filter, error) {
-	return c.compileLibraryRules(rules, fallback)
+func (c *Catalog) CompileLibraryRules(ctx context.Context, rules []core.LibraryExclusion, fallback string) (*libraryfilter.Filter, error) {
+	return c.compileLibraryRules(ctx, rules, fallback)
 }
 
 // searchVisibilityMask evaluates the current viewer over a bounded local

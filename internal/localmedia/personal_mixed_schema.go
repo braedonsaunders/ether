@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"strings"
 	"sync"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -66,6 +67,17 @@ func RegisterMixedPersonalRanks() {
 			_, err := tx.ExecContext(ctx, postgresMixedMembershipSchema(false))
 			return err
 		})
+		// Version 5 moves the catalog_titles triggers to commit-time work
+		// on SQLite (localMixedWork). DDL only.
+		store.Register("localmedia_mixed", 5, "")
+		store.RegisterSQLiteApply("localmedia_mixed", 5, func(ctx context.Context, tx *sql.Tx) error {
+			_, err := tx.ExecContext(ctx, sqliteMixedTitleQueueTriggers())
+			return err
+		})
+		pending, repair := store.SQLiteKeyWorkRepair(localMixedWork)
+		store.RegisterSQLiteRepair("localmedia_mixed", 5, pending, repair)
+		store.RegisterLocalTable(localMixedQueue)
+		localMixedWork.Register()
 		store.RegisterRestore("localmedia_mixed", func(context.Context, *sql.Tx) (func(context.Context, *sql.Tx) error, error) {
 			return func(ctx context.Context, tx *sql.Tx) error {
 				if store.RestoreSourceVersion(ctx, "localmedia_mixed") == 0 {
@@ -73,7 +85,10 @@ func RegisterMixedPersonalRanks() {
 				}
 				return nil
 			}, nil
-		})
+			// The dump carries the mixed rank rows, and this hook builds them
+			// for a dump without them; replaying the queue's triggers would
+			// rebuild every restored title's rows again at commit.
+		}, localMixedQueue)
 	})
 }
 
@@ -149,4 +164,57 @@ func backfillMixedRanks(ctx context.Context, tx *sql.Tx, dialect store.Dialect) 
 		return err
 	}
 	return rebuildPersonalRankCounts(ctx, tx, "kind IN (3,4)")
+}
+
+// On SQLite a title's mixed-library rank rows are rebuilt at commit
+// (store.SQLiteKeyWork) for the titles the catalog_titles triggers queue:
+// those in a local library whose type, adult flag or sort title changed,
+// and those deleted with rank rows. As trigger bodies the rebuild put the
+// rank rows' own triggers (the bucket counts, their splits, the watch
+// tallies) into every title upsert: 166 KiB of it.
+const localMixedQueue = "local_mixed_pending"
+
+var localMixedWork = store.SQLiteKeyWork{
+	Name:    "mixed library ranks",
+	Queue:   localMixedQueue,
+	Columns: []string{"key"},
+	Tables:  []string{"catalog_titles"},
+	Apply: func(ctx context.Context, conn store.SQLiteWorkConn, high int64) error {
+		for _, statement := range sqliteMixedRankApply {
+			if _, err := conn.Exec(ctx, statement, high); err != nil {
+				return err
+			}
+		}
+		return nil
+	},
+}
+
+var sqliteMixedRankApply = func() []string {
+	queued := store.SQLiteKeyQueued(localMixedQueue)
+	return []string{
+		`DELETE FROM local_personal_rank_rows WHERE kind IN (3,4) AND entry_id IN (SELECT q.key FROM ` + queued + ` q WHERE q.id<=?1)`,
+		strings.TrimSuffix(strings.TrimSpace(mixedRankRowsFrom(store.SQLite, queued+` q CROSS JOIN `+catalogueMembersTable+` m ON m.key=q.key JOIN catalog_titles t ON t.key=m.key`,
+			" AND q.id<=?1", 0)), ";"),
+	}
+}()
+
+func sqliteMixedTitleQueueTriggers() string {
+	const member = "EXISTS (SELECT 1 FROM " + catalogueMembersTable + " WHERE key=%[1]s.key AND source_id LIKE 'local:%%')"
+	const ranked = "EXISTS (SELECT 1 FROM local_personal_rank_rows WHERE kind IN (3,4) AND entry_id=OLD.key)"
+	newMember := fmt.Sprintf(member, "NEW")
+	const changed = "OLD.key<>NEW.key OR OLD.type<>NEW.type OR OLD.adult<>NEW.adult OR OLD.sort_title<>NEW.sort_title OR OLD.title<>NEW.title"
+	return localMixedWork.Schema() + `
+DROP TRIGGER IF EXISTS catalog_titles_local_mixed_insert;
+DROP TRIGGER IF EXISTS catalog_titles_local_mixed_update;
+DROP TRIGGER IF EXISTS catalog_titles_local_mixed_delete;
+CREATE TRIGGER catalog_titles_local_mixed_insert AFTER INSERT ON catalog_titles
+ WHEN ` + newMember + ` BEGIN ` + localMixedWork.Enqueue("NEW.key") + ` END;
+CREATE TRIGGER catalog_titles_local_mixed_update AFTER UPDATE OF key,type,adult,sort_title,title ON catalog_titles
+ WHEN (` + changed + `) AND (` + newMember + ` OR ` + ranked + `) BEGIN
+ ` + localMixedWork.Enqueue("NEW.key") + `
+ ` + localMixedWork.EnqueueWhen("OLD.key<>NEW.key", "OLD.key") + `
+END;
+CREATE TRIGGER catalog_titles_local_mixed_delete AFTER DELETE ON catalog_titles
+ WHEN ` + ranked + ` BEGIN ` + localMixedWork.Enqueue("OLD.key") + ` END;
+`
 }

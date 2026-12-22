@@ -790,19 +790,20 @@ func keepWaitForClaims(t *testing.T) {
 	t.Cleanup(func() { keepClaimWait = old })
 }
 
-// A cached-only Keep add whose own created item is not cached is removed
-// by the removal rule, as a Play trial is (the rule is unchanged).
+// A cached-only Keep trial with a qualifying create receipt can be removed.
 func TestKeepCachedOnlyTrialRemoved(t *testing.T) {
-	for _, kind := range []string{"realdebrid", "alldebrid"} {
+	for _, tc := range []struct{ kind, proof string }{{"realdebrid", proofStrong}, {"alldebrid", proofADFresh}} {
 		for _, purpose := range []string{KeepPurposeNew, KeepPurposeRestore} {
-			t.Run(kind+"/"+purpose, func(t *testing.T) {
+			t.Run(tc.kind+"/"+purpose, func(t *testing.T) {
 				keepWaitForClaims(t)
-				f := newLifecycle(t, kind, "cleanup")
+				f := newLifecycle(t, tc.kind, "cleanup")
 				s := keepAll(f.service(store.OpenTest(t), nil))
 				r, err := s.AcquireForKeep(t.Context(), s.active()[0].config().ID, keepAuthorized(KeepAdd{Purpose: purpose, Release: keepFilm()}))
 				flushClaims(t, s.claims)
+				s.cleanups.Wait()
+				flushClaims(t, s.claims)
 				s.Close()
-				if f.adds.Load() != 1 || f.removes.Load() != 1 || !r.Sent || r.ItemID != "77" || !errors.Is(err, core.ErrNotCached) {
+				if f.adds.Load() != 1 || f.removes.Load() != 1 || !r.Sent || r.ItemID != "77" || r.Origin != originCreated || r.Proof != tc.proof || !errors.Is(err, core.ErrNotCached) {
 					t.Fatalf("cached-only trial: %d adds, %d removes, receipt %+v, %v", f.adds.Load(), f.removes.Load(), r, err)
 				}
 			})
@@ -810,12 +811,19 @@ func TestKeepCachedOnlyTrialRemoved(t *testing.T) {
 	}
 }
 
-// A cached-only TorBox add whose own item fails is removed as an uncached
-// trial, by the same rule; the receipt says failed.
-func TestKeepTorBoxFailedTrialRemoved(t *testing.T) {
+// A recent TorBox item that did not become ready may belong to another
+// app. Keep the item and report it as pending.
+func TestKeepTorBoxFailedTrialRetained(t *testing.T) {
 	keepWaitForClaims(t)
 	f := newLifecycle(t, "torbox", "cleanup")
 	intercept(t, f, func(w http.ResponseWriter, r *http.Request) bool {
+		if r.Method == http.MethodPost && r.URL.Path == "/torrents/createtorrent" {
+			if err := r.ParseMultipartForm(1 << 20); err != nil {
+				t.Errorf("decode TorBox create: %v", err)
+			} else if _, queued := r.MultipartForm.Value["as_queued"]; queued || r.FormValue("add_only_if_cached") != "true" {
+				t.Error("the TorBox create was not cached-only")
+			}
+		}
 		if r.URL.Path == "/torrents/mylist" && r.URL.Query().Get("id") == "77" {
 			tbOK(w, tbItem(f, "77", "error", false, false, `[]`))
 			return true
@@ -826,7 +834,7 @@ func TestKeepTorBoxFailedTrialRemoved(t *testing.T) {
 	r, err := s.AcquireForKeep(t.Context(), s.active()[0].config().ID, keepAuthorized(KeepAdd{Purpose: KeepPurposeNew, Release: keepFilm()}))
 	flushClaims(t, s.claims)
 	s.Close()
-	if f.adds.Load() != 1 || f.removes.Load() != 1 || r.Outcome != KeepFailed || r.ItemID != "77" || !errors.Is(err, core.ErrNotCached) {
+	if f.adds.Load() != 1 || f.removes.Load() != 0 || !r.Sent || r.Outcome != KeepPending || r.ItemID != "77" || r.Proof != proofPartial || !errors.Is(err, core.ErrNotCached) {
 		t.Fatalf("failed cached-only trial: %d adds, %d removes, receipt %+v, %v", f.adds.Load(), f.removes.Load(), r, err)
 	}
 }

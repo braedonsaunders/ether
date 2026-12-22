@@ -15,7 +15,7 @@ import {
 } from "react";
 import { ChevronDown } from "lucide-react";
 import { useLocation, useNavigate } from "react-router-dom";
-import { PageTabBar } from "../../components/layout";
+import { HeaderTabs } from "../../components/PageHeader";
 import {
   Alert,
   AlertDescription,
@@ -461,17 +461,19 @@ export default function Me() {
                 {t("Sign out")}
               </Button>
             </div>
-            <div onKeyDown={moveTabFocus}>
-              <PageTabBar
-                tabs={tabs}
-                active={activeTab.key}
-                ariaLabel={t("Viewer portal")}
-                onSelect={(key) => {
-                  if (key === activeTab.key) return;
-                  void navigate({
-                    pathname: `/me/${key}`,
-                    search: location.search,
-                  });
+            <div className="flex min-h-11 py-2.5 sm:py-3" onKeyDown={moveTabFocus}>
+              <HeaderTabs
+                set={{
+                  tabs,
+                  active: activeTab.key,
+                  ariaLabel: t("Viewer portal"),
+                  onSelect: (key) => {
+                    if (key === activeTab.key) return;
+                    void navigate({
+                      pathname: `/me/${key}`,
+                      search: location.search,
+                    });
+                  },
                 }}
               />
             </div>

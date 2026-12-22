@@ -218,12 +218,14 @@ func (im *Images) recordVaultUse(ctx context.Context, key string) {
 		// and the next request for this image asks again.
 		select {
 		case im.vault.keeps <- hash:
+			im.vault.markDirty()
 		default:
 		}
 		return
 	}
 	select {
 	case im.vault.touches <- hash:
+		im.vault.markDirty()
 	default:
 	}
 }

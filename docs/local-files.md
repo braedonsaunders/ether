@@ -108,25 +108,21 @@ use **Sources → More actions → Link folder…** to allow that target folder.
 For links using different paths in Sonarr or Radarr and Ether, configure the
 mount paths on the Arr connection as well.
 
-Through v0.4.2-beta.4, Ether lists files and checks details such as size and
-last change time. For a new or changed video, disc image, or `.strm` file, it
-can open the file and read a small sample to recognize it if it moves. It
-reads up to 16 KiB each from the start, middle, and end of a larger file, or
-the whole file if it is 48 KiB or smaller. Ether also runs a bounded
-background pass with ffprobe on eligible new or changed videos and disc
-folders to learn things like running time and available tracks. Ether checks
-the main feature of an ISO during playback. A mount can fetch data from its
+Ether adds ordinary video files on network and virtual mounts it recognizes from
+the folder listing and file details, and looks inside a file when you first play
+it. It can still read a small sample to check whether a file has moved, and read
+small metadata files such as NFOs for matching. A mount can fetch data from its
 provider to serve these reads.
 
-From v0.4.2-beta.5, Ether adds ordinary video files on recognized network and
-virtual mounts from the folder listing and file details, and probes a file
-when you first play it. Ether can still read a sample when it needs to check
-a possible move, and read small metadata files such as NFOs for matching.
+On other folders, Ether opens a new or changed video, disc image, or `.strm`
+file and reads a small sample to recognize it if it moves: up to 16 KiB each
+from the start, middle, and end, or the whole file if it is 48 KiB or smaller.
+A background pass with ffprobe also learns things like running time and
+available tracks.
 
 ## Put folders and catalogue sources in one library
 
-From v0.4.2-beta.3, an eligible movie or TV library can combine folders and
-catalogue sources. Open the library's **Sources** tab and select **Add
+A movie or TV library can combine folders and catalogue sources. Open the library's **Sources** tab and select **Add
 source**. Choose **Folder on this server** and **Add folder**, or choose a
 compatible catalogue source and select **Save**. For example, you can add
 your movie folder to a library that already uses a movie catalogue. Libraries

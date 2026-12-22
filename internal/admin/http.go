@@ -178,7 +178,7 @@ func csrfOK(r *http.Request) bool {
 			return true
 		}
 		// Console file uploads can post multipart from a same-origin page.
-		if (prerollVideoUpload(r.URL.Path) || onairUpload(r.URL.Path) || r.URL.Path == "/api/cache/vault/import" || pluginPackageUpload(r.URL.Path) || r.URL.Path == "/api/releases/nzb" || r.URL.Path == "/api/vela/skins" || r.URL.Path == "/api/frontends/vela/wordmark" || r.URL.Path == "/api/frontends/vela/icon") && strings.EqualFold(ct, "multipart/form-data") {
+		if (prerollVideoUpload(r.URL.Path) || onairUpload(r.URL.Path) || r.URL.Path == "/api/cache/vault/import" || pluginPackageUpload(r.URL.Path) || manualArtworkUpload(r.URL.Path) || r.URL.Path == "/api/releases/nzb" || r.URL.Path == "/api/vela/skins" || r.URL.Path == "/api/frontends/vela/wordmark" || r.URL.Path == "/api/frontends/vela/icon") && strings.EqualFold(ct, "multipart/form-data") {
 			return true
 		}
 	}

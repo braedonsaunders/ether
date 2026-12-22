@@ -54,6 +54,53 @@ func LookupRelease(ctx context.Context, db *sql.DB, part int64) (core.RatingKey,
 	return key, release, err == nil
 }
 
+// Unpublished returns the releases in ids that have no Part row for key
+// yet, in their order and without repeats. It only reads, so a caller can
+// skip the writer when every release is already published.
+func Unpublished(ctx context.Context, db *sql.DB, key core.RatingKey, ids []string) ([]string, error) {
+	if !key.Valid() || len(ids) == 0 {
+		return nil, nil
+	}
+	known := make(map[string]bool, len(ids))
+	for chunk := range store.Chunks(ids, 200) {
+		args := make([]any, 0, len(chunk)+1)
+		args = append(args, key)
+		for _, id := range chunk {
+			if id != "" {
+				args = append(args, id)
+			}
+		}
+		if len(args) == 1 {
+			continue
+		}
+		rows, err := db.QueryContext(ctx, `SELECT release_id FROM plex_release_parts WHERE rating_key=? AND release_id IN (`+
+			strings.TrimSuffix(strings.Repeat("?,", len(args)-1), ",")+`)`, args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			known[id] = true
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+	}
+	var missing []string
+	for _, id := range ids {
+		if id != "" && !known[id] {
+			known[id] = true
+			missing = append(missing, id)
+		}
+	}
+	return missing, nil
+}
+
 // Publish releases alongside their cache entries. Repeated publication keeps
 // the original row number across source refreshes, nodes and restarts.
 func Publish(ctx context.Context, db interface {

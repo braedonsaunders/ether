@@ -56,7 +56,7 @@ func (s *Service) searchCatalogueSnapshot(ctx context.Context, sp core.Collectio
 	in := newInterner()
 	ec := &evalCtx{now: now}
 	for _, kind := range kindsFor(sp.MediaType) {
-		items, err := s.idx.mirror.SnapshotCandidates(ctx, coreType(kind), order, desc, perType, now, genres, yearFrom, yearTo)
+		items, err := s.mirror.SnapshotCandidates(ctx, coreType(kind), order, desc, perType, now, genres, yearFrom, yearTo)
 		if err != nil {
 			return nil, err
 		}

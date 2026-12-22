@@ -61,6 +61,7 @@ const (
 	ultraBlurWorkers     = 2
 	ultraBlurQueueLen    = 512
 	ultraBlurDBQueryTime = 2 * time.Second
+	ultraBlurColumns     = "key,backdrop,top_left,top_right,bottom_right,bottom_left"
 )
 
 type ultraBlurEntry struct {
@@ -100,14 +101,22 @@ func NewPaletteCache(db *sql.DB, submit func(string, func(context.Context)) bool
 	return &PaletteCache{db: db, submit: submit, now: now, log: log, compute: compute, items: lru.New(lru.Options[core.RatingKey, []ultraBlurEntry]{MaxEntries: ultraBlurEntries})}
 }
 
-// lookup returns the colours of key's backdrop path, or nil when they are
-// not known yet (scheduling their computation).
+// Lookup returns the known colours of key's backdrop path, or nil. It is a
+// read: a listing that shows the title never computes its colours.
 func (c *PaletteCache) Lookup(key core.RatingKey, path string) *Palette {
-	return c.LookupPluginArtwork(key, path, "")
+	return c.LookupPluginArtwork(key, path, "", false)
 }
 
-// LookupPluginArtwork carries the projected item identity into the queued fetch.
-func (c *PaletteCache) LookupPluginArtwork(key core.RatingKey, path, pluginID string) *Palette {
+// Request returns the colours of key's backdrop path, computing them in the
+// background when they are not known. Only a client asking for them (the
+// colours themselves, the backdrop image, or the title's detail page) does.
+func (c *PaletteCache) Request(key core.RatingKey, path string) *Palette {
+	return c.LookupPluginArtwork(key, path, "", true)
+}
+
+// LookupPluginArtwork carries the projected item identity into a requested
+// computation; request reports whether a client asked for the colours.
+func (c *PaletteCache) LookupPluginArtwork(key core.RatingKey, path, pluginID string, request bool) *Palette {
 	if path == "" || key == 0 {
 		return nil
 	}
@@ -130,7 +139,9 @@ func (c *PaletteCache) LookupPluginArtwork(key core.RatingKey, path, pluginID st
 		}
 	}
 	c.mu.Unlock()
-	c.schedule(key, path, pluginID)
+	if request {
+		c.schedule(key, path, pluginID)
+	}
 	return nil
 }
 
@@ -141,14 +152,21 @@ type paletteSource struct {
 	path string
 }
 
+// listPalette returns the known colours a listing shows: the page's stored
+// colours when the page read them, else memory, else the stored row. It
+// never computes colours.
 func (c *PaletteCache) listPalette(ctx context.Context, key core.RatingKey, path string) *Palette {
-	if !frontend.CalendarArtwork(ctx) {
-		return c.Lookup(key, path)
-	}
 	if palettes, ok := ctx.Value(storedPalettePageKey{}).(map[paletteSource]*Palette); ok {
 		return palettes[paletteSource{key, path}]
 	}
+	if colors := c.Lookup(key, path); colors != nil {
+		return colors
+	}
+	if key.IsPluginKey() {
+		return nil
+	}
 	if colors, ok := c.loadOne(ctx, key, path); ok {
+		c.set(key, path, &colors)
 		return &colors
 	}
 	return nil
@@ -158,6 +176,7 @@ func (c *PaletteCache) listPalette(ctx context.Context, key core.RatingKey, path
 func (c *PaletteCache) withStoredPalettePage(ctx context.Context, titles []core.Title) context.Context {
 	out := make(map[paletteSource]*Palette)
 	var missing []core.RatingKey
+	missingKeys := make(map[core.RatingKey]struct{})
 	c.mu.Lock()
 	for _, title := range titles {
 		if !ultraBlurType(title.Type) || title.BackdropPath == "" {
@@ -166,17 +185,18 @@ func (c *PaletteCache) withStoredPalettePage(ctx context.Context, titles []core.
 		entries, _ := c.items.Peek(title.Key)
 		if i := palettePathIndex(entries, title.BackdropPath); i >= 0 && entries[i].colors != nil {
 			out[paletteSource{title.Key, title.BackdropPath}] = entries[i].colors
-		} else {
+		} else if _, seen := missingKeys[title.Key]; !seen {
+			// One durable key read returns every saved backdrop for that title.
+			missingKeys[title.Key] = struct{}{}
 			missing = append(missing, title.Key)
 		}
 	}
 	c.mu.Unlock()
 	if len(missing) > 0 && c.db != nil {
-		keys, arg := store.IntegerKeyRows(store.DialectOf(c.db), missing)
+		query, arg := store.IntegerKeyLookup(store.DialectOf(c.db), missing, "plex_ultrablur", "key", ultraBlurColumns)
 		qctx, cancel := context.WithTimeout(ctx, ultraBlurDBQueryTime)
 		defer cancel()
-		rows, err := c.db.QueryContext(qctx, `SELECT key,backdrop,top_left,top_right,bottom_right,bottom_left
-			FROM plex_ultrablur WHERE key IN (`+keys+`)`, arg)
+		rows, err := c.db.QueryContext(qctx, query, arg)
 		if err == nil {
 			defer rows.Close()
 			for rows.Next() {
@@ -309,8 +329,8 @@ func (c *PaletteCache) preloadPage(ctx context.Context, wants []PaletteWant) err
 	if len(ids) == 0 {
 		return nil
 	}
-	source, arg := store.IntegerKeyRows(store.DialectOf(c.db), ids)
-	rows, err := c.db.QueryContext(ctx, `SELECT key, backdrop, top_left, top_right, bottom_right, bottom_left FROM plex_ultrablur WHERE key IN (`+source+`)`, arg)
+	query, arg := store.IntegerKeyLookup(store.DialectOf(c.db), ids, "plex_ultrablur", "key", ultraBlurColumns)
+	rows, err := c.db.QueryContext(ctx, query, arg)
 	if err != nil {
 		return err
 	}

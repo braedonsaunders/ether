@@ -163,15 +163,16 @@ func traceRanks(tr Trace) (ranks, sameAs []int) {
 		if i == 0 && tr.rankedLead != nil {
 			c = *tr.rankedLead
 		}
-		if !valid(c.trace) {
+		row := c.trace + tr.rankedOffset
+		if !valid(row) {
 			continue
 		}
-		if ranks[c.trace] == 0 {
-			ranks[c.trace] = i + 1
+		if ranks[row] == 0 {
+			ranks[row] = i + 1
 		}
 		for _, m := range c.fallbacks {
-			if valid(m.trace) && m.trace != c.trace && sameAs[m.trace] == 0 {
-				sameAs[m.trace] = c.trace + 1
+			if same := m.trace + tr.rankedOffset; valid(same) && same != row && sameAs[same] == 0 {
+				sameAs[same] = row + 1
 			}
 		}
 	}

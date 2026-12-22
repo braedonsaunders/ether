@@ -159,13 +159,18 @@ function ViewerLibraries({
  */
 export function ViewerAccountSync({ viewer }: { viewer: Viewer }) {
   const id = viewer.id;
+  const plexEnabledAtBoot = useAppOptional()?.boot.plexEnabled !== false;
   const config = useAsync(() => api.getConfig(), []);
+  const frontends = config.data?.frontends;
+  // The Apps page can toggle Plex without refreshing the console bootstrap.
+  const plexEnabled =
+    !config.loading && (frontends ? frontends.plex?.enabled === true : plexEnabledAtBoot);
   const trakt = config.data?.trakt;
   const simkl = config.data?.simkl;
   const mdblist = config.data?.mdblist;
   return (
     <div className="space-y-6">
-      <PlexWatchSync viewerId={id} plexId={viewer.plexId} />
+      <PlexWatchSync viewerId={id} plexId={viewer.plexId} plexEnabled={plexEnabled} />
       {config.data ? (
         <>
           <ViewerTrakt viewerId={id} ready={Boolean(trakt?.enabled && trakt.clientId.trim())} />

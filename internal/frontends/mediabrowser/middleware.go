@@ -154,6 +154,8 @@ func (i *instance) routeMiddleware(rt route.Route, next http.Handler) http.Handl
 			r = r.WithContext(reqmemo.WithPageSnapshot(r.Context()))
 		} else if (r.Method == http.MethodGet || r.Method == http.MethodHead) && !reqmemo.Active(r.Context()) {
 			r = r.WithContext(reqmemo.With(r.Context()))
+			w = reqmemo.Writer(r.Context(), w)
+			defer reqmemo.End(r.Context())
 		}
 		if trace := playbackRequestTrace(rt, r); trace != "" {
 			r = r.WithContext(frontend.WithPlaybackRequestTrace(r.Context(), trace))

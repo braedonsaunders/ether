@@ -42,10 +42,13 @@ var sectionScopes = map[string]Scope{
 	"trakt":           Shared,
 	"simkl":           Shared,
 	"mdblist":         Shared,
+	"mediux":          Shared,
 	"plexServers":     Shared,
 	"openSubtitles":   Shared,
 	"subdl":           Shared,
 	"subsource":       Shared,
+	"napisy24":        Shared,
+	"napiprojekt":     Shared,
 	"llm":             Shared,
 	"updates":         Shared, // incl. maxDrain: every node drains the same way
 	"markers":         Shared,
@@ -146,6 +149,7 @@ var mixedSections = map[string]map[string]Scope{
 		"preloadContent":           Local,
 		"preloadHouseholdWeight":   Local,
 		"preloadHouseholdScope":    Local,
+		"preloadHouseholdViewers":  Local,
 		"preloadEpisodesAhead":     Local,
 		"preloadHistoryDays":       Local,
 		"retentionDays":            Local,
@@ -174,6 +178,7 @@ var mixedSections = map[string]map[string]Scope{
 		"tempDir":                Local,
 		"pauseReleaseMinutes":    Local,
 		"maxTranscodes":          Local, // sized to this node's hardware
+		"automaticLimitMigrated": Local, // whether maxTranscodes was upgraded here
 		"acceptRemoteTranscodes": Local,
 		"remoteMaxBitrateKbps":   Shared,
 		"remoteUploadBudgetKbps": Shared,

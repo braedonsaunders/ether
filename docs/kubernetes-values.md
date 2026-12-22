@@ -5,7 +5,7 @@ Every supported global value is listed below. Kubernetes-native objects accept t
 | Value | Default | Purpose |
 | --- | --- | --- |
 | `image.repository` | `"ghcr.io/braedonsaunders/ether"` | Container registry/repository. |
-| `image.tag` | `"0.3.5"` | Explicit runtime version, ignored when digest is set. |
+| `image.tag` | `""` | Runtime version, ignored when digest is set. Empty uses the version in `Chart.yaml`. |
 | `image.digest` | `""` | Optional immutable sha256 digest. |
 | `image.pullPolicy` | `"IfNotPresent"` | Always, IfNotPresent or Never. |
 | `imagePullSecrets` | `[]` | Existing registry Secret references. |

@@ -70,7 +70,7 @@ func DisableRetiredPlugin(ctx context.Context, db *sql.DB, bus clusterbus.Bus, i
 }
 
 // hostAccess returns a read-only snapshot. The lock covers the cache only.
-// Record and grants are always loaded together in a single statement.
+// Record, grants and backfill status are read from the same database snapshot.
 func (s *storage) hostAccess(ctx context.Context, id string) (Record, Grants, error) {
 	if err := ctx.Err(); err != nil {
 		return Record{}, Grants{}, err
@@ -93,9 +93,11 @@ func (s *storage) hostAccess(ctx context.Context, id string) (Record, Grants, er
 	}
 
 	var raw string
+	var backfillReady bool
 	row, err := scanRawPluginRow(s.db.QueryRowContext(ctx, `SELECT `+pluginRecordCols+`, COALESCE(
-   (SELECT grants FROM plugins_grants WHERE plugin=plugins_installed.id), '{}')
-   FROM plugins_installed WHERE id=?`, id), &raw)
+   (SELECT grants FROM plugins_grants WHERE plugin=plugins_installed.id), '{}'),
+   EXISTS(SELECT 1 FROM schema_migrations WHERE component=? AND version=1)
+   FROM plugins_installed WHERE id=?`, publicIPGrantsBackfill, id), &raw, &backfillReady)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Record{}, Grants{}, ErrNotFound
 	}
@@ -112,6 +114,9 @@ func (s *storage) hostAccess(ctx context.Context, id string) (Record, Grants, er
 	var g Grants
 	if err := json.Unmarshal([]byte(raw), &g); err != nil {
 		return Record{}, Grants{}, err
+	}
+	if !backfillReady {
+		keepDeclaredPublicIPGrants(r.Manifest, &g)
 	}
 
 	s.hostAccessMu.Lock()

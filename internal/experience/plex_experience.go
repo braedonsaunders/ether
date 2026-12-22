@@ -45,19 +45,24 @@ func (s *Service) NewEpisodeBatch(o frontend.EpisodeBatchOptions) frontend.Episo
 	return b
 }
 func (*Service) NewContinueDeck(o frontend.ContinueDeckOptions) frontend.ContinueDeck {
-	return &ContinueDeck{LoadStoredHome: o.LoadStoredHome, Load: o.Load, PrepareOrder: o.PrepareOrder, Order: o.Order, Hydrate: o.Hydrate, Unavailable: o.Unavailable, PrepareAvailability: o.PrepareAvailability, Fallback: o.Fallback}
+	return &ContinueDeck{LoadStoredHome: o.LoadStoredHome, Load: o.Load, PrepareOrder: o.PrepareOrder, Order: o.Order, Hydrate: o.Hydrate, Unavailable: o.Unavailable, PrepareAvailability: o.PrepareAvailability, PrepareFallback: o.PrepareFallback, Fallback: o.Fallback}
 }
 func (s *Service) NewContinue(o frontend.ContinueOptions) frontend.Continue {
 	c := Continue{
 		IndexedHome: o.IndexedHome, ownedEpisodeSources: s.ownedEpisodeSources,
-		ShowOnDeck: o.ShowOnDeck, PrepareShowOnDeck: o.PrepareShowOnDeck, PrefetchTitles: o.PrefetchTitles,
+		ShowOnDeck: o.ShowOnDeck, WithOnDeckContext: o.WithOnDeckContext, PrepareShowOnDeck: o.PrepareShowOnDeck, PrefetchTitles: o.PrefetchTitles,
 		Filter: o.Filter, State: o.State, Now: o.Now, Grandchildren: o.Grandchildren,
 		NextEpisode: o.NextEpisode, NextEpisodes: o.NextEpisodes, Visible: o.Visible, Listed: o.Listed, PrepareVisibility: o.PrepareVisibility, PreloadRatings: o.PreloadRatings,
 		SameDayUnavailable: o.SameDayUnavailable, PrepareAvailability: o.PrepareAvailability, GetTitles: o.GetTitles, SectionAllowed: o.SectionAllowed,
-		OnError: o.OnError, FavoriteShows: o.FavoriteShows, Unrestricted: o.Unrestricted,
+		OnError: o.OnError, FavoriteShowsFor: o.FavoriteShowsFor, Unrestricted: o.Unrestricted,
 	}
 	if o.EpisodeOrder != nil {
 		c.EpisodeOrder = o.EpisodeOrder
+	}
+	if source, ok := s.d.Catalog.(interface {
+		ContinueAnchorShows(context.Context, []core.RatingKey) (map[core.RatingKey]core.RatingKey, error)
+	}); ok {
+		c.continueAnchorShows = source.ContinueAnchorShows
 	}
 	return c
 }
@@ -154,8 +159,8 @@ func (s *Service) RecommenderSource() core.Recommender {
 }
 func (s *Service) VibeSearchSource() frontend.VibeSearcher { return s.d.VibeSearch }
 func (s *Service) SearchSources() frontend.SearchSources   { return s.d.SearchSources }
-func (s *Service) FavoriteShowsFunc() func(context.Context, *core.User) (map[core.RatingKey]bool, error) {
-	return s.d.FavoriteShows
+func (s *Service) FavoriteShowsForFunc() func(context.Context, *core.User, []core.RatingKey) (map[core.RatingKey]bool, error) {
+	return s.d.FavoriteShowsFor
 }
 func (s *Service) FilterAvailableFunc() func(context.Context, []core.Title) []core.Title {
 	if s.d.FilterAvailable != nil {

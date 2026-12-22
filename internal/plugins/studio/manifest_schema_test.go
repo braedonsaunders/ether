@@ -69,6 +69,10 @@ func schemaType(typ reflect.Type) map[string]any {
 			props["media"] = map[string]any{"enum": []string{"video", "music", "audiobook", "book", "podcast", "photo"}}
 		case reflect.TypeFor[plugins.KindField]():
 			props["type"] = map[string]any{"enum": []string{"string", "int", "float", "bool", "date", "duration", "enum", "strings", "people"}}
+			props["facetValues"] = map[string]any{
+				"type": "array", "items": map[string]any{"type": "string"},
+				"minItems": 1, "maxItems": plugins.MaxKindFacetValues, "uniqueItems": true,
+			}
 		case reflect.TypeFor[plugins.KindLibraryDecl]():
 			props["card"] = map[string]any{"enum": []string{"poster", "landscape", "square"}}
 			props["dateDisplay"] = map[string]any{"enum": []string{"year", "date"}}

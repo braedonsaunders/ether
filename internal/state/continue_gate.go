@@ -67,6 +67,10 @@ func init() {
 	// order, so the page follows the viewer's history, not the library
 	// (#405). view_count>0 keeps unplayed rows out of the index entirely.
 	store.Register("state_watch_played", 1, `CREATE INDEX state_watch_played ON state_watch(user_id,last_viewed_at DESC,rating_key) WHERE view_count>0;`)
+	// PostgreSQL: state_watch_played is the same index as state_watch_completed_date_desc (SQLite pins that one by name); every write
+	// to the table kept both. PostgreSQL takes no index hints, so it goes,
+	// concurrently and after the server listens on a populated database.
+	store.RegisterPostgresIndexDrop("state_watch_played", 2, "state_watch_played")
 }
 
 // RecentlyViewedSettings reads a bounded viewer prefix in settings-write order.

@@ -667,6 +667,9 @@ func ownerResult(w http.ResponseWriter, v any, err error, languages ...string) {
 		if errors.Is(err, errStreamDestination) {
 			detail := frontend.DiagnoseLiveTV("tune", err, languages...)
 			errBody["code"], errBody["message"] = detail.Code, detail.Message
+			if detail.PlaybackCDN {
+				errBody["message"] = frontend.LiveTVPlaybackCDNDeniedMessage(detail.BlockedHost, languages...)
+			}
 		}
 		var message string
 		switch {

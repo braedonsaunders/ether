@@ -30,7 +30,10 @@ type shelfReadCell struct {
 // shelfIndexRead is what a request knows about one policy's part of the
 // index: whether it is complete, and the cells the viewer may see now.
 type shelfIndexRead struct {
-	ready     bool
+	ready bool
+	// building: the index is not ready, and work that is running or queued
+	// makes it ready.
+	building  bool
 	plan      shelfPlan
 	planSince int64
 	built     int64
@@ -50,13 +53,15 @@ type shelfSeek struct {
 // row out.
 type shelfAdmissionRead struct {
 	served bool
-	cells  []shelfReadCell
-	seeks  []shelfSeek // nil: read the entries
-	index  string      // the entry index that keeps the order
-	part   string      // the term that selects that index's part of the entries
-	ord    int         // the posting order
-	column string
-	order  string
+	// building: a home page leaves this shelf out until the index is built.
+	building bool
+	cells    []shelfReadCell
+	seeks    []shelfSeek // nil: read the entries
+	index    string      // the entry index that keeps the order
+	part     string      // the term that selects that index's part of the entries
+	ord      int         // the posting order
+	column   string
+	order    string
 
 	// Cells at these levels hold movies only, and the viewer sees a movie
 	// only inside the release window.
@@ -121,6 +126,7 @@ func (s *Service) readShelfIndex(ctx context.Context, library core.LibraryID, pr
 		LEFT JOIN plugin_shelf_policy p ON p.library_id=l.library_id AND p.program_hash=?
 		WHERE l.library_id=?`, program.hash, library).Scan(&policy, &since, &read.built, &epoch, &read.planSince, &plan, &marked)
 	if err == sql.ErrNoRows {
+		read.building = s.publishShelves(library)
 		return read, nil
 	}
 	if err != nil {
@@ -131,6 +137,9 @@ func (s *Service) readShelfIndex(ctx context.Context, library core.LibraryID, pr
 		// nothing, and a library that is already queued keeps its place.
 		s.submitShelfWork(library)
 	}
+	// A policy newer than the last pass is complete when the pass that is
+	// due ends, unless that pass keeps failing.
+	read.building = policy.Valid && since.Int64 > read.built && !store.OnlineWorkFailing(s.db, shelfWorkKey(library))
 	if marked || !policy.Valid || since.Int64 > read.built {
 		return read, nil
 	}
@@ -165,6 +174,36 @@ func (s *Service) readShelfIndex(ctx context.Context, library core.LibraryID, pr
 	}
 	read.ready = true
 	return read, nil
+}
+
+// publishShelves starts publishing a library nothing has published shelf
+// policies for, once per process, and reports whether that is still under
+// way. Home work settles when it ends: what it published is then read as an
+// index being built, and a library it could not publish by the exact
+// predicate.
+func (s *Service) publishShelves(library core.LibraryID) bool {
+	if s.shelfPublish == nil {
+		return false
+	}
+	s.shelfPublishMu.Lock()
+	defer s.shelfPublishMu.Unlock()
+	if finished, started := s.shelfPublished[library]; started {
+		return !finished
+	}
+	if s.shelfPublished == nil {
+		s.shelfPublished = make(map[core.LibraryID]bool)
+	}
+	s.shelfPublished[library] = false
+	if !s.shelfPublish(library, func() {
+		s.shelfPublishMu.Lock()
+		s.shelfPublished[library] = true
+		s.shelfPublishMu.Unlock()
+		core.HomeWorkSettled()
+	}) {
+		s.shelfPublished[library] = true
+		return false
+	}
+	return true
 }
 
 // shelfEntryIndex names the entry index that keeps an order, and the term
@@ -208,7 +247,7 @@ func shelfMovieOnly(types map[core.MediaType][]string, level string) bool {
 // it does for a viewer nobody has published.
 func (s *Service) shelfAdmissionForBrowse(ctx context.Context, q BrowseQuery, rank TitleRankPolicy, level, col string, desc bool) (shelfAdmissionRead, error) {
 	var none shelfAdmissionRead
-	if q.ParentRef != "" || q.MemberRefs != nil || q.Hidden || q.Offset > 0 || q.seek {
+	if q.ParentRef != "" || q.MemberRefs != nil || q.shelfRefs != nil || q.Hidden || q.Offset > 0 || q.seek {
 		return none, nil
 	}
 	var wanted []string
@@ -229,8 +268,15 @@ func (s *Service) shelfAdmissionForBrowse(ctx context.Context, q BrowseQuery, ra
 	}
 	d := store.DialectOf(s.db)
 	index, err := s.shelfIndex(ctx, q.LibraryID, shelfStaticProgram(d, rank))
-	if err != nil || !index.ready {
+	if err != nil {
 		return none, err
+	}
+	if !index.ready {
+		// The exact predicate reads every item that passes the page's
+		// filter, so its cost follows the library. A home page leaves the
+		// shelf out while the index is built and is rebuilt when it is.
+		none.building = index.building && core.HomeWorkObserved(ctx)
+		return none, nil
 	}
 	// A collection view has an entry for each of its members, whatever the
 	// member's level. A library has entries at the levels of its plan.

@@ -291,8 +291,14 @@ func snapshotPacks(ctx context.Context, src, stage, dir string, shared bool, ind
 	}
 	refs := make(map[packVersion]companion)
 	for _, snap := range snaps {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
 		path := filepath.Join(dir, snap.Name)
 		_ = priorPacks(path, func(ref packRef) error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			key := packVersion{ref.Name, ref.Size}
 			if _, ok := refs[key]; !ok {
 				refs[key] = companion{ref: ref, dir: path + ".packs"}

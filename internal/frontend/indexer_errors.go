@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -116,7 +117,12 @@ func PlaybackSourceProblem(err error, languages ...string) (code string, status 
 	var picked *core.PickedVersionError
 	var limit *core.ServerStreamLimitError
 	var uncached *core.UncachedError
+	var recording *core.RecordingNodeOfflineError
 	switch {
+	case errors.As(err, &recording):
+		message := core.RecordingNodeOfflineMessage
+		fallback := strings.ReplaceAll(message, "{node}", recording.Node)
+		return "recording_unavailable", http.StatusServiceUnavailable, rowtext.Template(message, "node", recording.Node).Render(rowtext.Locale(languages...), fallback)
 	case errors.Is(err, core.ErrSourceAuth):
 		return "playback_unavailable", http.StatusServiceUnavailable, text.unavailable
 	case errors.Is(err, core.ErrUnreleased):

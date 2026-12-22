@@ -3,12 +3,14 @@ package collections
 import (
 	"cmp"
 	"context"
+	"fmt"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/reqmemo"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -61,7 +63,50 @@ func (s *Service) CollectionReadHeaders(ctx context.Context, user *core.User, ke
 	return s.collectionCardHeaders(ctx, user, keys, true, count)
 }
 
+// collectionCardHeaders proves each card once per read request. A Home
+// authorizes its rows before the layout, after it and again for artwork, and
+// every proof reads the catalogue, so a page of collections asked for the same
+// cards several times over.
 func (s *Service) collectionCardHeaders(ctx context.Context, user *core.User, keys []core.RatingKey, extended, exactCount bool) (map[core.RatingKey]*core.Collection, error) {
+	if user == nil || !reqmemo.Active(ctx) {
+		return s.readCollectionCardHeaders(ctx, user, keys, extended, exactCount)
+	}
+	prefix := fmt.Sprintf("collections:card:%p:%d:%t:%t:%t:", s, user.ID, user.IsOwner, extended, exactCount)
+	out := make(map[core.RatingKey]*core.Collection, len(keys))
+	// Callers may adjust a card they were given, so each gets its own copy.
+	add := func(key core.RatingKey, card *core.Collection) {
+		if card != nil {
+			own := *card
+			out[key] = &own
+		}
+	}
+	missing := make([]core.RatingKey, 0, len(keys))
+	for _, key := range keys {
+		if card, ok := reqmemo.Lookup[*core.Collection](ctx, prefix+key.String()); ok {
+			add(key, card)
+		} else {
+			missing = append(missing, key)
+		}
+	}
+	if len(missing) == 0 {
+		return out, nil
+	}
+	read, err := s.readCollectionCardHeaders(ctx, user, missing, extended, exactCount)
+	if err != nil {
+		return nil, err
+	}
+	for _, key := range missing {
+		// A hidden or empty card is remembered as nil.
+		card, err := reqmemo.Do(ctx, prefix+key.String(), func() (*core.Collection, error) { return read[key], nil })
+		if err != nil {
+			return nil, err
+		}
+		add(key, card)
+	}
+	return out, nil
+}
+
+func (s *Service) readCollectionCardHeaders(ctx context.Context, user *core.User, keys []core.RatingKey, extended, exactCount bool) (map[core.RatingKey]*core.Collection, error) {
 	out := make(map[core.RatingKey]*core.Collection, len(keys))
 	byBase := make(map[core.RatingKey][]core.RatingKey, len(keys))
 	probe, ok := s.cat.(cardSampleSource)

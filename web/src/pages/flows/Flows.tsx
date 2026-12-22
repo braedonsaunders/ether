@@ -204,8 +204,7 @@ function FlowsHome({ tab }: { tab: TabKey }) {
           tabs={TABS}
           active={tab}
           tabHref={(key) => (key === "overview" ? "/flows" : `/flows/${key}`)}
-          actions={isPhone && tab === "overview" ? <StatsRangePicker compact /> : undefined}
-          tabActions={!isPhone && tab === "overview" ? <StatsRangePicker /> : undefined}
+          actions={tab === "overview" ? <StatsRangePicker compact={isPhone} /> : undefined}
           fit={tab === "overview" || tab === "list"}
         >
           {tab === "overview" ? (

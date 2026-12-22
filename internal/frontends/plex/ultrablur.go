@@ -19,14 +19,20 @@ func wirePalette(p frontend.ArtworkPalette) model.UltraBlurColors {
 	return model.UltraBlurColors{TopLeft: p.TopLeft, TopRight: p.TopRight, BottomLeft: p.BottomLeft, BottomRight: p.BottomRight}
 }
 
-func (s *Server) ultraBlurFor(key frontend.RatingKey, backdrop string, pluginID string) *model.UltraBlurColors {
+// ultraBlurFor returns key's known UltraBlur colours. request computes
+// missing ones in the background: only a client asking for the colours, the
+// backdrop, or the title's detail page does; a listing never does.
+func (s *Server) ultraBlurFor(key frontend.RatingKey, backdrop string, pluginID string, request bool) *model.UltraBlurColors {
 	if s.svc().ultra == nil || backdrop == "" {
 		return nil
 	}
 	var p *frontend.ArtworkPalette
-	if scoped, ok := s.svc().ultra.(frontend.PluginArtworkPaletteReader); ok && pluginID != "" {
-		p = scoped.LookupPluginArtwork(key, backdrop, pluginID)
-	} else {
+	switch scoped, ok := s.svc().ultra.(frontend.PluginArtworkPaletteReader); {
+	case ok && pluginID != "":
+		p = scoped.LookupPluginArtwork(key, backdrop, pluginID, request)
+	case request:
+		p = s.svc().ultra.Request(key, backdrop)
+	default:
 		p = s.svc().ultra.Lookup(key, backdrop)
 	}
 	if p == nil {
@@ -54,8 +60,8 @@ func ultraBlurType(t frontend.MediaType) bool {
 // handleUltraBlurColors answers GET /service(s)/ultrablur/colors?url=...
 // (Plex for Apple TV asks it for episode stills, which never get inline
 // colours). The url names a same-server image; the palette cache answers
-// cached colours immediately and schedules the compute otherwise, so the
-// request never waits on an image download.
+// known colours immediately and computes missing ones in the background, so
+// the request never waits on an image download.
 func (s *Server) handleUltraBlurColors(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	pr := FromContext(ctx)
@@ -74,7 +80,7 @@ func (s *Server) handleUltraBlurColors(w http.ResponseWriter, r *http.Request) {
 	}
 	mc := &model.MediaContainer{Size: 1}
 	if path := ultraBlurImagePath(t, element); path != "" {
-		mc.UltraBlurColors = s.ultraBlurFor(key, path, t.ItemRef.Plugin())
+		mc.UltraBlurColors = s.ultraBlurFor(key, path, t.ItemRef.Plugin(), true)
 	}
 	s.write(w, r, mc)
 }

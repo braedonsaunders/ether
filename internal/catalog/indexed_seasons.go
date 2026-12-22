@@ -1,6 +1,7 @@
 package catalog
 
 import (
+	"context"
 	"fmt"
 	"strconv"
 	"strings"
@@ -13,7 +14,7 @@ import (
 // indexedSeasonCoordinates selects the same show override and first matching
 // library default as readShowOrders. The coordinate join is a key lookup
 // inside the count/page predicate and never hydrates a child title.
-func (c *Catalog) indexedSeasonCoordinates(alias string, choices []core.IndexedEpisodeOrderChoice) (string, []any, error) {
+func (c *Catalog) indexedSeasonCoordinates(ctx context.Context, alias string, choices []core.IndexedEpisodeOrderChoice) (string, []any, error) {
 	show := alias + ".show_key"
 	if alias == "e" {
 		show = "COALESCE(NULLIF(e.show_key,0),CASE WHEN e.key>=4000000000000000 AND e.key<5000000000000000 THEN 2000000000000000+(e.key-4000000000000000)/10000000 END)"
@@ -28,7 +29,7 @@ func (c *Catalog) indexedSeasonCoordinates(alias string, choices []core.IndexedE
 		if order.Source == "" {
 			order = tmdbAired
 		}
-		where, bind, err := c.browseWhereForCandidates(membershipFilter(choice.Membership), true, browseAllTiers, c.config(), c.now().Unix(), false, true)
+		where, bind, err := c.browseWhereForCandidates(ctx, membershipFilter(choice.Membership), true, browseAllTiers, c.config(), c.now().Unix(), false, true)
 		if err != nil {
 			return "", nil, err
 		}
@@ -58,7 +59,7 @@ func (c *Catalog) indexedSeasonCoordinates(alias string, choices []core.IndexedE
 		" AND e.key>=4000000000000000+o.tmdb_id*10000000 AND e.key<4000000000010000+o.tmdb_id*10000000 THEN 0 END)) ", args, nil
 }
 
-func (c *Catalog) indexedSeasonCondition(alias string, policy *core.IndexedSeasonFilter) (string, []any, error) {
+func (c *Catalog) indexedSeasonCondition(ctx context.Context, alias string, policy *core.IndexedSeasonFilter) (string, []any, error) {
 	if policy == nil {
 		return "", nil, nil
 	}
@@ -92,7 +93,7 @@ func (c *Catalog) indexedSeasonCondition(alias string, policy *core.IndexedSeaso
 	}
 	if c.canProjectAlternateOrders() {
 		var err error
-		projection, positionArgs, err = c.indexedSeasonCoordinates(alias, policy.OrderChoices)
+		projection, positionArgs, err = c.indexedSeasonCoordinates(ctx, alias, policy.OrderChoices)
 		if err != nil {
 			return "", nil, err
 		}
@@ -157,7 +158,7 @@ func (c *Catalog) indexedSeasonCondition(alias string, policy *core.IndexedSeaso
 		query := "SELECT " + decision
 		args = append(args, values...)
 		if lib.Membership != nil {
-			where, values, err := c.browseWhereMode(membershipFilter(*lib.Membership), true)
+			where, values, err := c.browseWhereMode(ctx, membershipFilter(*lib.Membership), true)
 			if err != nil {
 				return "", nil, err
 			}

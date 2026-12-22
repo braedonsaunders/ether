@@ -112,8 +112,7 @@ func fixedSlotSelector(n int64) string {
 	return v.ID()
 }
 
-// Keep this order stable. A number identifies a language independently of
-// the viewer's preference order and the language detected in a source.
+// Append new languages at the end. Issued Part IDs encode these ordinals.
 var slotLanguageNames = []string{
 	"afrikaans", "albanian", "arabic", "bengali", "bosnian", "bulgarian", "catalan",
 	"chinese", "croatian", "czech", "danish", "dutch", "english", "estonian",
@@ -125,6 +124,7 @@ var slotLanguageNames = []string{
 	"romansh", "russian", "serbian", "slovak", "slovenian", "spanish",
 	"spanish-latino", "spanish-spain", "swedish", "tagalog", "tamil", "telugu",
 	"thai", "turkish", "ukrainian", "urdu", "vietnamese",
+	"french-france", "french-canada",
 }
 
 func languageSlotOrdinal(lang string) int64 {

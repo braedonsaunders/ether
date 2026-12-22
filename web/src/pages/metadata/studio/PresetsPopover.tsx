@@ -6,8 +6,8 @@ import { useLocale } from "../../../i18n/react";
 import { consoleImage, consoleImageNeedsFetch } from "../../../lib/api";
 import type { TitleCard } from "../../../lib/contract";
 import {
-  STUDIO_LOOKS,
   applyPresetById,
+  availableBuiltinPresets,
   detectPresetId,
   normalizeOverlays,
   previewURL,
@@ -188,7 +188,14 @@ export function PresetsPopover({
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState("");
 
-  const allPresets = useMemo(() => [...customPresets, ...STUDIO_LOOKS], [customPresets, locale]);
+  const builtinPresets = useMemo(
+    () => availableBuiltinPresets(customPresets),
+    [customPresets, locale],
+  );
+  const allPresets = useMemo(
+    () => [...customPresets, ...builtinPresets],
+    [customPresets, builtinPresets],
+  );
   const activeId = useMemo(
     () => detectPresetId(settings, allPresets),
     [settings, allPresets, locale],
@@ -224,11 +231,12 @@ export function PresetsPopover({
       }));
     return {
       custom: build(customPresets),
-      builtin: build(STUDIO_LOOKS),
+      builtin: build(builtinPresets),
     };
   }, [
     isOpen,
     customPresets,
+    builtinPresets,
     allPresets,
     titleKey,
     user,

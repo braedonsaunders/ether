@@ -3,6 +3,7 @@ package mediabrowser
 import (
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
@@ -164,6 +165,60 @@ func defaultFilePath(source map[string]any, key frontend.RatingKey, path string)
 		return path
 	}
 	return ""
+}
+
+// Warm only the source this page opens. Other rows are choices, and browse
+// estimates cannot identify a file to match with a provider subtitle.
+func (i *instance) warmListedSourceTracks(r *http.Request, scope frontend.VersionScope, d *frontend.ItemDetail, releaseID string) {
+	for n, version := range d.Versions {
+		if releaseID == "" {
+			if n != 0 || (len(d.Versions) > 1 && !frontend.IsAutoVersionSelector(version.ID)) {
+				return
+			}
+		} else if version.ID != releaseID && version.ReleaseID != releaseID {
+			continue
+		}
+		if streams := i.warmSourceTracks(r, scope, d, version.Media, version.ReleaseID, version.Display.ReleaseName, "", version.ETag); streams != nil {
+			d.Versions = slices.Clone(d.Versions)
+			d.Versions[n].Media.Streams = streams
+		}
+		return
+	}
+}
+
+func (i *instance) warmRankedSourceTracks(r *http.Request, scope frontend.VersionScope, d *frontend.ItemDetail, variants []frontend.ReleaseVariant, releaseID string) {
+	for n, variant := range variants {
+		if releaseID == "" && variant.Auto || releaseID != "" && !variant.Auto &&
+			(variant.ID == releaseID || variant.Release.ID == releaseID) {
+			if streams := i.warmSourceTracks(r, scope, d, variant.PlaybackFacts(), variant.Release.ID, frontend.ReleaseDisplayName(variant.Release), variant.Release.GUID, ""); streams != nil && !variant.Info.ExternalProbe {
+				variants[n].Info.Streams = streams
+			}
+			return
+		}
+	}
+}
+
+// warmSourceTracks returns the copy's tracks with the subtitles already
+// downloaded for it, numbered as playback numbers them, or nil without any.
+func (i *instance) warmSourceTracks(r *http.Request, scope frontend.VersionScope, d *frontend.ItemDetail, media frontend.MediaInfo, id, name, guid, revision string) []frontend.StreamInfo {
+	if i.host.Subtitles == nil || r.Method != http.MethodGet || (d.Title.Type != "movie" && d.Title.Type != "episode") ||
+		d.Unavailable != nil || (d.CanPlay != nil && !*d.CanPlay) || media.Estimated || media.StreamListIncomplete || media.Video() == nil ||
+		name == "" || (revision == "" && (id == "" || strings.HasPrefix(id, frontend.VersionSelectorPrefix))) {
+		return nil
+	}
+	// The shared projector can search while the page is open. The actual
+	// play session publishes a match with its own authorized URL.
+	info := frontend.ProjectSourceTracks(i.identityContext(r), i.host.Subtitles, frontend.SourceTrackRequest{
+		Access: frontend.SessionAccess{Viewer: scope.Viewer, Device: scope.Device, Protocol: scope.Protocol},
+		Title:  &d.Title, Media: media, ReleaseID: id, ReleaseName: name, ReleaseGUID: guid, SourceRevision: revision,
+	})
+	streams := slices.DeleteFunc(slices.Clone(info.Streams), func(st frontend.StreamInfo) bool {
+		return frontend.IsPreparedSourceTrack(st.ExternalURL)
+	})
+	if len(streams) == len(media.Streams) {
+		return nil
+	}
+	return streams
 }
 
 // completeDetailSources keeps the item-level tracks aligned with its default

@@ -13,6 +13,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/reqmemo"
 	"github.com/braedonsaunders/ether/internal/handles"
 	"github.com/braedonsaunders/ether/internal/handles/capability"
 	"github.com/braedonsaunders/ether/internal/store"
@@ -52,6 +53,7 @@ type ReceiptSubject struct {
 	Purpose    core.RowPurpose
 	Rank       int
 	Impression *core.NeutralImpression
+	delivered  bool // The server owns this delivery and never exposes its receipt.
 }
 
 type ReceiptOptions struct {
@@ -64,9 +66,8 @@ type ReceiptOptions struct {
 	// read before Allowed checks them one by one, so a row of cards costs
 	// one catalogue read, not one per card.
 	Prefetch func(context.Context, []core.RatingKey)
-	// PrepareBatch, when set, runs fresh at the start of each IssueBatch
-	// policy pass (including retries) to batch collection and playlist checks
-	// across the subjects in that pass.
+	// PrepareBatch batches policy reads across the subjects of each issuance
+	// attempt or across the entries of a reported subject.
 	PrepareBatch  func(context.Context, *core.User, []ReceiptSubject) context.Context
 	AllowedAction func(context.Context, *core.User, core.Device, core.Protocol, ReceiptSubject, frontend.RowInteractionKind) bool
 	Record        func(context.Context, *core.User, core.Device, core.Protocol, ReceiptSubject, frontend.RowInteractionKind) error
@@ -179,6 +180,7 @@ func (s *Receipts) Report(ctx context.Context, interaction frontend.RowInteracti
 	var uid, expires, generation int64
 	var device, protocol, kind, id, purpose, snapshot string
 	var rank int
+	var delivered bool
 	scope := rowVisitScope{interaction.Viewer.ID, interaction.Device.ID, string(interaction.Protocol)}
 	var pendingKey store.BookkeepingKey
 	var queued bool
@@ -191,6 +193,7 @@ func (s *Receipts) Report(ctx context.Context, interaction frontend.RowInteracti
 		uid, device, protocol = scope.viewer, scope.device, scope.protocol
 		expires, generation = token.Expires, token.Generation
 		kind, id, purpose, rank, snapshot = token.Kind, token.ID, token.Purpose, token.Rank, token.Snapshot
+		delivered = token.Delivered
 	} else if pending, key, found := s.pendingInteraction(hash, scope); found {
 		pendingKey, queued = key, true
 		uid, device, protocol = scope.viewer, scope.device, scope.protocol
@@ -220,7 +223,15 @@ func (s *Receipts) Report(ctx context.Context, interaction frontend.RowInteracti
 		}
 		subject.Impression = &imp
 	}
-	if err != nil || viewer == nil || viewer.ID != uid || !s.opts.Allowed(ctx, viewer, interaction.Device, interaction.Protocol, subject) {
+	if err != nil || viewer == nil || viewer.ID != uid {
+		return ErrReceipt
+	}
+	if s.opts.PrepareBatch != nil && subject.Impression != nil {
+		// A report reauthorizes the saved entries with fresh evidence, even
+		// when the caller just issued or rendered the receipt.
+		ctx = s.opts.PrepareBatch(reqmemo.With(ctx), viewer, []ReceiptSubject{subject})
+	}
+	if !s.opts.Allowed(ctx, viewer, interaction.Device, interaction.Protocol, subject) {
 		return ErrReceipt
 	}
 	if !s.opts.AllowedAction(ctx, viewer, interaction.Device, interaction.Protocol, subject, interaction.Kind) {
@@ -233,6 +244,17 @@ func (s *Receipts) Report(ctx context.Context, interaction frontend.RowInteracti
 		}
 	}
 	if stateless {
+		if delivered && interaction.Kind == frontend.RowImpression {
+			// The issuing surface already handled this exposure.
+			current, err := viewerpolicy.Read(ctx, s.opts.DB)
+			if err != nil {
+				return err
+			}
+			if current != epoch || expires <= s.opts.Now().Unix() {
+				return ErrReceipt
+			}
+			return nil
+		}
 		claimed, err := s.claimReceiptToken(ctx, hash, interaction.Kind, expires, epoch)
 		if err != nil || !claimed {
 			return err

@@ -111,7 +111,7 @@ func TestPrivateSearchAndPass(t *testing.T) {
 			defer core.ForgetPrivateHashes()
 			cfg := config.Defaults(t.TempDir())
 			cfg.Debrid.Providers = []config.DebridProvider{{ID: "rd", Kind: config.DebridRealDebrid, Enabled: true, APIKey: "fixture"}}
-			svc := debrid.NewService(cfg.Debrid, debrid.Options{ProviderOptions: debrid.ProviderOptions{BaseURL: "https://fixture.invalid", HTTPClient: &http.Client{Transport: readInventory{mode != "absent"}}}})
+			svc := debrid.NewService(cfg.Debrid, debrid.Options{DB: db, ProviderOptions: debrid.ProviderOptions{BaseURL: "https://fixture.invalid", HTTPClient: &http.Client{Transport: readInventory{mode != "absent"}}}})
 			hints := new(hintCounter)
 			svc.SetCacheHinter(hints)
 			defer func() {
@@ -125,7 +125,8 @@ func TestPrivateSearchAndPass(t *testing.T) {
 			}
 			res := resolver.New(debrid.NewIndexer(index, svc), nil, db, cfg, resolver.Options{Vault: v})
 			defer res.Close()
-			s := Sources{Store: st, Vault: v, Title: func(context.Context, core.RatingKey) (*core.Title, error) { return title, nil }, Search: res.SearchForKeep, Inventories: svc.KeepInventories}
+			s := Sources{RemovalStarted: svc.KeepAdoptionRemovalStarted, Store: st, Vault: v, Title: func(context.Context, core.RatingKey) (*core.Title, error) { return title, nil }, Search: res.SearchForKeep, Inventories: svc.KeepInventories}
+			j = leaseJob(t, s, j)
 			rows, err := s.Search(ctx, title, k.Profile)
 			check(t, err)
 			if (len(rows) == 0) != (mode == "hashless") {

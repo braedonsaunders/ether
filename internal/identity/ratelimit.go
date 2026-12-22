@@ -125,6 +125,13 @@ type LoginLimiter struct {
 	readMu    sync.Mutex
 	readPolls map[string]readPollBucket
 	readPrune time.Time
+
+	// clean is set once Cleanup found no bucket left and nothing was
+	// written since (writes counts attempts): an idle server's cleanup
+	// then costs no statement. Another node's buckets are cleaned by that
+	// node, or here after the next attempt this node records.
+	clean  atomic.Bool
+	writes atomic.Uint64
 }
 
 // SetOnLimited installs an optional non-blocking observer notified whenever
@@ -159,6 +166,17 @@ func NewPollLimiter(db *sql.DB, window time.Duration, perIP, perHandleIP int, no
 		return nil, err
 	}
 	l.namespace = "poll"
+	return l, nil
+}
+
+// NewAppLoginLimiter isolates recurring app authentication from interactive
+// sign-in while retaining the same shared buckets across cluster nodes.
+func NewAppLoginLimiter(db *sql.DB, window time.Duration, perIP, perSurfaceIP int, now func() time.Time) (*LoginLimiter, error) {
+	l, err := NewLoginLimiter(db, window, perIP, perSurfaceIP, now)
+	if err != nil {
+		return nil, err
+	}
+	l.namespace = "app-login"
 	return l, nil
 }
 
@@ -206,6 +224,27 @@ func (l *LoginLimiter) IPExceeded(ctx context.Context, ip netip.Addr) (bool, err
 	return attempts >= l.perIP, nil
 }
 
+// RetryAfter reports exhaustion of either applicable bucket without recording
+// an attempt. Recurring app requests only record attempts when lookup fails.
+func (l *LoginLimiter) RetryAfter(ctx context.Context, identity string, ip netip.Addr) (time.Duration, error) {
+	if !ip.IsValid() || len(identity) > 1024 {
+		return 0, errors.New("identity: invalid limiter key")
+	}
+	now := l.now().UnixMilli()
+	window := l.window.Milliseconds()
+	addr := rateAddress(ip)
+	var started sql.NullInt64
+	err := l.db.QueryRowContext(ctx, `SELECT MAX(window_start) FROM identity_rate_buckets
+WHERE namespace=? AND window_start>? AND
+	((bucket_key=? AND attempts>=?) OR (bucket_key=? AND attempts>=?))`,
+		l.namespace, now-window, rateKey(l.namespace, "ip", addr), l.perIP,
+		rateKey(l.namespace, "identity-ip", identity, addr), l.perIdentityIP).Scan(&started)
+	if err != nil || !started.Valid {
+		return 0, err
+	}
+	return time.Duration(started.Int64+window-now) * time.Millisecond, nil
+}
+
 // AllowWithRetry records the same attempt as Allow and reports the remaining
 // fixed-window delay when either bucket is exhausted. It never resets a bucket.
 func (l *LoginLimiter) AllowWithRetry(ctx context.Context, identity string, ip netip.Addr) (bool, time.Duration, error) {
@@ -245,6 +284,8 @@ func (l *LoginLimiter) allowWithRetry(ctx context.Context, identity string, ip n
 	if password {
 		rateIdentity = passwordRateIdentity(identity)
 	}
+	l.writes.Add(1)
+	l.clean.Store(false)
 	tx, err := l.db.BeginTx(ctx, nil)
 	if err != nil {
 		return false, 0, err
@@ -446,10 +487,33 @@ func (l *LoginLimiter) Cleanup(ctx context.Context, limit int) (int64, error) {
 	if limit <= 0 || limit > 1000 {
 		return 0, errors.New("identity: invalid cleanup limit")
 	}
+	if l.clean.Load() {
+		return 0, nil
+	}
+	gen := l.writes.Load()
 	cutoff := l.now().UnixMilli() - l.window.Milliseconds()
-	r, err := l.db.ExecContext(ctx, `DELETE FROM identity_rate_buckets WHERE namespace=? AND window_start<=? AND bucket_key IN (SELECT bucket_key FROM identity_rate_buckets WHERE namespace=? AND window_start<=? ORDER BY window_start,bucket_key LIMIT ?)`, l.namespace, cutoff, l.namespace, cutoff, limit)
-	if err != nil {
+	var n int64
+	// Delete only when something has expired, so an idle pass never writes.
+	var expired bool
+	if err := l.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM identity_rate_buckets WHERE namespace=? AND window_start<=?)`, l.namespace, cutoff).Scan(&expired); err != nil {
 		return 0, err
 	}
-	return r.RowsAffected()
+	if expired {
+		r, err := l.db.ExecContext(ctx, `DELETE FROM identity_rate_buckets WHERE namespace=? AND window_start<=? AND bucket_key IN (SELECT bucket_key FROM identity_rate_buckets WHERE namespace=? AND window_start<=? ORDER BY window_start,bucket_key LIMIT ?)`, l.namespace, cutoff, l.namespace, cutoff, limit)
+		if err != nil {
+			return 0, err
+		}
+		n, err = r.RowsAffected()
+		if err != nil || n >= int64(limit) {
+			return n, err
+		}
+	}
+	var left bool
+	if err := l.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM identity_rate_buckets WHERE namespace=?)`, l.namespace).Scan(&left); err != nil {
+		return n, err
+	}
+	if !left && l.writes.Load() == gen {
+		l.clean.Store(true)
+	}
+	return n, nil
 }

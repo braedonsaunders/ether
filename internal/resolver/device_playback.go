@@ -400,8 +400,12 @@ func (s *Service) includeVideoCopyVersion(ctx context.Context, req core.ResolveR
 	isConcrete := func(v core.ReleaseVariant) bool {
 		return v.Release.ID != "" && !core.IsAutoVersionSelector(v.Release.ID) && !core.IsExplicitVersionSlotSelector(v.Release.ID)
 	}
+	positional := positionalMenu(req)
 	playable := func(v core.ReleaseVariant) bool {
-		return isConcrete(v) && releaseVideoPenalty(v.Release, req.Title, caps, remoteCap, v.Info, !v.Info.Estimated) == 0
+		// A positional (Plex) menu decides from the release's descriptor:
+		// a probe finishing must not add or remove a row.
+		probed := !v.Info.Estimated && !positional
+		return isConcrete(v) && releaseVideoPenalty(v.Release, req.Title, caps, remoteCap, v.Info, probed) == 0
 	}
 	hasCopy, hasEncode := false, false
 	plays := make(map[string]bool, len(versions))
@@ -433,14 +437,15 @@ func (s *Service) includeVideoCopyVersion(ctx context.Context, req core.ResolveR
 				continue
 			}
 			r := c.rel
-			info, ok := s.probedMediaFor(r)
+			info, ok := s.probedMediaIn(ctx, r)
 			if !ok {
 				info = estimateVariantInfo(req.Title, sizedForEpisode(r), wanted)
 			}
 			availability, note := s.classifyVariantAvailability(ctx, req.Title.Key, r, false, true)
 			v := core.ReleaseVariant{ID: r.ID, Release: r, Info: info, Edition: r.Info.Edition, Label: variantLabel(r, "alt"), Availability: availability, AvailabilityNote: note}
 			plays[v.ID] = true
-			if len(versions) < limit || len(versions) == 1 {
+			if len(versions) < limit || len(versions) == 1 || positionalMenu(req) {
+				// A positional (Plex) menu never trades a listed row away.
 				versions = append(versions, v)
 			} else {
 				versions[len(versions)-1] = v

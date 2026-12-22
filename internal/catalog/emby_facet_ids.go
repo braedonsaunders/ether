@@ -1,6 +1,7 @@
 package catalog
 
 import (
+	"strconv"
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/frontend/compactids"
@@ -16,20 +17,27 @@ func init() {
 	facets := []struct {
 		table, column, kind string
 		version             int
+		indexed             bool // an index leads with column
 	}{
-		{"catalog_genres", "genre", "genre", 1},
-		{"catalog_genres", "genre", "musicgenre", 2},
-		{"catalog_studios", "studio", "studio", 1},
-		{"catalog_keywords", "keyword", "tag", 1},
+		{"catalog_genres", "genre", "genre", 1, true},
+		{"catalog_genres", "genre", "musicgenre", 2, true},
+		{"catalog_studios", "studio", "studio", 1, true},
+		{"catalog_keywords", "keyword", "tag", 1, false},
 	}
 	for version := 1; version <= 2; version++ {
-		var refs, sqliteTriggers, postgresTriggers []string
+		var sources []compactids.SeedSource
+		var sqliteTriggers, postgresTriggers []string
 		for _, facet := range facets {
 			if facet.version != version {
 				continue
 			}
 			prefix := "'" + facet.kind + ":'||"
-			refs = append(refs, "SELECT "+prefix+facet.column+" AS ref FROM "+facet.table+" WHERE "+facet.column+"<>''")
+			source := compactids.SeedSource{Table: facet.table, Order: "key," + facet.column,
+				Ref: prefix + "r." + facet.column, Where: "r." + facet.column + "<>''"}
+			if facet.indexed {
+				source.Distinct = facet.column
+			}
+			sources = append(sources, source)
 			// Facts are normally replaced by INSERT. UPDATE is also supported
 			// for direct catalogue corrections.
 			for _, event := range []string{"INSERT", "UPDATE OF " + facet.column} {
@@ -42,7 +50,12 @@ func init() {
 					" FOR EACH ROW WHEN (NEW."+facet.column+"<>'') EXECUTE FUNCTION emby_catalog_allocate_facet('"+facet.kind+"','"+facet.column+"');\n")
 			}
 		}
-		seed := compactids.SeedSQL("emby", kind, strings.Join(refs, " UNION ALL "))
+		// Seeding reads every genre, studio and keyword, so it runs after the
+		// server listens. Until it reaches a facet, the facet is numbered
+		// when first published, or goes by its fallback ID.
+		backfill := component + "_" + strconv.Itoa(version) + "_backfill"
+		seed := compactids.SeedPending("emby", kind, backfill)
+		compactids.RegisterSeedBackfill(backfill, component, version, "emby", kind, sources)
 		store.Register(component, version, seed+strings.Join(sqliteTriggers, ""))
 		store.RegisterDialect(component, version, store.Postgres, seed+strings.Join(postgresTriggers, ""))
 	}

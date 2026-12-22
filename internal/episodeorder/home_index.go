@@ -9,8 +9,17 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/state"
 	"github.com/braedonsaunders/ether/internal/store"
 )
+
+// homePositionsBackfill fills episodeorder_positions from the groups a
+// server held when it installed the table.
+const homePositionsBackfill = "episodeorder_home_positions_backfill"
+
+// homePositionsDerived reads the positions from the groups themselves, by
+// whether the database is PostgreSQL.
+var homePositionsDerived map[bool]string
 
 const homePositionsDDL = `
 CREATE TABLE episodeorder_positions (
@@ -54,18 +63,35 @@ func init() {
 		return "INSERT INTO episodeorder_positions SELECT " + fields + " FROM " + source +
 			" WHERE aired_episode IS NOT NULL ORDER BY group_id,subgroup,ordinal ON CONFLICT DO NOTHING;"
 	}
+	// The positions of the groups already saved are filled after the server
+	// listens, a range of groups at a time; HomeSuccessors reads them from
+	// the groups until then (homePositions).
+	const groups = "(SELECT id,body FROM episodeorder_groups WHERE $range) src"
 	backfill := func(query string, pg bool) string {
-		return insert(strings.Replace(query, " FROM ", " FROM episodeorder_groups src CROSS JOIN ", 1), pg)
+		return insert(strings.Replace(query, " FROM ", " FROM "+groups+" CROSS JOIN ", 1), pg)
 	}
+	homePositionsDerived = map[bool]string{
+		false: strings.Replace(sqliteExtract("src.id", "src.body"), " FROM ", " FROM saved_groups src CROSS JOIN ", 1),
+		true:  strings.Replace(pgExtract("src.id", "src.body"), " FROM ", " FROM saved_groups src CROSS JOIN ", 1),
+	}
+	const clear = "DELETE FROM episodeorder_positions WHERE group_id IN (SELECT id FROM episodeorder_groups WHERE $range)"
+	pending := store.BackfillPending(homePositionsBackfill)
+	store.RegisterRangeBackfill(homePositionsBackfill, "episodeorder_home_positions", 1, "episodeorder_groups", "id", 500,
+		[]string{clear, backfill(sqliteExtract("src.id", "src.body"), false)},
+		// The range's groups are held still while the chunk fills them: a
+		// save already made commits first (each statement reads afresh),
+		// and one made after waits and refills its group. A group added
+		// meanwhile is filled by its own trigger, and the chunk's rows for
+		// one that commits between the two statements are the same rows
+		// (ON CONFLICT DO NOTHING).
+		[]string{"SELECT 1 FROM episodeorder_groups WHERE $range ORDER BY id FOR SHARE", clear, backfill(pgExtract("src.id", "src.body"), true)})
 	sqliteBody := insert(sqliteExtract("NEW.id", "NEW.body"), false)
-	store.RegisterDialect("episodeorder_home_positions", 1, store.SQLite, homePositionsDDL+
-		backfill(sqliteExtract("src.id", "src.body"), false)+
+	store.RegisterDialect("episodeorder_home_positions", 1, store.SQLite, homePositionsDDL+pending+
 		`CREATE TRIGGER episodeorder_positions_insert AFTER INSERT ON episodeorder_groups BEGIN `+sqliteBody+` END;
 CREATE TRIGGER episodeorder_positions_update AFTER UPDATE OF body ON episodeorder_groups WHEN OLD.body<>NEW.body BEGIN
  DELETE FROM episodeorder_positions WHERE group_id=NEW.id; `+sqliteBody+` END;`)
 	pgBody := insert(pgExtract("NEW.id", "NEW.body"), true)
-	store.RegisterDialect("episodeorder_home_positions", 1, store.Postgres, homePositionsDDL+
-		backfill(pgExtract("src.id", "src.body"), true)+
+	store.RegisterDialect("episodeorder_home_positions", 1, store.Postgres, homePositionsDDL+pending+
 		`CREATE FUNCTION rebuild_episodeorder_positions() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
  DELETE FROM episodeorder_positions WHERE group_id=NEW.id; `+pgBody+`
@@ -99,8 +125,9 @@ func (s *Service) HomeSuccessors(ctx context.Context, viewer *core.User, anchors
 	finished := fmt.Sprintf(` AND NOT EXISTS (SELECT 1 FROM state_watch w
  WHERE w.user_id=a.viewer AND w.rating_key=t.key AND
  (w.view_count>0 OR (w.duration_ns>0 AND w.view_offset_ns>=%[1]g*w.duration_ns))
- AND NOT (w.view_offset_ns>0 AND (w.duration_ns<=0 OR w.view_offset_ns<%[1]g*w.duration_ns)))`, core.WatchedThreshold)
-	args := []any{string(body), userID(viewer), userID(viewer), userID(viewer), now}
+ AND NOT (w.view_offset_ns>0 AND (w.duration_ns<=0 OR w.view_offset_ns<%[1]g*w.duration_ns))
+ LIMIT 1 OFFSET 0)`, core.WatchedThreshold)
+	args := []any{string(body), userID(viewer), now}
 	var sourceArgs []any
 	if source, ok := s.catalog.(interface {
 		HomeEpisodeSourcePredicate(context.Context) (string, []any)
@@ -113,25 +140,58 @@ func (s *Service) HomeSuccessors(ctx context.Context, viewer *core.User, anchors
 	args = append(args, sourceArgs...)
 	args = append(args, now)
 	args = append(args, sourceArgs...)
-	rows, err := store.QueryRead(ctx, store.CatalogueReader(ctx, s.db), `
-WITH requested(anchor_key,show_key) AS (`+source+`),
+	// Until the Continue projection is filled after an upgrade, read its
+	// rows from the history (state.ContinueTables).
+	positions := ""
+	if ready, err := store.Applied(ctx, s.db, homePositionsBackfill, 1); err != nil {
+		return nil, err
+	} else if !ready {
+		// Decode only the effective saved groups for these anchors. Keep
+		// the first of each episode as the stored table's keys would.
+		const fields = "group_id,aired_season,aired_episode,provider_id,subgroup,ordinal,name"
+		derived := "(" + homePositionsDerived[false] + ") derived"
+		if store.DialectOf(s.db) == store.Postgres {
+			derived = "(" + homePositionsDerived[true] + ") derived(" + fields + ")"
+		}
+		positions = `saved_groups AS MATERIALIZED (
+ SELECT g.id,g.body FROM (SELECT DISTINCT group_id FROM prefs) chosen
+ JOIN episodeorder_groups g ON g.id=chosen.group_id
+),
+episodeorder_positions(` + fields + `) AS (
+SELECT ` + fields + ` FROM (SELECT ` + fields + `,
+ ROW_NUMBER() OVER (PARTITION BY group_id,aired_season,aired_episode ORDER BY subgroup,ordinal) AS by_number,
+ ROW_NUMBER() OVER (PARTITION BY group_id,CASE WHEN provider_id>0 THEN provider_id END ORDER BY subgroup,ordinal) AS by_id
+ FROM ` + derived + `
+ WHERE aired_episode IS NOT NULL) numbered
+ WHERE by_number=1 AND (provider_id<=0 OR by_id=1)),
+`
+	}
+	query, err := state.ContinueTables(ctx, s.db, `
+WITH requested(anchor_key,show_key) AS (`+source+`), viewer(id) AS (SELECT CAST(? AS BIGINT)),
+prefs AS (
+ SELECT r.anchor_key,r.show_key,v.id AS viewer,
+ COALESCE(u.group_id,o.group_id,'') AS group_id,COALESCE(u.specials,o.specials,'last') AS specials
+ FROM requested r CROSS JOIN viewer v
+ LEFT JOIN episodeorder_preferences u ON u.show_key=r.show_key AND u.user_id=v.id
+ LEFT JOIN episodeorder_preferences o ON o.show_key=r.show_key AND o.user_id=0
+),
+`+positions+`
 anchors AS (
  SELECT r.anchor_key,r.show_key,COALESCE(regular.season,t.season) AS season,COALESCE(regular.episode,t.episode) AS episode,
- CAST(? AS BIGINT) AS viewer,COALESCE(u.group_id,o.group_id,'') AS group_id,
- COALESCE(u.specials,o.specials,'last') AS specials,
+ r.viewer,r.group_id,
  COALESCE(by_id.subgroup,by_number.subgroup) AS subgroup,COALESCE(by_id.ordinal,by_number.ordinal) AS ordinal
- FROM requested r JOIN catalog_titles t ON t.key=r.anchor_key
- LEFT JOIN episodeorder_preferences u ON u.show_key=r.show_key AND u.user_id=?
- LEFT JOIN episodeorder_preferences o ON o.show_key=r.show_key AND o.user_id=0
- LEFT JOIN catalog_titles regular ON regular.key=CASE WHEN t.season=0 AND (COALESCE(u.specials,o.specials,'last')='hidden'
-  OR NOT EXISTS (SELECT 1 FROM episodeorder_positions mapped WHERE mapped.group_id=COALESCE(u.group_id,o.group_id,'')
-    AND ((mapped.provider_id>0 AND mapped.provider_id=t.tmdb_id) OR
-         (mapped.aired_season=t.season AND mapped.aired_episode=t.episode AND (mapped.provider_id=0 OR t.tmdb_id=0))))) THEN (
+ FROM prefs r JOIN catalog_titles t ON t.key=r.anchor_key
+ LEFT JOIN catalog_titles regular ON regular.key=CASE WHEN t.season=0 AND (r.specials='hidden'
+  OR (NOT EXISTS (SELECT 1 FROM episodeorder_positions mapped WHERE mapped.group_id=r.group_id
+    AND mapped.provider_id=t.tmdb_id AND mapped.provider_id>0 LIMIT 1 OFFSET 0)
+   AND NOT EXISTS (SELECT 1 FROM episodeorder_positions mapped WHERE mapped.group_id=r.group_id
+    AND mapped.aired_season=t.season AND mapped.aired_episode=t.episode
+    AND (mapped.provider_id=0 OR t.tmdb_id=0) LIMIT 1 OFFSET 0))) THEN (
    SELECT completed.key FROM state_continue_watch_candidates w JOIN catalog_titles completed ON completed.key=w.rating_key
-   WHERE w.user_id=? AND w.series=r.show_key AND completed.season>0 AND completed.episode>0
+   WHERE w.user_id=r.viewer AND w.series=r.show_key AND completed.season>0 AND completed.episode>0
    ORDER BY w.stamp DESC,w.source_id DESC LIMIT 1) END
- LEFT JOIN episodeorder_positions by_id ON by_id.group_id=COALESCE(u.group_id,o.group_id,'') AND by_id.provider_id=COALESCE(regular.tmdb_id,t.tmdb_id) AND by_id.provider_id>0
- LEFT JOIN episodeorder_positions by_number ON by_number.group_id=COALESCE(u.group_id,o.group_id,'')
+ LEFT JOIN episodeorder_positions by_id ON by_id.group_id=r.group_id AND by_id.provider_id=COALESCE(regular.tmdb_id,t.tmdb_id) AND by_id.provider_id>0
+ LEFT JOIN episodeorder_positions by_number ON by_number.group_id=r.group_id
   AND by_number.aired_season=COALESCE(regular.season,t.season) AND by_number.aired_episode=COALESCE(regular.episode,t.episode)
   AND (by_number.provider_id=0 OR COALESCE(regular.tmdb_id,t.tmdb_id)=0 OR by_number.provider_id=COALESCE(regular.tmdb_id,t.tmdb_id))
 )
@@ -151,11 +211,15 @@ SELECT a.anchor_key,COALESCE(
    AND (t.season,t.episode)>(CASE WHEN a.subgroup IS NULL AND a.season>0 THEN a.season ELSE 0 END,
     CASE WHEN a.subgroup IS NULL AND a.season>0 THEN a.episode ELSE 0 END)
    AND NOT EXISTS(SELECT 1 FROM episodeorder_positions p WHERE p.group_id=a.group_id
-     AND p.provider_id=t.tmdb_id AND p.provider_id>0)
+     AND p.provider_id=t.tmdb_id AND p.provider_id>0 LIMIT 1 OFFSET 0)
    AND NOT EXISTS(SELECT 1 FROM episodeorder_positions p WHERE p.group_id=a.group_id
-     AND p.aired_season=t.season AND p.aired_episode=t.episode AND (p.provider_id=0 OR t.tmdb_id=0 OR p.provider_id=t.tmdb_id))
+     AND p.aired_season=t.season AND p.aired_episode=t.episode AND (p.provider_id=0 OR t.tmdb_id=0 OR p.provider_id=t.tmdb_id) LIMIT 1 OFFSET 0)
   ORDER BY t.season,t.episode LIMIT 1),0)
-FROM anchors a`, args...)
+FROM anchors a`)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := store.QueryRead(ctx, store.CatalogueReader(ctx, s.db), query, args...)
 	if err != nil {
 		return nil, err
 	}

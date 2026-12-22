@@ -73,10 +73,15 @@ func newWatchdog(url string, log *slog.Logger) *watchdog {
 // httpProbe GETs url; any HTTP response (even an error status) counts as
 // alive, only transport failures and timeouts count as down.
 func httpProbe(url string, timeout time.Duration) func(context.Context) error {
+	return httpProbeDial(url, timeout, nil)
+}
+
+// httpProbeDial is httpProbe over dial; nil dials the network.
+func httpProbeDial(url string, timeout time.Duration, dial func(ctx context.Context, network, addr string) (net.Conn, error)) func(context.Context) error {
 	client := &http.Client{
 		Timeout: timeout,
 		// No proxy and no pooled connections: probe the listener itself.
-		Transport: &http.Transport{Proxy: nil, DisableKeepAlives: true},
+		Transport: &http.Transport{Proxy: nil, DisableKeepAlives: true, DialContext: dial},
 	}
 	return func(ctx context.Context) error {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)

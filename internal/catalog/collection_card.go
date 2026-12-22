@@ -23,12 +23,12 @@ func (c *Catalog) collectionCardQuery(ctx context.Context, f core.Filter, id int
 	f = c.viewerPaging(ctx, normalizeConsoleFilter(f))
 	f.CatalogCandidates = false
 	upcoming := releaseMode == "mixed" || releaseMode == "upcoming"
-	where, args, err = c.browseWhereMode(f, upcoming)
+	where, args, err = c.browseWhereMode(ctx, f, upcoming)
 	if err != nil {
 		return "", "", "", nil, err
 	}
 	if upcoming {
-		rules, ruleArgs := c.browseViewerRules(f)
+		rules, ruleArgs := c.browseViewerRules(ctx, f)
 		if len(rules) > 0 {
 			where += " AND " + strings.Join(rules, " AND ")
 			args = append(args, ruleArgs...)
@@ -53,7 +53,7 @@ func (c *Catalog) collectionCardQuery(ctx context.Context, f core.Filter, id int
 		seek, bind = store.FoldShadowEqSQL(d, "m.studio", "m.studio_fold", value)
 	case "":
 		if anyPersonal != nil {
-			expr, values, err := c.compileBrowseGroup(anyPersonal, "t", 0, f.Type)
+			expr, values, err := c.compileBrowseGroup(ctx, anyPersonal, "t", 0, f.Type)
 			if err != nil {
 				return "", "", "", nil, err
 			}
@@ -78,15 +78,15 @@ func (c *Catalog) collectionCardQuery(ctx context.Context, f core.Filter, id int
 func (c *Catalog) CollectionCardMemberExists(ctx context.Context, f core.Filter, viewer int64) (string, []any, error) {
 	f = c.viewerPaging(ctx, normalizeConsoleFilter(f))
 	f.CatalogCandidates = false
-	released, releasedArgs, err := c.browseWhereMode(f, false)
+	released, releasedArgs, err := c.browseWhereMode(ctx, f, false)
 	if err != nil {
 		return "", nil, err
 	}
-	future, futureArgs, err := c.browseWhereMode(f, true)
+	future, futureArgs, err := c.browseWhereMode(ctx, f, true)
 	if err != nil {
 		return "", nil, err
 	}
-	rules, ruleArgs := c.browseViewerRules(f)
+	rules, ruleArgs := c.browseViewerRules(ctx, f)
 	if len(rules) > 0 {
 		future += " AND " + strings.Join(rules, " AND ")
 		futureArgs = append(futureArgs, ruleArgs...)
@@ -141,7 +141,7 @@ func cardPersonalSQL(d store.Dialect, list string, reject bool) string {
 func (c *Catalog) CollectionCardFacetExists(ctx context.Context, f core.Filter, field, value string) (string, []any, error) {
 	f = c.viewerPaging(ctx, normalizeConsoleFilter(f))
 	f.CatalogCandidates = false
-	where, args, err := c.browseWhereMode(f, false)
+	where, args, err := c.browseWhereMode(ctx, f, false)
 	if err != nil {
 		return "", nil, err
 	}
@@ -289,7 +289,7 @@ func (c *Catalog) sortedCollectionMembers(ctx context.Context, query core.Browse
 			args = append(args, viewType)
 		}
 	} else {
-		where, bind, err := c.browseWhereMode(c.viewerPaging(ctx, query.Filter), releaseMode == "mixed" || releaseMode == "upcoming")
+		where, bind, err := c.browseWhereMode(ctx, c.viewerPaging(ctx, query.Filter), releaseMode == "mixed" || releaseMode == "upcoming")
 		if err != nil {
 			return core.Page{}, err
 		}

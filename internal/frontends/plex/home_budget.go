@@ -37,7 +37,9 @@ func (s *Server) prepareHomeVisibility(ctx context.Context, pr *Request, candida
 	if policy, ok := s.policy().(frontend.VisibilityEvidencePreparer); ok && len(candidates) > 0 {
 		ctx = policy.PrepareVisibilityEvidence(ctx, pr.User, candidates)
 	}
-	return ctx
+	// Each shelf checks its cards against Local folders libraries. Read
+	// that admission for every shelf's candidates at once.
+	return s.visibilityCtx(ctx).PrepareLocalMovies(ctx, pr.User, candidates)
 }
 
 func (s *Server) prepareHomeHub(ctx context.Context, pr *Request, hs hubSpec, hc hubCtx, vis frontend.Visibility) hubRender {

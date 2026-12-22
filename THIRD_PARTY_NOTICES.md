@@ -378,14 +378,47 @@ family, with its complete licence in `internal/onair/fonts/data/archivoblack-OFL
 It is subset with the same script and renamed EtherAir12, retaining its
 original licence metadata. Monoton is not bundled.
 
-## Research prototype font: Anton
+## Artwork fonts: Anton and Bebas Neue
 
-The standalone Top 10 raster experiment in `docs/research/top10-prototype`
-includes Anton, Copyright 2020 The Anton Project Authors, under the SIL Open
-Font License 1.1. Source: https://github.com/google/fonts/tree/main/ofl/anton.
-The full licence is [OFL.txt](docs/research/top10-prototype/OFL.txt).
-The ranked artwork compositor also bundles this font under `internal/overlays`,
-with the complete licence in `internal/overlays/anton-OFL.txt`.
+The ranked artwork compositor and Posters Studio title text use Anton,
+Copyright 2020 The Anton Project Authors, under the SIL Open Font License 1.1.
+Source: https://github.com/google/fonts/tree/main/ofl/anton. The font is in
+`internal/overlays`, with the complete licence in
+`internal/overlays/anton-OFL.txt`.
+
+Posters Studio title text defaults to Bebas Neue Regular 2.000, Copyright
+2010 Dharma Type, under the SIL Open Font License 1.1. The unmodified font
+has SHA-256 `939fea723dad24504f40faadc34eeffadfbbee558754f70c3c736e13786b0ab6`.
+The complete licence is `internal/overlays/labelfonts/bebasneue-OFL.txt`.
+Source: https://github.com/dharmatype/Bebas-Neue.
+
+## Posters Studio label fonts
+
+`internal/overlays/labelfonts` holds Bold instances of Google Fonts families,
+used for the text that Posters Studio design layers draw. Each is licensed
+under the SIL Open Font License 1.1, with its complete licence beside it as
+`<id>-OFL.txt`; none declares a Reserved Font Name.
+
+- Inter, Copyright 2020 The Inter Project Authors (https://github.com/rsms/inter)
+- Barlow Condensed, Copyright 2017 The Barlow Project Authors (https://github.com/jpt/barlow)
+- Montserrat, Copyright 2024 The Montserrat.Git Project Authors (https://github.com/JulietaUla/Montserrat.git)
+- Oswald, Copyright 2016 The Oswald Project Authors (https://github.com/googlefonts/OswaldFont)
+- Rubik, Copyright 2015 The Rubik Project Authors (https://github.com/googlefonts/rubik)
+- Space Grotesk, Copyright 2020 The Space Grotesk Project Authors (https://github.com/floriankarsten/space-grotesk)
+
+Japanese title text uses Ether Poster Japanese, a static weight-800 instance
+of Noto Sans JP from Google Fonts revision `13cc1d90bcbb733213b3c23e8d40ee8cd604d37b`
+(`ofl/notosansjp/NotoSansJP[wght].ttf`, SHA-256
+`c2f3b4d463500a2ddcd3849cded1fceeb9fd6d1c32e6cbecd568453ba50fc68f`).
+The build uses fontTools 4.61.1. Modified family and PostScript names use
+Ether Poster Japanese, respecting Adobe's reserved name Source. The licence
+is in `internal/overlays/labelfonts/notosansjp-OFL.txt`.
+
+`scripts/fonts/build_poster_label_fonts.py` builds them from
+https://github.com/google/fonts: variable fonts are instanced at weight 700,
+Barlow Condensed's per-glyph hinting is removed, and families without a
+U+2605 BLACK STAR get Inter's, scaled to their cap height. The `.adv` files
+beside them hold measured hinted advance widths.
 
 ## RAR member decoder
 
@@ -479,3 +512,10 @@ CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
 OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
+
+## Posters Studio media marks
+
+The supplied SVG artwork was rasterized to PNG and is used as monochrome masks in quality badges. The Dolby assets are cropped to their original double-D symbols. The marks identify media formats. All trademarks belong to their respective owners.
+
+- Dolby Vision and Dolby Atmos, Dolby Laboratories. The [Dolby Vision SVG](https://commons.wikimedia.org/wiki/File:Dolby_Vision_%28logo%29.svg) and [Dolby Atmos SVG](https://commons.wikimedia.org/wiki/File:Dolby_Atmos_%28logo%29.svg) are marked public domain as text and simple shapes (PD-textlogo).
+- HDR10+ logo, Samsung Group. The [original SVG](https://commons.wikimedia.org/wiki/File:HDR10%2B_Logo.svg) and its monochrome rendering are available under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/).

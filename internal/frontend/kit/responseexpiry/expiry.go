@@ -7,6 +7,8 @@ import (
 	"strconv"
 	"sync"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/core"
 )
 
 type key struct{}
@@ -25,11 +27,14 @@ type Expiry struct {
 	availabilityFallback bool
 	trackAvailability    bool
 	partial              bool
-	checks               Checks
+	// epoch is the home-work epoch when tracking began. A partial response
+	// stays valid while it is current (core.HomeWorkEpoch).
+	epoch  uint64
+	checks Checks
 }
 
 func Track(ctx context.Context, probe func(context.Context) (time.Time, error)) (context.Context, *Expiry) {
-	e := &Expiry{probe: probe}
+	e := &Expiry{probe: probe, epoch: core.HomeWorkEpochFor(ctx)}
 	return context.WithValue(ctx, key{}, e), e
 }
 
@@ -188,7 +193,11 @@ func (e *Expiry) responseChecks(forCache bool) Checks {
 	defer e.mu.Unlock()
 	checks := append(Checks(nil), e.checks...)
 	if forCache && e.partial {
-		checks = append(checks, func(context.Context) bool { return false })
+		// The response lacks what deferred work had not produced yet. It
+		// stays valid until some of that work finishes, which advances the
+		// epoch; rebuilding it before then would produce the same response.
+		epoch := e.epoch
+		checks = append(checks, func(context.Context) bool { return core.HomeWorkEpoch() == epoch })
 	}
 	return checks
 }

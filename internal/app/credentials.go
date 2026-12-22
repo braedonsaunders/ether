@@ -140,7 +140,17 @@ func (a *App) migrateCredentials(ctx context.Context) error {
 // key the database is sealed with (the first node to upgrade sets it; all
 // nodes share the key).
 func (a *App) recordCredentialFormat(ctx context.Context) error {
-	_, err := a.db.ExecContext(ctx, `INSERT INTO credentials_format(id, version, upgraded_at, key_fingerprint) VALUES(1, 2, ?, ?)
+	// Recorded once: a row that already has its fingerprint (or has
+	// nothing to gain from this key's) is left alone.
+	var fingerprint string
+	err := a.db.QueryRowContext(ctx, `SELECT key_fingerprint FROM credentials_format WHERE id=1`).Scan(&fingerprint)
+	if err == nil && (fingerprint != "" || a.cfg.KeyFingerprint() == "") {
+		return nil
+	}
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	_, err = a.db.ExecContext(ctx, `INSERT INTO credentials_format(id, version, upgraded_at, key_fingerprint) VALUES(1, 2, ?, ?)
 ON CONFLICT(id) DO UPDATE SET key_fingerprint=excluded.key_fingerprint WHERE credentials_format.key_fingerprint=''`,
 		time.Now().Unix(), a.cfg.KeyFingerprint())
 	return err

@@ -7,6 +7,7 @@ package libraryfilter
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"github.com/braedonsaunders/ether/internal/store"
@@ -22,7 +23,7 @@ import (
 )
 
 type condition struct {
-	predicateMatch func(*core.Title) bool
+	predicateMatch func(context.Context, *core.Title) bool
 	libraryID      core.LibraryID
 
 	children      []condition
@@ -51,6 +52,7 @@ type Filter struct {
 	pluginCatalogueSQL     string
 	pluginCatalogueArgs    []any
 	pluginCataloguePreview bool
+	pluginDiscoverySQL     string
 	dialect                store.Dialect
 	probe                  bool
 	rules                  []rule
@@ -630,6 +632,7 @@ func (f *Filter) ForSearch() *Filter {
 		pluginCatalogueSQL:     f.pluginCatalogueSQL,
 		pluginCatalogueArgs:    f.pluginCatalogueArgs,
 		pluginCataloguePreview: f.pluginCataloguePreview,
+		pluginDiscoverySQL:     f.pluginDiscoverySQL,
 	}
 	for _, g := range f.rules {
 		if !g.discovery {
@@ -857,7 +860,7 @@ func (f *Filter) Facts() core.TitleFacts {
 
 // Passive reports that the filter hides nothing.
 func (f *Filter) Passive() bool {
-	return f == nil || (f.pluginCatalogueSQL == "" && len(f.rules) == 0 && f.movieFallback != "hide" && f.showFallback != "hide")
+	return f == nil || (!f.hasPluginCatalogueScope() && len(f.rules) == 0 && f.movieFallback != "hide" && f.showFallback != "hide")
 }
 
 // FallbackForType returns "show" or "hide" for the given media type.
@@ -889,7 +892,7 @@ func (f *Filter) Fallback() string {
 // MatchedHideRule evaluates f's ordered rules against t and reports whether t
 // is hidden, along with the matching hide rule's index (index >= 0) or
 // byFallback == true when no rule matched and the default visibility is hide.
-func (f *Filter) MatchedHideRule(t *core.Title) (hidden bool, index int, byFallback bool) {
+func (f *Filter) MatchedHideRule(ctx context.Context, t *core.Title) (hidden bool, index int, byFallback bool) {
 	if f == nil || t == nil {
 		return false, -1, false
 	}
@@ -900,7 +903,7 @@ func (f *Filter) MatchedHideRule(t *core.Title) (hidden bool, index int, byFallb
 		if g.typ != "mixed" && g.typ != string(t.Type) {
 			continue
 		}
-		if g.hit(t) {
+		if g.hit(ctx, t) {
 			if g.action == "hide" {
 				return true, i, false
 			}
@@ -913,8 +916,8 @@ func (f *Filter) MatchedHideRule(t *core.Title) (hidden bool, index int, byFallb
 	return false, -1, false
 }
 
-func (f *Filter) Hidden(t *core.Title) bool {
-	hidden, _, _ := f.MatchedHideRule(t)
+func (f *Filter) Hidden(ctx context.Context, t *core.Title) bool {
+	hidden, _, _ := f.MatchedHideRule(ctx, t)
 	return hidden
 }
 
@@ -985,10 +988,10 @@ func (f *Filter) SQLUndecidable() string {
 	return "(" + strings.Join(parts, " OR ") + ")"
 }
 
-func (g rule) hit(t *core.Title) bool {
+func (g rule) hit(ctx context.Context, t *core.Title) bool {
 	yes := g.match == "all"
 	for _, c := range g.rules {
-		v := c.matches(t)
+		v := c.matches(ctx, t)
 		if g.match == "all" {
 			yes = yes && v
 		} else {
@@ -998,14 +1001,14 @@ func (g rule) hit(t *core.Title) bool {
 	return yes
 }
 
-func (c condition) matches(t *core.Title) bool {
+func (c condition) matches(ctx context.Context, t *core.Title) bool {
 	if c.field == "group" {
 		if len(c.children) == 0 {
 			return c.op != "isNot"
 		}
 		yes := c.op != "in"
 		for _, child := range c.children {
-			hit := child.matches(t)
+			hit := child.matches(ctx, t)
 			if c.op == "in" {
 				yes = yes || hit
 			} else {
@@ -1021,7 +1024,7 @@ func (c condition) matches(t *core.Title) bool {
 		if c.predicateMatch == nil {
 			return false
 		}
-		yes := c.predicateMatch(t)
+		yes := c.predicateMatch(ctx, t)
 		if c.op == "isNot" {
 			yes = !yes
 		}
@@ -1577,7 +1580,7 @@ func (f *Filter) CatchCountsSQL() (string, []any) {
 
 // BindCatalogue compiles compound conditions using the catalogue's indexed
 // browse compiler. It returns a copy; shared policies remain immutable.
-func (f *Filter) BindCatalogue(compile func(core.Filter) (string, []any, error), evaluate func(string, []any, *core.Title) bool, bindLibrary func(core.LibraryID, string) (string, []any, func(*core.Title) bool)) (*Filter, error) {
+func (f *Filter) BindCatalogue(compile func(core.Filter) (string, []any, error), evaluate func(context.Context, string, []any, *core.Title) bool, bindLibrary func(core.LibraryID, string) (string, []any, func(context.Context, *core.Title) bool)) (*Filter, error) {
 	if f == nil {
 		return f, nil
 	}
@@ -1598,7 +1601,7 @@ func (f *Filter) BindCatalogue(compile func(core.Filter) (string, []any, error),
 			}
 			c.predicateSQL = q
 			c.predicateArgs = a
-			c.predicateMatch = func(t *core.Title) bool { return evaluate(q, a, t) }
+			c.predicateMatch = func(ctx context.Context, t *core.Title) bool { return evaluate(ctx, q, a, t) }
 		}
 		c.children = append([]condition(nil), c.children...)
 		for i, child := range c.children {

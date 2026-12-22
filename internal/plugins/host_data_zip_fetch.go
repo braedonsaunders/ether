@@ -17,6 +17,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/braedonsaunders/ether/internal/archive"
 	"github.com/braedonsaunders/ether/internal/blobcache"
 	"github.com/braedonsaunders/ether/internal/plugins/wasm"
 )
@@ -34,6 +35,22 @@ type remoteZIPReader struct {
 	left      int64
 }
 
+// zipReadWriter writes into the caller's buffer and tracks bytes delivered
+// separately from bytes consumed while validating the range body.
+type zipReadWriter struct {
+	dst     []byte
+	written int
+}
+
+func (w *zipReadWriter) Write(p []byte) (int, error) {
+	n := copy(w.dst[w.written:], p)
+	w.written += n
+	if n < len(p) {
+		return n, io.ErrShortWrite
+	}
+	return n, nil
+}
+
 func (r *remoteZIPReader) ReadAt(p []byte, offset int64) (int, error) {
 	total := r.meta.ContentLength
 	if offset < 0 || offset > total || int64(len(p)) > total-offset {
@@ -47,20 +64,20 @@ func (r *remoteZIPReader) ReadAt(p []byte, offset int64) (int, error) {
 	if int64(prefix) > r.left {
 		return 0, errDataExceedsSizeLimit
 	}
-	out := bytes.NewBuffer(p[:0:prefix])
+	out := zipReadWriter{dst: p[:prefix]}
 	opts := fetchOptions{applyHostLimit: true, rangeValidator: ifRangeHeaderValue(r.meta), rangeSource: r.meta.RangeSource}
-	for out.Len() < prefix {
+	for out.written < prefix {
 		if err := wasm.ChargeUnits(r.ctx, wasm.FetchManyUnitsPerRequest); err != nil {
-			return out.Len(), err
+			return out.written, err
 		}
-		n, err := r.host.fetchCacheRangePart(r.ctx, r.req, out, r.meta, offset+int64(out.Len()), offset+int64(prefix), opts, make([]byte, 64<<10))
+		n, err := r.host.fetchCacheRangePart(r.ctx, r.req, &out, r.meta, offset+int64(out.written), offset+int64(prefix), opts, make([]byte, 64<<10))
 		r.left -= n
 		r.host.noteFetchTraffic(r.req, n)
 		if errors.Is(err, errFetchCacheRangeFallback) {
-			return out.Len(), errInvalidCacheRange
+			return out.written, errInvalidCacheRange
 		}
 		if err != nil {
-			return out.Len(), err
+			return out.written, err
 		}
 	}
 	return prefix + copy(p[prefix:], r.endRecord), nil
@@ -125,8 +142,8 @@ func (h *host) fetchCacheZIPMember(ctx context.Context, req FetchCacheRequest, l
 		return FetchCacheResult{}, fmt.Errorf("plugins: ZIP member not found")
 	}
 	if !member.Mode().IsRegular() || strings.HasSuffix(member.Name, "/") || member.Flags&1 != 0 ||
-		(member.Method != zip.Store && member.Method != zip.Deflate) {
-		return FetchCacheResult{}, fmt.Errorf("plugins: ZIP member must be an unencrypted stored or deflated file")
+		!archive.ZIPMethodSupported(member.Method) {
+		return FetchCacheResult{}, fmt.Errorf("plugins: ZIP member must be an unencrypted file with a supported compression method")
 	}
 	packed, expanded := member.CompressedSize64, member.UncompressedSize64
 	if packed > uint64(min(limits.FetchBytes, cacheQuota)) || expanded > uint64(min(limits.FetchBytes, cacheQuota)) {
@@ -150,7 +167,7 @@ func (h *host) fetchCacheZIPMember(ctx context.Context, req FetchCacheRequest, l
 		return FetchCacheResult{}, errDataExceedsSizeLimit
 	}
 	if packed == 0 {
-		if member.Method == zip.Deflate {
+		if member.Method != zip.Store {
 			return FetchCacheResult{}, io.ErrUnexpectedEOF
 		}
 		return h.storeZIPMember(ctx, req, member, strings.NewReader(""))
@@ -180,6 +197,15 @@ func (h *host) fetchCacheZIPMember(ctx context.Context, req FetchCacheRequest, l
 				Blob: committed.Ref.String(), Size: committed.Size, CRC32: committed.CRC32,
 				MD5: committed.MD5, SHA1: committed.SHA1, Status: http.StatusPartialContent,
 			}, nil
+		}
+
+		if member.Method == archive.ZIPMethodZstd {
+			decoded, err := archive.NewZIPZstdReader(src, uint64(archiveMemory(limits)/4))
+			if err != nil {
+				return FetchCacheResult{}, err
+			}
+			defer decoded.Close()
+			return h.storeZIPMember(ctx, req, member, decoded)
 		}
 
 		raw := bufio.NewReader(src)

@@ -148,6 +148,10 @@ func (a *App) productionExperienceRows(ctx context.Context, req frontend.RowRequ
 		(a.trakt == nil || !a.trakt.Connected(ctx, req.Viewer.ID)) {
 		return nil, nil
 	}
+	// AdditionalRows supplies every live channel row.
+	if req.Placement == frontend.PlacementHome && req.Purpose == frontend.RowLive {
+		return nil, nil
+	}
 	// Next Up is viewer history even when a taste model is ready. Building
 	// discovery candidates here visits dozens of unrelated catalogue windows.
 	if req.Purpose == frontend.RowNextUp {
@@ -177,6 +181,9 @@ func (a *App) productionExperienceRows(ctx context.Context, req frontend.RowRequ
 	hc := core.HubContext{Daypart: sit.Daypart, Weekend: sit.Weekend, Now: sit.Now, SectionID: sit.LibraryID, Tab: sit.Tab, Product: sit.Product, Platform: sit.Platform, ClientID: sit.ClientID, SessionID: sit.SessionID}
 	switch req.Placement {
 	case frontend.PlacementHome, frontend.PlacementLibrary:
+		if req.Placement == frontend.PlacementLibrary && core.LiveApp(ctx) == "vela" {
+			ctx = personalize.WithLibraryRowFactBatch(ctx)
+		}
 		ranker := appCandidateRanker{app: a}
 		if stepAside != nil && stepAside.Active() {
 			ctx, ranker.fallback = experience.CandidateVisibility(ctx, visibility)
@@ -435,8 +442,8 @@ func (a *App) continueSelector(ctx context.Context, viewer *core.User, libraries
 	unavailable := func(ctx context.Context, title *core.Title) bool {
 		return experience.SameDayUnavailable(ctx, title, now(), filter, source)
 	}
-	c := experience.Continue{State: a.state, Now: now, FavoriteShows: a.favoriteShows, GetTitles: getTitles, PrefetchTitles: prefetch, Grandchildren: grandchildren, NextEpisode: a.catalog.NextStoredEpisode, NextEpisodes: nextEpisodes, Visible: visibility.Visible, Listed: visibility.Listed,
-		SameDayUnavailable: unavailable, PrepareVisibility: visibility.PrepareTitleScope,
+	c := experience.Continue{State: a.state, Now: now, FavoriteShowsFor: a.favoriteShowsFor, GetTitles: getTitles, PrefetchTitles: prefetch, Grandchildren: grandchildren, NextEpisode: a.catalog.NextStoredEpisode, NextEpisodes: nextEpisodes, Visible: visibility.Visible, Listed: visibility.Listed,
+		SameDayUnavailable: unavailable, PrepareVisibility: visibility.PrepareTitles,
 		PrepareAvailability: func(ctx context.Context, titles []core.Title) func(*core.Title) bool {
 			return experience.BatchSameDayUnavailable(ctx, titles, filter, func(title *core.Title) bool {
 				return unavailable(ctx, title)
@@ -449,9 +456,6 @@ func (a *App) continueSelector(ctx context.Context, viewer *core.User, libraries
 			id, ok := visibility.SectionFor(kind)
 			return !ok || experience.SectionAllowed(u, id)
 		}
-	}
-	if a.favorites != nil {
-		c.FavoriteShowsFor = a.favorites.HasTitles
 	}
 	if a.episodeorder != nil {
 		c.EpisodeOrder = a.episodeorder
@@ -516,7 +520,7 @@ func (a *App) experienceAdditionalRows(ctx context.Context, req frontend.RowRequ
 			return a.discoveryPersonal.Hubs(ctx, viewer, limit)
 		}}
 	}
-	if a.livetv != nil && a.cfg.Read().LiveTV.AppsOffered() {
+	if a.livetv != nil && a.cfg.Read().LiveTV.AppsOffered() && !personalize.PlexMoviesHomeKeysOnly(ctx) {
 		composer.Live = experienceHomeLive{Service: a.livetv}
 	}
 	return composer.Rows(ctx, req)
@@ -557,7 +561,7 @@ func (a *App) experienceHomeFallback(ctx context.Context, req frontend.RowReques
 		}
 		return a.catalog.Browse(ctx, q)
 	}
-	return experience.ColdHomeRows(ctx, req.Viewer, libraries, visibility, req.Limit, keys, browse)
+	return experience.ColdHomeRows(ctx, req.Viewer, libraries, visibility, req.Limit, keys, browse, a.personalRecentTitlesExcluding)
 }
 
 // experienceHeroFallback reads only the remaining slots, with art and policy

@@ -55,6 +55,7 @@ export interface ResolvedAppPresentation {
 
 export interface ResolvedPresentations {
   mediaClass: MediaClass;
+  metadataOnly?: boolean;
   adapterOnly?: boolean;
   effective: Presentations;
   available: Presentations;
@@ -128,7 +129,14 @@ export interface LibraryTabPreviewItem {
   year?: number;
   poster?: string;
   posterPath?: string;
-  art?: { role: string; url: string; proxyUrl?: string; width?: number; height?: number }[];
+  art?: {
+    role: string;
+    url?: string;
+    blobRef?: string;
+    proxyUrl?: string;
+    width?: number;
+    height?: number;
+  }[];
 }
 
 export interface LibraryTabPreviewCollection {
@@ -221,6 +229,8 @@ export interface KindField {
   label: string;
   indexed?: boolean;
   enum?: string[];
+  presence?: boolean;
+  facetValues?: string[];
   values?: string[];
   rules?: boolean;
 }
@@ -228,6 +238,7 @@ export interface MediaKind {
   key: string;
   label: string;
   media?: MediaClass;
+  metadataOnly?: boolean;
   library: {
     catalogueField?: string;
     name: string;
@@ -431,7 +442,14 @@ export interface KindItem {
   playable?: boolean;
   childCount?: number;
   leafCount?: number;
-  art?: { role: string; url: string; proxyUrl?: string; width?: number; height?: number }[];
+  art?: {
+    role: string;
+    url?: string;
+    blobRef?: string;
+    proxyUrl?: string;
+    width?: number;
+    height?: number;
+  }[];
   fields?: Record<string, unknown>;
   etag?: string;
 }
@@ -514,6 +532,7 @@ export interface PluginSetup extends SetupCopy {
   settings: Record<string, unknown>;
   schema: Record<string, unknown> | null;
   settingLocks?: Record<string, string>;
+  integrationSettingPresence?: Record<string, boolean>;
   kinds: MediaKind[];
   libraries: Library[];
 }
@@ -864,7 +883,7 @@ export function publishedTo(lib: Library): string[] {
 
 export function artUrl(item: KindItem, role = "poster"): string {
   const hit = item.art?.find((a) => a.role === role) ?? item.art?.[0];
-  return hit?.proxyUrl ?? (hit && /^https?:\/\//.test(hit.url) ? hit.url : "");
+  return hit?.proxyUrl ?? (hit?.url && /^https?:\/\//.test(hit.url) ? hit.url : "");
 }
 
 /**

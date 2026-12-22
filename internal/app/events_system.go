@@ -137,7 +137,7 @@ func (a *App) wireSystemEvents() {
 		a.stats.Dashboard().SetOnDeviceRegistered(a.onStatsDeviceRegistered)
 	}
 	if a.state != nil {
-		a.closers = append(a.closers, a.state.Subscribe(a.onStateEvent))
+		a.closers = append(a.closers, a.state.SubscribeWithReadContext(context.Background(), a.onStateEvent))
 	}
 	if a.playback != nil {
 		a.closers = append(a.closers, a.playback.Subscribe(a.onPlaybackEventForAuth))
@@ -162,7 +162,7 @@ func (a *App) runSystemEvents(ctx context.Context) {
 	a.ensureSystemEvents()
 	a.seedClusterMembership(ctx)
 	a.observeReachabilityChange()
-	a.checkDiskSpace()
+	a.checkDiskSpace(ctx)
 
 	diskTick := time.NewTicker(time.Minute)
 	defer diskTick.Stop()
@@ -177,7 +177,7 @@ func (a *App) runSystemEvents(ctx context.Context) {
 			a.observeClusterMembership(ctx)
 			a.observeReachabilityChange()
 		case <-diskTick.C:
-			a.checkDiskSpace()
+			a.checkDiskSpace(ctx)
 		}
 	}
 }
@@ -502,8 +502,15 @@ func (a *App) onWatchlistAvailable(ctx context.Context, userID int64, key core.R
 	name, mt, year := a.lookupTitleInfo(ctx, key)
 	watchedBy := 1
 	if a.db != nil && key != 0 {
+		// user_id 0 holds the server-wide friends feed, not a viewer.
 		var n int
-		if err := a.db.QueryRowContext(ctx, `SELECT COUNT(DISTINCT user_id) FROM watchlist_items WHERE rating_key=?`, int64(key)).Scan(&n); err == nil && n > 0 {
+		err := a.db.QueryRowContext(ctx, `SELECT COUNT(DISTINCT user_id) FROM watchlist_items WHERE item_key=? AND user_id<>0`, int64(key)).Scan(&n)
+		switch {
+		case err != nil:
+			if a.log != nil {
+				a.log.Warn("watchlist availability: count viewers", "title", key.String(), "err", err)
+			}
+		case n > 0:
 			watchedBy = n
 		}
 	}
@@ -687,18 +694,18 @@ func (a *App) onSafetyPolicyUpdated(userID int64, p safety.Policy) {
 	}, events.WithSource("safety"))
 }
 
-func (a *App) onStateEvent(ev state.Event) {
+func (a *App) onStateEvent(ctx context.Context, ev state.Event) {
 	if a == nil || a.eventBus == nil || ev.UserID <= 0 || ev.Key == 0 {
 		return
 	}
 	switch ev.Kind {
 	case state.EventCompleted, state.EventScrobble, state.EventUnscrobble, state.EventProgress:
-		a.publishViewerWatchEvent(ev)
+		a.publishViewerWatchEvent(ctx, ev)
 	case state.EventRated:
 		if ev.Imported || ev.Account {
 			return
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 		defer cancel()
 		username := a.lookupUsername(ctx, ev.UserID)
 		titleName, _, _ := a.lookupTitleInfo(ctx, ev.Key)

@@ -272,7 +272,12 @@ export interface DebridKindInfo {
   label: string;
   tokenUrl?: string;
   blurb?: string;
-  capabilities?: { bulkCacheCheck?: boolean; torrentList?: boolean; cacheVerdicts?: boolean };
+  capabilities?: {
+    bulkCacheCheck?: boolean;
+    torrentList?: boolean;
+    cacheVerdicts?: boolean;
+    cachedPlaybackOnly?: boolean;
+  };
   /** The service runs against an owner-chosen endpoint (see baseUrl). */
   needsBaseUrl?: boolean;
   /** False when operator policy disallows new accounts of this kind. */
@@ -461,6 +466,7 @@ export interface ConfigResponse {
 }
 
 export interface EtherConfig {
+  mediux?: { disabled: boolean };
   prowlarr?: { disabled?: boolean };
   frontends?: Record<
     string,
@@ -592,6 +598,7 @@ export interface EtherConfig {
     preloadContent?: string;
     preloadHouseholdWeight?: number;
     preloadHouseholdScope?: string;
+    preloadHouseholdViewers?: number[];
     preloadEpisodesAhead?: number;
     preloadHistoryDays?: number;
     mode?: string;
@@ -619,6 +626,9 @@ export interface EtherConfig {
     tmdbDisabled?: boolean;
     tvdbKey: string;
     tvdbDisabled?: boolean;
+    tvdbBuiltIn?: boolean;
+    fanartKey?: string;
+    fanartDisabled?: boolean;
     language: string;
     region: string;
     minPopularity: number;
@@ -757,6 +767,12 @@ export interface EtherConfig {
   subsource: {
     enabled: boolean;
     apiKey: string;
+  };
+  napisy24: {
+    enabled: boolean;
+  };
+  napiprojekt: {
+    enabled: boolean;
   };
   llm: {
     enabled: boolean;
@@ -1380,6 +1396,10 @@ export interface ClusterNode {
     hardwareEncoderWorking?: boolean;
     weight?: number;
     egressIp?: string;
+    /** The node is serving Live TV now. */
+    liveTVWorker?: boolean;
+    /** The node should serve Live TV but another node still holds it. */
+    liveTVWaiting?: boolean;
   };
   /** Active playback sessions on the node. */
   load: number;
@@ -1411,8 +1431,34 @@ export interface ClusterSelfRuntime {
   draining: boolean;
 }
 
+/** Where Live TV runs now. nodeId is the chosen Live TV node ("" = server nodes). */
+export interface ClusterLiveTV {
+  nodeId: string;
+  /** The chosen Live TV node is serving. */
+  available: boolean;
+  /** Streams and recordings across every node serving Live TV. */
+  sessions: number;
+  recordings: number;
+  /** Age of the chosen node's last check-in; absent when it has no record. */
+  heartbeatAgeMs?: number;
+  /** Nodes serving Live TV now. */
+  servedBy: string[];
+  /** Nodes that should serve Live TV but are waiting for another node to let go. */
+  waiting?: string[];
+  state:
+    | "dedicated"
+    | "serverNodes"
+    | "failover"
+    | "handingOver"
+    | "returning"
+    | "waiting"
+    | "unavailable"
+    | "unknown";
+  reason?: "offline" | "draining" | "notReady" | "missing" | "noServer";
+}
+
 export interface ClusterStatus {
-  liveTV?: { nodeId: string; available: boolean; sessions: number; recordings: number };
+  liveTV?: ClusterLiveTV;
   /** Gallery fixture only; never consumed outside the mock build. Not a live API contract. */
   mockConsole?: {
     health: Record<
@@ -1537,8 +1583,10 @@ export interface ClusterSetupRequest {
 export interface ClusterSetupStatus {
   available: boolean;
   canPromote?: boolean;
-  state: "idle" | "restarting" | "applying" | "starting" | "complete" | "failed";
+  state: "idle" | "backing_up" | "restarting" | "applying" | "starting" | "complete" | "failed";
   message?: string;
+  /** Fills the message's {placeholders}, such as the table a move could not copy. */
+  params?: Record<string, string>;
 }
 
 export interface AvailabilityConfig {
@@ -1830,6 +1878,9 @@ export interface ClusterDiagnostics {
   acceptingNew: boolean;
   draining: boolean;
   readinessReason?: string;
+  /** Ready but idle on purpose, such as a Live TV node while Live TV runs elsewhere. */
+  inactive?: boolean;
+  inactiveReason?: "liveTVServerNodes" | "liveTVOtherNode";
   transcodeCapacity?: number;
   transcodes?: number;
   remoteTranscodes?: number;

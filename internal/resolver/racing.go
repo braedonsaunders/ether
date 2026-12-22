@@ -101,6 +101,11 @@ func (s *Service) Close() error {
 	s.bgClosed = true
 	s.bgCancel()
 	s.bgMu.Unlock()
+	s.relSets.mu.Lock()
+	if s.relSets.sweep != nil {
+		s.relSets.sweep.Stop()
+	}
+	s.relSets.mu.Unlock()
 	s.clearVersionPrechecks()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	err := s.flushBookkeeping(ctx)

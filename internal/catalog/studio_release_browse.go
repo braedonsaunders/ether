@@ -40,9 +40,9 @@ func (c *Catalog) browseStudioChildren(ctx context.Context, q core.BrowseQuery, 
 	var args []any
 	var err error
 	if alias == "s" {
-		where, args, err = c.storedSeasonsWhere(f, false)
+		where, args, err = c.storedSeasonsWhere(ctx, f, false)
 	} else {
-		where, args, err = c.storedEpisodesWhere(f)
+		where, args, err = c.storedEpisodesWhere(ctx, f)
 	}
 	if err != nil {
 		return core.Page{}, err

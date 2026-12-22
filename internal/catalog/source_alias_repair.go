@@ -255,18 +255,32 @@ func (c *Catalog) publishSourceAliases(ctx context.Context, writes []sourceAlias
 
 // RepairSourceAliases resumes the migration-96 backfill. Each transaction
 // advances the cursor with its alias and binding writes, so retries are safe.
+// Clean stretches of the catalogue are read without a write transaction.
 func (c *Catalog) RepairSourceAliases(ctx context.Context) error {
 	ctx = store.WithSQLiteBackgroundWriter(ctx)
 	// Keep the SQLite writer available between batches of binding moves.
 	const batchSize = 100
+	var cursor core.RatingKey
+	if err := c.db.QueryRowContext(ctx, `SELECT last_key FROM catalog_alias_repair WHERE id=1`).Scan(&cursor); errors.Is(err, sql.ErrNoRows) {
+		return nil
+	} else if err != nil {
+		return fmt.Errorf("catalog alias repair: %w", err)
+	}
 	for {
+		// Batches with nothing to repair, nearly all of them, are passed
+		// over reading only: the cursor is written with the next repair, or
+		// when the walk ends.
+		clean, err := c.cleanAliasBatches(ctx, cursor, batchSize)
+		if err != nil {
+			return fmt.Errorf("catalog alias repair: %w", err)
+		}
 		var writes []sourceAliasWrite
 		done := false
 		var opts *sql.TxOptions
 		if store.DialectOf(c.db) == store.Postgres {
 			opts = &sql.TxOptions{Isolation: sql.LevelRepeatableRead}
 		}
-		err := c.runWriteChunkWithOptions(ctx, opts, func(ctx context.Context, tx *sql.Tx) error {
+		err = c.runWriteChunkWithOptions(ctx, opts, func(ctx context.Context, tx *sql.Tx) error {
 			if err := store.LockKey(ctx, store.DialectOf(c.db), tx, "catalog-alias-repair"); err != nil {
 				return err
 			}
@@ -279,6 +293,9 @@ func (c *Catalog) RepairSourceAliases(ctx context.Context) error {
 			if err != nil {
 				return err
 			}
+			// Start after the batches just read clean, unless the stored
+			// cursor is already past them.
+			last = max(last, clean)
 			rows, err := tx.QueryContext(ctx, `SELECT key FROM catalog_titles WHERE key>? AND `+packedCatalogTitle+` ORDER BY key LIMIT ?`, last, batchSize)
 			if err != nil {
 				return err
@@ -306,6 +323,7 @@ func (c *Catalog) RepairSourceAliases(ctx context.Context) error {
 			} else {
 				_, err = tx.ExecContext(ctx, `UPDATE catalog_alias_repair SET last_key=? WHERE id=1`, last)
 			}
+			cursor = last
 			return err
 		})
 		if err != nil {
@@ -319,4 +337,59 @@ func (c *Catalog) RepairSourceAliases(ctx context.Context) error {
 			return nil
 		}
 	}
+}
+
+// cleanAliasBatches walks the packed titles after from in read-only batches
+// while they have no alias to repair, and returns the last key of the last
+// clean batch (from when the first has work). A batch is read in its own
+// short transaction so the walk never pins the WAL.
+func (c *Catalog) cleanAliasBatches(ctx context.Context, from core.RatingKey, batchSize int) (core.RatingKey, error) {
+	for ctx.Err() == nil {
+		next, clean, err := c.cleanAliasBatch(ctx, from, batchSize)
+		if err != nil || !clean {
+			return from, err
+		}
+		if next == from {
+			return from, nil // the end: the write chunk finishes the walk
+		}
+		from = next
+	}
+	return from, ctx.Err()
+}
+
+func (c *Catalog) cleanAliasBatch(ctx context.Context, from core.RatingKey, batchSize int) (core.RatingKey, bool, error) {
+	tx, err := c.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return from, false, err
+	}
+	defer tx.Rollback()
+	rows, err := tx.QueryContext(ctx, `SELECT key FROM catalog_titles WHERE key>? AND `+packedCatalogTitle+` ORDER BY key LIMIT ?`, from, batchSize)
+	if err != nil {
+		return from, false, err
+	}
+	var keys []core.RatingKey
+	for rows.Next() {
+		var key core.RatingKey
+		if err := rows.Scan(&key); err != nil {
+			rows.Close()
+			return from, false, err
+		}
+		keys = append(keys, key)
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil || len(keys) == 0 {
+		return from, err == nil, err
+	}
+	for batch := range slices.Chunk(keys, 500) {
+		pairs, err := findPackedAliasPairs(ctx, tx, batch)
+		if err != nil || len(pairs) > 0 {
+			return from, false, err
+		}
+	}
+	if len(keys) < batchSize {
+		// The last batch: leave it to the write chunk, which ends the walk.
+		return from, false, nil
+	}
+	return keys[len(keys)-1], true, nil
 }

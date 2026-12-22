@@ -85,17 +85,8 @@ func MatrixClients(live, availabilityMonitor bool) []Client {
 			for j := range clients[i].Steps {
 				step := &clients[i].Steps[j]
 				step.Path = "/{stremio}" + step.Path
-				if step.Name == "catalog movies" {
-					old := step.Discover
-					step.Discover = func(vars map[string]string, body []byte) {
-						old(vars, body)
-						var catalog struct {
-							Metas json.RawMessage `json:"metas"`
-						}
-						if json.Unmarshal(body, &catalog) == nil {
-							discoverMatrixArtwork(vars, catalog.Metas, "stremioPoster", "/stremio/image/", "poster")
-						}
-					}
+				if step.Name == "catalog movies" || step.Name == "catalog series" {
+					step.Discover = combineDiscover(step.Discover, discoverMatrixStremioPoster(step.Name == "catalog movies"))
 				}
 			}
 			clients[i].Steps = append(clients[i].Steps,
@@ -235,6 +226,23 @@ func discoverMatrixStremioStream(vars map[string]string, body []byte) {
 	token, tail, split := strings.Cut(rest, "/")
 	if ok && split && token != "" && tail == "file" {
 		vars["stremioTicket"] = url.PathEscape(token)
+	}
+}
+
+func discoverMatrixStremioPoster(firstCatalog bool) func(map[string]string, []byte) {
+	return func(vars map[string]string, body []byte) {
+		if firstCatalog {
+			delete(vars, "stremioPoster")
+		}
+		if vars["stremioPoster"] != "" {
+			return
+		}
+		var catalog struct {
+			Metas json.RawMessage `json:"metas"`
+		}
+		if json.Unmarshal(body, &catalog) == nil {
+			discoverMatrixArtwork(vars, catalog.Metas, "stremioPoster", "/stremio/image/", "poster")
+		}
 	}
 }
 

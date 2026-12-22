@@ -215,7 +215,7 @@ func TestPassthroughHandOffToSteadyMovesTheChannel(t *testing.T) {
 	src := StreamSource{ID: "p", URL: up.URL + "/live.m3u8", Enabled: true}
 	viewer := func(id string) *session {
 		ss := &session{info: SessionInfo{ID: id, Channel: c}, inputSource: src, inputURL: src.URL, ctx: t.Context()}
-		ss.owned = s.acquirePassthrough(ss)
+		ss.owned = s.acquirePassthrough(t.Context(), ss)
 		t.Cleanup(ss.owned.close)
 		return ss
 	}

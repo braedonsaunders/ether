@@ -189,6 +189,27 @@ func RowViewHydrateEntries(ctx context.Context, viewer *core.User, refs []core.N
 			}
 			return &t, nil
 		}
+		movies := make([]core.Title, 0, len(keys))
+		for _, key := range keys {
+			if t, ok := titles[key]; ok && t.Type == core.TypeMovie {
+				movies = append(movies, t)
+			}
+		}
+		ctx = vis.PrepareLocalMovies(ctx, viewer, movies)
+		if preparer, ok := vis.Policy.(frontend.VisibilityEvidencePreparer); ok {
+			// The policy reads its stored evidence for the page and the
+			// parents it inherits from once; each check below reads none.
+			evidence := make([]core.Title, 0, len(titles)+len(inherited))
+			for _, t := range titles {
+				evidence = append(evidence, t)
+			}
+			for _, t := range inherited {
+				evidence = append(evidence, t)
+			}
+			if len(evidence) != 0 {
+				ctx = preparer.PrepareVisibilityEvidence(ctx, viewer, evidence)
+			}
+		}
 		var otherRefs []core.NeutralEntryRef
 		var otherIndexes []int
 		var discoveryTitles []core.Title

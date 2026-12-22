@@ -19,11 +19,12 @@ import {
   Sparkles,
   Upload,
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import { useApp } from "../../app-context";
 import { useInlineConfigError } from "../../components/ConfigProblems";
 import { MoreOptions } from "../../components/ConfigSection";
+import { useViewers, viewerName } from "../../components/pickers";
 import { Drawer } from "../../components/Drawer";
 import { ResponsiveActions } from "../../components/ResponsiveActions";
 import { RestartButton } from "../../components/RestartDrawer";
@@ -32,7 +33,8 @@ import { SettingsRow } from "../../components/SettingsRow";
 import { ToolbarPicker } from "../../components/ToolbarPicker";
 import { ErrorPanel } from "../../components/feedback";
 import { Field, NumberInput, SecretInput } from "../../components/fields";
-import { PageTabBar, SubtabNav, pageGutters, useRouteTab } from "../../components/layout";
+import { useRouteTab } from "../../components/layout";
+import { PageSections, pageGutters } from "../../components/PageHeader";
 import { Workspace } from "../../components/workspace";
 import { localized, t, tn, tx } from "../../i18n";
 import { api, apiFetch, ApiError } from "../../lib/api";
@@ -205,16 +207,19 @@ function preloadFailureReasons(summary: PreloadStatus["failureSummary"]) {
 }
 
 export type CacheSnapshot = {
-  files?: {
-    libraryKey: string;
-    library: string;
-    ref: string;
-    name: string;
-    size: number;
-    lastOpen: string;
-    inUse: boolean;
-    retained?: boolean;
-  }[];
+  readingDrive?: boolean;
+  files?:
+    | {
+        libraryKey: string;
+        library: string;
+        ref: string;
+        name: string;
+        size: number;
+        lastOpen: string;
+        inUse: boolean;
+        retained?: boolean;
+      }[]
+    | null;
   policy?: Policy;
   shared?: boolean;
   clustered?: boolean;
@@ -342,22 +347,15 @@ function ArtworkClearMenu({
   );
 }
 
-async function loadCacheSnapshot(path: string, signal: AbortSignal): Promise<CacheSnapshot> {
-  const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(10_000)]);
+async function loadCacheSnapshot(path: string, signal: AbortSignal): Promise<CacheSnapshot | null> {
   try {
-    while (true) {
-      try {
-        return await apiFetch<CacheSnapshot>(path, { signal: requestSignal });
-      } catch (error) {
-        if (!(error instanceof ApiError) || error.code !== "cache_snapshot_pending") throw error;
-        // A cold server is building its first snapshot. Keep the entire load
-        // within the same deadline, including any retries.
-        await new Promise<void>((resolve) => window.setTimeout(resolve, 1_000));
-        requestSignal.throwIfAborted();
-      }
-    }
+    const snapshot = await apiFetch<CacheSnapshot | { pending: true }>(path, {
+      signal: AbortSignal.any([signal, AbortSignal.timeout(10_000)]),
+    });
+    return "pending" in snapshot ? null : snapshot;
   } catch (error) {
     if (error instanceof ApiError) {
+      if (error.code === "cache_snapshot_pending") return null;
       if (error.status === 401 || error.status === 403) throw error;
       const detail = (error.body as { error?: string | { message?: unknown } } | null)?.error;
       const message = typeof detail === "string" ? detail : detail?.message;
@@ -365,6 +363,20 @@ async function loadCacheSnapshot(path: string, signal: AbortSignal): Promise<Cac
     }
     throw new Error(t("Could not load cache information."));
   }
+}
+
+function retainKnownCacheValues(snapshot: CacheSnapshot, previous?: CacheSnapshot): CacheSnapshot {
+  if (!snapshot.readingDrive || !previous || snapshot.directory !== previous.directory)
+    return snapshot;
+  return {
+    ...snapshot,
+    used: snapshot.used || previous.used,
+    protectedBytes: snapshot.protectedBytes || previous.protectedBytes,
+    posters:
+      snapshot.posters?.count || snapshot.posters?.bytes ? snapshot.posters : previous.posters,
+    files: snapshot.files ?? previous.files,
+    releases: snapshot.releases.length ? snapshot.releases : previous.releases,
+  };
 }
 
 export default function Cache() {
@@ -398,11 +410,23 @@ export default function Cache() {
 
   const explorer = tab === "explorer";
   const artwork = useArtworkStorage(tab === "artwork");
+  const snapshotKind = explorer ? "files" : "summary";
+  const previousSnapshots = useRef<Partial<Record<"files" | "summary", CacheSnapshot>>>({});
   const live = useAsync(
-    (signal) => loadCacheSnapshot(explorer ? "/cache/?files=1" : "/cache/", signal),
+    async (signal) => {
+      const result = await loadCacheSnapshot(explorer ? "/cache/?files=1" : "/cache/", signal);
+      signal.throwIfAborted();
+      const previous = previousSnapshots.current[snapshotKind] ?? previousSnapshots.current.summary;
+      if (!result) return { snapshot: previous, readingDrive: true, pending: true };
+      const snapshot = retainKnownCacheValues(result, previous);
+      previousSnapshots.current[snapshotKind] = snapshot;
+      return { snapshot, readingDrive: result.readingDrive === true, pending: false };
+    },
     [],
-    explorer ? "files" : "summary",
+    snapshotKind,
   );
+  const snap = live.data?.snapshot;
+  const readingDrive = live.data?.readingDrive === true;
   const discovery = useDiscoverySettings();
 
   // Keep the explorer live, and back off after failures.
@@ -415,7 +439,7 @@ export default function Cache() {
     () => {
       if (!live.loading) void live.reload();
     },
-    Math.min(5000 * 2 ** pollFailures, 60_000),
+    live.data?.pending ? 1_000 : Math.min(5000 * 2 ** pollFailures, 60_000),
   );
   const { draft, setDraft, dirty, reset, rebase } = useDraft<Policy>(config.data?.cache);
   useUnsavedGuard(dirty);
@@ -448,11 +472,11 @@ export default function Cache() {
   const passwordError = passwordProblem && configFieldMessage(passwordProblem);
   const dirError = dirProblem && configFieldMessage(dirProblem);
   useInlineConfigError(error, dirProblems);
-  const activeDirectory = live.data?.directory ?? config.data?.cache.dir ?? "";
+  const activeDirectory = snap?.directory ?? config.data?.cache.dir ?? "";
   const disk = useAsync(() => api.disk(activeDirectory), [activeDirectory]);
   const draftUsesActiveDisk =
     draft?.storage === "shared" && draft.nasShare
-      ? draft.nasShare === live.data?.policy?.nasShare
+      ? draft.nasShare === snap?.policy?.nasShare
       : draft?.dir === activeDirectory;
   const patch = (v: Partial<Policy>) => {
     if (
@@ -606,7 +630,6 @@ export default function Cache() {
       </Workspace>
     );
 
-  const snap = live.data;
   const preloadStatusTab = tab === "preloading" && !showPreloadSettings;
   const showSnapshotError = tab === "overview" || explorer || preloadStatusTab;
   const snapshotLoading = !snap && !live.error;
@@ -648,6 +671,7 @@ export default function Cache() {
   const enabled = draft.mode !== "off",
     speculate = enabled && !draft.disableSpeculation,
     shelfEnabled = enabled && Boolean(draft.preloadEnabled);
+  const openingWindowMode = draft.detailBytes ? "fixed" : "automatic";
 
   const preloadWait = preloadWaitMessage(snap?.preload);
   const preloadActivityMessage =
@@ -661,17 +685,22 @@ export default function Cache() {
   const preloadFailures = preloadFailureReasons(snap?.preload.failureSummary).filter(
     (reason) => reason.count,
   );
+  const storageScope = snap?.shared
+    ? snap.clustered
+      ? { label: t("Shared cluster pool"), compact: t("Cluster") }
+      : { label: t("NAS storage"), compact: "NAS" }
+    : { label: t("This node"), compact: t("Local") };
 
   return (
     <Workspace
       title={t("Cache")}
+      showTitleBadgesOnPhone
       titleBadges={
-        <Badge variant="secondary">
-          {snap?.shared
-            ? snap.clustered
-              ? t("Shared cluster pool")
-              : t("NAS storage")
-            : t("This node")}
+        <Badge variant="secondary" title={storageScope.label} className="max-sm:px-1.5">
+          <span className="max-sm:sr-only">{storageScope.label}</span>
+          <span className="max-w-8 truncate sm:hidden" aria-hidden>
+            {storageScope.compact}
+          </span>
         </Badge>
       }
       actions={
@@ -748,7 +777,7 @@ export default function Cache() {
           />
         </>
       }
-      status={
+      notices={
         <>
           {storage && (
             <div
@@ -793,19 +822,16 @@ export default function Cache() {
           )}
         </>
       }
-      tabs={
-        <PageTabBar
-          overflow
-          ariaLabel={t("Cache sections")}
-          active={tab}
-          onSelect={(key) => navigate(`/cache/${key}`)}
-          tabs={tabs.map((tabDef) =>
-            tabDef.key === "explorer" && snap?.releases.length
-              ? { ...tabDef, count: snap.releases.length }
-              : tabDef,
-          )}
-        />
-      }
+      tabs={{
+        ariaLabel: t("Cache sections"),
+        active: tab,
+        onSelect: (key) => navigate(`/cache/${key}`),
+        tabs: tabs.map((tabDef) =>
+          tabDef.key === "explorer" && snap?.releases.length
+            ? { ...tabDef, count: snap.releases.length }
+            : tabDef,
+        ),
+      }}
     >
       <div className="workspace-scroll-pane @container flex flex-1 flex-col lg:min-h-0">
         <main
@@ -849,6 +875,7 @@ export default function Cache() {
             <div className={cn(pageGutters, "py-4 sm:py-6 cockpit:min-h-0 cockpit:flex-1")}>
               <CacheOverview
                 snapshot={snap}
+                readingDrive={readingDrive}
                 policy={snap?.policy ?? saved}
                 name={activePolicyName}
                 freeBytes={disk.data?.freeBytes}
@@ -875,10 +902,11 @@ export default function Cache() {
               />
             </div>
           ) : tab === "explorer" ? (
-            snap ? (
+            snap || readingDrive ? (
               <div className={cn(pageGutters, "flex flex-1 flex-col py-4 sm:py-6 lg:min-h-0")}>
                 <CacheExplorer
-                  snapshot={{ ...snap, policy: snap.policy ?? saved }}
+                  snapshot={snap ? { ...snap, policy: snap.policy ?? saved } : undefined}
+                  readingDrive={readingDrive}
                   policyName={activePolicyName}
                   busy={busy !== null}
                   onPin={(releaseId, pinned) => void action("pin", { releaseId, pinned })}
@@ -909,7 +937,7 @@ export default function Cache() {
             </div>
           ) : (
             <div className={cn(pageGutters, "space-y-5 py-4 sm:py-6")}>
-              <SubtabNav
+              <PageSections
                 ariaLabel={t("Preloading")}
                 active={showPreloadSettings ? "settings" : preloadSection!}
                 onSelect={(key) => setParams(key === "settings" ? {} : { section: key })}
@@ -1109,22 +1137,44 @@ export default function Cache() {
                     <SettingsRow
                       setting="opening-window"
                       title={<label htmlFor="cache-opening">{t("Opening window")}</label>}
-                      description={t(
-                        "2–64 MiB for detail pages. Larger windows use more bandwidth; startup still depends on the source and client.",
-                      )}
+                      description={
+                        draft.detailBytes
+                          ? t(
+                              "2–64 MiB for detail pages. Larger windows use more bandwidth; startup still depends on the source and client.",
+                            )
+                          : t("Automatic: about 40 seconds of the source, capped at 256 MiB.")
+                      }
                       control={
-                        <span className="flex items-center gap-2">
-                          <NumberInput
+                        <span className="flex flex-wrap items-center gap-2">
+                          <ToolbarPicker
                             id="cache-opening"
-                            aria-label={t("Opening window")}
-                            className="w-28"
-                            min={2}
-                            max={64}
+                            ariaLabel={t("Opening window")}
                             disabled={!speculate}
-                            value={(draft.detailBytes || 2 * MiB) / MiB}
-                            onChange={(n) => patch({ detailBytes: Math.round(n * MiB) })}
+                            searchable={false}
+                            value={openingWindowMode}
+                            onChange={(mode) => {
+                              if (mode !== openingWindowMode)
+                                patch({ detailBytes: mode === "automatic" ? 0 : 32 * MiB });
+                            }}
+                            options={[
+                              { value: "automatic", label: t("Automatic") },
+                              { value: "fixed", label: t("Fixed size") },
+                            ]}
                           />
-                          <span className="text-sm text-fg-muted">MiB</span>
+                          {draft.detailBytes ? (
+                            <span className="flex items-center gap-2">
+                              <NumberInput
+                                aria-label={t("Fixed size")}
+                                className="w-28"
+                                min={2}
+                                max={64}
+                                disabled={!speculate}
+                                value={draft.detailBytes / MiB}
+                                onChange={(n) => patch({ detailBytes: Math.round(n * MiB) })}
+                              />
+                              <span className="text-sm text-fg-muted">MiB</span>
+                            </span>
+                          ) : null}
                         </span>
                       }
                     />
@@ -1337,10 +1387,18 @@ export default function Cache() {
                         options={[
                           { value: "home", label: t("Owner & Plex Home members") },
                           { value: "all", label: t("All active shared viewers") },
+                          { value: "viewers", label: t("Specific viewers") },
                         ]}
                       />
                     }
                   />
+                  {draft.preloadHouseholdScope === "viewers" && (
+                    <PreloadViewerChoice
+                      disabled={!shelfEnabled}
+                      value={draft.preloadHouseholdViewers ?? []}
+                      onChange={(ids) => patch({ preloadHouseholdViewers: ids })}
+                    />
+                  )}
                   {draft.preloadContent !== "movies" && (
                     <SettingsRow
                       setting="episode-window-per-show"
@@ -2178,5 +2236,49 @@ export default function Cache() {
         )}
       </Drawer>
     </Workspace>
+  );
+}
+
+/** Chooses the viewers whose history guides the preload shelf. */
+function PreloadViewerChoice({
+  value,
+  onChange,
+  disabled,
+}: {
+  value: number[];
+  onChange: (ids: number[]) => void;
+  disabled: boolean;
+}) {
+  const { viewers } = useViewers();
+  const active = (viewers ?? []).filter((v) => v.accessStatus !== "inactive");
+  return (
+    <SettingsRow
+      setting="learn-from-viewers"
+      title={t("Viewers to learn from")}
+      description={t(
+        "Only these viewers' watching guides the shelf. Inactive viewers are skipped.",
+      )}
+      control={
+        <div
+          role="group"
+          aria-label={t("Viewers to learn from")}
+          className="grid max-h-56 gap-1 overflow-y-auto text-sm sm:min-w-48"
+        >
+          {active.map((v) => (
+            <label key={v.id} className="flex items-center gap-2 max-md:min-h-10">
+              <input
+                type="checkbox"
+                disabled={disabled}
+                checked={value.includes(v.id)}
+                onChange={(e) =>
+                  onChange(e.target.checked ? [...value, v.id] : value.filter((id) => id !== v.id))
+                }
+              />
+              <span className="min-w-0 break-words">{viewerName(v)}</span>
+            </label>
+          ))}
+        </div>
+      }
+    />
   );
 }

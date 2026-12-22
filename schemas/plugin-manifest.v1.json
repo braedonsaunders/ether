@@ -829,6 +829,15 @@
                         "fact": {
                           "type": "boolean"
                         },
+                        "facetValues": {
+                          "items": {
+                            "type": "string"
+                          },
+                          "minItems": 1,
+                          "maxItems": 64,
+                          "uniqueItems": true,
+                          "type": "array"
+                        },
                         "indexed": {
                           "type": "boolean"
                         },
@@ -839,6 +848,9 @@
                           "type": "string"
                         },
                         "rules": {
+                          "type": "boolean"
+                        },
+                        "presence": {
                           "type": "boolean"
                         },
                         "type": {
@@ -1702,6 +1714,9 @@
                       "podcast",
                       "photo"
                     ]
+                  },
+                  "metadataOnly": {
+                    "type": "boolean"
                   },
                   "present": {
                     "properties": {

@@ -120,6 +120,8 @@ func TestGuideWindowDense128x3h(t *testing.T) {
 	if err = tx.Commit(); err != nil {
 		t.Fatal(err)
 	}
+	// Direct SQL bypasses the lineup commit path; read channel existence as a commit would.
+	s.enabled(ctx)
 	// Reconcile channel existence once after direct SQL fixture setup.
 	if _, err = s.Channels(ctx); err != nil {
 		t.Fatal(err)
@@ -401,6 +403,8 @@ func TestGuideWindowTooDense(t *testing.T) {
 	if err = tx.Commit(); err != nil {
 		t.Fatal(err)
 	}
+	// Direct SQL bypasses the lineup commit path; read channel existence as a commit would.
+	s.enabled(ctx)
 	if _, err = s.Channels(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -490,7 +494,7 @@ func TestGuideWindowRefreshPreservesAccountHealth(t *testing.T) {
 	if _, err := s.o.DB.ExecContext(ctx, `UPDATE livetv_sources SET data='{"id":"provider","account":{"status":"Expired"}}' WHERE id='provider'`); err != nil {
 		t.Fatal(err)
 	}
-	now := time.Unix(0, clock.Add(int64(authCacheTTL)))
+	now := time.Unix(0, clock.Add(int64(time.Minute)))
 	rev := s.healthRev.Load()
 	if _, err := s.loadGuideWindowSources(ctx, channels, now); err != nil {
 		t.Fatal(err)

@@ -122,11 +122,11 @@ func (l localPersonalAdapter) BrowseFolder(ctx context.Context, viewer *core.Use
 	exact := core.ExactListingTotal(ctx)
 	if !exact && incFolders {
 		t := personalFolderTitle(localmedia.PersonalFolder{ID: 1, LibraryID: lib.ID})
-		incFolders = experience.TitleAllowed(surfaceViewerPolicy{app: l.app}, active, &t)
+		incFolders = experience.TitleAllowedContext(ctx, surfaceViewerPolicy{app: l.app}, active, &t)
 	}
 	if !exact && incVideos {
 		t := personalItemTitle(localmedia.PersonalItem{FileID: 1, LibraryID: lib.ID})
-		incVideos = experience.TitleAllowed(surfaceViewerPolicy{app: l.app}, active, &t)
+		incVideos = experience.TitleAllowedContext(ctx, surfaceViewerPolicy{app: l.app}, active, &t)
 	}
 	if !incFolders && !incVideos {
 		return core.Page{Items: []core.Title{}, Total: 0, TotalExact: true}, nil
@@ -637,6 +637,10 @@ func (a *App) cachedOrLocalPersonalGetMany(ctx context.Context, keys []core.Rati
 }
 
 func (a *App) personalRecentTitles(ctx context.Context, viewer *core.User, libID core.LibraryID, limit int) ([]core.Title, error) {
+	return a.personalRecentTitlesExcluding(ctx, viewer, libID, limit, nil)
+}
+
+func (a *App) personalRecentTitlesExcluding(ctx context.Context, viewer *core.User, libID core.LibraryID, limit int, excluded []core.RatingKey) ([]core.Title, error) {
 	if a == nil || viewer == nil || libID <= 0 || a.spikeLibrary != nil {
 		return nil, nil
 	}
@@ -645,17 +649,20 @@ func (a *App) personalRecentTitles(ctx context.Context, viewer *core.User, libID
 		return nil, nil
 	}
 	active, _, err := a.authorizePersonalLibrary(ctx, viewer, libID, false, false)
-	if err != nil {
+	if errors.Is(err, core.ErrNotFound) {
 		return nil, nil
 	}
-	items, err := svc.ListRecentPersonal(core.WithCatalogViewer(ctx, active), libID, limit)
+	if err != nil {
+		return nil, err
+	}
+	items, err := svc.ListRecentPersonal(core.WithCatalogViewer(ctx, active), libID, limit, excluded...)
 	if err != nil {
 		return nil, err
 	}
 	out := make([]core.Title, 0, len(items))
 	for i := range items {
 		t := personalItemTitle(items[i])
-		if experience.TitleAllowed(a.safety, active, &t) {
+		if experience.TitleAllowedContext(ctx, a.safety, active, &t) {
 			out = append(out, t)
 		}
 	}
@@ -673,7 +680,7 @@ func (l localPersonalAdapter) ExportVideos(ctx context.Context, viewer *core.Use
 		return nil, err
 	}
 	sample := personalItemTitle(localmedia.PersonalItem{FileID: 1, LibraryID: lib.ID})
-	if !experience.TitleAllowed(surfaceViewerPolicy{app: l.app}, active, &sample) {
+	if !experience.TitleAllowedContext(ctx, surfaceViewerPolicy{app: l.app}, active, &sample) {
 		return nil, nil
 	}
 	fileID, _ := after.LocalFileID()

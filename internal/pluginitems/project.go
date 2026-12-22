@@ -76,9 +76,10 @@ func resolveLevelPresentation(level string, decl plugins.MediaKindMeta, present 
 		}
 	}
 	res := libraries.ResolveKindPresentations(libraries.KindPresentationInput{
-		Media:   decl.Media,
-		Levels:  levels,
-		Present: present,
+		Media:        decl.Media,
+		Levels:       levels,
+		Present:      present,
+		MetadataOnly: decl.MetadataOnly,
 	}, core.PresentationOverrides{})
 	class := decl.EffectiveLevelMedia(level, res.MediaClass)
 	role := res.LevelRoles[level]
@@ -161,6 +162,7 @@ func ProjectWithText(item core.KindItem, decl plugins.MediaKindMeta, present cor
 		ReleaseMBID:       releaseMBID,
 		KindLevel:         item.Level,
 		KindLaunchable:    declared && level.Launchable,
+		KindAllowStereo:   item.AllowStereo,
 		OrderedList:       declared && level.Members,
 		PrimaryChildLevel: primaryChildLevel,
 		ItemIndex:         effIndex,
@@ -1171,7 +1173,7 @@ func PresentationArt(item core.KindItem) []core.KindArtRef {
 	for _, image := range item.Art {
 		switch strings.ToLower(strings.TrimSpace(image.Role)) {
 		case "", "poster", "cover", "front", "square", "thumb":
-			hasCover = strings.TrimSpace(image.URL) != ""
+			hasCover = strings.TrimSpace(image.Source()) != ""
 		}
 		if hasCover {
 			break
@@ -1204,7 +1206,7 @@ func ApplyArtwork(t *core.Title, item core.KindItem) {
 	if len(item.Art) > 0 {
 		var thumb string
 		for _, a := range PresentationArt(item) {
-			u := strings.TrimSpace(a.URL)
+			u := strings.TrimSpace(a.ProjectedPath())
 			if u == "" {
 				continue
 			}

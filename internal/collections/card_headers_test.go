@@ -8,6 +8,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/collections"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/experience"
+	"github.com/braedonsaunders/ether/internal/reqmemo"
 )
 
 func TestCollectionHeadersRespectGrantedLibraryRules(t *testing.T) {
@@ -133,4 +134,45 @@ func TestCollectionCardProbesLiveFacetWithoutMaterializingMembers(t *testing.T) 
 		t.Fatalf("hidden collection appeared in card name matches: %v (%v)", keys, err)
 	}
 
+}
+
+func TestCollectionCardsAreProvedOncePerRequest(t *testing.T) {
+	e := newEnv(t, withOpts(collections.WithCollectionCardFilter(func(_ context.Context, _ *core.User, typ core.MediaType) (core.Filter, bool, error) {
+		return core.Filter{Type: typ, LocalOnly: true}, true, nil
+	})))
+	sp := spec("Science Fiction cards", "movie", catalogSource(), rl("genre", "is", "Science Fiction"))
+	sp.LocalOnly = true
+	saved, err := e.svc.CreateSpecDeferred(e.ctx, sp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := core.ParseRatingKey(saved.RatingKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	read := func(ctx context.Context) *core.Collection {
+		t.Helper()
+		cards, err := e.svc.CollectionCardHeaders(ctx, owner, []core.RatingKey{key})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cards[key]
+	}
+	request := reqmemo.With(e.ctx)
+	first := read(request)
+	if first == nil {
+		t.Fatal("missing card")
+	}
+	title := first.Title
+	first.Title = "changed by its caller"
+	sp.BrowseInApps = false
+	if _, err := e.svc.UpdateSpec(e.ctx, saved.ID, sp); err != nil {
+		t.Fatal(err)
+	}
+	if again := read(request); again == nil || again.Title != title {
+		t.Fatalf("the same request read its card again or shared it: %+v", again)
+	}
+	if later := read(reqmemo.With(e.ctx)); later != nil {
+		t.Fatalf("a later request kept the hidden card: %+v", later)
+	}
 }

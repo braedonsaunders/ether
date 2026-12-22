@@ -8,6 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"runtime"
+	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -20,6 +22,9 @@ type sqlitePoolConnector struct {
 	dsn      string
 	pragmas  []string
 	readOnly bool
+	// plans makes each connection of a read-only pool able to plan the
+	// statements of commit work; see OpenSQLitePlanReader.
+	plans bool
 	// conns holds the connections of a read/write pool, which hands
 	// database/sql checkouts that take one at first use. A read-only pool
 	// has none: database/sql pools its connections itself.
@@ -59,28 +64,49 @@ func (c *sqlitePoolConnector) open(ctx context.Context) (*sqliteConn, error) {
 	}
 	sc.backgroundRetire = !c.closeInline
 	sc.readOnlyPool = c.readOnly
+	if c.conns != nil {
+		sc.mmapSuspended = c.conns.suspendMmap.Load()
+	}
+	discard := func() {
+		if ctx.Err() != nil && sc.backgroundRetire {
+			_ = retireSQLiteConnection(sc.closeNative)
+		} else {
+			_ = sc.closeNative()
+		}
+	}
 	exec := sc.inner.(driver.ExecerContext)
 	for _, pragma := range c.pragmas {
+		if sc.mmapSuspended && strings.HasPrefix(pragma, "mmap_size(") {
+			pragma = "mmap_size(0)"
+		}
 		if _, err := exec.ExecContext(ctx, "PRAGMA "+pragma, nil); err != nil {
-			if ctx.Err() != nil && sc.backgroundRetire {
-				_ = retireSQLiteConnection(sc.closeNative)
-			} else {
-				_ = sc.closeNative()
-			}
+			discard()
 			return nil, fmt.Errorf("configure SQLite %s: %w", pragma, sc.gate.observeIO(err))
 		}
 	}
 	// Session setup runs after the pragmas: changing temp_store drops
 	// the connection's TEMP schema, which would wipe anything a setup
 	// installed during Open.
-	if !c.readOnly {
-		sc.sessionReady = runSQLiteSessionSetups(ctx, sc.inner)
+	switch {
+	case !c.readOnly:
+		sc.setupSession(ctx)
+	case c.plans:
+		if err := sc.setupPlanSession(ctx); err != nil {
+			discard()
+			return nil, sc.gate.observeIO(err)
+		}
 	}
+	// The pragmas and the session reload the schema.
+	sc.settleWork()
 	return sc, nil
 }
 
 func openSQLitePool(dsn string, connections int, readOnly bool, pragmas ...string) *sql.DB {
-	connector := &sqlitePoolConnector{dsn: dsn, pragmas: pragmas, readOnly: readOnly}
+	return openSQLiteConnector(&sqlitePoolConnector{dsn: dsn, pragmas: pragmas, readOnly: readOnly}, connections)
+}
+
+func openSQLiteConnector(connector *sqlitePoolConnector, connections int) *sql.DB {
+	dsn, readOnly := connector.dsn, connector.readOnly
 	if gate := gateFor(dsn); gate != nil && !readOnly {
 		// database/sql does not limit the checkouts: a checkout is not a
 		// connection until it runs something, and connections bounds those.
@@ -138,9 +164,10 @@ func PoolWaitTime(db *sql.DB) time.Duration {
 // Nothing here runs on a timer. A connection that has sat idle for
 // sqliteConnIdleTime is closed when a later one comes back.
 type sqliteConns struct {
-	open     func(context.Context) (*sqliteConn, error)
-	gate     *writeGate
-	capacity int
+	open        func(context.Context) (*sqliteConn, error)
+	gate        *writeGate
+	capacity    int
+	suspendMmap atomic.Bool
 
 	mu sync.Mutex
 	// idle is the connections nobody holds, most recently used last. The
@@ -178,9 +205,19 @@ func (p *sqliteConns) take(ctx context.Context, writer bool) (*sqliteConn, error
 		return nil, errSQLiteClosed
 	}
 	if n := len(p.idle); n > 0 {
-		conn := p.idle[n-1]
-		p.idle[n-1] = nil
-		p.idle = p.idle[:n-1]
+		i := n - 1
+		if writer {
+			// While an online move's capture changes, the writer takes a
+			// connection that already has the current one, so it installs
+			// none in its turn (online_move_capture.go).
+			if want := p.gate.currentCapture(); p.idle[i].capture != want {
+				if j := slices.IndexFunc(p.idle, func(c *sqliteConn) bool { return c.capture == want }); j >= 0 {
+					i = j
+				}
+			}
+		}
+		conn := p.idle[i]
+		p.idle = slices.Delete(p.idle, i, i+1)
 		p.mu.Unlock()
 		return p.ready(ctx, conn)
 	}
@@ -199,6 +236,7 @@ func (p *sqliteConns) take(ctx context.Context, writer bool) (*sqliteConn, error
 	p.mu.Unlock()
 
 	start := time.Now()
+	censusPoolWait(ctx)
 	finish := trackQueryWait(ctx, poolAcquire)
 	waited := func() {
 		p.waited.Add(int64(time.Since(start)))
@@ -245,7 +283,9 @@ func (p *sqliteConns) served(ctx context.Context, conn *sqliteConn, ok bool) (*s
 func (p *sqliteConns) ready(ctx context.Context, conn *sqliteConn) (*sqliteConn, error) {
 	conn.closeLate()
 	if err := conn.resetSession(ctx); err != nil {
-		_ = p.put(conn, false)
+		// It was idle: closing it ends no read, so it is no event for the
+		// WAL reclaimer, whose own checkout may be the one asking.
+		_ = p.takeBack(conn, false)
 		return nil, err
 	}
 	return conn, nil
@@ -254,6 +294,7 @@ func (p *sqliteConns) ready(ctx context.Context, conn *sqliteConn) (*sqliteConn,
 func (p *sqliteConns) openOne(ctx context.Context) (*sqliteConn, error) {
 	// A request's trace counts opening a connection as pool acquire, like
 	// waiting for one.
+	censusPoolOpen(ctx)
 	if finish := trackQueryWait(ctx, poolAcquire); finish != nil {
 		defer finish()
 	}
@@ -285,11 +326,27 @@ func (p *sqliteConns) dropLocked() {
 }
 
 // put takes a connection back from its holder. keep says it can serve
-// another checkout; otherwise it is closed.
+// another checkout; otherwise it is closed. Whatever the connection read has
+// ended, so a WAL that reader held may be truncated now (see wal_hold.go).
 func (p *sqliteConns) put(conn *sqliteConn, keep bool) error {
+	defer p.gate.kickReclaim()
+	return p.takeBack(conn, keep)
+}
+
+func (p *sqliteConns) closeAbandonedWriter(conn *sqliteConn) error {
+	err := conn.closeNative()
+	p.mu.Lock()
+	p.dropLocked()
+	p.mu.Unlock()
+	return err
+}
+
+// takeBack is put without the word to the WAL reclaimer. The reclaimer gives
+// its own connection back this way: its work is not a reader ending.
+func (p *sqliteConns) takeBack(conn *sqliteConn, keep bool) error {
 	now := time.Now()
 	p.mu.Lock()
-	if !keep || p.closed {
+	if !keep || p.closed || conn.mmapSuspended != p.suspendMmap.Load() {
 		p.dropLocked()
 		p.mu.Unlock()
 		return conn.close()
@@ -301,6 +358,10 @@ func (p *sqliteConns) put(conn *sqliteConn, keep bool) error {
 	}
 	conn.idleSince = now
 	p.idle = append(p.idle, conn)
+	if conn.capture != p.gate.currentCapture() {
+		// Off any caller's path, it takes the online move's current capture.
+		defer p.gate.kickCapture()
+	}
 	// The longest idle connections are first. Close those nobody has
 	// needed for sqliteConnIdleTime, as database/sql's idle cleaner did.
 	var quiet []*sqliteConn
@@ -318,6 +379,18 @@ func (p *sqliteConns) put(conn *sqliteConn, keep bool) error {
 	return nil
 }
 
+// SuspendSQLiteMmapForUpgrade retires connections with the previous mmap
+// setting as they return. On Windows another handle's mapping can make
+// SQLite's checkpoint report success without truncating the main file.
+func SuspendSQLiteMmapForUpgrade(db *sql.DB, suspend bool) {
+	if runtime.GOOS != "windows" {
+		return
+	}
+	if p := sqlitePoolOf(db); p != nil && p.suspendMmap.Swap(suspend) != suspend {
+		p.closeIdle()
+	}
+}
+
 // closeIdle closes the connections nobody holds, in the caller's goroutine.
 func (p *sqliteConns) closeIdle() {
 	p.mu.Lock()
@@ -330,9 +403,17 @@ func (p *sqliteConns) closeIdle() {
 	}
 }
 
+// isClosed reports whether the pool has ended.
+func (p *sqliteConns) isClosed() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.closed
+}
+
 // close ends the pool. Idle connections are closed before it returns; one
 // that is still in use is closed when its checkout is.
 func (p *sqliteConns) close() error {
+	defer p.gate.kickReclaim()
 	p.mu.Lock()
 	if p.closed {
 		p.mu.Unlock()

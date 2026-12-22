@@ -170,6 +170,12 @@ func (s *Server) notePlexEncoder(id string, format frontend.StreamFormat, dec fr
 	}
 }
 
+func (s *Server) notePlexStartOffset(playID string, offset time.Duration) {
+	if recorder, ok := s.playback().(frontend.PlaybackStartOffsetRecorder); ok {
+		recorder.NotePlaybackStartOffset(playID, offset)
+	}
+}
+
 func (s *Server) reportBrokerTimeline(ctx context.Context, pr *Request, key frontend.RatingKey, offset, duration time.Duration, state, transcodeID string, startupStall ...bool) bool {
 	rt := s.brokerRuntime()
 	if rt == nil || pr == nil || pr.User == nil || key == 0 {

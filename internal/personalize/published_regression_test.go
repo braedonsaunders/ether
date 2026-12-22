@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 func samplePublication(viewerID int64, at time.Time, title string) *userModel {
@@ -21,6 +22,56 @@ func samplePublication(viewerID int64, at time.Time, title string) *userModel {
 	return &userModel{
 		builtAt: at, publishedInputAt: at, taste: &Taste{UserID: viewerID, BuiltAt: at},
 		rows: []*candRow{{id: "sample", items: []candItem{{t: card}}}},
+	}
+}
+
+func TestOlderModelRefreshWaitsForUpgrade(t *testing.T) {
+	ctx := t.Context()
+	url, pg := store.NewTestPostgresTarget(t)
+	opts := store.Options{URL: url, DataDir: t.TempDir(), Logger: quietLogger()}
+	if !pg {
+		legacy := store.WithMigrationCeiling(ctx, map[string]int{"state_watch_played": 0})
+		db, _, err := store.OpenWith(legacy, opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Close(); err != nil {
+			t.Fatal(err)
+		}
+		opts.OnlineUpgrade = true
+	}
+	db, _, err := store.OpenWith(ctx, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	finish := store.TrackUpgradeWork(db)
+	defer finish()
+	if !store.UpgradeProgress(ctx, db).Pending() {
+		t.Fatal("no pending upgrade")
+	}
+	// Hold the worker so a premature request cannot escape observation.
+	e, err := New(Options{DB: db, Catalog: newFakeCatalog(testNow), Ready: make(chan struct{}), RefreshEvery: -1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	viewer := &core.User{ID: 7}
+	model := samplePublication(viewer.ID, e.now(), "Saved")
+	if _, err := e.publishRecommendationModel(ctx, viewer.ID, model, nil); err != nil {
+		t.Fatal(err)
+	}
+	if served := e.readyViewerModel(ctx, viewer); served == nil || len(served.rows) != 1 || e.BackgroundBusy() != 0 {
+		t.Fatal("expected the saved rows without a rebuild during upgrade")
+	}
+	finish()
+	if !pg {
+		if err := store.FinishOnlineUpgrade(ctx, db); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if served := e.readyViewerModel(ctx, viewer); served == nil || len(served.rows) != 1 || e.BackgroundBusy() != 1 {
+		t.Fatal("first read after upgrade did not queue a refresh alongside the saved rows")
 	}
 }
 
@@ -107,5 +158,61 @@ func TestCanceledRebuildStillPublishes(t *testing.T) {
 	}
 	if model, err := h.e.loadPublishedModel(wait, viewer.ID); err != nil || model == nil {
 		t.Fatalf("detached build did not publish: %v", err)
+	}
+}
+
+// A model published by a build with older row rules is stale however recent
+// it is, so the first Home after an upgrade rebuilds it instead of serving
+// its rows until ModelTTL. A newer build's model is left alone: two versions
+// of a rolling upgrade must not rebuild each other's models in turn.
+func TestModelPublishedUnderOlderRulesIsRebuilt(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		rules int
+		stale bool
+	}{
+		{"older build", modelRules - 1, true},
+		{"this build", modelRules, false},
+		{"newer build", modelRules + 1, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t, nil)
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			viewer := &core.User{ID: 7}
+			published := samplePublication(viewer.ID, testNow, "Published")
+			published.rules = tc.rules
+			if _, err := h.e.publishRecommendationModel(ctx, viewer.ID, published, nil); err != nil {
+				t.Fatal(err)
+			}
+			// The upgraded process starts with nothing in memory.
+			upgraded, err := New(h.e.opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(upgraded.Close)
+			served := upgraded.readyViewerModel(ctx, viewer)
+			if served == nil || served.rules != tc.rules || len(served.rows) != 1 {
+				t.Fatalf("first Home did not get the published model: %+v", served)
+			}
+			if !tc.stale {
+				upgraded.mu.Lock()
+				flight := upgraded.flights[viewer.ID]
+				upgraded.mu.Unlock()
+				if flight != nil {
+					t.Fatal("a current model was queued for a rebuild")
+				}
+				return
+			}
+			// That request alone queued the rebuild; later ones get its result.
+			for rebuilt := served; rebuilt == nil || rebuilt.version <= served.version || rebuilt.rules != modelRules; {
+				select {
+				case <-ctx.Done():
+					t.Fatal("model was not rebuilt under the current rules")
+				case <-time.After(10 * time.Millisecond):
+				}
+				rebuilt = upgraded.readyViewerModel(ctx, viewer)
+			}
+		})
 	}
 }

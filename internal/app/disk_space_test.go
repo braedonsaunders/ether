@@ -37,7 +37,7 @@ func TestDiskProblemsSeparateReclaimableCacheAndDataPressure(t *testing.T) {
 	}
 	check := func(low, protected bool) {
 		t.Helper()
-		a.checkDiskSpace()
+		a.checkDiskSpace(context.Background())
 		if h.diskLow["data"] != low || h.diskProtected["data"] != protected || h.diskLow["cache"] {
 			t.Fatalf("disk problems = %v, protected = %v, want one data state low=%t protected=%t", h.diskLow, h.diskProtected, low, protected)
 		}
@@ -88,7 +88,7 @@ func TestCheckDiskSpaceReclaimsFreshWithinFloorWindow(t *testing.T) {
 
 	h := a.ensureSystemEvents()
 	h.diskFunc = func(string) (int64, int64, error) { return disk() }
-	a.checkDiskSpace()
+	a.checkDiskSpace(context.Background())
 
 	if used, _ := cache.Usage(); used != 2000 {
 		t.Fatalf("cache usage after detector trim = %d, want 2000", used)

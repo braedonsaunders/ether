@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/config"
@@ -222,19 +223,22 @@ func TestCancelledPinnedOpenLeavesPinStatusAlone(t *testing.T) {
 }
 
 func TestPrewarmDoesNotRejectPinnedRuntime(t *testing.T) {
-	h, pins := consensusHarness(t, "B", "C", "D")
-	caps := defaultCaps("warm")
-	if err := h.m.ProbePlayMetadata(t.Context(), owner, movieKey, caps); err != nil {
-		t.Fatal(err)
-	}
-	waitWarm(t, h, owner.ID, caps.ClientID, movieKey)
-	updated := h.m.deps.Catalog.(*namesakeCatalog).updated[movieKey]
-	if got := pins.rejected(); len(got) != 0 || updated != 0 {
-		t.Fatalf("warm-up rejected the pin or changed the runtime: %v (runtime %v)", got, updated)
-	}
-	if notes := pins.noted(); len(notes) != 0 {
-		t.Fatalf("warm-up reported a pin failure: %+v", notes)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		h, pins := consensusHarness(t, "B", "C", "D")
+		h.serveInBubble()
+		caps := defaultCaps("warm")
+		if err := h.m.ProbePlayMetadata(t.Context(), owner, movieKey, caps); err != nil {
+			t.Fatal(err)
+		}
+		waitWarm(t, h, owner.ID, caps.ClientID, movieKey)
+		updated := h.m.deps.Catalog.(*namesakeCatalog).updated[movieKey]
+		if got := pins.rejected(); len(got) != 0 || updated != 0 {
+			t.Fatalf("warm-up rejected the pin or changed the runtime: %v (runtime %v)", got, updated)
+		}
+		if notes := pins.noted(); len(notes) != 0 {
+			t.Fatalf("warm-up reported a pin failure: %+v", notes)
+		}
+	})
 }
 
 // noteForwardingPins is realPinResolver whose resolutions of the selected

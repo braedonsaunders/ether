@@ -20,7 +20,8 @@ func memoizePlexReadPattern(pattern string) bool {
 	if strings.HasPrefix(pattern, "/library/parts/") || strings.HasPrefix(pattern, "/library/streams/") {
 		return false
 	}
-	return strings.HasPrefix(pattern, "/library") ||
+	return pattern == "/status/sessions" ||
+		strings.HasPrefix(pattern, "/library") ||
 		strings.HasPrefix(pattern, "/hubs") ||
 		strings.HasPrefix(pattern, "/search") ||
 		strings.HasPrefix(pattern, "/playlists") ||
@@ -98,6 +99,8 @@ func (s *Server) routesWithWildcardObserver(observe func(string)) chi.Router {
 				perftrace.Route(r, r.Method, pattern)
 				if memo && !reqmemo.Active(r.Context()) {
 					r = r.WithContext(reqmemo.With(r.Context()))
+					w = reqmemo.Writer(r.Context(), w)
+					defer reqmemo.End(r.Context())
 				}
 				perftrace.CataloguePhase(r.Context(), "handler")
 				if !s.serveShelfGeneration(w, r) {
@@ -238,7 +241,7 @@ func (s *Server) routesWithWildcardObserver(observe func(string)) chi.Router {
 			if leaf == "posters" {
 				r.Post("/library/metadata/{key}/"+leaf, s.handlePosterArtwork)
 				r.Put("/library/metadata/{key}/"+leaf, s.handlePosterArtwork)
-			} else if leaf == "arts" {
+			} else if leaf == "arts" || leaf == "clearLogos" {
 				r.Post("/library/metadata/{key}/"+leaf, s.ownerOnly(s.handleOwnerArtwork))
 				r.Put("/library/metadata/{key}/"+leaf, s.ownerOnly(s.handleOwnerArtwork))
 			} else {
@@ -259,6 +262,10 @@ func (s *Server) routesWithWildcardObserver(observe func(string)) chi.Router {
 		get("/library/collections/{key}", s.handleCollection)
 		get("/library/collections/{key}/children", s.handleCollectionItems)
 		get("/library/collections/{key}/items", s.handleCollectionItems)
+		for _, leaf := range []string{"posters", "arts", "clearLogos"} {
+			r.Post("/library/collections/{key}/"+leaf, s.ownerOnly(s.handleOwnerArtwork))
+			r.Put("/library/collections/{key}/"+leaf, s.ownerOnly(s.handleOwnerArtwork))
+		}
 		get("/library/collections/{key}/{element}/{ts}", s.handleImage)
 		get("/photo/:/transcode", s.handlePhotoTranscode)
 

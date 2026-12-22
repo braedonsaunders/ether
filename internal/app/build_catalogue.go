@@ -12,6 +12,9 @@ import (
 	"github.com/braedonsaunders/ether/internal/cluster"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/fanart"
+	"github.com/braedonsaunders/ether/internal/perftrace"
+	"github.com/braedonsaunders/ether/internal/state"
 	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/tmdb"
 	"github.com/braedonsaunders/ether/internal/tvdb"
@@ -38,7 +41,7 @@ func (a *App) refreshLibraryPolicies(ctx context.Context) error {
 	if a == nil || a.catalog == nil {
 		return nil
 	}
-	if err := a.catalog.SetLibraryPolicies(a.loadLibraryPolicies(ctx)); err != nil {
+	if err := a.catalog.SetLibraryPolicies(ctx, a.loadLibraryPolicies(ctx)); err != nil {
 		return err
 	}
 	if a.db != nil {
@@ -112,9 +115,18 @@ func (a *App) buildCatalogue(ctx context.Context, cfg config.Config) error {
 			// Built and kept only where RunTail runs (nodes that serve search).
 			catalog.WithTailIndex(dir, admin.DiskFree))
 	}
+	opts = append(opts, catalog.WithContinueTables(state.ContinueTables))
 	if a.catalog, err = catalog.New(a.db, a.tmdb, cfg.Catalog, log.With("component", "catalog"), opts...); err != nil {
 		return fmt.Errorf("catalog: %w", err)
 	}
+	a.catalog.SetTallyPendingHealth(func(problem string) {
+		if problem == "" {
+			a.observeSystemHealth("library_totals", "ok", "library totals are up to date with releases")
+			return
+		}
+		a.log.Warn("catalog: "+problem, "component", "library_totals")
+		a.observeSystemHealth("library_totals", "degraded", problem)
+	})
 	if a.opts.front != nil {
 		// A server refreshes no metadata before it listens; nowListening
 		// lifts the hold. Reads meanwhile are served from what is stored.
@@ -133,9 +145,11 @@ func (a *App) buildCatalogue(ctx context.Context, cfg config.Config) error {
 		a.catalog.Close()
 	}))
 	a.metadataSources = a.catalog.MetadataSources() // Catalog registers the TMDB adapter.
-	a.metadataSources.Register(tvdb.NewSwitchableSource(filepath.Join(a.opts.DataDir, "cache", "tvdb"), func() (string, string, bool) {
-		cfg := a.cfg.Read().Catalog
-		return cfg.TVDBKey, cfg.Language, !cfg.TVDBDisabled
+	a.metadataSources.Register(tvdb.NewCatalogSource(filepath.Join(a.opts.DataDir, "cache", "tvdb"), func() config.Catalog {
+		return a.cfg.Read().Catalog
+	}))
+	a.metadataSources.Register(fanart.NewCatalogSource(func() config.Catalog {
+		return a.cfg.Read().Catalog
 	}))
 	a.catalog.SetEpisodeOrderDefault(a.libraryEpisodeOrder)
 	a.catalog.SetEpisodeOrderBatchDefault(a.libraryEpisodeOrders)
@@ -154,6 +168,6 @@ func (a *App) tmdbLibraryDemand() catalog.TMDBDemand {
 	if a.libraries == nil {
 		return catalog.TMDBDemand{Movies: true, Shows: true}
 	}
-	movies, shows := a.libraries.TMDBDemand(context.Background())
+	movies, shows := a.libraries.TMDBDemand(perftrace.WithOrigin(context.Background(), "tmdb library demand"))
 	return catalog.TMDBDemand{Movies: movies, Shows: shows}
 }

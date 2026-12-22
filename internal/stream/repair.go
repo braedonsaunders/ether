@@ -577,7 +577,12 @@ func (e *Engine) repairArticle(parent context.Context, r *release, pf *postedFil
 		return nil, false
 	}
 	seg := &segData{data: data, begin: begin, fileSize: file.Length, total: pf.numSlots(), name: pf.Name(), rangeExact: first == last, repairedSpan: first != last}
+	for j := first; j <= last; j++ { // rebuilt from recovery data fetched for this read
+		fo.tally.fetchedSlot(pf, j, seg)
+	}
 	if first == last {
+		// PAR2 verified these as the listed article's bytes.
+		seg.tag(pf.msgID(first))
 		pf.learn(slot, begin, end, file.Length, pf.numSlots())
 	}
 	for j := first; j <= last; j++ {

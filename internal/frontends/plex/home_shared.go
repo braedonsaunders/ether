@@ -46,6 +46,10 @@ type hubCandidateSnapshot struct {
 	hubs  []hubSpec
 	until time.Time
 	bytes int64
+	// pending records that an input was still being prepared. Such a set
+	// is reused only under the home-work epoch it was built in.
+	pending bool
+	epoch   uint64
 }
 
 func (s *Server) sharedHubCandidates(ctx context.Context, pr *Request, section, count int, kind string, load func(context.Context) ([]hubSpec, error)) ([]hubSpec, error) {
@@ -72,20 +76,22 @@ func (s *Server) sharedHubCandidates(ctx context.Context, pr *Request, section, 
 		}
 		entry, hit := s.hubCandidateCache.Get(key)
 		s.homeSharedMu.Unlock()
-		if hit && time.Now().Before(entry.until) {
-			return hubCandidateResult{hubs: entry.hubs}, nil
+		if hit && time.Now().Before(entry.until) && (!entry.pending || entry.epoch == frontend.HomeWorkEpoch()) {
+			return hubCandidateResult{hubs: entry.hubs, pending: entry.pending}, nil
 		}
 
 		var pending atomic.Bool
+		epoch := frontend.HomeWorkEpochFor(ctx)
 		hubs, err := load(frontend.WithFullHomeWorkPending(ctx, func() { pending.Store(true) }))
 		result := hubCandidateResult{hubs: hubs, pending: pending.Load()}
-		if !result.pending && err == nil && ctx.Err() == nil && len(hubs) > 0 {
+		if err == nil && ctx.Err() == nil && len(hubs) > 0 {
 			// The viewer limit can make a fan-out arrive in waves. Keep
 			// just enough of the completed candidate set for the next wave.
 			if wire, encodeErr := json.Marshal(hubs); encodeErr == nil && len(wire) <= 1<<20 {
 				s.homeSharedMu.Lock()
 				s.hubCandidateCache.Add(key, hubCandidateSnapshot{
 					hubs: hubs, until: time.Now().Add(2 * time.Second), bytes: int64(len(wire)),
+					pending: result.pending, epoch: epoch,
 				})
 				s.homeSharedMu.Unlock()
 			}

@@ -7,6 +7,10 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
+
+	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
 )
 
 // classState is a watch-state write a player sends during and after
@@ -281,13 +285,26 @@ func discoverPlayQueue(vars map[string]string, body []byte) {
 
 var siloPersonID = regexp.MustCompile(`"person_id"\s*:\s*"?([^",}\s]+)`)
 
+const (
+	siloMovieTitleCatalog   = "/api/v2/catalog?backdrop_width=2688&library_id={movieLibrary}&limit=100&match=all&poster_width=520&sort=title&source=query&type=movie"
+	siloMovieTitlePageSize  = 100
+	siloTitleSeekTarget     = 15000
+	siloDirectOffsetLimit   = 4000 // Silo's ceiling for browse without a letter seek or continuation.
+	siloWatchlistMovieRoute = "/api/v2/watchlist/{siloWatchlistMovie}"
+)
+
 // siloLibrarySteps are Silo's paths past the first catalogue page: a deep
-// cursor, search, a famous title's cast, person pages, and the watch-state
+// letter seek, search, a famous title's cast, person pages, and the watch-state
 // writes the app sends from a detail page, each undone in the same pass.
 func siloLibrarySteps() []Step {
-	cat := "/api/v2/catalog?backdrop_width=2688&library_id={movieLibrary}&limit=100&match=all&poster_width=520&source=query&type=movie"
 	return []Step{
-		{Name: "catalog movies title cursor 15k", Class: classBrowse, Path: cat + "&sort=title&cursor=15000"},
+		{Name: "catalog movies title letter index", Class: classBrowse, Method: http.MethodPost, Path: "/api/v2/catalog/letters", ExpectedStatus: http.StatusOK,
+			Body:   `{"library_id":"{movieLibrary}","type":"movie","match":"all"}`,
+			Accept: func(body []byte) bool { return siloTitleSeekPosition(body) > 0 },
+			Discover: func(vars map[string]string, body []byte) {
+				vars["siloTitleSeek"] = strconv.Itoa(siloTitleSeekPosition(body))
+			}},
+		{Name: "catalog movies title cursor 15k", Class: classBrowse, Path: siloMovieTitleCatalog + "&seek={siloTitleSeek}", ExpectedStatus: http.StatusOK, Accept: acceptSiloDeepTitlePage},
 		{Name: "catalog search star", Class: classSearch, RowsBound: searchRowsBound, Path: "/api/v2/catalog?backdrop_width=2688&limit=50&poster_width=520&q=star"},
 		{Name: "catalog item movie credits", Class: classDetail, Path: "/api/v2/catalog/items/{movieId}?backdrop_width=2688&logo_width=1760&photo_width=400&poster_width=920", Discover: discoverRegexp("personId", siloPersonID)},
 		{Name: "person", Class: classDetail, Path: "/api/v2/catalog/people/{personId}?photo_width=400&poster_width=440"},
@@ -297,9 +314,108 @@ func siloLibrarySteps() []Step {
 		{Name: "favorite movie", Class: classState, Method: http.MethodPut, Path: "/api/v2/favorites/{movieId}"},
 		{Name: "favorite get", Class: classDetail, Path: "/api/v2/favorites/{movieId}"},
 		{Name: "unfavorite movie", Class: classState, Method: http.MethodDelete, Path: "/api/v2/favorites/{movieId}"},
-		{Name: "watchlist movie", Class: classState, Method: http.MethodPut, Path: "/api/v2/watchlist/{movieId}"},
-		{Name: "read movie watchlist state", Class: classDetail, Path: "/api/v2/watchlist/{movieId}"},
-		{Name: "watchlist page", Class: classBrowse, Path: "/api/v2/watchlist"},
-		{Name: "unwatchlist movie", Class: classState, Method: http.MethodDelete, Path: "/api/v2/watchlist/{movieId}"},
+		{Name: "watchlist movie", Class: classState, Method: http.MethodPut, Path: siloWatchlistMovieRoute, ExpectedStatus: http.StatusNoContent},
+		{Name: "read movie watchlist state", Class: classDetail, Path: siloWatchlistMovieRoute, ExpectedStatus: http.StatusOK, Accept: acceptSiloWatchlistMembership},
+		{Name: "watchlist page", Class: classBrowse, Path: "/api/v2/watchlist", ExpectedStatus: http.StatusOK, Accept: acceptSiloWatchlistPage},
+		{Name: "unwatchlist movie", Class: classState, Method: http.MethodDelete, Path: siloWatchlistMovieRoute, ExpectedStatus: http.StatusNoContent},
 	}
+}
+
+func siloTitleSeekPosition(body []byte) int {
+	var index struct {
+		Total int `json:"total"`
+		Runs  []struct {
+			Position int `json:"position"`
+		} `json:"runs"`
+	}
+	if json.Unmarshal(body, &index) != nil || index.Total <= siloMovieTitlePageSize {
+		return 0
+	}
+	// Runs are actual positions in title order. Choose the closest to 15k
+	// with room for a full page, preferring positions past the offset ceiling.
+	// Quick and restricted fixtures can have fewer visible titles.
+	best, distance := 0, 0
+	for _, run := range index.Runs {
+		position := run.Position
+		if position <= 0 || position > index.Total-siloMovieTitlePageSize {
+			continue
+		}
+		if best > siloDirectOffsetLimit && position <= siloDirectOffsetLimit {
+			continue
+		}
+		delta := max(position-siloTitleSeekTarget, siloTitleSeekTarget-position)
+		if best == 0 || (position > siloDirectOffsetLimit && best <= siloDirectOffsetLimit) || delta < distance {
+			best, distance = position, delta
+		}
+	}
+	return best
+}
+
+// AcceptSiloDeepTitleBoundary requires an advertised position beyond the raw
+// offset ceiling, with enough remaining titles for the measured page.
+func AcceptSiloDeepTitleBoundary(body []byte) bool {
+	return siloTitleSeekPosition(body) > siloDirectOffsetLimit
+}
+
+type siloMoviePage struct {
+	Items []struct {
+		ID        string `json:"content_id"`
+		Type      string `json:"type"`
+		UserState struct {
+			InWatchlist bool `json:"in_watchlist"`
+		} `json:"user_state"`
+	} `json:"items"`
+}
+
+func isSiloCatalogMovie(id string) bool {
+	key, err := ids.ParseRatingKeyGUID(id)
+	return err == nil && key.Valid() && key.Kind() == core.KindMovie
+}
+
+func acceptSiloDeepTitlePage(body []byte) bool {
+	var page siloMoviePage
+	if json.Unmarshal(body, &page) != nil || len(page.Items) != siloMovieTitlePageSize {
+		return false
+	}
+	for _, item := range page.Items {
+		if item.Type != "movie" || item.ID == "" {
+			return false
+		}
+	}
+	return true
+}
+
+func discoverSiloWatchlistMovie(vars map[string]string, body []byte) {
+	// Home can offer plugin movies whose IDs work for detail and history
+	// but are not admitted to the catalogue watchlist. Bind this flow to a
+	// native movie visible in this viewer's library, outside their watchlist.
+	if vars["siloWatchlistMovie"] == "" {
+		setOnce(vars, "siloWatchlistMovie", url.PathEscape(siloMovieWithWatchlistState(body, false)))
+	}
+}
+
+func acceptSiloWatchlistMembership(body []byte) bool {
+	var item struct {
+		ID        string    `json:"item_id"`
+		ContentID string    `json:"content_id"`
+		AddedAt   time.Time `json:"added_at"`
+	}
+	return json.Unmarshal(body, &item) == nil && isSiloCatalogMovie(item.ID) && item.ID == item.ContentID && !item.AddedAt.IsZero()
+}
+
+func acceptSiloWatchlistPage(body []byte) bool {
+	return siloMovieWithWatchlistState(body, true) != ""
+}
+
+func siloMovieWithWatchlistState(body []byte, watchlisted bool) string {
+	var page siloMoviePage
+	if json.Unmarshal(body, &page) != nil {
+		return ""
+	}
+	for _, item := range page.Items {
+		if item.Type == "movie" && item.UserState.InWatchlist == watchlisted && isSiloCatalogMovie(item.ID) {
+			return item.ID
+		}
+	}
+	return ""
 }

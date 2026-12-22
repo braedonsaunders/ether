@@ -66,10 +66,10 @@ func (c *Catalog) RecentPage(ctx context.Context, q core.BrowseQuery, kinds []co
 		var where string
 		var a []any
 		if kind == core.TypeEpisode {
-			where, a, err = c.storedEpisodesProbeWhere(f)
+			where, a, err = c.storedEpisodesProbeWhere(ctx, f)
 			branches = append(branches, `SELECT key,stamp FROM (SELECT e.key AS key,e.released_ts AS stamp FROM catalog_titles e`+c.arrIndexHint(f)+` WHERE `+where+` ORDER BY e.released_ts DESC,e.key ASC LIMIT ?) recent_ep`)
 		} else {
-			where, a, err = c.browseWhere(f)
+			where, a, err = c.browseWhere(ctx, f)
 			branches = append(branches, `SELECT key,stamp FROM (SELECT t.key AS key,t.released_ts AS stamp FROM catalog_titles t`+c.arrIndexHint(f)+` WHERE `+where+` ORDER BY t.released_ts DESC,t.key ASC LIMIT ?) recent_title`)
 		}
 		if err != nil {
@@ -116,7 +116,7 @@ func (c *Catalog) OnDeckPageSince(ctx context.Context, uid int64, offset, limit 
 	}
 	movie.Type = core.TypeMovie
 	movie = c.viewerPaging(ctx, movie)
-	mw, ma, err := c.browseWhere(movie)
+	mw, ma, err := c.browseWhere(ctx, movie)
 	if err != nil {
 		return core.WatchPage{}, err
 	}
@@ -127,14 +127,18 @@ func (c *Catalog) OnDeckPageSince(ctx context.Context, uid int64, offset, limit 
 	}
 	episode.Type = core.TypeEpisode
 	episode = c.viewerPaging(ctx, episode)
-	ew, ea, err := c.storedEpisodesWhere(episode)
+	ew, ea, err := c.storedEpisodesWhere(ctx, episode)
 	if err != nil {
 		return core.WatchPage{}, err
 	}
 	// The viewer's watch rows are partitioned by entity: a movie is its own
 	// key, an episode belongs to its show.
 	entityOf := store.LegacyWatchEntitySQL("w.rating_key")
-	const watchable = `((w.rating_key>=1000000000000000 AND w.rating_key<2000000000000000) OR (w.rating_key>=4000000000000000 AND w.rating_key<5000000000000000)) AND (w.view_offset_ns>0 OR w.view_count>0)`
+	// A movie is its own entity, and the deck keeps a movie only while it
+	// can be resumed (chosen below), so only partly watched movies are
+	// read. A viewer's finished movies, usually most of the history, never
+	// reach the visibility probes.
+	const watchable = `((w.rating_key>=1000000000000000 AND w.rating_key<2000000000000000 AND w.view_offset_ns>0) OR (w.rating_key>=4000000000000000 AND w.rating_key<5000000000000000 AND (w.view_offset_ns>0 OR w.view_count>0)))`
 	// An OFFSET keeps each EXISTS a per-row key probe on PostgreSQL, which
 	// otherwise may hash it: read every browsable movie and every episode
 	// of the catalogue once per request. SQLite probes by key either way and
@@ -179,7 +183,7 @@ func (c *Catalog) OnDeckPageSince(ctx context.Context, uid int64, offset, limit 
  FROM active
 ), chosen AS MATERIALIZED (
  SELECT CASE WHEN entity<2000000000000000 OR resumable THEN rating_key ELSE (
- SELECT e.key FROM catalog_titles e CROSS JOIN catalog_titles t WHERE t.key=e.show_key AND e.show_key=ranked.entity AND e.type='episode' AND e.season>0 AND e.episode>0 AND e.key>ranked.rating_key
+ SELECT e.key FROM catalog_titles e` + c.indexedBy("catalog_plex_show_order") + ` CROSS JOIN catalog_titles t WHERE t.key=e.show_key AND e.show_key=ranked.entity AND e.type='episode' AND e.season>0 AND e.episode>0 AND e.key>ranked.rating_key
  AND (e.release_known=0 OR e.released_ts<=?)
  AND NOT EXISTS(SELECT 1 FROM state_watch watched WHERE watched.user_id=? AND watched.rating_key=e.key AND ` + continueFinishedSQL("watched") + `)
  AND /*nextVisible*/ ORDER BY e.key LIMIT 1) END AS key,last_viewed_at AS stamp,updated_at AS updated,entity,latest

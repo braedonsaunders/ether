@@ -1,7 +1,6 @@
 package mediabrowser
 
 import (
-	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -193,14 +192,12 @@ func (i *instance) queryFilters(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	shelf, personal := i.personalFacetShelf(r, v)
-	// A cold aggregate or unavailable index must not hold a library page.
-	// All five indexed lookups share one small request budget.
-	ctx, cancel := context.WithTimeout(r.Context(), 250*time.Millisecond)
-	defer cancel()
-	// Read each facet independently: an absent optional facet must not hide
-	// the filters that are available. Production implements the indexed reader;
-	// embedded hosts can still supply their bounded Facets implementation.
-	read := func(kind string) []frontend.FacetValue {
+	// Every facet is read in full on the request's own context: a filter
+	// list is never cut short by a timer. A facet the view does not offer
+	// (not found, not available) is an empty list; any other failure fails
+	// the reply instead of answering a list with categories missing.
+	ctx := r.Context()
+	read := func(kind string) ([]frontend.FacetValue, error) {
 		var values []frontend.FacetValue
 		var err error
 		if personal {
@@ -210,23 +207,29 @@ func (i *instance) queryFilters(w http.ResponseWriter, r *http.Request) {
 		} else {
 			values, err = i.host.Experience.Facets(ctx, v, device(r), facetView(r), kind)
 		}
-		if err != nil {
-			i.logFacetFailure(kind, err)
-			return nil
+		if errors.Is(err, frontend.ErrNotFound) || errors.Is(err, frontend.ErrNotAvailable) {
+			return nil, nil
 		}
-		return values
+		return values, err
 	}
-	// Start every independent facet before waiting for results. A dense
-	// first facet must not spend the budget of the later optional facets.
+	// The five facets are independent reads; run them together.
 	kinds := [...]string{"genre", "studio", "tag", "contentRating", "year"}
 	var values [len(kinds)][]frontend.FacetValue
+	var errs [len(kinds)]error
 	var reads sync.WaitGroup
 	for idx, kind := range kinds {
 		reads.Go(func() {
-			values[idx] = read(kind)
+			values[idx], errs[idx] = read(kind)
 		})
 	}
 	reads.Wait()
+	for idx, err := range errs {
+		if err != nil {
+			i.logFacetFailure(kinds[idx], err)
+			http.Error(w, "Unavailable", 503)
+			return
+		}
+	}
 	genres, studios := values[0], values[1]
 	genreNames, studioNames, tags, ratings := []string{}, []string{}, []string{}, []string{}
 	genreItems, studioItems := []any{}, []any{}
@@ -707,7 +710,7 @@ func (i *instance) userItemData(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Unavailable", 503)
 		return
 	}
-	key, err := ids.ParseRatingKeyGUID(r.PathValue("id"))
+	key, err := i.resolveItemKey(r, v, r.PathValue("id"))
 	if err != nil {
 		http.NotFound(w, r)
 		return
@@ -866,18 +869,8 @@ func (i *instance) lookupCachedTheme(r *http.Request, viewer *frontend.Viewer, p
 }
 
 func (i *instance) resolveThemeKey(r *http.Request, viewer *frontend.Viewer, rawID string) (frontend.RatingKey, bool) {
-	key, err := ids.ParseRatingKeyGUID(rawID)
-	if err == nil && key > 0 {
-		return key, true
-	}
-	if i.host.VersionHandles != nil {
-		if scope, e := i.versionScope(r, viewer); e == nil {
-			if target, e := i.host.VersionHandles.Resolve(i.identityContext(r), scope, rawID); e == nil && target.Item > 0 {
-				return target.Item, true
-			}
-		}
-	}
-	return 0, false
+	key, err := i.resolveItemKey(r, viewer, rawID)
+	return key, err == nil && key > 0
 }
 
 func (i *instance) authorizedTheme(w http.ResponseWriter, r *http.Request) (frontend.ItemDetail, *frontend.Viewer, bool) {

@@ -679,6 +679,8 @@ func (s *Service) validateOne(ctx context.Context, rel core.Release) (result val
 					v.stagedHealth = staged.request
 					if playChecks != nil {
 						playChecks.noteStaged(staged.request)
+					} else if series, _ := ctx.Value(savedSeriesKey{}).(*savedSeriesChecks); series != nil {
+						series.stages.noteStaged(staged.request)
 					}
 				}
 				// A staged check that passed its first stage reports once its
@@ -713,6 +715,7 @@ func (s *Service) validateOne(ctx context.Context, rel core.Release) (result val
 }
 
 type candidateCheck struct {
+	besideSaved       bool      // made beside a saved series version: an optimistic start uses it instead of fetching again
 	retained          bool      // ownership transferred to ready-source validation
 	started           time.Time // includes time spent checking during source discovery
 	done              chan struct{}
@@ -724,6 +727,8 @@ type candidateCheck struct {
 	foregroundTorrent bool
 	startNow          chan struct{} // normal validation can advance a delayed hedge
 }
+
+func (c candidate) fetchedBesideSaved() bool { return c.prepared != nil && c.prepared.besideSaved }
 
 func (c *candidateCheck) wait(ctx context.Context) validation {
 	select {

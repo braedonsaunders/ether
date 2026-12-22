@@ -40,8 +40,9 @@ func init() {
 			sql += sqliteKeywordFoldSchema() + membershipBatchSchema +
 				"CREATE INDEX catalog_keywords_network_nonascii ON catalog_keywords(key,keyword) WHERE keyword GLOB '" + store.SQLiteNonASCIIGlob + "';"
 		}
-		return sql + projection + memberRows("", "") + ";" +
-			backfillCounts + ";" + facetMembers("network_index_members m", "LOWER")
+		// The members, and all that follows from them, are filled after
+		// the server listens (backfill.go).
+		return sql + store.BackfillPending(membersBackfill)
 	}
 	store.Register(component, 1, initial(store.SQLite)+sqliteTitleDirtyTriggers()+sqliteMemberTriggers()+sqliteFacetTriggers()+sqliteKeywordTriggers()+sqliteKeywordPresenceTriggers()+ruleFactTriggers(store.SQLite)+presenceTitleTriggers(store.SQLite)+"INSERT INTO network_index_keywords VALUES('anime');")
 	store.RegisterDialect(component, 1, store.Postgres,
@@ -50,14 +51,31 @@ func init() {
 	store.RegisterDialect(component, 2, store.SQLite,
 		"DROP TRIGGER IF EXISTS network_keyword_watch_insert;"+sqliteWatchKeywordInsertTrigger())
 
+	// Version 3 moves the series memberships' catalog_titles triggers to
+	// commit-time work on SQLite (titleMemberWork). DDL only.
+	store.Register(component, 3, "")
+	store.RegisterSQLiteApply(component, 3, func(ctx context.Context, tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, sqliteTitleMemberQueueTriggers())
+		return err
+	})
+	pending, repair := store.SQLiteKeyWorkRepair(titleMemberWork)
+	store.RegisterSQLiteRepair(component, 3, pending, repair)
+	store.RegisterLocalTable(titleMemberQueue)
+	titleMemberWork.Register()
+
 	store.RegisterLocalTable("network_index_links")
 	store.RegisterLocalTable("network_index_members")
 	store.RegisterLocalTable("network_index_counts")
+	// The hook rebuilds every membership from the restored rows. It also
+	// owns the SQLite membership queue: replaying the title triggers that
+	// fill it would rebuild the restored series' memberships a second time
+	// at commit, and their presence marks would move the epoch past the one
+	// row-by-row writes reach.
 	store.RegisterRestore("network_index_zz_counts", func(context.Context, *sql.Tx) (func(context.Context, *sql.Tx) error, error) {
 		return func(ctx context.Context, tx *sql.Tx) error {
 			if store.RestoreDialect(ctx) == store.Postgres {
 				return store.RebuildPostgresRestoreTables(ctx, tx, []string{"network_index_members", "network_index_counts"},
-					"TRUNCATE network_index_members,network_index_counts", projection+memberRows("", ""),
+					"TRUNCATE network_index_members,network_index_counts,"+countPendingTable, projection+memberRows("", ""),
 					backfillCounts)
 			}
 			if _, err := tx.ExecContext(ctx, "DELETE FROM network_index_members"); err != nil {
@@ -66,5 +84,5 @@ func init() {
 			_, err := tx.ExecContext(ctx, projection+memberRows("", ""))
 			return err
 		}, nil
-	}, "network_index_members", "network_index_counts")
+	}, "network_index_members", "network_index_counts", titleMemberQueue)
 }

@@ -168,13 +168,12 @@ func TestKeepDispatchSettlement(t *testing.T) {
 				if (err == nil) != (state == "ready") || f.adds.Load() != 1 {
 					t.Fatalf("first result %v, sent %d", err, f.adds.Load())
 				}
-				// The removal rule deletes only where the add's answer proves it
-				// made the item; elsewhere the item is kept.
-				proven := kind == "realdebrid" || kind == "alldebrid" || kind == "torbox" || kind == "torrin"
-				if state == "cleanup" && proven {
-					// In a cluster the delete leaves after its own record,
-					// once the call has returned.
-					waitFor(t, "cleanup delete", func() bool { return f.removes.Load() == 1 })
+				// This fixture gives Real-Debrid and Torrin strong receipts,
+				// and AllDebrid a fresh baseline. TorBox has only a timestamp.
+				proven := kind == "realdebrid" || kind == "alldebrid" || kind == "torrin"
+				if state == "cleanup" {
+					flushClaims(t, a.claims)
+					a.cleanups.Wait()
 				}
 				if state == "cleanup" && f.removes.Load() != int32(boolInt(proven)) {
 					t.Fatalf("cleanup calls %d", f.removes.Load())

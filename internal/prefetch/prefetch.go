@@ -23,8 +23,10 @@ import (
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/events"
+	"github.com/braedonsaunders/ether/internal/perftrace"
 	"github.com/braedonsaunders/ether/internal/playback"
 	"github.com/braedonsaunders/ether/internal/schedule"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 // Hints is what prefetch needs from playback; *playback.Manager implements it.
@@ -220,6 +222,7 @@ type job struct {
 	ttl      time.Duration
 	postplay *ppSession
 	run      func(ctx context.Context) error
+	settled  func()
 }
 
 // Prefetcher is the background prefetch worker pool.
@@ -303,6 +306,14 @@ func (p *Prefetcher) Close() error {
 	p.cancel()
 	p.wg.Wait()
 	p.mu.Lock()
+	// Admission is closed and workers have exited. Release measurements
+	// for queued work abandoned during shutdown.
+	for len(p.jobs) != 0 {
+		if j := <-p.jobs; j.settled != nil {
+			j.settled()
+		}
+		p.pending--
+	}
 	p.idle.Broadcast()
 	p.mu.Unlock()
 	return nil
@@ -342,6 +353,11 @@ func (p *Prefetcher) Stats() Stats {
 // never blocks: past Cache.NextEpisodeAt of an episode it queues the next
 // episode's prefetch (once per user and episode).
 func (p *Prefetcher) OnTimeline(user *core.User, key core.RatingKey, offset, duration time.Duration, state string) {
+	p.OnTimelineContext(context.Background(), user, key, offset, duration, state)
+}
+
+// OnTimelineContext credits the reported stop or pause for the resume warming it queues.
+func (p *Prefetcher) OnTimelineContext(ctx context.Context, user *core.User, key core.RatingKey, offset, duration time.Duration, state string) {
 	if user != nil && state == "stopped" {
 		p.dropPostPlaySession(user.ID, key)
 	}
@@ -351,13 +367,20 @@ func (p *Prefetcher) OnTimeline(user *core.User, key core.RatingKey, offset, dur
 	// Resume warming reuses the played source; permanent failure may replace it.
 	if user != nil && offset > 0 && p.deps.Hints != nil && p.config().KeepInProgressWarm && state != "playing" && state != "buffering" && (key.Kind() == core.KindMovie || key.Kind() == core.KindEpisode) {
 		u := *user
-		p.enqueue(job{
+		stats := store.CarryQueryStats(context.Background(), ctx)
+		settled := perftrace.BeginBackgroundWork(ctx)
+		if !p.enqueue(job{
 			id:       fmt.Sprintf("resume:%d:%d:%d:%s", u.ID, key, offset/(25*time.Second), state),
 			kind:     "resume",
 			titleKey: key,
 			ttl:      25 * time.Second,
-			run:      func(ctx context.Context) error { return p.warmResume(ctx, u.ID, key, offset, duration) },
-		})
+			run: func(ctx context.Context) error {
+				return p.warmResume(store.CarryQueryStats(ctx, stats), u.ID, key, offset, duration)
+			},
+			settled: settled,
+		}) {
+			settled()
+		}
 	}
 	// Post-play hook queue (#30): movies and finales pre-buffer their
 	// #1 pick near the end. Runs before the episode-only path below.
@@ -464,6 +487,9 @@ func (p *Prefetcher) jobEnabled(kind string) bool {
 }
 
 func (p *Prefetcher) runJob(j job) {
+	if j.settled != nil {
+		defer j.settled()
+	}
 	p.mu.Lock()
 	p.running++
 	if e := p.seen[j.id]; e != nil {

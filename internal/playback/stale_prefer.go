@@ -85,7 +85,7 @@ func excludedResolution(exclusions core.ReleaseExclusions, res *core.Resolution)
 // back. Menu slots (ether-slot:v1:...) are never latched here: stale-pick
 // memory is keyed per concrete release so a repeat pick moves on to the next
 // copy. The caller holds m.mu.
-func (m *Manager) preferenceStaleLocked(key core.RatingKey, release string, now time.Time) bool {
+func (m *Manager) preferenceStaleLocked(ctx context.Context, key core.RatingKey, release string, now time.Time) bool {
 	if release == "" || core.IsExplicitVersionSlotSelector(release) {
 		return false
 	}
@@ -97,7 +97,7 @@ func (m *Manager) preferenceStaleLocked(key core.RatingKey, release string, now 
 		delete(m.stalePrefers, stalePreferKey{key, release})
 		return false
 	}
-	if observer, ok := m.deps.Resolver.(core.PreferenceFallbackObserver); entry.ttl == stalePreferTTL && ok && observer.PreferredVersionRecovered(entry.title, release, entry.played, entry.at) {
+	if observer, ok := m.deps.Resolver.(core.PreferenceFallbackObserver); entry.ttl == stalePreferTTL && ok && observer.PreferredVersionRecovered(ctx, entry.title, release, entry.played, entry.at) {
 		delete(m.stalePrefers, stalePreferKey{key, release})
 		m.log.Info("picked version found in refreshed search; retrying the pick", "key", key, "title", entry.title.Title, "prefer", release)
 		return false
@@ -111,45 +111,45 @@ func (m *Manager) preferenceStaleLocked(key core.RatingKey, release string, now 
 // the viewer never picked) must never latch a pick the viewer made: transient
 // memory only steers automatic choices through the exclusion lists. The
 // caller holds m.mu.
-func (m *Manager) pickedPreferenceStaleLocked(key core.RatingKey, release string, now time.Time) bool {
+func (m *Manager) pickedPreferenceStaleLocked(ctx context.Context, key core.RatingKey, release string, now time.Time) bool {
 	if entry, ok := m.stalePrefers[stalePreferKey{key, release}]; ok && entry.transientAttempt && now.Sub(entry.at) < entry.ttl {
 		return false
 	}
-	return m.preferenceStaleLocked(key, release, now)
+	return m.preferenceStaleLocked(ctx, key, release, now)
 }
 
 // isReleaseStale reports whether a concrete release for key is inside the
 // stale-pick window.
-func (m *Manager) isReleaseStale(key core.RatingKey, release string) bool {
+func (m *Manager) isReleaseStale(ctx context.Context, key core.RatingKey, release string) bool {
 	if release == "" || core.IsExplicitVersionSlotSelector(release) {
 		return false
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.preferenceStaleLocked(key, release, m.now())
+	return m.preferenceStaleLocked(ctx, key, release, m.now())
 }
 
 // preparedSourceCoolingDownLocked applies the same cooldowns to a warm or
 // saved source as discovery does. A slot selects a tier, not a concrete copy:
 // recovery can cool down one copy without changing the viewer's selected tier.
-func (m *Manager) preparedSourceCoolingDownLocked(key core.RatingKey, selector string, res *core.Resolution, now time.Time) bool {
+func (m *Manager) preparedSourceCoolingDownLocked(ctx context.Context, key core.RatingKey, selector string, res *core.Resolution, now time.Time) bool {
 	if res == nil || (!isAutoVersionSelector(selector) && !core.IsExplicitVersionSlotSelector(selector)) {
 		return false
 	}
-	ids, _, rels := m.staleExclusionsLocked(key, selector, "", now)
+	ids, _, rels := m.staleExclusionsLocked(ctx, key, selector, "", now)
 	return excludedResolution((core.ResolveRequest{Exclude: ids, ExcludeReleases: rels}).ReleaseExclusions(), res)
 }
 
-func (m *Manager) preparedSourceCoolingDown(key core.RatingKey, selector string, res *core.Resolution) bool {
+func (m *Manager) preparedSourceCoolingDown(ctx context.Context, key core.RatingKey, selector string, res *core.Resolution) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.preparedSourceCoolingDownLocked(key, selector, res, m.now())
+	return m.preparedSourceCoolingDownLocked(ctx, key, selector, res, m.now())
 }
 
 // staleExclusionsLocked returns active cooldown IDs for the selector, the
 // subset from transient startup attempts, and the startup payload identities.
 // The caller holds m.mu.
-func (m *Manager) staleExclusionsLocked(key core.RatingKey, selector, ownerPreference string, now time.Time) (ids, transientIDs []string, releases []core.Release) {
+func (m *Manager) staleExclusionsLocked(ctx context.Context, key core.RatingKey, selector, ownerPreference string, now time.Time) (ids, transientIDs []string, releases []core.Release) {
 	if len(m.stalePrefers) == 0 {
 		return nil, nil, nil
 	}
@@ -161,7 +161,7 @@ func (m *Manager) staleExclusionsLocked(key core.RatingKey, selector, ownerPrefe
 			delete(m.stalePrefers, k)
 			continue
 		}
-		if observer, ok := m.deps.Resolver.(core.PreferenceFallbackObserver); entry.ttl == stalePreferTTL && ok && observer.PreferredVersionRecovered(entry.title, k.release, entry.played, entry.at) {
+		if observer, ok := m.deps.Resolver.(core.PreferenceFallbackObserver); entry.ttl == stalePreferTTL && ok && observer.PreferredVersionRecovered(ctx, entry.title, k.release, entry.played, entry.at) {
 			delete(m.stalePrefers, k)
 			if entry.title != nil {
 				m.log.Info("picked release found in refreshed search; retrying", "key", key, "title", entry.title.Title, "release", k.release)
@@ -189,7 +189,7 @@ func (m *Manager) staleExclusionsLocked(key core.RatingKey, selector, ownerPrefe
 // direct alternate opens. The second snapshot drops only startup memory:
 // already-tried copies, previous slot failures, and a prepared delivery
 // fallback remain excluded.
-func (m *Manager) sourceSelectionExclusions(req core.ResolveRequest, key core.RatingKey, ownerPreference string) (withMemory, withoutTransient core.ResolveRequest, transient bool) {
+func (m *Manager) sourceSelectionExclusions(ctx context.Context, req core.ResolveRequest, key core.RatingKey, ownerPreference string) (withMemory, withoutTransient core.ResolveRequest, transient bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	req.Exclude = slices.Clone(req.Exclude)
@@ -202,7 +202,7 @@ func (m *Manager) sourceSelectionExclusions(req core.ResolveRequest, key core.Ra
 	if req.PreferredOnly {
 		return req, withoutTransient, false
 	}
-	ids, transientIDs, content := m.staleExclusionsLocked(key, req.Prefer, ownerPreference, m.now())
+	ids, transientIDs, content := m.staleExclusionsLocked(ctx, key, req.Prefer, ownerPreference, m.now())
 	for _, id := range ids {
 		if slices.Contains(req.Exclude, id) {
 			continue
@@ -296,7 +296,7 @@ func shouldRememberTransientOpenFailure(err error, fromResume bool) bool {
 		return false
 	}
 	var mismatch *runtimeMismatchError
-	if errors.As(err, &mismatch) || isPlaybackFileFailure(err) ||
+	if errors.As(err, &mismatch) || isPlaybackFileFailure(err) || errors.Is(err, errChannelSourceLimit) ||
 		errors.Is(err, context.Canceled) ||
 		errors.Is(err, core.ErrLocalRootOffline) ||
 		errors.Is(err, releasehealth.ErrBlocked) ||

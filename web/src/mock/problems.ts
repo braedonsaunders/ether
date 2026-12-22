@@ -1222,7 +1222,9 @@ export function createProblemsMock(
       return { matching, items };
     };
     if (route === "POST 2" && seg[1] === "resolve-all") {
-      const { items } = filtered("open");
+      const ids = (body as { ids?: unknown } | undefined)?.ids;
+      const selected = Array.isArray(ids) ? new Set(ids) : undefined;
+      const items = filtered("open").items.filter((p) => !selected || selected.has(p.id));
       for (const p of items) {
         p.status = "resolved";
         p.resolvedAt = stamp();

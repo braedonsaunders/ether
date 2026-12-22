@@ -10,7 +10,7 @@ import (
 
 // Summary is the quiet status line for "When they can play": how many
 // in-window movies are ready, how many are still waiting, and when Ether
-// last looked.
+// last read a release feed.
 type Summary struct {
 	Ready       int   `json:"ready"`
 	Waiting     int   `json:"waiting"`
@@ -28,29 +28,15 @@ func (s *Service) Summary(ctx context.Context) (Summary, error) {
 	for _, t := range s.FilterDiscovery(ctx, movies) {
 		visible[t.Key] = true
 	}
-	var movieKeys []core.RatingKey
 	var out Summary
 	for _, t := range movies {
 		if !evidenceWindow(t, input.now, input.availability) || !t.IsReleased(input.now) {
 			continue
 		}
-		movieKeys = append(movieKeys, t.Key)
 		if visible[t.Key] {
 			out.Ready++
 		} else {
 			out.Waiting++
-		}
-	}
-	if len(movieKeys) > 0 {
-		keys, err := json.Marshal(movieKeys)
-		if err != nil {
-			return Summary{}, err
-		}
-		err = s.db.QueryRowContext(ctx, `SELECT COALESCE(MAX(checked_at),0)
-			FROM availability_title_checks WHERE gate_policy=? AND kind=? AND rating_key IN (`+
-			ratingKeyJSONSet(store.DialectOf(s.db))+`)`, input.gatePolicy, hiddenMovies, string(keys)).Scan(&out.LastChecked)
-		if err != nil {
-			return Summary{}, err
 		}
 	}
 	if input.availability.Monitor {

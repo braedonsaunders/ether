@@ -3,11 +3,10 @@
 // Payload: zstd-compressed binary records in append-only pack files under
 // <cacheDir>/vault (on the NAS when the cache is shared). Index: small rows
 // in the server database (store.Register("vault", n, ...)); no NZB XML or
-// segment lists in the database. Design:
-// thread-storage/thr_mja5k9vcku/nzb-vault-design.md (sections 1-10).
+// segment lists in the database.
 //
-// This file is the contract every 0.3.16 vault worker builds against.
-// Change it only additively and tell the coordinator thread (thr_mja5k9vcku).
+// This file is the contract the rest of the package builds against. Change it
+// only additively.
 package vault
 
 import (
@@ -334,6 +333,15 @@ type Store interface {
 	Touch(ctx context.Context, key Key, avoided bool) error // a use; avoided = a grab/search was saved
 	Purge(ctx context.Context, key Key) error
 	Stats(ctx context.Context) (Stats, error)
+}
+
+// VersionSourcePage is a request's stored, healthy Usenet descriptors.
+// The boolean distinguishes a known empty result from an uncovered lookup.
+type VersionSourcePage func(core.SearchRequest) ([]Entry, bool)
+
+// VersionSourcePageReader batches descriptor lookups for display menus.
+type VersionSourcePageReader interface {
+	ReadVersionSourcePage(context.Context, []core.SearchRequest) (VersionSourcePage, error)
 }
 
 // ObservedHealthWriter updates health only if it still matches the entry

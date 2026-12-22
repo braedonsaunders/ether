@@ -223,7 +223,7 @@ func TestHardwareDASHStartupExcludesInputWait(t *testing.T) {
 	s.m.opts.segmentTimeout = 45 * time.Second
 	r.hw = true
 	r.spec.Accel.Name = AccelQSV
-	r.startupInput = lease
+	r.inputWait = lease
 	lease.waiting.Store(true)
 
 	var w runWatchdog

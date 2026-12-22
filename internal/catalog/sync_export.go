@@ -2,6 +2,7 @@ package catalog
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"math"
@@ -336,23 +337,22 @@ func (w *popWriter) flush(ctx context.Context) error {
 		}
 		return 0
 	})
-	started := time.Now()
-	tx, err := store.WorkDB(ctx, w.c.db).BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	stmt, err := tx.PrepareContext(ctx, `UPDATE catalog_titles SET popularity=? WHERE key=? AND popularity<>?`)
-	if err != nil {
-		return err
-	}
-	defer stmt.Close()
-	for _, u := range w.pending {
-		if _, err := stmt.ExecContext(ctx, u.pop, int64(u.key), u.pop); err != nil {
-			return fmt.Errorf("catalog: export popularity %d: %w", u.key, err)
+	var started time.Time
+	err := w.c.runWriteChunk(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		started = time.Now()
+		stmt, err := tx.PrepareContext(ctx, `UPDATE catalog_titles SET popularity=? WHERE key=? AND popularity<>?`)
+		if err != nil {
+			return err
 		}
-	}
-	if err := tx.Commit(); err != nil {
+		defer stmt.Close()
+		for _, u := range w.pending {
+			if _, err := stmt.ExecContext(ctx, u.pop, int64(u.key), u.pop); err != nil {
+				return fmt.Errorf("catalog: export popularity %d: %w", u.key, err)
+			}
+		}
+		return nil
+	})
+	if err != nil {
 		return err
 	}
 	w.c.writeGen.Add(1)

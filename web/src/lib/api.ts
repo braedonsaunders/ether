@@ -339,6 +339,7 @@ export async function apiFetch<T>(
             fields?: FieldError[];
             phase?: string;
             minEther?: string;
+            params?: Record<string, string>;
           };
     } | null;
     const rawErr = body?.error;
@@ -368,7 +369,14 @@ export async function apiFetch<T>(
             }
           : field,
     );
-    const error = new ApiError(res.status, errCode, errMsg, fields);
+    const setupParams =
+      errCode === "database_move" || errCode === "cluster_setup" ? errObj?.params : undefined;
+    const error = new ApiError(
+      res.status,
+      errCode,
+      setupParams ? t(errMsg, setupParams) : errMsg,
+      fields,
+    );
     error.phase = errObj?.phase;
     error.body = data;
     if (
@@ -678,12 +686,15 @@ export const api = {
     }).then(withIndexerTestNote),
   testDebrid: (p: DebridProvider) => post<TestResult>("/test/debrid", p),
   testTVDB: (key: string) => post<TestResult>("/test/tvdb", { key }),
+  testFanart: (key: string) => post<TestResult>("/test/fanart", { key }),
   testTMDB: (key: string) => post<TestResult>("/test/tmdb", { key }),
   testIntroDB: (apiKey: string) => post<TestResult>("/test/introdb", { apiKey }),
   testOpenSubtitles: (cfg: EtherConfig["openSubtitles"]) =>
     post<TestResult>("/test/opensubtitles", cfg),
   testSubDL: (cfg: EtherConfig["subdl"]) => post<TestResult>("/test/subdl", cfg),
   testSubSource: (cfg: EtherConfig["subsource"]) => post<TestResult>("/test/subsource", cfg),
+  testNapisy24: () => post<TestResult>("/test/napisy24", {}),
+  testNapiProjekt: () => post<TestResult>("/test/napiprojekt", {}),
   testLLM: (cfg: EtherConfig["llm"]) => post<TestResult>("/test/llm", cfg),
   llmProviders: async () =>
     (await apiFetch<{ providers: LLMProvider[] }>("/llm/providers")).providers,
@@ -930,7 +941,7 @@ export const api = {
       availableAddons: res?.availableAddons ?? [],
     };
   },
-  previewAddonCatalogImport: (req: { url?: string; addonId?: string }) =>
+  previewAddonCatalogImport: (req: { url?: string; addonId?: string; lan?: boolean }) =>
     post<AddonCatalogPreview>("/collections/addon-imports/preview", req),
   applyAddonCatalogImport: (req: AddonCatalogImportRequest) =>
     post<AddonCatalogImportResult>("/collections/addon-imports", req),
@@ -1007,8 +1018,8 @@ export const api = {
         { signal },
       )
     ).results ?? [],
-  title: (key: string) =>
-    apiFetch<TitleDetail>(`/catalog/title/${encodeURIComponent(key)}`, { method: "POST" }),
+  title: (key: string, signal?: AbortSignal) =>
+    apiFetch<TitleDetail>(`/catalog/title/${encodeURIComponent(key)}`, { method: "POST", signal }),
   titleLibrary: (key: string, signal?: AbortSignal) =>
     apiFetch<TitleLibraryStatus>(`/catalog/title/${encodeURIComponent(key)}/library`, { signal }),
   includeTitle: (key: string) =>
@@ -1190,6 +1201,7 @@ export interface MaintenanceTask {
   lastRun?: string;
   nextRun?: string;
   running: boolean;
+  queued?: boolean;
   failure?: string;
   failureCode?: string;
   failureProvider?: string;

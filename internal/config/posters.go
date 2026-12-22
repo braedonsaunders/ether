@@ -63,6 +63,19 @@ func (p Posters) Normalize() Posters {
 	}
 	return p
 }
+
+// EffectiveOrder keeps the owner first for legacy and default settings.
+func (p Posters) EffectiveOrder() []string {
+	if len(p.Order) > 0 {
+		return p.Order
+	}
+	p = p.Normalize()
+	if p.Source != "" && p.Source != "owner" && p.Source != "tmdb" {
+		return []string{"owner", p.Source, "tmdb"}
+	}
+	return []string{"owner", "tmdb"}
+}
+
 func (p Posters) Selected() Posters {
 	p = p.Normalize()
 	a := p.Accounts.Entries()[p.Source]

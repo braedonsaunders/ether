@@ -4,7 +4,6 @@ import (
 	"cmp"
 	"context"
 	"encoding/base64"
-	"errors"
 	"fmt"
 	"hash/fnv"
 	"math"
@@ -32,6 +31,7 @@ type renderOpts struct {
 	slotPage          *slotMediaPage
 	listRender        bool // multi-item render: never trigger plugin /resolve per row
 	media             bool // Media/Part for playable items
+	progress          bool // Continue Watching and On Deck media checks
 	// inSection: the container already carries the section attributes
 	// (section listings, children), so items omit librarySection*.
 	inSection bool
@@ -39,8 +39,9 @@ type renderOpts struct {
 	detailEpisodes bool
 	// guids adds the external Guid children (related hubs, like PMS).
 	guids bool
-	// searchIdentity gives the leading search results a chance to carry the
-	// canonical Plex GUID in the same response.
+	// searchIdentity renders search results: their stored Plex identities
+	// and overlays are read for the results themselves, not taken from the
+	// hub page's shared batch.
 	searchIdentity bool
 	localAdded     map[frontend.RatingKey]int64
 	sharedOrder    bool
@@ -55,6 +56,11 @@ type renderOpts struct {
 	// storedOnly renders from stored catalogue rows only without scheduling
 	// background TMDB detail, show-children, or Plex GUID refreshes.
 	storedOnly bool
+	// opened marks the title a client opened (its detail page). Only an
+	// opened title's missing plex:// identity is resolved: listing,
+	// searching or browsing a title reads stored identities and queues no
+	// work.
+	opened bool
 	// availabilityInSQL is set for a catalogue page that already applied
 	// the same availability snapshot before counting and pagination.
 	availabilityInSQL bool
@@ -71,6 +77,9 @@ type renderOpts struct {
 	// section overrides canonical librarySection* item attributes when
 	// rendering rows scoped to a specific library section.
 	section *Section
+	// batchOnDeckVersions prepares saved versions for the admitted deck page.
+	batchOnDeckVersions bool
+	onDeck              bool
 }
 
 // metadataKey is the item's "key": children list for containers, the item
@@ -266,6 +275,11 @@ func (s *Server) stampedThumbURL(t *frontend.Title, stamp string) string {
 func (s *Server) stampedThumbURLCtx(ctx context.Context, t *frontend.Title, stamp string) string {
 	poster := t.Type == frontend.TypeMovie || t.Type == frontend.TypeShow ||
 		(t.Type == "" && (t.Key.Kind() == frontend.KindMovie || t.Key.Kind() == frontend.KindShow))
+	if t.Type == frontend.TypeEpisode && !t.Key.IsPluginKey() {
+		if version := s.ownerArtworkVersionContext(ctx, t, frontend.ImageStill); version != "" {
+			return "/library/metadata/" + t.Key.String() + "/thumb/" + version
+		}
+	}
 	if version := s.ownerArtworkVersionContext(ctx, t, frontend.ImagePoster); version != "" {
 		if poster {
 			version = s.posterStamp(version)
@@ -728,7 +742,10 @@ func (s *Server) metadataInto(ctx context.Context, pr *Request, t *frontend.Titl
 		}
 	}
 	if ultraBlurType(t.Type) {
-		m.UltraBlurColors = s.ultraBlurFor(t.Key, t.BackdropPath, t.ItemRef.Plugin())
+		// The title a client opens or plays uses its colours: missing ones
+		// are computed then. Listings show only known colours.
+		use := o.opened || o.session || (o.playbackResponse && !o.listRender)
+		m.UltraBlurColors = s.ultraBlurFor(t.Key, t.BackdropPath, t.ItemRef.Plugin(), use)
 	}
 
 	withMedia := o.media
@@ -855,8 +872,14 @@ func (s *Server) imageTags(ctx context.Context, t *frontend.Title, show *fronten
 		} else {
 			out = append(out, img("background", showPath+"/art/"+artStamp))
 		}
-		if show != nil && show.LogoPath != "" {
-			out = append(out, img("clearLogo", showPath+"/clearLogo/"+imageStamp(t)))
+		if version := s.ownerArtworkVersionContext(ctx, t, frontend.ImageLogo); version != "" {
+			out = append(out, img("clearLogo", "/library/metadata/"+t.Key.String()+"/clearLogo/"+version))
+		} else if show != nil {
+			if version := s.ownerArtworkVersionContext(ctx, show, frontend.ImageLogo); version != "" {
+				out = append(out, img("clearLogo", showPath+"/clearLogo/"+version))
+			} else if show.LogoPath != "" {
+				out = append(out, img("clearLogo", showPath+"/clearLogo/"+imageStamp(t)))
+			}
 		}
 	default:
 		if th := s.stampedThumbURLCtx(ctx, t, thumbStamp); th != "" {
@@ -865,7 +888,9 @@ func (s *Server) imageTags(ctx context.Context, t *frontend.Title, show *fronten
 		if a := s.stampedArtURLCtx(ctx, t, artStamp); a != "" {
 			out = append(out, img("background", a))
 		}
-		if t.LogoPath != "" {
+		if version := s.ownerArtworkVersionContext(ctx, t, frontend.ImageLogo); version != "" {
+			out = append(out, img("clearLogo", "/library/metadata/"+t.Key.String()+"/clearLogo/"+version))
+		} else if t.LogoPath != "" {
 			out = append(out, img("clearLogo", "/library/metadata/"+t.Key.String()+"/clearLogo/"+imageStamp(t)))
 		}
 	}
@@ -1041,7 +1066,7 @@ func (s *Server) sessionDisplayInfo(ctx context.Context, pr *Request, t *fronten
 
 func (s *Server) mediaInfoWithSource(ctx context.Context, pr *Request, t *frontend.Title) (frontend.MediaInfo, *frontend.PlaySession, bool) {
 	info, ps, _, probed := s.mediaInfoWithResumed(ctx, pr, t)
-	return info, ps, probed
+	return info, ps, probed && !info.StreamListIncomplete && !info.ExternalProbe && info.HasPlayableMedia()
 }
 
 func (s *Server) mediaInfoFor(ctx context.Context, pr *Request, t *frontend.Title) (frontend.MediaInfo, *frontend.PlaySession) {
@@ -1176,16 +1201,6 @@ func (s *Server) mediaForWithInfo(ctx context.Context, pr *Request, t *frontend.
 			}
 		}
 		pin := s.playIDs.pinned(identityKey, ps != nil || s.trackRestarts.pending(identityKey, s.now()), s.now())
-		if !s.isExpKindKey(t.Key) && singleDetail && !pr.metadataRenderUntil.IsZero() && len(pin.variants) > 0 {
-			// The render budget may only replace a slow menu read with the
-			// menu this client was already issued. Without one, the fallback
-			// would be the client-profile estimate, which presents invented
-			// codecs and channels for a real file (a local file's stored
-			// probe included). The read stays local: no discovery starts.
-			var cancel context.CancelFunc
-			vctx, cancel = context.WithDeadline(vctx, pr.metadataRenderUntil)
-			defer cancel()
-		}
 		var versions []frontend.ReleaseVariant
 		var err error
 		// Queue and batch requests can follow a detail picker. Preserve
@@ -1198,7 +1213,12 @@ func (s *Server) mediaForWithInfo(ctx context.Context, pr *Request, t *frontend.
 			pin.lastRelease == resumed.rel.ID
 		reuseMenu := withStreams && pin.configured && len(pin.variants) > 0 &&
 			(stoppedMenu || keepMenu && (!req.ResumePlayback || pin.frozen))
-		if reuseMenu {
+		published, _ := source.(frontend.PublishedVersionSlots)
+		if published != nil && publishedCardVersions(ctx) && !singleDetail && !batchDetail {
+			// A related card: the published set only, never a wait.
+			versions, _ = published.PublishedVersionSlots(vctx, req, frontend.MaxVariants)
+			versions = orderPlexVersionMenu(versions)
+		} else if reuseMenu {
 			versions = pin.variants
 			if singleDetail && withVariants && pin.frozen && len(versions) == 1 && versions[0].Auto &&
 				s.webVideoEncodeDisabled(pr, caps) && !s.isExpKindKey(t.Key) {
@@ -1217,9 +1237,9 @@ func (s *Server) mediaForWithInfo(ctx context.Context, pr *Request, t *frontend.
 				}) {
 				// File-check detail requests can hold earlier Media indices.
 				// Refresh unfilled selectors and readiness in place for every
-				// client, and append slots the refill has since published.
-				// Existing rows keep their identities and positions; a frozen
-				// (playing) menu above is never extended.
+				// client. Existing rows keep their identities and positions,
+				// and no row the app was not shown is added: the issued list
+				// stays the one list until it expires.
 				latest, err := source.VersionSlots(vctx, req, frontend.MaxVariants, true)
 				if err == nil {
 					versions = slices.Clone(versions)
@@ -1235,14 +1255,6 @@ func (s *Server) mediaForWithInfo(ctx context.Context, pr *Request, t *frontend.
 							}
 						}
 					}
-					for _, next := range latest {
-						if next.Auto || slices.ContainsFunc(versions, func(v frontend.ReleaseVariant) bool {
-							return versionIdentity(v) == versionIdentity(next)
-						}) {
-							continue
-						}
-						versions = append(versions, next)
-					}
 				}
 			}
 			if singleDetail && withVariants && !pin.frozen && !stoppedMenu && ps == nil &&
@@ -1254,7 +1266,7 @@ func (s *Server) mediaForWithInfo(ctx context.Context, pr *Request, t *frontend.
 				// issued rows and order.
 				merged := s.appendReleaseChoices(vctx, pr, t, req, versions)
 				if len(merged) != len(versions) {
-					versions = orderPlexVersionMenu(merged)
+					versions = orderAppendedPlexVersions(merged, len(pin.variants))
 				} else if slices.ContainsFunc(merged, func(v frontend.ReleaseVariant) bool { return isReleaseChoice(v.ID) }) {
 					versions = merged
 				} else if pr.detailRefillRequested {
@@ -1290,15 +1302,11 @@ func (s *Server) mediaForWithInfo(ctx context.Context, pr *Request, t *frontend.
 			}
 		}
 		if err != nil {
-			if ctx.Err() == nil && !pr.metadataRenderUntil.IsZero() && errors.Is(err, context.DeadlineExceeded) {
-				versions = pin.variants
-			} else {
-				pr.versionErr = err
-				return nil, "", info
-			}
+			pr.versionErr = err
+			return nil, "", info
 		}
-		// Pinned menus, including a menu reused after a read timeout,
-		// still require the viewer's current permission for release choices.
+		// Pinned menus still require the viewer's current permission for
+		// release choices.
 		if _, ok := source.(frontend.ReleaseChoiceSource); ok && !s.canChooseRelease(pr.User) {
 			versions = slices.DeleteFunc(versions, func(v frontend.ReleaseVariant) bool {
 				return isReleaseChoice(v.ID)
@@ -1453,6 +1461,9 @@ func (s *Server) mediaForWithInfo(ctx context.Context, pr *Request, t *frontend.
 		stored := s.selections.get(userID, int64(t.Key))
 		info, stored = subtitleInfoForPart(info, stored, m.Part[0].ID)
 		sel := s.mediaTrackSelection(ctx, pr, t, ps, info, stored)
+		if singleDetail && !sessionMedia && !searchSummary {
+			info, sel = s.projectSourceTrackRow(ctx, pr, t, info, version.Release, ps, sel, stored.subtitleSet)
+		}
 		m.Part[0].Stream = s.metadataStreams(t, ik, m.ID, info, sel, pr, catalogueDetail, firstPlaceholderIndex, false)
 		if !sessionMedia {
 			projectSelectedAudio(&m, info, sel, s.audioLanguages(pr.User), pr)
@@ -1762,14 +1773,40 @@ func catalogueDetailEstimate(t *frontend.Title, info frontend.MediaInfo, claim f
 }
 
 func (s *Server) metadataStreams(t *frontend.Title, ik playIdentityKey, id int64, info frontend.MediaInfo, sel selection, pr *Request, catalogueDetail bool, firstPlaceholderIndex int, releaseAudio bool) []model.Stream {
-	anonymousAudio := catalogueDetail && (t.Key.Kind() == frontend.KindMovie || t.Key.Kind() == frontend.KindEpisode) &&
+	// Android reuses this row for its first track picker. A release hint
+	// has no selectable stream identity. Keep an Auto action on the detail
+	// page, but never put the synthetic track in a player response.
+	androidAuto := info.Estimated && id == int64(t.Key) && s.androidTrackPicker(pr) &&
+		(t.Type == frontend.TypeMovie || t.Type == frontend.TypeEpisode)
+	if androidAuto && (pr.playbackMetadata || !catalogueDetail && pr.versionFlowKey == t.Key) {
+		tracks, _ := s.issuedStreamsWithSourcesMode(t.Key, ik, id, info, sel, pr.User, estimatedAudioOmit, pr)
+		return tracks
+	}
+	// A mapped mobile version can already name its audio language on
+	// the detail page. Preserve that label as a release hint only. It
+	// must never become a selectable track in the player above.
+	autoAction := androidAuto && catalogueDetail
+	if autoAction && releaseAudio {
+		selected := sel.audio
+		if !sel.audioSet || selected < 0 || selected >= len(info.Streams) || info.Streams[selected].Type != "audio" {
+			selected = pickAudio(info, s.audioLanguages(pr.User))
+		}
+		if selected >= 0 && selected < len(info.Streams) && languageCode3(info.Streams[selected].Language) != "" {
+			autoAction = false
+		}
+	}
+	if autoAction {
+		releaseAudio = false
+	}
+	anonymousAudio := autoAction || catalogueDetail && (t.Key.Kind() == frontend.KindMovie || t.Key.Kind() == frontend.KindEpisode) &&
 		frontend.HideEstimatedAudioTracks(info) && !releaseAudio
 	if !releaseAudio && !anonymousAudio && firstPlaceholderIndex < 0 {
 		return s.issuedStreams(t.Key, ik, id, info, sel, pr.User, pr)
 	}
 
-	// Keep presentation-only rows out of the aliases used by later playback
-	// responses. Real tracks and existing estimates still keep their IDs.
+	// The Android Auto action is returned as an audioStreamID on Play.
+	// Keep its estimated binding so the selected real track inherits it
+	// even when the first track has the same codec. Exclude display-only hints.
 	mode := estimatedAudioAnonymous
 	if releaseAudio {
 		mode = estimatedAudioRelease
@@ -1780,8 +1817,9 @@ func (s *Server) metadataStreams(t *frontend.Title, ik playIdentityKey, id int64
 		var trackSources, rows []int
 		for i, source := range sources {
 			st := info.Streams[source]
-			if (releaseAudio || anonymousAudio) && st.Type == "audio" ||
-				firstPlaceholderIndex >= 0 && st.Index >= firstPlaceholderIndex && (st.Type == "video" || st.Type == "audio") {
+			synthetic := firstPlaceholderIndex >= 0 && st.Index >= firstPlaceholderIndex
+			if (st.Type == "audio" && !autoAction && (releaseAudio || anonymousAudio || synthetic)) ||
+				(st.Type == "video" && synthetic) {
 				continue
 			}
 			tracks = append(tracks, out[i])
@@ -1794,6 +1832,14 @@ func (s *Server) metadataStreams(t *frontend.Title, ik playIdentityKey, id int64
 		}
 	}
 	projectStreamTitles(out, sources, info, pr, anonymousAudio)
+	if autoAction {
+		for i := range out {
+			if out[i].StreamType == 2 {
+				label := quality.AutoVersionLabel(pr.RowLocale)
+				out[i].DisplayTitle, out[i].ExtendedDisplayTitle = label, label
+			}
+		}
+	}
 	return out
 }
 
@@ -1813,6 +1859,7 @@ type estimatedAudioMode int
 const (
 	estimatedAudioHide estimatedAudioMode = iota
 	estimatedAudioAnonymous
+	estimatedAudioOmit
 	estimatedAudioAll
 	estimatedAudioRelease
 )
@@ -1856,6 +1903,9 @@ func (s *Server) renderStreamsWithMode(key frontend.RatingKey, partID int64, inf
 		audioSelected = pickAudio(info, s.audioLanguages(u))
 	}
 	for i, st := range info.Streams {
+		if mode == estimatedAudioOmit && info.Estimated && st.Type == "audio" {
+			continue
+		}
 		if hideEstimated && st.Type == "audio" {
 			switch mode {
 			case estimatedAudioHide:
@@ -2432,6 +2482,16 @@ func (s *Server) renderTitles(ctx context.Context, pr *Request, ts []frontend.Ti
 		vis = *o.vis
 	}
 	ctx = s.withSeriesRows(ctx, pr.User, ts)
+	if o.progress && o.media && pr.User != nil && s.playback() != nil {
+		// Membership can have been checked on another context. Keep the
+		// evidence for the page's own inherited resume-media checks.
+		ctx = prepareProgressVisibility(ctx, frontend.Visibility{Policy: s.policy()}, pr.User, ts)
+	}
+	// Admission and every row's Playable check (resumed tracks) start with
+	// local-library admission: read it for the page's movies at once. A
+	// section's Visibility has no local reader of its own, but Playable
+	// checks through the request's, so read with that one.
+	ctx = s.visibilityCtx(ctx).PrepareLocalMovies(ctx, pr.User, ts)
 	if !o.membershipChecked {
 		ts = s.openableTitlesWith(ctx, vis, pr.User, ts, o.availabilityInSQL || shelfContainsAll(ctx, ts))
 	}
@@ -2457,7 +2517,13 @@ func (s *Server) renderTitles(ctx context.Context, pr *Request, ts []frontend.Ti
 			batch.spokenPrepared = true
 		}
 		if o.media {
+			if o.onDeck {
+				ctx = s.withDetailedReleasePage(ctx, pr, ts)
+			}
 			ctx = s.withHubVersionPage(ctx, pr, ts)
+			if o.batchOnDeckVersions {
+				ctx = s.withOnDeckVersionCandidates(ctx, pr, ts)
+			}
 			if buildingHomeScreen(ctx) {
 				ctx = s.withStoredKindMedia(ctx, pr, ts)
 			}
@@ -2478,7 +2544,9 @@ func (s *Server) renderTitles(ctx context.Context, pr *Request, ts []frontend.Ti
 	readCtx := ctx
 	readIdentity := func() {
 		if guidSrc != nil {
-			if batched && !o.searchIdentity {
+			// A search hub uses the page's proofs too when the page was
+			// read for the whole response.
+			if batched && (!o.searchIdentity || batch.searchShared) {
 				guids = batch.guids
 			} else {
 				guids = guidSrc.CachedMany(readCtx, lookup)
@@ -2486,7 +2554,7 @@ func (s *Server) renderTitles(ctx context.Context, pr *Request, ts []frontend.Ti
 		}
 		credits = s.readPlexCredits(readCtx, lookup, guids, o.detail && !o.storedOnly)
 	}
-	readMeta := func() { meta = s.readPlexMeta(readCtx, lookup, o.searchIdentity) }
+	readMeta := func() { meta = s.readPlexMeta(readCtx, lookup, o.searchIdentity && !batch.searchShared) }
 	parallel := !batched && !o.searchIdentity && len(ts) > 1
 	if parallel {
 		reads.Go(readIdentity)
@@ -2535,7 +2603,6 @@ func (s *Server) renderTitles(ctx context.Context, pr *Request, ts []frontend.Ti
 	ctx = s.attachPlexMeta(ctx, lookup, guids, !o.storedOnly, meta)
 	ctx = context.WithValue(ctx, plexCreditsCtxKey{}, credits)
 	var missingGUIDs []frontend.RatingKey
-	var missingSearchGUIDs []frontend.RatingKey
 	var order episodeOrderView
 	if !o.storedOnly {
 		if o.sharedOrder && batch.episodeOrder != nil {
@@ -2562,11 +2629,8 @@ func (s *Server) renderTitles(ctx context.Context, pr *Request, ts []frontend.Ti
 				if !virtualPlexSeason(&ts[i]) {
 					m.GUID = guid
 				}
-			} else {
+			} else if o.opened {
 				missingGUIDs = append(missingGUIDs, k)
-				if o.searchIdentity && (k.Kind() == frontend.KindMovie || k.Kind() == frontend.KindShow) {
-					missingSearchGUIDs = append(missingSearchGUIDs, k)
-				}
 			}
 			switch ts[i].Type {
 			case frontend.TypeSeason:
@@ -2590,25 +2654,14 @@ func (s *Server) renderTitles(ctx context.Context, pr *Request, ts []frontend.Ti
 	if !batched {
 		s.finishSlotPage(ctx, pr, o.slotPage)
 	}
-	if guidSrc != nil && len(missingGUIDs) > 0 && !o.storedOnly {
+	if len(missingGUIDs) > 0 && !o.storedOnly {
 		guidSrc.Schedule(missingGUIDs...)
 	}
 	if !o.detail && !o.skipLeafCounts {
 		if order.homeGroups != nil {
 			ctx = context.WithValue(ctx, homeLeafOrderKey{}, order)
 		}
-		s.applyListLeafCountsOpts(ctx, pr, out, ts, o.storedOnly)
-	}
-	// Pick up any proofs the background identity worker has already
-	// published. A cold identity keeps its local GUID until then.
-	if len(missingSearchGUIDs) > 0 && ctx.Err() == nil {
-		if verified := guidSrc.CachedMany(ctx, missingSearchGUIDs); len(verified) > 0 {
-			for i := range out {
-				if guid := verified[ts[i].Key]; guid != "" {
-					out[i].GUID = guid
-				}
-			}
-		}
+		s.applyListLeafCountsOpts(ctx, pr, out, ts, o.storedOnly, o.searchIdentity)
 	}
 	return out
 }
@@ -2702,7 +2755,7 @@ func (s *Server) applyOwnedListLeafCounts(ctx context.Context, pr *Request, item
 	return true
 }
 
-func (s *Server) applyListLeafCountsOpts(ctx context.Context, pr *Request, items []model.Metadata, ts []frontend.Title, storedOnly bool) {
+func (s *Server) applyListLeafCountsOpts(ctx context.Context, pr *Request, items []model.Metadata, ts []frontend.Title, storedOnly, search bool) {
 	if s.state() == nil || pr.User == nil || len(items) == 0 {
 		return
 	}
@@ -2773,6 +2826,9 @@ func (s *Server) applyListLeafCountsOpts(ctx context.Context, pr *Request, items
 		} else {
 			memo, states = s.prefetchListEpisodes(ctx, pr, subset)
 		}
+		if search {
+			ctx = s.prepareSearchLeafFacts(ctx, subset, memo)
+		}
 		s.applyLeafCountsWith(ctx, pr, items, subset, memo, states)
 	}
 	byKey := make(map[string]int, len(items))
@@ -2801,6 +2857,24 @@ func (s *Server) applyListLeafCountsOpts(ctx context.Context, pr *Request, items
 			items[i].ViewedLeafCount = model.Ptr(viewed)
 		}
 	}
+}
+
+// The stored episode batch can leave a show to its ordinary reader. Prepare
+// facts across those search cards before the individual readers expand them.
+func (s *Server) prepareSearchLeafFacts(ctx context.Context, titles []frontend.Title, episodes showEpisodes) context.Context {
+	reader, ok := s.catalog().(frontend.SearchLeafFactsCatalog)
+	if !ok {
+		return ctx
+	}
+	var shows []frontend.RatingKey
+	for i := range titles {
+		t := &titles[i]
+		show := titleShow(t)
+		if _, loaded := episodes[show]; show != 0 && (t.Type == frontend.TypeSeason || !loaded) {
+			shows = append(shows, show)
+		}
+	}
+	return reader.PrepareSearchLeafFacts(ctx, shows)
 }
 
 type hubLeafCounts struct {
@@ -2970,45 +3044,67 @@ func (s *Server) applyProjectedListLeafCounts(ctx context.Context, pr *Request, 
 		if !ok || m == nil {
 			continue
 		}
-		watched := 0
+		var leaves, seasons, watched int
 		if t.Type == frontend.TypeSeason {
-			watched = tally.Seasons[t.Season].Played
+			counts := tally.Seasons[t.Season]
+			leaves, watched = counts.Aired, counts.Played
 		} else {
 			for season, counts := range tally.Seasons {
 				if season > 0 {
+					seasons++
+					leaves += counts.Aired
 					watched += counts.Played
 				}
+			}
+		}
+		// A season summary may be available before the order's episodes are
+		// mirrored. Retain its published totals until there is an aired tally.
+		if len(tally.Seasons) != 0 {
+			m.LeafCount = model.Ptr(leaves)
+			if t.Type == frontend.TypeShow {
+				m.ChildCount = model.Ptr(seasons)
 			}
 		}
 		m.ViewedLeafCount = model.Ptr(watched)
 	}
 }
 
-func (s *Server) stateFor(ctx context.Context, pr *Request, ts []frontend.Title) map[frontend.RatingKey]frontend.WatchStatus {
-	if s.state() == nil || pr.User == nil || len(ts) == 0 {
+func (s *Server) stateFor(ctx context.Context, pr *Request, pages ...[]frontend.Title) map[frontend.RatingKey]frontend.WatchStatus {
+	if s.state() == nil || pr.User == nil {
 		return nil
 	}
-	keys := make([]frontend.RatingKey, 0, len(ts))
-	seen := make(map[frontend.RatingKey]bool, len(ts))
-	for i := range ts {
-		if k := ts[i].Key; !seen[k] {
-			seen[k] = true
-			keys = append(keys, k)
+	count := 0
+	for _, titles := range pages {
+		count += len(titles)
+	}
+	if count == 0 {
+		return nil
+	}
+	keys := make([]frontend.RatingKey, 0, count)
+	seen := make(map[frontend.RatingKey]bool, count)
+	for _, titles := range pages {
+		for i := range titles {
+			if k := titles[i].Key; !seen[k] {
+				seen[k] = true
+				keys = append(keys, k)
+			}
 		}
 	}
 	if !reqmemo.Active(ctx) {
 		ctx = reqmemo.With(ctx)
 	}
 	var spoken map[frontend.RatingKey]spokenTrackProgress
-	for i := range ts {
-		if book, span, ok := s.spokenPartState(ctx, pr, &ts[i]); ok {
-			if spoken == nil {
-				spoken = make(map[frontend.RatingKey]spokenTrackProgress)
-			}
-			spoken[ts[i].Key] = spokenTrackProgress{book.book.Key, span}
-			if !seen[book.book.Key] {
-				seen[book.book.Key] = true
-				keys = append(keys, book.book.Key)
+	for _, titles := range pages {
+		for i := range titles {
+			if book, span, ok := s.spokenPartState(ctx, pr, &titles[i]); ok {
+				if spoken == nil {
+					spoken = make(map[frontend.RatingKey]spokenTrackProgress)
+				}
+				spoken[titles[i].Key] = spokenTrackProgress{book.book.Key, span}
+				if !seen[book.book.Key] {
+					seen[book.book.Key] = true
+					keys = append(keys, book.book.Key)
+				}
 			}
 		}
 	}
@@ -3037,15 +3133,9 @@ func (s *Server) watchStates(ctx context.Context, pr *Request, keys []frontend.R
 	}
 	start := time.Now()
 	st, err := reqmemo.Do(ctx, fmt.Sprintf("plex:state:%d:%v", pr.User.ID, keys), func() (map[frontend.RatingKey]frontend.WatchStatus, error) {
-		readCtx, cancel := episodeBrowseReadContext(ctx, pr)
-		defer cancel()
-		if deadline, ok := readCtx.Deadline(); ok && ctx.Value(postPlayProjectionKey{}) == true {
-			var cancelState context.CancelFunc
-			readCtx, cancelState = context.WithTimeout(readCtx, time.Until(deadline)/4)
-			defer cancelState()
-		}
-		// GetMany reads every key in one JSON-bound statement per source.
-		return s.state().GetMany(readCtx, pr.User.ID, keys)
+		// GetMany reads every key in one JSON-bound statement per source,
+		// on the request's own context: watch state is never cut short.
+		return s.state().GetMany(ctx, pr.User.ID, keys)
 	})
 	if err != nil {
 		s.warnEnrichment(ctx, pr, "load watch state", start, err)
@@ -3192,7 +3282,7 @@ func (s *Server) applyLeafCountsWith(ctx context.Context, pr *Request, items []m
 		item           int
 		episodes       []frontend.Title
 		regularSeasons int
-		ownedShow      bool
+		countSeasons   bool
 		useSharedState bool
 	}
 	var pages []leafPage
@@ -3233,7 +3323,7 @@ func (s *Server) applyLeafCountsWith(ctx context.Context, pr *Request, items []m
 			continue
 		}
 		eps = s.visibleTitles(ctx, pr.User, eps)
-		ownedShow := title.Type == frontend.TypeShow && memo[title.Key].owned
+		countSeasons := title.Type == frontend.TypeShow && (memo[title.Key].owned || s.projectedLeafCountTitle(title))
 		regularSeasons := 0
 		if title.Type == frontend.TypeShow {
 			// A show's totals are its regular episodes, as the catalogue
@@ -3250,7 +3340,7 @@ func (s *Server) applyLeafCountsWith(ctx context.Context, pr *Request, items []m
 			regularSeasons = len(seenSeasons)
 			eps = regular
 			if len(eps) == 0 {
-				if ownedShow {
+				if countSeasons {
 					items[i].ViewedLeafCount = model.Ptr(0)
 					items[i].LeafCount = model.Ptr(0)
 					items[i].ChildCount = model.Ptr(0)
@@ -3271,7 +3361,7 @@ func (s *Server) applyLeafCountsWith(ctx context.Context, pr *Request, items []m
 		if !shared {
 			missingState = append(missingState, eps...)
 		}
-		pages = append(pages, leafPage{i, eps, regularSeasons, ownedShow, shared})
+		pages = append(pages, leafPage{i, eps, regularSeasons, countSeasons, shared})
 	}
 	// Grouped shows and individually scoped seasons can miss the canonical
 	// prefetch. Read their episode state together after resolving membership.
@@ -3295,7 +3385,7 @@ func (s *Server) applyLeafCountsWith(ctx context.Context, pr *Request, items []m
 		// or season reads as watched.
 		items[i].ViewedLeafCount = model.Ptr(viewed)
 		items[i].LeafCount = model.Ptr(len(eps))
-		if page.ownedShow {
+		if page.countSeasons {
 			items[i].ChildCount = model.Ptr(page.regularSeasons)
 		}
 

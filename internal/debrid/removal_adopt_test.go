@@ -64,6 +64,10 @@ func (e *adoptEnv) trial(take func(*adoptEnv)) {
 	t := e.t
 	t.Helper()
 	hold, entered, recording, record := make(chan struct{}), make(chan struct{}), make(chan struct{}), make(chan struct{})
+	releaseClaim := sync.OnceFunc(func() { close(hold) })
+	releaseRemoval := sync.OnceFunc(func() { close(record) })
+	defer releaseClaim()
+	defer releaseRemoval()
 	var o1, o2 sync.Once
 	setBeforeWrite(e.a.claims, func(ctx context.Context) bool {
 		kind, _ := ctx.Value(claimOpKindKey{}).(string)
@@ -86,12 +90,20 @@ func (e *adoptEnv) trial(take func(*adoptEnv)) {
 	}
 	e.f.clock.add(listTTL - 5*time.Second)
 	e.a.claims.write("hold", `SELECT 1`)
-	<-entered
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("claim writer did not reach the hold")
+	}
 	if err := e.f.run(core.WithExplicitPlay(t.Context()), e.a); !errors.Is(err, core.ErrNotCached) || e.f.adds.Load() != 1 {
 		t.Fatalf("trial: %v, adds %d", err, e.f.adds.Load())
 	}
-	close(hold)
-	<-recording // the delete's own record is being written
+	releaseClaim()
+	select {
+	case <-recording: // the delete's own record is being written
+	case <-time.After(5 * time.Second):
+		t.Fatal("the eligible trial did not record a removal intent")
+	}
 	if e.f.removes.Load() != 0 {
 		t.Fatal("deleted before its record")
 	}
@@ -103,7 +115,7 @@ func (e *adoptEnv) trial(take func(*adoptEnv)) {
 	if take != nil {
 		take(e)
 	}
-	close(record)
+	releaseRemoval()
 	waitFor(t, "the delete's decision", func() bool { return e.saw("removed", "kept") })
 	flushClaims(t, e.a.claims)
 }
@@ -144,7 +156,7 @@ func TestRemovalAdoptedItemIsKept(t *testing.T) {
 		name  string
 		nodes int
 	}{{"standalone", 0}, {"one cluster node", 1}, {"two cluster nodes", 2}}
-	for _, kind := range deletingKinds {
+	for _, kind := range deletingKindsWithAllDebrid {
 		for _, topo := range topologies {
 			for _, row := range []struct {
 				name    string
@@ -229,7 +241,7 @@ func (e *adoptEnv) crashed() {
 // since the trial (its record of the item, read after the start's own
 // record).
 func TestRemovalAdoptedItemIsKeptAtStart(t *testing.T) {
-	for _, kind := range deletingKinds {
+	for _, kind := range deletingKindsWithAllDebrid {
 		for _, row := range []struct {
 			name    string
 			nodes   int
@@ -529,7 +541,10 @@ func TestRemovalAdoptionSameAccountTwoIDs(t *testing.T) {
 // answer for the account. Rows are the cases where the Play reaches the
 // item: without a held id only Torrin's lookup finds it (the others check
 // the cache first and stop). Another node holding the id on Real-Debrid or
-// Torrin is a stated limit: neither leaves a record of it.
+// Torrin is a stated limit: neither leaves a record of it. Torrin's second
+// submit on another node protects the item once its claim has committed,
+// and the claim is written asynchronously, so that row waits for it before
+// the first node decides; on one node the take-up is in memory at once.
 func TestRemovalPrivatePlayAdopts(t *testing.T) {
 	type row struct {
 		kind  string
@@ -540,32 +555,97 @@ func TestRemovalPrivatePlayAdopts(t *testing.T) {
 	for _, kind := range deletingKinds {
 		rows = append(rows, row{kind, 0, true})
 	}
-	rows = append(rows, row{"torrin", 0, false}, row{"torrin", 2, false}, row{"alldebrid", 2, true}, row{"torbox", 2, true})
+	rows = append(rows, row{"torrin", 0, false}, row{"torrin", 1, false}, row{"torrin", 2, false}, row{"alldebrid", 2, true}, row{"torbox", 2, true})
 	for _, r := range rows {
 		name := r.kind + "/on this node"
-		if r.nodes > 0 {
+		if r.nodes == 1 {
+			name = r.kind + "/on one cluster node"
+		} else if r.nodes == 2 {
 			name = r.kind + "/on another node"
 		}
 		if r.held {
 			name += ", holding the id"
+		} else if r.nodes == 2 {
+			name += ", second submit committed"
 		} else {
-			name += ", found by the adapter"
+			name += ", second submit answered"
 		}
 		t.Run(name, func(t *testing.T) {
 			e := newAdoptEnv(t, r.kind, r.nodes)
-			var took error
-			e.trial(func(e *adoptEnv) {
+			var took, claimErr error
+			var committed bool
+			play := func(e *adoptEnv) {
 				p := Payload{InfoHash: testHash, Magnet: bareMagnet(testHash), Private: true}
 				if r.held {
 					p.TorrentID = "77"
 				}
 				_, took = e.b.acquireOn(core.WithExplicitPlay(t.Context()), e.b.active()[0], p, acquireReq(false).Choose, false, false)
-			})
+				if r.kind == "torrin" && r.nodes == 2 {
+					flushClaims(t, e.b.claims)
+					claimErr = e.db.QueryRowContext(t.Context(), `SELECT EXISTS(
+						SELECT 1 FROM debrid_claims
+						WHERE node_id = 'b' AND account_fp = ? AND info_hash = ?
+						AND item_id = '77' AND state = 'acked'
+					)`, e.b.active()[0].accountFP(), testHash).Scan(&committed)
+				}
+			}
+			wantProof, wantState := proofStrong, removeKept
+			var attemptedRemoval atomic.Bool
+			switch r.kind {
+			case "torbox":
+				// The one-second timestamp proof cannot start a removal.
+				// Exercise the same cross-node private Play on the retained ID.
+				wantProof, wantState = proofPartial, ""
+				setBeforeWrite(e.a.claims, func(ctx context.Context) bool {
+					if ctx.Value(claimOpKindKey{}) == "removing" {
+						attemptedRemoval.Store(true)
+					}
+					return true
+				})
+				if err := e.f.run(core.WithExplicitPlay(t.Context()), e.a); !errors.Is(err, core.ErrNotCached) || pendingTorrent(err) != "77" || e.f.adds.Load() != 1 {
+					t.Fatalf("TorBox trial: %v, adds %d", err, e.f.adds.Load())
+				}
+				e.f.listed.Store(true)
+				e.f.clock.add(6 * time.Second)
+				play(e)
+			case "alldebrid":
+				wantProof = proofADFresh
+				e.trial(play)
+			default:
+				e.trial(play)
+			}
 			if !errors.Is(took, core.ErrPrivateUncached) {
 				t.Fatalf("the private Play answered %v", took)
 			}
-			if got := e.f.removes.Load(); got != 0 || !e.saw("kept") {
+			if r.kind == "torrin" && !r.held {
+				if got := e.f.adds.Load(); got != 2 {
+					t.Fatalf("submitted %d adds, want two", got)
+				}
+				if r.nodes == 2 && (claimErr != nil || !committed) {
+					t.Fatalf("the second node's matching claim did not commit before the first removal decision: %v", claimErr)
+				}
+			}
+			// An ack may start removal work after the acquire call returns.
+			// Flush its callback before waiting for the work and its writes.
+			for _, svc := range []*Service{e.a, e.b} {
+				flushClaims(t, svc.claims)
+				svc.cleanups.Wait()
+				flushClaims(t, svc.claims)
+				if e.a == e.b {
+					break
+				}
+			}
+			if got := e.f.removes.Load(); got != 0 {
 				t.Fatalf("deleted the item a private Play adopted (%d)", got)
+			}
+			if r.kind == "torbox" && (attemptedRemoval.Load() || e.f.adds.Load() != 1) {
+				t.Fatalf("retained TorBox item: removal intent attempted=%t, adds=%d", attemptedRemoval.Load(), e.f.adds.Load())
+			}
+			var proof, removeState string
+			var started int64
+			err := e.db.QueryRowContext(t.Context(), `SELECT proof, remove_state, remove_started_at FROM debrid_claims ORDER BY sent_at, claim_id LIMIT 1`).Scan(&proof, &removeState, &started)
+			if err != nil || proof != wantProof || removeState != wantState || (started != 0) != (wantState == removeKept) {
+				t.Fatalf("trial's proof=%q removal=%q started=%d (%v), want proof=%q removal=%q", proof, removeState, started, err, wantProof, wantState)
 			}
 		})
 	}

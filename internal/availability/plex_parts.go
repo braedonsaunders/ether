@@ -1,17 +1,19 @@
 package availability
 
 import (
-	_ "github.com/braedonsaunders/ether/internal/partids"
+	"github.com/braedonsaunders/ether/internal/partids"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
 // Source descriptors and their numeric bindings become visible together.
 func init() {
-	const backfill = `
-INSERT INTO plex_release_parts(rating_key,release_id)
-  SELECT DISTINCT rating_key,id FROM availability_releases WHERE id<>'' ORDER BY rating_key,id
-  ON CONFLICT(rating_key,release_id) DO NOTHING;`
 	const component = "availability_plex_parts"
+	// Publishing every observed release is proportional to the library, so
+	// it runs after the server listens, in chunks.
+	backfill := store.BackfillPending(component + "_backfill")
+	partids.RegisterPublishBackfill(component+"_backfill", component, 1, []partids.Source{
+		{Table: "availability_releases", Order: "id,rating_key,source_id", Key: "r.rating_key", Release: "r.id", Where: "r.id<>''"},
+	})
 	store.RegisterAfter(component, "availability", "plex_release_parts")
 	store.Register(component, 1, backfill+`
 CREATE TRIGGER availability_plex_part_insert AFTER INSERT ON availability_releases

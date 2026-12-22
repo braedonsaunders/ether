@@ -10,6 +10,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/livetv/dvr"
+	"github.com/braedonsaunders/ether/internal/perftrace"
 )
 
 // DVRSettings is the recording configuration the app supplies.
@@ -135,7 +136,7 @@ func (s *Service) dvrLoop() {
 	defer s.wg.Done()
 	d := s.recorder
 	steps := s.maintenanceSteps()
-	ctx := s.serviceContext()
+	ctx := perftrace.WithOrigin(s.serviceContext(), "live tv recordings")
 	var planned, cleaned time.Time
 	timer := s.newTimer(0)
 	defer timer.Stop()

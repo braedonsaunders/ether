@@ -52,7 +52,7 @@ func (c *KindCatalog) spokenChildrenPlan(ctx context.Context, keys []core.Rating
 		for _, parent := range page.parents {
 			refs = append(refs, parent.Ref)
 		}
-		visible, err := c.items.FilterVisibleRefs(core.WithExplicitSearch(ctx), page.lib, refs)
+		visible, err := c.items.FilterDiscoveredRefs(core.WithExplicitSearch(ctx), page.lib, refs)
 		if err != nil {
 			return nil, nil, nil, nil, err
 		}
@@ -60,7 +60,7 @@ func (c *KindCatalog) spokenChildrenPlan(ctx context.Context, keys []core.Rating
 		if len(page.parents) == 0 {
 			continue
 		}
-		policy, err := c.items.LibraryPolicy(ctx, page.lib)
+		policy, err := c.items.DiscoveryPolicy(ctx, page.lib)
 		if err != nil {
 			return nil, nil, nil, nil, err
 		}

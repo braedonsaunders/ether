@@ -275,7 +275,7 @@ func CheckKindProvider(ctx context.Context, decl plugins.MediaKindMeta, hasResol
 	if childCoverageIncomplete {
 		out = append(out, Issue{Rule: "kinds-coverage", Field: browsePath, Message: "Some items' children did not fit in this check"})
 	}
-	if hasResolver {
+	if hasResolver && !decl.MetadataOnly {
 		if playable == nil {
 			out = append(out, Issue{Rule: "kinds-sample", Field: browsePath, Message: "The browse sample had no playable item, so playback could not be checked"})
 		} else {

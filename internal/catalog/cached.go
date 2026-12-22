@@ -373,6 +373,27 @@ func (c *Catalog) cachedStoredEntry(key core.RatingKey, gen uint64, minute int64
 	return cp, true
 }
 
+// cachedStoredBatch returns every key from the shared cache, or nothing when
+// any key is missing or from another generation or minute.
+func (c *Catalog) cachedStoredBatch(keys []core.RatingKey, gen uint64, minute int64) (map[core.RatingKey]storedTitle, bool) {
+	out := make(map[core.RatingKey]storedTitle, len(keys))
+	c.cacheMu.RLock()
+	defer c.cacheMu.RUnlock()
+	for _, key := range keys {
+		if !cacheStoredTitle(key.Kind()) {
+			return nil, false
+		}
+		ent, ok := c.titleCache[key]
+		if !ok || ent.gen != gen || ent.minute != minute {
+			return nil, false
+		}
+		cp := ent.st
+		cp.t = cloneTitle(ent.st.t)
+		out[key] = cp
+	}
+	return out, true
+}
+
 func (c *Catalog) cachedStored(key core.RatingKey, gen uint64, minute int64) (core.Title, bool) {
 	st, ok := c.cachedStoredEntry(key, gen, minute)
 	if !ok {
@@ -389,7 +410,7 @@ type searchTitleSnapshots struct {
 	batchMu    sync.Mutex
 	absent     map[core.RatingKey]bool
 	titles     map[core.RatingKey]storedTitle
-	exports    map[exportCacheKey]core.Title
+	exports    map[exportCacheKey]cachedExportTitle
 	now        time.Time
 	generation uint64
 }
@@ -416,11 +437,19 @@ func (c *Catalog) snapshotTimeAndGeneration(ctx context.Context) (time.Time, uin
 }
 
 type pageTitleSnapshotsKey struct{}
+type freshPageTitleSnapshotsKey struct{}
 
 // WithPageTitleSnapshots shares complete title reads across the stages of a
 // bounded Home or library page. A new catalogue generation gets a new memo.
 func WithPageTitleSnapshots(ctx context.Context) context.Context {
 	return context.WithValue(reqmemo.WithPageSnapshot(ctx), pageTitleSnapshotsKey{}, true)
+}
+
+// WithFreshPageTitleSnapshots gives an assembly its own catalogue reads.
+// A background fill of the process cache must not change the batches read
+// by an assembly that needs a fresh policy-checked page.
+func WithFreshPageTitleSnapshots(ctx context.Context) context.Context {
+	return context.WithValue(WithPageTitleSnapshots(ctx), freshPageTitleSnapshotsKey{}, true)
 }
 
 func pageTitleSnapshotsEnabled(ctx context.Context) bool {
@@ -774,17 +803,20 @@ func (c *Catalog) cachedGetMany(ctx context.Context, keys []core.RatingKey, reus
 		if err := c.hydrateSlice(ctx, items); err != nil {
 			return nil, err
 		}
-		admitted := make([]storedTitle, 0, len(items))
+		// Remember every row read, not only the admitted ones: a snapshot
+		// hit applies the caller's visibility again, and a hidden candidate
+		// would otherwise be read from the database on every request.
+		read := make([]storedTitle, 0, len(items))
 		for i := range items {
+			st := *stored[i]
+			st.t = items[i]
+			read = append(read, st)
 			if visible(&items[i]) || projected && (items[i].Type == core.TypeEpisode || items[i].Type == core.TypeSeason) {
 				out[items[i].Key] = items[i]
-				st := *stored[i]
-				st.t = items[i]
-				admitted = append(admitted, st)
 			}
 		}
 		if reuse {
-			c.rememberStoredSnapshot(ctx, gen, minute, admitted)
+			c.rememberStoredSnapshot(ctx, gen, minute, read)
 		}
 	}
 	return out, nil

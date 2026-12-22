@@ -86,7 +86,7 @@ type resumeViewportPlayback struct {
 	reuse         bool
 }
 
-func (p resumeViewportPlayback) RememberedVersionMatches(userID int64, title *core.Title, release core.Release) bool {
+func (p resumeViewportPlayback) RememberedVersionMatches(_ context.Context, userID int64, title *core.Title, release core.Release) bool {
 	return userID == p.choiceViewer && title.Key == p.choiceTitle && release.ID == p.choiceRelease
 }
 

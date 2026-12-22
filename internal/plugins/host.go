@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
@@ -18,6 +19,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/events"
 	"github.com/braedonsaunders/ether/internal/safefetch"
+	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/tmdb"
 )
 
@@ -109,7 +111,9 @@ func (h *host) KVPut(ctx context.Context, key string, value []byte) error {
 	if err != nil {
 		return err
 	}
-	err = h.m.store.kvPut(ctx, h.plugin, key, value)
+	writeCtx, reportWait := h.observeStreamKVWrite(ctx, "put")
+	err = h.m.store.kvPut(writeCtx, h.plugin, key, value)
+	reportWait(err)
 	if errors.Is(err, ErrQuotaExceeded) {
 		usage, _ := h.m.store.kvUsage(ctx, h.plugin)
 		h.m.emitBusEvent(events.EventPluginQuotaExceeded, h.plugin, events.PluginQuotaExceededPayload{
@@ -130,7 +134,31 @@ func (h *host) KVDelete(ctx context.Context, key string) error {
 	if _, _, err := h.record(ctx); err != nil {
 		return err
 	}
-	return h.m.store.kvDelete(ctx, h.plugin, key)
+	writeCtx, reportWait := h.observeStreamKVWrite(ctx, "delete")
+	err := h.m.store.kvDelete(writeCtx, h.plugin, key)
+	reportWait(err)
+	return err
+}
+
+func (h *host) observeStreamKVWrite(ctx context.Context, operation string) (context.Context, func(error)) {
+	// Query stats affect how the SQLite gate accounts for background writes.
+	// Observe only stream writes already using the foreground queue.
+	if !strings.HasPrefix(callPathFromContext(ctx), "/stream/") || store.SQLiteBackgroundWriter(ctx) ||
+		store.DialectOf(h.m.store.db) != store.SQLite || !h.m.log.Enabled(ctx, slog.LevelWarn) {
+		return ctx, func(error) {}
+	}
+	writeCtx, stats := store.WithQueryStats(ctx)
+	return writeCtx, func(err error) {
+		wait := stats.WaitTimes().WriterGate
+		if wait == 0 || (wait < time.Second && !store.IsWriteContention(err)) {
+			return
+		}
+		// The guest can hit its deadline before receiving the host error.
+		// Log the measured wait here, after the transaction releases the writer.
+		h.m.log.WarnContext(ctx, "plugins: stream lookup KV write waited for the database writer",
+			"plugin", h.plugin, "operation", operation, "writer_wait", wait,
+			"failed", err != nil, "deadline_exceeded", errors.Is(err, context.DeadlineExceeded))
+	}
 }
 
 func (h *host) KVList(ctx context.Context, prefix string) ([]string, error) {
@@ -380,19 +408,28 @@ func (m *Manager) ArtworkNetworkPolicy(ctx context.Context, pluginID, artworkURL
 
 type liveStreamNetworkError struct {
 	Host string
+	// SourceGrant is set when the owner can allow this public host for the
+	// Live TV source alone, with its Playback CDN domains.
+	SourceGrant bool
 }
 
 func (e *liveStreamNetworkError) BlockedHost() string { return e.Host }
 func (e *liveStreamNetworkError) Error() string       { return ErrPermissionDenied.Error() }
 func (e *liveStreamNetworkError) Unwrap() error       { return ErrPermissionDenied }
 
+// PlaybackCDNGrantable reports that the source's Playback CDN domains, not
+// the plugin's approved addresses, are where the owner allows this host.
+func (e *liveStreamNetworkError) PlaybackCDNGrantable() bool { return e.SourceGrant }
+
 // AuthorizeLiveStreamURL checks the plugin grants without source-specific playback grants.
 func (m *Manager) AuthorizeLiveStreamURL(ctx context.Context, pluginID string, u *url.URL) (context.Context, bool, error) {
 	return m.AuthorizeLivePlaybackURL(ctx, pluginID, u, nil)
 }
 
-// AuthorizeLivePlaybackURL can also use a current source grant for an HTTPS
-// playback destination. Source grants never mark a destination as trusted.
+// AuthorizeLivePlaybackURL can also use a current source grant for an HTTP or
+// HTTPS playback destination. Source grants never mark a destination as
+// trusted: the public-only transport still refuses private, LAN and loopback
+// addresses at DNS and dial time.
 func (m *Manager) AuthorizeLivePlaybackURL(ctx context.Context, pluginID string, u *url.URL, allowCDN func() bool) (context.Context, bool, error) {
 	h := &host{m: m, plugin: pluginID}
 	r, g, err := h.record(ctx)
@@ -436,8 +473,15 @@ func (m *Manager) AuthorizeLivePlaybackURL(ctx context.Context, pluginID string,
 		(operator && g.allowsOperatorURL(u)) {
 		return safefetch.WithTrustedHosts(ctx, trustedFetchHosts(r.Manifest, g)), true, nil
 	}
-	if u.Scheme == "https" && allowCDN != nil && allowCDN() {
-		return safefetch.WithTrustedHosts(ctx, nil), true, nil
+	if (u.Scheme == "https" || u.Scheme == "http") && !IsLocalNetworkHost(u.Hostname()) && allowCDN != nil {
+		if allowCDN() {
+			return safefetch.WithTrustedHosts(ctx, nil), true, nil
+		}
+		// A public playback host belongs in the source's Playback CDN
+		// domains, so it is not offered as an approved address for the
+		// whole plugin.
+		blocked.SourceGrant = true
+		return ctx, false, blocked
 	}
 	// The stream response carries the denial. Keep the host suggestions in
 	// memory without updating plugin health from a playback fetch.

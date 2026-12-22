@@ -1,109 +1,26 @@
 import { SubtabNav as AppKitSubtabNav, cn } from "@braedonsaunders/appkit-ui";
-import { useRef, type ReactNode, type ComponentProps, type RefObject } from "react";
-import { OverflowTabs } from "./OverflowTabs";
+import { useRef, type ReactNode, type ComponentProps } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import { t } from "../i18n";
 import { useFallbackDocumentTitle } from "../lib/document-title";
-import { useMediaQuery } from "../lib/hooks";
 import { SavedConfigWarnings } from "./ConfigProblems";
-
-export interface PageTab {
-  key: string;
-  label: string;
-  count?: number;
-}
-
-// Keep the header and page content aligned across both scrolling and split pages.
-export const pageGutters = "mx-auto w-full max-w-(--breakpoint-2xl) px-4 sm:px-6";
+import {
+  PageHeader,
+  PageSectionsProvider,
+  PageStatusLine,
+  keepScroll,
+  pageGutters,
+  type PageStatus,
+  type PageTab,
+} from "./PageHeader";
 
 export function PageShell({ className, children }: { className?: string; children: ReactNode }) {
   return (
-    <div className={cn("reveal flex min-h-0 min-w-0 flex-1 flex-col bg-bg", className)}>
-      {children}
-    </div>
-  );
-}
-
-export function PageBand({
-  title,
-  leading,
-  titleIcon,
-  titleBadges,
-  subtitle,
-  actions,
-  status,
-  tabs,
-}: {
-  title: string;
-  leading?: ReactNode;
-  titleIcon?: ReactNode;
-  titleBadges?: ReactNode;
-  subtitle?: ReactNode;
-  actions?: ReactNode;
-  status?: ReactNode;
-  tabs?: ReactNode;
-}) {
-  return (
-    <header className="shrink-0 border-b border-border bg-surface">
-      <div className={cn(pageGutters, "space-y-2")}>
-        <div className="flex min-h-12 flex-wrap items-center justify-between gap-x-3 gap-y-2 py-2.5 sm:min-h-14 sm:gap-x-4 sm:py-3">
-          <div className="flex min-w-0 flex-[1_1_10rem] items-center gap-2 sm:flex-[1_1_12rem]">
-            {leading ? <div className="shrink-0">{leading}</div> : null}
-            <div className="min-w-0 max-md:flex-1 space-y-1">
-              <h1 className="flex flex-wrap items-center gap-x-2 gap-y-1.5 text-xl font-semibold text-fg md:flex-nowrap md:gap-2 sm:text-2xl">
-                {titleIcon}
-                <span className="min-w-0 break-words max-md:flex-1 md:truncate">{title}</span>
-                {titleBadges ? (
-                  <span className="flex flex-wrap gap-2 max-md:basis-full">{titleBadges}</span>
-                ) : null}
-              </h1>
-              {subtitle ? (
-                <p className="hidden text-sm text-fg-muted sm:block">{subtitle}</p>
-              ) : null}
-            </div>
-          </div>
-          {actions ? (
-            <div className="flex min-w-0 max-w-full flex-wrap items-center gap-2 sm:ml-auto sm:justify-end">
-              {actions}
-            </div>
-          ) : null}
-        </div>
-        {status}
-        {tabs}
+    <PageSectionsProvider>
+      <div className={cn("reveal flex min-h-0 min-w-0 flex-1 flex-col bg-bg", className)}>
+        {children}
       </div>
-    </header>
-  );
-}
-
-/** The primary tab row, shared by scrolling pages and fixed workspaces. */
-export function PageTabBar({
-  actions,
-  overflow,
-  scrollRoot,
-  onSelect,
-  ...props
-}: ComponentProps<typeof OverflowTabs> & {
-  actions?: ReactNode;
-  overflow?: boolean;
-  scrollRoot?: RefObject<HTMLElement | null>;
-}) {
-  const isCompact = useMediaQuery("(max-width: 1023px)");
-  const useOverflow = overflow ?? isCompact;
-  const root = useRef<HTMLDivElement>(null);
-  const select = (key: string) => keepScroll(scrollRoot ?? root, () => onSelect(key));
-  return (
-    <div ref={root} className="page-tabs flex flex-wrap items-end gap-x-4 gap-y-2">
-      <div className="min-w-[min(100%,14rem)] flex-1">
-        {useOverflow ? (
-          <OverflowTabs {...props} onSelect={select} />
-        ) : (
-          <AppKitSubtabNav {...props} tabs={[...props.tabs]} onSelect={select} />
-        )}
-      </div>
-      {actions ? (
-        <div className="flex max-w-full shrink-0 flex-wrap items-center gap-2 pb-2">{actions}</div>
-      ) : null}
-    </div>
+    </PageSectionsProvider>
   );
 }
 
@@ -118,18 +35,18 @@ export function useRouteTab<K extends string>(tabs: readonly { key: K }[], fallb
 }
 
 /**
- * One layout for every multi-section page: header, optional live status strip,
- * URL-backed tabs, then the active tab's content edited in place.
+ * One layout for every multi-section page: a one-row header with URL-backed
+ * tabs, then the active tab's content edited in place.
  */
 export function DomainPage({
   title,
   description,
   actions,
   status,
+  notices,
   base,
   tabs,
   active,
-  tabActions,
   tabHref,
   children,
   className,
@@ -138,10 +55,10 @@ export function DomainPage({
   title: string;
   description?: string;
   actions?: ReactNode;
-  /** Controls for the active tab (filters), on the right of the tab row. */
-  tabActions?: ReactNode;
-  /** Live state shown above the tabs (health, budgets, now playing). */
-  status?: ReactNode;
+  /** Live state of the tabs (source health). */
+  status?: PageStatus[];
+  /** Something is wrong or needs an answer, under the header. */
+  notices?: ReactNode;
   /** Route prefix; tabs navigate to `${base}/${key}`. */
   base: string;
   /** Where a tab navigates instead, e.g. to carry a period shared by two tabs. */
@@ -168,28 +85,25 @@ export function DomainPage({
   useFallbackDocumentTitle([title, activeTabLabel]);
   return (
     <PageShell className="domain-page app-scroll">
-      <PageBand
+      <PageHeader
         title={title}
         subtitle={description}
         actions={actions}
-        status={
+        status={status}
+        notices={
           <>
             <SavedConfigWarnings />
-            {status}
+            {notices}
           </>
         }
         tabs={
-          tabs && tabs.length > 1 ? (
-            <PageTabBar
-              overflow
-              scrollRoot={body}
-              ariaLabel={t("{page} sections", { page: title })}
-              active={active ?? tabs[0]!.key}
-              onSelect={(key) => navigate(tabHref?.(key) ?? `${base}/${key}`)}
-              tabs={tabs}
-              actions={tabActions}
-            />
-          ) : null
+          tabs && {
+            tabs,
+            active: active ?? tabs[0]!.key,
+            onSelect: (key) =>
+              keepScroll(body, () => void navigate(tabHref?.(key) ?? `${base}/${key}`)),
+            ariaLabel: t("{page} sections", { page: title }),
+          }
         }
       />
       <div
@@ -204,6 +118,7 @@ export function DomainPage({
             className,
           )}
         >
+          <PageStatusLine status={status} active={active} />
           {children}
         </div>
       </div>
@@ -264,26 +179,7 @@ export function Section({
   );
 }
 
-// All page tabs share spacing and retain their scroll container during selection.
-/**
- * Run a tab switch without moving the viewport: every scroll ancestor of
- * `root` keeps its offset, and Chrome's scroll anchoring is turned off on the
- * app scroller so a shorter panel can't pull the page to the top.
- */
-function keepScroll(root: RefObject<HTMLElement | null>, change: () => void) {
-  const positions: [HTMLElement, number][] = [];
-  let node: HTMLElement | null = root.current;
-  while (node) {
-    if (node.classList.contains("app-scroll")) node.style.overflowAnchor = "none";
-    positions.push([node, node.scrollTop]);
-    node = node.parentElement;
-  }
-  change();
-  requestAnimationFrame(() => {
-    for (const [element, top] of positions) element.scrollTop = top;
-  });
-}
-
+/** Tabs inside a drawer or a card. A page's own tabs belong to its header. */
 export function SubtabNav({
   actions,
   className,
@@ -308,19 +204,4 @@ export function SubtabNav({
       ) : null}
     </div>
   );
-}
-
-/** URL-backed sections within a page, on the shared sub-tab template. */
-export function PageSubtabs({
-  active,
-  onSelect,
-  tabs,
-  ariaLabel,
-}: {
-  active: string;
-  onSelect: (key: string) => void;
-  tabs: PageTab[];
-  ariaLabel: string;
-}) {
-  return <SubtabNav active={active} onSelect={onSelect} tabs={tabs} ariaLabel={ariaLabel} />;
 }

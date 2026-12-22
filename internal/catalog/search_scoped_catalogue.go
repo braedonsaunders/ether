@@ -15,8 +15,8 @@ import (
 var scopedTitleNames = [...]string{"title", "original_title"}
 
 func init() {
-	// The partial predicate includes type<>'' (true for every title) so only
-	// scoped search, which states that term, can use these indexes.
+	// Released indexes, retired since (title_indexes.go): the plain name
+	// indexes answer a prefix of any length in milliseconds.
 	var ddl strings.Builder
 	for _, name := range scopedTitleNames {
 		for length := 0; length <= 3; length++ {
@@ -109,31 +109,26 @@ func (c *Catalog) queryScopedCatalogue(ctx context.Context, kind core.MediaType,
 	return c.readScopedCatalogueKeys(ctx, streams, args, limit)
 }
 
-// Exact and prefix streams seek one equality bucket and read it in popularity
-// order. Longer prefixes recheck the full name inside the three-character
-// bucket. Membership and year predicates run before the limit.
+// scopedNameIndexes serve a lowered title and original title within one type.
+var scopedNameIndexes = [len(scopedTitleNames)]string{"catalog_titles_type_lower_title", "catalog_titles_type_lower_original"}
+
+// Exact and prefix streams seek one range of the lowered name and keep its
+// most popular titles. Membership and year predicates run before the limit.
 func (c *Catalog) queryScopedLeading(ctx context.Context, alias, query string, year, limit int, eligible string, eligibleArgs []any) ([]core.RatingKey, error) {
 	needle := strings.ToLower(query)
 	needles := scopedCaseVariants(needle)
-	runeCount := utf8.RuneCountInString(needle)
-	length := min(3, runeCount)
-	wholeWord := length == 3 && isSearchFiller(needle)
+	wholeWord := utf8.RuneCountInString(needle) >= 3 && isSearchFiller(needle)
 	var streams []string
 	var args []any
-	for _, name := range scopedTitleNames {
+	for i, name := range scopedTitleNames {
 		fold := scopedNameRankExpr(alias+".", name, 0)
+		from := "catalog_titles AS " + alias + c.indexedBy(scopedNameIndexes[i])
 		for exactOrder := 0; exactOrder <= 1; exactOrder++ {
-			bucket := 0
 			match := ""
 			var matchArgs []any
 			if exactOrder == 1 {
-				bucket = length
-				if runeCount > length {
-					match = " AND " + fold + ` LIKE ? ESCAPE '\'`
-					matchArgs = append(matchArgs, escapeLike(needle)+"%")
-				}
 				if wholeWord {
-					next := "substr(" + fold + ",4,1)"
+					next := fmt.Sprintf("substr(%s,%d,1)", fold, utf8.RuneCountInString(needle)+1)
 					match += " AND (" + next + "='' OR " + store.Contains(store.DialectOf(c.db), "?", next) + ")"
 					matchArgs = append(matchArgs, " \t\r\n\u00a0\u202f-–—:;,.!?/\\()[]{}'\"‘’“”")
 				}
@@ -156,18 +151,15 @@ func (c *Catalog) queryScopedLeading(ctx context.Context, alias, query string, y
 						yearMatch = " AND " + alias + ".year=?"
 					}
 				}
-				index := scopedNameRankIndex(name, bucket)
-				from := "catalog_titles AS " + alias + c.indexedBy(index)
-				stream := fmt.Sprintf(
-					"SELECT * FROM (SELECT %[1]s.key AS key,%[1]s.popularity AS popularity,%[2]d AS exact_order,%[3]d AS year_order,1 AS prefix_order FROM %[4]s WHERE %[5]s=?%[6]s%[7]s AND %[8]s ORDER BY %[1]s.popularity DESC,%[1]s.key LIMIT ?) AS candidates",
-					alias, exactOrder, yearOrder, from, scopedNameRankExpr(alias+".", name, bucket), match, yearMatch, eligible)
 				for _, value := range needles {
-					if bucket != 0 && runeCount > bucket {
-						value = string([]rune(value)[:bucket])
+					seek, seekArgs := fold+"=?", []any{value}
+					if exactOrder == 1 {
+						seek, seekArgs = scopedNamePrefix(store.DialectOf(c.db), fold, value)
 					}
-					streams = append(streams, stream)
-					args = append(args, value)
-					args = append(args, matchArgs...)
+					streams = append(streams, fmt.Sprintf(
+						"SELECT * FROM (SELECT %[1]s.key AS key,%[1]s.popularity AS popularity,%[2]d AS exact_order,%[3]d AS year_order,1 AS prefix_order FROM %[4]s WHERE %[5]s%[6]s%[7]s AND %[8]s ORDER BY %[1]s.popularity DESC,%[1]s.key LIMIT ?) AS candidates",
+						alias, exactOrder, yearOrder, from, seek, match, yearMatch, eligible))
+					args = append(append(args, seekArgs...), matchArgs...)
 					if year > 0 {
 						args = append(args, year)
 					}
@@ -178,6 +170,23 @@ func (c *Catalog) queryScopedLeading(ctx context.Context, alias, query string, y
 		}
 	}
 	return c.readScopedCatalogueKeys(ctx, streams, args, limit)
+}
+
+// scopedNamePrefix matches the lowered names that start with needle. The range
+// is over bytes: SQLite compares names so, and PostgreSQL has an index in that
+// order (titlePrefixIndexes). In the database's own order a prefix is no range:
+// Czech sorts "ch" after "h", outside everything that starts with "c".
+func scopedNamePrefix(d store.Dialect, fold, needle string) (string, []any) {
+	ordered := fold
+	if d == store.Postgres {
+		ordered += ` COLLATE "C"`
+	}
+	where, args := ordered+">=?", []any{needle}
+	if upper := searchPrefixUpperBound(needle); upper != "" {
+		where += " AND " + ordered + "<?"
+		args = append(args, upper)
+	}
+	return where + " AND " + fold + ` LIKE ? ESCAPE '\'`, append(args, escapeLike(needle)+"%")
 }
 
 func (c *Catalog) readScopedCatalogueKeys(ctx context.Context, streams []string, args []any, limit int) ([]core.RatingKey, error) {
@@ -265,17 +274,9 @@ func (c *Catalog) scopedShortNameArms(kind core.MediaType, alias, query string) 
 	var arms []scopedCatalogueArm
 	for _, needle := range needles {
 		for i, col := range scopedTitleNames {
-			index := [...]string{"catalog_titles_type_lower_title", "catalog_titles_type_lower_original"}[i]
-			expr := scopedNameRankExpr(alias+".", col, 0)
-			where := alias + ".type=? AND " + expr + ">=?"
-			args := []any{string(kind), needle}
-			if upper := searchPrefixUpperBound(needle); upper != "" {
-				where += " AND " + expr + "<?"
-				args = append(args, upper)
-			}
-			where += " AND " + expr + ` LIKE ? ESCAPE '\'`
-			args = append(args, escapeLike(needle)+"%")
-			arms = append(arms, scopedCatalogueArm{from: "catalog_titles AS " + alias + c.indexedBy(index), where: where, args: args})
+			seek, seekArgs := scopedNamePrefix(store.DialectOf(c.db), scopedNameRankExpr(alias+".", col, 0), needle)
+			arms = append(arms, scopedCatalogueArm{from: "catalog_titles AS " + alias + c.indexedBy(scopedNameIndexes[i]),
+				where: alias + ".type=? AND " + seek, args: append([]any{string(kind)}, seekArgs...)})
 		}
 	}
 	return arms

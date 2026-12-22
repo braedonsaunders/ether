@@ -275,6 +275,14 @@ func allowedTrustedIP(ip netip.Addr, host string, allowLoopback bool) bool {
 	return true
 }
 
+type blockLinkLocalKey struct{}
+
+// WithLinkLocalBlocked disallows link-local and special cloud service
+// addresses, even for an explicitly trusted local origin.
+func WithLinkLocalBlocked(ctx context.Context) context.Context {
+	return context.WithValue(ctx, blockLinkLocalKey{}, true)
+}
+
 // resolveValidatedIPs resolves host and returns the validated addresses.
 // Unless trusted (an owner-configured origin or explicitly granted local
 // host), EVERY candidate must be public: a mixed answer is refused rather
@@ -288,6 +296,9 @@ func (g *Guard) resolveValidatedIPs(ctx context.Context, host string, trusted, a
 		return nil, err
 	}
 	for _, ip := range ips {
+		if ctx.Value(blockLinkLocalKey{}) == true && (ip.Unmap().IsLinkLocalUnicast() || isCloudServiceIP(ip.Unmap())) {
+			return nil, &BlockedAddressError{Host: host, Addr: ip}
+		}
 		if hasMediaURLPolicy(ctx) && !allowedMediaURLIP(ip) {
 			return nil, &BlockedAddressError{Host: host, Addr: ip}
 		}
@@ -708,14 +719,9 @@ func isTrustedRequest(req *http.Request) bool {
 }
 
 // DialContext resolves the host in addr, refuses non-public addresses
-// (unless addr is covered by the context's trusted origin or hosts) and
-// dials a validated address. Because the check happens here, it applies to
-// the initial request and to every redirect hop alike.
+// (unless addr is covered by the context's trusted origin or hosts),
+// then dials only after validating the full answer.
 func (g *Guard) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
-	return g.dialChecked(ctx, network, addr, false)
-}
-
-func (g *Guard) dialChecked(ctx context.Context, network, addr string, trustedPool bool) (net.Conn, error) {
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
 		return nil, err
@@ -728,45 +734,17 @@ func (g *Guard) dialChecked(ctx context.Context, network, addr string, trustedPo
 	} else if list := trustedHostsFromContext(ctx); len(list) > 0 {
 		trusted, allowLoopback = matchTrustedHostList(list, host, port)
 	}
-	if dec, ok := decisionFromContext(ctx); ok {
-		// After the rewrite addr is the validated IP:port, not the
-		// original hostname the trusted origin names. Trust then comes
-		// from the decision made for exactly this target address.
-		if decHost, decPort, err := net.SplitHostPort(dec.targetAddr); err == nil &&
-			hostPortKey(decHost, decPort) == hostPortKey(host, port) {
-			trusted = dec.trusted
-			allowLoopback = dec.allowLoopback
-		}
-	}
-	if trustedPool && !trusted {
-		return nil, fmt.Errorf("%w: %s is not the trusted origin", ErrBlocked, addr)
-	}
-	if !trustedPool {
-		// The public pool ignores any trusted origin in the context.
-		trusted = false
-		allowLoopback = false
-	}
-	ips, err := g.resolve(ctx, host)
+	ips, err := g.resolveValidatedIPs(ctx, host, trusted, allowLoopback)
 	if err != nil {
 		return nil, err
 	}
 	var lastErr error
-	blocked := false
 	for _, ip := range ips {
-		if hasMediaURLPolicy(ctx) && !allowedMediaURLIP(ip) {
-			blocked = true
-			continue
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
+		ip = ip.Unmap()
 		if network == "tcp4" && ip.Is6() || network == "tcp6" && ip.Is4() {
-			continue
-		}
-		if !trusted {
-			if !IsPublicIP(ip) {
-				blocked = true
-				continue
-			}
-		} else if !allowedTrustedIP(ip, host, allowLoopback) {
-			blocked = true
 			continue
 		}
 		conn, err := g.dial(ctx, "tcp", net.JoinHostPort(ip.String(), port))
@@ -774,9 +752,6 @@ func (g *Guard) dialChecked(ctx context.Context, network, addr string, trustedPo
 			return conn, nil
 		}
 		lastErr = err
-	}
-	if blocked {
-		return nil, fmt.Errorf("%w: %s resolves to a non-public address", ErrBlocked, host)
 	}
 	if lastErr != nil {
 		return nil, lastErr
@@ -1000,13 +975,14 @@ func (p policyTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	directShare, _ := ctx.Value(privateHTTPDirectKey{}).(bool)
 	directShare = directShare && req.URL.Scheme == "http" && privateIPLiteral(req.URL.Hostname())
 	if category != egress.CapDirect && reqTrusted && !hasMediaURLPolicy(ctx) &&
-		(localProxyName(strings.TrimSuffix(strings.ToLower(req.URL.Hostname()), ".")) || directShare) {
+		(isLocalDNSName(strings.TrimSuffix(strings.ToLower(req.URL.Hostname()), ".")) || directShare) {
 		proxyURL, category, proxyErr = nil, egress.CapDirect, nil
 	}
 	if category != egress.CapDirect && proxyErr != nil {
 		return nil, proxyErr
 	}
 	if proxyURL != nil && category != egress.CapDirect &&
+		ctx.Value(blockLinkLocalKey{}) != true &&
 		(!p.guard.RequireProxyDNSOrigin || hasProxyDNSOrigin(req)) {
 		if err := supportedProxy(proxyURL); err != nil {
 			return nil, err

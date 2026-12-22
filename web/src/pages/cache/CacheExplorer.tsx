@@ -221,6 +221,7 @@ function LibraryFileRow({
 
 export function CacheExplorer({
   snapshot,
+  readingDrive,
   policyName = "",
   busy,
   onPin,
@@ -228,6 +229,7 @@ export function CacheExplorer({
   onClearFile,
 }: {
   snapshot?: CacheSnapshot;
+  readingDrive: boolean;
   policyName?: string;
   busy: boolean;
   onPin: (id: string, pinned: boolean) => void;
@@ -320,11 +322,19 @@ export function CacheExplorer({
             menuClassName="w-52"
           />
           <span className="text-xs text-fg-muted">
-            {tn(rows.length, "{count} item", "{count} items")}
+            {readingDrive && !rows.length ? "—" : tn(rows.length, "{count} item", "{count} items")}
           </span>
         </div>
+        {readingDrive ? (
+          <p
+            role="status"
+            className="shrink-0 border-b border-border bg-bg-subtle px-4 py-2 text-sm text-fg-muted"
+          >
+            {t("Still reading this drive")}
+          </p>
+        ) : null}
         <div className="app-scroll flex-1 lg:min-h-0 lg:overflow-auto">
-          {compact ? (
+          {!rows.length && readingDrive ? null : compact ? (
             pageRows.length ? (
               <div role="list" className="divide-y divide-border">
                 {pageRows.map((entry) => {
@@ -581,7 +591,7 @@ export function CacheExplorer({
               </TableBody>
             </Table>
           )}
-          {!rows.length && (
+          {!rows.length && !readingDrive && (
             <div className="px-5 py-16 text-center">
               <Film size={24} className="mx-auto mb-3 text-fg-subtle" />
               <p className="text-sm font-medium">
@@ -607,7 +617,9 @@ export function CacheExplorer({
                   end: Math.min((current + 1) * 20, rows.length),
                   total: rows.length,
                 })
-              : tn(0, "{count} item", "{count} items")}{" "}
+              : readingDrive
+                ? "—"
+                : tn(0, "{count} item", "{count} items")}{" "}
             · {t("Pins protect data from eviction")}
           </p>
           <div className="flex items-center gap-1">
@@ -621,7 +633,7 @@ export function CacheExplorer({
               <ChevronLeft size={15} />
             </Button>
             <span className="px-1 text-xs">
-              {current + 1} / {pages}
+              {readingDrive && !rows.length ? "—" : `${current + 1} / ${pages}`}
             </span>
             <Button
               variant="ghost"

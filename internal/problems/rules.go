@@ -7,6 +7,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/braedonsaunders/ether/internal/debrid"
 	"github.com/braedonsaunders/ether/internal/events"
@@ -196,6 +198,7 @@ var rules = map[string]rule{
 		dev := p.device()
 		o := Occurrence{Type: TypePlaybackStalls, Subject: deviceSubject(dev), Device: dev, Viewer: p.viewer(), Title: p.title(),
 			Detail:    p.detail("stallCount", "bufferMs", "positionMs", "stream.delivery", "stream.bitrateKbps", "network.location"),
+			Facts:     map[string]string{"network": p.str("network.location")},
 			Correlate: []string{p.str("sessionId"), p.str("playId")}}
 		o.Text = fmt.Sprintf("%s paused to buffer during %s", o.Subject.Name, titleName(o.Title))
 		return o, true
@@ -211,10 +214,24 @@ var rules = map[string]rule{
 			return Occurrence{}, false
 		}
 		hw := cmp.Or(p.str("fromHWAccel"), "hardware")
+		reason := p.str("reason")
+		// RTX Video selects ordinary FFmpeg for this seek before launching a native encoder.
+		if hw == "nvenc-ngx-vsr" && p.str("toEncoder") == "ffmpeg" &&
+			reason == "RTX Video: fractional-rate seek trimming disables native keyframe scheduling; ordinary transcoder required" {
+			return Occurrence{}, false
+		}
 		o := Occurrence{Type: TypeTranscodeFallback, Subject: Subject{Kind: "encoder", ID: hw, Name: hwName(hw)}, Device: p.device(), Viewer: p.viewer(), Title: p.title(),
-			Detail: p.detail("fromHWAccel", "toEncoder", "reason", "activeTranscodes"), Facts: map[string]string{"reason": p.str("reason")},
+			Detail: p.detail("fromHWAccel", "toEncoder", "reason", "activeTranscodes", "sourceVideo"), Facts: map[string]string{"reason": reason},
 			Correlate: []string{p.str("sessionId"), p.str("playId")}}
-		o.Text = fmt.Sprintf("Video conversion fell back from %s to the processor: %s", hwName(hw), cmp.Or(p.str("reason"), "the graphics chip failed"))
+		// The complete failing command and FFmpeg's error, already redacted
+		// by the transcoder: a support bundle must confirm the cause alone.
+		if v := p.str("ffmpegError"); v != "" {
+			o.Detail["ffmpegError"] = clip(Scrub(v), 1000)
+		}
+		if v := p.str("ffmpegArgs"); v != "" {
+			o.Detail["ffmpegArgs"] = clip(Scrub(v), 6000)
+		}
+		o.Text = fmt.Sprintf("Video conversion fell back from %s to the processor: %s", hwName(hw), cmp.Or(reason, "the graphics chip failed"))
 		return o, true
 	}},
 	events.EventIndexerServiceOutage: {build: func(ev events.Envelope, p payload) (Occurrence, bool) {
@@ -462,7 +479,7 @@ var rules = map[string]rule{
 		}
 		s := Subject{Kind: "component", ID: comp, Name: componentName(comp)}
 		o := Occurrence{Type: TypeHealth, Subject: s, Detail: p.detail("component", "fromStatus", "toStatus", "summary"), Facts: map[string]string{"summary": p.str("summary")}}
-		o.Text = fmt.Sprintf("%s is %s", s.Name, cmp.Or(p.str("summary"), to))
+		o.Text = healthTimelineText(s.Name, to, p.str("summary"))
 		return o, true
 	}},
 }
@@ -639,6 +656,18 @@ func metricName(m string) string {
 		return "downloads"
 	}
 	return "searches"
+}
+
+func healthTimelineText(name, status, summary string) string {
+	summary = strings.TrimSpace(summary)
+	switch word := strings.ToLower(summary); word {
+	case "":
+		return name + " is " + status
+	case status, "degraded", "down", "unknown":
+		return name + " is " + word
+	}
+	first, size := utf8.DecodeRuneInString(summary)
+	return string(unicode.ToUpper(first)) + summary[size:]
 }
 
 func componentName(c string) string {

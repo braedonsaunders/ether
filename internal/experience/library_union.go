@@ -112,9 +112,15 @@ func (s *Service) rootTitlePage(ctx context.Context, v *core.User, q frontend.It
 	pluginKeys := make(map[core.RatingKey]bool)
 	basePolicy, complete := s.rootPluginTitlePolicy(ctx, v, q, exclusions)
 	var fallbackPlugins, rankedPlugins []core.Library
+	// Until an upgrade has projected every stored item, plugin libraries are
+	// read item by item.
+	projected := true
+	if p, ok := s.d.PluginLibraries.(interface{ TitleProjectionReady(context.Context) bool }); ok && len(plugins) > 0 {
+		projected = p.TitleProjectionReady(ctx)
+	}
 	for _, lib := range plugins {
 		scoped := s.rootPluginLibraryQuery(ctx, lib, q)
-		if !canRankPlugins {
+		if !canRankPlugins || !projected {
 			fallbackPlugins = append(fallbackPlugins, lib)
 			continue
 		}

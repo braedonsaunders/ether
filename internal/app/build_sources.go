@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"os"
@@ -13,6 +14,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/admin"
 	"github.com/braedonsaunders/ether/internal/animemap"
 	"github.com/braedonsaunders/ether/internal/cardigann"
+	"github.com/braedonsaunders/ether/internal/cluster"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/debrid"
@@ -181,7 +183,14 @@ func (a *App) buildSources(ctx context.Context, cfg config.Config) error {
 		// Claims are still written; they name no installation.
 		log.Warn("debrid: installation id unavailable", "err", installErr)
 	}
-	a.debrid = debrid.NewService(cfg.Debrid, debrid.Options{RefreshAddonStream: a.indexers.RefreshAddonStream, ProviderOptions: a.opts.debridProviderOptions, IsIndexerHost: a.isConfiguredIndexerHost, OpenPlacedProvider: a.openPlacedVOD, AcquireStreamProvider: func(ctx context.Context, id string) (func(), error) {
+	a.initKeep(installID)
+	var removalNotify func(context.Context, *sql.Tx) error
+	if publisher, ok := a.cluster.(cluster.TxPublisher); ok {
+		removalNotify = func(ctx context.Context, tx *sql.Tx) error {
+			return publisher.PublishTx(ctx, tx, debrid.TopicKeepRemoval, nil)
+		}
+	}
+	a.debrid = debrid.NewService(cfg.Debrid, debrid.Options{KeepProtected: a.keepProtected, KeepRemovalNotifyTx: removalNotify, RefreshAddonStream: a.indexers.RefreshAddonStream, ProviderOptions: a.opts.debridProviderOptions, IsIndexerHost: a.isConfiguredIndexerHost, OpenPlacedProvider: a.openPlacedVOD, AcquireStreamProvider: func(ctx context.Context, id string) (func(), error) {
 		if a.livetv == nil {
 			return nil, core.ErrSourceUnavailable
 		}
@@ -190,6 +199,7 @@ func (a *App) buildSources(ctx context.Context, cfg config.Config) error {
 	// Own the writer even if startup ends before the plugin runtime is built.
 	a.closers = append(a.closers, a.shutdownCloser("debrid workers", "services", a.debrid.Close))
 	a.debrid.SetVault(a.vault)
+	a.keepRunner.Reconcile = a.keepReconcile()
 	innerIndexer := core.Indexer(a.indexers)
 	if a.opts.FixtureMedia != nil {
 		innerIndexer = a.opts.FixtureMedia

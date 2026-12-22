@@ -53,7 +53,7 @@ func (l localPersonalAdapter) BrowseMixedTitleRank(ctx context.Context, viewer *
 	if err != nil {
 		return core.Page{}, true, err
 	}
-	if !active.IsOwner || active.MaxContentRating != "" || !l.app.catalog.AllowsLocalTitleRanks(q.Filter, active.ID) {
+	if !active.IsOwner || active.MaxContentRating != "" || !l.app.catalog.AllowsLocalTitleRanks(ctx, q.Filter, active.ID) {
 		return core.Page{}, false, nil
 	}
 	if l.app.safety != nil {
@@ -190,7 +190,11 @@ func (a *App) viewerLocalMovies(ctx context.Context, viewer *core.User, keys []c
 		return nil, nil
 	}
 	if protocol := titleProtocol(ctx); protocol != "" {
-		return a.readViewerLocalMovies(ctx, protocol, viewer, keys)
+		// A request reads admission through its own record, so its point
+		// lookups reuse what its lists already read.
+		return frontend.ReadLocalMovieAdmission(ctx, viewer, keys, func(ctx context.Context, viewer *core.User, keys []core.RatingKey) (map[core.RatingKey]core.Title, error) {
+			return a.readViewerLocalMovies(ctx, protocol, viewer, keys)
+		})
 	}
 	out := make(map[core.RatingKey]core.Title)
 	for protocol := range libraryPresentations {

@@ -6,13 +6,51 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/braedonsaunders/ether/internal/catalog"
+	"github.com/braedonsaunders/ether/internal/config"
+	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/viewerpolicy"
 )
+
+func TestLogicalRestoreRebuildsUnairedEpisodeWeight(t *testing.T) {
+	ctx := t.Context()
+	source := store.OpenTest(t)
+	target := store.OpenTest(t)
+	now := time.Now().UTC()
+	key := core.ShowKey(101)
+	if _, err := source.ExecContext(ctx, `INSERT INTO catalog_titles(key,type,title,sort_title,released_ts,browsable)
+ VALUES(?,'show','Series','Series',?,1)`, key, now.Add(-48*time.Hour).Unix()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := source.ExecContext(ctx, `INSERT INTO catalog_titles(key,type,title,sort_title,show_key,season,episode,released_ts,browsable)
+ VALUES(?,'episode','Pilot','Pilot',?,1,1,?,1)`, core.EpisodeKey(101, 1, 1), key, now.Add(time.Hour).Unix()); err != nil {
+		t.Fatal(err)
+	}
+	var dump bytes.Buffer
+	if err := store.ExportLogical(ctx, source, &dump); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ImportLogical(store.WithRestoreNow(ctx, now), target, &dump); err != nil {
+		t.Fatal(err)
+	}
+	for _, db := range []*sql.DB{source, target} {
+		var due, weight int64
+		if err := db.QueryRowContext(ctx, `SELECT u.due, (SELECT COALESCE(SUM(n),0) FROM (
+ SELECT n FROM catalog_browse_tally WHERE type='episode_unaired'
+ UNION ALL SELECT d FROM catalog_browse_tally_delta WHERE type='episode_unaired') counts)
+ FROM catalog_tally_unaired u WHERE u.key=?`, key).Scan(&due, &weight); err != nil || due != now.Add(time.Hour).Unix() || weight != 1 {
+			t.Fatalf("series marker due=%d, episode weight=%d, err=%v", due, weight, err)
+		}
+	}
+}
 
 // A logical restore must leave exactly the state the source reached through
 // ordinary row-by-row writes, whose triggers maintain derived tables (series
@@ -53,6 +91,15 @@ func TestLogicalRestoreMatchesRowByRowWrites(t *testing.T) {
 			t.Fatalf("%s: %v", q, err)
 		}
 	}
+	foldCommittedTestCounters(t, src)
+	// Restore recomputes time-dependent projections at its own clock.
+	// Compare both paths at the source's horizon, including the horizon
+	// row itself, even if opening the destination takes several seconds.
+	var horizon int64
+	if err := src.QueryRowContext(ctx, "SELECT ts FROM catalog_tally_horizon WHERE id=1").Scan(&horizon); err != nil {
+		t.Fatal(err)
+	}
+	restoreCtx := store.WithRestoreNow(ctx, time.Unix(horizon, 0).UTC())
 	var dump bytes.Buffer
 	if err := store.ExportLogical(ctx, src, &dump); err != nil {
 		t.Fatal(err)
@@ -63,10 +110,11 @@ func TestLogicalRestoreMatchesRowByRowWrites(t *testing.T) {
 	if bytes.Contains(dump.Bytes(), []byte(`{"table":"catalog_stats_revision"`)) {
 		t.Fatal("logical backup exported a local catalogue stats revision")
 	}
-	want := tableContents(t, src)
+	want := rowByRowRestoreContents(t, src)
 	for _, table := range []string{
 		"state_completed_year_event", "state_completed_year_title", "state_completed_year_count",
 		"collections_release_lock", "collections_release_projection", "collections_release_totals",
+		"collections_scope_projection", "collections_scope_totals",
 	} {
 		if want[table] == "" {
 			t.Fatalf("fixture did not exercise %s", table)
@@ -100,16 +148,20 @@ func TestLogicalRestoreMatchesRowByRowWrites(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if err := store.ImportLogical(ctx, dst, bytes.NewReader(dump)); err != nil {
+			if err := store.ImportLogical(restoreCtx, dst, bytes.NewReader(dump)); err != nil {
 				t.Fatal(err)
 			}
 			if !sqlite {
+				// The restore commits in steps, and each step that writes the
+				// catalogue queues its own marker; at least one must publish
+				// the restored rows, whose triggers the bulk load suspended.
 				var pending int
-				if err := dst.QueryRowContext(ctx, "SELECT COUNT(*) FROM catalog_commit_pending").Scan(&pending); err != nil || pending != beforePending+1 {
-					t.Fatalf("restore changed queued catalogue commits from %d to %d, want one addition: %v", beforePending, pending, err)
+				if err := dst.QueryRowContext(ctx, "SELECT COUNT(*) FROM catalog_commit_pending").Scan(&pending); err != nil || pending <= beforePending {
+					t.Fatalf("restore changed queued catalogue commits from %d to %d, want an addition: %v", beforePending, pending, err)
 				}
 			}
-			got := tableContents(t, dst)
+			foldCommittedTestCounters(t, dst)
+			got := rowByRowRestoreContents(t, dst)
 			for table, rows := range want {
 				// The source's new people wait in the facet identifier
 				// queue for the fold loop; a restore names them at once.
@@ -180,6 +232,175 @@ func TestLogicalRestoreMatchesRowByRowWrites(t *testing.T) {
 		"catalog_stats_tally", "catalog_stats_tally_delta",
 		"catalog_franchises", "catalog_franchise_counts", "catalog_franchise_counts_delta",
 	))
+}
+
+func rowByRowRestoreContents(t *testing.T, db *sql.DB) map[string]string {
+	t.Helper()
+	contents := tableContents(t, db)
+	if store.DialectOf(db) == store.SQLite {
+		// Each database can hold a different set of pending rows. Check its
+		// summary against those rows before comparing the folded counts.
+		assertSQLiteJumpSummary(t, db)
+		contents["catalog_jump_delta"] = queryLines(t, db, sqliteFoldedJumpCounts)
+	}
+	return contents
+}
+
+// Compare settled tables on both sides without ignoring pending counters.
+// The separate pending-backup case below exercises collection restore before
+// the source has settled.
+func foldCommittedTestCounters(t *testing.T, db *sql.DB) {
+	t.Helper()
+	if store.DialectOf(db) != store.Postgres {
+		return
+	}
+	c, err := catalog.New(db, nil, config.Catalog{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.FoldCommittedCounters(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestLogicalRestoreCollectionReleasesWithPendingWork(t *testing.T) {
+	ctx := t.Context()
+	projections := []string{
+		"collections_release_projection", "collections_release_totals",
+		"collections_scope_projection", "collections_scope_totals",
+	}
+	localTables := append(append([]string(nil), projections...), "collections_release_spec_pending", "collections_release_pending")
+	for _, table := range localTables {
+		if hooks := store.RestoreMaintainers(table); len(hooks) != 1 || hooks[0] != "collections_release_counts" {
+			t.Fatalf("%s restore hooks = %v, want one ordered release and scope rebuild", table, hooks)
+		}
+	}
+	var src, writer *sql.DB
+	if os.Getenv(store.TestPostgresEnv) != "" {
+		src = store.OpenTest(t)
+		writer = src
+	} else {
+		dir := t.TempDir()
+		var err error
+		src, err = store.Open(ctx, dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { src.Close() })
+		// A writer outside Ether does not run SQLite's commit work. Its
+		// committed queue exercises a backup taken before orphan repair.
+		writer, err = sql.Open("sqlite", filepath.Join(dir, "ether.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { writer.Close() })
+	}
+	pg := store.DialectOf(src) == store.Postgres
+	exec := func(t *testing.T, db *sql.DB, query string, args ...any) {
+		t.Helper()
+		if _, err := db.ExecContext(ctx, query, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	queued := func(t *testing.T, db *sql.DB) int {
+		t.Helper()
+		query := `SELECT COUNT(*) FROM collections_release_spec_pending`
+		if pg {
+			query = `SELECT (SELECT COUNT(*) FROM collections_release_spec_pending)
+				+ (SELECT COUNT(*) FROM collections_release_pending)`
+		}
+		var n int
+		if err := db.QueryRowContext(ctx, query).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	assertVisible := func(t *testing.T, db *sql.DB) {
+		t.Helper()
+		byRelease := catalog.NewMirror(db, func() time.Time { return time.Unix(500, 0) }).
+			OwnedCollectionSelection(7, core.TypeMovie)
+		ids, total, err := byRelease.Page(ctx, nil, 0, 10)
+		if err != nil || total != 1 || len(ids) != 1 || ids[0] != 700 {
+			t.Fatalf("released collections = %v, total %d, error %v; want [700], total 1", ids, total, err)
+		}
+	}
+	export := func() []byte {
+		t.Helper()
+		var dump bytes.Buffer
+		if err := store.ExportLogical(ctx, src, &dump); err != nil {
+			t.Fatal(err)
+		}
+		for _, table := range localTables {
+			if bytes.Contains(dump.Bytes(), []byte(`{"table":"`+table+`"`)) {
+				t.Fatalf("logical backup exported %s", table)
+			}
+		}
+		return dump.Bytes()
+	}
+
+	exec(t, src, `INSERT INTO catalog_titles(key,type,title,released_ts,browsable) VALUES(?,'movie','Film',900,1)`, int64(core.MovieKey(20)))
+	exec(t, src, `INSERT INTO collections_specs(id,owner_user_id,spec_json,browse_mode,browse_type,last_built_at,build_hash)
+		VALUES(700,7,'{"name":"Films","mediaType":"movie","browseInApps":true}',1,'movie',1,'built')`)
+	exec(t, writer, `INSERT INTO collections_members(spec_id,pos,key,shared) VALUES(700,0,?,1)`, int64(core.MovieKey(20)))
+	exec(t, writer, `UPDATE catalog_titles SET released_ts=100 WHERE key=?`, int64(core.MovieKey(20)))
+	if n := queued(t, src); n == 0 {
+		t.Fatal("source must have committed, pending release work")
+	}
+	var stale bool
+	if err := src.QueryRowContext(ctx, `SELECT release_at IS NULL FROM collections_release_projection WHERE id=700`).Scan(&stale); err != nil || !stale {
+		t.Fatalf("source projection already reflects pending work (stale %v, error %v)", stale, err)
+	}
+	if pg {
+		// The PostgreSQL reader applies the pending work before the fold.
+		assertVisible(t, src)
+	}
+	pending := export()
+	if pg {
+		foldCommittedTestCounters(t, src)
+	} else {
+		// Ether's next write of this membership claims and folds the
+		// queued work in the same transaction.
+		exec(t, src, `UPDATE collections_members SET key=key WHERE spec_id=700`)
+	}
+	if n := queued(t, src); n != 0 {
+		t.Fatalf("source still has %d queued release entries after folding", n)
+	}
+	assertVisible(t, src)
+	want := tableContents(t, src)
+	folded := export()
+
+	for _, backup := range []struct {
+		name string
+		data []byte
+	}{{"pending", pending}, {"folded", folded}} {
+		t.Run(backup.name, func(t *testing.T) {
+			dst := store.OpenTest(t)
+			// A restore target can already contain local queue entries.
+			// This work is superseded once the restore rebuilds the projection.
+			if pg {
+				exec(t, dst, `INSERT INTO collections_release_spec_pending(spec_id,xid) VALUES(700,txid_current())`)
+				exec(t, dst, `INSERT INTO collections_release_pending(key) VALUES(?)`, int64(core.MovieKey(20)))
+			} else {
+				exec(t, dst, `INSERT INTO collections_release_spec_pending(spec_id) VALUES(700)`)
+			}
+			if n := queued(t, dst); n == 0 {
+				t.Fatal("restore target must start with local release work")
+			}
+			if err := store.ImportLogical(ctx, dst, bytes.NewReader(backup.data)); err != nil {
+				t.Fatal(err)
+			}
+			if n := queued(t, dst); n != 0 {
+				t.Errorf("restored target has %d queued release entries, want none", n)
+			}
+			assertVisible(t, dst)
+			got := tableContents(t, dst)
+			for _, table := range projections {
+				if want[table] == "" || got[table] != want[table] {
+					t.Errorf("%s after restore = %q, want exercised folded state %q", table, got[table], want[table])
+				}
+			}
+		})
+	}
 }
 
 func policyEpoch(t *testing.T, db *sql.DB) int64 {

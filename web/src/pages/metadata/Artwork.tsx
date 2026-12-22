@@ -20,7 +20,6 @@ import {
   Globe,
   ImageIcon,
   LayoutGrid,
-  Pin,
   Plus,
   Redo2,
   RotateCcw,
@@ -41,11 +40,8 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ActionMenu } from "../../components/ActionMenu";
-import { Artwork } from "../../components/Artwork";
 import { Drawer } from "../../components/Drawer";
 import { ErrorPanel, MutationError } from "../../components/feedback";
-import { ListInput } from "../../components/fields";
-import { TitleSearch } from "../../components/pickers";
 import { useDraft, useUnsavedGuard } from "../../components/SaveBar";
 import {
   StudioLayers,
@@ -68,8 +64,8 @@ import { normalizePosters, posterPayload } from "../settings/PosterAccounts";
 import { MetadataWorkspace } from "./MetadataWorkspace";
 import {
   CLIENT_OPTIONS,
-  STUDIO_PRESETS,
   applyPresetById,
+  availableBuiltinPresets,
   clientLabel,
   detectPresetId,
   explanationURL,
@@ -110,7 +106,9 @@ import {
   importStudioDraft,
   type DesignImportFormat,
 } from "./studio/DesignTransfer";
+import { titleScheduleApi } from "../libraries/browser/titleSchedule";
 import { PosterSubjectPicker } from "./studio/PosterSubjectPicker";
+import { TitleArtworkDrawer, useCanChangeArtwork } from "./studio/TitleArtworkDrawer";
 import type { AddElementOptions, LiveLayerTransform, PluginBadgeSetItem } from "./studio/types";
 
 type MobilePanel = "elements" | "canvas" | "inspector";
@@ -135,6 +133,7 @@ function layerIcon(kind: BuiltinLayerId | CanvasElementKind) {
   switch (kind) {
     case "credits":
       return Film;
+    case "landscape-shade":
     case "vignette":
       return Sparkles;
     case "logo":
@@ -244,14 +243,6 @@ function isBadgeSetDisabled(
   return disabled.some((entry) => aliases.includes(entry));
 }
 
-type Variant = { path: string; language?: string; tags?: string[] };
-type Art = {
-  posters: Variant[] | null;
-  backdrops: Variant[] | null;
-  pinnedPoster?: string;
-  pinnedBackdrop?: string;
-};
-
 type ScopeOption = {
   value: string;
   label: string;
@@ -260,22 +251,18 @@ type ScopeOption = {
   client: string;
 };
 
-type ToolbarSlotKey = "presets" | "scope" | "view" | "zoom" | "undoRedo";
+type ToolbarSlotKey = "presets" | "format" | "zoom" | "undoRedo";
+
+/** What the canvas previews: the title poster, a season poster, an episode title card or a backdrop. */
+type ArtworkFormat = "poster" | "season" | "still" | "backdrop";
 
 type OpenToolbarMenu = null | "title" | "scope" | "presets" | "context";
 
-const TOOLBAR_SLOT_PRIORITY: readonly ToolbarSlotKey[] = [
-  "presets",
-  "scope",
-  "view",
-  "zoom",
-  "undoRedo",
-];
+const TOOLBAR_SLOT_PRIORITY: readonly ToolbarSlotKey[] = ["presets", "format", "zoom", "undoRedo"];
 
 const FALLBACK_SLOT_WIDTH: Record<ToolbarSlotKey, number> = {
   presets: 96,
-  scope: 124,
-  view: 196,
+  format: 250,
   zoom: 120,
   undoRedo: 68,
 };
@@ -284,6 +271,7 @@ const TOOLBAR_SLOT_GAP = 6;
 const TOOLBAR_SAFETY_PAD = 12;
 
 export function ArtworkSettings() {
+  const canChangeArtwork = useCanChangeArtwork();
   const { locale } = useLocale();
   const doc = useAsync(
     async () => normalizeOverlays(await apiFetch<Overlays>("/discovery/overlays/settings")),
@@ -421,6 +409,7 @@ export function ArtworkSettings() {
 
   // Drawers (records & rare actions)
   const [pinDrawerOpen, setPinDrawerOpen] = useState(false);
+  const artworkOpener = useRef<HTMLElement | null>(null);
   const [importFormat, setImportFormat] = useState<DesignImportFormat | null>(null);
   const [pinning, setPinning] = useState<TitleCard | null>(null);
   const [folderDrawerOpen, setFolderDrawerOpen] = useState(false);
@@ -518,6 +507,77 @@ export function ArtworkSettings() {
   const [viewer, setViewer] = useState<number | null>(null);
   const [nonce, setNonce] = useState(0);
   const [mode, setMode] = useState<PreviewMode>("single");
+  const [format, setFormat] = useState<ArtworkFormat>("poster");
+
+  // Season and Title Card formats preview the show's first season / episode.
+  const isShow = title?.type === "show";
+  const partsShowKey = isShow && (format === "season" || format === "still") ? title.key : null;
+  const formatSchedule = useAsync(
+    async (signal) => (partsShowKey ? titleScheduleApi.show(partsShowKey, signal) : null),
+    [partsShowKey],
+    partsShowKey ?? "",
+  );
+  const formatSeason = useMemo(() => {
+    const seasons = [...(formatSchedule.data?.seasons ?? [])].sort((a, b) => a.season - b.season);
+    return seasons.find((s) => s.season >= 1) ?? seasons[0] ?? null;
+  }, [formatSchedule.data]);
+  const episodeSeason =
+    format === "still" && partsShowKey && formatSeason ? formatSeason.season : null;
+  const formatEpisodes = useAsync(
+    async (signal) =>
+      partsShowKey && episodeSeason != null
+        ? titleScheduleApi.season(partsShowKey, episodeSeason, signal)
+        : [],
+    [partsShowKey, episodeSeason],
+    `${partsShowKey}:${episodeSeason}`,
+  );
+  useEffect(() => {
+    if (!isShow && (format === "season" || format === "still")) setFormat("poster");
+  }, [isShow, format]);
+  const subject: TitleCard | null = useMemo(() => {
+    if (!title) return null;
+    if (format === "season") {
+      const key = formatSeason?.key;
+      return key && formatSeason
+        ? {
+            ...title,
+            key,
+            type: "season",
+            season: formatSeason.season,
+            title: t("{title} · {season}", {
+              title: title.title,
+              season:
+                formatSeason.season === 0
+                  ? t("Specials")
+                  : t("Season {number}", { number: String(formatSeason.season) }),
+            }),
+          }
+        : null;
+    }
+    if (format === "still") {
+      const ep = formatEpisodes.data?.[0];
+      return ep
+        ? {
+            ...title,
+            key: ep.key,
+            type: "episode",
+            season: ep.season,
+            episode: ep.episode,
+            showTitle: title.title,
+            title: t("{title} · S{season}E{episode}", {
+              title: title.title,
+              season: String(ep.season).padStart(2, "0"),
+              episode: String(ep.episode).padStart(2, "0"),
+            }),
+          }
+        : null;
+    }
+    return title;
+  }, [title, format, formatSeason, formatEpisodes.data, locale]);
+  const subjectLoading =
+    (format === "season" || format === "still") &&
+    (formatSchedule.loading || formatEpisodes.loading);
+  const landscapeFormat = format === "backdrop" || format === "still";
   const [scopeKey, setScopeKey] = useState("default");
 
   const scopeOptions = useMemo<ScopeOption[]>(() => {
@@ -585,10 +645,14 @@ export function ArtworkSettings() {
   const previewUser = viewer ?? (users.data?.find((u) => u.isOwner) ?? users.data?.[0])?.id ?? null;
 
   const explanationRequest =
-    title && preview && previewUser != null
-      ? explanationURL(preview, title.key, previewUser, lang, nonce, {
+    subject && preview && previewUser != null
+      ? explanationURL(preview, subject.key, previewUser, lang, nonce, {
           library: activeScope.library || undefined,
           client: activeScope.client || undefined,
+          aspect:
+            landscapeFormat || (format === "poster" && preview.canvas?.landscapeLook)
+              ? "landscape"
+              : undefined,
         })
       : null;
 
@@ -698,7 +762,7 @@ export function ArtworkSettings() {
     history.commit(normalized);
     return normalized;
   };
-  const allPresets = [...customPresets, ...STUDIO_PRESETS];
+  const allPresets = [...customPresets, ...availableBuiltinPresets(customPresets)];
   const overlaysActive = inferOverlaysEnabled(draft);
   const draftPresetId = detectPresetId(draft, allPresets);
   const draftLookName =
@@ -709,7 +773,7 @@ export function ArtworkSettings() {
     draft,
     activeScope.library,
     activeScope.client,
-    allPresets,
+    customPresets,
   );
   const effectiveDraftActive = inferOverlaysEnabled(effectiveDraft);
   const effectiveDraftPresetId = detectPresetId(effectiveDraft, allPresets);
@@ -721,7 +785,7 @@ export function ArtworkSettings() {
     preview,
     activeScope.library,
     activeScope.client,
-    allPresets,
+    customPresets,
   );
   const effectivePreviewActive = inferOverlaysEnabled(effectivePreview);
   const shelfCount = Math.min(
@@ -733,6 +797,10 @@ export function ArtworkSettings() {
   const effectiveSelectedId =
     selectedId && layers.some((layer) => layer.id === selectedId) ? selectedId : null;
 
+  // Only the server knows when custom art suppressed a layer; never guess it here.
+  const skippedLayers = new Set(
+    (explanationData?.layers ?? []).filter((l) => l.state === "skipped").map((l) => l.key),
+  );
   const measuredById = new Map(measuredLayers.map((ml) => [ml.id, ml]));
   const layerNodes: StudioLayerNode[] = layers.map((layer) => {
     const measured = measuredById.get(layer.id);
@@ -758,6 +826,12 @@ export function ArtworkSettings() {
       ),
       hidden: layer.hidden,
       locked: layer.locked,
+      status: skippedLayers.has(layer.id)
+        ? {
+            label: t("Auto-skipped"),
+            hint: t("Skipped because this artwork already shows the title"),
+          }
+        : undefined,
       canRename: !isBuiltinLayerId(layer.id),
       canDuplicate: !isBuiltinLayerId(layer.id),
       canDelete: true,
@@ -942,8 +1016,7 @@ export function ArtworkSettings() {
 
   // Measured priority overflow: calm Figma-style top bar; secondary controls live in ⋯.
   const showPresets = visibleSlots.has("presets");
-  const showScope = visibleSlots.has("scope");
-  const showViewSwitch = visibleSlots.has("view");
+  const showFormatSwitch = visibleSlots.has("format");
   const showZoom = visibleSlots.has("zoom");
   const showUndoRedo = visibleSlots.has("undoRedo");
 
@@ -952,6 +1025,22 @@ export function ArtworkSettings() {
     ["compare", t("Compare")],
     ["shelf", t("Shelf")],
   ] as const;
+
+  const formatModes = [
+    ["poster", t("Poster")],
+    ["season", t("Season")],
+    ["still", t("Title Card")],
+    ["backdrop", t("Backdrop")],
+  ] as const;
+  const formatDisabled = (key: ArtworkFormat) => (key === "season" || key === "still") && !isShow;
+  const chooseFormat = (key: ArtworkFormat) => {
+    if (formatDisabled(key)) return;
+    setFormat(key);
+    if ((key === "season" || key === "still") && mode === "shelf") setMode("single");
+    setLiveTransform(null);
+  };
+  const viewDisabled = (key: PreviewMode) =>
+    key === "shelf" && (format === "season" || format === "still");
 
   const foldedItems: ContextMenuEntry[] = [];
   if (!showPresets) {
@@ -962,26 +1051,14 @@ export function ArtworkSettings() {
       onSelect: () => setOpenMenu("presets"),
     });
   }
-  if (!showScope) {
-    for (const opt of scopeOptions) {
+  if (!showFormatSwitch) {
+    for (const [key, label] of formatModes) {
       foldedItems.push({
-        key: `scope:${opt.value}`,
-        label: opt.label,
-        icon: activeScope.value === opt.value ? Check : undefined,
-        onSelect: () => setScopeKey(opt.value),
-      });
-    }
-  }
-  if (!showViewSwitch) {
-    for (const [key, label] of primaryViewModes) {
-      foldedItems.push({
-        key: `view:${key}`,
+        key: `format:${key}`,
         label,
-        icon: mode === key ? Check : undefined,
-        onSelect: () => {
-          setMode(key);
-          setLiveTransform(null);
-        },
+        icon: format === key ? Check : undefined,
+        disabled: formatDisabled(key),
+        onSelect: () => chooseFormat(key),
       });
     }
   }
@@ -1030,15 +1107,6 @@ export function ArtworkSettings() {
     ...foldedItems,
     ...(foldedItems.length > 0 ? [{ key: "sep-overflow", separator: true as const }] : []),
     {
-      key: "view:landscape",
-      label: "16:9",
-      icon: mode === "landscape" ? Check : Tv,
-      onSelect: () => {
-        setMode(mode === "landscape" ? "single" : "landscape");
-        setLiveTransform(null);
-      },
-    },
-    {
       key: "safe-guides",
       label: t("Safe guides"),
       icon: safeGuides ? Check : Frame,
@@ -1074,6 +1142,13 @@ export function ArtworkSettings() {
       onSelect: () => setImportFormat("kometa"),
     },
     {
+      key: "import-postersplus",
+      label: t("Import from PostersPlus…"),
+      icon: Upload,
+      disabled: saving,
+      onSelect: () => setImportFormat("postersplus"),
+    },
+    {
       key: "import-ether",
       label: t("Import Ether preset…"),
       icon: Upload,
@@ -1087,15 +1162,21 @@ export function ArtworkSettings() {
       onSelect: () => downloadStudioDesign(draft, draftLookName || t("Poster design")),
     },
     { key: "sep-actions", separator: true as const },
-    {
-      key: "pin-artwork",
-      label: t("Pin artwork for title…"),
-      icon: Pin,
-      onSelect: () => {
-        setPinning(title);
-        setPinDrawerOpen(true);
-      },
-    },
+    ...(canChangeArtwork
+      ? [
+          {
+            key: "pin-artwork",
+            label: t("Title artwork…"),
+            icon: ImageIcon,
+            onSelect: () => {
+              artworkOpener.current =
+                document.activeElement instanceof HTMLElement ? document.activeElement : null;
+              setPinning(title);
+              setPinDrawerOpen(true);
+            },
+          },
+        ]
+      : []),
     {
       key: "poster-folder",
       label: t("Poster folder…"),
@@ -1199,21 +1280,23 @@ export function ArtworkSettings() {
       open={openMenu === "scope"}
       onOpenChange={(next) => setOpenMenu(next ? "scope" : null)}
       align="start"
-      className="z-[80] w-60 max-w-[calc(100vw-2rem)] p-1"
+      side="top"
+      className="z-[80] max-h-[60dvh] w-60 max-w-[calc(100vw-2rem)] overflow-y-auto p-1"
       trigger={
         <button
           type="button"
           aria-label={t("Applies to")}
-          title={activeScope.hint}
+          aria-description={activeScope.label}
+          title={activeScope.label}
           aria-haspopup="listbox"
           aria-expanded={openMenu === "scope"}
           onClick={() => setOpenMenu((m) => (m === "scope" ? null : "scope"))}
           className={cn(
-            "inline-flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border border-border bg-surface px-2.5 text-xs font-medium text-fg shadow-xs transition-colors hover:border-border-strong hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50",
+            "inline-flex h-8 min-w-0 max-w-full shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border border-border bg-surface px-2.5 text-xs font-medium text-fg shadow-xs transition-colors hover:border-border-strong hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50",
             openMenu === "scope" && "border-primary/40 bg-primary-subtle",
           )}
         >
-          <span>{activeScope.label}</span>
+          <span className="truncate">{activeScope.label}</span>
           <ChevronDown size={13} className="shrink-0 text-fg-subtle" aria-hidden="true" />
         </button>
       }
@@ -1239,7 +1322,7 @@ export function ArtworkSettings() {
               )}
             >
               <span className="min-w-0 flex-1">
-                <span className="block truncate">{opt.label}</span>
+                <span className="block [overflow-wrap:anywhere]">{opt.label}</span>
                 {opt.hint ? (
                   <span className="block truncate text-[11px] font-normal text-fg-subtle">
                     {opt.hint}
@@ -1254,13 +1337,33 @@ export function ArtworkSettings() {
     </Popover>
   );
 
+  const viewControl = (
+    <div className="metadata-view-switch shrink-0" role="group" aria-label={t("Preview view")}>
+      {primaryViewModes.map(([key, label]) => (
+        <button
+          type="button"
+          aria-pressed={mode === key}
+          key={key}
+          disabled={viewDisabled(key)}
+          title={viewDisabled(key) ? t("Shelf previews posters and backdrops") : undefined}
+          onClick={() => {
+            setMode(key);
+            setLiveTransform(null);
+          }}
+        >
+          {label}
+        </button>
+      ))}
+    </div>
+  );
+
   const studioToolbar = (
     <div
       ref={toolbarRef}
       className="flex min-w-0 flex-1 flex-nowrap items-center justify-between gap-2"
     >
       <div className="flex min-w-0 flex-1 flex-nowrap items-center gap-1.5 overflow-hidden">
-        <div ref={titlePickerRef} className="shrink-0">
+        <div ref={titlePickerRef} className="flex min-w-0 max-w-full shrink-0 items-center gap-1.5">
           <PosterSubjectPicker
             value={title}
             quickPicks={samples.data ?? []}
@@ -1272,30 +1375,42 @@ export function ArtworkSettings() {
             open={openMenu === "title"}
             onOpenChange={(next) => setOpenMenu(next ? "title" : null)}
           />
+          {canChangeArtwork ? (
+            <Button
+              size="sm"
+              variant="outline"
+              aria-haspopup="dialog"
+              className="shrink-0 max-sm:gap-1 max-sm:px-2 max-sm:text-xs"
+              onClick={(event) => {
+                artworkOpener.current = event.currentTarget;
+                setOpenMenu(null);
+                setPinning(subject ?? title);
+                setPinDrawerOpen(true);
+              }}
+            >
+              <ImageIcon size={14} aria-hidden />
+              {t("Artwork")}
+            </Button>
+          ) : null}
         </div>
 
-        {showScope ? (
-          <div ref={setSlotRef("scope")} className="shrink-0">
-            {scopeControl}
-          </div>
-        ) : null}
-
-        {showViewSwitch ? (
+        {showFormatSwitch ? (
           <div
-            ref={setSlotRef("view")}
+            ref={setSlotRef("format")}
             className="metadata-view-switch shrink-0"
             role="group"
-            aria-label={t("Preview view")}
+            aria-label={t("Artwork format")}
           >
-            {primaryViewModes.map(([key, label]) => (
+            {formatModes.map(([key, label]) => (
               <button
                 type="button"
-                aria-pressed={mode === key}
+                aria-pressed={format === key}
                 key={key}
-                onClick={() => {
-                  setMode(key);
-                  setLiveTransform(null);
-                }}
+                disabled={formatDisabled(key)}
+                title={
+                  formatDisabled(key) ? t("Pick a show to preview seasons and episodes") : undefined
+                }
+                onClick={() => chooseFormat(key)}
               >
                 {label}
               </button>
@@ -1366,11 +1481,13 @@ export function ArtworkSettings() {
           <Button
             size="sm"
             variant="ghost"
-            className="h-8 shrink-0 px-2 text-xs"
+            className="h-8 shrink-0 px-2 text-xs max-sm:size-10 max-sm:px-0"
             disabled={!dirty || saving}
+            aria-label={t("Discard")}
             onClick={discard}
           >
-            {t("Discard")}
+            <RotateCcw size={14} className="sm:hidden" aria-hidden />
+            <span className="hidden sm:inline">{t("Discard")}</span>
           </Button>
           <span
             aria-hidden="true"
@@ -1382,13 +1499,13 @@ export function ArtworkSettings() {
           />
           <Button
             size="sm"
-            className="h-8 shrink-0 px-2.5 text-xs"
+            className="h-8 shrink-0 px-2.5 text-xs max-sm:size-10 max-sm:px-0"
             disabled={!dirty || saving}
             aria-label={saving ? t("Saving…") : t("Save")}
             onClick={() => void save()}
           >
             <Save size={14} className="shrink-0" aria-hidden="true" />
-            <span className="inline-grid">
+            <span className="hidden sm:inline-grid">
               <span className={cn("col-start-1 row-start-1", saving && "invisible")}>
                 {t("Save")}
               </span>
@@ -1568,11 +1685,27 @@ export function ArtworkSettings() {
                       </div>
                     </div>
                   ) : null}
-                  {title ? (
-                    mode === "single" ? (
+                  {title && !subject ? (
+                    <div className="metadata-artwork-empty flex flex-1 p-6">
+                      {subjectLoading ? (
+                        <Spinner size={22} label={t("Loading seasons and episodes")} />
+                      ) : (
+                        <>
+                          <ImageIcon size={28} />
+                          <h2>
+                            {format === "season"
+                              ? t("No season artwork to preview")
+                              : t("No episode to preview")}
+                          </h2>
+                          <p>{t("This show has no seasons or episodes in the catalogue yet.")}</p>
+                        </>
+                      )}
+                    </div>
+                  ) : title && subject ? (
+                    mode === "single" && !landscapeFormat ? (
                       <PosterEditorCanvas
-                        key={title.key}
-                        title={title}
+                        key={subject.key}
+                        title={subject}
                         settings={draft}
                         effectiveSettings={effectiveDraft}
                         selectedId={effectiveSelectedId}
@@ -1592,15 +1725,16 @@ export function ArtworkSettings() {
                         disabled={saving}
                         onLayersMeasured={(layers, previews) => {
                           setMeasuredLayers(layers);
-                          setAgeStylePreviews({ key: title.key, previews });
+                          setAgeStylePreviews({ key: subject.key, previews });
                         }}
                       />
                     ) : (
                       <div className="metadata-studio-stage-wrap app-scroll flex min-h-0 flex-1 flex-col overflow-y-auto">
                         <PosterCanvas
-                          title={title}
+                          title={subject}
                           neighbours={alternatives}
-                          mode={mode}
+                          mode={mode === "single" && landscapeFormat ? "landscape" : mode}
+                          aspect={landscapeFormat ? "landscape" : "portrait"}
                           settings={preview}
                           user={previewUser}
                           lang={lang}
@@ -1636,45 +1770,56 @@ export function ArtworkSettings() {
                 </div>
 
                 {/* Compact Bottom Status Bar */}
-                <div className="metadata-preview-caption shrink-0 border-t border-border bg-surface/60 px-3 py-1.5">
-                  <span className="metadata-live-dot" />
-                  {explanation.error && !explanation.loading ? (
-                    <span>
-                      {t("Preview data unavailable.")}{" "}
-                      <button
-                        type="button"
-                        className="underline max-md:inline-flex max-md:min-h-10 max-md:items-center"
-                        onClick={() => void explanation.reload()}
-                      >
-                        {t("Retry title data")}
-                      </button>
-                    </span>
-                  ) : mode === "shelf" ? (
-                    <span>
-                      {tn(
-                        shelfCount,
-                        "Shelf preview · {count} title",
-                        "Shelf preview · {count} titles",
-                      )}
-                    </span>
-                  ) : explanationData &&
-                    effectivePreviewActive &&
-                    explanationData.labels.length > 0 ? (
-                    <span className="truncate">{explanationData.labels.join(" · ")}</span>
-                  ) : !explanation.loading &&
-                    explanationData &&
-                    effectivePreviewActive &&
-                    explanationData.labels.length === 0 ? (
-                    <span>{t("No selected badges available for this title")}</span>
-                  ) : (
-                    <span>{t("Originals preserved · truthful facts only")}</span>
-                  )}
-                  <Badge variant="outline" className="ml-auto shrink-0">
-                    {activeScope.value !== "default"
-                      ? activeScope.label
-                      : effectiveDraftActive
-                        ? (effectiveDraftLookName ?? t("Ether design"))
-                        : t("Original artwork")}
+                <div className="metadata-preview-caption shrink-0 flex-wrap border-t border-border bg-surface/60 px-3 py-1.5">
+                  {scopeControl}
+                  {viewControl}
+                  <div className="flex min-w-0 flex-[1_1_9rem] items-center gap-2">
+                    {((explanation.error && !explanation.loading) ||
+                      mode === "shelf" ||
+                      (explanationData && effectivePreviewActive)) && (
+                      <span className="metadata-live-dot" />
+                    )}
+                    {explanation.error && !explanation.loading ? (
+                      <span>
+                        {t("Preview data unavailable.")}{" "}
+                        <button
+                          type="button"
+                          className="underline max-md:inline-flex max-md:min-h-10 max-md:items-center"
+                          onClick={() => void explanation.reload()}
+                        >
+                          {t("Retry title data")}
+                        </button>
+                      </span>
+                    ) : mode === "shelf" ? (
+                      <span>
+                        {tn(
+                          shelfCount,
+                          "Shelf preview · {count} title",
+                          "Shelf preview · {count} titles",
+                        )}
+                      </span>
+                    ) : explanationData &&
+                      effectivePreviewActive &&
+                      explanationData.labels.length > 0 ? (
+                      <span className="truncate" title={explanationData.labels.join(" · ")}>
+                        {[
+                          ...explanationData.labels,
+                          ...(skippedLayers.has("logo")
+                            ? [t("Title logo skipped on custom art")]
+                            : []),
+                        ].join(" · ")}
+                      </span>
+                    ) : !explanation.loading &&
+                      explanationData &&
+                      effectivePreviewActive &&
+                      explanationData.labels.length === 0 ? (
+                      <span>{t("No selected badges available for this title")}</span>
+                    ) : null}
+                  </div>
+                  <Badge variant="outline" className="shrink-0">
+                    {effectiveDraftActive
+                      ? (effectiveDraftLookName ?? t("Ether design"))
+                      : t("Original artwork")}
                   </Badge>
                 </div>
               </main>
@@ -1717,10 +1862,11 @@ export function ArtworkSettings() {
                 </div>
                 <PosterInspector
                   settings={draft}
+                  customPresets={customPresets}
                   selectedId={effectiveSelectedId}
                   measuredLayers={measuredLayers}
                   ageStylePreviews={
-                    ageStylePreviews?.key === title?.key ? ageStylePreviews?.previews : undefined
+                    ageStylePreviews?.key === subject?.key ? ageStylePreviews?.previews : undefined
                   }
                   liveTransform={liveTransform}
                   explanation={explanationData}
@@ -1783,6 +1929,7 @@ export function ArtworkSettings() {
         title={pinning}
         lang={lang}
         onPickTitle={setPinning}
+        restoreFocusTo={() => artworkOpener.current}
         onClose={() => setPinDrawerOpen(false)}
         onSaved={() => setNonce((n) => n + 1)}
       />
@@ -1841,253 +1988,6 @@ function PosterFolderDrawer({
           />
         </div>
       )}
-    </Drawer>
-  );
-}
-
-/** One title's artwork choices: a record, edited in a drawer (with title search built in). */
-function TitleArtworkDrawer({
-  open,
-  title,
-  lang,
-  onPickTitle,
-  onClose,
-  onSaved,
-}: {
-  open: boolean;
-  title: TitleCard | null;
-  lang: string;
-  onPickTitle: (card: TitleCard) => void;
-  onClose: () => void;
-  onSaved: () => void;
-}) {
-  const { locale } = useLocale();
-  const [art, setArt] = useState<Art>({ posters: [], backdrops: [] });
-  const [choices, setChoices] = useState<Art | null>(null);
-  const [loadError, setLoadError] = useState<unknown>(null);
-  const [saveError, setSaveError] = useState<unknown>(null);
-  const [saving, setSaving] = useState(false);
-
-  useEffect(() => {
-    if (!open || !title) return;
-    const ctl = new AbortController();
-    setChoices(null);
-    setLoadError(null);
-    setSaveError(null);
-    void Promise.all([
-      apiFetch<Art>(`/discovery/overlays/artwork/${title.key}`, { signal: ctl.signal }),
-      apiFetch<Art>(`/discovery/overlays/variants/${title.key}?lang=${encodeURIComponent(lang)}`, {
-        signal: ctl.signal,
-      }),
-    ])
-      .then(([current, loaded]) => {
-        if (ctl.signal.aborted) return;
-        setChoices(loaded);
-        setArt({
-          ...current,
-          posters: (loaded.posters ?? []).map((v) => ({
-            ...v,
-            tags: current.posters?.find((p) => p.path === v.path)?.tags ?? [],
-          })),
-          backdrops: loaded.backdrops,
-        });
-      })
-      .catch((e) => {
-        if (!ctl.signal.aborted) setLoadError(e);
-      });
-    return () => ctl.abort();
-  }, [open, title?.key]);
-
-  const save = async () => {
-    if (!title) return;
-    setSaving(true);
-    setSaveError(null);
-    try {
-      await apiFetch(`/discovery/overlays/artwork/${title.key}`, {
-        method: "PUT",
-        body: JSON.stringify(art),
-      });
-      toast.success(t("Artwork saved"), { description: title.title });
-      onSaved();
-      onClose();
-    } catch (e) {
-      setSaveError(e);
-    } finally {
-      setSaving(false);
-    }
-  };
-
-  return (
-    <Drawer
-      open={open}
-      onClose={onClose}
-      title={title?.title ?? t("Title artwork")}
-      size="xl"
-      footer={
-        <div className="flex w-full flex-wrap items-center justify-between gap-2">
-          <Button
-            variant="ghost"
-            disabled={!choices}
-            onClick={() => setArt({ ...art, pinnedPoster: "", pinnedBackdrop: "" })}
-          >
-            <RotateCcw size={14} /> {t("Use automatic choices")}
-          </Button>
-          <div className="flex flex-wrap gap-2">
-            <Button variant="outline" onClick={onClose}>
-              {t("Cancel")}
-            </Button>
-            <Button disabled={!choices || saving} onClick={() => void save()}>
-              {saving ? t("Saving…") : t("Save title artwork")}
-            </Button>
-          </div>
-        </div>
-      }
-    >
-      <div className="space-y-6">
-        <div>
-          <TitleSearch
-            placeholder={t("Find another movie or show…")}
-            onPick={(picked) => onPickTitle(picked)}
-          />
-        </div>
-        {!title ? (
-          <p className="py-6 text-center text-sm text-fg-muted">
-            {t("Search for a movie or show above to pin a poster or backdrop.")}
-          </p>
-        ) : loadError ? (
-          <ErrorPanel error={loadError} />
-        ) : !choices ? (
-          <div className="py-10 text-center">
-            <Spinner size={20} label={t("Loading artwork choices")} />
-          </div>
-        ) : (
-          <>
-            {saveError ? <MutationError error={saveError} /> : null}
-            <section className="space-y-3" aria-label={t("Posters")}>
-              <div>
-                <h3 className="text-sm font-semibold text-fg">{t("Poster")}</h3>
-              </div>
-              {choices.posters?.length ? (
-                <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-                  {choices.posters.map((variant) => {
-                    const pinned = art.pinnedPoster === variant.path;
-                    return (
-                      <div key={variant.path} className="space-y-2">
-                        <button
-                          type="button"
-                          aria-pressed={pinned}
-                          aria-label={
-                            variant.language
-                              ? t("Pin poster ({language})", { language: variant.language })
-                              : t("Pin poster (textless)")
-                          }
-                          className={cn(
-                            "relative block w-full overflow-hidden rounded-lg border-2",
-                            pinned ? "border-primary" : "border-transparent",
-                          )}
-                          onClick={() =>
-                            setArt({ ...art, pinnedPoster: pinned ? "" : variant.path })
-                          }
-                        >
-                          <Artwork
-                            src={`https://image.tmdb.org/t/p/w185${variant.path}`}
-                            alt={
-                              variant.language
-                                ? t("Poster ({language})", { language: variant.language })
-                                : t("Poster (textless)")
-                            }
-                            className="aspect-[2/3]"
-                          />
-                          {pinned ? (
-                            <span className="absolute left-1.5 top-1.5 inline-flex items-center gap-1 rounded bg-primary px-1.5 py-0.5 text-[11px] font-medium text-primary-fg">
-                              <Pin size={11} /> {t("Pinned")}
-                            </span>
-                          ) : null}
-                        </button>
-                        <ListInput
-                          ariaLabel={t("Focus tags for {path}", { path: variant.path })}
-                          placeholder={t("Drama, actor name")}
-                          value={art.posters?.find((p) => p.path === variant.path)?.tags ?? []}
-                          onChange={(tags) =>
-                            setArt((current) => ({
-                              ...current,
-                              posters:
-                                current.posters?.map((p) =>
-                                  p.path === variant.path ? { ...p, tags: tags.map(String) } : p,
-                                ) ?? [],
-                            }))
-                          }
-                        />
-                      </div>
-                    );
-                  })}
-                </div>
-              ) : (
-                <p className="flex items-center gap-2 text-sm text-fg-muted">
-                  <ImageIcon size={14} /> {t("TMDB has no alternate posters for this title.")}
-                </p>
-              )}
-            </section>
-            <section className="space-y-2">
-              <label htmlFor="pinned-backdrop" className="block text-sm font-semibold text-fg">
-                {t("Backdrop")}
-              </label>
-              <div className="metadata-backdrops">
-                {choices.backdrops?.map((v, index) => (
-                  <button
-                    type="button"
-                    key={v.path}
-                    aria-label={
-                      v.language
-                        ? t("Pin backdrop {number} ({language})", {
-                            number: index + 1,
-                            language: v.language,
-                          })
-                        : t("Pin backdrop {number} (textless)", { number: index + 1 })
-                    }
-                    aria-pressed={art.pinnedBackdrop === v.path}
-                    onClick={() =>
-                      setArt({
-                        ...art,
-                        pinnedBackdrop: art.pinnedBackdrop === v.path ? "" : v.path,
-                      })
-                    }
-                    className={cn(
-                      "overflow-hidden rounded-lg border-2",
-                      art.pinnedBackdrop === v.path ? "border-primary" : "border-transparent",
-                    )}
-                  >
-                    <Artwork
-                      src={`https://image.tmdb.org/t/p/w300${v.path}`}
-                      alt={t("Backdrop {number}", { number: index + 1 })}
-                      className="aspect-video"
-                    />
-                  </button>
-                ))}
-              </div>
-              <SearchSelect
-                id="pinned-backdrop"
-                ariaLabel={t("Backdrop")}
-                value={art.pinnedBackdrop || ""}
-                options={[
-                  { value: "", label: t("Automatic textless backdrop") },
-                  ...(art.pinnedBackdrop &&
-                  !(choices.backdrops ?? []).some((v) => v.path === art.pinnedBackdrop)
-                    ? [{ value: art.pinnedBackdrop, label: t("Pinned") }]
-                    : []),
-                  ...(choices.backdrops ?? []).map((v, index) => ({
-                    value: v.path,
-                    label: t("Backdrop {number}", { number: index + 1 }),
-                    hint: v.language ? displayLanguage(locale, v.language) : t("Textless"),
-                  })),
-                ]}
-                onChange={(pinnedBackdrop) => setArt({ ...art, pinnedBackdrop })}
-                {...searchSelectLabels()}
-              />
-            </section>
-          </>
-        )}
-      </div>
     </Drawer>
   );
 }

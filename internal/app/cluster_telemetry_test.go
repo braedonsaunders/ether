@@ -25,18 +25,25 @@ import (
 
 type fakeRemovableCluster struct {
 	*cluster.Solo
+	pendingJoin
 	nodes      []cluster.Node
 	removeErr  error
 	removedIDs []string
 }
 
-func (f *fakeRemovableCluster) Mode() string { return cluster.ModePostgres }
+func (f *fakeRemovableCluster) Mode() string { return f.mode() }
 
-func (f *fakeRemovableCluster) AllNodes(context.Context) ([]cluster.Node, error) {
+func (f *fakeRemovableCluster) AllNodes(ctx context.Context) ([]cluster.Node, error) {
+	if f.pending.Load() {
+		return f.Solo.AllNodes(ctx)
+	}
 	return append([]cluster.Node(nil), f.nodes...), nil
 }
 
-func (f *fakeRemovableCluster) Nodes(context.Context) ([]cluster.Node, error) {
+func (f *fakeRemovableCluster) Nodes(ctx context.Context) ([]cluster.Node, error) {
+	if f.pending.Load() {
+		return f.Solo.Nodes(ctx)
+	}
 	var live []cluster.Node
 	for _, n := range f.nodes {
 		if n.Live {
@@ -88,9 +95,14 @@ func decodeErrorCode(t *testing.T, rec *httptest.ResponseRecorder) string {
 }
 
 func TestRemoveOfflineNodeHandler(t *testing.T) {
+	fake := &fakeRemovableCluster{
+		Solo: cluster.NewSolo(cluster.Local{Identity: cluster.Identity{NodeID: "node-self", Name: "Primary"}}, nil),
+	}
+	fake.holdJoin()
 	a, err := New(context.Background(), Options{
-		DataDir: t.TempDir(),
-		Logger:  slog.New(slog.NewTextHandler(io.Discard, nil)),
+		DataDir:        t.TempDir(),
+		Logger:         slog.New(slog.NewTextHandler(io.Discard, nil)),
+		fixtureCluster: func(cluster.Cluster) cluster.Cluster { return fake },
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -141,10 +153,7 @@ func TestRemoveOfflineNodeHandler(t *testing.T) {
 		t.Fatalf("standalone = %d %s", standaloneRec.Code, standaloneRec.Body.String())
 	}
 
-	fake := &fakeRemovableCluster{
-		Solo: cluster.NewSolo(cluster.Local{Identity: cluster.Identity{NodeID: "node-self", Name: "Primary"}}, nil),
-	}
-	a.cluster = fake
+	fake.join()
 
 	// Clustered but SetupComplete still false returns 409 not_clustered.
 	incompleteRec := request(http.MethodDelete, "/cluster/nodes/peer-1", "", auth.Token)
@@ -206,15 +215,6 @@ func TestRemoveOfflineNodeHandler(t *testing.T) {
 
 func TestClusterStatusRichPayload(t *testing.T) {
 	ctx := context.Background()
-	a, err := New(ctx, Options{
-		DataDir: t.TempDir(),
-		Logger:  slog.New(slog.NewTextHandler(io.Discard, nil)),
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer a.Close()
-
 	fake := &fakeRemovableCluster{
 		Solo: cluster.NewSolo(cluster.Local{
 			Identity: cluster.Identity{NodeID: "node-a", Name: "Alpha"},
@@ -226,7 +226,17 @@ func TestClusterStatusRichPayload(t *testing.T) {
 			{ID: "node-c", Name: "Offline", Version: "0.3.9", Live: false},
 		},
 	}
-	a.cluster = fake
+	fake.holdJoin()
+	a, err := New(ctx, Options{
+		DataDir:        t.TempDir(),
+		Logger:         slog.New(slog.NewTextHandler(io.Discard, nil)),
+		fixtureCluster: func(cluster.Cluster) cluster.Cluster { return fake },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	fake.join()
 	a.deployment = &deploymentRuntime{autoManaged: false}
 	a.updates = &updateState{
 		mgr: updater.NewManager(updater.ManagerOptions{

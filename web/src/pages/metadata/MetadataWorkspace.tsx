@@ -1,11 +1,7 @@
-import { Popover, cn } from "@braedonsaunders/appkit-ui";
-import { ChevronDown } from "lucide-react";
-import { useState, type ReactNode } from "react";
+import type { ReactNode } from "react";
 import { useNavigate, useParams } from "react-router-dom";
-import { PageTabBar } from "../../components/layout";
 import { Workspace } from "../../components/workspace";
 import { localized, t } from "../../i18n";
-import { useMediaQuery } from "../../lib/hooks";
 import "./metadata.css";
 
 export type MetadataTabKey = "posters" | "ratings" | "episodes" | "titles";
@@ -24,101 +20,6 @@ export function resolveMetadataTab(raw: string | undefined): MetadataTabKey {
   return "posters";
 }
 
-function CompactSectionTabs({
-  active,
-  onSelect,
-}: {
-  active: MetadataTabKey;
-  onSelect: (key: MetadataTabKey) => void;
-}) {
-  const compact = useMediaQuery("(max-width: 1479px)");
-  const [open, setOpen] = useState(false);
-  const current = sections.find((s) => s.key === active) ?? sections[0]!;
-
-  if (compact) {
-    return (
-      <div
-        role="tablist"
-        aria-label={t("Metadata sections")}
-        className="flex shrink-0 flex-nowrap items-center"
-      >
-        <Popover
-          open={open}
-          onOpenChange={setOpen}
-          align="start"
-          className="z-[80] w-44 p-1"
-          trigger={
-            <button
-              type="button"
-              role="tab"
-              aria-selected="true"
-              aria-haspopup="menu"
-              aria-expanded={open}
-              onClick={() => setOpen((o) => !o)}
-              className="inline-flex h-8 shrink-0 items-center gap-1 rounded-lg border border-border bg-bg-subtle/70 px-2.5 text-xs font-semibold text-fg transition-colors hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
-            >
-              <span className="whitespace-nowrap">{current.label}</span>
-              <ChevronDown size={13} className="shrink-0 text-fg-subtle" aria-hidden="true" />
-            </button>
-          }
-        >
-          <div role="menu" aria-label={t("Metadata sections")} className="space-y-0.5">
-            {sections.map((section) => (
-              <button
-                key={section.key}
-                type="button"
-                role="menuitem"
-                aria-current={section.key === active ? "page" : undefined}
-                onClick={() => {
-                  setOpen(false);
-                  onSelect(section.key);
-                }}
-                className={cn(
-                  "flex w-full items-center rounded-md px-2.5 py-1.5 text-left text-xs transition-colors",
-                  section.key === active
-                    ? "bg-primary-subtle font-semibold text-primary"
-                    : "text-fg hover:bg-surface-hover",
-                )}
-              >
-                {section.label}
-              </button>
-            ))}
-          </div>
-        </Popover>
-      </div>
-    );
-  }
-
-  return (
-    <div
-      role="tablist"
-      aria-label={t("Metadata sections")}
-      className="flex shrink-0 flex-nowrap items-center gap-0.5 rounded-lg border border-border/70 bg-bg-subtle/70 p-0.5"
-    >
-      {sections.map((section) => {
-        const selected = section.key === active;
-        return (
-          <button
-            key={section.key}
-            type="button"
-            role="tab"
-            aria-selected={selected}
-            onClick={() => onSelect(section.key)}
-            className={cn(
-              "inline-flex h-7 shrink-0 items-center whitespace-nowrap rounded-md px-2 text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary",
-              selected
-                ? "bg-surface font-semibold text-fg shadow-xs"
-                : "font-medium text-fg-muted hover:text-fg",
-            )}
-          >
-            {section.label}
-          </button>
-        );
-      })}
-    </div>
-  );
-}
-
 export function MetadataWorkspace({
   aside,
   main,
@@ -134,7 +35,7 @@ export function MetadataWorkspace({
   aside?: ReactNode;
   main: ReactNode;
   actions?: ReactNode;
-  /** Single-row studio toolbar rendered inline beside the compact section tabs when fullBleed is set. */
+  /** Studio controls in the page header. */
   toolbar?: ReactNode;
   bottom?: ReactNode;
   fitPreview?: boolean;
@@ -153,36 +54,14 @@ export function MetadataWorkspace({
     navigate(`/metadata/${next}`);
   };
 
-  const singleRowHeader = fullBleed ? (
-    <header className="flex h-12 min-w-0 shrink-0 flex-nowrap items-center gap-2 border-b border-border bg-surface px-3">
-      <h1 className="sr-only">{t("Metadata")}</h1>
-      <CompactSectionTabs active={active} onSelect={selectTab} />
-      {toolbar ? (
-        <>
-          <div className="h-5 w-px shrink-0 bg-border" aria-hidden="true" />
-          <div className="flex min-w-0 flex-1 flex-nowrap items-center">{toolbar}</div>
-        </>
-      ) : null}
-    </header>
-  ) : undefined;
-
   return (
     <Workspace
       title={t("Metadata")}
-      actions={actions}
-      customHeader={singleRowHeader}
+      actions={toolbar ?? actions}
+      toolbar={!!toolbar}
       bottom={bottom}
       fixed={fullBleed}
-      tabs={
-        <>
-          <PageTabBar
-            ariaLabel={t("Metadata sections")}
-            active={active}
-            onSelect={selectTab}
-            tabs={sections}
-          />
-        </>
-      }
+      tabs={{ ariaLabel: t("Metadata sections"), active, onSelect: selectTab, tabs: sections }}
       asideLabel={t("Metadata controls")}
       asideClassName={fitPreview ? "metadata-studio-aside" : undefined}
       mainLabel={t("Metadata preview")}

@@ -112,6 +112,13 @@ func (m *Manager) claimUsenetSlot(ctx context.Context, s *session) (func(), erro
 		m.emitConcurrencyExceeded(&s.user, s.caps, s.ident.key, limit, active)
 		return nil, &core.ServerStreamLimitError{Limit: limit, UsenetConnectionsPerStream: m.opts.ConnectionsPerStream}
 	}
+	if s.ident.decisionHead {
+		m.mu.Unlock()
+		if m.reg != nil {
+			return noop, m.reg.admit(ctx, &s.user, s.ident, usenetClaim(s), 0, active, 0, limit)
+		}
+		return noop, nil
+	}
 	if m.usenetClaims == nil {
 		m.usenetClaims = make(map[*session]int)
 	}

@@ -235,7 +235,7 @@ func (ci *CatalogImporter) Preview(ctx context.Context, req core.AddonCatalogPre
 		err       error
 	)
 	if rawURL != "" {
-		addonID, host, installed, man, err = ci.mgr.PreviewAddonURL(ctx, rawURL)
+		addonID, host, installed, man, err = ci.mgr.PreviewAddonURL(ctx, rawURL, req.LAN)
 		if err != nil {
 			return nil, wrapAddonErr(err)
 		}
@@ -348,6 +348,7 @@ func (ci *CatalogImporter) Apply(ctx context.Context, req core.AddonCatalogImpor
 		rec, err = ci.mgr.InstallAddon(ctx, plugins.AddonInstall{
 			Link:      rawURL,
 			Roles:     []plugins.Capability{plugins.CapListSource},
+			LAN:       req.LAN,
 			Exclusive: true,
 		})
 		if err != nil {

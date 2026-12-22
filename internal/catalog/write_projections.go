@@ -1,6 +1,8 @@
 package catalog
 
 import (
+	"context"
+	"database/sql"
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/store"
@@ -61,6 +63,17 @@ DROP TRIGGER catalog_show_added_delete;
 DROP TRIGGER catalog_show_added_update;
 `+sqliteDateProjectionTriggers(" AND "+sqliteBulkSeasonIdle))
 	store.RegisterDialect(component, 6, store.Postgres, "SELECT 1;")
+	// Version 7 moves the season dates, the series date and the episodes'
+	// series sort title to commit-time work (title_queues.go). DDL only:
+	// what the old triggers wrote is current, and the new ones queue
+	// only what later writes change.
+	store.Register(component, 7, "")
+	store.RegisterSQLiteApply(component, 7, func(ctx context.Context, tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, sqliteTitleQueueTriggers())
+		return err
+	})
+	pending, repair := store.SQLiteKeyWorkRepair(seasonSortWork, showAddedWork, episodeShowSortWork)
+	store.RegisterSQLiteRepair(component, 7, pending, repair)
 	store.RegisterLocalTable(sqliteBulkSeasonGuard)
 }
 

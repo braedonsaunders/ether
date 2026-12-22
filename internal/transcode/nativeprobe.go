@@ -1265,6 +1265,23 @@ func (t mkvTrack) demuxed() bool {
 	return false
 }
 
+func (t mkvTrack) setTrackLanguage(si *core.StreamInfo) {
+	// libavformat reports the legacy ISO 639-2 Language element, which
+	// mkvmerge writes next to LanguageBCP47. Keep a regional BCP 47 tag
+	// (pt-br, pt-pt, zh-tw, zh-cn) when it refines the legacy language so
+	// regional audio/subtitle preferences match; non-regional tags still
+	// follow legacy Language to match libavformat.
+	si.Language = normalizeLanguage(t.language)
+	bcpLanguage := normalizeBCP47Language(t.bcp47)
+	if bcpLanguage != "" && (!t.hasLanguage || (strings.Contains(bcpLanguage, "-") &&
+		(si.Language == "" || sameLanguagePrimary(si.Language, bcpLanguage)))) {
+		si.Language = bcpLanguage
+	}
+	if t.kind == mkvTrackKindAudio && !t.hasLanguage && bcpLanguage == "" {
+		si.ImplicitLanguage, si.Language = si.Language, ""
+	}
+}
+
 // stream maps a track to the StreamInfo ffprobe would report. A zero Type
 // with accepted true is a data stream that keeps its index.
 func (t mkvTrack) stream(index int) (core.StreamInfo, bool, error) {
@@ -1281,17 +1298,7 @@ func (t mkvTrack) stream(index int) (core.StreamInfo, bool, error) {
 	if t.number > 0 && t.number <= math.MaxInt32 {
 		si.ContainerTrackID = int(t.number)
 	}
-	// libavformat reports the legacy ISO 639-2 Language element, which
-	// mkvmerge writes next to LanguageBCP47. Keep a regional BCP 47 tag
-	// (pt-br, pt-pt, zh-tw, zh-cn) when it refines the legacy language so
-	// regional audio/subtitle preferences match; non-regional tags still
-	// follow legacy Language to match libavformat.
-	si.Language = normalizeLanguage(t.language)
-	bcpLanguage := normalizeBCP47Language(t.bcp47)
-	if bcpLanguage != "" && (!t.hasLanguage || (strings.Contains(bcpLanguage, "-") &&
-		(si.Language == "" || sameLanguagePrimary(si.Language, bcpLanguage)))) {
-		si.Language = bcpLanguage
-	}
+	t.setTrackLanguage(&si)
 	var err error
 	switch t.kind {
 	case mkvTrackKindVideo:
@@ -1299,9 +1306,6 @@ func (t mkvTrack) stream(index int) (core.StreamInfo, bool, error) {
 		err = t.video(&si)
 	case mkvTrackKindAudio:
 		si.Type = "audio"
-		if !t.hasLanguage && bcpLanguage == "" {
-			si.ImplicitLanguage, si.Language = si.Language, ""
-		}
 		err = t.audio(&si)
 	default:
 		si.Type = "subtitle"

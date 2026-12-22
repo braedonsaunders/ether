@@ -88,6 +88,8 @@ func TestOwnerRowStyleGoldens(t *testing.T) {
 			wide.ID: {Layout: core.RowStyleWide},
 		},
 	})
+	// The rows carry the colours of titles a client has focused.
+	f.loadBackdrops(t, fightClub.Key)
 	for _, format := range []string{"application/json", "application/xml"} {
 		t.Run(format, func(t *testing.T) {
 			rec := f.getWarm(t, "/hubs?excludeContinueWatching=1", "Accept", format, "X-Plex-Product", "Plex for Apple TV")

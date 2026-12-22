@@ -441,7 +441,7 @@ func TestClassify(t *testing.T) {
 		"Samplers.Unite.2024.mkv":  false,
 		"Movie.2024.1080p.mkv":     false,
 		"movie.2024.SAMPLE.mkv":    true,
-		"The.Sample.Size.2024.mkv": true, // an accepted false positive; size filters disambiguate
+		"The.Sample.Size.2024.mkv": false,
 	} {
 		if got := Classify(name).Sample; got != sample {
 			t.Errorf("Classify(%q).Sample = %v, want %v", name, got, sample)

@@ -19,6 +19,7 @@ func init() {
 			d := Diagnose(stage, err)
 			return frontend.LiveTVTuneDiagnosis{
 				BlockedHost:    d.BlockedHost,
+				PlaybackCDN:    d.PlaybackCDN,
 				Code:           d.Code,
 				Stage:          d.Stage,
 				UpstreamStatus: d.UpstreamStatus,
@@ -399,6 +400,40 @@ func (h liveTVHost) GuideForChannels(ctx context.Context, u *frontend.User, from
 	return toFrontendProgrammes(ps), nil
 }
 
+func (h liveTVHost) GuideForChannelBatches(ctx context.Context, u *frontend.User, from, until time.Time, batches [][]string) ([][]frontend.LiveTVProgramme, error) {
+	var count int
+	for _, batch := range batches {
+		count += len(batch)
+		if count > frontend.MaxLiveGuideBatchChannels {
+			return nil, frontend.ErrLiveGuideQuery
+		}
+	}
+	ids := make([]string, 0, count)
+	positions := make(map[string]int, count)
+	for i, batch := range batches {
+		for _, id := range batch {
+			if _, exists := positions[id]; exists {
+				return nil, frontend.ErrLiveGuideQuery
+			}
+			ids = append(ids, id)
+			positions[id] = i
+		}
+	}
+	out := make([][]frontend.LiveTVProgramme, len(batches))
+	if len(ids) == 0 {
+		return out, nil
+	}
+	programmes, err := h.s.GuideForChannels(ctx, u, from, until, ids)
+	if err != nil {
+		return nil, err
+	}
+	for _, p := range programmes {
+		i := positions[p.ChannelID]
+		out[i] = append(out[i], toFrontendProgramme(p))
+	}
+	return out, nil
+}
+
 func (h liveTVHost) GuideWindow(ctx context.Context, u *frontend.User, from, until time.Time) ([]frontend.LiveTVProgramme, error) {
 	ps, err := h.s.Guide(ctx, u, from, until)
 	if err != nil {
@@ -442,6 +477,14 @@ func (h liveTVHost) Sessions(ctx context.Context, u *frontend.User) []frontend.L
 
 func (h liveTVHost) Session(ctx context.Context, id string, u *frontend.User) (frontend.LiveTVSessionInfo, error) {
 	info, err := h.s.Session(ctx, id, u)
+	if err != nil {
+		return frontend.LiveTVSessionInfo{}, err
+	}
+	return toFrontendSessionInfo(info), nil
+}
+
+func (h liveTVHost) SessionWithQuality(ctx context.Context, id string, u *frontend.User, quality frontend.LiveTVPlaybackQuality) (frontend.LiveTVSessionInfo, error) {
+	info, err := h.s.SessionWithQuality(ctx, id, u, quality)
 	if err != nil {
 		return frontend.LiveTVSessionInfo{}, err
 	}

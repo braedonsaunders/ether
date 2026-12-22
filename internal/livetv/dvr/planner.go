@@ -163,6 +163,7 @@ func (p *Planner) reconcile(ctx context.Context, now time.Time, query JobQuery, 
 	}
 
 	recorded := make(map[string]bool)
+	var findRecording func(string) (bool, error)
 	var lookupErr error
 	plan := expand(now, p.Location, rules, guide, jobs, leased, func(key string) bool {
 		if found, checked := recorded[key]; checked {
@@ -171,7 +172,13 @@ func (p *Planner) reconcile(ctx context.Context, now time.Time, query JobQuery, 
 		if lookupErr != nil {
 			return false
 		}
-		found, err := hasRecording(ctx, tx, query.UserID, key)
+		if findRecording == nil {
+			findRecording, lookupErr = recordingMatcher(ctx, tx, query.UserID)
+			if lookupErr != nil {
+				return false
+			}
+		}
+		found, err := findRecording(key)
 		lookupErr = err
 		recorded[key] = found
 		return found

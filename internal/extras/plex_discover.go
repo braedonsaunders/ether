@@ -173,6 +173,10 @@ func (p *PlexDiscover) list(ctx context.Context, parent *core.Title, parentHex s
 			Size:        media.height,
 			Duration:    time.Duration(durMs) * time.Millisecond,
 			Source:      SourcePlexDiscover,
+			Container:   media.container,
+			VideoCodec:  media.videoCodec,
+			AudioCodec:  media.audioCodec,
+			BitrateKbps: max(media.bitrate, 0),
 			identity:    fmt.Sprintf("%d|d|%s", int64(parent.Key), discoverKey),
 		})
 	}

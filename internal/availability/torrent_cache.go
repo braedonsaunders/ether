@@ -2,6 +2,7 @@ package availability
 
 import (
 	"context"
+	"database/sql"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -9,33 +10,54 @@ import (
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
+const torrentFileEvidenceBackfill = "availability_torrent_file_evidence_backfill"
+
 func init() {
 	const component = "availability_torrent_file_evidence"
 	store.RegisterAfter(component, "availability_gate", "catalog_theatrical_evidence")
-	// Recheck legacy hash-only evidence for movies still awaiting home release.
+	// The recheck reads every movie awaiting home release, so it runs after
+	// the server listens, in chunks of catalogue keys. Until a chunk reaches
+	// a movie, its legacy evidence keeps the admission it had.
+	store.Register(component, 1, store.BackfillPending(torrentFileEvidenceBackfill))
+	store.RegisterBackfill(torrentFileEvidenceBackfill, component, 1, torrentFileEvidenceChunk(store.SQLite), torrentFileEvidenceChunk(store.Postgres))
+}
+
+func torrentFileEvidenceChunk(d store.Dialect) store.BackfillChunk {
+	return func(ctx context.Context, tx *sql.Tx, cursor string) (string, bool, error) {
+		r, err := store.NextKeyRange(ctx, tx, "catalog_home_release", "h", "key", cursor, moviePublicationTitles)
+		if err != nil {
+			return "", false, err
+		}
+		for _, statement := range recheckTorrentFileEvidence(d, r.Where) {
+			if _, err := tx.ExecContext(ctx, statement, r.Args...); err != nil {
+				return "", false, err
+			}
+		}
+		return r.Next, r.Last, nil
+	}
+}
+
+// recheckTorrentFileEvidence clears legacy hash-only evidence for movies,
+// of the home-release rows h matching where, still awaiting home release.
+// Each statement takes the arguments of where once.
+func recheckTorrentFileEvidence(d store.Dialect, where string) []string {
 	const legacyHit = `protocol='torrent' AND (reason='Cached by a configured debrid provider'
  OR (check_result='verified' AND reason='Source passed a saved check'))`
-	migration := func(d store.Dialect) string {
-		homeDate := `COALESCE((SELECT MIN(released_ts) FROM catalog_home_release_dates WHERE key=h.key AND kind IN (4,5)),
+	homeDate := `COALESCE((SELECT MIN(released_ts) FROM catalog_home_release_dates WHERE key=h.key AND kind IN (4,5)),
  CASE WHEN h.theatrical=-1 AND NOT EXISTS (SELECT 1 FROM catalog_home_release_dates WHERE key=h.key) THEN h.earliest_ts ELSE 0 END)`
-		awaitingHome := `SELECT h.key FROM catalog_home_release h JOIN catalog_titles t ON t.key=h.key
- WHERE t.type='movie' AND ((h.theatrical=1 AND ` + homeDate + `=0)
+	awaitingHome := `SELECT h.key FROM catalog_home_release h JOIN catalog_titles t ON t.key=h.key
+ WHERE ` + where + ` AND t.type='movie' AND ((h.theatrical=1 AND ` + homeDate + `=0)
  OR ` + homeDate + `>(` + store.ClockMillisSQL(d) + `)/1000)`
-		return `
-DELETE FROM availability_gate
+	return []string{`DELETE FROM availability_gate
  WHERE closed=0
  AND rating_key IN (` + awaitingHome + `)
  AND EXISTS (SELECT 1 FROM availability_releases
   WHERE rating_key=availability_gate.rating_key AND source_id=availability_gate.source_id AND ` + legacyHit + `)
  AND NOT EXISTS (SELECT 1 FROM availability_releases
-  WHERE rating_key=availability_gate.rating_key AND state='verified' AND NOT (` + legacyHit + `));
-UPDATE availability_releases SET state='observed',reason='',verified_at=0,first_verified=0,
+  WHERE rating_key=availability_gate.rating_key AND state='verified' AND NOT (` + legacyHit + `))`,
+		`UPDATE availability_releases SET state='observed',reason='',verified_at=0,first_verified=0,
  checked_id='',check_at=0,check_result='',check_scope='',next_check=0
- WHERE ` + legacyHit + ` AND rating_key IN (` + awaitingHome + `);
-`
-	}
-	store.Register(component, 1, migration(store.SQLite))
-	store.RegisterDialect(component, 1, store.Postgres, migration(store.Postgres))
+ WHERE ` + legacyHit + ` AND rating_key IN (` + awaitingHome + `)`}
 }
 
 func (s *Service) hasTorrentCacheCheck() bool {

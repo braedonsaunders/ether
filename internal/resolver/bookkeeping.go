@@ -53,6 +53,9 @@ type bookkeepingJob struct {
 	write   func(context.Context) error
 	history []historyWork
 	choice  bool
+	// keep marks a write that is never displaced from a full queue (a
+	// title's release set: one queued job per title at most).
+	keep bool
 }
 
 // units weighs a job in the queue bound; a stored search weighs by its size.
@@ -129,9 +132,13 @@ func (s *Service) queueBookkeeping(job bookkeepingJob) {
 	units := job.units()
 	for s.bookkeepingSize+units > limit && len(s.bookkeeping) > 0 {
 		// Prefer to replace old diagnostics before a selected release.
-		index := 0
+		// A kept write is never replaced.
+		index := slices.IndexFunc(s.bookkeeping, func(pending bookkeepingJob) bool { return !pending.keep })
+		if index < 0 {
+			break
+		}
 		if !job.choice {
-			index = slices.IndexFunc(s.bookkeeping, func(pending bookkeepingJob) bool { return !pending.choice })
+			index = slices.IndexFunc(s.bookkeeping, func(pending bookkeepingJob) bool { return !pending.choice && !pending.keep })
 			// What full search history adds never displaces a selected
 			// release: a background row is dropped, a stored search is shed
 			// down to the history row older versions wrote. Other writes keep
@@ -148,7 +155,7 @@ func (s *Service) queueBookkeeping(job bookkeepingJob) {
 				units = job.units()
 				continue
 			default:
-				index = 0
+				index = slices.IndexFunc(s.bookkeeping, func(pending bookkeepingJob) bool { return !pending.keep })
 			}
 		}
 		s.bookkeepingSize -= s.bookkeeping[index].units()

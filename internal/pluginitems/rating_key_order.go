@@ -43,7 +43,12 @@ func init() {
 	store.Register("pluginitems", collectionRatingKeyVersion, "SELECT 1;")
 	store.RegisterSQLiteApply("pluginitems", collectionRatingKeyVersion, installCollectionRatingKeys(store.SQLite))
 	store.RegisterPostgresApply("pluginitems", collectionRatingKeyVersion, installCollectionRatingKeys(store.Postgres))
-	store.RegisterRestore(legacyComponent, func(context.Context, *sql.Tx) (func(context.Context, *sql.Tx) error, error) {
+	store.RegisterRestore(legacyComponent, func(ctx context.Context, _ *sql.Tx) (func(context.Context, *sql.Tx) error, error) {
+		// From version 71 the dump carries each collection entry's rating
+		// key, kept by the same projection writes that make a pick live.
+		if store.RestoreSourceVersion(ctx, "pluginitems") >= collectionRatingKeyVersion {
+			return nil, nil
+		}
 		return backfillCollectionRatingKeys, nil
 	})
 }

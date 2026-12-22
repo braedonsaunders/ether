@@ -85,6 +85,49 @@ describe("Server › Cluster", () => {
     expect(screen.queryByRole("dialog")).toBeNull();
   });
 
+  it("shows backup progress while the cluster apply request is still running", async () => {
+    let finishBackup!: () => void;
+    const backup = new Promise<void>((resolve) => (finishBackup = resolve));
+    let backingUp = false;
+    renderApp("/cluster", {}, (fake) => {
+      const originalFetch = fake.fetch;
+      fake.fetch = async (input, init) => {
+        const path = new URL(String(input), "http://localhost").pathname;
+        if (path.endsWith("/cluster/setup/apply")) {
+          backingUp = true;
+          await backup;
+          backingUp = false;
+        }
+        if (backingUp && path.endsWith("/cluster/setup")) {
+          return Response.json({ available: true, state: "backing_up" });
+        }
+        return originalFetch(input, init);
+      };
+    });
+    try {
+      fireEvent.click(await screen.findByRole("button", { name: "Create cluster" }, WAIT));
+      const drawer = await screen.findByRole("dialog", { name: "Create cluster" });
+      fireEvent.change(within(drawer).getByLabelText("Database host"), {
+        target: { value: "db.lan" },
+      });
+      fireEvent.change(within(drawer).getByLabelText("Database password"), {
+        target: { value: "test-password" },
+      });
+      fireEvent.click(within(drawer).getByRole("button", { name: "Test connection and continue" }));
+      fireEvent.click(
+        await within(drawer).findByRole("button", { name: "Create cluster and restart" }, WAIT),
+      );
+      expect(
+        await within(drawer).findByText("Creating a backup of this server…", {}, WAIT),
+      ).toHaveAttribute("role", "status");
+      expect(within(drawer).getByRole("button", { name: "Preparing…" })).toBeDisabled();
+      finishBackup();
+      await screen.findByRole("tab", { name: "Nodes" }, WAIT);
+    } finally {
+      finishBackup();
+    }
+  });
+
   it("warns when the owner explicitly weakens database transport protection", async () => {
     renderApp("/cluster");
     fireEvent.click(await screen.findByRole("button", { name: "Create cluster" }, WAIT));
@@ -626,6 +669,65 @@ describe("cluster helpers", () => {
       "Clock is about 3.4 s ahead of the database. Turn on automatic time sync on n1. Windows: Settings → Time & language → Date & time → Sync now.",
     );
     expect(item(live, "ok", true)).toMatchObject({ level: "unknown", summary: "Stale status" });
+  });
+
+  it("shows a Live TV node idle by placement as idle, not as a problem", () => {
+    // Health reads freshness against the real clock.
+    const at = Date.now();
+    const tv = (readyExisting: boolean, inactive: boolean) => ({
+      ...base.self,
+      id: "tv",
+      name: "tv",
+      lastSeen: new Date(at).toISOString(),
+      live: true,
+      caps: {
+        ...base.self.caps,
+        roles: ["livetv"],
+        diagnostics: {
+          sampledAt: new Date(at).toISOString(),
+          readyExisting,
+          acceptingNew: readyExisting,
+          draining: false,
+          ...(inactive ? { inactive: true, inactiveReason: "liveTVServerNodes" as const } : {}),
+        },
+      },
+    });
+    const idle = tv(true, true);
+    expect(clusterNodeHealth(base, idle, false)).toBe("off");
+    expect(nodeHealthItem(idle, false, "off", at)).toMatchObject({
+      level: "off",
+      statusLabel: "Idle",
+      summary: "Not running Live TV. Live TV is set to run on the server nodes.",
+    });
+    // A real readiness failure still shows, idle or not.
+    expect(clusterNodeHealth(base, tv(false, true), false)).toBe("error");
+    expect(clusterNodeHealth(base, tv(true, false), false)).toBe("ok");
+  });
+});
+
+describe("Live TV placement on the Cluster page", () => {
+  it("names the unavailable Live TV node in the failover sentence", async () => {
+    renderApp("/cluster", { cluster: true, liveTVWorker: "offline" });
+    expect(
+      await screen.findByText(
+        "tv-box is offline. Live TV runs on den, attic until tv-box is back.",
+        {},
+        WAIT,
+      ),
+    ).toBeInTheDocument();
+  });
+
+  it("calls a node idle by placement Idle in Health, as Nodes does", async () => {
+    renderApp("/cluster", { cluster: true, liveTVWorker: "idle" });
+    const heading = await screen.findByRole("heading", { name: "Health" }, WAIT);
+    const panel = heading.closest("section") ?? heading.parentElement!.parentElement!;
+    const row = (await within(panel as HTMLElement).findByText("tv-box", {}, WAIT)).closest("li")!;
+    expect(within(row).getByText("Idle")).toBeInTheDocument();
+    expect(within(row).queryByText("Healthy")).toBeNull();
+    fireEvent.click(screen.getByRole("tab", { name: "Nodes" }));
+    const nodes = await screen.findByRole("table", {}, WAIT);
+    const tvRow = within(nodes).getByText("tv-box").closest("tr")!;
+    expect(within(tvRow).getByText("Idle")).toBeInTheDocument();
   });
 });
 

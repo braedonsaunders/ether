@@ -93,16 +93,6 @@ func (s *Servers) Held() *HeldSnapshot {
 	return s.held.Load()
 }
 
-// HeldGeneration returns a monotonic revision that advances whenever the
-// step-aside title set changes, or 0 when no step-aside titles are active.
-func (s *Servers) HeldGeneration() uint64 {
-	h := s.Held()
-	if h.Empty() {
-		return 0
-	}
-	return h.Rev
-}
-
 // SetStepAside turns "Step aside for titles on this server" on or off. Turning
 // it off immediately drops the server's held set from memory and storage;
 // turning it on runs an initial bounded sync when sync is enabled.

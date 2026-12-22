@@ -26,7 +26,7 @@ func (p frontendHomePlaylists) HomePlaylistCards(ctx context.Context, viewerID i
 	var args []any
 	if filter != nil {
 		var err error
-		predicate, args, err = p.app.catalog.HomeMembershipWhere(*filter)
+		predicate, args, err = p.app.catalog.HomeMembershipWhere(ctx, *filter)
 		if err != nil {
 			return nil, err
 		}

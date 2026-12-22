@@ -277,6 +277,27 @@ func indexedBrowseSort(q core.BrowseQuery, alias string) indexedSortPage {
 	return indexedSortPage{}
 }
 
+// indexedBrowseSort is indexedBrowseSort(q, alias) once the stored values
+// the index orders by are filled. An upgrade fills the season dates and
+// the episodes' series titles after the server listens; until then those
+// sorts compute the values.
+func (c *Catalog) indexedBrowseSort(ctx context.Context, q core.BrowseQuery, alias string) indexedSortPage {
+	sort := indexedBrowseSort(q, alias)
+	pending := ""
+	switch {
+	case strings.HasPrefix(sort.index, "catalog_season_added"), strings.HasPrefix(sort.index, "catalog_season_premiere"):
+		pending = seasonSortBackfillComponent
+	case strings.HasPrefix(sort.index, "catalog_episode_show_title"):
+		pending = episodeShowSortBackfillComponent
+	}
+	if pending != "" {
+		if ready, err := store.Applied(ctx, c.db, pending, 1); err != nil || !ready {
+			return indexedSortPage{}
+		}
+	}
+	return sort
+}
+
 func (c *Catalog) readIndexedSortPage(ctx context.Context, alias, where string, args []any, sort indexedSortPage, offset, limit int) ([]core.Title, error) {
 	query := "SELECT " + prefixedCols(alias) + " FROM " + c.sortPageFrom(alias, sort.index) +
 		" WHERE " + where + " ORDER BY " + sort.order + " LIMIT ? OFFSET ?"
@@ -288,7 +309,7 @@ func (c *Catalog) browseSortTermPage(ctx context.Context, q core.BrowseQuery, al
 	if len(q.SortTerms) == 1 && first.Sort == core.SortRandom && first.Scope == "" {
 		return c.browseShufflePage(ctx, q, alias, c.sortPageFrom(alias, shuffleIndex), where, args, offset, limit)
 	}
-	if sort := indexedBrowseSort(q, alias); sort.index != "" {
+	if sort := c.indexedBrowseSort(ctx, q, alias); sort.index != "" {
 		return c.readIndexedSortPage(ctx, alias, where, args, sort, offset, limit)
 	}
 	if alias == "t" && yearHistoryOrder(q) {

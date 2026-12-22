@@ -189,6 +189,20 @@ export interface PluginLiveEventSummary {
   ranking?: PluginLiveEventRankRow[];
   venue?: string;
   watchCount: number;
+  watch?: PluginLiveWatchTarget[];
+}
+
+/** Where an event can be watched; never carries stream addresses. */
+export interface PluginLiveWatchTarget {
+  kind: "channel" | "addon" | "plugin" | string;
+  channelId?: string;
+  name: string;
+  number?: string;
+  live: boolean;
+  confidence?: number;
+  available: boolean;
+  sourceName?: string;
+  alternates?: PluginLiveWatchTarget[];
 }
 
 export interface PluginLiveEventsOverview {

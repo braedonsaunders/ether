@@ -128,20 +128,3 @@ func localFacetSpec(sp core.CollectionSpec) (string, bool) {
 	}
 	return sp.MediaType + "|" + r.Field + "|" + strings.ToLower(value), true
 }
-func (snap *snapshot) facetKeys(key string) []core.RatingKey {
-	snap.facetsOnce.Do(func() {
-		snap.facets = map[string][]core.RatingKey{}
-		for _, e := range snap.order {
-			for _, p := range []struct {
-				name   string
-				values []string
-			}{{"genre", e.genresLC}, {"studio", e.studiosLC}} {
-				for _, v := range p.values {
-					k := string(e.typ) + "|" + p.name + "|" + v
-					snap.facets[k] = append(snap.facets[k], e.key)
-				}
-			}
-		}
-	})
-	return snap.facets[key]
-}

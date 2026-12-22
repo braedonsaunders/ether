@@ -16,6 +16,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/datafs"
 	"github.com/braedonsaunders/ether/internal/handles/capability"
+	"github.com/braedonsaunders/ether/internal/perftrace"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -83,9 +84,15 @@ type payloadStore struct {
 	closing                  bool
 	draining                 bool
 	cursor                   int
-	afterOwnerCommit         func() error
-	afterRemove              func() error
-	afterRetireCommit        func() error
+	// localMarked counts deletion markers this incarnation has written
+	// (counted before their commit, so an unknown outcome counts too);
+	// localSettled is the count a retry pass last found nothing owed at.
+	// Only this process writes markers for its own incarnation, so while
+	// they match the retry has nothing to read.
+	localMarked, localSettled atomic.Uint64
+	afterOwnerCommit          func() error
+	afterRemove               func() error
+	afterRetireCommit         func() error
 
 	// fs is the data folder's filesystem as judged at open; fsKind is its
 	// cheap identity. degraded is why crash recovery runs in safe mode,
@@ -724,6 +731,7 @@ func (p *payloadStore) retireOwner(ctx context.Context, o payloadOwner) error {
 	if err != nil {
 		return err
 	}
+	p.notedMarker(marker, o.incarnation)
 	if err := tx.Commit(); err != nil {
 		return err
 	}
@@ -786,6 +794,7 @@ func (p *payloadStore) recoverIncarnation(ctx context.Context, incarnation strin
 			tx.Rollback()
 			return false, err
 		}
+		p.notedMarker(marker, o.incarnation)
 		if err := tx.Commit(); err != nil {
 			return false, err
 		}
@@ -852,6 +861,7 @@ func (p *payloadStore) removeUnreferenced(ctx context.Context, hash, incarnation
 	if err != nil {
 		return err
 	}
+	p.notedMarker(marker, incarnation)
 	if err := tx.Commit(); err != nil {
 		return err
 	}
@@ -1045,7 +1055,7 @@ func (p *payloadStore) scheduleRecovery() {
 	done := make(chan struct{})
 	p.recoveryDone = done
 	p.active++
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(perftrace.WithOrigin(context.Background(), "playback payload recovery"), 10*time.Second)
 	p.recoveryCancel = cancel
 	p.mu.Unlock()
 	go func() {
@@ -1105,10 +1115,24 @@ func (p *payloadStore) reconcileSlots(ctx context.Context) error {
 	return retryErr
 }
 
+// notedMarker records that a deletion marker for incarnation is about to
+// commit, so the next retry pass reads this incarnation's markers.
+func (p *payloadStore) notedMarker(marker, incarnation string) {
+	if marker != "" && incarnation == p.incarnation {
+		p.localMarked.Add(1)
+	}
+}
+
 // Retry the bounded durable marker set, including ambiguous GC commits. The
 // local gate serializes with ordinary GC and owner release; removeUnreferenced
 // rechecks references under the payload lock and verifies the live witness.
+// A pass reads the database only when a marker was written since the last
+// pass that found none owed.
 func (p *payloadStore) retryLocalDeleting(ctx context.Context) error {
+	marked := p.localMarked.Load()
+	if marked == p.localSettled.Load() {
+		return nil
+	}
 	if !p.asyncReservations {
 		if err := p.enter(ctx); err != nil {
 			return err
@@ -1145,6 +1169,11 @@ func (p *payloadStore) retryLocalDeleting(ctx context.Context) error {
 		if err := p.removeUnreferenced(ctx, hash, p.incarnation, p.file); err != nil {
 			result = err
 		}
+	}
+	if len(hashes) == 0 {
+		// Nothing was owed when the pass began. A marker written since has
+		// advanced localMarked past this value and gets the next pass.
+		p.localSettled.Store(marked)
 	}
 	return result
 }

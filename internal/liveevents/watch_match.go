@@ -56,6 +56,8 @@ type GuideCandidate struct {
 	Start         time.Time
 	End           time.Time
 	Live          bool
+
+	fallbackWindows uint32
 }
 
 type watchMatchTier int

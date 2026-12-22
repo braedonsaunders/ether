@@ -8,9 +8,10 @@ import (
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
-// RegisterScope mirrors an existing physical library membership table.
-// SQL identifiers and expressions here come only from package init calls.
-func RegisterScope(component, table, scopePrefix, scopeColumn, predicate, watch string) {
+// RegisterScope mirrors an existing physical library membership table,
+// whose primary key is order. SQL identifiers and expressions here come only
+// from package init calls.
+func RegisterScope(component, table, scopePrefix, scopeColumn, predicate, watch, order string) {
 	name := "network_index_links_" + component
 	store.RegisterAfter(name, "network_index", component)
 	scope := func(row string) string {
@@ -29,7 +30,12 @@ func RegisterScope(component, table, scopePrefix, scopeColumn, predicate, watch 
 	if component == "libraries" {
 		sqliteWhen = " WHEN NOT EXISTS (SELECT 1 FROM network_index_membership_bulk WHERE fresh=0)"
 	}
-	store.Register(name, 1, backfill+
+	// The links are filled after the server listens (backfill.go).
+	pending := store.BackfillPending(name + "_backfill")
+	registerScopeBackfill(name+"_backfill", name, table, order,
+		"INSERT INTO network_index_links(key,scope) SELECT DISTINCT m.key,"+scope("m")+
+			" FROM "+table+" m WHERE "+active("m")+" AND $range ON CONFLICT(key,scope) DO NOTHING")
+	store.Register(name, 1, pending+
 		"CREATE TRIGGER IF NOT EXISTS "+trigger+"_insert AFTER INSERT ON "+table+sqliteWhen+" BEGIN "+upsert+" END;"+
 		"CREATE TRIGGER IF NOT EXISTS "+trigger+"_delete AFTER DELETE ON "+table+sqliteWhen+" BEGIN "+remove+" END;"+
 		"CREATE TRIGGER IF NOT EXISTS "+trigger+"_update AFTER UPDATE OF "+watch+" ON "+table+sqliteWhen+" BEGIN "+remove+upsert+" END;")
@@ -38,7 +44,7 @@ func RegisterScope(component, table, scopePrefix, scopeColumn, predicate, watch 
 	pgRemove := "DELETE FROM network_index_links l USING changed c WHERE l.key=c.key AND l.scope=" + scope("c") +
 		" AND NOT EXISTS(SELECT 1 FROM " + table + " m WHERE m.key=c.key AND m." + scopeColumn + "=c." + scopeColumn +
 		" AND " + active("m") + ");"
-	store.RegisterDialect(name, 1, store.Postgres, "LOCK TABLE "+table+" IN SHARE ROW EXCLUSIVE MODE;"+backfill+
+	store.RegisterDialect(name, 1, store.Postgres, "LOCK TABLE "+table+" IN SHARE ROW EXCLUSIVE MODE;"+pending+
 		postgresScopeStatement(trigger+"_insert", "INSERT", table, "NEW", pgUpsert)+
 		postgresScopeStatement(trigger+"_delete", "DELETE", table, "OLD", pgRemove)+
 		postgresTriggerFunction(trigger+"_update", remove+upsert)+

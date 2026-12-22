@@ -1438,6 +1438,39 @@ func TestHistoryFiltersAndIndexes(t *testing.T) {
 	}
 }
 
+func TestHistoryBelowRetentionLimitsSkipsPruning(t *testing.T) {
+	ctx := t.Context()
+	db := store.OpenTest(t)
+	svc := New(&fakeIndexer{}, fakeHealth{}, db, testCfg(), Options{HistoryMax: 3})
+	defer svc.Close()
+
+	for _, tc := range []struct {
+		key         core.RatingKey
+		speculative bool
+		writes      int64
+	}{
+		{core.MovieKey(1), false, 2},
+		{core.MovieKey(2), true, 3}, // Also replaces the title's prior background search.
+	} {
+		tr := searchTrace(tc.key, 2)
+		tr.At, tr.Speculative = svc.now(), tc.speculative
+		traced, stats := store.WithQueryStats(ctx)
+		if err := svc.writeHistory(traced, []historyWork{{trace: tr}}); err != nil {
+			t.Fatal(err)
+		}
+		if got := stats.Writes(); got != tc.writes {
+			t.Fatalf("speculative=%t: writes = %d, want %d; statements: %+v", tc.speculative, got, tc.writes, stats.Statements())
+		}
+		items, total, err := svc.History(ctx, HistoryFilter{TitleKey: tc.key, Background: tc.speculative})
+		if err != nil || total != 1 || len(items) != 1 {
+			t.Fatalf("speculative=%t: history = %+v, total = %d, err = %v", tc.speculative, items, total, err)
+		}
+		if got := len(storedSearch(t, svc, items[0].ID)); got != len(tr.Candidates) {
+			t.Fatalf("speculative=%t: stored candidates = %d, want %d", tc.speculative, got, len(tr.Candidates))
+		}
+	}
+}
+
 // Each write prunes the foreground by age, and by count only the kinds the
 // batch inserted: a background-only batch still expires old foreground rows
 // (their stored searches with them) but leaves the foreground count alone,

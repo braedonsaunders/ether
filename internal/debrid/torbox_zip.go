@@ -145,7 +145,13 @@ func (p *torBox) acquireFromZip(
 		atConnection = req.mediaEngine.ownedPrimary
 	}
 	mediaCtx = context.WithValue(core.WithPlaybackProbe(mediaCtx), fetchModeKey{}, fetchEdgeProbe)
-	zr, err := newHTTPZipReaderAt(mediaCtx, budget.client(hc, now, atConnection, sent), dl.URL, outer.Size)
+	var tokenTarget string
+	if dl.torBoxTokenHost != "" {
+		tokenTarget = dl.URL
+	}
+	mediaCtx = context.WithValue(mediaCtx, providerMediaCredentialKey{}, p.key)
+	client := providerMediaClient(budget.client(hc, now, atConnection, sent), p.key, tokenTarget)
+	zr, err := newHTTPZipReaderAt(mediaCtx, client, dl.URL, outer.Size)
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
@@ -223,9 +229,9 @@ func (p *torBox) acquireFromZip(
 		}
 		switch e.MethodCode {
 		case archive.ZIPMethodStore:
-		case archive.ZIPMethodDeflate:
+		case archive.ZIPMethodDeflate, archive.ZIPMethodZstd:
 			if !req.AllowCompressedZip {
-				return zipErr(fmt.Sprintf("member %q is deflate-compressed", e.Name), nil)
+				return zipErr(fmt.Sprintf("member %q is %s-compressed", e.Name, e.Method), nil)
 			}
 		default:
 			return zipErr(fmt.Sprintf("member %q uses unsupported method %s", e.Name, e.Method), nil)
@@ -268,7 +274,7 @@ func (p *torBox) acquireFromZip(
 		return nil, zipErr(fmt.Sprintf("unreadable local header for %q", entry.Name), err)
 	}
 
-	p.recent.put(id, outerID, dl.URL, p.opts.Now())
+	p.recent.putLink(id, outerID, dl, p.opts.Now())
 	p.rememberKnown(req.InfoHash, id)
 
 	chosen.ID = outerID
@@ -385,11 +391,13 @@ func newHTTPZipReaderAt(ctx context.Context, hc *http.Client, rawURL string, dec
 
 type archiveMediaEngineKey struct{}
 
-func (r *httpZipReaderAt) fetchRange(start, end int64) (int, string, []byte, error) {
+func (r *httpZipReaderAt) fetchRange(start, end int64) (_ int, _ string, _ []byte, retErr error) {
 	if start < 0 || end < start {
 		return 0, "", nil, fmt.Errorf("invalid range %d-%d", start, end)
 	}
 	ctx := r.ctx
+	key, _ := ctx.Value(providerMediaCredentialKey{}).(string)
+	defer scrubProviderError(ctx, &retErr, key)
 	if engine, _ := ctx.Value(archiveMediaEngineKey{}).(*Engine); engine != nil {
 		done, err := engine.admitProviderRequest(ctx)
 		if err != nil {

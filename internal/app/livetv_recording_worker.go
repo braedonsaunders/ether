@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/kindstream"
@@ -18,6 +19,9 @@ func (a *App) openPlacedRecording(ctx context.Context, source core.PlayableSourc
 	}
 	endpoint, tr, err := a.liveTVTransport(ctx, true)
 	if err != nil {
+		if node := a.offlineLiveTVNodeName(ctx); node != "" {
+			return nil, &core.RecordingNodeOfflineError{Node: node}
+		}
 		return nil, err
 	}
 	endpoint.Path = liveTVWorkerPath + "recording/" + source.URL
@@ -67,4 +71,29 @@ func (a *App) servePlacedRecording(w http.ResponseWriter, r *http.Request, id st
 	w.Header().Set("Content-Type", "video/mp2t")
 	w.Header().Set("Cache-Control", "no-store")
 	http.ServeContent(w, r, info.Name(), info.ModTime(), file)
+}
+
+// offlineLiveTVNodeName names the dedicated Live TV node when it is not a live
+// placement candidate, for messages about recordings kept on its disk. It
+// returns "" when no dedicated node is set or it is available.
+func (a *App) offlineLiveTVNodeName(ctx context.Context) string {
+	if !a.clustered() {
+		return ""
+	}
+	id := a.cfg.Get().LiveTV.NodeID
+	if id == "" {
+		return ""
+	}
+	read, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	nodes, err := a.cluster.AllNodes(read)
+	if err != nil || liveTVDedicatedAvailable(nodes, id) {
+		return ""
+	}
+	for _, n := range nodes {
+		if n.ID == id && strings.TrimSpace(n.Name) != "" {
+			return strings.TrimSpace(n.Name)
+		}
+	}
+	return id
 }

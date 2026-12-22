@@ -82,6 +82,11 @@ type CollectionListOptions struct {
 	MatchTitle func(string) bool
 	CountOnly  bool
 	ExistsOnly bool
+	// MemberPresenceOnly allows a positive member count to be represented by 1.
+	MemberPresenceOnly bool
+	// ServerOnly lists server-wide collections only. Profile-owned ones
+	// are left out before their headers (and members) are read.
+	ServerOnly bool
 }
 
 type collectionListOptionsKey struct{}

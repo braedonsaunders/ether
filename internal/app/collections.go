@@ -40,14 +40,15 @@ func (a *App) collectionOptions(cfg config.Config) []collections.Option {
 		Database: a.db, PackDir: filepath.Join(dataDir, "artwork", "vault"),
 		LegacyDir: filepath.Join(dataDir, "cache", "images"),
 		Node:      a.cacheNodeID(), LockedBudget: lockedBudget,
-		DiskUsage:         func() (int64, int64, error) { return datafs.Usage(dataDir) },
-		HTTPClient:        testImagesHTTP,
-		ImageURL:          a.tmdb.ImageURLFunc(),
-		Logger:            a.log.With("component", "images"),
-		Posters:           func() config.Posters { return a.cfg.Read().Posters },
-		GeneratedPoster:   a.generatedPosterFallback,
-		OtherPoster:       a.readRegisteredPoster,
-		PluginItemArtwork: a.readPluginArtworkForPlugin,
+		DiskUsage:              func() (int64, int64, error) { return datafs.Usage(dataDir) },
+		HTTPClient:             testImagesHTTP,
+		MediUXFixtureTransport: a.opts.fixtureMediUXTransport,
+		ImageURL:               a.tmdb.ImageURLFunc(),
+		Logger:                 a.log.With("component", "images"),
+		Posters:                func() config.Posters { return a.cfg.Read().Posters },
+		GeneratedPoster:        a.generatedPosterFallback,
+		OtherPoster:            a.readRegisteredPoster,
+		PluginItemArtwork:      a.readPluginArtworkForPlugin,
 		PosterVariants: func(ctx context.Context, title *core.Title, language string) (*core.ArtworkImages, error) {
 			if !a.catalog.TMDBConfigured() || !hasTMDBArtwork(title) {
 				return nil, nil
@@ -95,7 +96,7 @@ func (a *App) collectionPluginMemberAccess(ctx context.Context, user *core.User,
 		return nil, err
 	}
 	for key, view := range views {
-		if !experience.TitleAllowed(a.safety, user, &view.Title) {
+		if !experience.TitleAllowedContext(ctx, a.safety, user, &view.Title) {
 			delete(views, key)
 		}
 	}

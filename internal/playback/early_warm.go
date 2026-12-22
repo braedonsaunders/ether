@@ -555,7 +555,7 @@ func (m *Manager) noteLiveProbe(ctx context.Context, sessionID string, res *core
 			}
 		}
 	}
-	m.log.Info("playback probe", attrs...)
+	m.log.InfoContext(ctx, "playback probe", attrs...)
 }
 
 // noteLiveOpen logs the real source open of a Play and whether an early
@@ -577,7 +577,7 @@ func (m *Manager) noteLiveOpen(ctx context.Context, sessionID string, res *core.
 	if err != nil {
 		attrs = append(attrs, "outcome", logredact.ErrorKind(err))
 	}
-	m.log.Info("playback source open", attrs...)
+	m.log.InfoContext(ctx, "playback source open", attrs...)
 }
 
 func probeSourceName(prober string) string {

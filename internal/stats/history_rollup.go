@@ -43,14 +43,24 @@ func historyDailyContribution(source, sign string) string {
 		FROM ` + source + ` WHERE ` + historyPopulation
 }
 
+// historyDailyBackfill totals the plays a server held when it installed
+// stats_history_daily (play_rollup_backfill.go). Until it is done the
+// History totals read the plays themselves.
+const historyDailyBackfill = "stats_history_daily_backfill"
+
+func historyDailyTotals(where string) string {
+	return historyDailyInsert + `SELECT ` + historyDailySum + ` FROM (` +
+		historyDailyContribution("stats_plays", "1") + ` AND ` + where + `) AS history GROUP BY day,user_id;`
+}
+
 func init() {
-	backfill := historyDailyInsert + `SELECT ` + historyDailySum + ` FROM (` +
-		historyDailyContribution("stats_plays", "1") + `) AS history GROUP BY day,user_id;`
-	store.Register("stats", 40, historyDailySchema+` WITHOUT ROWID;`+backfill+sqliteHistoryRollup())
-	// Hold off old-version writers until the backfill and triggers commit
-	// together. SQLite already serializes writes in the migration transaction.
-	store.RegisterDialect("stats", 40, store.Postgres, `LOCK TABLE stats_plays IN SHARE ROW EXCLUSIVE MODE;`+
-		historyDailySchema+`;`+backfill+postgresHistoryRollup())
+	backfill := historyDailyTotals("1=1")
+	pending := store.BackfillPending(historyDailyBackfill)
+	store.Register("stats", 40, historyDailySchema+` WITHOUT ROWID;`+sqliteHistoryRollup()+pending)
+	store.RegisterDialect("stats", 40, store.Postgres, historyDailySchema+`;`+postgresHistoryRollup()+pending)
+	registerPlayRollupBackfill(historyDailyBackfill, "stats", 40, playRollup{
+		table: "stats_history_daily", bucket: "day", seconds: historyDaySeconds, total: historyDailyTotals,
+	})
 
 	// Updates and deletes of stats_plays move or remove the corresponding
 	// daily totals in the same transaction, including viewer merges and purges.
@@ -116,13 +126,13 @@ func postgresHistoryRollup() string {
 	}
 	return `
 CREATE FUNCTION stats_history_rollup_insert() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
-	` + apply(add) + ` RETURN NULL;
+	` + store.BackfillHold(historyDailyBackfill) + apply(add) + ` RETURN NULL;
 END $$;
 CREATE FUNCTION stats_history_rollup_delete() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
-	` + apply(remove) + discardEmpty + ` RETURN NULL;
+	` + store.BackfillHold(historyDailyBackfill) + apply(remove) + discardEmpty + ` RETURN NULL;
 END $$;
 CREATE FUNCTION stats_history_rollup_update() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
-	` + apply(remove+" UNION ALL "+add) + discardEmpty + ` RETURN NULL;
+	` + store.BackfillHold(historyDailyBackfill) + apply(remove+" UNION ALL "+add) + discardEmpty + ` RETURN NULL;
 END $$;
 CREATE FUNCTION stats_history_rollup_truncate() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
 	TRUNCATE stats_history_daily; RETURN NULL;

@@ -57,14 +57,11 @@ func (c *Catalog) wakePlannerStats() {
 }
 
 func (c *Catalog) refreshGrownTitleStats(ctx context.Context) error {
-	if c.tier.hintsOff.Load() {
-		return nil
-	}
 	// Inspect the season index independently. A movie-heavy catalogue can
 	// gain many shows without changing its total row count by SQLite's 10x.
 	for _, subset := range []struct{ index, where string }{
-		{"catalog_titles_show", ""},
-		{"catalog_titles_show_seasons", " WHERE type='season'"},
+		{"catalog_titles_sort", ""},
+		{"catalog_season_added_asc", " WHERE type='season' AND adult=0"},
 	} {
 		var estimate int64
 		err := c.db.QueryRowContext(ctx, `SELECT COALESCE((SELECT CAST(stat AS INTEGER) FROM sqlite_stat1 WHERE tbl='catalog_titles' AND idx=?),0)`, subset.index).Scan(&estimate)

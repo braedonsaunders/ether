@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/config"
@@ -39,6 +40,12 @@ func (c *Catalog) ensureBrowseCredits(ctx context.Context, f core.Filter) {
 // in-memory count and page caching so repeated library/recommendation reads
 // return without hitting disk.
 func (c *Catalog) Browse(ctx context.Context, q core.BrowseQuery) (core.Page, error) {
+	if ctx.Value(libraryRowFactsKey{}) != nil && (q.Sort != core.SortAdded || !q.Filter.KnownAddedDate ||
+		!q.NoTotal || q.AfterKey != 0 || q.CursorPage || q.SortLastViewed || len(q.SortTerms) != 0 ||
+		q.Filter.LocalFileAdded || q.PlaylistSource != nil || q.ListRows != nil || q.ListDisplayFacts || q.ListPolicyFacts ||
+		core.RankingCandidatesFrom(ctx) != nil) {
+		ctx = context.WithValue(ctx, libraryRowFactsKey{}, libraryRowFacts(nil))
+	}
 	if q.Sort == "" || q.Sort == core.SortTitle || sortNameRangeOf(q.Filter).bounded ||
 		slices.ContainsFunc(q.SecondarySorts, func(term core.SortSpec) bool { return term.Sort == core.SortTitle }) {
 		c.requestSortTitleRepair()
@@ -167,12 +174,19 @@ func (c *Catalog) browse(ctx context.Context, q core.BrowseQuery, labelEpoch int
 		ctx = context.WithValue(ctx, listDisplayFactsKey{}, factsVisibility)
 		bkey += "|list-display"
 	}
+	voteCountSample := q.VoteCountSample && q.Sort == core.SortPopularity && (q.Filter.Type == core.TypeMovie || q.Filter.Type == core.TypeShow)
+	if voteCountSample {
+		ctx = context.WithValue(ctx, voteCountSampleKey{}, true)
+	}
 	liveLabels := c.hasLiveCollectionLabels(q.Filter)
 	cacheable := !filterHasViewerState(q.Filter) && q.Filter.CollectionMembers == 0 && (!liveLabels || labelEpoch != 0)
 	// An export page holds partial titles (ListRows) and is read once per
 	// export: it neither serves from nor fills the page cache.
 	listRows := q.ListRows != nil && q.Sort == core.SortKey
-	pageCacheable := cacheable && !liveLabels && !listRows && len(q.SortTerms) == 0
+	// A page read while series counts are deferred (DeferSearchShowCounts)
+	// lacks them until the caller completes the page; it never fills the cache.
+	deferredCounts := ctx.Value(searchShowCountsKey{}) != nil
+	pageCacheable := cacheable && !liveLabels && !listRows && len(q.SortTerms) == 0 && !deferredCounts && !voteCountSample
 	// A ranking window (core.WithRankingCandidates) reads its titles
 	// partial and caches that page apart, under rkey; a full page serves it.
 	var rank *rankProjection
@@ -223,15 +237,41 @@ func (c *Catalog) browse(ctx context.Context, q core.BrowseQuery, labelEpoch int
 			return core.Page{Items: []core.Title{}, Total: offset}, nil
 		}
 	}
+	if c.usePostgresPlexRecentMovies(ctx, q) {
+		return c.postgresPlexRecentMovies(ctx, q.Filter, cfg, nowTS, offset, limit)
+	}
+
 	resolvedStudios, err := c.resolveRareStudios(ctx, q.Filter.Studios)
 	if err != nil {
 		return core.Page{}, err
 	}
-	conditions, args, err := c.browseConditions(q.Filter, false, browseAllTiers, cfg, nowTS, false, q.Filter.IncludeKeys != nil, resolvedStudios)
+	labelledMovieRankPage := store.DialectOf(c.db) == store.Postgres && q.Filter.Type == core.TypeMovie && len(q.Filter.IncludeCollectionNames) > 0 &&
+		q.NoTotal && !q.CheapTotal && q.Sort == "" && q.AfterKey == 0 && len(q.SortTerms) == 0 &&
+		q.Filter.IncludeKeys == nil && q.Filter.CollectionMembers == 0 && !q.Filter.LocalOnly && c.canRankPage(q, core.TypeMovie)
+	labelledLatestMoviePage := c.usePostgresEmbyMovieLatest(ctx, q)
+	conditionFilter := q.Filter
+	if labelledMovieRankPage {
+		// Apply these same label predicates through the live grant joins when
+		// building the ranked page. All other policy conditions stay here.
+		conditionFilter.IncludeCollectionNames, conditionFilter.ExcludeCollectionNames = nil, nil
+	}
+	if labelledLatestMoviePage {
+		// The Latest page starts from the live allow labels.
+		conditionFilter.IncludeCollectionNames = nil
+	}
+	sqliteLabelledMoviePage := c.useSQLiteLabelledMoviePage(ctx, q)
+	if sqliteLabelledMoviePage {
+		conditionFilter.IncludeCollectionNames, conditionFilter.ExcludeCollectionNames = nil, nil
+	}
+	conditions, args, err := c.browseConditions(ctx, conditionFilter, false, browseAllTiers, cfg, nowTS, false, q.Filter.IncludeKeys != nil, resolvedStudios)
 	if err != nil {
 		return core.Page{}, err
 	}
 	where := strings.Join(conditions, " AND ")
+	var labelledMovies sqliteLabelledMovies
+	if sqliteLabelledMoviePage {
+		labelledMovies = c.sqliteMovieLabelScope(q.Filter, where, args, nowTS)
+	}
 	studioSource, studioArgs := c.studioReleaseCandidates(ctx, q)
 	countFrom := " FROM catalog_titles t" + c.browseIndexHint(q.Filter) + " WHERE " + where
 	countArgs := args
@@ -263,11 +303,34 @@ func (c *Catalog) browse(ctx context.Context, q core.BrowseQuery, labelEpoch int
 	case boundedTotal:
 		total, totalExact, err = c.tallyTotal(ctx, q.Filter, where, args)
 		if err == nil && !totalExact {
+			if store.DialectOf(c.db) == store.Postgres && conditionFilter.Type == core.TypeMovie && len(conditionFilter.Genres) == 1 && studioSource == "" {
+				// A genre's keys are unique and ordered by the (genre, key)
+				// index. Drive this bounded count from that range so the
+				// generic plan can stop when enough visible titles match.
+				genre := conditionFilter.Genres[0]
+				countFilter := conditionFilter
+				countFilter.Genres = nil
+				countConditions, filterArgs, countErr := c.browseConditions(ctx, countFilter, false, browseAllTiers, cfg, nowTS, false, countFilter.IncludeKeys != nil, resolvedStudios)
+				if countErr != nil {
+					return core.Page{}, countErr
+				}
+				countFrom = ` FROM (
+					SELECT g.key FROM catalog_genres g WHERE g.genre = ? ORDER BY g.key OFFSET 0
+				) genre_keys CROSS JOIN LATERAL (
+					SELECT 1 FROM catalog_titles t WHERE t.key = genre_keys.key AND ` + strings.Join(countConditions, " AND ") + ` LIMIT 1 OFFSET 0
+				) visible_genre_title`
+				countArgs = append([]any{genre}, filterArgs...)
+			}
 			total, err = countItemMatches(ctx, c.metadataReader(ctx),
 				countFrom, countArgs)
 			totalExact = total <= itemTotalCap
 		}
 		if err != nil {
+			return core.Page{}, err
+		}
+	case sqliteLabelledMoviePage:
+		// Live label membership is outside the dimensions kept by the tally.
+		if total, err = labelledMovies.count(ctx, c.sqliteCatalogueReader(ctx)); err != nil {
 			return core.Page{}, err
 		}
 	default:
@@ -314,7 +377,7 @@ func (c *Catalog) browse(ctx context.Context, q core.BrowseQuery, labelEpoch int
 	if len(q.SortTerms) != 0 {
 		var items []core.Title
 		if source := localAddedSortSource(q); source != "" {
-			pageConds, pageArgs, whereErr := c.browseConditions(q.Filter, false, browseAllTiers, cfg, nowTS, true, q.Filter.IncludeKeys != nil, resolvedStudios)
+			pageConds, pageArgs, whereErr := c.browseConditions(ctx, q.Filter, false, browseAllTiers, cfg, nowTS, true, q.Filter.IncludeKeys != nil, resolvedStudios)
 			if whereErr != nil {
 				return core.Page{}, whereErr
 			}
@@ -385,7 +448,7 @@ func (c *Catalog) browse(ctx context.Context, q core.BrowseQuery, labelEpoch int
 		}
 		from, scoped, fromArgs := c.collectionBrowseScope(q.Filter)
 		if len(fromArgs) != 0 {
-			conditions, args, err = c.browseConditions(scoped, false, browseAllTiers, cfg, nowTS, false, scoped.IncludeKeys != nil, resolvedStudios)
+			conditions, args, err = c.browseConditions(ctx, scoped, false, browseAllTiers, cfg, nowTS, false, scoped.IncludeKeys != nil, resolvedStudios)
 			if err != nil {
 				return core.Page{}, err
 			}
@@ -397,7 +460,7 @@ func (c *Catalog) browse(ctx context.Context, q core.BrowseQuery, labelEpoch int
 			return core.Page{}, err
 		}
 		if q.Sort == core.SortAdded {
-			if err := c.applyAirAddedTimes(ctx, items, c.now()); err != nil {
+			if err := c.applyBrowseAddedTimes(ctx, items, c.now()); err != nil {
 				return core.Page{}, err
 			}
 		}
@@ -500,17 +563,19 @@ func (c *Catalog) browse(ctx context.Context, q core.BrowseQuery, labelEpoch int
 			if len(q.Filter.Languages) == 1 && q.Filter.MinVotes > 0 {
 				hint = c.indexedBy("catalog_titles_console_language_votes_page")
 			} else if q.Sort == core.SortPopularity && len(q.SecondarySorts) == 0 {
-				hint = c.indexHint("catalog_titles_console_pop_page")
+				hint = c.indexedBy("catalog_titles_console_pop_page")
 			}
 			if q.Sort == core.SortYear && q.Desc && len(q.SecondarySorts) == 1 && q.SecondarySorts[0].Sort == core.SortTitle && !q.SecondarySorts[0].Desc {
-				hint = c.indexHint("catalog_titles_console_year_title_page")
+				hint = c.indexedBy("catalog_titles_console_year_title_page")
 			}
 		}
 		// Sort/filter only narrow covering-index keys, then hydrate the page.
 		// This avoids reading large title payloads while rejecting candidates.
 		query = `SELECT ` + prefixedCols("t") + ` FROM catalog_titles t JOIN (SELECT t.key AS page_key FROM catalog_titles t` + hint + ` WHERE ` + pageWhere + ` ORDER BY ` + order + ", t.key ASC" + ` LIMIT ? OFFSET ?) p ON t.key=p.page_key ORDER BY ` + order + ", t.key ASC"
 	}
-	if rq, ok := c.rankPageQuery(ctx, q, pageWhere); ok && !computedAdded {
+	if labelledMovieRankPage {
+		query, pageArgs = c.postgresLabelledMovieRankPage(q.Filter, cfg, pageWhere, pageArgs)
+	} else if rq, ok := c.rankPageQuery(ctx, q, pageWhere); ok && !computedAdded {
 		query = rq
 	}
 	if computedAdded {
@@ -539,10 +604,49 @@ func (c *Catalog) browse(ctx context.Context, q core.BrowseQuery, labelEpoch int
 	if smallTitleWalkPage(q, limit) && slices.Contains(conditions, browsableTitlePredicate) {
 		titleHint = c.indexedBy(titleBrowseIndex)
 	}
+	latestSource := ""
+	if studioSource == "" && !indexedRelease {
+		latestSource = c.localLatestSource(ctx, q)
+	}
 	switch {
+	case sqliteLabelledMoviePage:
+		query := c.sqliteMovieLabelPageSQL(labelledMovies, q, cfg)
+		pageArgs := append(labelledMovies.args, limit, offset)
+		items, err = readSQLiteMovieLabels(query, func(query string) ([]core.Title, error) {
+			return c.queryPagedTitles(ctx, query, pageArgs...)
+		})
+		if err != nil {
+			return core.Page{}, err
+		}
+	case labelledLatestMoviePage:
+		query, args := c.postgresEmbyMovieLatest(q.Filter.IncludeCollectionNames, pageWhere, pageArgs, offset, limit)
+		if items, err = c.queryPagedTitles(ctx, query, args...); err != nil {
+			return core.Page{}, err
+		}
 	case studioSource != "":
 		query := "SELECT " + prefixedCols("t") + countFrom + " ORDER BY " + order + browseKeyOrder("t", q) + " LIMIT ? OFFSET ?"
 		if items, err = c.queryPagedTitles(ctx, query, append(countArgs, limit, offset)...); err != nil {
+			return core.Page{}, err
+		}
+	case latestSource != "":
+		// The library's membership supplies the order; the predicates
+		// apply to each candidate as the walk reaches it.
+		latestConds, latestArgs, err := c.browseConditions(ctx, q.Filter, false, browseAllTiers, cfg, nowTS, true, q.Filter.IncludeKeys != nil, resolvedStudios)
+		if err != nil {
+			return core.Page{}, err
+		}
+		latestWhere := strings.Join(latestConds, " AND ")
+		if resolvedStudios == nil {
+			latestWhere = c.studioProbe(ctx, latestWhere, q.Filter)
+		}
+		// A known date added excludes titles released after now. A
+		// series' date added is its latest aired episode, or its premiere,
+		// so neither passes now once the premiere has not.
+		var notAfter int64
+		if q.Filter.KnownAddedDate {
+			notAfter = nowTS
+		}
+		if items, err = c.browseLocalLatestPage(ctx, latestSource, q.Filter.Type, notAfter, latestWhere, latestArgs, offset, limit); err != nil {
 			return core.Page{}, err
 		}
 	case q.Sort == core.SortReleased && !indexedRelease:
@@ -556,6 +660,11 @@ func (c *Catalog) browse(ctx context.Context, q core.BrowseQuery, labelEpoch int
 			return core.Page{}, err
 		}
 		if items, err = c.titlesInKeyOrder(ctx, keys); err != nil {
+			return core.Page{}, err
+		}
+	case c.usePostgresMovieTitlePage(q, conditions, indexedClientPage || core.BoundedItemTotals(ctx)):
+		query := c.postgresMovieTitlePage(conditions)
+		if items, err = c.queryPagedTitles(ctx, query, append(args, limit, offset)...); err != nil {
 			return core.Page{}, err
 		}
 	case titleHint != "":
@@ -600,7 +709,7 @@ func (c *Catalog) browse(ctx context.Context, q core.BrowseQuery, labelEpoch int
 			return core.Page{}, err
 		}
 	case len(resolvedStudios) > 0 && (q.Sort == core.SortTitle || q.Sort == core.SortContentRating):
-		query, args, err := c.rareStudioPageSQL(q, cfg, nowTS, resolvedStudios)
+		query, args, err := c.rareStudioPageSQL(ctx, q, cfg, nowTS, resolvedStudios)
 		if err != nil {
 			return core.Page{}, err
 		}
@@ -613,7 +722,7 @@ func (c *Catalog) browse(ctx context.Context, q core.BrowseQuery, labelEpoch int
 		}
 	}
 	if q.Sort == core.SortAdded {
-		if err := c.applyAirAddedTimes(ctx, items, asOf); err != nil {
+		if err := c.applyBrowseAddedTimes(ctx, items, asOf); err != nil {
 			return core.Page{}, err
 		}
 	}
@@ -734,10 +843,10 @@ func browseSecondaryOrder(alias string, typ core.MediaType, specs []core.SortSpe
 // rareStudioPageSQL starts from exact studio postings. The lateral LIMIT keeps
 // the title lookup parameterized by each distinct key, so PostgreSQL sorts the
 // matches after the lookups instead of walking a catalogue-wide order index.
-func (c *Catalog) rareStudioPageSQL(q core.BrowseQuery, cfg config.Catalog, nowTS int64, names []any) (string, []any, error) {
+func (c *Catalog) rareStudioPageSQL(ctx context.Context, q core.BrowseQuery, cfg config.Catalog, nowTS int64, names []any) (string, []any, error) {
 	f := q.Filter
 	f.Studio, f.Studios = "", nil // The source already applies the positive any-of filter.
-	conditions, args, err := c.browseConditions(f, false, browseAllTiers, cfg, nowTS, false, f.IncludeKeys != nil, nil)
+	conditions, args, err := c.browseConditions(ctx, f, false, browseAllTiers, cfg, nowTS, false, f.IncludeKeys != nil, nil)
 	if err != nil {
 		return "", nil, err
 	}
@@ -925,23 +1034,116 @@ func flagInt(b bool) int {
 // (viewer, date windows, rule preview, availability keys) left zero so
 // membership is a property of the saved filter alone, not of who is asking.
 func (c *Catalog) TitleInFilter(ctx context.Context, f core.Filter, key core.RatingKey) (bool, error) {
-	load := func() (bool, error) {
-		members, err := c.TitlesInFilter(ctx, f, []core.RatingKey{key})
-		return members[key], err
+	members, err := c.TitlesInFilter(ctx, f, []core.RatingKey{key})
+	return members[key], err
+}
+
+type pageTitleMembership struct {
+	mu      sync.Mutex
+	checked map[core.RatingKey]bool
+}
+
+type progressSeriesMembershipKey struct{}
+
+// WithProgressSeriesMembership supplies the bounded show window before Plex
+// starts selecting episodes. A stored child layout can fall back to individual
+// show and season reads, which still consult their own library membership.
+func (c *Catalog) WithProgressSeriesMembership(ctx context.Context, shows []core.RatingKey) context.Context {
+	if len(shows) < 2 {
+		return ctx
 	}
-	if !reqmemo.PageSnapshot(ctx) {
-		return load()
+	if !reqmemo.Active(ctx) {
+		ctx = reqmemo.With(ctx)
 	}
-	return reqmemo.Snapshot(ctx, fmt.Sprintf("catalog:membership:%p:%d:%s", c, key, core.BrowseFilterKey(membershipFilter(f))), load)
+	return context.WithValue(ctx, progressSeriesMembershipKey{}, uniqueRatingKeys(shows))
 }
 
 // TitlesInFilter checks a batch of candidate keys in one indexed query.
-// The result holds exactly the keys that are members.
+// A page's batch and its later point checks share positive and negative
+// results for the same catalog snapshot and membership filter.
 func (c *Catalog) TitlesInFilter(ctx context.Context, f core.Filter, keys []core.RatingKey) (map[core.RatingKey]bool, error) {
 	out := make(map[core.RatingKey]bool, len(keys))
-	if len(keys) > 0 {
-		if err := c.readTitleMembership(ctx, f, keys, out); err != nil {
+	if len(keys) == 0 {
+		return out, nil
+	}
+	f = membershipFilter(f)
+	read := func(keys []core.RatingKey, out map[core.RatingKey]bool) error {
+		return c.readTitleMembership(ctx, f, keys, out)
+	}
+	var progressShows []core.RatingKey
+	if shows, _ := ctx.Value(progressSeriesMembershipKey{}).([]core.RatingKey); len(shows) > 0 && f.Type == core.TypeShow && f.ManualLibraryID != 0 {
+		where, args, err := c.browseWhereForCandidates(ctx, f, true, browseAllTiers, c.config(), c.now().Unix(), false, true)
+		if err != nil {
 			return nil, err
+		}
+		// Only this predicate is safe to preload for the progress walk. Rules
+		// involving release dates, policy, or viewer state keep their usual reads.
+		if where == manualLibraryPredicate+" AND t.type=?" {
+			progressShows = shows
+			read = func(keys []core.RatingKey, out map[core.RatingKey]bool) error {
+				return c.queryTitleMembership(ctx, where, args, keys, out)
+			}
+		}
+	}
+	if !reqmemo.PageSnapshot(ctx) && len(progressShows) == 0 {
+		if err := read(keys, out); err != nil {
+			return nil, err
+		}
+		return out, nil
+	}
+	id := fmt.Sprintf("catalog:membership:%p:%p:%d:%s", c, c.sqliteCatalogueReader(ctx), c.WriteGeneration(), core.BrowseFilterKey(f))
+	memo, err := reqmemo.Do(ctx, id, func() (*pageTitleMembership, error) {
+		return &pageTitleMembership{checked: make(map[core.RatingKey]bool)}, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	memo.mu.Lock()
+	defer memo.mu.Unlock()
+	var missing []core.RatingKey
+	seen := make(map[core.RatingKey]bool, len(keys))
+	for _, key := range keys {
+		if member, checked := memo.checked[key]; checked {
+			if member {
+				out[key] = true
+			}
+		} else if !seen[key] {
+			missing = append(missing, key)
+			seen[key] = true
+		}
+	}
+	if len(missing) != 0 {
+		probe := missing
+		if slices.ContainsFunc(progressShows, func(key core.RatingKey) bool { return seen[key] }) {
+			for _, key := range progressShows {
+				if _, checked := memo.checked[key]; !checked && !seen[key] {
+					probe = append(probe, key)
+				}
+			}
+		}
+		loaded := out
+		if len(probe) > len(missing) {
+			loaded = make(map[core.RatingKey]bool, len(probe))
+		}
+		err := read(probe, loaded)
+		if err != nil && len(probe) > len(missing) && ctx.Err() == nil {
+			// A failed preload must not change the caller's point lookup.
+			probe = missing
+			loaded = out
+			err = read(probe, loaded)
+		}
+		if err != nil {
+			return nil, err
+		}
+		for _, key := range probe {
+			memo.checked[key] = loaded[key]
+		}
+		if len(probe) > len(missing) {
+			for _, key := range missing {
+				if loaded[key] {
+					out[key] = true
+				}
+			}
 		}
 	}
 	return out, nil
@@ -988,11 +1190,14 @@ func membershipFilter(f core.Filter) core.Filter {
 }
 
 func (c *Catalog) readTitleMembership(ctx context.Context, f core.Filter, keys []core.RatingKey, out map[core.RatingKey]bool) error {
-	f = membershipFilter(f)
-	where, args, err := c.browseWhereForCandidates(f, true, browseAllTiers, c.config(), c.now().Unix(), false, true)
+	where, args, err := c.browseWhereForCandidates(ctx, f, true, browseAllTiers, c.config(), c.now().Unix(), false, true)
 	if err != nil {
 		return err
 	}
+	return c.queryTitleMembership(ctx, where, args, keys, out)
+}
+
+func (c *Catalog) queryTitleMembership(ctx context.Context, where string, args []any, keys []core.RatingKey, out map[core.RatingKey]bool) error {
 	rows, err := store.QueryRead(ctx, c.sqliteCatalogueReader(ctx), keyedTitleRows(c.db, "t.key", "", where), append([]any{ratingKeyJSON(keys)}, args...)...)
 	if err != nil {
 		return err
@@ -1008,13 +1213,13 @@ func (c *Catalog) readTitleMembership(ctx context.Context, f core.Filter, keys [
 	return rows.Err()
 }
 
-func (c *Catalog) browseWhere(f core.Filter) (string, []any, error) {
-	return c.browseWhereMode(f, false)
+func (c *Catalog) browseWhere(ctx context.Context, f core.Filter) (string, []any, error) {
+	return c.browseWhereMode(ctx, f, false)
 }
 
 // Membership evaluates saved predicates independently of presentation/release gates.
-func (c *Catalog) browseWhereMode(f core.Filter, membershipOnly bool) (string, []any, error) {
-	return c.browseWhereTier(f, membershipOnly, browseAllTiers, c.config(), c.now().Unix())
+func (c *Catalog) browseWhereMode(ctx context.Context, f core.Filter, membershipOnly bool) (string, []any, error) {
+	return c.browseWhereTier(ctx, f, membershipOnly, browseAllTiers, c.config(), c.now().Unix())
 }
 
 type browseTier uint8
@@ -1025,16 +1230,16 @@ const (
 	browseUpcomingOutsideMirror
 )
 
-func (c *Catalog) browseWhereTier(f core.Filter, membershipOnly bool, tier browseTier, cfg config.Catalog, nowTS int64) (string, []any, error) {
-	return c.browseWhereTierWithMembership(f, membershipOnly, tier, cfg, nowTS, false)
+func (c *Catalog) browseWhereTier(ctx context.Context, f core.Filter, membershipOnly bool, tier browseTier, cfg config.Catalog, nowTS int64) (string, []any, error) {
+	return c.browseWhereTierWithMembership(ctx, f, membershipOnly, tier, cfg, nowTS, false)
 }
 
-func (c *Catalog) browseWhereTierWithMembership(f core.Filter, membershipOnly bool, tier browseTier, cfg config.Catalog, nowTS int64, joinedLocalMembership bool) (string, []any, error) {
-	return c.browseWhereForCandidates(f, membershipOnly, tier, cfg, nowTS, joinedLocalMembership, f.IncludeKeys != nil)
+func (c *Catalog) browseWhereTierWithMembership(ctx context.Context, f core.Filter, membershipOnly bool, tier browseTier, cfg config.Catalog, nowTS int64, joinedLocalMembership bool) (string, []any, error) {
+	return c.browseWhereForCandidates(ctx, f, membershipOnly, tier, cfg, nowTS, joinedLocalMembership, f.IncludeKeys != nil)
 }
 
-func (c *Catalog) browseWhereForCandidates(f core.Filter, membershipOnly bool, tier browseTier, cfg config.Catalog, nowTS int64, joinedLocalMembership, probeMembership bool) (string, []any, error) {
-	conditions, args, err := c.browseConditions(f, membershipOnly, tier, cfg, nowTS, joinedLocalMembership, probeMembership, nil)
+func (c *Catalog) browseWhereForCandidates(ctx context.Context, f core.Filter, membershipOnly bool, tier browseTier, cfg config.Catalog, nowTS int64, joinedLocalMembership, probeMembership bool) (string, []any, error) {
+	conditions, args, err := c.browseConditions(ctx, f, membershipOnly, tier, cfg, nowTS, joinedLocalMembership, probeMembership, nil)
 	return strings.Join(conditions, " AND "), args, err
 }
 
@@ -1042,7 +1247,13 @@ func countryExistsSQL(n int, limit string) string {
 	return `EXISTS (SELECT 1 FROM catalog_countries co WHERE co.key=t.key AND co.country IN (` + placeholders(n) + `)` + limit + `)`
 }
 
-func (c *Catalog) browseConditions(f core.Filter, membershipOnly bool, tier browseTier, cfg config.Catalog, nowTS int64, joinedLocalMembership, probeMembership bool, resolvedStudios []any) ([]string, []any, error) {
+const browsePersonSQL = "t.key IN (SELECT key FROM catalog_credits WHERE person_tmdb=?)"
+
+func (c *Catalog) browseConditions(ctx context.Context, f core.Filter, membershipOnly bool, tier browseTier, cfg config.Catalog, nowTS int64, joinedLocalMembership, probeMembership bool, resolvedStudios []any) ([]string, []any, error) {
+	return c.browseConditionsWithPerson(ctx, f, membershipOnly, tier, cfg, nowTS, joinedLocalMembership, probeMembership, resolvedStudios, true)
+}
+
+func (c *Catalog) browseConditionsWithPerson(ctx context.Context, f core.Filter, membershipOnly bool, tier browseTier, cfg config.Catalog, nowTS int64, joinedLocalMembership, probeMembership bool, resolvedStudios []any, includePerson bool) ([]string, []any, error) {
 	f.MovieFilter, f.EpisodeFilter = nil, nil
 	// Positive metadata flags retain their source meaning; absence is unknown.
 	if f.Anime {
@@ -1123,13 +1334,13 @@ func (c *Catalog) browseConditions(f core.Filter, membershipOnly bool, tier brow
 		if !f.SearchVisibility && tier != browseMirrored && cfg.ShowUpcomingMovies && f.RuleVisibility == "" && (f.Type == "" || f.Type == core.TypeMovie) {
 			upcoming := "t.type='movie' AND t.release_known=1 AND t.released_ts>? AND ((CAST(? AS DOUBLE PRECISION)<=0 AND ?<=0) OR (CAST(? AS DOUBLE PRECISION)>0 AND t.popularity>=?) OR (?>0 AND t.vote_count>=?))"
 			if tier == browseUpcomingOutsideMirror {
-				conds = append(conds, "NOT "+c.orPlaybackPin("t", browsableTitlePredicate), upcoming)
+				conds = append(conds, "NOT "+c.orPlaybackPin(ctx, "t", browsableTitlePredicate), upcoming)
 			} else {
-				conds = append(conds, c.orPlaybackPin("t", "(t.browsable=1 OR ("+upcoming+"))"))
+				conds = append(conds, c.orPlaybackPin(ctx, "t", "(t.browsable=1 OR ("+upcoming+"))"))
 			}
 			args = append(args, nowTS, cfg.MinPopularity, cfg.MinVotes, cfg.MinPopularity, cfg.MinPopularity, cfg.MinVotes, cfg.MinVotes)
 		} else if !f.SearchVisibility {
-			conds = append(conds, c.orPlaybackPin("t", browsableTitlePredicate))
+			conds = append(conds, c.orPlaybackPin(ctx, "t", browsableTitlePredicate))
 		}
 		conds = append(conds, "t.adult=0")
 		// queryTitles keeps released titles, plus explicitly enabled upcoming
@@ -1139,14 +1350,14 @@ func (c *Catalog) browseConditions(f core.Filter, membershipOnly bool, tier brow
 		// the int. Compare the flag numerically with an int argument instead.
 		if f.SearchVisibility {
 			released, values := c.searchRootReleaseSQL("t")
-			conds = append(conds, c.orPlaybackPin("t", released))
+			conds = append(conds, c.orPlaybackPin(ctx, "t", released))
 			args = append(args, values...)
 		} else {
-			conds = append(conds, c.orPlaybackPin("t", "(t.release_known=1 AND (t.released_ts<=? OR (t.type='movie' AND ?<>0)))"))
+			conds = append(conds, c.orPlaybackPin(ctx, "t", "(t.release_known=1 AND (t.released_ts<=? OR (t.type='movie' AND ?<>0)))"))
 			args = append(args, nowTS, flagInt(cfg.ShowUpcomingMovies))
 		}
 		if gc, ga := c.browseGateConds(f, nowTS); len(gc) > 0 {
-			gate, ga := c.gateWithPlaybackPins("t", "("+strings.Join(gc, " AND ")+")", f, nowTS, ga)
+			gate, ga := c.gateWithPlaybackPins(ctx, "t", "("+strings.Join(gc, " AND ")+")", f, nowTS, ga)
 			conds = append(conds, gate)
 			args = append(args, ga...)
 		}
@@ -1159,14 +1370,14 @@ func (c *Catalog) browseConditions(f core.Filter, membershipOnly bool, tier brow
 			{"movie", f.HiddenMovieSeq}, {"show", f.HiddenShowSeq},
 		} {
 			if hidden.seq != 0 {
-				conds = append(conds, c.orPlaybackPin("t", "NOT EXISTS (SELECT 1 FROM availability_hidden ah WHERE ah.kind=? AND ah.from_seq<=? AND ah.to_seq>? AND ah.rating_key=t.key"+probeLimit+")"))
+				conds = append(conds, c.orPlaybackPin(ctx, "t", "NOT EXISTS (SELECT 1 FROM availability_hidden ah WHERE ah.kind=? AND ah.from_seq<=? AND ah.to_seq>? AND ah.rating_key=t.key"+probeLimit+")"))
 				args = append(args, hidden.kind, hidden.seq, hidden.seq)
 			}
 		}
 		// Facets query children directly rather than through storedEpisodesWhere.
 		// They inherit their show's decision and episodes apply their own too.
 		if (f.Type == core.TypeEpisode || f.Type == core.TypeSeason) && f.HiddenShowSeq != 0 {
-			conds = append(conds, c.orPlaybackPin("t", "NOT EXISTS (SELECT 1 FROM availability_hidden ah WHERE ah.kind='show' AND ah.from_seq<=? AND ah.to_seq>? AND ah.rating_key=t.show_key"+probeLimit+")"))
+			conds = append(conds, c.orPlaybackPin(ctx, "t", "NOT EXISTS (SELECT 1 FROM availability_hidden ah WHERE ah.kind='show' AND ah.from_seq<=? AND ah.to_seq>? AND ah.rating_key=t.show_key"+probeLimit+")"))
 			args = append(args, f.HiddenShowSeq, f.HiddenShowSeq)
 		}
 		if f.Type == core.TypeEpisode && f.HiddenEpisodeSeq != 0 {
@@ -1178,7 +1389,7 @@ func (c *Catalog) browseConditions(f core.Filter, membershipOnly bool, tier brow
 					args = append(args, key)
 				}
 			}
-			conds = append(conds, c.orPlaybackPin("t", clause))
+			conds = append(conds, c.orPlaybackPin(ctx, "t", clause))
 		}
 	}
 	iptvOnly := len(f.CatalogueSources) > 0 && !slices.ContainsFunc(f.CatalogueSources, func(source string) bool {
@@ -1239,18 +1450,18 @@ func (c *Catalog) browseConditions(f core.Filter, membershipOnly bool, tier brow
 	}
 	if f.RuleVisibility != "" {
 		if f.ApplyCanonicalInPreview {
-			if policy := c.libraryViewerPolicy(f, f.CatalogViewerID, false); policy != nil {
+			if policy := c.libraryViewerPolicy(ctx, f, f.CatalogViewerID, false); policy != nil {
 				clause, a := c.policySQLShownMode(f, policy, probeMembership)
 				conds = append(conds, clause)
 				args = append(args, a...)
 			}
 		}
 		if f.RuleVisibility != "all" {
-			policy, err := c.compileLibraryRulesModeForViewer(f.PreviewRules, f.PreviewFallback, false, f.CatalogViewerID)
+			policy, err := c.compileLibraryRulesModeForViewer(ctx, f.PreviewRules, f.PreviewFallback, false, f.CatalogViewerID)
 			if err != nil {
 				return nil, nil, err
 			}
-			previewPol := c.libraryBrowsePolicy(f, policy).ForDialect(store.DialectOf(c.db))
+			previewPol := c.libraryBrowsePolicy(ctx, f, policy).ForDialect(store.DialectOf(c.db))
 			if probeMembership {
 				previewPol = previewPol.ForProbe()
 			}
@@ -1262,16 +1473,16 @@ func (c *Catalog) browseConditions(f core.Filter, membershipOnly bool, tier brow
 			args = append(args, values...)
 		}
 	} else if !membershipOnly && !f.CatalogCandidates {
-		rules, ruleArgs := c.browseViewerRulesMode(f, probeMembership)
+		rules, ruleArgs := c.browseViewerRulesMode(ctx, f, probeMembership)
 		conds = append(conds, rules...)
 		args = append(args, ruleArgs...)
 	}
 	if len(f.ExtraRules) > 0 || f.ExtraFallback != "" {
-		extra, err := c.compileLibraryRulesModeForViewer(f.ExtraRules, f.ExtraFallback, membershipOnly, f.CatalogViewerID)
+		extra, err := c.compileLibraryRulesModeForViewer(ctx, f.ExtraRules, f.ExtraFallback, membershipOnly, f.CatalogViewerID)
 		if err != nil {
 			return nil, nil, err
 		}
-		extra = c.libraryBrowsePolicy(f, extra)
+		extra = c.libraryBrowsePolicy(ctx, f, extra)
 		if !extra.Passive() {
 			extraPol := extra.ForDialect(store.DialectOf(c.db))
 			if probeMembership {
@@ -1283,11 +1494,11 @@ func (c *Catalog) browseConditions(f core.Filter, membershipOnly bool, tier brow
 		}
 	}
 	if len(f.TabRules) > 0 || f.TabFallback != "" {
-		tabPolicy, err := c.compileLibraryRulesModeForViewer(f.TabRules, f.TabFallback, membershipOnly, f.CatalogViewerID)
+		tabPolicy, err := c.compileLibraryRulesModeForViewer(ctx, f.TabRules, f.TabFallback, membershipOnly, f.CatalogViewerID)
 		if err != nil {
 			return nil, nil, err
 		}
-		tabPolicy = c.libraryBrowsePolicy(f, tabPolicy)
+		tabPolicy = c.libraryBrowsePolicy(ctx, f, tabPolicy)
 		if !tabPolicy.Passive() {
 			tabPol := tabPolicy.ForDialect(store.DialectOf(c.db))
 			if probeMembership {
@@ -1301,35 +1512,31 @@ func (c *Catalog) browseConditions(f core.Filter, membershipOnly bool, tier brow
 	// Rule browsing gates like everything else: its totals must match the
 	// titles queryTitles hands back, which never include ungated movies.
 	if !owned && !iptvOnly && !membershipOnly && cfg.ReleaseMode == config.ModeDigital && (f.SearchVisibility || !(f.DigitalDiscovery && f.HiddenMovieSeq != 0)) {
-		gateSQL := homeReleaseSQL("t")
+		// Bind in the order the placeholders appear: IPTV members, the
+		// upcoming-movie window, then the shared home-release rule.
+		gateSQL, gateArgs := homeReleaseSQL("t", c.now(), cfg.HomeReleaseOffsetDays)
 		if cfg.ShowUpcomingMovies {
 			gateSQL = "(t.type='movie' AND t.release_known=1 AND t.released_ts>? OR (" + gateSQL + "))"
-			args = append(args, nowTS)
+			gateArgs = append([]any{nowTS}, gateArgs...)
 		}
 		if len(iptvMatches) > 0 {
 			gateSQL = "(" + strings.Join(iptvMatches, " OR ") + " OR (" + gateSQL + "))"
-			args = append(args, iptvMatchArgs...)
+			gateArgs = append(append([]any{}, iptvMatchArgs...), gateArgs...)
 		}
-		conds = append(conds, c.orPlaybackPin("t", gateSQL))
-		args = append(args, homeReleaseCutoff(c.now()), homeReleaseDeadline(c.now(), cfg.HomeReleaseOffsetDays))
+		conds = append(conds, c.orPlaybackPin(ctx, "t", gateSQL))
+		args = append(args, gateArgs...)
 	}
 	if !owned && !iptvOnly && f.DigitalDiscovery && f.HiddenMovieSeq == 0 {
-		// Digital discovery also admits movies by cinema age or a matching
-		// home release. Local, IPTV VOD, and upcoming movies can bypass it.
-		digital, digitalArgs := digitalEvidenceSQL("t", f, c.now())
-		if len(f.AvailabilityKeepKeys) > 0 {
-			digital += " OR t.key IN (" + placeholders(len(f.AvailabilityKeepKeys)) + ")"
-		}
+		// Viewer discovery admits digital-mode movies by the catalogue's own
+		// home-release rule. Local, IPTV VOD, upcoming and playing movies
+		// bypass it, as they do in the availability service.
+		digital, digitalArgs := c.digitalDiscoverySQL("t", f, c.now(), nowTS)
 		if len(iptvMatches) > 0 {
-			digital += " OR " + strings.Join(iptvMatches, " OR ")
+			digital = "(" + digital + " OR " + strings.Join(iptvMatches, " OR ") + ")"
+			digitalArgs = append(digitalArgs, iptvMatchArgs...)
 		}
-		conds = append(conds, c.orPlaybackPin("t", "(t.type<>'movie' OR t.manual_type<>'' OR (t.key>=? AND t.key<?) OR (t.release_known=1 AND t.released_ts>? AND ?<>0) OR ("+digital+"))"))
-		args = append(args, int64(core.LocalKey(0)), int64(core.LocalKey(0))+1000000000000000, nowTS, flagInt(c.config().ShowUpcomingMovies))
+		conds = append(conds, c.orPlaybackPin(ctx, "t", digital))
 		args = append(args, digitalArgs...)
-		for _, key := range f.AvailabilityKeepKeys {
-			args = append(args, key)
-		}
-		args = append(args, iptvMatchArgs...)
 	}
 	if f.ManualLibraryID != 0 && !hasRestrictedCatalogueSources(f.CatalogueSources) {
 		conds = append(conds, manualLibraryPredicate)
@@ -1350,12 +1557,20 @@ func (c *Catalog) browseConditions(f core.Filter, membershipOnly bool, tier brow
 			memberKey = "t.show_key"
 		}
 		clause := memberKey + " IN (SELECT lcm.key" + sourceMembers + ")"
-		if localSource != "" && !probeMembership {
-			clause = c.keySubqueryCondition("t.key", "SELECT lcm.key"+sourceMembers)
-		}
-		if probeMembership || arrSource != "" {
-			// Probe the candidate's membership through (source_id, key).
-			clause = "EXISTS (SELECT 1" + sourceMembers + " AND lcm.key=" + memberKey + probeLimit + ")"
+		postgresLocal := localSource != "" && store.DialectOf(c.db) == store.Postgres
+		switch {
+		case probeMembership, postgresLocal && f.Person > 0 && len(f.Credits) == 0:
+			// A key or credit lookup supplies candidates. Keep membership
+			// correlated so PostgreSQL probes (source_id, key) for each title.
+			clause = "EXISTS (SELECT 1" + sourceMembers + " AND lcm.key=" + memberKey + " LIMIT 1 OFFSET 0)"
+		case arrSource != "":
+			clause = "EXISTS (SELECT 1" + sourceMembers + " AND lcm.key=" + memberKey + ")"
+		case postgresLocal:
+			// A general listing needs the source's keys, including titles
+			// outside the browsable mirror. Read them in primary-key order
+			// within this one source and keep the array usable as a title
+			// index condition, including inside a library union.
+			clause = c.keySubqueryCondition(memberKey, "SELECT lcm.key"+sourceMembers+" ORDER BY lcm.key")
 		}
 		if f.ManualLibraryID == 0 && slices.Contains(f.CatalogueSources, string(core.MetadataManual)) {
 			clause = "(" + clause + " OR t.manual_type<>'')"
@@ -1641,13 +1856,13 @@ func (c *Catalog) browseConditions(f core.Filter, membershipOnly bool, tier brow
 			args = append(args, id)
 		}
 	}
-	if f.Person > 0 && len(f.Credits) == 0 {
+	if includePerson && f.Person > 0 && len(f.Credits) == 0 {
 		if probeMembership {
 			conds = append(conds, `EXISTS (SELECT 1 FROM catalog_credits cc WHERE cc.key=t.key AND cc.person_tmdb=? LIMIT 1 OFFSET 0)`)
 		} else {
 			// IN, not a correlated EXISTS: a person's few titles drive the
 			// query by key instead of a walk over every browsable title.
-			conds = append(conds, `t.key IN (SELECT key FROM catalog_credits WHERE person_tmdb=?)`)
+			conds = append(conds, browsePersonSQL)
 		}
 		args = append(args, f.Person)
 	}
@@ -1819,17 +2034,17 @@ func (c *Catalog) browseConditions(f core.Filter, membershipOnly bool, tier brow
 	if !owned && !membershipOnly && !f.SearchVisibility && f.RuleVisibility == "" {
 		// The unary plus keeps "released by now" (nearly every title) from
 		// steering the plan: without planner statistics SQLite took it as a
-		// selective range on catalog_titles_type_browse_count and sorted the
+		// selective range on the release index and sorted the
 		// whole type for every sorted page instead of walking its sort index.
 		if cfg.ShowUpcomingMovies {
-			conds = append(conds, c.orPlaybackPin("t", "t.release_known=1 AND (t.type='movie' OR +t.released_ts<=?)"))
+			conds = append(conds, c.orPlaybackPin(ctx, "t", "t.release_known=1 AND (t.type='movie' OR +t.released_ts<=?)"))
 		} else {
-			conds = append(conds, c.orPlaybackPin("t", "t.release_known=1 AND +t.released_ts<=?"))
+			conds = append(conds, c.orPlaybackPin(ctx, "t", "t.release_known=1 AND +t.released_ts<=?"))
 		}
 		args = append(args, nowTS)
 	}
 	if f.Group != nil {
-		clause, values, err := c.compileBrowseGroup(f.Group, "t", 0, f.Type)
+		clause, values, err := c.compileBrowseGroup(ctx, f.Group, "t", 0, f.Type)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -1839,12 +2054,12 @@ func (c *Catalog) browseConditions(f core.Filter, membershipOnly bool, tier brow
 	return conds, args, nil
 }
 
-func (c *Catalog) browseViewerRules(f core.Filter) ([]string, []any) {
-	return c.browseViewerRulesMode(f, false)
+func (c *Catalog) browseViewerRules(ctx context.Context, f core.Filter) ([]string, []any) {
+	return c.browseViewerRulesMode(ctx, f, false)
 }
 
-func (c *Catalog) browseViewerRulesMode(f core.Filter, probe bool) ([]string, []any) {
-	policy := c.libraryViewerPolicy(f, f.CatalogViewerID, f.SearchVisibility)
+func (c *Catalog) browseViewerRulesMode(ctx context.Context, f core.Filter, probe bool) ([]string, []any) {
+	policy := c.libraryViewerPolicy(ctx, f, f.CatalogViewerID, f.SearchVisibility)
 	if policy == nil {
 		return nil, nil
 	}
@@ -2039,10 +2254,10 @@ func (c *Catalog) matchTitleKeys(ctx context.Context, db *sql.DB, f core.Filter)
 	switch {
 	case localLibrarySource(f) != "" && f.Type == core.TypeEpisode:
 		query = "SELECT e.key FROM catalog_titles e JOIN catalog_titles t ON t.key=e.show_key WHERE "
-		where, args, err = c.storedEpisodesWhere(f)
+		where, args, err = c.storedEpisodesWhere(ctx, f)
 	case localLibrarySource(f) != "" && f.Type == core.TypeSeason:
 		query = "SELECT s.key FROM catalog_titles s WHERE "
-		where, args, err = c.storedSeasonsWhere(f, true)
+		where, args, err = c.storedSeasonsWhere(ctx, f, true)
 	default:
 		if store.DialectOf(c.db) == store.SQLite {
 			// This path always has an explicit key set. In particular,
@@ -2050,7 +2265,7 @@ func (c *Catalog) matchTitleKeys(ctx context.Context, db *sql.DB, f core.Filter)
 			// read a type or library range before checking membership.
 			query = "SELECT t.key FROM catalog_titles t NOT INDEXED WHERE "
 		}
-		where, args, err = c.browseWhere(f)
+		where, args, err = c.browseWhere(ctx, f)
 	}
 	if err != nil {
 		return nil, err
@@ -2089,6 +2304,9 @@ func (c *Catalog) FacetFilter(ctx context.Context, f core.Filter, facet string) 
 		values, _, err := c.jumpTally(ctx, f)
 		return values, err
 	}
+	if (facet == "genre" || facet == "studioAll") && !core.IndexedFacetReads(ctx) && c.cacheableLabelledFacet(f) {
+		return c.labelledFacet(ctx, f, facet)
+	}
 	gen := c.writeGen.Load()
 	minBucket := c.minuteBucket()
 	fkey := c.facetCacheKey(f, facet)
@@ -2105,7 +2323,7 @@ func (c *Catalog) FacetFilter(ctx context.Context, f core.Filter, facet string) 
 		return append([]core.FacetValue(nil), ent.vals...), nil
 	}
 	if core.IndexedFacetReads(ctx) {
-		base, args, err := c.browseWhere(f)
+		base, args, err := c.browseWhere(ctx, f)
 		if err != nil {
 			return nil, err
 		}
@@ -2166,16 +2384,16 @@ func (c *Catalog) FacetFilter(ctx context.Context, f core.Filter, facet string) 
 }
 
 // storedChildJumpSQL uses the same SQL membership as stored child browse.
-func (c *Catalog) storedChildJumpSQL(f core.Filter) (string, []any, error) {
+func (c *Catalog) storedChildJumpSQL(ctx context.Context, f core.Filter) (string, []any, error) {
 	alias := "e"
 	var where string
 	var args []any
 	var err error
 	if f.Type == core.TypeSeason {
 		alias = "s"
-		where, args, err = c.storedSeasonsWhere(f, false)
+		where, args, err = c.storedSeasonsWhere(ctx, f, false)
 	} else {
-		where, args, err = c.storedEpisodesProbeWhere(f)
+		where, args, err = c.storedEpisodesProbeWhere(ctx, f)
 	}
 	if err != nil {
 		return "", nil, err
@@ -2265,12 +2483,12 @@ func (c *Catalog) countFacet(ctx context.Context, f core.Filter, facet string) (
 	var tallied []core.FacetValue
 	if facet == "firstCharacter" && (f.Type == core.TypeSeason || f.Type == core.TypeEpisode) {
 		var err error
-		q, args, err = c.storedChildJumpSQL(f)
+		q, args, err = c.storedChildJumpSQL(ctx, f)
 		if err != nil {
 			return nil, err
 		}
 	} else {
-		base, values, err := c.browseWhere(f)
+		base, values, err := c.browseWhere(ctx, f)
 		if err != nil {
 			return nil, err
 		}
@@ -2375,7 +2593,7 @@ func (c *Catalog) mergedTypeKeys(ctx context.Context, where string, args []any, 
 	for _, typ := range []core.MediaType{core.TypeMovie, core.TypeShow} {
 		hint := c.browseIndexHint(q.Filter)
 		if q.Filter.LocalOnly && q.Sort == core.SortPopularity && len(q.SecondarySorts) == 0 && store.DialectOf(c.db) != store.Postgres && !consoleHasSparseCandidates(q.Filter) {
-			hint = c.indexHint("catalog_titles_console_pop_page")
+			hint = c.indexedBy("catalog_titles_console_pop_page")
 		}
 		rows, err := store.QueryRead(ctx, c.sqliteCatalogueReader(ctx), `SELECT t.key, `+col+` FROM catalog_titles t`+hint+` WHERE `+where+` AND t.type=? ORDER BY `+order+", t.key ASC"+` LIMIT ?`, append(append([]any{}, args...), string(typ), offset+limit)...)
 		if err != nil {
@@ -2505,16 +2723,7 @@ func (c *Catalog) rankPageQuery(ctx context.Context, q core.BrowseQuery, pageWhe
 // in popularity order, with LIMIT ? OFFSET ? placeholders after where's
 // arguments. dir is the rk direction.
 func (c *Catalog) rankKeysQuery(ctx context.Context, q core.BrowseQuery, where string, typ core.MediaType) (string, string, bool) {
-	if !c.rankReady.Load() || q.SortLastViewed || len(q.SecondarySorts) > 0 {
-		return "", "", false
-	}
-	if q.Sort != core.SortPopularity && q.Sort != "" {
-		return "", "", false
-	}
-	if typ != core.TypeMovie && typ != core.TypeShow {
-		return "", "", false
-	}
-	if consoleHasSparseCandidates(q.Filter) {
+	if !c.canRankPage(q, typ) {
 		return "", "", false
 	}
 	// Upcoming movies are listed without being browsable: walk every movie
@@ -2531,7 +2740,7 @@ func (c *Catalog) rankKeysQuery(ctx context.Context, q core.BrowseQuery, where s
 	// deep pages cost what the first one does.
 	if q.AfterKey > 0 {
 		var rk float64
-		if err := store.ScanRead(ctx, c.sqliteCatalogueReader(ctx), `SELECT rk FROM catalog_rank WHERE key=?`, []any{int64(q.AfterKey)}, &rk); err != nil {
+		if err := store.ScanRead(ctx, c.sqliteCatalogueReader(ctx), rankByKey, []any{int64(q.AfterKey)}, &rk); err != nil {
 			return "", "", false
 		}
 		op := ">"
@@ -2548,15 +2757,21 @@ func (c *Catalog) rankKeysQuery(ctx context.Context, q core.BrowseQuery, where s
 	// When every column the filter reads is a rank column, the filter runs
 	// on the rank alone (no title row is read until the page's own).
 	if rankOnly(where) && !upcoming {
-		return `SELECT t.key AS page_key, t.rk AS page_rk FROM catalog_rank t WHERE t.type='` + string(typ) + `' AND ` + where +
+		return `SELECT t.key AS page_key, CAST(t.rk AS DOUBLE PRECISION) AS page_rk FROM catalog_rank t WHERE t.type='` + string(typ) + `' AND ` + where +
 			` ORDER BY t.rk ` + dir + `, t.key ASC LIMIT ? OFFSET ?`, dir, true
 	}
 	driver := " AND r.browsable=1"
 	if upcoming || localLibrarySource(q.Filter) != "" {
 		driver = ""
 	}
-	return `SELECT r.key AS page_key, r.rk AS page_rk FROM catalog_rank r` + c.orderedJoin() + `catalog_titles t ON t.key=r.key WHERE r.type='` + string(typ) + `'` + driver + ` AND r.adult=0 AND ` + where +
+	return `SELECT r.key AS page_key, CAST(r.rk AS DOUBLE PRECISION) AS page_rk FROM catalog_rank r` + c.orderedJoin() + `catalog_titles t ON t.key=r.key WHERE r.type='` + string(typ) + `'` + driver + ` AND r.adult=0 AND ` + where +
 		` ORDER BY r.rk ` + dir + `, r.key ASC LIMIT ? OFFSET ?`, dir, true
+}
+
+func (c *Catalog) canRankPage(q core.BrowseQuery, typ core.MediaType) bool {
+	return c.rankReady.Load() && !q.SortLastViewed && len(q.SecondarySorts) == 0 &&
+		(q.Sort == core.SortPopularity || q.Sort == "") && (typ == core.TypeMovie || typ == core.TypeShow) &&
+		!consoleHasSparseCandidates(q.Filter)
 }
 
 // rankMergedKeys is a movies-and-series popularity page from each type's

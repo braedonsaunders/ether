@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"sync/atomic"
 	"time"
@@ -20,6 +21,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/playback"
 	"github.com/braedonsaunders/ether/internal/releaseparse"
 	"github.com/braedonsaunders/ether/internal/resolver"
+	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/trackprefs"
 	"github.com/braedonsaunders/ether/internal/transcode"
 )
@@ -58,6 +60,7 @@ func (a *App) buildPlayback(ctx context.Context, cfg config.Config) error {
 		CheckResolution: a.checkReleaseResolution,
 		AddonSecrets:    a.deliveryProtectedAddonData,
 		AugmentMedia:    a.enrichSubtitles,
+		OnDetailTracks:  a.prepareDetailTracks,
 		NativeProbe: func(ctx context.Context, src core.MediaSource) (*core.MediaInfo, error) {
 			return transcode.ProbeSource(ctx, src, src.Size())
 		},
@@ -155,7 +158,7 @@ func (a *App) buildPlayback(ctx context.Context, cfg config.Config) error {
 		Events:             a.eventBus,
 		EnrichEventContext: a.enrichPlaybackEventContext,
 		CachedMarkers:      a.cachedPlaybackMarkers,
-	}, cfg, playback.Options{EtherVersion: a.opts.Version, SessionSurface: sessionSurface, Now: parityClock(), DataDir: dataDir, PayloadReplayGrace: 5 * time.Second, VerifyNativeProbe: os.Getenv("ETHER_VERIFY_NATIVE_PROBE") == "1", TracePlayback: tracePlayback})
+	}, cfg, playback.Options{EtherVersion: a.opts.Version, SessionSurface: sessionSurface, Now: parityClock(), DataDir: dataDir, PayloadReplayGrace: 5 * time.Second, VerifyNativeProbe: os.Getenv("ETHER_VERIFY_NATIVE_PROBE") == "1", TracePlayback: tracePlayback, Listen: a.opts.fixtureListen})
 	if err != nil {
 		return fmt.Errorf("playback: %w", err)
 	}
@@ -297,11 +300,19 @@ func (a *App) buildEncoder(ctx context.Context, cfg config.Config) error {
 	if a.opts.FixtureTranscoder == nil {
 		var tcPtr atomic.Pointer[transcode.Manager]
 		var tc *transcode.Manager
-		tc, err = transcode.New(cfg.Transcode, log, transcode.WithMemoryCache(a.memoryCache), transcode.WithPauseRetention(cfg.Server.PausedStreamRetention()), transcode.WithEvents(a.eventBus), transcode.WithDecodeStore(a.db), transcode.WithCapabilityIdentity(a.clusterNodeID(), a.opts.Version), transcode.WithRuntimeDir(filepath.Join(dataDir, "tools")), transcode.WithTracePlayback(tracePlayback), transcode.WithCPULoad(a.transcodeCPUPercent), transcode.WithOnChange(func() {
+		tc, err = transcode.New(cfg.Transcode, log, transcode.WithMemoryCache(a.memoryCache), transcode.WithPauseRetention(cfg.Server.PausedStreamRetention()), transcode.WithEvents(a.eventBus), transcode.WithDecodeStore(a.db), transcode.WithCapabilityIdentity(a.clusterNodeID(), a.opts.Version), transcode.WithHardwareCapabilityCache(transcode.CapabilityCachePath(dataDir, "hardware.json")), transcode.WithRuntimeDir(filepath.Join(dataDir, "tools")), transcode.WithTracePlayback(tracePlayback), transcode.WithCPULoad(a.transcodeCPUPercent), transcode.WithDeferredDetection(), transcode.WithOnChange(func() {
 			if cur := tcPtr.Load(); cur != nil && a.subtitles != nil {
 				a.subtitles.SetFFmpeg(cur.FFmpegPath())
 			}
 			a.publishDashboard()
+		}), transcode.WithHardwareProbeIdle(func() bool {
+			p := ownerPlayback{Playback: a.playback, app: a}
+			return !slices.ContainsFunc(p.localSessions(), core.SessionCountsForLimit)
+		}), transcode.WithChannelCheckReady(func() bool {
+			// A database upgrade keeps the processor and disk busy for a while. One
+			// that no longer moves does not, and must not hold the check back forever.
+			upgrade := store.OnlineUpgrade(context.Background(), a.db)
+			return !upgrade.Pending() || upgrade.Stalled > 0
 		}), transcode.WithSubtitleOpener(a.openTranscodeSubtitle), transcode.WithEncoderObserver(func(sessionID string, started bool, excerpt string) {
 			if !started && excerpt != "" {
 				a.observePlayTimeline(playback.TimelineEvent{
@@ -360,6 +371,14 @@ func (a *App) buildEncoder(ctx context.Context, cfg config.Config) error {
 			tcPtr.Store(tc)
 			a.transcoder = tc
 			a.closers = append(a.closers, a.shutdownCloser("transcodes and FFmpeg", "plays", func() { _ = tc.Close() }))
+			// Validate saved hardware once the server listens. Playback uses
+			// the saved result or the software route while the worker checks it.
+			go func() {
+				if a.listening.wait(ctx) {
+					tc.StartHardwareDetection()
+					tc.StartChannelCheck(ctx, transcode.CapabilityCachePath(dataDir, "channel-capability.json"))
+				}
+			}()
 		}
 	}
 

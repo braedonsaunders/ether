@@ -11,113 +11,15 @@ import (
 	"time"
 )
 
-func TestValidateNodeName(t *testing.T) {
-	valid := []struct {
-		in   string
-		want string
-	}{
-		{"alpha", "alpha"},
-		{"  living-room  ", "living-room"},
-		{"node_01.west", "node_01.west"},
-		{strings.Repeat("a", MaxNodeNameLen), strings.Repeat("a", MaxNodeNameLen)},
-	}
-	for _, tc := range valid {
-		got, err := ValidateNodeName(tc.in)
-		if err != nil || got != tc.want {
-			t.Fatalf("ValidateNodeName(%q) = (%q, %v), want (%q, nil)", tc.in, got, err, tc.want)
-		}
-	}
-
-	invalid := []string{
-		"",
-		"   ",
-		"\t\n",
-		strings.Repeat("x", MaxNodeNameLen+1),
-		"bad\x00name",
-		"bad\nname",
-		"bad\rname",
-		"bad\tname",
-		"bad\x1bname",
-		"bad\x7fname",
-	}
-	for _, in := range invalid {
-		if got, err := ValidateNodeName(in); err == nil {
-			t.Fatalf("ValidateNodeName(%q) = %q, want error", in, got)
-		}
-	}
-}
-
-func TestSaveIdentityNamePreservesNodeID(t *testing.T) {
-	t.Setenv(EnvNodeName, "")
-
-	dir := t.TempDir()
-	first, err := LoadIdentity(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	updated, err := SaveIdentityName(dir, "  studio-node  ")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if updated.NodeID != first.NodeID || updated.Name != "studio-node" {
-		t.Fatalf("SaveIdentityName = %+v, want NodeID=%q Name=%q", updated, first.NodeID, "studio-node")
-	}
-	reloaded, err := LoadIdentity(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if reloaded.NodeID != first.NodeID || reloaded.Name != "studio-node" {
-		t.Fatalf("reloaded = %+v, want NodeID=%q Name=%q", reloaded, first.NodeID, "studio-node")
-	}
-
-	// Invalid names must fail without disturbing node.json.
-	if _, err := SaveIdentityName(dir, "   "); err == nil {
-		t.Fatal("empty name should fail")
-	}
-	if _, err := SaveIdentityName(dir, "line\nbreak"); err == nil {
-		t.Fatal("control character should fail")
-	}
-	still, err := LoadIdentity(dir)
-	if err != nil || still.NodeID != first.NodeID || still.Name != "studio-node" {
-		t.Fatalf("identity changed after invalid save: %+v err=%v", still, err)
-	}
-
-	// Missing node.json creates a new NodeID and saves the name.
-	freshDir := t.TempDir()
-	created, err := SaveIdentityName(freshDir, "edge-1")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(created.NodeID) != 32 || created.Name != "edge-1" {
-		t.Fatalf("fresh SaveIdentityName = %+v", created)
-	}
-
-	// Corrupt node.json must not be silently replaced.
-	corruptDir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(corruptDir, NodeFile), []byte("{corrupt"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := SaveIdentityName(corruptDir, "valid-name"); err == nil {
-		t.Fatal("corrupt node.json must fail SaveIdentityName")
-	}
-}
-
 func TestLoadIdentityEnvNodeNameOverride(t *testing.T) {
 	t.Setenv(EnvNodeName, "")
-	if EnvNodeNameLocked() {
-		t.Fatal("EnvNodeNameLocked should be false when env var is empty")
-	}
-
 	dir := t.TempDir()
-	saved, err := SaveIdentityName(dir, "disk-name")
-	if err != nil {
+	saved := Identity{NodeID: newID(), Name: "disk-name"}
+	if err := writeIdentity(filepath.Join(dir, NodeFile), saved); err != nil {
 		t.Fatal(err)
 	}
 
 	t.Setenv(EnvNodeName, "  env-node  ")
-	if !EnvNodeNameLocked() {
-		t.Fatal("EnvNodeNameLocked should be true when env var is set")
-	}
 	id, err := LoadIdentity(dir)
 	if err != nil {
 		t.Fatal(err)

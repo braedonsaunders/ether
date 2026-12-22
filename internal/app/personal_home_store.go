@@ -74,6 +74,46 @@ func (p personalHomeDisk) LoadPersonalHome(ctx context.Context, protocol string,
 	return []byte(body), nil
 }
 
+// LoadPersonalHomes reads several viewers' saved lists in one statement, for
+// a page of viewers. Viewers with nothing saved are absent from the result.
+func (p personalHomeDisk) LoadPersonalHomes(ctx context.Context, protocol string, viewerIDs []int64, config string) (map[int64][]byte, error) {
+	out := make(map[int64][]byte, len(viewerIDs))
+	if p.app == nil || p.app.db == nil {
+		return out, nil
+	}
+	stored := make([]int64, 0, len(viewerIDs))
+	for _, id := range viewerIDs {
+		if q := p.app.personalHomeWrites; q != nil {
+			if pending, ok := q.Pending(homeDiskKey(protocol, id, config)); ok {
+				if pending.config == config {
+					out[id] = []byte(pending.body)
+				}
+				continue
+			}
+		}
+		stored = append(stored, id)
+	}
+	if len(stored) == 0 {
+		return out, nil
+	}
+	wanted, arg := store.IntegerKeyRows(store.DialectOf(p.app.db), stored)
+	rows, err := p.app.db.QueryContext(ctx, `SELECT viewer_id, body FROM mediabrowser_personal_home
+WHERE protocol=? AND config=? AND viewer_id IN (`+wanted+`)`, protocol, config, arg)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id int64
+		var body string
+		if err := rows.Scan(&id, &body); err != nil {
+			return nil, err
+		}
+		out[id] = []byte(body)
+	}
+	return out, rows.Err()
+}
+
 func (p personalHomeDisk) SavePersonalHome(ctx context.Context, protocol string, viewerID int64, config string, body []byte) error {
 	if p.app == nil || p.app.db == nil {
 		return nil

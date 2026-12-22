@@ -2,6 +2,7 @@
 package frontend
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -315,11 +316,21 @@ type PluginLibraryRowsReader interface {
 	PluginLibraryRows(ctx context.Context, viewer *core.Viewer, device core.Device, viewID, tab string) (PluginShelfRows, error)
 }
 
+// PluginLibraryRetainedRowsReader serves a bounded catalogue prefix while a
+// protocol starts the ordinary library rows build separately.
+type PluginLibraryRetainedRowsReader interface {
+	PluginLibraryRetainedRows(ctx context.Context, viewer *core.Viewer, device core.Device, viewID, tab string) (PluginShelfRows, error)
+}
+
 // PluginShelfRows carries scan completeness even if layout omitted an
 // incomplete or empty row.
 type PluginShelfRows struct {
 	Rows          []Row
 	ScanTruncated bool
+	// Pending means deferred catalogue work can change these rows.
+	Pending bool
+	// Retained means the current policy admitted saved candidates while pending.
+	Retained bool
 }
 
 // RowEntryKind identifies a neutral entry independently of wire formats.
@@ -908,14 +919,38 @@ type PrerollRequest = core.PrerollRequest
 type PrerollClip = core.PrerollClip
 type PrerollPlay = core.PrerollPlay
 
-// PrerollMediaInfo is the converted clip's media info (H.264 High, AAC stereo,
-// faststart MP4).
+// PrerollMediaInfo is the converted clip's media info: the stream
+// description stored with the converted file, else what conversion
+// guarantees with the measured size, duration, bitrate and picture size
+// stored at publication. prerolls.convertArgs encodes every clip with
+// libx264 -profile:v high -level:v 4.1 from yuv420p (8-bit 4:2:0), native
+// AAC (LC) -ac 2 -ar 48000, and -movflags +faststart into MP4. The frame
+// rate and the stream bitrates follow the source, so they are left out.
 func PrerollMediaInfo(clip PrerollClip) MediaInfo {
+	if clip.Info != nil && clip.Info.Video() != nil {
+		info := *clip.Info
+		info.Streams = slices.Clone(clip.Info.Streams)
+		info.Estimated = false
+		info.Container = cmp.Or(info.Container, "mp4")
+		if info.Duration <= 0 {
+			info.Duration = clip.Duration
+		}
+		if info.Size <= 0 {
+			info.Size = clip.Size
+		}
+		if info.BitrateKbps <= 0 {
+			info.BitrateKbps = clip.BitrateKbps
+		}
+		return info
+	}
+	faststart := true
 	return MediaInfo{
 		Container: "mp4", Duration: clip.Duration, Size: clip.Size, BitrateKbps: clip.BitrateKbps,
+		OptimizedForStreaming: &faststart,
 		Streams: []StreamInfo{
-			{Index: 0, Type: "video", Codec: "h264", Profile: "high", Width: clip.Width, Height: clip.Height, PixelFormat: "yuv420p", Default: true},
-			{Index: 1, Type: "audio", Codec: "aac", Profile: "lc", Channels: 2, SampleRate: 48000, Default: true},
+			{Index: 0, Type: "video", Codec: "h264", Profile: "high", Level: 41, BitDepth: 8, PixelFormat: "yuv420p",
+				Width: clip.Width, Height: clip.Height, Default: true},
+			{Index: 1, Type: "audio", Codec: "aac", Profile: "lc", Channels: 2, ChannelLayout: "stereo", SampleRate: 48000, Default: true},
 		},
 	}
 }
@@ -945,6 +980,9 @@ type SubtitleOffer struct {
 	Downloads                                        int
 	Rating                                           float64
 	HearingImpaired, Forced, HashMatch, AITranslated bool
+	// MachineTranslated is OpenSubtitles' machine_translated flag, kept
+	// apart from AITranslated as Jellyfin reports both.
+	MachineTranslated bool
 }
 
 // SubtitleCatalog searches and downloads sidecars. Download fetches only an
@@ -1006,6 +1044,8 @@ type SubtitleSearchOffer struct {
 	HearingImpaired bool
 	Forced          bool
 	PerfectMatch    bool // matched the playing file's hash or release
+	// MachineTranslated marks an AI or machine translation.
+	MachineTranslated bool
 }
 
 // SubtitleSidecarSearch is optionally implemented by Host.Subtitles: on-demand
@@ -1101,6 +1141,14 @@ type CollectionQuery struct {
 	IndexedOnly bool
 	// ExistsOnly stops after the first visible collection; Total is then 0 or 1.
 	ExistsOnly bool
+	// All lists every visible collection in one pass, ignoring Limit:
+	// collection specs are read together and visibility is evaluated once
+	// for the whole set, so the statements do not grow with the number of
+	// collections. For listings a client reads in full (a Stremio manifest).
+	All bool
+	// NamesOnly requests collection identities and names without artwork or
+	// display counts. A positive ChildCount may represent member presence.
+	NamesOnly bool
 	// NoTotal skips computing an exact total when the caller pages by cursor
 	// or limit+1 (e.g. Vela's continuation token).
 	NoTotal bool
@@ -1449,6 +1497,11 @@ type PlayIntent struct {
 	// position the source cannot honour is no choice: viewer rules pick.
 	AudioOrdinal    *int
 	SubtitleOrdinal *int
+	// AudioLanguage is the language a client picked from an unprobed
+	// version's list, where no track position exists yet. The opened source
+	// plays its best track in that language; without one, the normal
+	// preferences apply. An explicit track (AudioSet, AudioOrdinal) wins.
+	AudioLanguage   string `json:",omitempty"`
 	Position        time.Duration
 	ClientSessionID string
 	PlaybackID      string
@@ -1912,6 +1965,9 @@ type Event struct {
 	ActorViewerID int64
 	Item          core.RatingKey
 	SessionID     string
+	// PlaybackID identifies the underlying Vela playback or tune. It is
+	// independent of the public SessionID and carries no media authorization.
+	PlaybackID string `json:",omitempty"`
 	// SubjectKind and SubjectID identify non-title user data such as a
 	// favorite person, collection or channel. Item remains the title key.
 	SubjectKind     string
@@ -1992,10 +2048,19 @@ type SessionAccess struct {
 	Owner    bool
 	// Item scopes playback control when a client can reuse its session ID.
 	Item RatingKey
+	// DecisionStop identifies the binding matched by an explicit client
+	// stop. Generic session retirement leaves it unset.
+	DecisionStop *StoppedDecisionSource
 	// VisibleOnly restricts Sessions() to actively playing or explicitly
 	// paused sessions (for activity/device lists), hiding freshly opened
 	// Starting sessions before their first media byte.
 	VisibleOnly bool
+}
+
+// StoppedDecisionSource identifies a prepared source when the client stops it.
+type StoppedDecisionSource struct {
+	PlaybackID string
+	SourceID   string
 }
 
 // ScopedMedia serves a stream only to the authenticated device that owns it.
@@ -2008,12 +2073,14 @@ type ScopedMedia interface {
 type EventScope struct {
 	Viewer *core.Viewer
 	Owner  bool
+	// VelaPlaybackOnly selects Vela lifecycle events for Now Playing.
+	VelaPlaybackOnly bool
 	// CommandsOnly keeps unrelated events out of a playback control socket.
 	CommandsOnly bool
-	// EchoDeviceID opts a Silo event listener into device-level echo
-	// suppression. It does not subscribe the device to playback commands.
+	// EchoDeviceID suppresses user-data echoes from this device for this viewer.
+	// It does not subscribe the device to playback commands.
 	EchoDeviceID string
-	// Protocol suppresses this surface's own user-data invalidations.
+	// Protocol identifies the surface for echo suppression and command delivery.
 	Protocol Protocol
 	// SessionID selects the authenticated client session for targeted commands.
 	SessionID string
@@ -2087,6 +2154,14 @@ type SoftSubtitleServer interface {
 // It rechecks current policy without composing Home again.
 type RowReceiptIssuer interface {
 	IssueRowReceipts(context.Context, RowRequest, []Row) ([]Row, error)
+}
+
+// DeliveredRowReceiptIssuer records a server-observed exposure and issues the
+// private receipts the surface uses for later play attribution. Rows returned
+// with a recording error still have valid play receipts. ErrNotAvailable with
+// no rows lets the caller use the regular receipt and impression flow.
+type DeliveredRowReceiptIssuer interface {
+	IssueDeliveredRowReceipts(context.Context, RowRequest, []Row) ([]Row, error)
 }
 
 // NamedFacetLookup probes one exact facet name without listing facet values.

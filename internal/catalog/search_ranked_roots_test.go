@@ -1,14 +1,49 @@
 package catalog
 
 import (
+	"cmp"
 	"context"
 	"errors"
+	"fmt"
+	"slices"
 	"testing"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
 )
+
+func TestExactStoredRootOnlyAnswersForAdmittedViewer(t *testing.T) {
+	c := newChunkTestCatalog(t)
+	t.Cleanup(c.Close)
+	ctx := t.Context()
+	c.RunPostgresStoredLexicon(ctx)
+	movie := core.Title{
+		Key: core.MovieKey(6001), Type: core.TypeMovie, Title: "The Social Reckoning",
+		Released: c.now().Add(-30 * 24 * time.Hour), ContentRating: "R",
+	}
+	if err := c.upsertMany(ctx, []core.Title{movie}, upsertOpts{browsable: true, detail: true}); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, rating string
+		keys         []core.RatingKey
+		want         bool
+	}{
+		{name: "admitted", want: true},
+		{name: "rating ceiling", rating: "PG-13"},
+		{name: "library restriction", keys: []core.RatingKey{core.MovieKey(6002)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			viewer := &core.User{ID: 7, MaxContentRating: tc.rating}
+			scope := core.Filter{Type: core.TypeMovie, MaxContentRating: tc.rating, IncludeKeys: tc.keys}
+			found, err := c.hasExactStoredRoot(core.WithCatalogViewer(ctx, viewer), parseSearchQuery(movie.Title), []core.MediaType{core.TypeMovie}, []core.Filter{scope})
+			if err != nil || found != tc.want {
+				t.Fatalf("exact stored hit = %v, err = %v, want %v", found, err, tc.want)
+			}
+		})
+	}
+}
 
 func TestRankedRootsApplyEligibilityBeforeCut(t *testing.T) {
 	c := newChunkTestCatalog(t)
@@ -92,15 +127,7 @@ func TestStoredChildSearchSharesParentAdmissionAndSpecials(t *testing.T) {
 	}, upsertOpts{browsable: true, detail: true}); err != nil {
 		t.Fatal(err)
 	}
-	lexicon, err := c.loadChildSearchLexicon(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	names := lexicon.search("Fixture English", []core.MediaType{core.TypeEpisode}, false, nil, false)
-	if len(names) != 1 || names[0].Key != episode || names[0].NameRank != core.ExactTitleName {
-		t.Fatalf("English name keys = %v, want %v as an exact result", names, episode)
-	}
-	keys := append(names, core.TitleSearchKey{Key: special, Score: 1})
+	keys := []core.TitleSearchKey{{Key: episode, Score: 1, NameRank: core.ExactTitleName}, {Key: special, Score: 1}}
 	filter := core.Filter{Type: core.TypeEpisode, SearchRegularEpisodes: true}
 	page, err := c.readSearchRootPage(ctx, "Fixture English", keys, nil, []core.Filter{filter}, nil, core.SearchPageOrder{}, 0, 0, nil)
 	if err != nil || page.Total != 1 {
@@ -384,15 +411,33 @@ func TestStoredPostingsCompactFootprintAndDistinctSpellings(t *testing.T) {
 	if badSpellings != 0 {
 		t.Fatalf("spellings contain %d non-vocabulary entries", badSpellings)
 	}
+	// A word that leaves the vocabulary takes its spellings with it.
+	if err := c.upsertMany(ctx, []core.Title{{
+		Key:           triple,
+		Type:          core.TypeMovie,
+		Title:         "The Big Bang Theory",
+		OriginalTitle: "Big Bang Saga",
+		EnglishTitle:  "The Big Bang International",
+		Released:      released,
+	}}, upsertOpts{detail: true, browsable: true}); err != nil {
+		t.Fatal(err)
+	}
+	var gone, kept int
+	if err := c.db.QueryRowContext(ctx, `SELECT COUNT(CASE WHEN word='chronicles' THEN 1 END), COUNT(CASE WHEN word='international' THEN 1 END) FROM catalog_search_spellings`).Scan(&gone, &kept); err != nil {
+		t.Fatal(err)
+	}
+	if gone != 0 || kept == 0 {
+		t.Fatalf("spellings of a removed word = %d, of a kept word = %d; want 0 and some", gone, kept)
+	}
 }
 
-func TestStoredPostingsSkipWithinBandPopularityUpdatesAndCrossBands(t *testing.T) {
+func TestStoredPostingsSkipWithinRankPopularityUpdatesAndCrossRanks(t *testing.T) {
 	c := newChunkTestCatalog(t)
 	ctx := t.Context()
 	released := c.now().Add(-24 * time.Hour)
 	first, second := core.MovieKey(12501), core.MovieKey(12502)
-	if quantizeSearchImpactBand(10, 100) != quantizeSearchImpactBand(15, 100) {
-		t.Fatal("expected popularity 10 and 15 at 100 votes to share a quantized band")
+	if quantizeSearchImpactRank(10, 100) != quantizeSearchImpactRank(10.3, 100) || quantizeSearchImpactRank(10, 100) != quantizeSearchImpactRank(12, 100) {
+		t.Fatal("expected popularity 10, 10.3 and 12 at 100 votes to share a stored rank")
 	}
 	if err := c.upsertMany(ctx, []core.Title{
 		{Key: first, Type: core.TypeMovie, Title: "Supernova", Released: released, Popularity: 10, VoteCount: 100},
@@ -427,9 +472,9 @@ func TestStoredPostingsSkipWithinBandPopularityUpdatesAndCrossBands(t *testing.T
 	if _, err := c.db.ExecContext(ctx, tallySQL); err != nil {
 		t.Fatal(err)
 	}
-	// Within-band daily popularity update must perform zero posting writes while
-	// still flipping the live final tie-break order from catalog_titles.
-	if _, err := c.db.ExecContext(ctx, `UPDATE catalog_titles SET popularity=15 WHERE key=?`, first); err != nil {
+	// A daily popularity update within the stored rank performs zero
+	// posting writes. Titles of one rank are in key order.
+	if _, err := c.db.ExecContext(ctx, `UPDATE catalog_titles SET popularity=10.3 WHERE key=?`, first); err != nil {
 		t.Fatal(err)
 	}
 	var updates int
@@ -437,24 +482,24 @@ func TestStoredPostingsSkipWithinBandPopularityUpdatesAndCrossBands(t *testing.T
 		t.Fatal(err)
 	}
 	if updates != 0 {
-		t.Fatalf("within-band popularity update rewrote %d posting rows, want 0", updates)
+		t.Fatalf("within-rank popularity update rewrote %d posting rows, want 0", updates)
 	}
 	types := []core.MediaType{core.TypeMovie}
 	scope := []core.Filter{{Type: core.TypeMovie}}
 	page, _, err := c.StoredRootSearchPage(core.WithSearchLocalOnly(ctx), "supernova", types, scope, core.SearchPageOrder{}, 0, 10, nil, nil, nil, nil)
 	if err != nil || len(page.Items) != 2 || page.Items[0].Key != first || page.Items[1].Key != second {
-		t.Fatalf("live tie-break after within-band popularity change = %+v, error = %v", page, err)
+		t.Fatalf("key order within one rank = %+v, error = %v", page, err)
 	}
-	// Crossing an impact band updates stored band metadata cleanly.
+	// Crossing a rank (and a band) updates the stored rank and band.
 	if _, err := c.db.ExecContext(ctx, `UPDATE catalog_titles SET vote_count=50000, popularity=250 WHERE key=?`, second); err != nil {
 		t.Fatal(err)
 	}
-	var band int64
-	if err := c.db.QueryRowContext(ctx, `SELECT band FROM catalog_search_postings WHERE key=? AND gram='v:supernova'`, second).Scan(&band); err != nil {
+	var band, rank int64
+	if err := c.db.QueryRowContext(ctx, `SELECT band,impact FROM catalog_search_postings WHERE key=? AND gram='v:supernova'`, second).Scan(&band, &rank); err != nil {
 		t.Fatal(err)
 	}
-	if want := quantizeSearchImpactBand(250, 50000); band != want || updates != 0 && band <= quantizeSearchImpactBand(12, 100) {
-		t.Fatalf("band after crossing = %d, want %d", band, want)
+	if band != quantizeSearchImpactBand(250, 50000) || rank != quantizeSearchImpactRank(250, 50000) {
+		t.Fatalf("band, rank after crossing = %d, %d, want %d, %d", band, rank, quantizeSearchImpactBand(250, 50000), quantizeSearchImpactRank(250, 50000))
 	}
 }
 
@@ -501,5 +546,105 @@ func TestStoredSearchBTreePrefixAndRestrictedBigBangAdmission(t *testing.T) {
 		if item.Key == rMovie {
 			t.Fatalf("restricted viewer admitted R-rated movie %v", rMovie)
 		}
+	}
+}
+
+// Posting lists longer than one complete read are walked in their stored
+// impact order. The page still holds the most popular matches and the
+// total stays exact.
+func TestStoredSearchWalksLongPostingListsInImpactOrder(t *testing.T) {
+	c := newChunkTestCatalog(t)
+	ctx := t.Context()
+	released := c.now().Add(-72 * time.Hour)
+	var titles []core.Title
+	var popular []core.RatingKey
+	// Every list and range is longer than a complete read: v:star,
+	// v:starlight..v:stardust and n:star.. are all walked.
+	for i := range 3*storedPostingCompleteRead + 3 {
+		key := core.MovieKey(int64(20000 + i))
+		name := [...]string{"Star Over", "Starlight", "Stardust"}[i%3]
+		title := core.Title{Key: key, Type: core.TypeMovie, Title: fmt.Sprintf("%s %d", name, i), Released: released, Popularity: 0.5, VoteCount: 1}
+		if i%97 == 3 {
+			title.Popularity, title.VoteCount = 300+float64(i), 40000
+			popular = append(popular, key)
+		}
+		titles = append(titles, title)
+	}
+	if err := c.upsertMany(ctx, titles, upsertOpts{detail: true, browsable: true}); err != nil {
+		t.Fatal(err)
+	}
+	// Stored rank first, then key (renderRankedPostingRanks).
+	rank := map[core.RatingKey]int64{}
+	for _, title := range titles {
+		rank[title.Key] = quantizeSearchImpactRank(title.Popularity, title.VoteCount)
+	}
+	slices.SortStableFunc(popular, func(a, b core.RatingKey) int {
+		if rank[a] != rank[b] {
+			return cmp.Compare(rank[b], rank[a])
+		}
+		return cmp.Compare(a, b)
+	})
+	movies := []core.MediaType{core.TypeMovie}
+	page, _, err := c.StoredRootSearchPage(core.WithSearchLocalOnly(ctx), "star", movies, []core.Filter{{Type: core.TypeMovie}}, core.SearchPageOrder{}, 0, len(popular), nil, nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if page.Total != len(titles) {
+		t.Fatalf("total = %d, want %d", page.Total, len(titles))
+	}
+	var got []core.RatingKey
+	for _, item := range page.Items {
+		got = append(got, item.Key)
+	}
+	if !slices.Equal(got, popular) {
+		t.Fatalf("page = %v, want the popular matches %v in order", got, popular)
+	}
+}
+
+// A page is exact against the stored rank. A title whose name starts with the
+// word ranks above every title that only contains it, whatever its rank. The
+// best of the titles that contain the word reaches page 1 from behind more
+// than a window of titles in its popularity band with lower keys, and titles
+// of one rank follow in key order.
+func TestStoredSearchRanksBetterTierFromLowerRankBeyondWindow(t *testing.T) {
+	c := newChunkTestCatalog(t)
+	ctx := t.Context()
+	released := c.now().Add(-72 * time.Hour)
+	var titles []core.Title
+	for i := range 3*storedPostingCompleteRead + 3 {
+		titles = append(titles, core.Title{Key: core.MovieKey(int64(30000 + i)), Type: core.TypeMovie,
+			Title: fmt.Sprintf("Over Star %d", i), Released: released, Popularity: 19.5, VoteCount: 40000})
+	}
+	best := core.MovieKey(39998)
+	titles = append(titles, core.Title{Key: best, Type: core.TypeMovie, Title: "Over Star Best", Released: released, Popularity: 273, VoteCount: 40000})
+	unknown := core.MovieKey(39999)
+	titles = append(titles, core.Title{Key: unknown, Type: core.TypeMovie, Title: "Star Gazer", Released: released})
+	// The best title shares the others' band (the previous ranking's
+	// order) with a higher stored rank.
+	if quantizeSearchImpactBand(19.5, 40000) != 9 || quantizeSearchImpactBand(273, 40000) != 9 ||
+		quantizeSearchImpactRank(19.5, 40000) != 90 || quantizeSearchImpactRank(273, 40000) != 99 {
+		t.Fatal("fixture popularity does not give bands 9/9 and ranks 90/99")
+	}
+	if err := c.upsertMany(ctx, titles, upsertOpts{detail: true, browsable: true}); err != nil {
+		t.Fatal(err)
+	}
+	if !c.storedRankReady(ctx) {
+		t.Fatal("a new catalogue ranks by stored rank")
+	}
+	movies := []core.MediaType{core.TypeMovie}
+	page, _, err := c.StoredRootSearchPage(core.WithSearchLocalOnly(ctx), "star", movies, []core.Filter{{Type: core.TypeMovie}}, core.SearchPageOrder{}, 0, 4, nil, nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if page.Total != len(titles) {
+		t.Fatalf("total = %d, want %d", page.Total, len(titles))
+	}
+	var got []core.RatingKey
+	for _, item := range page.Items {
+		got = append(got, item.Key)
+	}
+	want := []core.RatingKey{unknown, best, core.MovieKey(30000), core.MovieKey(30001)}
+	if !slices.Equal(got, want) {
+		t.Fatalf("page = %v, want %v", got, want)
 	}
 }

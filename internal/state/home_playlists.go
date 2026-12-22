@@ -89,10 +89,19 @@ func (v playlistsView) HomePlaylistCards(ctx context.Context, userID int64, sect
 	pageArgs = append(pageArgs, limit, core.PluginKeyOffset, core.PluginKeyOffset)
 	base := strconv.FormatInt(playlistKeyBase, 10)
 	upper := strconv.FormatInt(playlistKeyUpper, 10)
-	// The page (at most limit playlists) drives the member summary: CROSS
-	// JOIN keeps SQLite from scanning every viewer's playlist items and
-	// probing the page with a bloom filter, which grew with the server's
-	// total playlist membership instead of the page.
+	// SQLite's CROSS JOIN keeps the page on the outside of the member loop.
+	// PostgreSQL can reorder that join and scan the whole member table. Keep
+	// the member lookup correlated to each page ID with OFFSET 0, and use
+	// position order so the (playlist_id, position) index can serve it.
+	membersFrom := `page p CROSS JOIN state_playlist_items i`
+	membersWhere := ` WHERE i.playlist_id=p.id`
+	if store.DialectOf(db) == store.Postgres {
+		membersFrom = `page p CROSS JOIN LATERAL (
+  SELECT item_id,rating_key FROM state_playlist_items
+  WHERE playlist_id=p.id ORDER BY position OFFSET 0
+ ) i`
+		membersWhere = ""
+	}
 	query := `WITH additions AS (
  SELECT p.*,` + playlistAdded + ` AS recency FROM state_playlists p WHERE p.user_id=?` + sectionFilter + `
  AND NOT EXISTS (SELECT 1 FROM state_watch w WHERE w.user_id=p.user_id AND w.rating_key=` + base + `+p.id)
@@ -107,8 +116,8 @@ func (v playlistsView) HomePlaylistCards(ctx context.Context, userID int64, sect
  SELECT p.id,COUNT(i.item_id) AS members,COALESCE(SUM(COALESCE(t.runtime_sec,part.duration_sec,(SELECT MAX(f.v_int) FROM plugin_item_fields f WHERE f.item_ref=pi.item_ref AND f.field IN ('duration','runtime','length')),0)),0) AS runtime,
   SUM(CASE WHEN part.seq IS NOT NULL OR pi.level IN ('track','part') THEN 1 ELSE 0 END) AS tracks,
   SUM(CASE WHEN part.seq IS NULL AND (pi.seq IS NULL OR pi.level NOT IN ('track','part')) THEN 1 ELSE 0 END) AS other
- FROM page p CROSS JOIN state_playlist_items i
- LEFT JOIN catalog_titles t ON t.key=i.rating_key` + pluginJoin + ` WHERE i.playlist_id=p.id GROUP BY p.id
+ FROM ` + membersFrom + `
+ LEFT JOIN catalog_titles t ON t.key=i.rating_key` + pluginJoin + membersWhere + ` GROUP BY p.id
  )
  SELECT p.id,p.title,p.smart,p.updated_at,p.smart_uri,p.guid,p.summary,p.added_at,p.title_sort,p.poster_tag,
  COALESCE(s.members,0),CAST(ROUND(COALESCE(s.runtime,0)*1000) AS BIGINT),COALESCE(s.tracks>0 AND s.other=0,FALSE)

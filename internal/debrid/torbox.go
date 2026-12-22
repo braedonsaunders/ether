@@ -240,7 +240,9 @@ func (p *torBox) do(ctx context.Context, r apiRequest) (_ json.RawMessage, retEr
 	}
 	if core.KeepWork(ctx) && r.path == "/queued/getqueued" && status/100 == 2 {
 		if raw := bytes.TrimSpace(body); len(raw) == 0 || bytes.Equal(raw, []byte("null")) || bytes.Equal(raw, []byte("[]")) {
-			return nil, nil
+			// An explicit empty queue; nil is kept for an envelope that
+			// carries no data field.
+			return json.RawMessage("[]"), nil
 		}
 	}
 	var env tbEnvelope
@@ -571,10 +573,8 @@ func (p *torBox) Acquire(ctx context.Context, req AcquireRequest) (_ *Acquired, 
 		}
 	}
 	id, added := req.TorrentID, false
-	// The add's answer does not say whether it made a new item or found
-	// the hash already on the account (another app's, say). Only an item
-	// whose created_at shows this add made it is this call's to remove, and
-	// never one the last account listing held.
+	// The add's answer and creation time can suggest a new item, but
+	// neither can exclude an add by another app.
 	created := false
 	var createdBy time.Time // TorBox's clock at the create answer
 	vetoed := p.list.showedHeld(req.InfoHash)
@@ -596,6 +596,8 @@ func (p *torBox) Acquire(ctx context.Context, req AcquireRequest) (_ *Acquired, 
 		// individual files itself (#667).
 		_ = mw.WriteField("allow_zip", "false")
 		if req.CachedOnly {
+			// as_queued overrides this guard. Explicit downloads leave the
+			// guard off and can follow a queue entry if TorBox returns one.
 			_ = mw.WriteField("add_only_if_cached", "true")
 		}
 		_ = mw.Close()
@@ -646,14 +648,19 @@ func (p *torBox) Acquire(ctx context.Context, req AcquireRequest) (_ *Acquired, 
 				ActiveLimit            json.Number `json:"active_limit"`
 			}
 			if err := json.Unmarshal(data, &out); err != nil {
-				return nil, errors.New("torbox: createtorrent returned no torrent id")
+				att.ack(claimAnswer{})
+				return nil, fmt.Errorf("torbox: unreadable create answer: %w", ErrTransport)
 			}
-			if tid := tbID(out.TorrentID); tid != "" {
+			tid, qid := tbID(out.TorrentID), tbID(out.QueuedID)
+			switch {
+			case (tid == "") == (qid == ""):
+				att.ack(claimAnswer{})
+				return nil, fmt.Errorf("torbox: create answer did not identify one item: %w", ErrTransport)
+			case tid != "":
 				id, added = tid, true
-				// The add of a held hash answers with the existing id: only
-				// the item's created_at, read below, says who made it.
+				// The add of a held hash can answer with its existing id.
 				att.ack(claimAnswer{itemID: id, itemKind: itemTorrent})
-			} else if qid := tbID(out.QueuedID); qid != "" {
+			default:
 				// A queued id in this add's own answer is taken as this add's
 				// entry, provisionally: that is not measured.
 				att.ack(claimAnswer{itemKind: itemQueued, altID: qid, origin: originUnknown, proof: proofPartial,
@@ -665,14 +672,12 @@ func (p *torBox) Acquire(ctx context.Context, req AcquireRequest) (_ *Acquired, 
 				active := tbCount(out.CurrentActiveDownloads)
 				qerr := fmt.Errorf("torbox: torrent queued: %w", core.ErrNotCached)
 				if req.CachedOnly {
-					rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+					rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), removalTimeout)
 					defer cancel()
 					req.removeTrial(rctx, att, reasonQueuedTrial, qid, req.mayRemove, p.removeQueued)
 					return nil, qerr
 				}
 				return nil, queued(qid, qhash, active, qerr)
-			} else {
-				return nil, errors.New("torbox: createtorrent returned no torrent id")
 			}
 		}
 	}
@@ -743,8 +748,9 @@ func (p *torBox) Link(ctx context.Context, h Handle) (DirectLink, error) {
 	if h.TorrentID == "" || h.FileID == "" {
 		return DirectLink{}, ErrGone
 	}
-	if u := p.recent.take(h.TorrentID, h.FileID, p.opts.Now()); u != "" {
-		return DirectLink{URL: u, Size: h.Size, Expires: p.opts.Now().Add(torBoxLinkTTL)}, nil
+	if dl := p.recent.takeLink(h.TorrentID, h.FileID, p.opts.Now()); dl.URL != "" {
+		dl.Size = h.Size
+		return dl, nil
 	}
 	return p.requestDL(ctx, h.TorrentID, h.FileID, h.Size)
 }
@@ -763,7 +769,17 @@ func (p *torBox) requestDL(ctx context.Context, torrentID, fileID string, size i
 		p.forgetKnown(torrentID)
 		return DirectLink{}, fmt.Errorf("torbox: requestdl returned no link: %w", ErrGone)
 	}
-	return DirectLink{URL: link, Size: size, Expires: p.opts.Now().Add(torBoxLinkTTL)}, nil
+	dl := DirectLink{URL: link, Size: size, Expires: p.opts.Now().Add(torBoxLinkTTL)}
+	if providerCredentialEcho(p.key, link) && fixedAPIHost(p.opts.BaseURL) == fixedAPIHost(torBoxBase) {
+		if stripped, ok := torBoxTokenSlot(link, p.key, ""); ok && guardProviderURL(p.key, stripped, true) == nil {
+			u, _ := url.Parse(stripped)
+			dl.URL, dl.torBoxTokenHost = stripped, u.Hostname()
+		}
+	}
+	if err := guardProviderURL(p.key, dl.URL, true); err != nil {
+		return DirectLink{}, err
+	}
+	return dl, nil
 }
 
 func (p *torBox) Remove(ctx context.Context, torrentID string) error {

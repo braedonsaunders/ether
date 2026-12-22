@@ -71,26 +71,6 @@ func (a *App) fetchClusterNodeNames() map[string]string {
 	return names
 }
 
-// clusterNodeName returns a fast display-name lookup for a cluster node ID
-// (checking self first, then querying cluster_nodes with a 500ms timeout),
-// falling back to nodeID when unknown.
-func (a *App) clusterNodeName(nodeID string) string {
-	if a == nil || nodeID == "" {
-		return ""
-	}
-	if a.cluster != nil {
-		if self := a.cluster.Self(); self.ID == nodeID && strings.TrimSpace(self.Name) != "" {
-			return strings.TrimSpace(self.Name)
-		}
-	}
-	if names := a.fetchClusterNodeNames(); names != nil {
-		if name := names[nodeID]; name != "" {
-			return name
-		}
-	}
-	return nodeID
-}
-
 // recordPlayTranscodeNode records the cluster node transcoding a live play so
 // live snapshots, Activity, and persisted stats_plays reflect the active
 // encoder node at start and after mid-stream recovery.

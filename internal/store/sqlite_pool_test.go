@@ -486,6 +486,54 @@ func newTestConns(capacity int) (pool *sqliteConns, closed *atomic.Int32) {
 	return newSQLiteConns(open, nil, capacity), closed
 }
 
+type heldCloseSQLiteConn struct {
+	driver.Conn
+	entered chan struct{}
+	release chan struct{}
+	done    chan struct{}
+}
+
+func (c heldCloseSQLiteConn) Close() error {
+	close(c.entered)
+	<-c.release
+	close(c.done)
+	return nil
+}
+
+func TestAbandonedSQLiteWriterKeepsTurnUntilNativeClose(t *testing.T) {
+	ctx := t.Context()
+	gate := &writeGate{slot: make(chan struct{}, 1)}
+	if err := gate.acquire(ctx); err != nil {
+		t.Fatal(err)
+	}
+	inner := heldCloseSQLiteConn{entered: make(chan struct{}), release: make(chan struct{}), done: make(chan struct{})}
+	conn := &sqliteConn{inner: inner, gate: gate, backgroundRetire: true}
+	conn.discarded.Store(true)
+	pool := &sqliteConns{gate: gate, live: 1}
+	checkout := &stmtConn{sqliteConn: conn, pool: pool, inTx: true, txOpen: true, txGate: gate}
+	closed := make(chan error, 1)
+	go func() { closed <- checkout.Close() }()
+	<-inner.entered
+	if err := gate.acquire(context.WithValue(ctx, noSQLiteWriterWaitKey{}, true)); !errors.Is(err, errWriterWait) {
+		if err == nil {
+			gate.release()
+		}
+		t.Errorf("next writer during native close: got %v, want %v", err, errWriterWait)
+	}
+	close(inner.release)
+	if err := <-closed; err != nil {
+		t.Fatal(err)
+	}
+	<-inner.done
+	if held, _ := poolState(pool); held != 0 {
+		t.Fatalf("abandoned connection still counts as held: %d", held)
+	}
+	if err := gate.acquire(ctx); err != nil {
+		t.Fatalf("next writer after native close: %v", err)
+	}
+	gate.release()
+}
+
 // The writer whose turn it is gets the next connection, ahead of a caller
 // that has waited longer: the gate lets no other writer run until that one
 // has. A request that waits for a connection sees the wait as pool acquire.

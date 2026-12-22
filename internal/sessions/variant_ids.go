@@ -100,6 +100,12 @@ func (r *VariantIDs) cacheLocked(id int64, entry variantEntry) {
 	r.byPair[entry.ref] = id
 }
 
+// isVariantID reports whether id is in the block VariantHash and
+// nextVariantID assign from.
+func isVariantID(id int64) bool {
+	return id > variantIDBase && id <= variantIDBase+variantIDSpace
+}
+
 func nextVariantID(id int64) int64 {
 	if id >= variantIDBase+variantIDSpace {
 		return variantIDBase + 1
@@ -154,20 +160,38 @@ func (r *VariantIDs) ReadIDs(ctx context.Context, refs []VariantRef) (map[Varian
 	}
 	source := `SELECT json_extract(value,'$.k'),json_extract(value,'$.s'),
 		json_extract(value,'$.r'),json_extract(value,'$.o') FROM json_each(?)`
-	if store.DialectOf(r.db) == store.Postgres {
+	bindings := `LEFT JOIN variants_ids v ON v.rating_key=w.key AND v.release_id=w.selector
+		LEFT JOIN plex_release_parts p ON v.media_id IS NULL AND p.rating_key=w.key AND p.release_id=w.raw_id`
+	postgres := store.DialectOf(r.db) == store.Postgres
+	if postgres {
 		source = `SELECT k,s,r,o FROM jsonb_to_recordset(CAST(? AS JSONB)) AS item(k BIGINT,s TEXT,r TEXT,o BIGINT)`
+		// Keep the unique-key lookups driven by the requested Parts. OFFSET 0
+		// prevents PostgreSQL from flattening them into joins that can scan
+		// unrelated bindings. Test the fallback condition inside each lookup.
+		bindings = `LEFT JOIN LATERAL (
+			SELECT media_id FROM variants_ids WHERE rating_key=w.key AND release_id=w.selector OFFSET 0
+		) v ON TRUE
+		LEFT JOIN LATERAL (
+			SELECT id FROM plex_release_parts
+			WHERE v.media_id IS NULL AND rating_key=w.key AND release_id=w.raw_id OFFSET 0
+		) p ON TRUE`
 	}
 	// Registries used without a catalogue can still read issued IDs.
 	anchorColumn, anchorJoin, hasAnchor := "CAST(NULL AS BIGINT)", "", ""
 	if anchors {
 		anchorColumn = "a.id"
 		anchorJoin = " LEFT JOIN catalog_plex_part_anchors a ON v.media_id IS NULL AND w.ordinal<>0 AND a.rating_key=w.key"
+		if postgres {
+			anchorJoin = ` LEFT JOIN LATERAL (
+				SELECT id FROM catalog_plex_part_anchors
+				WHERE v.media_id IS NULL AND w.ordinal<>0 AND rating_key=w.key OFFSET 0
+			) a ON TRUE`
+		}
 		hasAnchor = " OR a.id IS NOT NULL"
 	}
 	rows, err := r.db.QueryContext(ctx, `WITH wanted(key,selector,raw_id,ordinal) AS (`+source+`)
 		SELECT w.key,w.selector,w.raw_id,w.ordinal,v.media_id,p.id,`+anchorColumn+` FROM wanted w
-		LEFT JOIN variants_ids v ON v.rating_key=w.key AND v.release_id=w.selector
-		LEFT JOIN plex_release_parts p ON v.media_id IS NULL AND p.rating_key=w.key AND p.release_id=w.raw_id`+anchorJoin+`
+		`+bindings+anchorJoin+`
 		WHERE v.media_id IS NOT NULL OR p.id IS NOT NULL`+hasAnchor, string(data))
 	if err != nil {
 		return nil, fmt.Errorf("read Plex Parts: %w", err)
@@ -336,8 +360,7 @@ func (r *VariantIDs) readPairs(ctx context.Context, refs []VariantRef, visit fun
 	if len(refs) == 0 {
 		return nil
 	}
-	rows, err := r.queryPairs(ctx, refs, `SELECT v.media_id,v.rating_key,v.release_id,v.last_seen FROM wanted w
-		JOIN variants_ids v ON v.rating_key=w.rating_key AND v.release_id=w.release_id`)
+	rows, err := r.queryPairs(ctx, refs)
 	if err != nil {
 		return fmt.Errorf("read variant IDs: %w", err)
 	}
@@ -354,7 +377,7 @@ func (r *VariantIDs) readPairs(ctx context.Context, refs []VariantRef, visit fun
 }
 
 // queryPairs builds a bounded indexed join using one parameter on both stores.
-func (r *VariantIDs) queryPairs(ctx context.Context, refs []VariantRef, query string) (*sql.Rows, error) {
+func (r *VariantIDs) queryPairs(ctx context.Context, refs []VariantRef) (*sql.Rows, error) {
 	type pair struct {
 		Key     int64  `json:"rating_key"`
 		Release string `json:"release_id"`
@@ -368,10 +391,16 @@ func (r *VariantIDs) queryPairs(ctx context.Context, refs []VariantRef, query st
 		return nil, err
 	}
 	requested := `SELECT CAST(json_extract(value,'$.rating_key') AS BIGINT),json_extract(value,'$.release_id') FROM json_each(?)`
+	join := `JOIN variants_ids v ON v.rating_key=w.rating_key AND v.release_id=w.release_id`
 	if store.DialectOf(r.db) == store.Postgres {
 		requested = `SELECT rating_key,release_id FROM jsonb_to_recordset(CAST(? AS JSONB)) AS k(rating_key BIGINT,release_id TEXT)`
+		join = `CROSS JOIN LATERAL (
+			SELECT media_id,rating_key,release_id,last_seen FROM variants_ids
+			WHERE rating_key=w.rating_key AND release_id=w.release_id OFFSET 0
+		) v`
 	}
-	return r.db.QueryContext(ctx, `WITH wanted(rating_key,release_id) AS (`+requested+`) `+query, string(encoded))
+	return r.db.QueryContext(ctx, `WITH wanted(rating_key,release_id) AS (`+requested+`)
+		SELECT v.media_id,v.rating_key,v.release_id,v.last_seen FROM wanted w `+join, string(encoded))
 }
 
 func (r *VariantIDs) Lookup(id int64) (VariantRef, bool) {
@@ -383,6 +412,12 @@ func (r *VariantIDs) Lookup(id int64) (VariantRef, bool) {
 	}
 	if core.IsConfiguredVersionPartID(id) {
 		return configuredPartRef(r.db, id)
+	}
+	if !isVariantID(id) {
+		// Every registry id is a VariantHash, probed forward within the
+		// variant block. A rating key or other id outside it is never one,
+		// so a Plex metadata batch does not read the registry once per key.
+		return VariantRef{}, false
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()

@@ -53,10 +53,16 @@ func filterDiscoveryPass(ctx context.Context, viewer *core.User, visibility Visi
 			decisions[k] = false
 			pending = append(pending, *title)
 		}
-		rowCtx := ctx
+		// The policy reads its stored evidence (share labels, owner tags,
+		// title facts) for the row once; each check below then reads none.
+		evidenceCtx := ctx
+		if preparer, ok := visibility.Policy.(frontend.VisibilityEvidencePreparer); ok && len(pending) != 0 {
+			evidenceCtx = preparer.PrepareVisibilityEvidence(ctx, viewer, pending)
+		}
+		rowCtx := evidenceCtx
 		scoped := visibility.PrepareTitleScope != nil && frontend.LibraryRestricted(viewer)
 		if scoped {
-			rowCtx = visibility.PrepareTitleScope(ctx, viewer, pending)
+			rowCtx = visibility.PrepareTitleScope(evidenceCtx, viewer, pending)
 		}
 		kept := pending[:0]
 		for i := range pending {
@@ -66,7 +72,7 @@ func filterDiscoveryPass(ctx context.Context, viewer *core.User, visibility Visi
 		}
 		pending = kept
 		if !watchlist && !scoped {
-			available := visibility.Available(ctx, viewer, pending)
+			available := visibility.Available(evidenceCtx, viewer, pending)
 			keep := make(map[core.RatingKey]bool, len(available))
 			for _, title := range available {
 				keep[title.Key] = true

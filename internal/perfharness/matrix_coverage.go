@@ -794,6 +794,8 @@ func discoverMatrixMBPlaylistEntry(vars map[string]string, body []byte) {
 
 }
 
+const plexDecisionFixture = "/video/:/transcode/universal/decision?path=%2Flibrary%2Fmetadata%2F{movieKey}&directPlay=1&directStream=1&session=matrix-decision"
+
 func addMatrixPlexCoverage(c *Client) {
 	c.Steps = append(c.Steps,
 		Step{Name: "fixture person image", Class: classDetail, Path: "/{plexPersonThumb}"},
@@ -825,7 +827,7 @@ func addMatrixPlexCoverage(c *Client) {
 		"/status/sessions", "/transcode/sessions", "/updater/status",
 		"/library/metadata/{movieKey}/subtitles?language=en",
 		"/library/metadata/{movieKey}/discoveryPoster/v1",
-		"/video/:/transcode/universal/decision?path=%2Flibrary%2Fmetadata%2F{movieKey}&directPlay=1&directStream=1&session=matrix-decision",
+		plexDecisionFixture,
 	} {
 		c.Steps = append(c.Steps,
 			Step{Name: "fixture GET " + path, Class: classDetail, Path: path, registeredOnly: true},

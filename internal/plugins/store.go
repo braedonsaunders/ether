@@ -33,8 +33,10 @@ func init() {
 	store.Register("plugins", 16, `ALTER TABLE plugins_installed ADD COLUMN marketplace_id TEXT NOT NULL DEFAULT '';
  ALTER TABLE plugins_installed ADD COLUMN update_marketplace_id TEXT NOT NULL DEFAULT '';`)
 	store.Register("plugins", 15, `ALTER TABLE plugins_installed ADD COLUMN package_revision TEXT NOT NULL DEFAULT '';`)
-	store.Register("plugins", 14, "")
-	store.RegisterApply("plugins", 14, migrateDeclaredPublicIPGrants)
+	// It reads every installed plugin, so it runs after the server listens;
+	// host access applies the same rule to a plugin not reached yet.
+	store.Register("plugins", 14, store.BackfillPending(publicIPGrantsBackfill))
+	store.RegisterBackfill(publicIPGrantsBackfill, "plugins", 14, publicIPGrantsChunk, publicIPGrantsChunk)
 	store.Register("plugins", 13, `ALTER TABLE plugins_calls ADD COLUMN failure_json TEXT NOT NULL DEFAULT '';`)
 	store.Register("plugins", 12, `ALTER TABLE plugins_installed ADD COLUMN replace_libraries INTEGER NOT NULL DEFAULT 0;`)
 	// v11: per-plugin KV usage, kept with every KV write, so a put checks
@@ -1608,9 +1610,22 @@ func (s *storage) addCall(ctx context.Context, c CallRecord) {
 		b, _ := json.Marshal(c.Failure)
 		failure = string(b)
 	}
-	_, _ = s.db.ExecContext(ctx, `INSERT INTO plugins_calls(plugin,route,method,status,ms,error,request,response,created,failure_json) VALUES(?,?,?,?,?,?,?,?,?,?)`,
-		c.Plugin, c.Route, c.Method, c.Status, c.MS, c.Error, truncate(c.Request, 8192), truncate(c.Response, 8192), c.Created.Unix(), failure)
-	capRing(ctx, s.db, "plugins_calls", c.Plugin, CallsCap)
+	if _, err := s.db.ExecContext(ctx, `INSERT INTO plugins_calls(plugin,route,method,status,ms,error,request,response,created,failure_json) VALUES(?,?,?,?,?,?,?,?,?,?)`,
+		c.Plugin, c.Route, c.Method, c.Status, c.MS, c.Error, truncate(c.Request, 8192), truncate(c.Response, 8192), c.Created.Unix(), failure); err != nil {
+		return
+	}
+	if c.Route != "/ether/health" {
+		capRing(ctx, s.db, "plugins_calls", c.Plugin, CallsCap)
+		return
+	}
+	// Health probes write even when the server is idle. Check whether one
+	// has filled the ring before issuing a DELETE. Other calls keep the
+	// single-statement prune on their request path.
+	// The first entry past the retained window is the newest one to prune.
+	var cutoff int64
+	if err := s.db.QueryRowContext(ctx, `SELECT id FROM plugins_calls WHERE plugin=? ORDER BY id DESC LIMIT 1 OFFSET ?`, c.Plugin, CallsCap).Scan(&cutoff); err == nil {
+		_, _ = s.db.ExecContext(ctx, `DELETE FROM plugins_calls WHERE plugin=? AND id<=?`, c.Plugin, cutoff)
+	}
 }
 
 func truncate(v string, n int) string {
@@ -1808,6 +1823,23 @@ func (s *storage) enqueueWith(ctx context.Context, db interface {
 	drop := n - OutboxCap
 	_, err := db.ExecContext(ctx, `DELETE FROM plugins_outbox WHERE id IN (SELECT id FROM plugins_outbox WHERE plugin=? ORDER BY id LIMIT ?)`, plugin, drop)
 	return drop, err
+}
+
+func (s *storage) pendingOutboxPlugins(ctx context.Context) map[string]bool {
+	pending := make(map[string]bool)
+	rows, err := s.db.QueryContext(ctx, `SELECT p.id FROM plugins_installed p WHERE p.enabled<>0 AND EXISTS (
+		SELECT 1 FROM plugins_outbox o WHERE o.plugin=p.id)`)
+	if err != nil {
+		return pending
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err == nil {
+			pending[id] = true
+		}
+	}
+	return pending
 }
 
 func (s *storage) outboxBatch(ctx context.Context, plugin string, limit int) ([]Event, []int64, error) {

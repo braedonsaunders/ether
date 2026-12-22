@@ -64,7 +64,7 @@ func TestHeroCandidateSelection(t *testing.T) {
 	if err != nil || len(items) != 2 || items[0].Key != core.MovieKey(29) || items[1].Key != core.MovieKey(24) {
 		t.Fatal("chart provenance/order lost", items, err)
 	}
-	plan := explainPlanLines(t, ctx, c, `SELECT key FROM catalog_titles`+c.indexHint("catalog_hero_recent")+
+	plan := explainPlanLines(t, ctx, c, `SELECT key FROM catalog_titles`+c.indexedBy("catalog_hero_recent")+
 		` WHERE type='movie' AND backdrop<>'' AND browsable=1 AND adult=0 AND release_known=1 AND released_ts<=? ORDER BY released_ts DESC,key ASC LIMIT 6`, now.Unix())
 	orderedSeek := strings.Contains(plan, "SEARCH") && !strings.Contains(plan, "TEMP B-TREE")
 	if store.DialectOf(db) == store.Postgres {

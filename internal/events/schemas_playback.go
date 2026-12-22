@@ -314,6 +314,9 @@ type PlaybackTranscodeFallbackPayload struct {
 	ToHWAccel        string `json:"toHWAccel,omitempty" event:"label=Replacement hardware accelerator;example=NVIDIA NVENC"`
 	Reason           string `json:"reason" event:"label=Fallback reason;example=hardware encoder session init failed"`
 	ActiveTranscodes int    `json:"activeTranscodes,omitempty" event:"label=Active transcodes;example=2"`
+	SourceVideo      string `json:"sourceVideo,omitempty" event:"label=Source video;example=hevc Main 10, 10-bit, yuv420p10le, HDR10, 3840x2160, 23.976 fps"`
+	FFmpegArgs       string `json:"ffmpegArgs,omitempty" event:"label=Failed conversion command;example=-hwaccel qsv -i [redacted] -c:v h264_qsv"`
+	FFmpegError      string `json:"ffmpegError,omitempty" event:"label=Conversion error;example=[h264_qsv] Error during encoding: device failed (-17)"`
 }
 
 // registerMediaSchema registers a media/delivery schema via the shared

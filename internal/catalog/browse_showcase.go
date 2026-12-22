@@ -25,7 +25,7 @@ func (c *Catalog) PopularGenreCandidates(ctx context.Context, genres []string, m
 			Sort:   core.SortPopularity, Desc: true, NoTotal: true, Limit: limit,
 		}
 		q.Filter = c.viewerPaging(ctx, q.Filter)
-		where, bind, err := c.browseWhereTier(q.Filter, false, browseAllTiers, cfg, now)
+		where, bind, err := c.browseWhereTier(ctx, q.Filter, false, browseAllTiers, cfg, now)
 		if err != nil {
 			return nil, true, err
 		}

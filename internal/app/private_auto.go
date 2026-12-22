@@ -1014,7 +1014,10 @@ func (a *App) prepareAutoSpecialistRuntime(cfg config.Config, dbCfg config.Datab
 		return
 	}
 	capacity := cfg.Transcode.MaxTranscodes
-	if capacity <= 0 {
+	switch {
+	case capacity == config.AutomaticTranscodes:
+		capacity = 2 // this runs before the node knows its own speed
+	case capacity <= 0:
 		capacity = 64
 	}
 	a.deployment = &deploymentRuntime{

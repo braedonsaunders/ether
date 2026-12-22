@@ -89,8 +89,8 @@ func (a *App) runPublicRole(ctx context.Context) error {
 	front.open(a.publicRoleHandler(), a.consoleHandler)
 	a.markPublicReady()
 	background.start(func() { a.runUpdates(ctx) })
-	background.start(func() { a.runUpgradeWork(ctx) })
-	background.start(func() { a.serveOnlineWork(ctx) })
+	stopUpgrade := a.startUpgradeWorkers(ctx, &background)
+	defer stopUpgrade()
 	background.start(func() { a.runDeferredPostgresIndexes(ctx) })
 	listenersOpened()
 	if a.cfg.Get().Server.NodeRoles.Has(config.RoleServer) {
@@ -101,6 +101,7 @@ func (a *App) runPublicRole(ctx context.Context) error {
 	if a.cfg.Get().Server.NodeRoles.Has(config.RoleServer) {
 		if a.registrar != nil {
 			a.registrar.ListenerReady()
+			background.start(func() { a.refreshPlexOwner(ctx) })
 		}
 		background.start(func() { a.runRegistrarAsLeader(ctx) })
 		background.start(func() { a.registrar.RunPortMapping(ctx) })
@@ -114,6 +115,7 @@ func (a *App) runPublicRole(ctx context.Context) error {
 	case result = <-a.clusterFatal:
 	case result = <-front.errc:
 	}
+	a.startWatchShutdown(true)
 	a.stopStep("shutdown marker and companion", startup.StopWork{Kind: "services"}, func() {
 		if ctx.Err() != nil {
 			a.problemsService().StopRequested()
@@ -224,6 +226,8 @@ func (a *App) applyServerConfig(c config.Config) {
 	a.subtitles.UpdateConfig(c.OpenSubtitles)
 	a.subtitles.UpdateSubDL(c.SubDL)
 	a.subtitles.UpdateSubSource(c.SubSource)
+	a.subtitles.UpdateNapisy24(c.Napisy24)
+	a.subtitles.UpdateNapiProjekt(c.NapiProjekt)
 	a.subtitles.UpdateProviders(c.Subtitles.Providers)
 	a.publishLibrarySections()
 	if remote, ok := a.brokerPlayback.(interface{ SetPauseRetention(time.Duration) }); ok {

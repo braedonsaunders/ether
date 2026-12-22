@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"errors"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -38,6 +39,17 @@ func (a *App) releaseTitleIDs(ctx context.Context, kind core.MediaType, title st
 		}
 		if detail.ID != id {
 			return core.IDs{}, errors.New("metadata detail identifier mismatch")
+		}
+		// A unique search result can still be a fuzzy match. Only use a
+		// release name the provider actually lists for this movie.
+		if !releaseparse.TitlesMatch(title, detail.Title) && !releaseparse.TitlesMatch(title, detail.OriginalTitle) &&
+			(detail.AlternativeTitles == nil || !slices.ContainsFunc(detail.AlternativeTitles.Titles, func(alias tmdb.AltTitle) bool {
+				return releaseparse.TitlesMatch(title, alias.Title)
+			})) &&
+			(detail.Translations == nil || !slices.ContainsFunc(detail.Translations.Translations, func(tr tmdb.Translation) bool {
+				return releaseparse.TitlesMatch(title, tr.Data.Title)
+			})) {
+			return core.IDs{}, nil
 		}
 		ids := core.IDs{TMDB: id, IMDB: detail.IMDBID}
 		if detail.ExternalIDs != nil {
