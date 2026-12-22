@@ -699,6 +699,9 @@ func (m *OnlineMove) copyTable(ctx context.Context, t *moveTable, done int) erro
 		return err
 	}
 	for {
+		if _, err := activeMoveCapture(gateOfDB(ctx, m.src)); err != nil {
+			return err
+		}
 		raw, last, err := m.readChunk(ctx, m.src, t, t.cursor, end, m.o.ChunkRows)
 		if err != nil {
 			return err
@@ -873,6 +876,9 @@ func (m *OnlineMove) replay(ctx context.Context, limit int) (int, error) {
 }
 
 func (m *OnlineMove) replayRound(ctx context.Context, limit int) (int, error) {
+	if _, err := activeMoveCapture(gateOfDB(ctx, m.src)); err != nil {
+		return 0, err
+	}
 	if limit == 0 {
 		limit = m.o.ReplayRows
 	}

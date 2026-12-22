@@ -76,7 +76,7 @@ func TestFirstRunSwitchToPostgresKeepsSetupData(t *testing.T) {
 	t.Setenv(config.DatabaseModeEnv, "")
 	dir := t.TempDir()
 	var logs syncBuffer
-	logger := slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: slog.LevelError}))
+	logger := slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: slog.LevelWarn}))
 	base, _ := serveInBackgroundWithLogger(t, dir, freePort(t), logger)
 
 	call := func(method, path, body, token string) (int, []byte) {
@@ -192,9 +192,9 @@ func TestFirstRunSwitchToPostgresKeepsSetupData(t *testing.T) {
 		st, ok := readDatabase(token)
 		if ok && st.Move.State == "failed" {
 			for line := range strings.Lines(logs.String()) {
-				// Only emit the verification record, which excludes row values
-				// and connection details.
-				if strings.Contains(line, `"msg":"database move: verification mismatch"`) {
+				// These two records omit row values and connection details.
+				if strings.Contains(line, `"msg":"database move: verification mismatch"`) ||
+					strings.Contains(line, `"msg":"store: SQLite stopped recording changes for the database move"`) {
 					t.Log(strings.TrimSpace(line))
 				}
 			}

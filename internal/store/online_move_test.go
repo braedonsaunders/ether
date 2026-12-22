@@ -830,6 +830,33 @@ func TestOnlineMoveVerifiesJournalDeltas(t *testing.T) {
 	compareMoveContents(t, f.src, f.pg)
 }
 
+func TestOnlineMoveStopsCopyWhenSQLiteLosesCapture(t *testing.T) {
+	f := newMoveFixture(t, 5)
+	chunks := 0
+	m, err := OpenOnlineMove(f.ctx, OnlineMoveOptions{
+		Source: f.src, TargetURL: f.target, ChunkRows: 1,
+		AfterChunk: func(table string, _ int64) error {
+			if table != "move_text" {
+				return nil
+			}
+			chunks++
+			if chunks > 1 {
+				return errors.New("continued copying after capture stopped")
+			}
+			_, err := f.src.ExecContext(f.ctx, `CREATE TABLE move_text_new AS SELECT * FROM move_text;
+				DROP TABLE move_text; ALTER TABLE move_text_new RENAME TO move_text`)
+			return err
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(m.Close)
+	if err := m.Run(f.ctx); !errors.Is(err, ErrMoveCaptureLost) || !strings.Contains(err.Error(), "changes to move_text are no longer recorded") || chunks != 1 {
+		t.Fatalf("copy after capture loss: %d chunks, %v", chunks, err)
+	}
+}
+
 func TestOnlineMoveVerificationReportsMismatchWithoutRowData(t *testing.T) {
 	f := newMoveFixture(t, 0)
 	ctx := context.Background()

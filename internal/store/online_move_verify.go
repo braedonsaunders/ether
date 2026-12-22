@@ -316,6 +316,9 @@ func (m *OnlineMove) verifyTable(ctx context.Context, t *moveTable) error {
 // verificationMismatch records only schema names and move bookkeeping. Keys,
 // row values and raw driver errors can include private data.
 func (m *OnlineMove) verificationMismatch(ctx context.Context, t *moveTable, reason string, details ...any) error {
+	if _, err := activeMoveCapture(gateOfDB(ctx, m.src)); err != nil {
+		return err
+	}
 	m.log.ErrorContext(ctx, "database move: verification mismatch", append([]any{
 		"table", t.name, "phase", m.phase, "reason", reason, "copied_rows", t.rows, "applied_seq", m.applied,
 		"owned", t.owned, "trigger_written", t.triggerWritten,

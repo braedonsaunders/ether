@@ -667,9 +667,21 @@ func RemoveMoveCapture(ctx context.Context, db *sql.DB) error {
 // captureIntact reports whether SQLite still records the changes to every
 // copied table with the capture installed for them.
 func captureIntact(ctx context.Context, db *sql.DB, tables []*moveTable) error {
-	g := gateOfDB(ctx, db)
+	current, err := activeMoveCapture(gateOfDB(ctx, db))
+	if err != nil {
+		return err
+	}
+	if current.script != newMoveCapture(tables).script {
+		return fmt.Errorf("%w: the copied tables changed since SQLite began recording", ErrMoveCaptureLost)
+	}
+	return nil
+}
+
+// activeMoveCapture is the cheap check between copy and replay chunks. The
+// write gate records loss as soon as a writer detects a missing trigger.
+func activeMoveCapture(g *writeGate) (*moveCapture, error) {
 	if g == nil {
-		return fmt.Errorf("%w: the database is not a file", ErrMoveCaptureLost)
+		return nil, fmt.Errorf("%w: the database is not a file", ErrMoveCaptureLost)
 	}
 	current := g.capture.Load()
 	if current == nil {
@@ -677,12 +689,9 @@ func captureIntact(ctx context.Context, db *sql.DB, tables []*moveTable) error {
 		if lost := g.captureLost.Load(); lost != nil {
 			why = *lost
 		}
-		return fmt.Errorf("%w: %s", ErrMoveCaptureLost, why)
+		return nil, fmt.Errorf("%w: %s", ErrMoveCaptureLost, why)
 	}
-	if current.script != newMoveCapture(tables).script {
-		return fmt.Errorf("%w: the copied tables changed since SQLite began recording", ErrMoveCaptureLost)
-	}
-	return nil
+	return current, nil
 }
 
 // parseKey reads a journal key: SQL literals (quote() output) separated by

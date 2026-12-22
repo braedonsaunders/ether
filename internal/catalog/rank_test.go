@@ -27,7 +27,12 @@ func TestSQLiteRankPreservesMoveCapture(t *testing.T) {
 	startMove := func() {
 		exec(`INSERT INTO ether_move_capture(id,script,triggers) VALUES(1,'fixture','fixture')`)
 	}
-	stopMove := func() { exec(`DELETE FROM ether_move_capture`) }
+	stopMove := func() {
+		t.Helper()
+		if err := store.RemoveMoveCapture(ctx, c.db); err != nil {
+			t.Fatal(err)
+		}
+	}
 	view := func() string { return liveRankSide(ctx, c.db) }
 	if err := c.UpsertTitle(ctx, core.Title{Key: core.MovieKey(1), Type: core.TypeMovie, Title: "Ranked"}, true); err != nil {
 		t.Fatal(err)
