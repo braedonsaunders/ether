@@ -1051,6 +1051,17 @@ function MeScreen() {
 
 export default function App() {
   const location = useLocation();
+  useEffect(() => {
+    try {
+      const prefix = "ether.childSetup.pending";
+      for (let index = localStorage.length - 1; index >= 0; index--) {
+        const key = localStorage.key(index);
+        if (key && (key === prefix || key.startsWith(prefix + ":"))) localStorage.removeItem(key);
+      }
+    } catch {
+      /* Storage is optional. */
+    }
+  }, []);
   const portal = /^\/me(?:\/(?:apps|account|help))?$/.test(location.pathname);
   const [ready, setReady] = useState(false);
   const [bootVersion, setBootVersion] = useState<string | null>(null);
