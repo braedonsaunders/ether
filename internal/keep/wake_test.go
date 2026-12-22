@@ -10,10 +10,11 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
-// WakeAddsOff makes due now exactly the jobs parked because adds were off
-// (automatic or picked), with a new revision and their outcome, reason
-// and pick kept; every other job is untouched, and a second wake finds
-// nothing.
+// WakeAddsOff makes due now exactly the jobs parked because adds were off or
+// an account cannot be read (automatic or picked), with a new revision and
+// their outcome, reason and pick kept; every other job is untouched, and a
+// second wake finds nothing. Of a pick only what it does not wait for is known:
+// a file selection or a full account.
 func TestWakeAddsOff(t *testing.T) {
 	s, db, clock := newTestStore(t)
 	ctx := t.Context()
@@ -43,6 +44,13 @@ func TestWakeAddsOff(t *testing.T) {
 		{"adds off, picked", Job{Status: JobParked, Outcome: JobAddsOff, Reason: ReasonPicked, ResumeRelease: "rel-1", WaitUntil: later}, true},
 		{"adds off, backing off", Job{Status: JobParked, Outcome: JobAddsOff, WaitUntil: later, RetryAt: now.Add(time.Hour)}, true},
 		{"no release", Job{Status: JobParked, Outcome: JobNoRelease, WaitUntil: later}, false},
+		{"unreadable", Job{Status: JobParked, Outcome: JobWaiting, Reason: ReasonAccountUnreadable, WaitUntil: later}, true},
+		{"unreadable, paused", Job{Status: JobParked, Outcome: JobWaiting, Reason: ReasonAccountUnreadable, WaitUntil: later, RetryAt: later}, true},
+		{"picked, paused", Job{Status: JobParked, Outcome: JobWaiting, Reason: ReasonPicked, ResumeRelease: "rel-1", WaitUntil: later, RetryAt: later}, true},
+		{"picked, file selection", Job{Status: JobParked, Outcome: JobWaiting, Reason: ReasonPicked, ResumeRelease: "rel-1", WaitUntil: later, SelectionStop: StopHeld}, false},
+		{"picked, full account", Job{Status: JobParked, Outcome: JobWaiting, Reason: ReasonPicked, ResumeRelease: "rel-1", WaitUntil: later, WaitProviderID: "one", WaitAccountFP: "account"}, false},
+		{"picked, downloading", Job{Status: JobParked, Outcome: JobDownloading, Reason: ReasonPicked, ResumeRelease: "rel-1", WaitUntil: later}, false},
+		{"other wait, paused", Job{Status: JobParked, Outcome: JobWaiting, WaitUntil: later, RetryAt: later}, false},
 		{"other wait", Job{Status: JobParked, Outcome: JobWaiting, WaitUntil: later}, false},
 		{"awaiting add", Job{Status: JobParked, Reason: ReasonAwaitingAdd, WaitUntil: later}, false},
 		{"permanent", Job{Status: JobParked, WaitUntil: Passive, Park: ParkPermanent, Reason: ReasonAccountUnreadable}, false},
@@ -75,8 +83,11 @@ func TestWakeAddsOff(t *testing.T) {
 		want := before
 		if r.wake {
 			want.WaitUntil, want.Revision, want.UpdatedAt = time.Time{}, before.Revision+1, after.UpdatedAt
-			if due, ok := dueAt(after).(int64); !ok || due != ms(before.RetryAt) {
-				t.Errorf("%s: due %v, want its retry time %d", r.name, dueAt(after), ms(before.RetryAt))
+			if want.Outcome != JobAddsOff {
+				want.RetryAt = time.Time{} // the pause of an account as it was
+			}
+			if due, ok := dueAt(after).(int64); !ok || due != ms(want.RetryAt) {
+				t.Errorf("%s: due %v, want its retry time %d", r.name, dueAt(after), ms(want.RetryAt))
 			}
 		}
 		if !reflect.DeepEqual(after, want) {

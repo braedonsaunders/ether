@@ -576,3 +576,45 @@ func TestRefusedLoginIsUnreadable(t *testing.T) {
 		}
 	}
 }
+
+// New login data, or a change of the account's settings, ends the pause after a
+// refused login at once: the title is due, and the account is asked again.
+func TestChangedAccountEndsTheLoginPause(t *testing.T) {
+	for _, kind := range openKinds {
+		for _, change := range []string{"new key", "off and on"} {
+			for _, picked := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/%s/picked %v", kind, change, picked), func(t *testing.T) {
+					t.Parallel()
+					a := &openAccount{kind: kind, state: "finished"}
+					o := newOpenRun(t, a, 1, picked)
+					a.refused, a.addsOnly = http.StatusUnauthorized, true
+					o.step(t, false)
+					o.now = o.j.WaitUntil.Add(time.Millisecond)
+					o.step(t, false)
+					if wait := o.j.WaitUntil.Sub(o.now); len(a.asked) != 1 || wait < 10*time.Minute {
+						t.Fatalf("not paused: asked %v, waits %v", a.asked, wait)
+					}
+					a.refused, a.asked, a.hashes = 0, nil, nil
+					account := config.DebridProvider{ID: "one", Kind: kind, Enabled: true, APIKey: o.key}
+					if change == "new key" {
+						account.APIKey = "test-key-456"
+					} else {
+						off := account
+						off.Enabled = false
+						o.svc.UpdateConfig(config.Debrid{Providers: []config.DebridProvider{off}})
+					}
+					o.svc.UpdateConfig(config.Debrid{Providers: []config.DebridProvider{account}})
+					must(o.s.Store.WakeAddsOff(t.Context())) // as the runner does then
+					o.j = must(o.s.Store.Job(t.Context(), o.j.ID))
+					if due := o.j.WaitUntil; due.After(o.now) || o.j.RetryAt.After(o.now) {
+						t.Errorf("the title waits until %v", due.Sub(o.now))
+					}
+					o.step(t, false)
+					if len(a.asked) != 1 {
+						t.Errorf("the account is not asked: %+v", o.j)
+					}
+				})
+			}
+		}
+	}
+}

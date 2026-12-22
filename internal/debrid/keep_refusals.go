@@ -40,7 +40,6 @@ type keepAdmissionState struct {
 	Rung     int        `json:",omitempty"` // Real-Debrid: the next wait's step
 	Refusals int        `json:",omitempty"` // other providers: refusals in a row
 	Last     time.Time  `json:",omitzero"`  // the latest refusal
-	Login    time.Time  `json:",omitzero"`  // it refused an add's login: no Keep add there before this
 	Marks    []keepMark `json:",omitempty"`
 	// Keep's allowance (keep_allowance.go): its adds in the last minute,
 	// and its uncached adds in the last hour.
@@ -140,7 +139,7 @@ func (s *keepAdmissionState) keepRefusal(hash string, now time.Time, mark time.D
 }
 
 func (s *keepAdmissionState) expires() time.Time {
-	at := later(s.Until, s.Login)
+	at := s.Until
 	if next := s.Last.Add(rdAddDeclineRecentWindow); next.After(at) {
 		at = next
 	}
@@ -164,19 +163,22 @@ func (s *keepAdmissionState) expires() time.Time {
 // errKeepMarked is a release Keep was refused on this account recently.
 var errKeepMarked = fmt.Errorf("debrid: refused for Keep on this account recently: %w", ErrAddRefused)
 
-// errKeepLogin is an account that refused the login of a Keep add not long ago.
-// It says nothing of the release.
+// errKeepLogin is an account that refused the login of a Keep add not long ago
+// (entry.keepLogin). It says nothing of the release.
 var errKeepLogin = fmt.Errorf("debrid: the account refused an add of Keep's: %w", ErrAuth)
 
 // keepRefusalWait refuses a Keep add before anything is sent while Keep's
 // own wait runs on the account or the release is marked for Keep.
 func (s *Service) keepRefusalWait(ctx context.Context, e *entry, hash string, now time.Time) error {
+	e.mu.Lock()
+	login := e.keepLogin
+	e.mu.Unlock()
+	if now.Before(login) {
+		return &core.SourceCooldownError{Account: e.config().Kind, Until: login, Cause: errKeepLogin}
+	}
 	st, err := s.readKeepState(ctx, e)
 	if err != nil {
 		return err
-	}
-	if now.Before(st.Login) {
-		return &core.SourceCooldownError{Account: e.config().Kind, Until: st.Login, Cause: errKeepLogin}
 	}
 	if now.Before(st.Until) {
 		return keepWaitError(e.config().Kind, st.Until)
@@ -237,10 +239,10 @@ func (s *Service) noteKeepOutcome(ctx context.Context, e *entry, hash string, er
 	if errors.Is(err, ErrAuth) {
 		// As long as such an answer to Play pauses the account. Play does not
 		// see this one (keepCountsForPlay).
-		return s.updateKeepState(ctx, e, func(st *keepAdmissionState) bool {
-			st.Login = now.Add(authBackoff)
-			return true
-		})
+		e.mu.Lock()
+		e.keepLogin = now.Add(authBackoff)
+		e.mu.Unlock()
+		return nil
 	}
 	rd := e.config().Kind == config.DebridRealDebrid && errors.Is(err, ErrAddRefused)
 	for _, rule := range keepRefusalRules {

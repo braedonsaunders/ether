@@ -225,6 +225,7 @@ type entry struct {
 	addRefusals int
 	lastRefusal time.Time
 	addsUntil   time.Time
+	keepLogin   time.Time // no Keep add before this: the login of one was refused
 }
 
 func newEntry(cfg config.DebridProvider, slots int) *entry {
@@ -450,6 +451,9 @@ func (s *Service) UpdateConfig(cfg config.Debrid) {
 		}
 		if e, ok := old[[4]string{pc.ID, pc.Kind, pc.APIKey, pc.BaseURL}]; ok && (!pc.Enabled || e.p != nil) {
 			e.mu.Lock()
+			if e.config() != pc {
+				e.keepLogin = time.Time{}
+			}
 			e.cfg.Store(&pc)
 			e.mu.Unlock()
 			if e.api != nil {

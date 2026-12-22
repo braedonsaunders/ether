@@ -873,18 +873,27 @@ func (s *Store) RequeueParked(ctx context.Context) (int, error) {
 // of the locked ones: they are due at their retry time (due_at as dueAt
 // computes it with no wait), and keep their outcome, reason and pick for
 // the run that follows.
+//
+// Both also take the jobs that wait for an account that cannot be read,
+// whose retry time ends with the wait: it is the pause of the account as it
+// was. A pick's reason does not say what it waits for, so every waiting pick
+// is taken but one that waits for its file selection or for a full account.
 func addsOffSQL(d store.Dialect) string {
 	from := `keep_jobs`
 	if d != store.Postgres {
 		from += ` INDEXED BY keep_jobs_due_at`
 	}
-	return `SELECT id FROM ` + from + ` WHERE due_at>? AND due_at>retry_at AND status='waiting' AND park='' AND outcome='adds-off'`
+	return `SELECT id FROM ` + from + ` WHERE due_at>? AND status='waiting' AND park='' AND ` + wokenJobs
 }
 
-const wakeAddsOffSQL = `UPDATE keep_jobs SET wait_until=0,due_at=retry_at,revision=revision+1,updated_at=? WHERE status='waiting' AND park='' AND outcome='adds-off' AND id`
+const (
+	wokenJobs = `(outcome='adds-off' AND due_at>retry_at OR outcome='waiting' AND selection_stop='' AND wait_account_fp='' AND reason IN ('account-unreadable','picked'))`
+
+	wakeAddsOffSQL = `UPDATE keep_jobs SET wait_until=0,retry_at=CASE WHEN outcome='adds-off' THEN retry_at ELSE 0 END,due_at=CASE WHEN outcome='adds-off' THEN retry_at ELSE 0 END,revision=revision+1,updated_at=? WHERE status='waiting' AND park='' AND ` + wokenJobs + ` AND id`
+)
 
 // WakeAddsOff ends the wait of every job parked because Keep adds were
-// off here. The runner calls it when it starts leading or the provider
+// off here, or because an account could not be read. The runner calls it when it starts leading or the provider
 // accounts changed, and only while an account here takes Keep adds.
 func (s *Store) WakeAddsOff(ctx context.Context) (int, error) {
 	return s.fenced(ctx, func(st *Store) (int64, error) {
