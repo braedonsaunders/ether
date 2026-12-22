@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -54,23 +55,67 @@ func fileList(files []debrid.KeepFile) ([]debrid.File, keep.Selection) {
 }
 
 // Content reads what the records say now of torrent content hash as
-// release releaseID: the vault's entry, and whether it is known as private
-// from playing that release (stored: Service.StoredPrivate, or nil). Dead
-// content is never bound, so nothing of it is added or selected, its item
-// is no progress, and an add already open for it ends as unusable.
+// release releaseID (records), for reconciliation.
 func Content(v vault.Store, stored func(ctx context.Context, hash, releaseID string) (bool, error)) func(ctx context.Context, hash, releaseID string) (debrid.KeepContent, error) {
 	return func(ctx context.Context, hash, releaseID string) (debrid.KeepContent, error) {
-		entry, err := alive(ctx, v, hash)
-		dead := errors.Is(err, vault.ErrDead)
-		if dead {
-			err = nil
-		}
-		c := debrid.KeepContent{Private: entry.Private, Dead: dead}
-		if err == nil && !c.Private && !c.Dead && stored != nil {
-			c.Private, err = stored(ctx, hash, releaseID)
-		}
+		_, c, err := records(ctx, v, stored, hash, releaseID)
 		return c, err
 	}
+}
+
+// records is what is known now of torrent content hash as release
+// releaseID, with its vault entry (empty when there is none). It is private
+// when the entry says so, when a source showed it to this process as
+// private, or when the descriptor stored for playing that release does
+// (stored: Service.StoredPrivate, or nil). Dead content is never bound, so
+// nothing of it is added or selected, its item is no progress, and an add
+// already open for it ends as unusable.
+func records(ctx context.Context, v vault.Store, stored func(ctx context.Context, hash, releaseID string) (bool, error), hash, releaseID string) (vault.Entry, debrid.KeepContent, error) {
+	entry, err := alive(ctx, v, hash)
+	c := debrid.KeepContent{Private: entry.Private || core.PrivateHashSeen(hash), Dead: errors.Is(err, vault.ErrDead)}
+	if c.Dead {
+		err = nil
+	}
+	if err == nil && !c.Private && !c.Dead && stored != nil {
+		c.Private, err = stored(ctx, hash, releaseID)
+	}
+	return entry, c, err
+}
+
+// known is records for this pass: the one answer before an add, before a
+// file selection and for a binding. The first one of a leader's term reads
+// the stored descriptors whole (TermNote); while that fails there is no
+// answer, so nothing leaves and nothing is bound.
+func (p *pass) known(ctx context.Context, hash, releaseID string) (vault.Entry, debrid.KeepContent, error) {
+	if err := p.StoredPrivates.once(ctx, p.Store); err != nil {
+		return vault.Entry{}, debrid.KeepContent{}, err
+	}
+	return records(ctx, p.Vault, p.StoredPrivate, hash, releaseID)
+}
+
+// TermNote runs Note once for each leader's term, again after it failed. A
+// term has its own leader store.
+type TermNote struct {
+	Note func(context.Context) error // debrid.Service.NoteStoredPrivate
+
+	mu   sync.Mutex
+	done *keep.Store
+}
+
+func (n *TermNote) once(ctx context.Context, term *keep.Store) error {
+	if n == nil {
+		return nil
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.done == term {
+		return nil
+	}
+	err := n.Note(ctx)
+	if err == nil {
+		n.done = term
+	}
+	return err
 }
 
 // alive returns the vault entry of torrent content hash, empty when there is
@@ -89,17 +134,20 @@ func alive(ctx context.Context, v vault.Store, hash string) (vault.Entry, error)
 // A missing payload is recoverable from the item itself. Preserve richer
 // metadata whenever the existing record already describes the chosen file.
 // The vault entry is read first: a dead copy is never bound or revived. The
-// record is private when the release, the entry or the hash record says so,
-// one step stricter than Play's per-copy rule, because an unattended job
+// record is private when the release or what is known of it says so, one
+// step stricter than Play's per-copy rule, because an unattended job
 // must not bind a public twin of a private torrent as public. A private
 // record is written with a bare hash; tracker data is never carried over.
 func (p *pass) descriptor(ctx context.Context, r core.Release, files []debrid.KeepFile, b keep.Binding, bound string) (vault.Key, bool, error) {
 	key := vault.TorrentKey(r.InfoHash)
-	entry, err := alive(ctx, p.Vault, r.InfoHash)
+	entry, c, err := p.known(ctx, r.InfoHash, r.ID)
+	if err == nil && c.Dead {
+		err = vault.ErrDead
+	}
 	if err != nil {
 		return "", false, err
 	}
-	private := r.Private || entry.Private || core.PrivateHashSeen(r.InfoHash)
+	private := r.Private || c.Private
 	old, err := p.Vault.Get(ctx, key)
 	// A pick of the copy the title is bound to (bound, pass.bound) keeps
 	// the record as it is when it covers the file: a privacy-only rewrite

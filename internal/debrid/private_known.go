@@ -8,6 +8,54 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
+// storedPage is how many stored descriptors NoteStoredPrivate reads at once.
+const storedPage = 1000
+
+// NoteStoredPrivate notes every torrent the descriptors stored for playback
+// call private (core.PrivateHashSeen), whatever release and however old. A
+// descriptor names its torrent only inside, so this reads the whole table,
+// a page at a time: once before a run of adds, never per add. What is
+// stored later is noted as it is stored (savePayload), and another
+// server's is found by StoredPrivate.
+func (s *Service) NoteStoredPrivate(ctx context.Context) error {
+	if s.db == nil {
+		return nil
+	}
+	for after, n := "", storedPage; n == storedPage; {
+		var err error
+		if after, n, err = s.noteStoredPage(ctx, after); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// noteStoredPage notes the page of descriptors after key after, and
+// returns its last key and how many rows it had.
+func (s *Service) noteStoredPage(ctx context.Context, after string) (last string, n int, err error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT release_key, CASE WHEN payload LIKE '%"private":true%' THEN payload ELSE '' END
+FROM debrid_payloads WHERE release_key>? ORDER BY release_key LIMIT ?`, after, storedPage)
+	if err != nil {
+		return "", 0, err
+	}
+	defer rows.Close()
+	var hashes []string
+	for ; rows.Next(); n++ {
+		var raw string
+		if err := rows.Scan(&last, &raw); err != nil {
+			return "", 0, err
+		}
+		if raw == "" {
+			continue
+		}
+		if p, err := DecodePayload([]byte(raw)); err == nil && p.Private && p.InfoHash != "" {
+			hashes = append(hashes, p.InfoHash)
+		}
+	}
+	core.NotePrivateHashes(ctx, hashes)
+	return last, n, rows.Err()
+}
+
 // StoredPrivate reports that a descriptor stored for playing release
 // releaseID says torrent hash is private; the hash then counts as private
 // in this process too (core.PrivateHashSeen). It outlives a restart, which

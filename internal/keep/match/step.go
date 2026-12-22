@@ -35,6 +35,7 @@ type Sources struct {
 	Store             *keep.Store
 	Vault             vault.Store
 	StoredPrivate     func(ctx context.Context, hash, releaseID string) (bool, error) // debrid.Service.StoredPrivate
+	StoredPrivates    *TermNote                                                       // shared by the passes
 	Title             func(context.Context, core.RatingKey) (*core.Title, error)
 	Search            func(context.Context, *core.Title, string) ([]core.Release, error)
 	Inventories       func(context.Context) []debrid.KeepInventory

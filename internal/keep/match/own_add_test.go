@@ -290,6 +290,53 @@ func TestStoredPrivateContent(t *testing.T) {
 	}
 }
 
+// The descriptors stored for playback are read whole once in a leader's
+// term, before anything is added, selected or bound. While that fails
+// nothing is, and it is tried again. So a torrent known as private from
+// playing another release of it is not sent, and a finished copy of it is
+// recorded as private.
+func TestPrivateNoteOfATerm(t *testing.T) {
+	for _, bound := range []bool{false, true} {
+		t.Run(fmt.Sprint("finished copy ", bound), func(t *testing.T) {
+			t.Cleanup(core.ForgetPrivateHashes)
+			ctx := t.Context()
+			account := &ownAccount{answer: "normal"}
+			if bound {
+				account.stranger = "downloaded"
+			}
+			o := newOwnRun(t, account, 1)
+			reads, failing := 0, true
+			o.s.StoredPrivate = o.svc.StoredPrivate
+			o.s.StoredPrivates = &TermNote{Note: func(ctx context.Context) error {
+				reads++
+				if failing {
+					return errBusy
+				}
+				return o.svc.NoteStoredPrivate(ctx)
+			}}
+			p := debrid.Payload{Key: "another release|s1e3", InfoHash: rankedHash(0), Size: 1, Private: true}
+			must(o.sql.ExecContext(ctx, `INSERT INTO debrid_payloads(release_key,payload,updated_at) VALUES(?,?,1)`, p.Key, string(p.Encode())))
+			o.step(t, false)
+			if b := must(o.s.Store.Bindings(ctx, o.j.KeepID))[0]; reads == 0 || len(account.sends) != 0 || b.HoldID != 0 || len(o.j.Attempts) != 0 && keep.Spent(o.j.Attempts, "r000", rankedHash(0)) {
+				t.Fatalf("while the read fails: %d reads, sent %v, binding %+v, job %+v", reads, account.sends, b, o.j)
+			}
+			failing, reads = false, 0
+			o.drive(t, time.Hour)
+			b := must(o.s.Store.Bindings(ctx, o.j.KeepID))[0]
+			if reads != 1 || len(account.sends) != 0 || bound != (b.HoldID != 0) {
+				t.Fatalf("%d reads, sent %v, binding %+v, job %+v", reads, account.sends, b, o.j)
+			}
+			if bound && !must(o.s.Vault.Entry(core.WithExplicitPlay(ctx), vault.TorrentKey(rankedHash(0)))).Private {
+				t.Fatal("bound as public")
+			}
+			check(t, o.s.StoredPrivates.once(ctx, o.s.Store.AsLeader("node", 2)))
+			if reads != 2 {
+				t.Fatalf("%d reads after another term began", reads)
+			}
+		})
+	}
+}
+
 func finishedAdd(t *testing.T, kind string, picked bool, content string, rows []core.Release, rival, hidden bool) {
 	ctx := t.Context()
 	s, j := execution(t)

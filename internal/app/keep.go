@@ -31,12 +31,13 @@ func (a *App) initKeep(installID string) {
 		bus, tp, _ := a.keepBus()
 		a.keepMirror.Attach(store, bus, tp)
 	}
+	storedPrivates := &match.TermNote{Note: func(ctx context.Context) error { return a.debrid.NoteStoredPrivate(ctx) }} // made later
 	a.keepRunner = runner.Runner{Store: store, Cluster: a.cluster, Enabled: a.keepOn,
 		NewPass: func(leader *keep.Store) runner.Step {
 			return match.Sources{
 				Title: a.catalog.Get, Search: a.resolver.SearchForKeep, Vault: a.vault,
 				Inventories: a.debrid.KeepInventories, Add: a.debrid.AcquireForKeep,
-				ResumeSelection: a.debrid.ResumeKeepSelection, StoredPrivate: a.debrid.StoredPrivate,
+				ResumeSelection: a.debrid.ResumeKeepSelection, StoredPrivate: a.debrid.StoredPrivate, StoredPrivates: storedPrivates,
 				Claim: a.debrid.ReadKeepClaim, RemovalStarted: a.debrid.KeepAdoptionRemovalStarted,
 				InstallID: installID, Download: func() bool { return !a.cfg.Read().Debrid.CachedOnly },
 			}.LeaderPass(leader)

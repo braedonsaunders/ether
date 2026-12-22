@@ -128,7 +128,7 @@ func (p *pass) try(ctx context.Context, j keep.Job, t *core.Title, d decision, w
 		// Its own fields cannot be recorded on a dispatch (a negative
 		// size): refused on every account before any is asked.
 		refused, accounts = true, nil
-	} else if c, err := Content(p.Vault, nil)(ctx, rel.InfoHash, rel.ID); err != nil {
+	} else if _, c, err := p.known(ctx, rel.InfoHash, rel.ID); err != nil {
 		return runner.Result{Err: err}, false
 	} else if c.Dead {
 		refused, accounts = true, nil // it could never be bound
@@ -337,7 +337,8 @@ func (p *pass) send(ctx context.Context, j keep.Job, t *core.Title, a debrid.Kee
 	private := rel.Private || core.PrivateHashSeen(rel.InfoHash)
 	canDownload := func() bool { return p.Download != nil && p.Download() }
 	content := func(ctx context.Context) (debrid.KeepContent, error) {
-		return Content(p.Vault, p.StoredPrivate)(ctx, rel.InfoHash, rel.ID)
+		_, c, err := p.known(ctx, rel.InfoHash, rel.ID)
+		return c, err
 	}
 	q := debrid.KeepAdd{Purpose: debrid.KeepPurposeNew, Release: rel, Title: t, Download: !private && canDownload(), AllowDownload: canDownload, Content: content, Sends: j.Adds}
 	q.Authorize = func(ctx context.Context, req debrid.KeepDispatch) error {
@@ -433,7 +434,8 @@ func (p *pass) resume(ctx context.Context, j keep.Job, d keep.Dispatch) runner.R
 		return r
 	}
 	content := func(ctx context.Context) (debrid.KeepContent, error) {
-		return Content(p.Vault, p.StoredPrivate)(ctx, d.ContentKey, d.ReleaseID)
+		_, c, err := p.known(ctx, d.ContentKey, d.ReleaseID)
+		return c, err
 	}
 	if c, err := content(ctx); err != nil {
 		return runner.Result{Err: err}

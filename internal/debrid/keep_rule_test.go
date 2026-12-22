@@ -2,8 +2,10 @@ package debrid
 
 import (
 	"context"
+	"crypto/sha1"
 	"database/sql"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -309,5 +311,74 @@ func TestStoredPrivate(t *testing.T) {
 				t.Fatalf("unreadable: %v, %v", got, err)
 			}
 		})
+	}
+}
+
+// The whole table is read a page at a time: every private descriptor is
+// noted, whatever its release, age and page. A row that cannot be decoded
+// is passed over, and a failed read is an error.
+func TestNoteStoredPrivate(t *testing.T) {
+	for _, n := range []int{0, 1, storedPage - 1, storedPage, storedPage + 1, 2*storedPage + 7} {
+		t.Run(fmt.Sprint(n), func(t *testing.T) {
+			t.Cleanup(core.ForgetPrivateHashes)
+			db := store.OpenTest(t)
+			s := newLifecycle(t, "realdebrid", "ready").service(db, nil)
+			hash := func(i int) string { return fmt.Sprintf("%040x", i+1) }
+			storeDescriptors(t, db, n, func(i int) string {
+				if i%5 == 3 {
+					return `broken "private":true`
+				}
+				return string(Payload{InfoHash: strings.ToUpper(hash(i)), Size: 1, Private: i%5 != 1}.Encode())
+			})
+			core.ForgetPrivateHashes()
+			if err := s.NoteStoredPrivate(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			for i := range n {
+				if got, want := core.PrivateHashSeen(hash(i)), i%5 != 1 && i%5 != 3; got != want {
+					t.Fatalf("row %d of %d: private %v, want %v", i, n, got, want)
+				}
+			}
+			if _, err := db.ExecContext(t.Context(), `DROP TABLE debrid_payloads`); err != nil {
+				t.Fatal(err)
+			}
+			if s.NoteStoredPrivate(t.Context()) == nil {
+				t.Fatal("a failed read passed")
+			}
+		})
+	}
+}
+
+// storeDescriptors stores n descriptors with the bodies body gives.
+func storeDescriptors(t testing.TB, db *sql.DB, n int, body func(int) string) {
+	t.Helper()
+	tx, err := db.BeginTx(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	for i := range n {
+		if _, err := tx.Exec(`INSERT INTO debrid_payloads(release_key,payload,updated_at) VALUES(?,?,1)`, fmt.Sprintf("%040x|s1e%d", sha1.Sum([]byte{byte(i), byte(i >> 8), byte(i >> 16)}), i%24), body(i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// How long the read before a term's first add takes on a large table: 50,000
+// descriptors of a usual size, one in twenty private.
+func BenchmarkNoteStoredPrivate(b *testing.B) {
+	db := store.OpenTest(b)
+	s := &Service{db: db}
+	storeDescriptors(b, db, 50_000, func(i int) string {
+		return string(Payload{InfoHash: fmt.Sprintf("%040x", i+1), Size: 1 << 32, Private: i%20 == 0, Path: strings.Repeat("Folder/", 8) + "file.mkv",
+			URL: "https://cdn.example/" + strings.Repeat("x", 600), Magnet: "magnet:?xt=urn:btih:" + strings.Repeat("y", 400), Release: strings.Repeat("name.", 16)}.Encode())
+	})
+	for b.Loop() {
+		if err := s.NoteStoredPrivate(b.Context()); err != nil {
+			b.Fatal(err)
+		}
 	}
 }
