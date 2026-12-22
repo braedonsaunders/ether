@@ -474,52 +474,56 @@ func TestOpenAccountNotesRemovals(t *testing.T) {
 	}
 }
 
-// "Already there" is an answer and no add: nothing failed, the release is not
-// spent, and none of the job's adds is used, also when only one is left. The
-// account's item is bound once a reading shows it finished, as a match, and
-// followed while it downloads.
+// "Already there" is an answer: nothing was added, nothing failed, and the
+// release is not spent. The account's item is bound once a reading shows it
+// finished, as a match, and followed while it downloads. The answer takes one of
+// the job's adds, so an account that always gives it, and never shows the item,
+// is asked ten times at most.
 func TestDuplicateBindsTheItem(t *testing.T) {
 	for _, kind := range []string{config.DebridRealDebrid, config.DebridAllDebrid, config.DebridTorBox} {
-		for _, state := range []string{"finished", "moving"} {
+		for _, state := range []string{"finished", "moving", "never shown"} {
 			for _, picked := range []bool{false, true} {
-				for _, before := range []int{0, keep.MaxAdds - 1} {
-					t.Run(fmt.Sprintf("%s/%s/picked %v/%d adds before", kind, state, picked, before), func(t *testing.T) {
-						t.Parallel()
-						a := &openAccount{kind: kind, state: state, held: true}
-						o := newOpenRun(t, a, 1, picked)
-						o.j.Adds = before
-						o.j = must(o.s.Store.UpdateJob(t.Context(), o.j))
-						// The item comes to the account once the job has read it.
-						read := o.s.Inventories(o.readings(t))
-						if len(read) != 1 || len(read[0].Items) != 0 {
-							t.Fatalf("read %+v", read)
+				t.Run(fmt.Sprintf("%s/%s/picked %v", kind, state, picked), func(t *testing.T) {
+					t.Parallel()
+					a := &openAccount{kind: kind, state: state, held: true}
+					o := newOpenRun(t, a, 1, picked)
+					// The item comes to the account once the job has read it.
+					read := o.s.Inventories(o.readings(t))
+					if len(read) != 1 || len(read[0].Items) != 0 {
+						t.Fatalf("read %+v", read)
+					}
+					a.hashes = append(a.hashes, rankedHash(0))
+					a.hidden = true // nor is it in a list read at the add
+					o.step(t, false)
+					if len(a.asked) != 1 || keep.Spent(o.j.Attempts, "r000", rankedHash(0)) || o.j.Status == keep.JobFailed || len(o.open(t)) != 0 {
+						t.Fatalf("sent %v, job %+v, open %+v", a.asked, o.j, o.open(t))
+					}
+					if state == "never shown" {
+						o.drive(t, 10*24*time.Hour)
+						if len(a.asked) > keep.MaxAdds || len(o.j.Attempts) > 2*keep.MaxAdds { // each add, and that it is passed over
+							t.Fatalf("sent %d times, %d attempts", len(a.asked), len(o.j.Attempts))
 						}
-						a.hashes = append(a.hashes, rankedHash(0))
-						a.hidden = true // nor is it in a list read at the add
-						o.step(t, false)
-						a.hidden = false
-						if len(a.asked) != 1 || o.j.Adds != before || keep.Spent(o.j.Attempts, "r000", rankedHash(0)) || o.j.Status == keep.JobFailed || len(o.open(t)) != 0 {
-							t.Fatalf("sent %v, job %+v, open %+v", a.asked, o.j, o.open(t))
+						return
+					}
+					a.hidden = false
+					if state == "moving" {
+						for end := o.now.Add(time.Hour); o.j.Outcome != keep.JobDownloading && !o.due(t).After(end); {
+							o.advance(t)
 						}
-						if state == "moving" {
-							for end := o.now.Add(time.Hour); o.j.Outcome != keep.JobDownloading && !o.due(t).After(end); {
-								o.advance(t)
-							}
-							if o.j.Outcome != keep.JobDownloading || o.boundItem(t) != "" {
-								t.Fatalf("not followed: %+v", o.j)
-							}
-							a.state = "finished"
+						if o.j.Outcome != keep.JobDownloading || o.boundItem(t) != "" {
+							t.Fatalf("not followed: %+v", o.j)
 						}
-						o.drive(t, 7*time.Hour)
-						if got := o.boundItem(t); got != "77" || len(a.asked) != 1 || o.j.Status != keep.JobDone || o.j.Adds != before {
-							t.Fatalf("bound %q, sent %v, job %+v", got, a.asked, o.j)
-						}
-						b := must(o.s.Store.Bindings(t.Context(), o.j.KeepID))
-						if r := must(o.s.Store.AllRoutes(t.Context(), b[0].HoldID)); r[0].Origin != keep.OriginMatched {
-							t.Fatalf("bound as %s", r[0].Origin)
-						}
-					})
-				}
+						a.state = "finished"
+					}
+					o.drive(t, 7*time.Hour)
+					if got := o.boundItem(t); got != "77" || len(a.asked) != 1 || o.j.Status != keep.JobDone {
+						t.Fatalf("bound %q, sent %v, job %+v", got, a.asked, o.j)
+					}
+					b := must(o.s.Store.Bindings(t.Context(), o.j.KeepID))
+					if r := must(o.s.Store.AllRoutes(t.Context(), b[0].HoldID)); r[0].Origin != keep.OriginMatched {
+						t.Fatalf("bound as %s", r[0].Origin)
+					}
+				})
 			}
 		}
 	}
