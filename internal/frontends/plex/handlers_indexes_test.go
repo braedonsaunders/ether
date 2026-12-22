@@ -60,6 +60,42 @@ func addIndexSession(f *fixture, key core.RatingKey) {
 	}
 }
 
+type storedTrickplay struct {
+	fakeTrickplay
+	stored []byte
+}
+
+func (f *storedTrickplay) TrickplayEnabled() bool                                 { return true }
+func (f *storedTrickplay) RequestTrickplay(context.Context, core.TrickplaySource) {}
+func (f *storedTrickplay) StoredTrickplayBIF(core.TrickplaySource) ([]byte, bool) {
+	return f.stored, len(f.stored) > 0
+}
+
+func TestIndexServesStoredPreviewWithEveryFrame(t *testing.T) {
+	f := newFixture()
+	defer f.srv.Close()
+	var frames []transcode.BIFFrame
+	for at := time.Duration(0); at < time.Minute; at += 10 * time.Second {
+		frames = append(frames, transcode.BIFFrame{Time: at, JPEG: []byte{0xff, 0xd8, 0xff, 0xd9}})
+	}
+	stored, err := transcode.MarshalBIF(frames)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.srv.setTrickplay(&storedTrickplay{stored: stored})
+	addIndexSession(f, fightClub.Key)
+	f.playback.sessions["index-session"].Info = core.MediaInfo{Duration: time.Minute}
+	path := "/library/parts/" + fightClub.Key.String() + "/indexes/sd"
+	if rec := f.get(t, path); rec.Code != http.StatusOK || !bytes.Equal(rec.Body.Bytes(), stored) {
+		t.Fatalf("index: status=%d, %d bytes, want the stored %d", rec.Code, rec.Body.Len(), len(stored))
+	}
+	rec := f.get(t, path+"?interval=30000")
+	bif, err := transcode.ParseBIF(rec.Body.Bytes())
+	if err != nil || bif.Len() != 2 || bif.Time(1) != 30*time.Second {
+		t.Fatalf("30-second index: status=%d err=%v", rec.Code, err)
+	}
+}
+
 func TestIndexRoutesPrecedePartRouteAndServeBIFAndFrame(t *testing.T) {
 	f := newFixture()
 	defer f.srv.Close()

@@ -19,6 +19,14 @@ func (s *Server) previewSource(ctx context.Context, ps *frontend.PlaySession, re
 	return ok && provider.SourceTrickplay(ctx, ps, request, at)
 }
 
+func (s *Server) storedPreviewBIF(ps *frontend.PlaySession) ([]byte, bool) {
+	provider, ok := s.broker().(frontend.SourceStoredTrickplay)
+	if !ok {
+		return nil, false
+	}
+	return provider.SourceStoredTrickplayBIF(ps)
+}
+
 func (s *Server) canAdvertisePreview(ctx context.Context, pr *Request, info frontend.MediaInfo, ps *frontend.PlaySession) bool {
 	_, eligible := frontend.DescribeTrickplay(info.Duration, frontend.TrickplayCoarseInterval, frontend.TrickplayDefaultWidth)
 	return pr != nil && pr.User != nil && eligible &&
@@ -72,11 +80,15 @@ func (s *Server) handleIndexBIF(w http.ResponseWriter, r *http.Request) {
 		writeHTTPError(w, http.StatusNotFound)
 		return
 	}
-	if s.previewSource(r.Context(), ps, false, nil) {
+	// A complete stored index has every frame, so it needs no coarse layout.
+	data, stored := s.storedPreviewBIF(ps)
+	if !stored && s.previewSource(r.Context(), ps, false, nil) {
 		s.servePreviewIndex(w, r, key, ps)
 		return
 	}
-	data, ok := s.trickplayBIF(frontend.TrickplayCacheKey(ps))
+	if !stored {
+		data, ok = s.trickplayBIF(frontend.TrickplayCacheKey(ps))
+	}
 	if !ok || len(data) == 0 {
 		writeHTTPError(w, http.StatusNotFound)
 		return

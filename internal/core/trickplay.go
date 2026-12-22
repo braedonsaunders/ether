@@ -180,6 +180,12 @@ type TrickplayDemand interface {
 	RequestTrickplay(context.Context, TrickplaySource)
 }
 
+// StoredTrickplay is a provider that can read a complete preview index another
+// program already made for a local source.
+type StoredTrickplay interface {
+	StoredTrickplayBIF(TrickplaySource) ([]byte, bool)
+}
+
 // TrickplayFailures reports terminal failure for a release or requested window.
 // A nil request checks release-wide failure only.
 type TrickplayFailures interface {

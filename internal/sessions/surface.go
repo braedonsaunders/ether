@@ -1016,6 +1016,13 @@ func (s surface) SourceTrickplay(ctx context.Context, ps *core.PlaySession, requ
 	return ok && provider.SourceTrickplay(ctx, ps, request, frame)
 }
 
+func (s surface) SourceStoredTrickplayBIF(ps *core.PlaySession) ([]byte, bool) {
+	if provider, ok := s.broker.(frontend.SourceStoredTrickplay); ok {
+		return provider.SourceStoredTrickplayBIF(ps)
+	}
+	return nil, false
+}
+
 func (s surface) ItemTrickplayBIF(ctx context.Context, a frontend.SessionAccess, item core.RatingKey) ([]byte, error) {
 	if a.Protocol != s.protocol {
 		return nil, core.ErrUnauthorized

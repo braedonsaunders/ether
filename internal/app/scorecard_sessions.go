@@ -602,6 +602,13 @@ func (s scorecardSessionWrapper) SourceTrickplay(ctx context.Context, ps *core.P
 	return ok && provider.SourceTrickplay(ctx, ps, request, frame)
 }
 
+func (s scorecardSessionWrapper) SourceStoredTrickplayBIF(ps *core.PlaySession) ([]byte, bool) {
+	if provider, ok := s.embeddedScorecardSessions.(frontend.SourceStoredTrickplay); ok {
+		return provider.SourceStoredTrickplayBIF(ps)
+	}
+	return nil, false
+}
+
 func (s scorecardSessionWrapper) ItemTrickplayBIF(ctx context.Context, a frontend.SessionAccess, item core.RatingKey) ([]byte, error) {
 	if provider, ok := s.embeddedScorecardSessions.(frontend.ItemTrickplayBIF); ok {
 		return provider.ItemTrickplayBIF(ctx, a, item)

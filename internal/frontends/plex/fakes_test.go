@@ -1493,6 +1493,21 @@ func (t fixtureTrickplay) SetTrickplayFallback(id string, jpeg []byte) {
 		p.SetTrickplayFallback(id, jpeg)
 	}
 }
+func (t fixtureTrickplay) TrickplayEnabled() bool {
+	d, ok := t.provider().(core.TrickplayDemand)
+	return ok && d.TrickplayEnabled()
+}
+func (t fixtureTrickplay) RequestTrickplay(ctx context.Context, src core.TrickplaySource) {
+	if d, ok := t.provider().(core.TrickplayDemand); ok {
+		d.RequestTrickplay(ctx, src)
+	}
+}
+func (t fixtureTrickplay) StoredTrickplayBIF(src core.TrickplaySource) ([]byte, bool) {
+	if p, ok := t.provider().(core.StoredTrickplay); ok {
+		return p.StoredTrickplayBIF(src)
+	}
+	return nil, false
+}
 func (t fixtureTrickplay) CancelTrickplay(id string) {
 	if p := t.provider(); p != nil {
 		if c, ok := p.(frontend.TrickplayCanceler); ok {

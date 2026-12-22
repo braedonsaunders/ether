@@ -2298,6 +2298,12 @@ type SourceTrickplay interface {
 	SourceTrickplay(context.Context, *PlaySession, bool, *time.Duration) bool
 }
 
+// SourceStoredTrickplay returns the complete preview index already stored for a
+// part's authorized local source.
+type SourceStoredTrickplay interface {
+	SourceStoredTrickplayBIF(*PlaySession) ([]byte, bool)
+}
+
 // ItemTrickplayBIF serves the provider’s coarse index for the authorized playing
 // item, at the single width used to generate that index.
 type ItemTrickplayBIF interface {

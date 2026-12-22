@@ -672,6 +672,20 @@ func (b *Broker) SourceTrickplay(ctx context.Context, ps *core.PlaySession, requ
 	return !b.trickplayFailed(key, &req)
 }
 
+// SourceStoredTrickplayBIF returns the preview index another program made for
+// an already authorized local source.
+func (b *Broker) SourceStoredTrickplayBIF(ps *core.PlaySession) ([]byte, bool) {
+	if b == nil || b.deps.Playback == nil || ps == nil || !previewDemandEnabled(b.deps.Trickplay) {
+		return nil, false
+	}
+	stored, ok := b.deps.Trickplay.(core.StoredTrickplay)
+	input := b.deps.Playback.InputURL(ps.ID)
+	if !ok || input == "" {
+		return nil, false
+	}
+	return stored.StoredTrickplayBIF(core.TrickplaySource{InputURL: input, LocalLifetime: b.localPreviewLifetime(input)})
+}
+
 func (b *Broker) ItemTrickplayBIF(ctx context.Context, a frontend.SessionAccess, item core.RatingKey) ([]byte, error) {
 	req := core.TrickplayRequest{Coarse: true}
 	if b == nil || !previewDemandEnabled(b.deps.Trickplay) {

@@ -1021,6 +1021,7 @@ type Transcode struct {
 	RTXVideo RTXVideo `json:"rtxVideo"`
 
 	SeekPreviews        bool   `json:"seekPreviews"`
+	PlexMediaDir        string `json:"plexMediaDir"`     // a Plex server's Media folder; local files use the previews stored there
 	VideoTranscoding    string `json:"videoTranscoding"` // "on" (default) or "off" (movies and shows only; Live TV is unaffected)
 	FFmpegPath          string `json:"ffmpegPath"`       // empty = bundled, then PATH
 	FFprobePath         string `json:"ffprobePath"`

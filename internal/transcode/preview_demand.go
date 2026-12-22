@@ -147,6 +147,7 @@ func (t *Thumbnails) generateRequested(ctx context.Context, src core.TrickplaySo
 		return
 	}
 	toneMapped := keepsHDR(src.Info.Video())
+	t.loadStoredPreview(src)
 	t.restorePreview(src.ReleaseID, toneMapped)
 	if src.Request.EarlyFrame && src.LocalLifetime == nil {
 		t.generateSeekSheet(ctx, src, toneMapped)
@@ -773,22 +774,82 @@ func (t *Thumbnails) restorePreview(key string, toneMapped bool) bool {
 		return false
 	}
 	if bif != nil {
-		for i := 0; i < bif.Len(); i++ {
-			raw := bif.Frame(i)
-			if len(raw) > core.TrickplayMaxJPEGBytes || decodePreviewJPEG(raw) == nil {
-				continue
-			}
-			at := bif.Time(i)
-			t.mu.Lock()
-			// Copy each retained cell so it does not pin the file buffer.
-			t.mergePreviewFrameLocked(key, at, bytes.Clone(raw))
-			t.mu.Unlock()
-		}
+		_ = os.Chtimes(path, time.Now(), time.Now())
+		t.mergePreviewBIF(key, bif)
 	}
 	t.mu.Lock()
 	entry.previewRestored = true
 	t.mu.Unlock()
 	return true
+}
+
+func (t *Thumbnails) mergePreviewBIF(key string, bif *BIF) {
+	for i := 0; i < bif.Len(); i++ {
+		raw := bif.Frame(i)
+		if len(raw) > core.TrickplayMaxJPEGBytes || decodePreviewJPEG(raw) == nil {
+			continue
+		}
+		at := bif.Time(i)
+		t.mu.Lock()
+		// Copy each retained cell so it does not pin the file buffer.
+		t.mergePreviewFrameLocked(key, at, bytes.Clone(raw))
+		t.mu.Unlock()
+	}
+}
+
+// readStoredPreview returns the preview another program made for src. Only a
+// local file has one; a missing or damaged file means Ether makes its own.
+func (t *Thumbnails) readStoredPreview(src core.TrickplaySource) *BIF {
+	if t.storedPreview == nil || src.LocalLifetime == nil || src.LocalLifetime.Err() != nil {
+		return nil
+	}
+	path := t.storedPreview(src.InputURL)
+	if path == "" {
+		return nil
+	}
+	bif, err := t.readPreview(path)
+	if err != nil {
+		t.log.Debug("read stored seek previews", "err", err)
+		return nil
+	}
+	if bif == nil || bif.Len() == 0 {
+		return nil
+	}
+	return bif
+}
+
+// loadStoredPreview fills the entry from a stored preview, so only frames it
+// lacks are extracted.
+func (t *Thumbnails) loadStoredPreview(src core.TrickplaySource) {
+	t.mu.Lock()
+	loaded := t.entries[src.ReleaseID].storedLoaded
+	t.mu.Unlock()
+	if loaded {
+		return
+	}
+	bif := t.readStoredPreview(src)
+	if bif == nil {
+		return // It can still be made while this file plays.
+	}
+	t.mergePreviewBIF(src.ReleaseID, bif)
+	t.mu.Lock()
+	if entry := t.entries[src.ReleaseID]; entry != nil {
+		entry.storedLoaded = true
+	}
+	t.mu.Unlock()
+	t.log.Info("using stored seek previews", "key", src.ReleaseID, "frames", bif.Len())
+}
+
+// StoredTrickplayBIF returns a stored preview index with every frame it has.
+func (t *Thumbnails) StoredTrickplayBIF(src core.TrickplaySource) ([]byte, bool) {
+	if !t.TrickplayEnabled() {
+		return nil, false
+	}
+	bif := t.readStoredPreview(src)
+	if bif == nil {
+		return nil, false
+	}
+	return bif.data, true
 }
 
 func (t *Thumbnails) readPreview(path string) (*BIF, error) {
@@ -811,7 +872,6 @@ func (t *Thumbnails) readPreview(path string) (*BIF, error) {
 	if err != nil {
 		return nil, nil
 	}
-	_ = os.Chtimes(path, time.Now(), time.Now())
 	return bif, nil
 }
 
