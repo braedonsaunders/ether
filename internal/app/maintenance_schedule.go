@@ -56,6 +56,7 @@ type quietMaintenance struct{ ran, next time.Time }
 // schedule moves on without a write: an idle server's scheduler does not
 // rewrite its task rows every pass. A restart runs such a task once more.
 var errNothingDue = errors.New("nothing was due")
+var errIntegrityBusy = errors.New("a database integrity check is already running")
 
 type maintenanceRequest struct {
 	id        string
@@ -74,6 +75,7 @@ type maintenanceRow struct {
 	LastRun         *time.Time `json:"lastRun,omitempty"`
 	NextRun         *time.Time `json:"nextRun,omitempty"`
 	Running         bool       `json:"running"`
+	Queued          bool       `json:"queued,omitempty"`
 	Failure         string     `json:"failure,omitempty"`
 	FailureCode     string     `json:"failureCode,omitempty"`
 	FailureProvider string     `json:"failureProvider,omitempty"`
@@ -167,7 +169,7 @@ func (a *App) maintainDatabase(ctx context.Context) error {
 		return errIntegrityDeferred
 	}
 	if !a.integrityChecking.CompareAndSwap(false, true) {
-		return fmt.Errorf("a database integrity check is already running")
+		return errIntegrityBusy
 	}
 	defer a.integrityChecking.Store(false)
 	if a.maybeAutoCompact(ctx) {
@@ -253,10 +255,11 @@ func (a *App) maintenanceRows(ctx context.Context, tasks []maintenanceTask, now 
 	c := &a.maintenance
 	c.mu.Lock()
 	running := c.running
+	queued := c.request
 	c.mu.Unlock()
 	rows := make([]maintenanceRow, 0, len(tasks))
 	for _, task := range tasks {
-		row := maintenanceRow{ID: task.id, Running: running == task.id}
+		row := maintenanceRow{ID: task.id, Running: running == task.id, Queued: queued != nil && queued.id == task.id}
 		var lastRun, due int64
 		err := a.db.QueryRowContext(ctx, `SELECT last_run,next_due,failure,failure_code,failure_provider FROM maintenance_task WHERE id=?`, task.id).Scan(&lastRun, &due, &row.Failure, &row.FailureCode, &row.FailureProvider)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
@@ -293,7 +296,7 @@ func (a *App) maintenanceRows(ctx context.Context, tasks []maintenanceTask, now 
 				}
 			}
 		}
-		if task.interval > 0 && !row.Running {
+		if task.interval > 0 && !row.Running && !row.Queued {
 			next := maxTime(now, row.due)
 			if task.needsWindow() {
 				next = nextMaintenanceOpening(next, cfg)
@@ -415,6 +418,8 @@ func (a *App) maintenancePass(ctx context.Context, quietest *int) error {
 		c.request, req = nil, nil
 	}
 	c.mu.Unlock()
+	databaseBusy := a.integrityChecking.Load()
+	queuedCheck := req != nil && req.id == "database" && databaseBusy
 	if !open {
 		*quietest = math.MaxInt
 	}
@@ -445,10 +450,10 @@ func (a *App) maintenancePass(ctx context.Context, quietest *int) error {
 	for i, task := range tasks {
 		row := rows[i]
 		manual := req != nil && req.id == task.id
-		if req != nil && !manual {
+		if req != nil && !manual && !queuedCheck {
 			continue
 		}
-		if task.id == "database" && databaseDeferred {
+		if task.id == "database" && (databaseDeferred || databaseBusy) {
 			continue
 		}
 		if task.id == "backup" && !manual && (a.backups.ScheduledDeferred(ctx) || a.upgradeSpaceDefersBackup(ctx, now)) {
@@ -478,7 +483,13 @@ func (a *App) performMaintenance(ctx context.Context, now time.Time, task mainte
 		c.mu.Unlock()
 		return nil
 	}
-	c.request, c.running = nil, task.id
+	if req != nil && req.id == task.id {
+		c.request = nil
+	} else {
+		// Scheduled work can run while a queued database task waits.
+		req = nil
+	}
+	c.running = task.id
 	c.mu.Unlock()
 	defer func() {
 		c.mu.Lock()
@@ -551,6 +562,16 @@ func (a *App) performMaintenance(ctx context.Context, now time.Time, task mainte
 	workErr := work.Err()
 	cancel()
 	<-done
+	if errors.Is(runErr, errIntegrityBusy) {
+		// A check can start between selecting the task and taking the scan.
+		// Keep its manual request for the next pass, with no failure recorded.
+		if req != nil && ctx.Err() == nil {
+			c.mu.Lock()
+			c.request = req
+			c.mu.Unlock()
+		}
+		return nil
+	}
 	if errors.Is(runErr, errIntegrityDeferred) || errors.Is(runErr, backup.ErrScheduledDeferred) {
 		return nil
 	}

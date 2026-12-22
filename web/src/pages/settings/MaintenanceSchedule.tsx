@@ -123,9 +123,11 @@ function MaintenanceTasks({
               <span className="block">
                 {task.running
                   ? t("Running…")
-                  : task.nextRun
-                    ? t("Next run: {time}", { time: formatDateTime(task.nextRun) })
-                    : t("Schedule off")}
+                  : task.queued
+                    ? t("Waiting")
+                    : task.nextRun
+                      ? t("Next run: {time}", { time: formatDateTime(task.nextRun) })
+                      : t("Schedule off")}
               </span>
               {task.failure ? <span className="block text-danger">{taskFailure(task)}</span> : null}
             </>
@@ -138,7 +140,7 @@ function MaintenanceTasks({
                 databaseDeferred ||
                 busy ||
                 !status.data?.canRun ||
-                status.data.tasks.some((row) => row.running)
+                status.data.tasks.some((row) => row.running || row.queued)
               }
               onClick={() => void run(task.id)}
             >

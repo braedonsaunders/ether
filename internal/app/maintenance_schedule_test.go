@@ -5,9 +5,72 @@ import (
 	"testing"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/cluster"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/store"
 )
+
+func TestManualDatabaseMaintenanceWaitsForIntegrityCheck(t *testing.T) {
+	ctx := t.Context()
+	cfg, err := config.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cfg.Close()
+	if err := cfg.Update(func(c *config.Config) error {
+		c.Updates.MaintenanceStart, c.Updates.MaintenanceEnd = "00:00", "00:00"
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	db, err := store.OpenMemory(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	a := &App{db: db, cfg: cfg, log: quietLog(), cluster: cluster.NewSolo(cluster.Local{}, nil)}
+	defer a.background.Close()
+	a.maintenance.wake = make(chan struct{}, 1)
+	now := time.Now().Truncate(time.Second)
+	if err := a.saveMaintenance(ctx, "retention", now, now.Add(time.Hour), "", nil); err != nil {
+		t.Fatal(err)
+	}
+	var vaultRuns int
+	a.vaultCompact = func(context.Context) error { vaultRuns++; return nil }
+	a.integrityChecking.Store(true)
+	if _, err := a.requestMaintenance(ctx, "database", true); err != nil {
+		t.Fatal(err)
+	}
+	task := maintenanceTask{"database", 24 * time.Hour, false, a.maintainDatabase}
+	queued := a.maintenance.request
+	// Exercise the race where the check takes its slot after the scheduler
+	// selected database maintenance.
+	if err := a.performMaintenance(ctx, now, task, maintenanceRow{ID: task.id}, queued, 0); err != nil {
+		t.Fatal(err)
+	}
+	databaseRow := func() maintenanceRow {
+		t.Helper()
+		rows, err := a.maintenanceRows(ctx, []maintenanceTask{task}, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return rows[0]
+	}
+	quietest := 0
+	if err := a.maintenancePass(ctx, &quietest); err != nil || vaultRuns != 1 {
+		t.Fatalf("scheduled maintenance while the check runs: vault runs=%d, err=%v", vaultRuns, err)
+	}
+	if row := databaseRow(); !row.Queued || row.Running || row.LastRun != nil || row.Failure != "" || a.maintenance.request != queued {
+		t.Fatalf("database task should still be waiting: %+v", row)
+	}
+	a.integrityChecking.Store(false)
+	if err := a.maintenancePass(ctx, &quietest); err != nil {
+		t.Fatal(err)
+	}
+	if row := databaseRow(); row.Queued || row.Running || row.LastRun == nil || row.Failure != "" || a.maintenance.request != nil {
+		t.Fatalf("database task should have completed: %+v", row)
+	}
+}
 
 func TestMaintenanceSchedule(t *testing.T) {
 	now := time.Date(2026, 12, 3, 17, 0, 0, 0, time.Local)

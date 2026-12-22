@@ -1,7 +1,7 @@
-import { screen } from "@testing-library/react";
+import { fireEvent, screen } from "@testing-library/react";
 import { expect, it, vi } from "vitest";
 import { databaseApi } from "../../lib/database";
-import { renderApp } from "../../test/harness";
+import { calls, renderApp } from "../../test/harness";
 
 it("disables the database maintenance task alongside Check again during an upgrade", async () => {
   renderApp("/maintenance/database", { upgradingDatabase: true, upgradeProgress: true });
@@ -15,6 +15,26 @@ it("disables the database maintenance task alongside Check again during an upgra
 it("offers database maintenance when there is no upgrade", async () => {
   renderApp("/maintenance/database");
   expect(await screen.findByRole("button", { name: "Run now" })).toBeEnabled();
+});
+
+it("shows queued database maintenance as waiting", async () => {
+  let queued = false;
+  const { fake } = renderApp("/maintenance/database", {}, (server) => {
+    const original = server.fetch;
+    server.fetch = async (input, init) => {
+      if (String(input).endsWith("/maintenance/database") && init?.method === "POST") {
+        queued = true;
+      }
+      if (String(input).endsWith("/maintenance")) {
+        return Response.json({ canRun: true, tasks: [{ id: "database", running: false, queued }] });
+      }
+      return original(input, init);
+    };
+  });
+  fireEvent.click(await screen.findByRole("button", { name: "Run now" }));
+  expect(await screen.findByText("Waiting")).toBeVisible();
+  expect(screen.getByRole("button", { name: "Run now" })).toBeDisabled();
+  expect(calls(fake, "POST", "/maintenance/database")).toHaveLength(1);
 });
 
 it("refreshes the measured file size while upgrade work still defers the check", async () => {
