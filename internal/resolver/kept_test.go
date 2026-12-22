@@ -54,6 +54,8 @@ type keptRD struct {
 	hash, path              string
 	size                    int64
 	others                  []vault.TorrentFile // the item's other files, listed after the bound one
+
+	another bool // the account holds a second finished item of it, "other"
 }
 
 func (r *keptRD) count(req string) {
@@ -78,7 +80,7 @@ func (r *keptRD) handler(t *testing.T) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		r.count(req.Method + " " + req.URL.Path)
 		r.mu.Lock()
-		gone, dead, auth, again, status, hash, path := r.gone, r.dead, r.auth, r.again, r.status, r.hash, r.path
+		gone, dead, auth, again, another, status, hash, path := r.gone, r.dead, r.auth, r.again, r.another, r.status, r.hash, r.path
 		r.mu.Unlock()
 		if status == "" {
 			status = "downloaded"
@@ -90,12 +92,14 @@ func (r *keptRD) handler(t *testing.T) http.Handler {
 		}
 		switch {
 		case req.URL.Path == "/torrents":
-			if gone {
-				fmt.Fprint(w, "[]")
-				return
+			var items []string
+			for id, held := range map[string]bool{"kept": !gone, "other": another} {
+				if held {
+					items = append(items, fmt.Sprintf(`{"id":"%s","hash":"%s","status":"%s","bytes":%d}`, id, hash, status, r.size))
+				}
 			}
-			fmt.Fprintf(w, `[{"id":"kept","hash":"%s","status":"%s","bytes":%d}]`, hash, status, r.size)
-		case req.URL.Path == "/torrents/info/kept", again && req.URL.Path == "/torrents/info/added":
+			fmt.Fprintf(w, "[%s]", strings.Join(items, ","))
+		case req.URL.Path == "/torrents/info/kept", again && req.URL.Path == "/torrents/info/added", another && req.URL.Path == "/torrents/info/other":
 			id := strings.TrimPrefix(req.URL.Path, "/torrents/info/")
 			if gone && id == "kept" {
 				w.WriteHeader(http.StatusNotFound)
@@ -688,6 +692,61 @@ func TestKeptPlay(t *testing.T) {
 				if row.hit && (w.opens.Load() != 2 || w.rd2.requests["GET /torrents/info/kept"] != 1) {
 					t.Errorf("opens %d, second account %v", w.opens.Load(), w.rd2.requests)
 				}
+			}
+		})
+	}
+}
+
+// TestKeptPlayOtherItem: the recorded item is gone and its account holds
+// another finished item of the torrent. Before Keep has recorded it, Play
+// plays the torrent just as without Keep; once it is recorded, the kept Play
+// opens it, with no add, whether or not the lost one is still recorded.
+func TestKeptPlayOtherItem(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		items []string // recorded, in order
+		held  bool
+	}{
+		{"not recorded yet", []string{"kept"}, false},
+		{"recorded beside the lost one", []string{"kept", "other"}, true},
+		{"recorded, the lost one settled", []string{"other"}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			run := func(kept bool) (*keptWorld, *core.Resolution, string) {
+				w := newKeptWorld(t, filmSetup())
+				w.rd.gone, w.rd.another, w.rd.again = true, true, true
+				var record *keep.Held
+				if kept {
+					held := w.held
+					held.Routes = nil
+					for _, id := range tc.items {
+						route := w.held.Routes[0]
+						route.ItemID = id
+						held.Routes = append(held.Routes, route)
+					}
+					record = &held
+				}
+				s := w.resolver(record, &fakeIndexer{})
+				res, err := w.play(s, w.ctx, webCaps(), nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return w, res, keptSignature(s, res, err)
+			}
+			w, res, got := run(true)
+			p, err := debrid.DecodePayload(res.NZB)
+			if err != nil || p.Held != tc.held || !strings.EqualFold(p.InfoHash, hashTop) || p.TorrentID != "other" {
+				t.Fatalf("payload %+v %v", p, err)
+			}
+			if n := w.rd.adds(); n != 0 {
+				t.Errorf("%d adds", n)
+			}
+			if tc.held {
+				return
+			}
+			without, _, want := run(false)
+			if got != want || w.rd.adds() != without.rd.adds() {
+				t.Errorf("not the ordinary Play:\n kept    %s, %d adds\n without %s, %d adds", got, w.rd.adds(), want, without.rd.adds())
 			}
 		})
 	}
