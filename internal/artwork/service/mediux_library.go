@@ -303,9 +303,17 @@ func MediUXLibraryChild(batch string, key core.RatingKey) string {
 }
 
 func (a Source) NextMediUXLibraryChild(ctx context.Context, owner int64, batch, after string) (string, error) {
+	// Child keys are positive int64s in decimal. Keep the same punctuation
+	// in both bounds so the primary-key range also works when PostgreSQL
+	// sorts punctuation differently from SQLite's binary collation.
+	prefix := batch + "."
+	if after == "" {
+		after = prefix + "0"
+	}
 	var id string
 	err := store.WorkDB(ctx, a.ManualArtworkDB).QueryRowContext(ctx, `SELECT id FROM artwork_mediux_application
-		WHERE id>? AND id<? AND owner=? ORDER BY id LIMIT 1`, max(batch+".", after), batch+"/", owner).Scan(&id)
+		WHERE id>? AND id<? AND owner=? AND selection=? ORDER BY id LIMIT 1`,
+		after, prefix+"9999999999999999999", owner, batch).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
 		err = core.ErrNotFound
 	}

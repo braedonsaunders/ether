@@ -481,6 +481,45 @@ func TestMediUXSelectiveRestoreClosesApplicationWithNoAppliedAssets(t *testing.T
 	}
 }
 
+func TestMediUXLibraryChildPagesKeepBatchAndOwnerScope(t *testing.T) {
+	ctx := t.Context()
+	db := store.OpenTest(t)
+	source := Source{ManualArtworkDB: db}
+	const owner int64 = 42
+	const batch = "875fbf62959a40ef8f68e71801752636"
+	first := MediUXLibraryChild(batch, 1000000000006100)
+	last := MediUXLibraryChild(batch, 9223372036854775807)
+	for _, row := range []struct {
+		id        string
+		owner     int64
+		selection string
+	}{
+		{batch, owner, mediuxLibrarySelection},
+		{first, owner, batch},
+		{MediUXLibraryChild(batch, 1000000000006101), owner + 1, batch},
+		{MediUXLibraryChild(batch, 1000000000006102), owner, "unrelated-selection"},
+		{last, owner, batch},
+		{MediUXLibraryChild("875fbf62959a40ef8f68e71801752637", 1000000000006100), owner, batch},
+	} {
+		if _, err := db.ExecContext(ctx, `INSERT INTO artwork_mediux_application
+			(id,owner,target,created,selection,payload) VALUES (?, ?, 1, 1, ?, '{}')`,
+			row.id, row.owner, row.selection); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cursor := ""
+	for _, want := range []string{first, last} {
+		id, err := source.NextMediUXLibraryChild(ctx, owner, batch, cursor)
+		if err != nil || id != want {
+			t.Fatalf("child after %q = %q, %v; want %q", cursor, id, err, want)
+		}
+		cursor = id
+	}
+	if id, err := source.NextMediUXLibraryChild(ctx, owner, batch, cursor); id != "" || !errors.Is(err, core.ErrNotFound) {
+		t.Fatalf("after final child returned %q, %v", id, err)
+	}
+}
+
 func TestMediUXLibraryRevertContinuesAfterAnEpisodeIsRemoved(t *testing.T) {
 	ctx := t.Context()
 	source, _, owner, show, _, episode := mediuxTwoStores(t)
