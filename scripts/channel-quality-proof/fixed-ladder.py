@@ -422,17 +422,105 @@ def check_plex_case(media_path, event_path, wire_path, startup_policy="strict"):
     }
 
 
+def check_late_join_http(event_path):
+    """Check repeated 0/3000 HTTP attempts using per-attempt payload matches."""
+    events = read_events(event_path)
+    starts = [i for i, e in enumerate(events) if e.get("event") == "case"]
+    if not starts:
+        return [{"failures": ["no HTTP late-join attempts captured"]}]
+    changes = [
+        (utc(e["time"].split()[0].removeprefix("time=")), e["fields"])
+        for e in events if e.get("event") == "decision" and e.get("msg") == "channel bitrate changed"
+        and e.get("fields", {}).get("bitrate_kbps") == "3000"
+    ]
+    return [
+        check_late_join_attempt(events[first:last], changes)
+        for first, last in zip(starts, starts[1:] + [len(events)])
+    ]
+
+
+def check_late_join_attempt(events, changes):
+    case, cap = events[0], 3000
+    limited = [e for e in events if e.get("cap") == cap]
+    join = next((e for e in limited if e.get("event") == "join"), None)
+    fetches = [e for e in limited if e.get("event") == "segment"]
+    details = {"label": case["label"], "sha": case["sha"], "limit": case["limit"]}
+    failures = []
+    if join is None or not fetches:
+        return {**details, "failures": ["missing capped join or HTTP media"]}
+
+    cutoff = utc(join["utc"])
+    first = fetches[0]
+    advertised = next((e for e in limited if e.get("event") == "first_advertised"), {})
+    first_fetch = utc(first["utc"])
+    if advertised.get("firstSegment") != first["seq"] or not cutoff <= utc(advertised["utc"]) <= first_fetch:
+        failures.append("first fetched segment does not match the initial capped playlist")
+    first_media_ms = next((e["elapsed"] * 1000 for e in limited if e.get("event") == "firstMedia"), None)
+    if first_media_ms is None:
+        failures.append("first HTTP media timing is missing")
+
+    # The other viewer may fetch a shared segment later. Match across the entire
+    # attempt, while using the actual timestamp to decide whether it existed yet.
+    running = {
+        (e["container"], e["sha256"]): e
+        for e in events if e.get("event") == "segment" and e.get("cap") == 0 and e.get("sha256")
+    }
+    mapped, preexisting_rates, remaining_rates = [], [], []
+    for media in fetches:
+        original = running.get((media.get("container"), media.get("sha256")))
+        if original is None or original["size"] != media["size"] or original["duration"] != media["duration"]:
+            failures.append(f"public sequence {media['seq']} has no exact running-viewer payload match")
+            continue
+        if media.get("sourceSeq", original["seq"]) != original["seq"] or media.get("observedAt", original["utc"]) != original["utc"]:
+            failures.append(f"public sequence {media['seq']} disagrees with its payload provenance")
+        mapped.append((media, original["seq"]))
+        preexisting = utc(original["utc"]) < cutoff
+        size, duration = media["size"], media["duration"]
+        if size <= 0 or duration <= 0:
+            failures.append(f"public sequence {media['seq']} has invalid size or duration")
+            continue
+        kbps = size * 0.008 / duration
+        (preexisting_rates if preexisting else remaining_rates).append(kbps)
+        if kbps > (2 * cap if preexisting else cap):
+            failures.append(f"public sequence {media['seq']} exceeds its media allowance")
+
+    changed = [live for at, live in changes if cutoff <= at <= utc(fetches[-1]["utc"])]
+    marked = [(media, src) for media, src in mapped if media.get("discontinuity") is True]
+    if len(changed) != 1 or len(marked) != 1 or int(changed[0]["segment"]) != marked[0][1]:
+        failures.append("the configured bitrate drop does not match one marked source boundary")
+    skipped = 0
+    for (before, previous), (after, current) in zip(mapped, mapped[1:]):
+        missing = current - previous - 1
+        if after["seq"] != before["seq"] + 1 or missing < 0 or missing > STARTUP_SKIP_SEGMENTS:
+            failures.append(f"invalid sequence transition {before['seq']} to {after['seq']}")
+        elif missing and after.get("discontinuity") is not True:
+            failures.append(f"unmarked skipped source media before sequence {after['seq']}")
+        else:
+            skipped += missing
+    return {
+        **details, "transport": first["container"], "firstPublicSequence": first["seq"],
+        "firstFetchMs": round((first_fetch - cutoff) * 1000, 3), "firstMediaMs": first_media_ms,
+        "matchedPayloads": len(mapped), "capturedPayloads": len(fetches),
+        "preexistingPeakKbps": max(preexisting_rates, default=None),
+        "peakKbpsWithoutPrejoinProof": max(remaining_rates, default=None),
+        "configuredRateChange": changed, "markedPublicSequences": [media["seq"] for media, _ in marked],
+        "skippedSourceSegments": skipped, "decodedClockContinuity": None, "failures": failures,
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--case", nargs=2, action="append", default=[], type=Path, metavar=("MEDIA_JSON", "EVENTS"))
     parser.add_argument("--plex-case", nargs=3, action="append", default=[], type=Path, metavar=("MEDIA_JSON", "EVENTS", "WIRE_JSON"))
+    parser.add_argument("--late-join-http", action="append", default=[], type=Path, metavar="EVENTS")
     parser.add_argument("--policy", choices=("strict", "cpu-baseline-share", "cpu-720-baseline-share"), default="strict")
     parser.add_argument("--startup-policy", choices=("strict", "buffered-2x"), default="strict")
     args = parser.parse_args()
-    if not (args.case or args.plex_case):
-        parser.error("provide at least one --case or --plex-case")
+    if not (args.case or args.plex_case or args.late_join_http):
+        parser.error("provide at least one --case, --plex-case or --late-join-http")
     runs = [check_case(media, events, args.policy, args.startup_policy) for media, events in args.case]
     plex = [check_plex_case(media, events, wire, args.startup_policy) for media, events, wire in args.plex_case]
+    late_http = [run for events in args.late_join_http for run in check_late_join_http(events)]
     orders = defaultdict(set)
     for run in runs:
         orders[run["sha"], run["limit"], run["trial"], run["vod"]["requested"]].add(run["reverse"])
@@ -440,8 +528,11 @@ def main():
         {"sha": sha, "limit": limit, "trial": trial, "vod": vod}
         for (sha, limit, trial, vod), seen in orders.items() if seen != {False, True}
     ]
-    print(json.dumps({"runs": runs, "missingMatchedOrder": incomplete, "plex": plex}, indent=2))
-    return 1 if incomplete or any(run["failures"] for run in runs + plex) else 0
+    report = {"runs": runs, "missingMatchedOrder": incomplete, "plex": plex}
+    if args.late_join_http:
+        report["lateJoinHttp"] = late_http
+    print(json.dumps(report, indent=2))
+    return 1 if incomplete or any(run["failures"] for run in runs + plex + late_http) else 0
 
 
 if __name__ == "__main__":

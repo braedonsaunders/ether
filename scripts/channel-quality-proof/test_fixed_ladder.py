@@ -73,5 +73,38 @@ class BufferedStartupTest(unittest.TestCase):
         self.assertEqual(oracle.playback_jumps(3000, self.viewer, self.events, result), ([boundary], []))
 
 
+class LateJoinHTTPTest(unittest.TestCase):
+    def setUp(self):
+        def at(second):
+            return f"2026-12-22T02:00:{second:02}Z"
+
+        self.events = [
+            {"event": "case", "label": "film1", "sha": "test", "limit": 2},
+            {"event": "join", "cap": 3000, "utc": at(1)},
+            {"event": "first_advertised", "cap": 3000, "firstSegment": 0, "utc": at(2)},
+            {"event": "first_advertised", "cap": 3000, "firstSegment": 0, "utc": at(2)},
+            {"event": "firstMedia", "cap": 3000, "elapsed": 0.02, "utc": at(2)},
+        ]
+        for seq, (payload, size, source_seq, read_at, fetched_at) in enumerate([
+            ("old", 1_200_000, 0, 0, 2), ("limited", 500_000, 3, 4, 3),
+        ]):
+            base = {"event": "segment", "container": "ts", "sha256": payload, "size": size, "duration": 2}
+            self.events.append({**base, "cap": 3000, "seq": seq, "utc": at(fetched_at), "discontinuity": seq == 1})
+            self.events.append({**base, "cap": 0, "seq": source_seq, "utc": at(read_at)})
+        self.changes = [(oracle.utc(at(3)), {"segment": "3", "bitrate_kbps": "3000"})]
+
+    def test_matches_later_running_viewer_fetch_and_deduplicates_start(self):
+        result = oracle.check_late_join_attempt(self.events, self.changes)
+        self.assertEqual(result["failures"], [])
+        self.assertEqual(result["matchedPayloads"], 2)
+        self.assertEqual(result["skippedSourceSegments"], 2)
+        self.assertIsNone(result["decodedClockContinuity"])
+
+    def test_above_cap_media_without_a_prior_fetch_fails(self):
+        self.events[6]["utc"] = self.events[7]["utc"]
+        result = oracle.check_late_join_attempt(self.events, self.changes)
+        self.assertIn("public sequence 0 exceeds its media allowance", result["failures"])
+
+
 if __name__ == "__main__":
     unittest.main()
