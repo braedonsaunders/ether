@@ -62,9 +62,17 @@ func TestPluginShelfReadFailureIsRetryable(t *testing.T) {
 			},
 		}
 		var readErr error
+		var releaseRead <-chan struct{}
 		exp := &revisionedPluginShelfExperience{pluginShelfTestExperience: &pluginShelfTestExperience{
 			kindVideoHubExperience: &kindVideoHubExperience{Experience: base.experienceService()},
-			read: func(context.Context, *frontend.Viewer, frontend.Device, string, string) ([]frontend.Row, error) {
+			read: func(ctx context.Context, _ *frontend.Viewer, _ frontend.Device, _, _ string) ([]frontend.Row, error) {
+				if releaseRead != nil {
+					select {
+					case <-releaseRead:
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					}
+				}
 				if readErr != nil {
 					return nil, fmt.Errorf("read plugin row: %w", readErr)
 				}
@@ -90,16 +98,21 @@ func TestPluginShelfReadFailureIsRetryable(t *testing.T) {
 			}
 			return rr
 		}
-		// Home never waits on the read: it answers without the plugin rows
-		// and reports the read's outcome once the read has landed.
+		// Hold the source past Home's short wait so both the partial
+		// response and the eventual error are exercised.
 		serve := func(path string) *httptest.ResponseRecorder {
 			if strings.HasPrefix(path, "/hubs/items") {
 				return serveOnce(path)
 			}
-			if rr := serveOnce(path); rr.Code != http.StatusOK || rr.Header().Get("X-Ether-Home-Partial") == "" {
+			release := make(chan struct{})
+			releaseRead = release
+			rr := serveOnce(path)
+			close(release)
+			synctest.Wait()
+			releaseRead = nil
+			if rr.Code != http.StatusOK || rr.Header().Get("X-Ether-Home-Partial") == "" || rr.Header().Get("Cache-Control") != "no-store" {
 				t.Fatalf("%s before the read landed: status=%d headers=%v", path, rr.Code, rr.Header())
 			}
-			synctest.Wait()
 			return serveOnce(path)
 		}
 		for _, tc := range []struct {
