@@ -180,6 +180,70 @@ func (s *Service) KeepWithinLimits(t *core.Title, profile string, rel core.Relea
 	return !below && rejectPolicy(rel, t, p, core.ClientCaps{}, false, false) == "", nil
 }
 
+// RankHeldForKeep ranks held torrents for t under the stored profile, by
+// SearchForKeep's rules, and returns those Keep would take, best first. A held
+// release may come as it was matched for another episode: it is judged as the
+// whole torrent (askedAsPack). Each row gets t's own target and release ID, and
+// a strict pin leaves only the pinned torrent. It asks no source and fetches
+// nothing: where a fact is not stored, it returns an error and the search
+// decides.
+func (s *Service) RankHeldForKeep(ctx context.Context, t *core.Title, profile string, held []core.Release) ([]core.Release, error) {
+	if t == nil || core.ExplicitPlay(ctx) {
+		return nil, core.ErrNotFound
+	}
+	p, ok := core.FindProfile(s.qualityCfg().Profiles, profile)
+	if !ok {
+		return nil, ErrUnknownProfile
+	}
+	if !slices.ContainsFunc(held, func(r core.Release) bool { return !s.titleNameBlocked(t.Key, r.Name) }) {
+		return nil, nil // whatever else is unknown
+	}
+	if usesPluginRanking(p) {
+		return nil, core.ErrSourceUnavailable // plugins may ask the network
+	}
+	ctx = core.WithIndexerPurpose(core.WithKeptBackground(core.WithoutOnDemandStreams(ctx)), core.IndexerPurposeKeep)
+	ctx = core.WithLocalResponse(ctx)
+	ctx, coverage := core.WithSearchCoverage(ctx)
+	ctx, _ = core.WithPrivateHashes(ctx)
+	req := core.ResolveRequest{Title: t}
+	search := s.numberedRequest(ctx, s.searchRequest(ctx, t), true)
+	core.NotePrivate(ctx, held)
+	held = slices.Clone(held)
+	for i := range held {
+		held[i] = askedAsPack(held[i])
+		held[i].Info = core.ReleaseInfo{} // it can say the one episode's file; the name is read again
+	}
+	var rows []core.Release
+	if pin, ok := s.PinFor(t.Key); ok && !pin.Fallback {
+		core.NotePrivate(ctx, []core.Release{pin.Release})
+		hash := pin.Release.TorrentInfoHash()
+		if hash != "" && slices.ContainsFunc(held, func(r core.Release) bool { return r.TorrentInfoHash() == hash }) {
+			rows = []core.Release{pin.Release}
+		}
+	} else {
+		rows = s.normalizeSearchResults(search, held)
+	}
+	rows = slices.DeleteFunc(rows, func(r core.Release) bool {
+		return r.Protocol != core.ProtocolTorrent || s.titleNameBlocked(t.Key, r.Name)
+	})
+	ranked, _, err := s.rankCandidatesWith(ctx, req, search, p, rows, nil, "", rankEnv{})
+	if err != nil {
+		return nil, err
+	}
+	if coverage.MissingEvidence() || coverage.Incomplete() {
+		return nil, core.ErrSourceUnavailable // to judge them
+	}
+	var out []core.Release
+	for i := range ranked {
+		if s.keepGate(t.Key, &ranked[i]) == "" {
+			r := ranked[i].rel
+			r.InfoHash = r.TorrentInfoHash()
+			out = append(out, r)
+		}
+	}
+	return out, ctx.Err()
+}
+
 // countIndexerTorrents counts the torrents an indexer search returned,
 // before library rows join them: attached and native local files are
 // direct releases, never torrents, so they are not counted.

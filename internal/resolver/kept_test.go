@@ -447,6 +447,20 @@ func keptRows() []keptRow {
 	// The record knows the item on one of the two accounts.
 	oneRoute := func(h *keep.Held) { h.Routes = h.Routes[1:] }
 	rdState := func(f func(*keptRD)) func(*keptWorld) { return func(w *keptWorld) { f(w.rd) } }
+	// The owner blocked the release after its copy was bound: just now, when
+	// Play starts afresh in any case, or before a start of the server.
+	blocked := func(id string, restarted bool) func(*Service, *keptWorld) {
+		return func(s *Service, w *keptWorld) {
+			if err := s.setTitleBlock(w.ctx, w.title, id, keptFilmName, true, nil); err != nil {
+				w.t.Fatal(err)
+			}
+			if restarted {
+				s.mu.Lock()
+				clear(s.searchCache)
+				s.mu.Unlock()
+			}
+		}
+	}
 	return []keptRow{
 		{name: "ready film", hit: true},
 		{name: "ready episode in a pack", setup: func(s *keptSetup) { *s = packSetup() }, hit: true},
@@ -517,6 +531,9 @@ func keptRows() []keptRow {
 				w.t.Fatal(err)
 			}
 		}, fell: "rank"}, // ranking already drops it
+		{name: "blocked for the title under the bound id", play: blocked("leader", true), fell: "gate"},
+		{name: "blocked for the title under the vault id", play: blocked("vault-bt:"+hashTop, true), fell: "rank"},
+		{name: "blocked for the title just now", play: blocked("leader", false)},
 		{name: "a prepared copy is playing", ctx: func(ctx context.Context, w *keptWorld) context.Context {
 			return context.WithValue(ctx, preparedAutoKey{}, &core.Resolution{Title: w.title.Key, Release: keptOther(), NZB: []byte("nzb:other")})
 		}, fell: "playing"},

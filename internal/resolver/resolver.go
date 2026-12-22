@@ -158,6 +158,7 @@ type Options struct {
 	// opened. Neither may block. Nil: nobody listens.
 	KeptOpen func(keep.Held) func(reason string)
 	// SeriesNamesake reports a same-name show with a different premiere year.
+	// It must read only local catalogue data; no upstream calls.
 	SeriesNamesake func(ctx context.Context, show core.RatingKey, title string, year int) (bool, error)
 	// SeriesYearConflict reports whether the catalogue holds a different
 	// show titled title that first aired in year (see series_year.go).
@@ -4316,6 +4317,13 @@ func retargetPack(rel core.Release, sreq core.SearchRequest) core.Release {
 	if !rel.Info.FullSeason {
 		return rel
 	}
+	return withTarget(askedAsPack(rel), sreq)
+}
+
+// askedAsPack returns a torrent as itself, without what its source said or
+// Ether chose for the one episode it was found for, so that another episode
+// can be judged and get its own file.
+func askedAsPack(rel core.Release) core.Release {
 	if rel.Target != nil && rel.Target.PackID != "" {
 		rel.ID = rel.Target.PackID
 	}
@@ -4335,7 +4343,7 @@ func retargetPack(rel core.Release, sreq core.SearchRequest) core.Release {
 	// The new target selects files for the requested episode.
 	rel.FileName = ""
 	rel.Target = nil
-	return withTarget(rel, sreq)
+	return rel
 }
 
 // packIdentity returns a stable key grouping the same season pack across episodes.
