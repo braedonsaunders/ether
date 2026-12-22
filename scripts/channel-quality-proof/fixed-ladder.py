@@ -69,11 +69,20 @@ def check_case(media_path, event_path, policy="strict"):
     viewers = {v["requestedCapKbps"]: v for v in media["viewers"]}
     settled_media = {}
     settled_rates = {}
+    first_frames = {}
     clock_gaps = {}
     for cap in sorted(CAPS):
         v = viewers.get(cap, {})
         if v.get("firstProgrammeMarker") is None:
             failures.append(f"cap {cap} did not decode a programme frame")
+        first = next((s for s in v.get("segments", []) if s.get("videoFrames", 0) > 0), {})
+        first_rate = first.get("publishedKbps")
+        first_frames[cap] = {
+            "seq": first.get("seq"), "height": first.get("height"), "publishedKbps": first_rate,
+            "firstDecodableFetchSeconds": v.get("firstDecodableFetchSeconds"),
+        }
+        if cap > 0 and first and (first_rate is None or first_rate > cap):
+            failures.append(f"cap {cap} was not honored in its first decoded segment")
         if any("error" in s for s in v.get("segments", [])) or any(b["sequenceGap"] for b in v.get("boundaries", [])):
             failures.append(f"cap {cap} has incomplete archived media")
         jumps = [b for b in v.get("boundaries", []) if any(
@@ -191,6 +200,7 @@ def check_case(media_path, event_path, policy="strict"):
         "actualArrivalOrder": joins, "channelJoinPeak": peak_joining, "physicalPeak": peak,
         "settledPhysicalSamples": len(settled), "settledEncoderFlags": settled[-1].get("encoders", []) if settled else [],
         "chargedSlotPeak": max(charged, default=None),
+        "firstMediaByCap": first_frames,
         "settledKbpsByCap": settled_rates, "vod": vod, "fullKbpsAfterDeparture": rate(returned),
         "settledHeightsByCap": {cap: sorted({s["height"] for s in rows}) for cap, rows in settled_media.items()},
         "clockGapsByCap": clock_gaps,
