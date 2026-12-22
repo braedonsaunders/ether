@@ -138,6 +138,7 @@ def main():
     check.add_argument("--at", default="0")
     check.add_argument("--expect-source", choices=CLIPS.keys() | SDR_CLIPS.keys())
     check.add_argument("--expect-height", type=int)
+    check.add_argument("--expect-codec")
     check.add_argument("--genuine-4k", action="store_true")
     args = parser.parse_args()
     if args.command == "generate":
@@ -151,6 +152,8 @@ def main():
         raise SystemExit(f"expected source marker {args.expect_source}")
     if args.expect_height and result["height"] != args.expect_height:
         raise SystemExit(f"expected height {args.expect_height}")
+    if args.expect_codec and result["codec_name"] != args.expect_codec:
+        raise SystemExit(f"expected codec {args.expect_codec}")
     if args.genuine_4k and (result["sourceMarker"] != "native4k" or (result["nativeStripeAmplitude"] or 0) < 25):
         raise SystemExit("the genuine 4K source and native-resolution stripe detail were not both visible")
 

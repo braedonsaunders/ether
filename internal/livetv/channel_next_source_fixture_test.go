@@ -92,7 +92,7 @@ func TestChannelQualityRealNextProgrammeAtFixedHeight(t *testing.T) {
 }
 
 func TestChannelQualityRealUHDProgrammeAtFixedHeight(t *testing.T) {
-	checkNextSourceFixture(t, "ETHER_CHANNEL_UHD_FIXTURES", 2160, 24000, "native4k", map[string]string{
+	checkNextSourceFixture(t, "ETHER_CHANNEL_UHD_FIXTURES", 2160, uhdKbps, "native4k", map[string]string{
 		"baseline": "Channel.Quality.Aurora.2026.1080p.WEB-DL.H264.mkv",
 		"native4k": "Channel.Quality.Aurora.2026.2160p.WEB-DL.H264.mkv",
 		"next":     "Channel.Quality.Harbor.2026.1080p.WEB-DL.H264.mkv",
@@ -149,8 +149,9 @@ func checkNextSourceFixture(t *testing.T, key string, height, bitrate int, bette
 			}
 			defer m.Close()
 			format := transcode.RawFormat{Width: height * 16 / 9, Height: height, FPSNum: 30, FPSDen: 1, SampleRate: 48000, Channels: 2, PixelFormat: "yuv420p"}
+			codec := pictureCodec(height)
 			enc, err := m.StartEncoder(ctx, transcode.EncoderRequest{Source: format, SegmentDuration: 2 * time.Second,
-				Decision: core.Decision{VideoCodec: "h264", AudioCodec: "aac", MaxHeight: height, BitrateKbps: bitrate}})
+				Decision: core.Decision{VideoCodec: codec, AudioCodec: "aac", MaxHeight: height, BitrateKbps: bitrate}})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -162,8 +163,7 @@ func checkNextSourceFixture(t *testing.T, key string, height, bitrate int, bette
 			if _, err := s.SaveChannel(ctx, c); err != nil {
 				t.Fatal(err)
 			}
-			p := &scheduleBroadcastPlanner{s: s, channel: c, user: core.User{ID: 1, IsOwner: true}, format: format, runner: m,
-				sourceKbps: 3000, caps: core.ClientCaps{BroadcastSourceMaxHeight: height}}
+			p := &scheduleBroadcastPlanner{s: s, channel: c, user: core.User{ID: 1, IsOwner: true}, format: format, runner: m, sourceKbps: 3000}
 			const duration = 96 * time.Second
 			tick := 0
 			for i := range 2 {
@@ -244,7 +244,7 @@ func checkNextSourceFixture(t *testing.T, key string, height, bitrate int, bette
 					if err := os.WriteFile(path, blob, 0600); err != nil {
 						t.Fatal(err)
 					}
-					args := []string{"-B", script, "inspect", path, "--expect-source", want, "--expect-height", strconv.Itoa(height)}
+					args := []string{"-B", script, "inspect", path, "--expect-source", want, "--expect-height", strconv.Itoa(height), "--expect-codec", codec}
 					if want == "native4k" {
 						args = append(args, "--genuine-4k")
 					}

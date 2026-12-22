@@ -42,7 +42,7 @@ ETHER_CHANNEL_UHD_FIXTURES="$fixture_dir" go test ./internal/livetv \
   -run 'TestChannelQualityRealUHDProgrammeAtFixedHeight|TestChannelUHDUsesBitstreamTransferWithoutContainerTag' -count=1 -v
 ```
 
-The synthetic handoff uses SDR and a software H.264 encoder. Run the exact
+The synthetic handoff uses SDR and a software HEVC encoder. Run the exact
 normal integrated build with its measured fixed 4K HEVC path separately. For
 the HDR run, establish the source transfer and base layer from the probe,
 compare the SMPTE 2084 and HLG samples to a known SDR conversion, and capture
