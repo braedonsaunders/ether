@@ -163,7 +163,7 @@ func (s *Service) TitleBrowseRank(ctx context.Context, q BrowseQuery, sort core.
 			if isPG {
 				rankValue = titleRankPopularityFunction + "(i.fields)"
 			} else {
-				rankFrom += " INDEXED BY " + titleRankPopularityIndex(desc)
+				rankFrom += " INDEXED BY " + titleRankPopularityIndex(false)
 			}
 		}
 	}

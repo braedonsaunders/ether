@@ -128,7 +128,8 @@ func TestTitleBrowseRankPagesAcrossStores(t *testing.T) {
 		query := "SELECT * FROM (" + rank.SQL + " ORDER BY sort_value " + direction + " NULLS LAST, rating_key ASC LIMIT ?) source_page"
 		args := append(append([]any(nil), rank.Args...), 2)
 		var plan string
-		if store.DialectOf(db) == store.Postgres {
+		postgres := store.DialectOf(db) == store.Postgres
+		if postgres {
 			if err := db.QueryRowContext(ctx, "EXPLAIN (FORMAT JSON) "+query, args...).Scan(&plan); err != nil {
 				t.Fatal(err)
 			}
@@ -137,11 +138,11 @@ func TestTitleBrowseRankPagesAcrossStores(t *testing.T) {
 			}
 		} else {
 			plan = explainSQLitePlan(t, ctx, db, query, args...)
-			if strings.Contains(plan, "TEMP B-TREE") {
+			if strings.Contains(plan, "TEMP B-TREE FOR ORDER BY") || !desc && strings.Contains(plan, "TEMP B-TREE") {
 				t.Fatalf("bounded plugin popularity source sorts in SQLite: %s", plan)
 			}
 		}
-		if want := titleRankPopularityIndex(desc); !strings.Contains(plan, want) {
+		if want := titleRankPopularityIndex(postgres && desc); !strings.Contains(plan, want) {
 			t.Fatalf("bounded plugin popularity source uses %q, want index %s", plan, want)
 		}
 	}

@@ -915,6 +915,9 @@ func (s *Service) buildBrowsePlan(
 			singleLevel = true
 		}
 		keyIndex = libraryBrowseIndex(col, desc, singleLevel)
+		if !isPG {
+			keyIndex = sqliteLibraryBrowseIndex(col, singleLevel)
+		}
 	}
 	return browseQueryPlan{
 		collectionID: q.CollectionID, libraryID: q.LibraryID, ratingCap: int(contentrating.EnforceLevelOf(q.MaxContentRating)), scoreFloor: int(max(q.TabPolicy.PluginScoreFloor(), q.ScopePolicy.PluginScoreFloor(), q.Policy.PluginScoreFloor())),

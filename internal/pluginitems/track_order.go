@@ -77,8 +77,9 @@ func installTrackOrder(dialect store.Dialect, collation, triggers string) func(c
 				{"plugin_items_level", "library_id,level"},
 				{"plugin_items_children", "library_id,parent_ref"},
 			} {
-				if _, err := tx.ExecContext(ctx, fmt.Sprintf("CREATE INDEX IF NOT EXISTS %s_track_order_%s ON plugin_items(%s,track_order %s,item_ref %s)",
-					scope.name, dir, scope.columns, dir, dir)); err != nil {
+				ddl := fmt.Sprintf("CREATE INDEX IF NOT EXISTS %s_track_order_%s ON plugin_items(%s,track_order %s,item_ref %s)",
+					scope.name, dir, scope.columns, dir, dir)
+				if _, err := tx.ExecContext(ctx, store.WithoutRetired(dialect, ddl)); err != nil {
 					return err
 				}
 			}

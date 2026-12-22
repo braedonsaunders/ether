@@ -57,7 +57,9 @@ func titleRankIndexSource(postgres, collection bool, sort core.SortOrder, desc b
 	if postgres || (sort != core.SortTitle && sort != core.SortAdded) {
 		return from
 	}
-	name, _ := titleRankIndex(collection, sort, desc)
+	// Whole-library SQLite ranks retain the ascending index. Collection
+	// ranks keep their own indexes and existing order.
+	name, _ := titleRankIndex(collection, sort, collection && desc)
 	if collection {
 		return collectionEntryJoin(false, "plugin_collection_items r INDEXED BY "+name)
 	}
