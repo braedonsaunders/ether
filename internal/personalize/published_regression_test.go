@@ -77,6 +77,72 @@ func TestDegradedEmptyModelKeepsGoodPublication(t *testing.T) {
 	}
 }
 
+func TestIdleViewerModelReloadsCommittedRows(t *testing.T) {
+	h := newHarness(t, nil)
+	ctx := t.Context()
+	const idle, active, building int64 = 7, 8, 9
+	revisions := make(map[int64]uint64)
+	for _, id := range []int64{idle, active, building, genericID} {
+		v, err := h.e.publishRecommendationModel(ctx, id, samplePublication(id, testNow, "First"), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		revisions[id] = v
+		h.e.readPublishedModel(ctx, id)
+	}
+	h.clock.Set(testNow.Add(idleViewerModelAge - time.Second))
+	h.e.readPublishedModel(ctx, active)
+	h.e.mu.Lock()
+	// Hold a model refresh open across the idle sweep.
+	h.e.flights[building] = &flight{}
+	first := h.e.models[idle]
+	h.e.pageModels = map[int64]pageModel{idle: {minute: testNow.Unix() / 60, model: first}}
+	h.e.mu.Unlock()
+	defer func() {
+		h.e.mu.Lock()
+		delete(h.e.flights, building)
+		h.e.mu.Unlock()
+	}()
+	if first == nil {
+		t.Fatal("viewer model was never resident")
+	}
+	h.clock.Set(testNow.Add(idleViewerModelAge))
+	h.e.pruneMemos(h.clock.Now())
+	h.e.mu.Lock()
+	removed := h.e.models[idle] == nil && h.e.pageModels[idle].model == nil
+	kept := h.e.models[active] != nil && h.e.models[building] != nil && h.e.models[genericID] != nil
+	h.e.mu.Unlock()
+	if !removed || !kept {
+		t.Fatalf("idle model released %t, active/shared/refreshing models kept %t", removed, kept)
+	}
+
+	epoch := core.HomeWorkEpoch()
+	h.e.readPublishedModel(ctx, idle)
+	if core.HomeWorkEpoch() != epoch {
+		t.Fatal("restoring the same publication invalidated other Home responses")
+	}
+	h.e.mu.Lock()
+	reloaded := h.e.models[idle]
+	h.e.mu.Unlock()
+	if reloaded == nil || reloaded == first || reloaded.version != revisions[idle] || reloaded.rows[0].items[0].t.Title != "First" {
+		t.Fatalf("returning viewer did not get the same committed rows: %+v", reloaded)
+	}
+
+	h.clock.Set(testNow.Add(2 * idleViewerModelAge))
+	h.e.pruneMemos(h.clock.Now())
+	updated, err := h.e.publishRecommendationModel(ctx, idle, samplePublication(idle, h.clock.Now(), "Current"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.e.readPublishedModel(ctx, idle)
+	h.e.mu.Lock()
+	latest := h.e.models[idle]
+	h.e.mu.Unlock()
+	if latest == nil || latest.version != updated || latest.rows[0].items[0].t.Title != "Current" {
+		t.Fatalf("returning viewer missed a newer publication: %+v", latest)
+	}
+}
+
 func TestCanceledRebuildStillPublishes(t *testing.T) {
 	ready := make(chan struct{})
 	h := newHarness(t, func(o *Options) { o.Ready = ready })

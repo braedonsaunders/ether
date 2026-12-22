@@ -320,6 +320,7 @@ FROM personalize_plays WHERE user_id = ?`, userID, userID, userID).Scan(&watchRe
 	installed := false
 	if old := e.models[userID]; old == nil || old.version < m.version {
 		e.models[userID] = m
+		e.noteInstalledViewerModelLocked(userID, m.version)
 		installed = true
 	}
 	e.mu.Unlock()

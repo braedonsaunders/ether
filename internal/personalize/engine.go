@@ -293,6 +293,8 @@ type Engine struct {
 	modelRetries  map[int64]time.Time
 	debounce      map[int64]*time.Timer
 	debounceForce map[int64]bool
+
+	modelResidency map[int64]viewerModelResidency
 	// pages are the saved Recommendations pages (pages.go); saveMu
 	// serializes page writes.
 	pages         map[core.PageKey]core.RowPage
@@ -1216,6 +1218,7 @@ func (e *Engine) pruneMemos(now time.Time) {
 			delete(e.pageModels, viewer)
 		}
 	}
+	e.releaseIdleViewerModelsLocked(now)
 	e.mu.Unlock()
 	e.memoMu.Lock()
 	for k, ent := range e.memo {

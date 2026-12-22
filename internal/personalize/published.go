@@ -89,17 +89,18 @@ func (e *Engine) loadPublishedModel(ctx context.Context, id int64) (*userModel, 
 // installed model.
 func (e *Engine) installPublishedModel(id int64, previous *userModel, known uint64, stamp homepublish.Stamp, output *outputModel) *userModel {
 	invalid := stamp.Invalid || stamp.Revision != known && stamp.Revision != 0 && output.Taste.Affinities == nil
-	if (stamp.Revision == 0 || invalid) && previous != nil && !previous.publishedInputAt.IsZero() {
+	if stamp.Revision == 0 || invalid {
 		e.mu.Lock()
-		if e.models[id] == previous {
+		if e.models[id] == previous && (previous == nil || !previous.publishedInputAt.IsZero()) {
 			delete(e.models, id)
 			delete(e.pageModels, id)
+			delete(e.modelResidency, id)
 		}
 		replacement := e.models[id]
 		e.mu.Unlock()
 		return replacement
 	}
-	if stamp.Revision == known || stamp.Revision == 0 || invalid {
+	if stamp.Revision == known {
 		return previous
 	}
 	model := decodeOutputModel(output)
@@ -107,15 +108,15 @@ func (e *Engine) installPublishedModel(id int64, previous *userModel, known uint
 	model.user.ID = id
 	model.librarySource = e.libraryCandidateSource()
 	e.mu.Lock()
-	installed := false
+	settled := false
 	if current := e.models[id]; current == nil || current.version < model.version {
 		e.models[id] = model
-		installed = true
+		settled = e.noteInstalledViewerModelLocked(id, model.version)
 	} else {
 		model = current
 	}
 	e.mu.Unlock()
-	if installed {
+	if settled {
 		// Another node published it; Home built without it reported it as pending.
 		core.HomeWorkSettled()
 	}
@@ -123,6 +124,11 @@ func (e *Engine) installPublishedModel(id int64, previous *userModel, known uint
 }
 
 func (e *Engine) readPublishedModel(ctx context.Context, id int64) {
+	if id > 0 {
+		e.mu.Lock()
+		e.touchViewerModelLocked(id)
+		e.mu.Unlock()
+	}
 	_, err := reqmemo.Do(ctx, fmt.Sprintf("personalize:published:%p:%d:%t", e, id, id > 0 && wantsTasteDetail(ctx)), func() (*userModel, error) {
 		return e.loadPublishedModel(ctx, id)
 	})
