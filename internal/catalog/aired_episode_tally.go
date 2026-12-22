@@ -38,40 +38,16 @@ func (c *Catalog) AiredEpisodeTallies(ctx context.Context, userID int64, shows [
 	if !settled.IsZero() && settled.Unix() < settle {
 		settle = settled.Unix()
 	}
-	day := time.Unix(asOf, 0).UTC().Format(time.DateOnly)
-	settledDay := time.Unix(settle, 0).UTC().Format(time.DateOnly)
 	if len(keys) > 0 {
-		scope, args, err := c.currentEpisodeScope(ctx, keys)
+		chosen, err := c.readShowOrders(ctx, keys)
 		if err != nil {
 			return nil, err
 		}
-		counted, listed := "", ""
-		if len(named) > 0 {
-			counted, _ = c.keyMembership("e.key", true, named)
-			listed, _ = c.keyMembership("e.key", false, named)
-			counted = " AND " + counted
-			listed = " OR " + listed
+		query, args, err := c.airedEpisodeTallyQuery(ctx, keys, chosen, userID, asOf, settle, named)
+		if err != nil {
+			return nil, err
 		}
-		args = append(args, userID, asOf, day, settle, settledDay)
-		if len(named) > 0 {
-			_, bind := c.keyMembership("e.key", true, named)
-			args = append(args, bind...)
-		}
-		args = append(args, asOf, day, settle, settledDay)
-		if len(named) > 0 {
-			_, bind := c.keyMembership("e.key", false, named)
-			args = append(args, bind...)
-		}
-		// Drive both lookups from the selected shows using the shared episode join.
-		rows, err := store.QueryRead(ctx, c.metadataReader(ctx), scope+`SELECT e.show_key,e.season,CAST(0 AS BIGINT),COUNT(*),COUNT(w.rating_key)
-`+scopedEpisodeTitles+`
- LEFT JOIN state_watch w ON w.user_id=? AND w.rating_key=e.key AND w.view_count>0
- WHERE t.key=e.key AND t.adult=0 AND `+scopedAired+` AND `+scopedAired+counted+`
- GROUP BY e.show_key,e.season
- UNION ALL
- SELECT e.show_key,e.season,e.key,1,0
-`+scopedEpisodeTitles+`
- WHERE t.key=e.key AND t.adult=0 AND `+scopedAired+` AND (`+scopedAirAfter+listed+`)`, args...)
+		rows, err := store.QueryRead(ctx, c.metadataReader(ctx), query, args...)
 		if err != nil {
 			return nil, err
 		}
@@ -88,7 +64,9 @@ func (c *Catalog) AiredEpisodeTallies(ctx context.Context, userID int64, shows [
 			}
 			tally.Total += n
 			if key != 0 {
-				tally.Judge = append(tally.Judge, core.RatingKey(key))
+				for range n {
+					tally.Judge = append(tally.Judge, core.RatingKey(key))
+				}
 			} else {
 				tally.Seasons[season] = core.EpisodeTally{Aired: n, Played: played}
 			}
@@ -101,4 +79,37 @@ func (c *Catalog) AiredEpisodeTallies(ctx context.Context, userID int64, shows [
 		}
 	}
 	return out, nil
+}
+
+func (c *Catalog) airedEpisodeTallyQuery(ctx context.Context, shows []core.RatingKey, chosen map[core.RatingKey]showOrder, userID, asOf, settle int64, named []core.RatingKey) (string, []any, error) {
+	selected, args, err := episodeScopeSelection(store.DialectOf(c.metadataReader(ctx)), shows, chosen)
+	if err != nil {
+		return "", nil, err
+	}
+	// Counts only need the season number. Leaving out the canonical season
+	// key keeps the episode lookup entirely within the children index.
+	scope := episodeScopeProjectionSQL(selected, "0", c.indexedBy(titleChildrenIndex))
+	judgeKey := "CAST(0 AS BIGINT)"
+	if settle < asOf || len(named) > 0 {
+		judge := scopedAirAfter
+		args = append(args, settle, time.Unix(settle, 0).UTC().Format(time.DateOnly))
+		if len(named) > 0 {
+			listed, bind := c.keyMembership("e.key", false, named)
+			judge += " OR " + listed
+			args = append(args, bind...)
+		}
+		judgeKey = "CASE WHEN " + judge + " THEN e.key ELSE " + judgeKey + " END"
+	}
+	args = append(args, asOf, time.Unix(asOf, 0).UTC().Format(time.DateOnly), userID)
+	// Group settled rows by season and rows to judge by episode key in the
+	// same pass. Watch history is needed only for the settled group.
+	return scope + `,
+ aired_episodes AS (
+ SELECT e.show_key,e.season,e.key,` + judgeKey + ` AS judge_key
+ FROM scoped_episodes e WHERE e.adult=0 AND ` + scopedAired + `
+ )
+ SELECT e.show_key,e.season,e.judge_key,COUNT(*),COUNT(w.rating_key)
+ FROM aired_episodes e LEFT JOIN state_watch w
+ ON e.judge_key=0 AND w.user_id=? AND w.rating_key=e.key AND w.view_count>0
+ GROUP BY e.show_key,e.season,e.judge_key`, args, nil
 }

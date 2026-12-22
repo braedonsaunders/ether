@@ -103,8 +103,18 @@ func TestSourceOrderPreservesEpisodeIdentityAcrossOrders(t *testing.T) {
 		t.Fatalf("next: %+v %v", next, err)
 	}
 	tallies, err := c.AiredEpisodeTallies(ctx, user, []core.RatingKey{show}, time.Time{}, nil)
-	if err != nil || tallies[show].Seasons[1].Played != 1 {
+	if err != nil || tallies[show].Total != 2 || tallies[show].Seasons[1] != (core.EpisodeTally{Aired: 2, Played: 1}) {
 		t.Fatalf("watch state: %+v %v", tallies, err)
+	}
+	special := core.EpisodeKey(70, 0, 1)
+	if err := c.UpsertDetailedTitle(ctx, core.Title{Key: special, Type: core.TypeEpisode, ShowKey: show, ShowIDs: core.IDs{TMDB: 70}, Episode: 1,
+		Title: "Special", Released: metadataDate("2025-01-01")}); err != nil {
+		t.Fatal(err)
+	}
+	tallies, err = c.AiredEpisodeTallies(ctx, user, []core.RatingKey{show}, metadataDate("2025-01-01"), nil)
+	if err != nil || tallies[show].Total != 3 || len(tallies[show].Judge) != 1 || tallies[show].Judge[0] != legacy ||
+		tallies[show].Seasons[0].Aired != 1 || tallies[show].Seasons[1] != (core.EpisodeTally{Aired: 1}) {
+		t.Fatalf("provider air dates, retained special and watch key: %+v %v", tallies, err)
 	}
 	if err := c.SetEpisodeOrder(ctx, show, core.EpisodeOrder{}); err != nil {
 		t.Fatal(err)
