@@ -184,6 +184,9 @@ func (p *pass) try(ctx context.Context, j keep.Job, t *core.Title, d decision, w
 			if receipt.Sent && receipt.Outcome == debrid.KeepRejected && debrid.KeepHeld(err) {
 				r.Settle.Held = true
 			}
+			if r.Settle != nil && r.Settle.Receipt.Outcome == keep.ReceiptUnsent && errors.Is(err, core.ErrDebridAuth) {
+				r.Verdict = runner.AccountUnreadable
+			}
 			return r, false
 		}
 		// No row: nothing was sent (Authorize precedes a send). An item
@@ -213,6 +216,9 @@ func (p *pass) try(ctx context.Context, j keep.Job, t *core.Title, d decision, w
 			r.Verdict, r.Err, r.Found = runner.Exhausted, nil, ""
 		case receipt.Outcome == debrid.KeepPending:
 			r.Verdict, r.Found = runner.Downloading, ""
+		case class == debrid.KeepPreSendUnread:
+			left = errors.Join(left, err)
+			continue
 		case class == debrid.KeepPreSendOff:
 			trial = trial || debrid.KeepTrialStays(err)
 			r.Verdict, r.Err, r.Found = runner.AddsOff, nil, ""
@@ -540,7 +546,9 @@ func (p *pass) answer(ctx context.Context, j keep.Job, t *core.Title, a debrid.K
 	in.CachedOnly = !p.downloads()
 	r.Settle = in
 	defer func() { in.RetryAt = core.SourceRetryAt(r.Err) }()
-	if !rc.Sent {
+	// An add whose login is refused is no add: the account cannot be used, and
+	// nothing is said of the release.
+	if !rc.Sent || rc.Outcome == debrid.KeepRejected && errors.Is(r.Err, core.ErrDebridAuth) {
 		in.Receipt = keep.Receipt{Outcome: keep.ReceiptUnsent}
 		return
 	}

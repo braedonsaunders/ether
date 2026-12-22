@@ -34,6 +34,7 @@ type openAccount struct {
 	odd, part bool
 	held      bool // an add of a hash it has is a duplicate
 	refused   int  // the status of every answer; 0 none
+	addsOnly  bool // no, only of the answers to an add, which is not made
 	failing   bool // every request fails
 	readings  int  // whole readings: each asks for the account's name
 	removed   []string
@@ -108,8 +109,10 @@ func (a *openAccount) RoundTrip(r *http.Request) (*http.Response, error) {
 		a.removed = append(a.removed, r.Method+" "+p)
 	}
 	code, h := 200, http.Header{}
+	asked, hashes := len(a.asked), a.hashes
 	body, err := a.answer(r, &code, h)
-	if a.refused != 0 && err == nil {
+	if a.refused != 0 && err == nil && (!a.addsOnly || len(a.asked) > asked) {
+		a.hashes = hashes
 		code, body = a.refused, map[string]string{
 			config.DebridRealDebrid: `{"error":"bad_token","error_code":8}`,
 			config.DebridAllDebrid:  `{"status":"error","error":{"code":"AUTH_BAD_APIKEY","message":"x"}}`,
@@ -467,6 +470,58 @@ func TestOpenAccountNotesRemovals(t *testing.T) {
 		check(t, err)
 		if _ = p.Remove(t.Context(), "77"); len(a.removed) != 1 {
 			t.Errorf("%s: %v", kind, a.removed)
+		}
+	}
+}
+
+// An account that refuses the login is one that cannot be read. The title says
+// so and waits: it is asked again when the pause of a quarter of an hour ends,
+// at most half an hour later. That is so too when the add itself is what the
+// account refuses: it is no add, the release is not spent and a pick does not
+// fail.
+func TestRefusedLoginIsUnreadable(t *testing.T) {
+	for _, kind := range openKinds {
+		for _, adds := range []bool{false, true} {
+			for _, picked := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/the add alone %v/picked %v", kind, adds, picked), func(t *testing.T) {
+					t.Parallel()
+					a := &openAccount{kind: kind, state: "finished"}
+					o := newOpenRun(t, a, 1, picked)
+					a.refused, a.addsOnly = http.StatusUnauthorized, adds
+					var last time.Time // the add was asked for
+					for range 5 {
+						sent := len(a.asked)
+						o.step(t, false)
+						if n := len(a.asked) - sent; n > 1 || n > 0 && (!adds || !last.IsZero() && o.now.Sub(last) < 15*time.Minute) {
+							t.Fatalf("asked %v at %v, before that at %v", a.asked, o.now, last)
+						} else if n > 0 {
+							last = o.now
+						}
+						if adds && last.IsZero() {
+							t.Fatal("no add was asked for")
+						}
+						if open := o.open(t); len(open) != 0 {
+							t.Fatalf("open %+v", open)
+						}
+						want := keep.ReasonAccountUnreadable
+						if picked {
+							want = keep.ReasonPicked
+						}
+						if wait := o.j.WaitUntil.Sub(o.now); keep.Spent(o.j.Attempts, "r000", rankedHash(0)) || o.j.Status != keep.JobParked || o.j.Outcome != keep.JobWaiting || o.j.Reason != want || o.j.SelectionStop != "" || wait <= 0 || wait > 30*time.Minute {
+							t.Fatalf("waits %v: %+v", wait, o.j)
+						}
+						o.now = o.j.WaitUntil.Add(time.Millisecond)
+					}
+					if keep.Spent(o.j.Attempts, "r000", rankedHash(0)) || o.j.Adds != 0 {
+						t.Fatalf("counted: %+v", o.j)
+					}
+					a.refused, a.asked, a.hashes = 0, nil, nil
+					o.drive(t, 2*time.Hour)
+					if got := o.boundItem(t); got != "77" || len(a.asked) != 1 {
+						t.Fatalf("bound %q, sent %v, job %+v", got, a.asked, o.j)
+					}
+				})
+			}
 		}
 	}
 }

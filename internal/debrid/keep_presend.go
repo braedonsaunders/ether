@@ -30,6 +30,9 @@ const (
 	// Keep may not use; the release is passed over there until the time the
 	// error names, and the next one is tried.
 	KeepPreSendHeld
+	// KeepPreSendUnread: the account refuses the login, so it is one that
+	// cannot be read. Another may take the release; else the title waits.
+	KeepPreSendUnread
 )
 
 // keepPreSend is the one table of errors a Keep add can return before
@@ -55,13 +58,13 @@ var keepPreSend = []struct {
 	{errKeepRefusalWait, KeepPreSendWait},
 	{errRDAddPaused, KeepPreSendWait},
 	// The account takes no Keep adds: switched off, none configured, no
-	// backups here, its credentials refused, nothing behind it.
+	// backups here, nothing behind it.
 	{ErrKeepAddsOff, KeepPreSendOff},
 	{ErrNoProvider, KeepPreSendOff},
 	{ErrKeepBackupRefused, KeepPreSendOff},
 	{ErrKeepUnmeasured, KeepPreSendOff},
 	{errKeepTrialStays, KeepPreSendOff},
-	{core.ErrDebridAuth, KeepPreSendOff}, // ErrAuth
+	{core.ErrDebridAuth, KeepPreSendUnread}, // ErrAuth
 	{errDebridgeNoUpstream, KeepPreSendOff},
 	{errDebridgeQuota, KeepPreSendOff},
 	// This release on this account: a private release it cannot add

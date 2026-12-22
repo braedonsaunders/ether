@@ -101,7 +101,7 @@ func TestExecutePreSendRefusals(t *testing.T) {
 		"not cached here":    fmt.Errorf("checked by another node: %w", core.ErrNotCached),
 	}
 	for name, refusal := range refusals {
-		for _, order := range [][2]string{{"refuse", "send"}, {"refuse", "off"}, {"off", "refuse"}, {"refuse", "wait"}, {"refuse", "refuse"}, {"refuse", ""}} {
+		for _, order := range [][2]string{{"refuse", "send"}, {"refuse", "off"}, {"off", "refuse"}, {"refuse", "wait"}, {"refuse", "refuse"}, {"refuse", ""}, {"login", "send"}, {"refuse", "login"}, {"login", "refuse"}, {"login", "login"}, {"login", ""}} {
 			t.Run(fmt.Sprintf("%s/%s,%s", name, order[0], order[1]), func(t *testing.T) {
 				ctx := t.Context()
 				s, j := execution(t)
@@ -126,10 +126,9 @@ func TestExecutePreSendRefusals(t *testing.T) {
 					case "refuse":
 						return debrid.KeepReceipt{Outcome: debrid.KeepUnsent}, refusal
 					case "off":
-						if name == "not a torrent file" { // an account whose credentials are refused is off too
-							return debrid.KeepReceipt{Outcome: debrid.KeepUnsent}, fmt.Errorf("listing: %w", debrid.ErrAuth)
-						}
 						return debrid.KeepReceipt{Outcome: debrid.KeepUnsent}, debrid.ErrKeepAddsOff
+					case "login":
+						return debrid.KeepReceipt{Outcome: debrid.KeepUnsent}, fmt.Errorf("listing: %w", debrid.ErrAuth)
 					case "wait":
 						return debrid.KeepReceipt{Outcome: debrid.KeepUnsent}, core.ErrDownloadLimit
 					}
@@ -146,6 +145,15 @@ func TestExecutePreSendRefusals(t *testing.T) {
 				case order[1] == "wait":
 					if r.Verdict == runner.Refused || keep.Spent(r.Attempts, "r000", "") || r.WaitProviderID != "two" {
 						t.Fatalf("a waiting account excluded the release: %+v", r)
+					}
+					return
+				case slices.Contains(order[:], "login"):
+					// Not every account was asked, so nothing is excluded, and the
+					// title says why it waits. The next release has its turn where
+					// one was.
+					next := slices.ContainsFunc(calls, func(c string) bool { return strings.HasSuffix(c, ":r001") })
+					if r.Verdict != runner.AccountUnreadable || !errors.Is(r.Err, debrid.ErrAuth) || keep.Spent(r.Attempts, "r000", "") || next != slices.Contains(order[:], "refuse") {
+						t.Fatalf("calls %v, %+v", calls, r)
 					}
 					return
 				}
@@ -289,8 +297,12 @@ func TestPreSendProgressOrBackoff(t *testing.T) {
 		debrid.KeepPreSendOff:     fmt.Errorf("one: %w", debrid.ErrKeepAddsOff),
 		debrid.KeepPreSendRefused: fmt.Errorf("one: %w", core.ErrNotCached),
 		debrid.KeepPreSendSpent:   fmt.Errorf("one: %w", debrid.ErrKeepSendCap),
+		debrid.KeepPreSendUnread:  fmt.Errorf("one: %w", debrid.ErrAuth),
 	}
-	for c := debrid.KeepPreSendAbort; c <= debrid.KeepPreSendSpent; c++ {
+	for c := debrid.KeepPreSendAbort; c <= debrid.KeepPreSendUnread; c++ {
+		if c == debrid.KeepPreSendHeld {
+			continue // TestGoesPastUnnotedHeldRelease
+		}
 		err, ok := examples[c]
 		if !ok {
 			t.Fatalf("class %d has no case", c)

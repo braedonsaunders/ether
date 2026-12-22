@@ -53,7 +53,6 @@ var keepPreSendSentinels = []struct {
 	{"core.ErrReleaseRejected", core.ErrReleaseRejected, KeepPreSendRefused},
 	{"core.ErrWrongContent", core.ErrWrongContent, KeepPreSendRefused},
 	// KeepPreSendOff
-	{"ErrAuth", ErrAuth, KeepPreSendOff},
 	{"ErrKeepAddsOff", ErrKeepAddsOff, KeepPreSendOff},
 	{"ErrKeepBackupRefused", ErrKeepBackupRefused, KeepPreSendOff},
 	{"ErrKeepUnmeasured", ErrKeepUnmeasured, KeepPreSendOff},
@@ -61,7 +60,10 @@ var keepPreSendSentinels = []struct {
 	{"ErrNoProvider", ErrNoProvider, KeepPreSendOff},
 	{"errDebridgeNoUpstream", errDebridgeNoUpstream, KeepPreSendOff},
 	{"errDebridgeQuota", errDebridgeQuota, KeepPreSendOff},
-	{"core.ErrDebridAuth", core.ErrDebridAuth, KeepPreSendOff},
+	// KeepPreSendUnread
+	{"ErrAuth", ErrAuth, KeepPreSendUnread},
+	{"errKeepLogin", errKeepLogin, KeepPreSendUnread},
+	{"core.ErrDebridAuth", core.ErrDebridAuth, KeepPreSendUnread},
 	// KeepPreSendHeld
 	{"errKeepHeld", errKeepHeld, KeepPreSendHeld},
 	// KeepPreSendWait
@@ -276,7 +278,8 @@ func TestKeepPreSendOf(t *testing.T) {
 		{core.ErrPrivateUncached, KeepPreSendRefused},
 		{wrapPrivateNotCached(true, core.ErrNotCached), KeepPreSendRefused},
 		{errNotCachedElsewhere, KeepPreSendRefused},
-		{fmt.Errorf("debrid: %w", ErrAuth), KeepPreSendOff},
+		{fmt.Errorf("debrid: %w", ErrAuth), KeepPreSendUnread},
+		{&core.SourceCooldownError{Until: time.Now(), Cause: errKeepLogin}, KeepPreSendUnread},
 		{ErrKeepAddsOff, KeepPreSendOff},
 		{&core.SourceCooldownError{Until: time.Now(), Cause: errKeepHeld}, KeepPreSendHeld},
 		{errKeepLeftover, KeepPreSendAbort},
