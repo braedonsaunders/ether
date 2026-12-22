@@ -565,7 +565,7 @@ func TestKeepObservationRowRules(t *testing.T) {
 					}
 					inv := o.inventory()
 					err := inv.Err
-					if got := inv.Items[hashB]; id.valid && want != ObservedFailed && want != ObservedUnknown && !slices.Equal(got, []KeepItem{{id.want, want != ObservedFinished}}) ||
+					if got := inv.Items[hashB]; id.valid && want != ObservedFailed && want != ObservedUnknown && !slices.Equal(got, []KeepItem{{id.want, want}}) ||
 						(!id.valid || want == ObservedFailed || want == ObservedUnknown) && len(got) != 0 {
 						t.Errorf("view rows %v", got)
 					}
@@ -776,7 +776,7 @@ func TestKeepObservationTorBoxQueueKind(t *testing.T) {
 		t.Errorf("%+v", o)
 	}
 	inv := o.inventory()
-	if inv.Err != nil || !slices.Equal(inv.Items[testHash], []KeepItem{{"7", true}, {"queued:7", true}}) {
+	if inv.Err != nil || !slices.Equal(inv.Items[testHash], []KeepItem{{"7", ObservedTransfer}, {"queued:7", ObservedTransfer}}) {
 		t.Errorf("view %v, %v", inv.Items, inv.Err)
 	}
 }
@@ -824,11 +824,11 @@ func TestKeepInventoryViewChanges(t *testing.T) {
 		{"Torrin blank id", func(o ProviderOptions) Provider { return newTorrin(testKey, o) },
 			[]string{`[{"id":" ","info_hash":"` + testHash + `","status":"complete"}]`}, true, []KeepItem{}},
 		{"AllDebrid failed row, then a finished row with its id", func(o ProviderOptions) Provider { return newAllDebrid(testKey, o) },
-			[]string{ad(`"magnets":[{"id":1,"hash":"` + testHash + `","statusCode":5},{"id":1,"hash":"` + testHash + `","statusCode":4}]`)}, true, []KeepItem{{"1", false}}},
+			[]string{ad(`"magnets":[{"id":1,"hash":"` + testHash + `","statusCode":5},{"id":1,"hash":"` + testHash + `","statusCode":4}]`)}, true, []KeepItem{{"1", ObservedFinished}}},
 		{"Torrin finished row, then a failed row with its id", func(o ProviderOptions) Provider { return newTorrin(testKey, o) },
-			[]string{`[{"id":"1","info_hash":"` + testHash + `","status":"complete"},{"id":"1","info_hash":"` + testHash + `","status":"failed"}]`}, true, []KeepItem{{"1", false}}},
+			[]string{`[{"id":"1","info_hash":"` + testHash + `","status":"complete"},{"id":"1","info_hash":"` + testHash + `","status":"failed"}]`}, true, []KeepItem{{"1", ObservedFinished}}},
 		{"Real-Debrid selection wait", func(o ProviderOptions) Provider { return newRealDebrid(testKey, o) },
-			[]string{`[{"id":"1","hash":"` + testHash + `","status":"waiting_files_selection"}]`}, false, []KeepItem{{"1", true}}},
+			[]string{`[{"id":"1","hash":"` + testHash + `","status":"waiting_files_selection"}]`}, false, []KeepItem{{"1", ObservedAwaitSelection}}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			page := 0
@@ -1096,7 +1096,7 @@ func obsDupBase(rows []ObservedItem, boundAll bool) ([]KeepItem, bool) {
 			incomplete = true
 		default:
 			seen[r.ID] = true
-			items = append(items, KeepItem{r.ID, r.State != ObservedFinished})
+			items = append(items, KeepItem{r.ID, r.State})
 		}
 	}
 	return items, incomplete

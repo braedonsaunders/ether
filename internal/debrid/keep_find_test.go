@@ -62,8 +62,7 @@ type findAccount struct {
 	answer string // of the add: "", "duplicate" or "lost"
 	gone   map[string]bool
 	lists  int
-	late   bool   // the rows show only once an add left
-	queue  string // TorBox's queue; none when ""
+	late   bool // the rows show only once an add left
 }
 
 func newFindAccount(t *testing.T, kind string, rows ...findRow) *findAccount {
@@ -114,7 +113,7 @@ func (a *findAccount) serve(w http.ResponseWriter, r *http.Request) bool {
 		fmt.Fprint(w, wholeList(a.kind, "["+strings.Join(rows, ",")+"]"))
 		return true
 	case path == tbQueuePath:
-		fmt.Fprint(w, wholeList(a.kind, "["+a.queue+"]"))
+		fmt.Fprint(w, wholeList(a.kind, "[]"))
 		return true
 	case strings.HasPrefix(path, "/torrents/info/"):
 		id = strings.TrimPrefix(path, "/torrents/info/")
@@ -163,7 +162,9 @@ func (a *findAccount) keep(s *Service) (KeepReceipt, error) {
 }
 
 // The account is searched row by row, the same for every provider, before an
-// add and once its answer was lost or said "duplicate". A row of another hash
+// add and before the next one once its answer was lost. An item found is used
+// or followed and is never that add's own. "Duplicate" is an answer: nothing
+// was added, and nothing is searched. A row of another hash
 // decides nothing, whatever cannot be read of it. A row that may be the wanted
 // one and cannot be read stops the add, unless a usable row is found.
 func TestKeepSearch(t *testing.T) {
@@ -195,7 +196,7 @@ func TestKeepSearch(t *testing.T) {
 		{"finished after a failed one", 200, []findRow{{"5", testHash, "failed"}, {"88", testHash, "finished"}}, holds("88")},
 		{"finished before a failed one", 200, []findRow{{"88", testHash, "finished"}, {"5", testHash, "failed"}}, holds("88")},
 		{"finished after a moving one", 200, []findRow{{"5", testHash, "moving"}, {"88", testHash, "finished"}}, holds("88")},
-		{"failed only", 200, []findRow{{"5", testHash, "failed"}}, want{"", KeepReady, 1, KeepFailed}},
+		{"failed only", 200, []findRow{{"5", testHash, "failed"}}, added},
 		{"the wanted hash, odd state", 200, []findRow{{"5", testHash, odd}}, lost},
 		{"the wanted hash, no id", 200, []findRow{{blank, testHash, "finished"}}, lost},
 		{"the wanted hash, odd and failed", 200, []findRow{{"5", testHash, odd}, {"6", testHash, "failed"}}, lost},
@@ -221,8 +222,10 @@ func TestKeepSearch(t *testing.T) {
 					r, err := a.keep(s)
 					id, outcome, adds := tc.id, tc.before, tc.adds
 					if answer != "" {
-						outcome, adds = tc.after, 1
-						if outcome == KeepReady && r.Outcome == KeepUncertain {
+						outcome, adds = KeepUncertain, 1
+						if answer == "duplicate" {
+							outcome, id = KeepRejected, ""
+						} else if tc.after == KeepReady && r.Outcome == KeepUncertain && r.ItemID == "" {
 							// The next pass looks for what the lost answer named.
 							a.clock.add(time.Hour)
 							a.mu.Lock() // the lost answer's handler may still run
@@ -233,17 +236,14 @@ func TestKeepSearch(t *testing.T) {
 							a.mu.Unlock()
 							r, err = a.keep(s)
 							if outcome = KeepReused; kind == config.DebridTorBox {
-								outcome, adds = KeepReady, 2
+								outcome, id, adds = KeepRejected, "", 2
 							}
 							r.Sent = true
-						}
-						if answer == "lost" && outcome == KeepFailed && kind != config.DebridRealDebrid {
-							outcome = KeepUncertain // read by the reconciler
 						}
 					} else if outcome == KeepReady {
 						id = "77"
 					}
-					if r.Outcome != outcome || int(a.adds.Load()) != adds || r.Sent != (adds > 0) || id != "" && r.ItemID != id {
+					if r.Outcome != outcome || int(a.adds.Load()) != adds || r.Sent != (adds > 0) || (id != "" || !r.Sent) && r.ItemID != id || answer == "duplicate" && !KeepHeld(err) {
 						t.Errorf("%v, item %q, %d adds, want %v %q %d: %v", r.Outcome, r.ItemID, a.adds.Load(), outcome, id, adds, err)
 					}
 					if n := map[bool]int{true: 1, false: 2}[answer == ""]; a.lists > n {
@@ -277,8 +277,13 @@ func TestKeepRememberedItem(t *testing.T) {
 								t.Fatal(err)
 							}
 						} else {
-							a.answer = "duplicate" // TorBox names the item no other way
-							if r, err := a.keep(one); r.ItemID != "66" {
+							if kind == config.DebridTorBox {
+								// Only a Play takes the item a duplicate names.
+								a.answer = "duplicate"
+								if _, err := one.Acquire(core.WithExplicitPlay(t.Context()), keepFilm()); err != nil {
+									t.Fatal(err)
+								}
+							} else if r, err := a.keep(one); r.ItemID != "66" {
 								t.Fatalf("the item was not found: %+v, %v", r, err)
 							}
 							a.clock.add(2 * listTTL)
@@ -318,12 +323,12 @@ func TestKeepRememberedItem(t *testing.T) {
 	}
 }
 
-// An item that had failed before the add is not what the add ended on: the
-// provider keeps such rows. The add whose answer was lost, or said
-// "duplicate", stays open until its own item shows, on the pass that sent it
-// and on the next, and each pass lists the account once.
+// A failed item of the hash says nothing about an add whose answer was lost:
+// providers keep such rows. The hash is not added again within the send's
+// window, a usable item that shows is used, and each pass lists the account
+// once at most.
 func TestKeepOlderFailedItem(t *testing.T) {
-	for kind, answer := range map[string]string{config.DebridRealDebrid: "lost", config.DebridAllDebrid: "duplicate", config.DebridOffcloud: "lost"} {
+	for kind, answer := range map[string]string{config.DebridRealDebrid: "lost", config.DebridAllDebrid: "lost", config.DebridOffcloud: "lost"} {
 		t.Run(kind, func(t *testing.T) {
 			a := newFindAccount(t, kind, findRow{"5", testHash, "failed"})
 			a.answer = answer
@@ -343,14 +348,6 @@ func TestKeepOlderFailedItem(t *testing.T) {
 			}
 		})
 	}
-	// TorBox is not listed before an add. Its queue may hold the new one.
-	t.Run(config.DebridTorBox, func(t *testing.T) {
-		a := newFindAccount(t, config.DebridTorBox, findRow{"5", testHash, "failed"})
-		a.answer, a.queue = "duplicate", `{"id":9,"type":"torrent","hash":"`+testHash+`"}`
-		if r, err := a.keep(keepAll(a.service(store.OpenTest(t), nil))); r.Outcome == KeepFailed || r.ItemID == "5" {
-			t.Errorf("%v, item %q: %v", r.Outcome, r.ItemID, err)
-		}
-	})
 }
 
 // A remembered item that ended in a refusal of the release itself is not

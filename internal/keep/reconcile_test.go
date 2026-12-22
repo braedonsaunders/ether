@@ -105,7 +105,7 @@ func TestReconcileBindWithoutPublication(t *testing.T) {
 		if tc.inline {
 			by = inline(renew(t, s, clock, j))
 		}
-		in := Settlement{DispatchID: d.ID, Reading: complete(at, ItemUsable, "T1"), SentBy: sentBy(d.AuthorizedAt)}
+		in := Settlement{DispatchID: d.ID, Reading: complete(at, ItemUsable, "T1"), Claim: ownClaim(d, "T1"), SentBy: sentBy(d.AuthorizedAt)}
 		out, err := s.SettleDispatch(ctx, by, in, park)
 		if err != nil {
 			t.Fatalf("%s: %v", tc.name, err)
@@ -187,6 +187,7 @@ func TestReconcileRecoveryFloor(t *testing.T) {
 					}
 					in := ev.in(d, testEpoch.Add(read))
 					in.DispatchID, in.SentBy = d.ID, sentBy(d.AuthorizedAt)
+					in.Claim = ownClaim(d, in.Reading.ItemID)
 					out, err := s.SettleDispatch(ctx, by, in, park)
 					if err != nil {
 						t.Fatalf("%s: %v", ev.name, err)

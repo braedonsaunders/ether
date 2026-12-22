@@ -144,7 +144,7 @@ func TestSearchResultsAreExplained(t *testing.T) {
 		}
 	}
 	cases := map[string]func(*testing.T, *Sources, *keep.Job){
-		"matched":  item(debrid.KeepItem{ID: "item"}, nil),
+		"matched":  item(debrid.KeepItem{ID: "item", State: debrid.ObservedFinished}, nil),
 		"adding":   answer(true, debrid.KeepReceipt{Sent: true, Outcome: debrid.KeepRejected}, nil),
 		"not-sent": answer(true, debrid.KeepReceipt{Outcome: debrid.KeepUnsent}, debrid.ErrKeepDenied),
 		"no-release": func(_ *testing.T, s *Sources, _ *keep.Job) {
@@ -157,13 +157,13 @@ func TestSearchResultsAreExplained(t *testing.T) {
 		},
 		"adds-off":     answer(false, debrid.KeepReceipt{}, debrid.ErrKeepAddsOff),
 		"awaiting-add": func(_ *testing.T, s *Sources, _ *keep.Job) { s.Add = nil },
-		"downloading":  item(debrid.KeepItem{ID: "queued", Pending: true}, nil),
+		"downloading":  item(debrid.KeepItem{ID: "queued", State: debrid.ObservedTransfer}, nil),
 		"waiting":      answer(false, debrid.KeepReceipt{}, core.ErrDownloadLimit),
 		"waited-too-long": func(t *testing.T, s *Sources, j *keep.Job) {
 			answer(false, debrid.KeepReceipt{}, core.ErrDownloadLimit)(t, s, j)
 			j.Outcome, j.WaitProviderID, j.WaitAccountFP, j.FlagAt = keep.JobWaiting, "one", "account", executionTime.Add(-time.Hour)
 		},
-		"account-unreadable": item(debrid.KeepItem{ID: "item"}, errors.New("detail unavailable")),
+		"account-unreadable": item(debrid.KeepItem{ID: "item", State: debrid.ObservedFinished}, errors.New("detail unavailable")),
 		"health-unverified": func(t *testing.T, s *Sources, _ *keep.Job) {
 			ctx := t.Context()
 			k := must(s.Vault.Put(ctx, vault.PutRequest{Release: core.Release{ID: "parent", IndexerID: "idx"}, NZB: []byte(packNZB)}))

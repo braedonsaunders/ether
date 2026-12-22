@@ -479,8 +479,9 @@ func TestKeepCancelledDuringAuthorize(t *testing.T) {
 }
 
 // A refused selection is the boundary's, not the provider's: the item the
-// add created is named and the outcome is not a provider failure. So is a
-// selection refused on an item found by reconciliation.
+// add created is named and the outcome is not a provider failure. An add
+// that got no answer names no item: what has its hash on the account is not
+// looked up for it (TestKeepUnnamedAdd).
 func TestKeepLocalStopIsNotFailure(t *testing.T) {
 	t.Run("selection refused", func(t *testing.T) {
 		a := newRDSelect(t, false, false, "/Show.S01E01.mkv", "/Show.S01E02.mkv")
@@ -491,7 +492,7 @@ func TestKeepLocalStopIsNotFailure(t *testing.T) {
 			t.Fatalf("refused selection: receipt %+v, %v", r, err)
 		}
 	})
-	t.Run("reconciled item", func(t *testing.T) {
+	t.Run("no answer", func(t *testing.T) {
 		a := newRDSelect(t, false, false, "/Show.S01E01.mkv", "/Show.S01E02.mkv")
 		intercept(t, a.f, func(w http.ResponseWriter, r *http.Request) bool {
 			if r.URL.Path == "/torrents/addMagnet" {
@@ -510,8 +511,8 @@ func TestKeepLocalStopIsNotFailure(t *testing.T) {
 		})
 		s := keepAll(a.f.service(nil, nil))
 		r, err := s.AcquireForKeep(t.Context(), s.active()[0].config().ID, keepAuthorized(KeepAdd{Purpose: KeepPurposeNew, Release: keepEpisode(), Download: true}))
-		if r.Outcome != KeepInterrupted || r.ItemID != "77" || !r.Sent || len(a.selects()) != 0 {
-			t.Fatalf("reconciled item: receipt %+v, selects %v, %v", r, a.selects(), err)
+		if r.Outcome != KeepUncertain || r.ItemID != "" || !r.Sent || len(a.selects()) != 0 {
+			t.Fatalf("no answer: receipt %+v, selects %v, %v", r, a.selects(), err)
 		}
 	})
 }

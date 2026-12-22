@@ -781,34 +781,34 @@ func TestKeepInventoryRestViewChanges(t *testing.T) {
 	}{
 		{"Debrid-Link 0% row offered as pending", config.DebridDebridLink, func(*http.Request) string {
 			return dl(held, dlRow("2", other, `"status":4,"downloadPercent":0`))
-		}, false, map[string][]KeepItem{testHash: {{"1", false}}, other: {{"2", true}}}},
+		}, false, map[string][]KeepItem{testHash: {{"1", ObservedFinished}}, other: {{"2", ObservedTransfer}}}},
 		{"Debrid-Link fractional progress offered", config.DebridDebridLink, func(*http.Request) string {
 			return dl(held, dlRow("2", other, `"status":4,"downloadPercent":12.5`))
-		}, false, map[string][]KeepItem{testHash: {{"1", false}}, other: {{"2", true}}}},
+		}, false, map[string][]KeepItem{testHash: {{"1", ObservedFinished}}, other: {{"2", ObservedTransfer}}}},
 		{"Debrid-Link combined finished status offered as held", config.DebridDebridLink, func(*http.Request) string {
 			return dl(held, dlRow("2", other, `"status":104,"downloadPercent":50`))
-		}, false, map[string][]KeepItem{testHash: {{"1", false}}, other: {{"2", false}}}},
+		}, false, map[string][]KeepItem{testHash: {{"1", ObservedFinished}}, other: {{"2", ObservedFinished}}}},
 		{"Debrid-Link blank id not offered", config.DebridDebridLink, func(*http.Request) string {
 			return dl(held, dlRow(" ", other, `"status":100`))
-		}, true, map[string][]KeepItem{testHash: {{"1", false}}}},
+		}, true, map[string][]KeepItem{testHash: {{"1", ObservedFinished}}}},
 		{"Debrid-Link comma id not offered", config.DebridDebridLink, func(*http.Request) string {
 			return dl(held, dlRow("2,3", other, `"status":100`))
-		}, true, map[string][]KeepItem{testHash: {{"1", false}}}},
+		}, true, map[string][]KeepItem{testHash: {{"1", ObservedFinished}}}},
 		{"Debrid-Link repeated id: 0%, then the finished row", config.DebridDebridLink, func(*http.Request) string {
 			return dl(dlRow("1", testHash, `"status":4,"downloadPercent":0`), held)
-		}, true, map[string][]KeepItem{testHash: {{"1", true}}}},
+		}, true, map[string][]KeepItem{testHash: {{"1", ObservedTransfer}}}},
 		{"Debrid-Link unreadable progress concerns its own row", config.DebridDebridLink, func(*http.Request) string {
 			return dl(held, dlRow("2", other, `"status":4,"downloadPercent":"unknown"`), dlRow("3", strings.Repeat("ef", 20), `"status":100,"downloadPercent":"x"`))
-		}, false, map[string][]KeepItem{testHash: {{"1", false}}, strings.Repeat("ef", 20): {{"3", false}}}},
+		}, false, map[string][]KeepItem{testHash: {{"1", ObservedFinished}}, strings.Repeat("ef", 20): {{"3", ObservedFinished}}}},
 		{"Debrid-Link field Keep does not read keeps the row", config.DebridDebridLink, func(*http.Request) string {
 			return dl(held, dlRow("2", other, `"status":4,"downloadPercent":50,"name":5,"files":[{"id":"f","name":"m","size":9,"downloadPercent":"x"}]`))
-		}, false, map[string][]KeepItem{testHash: {{"1", false}}, other: {{"2", true}}}},
+		}, false, map[string][]KeepItem{testHash: {{"1", ObservedFinished}}, other: {{"2", ObservedTransfer}}}},
 		{"Debrid-Link row that does not decode costs only itself", config.DebridDebridLink, func(*http.Request) string {
 			return dl(held, dlRow("2", other, `"status":100,"srvMaint":"x"`))
-		}, false, map[string][]KeepItem{testHash: {{"1", false}}}},
+		}, false, map[string][]KeepItem{testHash: {{"1", ObservedFinished}}}},
 		{"Debrid-Link status written as a string costs only its row", config.DebridDebridLink, func(*http.Request) string {
 			return dl(held, dlRow("2", other, `"status":"4","downloadPercent":50`))
-		}, false, map[string][]KeepItem{testHash: {{"1", false}}}},
+		}, false, map[string][]KeepItem{testHash: {{"1", ObservedFinished}}}},
 		{"Offcloud failed rows count toward the row bound", config.DebridOffcloud, func(*http.Request) string {
 			rows := make([]string, 0, rdListMaxRows+1)
 			for i := range rdListMaxRows {
@@ -818,31 +818,31 @@ func TestKeepInventoryRestViewChanges(t *testing.T) {
 		}, true, map[string][]KeepItem{}},
 		{"Offcloud stalled row is moving", config.DebridOffcloud, func(*http.Request) string {
 			return oc(ocRow("1", mag(testHash), "downloaded"), ocRow("2", mag(other), "stalled"))
-		}, false, map[string][]KeepItem{testHash: {{"1", false}}, other: {{"2", true}}}},
+		}, false, map[string][]KeepItem{testHash: {{"1", ObservedFinished}}, other: {{"2", ObservedTransfer}}}},
 		{"Offcloud other scheme without an info hash skipped", config.DebridOffcloud, func(*http.Request) string {
 			return oc(ocRow("1", mag(testHash), "downloaded"), ocRow("2", "ftp://example.invalid/f", "downloaded"))
-		}, false, map[string][]KeepItem{testHash: {{"1", false}}}},
+		}, false, map[string][]KeepItem{testHash: {{"1", ObservedFinished}}}},
 		{"Offcloud other scheme naming an unreadable hash still incomplete", config.DebridOffcloud, func(*http.Request) string {
 			return oc(ocRow("1", mag(testHash), "downloaded"), ocRow("2", "ftp://example.invalid/?xt=urn:btih:%zz", "downloaded"))
-		}, true, map[string][]KeepItem{testHash: {{"1", false}}}},
+		}, true, map[string][]KeepItem{testHash: {{"1", ObservedFinished}}}},
 		{"Offcloud base32 hash offered as hex", config.DebridOffcloud, func(*http.Request) string {
 			return oc(ocRow("1", mag(strings.Repeat("VK", 16)), "downloaded"))
-		}, false, map[string][]KeepItem{strings.Repeat("aa", 20): {{"1", false}}}},
+		}, false, map[string][]KeepItem{strings.Repeat("aa", 20): {{"1", ObservedFinished}}}},
 		{"Offcloud dot id not offered", config.DebridOffcloud, func(*http.Request) string {
 			return oc(ocRow("1", mag(testHash), "downloaded"), ocRow("..", mag(other), "downloaded"))
-		}, true, map[string][]KeepItem{testHash: {{"1", false}}}},
+		}, true, map[string][]KeepItem{testHash: {{"1", ObservedFinished}}}},
 		{"Offcloud failed row with an unreadable hash", config.DebridOffcloud, func(*http.Request) string {
 			return oc(ocRow("1", mag(testHash), "downloaded"), ocRow("2", mag("xyz"), "error"))
-		}, true, map[string][]KeepItem{testHash: {{"1", false}}}},
+		}, true, map[string][]KeepItem{testHash: {{"1", ObservedFinished}}}},
 		{"Offcloud repeated id: a failed row, then the finished row", config.DebridOffcloud, func(*http.Request) string {
 			return oc(ocRow("1", mag(testHash), "error"), ocRow("1", mag(testHash), "downloaded"))
-		}, true, map[string][]KeepItem{testHash: {{"1", false}}}},
+		}, true, map[string][]KeepItem{testHash: {{"1", ObservedFinished}}}},
 		{"Offcloud repeated id: a stall, then the finished row", config.DebridOffcloud, func(*http.Request) string {
 			return oc(ocRow("1", mag(testHash), "stalled"), ocRow("1", mag(testHash), "downloaded"))
-		}, true, map[string][]KeepItem{testHash: {{"1", true}}}},
+		}, true, map[string][]KeepItem{testHash: {{"1", ObservedTransfer}}}},
 		{"Real-Debrid dot id not offered", config.DebridRealDebrid, func(*http.Request) string {
 			return `[{"id":"1","hash":"` + testHash + `","status":"downloaded"},{"id":".","hash":"` + other + `","status":"downloaded"}]`
-		}, true, map[string][]KeepItem{testHash: {{"1", false}}}},
+		}, true, map[string][]KeepItem{testHash: {{"1", ObservedFinished}}}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			s, _ := obsService(t, []string{c.kind}, func(_ string, r *http.Request) (int, string) { return 200, c.answer(r) })

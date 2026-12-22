@@ -1,6 +1,7 @@
 package match
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"slices"
@@ -147,7 +148,7 @@ func (a *Accounts) Evidence(ctx context.Context, d keep.Dispatch) Evidence {
 		ev.Reading.Current = func() bool { return current }
 		f = find(d, ev)
 	}
-	if o := ev.Reading; f.verdict == present && f.finished && own(d, o) && o.Files != nil && a.spend(k) {
+	if o := ev.Reading; f.verdict == present && f.finished && !f.stranger && own(d, o) && o.Files != nil && a.spend(k) {
 		files, err := o.Files(ctx, d.ContentKey, f.id)
 		ev.DetailErr = err
 		if err == nil && len(files) > 0 {
@@ -253,7 +254,8 @@ func Reduce(d keep.Dispatch, ev Evidence) keep.Settlement {
 	f := find(d, ev)
 	if f.verdict == present && f.finished {
 		f.item = keep.ItemUsable
-		if ev.Verified == "" || ev.Verified != f.id {
+		// Another add's item closes this one; the matcher reads its files.
+		if !f.stranger && (ev.Verified == "" || ev.Verified != f.id) {
 			f.verdict = unknown
 		}
 	}
@@ -283,6 +285,7 @@ type found struct {
 	item      keep.ItemState
 	id, queue string
 	finished  bool
+	stranger  bool // another add's item (keep.Dispatch.Owns)
 	blocked   bool // a row of a state Ether does not know carries the hash
 	// skip: a readNeeded whose recorded id now names other content; the
 	// reading decides without that id's row.
@@ -397,24 +400,30 @@ func own(d keep.Dispatch, o debrid.Observation) bool {
 	return o.CanShowPresence() && o.ProviderID == d.ProviderID && o.Kind == d.ProviderKind && o.AccountFP == d.AccountFP && o.CredentialFP == d.CredentialFP
 }
 
-// byHash picks the best row with d's hash: finished, then a transfer or
-// selection, then a queue entry, then a failed item; among equals the one
-// the row or its claim names, then the first listed. A row of a state
-// Ether does not know blocks its hash. No row: a miss only after a clean
-// walk of the full listing. A failed item that neither the row nor its claim
-// names may be an older copy, with this add's own item further down: it too
-// is an answer only after such a walk. The row of the recorded item or entry
-// answered by id (skipKind, skipID), if any, does not count.
+// byHash finds the add in the account's reading. Its own item (the row or
+// its claim names it, keep.Dispatch.Owns) comes first: finished, on its way,
+// failed. Another add's item says something only when it is finished or in
+// transfer, and more than an own failed one; one that waits for its
+// selection, or failed, is as if it were not there. A row of a state Ether
+// does not know blocks its hash. No row: a miss only after a clean walk of
+// the full listing. The row of the recorded item or entry answered by id
+// (skipKind, skipID), if any, does not count.
 func byHash(d keep.Dispatch, ev Evidence, skipKind debrid.ItemKind, skipID string) found {
 	o := ev.Reading
-	item, queue := []string{d.ItemID}, []string{d.QueueID}
+	var claim keep.Claim
 	if ev.ClaimFound {
-		item, queue = append(item, ev.Claim.ItemID), append(queue, ev.Claim.QueueID)
+		claim = claimEvidence(ev.Claim)
 	}
 	if !own(d, o) {
 		return found{at: o.At}
 	}
-	const failedUnnamed = 7 // the last rank
+	// The entry the add was given, once it is no longer queued under it:
+	// the torrent of the content is what became of it.
+	entry := cmp.Or(d.QueueID, claim.QueueID)
+	if d.ItemID != "" || skipKind == debrid.ObservedQueue && skipID == entry || entry != "" && !d.Owns(claim, "", entry) ||
+		slices.ContainsFunc(o.Rows, func(r debrid.ObservedItem) bool { return r.Kind == debrid.ObservedQueue && r.ID == entry }) {
+		entry = ""
+	}
 	best, rank := found{}, 0
 	for _, r := range o.Rows {
 		if !sameHash(r.Hash, d) || skipID != "" && r.Kind == skipKind && r.ID == skipID {
@@ -424,23 +433,25 @@ func byHash(d keep.Dispatch, ev Evidence, skipKind debrid.ItemKind, skipID strin
 		if f.verdict != present {
 			return found{at: o.At, blocked: true}
 		}
+		if f.queue == "" {
+			f.queue = entry
+		}
+		f.stranger = !d.Owns(claim, f.id, f.queue)
 		var n int
 		switch {
+		case f.stranger && (f.item == keep.ItemFailed || f.item == keep.ItemSelect):
+			continue
+		case f.item == keep.ItemFailed:
+			n = 6
 		case f.finished:
 			n = 0
-		case f.item == keep.ItemFailed:
-			n = failedUnnamed - 1
-		case f.queue == "":
-			n = 2
+		case f.id != "":
+			n = 1
 		default:
-			n = 4
+			n = 2
 		}
-		named := item
-		if r.Kind == debrid.ObservedQueue {
-			named = queue
-		}
-		if !slices.Contains(named, r.ID) {
-			n++
+		if f.stranger {
+			n += 3
 		}
 		if best.verdict == unknown || n < rank {
 			best, rank = f, n
@@ -448,7 +459,7 @@ func byHash(d keep.Dispatch, ev Evidence, skipKind debrid.ItemKind, skipID strin
 	}
 	best.at = o.At
 	whole := o.Coverage == debrid.CoverageComplete && o.Err == nil
-	if best.verdict == present && (whole || rank != failedUnnamed) {
+	if best.verdict == present {
 		return best
 	}
 	// A bounded prefix has no reliable time horizon for this dispatch: only
@@ -463,5 +474,5 @@ func byHash(d keep.Dispatch, ev Evidence, skipKind debrid.ItemKind, skipID strin
 
 func claimEvidence(c debrid.KeepClaim) keep.Claim {
 	return keep.Claim{State: keep.ClaimState(c.State), Origin: keep.ClaimOrigin(c.Origin), Proof: keep.ClaimProof(c.Proof),
-		KeepLane: c.Lane == "keep-add" || c.Lane == "kept-put-back", ClaimID: c.ClaimID, InstallID: c.InstallID, ItemID: c.ItemID, QueueID: c.QueueID}
+		KeepLane: c.Lane == "keep-add" || c.Lane == "kept-put-back", ClaimID: c.ClaimID, InstallID: c.InstallID, ItemID: c.ItemID, QueueID: c.QueueID, Held: c.Held}
 }

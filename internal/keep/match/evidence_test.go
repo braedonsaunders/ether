@@ -48,7 +48,7 @@ func TestPickedDetailContinuation(t *testing.T) {
 	j.Reason = keep.ReasonPicked
 	var items []debrid.KeepItem
 	for n := range maxDetails + 1 {
-		items = append(items, debrid.KeepItem{ID: fmt.Sprint(n)})
+		items = append(items, debrid.KeepItem{ID: fmt.Sprint(n), State: debrid.ObservedFinished})
 	}
 	s.Inventories = func(context.Context) []debrid.KeepInventory {
 		return []debrid.KeepInventory{{ProviderID: "p", CredentialFP: "cred", Fingerprint: "f", Items: map[string][]debrid.KeepItem{fixtureHash: items}, Files: func(_ context.Context, _, id string) ([]debrid.KeepFile, error) {
@@ -93,7 +93,7 @@ func TestEarlierInventoryChanged(t *testing.T) {
 				return []debrid.KeepFile{file("wrong.mkv")}, nil
 			}}
 			for i := range maxDetails + 1 {
-				inv.Items[fixtureHash] = append(inv.Items[fixtureHash], debrid.KeepItem{ID: fmt.Sprint(i)})
+				inv.Items[fixtureHash] = append(inv.Items[fixtureHash], debrid.KeepItem{ID: fmt.Sprint(i), State: debrid.ObservedFinished})
 			}
 			s.Inventories = func(context.Context) []debrid.KeepInventory { return []debrid.KeepInventory{inv} }
 			got := s.NewPass().Run(ctx, j)
@@ -104,7 +104,11 @@ func TestEarlierInventoryChanged(t *testing.T) {
 			if change == "rotation" {
 				inv.Fingerprint = "b"
 			}
-			inv.Items[first.InfoHash] = []debrid.KeepItem{{ID: "now", Pending: change == "pending"}}
+			state := debrid.ObservedFinished
+			if change == "pending" {
+				state = debrid.ObservedTransfer
+			}
+			inv.Items[first.InfoHash] = []debrid.KeepItem{{ID: "now", State: state}}
 			got = s.NewPass().Run(ctx, j)
 			if got.Verdict == runner.Retry && got.ResumeRelease != j.ResumeRelease {
 				j.ResumeRelease = got.ResumeRelease
@@ -205,7 +209,7 @@ func TestRotatedEarlierPage(t *testing.T) {
 		t.Fatal(first)
 	}
 	inv.Fingerprint = "new"
-	inv.Items[rows[0].InfoHash] = []debrid.KeepItem{{ID: "now"}}
+	inv.Items[rows[0].InfoHash] = []debrid.KeepItem{{ID: "now", State: debrid.ObservedFinished}}
 	j.ResumeRelease = first.ResumeRelease
 	next := s.NewPass().Run(ctx, j)
 	if next.Verdict == runner.Retry {

@@ -133,7 +133,7 @@ func TestRewriteKeepsProofs(t *testing.T) {
 				} else {
 					k := must(s.Store.Add(ctx, keep.Keep{TitleKey: title(ep).Key, Profile: "HD"}, keep.Reason{Reason: "owner"}))
 					job.KeepID, keeps[ep] = k.ID, k.ID
-					a.Items = map[string][]debrid.KeepItem{hash: {{ID: "item"}}}
+					a.Items = map[string][]debrid.KeepItem{hash: {{ID: "item", State: debrid.ObservedFinished}}}
 				}
 				next := leaseJob(t, s, must(s.Store.AddJob(ctx, job)))
 				runCtx, cancel := context.WithCancel(ctx)

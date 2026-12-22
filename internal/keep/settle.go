@@ -75,6 +75,7 @@ type Claim struct {
 	ClaimID, InstallID string
 	ItemID             string
 	QueueID            string // the queue entry (the claims alt id), a separate namespace
+	Held               bool   // refused because the account had the content already (Settlement.Held)
 }
 
 // ReadState is how far a fresh reading of the account got.
@@ -122,7 +123,8 @@ type Reading struct {
 	Item   ItemState
 	ItemID string
 	// QueueID is the queue entry the reading shows, when the provider
-	// names one; item and queue IDs are separate namespaces.
+	// names one; item and queue IDs are separate namespaces. With an ItemID
+	// it is the add's own entry that has left the queue as that item.
 	QueueID string
 	// Proven: an Absent reading carries the provider's own authority to
 	// prove absence (debrid.Observation.CanProveAbsence, with no row of a
@@ -135,8 +137,8 @@ type Reading struct {
 type Link uint8
 
 const (
-	// LinkNone: not shown to be ours. Bound only when usable, as a match;
-	// followed, never selected, while not usable yet.
+	// LinkNone: a stranger, whatever its state: another add's item. The add
+	// never records it; the job matches or follows it on its own.
 	LinkNone Link = iota
 	// LinkFollow: ours, to wait on read-only. The dispatch recorded the
 	// item or queue entry, or an answered claim of this add on this
@@ -151,8 +153,17 @@ const (
 	LinkCreated
 )
 
+// Owns is whether an item or queue entry on the account is d's own, by d
+// and its claim (linkOf).
+func (d Dispatch) Owns(c Claim, itemID, queueID string) bool {
+	return linkOf(d, Receipt{}, c, itemID, queueID) != LinkNone
+}
+
 // linkOf is the one test of whether an item or queue entry is the
-// dispatch's own, for every decision, for Ours and for Created. A claim
+// dispatch's own, for every decision, for Ours and for Created: only by the
+// ID the provider gave the add (recorded on the dispatch) or by its claim.
+// Anything else with the content is a stranger, and so is an item a claim
+// names that was only found by its hash (ClaimOriginReconciled). A claim
 // counts only when answered, with the dispatch's non-empty claim and
 // installation IDs.
 // A live receipt names an item, which may have been on the account
@@ -162,7 +173,7 @@ const (
 // claim or the receipt alike; only strong proof shows the item created.
 // Creation with any weaker proof is followed only.
 func linkOf(d Dispatch, r Receipt, c Claim, itemID, queueID string) Link {
-	claim := d.ClaimID != "" && d.InstallID != "" && c.State == ClaimAcked && c.ClaimID == d.ClaimID && c.InstallID == d.InstallID
+	claim := d.ClaimID != "" && d.InstallID != "" && c.State == ClaimAcked && c.Origin != ClaimOriginReconciled && c.ClaimID == d.ClaimID && c.InstallID == d.InstallID
 	if itemID != "" {
 		claimCreated := claim && c.ItemID == itemID && c.Origin == ClaimOriginCreated && c.KeepLane
 		receiptCreated := d.ClaimID != "" && r.ClaimID == d.ClaimID && r.Origin == ClaimOriginCreated && r.ItemID == itemID
@@ -242,13 +253,13 @@ type DispatchDecision struct {
 // sign of a send. ReadAdoption without a receipt can only bind the
 // charged pending item, or close it (or one still due its selection) as
 // proven unusable. Otherwise a complete reading begun at least
-// DispatchReadAfter after authorization decides: a usable holding binds;
-// an item or queue entry of the content that is not usable yet is
-// followed, whether or not it is linked to the add (linkOf), and resumed
+// DispatchReadAfter after authorization decides about the add's own item
+// (linkOf): a usable one binds, one not usable yet is followed, and resumed
 // for a selection only with selection authority; a failed item or no item
-// closes. A matching item that is not linked is followed only: the match
-// never gives selection authority. The claims record alone never decides:
-// it only links an item.
+// closes. Another add's item with the content closes the add as unconfirmed
+// when it is usable or in transfer, for the job then matches or follows it
+// on its own; one waiting for its selection decides nothing. The claims
+// record alone never decides: it only links an item.
 // Reconciliation's lookup (ReadLookup) passes the same gate and then
 // decides as a complete reading does.
 // A row without an authorization time (zero) has no earliest deciding
@@ -315,6 +326,9 @@ func SettleDecision(d Dispatch, r Receipt, c Claim, read Reading) DispatchDecisi
 	}
 	link := linkOf(d, r, c, read.ItemID, read.QueueID)
 	switch {
+	case link == LinkNone && read.Item == ItemSelect:
+		return DispatchDecision{Action: DispatchWait}
+	case link == LinkNone:
 	case read.Item == ItemUsable:
 		return on(DispatchBind, charge, read.ItemID, "")
 	case read.Item == ItemAbsent:

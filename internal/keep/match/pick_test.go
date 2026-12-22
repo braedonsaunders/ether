@@ -43,7 +43,7 @@ func heldItems(s *Sources, hashes ...string) {
 	a := s.Inventories(context.Background())[0]
 	a.Items = map[string][]debrid.KeepItem{}
 	for _, h := range hashes {
-		a.Items[h] = []debrid.KeepItem{{ID: "item"}}
+		a.Items[h] = []debrid.KeepItem{{ID: "item", State: debrid.ObservedFinished}}
 	}
 	a.Refresh = func(context.Context) debrid.KeepInventory { return a }
 	s.Inventories = func(context.Context) []debrid.KeepInventory { return []debrid.KeepInventory{a} }

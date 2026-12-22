@@ -35,7 +35,7 @@ func TestRankedResume(t *testing.T) {
 			rows := rankedRows(n)
 			var searchErr error
 			s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return rows, searchErr }
-			items := map[string][]debrid.KeepItem{rankedHash(0): {{ID: "queued", Pending: true}}}
+			items := map[string][]debrid.KeepItem{rankedHash(0): {{ID: "queued", State: debrid.ObservedTransfer}}}
 			fail := true
 			s.Inventories = func(context.Context) []debrid.KeepInventory {
 				return []debrid.KeepInventory{{ProviderID: "p", CredentialFP: "cred", Fingerprint: "fp", Items: items, Files: func(_ context.Context, h, id string) ([]debrid.KeepFile, error) {
@@ -66,8 +66,8 @@ func TestRankedResume(t *testing.T) {
 				t.Errorf("lost pending: %v", first.Verdict)
 			}
 			j.ResumeRelease = ""
-			items[rankedHash(5)] = []debrid.KeepItem{{ID: "five"}}
-			items[rankedHash(n-1)] = []debrid.KeepItem{{ID: "lower"}}
+			items[rankedHash(5)] = []debrid.KeepItem{{ID: "five", State: debrid.ObservedFinished}}
+			items[rankedHash(n-1)] = []debrid.KeepItem{{ID: "lower", State: debrid.ObservedFinished}}
 			high := s.NewPass().Run(ctx, j)
 			if high.Release != nil {
 				high.Release()
@@ -111,7 +111,7 @@ func TestReloadPass(t *testing.T) {
 	generation := "old"
 	s.Inventories = func(context.Context) []debrid.KeepInventory {
 		fp := generation
-		return []debrid.KeepInventory{{ProviderID: "p", CredentialFP: "cred", Fingerprint: fp, Current: func() bool { return fp == generation }, Items: map[string][]debrid.KeepItem{fixtureHash: {{ID: "item"}}}, Files: func(context.Context, string, string) ([]debrid.KeepFile, error) {
+		return []debrid.KeepInventory{{ProviderID: "p", CredentialFP: "cred", Fingerprint: fp, Current: func() bool { return fp == generation }, Items: map[string][]debrid.KeepItem{fixtureHash: {{ID: "item", State: debrid.ObservedFinished}}}, Files: func(context.Context, string, string) ([]debrid.KeepFile, error) {
 			return []debrid.KeepFile{file(member)}, nil
 		}}}
 	}

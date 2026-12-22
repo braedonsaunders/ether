@@ -76,6 +76,7 @@ type pass struct {
 	// bound to ("" otherwise), set by Run for every job: every path that
 	// describes a payload during the run reads it (descriptor).
 	bound string
+	own   *keep.Dispatch // this job's open add; per run
 }
 
 // Resume carries source identity across a wait. Next advances through the
@@ -222,7 +223,7 @@ func (p *pass) Run(ctx context.Context, j keep.Job) (out runner.Result) {
 	// downloading. Finish our own selection before that exit, using the
 	// original target even if the release has left the search results. A
 	// picked job selects only on its pick's add, with the pick's target.
-	var own *keep.Dispatch // this job's open add
+	var own *keep.Dispatch
 	if p.Add != nil || p.ResumeSelection != nil {
 		open, err := p.Store.TitleDispatches(ctx, j.KeepID, j.TitleKey)
 		if err != nil {
@@ -252,6 +253,7 @@ func (p *pass) Run(ctx context.Context, j keep.Job) (out runner.Result) {
 	if !current(p.accounts) {
 		*p = *p.newPass()
 	}
+	p.own = own // a new pass knows the job's own add too
 	// Picking the copy the title is bound to republishes that hold as it
 	// is (descriptor), on every path of this run.
 	p.bound = ""
@@ -266,12 +268,12 @@ func (p *pass) Run(ctx context.Context, j keep.Job) (out runner.Result) {
 	}
 	var d decision
 	ok := false
-	if own != nil {
-		if d, ok = p.ownAdd(ctx, j, *own, prior, picked, now); ok && len(d.routes) == 0 {
+	if p.own != nil {
+		if d, ok = p.ownAdd(ctx, j, *p.own, prior, picked, now); ok && len(d.routes) == 0 {
 			return d.result
 		}
 	}
-	if !ok {
+	if !ok && p.own == nil {
 		d, ok = p.results[key]
 	}
 	if ok && d.hold.Protocol == core.ProtocolUsenet && len(d.routes) > 0 && now.Sub(d.hold.VerifiedAt) >= memberFreshness {
@@ -312,6 +314,7 @@ func (p *pass) Run(ctx context.Context, j keep.Job) (out runner.Result) {
 		if picked && d.hold.VaultKey != "" && d.hold.VaultKey == p.bound {
 			d.uncached = true // it depends on the title's current binding
 		}
+		d.uncached = d.uncached || p.own != nil // its item can read as progress (owns)
 		if p.Add != nil && d.result.Verdict == runner.AwaitingAdd && j.Kind != keep.JobPutBack {
 			return p.execute(stepCtx, j, t, d, now)
 		}
@@ -786,8 +789,11 @@ func (p *pass) torrent(ctx context.Context, t *core.Title, r core.Release, b *pr
 			if ctx.Err() != nil {
 				return decision{}, "unreadable", ctx.Err()
 			}
-			if it.Pending {
-				pending = true
+			// An item waiting for its file selection is progress only for
+			// the open add that owns it. For anyone else it is not held
+			// and not downloading: the add path decides.
+			if it.State != debrid.ObservedFinished {
+				pending = pending || it.State == debrid.ObservedTransfer || p.owns(a, hash, it.ID)
 				continue
 			}
 			files, err := p.files(ctx, a, hash, it.ID, b)
@@ -829,6 +835,11 @@ func (p *pass) torrent(ctx context.Context, t *core.Title, r core.Release, b *pr
 		return decision{}, "unreadable", issue
 	}
 	return decision{}, "not-held", nil
+}
+
+// owns reports the item of this job's open add.
+func (p *pass) owns(a debrid.KeepInventory, hash, id string) bool {
+	return p.own != nil && p.own.Owns(keep.Claim{}, id, "") && p.own.ContentKey == hash && p.own.ProviderID == a.ProviderID && p.own.AccountFP == a.Fingerprint
 }
 
 func (d *decision) addItem(t *core.Title, r core.Release, a debrid.KeepInventory, id string, files []debrid.KeepFile, now time.Time) bool {

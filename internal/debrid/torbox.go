@@ -608,16 +608,15 @@ func (p *torBox) Acquire(ctx context.Context, req AcquireRequest) (_ *Acquired, 
 		data, err := p.do(att.bind(ctx), apiRequest{method: http.MethodPost, path: "/torrents/createtorrent", body: &body, ctype: mw.FormDataContentType(), reply: &reply})
 		createdBy = torBoxCreateAnswered(reply.header)
 		if errors.Is(err, errDuplicateTorrent) {
+			if kerr := keepUnnamed(ctx, err); kerr != nil {
+				att.fail(errDuplicateTorrent)
+				return nil, kerr
+			}
 			// The account may contain an item added by another app/node.
 			// Only this collision needs a fresh account-wide hash lookup;
 			// never identify it by a similar title or delete the existing item.
 			var active int
-			var waiting string // Keep's: the queue is read with the account
-			if keepSent(ctx) {
-				id, waiting, active, err = p.keepDuplicate(ctx, req.InfoHash)
-			} else {
-				id, active, err = p.findDuplicate(ctx, req.InfoHash)
-			}
+			id, active, err = p.findDuplicate(ctx, req.InfoHash)
 			if id != "" && err == nil {
 				att.ack(claimAnswer{itemID: id, itemKind: itemTorrent, origin: originReconciled, proof: proofWeak,
 					evidence: map[string]string{"answer": "duplicate"}})
@@ -628,11 +627,7 @@ func (p *torBox) Acquire(ctx context.Context, req AcquireRequest) (_ *Acquired, 
 				return nil, err
 			}
 			if id == "" {
-				find := func() (string, bool, error) { return p.findQueued(ctx, "", req.InfoHash) }
-				if keepSent(ctx) {
-					find = func() (string, bool, error) { return waiting, waiting != "", nil }
-				}
-				qid, ok, qerr := find()
+				qid, ok, qerr := p.findQueued(ctx, "", req.InfoHash)
 				if qerr != nil {
 					return nil, qerr
 				}

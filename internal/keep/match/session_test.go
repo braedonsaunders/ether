@@ -103,7 +103,7 @@ search:
 			res := resolver.New(sessionSources{source, lower}, nil, db, config.Defaults(t.TempDir()), resolver.Options{})
 			defer res.Close()
 			s := Sources{RemovalStarted: noRemoval, Store: st, Vault: v, Search: res.SearchForKeep, Inventories: func(context.Context) []debrid.KeepInventory {
-				return []debrid.KeepInventory{{ProviderID: "one", CredentialFP: "cred", Fingerprint: "fp", Items: map[string][]debrid.KeepItem{fixtureHash: {{ID: "lower"}}, signedInHash: {{ID: "best"}}}, Files: func(context.Context, string, string) ([]debrid.KeepFile, error) {
+				return []debrid.KeepInventory{{ProviderID: "one", CredentialFP: "cred", Fingerprint: "fp", Items: map[string][]debrid.KeepItem{fixtureHash: {{ID: "lower", State: debrid.ObservedFinished}}, signedInHash: {{ID: "best", State: debrid.ObservedFinished}}}, Files: func(context.Context, string, string) ([]debrid.KeepFile, error) {
 					return []debrid.KeepFile{file("The.Signal.1999.mkv")}, nil
 				}}}
 			}}

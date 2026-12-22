@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/config"
+	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -51,6 +52,7 @@ type keepMark struct {
 	Until time.Time
 	At    time.Time // the refusal that set Level
 	Level int       `json:",omitempty"`
+	Held  bool      `json:",omitempty"` // the account had the torrent already (errKeepHeld)
 }
 
 // keepRefusalRules is what a refused Keep add leaves in Keep's own state,
@@ -66,6 +68,7 @@ var keepRefusalRules = []struct {
 	{ErrAddRefused, addRefusedTTL, true}, // Play: entry.addRefused and markRefused
 	{ErrBlocked, blockedHashTTL, false},  // Play: a blocked_hash or blocked_file answer
 	{ErrTooLarge, answerHoldTTL, false},  // Play: a too_large answer
+	{errKeepHeld, answerHoldTTL, false},  // keepHeldBefore: longer while the item is still there
 }
 
 const keepMarkRecords = 256
@@ -76,6 +79,12 @@ func (s *keepAdmissionState) mark(hash string, until, at time.Time, level int) {
 		s.Marks = s.Marks[len(s.Marks)-keepMarkRecords+1:]
 	}
 	s.Marks = append(s.Marks, keepMark{Hash: hash, Until: until, At: at, Level: level})
+}
+
+// hold marks a hash the account has already.
+func (s *keepAdmissionState) hold(hash string, until, at time.Time) {
+	s.mark(hash, until, at, 0)
+	s.Marks[len(s.Marks)-1].Held = true
 }
 
 func (s *keepAdmissionState) marked(hash string) (keepMark, bool) {
@@ -165,9 +174,38 @@ func (s *Service) keepRefusalWait(ctx context.Context, e *entry, hash string, no
 		return keepWaitError(e.config().Kind, st.Until)
 	}
 	if m, ok := st.marked(hash); ok && now.Before(m.Until) {
+		if m.Held {
+			return keepHeldUntil(e, m.Until)
+		}
 		return errKeepMarked
 	}
 	return nil
+}
+
+// keepHeldUntil is errKeepHeld with the time the release may be tried again.
+func keepHeldUntil(e *entry, until time.Time) error {
+	return &core.SourceCooldownError{Account: e.config().Kind, Until: until, Cause: errKeepHeld}
+}
+
+// keepHeldBefore refuses another add of a hash the account refused because
+// it had the torrent already, while an item of it still waits there for
+// its selection: the answer would be the same. The release is passed over
+// for as long again. nil when no such answer is remembered.
+func (s *Service) keepHeldBefore(ctx context.Context, e *entry, hash string) error {
+	now := s.now()
+	until := now.Add(answerHoldTTL)
+	held := false
+	err := s.updateKeepState(ctx, e, func(st *keepAdmissionState) bool {
+		m, ok := st.marked(hash)
+		if held = ok && m.Held; held {
+			st.hold(hash, until, now)
+		}
+		return held
+	})
+	if err == nil && held {
+		err = keepHeldUntil(e, until)
+	}
+	return err
 }
 
 // noteKeepOutcome records the provider's answer to a Keep add it was
@@ -194,9 +232,12 @@ func (s *Service) noteKeepOutcome(ctx context.Context, e *entry, hash string, er
 			continue
 		}
 		return s.updateKeepState(ctx, e, func(st *keepAdmissionState) bool {
-			if rd {
+			switch {
+			case rd:
 				st.keepRDRefusal(hash, now)
-			} else {
+			case rule.err == errKeepHeld:
+				st.hold(hash, now.Add(rule.mark), now)
+			default:
 				st.keepRefusal(hash, now, rule.mark, rule.counts)
 			}
 			return true

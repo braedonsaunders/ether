@@ -35,9 +35,12 @@ type KeepInventory struct {
 	Files     func(context.Context, string, string) ([]KeepFile, error)
 }
 
+// KeepItem is a listed item in its state: finished, in transfer, or waiting
+// for its file selection. What a state means for a title is the reader's
+// question; failed and unknown items are never listed.
 type KeepItem struct {
-	ID      string
-	Pending bool
+	ID    string
+	State ObservedState
 }
 
 // KeepFile deliberately omits provider links and transient file IDs.

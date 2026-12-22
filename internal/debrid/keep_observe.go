@@ -331,7 +331,7 @@ func (o Observation) inventory() KeepInventory {
 		if r.Kind == ObservedQueue {
 			id = keepQueuedPrefix + id
 		}
-		inv.Items[r.Hash] = append(inv.Items[r.Hash], KeepItem{id, r.State != ObservedFinished})
+		inv.Items[r.Hash] = append(inv.Items[r.Hash], KeepItem{id, r.State})
 	}
 	return inv
 }

@@ -263,7 +263,7 @@ func TestReconcileAdoptionClearsRetry(t *testing.T) {
 			retry := testEpoch.Add(time.Hour)
 			_ = must(db.ExecContext(ctx, `UPDATE keep_jobs SET retry_at=?,due_at=? WHERE id=?`, ms(retry), ms(retry), j.ID))
 			clock.db = testEpoch.Add(2 * time.Minute)
-			out := must(s.SettleDispatch(ctx, leader, Settlement{DispatchID: d.ID, Reading: complete(clock.db, ItemUsable, "T1"), SentBy: sentBy(testEpoch)}, conts[name]))
+			out := must(s.SettleDispatch(ctx, leader, Settlement{DispatchID: d.ID, Reading: complete(clock.db, ItemUsable, "T1"), Claim: ownClaim(d, "T1"), SentBy: sentBy(testEpoch)}, conts[name]))
 			var storedRetry int64
 			var storedDue sql.NullInt64
 			check(t, db.QueryRowContext(ctx, `SELECT retry_at,due_at FROM keep_jobs WHERE id=?`, j.ID).Scan(&storedRetry, &storedDue))

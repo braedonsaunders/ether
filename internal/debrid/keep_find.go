@@ -8,49 +8,12 @@ import (
 	"slices"
 	"strings"
 	"sync/atomic"
-	"time"
 )
 
-// keepFound is what an account holds of one hash.
+// keepFound is what an account holds of one hash that Keep can use.
 type keepFound struct {
-	id     string   // a finished item, else one still moving
-	failed []string // the items in a final failed state
-	active int      // TorBox: its active downloads
-}
-
-// keepSentItem is the item an add of hash that was sent made, or found there:
-// a usable one, else one that failed. One in older had failed before the add
-// and does not end it. TorBox is not listed before an add, so there its queue
-// is asked first: the new download may wait there beside the failed one.
-func keepSentItem(ctx context.Context, p Provider, hash string, found keepFound, older []string) (string, error) {
-	if found.id != "" {
-		return found.id, nil
-	}
-	i := slices.IndexFunc(found.failed, func(id string) bool { return !slices.Contains(older, id) })
-	if i < 0 {
-		return "", nil
-	}
-	if p, ok := p.(*torBox); ok {
-		if _, waits, err := p.keepQueuedDuplicate(ctx, hash); err != nil || waits {
-			return "", err
-		}
-	}
-	return found.failed[i], nil
-}
-
-// keepOlder are the failed items from before the Keep add in ctx.
-func keepOlder(ctx context.Context) []string {
-	if o, _ := ctx.Value(hashOwnerKey{}).(*hashOwner); o != nil {
-		return o.older
-	}
-	return nil
-}
-
-// keepNoteOlder sets them from a reading of the account made for the add.
-func keepNoteOlder(ctx context.Context, failed []string) {
-	if o, _ := ctx.Value(hashOwnerKey{}).(*hashOwner); o != nil {
-		o.older = failed
-	}
+	id    string // a finished item, else one still moving, else one that waits
+	waits bool   // id waits for its file selection
 }
 
 // keepSearch looks for one hash among an account's rows, read one by one.
@@ -61,7 +24,7 @@ type keepSearch struct {
 	p         Provider
 	hash, not string
 	found     keepFound
-	finished  bool
+	rank      int // of found
 	undecided bool
 }
 
@@ -73,11 +36,19 @@ func (s *keepSearch) row(id, hash string, state ObservedState) {
 	case !keepAddressable(s.p, id):
 		s.undecided = true
 	case state == ObservedFailed:
-		s.found.failed = append(s.found.failed, id)
 	case state == ObservedUnknown || id == s.not: // not is known to be gone, and is listed
 		s.undecided = true
-	case s.found.id == "" || state == ObservedFinished && !s.finished:
-		s.found.id, s.finished = id, state == ObservedFinished
+	default:
+		rank := 1 // waits for its file selection
+		switch state {
+		case ObservedFinished:
+			rank = 3
+		case ObservedTransfer:
+			rank = 2
+		}
+		if rank > s.rank {
+			s.found, s.rank = keepFound{id, state == ObservedAwaitSelection}, rank
+		}
 	}
 }
 
@@ -88,16 +59,16 @@ func (s *keepSearch) result(err error) (keepFound, error) {
 	case s.found.id != "":
 		return s.found, nil
 	case err != nil:
-		return keepFound{active: s.found.active}, err
+		return keepFound{}, err
 	case s.undecided:
-		return keepFound{active: s.found.active}, ErrListIncomplete
+		return keepFound{}, ErrListIncomplete
 	}
 	return s.found, nil
 }
 
 // keepFind is the one answer to "is this hash on the account" for a Keep add:
-// before the add, after an item turned out gone (not), after an add whose
-// answer was lost, and after a duplicate. It walks the account's listing once,
+// before the add, after an item turned out gone (not), and before another add
+// while the answer of an earlier one is missing. It walks the account's listing once,
 // row by row, and Play's lists learn nothing from it. An error means that the
 // account may hold the hash: nothing is added.
 func keepFind(ctx context.Context, p Provider, hash, not string) (keepFound, error) {
@@ -115,14 +86,10 @@ func keepFind(ctx context.Context, p Provider, hash, not string) (keepFound, err
 	case *allDebrid:
 		held, err := p.readHeld(ctx, hash, p.do)
 		s.found.id = held.live
-		s.found.failed = held.failed
 		return s.result(err)
 	case *torBox:
 		rows, err := p.keepTorrents(ctx)
 		for _, r := range rows {
-			if r.Row.Active {
-				s.found.active++
-			}
 			s.row(keepTBID(r.Row.ID), r.Row.Hash, r.State)
 		}
 		return s.result(err)
@@ -141,6 +108,21 @@ func keepFind(ctx context.Context, p Provider, hash, not string) (keepFound, err
 	}
 	id, err := p.Find(ctx, hash)
 	return keepFound{id: id}, err
+}
+
+// keepProgress looks for the hash after an earlier add of it stayed
+// unconfirmed: a finished item is used and one in transfer followed, whoever
+// made it. None is taken for that add's own. One waiting for its selection
+// proves nothing about that add, and the add stays unconfirmed.
+func keepProgress(ctx context.Context, p Provider, hash string, search *keepAddSearch) (string, error) {
+	found, err := search.found, error(nil)
+	if !search.done {
+		found, err = keepFind(ctx, p, hash, "")
+	}
+	if err == nil && (found.id == "" || found.waits) {
+		return "", errRDAddUnconfirmed
+	}
+	return found.id, err
 }
 
 // keepFinds reports a provider Keep searches itself (keepFind).
@@ -196,41 +178,39 @@ func keepListsAtAdd(p Provider) bool {
 // keepAddSearch is the search before a Keep add, made at most once for each.
 type keepAddSearch struct {
 	done  bool
-	at    time.Time // when it began
 	found keepFound
-	stale string // a remembered item that was given up first
 }
 
-func (k *keepAddSearch) find(ctx context.Context, p Provider, hash, not string, now time.Time) (id string, err error) {
-	k.stale = not
+func (k *keepAddSearch) find(ctx context.Context, p Provider, hash, not string) (id string, err error) {
 	if k.done || keepListsAtAdd(p) {
 		return "", nil
 	}
-	k.done, k.at = true, now
+	k.done = true
 	k.found, err = keepFind(ctx, p, hash, not)
 	return k.found.id, err
 }
 
-// older are the items of the hash that had failed before the add.
-func (k *keepAddSearch) older() []string {
-	if k.stale == "" {
-		return k.found.failed
+// keepReclaim is reclaimOrFind for a Keep add that cannot use item stale:
+// before one is added, the account is searched for another item of the hash.
+// The memory of an item that is gone or failed is dropped. One that waits for
+// another add's file selection (leftover) is still there.
+func (s *Service) keepReclaim(ctx context.Context, e *entry, hash, stale string, leftover bool, search *keepAddSearch) (string, func(), error) {
+	not := stale
+	if leftover {
+		not = ""
+	} else {
+		keepForget(e.p, stale)
 	}
-	return append(slices.Clone(k.found.failed), k.stale)
-}
-
-// keepReclaim is reclaimOrFind for a Keep add whose remembered item stale is
-// gone or failed: the memory of it is dropped, and the account is searched
-// for another item of the hash before one is added.
-func (s *Service) keepReclaim(ctx context.Context, e *entry, hash, stale string, search *keepAddSearch) (string, func(), error) {
-	keepForget(e.p, stale)
 	id, release, err := s.reclaimAdd(ctx, e, hash, stale)
 	if err != nil || id != "" {
 		return id, release, err
 	}
-	if id, err = search.find(ctx, e.p, hash, stale, s.now()); err != nil {
+	if id, err = search.find(ctx, e.p, hash, not); err != nil {
 		release()
 		return "", func() {}, err
+	}
+	if leftover && search.found.waits {
+		id = "" // stale, or another of no use either
 	}
 	return id, release, nil
 }

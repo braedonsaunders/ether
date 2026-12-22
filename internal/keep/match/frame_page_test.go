@@ -19,7 +19,7 @@ func TestBindingPinAndPayload(t *testing.T) {
 		s := keep.NewStore(db, nil)
 		v := must(vault.Open(ctx, vault.Options{Dir: t.TempDir(), DB: db}))
 		check(t, s.RememberAccount(ctx, "p", "current", "user", func() bool { return true }))
-		a := debrid.KeepInventory{ProviderID: "p", CredentialFP: "current", Fingerprint: "user", Items: map[string][]debrid.KeepItem{fixtureHash: {{ID: "item"}}}, Files: func(context.Context, string, string) ([]debrid.KeepFile, error) {
+		a := debrid.KeepInventory{ProviderID: "p", CredentialFP: "current", Fingerprint: "user", Items: map[string][]debrid.KeepItem{fixtureHash: {{ID: "item", State: debrid.ObservedFinished}}}, Files: func(context.Context, string, string) ([]debrid.KeepFile, error) {
 			return []debrid.KeepFile{file("Signal.S01E01.mkv"), file(member)}, nil
 		}}
 		src := Sources{Vault: v, Store: s, RemovalStarted: noRemoval, Inventories: func(context.Context) []debrid.KeepInventory { return []debrid.KeepInventory{a} }}

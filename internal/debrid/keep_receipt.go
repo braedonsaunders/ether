@@ -365,13 +365,7 @@ func guardSelect(ctx context.Context, r apiRequest) error {
 	if err != nil || id == "" {
 		return t.deny(errKeepSelectOwner)
 	}
-	t.mu.Lock()
-	var add *claimAttempt
-	if n := len(t.adds); n > 0 {
-		add = t.adds[n-1] // the ticket's one add
-	}
-	t.mu.Unlock()
-	if id != t.resumeItem && !createdBy(add, id) {
+	if !t.ownsItem(id) {
 		return t.deny(errKeepSelectOwner)
 	}
 	if err := t.localChecks(ctx); err != nil {
@@ -404,6 +398,72 @@ func guardSelect(ctx context.Context, r apiRequest) error {
 		return keepSelectRefusal(ctx, t, err)
 	}
 	return nil
+}
+
+// ownsItem reports that the ticket may select on item id: the one its own
+// add created, or the one ResumeKeepSelection proved.
+func (t *keepTicket) ownsItem(id string) bool {
+	t.mu.Lock()
+	var add *claimAttempt
+	if n := len(t.adds); n > 0 {
+		add = t.adds[n-1] // the ticket's one add
+	}
+	t.mu.Unlock()
+	return id == t.resumeItem || createdBy(add, id)
+}
+
+// errKeepLeftover: the listed item waits for a selection a Keep add may not
+// make, because another add made it. The acquisition adds anew. The item is
+// not gone: nothing remembered about it changes.
+var errKeepLeftover = errors.New("debrid: the listed item waits for a file selection of another add")
+
+// errKeepHeld: the provider answered a Keep add that it has the torrent
+// already, and added nothing.
+var errKeepHeld = errors.New("debrid: the account already has this torrent")
+
+// KeepHeld reports that the account already has the torrent of a Keep add
+// under an item the add does not own, and that nothing was added for it.
+func KeepHeld(err error) bool { return errors.Is(err, errKeepHeld) }
+
+// keepUnnamed ends a Keep add whose request got no answer, or an answer
+// that names no item (cause; nil for a success without an id). An item is
+// the add's own only by the id the provider gave it, or by its claim, so
+// whatever else has its hash on the account is not looked up and never
+// recorded for it. "Already there" is an answer: nothing was added.
+// Otherwise the add stays unconfirmed. nil for a Play.
+func keepUnnamed(ctx context.Context, cause error) error {
+	t := keepTicketOf(ctx)
+	if t == nil {
+		return nil
+	}
+	t.mu.Lock()
+	sent := t.sent
+	t.mu.Unlock()
+	switch {
+	case !sent && cause != nil:
+		return cause
+	case !errors.Is(cause, errDuplicateTorrent):
+		return errRDAddUnconfirmed
+	}
+	if o, _ := ctx.Value(hashOwnerKey{}).(*hashOwner); o != nil {
+		o.noItem = true
+	}
+	keepNoteNoItem(ctx)
+	return errKeepHeld
+}
+
+// keepLeftover reports that item id, found on the account, waits for a
+// selection the Keep add in ctx may not make and that no add was sent yet.
+// A Play selects on any waiting item.
+func keepLeftover(ctx context.Context, id string) bool {
+	t := keepTicketOf(ctx)
+	if t == nil {
+		return false
+	}
+	t.mu.Lock()
+	sent := t.sent
+	t.mu.Unlock()
+	return !sent && !t.ownsItem(id)
 }
 
 // keepSelectRefusal is a selection's refusal at a local check: a cancel

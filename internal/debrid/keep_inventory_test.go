@@ -41,7 +41,7 @@ func TestKeepReadOnly(t *testing.T) {
 	svc := &Service{entries: []*entry{e}, now: time.Now}
 	ctx := t.Context()
 	a := svc.KeepInventories(ctx)[0]
-	if a.Err != nil || a.Fingerprint == "" || len(a.Items[testHash]) != 2 || !a.Items[testHash][0].Pending {
+	if a.Err != nil || a.Fingerprint == "" || len(a.Items[testHash]) != 2 || a.Items[testHash][0].State == ObservedFinished {
 		t.Fatal(a.Err, a.Items)
 	}
 	files, err := a.Files(ctx, testHash, "b")
@@ -119,12 +119,12 @@ func TestKeepAdapters(t *testing.T) {
 			}
 			if p.Kind() == "torbox" {
 				queued := inv.Items["0123456789abcdef0123456789abcdef01234567"]
-				if len(queued) != 1 || !queued[0].Pending {
+				if len(queued) != 1 || queued[0].State != ObservedTransfer {
 					t.Fatal("queue-only item missing", queued)
 				}
 			}
 			items := inv.Items[testHash]
-			if len(items) != 1 || items[0].Pending {
+			if len(items) != 1 || items[0].State != ObservedFinished {
 				t.Fatal(inv.Items)
 			}
 			files, err := keepFiles(ctx, p, testHash, items[0].ID)

@@ -58,7 +58,9 @@ func (a *uaAccount) sources(s Sources) ReconcileSources {
 
 // The owner's rule for an add whose send is uncertain, from the add through
 // reconciliation to the job's next run. The account is checked for the
-// add's content (by id or hash). There: followed or adopted. A clean miss
+// add's own item (by id or claim). There: followed or adopted. Another
+// add's finished or downloading item closes the add, and the job goes on
+// with that item. A clean miss
 // of an add never seen on the account, by a listing with the provider's
 // authority to prove absence and begun after the send window
 // ("unconfirmed-miss", read twice: the first reading waits), sends the same
@@ -128,11 +130,13 @@ func TestUncertainAddRule(t *testing.T) {
 			sends: []string{"r000"}, open: "-", observed: 1},
 		{name: "account unreadable: stays open, nothing sent", candidates: 3, receipt: uncertain, account: []uaAccount{{cov: debrid.CoverageFailed}},
 			sends: []string{"r000"}, open: "-", observed: 1},
-		{name: "on the account, downloading: followed, nothing sent", candidates: 3, receipt: uncertain, account: []uaAccount{{cov: debrid.CoverageComplete, rows: held}},
-			sends: []string{"r000"}, open: "item2", verdict: runner.Downloading, outcomes: []string{"sent"}, observed: 1},
-		{name: "recorded id names other content: the hash on the account decides, followed", candidates: 3, receipt: pending,
+		// Another add's item is never the open add's: the add closes, and the
+		// job follows the download on its own.
+		{name: "another add's item, downloading: the add closes, nothing sent", candidates: 3, receipt: uncertain, account: []uaAccount{{cov: debrid.CoverageComplete, rows: held}},
+			sends: []string{"r000"}, verdict: runner.Downloading, outcomes: []string{"unconfirmed-miss"}, observed: 2},
+		{name: "recorded id names other content: another add's item downloading: the add closes, nothing sent", candidates: 3, receipt: pending,
 			account: []uaAccount{{cov: debrid.CoverageComplete, rows: held, lookup: debrid.KeepLookup{Answer: debrid.KeepPresent, Hash: rankedHash(9), State: debrid.ObservedTransfer}}},
-			sends:   []string{"r000"}, open: "item2", verdict: runner.Downloading, outcomes: []string{"sent"}, observed: 1},
+			sends:   []string{"r000"}, verdict: runner.Downloading, outcomes: []string{"sent", "unconfirmed-miss"}, adds: 1, observed: 1},
 		{name: "recorded id names other content, hash not on the account: spent", candidates: 3, receipt: pending,
 			account: []uaAccount{{cov: debrid.CoverageComplete, lookup: debrid.KeepLookup{Answer: debrid.KeepPresent, Hash: rankedHash(9), State: debrid.ObservedTransfer}}},
 			sends:   []string{"r000", "r001"}, outcomes: []string{"sent", "not-arrived", "sent"}, adds: 2, observed: 1},
@@ -150,7 +154,13 @@ func TestUncertainAddRule(t *testing.T) {
 			a.Files = func(context.Context, string, string) ([]debrid.KeepFile, error) {
 				return nil, debrid.ErrListIncomplete // no item here has finished
 			}
-			s.Inventories = func(context.Context) []debrid.KeepInventory { return []debrid.KeepInventory{a} }
+			var last *uaAccount
+			s.Inventories = func(context.Context) []debrid.KeepInventory {
+				if last != nil && last.rows != nil {
+					a.Items = map[string][]debrid.KeepItem{last.rows[0].Hash: {{ID: last.rows[0].ID, State: last.rows[0].State}}}
+				}
+				return []debrid.KeepInventory{a}
+			}
 			var sends []string
 			s.Add = func(ctx context.Context, id string, q debrid.KeepAdd) (debrid.KeepReceipt, error) {
 				// Nothing is sent while an add of the title is open.
@@ -161,7 +171,6 @@ func TestUncertainAddRule(t *testing.T) {
 				sends = append(sends, q.Release.ID)
 				return tc.receipt(len(sends)), nil
 			}
-			var last *uaAccount
 			for i := range tc.account {
 				r := s.NewPass().Run(ctx, j)
 				switch {
@@ -218,8 +227,8 @@ func TestUncertainAddRule(t *testing.T) {
 				t.Fatalf("verdict %v, want %v", r.Verdict, tc.verdict)
 			case tc.open == "-" && !errors.Is(r.Err, keep.ErrTitleAddOpen):
 				t.Fatalf("final run %+v, want the open add's wait", r)
-			case tc.open == "" && tc.verdict == runner.Exhausted && r.Verdict != runner.Exhausted:
-				t.Fatalf("verdict %v, want exhausted", r.Verdict)
+			case tc.open == "" && tc.verdict != 0 && r.Verdict != tc.verdict:
+				t.Fatalf("verdict %v, want %v", r.Verdict, tc.verdict)
 			case last.observed != tc.observed:
 				t.Fatalf("account read %d times, want %d", last.observed, tc.observed)
 			}

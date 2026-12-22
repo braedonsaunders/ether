@@ -376,7 +376,7 @@ func TestPickPrivateEveryExit(t *testing.T) {
 			switch exit {
 			case "pending":
 				a := empty
-				a.Items = map[string][]debrid.KeepItem{picked.TorrentInfoHash(): {{ID: "item", Pending: true}}}
+				a.Items = map[string][]debrid.KeepItem{picked.TorrentInfoHash(): {{ID: "item", State: debrid.ObservedTransfer}}}
 				s.Inventories = func(context.Context) []debrid.KeepInventory { return []debrid.KeepInventory{a} }
 			case "account issue":
 				a := empty
@@ -522,7 +522,8 @@ func TestPickPrivateAddOfBoundCopy(t *testing.T) {
 					// The leader finds the item finished and hands it over.
 					now = now.Add(time.Hour)
 					s.Store.SetDatabaseClock(func(context.Context) (time.Time, error) { return now, nil })
-					in := keep.Settlement{DispatchID: open[0].ID, Reading: keep.Reading{State: keep.ReadLookup, At: now, Item: keep.ItemUsable, ItemID: "item"}}
+					in := keep.Settlement{DispatchID: open[0].ID, Reading: keep.Reading{State: keep.ReadLookup, At: now, Item: keep.ItemUsable, ItemID: "item"},
+						Claim: keep.Claim{State: keep.ClaimAcked, Origin: keep.ClaimOriginCreated, Proof: keep.ClaimProofStrong, KeepLane: true, ClaimID: open[0].ClaimID, InstallID: open[0].InstallID, ItemID: "item"}}
 					must(s.Store.SettleDispatch(ctx, keep.Settler{Node: "leader"}, in, runner.Continuation(runner.Result{})))
 					next = must(s.Store.Job(ctx, next.ID))
 				}

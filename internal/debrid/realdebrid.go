@@ -515,6 +515,24 @@ func (p *realDebrid) findOther(ctx context.Context, hash, stale string, cause er
 	return id, nil
 }
 
+// keepSettled reads what became of an add of the hash that is remembered as
+// unconfirmed, for a Keep add: an item to use or follow (keepProgress), or
+// none. With none a new add may leave once the earlier one's send window
+// has passed; an item that only waits for its selection never holds it.
+func (p *realDebrid) keepSettled(ctx context.Context, key answerKey, search *keepAddSearch) (id string, settled bool, err error) {
+	now := p.opts.Now()
+	previous := p.pace.answer(ctx, key, now)
+	if !previous.needsReconciliation() {
+		return "", true, nil
+	}
+	p.pace.noteRemembered()
+	id, err = keepProgress(ctx, p, key.hash, search)
+	if errors.Is(err, errRDAddUnconfirmed) && !now.Before(previous.expires.Add(keepSendWindow-answerHoldTTL)) {
+		err = nil
+	}
+	return id, true, err
+}
+
 // loadAll checks as much of the account as fits within the list budget.
 func (p *realDebrid) loadAll(ctx context.Context) (rdList, error) {
 	items, total, err := p.listPages(ctx, true, p.listRows)
@@ -662,14 +680,7 @@ func (p *realDebrid) findUnconfirmed(ctx context.Context, hash string, since tim
 // in a whole list read after since when the account holds more than the
 // recent page; a whole list that cannot be read is an error.
 func (p *realDebrid) reconcileAdd(ctx context.Context, hash string, since time.Time) (id string, err error) {
-	if keepSent(ctx) {
-		found, ferr := keepFind(ctx, p, hash, "")
-		if err = ferr; err == nil {
-			id, err = keepSentItem(ctx, p, hash, found, keepOlder(ctx))
-		}
-	} else {
-		id, err = p.findUnconfirmed(ctx, hash, since)
-	}
+	id, err = p.findUnconfirmed(ctx, hash, since)
 	return p.reconciled(ctx, hash, id, err)
 }
 
@@ -787,9 +798,15 @@ func (p *realDebrid) acquire(ctx context.Context, req AcquireRequest) (_ *Acquir
 	}
 	id, added := req.TorrentID, false
 	key := answerKey{hash: req.InfoHash}
+	settled := false // Keep: an earlier unconfirmed add no longer holds this one
+	if id == "" && keepTicketOf(ctx) != nil {
+		if id, settled, err = p.keepSettled(ctx, key, &req.search); err != nil {
+			return nil, err
+		}
+	}
 	if id == "" {
 		now := p.opts.Now()
-		if previous := p.pace.answer(ctx, key, now); previous.needsReconciliation() {
+		if previous := p.pace.answer(ctx, key, now); previous.needsReconciliation() && !settled {
 			p.pace.noteRemembered()
 			if previous.verdict == answerReconcileWait {
 				retryAfter := previous.retryAfter
@@ -843,6 +860,10 @@ func (p *realDebrid) acquire(ctx context.Context, req AcquireRequest) (_ *Acquir
 				unconfirmedAt := p.opts.Now()
 				unconfirmed := learnedAnswer{verdict: answerReconcile, expires: unconfirmedAt.Add(answerHoldTTL)}
 				p.pace.writeAnswer(ctx, key, unconfirmed, unconfirmedAt)
+				if kerr := keepUnnamed(ctx, err); kerr != nil {
+					att.fail(err)
+					return nil, kerr
+				}
 				if ctx.Err() != nil {
 					return nil, errRDAddUnconfirmed
 				}
@@ -909,6 +930,10 @@ func (p *realDebrid) acquire(ctx context.Context, req AcquireRequest) (_ *Acquir
 	var chosen File
 	switch info.Status {
 	case "waiting_files_selection":
+		// Whose item it is comes before what is in it.
+		if keepLeftover(ctx, id) {
+			return nil, errKeepLeftover
+		}
 		if chosen, err = req.Choose(rdFiles(info)); err != nil {
 			if keepUndecided(ctx, err) {
 				return nil, err

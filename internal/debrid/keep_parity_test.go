@@ -444,6 +444,9 @@ func runParity(t *testing.T, row parityRow, before bool, keepAdd func(context.Co
 			item = "78"
 		case row.special != "" && r.URL.Path == "/torrents/addMagnet":
 			f.adds.Add(1)
+			if row.special == "regone" {
+				item = "78" // an item of its own beside the listed 77
+			}
 			w.WriteHeader(http.StatusCreated)
 			fmt.Fprintf(w, `{"id":"%s"}`, item)
 		case r.URL.Path == "/torrents/info/"+item:
@@ -645,8 +648,8 @@ func TestKeepAddMatchesBase(t *testing.T) {
 				w, got = parityListedState(w), parityListedState(got)
 			}
 			w, got = parityWithoutLists(w), parityWithoutLists(got)
-			if refused := parityDeviations[row.name()]; refused != "" {
-				checkDeviation(t, got, w, refused)
+			if skipped := parityDeviations[row.name()]; skipped != "" {
+				checkDeviation(t, got, w, skipped)
 				return
 			}
 			if end, strict := parityStrict[row.kind+"/"+strings.Join(row.states, ">")]; strict && row.special == "" && !row.refused {
@@ -760,14 +763,15 @@ func parityCleanupTrace(t *testing.T, row parityRow, base parityTrace, goldens m
 	return base
 }
 
-// parityDeviations are the conversations where a Keep add here stops at a
+// parityDeviations are the conversations where a Keep add here leaves out a
 // request the base sent, by the one-add boundary's rules: the row's name
-// and the request refused.
+// and the request left out.
 var parityDeviations = func() map[string]string {
 	m := map[string]string{}
 	for _, mode := range []string{"download", "cached-only"} {
 		for _, v := range []string{"", "+budget", "+remove", "+budget+remove"} {
-			// A selection on an item the add did not create (found listed).
+			// A selection on an item the add did not create (found listed):
+			// the add makes an item of its own instead.
 			m["realdebrid/"+mode+v+"/regone/waiting_files_selection>downloading"] = "POST /torrents/selectFiles/77"
 		}
 	}
@@ -819,22 +823,18 @@ func checkStrict(t *testing.T, got, want parityTrace, end string) {
 	}
 }
 
-// checkDeviation checks a conversation the boundary stops: the same as the
-// base up to the refused request, which does not leave; the add then
-// returns with nothing more sent, written or removed.
-func checkDeviation(t *testing.T, got, want parityTrace, refused string) {
+// checkDeviation checks a conversation that leaves out the request skipped:
+// the same as the base without it, because nothing was sent on that item.
+// Neither shows its list reads (parityOneSearch).
+func checkDeviation(t *testing.T, got, want parityTrace, skipped string) {
 	t.Helper()
-	k := slices.IndexFunc(want.Steps, func(st parityStep) bool { return strings.HasPrefix(st.Request, refused) })
+	k := slices.IndexFunc(want.Steps, func(st parityStep) bool { return strings.HasPrefix(st.Request, skipped) })
 	if k < 0 {
-		t.Fatalf("the base never sent %q", refused)
+		t.Fatalf("the base never sent %q", skipped)
 	}
-	if len(got.Steps) != k+1 || !slices.Equal(got.Steps[:k], want.Steps[:k]) {
-		t.Fatalf("steps differ from the base before the refused request:\n got  %+v\n want %+v", got.Steps, want.Steps[:k])
-	}
-	end, before := got.Steps[k], want.Steps[k]
-	if end.Request != "add returned" || end.Answers != before.Answers || end.Torrents != before.Torrents ||
-		end.Learned != before.Learned || end.Known != before.Known || end.Removes != before.Removes {
-		t.Fatalf("after the refused request:\n got  %+v\n want the state before it %+v", end, before)
+	steps := slices.Delete(slices.Clone(want.Steps), k, k+1)
+	if !slices.Equal(got.Steps, steps) {
+		t.Fatalf("steps differ from the base without %q:\n got  %+v\n want %+v", skipped, got.Steps, steps)
 	}
 }
 

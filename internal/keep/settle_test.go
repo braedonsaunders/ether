@@ -126,9 +126,10 @@ func settleCases(yield func(settleCase) bool) {
 // the item or a live receipt saying this add created it, either with
 // strong proof; selection needs creation or a recorded selection; with
 // partial proof the receipt links for following only. A receipt that only
-// names an item links nothing.
+// names an item links nothing, and neither does a claim whose item was only
+// found by its hash.
 func wantLink(d Dispatch, r Receipt, c Claim, item, queue string) Link {
-	claim := d.ClaimID != "" && d.InstallID != "" && c.State == ClaimAcked && c.ClaimID == d.ClaimID && c.InstallID == d.InstallID
+	claim := d.ClaimID != "" && d.InstallID != "" && c.State == ClaimAcked && c.Origin != ClaimOriginReconciled && c.ClaimID == d.ClaimID && c.InstallID == d.InstallID
 	created := d.ClaimID != "" && r.ClaimID == d.ClaimID && r.Origin == ClaimOriginCreated && r.ItemID == item
 	switch {
 	case item != "" && (claim && c.ItemID == item && c.Origin == ClaimOriginCreated && c.Proof == ClaimProofStrong && c.KeepLane || created && r.Proof == ClaimProofStrong):
@@ -196,13 +197,16 @@ func TestSettleDecisionTable(t *testing.T) {
 		default:
 			link := wantLink(c.d, c.r, c.c, c.read.ItemID, c.read.QueueID)
 			switch {
+			case c.read.Item == ItemAbsent || c.read.Item == ItemFailed:
+				want = DispatchDecision{Action: DispatchClose}
+			case link == LinkNone && c.read.Item == ItemSelect:
+				// Another add's item that waits proves nothing.
+				want = DispatchDecision{Action: DispatchWait}
+			case link == LinkNone:
+				// The job matches or follows another add's item on its own.
+				want = DispatchDecision{Action: DispatchClose}
 			case c.read.Item == ItemUsable:
 				want = DispatchDecision{Action: DispatchBind, ItemID: c.read.ItemID}
-			case c.read.Item == ItemAbsent || c.read.Item == ItemFailed:
-				// Gone or failed: closed. A present item of the content that
-				// is not linked to the add is followed like a linked one
-				// (below), only without selection authority.
-				want = DispatchDecision{Action: DispatchClose}
 			case c.read.Item == ItemSelect && link >= LinkSelect:
 				want = DispatchDecision{Action: DispatchResume, ItemID: c.read.ItemID}
 			default:
@@ -244,8 +248,8 @@ func TestSettleDecisionTable(t *testing.T) {
 }
 
 // The claims record alone never closes, releases or makes a row wait:
-// with every other input fixed it can only link an item, turning a follow
-// into a resume, or marking an item ours or created.
+// with every other input fixed it can only make an item the add's own, to
+// bind, follow or resume.
 func TestClaimsAloneNeverClose(t *testing.T) {
 	for c := range settleCases {
 		got, base := SettleDecision(c.d, c.r, c.c, c.read), SettleDecision(c.d, c.r, Claim{}, c.read)
@@ -254,6 +258,8 @@ func TestClaimsAloneNeverClose(t *testing.T) {
 		}
 		switch {
 		case base.Action == DispatchFollow && got.Action == DispatchResume:
+		case !base.Ours && got.Ours && (base.Action == DispatchClose || base.Action == DispatchWait) &&
+			(got.Action == DispatchBind || got.Action == DispatchFollow || got.Action == DispatchResume):
 		case base.Action == got.Action && base.ItemID == got.ItemID && base.QueueID == got.QueueID && got.Ours && (!base.Ours || got.Created && !base.Created):
 		default:
 			t.Fatalf("%v: the claim changed %+v into %+v", c, base, got)
@@ -280,7 +286,7 @@ func TestLinkLevels(t *testing.T) {
 		{"created Keep claim, no proof", func(_ *Dispatch, c *Claim) { c.Proof = "" }, "I1", "", LinkFollow},
 		{"created claim of another lane", func(_ *Dispatch, c *Claim) { c.KeepLane = false }, "I1", "", LinkFollow},
 		{"claim of unknown origin", func(_ *Dispatch, c *Claim) { c.Origin = ClaimOriginUnknown }, "I1", "", LinkFollow},
-		{"claim reconciled", func(_ *Dispatch, c *Claim) { c.Origin = ClaimOriginReconciled }, "I1", "", LinkFollow},
+		{"claim reconciled", func(_ *Dispatch, c *Claim) { c.Origin = ClaimOriginReconciled }, "I1", "", LinkNone},
 		{"claim only sent", func(_ *Dispatch, c *Claim) { c.State = ClaimSent }, "I1", "", LinkNone},
 		{"claim unclear", func(_ *Dispatch, c *Claim) { c.State = ClaimUnclear }, "I1", "", LinkNone},
 		{"claim of another add", func(_ *Dispatch, c *Claim) { c.ClaimID = "c2" }, "I1", "", LinkNone},
@@ -396,7 +402,7 @@ func TestSettleDecisionRuling(t *testing.T) {
 		{"empty at 59.999 s: wait", d, uncertain, Claim{}, at(justBefore, ItemAbsent, ""), early},
 		{"empty at 60 s: charged, closed, not blocked", d, uncertain, Claim{}, at(atSixty, ItemAbsent, ""), DispatchDecision{Action: DispatchClose, Charge: true}},
 		{"usable at 59.999 s: wait", d, uncertain, Claim{}, at(justBefore, ItemUsable, "I7"), early},
-		{"usable at 60 s: bound as a match", d, uncertain, Claim{}, at(atSixty, ItemUsable, "I7"), DispatchDecision{Action: DispatchBind, Charge: true, ItemID: "I7"}},
+		{"another add's usable item at 60 s: closed", d, uncertain, Claim{}, at(atSixty, ItemUsable, "I7"), DispatchDecision{Action: DispatchClose, Charge: true}},
 		{"our usable item at +1 s: wait", d, Receipt{}, created, at(time.Second, ItemUsable, "I1"), early},
 		{"our usable item at 60 s: bound as ours", d, Receipt{}, created, at(atSixty, ItemUsable, "I1"), DispatchDecision{Action: DispatchBind, Charge: true, Ours: true, Created: true, ItemID: "I1"}},
 		{"our failed item at +1 s: wait", d, uncertain, created, at(time.Second, ItemFailed, "I1"), early},
@@ -419,23 +425,23 @@ func TestSettleDecisionRuling(t *testing.T) {
 		{"crash, claim refused, no read: wait", d, Receipt{}, Claim{State: ClaimRefused, ClaimID: "c1", InstallID: "inst"}, Reading{}, early},
 		{"item present without an id", d, uncertain, created, at(atSixty, ItemSelect, ""), DispatchDecision{}},
 		// What counts as ours, at 60 s.
-		{"unlinked item awaiting selection: followed, not shown ours", d, uncertain, Claim{}, at(atSixty, ItemSelect, "I1"), DispatchDecision{Action: DispatchFollow, Charge: true, ItemID: "I1"}},
-		{"unlinked transfer: followed, not shown ours", d, uncertain, Claim{}, at(atSixty, ItemTransfer, "I1"), DispatchDecision{Action: DispatchFollow, Charge: true, ItemID: "I1"}},
-		{"unlinked queue entry: followed, not shown ours", d, uncertain, Claim{}, Reading{State: ReadComplete, At: settleAuthorized.Add(atSixty), Item: ItemTransfer, QueueID: "Q9"}, DispatchDecision{Action: DispatchFollow, Charge: true, QueueID: "Q9"}},
+		{"unlinked item awaiting selection: wait", d, uncertain, Claim{}, at(atSixty, ItemSelect, "I1"), DispatchDecision{Action: DispatchWait}},
+		{"unlinked transfer: closed", d, uncertain, Claim{}, at(atSixty, ItemTransfer, "I1"), DispatchDecision{Action: DispatchClose, Charge: true}},
+		{"unlinked queue entry: closed", d, uncertain, Claim{}, Reading{State: ReadComplete, At: settleAuthorized.Add(atSixty), Item: ItemTransfer, QueueID: "Q9"}, DispatchDecision{Action: DispatchClose, Charge: true}},
 		{"unlinked failed item: closed", d, uncertain, Claim{}, at(atSixty, ItemFailed, "I1"), DispatchDecision{Action: DispatchClose, Charge: true}},
-		{"unlinked item awaiting selection, no receipt: followed", d, Receipt{}, Claim{}, at(atSixty, ItemSelect, "I1"), DispatchDecision{Action: DispatchFollow, Charge: true, ItemID: "I1"}},
+		{"unlinked item awaiting selection, no receipt: wait", d, Receipt{}, Claim{}, at(atSixty, ItemSelect, "I1"), DispatchDecision{Action: DispatchWait}},
 		{"our created item awaiting selection: resume", d, uncertain, created, at(atSixty, ItemSelect, "I1"), DispatchDecision{Action: DispatchResume, Charge: true, Ours: true, Created: true, ItemID: "I1"}},
 		{"claim of unknown origin awaiting selection: follow only", d, uncertain, unknown, at(atSixty, ItemSelect, "I1"), DispatchDecision{Action: DispatchFollow, Charge: true, Ours: true, ItemID: "I1"}},
 		{"created claim of another lane: follow only", d, uncertain, Claim{State: ClaimAcked, Origin: ClaimOriginCreated, ClaimID: "c1", InstallID: "inst", ItemID: "I1"}, at(atSixty, ItemSelect, "I1"), DispatchDecision{Action: DispatchFollow, Charge: true, Ours: true, ItemID: "I1"}},
-		{"claim only sent: followed, not shown ours", d, uncertain, Claim{State: ClaimSent, Origin: ClaimOriginCreated, KeepLane: true, ClaimID: "c1", InstallID: "inst", ItemID: "I1"}, at(atSixty, ItemSelect, "I1"), DispatchDecision{Action: DispatchFollow, Charge: true, ItemID: "I1"}},
-		{"claim of another add: followed, not shown ours", d, uncertain, Claim{State: ClaimAcked, Origin: ClaimOriginCreated, KeepLane: true, ClaimID: "c2", InstallID: "inst", ItemID: "I1"}, at(atSixty, ItemSelect, "I1"), DispatchDecision{Action: DispatchFollow, Charge: true, ItemID: "I1"}},
-		{"claim of another installation: followed, not shown ours", d, uncertain, Claim{State: ClaimAcked, Origin: ClaimOriginCreated, KeepLane: true, ClaimID: "c1", InstallID: "x", ItemID: "I1"}, at(atSixty, ItemSelect, "I1"), DispatchDecision{Action: DispatchFollow, Charge: true, ItemID: "I1"}},
-		{"empty claim ID on both: followed, not shown ours", settleRow("no claim id"), uncertain, Claim{State: ClaimAcked, Origin: ClaimOriginCreated, KeepLane: true, InstallID: "inst", ItemID: "I1"}, at(atSixty, ItemSelect, "I1"), DispatchDecision{Action: DispatchFollow, Charge: true, ItemID: "I1"}},
-		{"empty install ID on both: followed, not shown ours", settleRow("no install"), uncertain, Claim{State: ClaimAcked, Origin: ClaimOriginCreated, KeepLane: true, ClaimID: "c1", ItemID: "I1"}, at(atSixty, ItemSelect, "I1"), DispatchDecision{Action: DispatchFollow, Charge: true, ItemID: "I1"}},
-		{"claim names another item: followed, not shown ours", d, uncertain, Claim{State: ClaimAcked, Origin: ClaimOriginCreated, KeepLane: true, ClaimID: "c1", InstallID: "inst", ItemID: "I2"}, at(atSixty, ItemSelect, "I1"), DispatchDecision{Action: DispatchFollow, Charge: true, ItemID: "I1"}},
+		{"claim only sent: not ours, wait", d, uncertain, Claim{State: ClaimSent, Origin: ClaimOriginCreated, KeepLane: true, ClaimID: "c1", InstallID: "inst", ItemID: "I1"}, at(atSixty, ItemSelect, "I1"), DispatchDecision{Action: DispatchWait}},
+		{"claim of another add: not ours, wait", d, uncertain, Claim{State: ClaimAcked, Origin: ClaimOriginCreated, KeepLane: true, ClaimID: "c2", InstallID: "inst", ItemID: "I1"}, at(atSixty, ItemSelect, "I1"), DispatchDecision{Action: DispatchWait}},
+		{"claim of another installation: not ours, wait", d, uncertain, Claim{State: ClaimAcked, Origin: ClaimOriginCreated, KeepLane: true, ClaimID: "c1", InstallID: "x", ItemID: "I1"}, at(atSixty, ItemSelect, "I1"), DispatchDecision{Action: DispatchWait}},
+		{"empty claim ID on both: not ours, wait", settleRow("no claim id"), uncertain, Claim{State: ClaimAcked, Origin: ClaimOriginCreated, KeepLane: true, InstallID: "inst", ItemID: "I1"}, at(atSixty, ItemSelect, "I1"), DispatchDecision{Action: DispatchWait}},
+		{"empty install ID on both: not ours, wait", settleRow("no install"), uncertain, Claim{State: ClaimAcked, Origin: ClaimOriginCreated, KeepLane: true, ClaimID: "c1", ItemID: "I1"}, at(atSixty, ItemSelect, "I1"), DispatchDecision{Action: DispatchWait}},
+		{"claim names another item: not ours, wait", d, uncertain, Claim{State: ClaimAcked, Origin: ClaimOriginCreated, KeepLane: true, ClaimID: "c1", InstallID: "inst", ItemID: "I2"}, at(atSixty, ItemSelect, "I1"), DispatchDecision{Action: DispatchWait}},
 		{"TorBox queue entry by the claim: followed", d, uncertain, torbox, Reading{State: ReadComplete, At: settleAuthorized.Add(atSixty), Item: ItemTransfer, QueueID: "555"}, DispatchDecision{Action: DispatchFollow, Charge: true, Ours: true, QueueID: "555"}},
 		{"queue entry by the row: followed", queued, Receipt{}, Claim{}, Reading{State: ReadComplete, At: settleAuthorized.Add(2 * time.Hour), Item: ItemTransfer, QueueID: "Q1"}, DispatchDecision{Action: DispatchFollow, Ours: true, QueueID: "Q1"}},
-		{"queue id equal to an item id is not ours: followed as an item", queued, Receipt{}, Claim{}, at(atSixty, ItemTransfer, "Q1"), DispatchDecision{Action: DispatchFollow, ItemID: "Q1"}},
+		{"queue id equal to an item id is not ours: closed", queued, Receipt{}, Claim{}, at(atSixty, ItemTransfer, "Q1"), DispatchDecision{Action: DispatchClose}},
 		{"row item after a selection: resume", selected, Receipt{}, Claim{}, at(atSixty, ItemSelect, "I1"), DispatchDecision{Action: DispatchResume, Ours: true, ItemID: "I1"}},
 		{"row item without a selection: follow only", recorded, Receipt{}, Claim{}, at(atSixty, ItemSelect, "I1"), DispatchDecision{Action: DispatchFollow, Ours: true, ItemID: "I1"}},
 		{"row item transferring", recorded, Receipt{}, Claim{}, at(atSixty, ItemTransfer, "I1"), DispatchDecision{Action: DispatchFollow, Ours: true, ItemID: "I1"}},

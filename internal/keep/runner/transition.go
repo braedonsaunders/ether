@@ -64,8 +64,11 @@ type Result struct {
 	WaitProviderID string
 	WaitAccountFP  string
 	SelectionStop  string
-	Err            error
-	Publish        Publication
+	// StopUntil, with a SelectionStop, is when the title is tried again;
+	// zero waits for evidence only.
+	StopUntil time.Time
+	Err       error
+	Publish   Publication
 	// Coverage lists, sorted and comma-joined, the Keep refusals the
 	// search met (core.KeepCoverage kinds). A verdict records it.
 	Coverage string
@@ -269,7 +272,7 @@ func resolve(j keep.Job, e event) keep.Job {
 		j.WaitUntil = e.now.Add(6 * time.Hour)
 	case Refused:
 		j.WaitUntil = e.now
-		if j.Found {
+		if j.Found && keep.HeldUntil(j.Attempts, r.Found, r.FoundContent, e.now).IsZero() {
 			// The refusal could not be recorded (attemptNotes), so the same
 			// release would be asked again.
 			j.WaitUntil = e.now.Add(24 * time.Hour)
@@ -313,6 +316,9 @@ func resolve(j keep.Job, e event) keep.Job {
 		j.RetryAt, j.WaitUntil, j.WaitingSince, j.Park = time.Time{}, time.Time{}, time.Time{}, ""
 	}
 	j.SetSelectionStop(r.SelectionStop)
+	if r.SelectionStop != "" && !r.StopUntil.IsZero() {
+		j.Park, j.WaitUntil = "", r.StopUntil
+	}
 	j.SetAccountWait(r.WaitProviderID, r.WaitAccountFP, e.now, r.ReleaseDate)
 	// A paid retry on a full account uses the normal rematch interval.
 	// A short backoff would exhaust the job before it can show the wait.

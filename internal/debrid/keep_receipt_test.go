@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"path"
 	"slices"
 	"strconv"
 	"strings"
@@ -114,21 +115,27 @@ func (a *rdSelectAccount) serve(w http.ResponseWriter, r *http.Request) bool {
 		a.onAdd()
 	}
 	switch {
+	case a.listed && r.URL.Path == "/torrents/addMagnet":
+		// A new item beside the listed one.
+		a.f.adds.Add(1)
+		w.WriteHeader(http.StatusCreated)
+		fmt.Fprint(w, `{"id":"78"}`)
 	case r.URL.Path == "/torrents" && a.listed:
 		a.f.requests.Add(1)
 		w.Header().Set("X-Total-Count", "1")
 		fmt.Fprintf(w, `[{"id":"77","hash":"%s","status":"waiting_files_selection"}]`, a.f.cur())
-	case r.URL.Path == "/torrents/info/77":
+	case r.URL.Path == "/torrents/info/77" || a.listed && r.URL.Path == "/torrents/info/78":
 		a.f.requests.Add(1)
-		info := rdInfo{ID: "77", Hash: a.f.cur(), Status: "waiting_files_selection", Files: []rdFile{}, Links: []string{}}
+		info := rdInfo{ID: path.Base(r.URL.Path), Hash: a.f.cur(), Status: "waiting_files_selection", Files: []rdFile{}, Links: []string{}}
+		other := info.ID == "77" && a.f.adds.Load() > 0 && a.listed // ours is 78
 		for _, f := range a.files {
-			if slices.Contains(a.chosen, strconv.Itoa(f.ID)) {
+			if !other && slices.Contains(a.chosen, strconv.Itoa(f.ID)) {
 				f.Selected = 1
 				info.Links = append(info.Links, "https://rd.example/"+strconv.Itoa(f.ID))
 			}
 			info.Files = append(info.Files, f)
 		}
-		if len(a.chosen) > 0 {
+		if len(a.chosen) > 0 && !other {
 			info.Status = "downloaded"
 			if a.after != "" {
 				info.Status = a.after
@@ -163,15 +170,10 @@ func TestKeepRealDebridSelection(t *testing.T) {
 	t.Run("unowned item", func(t *testing.T) {
 		a := newRDSelect(t, true, false, "/Film.mkv")
 		s := keepAll(a.f.service(store.OpenTest(t), nil))
-		before := playState(t, s, a.f.clock.now(), testHash)
 		var auth keepAuth
 		r, err := s.AcquireForKeep(t.Context(), s.active()[0].config().ID, auth.req(KeepAdd{Purpose: KeepPurposeNew, Release: keepFilm(), Download: true}))
 		adds, sel := auth.counts()
-		if after := playState(t, s, a.f.clock.now(), testHash); after != before {
-			t.Errorf("Play's state changed:\n before %s\n after  %s", before, after)
-		}
-		if len(a.selects()) != 0 || a.f.adds.Load() != 0 || adds != 0 || len(sel) != 0 || r.Sent || r.Outcome != KeepUnsent ||
-			!errors.Is(err, ErrKeepDenied) || !errors.Is(err, errKeepSelectOwner) {
+		if !slices.Equal(a.selects(), []string{"78:1"}) || a.f.adds.Load() != 1 || adds != 1 || len(sel) != 1 || !r.Sent || r.Outcome != KeepReady || r.ItemID != "78" || err != nil {
 			t.Fatalf("selection on an item Keep did not create: selects %v, adds %d, Authorize %d/%v, receipt %+v, %v", a.selects(), a.f.adds.Load(), adds, sel, r, err)
 		}
 	})

@@ -74,7 +74,9 @@ func TestAdoptionSettlement(t *testing.T) {
 			if tc.row == "" {
 				read.Item, read.QueueID = ItemTransfer, "Q1"
 			}
-			out := must(s.SettleDispatch(ctx, leader, Settlement{DispatchID: d.ID, Reading: read}, park))
+			claim := ownClaim(d, tc.row)
+			claim.QueueID = read.QueueID
+			out := must(s.SettleDispatch(ctx, leader, Settlement{DispatchID: d.ID, Reading: read, Claim: claim}, park))
 			if out.Adopt != (tc.row != "") {
 				t.Fatalf("handoff: %+v", out)
 			}
@@ -118,7 +120,7 @@ func TestAdoptionRejectsPublicDescriptorForPersistedPrivateDispatch(t *testing.T
 	d := must(s.BeginDispatch(ctx, req))
 	asJob(t, s, j, JobQueued, time.Time{})
 	clock.db = d.ReadAt
-	out := must(s.SettleDispatch(ctx, leader, Settlement{DispatchID: d.ID, Reading: complete(clock.db, ItemUsable, "T1")}, park))
+	out := must(s.SettleDispatch(ctx, leader, Settlement{DispatchID: d.ID, Reading: complete(clock.db, ItemUsable, "T1"), Claim: ownClaim(d, "T1")}, park))
 	if !out.Adopt {
 		t.Fatalf("expected adoption handoff: %+v", out)
 	}
@@ -161,7 +163,7 @@ func TestAdoptionUnusable(t *testing.T) {
 			j, d := openAdd(t, s, clock, 1)
 			asJob(t, s, j, JobQueued, time.Time{})
 			clock.db = d.ReadAt
-			must(s.SettleDispatch(ctx, leader, Settlement{DispatchID: d.ID, Reading: complete(clock.db, ItemUsable, "T1")}, park))
+			must(s.SettleDispatch(ctx, leader, Settlement{DispatchID: d.ID, Reading: complete(clock.db, ItemUsable, "T1"), Claim: ownClaim(d, "T1")}, park))
 			j = rerun(t, s, clock, j.ID)
 			adds := j.Adds
 			in := Settlement{DispatchID: d.ID, Reading: Reading{State: ReadAdoption, At: clock.db, Item: ItemUnusable, ItemID: tc.item}, Claim: strongClaim(d, "T1")}

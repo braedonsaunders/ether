@@ -253,7 +253,7 @@ func runVerdict(t *testing.T, ctx context.Context, db *sql.DB, res *resolver.Ser
 		t.Fatal(err)
 	}
 	src := match.Sources{RemovalStarted: func(context.Context, string, string, string) (bool, error) { return false, nil }, Store: st, Vault: v, Search: res.SearchForKeep, Inventories: func(context.Context) []debrid.KeepInventory {
-		return []debrid.KeepInventory{{ProviderID: "one", CredentialFP: "cred", Fingerprint: "fp", Items: map[string][]debrid.KeepItem{heldHash: {{ID: "held"}}}, Files: func(context.Context, string, string) ([]debrid.KeepFile, error) {
+		return []debrid.KeepInventory{{ProviderID: "one", CredentialFP: "cred", Fingerprint: "fp", Items: map[string][]debrid.KeepItem{heldHash: {{ID: "held", State: debrid.ObservedFinished}}}, Files: func(context.Context, string, string) ([]debrid.KeepFile, error) {
 			return []debrid.KeepFile{{Path: "Movie.2014.1080p.WEB-DL.mkv", Size: 4 << 30, Selected: true}}, nil
 		}}}
 	}}

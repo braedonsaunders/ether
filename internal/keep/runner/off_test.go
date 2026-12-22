@@ -114,7 +114,7 @@ func TestOffLeavesAddToItsJob(t *testing.T) {
 				h := newHarness(t)
 				h.off.Store(true)
 				f := &reconFake{clock: h.clock, answer: func(d keep.Dispatch, now time.Time) (keep.Settlement, error) {
-					return keep.Settlement{Reading: keep.Reading{State: keep.ReadComplete, Item: item, ItemID: "T1", At: now}}, nil
+					return keep.Settlement{Reading: keep.Reading{State: keep.ReadComplete, Item: item, ItemID: "T1", At: now}, Claim: ownClaim(d, "T1")}, nil
 				}}
 				h.rec = f.reconcile()
 				w := worker{store: h.s, node: "a"}

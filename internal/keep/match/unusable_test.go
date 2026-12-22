@@ -399,7 +399,7 @@ func TestUnusableIsPerDispatch(t *testing.T) {
 	p.loaded, p.readAt = true, executionTime
 	hash := fixtureHash
 	p.accounts = []debrid.KeepInventory{{ProviderID: "one", Fingerprint: "account", CredentialFP: "cred",
-		Items: map[string][]debrid.KeepItem{hash: {{ID: "77"}}}}}
+		Items: map[string][]debrid.KeepItem{hash: {{ID: "77", State: debrid.ObservedFinished}}}}}
 	p.details[itemKey{"one", "account", hash, "77"}] = []debrid.KeepFile{file("Signal.S01E05.mkv")}
 	e5 := episode
 	e5.Key, e5.Episode = core.EpisodeKey(2, 1, 5), 5
@@ -418,7 +418,7 @@ func TestUnusableIsPerDispatch(t *testing.T) {
 		t.Fatalf("the E05 add on its own pack: %v %+v", ok, d)
 	}
 	// Its item still downloading, or not the dispatch's item: no decision.
-	p.accounts[0].Items[hash] = []debrid.KeepItem{{ID: "77", Pending: true}}
+	p.accounts[0].Items[hash] = []debrid.KeepItem{{ID: "77", State: debrid.ObservedTransfer}}
 	if d, ok := decide(&episode, add(2)); ok {
 		t.Fatalf("decided on an unfinished item: %+v", d.result)
 	}
@@ -482,7 +482,7 @@ func TestOwnAddConditions(t *testing.T) {
 			p.accounts[0].Items[fixtureHash], p.accounts[0].Err = nil, debrid.ErrListIncomplete
 		}, ends},
 		{"still downloading", func(p *pass, _ *keep.Dispatch) {
-			p.accounts[0].Items[fixtureHash] = []debrid.KeepItem{{ID: "77", Pending: true}}
+			p.accounts[0].Items[fixtureHash] = []debrid.KeepItem{{ID: "77", State: debrid.ObservedTransfer}}
 		}, waits},
 		{"claim not readable", func(p *pass, _ *keep.Dispatch) {
 			p.Claim = func(context.Context, string, string, string, string, string) (debrid.KeepClaim, bool, error) {
@@ -496,7 +496,7 @@ func TestOwnAddConditions(t *testing.T) {
 				p := s.newPass()
 				p.loaded, p.readAt = true, executionTime
 				p.accounts = []debrid.KeepInventory{{ProviderID: "one", Fingerprint: "account", CredentialFP: "cred",
-					Items: map[string][]debrid.KeepItem{fixtureHash: {{ID: "77"}}}}}
+					Items: map[string][]debrid.KeepItem{fixtureHash: {{ID: "77", State: debrid.ObservedFinished}}}}}
 				p.details[key] = e05
 				o := keep.Dispatch{ID: "d", JobID: 1, State: keep.DispatchPending, Charged: true, ItemID: "77", ProviderID: "one", AccountFP: "account", CredentialFP: "cred",
 					ContentKey: fixtureHash, ReleaseID: "pack", ReleaseName: pack.Name, Target: string(must(json.Marshal(pack.Target)))}
@@ -590,4 +590,85 @@ func (a *rdItems) RoundTrip(r *http.Request) (*http.Response, error) {
 		return nil, fmt.Errorf("unexpected %s %s", r.Method, r.URL)
 	}
 	return &http.Response{Request: r, StatusCode: code, Header: header, Body: io.NopCloser(strings.NewReader(body))}, nil
+}
+
+// An item left waiting for its file selection is progress only for the open
+// add that owns it. For anyone else it is neither held nor downloading: the
+// title whose add ended on it tries its next release, and another title that
+// wants a file of the same torrent adds it for itself, once no add of that
+// torrent is open. Nobody selects on an item another add made.
+func TestLeftoverSelection(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		sibling, cut    bool // another title runs; the first add stays open
+		picked          bool
+		adds            int
+		selects, status string // the items selected; the second run's title
+	}{
+		{"the title itself", false, false, false, 2, "78", "bound"},
+		{"another title of the torrent", true, false, false, 2, "78", "bound"},
+		{"another title, picked", true, false, true, 2, "78", "bound"},
+		{"another title while the add is open", true, true, false, 1, "", "waiting"},
+		{"the title itself while its add is open", false, true, false, 1, "", "downloading"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			s, j := execution(t)
+			s.Download = func() bool { return true }
+			now := executionTime
+			s.Store.SetDatabaseClock(func(context.Context) (time.Time, error) { return now, nil })
+			sibling := episode
+			sibling.Key, sibling.Episode = core.EpisodeKey(2, 1, 5), 5
+			s.Title = func(_ context.Context, key core.RatingKey) (*core.Title, error) {
+				if key == sibling.Key {
+					return &sibling, nil
+				}
+				return &episode, nil
+			}
+			s.Search = func(_ context.Context, title *core.Title, _ string) ([]core.Release, error) {
+				rows := rankedRows(2)
+				for i := range rows {
+					rows[i].Target = &core.ReleaseTarget{Season: 1, Episode: title.Episode, PackID: "parent"}
+				}
+				return rows, nil
+			}
+			// The first torrent has only the sibling's file.
+			account := &rdItems{cut: tc.cut, files: map[string][]string{rankedHash(0): {"Signal.S01E05.mkv"}, rankedHash(1): {member}}}
+			if tc.cut {
+				account.files[rankedHash(0)] = []string{member, "Signal.S01E05.mkv"}
+			}
+			svc := debrid.NewService(config.Debrid{Providers: []config.DebridProvider{{ID: "one", Kind: config.DebridRealDebrid, Enabled: true, APIKey: "test-key-123"}}},
+				debrid.Options{DB: store.OpenTest(t), InstallID: s.InstallID, Now: func() time.Time { return now },
+					ProviderOptions: debrid.ProviderOptions{BaseURL: "https://provider.invalid", HTTPClient: &http.Client{Transport: account}, ReadyPolls: 1, PollInterval: time.Millisecond}})
+			t.Cleanup(svc.Close)
+			check(t, svc.SetKeepAdds(true, config.DebridRealDebrid))
+			s.Inventories, s.Add, s.Claim = svc.KeepInventories, svc.AcquireForKeep, svc.ReadKeepClaim
+			j = finish(t, s, j, s.NewPass().Run(ctx, j))
+			if open := must(s.Store.TitleDispatches(ctx, j.KeepID, j.TitleKey)); len(account.hashes) != 1 || account.statuses[0] != "waiting_files_selection" || tc.cut != (len(open) == 1) {
+				t.Fatalf("first add: %+v, open %+v", account, open)
+			}
+			next := j
+			if tc.sibling {
+				k := must(s.Store.Add(ctx, keep.Keep{TitleKey: sibling.Key, Profile: "HD"}, keep.Reason{Reason: "owner"}))
+				next = must(s.Store.AddJob(ctx, keep.Job{KeepID: k.ID, Kind: keep.JobAdd}))
+				if tc.picked {
+					row := must(s.Search(ctx, &sibling, ""))[0]
+					next.Reason, next.ResumeRelease = keep.ReasonPicked, pickOf(row).encode()
+				}
+			}
+			now = now.Add(time.Hour)
+			next = leaseJob(t, s, next)
+			r := s.NewPass().Run(ctx, next)
+			next = finish(t, s, next, r)
+			got := "waiting"
+			if b := must(s.Store.Bindings(ctx, next.KeepID)); len(b) == 1 && b[0].HoldID != 0 {
+				got = "bound"
+			} else if r.Verdict == runner.Downloading {
+				got = "downloading"
+			}
+			if got != tc.status || len(account.hashes) != tc.adds || strings.Join(account.selects, " ") != tc.selects {
+				t.Errorf("%s, %d adds, selected %q; want %s, %d, %q (%v, %+v)", got, len(account.hashes), account.selects, tc.status, tc.adds, tc.selects, r.Err, next)
+			}
+		})
+	}
 }

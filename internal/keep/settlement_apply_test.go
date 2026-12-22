@@ -75,6 +75,14 @@ func strongClaim(d Dispatch, item string) Claim {
 	return Claim{State: ClaimAcked, Origin: ClaimOriginCreated, Proof: ClaimProofStrong, KeepLane: true, ClaimID: d.ClaimID, InstallID: d.InstallID, ItemID: item}
 }
 
+// ownClaim links item to d without proof that the add created it: it is
+// followed and bound, never selected on.
+func ownClaim(d Dispatch, item string) Claim {
+	c := strongClaim(d, item)
+	c.Proof = ClaimProofPartial
+	return c
+}
+
 func complete(at time.Time, item ItemState, id string) Reading {
 	return Reading{State: ReadComplete, At: at, Item: item, ItemID: id}
 }
@@ -367,7 +375,7 @@ func TestSettleByReconciliation(t *testing.T) {
 	s, db, clock := newTestStore(t)
 	ctx := t.Context()
 	usable := func(d Dispatch) Settlement {
-		return Settlement{DispatchID: d.ID, Reading: complete(testEpoch.Add(time.Minute), ItemUsable, "T1")}
+		return Settlement{DispatchID: d.ID, Reading: complete(testEpoch.Add(time.Minute), ItemUsable, "T1"), Claim: ownClaim(d, "T1")}
 	}
 	t.Run("job gone", func(t *testing.T) {
 		clock.db = testEpoch
@@ -474,22 +482,22 @@ func TestSettleChargesOnceAcrossRounds(t *testing.T) {
 	}
 }
 
-// An item of the content with no link to the add, seen after an uncertain
-// send, is followed: the row stays open and pending with the item
+// The add's own item with no proof that the add created it, seen after an
+// uncertain send, is followed: the row stays open and pending with the item
 // recorded, charged once. The next reading of the same item awaiting its
 // file selection is still followed read-only, never resumed or marked
 // created, and a later complete reading without it closes the row with no
 // second charge.
-func TestSettleFollowsUnlinkedItem(t *testing.T) {
+func TestSettleFollowsUnprovenItem(t *testing.T) {
 	s, db, clock := newTestStore(t)
 	ctx := t.Context()
 	j, d := openAdd(t, s, clock, 402)
 	clock.db = testEpoch.Add(61 * time.Second)
 	j = renew(t, s, clock, j)
-	in := Settlement{DispatchID: d.ID, Receipt: Receipt{Outcome: ReceiptUncertain}, Reading: complete(clock.db, ItemTransfer, "T1")}
+	in := Settlement{DispatchID: d.ID, Receipt: Receipt{Outcome: ReceiptUncertain}, Reading: complete(clock.db, ItemTransfer, "T1"), Claim: ownClaim(d, "T1")}
 	first := must(s.SettleDispatch(ctx, inline(j), in, park))
 	row, open := openRow(t, db, d.ID)
-	if dec := first.Decision; dec.Action != DispatchFollow || dec.Ours || dec.Created || !first.Charged {
+	if dec := first.Decision; dec.Action != DispatchFollow || !dec.Ours || dec.Created || !first.Charged {
 		t.Fatalf("first reading: %+v", first)
 	}
 	if !open || row.State != DispatchPending || row.ItemID != "T1" || row.SelectCount != 0 || !row.Charged || must(s.Job(ctx, j.ID)).Adds != 1 {
@@ -625,14 +633,14 @@ func TestSettleReadTimes(t *testing.T) {
 		}
 	}
 	usable := func(d Dispatch) Settlement {
-		return Settlement{DispatchID: d.ID, Reading: complete(clock.db, ItemUsable, "T1"), SentBy: testEpoch.Add(20 * sec), Publication: pubFor(d, "T1")}
+		return Settlement{DispatchID: d.ID, Reading: complete(clock.db, ItemUsable, "T1"), Claim: ownClaim(d, "T1"), SentBy: testEpoch.Add(20 * sec), Publication: pubFor(d, "T1")}
 	}
 	if out, _ := settle(61*sec, usable, 90*sec); out.Decision.Action != DispatchBind || !out.Bound {
 		t.Errorf("positive evidence delayed: %+v", out)
 	}
 	// A usable item with no verified publication waits one download recheck.
 	noPub := func(d Dispatch) Settlement {
-		return Settlement{DispatchID: d.ID, Reading: complete(clock.db, ItemUsable, "T1")}
+		return Settlement{DispatchID: d.ID, Reading: complete(clock.db, ItemUsable, "T1"), Claim: ownClaim(d, "T1")}
 	}
 	if out, row := settle(61*sec, noPub, 0); out.Decision.Action != DispatchWait || !row.ReadAt.Equal(testEpoch.Add(61*sec+DownloadRecheck)) {
 		t.Errorf("no publication: %+v, read at +%v", out, row.ReadAt.Sub(testEpoch))
@@ -1122,7 +1130,7 @@ func TestSettleDeadlineFloors(t *testing.T) {
 					clock.db = at
 					j = renew(t, s, clock, j)
 					in := ev.in
-					in.DispatchID = d.ID
+					in.DispatchID, in.Claim = d.ID, ownClaim(d, "T1")
 					want := max(ms(ev.own), ms(old.ReadAt))
 					if retry > 0 {
 						in.RetryAt = testEpoch.Add(retry)
@@ -1177,7 +1185,8 @@ func TestSettleItemIdentity(t *testing.T) {
 		clock.db = at
 		j = renew(t, s, clock, j)
 		before := snapshot(t, db)
-		in.DispatchID = d.ID
+		in.DispatchID, in.Claim = d.ID, ownClaim(d, in.Reading.ItemID)
+		in.Claim.QueueID = in.Reading.QueueID
 		_, err := s.SettleDispatch(ctx, inline(j), in, park)
 		agreed, count := distinct(ids...)
 		got, open := openRow(t, db, d.ID)

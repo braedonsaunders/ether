@@ -36,7 +36,7 @@ func TestBindingFrame(t *testing.T) {
 				j = leaseJob(t, s, settle(t, s, j, s.NewPass().Run(ctx, j)))
 			}
 			if mode != "created" && mode != "changed created" {
-				a.Items = map[string][]debrid.KeepItem{rel.InfoHash: {{ID: "item"}}}
+				a.Items = map[string][]debrid.KeepItem{rel.InfoHash: {{ID: "item", State: debrid.ObservedFinished}}}
 				s.Inventories = func(context.Context) []debrid.KeepInventory { return []debrid.KeepInventory{a} }
 			}
 			r := s.NewPass().Run(ctx, j)

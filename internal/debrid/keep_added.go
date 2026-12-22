@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net/http"
 	"strings"
 )
 
@@ -191,30 +190,6 @@ func (p *torBox) addedTorrent(ctx context.Context, id, hash string) (t *tbTorren
 		return nil, false, err
 	}
 	return t, failed, nil
-}
-
-// keepQueuedDuplicate finds the duplicate in TorBox's queue.
-func (p *torBox) keepQueuedDuplicate(ctx context.Context, hash string) (string, bool, error) {
-	rows, err := p.keepQueue(ctx, apiRequest{method: http.MethodGet})
-	for _, r := range rows {
-		if id := keepTBID(r.Row.ID); id != "" && keepQueuedTorrent(&r.Row) && strings.EqualFold(r.Row.Hash, hash) {
-			return id, true, nil
-		}
-	}
-	return "", false, err
-}
-
-// keepDuplicate is findDuplicate for a Keep add: a usable torrent, else the
-// queue's entry, else a torrent that failed.
-func (p *torBox) keepDuplicate(ctx context.Context, hash string) (id, waiting string, active int, err error) {
-	found, err := keepFind(ctx, p, hash, "")
-	if err != nil || found.id != "" {
-		return found.id, "", found.active, err
-	}
-	if waiting, _, err = p.keepQueuedDuplicate(ctx, hash); err == nil && waiting == "" && len(found.failed) > 0 {
-		id = found.failed[0]
-	}
-	return id, waiting, found.active, err
 }
 
 // addedStatus reads the state of the cloud download an acquisition works on,

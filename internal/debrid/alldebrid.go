@@ -431,7 +431,6 @@ func (p *allDebrid) upload(ctx context.Context, add apiRequest, hash string, can
 					// Keep adds nothing that could take one of the rest.
 					return nil, keepPacedUntil("alldebrid", p.opts.Now().Add(time.Minute))
 				}
-				keepNoteOlder(ctx, held.failed)
 			}
 			if !canRemove || !held.complete || held.hashPresent || adBaselineFresh(baseline, p.opts.Now()) {
 				break
@@ -597,11 +596,12 @@ func (p *allDebrid) acquire(ctx context.Context, req AcquireRequest) (_ *Acquire
 		id, ready = held.live, held.ready
 		keepAddRejected(ctx, err)
 		if errors.Is(err, errDuplicateTorrent) {
+			if kerr := keepUnnamed(ctx, err); kerr != nil {
+				att.fail(errDuplicateTorrent)
+				return nil, kerr
+			}
 			held, err = p.readHeld(ctx, req.InfoHash, p.do)
 			id, ready = held.live, held.ready
-			if err == nil && id == "" && keepSent(ctx) {
-				id, err = keepSentItem(ctx, p, req.InfoHash, keepFound{failed: held.failed}, keepOlder(ctx))
-			}
 			if err == nil && id == "" {
 				err = fmt.Errorf("alldebrid: torrent processing: %w", ErrPending)
 			}

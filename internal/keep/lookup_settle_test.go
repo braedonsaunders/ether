@@ -3,6 +3,7 @@ package keep
 import (
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 )
@@ -11,10 +12,10 @@ import (
 // whether the add's own content is on the account, by the item's id or by
 // its hash in a reading of any coverage. The decision table treats it
 // exactly as a complete reading (TestSettleDecisionTable): the 60 s rule, a
-// usable item binds (for reconciliation: is adopted), a transfer or an item
-// awaiting its selection is followed whether or not it is linked to the add,
-// a selection resumes only with the add's own selection authority, a failed
-// item or a clean miss closes this add attempt. What differs is outside the
+// usable item of the add's own binds (for reconciliation: is adopted), its
+// transfer or item awaiting a selection is followed, a selection resumes only
+// with the add's own selection authority, a failed item, a clean miss or
+// another add's item closes this add attempt. What differs is outside the
 // table: only the leader may pass it, and it may name another item than the
 // row's (TestSettleLookup, TestSettleLookupLeaderOnly).
 
@@ -75,30 +76,50 @@ func TestSettleLookup(t *testing.T) {
 		adopt  bool
 		item   string // the open row's item afterwards
 		queue  string
-		spent  bool // the row's selections are spent afterwards
+		spent  bool   // the row's selections are spent afterwards
+		claim  string // the item (or "queue Q9", the entry) its claim names
 	}{
-		{"unlinked transfer: followed", nil, func(at time.Time) Reading { return lookup(at, ItemTransfer, "T9", "") }, DispatchFollow, false, "T9", "", false},
-		{"unlinked selection: followed, no resume", nil, func(at time.Time) Reading { return lookup(at, ItemSelect, "T9", "") }, DispatchFollow, false, "T9", "", false},
-		{"unlinked queue entry: followed", nil, func(at time.Time) Reading { return lookup(at, ItemTransfer, "", "Q9") }, DispatchFollow, false, "", "Q9", false},
-		{"unlinked usable: adopted", nil, func(at time.Time) Reading { return lookup(at, ItemUsable, "T9", "") }, DispatchFollow, true, "T9", "", false},
-		{"recorded item, same hash under another id, usable: adopted", recorded("T1"), func(at time.Time) Reading { return lookup(at, ItemUsable, "T2", "") }, DispatchFollow, true, "T2", "", false},
-		{"recorded item, same hash under another id, transfer: followed", recorded("T1"), func(at time.Time) Reading { return lookup(at, ItemTransfer, "T2", "") }, DispatchFollow, false, "T2", "", false},
-		{"selected item, same hash under another id awaiting selection: followed, selections spent", selected("T1"), func(at time.Time) Reading { return lookup(at, ItemSelect, "T2", "") }, DispatchFollow, false, "T2", "", true},
-		{"selected item, same hash under another id, usable: adopted, selections spent", selected("T1"), func(at time.Time) Reading { return lookup(at, ItemUsable, "T2", "") }, DispatchFollow, true, "T2", "", true},
-		{"recorded selection without creation proof: followed", selected("T1"), func(at time.Time) Reading { return lookup(at, ItemSelect, "T1", "") }, DispatchFollow, false, "T1", "", false},
-		{"recorded item replaced by a queue entry: the row follows the entry", recorded("T1"), func(at time.Time) Reading { return lookup(at, ItemTransfer, "", "Q9") }, DispatchFollow, false, "", "Q9", false},
-		{"clean miss: closed", nil, func(at time.Time) Reading { return lookup(at, ItemAbsent, "", "") }, DispatchClose, false, "", "", false},
-		{"recorded item gone: closed", recorded("T1"), func(at time.Time) Reading { return lookup(at, ItemAbsent, "", "") }, DispatchClose, false, "", "", false},
-		{"failed item: closed", nil, func(at time.Time) Reading { return lookup(at, ItemFailed, "T9", "") }, DispatchClose, false, "", "", false},
-		{"no account at deadline", nil, func(time.Time) Reading { return lookup(testEpoch.Add(DispatchReadAfter), ItemNoAccount, "", "") }, DispatchClose, false, "", "", false},
-		{"no account before selection deadline", selected("T1"), func(time.Time) Reading { return lookup(testEpoch.Add(DispatchReadAfter), ItemNoAccount, "", "") }, DispatchWait, false, "", "", false},
-		{"early lookup: waits", nil, func(time.Time) Reading { return lookup(testEpoch.Add(justBefore), ItemAbsent, "", "") }, DispatchWait, false, "", "", false},
+		// Another add's item: never recorded, whatever it is.
+		{"another add's transfer: closed", nil, func(at time.Time) Reading { return lookup(at, ItemTransfer, "T9", "") }, DispatchClose, false, "", "", false, ""},
+		{"another add's item awaiting selection: waits", nil, func(at time.Time) Reading { return lookup(at, ItemSelect, "T9", "") }, DispatchWait, false, "", "", false, ""},
+		{"another add's queue entry: closed", nil, func(at time.Time) Reading { return lookup(at, ItemTransfer, "", "Q9") }, DispatchClose, false, "", "", false, ""},
+		{"another add's usable item: closed", nil, func(at time.Time) Reading { return lookup(at, ItemUsable, "T9", "") }, DispatchClose, false, "", "", false, ""},
+		{"recorded item, another add's usable item: closed", recorded("T1"), func(at time.Time) Reading { return lookup(at, ItemUsable, "T2", "") }, DispatchClose, false, "", "", false, ""},
+		{"selected item, another add's awaiting selection: waits, selections kept", selected("T1"), func(at time.Time) Reading { return lookup(at, ItemSelect, "T2", "") }, DispatchWait, false, "", "", false, ""},
+		// The add's own, by its claim.
+		{"claimed transfer: followed", nil, func(at time.Time) Reading { return lookup(at, ItemTransfer, "T9", "") }, DispatchFollow, false, "T9", "", false, "T9"},
+		{"claimed selection: followed, no resume", nil, func(at time.Time) Reading { return lookup(at, ItemSelect, "T9", "") }, DispatchFollow, false, "T9", "", false, "T9"},
+		{"claimed queue entry: followed", nil, func(at time.Time) Reading { return lookup(at, ItemTransfer, "", "Q9") }, DispatchFollow, false, "", "Q9", false, "queue Q9"},
+		{"claimed usable: adopted", nil, func(at time.Time) Reading { return lookup(at, ItemUsable, "T9", "") }, DispatchFollow, true, "T9", "", false, "T9"},
+		{"recorded item, the claim names another, usable: adopted", recorded("T1"), func(at time.Time) Reading { return lookup(at, ItemUsable, "T2", "") }, DispatchFollow, true, "T2", "", false, "T2"},
+		{"recorded item, the claim names another, transfer: followed", recorded("T1"), func(at time.Time) Reading { return lookup(at, ItemTransfer, "T2", "") }, DispatchFollow, false, "T2", "", false, "T2"},
+		{"selected item, the claim names another awaiting selection: followed, selections spent", selected("T1"), func(at time.Time) Reading { return lookup(at, ItemSelect, "T2", "") }, DispatchFollow, false, "T2", "", true, "T2"},
+		{"selected item, the claim names another, usable: adopted, selections spent", selected("T1"), func(at time.Time) Reading { return lookup(at, ItemUsable, "T2", "") }, DispatchFollow, true, "T2", "", true, "T2"},
+		{"recorded selection without creation proof: followed", selected("T1"), func(at time.Time) Reading { return lookup(at, ItemSelect, "T1", "") }, DispatchFollow, false, "T1", "", false, ""},
+		{"recorded item replaced by the claimed queue entry: the row follows the entry", recorded("T1"), func(at time.Time) Reading { return lookup(at, ItemTransfer, "", "Q9") }, DispatchFollow, false, "", "Q9", false, "queue Q9"},
+		{"clean miss: closed", nil, func(at time.Time) Reading { return lookup(at, ItemAbsent, "", "") }, DispatchClose, false, "", "", false, ""},
+		{"recorded item gone: closed", recorded("T1"), func(at time.Time) Reading { return lookup(at, ItemAbsent, "", "") }, DispatchClose, false, "", "", false, ""},
+		{"failed item: closed", nil, func(at time.Time) Reading { return lookup(at, ItemFailed, "T9", "") }, DispatchClose, false, "", "", false, ""},
+		{"no account at deadline", nil, func(time.Time) Reading { return lookup(testEpoch.Add(DispatchReadAfter), ItemNoAccount, "", "") }, DispatchClose, false, "", "", false, ""},
+		{"no account before selection deadline", selected("T1"), func(time.Time) Reading { return lookup(testEpoch.Add(DispatchReadAfter), ItemNoAccount, "", "") }, DispatchWait, false, "", "", false, ""},
+		{"early lookup: waits", nil, func(time.Time) Reading { return lookup(testEpoch.Add(justBefore), ItemAbsent, "", "") }, DispatchWait, false, "", "", false, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			j, d := open(t, tc.row)
 			clock.db = testEpoch.Add(2 * time.Minute)
+			if strings.Contains(tc.name, "another add's") {
+				// The release may be sent again, so its send window has passed.
+				clock.db = testEpoch.Add(10 * time.Minute)
+			}
 			before, _ := openRow(t, db, d.ID)
-			out, err := s.SettleDispatch(ctx, leader, Settlement{DispatchID: d.ID, Reading: tc.read(clock.db)}, park)
+			var claim Claim
+			if queue, ok := strings.CutPrefix(tc.claim, "queue "); ok {
+				claim = ownClaim(d, "")
+				claim.QueueID = queue
+			} else if tc.claim != "" {
+				claim = ownClaim(d, tc.claim)
+			}
+			out, err := s.SettleDispatch(ctx, leader, Settlement{DispatchID: d.ID, Reading: tc.read(clock.db), Claim: claim}, park)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -147,7 +168,7 @@ func TestSettleLookupFollowsReplacement(t *testing.T) {
 	_ = must(db.ExecContext(ctx, `UPDATE keep_dispatches SET item_id='T1',state='pending',charged=1 WHERE dispatch_id=?`, d.ID))
 	asJob(t, s, must(s.Job(ctx, j.ID)), JobParked, testEpoch.Add(time.Minute))
 	queued := func(at time.Time) Settlement {
-		return Settlement{DispatchID: d.ID, Reading: Reading{State: ReadLookup, At: at, Item: ItemTransfer, QueueID: "Q9"}}
+		return Settlement{DispatchID: d.ID, Reading: Reading{State: ReadLookup, At: at, Item: ItemTransfer, QueueID: "Q9"}, Claim: Claim{State: ClaimAcked, ClaimID: d.ClaimID, InstallID: d.InstallID, QueueID: "Q9"}}
 	}
 	for pass := range 2 {
 		clock.db = testEpoch.Add(time.Duration(2+10*pass) * time.Minute)

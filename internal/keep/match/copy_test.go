@@ -73,10 +73,10 @@ func TestCopyBindsWhileAddOpen(t *testing.T) {
 					items := func(at string) map[string][]debrid.KeepItem {
 						m := map[string][]debrid.KeepItem{}
 						if at == "one" && own != uncertain {
-							m[rows[0].TorrentInfoHash()] = []debrid.KeepItem{{ID: "mine", Pending: true}}
+							m[rows[0].TorrentInfoHash()] = []debrid.KeepItem{{ID: "mine", State: debrid.ObservedTransfer}}
 						}
 						if (at == "one") == (account == "same account") {
-							m[content] = append(m[content], debrid.KeepItem{ID: "copy"})
+							m[content] = append(m[content], debrid.KeepItem{ID: "copy", State: debrid.ObservedFinished})
 						}
 						return m
 					}
@@ -151,7 +151,7 @@ func TestPickKeepsItsReleaseWhileAddOpen(t *testing.T) {
 	}
 	j = finish(t, s, j, s.NewPass().Run(ctx, j))
 	a := s.Inventories(ctx)[0]
-	a.Items = map[string][]debrid.KeepItem{rows[0].TorrentInfoHash(): {{ID: "mine", Pending: true}}, rows[1].TorrentInfoHash(): {{ID: "item"}}}
+	a.Items = map[string][]debrid.KeepItem{rows[0].TorrentInfoHash(): {{ID: "mine", State: debrid.ObservedTransfer}}, rows[1].TorrentInfoHash(): {{ID: "item", State: debrid.ObservedFinished}}}
 	s.Inventories = func(context.Context) []debrid.KeepInventory { return []debrid.KeepInventory{a} }
 	j = finish(t, s, leaseJob(t, s, j), s.NewPass().Run(ctx, must(s.Store.Job(ctx, j.ID))))
 	if b := must(s.Store.Bindings(ctx, j.KeepID))[0]; b.HoldID != 0 || j.Outcome != keep.JobDownloading {

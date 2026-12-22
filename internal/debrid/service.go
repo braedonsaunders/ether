@@ -2737,7 +2737,7 @@ func (s *Service) acquireOn(ctx context.Context, e *entry, base Payload, choose 
 		if keepSent(ctx) && keepFinds(e.p) {
 			if torrentID = keepHint(e.p, hash); torrentID != "" {
 				remembers = true
-			} else if id, err := search.find(ctx, e.p, hash, "", s.now()); err != nil {
+			} else if id, err := search.find(ctx, e.p, hash, ""); err != nil {
 				observe(err)
 				return Payload{}, err
 			} else {
@@ -2813,11 +2813,6 @@ func (s *Service) acquireOn(ctx context.Context, e *entry, base Payload, choose 
 		defer func() { selectDuration += time.Since(start) }()
 		if err := guardProviderFiles(account.APIKey, files); err != nil {
 			return File{}, err
-		}
-		if keepSent(ctx) && (len(files) == 0 || slices.ContainsFunc(files, func(f File) bool { return f.Path == "" })) {
-			// A finished item has files, and each a name: what is missing
-			// could be the wanted one, so the add stays open.
-			return File{}, ErrListIncomplete
 		}
 		return choose(files)
 	}
@@ -3030,13 +3025,21 @@ func (s *Service) acquireOn(ctx context.Context, e *entry, base Payload, choose 
 	}
 	acq, err := acquire()
 	_, isQueuedPending := pendingQueue(err)
+	leftover := errors.Is(err, errKeepLeftover)
+	if leftover {
+		if herr := s.keepHeldBefore(ctx, e, hash); herr != nil {
+			err, leftover = herr, false
+		}
+	}
 	readd := !linkOnly && err != nil && !skipReadd && torrentID != "" && pendingTorrent(err) == "" && !isQueuedPending &&
 		(errors.Is(err, ErrGone) || e.api == nil && errors.Is(err, core.ErrNotCached)) && !refusal(err)
 	if keepSent(ctx) && keepFinds(e.p) {
 		// Only a remembered item is given up, on the provider's own word that
-		// it is gone or has failed; one the account just listed is not.
+		// it is gone or has failed; one the account just listed is not. A
+		// leftover is passed by: a new item is added beside it.
 		// A refusal of the release holds for a new item as well.
-		readd = !skipReadd && remembers && !refusal(err) && (errors.Is(err, errKeepItemGone) || errors.Is(err, errKeepItemFailed))
+		readd = !skipReadd && !refusal(err) &&
+			(leftover || remembers && (errors.Is(err, errKeepItemGone) || errors.Is(err, errKeepItemFailed)))
 	}
 	if readd && !addAllowed(ctx, lane.SiteAcquireReadd, e.laneClass()) {
 		readd = false
@@ -3049,11 +3052,14 @@ func (s *Service) acquireOn(ctx context.Context, e *entry, base Payload, choose 
 		// The remembered torrent is gone or lacks the wanted file: add anew.
 		// One still downloading (pending) stays as it is.
 		req.TorrentID = ""
+		if leftover {
+			req.leftover = torrentID
+		}
 		req.privateChecked = false
 		req.claims.setSite("readd")
 		reclaim := func() (string, func(), error) { return s.reclaimOrFind(ctx, e, hash, torrentID, err) }
 		if keepSent(ctx) && keepFinds(e.p) {
-			reclaim = func() (string, func(), error) { return s.keepReclaim(ctx, e, hash, torrentID, &search) }
+			reclaim = func() (string, func(), error) { return s.keepReclaim(ctx, e, hash, torrentID, leftover, &search) }
 		}
 		id, release, cerr := reclaim()
 		if cerr == nil {

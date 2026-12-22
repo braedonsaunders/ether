@@ -77,9 +77,9 @@ func TestKeepReceiptReusedPending(t *testing.T) {
 	}
 }
 
-// A Real-Debrid item found listed (not created by the add) is not
-// selected: the selection is refused before it leaves, nothing is added,
-// and the receipt names no item and none of its files.
+// A Real-Debrid item found listed (not created by the add) that waits for
+// its selection is not selected: the add makes its own item, and the receipt
+// names that one.
 func TestKeepReceiptListedItemNotSelected(t *testing.T) {
 	var last KeepReceipt
 	var lastErr error
@@ -88,8 +88,7 @@ func TestKeepReceiptListedItemNotSelected(t *testing.T) {
 			last, lastErr = s.AcquireForKeep(ctx, id, keepAuthorized(req))
 			return lastErr
 		})
-	if last.Sent || last.Outcome != KeepUnsent || last.ItemID != "" || last.Chosen != (KeepReceiptFile{}) ||
-		!errors.Is(lastErr, ErrKeepDenied) || !errors.Is(lastErr, errKeepSelectOwner) {
+	if !last.Sent || last.Outcome != KeepPending || last.ItemID != "78" || errors.Is(lastErr, ErrKeepDenied) {
 		t.Fatalf("listed item: receipt %+v, %v", last, lastErr)
 	}
 }

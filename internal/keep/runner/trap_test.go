@@ -1,6 +1,7 @@
 package runner_test
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"errors"
@@ -155,10 +156,10 @@ func reconcileTransport(t *testing.T, partial bool) {
 			AccountFP: account.AccountFP, CredentialFP: account.CredentialFP, ContentKey: a.hash, ReleaseID: "rel", Purpose: "keep-new", ClaimID: fmt.Sprintf("claim-%d", n), InstallID: install})
 		check(t, err)
 		a.id = d.ID
-		if a.item == "12" {
+		if a.item == "12" || a.item == "" { // the last one's item is only named by its claim
 			_, err = db.ExecContext(ctx, `INSERT INTO debrid_claims (claim_id, provider_id, provider_kind, account_fp, info_hash, install_id, purpose, state, sent_at, acked_at,
  item_id, item_kind, origin, proof, lane) VALUES (?, 'rd', ?, ?, ?, ?, 'keep-new', 'acked', 1, 1, ?, 'torrent', 'created', 'strong', 'keep-add')`,
-				d.ClaimID, d.ProviderKind, d.CredentialFP, a.hash, install, a.item)
+				d.ClaimID, d.ProviderKind, d.CredentialFP, a.hash, install, cmp.Or(a.item, "13"))
 			check(t, err)
 		}
 		if a.item != "" {

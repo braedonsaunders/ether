@@ -27,6 +27,9 @@ type Attempt struct {
 	// (about), because an indexer can give the same content a new id each
 	// search and two indexers can list it under different ids.
 	Content string `json:"content,omitempty"`
+	// Until, on a "held" note, is when the release may be tried again (Unix
+	// milliseconds).
+	Until int64 `json:"until,omitempty"`
 }
 
 // about reports whether a is an attempt on the release id of content hash:
@@ -61,7 +64,8 @@ func NoteAttempts(j Job, notes []Attempt) Job {
 		if a.Outcome == "refused" {
 			full = refusals >= attemptNotes
 		}
-		if full || lastOutcome(j.Attempts, a.ReleaseID, a.Content) == a.Outcome || Spent(j.Attempts, a.ReleaseID, a.Content) {
+		last, _ := lastAttempt(j.Attempts, a.ReleaseID, a.Content)
+		if full || last.Outcome == a.Outcome && last.Until == a.Until || Spent(j.Attempts, a.ReleaseID, a.Content) {
 			continue
 		}
 		if a.Outcome == "refused" {

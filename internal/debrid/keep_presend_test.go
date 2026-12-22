@@ -57,6 +57,8 @@ var keepPreSendSentinels = []struct {
 	{"errDebridgeNoUpstream", errDebridgeNoUpstream, KeepPreSendOff},
 	{"errDebridgeQuota", errDebridgeQuota, KeepPreSendOff},
 	{"core.ErrDebridAuth", core.ErrDebridAuth, KeepPreSendOff},
+	// KeepPreSendHeld
+	{"errKeepHeld", errKeepHeld, KeepPreSendHeld},
 	// KeepPreSendWait
 	{"ErrDownloadLimit", ErrDownloadLimit, KeepPreSendWait},
 	{"ErrStoredLimit", ErrStoredLimit, KeepPreSendWait},
@@ -107,6 +109,7 @@ var keepPreSendSentinels = []struct {
 	{"errKeepClosed", errKeepClosed, KeepPreSendAbort},
 	{"errKeepItemFailed", errKeepItemFailed, KeepPreSendAbort},
 	{"errKeepItemGone", errKeepItemGone, KeepPreSendAbort},
+	{"errKeepLeftover", errKeepLeftover, KeepPreSendAbort},
 	{"errKeepLinkRefused", errKeepLinkRefused, KeepPreSendAbort},
 	{"errKeepLookupAccount", errKeepLookupAccount, KeepPreSendAbort},
 	{"errKeepLookupAnswer", errKeepLookupAnswer, KeepPreSendAbort},
@@ -262,6 +265,8 @@ func TestKeepPreSendOf(t *testing.T) {
 		{errNotCachedElsewhere, KeepPreSendRefused},
 		{fmt.Errorf("debrid: %w", ErrAuth), KeepPreSendOff},
 		{ErrKeepAddsOff, KeepPreSendOff},
+		{&core.SourceCooldownError{Until: time.Now(), Cause: errKeepHeld}, KeepPreSendHeld},
+		{errKeepLeftover, KeepPreSendAbort},
 		{keepWaitError("realdebrid", time.Now()), KeepPreSendWait},
 		{core.ErrDownloadLimit, KeepPreSendWait},
 		{ErrKeepSendCap, KeepPreSendSpent},

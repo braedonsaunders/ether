@@ -231,6 +231,12 @@ func matching(recs []string, parts ...string) int {
 	return n
 }
 
+// ownClaim is an answered claim of d that names item, without proof that
+// the add created it.
+func ownClaim(d keep.Dispatch, item string) keep.Claim {
+	return keep.Claim{State: keep.ClaimAcked, Origin: keep.ClaimOriginCreated, Proof: keep.ClaimProofPartial, KeepLane: true, ClaimID: d.ClaimID, InstallID: d.InstallID, ItemID: item}
+}
+
 // One leader turn with one open add whose reading is due, per outcome of
 // its evidence: the pass works removals first, then the due adds, then the
 // job walk; the outcome reaches the store; a row it cannot settle is
@@ -240,10 +246,10 @@ func matching(recs []string, parts ...string) int {
 // than twice in a row, and none runs a row before its stored reading.
 func TestReconcileTurn(t *testing.T) {
 	usable := func(d keep.Dispatch, now time.Time) (keep.Settlement, error) {
-		return keep.Settlement{Reading: keep.Reading{State: keep.ReadLookup, At: now, Item: keep.ItemUsable, ItemID: "T1"}}, nil
+		return keep.Settlement{Reading: keep.Reading{State: keep.ReadLookup, At: now, Item: keep.ItemUsable, ItemID: "T1"}, Claim: ownClaim(d, "T1")}, nil
 	}
 	transfer := func(d keep.Dispatch, now time.Time) (keep.Settlement, error) {
-		return keep.Settlement{Reading: keep.Reading{State: keep.ReadLookup, At: now, Item: keep.ItemTransfer, ItemID: "T1"}}, nil
+		return keep.Settlement{Reading: keep.Reading{State: keep.ReadLookup, At: now, Item: keep.ItemTransfer, ItemID: "T1"}, Claim: ownClaim(d, "T1")}, nil
 	}
 	miss := func(d keep.Dispatch, now time.Time) (keep.Settlement, error) {
 		return keep.Settlement{Reading: keep.Reading{State: keep.ReadLookup, At: now, Item: keep.ItemAbsent}}, nil
@@ -654,7 +660,7 @@ func TestReconcileNoLockAcrossProviderCalls(t *testing.T) {
 		writes++
 	}
 	e.fake.answer = func(d keep.Dispatch, now time.Time) (keep.Settlement, error) {
-		return keep.Settlement{Reading: keep.Reading{State: keep.ReadLookup, At: now, Item: keep.ItemTransfer, ItemID: "T1"}}, nil
+		return keep.Settlement{Reading: keep.Reading{State: keep.ReadLookup, At: now, Item: keep.ItemTransfer, ItemID: "T1"}, Claim: ownClaim(d, "T1")}, nil
 	}
 	clock.add(61 * time.Second)
 	check(t, e.turn().err)
@@ -998,7 +1004,7 @@ func TestSelectionStopReportedOnEntry(t *testing.T) {
 	e := newTurnEnv(t)
 	j, d := e.waitingAdd(1)
 	e.fake.answer = func(d keep.Dispatch, now time.Time) (keep.Settlement, error) {
-		return keep.Settlement{Reading: keep.Reading{State: keep.ReadLookup, At: now, Item: keep.ItemSelect, ItemID: "item"}}, nil
+		return keep.Settlement{Reading: keep.Reading{State: keep.ReadLookup, At: now, Item: keep.ItemSelect, ItemID: "item"}, Claim: ownClaim(d, "item")}, nil
 	}
 	for range 2 {
 		e.clock.add(time.Hour)
@@ -1027,11 +1033,11 @@ func TestRestampThenRead(t *testing.T) {
 		state   string
 		outcome string // the job's last attempt
 	}{
-		{"usable", func(_ keep.Dispatch, now time.Time) (keep.Settlement, error) {
-			return keep.Settlement{Reading: keep.Reading{State: keep.ReadLookup, At: now, Item: keep.ItemUsable, ItemID: "T1"}}, nil
+		{"usable", func(d keep.Dispatch, now time.Time) (keep.Settlement, error) {
+			return keep.Settlement{Reading: keep.Reading{State: keep.ReadLookup, At: now, Item: keep.ItemUsable, ItemID: "T1"}, Claim: ownClaim(d, "T1")}, nil
 		}, true, keep.DispatchPending, "sent"},
-		{"downloading", func(_ keep.Dispatch, now time.Time) (keep.Settlement, error) {
-			return keep.Settlement{Reading: keep.Reading{State: keep.ReadLookup, At: now, Item: keep.ItemTransfer, ItemID: "T1"}}, nil
+		{"downloading", func(d keep.Dispatch, now time.Time) (keep.Settlement, error) {
+			return keep.Settlement{Reading: keep.Reading{State: keep.ReadLookup, At: now, Item: keep.ItemTransfer, ItemID: "T1"}, Claim: ownClaim(d, "T1")}, nil
 		}, true, keep.DispatchPending, "sent"},
 		{"clean miss the listing cannot prove: closed as before", func(_ keep.Dispatch, now time.Time) (keep.Settlement, error) {
 			return keep.Settlement{Reading: keep.Reading{State: keep.ReadLookup, At: now, Item: keep.ItemAbsent}}, nil

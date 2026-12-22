@@ -232,7 +232,7 @@ func TestExecuteChoice(t *testing.T) {
 			case "pending":
 				verdict = runner.Downloading
 			case "pending inventory":
-				a.Items = map[string][]debrid.KeepItem{rankedHash(0): {{Pending: true}}}
+				a.Items = map[string][]debrid.KeepItem{rankedHash(0): {{State: debrid.ObservedTransfer}}}
 				want, verdict = 0, runner.Downloading
 			case "partial":
 				a.Err = debrid.ErrListIncomplete
@@ -373,6 +373,9 @@ func TestExecuteInterruption(t *testing.T) {
 				read.Item, read.ItemID, read.Proven = keep.ItemAbsent, "", true
 			}
 			in := keep.Settlement{DispatchID: rows[0].ID, Reading: read}
+			if read.ItemID != "" {
+				in.Claim = keep.Claim{State: keep.ClaimAcked, Origin: keep.ClaimOriginCreated, Proof: keep.ClaimProofStrong, KeepLane: true, ClaimID: rows[0].ClaimID, InstallID: rows[0].InstallID, ItemID: read.ItemID}
+			}
 			out := must(s.Store.SettleDispatch(ctx, keep.Settler{Node: "next"}, in, runner.Continuation(runner.Result{})))
 			j = must(s.Store.Job(ctx, j.ID))
 			j.Status, j.OwnerNode, j.LeaseUntil, j.WaitUntil = keep.JobRunning, "next", now.Add(time.Hour), time.Time{}
@@ -396,7 +399,7 @@ func TestExecuteInterruption(t *testing.T) {
 				return debrid.KeepClaim{ClaimID: id, InstallID: install, ItemID: "item", State: "acked", Lane: "keep-add", Origin: "created", Proof: "strong"}, true, nil
 			}
 			a := inventories(ctx)[0]
-			a.Items = map[string][]debrid.KeepItem{rankedHash(0): {{ID: "item"}}}
+			a.Items = map[string][]debrid.KeepItem{rankedHash(0): {{ID: "item", State: debrid.ObservedFinished}}}
 			s.Inventories = func(context.Context) []debrid.KeepInventory { return []debrid.KeepInventory{a} }
 			r = s.NewPass().Run(ctx, j)
 			if r.Settle == nil || r.Settle.Reading.State != keep.ReadAdoption {
@@ -440,7 +443,7 @@ func TestExecuteSiblings(t *testing.T) {
 			a.Refresh = func(ctx context.Context) debrid.KeepInventory { return s.Inventories(ctx)[0] }
 			s.Inventories = func(context.Context) []debrid.KeepInventory {
 				if sent != 0 && mode != "open" {
-					a.Items = map[string][]debrid.KeepItem{fixtureHash: {{ID: "item"}}}
+					a.Items = map[string][]debrid.KeepItem{fixtureHash: {{ID: "item", State: debrid.ObservedFinished}}}
 				}
 				return []debrid.KeepInventory{a}
 			}
@@ -545,7 +548,7 @@ func TestExecuteAdoption(t *testing.T) {
 				}
 				return debrid.KeepClaim{}, false, nil
 			}
-			items := []debrid.KeepItem{{ID: "item"}}
+			items := []debrid.KeepItem{{ID: "item", State: debrid.ObservedFinished}}
 			a.Files = func(_ context.Context, _, id string) ([]debrid.KeepFile, error) {
 				if !slices.ContainsFunc(items, func(it debrid.KeepItem) bool { return it.ID == id }) {
 					return nil, debrid.ErrListIncomplete // not on the account, or not finished
@@ -556,7 +559,7 @@ func TestExecuteAdoption(t *testing.T) {
 			case "pending":
 				items = nil
 			case "duplicate":
-				items = append([]debrid.KeepItem{{ID: "other"}}, items...)
+				items = append([]debrid.KeepItem{{ID: "other", State: debrid.ObservedFinished}}, items...)
 			case "substitute":
 				items[0].ID = "other"
 			case "credentials":
@@ -637,7 +640,7 @@ func TestExecuteAdoptionRestoresPersistedPrivacy(t *testing.T) {
 	core.ForgetPrivateHashes()
 	s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return rankedRows(1), nil }
 	a := s.Inventories(ctx)[0]
-	a.Items = map[string][]debrid.KeepItem{row.ContentKey: {{ID: "item"}}}
+	a.Items = map[string][]debrid.KeepItem{row.ContentKey: {{ID: "item", State: debrid.ObservedFinished}}}
 	s.Inventories = func(context.Context) []debrid.KeepInventory { return []debrid.KeepInventory{a} }
 	r := s.NewPass().Run(ctx, j)
 	if r.Settle == nil || r.Settle.Publication == nil {
@@ -735,7 +738,7 @@ func TestExecuteAdmission(t *testing.T) {
 				a.Files = nil
 			case "read only":
 				s.Add = nil
-				a.Items = map[string][]debrid.KeepItem{rankedHash(0): {{ID: "item"}}}
+				a.Items = map[string][]debrid.KeepItem{rankedHash(0): {{ID: "item", State: debrid.ObservedFinished}}}
 				s.RemovalStarted = func(context.Context, string, string, string) (bool, error) { return true, nil }
 			case "expiry unsent", "expiry rejected", "expiry failed":
 				var cancel context.CancelFunc
@@ -786,7 +789,7 @@ func TestExecuteRefresh(t *testing.T) {
 		var out []debrid.KeepInventory
 		for i, id := range []string{"one", "alias", "other"} {
 			listed[i]++
-			a := debrid.KeepInventory{ProviderID: id, Kind: "realdebrid", CredentialFP: id, Fingerprint: "shared", Items: map[string][]debrid.KeepItem{rankedHash(0): {{ID: "existing"}}}}
+			a := debrid.KeepInventory{ProviderID: id, Kind: "realdebrid", CredentialFP: id, Fingerprint: "shared", Items: map[string][]debrid.KeepItem{rankedHash(0): {{ID: "existing", State: debrid.ObservedFinished}}}}
 			if i == 2 {
 				a.Fingerprint = "other"
 			}
@@ -854,7 +857,7 @@ func TestExecuteResume(t *testing.T) {
 				s.InstallID = "other"
 			}
 			a := s.Inventories(ctx)[0]
-			a.Items = map[string][]debrid.KeepItem{row.ContentKey: {{ID: "item", Pending: true}}}
+			a.Items = map[string][]debrid.KeepItem{row.ContentKey: {{ID: "item", State: debrid.ObservedTransfer}}}
 			s.Inventories = func(context.Context) []debrid.KeepInventory { return []debrid.KeepInventory{a} }
 			called := false
 			s.ResumeSelection = func(ctx context.Context, id string, q debrid.KeepResume) error {

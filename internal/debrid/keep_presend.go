@@ -26,6 +26,10 @@ const (
 	KeepPreSendRefused
 	// KeepPreSendSpent: the job has sent all the adds it may.
 	KeepPreSendSpent
+	// KeepPreSendHeld: the account has the release's torrent under an item
+	// Keep may not use; the release is passed over there until the time the
+	// error names, and the next one is tried.
+	KeepPreSendHeld
 )
 
 // keepPreSend is the one table of errors a Keep add can return before
@@ -44,6 +48,7 @@ var keepPreSend = []struct {
 	{errKeepClosed, KeepPreSendAbort},
 	{errKeepUnadmitted, KeepPreSendAbort},
 	{ErrKeepSendCap, KeepPreSendSpent},
+	{errKeepHeld, KeepPreSendHeld},
 	// Waits (KeepAccountWait).
 	{core.ErrDownloadLimit, KeepPreSendWait}, // ErrDownloadLimit, ErrStoredLimit
 	{core.ErrDownloadPaused, KeepPreSendWait},

@@ -33,17 +33,29 @@ func (p *pass) execute(ctx context.Context, j keep.Job, t *core.Title, d decisio
 		return runner.Result{Err: keep.ErrTitleAddOpen}
 	}
 	eligible := false
+	var held time.Time // the earliest a release passed over may be tried again
+	stopHeld := func() runner.Result {
+		r.Verdict, r.Err, r.Found, r.SelectionStop, r.StopUntil = runner.Unverified, nil, "", keep.StopHeld, held
+		return r
+	}
 	i := slices.IndexFunc(d.candidates, func(rel core.Release) bool {
 		if rel.Protocol != core.ProtocolTorrent || !torrentHash(rel.TorrentInfoHash()) {
 			return false
 		}
 		eligible = true
+		if until := keep.HeldUntil(j.Attempts, rel.ID, rel.TorrentInfoHash(), now); !until.IsZero() {
+			held = sooner(held, until)
+			return false
+		}
 		return !keep.Spent(j.Attempts, rel.ID, rel.TorrentInfoHash())
 	})
 	if len(d.candidates) == 0 && j.Reason == keep.ReasonPicked {
 		// Never reached (Resume.afterSearch): a pick without its row waits.
 		r.Verdict = runner.Retry
 		return r
+	}
+	if i < 0 && !held.IsZero() && j.Adds < keep.MaxAdds {
+		return stopHeld()
 	}
 	if i < 0 || j.Adds >= keep.MaxAdds {
 		r.Verdict, r.ResumeRelease = runner.NoRelease, ""
@@ -71,6 +83,7 @@ func (p *pass) execute(ctx context.Context, j keep.Job, t *core.Title, d decisio
 	// that account before anything was sent, lets the next account try. A
 	// release every account refused or had off is excluded for the job.
 	refused, accounts := false, p.accounts
+	var here time.Time // the earliest an account that has the torrent may be asked again
 	if !keep.ValidRelease(rel.InfoHash, rel.Size) {
 		// Its own fields cannot be recorded on a dispatch (a negative
 		// size): refused on every account before any is asked.
@@ -107,6 +120,9 @@ func (p *pass) execute(ctx context.Context, j keep.Job, t *core.Title, d decisio
 			if full {
 				r.Settle.AccountFull = true
 			}
+			if receipt.Sent && receipt.Outcome == debrid.KeepRejected && debrid.KeepHeld(err) {
+				r.Settle.Held = true
+			}
 			return r
 		}
 		// No row: nothing was sent (Authorize precedes a send). An item
@@ -120,6 +136,14 @@ func (p *pass) execute(ctx context.Context, j keep.Job, t *core.Title, d decisio
 			class = debrid.KeepPreSendSpent
 		}
 		switch {
+		case class == debrid.KeepPreSendHeld:
+			until := core.SourceRetryAt(err)
+			if !until.After(now) {
+				until = now.Add(6 * time.Hour)
+			}
+			here = sooner(here, until)
+			r.Verdict, r.Err, r.Found = runner.AddsOff, nil, ""
+			continue
 		case class == debrid.KeepPreSendRefused:
 			refused = true
 			r.Verdict, r.Err, r.Found = runner.AddsOff, nil, ""
@@ -134,12 +158,30 @@ func (p *pass) execute(ctx context.Context, j keep.Job, t *core.Title, d decisio
 		}
 		return r
 	}
+	if !here.IsZero() {
+		note := keep.HeldNote(rel.ID, rel.InfoHash, here)
+		r.Attempts = append(slices.DeleteFunc(r.Attempts, note.Same), note)
+		if j.Reason == keep.ReasonPicked {
+			held = here
+			return stopHeld() // a pick never moves to another release
+		}
+		r.Verdict, r.Err, r.Found = runner.Refused, nil, rel.ID
+		return r
+	}
 	if refused {
 		r.Attempts = slices.DeleteFunc(r.Attempts, refusal.Same)
 		r.Attempts = append(r.Attempts, refusal)
 		r.Verdict, r.Err, r.Found = runner.Refused, nil, rel.ID
 	}
 	return r
+}
+
+// sooner is the earlier of two times; a zero a is none.
+func sooner(a, b time.Time) time.Time {
+	if a.IsZero() || b.Before(a) {
+		return b
+	}
+	return a
 }
 
 // ownAdd decides this job's own followed add o from its own item, before
@@ -183,7 +225,7 @@ func (p *pass) ownAdd(ctx context.Context, j keep.Job, o keep.Dispatch, prior Re
 		return decision{}, false
 	}
 	a := p.accounts[i]
-	if slices.ContainsFunc(a.Items[o.ContentKey], func(it debrid.KeepItem) bool { return it.ID == o.ItemID && it.Pending }) {
+	if slices.ContainsFunc(a.Items[o.ContentKey], func(it debrid.KeepItem) bool { return it.ID == o.ItemID && it.State != debrid.ObservedFinished }) {
 		return decision{}, false
 	}
 	// The detail read answers only for this item, with this content,

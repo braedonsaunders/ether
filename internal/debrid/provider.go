@@ -237,6 +237,9 @@ type AcquireRequest struct {
 	// matched the release): a provider answers errAddNameSkipped instead of
 	// sending an add request. A torrent already on the account is used.
 	skipAdd bool
+	// leftover is a listed item Keep may not use (errKeepLeftover): what is
+	// remembered of it is not looked up again.
+	leftover string
 	// claims records each add this request sends (claims.go); nil records
 	// nothing.
 	claims *claimScope

@@ -53,6 +53,10 @@ type Publication struct {
 type Settlement struct {
 	SelectionStop string // the initial selection could not finish on a created item
 	AccountFull   bool   // a confirmed refusal that does not spend the release
+	// Held: the account answered that it has the torrent already, under an
+	// item that is not the add's. Nothing was added; the release is passed
+	// over there (HeldUntil), not spent.
+	Held bool
 	// CanResume is the local eligibility check for the observed selection.
 	CanResume  bool
 	DispatchID string
@@ -641,19 +645,49 @@ const unconfirmedMiss = "unconfirmed-miss"
 // first unconfirmed miss, then the next candidate.
 const UnconfirmedMisses = 3
 
-// lastOutcome is the outcome last recorded for the release id of content
+// attemptHeld is the attempt record of a release an account has already
+// under an item Keep may not use.
+const attemptHeld = "held"
+
+// StopHeld is the selection stop of a title whose every release left is
+// passed over for such an item (HeldUntil).
+const StopHeld = "an item on the account waits for a file selection"
+
+// HeldNote records that every account that could take the release id of
+// content hash has its torrent already, until the given time.
+func HeldNote(id, hash string, until time.Time) Attempt {
+	return Attempt{ReleaseID: id, Outcome: attemptHeld, Content: hash, Until: ms(until)}
+}
+
+// HeldUntil is when a release passed over by a HeldNote may be tried again;
+// zero when it is not passed over at now.
+func HeldUntil(attempts []Attempt, id, hash string, now time.Time) time.Time {
+	if a, ok := lastAttempt(attempts, id, hash); ok && a.Outcome == attemptHeld && a.Until > ms(now) {
+		return fromMS(a.Until)
+	}
+	return time.Time{}
+}
+
+// lastAttempt is the attempt last recorded for the release id of content
 // hash, if any.
-func lastOutcome(attempts []Attempt, id, hash string) string {
+func lastAttempt(attempts []Attempt, id, hash string) (Attempt, bool) {
 	for i := len(attempts) - 1; i >= 0; i-- {
 		if attempts[i].about(id, hash) {
-			return attempts[i].Outcome
+			return attempts[i], true
 		}
 	}
-	return ""
+	return Attempt{}, false
+}
+
+func lastOutcome(attempts []Attempt, id, hash string) string {
+	a, _ := lastAttempt(attempts, id, hash)
+	return a.Outcome
 }
 
 // attemptOutcome is what the job's attempt record says of the send.
 func attemptOutcome(dec DispatchDecision, in Settlement, d Dispatch) string {
+	// Nothing read is the add's own.
+	unlinked := in.Receipt.Outcome == ReceiptNone && (in.Reading.Item == ItemAbsent || strange(d, in))
 	switch {
 	case dec.Action == DispatchBind:
 		return "arrived"
@@ -663,12 +697,17 @@ func attemptOutcome(dec DispatchDecision, in Settlement, d Dispatch) string {
 		if in.AccountFull {
 			return "account-full"
 		}
+		if in.Held {
+			return attemptHeld
+		}
 		return "refused"
+	case in.Claim.Held && in.Claim.ClaimID == d.ClaimID && unlinked:
+		return attemptHeld
 	case in.Reading.State == ReadLookup && in.Reading.Item == ItemNoAccount:
 		return "no-account"
 	case in.Receipt.Outcome == ReceiptFailed || (in.Reading.Item == ItemFailed || in.Reading.Item == ItemUnusable) && linkOf(d, in.Receipt, in.Claim, in.Reading.ItemID, in.Reading.QueueID) != LinkNone:
 		return "failed"
-	case resendable(d, in):
+	case in.Receipt.Outcome == ReceiptNone && strange(d, in), resendable(d, in):
 		return unconfirmedMiss
 	}
 	return "not-arrived"
@@ -685,14 +724,23 @@ func unseen(d Dispatch, in Settlement) bool {
 	return fresh(d) && in.Receipt.ItemID == "" && in.Receipt.QueueID == "" && !named && in.Claim.State != ClaimRefused
 }
 
+// strange reports that the reading shows the content usable or in transfer
+// under an item that is not the add's own (linkOf).
+func strange(d Dispatch, in Settlement) bool {
+	r := in.Reading
+	return (r.State == ReadLookup || r.State == ReadComplete) && (r.Item == ItemUsable || r.Item == ItemTransfer) &&
+		linkOf(d, in.Receipt, in.Claim, r.ItemID, r.QueueID) == LinkNone
+}
+
 // resendable reports whether closing d on this settlement lets the same
 // release be sent again (an unconfirmed miss): nothing ever showed the add
 // (unseen), and the reading missed its content with the provider's own
-// authority to prove absence (Reading.Proven). A miss without that
-// authority closes as "not-arrived", as before.
+// authority to prove absence (Reading.Proven), or showed it under another
+// add's item (strange). A miss without that authority closes as
+// "not-arrived", as before.
 func resendable(d Dispatch, in Settlement) bool {
 	r := in.Reading
-	return r.Item == ItemAbsent && r.Proven && (r.State == ReadLookup || r.State == ReadComplete) && unseen(d, in)
+	return strange(d, in) || r.Item == ItemAbsent && r.Proven && (r.State == ReadLookup || r.State == ReadComplete) && unseen(d, in)
 }
 
 // resendGate is the earliest start of a reading that may close d as an

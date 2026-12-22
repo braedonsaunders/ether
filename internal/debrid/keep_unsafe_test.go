@@ -59,8 +59,8 @@ func TestKeepRefusedAnswerIsUnknown(t *testing.T) {
 			})
 		}
 		// A row whose id is the key may be the wanted item.
-		for _, answer := range []string{"", "duplicate", "lost"} {
-			if answer == "" && kind == config.DebridTorBox || answer == "duplicate" && kind != config.DebridTorBox && kind != config.DebridAllDebrid {
+		for _, answer := range []string{"", "lost"} {
+			if answer == "" && kind == config.DebridTorBox {
 				continue
 			}
 			t.Run(kind+"/a listed id/"+answer, func(t *testing.T) {
