@@ -30,7 +30,7 @@ import (
 // for every kept episode of the season, ranked or not, with its keep and
 // binding as they are then. For seasonRest after it nobody searches the season
 // again, on any node and whatever came of that search, but for an episode that
-// was kept, bound or given another profile since.
+// was kept, bound, renumbered or given another profile since.
 
 // ErrNoSeason refuses a season search for a title that has no season the
 // sources can be asked for: a film, a special, or a show that goes by date.
@@ -134,6 +134,7 @@ type seasonRanked struct {
 	Keep        int64       `json:"keep"`
 	Binding     int64       `json:"binding"`
 	Profile     string      `json:"profile"`
+	Episode     string      `json:"episode,omitempty"` // it was made for (Story.id)
 	Partial     bool        `json:"partial,omitempty"`
 	Withheld    bool        `json:"withheld,omitempty"`
 	NonTorrents int         `json:"nonTorrents,omitempty"`
@@ -201,11 +202,13 @@ func (s Service) SearchSeason(ctx context.Context, p Principal, key core.RatingK
 	if s.ReviewSeason == nil || s.Season == nil || s.CatalogTitle == nil {
 		return SeasonCandidates{}, ErrSearchFailed
 	}
+	var k Keep
 	err := s.Store.snapshot(ctx, func(st *Store) error {
 		if ok, err := st.applied(ctx, "keep", 22, seasonStep); err != nil || !ok {
 			return cmp.Or(err, ErrPending)
 		}
-		if _, err := st.Find(ctx, key, ScopeTitle, AutoSlot); err != nil {
+		var err error
+		if k, err = st.Find(ctx, key, ScopeTitle, AutoSlot); err != nil {
 			return err
 		}
 		pinned, err := st.strictPin(ctx, key)
@@ -217,6 +220,9 @@ func (s Service) SearchSeason(ctx context.Context, p Principal, key core.RatingK
 	t, err := s.catalogued(ctx, key)
 	if err != nil {
 		return SeasonCandidates{}, err
+	}
+	if _, _, err := s.Store.asks(ctx, k.ID, key, StoryOf(t)); err != nil {
+		return SeasonCandidates{}, s.refused(key, err)
 	}
 	number, ok := s.Season(t)
 	if !ok {
@@ -292,8 +298,9 @@ func (s Service) searchSeason(work context.Context, season seasonKey, pressed *c
 }
 
 // rankedEpisodes are the maxSeasonEpisodes members nearest to pressed with
-// their titles, without those that are not out, cannot be read, or are not of
-// the season after all. They come in the order their titles are locked in.
+// their titles, without those that are not out, cannot be read, are kept for
+// another episode than their number has now, or are not of the season after all.
+// They come in the order their titles are locked in.
 func (s Service) rankedEpisodes(ctx context.Context, season seasonKey, pressed *core.Title, members []seasonEpisode) []seasonEpisode {
 	ctx, stop := context.WithTimeout(ctx, seasonTitles)
 	defer stop()
@@ -308,6 +315,9 @@ func (s Service) rankedEpisodes(ctx context.Context, season seasonKey, pressed *
 				continue
 			}
 			if n, ok := s.Season(t); !ok || n != season.season || t.EpisodeShowKey() != season.show {
+				continue
+			}
+			if _, _, err := s.Store.asks(ctx, e.keep.ID, e.keep.TitleKey, StoryOf(t)); s.refused(e.keep.TitleKey, err) != nil {
 				continue
 			}
 			e.title = t
@@ -397,7 +407,7 @@ func (s Service) seasonLists(ctx context.Context, episodes []seasonEpisode, foun
 			none = cmp.Or(none, err)
 			continue // the pin says so
 		}
-		lists[i] = &seasonRanked{Keep: e.keep.Revision, Binding: e.revision, Profile: e.keep.Profile, Withheld: err != nil, Eligible: []seasonRow{}, RuledOut: []seasonRow{}}
+		lists[i] = &seasonRanked{Keep: e.keep.Revision, Binding: e.revision, Profile: e.keep.Profile, Episode: StoryOf(e.title).id(), Withheld: err != nil, Eligible: []seasonRow{}, RuledOut: []seasonRow{}}
 		if err != nil {
 			none = err
 			continue
@@ -759,7 +769,7 @@ func (r *seasonRecord) list() (l storedList, withheld, ok bool, err error) {
 	l.stamp.keepRevision = sql.NullInt64{Int64: ranked.Keep, Valid: true}
 	l.stamp.bindingRevision = sql.NullInt64{Int64: ranked.Binding, Valid: true}
 	l.stamp.profile = sql.NullString{String: ranked.Profile, Valid: true}
-	l.rows = candidateRows{Coverage: found.Coverage, Partial: ranked.Partial, HeldIncomplete: found.HeldIncomplete, NonTorrents: ranked.NonTorrents, Omitted: ranked.Omitted}
+	l.rows = candidateRows{Episode: ranked.Episode, Coverage: found.Coverage, Partial: ranked.Partial, HeldIncomplete: found.HeldIncomplete, NonTorrents: ranked.NonTorrents, Omitted: ranked.Omitted}
 	at := func(e seasonRow) (seasonRelease, bool) {
 		if e.Row < 0 || e.Row >= len(found.Releases) {
 			return seasonRelease{}, false

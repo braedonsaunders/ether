@@ -42,7 +42,7 @@ type seasonFixture struct {
 	held      map[string][]Place
 }
 
-func ep(n int) core.RatingKey { return core.EpisodeKey(5, 1, n) }
+func seasonEp(n int) core.RatingKey { return core.EpisodeKey(5, 1, n) }
 
 func newSeasonFixture(t *testing.T) *seasonFixture {
 	t.Helper()
@@ -51,7 +51,7 @@ func newSeasonFixture(t *testing.T) *seasonFixture {
 	f := &seasonFixture{T: t, s: s, db: db, clock: clock, manager: actor(2, "sources.manage"), kept: map[int]Keep{}, titles: map[core.RatingKey]*core.Title{}}
 	f.service(s)
 	for n := 1; n <= 4; n++ {
-		f.titles[ep(n)] = &core.Title{Key: ep(n), Type: core.TypeEpisode, ShowTitle: "Harbour", Season: 1, Episode: n, Released: testEpoch.AddDate(-1, 0, 0)}
+		f.titles[seasonEp(n)] = &core.Title{Key: seasonEp(n), Type: core.TypeEpisode, ShowTitle: "Harbour", Season: 1, Episode: n, Released: testEpoch.AddDate(-1, 0, 0)}
 	}
 	next := core.EpisodeKey(5, 2, 1)
 	f.titles[next] = &core.Title{Key: next, Type: core.TypeEpisode, ShowTitle: "Harbour", Season: 2, Episode: 1, Released: testEpoch.AddDate(-1, 0, 0)}
@@ -106,7 +106,7 @@ func (f *seasonFixture) node() *seasonFixture {
 
 func (f *seasonFixture) keep(n int) {
 	f.Helper()
-	f.kept[n] = must(f.svc.Keep(f.Context(), Principal{Owner: true, ID: 1}, ep(n)))
+	f.kept[n] = must(f.svc.Keep(f.Context(), Principal{Owner: true, ID: 1}, seasonEp(n)))
 }
 
 // waits leaves episode n's job waiting for a release, as a pick finds it.
@@ -158,12 +158,12 @@ func (f *seasonFixture) packAndSingles(episodes []core.KeepSeasonEpisode) (out [
 
 func (f *seasonFixture) press(n int) SeasonCandidates {
 	f.Helper()
-	return must(f.svc.SearchSeason(f.Context(), f.manager, ep(n)))
+	return must(f.svc.SearchSeason(f.Context(), f.manager, seasonEp(n)))
 }
 
 func (f *seasonFixture) read(n int) SeasonCandidates {
 	f.Helper()
-	return must(f.svc.SeasonCandidates(f.Context(), f.manager, ep(n)))
+	return must(f.svc.SeasonCandidates(f.Context(), f.manager, seasonEp(n)))
 }
 
 func names(rows []Candidate) (out []string) {
@@ -217,7 +217,7 @@ func TestSeasonSearch(t *testing.T) {
 		t.Errorf("the pack is stored %d times, by a person's search %t", n, byPerson)
 	}
 	// The title's own list is another one.
-	if got := must(f.svc.Candidates(t.Context(), f.manager, ep(1))); got.State != CandidatesNone {
+	if got := must(f.svc.Candidates(t.Context(), f.manager, seasonEp(1))); got.State != CandidatesNone {
 		t.Errorf("own list %+v", got)
 	}
 }
@@ -336,13 +336,13 @@ func TestSeasonSecondPress(t *testing.T) {
 		{name: "another profile since", then: func(f *seasonFixture) { f.profile(1, "small") }, press: 1, search: 1, state: SeasonDone},
 		{name: "another's profile since", then: func(f *seasonFixture) { f.profile(2, "small") }, press: 1, state: SeasonDone},
 		{name: "not in the catalogue then", first: func(f *seasonFixture) {
-			t := f.titles[ep(2)]
-			delete(f.titles, ep(2))
+			t := f.titles[seasonEp(2)]
+			delete(f.titles, seasonEp(2))
 			f.press(1)
-			f.titles[ep(2)] = t
+			f.titles[seasonEp(2)] = t
 		}, press: 2, state: SeasonDone, unranked: true},
 		{name: "not out then", first: func(f *seasonFixture) {
-			f.titles[ep(2)].Released = testEpoch.Add(time.Minute)
+			f.titles[seasonEp(2)].Released = testEpoch.Add(time.Minute)
 			f.press(1)
 		}, press: 2, after: 2 * time.Minute, state: SeasonDone, unranked: true},
 		{name: "kept just before the start", first: func(f *seasonFixture) {
@@ -355,7 +355,7 @@ func TestSeasonSecondPress(t *testing.T) {
 			f.before = nil
 		}, press: 2, search: 1, state: SeasonDone},
 		{name: "bound since", then: func(f *seasonFixture) {
-			must(f.db.ExecContext(f.Context(), `UPDATE keep_bindings SET revision=revision+1 WHERE title_key=?`, ep(1)))
+			must(f.db.ExecContext(f.Context(), `UPDATE keep_bindings SET revision=revision+1 WHERE title_key=?`, seasonEp(1)))
 		}, press: 1, search: 1, state: SeasonDone},
 		{name: "a stopped node", first: func(f *seasonFixture) { f.crash() }, press: 1, state: SeasonSearching},
 		{name: "a stopped node, later", first: func(f *seasonFixture) { f.crash() }, press: 1, after: seasonDeadline, state: SeasonFailed},
@@ -367,7 +367,7 @@ func TestSeasonSecondPress(t *testing.T) {
 				tc.first(f)
 			}
 			if f.searched.Load() == 0 {
-				_, _ = f.svc.SearchSeason(t.Context(), f.manager, ep(1))
+				_, _ = f.svc.SearchSeason(t.Context(), f.manager, seasonEp(1))
 			}
 			if tc.then != nil {
 				tc.then(f)
@@ -395,14 +395,14 @@ func TestSeasonSecondPress(t *testing.T) {
 
 func (f *seasonFixture) profile(n int, name string) {
 	f.Helper()
-	must(f.db.ExecContext(f.Context(), `UPDATE keep_titles SET profile=?,revision=revision+1 WHERE title_key=?`, name, ep(n)))
+	must(f.db.ExecContext(f.Context(), `UPDATE keep_titles SET profile=?,revision=revision+1 WHERE title_key=?`, name, seasonEp(n)))
 }
 
 // crash leaves the season as a node does that stops in its search.
 func (f *seasonFixture) crash() {
 	f.Helper()
 	f.searched.Add(1)
-	if _, reserved, err := f.s.reserveSeason(f.Context(), seasonKey{core.ShowKey(5), 1}, "gone", f.titles[ep(1)], nil); err != nil || !reserved {
+	if _, reserved, err := f.s.reserveSeason(f.Context(), seasonKey{core.ShowKey(5), 1}, "gone", f.titles[seasonEp(1)], nil); err != nil || !reserved {
 		f.Fatal(reserved, err)
 	}
 }
@@ -414,7 +414,7 @@ func TestSeasonStampedFirst(t *testing.T) {
 	ran := false
 	f.before = func() {
 		ran = true
-		got := must(other.svc.SearchSeason(t.Context(), f.manager, ep(2)))
+		got := must(other.svc.SearchSeason(t.Context(), f.manager, seasonEp(2)))
 		if got.Search != SeasonSearching || got.State != CandidatesNone {
 			t.Errorf("read during the search %+v", got)
 		}
@@ -449,7 +449,7 @@ func TestSeasonKeepsLastList(t *testing.T) {
 		if strings.HasPrefix(name, "all pinned") {
 			want = ErrPinned
 		}
-		if _, err := f.svc.SearchSeason(t.Context(), f.manager, ep(2)); !errors.Is(err, want) {
+		if _, err := f.svc.SearchSeason(t.Context(), f.manager, seasonEp(2)); !errors.Is(err, want) {
 			t.Errorf("%s: %v", name, err)
 		}
 		got := f.read(2)
@@ -462,11 +462,11 @@ func TestSeasonKeepsLastList(t *testing.T) {
 	// of what it was before.
 	f.profile(3, "small")
 	f.review = func([]core.KeepSeasonEpisode) ([]core.KeepSeasonReview, error) { return nil, errors.New("down") }
-	_, _ = f.svc.SearchSeason(t.Context(), f.manager, ep(3))
+	_, _ = f.svc.SearchSeason(t.Context(), f.manager, seasonEp(3))
 	if got := f.read(3); got.State != CandidatesStale || got.Profile != "tv" || got.Eligible[0].Token != "" {
 		t.Errorf("a list of the earlier profile %+v", got)
 	}
-	if _, err := f.svc.Pick(t.Context(), f.manager, ep(3), other.Eligible[0].Token); !errors.Is(err, ErrChoiceStale) {
+	if _, err := f.svc.Pick(t.Context(), f.manager, seasonEp(3), other.Eligible[0].Token); !errors.Is(err, ErrChoiceStale) {
 		t.Errorf("its token: %v", err)
 	}
 	f.clock.db = f.clock.db.Add(seasonRest)
@@ -485,13 +485,13 @@ func TestSeasonKeepsLastList(t *testing.T) {
 func TestSeasonChangedMeanwhile(t *testing.T) {
 	for name, change := range map[string]func(f *seasonFixture){
 		"bound": func(f *seasonFixture) {
-			must(f.db.ExecContext(f.Context(), `UPDATE keep_bindings SET revision=revision+1 WHERE title_key=?`, ep(2)))
+			must(f.db.ExecContext(f.Context(), `UPDATE keep_bindings SET revision=revision+1 WHERE title_key=?`, seasonEp(2)))
 		},
 		"profile": func(f *seasonFixture) {
-			must(f.db.ExecContext(f.Context(), `UPDATE keep_titles SET profile='other',revision=revision+1 WHERE title_key=?`, ep(2)))
+			must(f.db.ExecContext(f.Context(), `UPDATE keep_titles SET profile='other',revision=revision+1 WHERE title_key=?`, seasonEp(2)))
 		},
 		"pinned": func(f *seasonFixture) {
-			must(f.db.ExecContext(f.Context(), `INSERT INTO resolver_pins(rating_key,release_id,release_json,pinned_at) VALUES(?,'p','{}',1)`, ep(2)))
+			must(f.db.ExecContext(f.Context(), `INSERT INTO resolver_pins(rating_key,release_id,release_json,pinned_at) VALUES(?,'p','{}',1)`, seasonEp(2)))
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -514,7 +514,7 @@ func TestSeasonChangedMeanwhile(t *testing.T) {
 		if got := f.press(1); got.State != CandidatesReady {
 			t.Errorf("episode 1 %+v", got)
 		}
-		if _, err := f.svc.SeasonCandidates(t.Context(), f.manager, ep(2)); !errors.Is(err, ErrNotFound) {
+		if _, err := f.svc.SeasonCandidates(t.Context(), f.manager, seasonEp(2)); !errors.Is(err, ErrNotFound) {
 			t.Error(err)
 		}
 	})
@@ -529,14 +529,14 @@ func TestSeasonRefusals(t *testing.T) {
 		key   core.RatingKey
 		want  error
 	}{
-		{"viewer", nil, actor(3, "sources.view"), ep(1), ErrForbidden},
-		{"not kept", nil, actor(2, "sources.manage"), ep(4), ErrNotFound},
-		{"no season", func(f *seasonFixture) { f.titles[ep(1)].Season = 0 }, actor(2, "sources.manage"), ep(1), ErrNoSeason},
-		{"not catalogued", func(f *seasonFixture) { delete(f.titles, ep(1)) }, actor(2, "sources.manage"), ep(1), ErrSearchFailed},
-		{"not out", func(f *seasonFixture) { f.titles[ep(1)].Released = testEpoch.AddDate(1, 0, 0) }, actor(2, "sources.manage"), ep(1), ErrNotReleased},
+		{"viewer", nil, actor(3, "sources.view"), seasonEp(1), ErrForbidden},
+		{"not kept", nil, actor(2, "sources.manage"), seasonEp(4), ErrNotFound},
+		{"no season", func(f *seasonFixture) { f.titles[seasonEp(1)].Season = 0 }, actor(2, "sources.manage"), seasonEp(1), ErrNoSeason},
+		{"not catalogued", func(f *seasonFixture) { delete(f.titles, seasonEp(1)) }, actor(2, "sources.manage"), seasonEp(1), ErrSearchFailed},
+		{"not out", func(f *seasonFixture) { f.titles[seasonEp(1)].Released = testEpoch.AddDate(1, 0, 0) }, actor(2, "sources.manage"), seasonEp(1), ErrNotReleased},
 		{"pinned", func(f *seasonFixture) {
-			must(f.db.ExecContext(f.Context(), `INSERT INTO resolver_pins(rating_key,release_id,release_json,pinned_at) VALUES(?,'p','{}',1)`, ep(1)))
-		}, actor(2, "sources.manage"), ep(1), ErrPinned},
+			must(f.db.ExecContext(f.Context(), `INSERT INTO resolver_pins(rating_key,release_id,release_json,pinned_at) VALUES(?,'p','{}',1)`, seasonEp(1)))
+		}, actor(2, "sources.manage"), seasonEp(1), ErrPinned},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newSeasonFixture(t)
@@ -552,7 +552,7 @@ func TestSeasonRefusals(t *testing.T) {
 		})
 	}
 	f := newSeasonFixture(t)
-	if _, err := f.svc.SeasonCandidates(t.Context(), actor(3, "sources.view"), ep(1)); !errors.Is(err, ErrForbidden) {
+	if _, err := f.svc.SeasonCandidates(t.Context(), actor(3, "sources.view"), seasonEp(1)); !errors.Is(err, ErrForbidden) {
 		t.Error(err)
 	}
 }
@@ -563,13 +563,13 @@ func TestSeasonEpisodes(t *testing.T) {
 	next := core.EpisodeKey(5, 2, 1)
 	must(f.svc.Keep(t.Context(), Principal{Owner: true, ID: 1}, next))
 	f.keep(4)
-	f.titles[ep(1)].Released = time.Time{}
-	f.titles[ep(2)].Released = testEpoch.AddDate(0, 0, 1)
-	delete(f.titles, ep(3))
+	f.titles[seasonEp(1)].Released = time.Time{}
+	f.titles[seasonEp(2)].Released = testEpoch.AddDate(0, 0, 1)
+	delete(f.titles, seasonEp(3))
 	// Two the catalogue allocated a key for, one of them it cannot read, and
 	// two that the show's order puts in another season than their key says.
 	allocated, lost := core.RatingKey(core.AllocatedEpisodeBase+7), core.RatingKey(core.AllocatedEpisodeBase+8)
-	out, in := ep(5), core.EpisodeKey(5, 2, 2)
+	out, in := seasonEp(5), core.EpisodeKey(5, 2, 2)
 	for key, at := range map[core.RatingKey][2]int{allocated: {1, 9}, lost: {1, 10}, out: {3, 1}, in: {1, 12}} {
 		f.titles[key] = &core.Title{Key: key, ShowKey: core.ShowKey(5), Type: core.TypeEpisode, Season: at[0], Episode: at[1]}
 		must(f.svc.Keep(t.Context(), Principal{Owner: true, ID: 1}, key))
@@ -589,7 +589,7 @@ func TestSeasonEpisodes(t *testing.T) {
 	for key, want := range map[core.RatingKey]struct {
 		season   int
 		unranked bool
-	}{ep(1): {1, false}, ep(2): {1, true}, ep(3): {1, true}, ep(4): {1, false}, allocated: {1, false}, lost: {1, true}, out: {0, false}, in: {1, false}, next: {2, false}} {
+	}{seasonEp(1): {1, false}, seasonEp(2): {1, true}, seasonEp(3): {1, true}, seasonEp(4): {1, false}, allocated: {1, false}, lost: {1, true}, out: {0, false}, in: {1, false}, next: {2, false}} {
 		if got := must(f.svc.SeasonCandidates(t.Context(), f.manager, key)); got.Season != want.season || got.Unranked != want.unranked {
 			t.Errorf("%d: season %d, unranked %v", key, got.Season, got.Unranked)
 		}
@@ -602,7 +602,7 @@ func TestSeasonNearestEpisodes(t *testing.T) {
 	f := newSeasonFixture(t)
 	const last = maxSeasonEpisodes + 20
 	for n := 4; n <= last; n++ {
-		f.titles[ep(n)] = &core.Title{Key: ep(n), Type: core.TypeEpisode, Season: 1, Episode: n}
+		f.titles[seasonEp(n)] = &core.Title{Key: seasonEp(n), Type: core.TypeEpisode, Season: 1, Episode: n}
 		f.keep(n)
 	}
 	f.review = func(e []core.KeepSeasonEpisode) (out []core.KeepSeasonReview, _ error) {
@@ -614,7 +614,7 @@ func TestSeasonNearestEpisodes(t *testing.T) {
 	// Only those that are ranked are read, and only once the start is on record.
 	read, catalogue := 0, f.svc.CatalogTitle
 	f.svc.CatalogTitle = func(ctx context.Context, key core.RatingKey) (*core.Title, error) {
-		if read++; key != ep(last) {
+		if read++; key != seasonEp(last) {
 			var state string
 			if err := f.db.QueryRowContext(ctx, `SELECT state FROM keep_season_searches`).Scan(&state); err != nil || state != SeasonSearching {
 				t.Errorf("episode %d read before the start: %q, %v", key.Episode(), state, err)
@@ -650,7 +650,7 @@ func (f *seasonFixture) press2(key core.RatingKey) {
 // Every episode is ranked by its own keep's profile.
 func TestSeasonProfiles(t *testing.T) {
 	f := newSeasonFixture(t)
-	must(f.db.ExecContext(t.Context(), `UPDATE keep_titles SET profile='small' WHERE title_key=?`, ep(2)))
+	must(f.db.ExecContext(t.Context(), `UPDATE keep_titles SET profile='small' WHERE title_key=?`, seasonEp(2)))
 	f.review = func(e []core.KeepSeasonEpisode) ([]core.KeepSeasonReview, error) {
 		if e[0].Profile != "tv" || e[1].Profile != "small" || e[2].Profile != "tv" {
 			t.Errorf("profiles %s, %s, %s", e[0].Profile, e[1].Profile, e[2].Profile)
@@ -774,7 +774,7 @@ func TestSeasonBytes(t *testing.T) {
 			}
 			f.waits(n)
 			at := len(got.Eligible) - 1
-			must(f.svc.Pick(t.Context(), f.manager, ep(n), got.Eligible[at].Token))
+			must(f.svc.Pick(t.Context(), f.manager, seasonEp(n), got.Eligible[at].Token))
 			jobs := must(f.s.Jobs(t.Context(), f.kept[n].ID))
 			if p, _ := ParsePick(jobs[len(jobs)-1].ResumeRelease); p.Content != hash(1000*n+at) {
 				t.Errorf("%s: episode %d row %d picked %q", name, n, at, p.Release)
@@ -799,15 +799,15 @@ func TestSeasonUnreadableList(t *testing.T) {
 		}
 		f.waits(1)
 		token := f.press(1).Eligible[0].Token
-		own := must(f.svc.SearchCandidates(t.Context(), f.manager, ep(1))).Eligible[0].Token
+		own := must(f.svc.SearchCandidates(t.Context(), f.manager, seasonEp(1))).Eligible[0].Token
 		must(f.db.ExecContext(t.Context(), `UPDATE `+set))
-		if _, err := f.svc.SeasonCandidates(t.Context(), f.manager, ep(1)); !errors.Is(err, errListUnreadable) {
+		if _, err := f.svc.SeasonCandidates(t.Context(), f.manager, seasonEp(1)); !errors.Is(err, errListUnreadable) {
 			t.Errorf("%s: read %v", set, err)
 		}
-		if _, err := f.svc.Pick(t.Context(), f.manager, ep(1), token); !errors.Is(err, ErrChoiceStale) {
+		if _, err := f.svc.Pick(t.Context(), f.manager, seasonEp(1), token); !errors.Is(err, ErrChoiceStale) {
 			t.Errorf("%s: pick %v", set, err)
 		}
-		must(f.svc.Pick(t.Context(), f.manager, ep(1), own))
+		must(f.svc.Pick(t.Context(), f.manager, seasonEp(1), own))
 	}
 }
 
@@ -827,10 +827,10 @@ func TestSeasonPick(t *testing.T) {
 	}
 	f.waits(2)
 	f.waits(3)
-	own := must(f.svc.SearchCandidates(t.Context(), f.manager, ep(2))).Eligible[0].Token
+	own := must(f.svc.SearchCandidates(t.Context(), f.manager, seasonEp(2))).Eligible[0].Token
 	list := f.press(2)
 	want := packRow(1, 2, "Harbour.S01.1080p.WEB.H264-GRP")
-	must(f.svc.Pick(t.Context(), f.manager, ep(2), list.Eligible[0].Token))
+	must(f.svc.Pick(t.Context(), f.manager, seasonEp(2), list.Eligible[0].Token))
 	jobs := must(f.s.Jobs(t.Context(), f.kept[2].ID))
 	p, ok := ParsePick(jobs[len(jobs)-1].ResumeRelease)
 	if !ok || !p.Season || !p.Private || p.Release != want.ID || p.Source != "idx" || p.Content != hash(1) || p.Name != want.Name {
@@ -841,14 +841,14 @@ func TestSeasonPick(t *testing.T) {
 	}
 	// Retry starts a new job for the same pick.
 	f.waits(2)
-	must(f.svc.Act(t.Context(), f.manager, ep(2), ActionRetry))
+	must(f.svc.Act(t.Context(), f.manager, seasonEp(2), ActionRetry))
 	after := must(f.s.Jobs(t.Context(), f.kept[2].ID))
 	if q, _ := ParsePick(after[len(after)-1].ResumeRelease); len(after) != len(jobs)+1 || q != p {
 		t.Fatalf("retried pick %+v, want %+v", q, p)
 	}
 	f.waits(2)
 	for _, token := range []string{own, list.Eligible[0].Token, list.Eligible[1].Token} {
-		if _, err := f.svc.Pick(t.Context(), f.manager, ep(2), token); !errors.Is(err, ErrChoiceStale) {
+		if _, err := f.svc.Pick(t.Context(), f.manager, seasonEp(2), token); !errors.Is(err, ErrChoiceStale) {
 			t.Errorf("a revoked token: %v", err)
 		}
 	}
@@ -860,14 +860,14 @@ func TestSeasonPick(t *testing.T) {
 		t.Error("another episode lost its tokens")
 	}
 	f.waits(1)
-	if _, err := f.svc.Pick(t.Context(), f.manager, ep(1), live); !errors.Is(err, ErrChoiceStale) {
+	if _, err := f.svc.Pick(t.Context(), f.manager, seasonEp(1), live); !errors.Is(err, ErrChoiceStale) {
 		t.Errorf("another episode's token: %v", err)
 	}
 	// From the title's own list the mark is not set.
 	f.svc.Review = func(context.Context, *core.Title, string) (core.KeepReview, error) {
 		return core.KeepReview{Eligible: []core.Release{singleRow(13, 3)}}, nil
 	}
-	must(f.svc.Pick(t.Context(), f.manager, ep(3), must(f.svc.SearchCandidates(t.Context(), f.manager, ep(3))).Eligible[0].Token))
+	must(f.svc.Pick(t.Context(), f.manager, seasonEp(3), must(f.svc.SearchCandidates(t.Context(), f.manager, seasonEp(3))).Eligible[0].Token))
 	jobs = must(f.s.Jobs(t.Context(), f.kept[3].ID))
 	if p, _ := ParsePick(jobs[len(jobs)-1].ResumeRelease); p.Season {
 		t.Errorf("own pick %+v", p)
@@ -887,7 +887,7 @@ func TestSeasonPickRekey(t *testing.T) {
 		}
 		b.HoldID, b.BoundBy = must(f.s.PutHold(ctx, Hold{Protocol: "usenet", ContentKey: "pre:first"})).ID, BoundByMatch
 		check(t, f.s.Bind(ctx, b))
-		must(f.svc.Pick(ctx, f.manager, ep(1), f.press(1).Eligible[0].Token))
+		must(f.svc.Pick(ctx, f.manager, seasonEp(1), f.press(1).Eligible[0].Token))
 		must(f.s.RekeyUsenet(ctx, b.HoldID, "nzb:final"))
 		jobs := must(f.s.Jobs(ctx, f.kept[1].ID))
 		if p, ok := ParsePick(jobs[len(jobs)-1].ResumeRelease); !ok || !p.Season || jobs[len(jobs)-1].Reason != ReasonPicked {
@@ -905,7 +905,7 @@ func TestSeasonExpiry(t *testing.T) {
 		"within the window": {func(f *seasonFixture) { f.clock.db = f.clock.db.Add(candidateWindow - time.Millisecond) }, CandidatesReady},
 		"after it":          {func(f *seasonFixture) { f.clock.db = f.clock.db.Add(candidateWindow) }, CandidatesExpired},
 		"bound": {func(f *seasonFixture) {
-			must(f.db.ExecContext(f.Context(), `UPDATE keep_bindings SET revision=revision+1 WHERE title_key=?`, ep(1)))
+			must(f.db.ExecContext(f.Context(), `UPDATE keep_bindings SET revision=revision+1 WHERE title_key=?`, seasonEp(1)))
 		}, CandidatesStale},
 		"another profile": {func(f *seasonFixture) { f.profile(1, "small") }, CandidatesStale},
 	} {
@@ -917,7 +917,7 @@ func TestSeasonExpiry(t *testing.T) {
 		if got.State != tc.want || (got.Eligible[0].Token != "") != (tc.want == CandidatesReady) {
 			t.Errorf("%s: %+v", name, got)
 		}
-		if _, err := f.svc.Pick(t.Context(), f.manager, ep(1), token); (err == nil) != (tc.want == CandidatesReady) {
+		if _, err := f.svc.Pick(t.Context(), f.manager, seasonEp(1), token); (err == nil) != (tc.want == CandidatesReady) {
 			t.Errorf("%s: pick %v", name, err)
 		}
 	}
@@ -934,7 +934,7 @@ func TestSeasonConcurrentPresses(t *testing.T) {
 			svc = other.svc
 		}
 		go func() {
-			_, err := svc.SearchSeason(t.Context(), f.manager, ep(1+i%3))
+			_, err := svc.SearchSeason(t.Context(), f.manager, seasonEp(1+i%3))
 			done <- err
 		}()
 	}
@@ -985,21 +985,21 @@ func TestSeasonUpgradeAndRestore(t *testing.T) {
 	f.service(f.s)
 	f.review = f.packAndSingles
 	for n := 1; n <= 2; n++ {
-		f.titles[ep(n)] = &core.Title{Key: ep(n), Type: core.TypeEpisode, Season: 1, Episode: n, Released: testEpoch.AddDate(-1, 0, 0)}
+		f.titles[seasonEp(n)] = &core.Title{Key: seasonEp(n), Type: core.TypeEpisode, Season: 1, Episode: n, Released: testEpoch.AddDate(-1, 0, 0)}
 		f.keep(n)
 	}
 	f.svc.Review = func(context.Context, *core.Title, string) (core.KeepReview, error) {
 		return core.KeepReview{Eligible: []core.Release{singleRow(12, 2)}}, nil
 	}
-	if _, err := f.svc.SeasonCandidates(ctx, f.manager, ep(1)); !errors.Is(err, ErrPending) {
+	if _, err := f.svc.SeasonCandidates(ctx, f.manager, seasonEp(1)); !errors.Is(err, ErrPending) {
 		t.Fatal(err)
 	}
-	if _, err := f.svc.SearchSeason(ctx, f.manager, ep(1)); !errors.Is(err, ErrPending) || f.searched.Load() != 0 {
+	if _, err := f.svc.SearchSeason(ctx, f.manager, seasonEp(1)); !errors.Is(err, ErrPending) || f.searched.Load() != 0 {
 		t.Fatal(err)
 	}
 	f.waits(1)
 	f.waits(2)
-	must(f.svc.Pick(ctx, f.manager, ep(2), must(f.svc.SearchCandidates(ctx, f.manager, ep(2))).Eligible[0].Token))
+	must(f.svc.Pick(ctx, f.manager, seasonEp(2), must(f.svc.SearchCandidates(ctx, f.manager, seasonEp(2))).Eligible[0].Token))
 	if store.DialectOf(db) == store.Postgres {
 		db.SetMaxIdleConns(0)
 		db.SetMaxIdleConns(2)
@@ -1019,7 +1019,7 @@ func TestSeasonUpgradeAndRestore(t *testing.T) {
 	if got := f.press(1); !reflect.DeepEqual(got, stored) || f.searched.Load() != 1 {
 		t.Fatalf("restored %+v\nwant %+v, %d searches", got, stored, f.searched.Load())
 	}
-	must(f.svc.Pick(ctx, f.manager, ep(1), stored.Eligible[0].Token))
+	must(f.svc.Pick(ctx, f.manager, seasonEp(1), stored.Eligible[0].Token))
 	dump.Reset()
 	check(t, store.ExportLogical(ctx, dst, &dump))
 	again := store.OpenTest(t)

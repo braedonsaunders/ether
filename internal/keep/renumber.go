@@ -804,8 +804,9 @@ func (s *Store) lockSteps(ctx context.Context, steps []step) error {
 
 // settleWork makes the jobs due that waited because their title's key was
 // another episode's, or nobody's, and ends the work of what is marked. All
-// other work goes on under the new number. The choices offered for either are
-// taken back: they are for files of the old number.
+// other work goes on under the new number. The choices offered for either, in
+// their own lists and in their season's, are taken back: they are for files of
+// the old number.
 func (s *Store) settleWork(ctx context.Context, moved, marked []step) error {
 	for _, end := range []struct {
 		steps         []step
@@ -829,8 +830,15 @@ func (s *Store) settleWork(ctx context.Context, moved, marked []step) error {
 			return err
 		}
 	}
+	seasons, err := s.applied(ctx, "keep", seasonStep)
+	if err != nil {
+		return err
+	}
 	return inChunks(keepsOf(slices.Concat(moved, marked)), func(in string, args []any) error {
 		_, err := s.db.ExecContext(ctx, `DELETE FROM keep_candidates WHERE keep_id`+in, args...)
+		if err == nil && seasons {
+			_, err = s.db.ExecContext(ctx, `DELETE FROM keep_season_candidates WHERE keep_id`+in, args...)
+		}
 		return err
 	})
 }

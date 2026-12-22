@@ -596,8 +596,8 @@ nearest to the pressed one and ranks those that are out; any other kept episode
 answers with `unranked`. A season is searched at most once in ten minutes, from
 whichever of its episodes, on every server of a cluster, and whatever came of
 the search: a `POST` within that time asks nobody and returns what is stored.
-Only an episode that was kept, or whose profile or bound release changed, since
-that search began can start another, one press more also when that happened
+Only an episode that was kept or got another number, or whose profile or bound
+release changed, since that search began can start another, one press more also when that happened
 while it ran. An indexer is first asked one query by ID. If that finds nothing,
 the other queries follow in groups of up to four, or one by one when the
 indexer has a daily limit or is behind Prowlarr, and the first group that finds
@@ -622,7 +622,8 @@ The response is a candidate review's, with these fields besides:
   episode to rank what it found.
 - `unranked`: true when the search answered but made no list for this episode:
   it was beyond the 100 ranked, not out, not readable in the catalogue in
-  time, or it changed while the search ran.
+  time, still kept for another episode than its number has now, or it changed
+  while the search ran.
 - `pack`, on a row that can hold several episodes: `seasons`, the seasons its
   name gives; `contents`; `keptEpisodes`, the numbers of the kept episodes of
   this season it has; and `accounts`, each configured account that has the
@@ -658,8 +659,10 @@ absolute numbers.
 | --- | --- | --- |
 | 409 | `season_not_supported` | `POST` for a title that has no season to search |
 
-The other answers are those of a candidate review, except `changed`: when an
-episode changes during the search, only its own list is left out.
+The other answers are those of a candidate review. `changed` says that another
+episode is still kept under the pressed number, because the show's numbers
+changed. When an episode changes during the search, only its own list is left
+out. A list goes when its episode gets another number.
 
 ### Picking a release
 
