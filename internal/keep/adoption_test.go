@@ -139,6 +139,59 @@ func TestAdoptionRejectsPublicDescriptorForPersistedPrivateDispatch(t *testing.T
 	}
 }
 
+// An adoption reading that proves the job's own finished item unusable
+// closes the add as failed: charged once, its release spent, nothing
+// bound. Only the job's own inline settlement may record it, and only for
+// the dispatch's item.
+func TestAdoptionUnusable(t *testing.T) {
+	for _, tc := range []struct {
+		name, item string
+		inline     bool
+		closes     bool
+		noClaim    bool
+	}{
+		{"own item", "T1", true, true, false},
+		{"own item, no claim found", "T1", true, true, true},
+		{"another item", "T2", true, false, false},
+		{"not the job's own settlement", "T1", false, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, db, clock := newTestStore(t)
+			ctx := t.Context()
+			j, d := openAdd(t, s, clock, 1)
+			asJob(t, s, j, JobQueued, time.Time{})
+			clock.db = d.ReadAt
+			must(s.SettleDispatch(ctx, leader, Settlement{DispatchID: d.ID, Reading: complete(clock.db, ItemUsable, "T1")}, park))
+			j = rerun(t, s, clock, j.ID)
+			adds := j.Adds
+			in := Settlement{DispatchID: d.ID, Reading: Reading{State: ReadAdoption, At: clock.db, Item: ItemUnusable, ItemID: tc.item}, Claim: strongClaim(d, "T1")}
+			if tc.noClaim {
+				in.Claim = Claim{}
+			}
+			by := leader
+			if tc.inline {
+				by = inline(j)
+			}
+			before := snapshot(t, db)
+			got, err := s.SettleDispatch(ctx, by, in, park)
+			if !tc.closes {
+				if err == nil || snapshot(t, db) != before {
+					t.Fatalf("recorded: %+v, %v", got, err)
+				}
+				return
+			}
+			check(t, err)
+			j = must(s.Job(ctx, j.ID))
+			if got.Bound || got.Decision.Action != DispatchClose || lastOutcome(j.Attempts, d.ReleaseID) != "failed" || !Spent(j.Attempts, d.ReleaseID) || j.Adds != adds {
+				t.Fatalf("unusable: %+v, outcome %q, job %+v", got, lastOutcome(j.Attempts, d.ReleaseID), j)
+			}
+			if _, open := openRow(t, db, d.ID); open {
+				t.Error("dispatch still open")
+			}
+		})
+	}
+}
+
 // Even a removal by the creating claim must see the running job.
 // The hash protects every copy until the job leaves the running state.
 func TestAdoptionProtection(t *testing.T) {

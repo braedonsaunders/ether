@@ -19,16 +19,45 @@ import (
 // Choose from the actual list before testing selection. Filtering first
 // could turn a pack into a misleading single-file match or shift an index.
 func choose(t *core.Title, r core.Release, files []debrid.KeepFile) (debrid.File, keep.Selection, bool) {
+	list, selection, ok := fileList(files)
+	if !ok {
+		return debrid.File{}, selection, false
+	}
+	// Keep's one file rule, the one a kept Play checks the binding by.
+	chosen, err := debrid.KeepChoose(list, releaseTarget(r), r, t)
+	if err != nil || !selection.Covers(chosen.Path) {
+		return chosen, selection, false
+	}
+	return chosen, selection, true
+}
+
+// unusable reports a finished item whose non-empty file list Keep cannot
+// bind for the title: the file choice takes nothing, the chosen file is
+// not selected, or the list is malformed. Reconciliation asks to adopt
+// exactly such a list, so this is the one decision that ends what adoption
+// can never take.
+func unusable(t *core.Title, r core.Release, files []debrid.KeepFile) bool {
+	_, _, ok := choose(t, r, files)
+	return len(files) > 0 && !ok
+}
+
+func releaseTarget(r core.Release) core.ReleaseTarget {
+	if r.Target != nil {
+		return *r.Target
+	}
+	return core.ReleaseTarget{}
+}
+
+// fileList is an item's files as Keep's file choice reads them, and the
+// selection on it; false for a list with an empty, link-like or repeated
+// path.
+func fileList(files []debrid.KeepFile) ([]debrid.File, keep.Selection, bool) {
 	var selection keep.Selection
 	var list []debrid.File
-	var target core.ReleaseTarget
-	if r.Target != nil {
-		target = *r.Target
-	}
 	seen := map[string]bool{}
 	for _, f := range files {
 		if f.Path == "" || strings.Contains(f.Path, "://") || seen[f.Path] {
-			return debrid.File{}, selection, false
+			return nil, selection, false
 		}
 		seen[f.Path] = true
 		list = append(list, debrid.File{Path: f.Path, Size: f.Size})
@@ -36,12 +65,7 @@ func choose(t *core.Title, r core.Release, files []debrid.KeepFile) (debrid.File
 			selection.Paths = append(selection.Paths, f.Path)
 		}
 	}
-	// Keep's one file rule, the one a kept Play checks the binding by.
-	chosen, err := debrid.KeepChoose(list, target, r, t)
-	if err != nil || !selection.Covers(chosen.Path) {
-		return chosen, selection, false
-	}
-	return chosen, selection, true
+	return list, selection, true
 }
 
 // A missing payload is recoverable from the item itself. Preserve richer

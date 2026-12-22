@@ -108,6 +108,11 @@ const (
 	ItemSelect                     // present, waiting for its file selection
 	ItemFailed                     // present, failed on the provider
 	ItemNoAccount                  // ReadLookup only: the configured account changed or was removed
+	// ItemUnusable: ReadAdoption only: Keep's file choice proves none of
+	// the item's files is the title, once it is finished or when its file
+	// selection is resumed. It ends the add as a definite failure at its
+	// answer does.
+	ItemUnusable
 )
 
 // Reading is one fresh account reading taken for the dispatch.
@@ -235,7 +240,8 @@ type DispatchDecision struct {
 //
 // A definite receipt decides; "nothing left" only for a row that shows no
 // sign of a send. ReadAdoption without a receipt can only bind the
-// charged pending item. Otherwise a complete reading begun at least
+// charged pending item, or close it (or one still due its selection) as
+// proven unusable. Otherwise a complete reading begun at least
 // DispatchReadAfter after authorization decides: a usable holding binds;
 // an item or queue entry of the content that is not usable yet is
 // followed, whether or not it is linked to the add (linkOf), and resumed
@@ -257,9 +263,17 @@ func SettleDecision(d Dispatch, r Receipt, c Claim, read Reading) DispatchDecisi
 		return DispatchDecision{Action: a, Charge: charge, Ours: link != LinkNone, Created: link == LinkCreated, ItemID: itemID, QueueID: queueID}
 	}
 	if read.State == ReadAdoption {
-		if r == (Receipt{}) && d.State == DispatchPending && d.Charged && d.ItemID != "" && read.ItemID == d.ItemID &&
-			read.Item == ItemUsable && stamped(ms(d.AuthorizedAt)) && ms(read.At) >= ms(d.AuthorizedAt) {
+		// Other content also ends an add still waiting for its selection.
+		due := d.State == DispatchPending || d.State == DispatchResumeReady && read.Item == ItemUnusable
+		if r != (Receipt{}) || !due || !d.Charged || d.ItemID == "" || read.ItemID != d.ItemID ||
+			!stamped(ms(d.AuthorizedAt)) || ms(read.At) < ms(d.AuthorizedAt) {
+			return DispatchDecision{Action: DispatchWait}
+		}
+		switch read.Item {
+		case ItemUsable:
 			return on(DispatchBind, false, d.ItemID, "")
+		case ItemUnusable:
+			return DispatchDecision{Action: DispatchClose}
 		}
 		return DispatchDecision{Action: DispatchWait}
 	}

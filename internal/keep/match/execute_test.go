@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"slices"
 	"testing"
 	"time"
 
@@ -544,10 +545,13 @@ func TestExecuteAdoption(t *testing.T) {
 				}
 				return debrid.KeepClaim{}, false, nil
 			}
-			a.Files = func(context.Context, string, string) ([]debrid.KeepFile, error) {
+			items := []debrid.KeepItem{{ID: "item"}}
+			a.Files = func(_ context.Context, _, id string) ([]debrid.KeepFile, error) {
+				if !slices.ContainsFunc(items, func(it debrid.KeepItem) bool { return it.ID == id }) {
+					return nil, debrid.ErrListIncomplete // not on the account, or not finished
+				}
 				return []debrid.KeepFile{file(member)}, nil
 			}
-			items := []debrid.KeepItem{{ID: "item"}}
 			switch name {
 			case "pending":
 				items = nil

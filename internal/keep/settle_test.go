@@ -366,6 +366,10 @@ func TestSettleDecisionRuling(t *testing.T) {
 	charged := settleRow("charged")
 	selected := settleRow("selected")
 	recorded := settleRow("item recorded")
+	// Rows that differ from recorded in one field each.
+	notCharged, selecting, noItem, unstampedRecorded, resumeReady := recorded, recorded, recorded, recorded, recorded
+	resumeReady.State = DispatchResumeReady
+	notCharged.Charged, selecting.State, noItem.ItemID, unstampedRecorded.AuthorizedAt = false, DispatchSelecting, "", time.Time{}
 	queued := settleRow("queued")
 	unstamped := settleRow("no authorization time")
 	at := func(age time.Duration, item ItemState, id string) Reading {
@@ -437,6 +441,19 @@ func TestSettleDecisionRuling(t *testing.T) {
 		{"row item transferring", recorded, Receipt{}, Claim{}, at(atSixty, ItemTransfer, "I1"), DispatchDecision{Action: DispatchFollow, Ours: true, ItemID: "I1"}},
 		{"row item failed", recorded, Receipt{}, Claim{}, at(atSixty, ItemFailed, "I1"), DispatchDecision{Action: DispatchClose}},
 		{"row item gone", recorded, Receipt{}, Claim{}, at(atSixty, ItemAbsent, ""), DispatchDecision{Action: DispatchClose}},
+		// The adoption reading: only the row's own pending, charged item.
+		{"adoption: usable, bound", recorded, Receipt{}, Claim{}, Reading{State: ReadAdoption, At: settleAuthorized.Add(time.Second), Item: ItemUsable, ItemID: "I1"}, DispatchDecision{Action: DispatchBind, Ours: true, ItemID: "I1"}},
+		{"adoption: proven unusable, closed as a failed add", recorded, Receipt{}, Claim{}, Reading{State: ReadAdoption, At: settleAuthorized.Add(time.Second), Item: ItemUnusable, ItemID: "I1"}, DispatchDecision{Action: DispatchClose}},
+		{"adoption: another item unusable, wait", recorded, Receipt{}, Claim{}, Reading{State: ReadAdoption, At: settleAuthorized.Add(time.Second), Item: ItemUnusable, ItemID: "I2"}, DispatchDecision{Action: DispatchWait}},
+		{"adoption: unusable on a row not charged, wait", notCharged, Receipt{}, Claim{}, Reading{State: ReadAdoption, At: settleAuthorized.Add(time.Second), Item: ItemUnusable, ItemID: "I1"}, DispatchDecision{Action: DispatchWait}},
+		{"adoption: unusable on a selecting row, wait", selecting, Receipt{}, Claim{}, Reading{State: ReadAdoption, At: settleAuthorized.Add(time.Second), Item: ItemUnusable, ItemID: "I1"}, DispatchDecision{Action: DispatchWait}},
+		{"adoption: unusable where its selection was due, closed", resumeReady, Receipt{}, Claim{}, Reading{State: ReadAdoption, At: settleAuthorized.Add(time.Second), Item: ItemUnusable, ItemID: "I1"}, DispatchDecision{Action: DispatchClose}},
+		{"adoption: usable where its selection was due, wait", resumeReady, Receipt{}, Claim{}, Reading{State: ReadAdoption, At: settleAuthorized.Add(time.Second), Item: ItemUsable, ItemID: "I1"}, DispatchDecision{Action: DispatchWait}},
+		{"adoption: unusable on a row with no item, wait", noItem, Receipt{}, Claim{}, Reading{State: ReadAdoption, At: settleAuthorized.Add(time.Second), Item: ItemUnusable, ItemID: ""}, DispatchDecision{Action: DispatchWait}},
+		{"adoption: unusable on an unstamped row, wait", unstampedRecorded, Receipt{}, Claim{}, Reading{State: ReadAdoption, At: settleAuthorized.Add(time.Second), Item: ItemUnusable, ItemID: "I1"}, DispatchDecision{Action: DispatchWait}},
+		{"adoption: unusable with a receipt, wait", recorded, Receipt{Outcome: ReceiptPending, ItemID: "I1"}, Claim{}, Reading{State: ReadAdoption, At: settleAuthorized.Add(time.Second), Item: ItemUnusable, ItemID: "I1"}, DispatchDecision{Action: DispatchWait}},
+		{"adoption: unusable read before the add, wait", recorded, Receipt{}, Claim{}, Reading{State: ReadAdoption, At: settleAuthorized.Add(-time.Second), Item: ItemUnusable, ItemID: "I1"}, DispatchDecision{Action: DispatchWait}},
+		{"adoption: failed item, wait", recorded, Receipt{}, Claim{}, Reading{State: ReadAdoption, At: settleAuthorized.Add(time.Second), Item: ItemFailed, ItemID: "I1"}, DispatchDecision{Action: DispatchWait}},
 		// Receipts.
 		{"unsent receipt", d, Receipt{Outcome: ReceiptUnsent}, created, at(atSixty, ItemSelect, "I1"), DispatchDecision{Action: DispatchRelease}},
 		{"unsent receipt on a selected row: no release", selected, Receipt{Outcome: ReceiptUnsent}, Claim{}, at(atSixty, ItemSelect, "I1"), DispatchDecision{Action: DispatchResume, Ours: true, ItemID: "I1"}},

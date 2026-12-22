@@ -241,7 +241,9 @@ func (s *Store) SettleDispatch(ctx context.Context, by Settler, in Settlement, n
 		st.clock = func(context.Context) (time.Time, error) { return at, nil }
 		current := j.ID != 0 && j.KeepID == k.ID && k.Revision == j.KeepRevision && binding == j.BindingRevision
 		dec, adopt := settleRules(d, in, at, !inline, j.active() && current)
-		if in.Reading.State == ReadAdoption && (!inline || dec.Action != DispatchBind) {
+		// An adoption reading only binds its item or, proven unusable,
+		// closes its add.
+		if in.Reading.State == ReadAdoption && (!inline || dec.Action != DispatchBind && (in.Reading.Item != ItemUnusable || dec.Action != DispatchClose)) {
 			return ErrStale
 		}
 		// What happened to the send, before any rewrite below.
@@ -507,7 +509,7 @@ func settleRules(d Dispatch, in Settlement, at time.Time, recovery, canBind bool
 	// evidence without the reading does not wait.
 	byReceipt := SettleDecision(d, in.Receipt, in.Claim, Reading{}).Action != DispatchWait
 	receipt := in.Receipt.Outcome == ReceiptRejected || in.Receipt.Outcome == ReceiptFailed
-	failed := in.Reading.Item == ItemFailed && linkOf(d, in.Receipt, in.Claim, in.Reading.ItemID, in.Reading.QueueID) != LinkNone
+	failed := (in.Reading.Item == ItemFailed || in.Reading.Item == ItemUnusable) && linkOf(d, in.Receipt, in.Claim, in.Reading.ItemID, in.Reading.QueueID) != LinkNone
 	adopt := false
 	switch {
 	case dec.Action == DispatchRelease && !stamped(ms(d.AuthorizedAt)):
@@ -638,7 +640,7 @@ func attemptOutcome(dec DispatchDecision, in Settlement, d Dispatch) string {
 		return "refused"
 	case in.Reading.State == ReadLookup && in.Reading.Item == ItemNoAccount:
 		return "no-account"
-	case in.Receipt.Outcome == ReceiptFailed || in.Reading.Item == ItemFailed && linkOf(d, in.Receipt, in.Claim, in.Reading.ItemID, in.Reading.QueueID) != LinkNone:
+	case in.Receipt.Outcome == ReceiptFailed || (in.Reading.Item == ItemFailed || in.Reading.Item == ItemUnusable) && linkOf(d, in.Receipt, in.Claim, in.Reading.ItemID, in.Reading.QueueID) != LinkNone:
 		return "failed"
 	case resendable(d, in):
 		return unconfirmedMiss

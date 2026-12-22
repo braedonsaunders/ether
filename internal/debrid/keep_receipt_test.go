@@ -120,7 +120,7 @@ func (a *rdSelectAccount) serve(w http.ResponseWriter, r *http.Request) bool {
 		fmt.Fprintf(w, `[{"id":"77","hash":"%s","status":"waiting_files_selection"}]`, a.f.cur())
 	case r.URL.Path == "/torrents/info/77":
 		a.f.requests.Add(1)
-		info := rdInfo{ID: "77", Hash: a.f.cur(), Status: "waiting_files_selection", Links: []string{}}
+		info := rdInfo{ID: "77", Hash: a.f.cur(), Status: "waiting_files_selection", Files: []rdFile{}, Links: []string{}}
 		for _, f := range a.files {
 			if slices.Contains(a.chosen, strconv.Itoa(f.ID)) {
 				f.Selected = 1
@@ -239,8 +239,52 @@ func TestKeepEpisodeChooser(t *testing.T) {
 	a := newRDSelect(t, false, false, files[0].Path)
 	s := keepAll(a.f.service(nil, nil))
 	r, err := s.AcquireForKeep(t.Context(), s.active()[0].config().ID, keepAuthorized(KeepAdd{Purpose: KeepPurposeNew, Release: keepEpisode(), Download: true}))
-	if len(a.selects()) != 0 || !errors.Is(err, core.ErrWrongContent) || !r.Sent || r.Outcome != KeepFailed || r.SelectionStop != "no selectable file" || r.ItemID != "77" || a.f.removes.Load() != 0 {
+	if len(a.selects()) != 0 || !errors.Is(err, core.ErrWrongContent) || !r.Sent || r.Outcome != KeepFailed || r.SelectionStop != "" || r.ItemID != "77" || a.f.removes.Load() != 0 {
 		t.Fatalf("Keep episode add: selects %v, %d removes, receipt %+v, %v", a.selects(), a.f.removes.Load(), r, err)
+	}
+}
+
+// Files Keep's chooser refuses prove the item holds other content, at the
+// add and at a selection resumed later: the add failed and there is no
+// selection to wait for. An empty list proves nothing: the selection waits.
+func TestKeepChoiceRefusal(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		files []string
+		exact string // the file the add was made for
+		stop  string
+	}{
+		{"other files", []string{"/Show.S01E05.mkv", "/Show.S01E06.mkv"}, "", ""},
+		{"the add's own file is not in it", []string{"/Show.S01E01.mkv", "/Show.S01E02.mkv"}, "Show.S01E02.PROPER.mkv", ""},
+		{"no file listed", nil, "", "no selectable file"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rel := keepEpisode()
+			if tc.exact != "" {
+				target := *rel.Target
+				target.ExactFile = tc.exact
+				rel.Target = &target
+			}
+			a := newRDSelect(t, false, false, tc.files...)
+			s := keepAll(a.f.service(nil, nil))
+			r, err := s.AcquireForKeep(t.Context(), "account", keepAuthorized(KeepAdd{Purpose: KeepPurposeNew, Release: rel, Download: true}))
+			if err == nil || r.Outcome != KeepFailed || r.SelectionStop != tc.stop || r.ItemID != "77" {
+				t.Fatalf("at the add: %+v, %v", r, err)
+			}
+			db := store.OpenTest(t)
+			a = newRDSelect(t, true, false, tc.files...)
+			s = keepAll(a.f.service(db, nil))
+			fp := s.active()[0].accountFP()
+			insertClaim(t, db, removingClaim{id: "claim", provider: "account", kind: "realdebrid", account: fp, hash: testHash, install: claimTestInstall, itemKind: itemTorrent, item: "77"})
+			if _, err := db.ExecContext(t.Context(), `UPDATE debrid_claims SET lane='keep-add',proof='strong',origin='created' WHERE claim_id='claim'`); err != nil {
+				t.Fatal(err)
+			}
+			err = s.ResumeKeepSelection(t.Context(), "account", KeepResume{ClaimID: "claim", CredentialFP: fp, ItemID: "77", Release: rel, SelectCount: 1,
+				AllowDownload: func() bool { return true }, AuthorizeSelect: func(context.Context, KeepSelection) error { return nil }})
+			if KeepContentRefused(err) != (tc.stop == "") || KeepSelectionStop(err, false) != tc.stop || len(a.selects()) != 0 {
+				t.Fatalf("resumed: %v, stop %q, selections %v", err, KeepSelectionStop(err, false), a.selects())
+			}
+		})
 	}
 }
 

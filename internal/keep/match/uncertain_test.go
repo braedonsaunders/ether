@@ -146,6 +146,11 @@ func TestUncertainAddRule(t *testing.T) {
 			s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
 				return rankedRows(tc.candidates), nil
 			}
+			a := s.Inventories(ctx)[0]
+			a.Files = func(context.Context, string, string) ([]debrid.KeepFile, error) {
+				return nil, debrid.ErrListIncomplete // no item here has finished
+			}
+			s.Inventories = func(context.Context) []debrid.KeepInventory { return []debrid.KeepInventory{a} }
 			var sends []string
 			s.Add = func(ctx context.Context, id string, q debrid.KeepAdd) (debrid.KeepReceipt, error) {
 				// Nothing is sent while an add of the title is open.

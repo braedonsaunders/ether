@@ -199,11 +199,12 @@ func TestPickAddsSwitchedOn(t *testing.T) {
 
 // A release gone from the search while the pick's own add is still open
 // is never a failure: a confirmed item on the account is bound as the
-// pick, an unconfirmed one keeps waiting.
+// pick, an unconfirmed one keeps waiting. A finished item whose files are
+// not the title ends the add as a failed one (TestFollowedAddUnusableContent).
 func TestPickGoneWithOpenAdd(t *testing.T) {
-	for _, tc := range []struct{ arrived, private bool }{{false, false}, {true, false}, {true, true}} {
+	for _, tc := range []struct{ arrived, private, unusable bool }{{false, false, false}, {true, false, false}, {true, true, false}, {true, false, true}} {
 		arrived := tc.arrived
-		t.Run(fmt.Sprint("arrived ", arrived, " private ", tc.private), func(t *testing.T) {
+		t.Run(fmt.Sprint("arrived ", arrived, " private ", tc.private, " unusable ", tc.unusable), func(t *testing.T) {
 			ctx := t.Context()
 			s, j := execution(t)
 			rows, picked := pickRows()
@@ -232,14 +233,31 @@ func TestPickGoneWithOpenAdd(t *testing.T) {
 					if !core.KeptBackground(ctx) {
 						t.Error("recovery read without the Keep background mark")
 					}
+					if tc.unusable {
+						return []debrid.KeepFile{{Path: "Signal.S01E05.mkv", Size: 1000000000, Selected: true}}, nil
+					}
 					return files(ctx, h, id)
 				}
+				s.Inventories = func(context.Context) []debrid.KeepInventory { return []debrid.KeepInventory{a} }
+			} else {
+				a := s.Inventories(ctx)[0]
+				a.Files = func(context.Context, string, string) ([]debrid.KeepFile, error) { return nil, debrid.ErrListIncomplete }
 				s.Inventories = func(context.Context) []debrid.KeepInventory { return []debrid.KeepInventory{a} }
 			}
 			j = leaseJob(t, s, j)
 			r := s.NewPass().Run(ctx, j)
 			if r.Release != nil {
 				defer r.Release()
+			}
+			if tc.unusable {
+				if r.Settle == nil {
+					t.Fatalf("unusable: %+v", r)
+				}
+				j = settle(t, s, j, r)
+				if open := must(s.Store.TitleDispatches(ctx, j.KeepID, j.TitleKey)); len(open) != 0 || !keep.Spent(j.Attempts, picked.ID) || j.Reason != keep.ReasonPicked {
+					t.Fatalf("unusable: open %+v, job %+v", open, j)
+				}
+				return
 			}
 			if arrived {
 				if r.Verdict != runner.Matched {

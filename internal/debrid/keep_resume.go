@@ -56,6 +56,22 @@ func KeepSelectionStop(err error, sent bool) string {
 	return ""
 }
 
+// keepChoiceRefused is why Keep's chooser took no file of a waiting item. A
+// list of files it refuses proves the item holds other content: the add has
+// failed (KeepContentRefused) and there is no selection to wait for. An
+// empty list proves nothing, so the selection stops and waits.
+func keepChoiceRefused(files []File) error {
+	if len(files) == 0 {
+		return errKeepNoSelection
+	}
+	return errKeepNotChosen
+}
+
+// KeepContentRefused reports that a resumed selection found other content:
+// Keep's chooser refused the item's own files. A provider's refusal of the
+// selection and a missing permission are never this.
+func KeepContentRefused(err error) bool { return errors.Is(err, errKeepNotChosen) }
+
 // ResumeKeepSelection sends only a missing file selection. Reconciliation
 // can follow another installation's claim, but only the creating installation
 // may select. The caller records each attempt before it leaves.
@@ -122,12 +138,9 @@ func (s *Service) ResumeKeepSelection(ctx context.Context, providerID string, q 
 		return errKeepSelectOwner
 	}
 	files := rdFiles(info)
-	if len(files) == 0 {
-		return ErrListIncomplete
-	}
 	chosen, err := chooseKeepReleaseFile(files, q.Release)
 	if err != nil {
-		return fmt.Errorf("%w: %w", errKeepNoSelection, err)
+		return fmt.Errorf("%w: %w", keepChoiceRefused(files), err)
 	}
 	send := func(ids string) error {
 		var sent bool

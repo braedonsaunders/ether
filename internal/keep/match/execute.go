@@ -2,6 +2,7 @@ package match
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"log/slog"
@@ -39,9 +40,9 @@ func (p *pass) execute(ctx context.Context, j keep.Job, t *core.Title, d decisio
 		return runner.Result{Err: err}
 	}
 	if len(open) != 0 {
-		// BeginDispatch admits at most one open add per title of a keep.
-		o := open[0]
-		if o.Downloading(j.ID) {
+		// BeginDispatch admits at most one open add per title of a keep. A
+		// finished one of this job was decided before the search (ownAdd).
+		if open[0].Downloading(j.ID) {
 			r.Verdict = runner.Downloading
 			return r
 		}
@@ -152,6 +153,84 @@ func (p *pass) execute(ctx context.Context, j keep.Job, t *core.Title, d decisio
 	return r
 }
 
+// ownAdd decides this job's own followed add o from its own item, before
+// any cached decision or search: a finished item is read by its id on the
+// account the add went to, listed or not, and its files are judged against
+// the title and the release and target the add recorded. Files adoption can
+// bind give the decision Run adopts through o. Files it never can (unusable)
+// end the add: closed as failed, charged, its release spent, the item left
+// on the account, as an answer with such files does (the removal gate keeps
+// a failed trial). Anything else is not decided here (false): the item is
+// not finished or not readable now, the add is not charged or names no
+// item, or it is not the job's pick; reconciliation follows it. A search
+// can neither hide the item nor put another release in its place.
+func (p *pass) ownAdd(ctx context.Context, j keep.Job, o keep.Dispatch, prior Resume, picked bool, now time.Time) (decision, bool) {
+	if o.JobID != j.ID || o.State != keep.DispatchPending || !o.Charged || o.ItemID == "" || p.Claim == nil || picked && !prior.dispatched(o) {
+		return decision{}, false
+	}
+	rel := core.Release{Protocol: core.ProtocolTorrent, ID: o.ReleaseID, Name: o.ReleaseName, Size: o.ReleaseSize, InfoHash: o.ContentKey, Private: o.Private}
+	if picked {
+		rel.IndexerID, rel.Private = prior.Source, o.Private || prior.Private
+	}
+	if o.Target != "" && json.Unmarshal([]byte(o.Target), &rel.Target) != nil {
+		return decision{}, false
+	}
+	t, err := p.Title(ctx, j.TitleKey)
+	if err != nil || t == nil || t.Key != j.TitleKey || t.IsFutureRelease(now) {
+		return decision{}, false // Run reports it
+	}
+	if !p.loaded || len(p.reload) > 0 {
+		if p.load(ctx, now) != nil {
+			return decision{}, false
+		}
+	}
+	i := slices.IndexFunc(p.accounts, func(a debrid.KeepInventory) bool {
+		return a.ProviderID == o.ProviderID && a.Fingerprint == o.AccountFP && a.CredentialFP == o.CredentialFP
+	})
+	// A pass that read its accounts before the add was authorized cannot
+	// settle it.
+	if i < 0 || p.readAt.Before(o.AuthorizedAt) {
+		return decision{}, false
+	}
+	a := p.accounts[i]
+	if slices.ContainsFunc(a.Items[o.ContentKey], func(it debrid.KeepItem) bool { return it.ID == o.ItemID && it.Pending }) {
+		return decision{}, false
+	}
+	// The detail read answers only for this item, with this content,
+	// finished.
+	budget := probes{left: 1, prefix: sha256.New()}
+	budget.candidate(rel, nil)
+	files, err := p.files(ctx, a, o.ContentKey, o.ItemID, &budget)
+	if err != nil || !current(p.accounts) {
+		return decision{}, false
+	}
+	d := decision{uncached: true}
+	if d.addItem(t, rel, a, o.ItemID, files, now) {
+		if p.describe(ctx, &d, rel, files, now) != nil {
+			return decision{}, false
+		}
+		if picked {
+			d.binding.BoundBy = keep.BoundByPick
+		}
+		d.result = runner.Result{Verdict: runner.Matched, Coverage: j.Coverage, PickPrivate: picked && rel.Private,
+			Attempts: []keep.Attempt{{ReleaseID: rel.ID, Outcome: "matched"}}}
+		return d, true
+	}
+	if !unusable(t, rel, files) {
+		return decision{}, false
+	}
+	c, found, err := p.Claim(ctx, o.ClaimID, o.InstallID, o.ProviderID, o.CredentialFP, o.ContentKey)
+	if err != nil {
+		return decision{result: runner.Result{Err: err}}, true
+	}
+	in := &keep.Settlement{DispatchID: o.ID, Reading: keep.Reading{State: keep.ReadAdoption, At: p.readAt, Item: keep.ItemUnusable, ItemID: o.ItemID}}
+	if found {
+		in.Claim = claimEvidence(c)
+	}
+	d.result = runner.Result{Settle: in, Coverage: j.Coverage}
+	return d, true
+}
+
 func (p *pass) send(ctx context.Context, j keep.Job, a debrid.KeepInventory, rel core.Release, search *keep.HistorySearch) (debrid.KeepReceipt, keep.Dispatch, error) {
 	ctx, cancel := context.WithTimeout(ctx, core.DebridProviderTimeout)
 	defer cancel()
@@ -251,6 +330,16 @@ func (p *pass) resume(ctx context.Context, j keep.Job, d keep.Dispatch) runner.R
 	})
 	if sent && p.loaded {
 		p.changed(d.AccountFP)
+	}
+	if debrid.KeepContentRefused(r.Err) {
+		// The item holds other content: the add ends as it would have at its
+		// answer.
+		at, err := p.Store.DatabaseTime(ctx)
+		if err != nil {
+			return runner.Result{Err: err}
+		}
+		r.Err, r.Settle = nil, &keep.Settlement{DispatchID: d.ID, Reading: keep.Reading{State: keep.ReadAdoption, At: at, Item: keep.ItemUnusable, ItemID: d.ItemID}}
+		return r
 	}
 	if reason := debrid.KeepSelectionStop(r.Err, sent); reason != "" {
 		return stop(reason)
