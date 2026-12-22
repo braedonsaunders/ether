@@ -151,6 +151,7 @@ func (s Service) confirmLoss(ctx context.Context, p Principal, set string, froze
 		if err := changed(tx.ExecContext(ctx, `DELETE FROM keep_account_freezes WHERE account_fp=? AND frozen_at=?`, fp, f.at)); err != nil {
 			return err
 		}
+		st.tellList()
 		now, err := st.DatabaseTime(ctx)
 		if err != nil {
 			return err

@@ -66,6 +66,11 @@ type TitleRow struct {
 	// a note.
 	OpenFailed   string
 	OpenFailedAt time.Time
+	// Warning is what the title gives the owner to see to, whatever its
+	// state (a Ready title can have one), and WarningAt since when; empty
+	// without one (warn).
+	Warning   string
+	WarningAt time.Time
 }
 
 // ErrPending is a read whose index or backfill an upgrade is still building.
@@ -204,7 +209,12 @@ func (s *Store) readPage(ctx context.Context, p *Page, after int64, n int, e Evi
 	if err = s.readReasons(ctx, p, pageRange, first, last, first, last); err != nil {
 		return err
 	}
-	rows, batches, err := s.readRows(ctx, e, ` WHERE b.keep_id`+strings.Replace(pageRange, "keep_id", "b.keep_id", 1), first, last, first, last)
+	return s.readPageRows(ctx, p, e, ` WHERE b.keep_id`+strings.Replace(pageRange, "keep_id", "b.keep_id", 1), first, last, first, last)
+}
+
+// readPageRows reads the rows of the page's keeps where (readRows) selects.
+func (s *Store) readPageRows(ctx context.Context, p *Page, e Evidence, where string, args ...any) error {
+	rows, batches, err := s.readRows(ctx, e, where, args...)
 	if err != nil {
 		return err
 	}
@@ -398,11 +408,31 @@ func (s *Store) readRows(ctx context.Context, e Evidence, where string, args ...
 			in.Routes = append(in.Routes, FileRoute{Status: r.Status, Covers: r.Selection.Covers(b.FilePath)})
 		}
 		row.Active, in.Job = jobOutcome(latest[key{b.KeepID, b.TitleKey}], b.Revision)
+		row.warn(latest[key{b.KeepID, b.TitleKey}], in.Job)
 		row.Pick = pickSummary(latest[key{b.KeepID, b.TitleKey}], b.Revision)
 		row.State = StateOf(in)
 		out = append(out, row)
 	}
 	return out, batches, nil
+}
+
+// warn sets what the title gives the owner to see to, by the rule of
+// job_need (fillNeeds): its job's end, else a hand pick that did not open.
+func (r *TitleRow) warn(j *Job, out JobOutcome) {
+	switch out {
+	case JobExhausted:
+		r.Warning = needNames[NeedNothingAdded]
+	case JobWaitedTooLong:
+		r.Warning = needNames[NeedAccountFullPaused]
+	case JobSelectionStopped:
+		r.Warning = needNames[NeedSelectFiles]
+	default:
+		if r.OpenFailed != "" && r.BoundBy == BoundByPick {
+			r.Warning, r.WarningAt = string(needOpenFailed), r.OpenFailedAt
+		}
+		return
+	}
+	r.WarningAt = j.UpdatedAt
 }
 
 // needSeed fills job_need for existing bindings after both indexes exist;
@@ -478,6 +508,9 @@ func (s *Store) CheckNeeds(ctx context.Context, cursor string) (next string, don
 // transaction of the last write that can change it: after the jobs, before
 // the leadership row.
 func (s *Store) refreshNeeds(ctx context.Context, where string, args ...any) error {
+	if id, ok := args[0].(int64); ok && where == oneBinding {
+		s.touchKeep(id)
+	}
 	return fillNeeds(ctx, s.db, store.DialectOf(s.pool), func() (bool, error) { return s.applied(ctx, "keep", 18, 19) },
 		func() (bool, error) { return s.applied(ctx, "keep", 23) }, where, args...)
 }

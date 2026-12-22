@@ -257,10 +257,17 @@ type changeHook struct {
 	// listener was added is never taken for a caller's. Store.tx removes
 	// it on every path.
 	owned map[*sql.Tx]*txEvidence
+	// accounts reads the configuration for keep_list (IndexList).
+	accounts func() ListAccounts
+	// The list hooks hear of commits that touched kept titles, and of those
+	// that left their rows of keep_list to a full read.
+	listLocal []*func()
+	listLeft  []*func()
 }
 
 type txEvidence struct {
 	keys []string
+	list listMarks
 }
 
 // NewStore is a Store on db. now may be nil (time.Now).
@@ -382,13 +389,15 @@ func (s *Store) evidence(ctx context.Context, q querier, keys ...string) error {
 }
 
 // begin starts collecting the evidence of a transaction Store.tx owns.
-func (h *changeHook) begin(tx *sql.Tx) {
+func (h *changeHook) begin(tx *sql.Tx, list listMarks) *txEvidence {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.owned == nil {
 		h.owned = map[*sql.Tx]*txEvidence{}
 	}
-	h.owned[tx] = &txEvidence{}
+	p := &txEvidence{list: list}
+	h.owned[tx] = p
+	return p
 }
 
 // end stops collecting the transaction's evidence.
@@ -621,7 +630,7 @@ VALUES(?,?,?,?,?,?,1,?,?) ON CONFLICT(title_key,scope,slot) DO UPDATE SET slot=e
 			}
 		}
 		out = got
-		if err := insertReason(ctx, tx, got.ID, r, now); err != nil {
+		if err := s.insertReason(ctx, tx, got.ID, r, now); err != nil {
 			return err
 		}
 		if err := s.evidence(ctx, tx, EvidenceKeep(got.ID)); err != nil {
@@ -654,13 +663,17 @@ func (s *Store) addExisting(ctx context.Context, k Keep, r Reason) (Keep, error)
 		if err != nil {
 			return err
 		}
-		return insertReason(ctx, tx, existing.ID, r, ms(s.now()))
+		return s.insertReason(ctx, tx, existing.ID, r, ms(s.now()))
 	})
 	return existing, err
 }
 
-func insertReason(ctx context.Context, tx *sql.Tx, id int64, r Reason, now int64) error {
-	_, err := tx.ExecContext(ctx, `INSERT INTO keep_reasons(keep_id,reason,source,created_at) VALUES(?,?,?,?) ON CONFLICT DO NOTHING`, id, r.Reason, r.Source, now)
+func (s *Store) insertReason(ctx context.Context, tx *sql.Tx, id int64, r Reason, now int64) error {
+	err := changed(tx.ExecContext(ctx, `INSERT INTO keep_reasons(keep_id,reason,source,created_at) VALUES(?,?,?,?) ON CONFLICT DO NOTHING`, id, r.Reason, r.Source, now))
+	if errors.Is(err, ErrStale) {
+		return nil // they keep it already
+	}
+	s.WithTx(tx).tellList()
 	return err
 }
 
@@ -707,6 +720,7 @@ func (s *Store) removeReason(ctx context.Context, id int64, r Reason) (removed, 
 			return err
 		}
 		if left > 0 {
+			s.WithTx(tx).tellList()
 			return nil
 		}
 		// Lock the rows the cascade will visit before locking any hold.
@@ -940,17 +954,23 @@ func (s *Store) tx(ctx context.Context, fn func(*sql.Tx) error) error {
 	if tx, ok := s.db.(*sql.Tx); ok {
 		return fn(tx)
 	}
+	// Read before the transaction holds a lock of the database.
+	list := listMarks{keeps: map[int64]bool{}, holds: map[int64]bool{}}
+	list.accounts, list.on = s.listAccounts()
 	tx, err := s.pool.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	s.changes.begin(tx)
+	owned := s.changes.begin(tx, list)
 	defer s.changes.end(tx)
 	if err := fn(tx); err != nil {
 		return err
 	}
 	keys := s.changes.peek(tx)
+	if err := s.WithTx(tx).listFlush(ctx, &owned.list, keys); err != nil {
+		return err
+	}
 	if len(keys) > 0 {
 		if err := s.changes.publishEvidence(ctx, tx, keys); err != nil {
 			return err
@@ -966,6 +986,7 @@ func (s *Store) tx(ctx context.Context, fn func(*sql.Tx) error) error {
 	if len(keys) > 0 {
 		s.changes.applyEvidence(ctx, keys)
 	}
+	s.changes.applyList(&owned.list)
 	return err
 }
 

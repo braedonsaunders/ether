@@ -1,8 +1,10 @@
 package app
 
 import (
+	"cmp"
 	"context"
 	"errors"
+	"slices"
 	"sync/atomic"
 	"time"
 
@@ -21,6 +23,7 @@ import (
 // references. Only a full server runs the leader loop.
 func (a *App) initKeep(installID string) {
 	store := keep.NewStore(a.db, nil)
+	store.IndexList(a.keptAccounts)
 	if a.keepMirror != nil {
 		// Before any writer can commit: no change goes unheard.
 		bus, tp, _ := a.keepBus()
@@ -114,6 +117,25 @@ func (a *App) keptNotes() func(context.Context) {
 		return nil
 	}
 	return func(ctx context.Context) { n.Run(ctx, s) }
+}
+
+// keptAccounts is what the kept list's index reads of the configuration.
+// Without the debrid service no account is known, which is not the same as
+// having none.
+func (a *App) keptAccounts() keep.ListAccounts {
+	var out keep.ListAccounts
+	if a.debrid == nil {
+		return out
+	}
+	out.Configured = a.debrid.KeepCredentials()
+	providers := slices.Clone(a.cfg.Read().Debrid.Providers)
+	slices.SortStableFunc(providers, func(a, b config.DebridProvider) int { return cmp.Compare(a.Priority, b.Priority) })
+	for _, p := range providers {
+		info, _ := debrid.LookupKind(p.Kind)
+		out.Services = append(out.Services, keep.ListService{ProviderID: p.ID, Label: info.Label})
+	}
+	out.Services = append(out.Services, keep.ListService{ProviderID: "usenet", Label: "Usenet"})
+	return out
 }
 
 // startKeptReaders starts, on a specialist node that serves Play, its own

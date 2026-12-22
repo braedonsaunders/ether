@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/debrid"
 	"github.com/braedonsaunders/ether/internal/keep"
@@ -62,6 +63,17 @@ func TestKeepStartup(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
+	// That read also built the kept list, with the catalogue's own tables.
+	for {
+		list, err := kept.Query(ctx, keep.Principal{Owner: true}, keep.ListQuery{}, 1, 10, keep.Evidence{Configured: kept.Configured()})
+		if err == nil && list.Total == 1 && len(list.Keeps) == 1 {
+			break
+		}
+		if err != nil && !errors.Is(err, keep.ErrPending) || time.Now().After(deadline) {
+			t.Fatalf("the kept list: %+v, %v", list, err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 	stop()
 	<-done
 	if st, ok := a.keepStatus(ctx).(map[string]any); !ok || st["ready"] == nil {
@@ -104,5 +116,31 @@ func TestKeepProtectionPendingIndex(t *testing.T) {
 		if held, err := a.keepProtected(ctx, item); held || err != nil {
 			t.Errorf("kept after keep/%d: %v", version, err)
 		}
+	}
+}
+
+// Copies are shown on the first service in the order Ether uses them; without
+// the debrid service no account is known, rather than none configured.
+func TestKeptAccounts(t *testing.T) {
+	a, err := New(t.Context(), Options{DataDir: t.TempDir(), plextvHTTP: &http.Client{Transport: fakePlexTVTransport{}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	if err := a.cfg.Update(func(c *config.Config) error {
+		c.Debrid.Providers = []config.DebridProvider{{ID: "later", Kind: config.DebridRealDebrid, APIKey: "k", Priority: 2}, {ID: "first", Kind: config.DebridAllDebrid, APIKey: "k", Priority: 1}}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	got := a.keptAccounts()
+	if len(got.Services) != 3 || got.Services[0].ProviderID != "first" || got.Services[1].ProviderID != "later" || got.Services[2].ProviderID != "usenet" || got.Configured == nil {
+		t.Fatalf("%+v", got)
+	}
+	service := a.debrid
+	a.debrid = nil
+	defer func() { a.debrid = service }()
+	if got := a.keptAccounts(); got.Configured != nil {
+		t.Fatalf("%+v", got)
 	}
 }

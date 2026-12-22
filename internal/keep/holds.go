@@ -94,6 +94,7 @@ ON CONFLICT(protocol,content_key) DO UPDATE SET
 		if err != nil {
 			return err
 		}
+		s.WithTx(tx).touchHold(got.ID) // its name and size
 		out, err = rememberSelections(ctx, tx, got, h.Selections)
 		return err
 	})

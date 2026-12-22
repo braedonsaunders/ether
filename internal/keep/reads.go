@@ -401,7 +401,9 @@ func (s *Store) applyRead(ctx context.Context, a ReadStart, c readChanges, now t
 		if err != nil && err != ErrStale {
 			return false, err
 		}
-		notice = err == nil
+		if notice = err == nil; notice {
+			s.tellList()
+		}
 		c.second = nil
 	} else if c.unresolved {
 		// A low share cannot release a freeze until every hold resolves.
@@ -424,6 +426,7 @@ func (s *Store) applyRead(ctx context.Context, a ReadStart, c readChanges, now t
 				return false, err
 			}
 			c.first, c.second = nil, nil
+			s.tellList()
 		}
 	}
 	write := func(group []readRoute, set string, args ...any) error {

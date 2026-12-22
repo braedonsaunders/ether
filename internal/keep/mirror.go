@@ -93,7 +93,11 @@ type mirrorEntry struct {
 // mirrorSnap is an immutable record: entries and the cells of the keys
 // they use. Only cells and sealed change after it is published.
 type mirrorSnap struct {
-	entries    map[heldKey]*mirrorEntry
+	entries map[heldKey]*mirrorEntry
+	// others are the titles that are not Ready, with the same cells. They
+	// answer nothing: a pin or vault change that can make one Ready, or
+	// move it on the kept list, has its keep read again.
+	others     map[heldKey]*mirrorEntry
 	keepCells  map[int64]*markCell
 	holdCells  map[int64]*markCell
 	titleCells map[core.RatingKey]*markCell
@@ -129,12 +133,13 @@ type snapBuilder struct {
 }
 
 func newBuilder(old *mirrorSnap, keyed bool) *snapBuilder {
-	b := &snapBuilder{old: old, isNew: map[*markCell]bool{}, next: &mirrorSnap{entries: map[heldKey]*mirrorEntry{},
+	b := &snapBuilder{old: old, isNew: map[*markCell]bool{}, next: &mirrorSnap{entries: map[heldKey]*mirrorEntry{}, others: map[heldKey]*mirrorEntry{},
 		keepCells: map[int64]*markCell{}, holdCells: map[int64]*markCell{}, titleCells: map[core.RatingKey]*markCell{}, vaultCells: map[string]*markCell{}}}
 	if keyed && old != nil {
 		// A keyed read changes a few keeps: the rest, and every cell
 		// (some may go unused until the next full read), carry over.
 		b.next.entries = maps.Clone(old.entries)
+		b.next.others = maps.Clone(old.others)
 		b.next.keepCells = maps.Clone(old.keepCells)
 		b.next.holdCells = maps.Clone(old.holdCells)
 		b.next.titleCells = maps.Clone(old.titleCells)
@@ -161,15 +166,17 @@ func cellOf[K comparable](b *snapBuilder, next map[K]*markCell, old func(*mirror
 	return c
 }
 
-// add adds the keep's Auto-slot rows the page calls Ready, read at seq;
+// add adds the keep's Auto-slot rows, those the page calls Ready to be
+// answered, read at seq;
 // configured is the credential map the page read them with.
 func (b *snapBuilder) add(k Entry, configured map[string]string, seq uint64) {
 	if k.Slot != AutoSlot {
 		return
 	}
 	for _, row := range k.Rows {
+		to := b.next.entries
 		if row.State.Kind != Ready {
-			continue
+			to = b.next.others
 		}
 		h := Held{KeepID: k.ID, KeepRevision: k.Revision, BindingRevision: row.Revision, TitleKey: row.TitleKey, Slot: k.Slot, Profile: k.Profile,
 			HoldID: row.HoldID, ReleaseID: row.ReleaseID, VaultKey: row.Hold.VaultKey, InfoHash: row.Hold.ContentKey,
@@ -190,7 +197,7 @@ func (b *snapBuilder) add(k Entry, configured map[string]string, seq uint64) {
 		for _, c := range e.cells {
 			e.fresh = e.fresh || c != nil && b.isNew[c]
 		}
-		b.next.entries[heldKey{row.TitleKey, k.Slot}] = e
+		to[heldKey{row.TitleKey, k.Slot}] = e
 		b.next.added = append(b.next.added, e)
 	}
 }
@@ -260,6 +267,7 @@ type Mirror struct {
 	// own heal, which reads the bus state inside it. Never taken on Play.
 	busMu sync.Mutex
 
+	list   *listWorker // the kept list's index, told of every read
 	kick   chan struct{}
 	once   sync.Once
 	origin string
@@ -290,6 +298,7 @@ type mirrorSeams struct {
 func (m *Mirror) init() {
 	m.once.Do(func() {
 		m.kick = make(chan struct{}, 1)
+		m.list = newListWorker()
 		if m.now == nil {
 			m.now = time.Now
 		}
@@ -474,9 +483,10 @@ func (m *Mirror) idleEmpty() bool {
 
 // hint marks a pin or vault key without a lock or an allocation. A key the
 // record holds makes its entries miss, and the worker reads their keeps
-// again. A key it does not hold matters only to a read under way (marked
-// through unknown); otherwise it could only make a title Ready, which waits
-// for that keep's next change or the hourly read.
+// again; every kept title's keys are held, Ready or not. A key it does not
+// hold matters only to a read under way (marked through unknown), or to a
+// title that is not bound to what it names yet, whose binding is a change
+// of its own.
 func (m *Mirror) hint(find func(*mirrorSnap) *markCell) {
 	if m.markCell(m.seq.Add(1), find) {
 		m.hinted.Store(true)
@@ -541,6 +551,11 @@ func (m *Mirror) timer(d time.Duration) (<-chan time.Time, func() bool) {
 func (m *Mirror) Run(ctx context.Context, s *Store, bus clusterbus.Bus, connected func() bool) {
 	m.init()
 	defer m.listen(bus, connected)()
+	var list sync.WaitGroup
+	defer list.Wait()
+	ctx, stop := context.WithCancel(ctx)
+	defer stop()
+	list.Go(func() { m.list.run(ctx, s, m.Log) })
 	m.needFull.Store(true)
 	var retry <-chan time.Time
 	for {
@@ -727,7 +742,7 @@ func (m *Mirror) heal(connected func() bool) {
 // queued by its writer, or is a pin or vault change, which repairs all).
 func (m *Mirror) repair(s *mirrorSnap) {
 	if s != nil {
-		m.repairEntries(s, maps.Values(s.entries))
+		m.repairEntries(s, s.all())
 	}
 }
 
@@ -762,6 +777,7 @@ func (m *Mirror) repairEntries(s *mirrorSnap, entries iter.Seq[*mirrorEntry]) {
 // change heard during the read for keys no record held, then it is sealed.
 // A failed read puts its work back.
 func (m *Mirror) reload(ctx context.Context, s *Store) (full bool, err error) {
+	m.init()
 	m.reading.Store(true)
 	defer m.reading.Store(false)
 	if m.seams != nil && m.seams.before != nil {
@@ -781,8 +797,9 @@ func (m *Mirror) reload(ctx context.Context, s *Store) (full bool, err error) {
 		}
 	}
 	var next *mirrorSnap
+	var read []int64 // the keeps a keyed read read again, or found gone
 	if !full {
-		next, full, err = m.readKeyed(ctx, s, old, keys, e, seq)
+		next, read, full, err = m.readKeyed(ctx, s, old, keys, e, seq)
 	}
 	if full && err == nil {
 		next, err = m.readAll(ctx, s, old, e, seq)
@@ -823,6 +840,8 @@ func (m *Mirror) reload(ctx context.Context, s *Store) (full bool, err error) {
 	}
 	m.qmu.Unlock()
 	m.repairEntries(next, slices.Values(next.added))
+	// Play has its record. The list follows on its own.
+	m.list.hear(full, read...)
 	if m.AfterRead != nil {
 		m.AfterRead(ctx)
 	}
@@ -868,7 +887,7 @@ func anyKeep(ctx context.Context, q querier) (bool, error) {
 // readKeyed reads again, in one snapshot, the keeps the keys name: those
 // of the entries they name now, and those the database binds to them. Too
 // many keeps reads everything instead (full).
-func (m *Mirror) readKeyed(ctx context.Context, s *Store, old *mirrorSnap, keys []string, e Evidence, seq uint64) (next *mirrorSnap, full bool, err error) {
+func (m *Mirror) readKeyed(ctx context.Context, s *Store, old *mirrorSnap, keys []string, e Evidence, seq uint64) (next *mirrorSnap, read []int64, full bool, err error) {
 	ids := map[int64]bool{}
 	named := map[string]bool{}
 	holds, titles, vaults := map[int64]bool{}, map[core.RatingKey]bool{}, map[string]bool{}
@@ -889,13 +908,13 @@ func (m *Mirror) readKeyed(ctx context.Context, s *Store, old *mirrorSnap, keys 
 	}
 	// The keeps of the entries the keys name now.
 	if len(holds)+len(titles)+len(vaults) > 0 {
-		for _, en := range old.entries {
+		for en := range old.all() {
 			if h := en.held; holds[h.HoldID] || titles[h.TitleKey] || h.VaultKey != "" && vaults[h.VaultKey] {
 				ids[h.KeepID] = true
 			}
 		}
 	}
-	var read []Entry
+	var found []Entry
 	var keeps bool
 	err = s.snapshot(ctx, func(st *Store) error {
 		for k := range named {
@@ -954,13 +973,13 @@ func (m *Mirror) readKeyed(ctx context.Context, s *Store, old *mirrorSnap, keys 
 			// A show keep is not on the page: the next title keep is
 			// read instead, and is not this one.
 			if len(page.Keeps) == 1 && page.Keeps[0].ID == id {
-				read = append(read, page.Keeps[0])
+				found = append(found, page.Keeps[0])
 			}
 		}
 		// A keep read, or a held one not read again, is a keep. Else
 		// perhaps the last one went: ask, so the record idles.
-		keeps = len(read) > 0
-		for _, en := range old.entries {
+		keeps = len(found) > 0
+		for en := range old.all() {
 			keeps = keeps || !ids[en.held.KeepID]
 		}
 		if !keeps {
@@ -971,26 +990,25 @@ func (m *Mirror) readKeyed(ctx context.Context, s *Store, old *mirrorSnap, keys 
 		return nil
 	})
 	if err != nil || full {
-		return nil, full, err
+		return nil, nil, full, err
 	}
+	read = slices.Collect(maps.Keys(ids))
 	b := newBuilder(old, true)
-	for k, en := range b.next.entries {
-		if ids[en.held.KeepID] {
-			delete(b.next.entries, k)
-		}
+	for _, held := range []map[heldKey]*mirrorEntry{b.next.entries, b.next.others} {
+		maps.DeleteFunc(held, func(_ heldKey, en *mirrorEntry) bool { return ids[en.held.KeepID] })
 	}
-	for _, k := range read {
+	for _, k := range found {
 		b.add(k, e.Configured, seq)
 	}
 	b.next.keeps = keeps
-	if len(b.next.entries) == 0 {
-		// Nothing held: no cell can matter (a key held again later gets
+	if len(b.next.entries)+len(b.next.others) == 0 {
+		// Nothing kept: no cell can matter (a key held again later gets
 		// a new cell, raised to unknown if it was marked during its read).
 		next := newBuilder(nil, false).next
 		next.fullSeq, next.keeps = b.next.fullSeq, keeps
-		return next, false, nil
+		return next, read, false, nil
 	}
-	return b.next, false, nil
+	return b.next, read, false, nil
 }
 
 // cellCount is the number of cells the record keeps.
@@ -998,11 +1016,24 @@ func (s *mirrorSnap) cellCount() int {
 	return len(s.keepCells) + len(s.holdCells) + len(s.titleCells) + len(s.vaultCells)
 }
 
+// all are the entries of every kept title, Ready or not.
+func (s *mirrorSnap) all() iter.Seq[*mirrorEntry] {
+	return func(yield func(*mirrorEntry) bool) {
+		for _, m := range []map[heldKey]*mirrorEntry{s.entries, s.others} {
+			for _, e := range m {
+				if !yield(e) {
+					return
+				}
+			}
+		}
+	}
+}
+
 // overgrown reports that keyed reads left more cells than the entries can
 // use (four each) by more than one keyed read's worth: the next read is a
 // full one, which keeps only the cells of what is held.
 func (s *mirrorSnap) overgrown() bool {
-	return s.cellCount() > 4*len(s.entries)+mirrorKeyedLimit
+	return s.cellCount() > 4*(len(s.entries)+len(s.others))+mirrorKeyedLimit
 }
 
 // MirrorTopic carries Ready evidence keys between nodes.
@@ -1033,7 +1064,8 @@ func (m *Mirror) Attach(s *Store, bus clusterbus.Bus, tp TxPublisher) (detach fu
 		}
 		return clusterbus.Tag(m.origin, []byte(joined))
 	}
-	var stops []func()
+	// A write of the kept list that a full read of it must follow.
+	stops := []func(){s.onListLeft(func() { m.list.hear(true) })}
 	switch {
 	case tp != nil:
 		stops = append(stops, s.OnEvidenceTx(func(ctx context.Context, tx *sql.Tx, keys []string) error {
