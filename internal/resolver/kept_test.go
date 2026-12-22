@@ -143,6 +143,11 @@ type keptWorld struct {
 	title *core.Title
 	late  bool         // a kept open has no time left
 	opens atomic.Int32 // FetchHeld calls
+	heard []int32      // for each open Play told of, the FetchHeld calls before it
+	// notes are the outcomes Play handed over, the reason or "" for a copy
+	// that opened, with the binding revision they name.
+	notesMu sync.Mutex
+	notes   []string
 }
 
 // pause pauses the first account: it refuses the key once, to a kept stream
@@ -179,6 +184,12 @@ func (w *keptWorld) added() []int {
 		n = append(n, w.rd2.adds())
 	}
 	return n
+}
+
+func (w *keptWorld) handed() []string {
+	w.notesMu.Lock()
+	defer w.notesMu.Unlock()
+	return slices.Clone(w.notes)
 }
 
 type keptSetup struct {
@@ -273,6 +284,14 @@ func (w *keptWorld) resolver(record *keep.Held, inner core.Indexer, more ...func
 		held := *record
 		opts.KeptCopy = func(k core.RatingKey) (keep.Held, bool) { return held, k == held.TitleKey }
 		opts.KeptCredentials = w.svc.KeepCredentials
+		opts.KeptOpen = func(h keep.Held) func(string) {
+			w.heard = append(w.heard, w.opens.Load())
+			return func(reason string) {
+				w.notesMu.Lock()
+				w.notes = append(w.notes, fmt.Sprintf("%d/%d:%s", h.KeepID, h.BindingRevision, reason))
+				w.notesMu.Unlock()
+			}
+		}
 		fetch := debrid.NewIndexer(failingIndexer{w.t}, w.svc).FetchHeld
 		opts.FetchHeld = func(ctx context.Context, rel core.Release, item debrid.HeldItem) ([]byte, error) {
 			w.opens.Add(1)
@@ -384,6 +403,9 @@ type keptRow struct {
 	fell   string
 	opened bool
 	failed string // the open's counted reason (openFailed), when it opened
+	// noted is the note handed over for the binding revision: a reason
+	// that says something about the copy itself; empty: none.
+	noted string
 	// late: the kept open's time is over before it asks for anything.
 	late bool
 	// inner wraps the indexer ordinary Play searches.
@@ -450,11 +472,11 @@ func keptRows() []keptRow {
 		{name: "recorded path another episode", setup: func(s *keptSetup) {
 			*s = packSetup()
 			s.path, s.size = s.files[1].Path, s.files[1].Size
-		}, fell: "open", opened: true, failed: "not-chosen"},
+		}, fell: "open", opened: true, failed: "not-chosen", noted: "not-chosen"},
 		{name: "film bound to its extras", setup: func(s *keptSetup) {
 			s.files = []vault.TorrentFile{{Path: "Extras/Behind.The.Scenes.mkv", Size: 3000 << 20}, {Path: s.path, Size: s.size}}
 			s.path, s.size = s.files[0].Path, s.files[0].Size
-		}, fell: "open", opened: true, failed: "not-chosen"},
+		}, fell: "open", opened: true, failed: "not-chosen", noted: "not-chosen"},
 		{name: "marked failed under the bound id", play: func(s *Service, w *keptWorld) {
 			if err := s.MarkBad(w.ctx, "leader", "test"); err != nil {
 				w.t.Fatal(err)
@@ -473,17 +495,17 @@ func keptRows() []keptRow {
 		// The copy does not open here, and Play without Keep still plays the
 		// torrent: added again, or from another account that has it cached.
 		{name: "the only release, gone from the account, can be added again", inner: nothingFound,
-			node: rdState(func(r *keptRD) { r.gone, r.again = true, true }), fell: "open", opened: true, failed: "gone"},
+			node: rdState(func(r *keptRD) { r.gone, r.again = true, true }), fell: "open", opened: true, failed: "gone", noted: "gone"},
 		{name: "gone here, cached on the other account", inner: nothingFound, setup: twoAccounts, record: oneRoute,
-			node: func(w *keptWorld) { w.rd.gone, w.rd2.gone = true, false }, fell: "open", opened: true, failed: "gone"},
+			node: func(w *keptWorld) { w.rd.gone, w.rd2.gone = true, false }, fell: "open", opened: true, failed: "gone", noted: "gone"},
 		{name: "account paused, cached on the other account", inner: nothingFound, setup: twoAccounts, record: oneRoute,
 			node: func(w *keptWorld) { w.rd2.gone = false; w.pause() }, fell: "open", opened: true, failed: "auth"},
 		{name: "the open runs over its time", inner: nothingFound, late: true, fell: "open", opened: true, failed: "time"},
-		{name: "item gone", node: rdState(func(r *keptRD) { r.gone = true }), fell: "open", opened: true, failed: "gone"},
+		{name: "item gone", node: rdState(func(r *keptRD) { r.gone = true }), fell: "open", opened: true, failed: "gone", noted: "gone"},
 		{name: "link refused", node: rdState(func(r *keptRD) { r.dead = true }), fell: "open", opened: true, failed: "unavailable"},
-		{name: "item names another hash", node: rdState(func(r *keptRD) { r.hash = strings.Repeat("c", 40) }), fell: "open", opened: true, failed: "other-item"},
-		{name: "item not finished", node: rdState(func(r *keptRD) { r.status = "downloading" }), fell: "open", opened: true, failed: "not-ready"},
-		{name: "file missing from the item", node: rdState(func(r *keptRD) { r.path = "other.mkv" }), fell: "open", opened: true, failed: "file-missing"},
+		{name: "item names another hash", node: rdState(func(r *keptRD) { r.hash = strings.Repeat("c", 40) }), fell: "open", opened: true, failed: "other-item", noted: "other-item"},
+		{name: "item not finished", node: rdState(func(r *keptRD) { r.status = "downloading" }), fell: "open", opened: true, failed: "not-ready", noted: "not-ready"},
+		{name: "file missing from the item", node: rdState(func(r *keptRD) { r.path = "other.mkv" }), fell: "open", opened: true, failed: "file-missing", noted: "file-missing"},
 		{name: "account refuses the key", node: rdState(func(r *keptRD) { r.auth = true }), fell: "open", opened: true, failed: "auth"},
 		// The request rule shared with the other known-copy exits.
 		{name: "codec wish", req: func(r *core.ResolveRequest) { r.PreferVideoCodec = "hevc" }},
@@ -606,6 +628,15 @@ func TestKeptPlay(t *testing.T) {
 			}
 			w, s, got, res := run(true)
 			status := s.KeptPlayStatus()
+			// An outcome is handed over for a copy that opened or a reason
+			// about the copy, on the record's binding revision.
+			var want []string
+			if row.noted != "" || row.hit {
+				want = []string{fmt.Sprintf("%d/%d:%s", w.held.KeepID, w.held.BindingRevision, row.noted)}
+			}
+			if handed := w.handed(); !slices.Equal(handed, want) {
+				t.Errorf("notes handed %q, want %q", handed, want)
+			}
 			if row.hit {
 				if res == nil {
 					t.Fatalf("no kept play: %s", got)
@@ -798,6 +829,75 @@ func TestKeptReleasePrivateIsTheLibrarys(t *testing.T) {
 		if kept.Private != private || library[i].Private != private {
 			t.Errorf("entry private=%t: kept %t, library %t", private, kept.Private, library[i].Private)
 		}
+	}
+}
+
+// TestKeptNoteReasons: every outcome of a kept open is classified, and only
+// those about the recorded copy itself write a note. Time, an unsupported
+// kind, the account's key and anything else unavailable (pauses, breakers,
+// removals, provider errors) say nothing about the copy.
+func TestKeptNoteReasons(t *testing.T) {
+	want := map[string]bool{
+		"gone": true, "file-missing": true, "other-item": true, "not-ready": true, "not-selected": true, "ambiguous": true,
+		"not-chosen": true, "wrong-file": true, "refused": true, "link": true, keptIdentity: true,
+		"time": false, "unsupported": false, "auth": false, "unavailable": false,
+	}
+	for _, r := range append(slices.Clone(debrid.HeldOpenReasons), keptIdentity) {
+		w, ok := want[r]
+		if !ok {
+			t.Errorf("open reason %q has no class here: classify it", r)
+		}
+		if got, ok := keptNoted[r]; !ok || got != w {
+			t.Errorf("%q: notes %v (classified %v), want %v", r, got, ok, w)
+		}
+	}
+	if len(keptNoted) != len(debrid.HeldOpenReasons)+1 {
+		t.Errorf("keptNoted classifies %d reasons, the open has %d", len(keptNoted), len(debrid.HeldOpenReasons)+1)
+	}
+}
+
+// TestKeptNoteRoutes: Play tells of the open once, before any request for
+// the copy. Over several routes the first reason about the copy is handed
+// over, and outcomes that say nothing about it are passed over; a copy that
+// opens is handed over as such.
+func TestKeptNoteRoutes(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		first  func(*keptRD)
+		second func(*keptRD)
+		want   string // "-": nothing handed
+	}{
+		{"first gone, second refuses the key", nil, func(r *keptRD) { r.auth = true }, "gone"},
+		{"first refuses the key, second gone", func(r *keptRD) { r.gone, r.auth = false, true }, func(r *keptRD) { r.gone = true }, "gone"},
+		{"both refuse the key", func(r *keptRD) { r.gone, r.auth = false, true }, func(r *keptRD) { r.auth = true }, "-"},
+		{"first gone, second link renewal unavailable", nil, func(r *keptRD) { r.dead = true }, "gone"},
+		{"first gone, second names another hash", nil, func(r *keptRD) { r.hash = strings.Repeat("c", 40) }, "gone"},
+		{"first names another hash, second gone", func(r *keptRD) { r.gone, r.hash = false, strings.Repeat("c", 40) }, func(r *keptRD) { r.gone = true }, "other-item"},
+		{"first gone, second opens", nil, nil, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			setup := filmSetup()
+			setup.second = true
+			w := newKeptWorld(t, setup)
+			if tc.first != nil {
+				tc.first(w.rd2)
+			}
+			if tc.second != nil {
+				tc.second(w.rd)
+			}
+			s := w.resolver(&w.held, &fakeIndexer{releases: []core.Release{keptOther()}})
+			_, _ = w.play(s, w.ctx, webCaps(), nil)
+			var want []string
+			if tc.want != "-" {
+				want = []string{fmt.Sprintf("%d/%d:%s", w.held.KeepID, w.held.BindingRevision, tc.want)}
+			}
+			if got := w.handed(); !slices.Equal(got, want) {
+				t.Errorf("notes handed %q, want %q", got, want)
+			}
+			if !slices.Equal(w.heard, []int32{0}) {
+				t.Errorf("told of opens after %v requests for the copy, want one after none", w.heard)
+			}
+		})
 	}
 }
 

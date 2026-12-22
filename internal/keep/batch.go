@@ -61,6 +61,11 @@ type TitleRow struct {
 	// PayloadCRC is the bound file's last verified descriptor CRC, read
 	// with Evidence.Configured; zero when none is recorded.
 	PayloadCRC int64
+	// OpenFailed is why Play last could not open this binding revision's
+	// kept copy (a held-open reason), and OpenFailedAt when; empty without
+	// a note.
+	OpenFailed   string
+	OpenFailedAt time.Time
 }
 
 // ErrPending is a read whose index or backfill an upgrade is still building.
@@ -368,9 +373,15 @@ func (s *Store) readRows(ctx context.Context, e Evidence, where string, args ...
 			return nil, nil, err
 		}
 	}
+	notes, err := s.openFailedNotes(ctx, where, args...)
+	if err != nil {
+		return nil, nil, err
+	}
 	var out []TitleRow
 	for _, b := range bindings {
 		row := TitleRow{Binding: b, Hold: holds[b.HoldID], Routes: routes[b.HoldID], ReviewedAt: reviewed[[2]int64{b.KeepID, int64(b.TitleKey)}], PayloadCRC: crcs[key{b.KeepID, b.TitleKey}]}
+		note := notes[[2]int64{b.KeepID, int64(b.TitleKey)}]
+		row.OpenFailed, row.OpenFailedAt = note.reason, note.at
 		in := Input{Bound: b.HoldID != 0, Pin: e.Pins[b.TitleKey], Losses: LossesWithin(b.RecentLosses, now)}
 		row.Hold.ReleaseID = b.ReleaseID
 		pin, pinned := strict[b.TitleKey]
@@ -401,7 +412,8 @@ func (s *Store) readRows(ctx context.Context, e Evidence, where string, args ...
 const needSeed = "keep_job_need"
 
 func init() {
-	// The warning a title's job gives the owner, as jobOutcome says.
+	// The warning a title gives the owner (fillNeeds): its job's, as
+	// jobOutcome says, or a hand pick's kept-open note.
 	store.Register("keep", 19, `ALTER TABLE keep_bindings ADD COLUMN job_need TEXT NOT NULL DEFAULT '';`)
 	store.Register("keep", 20, `CREATE INDEX keep_bindings_attention ON keep_bindings(keep_id,title_key) WHERE job_need<>'';`)
 	store.RegisterAfterVersion(needSeed, 1, "keep", 20)
@@ -439,7 +451,7 @@ func seedNeeds(d store.Dialect) func(context.Context, *sql.Tx, string) (string, 
 		} else if !done {
 			where, args = where+` AND (b.keep_id,b.title_key)<=(?,?)`, append(args, to[0], to[1])
 		}
-		return fmt.Sprint(to[0], to[1]), done, fillNeeds(ctx, tx, d, nil, where, args...)
+		return fmt.Sprint(to[0], to[1]), done, fillNeeds(ctx, tx, d, nil, notesRecorded(ctx, tx), where, args...)
 	}
 }
 
@@ -466,7 +478,18 @@ func (s *Store) CheckNeeds(ctx context.Context, cursor string) (next string, don
 // transaction of the last write that can change it: after the jobs, before
 // the leadership row.
 func (s *Store) refreshNeeds(ctx context.Context, where string, args ...any) error {
-	return fillNeeds(ctx, s.db, store.DialectOf(s.pool), func() (bool, error) { return s.applied(ctx, "keep", 18, 19) }, where, args...)
+	return fillNeeds(ctx, s.db, store.DialectOf(s.pool), func() (bool, error) { return s.applied(ctx, "keep", 18, 19) },
+		func() (bool, error) { return s.applied(ctx, "keep", 23) }, where, args...)
+}
+
+// notesRecorded reads in q whether keep/23 (the kept-open note) is recorded,
+// for the fills that have no store.
+func notesRecorded(ctx context.Context, q querier) func() (bool, error) {
+	return func() (bool, error) {
+		var yes bool
+		err := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE component='keep' AND version=23)`).Scan(&yes)
+		return yes, err
+	}
 }
 
 // refreshJobs is refreshNeeds for the bindings of jobs a bulk write changed,
@@ -503,24 +526,35 @@ func (s *Store) refreshJobs(ctx context.Context, ids []int64) error {
 const needColumns = `keep_id,title_key,binding_revision,status,outcome`
 
 // fillNeeds locks the bindings in key order and, once ready says the job
-// index and the column exist, stores each one's job outcome if it warns,
-// and nothing if it does not, wherever that differs from what is stored.
-func fillNeeds(ctx context.Context, q querier, d store.Dialect, ready func() (bool, error), where string, args ...any) error {
+// index and the column exist, stores what each one warns, wherever that
+// differs from what is stored: its job's outcome if that warns, else, once
+// notes says keep/23 is recorded, a hand pick's current kept-open note
+// (needOpenFailed), else nothing. It is the one rule for job_need.
+func fillNeeds(ctx context.Context, q querier, d store.Dialect, ready, notes func() (bool, error), where string, args ...any) error {
 	if ready != nil {
 		if ok, err := ready(); err != nil || !ok {
 			return err
 		}
 	}
+	noted := `0`
+	if ok, err := notes(); err != nil {
+		return err
+	} else if ok {
+		noted = pickOpenFailed
+	}
 	st := &Store{db: q}
 	type binding struct {
 		revision int64
 		need     JobOutcome
+		noted    bool
 	}
 	bindings := map[[2]int64]binding{}
-	err := st.each(ctx, `SELECT keep_id,title_key,revision,job_need FROM keep_bindings b`+where+` ORDER BY keep_id,title_key`+store.ForUpdate(d), func(rows *sql.Rows) error {
+	err := st.each(ctx, `SELECT keep_id,title_key,revision,job_need,`+noted+` FROM keep_bindings b`+where+` ORDER BY keep_id,title_key`+store.ForUpdate(d), func(rows *sql.Rows) error {
 		var k [2]int64
 		var b binding
-		err := rows.Scan(&k[0], &k[1], &b.revision, &b.need)
+		var note int64
+		err := rows.Scan(&k[0], &k[1], &b.revision, &b.need, &note)
+		b.noted = note == 1
 		bindings[k] = b
 		return err
 	}, args...)
@@ -538,6 +572,9 @@ func fillNeeds(ctx context.Context, q querier, d store.Dialect, ready func() (bo
 		_, need := jobOutcome(latest[k], b.revision)
 		if need != JobWaitedTooLong && need != JobSelectionStopped && need != JobExhausted {
 			need = JobNone
+		}
+		if need == JobNone && b.noted {
+			need = needOpenFailed
 		}
 		if err == nil && need != b.need {
 			_, err = q.ExecContext(ctx, `UPDATE keep_bindings SET job_need=? WHERE keep_id=? AND title_key=?`, need, k[0], k[1])
@@ -590,8 +627,8 @@ func (s *Store) attention(ctx context.Context, read func(*Store) error) error {
 	})
 }
 
-// Attention reports whether the job of any film or episode keep warns the
-// owner and whether any account is frozen. Pins, lost routes and repeated losses show on cards.
+// Attention reports whether any film or episode keep warns the owner (its
+// job, or a hand pick that did not open) and whether any account is frozen. Pins, lost routes and repeated losses show on cards.
 func (s *Store) Attention(ctx context.Context) (jobs, frozen bool, err error) {
 	return s.AttentionFor(ctx, nil)
 }
@@ -611,7 +648,7 @@ func (s *Store) AttentionFor(ctx context.Context, configured map[string]string) 
 }
 
 // AttentionPage returns, read as Page reads them (Ready or a strict pin can
-// show instead), up to n titles whose job warns, after (after, title).
+// show instead), up to n titles that warn, after (after, title).
 func (s *Store) AttentionPage(ctx context.Context, after int64, title core.RatingKey, n int, e Evidence) ([]TitleRow, error) {
 	rows, _, err := s.attentionPage(ctx, after, title, n, e)
 	return rows, err

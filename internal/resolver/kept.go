@@ -45,6 +45,19 @@ var keptFallNames = [keptFalls]string{"pinned", "playing", "local", "profile", "
 // keptIdentity counts an open refused by the identity or executable check.
 const keptIdentity = "identity"
 
+// keptNoted classifies every outcome of a kept open (debrid.HeldOpenReasons
+// and keptIdentity): true when it says something about the recorded copy
+// itself (not there, not as recorded, not usable, not this title's, or
+// refused by the account), so a failed open leaves a note on the binding
+// revision. Time, an unsupported kind, the account's key and anything else
+// unavailable (a pause or breaker, a registered removal, a provider error)
+// say nothing about the copy and leave none.
+var keptNoted = map[string]bool{
+	"gone": true, "file-missing": true, "other-item": true, "not-ready": true, "not-selected": true, "ambiguous": true,
+	"not-chosen": true, "wrong-file": true, "refused": true, "link": true, keptIdentity: true,
+	"time": false, "unsupported": false, "auth": false, "unavailable": false,
+}
+
 // keptStats are the stage's measures since start: counters only, nothing
 // on the path waits on them.
 type keptStats struct {
@@ -296,12 +309,25 @@ func keptOpenBudget(ctx context.Context, now time.Time) time.Duration {
 
 // openKept opens the recorded item through the existing-item-only open,
 // route by route, all within keptOpenBudget. It never falls back to
-// ordinary acquisition.
-func (s *Service) openKept(ctx context.Context, req core.ResolveRequest, rel core.Release, held keep.Held, routes []keep.HeldRoute) ([]byte, bool) {
+// ordinary acquisition. s.keptOpen hears of the open once Play's own checks
+// let it begin, and how it ended: that it opened, or else the first outcome,
+// in route order, that says something about the copy (keptNoted).
+func (s *Service) openKept(ctx context.Context, req core.ResolveRequest, rel core.Release, held keep.Held, routes []keep.HeldRoute) (payload []byte, ok bool) {
 	title, _ := ctx.Value(observationTitleKey{}).(*core.Title)
 	if s.ExecutableRelease(rel) || core.CheckPlaybackIdentity(ctx, title, rel, nil) != nil {
 		s.kept.openFailed[keptIdentity].Add(1)
 		return nil, false
+	}
+	ended := func(string) {}
+	if s.keptOpen != nil {
+		ended = s.keptOpen(held)
+	}
+	noted := ""
+	failed := func(reason string) {
+		s.kept.openFailed[reason].Add(1)
+		if noted == "" && keptNoted[reason] {
+			noted = reason
+		}
 	}
 	octx, cancel := context.WithTimeout(ctx, keptOpenBudget(ctx, time.Now()))
 	defer cancel()
@@ -310,17 +336,21 @@ func (s *Service) openKept(ctx context.Context, req core.ResolveRequest, rel cor
 			break
 		}
 		s.kept.opens.Add(1)
-		payload, err := s.fetchHeld(octx, rel, debrid.HeldItem{ProviderID: r.ProviderID, CredentialFP: r.CredentialFP,
+		p, err := s.fetchHeld(octx, rel, debrid.HeldItem{ProviderID: r.ProviderID, CredentialFP: r.CredentialFP,
 			ItemID: r.ItemID, InfoHash: held.InfoHash, Path: held.FilePath, Size: held.FileSize, Title: req.Title})
 		if err != nil {
-			s.kept.openFailed[debrid.HeldOpenReason(err)].Add(1)
+			failed(debrid.HeldOpenReason(err))
 			continue
 		}
-		if core.CheckPlaybackIdentity(ctx, title, rel, payload) != nil {
-			s.kept.openFailed[keptIdentity].Add(1)
+		if core.CheckPlaybackIdentity(ctx, title, rel, p) != nil {
+			failed(keptIdentity)
 			continue
 		}
-		return payload, true
+		ended("")
+		return p, true
+	}
+	if noted != "" {
+		ended(noted)
 	}
 	return nil, false
 }

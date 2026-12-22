@@ -82,6 +82,7 @@ func (a *App) keptRecord() func(context.Context) {
 		return nil
 	}
 	bus, _, connected := a.keepBus()
+	m.AfterRead = func(ctx context.Context) { a.keepNotes.Clocked(ctx, s) }
 	return func(ctx context.Context) {
 		if a.dbAvail != nil {
 			// Notifications can be missed while the database is away.
@@ -95,15 +96,26 @@ func (a *App) keptRecord() func(context.Context) {
 	}
 }
 
+// keptNotes returns the loop that writes the kept-open notes Play hands
+// over on this node; nil where no store was built.
+func (a *App) keptNotes() func(context.Context) {
+	n, s := a.keepNotes, a.keepRunner.Store
+	if n == nil || s == nil {
+		return nil
+	}
+	return func(ctx context.Context) { n.Run(ctx, s) }
+}
+
 // startKeptReaders starts, on a specialist node that serves Play, its own
-// Ready record (read-only). Every specialist run path calls it, explicit
-// or auto-managed: a record that is built but never run answers every
-// kept Play with a miss. A Live TV node serves no Play.
+// Ready record (read-only) and the writer of the kept-open notes its Play
+// hands over. Every specialist run path calls it, explicit or
+// auto-managed: a record that is built but never run answers every kept
+// Play with a miss. A Live TV node serves no Play.
 func (a *App) startKeptReaders(ctx context.Context, background *backgroundGroup) {
 	if a.cfg.Get().Server.NodeRoles.Has(config.RoleLiveTV) {
 		return
 	}
-	for _, run := range []func(context.Context){a.keptRecord()} {
+	for _, run := range []func(context.Context){a.keptRecord(), a.keptNotes()} {
 		if run != nil {
 			background.start(func() { run(ctx) })
 		}
@@ -118,6 +130,9 @@ func (a *App) keepStatus(context.Context) any {
 	out := map[string]any{"ready": a.keepMirror.Status()}
 	if a.resolver != nil {
 		out["play"] = a.resolver.KeptPlayStatus()
+	}
+	if a.keepNotes != nil {
+		out["notes"] = a.keepNotes.Status()
 	}
 	return out
 }
