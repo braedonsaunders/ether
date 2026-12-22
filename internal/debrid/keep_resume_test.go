@@ -96,7 +96,7 @@ func TestResumeKeepSelection(t *testing.T) {
 			}
 			err := s.ResumeKeepSelection(ctx, "account", q)
 			if tc.name == "private" || strings.HasPrefix(tc.name, "permission revoked") {
-				if !errors.Is(err, errKeepSelectionDownloadOff) || !slices.Equal(a.selects(), tc.want) || sent != (tc.want != nil) {
+				if !errors.Is(err, errKeepDownloadOff) || !slices.Equal(a.selects(), tc.want) || sent != (tc.want != nil) {
 					t.Fatalf("download policy: authorized %v, sent %v, error %v", allowed, a.selects(), err)
 				}
 				return

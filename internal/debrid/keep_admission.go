@@ -80,6 +80,9 @@ type KeepAdd struct {
 	// Download allows an uncached add (the server's uncached setting,
 	// decided by the caller).
 	Download bool
+	// AllowDownload is Download's setting as it is now, read from memory at
+	// every last check. Nil leaves it as Download says.
+	AllowDownload func() bool
 	// Hinted is a release a cache-hint source listed as cached here.
 	Hinted bool
 	// Backup is a second copy of a title already held on another account.
@@ -194,7 +197,7 @@ type keepTicket struct {
 	slot            int          // the one add: free, held or spent (keepSlot*)
 	selects         int          // selection requests on the created item
 	resumeItem      string       // exact item proved by ResumeKeepSelection, with the add slot spent
-	selectionCheck  func() error // live policy for a resumed selection
+	permitted       func() error // the live download permission and privacy (keepPermitted)
 	denied          error        // why the boundary refused a mutation (the first cause)
 
 	// The receipt (keep_receipt.go), under mu.
@@ -433,6 +436,7 @@ func (s *Service) AcquireForKeep(ctx context.Context, providerID string, req Kee
 	t.class, t.purpose, t.sw, t.recheck, t.waiting, t.beforeSend = class, req.Purpose, &s.keepAdds, req.Recheck, e.playWaiting, s.keepBeforeSend
 	t.authorize, t.authorizeSelect = req.Authorize, req.AuthorizeSelect
 	t.closing = s.keepEntryClosing(providerID, e)
+	t.permitted = t.keepPermitted(base.Private, download, req.AllowDownload)
 	parent := ctx
 	// Once admitted, the ticket decides the lane: the add is Keep work for
 	// the life of the ticket, whatever the caller's context does later (a

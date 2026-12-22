@@ -30,8 +30,8 @@ func (s *Service) CanResumeKeepSelection(c KeepClaim, item string) bool {
 }
 
 var (
-	errKeepNoSelection          = errors.New("debrid: no selectable file")
-	errKeepSelectionDownloadOff = errors.New("debrid: selection download permission unavailable")
+	errKeepNoSelection = errors.New("debrid: no selectable file")
+	errKeepDownloadOff = errors.New("debrid: download permission unavailable")
 )
 
 // KeepSelectionStop returns a safe reason for a passive wait. Other
@@ -42,7 +42,7 @@ func KeepSelectionStop(err error, sent bool) string {
 		return "permission denied"
 	case errors.Is(err, ErrKeepAddsOff):
 		return "adds disabled"
-	case errors.Is(err, errKeepSelectionDownloadOff):
+	case errors.Is(err, errKeepDownloadOff):
 		return "download permission unavailable"
 	case errors.Is(err, ErrNoProvider):
 		return "account unavailable"
@@ -95,12 +95,7 @@ func (s *Service) ResumeKeepSelection(ctx context.Context, providerID string, q 
 		return errKeepSelectOwner
 	}
 	t := newKeepTicket(providerID, q.CredentialFP, hash, e.api, true)
-	t.selectionCheck = func() error {
-		if q.Release.Private || core.PrivateHashSeen(hash) || q.AllowDownload == nil || !q.AllowDownload() {
-			return errKeepSelectionDownloadOff
-		}
-		return nil
-	}
+	t.permitted = t.keepPermitted(q.Release.Private, true, func() bool { return !q.Release.Private && q.AllowDownload != nil && q.AllowDownload() })
 	t.class, t.sw, t.waiting = kind, &s.keepAdds, e.playWaiting
 	t.closing = s.keepEntryClosing(providerID, e)
 	t.slot, t.resumeItem, t.selects, t.authorizeSelect = keepSlotSpent, c.ItemID, q.SelectCount, q.AuthorizeSelect

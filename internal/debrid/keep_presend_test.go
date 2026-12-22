@@ -119,7 +119,7 @@ var keepPreSendSentinels = []struct {
 	{"errKeepSecondAdd", errKeepSecondAdd, KeepPreSendAbort},
 	{"errKeepSelectCap", errKeepSelectCap, KeepPreSendAbort},
 	{"errKeepSelectOwner", errKeepSelectOwner, KeepPreSendAbort},
-	{"errKeepSelectionDownloadOff", errKeepSelectionDownloadOff, KeepPreSendAbort},
+	{"errKeepDownloadOff", errKeepDownloadOff, KeepPreSendAbort},
 	{"errKeepUnadmitted", errKeepUnadmitted, KeepPreSendAbort},
 	{"errKeepUnbound", errKeepUnbound, KeepPreSendAbort},
 	{"errKeepUnconfirmed", errKeepUnconfirmed, KeepPreSendAbort},

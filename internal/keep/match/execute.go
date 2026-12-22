@@ -160,7 +160,7 @@ func (p *pass) send(ctx context.Context, j keep.Job, a debrid.KeepInventory, rel
 	canDownload := func() bool {
 		return !private && !core.PrivateHashSeen(rel.InfoHash) && p.Download != nil && p.Download()
 	}
-	q := debrid.KeepAdd{Purpose: debrid.KeepPurposeNew, Release: rel, Download: canDownload(), Sends: j.Adds}
+	q := debrid.KeepAdd{Purpose: debrid.KeepPurposeNew, Release: rel, Download: canDownload(), AllowDownload: canDownload, Sends: j.Adds}
 	q.Authorize = func(ctx context.Context, req debrid.KeepDispatch) error {
 		if !req.CachedOnly && !canDownload() {
 			return keep.ErrStale

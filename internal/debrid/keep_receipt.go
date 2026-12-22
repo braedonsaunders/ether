@@ -244,8 +244,8 @@ func (t *keepTicket) localChecks(ctx context.Context) error {
 
 // finalCheck is the mutation's last check, after its last database work
 // and its callbacks: the caller still waits, the Service is not closing,
-// the class is still switched on, no Play waits on the account and the
-// hash lock is still this add's. It reads memory only (the Play check takes
+// the class is still switched on, no Play waits on the account, the hash
+// lock is still this add's and the policy still permits it (keepPermitted). It reads memory only (the Play check takes
 // the account's locks, so the switch is read after it). An add then
 // commits at beginDispatch, which may still refuse a Play's takeover; a
 // Close after finalCheck does not stop the request.
@@ -266,12 +266,30 @@ func (t *keepTicket) finalCheck(ctx context.Context) error {
 	if o, _ := ctx.Value(hashOwnerKey{}).(*hashOwner); o != nil && !o.holds() {
 		return core.ErrBudgetExhausted
 	}
-	if t.selectionCheck != nil {
-		if err := t.selectionCheck(); err != nil {
+	if t.permitted != nil {
+		if err := t.permitted(); err != nil {
 			return err
 		}
 	}
 	return ctx.Err()
+}
+
+// keepPermitted is the policy a mutation of t leaves under, as it is at the
+// last check: a mutation that may start a download needs the permission
+// (allow; nil says the caller decided once) and content not seen private,
+// and an add built for a public release (not private) never leaves once a
+// private copy was seen. It reads memory only.
+func (t *keepTicket) keepPermitted(private, download bool, allow func() bool) func() error {
+	return func() error {
+		seen := !private && core.PrivateHashSeen(t.hash)
+		t.mu.Lock()
+		adding := !t.sent && t.resumeItem == ""
+		t.mu.Unlock()
+		if download && (seen || allow != nil && !allow()) || seen && adding {
+			return errKeepDownloadOff
+		}
+		return nil
+	}
 }
 
 // authorizeAdd runs the caller's Authorize, once per ticket: it is spent
@@ -398,8 +416,8 @@ func keepSelectRefusal(ctx context.Context, t *keepTicket, err error) error {
 	if errors.Is(err, ErrKeepDenied) {
 		return err
 	}
-	if errors.Is(err, errKeepSelectionDownloadOff) {
-		return errors.Join(t.deny(err), errKeepSelectionDownloadOff)
+	if errors.Is(err, errKeepDownloadOff) {
+		return errors.Join(t.deny(err), errKeepDownloadOff)
 	}
 	return t.deny(err)
 }
