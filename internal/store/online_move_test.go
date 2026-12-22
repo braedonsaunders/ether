@@ -173,9 +173,16 @@ func startMoveWriter(t *testing.T, f *moveFixture, db *sql.DB, first int64) *mov
 				return
 			default:
 			}
+			// Keep the 128 MiB fixture guard as a failure check. Pace the
+			// producer at the normal WAL budget, before it takes admission
+			// or the pause mutex the copy uses to check its checkpoints.
+			err := WaitWALBudget(ctx, db)
 			// The checkpoint callback needs pause even when the move has
 			// held background work. Wait for admission before locking it.
-			section, err := BackgroundSection(ctx, db)
+			var section context.Context
+			if err == nil {
+				section, err = BackgroundSection(ctx, db)
+			}
 			if err == nil {
 				w.pause.Lock()
 				err = w.step(section, i)
