@@ -26,6 +26,9 @@ func (r *Recorder) collect(snap finishSnap, uses []secretUse) ([]archived, []Gap
 	if r.deps.Uptime != nil {
 		server["uptimeSeconds"] = int64(r.deps.Uptime().Seconds())
 	}
+	if r.deps.Resources != nil {
+		server["resources"] = r.deps.Resources()
+	}
 	put("server.json", server)
 	if snap.viewerAmbiguous {
 		gaps = append(gaps, Gap{Collector: "viewer", Status: "unavailable", Detail: "Multiple viewers used this device during the recording; viewer state was not selected."})
@@ -209,5 +212,5 @@ func sessionDoc(rows []SessionFact, omitted int, titles bool, uses []secretUse) 
 		}
 		out = append(out, item)
 	}
-	return map[string]any{"omittedOtherDevices": omitted, "sessions": out}
+	return map[string]any{"totalSessions": len(rows) + omitted, "omittedOtherDevices": omitted, "sessions": out}
 }

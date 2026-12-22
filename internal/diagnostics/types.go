@@ -438,6 +438,23 @@ type ViewerFacts struct {
 	Notes                []string          `json:"notes,omitempty"`
 }
 
+// ResourceFacts are aggregate readings on the server that finished the capture.
+// Nil counters represent sources that were unavailable on that server.
+type ResourceFacts struct {
+	HeapAllocBytes            uint64  `json:"heapAllocBytes"`
+	HeapInUseBytes            uint64  `json:"heapInUseBytes"`
+	HeapIdleRetainedBytes     uint64  `json:"heapIdleRetainedBytes"`
+	GoMemoryLimitBytes        int64   `json:"goMemoryLimitBytes"` // zero when unset
+	ProcessRSSBytes           *uint64 `json:"processRssBytes"`
+	MemoryCacheBudgetBytes    *int64  `json:"memoryCacheBudgetBytes"`
+	MemoryCacheLimitBytes     *int64  `json:"memoryCacheLimitBytes"`
+	MemoryCacheUsedBytes      *int64  `json:"memoryCacheUsedBytes"`
+	DecodedSegmentBytes       *int64  `json:"decodedSegmentBytes"`
+	LocalDiskCacheBudgetBytes *int64  `json:"localDiskCacheBudgetBytes"`
+	LocalDiskCacheUsedBytes   *int64  `json:"localDiskCacheUsedBytes"`
+	ActiveViewers             *int    `json:"activeViewers"`
+}
+
 // Deps are the only inputs the archive collectors may use.
 type Deps struct {
 	LoadClientCapture func(context.Context, string) (CaptureView, error)
@@ -456,6 +473,7 @@ type Deps struct {
 	Container   string // "yes", "no", or "" when the caller could not tell
 	InstallType string
 	Uptime      func() time.Duration
+	Resources   func() ResourceFacts
 	Secrets     func() []string
 	Settings    func() (Settings, error)
 	UsenetSpeed func() (map[string]speedtest.Result, []speedtest.Observation)
