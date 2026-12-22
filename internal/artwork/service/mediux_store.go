@@ -70,18 +70,19 @@ type MediUXPreview struct {
 }
 
 type MediUXApplication struct {
-	LibraryBatch      string `json:"LibraryBatch,omitempty"`
-	ID                string
-	Target            core.RatingKey
-	Set               mediux.Ref
-	Header            mediux.Header
-	AppliedAt         time.Time
-	AutoSync          bool
-	FeedUpdates       bool `json:",omitempty"`
-	Reverted          bool `json:",omitempty"`
-	SkipTitleOverlays bool
-	Excluded          []MediUXSlot
-	Assets            []MediUXAppliedAsset
+	LibraryBatch       string `json:"LibraryBatch,omitempty"`
+	ID                 string
+	Target             core.RatingKey
+	Set                mediux.Ref
+	Header             mediux.Header
+	AppliedAt          time.Time
+	AutoSync           bool
+	FeedUpdates        bool `json:",omitempty"`
+	FeedUpdatesByTitle bool `json:",omitempty"`
+	Reverted           bool `json:",omitempty"`
+	SkipTitleOverlays  bool
+	Excluded           []MediUXSlot
+	Assets             []MediUXAppliedAsset
 }
 
 type MediUXAppliedAsset struct {
@@ -112,6 +113,32 @@ func (app MediUXApplication) SyncAvailable() bool {
 func (app MediUXApplication) FeedAvailable() bool {
 	return !app.Reverted && supportsMediUXFeed(app.Set) &&
 		slices.ContainsFunc(app.Assets, func(asset MediUXAppliedAsset) bool { return asset.Status == "applied" })
+}
+
+func (app MediUXApplication) hasFeedOptIn() bool {
+	return app.FeedUpdates && !app.Reverted && supportsMediUXFeed(app.Set)
+}
+
+func (app MediUXApplication) inheritsLibraryFeed() bool {
+	return app.LibraryBatch != "" && !app.FeedUpdatesByTitle
+}
+
+func allowsMediUXLibraryFeed(job MediUXLibraryJob, err error) (bool, error) {
+	if errors.Is(err, core.ErrNotFound) {
+		return false, nil
+	}
+	return job.allowsFeed(), err
+}
+
+// Read models expose effective consent. Keep the stored preference intact so
+// callers saving other settings do not silently change its origin.
+func readMediUXFeedPreference(ctx context.Context, db artworkQueryer, owner int64, app *MediUXApplication) error {
+	if !app.hasFeedOptIn() || !app.inheritsLibraryFeed() {
+		return nil
+	}
+	enabled, err := allowsMediUXLibraryFeed(readMediUXLibrary(ctx, db, owner, app.LibraryBatch))
+	app.FeedUpdates = enabled
+	return err
 }
 
 func supportsMediUXFeed(set mediux.Ref) bool {
@@ -382,7 +409,7 @@ func (a Source) priorMediUXImage(ctx context.Context, tx *sql.Tx, key core.Ratin
 }
 
 func (app MediUXApplication) nextSync(now time.Time, delay time.Duration) int64 {
-	if app.FeedUpdates && !app.Reverted && supportsMediUXFeed(app.Set) {
+	if app.hasFeedOptIn() {
 		return mediuxFeedOptIn
 	}
 	if app.AutoSync && app.SyncAvailable() {
@@ -489,6 +516,9 @@ func (a Source) RetryMediUXApplication(ctx context.Context, owner int64, id, cho
 
 func (a Source) ReadMediUXApplication(ctx context.Context, owner int64, id string) (MediUXApplication, error) {
 	app, _, err := a.loadMediUXApplication(ctx, a.ManualArtworkDB, owner, id)
+	if err == nil {
+		err = readMediUXFeedPreference(ctx, a.ManualArtworkDB, owner, &app)
+	}
 	return app, err
 }
 
@@ -608,9 +638,13 @@ func (a Source) RevertMediUX(ctx context.Context, owner int64, id string, assets
 	}) {
 		app.AutoSync = false
 		app.FeedUpdates = false
+		app.FeedUpdatesByTitle = false
 		app.Reverted = true
 	}
 	if err := saveMediUXApplication(ctx, tx, owner, app, choice, app.nextSync(a.now(), 12*time.Hour)); err != nil {
+		return MediUXApplication{}, 0, nil, err
+	}
+	if err := readMediUXFeedPreference(ctx, tx, owner, &app); err != nil {
 		return MediUXApplication{}, 0, nil, err
 	}
 	if err := a.commitOwnerArtwork(tx); err != nil {
@@ -655,8 +689,12 @@ func (a Source) updateMediUX(ctx context.Context, owner int64, id string, autoSy
 			return MediUXApplication{}, core.ErrUnsupported
 		}
 		app.FeedUpdates = *feed
+		app.FeedUpdatesByTitle = *feed && app.LibraryBatch != ""
 	}
 	if err := saveMediUXApplication(ctx, tx, owner, app, choice, app.nextSync(a.now(), 12*time.Hour)); err != nil {
+		return MediUXApplication{}, err
+	}
+	if err := readMediUXFeedPreference(ctx, tx, owner, &app); err != nil {
 		return MediUXApplication{}, err
 	}
 	return app, a.commitOwnerArtwork(tx)
@@ -670,7 +708,7 @@ func (a Source) MediUXOverlayPolicy(ctx context.Context, key core.RatingKey, kin
 
 // SyncMediUX retains the first restore point for a slot, even across updates.
 func (a Source) SyncMediUX(ctx context.Context, owner int64, id string, header mediux.Header, images []MediUXImage, automatic bool) (MediUXApplication, int, []MediUXConflict, error) {
-	return a.syncMediUX(ctx, owner, id, header, images, func(app MediUXApplication) error {
+	return a.syncMediUX(ctx, owner, id, header, images, func(_ *sql.Tx, app MediUXApplication) error {
 		if !app.SyncAvailable() || automatic && !app.AutoSync {
 			return core.ErrUnsupported
 		}
@@ -679,16 +717,27 @@ func (a Source) SyncMediUX(ctx context.Context, owner int64, id string, header m
 }
 
 func (a Source) SyncMediUXFromFeed(ctx context.Context, owner int64, id string, header mediux.Header, images []MediUXImage) error {
-	_, _, _, err := a.syncMediUX(ctx, owner, id, header, images, func(app MediUXApplication) error {
+	_, _, _, err := a.syncMediUX(ctx, owner, id, header, images, func(tx *sql.Tx, app MediUXApplication) error {
 		if !app.FeedUpdates || !app.FeedAvailable() || header.UpdatedAt.Before(app.Header.UpdatedAt) {
 			return ErrMediUXFeedInactive
+		}
+		if app.inheritsLibraryFeed() {
+			// Serialize the consent check with Stop on the job row, even
+			// when the replacement images were downloaded on another node.
+			enabled, err := allowsMediUXLibraryFeed(lockMediUXLibrary(ctx, tx, owner, app.LibraryBatch))
+			if err != nil {
+				return err
+			}
+			if !enabled {
+				return ErrMediUXFeedInactive
+			}
 		}
 		return nil
 	})
 	return err
 }
 
-func (a Source) syncMediUX(ctx context.Context, owner int64, id string, header mediux.Header, images []MediUXImage, eligible func(MediUXApplication) error) (MediUXApplication, int, []MediUXConflict, error) {
+func (a Source) syncMediUX(ctx context.Context, owner int64, id string, header mediux.Header, images []MediUXImage, eligible func(*sql.Tx, MediUXApplication) error) (MediUXApplication, int, []MediUXConflict, error) {
 	if a.OwnerEnabled != nil && !a.OwnerEnabled() {
 		return MediUXApplication{}, 0, nil, core.ErrNotAvailable
 	}
@@ -707,7 +756,7 @@ func (a Source) syncMediUX(ctx context.Context, owner int64, id string, header m
 	if err != nil {
 		return app, 0, nil, err
 	}
-	if err := eligible(app); err != nil {
+	if err := eligible(tx, app); err != nil {
 		return app, 0, nil, err
 	}
 	byID := make(map[string]int, len(app.Assets))
@@ -781,6 +830,7 @@ func (a Source) syncMediUX(ctx context.Context, owner int64, id string, header m
 // opt-in and a selected image that still wins its slot.
 func (a Source) MediUXFeedTargets(ctx context.Context, owner int64) (map[mediux.Ref][]string, error) {
 	out := make(map[mediux.Ref][]string)
+	libraryFeed := make(map[string]bool)
 	after := ""
 	for {
 		// Walk the existing primary key once. The limit counts applications,
@@ -795,6 +845,7 @@ func (a Source) MediUXFeedTargets(ctx context.Context, owner int64) (map[mediux.
 			return nil, err
 		}
 		count := 0
+		var candidates []MediUXApplication
 		for rows.Next() {
 			count++
 			var payload sql.NullString
@@ -810,13 +861,30 @@ func (a Source) MediUXFeedTargets(ctx context.Context, owner int64) (map[mediux.
 				rows.Close()
 				return nil, err
 			}
-			if app.FeedUpdates && !app.Reverted && supportsMediUXFeed(app.Set) {
-				out[app.Set] = append(out[app.Set], after)
+			if app.hasFeedOptIn() {
+				app.ID = after
+				candidates = append(candidates, app)
 			}
 		}
 		rows.Close()
 		if err := rows.Err(); err != nil {
 			return nil, err
+		}
+		for _, app := range candidates {
+			if app.inheritsLibraryFeed() {
+				enabled, checked := libraryFeed[app.LibraryBatch]
+				if !checked {
+					enabled, err = allowsMediUXLibraryFeed(readMediUXLibrary(ctx, a.ManualArtworkDB, owner, app.LibraryBatch))
+					if err != nil {
+						return nil, err
+					}
+					libraryFeed[app.LibraryBatch] = enabled
+				}
+				if !enabled {
+					continue
+				}
+			}
+			out[app.Set] = append(out[app.Set], app.ID)
 		}
 		if count < mediuxFeedPageSize {
 			return out, nil

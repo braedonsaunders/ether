@@ -106,6 +106,10 @@ func (job MediUXLibraryJob) SameCheckpoint(other MediUXLibraryJob) bool {
 	return job.stored == other.stored
 }
 
+func (job MediUXLibraryJob) allowsFeed() bool {
+	return job.FeedUpdates && (job.Phase == "applying" || job.Phase == "active" || job.Phase == "adding")
+}
+
 type mediuxLibraryWriter interface {
 	ExecContext(context.Context, string, ...any) (sql.Result, error)
 }
@@ -340,22 +344,26 @@ func (a Source) MediUXLibraryProtected(ctx context.Context, key core.RatingKey) 
 	return protected, err
 }
 
-func (a Source) checkMediUXLibraryApply(ctx context.Context, tx *sql.Tx, owner int64, p MediUXPreview) (bool, error) {
+func lockMediUXLibrary(ctx context.Context, tx *sql.Tx, owner int64, id string) (MediUXLibraryJob, error) {
 	// No-op UPDATE holds the PostgreSQL row lock until artwork commits.
 	// SQLite already holds the writer slot through the owner artwork gate.
 	result, err := tx.ExecContext(ctx, `UPDATE artwork_mediux_application SET next_sync=next_sync
-		WHERE id=? AND owner=? AND target=-1`, p.LibraryBatch, owner)
+		WHERE id=? AND owner=? AND target=-1`, id, owner)
 	if err != nil {
-		return false, err
+		return MediUXLibraryJob{}, err
 	}
 	n, err := result.RowsAffected()
 	if err != nil {
-		return false, err
+		return MediUXLibraryJob{}, err
 	}
 	if n != 1 {
-		return false, core.ErrNotFound
+		return MediUXLibraryJob{}, core.ErrNotFound
 	}
-	batch, err := readMediUXLibrary(ctx, tx, owner, p.LibraryBatch)
+	return readMediUXLibrary(ctx, tx, owner, id)
+}
+
+func (a Source) checkMediUXLibraryApply(ctx context.Context, tx *sql.Tx, owner int64, p MediUXPreview) (bool, error) {
+	batch, err := lockMediUXLibrary(ctx, tx, owner, p.LibraryBatch)
 	if err != nil {
 		return false, err
 	}

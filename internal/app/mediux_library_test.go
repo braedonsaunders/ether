@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"image"
 	"image/jpeg"
@@ -265,8 +266,6 @@ func testMediUXLibraryPreviewApplyAndUndo(t *testing.T, updates bool) {
 		if job.Applied != 2 || job.InitiallyApplied != 1 || job.Processed != count+1 {
 			t.Fatalf("addition = %+v", job)
 		}
-		// Keep an edit the owner made after applying the batch.
-		exec(`UPDATE catalog_manual_artwork SET stamp='owner:later' WHERE key=? AND kind='poster'`, core.MovieKey(6103))
 	} else {
 		assertStamp(6103, "")
 		if job.Next != 0 || job.Waiting || job.Applied != 1 || job.Processed != count {
@@ -279,9 +278,85 @@ func testMediUXLibraryPreviewApplyAndUndo(t *testing.T, updates bool) {
 			t.Fatalf("one-time job made later calls: before %v, after %v", before, after)
 		}
 	}
+	childID := artworkservice.MediUXLibraryChild(job.ID, core.MovieKey(6100))
+	child, err := a.artwork.ReadMediUXApplication(ctx, ownerID, childID)
+	if err != nil || len(child.Assets) != 1 {
+		t.Fatalf("read installed artwork: %+v, %v", child, err)
+	}
+	asset := child.Assets[0].MediUXPreviewAsset
+	revision := asset.Version
+	asset.Source.Art.ID = "staged-replacement"
+	staged := []artworkservice.MediUXImage{{Asset: asset, Data: jpegData.Bytes(), Type: "image/jpeg"}}
+	header := child.Header
+	header.UpdatedAt = time.Now().UTC()
+	assertFeedSuppressed := func() {
+		t.Helper()
+		if targets, err := a.artwork.MediUXFeedTargets(ctx, ownerID); err != nil || len(targets) != 0 {
+			t.Fatalf("inactive library selected for feed: %v (%v)", targets, err)
+		}
+		before := calls()
+		if err := m.feedPass(ctx, time.Now()); err != nil {
+			t.Fatal(err)
+		}
+		if after := calls(); !maps.Equal(before, after) {
+			t.Fatalf("inactive library hit provider: before %v, after %v", before, after)
+		}
+		if err := a.artwork.SyncMediUXFromFeed(ctx, ownerID, childID, header, staged); !errors.Is(err, artworkservice.ErrMediUXFeedInactive) {
+			t.Fatalf("staged feed write should be inactive, got %v", err)
+		}
+		current, err := a.artwork.ReadMediUXApplication(ctx, ownerID, childID)
+		if err != nil || len(current.Assets) != 1 || !current.FeedAvailable() || current.FeedUpdates ||
+			current.Assets[0].Status != "applied" || current.Assets[0].Version != revision {
+			t.Fatalf("inactive feed changed installed artwork or its consent: %+v (%v)", current, err)
+		}
+	}
+	additionID := artworkservice.MediUXLibraryChild(job.ID, core.MovieKey(6103))
+	explicit := true
+	if updates {
+		// An active phase by itself does not authorize inherited updates.
+		job.FeedUpdates = false
+		if err := a.artwork.SaveMediUXLibrary(ctx, ownerID, &job); err != nil {
+			t.Fatal(err)
+		}
+		assertFeedSuppressed()
+		job.FeedUpdates = true
+		if err := a.artwork.SaveMediUXLibrary(ctx, ownerID, &job); err != nil {
+			t.Fatal(err)
+		}
+		assertFeed(6100)
+		if _, err := a.artwork.UpdateMediUXPreferences(ctx, ownerID, additionID, nil, &explicit); err != nil {
+			t.Fatal(err)
+		}
+	}
 	job = request("POST", "/"+job.ID, `{"action":"stop"}`)
 	if job.Phase != "stopped" {
 		t.Fatalf("stop = %+v", job)
+	}
+	if updates {
+		addition, err := a.artwork.ReadMediUXApplication(ctx, ownerID, additionID)
+		if err != nil || !addition.FeedUpdates {
+			t.Fatalf("Stop cleared independent title consent: %+v (%v)", addition, err)
+		}
+		targets, err := a.artwork.MediUXFeedTargets(ctx, ownerID)
+		if err != nil || len(targets) != 1 || !slices.Equal(targets[addition.Set], []string{additionID}) {
+			t.Fatalf("Stop should leave only the independently opted-in title: %v (%v)", targets, err)
+		}
+		// Keep an edit the owner made after applying the batch.
+		exec(`UPDATE catalog_manual_artwork SET stamp='owner:later' WHERE key=? AND kind='poster'`, core.MovieKey(6103))
+		assertFeedSuppressed()
+		// The owner can still opt in this set independently of its stopped
+		// batch. The same staged image can now commit with that consent.
+		if _, err := a.artwork.UpdateMediUXPreferences(ctx, ownerID, childID, nil, &explicit); err != nil {
+			t.Fatal(err)
+		}
+		assertFeed(6100)
+		if err := a.artwork.SyncMediUXFromFeed(ctx, ownerID, childID, header, staged); err != nil {
+			t.Fatalf("individually opted-in set could not update: %v", err)
+		}
+		current, err := a.artwork.ReadMediUXApplication(ctx, ownerID, childID)
+		if err != nil || len(current.Assets) != 1 || current.Assets[0].Version == revision || current.Assets[0].Source.Art.ID != asset.Source.Art.ID {
+			t.Fatalf("independent feed update did not commit: %+v (%v)", current, err)
+		}
 	}
 	job = request("POST", "/"+job.ID, `{"action":"revert"}`)
 	job = load()
