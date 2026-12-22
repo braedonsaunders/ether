@@ -209,6 +209,7 @@ def check_plex_case(media_path, event_path, wire_path):
         failures.append("the Plex case requires the native client and a normal two-slot server")
     if (
         wire.get("client") != "Plex"
+        or wire.get("stage") not in ("tune", "decision", "start")
         or wire.get("maxHeight") != 720
         or wire.get("maxBitrateKbps") != 4000
     ):
@@ -247,6 +248,11 @@ def check_plex_case(media_path, event_path, wire_path):
         failures.append("no stable channel encoder served both clients before and during VOD")
     for cap in (0, 4000):
         viewer = viewers.get(cap, {})
+        first = next((s for s in viewer.get("segments", []) if s.get("videoFrames", 0) > 0), None)
+        if cap == 4000 and (
+            first is None or first.get("height") != 720 or (first.get("publishedKbps") or 0) <= 0 or first["publishedKbps"] > 4000
+        ):
+            failures.append("Plex's first decodable media was outside 720p/4000 kbps")
         if viewer.get("firstProgrammeMarker") is None or any(
             b["sequenceGap"] or any(abs(b.get(track + "GapSeconds") or 0) > MAX_CLOCK_GAP_SECONDS for track in ("video", "audio"))
             for b in viewer.get("boundaries", [])
@@ -259,6 +265,10 @@ def check_plex_case(media_path, event_path, wire_path):
         failures.append("no real forced movie transcode with decodable media")
     return {
         "sha": case["sha"], "limit": case["limit"], "wire": wire,
+        "firstMediaByCap": {
+            cap: next((s for s in viewers.get(cap, {}).get("segments", []) if s.get("videoFrames", 0) > 0), None)
+            for cap in (0, 4000)
+        },
         "stablePids": {phase: sorted(pids) for phase, pids in sampled_pids.items()},
         "simultaneousChannelMedia": observations, "vodOutcome": outcome,
         "vodFirstDecodableFetchSeconds": vod.get("firstDecodableFetchSeconds"), "failures": failures,

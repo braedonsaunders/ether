@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -184,8 +185,21 @@ func TestChannelQualityRealForcedVODAtCapacity(t *testing.T) {
 				}
 			} else {
 				defer m.Stop(vod.ID())
+				playlist := httptest.NewRecorder()
+				vod.ServePlaylist(playlist, httptest.NewRequest(http.MethodGet, "/index.m3u8", nil).WithContext(ctx))
+				var name string
+				segment := -1
+				for line := range strings.SplitSeq(playlist.Body.String(), "\n") {
+					if n, ok := transcode.ParseSegmentName(strings.TrimSpace(line)); ok && n >= 0 {
+						name, segment = strings.TrimSpace(line), n
+						break
+					}
+				}
+				if playlist.Code != http.StatusOK || segment < 0 {
+					t.Fatalf("forced VOD playlist admitted no media: HTTP %d", playlist.Code)
+				}
 				media := httptest.NewRecorder()
-				vod.ServeSegment(media, httptest.NewRequest(http.MethodGet, "/0.ts", nil).WithContext(ctx), 0)
+				vod.ServeSegment(media, httptest.NewRequest(http.MethodGet, "/"+strings.TrimLeft(name, "/"), nil).WithContext(ctx), segment)
 				if media.Code != http.StatusOK || media.Body.Len() == 0 {
 					t.Errorf("forced VOD did not publish encoded media: status %d after %s (%d bytes)", media.Code, time.Since(tuneTime).Round(time.Millisecond), media.Body.Len())
 				}
