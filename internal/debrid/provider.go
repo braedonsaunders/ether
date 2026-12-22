@@ -947,6 +947,7 @@ func call(ctx context.Context, hc *http.Client, base string, r apiRequest, auth 
 		if cause := context.Cause(req.Context()); cause != nil && ctx.Err() == nil {
 			return 0, nil, cause
 		}
+		keepWholeOf(ctx).fail()
 		return 0, nil, fmt.Errorf("%w: %w", ErrTransport, sanitize(err))
 	}
 	defer resp.Body.Close()
@@ -967,6 +968,9 @@ func call(ctx context.Context, hc *http.Client, base string, r apiRequest, auth 
 	// Keep readings need a whole JSON body on every status, including a
 	// provider's definitive answer that an item is gone.
 	whole := keepWholeOf(ctx)
+	if resp.StatusCode >= http.StatusInternalServerError {
+		whole.fail()
+	}
 	readBody := func(limit int64) ([]byte, error) {
 		data, err := io.ReadAll(io.LimitReader(resp.Body, limit))
 		stated := resp.StatusCode == http.StatusNoContent && r.statesEmpty != nil && r.statesEmpty(resp.Header)
@@ -1009,6 +1013,7 @@ func call(ctx context.Context, hc *http.Client, base string, r apiRequest, auth 
 	}
 	data, err := readBody(limit)
 	if err != nil {
+		whole.fail()
 		return resp.StatusCode, nil, fmt.Errorf("%w: %w", ErrTransport, sanitize(err))
 	}
 	if r.maxResponseBytes > 0 && int64(len(data)) > r.maxResponseBytes {

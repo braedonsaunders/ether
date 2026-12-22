@@ -810,6 +810,11 @@ func (p *torBox) requestDL(ctx context.Context, torrentID, fileID string, size i
 		p.forgetKnown(torrentID)
 		return DirectLink{}, fmt.Errorf("torbox: requestdl returned no link: %w", ErrGone)
 	}
+	return p.directLink(link, size)
+}
+
+// directLink is TorBox's link answer without the account's token in it.
+func (p *torBox) directLink(link string, size int64) (DirectLink, error) {
 	dl := DirectLink{URL: link, Size: size, Expires: p.opts.Now().Add(torBoxLinkTTL)}
 	if providerCredentialEcho(p.key, link) && fixedAPIHost(p.opts.BaseURL) == fixedAPIHost(torBoxBase) {
 		if stripped, ok := torBoxTokenSlot(link, p.key, ""); ok && guardProviderURL(p.key, stripped, true) == nil {

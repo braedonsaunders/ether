@@ -16,6 +16,12 @@ import (
 func keepReadOptions(answer func(*http.Request) (int, string)) ProviderOptions {
 	return ProviderOptions{BaseURL: "https://provider.invalid", HTTPClient: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		status, body := answer(r)
+		if status < 0 {
+			if err := r.Context().Err(); err != nil {
+				return nil, err
+			}
+			return nil, errors.New("connection reset")
+		}
 		h := http.Header{}
 		if r.URL.Path == "/torrents" {
 			h.Set("X-Total-Count", fmt.Sprint(strings.Count(body, `"id"`)))

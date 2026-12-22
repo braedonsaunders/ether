@@ -186,6 +186,8 @@ type keepDLFile struct {
 	Name        string `json:"name"`
 	Size        int64  `json:"size"`
 	DownloadURL string `json:"downloadUrl"`
+	// DownloadPercent is read by keepDLPercent.
+	DownloadPercent json.RawMessage `json:"downloadPercent"`
 }
 
 // keepExplore is files for Keep: a file without a link too, not selected.

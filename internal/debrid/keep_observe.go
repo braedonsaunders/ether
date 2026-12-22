@@ -378,8 +378,10 @@ type keepWhole struct {
 	// success other than 200. A 204 whose headers state an empty list is not
 	// graded: each provider says itself when its 204 is a whole answer
 	// (apiRequest.statesEmpty).
-	part  atomic.Bool
-	outer *keepWhole
+	part atomic.Bool
+	// failed: a request got no answer, or the provider's server failed.
+	failed atomic.Bool
+	outer  *keepWhole
 }
 
 type keepWholeKey struct{}
@@ -409,6 +411,12 @@ func (w *keepWhole) grade(status int, body []byte, cut bool) {
 	}
 	for ; w != nil; w = w.outer {
 		w.part.Store(true)
+	}
+}
+
+func (w *keepWhole) fail() {
+	for ; w != nil; w = w.outer {
+		w.failed.Store(true)
 	}
 }
 

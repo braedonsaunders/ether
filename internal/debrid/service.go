@@ -3277,7 +3277,7 @@ func (s *Service) Refresh(ctx context.Context, p Payload, force bool) (Payload, 
 		return p, nil
 	}
 	if !force && (p.IsPluginProvider() || config.DebridKindAllowed(p.Kind)) {
-		if stored, ok := s.storedPayload(ctx, p.Key); ok && (stored.IsPluginProvider() || config.DebridKindAllowed(stored.Kind)) && s.fresh(stored) && s.checkMediaPaused(stored.Provider, stored.URL) == nil && stored.Path == p.Path && stored.sameStreamEncoding(p) {
+		if stored, ok := s.storedPayload(ctx, p.Key); ok && !p.Held && (stored.IsPluginProvider() || config.DebridKindAllowed(stored.Kind)) && s.fresh(stored) && s.checkMediaPaused(stored.Provider, stored.URL) == nil && stored.Path == p.Path && stored.sameStreamEncoding(p) {
 			return stored, nil
 		}
 		if s.fresh(p) && s.safeProviderPayloadLinks(p) && s.checkMediaPaused(p.Provider, p.URL) == nil {
@@ -3288,6 +3288,9 @@ func (s *Service) Refresh(ctx context.Context, p Payload, force bool) (Payload, 
 	// The fresh-link fast path above is still safe during the cache race.
 	if PlayCacheOnly(ctx) {
 		return p, ErrPlayCacheDeferred
+	}
+	if p.Held {
+		return s.refreshHeld(ctx, p)
 	}
 	var errs []error
 	gone, missing := 0, 0
@@ -3383,10 +3386,38 @@ func (s *Service) Refresh(ctx context.Context, p Payload, force bool) (Payload, 
 	return p, fmt.Errorf("debrid: refresh link for %s: %w (%v)", p.Name(), core.ErrSourceUnavailable, joined)
 }
 
+// refreshHeld renews a held payload's link on its own provider and item.
+// When that fails the link is dead, as any link whose item is gone.
+func (s *Service) refreshHeld(ctx context.Context, p Payload) (Payload, error) {
+	e := s.entryByID(p.Provider)
+	if e == nil {
+		return p, fmt.Errorf("debrid: refresh link for %s: %w", p.Name(), core.ErrSourceUnavailable)
+	}
+	if err := e.blocked(s.now()); err != nil {
+		return p, err
+	}
+	// Only the account's pause holds here. The old link's host being paused is
+	// a reason to renew; the new link's is checked once it is known.
+	if err := s.checkMediaPaused(p.Provider, ""); err != nil {
+		return p, err
+	}
+	out, err := s.relink(ctx, e, p)
+	if err == nil {
+		return out, nil
+	}
+	if ctx.Err() != nil && !errors.Is(err, core.ErrDebridThrottled) {
+		return p, ctx.Err()
+	}
+	return p, fmt.Errorf("debrid: refresh link for %s: %w (%w)", p.Name(), core.ErrSourceUnavailable, err)
+}
+
 // alternateProvider obtains the same torrent file on another provider after
 // a media host refuses connections. It never treats a different signed URL
 // on the same host as a change of route.
 func (s *Service) alternateProvider(ctx context.Context, p Payload) (Payload, error) {
+	if p.Held {
+		return p, core.ErrSourceUnavailable
+	}
 	entries, err := s.mediaAvailableEntries(s.active())
 	if err != nil {
 		return p, err
@@ -3451,6 +3482,9 @@ func (s *Service) relink(ctx context.Context, e *entry, p Payload) (Payload, err
 }
 
 func (s *Service) relinkWithValidation(ctx context.Context, e *entry, p Payload, validate func(Payload) error) (Payload, error) {
+	if p.Held {
+		return s.relinkHeld(ctx, e, p, validate)
+	}
 	parent := ctx
 	ctx, finish := e.cachedPlaybackContext(ctx)
 	defer finish()

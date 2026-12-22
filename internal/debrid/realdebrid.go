@@ -1016,6 +1016,8 @@ func (p *realDebrid) Link(ctx context.Context, h Handle) (DirectLink, error) {
 	return p.pace.linkRemembered(ctx, h, p.opts.Now, p.link)
 }
 
+var errRDNoLink = fmt.Errorf("real-debrid: unrestrict returned no link: %w", ErrGone)
+
 func (p *realDebrid) link(ctx context.Context, h Handle) (DirectLink, error) {
 	link := h.Link
 	if link == "" {
@@ -1041,7 +1043,7 @@ func (p *realDebrid) link(ctx context.Context, h Handle) (DirectLink, error) {
 		return DirectLink{}, err
 	}
 	if out.Download == "" {
-		return DirectLink{}, fmt.Errorf("real-debrid: unrestrict returned no link: %w", ErrGone)
+		return DirectLink{}, errRDNoLink
 	}
 	return DirectLink{URL: out.Download, Size: out.Filesize, Expires: p.opts.Now().Add(realDebridLinkTTL)}, nil
 }
