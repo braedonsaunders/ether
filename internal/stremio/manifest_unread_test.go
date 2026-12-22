@@ -84,6 +84,9 @@ func TestUnreadManifestIsNotAnEmptyAnswer(t *testing.T) {
 		"refused":      answer(http.StatusForbidden, "", ""),
 		"unreachable":  refuse,
 		"not JSON":     answer(http.StatusOK, "<html>", ""),
+		"error object": answer(http.StatusOK, `{"error":"try again later"}`, ""),
+		"empty object": answer(http.StatusOK, `{}`, ""),
+		"only an id":   answer(http.StatusOK, `{"id":"x"}`, ""),
 	} {
 		t.Run(name, func(t *testing.T) {
 			a := &manifestAddon{manifest: manifest, streams: answer(http.StatusOK, movieStreams("", hashA), "")}
@@ -113,6 +116,7 @@ func TestUnreadManifestFailsOnlyWhatItKeptFromBeingAsked(t *testing.T) {
 	imdbSpecial := special
 	imdbSpecial.IDs.TMDB = 0
 	down := answer(http.StatusInternalServerError, "", "")
+	notOne := answer(http.StatusOK, `{"error":"try again later"}`, "")
 	for _, tc := range []struct {
 		name     string
 		earlier  string // a manifest read before, now due for a refresh
@@ -131,6 +135,10 @@ func TestUnreadManifestFailsOnlyWhatItKeptFromBeingAsked(t *testing.T) {
 		{name: "whole show", manifest: down, req: core.SearchRequest{Type: core.TypeShow, IDs: core.IDs{TMDB: 5}, Title: "Show"}},
 		{name: "known to take only IMDb", manifest: answer(http.StatusOK, imdbManifest, ""), req: tmdbMovie},
 		{name: "refresh failed, known to take only IMDb", earlier: imdbManifest, manifest: down, req: tmdbMovie},
+		{name: "no manifest, movie by IMDb", manifest: notOne, req: imdbMovie, asked: "movie/tt0816692.json"},
+		{name: "refreshed with no manifest, known to take TMDB", earlier: tmdbManifest, manifest: notOne, req: tmdbMovie, asked: "movie/tmdb:603.json"},
+		{name: "manifest without an id", manifest: answer(http.StatusOK, `{"resources":["stream"],"types":["movie"],"idPrefixes":["tmdb:"]}`, ""), req: tmdbMovie, asked: "movie/tmdb:603.json"},
+		{name: "manifest with only catalogs", manifest: answer(http.StatusOK, `{"id":"x","catalogs":[{"type":"movie","id":"top"}]}`, ""), req: imdbMovie},
 		{name: "refresh failed, known to take TMDB", earlier: tmdbManifest, manifest: down, req: tmdbMovie, asked: "movie/tmdb:603.json"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

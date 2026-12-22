@@ -336,6 +336,11 @@ func (b *Backend) currentManifest(ctx context.Context) (*Manifest, error) {
 		mctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		err := getJSON(mctx, b.client, b.base, "/manifest.json", maxManifest, &fetched)
 		cancel()
+		if err == nil && !fetched.Valid() && len(fetched.Resources) == 0 {
+			// Such as an error object. Some addons leave out their id, so
+			// resources alone are enough.
+			err = fmt.Errorf("stremio: %s did not answer with an addon manifest", b.base.Host)
+		}
 		if err != nil {
 			if m != nil {
 				return m, nil
