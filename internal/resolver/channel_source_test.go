@@ -60,6 +60,24 @@ func TestReadyUHDChannelOpeningUsesAuthorizedNativeAndCachedSources(t *testing.T
 	if got, err := s.ResolveReadyChannel(ctx, req); !errors.Is(err, core.ErrNotAvailable) {
 		t.Fatalf("stall should leave the ordinary tune in charge: %#v (%v)", got, err)
 	}
+
+	cfg.Resolver.SourcePreference, cfg.Resolver.SourceAlwaysFirst = PreferUsenet, true
+	us := New(idx, fakeHealth{}, nil, cfg, Options{})
+	defer us.Close()
+	us.SetSourceSignals(cachedSet{hashA: true})
+	news := withParsed(rel("usenet-uhd", "The.Signal.1999.2160p.WEB-DL.H.265-USENET", 8000))
+	news.Protocol = core.ProtocolUsenet
+	us.rememberSearchResults(us.titleSearchRequest(title), []core.Release{remote, news})
+	us.markVerified(ctx, news.ID)
+	req.User = &core.User{ID: 2, AllowedLibraries: []core.LibraryID{7}}
+	req.Client.BroadcastReadyRelease = ""
+	if got, ok := us.ReadyChannelRelease(ctx, req); !ok || got.ID != news.ID {
+		t.Fatalf("Always Usenet ready 4K selected %q (%v), want %q", got.ID, ok, news.ID)
+	}
+	req.Client.BroadcastReadyRelease = local.ID
+	if got, err := us.ResolveReadyChannel(ctx, req); !errors.Is(err, core.ErrNotAvailable) {
+		t.Fatalf("ready opening ignored the new Usenet-only policy: %#v (%v)", got, err)
+	}
 }
 
 // Broadcast selection must never promote a verified REMUX above a source

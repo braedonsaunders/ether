@@ -103,7 +103,8 @@ func (s *Service) readyChannelFromMode(ctx context.Context, req core.ResolveRequ
 			!s.ChannelSourceAllowed(ctx, r, req.Client, req.Title) || publication.Reject(r) != "" {
 			return false
 		}
-		if uhdOpening && max(r.Info.Height, releaseparse.Parse(r.Name).Height) < 2160 {
+		if uhdOpening && (max(r.Info.Height, releaseparse.Parse(r.Name).Height) < 2160 ||
+			(usenetOnlyConfigured(cfg) && r.Protocol != core.ProtocolUsenet)) {
 			return false
 		}
 		if uhdOpening && (r.GrantedLocalFile() || s.knownCached(r)) {
