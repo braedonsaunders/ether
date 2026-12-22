@@ -188,3 +188,38 @@ func TestStoredSuccessorProviderWindowUsesStoryOrderAndAirDate(t *testing.T) {
 		}
 	}
 }
+
+func TestStoredSuccessorAfterSpecialUsesViewersRegularEpisode(t *testing.T) {
+	c := newChunkTestCatalog(t)
+	ctx := t.Context()
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	c.SetNow(func() time.Time { return now })
+	released := now.AddDate(0, 0, -1)
+	const showID = 105
+	show := core.ShowKey(showID)
+	special := core.EpisodeKey(showID, 0, 1)
+	episode := func(n int) core.RatingKey { return core.EpisodeKey(showID, 1, n) }
+	titles := []core.Title{
+		{Key: show, Type: core.TypeShow, Released: released},
+		{Key: special, Type: core.TypeEpisode, ShowKey: show, Episode: 1, Released: released},
+	}
+	for n := 1; n <= 3; n++ {
+		titles = append(titles, core.Title{Key: episode(n), Type: core.TypeEpisode, ShowKey: show, Season: 1, Episode: n, Released: released})
+	}
+	if err := c.UpsertDetailedTitles(ctx, titles); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.db.ExecContext(ctx, `INSERT INTO state_watch(user_id,rating_key,view_count,last_viewed_at) VALUES (1,?,1,?)`, episode(2), now.Unix()); err != nil {
+		t.Fatal(err)
+	}
+	windows := [][]any{{special, show, 0, 1, "", "", released.Format(time.DateOnly)}}
+	for _, tc := range []struct {
+		user int64
+		want core.RatingKey
+	}{{1, episode(3)}, {2, episode(1)}} {
+		got, err := c.storedSuccessorWindows(ctx, windows, &tc.user, false, now, true)
+		if keys := got[special]; err != nil || len(keys) != 1 || keys[0] != tc.want {
+			t.Fatalf("viewer %d: successors=%v, want [%v], err=%v", tc.user, keys, tc.want, err)
+		}
+	}
+}

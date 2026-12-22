@@ -1,5 +1,7 @@
 package catalog
 
+import "github.com/braedonsaunders/ether/internal/store"
+
 // canonicalEpisodeMembership admits provider episodes under a known season
 // header. Legacy mirrors may have just a few headers, or none at all: only a
 // detailed TMDB show with all its regular season summaries can exclude a
@@ -8,10 +10,16 @@ package catalog
 // own membership.
 func (c *Catalog) canonicalEpisodeMembership(alias, showKey string) string {
 	ep := alias + "."
+	parentLimit := ""
+	if store.DialectOf(c.db) == store.Postgres {
+		// Keep the parent check correlated with this show's season. An
+		// unbounded EXISTS can become a hash of the whole season index.
+		parentLimit = " LIMIT 1 OFFSET 0"
+	}
 	return `(CASE WHEN EXISTS (
 		SELECT 1 FROM catalog_titles parent` + c.indexedBy("catalog_titles_show_seasons") + `
 		WHERE parent.show_key=` + ep + `show_key AND parent.type='season' AND parent.season=` + ep + `season
-		  AND parent.key<3900000000000000
+		  AND parent.key<3900000000000000` + parentLimit + `
 	) THEN TRUE ELSE ` + c.canonicalHeaderlessEpisodeMembership(alias, showKey) + ` END)`
 }
 

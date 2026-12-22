@@ -205,11 +205,20 @@ func (c *Catalog) storedSuccessorWindows(ctx context.Context, windows [][]any, u
 		json_extract(value,'$[3]'),json_extract(value,'$[4]'),json_extract(value,'$[5]'),json_extract(value,'$[6]') FROM json_each(?)`
 	array := "json_group_array"
 	regularAirDate := "strftime('%Y-%m-%d', t.released_ts, 'unixepoch')"
+	resolvedMode := ""
+	anchorTitle := "catalog_titles t ON t.key=r.regular_key"
 	if store.DialectOf(c.db) == store.Postgres {
 		source = `SELECT CAST(value->>0 AS BIGINT),CAST(value->>1 AS BIGINT),CAST(value->>2 AS INTEGER),
 			CAST(value->>3 AS INTEGER),value->>4,value->>5,value->>6 FROM json_array_elements(CAST(? AS JSON))`
 		array = "json_agg"
 		regularAirDate = "to_char(to_timestamp(t.released_ts) AT TIME ZONE 'UTC', 'YYYY-MM-DD')"
+		// Resolve the optional regular key once per requested anchor, then
+		// fetch that one row. A plain join can hash the entire title table.
+		resolvedMode = " MATERIALIZED"
+		anchorTitle = `LATERAL (
+			SELECT season,episode,release_known,released_ts
+			FROM catalog_titles WHERE key=r.regular_key OFFSET 0
+		) t ON TRUE`
 	}
 	encoded, _ := json.Marshal(windows)
 	args := []any{string(encoded), now.Unix(), now.UTC().Format(time.DateOnly)}
@@ -241,7 +250,7 @@ func (c *Catalog) storedSuccessorWindows(ctx context.Context, windows [][]any, u
 	}
 	query := `WITH requested(anchor_key,show_key,season,episode,provider,order_kind,air_date) AS (` + source + `),
 	clock(now_ts,today,uid) AS (SELECT CAST(? AS BIGINT),CAST(? AS TEXT),` + user + `),
-	resolved AS (
+	resolved AS` + resolvedMode + ` (
 		SELECT r.*, CASE WHEN r.season=0 AND clock.uid>0 THEN (
 			SELECT regular.key FROM state_continue_watch_candidates w
 			JOIN catalog_titles regular ON regular.key=w.rating_key
@@ -253,7 +262,7 @@ func (c *Catalog) storedSuccessorWindows(ctx context.Context, windows [][]any, u
 		SELECT r.anchor_key,r.show_key,COALESCE(t.season,r.season) AS season,COALESCE(t.episode,r.episode) AS episode,
 			r.provider,r.order_kind,CASE WHEN t.release_known=1 THEN ` + regularAirDate + ` ELSE r.air_date END AS air_date,
 			COALESCE(r.regular_key,r.anchor_key) AS effective_key
-		FROM resolved r LEFT JOIN catalog_titles t ON t.key=r.regular_key
+		FROM resolved r LEFT JOIN ` + anchorTitle + `
 	)
 	SELECT a.anchor_key, COALESCE(CASE WHEN a.provider='' THEN (
 		SELECT CAST(` + array + `(key ORDER BY season,episode) AS TEXT) FROM (
