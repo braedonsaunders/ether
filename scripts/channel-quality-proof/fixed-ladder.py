@@ -15,6 +15,7 @@ SMALL = CAPS - {0}
 SETTLE_SECONDS = 8
 RECOVERY_SECONDS = 60
 MAX_CLOCK_GAP_SECONDS = 0.5
+STARTUP_SKIP_SEGMENTS = 2
 
 
 def utc(value):
@@ -37,7 +38,108 @@ def captured_between(viewer, phases, phase, settle=0):
     ]
 
 
-def check_case(media_path, event_path, policy="strict"):
+def startup_cap(cap, viewer, viewers, events, failures, applied=None, first_fetch=None):
+    """Check archived bytes against the setting time, separate from fetching time."""
+    applied = applied or {}
+    rows = [e for e in events if e.get("cap") == cap]
+    setting = next((e for e in rows if e.get("event") == "quality_applied"), None)
+    if setting is None:
+        setting = applied or next((e for e in rows if e.get("event") == "join"), {})
+    cutoff = utc(setting["utc"]) if setting.get("utc") else None
+    fetched = {e["seq"]: e for e in rows if e.get("event") == "segment"}
+    segments = {s["seq"]: s for s in viewer.get("segments", []) if s.get("videoFrames", 0) > 0}
+    first = next(iter(segments), None)
+    if first_fetch is None:
+        first_fetch = next(iter(fetched.values()), {})
+    first_fetch_time = utc(first_fetch["utc"]) if first_fetch.get("utc") else None
+    observed_starts = [e for e in rows if e.get("event") in ("viewer_start", "first_advertised")]
+    starts = next((e for e in observed_starts if e.get("firstSegment") == first), None)
+    if starts is None:
+        starts = next(iter(observed_starts), applied)
+    start = starts.get("firstSegment", starts.get("firstSequence"))
+    start_on_time = bool(starts.get("utc")) and cutoff is not None and first_fetch_time is not None and (
+        cutoff <= utc(starts["utc"]) <= first_fetch_time
+    )
+    changes = [
+        e for e in rows if e.get("event") == "bitrate_changed" and e.get("bitrateKbps") == cap
+        and isinstance(e.get("firstSegment"), int) and cutoff is not None and e.get("utc") and utc(e["utc"]) >= cutoff
+    ]
+
+    # A fetch by any viewer before the cutoff proves that exact media payload existed.
+    seen_before = {
+        s["mediaSHA256"]
+        for v in viewers.values() for s in v.get("segments", [])
+        if cutoff is not None and s.get("mediaSHA256") and s.get("fetchedAt")
+        and utc(s["fetchedAt"]) < cutoff
+    }
+    preexisting, published_after, buffered, violations = set(), set(), [], []
+    for seq, segment in segments.items():
+        publication = fetched.get(seq, {}).get("publishedAt")
+        if cutoff is not None and publication:
+            (preexisting if utc(publication) < cutoff else published_after).add(seq)
+        elif segment.get("mediaSHA256") in seen_before:
+            preexisting.add(seq)
+        media_bytes, seconds = segment.get("mediaBytes"), segment.get("mediaSeconds")
+        measured = media_bytes * 0.008 / seconds if media_bytes and seconds and seconds > 0 else None
+        ceiling = cap * 2 if seq in preexisting else cap
+        if measured is None or measured > ceiling:
+            violations.append({"seq": seq, "measuredKbps": measured, "allowedKbps": ceiling, "publishedAt": publication})
+        elif measured > cap:
+            buffered.append(seq)
+    if violations:
+        failures.append(f"cap {cap} exceeded its verified media allowance or lacks byte evidence")
+    exact_start = start_on_time and start == first
+    start_proof = starts.get("event", "leased") if exact_start else None
+    if not buffered and first is not None and not any(v["seq"] == first for v in violations):
+        if start_proof is None and start_on_time and start == 0:
+            start_proof = "leased-default"
+        if start_proof is None and first_fetch_time is not None and any(
+            e["firstSegment"] == first and utc(e["utc"]) <= first_fetch_time for e in changes
+        ):
+            start_proof = "matching-bitrate-change"
+    if cutoff is None or first is None or first_fetch.get("seq") != first or start_proof is None:
+        failures.append(f"cap {cap} lacks a matching cap timestamp, first fetched segment or observed start")
+    if buffered and not exact_start:
+        failures.append(f"cap {cap} used buffered over-cap media without its matching leased first segment")
+    return {
+        "cutoffUtc": setting.get("utc"), "leasedFirstSegment": start, "startProof": start_proof,
+        "bufferedAboveCap": buffered,
+        "capViolations": violations, "bitrateChanges": changes,
+        "preexisting": sorted(preexisting), "publishedAfter": sorted(published_after),
+    }
+
+
+def playback_jumps(cap, viewer, events, startup=None):
+    segments = {s["seq"]: s for s in viewer.get("segments", [])}
+    unsupported, startup_skips = [], []
+    for boundary in viewer.get("boundaries", []):
+        gaps = [boundary[k] for k in ("videoGapSeconds", "audioGapSeconds") if boundary.get(k) is not None]
+        if not any(abs(gap) > MAX_CLOCK_GAP_SECONDS for gap in gaps):
+            continue
+        before, after = boundary["before"], boundary["after"]
+        left, right = segments.get(before, {}), segments.get(after, {})
+        duration = max(left.get("mediaSeconds") or 0, right.get("mediaSeconds") or 0)
+        evidence = any(
+            e.get("event") == "startup_skip" and e.get("cap") == cap
+            and e.get("before") == before and e.get("after") == after and e.get("skippedSegments") in (1, 2)
+            for e in events
+        )
+        crosses_cutoff = startup and before in startup["preexisting"] and (
+            after in startup["publishedAfter"] or any(before < e["firstSegment"] <= after for e in startup["bitrateChanges"])
+        )
+        if (
+            startup and not startup_skips and (evidence or crosses_cutoff)
+            and right.get("declaredDiscontinuity") is True and not boundary["sequenceGap"]
+            and duration > 0 and min(gaps) >= -MAX_CLOCK_GAP_SECONDS
+            and max(gaps) <= STARTUP_SKIP_SEGMENTS * duration + MAX_CLOCK_GAP_SECONDS
+        ):
+            startup_skips.append(boundary)
+        else:
+            unsupported.append(boundary)
+    return unsupported, startup_skips
+
+
+def check_case(media_path, event_path, policy="strict", startup_policy="strict"):
     media = json.loads(media_path.read_text())
     events = read_events(event_path)
     case = next(e for e in events if e.get("event") == "case")
@@ -71,6 +173,7 @@ def check_case(media_path, event_path, policy="strict"):
     settled_rates = {}
     first_frames = {}
     clock_gaps = {}
+    startups = {}
     for cap in sorted(CAPS):
         v = viewers.get(cap, {})
         if v.get("firstProgrammeMarker") is None:
@@ -81,13 +184,17 @@ def check_case(media_path, event_path, policy="strict"):
             "seq": first.get("seq"), "height": first.get("height"), "publishedKbps": first_rate,
             "firstDecodableFetchSeconds": v.get("firstDecodableFetchSeconds"),
         }
-        if cap > 0 and first and (first_rate is None or first_rate > cap):
-            failures.append(f"cap {cap} was not honored in its first decoded segment")
+        startup = None
+        if cap > 0:
+            if startup_policy == "buffered-2x":
+                startup = startups[cap] = startup_cap(cap, v, viewers, events, failures)
+            elif first and (first_rate is None or first_rate > cap):
+                failures.append(f"cap {cap} was not honored in its first decoded segment")
         if any("error" in s for s in v.get("segments", [])) or any(b["sequenceGap"] for b in v.get("boundaries", [])):
             failures.append(f"cap {cap} has incomplete archived media")
-        jumps = [b for b in v.get("boundaries", []) if any(
-            abs(b.get(track + "GapSeconds") or 0) > MAX_CLOCK_GAP_SECONDS for track in ("video", "audio")
-        )]
+        jumps, bounded = playback_jumps(cap, v, events, startup)
+        if startup is not None:
+            startup["boundedPlaybackSkips"] = bounded
         if jumps:
             clock_gaps[cap] = jumps
             failures.append(f"cap {cap} has an audio or video clock jump over {MAX_CLOCK_GAP_SECONDS:g} s")
@@ -196,11 +303,13 @@ def check_case(media_path, event_path, policy="strict"):
             failures.append(f"no decoded {shared_full_height}p media above the shared 3000 kbps after departure and settling")
 
     return {
-        "sha": case["sha"], "policy": policy, "limit": limit, "trial": trial, "reverse": case["reverse"],
+        "sha": case["sha"], "policy": policy, "startupPolicy": startup_policy,
+        "limit": limit, "trial": trial, "reverse": case["reverse"],
         "actualArrivalOrder": joins, "channelJoinPeak": peak_joining, "physicalPeak": peak,
         "settledPhysicalSamples": len(settled), "settledEncoderFlags": settled[-1].get("encoders", []) if settled else [],
         "chargedSlotPeak": max(charged, default=None),
         "firstMediaByCap": first_frames,
+        "startupByCap": startups,
         "settledKbpsByCap": settled_rates, "vod": vod, "fullKbpsAfterDeparture": rate(returned),
         "settledHeightsByCap": {cap: sorted({s["height"] for s in rows}) for cap, rows in settled_media.items()},
         "clockGapsByCap": clock_gaps,
@@ -209,7 +318,7 @@ def check_case(media_path, event_path, policy="strict"):
     }
 
 
-def check_plex_case(media_path, event_path, wire_path):
+def check_plex_case(media_path, event_path, wire_path, startup_policy="strict"):
     media = json.loads(media_path.read_text())
     events = read_events(event_path)
     wire = json.loads(wire_path.read_text())
@@ -252,6 +361,9 @@ def check_plex_case(media_path, event_path, wire_path):
         application_proven = utc(applied["utc"]) <= utc(plex_first_fetch["utc"])
     if not application_proven:
         failures.append("no observed cap application and leased sequence before Plex's first media on the same session")
+    startup = None
+    if startup_policy == "buffered-2x":
+        startup = startup_cap(4000, viewers.get(4000, {}), viewers, events, failures, applied, plex_first_fetch)
     physical = [e for e in events if e.get("event") == "physical" and e.get("phase") != "closed"]
     if not physical or any(e["count"] > 2 or e["count"] != len(set(e["pids"])) or e["limit"] != 2 for e in physical):
         failures.append("physical evidence must count at most two encoders throughout")
@@ -286,13 +398,14 @@ def check_plex_case(media_path, event_path, wire_path):
         viewer = viewers.get(cap, {})
         first = first_media[cap]
         if cap == 4000 and (
-            first is None or first.get("height") != 720 or (first.get("publishedKbps") or 0) <= 0 or first["publishedKbps"] > 4000
+            first is None or first.get("height") != 720 or (first.get("publishedKbps") or 0) <= 0
+            or (startup_policy == "strict" and first["publishedKbps"] > 4000)
         ):
-            failures.append("Plex's first decodable media was outside 720p/4000 kbps")
-        if viewer.get("firstProgrammeMarker") is None or any(
-            b["sequenceGap"] or any(abs(b.get(track + "GapSeconds") or 0) > MAX_CLOCK_GAP_SECONDS for track in ("video", "audio"))
-            for b in viewer.get("boundaries", [])
-        ):
+            failures.append("Plex's first decodable media was outside its picture or bitrate allowance")
+        jumps, bounded = playback_jumps(cap, viewer, events, startup if cap == 4000 else None)
+        if cap == 4000 and startup is not None:
+            startup["boundedPlaybackSkips"] = bounded
+        if viewer.get("firstProgrammeMarker") is None or jumps or any(b["sequenceGap"] for b in viewer.get("boundaries", [])):
             failures.append(f"the {cap} viewer lacks first picture or clean clock continuity")
     request = next((e for e in events if e.get("event") == "vod_request" and e.get("cap") == -1), {})
     outcome = next((e for e in reversed(events) if e.get("event") == "vod_outcome"), {})
@@ -300,7 +413,7 @@ def check_plex_case(media_path, event_path, wire_path):
     if request.get("forced") is not True or request.get("maxBitrate") != 1_000_000 or outcome.get("pathKind") != "transcode" or vod.get("firstDecodableSegment") is None:
         failures.append("no real forced movie transcode with decodable media")
     return {
-        "sha": case["sha"], "limit": case["limit"], "wire": wire,
+        "sha": case["sha"], "limit": case["limit"], "wire": wire, "startupPolicy": startup_policy, "startup": startup,
         "capAppliedBeforeFirstMedia": application_proven, "firstMediaByCap": first_media,
         "firstPlexSegmentFetch": plex_first_fetch,
         "stablePids": {phase: sorted(pids) for phase, pids in sampled_pids.items()},
@@ -314,11 +427,12 @@ def main():
     parser.add_argument("--case", nargs=2, action="append", default=[], type=Path, metavar=("MEDIA_JSON", "EVENTS"))
     parser.add_argument("--plex-case", nargs=3, action="append", default=[], type=Path, metavar=("MEDIA_JSON", "EVENTS", "WIRE_JSON"))
     parser.add_argument("--policy", choices=("strict", "cpu-baseline-share", "cpu-720-baseline-share"), default="strict")
+    parser.add_argument("--startup-policy", choices=("strict", "buffered-2x"), default="strict")
     args = parser.parse_args()
     if not (args.case or args.plex_case):
         parser.error("provide at least one --case or --plex-case")
-    runs = [check_case(media, events, args.policy) for media, events in args.case]
-    plex = [check_plex_case(media, events, wire) for media, events, wire in args.plex_case]
+    runs = [check_case(media, events, args.policy, args.startup_policy) for media, events in args.case]
+    plex = [check_plex_case(media, events, wire, args.startup_policy) for media, events, wire in args.plex_case]
     orders = defaultdict(set)
     for run in runs:
         orders[run["sha"], run["limit"], run["trial"], run["vod"]["requested"]].add(run["reverse"])
