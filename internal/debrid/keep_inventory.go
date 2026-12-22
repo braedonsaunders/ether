@@ -383,16 +383,96 @@ func keepAddressable(p Provider, id string) bool {
 func keepFiles(ctx context.Context, p Provider, hash, id string) ([]KeepFile, error) {
 	ctx, whole := withKeepWhole(ctx)
 	files, err := keepFileList(ctx, p, hash, id)
-	if err == nil && !whole.complete() {
+	if err != nil {
+		return nil, err
+	}
+	if !whole.complete() || len(files) == 0 || len(files) > 4096 {
 		return nil, ErrListIncomplete
 	}
-	return files, err
+	out := make([]KeepFile, 0, len(files))
+	for _, f := range files {
+		path := keepPath(f.Path)
+		if path == "" || len(path) > 1024 || strings.Contains(path, "://") {
+			return nil, ErrListIncomplete
+		}
+		out = append(out, KeepFile{path, f.Size, f.selected})
+	}
+	return out, nil
 }
 
-func keepFileList(ctx context.Context, p Provider, hash, id string) ([]KeepFile, error) {
+// KeepCopyFact is what the read of an item says about one bound file.
+type KeepCopyFact uint8
+
+const (
+	KeepCopyUnknown KeepCopyFact = iota // the answer leaves it open
+	KeepCopyHas                         // the item has exactly this file
+	KeepCopyLacks                       // a kept Play could not open it there
+)
+
+// keepCopyFacts reads a finished item that may be another copy of a kept
+// torrent and answers for each bound file. An error answers for none. A file
+// nobody is bound to decides nothing, whatever is odd about it.
+func keepCopyFacts(ctx context.Context, p Provider, hash, id string, bound []KeepFile) ([]KeepCopyFact, error) {
+	ctx, whole := withKeepWhole(ctx)
+	files, err := keepFileList(ctx, p, hash, id)
+	unusable := errors.Is(err, errKeepUnusable)
+	if err != nil && !unusable {
+		return nil, err
+	}
+	if !whole.complete() || !unusable && len(files) == 0 {
+		return nil, ErrListIncomplete
+	}
+	out := make([]KeepCopyFact, len(bound))
+	if _, ok := p.(*torBox); ok && slices.ContainsFunc(files, func(f File) bool { return f.ID == "" }) {
+		return out, nil // Play takes no file of a list with an id it cannot ask by
+	}
+	for i, f := range bound {
+		if out[i] = KeepCopyLacks; !unusable {
+			out[i] = keepCopyFact(files, f)
+		}
+	}
+	return out, nil
+}
+
+// keepCopyFact judges one bound file on an item's whole list by the match a
+// kept Play makes (heldFile). A path the list has twice, in any letter case,
+// a size it does not say and an id it gives to two files leave it open.
+func keepCopyFact(files []File, bound KeepFile) KeepCopyFact {
+	if bound.Path == "" || bound.Size <= 0 {
+		return KeepCopyLacks // no file at all
+	}
+	if at, err := heldFile(files, bound.Path, bound.Size); err == nil && files[at].selected {
+		return KeepCopyHas
+	} else if err == nil {
+		return KeepCopyLacks // left out of the item, or packed
+	}
+	at := -1
+	for i, f := range files {
+		if !strings.EqualFold(keepPath(f.Path), bound.Path) {
+			continue
+		}
+		if at >= 0 || keepPath(f.Path) != bound.Path {
+			return KeepCopyUnknown
+		}
+		at = i
+	}
+	switch {
+	case at < 0:
+		return KeepCopyLacks
+	case files[at].Size <= 0:
+		return KeepCopyUnknown
+	case files[at].Size != bound.Size, files[at].ID == "" && !files[at].selected:
+		return KeepCopyLacks // another file, or one without a link
+	}
+	return KeepCopyUnknown
+}
+
+// keepFileList is the files of the finished item id as the provider lists
+// them. A file is selected when the item has it and a link to it can be
+// asked for.
+func keepFileList(ctx context.Context, p Provider, hash, id string) ([]File, error) {
 	var files []File
 	var err error
-	selected := false
 	switch p := p.(type) {
 	case *realDebrid:
 		r, readErr := p.keepInfo(ctx, id, nil)
@@ -403,7 +483,6 @@ func keepFileList(ctx context.Context, p Provider, hash, id string) ([]KeepFile,
 			return nil, ErrListIncomplete
 		}
 		files, err = keepRDFiles(r.Row.Files, r.Row.Links)
-		selected = true
 	case *allDebrid:
 		r, statusErr := p.keepMagnet(ctx, id, nil)
 		if statusErr != nil {
@@ -413,7 +492,6 @@ func keepFileList(ctx context.Context, p Provider, hash, id string) ([]KeepFile,
 			return nil, ErrListIncomplete
 		}
 		files, err = p.keepMagnetFiles(ctx, id, hash, nil)
-		selected = true
 	case *offcloud:
 		status, statusErr := p.keepStatus(ctx, id, nil)
 		if statusErr != nil {
@@ -423,7 +501,6 @@ func keepFileList(ctx context.Context, p Provider, hash, id string) ([]KeepFile,
 			return nil, ErrListIncomplete
 		}
 		files, err = p.keepExplore(ctx, id, nil)
-		selected = true
 	case *torBox:
 		r, err := p.keepTorrent(ctx, id, nil)
 		if err != nil {
@@ -437,9 +514,12 @@ func keepFileList(ctx context.Context, p Provider, hash, id string) ([]KeepFile,
 			return nil, err
 		}
 		for _, f := range rows {
-			files = append(files, File{Path: f.Name, Size: f.Size, selected: !f.Zipped}) // Keep binds no archive
+			fid := f.ID.String()
+			if !reHeldFileID.MatchString(fid) {
+				fid = "" // no id a link can be asked by (openHeldFile)
+			}
+			files = append(files, File{ID: fid, Path: f.Name, Size: f.Size, selected: !f.Zipped}) // Keep binds no archive
 		}
-		selected = true
 	case *debridLink:
 		r, err := p.keepTorrent(ctx, id)
 		if err != nil {
@@ -453,7 +533,7 @@ func keepFileList(ctx context.Context, p Provider, hash, id string) ([]KeepFile,
 			return nil, err
 		}
 		for _, f := range rows {
-			files = append(files, File{ID: f.ID, Path: f.Name, Size: f.Size, Link: f.DownloadURL})
+			files = append(files, File{ID: f.ID, Path: f.Name, Size: f.Size, Link: f.DownloadURL, selected: true})
 		}
 	case *torrin:
 		var reply apiReply
@@ -468,21 +548,7 @@ func keepFileList(ctx context.Context, p Provider, hash, id string) ([]KeepFile,
 	default:
 		return nil, ErrUnsupported
 	}
-	if err != nil {
-		return nil, err
-	}
-	if len(files) == 0 || len(files) > 4096 {
-		return nil, ErrListIncomplete
-	}
-	out := make([]KeepFile, 0, len(files))
-	for _, f := range files {
-		path := keepPath(f.Path)
-		if path == "" || len(path) > 1024 || strings.Contains(path, "://") {
-			return nil, ErrListIncomplete
-		}
-		out = append(out, KeepFile{path, f.Size, !selected || f.selected})
-	}
-	return out, nil
+	return files, err
 }
 
 // keepPath is a file path as Keep's inventory normalizes it.

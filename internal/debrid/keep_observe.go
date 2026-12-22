@@ -96,6 +96,7 @@ type Observation struct {
 	// alone, so a missing item is asked for by its id (AllDebrid).
 	byID          bool
 	lookupMissing func(context.Context, string) KeepLookup
+	copyFacts     func(context.Context, string, string, []KeepFile) ([]KeepCopyFact, error)
 	whole         *keepWhole
 }
 
@@ -126,6 +127,17 @@ func (o Observation) MissingLookup() func(context.Context, string) KeepLookup {
 		return nil
 	}
 	return o.lookupMissing
+}
+
+// CopyFacts asks a finished item (hash, then id) that the reading listed
+// for the bound files of a kept torrent (keepCopyFacts), whose recorded item
+// is missing. Only for a reading that can prove that item gone, by its whole
+// list or by an exact lookup: no other one needs a new copy.
+func (o Observation) CopyFacts() func(context.Context, string, string, []KeepFile) ([]KeepCopyFact, error) {
+	if !o.CanProveAbsence() && o.MissingLookup() == nil || o.Coverage != CoverageComplete || o.Err != nil || !o.Identified() || !o.whole.complete() {
+		return nil
+	}
+	return o.copyFacts
 }
 
 // keepPolicy is what Keep may read from a provider kind. Every kind in
@@ -259,6 +271,15 @@ func (s *Service) observeKeepAccount(ctx context.Context, e *entry, cfg config.D
 				files = nil
 				return errProviderCredentialEcho
 			}
+			return err
+		})
+		return
+	}
+	o.copyFacts = func(ctx context.Context, hash, id string, bound []KeepFile) (facts []KeepCopyFact, err error) {
+		err = read(ctx, func(ctx context.Context) error {
+			var err error
+			facts, err = keepCopyFacts(ctx, e.p, hash, id, bound)
+			scrubProviderError(ctx, &err, cfg.APIKey)
 			return err
 		})
 		return
@@ -433,6 +454,14 @@ func (s *Service) ObserveKeepAccount(ctx context.Context, providerID string, clo
 	}
 	deadline := time.Now().Add(keepReadTimeout)
 	o := s.observeKeepAccount(ctx, e, e.config(), clock)
+	if facts := o.copyFacts; facts != nil {
+		o.copyFacts = func(ctx context.Context, hash, id string, bound []KeepFile) ([]KeepCopyFact, error) {
+			// Share the walk's timeout, as the exact lookups do.
+			ctx, cancel := context.WithDeadline(ctx, deadline)
+			defer cancel()
+			return facts(ctx, hash, id, bound)
+		}
+	}
 	if o.QueueRead || o.byID {
 		whole := o.whole
 		current, credential := o.Current, o.CredentialFP

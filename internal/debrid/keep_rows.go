@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/url"
 	"path"
@@ -113,6 +114,10 @@ func keepRDFiles(files, links json.RawMessage) ([]File, error) {
 	return out, nil
 }
 
+// errKeepUnusable: the answer was read whole, and its selected files have no
+// link each: the item was made as one archive. No file of it can be opened.
+var errKeepUnusable = fmt.Errorf("debrid: the item has no link for each of its files: %w", ErrListIncomplete)
+
 func keepRDFileRows(raw json.RawMessage) ([]rdFile, error) {
 	return keepRows(raw, func(f *rdFile) bool { return f.ID > 0 && f.Path != "" })
 }
@@ -122,23 +127,24 @@ func keepRDLinked(files, links json.RawMessage) ([]rdFile, []string, error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	seen := map[string]bool{}
-	linked, err := keepRows(links, func(l *string) bool {
-		again := seen[*l]
-		seen[*l] = true
-		return *l != "" && !again
-	})
+	linked, err := keepRows(links, func(l *string) bool { return *l != "" })
 	if err != nil {
 		return nil, nil, err
 	}
-	n := 0
+	n, seen := 0, map[string]bool{}
+	for _, l := range linked {
+		seen[l] = true
+	}
 	for _, f := range rows {
 		if f.Selected == 1 {
 			n++
 		}
 	}
-	if n == 0 || n != len(linked) {
+	if n == 0 {
 		return nil, nil, ErrListIncomplete
+	}
+	if n != len(linked) || n != len(seen) {
+		return nil, nil, errKeepUnusable
 	}
 	return rows, linked, nil
 }
@@ -231,7 +237,7 @@ func keepTorrinFiles(body []byte) ([]File, error) {
 	}
 	files := make([]File, 0, len(rows))
 	for _, s := range rows {
-		files = append(files, File{ID: s.Name, Path: s.Name, Size: s.Size, Link: s.URL})
+		files = append(files, File{ID: s.Name, Path: s.Name, Size: s.Size, Link: s.URL, selected: true})
 	}
 	return files, nil
 }

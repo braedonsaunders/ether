@@ -884,3 +884,169 @@ func TestKeepFilesTorrinJob(t *testing.T) {
 		})
 	}
 }
+
+// TestKeepCopyFacts: what the read of a possible copy says about each bound
+// file, alone (a film) and with a second one (a pack). It has a file exactly
+// when a kept Play can open it there. Files nobody is bound to say nothing;
+// only a whole answer says that a file is not there.
+func TestKeepCopyFacts(t *testing.T) {
+	// off: not selected on Real-Debrid, packed on TorBox, without a link on
+	// AllDebrid. size is as the provider writes it, "" when it leaves it out.
+	type file struct {
+		id, path, size string
+		off            bool
+	}
+	one, two := file{"1", "Signal.S01E01.mkv", "9", false}, file{"2", "Signal.S01E02.mkv", "9", false}
+	extra := func(id, path string, off bool) file { return file{id, path, "7", off} }
+	replace := func(path, from, to string) func(map[string]string) {
+		return func(b map[string]string) { b[path] = strings.Replace(b[path], from, to, 1) }
+	}
+	deep := `{"n":"Extra.mkv","s":9,"l":"https://ad.example/3"}`
+	for range 18 {
+		deep = `{"n":"d","e":[` + deep + `]}`
+	}
+	node := func(n string) func(map[string]string) {
+		return replace("/v4/magnet/files", `"files":[`, `"files":[`+n+`,`)
+	}
+	all := []string{config.DebridRealDebrid, config.DebridTorBox, config.DebridAllDebrid}
+	rd, tb, ad := all[:1], all[1:2], all[2:]
+	const none = "-" // no answer
+	for _, c := range []struct {
+		name   string
+		kinds  []string
+		files  []file
+		change func(map[string]string)
+		want   string // for the first file and the second one
+	}{
+		{"both files", all, []file{one, two}, nil, "has has"},
+		{"one of them", all, []file{one}, nil, "has lacks"},
+		{"another size", all, []file{one, {"2", two.path, "8", false}}, nil, "has lacks"},
+		{"size 0", all, []file{one, {"2", two.path, "0", false}}, nil, "has unknown"},
+		{"size left out", all, []file{one, {"2", two.path, "", false}}, nil, "has unknown"},
+		{"size of another type", all, []file{one, {"2", two.path, `"9"`, false}}, nil, none},
+		{"its path twice", all, []file{one, two, {"3", two.path, "9", false}}, nil, "has unknown"},
+		{"its path in other letters too", all, []file{one, two, {"3", "signal.s01e02.mkv", "9", false}}, nil, "has unknown"},
+		{"its path in other letters", all, []file{one, {"2", "signal.s01e02.mkv", "9", false}}, nil, "has unknown"},
+		{"its id twice", all, []file{one, two, {"2", "Extra.mkv", "7", false}}, nil, "has unknown"},
+		{"not openable", all, []file{one, {"2", two.path, "9", true}}, nil, "has lacks"},
+		{"an extra that is not openable", all, []file{one, two, extra("3", "Extra.mkv", true)}, nil, "has has"},
+		{"extras alike", all, []file{one, two, extra("3", "Extra.mkv", true), extra("3", "extra.mkv", true)}, nil, "has has"},
+		{"an extra without a size", all, []file{one, two, {"3", "Extra.mkv", "", false}}, nil, "has has"},
+		{"no files", all, nil, nil, none},
+		{"an extra without an id", rd, []file{one, two, extra("0", "Extra.mkv", true)}, nil, none},
+		// Play takes no file of such a list, yet one odd id says nothing about
+		// the bound file: it is not lost by it.
+		{"an extra's id spelled otherwise", tb, []file{one, two, extra("3.0", "Extra.mkv", false)}, nil, "unknown unknown"},
+		{"one archive", rd, []file{one, two}, replace("/torrents/info/7", `"https://rd.example/0",`, ""), "lacks lacks"},
+		{"one link for both", rd, []file{one, two}, replace("/torrents/info/7", `"https://rd.example/0"`, `"https://rd.example/1"`), "lacks lacks"},
+		{"a link it cannot read", rd, []file{one, two}, replace("/torrents/info/7", `"https://rd.example/0"`, "null"), none},
+		{"a node it cannot read", ad, []file{one, two}, node(`{"n":4}`), none},
+		{"a folder too deep", ad, []file{one, two}, node(deep), none},
+		{"another torrent", all, []file{one, two}, func(b map[string]string) {
+			for path := range b {
+				b[path] = strings.Replace(b[path], testHash, strings.Repeat("e", 40), 1)
+			}
+		}, none},
+	} {
+		for _, kind := range c.kinds {
+			t.Run(kind+"/"+c.name, func(t *testing.T) {
+				var out, links []string
+				for i, f := range c.files {
+					size, link := map[string]string{config.DebridRealDebrid: `,"bytes":`, config.DebridTorBox: `,"size":`, config.DebridAllDebrid: `,"s":`}[kind]+f.size, ""
+					if f.size == "" {
+						size = ""
+					}
+					if !f.off {
+						links = append(links, fmt.Sprintf(`"https://rd.example/%d"`, i))
+						link = `,"l":"https://ad.example/` + f.id + `"`
+					}
+					if kind == config.DebridAllDebrid && size+link == "" {
+						size = `,"s":0`
+					}
+					selected := map[bool]string{true: "0", false: "1"}[f.off]
+					out = append(out, map[string]string{
+						config.DebridRealDebrid: `{"id":` + f.id + `,"path":"/` + f.path + `","selected":` + selected + size + `}`,
+						config.DebridTorBox:     `{"id":` + f.id + `,"name":"` + f.path + `","zipped":` + fmt.Sprint(f.off) + size + `}`,
+						config.DebridAllDebrid:  `{"n":"` + f.path + `"` + size + link + `}`,
+					}[kind])
+				}
+				list := strings.Join(out, ",")
+				b := map[string]string{
+					"/torrents/info/7":    `{"id":"7","hash":"` + testHash + `","status":"downloaded","files":[` + list + `],"links":[` + strings.Join(links, ",") + `]}`,
+					"/torrents/mylist":    `{"success":true,"data":{"id":7,"hash":"` + testHash + `","download_state":"cached","download_present":true,"download_finished":true,"files":[` + list + `]}}`,
+					"/v4.1/magnet/status": `{"status":"success","data":{"magnets":{"id":7,"hash":"` + testHash + `","statusCode":4}}}`,
+					"/v4/magnet/files":    `{"status":"success","data":{"magnets":[{"id":"7","files":[` + list + `]}]}}`,
+					"/unrestrict/link":    `{"download":"https://cdn.example/x","filesize":9}`,
+					"/torrents/requestdl": `{"success":true,"data":"https://cdn.example/x"}`,
+					"/v4/link/unlock":     `{"status":"success","data":{"link":"https://cdn.example/x","filesize":9}}`,
+				}
+				if c.change != nil {
+					c.change(b)
+				}
+				status := 200
+				info, _ := LookupKind(kind)
+				p, err := info.factory(config.DebridProvider{Enabled: true, Kind: kind, ID: "p", APIKey: testKey}, keepReadOptions(func(r *http.Request) (int, string) { return status, b[r.URL.Path] }))
+				if err != nil {
+					t.Fatal(err)
+				}
+				bound := []KeepFile{{Path: one.path, Size: 9}, {Path: two.path, Size: 9}}
+				for n := 1; n <= len(bound); n++ {
+					facts, err := keepCopyFacts(keepReadContext(t.Context()), p, testHash, "7", bound[:n])
+					want := strings.Fields(c.want)
+					if c.want == none {
+						if err == nil || facts != nil {
+							t.Errorf("%d bound: %v, want no answer", n, facts)
+						}
+						continue
+					}
+					var got []string
+					for _, f := range facts {
+						got = append(got, [...]string{"unknown", "has", "lacks"}[f])
+					}
+					if err != nil || !slices.Equal(got, want[:n]) {
+						t.Errorf("%d bound: %v %v, want %v", n, got, err, want[:n])
+					}
+				}
+				for i, f := range bound {
+					_, _, err := openHeldFile(keepReadContext(t.Context()), p, "7", testHash, f.Path, f.Size, func([]File, int) error { return nil })
+					if has := c.want != none && strings.Fields(c.want)[i] == "has"; has != (err == nil) {
+						t.Errorf("%s: has=%v, but opening it says %v", f.Path, has, err)
+					}
+				}
+				status = http.StatusPartialContent
+				if facts, err := keepCopyFacts(keepReadContext(t.Context()), p, testHash, "7", bound); err == nil || facts != nil {
+					t.Errorf("an answer in part: %v", facts)
+				}
+			})
+		}
+	}
+}
+
+// TestObservationCopyFacts: a possible copy is read only after a whole walk
+// of an account on which a recorded item can be proven gone, by the listing
+// itself or by an exact lookup.
+func TestObservationCopyFacts(t *testing.T) {
+	_, whole := withKeepWhole(t.Context())
+	read := func(context.Context, string, string, []KeepFile) ([]KeepCopyFact, error) { return nil, nil }
+	for _, c := range []struct {
+		name   string
+		change func(*Observation)
+		want   bool
+	}{
+		{"the listing proves it", func(o *Observation) { o.Absence = true }, true},
+		{"a lookup by id proves it", func(o *Observation) {
+			o.QueueRead, o.lookupMissing = true, func(context.Context, string) KeepLookup { return KeepLookup{} }
+		}, true},
+		{"nothing proves it", func(*Observation) {}, false},
+		{"a listing in part", func(o *Observation) { o.Absence, o.Coverage = true, CoveragePartial }, false},
+		{"a failed walk", func(o *Observation) { o.Absence, o.Err = true, ErrListIncomplete }, false},
+		{"another account now", func(o *Observation) { o.Absence, o.Current = true, func() bool { return false } }, false},
+	} {
+		o := Observation{ProviderID: "p", Kind: "k", AccountFP: "a", CredentialFP: "c", At: obsTime, Coverage: CoverageComplete,
+			Current: func() bool { return true }, whole: whole, copyFacts: read}
+		c.change(&o)
+		if got := o.CopyFacts() != nil; got != c.want {
+			t.Errorf("%s: offered=%v, want %v", c.name, got, c.want)
+		}
+	}
+}
