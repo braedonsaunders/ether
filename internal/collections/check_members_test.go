@@ -2,9 +2,11 @@ package collections_test
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 // TestCheckMembersBatchParity verifies that CheckMembers and CheckMembersBatch
@@ -112,5 +114,93 @@ func TestCheckMembersBatchHeaderOnlySkipsEtherRowEvaluation(t *testing.T) {
 	}
 	if calls != 0 {
 		t.Fatalf("header-only CheckMembersBatch unexpectedly evaluated ether-row loader %d times", calls)
+	}
+}
+
+// Most Home shelves name collections with a member limit. Proving them for a
+// viewer reads their titles once, however many shelves there are.
+func TestCheckMembersBatchReadsLimitedCollectionsTogether(t *testing.T) {
+	e := newEnv(t)
+	viewer := &core.User{ID: 2, AllowedLibraries: []core.LibraryID{core.LibraryMovies}}
+	movies := []core.RatingKey{core.MovieKey(101), core.MovieKey(102), core.MovieKey(103)}
+	show := core.ShowKey(501)
+
+	measure := func(keys []core.RatingKey, want map[core.RatingKey][]core.RatingKey) (map[core.RatingKey]*core.Collection, map[core.RatingKey]bool, int64) {
+		t.Helper()
+		// The first proof reads the stored membership; later ones share it.
+		if _, _, err := e.svc.CheckMembersBatch(e.ctx, viewer, keys, want, 100); err != nil {
+			t.Fatal(err)
+		}
+		ctx, stats := store.WithQueryStats(e.ctx)
+		cols, matched, err := e.svc.CheckMembersBatch(ctx, viewer, keys, want, 100)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cols, matched, stats.Queries()
+	}
+	create := func(name string, limit int, keys ...core.RatingKey) core.RatingKey {
+		t.Helper()
+		var titles []string
+		for _, key := range keys {
+			titles = append(titles, key.String())
+		}
+		sp := spec(name, "movie", []core.CollectionSource{{Kind: "titles", Keys: titles}})
+		if keys[len(keys)-1].Kind() == core.KindShow {
+			sp.MediaType = "mixed"
+		}
+		sp.Limit = limit
+		c, err := e.svc.CreateSpec(e.ctx, sp)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return core.SmartKey(mustInt(t, c.ID))
+	}
+
+	want := map[core.RatingKey][]core.RatingKey{}
+	var keys []core.RatingKey
+	for i := range 8 {
+		key := create(fmt.Sprintf("Shelf %d", i), 2, movies...)
+		keys = append(keys, key)
+		want[key] = movies[:2]
+	}
+	_, _, one := measure(keys[:1], want)
+	cols, matched, all := measure(keys, want)
+	for _, key := range keys {
+		if cols[key] == nil || !matched[key] {
+			t.Fatalf("collection %d: header=%v matched=%v", key, cols[key], matched[key])
+		}
+	}
+	if all > one {
+		t.Fatalf("proving %d shelves ran %d statements, one shelf runs %d", len(keys), all, one)
+	}
+
+	// The shared read keeps each collection's own limit and the viewer's
+	// library rule.
+	beyond := create("Beyond the limit", 2, movies...)
+	mixed := create("With a show", 10, movies[0], show)
+	cols, matched, _ = measure([]core.RatingKey{keys[0], beyond, mixed}, map[core.RatingKey][]core.RatingKey{
+		keys[0]: movies[:2], beyond: movies[2:], mixed: {show},
+	})
+	if !matched[keys[0]] || matched[beyond] || matched[mixed] {
+		t.Fatalf("matched = %v: want only the member within the limit and the library", matched)
+	}
+	if cols[beyond] == nil || cols[mixed] == nil || cols[mixed].ChildCount != 1 {
+		t.Fatalf("headers = %+v, %+v", cols[beyond], cols[mixed])
+	}
+
+	// Artwork comes from the section's own first members.
+	sectioned := create("Movies, then a show", 10, movies[0], movies[1], movies[2], core.MovieKey(104), show)
+	shows := core.SectionCollectionKey(sectioned, core.TypeShow)
+	everyone := &core.User{ID: 1, IsOwner: true}
+	single, _, err := e.svc.CheckMembers(e.ctx, everyone, shows, []core.RatingKey{show}, 100)
+	if err != nil || single.PosterPath == "" {
+		t.Fatalf("header = %+v, err = %v", single, err)
+	}
+	cols, _, err = e.svc.CheckMembersBatch(e.ctx, everyone, []core.RatingKey{keys[0], shows}, map[core.RatingKey][]core.RatingKey{keys[0]: movies[:1], shows: {show}}, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := cols[shows]; got == nil || got.PosterPath != single.PosterPath || got.BackdropPath != single.BackdropPath {
+		t.Fatalf("section header = %+v, want the artwork of %+v", got, single)
 	}
 }

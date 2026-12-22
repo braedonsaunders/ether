@@ -1835,11 +1835,8 @@ func (s *Service) CheckMembersBatch(ctx context.Context, user *core.User, keys [
 			continue
 		}
 		row := rowsByID[base.TMDB()]
-		if row == nil || !visible(row, user) || !s.plainPersistedMembers(row) ||
+		if row == nil || !visible(row, user) || !persistedNativeMembers(row) ||
 			section != "" && (row.spec.MediaType != MediaMixed || !typeMatches(row.spec, section)) {
-			continue
-		}
-		if _, dynamic := etherSource(row.spec); dynamic {
 			continue
 		}
 		if _, exists := persistedIndex[row.id]; !exists {
@@ -1856,11 +1853,15 @@ func (s *Service) CheckMembersBatch(ctx context.Context, user *core.User, keys [
 			// Keep per-collection recovery when the shared read fails.
 			batchedKeys, batchedMembers = nil, nil
 		} else {
-			var keys []core.RatingKey
-			for _, served := range batchedKeys {
-				keys = append(keys, served[:min(len(served), 4)]...)
+			var heads []core.RatingKey
+			for _, key := range uniqueKeys {
+				base, section := s.collectionSection(ctx, key)
+				if index, ok := persistedIndex[base.TMDB()]; ok && base.Kind() == core.KindSmart && !key.IsEphemeral() {
+					served := s.sectionKeysFor(ctx, batchedKeys[index], section)
+					heads = append(heads, served[:min(len(served), 4)]...)
+				}
 			}
-			titles, err := s.artSummaryTitles(ctx, keys)
+			titles, err := s.artSummaryTitles(ctx, heads)
 			if err == nil {
 				art = make(map[core.RatingKey]core.Title, len(titles))
 				for _, title := range titles {
