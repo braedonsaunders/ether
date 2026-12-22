@@ -48,26 +48,35 @@ type idLookup struct {
 // in the order they are tried.
 var animeDatabases = []string{animemap.Kitsu, animemap.MAL, animemap.AniList, animemap.AniDB}
 
-func (b *Backend) lookupManifest(ctx context.Context) *Manifest {
-	m := b.currentManifest(ctx)
-	if m == nil {
-		m = &Manifest{Resources: Resources{{Name: ResourceStream, Types: []string{TypeMovie, TypeSeries}, IDPrefixes: []string{"tt"}}}}
-	}
-	return m
+// streamManifest is a manifest whose streams are looked up by prefixes.
+func streamManifest(prefixes ...string) *Manifest {
+	return &Manifest{Resources: Resources{{Name: ResourceStream, Types: []string{TypeMovie, TypeSeries}, IDPrefixes: prefixes}}}
 }
 
-func (b *Backend) lookupIDs(ctx context.Context, req core.SearchRequest) []idLookup {
-	m := b.lookupManifest(ctx)
+// lookupIDs are the stream requests for req, none when the addon does not
+// take the title's ids. Without a manifest the addon is asked by IMDb id,
+// which most take. When that leaves nothing to ask but another id could
+// have been asked, whether the addon takes it is unknown: the error is why
+// the manifest was not read.
+func (b *Backend) lookupIDs(ctx context.Context, req core.SearchRequest) ([]idLookup, error) {
+	m, unread := b.currentManifest(ctx)
+	if unread != nil {
+		m = streamManifest("tt")
+	}
 	var anime AnimeIDs
 	if req.Anime {
 		anime = b.svc.animeIDs()
 	}
 	looks := LookupStreamList(ctx, *m, req, anime, b.svc.specials)
+	// The anime mapping starts from these ids too, so it is not needed here.
+	if unread != nil && len(looks) == 0 && len(LookupStreamList(ctx, *streamManifest("tt", "tmdb", "tvdb"), req, nil, nil)) > 0 {
+		return nil, unread
+	}
 	out := make([]idLookup, len(looks))
 	for i, look := range looks {
 		out[i] = idLookup{kind: look.Type, id: look.ID, season: look.Season, packs: look.Packs, entryEpisode: look.EntryEpisode, specialEpisode: look.SpecialEpisode}
 	}
-	return out
+	return out, nil
 }
 
 // origin is the addon's scheme://host[:port], without credentials.
