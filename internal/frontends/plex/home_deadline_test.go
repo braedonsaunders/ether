@@ -60,13 +60,16 @@ func TestWholeHomeDeadlineReusesReadyAndFinishedRows(t *testing.T) {
 					srv.serveHome(w, httptest.NewRequestWithContext(ctx, http.MethodGet, "/hubs", nil), "hubs", build)
 					return w
 				}
-				for range 2 {
+				for open := range 2 {
 					started := time.Now()
 					got := serve()
 					if elapsed := time.Since(started); elapsed >= time.Second {
 						t.Fatalf("Home waited %s on an unfinished screen", elapsed)
 					}
 					if available {
+						if open == 1 && time.Since(started) != 0 {
+							t.Fatal("the reopen waited for a new response budget")
+						}
 						if got.Code != http.StatusOK || got.Header().Get("X-Ether-Home-Partial") != "1" ||
 							got.Header().Get("Cache-Control") != "no-store" || !strings.Contains(got.Body.String(), "Continue Watching") ||
 							strings.Contains(got.Body.String(), "Finished Movies") {
@@ -83,6 +86,82 @@ func TestWholeHomeDeadlineReusesReadyAndFinishedRows(t *testing.T) {
 					!strings.Contains(got.Body.String(), "Finished Movies") {
 					t.Fatalf("finished Home after %d builds = %d %v %s", builds.Load(), got.Code, got.Header(), got.Body.String())
 				}
+			})
+		})
+	}
+}
+
+type slowHomeRecommender struct {
+	fakeRecommender
+	release <-chan struct{}
+	calls   atomic.Int32
+}
+
+func (r *slowHomeRecommender) HomeHubs(ctx context.Context, _ *frontend.User, _ int) ([]frontend.Hub, error) {
+	r.calls.Add(1)
+	select {
+	case <-r.release:
+		return nil, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func (r *slowHomeRecommender) SectionHubs(ctx context.Context, viewer *frontend.User, _ frontend.MediaType, count int) ([]frontend.Hub, error) {
+	return r.HomeHubs(ctx, viewer, count)
+}
+
+func TestWholeHomeDeadlineServesOwnedPlaylistWithoutContinue(t *testing.T) {
+	for _, path := range []string{
+		"/hubs?excludeContinueWatching=1",
+		"/hubs/promoted?contentDirectoryID=1,playlists&excludeContinueWatching=1",
+	} {
+		t.Run(path, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				release := make(chan struct{})
+				unblock := sync.OnceFunc(func() { close(release) })
+				rec := &slowHomeRecommender{release: release}
+				playlists := newFakePlaylists()
+				if _, err := playlists.Create(t.Context(), ownerUser.ID, "Owned Playlist", nil); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := playlists.Create(t.Context(), ownerUser.ID+1, "Private Playlist", nil); err != nil {
+					t.Fatal(err)
+				}
+				srv := newTestServer(testServerDeps{
+					Catalog:     &fakeCatalog{},
+					Playlists:   playlists,
+					Recommender: rec,
+					HomeCache: &testHomeCache{Revision: func(context.Context, *frontend.User) (frontend.HomeRevision, error) {
+						return frontend.HomeRevision{Viewer: "stable"}, nil
+					}},
+				})
+				defer srv.Close()
+				defer unblock()
+				serve := func() *httptest.ResponseRecorder {
+					ctx := frontend.WithHomeResponseBudget(t.Context(), time.Second)
+					ctx = withRequest(ctx, &Request{User: &ownerUser, Format: model.JSON, Product: "Plex Web"})
+					w := httptest.NewRecorder()
+					req := httptest.NewRequestWithContext(ctx, http.MethodGet, path, nil)
+					srv.homeHubs(w, req, req.URL.Path == "/hubs/promoted")
+					return w
+				}
+				assertPlaylist := func(w *httptest.ResponseRecorder, partial string) {
+					t.Helper()
+					if w.Code != http.StatusOK || w.Header().Get("X-Ether-Home-Partial") != partial ||
+						partial != "" && w.Header().Get("Cache-Control") != "no-store" ||
+						!strings.Contains(w.Body.String(), "Owned Playlist") || strings.Contains(w.Body.String(), "Private Playlist") ||
+						strings.Contains(w.Body.String(), "home.continue") {
+						t.Fatalf("Home with ready playlist returned %d %v %s", w.Code, w.Header(), w.Body.String())
+					}
+				}
+				assertPlaylist(serve(), "1")
+				if rec.calls.Load() == 0 {
+					t.Fatal("the recommendation source was never reached")
+				}
+				unblock()
+				synctest.Wait()
+				assertPlaylist(serve(), "")
 			})
 		})
 	}

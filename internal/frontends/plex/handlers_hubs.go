@@ -1309,6 +1309,15 @@ func (s *Server) buildHomeHubs(r *http.Request, promotedOnly bool) homeBuild {
 			s.checkpointHomeRows(r.WithContext(ctx), painted, hc, count, composed, promotedOnly, promoteContinue, selection, nil)
 		}
 	}
+	var playlist model.Hub
+	var hasPlaylist bool
+	playlistRead := needsHomeCheckpoint(ctx)
+	if playlistRead {
+		playlist, _, hasPlaylist = s.playlistsHubProjection(ctx, pr, count)
+		if hasPlaylist {
+			s.checkpointHomeRows(r.WithContext(ctx), []model.Hub{playlist}, hc, count, composed, promotedOnly, false, selection, nil)
+		}
+	}
 	var hubs []frontend.Hub
 	outcome := homeComplete
 	if s.recommender() != nil {
@@ -1364,8 +1373,6 @@ func (s *Server) buildHomeHubs(r *http.Request, promotedOnly bool) homeBuild {
 		ids = append(ids, spec.ID)
 	}
 	perftrace.CataloguePhase(ctx, "home_render")
-	var playlist model.Hub
-	var hasPlaylist bool
 	var live []model.Hub
 	assemble := func(paintedRows []model.Hub) homeBuild {
 		hubs := slices.Clone(hubs)
@@ -1451,7 +1458,9 @@ func (s *Server) buildHomeHubs(r *http.Request, promotedOnly bool) homeBuild {
 		return homeBuild{mc: &mc, served: served, outcome: outcome}
 	}
 	paintedRows := s.paintHomePagesWithReady(ctx, pr, pages, ready)
-	playlist, _, hasPlaylist = s.playlistsHubProjection(ctx, pr, count)
+	if !playlistRead {
+		playlist, _, hasPlaylist = s.playlistsHubProjection(ctx, pr, count)
+	}
 	var err error
 	live, err = s.liveHomeRows(r.WithContext(ctx), count)
 	if err != nil {

@@ -929,6 +929,32 @@ func (s *Server) buildScopedHomeHubs(r *http.Request, promotedOnly bool) homeBui
 			checkpoint(append(slices.Clone(earlyRows), live...))
 		}
 	}
+	readPlaylistRows := func() []model.Hub {
+		if !wantPlaylists {
+			return nil
+		}
+		plHub, _, ok := s.playlistsHubProjection(ctx, pr, count)
+		if !ok || candidateSelection != nil && !candidateSelection[plHub.HubIdentifier] {
+			return nil
+		}
+		rows := []model.Hub{plHub}
+		if !composed {
+			hFact, nFact := homeLayoutFacts(plHub)
+			rows = s.arrangeHomeRows(ctx, pr, s.hubContext(pr, 0), "home", rows, []frontend.Hub{hFact}, []frontend.NeutralHomeRow{nFact})
+		}
+		for i := range rows {
+			if rows[i].Layout == "" && strings.EqualFold(rows[i].Style, "hero") {
+				rows[i].Style = "shelf"
+			}
+		}
+		return nonEmptyUniqueHubs(rows)
+	}
+	var playlistRows []model.Hub
+	playlistRead := wantPlaylists && needsHomeCheckpoint(ctx)
+	if playlistRead {
+		playlistRows = readPlaylistRows()
+		s.checkpointHomeRows(r.WithContext(ctx), slices.Clone(playlistRows), s.hubContext(pr, 0), count, composed, false, false, selection, nil)
+	}
 
 	var sharedDisc []frontend.Hub
 	if slices.ContainsFunc(allowedSecs, isVideoSection) {
@@ -1288,7 +1314,6 @@ func (s *Server) buildScopedHomeHubs(r *http.Request, promotedOnly bool) homeBui
 		prepare()
 	}
 	perftrace.CataloguePhase(ctx, "home_render")
-	var playlistRows []model.Hub
 	assemble := func(painted []model.Hub) homeBuild {
 		clear(layoutIDs)
 		clear(layoutTitles)
@@ -1464,24 +1489,9 @@ func (s *Server) buildScopedHomeHubs(r *http.Request, promotedOnly bool) homeBui
 		return homeBuild{mc: mc, served: served, section: buildSec, outcome: outcome, err: pluginErr, skipCache: skipCache}
 	}
 	painted := s.paintHomePagesWithReady(ctx, pr, pages, ready)
-	if wantPlaylists {
-		plHub, _, ok := s.playlistsHubProjection(ctx, pr, count)
-		if ok && (candidateSelection == nil || candidateSelection[plHub.HubIdentifier]) {
-			arranged := []model.Hub{plHub}
-			if !composed {
-				hFact, nFact := homeLayoutFacts(plHub)
-				arranged = s.arrangeHomeRows(ctx, pr, s.hubContext(pr, 0), "home", arranged, []frontend.Hub{hFact}, []frontend.NeutralHomeRow{nFact})
-			}
-			for _, mh := range arranged {
-				if mh.Layout == "" && strings.EqualFold(mh.Style, "hero") {
-					mh.Style = "shelf"
-				}
-				playlistRows = append(playlistRows, mh)
-			}
-			playlistRows = nonEmptyUniqueHubs(playlistRows)
-		}
+	if !playlistRead {
+		playlistRows = readPlaylistRows()
 	}
-
 	return assemble(painted)
 }
 

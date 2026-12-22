@@ -16,11 +16,12 @@ import (
 )
 
 type coldHomeBuild struct {
-	stamp      homeStamp
-	cancel     context.CancelFunc
-	done       chan struct{}
-	superseded atomic.Bool
-	partial    atomic.Pointer[homeEntry]
+	stamp            homeStamp
+	cancel           context.CancelFunc
+	done             chan struct{}
+	superseded       atomic.Bool
+	partial          atomic.Pointer[homeEntry]
+	partialDelivered atomic.Bool
 
 	page   *homeEntry
 	result homeBuild
@@ -96,6 +97,15 @@ func (s *Server) startColdHomeLocked(r *http.Request, build homeBuildFunc, key, 
 func (s *Server) waitColdHome(w http.ResponseWriter, r *http.Request, flight *coldHomeBuild) {
 	if flight != nil {
 		ctx := r.Context()
+		if flight.partialDelivered.Load() {
+			select {
+			case <-flight.done:
+			default:
+				if s.writeColdHomePartial(w, r, flight) {
+					return
+				}
+			}
+		}
 		cutoff, stop := frontend.HomeResponseCutoff(ctx)
 		defer stop()
 		select {
@@ -118,9 +128,7 @@ func (s *Server) waitColdHome(w http.ResponseWriter, r *http.Request, flight *co
 			}
 		default:
 		}
-		if page := flight.partial.Load(); page != nil && responseexpiry.Valid(page.until, s.now()) && page.checks.Valid(ctx) && !flight.superseded.Load() {
-			writeHomePartialHeaders(w)
-			s.writeBody(w, r, http.StatusOK, page.body, nil, page.offset, page.total)
+		if s.writeColdHomePartial(w, r, flight) {
 			return
 		}
 		select {
@@ -133,6 +141,27 @@ func (s *Server) waitColdHome(w http.ResponseWriter, r *http.Request, flight *co
 		}
 	}
 	writePluginShelfError(w, frontend.ErrNotAvailable)
+}
+
+func (s *Server) writeColdHomePartial(w http.ResponseWriter, r *http.Request, flight *coldHomeBuild) bool {
+	ctx := r.Context()
+	page := flight.partial.Load()
+	if ctx.Err() != nil || page == nil || !responseexpiry.Valid(page.until, s.now()) ||
+		!page.checks.Valid(ctx) || flight.superseded.Load() {
+		return false
+	}
+	writeHomePartialHeaders(w)
+	if s.writeBody(w, r, http.StatusOK, page.body, nil, page.offset, page.total) {
+		flight.partialDelivered.Store(true)
+	}
+	return true
+}
+
+// An independent row can be made ready before slower catalogue work when the
+// screen has no useful checkpoint yet.
+func needsHomeCheckpoint(ctx context.Context) bool {
+	flight, _ := ctx.Value(homeCheckpointKey{}).(*coldHomeBuild)
+	return flight != nil && flight.partial.Load() == nil
 }
 
 // checkpointHome makes only rendered, authorized rows available to the
