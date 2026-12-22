@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"maps"
 	"slices"
 	"sort"
 	"strconv"
@@ -277,12 +278,36 @@ func (s *Service) episodesPlayable(keys ...core.RatingKey) {
 	}
 }
 
-func openingKeys(ops []gateOpening) []core.RatingKey {
-	keys := make([]core.RatingKey, 0, len(ops))
-	for _, op := range ops {
-		keys = append(keys, op.key)
+// closedEpisodes returns the episodes among openings whose gate is not open
+// yet. insertGateBatch also counts a row whose source it upgrades, so its
+// callers read this first, in the same transaction.
+func (s *Service) closedEpisodes(ctx context.Context, tx *sql.Tx, policy string, openings []gateOpening) ([]core.RatingKey, error) {
+	if s.d.EpisodesPlayable == nil || policy == "" {
+		return nil, nil
 	}
-	return keys
+	closed := map[core.RatingKey]bool{}
+	for _, op := range openings {
+		if op.key.Kind() == core.KindEpisode {
+			closed[op.key] = true
+		}
+	}
+	if len(closed) == 0 {
+		return nil, nil
+	}
+	source, encoded := s.discoveryKeys(slices.Sorted(maps.Keys(closed)))
+	rows, err := tx.QueryContext(ctx, `SELECT rating_key FROM availability_gate WHERE policy=? AND closed=0 AND rating_key IN (`+source+`)`, policy, encoded)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var k core.RatingKey
+		if err := rows.Scan(&k); err != nil {
+			return nil, err
+		}
+		delete(closed, k)
+	}
+	return slices.Sorted(maps.Keys(closed)), rows.Err()
 }
 
 func (s *Service) gateChanged() {
@@ -512,6 +537,10 @@ func (s *Service) reopenRetainedGates(ctx context.Context, titles map[core.Ratin
 		return err
 	}
 	defer finish()
+	opened, err := s.closedEpisodes(ctx, tx, input.gatePolicy, openings)
+	if err != nil {
+		return err
+	}
 	added, err := insertGateBatch(ctx, tx, input.gatePolicy, openings, input.now.Unix())
 	if err != nil {
 		return err
@@ -524,7 +553,7 @@ func (s *Service) reopenRetainedGates(ctx context.Context, titles map[core.Ratin
 	}
 	if added > 0 {
 		s.gateChanged()
-		s.episodesPlayable(openKeys...)
+		s.episodesPlayable(opened...)
 	}
 	return nil
 }
@@ -828,6 +857,10 @@ func (s *Service) matchRetainedAndOpenGate(ctx context.Context, titles map[core.
 		homeAdded += added
 	}
 	nowTS := input.now.Unix()
+	opened, err := s.closedEpisodes(ctx, tx, input.gatePolicy, toOpen)
+	if err != nil {
+		return
+	}
 	gateAdded, err := insertGateBatch(ctx, tx, input.gatePolicy, toOpen, nowTS)
 	if err != nil {
 		return
@@ -849,9 +882,7 @@ func (s *Service) matchRetainedAndOpenGate(ctx context.Context, titles map[core.
 			c.ConsoleGateChanged()
 		}
 	}
-	if gateAdded > 0 {
-		s.episodesPlayable(openingKeys(toOpen)...)
-	}
+	s.episodesPlayable(opened...)
 }
 
 func observationKey(id string, key core.RatingKey, source string) string {

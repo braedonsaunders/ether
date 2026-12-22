@@ -140,11 +140,16 @@ type Manager struct {
 	// following holds the shows the last household selection planned
 	// (guarded by mu); a new episode of one of them wakes a shelf pass.
 	following map[core.RatingKey]bool
-	// playable queues newly playable episodes for followedBecamePlayable
-	// (guarded by mu); playableWake signals that it is non-empty.
-	playable         map[core.RatingKey]bool
+	// playable queues newly playable episodes, with when they became so,
+	// until their shows are checked (guarded by mu); playableWake signals it.
+	playable         map[core.RatingKey]time.Time
 	playableOverflow bool
-	playableWake     chan struct{}
+	// owed holds followed episodes that became playable and still need a
+	// finished household pass (guarded by mu). owedAll covers a burst too
+	// large to list.
+	owed         map[core.RatingKey]time.Time
+	owedAll      time.Time
+	playableWake chan struct{}
 	// failed holds titles waiting out failureBackoff (guarded by mu).
 	failed         map[core.RatingKey]failure
 	prefixFailures map[core.RatingKey]failure
@@ -384,6 +389,7 @@ func (m *Manager) NotePlayable(keys []core.RatingKey) {
 	if m == nil || len(keys) == 0 {
 		return
 	}
+	now := m.deps.Now()
 	m.mu.Lock()
 	for _, k := range keys {
 		if k.Kind() != core.KindEpisode {
@@ -394,9 +400,9 @@ func (m *Manager) NotePlayable(keys []core.RatingKey) {
 			break
 		}
 		if m.playable == nil {
-			m.playable = map[core.RatingKey]bool{}
+			m.playable = map[core.RatingKey]time.Time{}
 		}
-		m.playable[k] = true
+		m.playable[k] = now
 	}
 	m.mu.Unlock()
 	select {
@@ -405,55 +411,115 @@ func (m *Manager) NotePlayable(keys []core.RatingKey) {
 	}
 }
 
-// followedBecamePlayable drains the queue and reports whether any queued
-// episode belongs to a followed show. Allocated episode keys carry no show,
-// so they are resolved together in one catalogue read.
-func (m *Manager) followedBecamePlayable(ctx context.Context) bool {
+// followedShows returns the shows a new episode should wake the shelf for.
+// Another node may have run the last household pass of a shared shelf.
+func (m *Manager) followedShows(ctx context.Context) (map[core.RatingKey]bool, error) {
+	if m.deps.Shared == nil {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		return m.following, nil
+	}
+	b, _, err := m.deps.Shared.load(ctx)
+	if err != nil || len(b) == 0 {
+		return nil, err
+	}
+	var doc struct {
+		Following []core.RatingKey `json:"following"`
+	}
+	if err := json.Unmarshal(b, &doc); err != nil {
+		return nil, err
+	}
+	following := make(map[core.RatingKey]bool, len(doc.Following))
+	for _, k := range doc.Following {
+		following[k] = true
+	}
+	return following, nil
+}
+
+// checkPlayable moves queued episodes of followed shows to owed and drops the
+// rest. A failed read leaves the whole queue for the next check.
+func (m *Manager) checkPlayable(ctx context.Context) {
+	if !enabled(m.deps.Config()) {
+		// Enabling preloading again runs a full pass of its own.
+		m.mu.Lock()
+		m.playable, m.playableOverflow = nil, false
+		m.owed, m.owedAll = nil, time.Time{}
+		m.mu.Unlock()
+		return
+	}
 	m.mu.Lock()
-	pending, overflow := m.playable, m.playableOverflow
-	m.playable, m.playableOverflow = nil, false
-	following := m.following
+	pending, overflow := maps.Clone(m.playable), m.playableOverflow
 	m.mu.Unlock()
-	if len(following) == 0 || !enabled(m.deps.Config()) {
-		return false
+	if len(pending) == 0 {
+		return
+	}
+	following, err := m.followedShows(ctx)
+	var positions map[core.RatingKey]episodePosition
+	if err == nil && len(following) > 0 && !overflow {
+		positions, err = m.episodePositions(ctx, slices.Collect(maps.Keys(pending)))
+	}
+	if err != nil {
+		m.deps.Logger.Debug("check newly playable episodes", "err", err)
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if len(following) > 0 && overflow {
+		m.owedAll = m.deps.Now()
+	}
+	for k, at := range pending {
+		if following[positions[k].show] {
+			if m.owed == nil {
+				m.owed = map[core.RatingKey]time.Time{}
+			}
+			m.owed[k] = at
+		}
+		// An episode reported again during the check stays queued.
+		if m.playable[k].Equal(at) {
+			delete(m.playable, k)
+		}
 	}
 	if overflow {
-		return true
+		m.playableOverflow = false
 	}
-	var allocated []core.RatingKey
-	for k := range pending {
-		if !k.Allocated() {
-			if following[rootKey(k)] {
-				return true
-			}
-			continue
-		}
-		allocated = append(allocated, k)
-	}
-	if len(allocated) == 0 {
+}
+
+// startOwedPass reports whether a household pass is due for newly playable
+// episodes and can run now. Until such a pass finishes, every timer tick asks
+// again, so playback, a full disk or a failed read only delays the fill.
+func (m *Manager) startOwedPass(ctx context.Context) bool {
+	m.checkPlayable(ctx)
+	m.mu.Lock()
+	owed := len(m.owed) > 0 || !m.owedAll.IsZero()
+	m.mu.Unlock()
+	if !owed || m.allowed() != nil {
 		return false
 	}
-	if batch, ok := m.deps.Catalog.(interface {
-		CachedTitles(context.Context, []core.RatingKey) ([]core.Title, error)
-	}); ok {
-		titles, err := batch.CachedTitles(ctx, allocated)
-		if err != nil {
-			m.deps.Logger.Debug("resolve newly playable episodes", "err", err)
-			return false
-		}
-		for _, t := range titles {
-			if following[t.ShowKey] {
-				return true
+	if m.deps.Shared != nil {
+		m.deps.Shared.wake(true)
+	}
+	return true
+}
+
+// retryOwed forgets failures recorded before an episode became playable: a
+// source missing then says nothing about now. It reports any change.
+func (m *Manager) retryOwed() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	changed := false
+	for _, failures := range []map[core.RatingKey]failure{m.failed, m.prefixFailures} {
+		for k, f := range failures {
+			at, ok := m.owed[k]
+			if !ok && k.Kind() == core.KindEpisode {
+				at = m.owedAll
+			}
+			if !at.IsZero() && f.need == 0 && !f.at.After(at) {
+				delete(failures, k)
+				changed = true
 			}
 		}
-		return false
 	}
-	for _, k := range allocated {
-		if following[m.episodePosition(ctx, k).show] {
-			return true
-		}
-	}
-	return false
+	return changed
 }
 
 // WakeIntents schedules persisted watchlist work without starting a shelf fill.
@@ -540,14 +606,14 @@ func (m *Manager) Run(ctx context.Context) {
 
 // waitForPass blocks until the next pass is due and reports whether the
 // manager is still running. Newly playable episodes of shows the shelf does
-// not follow are dropped without a pass.
+// not follow never start a pass.
 func (m *Manager) waitForPass(ctx context.Context, tick <-chan time.Time, scheduled *bool) bool {
 	for {
 		select {
 		case <-ctx.Done():
 			return false
 		case <-tick:
-			*scheduled = true
+			*scheduled = !m.startOwedPass(ctx)
 			return true
 		case <-m.intentsWake:
 			*scheduled = true
@@ -556,10 +622,7 @@ func (m *Manager) waitForPass(ctx context.Context, tick <-chan time.Time, schedu
 			*scheduled = false
 			return true
 		case <-m.playableWake:
-			if m.followedBecamePlayable(ctx) {
-				if m.deps.Shared != nil {
-					m.deps.Shared.wake(true)
-				}
+			if m.startOwedPass(ctx) {
 				*scheduled = false
 				return true
 			}
@@ -866,6 +929,9 @@ func (m *Manager) pass(ctx context.Context) (passErr error) {
 	}
 	m.settings = settings
 	m.mu.Unlock()
+	if !scheduled && m.retryOwed() {
+		retryChanged = true
+	}
 	defer func() {
 		if retryChanged {
 			passErr = errors.Join(passErr, m.save())
@@ -933,7 +999,14 @@ func (m *Manager) pass(ctx context.Context) (passErr error) {
 		plan, err = m.selectCandidates(ctx, cfg, pageLimit, intents...)
 		if err == nil {
 			m.mu.Lock()
-			m.following = maps.Clone(plan.Shows)
+			following := maps.Clone(plan.Shows)
+			// A show whose metadata could not be read is still followed.
+			for k := range plan.UnavailableShows {
+				if m.following[k] {
+					following[k] = true
+				}
+			}
+			m.following = following
 			m.mu.Unlock()
 		}
 	}
@@ -1089,6 +1162,8 @@ func (m *Manager) pass(ctx context.Context) (passErr error) {
 	if pageComplete {
 		m.mu.Lock()
 		m.catalogueAfter = plan.CatalogueAfter
+		// Episodes are only added to owed between passes.
+		m.owed, m.owedAll = nil, time.Time{}
 		m.mu.Unlock()
 	}
 	if err := m.save(); err != nil {

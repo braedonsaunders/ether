@@ -414,6 +414,7 @@ func TestWarmPriorityUnderTightBudget(t *testing.T) {
 	if err != nil || len(plan.Candidates) != 2 {
 		t.Fatalf("off lost continuation/pin: %+v %v", plan, err)
 	}
+	m.deps.State = w // nothing is on Continue Watching either
 	w.history = nil
 	w.progress = nil
 	c.PreloadSource = ""
