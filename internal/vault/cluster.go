@@ -2,6 +2,7 @@ package vault
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"log/slog"
 	"sync"
@@ -406,12 +407,12 @@ func (s *clusteredStore) ReleaseRecheck(ctx context.Context, node string) error 
 	return nil
 }
 
-func (s *clusteredStore) ForgetRejected(ctx context.Context, releaseID string) ([]ForgottenRecord, error) {
+func (s *clusteredStore) ForgetRejected(ctx context.Context, releaseID string, also func(*sql.Tx, []ForgottenRecord) error) ([]ForgottenRecord, error) {
 	f, ok := s.ReplicaStore.(RejectedForget)
 	if !ok {
 		return nil, nil
 	}
-	out, err := f.ForgetRejected(ctx, releaseID)
+	out, err := f.ForgetRejected(ctx, releaseID, also)
 	for _, r := range out {
 		s.iv.Notify(string(r.Key))
 	}
