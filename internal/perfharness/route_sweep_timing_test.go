@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -112,6 +113,10 @@ func TestRouteSweepWarmTimingRejectsFailedAnswers(t *testing.T) {
 }
 
 func TestRouteSweepWarmTimingRestoresAndPrimes(t *testing.T) {
+	synctest.Test(t, checkRouteSweepWarmTimingRestoresAndPrimes)
+}
+
+func checkRouteSweepWarmTimingRestoresAndPrimes(t *testing.T) {
 	viewer := Viewer{ID: 1, Username: "owner", Owner: true}
 	r := NewRunner(0, true, []Viewer{viewer})
 	r.SetMatrixRoutes(MatrixRoutes{"emby": {{Method: http.MethodGet, Pattern: "/emby/Search/Hints"}}})
@@ -141,6 +146,8 @@ func TestRouteSweepWarmTimingRestoresAndPrimes(t *testing.T) {
 		}
 		calls = append(calls, phase)
 		primed = true
+		// Give every synthetic response a duration on the test's clock.
+		time.Sleep(time.Millisecond)
 		header := make(http.Header)
 		if pending {
 			header.Set("Cache-Control", "private, no-store")
@@ -203,7 +210,7 @@ func TestRouteSweepWarmTimingRestoresAndPrimes(t *testing.T) {
 	})
 	if !slices.Equal(force, []bool{false, true, true, true}) ||
 		!slices.Equal(calls, []string{"sweep-cold", "sweep-warm", "sweep-cold", "sweep-warm", "sweep-cold", "sweep-warm", "sweep-cold", "sweep-warm"}) ||
-		result.WarmRepeatIssue != "" || len(result.WarmRepeats) != 3 {
+		result.WarmRepeatIssue != "" || !slices.Equal(result.WarmRepeats, []time.Duration{time.Millisecond, time.Millisecond, time.Millisecond}) {
 		t.Fatalf("repeats did not start with identical fresh primes: forced=%v calls=%v result=%+v", force, calls, result)
 	}
 	pending, calls = true, nil
