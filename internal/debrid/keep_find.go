@@ -164,18 +164,18 @@ func keepForget(p Provider, id string) {
 // selection (leftover) is still there. may is asked before the account is
 // read, and both before the hash is claimed.
 func (s *Service) keepReclaim(ctx context.Context, e *entry, hash, stale string, leftover bool, may func() error) (string, func(), error) {
-	not := stale
+	k, not := e.keepKnown(), stale
 	if leftover {
 		not = ""
 	} else {
 		keepForget(e.p, stale)
-		e.keepKnown().gone(stale, s.now())
+		k.gone(stale, s.now())
 	}
-	found, _ := e.keepKnown().find(e.p, hash, not)
+	found, _ := k.find(e.p, hash, not)
 	if found.id == "" || found.waits {
 		err := may()
 		if err == nil {
-			found, err = s.keepLook(ctx, e, hash, not)
+			found, err = s.keepLook(ctx, e, k, hash, not)
 		}
 		if err != nil {
 			return "", func() {}, err

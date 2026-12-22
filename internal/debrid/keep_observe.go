@@ -100,17 +100,18 @@ type Observation struct {
 	whole         *keepWhole
 	reach         keepReach
 	// held: Ether itself kept the reading from being made (the caller left, a
-	// Play goes first, a pause or a full slot), so it says nothing about the
-	// account.
+	// Play goes first, a pause or a full slot), or the entry it was made for is
+	// not there any more, so it says nothing about the account.
 	held bool
 }
 
 // keepReach is how far a walk of the list got, told by the code that reads the
 // pages. A page is read in its proper form when its answer is whole and a list,
-// and its count and its rows do not contradict each other (keepForm); rows of
-// it that cannot be read do not count against that.
+// and its count and its rows do not contradict each other (keepForm). It ended
+// only when each page was joined to the one before.
 type keepReach struct {
 	page   []ObservedItem // the rows of the newest page
+	rows   []ObservedItem // of every page
 	newest bool           // it was read in its proper form
 	ended  bool           // so was every page, to the list's end or to Ether's own limit
 }
@@ -237,13 +238,14 @@ func (s *Service) ObserveKeepAccounts(ctx context.Context, clock func(context.Co
 // waits for a scheduled one and uses it (keepInventory).
 func (s *Service) observeKeepAccount(ctx context.Context, e *entry, cfg config.DebridProvider, clock func(context.Context) (time.Time, error)) Observation {
 	failed := Observation{ProviderID: cfg.ID, Kind: cfg.Kind, CredentialFP: e.accountFP(), Coverage: CoverageFailed}
-	release, err := e.keepKnown().reading.take(ctx)
+	k := e.keepKnown()
+	release, err := k.reading.take(ctx)
 	if err != nil {
 		failed.Err = err
 		return failed
 	}
 	defer release()
-	o, taken := s.readKeepAccount(ctx, e, cfg, clock)
+	o, taken := s.readKeepAccount(ctx, e, cfg, k, clock)
 	if failed.Err = noteKeepReading(ctx, e, o, taken); failed.Err != nil {
 		return failed
 	}
@@ -251,15 +253,14 @@ func (s *Service) observeKeepAccount(ctx context.Context, e *entry, cfg config.D
 }
 
 // readKeepAccount is observeKeepAccount with the reading permit held, and
-// before the leader notes the reading. taken is not nil when the matcher may
-// use it (keepKnown.took).
-func (s *Service) readKeepAccount(ctx context.Context, e *entry, cfg config.DebridProvider, clock func(context.Context) (time.Time, error)) (o Observation, taken *keepSnapshot) {
+// before the leader notes the reading. taken is what the matcher may use of it
+// (keepKnown.took), once it is noted.
+func (s *Service) readKeepAccount(ctx context.Context, e *entry, cfg config.DebridProvider, k *keepKnown, clock func(context.Context) (time.Time, error)) (o Observation, taken *keepSnapshot) {
 	o = s.keepView(e, cfg)
 	current, caller := o.Current, ctx
 	read := func(ctx context.Context, fn func(context.Context) error) error {
 		return s.readForKeep(ctx, e, current, fn)
 	}
-	k := e.keepKnown()
 	hook, _ := ctx.Value(keepReadKey{}).(keepReadHook)
 	if clock == nil {
 		clock = hook.clock
@@ -285,7 +286,7 @@ func (s *Service) readKeepAccount(ctx context.Context, e *entry, cfg config.Debr
 			started = true
 			err = o.list(ctx, e.p)
 			scrubProviderError(ctx, &err, cfg.APIKey)
-			if slices.ContainsFunc(o.Rows, func(row ObservedItem) bool {
+			if slices.ContainsFunc(slices.Concat(o.Rows, o.reach.rows, o.reach.page), func(row ObservedItem) bool {
 				return providerCredentialEcho(cfg.APIKey, row.ID) || providerCredentialEcho(cfg.APIKey, row.Hash)
 			}) {
 				o.Rows, o.reach = nil, keepReach{}
@@ -310,16 +311,16 @@ func (s *Service) readKeepAccount(ctx context.Context, e *entry, cfg config.Debr
 		o.Coverage = CoverageFailed
 		o.QueueRead = false
 	}
-	o.held = keepHeldBack(caller, o.whole, o.Err)
+	o.held = keepHeldBack(caller, o.whole, o.Err) || !current()
 	return o, k.took(e.p, o, began, s.now())
 }
 
 // keepHeldBack reports a read Ether itself kept from being made, or from being
-// finished: no request of it was answered or failed, the caller left, or Play
-// goes first. An account that takes longer than keepReadTimeout is not that.
+// finished: its last request never left, the caller left, or Play goes first.
+// An account that takes longer than keepReadTimeout is not that, nor is one that
+// answers Ether to slow down.
 func keepHeldBack(caller context.Context, whole *keepWhole, err error) bool {
-	return !whole.asked.Load() || caller.Err() != nil && !errors.Is(context.Cause(caller), errKeepReadSlow) || errors.Is(err, core.ErrForegroundOnly) ||
-		errors.Is(err, core.ErrBudgetExhausted) || errors.Is(err, core.ErrWaitingForSlot)
+	return !whole.asked.Load() || caller.Err() != nil && !errors.Is(context.Cause(caller), errKeepReadSlow) || errors.Is(err, core.ErrForegroundOnly)
 }
 
 // keepView is an account with its by-id reads and no listing.
@@ -481,7 +482,7 @@ type keepWhole struct {
 	part atomic.Bool
 	// failed: a request got no answer, or the provider's server failed.
 	failed atomic.Bool
-	asked  atomic.Bool // a request was answered or failed
+	asked  atomic.Bool // the last request was answered or failed, not held back here
 	outer  *keepWhole
 }
 
@@ -504,6 +505,13 @@ func keepWholeOf(ctx context.Context) *keepWhole {
 // the reading stays incomplete (keepWhole).
 func keepUnread(ctx context.Context, r apiRequest, class string) bool {
 	return keepSent(ctx) || keepWholeOf(ctx) != nil && class != "list" && r.path != "/queued/getqueued"
+}
+
+// ask begins a request, before anything here can hold it back.
+func (w *keepWhole) ask() {
+	for ; w != nil; w = w.outer {
+		w.asked.Store(false)
+	}
 }
 
 func (w *keepWhole) grade(status int, body []byte, cut bool) {

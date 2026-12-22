@@ -150,7 +150,8 @@ func TestKeepAddsShareThePage(t *testing.T) {
 		{"after its time", nil, keepPageLife, 2, true},
 		{"a row without a hash", []findRow{{"5", "", "finished"}, {"6", keepHash(6), "finished"}}, time.Minute, 1, true},
 		{"no row with a hash", []findRow{{"5", "", "finished"}}, keepPauseMin - time.Second, 1, false},
-		{"an id twice", []findRow{{"6", keepHash(6), "finished"}, {"6", keepHash(6), "finished"}}, keepPauseMin, 2, false},
+		{"a row twice", []findRow{{"6", keepHash(6), "finished"}, {"6", keepHash(6), "finished"}}, time.Minute, 1, true},
+		{"an id with two hashes", []findRow{{"6", keepHash(6), "finished"}, {"6", keepHash(7), "finished"}}, keepPauseMin, 2, false},
 	} {
 		for _, kind := range []string{config.DebridRealDebrid, config.DebridOffcloud} {
 			t.Run(kind+"/"+tc.name, func(t *testing.T) {
@@ -303,24 +304,32 @@ func TestKeepMatcherSharesOneReading(t *testing.T) {
 	}
 }
 
-// A list Ether never reads to its end, for its rows or its size, is read once
-// in six hours and stops nothing: what it showed and the newest page are used.
+// A list with more rows than Ether reads is read once in six hours and stops
+// nothing: what it showed and the newest page are used. One whose first page is
+// too large was read for its newest hundred rows alone. That is no reading of
+// the account: it takes no adds, and is left out after the third.
 func TestKeepMatcherWithAListTooLong(t *testing.T) {
-	for name, tc := range map[string]struct{ total, pad int }{
-		"too many rows":          {20000, 0},
-		"too large":              {5000, 1000},
-		"a first page too large": {5000, 2000},
+	for name, tc := range map[string]struct {
+		total, pad int
+		serves     bool
+	}{
+		"too many rows":    {20000, 0, true},
+		"a page too large": {5000, 1000, false},
+		"a list too large": {5000, 2000, false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			a := newBigAccount(t, tc.total, 50, tc.pad)
 			s := keepAll(a.service(store.OpenTest(t), nil))
-			for _, step := range []struct {
+			for i, step := range []struct {
 				after time.Duration
 				users int
 			}{{0, 1}, {time.Hour, 1}, {4 * time.Hour, 1}, {time.Hour, 2}} {
+				if !tc.serves {
+					step.users = i + 1
+				}
 				a.clock.add(step.after)
 				inv := readInventories(s, t.Context())[0]
-				if a.users != step.users || inv.Err != nil || inv.Fingerprint == "" || len(inv.Items[testHash]) != 1 {
+				if a.users != step.users || (inv.Err == nil) != tc.serves || inv.Left != (!tc.serves && i >= 2) || inv.Fingerprint == "" || len(inv.Items[testHash]) != 1 {
 					t.Errorf("after %v: %d readings, want %d, %d items: %v", step.after, a.users, step.users, len(inv.Items), inv.Err)
 				}
 			}

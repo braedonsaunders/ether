@@ -198,7 +198,7 @@ func TestKeepSearch(t *testing.T) {
 	}{
 		{"nothing there", 200, nil, added},
 		{"another hash, odd state", 200, []findRow{{"5", other, odd}}, added},
-		{"another hash, no id", 200, []findRow{{blank, other, "finished"}}, added},
+		{"another hash, no id", 200, []findRow{{blank, other, "finished"}, {"6", keepHash(6), "finished"}}, added},
 		{"another hash, failed", 200, []findRow{{"5", other, "failed"}}, added},
 		{"finished", 200, []findRow{{"88", testHash, "finished"}}, holds("88")},
 		{"finished after an odd row of another hash", 200, []findRow{{"5", other, odd}, {"88", testHash, "finished"}}, holds("88")},

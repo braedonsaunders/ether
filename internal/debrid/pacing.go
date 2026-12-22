@@ -496,6 +496,7 @@ func (p *accountPacer) throttleErrorAt(until time.Time) error {
 func pacedCall[T any](ctx context.Context, p *accountPacer, r apiRequest, add bool, request func(context.Context, apiRequest) (T, error)) (T, error) {
 	var zero T
 	r.pace, r.paced = p, true
+	keepWholeOf(ctx).ask()
 	if _, bounded := core.DebridPlaybackDeadline(ctx); !bounded {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, providerOpTimeout)

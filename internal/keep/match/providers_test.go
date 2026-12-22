@@ -305,8 +305,8 @@ func TestUncertainAddResentThroughAdmission(t *testing.T) {
 		{"listing answered 206: partial, stays open", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx := t.Context()
 			s, j := execution(t)
+			ctx := leading(t, s)
 			s.Download = func() bool { return false }
 			adds, lost, partial := 0, false, false
 			scripted := scriptedProvider(t, s, j, config.DebridRealDebrid, "ready", &adds)

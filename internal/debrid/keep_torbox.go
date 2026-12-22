@@ -12,37 +12,37 @@ import (
 	"strings"
 )
 
+// keepTBPage is how many torrents Keep asks TorBox for at once.
+const keepTBPage = 1000
+
 // Overlap consecutive pages so a moving list cannot silently skip a
 // torrent. Start over when the overlap does not confirm; after three tries
 // the rows the last try confirmed are kept and the listing is incomplete.
 // The pages stop where the earlier cut of the rows at the bound stopped them
 // (17 pages, 16,200 rows), so no account costs more list requests than it
 // did; the caller applies the bound to distinct ids after resolving repeats.
-// first is how many of the rows were on the newest page, -1 when its answer was
-// not a whole list, and ended that the pages came to an end.
-func (p *torBox) keepTorrents(ctx context.Context) (rows []keepListed[keepTBTorrent], first int, ended bool, err error) {
-	const size, overlap = 1000, 50
+// sound is how many of the rows, from the first on, came in whole answers, -1
+// when the newest page did not, and ended that the pages came to an end.
+func (p *torBox) keepTorrents(ctx context.Context) (rows []keepListed[keepTBTorrent], sound int, ended bool, err error) {
+	const size, overlap = keepTBPage, 50
 	const pages = rdListMaxRows/(size-overlap) + 1
 	q := url.Values{"bypass_cache": {"true"}, "files": {"false"}, "limit": {strconv.Itoa(size)}}
 	for range 3 {
-		rows, first = nil, -1
+		rows, sound = nil, -1
 		var unread error // a row it could not read, on any page
 		for offset, page := 0, 0; ; offset, page = offset+size-overlap, page+1 {
 			if page == pages {
-				return rows, first, true, ErrListIncomplete
+				return rows, sound, true, ErrListIncomplete
 			}
 			q.Set("offset", strconv.Itoa(offset))
 			ctx, whole := withKeepWhole(ctx)
 			data, err := p.do(ctx, apiRequest{method: http.MethodGet, path: "/torrents/mylist", query: q, strict: true})
 			if err != nil {
-				return rows, first, false, err
+				return rows, sound, false, err
 			}
 			read, err := keepListedRows(data, func(t *keepTBTorrent) bool { return t.Hash != "" })
 			if read == nil || len(read) > size {
-				return rows, first, false, ErrListIncomplete
-			}
-			if offset == 0 && whole.complete() {
-				first = len(read)
+				return rows, sound, false, ErrListIncomplete
 			}
 			unread = cmp.Or(unread, err)
 			if offset != 0 {
@@ -52,12 +52,15 @@ func (p *torBox) keepTorrents(ctx context.Context) (rows []keepListed[keepTBTorr
 				read = read[overlap:]
 			}
 			rows = append(rows, read...)
+			if whole.complete() && (offset == 0 || sound == len(rows)-len(read)) {
+				sound = len(rows)
+			}
 			if len(rows) < offset+size {
-				return rows, first, true, unread
+				return rows, sound, true, unread
 			}
 		}
 	}
-	return rows, first, false, errKeepListChanged
+	return rows, sound, false, errKeepListChanged
 }
 
 func sameKeepPage(a, b []keepListed[keepTBTorrent]) bool {
@@ -135,12 +138,12 @@ const keepQueueLimit = 1000
 
 // keepQueue is Keep's one read of the TorBox queue: get (its method and
 // reply) with the queue's path and query, decoded by keepTorBoxQueue.
-func (p *torBox) keepQueue(ctx context.Context, get apiRequest) ([]keepListed[tbQueued], error) {
+func (p *torBox) keepQueue(ctx context.Context, get apiRequest) (rows []keepListed[tbQueued], list bool, err error) {
 	get.path, get.strict = "/queued/getqueued", true
 	get.query = url.Values{"type": {"torrent"}, "bypass_cache": {"true"}, "limit": {strconv.Itoa(keepQueueLimit)}}
 	data, err := p.do(ctx, get)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	return keepTorBoxQueue(data)
 }
@@ -148,18 +151,18 @@ func (p *torBox) keepQueue(ctx context.Context, get apiRequest) ([]keepListed[tb
 // keepTorBoxQueue decodes a queue answer. Only an array is the queue: TorBox
 // answers an empty one with "data":[] (recorded from an account). A missing
 // or null field is incomplete, and so are, with their rows kept, a full page
-// (the limit or more) and one entry written as a bare object.
-func keepTorBoxQueue(data []byte) ([]keepListed[tbQueued], error) {
+// (the limit or more) and one entry written as a bare object, which is no list.
+func keepTorBoxQueue(data []byte) (rows []keepListed[tbQueued], list bool, err error) {
 	named := func(q *tbQueued) bool { return !keepQueuedTorrent(q) || q.ID != "" && q.Hash != "" }
 	if bytes.HasPrefix(data, []byte("{")) {
-		rows, _ := keepListedRows(slices.Concat([]byte("["), data, []byte("]")), named)
-		return rows, ErrListIncomplete
+		rows, _ = keepListedRows(slices.Concat([]byte("["), data, []byte("]")), named)
+		return rows, false, ErrListIncomplete
 	}
-	rows, err := keepListedRows(data, named)
+	rows, err = keepListedRows(data, named)
 	if len(rows) >= keepQueueLimit {
 		err = ErrListIncomplete
 	}
-	return rows, err
+	return rows, rows != nil, err
 }
 
 // keepQueuedTorrent reports a queue entry for a torrent: TorBox queues other

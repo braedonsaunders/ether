@@ -243,13 +243,9 @@ func TestKeepLookupDuplicateIdentity(t *testing.T) {
 					"/cloud/status": {200, `{"status":"downloaded","requestId":"7"}`},
 				})
 				got := s.LookupKeepItem(t.Context(), "id-"+tc.kind, e.accountFP(), tc.ns, "7")
-				want := hashes.want
-				if tc.kind == config.DebridOffcloud {
-					want = KeepUnknown // a page that names an id twice shows nothing
-				}
-				if got.Answer != want || want == KeepUnknown && (got.Hash != "" || !errors.Is(got.Err, errKeepLookupAnswer)) ||
-					want == KeepPresent && (got.Hash != testHash || got.Err != nil) {
-					t.Fatalf("duplicate lookup = %+v, want %v", got, want)
+				if got.Answer != hashes.want || hashes.want == KeepUnknown && (got.Hash != "" || !errors.Is(got.Err, errKeepLookupAnswer)) ||
+					hashes.want == KeepPresent && (got.Hash != testHash || got.Err != nil) {
+					t.Fatalf("duplicate lookup = %+v, want %v", got, hashes.want)
 				}
 				obs, _ := obsService(t, []string{tc.kind}, func(_ string, r *http.Request) (int, string) {
 					if r.URL.Path == tc.path {

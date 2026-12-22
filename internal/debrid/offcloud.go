@@ -416,6 +416,7 @@ func (p *offcloud) Link(ctx context.Context, h Handle) (DirectLink, error) {
 }
 
 func (p *offcloud) Remove(ctx context.Context, torrentID string) error {
+	k := p.api.keepKnown() // before the request: this account's
 	if torrentID == "" {
 		return nil
 	}
@@ -423,7 +424,7 @@ func (p *offcloud) Remove(ctx context.Context, torrentID string) error {
 	p.recent.forget(torrentID)
 	_, err := p.do(ctx, apiRequest{method: http.MethodPost, path: "/cloud/remove"}, map[string][]string{"requestIds": {torrentID}})
 	if err == nil || errors.Is(err, ErrGone) {
-		p.api.keepKnown().forget(ObservedTorrent, torrentID, p.opts.Now())
+		k.forget(ObservedTorrent, torrentID, p.opts.Now())
 	}
 	return err
 }

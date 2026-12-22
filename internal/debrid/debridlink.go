@@ -442,6 +442,7 @@ func (p *debridLink) link(ctx context.Context, h Handle) (DirectLink, error) {
 }
 
 func (p *debridLink) Remove(ctx context.Context, torrentID string) error {
+	k := p.pace.keepKnown() // before the request: this account's
 	if torrentID == "" {
 		return nil
 	}
@@ -450,7 +451,7 @@ func (p *debridLink) Remove(ctx context.Context, torrentID string) error {
 	p.recent.forget(torrentID)
 	_, err := p.do(ctx, apiRequest{method: http.MethodDelete, path: "/seedbox/" + url.PathEscape(torrentID) + "/remove"})
 	if err == nil || errors.Is(err, ErrGone) {
-		p.pace.keepKnown().forget(ObservedTorrent, torrentID, p.opts.Now())
+		k.forget(ObservedTorrent, torrentID, p.opts.Now())
 	}
 	return err
 }

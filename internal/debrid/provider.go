@@ -841,6 +841,7 @@ func call(ctx context.Context, hc *http.Client, base string, r apiRequest, auth 
 				"took", time.Since(start), "ok", callErr == nil)
 		}()
 	}
+	keepWholeOf(ctx).ask()
 	if err := core.SpendBackground(ctx, "debrid", base, 1); err != nil {
 		return 0, nil, err
 	}

@@ -818,6 +818,7 @@ func (p *torBox) directLink(link string, size int64) (DirectLink, error) {
 }
 
 func (p *torBox) Remove(ctx context.Context, torrentID string) error {
+	k := p.api.keepKnown() // before the request: this account's
 	if torrentID == "" {
 		return nil
 	}
@@ -832,7 +833,7 @@ func (p *torBox) Remove(ctx context.Context, torrentID string) error {
 	body, _ := json.Marshal(map[string]any{"torrent_id": idv, "operation": "delete"})
 	_, err = p.do(ctx, apiRequest{method: http.MethodPost, path: "/torrents/controltorrent", body: bytes.NewReader(body), ctype: "application/json"})
 	if err == nil || errors.Is(err, ErrGone) {
-		p.api.keepKnown().forget(ObservedTorrent, torrentID, p.opts.Now())
+		k.forget(ObservedTorrent, torrentID, p.opts.Now())
 	}
 	return err
 }

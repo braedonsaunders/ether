@@ -2882,7 +2882,7 @@ func (s *Service) acquireOn(ctx context.Context, e *entry, base Payload, choose 
 		torrentID = req.TorrentID
 	}
 	if look {
-		found, err := s.keepLook(ctx, e, hash, "")
+		found, err := s.keepLook(ctx, e, e.keepKnown(), hash, "")
 		if err != nil {
 			observe(err)
 			return Payload{}, err

@@ -226,7 +226,8 @@ func TestKeepFilesAreTheWholeList(t *testing.T) {
 
 // An empty queue is said by an array in a whole 200 answer. Any other answer
 // without an entry says nothing: not to the lookup of one entry, and not to
-// the account reading, the matcher or the lookup of a missing torrent.
+// the account reading, the matcher, to which the account is not read yet, or
+// the lookup of a missing torrent.
 func TestKeepEmptyQueueIsAnArray(t *testing.T) {
 	for _, tc := range []struct {
 		name, body string
@@ -254,9 +255,7 @@ func TestKeepEmptyQueueIsAnArray(t *testing.T) {
 			if o.QueueRead != tc.whole || (o.Coverage == CoverageComplete && o.Err == nil) != tc.whole || (o.MissingLookup() != nil) != tc.whole {
 				t.Errorf("queue read %t, coverage %v, err %v, a missing torrent is asked for %t", o.QueueRead, o.Coverage, o.Err, o.MissingLookup() != nil)
 			}
-			// The torrents are read all the same, and TorBox itself answers
-			// "duplicate" for an entry nobody could read.
-			if inv := readInventories(s, ctx)[0]; inv.Err != nil {
+			if inv := readInventories(s, ctx)[0]; (inv.Err == nil) != tc.whole {
 				t.Errorf("the matcher's inventory: err %v", inv.Err)
 			}
 			if got := s.LookupKeepItem(ctx, "id-torbox", o.CredentialFP, ObservedQueue, "8"); IsKeepNotQueued(got.Err) != tc.whole || got.Answer != KeepUnknown || got.Err == nil {

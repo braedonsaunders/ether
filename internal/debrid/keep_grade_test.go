@@ -34,7 +34,12 @@ func TestKeepReadingGrade(t *testing.T) {
 		{"guard: an account with nothing", nil, nil, false, true},
 		{"null for the list", body("null", 0), nil, false, false},
 		{"rows counted and none there", body("[]", 40), nil, true, false},
-		{"an id twice", nil, []findRow{{"88", testHash, "finished"}, {"88", testHash, "finished"}}, false, false},
+		{"a row twice", nil, []findRow{{"88", testHash, "finished"}, {"88", testHash, "finished"}}, false, true},
+		{"an id with two hashes", nil, []findRow{{"88", testHash, "finished"}, {"88", keepHash(5), "finished"}}, false, false},
+		{"nothing there and no count", func(kind string, w http.ResponseWriter) {
+			w.Header().Del("X-Total-Count")
+			fmt.Fprint(w, wholeList(kind, "[]"))
+		}, nil, true, false},
 		{"one row it cannot read", nil, []findRow{{"5", "", "finished"}, {"88", testHash, "finished"}}, false, true},
 		{"no row it can read", nil, []findRow{{"5", "", "finished"}, {"6", "", "finished"}}, false, false},
 	} {
@@ -80,7 +85,7 @@ func (w waits) Done() <-chan struct{} {
 
 // A caller gets what it can use or the reason why there is nothing, and never
 // neither. A reading that failed is the answer of all who come before the next.
-// It stops no account whose newest page is known.
+// It stops no account whose list was read whole in the last six hours.
 func TestKeepReadingHasOneAnswer(t *testing.T) {
 	for _, kind := range obsListingKinds {
 		t.Run(kind+"/a second reading fails", func(t *testing.T) {
@@ -89,11 +94,10 @@ func TestKeepReadingHasOneAnswer(t *testing.T) {
 			s.active()[0].keepKnown().missed(keepHash(5))
 			a.with(func() { a.broken = refusePage(1) })
 			a.readings()
-			serves := kind == config.DebridRealDebrid || kind == config.DebridOffcloud
 			for i, after := range []time.Duration{0, 0, keepPauseMin} {
 				a.clock.add(after)
 				inv := readInventories(s, t.Context())[0]
-				if (inv.Err == nil) != (serves || i == 2) || len(inv.Items[testHash]) != 1 || (a.readings() == 0) != (i == 1) {
+				if inv.Err != nil || len(inv.Items[testHash]) != 1 || (a.readings() == 0) != (i == 1) {
 					t.Errorf("caller %d: %+v", i, inv)
 				}
 				a.with(func() { a.broken = nil })
@@ -109,7 +113,7 @@ func TestKeepReadingHasOneAnswer(t *testing.T) {
 			ctx, out := waiting(t.Context()), make(chan KeepInventory, 1)
 			go func() { out <- readInventories(s, ctx)[0] }()
 			<-ctx.on
-			s.readKeepAccount(t.Context(), e, e.config(), func(context.Context) (time.Time, error) { return a.clock.now(), nil })
+			s.readKeepAccount(t.Context(), e, e.config(), e.keepKnown(), func(context.Context) (time.Time, error) { return a.clock.now(), nil })
 			a.clock.add(keepReadingLife)
 			release()
 			if inv := <-out; inv.Err != nil || len(inv.Items[testHash]) != 1 {

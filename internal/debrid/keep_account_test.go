@@ -185,8 +185,9 @@ func refusePage(at int) func(int, http.ResponseWriter) bool {
 var keepInPages = map[string]int{config.DebridRealDebrid: 6000, config.DebridTorBox: 1238, config.DebridTorrin: 70}
 
 // A reading of the whole list counts for its six hours only when it ended by
-// itself. One that broke off is made again, and the account is used meanwhile
-// if its newest page was read. One Ether held back is made again at once.
+// itself. One that broke off is made again. Meanwhile the account is used if its
+// newest page was read, and if a reading ended before. The rows of both are
+// known either way. One Ether held back is made again at once.
 func TestKeepReadingThatBrokeOff(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
@@ -257,11 +258,11 @@ func TestKeepReadingThatBrokeOff(t *testing.T) {
 					a.with(func() { a.broken = tc.stop(a, e, cancel) })
 					held := tc.name == "a Play goes first" || tc.name == "the caller left"
 					// Real-Debrid's newest page is asked for once more by itself.
-					serves := !held && (!tc.queue || kind == config.DebridRealDebrid)
+					serves := before && !held && (!tc.queue || kind == config.DebridRealDebrid)
 					first := a.rows[0].hash
 					leader := WithKeepReadings(ctx, func(context.Context) (time.Time, error) { return a.clock.now(), nil }, nil)
 					inv := s.keepInventory(leader, e, e.config(), true)
-					if (inv.Err == nil) != serves || serves && len(inv.Items[first]) != 1 || (len(inv.Items[testHash]) == 1) != before {
+					if (inv.Err == nil) != serves || (serves || !held && !tc.queue) && len(inv.Items[first]) != 1 || before && len(inv.Items[testHash]) != 1 {
 						t.Errorf("the one that broke off: %d items: %v", len(inv.Items), inv.Err)
 					}
 					a.with(func() { a.broken = nil })
@@ -287,17 +288,24 @@ func TestKeepReadingThatBrokeOff(t *testing.T) {
 }
 
 // An account that breaks off every reading is asked again with growing pauses,
-// at most half an hour apart. It is used all the time if its newest page is
-// read, which Real-Debrid is asked for by itself, and never without it.
+// at most half an hour apart. It is used all the time if a reading ended before,
+// however long ago, and its newest page is read, which Real-Debrid is asked for
+// by itself, and never without either.
 func TestKeepReadingThatAlwaysBreaksOff(t *testing.T) {
 	for kind, n := range keepInPages {
-		for page := range 3 {
+		for at := range 6 {
+			page, before := at%3, at > 2
 			name := fmt.Sprintf("an error on page %d", page)
 			if page == 0 {
 				name = "guard: no error"
 			}
-			t.Run(kind+"/"+name, func(t *testing.T) {
+			t.Run(fmt.Sprintf("%s/%s/read before %t", kind, name, before), func(t *testing.T) {
 				a, s := newListed(t, kind, many(n)...)
+				if before {
+					readInventories(s, t.Context())
+					a.readings()
+					a.clock.add(keepReadingLife)
+				}
 				first := a.rows[0].hash
 				a.broken = refusePage(page)
 				served, last := 0, a.clock.now()
@@ -320,9 +328,9 @@ func TestKeepReadingThatAlwaysBreaksOff(t *testing.T) {
 					t.Errorf("a whole list: read after %v, served %d times", gaps, served)
 				case page != 0 && !slices.Equal(gaps[:7], []time.Duration{0, time.Minute, 2 * time.Minute, 4 * time.Minute, 8 * time.Minute, 16 * time.Minute, 30 * time.Minute}) || slices.Max(gaps) > 30*time.Minute:
 					t.Errorf("read after %v", gaps)
-				case page == 1 && kind != config.DebridRealDebrid && served != 0:
-					t.Errorf("served %d times with nothing read", served)
-				case (page == 2 || kind == config.DebridRealDebrid) && served != 6*60:
+				case page != 0 && (!before || page == 1 && kind != config.DebridRealDebrid) && served != 0:
+					t.Errorf("served %d times with too little read", served)
+				case page != 0 && before && (page == 2 || kind == config.DebridRealDebrid) && served != 6*60:
 					t.Errorf("served %d times", served)
 				}
 				a.with(func() { a.broken = nil })

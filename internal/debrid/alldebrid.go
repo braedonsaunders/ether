@@ -756,6 +756,7 @@ func (p *allDebrid) link(ctx context.Context, h Handle) (DirectLink, error) {
 type adRemovalHashKey struct{}
 
 func (p *allDebrid) Remove(ctx context.Context, torrentID string) (err error) {
+	k := p.pace.keepKnown() // before the request: this account's
 	if torrentID == "" {
 		return nil
 	}
@@ -779,7 +780,7 @@ func (p *allDebrid) Remove(ctx context.Context, torrentID string) (err error) {
 		}
 	}
 	if err == nil || errors.Is(err, ErrGone) {
-		p.pace.keepKnown().forget(ObservedTorrent, torrentID, p.opts.Now())
+		k.forget(ObservedTorrent, torrentID, p.opts.Now())
 		p.list.forget(torrentID)
 	}
 	return err

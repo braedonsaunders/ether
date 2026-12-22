@@ -148,10 +148,12 @@ func (s *Service) lookupKeepItem(ctx context.Context, e *entry, kind ItemKind, i
 	}); err != nil {
 		return KeepLookup{Kind: kind, At: at, Err: err}
 	}
-	switch out.Kind, out.At = kind, at; out.Answer {
-	case KeepPresent:
+	out.Kind, out.At = kind, at
+	switch {
+	case !current(): // the caller sees that for itself; nothing is kept of it
+	case out.Answer == KeepPresent:
 		k.learn(ObservedItem{kind, id, out.Hash, out.State}, at)
-	case KeepGone:
+	case out.Answer == KeepGone:
 		k.forget(kind, id, at)
 	}
 	return out
@@ -181,7 +183,7 @@ func keepLookup(ctx context.Context, p Provider, kind ItemKind, id string) KeepL
 			// The account reading's queue read; a full page, or a torrent
 			// row whose id cannot be read (it may be the entry), stays
 			// incomplete without the id, never "not queued".
-			rows, qerr := p.keepQueue(ctx, get)
+			rows, _, qerr := p.keepQueue(ctx, get)
 			err = cmp.Or(qerr, errKeepNotQueued) // until a row names it
 			for _, q := range rows {
 				if !keepQueuedTorrent(&q.Row) {
