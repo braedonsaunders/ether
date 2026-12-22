@@ -136,6 +136,7 @@ type MediUXConflict struct {
 
 var ErrMediUXExpired = errors.New("mediux: preview expired")
 var ErrMediUXChanged = errors.New("mediux: selection changed")
+var ErrMediUXFeedInactive = errors.New("mediux: application no longer accepts this activity update")
 
 func mediuxID() (string, error) {
 	var bytes [16]byte
@@ -644,19 +645,25 @@ func (a Source) MediUXOverlayPolicy(ctx context.Context, key core.RatingKey, kin
 
 // SyncMediUX retains the first restore point for a slot, even across updates.
 func (a Source) SyncMediUX(ctx context.Context, owner int64, id string, header mediux.Header, images []MediUXImage, automatic bool) (MediUXApplication, int, []MediUXConflict, error) {
-	return a.syncMediUX(ctx, owner, id, header, images, func(app MediUXApplication) bool {
-		return app.SyncAvailable() && (!automatic || app.AutoSync)
+	return a.syncMediUX(ctx, owner, id, header, images, func(app MediUXApplication) error {
+		if !app.SyncAvailable() || automatic && !app.AutoSync {
+			return core.ErrUnsupported
+		}
+		return nil
 	})
 }
 
 func (a Source) SyncMediUXFromFeed(ctx context.Context, owner int64, id string, header mediux.Header, images []MediUXImage) error {
-	_, _, _, err := a.syncMediUX(ctx, owner, id, header, images, func(app MediUXApplication) bool {
-		return app.FeedUpdates && app.FeedAvailable()
+	_, _, _, err := a.syncMediUX(ctx, owner, id, header, images, func(app MediUXApplication) error {
+		if !app.FeedUpdates || !app.FeedAvailable() || header.UpdatedAt.Before(app.Header.UpdatedAt) {
+			return ErrMediUXFeedInactive
+		}
+		return nil
 	})
 	return err
 }
 
-func (a Source) syncMediUX(ctx context.Context, owner int64, id string, header mediux.Header, images []MediUXImage, allowed func(MediUXApplication) bool) (MediUXApplication, int, []MediUXConflict, error) {
+func (a Source) syncMediUX(ctx context.Context, owner int64, id string, header mediux.Header, images []MediUXImage, eligible func(MediUXApplication) error) (MediUXApplication, int, []MediUXConflict, error) {
 	if a.OwnerEnabled != nil && !a.OwnerEnabled() {
 		return MediUXApplication{}, 0, nil, core.ErrNotAvailable
 	}
@@ -675,8 +682,8 @@ func (a Source) syncMediUX(ctx context.Context, owner int64, id string, header m
 	if err != nil {
 		return app, 0, nil, err
 	}
-	if !allowed(app) {
-		return app, 0, nil, core.ErrUnsupported
+	if err := eligible(app); err != nil {
+		return app, 0, nil, err
 	}
 	byID := make(map[string]int, len(app.Assets))
 	bySlot := make(map[ownerArtworkSlot]bool, len(app.Assets)+len(app.Excluded))
