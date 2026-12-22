@@ -108,8 +108,9 @@ CREATE INDEX debrid_claims_prunable ON debrid_claims(sent_at) WHERE ` + claimPru
 // index and the delete must use this same text for the index to serve it.
 const claimPrunable = `(state IN ('refused', 'not-added') OR removed_at>0 OR (state='acked' AND item_kind IN ('stream', 'transfer')))`
 
-// claimPruneQuery deletes one batch of old prunable claims (see prune).
-const claimPruneQuery = `DELETE FROM debrid_claims WHERE claim_id IN (SELECT claim_id FROM debrid_claims WHERE ` + claimPrunable + ` AND sent_at<? ORDER BY sent_at LIMIT ?)`
+// claimPruneQuery deletes one batch of old prunable claims (see prune). A
+// removal not settled yet stays: recovery and Keep read it.
+const claimPruneQuery = `DELETE FROM debrid_claims WHERE claim_id IN (SELECT claim_id FROM debrid_claims WHERE ` + claimPrunable + ` AND remove_state<>'removing' AND sent_at<? ORDER BY sent_at LIMIT ?)`
 
 // Claim states.
 const (

@@ -1,6 +1,9 @@
 package store
 
-import "testing"
+import (
+	"slices"
+	"testing"
+)
 
 // Debrid step 12 (Keep's removing-record and queued-entry partial indexes)
 // is built after readiness on PostgreSQL; the steps around it are not.
@@ -23,9 +26,26 @@ CREATE INDEX debrid_claims_queued ON debrid_claims(account_fp, alt_id, item_kind
 	}
 }
 
-func TestDeferredPostgresRestoreIndex(t *testing.T) {
-	got := deferredPostgresIndexes(migration{component: "debrid", version: 14, sql: `CREATE INDEX debrid_claims_kind ON debrid_claims(provider_kind, account_fp);`, registered: true})
-	if len(got) != 1 || got[0].name != "debrid_claims_kind" {
-		t.Errorf("debrid 14 deferred as %v", got)
+func TestDeferredPostgresCleanupIndex(t *testing.T) {
+	for _, tc := range []struct {
+		version int
+		sql     string
+		names   []string
+	}{
+		{14, `CREATE INDEX debrid_claims_kind ON debrid_claims(provider_kind, account_fp);`, []string{"debrid_claims_kind"}},
+		{15, `CREATE INDEX debrid_claimed_hash ON debrid_torrents(info_hash) WHERE claimed_by<>'';
+CREATE INDEX debrid_claimed_item ON debrid_torrents(torrent_id) WHERE claimed_by<>'';
+CREATE INDEX debrid_claims_open_hash ON debrid_claims(info_hash) WHERE removed_at=0 AND (state IN ('sent','unclear') OR (state='acked' AND outcome='') OR remove_state IN ('due','removing'));
+CREATE INDEX debrid_answers_pending_item ON debrid_answers(torrent_id) WHERE file_key='' AND verdict IN ('pending','reconcile','reconcile_wait');
+CREATE INDEX debrid_leases_torrent ON debrid_leases(torrent_id);`,
+			[]string{"debrid_claimed_hash", "debrid_claimed_item", "debrid_claims_open_hash", "debrid_answers_pending_item", "debrid_leases_torrent"}},
+	} {
+		var names []string
+		for _, index := range deferredPostgresIndexes(migration{component: "debrid", version: tc.version, sql: tc.sql, registered: true}) {
+			names = append(names, index.name)
+		}
+		if !slices.Equal(names, tc.names) {
+			t.Errorf("debrid %d deferred as %v, want %v", tc.version, names, tc.names)
+		}
 	}
 }

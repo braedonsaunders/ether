@@ -2,14 +2,16 @@ package debrid
 
 import (
 	"context"
+	"fmt"
 	"sync"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
-// lastCheckTimeout bounds the reads of the last check before an add,
-// which holds the account's slot.
+// lastCheckTimeout bounds the reads of the last check before an add or a
+// delete, which holds the account's slot.
 const lastCheckTimeout = 2 * time.Second
 
 // acquireKey is one torrent at one kind of provider. Which logins open the
@@ -17,25 +19,55 @@ const lastCheckTimeout = 2 * time.Second
 type acquireKey struct{ kind, hash string }
 
 // beginAcquire registers an acquisition of a torrent, before it looks for
-// the item or waits for the account, until end is called.
-func (s *Service) beginAcquire(kind, hash string) (end func()) {
-	if hash == "" {
-		return func() {}
+// the item or waits for the account, until end is called. The owner's
+// removal of that torrent and an acquisition of it, through any login, meet
+// under one lock: a removal does not leave while one is registered
+// (ownerSends), and an acquisition that comes after the delete left waits
+// here until it is answered, a Play too. It could otherwise be given the
+// item that is about to go. The delete has removalTimeout for its answer;
+// the wait ends after that time by itself, as core.ErrWaitingForSlot.
+func (s *Service) beginAcquire(ctx context.Context, kind, hash string) (end func(), err error) {
+	if hash == "" || !cleanupRemoves(kind) {
+		return func() {}, nil
 	}
 	key := acquireKey{kind, torrentKey(hash)}
-	s.playTrialsMu.Lock()
-	defer s.playTrialsMu.Unlock()
-	if s.acquiring == nil {
-		s.acquiring = map[acquireKey]int{}
-	}
-	s.acquiring[key]++
-	return sync.OnceFunc(func() {
+	var limit <-chan time.Time
+	for {
+		var gone chan struct{}
 		s.playTrialsMu.Lock()
-		defer s.playTrialsMu.Unlock()
-		if s.acquiring[key]--; s.acquiring[key] == 0 {
-			delete(s.acquiring, key)
+		for _, p := range s.pendingRemovals {
+			if p.owner && p.sent && p.kind == key.kind && p.hash == key.hash {
+				gone = p.gone
+			}
 		}
-	})
+		if gone == nil {
+			if s.acquiring == nil {
+				s.acquiring = map[acquireKey]int{}
+			}
+			s.acquiring[key]++
+			s.playTrialsMu.Unlock()
+			return sync.OnceFunc(func() {
+				s.playTrialsMu.Lock()
+				defer s.playTrialsMu.Unlock()
+				if s.acquiring[key]--; s.acquiring[key] == 0 {
+					delete(s.acquiring, key)
+				}
+			}), nil
+		}
+		s.playTrialsMu.Unlock()
+		if limit == nil {
+			t := time.NewTimer(removalTimeout)
+			defer t.Stop()
+			limit = t.C
+		}
+		select {
+		case <-gone:
+		case <-limit:
+			return nil, fmt.Errorf("debrid: the item is being removed: %w", core.ErrWaitingForSlot)
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
 }
 
 // acquisitions is how many acquisitions of a torrent are registered.

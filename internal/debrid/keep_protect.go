@@ -33,6 +33,8 @@ type KeepRemoval struct {
 	// PossibleAliases are other providers of this kind whose credentials
 	// may belong to the same user. An unverified mapping cannot clear a hold.
 	PossibleAliases []string
+	// ThisItem leaves out records of the hash that name another item.
+	ThisItem bool
 }
 
 // KeepProtected reports whether Keep holds the item or may hold it (an
@@ -63,6 +65,22 @@ func (s *Service) keepProtection() KeepProtected {
 	return nil
 }
 
+// keepRemoval is a removal through one provider, without the item.
+func (s *Service) keepRemoval(claim, kind, provider, account string) KeepRemoval {
+	on, ids, known := s.adoptionScope(account, provider)
+	if !known {
+		ids = nil
+	}
+	item := KeepRemoval{ClaimID: claim, ProviderID: provider, CredentialFP: account, OnAccount: on, Configured: ids}
+	for _, e := range s.keepRemovalEntries() {
+		cfg := e.config()
+		if cfg.Kind == kind && cfg.ID != provider && e.accountFP() != account {
+			item.PossibleAliases = append(item.PossibleAliases, cfg.ID)
+		}
+	}
+	return item
+}
+
 // keepProtects is the one decision on Keep's protection: the item is
 // deleted only when the protection answered "not held" with no error and
 // no panic, and the decision's ctx was alive before and after it asked.
@@ -83,18 +101,8 @@ func (a *claimAttempt) keepProtects(ctx context.Context, id string) (bool, error
 	if ctx.Err() != nil || id == "" || s.accountFP == "" || s.svc.db == nil || !slices.Contains(removalItemKinds, any(kind)) {
 		return true, nil
 	}
-	on, ids, known := s.svc.adoptionScope(s.accountFP, s.providerID)
-	if !known {
-		ids = nil
-	}
-	item := KeepRemoval{ClaimID: a.id, ProviderID: s.providerID, CredentialFP: s.accountFP, InfoHash: strings.ToLower(s.hash),
-		ItemID: id, OnAccount: on, Configured: ids}
-	for _, e := range s.svc.keepRemovalEntries() {
-		cfg := e.config()
-		if cfg.Kind == s.kind && cfg.ID != s.providerID && e.accountFP() != s.accountFP {
-			item.PossibleAliases = append(item.PossibleAliases, cfg.ID)
-		}
-	}
+	item := s.svc.keepRemoval(a.id, s.kind, s.providerID, s.accountFP)
+	item.InfoHash, item.ItemID = strings.ToLower(s.hash), id
 	type answer struct {
 		protected bool
 		err       error

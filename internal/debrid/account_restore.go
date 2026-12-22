@@ -209,7 +209,7 @@ var (
 	// started for.
 	ErrRestoreAccount = errors.New("debrid: the account changed during the restore")
 	// ErrRestoreUnavailable is a restore that cannot run now: another
-	// restore runs, or nothing can be recorded.
+	// restore or a clean-up runs, or nothing can be recorded.
 	ErrRestoreUnavailable = errors.New("debrid: the account restore cannot run now")
 	// ErrRestoreCluster refuses a restore in a cluster.
 	ErrRestoreCluster = errors.New("debrid: the account restore is not available in a cluster")
@@ -239,8 +239,9 @@ type restoredRow struct {
 	reason  error
 }
 
-// AccountRestore is one restore run on one account. One runs at a
-// time on the server. Close ends it. It is not safe for concurrent use.
+// AccountRestore is one restore run on one account. It shares its turn with
+// the clean-up: one of them runs at a time on the server. Close ends it.
+// It is not safe for concurrent use.
 type AccountRestore struct {
 	s       *Service
 	e       *entry

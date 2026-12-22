@@ -185,25 +185,36 @@ func (a *App) keepProfile(ctx context.Context, id int64, key core.RatingKey) (st
 }
 
 func (a *App) keepProtected(ctx context.Context, item debrid.KeepRemoval) (bool, error) {
-	// A negative lookup must not scan all routes or running adoptions
-	// during an online upgrade. Successful migration checks are cached.
 	ctx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
 	defer cancel()
+	held, err := a.keepProtectedItems(ctx, []debrid.KeepRemoval{item})
+	return err == nil && held[0], err
+}
+
+// keepProtectedItems is keepProtected for many items (CleanupSources.Held),
+// in their order.
+func (a *App) keepProtectedItems(ctx context.Context, items []debrid.KeepRemoval) ([]bool, error) {
+	// A negative lookup must not scan all routes or running adoptions
+	// during an online upgrade. Successful migration checks are cached.
 	for _, version := range []int{5, 8} {
 		ready, err := store.Applied(ctx, a.db, "keep", version)
 		if err != nil {
-			return false, err
+			return nil, err
 		}
 		if !ready {
-			return false, errors.New("keep: protection index pending")
+			return nil, errors.New("keep: protection index pending")
 		}
 	}
-	// Removal supplies one ID for either namespace. A collision keeps both.
-	held, err := a.keepRunner.Store.ItemProtected(ctx, keep.ItemRef{
-		ClaimID: item.ClaimID, ProviderID: item.ProviderID, CredentialFP: item.CredentialFP,
-		InfoHash: item.InfoHash, ItemID: item.ItemID, QueueID: item.ItemID,
-		OnAccount: item.OnAccount, Configured: item.Configured, PossibleAliases: item.PossibleAliases,
-	})
+	refs := make([]keep.ItemRef, len(items))
+	for i, item := range items {
+		// Removal supplies one ID for either namespace. A collision keeps both.
+		refs[i] = keep.ItemRef{
+			ClaimID: item.ClaimID, ProviderID: item.ProviderID, CredentialFP: item.CredentialFP,
+			InfoHash: item.InfoHash, ItemID: item.ItemID, QueueID: item.ItemID,
+			OnAccount: item.OnAccount, Configured: item.Configured, PossibleAliases: item.PossibleAliases, ThisItem: item.ThisItem,
+		}
+	}
+	held, err := a.keepRunner.Store.ItemsProtected(ctx, refs)
 	if err == nil {
 		err = ctx.Err()
 	}

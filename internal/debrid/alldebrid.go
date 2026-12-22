@@ -753,7 +753,17 @@ func (p *allDebrid) link(ctx context.Context, h Handle) (DirectLink, error) {
 	return DirectLink{URL: out.Link, Size: out.Filesize, Expires: p.opts.Now().Add(allDebridLinkTTL)}, nil
 }
 
-type adRemovalHashKey struct{}
+// adRemovalKey carries the exact item an AllDebrid delete is about to its
+// re-read right before the delete.
+type adRemovalKey struct{}
+
+// adRemoval is that item. Every automatic removal needs it still uncached;
+// only a removal recorded as the owner's needs it finished.
+type adRemoval struct {
+	hash     string
+	finished bool
+	shown    *shownItem // the owner's: with the add time the preview showed
+}
 
 func (p *allDebrid) Remove(ctx context.Context, torrentID string) (err error) {
 	if torrentID == "" {
@@ -763,8 +773,8 @@ func (p *allDebrid) Remove(ctx context.Context, torrentID string) (err error) {
 	var reply apiReply
 	remove := apiRequest{method: http.MethodPost, path: "/v4/magnet/delete", form: url.Values{"id": {torrentID}}, reply: &reply}
 	body, err := pacedCall(ctx, p.pace, remove, false, func(ctx context.Context, remove apiRequest) (json.RawMessage, error) {
-		if hash, ok := ctx.Value(adRemovalHashKey{}).(string); ok {
-			if err := p.checkUncachedRemoval(ctx, remove, torrentID, hash); err != nil {
+		if want, ok := ctx.Value(adRemovalKey{}).(adRemoval); ok {
+			if err := p.checkRemoval(ctx, remove, torrentID, want); err != nil {
 				return nil, err
 			}
 		}
@@ -786,8 +796,8 @@ func (p *allDebrid) Remove(ctx context.Context, torrentID string) (err error) {
 
 // Recheck the exact item after removal pacing. The normal wire guard
 // still runs on the delete after this read returns.
-func (p *allDebrid) checkUncachedRemoval(ctx context.Context, remove apiRequest, id, hash string) error {
-	if !isInfoHashV1(strings.ToLower(hash)) || !reKeepNumericID.MatchString(id) {
+func (p *allDebrid) checkRemoval(ctx context.Context, remove apiRequest, id string, want adRemoval) error {
+	if !isInfoHashV1(strings.ToLower(want.hash)) || !reKeepNumericID.MatchString(id) {
 		return errRemovalKept
 	}
 	var reply apiReply
@@ -800,10 +810,24 @@ func (p *allDebrid) checkUncachedRemoval(ctx context.Context, remove apiRequest,
 		return errRemovalKept
 	}
 	m := ms[0]
-	if m.ID.String() != id || !strings.EqualFold(m.Hash, hash) || m.Error != nil || m.StatusCode == nil || *m.StatusCode < 0 || *m.StatusCode >= adStatusReady {
+	if m.ID.String() != id || m.Error != nil || m.StatusCode == nil {
 		return errRemovalKept
 	}
-	return nil
+	state := ObservedTransfer
+	if want.finished {
+		state = ObservedFinished
+	}
+	switch {
+	case !strings.EqualFold(m.Hash, want.hash):
+	case classifyKeepRow(m) != state:
+	case want.shown != nil && !adAdded(data).sameAdded(want.shown.display):
+	default:
+		return nil
+	}
+	if want.shown != nil {
+		want.shown.changed.Store(true)
+	}
+	return errRemovalKept
 }
 
 func (p *allDebrid) Account(ctx context.Context) (Account, error) {

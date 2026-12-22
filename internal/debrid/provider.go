@@ -808,7 +808,10 @@ func lastCheck(ctx context.Context, r apiRequest, class string) error {
 			*r.dispatched = true
 		}
 	}
-	return guardRemove(ctx)
+	if class == "delete" {
+		return guardRemove(ctx)
+	}
+	return guardRemovalRead(ctx)
 }
 
 // call performs an API request and returns the status and body. Errors

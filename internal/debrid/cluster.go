@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -743,18 +745,31 @@ func (e *Engine) runLeases(self string) {
 	}
 }
 
-// openTorrents is the set of torrents this node's open files stream from.
-func (e *Engine) openTorrents() map[leaseKey]bool {
+// openFileSnapshot is every file being read, replaced ones included.
+func (e *Engine) openFileSnapshot() []*remoteFile {
 	e.mu.Lock()
-	files := make([]*remoteFile, 0, len(e.files))
-	for _, f := range e.files {
-		if f.refs > 0 {
+	defer e.mu.Unlock()
+	return slices.Collect(maps.Keys(e.reading))
+}
+
+// knownFiles adds the files read a moment ago: a paused player closes its
+// connection and comes back.
+func (e *Engine) knownFiles() []*remoteFile {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	files := slices.Collect(maps.Values(e.files))
+	for f := range e.reading {
+		if e.files[f.key] != f {
 			files = append(files, f)
 		}
 	}
-	e.mu.Unlock()
+	return files
+}
+
+// openTorrents is the set of torrents this node's open files stream from.
+func (e *Engine) openTorrents() map[leaseKey]bool {
 	out := map[leaseKey]bool{}
-	for _, f := range files {
+	for _, f := range e.openFileSnapshot() {
 		p, _ := f.payload()
 		if p.TorrentID != "" {
 			out[leaseKey{p.Provider, p.TorrentID}] = true

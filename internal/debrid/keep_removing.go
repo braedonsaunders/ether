@@ -190,6 +190,11 @@ func (s *Service) RecoverKeepRemovals(ctx context.Context, clock func(context.Co
 			page.NextAt = earliest(page.NextAt, due)
 			continue
 		}
+		if s.removalPending(r.claim) {
+			// Its sender is alive, however long ago the stamp was.
+			page.NextAt = earliest(page.NextAt, now.Add(keepRemovingAge))
+			continue
+		}
 		kind, id := ObservedTorrent, r.item
 		if r.itemKind == itemQueued {
 			kind, id = ObservedQueue, r.alt

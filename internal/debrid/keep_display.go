@@ -17,6 +17,7 @@ type ObservedDisplay struct {
 	Size     int64
 	Added    time.Time
 	Selected []KeepFile
+	addedBy  int // which field gave Added; 0 for none
 	// converting: Real-Debrid still reads the magnet, so no files can be
 	// chosen yet.
 	converting bool
@@ -47,7 +48,7 @@ func (f displayFields) display() ObservedDisplay {
 			break
 		}
 	}
-	for _, v := range []json.RawMessage{f.Added, f.UploadDate, f.Created, f.CreatedOn, f.CreatedAt} {
+	for i, v := range []json.RawMessage{f.Added, f.UploadDate, f.Created, f.CreatedOn, f.CreatedAt} {
 		if len(v) == 0 {
 			continue
 		}
@@ -65,6 +66,7 @@ func (f displayFields) display() ObservedDisplay {
 			d.Added = time.Time{}
 		}
 		if !d.Added.IsZero() {
+			d.addedBy = i + 1
 			break
 		}
 	}
@@ -120,4 +122,45 @@ func (o *Observation) guardDisplay(key string) {
 			o.Display[item] = d
 		}
 	}
+}
+
+// lookupAdded is what a by-id answer says about the add time, read as the
+// listing's.
+func lookupAdded(p Provider, body []byte) ObservedDisplay {
+	raw := json.RawMessage(body)
+	switch p.(type) {
+	case *torBox:
+		var env struct{ Data json.RawMessage }
+		_ = json.Unmarshal(body, &env)
+		raw = env.Data
+	case *allDebrid:
+		var env struct{ Data json.RawMessage }
+		_ = json.Unmarshal(body, &env)
+		return adAdded(env.Data)
+	}
+	return addedOf(raw)
+}
+
+// adAdded is the add time in the data of an AllDebrid status answer.
+func adAdded(data []byte) ObservedDisplay {
+	var one struct{ Magnets json.RawMessage }
+	_ = json.Unmarshal(data, &one)
+	return addedOf(one.Magnets)
+}
+
+// addedOf is the add time of the one row in raw.
+func addedOf(raw []byte) ObservedDisplay {
+	rows := displayRows(raw)
+	if len(rows) != 1 {
+		return ObservedDisplay{}
+	}
+	d := rows[0].display()
+	return ObservedDisplay{Added: d.Added, addedBy: d.addedBy}
+}
+
+// sameAdded reports the same add time, from the same field: equal to the
+// whole second, since a listing and an item's own answer may write
+// different fractions of it.
+func (d ObservedDisplay) sameAdded(other ObservedDisplay) bool {
+	return d.addedBy == other.addedBy && d.Added.Unix() == other.Added.Unix()
 }

@@ -2684,7 +2684,11 @@ func (s *Service) acquireOn(ctx context.Context, e *entry, base Payload, choose 
 	if err := s.checkMediaPaused(e.config().ID, ""); err != nil {
 		return Payload{}, err
 	}
-	defer s.beginAcquire(e.config().Kind, base.InfoHash)()
+	endAcquire, err := s.beginAcquire(ctx, e.config().Kind, base.InfoHash)
+	if err != nil {
+		return Payload{}, err
+	}
+	defer endAcquire()
 	parent := ctx
 	ctx, finish := e.cachedPlaybackContext(ctx)
 	defer finish()

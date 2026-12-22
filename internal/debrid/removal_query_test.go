@@ -114,8 +114,9 @@ VALUES (?, 'tb', 'torbox', 'fp-x', ?, 'i', 'trial', 'acked', ?, '', 'queued', ?)
 // The adoption check looks up a recorded torrent by its hash and a pending
 // answer by its primary key, on SQLite and PostgreSQL: with many records
 // of providers configured, disabled or removed, the plan searches the
-// torrents by hash and the answers by account, hash and file key, never
-// every record of a table and never a whole index.
+// torrents by hash and the answers by account, hash and file key, or by the
+// torrent among the pending ones, never every record of a table and never a
+// whole index.
 func TestRemovalAdoptionQueryUsesIndexes(t *testing.T) {
 	f := newLifecycle(t, "realdebrid", "cleanup")
 	db := store.OpenTest(t)
@@ -170,8 +171,8 @@ func TestRemovalAdoptionQueryUsesIndexes(t *testing.T) {
 		if !bounded(searches["debrid_torrents"], "info_hash") {
 			t.Errorf("analyzed %v: torrent searches %q, want one bounded by the hash", analyzed, searches["debrid_torrents"])
 		}
-		if !bounded(searches["debrid_answers"], "account", "info_hash", "file_key") {
-			t.Errorf("analyzed %v: answer searches %q, want one on account, hash and file key", analyzed, searches["debrid_answers"])
+		if !bounded(searches["debrid_answers"], "account", "info_hash", "file_key") && !bounded(searches["debrid_answers"], "torrent_id") {
+			t.Errorf("analyzed %v: answer searches %q, want one on account, hash and file key, or on the torrent", analyzed, searches["debrid_answers"])
 		}
 	}
 }

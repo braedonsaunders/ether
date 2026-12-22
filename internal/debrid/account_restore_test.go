@@ -761,13 +761,17 @@ func TestRestoreUnread(t *testing.T) {
 	})
 }
 
-// One restore runs at a time, and what cannot be made safe is refused before
-// the account is read.
+// The clean-up and the restore share one turn, and what cannot be made
+// safe is refused before the account is read.
 func TestRestoreRefusals(t *testing.T) {
 	r := newRestoreRig(t, store.OpenTest(t), config.DebridTorBox)
 	run := r.mustBegin()
 	if _, err := r.begin(t.Context()); !errors.Is(err, ErrRestoreUnavailable) {
 		t.Errorf("a second restore: %v", err)
+	}
+	busy := &CleanupPreview{service: r.Service, uses: make([]CleanupUse, 1), results: make([]CleanupResult, 1)}
+	if res, err := busy.RemoveConfirmed(t.Context(), 0, false); res.Outcome != CleanupLater || !res.After.After(r.now) || err != nil || busy.stopped {
+		t.Errorf("a clean-up meanwhile: %+v %v", res, err)
 	}
 	run.Close()
 	run.Close()
@@ -1061,7 +1065,11 @@ func TestRestoreLastLook(t *testing.T) {
 				return func() {}
 			}, RestoreUnclear, nil},
 			{"being acquired through another login", func(hash string) func() {
-				return r.beginAcquire(r.kind, hash)
+				end, err := r.beginAcquire(t.Context(), r.kind, hash)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return end
 			}, RestoreSkipped, errRestoreTaken},
 			{"unchanged", func(string) func() { return func() {} }, RestoreAdded, nil},
 		} {
@@ -1585,6 +1593,7 @@ func TestRestoreUnsent(t *testing.T) {
 		"errKeepPlayWaiting":        {errKeepPlayWaiting, waits},
 		"errKeepRefusalWait":        {errKeepRefusalWait, waits},
 		"errRestoreTaken":           {errRestoreTaken, waits},
+		"errCleanupBusy":            {errCleanupBusy, waits},
 		"entryPausedError":          {&entryPausedError{text: "x"}, waits},
 		"core.ErrDownloadLimit":     {core.ErrDownloadLimit, waits},
 		"core.ErrWaitingForSlot":    {core.ErrWaitingForSlot, waits},
@@ -1628,10 +1637,10 @@ func TestRestoreUnsent(t *testing.T) {
 		"an error without a name": {errors.New("x"), stops},
 	}
 	elsewhere := strings.Fields(`
-		ErrAccountsChanged 
-		ErrHeldUnavailable ErrPlayCacheDeferred ErrProviderMediaRefused ErrRestoreCluster
+		ErrAccountsChanged ErrCleanupCluster ErrCleanupNoKeep ErrCleanupNotReady ErrCleanupUnavailable
+		ErrCleanupUnknownPin ErrHeldUnavailable ErrPlayCacheDeferred ErrProviderMediaRefused ErrRestoreCluster
 		ErrRestoreListing ErrRestorePartial ErrRestoreUnavailable ErrTorrentDescriptorDeferred errBodyStalled errClaimAbandoned
-		errClaimDropped errDeadHostCandidate errDebridgeNoUpstream errDebridgeQuota
+		errClaimDropped errCleanupUndecided errDeadHostCandidate errDebridgeNoUpstream errDebridgeQuota
 		errDuplicateTorrent errFileMissing errFirstByteStalled errHeldAmbiguous errHeldLinkSize errHeldLinkStale
 		errHeldNotChosen errHeldNotReady errHeldNotSelected errHeldOtherItem errKeepClaimOther errKeepLinkRefused
 		errKeepLookupAccount errKeepLookupID errKeepNoSelection errKeepNotChosen errKeepNotQueued errKeepSelectCap

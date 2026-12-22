@@ -35,7 +35,8 @@ type KeepLookup struct {
 	// converting: Real-Debrid still reads the magnet of a KeepPresent item,
 	// so no files can be chosen yet.
 	converting bool
-	files      []File // Real-Debrid, KeepPresent: its files, nil when they cannot be read
+	files      []File          // Real-Debrid, KeepPresent: its files, nil when they cannot be read
+	added      ObservedDisplay // KeepPresent, a torrent: when it was added, zero when not known
 }
 
 var (
@@ -107,14 +108,20 @@ func (s *Service) LookupKeepItem(ctx context.Context, providerID, credentialFP s
 	var out KeepLookup
 	current := func() bool { return s.entryByID(providerID) == e }
 	if err := s.readForKeep(ctx, e, current, func(ctx context.Context) error {
-		ctx, whole := withKeepWhole(ctx)
-		out = keepLookup(ctx, e.p, kind, id)
-		if !whole.complete() && (out.Err == nil || IsKeepNotQueued(out.Err)) {
-			out = KeepLookup{Err: ErrListIncomplete} // an answer in part decides nothing about one item
-		}
+		out = keepLookupWhole(ctx, e.p, kind, id)
 		return out.Err
 	}); err != nil {
 		return KeepLookup{Err: err}
+	}
+	return out
+}
+
+// keepLookupWhole is keepLookup by whole answers only.
+func keepLookupWhole(ctx context.Context, p Provider, kind ItemKind, id string) KeepLookup {
+	ctx, whole := withKeepWhole(ctx)
+	out := keepLookup(ctx, p, kind, id)
+	if !whole.complete() && (out.Err == nil || IsKeepNotQueued(out.Err)) {
+		out = KeepLookup{Err: ErrListIncomplete} // an answer in part decides nothing about one item
 	}
 	return out
 }
@@ -215,7 +222,11 @@ func keepLookup(ctx context.Context, p Provider, kind ItemKind, id string) KeepL
 	case gone && err != nil: // and no row named the item
 		return KeepLookup{Answer: KeepGone}
 	case err == nil && reInfoHash.MatchString(hash):
-		return KeepLookup{Answer: KeepPresent, Hash: hash, State: state, converting: converting, files: files}
+		res := KeepLookup{Answer: KeepPresent, Hash: hash, State: state, converting: converting, files: files}
+		if kind == ObservedTorrent {
+			res.added = lookupAdded(p, reply.body)
+		}
+		return res
 	}
 	return KeepLookup{Err: cmp.Or(err, errKeepLookupAnswer)}
 }

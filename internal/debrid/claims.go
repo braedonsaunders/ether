@@ -192,8 +192,9 @@ func claimOutcome(err error) string {
 
 // claimAttempt is one add request and its row.
 type claimAttempt struct {
-	scope *claimScope
-	id    string
+	confirmed func(context.Context) bool // only an owner-confirmed preview
+	scope     *claimScope
+	id        string
 
 	mu        sync.Mutex
 	site      string
@@ -234,6 +235,8 @@ type claimAttempt struct {
 	deferred bool
 	issued   bool
 	taken    *atomic.Bool // set by a Play's take-up while a delete is pending (pend)
+	left     atomic.Bool  // the owner's delete was sent
+	shown    *shownItem   // the item of an owner's removal
 	kept     bool         // a removal decision kept the item: never armed for a start
 
 	// inline: a removal recorded and decided on its caller's goroutine
