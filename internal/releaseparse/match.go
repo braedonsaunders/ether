@@ -335,6 +335,13 @@ func splitAKA(s string) []string {
 	return parts
 }
 
+const germanLetters = "äöüßÄÖÜẞ"
+
+var germanSpelling = strings.NewReplacer(
+	"ä", "ae", "ö", "oe", "ü", "ue", "ß", "ss",
+	"Ä", "Ae", "Ö", "Oe", "Ü", "Ue", "ẞ", "SS",
+)
+
 // TitlesMatch reports whether two raw titles are the same after normalisation.
 func TitlesMatch(a, b string) bool {
 	na, nb := NormalizeTitle(a), NormalizeTitle(b)
@@ -355,6 +362,12 @@ func TitlesMatch(a, b string) bool {
 	// words and sequel numbers still differ once spaces are removed.
 	if ja, jb := strings.ReplaceAll(na, " ", ""), strings.ReplaceAll(nb, " ", ""); len(ja) >= 3 && ja == jb {
 		return true
+	}
+	// Also compare German spellings such as Muenchen alongside Munchen.
+	if strings.ContainsAny(a, germanLetters) || strings.ContainsAny(b, germanLetters) {
+		if TitlesMatch(germanSpelling.Replace(a), germanSpelling.Replace(b)) {
+			return true
+		}
 	}
 	// Compare exact romanisations without relaxing sequel or word identity.
 	if strings.ContainsAny(a+b, "АБВГДЕЁЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯабвгдеёжзийклмнопрстуфхцчшщъыьэюя") {
@@ -437,8 +450,8 @@ func TitlesMatch(a, b string) bool {
 }
 
 // TitleAliases returns alternative search query titles for titles with
-// initialisms, explicit subtitles, parenthetical disambiguators or Roman
-// numerals. Ordinary titles return nil so standard searches spend no extra
+// German spellings, initialisms, explicit subtitles, parenthetical disambiguators
+// or Roman numerals. Ordinary titles return nil so standard searches spend no extra
 // budget hits.
 func TitleAliases(title string) []string {
 	raw := strings.TrimSpace(title)
@@ -459,6 +472,9 @@ func TitleAliases(title string) []string {
 		}
 		seen[k] = true
 		out = append(out, s)
+	}
+	if strings.ContainsAny(raw, germanLetters) {
+		add(germanSpelling.Replace(raw))
 	}
 	if strings.ContainsAny(raw, ".*") {
 		collapsed := collapseDottedInitialisms(raw)
