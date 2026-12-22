@@ -19,12 +19,10 @@ import (
 // Choose from the actual list before testing selection. Filtering first
 // could turn a pack into a misleading single-file match or shift an index.
 func choose(t *core.Title, r core.Release, files []debrid.KeepFile) (debrid.File, keep.Selection, bool) {
-	list, selection, ok := fileList(files)
-	if !ok {
-		return debrid.File{}, selection, false
-	}
-	// Keep's one file rule, the one a kept Play checks the binding by.
-	chosen, err := debrid.KeepChoose(list, releaseTarget(r), r, t)
+	list, selection := fileList(files)
+	// Keep's one file rule: the add chose by it, and a kept Play checks the
+	// binding by it.
+	chosen, err := debrid.KeepChoose(list, r, t)
 	if err != nil || !selection.Covers(chosen.Path) {
 		return chosen, selection, false
 	}
@@ -41,31 +39,18 @@ func unusable(t *core.Title, r core.Release, files []debrid.KeepFile) bool {
 	return len(files) > 0 && !ok
 }
 
-func releaseTarget(r core.Release) core.ReleaseTarget {
-	if r.Target != nil {
-		return *r.Target
-	}
-	return core.ReleaseTarget{}
-}
-
 // fileList is an item's files as Keep's file choice reads them, and the
-// selection on it; false for a list with an empty, link-like or repeated
-// path.
-func fileList(files []debrid.KeepFile) ([]debrid.File, keep.Selection, bool) {
+// selection on it. The choice refuses a list it cannot use.
+func fileList(files []debrid.KeepFile) ([]debrid.File, keep.Selection) {
 	var selection keep.Selection
 	var list []debrid.File
-	seen := map[string]bool{}
 	for _, f := range files {
-		if f.Path == "" || strings.Contains(f.Path, "://") || seen[f.Path] {
-			return nil, selection, false
-		}
-		seen[f.Path] = true
 		list = append(list, debrid.File{Path: f.Path, Size: f.Size})
 		if f.Selected {
 			selection.Paths = append(selection.Paths, f.Path)
 		}
 	}
-	return list, selection, true
+	return list, selection
 }
 
 // Content reads what the vault says of torrent content hash now. Dead

@@ -942,7 +942,7 @@ func (p *realDebrid) acquire(ctx context.Context, req AcquireRequest) (_ *Acquir
 			if keepUndecided(ctx, err) {
 				return nil, err
 			}
-			keepSelectionStopped(ctx, id, keepChoiceRefused(rdFiles(info)))
+			keepSelectionStopped(ctx, id, keepChoiceRefused(rdFiles(info), err))
 			if !acquireCancelled(ctx, err) {
 				cleanup(reasonFailedTrial)
 			}

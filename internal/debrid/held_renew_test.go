@@ -97,18 +97,23 @@ func TestHeldRenewalChoosesAgain(t *testing.T) {
 		name, path string
 		target     *core.ReleaseTarget
 		release    string
-		seasons    []int
+		chosenAs   string // the release name the file was chosen under
 		title      *core.Title
 		more       string // the file that came later; none: nothing changed
 		ok         bool
+		seasons    []int // of a payload stored before the name was; it has no name
 	}{
-		{"nothing changed", heldPath, &core.ReleaseTarget{Season: 1, Episode: 1}, "Show.S01E01.1080p", nil, title, "", true},
-		{"a second copy, target by episode", heldPath, &core.ReleaseTarget{Season: 1, Episode: 1}, "Show.S01E01.1080p", nil, title, "Other/Show.S01E01.mkv", false},
-		{"a second copy, episode from the title", heldPath, &core.ReleaseTarget{}, "Show.S01.1080p", nil, title, "Other/Show.S01E01.mkv", false},
-		{"a second copy, the exact file asked", heldPath, &core.ReleaseTarget{ExactFile: heldPath}, "Show.S01E01.1080p", nil, title, "Other/Show.S01E01.mkv", true},
-		{"another episode", heldPath, &core.ReleaseTarget{Season: 1, Episode: 1}, "Show.S01.1080p", nil, title, "Show/Show.S01E02.mkv", true},
-		{"season from the release's name", "Show/E01.mkv", &core.ReleaseTarget{Season: 1, Episode: 1}, "Show.S01.1080p", nil, title, "Show/E02.mkv", true},
-		{"season as the release was read", "Show/E01.mkv", &core.ReleaseTarget{Season: 1, Episode: 1}, "Show", []int{1}, title, "Show/E02.mkv", true},
+		{"nothing changed", heldPath, &core.ReleaseTarget{Season: 1, Episode: 1}, "Show.S01E01.1080p", "", title, "", true, nil},
+		{"a second copy, target by episode", heldPath, &core.ReleaseTarget{Season: 1, Episode: 1}, "Show.S01E01.1080p", "", title, "Other/Show.S01E01.mkv", false, nil},
+		{"a second copy, episode from the title", heldPath, &core.ReleaseTarget{}, "Show.S01.1080p", "", title, "Other/Show.S01E01.mkv", false, nil},
+		{"a second copy, the exact file asked", heldPath, &core.ReleaseTarget{ExactFile: heldPath}, "Show.S01E01.1080p", "", title, "Other/Show.S01E01.mkv", true, nil},
+		{"another episode", heldPath, &core.ReleaseTarget{Season: 1, Episode: 1}, "Show.S01.1080p", "", title, "Show/Show.S01E02.mkv", true, nil},
+		{"season from the release's name", "Show/E01.mkv", &core.ReleaseTarget{Season: 1, Episode: 1}, "Show.S01.1080p", "", title, "Show/E02.mkv", true, nil},
+		{"season from the name it was chosen under", "Show/E01.mkv", &core.ReleaseTarget{Season: 1, Episode: 1}, "Show", "Show.S01.1080p", title, "Show/E02.mkv", true, nil},
+		{"stored with the release's seasons", "Show/E01.mkv", &core.ReleaseTarget{Season: 1, Episode: 1}, "Show", "Show.S01.1080p", title, "Show/E02.mkv", true, []int{1}},
+		{"stored with seasons the name does not say", "Show/E01.mkv", &core.ReleaseTarget{Season: 1, Episode: 1}, "Show.S02", "Show.S01.1080p", title, "Show/E02.mkv", true, []int{1}},
+		{"stored with the seasons of a pack", "Show/E01.mkv", &core.ReleaseTarget{Season: 1, Episode: 1}, "Show.S01", "Show.S01.1080p", title, "", false, []int{1, 2}},
+		{"stored without seasons", "Show/E01.mkv", &core.ReleaseTarget{Season: 1, Episode: 1}, "Show", "Show.S01.1080p", title, "", false, []int{}},
 	} {
 		for _, fx := range heldFixtures() {
 			t.Run(fx.kind+"/"+tc.name, func(t *testing.T) {
@@ -121,13 +126,16 @@ func TestHeldRenewalChoosesAgain(t *testing.T) {
 				answers := fx.answers(it, "ready")
 				s, e, _ := heldTestService(t, fx.kind, allowed, answers, nil)
 				rel, item := heldRelease()
-				rel.Name, rel.Target, rel.Info.Seasons = tc.release, tc.target, tc.seasons
+				rel.Name, rel.Target, item.ReleaseName = tc.release, tc.target, tc.chosenAs
 				item.ProviderID, item.CredentialFP, item.Path, item.Title = e.config().ID, e.accountFP(), tc.path, tc.title
 				data, err := s.OpenHeld(t.Context(), rel, item)
 				if err != nil {
 					t.Fatal(err)
 				}
 				p, _ := DecodePayload(data)
+				if tc.seasons != nil {
+					p.HeldChoice.Name, p.HeldChoice.Seasons = "", tc.seasons
+				}
 				if tc.more != "" {
 					it.files = append(it.files, heldFileSpec{"3", tc.more, heldSize, true, false, "100"})
 					maps.Copy(answers, fx.answers(it, "ready"))

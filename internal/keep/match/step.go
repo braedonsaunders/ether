@@ -280,16 +280,9 @@ func (p *pass) Run(ctx context.Context, j keep.Job) (out runner.Result) {
 		ok = false
 	}
 	if !ok {
-		t, err := p.Title(ctx, j.TitleKey)
-		if errors.Is(err, core.ErrNotFound) {
-			return runner.Result{Err: runner.Permanent(err)}
-		}
+		t, err := p.title(ctx, j.TitleKey)
 		if err != nil {
 			return runner.Result{Err: err}
-		}
-		if t == nil || t.Key != j.TitleKey {
-			// Missing from the catalogue: wait for a change, not a timer.
-			return runner.Result{Err: runner.Permanent(core.ErrNotFound)}
 		}
 		if t.IsFutureRelease(now) {
 			return runner.Result{Verdict: runner.Unreleased, ReleaseDate: t.Released}
@@ -369,6 +362,16 @@ func (p *pass) Run(ctx context.Context, j keep.Job) (out runner.Result) {
 		}
 	}
 	return r
+}
+
+// title reads the job's title. One missing from the catalogue waits for a
+// change, not a timer.
+func (p *pass) title(ctx context.Context, key core.RatingKey) (*core.Title, error) {
+	t, err := p.Title(ctx, key)
+	if errors.Is(err, core.ErrNotFound) || err == nil && (t == nil || t.Key != key) {
+		return nil, runner.Permanent(core.ErrNotFound)
+	}
+	return t, err
 }
 
 func (p *pass) verified(ctx context.Context, d *decision) bool {

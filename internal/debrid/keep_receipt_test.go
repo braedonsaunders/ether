@@ -248,7 +248,7 @@ func TestKeepEpisodeChooser(t *testing.T) {
 	if f, err := chooseReleaseFile(files, keepEpisode()); err != nil || f.ID != "1" {
 		t.Fatalf("Play's chooser changed: %+v %v", f, err)
 	}
-	if _, err := chooseKeepReleaseFile(files, keepEpisode()); !errors.Is(err, core.ErrWrongContent) {
+	if _, err := KeepChoose(files, keepEpisode(), nil); !errors.Is(err, core.ErrWrongContent) {
 		t.Fatalf("Keep's chooser took the unnumbered file: %v", err)
 	}
 	a := newRDSelect(t, false, false, files[0].Path)
@@ -298,6 +298,32 @@ func TestKeepChoiceRefusal(t *testing.T) {
 				AllowDownload: func() bool { return true }, AuthorizeSelect: func(context.Context, KeepSelection) error { return nil }})
 			if KeepContentRefused(err) != (tc.stop == "") || KeepSelectionStop(err, false) != tc.stop || len(a.selects()) != 0 {
 				t.Fatalf("resumed: %v, stop %q, selections %v", err, KeepSelectionStop(err, false), a.selects())
+			}
+		})
+	}
+}
+
+// A file the provider blocked before, remembered, stops the selection as
+// the provider's own answer does: the item holds the right content, and the
+// file cannot be selected now. It is never read as wrong content.
+func TestKeepRememberedBlockedFile(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		rel  core.Release
+		pack []string
+	}{
+		{"film", keepFilm(), []string{"/Film.mkv"}},
+		{"episode of a pack", keepEpisode(), []string{"/Show.S01E01.mkv", "/Show.S01E02.mkv"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := newRDSelect(t, false, false, tc.pack...)
+			s := keepAll(a.f.service(nil, nil))
+			chosen := a.files[len(a.files)-1]
+			key := fileAnswerKey(testHash, chosen.Path, chosen.Bytes, strconv.Itoa(chosen.ID))
+			s.active()[0].p.(*realDebrid).pace.writeAnswer(t.Context(), key, learnedAnswer{verdict: answerBlockedFile}, a.f.clock.now())
+			r, err := s.AcquireForKeep(t.Context(), "account", keepAuthorized(KeepAdd{Purpose: KeepPurposeNew, Release: tc.rel, Download: true}))
+			if !errors.Is(err, ErrBlockedFile) || KeepContentRefused(err) || len(a.selects()) != 0 || !r.Sent || r.ItemID != "77" || r.SelectionStop != "no selectable file" || a.f.removes.Load() != 0 {
+				t.Fatalf("remembered block: selects %v, removes %d, receipt %+v, %v", a.selects(), a.f.removes.Load(), r, err)
 			}
 		})
 	}

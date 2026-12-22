@@ -268,7 +268,7 @@ func newKeptWorld(t *testing.T, setup keptSetup) *keptWorld {
 	}})
 	t.Cleanup(w.svc.Close)
 	w.held = keep.Held{KeepID: 1, KeepRevision: 1, BindingRevision: 1, TitleKey: setup.title.Key, Slot: keep.AutoSlot, Profile: setup.profile,
-		HoldID: 1, ReleaseID: "leader", VaultKey: string(key), InfoHash: hashTop, FilePath: setup.path, FileSize: setup.size,
+		HoldID: 1, ReleaseID: "leader", ReleaseName: setup.name, VaultKey: string(key), InfoHash: hashTop, FilePath: setup.path, FileSize: setup.size,
 		PayloadCRC: crc, BoundBy: setup.boundBy,
 		Routes: []keep.HeldRoute{{ProviderID: "rd", AccountFP: "acct", CredentialFP: w.svc.KeepCredentials()["rd"], ItemID: "kept", Status: keep.RoutePresent}}}
 	if setup.second {
@@ -390,6 +390,19 @@ func belowCutoff(s *keptSetup) {
 	s.files = []vault.TorrentFile{{Path: s.path, Size: s.size}}
 }
 
+// keptDiscName names the kept film's torrent as a disc backup.
+const keptDiscName = "The.Signal.1999.1080p.COMPLETE.BLURAY.AVC.DD5.1-TOP"
+
+func discImage(s *keptSetup) {
+	s.path = "The.Signal.1999.iso"
+	s.files = []vault.TorrentFile{{Path: s.path, Size: s.size}}
+}
+
+func discFolder(s *keptSetup) {
+	s.path = "BDMV/STREAM/00001.m2ts"
+	s.files = []vault.TorrentFile{{Path: s.path, Size: s.size}}
+}
+
 type keptRow struct {
 	name   string
 	setup  func(*keptSetup)
@@ -472,6 +485,16 @@ func keptRows() []keptRow {
 		{name: "no record in the vault", setup: func(s *keptSetup) { s.noRecord = true }, record: func(h *keep.Held) {
 			h.VaultKey, h.PayloadCRC = string(vault.TorrentKey(hashTop)), 1
 		}, fell: "proof"},
+		// The file is judged under the name it was chosen under, not under
+		// the name the vault record carries for the same torrent.
+		{name: "disc image, record not named as a disc", setup: discImage, record: func(h *keep.Held) { h.ReleaseName = keptDiscName }, hit: true},
+		{name: "file of a folder, record named as a disc", setup: func(s *keptSetup) { discFolder(s); s.name, s.boundBy = keptDiscName, keep.BoundByPick },
+			record: func(h *keep.Held) { h.ReleaseName = keptFilmName }, hit: true},
+		// Another title took a file of the same torrent under another name
+		// since, one this title's file is not chosen under.
+		{name: "chosen again under a disc's name", setup: discFolder, record: func(h *keep.Held) { h.ReleaseName = keptDiscName },
+			fell: "open", opened: true, failed: "not-chosen", noted: "not-chosen"},
+		{name: "image chosen again under a plain name", setup: discImage, fell: "open", opened: true, failed: "not-chosen", noted: "not-chosen"},
 		// Keep's chooser on the item's complete list decides the file.
 		{name: "recorded path another episode", setup: func(s *keptSetup) {
 			*s = packSetup()

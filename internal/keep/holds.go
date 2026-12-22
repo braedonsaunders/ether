@@ -65,14 +65,15 @@ func (s *Store) putHold(ctx context.Context, h Hold, former int64) (Hold, error)
 		if err := s.lockContent(ctx, tx, former, h.Protocol, h.ContentKey); err != nil {
 			return err
 		}
-		// Of the hold's columns Ready reads only the vault key (the release
-		// is the binding's): a hold whose key changes is evidence. The row is
-		// already locked (lockContent on PostgreSQL; SQLite has one writer).
+		// Of the hold's columns the Ready record reads the vault key and the
+		// name (the release is the binding's): a hold on which one of them
+		// changes is evidence. The row is already locked (lockContent on
+		// PostgreSQL; SQLite has one writer).
 		var known int64
-		if h.VaultKey != "" {
-			var key string
-			err := tx.QueryRowContext(ctx, `SELECT id,vault_key FROM keep_holds WHERE protocol=? AND content_key=?`, h.Protocol, h.ContentKey).Scan(&known, &key)
-			if errors.Is(err, sql.ErrNoRows) || err == nil && key == h.VaultKey {
+		if h.VaultKey != "" || h.Name != "" {
+			var key, name string
+			err := tx.QueryRowContext(ctx, `SELECT id,vault_key,name FROM keep_holds WHERE protocol=? AND content_key=?`, h.Protocol, h.ContentKey).Scan(&known, &key, &name)
+			if errors.Is(err, sql.ErrNoRows) || err == nil && (h.VaultKey == "" || key == h.VaultKey) && (h.Name == "" || name == h.Name) {
 				known = 0
 			} else if err != nil {
 				return err

@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/url"
 	"path"
@@ -389,13 +390,13 @@ func keepFiles(ctx context.Context, p Provider, hash, id string) ([]KeepFile, er
 	if err != nil {
 		return nil, err
 	}
-	if !whole.complete() || len(files) == 0 || len(files) > 4096 {
+	if !whole.complete() || len(files) == 0 || len(files) > keepListMax {
 		return nil, ErrListIncomplete
 	}
 	out := make([]KeepFile, 0, len(files))
 	for _, f := range files {
-		path := keepPath(f.Path)
-		if path == "" || len(path) > 1024 || strings.Contains(path, "://") {
+		path, ok := keepListPath(f.Path)
+		if !ok {
 			return nil, ErrListIncomplete
 		}
 		out = append(out, KeepFile{path, f.Size, f.selected})
@@ -559,6 +560,34 @@ func keepPath(p string) string {
 	return strings.TrimLeft(strings.ReplaceAll(p, "\\", "/"), "/")
 }
 
+// keepListMax is the most files an item Keep uses may have.
+const keepListMax = 4096
+
+// keepListPath is p normalized, and whether Keep can record it: not empty,
+// not too long, and not a link.
+func keepListPath(p string) (string, bool) {
+	p = keepPath(p)
+	return p, p != "" && len(p) <= 1024 && !strings.Contains(p, "://")
+}
+
+// keepList is an item's complete file list as Keep chooses from it, its
+// paths normalized. false: a path cannot be recorded or names two files, or
+// there are too many.
+func keepList(files []File) ([]File, bool) {
+	if len(files) > keepListMax {
+		return nil, false
+	}
+	list, seen := slices.Clone(files), make(map[string]bool, len(files))
+	for i := range list {
+		path, ok := keepListPath(list[i].Path)
+		if !ok || seen[path] {
+			return nil, false
+		}
+		list[i].Path, seen[path] = path, true
+	}
+	return list, true
+}
+
 // ChooseKeepFile follows ChooseFile's numbering rules. Without a playback
 // check Keep cannot take the final unnumbered single-video fallback.
 func ChooseKeepFile(files []File, target *core.ReleaseTarget) (File, error) {
@@ -566,43 +595,69 @@ func ChooseKeepFile(files []File, target *core.ReleaseTarget) (File, error) {
 }
 
 // errKeepNotChosen: Keep's chooser does not take the file for the title.
-var errKeepNotChosen = errors.New("debrid: Keep's chooser does not take the file for this title")
+var errKeepNotChosen = fmt.Errorf("debrid: Keep's chooser does not take the file for this title: %w", core.ErrWrongContent)
 
 // KeepChoose is Keep's file choice on an item's complete file list: the
-// one rule Keep binds a file with and a kept Play checks the binding by.
-// ChooseKeepFile's numbering rules (no unnumbered single-video fallback)
-// under target, filled from an episode title when it names no episode;
-// the chosen file has a size; for an episode, an unqualified episode
-// number in a multi-season pack counts only in the requested season, and,
-// without an explicit file, no second copy may be chosen as well. rel is
-// the release, for the season of an unqualified number; t may be nil.
-func KeepChoose(files []File, target core.ReleaseTarget, rel core.Release, t *core.Title) (File, error) {
+// one rule a Keep add and its file selection choose by, Keep binds a file
+// with and a kept Play checks the binding by, so no add downloads what the
+// binding then refuses. It chooses from the checked, normalized list
+// (keepList) and returns the file as given. A disc release's one image, as Play takes it
+// (chooseReleaseFileWith), else ChooseKeepFile's numbering rules (no
+// unnumbered single-video fallback) under the release's target, filled from
+// an episode title when it names no episode; the chosen file has a size; for
+// an episode, an unqualified episode number in a multi-season pack counts
+// only in the requested season (the release name's own, when no folder names
+// one), and, without an explicit file, no second copy may be chosen as well.
+// Of rel it reads only the name and the target, which an add records: a
+// later pass that rebuilds the release from them chooses the same. t may be
+// nil.
+func KeepChoose(files []File, rel core.Release, t *core.Title) (File, error) {
+	return keepChoose(files, rel, t, nil)
+}
+
+// keepChoose is KeepChoose. seasons, when set, count before the seasons of
+// the release name (HeldChoice.Seasons).
+func keepChoose(files []File, rel core.Release, t *core.Title, seasons []int) (File, error) {
+	target := core.ReleaseTarget{}
+	if rel.Target != nil {
+		target = *rel.Target
+	}
 	episode := t != nil && t.Type == core.TypeEpisode
 	if episode && target.Episode == 0 {
 		target.Season, target.Episode = t.Season, t.Episode
 		target.AbsoluteEpisode = t.AbsoluteEpisode
 	}
-	chosen, err := ChooseKeepFile(files, &target)
+	rel = core.Release{Name: rel.Name, Target: &target}
+	if len(files) == 0 {
+		return File{}, ErrListIncomplete
+	}
+	list, ok := keepList(files)
+	if !ok {
+		return File{}, errKeepNotChosen
+	}
+	chosen, err := chooseReleaseFileWith(list, rel, ChooseKeepFile)
 	if err != nil {
 		return chosen, err
 	}
+	at := slices.IndexFunc(list, func(f File) bool { return f.Path == chosen.Path })
+	if at < 0 {
+		return chosen, errKeepNotChosen
+	}
+	given := files[at]
 	if chosen.Size <= 0 {
 		return chosen, errKeepNotChosen
 	}
 	if !episode {
-		return chosen, nil
+		return given, nil
 	}
 	// A ranked target identifies the requested season, not the season
 	// of an unqualified E02 inside a multi-season pack.
 	if t.Season > 0 {
-		normalized := strings.ReplaceAll(chosen.Path, "\\", "/")
-		info := releaseparse.Parse(path.Base(normalized))
+		info := releaseparse.Parse(path.Base(chosen.Path))
 		if len(info.Episodes) > 0 && len(info.Seasons) == 0 {
-			seasons := releaseparse.FolderSeasons(normalized)
-			if len(seasons) == 0 {
-				seasons = rel.Info.Seasons
-			}
-			if len(seasons) == 0 {
+			if folder := releaseparse.FolderSeasons(chosen.Path); len(folder) > 0 {
+				seasons = folder
+			} else if len(seasons) == 0 {
 				seasons = releaseparse.Parse(rel.Name).Seasons
 			}
 			if len(seasons) != 1 || seasons[0] != target.Season {
@@ -613,10 +668,10 @@ func KeepChoose(files []File, target core.ReleaseTarget, rel core.Release, t *co
 	// A second independently resolvable copy is ambiguous. Keep all the
 	// other files together so the chooser retains pack context.
 	if target.ExactFile == "" && target.FileIndex == nil && target.FileSelector == nil {
-		rest := slices.DeleteFunc(slices.Clone(files), func(f File) bool { return f.Path == chosen.Path })
+		rest := slices.Delete(slices.Clone(list), at, at+1)
 		if _, err := ChooseKeepFile(rest, &target); err == nil {
 			return chosen, errKeepNotChosen
 		}
 	}
-	return chosen, nil
+	return given, nil
 }

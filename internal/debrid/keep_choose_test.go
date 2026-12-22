@@ -46,7 +46,7 @@ func TestKeepChoose(t *testing.T) {
 		if pack == "" {
 			pack = "Show.S01"
 		}
-		got, err := KeepChoose(row.files, row.target, core.Release{Name: pack}, row.title)
+		got, err := KeepChoose(row.files, core.Release{Name: pack, Target: &row.target}, row.title)
 		switch {
 		case row.want == "" && err == nil:
 			t.Errorf("%s: chose %q, want none", row.name, got.Path)
@@ -63,7 +63,7 @@ func TestHeldChosen(t *testing.T) {
 	list := []File{{Path: "/Show.S01/Recap.mkv", Size: 10}, {Path: "/Show.S01/Show.S01E03.mkv", Size: 20}, {Path: "/Show.S01/Show.S01E04.mkv", Size: 30}}
 	rel := core.Release{Name: "Show.S01", Target: &core.ReleaseTarget{Season: 1, Episode: 3}}
 	for at, ok := range []bool{false, true, false} {
-		err := heldChosen(list, at, rel, ep)
+		err := heldChosen(list, at, rel, HeldItem{Title: ep})
 		if (err == nil) != ok || err != nil && (!errors.Is(err, errHeldNotChosen) || HeldOpenReason(err) != "not-chosen") {
 			t.Errorf("%s: %v", list[at].Path, err)
 		}

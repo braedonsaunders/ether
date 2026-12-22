@@ -337,7 +337,7 @@ func (s *Service) openKept(ctx context.Context, req core.ResolveRequest, rel cor
 		}
 		s.kept.opens.Add(1)
 		p, err := s.fetchHeld(octx, rel, debrid.HeldItem{ProviderID: r.ProviderID, CredentialFP: r.CredentialFP,
-			ItemID: r.ItemID, InfoHash: held.InfoHash, Path: held.FilePath, Size: held.FileSize, Title: req.Title})
+			ItemID: r.ItemID, InfoHash: held.InfoHash, Path: held.FilePath, Size: held.FileSize, Title: req.Title, ReleaseName: held.ReleaseName})
 		if err != nil {
 			failed(debrid.HeldOpenReason(err))
 			continue

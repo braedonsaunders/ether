@@ -99,7 +99,7 @@ func (p *pass) execute(ctx context.Context, j keep.Job, t *core.Title, d decisio
 			r.Verdict, r.Err, r.Found = runner.Retry, context.DeadlineExceeded, rel.ID
 			return r
 		}
-		receipt, row, err := p.send(ctx, j, a, rel, r.Search)
+		receipt, row, err := p.send(ctx, j, t, a, rel, r.Search)
 		// A sibling in this walk must see the new item and choose its own file.
 		if receipt.Sent || receipt.Outcome == debrid.KeepReused || receipt.Outcome == debrid.KeepPending {
 			p.changed(a.Fingerprint)
@@ -274,14 +274,14 @@ func (p *pass) ownAdd(ctx context.Context, j keep.Job, o keep.Dispatch, prior Re
 	return d, true
 }
 
-func (p *pass) send(ctx context.Context, j keep.Job, a debrid.KeepInventory, rel core.Release, search *keep.HistorySearch) (debrid.KeepReceipt, keep.Dispatch, error) {
+func (p *pass) send(ctx context.Context, j keep.Job, t *core.Title, a debrid.KeepInventory, rel core.Release, search *keep.HistorySearch) (debrid.KeepReceipt, keep.Dispatch, error) {
 	ctx, cancel := context.WithTimeout(ctx, core.DebridProviderTimeout)
 	defer cancel()
 	var row keep.Dispatch
 	private := rel.Private || core.PrivateHashSeen(rel.InfoHash)
 	canDownload := func() bool { return p.Download != nil && p.Download() }
 	content := func(ctx context.Context) (debrid.KeepContent, error) { return Content(p.Vault)(ctx, rel.InfoHash) }
-	q := debrid.KeepAdd{Purpose: debrid.KeepPurposeNew, Release: rel, Download: !private && canDownload(), AllowDownload: canDownload, Content: content, Sends: j.Adds}
+	q := debrid.KeepAdd{Purpose: debrid.KeepPurposeNew, Release: rel, Title: t, Download: !private && canDownload(), AllowDownload: canDownload, Content: content, Sends: j.Adds}
 	q.Authorize = func(ctx context.Context, req debrid.KeepDispatch) error {
 		if !req.CachedOnly && !canDownload() {
 			return keep.ErrStale
@@ -362,6 +362,10 @@ func (p *pass) resume(ctx context.Context, j keep.Job, d keep.Dispatch) runner.R
 			return stop("invalid stored file target")
 		}
 	}
+	t, err := p.title(ctx, j.TitleKey)
+	if err != nil {
+		return runner.Result{Err: err}
+	}
 	unusable := func() runner.Result {
 		at, err := p.Store.DatabaseTime(ctx)
 		if err != nil {
@@ -378,7 +382,7 @@ func (p *pass) resume(ctx context.Context, j keep.Job, d keep.Dispatch) runner.R
 	}
 	var sent bool
 	r.Err = p.ResumeSelection(ctx, d.ProviderID, debrid.KeepResume{Sent: &sent,
-		ClaimID: d.ClaimID, CredentialFP: d.CredentialFP, ItemID: d.ItemID, SelectCount: d.SelectCount, Release: rel,
+		ClaimID: d.ClaimID, CredentialFP: d.CredentialFP, ItemID: d.ItemID, SelectCount: d.SelectCount, Release: rel, Title: t,
 		AllowDownload: p.Download, Content: content,
 		AuthorizeSelect: func(ctx context.Context, sel debrid.KeepSelection) error {
 			return p.bindSelection(ctx, j, d.ID, sel)

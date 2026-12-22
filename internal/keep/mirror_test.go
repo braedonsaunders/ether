@@ -133,7 +133,7 @@ func (w *readyWorld) agrees(name string, m *Mirror) {
 		k, ready := want[title]
 		if ok != ready {
 			w.t.Errorf("%s: title %d held=%v, page says Ready=%v", name, title, ok, ready)
-		} else if ok && (got.KeepID != k.ID || got.Profile != k.Profile || got.KeepRevision != k.Revision) {
+		} else if ok && (got.KeepID != k.ID || got.Profile != k.Profile || got.KeepRevision != k.Revision || got.ReleaseName != k.Rows[0].Hold.Name) {
 			w.t.Errorf("%s: title %d holds %+v, page keep %+v", name, title, got, k.Keep)
 		}
 	}
@@ -358,6 +358,9 @@ func TestMirrorEveryWriterOnTwoNodes(t *testing.T) {
 		{"hold's vault key replaced", func() {
 			must(n.sa.PutHold(ctx, Hold{Protocol: core.ProtocolTorrent, ContentKey: hashOf(7), VaultKey: "bt:elsewhere"}))
 		}, 7, false},
+		{"hold's release name replaced by another title's", func() {
+			must(n.sa.PutHold(ctx, Hold{ReleaseID: "rel4", Protocol: core.ProtocolTorrent, ContentKey: hashOf(4), VaultKey: holds[4].VaultKey, Name: "another name"}))
+		}, 4, true},
 		{"rebind on the runner's quiet path", func() {
 			// The earlier rebind back released the other hold.
 			spare := must(n.sa.PutHold(ctx, Hold{ReleaseID: "spare", Protocol: core.ProtocolTorrent, ContentKey: hashOf(98)}))

@@ -33,13 +33,17 @@ type Held struct {
 	Profile         string
 	HoldID          int64
 	ReleaseID       string // the binding's release
-	VaultKey        string
-	InfoHash        string
-	FilePath        string
-	FileSize        int64
-	PayloadCRC      int64
-	BoundBy         BoundBy
-	Routes          []HeldRoute // read-only
+	// ReleaseName is the hold's release name, the one Keep last chose a
+	// file of this torrent under. Play judges the bound file under it: the
+	// vault record can carry another name of the same torrent.
+	ReleaseName string
+	VaultKey    string
+	InfoHash    string
+	FilePath    string
+	FileSize    int64
+	PayloadCRC  int64
+	BoundBy     BoundBy
+	Routes      []HeldRoute // read-only
 	// OpenFailed is the binding revision's kept-open note when it was read
 	// (TitleRow.OpenFailed); empty without one.
 	OpenFailed string
@@ -179,7 +183,7 @@ func (b *snapBuilder) add(k Entry, configured map[string]string, seq uint64) {
 			to = b.next.others
 		}
 		h := Held{KeepID: k.ID, KeepRevision: k.Revision, BindingRevision: row.Revision, TitleKey: row.TitleKey, Slot: k.Slot, Profile: k.Profile,
-			HoldID: row.HoldID, ReleaseID: row.ReleaseID, VaultKey: row.Hold.VaultKey, InfoHash: row.Hold.ContentKey,
+			HoldID: row.HoldID, ReleaseID: row.ReleaseID, ReleaseName: row.Hold.Name, VaultKey: row.Hold.VaultKey, InfoHash: row.Hold.ContentKey,
 			FilePath: row.FilePath, FileSize: row.FileSize, PayloadCRC: row.PayloadCRC, BoundBy: row.BoundBy, OpenFailed: row.OpenFailed}
 		for _, r := range row.Routes {
 			if (r.Status == RoutePresent || r.Status == RouteCached) && r.Selection.Covers(row.FilePath) {

@@ -1,6 +1,7 @@
 package debrid
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -32,6 +33,10 @@ type HeldItem struct {
 	// Title is the title the item is opened for: Keep's chooser checks the
 	// recorded file against it (KeepChoose). Nil checks without a title.
 	Title *core.Title
+	// ReleaseName is the release name the file was chosen under, which that
+	// check reads. Empty reads the release's own.
+	ReleaseName string
+	seasons     []int // HeldChoice.Seasons
 }
 
 // ErrHeldUnavailable means the recorded item cannot be opened as recorded:
@@ -191,7 +196,7 @@ func (s *Service) OpenHeld(ctx context.Context, rel core.Release, item HeldItem)
 	// The payload names the recorded file outright, what it was chosen by,
 	// and the account the item was opened on: a relink is refused on any
 	// other.
-	choice := HeldChoice{Seasons: rel.Info.Seasons}
+	choice := HeldChoice{Name: cmp.Or(item.ReleaseName, rel.Name)}
 	if rel.Target != nil {
 		choice.Target = *rel.Target
 	}
@@ -231,7 +236,7 @@ func (g heldGate) open(ctx context.Context, p Payload, asked func(err error, fai
 		if err := guardProviderFiles(cfg.APIKey, files); err != nil {
 			return err
 		}
-		if err := heldChosen(files, at, g.rel, g.item.Title); err != nil {
+		if err := heldChosen(files, at, g.rel, g.item); err != nil {
 			return err
 		}
 		return g.check(ctx, octx, &files[at], nil)
@@ -286,8 +291,8 @@ func (s *Service) relinkHeld(ctx context.Context, e *entry, p Payload, validate 
 		return p, fmt.Errorf("%w: the kept stream does not say what its file was chosen by", core.ErrSourceUnavailable)
 	}
 	g := heldGate{s: s, e: e, hash: strings.ToLower(p.InfoHash),
-		rel: core.Release{Name: p.Release, Target: &c.Target, Info: core.ReleaseInfo{Seasons: c.Seasons}},
-		item: HeldItem{ProviderID: p.Provider, CredentialFP: p.HeldAccount, ItemID: p.TorrentID,
+		rel: core.Release{Name: p.Release, Target: &c.Target},
+		item: HeldItem{ProviderID: p.Provider, CredentialFP: p.HeldAccount, ItemID: p.TorrentID, ReleaseName: c.Name, seasons: c.Seasons,
 			Title: &core.Title{Type: c.Type, Season: c.Season, Episode: c.Episode, AbsoluteEpisode: c.Absolute}}}
 	out, err := func() (Payload, error) {
 		if err := e.acquire(ctx); err != nil {
@@ -331,19 +336,19 @@ func heldFileFits(filePath string, target *core.ReleaseTarget) bool {
 }
 
 // heldChosen is Keep's chooser on the item's complete file list: the
-// recorded file at files[at] must be the file Keep binds for the title.
+// recorded file at files[at] must be the file Keep binds for the title,
+// under the release name it was chosen under (HeldItem.ReleaseName).
 // A file picked by hand that the chooser would not take under the title's
 // own target is refused here too.
-func heldChosen(files []File, at int, rel core.Release, t *core.Title) error {
+func heldChosen(files []File, at int, rel core.Release, item HeldItem) error {
+	if item.ReleaseName != "" {
+		rel.Name = item.ReleaseName
+	}
 	list := make([]File, len(files))
 	for i, f := range files {
 		list[i] = File{Path: keepPath(f.Path), Size: f.Size}
 	}
-	target := core.ReleaseTarget{}
-	if rel.Target != nil {
-		target = *rel.Target
-	}
-	chosen, err := KeepChoose(list, target, rel, t)
+	chosen, err := keepChoose(list, rel, item.Title, item.seasons)
 	if err != nil || chosen.Path != list[at].Path {
 		return heldUnavailable("Keep's chooser takes another file", errHeldNotChosen)
 	}

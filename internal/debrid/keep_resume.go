@@ -17,6 +17,7 @@ type KeepResume struct {
 	Sent                          *bool // set when a selection passes the last wire check
 	ClaimID, CredentialFP, ItemID string
 	Release                       core.Release
+	Title                         *core.Title // as KeepAdd.Title
 	SelectCount                   int
 	AllowDownload                 func() bool
 	Content                       func(context.Context) (KeepContent, error) // as KeepAdd.Content
@@ -88,12 +89,17 @@ func KeepSelectionStop(err error, sent bool) string {
 	return ""
 }
 
-// keepChoiceRefused is why Keep's chooser took no file of a waiting item. A
-// list of files it refuses proves the item holds other content: the add has
-// failed (KeepContentRefused) and there is no selection to wait for. An
-// empty list proves nothing, so the selection stops and waits.
-func keepChoiceRefused(files []File) error {
-	if len(files) == 0 {
+// keepChoiceRefused is why the choice of a file of a waiting item failed
+// with err. A list of files Keep's chooser refuses proves the item holds
+// other content: the add has failed (KeepContentRefused) and there is no
+// selection to wait for. An incomplete list proves nothing, so the selection
+// stops and waits. A file the provider is remembered to block is the
+// provider's answer, not the chooser's.
+func keepChoiceRefused(files []File, err error) error {
+	switch {
+	case errors.Is(err, ErrBlockedFile):
+		return err
+	case len(files) == 0:
 		return errKeepNoSelection
 	}
 	return errKeepNotChosen
@@ -174,9 +180,9 @@ func (s *Service) ResumeKeepSelection(ctx context.Context, providerID string, q 
 		return errKeepSelectOwner
 	}
 	files := rdFiles(info)
-	chosen, err := chooseKeepReleaseFile(files, q.Release)
+	chosen, err := KeepChoose(files, q.Release, q.Title)
 	if err != nil {
-		return fmt.Errorf("%w: %w", keepChoiceRefused(files), err)
+		return fmt.Errorf("%w: %w", keepChoiceRefused(files, err), err)
 	}
 	send := func(ids string) error {
 		var sent bool

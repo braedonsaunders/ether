@@ -158,3 +158,40 @@ func TestPickKeepsItsReleaseWhileAddOpen(t *testing.T) {
 		t.Fatalf("binding %+v, job %+v", b, j)
 	}
 }
+
+// A finished disc release binds by its one image, as the add chose it; a
+// disc folder and two images bind nothing.
+func TestDiscReleaseBinding(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		files []string
+		want  string
+	}{
+		{"one image", []string{"The.Signal.iso", "info.txt"}, "The.Signal.iso"},
+		{"two images", []string{"Disc1.iso", "Disc2.iso"}, ""},
+		{"disc folder", []string{"BDMV/STREAM/00001.m2ts"}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			s, j := execution(t)
+			film := core.Title{Key: j.TitleKey, Type: core.TypeMovie, Title: "The Signal", Year: 1999}
+			s.Title = func(context.Context, core.RatingKey) (*core.Title, error) { return &film, nil }
+			rel := core.Release{ID: "disc", IndexerID: "idx", InfoHash: rankedHash(0), Protocol: core.ProtocolTorrent, Name: "The.Signal.1999.COMPLETE.BLURAY.1080p"}
+			s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return []core.Release{rel}, nil }
+			a := s.Inventories(ctx)[0]
+			a.Items = map[string][]debrid.KeepItem{rel.InfoHash: {{ID: "item", State: debrid.ObservedFinished}}}
+			a.Files = func(context.Context, string, string) ([]debrid.KeepFile, error) {
+				var out []debrid.KeepFile
+				for _, name := range tc.files {
+					out = append(out, file(name))
+				}
+				return out, nil
+			}
+			s.Inventories = func(context.Context) []debrid.KeepInventory { return []debrid.KeepInventory{a} }
+			j = finish(t, s, j, s.NewPass().Run(ctx, j))
+			if b := must(s.Store.Bindings(ctx, j.KeepID))[0]; (b.HoldID != 0) != (tc.want != "") || b.FilePath != tc.want {
+				t.Fatalf("binding %+v, job %+v", b, j)
+			}
+		})
+	}
+}

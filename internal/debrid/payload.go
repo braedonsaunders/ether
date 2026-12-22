@@ -118,12 +118,14 @@ type Payload struct {
 	HeldChoice *HeldChoice `json:"heldChoice,omitempty"`
 }
 
-// HeldChoice is what KeepChoose reads besides the files and the release's
-// name: the target as it was before the exact file was set, the release's
-// seasons, and the title.
+// HeldChoice is what KeepChoose reads besides the files: the release name the
+// file was chosen under, the target as it was before the exact file was set,
+// and the title. Without the name it was stored when the chooser read the
+// release's seasons (Seasons), and is chosen by them again.
 type HeldChoice struct {
-	Target   core.ReleaseTarget `json:"target"`
+	Name     string             `json:"name,omitempty"`
 	Seasons  []int              `json:"seasons,omitempty"`
+	Target   core.ReleaseTarget `json:"target"`
 	Type     core.MediaType     `json:"type,omitempty"`
 	Season   int                `json:"season,omitempty"`
 	Episode  int                `json:"episode,omitempty"`
