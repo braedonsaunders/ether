@@ -63,6 +63,10 @@ func (s *Service) Mutate(ctx context.Context, u *core.User, key core.RatingKey, 
 	if u == nil {
 		return result, core.ErrUnauthorized
 	}
+	// A native personal video has no catalogue identity to put on a watchlist.
+	if key.IsLocalFileKey() {
+		return result, core.ErrNotFound
+	}
 
 	writer, canPush := s.o.Trakt.(traktWriter)
 	var title *core.Title
