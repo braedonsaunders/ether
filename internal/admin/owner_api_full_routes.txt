@@ -329,6 +329,7 @@ PUT /api/kept/{key}
 DELETE /api/kept/{key}
 POST /api/kept/{key}/retry
 POST /api/kept/{key}/search
+GET /api/kept/{key}/preview
 GET /api/kept/{key}/candidates
 POST /api/kept/{key}/candidates
 POST /api/kept/{key}/pick

@@ -24,6 +24,8 @@ var (
 	errKeptOwner = errors.New("only the owner can confirm a loss")
 	errKeptSet   = errors.New("the frozen set changed")
 	errKeptOff   = errors.New("keep is switched off")
+	// errKeptShow: a preview is of a whole show.
+	errKeptShow = errors.New("only a show can be previewed")
 )
 
 var keptErrors = []struct {
@@ -36,6 +38,8 @@ var keptErrors = []struct {
 	{[]error{errKeptOff}, http.StatusConflict, "keep_off", "Keep is switched off on this server."},
 	{[]error{errKeptOwner}, http.StatusForbidden, "owner_required", "Only the owner can confirm what an account has lost."},
 	{[]error{errKeptSet}, http.StatusConflict, "changed", "What this account reports has changed since the list was loaded. Load it again."},
+	{[]error{errKeptShow}, http.StatusBadRequest, "kind_not_supported", "Only a show can be previewed."},
+	{[]error{keep.ErrNotCatalogued}, http.StatusNotFound, "not_found", "That show is not in the catalogue."},
 	{[]error{keep.ErrForbidden}, http.StatusForbidden, "forbidden", "This action requires Sources permission."},
 	{[]error{keep.ErrNotFound, core.ErrNotFound, sql.ErrNoRows}, http.StatusNotFound, "not_found", "That title is not kept, or not by you."},
 	{[]error{keep.ErrBusy}, http.StatusConflict, "busy", "This title is still being worked on. Try again when it stops."},
@@ -71,6 +75,8 @@ func (h *Handler) handleKept(w http.ResponseWriter, r *http.Request) {
 	switch _, path, _ := strings.Cut(r.Pattern, " "); {
 	case !read && !h.deps.Kept.On() && !(r.Method == http.MethodDelete && path == "/api/kept/{key}"):
 		err = errKeptOff // what is kept can be read and let go, and starts nothing
+	case path == "/api/kept/{key}/preview":
+		out, err = h.keptPreview(r, p)
 	case path == "/api/kept/{key}/candidates":
 		out, err = h.keptCandidates(r, p)
 	case path == "/api/kept/{key}/pick":

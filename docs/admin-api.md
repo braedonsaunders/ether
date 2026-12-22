@@ -98,7 +98,8 @@ authenticates.
 The owner and full-scope owner API tokens can use these routes. Console
 administrators need `sources.view` for GET and HEAD and `sources.manage` for
 the other methods. `{key}` is the catalogue rating key of a film or an
-episode. A show or season key gets HTTP 400 with code `kind_not_supported`.
+episode, and of a show in a preview. Any other key gets HTTP 400 with code
+`kind_not_supported`.
 Send the write headers described above. The writes take no body and no
 query parameters; either gets HTTP 400 with code `invalid_request`.
 
@@ -121,6 +122,7 @@ Keep is on.
 | `DELETE /ether/api/kept/{key}` | Removes the caller's own reason |
 | `POST /ether/api/kept/{key}/retry` | Runs a timed wait again now |
 | `POST /ether/api/kept/{key}/search` | Searches again |
+| `GET /ether/api/kept/{key}/preview` | Tells what a policy would keep of a show |
 | `GET /ether/api/kept/{key}/candidates` | Returns the title's last candidate review |
 | `POST /ether/api/kept/{key}/candidates` | Runs a candidate review and returns it |
 | `POST /ether/api/kept/{key}/pick` | Picks a release from the title's candidate review |
@@ -363,6 +365,89 @@ after a job has finished. Each new job has its own limit on adds. Retry of
 a waiting pick keeps the picked release. Search answers 409 with code
 `picked` while the title's latest job is a pick, waiting or failed; drop the
 pick first.
+
+### Preview of a show
+
+`GET /ether/api/kept/{key}/preview` tells which episodes of a show a policy
+would keep. `{key}` is the show's; for one season, name it in `seasons`. A show
+cannot be kept yet: the route changes nothing. It reads the episodes the
+catalogue has stored and what is kept already, and asks no metadata provider,
+no indexer and no account. Only the owner and administrators with Sources
+manage can use it; a Sources viewer gets HTTP 403 with code `forbidden`.
+
+These parameters are the policy, each at most once and never empty:
+
+| Parameter | Keeps | Without it |
+| --- | --- | --- |
+| `seasons` | `all`, seasons as `1,2,5`, or `none`; at most 200, each 1 to 9999. A chosen season is kept as a whole, with the episodes it is still to get; `all` includes new seasons | `all` |
+| `future` | `1`: also every episode of any other season that is out on the UTC day of `since` or later, or whose time is not known | `1` |
+| `since` | The moment `future` counts from, as RFC 3339 time | Now |
+| `specials` | `1`: season 0. Nothing else brings in specials | `0` |
+
+`season` lists the episodes of one season only (0 to 9999, 0 the specials); `page` (from 1)
+and `limit` (1 to 100, 50 without it) page through the episodes. None of the
+three changes the counts.
+
+An episode has the date the title page shows. If the owner locked the date, it is
+the locked one, even where a recorded release has changed what the title page
+shows. The episode is out on that date, or when a playable release of it was recorded, if that was
+earlier. One without a date is out at the latest when a playable release of it
+is recorded or when a later episode of its season or of a later season is out,
+whichever was first, and in any case once the show has ended or if it was
+entered by hand. Other episodes tell nothing about a special. An episode
+whose stored date cannot be read is dated by its release and by later episodes in the
+same way, but the end of the show or an entry by hand does not make it out.
+
+`future` compares `since` with the latest time an episode can have come out. A
+release that is found later therefore never brings an old episode back. A date
+that is filled in or corrected later can change the answer, and so can a wrong
+one, also for the undated episodes before it.
+
+A response has `key`, `title`, `year`, `at` (the time it holds for), `policy`
+as it was understood, `ended`, `order` (the `source` and `kind` of the episode
+order the household sees the show in; a person's own choice of order does not
+count) and:
+
+- `counts`: `included` (kept, and out), `upcoming` (kept once out), `leftOut`,
+  `unknown` and `kept` (kept now by themselves, whatever the policy says).
+  Episodes that the show's provider counts and the catalogue has not stored are
+  `unknown` if the policy would or could keep them, and `leftOut` if not.
+- `complete`: whether it is certain that every episode the policy would keep
+  is stored. It is false when a season the policy would keep was not loaded to
+  the end or is short, also when nobody knows how many episodes are missing and
+  `unknown` is 0. With `future` alone, what is missing from a season does not
+  count if a later season shows that it is older than `since`. A season that is missing altogether, or a list of seasons that
+  was not loaded, counts only if the policy would keep episodes of it: with
+  `seasons=all`, with `future`, or if the policy names that season. For
+  `specials` it counts while the list was not loaded and has no season 0.
+- `next`: the next episode to come that would be kept and has a date.
+- `seasons`: each known or chosen season with `season`, `chosen`, `complete`,
+  `episodes` (how many it has as far as is known) and the same counts. A season
+  that was only announced, without a count, is not `complete`. When a show that
+  TMDB has is seen in a TVDB order, TMDB's specials are added to that order's
+  and nobody counts them all: season 0 is listed and never `complete`, so with
+  `specials` the whole answer never is. An order that was never loaded lists no
+  season at all, season 0 neither.
+- `page`, `limit`, `total` and `episodes`: each stored episode with `key`,
+  `season`, `episode`, `absolute` when the order has it, `title`, `airsAt`
+  when it has a time of its own, `aired`, `state` (`included`, `upcoming` or
+  `left-out`) and `why`, the part of the policy that decided: `season`,
+  `specials` or `future`. An episode kept already has `kept` with `keepId`,
+  `profile`, `mine`, `keptByOthers`, and `state` and `status` as in the list.
+
+A copy on an account that belongs to no kept title is not told: only reading
+the accounts would show it. Neither is an episode in a pack that is held for
+another kept episode.
+
+| Status | Code | When |
+| --- | --- | --- |
+| 400 | `invalid_request` | A body, an unknown, repeated or wrong parameter, or a key that is not a rating key |
+| 400 | `kind_not_supported` | The key is not a show's |
+| 403 | `forbidden` | An administrator without Sources manage |
+| 404 | `not_found` | The show is not in the catalogue, or is an adult title |
+| 503 | `keep_unavailable` | Keep is not available on this server |
+| 503 | `keep_upgrading` | An upgrade of Keep has not finished, and an episode on the page is kept |
+| 500 | `keep_failed` | Any other failure |
 
 ### Candidate reviews
 

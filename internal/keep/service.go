@@ -57,6 +57,9 @@ type Service struct {
 	// it and waits for it, and admits none after it begins. Nil runs a
 	// review detached (tests).
 	Work func(context.Context) (context.Context, func(), bool)
+	// Episodes is what the catalogue has stored of a show's episodes, for a
+	// preview. It asks no provider.
+	Episodes func(context.Context, core.RatingKey) (core.EpisodeList, error)
 }
 
 // On reports whether Keep is switched on. The API asks before every change.

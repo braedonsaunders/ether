@@ -1,0 +1,195 @@
+package catalog
+
+import (
+	"cmp"
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/braedonsaunders/ether/internal/core"
+)
+
+// StoredEpisodeList reads what is stored of a show's episodes, in the order
+// the household sees the show in, with specials and episodes still to air. It
+// asks no metadata provider, starts no refresh, and takes the same number of
+// queries for a show of any length.
+func (c *Catalog) StoredEpisodeList(ctx context.Context, show core.RatingKey) (core.EpisodeList, error) {
+	if show.Kind() != core.KindShow {
+		return core.EpisodeList{}, core.ErrNotFound
+	}
+	// The order and the list need only the show's own row.
+	t, err := c.bareStoredTitle(ctx, show)
+	if err != nil {
+		return core.EpisodeList{}, err
+	}
+	if t.Adult {
+		return core.EpisodeList{}, core.ErrNotFound
+	}
+	effective, err := c.effectiveEpisodeOrder(ctx, t)
+	if err != nil {
+		return core.EpisodeList{}, err
+	}
+	out := core.EpisodeList{Show: t.Key, Title: t.Title, Year: t.Year, Order: effective.Order,
+		Ended: strings.EqualFold(t.Status, "Ended") || strings.EqualFold(t.Status, "Canceled")}
+	counts := map[int]seasonCount{}
+	if providerLayout(t, out.Order) {
+		seasons, loaded, err := c.orderManifest(ctx, t.Key, out.Order)
+		if err != nil || loaded == 0 {
+			// Of an order that was never loaded nothing is known, the
+			// catalogue's specials included: it may number them elsewhere.
+			return out, err
+		}
+		out.Listed = true
+		for _, s := range seasons {
+			counts[s.Season] = seasonCount{s.EpisodeCount, s.fetched > 0}
+		}
+		if out.Order.Source != core.MetadataTMDB && t.IDs.TMDB > 0 && !t.Key.Allocated() {
+			// TMDB's specials are added to this order's. Nobody counts both.
+			counts[0] = seasonCount{}
+		}
+	} else if out.Listed, err = c.canonicalSeasonCounts(ctx, t.Key, counts); err != nil {
+		return core.EpisodeList{}, err
+	}
+	if err := c.listEpisodes(ctx, t, &out); err != nil {
+		return core.EpisodeList{}, err
+	}
+	stored := map[int]int{}
+	for _, e := range out.Episodes {
+		stored[e.Season]++
+		if _, ok := counts[e.Season]; !ok {
+			counts[e.Season] = seasonCount{}
+		}
+	}
+	for season, n := range counts {
+		out.Seasons = append(out.Seasons, core.ListedSeason{Season: season, Count: max(n.episodes, 0), Whole: n.whole(stored[season])})
+	}
+	slices.SortFunc(out.Seasons, func(a, b core.ListedSeason) int { return cmp.Compare(a.Season, b.Season) })
+	return out, nil
+}
+
+// seasonCount is what a provider's list tells of a season.
+type seasonCount struct {
+	episodes  int
+	published bool // the season was written to the end
+}
+
+// whole is the one rule for a season being all there: it was published, and
+// the episodes its provider counts are stored. A season without a count, such
+// as one that was only announced, is never known to be whole.
+func (n seasonCount) whole(stored int) bool {
+	return n.published && n.episodes > 0 && stored >= n.episodes
+}
+
+// canonicalSeasonCounts reads the headers of the catalogue's own seasons, and
+// whether they are all that the show's details count: seasons numbered by year
+// are counted and never stored. A header that only a TVDB order left behind is
+// none of them.
+func (c *Catalog) canonicalSeasonCounts(ctx context.Context, show core.RatingKey, counts map[int]seasonCount) (listed bool, err error) {
+	var counted, regular int
+	err = c.db.QueryRowContext(ctx, `SELECT CASE WHEN detail=1 THEN child_count ELSE 0 END FROM catalog_titles WHERE key=?`, show).Scan(&counted)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return false, err
+	}
+	rows, err := c.db.QueryContext(ctx, `SELECT season,child_count,detail FROM catalog_titles`+c.indexedBy("catalog_titles_show_seasons")+`
+ WHERE show_key=? AND type='season' AND key<3900000000000000 AND NOT (tmdb_id=0 AND tvdb>0)`, show)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var season int
+		var n seasonCount
+		if err := rows.Scan(&season, &n.episodes, &n.published); err != nil {
+			return false, err
+		}
+		counts[season] = n
+		if season > 0 {
+			regular++
+		}
+	}
+	return counted > 0 && regular >= counted, rows.Err()
+}
+
+// episodeListQuery reads the episodes of an order as the calendar scopes
+// them, each with the date the title page shows (episodeDateSQL). Two things
+// that share the date's column are told apart: a lock is given by its own
+// value, and a recorded release that stands in for a missing date is no date.
+func (c *Catalog) episodeListQuery(show *core.Title, order core.EpisodeOrder) (string, []any) {
+	scope, args := episodeScope([]core.RatingKey{show.Key}, map[core.RatingKey]showOrder{show.Key: {title: *show, order: order}})
+	// Another provider's plain date is given as it is: the cast of one that is
+	// no date would fail the whole list on PostgreSQL.
+	provider, handDate := "''", "''"
+	if order.Source == core.MetadataManual {
+		provider, handDate = "'manual'", "e.air_date"
+	}
+	member, last := "", []any(nil)
+	if !providerLayout(show, order) {
+		order = core.EpisodeOrder{} // the catalogue's own names and numbers
+		// As on the title page: not what a withdrawn season left behind.
+		member, last = " AND "+c.canonicalEpisodeMembership("t", "?"), []any{show.Key}
+	}
+	date, _ := c.episodeDateSQL(provider, handDate, "e.uses_layout=0")
+	return scope + `SELECT e.key,e.season,e.episode,COALESCE(own.absolute,0),
+ CASE WHEN own.title<>'' AND named.key IS NULL THEN own.title ELSE t.title END,
+ CASE WHEN ` + provider + `<>'manual' AND COALESCE(p.air_ts,0)=0 AND r.earliest_ts=t.released_ts THEN NULL ELSE ` + date + ` END,
+ CASE WHEN e.uses_layout=1 THEN e.air_date ELSE '' END,COALESCE(d.value,''),r.earliest_ts,t.manual_type
+ ` + scopedEpisodeTitles + episodeDateLockJoin + `
+ LEFT JOIN catalog_title_overrides named ON named.key=t.key AND named.field='title'
+ LEFT JOIN catalog_episode_provider_air p ON p.key=t.key AND e.uses_layout=0
+ LEFT JOIN catalog_episode_release r ON r.key=t.key
+ LEFT JOIN catalog_order_episodes own ON own.show_key=e.show_key AND own.provider=? AND own.order_kind=?
+  AND own.season=e.season AND own.episode=e.episode AND own.episode_key=e.key
+ WHERE t.key=e.key AND t.adult=0` + member + ` ORDER BY e.season,e.episode,e.key`, slices.Concat(args, []any{order.Source, order.Kind}, last)
+}
+
+func (c *Catalog) listEpisodes(ctx context.Context, show *core.Title, out *core.EpisodeList) error {
+	query, args := c.episodeListQuery(show, out.Order)
+	rows, err := c.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var e core.ListedEpisode
+		var stamp, playable sql.NullInt64
+		var plain, lock, manual string
+		if err := rows.Scan(&e.Key, &e.Season, &e.Episode, &e.Absolute, &e.Title, &stamp, &plain, &lock, &playable, &manual); err != nil {
+			return err
+		}
+		switch {
+		case lock != "":
+			if e.AirDate, err = lockedReleaseDate(lock); err != nil {
+				return err
+			}
+		case stamp.Valid:
+			e.AirDate = time.Unix(stamp.Int64, 0).UTC()
+		case plain != "":
+			e.AirDate = metadataDate(plain)
+			e.Unread = e.AirDate.IsZero()
+		}
+		if playable.Valid {
+			e.PlayableAt = time.Unix(playable.Int64, 0).UTC()
+		}
+		e.Manual = manual != ""
+		out.Episodes = append(out.Episodes, e)
+	}
+	return rows.Err()
+}
+
+// lockedReleaseDate reads the stored value of a locked release date: the
+// timestamp, and 1 if a timestamp of zero is a date (see lockedColumns).
+func lockedReleaseDate(raw string) (time.Time, error) {
+	var v []int64
+	if err := json.Unmarshal([]byte(raw), &v); err != nil || len(v) == 0 {
+		return time.Time{}, cmp.Or(err, core.ErrUnsupported)
+	}
+	if v[0] == 0 && (len(v) < 2 || v[1] != 1) {
+		return time.Time{}, nil
+	}
+	// The zero time is how a manual title stores that it has no date.
+	return time.Unix(v[0], 0).UTC(), nil
+}

@@ -33,7 +33,7 @@ func TestKeepStartup(t *testing.T) {
 	}
 	// The Kept API writes through the runner's own store and reads current credentials.
 	kept := a.keptService()
-	if kept == nil || kept.Store != r.Store || kept.ProfileFor == nil || kept.Titles == nil || kept.Configured == nil || kept.Configured() == nil {
+	if kept == nil || kept.Store != r.Store || kept.ProfileFor == nil || kept.Titles == nil || kept.Episodes == nil || kept.Configured == nil || kept.Configured() == nil {
 		t.Fatal("Kept API not on the runner's store")
 	}
 	if _, err := kept.ProfileFor(ctx, 0, core.MovieKey(424242)); !errors.Is(err, core.ErrNotFound) {
