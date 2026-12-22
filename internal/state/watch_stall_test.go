@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -161,9 +162,9 @@ func TestReportBehindAStalledSaveIsWithdrawn(t *testing.T) {
 	p.mu.Lock()
 	p.arriving = append(p.arriving, waiting)
 	p.mu.Unlock()
-	setWatchSaveLimit(s, time.Millisecond)
-	_, _, err := p.await(waiting)
-	setWatchSaveLimit(s, time.Hour)
+	late, cancel := context.WithTimeout(ctx, time.Millisecond)
+	defer cancel()
+	_, _, err := p.await(late, waiting)
 	if !errors.Is(err, ErrWatchSaveStalled) || errors.Is(err, errWatchUnconfirmed) {
 		t.Fatalf("report without a turn: %v, want a definite refusal", err)
 	}
@@ -456,9 +457,12 @@ func TestSharedWaitsAreBounded(t *testing.T) {
 		}
 	}
 	p := s.pending
-	p.mu.Lock()
-	awaiting, arriving, waiters := p.awaiting, len(p.arriving), p.arriving[0].waiters
-	p.mu.Unlock()
+	var awaiting, arriving, waiters int
+	for deadline := time.Now().Add(time.Minute); waiters != watchArrivingMax && time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+		p.mu.Lock()
+		awaiting, arriving, waiters = p.awaiting, len(p.arriving), p.arriving[0].waiters
+		p.mu.Unlock()
+	}
 	if awaiting != watchArrivingMax || arriving != 1 || waiters != watchArrivingMax {
 		t.Fatalf("waiting %d on %d writes, %d on the first; want %d on 1", awaiting, arriving, waiters, watchArrivingMax)
 	}
@@ -590,4 +594,178 @@ func TestLateBeatDoesNotReopenAnAppliedMark(t *testing.T) {
 	waitWatchIdle(t, s)
 	requireWatch(t, s, 1, key, 1, 0)
 	requirePlays(t, db, key, 1)
+}
+
+// blockedRead is a doubt's read that hangs until release, ignoring its
+// context as a hung disk does.
+type blockedRead struct {
+	calls   atomic.Int32
+	release func()
+}
+
+func blockDoubtReads(t *testing.T, s *State) *blockedRead {
+	t.Helper()
+	free := make(chan struct{})
+	b := &blockedRead{release: sync.OnceFunc(func() { close(free) })}
+	t.Cleanup(b.release)
+	s.pending.mu.Lock()
+	defer s.pending.mu.Unlock()
+	s.pending.readStored = func(_ context.Context, user int64, key core.RatingKey) (core.WatchStatus, error) {
+		b.calls.Add(1)
+		<-free
+		return s.Get(context.Background(), user, key)
+	}
+	return b
+}
+
+// recoveredMark leaves key watched, with the mark in doubt as it is after a
+// crash before its answer.
+func recoveredMark(t *testing.T, s *State, ctx context.Context, key core.RatingKey) {
+	t.Helper()
+	must(t, s.Scrobble(ctx, 1, key))
+	waitWatchIdle(t, s)
+	s.pending.mu.Lock()
+	defer s.pending.mu.Unlock()
+	s.pending.addDoubtLocked(progressKey{1, key}, progressWrite{kind: watchScrobble, origin: originFrom(ctx), at: time.Now()})
+}
+
+func waitAwaiting(t *testing.T, s *State, n int) {
+	t.Helper()
+	for deadline := time.Now().Add(time.Minute); ; time.Sleep(time.Millisecond) {
+		s.pending.mu.Lock()
+		awaiting := s.pending.awaiting
+		s.pending.mu.Unlock()
+		if awaiting == n {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%d requests waiting, want %d", awaiting, n)
+		}
+	}
+}
+
+// Retries of a recovered mark first read the item. While that read hangs
+// they take places in the same bound, and share one read.
+func TestRecoveredRetriesAreBoundedWhileTheReadHangs(t *testing.T) {
+	db := openWatchFile(t, t.TempDir())
+	s := openWatchState(t, db, Options{})
+	setWatchSaveLimit(s, time.Hour)
+	key, tv := core.MovieKey(124), fromClient(t.Context(), "tv")
+	recoveredMark(t, s, tv, key)
+	blocked := blockDoubtReads(t, s)
+	const extra = 40
+	results := make(chan error, watchArrivingMax+extra)
+	for range watchArrivingMax + extra {
+		go func() { results <- s.Scrobble(tv, 1, key) }()
+	}
+	for range extra {
+		if err := <-results; err == nil {
+			t.Fatal("a retry was answered while its read hung")
+		}
+	}
+	waitAwaiting(t, s, watchArrivingMax)
+	if n := blocked.calls.Load(); n != 1 {
+		t.Fatalf("%d reads for one item, want 1", n)
+	}
+	if err := s.Scrobble(tv, 2, core.MovieKey(125)); err == nil {
+		t.Fatal("a report was taken past the bound")
+	}
+	// They were all retries of the one mark.
+	blocked.release()
+	for range watchArrivingMax {
+		must(t, <-results)
+	}
+	waitAwaiting(t, s, 0)
+	waitWatchIdle(t, s)
+	requireWatch(t, s, 1, key, 1, 0)
+	requirePlays(t, db, key, 1)
+}
+
+// The read and the save share the request's one deadline, and a read that
+// ignores its deadline holds one goroutine.
+func TestRecoveredRetryHasOneDeadline(t *testing.T) {
+	db := openWatchFile(t, t.TempDir())
+	s := openWatchState(t, db, Options{})
+	key, tv := core.MovieKey(126), fromClient(t.Context(), "tv")
+	recoveredMark(t, s, tv, key)
+	blocked := blockDoubtReads(t, s)
+	setWatchSaveLimit(s, 20*time.Millisecond)
+	for range 30 {
+		if err := s.Scrobble(tv, 1, key); !errors.Is(err, ErrWatchSaveStalled) || errors.Is(err, errWatchUnconfirmed) {
+			t.Fatalf("retry whose read hangs: %v, want a definite refusal", err)
+		}
+	}
+	if n := blocked.calls.Load(); n != 1 {
+		t.Fatalf("%d reads are hanging, want 1", n)
+	}
+	waitAwaiting(t, s, 0)
+
+	// The item changed, so the mark is new and goes on to a save, which
+	// hangs. By then the limit for new requests is an hour, but this one
+	// keeps the deadline it arrived with.
+	setWatchSaveLimit(s, time.Hour)
+	blocked.release()
+	must(t, s.UnscrobbleMany(tv, 1, []core.RatingKey{key}))
+	p := s.pending
+	p.mu.Lock()
+	p.saveLimit = 500 * time.Millisecond
+	p.readStored = func(ctx context.Context, user int64, key core.RatingKey) (core.WatchStatus, error) {
+		setWatchSaveLimit(s, time.Hour)
+		return s.Get(ctx, user, key)
+	}
+	p.mu.Unlock()
+	started, release := stickWatchSave(t)
+	result := make(chan error, 1)
+	go func() { result <- s.Scrobble(tv, 1, key) }()
+	<-started
+	select {
+	case err := <-result:
+		if !errors.Is(err, errWatchUnconfirmed) {
+			t.Fatalf("mark whose save hangs after its read: %v", err)
+		}
+	case <-time.After(time.Minute):
+		t.Fatal("the save got a deadline of its own")
+	}
+	release()
+	waitSaved(t, s)
+	must(t, s.Scrobble(tv, 1, key))
+	waitWatchIdle(t, s)
+	requireWatch(t, s, 1, key, 1, 0)
+	requirePlays(t, db, key, 2)
+}
+
+// A change made while a shared read runs may be missing from it.
+func TestRecoveredRetryDoesNotTrustAnOlderRead(t *testing.T) {
+	db := openWatchFile(t, t.TempDir())
+	s := openWatchState(t, db, Options{})
+	setWatchSaveLimit(s, time.Hour)
+	key, tv := core.MovieKey(127), fromClient(t.Context(), "tv")
+	recoveredMark(t, s, tv, key)
+	stale, err := s.Get(tv, 1, key)
+	must(t, err)
+	reading, free := make(chan struct{}), make(chan struct{})
+	var calls atomic.Int32
+	p := s.pending
+	p.mu.Lock()
+	p.readStored = func(ctx context.Context, user int64, key core.RatingKey) (core.WatchStatus, error) {
+		if calls.Add(1) == 1 {
+			close(reading)
+			<-free
+			return stale, nil
+		}
+		return s.Get(ctx, user, key)
+	}
+	p.mu.Unlock()
+	first, second := make(chan error, 1), make(chan error, 1)
+	go func() { first <- s.Scrobble(fromClient(t.Context(), "tv"), 1, key) }()
+	<-reading
+	must(t, s.UnscrobbleMany(tv, 1, []core.RatingKey{key}))
+	go func() { second <- s.Scrobble(tv, 1, key) }()
+	waitAwaiting(t, s, 2)
+	close(free)
+	must(t, <-first)
+	must(t, <-second)
+	waitWatchIdle(t, s)
+	requireWatch(t, s, 1, key, 1, 0)
+	requirePlays(t, db, key, 2)
 }

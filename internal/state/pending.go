@@ -104,8 +104,10 @@ type pendingWrites struct {
 	// doubts about the marks in between.
 	answered, answeredSaved uint64
 	doubts                  map[progressKey][]*watchDoubt
-	awaiting                int // requests waiting in await
-	retireJob, closeJob     *diskJob
+	awaiting                int // requests between admission and answer
+	// readStored replaces State.Get for a doubt's read in tests.
+	readStored          func(context.Context, int64, core.RatingKey) (core.WatchStatus, error)
+	retireJob, closeJob *diskJob
 
 	// file is the main database, "" when it is in memory. Its journal is
 	// opened under admit; journalErr is why there is none, and journalNext
@@ -271,9 +273,7 @@ func (p *pendingWrites) put(k progressKey, w pendingWrite) (bool, error) {
 // order decides: a title's writes get increasing times (see watchFloors).
 func (p *pendingWrites) submit(k progressKey, w pendingWrite) (bool, time.Time, error) {
 	w.progress.kind = w.kind
-	if at, ok, err := p.answeredMark(k, w.progress); ok || err != nil {
-		return ok, at, err
-	}
+	// Everything below shares one place in the bound and one deadline.
 	p.mu.Lock()
 	if err := p.overdueLocked(); err != nil {
 		p.mu.Unlock()
@@ -283,18 +283,34 @@ func (p *pendingWrites) submit(k progressKey, w pendingWrite) (bool, time.Time, 
 		p.mu.Unlock()
 		return false, time.Time{}, errors.New("state: too many watch changes are waiting to be saved")
 	}
+	p.awaiting++
+	limit := p.limitLocked()
+	p.mu.Unlock()
+	defer func() {
+		p.mu.Lock()
+		p.awaiting--
+		p.mu.Unlock()
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), limit)
+	defer cancel()
+	if at, ok, err := p.answeredMark(ctx, k, w.progress); ok || err != nil {
+		return ok, at, err
+	}
+	p.mu.Lock()
+	if err := p.overdueLocked(); err != nil {
+		p.mu.Unlock()
+		return false, time.Time{}, err
+	}
 	if a := p.unansweredMarkLocked(k, w.progress); a != nil {
 		if a.abandoned || time.Since(a.arrived) >= p.limitLocked() {
 			p.mu.Unlock()
 			return false, time.Time{}, fmt.Errorf("%w: %w", errWatchNotDurable, ErrWatchSaveStalled)
 		}
 		a.waiters++
-		p.awaiting++
 		p.mu.Unlock()
-		return p.await(a)
+		return p.await(ctx, a)
 	}
 	a := &admission{key: k, write: w, done: make(chan struct{}), waiters: 1, arrived: time.Now()}
-	p.awaiting++
 	at := w.progress.at
 	if at.IsZero() {
 		at = p.s.now().UTC()
@@ -317,7 +333,7 @@ func (p *pendingWrites) submit(k progressKey, w pendingWrite) (bool, time.Time, 
 		go p.lead()
 	}
 	p.mu.Unlock()
-	return p.await(a)
+	return p.await(ctx, a)
 }
 
 func (p *pendingWrites) refusalLocked(user int64) error {

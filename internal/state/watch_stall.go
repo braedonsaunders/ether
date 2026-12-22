@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"slices"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/core"
 )
 
 // A disk can take far longer than a player waits, or stop answering. A
@@ -58,8 +60,17 @@ func (p *pendingWrites) limitLocked() time.Duration {
 }
 
 type watchDoubt struct {
-	action progressWrite
-	until  time.Time
+	action   progressWrite
+	until    time.Time
+	answered bool
+
+	// Retries share one read of the item's stored state. begun and ended
+	// count the reads, and ws and err are the last one's result.
+	read         *diskJob
+	begun, ended int
+	started      time.Time
+	ws           core.WatchStatus
+	err          error
 }
 
 // sameMark reports whether b repeats a: the same explicit change from the
@@ -99,7 +110,7 @@ func (p *pendingWrites) doubtLocked(k progressKey, w progressWrite) *watchDoubt 
 }
 
 // answeredMark answers a retry from the mark the last run saved for it.
-func (p *pendingWrites) answeredMark(k progressKey, w progressWrite) (time.Time, bool, error) {
+func (p *pendingWrites) answeredMark(ctx context.Context, k progressKey, w progressWrite) (time.Time, bool, error) {
 	p.mu.Lock()
 	doubt := p.doubtLocked(k, w)
 	p.mu.Unlock()
@@ -108,9 +119,7 @@ func (p *pendingWrites) answeredMark(k progressKey, w progressWrite) (time.Time,
 	}
 	// Direct writes do not pass through the queue. If one has changed the
 	// item, this is the viewer's newest choice.
-	ctx, cancel := context.WithTimeout(context.Background(), p.limit())
-	defer cancel()
-	ws, err := p.s.Get(ctx, k.user, k.key)
+	ws, err := p.storedForDoubt(ctx, k, doubt)
 	if err != nil {
 		return time.Time{}, false, fmt.Errorf("%w: %w", errWatchNotDurable, err)
 	}
@@ -119,11 +128,62 @@ func (p *pendingWrites) answeredMark(k progressKey, w progressWrite) (time.Time,
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.doubtLocked(k, w) != doubt || p.refusalLocked(k.user) != nil {
+	if p.refusalLocked(k.user) != nil {
 		return time.Time{}, false, nil
 	}
+	if doubt.answered {
+		// Another retry was answered while this one, already here, read.
+		return doubt.action.at, true, nil
+	}
+	if p.doubtLocked(k, w) != doubt {
+		return time.Time{}, false, nil
+	}
+	doubt.answered = true
 	p.doubts[k] = slices.DeleteFunc(p.doubts[k], func(d *watchDoubt) bool { return d == doubt })
 	return doubt.action.at, true, nil
+}
+
+// storedForDoubt reads the item's state. One read serves everyone who asked
+// before it began; a hung one holds one goroutine and is not waited on again
+// once it is late.
+func (p *pendingWrites) storedForDoubt(ctx context.Context, k progressKey, doubt *watchDoubt) (core.WatchStatus, error) {
+	p.mu.Lock()
+	// A read already running may have missed a change made since it began.
+	need := doubt.begun + 1
+	p.mu.Unlock()
+	for {
+		p.mu.Lock()
+		if doubt.ended >= need {
+			defer p.mu.Unlock()
+			return doubt.ws, doubt.err
+		}
+		late := doubt.read != nil && !doubt.started.IsZero() && time.Since(doubt.started) >= p.limitLocked()
+		p.mu.Unlock()
+		if late {
+			return core.WatchStatus{}, ErrWatchSaveStalled
+		}
+		err := p.joinJob(ctx, &doubt.read, func() error {
+			defer p.trackIO(false)()
+			p.mu.Lock()
+			doubt.begun++
+			doubt.started = time.Now()
+			read := p.readStored
+			p.mu.Unlock()
+			if read == nil {
+				read = p.s.Get
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), p.limit())
+			defer cancel()
+			ws, err := read(ctx, k.user, k.key)
+			p.mu.Lock()
+			doubt.ended, doubt.ws, doubt.err = doubt.begun, ws, err
+			p.mu.Unlock()
+			return nil
+		})
+		if err != nil {
+			return core.WatchStatus{}, fmt.Errorf("%w: %w", ErrWatchSaveStalled, err)
+		}
+	}
 }
 
 // addDoubtLocked and settleDoubtsLocked keep only the marks nothing newer
@@ -206,18 +266,11 @@ func (p *pendingWrites) overdue() error {
 	return p.overdueLocked()
 }
 
-// await returns the result of a save, or gives up on it.
-func (p *pendingWrites) await(a *admission) (bool, time.Time, error) {
-	defer func() {
-		p.mu.Lock()
-		p.awaiting--
-		p.mu.Unlock()
-	}()
-	timer := time.NewTimer(p.limit())
-	defer timer.Stop()
+// await returns the result of a save, or gives up on it when ctx ends.
+func (p *pendingWrites) await(ctx context.Context, a *admission) (bool, time.Time, error) {
 	select {
 	case <-a.done:
-	case <-timer.C:
+	case <-ctx.Done():
 		p.mu.Lock()
 		if !a.finished {
 			a.waiters--
