@@ -148,7 +148,9 @@ func TestReadyUHDChannelOpeningRequiresProbedNativePicture(t *testing.T) {
 			ordinary.Height = 720
 			candidate := mkv("selected", 8_000_000_000, 90*time.Minute)
 			candidate.Height, candidate.Codec = height, "hevc"
-			h := newHarness(t, []*fakeRelease{ordinary, candidate}, []string{ordinary.ID, candidate.ID})
+			other := mkv("other-uhd", 8_000_000_000, 90*time.Minute)
+			other.Height, other.Codec = 2160, "hevc"
+			h := newHarness(t, []*fakeRelease{ordinary, candidate, other}, []string{ordinary.ID, candidate.ID, other.ID})
 			h.m.deps.Resolver = readyUHDTestResolver{h.resolver}
 			h.m.deps.Transcoder = channelPreloadTestTranscoder{h.tr}
 			const group = "broadcast-ready-uhd-test"
@@ -173,6 +175,12 @@ func TestReadyUHDChannelOpeningRequiresProbedNativePicture(t *testing.T) {
 					t.Fatalf("native 4K opening: %v (%v)", selected, err)
 				}
 				defer h.m.Stop(selected.ID)
+				caps.BroadcastReadyRelease = other.ID
+				next, err := h.m.PrepareChannel(t.Context(), owner, movieKey, caps, group)
+				if err != nil || next.ID == selected.ID || next.SourceReleaseID() != other.ID {
+					t.Fatalf("changed ready ID reused the old source: %v (%v)", next, err)
+				}
+				defer h.m.Stop(next.ID)
 			}
 			if active, ok := h.m.Session(fallback.ID); !ok || active.SourceReleaseID() != ordinary.ID {
 				t.Fatal("ready 4K preparation interrupted the ordinary opening")

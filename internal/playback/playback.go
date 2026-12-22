@@ -1175,6 +1175,9 @@ func userLabel(u *core.User) string {
 func (m *Manager) prepareIdentity(userID int64, key core.RatingKey, caps core.ClientCaps, prefer string, exact, deferSupersession bool) identity {
 	id := identity{userID: userID, clientID: caps.ClientID, key: key, surface: m.playbackSurface(string(caps.Protocol)), staticRead: caps.StaticRead}
 	id.broadcastPreloadHeight = caps.ChannelPreloadMaxHeight()
+	if caps.OpensReadyUHDChannelSource() {
+		id.broadcastReadyRelease = caps.BroadcastReadyRelease
+	}
 	if deferSupersession && (exact || !isAutoVersionSelector(prefer)) {
 		id.variant, id.exact = prefer, exact
 	}

@@ -30,10 +30,11 @@ type identity struct {
 	staticRead             bool
 	discNavigation         bool
 	automaticVersion       bool
-	replacement            bool // staged Auto source while the current delivery is still open
-	versionHandover        bool // capacity reservation for a switch ready to commit
-	decisionHead           bool // a capability probe cannot supply a viewing reservation
-	broadcastPreloadHeight int  // separate ordinary, SDR preload and UHD preload sources
+	replacement            bool   // staged Auto source while the current delivery is still open
+	versionHandover        bool   // capacity reservation for a switch ready to commit
+	decisionHead           bool   // a capability probe cannot supply a viewing reservation
+	broadcastPreloadHeight int    // separate ordinary, SDR preload and UHD preload sources
+	broadcastReadyRelease  string // a ready UHD opening can only reuse its exact release
 }
 
 type probeRangeReads struct {
