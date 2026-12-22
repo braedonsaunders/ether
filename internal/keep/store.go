@@ -239,6 +239,8 @@ type Store struct {
 	caller *txEvidence
 	// commit, when set by a test, replaces tx.Commit in Store.tx.
 	commit func(*sql.Tx) error
+	// adds holds the add measures, shared by every view (addstats.go).
+	adds *addStats
 }
 
 // changeHook is shared by a store and its transaction views.
@@ -268,6 +270,9 @@ type changeHook struct {
 type txEvidence struct {
 	keys []string
 	list listMarks
+	// measures are the add measures the transaction made (addStats),
+	// counted once it commits.
+	measures measures
 }
 
 // NewStore is a Store on db. now may be nil (time.Now).
@@ -275,7 +280,7 @@ func NewStore(db *sql.DB, now func() time.Time) *Store {
 	if now == nil {
 		now = time.Now
 	}
-	return &Store{pool: db, db: db, now: now, changes: &changeHook{}, reviews: &reviews{}}
+	return &Store{pool: db, db: db, now: now, changes: &changeHook{}, reviews: &reviews{}, adds: &addStats{}}
 }
 
 // A change is a committed write that creates, replaces, invalidates or
@@ -324,6 +329,10 @@ func (s *Store) Changed(ctx context.Context) {
 		keys := s.caller.keys
 		s.caller.keys = nil
 		s.changes.applyEvidence(ctx, keys)
+	}
+	if s.caller != nil {
+		s.adds.apply(s.caller.measures)
+		s.caller.measures = measures{}
 	}
 	local, _ := s.changes.snapshot()
 	for _, fn := range local {
@@ -991,6 +1000,7 @@ func (s *Store) tx(ctx context.Context, fn func(*sql.Tx) error) error {
 	if s.commit != nil {
 		commit = func() error { return s.commit(tx) }
 	}
+	measured := s.changes.committedMeasures(tx)
 	err = commit()
 	// A failed commit may still have committed (the reply was lost): the
 	// keys mark this node as if it had. A mark only makes titles miss.
@@ -998,6 +1008,9 @@ func (s *Store) tx(ctx context.Context, fn func(*sql.Tx) error) error {
 		s.changes.applyEvidence(ctx, keys)
 	}
 	s.changes.applyList(&owned.list)
+	if err == nil {
+		s.adds.apply(measured)
+	}
 	return err
 }
 

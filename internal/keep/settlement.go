@@ -297,6 +297,7 @@ func (s *Store) SettleDispatch(ctx context.Context, by Settler, in Settlement, n
 		if ended != "" {
 			outcome = ended
 		}
+		closed := dec.Action == DispatchClose
 		if !j.active() && (dec.Action == DispatchFollow || dec.Action == DispatchResume) {
 			// No job wants the item any more: it stays on the account as a
 			// possible match, and the row closes.
@@ -344,6 +345,9 @@ func (s *Store) SettleDispatch(ctx context.Context, by Settler, in Settlement, n
 			}
 			out.Charged = n == 1
 		}
+		// A charged add the provider's answer or the account never showed
+		// held is a miss; an Unkeep that closes a held item is not.
+		s.settledIn(tx, d.ProviderKind, out.Charged, closed && (d.Charged || out.Charged))
 		closes := dec.Action == DispatchBind || dec.Action == DispatchClose
 		id := d.ReleaseID
 		if id == "" {

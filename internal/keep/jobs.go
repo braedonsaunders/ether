@@ -253,6 +253,7 @@ VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,?,?,?,?,NULLIF(CAST(? AS BIGI
 			return err
 		}
 		created = true
+		s.pressed(tx)
 		if err := s.WithTx(tx).refreshNeeds(ctx, oneBinding, k.ID, j.TitleKey); err != nil {
 			return err
 		}
