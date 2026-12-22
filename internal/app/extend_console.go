@@ -233,7 +233,7 @@ func consolePages() []consolePage {
 			Route: "/maintenance", NavGroup: extend.NavGroupSystem, InNav: true,
 			Keywords: T("server maintenance"),
 		}},
-		{id: "backups", label: T("Backups & import"), order: 71, meta: extend.PageMeta{
+		{id: "backups", label: T("Backups"), order: 71, meta: extend.PageMeta{
 			Route: "/maintenance/backups",
 			Sections: []extend.PageSection{
 				section("backups", T("Backups"), T("snapshot restore schedule")),

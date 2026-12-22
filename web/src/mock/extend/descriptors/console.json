@@ -1046,7 +1046,7 @@
     "id": "backups",
     "owner": "builtin",
     "label": {
-      "source": "Backups & import"
+      "source": "Backups"
     },
     "hint": {},
     "order": 71,
