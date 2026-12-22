@@ -67,7 +67,8 @@ var keepPreSend = []struct {
 	// This release on this account: a private release it cannot add
 	// unattended, not cached where only the cache may be used, blocked,
 	// refused (told, remembered, Keep's mark, the name list), too large,
-	// zipped, or no release Keep may send or use.
+	// zipped, held by the account as an item without a usable file list, or
+	// no release Keep may send or use.
 	// A download handed to the provider's queue is something made, never a
 	// refusal.
 	{core.ErrDownloadQueued, KeepPreSendAbort},
@@ -82,6 +83,7 @@ var keepPreSend = []struct {
 	{errKeepNotChosen, KeepPreSendRefused},
 	{errKeepDead, KeepPreSendRefused},
 	{errKeepPrivateSelect, KeepPreSendRefused},
+	{ErrFilesIncomplete, KeepPreSendRefused},
 	// A Keep add the caller built wrongly is not about the release.
 	{ErrKeepInvalid, KeepPreSendAbort},
 }

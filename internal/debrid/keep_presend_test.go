@@ -84,6 +84,8 @@ var keepPreSendSentinels = []struct {
 	{"ErrKeepInvalid", ErrKeepInvalid, KeepPreSendAbort},
 	{"ErrKeepVetoed", ErrKeepVetoed, KeepPreSendAbort},
 	{"ErrListIncomplete", ErrListIncomplete, KeepPreSendAbort},
+	{"ErrFilesIncomplete", ErrFilesIncomplete, KeepPreSendRefused},
+	{"errKeepUnusable", errKeepUnusable, KeepPreSendRefused},
 	{"ErrPending", ErrPending, KeepPreSendAbort},
 	{"ErrPlayCacheDeferred", ErrPlayCacheDeferred, KeepPreSendAbort},
 	{"ErrProviderMediaRefused", ErrProviderMediaRefused, KeepPreSendAbort},

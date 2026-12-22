@@ -154,7 +154,7 @@ func TestKeepFilesDebridLinkDetail(t *testing.T) {
 		{"file progress a string", `"status":100,` + fmt.Sprintf(file, `"x"`), 1, "", nil},
 		{"name a number", `"status":100,"name":5,` + fmt.Sprintf(file, "100"), 1, "", nil},
 		{"moving", `"status":4,"downloadPercent":50,` + fmt.Sprintf(file, "50"), 0, "", ErrListIncomplete},
-		{"zip", `"status":100,"isZip":true,` + fmt.Sprintf(file, "100"), 0, "", ErrListIncomplete},
+		{"zip", `"status":100,"isZip":true,` + fmt.Sprintf(file, "100"), 0, "", ErrFilesIncomplete},
 		{"zip unreadable", `"status":100,"isZip":"x",` + fmt.Sprintf(file, "100"), 0, "", ErrListIncomplete},
 		{"gone", "", 0, "", ErrGone},
 		{"refused", "refused", 0, "", ErrAuth},

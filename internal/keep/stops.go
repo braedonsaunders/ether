@@ -127,6 +127,16 @@ func (d Dispatch) lastTurn() bool {
 	return d.State == DispatchResumeReady && d.waited(d.UpdatedAt)
 }
 
+// unlisted is how d ends at a reading that shows its item finished with an
+// incomplete file list, "" when it is read again: StopLimit after the send,
+// once such a list was seen StopRepeat before.
+func (d Dispatch) unlisted(at time.Time) string {
+	if d.State == DispatchUnlisted && d.waited(at) && !at.Before(d.UpdatedAt.Add(StopRepeat)) {
+		return attemptFailed
+	}
+	return ""
+}
+
 // unselected is how d ends at a reading that shows its item still waiting
 // for the file selection, "" when it goes on waiting for it.
 //

@@ -74,6 +74,7 @@ const (
 	DispatchSelecting   = "selecting"    // the item is known; a file selection may have left
 	DispatchResumeReady = "resume-ready" // a fresh reading proved a selection is still needed and handed it back to the job
 	DispatchPending     = "pending"      // our item is on the account, not yet usable
+	DispatchUnlisted    = "unlisted"     // our item has finished; its file list has been incomplete since UpdatedAt
 )
 
 const (
@@ -792,8 +793,12 @@ var ErrUncheckable = errors.New("keep: the open add cannot be checked")
 // resume. The job waits on it as downloading. Every guard on a job's open
 // add asks this one question.
 func (d Dispatch) Downloading(job int64) bool {
-	return !d.Unreadable && d.JobID == job && (d.State == DispatchPending || d.State == DispatchSelecting || d.State == DispatchResumeReady)
+	return !d.Unreadable && d.JobID == job && (d.Followed() || d.State == DispatchSelecting || d.State == DispatchResumeReady)
 }
+
+// Followed reports that d's item needs nothing more from Keep than to be
+// read: it downloads, or has finished and is bound once its files are known.
+func (d Dispatch) Followed() bool { return d.State == DispatchPending || d.State == DispatchUnlisted }
 
 // Stamped reports whether d decodes and has its authorization time: what
 // reconciliation needs to know when a reading can decide. Without it the

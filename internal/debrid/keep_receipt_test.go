@@ -262,7 +262,7 @@ func TestKeepEpisodeChooser(t *testing.T) {
 
 // Files Keep's chooser refuses prove the item holds other content, at the
 // add and at a selection resumed later: the add failed and there is no
-// selection to wait for. An empty list proves nothing: the selection waits.
+// selection to wait for. An incomplete list proves nothing: the selection waits.
 func TestKeepChoiceRefusal(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
@@ -273,6 +273,7 @@ func TestKeepChoiceRefusal(t *testing.T) {
 		{"other files", []string{"/Show.S01E05.mkv", "/Show.S01E06.mkv"}, "", ""},
 		{"the add's own file is not in it", []string{"/Show.S01E01.mkv", "/Show.S01E02.mkv"}, "Show.S01E02.PROPER.mkv", ""},
 		{"no file listed", nil, "", "no selectable file"},
+		{"a file without a name", []string{"/Show.S01E05.mkv", ""}, "", "no selectable file"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rel := keepEpisode()

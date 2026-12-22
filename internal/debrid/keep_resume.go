@@ -148,7 +148,7 @@ func keepChoiceRefused(files []File, err error) error {
 	switch {
 	case errors.Is(err, ErrBlockedFile):
 		return err
-	case len(files) == 0:
+	case keepUnlisted(files):
 		return errKeepNoSelection
 	}
 	return errKeepNotChosen

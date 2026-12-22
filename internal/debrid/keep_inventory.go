@@ -387,17 +387,29 @@ func keepAddressable(p Provider, id string) bool {
 func keepFiles(ctx context.Context, p Provider, hash, id string) ([]KeepFile, error) {
 	ctx, whole := withKeepWhole(ctx)
 	files, err := keepFileList(ctx, p, hash, id)
+	if (err == nil || errors.Is(err, ErrFilesIncomplete)) && !whole.complete() {
+		return nil, ErrListIncomplete
+	}
 	if err != nil {
 		return nil, err
 	}
-	if !whole.complete() || len(files) == 0 || len(files) > keepListMax {
-		return nil, ErrListIncomplete
+	if keepUnlisted(files) {
+		return nil, ErrFilesIncomplete
 	}
+	if len(files) > keepListMax {
+		return keepNoFile(), nil
+	}
+	_, torbox := p.(*torBox)
 	out := make([]KeepFile, 0, len(files))
 	for _, f := range files {
 		path, ok := keepListPath(f.Path)
 		if !ok {
-			return nil, ErrListIncomplete
+			return keepNoFile(), nil // as keepList says at the add
+		}
+		if torbox && !f.selected {
+			// An archive. Keep binds no file out of one, and its chooser takes
+			// none without a size.
+			f.Size = 0
 		}
 		out = append(out, KeepFile{path, f.Size, f.selected})
 	}
@@ -529,10 +541,13 @@ func keepFileList(ctx context.Context, p Provider, hash, id string) ([]File, err
 		if err != nil {
 			return nil, err
 		}
-		if !strings.EqualFold(r.Row.HashString, hash) || r.Row.IsZip || r.State != ObservedFinished {
+		if !strings.EqualFold(r.Row.HashString, hash) || r.State != ObservedFinished {
 			return nil, ErrListIncomplete
 		}
-		rows, err := keepRows(r.Row.Files, func(f *keepDLFile) bool { return f.Name != "" })
+		if r.Row.IsZip {
+			return nil, ErrFilesIncomplete
+		}
+		rows, err := keepFileRows(r.Row.Files, func(f *keepDLFile) string { return f.Name })
 		if err != nil {
 			return nil, err
 		}
@@ -554,6 +569,26 @@ func keepFileList(ctx context.Context, p Provider, hash, id string) ([]File, err
 	}
 	return files, err
 }
+
+// ErrFilesIncomplete: a whole answer about an item that has finished, in the
+// provider's own form, names no usable file list: no file, one without a
+// name, fewer links than files selected, or one archive. It says nothing of
+// the files, so they are asked for again. Everything else, an answer in part
+// (withKeepWhole), in another form or with a null list, a refusal or an error, is
+// a read that failed: ErrListIncomplete, or its own error.
+var ErrFilesIncomplete = fmt.Errorf("debrid: the item's files are not listed in full: %w", ErrListIncomplete)
+
+// keepUnlisted reports a file list that is not complete: it has no file, or
+// one without a name.
+func keepUnlisted(files []File) bool {
+	return len(files) == 0 || slices.ContainsFunc(files, func(f File) bool { return f.Path == "" })
+}
+
+// keepNoFile stands for the files of a finished item that Keep can never use:
+// the provider serves them as one archive, or their list cannot be recorded.
+// KeepChoose takes no file without a size, whatever the target names, so the
+// item is unusable and not merely unread.
+func keepNoFile() []KeepFile { return []KeepFile{{Path: "archive.zip", Selected: true}} }
 
 // keepPath is a file path as Keep's inventory normalizes it.
 func keepPath(p string) string {
@@ -628,8 +663,8 @@ func keepChoose(files []File, rel core.Release, t *core.Title, seasons []int) (F
 		target.AbsoluteEpisode = t.AbsoluteEpisode
 	}
 	rel = core.Release{Name: rel.Name, Target: &target}
-	if len(files) == 0 {
-		return File{}, ErrListIncomplete
+	if keepUnlisted(files) {
+		return File{}, ErrFilesIncomplete
 	}
 	list, ok := keepList(files)
 	if !ok {

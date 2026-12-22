@@ -944,11 +944,12 @@ func (p *realDebrid) acquire(ctx context.Context, req AcquireRequest) (_ *Acquir
 			return nil, errKeepSelectOwner
 		}
 		if chosen, err = req.Choose(rdFiles(info)); err != nil {
-			if keepUndecided(ctx, err) {
+			undecided := keepUndecided(ctx, err)
+			if undecided && !errors.Is(err, ErrFilesIncomplete) {
 				return nil, err
 			}
 			keepSelectionStopped(ctx, id, keepChoiceRefused(rdFiles(info), err))
-			if !acquireCancelled(ctx, err) {
+			if !undecided && !acquireCancelled(ctx, err) {
 				cleanup(reasonFailedTrial)
 			}
 			return nil, err

@@ -277,6 +277,8 @@ func (s *Store) SettleDispatch(ctx context.Context, by Settler, in Settlement, n
 					ended = attemptFailed
 				}
 			}
+		case dec.Action == DispatchFollow && in.Reading.Item == ItemUnlisted:
+			ended = d.unlisted(at)
 		case j.active() && dec.Ours && in.Reading.Item == ItemSelect && (dec.Action == DispatchFollow || dec.Action == DispatchResume):
 			ended = d.unselected(j, in, can, at)
 			switch {
@@ -414,6 +416,8 @@ func (s *Store) SettleDispatch(ctx context.Context, by Settler, in Settlement, n
 			}
 			if out.SelectionStopped != "" && out.SelectionStopped != StopAddsOff {
 				state = DispatchSelecting
+			} else if dec.Action == DispatchFollow && in.Reading.Item == ItemUnlisted {
+				state = DispatchUnlisted
 			} else if dec.Action == DispatchFollow {
 				state = DispatchPending
 			} else if dec.Action == DispatchResume {
@@ -429,8 +433,8 @@ func (s *Store) SettleDispatch(ctx context.Context, by Settler, in Settlement, n
 				// Its backoff runs from updated_at (settleRules).
 				updated = d.UpdatedAt
 			}
-			if d.State == state && state == DispatchResumeReady && !last {
-				updated = d.UpdatedAt // since when (lastTurn)
+			if d.State == state && (state == DispatchUnlisted || state == DispatchResumeReady && !last) {
+				updated = d.UpdatedAt // since when (unlisted, lastTurn)
 			}
 			err = changed(tx.ExecContext(ctx, settleMoveSQL, state, item, queue, ms(dec.ReadAt), ms(updated), d.ID))
 			if err == nil && in.Reading.State == ReadLookup && item != d.ItemID && d.SelectCount > 0 && d.SelectCount < MaxSelections {
@@ -463,7 +467,7 @@ func (s *Store) SettleDispatch(ctx context.Context, by Settler, in Settlement, n
 					if n.Status == JobParked {
 						n.WaitUntil = at
 					}
-				case j.SelectionStop != "" && dec.Action == DispatchFollow && in.Reading.Item == ItemTransfer:
+				case j.SelectionStop != "" && dec.Action == DispatchFollow && (in.Reading.Item == ItemTransfer || in.Reading.Item == ItemUnlisted):
 					// The owner may have selected the files at the provider.
 					n.SetSelectionStop("")
 					n.Park, n.WaitUntil = "", out.ReadAt

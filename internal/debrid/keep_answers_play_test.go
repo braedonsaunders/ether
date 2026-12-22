@@ -119,6 +119,16 @@ func TestKeepAnswersLeavePlayAlone(t *testing.T) {
 		}
 	}
 	none := func(_, body string) string { return body }
+	// The item has finished, and its files are not listed in full.
+	unlisted := func(path, was string, answers ...func(string, string) string) func(string, string) string {
+		return func(at, body string) string {
+			for _, answer := range append(answers, status(path, was, "")) {
+				body = answer(at, body)
+			}
+			return body
+		}
+	}
+	tbReady := status("/torrents/mylist", `"download_present":false`, `"download_present":true,"download_finished":true`)
 	for _, r := range []struct {
 		kind, name string
 		answer     func(path, body string) string
@@ -142,8 +152,14 @@ func TestKeepAnswersLeavePlayAlone(t *testing.T) {
 		{kind: "alldebrid", name: "processing failed", answer: adRefuses("MAGNET_PROCESSING_FAILED")},
 		{kind: "alldebrid", name: "no metadata", answer: adRefuses("MAGNET_CANT_BOOTSTRAP")},
 		{kind: "alldebrid", name: "too long for metadata", answer: adRefuses("MAGNET_TOOK_TOO_LONG")},
+		{kind: "alldebrid", name: "ready, no file", answer: unlisted("/v4/magnet/files", `{"n":"Film.mkv","s":2000000000,"l":"https://alldebrid.com/f/film"}`, adStatus("4"))},
+		{kind: "alldebrid", name: "ready, a file without a name", answer: unlisted("/v4/magnet/files", "Film.mkv", adStatus("4"))},
 		{kind: "torbox", name: "not ready", answer: none, trial: miss, download: miss},
+		{kind: "torbox", name: "ready, no file", answer: unlisted("/torrents/mylist", `{"id":1,"name":"Film.mkv","size":2000000000}`, tbReady)},
+		{kind: "torbox", name: "ready, a file without a name", answer: unlisted("/torrents/mylist", "Film.mkv", tbReady)},
 		{kind: "offcloud", name: "not ready", answer: none, trial: miss, download: miss},
+		{kind: "offcloud", name: "ready, no file", answer: unlisted("/cloud/explore/77", `{"id":"1","path":"Film.mkv","size":2000000000,"url":"https://cdn.example/film"}`, status("/cloud/status", "downloading", "downloaded"))},
+		{kind: "offcloud", name: "ready, a file without a name", answer: unlisted("/cloud/explore/77", "Film.mkv", status("/cloud/status", "downloading", "downloaded"))},
 		{kind: "offcloud", name: "error", answer: status("/cloud/status", "downloading", "error")},
 		{kind: "offcloud", name: "canceled", answer: status("/cloud/status", "downloading", "canceled")},
 		{kind: "torrin", name: "not ready", answer: none, trial: miss, download: miss},

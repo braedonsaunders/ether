@@ -120,7 +120,7 @@ func (p *torBox) keepTorrent(ctx context.Context, id string, reply *apiReply) (*
 }
 
 func keepTBFiles(raw json.RawMessage) ([]tbFile, error) {
-	return keepRows(raw, func(f *tbFile) bool { return f.Name != "" })
+	return keepFileRows(raw, func(f *tbFile) string { return f.Name })
 }
 
 // keepQueueLimit is the explicit size of Keep's queue read, the page size

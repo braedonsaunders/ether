@@ -20,6 +20,9 @@ import (
 	"github.com/braedonsaunders/ether/internal/vault"
 )
 
+// zipped is the name of the one file of an item TorBox serves as an archive.
+const zipped = "Signal.S01E02.1080p.zip"
+
 // finishedItem answers kind's listing and detail reads with item 77, the
 // finished item of content rankedHash(0) holding only file name. listed
 // false leaves it out of the listing; a rival is item 88, finished content
@@ -46,7 +49,7 @@ func finishedItem(kind string, r *http.Request, name string, listed, rival bool)
 		if r.URL.Path == "/torrents/mylist" && q.Get("id") == "" {
 			return `{"success":true,"data":[` + rows(row+`}`) + `]}`, h
 		} else if r.URL.Path == "/torrents/mylist" {
-			return fmt.Sprintf(`{"success":true,"data":`+row+`,"files":[{"id":1,"name":"%s","size":1000000000}]}}`, id, hash, wanted), h
+			return fmt.Sprintf(`{"success":true,"data":`+row+`,"files":[{"id":1,"name":"%s","size":1000000000,"zipped":%t}]}}`, id, hash, wanted, wanted == zipped), h
 		}
 	case config.DebridRealDebrid:
 		if r.URL.Path == "/torrents" && (q.Get("page") == "" || q.Get("page") == "1") {
@@ -105,7 +108,10 @@ func TestFinishedAddDecidesItself(t *testing.T) {
 	}
 	for _, kind := range []string{config.DebridTorBox, config.DebridRealDebrid, config.DebridAllDebrid, config.DebridOffcloud} {
 		for _, picked := range []bool{false, true} {
-			for _, content := range []string{"usable", "unusable", "dead"} {
+			for _, content := range []string{"usable", "unusable", "dead", "zipped"} {
+				if content == "zipped" && kind != config.DebridTorBox {
+					continue
+				}
 				for _, tc := range cases {
 					if tc.hidden && (kind == config.DebridTorBox || kind == config.DebridOffcloud) {
 						// TorBox learns the item of a queue entry from the listing,
@@ -349,7 +355,9 @@ func finishedAdd(t *testing.T, kind string, picked bool, content string, rows []
 	var finished atomic.Bool
 	scripted := scriptedProvider(t, s, j, kind, "pending", &adds)
 	name := "Signal.S01E05.mkv"
-	if content != "unusable" {
+	if content == "zipped" {
+		name = zipped
+	} else if content != "unusable" {
 		name = "Signal.S01E02.mkv"
 	}
 	transport := providerTransport(func(r *http.Request) (*http.Response, error) {

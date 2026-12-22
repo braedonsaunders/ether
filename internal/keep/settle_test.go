@@ -29,6 +29,7 @@ var settleRows = map[string]Dispatch{
 	"charged":        {State: DispatchAuthorized, Charged: true},
 	"selected":       {State: DispatchSelecting, ItemID: "I1", SelectCount: 1, Charged: true},
 	"item recorded":  {State: DispatchPending, ItemID: "I1", Charged: true},
+	"unlisted":       {State: DispatchUnlisted, ItemID: "I1", Charged: true},
 	"queued":         {State: DispatchPending, QueueID: "Q1", Charged: true},
 	"selection only": {State: DispatchAuthorized, SelectCount: 1},
 	// A malformed row with no authorization time (settleRow leaves it zero).
@@ -445,11 +446,14 @@ func TestSettleDecisionRuling(t *testing.T) {
 		{"row item after a selection: resume", selected, Receipt{}, Claim{}, at(atSixty, ItemSelect, "I1"), DispatchDecision{Action: DispatchResume, Ours: true, ItemID: "I1"}},
 		{"row item without a selection: follow only", recorded, Receipt{}, Claim{}, at(atSixty, ItemSelect, "I1"), DispatchDecision{Action: DispatchFollow, Ours: true, ItemID: "I1"}},
 		{"row item transferring", recorded, Receipt{}, Claim{}, at(atSixty, ItemTransfer, "I1"), DispatchDecision{Action: DispatchFollow, Ours: true, ItemID: "I1"}},
+		{"row item finished, its files not listed in full", recorded, Receipt{}, Claim{}, at(atSixty, ItemUnlisted, "I1"), DispatchDecision{Action: DispatchFollow, Ours: true, ItemID: "I1"}},
 		{"row item failed", recorded, Receipt{}, Claim{}, at(atSixty, ItemFailed, "I1"), DispatchDecision{Action: DispatchClose}},
 		{"row item gone", recorded, Receipt{}, Claim{}, at(atSixty, ItemAbsent, ""), DispatchDecision{Action: DispatchClose}},
 		// The adoption reading: only the row's own pending, charged item.
 		{"adoption: usable, bound", recorded, Receipt{}, Claim{}, Reading{State: ReadAdoption, At: settleAuthorized.Add(time.Second), Item: ItemUsable, ItemID: "I1"}, DispatchDecision{Action: DispatchBind, Ours: true, ItemID: "I1"}},
 		{"adoption: proven unusable, closed as a failed add", recorded, Receipt{}, Claim{}, Reading{State: ReadAdoption, At: settleAuthorized.Add(time.Second), Item: ItemUnusable, ItemID: "I1"}, DispatchDecision{Action: DispatchClose}},
+		{"adoption: usable once its files are listed, bound", settleRow("unlisted"), Receipt{}, Claim{}, Reading{State: ReadAdoption, At: settleAuthorized.Add(time.Second), Item: ItemUsable, ItemID: "I1"}, DispatchDecision{Action: DispatchBind, Ours: true, ItemID: "I1"}},
+		{"adoption: unusable once its files are listed, closed", settleRow("unlisted"), Receipt{}, Claim{}, Reading{State: ReadAdoption, At: settleAuthorized.Add(time.Second), Item: ItemUnusable, ItemID: "I1"}, DispatchDecision{Action: DispatchClose}},
 		{"adoption: another item unusable, wait", recorded, Receipt{}, Claim{}, Reading{State: ReadAdoption, At: settleAuthorized.Add(time.Second), Item: ItemUnusable, ItemID: "I2"}, DispatchDecision{Action: DispatchWait}},
 		{"adoption: unusable on a row not charged, wait", notCharged, Receipt{}, Claim{}, Reading{State: ReadAdoption, At: settleAuthorized.Add(time.Second), Item: ItemUnusable, ItemID: "I1"}, DispatchDecision{Action: DispatchWait}},
 		{"adoption: unusable on a selecting row, closed", selecting, Receipt{}, Claim{}, Reading{State: ReadAdoption, At: settleAuthorized.Add(time.Second), Item: ItemUnusable, ItemID: "I1"}, DispatchDecision{Action: DispatchClose}},

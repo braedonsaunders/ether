@@ -115,6 +115,9 @@ const (
 	// recorded as dead, whatever the item's state (ReadLookup too). It ends
 	// the add as a definite failure at its answer does.
 	ItemUnusable
+	// ItemUnlisted: finished, and the provider answered without a complete
+	// list of its files. A read that failed is not this.
+	ItemUnlisted
 )
 
 // Reading is one fresh account reading taken for the dispatch.
@@ -277,7 +280,7 @@ func SettleDecision(d Dispatch, r Receipt, c Claim, read Reading) DispatchDecisi
 	if read.State == ReadAdoption {
 		// Other content, or no selection left, also ends an add still
 		// waiting for its selection.
-		due := d.State == DispatchPending || (d.State == DispatchResumeReady || d.State == DispatchSelecting) && read.Item == ItemUnusable
+		due := d.Followed() || (d.State == DispatchResumeReady || d.State == DispatchSelecting) && read.Item == ItemUnusable
 		if r != (Receipt{}) || !due || !d.Charged || d.ItemID == "" || read.ItemID != d.ItemID ||
 			!stamped(ms(d.AuthorizedAt)) || ms(read.At) < ms(d.AuthorizedAt) {
 			return DispatchDecision{Action: DispatchWait}
@@ -334,7 +337,7 @@ func SettleDecision(d Dispatch, r Receipt, c Claim, read Reading) DispatchDecisi
 	case read.Item == ItemUsable:
 		return on(DispatchBind, charge, read.ItemID, "")
 	case read.Item == ItemAbsent:
-	case read.Item == ItemTransfer || read.Item == ItemSelect && link < LinkSelect:
+	case read.Item == ItemTransfer || read.Item == ItemUnlisted || read.Item == ItemSelect && link < LinkSelect:
 		return on(DispatchFollow, charge, read.ItemID, read.QueueID)
 	case read.Item == ItemSelect:
 		return on(DispatchResume, charge, read.ItemID, "")

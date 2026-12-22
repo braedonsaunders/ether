@@ -32,7 +32,7 @@ func keepAdded(ctx context.Context, p Provider, read func(context.Context, *apiR
 	var reply apiReply
 	err := read(ctx, &reply)
 	switch {
-	case err != nil && !keepDefinite(err):
+	case err != nil && !keepDefinite(err) && !errors.Is(err, ErrFilesIncomplete):
 		return err
 	case !whole.complete():
 		return ErrListIncomplete
@@ -103,6 +103,9 @@ func (p *realDebrid) addedInfo(ctx context.Context, id, hash string) (info *rdIn
 		switch r.State {
 		case ObservedAwaitSelection:
 			info.Files, err = keepRDFileRows(r.Row.Files)
+			if errors.Is(err, ErrFilesIncomplete) {
+				err = nil // the choice of a file says so, and the selection stops
+			}
 		case ObservedFinished:
 			info.Files, info.Links, err = keepRDLinked(r.Row.Files, r.Row.Links)
 		}

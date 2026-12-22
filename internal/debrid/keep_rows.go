@@ -116,10 +116,14 @@ func keepRDFiles(files, links json.RawMessage) ([]File, error) {
 
 // errKeepUnusable: the answer was read whole, and its selected files have no
 // link each: the item was made as one archive. No file of it can be opened.
-var errKeepUnusable = fmt.Errorf("debrid: the item has no link for each of its files: %w", ErrListIncomplete)
+var errKeepUnusable = fmt.Errorf("debrid: the item has no link for each of its files: %w", ErrFilesIncomplete)
 
 func keepRDFileRows(raw json.RawMessage) ([]rdFile, error) {
-	return keepRows(raw, func(f *rdFile) bool { return f.ID > 0 && f.Path != "" })
+	rows, err := keepFileRows(raw, func(f *rdFile) string { return f.Path })
+	if err == nil && slices.ContainsFunc(rows, func(f rdFile) bool { return f.ID <= 0 }) {
+		return nil, ErrListIncomplete
+	}
+	return rows, err
 }
 
 func keepRDLinked(files, links json.RawMessage) ([]rdFile, []string, error) {
@@ -141,12 +145,22 @@ func keepRDLinked(files, links json.RawMessage) ([]rdFile, []string, error) {
 		}
 	}
 	if n == 0 {
-		return nil, nil, ErrListIncomplete
+		return nil, nil, ErrFilesIncomplete
 	}
 	if n != len(linked) || n != len(seen) {
 		return nil, nil, errKeepUnusable
 	}
 	return rows, linked, nil
+}
+
+// keepFileRows is keepRows for the files of an item. A whole list with no
+// file, or with one that has no name, is there and of no use yet.
+func keepFileRows[T any](raw json.RawMessage, name func(*T) string) ([]T, error) {
+	rows, err := keepRows(raw, func(*T) bool { return true })
+	if err == nil && (len(rows) == 0 || slices.ContainsFunc(rows, func(r T) bool { return name(&r) == "" })) {
+		return nil, ErrFilesIncomplete
+	}
+	return rows, err
 }
 
 type keepADNode struct {
@@ -164,10 +178,13 @@ func keepADFiles(out []File, prefix string, raw json.RawMessage, depth int) ([]F
 	if depth > 16 {
 		return nil, ErrListIncomplete
 	}
-	nodes, err := keepRows(raw, func(n *keepADNode) bool { return n.N != "" })
+	nodes, err := keepRows(raw, func(*keepADNode) bool { return true })
 	for _, n := range nodes {
 		if err != nil {
 			return nil, err
+		}
+		if n.N == "" {
+			return nil, ErrFilesIncomplete
 		}
 		name := path.Join(prefix, n.N)
 		if n.L == "" && n.S == nil {
@@ -212,7 +229,7 @@ func (p *offcloud) keepExplore(ctx context.Context, id string, reply *apiReply) 
 		}
 		raw = wrap.Files
 	}
-	rows, err := keepRows(raw, func(f *ocFile) bool { return f.Path+f.Name != "" })
+	rows, err := keepFileRows(raw, func(f *ocFile) string { return f.Path + f.Name })
 	if err != nil {
 		return nil, err
 	}
@@ -231,7 +248,7 @@ func keepTorrinFiles(body []byte) ([]File, error) {
 	if json.Unmarshal(body, &wrap) != nil {
 		return nil, ErrListIncomplete
 	}
-	rows, err := keepRows(wrap.Streams, func(s *torrinStream) bool { return s.Name != "" })
+	rows, err := keepFileRows(wrap.Streams, func(s *torrinStream) string { return s.Name })
 	if err != nil {
 		return nil, err
 	}

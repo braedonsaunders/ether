@@ -260,7 +260,7 @@ func sooner(a, b time.Time) time.Time {
 // reconciliation follows it. A search can neither hide the item nor put
 // another release in its place.
 func (p *pass) ownAdd(ctx context.Context, j keep.Job, o keep.Dispatch, prior Resume, picked bool, now time.Time) (decision, bool) {
-	if o.JobID != j.ID || o.State != keep.DispatchPending || !o.Charged || o.ItemID == "" || p.Claim == nil || picked && !prior.dispatched(o) {
+	if o.JobID != j.ID || !o.Followed() || !o.Charged || o.ItemID == "" || p.Claim == nil || picked && !prior.dispatched(o) {
 		return decision{}, false
 	}
 	rel := core.Release{Protocol: core.ProtocolTorrent, ID: o.ReleaseID, Name: o.ReleaseName, Size: o.ReleaseSize, InfoHash: o.ContentKey, Private: o.Private}
@@ -342,6 +342,9 @@ func (p *pass) send(ctx context.Context, j keep.Job, t *core.Title, a debrid.Kee
 	var row keep.Dispatch
 	private := rel.Private || core.PrivateHashSeen(rel.InfoHash)
 	content := func(ctx context.Context) (debrid.KeepContent, error) {
+		if p.unlisted[keep.OpenContent{ContentKey: rel.InfoHash, AccountFP: a.Fingerprint}] {
+			return debrid.KeepContent{}, debrid.ErrFilesIncomplete
+		}
 		_, c, err := p.known(ctx, rel.InfoHash, rel.ID)
 		return c, err
 	}
@@ -601,7 +604,7 @@ func (p *pass) adopt(ctx context.Context, j keep.Job, d *decision) (*keep.Settle
 			return (o.AccountFP == "" || r.AccountFP == o.AccountFP) && (o.ContentKey == "" || o.ContentKey == d.hold.ContentKey) && (o.ItemID == "" || o.ItemID == r.ItemID)
 		}
 		i := slices.IndexFunc(d.routes, func(r keep.Route) bool { return mine(r) && r.ProviderID == o.ProviderID })
-		if i >= 0 && !o.Unreadable && o.State == keep.DispatchPending && o.Charged && o.ItemID != "" {
+		if i >= 0 && !o.Unreadable && o.Followed() && o.Charged && o.ItemID != "" {
 			return p.settleOwn(ctx, j, *d, o, d.routes[i])
 		}
 		copies = slices.DeleteFunc(slices.Clone(copies), mine)

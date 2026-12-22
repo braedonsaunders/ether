@@ -80,6 +80,9 @@ type pass struct {
 	// describes a payload during the run reads it (descriptor).
 	bound string
 	own   *keep.Dispatch // this job's open add; per run
+	// unlisted is what an account holds only as a finished item whose files
+	// are not known: an add there could only name that item; per run.
+	unlisted map[keep.OpenContent]bool
 }
 
 // Resume carries source identity across a wait. Next advances through the
@@ -257,7 +260,7 @@ func (p *pass) Run(ctx context.Context, j keep.Job) (out runner.Result) {
 	if !current(p.accounts) {
 		*p = *p.newPass()
 	}
-	p.own = own // a new pass knows the job's own add too
+	p.own, p.unlisted = own, map[keep.OpenContent]bool{} // a new pass knows the job's own add too
 	// Picking the copy the title is bound to republishes that hold as it
 	// is (descriptor), on every path of this run.
 	p.bound = ""
@@ -840,6 +843,13 @@ func (p *pass) torrent(ctx context.Context, t *core.Title, r core.Release, b *pr
 			files, err := p.files(ctx, a, hash, it.ID, b)
 			if b.exhausted || b.invalid {
 				break
+			}
+			if errors.Is(err, debrid.ErrFilesIncomplete) {
+				// Only an open add waits for the files of its finished item.
+				// Here such an item does not hold the title, and it matches
+				// once its files are known.
+				p.unlisted[keep.OpenContent{ContentKey: hash, AccountFP: a.Fingerprint}] = true
+				continue
 			}
 			if err != nil {
 				b.detailFailed = true

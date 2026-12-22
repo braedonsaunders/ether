@@ -732,8 +732,11 @@ func (t *keepTicket) receipt(r KeepReceipt, p Payload, err error, stopped bool) 
 	// Pending only as the add answers the caller: an answer turned into
 	// another (a private torrent that can never download, a Play that took
 	// the hash over) is not pending.
+	// An item that has finished is pending too while its files are not
+	// known: its id is recorded, and it is read again.
 	_, queued := pendingQueue(err)
-	pendingNow := pendingTorrent(err) != "" || queued
+	unlisted := errors.Is(err, ErrFilesIncomplete)
+	pendingNow := pendingTorrent(err) != "" || queued || r.ItemID != "" && stop == "" && unlisted
 	known := r.ItemID != "" || r.QueueID != ""
 	switch {
 	case err == nil && r.Sent:
@@ -754,7 +757,7 @@ func (t *keepTicket) receipt(r KeepReceipt, p Payload, err error, stopped bool) 
 		// A queue entry this add made starts on its own: it is followed
 		// until it binds or is gone, never settled as nothing made.
 		r.Outcome = KeepPending
-	case known && keepDefinite(err):
+	case known && (keepDefinite(err) || stop != "" && unlisted):
 		r.Outcome = KeepFailed
 	default:
 		r.Outcome = KeepUncertain

@@ -277,7 +277,11 @@ func Reduce(d keep.Dispatch, ev Evidence) keep.Settlement {
 		f.item = keep.ItemUsable
 		// Another add's item closes this one; the matcher reads its files.
 		if !f.stranger && (ev.Verified == "" || ev.Verified != f.id) {
-			f.verdict = unknown
+			if errors.Is(ev.DetailErr, debrid.ErrFilesIncomplete) {
+				f.item = keep.ItemUnlisted
+			} else {
+				f.verdict = unknown
+			}
 		}
 	}
 	in.Reading.At = f.at

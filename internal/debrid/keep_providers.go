@@ -220,6 +220,9 @@ func (p *allDebrid) keepMagnetFiles(ctx context.Context, id, expectedHash string
 		return nil, ErrListIncomplete
 	}
 	items, err := keepRows(wrap.Magnets, func(m *item) bool { return m.ID != "" })
+	if err == nil && len(items) == 0 {
+		return nil, ErrFilesIncomplete
+	}
 	if err != nil || len(items) != 1 {
 		return nil, ErrListIncomplete
 	}
