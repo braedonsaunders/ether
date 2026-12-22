@@ -13,6 +13,7 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/discovery"
@@ -33,6 +34,28 @@ var (
 	pmsLogoPathRe  = regexp.MustCompile(`^/library/metadata/[^/?#]+/clearLogo/[^/?#]+$`)
 )
 
+func startDiscoveryWorker(t *testing.T, d *discovery.Features) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		d.Run(ctx)
+	}()
+	t.Cleanup(func() { cancel(); <-done })
+}
+
+func awaitDiscoveryArtwork(t *testing.T, d *discovery.Features, title *core.Title, locale string) {
+	t.Helper()
+	for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); {
+		if d.CachedLocalized(title, locale) != nil {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatalf("localized artwork for %s did not become available", locale)
+}
+
 func TestPhotoTranscodeDiscoveryArtwork(t *testing.T) {
 	f := newFixture()
 	defer f.srv.Close()
@@ -50,13 +73,16 @@ func TestPhotoTranscodeDiscoveryArtwork(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	f.srv.setDiscovery((&discovery.Features{Overlays: ov, Localize: func(_ context.Context, title *core.Title, lang string) (*core.Title, error) {
+	d := &discovery.Features{Overlays: ov, Localize: func(_ context.Context, title *core.Title, lang string) (*core.Title, error) {
 		localized := *title
 		localized.PosterPath = "/" + lang + "-poster.jpg"
 		localized.BackdropPath = "/" + lang + "-backdrop.jpg"
 		localized.LogoPath = "/" + lang + "-logo.jpg"
 		return &localized, nil
-	}}).Frontend())
+	}}
+	f.srv.setDiscovery(d.Frontend())
+	startDiscoveryWorker(t, d)
+	awaitDiscoveryArtwork(t, d, &title, "fr-CA")
 	pr := &Request{User: &ownerUser, Language: "fr-CA"}
 	md := f.srv.metadata(ctx, pr, &title, renderOpts{})
 	if !pmsThumbPathRe.MatchString(md.Thumb) {
@@ -130,6 +156,7 @@ func TestPhotoTranscodeDiscoveryArtwork(t *testing.T) {
 	}
 	// Different languages (including empty) emit distinct PMS tokens.
 	emptyLang := f.srv.metadata(ctx, &Request{User: &ownerUser}, &title, renderOpts{})
+	awaitDiscoveryArtwork(t, d, &title, "en")
 	enLang := f.srv.metadata(ctx, &Request{User: &ownerUser, Language: "en"}, &title, renderOpts{})
 	if !pmsThumbPathRe.MatchString(emptyLang.Thumb) || emptyLang.Thumb == enLang.Thumb || enLang.Thumb == updated.Thumb {
 		t.Fatalf("language tokens collided: empty=%q en=%q frCA=%q", emptyLang.Thumb, enLang.Thumb, updated.Thumb)

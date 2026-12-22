@@ -11,6 +11,7 @@ import (
 type DiscoveryArtworkSelection struct {
 	Title                                       *core.Title
 	Enabled                                     bool
+	LocalizationPending                         bool
 	BackdropPath                                string
 	PinnedChildPath                             string
 	BackdropPinned                              bool

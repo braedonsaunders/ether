@@ -174,3 +174,81 @@ func TestStudioPageGrantAndMetadataSurviveTitleHydration(t *testing.T) {
 		})
 	}
 }
+
+func TestPageGrantWaitsForLocalizedArtwork(t *testing.T) {
+	ctx := t.Context()
+	dsn, _ := store.NewTestPostgresTarget(t)
+	t.Setenv(config.DatabaseURLEnv, dsn)
+	a := setupTestAppOwner(t)
+	owner, err := a.users.Owner(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := core.MovieKey(1234)
+	if _, err := a.db.ExecContext(ctx, `INSERT INTO catalog_titles(key,type,title,poster,browsable,released_ts)
+		VALUES(?,'movie','Grant fixture','/server-poster.jpg',1,978307200)`, key); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.overlays.SaveSettings(ctx, overlays.Settings{Enabled: true, Localize: true}); err != nil {
+		t.Fatal(err)
+	}
+	features := &discovery.Features{Overlays: a.overlays, Localize: func(_ context.Context, title *core.Title, _ string) (*core.Title, error) {
+		localized := *title
+		localized.PosterPath = "/fr-poster.jpg"
+		return &localized, nil
+	}}
+	source := *a.artwork
+	source.Discovery = features.Frontend()
+	exp, err := a.newSurfaceExperience("vela", &source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	grants, err := identity.NewGrants(a.db, a.users, time.Hour, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	device := core.Device{ID: "localized-grant", Language: "fr"}
+	credential, err := grants.Issue(ctx, owner.ID, nil, "vela", device)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer, err := identity.NewArtworkImageGrantService(a.db, "vela", grants, func() frontend.Experience { return exp }, &source, time.Minute, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer.SetImageKey([]byte("localized-page-test"))
+	sign := func() []frontend.ImageBatchItem {
+		t.Helper()
+		page, err := signer.SignPage(ctx, frontend.ImagePageRequest{Credential: credential, Device: device, Titles: []core.Title{{Key: key}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return page
+	}
+	if pending := sign(); len(pending) != 0 {
+		t.Fatalf("queued localization issued a fallback grant: %+v", pending)
+	}
+	work, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		features.Run(work)
+	}()
+	t.Cleanup(func() { cancel(); <-done })
+	var page []frontend.ImageBatchItem
+	for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); {
+		page = sign()
+		if len(page) != 0 {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if len(page) != 1 || len(page[0].Images) != 1 || page[0].Images[0].Secret == "" {
+		t.Fatalf("localized artwork never received a grant: %+v", page)
+	}
+	reopened := sign()
+	if len(reopened) != 1 || len(reopened[0].Images) != 1 ||
+		reopened[0].Images[0].Secret != page[0].Images[0].Secret {
+		t.Fatalf("localized grant changed on reopen: %+v", reopened)
+	}
+}

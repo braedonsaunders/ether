@@ -447,6 +447,9 @@ func (a Source) entriesForPageViewer(ctx context.Context, req frontend.ArtworkRe
 				ctx = s.Discovery.WithArtworkCredits(ctx, title)
 			}
 			selected = s.Discovery.SelectArtwork(ctx, req.Viewer, title, req.Device.Language)
+			if selected.LocalizationPending {
+				return nil, false, nil
+			}
 		}
 	}
 	addOwner := func(kind, slot string) bool {
@@ -1090,12 +1093,15 @@ func (a Source) ListPage(ctx context.Context, viewer *core.Viewer, device core.D
 	var lookups []artworkMetadataLookup
 	for i := range titles {
 		req := frontend.ArtworkRequest{Viewer: viewer, Device: device, Item: titles[i].Key}
-		entries, _, err := a.entriesForPageViewer(frontend.WithArtworkTitle(ctx, &titles[i]), req, pageViewer)
+		entries, complete, err := a.entriesForPageViewer(frontend.WithArtworkTitle(ctx, &titles[i]), req, pageViewer)
 		if errors.Is(err, core.ErrNotFound) {
 			continue
 		}
 		if err != nil {
 			return nil, err
+		}
+		if !complete {
+			continue
 		}
 		listed = append(listed, listedTitle{idx: i, req: req, entries: entries})
 		if withMetadata && a.meta != nil {

@@ -22,18 +22,39 @@ func TestSharedArtworkDiscoveryIdentityAndBytesMatchPlex(t *testing.T) {
 	if err := ov.SaveSettings(ctx, overlays.Settings{Enabled: true, Localize: true}); err != nil {
 		t.Fatal(err)
 	}
-	f.srv.setDiscovery((&discovery.Features{Overlays: ov, Localize: func(_ context.Context, title *core.Title, lang string) (*core.Title, error) {
+	d := &discovery.Features{Overlays: ov, Localize: func(_ context.Context, title *core.Title, lang string) (*core.Title, error) {
 		cp := *title
 		cp.PosterPath = "/" + lang + "-poster.jpg"
 		return &cp, nil
-	}}).Frontend())
+	}}
+	f.srv.setDiscovery(d.Frontend())
 	req := frontend.ArtworkRequest{Viewer: &ownerUser, Item: fightClub.Key, Device: core.Device{Language: "fr"}}
 	source := (FrontendArtwork{Server: f.srv}).source()
-	images, _, err := source.List(ctx, req)
+	pageSource, ok := source.(interface {
+		ListPage(context.Context, *core.Viewer, core.Device, []core.Title) (map[core.RatingKey][]frontend.Image, error)
+	})
+	if !ok {
+		t.Fatal("missing shared page artwork source")
+	}
+	page, err := pageSource.ListPage(ctx, req.Viewer, req.Device, []core.Title{fightClub})
 	if err != nil {
 		t.Fatal(err)
 	}
-	md := f.srv.metadata(ctx, &Request{User: &ownerUser, Language: "fr"}, &fightClub, renderOpts{})
+	if images, ready := page[fightClub.Key]; ready {
+		t.Fatalf("pending artwork reached the page signer: %+v", images)
+	}
+	pr := &Request{User: &ownerUser, Language: "fr"}
+	if md := f.srv.metadata(ctx, pr, &fightClub, renderOpts{}); md.Thumb != "" || md.Art != "" || len(md.Image) != 0 {
+		t.Fatalf("pending artwork advertised fallback images: %+v", md)
+	}
+	startDiscoveryWorker(t, d)
+	awaitDiscoveryArtwork(t, d, &fightClub, "fr")
+	page, err = pageSource.ListPage(ctx, req.Viewer, req.Device, []core.Title{fightClub})
+	if err != nil {
+		t.Fatal(err)
+	}
+	images := page[fightClub.Key]
+	md := f.srv.metadata(ctx, pr, &fightClub, renderOpts{})
 	selected := f.srv.discovery().SelectArtwork(ctx, &ownerUser, &fightClub, "fr")
 	legacyIdentity := fmt.Sprintf("/library/metadata/%s/discoveryPoster/%s?lang=fr", fightClub.Key.String(), selected.PosterVersion)
 	sum := sha256.Sum256([]byte(fmt.Sprintf("%d\x00%d\x00%s\x00%s\x00%s\x00%s", ownerUser.ID, fightClub.Key, "fr", frontend.ImagePoster, legacyIdentity, "artwork-v1")))

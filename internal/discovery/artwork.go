@@ -6,6 +6,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/responseexpiry"
 )
 
 // ArtworkSelection contains shared selection facts; adapters own image URLs.
@@ -22,7 +23,12 @@ func (d *Features) SelectArtwork(ctx context.Context, viewer *core.User, t *core
 	out.PinnedChildPath = d.Overlays.PinnedChildArtworkPath(ctx, t)
 	out.ReleaseFrame = cfg.Enabled && cfg.StatusFrame != nil && cfg.StatusFrame.Enabled
 	if cfg.Enabled && (t.Type != core.TypeEpisode || cfg.BadgesOnEpisodes()) && cfg.Localize && d.Localize != nil && lang != "" {
-		if localized := d.CachedLocalized(t, lang); localized != nil {
+		if localized, pending := d.cachedLocalized(t, lang, true); pending {
+			out.LocalizationPending = true
+			// Retry this page shortly without advancing the shared Home epoch.
+			responseexpiry.Note(ctx, time.Now().Add(time.Second))
+			return out
+		} else if localized != nil {
 			out.Title = localized
 		}
 	}
@@ -66,11 +72,15 @@ func (d *Features) PrepareArtwork(ctx context.Context, viewer *core.User, t *cor
 	}
 	cfg, _ := d.Overlays.Settings(ctx)
 	if cfg.Enabled && (t.Type != core.TypeEpisode || cfg.BadgesOnEpisodes()) && cfg.Localize && d.Localize != nil {
-		bounded, cancel := context.WithTimeout(ctx, 2*time.Second)
-		v, err := d.Localize(bounded, t, lang)
-		cancel()
-		if err == nil && v != nil {
+		if v, _ := d.cachedLocalized(t, lang, false); v != nil {
 			t = v
+		} else {
+			bounded, cancel := context.WithTimeout(ctx, 2*time.Second)
+			v, err := d.Localize(bounded, t, lang)
+			cancel()
+			if err == nil && v != nil {
+				t = v
+			}
 		}
 	}
 	return t, d.Overlays.Version(ctx, viewer, t, lang), nil

@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
@@ -163,6 +164,16 @@ func (s *Server) decorateDiscoveryMetadata(ctx context.Context, pr *Request, t, 
 		return
 	}
 	selected := d.SelectArtwork(ctx, pr.User, t, pr.Language)
+	if selected.LocalizationPending {
+		m.Thumb, m.Art = "", ""
+		m.Image = slices.DeleteFunc(m.Image, func(image model.Image) bool {
+			switch image.Type {
+			case "coverPoster", "background", "clearLogo":
+				return true
+			}
+			return false
+		})
+	}
 	localized := selected.Title
 	if localized != nil && localized != t {
 		m.Title = localized.Title
@@ -230,7 +241,20 @@ func (s *Server) decorateDiscoveryMetadata(ctx context.Context, pr *Request, t, 
 				target = &frontend.Title{Key: showKey, Type: frontend.TypeShow}
 			}
 			showSelected := d.SelectArtwork(ctx, pr.User, target, pr.Language)
-			if showSelected.PosterVersion != "" {
+			if showSelected.LocalizationPending {
+				oldParent := m.ParentThumb
+				if t.Type == frontend.TypeEpisode {
+					oldParent, m.GrandparentThumb = m.GrandparentThumb, ""
+				} else {
+					m.ParentThumb = ""
+				}
+				if m.Thumb == oldParent {
+					m.Thumb = ""
+				}
+				m.Image = slices.DeleteFunc(m.Image, func(image model.Image) bool {
+					return image.Type == "coverPoster" && image.URL == oldParent
+				})
+			} else if showSelected.PosterVersion != "" {
 				showThumb := discoveryArtworkURL(showKey, "poster", showSelected.PosterVersion, pr.Language)
 				if t.Type == frontend.TypeEpisode {
 					m.GrandparentThumb = showThumb

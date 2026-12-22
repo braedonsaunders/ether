@@ -219,7 +219,11 @@ func (a *App) buildDiscovery() {
 		return tags
 	}})
 	a.closers = append(a.closers, a.ratings.CacheSettings(a.clusterNode()), a.overlays.CacheSettings(a.clusterNode()), a.overlays.Close)
-	a.discoveryFeatures = &discovery.Features{Watchlist: a.watchlist, Ratings: a.ratings, Overlays: a.overlays, Personal: a.discoveryPersonal, LLM: a.llm, Localize: a.localizedMetadata}
+	a.discoveryFeatures = &discovery.Features{
+		Watchlist: a.watchlist, Ratings: a.ratings, Overlays: a.overlays, Personal: a.discoveryPersonal,
+		LLM: a.llm, Localize: a.localizedMetadata,
+		CanLocalize: func(t *core.Title) bool { return a.catalog.TMDBConfigured() && hasTMDBArtwork(t) },
+	}
 	a.lang = langfeat.New(langfeat.Options{
 		Dir:           filepath.Join(a.localCacheRoot(), "langfeat"),
 		Gates:         a.languageGates,
