@@ -2,6 +2,8 @@ package stream
 
 import (
 	"context"
+	"maps"
+	"math"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -33,6 +35,11 @@ import (
 // share of the room the cache estimates (core.SegmentCacheRoom), split evenly
 // between playing sources holding a lead. A shorter lead leaves the ordinary
 // depth unchanged.
+//
+// While several sessions play one source, the loop fills whoever has the
+// least ready until all have ordinary depth, and only then extends the lead of
+// the one that read last (playShared). It then works in fixed ranges, which
+// another viewer's read does not stop.
 //
 // With the default streaming parallelism (usenet.readAheadParallel and
 // prefetchParallel left untouched) it fetches in batches (playAheadBatch):
@@ -87,6 +94,13 @@ const (
 	// playBackoff pauses a loop after a fetch error other than a missing
 	// article, so a broken provider is not hammered.
 	playBackoff = 10 * time.Second
+	// While several sessions play one source, one that has not read for
+	// playGone is not filled and does not count: a viewer who left without a
+	// word, or the device a viewer switched from. A read brings it back.
+	playGone = time.Minute
+	// playSharedExtension is the most one range past ordinary depth fetches
+	// then, so that the others wait little.
+	playSharedExtension = 16 << 20
 )
 
 type readAheadLead struct {
@@ -141,8 +155,11 @@ func (s *source) SetPlaybackRate(bytesPerSecond int64) {
 // the viewer is paused, and resumes filling when playback resumes.
 func (s *source) SetPlaybackPaused(paused bool) {
 	if paused {
-		s.playPaused.Store(true)
+		first := !s.playPaused.Swap(true)
 		s.mu.Lock()
+		if first {
+			s.playPausedAt = time.Now()
+		}
 		cancel := s.playPauseCancel
 		s.playPauseCancel = nil
 		s.raPending = false
@@ -161,8 +178,19 @@ func (s *source) SetPlaybackPaused(paused bool) {
 	now := time.Now()
 	s.lastRead.Store(now.UnixNano())
 	s.mu.Lock()
+	// The latest reader goes on. The others are as long ago as when the pause
+	// began, so a viewer who had left before does not come back.
+	var latest *cursor
 	for _, c := range s.cursors {
-		c.used = now
+		if latest == nil || c.used.After(latest.used) {
+			latest = c
+		}
+	}
+	for _, c := range s.cursors {
+		c.used = c.used.Add(now.Sub(s.playPausedAt))
+		if c == latest || c.used.After(now) {
+			c.used = now
+		}
 	}
 	s.mu.Unlock()
 	s.kickReadAhead()
@@ -254,9 +282,6 @@ func (s *source) playAheadLoop() {
 				return
 			}
 			if err != nil {
-				if debuggate.Enabled(s.ctx, s.e.log) {
-					s.e.log.Debug("playback read-ahead failed", "outcome", logredact.ErrorKind(err))
-				}
 				t := time.NewTimer(playBackoff)
 				select {
 				case <-s.ctx.Done():
@@ -284,11 +309,12 @@ func (s *source) playAheadLoop() {
 // there is no target any more, so a stalled article of the old position
 // does not keep the new one from being filled.
 func (s *source) playAheadBatch() (again bool, err error) {
-	c, from, to, ok := s.playPlan()
+	r, ok := s.playPlan()
 	if !ok {
 		return false, nil
 	}
-	to = min(to, from+playBatch)
+	r.to = min(r.to, r.from+playBatch)
+	c, from, to := r.c, r.from, r.to
 	parallel := max(1, min(s.e.prefetchParallel(), s.raLimit()/2))
 	batchCtx, cancel, ok := s.beginPlayAheadContext()
 	if !ok {
@@ -306,8 +332,8 @@ func (s *source) playAheadBatch() (again bool, err error) {
 			case <-batchCtx.Done():
 				return
 			case <-t.C:
-				if cur := s.playWindow().c; cur != c {
-					moved <- cur != nil
+				if w, ok := s.playWanted(r); !ok {
+					moved <- w.c != nil
 					cancel()
 					return
 				}
@@ -330,7 +356,7 @@ func (s *source) playAheadBatch() (again bool, err error) {
 		return false, nil
 	}
 	if err != nil && !isMissing(err) {
-		return false, err
+		return s.playFailed(r, err)
 	}
 	s.mu.Lock()
 	c.playNext = max(c.playNext, to)
@@ -368,10 +394,11 @@ type playSpan struct {
 //     it, the loop backs off, and coverage stops before that chunk so it is
 //     retried once providers recover.
 func (s *source) playAheadRun() (again bool, err error) {
-	c, from, _, ok := s.playPlan()
+	r, ok := s.playPlan()
 	if !ok {
 		return false, nil
 	}
+	c := r.c
 	runCtx, cancelRun, ok := s.beginPlayAheadContext()
 	if !ok {
 		return false, nil
@@ -407,15 +434,23 @@ func (s *source) playAheadRun() (again bool, err error) {
 	// chunks are no smaller, except at the end of the file, so a reader
 	// moving on does not dispatch a one-article chunk every re-plan.
 	minChunk := max(1, min(int64(playChunk), int64(playLowWater), s.playAheadBytes()/8))
-	next := from
+	if r.shared {
+		minChunk = 1 // its end is fixed
+	}
+	next := r.from
 	for {
-		cur, pfrom, pto, yielding := s.playTarget()
-		if cur == nil {
+		w, ok := s.playWanted(r)
+		if w.c == nil {
 			return false, s.ctx.Err()
 		}
-		if cur != c {
+		if !ok {
 			return true, nil
 		}
+		yielding := true
+		if !r.shared {
+			r.to, yielding = s.playExtend(w)
+		}
+		pfrom, pto := w.from, r.to
 		s.mu.Lock()
 		reader := c.next
 		s.mu.Unlock()
@@ -425,7 +460,7 @@ func (s *source) playAheadRun() (again bool, err error) {
 			if s.playPaused.Load() {
 				return false, nil
 			}
-			return false, failed
+			return s.playFailed(r, failed)
 		}
 		busy, pending := inflight, len(spans)
 		// Chunks the reader itself has read past no longer count.
@@ -520,11 +555,18 @@ func (s *source) playAheadFetchOpts(ctx context.Context, c *cursor, parallel int
 // playAheadBytes is the byte depth for one source: the configured media time
 // at the source's bitrate, within its share of the cache limit.
 func (s *source) playAheadBytes() int64 {
+	want, allowance := s.playDepth()
+	return min(want, allowance)
+}
+
+// playDepth returns the configured depth, and what the cache limit allows the
+// source in all.
+func (s *source) playDepth() (want, allowance int64) {
 	d, rate := s.e.playbackReadAhead(), s.playRate.Load()
 	if d <= 0 || rate <= 0 || s.e.cache == nil {
-		return 0
+		return 0, 0
 	}
-	want := int64(min(d.Seconds()*float64(rate), playMaxBytes))
+	want = int64(min(d.Seconds()*float64(rate), playMaxBytes))
 	var limit int64
 	switch cache := s.e.cache.(type) {
 	case interface{ PlaybackUsageLimit() int64 }:
@@ -532,12 +574,12 @@ func (s *source) playAheadBytes() int64 {
 	case core.SegmentCacheLimit:
 		limit = cache.UsageLimit()
 	default:
-		return want
+		return want, math.MaxInt64
 	}
-	if limit >= 0 {
-		want = min(want, limit/(playCacheShare*max(1, s.e.activePlayers())))
+	if limit < 0 {
+		return want, math.MaxInt64
 	}
-	return want
+	return want, limit / (playCacheShare * max(1, s.e.activePlayers()))
 }
 
 // activePlayers counts the sources sharing the read-ahead allowance: those
@@ -556,29 +598,133 @@ func (e *Engine) activePlayers() int64 {
 	return n
 }
 
+// playRange is what a batch or a rolling run fetches, for the viewer whose
+// window it was planned from.
+type playRange struct {
+	playWindow
+	to     int64
+	shared bool // planned while several sessions played: its end is fixed
+}
+
 // playPlan picks the reader to read ahead of (the most recently active one
 // that is playing) and the range [from, to) a new run starts on. It waits
 // until the target has moved a low-water mark past the coverage, so a reader
 // does not start a run for every article it consumes.
-func (s *source) playPlan() (c *cursor, from, to int64, ok bool) {
+//
+// While several sessions play the source, it is whoever has the least ready
+// until all have ordinary depth, and then the lead of the one that read last.
+func (s *source) playPlan() (r playRange, ok bool) {
 	for {
-		c, from, to, yielding := s.playTarget()
-		if c != nil && s.playReady(from, to, s.playAheadBytes()) {
-			s.logLeadShortfall(to)
-			return c, from, to, true
+		var yielding bool
+		if viewers := s.playViewers(); viewers != nil {
+			r, ok, yielding = s.playShared(viewers)
+		} else {
+			r = playRange{playWindow: s.playWindow()}
+			r.to, yielding = s.playExtend(r.playWindow)
+			ok = r.c != nil && s.playReady(r.from, r.to, r.depth)
+			if ok {
+				s.logLeadShortfall(r.to)
+			}
 		}
-		if !yielding {
-			return nil, 0, 0, false
+		if ok || !yielding {
+			return r, ok
 		}
 		// A peer can catch up without another demand read waking this loop.
 		select {
 		case <-s.ctx.Done():
-			return nil, 0, 0, false
+			return playRange{}, false
 		case <-s.playWake:
 		case <-time.After(playReplan):
 		}
 	}
 }
+
+// playShared plans for several viewers. A range never holds both ordinary
+// depth and extension.
+func (s *source) playShared(viewers []playWindow) (r playRange, ok, yielding bool) {
+	r.shared = true
+	if short := s.shortest(viewers); short.c != nil {
+		s.logPlayTarget(short, 0, 0, "viewer_depth")
+		r.playWindow, r.to = short, min(short.ordinary, short.from+playBatch)
+		return r, true, false
+	}
+	i := slices.IndexFunc(viewers, func(w playWindow) bool { return !s.playAsideNow(w) })
+	if i < 0 {
+		return r, false, false
+	}
+	r.playWindow = viewers[i]
+	r.to, yielding = s.playExtend(r.playWindow)
+	if !s.playReady(r.from, r.to, r.depth) {
+		return r, false, yielding
+	}
+	s.logLeadShortfall(r.to)
+	r.to = min(r.to, r.from+playSharedExtension)
+	if r.from < r.ordinary {
+		r.to = min(r.to, r.ordinary)
+	}
+	return r, true, false
+}
+
+// shortest returns the window of the viewer with the least ready among those
+// that lack ordinary depth, leaving out those who wait after a failure.
+func (s *source) shortest(viewers []playWindow) (short playWindow) {
+	for _, w := range viewers {
+		if s.playReady(w.from, w.ordinary, w.depth) && !s.playAsideNow(w) &&
+			(short.c == nil || w.from-w.offset < short.from-short.offset) {
+			short = w
+		}
+	}
+	return short
+}
+
+// playWanted returns the present window of the position that a running range
+// is for, and whether the range should go on: not once nobody is filled there,
+// whoever reads there now. With no reader left the window is empty.
+//
+// One planned for a lone viewer also ends once another has joined and somebody
+// is short, unless that viewer is still the shortest and the range is ordinary
+// depth only.
+func (s *source) playWanted(r playRange) (w playWindow, ok bool) {
+	viewers := s.playViewers()
+	if viewers == nil {
+		w = s.playWindow()
+		return w, w.c == r.c
+	}
+	i := slices.IndexFunc(viewers, func(w playWindow) bool { return w.c == r.c })
+	if i < 0 {
+		return viewers[0], false
+	}
+	if !r.shared {
+		if short := s.shortest(viewers); short.c != nil && (short.c != r.c || r.to > short.ordinary) {
+			return viewers[i], false
+		}
+	}
+	return viewers[i], true
+}
+
+// playFailed handles a failed range. Of several viewers only the one it was
+// for waits; the source does once all of them wait.
+func (s *source) playFailed(r playRange, err error) (again bool, _ error) {
+	if debuggate.Enabled(s.ctx, s.e.log) {
+		s.e.log.Debug("playback read-ahead failed", "outcome", logredact.ErrorKind(err))
+	}
+	viewers := s.playViewers()
+	if viewers == nil {
+		return false, err
+	}
+	now := time.Now()
+	maps.DeleteFunc(s.playAside, func(_ *sessionTally, until time.Time) bool { return !now.Before(until) })
+	if s.playAside == nil {
+		s.playAside = map[*sessionTally]time.Time{}
+	}
+	s.playAside[r.owner] = now.Add(playBackoff)
+	if slices.ContainsFunc(viewers, func(w playWindow) bool { return !s.playAsideNow(w) }) {
+		return true, nil
+	}
+	return false, err
+}
+
+func (s *source) playAsideNow(w playWindow) bool { return time.Now().Before(s.playAside[w.owner]) }
 
 func (s *source) playReady(from, to, depth int64) bool {
 	return from < to && (to == s.plan.size || to-from >= min(playLowWater, depth/8))
@@ -665,6 +811,7 @@ type playWindow struct {
 	c                                *cursor
 	from, ordinary, end, held, depth int64
 	offset, consumed, minConsumed    int64
+	others                           int64 // held for the source's other viewers
 	owner                            *sessionTally
 	lead                             *readAheadLead
 }
@@ -726,9 +873,26 @@ func (s *source) playMinBytes() int64 {
 	return min(int64(playMinConsumed), max(int64(playMinMedia.Seconds()*float64(s.playRate.Load())), 1))
 }
 
-func (s *source) playReaderLocked(now time.Time, lead *readAheadLead, minConsumed int64) *cursor {
+// playBasis is what the windows of one plan have in common.
+type playBasis struct {
+	now, cutoff                          time.Time
+	depth, allowance, share, minConsumed int64
+	lead                                 *readAheadLead
+}
+
+func (s *source) playBasis(now time.Time) (b playBasis) {
+	b.now, b.minConsumed = now, s.playMinBytes()
+	b.depth, b.allowance = s.playDepth()
+	b.cutoff, b.share = s.readAheadShare(now)
+	return b
+}
+
+// reader is the most recently active playing one of cursors: of one session,
+// its position. The source's mu is held.
+func (b *playBasis) reader(cursors []*cursor) *cursor {
+	now, lead, minConsumed := b.now, b.lead, b.minConsumed
 	var c, nearest *cursor
-	for _, cur := range s.cursors {
+	for _, cur := range cursors {
 		if now.Sub(cur.used) >= playIdle {
 			continue
 		}
@@ -748,44 +912,110 @@ func (s *source) playReaderLocked(now time.Time, lead *readAheadLead, minConsume
 	return c
 }
 
+// playViewers returns the window of every session playing the source, at its
+// one position, the latest reader first; nil with fewer than two. Reads
+// without a session are nobody's.
+func (s *source) playViewers() []playWindow {
+	now := time.Now()
+	var one *sessionTally
+	s.mu.Lock()
+	several := slices.ContainsFunc(s.cursors, func(c *cursor) bool {
+		t := c.tally.Load()
+		if t == nil || now.Sub(c.used) >= playGone {
+			return false
+		}
+		if one == nil {
+			one = t
+		}
+		return t != one
+	})
+	s.mu.Unlock()
+	if !several || s.playPaused.Load() {
+		return nil
+	}
+	b := s.playBasis(now)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil
+	}
+	b.lead = s.playLead.Load()
+	var seen []*sessionTally
+	var readers []*cursor
+	for _, c := range s.cursors {
+		t := c.tally.Load()
+		if t == nil || slices.Contains(seen, t) {
+			continue
+		}
+		seen = append(seen, t)
+		own := slices.DeleteFunc(slices.Clone(s.cursors), func(c *cursor) bool {
+			return c.tally.Load() != t || now.Sub(c.used) >= playGone
+		})
+		if r := b.reader(own); r != nil {
+			readers = append(readers, r)
+		}
+	}
+	if len(readers) < 2 {
+		return nil
+	}
+	slices.SortFunc(readers, func(a, b *cursor) int { return b.used.Compare(a.used) })
+	// Each has the full depth. Only the source's part of the cache is divided.
+	b.depth = min(b.depth, b.allowance/int64(len(readers)))
+	if b.depth <= 0 {
+		return nil
+	}
+	var held int64
+	viewers := make([]playWindow, len(readers))
+	for i, c := range readers {
+		viewers[i] = s.windowLocked(b, c)
+		held += viewers[i].held
+	}
+	for i := range viewers {
+		viewers[i].others = held - viewers[i].held
+	}
+	return viewers
+}
+
 func (s *source) playWindow() playWindow {
 	if s.playPaused.Load() {
 		return playWindow{}
 	}
-	depth := s.playAheadBytes()
-	if depth <= 0 {
+	b := s.playBasis(time.Now())
+	b.depth = min(b.depth, b.allowance)
+	if b.depth <= 0 {
 		return playWindow{}
 	}
-	minConsumed := s.playMinBytes()
-	now := time.Now()
-	cutoff, share := s.readAheadShare(now)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
 		return playWindow{}
 	}
-	lead := s.playLead.Load()
-	c := s.playReaderLocked(now, lead, minConsumed)
+	b.lead = s.playLead.Load()
+	c := b.reader(s.cursors)
 	if c == nil {
 		return playWindow{}
 	}
+	return s.windowLocked(b, c)
+}
+
+func (s *source) windowLocked(b playBasis, c *cursor) playWindow {
 	// The in-memory window right after the reader is the near read-ahead's.
 	from := max(c.playNext, c.next)
-	if c.used.After(cutoff) {
-		from = max(from, c.next+min(c.window, share))
+	if c.used.After(b.cutoff) {
+		from = max(from, c.next+min(c.window, b.share))
 	}
-	ordinary := c.next + min(depth, s.plan.size-c.next)
+	ordinary := c.next + min(b.depth, s.plan.size-c.next)
 	end := ordinary
-	if lead != nil && lead.n > depth {
-		end = c.next + min(lead.n, s.plan.size-c.next)
+	if b.lead != nil && b.lead.n > b.depth {
+		end = c.next + min(b.lead.n, s.plan.size-c.next)
 	}
 	if gap := s.plan.beforeRARGap(c.next, end); gap < end {
 		end = gap
 		from = min(from, end)
 	}
-	return playWindow{c: c, depth: depth, from: from, ordinary: min(ordinary, end), end: end,
-		held: max(0, c.playNext-ordinary), offset: c.next, consumed: c.consumed, minConsumed: minConsumed,
-		owner: c.tally.Load(), lead: lead}
+	return playWindow{c: c, depth: b.depth, from: from, ordinary: min(ordinary, end), end: end,
+		held: max(0, c.playNext-ordinary), offset: c.next, consumed: c.consumed, minConsumed: b.minConsumed,
+		owner: c.tally.Load(), lead: b.lead}
 }
 
 // playTarget caps total coverage beyond ordinary depth. A batch finishes
@@ -793,24 +1023,31 @@ func (s *source) playWindow() playWindow {
 // up to this same end, even while older chunks hold back playNext.
 func (s *source) playTarget() (c *cursor, from, to int64, yielding bool) {
 	w := s.playWindow()
+	to, yielding = s.playExtend(w)
+	return w.c, w.from, to, yielding
+}
+
+// playExtend returns the end of w's target: its ordinary depth, and past it
+// the lead as far as room and the other sources allow.
+func (s *source) playExtend(w playWindow) (to int64, yielding bool) {
 	r, ok := s.e.cache.(core.SegmentCacheRoom)
 	if !ok || w.end <= w.ordinary {
 		s.logPlayTarget(w, 0, 0, "inactive")
-		return w.c, w.from, w.ordinary, false
+		return w.ordinary, false
 	}
 	room := r.AdmissibleRoom()
 	if room <= 0 {
 		s.logPlayTarget(w, 0, 0, "no_room")
-		return w.c, w.from, w.ordinary, false
+		return w.ordinary, false
 	}
-	share, short := s.extensionShare(room, w.held)
-	to = w.ordinary + min(w.end-w.ordinary, share)
+	share, short := s.extensionShare(room, w.held+w.others)
+	to = w.ordinary + min(w.end-w.ordinary, max(0, share-w.others))
 	if short {
 		s.logPlayTarget(w, room, share, "peer_depth")
-		return w.c, w.from, w.ordinary, s.playReady(w.from, to, w.depth)
+		return w.ordinary, s.playReady(w.from, to, w.depth)
 	}
 	s.logPlayTarget(w, room, share, "available")
-	return w.c, w.from, to, false
+	return to, false
 }
 
 // Split the room plus coverage already held. A source above its new
@@ -823,19 +1060,22 @@ func (s *source) extensionShare(room, held int64) (int64, bool) {
 	s.e.playSources.Range(func(k, _ any) bool {
 		peer := k.(*source)
 		if peer != s && peer.lastRead.Load() > cutoff {
-			w := peer.playWindow()
+			viewers := peer.playViewers()
+			if viewers == nil {
+				viewers = []playWindow{peer.playWindow()}
+			}
 			// Ordinary work takes priority, even without a lead. Use the same
-			// near window, gap and low-water rules as the peer's own loop.
-			if peer.playReady(w.from, w.ordinary, w.depth) {
+			// depth, near window, gap and low-water rules as the peer's own loop.
+			if slices.ContainsFunc(viewers, func(w playWindow) bool { return peer.playReady(w.from, w.ordinary, w.depth) }) {
 				short = true
 				if peer.playWaiting.Load() {
 					// Its near-window credit can expire without another read.
 					peer.signalPlayAhead()
 				}
 			}
-			if w.c != nil && peer.playLead.Load() != nil {
-				pool += w.held
-				claims = append(claims, w.held)
+			if w := viewers[0]; w.c != nil && peer.playLead.Load() != nil {
+				pool += w.held + w.others
+				claims = append(claims, w.held+w.others)
 			}
 		}
 		return true
