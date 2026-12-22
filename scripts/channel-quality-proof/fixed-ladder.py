@@ -221,6 +221,7 @@ def check_plex_case(media_path, event_path, wire_path):
         for cap in (0, 4000)
     }
     plex_first = first_media[4000]
+    plex_first_fetch = next((e for e in events if e.get("event") == "segment" and e.get("cap") == 4000), {})
     applied = wire.get("applied") or {}
     sessions = wire.get("sessions") or {
         "tune": wire.get("tuneSession"),
@@ -231,14 +232,14 @@ def check_plex_case(media_path, event_path, wire_path):
     plex_session = sessions.get("tune")
     application_proven = False
     if (
-        plex_first is not None and plex_first.get("fetchedAt")
+        plex_first is not None and plex_first_fetch.get("utc") and plex_first_fetch.get("seq") == plex_first["seq"]
         and plex_session and plex_session == sessions.get(wire.get("stage")) == sessions.get("media") == applied.get("session")
         and sessions.get("start", plex_session) in (None, plex_session)
         and applied.get("maxHeight") == 720 and applied.get("maxBitrateKbps") == 4000
         and isinstance(applied.get("firstSequence"), int) and 0 <= applied["firstSequence"] <= plex_first["seq"]
         and applied.get("utc")
     ):
-        application_proven = utc(applied["utc"]) <= utc(plex_first["fetchedAt"])
+        application_proven = utc(applied["utc"]) <= utc(plex_first_fetch["utc"])
     if not application_proven:
         failures.append("no observed cap application and leased sequence before Plex's first media on the same session")
     physical = [e for e in events if e.get("event") == "physical" and e.get("phase") != "closed"]
@@ -291,6 +292,7 @@ def check_plex_case(media_path, event_path, wire_path):
     return {
         "sha": case["sha"], "limit": case["limit"], "wire": wire,
         "capAppliedBeforeFirstMedia": application_proven, "firstMediaByCap": first_media,
+        "firstPlexSegmentFetch": plex_first_fetch,
         "stablePids": {phase: sorted(pids) for phase, pids in sampled_pids.items()},
         "simultaneousChannelMedia": observations, "vodOutcome": outcome,
         "vodFirstDecodableFetchSeconds": vod.get("firstDecodableFetchSeconds"), "failures": failures,
