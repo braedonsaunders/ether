@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/atomicfile"
 	"github.com/braedonsaunders/ether/internal/livestat"
@@ -12,6 +13,18 @@ import (
 )
 
 const upgradeSpaceSuffix = ".upgrade-space-pending"
+
+func (a *App) upgradeSpaceDefersBackup(ctx context.Context, now time.Time) bool {
+	if !a.upgradeSpacePending.Load() || store.OnlineUpgrade(ctx, a.db).Pending() {
+		// The online upgrade already decides whether a stalled step can
+		// take a backup. Space return happens after that work finishes.
+		return false
+	}
+	marker, err := os.Stat(filepath.Join(a.opts.DataDir, "ether.db") + upgradeSpaceSuffix)
+	// The marker survives restart. A blocked checkpoint must not keep
+	// automatic backups off indefinitely.
+	return err == nil && now.Before(marker.ModTime().Add(24*time.Hour))
+}
 
 func (a *App) prepareUpgradeSpace(ctx context.Context, path string) {
 	marker := path + upgradeSpaceSuffix

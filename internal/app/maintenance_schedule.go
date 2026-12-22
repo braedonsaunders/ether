@@ -451,7 +451,7 @@ func (a *App) maintenancePass(ctx context.Context, quietest *int) error {
 		if task.id == "database" && databaseDeferred {
 			continue
 		}
-		if task.id == "backup" && !manual && a.backups.ScheduledDeferred(ctx) {
+		if task.id == "backup" && !manual && (a.backups.ScheduledDeferred(ctx) || a.upgradeSpaceDefersBackup(ctx, now)) {
 			continue
 		}
 		if !manual && row.NextRun == nil {
