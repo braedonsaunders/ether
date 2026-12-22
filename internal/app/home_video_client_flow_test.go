@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -49,6 +50,16 @@ func TestHomeVideoSearchAndContinueAcrossClientRoutes(t *testing.T) {
 		t.Fatal(err)
 	}
 	fixture := seedHomeVideoFlow(t, a)
+	viewer := *fixture.viewer
+	viewer.AllowedLibraries = []core.LibraryID{core.LibraryShows, fixture.library}
+	if err := a.users.UpdateUser(ctx, viewer); err != nil {
+		t.Fatal(err)
+	}
+	limited, err := a.users.ActiveUser(ctx, viewer.ID)
+	if err != nil || limited == nil || limited.AllowsLibrary(core.LibraryMovies) ||
+		!limited.AllowsLibrary(core.LibraryShows) || !limited.AllowsLibrary(fixture.library) {
+		t.Fatalf("viewer needs access to Shows and Family videos only: %v, %v", limited, err)
+	}
 	present := libraries.DefaultCataloguePresentations(core.TypeMovie)
 	present.Plex = nil
 	if err := a.libraries.SetPresent(ctx, core.LibraryMovies, present); err != nil {
@@ -112,18 +123,47 @@ func TestHomeVideoSearchAndContinueAcrossClientRoutes(t *testing.T) {
 		}
 		return w.Body.Bytes()
 	}
-	search := func(t *testing.T, surface, query string) string {
+	search := func(t *testing.T, surface, query string) []string {
 		t.Helper()
+		var raw []byte
 		switch surface {
 		case "plex":
-			return string(call(t, surface, http.MethodGet, "/hubs/search?query="+url.QueryEscape(query), ""))
+			raw = call(t, surface, http.MethodGet, "/hubs/search?query="+url.QueryEscape(query), "")
+			type item struct{ RatingKey string }
+			var results struct {
+				MediaContainer struct {
+					Metadata []item
+					Hub      []struct{ Metadata []item }
+				}
+			}
+			if err := json.Unmarshal(raw, &results); err != nil {
+				t.Fatal(err)
+			}
+			metadata := results.MediaContainer.Metadata
+			for _, hub := range results.MediaContainer.Hub {
+				metadata = append(metadata, hub.Metadata...)
+			}
+			keys := make([]string, 0, len(metadata))
+			for _, result := range metadata {
+				keys = append(keys, result.RatingKey)
+			}
+			return keys
 		case "vela":
 			body := fmt.Sprintf(`{"query":%q,"mode":"fast"}`, query)
-			return string(call(t, surface, http.MethodPost, "/vela/v0/search", body))
+			raw = call(t, surface, http.MethodPost, "/vela/v0/search", body)
 		default:
 			path := "/" + surface + "/Users/" + userID + "/Items?Recursive=true&SearchTerm=" + url.QueryEscape(query)
-			return string(call(t, surface, http.MethodGet, path, ""))
+			raw = call(t, surface, http.MethodGet, path, "")
 		}
+		var results struct{ Items []struct{ ID string } }
+		if err := json.Unmarshal(raw, &results); err != nil {
+			t.Fatal(err)
+		}
+		keys := make([]string, 0, len(results.Items))
+		for _, result := range results.Items {
+			keys = append(keys, result.ID)
+		}
+		return keys
 	}
 	continueWatching := func(t *testing.T, surface string) []byte {
 		t.Helper()
@@ -163,26 +203,22 @@ func TestHomeVideoSearchAndContinueAcrossClientRoutes(t *testing.T) {
 		}
 		for _, surface := range []string{"plex", "jellyfin", "emby", "vela"} {
 			t.Run(surface, func(t *testing.T) {
-				movieSearchVisible := surface != "plex"
-				if raw := search(t, surface, homeVideoMovieName); strings.Contains(raw, homeVideoMovieName) != movieSearchVisible {
-					t.Errorf("search movie visibility (want visible=%t): %.1500s", movieSearchVisible, raw)
-				}
-				if raw := search(t, surface, homeVideoShowName); !strings.Contains(raw, homeVideoShowName) {
-					t.Errorf("search missed the series: %.1500s", raw)
-				}
-				if raw := search(t, surface, homeVideoPersonalName); strings.Contains(raw, homeVideoPersonalName) ||
-					strings.Contains(raw, fmt.Sprintf("%q", fixture.personal.String())) || strings.Contains(raw, ids.RatingKeyGUID(fixture.personal)) {
-					t.Errorf("global search exposed the personal clip: %.1500s", raw)
-				}
-				movieKey, episodeKey := ids.RatingKeyGUID(fixture.movie), ids.RatingKeyGUID(fixture.first)
+				wireKey := ids.RatingKeyGUID
 				if surface == "plex" {
-					movieKey, episodeKey = fixture.movie.String(), fixture.first.String()
+					wireKey = core.RatingKey.String
+				}
+				if got := search(t, surface, homeVideoMovieName); slices.Contains(got, wireKey(fixture.movie)) {
+					t.Errorf("search exposed the unpublished movie: %v", got)
+				}
+				if got := search(t, surface, homeVideoShowName); !slices.Contains(got, wireKey(fixture.show)) {
+					t.Errorf("search missed the permitted series: %v", got)
+				}
+				if got := search(t, surface, homeVideoPersonalName); slices.Contains(got, wireKey(fixture.personal)) {
+					t.Errorf("global search exposed the personal clip: %v", got)
 				}
 				deck := string(continueWatching(t, surface))
-				// Plex keeps the saved movie in the unscoped deck through
-				// the mixed Home Video section even with Movies unpublished.
-				if !strings.Contains(deck, fmt.Sprintf("%q", movieKey)) ||
-					!strings.Contains(deck, fmt.Sprintf("%q", episodeKey)) || strings.Contains(deck, homeVideoPersonalName) {
+				if strings.Contains(deck, fmt.Sprintf("%q", wireKey(fixture.movie))) ||
+					!strings.Contains(deck, fmt.Sprintf("%q", wireKey(fixture.first))) || strings.Contains(deck, homeVideoPersonalName) {
 					t.Errorf("unexpected Continue Watching membership: %.1500s", deck)
 				}
 			})

@@ -31,6 +31,12 @@ func TestPlexContinueAndSearchWithHomeVideoFolder(t *testing.T) {
 	if upgrade := store.OnlineUpgrade(ctx, a.db); upgrade.Pending() {
 		t.Fatalf("fresh fixture has pending upgrade work: %+v", upgrade)
 	}
+	if store.DialectOf(a.db) == store.Postgres {
+		a.catalog.RunPostgresStoredLexicon(ctx)
+	}
+	if ready, err := a.catalog.StoredSearchReady(ctx); err != nil || !ready {
+		t.Fatalf("ready fixture has no stored search index: ready=%t err=%v", ready, err)
+	}
 	fixture := seedHomeVideoFlow(t, a)
 	var err error
 	inst, ok := a.frontends.registry.Instance("plex")
@@ -137,10 +143,10 @@ const (
 )
 
 type homeVideoFlowFixture struct {
-	viewer             *core.User
-	library            core.LibraryID
-	personal           core.RatingKey
-	movie, first, next core.RatingKey
+	viewer                   *core.User
+	library                  core.LibraryID
+	personal                 core.RatingKey
+	movie, show, first, next core.RatingKey
 }
 
 func seedHomeVideoFlow(t *testing.T, a *App) homeVideoFlowFixture {
@@ -198,5 +204,5 @@ func seedHomeVideoFlow(t *testing.T, a *App) homeVideoFlowFixture {
 	if saved, err := a.state.Get(ctx, viewer.ID, movie); err != nil || saved.ViewOffset != homeVideoResume {
 		t.Fatalf("saved progress = %v, %v", saved, err)
 	}
-	return homeVideoFlowFixture{viewer: viewer, library: lib.ID, personal: personalKey, movie: movie, first: first, next: next}
+	return homeVideoFlowFixture{viewer: viewer, library: lib.ID, personal: personalKey, movie: movie, show: show, first: first, next: next}
 }
