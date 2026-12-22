@@ -239,15 +239,21 @@ func (p pluginSectionPaint) rows(painted []model.Hub) []model.Hub {
 // preparePluginSectionHubs prepares a plugin library's first rows tab,
 // already arranged by that page (order, length, Look), with their own row
 // ids, drawn the way each row's Present asks.
-func (s *Server) preparePluginSectionHubs(ctx context.Context, pr *Request, sec Section, visibleCount int) pluginSectionPaint {
-
+func (s *Server) preparePluginSectionHubs(ctx context.Context, pr *Request, sec Section, visibleCount int, wait pluginShelfRowsWait) pluginSectionPaint {
 	markHomePluginRead(ctx)
-	exp := s.exp()
-	reader, ok := exp.(frontend.PluginLibraryRowsReader)
-	if !ok || visibleCount <= 0 {
+	if visibleCount <= 0 {
 		return pluginSectionPaint{}
 	}
-	result, stale, err := s.readPluginShelfRows(ctx, pr, sec, reader, nil)
+	if wait == nil {
+		reader, ok := s.exp().(frontend.PluginLibraryRowsReader)
+		if !ok {
+			return pluginSectionPaint{}
+		}
+		wait = func() (frontend.PluginShelfRows, bool, error) {
+			return s.readPluginShelfRows(ctx, pr, sec, reader, nil)
+		}
+	}
+	result, stale, err := wait()
 	if err != nil {
 		s.log.Warn("plugin section rows", "section", sec.ID, "err", err)
 		return pluginSectionPaint{err: err}
@@ -368,7 +374,7 @@ func (s *Server) buildSectionHubs(r *http.Request, sec Section, promotedOnly boo
 		if !promotedOnly {
 			hubCtx = frontend.WithPluginLibraryOpen(ctx)
 		}
-		plan := s.preparePluginSectionHubs(hubCtx, pr, sec, visibleCount)
+		plan := s.preparePluginSectionHubs(hubCtx, pr, sec, visibleCount, nil)
 		hubs := plan.rows(s.paintHomePages(ctx, pr, plan.pages))
 		if hub := readPaintedHomeHub(ctx, pr, func(ctx context.Context) model.Hub {
 			return s.sectionMusicVideoHub(ctx, pr, sec, visibleCount)
@@ -885,6 +891,21 @@ func (s *Server) buildScopedHomeHubs(r *http.Request, promotedOnly bool) homeBui
 	}
 	parentOf := sectionSubsetParents(parentPool)
 
+	// Resolve the authorized shelf sources while discovery and the native
+	// sections prepare their rows. Collection shares one short wait after that.
+	pluginReads := map[int]pluginShelfRowsWait{}
+	if reader, ok := s.exp().(frontend.PluginLibraryRowsReader); ok && count > 0 {
+		for _, sec := range allowedSecs {
+			if isPluginKindSection(sec) {
+				wait, release := s.beginPluginShelfRows(ctx, pr, sec, reader, nil)
+				pluginReads[sec.ID] = wait
+				if release != nil {
+					defer release()
+				}
+			}
+		}
+	}
+
 	needDiscovery := false
 	for _, sec := range allowedSecs {
 		if isVideoSection(sec) {
@@ -963,7 +984,7 @@ func (s *Server) buildScopedHomeHubs(r *http.Request, promotedOnly bool) homeBui
 			for _, spec := range progress {
 				pages = append(pages, s.prepareHomeHub(ctx, pr, spec, hubCtx{}, s.visibilityCtx(ctx)))
 			}
-			plan := s.preparePluginSectionHubs(ctx, pr, sec, count)
+			plan := s.preparePluginSectionHubs(ctx, pr, sec, count, pluginReads[sec.ID])
 			pluginUncacheable = pluginUncacheable || plan.uncacheable
 			if plan.err != nil {
 				pluginErr = plan.err
@@ -1226,11 +1247,23 @@ func (s *Server) buildScopedHomeHubs(r *http.Request, promotedOnly bool) homeBui
 	}
 
 	// Select each library's pages before painting so pinned libraries share
-	// the same metadata reads. Keep parent and subset layout in their usual order.
+	// the same metadata reads. Finish preparing native pages before waiting
+	// for plugin shelves. Assembly keeps the usual parent and library order.
+	var collectPluginSections []func()
+	prepare := func(sec Section, withContinue bool, sel map[string]bool) finishSection {
+		if !isPluginKindSection(sec) {
+			return prepareSection(sec, withContinue, sel)
+		}
+		var finish finishSection
+		collectPluginSections = append(collectPluginSections, func() {
+			finish = prepareSection(sec, withContinue, sel)
+		})
+		return func(rows []model.Hub) ([]model.Hub, map[string]frontend.Hub) { return finish(rows) }
+	}
 	finish := make(map[int]finishSection, len(allowedSecs))
 	for _, sec := range allowedSecs {
 		if selected != nil || parentOf[sec.ID] == 0 {
-			finish[sec.ID] = prepareSection(sec, includeContinue, candidateSelection)
+			finish[sec.ID] = prepare(sec, includeContinue, candidateSelection)
 		}
 	}
 	parentFinish := map[int]finishSection{}
@@ -1241,12 +1274,15 @@ func (s *Server) buildScopedHomeHubs(r *http.Request, promotedOnly bool) homeBui
 	}
 	for _, sec := range allowedSecs {
 		if selected == nil && parentOf[sec.ID] != 0 {
-			finish[sec.ID] = prepareSection(sec, includeContinue, candidateSelection)
+			finish[sec.ID] = prepare(sec, includeContinue, candidateSelection)
 		}
 	}
 	ctx = s.preloadHomeRowFacts(ctx, pr, candidates)
 	for _, prepare := range preparePages {
 		prepare()
+	}
+	for _, collect := range collectPluginSections {
+		collect()
 	}
 	perftrace.CataloguePhase(ctx, "home_render")
 	var playlistRows []model.Hub

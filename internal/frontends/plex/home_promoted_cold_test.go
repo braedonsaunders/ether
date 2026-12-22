@@ -2,8 +2,10 @@ package plex
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -13,6 +15,136 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontends/plex/model"
 )
+
+type pinnedPluginShelfExperience struct {
+	*retainedPluginShelfTestExperience
+	views []frontend.View
+}
+
+func (e *pinnedPluginShelfExperience) PublishedViews(context.Context) ([]frontend.View, error) {
+	return e.views, nil
+}
+
+type slowPinnedNativeRows struct {
+	presentLayout
+	builds atomic.Int32
+}
+
+func (r *slowPinnedNativeRows) SectionHubsFor(ctx context.Context, viewer *frontend.User, media frontend.MediaType, hc frontend.HubContext, count int) ([]frontend.Hub, error) {
+	if hc.SectionID != 1 {
+		return nil, nil
+	}
+	r.builds.Add(1)
+	time.Sleep(200 * time.Millisecond)
+	return r.SectionHubs(ctx, viewer, media, count)
+}
+
+func TestPinnedPromotedHomeCollectsShelvesWhileNativeRowsLoad(t *testing.T) {
+	for _, owner := range []bool{true, false} {
+		name := "restricted"
+		if owner {
+			name = "owner"
+		}
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				movie := frontend.Title{Key: frontend.MovieKey(100), Type: frontend.TypeMovie, Title: "Healthy Movie", ContentRating: "PG", Year: 2025}
+				recommender := &slowPinnedNativeRows{presentLayout: presentLayout{
+					fakeRecommender: &fakeRecommender{section: map[frontend.MediaType][]frontend.Hub{
+						frontend.TypeMovie: {{ID: "movie.featured", Title: "Featured Movies", Type: frontend.TypeMovie, Items: []frontend.Title{movie}, Promoted: true}},
+					}},
+					stamp:   "pinned-overlap",
+					order:   []string{"movie.featured"},
+					present: map[string]frontend.RowPresentation{},
+				}}
+				base := testServerDeps{Catalog: &fakeCatalog{titles: map[frontend.RatingKey]frontend.Title{movie.Key: movie}}, Recommender: recommender}
+				views := []frontend.View{{ID: "1", LibraryID: 1, Name: "Movies", Type: frontend.TypeMovie, Native: plexBaseMovie}}
+				rowIDs := make([]string, 0, 4)
+				for id := 9; id <= 12; id++ {
+					views = append(views, frontend.View{
+						ID: strconv.Itoa(id), LibraryID: frontend.LibraryID(id), Name: fmt.Sprintf("Clips %d", id),
+						Type: frontend.TypeMovie, Virtual: true, KindKey: "clips", PluginID: "studio", Native: plexBaseMovie,
+					})
+					rowID := fmt.Sprintf("plugin:%d:shelf:featured", id)
+					rowIDs = append(rowIDs, rowID)
+					recommender.order = append(recommender.order, rowID)
+					recommender.present[rowID] = frontend.RowPresentation{Library: frontend.LibraryID(id), ExplicitLibrary: true}
+				}
+				viewer := &ownerUser
+				const path = "/hubs/promoted?contentDirectoryID=1,9,10,11,12&pinnedContentDirectoryID=1,9,10,11,12&count=12&includeMeta=1&excludeFields=summary"
+				if !owner {
+					viewer = &frontend.User{ID: ownerUser.ID + 1, MaxContentRating: "PG", AllowedLibraries: []frontend.LibraryID{1, 9, 10, 11}}
+				}
+				var reads [4]atomic.Int32
+				var retainedReads atomic.Int32
+				base.Experience = &pinnedPluginShelfExperience{
+					views: views,
+					retainedPluginShelfTestExperience: &retainedPluginShelfTestExperience{
+						revisionedPluginShelfExperience: &revisionedPluginShelfExperience{pluginShelfTestExperience: &pluginShelfTestExperience{
+							kindVideoHubExperience: &kindVideoHubExperience{Experience: base.experienceService()},
+							read: func(_ context.Context, v *frontend.Viewer, _ frontend.Device, view, tab string) ([]frontend.Row, error) {
+								id, err := strconv.Atoi(view)
+								if err != nil || id < 9 || id > 12 || v.ID != viewer.ID || tab != "" {
+									t.Errorf("unexpected shelf read for viewer %d, library %q, tab %q", v.ID, view, tab)
+									return nil, frontend.ErrForbidden
+								}
+								reads[id-9].Add(1)
+								time.Sleep(150 * time.Millisecond)
+								return []frontend.Row{{ID: rowIDs[id-9], Title: fmt.Sprintf("Featured %d", id), Items: []frontend.Title{{
+									Key: frontend.PluginKey(int64(id * 100)), Type: frontend.TypeMovie, Title: fmt.Sprintf("Clip %d", id),
+									ContentRating: "PG", KindLevel: "clip", LibraryID: frontend.LibraryID(id),
+								}}}}, nil
+							},
+						}},
+						retained: func(context.Context, *frontend.Viewer, frontend.Device, string, string) (frontend.PluginShelfRows, error) {
+							retainedReads.Add(1)
+							return frontend.PluginShelfRows{}, nil
+						},
+					},
+				}
+				srv := newTestServer(base)
+				defer srv.Close()
+				serve := func() *httptest.ResponseRecorder {
+					ctx := withRequest(t.Context(), &Request{User: viewer, Format: model.JSON, Product: "Plex for Apple TV", Platform: "tvOS", Device: "Apple TV"})
+					rr := httptest.NewRecorder()
+					srv.handlePromotedHubs(rr, httptest.NewRequestWithContext(ctx, http.MethodGet, path, nil))
+					return rr
+				}
+				first := serve()
+				body := first.Body.String()
+				if first.Code != http.StatusOK || first.Header().Get("X-Ether-Home-Partial") != "" ||
+					first.Header().Get("Cache-Control") == "no-store" || !strings.Contains(body, movie.Title) {
+					t.Fatalf("first Home: status=%d headers=%v body=%s", first.Code, first.Header(), body)
+				}
+				want := 3
+				if owner {
+					want = 4
+				}
+				for i, rowID := range rowIDs {
+					if strings.Contains(body, rowID) != (i < want) {
+						t.Fatalf("first Home has unexpected membership for %s: %s", rowID, body)
+					}
+				}
+				second := serve()
+				if second.Code != http.StatusOK || second.Header().Get("X-Ether-Home-Partial") != "" ||
+					second.Header().Get("Cache-Control") == "no-store" || second.Body.String() != body {
+					t.Fatalf("reopened Home: status=%d headers=%v body=%s", second.Code, second.Header(), second.Body.String())
+				}
+				synctest.Wait()
+				if n := recommender.builds.Load(); n != 1 {
+					t.Errorf("native Home built %d times, want 1", n)
+				}
+				if n := retainedReads.Load(); n != 0 {
+					t.Errorf("retained shelf lookups = %d, want 0 after ordinary shelves are ready", n)
+				}
+				for i, rowID := range rowIDs {
+					if count := reads[i].Load(); (i < want && count != 1) || (i >= want && count != 0) {
+						t.Errorf("ordinary shelf reads for %s = %d", rowID, count)
+					}
+				}
+			})
+		})
+	}
+}
 
 func TestPinnedPromotedHomeWaitsForColdPluginShelves(t *testing.T) {
 	const rowID = "plugin:9:facet:genre:documentary"
