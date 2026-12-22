@@ -166,9 +166,12 @@ func TestKeepObservationEveryKind(t *testing.T) {
 		kind := kinds[i]
 		lists, absence := slices.Contains(obsListingKinds, kind), slices.Contains(obsAbsenceKinds, kind)
 		want := keepPolicy{lists: lists, absence: absence, gone: lists && kind != config.DebridDebridLink,
-			adds: slices.Contains(keepAdding, kind), settles: kind == config.DebridAllDebrid || kind == config.DebridTorBox}
+			adds: slices.Contains(keepAdding, kind), settles: kind == config.DebridAllDebrid || kind == config.DebridTorBox, unnamed: kind == config.DebridOffcloud}
 		if policy := keepPolicies[kind]; policy != want {
 			t.Errorf("%s: policy %+v, want %+v", kind, policy, want)
+		}
+		if got := KeepConfirmsByID(kind); got != (lists && kind != config.DebridOffcloud) {
+			t.Errorf("%s: confirms by ID %v", kind, got)
 		}
 		// (The plugin fixture is a Real-Debrid adapter under a kind with no
 		// policy: the kind, not the adapter, refuses it.)

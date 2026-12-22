@@ -920,6 +920,33 @@ func (s *Store) Routes(ctx context.Context, holdID int64, accounts map[string]st
 	return current, nil
 }
 
+// HeldTorrents returns the names and vault keys, and nothing else, of the
+// torrents that any of titles is bound to and that a present account item
+// holds, by ID. One somebody picked by hand for a
+// title counts only if it is another one's ordinary choice too.
+func (s *Store) HeldTorrents(ctx context.Context, titles []core.RatingKey) ([]Hold, error) {
+	if len(titles) == 0 {
+		return nil, nil
+	}
+	keys, arg := store.IntegerKeyRows(store.DialectOf(s.pool), titles)
+	var out []Hold
+	err := s.each(ctx, `SELECT name,vault_key FROM keep_holds WHERE id IN (SELECT hold_id FROM keep_bindings WHERE title_key IN (`+keys+`) AND bound_by<>'`+string(BoundByPick)+`')
+ AND protocol='torrent' AND vault_key<>'' AND EXISTS(SELECT 1 FROM keep_routes WHERE hold_id=keep_holds.id AND status='present') ORDER BY id`, func(rows *sql.Rows) error {
+		var h Hold
+		err := rows.Scan(&h.Name, &h.VaultKey)
+		out = append(out, h)
+		return err
+	}, arg)
+	return out, err
+}
+
+// HasNoCopy reports whether the keep has the title and no copy for it.
+func (s *Store) HasNoCopy(ctx context.Context, keepID int64, title core.RatingKey) (bool, error) {
+	var yes bool
+	err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM keep_bindings WHERE keep_id=? AND title_key=? AND hold_id IS NULL)`, keepID, title).Scan(&yes)
+	return yes, err
+}
+
 // HeldItems adds to each account's fingerprint the items Keep has bound there
 // for the given torrents, by their hash, whatever the account's list shows now.
 func (s *Store) HeldItems(ctx context.Context, hashes []string) (map[string]map[string][]string, error) {

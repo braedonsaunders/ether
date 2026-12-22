@@ -1,0 +1,228 @@
+package match
+
+import (
+	"context"
+	"crypto/sha256"
+	"errors"
+	"path"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+	"unicode"
+
+	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/debrid"
+	"github.com/braedonsaunders/ether/internal/keep"
+	"github.com/braedonsaunders/ether/internal/keep/runner"
+	"github.com/braedonsaunders/ether/internal/releaseparse"
+	"github.com/braedonsaunders/ether/internal/vault"
+)
+
+// lookContext and lookRequests bound the requests of fromHeld. The search after
+// it has its own time and requests.
+var lookContext = func(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(ctx, 10*time.Second)
+}
+
+const lookRequests = 4
+
+// fromHeld matches an episode without a copy to a torrent that another kept
+// episode of its show holds, before anything is searched for it: the best of
+// them by its own profile, pin and blocks. A better release may exist
+// elsewhere; nothing looks for it here. No account is listed. Whatever is not
+// sure, or takes too long, is left to the search: false says nothing about the
+// title, and nothing of it is remembered.
+func (p *pass) fromHeld(ctx context.Context, j keep.Job, t *core.Title, profile string, now time.Time) (decision, bool) {
+	show := t.EpisodeShowKey()
+	if p.RankHeld == nil || p.Episodes == nil || show == 0 {
+		return decision{}, false
+	}
+	if open, err := p.Store.HasNoCopy(ctx, j.KeepID, j.TitleKey); err != nil || !open {
+		return decision{}, false
+	}
+	held, err := p.heldBy(ctx, show)
+	if err != nil || len(held) == 0 {
+		return decision{}, false
+	}
+	// The first load reads no account, and the whole pass goes on with it. One
+	// that is to be read again is left to the search.
+	if !p.loaded && p.load(ctx, now) != nil {
+		return decision{}, false
+	}
+	ctx, stop := lookContext(debrid.WithKeepRequests(ctx, lookRequests))
+	defer stop()
+	rows, err := p.RankHeld(ctx, t, profile, held)
+	if err != nil {
+		return decision{}, false
+	}
+	for _, r := range rows {
+		if d, ok, err := p.heldCopy(ctx, t, r, now); ok || err != nil {
+			return d, ok
+		}
+	}
+	return decision{}, false
+}
+
+// heldBy reads the torrents that the show's kept episodes hold and that can
+// hold more than one.
+func (p *pass) heldBy(ctx context.Context, show core.RatingKey) ([]core.Release, error) {
+	episodes, err := p.Episodes(ctx, show)
+	if err != nil {
+		return nil, err
+	}
+	holds, err := p.Store.HeldTorrents(ctx, episodes)
+	if err != nil {
+		return nil, err
+	}
+	var out []core.Release
+	for _, h := range holds {
+		if !severalEpisodes(h.Name) {
+			continue
+		}
+		e, err := p.Vault.Entry(ctx, vault.Key(h.VaultKey))
+		if errors.Is(err, vault.ErrNotFound) || err == nil && e.Health == vault.HealthDead {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		r := vault.ReleaseFor(e)
+		r.Private = e.Private
+		out = append(out, r)
+	}
+	return out, nil
+}
+
+// severalEpisodes reports whether a torrent of this name can hold more than
+// one episode, as the library lists it.
+func severalEpisodes(name string) bool {
+	info := releaseparse.Parse(name)
+	return info.FullSeason || max(len(info.Episodes), len(info.AbsoluteEpisodes)) != 1
+}
+
+// heldCopy is t's copy in the torrent r. Keep's records name the items. They
+// are asked for by their ids, one after the other, until one has the title's
+// file selected; an account that names an item's torrent only in its list is
+// not asked. The error says that an item could not be read and no other one
+// serves, so nobody can tell whether r does.
+func (p *pass) heldCopy(ctx context.Context, t *core.Title, r core.Release, now time.Time) (decision, bool, error) {
+	hash := r.TorrentInfoHash()
+	ids, err := p.Store.HeldItems(ctx, []string{hash})
+	if err != nil {
+		return decision{}, false, err
+	}
+	var unread error
+	look := probes{prefix: sha256.New()}
+	look.candidate(r, nil)
+	for _, a := range p.accounts {
+		if !debrid.KeepConfirmsByID(a.Kind) {
+			continue
+		}
+		for _, id := range ids[a.Fingerprint][hash] {
+			files, err := p.files(ctx, a, hash, id, &look)
+			if look.exhausted {
+				return decision{}, false, debrid.ErrKeepRequestsSpent
+			}
+			if errors.Is(err, debrid.ErrGone) || errors.Is(err, debrid.ErrFilesIncomplete) {
+				continue
+			}
+			if err != nil {
+				unread = errors.Join(unread, err)
+				continue
+			}
+			var d decision
+			if !d.addItem(t, r, a, id, files, now) || !namesEpisode(d.binding.FilePath, r.Name, t.Season, t.Episode) {
+				continue
+			}
+			started, err := p.RemovalStarted(ctx, a.CredentialFP, id, hash)
+			if err != nil {
+				unread = errors.Join(unread, err)
+				continue
+			}
+			if started {
+				continue
+			}
+			err = p.describe(ctx, &d, r, files, now)
+			if errors.Is(err, vault.ErrDead) || errors.Is(err, vault.ErrPayloadMissing) {
+				return decision{}, false, nil
+			}
+			if err != nil {
+				return decision{}, false, err
+			}
+			d.uncached = true
+			d.result = runner.Result{Verdict: runner.Matched, Attempts: []keep.Attempt{{ReleaseID: r.ID, Outcome: "matched", Content: hash}}}
+			return d, true, nil
+		}
+	}
+	return decision{}, false, unread
+}
+
+var (
+	// S01E03, S01E03-E05 or S01E03E04.
+	reEpisodeName = regexp.MustCompile(`(?i)(?:^|[^\pL\pN])(S(\d{1,4})E(\d{1,4})(?:-?E(\d{1,4}))?)(?:$|[^\pL\pN])`)
+	reSeasonName  = regexp.MustCompile(`(?i)(?:^|[^\pL\pN])(?:S|Seasons?[ ._-]*)\d`)
+	reYear        = regexp.MustCompile(`^(?:19|20)\d{2}$`)
+	// 12.5 is not episode 12.
+	reFraction = regexp.MustCompile(`^[^\pL\pN]+\d(?:$|\D)`)
+	// Any other word of a season or an episode.
+	reOtherMarker = regexp.MustCompile(`(?i)S\d+E\d|(?:^|[^\pL\pN])(?:(?:S|E|EP|Season|Episode)[ ._-]*\d|\d{1,2}x\d{1,3}(?:$|[^\pL\pN]))`)
+	// A full date: 2020.01.07, 07.01.2020, 20200107, 200107, 7 Jan 2020 or
+	// Jan 7 2020.
+	reFullDate = regexp.MustCompile(`(?i)(?:^|[^\pL\pN])(?:` +
+		`(?:19|20)\d{2}[^\pL\pN]+\d{1,2}[^\pL\pN]+\d{1,2}|` +
+		`\d{1,2}[^\pL\pN]+\d{1,2}[^\pL\pN]+(?:19|20)\d{2}|` +
+		`(?:19|20)?\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])|` +
+		`\d{1,2}[^\pL\pN]*` + monthName + `[^\pL\pN]*(?:19|20)\d{2}|` +
+		monthName + `[^\pL\pN]*\d{1,2}[^\pL\pN]+(?:19|20)\d{2}` +
+		`)(?:$|[^\pL\pN])`)
+)
+
+const monthName = `(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*`
+
+// namesEpisode reports whether a file's own name proves the episode, which a
+// copy nobody searched for has to do. Only one form does: a single marker with
+// the season and the episode, which stands alone, first or last in it. A pack
+// can hold another show's files, so the words before the marker, if any, are
+// those before the season in the release's name. A count from the start of the
+// show, a number without its season and what the folder says prove nothing
+// here, nor does a name with a full date, which could be another episode's.
+func namesEpisode(file, release string, season, episode int) bool {
+	name := path.Base(file)
+	m := reEpisodeName.FindStringSubmatchIndex(name)
+	if m == nil {
+		return false
+	}
+	number := func(i int) int {
+		n, _ := strconv.Atoi(name[m[i]:m[i+1]])
+		return n
+	}
+	first := number(6)
+	last := first
+	if m[8] >= 0 {
+		last = number(8)
+	}
+	before, after := name[:m[2]], name[m[3]:]
+	if reFraction.MatchString(after) || number(4) != season || episode != first && episode != last {
+		return false
+	}
+	if show := showWords(before); show != "" {
+		if s := reSeasonName.FindStringIndex(release); s == nil || show != showWords(release[:s[0]]) {
+			return false
+		}
+	}
+	return !slices.ContainsFunc([]string{before, after}, func(s string) bool {
+		return reOtherMarker.MatchString(s) || reFullDate.MatchString(s)
+	})
+}
+
+// showWords are the letters and digits of a show's name, without a year that
+// ends it.
+func showWords(name string) string {
+	words := strings.FieldsFunc(strings.ToLower(name), func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsNumber(r) })
+	if last := len(words) - 1; last > 0 && reYear.MatchString(words[last]) {
+		words = words[:last]
+	}
+	return strings.Join(words, "")
+}

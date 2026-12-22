@@ -42,7 +42,16 @@ type Sources struct {
 	Inventories       func(context.Context) []debrid.KeepInventory
 	UsenetFingerprint string
 	MemberHealth      func(context.Context, vault.Key, vault.Member) (vault.Health, time.Time)
+	// An episode's job looks at the torrents its show's kept episodes hold
+	// before it searches (fromHeld): RankHeld is resolver.RankHeldForKeep, and
+	// Episodes reads a show's episode keys from the catalogue alone. Without
+	// both it only searches.
+	RankHeld func(context.Context, *core.Title, string, []core.Release) ([]core.Release, error)
+	Episodes func(context.Context, core.RatingKey) ([]core.RatingKey, error)
 }
+
+// stepTime bounds a job's step.
+const stepTime = 90 * time.Second
 
 // LeaderPass uses the runner's fenced store for dispatch and selection.
 func (s Sources) LeaderPass(store *keep.Store) runner.Step {
@@ -195,10 +204,14 @@ func (p *pass) Run(ctx context.Context, j keep.Job) (out runner.Result) {
 			out.PickPrivate = true
 		}
 	}()
-	stepCtx, stop := context.WithTimeout(ctx, 90*time.Second)
 	// Reads carry the read-only mark. AcquireForKeep supplies its own lane.
-	ctx = core.WithIndexerPurpose(core.WithKeptBackground(stepCtx), core.IndexerPurposeKeep)
-	defer stop()
+	reads := func(ctx context.Context) context.Context {
+		return core.WithIndexerPurpose(core.WithKeptBackground(ctx), core.IndexerPurposeKeep)
+	}
+	parent := ctx
+	stepCtx, stop := context.WithTimeout(parent, stepTime)
+	defer func() { stop() }() // after the check of stepCtx below
+	ctx = reads(stepCtx)
 	defer func() {
 		if out.Settle != nil {
 			out.Settle.Notes = out.Attempts
@@ -242,11 +255,13 @@ func (p *pass) Run(ctx context.Context, j keep.Job) (out runner.Result) {
 	// unless the title finds a finished copy it can bind. A
 	// picked job selects only on its pick's add, with the pick's target.
 	var own, selecting *keep.Dispatch
+	sending := false
 	if p.Add != nil || p.ResumeSelection != nil {
 		open, err := p.Store.TitleDispatches(ctx, j.KeepID, j.TitleKey)
 		if err != nil {
 			return runner.Result{Err: err}
 		}
+		sending = len(open) != 0
 		for i, d := range open {
 			if d.Unreadable {
 				continue
@@ -315,8 +330,19 @@ func (p *pass) Run(ctx context.Context, j keep.Job) (out runner.Result) {
 		if t.IsFutureRelease(now) {
 			return runner.Result{Verdict: runner.Unreleased, ReleaseDate: t.Released}
 		}
+		found := false
+		if !picked && !sending {
+			if d, found = p.fromHeld(ctx, j, t, k.Profile, now); !found {
+				// The search has all of its time, however long the look took.
+				again, stopAgain := context.WithTimeout(parent, stepTime)
+				stop()
+				stepCtx, ctx, stop = again, reads(again), stopAgain
+			}
+		}
 		mctx, coverage := core.WithSearchCoverage(ctx)
-		d = p.match(mctx, t, k.Profile, prior, picked, now)
+		if !found {
+			d = p.match(mctx, t, k.Profile, prior, picked, now)
+		}
 		sawPrivate = picked && d.result.PickPrivate
 		// Keep's own refusals the search met, recorded with the verdict.
 		d.result.Coverage = strings.Join(coverage.KeepCoverage(), ",")
@@ -734,8 +760,9 @@ func (p *pass) match(ctx context.Context, t *core.Title, profile string, prior R
 }
 
 // A later match must see the changed account through all its aliases.
-// Decisions can depend on a miss anywhere. Keep unrelated file details.
-func (p *pass) changed(fp string) {
+// Decisions can depend on a miss anywhere. Keep the file details of every
+// torrent but hash, the one that was added or selected.
+func (p *pass) changed(fp, hash string) {
 	clear(p.results)
 	p.resultBytes = 0
 	if p.reload == nil {
@@ -743,7 +770,7 @@ func (p *pass) changed(fp string) {
 	}
 	p.reload[fp] = true
 	for k, files := range p.details {
-		if k.fp == fp {
+		if k.fp == fp && k.hash == hash {
 			delete(p.details, k)
 			for _, f := range files {
 				p.detailBytes -= len(f.Path) + 32
@@ -775,6 +802,9 @@ func (p *pass) load(ctx context.Context, now time.Time) error {
 		if a = p.accounts[i]; a.Files == nil && p.Add != nil && a.Err == nil {
 			return debrid.ErrListIncomplete
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err // the accounts may be cut short
 	}
 	clear(p.reload)
 	p.loaded = true

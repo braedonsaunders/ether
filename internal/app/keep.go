@@ -40,6 +40,7 @@ func (a *App) initKeep(installID string) {
 				ResumeSelection: a.debrid.ResumeKeepSelection, StoredPrivate: a.debrid.StoredPrivate, StoredPrivates: storedPrivates,
 				Claim: a.debrid.ReadKeepClaim, RemovalStarted: a.debrid.KeepAdoptionRemovalStarted,
 				InstallID: installID, Download: func() bool { return !a.cfg.Read().Debrid.CachedOnly },
+				RankHeld: a.resolver.RankHeldForKeep, Episodes: a.showEpisodes,
 			}.LeaderPass(leader)
 		},
 		AddsOn: func() bool { return a.debrid != nil && a.debrid.KeepAddsAvailable() },
@@ -61,6 +62,12 @@ func (a *App) watchKeep() {
 			a.keepMirror.MarkAll()
 		}
 	})
+}
+
+// showEpisodes are the stored show's aired episodes, without a request.
+func (a *App) showEpisodes(ctx context.Context, show core.RatingKey) ([]core.RatingKey, error) {
+	aired, err := a.catalog.AiredShowEpisodes(ctx, []core.RatingKey{show})
+	return aired[show], err
 }
 
 // A clustered node publishes the Ready record's keys inside each write.

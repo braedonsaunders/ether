@@ -196,7 +196,7 @@ func (p *pass) try(ctx context.Context, j keep.Job, t *core.Title, d decision, w
 		receipt, row, err := p.send(ctx, j, t, a, rel, r.Search)
 		// A sibling in this walk must see the new item and choose its own file.
 		if receipt.Sent || receipt.Outcome == debrid.KeepReused || receipt.Outcome == debrid.KeepPending {
-			p.changed(a.Fingerprint)
+			p.changed(a.Fingerprint, rel.InfoHash)
 		}
 		// The release stays found when the add failed and the receipt says
 		// it is on no account; settlement drops it if spent (keep.Spent).
@@ -590,7 +590,7 @@ func (p *pass) resume(ctx context.Context, j keep.Job, d keep.Dispatch, profile 
 		},
 	})
 	if sent && p.loaded {
-		p.changed(d.AccountFP)
+		p.changed(d.AccountFP, d.ContentKey)
 	}
 	if debrid.KeepContentRefused(r.Err) {
 		return ended() // the item holds other or dead content

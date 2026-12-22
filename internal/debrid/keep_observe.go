@@ -230,6 +230,9 @@ type keepPolicy struct {
 	// AllDebrid reads the account inside its upload, and TorBox answers
 	// "duplicate". Neither is listed before the add as well.
 	settles bool
+	// unnamed: the answer to an item's id does not name its hash. Only the
+	// list does.
+	unnamed bool
 }
 
 var keepPolicies = map[string]keepPolicy{
@@ -242,7 +245,7 @@ var keepPolicies = map[string]keepPolicy{
 	// with the whole account, so an empty answer proves nothing.
 	config.DebridDebridLink: {lists: true},
 	// A rolling history: never proof that an item is gone.
-	config.DebridOffcloud: {lists: true, gone: true, adds: true},
+	config.DebridOffcloud: {lists: true, gone: true, adds: true, unnamed: true},
 	// No listing by hash.
 	config.DebridPremiumize: {},
 	config.DebridDebridge:   {},
@@ -259,7 +262,14 @@ func keepPolicyOf(p Provider) keepPolicy {
 	return keepPolicies[p.Kind()]
 }
 
-func keepFinds(p Provider) bool      { return keepPolicyOf(p).adds }
+func keepFinds(p Provider) bool { return keepPolicyOf(p).adds }
+
+// KeepConfirmsByID reports whether KeepInventory.Files confirms an item, its
+// torrent included, by its id alone, without a list of the account.
+func KeepConfirmsByID(kind string) bool {
+	return keepPolicies[kind].lists && !keepPolicies[kind].unnamed
+}
+
 func keepListsAtAdd(p Provider) bool { return keepPolicyOf(p).settles }
 
 // ObserveKeepAccounts reads every active account once for Keep, in
