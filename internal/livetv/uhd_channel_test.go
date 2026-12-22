@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -329,5 +330,73 @@ func TestUHDChannelOpensAReadyUHDCopyFirst(t *testing.T) {
 				release()
 			})
 		})
+	}
+}
+
+type dyingUHDRunner struct {
+	*mvSeqRunner
+	dead atomic.Bool
+}
+
+func (r *dyingUHDRunner) StartEncoder(ctx context.Context, req transcode.EncoderRequest) (transcode.ContinuousEncoder, error) {
+	enc, err := r.mvSeqRunner.StartEncoder(ctx, req)
+	if err == nil && req.Decision.MaxHeight > 1080 {
+		enc = &dyingEncoder{enc, &r.dead}
+	}
+	return enc, err
+}
+
+type dyingEncoder struct {
+	transcode.ContinuousEncoder
+	dead *atomic.Bool
+}
+
+func (e *dyingEncoder) Write(ctx context.Context, f transcode.RawFrame) error {
+	if e.dead.Load() {
+		return errors.New("hevc_nvenc: device lost")
+	}
+	return e.ContinuousEncoder.Write(ctx, f)
+}
+
+// A picture keeps its size, so a 4K channel whose encoder stops ends, and its
+// viewers join again at 1080p.
+func TestUHDEncoderThatStopsOnAirGoesTo1080p(t *testing.T) {
+	runner := &dyingUHDRunner{mvSeqRunner: &mvSeqRunner{segment: 2 * time.Second, readyIndex: true}}
+	tc := &uhdTranscoder{plays: true}
+	tc.hw, tc.cores, tc.measured, tc.runner = uhdHardware, 8, uhdMeasured(2.4), runner
+	s := testService(t, Options{Transcoder: tc})
+	c, err := s.SaveChannel(t.Context(), Channel{Name: "UHD", Number: "93", Kind: "virtual", OffAir: true, Enabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	viewer := &session{info: SessionInfo{ID: "v", Channel: c}, user: core.User{ID: 1, IsOwner: true}, caps: core.ClientCaps{VideoCodecs: []string{"hevc", "h264"}}}
+	if err := s.startBroadcast(t.Context(), viewer); err != nil {
+		t.Fatal(err)
+	}
+	old := viewer.broadcast
+	if old.broadcast.format.Height != 2160 {
+		t.Fatalf("started at %dp", old.broadcast.format.Height)
+	}
+	runner.dead.Store(true)
+	select {
+	case <-old.broadcast.ctx.Done():
+	case <-time.After(20 * time.Second):
+		t.Fatal("the 4K output went on without its encoder")
+	}
+	if err := s.startBroadcast(t.Context(), viewer); err != nil {
+		t.Fatalf("joining again: %v", err)
+	}
+	defer viewer.broadcast.close()
+	if got := viewer.broadcast.broadcast.format.Height; got != 1080 {
+		t.Errorf("joined again at %dp", got)
+	}
+}
+
+func TestUHDChannelNeedsRoomForOtherEncoders(t *testing.T) {
+	for limit, height := range map[int]int{0: 2160, 1: 1080, 2: 1080, 3: 1080, 4: 2160} {
+		s := testService(t, Options{Transcoder: limitedTranscoder{&pictureTranscoder{hw: uhdHardware, cores: 8, measured: uhdMeasured(2.4)}, limit}})
+		if p := s.newLibraryPicture(true, true); p.height != height || !p.upgraded {
+			t.Errorf("limit %d: %+v, want %dp", limit, p, height)
+		}
 	}
 }

@@ -2669,7 +2669,11 @@ export function createFakeServer(opts: FakeOptions = {}) {
           os: "darwin",
           arch: "arm64",
           ffmpeg: "8.0.1",
-          videoEncoderLimit: state.config.transcode?.maxTranscodes ?? 2,
+          videoEncoderLimit:
+            state.config.transcode?.maxTranscodes === -1
+              ? 2
+              : (state.config.transcode?.maxTranscodes ?? 2),
+          videoEncoderLimitAutomatic: state.config.transcode?.maxTranscodes === -1,
           filtersProbed: true,
           toneMap: ["videotoolbox"],
           colour: ["zscale", "colorspace", "scale"],

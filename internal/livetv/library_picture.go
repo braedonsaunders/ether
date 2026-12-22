@@ -56,6 +56,7 @@ const (
 	pictureStartedBusy    = "The server was busy when this channel started."
 	pictureLowered        = "The server is busy, so the picture is softer for now."
 	pictureFewEncoders    = "720p, so a movie can be converted at the same time."
+	pictureFewFor4K       = "Too few videos can be converted at the same time here for a 4K channel."
 	pictureOtherChannels  = "Other channels are using the processor right now."
 )
 
@@ -111,9 +112,9 @@ func (s *Service) newLibraryPicture(upgrades, uhd bool) libraryPicture {
 	// app limited to 720p, or by a low bitrate limit without looking worse, so it
 	// can need an encoder more. Offer it only where that leaves room for movies;
 	// 720p at a higher bitrate is close to it and shared by all of them.
-	roomy := true
+	roomy, limit := true, 0
 	if limited, ok := s.transcoder().(interface{ VideoEncoderLimit() int }); ok {
-		limit := limited.VideoEncoderLimit()
+		limit = limited.VideoEncoderLimit()
 		roomy = p.hardware || limit <= 0 || limit >= 4
 	}
 	if !upgrades || !ok || p.reason == pictureNoVideoEncoder {
@@ -130,7 +131,7 @@ func (s *Service) newLibraryPicture(upgrades, uhd bool) libraryPicture {
 			}
 			return p
 		}
-		if s.uhdLibraryPicture(&p, measured, uhd) {
+		if s.uhdLibraryPicture(&p, measured, uhd, limit) {
 			return p
 		}
 		p.height, p.kbps, p.upgraded = 1080, steadyBitrateFloor(1080), true
@@ -177,7 +178,7 @@ func pictureProfile(height int) string {
 // uhdLibraryPicture makes p a 4K picture when this server's check passed, there
 // is room for it now, and the viewer who starts the channel can play it. It
 // also explains a picture that stays at 1080p. p holds a 1080p reservation.
-func (s *Service) uhdLibraryPicture(p *libraryPicture, measured transcode.ChannelCapability, viewer bool) bool {
+func (s *Service) uhdLibraryPicture(p *libraryPicture, measured transcode.ChannelCapability, viewer bool, limit int) bool {
 	verdict, _ := measured.Judge("hevc", 2160)
 	p.limit = core.ChannelPictureGraphics
 	if !p.hardware {
@@ -185,6 +186,11 @@ func (s *Service) uhdLibraryPicture(p *libraryPicture, measured transcode.Channe
 	}
 	p.reason = pictureReason(p.limit, 0)
 	if verdict != transcode.ChannelFast {
+		return false
+	}
+	if limit > 0 && limit < 4 {
+		// Apps without 4K need an encoder more, and movies must still get one.
+		p.reason = pictureFewFor4K
 		return false
 	}
 	p.limit, p.reason = core.ChannelPictureNextStart, pictureReason(core.ChannelPictureNextStart, 0)

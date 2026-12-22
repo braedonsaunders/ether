@@ -109,6 +109,9 @@ type EncoderRequest struct {
 	// Route pins the encoder to one backend ("cpu", "nvenc", ...) with no
 	// fallback, for measurements. Empty chooses as usual.
 	Route string
+	// HardwareOnly fails instead of moving to the processor, for a picture no
+	// processor makes in real time.
+	HardwareOnly bool
 	// Grant is the reservation this encoder runs under, or nil to take an
 	// ordinary viewer slot. The caller releases it after Close.
 	Grant         *ChannelGrant

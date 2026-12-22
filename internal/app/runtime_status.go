@@ -170,10 +170,10 @@ func (a *App) addFullServerTranscodeDiagnostics(d *cluster.Diagnostics) {
 		return
 	}
 	var capacity int
-	if a.cfg != nil {
-		capacity = a.cfg.Read().Transcode.MaxTranscodes
-	} else if lim, ok := any(tc).(interface{ VideoEncoderLimit() int }); ok {
+	if lim, ok := any(tc).(interface{ VideoEncoderLimit() int }); ok {
 		capacity = lim.VideoEncoderLimit()
+	} else if a.cfg != nil {
+		capacity = max(0, a.cfg.Read().Transcode.MaxTranscodes)
 	}
 	d.TranscodeCapacity = &capacity
 	used := tc.EncodingCount()

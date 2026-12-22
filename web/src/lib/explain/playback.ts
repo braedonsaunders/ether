@@ -593,7 +593,7 @@ export const entries: Record<string, Explain> = {
     tier: "essential",
     get what() {
       return t(
-        "Limits how many video conversions run at the same time. When all places are in use, a stream that needs conversion waits for one to free up. 0 sets no limit.",
+        "Limits how many video conversions run at the same time. When all places are in use, a stream that needs conversion waits for one to free up.",
       );
     },
     get impact() {
@@ -610,12 +610,10 @@ export const entries: Record<string, Explain> = {
       return t("Most devices play your files directly, so conversions are rare.");
     },
     get suggestion() {
-      return t(
-        "Keep 2 unless several people regularly watch together and the server has spare power.",
-      );
+      return t("Start with Automatic. Use a manual limit to reserve capacity for other work.");
     },
     get default() {
-      return t("2.");
+      return t("Automatic. Uses 2 until there is a reliable hardware test result.");
     },
     related: ["hwAccel", "maxStreams", "pauseReleaseMinutes", "videoTranscoding"],
   },

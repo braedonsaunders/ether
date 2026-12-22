@@ -43,6 +43,8 @@ type ChannelTier struct {
 type ChannelCapability struct {
 	Tiers []ChannelTier `json:"tiers"`
 	Cores float64       `json:"cores"` // processor allowance it was measured with
+	// Sessions is the measured NVENC session limit when one was checked.
+	Sessions int `json:"sessions,omitempty"`
 	// Checked is the full identity of the check, which includes the Ether
 	// release. Another one asks for a new check; the result stays usable.
 	Checked string `json:"checked"`
@@ -137,8 +139,12 @@ func (m *Manager) channelIdentity() channelIdentity {
 // wait for a check. ok is false when there is no result for this verified
 // hardware, or the server now has less processor time than the check had.
 func (m *Manager) ChannelCapability() (ChannelCapability, bool) {
+	return m.channelCapability(hoststat.CPUAllowance().Cores)
+}
+
+func (m *Manager) channelCapability(cores float64) (ChannelCapability, bool) {
 	r := m.channelCheck.result.Load()
-	if r == nil || r.hardware == "" || r.hardware != m.channelIdentity().hardware || hoststat.CPUAllowance().Cores < r.Cores*0.95 {
+	if r == nil || r.hardware == "" || r.hardware != m.channelIdentity().hardware || cores < r.Cores*0.95 {
 		return ChannelCapability{}, false
 	}
 	return r.ChannelCapability, true
@@ -213,7 +219,8 @@ func (m *Manager) settleChannelCheck(ctx context.Context, path string, id channe
 	usable := err == nil && !retest && storedKey == key && len(stored.Tiers) > 0 && stored.Cores <= hoststat.CPUAllowance().Cores*1.05
 	if usable && m.channelIdentity().hardware == id.hardware {
 		m.channelCheck.result.Store(&verifiedCapability{id.hardware, stored})
-		if stored.Checked == id.check && stored.UHD == uhdCheckVersion {
+		tier, _ := stored.Tier("h264", 1080)
+		if stored.Checked == id.check && stored.UHD == uhdCheckVersion && (tier.Backend != AccelNVENC || stored.Sessions > 0) {
 			return true
 		}
 	}
@@ -338,6 +345,7 @@ func (m *Manager) measureChannelsOnce(ctx context.Context) (ChannelCapability, e
 		}
 		result.Tiers = append(result.Tiers, tier)
 	}
+	result.Sessions = m.measureEncoderSessions(ctx, result.Tiers[len(result.Tiers)-1].Backend)
 	if tier, err := m.measureUHD(ctx, dir, result); err == nil {
 		result.Tiers = append(result.Tiers, tier)
 	} else if ctx.Err() == nil {

@@ -945,8 +945,9 @@
               }
             },
             {
+              "automaticValue": -1,
               "help": {
-                "source": "How many videos can be converted at once. Leave the default unless several people watch together and the computer struggles."
+                "source": "Choose how many videos Ether can convert at once. Automatic uses the hardware test."
               },
               "key": "maxTranscodes",
               "kind": "number",

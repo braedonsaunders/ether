@@ -58,11 +58,23 @@ func (a *App) localAcceptingRemoteTranscodes() bool {
 	return cfg.Transcode.AcceptRemoteTranscodes && !a.autoPrivateLoopbackBlocked(*cfg) && !cfg.Transcode.VideoTranscodingOff() && a.localHardwareEncoderWorking() && !a.nodeDraining()
 }
 
+// localEncoderLimit is how many videos this node converts at once: the owner's
+// number, or what the node worked out for itself. 0 means no limit.
+func (a *App) localEncoderLimit() int {
+	if a.transcoder != nil {
+		return a.transcoder.VideoEncoderLimit()
+	}
+	if a.cfg == nil {
+		return 0
+	}
+	return max(0, a.cfg.Get().Transcode.MaxTranscodes)
+}
+
 func (a *App) localVideoEncoderBusy() bool {
 	if a.cfg == nil || a.transcoder == nil {
 		return false
 	}
-	limit := a.cfg.Get().Transcode.MaxTranscodes
+	limit := a.localEncoderLimit()
 	if limit <= 0 {
 		return false
 	}
@@ -70,10 +82,7 @@ func (a *App) localVideoEncoderBusy() bool {
 }
 
 func (a *App) fullServerRemotePoolCapacity() int64 {
-	limit := 0
-	if a.cfg != nil {
-		limit = a.cfg.Get().Transcode.MaxTranscodes
-	}
+	limit := a.localEncoderLimit()
 	if limit <= 0 {
 		limit = defaultUnlimitedRemotePoolCap
 	}

@@ -245,8 +245,9 @@ settled:
 	case r := <-uhd: // both are open: take the 4K copy
 		uhd = nil
 		if r.err == nil && winner != nil && winner.candidate.Item.Key == programme.Item.Key {
-			winner.close()
+			ordinary := winner
 			winner, uhdWon = &r, true
+			go ordinary.close()
 		} else {
 			r.close()
 		}
@@ -262,12 +263,16 @@ settled:
 		}
 	}
 	if uhdWon {
-		go join() // the 4K copy has its own session and does not wait for them
+		go join() // the 4K copy has its own session and waits for no other
 	} else {
 		join()
 	}
 	if backup != nil {
-		backup.close()
+		if uhdWon {
+			go backup.close()
+		} else {
+			backup.close()
+		}
 	}
 	if uhd != nil {
 		go func() { // it has its own session; closing it must not hold up the tune

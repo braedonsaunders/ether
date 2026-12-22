@@ -35,6 +35,9 @@ func EnvSpikeLocalFiles() ([]string, bool, error) {
 // AcceptRemoteTranscodesEnv fixes transcode.acceptRemoteTranscodes (true or false).
 const AcceptRemoteTranscodesEnv = "ETHER_ACCEPT_REMOTE_TRANSCODES"
 
+// MaxTranscodesEnv locks the local encoder budget.
+const MaxTranscodesEnv = "ETHER_MAX_TRANSCODES"
+
 // PrivatePortEnv fixes server.privatePort (0 for automatic, or 1-65535).
 const PrivatePortEnv = "ETHER_PRIVATE_PORT"
 
@@ -216,6 +219,19 @@ func integrationEnvironmentLocks() (map[string]settingLock, error) {
 			return nil, fmt.Errorf("%s: want 0 or a port between 1 and 65535", PrivatePortEnv)
 		}
 		if err := add("server.privatePort", PrivatePortEnv, port); err != nil {
+			return nil, err
+		}
+	}
+	if raw := strings.TrimSpace(os.Getenv(MaxTranscodesEnv)); raw != "" {
+		limit := AutomaticTranscodes
+		if !strings.EqualFold(raw, "auto") && !strings.EqualFold(raw, "automatic") {
+			n, err := strconv.Atoi(raw)
+			if err != nil || n < AutomaticTranscodes {
+				return nil, fmt.Errorf("%s: expected automatic, 0 for no limit, or a positive integer", MaxTranscodesEnv)
+			}
+			limit = n
+		}
+		if err := add("transcode.maxTranscodes", MaxTranscodesEnv, limit); err != nil {
 			return nil, err
 		}
 	}

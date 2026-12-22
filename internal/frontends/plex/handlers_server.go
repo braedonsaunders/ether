@@ -447,7 +447,7 @@ func (s *Server) handlePrefs(w http.ResponseWriter, r *http.Request) {
 		{ID: "WanPerStreamMaxUploadRate", Label: "Limit remote stream bitrate", Summary: "", Type: "int", Default: 0, Value: c.Transcode.RemoteMaxBitrateKbps, Group: "network"},
 		{ID: "TranscoderTempDirectory", Label: "Transcoder temporary directory", Summary: "", Type: "text", Default: "", Value: c.Transcode.TempDir, Group: "transcoder", Advanced: true},
 		{ID: "HardwareAcceleratedCodecs", Label: "Use hardware acceleration when available", Summary: "", Type: "bool", Default: true, Value: c.Transcode.HWAccel != "none", Group: "transcoder"},
-		{ID: "TranscodeCountLimit", Label: "Maximum simultaneous video transcode", Summary: "", Type: "int", Default: 0, Value: c.Transcode.MaxTranscodes, Group: "transcoder", Advanced: true},
+		{ID: "TranscodeCountLimit", Label: "Maximum simultaneous video transcode", Summary: "", Type: "int", Default: 0, Value: max(0, c.Transcode.MaxTranscodes), Group: "transcoder", Advanced: true},
 		{ID: "sendCrashReports", Label: "Send crash reports to Plex", Summary: "", Type: "bool", Default: true, Value: false, Group: "general"},
 		{ID: "logDebug", Label: "Enable Plex Media Server debug logging", Summary: "", Type: "bool", Default: true, Value: c.Server.LogLevel == "debug", Group: "general", Advanced: true},
 	}

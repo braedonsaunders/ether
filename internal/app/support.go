@@ -173,6 +173,11 @@ func (a *App) supportSettings(cfg config.Config) diagnostics.Settings {
 		ShowUpcomingMovies:    cfg.Catalog.ShowUpcomingMovies,
 		VisibilityDefault:     "show",
 	}
+	if a.transcoder != nil {
+		limit := a.transcoder.EncoderLimitStatus()
+		out.EffectiveMaxTranscodes = &limit.Effective
+		out.AutomaticLimitMeasured = limit.Measured
+	}
 	pol := a.loadLibraryPolicies(context.Background())
 	if pol.MovieDefault == "hide" && pol.ShowDefault == "hide" {
 		out.VisibilityDefault = "hide"

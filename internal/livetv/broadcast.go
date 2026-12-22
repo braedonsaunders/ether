@@ -357,6 +357,7 @@ type broadcast struct {
 	// ladder is a library channel's shared pictures; empty for other outputs,
 	// which keep a rendition for each limit.
 	ladder       pictureLadder
+	uhdFailed    *atomic.Bool            // set when a 4K encoder stops
 	pictureGrant *transcode.ChannelGrant // reserved with the picture, for its first encoder
 	// airedProgramme latches at the first programme picture. Before it, a
 	// cold programme holds the opening look until coldHoldUntil rather
@@ -704,7 +705,8 @@ func (b *broadcast) startRendition(ctx context.Context, id string, decision core
 	}
 	lifetime, cancel := context.WithCancel(b.ctx)
 	stop := context.AfterFunc(ctx, cancel)
-	encoder, err := b.runner.StartEncoder(lifetime, transcode.EncoderRequest{SessionID: id, Grant: grant, Source: b.format, Decision: decision, ClientCaps: clientCaps, SegmentDuration: b.segment, DVRWindow: b.dvr, DVRCache: b.dvrCache, DVRLiveWindow: b.dvrLiveWindow, LiveSource: b.burstNoWait, StartSeq: startSeq})
+	encoder, err := b.runner.StartEncoder(lifetime, transcode.EncoderRequest{SessionID: id, Grant: grant, Source: b.format, Decision: decision, ClientCaps: clientCaps, SegmentDuration: b.segment, DVRWindow: b.dvr, DVRCache: b.dvrCache, DVRLiveWindow: b.dvrLiveWindow, LiveSource: b.burstNoWait, StartSeq: startSeq,
+		HardwareOnly: b.picture.hardware && decision.MaxHeight > 1080})
 	stop()
 	if err != nil {
 		cancel()
@@ -764,6 +766,11 @@ func (b *broadcast) startRendition(ctx context.Context, id string, decision core
 			frame.ReleaseVideo()
 			if err != nil {
 				b.logger.Warn("broadcast rendition write stopped", "rendition", id, "reason", err)
+				if b.picture.height > 1080 && decision.MaxHeight > 1080 && lifetime.Err() == nil {
+					// Its size cannot change. Everyone joins again, at 1080p.
+					b.uhdFailed.Store(true)
+					b.cancel()
+				}
 				b.dropRendition(id, r)
 				return
 			}

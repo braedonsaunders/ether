@@ -827,7 +827,7 @@ func (s *Service) launchBroadcast(ctx context.Context, ss *session, l broadcastL
 		}
 		b.dvrCache = s.liveDVRCache()
 		b.providerBacked = c.Kind == "iptv"
-		b.picture, b.pictureGrant = l.picture, l.picture.grant
+		b.picture, b.pictureGrant, b.uhdFailed = l.picture, l.picture.grant, &s.uhdFailed
 		b.picture.grant = nil
 		if c.Kind == "virtual" && b.picture.height > 0 {
 			b.ladder = b.picture.ladder()

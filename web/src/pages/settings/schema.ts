@@ -700,8 +700,9 @@ export const TRANSCODE: FieldGroup[] = localized(() => {
           kind: "number",
           min: 0,
           step: 1,
+          automaticValue: -1,
           help: t(
-            "How many videos can be converted at once. Leave the default unless several people watch together and the computer struggles.",
+            "Choose how many videos Ether can convert at once. Automatic uses the hardware test.",
           ),
         },
         {

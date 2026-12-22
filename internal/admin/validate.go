@@ -784,8 +784,8 @@ func (v *validator) checkTranscode(cfg config.Config) {
 	if n := cfg.Transcode.PauseReleaseMinutes; n < 0 || n > 1440 {
 		v.add("transcode.pauseReleaseMinutes", "must be between 0 and 1440")
 	}
-	if cfg.Transcode.MaxTranscodes < 0 {
-		v.add("transcode.maxTranscodes", "must be >= 0")
+	if cfg.Transcode.MaxTranscodes < config.AutomaticTranscodes {
+		v.add("transcode.maxTranscodes", "must be -1 for automatic, 0 for no limit, or a number")
 	}
 }
 

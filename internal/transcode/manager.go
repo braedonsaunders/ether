@@ -1128,7 +1128,8 @@ func (m *Manager) transcodeFullLocked(group, except string) bool {
 			return false
 		}
 	}
-	return m.cfg.MaxTranscodes > 0 && m.encodingLocked(except) >= m.cfg.MaxTranscodes
+	limit := m.encoderLimitLocked()
+	return limit > 0 && m.encodingLocked(except) >= limit
 }
 
 func validArchiveInput(raw string) bool {

@@ -573,6 +573,12 @@ func (e *continuousEncoder) startOrdinaryChild(startSeq, startTick, tsOffsetTick
 	var accel core.HWAccel
 	for _, candidate := range append(hw.devices(), emptyHardwareState) {
 		accel = candidate.hw
+		if candidate == emptyHardwareState && e.req.HardwareOnly {
+			if err == nil {
+				err = errors.New("transcode: no graphics card can encode this picture")
+			}
+			break
+		}
 		enc, hardware = videoEncoder(e.req.Decision.VideoCodec, accel, hw.feat)
 		if candidate != emptyHardwareState && (!hardware || e.forceCPU || e.gpuFailover.failed[routeFor(accel)]) {
 			continue

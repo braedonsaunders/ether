@@ -248,27 +248,29 @@ type DeviceInfo struct {
 // Settings is an explicit safe projection. Callers must not put secrets,
 // filesystem paths, or URLs in it.
 type Settings struct {
-	LogLevel              string            `json:"logLevel,omitempty"`
-	FriendlyName          string            `json:"friendlyName,omitempty"`
-	QualityDefault        string            `json:"qualityDefault,omitempty"`
-	QualityRemote         string            `json:"qualityRemote,omitempty"`
-	ProfileName           string            `json:"profileName,omitempty"`
-	ProfileMaxHeight      int               `json:"profileMaxHeight,omitempty"`
-	ProfileAllowHDR       bool              `json:"profileAllowHdr,omitempty"`
-	VideoTranscoding      string            `json:"videoTranscoding,omitempty"`
-	HWAccel               string            `json:"hwAccel,omitempty"`
-	MaxTranscodes         int               `json:"maxTranscodes,omitempty"`
-	RemoteMaxBitrateKbps  int               `json:"remoteMaxBitrateKbps,omitempty"`
-	SecureConnections     string            `json:"secureConnections,omitempty"`
-	RemoteAccess          bool              `json:"remoteAccess,omitempty"`
-	CertificateConfigured bool              `json:"certificateConfigured,omitempty"`
-	CacheBudgetBytes      int64             `json:"cacheBudgetBytes,omitempty"`
-	ReleaseMode           string            `json:"releaseMode,omitempty"`
-	ShowUpcomingEpisodes  bool              `json:"showUpcomingEpisodes"`
-	ShowUpcomingMovies    bool              `json:"showUpcomingMovies"`
-	VisibilityDefault     string            `json:"visibilityDefault,omitempty"`
-	CatalogRules          []CatalogRuleFact `json:"catalogRules,omitempty"`
-	CatalogRulesTruncated bool              `json:"catalogRulesTruncated,omitempty"`
+	LogLevel               string            `json:"logLevel,omitempty"`
+	FriendlyName           string            `json:"friendlyName,omitempty"`
+	QualityDefault         string            `json:"qualityDefault,omitempty"`
+	QualityRemote          string            `json:"qualityRemote,omitempty"`
+	ProfileName            string            `json:"profileName,omitempty"`
+	ProfileMaxHeight       int               `json:"profileMaxHeight,omitempty"`
+	ProfileAllowHDR        bool              `json:"profileAllowHdr,omitempty"`
+	VideoTranscoding       string            `json:"videoTranscoding,omitempty"`
+	HWAccel                string            `json:"hwAccel,omitempty"`
+	MaxTranscodes          int               `json:"maxTranscodes,omitempty"`
+	EffectiveMaxTranscodes *int              `json:"effectiveMaxTranscodes,omitempty"`
+	AutomaticLimitMeasured bool              `json:"automaticLimitMeasured,omitempty"`
+	RemoteMaxBitrateKbps   int               `json:"remoteMaxBitrateKbps,omitempty"`
+	SecureConnections      string            `json:"secureConnections,omitempty"`
+	RemoteAccess           bool              `json:"remoteAccess,omitempty"`
+	CertificateConfigured  bool              `json:"certificateConfigured,omitempty"`
+	CacheBudgetBytes       int64             `json:"cacheBudgetBytes,omitempty"`
+	ReleaseMode            string            `json:"releaseMode,omitempty"`
+	ShowUpcomingEpisodes   bool              `json:"showUpcomingEpisodes"`
+	ShowUpcomingMovies     bool              `json:"showUpcomingMovies"`
+	VisibilityDefault      string            `json:"visibilityDefault,omitempty"`
+	CatalogRules           []CatalogRuleFact `json:"catalogRules,omitempty"`
+	CatalogRulesTruncated  bool              `json:"catalogRulesTruncated,omitempty"`
 }
 
 type CatalogRuleFact struct {

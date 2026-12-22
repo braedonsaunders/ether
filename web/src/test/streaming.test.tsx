@@ -1583,7 +1583,7 @@ describe("Playback", () => {
     expect(rtxBtn).toBeDisabled();
 
     fireEvent.click(screen.getByRole("button", { name: "More options: Converting for the app" }));
-    const maxTranscodes = screen.getByLabelText("Simultaneous transcodes");
+    const maxTranscodes = screen.getByRole("spinbutton", { name: "Simultaneous transcodes" });
     expect(maxTranscodes).toBeDisabled();
     expect(maxTranscodes).toHaveValue(2);
     expect(screen.getByLabelText("Release paused transcodes after")).toBeDisabled();
