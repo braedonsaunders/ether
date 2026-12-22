@@ -48,9 +48,13 @@ type TitleRow struct {
 	Hold   Hold
 	Routes []Route
 	Active *Job
-	State  State
-	Pin    Pin  // the title's pin, read with Evidence.Configured
-	PinMet bool // a strict pin names this binding's release
+	// AddOpen: an add of the title is open, so nothing replaces its job
+	// (Service.Act). AddSentAt is when Active's own was sent.
+	AddOpen   bool
+	AddSentAt time.Time
+	State     State
+	Pin       Pin  // the title's pin, read with Evidence.Configured
+	PinMet    bool // a strict pin names this binding's release
 	// ReviewedAt is the title's last candidate review, read with
 	// Evidence.Reviewed.
 	ReviewedAt time.Time
@@ -170,6 +174,11 @@ func latestJobsSQL(d store.Dialect, columns, where string) string {
 	}
 	return `SELECT ` + columns + ` FROM keep_jobs WHERE id IN (SELECT ` + current + ` FROM keep_bindings b` + where + `)`
 }
+
+// openAddsSQL reads the open adds of the keeps some bindings name, by title
+// as titleDispatchesSQL reads one title's.
+const openAddsSQL = `SELECT d.keep_id,j.title_key,d.job_id,d.authorized_at FROM keep_dispatches d
+ JOIN keep_jobs j ON j.id=d.job_id AND j.keep_id=d.keep_id WHERE d.keep_id IN (SELECT keep_id FROM keep_bindings b`
 
 const oneBinding = ` WHERE b.keep_id=? AND b.title_key=?`
 
@@ -397,6 +406,24 @@ func (s *Store) readRows(ctx context.Context, e Evidence, where string, args ...
 	if err != nil {
 		return nil, nil, err
 	}
+	sent := map[key]map[int64]time.Time{} // the open adds by job
+	err = each(openAddsSQL+where+`)`, func(rows *sql.Rows) error {
+		var k key
+		var job int64
+		var at any
+		if err := rows.Scan(&k.id, &k.title, &job, &at); err != nil {
+			return err
+		}
+		if sent[k] == nil {
+			sent[k] = map[int64]time.Time{}
+		}
+		ms, _ := at.(int64) // a stored time that does not convert is none
+		sent[k][job] = fromMS(ms)
+		return nil
+	})
+	if err != nil {
+		return nil, nil, err
+	}
 	var out []TitleRow
 	for _, b := range bindings {
 		row := TitleRow{Binding: b, Hold: holds[b.HoldID], Routes: routes[b.HoldID], ReviewedAt: reviewed[[2]int64{b.KeepID, int64(b.TitleKey)}], PayloadCRC: crcs[key{b.KeepID, b.TitleKey}]}
@@ -421,6 +448,10 @@ func (s *Store) readRows(ctx context.Context, e Evidence, where string, args ...
 		row.warn(latest[key{b.KeepID, b.TitleKey}], in.Job)
 		row.Pick = pickSummary(latest[key{b.KeepID, b.TitleKey}], b.Revision)
 		row.State = StateOf(in)
+		adds := sent[key{b.KeepID, b.TitleKey}]
+		if row.AddOpen = len(adds) > 0; row.Active != nil {
+			row.AddSentAt = adds[row.Active.ID]
+		}
 		out = append(out, row)
 	}
 	return out, batches, nil

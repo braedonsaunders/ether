@@ -155,6 +155,15 @@ func retriesStop(j Job) bool {
 	return rule == StopOnAccount && j.Status == JobParked || rule == StopRepeats && j.SelectionStop != StopBlocked && Retryable(j)
 }
 
+// OffersRetry reports whether a Retry of j, once it waits, can change
+// something: a timed wait, unless adds are off or the provider blocks the
+// file, and an account that refused the file selection. While an add of the
+// title is open (addOpen) only a stop that a Retry ends is offered one: Act
+// answers busy to any other.
+func OffersRetry(j Job, addOpen bool) bool {
+	return retriesStop(j) || !addOpen && Retryable(j) && j.Outcome != JobAddsOff && j.SelectionStop != StopBlocked
+}
+
 // retryStop takes the selection stop off j and has its open add d read as
 // soon as a reading can tell what became of its last selection. That
 // reading hands the selection back to j, or ends the add when none is left

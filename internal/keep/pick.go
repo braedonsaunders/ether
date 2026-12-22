@@ -185,6 +185,9 @@ type PickSummary struct {
 	Name       string
 	Size       int64
 	NameHidden bool // Name is HiddenName (ShownName)
+	// SelectionStop is why the file selection of a failed pick's add
+	// stopped; empty for any other end.
+	SelectionStop string
 }
 
 // pickSummary is the one rule for a binding's pick summary, read from the
@@ -205,6 +208,7 @@ func pickSummary(j *Job, revision int64) *PickSummary {
 		out.Status = PickQueued
 	case j.Status == JobFailed:
 		out.Status, out.Outcome = PickFailed, pickFailure(j, p)
+		out.SelectionStop = j.SelectionStop
 	case j.Outcome == JobDownloading:
 		out.Status = PickPending
 	default:

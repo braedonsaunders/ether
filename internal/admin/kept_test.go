@@ -569,3 +569,82 @@ func TestKeptOpenFailedNote(t *testing.T) {
 		t.Fatalf("listed as %v", listed)
 	}
 }
+
+// The list says for every title whether Retry can change something, also
+// without the details that name the reason. A file the provider blocks
+// shows when the block ends and offers none.
+func TestKeptOffersRetry(t *testing.T) {
+	f := newKeptFixture(t)
+	next := time.Now().Add(24 * time.Hour).UnixMilli()
+	sent := time.Now().Add(-time.Hour)
+	for _, tc := range []struct {
+		name, outcome, park, stop string
+		until                     int64
+		open                      bool // its add is open
+		retry, nextAt             bool
+	}{
+		{"timed wait", "waiting", "", "", next, false, true, true},
+		{"nothing found", "no-release", "", "", next, false, true, false},
+		{"adds off", "adds-off", "", "", next, false, false, false},
+		{"evidence", "waiting", "evidence", "", keep.Passive.UnixMilli(), false, false, false},
+		{"empty file list", "selection-stopped", "", keep.StopNoFile, next, true, true, true},
+		{"blocked file", "selection-stopped", "", keep.StopBlocked, next, true, false, true},
+		{"account refuses", "selection-stopped", "evidence", keep.StopPermission, keep.Passive.UnixMilli(), true, true, false},
+		{"private item", "selection-stopped", "evidence", keep.StopPrivate, keep.Passive.UnixMilli(), true, false, true},
+		{"claim not confirmed", "selection-stopped", "evidence", keep.StopNotOurs, keep.Passive.UnixMilli(), true, false, true},
+		{"its add is unanswered", "waiting", "", "", next, true, false, true},
+		{"its item downloads", "downloading", "", "", next, true, false, true},
+	} {
+		if _, err := f.db.ExecContext(t.Context(), `UPDATE keep_jobs SET status='waiting',outcome=?,reason='',park=?,selection_stop=?,wait_until=?,retry_at=0 WHERE title_key=?`, tc.outcome, tc.park, tc.stop, tc.until, f.waiting); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.db.ExecContext(t.Context(), `DELETE FROM keep_dispatches`); err != nil {
+			t.Fatal(err)
+		}
+		if tc.open {
+			if _, err := f.db.ExecContext(t.Context(), `INSERT INTO keep_dispatches(dispatch_id,provider_id,provider_kind,account_fp,credential_fp,content_key,purpose,job_id,keep_id,title_key,claim_id,install_id,node,state,authorized_at,read_at,updated_at)
+SELECT 'open','deb-1','realdebrid','a','c','hash','new',id,keep_id,title_key,'claim','local','node','pending',CAST(? AS BIGINT),1,1 FROM keep_jobs WHERE title_key=? AND status='waiting'`, sent.UnixMilli(), f.waiting); err != nil {
+				t.Fatal(err)
+			}
+		}
+		found := false
+		for _, k := range f.call(f.manage, "GET", "", 200)["keeps"].([]any) {
+			row := k.(map[string]any)["titles"].([]any)[0].(map[string]any)
+			if row["key"] != f.waiting.String() {
+				continue
+			}
+			found = true
+			if row["retry"] != tc.retry || (row["nextAt"] != nil) != tc.nextAt || row["job"] != nil {
+				t.Errorf("%s: %v", tc.name, row)
+			}
+			if at, _ := row["nextAt"].(string); tc.park != "" && tc.nextAt {
+				if got, err := time.Parse(time.RFC3339, at); err != nil || got.Sub(sent.Add(keep.StopLimit)).Abs() > time.Second {
+					t.Errorf("%s: goes on at %s, sent %v", tc.name, at, sent)
+				}
+			}
+		}
+		if !found {
+			t.Fatal("the title is not listed")
+		}
+	}
+}
+
+// A failed pick says in the details why its file selection stopped.
+func TestKeptFailedPickReason(t *testing.T) {
+	f := newKeptFixture(t)
+	pick := keep.Pick{Version: 1, Source: "idx", Release: "rel", Name: "Film.2029.1080p"}.Encode()
+	if _, err := f.db.ExecContext(t.Context(), `UPDATE keep_jobs SET status='failed',outcome='exhausted',reason=?,resume_release=?,selection_stop=? WHERE title_key=? AND status='waiting'`, keep.ReasonPicked, pick, keep.StopNotOurs, f.waiting); err != nil {
+		t.Fatal(err)
+	}
+	for _, details := range []bool{false, true} {
+		path := "/" + f.waiting.String()
+		if details {
+			path += "?details=1"
+		}
+		row := f.call(f.manage, "GET", path, 200)["keeps"].([]any)[0].(map[string]any)["titles"].([]any)[0].(map[string]any)
+		job, _ := row["job"].(map[string]any)
+		if row["pick"].(map[string]any)["status"] != keep.PickFailed || (job["selectionStop"] == keep.StopNotOurs) != details {
+			t.Errorf("details %v: %v", details, row)
+		}
+	}
+}

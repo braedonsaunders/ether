@@ -517,19 +517,23 @@ func keptRow(row keep.TitleRow, details bool, accounts map[string][2]string) map
 	out := map[string]any{"key": row.TitleKey.String(), "kind": keptKinds[row.TitleKey.Kind()], "state": row.State.String(), "status": row.Status().String(),
 		"pinned": row.Pin != keep.PinNone, "working": j != nil && (j.Status == keep.JobQueued || j.Status == keep.JobRunning),
 		"found": j != nil && keep.Found(*j),
+		"retry": j != nil && keep.OffersRetry(*j, row.AddOpen),
 		// A bound copy whose proof is missing: idle, not searching.
 		"unverified": row.HoldID != 0 && j == nil && row.State == keep.State{Kind: keep.NotHeld, Detail: keep.Looking}}
 	if j != nil && j.Batch != "" {
 		out["batch"] = j.Batch
 	}
-	// Only a timed wait has a next run; a passive wait and "no release
-	// found" have none.
+	// A timed wait has a next run. A title stopped at the file selection of
+	// its add goes on when the add ends at the latest. Any other passive
+	// wait and "no release found" have no time.
 	if j != nil && j.Status == keep.JobParked && j.Park == "" && j.Outcome != keep.JobNoRelease && j.Outcome != keep.JobAddsOff {
 		due := j.WaitUntil
 		if j.RetryAt.After(due) {
 			due = j.RetryAt
 		}
 		keptTime(out, "nextAt", due)
+	} else if j != nil && j.Status == keep.JobParked {
+		keptTime(out, "nextAt", keep.StopEndsBy(*j, row.AddSentAt))
 	}
 	if details {
 		keptTime(out, "interactiveSearchAt", row.ReviewedAt)
@@ -573,6 +577,8 @@ func keptRow(row keep.TitleRow, details bool, accounts map[string][2]string) map
 		keptTime(job, "waitingSince", j.WaitingSince)
 		keptTime(job, "updatedAt", j.UpdatedAt)
 		out["job"] = job
+	} else if pk := row.Pick; details && pk != nil && pk.SelectionStop != "" {
+		out["job"] = map[string]any{"status": keep.JobFailed, "selectionStop": pk.SelectionStop}
 	}
 	if row.HoldID == 0 {
 		return out
