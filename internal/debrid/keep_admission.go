@@ -21,8 +21,7 @@ import (
 //
 // AcquireForKeep is the one way a Keep add reaches a provider account: a
 // title kept at keep time (keep-new) and a kept item put back after it was
-// lost (restore). Nothing calls it yet, and every provider class is
-// switched off, so it adds nothing.
+// lost (restore). Only the provider kinds ActivateKeep switches on add.
 //
 // The rules it holds:
 //   - A Keep refusal is Keep's alone. It never pauses Play's adds on the
@@ -131,8 +130,8 @@ func keepClass(kind string) string {
 	return kind
 }
 
-// keepSwitch holds which Keep classes may add. All are off; turning one
-// on is its own change.
+// keepSwitch holds which Keep classes may add. All are off until
+// ActivateKeep switches them as keepActivation says.
 type keepSwitch struct {
 	mu     sync.RWMutex
 	on     map[string]bool
@@ -156,11 +155,59 @@ func (k *keepSwitch) set(on bool, classes ...string) {
 	}
 }
 
+// keepActivation is the one statement of where Keep adds are on: the
+// provider kinds whose Keep adds are switched on, on a standalone server.
+// A clustered server switches every kind off until every node that can
+// delete is known to protect Keep's items. Enabling another kind is one
+// row here; every kind here needs measured numbers (keepPaceFor).
+var keepActivation = map[string]bool{
+	config.DebridRealDebrid: true,
+	config.DebridTorBox:     true,
+}
+
+// ActivateKeep switches Keep adds per provider kind as keepActivation says
+// for this server's topology: on for the kinds listed there on a
+// standalone server, off for every other kind, and off for every kind on
+// a cluster. The topology is fixed for the life of the process, so it is
+// called once, when the Service is built; account edits need no call (the
+// switch is per kind, not per account).
+func (s *Service) ActivateKeep(clustered bool) {
+	for _, kind := range config.DebridKinds {
+		// Only measured kinds have rows (TestKeepActivation), so this
+		// never fails; switching an unmeasured kind off is a no-op.
+		_ = s.SetKeepAdds(keepActivation[kind] && !clustered, kind)
+	}
+}
+
+// KeepAddsAvailable reports whether a Keep add can reach any account here
+// now: an account the service uses (active: enabled, built and allowed,
+// the accounts a send looks up) whose provider kind is switched on.
+func (s *Service) KeepAddsAvailable() bool {
+	for _, e := range s.active() {
+		if s.keepAdds.enabled(keepClass(e.config().Kind)) {
+			return true
+		}
+	}
+	return false
+}
+
+// KeepAddKinds lists the provider kinds whose Keep adds are on, in
+// config.DebridKinds order.
+func (s *Service) KeepAddKinds() []string {
+	out := []string{}
+	for _, kind := range config.DebridKinds {
+		if s.keepAdds.enabled(kind) {
+			out = append(out, kind)
+		}
+	}
+	return out
+}
+
 // SetKeepAdds switches Keep adds on or off for provider kinds. All
 // plugins are one class: "plugin" and any plugin's own kind
-// ("plugin:<name>") switch it alike. Nothing calls it yet: every kind
-// stays off until the step that turns Keep on. A kind without measured
-// numbers for Keep (keepPaceFor) cannot be switched on.
+// ("plugin:<name>") switch it alike. Production switches kinds through
+// ActivateKeep only. A kind without measured numbers for Keep
+// (keepPaceFor) cannot be switched on.
 func (s *Service) SetKeepAdds(on bool, kinds ...string) error {
 	classes := make([]string, len(kinds))
 	for i, kind := range kinds {
