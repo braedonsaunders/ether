@@ -6,7 +6,7 @@ What changed in each version is in the [release notes](https://github.com/braedo
 
 ## Before you start
 
-- **Back up first.** You need the database, the configuration and the credential key from the same moment. For SQLite, download a snapshot under **Maintenance › Backups & import › Backups**. For PostgreSQL, make your own database dump as well.
+- **Back up first.** You need the database, the configuration and the credential key from the same moment. For SQLite, download a snapshot under **Maintenance › Backups**. For PostgreSQL, make your own database dump as well.
 - **You can't go back without that backup.** Never run an older Ether on a database that a newer version has already opened. See [Going back](#going-back-to-an-older-version).
 
 ## Install the new version
@@ -38,4 +38,4 @@ From 0.2, stop all nodes first and make sure no old node can write to the databa
 2. Restore the database, the configuration and the credential key from the backup you made before the upgrade.
 3. Install the older version and start it.
 
-For SQLite, you can restore a snapshot under **Maintenance › Backups & import**, but install the older version before the newer one opens the restored database again. For PostgreSQL, restore your dump while all nodes are stopped.
+For SQLite, you can restore a snapshot under **Maintenance › Backups**, but install the older version before the newer one opens the restored database again. For PostgreSQL, restore your dump while all nodes are stopped.
