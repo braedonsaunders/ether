@@ -7,6 +7,7 @@ What changed in each version is in the [release notes](https://github.com/braedo
 ## Before you start
 
 - **Back up first.** You need the database, the configuration and the credential key from the same moment. For SQLite, download a snapshot under **Maintenance › Backups**. For PostgreSQL, make your own database dump as well.
+- **Check your free space.** For a SQLite database, keep about twice its size free, or about three and a half times when you come from 0.4.1 or older. If there isn't enough room, Ether updates without making its own safety copy.
 - **You can't go back without that backup.** Never run an older Ether on a database that a newer version has already opened. See [Going back](#going-back-to-an-older-version).
 
 ## Install the new version
@@ -20,7 +21,9 @@ What changed in each version is in the [release notes](https://github.com/braedo
 
 ## What happens on the first start
 
-Ether makes the quick database changes, starts serving, and finishes the rest in the background. On a large library that can take hours. You can keep watching while it runs, and **Overview** shows how far it is.
+Ether makes the quick database changes, starts serving, and finishes the rest in the background. In our tests that took 9 to 30 minutes for databases of 2 to 12 GB. Very large libraries and slow drives take longer. You can keep watching while it runs, and **Overview** shows how far it is.
+
+If the data folder is a folder of your computer shared with Docker Desktop, the whole update runs before Ether answers. Leave the container running until it does.
 
 Please let it finish. If you do have to stop Ether, stop it normally and give it time to close; it carries on where it was at the next start.
 
