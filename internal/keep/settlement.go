@@ -281,7 +281,9 @@ func (s *Store) SettleDispatch(ctx context.Context, by Settler, in Settlement, n
 		case dec.Action == DispatchFollow && in.Reading.Item == ItemUnlisted:
 			ended = d.unlisted(at)
 		case notShown:
-			ended = d.unlisted(at)
+			// By when the reading began: one from before the time was over may be
+			// older than the item.
+			ended = d.unlisted(in.Reading.At)
 			if d.State == DispatchUnlisted { // each such check reads the whole account
 				dec.ReadAt = fromMS(max(ms(dec.ReadAt), ms(at.Add(min(at.Sub(d.UpdatedAt), StopRepeat)))))
 			}

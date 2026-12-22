@@ -32,6 +32,8 @@ type openAccount struct {
 	// From the first add on: odd, it lists a row nobody can read, and one more;
 	// part, its whole list always comes in part.
 	odd, part bool
+	unlisted  int  // the status of the whole list, 0 its own (TorBox)
+	queue     bool // TorBox's queue has an entry, as with unlisted
 	held      bool // an add of a hash it has is a duplicate
 	refused   int  // the status of every answer; 0 none
 	addsOnly  bool // no, only of the answers to an add, which is not made
@@ -109,6 +111,12 @@ func (a *openAccount) RoundTrip(r *http.Request) (*http.Response, error) {
 		a.removed = append(a.removed, r.Method+" "+p)
 	}
 	code, h := 200, http.Header{}
+	if a.unlisted != 0 && len(a.asked) > 0 && r.URL.Path == "/torrents/mylist" && r.URL.Query().Get("id") == "" {
+		if a.unlisted == http.StatusTooManyRequests {
+			h.Set("Retry-After", "60")
+		}
+		return &http.Response{Request: r, StatusCode: a.unlisted, Header: h, Body: io.NopCloser(strings.NewReader(`{"success":false,"error":"BAD_TOKEN","detail":"x","data":null}`))}, nil
+	}
 	asked, hashes := len(a.asked), a.hashes
 	body, err := a.answer(r, &code, h)
 	if a.refused != 0 && err == nil && (!a.addsOnly || len(a.asked) > asked) {
@@ -246,6 +254,9 @@ func (a *openAccount) answer(r *http.Request, code *int, h http.Header) (string,
 			a.readings++
 			return `{"success":true,"data":{"email":"owner","plan":1}}`, nil
 		case "/queued/getqueued":
+			if (a.unlisted != 0 || a.queue) && len(a.asked) > 0 {
+				return `{"success":true,"data":[{"id":9,"hash":"` + strings.Repeat("e", 40) + `","type":"torrent"}]}`, nil
+			}
 			return `{"success":true,"data":[]}`, nil
 		case "/torrents/checkcached":
 			return `{"success":true,"data":{}}`, nil
@@ -393,6 +404,8 @@ func TestEveryOpenAddEnds(t *testing.T) {
 			next: []string{config.DebridRealDebrid}},
 		{name: "not named, a list in part", account: openAccount{state: "moving", unnamed: true, hidden: true, part: true}, open: day, over: 32 * time.Hour,
 			next: []string{config.DebridRealDebrid}},
+		{name: "no answer, a list in part beside a queue", account: openAccount{state: "moving", lost: true, hidden: true, part: true, queue: true}, open: day, over: 32 * time.Hour,
+			next: []string{}},
 		{name: "no answer, a list with an odd row, shown later", account: openAccount{state: "finished", lost: true, hidden: true, odd: true}, after: 12 * time.Hour,
 			at: func(a *openAccount) { a.hidden = false }, open: 12 * time.Hour, over: 24 * time.Hour, binds: true},
 		{name: "not named and not on the account", account: openAccount{state: "moving", unnamed: true, hidden: true}, over: time.Hour},
@@ -400,6 +413,9 @@ func TestEveryOpenAddEnds(t *testing.T) {
 		for _, kind := range openKinds {
 			if tc.account.state == "waiting" && kind != config.DebridRealDebrid {
 				continue // no other provider waits for a selection
+			}
+			if tc.account.queue && kind != config.DebridTorBox {
+				continue // nor has another a queue
 			}
 			if tc.account.noHash && kind == config.DebridOffcloud {
 				continue // its answers about an item never give one
@@ -458,6 +474,76 @@ func TestEveryOpenAddEnds(t *testing.T) {
 					}
 				})
 			}
+		}
+	}
+}
+
+// An add that no reading shows is given up by a reading that began once its time
+// was over. One from before that may be used to find the item, and may be older
+// than the item itself: also after a restart, which forgets who asked for it.
+func TestOnlyALateReadingEndsAnAdd(t *testing.T) {
+	for _, kind := range openKinds {
+		for _, picked := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/picked %v", kind, picked), func(t *testing.T) {
+				t.Parallel()
+				a := &openAccount{kind: kind, state: "moving", unnamed: true}
+				o := newOpenRun(t, a, 2, picked)
+				o.step(t, false)
+				claimed(t, o.svc, o.open(t)[0])
+				at := func(hour int) { o.now = executionTime.Add(time.Duration(hour) * time.Hour) }
+				if !o.runFirst(t, 17*time.Hour) {
+					t.Fatalf("over: %+v", o.j)
+				}
+				a.hidden, a.odd = true, true
+				at(18)
+				o.restart(t)
+				o.reconcile(t, o.open(t)[0])
+				if open := o.open(t); len(open) != 1 || open[0].State != keep.DispatchUnlisted {
+					t.Fatalf("open %+v", open)
+				}
+				at(22)
+				o.restart(t)
+				o.reconcile(t, o.open(t)[0])
+				a.hidden = false // from hour 24 on
+				read := a.readings
+				at(26)
+				o.reconcile(t, o.open(t)[0])
+				if a.readings != read {
+					t.Fatal("the reading of hour 22 was not used")
+				}
+				if open := o.open(t); len(open) != 1 || keep.Spent(o.j.Attempts, "r000", rankedHash(0)) {
+					t.Fatalf("given up by an older reading: %+v", o.j)
+				}
+				a.unnamed, a.state = false, "finished"
+				o.drive(t, 12*time.Hour)
+				if got := o.boundItem(t); got != "77" || len(a.asked) != 1 {
+					t.Fatalf("bound %q, sent %v, job %+v", got, a.asked, o.j)
+				}
+			})
+		}
+	}
+}
+
+// A reading that was refused, or whose list never came, did not look for the
+// item, whatever else it showed: such an account cannot be read, and the add
+// waits for it.
+func TestARefusedListEndsNoAdd(t *testing.T) {
+	for _, status := range []int{http.StatusUnauthorized, http.StatusTooManyRequests, http.StatusBadGateway} {
+		for _, picked := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%d/picked %v", status, picked), func(t *testing.T) {
+				t.Parallel()
+				a := &openAccount{kind: config.DebridTorBox, state: "finished", lost: true, unlisted: status}
+				o := newOpenRun(t, a, 2, picked)
+				o.step(t, false)
+				if !o.runFirst(t, 60*time.Hour) || keep.Spent(o.j.Attempts, "r000", rankedHash(0)) {
+					t.Fatalf("given up after %v: %+v", o.now.Sub(executionTime), o.j)
+				}
+				a.unlisted = 0
+				o.drive(t, 12*time.Hour)
+				if got := o.boundItem(t); got != "77" || len(a.asked) != 1 {
+					t.Fatalf("bound %q, sent %v, job %+v", got, a.asked, o.j)
+				}
+			})
 		}
 	}
 }

@@ -564,6 +564,14 @@ func (s *Service) AcquireForKeep(ctx context.Context, providerID string, req Kee
 		return rcpt, errors.Join(fmt.Errorf("%w: %w", ErrKeepVetoed, vetoed), rerr)
 	}
 	err = errors.Join(err, rerr)
+	if rcpt.Outcome == KeepRejected && errors.Is(err, ErrAuth) {
+		// The add itself, not a later request of it. As long as such an answer
+		// to Play pauses the account; Play does not see this one
+		// (keepCountsForPlay).
+		e.mu.Lock()
+		e.keepLogin = s.now().Add(authBackoff)
+		e.mu.Unlock()
+	}
 	// Only an add that was sent can reset Keep's ladder; a refusal is
 	// recorded even when nothing was sent (a remembered answer).
 	if granted || err != nil && refused != nil {

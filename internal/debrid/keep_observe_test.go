@@ -1422,3 +1422,16 @@ func TestKeepObservationAllDebridLeadingZero(t *testing.T) {
 // obsBigNumber is a valid JSON number of n bytes that neither integer nor
 // float conversion can hold.
 func obsBigNumber(n int) string { return "1" + strings.Repeat("0", n-5) + "e400" }
+
+// An answer in part, or one that ended at Ether's own limit, is an answer; a
+// refusal, a request to wait and a time-out are none.
+func TestKeepListAnswered(t *testing.T) {
+	for err, want := range map[error]bool{
+		nil: true, ErrListIncomplete: true, errRDListBudget: true, errListUnsettled: true, errRDRowUnread: true, errRDHeadUnread: true,
+		ErrAuth: false, ErrRateLimited: false, context.DeadlineExceeded: false, errProviderCredentialEcho: false,
+	} {
+		if got := (Observation{Err: err}).ListAnswered(); got != want {
+			t.Errorf("%v: %v", err, got)
+		}
+	}
+}

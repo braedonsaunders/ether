@@ -6,12 +6,15 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"net/http"
 	"os"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 // keepPreSendSentinels is every sentinel error of this package and every
@@ -299,6 +302,52 @@ func TestKeepPreSendOf(t *testing.T) {
 	} {
 		if got := KeepPreSendOf(c.err); got != c.want {
 			t.Errorf("%v: %d, want %d", c.err, got, c.want)
+		}
+	}
+}
+
+// The pause after a refused login comes from the answer to the add. When the
+// provider took the add and refuses a later request of it, the next title still
+// has its add on that account.
+func TestKeepLoginPauseIsTheAdds(t *testing.T) {
+	for _, kind := range []string{config.DebridRealDebrid, config.DebridAllDebrid, config.DebridTorBox, config.DebridOffcloud} {
+		for _, refused := range []string{"add", "later"} {
+			t.Run(kind+"/"+refused, func(t *testing.T) {
+				f := newLifecycle(t, kind, "ready")
+				sent, refuses := 0, true
+				intercept(t, f, func(w http.ResponseWriter, r *http.Request) bool {
+					add := endpointClass(apiRequest{method: r.Method, path: r.URL.Path, query: r.URL.Query()}) == "add"
+					if add {
+						sent++
+					}
+					if !refuses || sent == 0 || add != (refused == "add") {
+						return false
+					}
+					w.WriteHeader(http.StatusUnauthorized)
+					_, _ = w.Write([]byte(map[string]string{
+						config.DebridRealDebrid: `{"error":"bad_token","error_code":8}`,
+						config.DebridAllDebrid:  `{"status":"error","error":{"code":"AUTH_BAD_APIKEY","message":"x"}}`,
+						config.DebridTorBox:     `{"success":false,"error":"BAD_TOKEN","detail":"x","data":null}`,
+						config.DebridOffcloud:   `{"error":"Unauthorized"}`,
+					}[kind]))
+					return true
+				})
+				s := keepAll(f.service(store.OpenTest(t), nil))
+				add := func(rel core.Release) error {
+					_, err := s.AcquireForKeep(t.Context(), s.active()[0].config().ID, keepAuthorized(KeepAdd{Purpose: KeepPurposeNew, Release: rel, Download: true}))
+					return err
+				}
+				if err := add(keepFilm()); !errors.Is(err, ErrAuth) || sent != 1 {
+					t.Fatalf("%d adds: %v", sent, err)
+				}
+				refuses = false
+				f.clock.add(5 * time.Minute)
+				rel := keepFilm()
+				rel.InfoHash = heldHashB
+				if err := add(rel); (sent == 2) != (refused == "later") {
+					t.Fatalf("%d adds: %v", sent, err)
+				}
+			})
 		}
 	}
 }

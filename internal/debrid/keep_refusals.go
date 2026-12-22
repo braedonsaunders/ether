@@ -236,14 +236,6 @@ func (s *Service) noteKeepOutcome(ctx context.Context, e *entry, hash string, er
 	if errors.Is(err, errAddNameSkipped) || errors.Is(err, errAddsPaused) {
 		return nil // nothing was asked of the provider
 	}
-	if errors.Is(err, ErrAuth) {
-		// As long as such an answer to Play pauses the account. Play does not
-		// see this one (keepCountsForPlay).
-		e.mu.Lock()
-		e.keepLogin = now.Add(authBackoff)
-		e.mu.Unlock()
-		return nil
-	}
 	rd := e.config().Kind == config.DebridRealDebrid && errors.Is(err, ErrAddRefused)
 	for _, rule := range keepRefusalRules {
 		if !rd && !errors.Is(err, rule.err) {

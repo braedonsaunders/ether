@@ -279,7 +279,7 @@ type Evidence struct {
 // reading, or no such hash in a reading that walked cleanly within its
 // bound): Absent, and a failed item by id under the same proviso: Failed; which
 // closes this add attempt and nothing else. A reading that shows no such hash
-// and cannot show a miss is ReadPartial: it waits, but not for ever. Anything
+// and cannot show a miss, though the list was answered, is ReadPartial: it waits, but not for ever. Anything
 // else waits (ReadFailed), except a confirmed account change (ItemNoAccount).
 func Reduce(d keep.Dispatch, ev Evidence) keep.Settlement {
 	in := keep.Settlement{DispatchID: d.ID, Reading: keep.Reading{State: keep.ReadFailed}}
@@ -526,6 +526,9 @@ func byHash(d keep.Dispatch, ev Evidence, skipKind debrid.ItemKind, skipID strin
 	// decides its own hash alone, above.
 	if whole {
 		return found{verdict: missing, at: o.At, proven: o.CanProveAbsence()}
+	}
+	if !o.ListAnswered() {
+		return found{at: o.At}
 	}
 	return found{verdict: unseen, at: o.At}
 }

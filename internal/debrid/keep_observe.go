@@ -134,6 +134,13 @@ func (o Observation) CanShowPresence() bool {
 	return o.Identified() && (o.Coverage == CoveragePartial || o.Coverage == CoverageComplete)
 }
 
+// ListAnswered reports that the provider gave its list, whole or not: a reading
+// that was refused, told to wait or out of time did not look for an item it does
+// not show, whatever else it read.
+func (o Observation) ListAnswered() bool {
+	return o.Err == nil || errors.Is(o.Err, ErrListIncomplete) || IsListLookupDeferred(o.Err)
+}
+
 // CanProveAbsence reports whether a hash missing from Rows is not held:
 // only after a complete, error-free walk of a listing that can prove it.
 // An Unknown row still blocks a decision about its own hash.

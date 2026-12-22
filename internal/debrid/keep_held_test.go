@@ -134,6 +134,44 @@ func TestKeepHeldSharesOneReading(t *testing.T) {
 	}
 }
 
+// A reading whose time is over shows what may still be there. It says of nothing
+// that it is on no account, however often the next reading fails.
+func TestKeepHeldExpiredReading(t *testing.T) {
+	for _, status := range []int{0, http.StatusUnauthorized, http.StatusTooManyRequests} {
+		t.Run(fmt.Sprint(status), func(t *testing.T) {
+			broken := false
+			s, _ := obsService(t, []string{config.DebridRealDebrid}, func(string, *http.Request) (int, string) {
+				if broken {
+					return status, `{"error":"bad_token","error_code":8}`
+				}
+				return 200, `[{"id":"2","hash":"` + heldHashB + `","status":"downloaded"}]`
+			})
+			now := time.Now()
+			s.now = func() time.Time { return now }
+			review := func(want bool) {
+				t.Helper()
+				held, proven := s.KeepHeld(keepReadContext(t.Context()), obsClock)
+				if proven != want || !held[heldHashB] {
+					t.Fatalf("proven %v, want %v; held %v", proven, want, held)
+				}
+			}
+			review(true)
+			broken = true
+			now = now.Add(keepReadingLife - time.Second)
+			review(true)
+			now = now.Add(time.Second)
+			review(false) // read again, in vain
+			review(false) // not asked for again yet
+			now = now.Add(keepReadingLife)
+			review(false)
+			if broken = false; status != http.StatusTooManyRequests { // whose own time is not on this clock
+				now = now.Add(time.Hour)
+				review(true)
+			}
+		})
+	}
+}
+
 // An enabled account that did not start is not read, so the reading of the
 // others proves no miss; a switched-off one is none of Keep's.
 func TestKeepHeldAccountNotStarted(t *testing.T) {

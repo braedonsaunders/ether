@@ -242,10 +242,14 @@ func TestReduceTable(t *testing.T) {
 		{"hash: complete, another add's failed beside a live one: the live one", nil, with(Evidence{}, complete(torrent("I1", debrid.ObservedFailed), torrent("I2", debrid.ObservedTransfer))), look(keep.ItemTransfer, "I2", "", rcAt)},
 		{"hash: complete, queue entry", nil, with(Evidence{}, complete(rcRow(debrid.ObservedQueue, "Q7", rcHash, debrid.ObservedTransfer))), look(keep.ItemTransfer, "", "Q7", rcAt)},
 		{"hash: complete, missing", nil, with(Evidence{}, complete(rcRow(debrid.ObservedTorrent, "I9", rcOther, debrid.ObservedTransfer))), miss(rcAt)},
+		{"hash: refused midway, transfer", nil, with(Evidence{}, rcReading(debrid.CoveragePartial, debrid.ErrAuth, torrent("I1", debrid.ObservedTransfer))), look(keep.ItemTransfer, "I1", "", rcAt)},
+		{"hash: the login refused midway, missing: a failed reading", nil, with(Evidence{}, rcReading(debrid.CoveragePartial, debrid.ErrAuth, rcRow(debrid.ObservedTorrent, "I9", rcOther, debrid.ObservedTransfer))), wait(rcAt)},
+		{"hash: told to wait midway, missing: a failed reading", nil, with(Evidence{}, rcReading(debrid.CoveragePartial, &core.SourceCooldownError{Until: rcAt.Add(time.Minute), Cause: debrid.ErrRateLimited}, rcRow(debrid.ObservedTorrent, "I9", rcOther, debrid.ObservedTransfer))), wait(rcAt)},
+		{"hash: out of time midway, missing: a failed reading", nil, with(Evidence{}, rcReading(debrid.CoveragePartial, context.DeadlineExceeded, rcRow(debrid.ObservedTorrent, "I9", rcOther, debrid.ObservedTransfer))), wait(rcAt)},
 		{"hash: partial, missing: not shown", nil, with(Evidence{}, partial(rcRow(debrid.ObservedTorrent, "I9", rcOther, debrid.ObservedTransfer))), unseen(rcAt)},
 		{"hash: budget stop, missing: not shown", nil, with(Evidence{}, budget(rcRow(debrid.ObservedTorrent, "I9", rcOther, debrid.ObservedTransfer))), unseen(rcAt)},
 		{"hash: budget stop, present", nil, with(Evidence{}, budget(torrent("I1", debrid.ObservedTransfer))), look(keep.ItemTransfer, "I1", "", rcAt)},
-		{"hash: complete with an error, missing: not shown", nil, with(Evidence{}, rcReading(debrid.CoverageComplete, errors.New("late"))), unseen(rcAt)},
+		{"hash: complete with an error, missing: a failed reading", nil, with(Evidence{}, rcReading(debrid.CoverageComplete, errors.New("late"))), wait(rcAt)},
 		{"hash: failed reading", nil, with(Evidence{}, rcReading(debrid.CoverageFailed, errors.New("throttled"))), wait(rcAt)},
 		{"hash: no reading", nil, Evidence{}, wait(time.Time{})},
 		{"hash: a row of unknown state blocks the hash", nil, with(Evidence{}, complete(torrent("I1", debrid.ObservedTransfer), torrent("I2", debrid.ObservedUnknown))), wait(rcAt)},
@@ -292,10 +296,10 @@ func TestReduceClaim(t *testing.T) {
 	}
 }
 
-// rdBudgetErr stands for the error a Keep reading of a Real-Debrid account
+// budgetStop stands for the error a Keep reading of a Real-Debrid account
 // over its row budget carries (debrid's own; the debrid tests show
-// IsListBudgetStop on a real walk).
-var budgetStop = errors.New("budget stop")
+// IsListBudgetStop on a real walk): the list was answered, and not to its end.
+var budgetStop = fmt.Errorf("budget stop: %w", debrid.ErrListIncomplete)
 
 // notInQueue stands for debrid's "the queue was read and does not hold the
 // entry" (debrid's tests show IsKeepNotQueued on real answers).
@@ -393,10 +397,9 @@ func TestReconcileProviderRetryFloor(t *testing.T) {
 			d := onAccount("a", "ca", nil)
 			o := readingFor("a", "ca", debrid.CoveragePartial)
 			f := &fakeAccounts{readings: []debrid.Observation{o}}
-			state := keep.ReadFailed
 			switch source {
 			case "partial account":
-				state, f.readings[0].Err = keep.ReadPartial, cooldown
+				f.readings[0].Err = cooldown
 			case "detail":
 				d.ItemID = "I1"
 				f.answers = map[string]debrid.KeepLookup{"I1": {Answer: debrid.KeepPresent, Hash: rcHash, State: debrid.ObservedFinished}}
@@ -407,7 +410,7 @@ func TestReconcileProviderRetryFloor(t *testing.T) {
 				f.answers = map[string]debrid.KeepLookup{"I1": {Err: cooldown}}
 			}
 			got, err := f.sources().Pass()(t.Context(), d)
-			if got.Reading.State != state || !got.RetryAt.Equal(until) || !errors.Is(err, cooldown) {
+			if got.Reading.State != keep.ReadFailed || !got.RetryAt.Equal(until) || !errors.Is(err, cooldown) {
 				t.Fatalf("settlement = %+v, error = %v", got, err)
 			}
 		})

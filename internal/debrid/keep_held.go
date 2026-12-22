@@ -29,7 +29,8 @@ func (s *Service) KeepHeld(ctx context.Context, clock func(context.Context) (tim
 // keepReview is the last reading of e's account, with what Ether did there
 // since. The account is read only when that is due for the matcher too: all
 // reviews share the reading, and an account that cannot be read is not asked
-// for each of them.
+// for each of them. A last reading whose time is over shows what may still be
+// there and proves no miss.
 func (s *Service) keepReview(ctx context.Context, e *entry, cfg config.DebridProvider, clock func(context.Context) (time.Time, error)) Observation {
 	o, k := s.keepView(e, cfg), e.keepKnown()
 	o.Coverage = CoverageFailed
@@ -56,6 +57,9 @@ func (s *Service) keepReview(ctx context.Context, e *entry, cfg config.DebridPro
 	}
 	o.take(last.Observation)
 	o.Rows = k.items("")
+	if !s.now().Before(last.began.Add(keepReadingLife)) {
+		o.Coverage, o.Err = CoveragePartial, ErrListIncomplete // it proves no miss any more
+	}
 	return o
 }
 
