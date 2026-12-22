@@ -37,7 +37,7 @@ func TestKeepStartup(t *testing.T) {
 	if kept == nil || kept.Store != r.Store || kept.ProfileFor == nil || kept.Titles == nil || kept.Episodes == nil || kept.Configured == nil || kept.Configured() == nil {
 		t.Fatal("Kept API not on the runner's store")
 	}
-	if kept.Season == nil || kept.EpisodeSeasons == nil || kept.ReviewSeason == nil || kept.HeldOn == nil || kept.PackEpisodes == nil {
+	if kept.Season == nil || kept.EpisodeNumbers == nil || kept.ReviewSeason == nil || kept.HeldOn == nil || kept.PackEpisodes == nil {
 		t.Fatal("no season search")
 	}
 	if _, err := kept.ProfileFor(ctx, 0, core.MovieKey(424242)); !errors.Is(err, core.ErrNotFound) {
@@ -234,7 +234,7 @@ func (*movedSeasonSource) Episodes(_ context.Context, _ core.ProviderRef, _ core
 // A season search finds the episodes of a season by the order the show is set
 // to: there the second episode is the first of season 2, and its title says so
 // as well, while its key stays that of season 1.
-func TestKeepEpisodeSeasons(t *testing.T) {
+func TestKeepEpisodeNumbers(t *testing.T) {
 	a := setupTestAppConfigured(t, true, Options{}, func(cfg *config.Config) { cfg.Catalog.TMDBDisabled = true })
 	ctx := t.Context()
 	a.catalog.SetEpisodeOrderDefault(nil)
@@ -252,7 +252,7 @@ func TestKeepEpisodeSeasons(t *testing.T) {
 	if err := a.catalog.UpsertDetailedTitles(ctx, items); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := a.episodeSeasons(ctx, show); err != nil || got[first] != 1 || got[second] != 1 {
+	if got, err := a.episodeNumbers(ctx, show); err != nil || got[first] != (core.EpisodeNumber{Season: 1, Episode: 1}) || got[second] != (core.EpisodeNumber{Season: 1, Episode: 2}) {
 		t.Fatalf("in the order of the keys %v, %v", got, err)
 	}
 	if err := a.catalog.SetEpisodeOrder(ctx, show, core.EpisodeOrder{Source: core.MetadataTVDB, Kind: core.OrderDVD}); err != nil {
@@ -265,7 +265,7 @@ func TestKeepEpisodeSeasons(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got, err := a.episodeSeasons(ctx, show); err != nil || got[first] != 1 || got[second] != 2 || title.Season != 2 {
+	if got, err := a.episodeNumbers(ctx, show); err != nil || got[first] != (core.EpisodeNumber{Season: 1, Episode: 1}) || got[second] != (core.EpisodeNumber{Season: 2, Episode: 1}) || title.Season != 2 {
 		t.Fatalf("in the show's order %v, the title says %d, %v", got, title.Season, err)
 	}
 }

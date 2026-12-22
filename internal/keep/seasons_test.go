@@ -37,7 +37,9 @@ type seasonFixture struct {
 	// review answers a search; before runs inside it, ahead of the answer.
 	review func([]core.KeepSeasonEpisode) ([]core.KeepSeasonReview, error)
 	before func()
-	held   map[string][]Place
+	// catalogue runs when a press reads the show's order.
+	catalogue func()
+	held      map[string][]Place
 }
 
 func ep(n int) core.RatingKey { return core.EpisodeKey(5, 1, n) }
@@ -69,12 +71,15 @@ func (f *seasonFixture) service(s *Store) {
 		return nil, core.ErrNotFound
 	}
 	f.svc.Season = func(t *core.Title) (int, bool) { return t.Season, t.Type == core.TypeEpisode && t.Season > 0 }
-	f.svc.EpisodeSeasons = func(context.Context, core.RatingKey) (map[core.RatingKey]int, error) {
-		seasons := map[core.RatingKey]int{}
-		for key, t := range f.titles {
-			seasons[key] = t.Season
+	f.svc.EpisodeNumbers = func(context.Context, core.RatingKey) (map[core.RatingKey]core.EpisodeNumber, error) {
+		if f.catalogue != nil {
+			f.catalogue()
 		}
-		return seasons, nil
+		numbers := map[core.RatingKey]core.EpisodeNumber{}
+		for key, t := range f.titles {
+			numbers[key] = core.EpisodeNumber{Season: t.Season, Episode: t.Episode}
+		}
+		return numbers, nil
 	}
 	f.svc.HeldOn = func(context.Context) (map[string][]Place, bool) { return f.held, true }
 	f.svc.ReviewSeason = func(_ context.Context, episodes []core.KeepSeasonEpisode) ([]core.KeepSeasonReview, error) {
@@ -340,6 +345,10 @@ func TestSeasonSecondPress(t *testing.T) {
 			f.titles[ep(2)].Released = testEpoch.Add(time.Minute)
 			f.press(1)
 		}, press: 2, after: 2 * time.Minute, state: SeasonDone, unranked: true},
+		{name: "kept just before the start", first: func(f *seasonFixture) {
+			f.catalogue = func() { f.catalogue = nil; f.keep(4) }
+			f.press(1)
+		}, press: 4, state: SeasonDone},
 		{name: "changed during the search", first: func(f *seasonFixture) {
 			f.before = func() { f.profile(2, "small") }
 			f.press(1)
@@ -389,9 +398,7 @@ func (f *seasonFixture) profile(n int, name string) {
 func (f *seasonFixture) crash() {
 	f.Helper()
 	f.searched.Add(1)
-	season := seasonKey{core.ShowKey(5), 1}
-	episodes := must(f.svc.seasonEpisodes(f.Context(), season, f.titles[ep(1)]))
-	if _, reserved, err := f.s.reserveSeason(f.Context(), season, "gone", ep(1), episodes); err != nil || !reserved {
+	if _, reserved, err := f.s.reserveSeason(f.Context(), seasonKey{core.ShowKey(5), 1}, "gone", f.titles[ep(1)], nil); err != nil || !reserved {
 		f.Fatal(reserved, err)
 	}
 }
@@ -600,7 +607,25 @@ func TestSeasonNearestEpisodes(t *testing.T) {
 		}
 		return out, nil
 	}
+	// Only those that are ranked are read, and only once the start is on record.
+	read, catalogue := 0, f.svc.CatalogTitle
+	f.svc.CatalogTitle = func(ctx context.Context, key core.RatingKey) (*core.Title, error) {
+		if read++; key != ep(last) {
+			var state string
+			if err := f.db.QueryRowContext(ctx, `SELECT state FROM keep_season_searches`).Scan(&state); err != nil || state != SeasonSearching {
+				t.Errorf("episode %d read before the start: %q, %v", key.Episode(), state, err)
+			}
+			if at, ok := ctx.Deadline(); !ok || time.Until(at) > seasonTitles {
+				t.Errorf("no limit on reading the titles: %s", at)
+			}
+		}
+		return catalogue(ctx, key)
+	}
 	f.press(last)
+	f.svc.CatalogTitle = catalogue
+	if read > maxSeasonEpisodes {
+		t.Errorf("%d titles read", read)
+	}
 	slices.Sort(f.asked[0])
 	if got := f.asked[0]; len(got) != maxSeasonEpisodes || got[0] != 21 {
 		t.Errorf("ranked %d, from %d", len(got), got[0])
