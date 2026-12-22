@@ -36,7 +36,7 @@ func TestKeepStartup(t *testing.T) {
 	if kept == nil || kept.Store != r.Store || kept.ProfileFor == nil || kept.Titles == nil || kept.Episodes == nil || kept.Configured == nil || kept.Configured() == nil {
 		t.Fatal("Kept API not on the runner's store")
 	}
-	if kept.Season == nil || kept.Episodes == nil || kept.ReviewSeason == nil || kept.HeldOn == nil || kept.PackEpisodes == nil {
+	if kept.Season == nil || kept.ReviewSeason == nil || kept.HeldOn == nil || kept.PackEpisodes == nil {
 		t.Fatal("no season search")
 	}
 	if _, err := kept.ProfileFor(ctx, 0, core.MovieKey(424242)); !errors.Is(err, core.ErrNotFound) {

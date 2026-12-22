@@ -164,11 +164,15 @@ type candidateChoice struct {
 	Choice Choice `json:"choice"`
 }
 
-// Holdings is one reading of every active account: each listed info hash,
-// true when it is finished on at least one account, and whether a hash
-// missing from held is proven to be on no account (debrid.Service.KeepHeld
-// decides that by each provider's own authority).
-type Holdings func(context.Context) (held map[string]bool, proven bool)
+func (c candidateChoice) row() int { return c.Row }
+
+// holdings is one reading of every active account (Service.HeldOn): the
+// accounts that have each listed info hash. complete says that a hash missing
+// from it is proven to be on no account.
+type holdings struct {
+	on       map[string][]Place
+	complete bool
+}
 
 // reviews joins concurrent reviews of one title on this node.
 type reviews struct {
@@ -328,39 +332,18 @@ func (s Service) review(work context.Context, k Keep, revision int64, key core.R
 	if t.IsFutureRelease(now) {
 		return ErrNotReleased
 	}
-	var held map[string]bool
-	complete := false
-	var wg sync.WaitGroup
-	end, _ := ctx.Deadline()
-	rctx, stopReads := context.WithDeadline(ctx, end.Add(-reviewSave))
-	defer stopReads()
-	if s.Holdings != nil {
-		wg.Go(func() {
-			_ = guarded(func() error {
-				held, complete = s.Holdings(rctx)
-				return nil
-			})
-		})
-	}
-	// The search ends as early as the reading: what it found by then is
-	// still stored.
-	sctx, coverage := core.WithSearchCoverage(rctx)
-	// The reading is joined however the search ends, a panic included, so
-	// the review never returns while it runs.
 	var found core.KeepReview
-	err = guarded(func() error {
-		var err error
-		found, err = s.Review(sctx, t, k.Profile)
+	held, coverage, err := s.searchAndRead(ctx, func(ctx context.Context) (err error) {
+		found, err = s.Review(ctx, t, k.Profile)
 		return err
 	})
-	wg.Wait()
 	partial, err := reviewOutcome(found, err)
 	if err != nil {
 		return err
 	}
-	rows, choices := candidateList(found, held, complete)
+	rows, choices := candidateList(found, held)
 	rows.Episode = episode.id()
-	rows.Partial, rows.Coverage = partial, strings.Join(coverage.KeepCoverage(), ",")
+	rows.Partial, rows.Coverage = partial, coverage
 	rawRows, rawChoices, err := fitCandidates(&rows, choices)
 	if err != nil {
 		return err
@@ -396,6 +379,35 @@ func (s Service) review(work context.Context, k Keep, revision int64, key core.R
 	})
 }
 
+// beforeSave ends reviewSave before ctx does.
+func beforeSave(ctx context.Context) (context.Context, context.CancelFunc) {
+	end, _ := ctx.Deadline()
+	return context.WithDeadline(ctx, end.Add(-reviewSave))
+}
+
+// searchAndRead runs search and beside it one reading of the accounts. Both
+// have until reviewSave before ctx's deadline: what was found by then is still
+// stored. The reading is joined however the search ends, a panic included, so
+// it never runs on after the call. coverage names the kinds of the sources
+// that refused Keep.
+func (s Service) searchAndRead(ctx context.Context, search func(context.Context) error) (held holdings, coverage string, err error) {
+	ctx, stop := beforeSave(ctx)
+	defer stop()
+	var wg sync.WaitGroup
+	if s.HeldOn != nil {
+		wg.Go(func() {
+			_ = guarded(func() error {
+				held.on, held.complete = s.HeldOn(ctx)
+				return nil
+			})
+		})
+	}
+	sctx, missed := core.WithSearchCoverage(ctx)
+	err = guarded(func() error { return search(sctx) })
+	wg.Wait()
+	return held, strings.Join(missed.KeepCoverage(), ","), err
+}
+
 // catalogued is the kept title key. The keep exists: a catalogue miss is a
 // failed search, never a missing keep, so the cause is kept out of the error
 // chain.
@@ -428,12 +440,17 @@ func reviewOutcome(found core.KeepReview, err error) (partial bool, _ error) {
 	return false, fmt.Errorf("%w: %v", ErrSearchFailed, err)
 }
 
-// fitCandidates encodes the two columns, dropping rows from the end (ruled
+// fitCandidates encodes the two columns of a title's own list (fitList).
+func fitCandidates(rows *candidateRows, choices []candidateChoice) ([]byte, []byte, error) {
+	return fitList(rows, &rows.Eligible, &rows.RuledOut, &rows.Omitted, choices)
+}
+
+// fitList encodes a list and its choices, dropping rows from the end (ruled
 // out first, then eligible with their choices) until the whole stored row
 // fits maxCandidateBytes, and counts what it drops.
-func fitCandidates(rows *candidateRows, choices []candidateChoice) ([]byte, []byte, error) {
+func fitList[R any, C interface{ row() int }](list any, eligible, ruledOut *[]R, omitted *int, choices []C) ([]byte, []byte, error) {
 	for {
-		rawRows, err := json.Marshal(rows)
+		rawRows, err := json.Marshal(list)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -445,17 +462,29 @@ func fitCandidates(rows *candidateRows, choices []candidateChoice) ([]byte, []by
 			return rawRows, rawChoices, nil
 		}
 		switch {
-		case len(rows.RuledOut) > 0:
-			rows.RuledOut = rows.RuledOut[:len(rows.RuledOut)-1]
-		case len(rows.Eligible) > 0:
-			last := len(rows.Eligible) - 1
-			rows.Eligible = rows.Eligible[:last]
-			choices = slices.DeleteFunc(choices, func(c candidateChoice) bool { return c.Row == last })
+		case len(*ruledOut) > 0:
+			*ruledOut = (*ruledOut)[:len(*ruledOut)-1]
+		case len(*eligible) > 0:
+			last := len(*eligible) - 1
+			*eligible = (*eligible)[:last]
+			choices = slices.DeleteFunc(choices, func(c C) bool { return c.row() == last })
 		default:
 			return nil, nil, fmt.Errorf("keep: an empty candidate list exceeds %d bytes", maxCandidateBytes)
 		}
-		rows.Omitted++
+		*omitted++
 	}
+}
+
+// byteRoom is what is left of a size limit as rows are added. Nothing fits
+// after a row that did not.
+type byteRoom int
+
+func (n *byteRoom) fits(v any) bool {
+	if *n >= 0 {
+		b, _ := json.Marshal(v)
+		*n -= byteRoom(len(b) + 1)
+	}
+	return *n >= 0
 }
 
 func changedErr(changed bool) error {
@@ -469,18 +498,13 @@ func changedErr(changed bool) error {
 // ruled-out rows within maxCandidateBytes, dropping from the end, and gives
 // each eligible row with a source a token. Ranks count every row the search
 // gave, so they stay true when rows are dropped.
-func candidateList(found core.KeepReview, held map[string]bool, complete bool) (candidateRows, []candidateChoice) {
-	rows := candidateRows{NonTorrents: found.NonTorrents, HeldIncomplete: !complete, Omitted: found.Unlisted,
+func candidateList(found core.KeepReview, held holdings) (candidateRows, []candidateChoice) {
+	rows := candidateRows{NonTorrents: found.NonTorrents, HeldIncomplete: !held.complete, Omitted: found.Unlisted,
 		Eligible: []storedCandidate{}, RuledOut: []storedCandidate{}}
 	var choices []candidateChoice
-	size := 0
-	fits := func(v any) bool {
-		b, _ := json.Marshal(v)
-		size += len(b) + 1
-		return size <= maxCandidateBytes
-	}
+	room := byteRoom(maxCandidateBytes)
 	for i, r := range found.Eligible {
-		c := describe(r, held, complete)
+		c := describe(r, held)
 		c.Rank = i + 1
 		var choice *candidateChoice
 		// The matcher refuses a pick without a source for good.
@@ -495,10 +519,9 @@ func candidateList(found core.KeepReview, held map[string]bool, complete bool) (
 			rows.Omitted += len(found.Eligible) - i
 			break
 		}
-		if !fits(c) || choice != nil && !fits(choice) {
+		if !room.fits(c) || choice != nil && !room.fits(choice) {
 			// Nothing after a row that does not fit is kept.
 			rows.Omitted += len(found.Eligible) - i
-			size = maxCandidateBytes + 1
 			break
 		}
 		rows.Eligible = append(rows.Eligible, c)
@@ -507,9 +530,9 @@ func candidateList(found core.KeepReview, held map[string]bool, complete bool) (
 		}
 	}
 	for i, r := range found.RuledOut {
-		c := describe(r.Release, held, complete)
+		c := describe(r.Release, held)
 		c.Rank, c.Reason = len(found.Eligible)+i+1, r.Reason.Known()
-		if i >= maxRuledOut || size > maxCandidateBytes || !fits(c) {
+		if i >= maxRuledOut || !room.fits(c) {
 			rows.Omitted += len(found.RuledOut) - i
 			break
 		}
@@ -522,7 +545,7 @@ func candidateList(found core.KeepReview, held map[string]bool, complete bool) (
 }
 
 // describe is the display of a release, every text through SafeName.
-func describe(r core.Release, held map[string]bool, complete bool) storedCandidate {
+func describe(r core.Release, held holdings) storedCandidate {
 	info := r.Info
 	c := storedCandidate{Release: r.ID, Content: r.TorrentInfoHash(), Candidate: Candidate{
 		Name: SafeName(r.Name), Source: SafeName(r.Indexer), Size: r.Size, PublishedAt: r.PubDate,
@@ -534,13 +557,13 @@ func describe(r core.Release, held map[string]bool, complete bool) storedCandida
 		c.Origin = SafeName(r.Origin.Label)
 	}
 	c.Held = HeldUnknown
-	switch done, ok := held[c.Content]; {
+	switch on := held.on[c.Content]; {
 	case c.Content == "":
-	case ok && done:
+	case slices.ContainsFunc(on, func(p Place) bool { return p.Finished }):
 		c.Held = HeldYes
-	case ok:
+	case len(on) > 0:
 		c.Held = HeldPending
-	case complete:
+	case held.complete:
 		c.Held = HeldNone
 	}
 	c.Candidate = safeCandidate(c.Candidate)
@@ -599,44 +622,71 @@ func (s *Store) candidates(ctx context.Context, key core.RatingKey) (Candidates,
 	if err != nil {
 		return Candidates{}, err
 	}
-	var revision, keepRevision, bindingRevision, checked sql.NullInt64
-	var release, content string
-	var profile, rawRows, rawChoices sql.NullString
-	err = s.db.QueryRowContext(ctx, `SELECT b.revision,b.release_id,COALESCE(h.content_key,''),c.keep_revision,c.binding_revision,c.profile,c.checked_at,c.candidates,c.choices
- FROM keep_bindings b LEFT JOIN keep_holds h ON h.id=b.hold_id LEFT JOIN keep_candidates c ON c.keep_id=b.keep_id AND c.title_key=b.title_key
- WHERE b.keep_id=? AND b.title_key=?`, k.ID, key).Scan(&revision, &release, &content, &keepRevision, &bindingRevision, &profile, &checked, &rawRows, &rawChoices)
-	if errors.Is(err, sql.ErrNoRows) {
-		return Candidates{}, ErrNotFound
-	}
+	l, err := s.titleList(ctx, k, key)
 	if err != nil {
 		return Candidates{}, err
 	}
-	out := Candidates{State: CandidatesNone, Eligible: []Candidate{}, RuledOut: []Candidate{}}
-	if out.Pinned, err = s.strictPin(ctx, key); err != nil {
-		return Candidates{}, err
-	}
-	if !checked.Valid {
-		return out, nil
-	}
-	var rows candidateRows
-	var choices []candidateChoice
-	if err := json.Unmarshal([]byte(rawRows.String), &rows); err != nil {
-		return Candidates{}, err
-	}
-	if err := json.Unmarshal([]byte(rawChoices.String), &choices); err != nil {
+	pinned, err := s.strictPin(ctx, key)
+	if err != nil {
 		return Candidates{}, err
 	}
 	now, err := s.DatabaseTime(ctx)
 	if err != nil {
 		return Candidates{}, err
 	}
-	out.SearchedAt, out.Profile = fromMS(checked.Int64), profile.String
+	out := l.view(now)
+	out.Pinned = pinned
+	return out, nil
+}
+
+// storedList is a candidate list as it is stored, a title's own or its part of
+// its season's, with what the list is judged against now.
+type storedList struct {
+	keep             Keep
+	binding          int64  // the binding's revision
+	release, content string // what it holds
+	stamp            candidateStamp
+	rows             candidateRows
+	choices          []candidateChoice
+}
+
+// errListUnreadable is a stored list that does not decode: it offers no choice.
+var errListUnreadable = errors.New("keep: unreadable candidate list")
+
+// titleList reads the title's own list; ErrNotFound without a binding.
+func (s *Store) titleList(ctx context.Context, k Keep, key core.RatingKey) (storedList, error) {
+	l := storedList{keep: k}
+	var rawRows, rawChoices sql.NullString
+	err := s.db.QueryRowContext(ctx, `SELECT b.revision,b.release_id,COALESCE(h.content_key,''),c.keep_revision,c.binding_revision,c.profile,c.checked_at,c.candidates,c.choices
+ FROM keep_bindings b LEFT JOIN keep_holds h ON h.id=b.hold_id LEFT JOIN keep_candidates c ON c.keep_id=b.keep_id AND c.title_key=b.title_key
+ WHERE b.keep_id=? AND b.title_key=?`, k.ID, key).Scan(&l.binding, &l.release, &l.content, &l.stamp.keepRevision, &l.stamp.bindingRevision, &l.stamp.profile, &l.stamp.checked, &rawRows, &rawChoices)
+	if errors.Is(err, sql.ErrNoRows) {
+		return l, ErrNotFound
+	}
+	if err != nil || !l.stamp.checked.Valid {
+		return l, err
+	}
+	if err := errors.Join(json.Unmarshal([]byte(rawRows.String), &l.rows), json.Unmarshal([]byte(rawChoices.String), &l.choices)); err != nil {
+		return l, fmt.Errorf("%w: %v", errListUnreadable, err)
+	}
+	return l, nil
+}
+
+// view is the list as a response shows it at now, with a token on each
+// eligible row while the list is ready.
+func (l storedList) view(now time.Time) Candidates {
+	out := Candidates{State: CandidatesNone, Eligible: []Candidate{}, RuledOut: []Candidate{}}
+	if !l.stamp.checked.Valid {
+		return out
+	}
+	rows := l.rows
+	out.SearchedAt, out.Profile = fromMS(l.stamp.checked.Int64), l.stamp.profile.String
 	out.PickableUntil = out.SearchedAt.Add(candidateWindow)
 	out.Partial, out.Coverage, out.HeldIncomplete, out.NonTorrents, out.Omitted = rows.Partial, rows.Coverage, rows.HeldIncomplete, rows.NonTorrents, rows.Omitted
-	out.State = candidateState(k, revision.Int64, candidateStamp{keepRevision, bindingRevision, profile, checked}, now)
+	out.State = candidateState(l.keep, l.binding, l.stamp, now)
 	tokens := map[int]string{}
 	if out.State == CandidatesReady {
-		for _, c := range choices {
+		for _, c := range l.choices {
 			tokens[c.Row] = c.Token
 		}
 	}
@@ -644,7 +694,7 @@ func (s *Store) candidates(ctx context.Context, key core.RatingKey) (Candidates,
 		list := make([]Candidate, 0, len(stored))
 		for i, sc := range stored {
 			c := safeCandidate(sc.Candidate)
-			c.Token, c.Current = "", content != "" && sc.Release == release && sc.Content == content
+			c.Token, c.Current = "", l.content != "" && sc.Release == l.release && sc.Content == l.content
 			if eligible {
 				c.Token, c.Reason = tokens[i], ""
 			} else {
@@ -655,7 +705,20 @@ func (s *Store) candidates(ctx context.Context, key core.RatingKey) (Candidates,
 		return list
 	}
 	out.Eligible, out.RuledOut = view(rows.Eligible, true), view(rows.RuledOut, false)
-	return out, nil
+	return out
+}
+
+// choice is the release that token names at now, with its display row;
+// ErrChoiceStale unless the list is ready and has it.
+func (l storedList) choice(token string, now time.Time) (Choice, Candidate, error) {
+	if candidateState(l.keep, l.binding, l.stamp, now) == CandidatesReady {
+		for _, c := range l.choices {
+			if c.Token == token && c.Row >= 0 && c.Row < len(l.rows.Eligible) {
+				return c.Choice, safeCandidate(l.rows.Eligible[c.Row].Candidate), nil
+			}
+		}
+	}
+	return Choice{}, Candidate{}, ErrChoiceStale
 }
 
 // candidateStamp is what a stored list was searched under.

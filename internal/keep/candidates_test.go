@@ -60,9 +60,13 @@ func newReviewFixture(t *testing.T) *reviewFixture {
 		}
 		return f.review(ctx)
 	}
-	f.svc.Holdings = func(context.Context) (map[string]bool, bool) {
+	f.svc.HeldOn = func(context.Context) (map[string][]Place, bool) {
 		f.reads.Add(1)
-		return f.held, f.full
+		on := map[string][]Place{}
+		for hash, finished := range f.held {
+			on[hash] = []Place{{Account: "one", Finished: finished}}
+		}
+		return on, f.full
 	}
 	return f
 }
@@ -405,7 +409,7 @@ func TestCandidateBounds(t *testing.T) {
 	}
 	// The whole stored row counts, its envelope included: a list that fits
 	// row by row loses rows from the end until all of it fits.
-	list, picks := candidateList(big, nil, false)
+	list, picks := candidateList(big, holdings{})
 	list.Coverage = strings.Repeat("c", 16<<10)
 	kept, omitted := len(list.Eligible), list.Omitted
 	rawRows, rawChoices := must2(fitCandidates(&list, picks))
@@ -577,7 +581,7 @@ func TestCandidatePanics(t *testing.T) {
 		return core.KeepReview{Eligible: []core.Release{torrentRow(1, "Film.2029.1080p.WEB.H264-GRP")}}, nil
 	}
 	f.held[hash(1)] = true
-	f.svc.Holdings = func(context.Context) (map[string]bool, bool) { panic("listing") }
+	f.svc.HeldOn = func(context.Context) (map[string][]Place, bool) { panic("listing") }
 	c := must(f.svc.SearchCandidates(ctx, manager, f.film.TitleKey))
 	if c.State != CandidatesReady || !c.HeldIncomplete || c.Eligible[0].Held != HeldUnknown {
 		t.Fatalf("listing panic %+v", c)
@@ -602,7 +606,7 @@ func TestCandidateHiddenNameFields(t *testing.T) {
 		if tc.hidden && r.Info.Group == "" {
 			t.Fatalf("%q: the fixture needs a parsed group", tc.name)
 		}
-		c := describe(r, nil, false).Candidate
+		c := describe(r, holdings{}).Candidate
 		q := c.Quality
 		if (c.Name == HiddenName) != tc.hidden || q.Group != tc.group || q.Edition != tc.edition || q.Height != 1080 || q.VideoCodec != "h264" {
 			t.Fatalf("%q: %+v", tc.name, c)
@@ -623,7 +627,7 @@ func TestCandidateSlowAccounts(t *testing.T) {
 	f.review = func(context.Context) (core.KeepReview, error) {
 		return core.KeepReview{Eligible: []core.Release{torrentRow(1, "Film.2029.1080p.WEB.H264-GRP")}}, nil
 	}
-	f.svc.Holdings = func(ctx context.Context) (map[string]bool, bool) {
+	f.svc.HeldOn = func(ctx context.Context) (map[string][]Place, bool) {
 		<-ctx.Done()
 		return nil, false
 	}
@@ -669,7 +673,7 @@ func TestCandidateShutdown(t *testing.T) {
 		}
 		return core.KeepReview{}, ctx.Err()
 	}
-	f.svc.Holdings = func(ctx context.Context) (map[string]bool, bool) {
+	f.svc.HeldOn = func(ctx context.Context) (map[string][]Place, bool) {
 		<-ctx.Done()
 		if closed.Load() {
 			t.Error("the account reading returned after shutdown finished")
@@ -714,7 +718,7 @@ func TestCandidateSearchPanicJoinsReading(t *testing.T) {
 	manager := actor(2, "sources.manage")
 	var reading, release chan struct{}
 	var read atomic.Bool
-	f.svc.Holdings = func(context.Context) (map[string]bool, bool) {
+	f.svc.HeldOn = func(context.Context) (map[string][]Place, bool) {
 		close(reading)
 		<-release
 		read.Store(true)

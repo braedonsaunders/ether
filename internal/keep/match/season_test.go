@@ -109,19 +109,33 @@ func TestPackEpisodes(t *testing.T) {
 	const name = "Signal.S01.1080p.WEB-DL.H264-GRP"
 	put(rankedHash(21), name, false, "Signal.S01/Signal.S01E01.mkv", "Signal.S01/Signal.S01E02.mkv", "Signal.S01/Harbour.S01E03.mkv", "Signal.S01/04 - Tide.mkv")
 	put(rankedHash(22), name, false)
-	titles := []*core.Title{epTitle(core.EpisodeKey(2, 1, 1)), epTitle(core.EpisodeKey(2, 1, 2)), epTitle(core.EpisodeKey(2, 1, 3)), epTitle(core.EpisodeKey(2, 1, 4)), epTitle(core.EpisodeKey(2, 1, 5))}
+	put(rankedHash(24), name, false, "Signal.S01/Signal.S01E11.mkv", "Signal.S01/Signal.S01E12.mkv")
+	const missing = 0
 	for _, tc := range []struct {
 		name, hash string
+		numbers    []int // the pack's for the episodes 1, 2, 3 and so on
 		want       []bool
 		known      bool
 	}{
 		// Another show's file and one without a season prove nothing.
-		{"stored", rankedHash(21), []bool{true, true, false, false, false}, true},
-		{"no files", rankedHash(22), nil, false},
-		{"never seen", rankedHash(23), nil, false},
-		{"no hash", "", nil, false},
+		{"stored", rankedHash(21), []int{1, 2, 3, 4, 5}, []bool{true, true, false, false, false}, true},
+		{"the pack's own numbers", rankedHash(24), []int{11, 12, 13}, []bool{true, true, false}, true},
+		{"not the catalogue's", rankedHash(21), []int{11, 12}, []bool{false, false}, true},
+		{"without a target", rankedHash(21), []int{missing, 2}, []bool{false, true}, true},
+		{"no files", rankedHash(22), []int{1}, nil, false},
+		{"never seen", rankedHash(23), []int{1}, nil, false},
+		{"no hash", "", []int{1}, nil, false},
 	} {
-		has, known, err := PackEpisodes(s.Vault)(ctx, core.Release{Name: name, InfoHash: tc.hash, Protocol: core.ProtocolTorrent}, titles)
+		var rows []core.Release
+		var titles []*core.Title
+		for i, n := range tc.numbers {
+			r := core.Release{Name: name, InfoHash: tc.hash, Protocol: core.ProtocolTorrent, Info: core.ReleaseInfo{Seasons: []int{1}, FullSeason: true}}
+			if n != missing {
+				r.Target = &core.ReleaseTarget{Season: 1, Episode: n}
+			}
+			rows, titles = append(rows, r), append(titles, epTitle(core.EpisodeKey(2, 1, i+1)))
+		}
+		has, known, err := PackEpisodes(s.Vault)(ctx, rows, titles)
 		if err != nil || known != tc.known || !slices.Equal(has, tc.want) {
 			t.Errorf("%s: %v %v %v", tc.name, has, known, err)
 		}

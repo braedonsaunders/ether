@@ -2,31 +2,11 @@ package debrid
 
 import (
 	"context"
-	"slices"
 	"strings"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/config"
 )
-
-// KeepHeld says for a Keep candidate review what the last reading of every
-// active account (keepReview) shows about each info hash: true when it is finished
-// on an account, false when it is on one but not finished. proven reports
-// that a hash missing from held is on no account. That needs every active
-// account to prove absence by its own provider's authority
-// (Observation.CanProveAbsence: a complete, current, error-free walk of a
-// listing that can prove it, with only whole answers), so one
-// account without a listing, with a presence-only or rolling listing, or
-// read only in part leaves every miss unproven; so does an enabled account
-// that did not start and is not read at all. Presence is always shown.
-func (s *Service) KeepHeld(ctx context.Context, clock func(context.Context) (time.Time, error)) (held map[string]bool, proven bool) {
-	on, proven := s.KeepHeldOn(ctx, clock)
-	held = make(map[string]bool, len(on))
-	for hash, places := range on {
-		held[hash] = slices.ContainsFunc(places, func(p KeepPlace) bool { return p.Finished })
-	}
-	return held, proven
-}
 
 // KeepPlace is one account that has a torrent, finished or not.
 type KeepPlace struct {
@@ -34,8 +14,16 @@ type KeepPlace struct {
 	Finished   bool
 }
 
-// KeepHeldOn is KeepHeld with the accounts that have each hash, in the order
-// of the accounts and each once.
+// KeepHeldOn says for a Keep candidate review what the last reading of every
+// active account (keepReview) shows about each info hash: the accounts that
+// have it, finished or not, in their order and each once. proven reports
+// that a hash missing from on is on no account. That needs every active
+// account to prove absence by its own provider's authority
+// (Observation.CanProveAbsence: a complete, current, error-free walk of a
+// listing that can prove it, with only whole answers), so one account without
+// a listing, with a presence-only or rolling listing, or read only in part
+// leaves every miss unproven; so does an enabled account that did not start
+// and is not read at all. Presence is always shown.
 func (s *Service) KeepHeldOn(ctx context.Context, clock func(context.Context) (time.Time, error)) (on map[string][]KeepPlace, proven bool) {
 	idle := s.keepIdle() // first: one that starts meanwhile is not read either
 	on, proven = keepHeld(s.eachKeepAccount(ctx, func(e *entry, cfg config.DebridProvider) Observation {

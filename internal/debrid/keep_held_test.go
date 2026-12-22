@@ -25,7 +25,7 @@ func TestKeepHeldAuthority(t *testing.T) {
 	for _, kind := range append(slices.Clone(config.DebridKinds), "plugin:fixture") {
 		t.Run(kind, func(t *testing.T) {
 			s, _ := obsService(t, []string{kind}, nil)
-			held, proven := s.KeepHeld(keepReadContext(t.Context()), obsClock)
+			held, proven := finishedOn(s, keepReadContext(t.Context()), obsClock)
 			policy := keepPolicies[kind]
 			if want := policy.lists && policy.absence; proven != want || len(held) != 0 {
 				t.Fatalf("proven %v, want %v; held %v", proven, want, held)
@@ -78,7 +78,7 @@ func TestKeepHeldAuthority(t *testing.T) {
 				clock = obsClock
 			}
 			for range 2 { // a second reading back to back proves no more
-				held, proven := s.KeepHeld(keepReadContext(t.Context()), clock)
+				held, proven := finishedOn(s, keepReadContext(t.Context()), clock)
 				if proven != tc.proven || !maps.Equal(held, tc.held) {
 					t.Fatalf("proven %v, want %v; held %v, want %v", proven, tc.proven, held, tc.held)
 				}
@@ -108,7 +108,7 @@ func TestKeepHeldSharesOneReading(t *testing.T) {
 				})
 				now := time.Now()
 				s.now = func() time.Time { return now }
-				review := func() (map[string]bool, bool) { return s.KeepHeld(keepReadContext(t.Context()), obsClock) }
+				review := func() (map[string]bool, bool) { return finishedOn(s, keepReadContext(t.Context()), obsClock) }
 				held, proven := review()
 				once := requests[kind].Load()
 				if want := !broken && keepPolicies[kind].absence; proven != want || len(held) != 0 || once == 0 {
@@ -151,7 +151,7 @@ func TestKeepHeldExpiredReading(t *testing.T) {
 			s.now = func() time.Time { return now }
 			review := func(want bool) {
 				t.Helper()
-				held, proven := s.KeepHeld(keepReadContext(t.Context()), obsClock)
+				held, proven := finishedOn(s, keepReadContext(t.Context()), obsClock)
 				if proven != want || !held[heldHashB] {
 					t.Fatalf("proven %v, want %v; held %v", proven, want, held)
 				}
@@ -198,7 +198,7 @@ func TestKeepHeldAccountNotStarted(t *testing.T) {
 			first.Enabled = true
 			svc := NewService(config.Debrid{Providers: []config.DebridProvider{first, tc.second}}, opts)
 			t.Cleanup(svc.Close)
-			held, proven := svc.KeepHeld(keepReadContext(t.Context()), obsClock)
+			held, proven := finishedOn(svc, keepReadContext(t.Context()), obsClock)
 			if proven != tc.proven || len(held) != 0 {
 				t.Fatalf("proven %v, want %v; held %v", proven, tc.proven, held)
 			}
@@ -209,7 +209,7 @@ func TestKeepHeldAccountNotStarted(t *testing.T) {
 var heldHashB = strings.Repeat("cd", 20)
 
 // The accounts that have a torrent, each once and finished if any of its items
-// is; KeepHeld says the same without the accounts.
+// is.
 func TestKeepHeldOn(t *testing.T) {
 	row := func(hash string, state ObservedState) ObservedItem { return ObservedItem{Hash: hash, State: state} }
 	seen := func(id string, rows ...ObservedItem) Observation {
@@ -227,4 +227,14 @@ func TestKeepHeldOn(t *testing.T) {
 	if !reflect.DeepEqual(on, want) {
 		t.Errorf("%+v, want %+v", on, want)
 	}
+}
+
+// finishedOn is KeepHeldOn by hash alone: whether an account has it finished.
+func finishedOn(s *Service, ctx context.Context, clock func(context.Context) (time.Time, error)) (map[string]bool, bool) {
+	on, proven := s.KeepHeldOn(ctx, clock)
+	held := make(map[string]bool, len(on))
+	for hash, places := range on {
+		held[hash] = slices.ContainsFunc(places, func(p KeepPlace) bool { return p.Finished })
+	}
+	return held, proven
 }

@@ -9,21 +9,21 @@ import (
 	"github.com/braedonsaunders/ether/internal/vault"
 )
 
-// PackEpisodes says from the stored file list of the torrent r which of
-// titles it has, without a request. An episode counts when Keep's file choice
-// takes a file for it and that file's own name proves the episode, the two
-// rules a held pack is bound by. known is false while no file list is stored.
-func PackEpisodes(v vault.Store) func(ctx context.Context, r core.Release, titles []*core.Title) (has []bool, known bool, err error) {
-	return func(ctx context.Context, r core.Release, titles []*core.Title) ([]bool, bool, error) {
-		hash := r.TorrentInfoHash()
-		if hash == "" {
+// PackEpisodes says from a torrent's stored file list which of titles it has,
+// without a request. rows are the torrent as it was ranked for each of them. An
+// episode counts when Keep's file choice takes a file for that ranking's target
+// and that file's own name proves the target's number, the two rules a held
+// pack is bound by. known is false while this server stores no file list.
+func PackEpisodes(v vault.Store) func(ctx context.Context, rows []core.Release, titles []*core.Title) (has []bool, known bool, err error) {
+	return func(ctx context.Context, rows []core.Release, titles []*core.Title) ([]bool, bool, error) {
+		if len(rows) == 0 || len(rows) != len(titles) || rows[0].TorrentInfoHash() == "" {
 			return nil, false, nil
 		}
-		rec, err := v.Get(ctx, vault.TorrentKey(hash))
+		rec, _, err := vault.ReadTorrentFrame(ctx, v, vault.TorrentKey(rows[0].TorrentInfoHash()))
 		if errors.Is(err, vault.ErrNotFound) || errors.Is(err, vault.ErrPayloadMissing) {
 			return nil, false, nil
 		}
-		if err != nil || rec == nil || rec.Torrent == nil || len(rec.Torrent.Files) == 0 {
+		if err != nil || len(rec.Torrent.Files) == 0 {
 			return nil, false, err
 		}
 		files := make([]debrid.File, 0, len(rec.Torrent.Files))
@@ -31,9 +31,12 @@ func PackEpisodes(v vault.Store) func(ctx context.Context, r core.Release, title
 			files = append(files, debrid.File{Path: f.Path, Size: f.Size})
 		}
 		has := make([]bool, len(titles))
-		for i, t := range titles {
-			chosen, err := debrid.KeepChoose(files, core.Release{Name: r.Name}, t)
-			has[i] = err == nil && namesEpisode(chosen.Path, r.Name, t.Season, t.Episode)
+		for i, r := range rows {
+			if r.Target == nil {
+				continue
+			}
+			chosen, err := debrid.KeepChoose(files, r, titles[i])
+			has[i] = err == nil && namesEpisode(chosen.Path, r.Name, r.Target.Season, r.Target.Episode)
 		}
 		return has, true, nil
 	}

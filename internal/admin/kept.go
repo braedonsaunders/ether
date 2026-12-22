@@ -182,9 +182,15 @@ func (h *Handler) keptSeasonCandidates(r *http.Request, p keep.Principal) (any, 
 			if c.Pack == nil {
 				continue
 			}
-			for i, a := range c.Pack.Accounts {
-				c.Pack.Accounts[i].Name, c.Pack.Accounts[i].Service = accounts[a.Account][0], accounts[a.Account][1]
+			on := []keep.Place{}
+			for _, a := range c.Pack.Accounts {
+				// One that was removed since is nobody's account.
+				if name, ok := accounts[a.Account]; ok {
+					a.Name, a.Service = name[0], name[1]
+					on = append(on, a)
+				}
 			}
+			c.Pack.Accounts = on
 		}
 	}
 	return out, nil

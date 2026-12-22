@@ -24,9 +24,9 @@ func (f *keptFixture) reviewing(review func() (core.KeepReview, error)) *atomic.
 		calls.Add(1)
 		return review()
 	}
-	f.svc.Holdings = func(context.Context) (map[string]bool, bool) {
+	f.svc.HeldOn = func(context.Context) (map[string][]keep.Place, bool) {
 		calls.Add(1)
-		return map[string]bool{keptHash: true}, true
+		return map[string][]keep.Place{keptHash: {{Account: "deb-1", Finished: true}}}, true
 	}
 	return &calls
 }
@@ -192,9 +192,8 @@ func TestKeptSeasonCandidates(t *testing.T) {
 	titled := core.Title{Key: episode, Type: core.TypeEpisode, Season: 1, Episode: 2, Released: time.Now().AddDate(-1, 0, 0)}
 	f.svc.CatalogTitle = func(context.Context, core.RatingKey) (*core.Title, error) { return &titled, nil }
 	f.svc.Season = func(t *core.Title) (int, bool) { return t.Season, t.Season > 0 }
-	f.svc.Episodes = func(context.Context, core.RatingKey) ([]core.RatingKey, error) { return []core.RatingKey{episode}, nil }
 	f.svc.HeldOn = func(context.Context) (map[string][]keep.Place, bool) {
-		return map[string][]keep.Place{keptHash: {{Account: "deb-1", Finished: true}}}, true
+		return map[string][]keep.Place{keptHash: {{Account: "removed since", Finished: true}, {Account: "deb-1", Finished: true}}}, true
 	}
 	searched := 0
 	f.svc.ReviewSeason = func(_ context.Context, episodes []core.KeepSeasonEpisode) ([]core.KeepSeasonReview, error) {

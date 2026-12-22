@@ -222,7 +222,7 @@ func TestKeepTorBoxAbsenceFlag(t *testing.T) {
 					t.Errorf("absence %t, lookup %t", o.CanProveAbsence(), o.MissingLookup() != nil)
 				}
 				s, _ = c.service(t)
-				held, proven := s.KeepHeld(t.Context(), obsClock)
+				held, proven := finishedOn(s, t.Context(), obsClock)
 				if proven != (on && whole) || held[notListed] {
 					t.Errorf("held check proven %t", proven)
 				}

@@ -270,7 +270,7 @@ func TestKeepTargetEmptyAnswers(t *testing.T) {
 			case cover != complete && o.MissingLookup() != nil:
 				t.Fatal("an exact lookup may go ahead on a reading that is not complete")
 			}
-			// The candidate review's reading (KeepHeld) grades the same
+			// The candidate review's reading (KeepHeldOn) grades the same
 			// answers by the same rule.
 			r := s.ObserveKeepAccounts(t.Context(), obsClock)[0]
 			if r.Coverage != o.Coverage || r.CanProveAbsence() != o.CanProveAbsence() {
