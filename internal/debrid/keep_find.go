@@ -66,11 +66,11 @@ func (s *keepSearch) result(err error) (keepFound, error) {
 	return s.found, nil
 }
 
-// keepFind is the one answer to "is this hash on the account" for a Keep add:
-// before the add, after an item turned out gone (not), and before another add
-// while the answer of an earlier one is missing. It walks the account's listing once,
-// row by row, and Play's lists learn nothing from it. An error means that the
-// account may hold the hash: nothing is added.
+// keepFind reads the account's whole list for one hash: before another add
+// while the answer of an earlier one is missing, and for a private torrent.
+// Any other add asks less (keepLook). It walks the listing once, row by row,
+// and Play's lists learn nothing from it. not is an item that turned out gone.
+// An error means that the account may hold the hash: nothing is added.
 func keepFind(ctx context.Context, p Provider, hash, not string) (keepFound, error) {
 	s := keepSearch{p: p, hash: hash, not: not}
 	switch p := p.(type) {
@@ -113,12 +113,10 @@ func keepFind(ctx context.Context, p Provider, hash, not string) (keepFound, err
 // keepProgress looks for the hash after an earlier add of it stayed
 // unconfirmed: a finished item is used and one in transfer followed, whoever
 // made it. None is taken for that add's own. One waiting for its selection
-// proves nothing about that add, and the add stays unconfirmed.
-func keepProgress(ctx context.Context, p Provider, hash string, search *keepAddSearch) (string, error) {
-	found, err := search.found, error(nil)
-	if !search.done {
-		found, err = keepFind(ctx, p, hash, "")
-	}
+// proves nothing about that add, and the add stays unconfirmed. This is the
+// one case in which an add reads the whole list.
+func keepProgress(ctx context.Context, p Provider, hash string) (string, error) {
+	found, err := keepFind(ctx, p, hash, "")
 	if err == nil && (found.id == "" || found.waits) {
 		return "", errRDAddUnconfirmed
 	}
@@ -134,9 +132,14 @@ func keepFinds(p Provider) bool {
 	return false
 }
 
-// keepHint is an id Play's lists remember for the hash. It may be old: its
-// item is read before anything follows from it, and no id says nothing.
-func keepHint(p Provider, hash string) (id string) {
+// keepHint is an id Ether remembers for the hash, from Keep's knowledge of the
+// account or from Play's lists. It may be old: its item is read before
+// anything follows from it, and no id says nothing.
+func (e *entry) keepHint(hash string) (id string) {
+	if found, err := e.keepKnown().find(e.p, hash, ""); err == nil && found.id != "" {
+		return found.id
+	}
+	p := e.p
 	switch p := p.(type) {
 	case *realDebrid:
 		id, _ = p.list.known(p.opts.Now(), hash)
@@ -175,44 +178,37 @@ func keepListsAtAdd(p Provider) bool {
 	return false
 }
 
-// keepAddSearch is the search before a Keep add, made at most once for each.
-type keepAddSearch struct {
-	done  bool
-	found keepFound
-}
-
-func (k *keepAddSearch) find(ctx context.Context, p Provider, hash, not string) (id string, err error) {
-	if k.done || keepListsAtAdd(p) {
-		return "", nil
-	}
-	k.done = true
-	k.found, err = keepFind(ctx, p, hash, not)
-	return k.found.id, err
-}
-
 // keepReclaim is reclaimOrFind for a Keep add that cannot use item stale:
-// before one is added, the account is searched for another item of the hash.
-// The memory of an item that is gone or failed is dropped. One that waits for
-// another add's file selection (leftover) is still there.
-func (s *Service) keepReclaim(ctx context.Context, e *entry, hash, stale string, leftover bool, search *keepAddSearch) (string, func(), error) {
+// before one is added, Ether looks for another item of the hash (keepLook).
+// The memory of an item that is gone or failed is dropped, and the newest page
+// read before is out of date with it. One that waits for another add's file
+// selection (leftover) is still there.
+func (s *Service) keepReclaim(ctx context.Context, e *entry, hash, stale string, leftover, private bool) (string, func(), error) {
 	not := stale
 	if leftover {
 		not = ""
 	} else {
 		keepForget(e.p, stale)
+		e.keepKnown().ended(stale)
 	}
 	id, release, err := s.reclaimAdd(ctx, e, hash, stale)
 	if err != nil || id != "" {
 		return id, release, err
 	}
-	if id, err = search.find(ctx, e.p, hash, not); err != nil {
+	found, _ := e.keepKnown().find(e.p, hash, not)
+	if found.id == "" || found.waits {
+		if err = s.keepReady(ctx, e); err == nil {
+			found, err = s.keepLook(ctx, e, hash, not, private)
+		}
+	}
+	if err != nil {
 		release()
 		return "", func() {}, err
 	}
-	if leftover && search.found.waits {
-		id = "" // stale, or another of no use either
+	if leftover && found.waits {
+		found.id = "" // stale, or another of no use either
 	}
-	return id, release, nil
+	return found.id, release, nil
 }
 
 // keepLoose, set only by tests, is told of a request of an admitted Keep add

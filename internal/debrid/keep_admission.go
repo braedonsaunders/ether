@@ -493,6 +493,11 @@ func (s *Service) AcquireForKeep(ctx context.Context, providerID string, req Kee
 		return rcpt, core.ErrWaitingForSlot
 	}
 	now := s.now()
+	// A pause the provider asked for, or a login it refused, stops the look
+	// at a known item too.
+	if err := e.blocked(now); err != nil {
+		return rcpt, err
+	}
 	if err := s.keepRefusalWait(ctx, e, hash, now); err != nil {
 		return rcpt, err
 	}
@@ -542,6 +547,7 @@ func (s *Service) AcquireForKeep(ctx context.Context, providerID string, req Kee
 		err = refused // as the provider answered
 	}
 	rcpt = t.receipt(rcpt, p, err, parent.Err() != nil)
+	e.keepKnown().answered(rcpt, s.now())
 	// Settlement does not depend on the caller still waiting.
 	wctx, cancel := context.WithTimeout(context.WithoutCancel(parent), keepSettleTimeout)
 	defer cancel()

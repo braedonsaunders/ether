@@ -779,6 +779,7 @@ func (p *allDebrid) Remove(ctx context.Context, torrentID string) (err error) {
 		}
 	}
 	if err == nil || errors.Is(err, ErrGone) {
+		p.pace.known.forget(torrentID)
 		p.list.forget(torrentID)
 	}
 	return err

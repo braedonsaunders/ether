@@ -2734,18 +2734,11 @@ func (s *Service) acquireOn(ctx context.Context, e *entry, base Payload, choose 
 			return Payload{}, core.ErrNotCached
 		}
 	}
-	var search keepAddSearch
 	remembers := torrentID != "" // an item Ether remembers, not read yet
 	if torrentID == "" && !remembered.needsReconciliation() {
 		if keepSent(ctx) && keepFinds(e.p) {
-			if torrentID = keepHint(e.p, hash); torrentID != "" {
-				remembers = true
-			} else if id, err := search.find(ctx, e.p, hash, ""); err != nil {
-				observe(err)
-				return Payload{}, err
-			} else {
-				torrentID = id
-			}
+			torrentID = e.keepHint(hash)
+			remembers = torrentID != ""
 		} else if fast, ok := e.p.(knownTorrentFinder); ok {
 			// Atomic cached-only providers need no account listing before
 			// foreground creation. Background discovery reads only local
@@ -2811,6 +2804,21 @@ func (s *Service) acquireOn(ctx context.Context, e *entry, base Payload, choose 
 		cacheOnlyBackground = true
 		lane.Shadow(lane.SiteAcquireCached, laneOf(ctx), lane.CachedAcquire, e.laneClass(), lane.Yes)
 	}
+	if torrentID == "" && keepSent(ctx) && keepFinds(e.p) {
+		// What can stop the add is asked before the account is read for it.
+		if err := s.keepReady(ctx, e); err != nil {
+			return Payload{}, err
+		}
+		// After an unanswered add the whole list is read instead (keepProgress).
+		if !remembered.needsReconciliation() && !e.api.keepUnanswered(hash) {
+			found, err := s.keepLook(ctx, e, hash, "", base.Private)
+			if err != nil {
+				observe(err)
+				return Payload{}, err
+			}
+			torrentID = found.id
+		}
+	}
 	timedChoose := func(files []File) (File, error) {
 		start := time.Now()
 		defer func() { selectDuration += time.Since(start) }()
@@ -2827,7 +2835,7 @@ func (s *Service) acquireOn(ctx context.Context, e *entry, base Payload, choose 
 	s.mediaPausedMu.RLock()
 	mediaEngine := s.mediaEngine
 	s.mediaPausedMu.RUnlock()
-	req := AcquireRequest{mediaEngine: mediaEngine, mediaAccount: e.config().ID, provider: e.p, InfoHash: hash, Magnet: base.Magnet, torrentData: base.torrentData, TorrentID: torrentID, search: search, Choose: timedChoose, CachedOnly: cachedOnly,
+	req := AcquireRequest{mediaEngine: mediaEngine, mediaAccount: e.config().ID, provider: e.p, InfoHash: hash, Magnet: base.Magnet, torrentData: base.torrentData, TorrentID: torrentID, Choose: timedChoose, CachedOnly: cachedOnly,
 		RemoveUncached: cfg.RemoveUncached, Private: base.Private, AllowCompressedZip: base.Target != nil && base.Target.AllowNonVideo, MayRemove: s.mayRemove(e.config().ID)}
 	if t := keepTicketOf(ctx); t != nil {
 		// One answer for the check before a send and the clean-up after it.
@@ -3068,13 +3076,12 @@ func (s *Service) acquireOn(ctx context.Context, e *entry, base Payload, choose 
 		req.claims.setSite("readd")
 		reclaim := func() (string, func(), error) { return s.reclaimOrFind(ctx, e, hash, torrentID, err) }
 		if keepSent(ctx) && keepFinds(e.p) {
-			reclaim = func() (string, func(), error) { return s.keepReclaim(ctx, e, hash, torrentID, leftover, &search) }
+			reclaim = func() (string, func(), error) { return s.keepReclaim(ctx, e, hash, torrentID, leftover, base.Private) }
 		}
 		id, release, cerr := reclaim()
 		if cerr == nil {
 			defer release()
 			req.TorrentID = id
-			req.search = search
 			s.takeUp(e.accountFP(), id)
 			acq, err = acquire()
 		} else {

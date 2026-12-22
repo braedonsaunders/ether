@@ -62,6 +62,7 @@ type findAccount struct {
 	answer string // of the add: "", "duplicate" or "lost"
 	gone   map[string]bool
 	lists  int
+	asked  int  // requests of any kind
 	late   bool // the rows show only once an add left
 }
 
@@ -75,6 +76,7 @@ func newFindAccount(t *testing.T, kind string, rows ...findRow) *findAccount {
 func (a *findAccount) serve(w http.ResponseWriter, r *http.Request) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	a.asked++
 	q, path := r.URL.Query(), r.URL.Path
 	if endpointClass(apiRequest{method: r.Method, path: path, query: q}) == "add" {
 		switch a.answer {
@@ -98,6 +100,9 @@ func (a *findAccount) serve(w http.ResponseWriter, r *http.Request) bool {
 	}
 	id := q.Get("id")
 	switch {
+	case obsAccounts[path] != "":
+		fmt.Fprint(w, obsAccounts[path])
+		return true
 	case path == "/torrents", path == "/cloud/history", path == "/v4.1/magnet/status" && id == "", path == tbListPath && id == "":
 		a.lists++
 		var rows []string
@@ -395,39 +400,29 @@ func TestKeepActiveShareIsForTheUpload(t *testing.T) {
 	}
 }
 
-// A search that the read budget stops says nothing about what it did not
-// reach: the add waits. One that finds the item before the stop uses it.
-func TestKeepSearchStopsAtTheBudget(t *testing.T) {
+// An add reads the newest page of a large account and no more, whatever its
+// size: an item on it is used, and an older one nobody here knows of does not
+// keep the release from being added.
+func TestKeepAddReadsTheNewestPage(t *testing.T) {
 	for name, tc := range map[string]struct {
 		total, at int // the wanted row's place, 0 for none
 		pad       int // bytes added to each row
 		outcome   KeepOutcome
-		lists     int
 	}{
-		"rows, not reached":  {20000, 0, 0, KeepUnsent, rdListMaxPages},
-		"rows, found":        {20000, 9000, 0, KeepReused, rdListMaxPages},
-		"bytes, not reached": {5000, 0, 1000, KeepUnsent, 2},
-		"bytes, found":       {5000, 50, 1000, KeepReused, 2},
+		"empty":                         {0, 0, 0, KeepReady},
+		"one page":                      {100, 0, 0, KeepReady},
+		"last on the page":              {101, 100, 0, KeepReused},
+		"first after the page":          {101, 101, 0, KeepReady},
+		"more than one whole reading":   {20000, 0, 0, KeepReady},
+		"far down":                      {20000, 9000, 0, KeepReady},
+		"rows too large for a big page": {5000, 0, 1000, KeepReady},
+		"on the page, rows too large":   {5000, 50, 1000, KeepReused},
 	} {
 		t.Run(name, func(t *testing.T) {
 			a := newBigAccount(t, tc.total, tc.at, tc.pad)
 			r, err := a.keep(keepAll(a.service(store.OpenTest(t), nil)))
-			if r.Outcome != tc.outcome || r.Sent || a.adds.Load() != 0 || a.lists > tc.lists {
+			if r.Outcome != tc.outcome || (a.adds.Load() == 1) != (tc.outcome == KeepReady) || a.lists != 1 {
 				t.Errorf("%v, %d adds, %d reads: %v", r.Outcome, a.adds.Load(), a.lists, err)
-			}
-		})
-	}
-}
-
-// What one add asks of the account's listing, by its size.
-func TestKeepSearchRequests(t *testing.T) {
-	for total, want := range map[int]int{0: 1, 100: 1, 101: 1, 5000: 1, 5001: 3} {
-		t.Run(strconv.Itoa(total), func(t *testing.T) {
-			a := newBigAccount(t, total, 0, 0)
-			r, err := a.keep(keepAll(a.service(store.OpenTest(t), nil)))
-			t.Logf("%d torrents: %d list requests", total, a.lists)
-			if r.Outcome != KeepReady || a.adds.Load() != 1 || a.lists != want {
-				t.Errorf("%v, %d adds, %d reads, want %d: %v", r.Outcome, a.adds.Load(), a.lists, want, err)
 			}
 		})
 	}

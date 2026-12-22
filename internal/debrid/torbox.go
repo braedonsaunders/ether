@@ -823,6 +823,7 @@ func (p *torBox) Remove(ctx context.Context, torrentID string) error {
 	}
 	p.forgetKnown(torrentID)
 	p.recent.forget(torrentID)
+	p.api.known.forget(torrentID)
 	p.forgetZipCD(torrentID)
 	n, err := strconv.ParseInt(torrentID, 10, 64)
 	var idv any = torrentID

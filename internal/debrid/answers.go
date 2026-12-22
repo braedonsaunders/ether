@@ -347,6 +347,17 @@ func (p *accountPacer) pruneKeepSends(now time.Time) {
 	})
 }
 
+// keepUnanswered reports a Keep add of the hash whose answer is missing.
+func (p *accountPacer) keepUnanswered(hash string) bool {
+	if p == nil {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	at, sent := p.keepSends[strings.ToLower(hash)]
+	return sent && p.clock().Before(at.Add(keepSendWindow))
+}
+
 type hashOwnerKey struct{}
 
 // Ownership, including whether a send crossed the dispatch boundary, is
@@ -435,7 +446,7 @@ func (o *hashOwner) reconcile(ctx context.Context, req *AcquireRequest) error {
 		var err error
 		provider := req.provider
 		if keepSent(ctx) && keepFinds(provider) {
-			id, err = keepProgress(ctx, provider, o.hash, &req.search)
+			id, err = keepProgress(ctx, provider, o.hash)
 			provider = nil
 		}
 		switch provider := provider.(type) {

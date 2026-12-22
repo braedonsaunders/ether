@@ -252,8 +252,6 @@ type AcquireRequest struct {
 	// claims records each add this request sends (claims.go); nil records
 	// nothing.
 	claims *claimScope
-	// search is what a Keep add read of the account before it.
-	search keepAddSearch
 }
 
 // mayRemove reports whether a torrent added by this request may be removed.

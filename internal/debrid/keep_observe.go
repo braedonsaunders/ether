@@ -212,7 +212,7 @@ func (s *Service) observeKeepAccount(ctx context.Context, e *entry, cfg config.D
 	if clock == nil {
 		clock = hook.clock
 	}
-	started := false
+	started, began := false, s.now()
 	switch {
 	case !current() || core.ExplicitPlay(ctx):
 		o.Err = ErrListIncomplete // refused before the clock is read
@@ -254,6 +254,9 @@ func (s *Service) observeKeepAccount(ctx context.Context, e *entry, cfg config.D
 	default:
 		o.Coverage = CoverageFailed
 		o.QueueRead = false
+	}
+	if o.Coverage >= CoveragePartial {
+		e.keepKnown().note(o.Rows, began, o.Coverage == CoverageComplete)
 	}
 	if hook.record != nil && o.Identified() {
 		if err := hook.record(ctx, o); err != nil {

@@ -565,6 +565,12 @@ func runParity(t *testing.T, row parityRow, before bool, keepAdd func(context.Co
 			t.Fatalf("%d of %d scripted states served after %d adds", reads, len(row.states), parityAdds)
 		}
 		f.clock.add(parityGap)
+		// Each add is compared by itself. That the next one of a release
+		// follows the item this one made is TestKeepAddAsksWhatIsNotKnown's.
+		known := s.active()[0].keepKnown()
+		known.mu.Lock()
+		known.rows, known.hash, known.page = nil, nil, time.Time{}
+		known.mu.Unlock()
 	}
 	s.Close()
 	// The mock server may still be finishing a request after the service closes.

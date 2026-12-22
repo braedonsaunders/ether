@@ -112,6 +112,12 @@ func (s *Service) LookupKeepItem(ctx context.Context, providerID, credentialFP s
 	}); err != nil {
 		return KeepLookup{Err: err}
 	}
+	switch out.Answer {
+	case KeepPresent:
+		e.keepKnown().learn(ObservedItem{kind, id, out.Hash, out.State}, s.now())
+	case KeepGone:
+		e.keepKnown().forget(id)
+	}
 	return out
 }
 

@@ -499,7 +499,7 @@ func TestKeepAddsAnItemThatIsGone(t *testing.T) {
 					f.hold.Store(&back)
 					got, err := add(b)
 					want, adds := KeepReady, int64(2)
-					if !own && (remote || age < 24*time.Hour) {
+					if !own {
 						want, adds = KeepUnsent, 1
 					}
 					if got != want || int64(f.adds.Load()) != adds {

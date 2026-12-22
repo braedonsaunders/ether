@@ -519,14 +519,14 @@ func (p *realDebrid) findOther(ctx context.Context, hash, stale string, cause er
 // unconfirmed, for a Keep add: an item to use or follow (keepProgress), or
 // none. With none a new add may leave once the earlier one's send window
 // has passed; an item that only waits for its selection never holds it.
-func (p *realDebrid) keepSettled(ctx context.Context, key answerKey, search *keepAddSearch) (id string, settled bool, err error) {
+func (p *realDebrid) keepSettled(ctx context.Context, key answerKey) (id string, settled bool, err error) {
 	now := p.opts.Now()
 	previous := p.pace.answer(ctx, key, now)
 	if !previous.needsReconciliation() {
 		return "", true, nil
 	}
 	p.pace.noteRemembered()
-	id, err = keepProgress(ctx, p, key.hash, search)
+	id, err = keepProgress(ctx, p, key.hash)
 	if errors.Is(err, errRDAddUnconfirmed) && !now.Before(previous.expires.Add(keepSendWindow-answerHoldTTL)) {
 		err = nil
 	}
@@ -800,7 +800,7 @@ func (p *realDebrid) acquire(ctx context.Context, req AcquireRequest) (_ *Acquir
 	key := answerKey{hash: req.InfoHash}
 	settled := false // Keep: an earlier unconfirmed add no longer holds this one
 	if id == "" && keepTicketOf(ctx) != nil {
-		if id, settled, err = p.keepSettled(ctx, key, &req.search); err != nil {
+		if id, settled, err = p.keepSettled(ctx, key); err != nil {
 			return nil, err
 		}
 	}
@@ -1099,6 +1099,7 @@ func (p *realDebrid) Remove(ctx context.Context, torrentID string) error {
 	}
 	if err == nil || errors.Is(err, ErrGone) {
 		p.list.forget(torrentID)
+		p.pace.known.forget(torrentID)
 	}
 	return err
 }
