@@ -182,8 +182,11 @@ func TestAdoptionUnusable(t *testing.T) {
 			}
 			check(t, err)
 			j = must(s.Job(ctx, j.ID))
-			if got.Bound || got.Decision.Action != DispatchClose || lastOutcome(j.Attempts, d.ReleaseID) != "failed" || !Spent(j.Attempts, d.ReleaseID) || j.Adds != adds {
-				t.Fatalf("unusable: %+v, outcome %q, job %+v", got, lastOutcome(j.Attempts, d.ReleaseID), j)
+			if got.Bound || got.Decision.Action != DispatchClose || lastOutcome(j.Attempts, d.ReleaseID, "") != "failed" || !Spent(j.Attempts, d.ReleaseID, "") || j.Adds != adds {
+				t.Fatalf("unusable: %+v, outcome %q, job %+v", got, lastOutcome(j.Attempts, d.ReleaseID, ""), j)
+			}
+			if last := j.Attempts[len(j.Attempts)-1]; last.Content != d.ContentKey {
+				t.Errorf("the attempt names content %q, want %q", last.Content, d.ContentKey)
 			}
 			if _, open := openRow(t, db, d.ID); open {
 				t.Error("dispatch still open")

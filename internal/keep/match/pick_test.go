@@ -254,7 +254,7 @@ func TestPickGoneWithOpenAdd(t *testing.T) {
 					t.Fatalf("unusable: %+v", r)
 				}
 				j = settle(t, s, j, r)
-				if open := must(s.Store.TitleDispatches(ctx, j.KeepID, j.TitleKey)); len(open) != 0 || !keep.Spent(j.Attempts, picked.ID) || j.Reason != keep.ReasonPicked {
+				if open := must(s.Store.TitleDispatches(ctx, j.KeepID, j.TitleKey)); len(open) != 0 || !keep.Spent(j.Attempts, picked.ID, "") || j.Reason != keep.ReasonPicked {
 					t.Fatalf("unusable: open %+v, job %+v", open, j)
 				}
 				return

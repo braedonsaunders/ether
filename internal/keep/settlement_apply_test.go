@@ -760,7 +760,7 @@ func TestSettleAttempts(t *testing.T) {
 		must(s.SettleDispatch(ctx, inline(j), in, park))
 		got := must(s.Job(ctx, j.ID)).Attempts
 		switch {
-		case tc.want == "" && len(got) != 0, tc.want != "" && (len(got) != 1 || got[0] != Attempt{ReleaseID: d.ReleaseID, Outcome: tc.want}):
+		case tc.want == "" && len(got) != 0, tc.want != "" && (len(got) != 1 || got[0] != Attempt{ReleaseID: d.ReleaseID, Outcome: tc.want, Content: d.ContentKey}):
 			t.Errorf("%s: %+v", tc.name, got)
 		}
 	}

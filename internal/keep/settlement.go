@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"slices"
 	"strings"
 	"time"
 
@@ -284,12 +283,12 @@ func (s *Store) SettleDispatch(ctx context.Context, by Settler, in Settlement, n
 		}
 		// A charge records the send; a close on a row charged before
 		// records only new information.
-		appended := j.ID != 0 && !invalid && (out.Charged || closes && outcome != lastOutcome(j.Attempts, id))
+		appended := j.ID != 0 && !invalid && (out.Charged || closes && outcome != lastOutcome(j.Attempts, id, d.ContentKey))
 		if out.Charged {
 			j.Adds++
 		}
 		if appended {
-			j = addAttempt(j, id, outcome)
+			j = addAttempt(j, Attempt{ReleaseID: id, Outcome: outcome, Content: d.ContentKey})
 		}
 		if dec.Action == DispatchBind && j.active() && out.Current {
 			if d.Private && !descriptorPrivate {
@@ -577,31 +576,24 @@ func oneItem(d Dispatch, in Settlement) bool {
 	return one(d.ItemID, in.Receipt.ItemID, item) && one(d.QueueID, in.Receipt.QueueID, queue)
 }
 
-// Spent reports whether the attempts spend release id for this job: its
-// last recorded send was refused, failed, never arrived or found no
-// account, or UnconfirmedMisses of its sends were never seen on the
-// account before a clean reading missed them. Matching skips a spent
-// release and found never names one.
-func Spent(attempts []Attempt, id string) bool {
-	switch lastOutcome(attempts, id) {
+// Spent reports whether the attempts spend the release id of content hash
+// ("" when it has none, or it is not known) for this job: its last recorded
+// send was refused, failed, never arrived or found no account, or
+// UnconfirmedMisses of its sends were never seen on the account before a
+// clean reading missed them. Every release of a spent content is spent
+// (Attempt). Matching skips a spent release and found never names one.
+func Spent(attempts []Attempt, id, hash string) bool {
+	switch lastOutcome(attempts, id, hash) {
 	case "refused", "failed", "not-arrived", "no-account":
 		return true
 	}
 	misses := 0
 	for _, a := range attempts {
-		if a.ReleaseID == id && a.Outcome == unconfirmedMiss {
+		if a.Outcome == unconfirmedMiss && a.about(id, hash) {
 			misses++
 		}
 	}
 	return misses >= UnconfirmedMisses
-}
-
-// RefusedContent reports whether the attempts refused content hash (as
-// core.Release.TorrentInfoHash gives it) for this job: a release refused
-// before any send names its content, and an indexer that gives the same
-// content a new id each search does not get it tried again.
-func RefusedContent(attempts []Attempt, hash string) bool {
-	return hash != "" && slices.ContainsFunc(attempts, func(a Attempt) bool { return a.Outcome == "refused" && a.Content == hash })
 }
 
 // unconfirmedMiss is the attempt record of an add that nothing ever showed
@@ -616,10 +608,11 @@ const unconfirmedMiss = "unconfirmed-miss"
 // first unconfirmed miss, then the next candidate.
 const UnconfirmedMisses = 3
 
-// lastOutcome is the outcome last recorded for release id, if any.
-func lastOutcome(attempts []Attempt, id string) string {
+// lastOutcome is the outcome last recorded for the release id of content
+// hash, if any.
+func lastOutcome(attempts []Attempt, id, hash string) string {
 	for i := len(attempts) - 1; i >= 0; i-- {
-		if attempts[i].ReleaseID == id {
+		if attempts[i].about(id, hash) {
 			return attempts[i].Outcome
 		}
 	}

@@ -80,15 +80,15 @@ func TestExecuteProviders(t *testing.T) {
 					if state == "permission" {
 						reason = "permission denied"
 					}
-					if len(rows) != 1 || rows[0].ItemID != "77" || rows[0].SelectCount != 1 || terminal(got)[rankedRows(1)[0].ID] || got.SelectionStop != reason || got.Outcome != keep.JobSelectionStopped || got.Park != keep.ParkEvidence {
+					if len(rows) != 1 || rows[0].ItemID != "77" || rows[0].SelectCount != 1 || keep.Spent(got.Attempts, "r000", rankedHash(0)) || got.SelectionStop != reason || got.Outcome != keep.JobSelectionStopped || got.Park != keep.ParkEvidence {
 						t.Fatal(got, r.Settle, r.Err, rows)
 					}
 				} else if state == "link-denied" {
-					if got.SelectionStop != "" || len(rows) != 0 || !terminal(got)[rankedRows(1)[0].ID] {
+					if got.SelectionStop != "" || len(rows) != 0 || !keep.Spent(got.Attempts, "r000", rankedHash(0)) {
 						t.Fatal(got, r.Err, rows)
 					}
 				} else if state == "account-full" {
-					if terminal(got)[rankedRows(1)[0].ID] || got.Attempts[0].Outcome != "account-full" || !got.WaitUntil.After(executionTime) || len(rows) != 0 {
+					if keep.Spent(got.Attempts, "r000", rankedHash(0)) || got.Attempts[0].Outcome != "account-full" || !got.WaitUntil.After(executionTime) || len(rows) != 0 {
 						t.Fatal(got, r.Err, rows)
 					}
 				} else if state == "pending" {

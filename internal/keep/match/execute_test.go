@@ -743,8 +743,8 @@ func TestExecuteAdmission(t *testing.T) {
 				next := must(runner.Continuation(r)(j, keep.Settled{Current: true, Decision: keep.DispatchDecision{Action: keep.DispatchRelease}}, executionTime))
 				next.OwnerNode = j.OwnerNode
 				got := must(s.Store.UpdateJob(ctx, next))
-				if calls != 1 || got.Adds != 0 || !terminal(got)["r000"] || got.WaitUntil.After(executionTime) {
-					t.Fatalf("calls %d, adds %d, spent %v, wait %v", calls, got.Adds, terminal(got), got.WaitUntil)
+				if calls != 1 || got.Adds != 0 || !keep.Spent(got.Attempts, "r000", rankedHash(0)) || got.WaitUntil.After(executionTime) {
+					t.Fatalf("calls %d, adds %d, attempts %v, wait %v", calls, got.Adds, got.Attempts, got.WaitUntil)
 				}
 			case "no hash":
 				if r.Verdict != runner.NoRelease || calls != 0 {

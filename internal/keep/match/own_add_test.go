@@ -180,7 +180,7 @@ func finishedAdd(t *testing.T, kind string, picked, usable bool, rows []core.Rel
 	}
 	b := must(s.Store.Bindings(ctx, j.KeepID))[0]
 	if !usable {
-		if b.HoldID != 0 || !keep.Spent(j.Attempts, "r000") || picked != (j.Status == keep.JobFailed) {
+		if b.HoldID != 0 || !keep.Spent(j.Attempts, "r000", "") || picked != (j.Status == keep.JobFailed) {
 			t.Fatalf("unusable: binding %+v, job %+v", b, j)
 		}
 		return

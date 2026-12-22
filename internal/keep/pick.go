@@ -204,7 +204,7 @@ func pickSummary(j *Job, revision int64) *PickSummary {
 	case j.Status == JobQueued || j.Status == JobRunning:
 		out.Status = PickQueued
 	case j.Status == JobFailed:
-		out.Status, out.Outcome = PickFailed, pickFailure(j, p.Release)
+		out.Status, out.Outcome = PickFailed, pickFailure(j, p)
 	case j.Outcome == JobDownloading:
 		out.Status = PickPending
 	default:
@@ -221,13 +221,13 @@ var pickFailures = map[string]string{
 	"unconfirmed-miss": "not-arrived", // a repeated clean miss, once it spends
 }
 
-// pickFailure is why the failed pick j of release ended: one of
-// pickFailures' values or "sends-spent".
-func pickFailure(j *Job, release string) string {
-	if j.Adds >= MaxAdds && !Spent(j.Attempts, release) {
+// pickFailure is why the failed pick p of job j ended: one of pickFailures'
+// values or "sends-spent".
+func pickFailure(j *Job, p Pick) string {
+	if j.Adds >= MaxAdds && !Spent(j.Attempts, p.Release, p.Content) {
 		return "sends-spent"
 	}
-	if out, ok := pickFailures[lastOutcome(j.Attempts, release)]; ok {
+	if out, ok := pickFailures[lastOutcome(j.Attempts, p.Release, p.Content)]; ok {
 		return out
 	}
 	return "sends-spent"

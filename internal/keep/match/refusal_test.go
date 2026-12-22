@@ -144,12 +144,12 @@ func TestExecutePreSendRefusals(t *testing.T) {
 					}
 					return
 				case order[1] == "wait":
-					if r.Verdict == runner.Refused || keep.Spent(r.Attempts, "r000") || r.WaitProviderID != "two" {
+					if r.Verdict == runner.Refused || keep.Spent(r.Attempts, "r000", "") || r.WaitProviderID != "two" {
 						t.Fatalf("a waiting account excluded the release: %+v", r)
 					}
 					return
 				}
-				if r.Verdict != runner.Refused || !keep.Spent(r.Attempts, "r000") || r.Err != nil {
+				if r.Verdict != runner.Refused || !keep.Spent(r.Attempts, "r000", "") || r.Err != nil {
 					t.Fatalf("not excluded: calls %v, %+v", calls, r)
 				}
 				// The next candidate is tried.
@@ -187,7 +187,7 @@ func TestExecuteUnsentPendingIsNoRefusal(t *testing.T) {
 		return debrid.KeepReceipt{Outcome: debrid.KeepPending, ItemID: "77"}, fmt.Errorf("real-debrid: torrent is downloading: %w", core.ErrNotCached)
 	}
 	r := s.NewPass().Run(ctx, j)
-	if r.Verdict != runner.Downloading || !slices.Equal(calls, []string{"one"}) || keep.Spent(r.Attempts, "r000") {
+	if r.Verdict != runner.Downloading || !slices.Equal(calls, []string{"one"}) || keep.Spent(r.Attempts, "r000", "") {
 		t.Fatalf("a pending item read as a refusal: calls %v, %+v", calls, r)
 	}
 }
@@ -207,7 +207,7 @@ func TestExecutePreSendRefusalOfPick(t *testing.T) {
 		return debrid.KeepReceipt{Outcome: debrid.KeepUnsent}, debrid.ErrBlockedHash
 	}
 	j = finish(t, s, j, s.NewPass().Run(ctx, j)) // refused on the one account
-	if sends != 1 || !keep.Spent(j.Attempts, picked.ID) || j.Reason != keep.ReasonPicked || j.Status != keep.JobFailed || j.Outcome != keep.JobExhausted {
+	if sends != 1 || !keep.Spent(j.Attempts, picked.ID, "") || j.Reason != keep.ReasonPicked || j.Status != keep.JobFailed || j.Outcome != keep.JobExhausted {
 		t.Fatalf("pick after a refusal: sends %d, job %s %s %s", sends, j.Status, j.Outcome, j.Reason)
 	}
 
@@ -268,7 +268,7 @@ func TestExecuteInvalidReleaseRefused(t *testing.T) {
 	}
 	r := s.NewPass().Run(ctx, j)
 	j = finish(t, s, j, r)
-	if r.Verdict != runner.Refused || len(asked) != 0 || !keep.Spent(j.Attempts, "r000") {
+	if r.Verdict != runner.Refused || len(asked) != 0 || !keep.Spent(j.Attempts, "r000", "") {
 		t.Fatalf("first pass: verdict %v, asked %v, attempts %+v, err %v", r.Verdict, asked, j.Attempts, r.Err)
 	}
 	j = leaseJob(t, s, j)
@@ -305,11 +305,80 @@ func TestPreSendProgressOrBackoff(t *testing.T) {
 			}
 			r := s.NewPass().Run(t.Context(), j)
 			next := must(runner.Continuation(r)(j, keep.Settled{Current: true, Decision: keep.DispatchDecision{Action: keep.DispatchRelease}}, executionTime))
-			spent := keep.Spent(next.Attempts, "r000") || next.Status == keep.JobFailed
+			spent := keep.Spent(next.Attempts, "r000", "") || next.Status == keep.JobFailed
 			later := next.WaitUntil.After(executionTime) || next.Park != ""
 			if !spent && !later {
 				t.Fatalf("neither progress nor backoff: verdict %v, status %s %s, wait %v, park %q, attempts %+v", r.Verdict, next.Status, next.Outcome, next.WaitUntil, next.Park, next.Attempts)
 			}
 		})
+	}
+}
+
+// What was sent is a content, not a listing: an attempt that spent a
+// content spends every release of it, whatever id an indexer gives it, and
+// one that leaves it open leaves it open under every id. An attempt recorded
+// without its content still counts by its release id. Notes on a content
+// already spent are not added.
+func TestAttemptsKeyedByContent(t *testing.T) {
+	at := func(outcome string) keep.Attempt {
+		return keep.Attempt{ReleaseID: "earlier", Outcome: outcome, Content: rankedHash(0)}
+	}
+	miss := at("unconfirmed-miss")
+	for _, tc := range []struct {
+		name     string
+		attempts []keep.Attempt
+		spent    bool
+	}{
+		{"refused", []keep.Attempt{at("refused")}, true},
+		{"failed", []keep.Attempt{at("failed")}, true},
+		{"not arrived", []keep.Attempt{at("not-arrived")}, true},
+		{"account gone", []keep.Attempt{at("no-account")}, true},
+		{"three unconfirmed misses under three ids", []keep.Attempt{miss, {ReleaseID: "other", Outcome: miss.Outcome, Content: miss.Content}, {ReleaseID: "third", Outcome: miss.Outcome, Content: miss.Content}}, true},
+		{"two unconfirmed misses", []keep.Attempt{miss, miss}, false},
+		{"account full", []keep.Attempt{at("account-full")}, false},
+		{"recorded without content, same id", []keep.Attempt{{ReleaseID: "r000", Outcome: "failed"}}, true},
+		{"recorded without content, other id", []keep.Attempt{{ReleaseID: "earlier", Outcome: "failed"}}, false},
+		{"same id, other content", []keep.Attempt{{ReleaseID: "r000", Outcome: "failed", Content: rankedHash(7)}}, false},
+	} {
+		for _, picked := range []bool{false, true} {
+			t.Run(fmt.Sprint(tc.name, " picked ", picked), func(t *testing.T) {
+				ctx := t.Context()
+				s, j := execution(t)
+				rows := rankedRows(2)
+				copied := rows[0]
+				copied.ID, copied.IndexerID = "copy", "other" // a second listing of the first content
+				rows = []core.Release{rows[0], copied, rows[1]}
+				s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return rows, nil }
+				if picked {
+					j.Reason, j.ResumeRelease = keep.ReasonPicked, pickOf(rows[0]).encode()
+				}
+				j.Attempts = tc.attempts
+				j = must(s.Store.UpdateJob(ctx, j))
+				var asked string
+				s.Add = func(_ context.Context, _ string, q debrid.KeepAdd) (debrid.KeepReceipt, error) {
+					asked = q.Release.ID
+					return debrid.KeepReceipt{Outcome: debrid.KeepUnsent}, debrid.ErrTransport
+				}
+				j = finish(t, s, j, s.NewPass().Run(ctx, j))
+				want := "r000"
+				if tc.spent {
+					want = "r001"
+					if tc.attempts[0].Content == "" {
+						want = "copy" // nothing says the two are one content
+					}
+					if picked {
+						want = ""
+					}
+				}
+				if asked != want || picked && tc.spent != (j.Status == keep.JobFailed) {
+					t.Fatalf("asked %q, want %q; job %s, attempts %+v", asked, want, j.Status, j.Attempts)
+				}
+				for _, a := range j.Attempts[len(tc.attempts):] {
+					if tc.spent && a.Content == rankedHash(0) && tc.attempts[0].Content != "" {
+						t.Errorf("note on a spent content: %+v", a)
+					}
+				}
+			})
+		}
 	}
 }

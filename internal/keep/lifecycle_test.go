@@ -312,7 +312,7 @@ func TestSpentAdd(t *testing.T) {
 	r.Status = RoutePresent
 	check(t, add("one"))
 	j = must(s.Job(ctx, j.ID))
-	if j.Adds != 1 || !slices.Equal(j.Attempts, []Attempt{{ReleaseID: "one", Outcome: "added"}}) {
+	if j.Adds != 1 || !slices.Equal(j.Attempts, []Attempt{{ReleaseID: "one", Outcome: "added", Content: "one"}}) {
 		t.Error("missing first add", j)
 	}
 	next := must(s.SupersedeJob(ctx, j, JobRetry))
@@ -321,7 +321,7 @@ func TestSpentAdd(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := must(s.Job(ctx, j.ID))
-	if got.Adds != 2 || !slices.Equal(got.Attempts, []Attempt{{ReleaseID: "one", Outcome: "added"}, {ReleaseID: "two", Outcome: "added"}}) || must(s.Job(ctx, next.ID)).Adds != 0 {
+	if got.Adds != 2 || !slices.Equal(got.Attempts, []Attempt{{ReleaseID: "one", Outcome: "added", Content: "one"}, {ReleaseID: "two", Outcome: "added", Content: "two"}}) || must(s.Job(ctx, next.ID)).Adds != 0 {
 		t.Fatal("miscounted late add", got)
 	}
 }
@@ -393,7 +393,7 @@ func TestOverspentJobRecovery(t *testing.T) {
 			}
 			got, err := s.UpdateJob(ctx, j)
 			check(t, err)
-			if got.Status != status || got.Adds != MaxAdds+1 || !slices.Equal(got.Attempts, []Attempt{{ReleaseID: "late", Outcome: "added"}}) {
+			if got.Status != status || got.Adds != MaxAdds+1 || !slices.Equal(got.Attempts, []Attempt{{ReleaseID: "late", Outcome: "added", Content: "abc"}}) {
 				t.Fatal(got)
 			}
 		})

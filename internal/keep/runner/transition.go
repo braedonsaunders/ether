@@ -2,7 +2,6 @@ package runner
 
 import (
 	"errors"
-	"slices"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -73,8 +72,9 @@ type Result struct {
 	// Release drops temporary local resources after commit, rollback or cancellation.
 	Release func()
 	// Found names the eligible release execution selected whose add did
-	// not put it on an account. Settlement records it unless spent.
-	Found string
+	// not put it on an account, FoundContent its info hash. Settlement
+	// records it unless spent.
+	Found, FoundContent string
 	// PickPrivate reports that the pass saw a picked job's release as
 	// private (the review or any sighting): resolve stores the pick as
 	// private whatever else the result carries.
@@ -205,31 +205,8 @@ func Continuation(r Result) func(keep.Job, keep.Settled, time.Time) (keep.Job, e
 
 func resolve(j keep.Job, e event) keep.Job {
 	r := e.result
-	if len(r.Attempts) > 0 {
-		last := map[string]string{}
-		for _, a := range j.Attempts {
-			last[a.ReleaseID] = a.Outcome
-		}
-		j.Attempts = slices.Clone(j.Attempts)
-		// Keep the immutable prefix, including any add receipts. Saturating
-		// bounds the diagnostic log without pruning evidence of ownership.
-		const historyLimit = 256
-		for _, a := range r.Attempts {
-			// A refusal spends the candidate even when the note log is full.
-			if len(j.Attempts) >= historyLimit && a.Outcome != "refused" {
-				continue
-			}
-			if last[a.ReleaseID] == a.Outcome {
-				continue
-			}
-			if _, ok := last[a.ReleaseID]; !ok {
-				j.Tried++
-			}
-			last[a.ReleaseID] = a.Outcome
-			j.Attempts = append(j.Attempts, a)
-		}
-	}
-	j.Found = r.Found != "" && !keep.Spent(j.Attempts, r.Found)
+	j = keep.NoteAttempts(j, r.Attempts)
+	j.Found = r.Found != "" && !keep.Spent(j.Attempts, r.Found, r.FoundContent)
 	picked := j.Reason == keep.ReasonPicked
 	if picked {
 		// A retry may move an exact pick's probe cursor, never its identity;
@@ -292,6 +269,11 @@ func resolve(j keep.Job, e event) keep.Job {
 		j.WaitUntil = e.now.Add(6 * time.Hour)
 	case Refused:
 		j.WaitUntil = e.now
+		if j.Found {
+			// The refusal could not be recorded (attemptNotes), so the same
+			// release would be asked again.
+			j.WaitUntil = e.now.Add(24 * time.Hour)
+		}
 	case Downloading:
 		if since.IsZero() || !wasDownloading {
 			since = e.now
@@ -347,5 +329,5 @@ func resolve(j keep.Job, e event) keep.Job {
 // (keep.Spent).
 func pickSpent(j keep.Job) bool {
 	p, ok := keep.ParsePick(j.ResumeRelease)
-	return ok && keep.Spent(j.Attempts, p.Release)
+	return ok && keep.Spent(j.Attempts, p.Release, p.Content)
 }

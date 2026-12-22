@@ -48,7 +48,7 @@ func TestAccountFullRetry(t *testing.T) {
 				if elapsed >= tc.threshold {
 					want = keep.JobWaitedTooLong
 				}
-				if j.Adds != send+1 || terminal(j)["r000"] || j.Outcome != want || j.Status != keep.JobParked || !j.WaitUntil.Equal(now.Add(6*time.Hour)) || len(must(s.Store.TitleDispatches(ctx, j.KeepID, j.TitleKey))) != 0 {
+				if j.Adds != send+1 || keep.Spent(j.Attempts, "r000", rankedHash(0)) || j.Outcome != want || j.Status != keep.JobParked || !j.WaitUntil.Equal(now.Add(6*time.Hour)) || len(must(s.Store.TitleDispatches(ctx, j.KeepID, j.TitleKey))) != 0 {
 					t.Fatalf("after %v: %+v", elapsed, j)
 				}
 			}
@@ -120,7 +120,7 @@ func TestAccountFullCap(t *testing.T) {
 		return debrid.KeepReceipt{Sent: true, Outcome: debrid.KeepRejected}, core.ErrDownloadLimit
 	}
 	j = settle(t, s, j, s.NewPass().Run(ctx, j))
-	if j.Adds != keep.MaxAdds || j.Status != keep.JobFailed || j.Outcome != keep.JobExhausted || !j.FlagAt.IsZero() || terminal(j)["r000"] {
+	if j.Adds != keep.MaxAdds || j.Status != keep.JobFailed || j.Outcome != keep.JobExhausted || !j.FlagAt.IsZero() || keep.Spent(j.Attempts, "r000", rankedHash(0)) {
 		t.Fatal(j)
 	}
 }
@@ -294,7 +294,7 @@ func TestFoundAfterSettlement(t *testing.T) {
 			settled := strings.Join(strings.Fields(fmt.Sprint(j.Status, " ", j.Outcome, " ", j.Reason, " ", j.Park)), " ")
 			// The spend rows must record a spent send; nothing else spends.
 			spends := tc.name == "rejected, refused" || tc.name == "refused unsent" || tc.name == "failed with error"
-			if keep.Spent(j.Attempts, "r000") != spends {
+			if keep.Spent(j.Attempts, "r000", "") != spends {
 				t.Fatalf("spent %v, attempts %+v", !spends, j.Attempts)
 			}
 			if got := row.Active != nil && keep.Found(*row.Active); got != tc.found || j.Found != tc.found || settled != strings.TrimSpace(tc.job) {

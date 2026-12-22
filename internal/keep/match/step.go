@@ -324,7 +324,7 @@ func (p *pass) Run(ctx context.Context, j keep.Job) (out runner.Result) {
 				}
 			}
 			for _, a := range d.result.Attempts {
-				cost += len(a.ReleaseID) + 64
+				cost += len(a.ReleaseID) + len(a.Content) + 64
 			}
 			if cost+p.resultBytes <= 8<<20 {
 				p.results[key] = d
@@ -334,9 +334,6 @@ func (p *pass) Run(ctx context.Context, j keep.Job) (out runner.Result) {
 	}
 	sawPrivate = sawPrivate || picked && d.result.PickPrivate // a cached decision
 	r := d.result
-	if p.Add != nil && len(j.Attempts) != 0 {
-		r.Attempts = filterAttempts(r.Attempts, terminal(j))
-	}
 	if len(d.routes) > 0 {
 		// Bridge the gap between verification and the durable binding. A cached
 		// decision can outlive its first binding, for example after Unkeep.
@@ -550,15 +547,17 @@ func (p *pass) match(ctx context.Context, t *core.Title, profile string, prior R
 		var d decision
 		var outcome string
 		var err error
+		content := ""
 		switch r.Protocol {
 		case core.ProtocolTorrent:
+			content = r.TorrentInfoHash()
 			d, outcome, err = p.torrent(ctx, t, r, &budget, now)
 		case core.ProtocolUsenet:
 			d, outcome, err = p.usenet(ctx, t, r, now)
 		default:
 			continue
 		}
-		attempts = append(attempts, keep.Attempt{ReleaseID: r.ID, Outcome: outcome})
+		attempts = append(attempts, keep.Attempt{ReleaseID: r.ID, Outcome: outcome, Content: content})
 		if outcome == "matched" {
 			if picked {
 				d.binding.BoundBy = keep.BoundByPick
@@ -924,7 +923,7 @@ func (r Resume) afterSearch(found bool, searchErr error, shareWait, capped bool)
 	case searchErr == nil && !capped:
 		kept.ShareWaits = 0
 		return decision{gone: true, result: runner.Result{Verdict: runner.NoRelease, ResumeRelease: kept.encode(),
-			Attempts: []keep.Attempt{{ReleaseID: r.Release, Outcome: "gone"}}}}, true
+			Attempts: []keep.Attempt{{ReleaseID: r.Release, Outcome: "gone", Content: r.Content}}}}, true
 	case capped:
 		return decision{result: runner.Result{Verdict: runner.Retry, ResumeRelease: kept.encode()}}, true
 	}

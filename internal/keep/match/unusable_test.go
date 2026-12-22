@@ -100,7 +100,7 @@ func TestFollowedAddUnusableContent(t *testing.T) {
 					break
 				}
 			}
-			if open := must(s.Store.TitleDispatches(ctx, j.KeepID, j.TitleKey)); len(open) != 0 || !keep.Spent(j.Attempts, "r000") || j.Adds != 1 || deletes != 0 {
+			if open := must(s.Store.TitleDispatches(ctx, j.KeepID, j.TitleKey)); len(open) != 0 || !keep.Spent(j.Attempts, "r000", "") || j.Adds != 1 || deletes != 0 {
 				t.Fatalf("unusable content still followed: open %+v, job %s %s adds %d deletes %d attempts %+v", open, j.Status, j.Outcome, j.Adds, deletes, j.Attempts)
 			}
 			// The next candidate gets its turn.
@@ -157,7 +157,7 @@ func TestUnusableAtAnswer(t *testing.T) {
 				s.Inventories, s.Add, s.Claim = svc.KeepInventories, svc.AcquireForKeep, svc.ReadKeepClaim
 				j = finish(t, s, j, s.NewPass().Run(ctx, j))
 				open := must(s.Store.TitleDispatches(ctx, j.KeepID, j.TitleKey))
-				if adds != 1 || len(open) != 0 || !keep.Spent(j.Attempts, "r000") || j.Adds != 1 || deletes != 0 || selects != 0 || j.SelectionStop != "" || picked != (j.Status == keep.JobFailed) {
+				if adds != 1 || len(open) != 0 || !keep.Spent(j.Attempts, "r000", "") || j.Adds != 1 || deletes != 0 || selects != 0 || j.SelectionStop != "" || picked != (j.Status == keep.JobFailed) {
 					t.Fatalf("at the answer: sent %d, open %+v, adds %d, deletes %d, selections %d, attempts %+v, job %s %s stop %q", adds, open, j.Adds, deletes, selects, j.Attempts, j.Status, j.Outcome, j.SelectionStop)
 				}
 			})
@@ -226,7 +226,7 @@ func TestUnusableOnResume(t *testing.T) {
 				j = finish(t, s, j, s.NewPass().Run(ctx, j))
 				open := must(s.Store.TitleDispatches(ctx, j.KeepID, j.TitleKey))
 				ended := tc.stop == ""
-				if adds != 1 || deletes != 0 || j.Adds != 1 || ended != (len(open) == 0) || ended != keep.Spent(j.Attempts, "r000") || j.SelectionStop != tc.stop || (ended && picked) != (j.Status == keep.JobFailed) {
+				if adds != 1 || deletes != 0 || j.Adds != 1 || ended != (len(open) == 0) || ended != keep.Spent(j.Attempts, "r000", "") || j.SelectionStop != tc.stop || (ended && picked) != (j.Status == keep.JobFailed) {
 					t.Fatalf("resumed: sent %d, deletes %d, open %+v, job %+v", adds, deletes, open, j)
 				}
 			})

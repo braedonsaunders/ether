@@ -17,24 +17,8 @@ import (
 	"github.com/braedonsaunders/ether/internal/vault"
 )
 
-func terminal(j keep.Job) map[string]bool {
-	spent := make(map[string]bool)
-	for _, a := range j.Attempts {
-		spent[a.ReleaseID] = keep.Spent(j.Attempts, a.ReleaseID)
-	}
-	return spent
-}
-
-// Continuation appends search notes after settlement. Never let a miss
-// overwrite a terminal attempt or the receipt being settled now.
-func filterAttempts(notes []keep.Attempt, spent map[string]bool) []keep.Attempt {
-	return slices.DeleteFunc(slices.Clone(notes), func(a keep.Attempt) bool { return spent[a.ReleaseID] })
-}
-
 func (p *pass) execute(ctx context.Context, j keep.Job, t *core.Title, d decision, now time.Time) runner.Result {
 	r := d.result
-	spent := terminal(j)
-	r.Attempts = filterAttempts(r.Attempts, spent)
 	open, err := p.Store.TitleDispatches(ctx, j.KeepID, j.TitleKey)
 	if err != nil {
 		return runner.Result{Err: err}
@@ -54,7 +38,7 @@ func (p *pass) execute(ctx context.Context, j keep.Job, t *core.Title, d decisio
 			return false
 		}
 		eligible = true
-		return !spent[rel.ID] && !keep.RefusedContent(j.Attempts, rel.TorrentInfoHash())
+		return !keep.Spent(j.Attempts, rel.ID, rel.TorrentInfoHash())
 	})
 	if len(d.candidates) == 0 && j.Reason == keep.ReasonPicked {
 		// Never reached (Resume.afterSearch): a pick without its row waits.
@@ -78,10 +62,11 @@ func (p *pass) execute(ctx context.Context, j keep.Job, t *core.Title, d decisio
 		}
 		r.Search = &chosen
 	}
+	refusal := keep.Attempt{ReleaseID: rel.ID, Outcome: "refused", Content: rel.InfoHash}
 	if i != 0 {
 		r.ResumeRelease = Resume{Version: 1, Source: rel.IndexerID, Release: rel.ID}.encode()
 	}
-	r.Verdict = runner.AddsOff
+	r.Verdict, r.FoundContent = runner.AddsOff, rel.InfoHash
 	// Only a disabled or missing provider, or a refusal of this release on
 	// that account before anything was sent, lets the next account try. A
 	// release every account refused or had off is excluded for the job.
@@ -113,7 +98,7 @@ func (p *pass) execute(ctx context.Context, j keep.Job, t *core.Title, d decisio
 		}
 		if row.ID != "" {
 			r.Search = nil // recorded with the add's start
-			r.Attempts = slices.DeleteFunc(r.Attempts, func(a keep.Attempt) bool { return a.ReleaseID == rel.ID })
+			r.Attempts = slices.DeleteFunc(r.Attempts, refusal.Same)
 			p.answer(ctx, j, t, a, rel, row, receipt, now, &r)
 			if full {
 				r.Settle.AccountFull = true
@@ -146,8 +131,8 @@ func (p *pass) execute(ctx context.Context, j keep.Job, t *core.Title, d decisio
 		return r
 	}
 	if refused {
-		r.Attempts = slices.DeleteFunc(r.Attempts, func(a keep.Attempt) bool { return a.ReleaseID == rel.ID })
-		r.Attempts = append(r.Attempts, keep.Attempt{ReleaseID: rel.ID, Outcome: "refused", Content: rel.TorrentInfoHash()})
+		r.Attempts = slices.DeleteFunc(r.Attempts, refusal.Same)
+		r.Attempts = append(r.Attempts, refusal)
 		r.Verdict, r.Err, r.Found = runner.Refused, nil, rel.ID
 	}
 	return r
@@ -213,7 +198,7 @@ func (p *pass) ownAdd(ctx context.Context, j keep.Job, o keep.Dispatch, prior Re
 			d.binding.BoundBy = keep.BoundByPick
 		}
 		d.result = runner.Result{Verdict: runner.Matched, Coverage: j.Coverage, PickPrivate: picked && rel.Private,
-			Attempts: []keep.Attempt{{ReleaseID: rel.ID, Outcome: "matched"}}}
+			Attempts: []keep.Attempt{{ReleaseID: rel.ID, Outcome: "matched", Content: o.ContentKey}}}
 		return d, true
 	}
 	if !unusable(t, rel, files) {

@@ -51,7 +51,7 @@ func TestLegacyPublishUnchanged(t *testing.T) {
 	check(t, s.Publish(ctx, j, Hold{Protocol: "torrent", ContentKey: hashA, ReleaseID: "rel"},
 		Route{ProviderID: "p", AccountFP: "a", ItemID: "1", Status: RoutePresent, Origin: OriginAdded}, Binding{BoundBy: BoundByAdd}))
 	got := must(s.Job(ctx, j.ID))
-	if got.Revision != j.Revision+1 || got.Adds != 1 || got.Tried != 1 || len(got.Attempts) != 1 || got.Attempts[0] != (Attempt{ReleaseID: "rel", Outcome: "added"}) {
+	if got.Revision != j.Revision+1 || got.Adds != 1 || got.Tried != 1 || len(got.Attempts) != 1 || got.Attempts[0] != (Attempt{ReleaseID: "rel", Outcome: "added", Content: hashA}) {
 		t.Fatalf("job %+v", got)
 	}
 	if b := must(s.Bindings(ctx, k.ID))[0]; b.HoldID == 0 || b.BoundBy != BoundByAdd {
@@ -85,8 +85,11 @@ func TestSpentReleases(t *testing.T) {
 		{"refused", []Attempt{{ReleaseID: "r", Outcome: "refused"}}, true},
 		{"failed after a miss", []Attempt{miss, {ReleaseID: "r", Outcome: "failed"}}, true},
 		{"account full", []Attempt{{ReleaseID: "r", Outcome: "account-full"}}, false},
+		{"the content under another id", []Attempt{{ReleaseID: "o", Outcome: "failed", Content: hashA}}, true},
+		{"its id with another content", []Attempt{{ReleaseID: "r", Outcome: "failed", Content: hashB}}, false},
+		{"misses of the content under other ids", []Attempt{miss, {ReleaseID: "o", Outcome: miss.Outcome, Content: hashA}, {ReleaseID: "p", Outcome: miss.Outcome, Content: hashA}}, true},
 	} {
-		if got := Spent(tc.attempts, "r"); got != tc.spent {
+		if got := Spent(tc.attempts, "r", hashA); got != tc.spent {
 			t.Errorf("%s: spent %v, want %v", tc.name, got, tc.spent)
 		}
 	}
@@ -126,19 +129,6 @@ func TestResendGate(t *testing.T) {
 		}
 		if !tc.closes && dec.Action == DispatchWait && !dec.ReadAt.Equal(fromMS(resendGate(d, in))) {
 			t.Errorf("%s: waits until %v, want the gate %v", tc.name, dec.ReadAt, fromMS(resendGate(d, in)))
-		}
-	}
-}
-
-// A refusal spends a content only when it names that content.
-func TestRefusedContent(t *testing.T) {
-	attempts := []Attempt{{ReleaseID: "old", Outcome: "refused"}, {ReleaseID: "a", Outcome: "failed", Content: hashB}, {ReleaseID: "b", Outcome: "refused", Content: hashA}}
-	for _, tc := range []struct {
-		hash string
-		want bool
-	}{{hashA, true}, {hashB, false}, {"", false}, {"cccccccccccccccccccccccccccccccccccccccc", false}} {
-		if got := RefusedContent(attempts, tc.hash); got != tc.want {
-			t.Errorf("%q: %v", tc.hash, got)
 		}
 	}
 }

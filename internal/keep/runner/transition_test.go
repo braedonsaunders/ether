@@ -328,6 +328,31 @@ func TestKeepObservationLimit(t *testing.T) {
 	}
 }
 
+// Refusals have a bound of their own: search notes never keep one out, and
+// a refusal past the bound, which cannot spend its release, makes the title
+// wait a day instead of asking again at once.
+func TestRefusalLimit(t *testing.T) {
+	now := time.Unix(1_900_000_000, 0)
+	var j keep.Job
+	for i := range 300 {
+		j = resolve(j, event{now: now, result: Result{Verdict: Retry, Attempts: []keep.Attempt{{ReleaseID: fmt.Sprint("note", i), Outcome: "not-held"}}}})
+	}
+	for i := range 300 {
+		a := keep.Attempt{ReleaseID: fmt.Sprint("r", i), Outcome: "refused", Content: fmt.Sprintf("%040x", i)}
+		j = resolve(j, event{now: now, result: Result{Verdict: Refused, Attempts: []keep.Attempt{a}, Found: a.ReleaseID, FoundContent: a.Content}})
+		recorded := i < 256
+		if spent := keep.Spent(j.Attempts, a.ReleaseID, a.Content); spent != recorded {
+			t.Fatalf("refusal %d: spent %v", i, spent)
+		}
+		if want := now.Add(24 * time.Hour); recorded != j.WaitUntil.Equal(now) || !recorded && !j.WaitUntil.Equal(want) {
+			t.Fatalf("refusal %d: waits until %v", i, j.WaitUntil)
+		}
+	}
+	if len(j.Attempts) != 512 {
+		t.Fatalf("%d attempts", len(j.Attempts))
+	}
+}
+
 func TestKeepMissingRankWaits(t *testing.T) {
 	// A missing ranking input is retryable for as long as the source
 	// stays down. It consumes no add attempt and needs no owner action.

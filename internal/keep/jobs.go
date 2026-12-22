@@ -21,10 +21,55 @@ import (
 type Attempt struct {
 	ReleaseID string `json:"release_id"`
 	Outcome   string `json:"outcome"`
-	// Content is the authorized info hash of a refused release: a refusal
-	// before any send is about the content on the accounts, so it spends
-	// every release of that content (RefusedContent), whatever its id.
+	// Content is the release's info hash (core.Release.TorrentInfoHash), ""
+	// for Usenet and for attempts recorded before it was stored. What was
+	// sent, refused or missed is the content: it identifies the attempt
+	// (about), because an indexer can give the same content a new id each
+	// search and two indexers can list it under different ids.
 	Content string `json:"content,omitempty"`
+}
+
+// about reports whether a is an attempt on the release id of content hash:
+// by content when both are known, by id otherwise.
+func (a Attempt) about(id, hash string) bool {
+	if a.Content != "" && hash != "" {
+		return a.Content == hash
+	}
+	return a.ReleaseID == id
+}
+
+// Same reports whether two attempts are on the same release (about).
+func (a Attempt) Same(b Attempt) bool { return a.about(b.ReleaseID, b.Content) }
+
+// attemptNotes bounds a job's search notes, and by itself its refusals.
+// Sends are bounded by MaxAdds.
+const attemptNotes = 256
+
+// NoteAttempts appends a step's notes to j's history, which it never
+// shortens (updateJob). A note equal to the release's last one adds nothing,
+// and neither does one on a release already spent (Spent): a later search
+// never overwrites what became of a send.
+func NoteAttempts(j Job, notes []Attempt) Job {
+	refusals := 0
+	for _, a := range j.Attempts {
+		if a.Outcome == "refused" {
+			refusals++
+		}
+	}
+	for _, a := range notes {
+		full := len(j.Attempts) >= attemptNotes
+		if a.Outcome == "refused" {
+			full = refusals >= attemptNotes
+		}
+		if full || lastOutcome(j.Attempts, a.ReleaseID, a.Content) == a.Outcome || Spent(j.Attempts, a.ReleaseID, a.Content) {
+			continue
+		}
+		if a.Outcome == "refused" {
+			refusals++
+		}
+		j = addAttempt(j, a)
+	}
+	return j
 }
 
 // MaxAdds applies to one job for one title, including after a restart.
@@ -1041,7 +1086,11 @@ func recordAdd(ctx context.Context, tx *sql.Tx, j Job, h Hold, at time.Time) err
 	if id == "" {
 		id = h.ContentKey
 	}
-	j = addAttempt(j, id, "added")
+	a := Attempt{ReleaseID: id, Outcome: "added"}
+	if h.Protocol == core.ProtocolTorrent {
+		a.Content = h.ContentKey
+	}
+	j = addAttempt(j, a)
 	data, err := encodeAttempts(j.Attempts)
 	if err != nil {
 		return err
@@ -1049,12 +1098,12 @@ func recordAdd(ctx context.Context, tx *sql.Tx, j Job, h Hold, at time.Time) err
 	return changed(tx.ExecContext(ctx, `UPDATE keep_jobs SET adds=adds+1,tried=?,attempts=?,revision=revision+1,updated_at=? WHERE id=?`, j.Tried, string(data), ms(at), j.ID))
 }
 
-// addAttempt appends an attempt on release id to j's history, counting the
-// release as tried the first time it appears there.
-func addAttempt(j Job, id, outcome string) Job {
-	if !slices.ContainsFunc(j.Attempts, func(a Attempt) bool { return a.ReleaseID == id }) {
+// addAttempt appends a to j's history, counting its release as tried the
+// first time it appears there.
+func addAttempt(j Job, a Attempt) Job {
+	if !slices.ContainsFunc(j.Attempts, a.Same) {
 		j.Tried++
 	}
-	j.Attempts = append(slices.Clone(j.Attempts), Attempt{ReleaseID: id, Outcome: outcome})
+	j.Attempts = append(slices.Clone(j.Attempts), a)
 	return j
 }

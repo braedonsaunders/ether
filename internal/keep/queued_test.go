@@ -30,7 +30,7 @@ func TestQueuedEntryDropped(t *testing.T) {
 		t.Fatalf("still open: %+v", open)
 	}
 	got := must(s.Job(ctx, j.ID))
-	if got.Adds != 1 || !Spent(got.Attempts, d.ReleaseID) {
+	if got.Adds != 1 || !Spent(got.Attempts, d.ReleaseID, "") {
 		t.Fatalf("not a charged miss that moves on: adds %d, attempts %+v", got.Adds, got.Attempts)
 	}
 }
