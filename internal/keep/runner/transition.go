@@ -315,10 +315,7 @@ func resolve(j keep.Job, e event) keep.Job {
 		j.Status, j.Outcome = keep.JobFailed, keep.JobExhausted
 		j.RetryAt, j.WaitUntil, j.WaitingSince, j.Park = time.Time{}, time.Time{}, time.Time{}, ""
 	}
-	j.SetSelectionStop(r.SelectionStop)
-	if r.SelectionStop != "" && !r.StopUntil.IsZero() {
-		j.Park, j.WaitUntil = "", r.StopUntil
-	}
+	j.StopSelection(r.SelectionStop, r.StopUntil)
 	j.SetAccountWait(r.WaitProviderID, r.WaitAccountFP, e.now, r.ReleaseDate)
 	// A paid retry on a full account uses the normal rematch interval.
 	// A short backoff would exhaust the job before it can show the wait.

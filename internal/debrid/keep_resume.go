@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
@@ -63,30 +65,56 @@ const KeepStopTrial = "cached only without removal of uncached torrents"
 // if it turned out not to be cached.
 func KeepTrialStays(err error) bool { return errors.Is(err, errKeepTrialStays) }
 
-// KeepSelectionStop returns a safe reason for a passive wait. Other
-// errors can be retried, respecting the provider's deadline.
+// keepStops are the reasons a file selection stops with, first match wins.
+// Any other error can be retried, respecting the provider's deadline.
+var keepStops = []struct {
+	err    error
+	reason string
+}{
+	{ErrAuth, "permission denied"}, // only the answer to a selection that was sent
+	{ErrKeepAddsOff, "adds disabled"},
+	{errKeepTrialStays, KeepStopTrial},
+	{errKeepPrivate, "a private item on the account waits for a file selection"},
+	{errKeepDownloadOff, "download permission unavailable"},
+	{ErrNoProvider, "account unavailable"},
+	{errKeepClaimOther, "creation or item identity not confirmed"},
+	{errKeepSelectOwner, "creation or item identity not confirmed"},
+	{errKeepNoSelection, "no selectable file"},
+	{ErrBlockedFile, "file blocked by the provider"},
+	{ErrKeepInvalid, "invalid selection"},
+}
+
+// KeepSelectionStop is the safe reason a file selection stopped with err;
+// "" for an error that can be retried. What ends the stop is Keep's to
+// decide, by its reason.
 func KeepSelectionStop(err error, sent bool) string {
-	switch {
-	case sent && errors.Is(err, ErrAuth):
-		return "permission denied"
-	case errors.Is(err, ErrKeepAddsOff):
-		return "adds disabled"
-	case errors.Is(err, errKeepTrialStays):
-		return KeepStopTrial
-	case errors.Is(err, errKeepPrivate):
-		return "a private item on the account waits for a file selection"
-	case errors.Is(err, errKeepDownloadOff):
-		return "download permission unavailable"
-	case errors.Is(err, ErrNoProvider):
-		return "account unavailable"
-	case errors.Is(err, errKeepClaimOther), errors.Is(err, errKeepSelectOwner):
-		return "creation or item identity not confirmed"
-	case errors.Is(err, errKeepNoSelection), errors.Is(err, ErrBlockedFile):
-		return "no selectable file"
-	case errors.Is(err, ErrKeepInvalid):
-		return "invalid selection"
+	for _, s := range keepStops {
+		if errors.Is(err, s.err) && (sent || s.err != ErrAuth) {
+			return s.reason
+		}
 	}
 	return ""
+}
+
+// KeepSelectionStops are the reasons KeepSelectionStop can give.
+func KeepSelectionStops() []string {
+	var out []string
+	for _, s := range keepStops {
+		if !slices.Contains(out, s.reason) {
+			out = append(out, s.reason)
+		}
+	}
+	return out
+}
+
+// KeepStopUntil is when the refusal err that stopped a selection at now
+// ends: a file the provider blocks is remembered for so long. Zero for one
+// that has no such time.
+func KeepStopUntil(err error, now time.Time) time.Time {
+	if errors.Is(err, ErrBlockedFile) {
+		return now.Add(answerBlockedTTL)
+	}
+	return time.Time{}
 }
 
 // keepChoiceRefused is why the choice of a file of a waiting item failed

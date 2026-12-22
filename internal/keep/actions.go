@@ -68,7 +68,8 @@ func ShownName(name string) (string, bool) {
 // Act replaces the title's current job with a new job in a batch of its
 // own and returns that batch. It refuses with ErrBusy while a job is queued
 // or running or any add of the title is open, and never edits a job row
-// except through SupersedeJob. Search needs no job to replace.
+// except through SupersedeJob. Only a Retry of a job stopped at the file
+// selection of its own open add goes on with that job (retryStop). Search needs no job to replace.
 func (s Service) Act(ctx context.Context, p Principal, key core.RatingKey, a Action) (string, error) {
 	if !p.allows("sources.manage") {
 		return "", ErrForbidden
@@ -86,10 +87,21 @@ func (s Service) Act(ctx context.Context, p Principal, key core.RatingKey, a Act
 		if _, err := lockKeep(ctx, tx, k.ID); err != nil {
 			return err
 		}
-		if open, err := st.TitleDispatches(ctx, k.ID, key); err != nil || len(open) > 0 {
-			return cmp.Or(err, ErrBusy)
+		open, err := st.TitleDispatches(ctx, k.ID, key)
+		if err != nil {
+			return err
 		}
 		cur, err := activeJob(ctx, tx, k.ID, key)
+		if err == nil && a == ActionRetry && len(open) == 1 && open[0].JobID == cur.ID && retriesStop(cur) {
+			next, err = st.retryStop(ctx, cur, open[0])
+			return err
+		}
+		if len(open) > 0 {
+			if err == nil && a == ActionRetry && cur.Status == JobParked && cur.SelectionStop == StopBlocked {
+				return ErrNotEligible // until the block ends, at the job's time
+			}
+			return ErrBusy
+		}
 		if err == nil && cur.Status != JobParked {
 			return ErrBusy
 		}
@@ -132,6 +144,40 @@ func (s Service) Act(ctx context.Context, p Principal, key core.RatingKey, a Act
 		s.Store.Changed(ctx)
 	}
 	return next.Batch, nil
+}
+
+// retriesStop reports a job that a Retry wakes although its add is open:
+// stopped at the file selection by the account, or until a time. Not while
+// the provider blocks the file: asking again cannot change that and would
+// spend the last selection.
+func retriesStop(j Job) bool {
+	rule, _ := StopRuleOf(j.SelectionStop)
+	return rule == StopOnAccount && j.Status == JobParked || rule == StopRepeats && j.SelectionStop != StopBlocked && Retryable(j)
+}
+
+// retryStop takes the selection stop off j and has its open add d read as
+// soon as a reading can tell what became of its last selection. That
+// reading hands the selection back to j, or ends the add when none is left
+// (SettleDispatch). j stays: a new job could not go on with its add.
+func (s *Store) retryStop(ctx context.Context, j Job, d Dispatch) (Job, error) {
+	at, err := s.DatabaseTime(ctx)
+	if err != nil {
+		return Job{}, err
+	}
+	read := d.UpdatedAt.Add(DispatchSendBound + DispatchReadAfter)
+	if read.Before(at) {
+		read = at
+	}
+	if d.ReadAt.Before(read) {
+		read = d.ReadAt
+	}
+	j.SetSelectionStop("")
+	j.Park, j.WaitUntil = "", read
+	if j, err = s.UpdateJob(ctx, j); err != nil {
+		return Job{}, err
+	}
+	_, err = s.db.ExecContext(ctx, `UPDATE keep_dispatches SET read_at=? WHERE dispatch_id=?`, ms(read), d.ID)
+	return j, err
 }
 
 // UnkeepTitle removes the caller's own reason from the film or episode keep

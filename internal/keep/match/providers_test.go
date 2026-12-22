@@ -76,11 +76,13 @@ func TestExecuteProviders(t *testing.T) {
 					t.Fatal(adds, got, r.Settle, r.Err)
 				}
 				if state == "selection-denied" || state == "permission" {
-					reason := "no selectable file"
+					// A blocked file is tried again when the block ends; an
+					// account that refuses is waited for.
+					reason, park, until := keep.StopBlocked, "", time.Now().Add(7*24*time.Hour) // the provider layer's clock
 					if state == "permission" {
-						reason = "permission denied"
+						reason, park, until = "permission denied", keep.ParkEvidence, keep.Passive
 					}
-					if len(rows) != 1 || rows[0].ItemID != "77" || rows[0].SelectCount != 1 || keep.Spent(got.Attempts, "r000", rankedHash(0)) || got.SelectionStop != reason || got.Outcome != keep.JobSelectionStopped || got.Park != keep.ParkEvidence {
+					if len(rows) != 1 || rows[0].ItemID != "77" || rows[0].SelectCount != 1 || keep.Spent(got.Attempts, "r000", rankedHash(0)) || got.SelectionStop != reason || got.Outcome != keep.JobSelectionStopped || got.Park != park || got.WaitUntil.Sub(until).Abs() > time.Minute {
 						t.Fatal(got, r.Settle, r.Err, rows)
 					}
 				} else if state == "link-denied" {

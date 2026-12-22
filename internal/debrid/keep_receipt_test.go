@@ -14,6 +14,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
@@ -321,8 +322,11 @@ func TestKeepRememberedBlockedFile(t *testing.T) {
 			chosen := a.files[len(a.files)-1]
 			key := fileAnswerKey(testHash, chosen.Path, chosen.Bytes, strconv.Itoa(chosen.ID))
 			s.active()[0].p.(*realDebrid).pace.writeAnswer(t.Context(), key, learnedAnswer{verdict: answerBlockedFile}, a.f.clock.now())
+			ends := a.f.clock.now().Add(answerBlockedTTL)
+			a.f.clock.add(2 * 24 * time.Hour)
 			r, err := s.AcquireForKeep(t.Context(), "account", keepAuthorized(KeepAdd{Purpose: KeepPurposeNew, Release: tc.rel, Download: true}))
-			if !errors.Is(err, ErrBlockedFile) || KeepContentRefused(err) || len(a.selects()) != 0 || !r.Sent || r.ItemID != "77" || r.SelectionStop != "no selectable file" || a.f.removes.Load() != 0 {
+			if !errors.Is(err, ErrBlockedFile) || KeepContentRefused(err) || len(a.selects()) != 0 || !r.Sent || r.ItemID != "77" || r.SelectionStop != "file blocked by the provider" || a.f.removes.Load() != 0 ||
+				r.StopUntil.Sub(ends).Abs() > time.Second {
 				t.Fatalf("remembered block: selects %v, removes %d, receipt %+v, %v", a.selects(), a.f.removes.Load(), r, err)
 			}
 		})

@@ -281,7 +281,7 @@ func TestSelectionTransitions(t *testing.T) {
 					read(keep.ItemSelect)
 				}
 				before := must(h.view.Job(ctx, j.ID))
-				if before.Outcome != keep.JobSelectionStopped || before.SelectionStop == "" || before.Park == "" {
+				if before.Outcome != keep.JobSelectionStopped || before.SelectionStop == "" || (before.Park == "") != (writer == "inline") || !before.WaitUntil.After(h.now()) {
 					t.Fatal("stop", before)
 				}
 				switch next {

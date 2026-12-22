@@ -1,6 +1,7 @@
 package keep
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"errors"
@@ -52,7 +53,11 @@ type Publication struct {
 // none it did not receive itself, and never a reused one.
 type Settlement struct {
 	SelectionStop string // the initial selection could not finish on a created item
-	AccountFull   bool   // a confirmed refusal that does not spend the release
+	// It is also why a selection that has none left ended the add.
+	// StopUntil, with a SelectionStop, is when that refusal ends; zero when
+	// it has no such time (Dispatch.Stopped).
+	StopUntil   time.Time
+	AccountFull bool // a confirmed refusal that does not spend the release
 	// Held: the account answered that it has the torrent already, under an
 	// item that is not the add's. Nothing was added; the release is passed
 	// over there (HeldUntil), not spent.
@@ -92,7 +97,10 @@ type Settler struct {
 type Settled struct {
 	// SelectionStopped is set only on entry to an evidence park.
 	SelectionStopped string
-	Decision         DispatchDecision
+	// StopUntil, with SelectionStopped, is when the title tries again; zero
+	// for an evidence park.
+	StopUntil time.Time
+	Decision  DispatchDecision
 	// Charged: this settlement counted the send in the job's adds.
 	Charged bool
 	// Bound: the item became the job's choice.
@@ -113,32 +121,6 @@ type Settled struct {
 	// Reconciliation gives such a row a conservative time before it settles
 	// it (RestampDispatch), so only an inline settlement can meet one.
 	Malformed bool
-}
-
-// The selection stops that say why this server could not select, not what
-// the provider answered. The first three are debrid.KeepSelectionStop's
-// words: Keep adds off, downloads off, the account not configured. The other
-// two are a reading's own.
-const (
-	stopAddsOff       = "adds disabled"
-	stopDownloadOff   = "download permission unavailable"
-	stopNoAccount     = "account unavailable"
-	stopNotResumable  = "selection unavailable on this installation"
-	stopNotOurs       = "creation not confirmed"
-	stopSelectionsOut = "selections spent"
-)
-
-// disprovable reports a selection stop that a reading able to resume the
-// selection (Settlement.CanResume) disproves: it was read on the account,
-// with the settings and the claim checked again, so it wakes the job. Any
-// other stop is an answer about the item or its account. It stands for as
-// long as the item is the same, whatever the settings do meanwhile.
-func disprovable(stop string) bool {
-	switch stop {
-	case stopAddsOff, stopDownloadOff, stopNoAccount, stopNotResumable, stopNotOurs:
-		return true
-	}
-	return false
 }
 
 // errLeaderPublication refuses a publication from reconciliation: only the
@@ -275,8 +257,36 @@ func (s *Store) SettleDispatch(ctx context.Context, by Settler, in Settlement, n
 		if in.Reading.State == ReadAdoption && (!inline || dec.Action != DispatchBind && (in.Reading.Item != ItemUnusable || dec.Action != DispatchClose)) {
 			return ErrStale
 		}
+		// A selection that stopped on the add's own item: the title waits,
+		// tries again, or the add has failed (Dispatch.Stopped).
+		stop, until, failed := "", time.Time{}, false
+		why := cmp.Or(in.SelectionStop, j.SelectionStop) // of a job the closed add leaves failed
+		switch {
+		case inline:
+			if dec.Action == DispatchFollow && dec.Created && in.Receipt.Outcome == ReceiptPending && in.SelectionStop != "" {
+				stop = in.SelectionStop
+				until, failed = d.Stopped(stop, in.StopUntil, at)
+			}
+		case (dec.Action == DispatchFollow || dec.Action == DispatchResume) && j.active() && dec.Ours && in.Reading.Item == ItemSelect:
+			rule, stopped := StopRuleOf(j.SelectionStop)
+			switch {
+			case rule == StopOnAccount:
+				// An account that refuses is not the release's failure.
+			case d.SelectCount >= MaxSelections:
+				_, failed = d.Stopped(StopSelectionsSpent, time.Time{}, at)
+				why = cmp.Or(why, StopSelectionsSpent)
+			case !dec.Created && (rule == StopDisprovable || !stopped) && d.Unproven(at):
+				failed, why = true, StopNotOurs
+			}
+		}
+		if failed {
+			dec.Action, stop = DispatchClose, ""
+		}
 		// What happened to the send, before any rewrite below.
 		outcome := attemptOutcome(dec, in, d)
+		if failed {
+			outcome = "failed"
+		}
 		if !j.active() && (dec.Action == DispatchFollow || dec.Action == DispatchResume) {
 			// No job wants the item any more: it stays on the account as a
 			// possible match, and the row closes.
@@ -292,8 +302,8 @@ func (s *Store) SettleDispatch(ctx context.Context, by Settler, in Settlement, n
 		}
 		unreadable := in.Reading.State == ReadFailed || in.Reading.State == ReadPartial
 		out = Settled{Decision: dec, Unreadable: unreadable, Current: current, Adopt: adopt, Malformed: !stamped(ms(d.AuthorizedAt))}
-		if inline && dec.Action == DispatchFollow && dec.Created && in.Receipt.Outcome == ReceiptPending {
-			out.SelectionStopped = in.SelectionStop
+		if dec.Action == DispatchFollow {
+			out.SelectionStopped, out.StopUntil = stop, until
 		}
 		live := j.Status == JobRunning && ms(j.LeaseUntil) > ms(at)
 		if inline && (j.ID != by.Owner.ID || j.Revision != by.Owner.Revision || !live || j.OwnerNode != by.Node || !out.Current) || !inline && j.Status == JobRunning {
@@ -372,7 +382,7 @@ func (s *Store) SettleDispatch(ctx context.Context, by Settler, in Settlement, n
 				// the row records what is followed.
 				item, queue = "", dec.QueueID
 			}
-			if out.SelectionStopped != "" && out.SelectionStopped != stopAddsOff {
+			if out.SelectionStopped != "" && out.SelectionStopped != StopAddsOff {
 				state = DispatchSelecting
 			} else if dec.Action == DispatchFollow {
 				state = DispatchPending
@@ -416,11 +426,14 @@ func (s *Store) SettleDispatch(ctx context.Context, by Settler, in Settlement, n
 				selectionState := d.State == DispatchSelecting || d.State == DispatchResumeReady
 				stands := selectionState
 				if j.SelectionStop != "" {
-					stands = !disprovable(j.SelectionStop)
+					rule, _ := StopRuleOf(j.SelectionStop)
+					stands = rule != StopDisprovable
 				}
 				same := stands && d.ItemID == dec.ItemID
 				retry := j.Outcome == JobWaiting && (!j.WaitingSince.IsZero() || !j.RetryAt.IsZero())
-				waiting := j.Park != "" || retry && selectionState
+				// A stop with a due time waits for it as one without waits for evidence.
+				passive := j.Park != "" || j.Status == JobParked && j.SelectionStop != "" && ms(j.WaitUntil) > ms(at)
+				waiting := passive || retry && selectionState
 				switch {
 				case out.Adopt || dec.Action == DispatchClose || resume && !(same && waiting):
 					n.SetSelectionStop("")
@@ -432,22 +445,23 @@ func (s *Store) SettleDispatch(ctx context.Context, by Settler, in Settlement, n
 					// The owner may have selected the files at the provider.
 					n.SetSelectionStop("")
 					n.Park, n.WaitUntil = "", out.ReadAt
-				case j.Park != "" || waiting && (resume || dec.Action == DispatchWait):
+				case passive || waiting && (resume || dec.Action == DispatchWait):
 					if selection && j.Status == JobParked && !out.Charged && !appended {
 						return st.notify(ctx, tx)
 					}
 					n = j
 				case selection:
-					out.SelectionStopped = stopNotResumable
-					if d.SelectCount >= MaxSelections {
-						out.SelectionStopped = stopSelectionsOut
-					} else if !dec.Created {
-						out.SelectionStopped = stopNotOurs
+					out.SelectionStopped = StopNotResumable
+					if !dec.Created {
+						out.SelectionStopped = StopNotOurs
 					}
 				}
 			}
 			if out.SelectionStopped != "" {
-				n.SetSelectionStop(out.SelectionStopped)
+				n.StopSelection(out.SelectionStopped, out.StopUntil)
+			}
+			if dec.Action == DispatchClose && n.Status == JobFailed {
+				n.SelectionStop = why // a pick, which never moves to another release, says why
 			}
 			if _, err := st.updateJob(ctx, n); err != nil {
 				return err
@@ -648,10 +662,6 @@ const UnconfirmedMisses = 3
 // attemptHeld is the attempt record of a release an account has already
 // under an item Keep may not use.
 const attemptHeld = "held"
-
-// StopHeld is the selection stop of a title whose every release left is
-// passed over for such an item (HeldUntil).
-const StopHeld = "an item on the account waits for a file selection"
 
 // HeldNote records that every account that could take the release id of
 // content hash has its torrent already, until the given time.

@@ -99,7 +99,7 @@ func TestSearchState(t *testing.T) {
 			got := must(runner.Continuation(r)(j, keep.Settled{Current: true, Decision: keep.DispatchDecision{Action: keep.DispatchRelease}}, executionTime))
 			got.OwnerNode = j.OwnerNode
 			got = must(s.Store.UpdateJob(ctx, got))
-			if tc.name == "stopped" && got.SelectionStop != "no selectable file" || tc.name == "bad target" && got.SelectionStop != "invalid stored file target" || tc.name == "transport" && got.SelectionStop != "" {
+			if tc.name == "stopped" && got.SelectionStop != keep.StopBlocked || tc.name == "bad target" && got.SelectionStop != "invalid stored file target" || tc.name == "transport" && got.SelectionStop != "" {
 				t.Fatal(got)
 			}
 			state := must(s.Store.Page(ctx, 0, 1, keep.Evidence{})).Keeps[0].Rows[0].State

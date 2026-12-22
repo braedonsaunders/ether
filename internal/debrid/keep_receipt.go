@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
@@ -128,6 +129,8 @@ type KeepReceipt struct {
 	// the acquisition returned none.
 	Chosen        KeepReceiptFile
 	SelectionStop string // a definite stop on the item still awaiting selection
+	// StopUntil, with a SelectionStop, is when that refusal ends (KeepStopUntil).
+	StopUntil time.Time
 }
 
 var (
@@ -594,6 +597,19 @@ func keepSelectionStopped(ctx context.Context, id string, err error) {
 			err = t.denied
 		}
 		t.stoppedItem, t.selectionStop = id, KeepSelectionStop(err, t.selects > 0 && t.denied == nil)
+		if t.stopUntil = KeepStopUntil(err, t.pacer.now()); !t.stopUntil.IsZero() && !t.blockedUntil.IsZero() {
+			t.stopUntil = t.blockedUntil
+		}
+		t.mu.Unlock()
+	}
+}
+
+// keepNoteBlocked records when the remembered block of the file the add
+// chose ends.
+func keepNoteBlocked(ctx context.Context, until time.Time) {
+	if t := keepTicketOf(ctx); t != nil {
+		t.mu.Lock()
+		t.blockedUntil = until
 		t.mu.Unlock()
 	}
 }
@@ -665,7 +681,7 @@ func (t *keepTicket) receipt(r KeepReceipt, p Payload, err error, stopped bool) 
 	t.mu.Lock()
 	adds, res, noItem := slices.Clone(t.adds), t.result, t.noItem
 	r.Sent, r.Purpose = t.sent, t.purpose
-	stoppedItem, stop := t.stoppedItem, t.selectionStop
+	stoppedItem, stop, stopUntil := t.stoppedItem, t.selectionStop, t.stopUntil
 	t.mu.Unlock()
 	answers := make([]keepAddAnswer, len(adds))
 	for i, a := range adds {
@@ -744,7 +760,7 @@ func (t *keepTicket) receipt(r KeepReceipt, p Payload, err error, stopped bool) 
 		r.Outcome = KeepUncertain
 	}
 	if err != nil && r.Sent && !unsafeID && r.ItemID != "" && r.ItemID == stoppedItem && r.Origin == originCreated && r.Proof == proofStrong {
-		r.SelectionStop = stop
+		r.SelectionStop, r.StopUntil = stop, stopUntil
 	}
 	// The ids are the ones the adapter used. One that reads as a link is
 	// not carried: an unsent or rejected outcome stays, any other is open.

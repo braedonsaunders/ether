@@ -275,8 +275,9 @@ func SettleDecision(d Dispatch, r Receipt, c Claim, read Reading) DispatchDecisi
 		return DispatchDecision{Action: a, Charge: charge, Ours: link != LinkNone, Created: link == LinkCreated, ItemID: itemID, QueueID: queueID}
 	}
 	if read.State == ReadAdoption {
-		// Other content also ends an add still waiting for its selection.
-		due := d.State == DispatchPending || d.State == DispatchResumeReady && read.Item == ItemUnusable
+		// Other content, or no selection left, also ends an add still
+		// waiting for its selection.
+		due := d.State == DispatchPending || (d.State == DispatchResumeReady || d.State == DispatchSelecting) && read.Item == ItemUnusable
 		if r != (Receipt{}) || !due || !d.Charged || d.ItemID == "" || read.ItemID != d.ItemID ||
 			!stamped(ms(d.AuthorizedAt)) || ms(read.At) < ms(d.AuthorizedAt) {
 			return DispatchDecision{Action: DispatchWait}

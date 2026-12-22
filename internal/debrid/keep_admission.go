@@ -224,6 +224,8 @@ type keepTicket struct {
 	noItem                     bool            // the provider answered the add and made nothing
 	result                     keepResult      // the last acquisition attempt's result
 	stoppedItem, selectionStop string          // before a selection succeeded
+	stopUntil                  time.Time       // when that refusal ends (KeepStopUntil)
+	blockedUntil               time.Time       // when the remembered block of the chosen file ends
 }
 
 // errKeepPlayWaiting is a Keep add held back at its last check because a

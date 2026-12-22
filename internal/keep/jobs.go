@@ -144,6 +144,15 @@ func (j *Job) SetSelectionStop(reason string) {
 	}
 }
 
+// StopSelection is SetSelectionStop with the time the title tries again
+// (Dispatch.Stopped); zero waits for evidence only.
+func (j *Job) StopSelection(reason string, until time.Time) {
+	j.SetSelectionStop(reason)
+	if reason != "" && !until.IsZero() {
+		j.Park, j.WaitUntil = "", until
+	}
+}
+
 // dueAt is when the runner may next claim j, in database milliseconds, or
 // nil when only a change can make it runnable. It is the column due_at and
 // matches the claim rule: both the retry and the wait deadline must pass.

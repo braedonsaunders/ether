@@ -225,7 +225,7 @@ func (p *pass) try(ctx context.Context, j keep.Job, t *core.Title, d decision, w
 		r.Verdict, r.Err, r.Found = runner.Refused, nil, rel.ID
 		return r, j.Reason != keep.ReasonPicked && !noted(j, r, now)
 	} else if trial {
-		r.Verdict, r.SelectionStop, r.StopUntil = runner.Unverified, debrid.KeepStopTrial, now.Add(6*time.Hour)
+		r.Verdict, r.SelectionStop, r.StopUntil = runner.Unverified, keep.StopTrial, now.Add(6*time.Hour)
 	}
 	return r, false
 }
@@ -394,9 +394,29 @@ func (p *pass) bindSelection(ctx context.Context, j keep.Job, id string, sel deb
 // target and its sticky private flag.
 func (p *pass) resume(ctx context.Context, j keep.Job, d keep.Dispatch) runner.Result {
 	r := runner.Result{Coverage: j.Coverage}
+	// ended closes the add as failed, as it would have at its answer.
+	ended := func() runner.Result {
+		at, err := p.Store.DatabaseTime(ctx)
+		if err != nil {
+			return runner.Result{Err: err}
+		}
+		r.Err, r.Settle = nil, &keep.Settlement{DispatchID: d.ID, Reading: keep.Reading{State: keep.ReadAdoption, At: at, Item: keep.ItemUnusable, ItemID: d.ItemID}}
+		return r
+	}
 	stop := func(reason string) runner.Result {
-		r.SelectionStop = reason
+		at, err := p.Store.DatabaseTime(ctx)
+		if err != nil {
+			return runner.Result{Err: err}
+		}
 		slog.Warn("keep: selection stopped", "dispatch", d.ID, "reason", reason)
+		until, failed := d.Stopped(reason, debrid.KeepStopUntil(r.Err, at), at)
+		if failed {
+			if r = ended(); r.Settle != nil {
+				r.Settle.SelectionStop = reason
+			}
+			return r
+		}
+		r.SelectionStop, r.StopUntil = reason, until
 		if !runner.IsPermanent(r.Err) {
 			r.Verdict = runner.Unverified
 		}
@@ -404,11 +424,11 @@ func (p *pass) resume(ctx context.Context, j keep.Job, d keep.Dispatch) runner.R
 	}
 	switch {
 	case d.InstallID != p.InstallID:
-		return stop("another installation")
+		return stop(keep.StopInstallation)
 	case d.ProviderKind != config.DebridRealDebrid:
-		return stop("unsupported provider")
+		return stop(keep.StopProvider)
 	case d.SelectCount >= keep.MaxSelections:
-		return stop("selections spent")
+		return stop(keep.StopSelectionsSpent)
 	}
 	rel := core.Release{Protocol: core.ProtocolTorrent, ID: d.ReleaseID, Name: d.ReleaseName, InfoHash: d.ContentKey, Private: d.Private}
 	var pick Resume
@@ -418,20 +438,12 @@ func (p *pass) resume(ctx context.Context, j keep.Job, d keep.Dispatch) runner.R
 	} else if d.Target != "" {
 		if err := json.Unmarshal([]byte(d.Target), &rel.Target); err != nil || rel.Target == nil {
 			r.Err = runner.Permanent(errors.New("keep: invalid stored file target"))
-			return stop("invalid stored file target")
+			return stop(keep.StopTarget)
 		}
 	}
 	t, err := p.title(ctx, j.TitleKey)
 	if err != nil {
 		return runner.Result{Err: err}
-	}
-	unusable := func() runner.Result {
-		at, err := p.Store.DatabaseTime(ctx)
-		if err != nil {
-			return runner.Result{Err: err}
-		}
-		r.Err, r.Settle = nil, &keep.Settlement{DispatchID: d.ID, Reading: keep.Reading{State: keep.ReadAdoption, At: at, Item: keep.ItemUnusable, ItemID: d.ItemID}}
-		return r
 	}
 	content := func(ctx context.Context) (debrid.KeepContent, error) {
 		_, c, err := p.known(ctx, d.ContentKey, d.ReleaseID)
@@ -440,23 +452,25 @@ func (p *pass) resume(ctx context.Context, j keep.Job, d keep.Dispatch) runner.R
 	if c, err := content(ctx); err != nil {
 		return runner.Result{Err: err}
 	} else if c.Dead {
-		return unusable() // whatever its account says
+		return ended() // whatever its account says
 	}
 	var sent bool
 	r.Err = p.ResumeSelection(ctx, d.ProviderID, debrid.KeepResume{Sent: &sent,
 		ClaimID: d.ClaimID, CredentialFP: d.CredentialFP, ItemID: d.ItemID, SelectCount: d.SelectCount, Release: rel, Title: t,
 		AllowDownload: p.Download, Content: content,
 		AuthorizeSelect: func(ctx context.Context, sel debrid.KeepSelection) error {
-			return p.bindSelection(ctx, j, d.ID, sel)
+			err := p.bindSelection(ctx, j, d.ID, sel)
+			if err == nil {
+				d.SelectCount++
+			}
+			return err
 		},
 	})
 	if sent && p.loaded {
 		p.changed(d.AccountFP)
 	}
 	if debrid.KeepContentRefused(r.Err) {
-		// The item holds other or dead content: the add ends as it would
-		// have at its answer.
-		return unusable()
+		return ended() // the item holds other or dead content
 	}
 	if reason := debrid.KeepSelectionStop(r.Err, sent); reason != "" {
 		return stop(reason)
@@ -490,7 +504,7 @@ func (p *pass) answer(ctx context.Context, j keep.Job, t *core.Title, a debrid.K
 	}
 	// The file request failed but the provider still has our item.
 	if rc.SelectionStop != "" {
-		in.Receipt.Outcome, in.SelectionStop = keep.ReceiptPending, rc.SelectionStop
+		in.Receipt.Outcome, in.SelectionStop, in.StopUntil = keep.ReceiptPending, rc.SelectionStop, rc.StopUntil
 		return
 	}
 	switch rc.Outcome {
@@ -556,7 +570,9 @@ func (p *pass) protect(ctx context.Context, j keep.Job, a debrid.KeepInventory, 
 // finished copy, on whatever account, publishes as a match, and the add stays
 // open for reconciliation: nil with the copies left in d.routes. An item that
 // can be the add's own but cannot settle it now waits for reconciliation
-// (keep.ErrTitleAddOpen): bound as a match, it would lose its origin.
+// (keep.ErrTitleAddOpen): bound as a match, it would lose its origin. One
+// whose claim was never written can be bound as a match all the same. Its
+// origin is not restored: the item stays unowned, so Keep never removes it.
 func (p *pass) adopt(ctx context.Context, j keep.Job, d *decision) (*keep.Settlement, error) {
 	open, err := p.Store.TitleDispatches(ctx, j.KeepID, j.TitleKey)
 	if err != nil {

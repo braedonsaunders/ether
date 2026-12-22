@@ -45,6 +45,7 @@ const (
 	answerLimit         = 4096
 	answerFilesLimit    = 64 << 10
 	answerHoldTTL       = 6 * time.Hour
+	answerBlockedTTL    = 7 * 24 * time.Hour
 	answerCached        = "cached"
 	answerCold          = "cold"
 	answerBlockedHash   = "blocked_hash"
@@ -231,7 +232,7 @@ func (p *accountPacer) writeAnswer(ctx context.Context, key answerKey, a learned
 			a.expires = now.Add(answerHoldTTL)
 		}
 	case answerBlockedHash, answerBlockedFile:
-		a.expires = now.Add(7 * 24 * time.Hour)
+		a.expires = now.Add(answerBlockedTTL)
 	}
 	files, _ := json.Marshal(a.files)
 	if len(files) > answerFilesLimit {
@@ -679,9 +680,12 @@ func (p *accountPacer) acquireLocked(ctx context.Context, req AcquireRequest, no
 		files = answerFiles(raw)
 		f, err := choose(raw)
 		chosen = f
-		if err == nil && p.answer(ctx, fileAnswerKey(req.InfoHash, f.Path, f.Size, f.ID), now()).verdict == answerBlockedFile {
-			p.noteRemembered()
-			return File{}, ErrBlockedFile
+		if err == nil {
+			if a := p.answer(ctx, fileAnswerKey(req.InfoHash, f.Path, f.Size, f.ID), now()); a.verdict == answerBlockedFile {
+				p.noteRemembered()
+				keepNoteBlocked(ctx, a.expires)
+				return File{}, ErrBlockedFile
+			}
 		}
 		return f, err
 	}

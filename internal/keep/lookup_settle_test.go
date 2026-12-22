@@ -144,14 +144,15 @@ func TestSettleLookup(t *testing.T) {
 				return
 			}
 			// The old item's selection authority did not move to the new one:
-			// the new item awaiting its selection is followed, never resumed.
+			// the new item awaiting its selection is never resumed, so nothing
+			// is left to wait for and the add ends.
 			clock.db = clock.db.Add(10 * time.Minute)
 			again := must(s.SettleDispatch(ctx, leader, Settlement{DispatchID: d.ID, Reading: lookup(clock.db, ItemSelect, tc.item, "")}, park))
-			if again.Decision.Action != DispatchFollow {
-				t.Fatalf("second settlement %+v", again)
+			if got := must(s.Job(ctx, j.ID)); again.Decision.Action != DispatchClose || again.Charged || got.Adds != 1 {
+				t.Fatalf("second settlement %+v, job %+v", again, got)
 			}
-			if _, err := s.BindSelection(ctx, d.ID, tc.item, []string{"1"}); !errors.Is(err, ErrSelectionsSpent) {
-				t.Fatalf("selection on the other id: %v", err)
+			if _, err := s.BindSelection(ctx, d.ID, tc.item, []string{"1"}); err == nil {
+				t.Fatal("selection on the other id")
 			}
 		})
 	}

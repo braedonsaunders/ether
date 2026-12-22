@@ -461,9 +461,10 @@ func TestReconcileSelectionInterrupted(t *testing.T) {
 
 // A dispatch whose selections are spent is never resumed: whatever asks
 // for a selection (an interrupted receipt, or a reading of the item waiting
-// for one), the row is followed read-only, stays open, is charged once and
-// is read again no sooner than a download recheck and the backoff from
-// authorization. A recorded selection alone cannot authorize recovery.
+// for one), the row is charged once. A reading that still shows the item
+// waiting ends the add as failed; the owner's own settlement follows it
+// read-only and has it read again no sooner than a download recheck and the
+// backoff from authorization. A recorded selection alone cannot authorize recovery.
 func TestReconcileSpentSelections(t *testing.T) {
 	s, db, clock := newTestStore(t)
 	ctx := t.Context()
@@ -472,6 +473,7 @@ func TestReconcileSpentSelections(t *testing.T) {
 		for _, inlineCaller := range []bool{false, true} {
 			for _, receipt := range []bool{false, true} {
 				n++
+				ends := spent && !inlineCaller && !receipt
 				clock.db = testEpoch
 				j, d := openAdd(t, s, clock, n)
 				must(s.BindSelection(ctx, d.ID, "T1", []string{"1"}))
@@ -510,12 +512,16 @@ func TestReconcileSpentSelections(t *testing.T) {
 						}
 					case !spent && (out.Decision.Action != DispatchResume || row.State != DispatchSelecting):
 						t.Errorf("%s: %v %s", name, out.Decision.Action, row.State)
+					case ends:
+						if j := must(s.Job(ctx, j.ID)); out.Decision.Action != DispatchClose || open || j.Adds != 1 || !Spent(j.Attempts, d.ReleaseID, d.ContentKey) {
+							t.Errorf("%s: %v open=%v, job %+v", name, out.Decision.Action, open, j)
+						}
 					case spent && (out.Decision.Action != DispatchFollow || !open || row.State != DispatchPending || row.ItemID != "T1" || !row.Charged || row.ReadAt.Before(floor)):
 						t.Errorf("%s: %v open=%v row %+v, read at +%v, want at least +%v", name, out.Decision.Action, open, row, row.ReadAt.Sub(clock.db), floor.Sub(clock.db))
 					case must(s.Job(ctx, j.ID)).Adds != 1:
 						t.Errorf("%s: adds %d", name, must(s.Job(ctx, j.ID)).Adds)
 					}
-					if !spent {
+					if !spent || ends {
 						break
 					}
 				}

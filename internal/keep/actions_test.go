@@ -3,6 +3,7 @@ package keep
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -132,6 +133,61 @@ func TestActionAct(t *testing.T) {
 	for _, key := range []core.RatingKey{core.MovieKey(99), core.ShowKey(1)} {
 		if _, err := svc.Act(ctx, manager, key, ActionSearch); !errors.Is(err, ErrNotFound) {
 			t.Fatalf("%v: %v", key, err)
+		}
+	}
+}
+
+// A Retry of a title stopped at the file selection of its own open add goes
+// on with that job and has the add read soon, where asking again can change
+// something: the account refused, or the title tries again at a time. A file
+// the provider blocks has nothing to retry until the block ends. For any
+// other stop, and for a Search, the open add keeps the title busy.
+func TestActionRetryAtAStoppedSelection(t *testing.T) {
+	s, db, clock := newTestStore(t)
+	ctx := t.Context()
+	svc := wishes(s)
+	manager := actor(2, "sources.manage")
+	n := int64(7100)
+	for reason, rule := range stopRules {
+		for _, action := range []Action{ActionRetry, ActionSearch} {
+			for _, since := range []time.Duration{time.Second, time.Hour} { // since the last selection
+				t.Run(fmt.Sprintf("%s, %s, %v", reason, action, since), func(t *testing.T) {
+					n++
+					clock.db = testEpoch
+					j, d := openAdd(t, s, clock, n)
+					d = must(s.BindSelection(ctx, d.ID, "T1", []string{"1"}))
+					var until time.Time
+					if reason == StopBlocked {
+						until = testEpoch.Add(7 * 24 * time.Hour)
+					}
+					due, _ := d.Stopped(reason, until, clock.db)
+					j.StopSelection(reason, due)
+					j = must(s.UpdateJob(ctx, j))
+					_ = must(db.ExecContext(ctx, `UPDATE keep_dispatches SET read_at=? WHERE dispatch_id=?`, ms(testEpoch.Add(24*time.Hour)), d.ID))
+					clock.db = testEpoch.Add(since)
+					batch, err := svc.Act(ctx, manager, j.TitleKey, action)
+					jobs := must(s.Jobs(ctx, j.KeepID))
+					row, open := openRow(t, db, d.ID)
+					if action != ActionRetry || reason == StopBlocked || rule != StopOnAccount && rule != StopRepeats {
+						refused := ErrBusy
+						if action == ActionRetry && reason == StopBlocked {
+							refused = ErrNotEligible
+						}
+						if !errors.Is(err, refused) || len(jobs) != 1 || jobs[0].Revision != j.Revision || !row.ReadAt.Equal(testEpoch.Add(24*time.Hour)) {
+							t.Fatalf("%v: jobs %+v, row %+v", err, jobs, row)
+						}
+						return
+					}
+					// Not before a reading can tell what the last selection did.
+					want := testEpoch.Add(DispatchSendBound + DispatchReadAfter)
+					if clock.db.After(want) {
+						want = clock.db
+					}
+					if err != nil || len(jobs) != 1 || batch != jobs[0].Batch || jobs[0].SelectionStop != "" || jobs[0].Park != "" || jobs[0].Status != JobParked || !jobs[0].WaitUntil.Equal(want) || !open || !row.ReadAt.Equal(want) {
+						t.Fatalf("%v: jobs %+v, row %+v, want both due at %v", err, jobs, row, want)
+					}
+				})
+			}
 		}
 	}
 }

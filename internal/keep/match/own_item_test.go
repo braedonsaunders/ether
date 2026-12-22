@@ -94,6 +94,7 @@ type ownRun struct {
 	svc     *debrid.Service
 	now     time.Time
 	removal bool // uncached items of cached-only adds are removed
+	key     string
 	// followed is every item an open add ever recorded; readings counts the
 	// reconciliations.
 	followed []string
@@ -102,8 +103,14 @@ type ownRun struct {
 
 func newOwnRun(t *testing.T, account *ownAccount, releases int) *ownRun {
 	t.Helper()
+	return newOwnRunOn(t, account, account, releases)
+}
+
+// newOwnRunOn is newOwnRun with transport in front of the account.
+func newOwnRunOn(t *testing.T, account *ownAccount, transport http.RoundTripper, releases int) *ownRun {
+	t.Helper()
 	s, j := execution(t)
-	o := &ownRun{s: s, j: j, account: account, now: executionTime}
+	o := &ownRun{s: s, j: j, account: account, now: executionTime, key: "test-key-123"}
 	account.files = map[string][]string{}
 	for i := range releases {
 		account.files[rankedHash(i)] = []string{member}
@@ -114,9 +121,9 @@ func newOwnRun(t *testing.T, account *ownAccount, releases int) *ownRun {
 	db := store.OpenTest(t)
 	o.sql = db
 	o.db = func() *debrid.Service {
-		svc := debrid.NewService(config.Debrid{RemoveUncached: o.removal, Providers: []config.DebridProvider{{ID: "one", Kind: config.DebridRealDebrid, Enabled: true, APIKey: "test-key-123"}}},
+		svc := debrid.NewService(config.Debrid{RemoveUncached: o.removal, Providers: []config.DebridProvider{{ID: "one", Kind: config.DebridRealDebrid, Enabled: true, APIKey: o.key}}},
 			debrid.Options{DB: db, InstallID: s.InstallID, Now: func() time.Time { return o.now },
-				ProviderOptions: debrid.ProviderOptions{BaseURL: "https://provider.invalid", HTTPClient: &http.Client{Transport: account}, ReadyPolls: 1, PollInterval: time.Millisecond}})
+				ProviderOptions: debrid.ProviderOptions{BaseURL: "https://provider.invalid", HTTPClient: &http.Client{Transport: transport}, ReadyPolls: 1, PollInterval: time.Millisecond}})
 		check(t, svc.SetKeepAdds(true, config.DebridRealDebrid))
 		return svc
 	}
@@ -138,6 +145,7 @@ func (o *ownRun) open(t *testing.T) []keep.Dispatch {
 	rows := must(o.s.Store.TitleDispatches(t.Context(), o.j.KeepID, o.j.TitleKey))
 	for _, d := range rows {
 		if d.ItemID != "" && !slices.Contains(o.followed, d.ItemID) {
+			claimed(t, o.svc, d)
 			o.followed = append(o.followed, d.ItemID)
 		}
 	}
@@ -189,35 +197,49 @@ func (o *ownRun) reconcile(t *testing.T, d keep.Dispatch) {
 	o.j = must(o.s.Store.Job(t.Context(), o.j.ID))
 }
 
+// next is when the job runs or its open add is read, whichever is due first.
+func (o *ownRun) next(t *testing.T) (due time.Time, read []keep.Dispatch) {
+	t.Helper()
+	rows := o.open(t)
+	due = o.j.WaitUntil
+	if o.j.RetryAt.After(due) {
+		due = o.j.RetryAt
+	}
+	if len(rows) > 0 && (rows[0].ReadAt.Before(due) || o.j.Park != "") {
+		return rows[0].ReadAt, rows[:1]
+	}
+	return due, nil
+}
+
+func (o *ownRun) due(t *testing.T) time.Time {
+	due, _ := o.next(t)
+	return due
+}
+
+// advance does what is due next, at its time.
+func (o *ownRun) advance(t *testing.T) {
+	t.Helper()
+	due, read := o.next(t)
+	if due.After(o.now) {
+		o.now = due
+	}
+	o.now = o.now.Add(time.Millisecond)
+	if read != nil {
+		o.reconcile(t, read[0])
+	} else {
+		o.step(t, false)
+	}
+}
+
 // drive goes on until the job is done, failed or passive, or for a while.
 func (o *ownRun) drive(t *testing.T, for_ time.Duration) {
 	t.Helper()
 	end := o.now.Add(for_)
 	for range 400 {
-		rows := o.open(t)
-		if o.j.Status == keep.JobDone || o.j.Status == keep.JobFailed {
+		if o.open(t); o.j.Status == keep.JobDone || o.j.Status == keep.JobFailed || o.due(t).After(end) {
 			return
 		}
-		due := o.j.WaitUntil
-		if o.j.RetryAt.After(due) {
-			due = o.j.RetryAt
-		}
-		read := len(rows) > 0 && (rows[0].ReadAt.Before(due) || o.j.Park != "")
-		if read {
-			due = rows[0].ReadAt
-		}
-		if due.After(end) {
-			return
-		}
-		if due.After(o.now) {
-			o.now = due
-		}
-		o.now = o.now.Add(time.Millisecond)
-		if read {
-			o.reconcile(t, rows[0])
-		} else {
-			o.step(t, false)
-		}
+		o.advance(t)
 	}
 	t.Fatalf("no end after 400 steps: %+v", o.j)
 }

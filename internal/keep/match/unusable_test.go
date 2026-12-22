@@ -177,16 +177,19 @@ func removal(r *http.Request) bool {
 }
 
 // And at a selection resumed later (Real-Debrid): files Keep's choice
-// refuses end the add as failed, charged once, its release spent. A
-// provider's refusal of the selection, a permission it lacks and an empty
-// list prove nothing about the content: the add stays open and the job
-// waits with its reason.
+// refuses end the add as failed, charged once, its release spent, and so
+// does a block of the file by the provider on the last selection. A
+// permission the account lacks and an empty list prove nothing about the
+// content: the add stays open and the job waits with its reason.
 func TestUnusableOnResume(t *testing.T) {
-	for _, tc := range []struct{ name, info, state, stop string }{
-		{"files are not the title", waitingItem("Signal.S01E05.mkv"), "permission", ""},
-		{"the provider blocks the file", waitingItem("Signal.S01E02.mkv"), "selection-denied", "no selectable file"},
-		{"the provider denies permission", waitingItem("Signal.S01E02.mkv"), "permission", "permission denied"},
-		{"no file listed", fmt.Sprintf(`{"id":"77","hash":"%s","status":"waiting_files_selection","files":[],"links":[]}`, rankedHash(0)), "permission", "no selectable file"},
+	for _, tc := range []struct {
+		name, info, state, stop string
+		ended                   bool // a pick then says stop, any other job nothing
+	}{
+		{"files are not the title", waitingItem("Signal.S01E05.mkv"), "permission", "", true},
+		{"the provider blocks the file", waitingItem("Signal.S01E02.mkv"), "selection-denied", keep.StopBlocked, true},
+		{"the provider denies permission", waitingItem("Signal.S01E02.mkv"), "permission", "permission denied", false},
+		{"no file listed", fmt.Sprintf(`{"id":"77","hash":"%s","status":"waiting_files_selection","files":[],"links":[]}`, rankedHash(0)), "permission", "no selectable file", false},
 	} {
 		for _, picked := range []bool{false, true} {
 			t.Run(fmt.Sprint(tc.name, " picked ", picked), func(t *testing.T) {
@@ -226,8 +229,11 @@ func TestUnusableOnResume(t *testing.T) {
 				s.ResumeSelection, resumed = svc.ResumeKeepSelection, true
 				j = finish(t, s, j, s.NewPass().Run(ctx, j))
 				open := must(s.Store.TitleDispatches(ctx, j.KeepID, j.TitleKey))
-				ended := tc.stop == ""
-				if adds != 1 || deletes != 0 || j.Adds != 1 || ended != (len(open) == 0) || ended != keep.Spent(j.Attempts, "r000", "") || j.SelectionStop != tc.stop || (ended && picked) != (j.Status == keep.JobFailed) {
+				ended, stop := tc.ended, tc.stop
+				if ended && !picked {
+					stop = ""
+				}
+				if adds != 1 || deletes != 0 || j.Adds != 1 || ended != (len(open) == 0) || ended != keep.Spent(j.Attempts, "r000", "") || j.SelectionStop != stop || (ended && picked) != (j.Status == keep.JobFailed) {
 					t.Fatalf("resumed: sent %d, deletes %d, open %+v, job %+v", adds, deletes, open, j)
 				}
 			})
@@ -269,11 +275,10 @@ func TestPermissionStopWakes(t *testing.T) {
 		{"downloads off, back after a reading", "downloads", "", true, "download permission unavailable", true},
 		{"adds off, back before a reading", "adds", "", false, "adds disabled", true},
 		{"adds off, back after a reading", "adds", "", true, "adds disabled", true},
-		{"the provider blocks the file", "", "", false, "no selectable file", false},
 		{"the provider denies permission", "", "", false, "permission denied", false},
 		{"account gone, back before a reading", "account", "", false, "account unavailable", true},
-		{"the provider blocks the file, downloads off and on", "", "downloads", false, "no selectable file", false},
-		{"the provider blocks the file, adds off and on", "", "adds", false, "no selectable file", false},
+		{"the provider blocks the file, downloads off and on", "", "downloads", false, keep.StopBlocked, false},
+		{"the provider blocks the file, adds off and on", "", "adds", false, keep.StopBlocked, false},
 		{"the provider denies permission, downloads off and on", "", "downloads", false, "permission denied", false},
 		{"the provider denies permission, adds off and on", "", "adds", false, "permission denied", false},
 	} {
@@ -359,7 +364,9 @@ func TestPermissionStopWakes(t *testing.T) {
 					j = leaseJob(t, s, j)
 					j = finish(t, s, j, s.NewPass().Run(ctx, j))
 				}
-				if j.SelectionStop != tc.reason || j.Park != keep.ParkEvidence {
+				// A blocked file waits for the end of the block.
+				timed := tc.reason == keep.StopBlocked
+				if j.SelectionStop != tc.reason || timed != (j.Park == "") || timed && j.WaitUntil.Before(executionTime.Add(6*24*time.Hour)) {
 					t.Fatalf("not stopped: %+v", j)
 				}
 				before := selects

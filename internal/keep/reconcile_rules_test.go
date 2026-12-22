@@ -552,7 +552,13 @@ func TestSelectionHandoff(t *testing.T) {
 			in := Settlement{DispatchID: d.ID, CanResume: name != "blocked" && name != "enabled", Reading: complete(clock.db, ItemSelect, "T1"), Claim: Claim{ClaimID: d.ClaimID, InstallID: d.InstallID, KeepLane: true, State: ClaimAcked, Origin: ClaimOriginCreated, Proof: ClaimProofStrong, ItemID: "T1"}}
 			first := must(s.SettleDispatch(ctx, leader, in, park))
 			j = must(s.Job(ctx, j.ID))
-			if name == "blocked" || name == "spent" || name == "enabled" {
+			if name == "spent" {
+				if first.Decision.Action != DispatchClose || j.Adds != 1 || j.SelectionStop != "" || j.WaitUntil.After(clock.db) || !Spent(j.Attempts, d.ReleaseID, d.ContentKey) {
+					t.Fatalf("no selection left, but the add did not end: %+v %+v", j, first)
+				}
+				return
+			}
+			if name == "blocked" || name == "enabled" {
 				if j.Park != ParkEvidence || first.SelectionStopped == "" || j.SelectionStop != first.SelectionStopped || StateOf(Input{Job: j.Outcome}).String() != "needs-you/select-files" {
 					t.Fatalf("missing passive wait or reason: %+v %+v", j, first)
 				}
