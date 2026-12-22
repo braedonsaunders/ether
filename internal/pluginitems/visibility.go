@@ -46,12 +46,29 @@ func (s *Service) UnlistedStatus(ctx context.Context, libraryID core.LibraryID) 
 
 func (s *Service) hasUnlisted(ctx context.Context, libraryID core.LibraryID, ready bool) (bool, error) {
 	from := "plugin_items"
-	if ready && store.DialectOf(s.db) == store.SQLite {
+	if ready {
+		if store.DialectOf(s.db) == store.Postgres {
+			return s.hasUnlistedPostgres(ctx, libraryID)
+		}
 		from += " INDEXED BY " + hiddenLibraryIndex
 	}
 	var found bool
 	err := s.catalogueReader(ctx).QueryRowContext(ctx,
 		`SELECT EXISTS(SELECT 1 FROM `+from+` WHERE library_id=? AND `+hiddenFlagSQL+`)`, libraryID).Scan(&found)
+	return found, err
+}
+
+func (s *Service) hasUnlistedPostgres(ctx context.Context, libraryID core.LibraryID) (bool, error) {
+	// EXISTS can favor a sequential scan when Postgres estimates that almost
+	// every item has the hidden bit. Seek the first hidden library at or after
+	// this one so the sparse index can provide the ordering and stop at one row.
+	const query = `SELECT COALESCE((
+		SELECT library_id FROM plugin_items
+		WHERE library_id >= ? AND ` + hiddenFlagSQL + `
+		ORDER BY library_id LIMIT 1
+	) = ?, false)`
+	var found bool
+	err := s.catalogueReader(ctx).QueryRowContext(ctx, query, libraryID, libraryID).Scan(&found)
 	return found, err
 }
 
