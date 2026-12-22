@@ -17,6 +17,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/debrid"
 	"github.com/braedonsaunders/ether/internal/keep"
+	"github.com/braedonsaunders/ether/internal/releaseparse"
 	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/vault"
 )
@@ -155,6 +156,8 @@ type keptWorld struct {
 	// that opened, with the binding revision they name.
 	notesMu sync.Mutex
 	notes   []string
+	// renumbered are the titles Play said are kept for another episode.
+	renumbered []core.RatingKey
 }
 
 // pause pauses the first account: it refuses the key once, to a kept stream
@@ -299,6 +302,7 @@ func (w *keptWorld) resolver(record *keep.Held, inner core.Indexer, more ...func
 				w.notesMu.Unlock()
 			}
 		}
+		opts.KeptRenumbered = func(k core.RatingKey) { w.renumbered = append(w.renumbered, k) }
 		fetch := debrid.NewIndexer(failingIndexer{w.t}, w.svc).FetchHeld
 		opts.FetchHeld = func(ctx context.Context, rel core.Release, item debrid.HeldItem) ([]byte, error) {
 			w.opens.Add(1)
@@ -492,6 +496,22 @@ func keptRows() []keptRow {
 			s.con.mu.Unlock()
 		}, fell: "pinned"},
 		{name: "credential rotated, no event", record: func(h *keep.Held) { h.Routes[0].CredentialFP = "earlier" }, fell: "account"},
+		{name: "another episode has the number now", setup: func(s *keptSetup) { *s = packSetup(); s.title.IDs.TMDB = 7 }, record: func(h *keep.Held) {
+			h.Story = keep.Story{By: core.MetadataTMDB, ID: 8, Season: 1, Episode: 3}
+		}, fell: "renumbered"},
+		{name: "chosen when another provider numbered it", setup: func(s *keptSetup) { *s = packSetup(); s.title.IDs.TMDB = 7 }, record: func(h *keep.Held) {
+			h.Story = keep.Story{By: core.MetadataTVDB, ID: 8, Season: 1, Episode: 3}
+		}, hit: true},
+		{name: "another episode, under the former one's outside ids", setup: func(s *keptSetup) { *s = packSetup(); s.title.IDs = core.IDs{TMDB: 7, TVDB: 8} }, record: func(h *keep.Held) {
+			h.Story = keep.Story{By: core.MetadataTMDB, ID: 6, Season: 1, Episode: 3}
+		}, fell: "renumbered"},
+		// The file keeps the number the episode had when it was chosen.
+		{name: "the same episode under another number, in a pack", setup: func(s *keptSetup) { *s = packSetup(); s.title.IDs.TMDB, s.title.Episode = 7, 4 }, record: func(h *keep.Held) {
+			h.Story = keep.Story{By: core.MetadataTMDB, ID: 7, Season: 1, Episode: 3}
+		}, hit: true},
+		{name: "the same episode under another number, not the file's", setup: func(s *keptSetup) { *s = packSetup(); s.title.IDs.TMDB = 7 }, record: func(h *keep.Held) {
+			h.Story = keep.Story{By: core.MetadataTMDB, ID: 7, Season: 1, Episode: 4}
+		}, fell: "open", opened: true, failed: "not-chosen", noted: "not-chosen"},
 		{name: "no route", record: func(h *keep.Held) { h.Routes = nil }, fell: "account"},
 		{name: "proof changed", record: func(h *keep.Held) { h.PayloadCRC++ }, fell: "proof"},
 		{name: "entry dead", node: func(w *keptWorld) {
@@ -715,6 +735,9 @@ func TestKeptPlay(t *testing.T) {
 					row.fell == "" && (status["hit"] != int64(0) || status["miss"] != int64(0)),
 					row.fell != "" && row.fell != "miss" && fell[row.fell] != 1:
 					t.Errorf("status %v, want %q", status, row.fell)
+				}
+				if n := len(w.renumbered); n > 1 || (n == 1) != (row.fell == "renumbered") || n == 1 && w.renumbered[0] != setup.title.Key {
+					t.Errorf("tells of %v", w.renumbered)
 				}
 				failed := status["openFailed"].(map[string]int64)
 				for reason, n := range failed {
@@ -1082,5 +1105,42 @@ func TestKeptPlayOrder(t *testing.T) {
 				})
 			}
 		}
+	}
+}
+
+// Asking for a kept file under the number it was chosen by teaches the
+// resolver nothing of the season's release numbers, whatever comes of it.
+func TestKeptNumberLeavesNoTrace(t *testing.T) {
+	setup := packSetup()
+	setup.title.ShowKey, setup.title.IDs.TMDB = core.ShowKey(1396), 7
+	w := newKeptWorld(t, setup)
+	s := w.resolver(&w.held, &fakeIndexer{})
+	sreq := core.SearchRequest{Type: core.TypeEpisode, Title: "Boundary Bay", ArrTitleKey: setup.title.ShowKey, Season: 1, Episode: 3}
+	single := core.Release{ID: "single", Name: "Boundary.Bay.S01E04.1080p.WEB-DL.DDP5.1.H.264-TOP"}
+	_, asked, renumbered := s.keptNumber(core.ResolveRequest{Title: setup.title}, sreq, keep.Story{By: core.MetadataTMDB, ID: 7, Season: 1, Episode: 4})
+	if !renumbered || asked.Episode != 4 || asked.Daily {
+		t.Fatalf("asks for %+v", asked)
+	}
+	s.normalizeSearchResults(asked, []core.Release{single})
+	if n := len(s.seasonReleaseNumbers); n != 0 {
+		t.Errorf("%d seasons noted", n)
+	}
+	s.normalizeSearchResults(sreq, []core.Release{single})
+	if n := len(s.seasonReleaseNumbers); n != 1 {
+		t.Errorf("an ordinary search notes %d seasons", n)
+	}
+	// A show found to be named by date still is.
+	s.now = time.Now
+	sreq.Released = time.Now().AddDate(0, 0, -9)
+	dated := core.Release{Name: "Boundary.Bay.2026.01.05.1080p.WEB-DL.H.264-TOP", Info: releaseparse.Parse("Boundary.Bay.2026.01.05.1080p.WEB-DL.H.264-TOP")}
+	s.dailyShows.observe(sreq, []core.Release{dated}, s.now)
+	if _, asked, _ := s.keptNumber(core.ResolveRequest{Title: setup.title}, sreq, keep.Story{Season: 1, Episode: 4}); !asked.Daily || asked.ArrTitleKey != 0 {
+		t.Errorf("asks for %+v", asked)
+	}
+	// A title without a number is asked for as it is.
+	bare := *setup.title
+	bare.Season, bare.Episode = 0, 0
+	if _, _, renumbered := s.keptNumber(core.ResolveRequest{Title: &bare}, sreq, keep.Story{Season: 1, Episode: 4}); renumbered {
+		t.Error("a title without a number gets one")
 	}
 }

@@ -157,6 +157,9 @@ type Options struct {
 	// failed, when that says something about the copy, or empty when it
 	// opened. Neither may block. Nil: nobody listens.
 	KeptOpen func(keep.Held) func(reason string)
+	// KeptRenumbered is told, and must not wait, that a kept copy is for
+	// another episode than its title's key is now. Nil: nobody is.
+	KeptRenumbered func(core.RatingKey)
 	// SeriesNamesake reports a same-name show with a different premiere year.
 	// It must read only local catalogue data; no upstream calls.
 	SeriesNamesake func(ctx context.Context, show core.RatingKey, title string, year int) (bool, error)
@@ -484,6 +487,7 @@ type Service struct {
 	keptCredentials      func() map[string]string
 	fetchHeld            func(context.Context, core.Release, debrid.HeldItem) ([]byte, error)
 	keptOpen             func(keep.Held) func(string)
+	keptRenumbered       func(core.RatingKey)
 	kept                 keptStats
 
 	savedVersionCandidates func(context.Context, *core.Title) []core.Release
@@ -676,6 +680,7 @@ func New(indexer core.Indexer, health core.HealthChecker, db *sql.DB, cfg config
 		keptCredentials:      opts.KeptCredentials,
 		fetchHeld:            opts.FetchHeld,
 		keptOpen:             opts.KeptOpen,
+		keptRenumbered:       opts.KeptRenumbered,
 		kept:                 keptStats{openFailed: newKeptOpenCounters()},
 	}
 	s.SetProbedMedia(opts.ProbedMedia)

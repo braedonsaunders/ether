@@ -30,6 +30,7 @@ const (
 	keptLocal                      // a local file or its admission wins
 	keptProfile                    // the request's profile is not the keep's
 	keptAccount                    // no covering route on a live credential
+	keptRenumbered                 // the copy was bound for another episode than this key is now
 	keptProof                      // the vault entry or frame does not prove it
 	keptShowChoice                 // the viewer's series choice does not take it
 	keptAccess                     // this viewer may not play the title here
@@ -40,7 +41,7 @@ const (
 	keptFalls
 )
 
-var keptFallNames = [keptFalls]string{"pinned", "playing", "local", "profile", "account", "proof", "show-choice", "access", "rank", "gate", "cutoff", "open"}
+var keptFallNames = [keptFalls]string{"pinned", "playing", "local", "profile", "account", "renumbered", "proof", "show-choice", "access", "rank", "gate", "cutoff", "open"}
 
 // keptIdentity counts an open refused by the identity or executable check.
 const keptIdentity = "identity"
@@ -148,6 +149,9 @@ func (s *Service) resolveKept(ctx context.Context, req core.ResolveRequest, sreq
 		s.kept.served.Add(1)
 	} else {
 		s.kept.fell[fall].Add(1)
+		if fall == keptRenumbered && s.keptRenumbered != nil {
+			s.keptRenumbered(req.Title.Key)
+		}
 	}
 	return res
 }
@@ -169,9 +173,23 @@ func (s *Service) playKept(ctx context.Context, req core.ResolveRequest, sreq co
 	if len(routes) == 0 {
 		return nil, keptAccount
 	}
+	// This key can be another episode's since: the file still fits the number,
+	// and only the id tells. Keep moves the copy after it (keep.Follower).
+	if held.Story.Other(keep.StoryOf(req.Title)) {
+		return nil, keptRenumbered
+	}
+	number, renumbered := core.EpisodeNumber{Season: req.Title.Season, Episode: req.Title.Episode}, false
+	req, sreq, renumbered = s.keptNumber(req, sreq, held.Story)
 	rel, ok := s.keptRelease(ctx, sreq, held)
 	if !ok {
 		return nil, keptProof
+	}
+	if renumbered && rel.Target != nil && rel.Target.CanonicalEpisode == 0 {
+		// As for any release numbered otherwise than the catalogue: the file's
+		// number, and the title's beside it.
+		target := *rel.Target
+		target.CanonicalSeason, target.CanonicalEpisode = number.Season, number.Episode
+		rel.Target = &target
 	}
 	if k.showFits != nil && !k.showFits(rel) {
 		return nil, keptShowChoice
@@ -208,6 +226,26 @@ func (s *Service) playKept(ctx context.Context, req core.ResolveRequest, sreq co
 	res := s.acceptResolution(ctx, req.Title.Key, ranked, 0, payload, trace)
 	res.SelectionDetail = keptSelectionDetail
 	return res, 0
+}
+
+// keptNumber asks for the episode under the number its copy was chosen by,
+// where that is not its number any more: under the new one the file rules
+// look for another file. Other forms of the new number do not count then.
+func (s *Service) keptNumber(req core.ResolveRequest, sreq core.SearchRequest, story keep.Story) (core.ResolveRequest, core.SearchRequest, bool) {
+	if req.Title.Type != core.TypeEpisode || story.Episode <= 0 || req.Title.Episode <= 0 || story.SameNumber(keep.StoryOf(req.Title)) {
+		return req, sreq, false
+	}
+	t := *req.Title
+	t.Season, t.Episode, t.AbsoluteEpisode = story.Season, story.Episode, story.Absolute
+	req.Title = &t
+	sreq.Season, sreq.Episode, sreq.AbsoluteEpisode = story.Season, story.Episode, story.Absolute
+	sreq.AltSeason, sreq.AltEpisode, sreq.Cour, sreq.CourEpisode, sreq.CourTVDBSeason, sreq.CourTVDBEpisode = 0, 0, 0, 0, 0, 0
+	sreq.ReleaseAliases, sreq.ReleasePackTargets, sreq.EpisodeCrosswalk, sreq.ReleaseNumberingKnown = nil, nil, nil, false
+	// What this finds says nothing of the season's release numbers now, and
+	// the show's schedule has the new ones.
+	sreq.Daily = sreq.Daily || s.dailyShows.known(sreq, s.now)
+	sreq.ArrTitleKey = 0
+	return req, sreq, true
 }
 
 const keptSelectionDetail = "Auto played the release this title is kept with"

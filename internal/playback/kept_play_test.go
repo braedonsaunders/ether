@@ -40,6 +40,7 @@ const (
 // its links point at. Every request is counted; adds are the requests
 // that would place an item.
 type keptPlayRD struct {
+	name     string // of the release; its one file is name.mkv
 	mu       sync.Mutex
 	requests map[string]int
 	gone     bool // the item is no longer on the account
@@ -86,7 +87,7 @@ func (r *keptPlayRD) api(w http.ResponseWriter, req *http.Request) {
 			fmt.Fprint(w, "[]")
 			return
 		}
-		fmt.Fprintf(w, `[{"id":"kept","hash":"%s","filename":"%s","status":"downloaded","bytes":%d,"progress":100}]`, keptPlayHash, keptPlayName, keptPlaySize)
+		fmt.Fprintf(w, `[{"id":"kept","hash":"%s","filename":"%s","status":"downloaded","bytes":%d,"progress":100}]`, keptPlayHash, r.name, keptPlaySize)
 	case req.URL.Path == "/torrents/info/kept":
 		if gone {
 			w.WriteHeader(http.StatusNotFound)
@@ -94,14 +95,14 @@ func (r *keptPlayRD) api(w http.ResponseWriter, req *http.Request) {
 			return
 		}
 		fmt.Fprintf(w, `{"id":"kept","hash":"%s","filename":"%s","status":"downloaded","progress":100,"bytes":%d,"files":[{"id":1,"path":"/%s","bytes":%d,"selected":1}],"links":["https://rd.example/d/video"]}`,
-			keptPlayHash, keptPlayName, keptPlaySize, keptPlayPath, keptPlaySize)
+			keptPlayHash, r.name, keptPlaySize, r.name+".mkv", keptPlaySize)
 	case req.URL.Path == "/unrestrict/link":
 		if gone { // the item's links went with it
 			w.WriteHeader(http.StatusNotFound)
 			fmt.Fprint(w, `{"error":"unknown_ressource","error_code":7}`)
 			return
 		}
-		fmt.Fprintf(w, `{"download":"%s/video","filesize":%d,"filename":"%s"}`, cdn, keptPlaySize, keptPlayPath)
+		fmt.Fprintf(w, `{"download":"%s/video","filesize":%d,"filename":"%s"}`, cdn, keptPlaySize, r.name+".mkv")
 	case strings.HasPrefix(req.URL.Path, "/torrents/addMagnet"):
 		w.WriteHeader(http.StatusCreated)
 		fmt.Fprint(w, `{"id":"added","uri":"https://rd.example/t/added"}`)
@@ -189,10 +190,16 @@ type keptPlayWorld struct {
 // release on Usenet.
 func newKeptPlayWorld(t *testing.T, more ...harnessOpt) *keptPlayWorld {
 	t.Helper()
+	return newKeptCopyWorld(t, keptPlayName, movieKey, keep.Story{}, more...)
+}
+
+// newKeptCopyWorld keeps the title at key with the release name.
+func newKeptCopyWorld(t *testing.T, name string, title core.RatingKey, story keep.Story, more ...harnessOpt) *keptPlayWorld {
+	t.Helper()
 	core.ForgetPrivateHashes()
 	t.Cleanup(core.ForgetPrivateHashes)
 	ctx := t.Context()
-	w := &keptPlayWorld{rd: &keptPlayRD{requests: map[string]int{}}, vault: "vault-bt:" + keptPlayHash}
+	w := &keptPlayWorld{rd: &keptPlayRD{name: name, requests: map[string]int{}}, vault: "vault-bt:" + keptPlayHash}
 	api := httptest.NewServer(http.HandlerFunc(w.rd.api))
 	t.Cleanup(api.Close)
 	cdn := httptest.NewServer(http.HandlerFunc(w.rd.media))
@@ -204,9 +211,9 @@ func newKeptPlayWorld(t *testing.T, more ...harnessOpt) *keptPlayWorld {
 	if err != nil {
 		t.Fatal(err)
 	}
-	w.twin = core.Release{ID: "leader", GUID: "leader", IndexerID: "ix", Indexer: "fake", Name: keptPlayName, InfoHash: keptPlayHash,
+	w.twin = core.Release{ID: "leader", GUID: "leader", IndexerID: "ix", Indexer: "fake", Name: name, InfoHash: keptPlayHash,
 		Protocol: core.ProtocolTorrent, Size: keptPlaySize, PubDate: time.Now().Add(-30 * 24 * time.Hour), Grabs: 10, Seeders: 50}
-	key, err := lib.Put(ctx, vault.TorrentRecord(w.twin, []vault.TorrentFile{{Path: keptPlayPath, Size: keptPlaySize}}, nil))
+	key, err := lib.Put(ctx, vault.TorrentRecord(w.twin, []vault.TorrentFile{{Path: name + ".mkv", Size: keptPlaySize}}, nil))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -240,8 +247,8 @@ func newKeptPlayWorld(t *testing.T, more ...harnessOpt) *keptPlayWorld {
 	}})
 	t.Cleanup(func() { _ = engine.Close() })
 
-	held := keep.Held{KeepID: 1, KeepRevision: 1, BindingRevision: 1, TitleKey: movieKey, Slot: keep.AutoSlot, Profile: "1080p",
-		HoldID: 1, ReleaseID: "leader", VaultKey: string(key), InfoHash: keptPlayHash, FilePath: keptPlayPath, FileSize: keptPlaySize,
+	held := keep.Held{KeepID: 1, KeepRevision: 1, BindingRevision: 1, TitleKey: title, Story: story, Slot: keep.AutoSlot, Profile: "1080p",
+		HoldID: 1, ReleaseID: "leader", VaultKey: string(key), InfoHash: keptPlayHash, FilePath: name + ".mkv", FileSize: keptPlaySize,
 		PayloadCRC: crc, BoundBy: keep.BoundByAdd,
 		Routes: []keep.HeldRoute{{ProviderID: "rd", AccountFP: "acct", CredentialFP: w.svc.KeepCredentials()["rd"], ItemID: "kept", Status: keep.RoutePresent}}}
 	idx := debrid.NewIndexer(keptPlayIndexer{releases: []core.Release{w.twin, other}}, w.svc)
@@ -263,7 +270,7 @@ func newKeptPlayWorld(t *testing.T, more ...harnessOpt) *keptPlayWorld {
 	w.h.m.deps.FetchNZB = idx.FetchNZB
 	// An English wish on an English film: playback installs the audio
 	// search for it on every Auto play, as in production.
-	w.h.catalog.titles[movieKey].Language = "en"
+	w.h.catalog.titles[title].Language = "en"
 	selectProfile := w.h.m.deps.SelectProfile
 	w.h.m.deps.SelectProfile = func(caps core.ClientCaps, user *core.User, media string) core.QualityProfile {
 		profile := selectProfile(caps, user, media)
@@ -299,6 +306,59 @@ func readFar(t *testing.T, g *generation) {
 		return
 	}
 	_, _ = g.src.ReadAt(buf, keptPlaySize/2)
+}
+
+// A kept episode that has another number now plays the file it was chosen as,
+// through to its bytes, and everything about the play is the title's: only
+// the choice of the file, and where a file of two episodes starts, go by the
+// number it had.
+func TestKeptPlayOfARenumberedEpisode(t *testing.T) {
+	ids := core.IDs{TMDB: 7}
+	for _, tc := range []struct {
+		name  string
+		file  string
+		story keep.Story
+		start time.Duration
+	}{
+		{"its number then", "Boundary.Bay.S01E02.1080p.WEB-DL.DDP5.1.H.264-TOP", keep.Story{By: core.MetadataTMDB, ID: 7, Season: 1, Episode: 2}, 0},
+		{"the second of a double episode", "Boundary.Bay.S01E02E03.1080p.WEB-DL.DDP5.1.H.264-TOP", keep.Story{By: core.MetadataTMDB, ID: 7, Season: 1, Episode: 3}, 68 * time.Minute},
+		{"a double episode it was the first of", "Boundary.Bay.S01E02E03.1080p.WEB-DL.DDP5.1.H.264-TOP", keep.Story{By: core.MetadataTMDB, ID: 7, Season: 1, Episode: 2}, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newKeptCopyWorld(t, tc.file, epKey, tc.story, func(h *harness, _ *Options) {
+				title := h.catalog.titles[epKey] // S01E01 now
+				title.IDs, title.Runtime = ids, 136*time.Minute
+				if tc.start != 0 || strings.Contains(tc.file, "E02E03") {
+					title.Runtime = 68 * time.Minute
+				}
+			})
+			ps, err := w.h.m.PrepareSurface(t.Context(), owner, epKey, w.caps, "", false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			s := w.h.m.lookup(ps.ID)
+			g := s.current()
+			if !heldSource(g.res) || g.res.Release.InfoHash != keptPlayHash {
+				t.Fatalf("not the kept copy: %s (%q)", g.res.Release.ID, g.res.SelectionDetail)
+			}
+			head := make([]byte, 8)
+			if _, err := g.src.ReadAt(head, 0); err != nil || string(head) != "ID=kept;" {
+				t.Errorf("read %q, %v", head, err)
+			}
+			if ps.SegmentStart != tc.start {
+				t.Errorf("starts at %s, want %s", ps.SegmentStart, tc.start)
+			}
+			if s.title.Key != epKey || s.title.Season != 1 || s.title.Episode != 1 {
+				t.Errorf("the session is for %d, S%dE%d", s.title.Key, s.title.Season, s.title.Episode)
+			}
+			if reason := w.h.m.releaseIdentityRejection(t.Context(), g.res.Release, s.title); reason != "" {
+				t.Errorf("playback's own check refuses it: %s", reason)
+			}
+			if n := w.rd.adds(); n != 0 {
+				t.Errorf("%d adds", n)
+			}
+		})
+	}
 }
 
 func TestKeptPlayThroughPlayback(t *testing.T) {
