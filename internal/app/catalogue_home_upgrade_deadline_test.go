@@ -30,7 +30,9 @@ func TestPlexHomeUpgradeDeadlineOnlyExtendsHome(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				handlerDone := make(chan struct{})
+				next := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					defer close(handlerDone)
 					time.Sleep(16 * time.Second)
 					w.WriteHeader(http.StatusOK)
 				})
@@ -39,7 +41,9 @@ func TestPlexHomeUpgradeDeadlineOnlyExtendsHome(t *testing.T) {
 				request := httptest.NewRequestWithContext(t.Context(), http.MethodGet, tc.path, nil)
 				start := time.Now()
 				handler.ServeHTTP(response, request)
-				if elapsed := time.Since(start); response.Code != tc.status || elapsed != tc.elapsed {
+				elapsed := time.Since(start)
+				<-handlerDone
+				if response.Code != tc.status || elapsed != tc.elapsed {
 					t.Fatalf("HTTP %d in %s, want HTTP %d in %s", response.Code, elapsed, tc.status, tc.elapsed)
 				}
 			})
