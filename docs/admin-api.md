@@ -591,25 +591,25 @@ of a kept episode, have the same access and the same rules for body and query
 as a candidate review, and leave the title's own review as it is.
 
 `POST` returns the pressed episode's list. The other kept episodes of the
-season have theirs from the same search under `GET`. It ranks up to 100 that
-are out, the nearest to the pressed one; any other kept episode answers with
-`unranked`. A season is searched at most once in ten minutes, from whichever
-of its episodes, on every server of a cluster, and whatever came of the
-search: a `POST` within that time asks nobody and returns what is stored. Only
-an episode that was kept, or whose profile or bound release changed, since
+season have theirs from the same search under `GET`. It looks at the 100
+nearest to the pressed one and ranks those that are out; any other kept episode
+answers with `unranked`. A season is searched at most once in ten minutes, from
+whichever of its episodes, on every server of a cluster, and whatever came of
+the search: a `POST` within that time asks nobody and returns what is stored.
+Only an episode that was kept, or whose profile or bound release changed, since
 that search began can start another, one press more also when that happened
-while it ran. An indexer is first asked one query by ID. If that finds
-nothing, the other queries follow in groups of up to four, or one by one when
-the indexer has a daily limit or is behind Prowlarr, and the first group that
-finds something ends the search. One that has nothing for the season is asked
-every query it supports: up to three by ID, four for each title the show is
-searched by, and up to four more to find out which of its categories to use.
-Answers are kept like those of Keep's other searches, up to six hours, so a
-later search can bring the same list without a request. The whole press takes
-at most 55 seconds. A complete search that finds nothing is a result too: its
-empty lists replace the earlier ones. A search that fails, or that is
-incomplete and has a result for no episode, stores nothing: the earlier lists
-and their tokens stay, and the press answers 503 `search_failed`.
+while it ran. An indexer is first asked one query by ID. If that finds nothing,
+the other queries follow in groups of up to four, or one by one when the
+indexer has a daily limit or is behind Prowlarr, and the first group that finds
+something ends the search. One that has nothing for the season is asked every
+query it supports: up to three by ID, four for each title the show is searched
+by, and up to four more to find out which of its categories to use. Answers are
+kept like those of Keep's other searches, up to six hours, so a later search
+can bring the same list without a request. The whole press takes at most 55
+seconds. A complete search that finds nothing is a result too: its empty lists
+replace the earlier ones. A search that fails, or that is incomplete and has a
+result for no episode, stores nothing: the earlier lists and their tokens stay,
+and the press answers 503 `search_failed`.
 
 The response is a candidate review's, with these fields besides:
 
