@@ -173,7 +173,7 @@ func (s *Service) HandleEvent(ctx context.Context, ev events.Envelope) {
 	p := decode(ev)
 	if rec, ok := recoveries[ev.Type]; ok {
 		for _, r := range rec(p) {
-			s.recover(ctx, r, ev.OccurredAt)
+			s.recover(ctx, r, ev.OccurredAt, false)
 		}
 	}
 	rl, ok := rules[ev.Type]
@@ -457,7 +457,7 @@ func addPlayAffected(r *record, o Occurrence, scopes []string) []string {
 }
 
 // recover resolves the open problem for a recovery signal.
-func (s *Service) recover(ctx context.Context, rc Recovery, at time.Time) {
+func (s *Service) recover(ctx context.Context, rc Recovery, at time.Time, skipBusy bool) {
 	rc.SubjectID = clip(strings.TrimSpace(rc.SubjectID), 200)
 	if rc.SubjectID == "" {
 		return
@@ -465,7 +465,13 @@ func (s *Service) recover(ctx context.Context, rc Recovery, at time.Time) {
 	if at.IsZero() {
 		at = s.now()
 	}
-	s.recordMu.Lock()
+	if skipBusy {
+		if !s.recordMu.TryLock() {
+			return
+		}
+	} else {
+		s.recordMu.Lock()
+	}
 	r, err := s.recoverSubject(ctx, rc, at)
 	s.recordMu.Unlock()
 	if err != nil {
@@ -510,7 +516,16 @@ func (s *Service) Recover(ctx context.Context, typ, subjectID, text string) {
 	if s == nil || s.db == nil {
 		return
 	}
-	s.recover(ctx, Recovery{Type: typ, SubjectID: subjectID, Text: text}, s.now())
+	s.recover(ctx, Recovery{Type: typ, SubjectID: subjectID, Text: text}, s.now(), false)
+}
+
+// RecoverOnPoll lets a repeated recovery signal wait for the next sample if
+// the recorder is busy. Only snapshot kinds make use of this path.
+func (s *Service) RecoverOnPoll(ctx context.Context, typ, subjectID string) {
+	if s == nil || s.db == nil {
+		return
+	}
+	s.recover(ctx, Recovery{Type: typ, SubjectID: subjectID}, s.now(), snapshotRecovery(typ))
 }
 
 func (s *Service) setStatus(ctx context.Context, id, status, by, text string) error {

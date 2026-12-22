@@ -164,7 +164,7 @@ func (a *App) setDiskProblem(ctx context.Context, volume, path string, total, fr
 	component := "disk:" + volume
 	svc := a.problemsService()
 	if svc != nil {
-		svc.Recover(ctx, problems.TypeHealth, component, "")
+		svc.RecoverOnPoll(ctx, problems.TypeHealth, component)
 	}
 	if low {
 		if !wasLow || protected != wasProtected {
@@ -183,6 +183,6 @@ func (a *App) setDiskProblem(ctx context.Context, volume, path string, total, fr
 	// Recover also on the first healthy sample after an upgrade or restart.
 	// The in-memory edge tracker cannot know about an existing Problems row.
 	if svc != nil {
-		svc.Recover(ctx, problems.TypeDiskLow, volume, "")
+		svc.RecoverOnPoll(ctx, problems.TypeDiskLow, volume)
 	}
 }

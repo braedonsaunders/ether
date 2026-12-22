@@ -2,7 +2,39 @@ package problems
 
 import (
 	"testing"
+	"time"
 )
+
+func TestPollingRecoverySkipsBusyRecorder(t *testing.T) {
+	ctx := t.Context()
+	svc, _ := newTestService(t, Options{})
+	svc.Report(ctx, Occurrence{Type: TypeDiskLow, Subject: Subject{Kind: "disk", ID: "data", Name: "Data"}})
+	checkStatus := func(want string) {
+		t.Helper()
+		var status string
+		err := svc.db.QueryRowContext(ctx, `SELECT status FROM problems WHERE type=? AND subject_id=?`, TypeDiskLow, "data").Scan(&status)
+		if err != nil || status != want {
+			t.Fatalf("problem status = %q, want %q, err = %v", status, want, err)
+		}
+	}
+	svc.recordMu.Lock()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		svc.RecoverOnPoll(ctx, TypeDiskLow, "data")
+	}()
+	select {
+	case <-done:
+		svc.recordMu.Unlock()
+	case <-time.After(5 * time.Second):
+		svc.recordMu.Unlock()
+		<-done
+		t.Fatal("the disk recovery waited for the recorder lock")
+	}
+	checkStatus(StatusOpen)
+	svc.RecoverOnPoll(ctx, TypeDiskLow, "data")
+	checkStatus(StatusResolved)
+}
 
 // Start-up recoveries read their kinds' open rows once per process; a row a
 // previous run opened, and one this run opens later, still resolve.
