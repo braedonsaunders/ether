@@ -36,7 +36,7 @@ def captured_between(viewer, phases, phase, settle=0):
     ]
 
 
-def check_case(media_path, event_path):
+def check_case(media_path, event_path, policy="strict"):
     media = json.loads(media_path.read_text())
     events = read_events(event_path)
     case = next(e for e in events if e.get("event") == "case")
@@ -83,15 +83,18 @@ def check_case(media_path, event_path):
 
     hashes = {cap: {s["mediaSHA256"] for s in media if s.get("mediaSHA256")} for cap, media in settled_media.items()}
     on_full = bool(hashes[0] & hashes[3000])
+    shared_full_height = 1080 if policy == "cpu-baseline-share" else 720
+    if policy != "strict" and not on_full:
+        failures.append("this processor-only policy requires cap 3000 to share full")
     small_caps = SMALL if limit == 2 and not on_full else {2500, 2000}
     expected_steady = 3 if limit == 3 and not on_full else 2
     if len(settled) < 2 or any(e["count"] != expected_steady for e in settled):
         failures.append(f"expected {expected_steady} physical encoders after settling")
     if on_full:
-        # Processor-only beta fallback already sends full at 720p/3000.
-        # That rendition also satisfies the 3000 viewer's request.
-        if any(s["height"] != 720 for s in settled_media[0]) or settled_rates[3000] is None or settled_rates[3000] > 3000:
-            failures.append("cap 3000 shared full outside the 720p/3000 fallback")
+        if any(s["height"] != shared_full_height for cap in (0, 3000) for s in settled_media[cap]) or any(
+            settled_rates[cap] is None or settled_rates[cap] > 3000 for cap in (0, 3000)
+        ):
+            failures.append(f"full and cap 3000 did not share {shared_full_height}p within 3000 kbps")
     elif limit == 3:
         if settled_rates[3000] is None or settled_rates[3000] > 3000 or any(s["height"] != 720 for s in settled_media[3000]):
             failures.append("cap 3000 did not receive a 720p rendition within its cap")
@@ -143,8 +146,9 @@ def check_case(media_path, event_path):
                 for cap in sorted(SMALL):
                     ceiling = 2000 if disposition == "encoded_after_concession" or cap in small_caps else cap
                     observed = vod["channelKbpsDuringVOD"][cap]
-                    if observed is None or observed > ceiling or any(s.get("height") != 720 for s in during[cap]):
-                        failures.append(f"cap {cap} did not stay within 720p/{ceiling} kbps during forced VOD")
+                    height = shared_full_height if on_full and cap == 3000 else 720
+                    if observed is None or observed > ceiling or any(s.get("height") != height for s in during[cap]):
+                        failures.append(f"cap {cap} did not stay within {height}p/{ceiling} kbps during forced VOD")
                 if disposition == "encoded_after_concession":
                     sub = [{s["mediaSHA256"] for s in during[cap] if s.get("mediaSHA256")} for cap in SMALL]
                     if not set.intersection(*sub):
@@ -161,22 +165,30 @@ def check_case(media_path, event_path):
             failures.append("not every capped viewer was stopped successfully before checking return")
         if len(late_programme) < 2:
             failures.append("the full viewer lacks two decoded programme segments after departure and settling")
+    restored = None
+    if policy == "cpu-baseline-share":
+        restored = next((s for s in late_programme if s.get("height") == 1080 and (s.get("publishedKbps") or 0) > 3000), None)
+        if restored is None or rate(late_programme) is None or rate(late_programme) <= 3000:
+            failures.append("no decoded 1080p media above the shared 3000 kbps after departure and settling")
 
     return {
-        "sha": case["sha"], "limit": limit, "trial": trial, "reverse": case["reverse"],
+        "sha": case["sha"], "policy": policy, "limit": limit, "trial": trial, "reverse": case["reverse"],
         "actualArrivalOrder": joins, "channelJoinPeak": peak_joining, "physicalPeak": peak,
         "settledPhysicalSamples": len(settled), "settledEncoderFlags": settled[-1].get("encoders", []) if settled else [],
         "chargedSlotPeak": max(charged, default=None),
         "settledKbpsByCap": settled_rates, "vod": vod, "fullKbpsAfterDeparture": rate(returned),
-        "fullFirstSettledAfterDeparture": late_programme[0] if late_programme else None, "failures": failures,
+        "settledHeightsByCap": {cap: sorted({s["height"] for s in rows}) for cap, rows in settled_media.items()},
+        "fullFirstSettledAfterDeparture": late_programme[0] if late_programme else None,
+        "fullFirstRestoredMedia": restored, "failures": failures,
     }
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--case", nargs=2, action="append", required=True, type=Path, metavar=("MEDIA_JSON", "EVENTS"))
+    parser.add_argument("--policy", choices=("strict", "cpu-baseline-share"), default="strict")
     args = parser.parse_args()
-    runs = [check_case(media, events) for media, events in args.case]
+    runs = [check_case(media, events, args.policy) for media, events in args.case]
     orders = defaultdict(set)
     for run in runs:
         orders[run["sha"], run["limit"], run["trial"], run["vod"]["requested"]].add(run["reverse"])
