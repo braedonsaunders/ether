@@ -1046,3 +1046,25 @@ func checkIndexAfterListening(t *testing.T, version int, index string, gone ...s
 	}
 	t.Fatalf("missing keep/%d index %s", version, index)
 }
+
+// The release-derived fields a dispatch can record, one at a time.
+func TestValidRelease(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		hash string
+		size int64
+		want bool
+	}{
+		{"valid", hashA, 9, true},
+		{"unknown size zero", hashA, 0, true},
+		{"upper-case hash", strings.ToUpper(hashA), 9, true},
+		{"negative size", hashA, -1, false},
+		{"short hash", hashA[:39], 9, false},
+		{"not hex", strings.Repeat("z", 40), 9, false},
+		{"no hash", "", 9, false},
+	} {
+		if got := ValidRelease(tc.hash, tc.size); got != tc.want {
+			t.Errorf("%s: %v", tc.name, got)
+		}
+	}
+}

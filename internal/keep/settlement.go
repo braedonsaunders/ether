@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -591,6 +592,14 @@ func Spent(attempts []Attempt, id string) bool {
 		}
 	}
 	return misses >= UnconfirmedMisses
+}
+
+// RefusedContent reports whether the attempts refused content hash (as
+// core.Release.TorrentInfoHash gives it) for this job: a release refused
+// before any send names its content, and an indexer that gives the same
+// content a new id each search does not get it tried again.
+func RefusedContent(attempts []Attempt, hash string) bool {
+	return hash != "" && slices.ContainsFunc(attempts, func(a Attempt) bool { return a.Outcome == "refused" && a.Content == hash })
 }
 
 // unconfirmedMiss is the attempt record of an add that nothing ever showed

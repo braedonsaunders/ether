@@ -129,3 +129,16 @@ func TestResendGate(t *testing.T) {
 		}
 	}
 }
+
+// A refusal spends a content only when it names that content.
+func TestRefusedContent(t *testing.T) {
+	attempts := []Attempt{{ReleaseID: "old", Outcome: "refused"}, {ReleaseID: "a", Outcome: "failed", Content: hashB}, {ReleaseID: "b", Outcome: "refused", Content: hashA}}
+	for _, tc := range []struct {
+		hash string
+		want bool
+	}{{hashA, true}, {hashB, false}, {"", false}, {"cccccccccccccccccccccccccccccccccccccccc", false}} {
+		if got := RefusedContent(attempts, tc.hash); got != tc.want {
+			t.Errorf("%q: %v", tc.hash, got)
+		}
+	}
+}

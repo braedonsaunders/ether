@@ -611,13 +611,6 @@ func keepWaitError(kind string, until time.Time) error {
 
 var errKeepRefusalWait = fmt.Errorf("debrid: Keep waits after refused adds: %w", core.ErrWaitingForSlot)
 
-// KeepAccountWait distinguishes an account that is full or refusing adds
-// from ordinary pacing, local contention and individual release marks.
-func KeepAccountWait(err error) bool {
-	return errors.Is(err, core.ErrDownloadLimit) || errors.Is(err, core.ErrDownloadPaused) ||
-		errors.Is(err, errKeepRefusalWait) || errors.Is(err, errRDAddPaused)
-}
-
 // errKeepRDDeclined is Real-Debrid's add decline (451 or code 35) of a
 // Keep add. It is a refusal of the add, not evidence about the torrent.
 var errKeepRDDeclined = fmt.Errorf("real-debrid: add declined: %w", ErrAddRefused)

@@ -203,8 +203,8 @@ func (s *Store) BeginDispatch(ctx context.Context, d Dispatch) (Dispatch, error)
 		}
 		d.Epoch = s.epoch
 	}
-	if d.Epoch < 0 || !validHash(d.ContentKey) || d.AccountFP == "" || d.CredentialFP == "" || d.ProviderID == "" || d.ProviderKind == "" || d.ClaimID == "" || d.InstallID == "" ||
-		d.Node == "" || d.Purpose == "" || d.JobID == 0 || d.ReleaseSize < 0 {
+	if d.Epoch < 0 || !ValidRelease(d.ContentKey, d.ReleaseSize) || d.AccountFP == "" || d.CredentialFP == "" || d.ProviderID == "" || d.ProviderKind == "" || d.ClaimID == "" || d.InstallID == "" ||
+		d.Node == "" || d.Purpose == "" || d.JobID == 0 {
 		return Dispatch{}, fmt.Errorf("keep: invalid dispatch")
 	}
 	var id [16]byte
@@ -676,6 +676,14 @@ func dueOf(v any) (int64, bool) {
 
 func (r dueRow) Scan(dest ...any) error {
 	return r.rows.Scan(append([]any{r.id, r.due}, dest...)...)
+}
+
+// ValidRelease reports whether a release's own fields can be recorded on
+// a dispatch: its content key a lower-case v1 info hash, its size not
+// negative. A release that fails it is refused before any account is
+// asked; BeginDispatch refuses the same.
+func ValidRelease(contentKey string, size int64) bool {
+	return validHash(strings.ToLower(contentKey)) && size >= 0
 }
 
 func validHash(h string) bool {

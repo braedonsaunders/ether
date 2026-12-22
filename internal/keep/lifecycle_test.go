@@ -211,7 +211,7 @@ func TestRestartAtWait(t *testing.T) {
 	k := must(s.Add(ctx, Keep{TitleKey: core.MovieKey(1)}, owner))
 	j := must(s.AddJob(ctx, Job{KeepID: k.ID, Kind: JobAdd}))
 	j.Status, j.Adds, j.ResumeRelease, j.RetryAt = JobParked, 1, "next", clock.t.Add(time.Minute)
-	j.Attempts = []Attempt{{"first", "failed"}, {"next", "waiting"}}
+	j.Attempts = []Attempt{{ReleaseID: "first", Outcome: "failed"}, {ReleaseID: "next", Outcome: "waiting"}}
 	must(s.UpdateJob(ctx, j))
 	s = clock.store(db)
 	if len(must(s.DueJobs(ctx, 1))) != 0 {
@@ -312,7 +312,7 @@ func TestSpentAdd(t *testing.T) {
 	r.Status = RoutePresent
 	check(t, add("one"))
 	j = must(s.Job(ctx, j.ID))
-	if j.Adds != 1 || !slices.Equal(j.Attempts, []Attempt{{"one", "added"}}) {
+	if j.Adds != 1 || !slices.Equal(j.Attempts, []Attempt{{ReleaseID: "one", Outcome: "added"}}) {
 		t.Error("missing first add", j)
 	}
 	next := must(s.SupersedeJob(ctx, j, JobRetry))
@@ -321,7 +321,7 @@ func TestSpentAdd(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := must(s.Job(ctx, j.ID))
-	if got.Adds != 2 || !slices.Equal(got.Attempts, []Attempt{{"one", "added"}, {"two", "added"}}) || must(s.Job(ctx, next.ID)).Adds != 0 {
+	if got.Adds != 2 || !slices.Equal(got.Attempts, []Attempt{{ReleaseID: "one", Outcome: "added"}, {ReleaseID: "two", Outcome: "added"}}) || must(s.Job(ctx, next.ID)).Adds != 0 {
 		t.Fatal("miscounted late add", got)
 	}
 }
@@ -330,7 +330,7 @@ func TestProgressMonotone(t *testing.T) {
 	s, _, _ := newTestStore(t)
 	ctx := t.Context()
 	k := must(s.Add(ctx, Keep{TitleKey: core.MovieKey(1)}, owner))
-	j := must(s.AddJob(ctx, Job{KeepID: k.ID, Kind: JobAdd, Tried: 2, Attempts: []Attempt{{"one", "failed"}, {"two", "waiting"}}}))
+	j := must(s.AddJob(ctx, Job{KeepID: k.ID, Kind: JobAdd, Tried: 2, Attempts: []Attempt{{ReleaseID: "one", Outcome: "failed"}, {ReleaseID: "two", Outcome: "waiting"}}}))
 	for _, change := range []func(*Job){
 		func(j *Job) { j.Tried-- },
 		func(j *Job) { j.Attempts = j.Attempts[:1] },
@@ -393,7 +393,7 @@ func TestOverspentJobRecovery(t *testing.T) {
 			}
 			got, err := s.UpdateJob(ctx, j)
 			check(t, err)
-			if got.Status != status || got.Adds != MaxAdds+1 || !slices.Equal(got.Attempts, []Attempt{{"late", "added"}}) {
+			if got.Status != status || got.Adds != MaxAdds+1 || !slices.Equal(got.Attempts, []Attempt{{ReleaseID: "late", Outcome: "added"}}) {
 				t.Fatal(got)
 			}
 		})

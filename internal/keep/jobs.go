@@ -21,6 +21,10 @@ import (
 type Attempt struct {
 	ReleaseID string `json:"release_id"`
 	Outcome   string `json:"outcome"`
+	// Content is the authorized info hash of a refused release: a refusal
+	// before any send is about the content on the accounts, so it spends
+	// every release of that content (RefusedContent), whatever its id.
+	Content string `json:"content,omitempty"`
 }
 
 // MaxAdds applies to one job for one title, including after a restart.

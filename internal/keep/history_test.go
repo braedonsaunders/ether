@@ -272,7 +272,7 @@ func TestHistorySearches(t *testing.T) {
 	// Another end, another choice or an event between makes a new row.
 	step(JobAddsOff, HistorySearch{Found: 1})
 	step(JobAddsOff, HistorySearch{Found: 1, Name: "A"})
-	step(JobAddsOff, HistorySearch{Found: 1, Name: "A"}, Attempt{"r", "refused"}, Attempt{"q", "missing"})
+	step(JobAddsOff, HistorySearch{Found: 1, Name: "A"}, Attempt{ReleaseID: "r", Outcome: "refused"}, Attempt{ReleaseID: "q", Outcome: "missing"})
 	step(JobAddsOff, HistorySearch{Found: 1, Name: "A"})
 	got = wantSaid(t, s, film, "kept owner", "searched no-release", "searched adds-off", "searched adds-off", "add-ended refused", "searched adds-off")
 	if got[1].Name != "A" || got[2].Times != 2 {

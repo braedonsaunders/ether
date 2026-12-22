@@ -1,0 +1,283 @@
+package debrid
+
+import (
+	"errors"
+	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/braedonsaunders/ether/internal/core"
+)
+
+// keepPreSendSentinels is every sentinel error of this package and every
+// core error it uses, with the class a Keep add that returned it before
+// sending gets. A new sentinel must be added here, and a row added to
+// keepPreSend when it must not abort.
+var keepPreSendSentinels = []struct {
+	name  string
+	err   error
+	class KeepPreSend
+}{
+	// KeepPreSendRefused
+	{"ErrAddRefused", ErrAddRefused, KeepPreSendRefused},
+	{"ErrBlocked", ErrBlocked, KeepPreSendRefused},
+	{"ErrBlockedFile", ErrBlockedFile, KeepPreSendRefused},
+	{"ErrBlockedHash", ErrBlockedHash, KeepPreSendRefused},
+	{"ErrTooLarge", ErrTooLarge, KeepPreSendRefused},
+	{"errAddNameSkipped", errAddNameSkipped, KeepPreSendRefused},
+	{"errKeepMarked", errKeepMarked, KeepPreSendRefused},
+	{"errKeepNoSelection", errKeepNoSelection, KeepPreSendRefused},
+	{"errKeepNotChosen", errKeepNotChosen, KeepPreSendRefused},
+	{"errKeepRDDeclined", errKeepRDDeclined, KeepPreSendRefused},
+	{"errNoUsableNonVideo", errNoUsableNonVideo, KeepPreSendRefused},
+	{"errNoVideo", errNoVideo, KeepPreSendRefused},
+	{"errNotCachedElsewhere", errNotCachedElsewhere, KeepPreSendRefused},
+	{"errProviderZipped", errProviderZipped, KeepPreSendRefused},
+	{"errRDAddBlockedRecorded", errRDAddBlockedRecorded, KeepPreSendRefused},
+	{"errSelectionMismatch", errSelectionMismatch, KeepPreSendRefused},
+	{"core.ErrDownloadRefused", core.ErrDownloadRefused, KeepPreSendRefused},
+	{"core.ErrNoMatchingReleaseFile", core.ErrNoMatchingReleaseFile, KeepPreSendRefused},
+	{"core.ErrNoUsableFile", core.ErrNoUsableFile, KeepPreSendRefused},
+	{"core.ErrNotCached", core.ErrNotCached, KeepPreSendRefused},
+	{"core.ErrNotMediaFile", core.ErrNotMediaFile, KeepPreSendRefused},
+	{"core.ErrPrivateUncached", core.ErrPrivateUncached, KeepPreSendRefused},
+	{"core.ErrReleaseRejected", core.ErrReleaseRejected, KeepPreSendRefused},
+	{"core.ErrWrongContent", core.ErrWrongContent, KeepPreSendRefused},
+	// KeepPreSendOff
+	{"ErrAuth", ErrAuth, KeepPreSendOff},
+	{"ErrKeepAddsOff", ErrKeepAddsOff, KeepPreSendOff},
+	{"ErrKeepBackupRefused", ErrKeepBackupRefused, KeepPreSendOff},
+	{"ErrKeepUnmeasured", ErrKeepUnmeasured, KeepPreSendOff},
+	{"ErrNoProvider", ErrNoProvider, KeepPreSendOff},
+	{"errDebridgeNoUpstream", errDebridgeNoUpstream, KeepPreSendOff},
+	{"errDebridgeQuota", errDebridgeQuota, KeepPreSendOff},
+	{"core.ErrDebridAuth", core.ErrDebridAuth, KeepPreSendOff},
+	// KeepPreSendWait
+	{"ErrDownloadLimit", ErrDownloadLimit, KeepPreSendWait},
+	{"ErrStoredLimit", ErrStoredLimit, KeepPreSendWait},
+	{"errAddsPaused", errAddsPaused, KeepPreSendWait},
+	{"errKeepRefusalWait", errKeepRefusalWait, KeepPreSendWait},
+	{"errRDAddPaused", errRDAddPaused, KeepPreSendWait},
+	{"core.ErrDownloadLimit", core.ErrDownloadLimit, KeepPreSendWait},
+	{"core.ErrDownloadPaused", core.ErrDownloadPaused, KeepPreSendWait},
+	{"core.ErrStoredLimit", core.ErrStoredLimit, KeepPreSendWait},
+	// KeepPreSendSpent
+	{"ErrKeepSendCap", ErrKeepSendCap, KeepPreSendSpent},
+	// KeepPreSendAbort
+	{"core.ErrDownloadQueued", core.ErrDownloadQueued, KeepPreSendAbort},
+	{"ErrAccountsChanged", ErrAccountsChanged, KeepPreSendAbort},
+	{"ErrGone", ErrGone, KeepPreSendAbort},
+	{"ErrHeldUnavailable", ErrHeldUnavailable, KeepPreSendAbort},
+	{"ErrKeepDenied", ErrKeepDenied, KeepPreSendAbort},
+	{"ErrKeepInvalid", ErrKeepInvalid, KeepPreSendAbort},
+	{"ErrKeepVetoed", ErrKeepVetoed, KeepPreSendAbort},
+	{"ErrListIncomplete", ErrListIncomplete, KeepPreSendAbort},
+	{"ErrPending", ErrPending, KeepPreSendAbort},
+	{"ErrPlayCacheDeferred", ErrPlayCacheDeferred, KeepPreSendAbort},
+	{"ErrProviderMediaRefused", ErrProviderMediaRefused, KeepPreSendAbort},
+	{"ErrRateLimited", ErrRateLimited, KeepPreSendAbort},
+	{"ErrTorrentDescriptorDeferred", ErrTorrentDescriptorDeferred, KeepPreSendAbort},
+	{"ErrTransient", ErrTransient, KeepPreSendAbort},
+	{"ErrTransport", ErrTransport, KeepPreSendAbort},
+	{"ErrUnsupported", ErrUnsupported, KeepPreSendAbort},
+	{"errADList", errADList, KeepPreSendAbort},
+	{"errAPIResponseTooLarge", errAPIResponseTooLarge, KeepPreSendAbort},
+	{"errBackgroundUndecided", errBackgroundUndecided, KeepPreSendAbort},
+	{"errBodyStalled", errBodyStalled, KeepPreSendAbort},
+	{"errClaimAbandoned", errClaimAbandoned, KeepPreSendAbort},
+	{"errClaimBusy", errClaimBusy, KeepPreSendAbort},
+	{"errClaimDropped", errClaimDropped, KeepPreSendAbort},
+	{"errDeadHostCandidate", errDeadHostCandidate, KeepPreSendAbort},
+	{"errDuplicateTorrent", errDuplicateTorrent, KeepPreSendAbort},
+	{"errFileMissing", errFileMissing, KeepPreSendAbort},
+	{"errFirstByteStalled", errFirstByteStalled, KeepPreSendAbort},
+	{"errHeldAmbiguous", errHeldAmbiguous, KeepPreSendAbort},
+	{"errHeldLinkSize", errHeldLinkSize, KeepPreSendAbort},
+	{"errHeldLinkStale", errHeldLinkStale, KeepPreSendAbort},
+	{"errHeldNotChosen", errHeldNotChosen, KeepPreSendAbort},
+	{"errHeldNotReady", errHeldNotReady, KeepPreSendAbort},
+	{"errHeldNotSelected", errHeldNotSelected, KeepPreSendAbort},
+	{"errHeldOtherItem", errHeldOtherItem, KeepPreSendAbort},
+	{"errKeepClaimOther", errKeepClaimOther, KeepPreSendAbort},
+	{"errKeepClosed", errKeepClosed, KeepPreSendAbort},
+	{"errKeepItemFailed", errKeepItemFailed, KeepPreSendAbort},
+	{"errKeepItemGone", errKeepItemGone, KeepPreSendAbort},
+	{"errKeepLinkRefused", errKeepLinkRefused, KeepPreSendAbort},
+	{"errKeepLookupAccount", errKeepLookupAccount, KeepPreSendAbort},
+	{"errKeepLookupAnswer", errKeepLookupAnswer, KeepPreSendAbort},
+	{"errKeepLookupID", errKeepLookupID, KeepPreSendAbort},
+	{"errKeepNoClaim", errKeepNoClaim, KeepPreSendAbort},
+	{"errKeepNotQueued", errKeepNotQueued, KeepPreSendAbort},
+	{"errKeepOtherOp", errKeepOtherOp, KeepPreSendAbort},
+	{"errKeepPaced", errKeepPaced, KeepPreSendAbort},
+	{"errKeepPlayWaiting", errKeepPlayWaiting, KeepPreSendAbort},
+	{"errKeepSecondAdd", errKeepSecondAdd, KeepPreSendAbort},
+	{"errKeepSelectCap", errKeepSelectCap, KeepPreSendAbort},
+	{"errKeepSelectOwner", errKeepSelectOwner, KeepPreSendAbort},
+	{"errKeepSelectionDownloadOff", errKeepSelectionDownloadOff, KeepPreSendAbort},
+	{"errKeepUnadmitted", errKeepUnadmitted, KeepPreSendAbort},
+	{"errKeepUnbound", errKeepUnbound, KeepPreSendAbort},
+	{"errKeepUnconfirmed", errKeepUnconfirmed, KeepPreSendAbort},
+	{"errLinkExpired", errLinkExpired, KeepPreSendAbort},
+	{"errLinkMoved", errLinkMoved, KeepPreSendAbort},
+	{"errListNotCounted", errListNotCounted, KeepPreSendAbort},
+	{"errListUnsettled", errListUnsettled, KeepPreSendAbort},
+	{"errMalformedProviderLink", errMalformedProviderLink, KeepPreSendAbort},
+	{"errMissingContentRange", errMissingContentRange, KeepPreSendAbort},
+	{"errOtherItem", errOtherItem, KeepPreSendAbort},
+	{"errProviderCredentialEcho", errProviderCredentialEcho, KeepPreSendAbort},
+	{"errRDAddUnconfirmed", errRDAddUnconfirmed, KeepPreSendAbort},
+	{"errRDGoneListed", errRDGoneListed, KeepPreSendAbort},
+	{"errRDNoLink", errRDNoLink, KeepPreSendAbort},
+	{"errRDHashChanged", errRDHashChanged, KeepPreSendAbort},
+	{"errRDListBudget", errRDListBudget, KeepPreSendAbort},
+	{"errRDListCountMissing", errRDListCountMissing, KeepPreSendAbort},
+	{"errRDListUnknown", errRDListUnknown, KeepPreSendAbort},
+	{"errRemovalKept", errRemovalKept, KeepPreSendAbort},
+	{"errRemovalQuery", errRemovalQuery, KeepPreSendAbort},
+	{"errRunCancelled", errRunCancelled, KeepPreSendAbort},
+	{"errSpeedDialBusy", errSpeedDialBusy, KeepPreSendAbort},
+	{"core.ErrArticleCorrupt", core.ErrArticleCorrupt, KeepPreSendAbort},
+	{"core.ErrArticleMissing", core.ErrArticleMissing, KeepPreSendAbort},
+	{"core.ErrBudgetExhausted", core.ErrBudgetExhausted, KeepPreSendAbort},
+	{"core.ErrDebridAddPaced", core.ErrDebridAddPaced, KeepPreSendAbort},
+	{"core.ErrDebridThrottled", core.ErrDebridThrottled, KeepPreSendAbort},
+	{"core.ErrDownloadWaiting", core.ErrDownloadWaiting, KeepPreSendAbort},
+	{"core.ErrForegroundOnly", core.ErrForegroundOnly, KeepPreSendAbort},
+	{"core.ErrNoTorrentSources", core.ErrNoTorrentSources, KeepPreSendAbort},
+	{"core.ErrNotAvailable", core.ErrNotAvailable, KeepPreSendAbort},
+	{"core.ErrOriginalLost", core.ErrOriginalLost, KeepPreSendAbort},
+	{"core.ErrPrepareSlow", core.ErrPrepareSlow, KeepPreSendAbort},
+	{"core.ErrPreparing", core.ErrPreparing, KeepPreSendAbort},
+	{"core.ErrScopedQueueBusy", core.ErrScopedQueueBusy, KeepPreSendAbort},
+	{"core.ErrSourceUnavailable", core.ErrSourceUnavailable, KeepPreSendAbort},
+	{"core.ErrStreamLimit", core.ErrStreamLimit, KeepPreSendAbort},
+	{"core.ErrWaitingForSlot", core.ErrWaitingForSlot, KeepPreSendAbort},
+}
+
+// Every sentinel error is classified: a new one fails here until it is
+// listed with its class, and the table must give that class.
+func TestKeepPreSendCoversEverySentinel(t *testing.T) {
+	listed := map[string]bool{}
+	for _, c := range keepPreSendSentinels {
+		listed[c.name] = true
+		if got := KeepPreSendOf(c.err); got != c.class {
+			t.Errorf("%s: class %d, listed %d", c.name, got, c.class)
+		}
+	}
+	found := map[string]bool{}
+	fs := token.NewFileSet()
+	entries, err := os.ReadDir(".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var files []*ast.File
+	for _, e := range entries {
+		if name := e.Name(); strings.HasSuffix(name, ".go") && !strings.HasSuffix(name, "_test.go") {
+			f, err := parser.ParseFile(fs, name, nil, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			files = append(files, f)
+		}
+	}
+	sentinel := func(name string) bool {
+		rest, ok := strings.CutPrefix(name, "Err")
+		if !ok {
+			rest, ok = strings.CutPrefix(name, "err")
+		}
+		return ok && rest != "" && rest[0] >= 'A' && rest[0] <= 'Z'
+	}
+	for _, f := range files {
+		for _, d := range f.Decls {
+			if g, ok := d.(*ast.GenDecl); ok && g.Tok == token.VAR {
+				for _, spec := range g.Specs {
+					for _, n := range spec.(*ast.ValueSpec).Names {
+						if sentinel(n.Name) {
+							found[n.Name] = true
+						}
+					}
+				}
+			}
+		}
+		ast.Inspect(f, func(n ast.Node) bool {
+			if sel, ok := n.(*ast.SelectorExpr); ok {
+				if id, ok := sel.X.(*ast.Ident); ok && id.Name == "core" && sentinel(sel.Sel.Name) {
+					found["core."+sel.Sel.Name] = true
+				}
+			}
+			return true
+		})
+	}
+	if len(found) < 100 {
+		t.Fatalf("found only %d sentinels: the scan is broken", len(found))
+	}
+	for name := range found {
+		if !listed[name] {
+			t.Errorf("%s: a sentinel error with no class for a Keep add; list it in keepPreSendSentinels", name)
+		}
+	}
+	for name := range listed {
+		if !found[name] {
+			t.Errorf("%s: listed but no longer declared or used here", name)
+		}
+	}
+}
+
+// No row of keepPreSend is hidden by an earlier one of another class.
+func TestKeepPreSendRowsReachable(t *testing.T) {
+	for _, row := range keepPreSend {
+		if got := KeepPreSendOf(row.err); got != row.class {
+			t.Errorf("%v: class %d, row says %d", row.err, got, row.class)
+		}
+	}
+	// KeepAccountWait is the Wait class, nothing more.
+	for _, e := range keepPreSendSentinels {
+		if KeepAccountWait(e.err) != (e.class == KeepPreSendWait) {
+			t.Errorf("%s: KeepAccountWait %v, class %d", e.name, KeepAccountWait(e.err), e.class)
+		}
+	}
+}
+
+// The errors a Keep add returns before a send, as they arrive: wrapped,
+// joined, behind the boundary's refusal or a veto.
+func TestKeepPreSendOf(t *testing.T) {
+	invalid := fmt.Errorf("debrid: the release's torrent is not its info hash: %w", errors.Join(ErrKeepInvalid, core.ErrReleaseRejected))
+	for _, c := range []struct {
+		err  error
+		want KeepPreSend
+	}{
+		{errAddNameSkipped, KeepPreSendRefused},
+		{errKeepMarked, KeepPreSendRefused},
+		{errKeepRDDeclined, KeepPreSendRefused},
+		{invalid, KeepPreSendRefused},
+		{fmt.Errorf("debrid: private torrent has no valid info hash: %w", core.ErrReleaseRejected), KeepPreSendRefused},
+		{core.ErrPrivateUncached, KeepPreSendRefused},
+		{wrapPrivateNotCached(true, core.ErrNotCached), KeepPreSendRefused},
+		{errNotCachedElsewhere, KeepPreSendRefused},
+		{fmt.Errorf("debrid: %w", ErrAuth), KeepPreSendOff},
+		{ErrKeepAddsOff, KeepPreSendOff},
+		{keepWaitError("realdebrid", time.Now()), KeepPreSendWait},
+		{core.ErrDownloadLimit, KeepPreSendWait},
+		{ErrKeepSendCap, KeepPreSendSpent},
+		{nil, KeepPreSendAbort},
+		{keepInvalid("no authorization"), KeepPreSendAbort},
+		{fmt.Errorf("%w: %w", ErrKeepDenied, ErrBlockedHash), KeepPreSendAbort},
+		{fmt.Errorf("%w: %w", ErrKeepVetoed, ErrBlockedHash), KeepPreSendAbort},
+		{errors.Join(errKeepClosed, core.ErrNotCached), KeepPreSendAbort},
+		{errKeepPaced, KeepPreSendAbort},
+		{core.ErrWaitingForSlot, KeepPreSendAbort},
+		{ErrRateLimited, KeepPreSendAbort},
+		{ErrTransport, KeepPreSendAbort},
+		{errors.New("unknown"), KeepPreSendAbort},
+	} {
+		if got := KeepPreSendOf(c.err); got != c.want {
+			t.Errorf("%v: %d, want %d", c.err, got, c.want)
+		}
+	}
+}

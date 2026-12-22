@@ -53,7 +53,7 @@ func (p *pass) execute(ctx context.Context, j keep.Job, t *core.Title, d decisio
 			return false
 		}
 		eligible = true
-		return !spent[rel.ID]
+		return !spent[rel.ID] && !keep.RefusedContent(j.Attempts, rel.TorrentInfoHash())
 	})
 	if len(d.candidates) == 0 && j.Reason == keep.ReasonPicked {
 		// Never reached (Resume.afterSearch): a pick without its row waits.
@@ -81,8 +81,16 @@ func (p *pass) execute(ctx context.Context, j keep.Job, t *core.Title, d decisio
 		r.ResumeRelease = Resume{Version: 1, Source: rel.IndexerID, Release: rel.ID}.encode()
 	}
 	r.Verdict = runner.AddsOff
-	// Only a disabled or missing provider lets the next alias try.
-	for _, a := range p.accounts {
+	// Only a disabled or missing provider, or a refusal of this release on
+	// that account before anything was sent, lets the next account try. A
+	// release every account refused or had off is excluded for the job.
+	refused, accounts := false, p.accounts
+	if !keep.ValidRelease(rel.InfoHash, rel.Size) {
+		// Its own fields cannot be recorded on a dispatch (a negative
+		// size): refused on every account before any is asked.
+		refused, accounts = true, nil
+	}
+	for _, a := range accounts {
 		if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) < core.DebridProviderTimeout {
 			r.Verdict, r.Err, r.Found = runner.Retry, context.DeadlineExceeded, rel.ID
 			return r
@@ -111,20 +119,35 @@ func (p *pass) execute(ctx context.Context, j keep.Job, t *core.Title, d decisio
 			}
 			return r
 		}
+		// No row: nothing was sent (Authorize precedes a send). An item
+		// already on the account and downloading is followed, never read
+		// as a refusal, whatever its error wraps.
+		class := debrid.KeepPreSendAbort
+		if receipt.Outcome != debrid.KeepPending {
+			class = debrid.KeepPreSendOf(err)
+		}
+		if errors.Is(err, keep.ErrSendsSpent) {
+			class = debrid.KeepPreSendSpent
+		}
 		switch {
-		case errors.Is(err, debrid.ErrAddRefused):
-			r.Attempts = slices.DeleteFunc(r.Attempts, func(a keep.Attempt) bool { return a.ReleaseID == rel.ID })
-			r.Attempts = append(r.Attempts, keep.Attempt{ReleaseID: rel.ID, Outcome: "refused"})
-			r.Verdict, r.Err = runner.Refused, nil
-		case errors.Is(err, debrid.ErrKeepSendCap), errors.Is(err, keep.ErrSendsSpent):
+		case class == debrid.KeepPreSendRefused:
+			refused = true
+			r.Verdict, r.Err, r.Found = runner.AddsOff, nil, ""
+			continue
+		case class == debrid.KeepPreSendSpent:
 			r.Verdict, r.Err, r.Found = runner.Exhausted, nil, ""
 		case receipt.Outcome == debrid.KeepPending:
 			r.Verdict, r.Found = runner.Downloading, ""
-		case errors.Is(err, debrid.ErrKeepAddsOff), errors.Is(err, debrid.ErrNoProvider):
+		case class == debrid.KeepPreSendOff:
 			r.Verdict, r.Err, r.Found = runner.AddsOff, nil, ""
 			continue
 		}
 		return r
+	}
+	if refused {
+		r.Attempts = slices.DeleteFunc(r.Attempts, func(a keep.Attempt) bool { return a.ReleaseID == rel.ID })
+		r.Attempts = append(r.Attempts, keep.Attempt{ReleaseID: rel.ID, Outcome: "refused", Content: rel.TorrentInfoHash()})
+		r.Verdict, r.Err, r.Found = runner.Refused, nil, rel.ID
 	}
 	return r
 }
