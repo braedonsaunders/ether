@@ -254,9 +254,6 @@ func (p *offcloud) addedStatus(ctx context.Context, id string) (state string, er
 			state = "downloaded"
 		case ObservedFailed:
 			state = "error"
-			if strings.EqualFold(status, "stalled") {
-				state = "downloading" // Offcloud does not call it an end
-			}
 		default:
 			state = "downloading"
 		}
@@ -294,4 +291,16 @@ func keepUploaded(ctx context.Context, ms []adMagnet, err error) error {
 		return fmt.Errorf("alldebrid: unreadable upload answer: %w", ErrTransport)
 	}
 	return nil
+}
+
+// keepCloudState is an Offcloud status in the words of its adapter: "error"
+// for a final failure and "" for one to be read again.
+func keepCloudState(status string) string {
+	switch classifyKeepRow(keepCloudRow{Status: status}) {
+	case ObservedFinished:
+		return "downloaded"
+	case ObservedFailed:
+		return "error"
+	}
+	return ""
 }

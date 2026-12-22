@@ -385,7 +385,7 @@ func TestKeepTorBoxStateFlags(t *testing.T) {
 		{"error", [4]ObservedState{X, X, X, X}},
 		{"failed", [4]ObservedState{X, X, X, X}},
 		{"missingFiles", [4]ObservedState{X, X, X, X}},
-		{"failed (uploading)", [4]ObservedState{X, X, X, X}}, {"failed (encrypted)", [4]ObservedState{X, X, X, X}},
+		{"failed (uploading)", [4]ObservedState{X, X, X, F}}, {"failed (encrypted)", [4]ObservedState{X, X, X, F}},
 		{"reported missing", [4]ObservedState{X, X, X, X}},
 		{"cancelled", [4]ObservedState{X, X, X, X}},
 		{"canceled", [4]ObservedState{X, X, X, X}},

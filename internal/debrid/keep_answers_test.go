@@ -241,6 +241,12 @@ func keepAnswers(kind string) (rows []keepAnswer) {
 		step = stepUpload
 		add("whole", `{"requestId":"77"}`, KeepReady)
 		add("whole, with a status it does not know", `{"requestId":"77","status":"new"}`, KeepReady)
+		// A final state in the answer itself is the add's end: it is not asked
+		// for again (the item below says "downloaded").
+		for _, state := range []string{"error", "failed", "canceled"} {
+			add("failed: "+state, `{"requestId":"77","status":"`+state+`"}`, KeepFailed)
+		}
+		add("stalled", `{"requestId":"77","status":"stalled"}`, KeepReady) // no end: read again
 		add("null", "null", KeepUncertain)
 		add("no id", `{}`, KeepUncertain)
 		add("an id of another type", `{"requestId":7}`, KeepUncertain)
@@ -316,7 +322,7 @@ func TestKeepAnswers(t *testing.T) {
 					flushClaims(t, s.claims)
 					s.cleanups.Wait()
 					item := "77"
-					if tc.step == stepUpload && tc.want != KeepReady {
+					if tc.step == stepUpload && (tc.want == KeepUncertain || tc.want == KeepRejected) {
 						item = ""
 					}
 					if r.Outcome != tc.want || (err == nil) != (tc.want == KeepReady) || r.ItemID != item || !r.Sent || f.adds.Load() != 1 {

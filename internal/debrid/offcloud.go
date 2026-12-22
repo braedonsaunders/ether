@@ -329,7 +329,7 @@ func (p *offcloud) Acquire(ctx context.Context, req AcquireRequest) (_ *Acquired
 		}
 		id, added, state = out.RequestID, true, out.Status
 		if keepSent(ctx) {
-			state = "" // read by addedStatus
+			state = keepCloudState(out.Status)
 		}
 		// Whether an add of a held hash answers with the existing request
 		// is not known here, so the answer proves nothing about who made it.

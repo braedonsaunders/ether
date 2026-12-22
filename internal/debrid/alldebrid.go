@@ -369,6 +369,10 @@ func (p *allDebrid) readHeld(ctx context.Context, hash string, read func(context
 			continue
 		}
 		held.hashPresent = true
+		if keepSent(ctx) && (magnet.ID == "" || classifyKeepRow(magnet) == ObservedUnknown) {
+			unread, held.complete = true, false
+			continue
+		}
 		if magnet.ID == "" {
 			return held, errors.New("alldebrid: listed magnet has no id")
 		}

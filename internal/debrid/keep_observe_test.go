@@ -430,7 +430,7 @@ func obsRowProviders() []obsRowProvider {
 			states: map[string]ObservedState{
 				"downloaded": ObservedFinished, "DOWNLOADED": ObservedFinished,
 				"created": ObservedTransfer, "queued": ObservedTransfer, "downloading": ObservedTransfer,
-				"stalled": ObservedFailed, "Stalled": ObservedFailed, "error": ObservedFailed, "failed": ObservedFailed, "canceled": ObservedFailed, "cancelled": ObservedFailed,
+				"stalled": ObservedTransfer, "Stalled": ObservedTransfer, "error": ObservedFailed, "failed": ObservedFailed, "canceled": ObservedFailed, "cancelled": ObservedFailed,
 				"other": ObservedUnknown, "": ObservedUnknown,
 			}},
 		{kind: config.DebridTorrin, badIDs: []string{" ", ".", "..", strings.Repeat("a", 257)}, goodIDs: [][2]string{{"a/b", "a/b"}, {strings.Repeat("a", 256), strings.Repeat("a", 256)}},

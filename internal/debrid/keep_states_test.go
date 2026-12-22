@@ -71,8 +71,8 @@ func TestKeepInventoryStates(t *testing.T) {
 				// A row at 0% is moving, not unknown.
 				cases = append(cases, rowCase{"zero", testHash, `"status":4,"downloadPercent":0`, true, false, false})
 			case "Offcloud":
-				// An Offcloud stall is failed, as before: no end is documented.
-				cases = append(cases, rowCase{"stalled", testHash, "stalled", false, true, false})
+				// An Offcloud stall is moving: no end is documented for it.
+				cases = append(cases, rowCase{"stalled", testHash, "stalled", true, false, false})
 			}
 			for _, state := range cases {
 				body = fmt.Sprintf(tc.list, fmt.Sprintf(tc.row, 1, testHash, tc.held)+","+fmt.Sprintf(tc.row, 2, state.hash, state.state))

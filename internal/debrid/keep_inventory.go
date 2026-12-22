@@ -106,9 +106,9 @@ func classifyKeepRow(row any) ObservedState {
 		switch strings.ToLower(r.Status) {
 		case "downloaded":
 			return ObservedFinished
-		case "created", "queued", "downloading":
+		case "created", "queued", "downloading", "stalled": // no end is documented for a stall
 			return ObservedTransfer
-		case "error", "failed", "canceled", "cancelled", "stalled": // no end is documented for a stall
+		case "error", "failed", "canceled", "cancelled":
 			return ObservedFailed
 		}
 	case torrinJob:

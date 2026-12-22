@@ -72,14 +72,15 @@ func keepTorBoxState(r tbTorrent) ObservedState {
 	case "error", "failed", "missingfiles", "expired", "reported missing", "cancelled", "canceled":
 		return ObservedFailed
 	}
-	if strings.HasPrefix(state, "failed (") { // with its reason, as "failed (uploading)"
-		return ObservedFailed
-	}
-	// A stall can recover: it is moving, unless both flags say the files
-	// are there (Play reads such a row as ready).
-	if strings.HasPrefix(state, "stalled") {
-		if r.DownloadPresent && r.DownloadFinished {
+	// A stall can recover: it is moving. A failure with its reason, as "failed
+	// (uploading)", is an end. With both flags the files are there in either
+	// (Play reads such a row as ready).
+	if failed := strings.HasPrefix(state, "failed ("); failed || strings.HasPrefix(state, "stalled") {
+		switch {
+		case r.DownloadPresent && r.DownloadFinished:
 			return ObservedFinished
+		case failed:
+			return ObservedFailed
 		}
 		return ObservedTransfer
 	}

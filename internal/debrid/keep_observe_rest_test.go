@@ -816,9 +816,9 @@ func TestKeepInventoryRestViewChanges(t *testing.T) {
 			}
 			return oc(append(rows, ocRow("1", mag(other), "downloaded"))...)
 		}, true, map[string][]KeepItem{}},
-		{"Offcloud stalled row is failed", config.DebridOffcloud, func(*http.Request) string {
+		{"Offcloud stalled row is moving", config.DebridOffcloud, func(*http.Request) string {
 			return oc(ocRow("1", mag(testHash), "downloaded"), ocRow("2", mag(other), "stalled"))
-		}, false, map[string][]KeepItem{testHash: {{"1", false}}}},
+		}, false, map[string][]KeepItem{testHash: {{"1", false}}, other: {{"2", true}}}},
 		{"Offcloud other scheme without an info hash skipped", config.DebridOffcloud, func(*http.Request) string {
 			return oc(ocRow("1", mag(testHash), "downloaded"), ocRow("2", "ftp://example.invalid/f", "downloaded"))
 		}, false, map[string][]KeepItem{testHash: {{"1", false}}}},
@@ -839,7 +839,7 @@ func TestKeepInventoryRestViewChanges(t *testing.T) {
 		}, true, map[string][]KeepItem{testHash: {{"1", false}}}},
 		{"Offcloud repeated id: a stall, then the finished row", config.DebridOffcloud, func(*http.Request) string {
 			return oc(ocRow("1", mag(testHash), "stalled"), ocRow("1", mag(testHash), "downloaded"))
-		}, true, map[string][]KeepItem{testHash: {{"1", false}}}},
+		}, true, map[string][]KeepItem{testHash: {{"1", true}}}},
 		{"Real-Debrid dot id not offered", config.DebridRealDebrid, func(*http.Request) string {
 			return `[{"id":"1","hash":"` + testHash + `","status":"downloaded"},{"id":".","hash":"` + other + `","status":"downloaded"}]`
 		}, true, map[string][]KeepItem{testHash: {{"1", false}}}},
