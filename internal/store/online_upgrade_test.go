@@ -43,9 +43,15 @@ func TestOnlineUpgradeWaitsForAnExistingBackupReader(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	queue := onlineWorkOf(db)
+	then := time.Now().Add(-2 * upgradeStallAfter)
 	queue.mu.Lock()
-	queue.progress = time.Now().Add(-2 * upgradeStallAfter)
+	queue.progress = then
 	queue.mu.Unlock()
+	// Opening the fixture also finished a real integrity read.
+	gate := gateOfDB(ctx, db)
+	gate.mu.Lock()
+	gate.walReadEnded = then
+	gate.mu.Unlock()
 	if status := OnlineUpgrade(ctx, db); status.Stalled < upgradeStallAfter {
 		t.Fatalf("fixture must have reached the stall threshold: %+v", status)
 	}
