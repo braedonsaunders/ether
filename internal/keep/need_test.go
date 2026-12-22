@@ -480,14 +480,22 @@ func TestNeedPlans(t *testing.T) {
 	}
 	checkPlans(t, s, plans)
 	// The same with half of the titles kept by a show alone, a third of the
-	// warnings among them.
+	// warnings among them. PostgreSQL then finds the first of so many episodes
+	// in the table as soon as in the index, and counts so many warnings from it.
 	show := keptShow(t, s, 9)
 	must(db.ExecContext(ctx, `UPDATE keep_reasons SET reason='monitor',source=? WHERE keep_id BETWEEN 2667 AND 7666`, monitorOf(show).Source))
 	must(db.ExecContext(ctx, "ANALYZE keep_reasons"))
+	if d == store.Postgres {
+		plans = slices.DeleteFunc(plans, func(p planRow) bool { return p.query == anyShowEpisodeSQL || p.query == attentionShows(d) })
+	}
 	checkPlans(t, s, plans)
 	if got := must(s.AttentionPage(ctx, 2600, 0, 1000, Evidence{})); len(got) != 68+1 || got[68].Keep != show.ID || got[68].Warnings != 334 {
 		t.Fatalf("%d places, the last %+v", len(got), got[len(got)-1])
 	}
+	// With few warnings it starts from those, however many episodes there are.
+	must(db.ExecContext(ctx, `UPDATE keep_jobs SET outcome='waiting' WHERE outcome='selection-stopped'`))
+	seedAll(`keep_id IN (12,2700,5001,7000)`, 2) // a film's and the show's
+	checkPlans(t, s, []planRow{{"few warnings of shows", "keep_bindings_attention", attentionShows(d), nil}})
 }
 
 // noQuery fails the test if query is run.
