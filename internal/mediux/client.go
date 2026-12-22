@@ -246,7 +246,7 @@ func (c *Client) Set(ctx context.Context, ref Ref) (Set, error) {
 			return Set{}, err
 		}
 		set.Ref, set.Header = ref, source.Header
-		copyAssetCreators(set.Assets, source)
+		copyAssetDetails(set.Assets, source)
 		return set, nil
 	}
 	body, err := c.fetch(ctx, path, maxResponse)

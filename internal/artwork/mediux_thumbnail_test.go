@@ -55,6 +55,21 @@ func TestMediUXThumbnailOnlyAdmitsBoundedAVIF(t *testing.T) {
 	}
 }
 
+func TestMediUXOriginalAVIFUsesStillImageBounds(t *testing.T) {
+	body := thumbnailAVIF(3000, 4000)
+	if ct := mediuxOriginalAVIFPolicy.contentType(body); ct != "image/avif" {
+		t.Fatalf("bounded original AVIF returned %q", ct)
+	}
+	if ct := mediuxThumbnailType(body); ct != "" {
+		t.Fatalf("original exceeded thumbnail dimensions but returned %q", ct)
+	}
+	for _, body := range [][]byte{thumbnailAVIF(10000, 5000), thumbnailAVIF(20000, 1), body[:len(body)-1]} {
+		if ct := mediuxOriginalAVIFPolicy.contentType(body); ct != "" {
+			t.Fatalf("invalid or oversized original returned %q", ct)
+		}
+	}
+}
+
 func thumbnailAVIF(w, h uint32) []byte {
 	box := func(kind string, payload []byte) []byte {
 		header := make([]byte, 8)

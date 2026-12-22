@@ -8,13 +8,11 @@ import (
 	"golang.org/x/sync/errgroup"
 )
 
-func copyAssetCreators(assets []Asset, source Set) {
-	byID := make(map[string]*Creator)
+func copyAssetDetails(assets []Asset, source Set) {
+	byID := make(map[string]Asset)
 	add := func(assets []Asset) {
 		for _, asset := range assets {
-			if asset.Creator != nil {
-				byID[asset.Art.ID] = asset.Creator
-			}
+			byID[asset.Art.ID] = asset
 		}
 	}
 	add(source.Assets)
@@ -22,10 +20,20 @@ func copyAssetCreators(assets []Asset, source Set) {
 		add(child.Assets)
 	}
 	for i := range assets {
-		if creator := byID[assets[i].Art.ID]; creator != nil {
-			assets[i].Creator = creator
+		target := &assets[i]
+		if matched, ok := byID[target.Art.ID]; ok {
+			if matched.Creator != nil {
+				target.Creator = matched.Creator
+			}
+			if target.Art.JPEG {
+				target.Art.OriginalExtension = matched.Art.OriginalFormat()
+			}
 		}
 	}
+}
+
+func needsAssetDetails(asset Asset) bool {
+	return asset.Creator == nil || asset.Art.JPEG && asset.Art.OriginalExtension == ""
 }
 
 // ResolveCreators fills missing credits on explicit owner previews. Prefer one
@@ -38,7 +46,7 @@ func (c *Client) ResolveCreators(ctx context.Context, set *Set) {
 
 	bySet := make(map[Ref][]int)
 	for i, asset := range set.Assets {
-		if asset.Creator == nil && asset.Set.ID > 0 {
+		if needsAssetDetails(asset) && asset.Set.ID > 0 {
 			bySet[asset.Set] = append(bySet[asset.Set], i)
 		}
 	}
@@ -55,9 +63,9 @@ func (c *Client) ResolveCreators(ctx context.Context, set *Set) {
 				for i, index := range indices {
 					assets[i] = set.Assets[index]
 				}
-				copyAssetCreators(assets, source)
+				copyAssetDetails(assets, source)
 				for i, index := range indices {
-					set.Assets[index].Creator = assets[i].Creator
+					set.Assets[index] = assets[i]
 				}
 			}
 			return nil
@@ -75,7 +83,7 @@ func (c *Client) ResolveCreators(ctx context.Context, set *Set) {
 			source, err := c.Set(ctx, child.Ref)
 			if err == nil {
 				child.Creator = source.Creator
-				copyAssetCreators(child.Assets, source)
+				copyAssetDetails(child.Assets, source)
 			}
 			return nil
 		})
@@ -86,7 +94,7 @@ func (c *Client) ResolveCreators(ctx context.Context, set *Set) {
 	add := func(assets []Asset) {
 		for i := range assets {
 			asset := &assets[i]
-			if asset.Creator == nil && uuid.MatchString(asset.Art.ID) {
+			if needsAssetDetails(*asset) && uuid.MatchString(asset.Art.ID) {
 				byID[asset.Art.ID] = append(byID[asset.Art.ID], asset)
 			}
 		}
@@ -102,10 +110,17 @@ func (c *Client) ResolveCreators(ctx context.Context, set *Set) {
 			break
 		}
 		lookups.Go(func() error {
-			creator, ref := c.assetCreator(ctx, id)
-			if creator != nil {
+			meta, err := c.assetDetails(ctx, id)
+			if err == nil {
+				kind, _ := strings.CutSuffix(meta.Set.Kind, "Set")
+				ref := Ref{Kind: Kind(kind), ID: meta.Set.ID}
 				for _, asset := range assets {
-					asset.Creator, asset.Set = creator, ref
+					if meta.Creator.Username != "" {
+						asset.Creator, asset.Set = &meta.Creator, ref
+					}
+					if asset.Art.JPEG {
+						asset.Art.OriginalExtension = meta.Extension
+					}
 				}
 			}
 			return nil
@@ -114,22 +129,27 @@ func (c *Client) ResolveCreators(ctx context.Context, set *Set) {
 	_ = lookups.Wait()
 }
 
-func (c *Client) assetCreator(ctx context.Context, id string) (*Creator, Ref) {
+type publicAssetDetails struct {
+	ID        string
+	Extension string
+	Creator   Creator
+	Set       struct {
+		ID   int64
+		Kind string
+	}
+}
+
+func (c *Client) assetDetails(ctx context.Context, id string) (publicAssetDetails, error) {
+	if !uuid.MatchString(id) {
+		return publicAssetDetails{}, ErrImage
+	}
 	body, err := c.fetch(ctx, "/assets/"+id, maxResponse)
 	if err != nil {
-		return nil, Ref{}
+		return publicAssetDetails{}, err
 	}
-	data, err := decodeEnvelope[struct {
-		ID      string
-		Creator Creator
-		Set     struct {
-			ID   int64
-			Kind string
-		}
-	}](body)
-	if err != nil || data.ID != id || data.Creator.Username == "" {
-		return nil, Ref{}
+	data, err := decodeEnvelope[publicAssetDetails](body)
+	if err != nil || data.ID != id {
+		return publicAssetDetails{}, ErrUnavailable
 	}
-	kind, _ := strings.CutSuffix(data.Set.Kind, "Set")
-	return &data.Creator, Ref{Kind: Kind(kind), ID: data.Set.ID}
+	return data, nil
 }

@@ -76,32 +76,43 @@ type Header struct {
 }
 
 type Art struct {
-	ID        string `json:"id"`
-	Extension string `json:"extension"`
-	Language  string `json:"language,omitempty"`
-	JPEG      bool   `json:"jpeg,omitempty"`
+	ID                string `json:"id"`
+	Extension         string `json:"extension"`
+	Language          string `json:"language,omitempty"`
+	JPEG              bool   `json:"jpeg,omitempty"`
+	OriginalExtension string `json:"originalExtension,omitempty"`
 }
 
 var uuid = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 
-// ImageURL constructs a canonical path without taking a hostname or an
-// arbitrary path from a provider field or an imported document.
-func (a Art) ImageURL(thumb, logo bool) (string, error) {
+// ImageURL constructs a w300 or original URL from the immutable ID.
+// JPEG copies require a separately checked ImageRenditions policy.
+func (a Art) ImageURL(thumb bool) (string, error) {
 	if !uuid.MatchString(a.ID) {
 		return "", ErrImage
 	}
 	if thumb {
 		return "https://" + ImageHost + "/assets/w300/" + a.ID + ".avif", nil
 	}
-	if a.JPEG || a.Extension == "avif" && !logo {
-		return "https://" + ImageHost + "/assets/jpg/" + a.ID + ".jpg", nil
-	}
-	switch a.Extension {
-	case "jpg", "jpeg", "png", "webp", "svg":
-		return "https://" + ImageHost + "/assets/original/" + a.ID + "." + a.Extension, nil
+	ext := a.OriginalFormat()
+	switch ext {
+	case "jpg", "jpeg", "png", "webp", "svg", "avif":
+		return "https://" + ImageHost + "/assets/original/" + a.ID + "." + ext, nil
 	default:
 		return "", ErrImage
 	}
+}
+
+func (a Art) OriginalFormat() string {
+	if a.JPEG {
+		return a.OriginalExtension
+	}
+	return a.Extension
+}
+
+func (a Art) WantsJPEG(logo bool) bool {
+	ext := a.OriginalFormat()
+	return !logo && ext != "svg" && (a.JPEG || ext == "avif")
 }
 
 func (a Art) PlaceholderURL() (string, error) {

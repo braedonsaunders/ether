@@ -201,7 +201,8 @@ func yamlArt(raw string) (Art, error) {
 	default:
 		return Art{}, ErrInput
 	}
-	if _, err := art.ImageURL(false, false); err != nil {
+	// A JPG export identifies the asset but not its original extension.
+	if _, err := art.ImageURL(art.JPEG); err != nil {
 		return Art{}, ErrInput
 	}
 	return art, nil

@@ -49,7 +49,7 @@ func (m *ownerMediUX) Thumbnail(ctx context.Context, ref mediux.Ref, kind mediux
 	if err != nil {
 		return nil, "", err
 	}
-	return m.fetchArtwork(ctx, asset.Art, true, asset.Kind == mediux.Logo)
+	return m.fetchMediuxThumbnail(ctx, asset.Art)
 }
 
 func (m *ownerMediUX) DescribeThumbnail(ctx context.Context, owner int64, ref mediux.Ref, kind mediux.AssetKind) (admin.MediUXThumbnail, error) {
@@ -91,7 +91,7 @@ func (m *ownerMediUX) ThumbnailRendition(ctx context.Context, owner int64, ref m
 	if size == "placeholder" {
 		return m.fetchMediuxPlaceholder(ctx, art)
 	}
-	return m.fetchArtwork(ctx, art, true, false)
+	return m.fetchMediuxThumbnail(ctx, art)
 }
 
 func (m *ownerMediUX) fetchMediuxPlaceholder(ctx context.Context, art mediux.Art) ([]byte, string, error) {

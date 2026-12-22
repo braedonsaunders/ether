@@ -8,16 +8,27 @@ import (
 const maxMediUXThumbnailBytes = 512 << 10
 
 var mediuxThumbnailPath = regexp.MustCompile(`^/assets/(?:w300|placeholder)/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.avif$`)
+var mediuxOriginalAVIFPath = regexp.MustCompile(`^/assets/original/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.avif$`)
 
 var mediuxThumbnailPolicy = imageFetchPolicy{
 	maxBytes:    maxMediUXThumbnailBytes,
 	contentType: mediuxThumbnailType,
 }
 
-// The CDN's thumbnail renditions are served as still AVIFs. Validate its
-// bounded container and declared image sizes without decoding it on Ether.
+var mediuxOriginalAVIFPolicy = imageFetchPolicy{
+	maxBytes: maxImageBytes,
+	contentType: func(data []byte) string {
+		return mediuxAVIFType(data, maxImageBytes, 16384, 40_000_000)
+	},
+}
+
 func mediuxThumbnailType(data []byte) string {
-	if len(data) > maxMediUXThumbnailBytes {
+	return mediuxAVIFType(data, maxMediUXThumbnailBytes, 2048, 2048*2048)
+}
+
+// Validate the bounded still-AVIF container and dimensions without decoding.
+func mediuxAVIFType(data []byte, maxBytes int, maxDimension uint32, maxPixels uint64) string {
+	if len(data) > maxBytes {
 		return ""
 	}
 	var ftyp, spatial, media bool
@@ -54,7 +65,7 @@ func mediuxThumbnailType(data []byte) string {
 							}
 							w, h := binary.BigEndian.Uint32(box[4:]), binary.BigEndian.Uint32(box[8:])
 							spatial = true
-							return w > 0 && w <= 2048 && h > 0 && h <= 2048
+							return w > 0 && w <= maxDimension && h > 0 && h <= maxDimension && uint64(w)*uint64(h) <= maxPixels
 						})
 					})
 				}

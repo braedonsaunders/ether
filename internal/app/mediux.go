@@ -548,7 +548,7 @@ func (m *ownerMediUX) resolve(ctx context.Context, owner int64, target core.Rati
 		if item.Key == 0 && item.Block == "" {
 			item.Block = "not_in_library"
 		}
-		if _, err := item.Source.Art.ImageURL(false, item.Source.Kind == mediux.Logo); item.Block == "" && err != nil {
+		if _, err := item.Source.Art.ImageURL(item.Source.Art.JPEG); item.Block == "" && err != nil {
 			item.Block = "unsupported_image"
 		}
 	}
@@ -607,8 +607,8 @@ func artworkSlot(kind mediux.AssetKind) string {
 	}
 }
 
-func (m *ownerMediUX) fetchArtwork(ctx context.Context, art mediux.Art, thumb, logo bool) ([]byte, string, error) {
-	src, err := art.ImageURL(thumb, logo)
+func (m *ownerMediUX) fetchMediuxThumbnail(ctx context.Context, art mediux.Art) ([]byte, string, error) {
+	src, err := art.ImageURL(true)
 	if err != nil {
 		return nil, "", err
 	}
@@ -626,6 +626,32 @@ func (m *ownerMediUX) fetchMediuxURL(ctx context.Context, src string) ([]byte, s
 	return data, ct, err
 }
 
+func (m *ownerMediUX) fetchMediuxFull(ctx context.Context, art mediux.Art, logo, applying bool, renditions mediux.ImageRenditions) ([]byte, string, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, "", err
+	}
+	if copyURL := renditions.JPEGCopyURL(art, logo); copyURL != "" {
+		data, ct, err := m.fetchMediuxURL(ctx, copyURL)
+		if !errors.Is(err, mediux.ErrNotFound) {
+			return data, ct, err
+		}
+	}
+	original, err := m.client.OriginalArt(ctx, art)
+	if err != nil {
+		return nil, "", err
+	}
+	// Browsers can display native AVIF. Applied artwork also has to work
+	// with Ether's JPEG/PNG transforms and client photo endpoints.
+	if applying && original.OriginalFormat() == "avif" {
+		return nil, "", mediux.ErrImage
+	}
+	src, err := original.ImageURL(false)
+	if err != nil {
+		return nil, "", err
+	}
+	return m.fetchMediuxURL(ctx, src)
+}
+
 func (m *ownerMediUX) Image(ctx context.Context, owner int64, id, asset, size string) ([]byte, string, error) {
 	p, err := m.previewStore.LoadMediUXPreview(ctx, owner, id)
 	if err != nil {
@@ -633,10 +659,21 @@ func (m *ownerMediUX) Image(ctx context.Context, owner int64, id, asset, size st
 	}
 	for _, item := range p.Assets {
 		if item.ID == asset {
-			if size == "placeholder" {
+			switch size {
+			case "placeholder":
 				return m.fetchMediuxPlaceholder(ctx, item.Source.Art)
+			case "full":
+				art, logo := item.Source.Art, item.Source.Kind == mediux.Logo
+				var renditions mediux.ImageRenditions
+				if art.WantsJPEG(logo) {
+					// If configuration is unavailable, the zero policy permits
+					// the original and keeps the JPEG path closed.
+					renditions, _ = m.client.ImageRenditions(ctx)
+				}
+				return m.fetchMediuxFull(ctx, art, logo, false, renditions)
+			default:
+				return m.fetchMediuxThumbnail(ctx, item.Source.Art)
 			}
-			return m.fetchArtwork(ctx, item.Source.Art, size != "full", item.Source.Kind == mediux.Logo)
 		}
 	}
 	return nil, "", core.ErrNotFound
@@ -645,6 +682,12 @@ func (m *ownerMediUX) Image(ctx context.Context, owner int64, id, asset, size st
 func (m *ownerMediUX) download(ctx context.Context, assets []artworkservice.MediUXPreviewAsset) ([]artworkservice.MediUXImage, error) {
 	const maxTransactionBytes = 256 << 20
 	result := make([]artworkservice.MediUXImage, len(assets))
+	var renditions mediux.ImageRenditions
+	if slices.ContainsFunc(assets, func(asset artworkservice.MediUXPreviewAsset) bool {
+		return asset.Source.Art.WantsJPEG(asset.Source.Kind == mediux.Logo)
+	}) {
+		renditions, _ = m.client.ImageRenditions(ctx)
+	}
 	var used atomic.Int64
 	group, work := errgroup.WithContext(ctx)
 	group.SetLimit(4)
@@ -653,10 +696,13 @@ func (m *ownerMediUX) download(ctx context.Context, assets []artworkservice.Medi
 			break
 		}
 		group.Go(func() error {
-			data, ct, err := m.fetchArtwork(work, asset.Source.Art, false, asset.Source.Kind == mediux.Logo)
+			data, ct, err := m.fetchMediuxFull(work, asset.Source.Art, asset.Source.Kind == mediux.Logo, true, renditions)
 			if err != nil {
 				if ctx.Err() != nil {
 					return ctx.Err()
+				}
+				if errors.Is(err, mediux.ErrImage) {
+					return err
 				}
 				return mediux.ErrUnavailable
 			}
