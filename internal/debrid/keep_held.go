@@ -2,6 +2,7 @@ package debrid
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"time"
 
@@ -19,11 +20,28 @@ import (
 // read only in part leaves every miss unproven; so does an enabled account
 // that did not start and is not read at all. Presence is always shown.
 func (s *Service) KeepHeld(ctx context.Context, clock func(context.Context) (time.Time, error)) (held map[string]bool, proven bool) {
+	on, proven := s.KeepHeldOn(ctx, clock)
+	held = make(map[string]bool, len(on))
+	for hash, places := range on {
+		held[hash] = slices.ContainsFunc(places, func(p KeepPlace) bool { return p.Finished })
+	}
+	return held, proven
+}
+
+// KeepPlace is one account that has a torrent, finished or not.
+type KeepPlace struct {
+	ProviderID string
+	Finished   bool
+}
+
+// KeepHeldOn is KeepHeld with the accounts that have each hash, in the order
+// of the accounts and each once.
+func (s *Service) KeepHeldOn(ctx context.Context, clock func(context.Context) (time.Time, error)) (on map[string][]KeepPlace, proven bool) {
 	idle := s.keepIdle() // first: one that starts meanwhile is not read either
-	held, proven = keepHeld(s.eachKeepAccount(ctx, func(e *entry, cfg config.DebridProvider) Observation {
+	on, proven = keepHeld(s.eachKeepAccount(ctx, func(e *entry, cfg config.DebridProvider) Observation {
 		return s.keepReview(ctx, e, cfg, clock)
 	}))
-	return held, proven && !idle
+	return on, proven && !idle
 }
 
 // keepReview is the last reading of e's account, with what Ether did there
@@ -80,8 +98,8 @@ func (s *Service) keepIdle() bool {
 	return enabled > 0
 }
 
-func keepHeld(obs []Observation) (map[string]bool, bool) {
-	held := map[string]bool{}
+func keepHeld(obs []Observation) (map[string][]KeepPlace, bool) {
+	on := map[string][]KeepPlace{}
 	proven := len(obs) > 0
 	for _, o := range obs {
 		proven = proven && o.CanProveAbsence()
@@ -90,12 +108,14 @@ func keepHeld(obs []Observation) (map[string]bool, bool) {
 		}
 		for _, r := range o.Rows {
 			switch r.State {
-			case ObservedFinished:
-				held[r.Hash] = true
-			case ObservedTransfer, ObservedAwaitSelection:
-				if _, ok := held[r.Hash]; !ok {
-					held[r.Hash] = false
+			case ObservedFinished, ObservedTransfer, ObservedAwaitSelection:
+				places := on[r.Hash]
+				if n := len(places); n == 0 || places[n-1].ProviderID != o.ProviderID {
+					places = append(places, KeepPlace{ProviderID: o.ProviderID})
 				}
+				last := &places[len(places)-1]
+				last.Finished = last.Finished || r.State == ObservedFinished
+				on[r.Hash] = places
 			case ObservedUnknown:
 				// A state Ether does not know says nothing about its
 				// hash, here or elsewhere: no miss is proven.
@@ -103,5 +123,5 @@ func keepHeld(obs []Observation) (map[string]bool, bool) {
 			}
 		}
 	}
-	return held, proven
+	return on, proven
 }

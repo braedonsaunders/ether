@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"net/http"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -206,3 +207,24 @@ func TestKeepHeldAccountNotStarted(t *testing.T) {
 }
 
 var heldHashB = strings.Repeat("cd", 20)
+
+// The accounts that have a torrent, each once and finished if any of its items
+// is; KeepHeld says the same without the accounts.
+func TestKeepHeldOn(t *testing.T) {
+	row := func(hash string, state ObservedState) ObservedItem { return ObservedItem{Hash: hash, State: state} }
+	seen := func(id string, rows ...ObservedItem) Observation {
+		return Observation{ProviderID: id, Kind: "kind", AccountFP: id, CredentialFP: id, At: time.Unix(1, 0), Current: func() bool { return true },
+			Coverage: CoverageComplete, Absence: true, Rows: rows}
+	}
+	failed := seen("three", row("b", ObservedFinished))
+	failed.Coverage = CoverageFailed
+	on, _ := keepHeld([]Observation{
+		seen("one", row("a", ObservedTransfer), row("b", ObservedAwaitSelection), row("a", ObservedFinished)),
+		seen("two", row("a", ObservedTransfer), row("c", ObservedUnknown)),
+		failed,
+	})
+	want := map[string][]KeepPlace{"a": {{"one", true}, {"two", false}}, "b": {{"one", false}}}
+	if !reflect.DeepEqual(on, want) {
+		t.Errorf("%+v, want %+v", on, want)
+	}
+}
