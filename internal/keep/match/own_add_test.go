@@ -17,6 +17,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/keep"
 	"github.com/braedonsaunders/ether/internal/keep/runner"
 	"github.com/braedonsaunders/ether/internal/store"
+	"github.com/braedonsaunders/ether/internal/vault"
 )
 
 // finishedItem answers kind's listing and detail reads with item 77, the
@@ -86,9 +87,9 @@ func finishedItem(kind string, r *http.Request, name string, listed, rival bool)
 }
 
 // A finished add decides itself, whatever the search shows by then: usable
-// content binds as this job's add, content Keep cannot use ends the add as
-// failed and spends its release, and the item stays on the account. The
-// same for an automatic job and a pick, on every provider Keep can add to.
+// content binds as this job's add, content Keep cannot use, or whose record
+// is dead by then, ends the add as failed and spends its release, and the
+// item stays on the account. The same for an automatic job and a pick, on every provider Keep can add to.
 func TestFinishedAddDecidesItself(t *testing.T) {
 	type row struct {
 		name          string
@@ -104,15 +105,15 @@ func TestFinishedAddDecidesItself(t *testing.T) {
 	}
 	for _, kind := range []string{config.DebridTorBox, config.DebridRealDebrid, config.DebridAllDebrid, config.DebridOffcloud} {
 		for _, picked := range []bool{false, true} {
-			for _, usable := range []bool{true, false} {
+			for _, content := range []string{"usable", "unusable", "dead"} {
 				for _, tc := range cases {
 					if tc.hidden && (kind == config.DebridTorBox || kind == config.DebridOffcloud) {
 						// TorBox learns the item of a queue entry from the listing,
 						// and Offcloud names an item's content only there.
 						continue
 					}
-					t.Run(fmt.Sprintf("%s/picked %v/usable %v/%s", kind, picked, usable, tc.name), func(t *testing.T) {
-						finishedAdd(t, kind, picked, usable, tc.rows, tc.rival, tc.hidden)
+					t.Run(fmt.Sprintf("%s/picked %v/%s/%s", kind, picked, content, tc.name), func(t *testing.T) {
+						finishedAdd(t, kind, picked, content, tc.rows, tc.rival, tc.hidden)
 					})
 				}
 			}
@@ -120,7 +121,90 @@ func TestFinishedAddDecidesItself(t *testing.T) {
 	}
 }
 
-func finishedAdd(t *testing.T, kind string, picked, usable bool, rows []core.Release, rival, hidden bool) {
+// markDead records content hash as dead, as a Play that failed on it does.
+func markDead(t *testing.T, s Sources, hash string) {
+	t.Helper()
+	rel := pack
+	rel.InfoHash = hash
+	key := must(s.Vault.Put(core.WithExplicitPlay(t.Context()), vault.TorrentRecord(rel, []vault.TorrentFile{{Path: member, Size: 1 << 30}}, nil)))
+	check(t, s.Vault.MarkHealth(t.Context(), key, vault.HealthDead))
+}
+
+// Content whose record is dead is never added: it is refused before the
+// send. A record that dies while its add is out ends the add as unusable: no
+// selection is sent for it, a finished item is not bound, and the release is
+// spent. Either way the next release has its turn; a pick ends.
+func TestDeadContent(t *testing.T) {
+	for _, when := range []string{"before the send", "during the add", "before a resumed selection"} {
+		for _, picked := range []bool{false, true} {
+			t.Run(fmt.Sprint(when, " picked ", picked), func(t *testing.T) {
+				ctx := t.Context()
+				s, j := execution(t)
+				if picked {
+					j.Reason, j.ResumeRelease = keep.ReasonPicked, pickOf(rankedRows(1)[0]).encode()
+					j = must(s.Store.UpdateJob(ctx, j))
+				}
+				s.Download = func() bool { return true }
+				now := executionTime
+				s.Store.SetDatabaseClock(func(context.Context) (time.Time, error) { return now, nil })
+				resumed := when == "before a resumed selection"
+				account := &rdItems{cut: resumed, files: map[string][]string{rankedHash(0): {member}, rankedHash(1): {member}}}
+				account.added = func(n int) {
+					if n == 1 && when == "during the add" {
+						markDead(t, s, rankedHash(0))
+					}
+				}
+				svc := debrid.NewService(config.Debrid{Providers: []config.DebridProvider{{ID: "one", Kind: config.DebridRealDebrid, Enabled: true, APIKey: "test-key-123"}}},
+					debrid.Options{DB: store.OpenTest(t), InstallID: s.InstallID, Now: func() time.Time { return now },
+						ProviderOptions: debrid.ProviderOptions{BaseURL: "https://provider.invalid", HTTPClient: &http.Client{Transport: account}, ReadyPolls: 1, PollInterval: time.Millisecond}})
+				t.Cleanup(svc.Close)
+				check(t, svc.SetKeepAdds(true, config.DebridRealDebrid))
+				s.Inventories, s.Add, s.Claim, s.ResumeSelection = svc.KeepInventories, svc.AcquireForKeep, svc.ReadKeepClaim, svc.ResumeKeepSelection
+				src := ReconcileSources{Configured: svc.KeepAccountConfigured, Observe: svc.ObserveKeepAccount, Lookup: svc.LookupKeepItem, Claim: svc.ReadKeepClaim, Clock: s.Store.DatabaseTime, CanResume: svc.CanResumeKeepSelection}
+				if when == "before the send" {
+					markDead(t, s, rankedHash(0))
+				}
+				for pass := 0; pass < 4 && !keep.Spent(j.Attempts, "r000", rankedHash(0)); pass++ {
+					j = leaseJob(t, s, j)
+					j = finish(t, s, j, s.NewPass().Run(ctx, j))
+					if open := must(s.Store.TitleDispatches(ctx, j.KeepID, j.TitleKey)); len(open) == 1 {
+						claimed(t, svc, open[0])
+						now = open[0].ReadAt.Add(time.Minute)
+						in, err := src.Pass()(ctx, open[0])
+						check(t, err)
+						must(s.Store.SettleDispatch(ctx, keep.Settler{Node: "leader"}, in, runner.Continuation(runner.Result{})))
+						j = must(s.Store.Job(ctx, j.ID))
+						if resumed && pass == 0 {
+							markDead(t, s, rankedHash(0))
+							account.cut = false
+						}
+					}
+				}
+				adds := 1
+				if when == "before the send" {
+					adds = 0
+				}
+				selects := 0
+				if when == "during the add" {
+					selects = 1
+				}
+				if open := must(s.Store.TitleDispatches(ctx, j.KeepID, j.TitleKey)); len(open) != 0 || len(account.hashes) != adds || len(account.selects) != selects || !keep.Spent(j.Attempts, "r000", rankedHash(0)) || picked != (j.Status == keep.JobFailed) {
+					t.Fatalf("sent %d, selected %v, open %+v, job %+v", len(account.hashes), account.selects, open, j)
+				}
+				if picked {
+					return
+				}
+				j = leaseJob(t, s, j)
+				j = finish(t, s, j, s.NewPass().Run(ctx, j))
+				if b := must(s.Store.Bindings(ctx, j.KeepID))[0]; b.ReleaseID != "r001" {
+					t.Fatalf("the next release: binding %+v, job %+v", b, j)
+				}
+			})
+		}
+	}
+}
+
+func finishedAdd(t *testing.T, kind string, picked bool, content string, rows []core.Release, rival, hidden bool) {
 	ctx := t.Context()
 	s, j := execution(t)
 	if picked {
@@ -132,7 +216,7 @@ func finishedAdd(t *testing.T, kind string, picked, usable bool, rows []core.Rel
 	var finished atomic.Bool
 	scripted := scriptedProvider(t, s, j, kind, "pending", &adds)
 	name := "Signal.S01E05.mkv"
-	if usable {
+	if content != "unusable" {
 		name = "Signal.S01E02.mkv"
 	}
 	transport := providerTransport(func(r *http.Request) (*http.Response, error) {
@@ -160,6 +244,9 @@ func finishedAdd(t *testing.T, kind string, picked, usable bool, rows []core.Rel
 		t.Fatalf("followed add: sent %d, open %+v, job %+v", adds, open, j)
 	}
 	finished.Store(true)
+	if content == "dead" {
+		markDead(t, s, rankedHash(0))
+	}
 	s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return slices.Clone(rows), nil }
 	now := open[0].ReadAt
 	for range 4 {
@@ -179,9 +266,9 @@ func finishedAdd(t *testing.T, kind string, picked, usable bool, rows []core.Rel
 		t.Fatalf("open %+v, sent %d, deletes %d, job %s %s, adds %d, attempts %+v", open, adds, deletes, j.Status, j.Outcome, j.Adds, j.Attempts)
 	}
 	b := must(s.Store.Bindings(ctx, j.KeepID))[0]
-	if !usable {
+	if content != "usable" {
 		if b.HoldID != 0 || !keep.Spent(j.Attempts, "r000", "") || picked != (j.Status == keep.JobFailed) {
-			t.Fatalf("unusable: binding %+v, job %+v", b, j)
+			t.Fatalf("not ended: binding %+v, job %+v", b, j)
 		}
 		return
 	}

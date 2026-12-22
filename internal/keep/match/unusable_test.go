@@ -539,6 +539,7 @@ type rdItems struct {
 	files            map[string][]string
 	selects          []string
 	cut              bool // selections get no answer
+	added            func(n int)
 }
 
 func (a *rdItems) RoundTrip(r *http.Request) (*http.Response, error) {
@@ -563,6 +564,9 @@ func (a *rdItems) RoundTrip(r *http.Request) (*http.Response, error) {
 	case r.URL.Path == "/torrents/addMagnet":
 		_, hash, _ := strings.Cut(r.Form.Get("magnet"), "btih:")
 		a.hashes, a.statuses = append(a.hashes, strings.ToLower(hash[:40])), append(a.statuses, "waiting_files_selection")
+		if a.added != nil {
+			a.added(len(a.hashes))
+		}
 		code, body = 201, fmt.Sprintf(`{"id":"%d"}`, 76+len(a.hashes))
 	case strings.HasPrefix(r.URL.Path, "/torrents/selectFiles/"):
 		if a.cut {

@@ -68,6 +68,20 @@ func fileList(files []debrid.KeepFile) ([]debrid.File, keep.Selection, bool) {
 	return list, selection, true
 }
 
+// alive returns the vault entry of torrent content hash, empty when there is
+// none, and vault.ErrDead when it is dead. Dead content is never bound, so it
+// is not added either, and an add already open for it ends as unusable.
+func (p *pass) alive(ctx context.Context, hash string) (vault.Entry, error) {
+	entry, err := p.Vault.Entry(ctx, vault.TorrentKey(hash))
+	switch {
+	case errors.Is(err, vault.ErrNotFound):
+		return vault.Entry{}, nil
+	case err == nil && entry.Health == vault.HealthDead:
+		return entry, vault.ErrDead
+	}
+	return entry, err
+}
+
 // A missing payload is recoverable from the item itself. Preserve richer
 // metadata whenever the existing record already describes the chosen file.
 // The vault entry is read first: a dead copy is never bound or revived. The
@@ -77,15 +91,11 @@ func fileList(files []debrid.KeepFile) ([]debrid.File, keep.Selection, bool) {
 // record is written with a bare hash; tracker data is never carried over.
 func (p *pass) descriptor(ctx context.Context, r core.Release, files []debrid.KeepFile, b keep.Binding, bound string) (vault.Key, bool, error) {
 	key := vault.TorrentKey(r.InfoHash)
-	entry, err := p.Vault.Entry(ctx, key)
-	switch {
-	case errors.Is(err, vault.ErrNotFound):
-	case err != nil:
+	entry, err := p.alive(ctx, r.InfoHash)
+	if err != nil {
 		return "", false, err
-	case entry.Health == vault.HealthDead:
-		return "", false, vault.ErrDead
 	}
-	private := r.Private || err == nil && entry.Private || core.PrivateHashSeen(r.InfoHash)
+	private := r.Private || entry.Private || core.PrivateHashSeen(r.InfoHash)
 	old, err := p.Vault.Get(ctx, key)
 	// A pick of the copy the title is bound to (bound, pass.bound) keeps
 	// the record as it is when it covers the file: a privacy-only rewrite

@@ -75,6 +75,10 @@ func (p *pass) execute(ctx context.Context, j keep.Job, t *core.Title, d decisio
 		// Its own fields cannot be recorded on a dispatch (a negative
 		// size): refused on every account before any is asked.
 		refused, accounts = true, nil
+	} else if _, err := p.alive(ctx, rel.InfoHash); errors.Is(err, vault.ErrDead) {
+		refused, accounts = true, nil // it could never be bound
+	} else if err != nil {
+		return runner.Result{Err: err}
 	}
 	for _, a := range accounts {
 		if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) < core.DebridProviderTimeout {
@@ -142,13 +146,14 @@ func (p *pass) execute(ctx context.Context, j keep.Job, t *core.Title, d decisio
 // any cached decision or search: a finished item is read by its id on the
 // account the add went to, listed or not, and its files are judged against
 // the title and the release and target the add recorded. Files adoption can
-// bind give the decision Run adopts through o. Files it never can (unusable)
-// end the add: closed as failed, charged, its release spent, the item left
-// on the account, as an answer with such files does (the removal gate keeps
-// a failed trial). Anything else is not decided here (false): the item is
-// not finished or not readable now, the add is not charged or names no
-// item, or it is not the job's pick; reconciliation follows it. A search
-// can neither hide the item nor put another release in its place.
+// bind give the decision Run adopts through o. Files it never can (unusable),
+// or content whose record is dead, end the add: closed as failed, charged,
+// its release spent, the item left on the account, as an answer with such
+// files does (the removal gate keeps a failed trial). Anything else is not
+// decided here (false): the item is not finished or not readable now, the
+// add is not charged or names no item, or it is not the job's pick;
+// reconciliation follows it. A search can neither hide the item nor put
+// another release in its place.
 func (p *pass) ownAdd(ctx context.Context, j keep.Job, o keep.Dispatch, prior Resume, picked bool, now time.Time) (decision, bool) {
 	if o.JobID != j.ID || o.State != keep.DispatchPending || !o.Charged || o.ItemID == "" || p.Claim == nil || picked && !prior.dispatched(o) {
 		return decision{}, false
@@ -190,10 +195,17 @@ func (p *pass) ownAdd(ctx context.Context, j keep.Job, o keep.Dispatch, prior Re
 		return decision{}, false
 	}
 	d := decision{uncached: true}
+	dead := false
 	if d.addItem(t, rel, a, o.ItemID, files, now) {
-		if p.describe(ctx, &d, rel, files, now) != nil {
+		err := p.describe(ctx, &d, rel, files, now)
+		if dead = errors.Is(err, vault.ErrDead); err != nil && !dead {
 			return decision{}, false
 		}
+		if dead {
+			d = decision{uncached: true}
+		}
+	}
+	if len(d.routes) != 0 {
 		if picked {
 			d.binding.BoundBy = keep.BoundByPick
 		}
@@ -201,7 +213,7 @@ func (p *pass) ownAdd(ctx context.Context, j keep.Job, o keep.Dispatch, prior Re
 			Attempts: []keep.Attempt{{ReleaseID: rel.ID, Outcome: "matched", Content: o.ContentKey}}}
 		return d, true
 	}
-	if !unusable(t, rel, files) {
+	if !dead && !unusable(t, rel, files) {
 		return decision{}, false
 	}
 	c, found, err := p.Claim(ctx, o.ClaimID, o.InstallID, o.ProviderID, o.CredentialFP, o.ContentKey)
@@ -305,6 +317,19 @@ func (p *pass) resume(ctx context.Context, j keep.Job, d keep.Dispatch) runner.R
 			return stop("invalid stored file target")
 		}
 	}
+	unusable := func() runner.Result {
+		at, err := p.Store.DatabaseTime(ctx)
+		if err != nil {
+			return runner.Result{Err: err}
+		}
+		r.Err, r.Settle = nil, &keep.Settlement{DispatchID: d.ID, Reading: keep.Reading{State: keep.ReadAdoption, At: at, Item: keep.ItemUnusable, ItemID: d.ItemID}}
+		return r
+	}
+	if _, err := p.alive(ctx, d.ContentKey); errors.Is(err, vault.ErrDead) {
+		return unusable()
+	} else if err != nil {
+		return runner.Result{Err: err}
+	}
 	var sent bool
 	r.Err = p.ResumeSelection(ctx, d.ProviderID, debrid.KeepResume{Sent: &sent,
 		ClaimID: d.ClaimID, CredentialFP: d.CredentialFP, ItemID: d.ItemID, SelectCount: d.SelectCount, Release: rel,
@@ -319,12 +344,7 @@ func (p *pass) resume(ctx context.Context, j keep.Job, d keep.Dispatch) runner.R
 	if debrid.KeepContentRefused(r.Err) {
 		// The item holds other content: the add ends as it would have at its
 		// answer.
-		at, err := p.Store.DatabaseTime(ctx)
-		if err != nil {
-			return runner.Result{Err: err}
-		}
-		r.Err, r.Settle = nil, &keep.Settlement{DispatchID: d.ID, Reading: keep.Reading{State: keep.ReadAdoption, At: at, Item: keep.ItemUnusable, ItemID: d.ItemID}}
-		return r
+		return unusable()
 	}
 	if reason := debrid.KeepSelectionStop(r.Err, sent); reason != "" {
 		return stop(reason)
