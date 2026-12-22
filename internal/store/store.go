@@ -623,6 +623,12 @@ func openSQLiteWithOptions(ctx context.Context, path string, opts Options) (*sql
 	if err != nil {
 		return nil, err
 	}
+	if existing {
+		if err := checkWriterFloor(ctx, db, SQLite); err != nil {
+			db.Close()
+			return nil, err
+		}
+	}
 	if path != ":memory:" {
 		// WAL persists in the database. Switch modes before any readers or
 		// writers start. SQLite checkpoints an existing WAL when leaving
@@ -880,6 +886,9 @@ const createMigrationsTable = `CREATE TABLE IF NOT EXISTS schema_migrations (
 func Migrate(ctx context.Context, db *sql.DB) error {
 	if DialectOf(db) == Postgres {
 		return migratePostgres(ctx, db, nil, nil)
+	}
+	if err := checkWriterFloor(ctx, db, SQLite); err != nil {
+		return err
 	}
 	return migrateSQLite(ctx, db, nil)
 }

@@ -468,6 +468,9 @@ func migratePostgresBatch(ctx context.Context, db *sql.DB, log *slog.Logger, gat
 		// free, as after a build (TryPostgresIndexBuild).
 		indexBuildReleased(db)
 	}()
+	if err := checkWriterFloor(ctx, tx, Postgres); err != nil {
+		return nil, false, err
+	}
 	if _, err := tx.ExecContext(ctx, TranslateDDL(createMigrationsTable)); err != nil {
 		return nil, false, err
 	}
@@ -498,7 +501,7 @@ func migratePostgresBatch(ctx context.Context, db *sql.DB, log *slog.Logger, gat
 	if gate != nil {
 		var pending []string
 		for _, m := range pendingFor(ctx) {
-			if key := m.component + "/" + strconv.Itoa(m.version); !applied[key] {
+			if key := m.component + "/" + strconv.Itoa(m.version); !applied[key] && m.component != baselineWriterFloor {
 				pending = append(pending, key)
 			}
 		}

@@ -10,6 +10,38 @@ import (
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
+func TestWriterFloorWaitsForEarlierClusterWriters(t *testing.T) {
+	dsn := os.Getenv(store.TestPostgresEnv)
+	if dsn == "" {
+		t.Skip("ETHER_TEST_POSTGRES is not configured")
+	}
+	db := newPostgresSchema(t, dsn)
+	now := time.Now()
+	if _, err := db.ExecContext(t.Context(), `CREATE TABLE cluster_nodes(
+		id TEXT PRIMARY KEY, name TEXT NOT NULL, version TEXT NOT NULL,
+		last_seen BIGINT NOT NULL, migrations TEXT NOT NULL);
+		INSERT INTO cluster_nodes VALUES('old-node','Old node','0.4.2-beta.9.2',0,'{}')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(t.Context(), `UPDATE cluster_nodes SET last_seen=?`, now.UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	gate := startupMigrationsGate("new-node", false, 20*time.Second, func() time.Time { return now })
+	if err := gate(t.Context(), db, []string{"writer-floor:v0.4.2-beta.10/1"}); err != nil {
+		t.Fatalf("baseline receipt deferred a rolling startup: %v", err)
+	}
+	future := []string{"writer-floor:v9999.0.0/1"}
+	if err := gate(t.Context(), db, future); !errors.Is(err, store.ErrMigrationDeferred) {
+		t.Fatalf("incompatible migration passed a live older node: %v", err)
+	}
+	if _, err := db.ExecContext(t.Context(), `UPDATE cluster_nodes SET last_seen=?`, now.Add(-time.Hour).UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	if err := gate(t.Context(), db, future); err != nil {
+		t.Fatalf("an expired peer blocked the incompatible migration: %v", err)
+	}
+}
+
 func TestPrismUpgradePostgresTransitionGate(t *testing.T) {
 	dsn := os.Getenv(store.TestPostgresEnv)
 	if dsn == "" {

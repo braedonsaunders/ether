@@ -150,7 +150,7 @@ func (a *App) warnNewerSchema(ctx context.Context) {
 	if err != nil || len(unknown) == 0 {
 		return
 	}
-	a.log.Warn("database: the shared schema was migrated by a newer Ether release; continuing because migrations are additive — update this node",
+	a.log.Warn("database: the shared schema was migrated by a newer Ether release. Update this node to use the current schema",
 		"version", a.opts.Version, "unknownMigrations", strings.Join(unknown, ","))
 }
 
@@ -270,8 +270,7 @@ func startupMigrationsGate(selfID string, deferAll bool, liveAfter time.Duration
 		}
 		var incompatible []string
 		for _, migration := range pending {
-			switch migration {
-			case "auth/5":
+			if migration == "auth/5" || store.RequiresWriterFloor(migration) {
 				incompatible = append(incompatible, migration)
 			}
 		}

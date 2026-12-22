@@ -157,7 +157,7 @@ func pendingMigrations(ctx context.Context, db *sql.DB, ms []migration) (int, er
 	n := 0
 	for _, m := range ms {
 		key := fmt.Sprintf("%s/%d", m.component, m.version)
-		if applied[key] || begun[key] {
+		if m.component == baselineWriterFloor || applied[key] || begun[key] {
 			continue
 		}
 		if len(m.sqliteIndexes) != 0 {
@@ -590,6 +590,5 @@ func warnSchemaAhead(ctx context.Context, db *sql.DB, log *slog.Logger, snapshot
 			attrs = append(attrs, "snapshot", snapshot)
 		}
 	}
-	log.Warn("store: this database was migrated by a newer Ether; this version keeps running on it because migrations only add, "+
-		"but if something misbehaves, upgrade again or restore a backup or the pre-migrate snapshot taken before that upgrade", attrs...)
+	log.Warn("store: this database was migrated by a newer Ether release. Update Ether to use the current schema", attrs...)
 }
