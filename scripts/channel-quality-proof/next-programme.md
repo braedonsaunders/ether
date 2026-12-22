@@ -25,3 +25,23 @@ python3 -B scripts/channel-quality-proof/fixed-ladder.py \
 ```
 
 Keep the configured FFmpeg rate flags separate from the measured media rates. When exact charged-slot telemetry is unavailable, preserve the null value and the real process evidence.
+
+## Focused delivery reproductions
+
+These opt-in checks call the server's real registry, encoder admission and
+opening paths. They can run with owned synthetic media while the Lab Verifier
+runs the canonical HTTP and native-app tests.
+
+```sh
+ETHER_CHANNEL_WARM_JOIN_GATE=1 go test ./internal/livetv \
+  -run '^TestChannelQualityCoalescedTuneWaitsForPendingMedia$' -count=1
+ETHER_CHANNEL_VOD_GATE=1 ETHER_CHANNEL_NEXT_FIXTURES="$fixture_dir" \
+  go test ./internal/livetv -run '^TestChannelQualityRealForcedVODAtCapacity$' -count=1
+```
+
+In the coalescing test, a shared rendition publishes at 2.75 seconds. Both
+viewers must stay attached through the opening. The forced VOD test starts four
+viewers in both arrival orders with the middle two requests concurrent. The
+movie requests a 480p video encode at 1000 kbps while three channel slots are
+charged. Confirm real media for each request and retain the standalone process
+samples from the canonical Vela run.

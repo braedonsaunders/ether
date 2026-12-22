@@ -13,6 +13,7 @@ from collect import read_events
 CAPS = {0, 3000, 2500, 2000}
 SMALL = CAPS - {0}
 SETTLE_SECONDS = 8
+RECOVERY_SECONDS = 60
 
 
 def utc(value):
@@ -131,27 +132,43 @@ def check_case(media_path, event_path):
         vod.update(status=status, code=code, pathKind=path_kind, disposition=disposition)
         if (limit == 3 and not disposition.startswith("encoded_")) or disposition == "unverified":
             failures.append("forced VOD outcome did not meet the configured capacity case")
-        if disposition == "encoded_after_concession":
+        if disposition.startswith("encoded_"):
             if "vod" not in phases:
-                failures.append("forced VOD lacks its concession observation window")
+                failures.append("forced VOD lacks a simultaneous playback observation window")
             else:
                 during = {cap: captured_between(viewers.get(cap, {}), phases, "vod", SETTLE_SECONDS) for cap in CAPS}
-                if any(len(rows) < 2 for rows in during.values()):
+                if any(sum(s.get("videoFrames", 0) > 0 for s in rows) < 2 for rows in during.values()):
                     failures.append("forced VOD lacks two concurrent media segments for each existing viewer")
-                sub = [{s["mediaSHA256"] for s in during[cap] if s.get("mediaSHA256")} for cap in SMALL]
-                if not set.intersection(*sub):
-                    failures.append("cap 3000 did not share the smaller rendition while VOD used the third slot")
+                vod["channelKbpsDuringVOD"] = {cap: rate(rows) for cap, rows in sorted(during.items())}
+                for cap in sorted(SMALL):
+                    ceiling = 2000 if disposition == "encoded_after_concession" or cap in small_caps else cap
+                    observed = vod["channelKbpsDuringVOD"][cap]
+                    if observed is None or observed > ceiling or any(s.get("height") != 720 for s in during[cap]):
+                        failures.append(f"cap {cap} did not stay within 720p/{ceiling} kbps during forced VOD")
+                if disposition == "encoded_after_concession":
+                    sub = [{s["mediaSHA256"] for s in during[cap] if s.get("mediaSHA256")} for cap in SMALL]
+                    if not set.intersection(*sub):
+                        failures.append("cap 3000 did not share the smaller rendition while VOD used the third slot")
 
     returned = captured_between(viewers.get(0, {}), phases, "return", SETTLE_SECONDS) if "return" in phases else []
     if returned and {s.get("height") for s in returned} != {s["height"] for s in settled_media[0]}:
         failures.append("full changed picture size after capped viewers left")
+    late = captured_between(viewers.get(0, {}), phases, "return", RECOVERY_SECONDS) if "return" in phases else []
+    late_programme = [s for s in late if any(m["marker"] != "unknown" for m in s.get("markerRuns", []))]
+    if "departure" in phases:
+        stopped = {e["cap"] for e in events if e.get("event") == "leave" and e.get("ok") is True}
+        if not SMALL <= stopped:
+            failures.append("not every capped viewer was stopped successfully before checking return")
+        if len(late_programme) < 2:
+            failures.append("the full viewer lacks two decoded programme segments after departure and settling")
 
     return {
         "sha": case["sha"], "limit": limit, "trial": trial, "reverse": case["reverse"],
         "actualArrivalOrder": joins, "channelJoinPeak": peak_joining, "physicalPeak": peak,
         "settledPhysicalSamples": len(settled), "settledEncoderFlags": settled[-1].get("encoders", []) if settled else [],
         "chargedSlotPeak": max(charged, default=None),
-        "settledKbpsByCap": settled_rates, "vod": vod, "fullKbpsAfterDeparture": rate(returned), "failures": failures,
+        "settledKbpsByCap": settled_rates, "vod": vod, "fullKbpsAfterDeparture": rate(returned),
+        "fullFirstSettledAfterDeparture": late_programme[0] if late_programme else None, "failures": failures,
     }
 
 
