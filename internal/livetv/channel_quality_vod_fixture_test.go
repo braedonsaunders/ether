@@ -55,6 +55,7 @@ func TestChannelQualityRealForcedVODAtCapacity(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			h := newStagedChannel(t)
 			ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
 			defer cancel()
 			limit := tc.limit
@@ -67,7 +68,6 @@ func TestChannelQualityRealForcedVODAtCapacity(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			h := newStagedChannel(t)
 			format := transcode.RawFormat{Width: tc.height * 16 / 9, Height: tc.height, FPSNum: 30, FPSDen: 1, SampleRate: 48000, Channels: 2, PixelFormat: "yuv420p"}
 			plan := broadcastPlan{id: "programme", policy: h.tag, open: func(ctx context.Context) (transcode.Decoder, func(), error) {
 				decoder, err := m.StartDecoder(ctx, transcode.DecoderRequest{InputURL: input, Format: format, Loop: true})
