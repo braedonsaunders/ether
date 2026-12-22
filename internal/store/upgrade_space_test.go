@@ -20,16 +20,16 @@ CREATE TABLE schema_migrations(component TEXT,version INTEGER,PRIMARY KEY(compon
 CREATE TABLE catalog_titles(key INTEGER PRIMARY KEY);
 INSERT INTO catalog_titles VALUES(1),(2),(3),(4),(5);
 CREATE TABLE catalog_search_postings(gram TEXT,key INTEGER,PRIMARY KEY(gram,key));
-INSERT INTO catalog_search_postings VALUES('a',1),('b',2);
+INSERT INTO catalog_search_postings(rowid,gram,key) VALUES(9,'a',1),(12,'b',2);
 CREATE TABLE retired_pages AS SELECT randomblob(8192) AS body;
 DROP TABLE retired_pages;`); err != nil {
 		t.Fatal(err)
 	}
 	var reusable int64
-	if err := db.QueryRowContext(ctx, `SELECT freelist_count*page_size FROM pragma_freelist_count(),pragma_page_size()`).Scan(&reusable); err != nil || reusable == 0 || reusable >= 5*3500+200 {
+	if err := db.QueryRowContext(ctx, `SELECT freelist_count*page_size FROM pragma_freelist_count(),pragma_page_size()`).Scan(&reusable); err != nil || reusable == 0 || reusable >= 5*3500+400 {
 		t.Fatalf("fixture must have reusable pages: %d, %v", reusable, err)
 	}
-	want := sqliteUpgradeSpace{main: 5*3500 + 200 - reusable, side: 5 * 2500, temporary: 5 * 1500}
+	want := sqliteUpgradeSpace{main: 5*3500 + 400 - reusable, side: 5 * 2500, temporary: 5 * 1500}
 	if got, err := estimateSQLiteUpgradeSpace(ctx, db); err != nil || got != want {
 		t.Fatalf("older shape: got %+v want %+v, %v", got, want, err)
 	}

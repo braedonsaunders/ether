@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -56,8 +57,8 @@ func estimateSQLiteUpgradeSpace(ctx context.Context, db *sql.DB) (space sqliteUp
 		}
 	}
 	if oldPostings {
-		var rows int64
-		if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM main.catalog_search_postings`).Scan(&rows); err != nil {
+		rows, err := legacyPostingRowBound(ctx, db, (math.MaxInt64-space.main)/100)
+		if err != nil {
 			return space, err
 		}
 		space.main += 100 * rows
@@ -70,6 +71,26 @@ func estimateSQLiteUpgradeSpace(ctx context.Context, db *sql.DB) (space sqliteUp
 		space.main = max(0, space.main-pages*size)
 	}
 	return space, nil
+}
+
+// A legacy postings table uses unique rowids. The two endpoints bound its
+// row count even with holes, and avoid reading the whole table before listen.
+func legacyPostingRowBound(ctx context.Context, db *sql.DB, limit int64) (int64, error) {
+	var first, last sql.NullInt64
+	err := db.QueryRowContext(ctx, `SELECT
+		(SELECT MIN(rowid) FROM main.catalog_search_postings),
+		(SELECT MAX(rowid) FROM main.catalog_search_postings)`).Scan(&first, &last)
+	if err != nil || !first.Valid {
+		return 0, err
+	}
+	span := uint64(last.Int64) - uint64(first.Int64) + 1
+	if span != 0 && span <= uint64(limit) {
+		return int64(span), nil
+	}
+	// A manually assigned extreme rowid can make the range overflow.
+	var count int64
+	err = db.QueryRowContext(ctx, `SELECT COUNT(*) FROM main.catalog_search_postings`).Scan(&count)
+	return count, err
 }
 
 // upgradeDiskReserve checks the work itself before taking a safety copy or
