@@ -15,13 +15,12 @@ func init() {
 	var online []store.SQLiteIndex
 	for _, sort := range []core.SortOrder{core.SortYear, core.SortRating, core.SortDuration, core.SortUpdated} {
 		for _, desc := range []bool{false, true} {
-			q := core.BrowseQuery{Filter: core.Filter{Type: core.TypeMovie}, Sort: sort, Desc: desc}
-			dir := " ASC"
+			dir, suffix := " ASC", "_asc"
 			if desc {
-				dir = " DESC"
+				dir, suffix = " DESC", "_desc"
 			}
-			name := clientSortIndex(q)
-			on := " ON catalog_titles(type,adult," + strings.TrimPrefix(sortColumn("t", sort), "t.") + dir + ",key ASC)"
+			name := "catalog_client_sort_" + clientSortColumn(sort) + suffix
+			on := " ON catalog_titles(type,adult," + clientSortColumn(sort) + dir + ",key ASC)"
 			ddl.WriteString("CREATE INDEX " + name + on + ";\n")
 			name = onlineClientSortIndex(name)
 			online = append(online, store.SQLiteIndex{Name: name, DDL: "CREATE INDEX IF NOT EXISTS " + name + on})
@@ -34,17 +33,33 @@ func init() {
 
 func onlineClientSortIndex(name string) string { return name + "_online" }
 
+// clientSortColumn is the stored column an index of this migration orders by.
+func clientSortColumn(sort core.SortOrder) string {
+	switch sort {
+	case core.SortYear:
+		return "year"
+	case core.SortRating:
+		return "rating"
+	case core.SortDuration:
+		return "runtime_sec"
+	default:
+		return "fetched_at"
+	}
+}
+
 func clientSortIndex(q core.BrowseQuery) string {
 	if (q.Filter.Type != core.TypeMovie && q.Filter.Type != core.TypeShow) || len(q.SecondarySorts) != 0 || len(q.SortTerms) != 0 {
 		return ""
 	}
+	// A rating page orders by the weighted rating; the planner finds its
+	// catalog_titles_rating_weighted_* indexes itself.
 	switch q.Sort {
-	case core.SortYear, core.SortRating, core.SortDuration, core.SortUpdated:
+	case core.SortYear, core.SortDuration, core.SortUpdated:
 		dir := "_asc"
 		if q.Desc {
 			dir = "_desc"
 		}
-		return "catalog_client_sort_" + strings.TrimPrefix(sortColumn("t", q.Sort), "t.") + dir
+		return "catalog_client_sort_" + clientSortColumn(q.Sort) + dir
 	default:
 		return ""
 	}
