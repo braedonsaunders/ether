@@ -1245,8 +1245,17 @@ func (a *App) settleRouteSweepApp(ctx context.Context) bool {
 	if wait := a.perf.sweepNotificationEnqueues; wait != nil && wait(ctx) != nil {
 		return false
 	}
-	if a.stats != nil && a.stats.WaitForPlaybackDeviceAllocations(ctx) != nil {
-		return false
+	if a.stats != nil {
+		if a.stats.WaitForPlaybackDeviceAllocations(ctx) != nil {
+			return false
+		}
+		// PlaybackInfo can enqueue a timeline rekey from a detached source
+		// whose SQL is attributed by lineage. Join it before copying stats.
+		if tag, _ := ctx.Value(perfRequestTag{}).(string); strings.HasSuffix(routeSweepTagRoute(tag), "/PlaybackInfo") {
+			if a.stats.FlushTimeline(ctx) != nil {
+				return false
+			}
+		}
 	}
 	return a.waitForIdle(ctx) == nil
 }

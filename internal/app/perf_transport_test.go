@@ -16,8 +16,11 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/config"
+	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/events"
 	"github.com/braedonsaunders/ether/internal/notify"
+	"github.com/braedonsaunders/ether/internal/playback"
+	"github.com/braedonsaunders/ether/internal/stats"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -205,5 +208,85 @@ func TestRouteSweepJoinsPlaybackFailureNotificationEnqueues(t *testing.T) {
 		}
 	case <-ctx.Done():
 		t.Fatal("sweep trace did not finish after observer release")
+	}
+}
+
+func TestRouteSweepJoinsAttributedTimelineRekey(t *testing.T) {
+	if os.Getenv(store.TestPostgresEnv) == "" {
+		t.Skip("PostgreSQL table lock is used to hold the rekey statement open")
+	}
+	db := store.OpenTest(t)
+	service := stats.New(db, stats.Options{AsyncObservations: true})
+	defer func() { _ = service.Close(context.Background()) }()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	a := &App{stats: service, perf: &perfObserver{}}
+	play := &core.PlaySession{
+		ID: "first-play", UserID: 1, ClientID: "test-client", Key: core.MovieKey(1),
+		Client: core.ClientCaps{Protocol: "jellyfin"}, StartedAt: time.Now(),
+		BytesServed: 2 << 20, Watched: time.Second,
+	}
+	if err := service.Record(ctx, play, false, ""); err != nil {
+		t.Fatal(err)
+	}
+	play.ID = "alias-play"
+	service.ObserveTimeline(playback.TimelineEvent{Context: ctx, SessionID: play.ID, Message: "Source ready"})
+	if err := service.FlushTimeline(ctx); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, "LOCK TABLE stats_play_timeline IN ACCESS EXCLUSIVE MODE"); err != nil {
+		t.Fatal(err)
+	}
+	// Detached producers may retain SQL accounting without a sweep activity.
+	traceCtx, queries := store.WithQueryStats(ctx)
+	queries.TrackOpenStatements()
+	if err := service.QueueRecord(traceCtx, play, false, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := service.WaitForPlaybackDeviceAllocations(ctx); err != nil {
+		t.Fatal(err)
+	}
+	const query = "SELECT at_ms,entry_type,kind,level,message,detail FROM stats_play_timeline WHERE play_id=? ORDER BY seq ASC"
+	timelineRead := func() (count, open int64) {
+		for _, stmt := range queries.Statements() {
+			if stmt.SQL == query {
+				count += stmt.Count
+				open += stmt.Open
+			}
+		}
+		return count, open
+	}
+	ticker := time.NewTicker(time.Millisecond)
+	defer ticker.Stop()
+	for {
+		if _, open := timelineRead(); open != 0 {
+			break
+		}
+		select {
+		case <-ticker.C:
+		case <-ctx.Done():
+			t.Fatal("timeline rekey did not start while its table was locked")
+		}
+	}
+	settlement := context.WithValue(ctx, perfRequestTag{}, "sweep-cold|Capture streamyfin|POST /jellyfin/Items/{movieId}/PlaybackInfo|1")
+	short, stop := context.WithTimeout(settlement, 25*time.Millisecond)
+	if settled := a.settleRouteSweepApp(short); settled {
+		stop()
+		t.Fatal("sweep settled with a timeline statement still open")
+	}
+	stop()
+	if err := tx.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	if !a.settleRouteSweepApp(settlement) {
+		t.Fatal("sweep did not settle after releasing the timeline statement")
+	}
+	if count, open := timelineRead(); count != 1 || open != 0 {
+		t.Fatalf("settled rekey query count=%d, open=%d", count, open)
 	}
 }

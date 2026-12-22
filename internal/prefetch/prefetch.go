@@ -23,6 +23,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/events"
+	"github.com/braedonsaunders/ether/internal/perftrace"
 	"github.com/braedonsaunders/ether/internal/playback"
 	"github.com/braedonsaunders/ether/internal/schedule"
 	"github.com/braedonsaunders/ether/internal/store"
@@ -221,6 +222,7 @@ type job struct {
 	ttl      time.Duration
 	postplay *ppSession
 	run      func(ctx context.Context) error
+	settled  func()
 }
 
 // Prefetcher is the background prefetch worker pool.
@@ -304,6 +306,14 @@ func (p *Prefetcher) Close() error {
 	p.cancel()
 	p.wg.Wait()
 	p.mu.Lock()
+	// Admission is closed and workers have exited. Release measurements
+	// for queued work abandoned during shutdown.
+	for len(p.jobs) != 0 {
+		if j := <-p.jobs; j.settled != nil {
+			j.settled()
+		}
+		p.pending--
+	}
 	p.idle.Broadcast()
 	p.mu.Unlock()
 	return nil
@@ -358,7 +368,8 @@ func (p *Prefetcher) OnTimelineContext(ctx context.Context, user *core.User, key
 	if user != nil && offset > 0 && p.deps.Hints != nil && p.config().KeepInProgressWarm && state != "playing" && state != "buffering" && (key.Kind() == core.KindMovie || key.Kind() == core.KindEpisode) {
 		u := *user
 		stats := store.CarryQueryStats(context.Background(), ctx)
-		p.enqueue(job{
+		settled := perftrace.BeginBackgroundWork(ctx)
+		if !p.enqueue(job{
 			id:       fmt.Sprintf("resume:%d:%d:%d:%s", u.ID, key, offset/(25*time.Second), state),
 			kind:     "resume",
 			titleKey: key,
@@ -366,7 +377,10 @@ func (p *Prefetcher) OnTimelineContext(ctx context.Context, user *core.User, key
 			run: func(ctx context.Context) error {
 				return p.warmResume(store.CarryQueryStats(ctx, stats), u.ID, key, offset, duration)
 			},
-		})
+			settled: settled,
+		}) {
+			settled()
+		}
 	}
 	// Post-play hook queue (#30): movies and finales pre-buffer their
 	// #1 pick near the end. Runs before the episode-only path below.
@@ -473,6 +487,9 @@ func (p *Prefetcher) jobEnabled(kind string) bool {
 }
 
 func (p *Prefetcher) runJob(j job) {
+	if j.settled != nil {
+		defer j.settled()
+	}
 	p.mu.Lock()
 	p.running++
 	if e := p.seen[j.id]; e != nil {

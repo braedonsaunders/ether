@@ -11,6 +11,8 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/lifecycle"
+	"github.com/braedonsaunders/ether/internal/perftrace"
 	"github.com/braedonsaunders/ether/internal/playback"
 	"github.com/braedonsaunders/ether/internal/store"
 )
@@ -645,8 +647,13 @@ func TestWarmResumeFollowsOwnerPreference(t *testing.T) {
 func TestTimelineStopResumeLookupKeepsQueryStats(t *testing.T) {
 	db := store.OpenTest(t)
 	lookup := make(chan error, 1)
+	entered, release := make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
 	f := newFixture(t, Options{}, func(f *fixture) {
 		f.hints.onResume = func(ctx context.Context) {
+			close(entered)
+			<-release
 			var one int
 			lookup <- db.QueryRowContext(ctx, "SELECT 1").Scan(&one)
 		}
@@ -657,9 +664,32 @@ func TestTimelineStopResumeLookupKeepsQueryStats(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(t.Context())
 	ctx, queries := store.WithQueryStats(ctx)
+	queries.TrackOpenStatements()
+	var work lifecycle.Activity
 	cancel()
-	f.p.OnTimelineContext(ctx, user, ep1, time.Second, time.Minute, "stopped")
-	f.wait(t)
+	f.p.OnTimelineContext(perftrace.WithBackgroundWork(ctx, &work), user, ep1, time.Second, time.Minute, "stopped")
+	wait, stop := context.WithTimeout(t.Context(), 5*time.Second)
+	defer stop()
+	select {
+	case <-entered:
+	case <-wait.Done():
+		t.Fatal("timeline stop never started looking up the resume point")
+	}
+	idle := work.Idle()
+	if idle == nil {
+		t.Fatal("request settled before its queued resume lookup completed")
+	}
+	var duplicate lifecycle.Activity
+	f.p.OnTimelineContext(perftrace.WithBackgroundWork(ctx, &duplicate), user, ep1, time.Second, time.Minute, "stopped")
+	if duplicate.Idle() != nil {
+		t.Fatal("duplicate resume lookup kept a measurement pending")
+	}
+	unblock()
+	select {
+	case <-idle:
+	case <-wait.Done():
+		t.Fatal("resume lookup never settled")
+	}
 	select {
 	case err := <-lookup:
 		if err != nil || queries.Queries() != 1 {
@@ -667,5 +697,9 @@ func TestTimelineStopResumeLookupKeepsQueryStats(t *testing.T) {
 		}
 	default:
 		t.Fatal("timeline stop never looked up the resume point")
+	}
+	statements := queries.Statements()
+	if len(statements) != 1 || statements[0].Count != 1 || statements[0].Open != 0 {
+		t.Fatalf("settled resume statements = %+v", statements)
 	}
 }
