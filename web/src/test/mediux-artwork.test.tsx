@@ -22,6 +22,31 @@ async function openTitleArtwork(extra: ExtraRoute = () => undefined) {
   return { ...rendered, drawer };
 }
 
+function previousApplication(feedAvailable?: boolean): MediuxApplication {
+  return {
+    id: "prior-application",
+    setId: "18492",
+    setType: "movie",
+    title: "Existing set",
+    creator: { username: "RedHeadJedi" },
+    appliedAt: "2026-12-01T00:00:00Z",
+    autoSync: true,
+    syncAvailable: true,
+    skipTitleOverlays: true,
+    feedAvailable,
+    assets: [
+      {
+        assetId: "18492:poster",
+        kind: "poster",
+        targetKey: "existing",
+        targetLabel: "Poster",
+        imageUrl: "data:image/png;base64,AA==",
+        status: "applied",
+      },
+    ],
+  };
+}
+
 describe("MediUX sets in the Title artwork drawer", () => {
   it("opens MediUX from the Studio toolbar and returns focus to Artwork", async () => {
     renderAppWith("/metadata/artwork", () => undefined);
@@ -315,6 +340,75 @@ describe("MediUX sets in the Title artwork drawer", () => {
     expect(calls(fake, "POST", "/artwork/mediux/apply")).toHaveLength(1);
     expect(view.queryByRole("switch", { name: /Auto-sync/ })).toBeNull();
   });
+
+  it("starts daily feed consent off despite legacy auto-sync and writes only explicit changes", async () => {
+    const previous = previousApplication(true);
+    let reject = true;
+    const path = "/artwork/mediux/applications/prior-application";
+    const { drawer, fake } = await openTitleArtwork((method, route, body) => {
+      if (method === "GET" && route === "/artwork/mediux/applications") return [previous];
+      if (method === "PATCH" && route === path) {
+        if (reject) {
+          return Response.json(
+            { error: { message: "Could not save feed consent." } },
+            { status: 503 },
+          );
+        }
+        previous.feedUpdates = (body as { feedUpdates: boolean }).feedUpdates;
+        return { application: previous };
+      }
+    });
+    const view = within(drawer);
+    expect(
+      view.queryByRole("switch", { name: "Apply updates from MediUX’s daily feed" }),
+    ).toBeNull();
+    fireEvent.click(await view.findByRole("button", { name: /by RedHeadJedi/ }, WAIT));
+    const consent = await view.findByRole("switch", {
+      name: "Apply updates from MediUX’s daily feed",
+    });
+    expect(consent).not.toBeChecked();
+    expect(calls(fake, "PATCH", path)).toHaveLength(0);
+    expect(view.getByRole("button", { name: "Check for updates" })).toBeEnabled();
+    expect(view.getByRole("button", { name: "Restore previous artwork" })).toBeEnabled();
+
+    fireEvent.click(consent);
+    expect(await view.findByText("Could not save feed consent.")).toBeVisible();
+    expect(consent).not.toBeChecked();
+    reject = false;
+    fireEvent.click(consent);
+    await waitFor(() => expect(consent).toBeChecked(), WAIT);
+    fireEvent.click(view.getByRole("button", { name: "Back to gallery" }));
+    fireEvent.click(view.getByRole("button", { name: /by RedHeadJedi/ }));
+    const reopened = view.getByRole("switch", { name: "Apply updates from MediUX’s daily feed" });
+    expect(reopened).toBeChecked();
+    fireEvent.click(reopened);
+    await waitFor(() => expect(reopened).not.toBeChecked(), WAIT);
+    expect(calls(fake, "PATCH", path).map((request) => request.body)).toEqual([
+      { feedUpdates: true },
+      { feedUpdates: true },
+      { feedUpdates: false },
+    ]);
+    expect(calls(fake, "POST", "/artwork/mediux/apply")).toHaveLength(0);
+    expect(calls(fake, "POST", path + "/sync")).toHaveLength(0);
+  });
+
+  it.each([false, undefined])(
+    "keeps applied sets with feedAvailable=%s manual",
+    async (available) => {
+      const { drawer } = await openTitleArtwork((method, path) => {
+        if (method === "GET" && path === "/artwork/mediux/applications") {
+          return [previousApplication(available)];
+        }
+      });
+      const view = within(drawer);
+      fireEvent.click(await view.findByRole("button", { name: /by RedHeadJedi/ }, WAIT));
+      expect(
+        view.queryByRole("switch", { name: "Apply updates from MediUX’s daily feed" }),
+      ).toBeNull();
+      expect(view.getByRole("button", { name: "Check for updates" })).toBeEnabled();
+      expect(view.getByRole("button", { name: "Restore previous artwork" })).toBeEnabled();
+    },
+  );
 
   it("shows the provider-specific unavailable state and retries the sets request", async () => {
     let searches = 0;

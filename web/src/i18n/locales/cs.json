@@ -2509,6 +2509,7 @@
   "m_04d37ab4000ad3": "Výstupy předchozích kroků",
   "m_04d391a616411a": "Databázový server odmítl připojení při spouštění obnovené zálohy.",
   "m_04d557936ddf3e": "Adresa, na které Ether hledá nová vydání. Prázdné pole použije oficiální kanál.",
+  "m_04d57d59424dc8": "Používat aktualizace z denního kanálu MediUX",
   "m_04d68ad225b78a": "Zobrazuje se jako knihovna filmů",
   "m_04d6da1f1afe82": "Ether obsahuje programy, které potřebuje. Cestu změňte, jen když jste nainstalovali vlastní kopii.",
   "m_04d734230171ae": "Živé vysílání nemůže mít volnější limit, než je obecný limit.",

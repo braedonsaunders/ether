@@ -267,6 +267,8 @@ export function createMediuxMock(resolve: (key: string) => Target | null) {
         autoSync: false,
         skipTitleOverlays: b.skipTitleOverlays,
         syncAvailable: p.syncAvailable,
+        feedAvailable: p.syncAvailable && p.set.setType !== "boxset" && chosen.length > 0,
+        feedUpdates: false,
         assets: chosen.map((a) => ({
           assetId: a.id,
           kind: a.kind,
@@ -293,7 +295,10 @@ export function createMediuxMock(resolve: (key: string) => Target | null) {
       const app = applications.get(decodeURIComponent(m[1]!));
       if (!app) return err(404, "not_found", "No such application");
       if (method === "PATCH" && !m[2]) {
-        const b = body as { skipTitleOverlays?: boolean };
+        const b = body as { feedUpdates?: boolean; skipTitleOverlays?: boolean };
+        if (b.feedUpdates && !app.feedAvailable)
+          return err(400, "invalid_input", "Feed updates aren't available for this set.");
+        if (b.feedUpdates !== undefined) app.feedUpdates = b.feedUpdates;
         if (b.skipTitleOverlays !== undefined) app.skipTitleOverlays = b.skipTitleOverlays;
         return { status: 200, body: { application: app } };
       }
@@ -313,6 +318,10 @@ export function createMediuxMock(resolve: (key: string) => Target | null) {
           }
         }
         if (!ids.length) app.autoSync = false;
+        if (!app.assets.some((asset) => asset.status === "applied")) {
+          app.feedAvailable = false;
+          app.feedUpdates = false;
+        }
         // Fully restored records stay, with nothing left to sync.
         if (app.assets.every((a) => a.status === "reverted")) {
           app.autoSync = false;

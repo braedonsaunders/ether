@@ -88,6 +88,8 @@ export type MediuxApplication = {
   autoSync: boolean;
   skipTitleOverlays: boolean;
   syncAvailable: boolean;
+  feedAvailable?: boolean;
+  feedUpdates?: boolean;
   assets: {
     assetId: string;
     kind: MediuxAssetKind;
@@ -184,7 +186,7 @@ export const mediuxApi = {
       `${BASE}/applications?targetKey=${encodeURIComponent(targetKey)}`,
       { signal },
     ),
-  update: (id: string, body: { autoSync?: boolean; skipTitleOverlays?: boolean }) =>
+  update: (id: string, body: { feedUpdates?: boolean; skipTitleOverlays?: boolean }) =>
     apiFetch<{ application: MediuxApplication }>(`${BASE}/applications/${encodeURIComponent(id)}`, {
       ...json(body),
       method: "PATCH",

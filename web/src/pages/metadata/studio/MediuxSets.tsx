@@ -244,7 +244,7 @@ export function MediuxSets({
   const [cursor, setCursor] = useState<string | null>(null);
   const [loadingMore, setLoadingMore] = useState(false);
   const [expanded, setExpanded] = useState<Expanded | null>(null);
-  const [busy, setBusy] = useState<null | "apply" | "revert" | "sync">(null);
+  const [busy, setBusy] = useState<null | "apply" | "revert" | "sync" | "feed">(null);
   const [actionError, setActionError] = useState<unknown>(null);
   const [notice, setNotice] = useState<{ message: string; detail?: string } | null>(null);
   const [conflicts, setConflicts] = useState<MediuxConflict[]>([]);
@@ -589,6 +589,31 @@ export function MediuxSets({
     }
   };
 
+  const updateFeed = async (feedUpdates: boolean) => {
+    if (!expanded || !expandedApp?.feedAvailable || apps.loading || busy) return;
+    setBusy("feed");
+    setActionError(null);
+    try {
+      const { application } = await mediuxApi.update(expandedApp.id, { feedUpdates });
+      if (openKey.current !== expanded.key) return;
+      apps.setData((previous) =>
+        (previous ?? []).map((app) =>
+          app.id === application.id
+            ? {
+                ...app,
+                feedAvailable: application.feedAvailable,
+                feedUpdates: application.feedUpdates,
+              }
+            : app,
+        ),
+      );
+    } catch (e) {
+      if (openKey.current === expanded.key) setActionError(e);
+    } finally {
+      setBusy(null);
+    }
+  };
+
   const posterOnly = new Set<string>();
   const galleryCards = cards.flatMap((card) => {
     const key = cardKey(card);
@@ -870,6 +895,7 @@ export function MediuxSets({
             app={expandedApp}
             conflicts={conflicts}
             busy={busy != null}
+            applicationsLoading={apps.loading}
             onRetry={() => {
               setExpanded({ ...expanded, error: null, loading: true });
               loadPreview(
@@ -882,6 +908,7 @@ export function MediuxSets({
             }}
             onSelect={(selected) => setExpanded((cur) => (cur ? { ...cur, selected } : cur))}
             onSkipTitles={(skip) => void updateApp(skip)}
+            onFeedUpdates={(on) => void updateFeed(on)}
             onRevertAsset={(id) => void revert([id])}
             onApplyOnly={(id) => void apply([id])}
           />
@@ -963,9 +990,11 @@ function SetDetail({
   app,
   conflicts,
   busy,
+  applicationsLoading,
   onRetry,
   onSelect,
   onSkipTitles,
+  onFeedUpdates,
   onRevertAsset,
   onApplyOnly,
 }: {
@@ -974,9 +1003,11 @@ function SetDetail({
   app: MediuxApplication | undefined;
   conflicts: MediuxConflict[];
   busy: boolean;
+  applicationsLoading: boolean;
   onRetry: () => void;
   onSelect: (selected: Set<string>) => void;
   onSkipTitles: (on: boolean) => void;
+  onFeedUpdates: (on: boolean) => void;
   onRevertAsset: (assetId: string) => void;
   onApplyOnly: (assetId: string) => void;
 }) {
@@ -1003,6 +1034,20 @@ function SetDetail({
         </div>
         {app ? <Badge variant="success">{t("Applied")}</Badge> : null}
       </header>
+
+      {app?.feedAvailable ? (
+        <div className="flex items-center justify-between gap-3 rounded-lg border border-border px-3 py-2 text-sm">
+          <label htmlFor={`${headingId}-feed`} className="cursor-pointer">
+            {t("Apply updates from MediUX’s daily feed")}
+          </label>
+          <Switch
+            id={`${headingId}-feed`}
+            checked={app.feedUpdates === true}
+            disabled={busy || applicationsLoading}
+            onChange={(event) => onFeedUpdates(event.currentTarget.checked)}
+          />
+        </div>
+      ) : null}
 
       {state.error ? <MediuxLoadError error={state.error} onRetry={onRetry} /> : null}
       {state.loading && !preview ? (
