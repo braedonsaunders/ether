@@ -1,6 +1,7 @@
 package livetv
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -417,6 +418,10 @@ func (p *providerBroadcastPlanner) screen(time.Time) broadcastPlan {
 func (s *Service) screenPlan(c Channel, runner transcode.ContinuousRunner, format transcode.RawFormat) broadcastPlan {
 	return s.signalPlan(c, "reconnecting", "", format)
 }
+
+// errUHDStart marks a tune that was starting a new 4K output.
+var errUHDStart = errors.New("live TV: 4K channel did not start")
+
 func (s *Service) startBroadcast(ctx context.Context, ss *session) error {
 	return s.startBroadcastWithRelaySeed(ctx, ss, nil)
 }
@@ -426,6 +431,12 @@ func (s *Service) startBroadcastWithRelaySeed(ctx context.Context, ss *session, 
 		return err
 	}
 	failed, err := s.startBroadcastAttempt(ctx, ss, nil, relaySeed)
+	if errors.Is(err, errUHDStart) && ss.live(ctx) == nil {
+		// Whatever went wrong with 4K, the channel still starts.
+		s.uhdFailed.Store(true)
+		s.sessionLog(ss).Warn("4K channel could not start; using 1080p until the server restarts", "reason", err)
+		failed, err = s.startBroadcastAttempt(ctx, ss, nil, relaySeed)
+	}
 	if failed != nil && ss.live(ctx) == nil {
 		s.sessionLog(ss).Info("live broadcast retrying cold", "reason", err)
 		_, err = s.startBroadcastAttempt(ctx, ss, failed, relaySeed)
@@ -433,7 +444,7 @@ func (s *Service) startBroadcastWithRelaySeed(ctx context.Context, ss *session, 
 	return err
 }
 
-func (s *Service) startBroadcastAttempt(ctx context.Context, ss *session, failed *broadcast, relaySeed **steadyLink) (*broadcast, error) {
+func (s *Service) startBroadcastAttempt(ctx context.Context, ss *session, failed *broadcast, relaySeed **steadyLink) (_ *broadcast, startErr error) {
 	ss.mu.Lock()
 	c, user, caps, refused := ss.info.Channel, ss.user, ss.caps, ss.steadyRefused
 	initialTune, copyFirst := !ss.ready, ss.copyFirst
@@ -510,7 +521,18 @@ func (s *Service) startBroadcastAttempt(ctx context.Context, ss *session, failed
 		outputHeight, bitrate = steadyRendition(format, full, caps)
 	} else {
 		started = sync.OnceFunc(s.lockLibraryStart(key))
-		picture, format = s.libraryPictureFor(key)
+		uhd := s.playsUHDChannel(caps)
+		picture, format = s.libraryPictureFor(key, uhd)
+		if picture.height > 1080 && picture.grant != nil {
+			defer func() {
+				if startErr != nil {
+					startErr = fmt.Errorf("%w: %w", errUHDStart, startErr)
+				}
+			}()
+		}
+		if picture.height > 1080 && !uhd {
+			caps.MaxHeight = min(cmp.Or(caps.MaxHeight, 1080), 1080) // shares a smaller picture
+		}
 		step := picture.ladder().step(caps)
 		outputHeight, bitrate = step.height, step.kbps
 		base := picture.baseline().ladder().step(caps)
@@ -728,7 +750,7 @@ func (s *Service) launchBroadcast(ctx context.Context, ss *session, l broadcastL
 	decision.Kind = core.DecisionTranscode
 	decision.VideoCopy = false
 	decision.AudioCopy = false
-	decision.VideoCodec = "h264"
+	decision.VideoCodec = pictureCodec(outputHeight)
 	decision.AudioCodec = "aac"
 	decision.AudioChannels = 2
 	decision.AudioSampleRate = 48000
@@ -740,7 +762,7 @@ func (s *Service) launchBroadcast(ctx context.Context, ss *session, l broadcastL
 	decision.BitrateKbps = bitrate
 	decision.Container = container
 
-	info := core.MediaInfo{Container: container, Streams: []core.StreamInfo{{Index: 0, Type: "video", Codec: "h264", Profile: "High", Width: outputHeight * 16 / 9, Height: outputHeight, FrameRate: rate}, {Index: 1, Type: "audio", Codec: "aac", Channels: 2, SampleRate: 48000}}}
+	info := core.MediaInfo{Container: container, Streams: []core.StreamInfo{{Index: 0, Type: "video", Codec: pictureCodec(outputHeight), Profile: pictureProfile(outputHeight), Width: outputHeight * 16 / 9, Height: outputHeight, FrameRate: rate}, {Index: 1, Type: "audio", Codec: "aac", Channels: 2, SampleRate: 48000}}}
 	// Resolve a shared catalogue source as the owner, then enforce every viewer's
 	// channel/title policy again at playlist and segment boundaries.
 	inputUser := user

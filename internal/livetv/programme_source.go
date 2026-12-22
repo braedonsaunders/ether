@@ -273,6 +273,9 @@ func (p *scheduleBroadcastPlanner) openBestCopy(parent context.Context, c Channe
 	defer cancel()
 	caps := p.programmeCaps()
 	caps.BroadcastPreloadSource = true
+	if p.format.Height > 1080 {
+		caps.BroadcastSourceMaxHeight = 2160
+	}
 	result := p.openProgrammeCandidate(ctx, parent, c, programme, programme, plan, plannedAt, caps, false)
 	if result.err != nil {
 		p.s.o.Logger.Info("library channel uses the ordinary copy", "channel", c.ID, "programme", programme.ID, "reason", result.err)
@@ -305,6 +308,42 @@ func (p *scheduleBroadcastPlanner) airProgrammeSource(parent context.Context, pr
 		sourceOffset: winner.candidate.sourceOffset,
 	}, policy: p.s.programmePolicy(parent, winner.candidate), Decoder: winner.decoder, wallStart: winner.sourceWall, format: p.format, overlays: p.prepareProgrammeOverlays(parent, programme, winner.info.Chapters)}
 	return d, winner.release, nil
+}
+
+// startProgrammeDecoder opens a source up to its first picture. A 4K channel
+// decodes and converts on the graphics card; if that does not work for this
+// file it uses the processor, and then, for an SDR file, the ordinary decoder.
+func (p *scheduleBroadcastPlanner) startProgrammeDecoder(ctx, life context.Context, request transcode.DecoderRequest) (transcode.Decoder, transcode.RawFrame, error) {
+	open := func(request transcode.DecoderRequest) (transcode.Decoder, transcode.RawFrame, error) {
+		decoder, err := p.runner.StartDecoder(life, request)
+		if err != nil {
+			return nil, transcode.RawFrame{}, err
+		}
+		first, err := decoder.Next(ctx)
+		if err == nil && !validRawFrame(p.format, first) {
+			err = fmt.Errorf("programme decoder returned an invalid first picture")
+		}
+		if err != nil {
+			decoder.Close()
+			return nil, transcode.RawFrame{}, err
+		}
+		return decoder, first, nil
+	}
+	if p.format.Height <= 1080 || request.InputVideo == nil {
+		return open(request)
+	}
+	request.Convert = true
+	decoder, first, err := open(request)
+	if err == nil || ctx.Err() != nil {
+		return decoder, first, err
+	}
+	p.broadcastLogger().Warn("4K channel source could not use the graphics card", "reason", err)
+	request.SoftwareDecode = true
+	if decoder, first, err = open(request); err == nil || ctx.Err() != nil || request.InputVideo.ColorTransfer == "smpte2084" || request.InputVideo.ColorTransfer == "arib-std-b67" {
+		return decoder, first, err
+	}
+	request.Convert = false
+	return open(request)
 }
 
 func (p *scheduleBroadcastPlanner) openProgrammeCandidate(ctx, parent context.Context, c Channel, programme, candidate Programme, plan broadcastPlan, plannedAt []time.Time, caps core.ClientCaps, recovering bool) (result programmeSourceResult) {
@@ -429,16 +468,9 @@ func (p *scheduleBroadcastPlanner) openProgrammeCandidate(ctx, parent context.Co
 		return
 	}
 	audio := p.s.programmeAudioTrack(ctx, &p.user, info, candidate.Item.Key)
-	result.decoder, result.err = p.runner.StartDecoder(life, transcode.DecoderRequest{SessionID: group + "-" + candidate.ID + "-" + strconv.FormatUint(uint64(candidate.Item.Key), 10), InputURL: input, Offset: trim, Seeked: seeked, Format: p.format, AudioIndex: audio})
+	var first transcode.RawFrame
+	result.decoder, first, result.err = p.startProgrammeDecoder(ctx, life, transcode.DecoderRequest{SessionID: group + "-" + candidate.ID + "-" + strconv.FormatUint(uint64(candidate.Item.Key), 10), InputURL: input, Offset: trim, Seeked: seeked, Format: p.format, AudioIndex: audio, InputVideo: info.Video()})
 	if result.err != nil {
-		return
-	}
-	first, err := result.decoder.Next(ctx)
-	if err == nil && !validRawFrame(p.format, first) {
-		err = fmt.Errorf("programme decoder returned an invalid first picture")
-	}
-	if err != nil {
-		result.err = err
 		return
 	}
 	result.decoder = &primedProgrammeDecoder{Decoder: result.decoder, first: &first}

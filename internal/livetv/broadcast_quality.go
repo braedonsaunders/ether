@@ -48,6 +48,9 @@ const (
 func (p libraryPicture) ladder() pictureLadder {
 	full := pictureStep{height: p.height, kbps: p.kbps, optional: p.upgraded}
 	l := pictureLadder{full: full, busy: pictureStep{height: p.height, kbps: max(2000, p.kbps*5/8), faster: true}}
+	if full.height > 1080 {
+		l.smaller = append(l.smaller, pictureStep{height: 1080, kbps: 8000}, pictureStep{height: 1080, kbps: 6000})
+	}
 	for _, s := range []pictureStep{{height: 720, kbps: 5000}, {height: 720, kbps: 3000}, {height: 720, kbps: 2000}, {height: 480, kbps: 1000}} {
 		if s.height <= full.height && s.kbps < full.kbps {
 			l.smaller = append(l.smaller, s)
@@ -83,7 +86,7 @@ func (b *broadcast) channelWork(step pictureStep) transcode.ChannelWork {
 	if step.optional {
 		kind = transcode.ChannelWorkOptional
 	}
-	return transcode.ChannelWork{Kind: kind, Codec: "h264", Height: step.height, WorkingHeight: b.format.Height, FPSNum: b.format.FPSNum, FPSDen: b.format.FPSDen}
+	return transcode.ChannelWork{Kind: kind, Codec: pictureCodec(step.height), Height: step.height, WorkingHeight: b.format.Height, FPSNum: b.format.FPSNum, FPSDen: b.format.FPSDen}
 }
 
 // stepChange is one requested step. done closes once it applied or failed.

@@ -7,6 +7,8 @@ import "github.com/braedonsaunders/ether/internal/hoststat"
 // the server itself.
 const continuousHostShare = 0.6
 
+func cpuCoresAllowed() float64 { return hoststat.CPUAllowance().Cores }
+
 // ContinuousBudgetKnown reports whether every CPU limit behind ContinuousBudget
 // could be read. Optional work must not be sized by a partial reading.
 func (m *Manager) ContinuousBudgetKnown() bool { return hoststat.CPUAllowance().Complete }

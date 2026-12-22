@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -164,3 +165,32 @@ func TestImplausiblyCheapChannelKeepsTheModel(t *testing.T) {
 		t.Fatalf("a believable measurement was ignored: %v", got)
 	}
 }
+
+// A 4K pipeline that cannot run here must leave the 1080p result alone: this is
+// the first NVIDIA run, where the picture could not be brought back from the card.
+func TestFailedUHDCheckKeepsSmallerPictures(t *testing.T) {
+	m, _, _ := ledgerManager(16)
+	m.log = slog.New(slog.DiscardHandler)
+	measured := ChannelCapability{Cores: 16, Tiers: []ChannelTier{{Codec: "h264", Height: 1080, Backend: AccelNVENC, Speed: 5.6, Cores: 0.3}}}
+	m.runner = failingRunner{errors.New("hwdownload: Input frame is not the in the configured hwframe context")}
+	m.state.Store(emptyHardwareState)
+	if _, err := m.measureUHD(t.Context(), t.TempDir(), measured); err == nil {
+		t.Fatal("a failing 4K pipeline passed")
+	}
+	if verdict, _ := measured.Judge("h264", 1080); verdict != ChannelFast {
+		t.Fatal("1080p was lost with 4K")
+	}
+	if verdict, _ := measured.Judge("hevc", 2160); verdict == ChannelFast {
+		t.Fatal("4K without a result counts as fast")
+	}
+	slow := measured
+	slow.Tiers = []ChannelTier{{Codec: "h264", Height: 1080, Backend: AccelQSV, Speed: 1.7}}
+	if _, err := m.measureUHD(t.Context(), t.TempDir(), slow); err == nil || !strings.Contains(err.Error(), "1.7x") {
+		t.Fatalf("tried 4K where 1080p runs at 1.7x: %v", err)
+	}
+}
+
+type failingRunner struct{ err error }
+
+func (r failingRunner) Run(context.Context, Command) error { return r.err }
+func (r failingRunner) Start(Command) (Process, error)     { return nil, r.err }

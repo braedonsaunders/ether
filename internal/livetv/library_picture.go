@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"slices"
 	"sync"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/transcode"
@@ -85,7 +86,7 @@ func pictureReason(limit core.ChannelPictureLimit, height int) string {
 
 // newLibraryPicture chooses the picture of a channel that is about to start. It
 // reads this server's stored channel check and never starts or waits for one.
-func (s *Service) newLibraryPicture(upgrades bool) libraryPicture {
+func (s *Service) newLibraryPicture(upgrades, uhd bool) libraryPicture {
 	hw := core.HWAccel{}
 	if tc := s.transcoder(); tc != nil {
 		hw = tc.HWAccel()
@@ -124,9 +125,11 @@ func (s *Service) newLibraryPicture(upgrades bool) libraryPicture {
 			}
 			return p
 		}
+		if s.uhdLibraryPicture(&p, measured, uhd) {
+			return p
+		}
 		p.height, p.kbps, p.upgraded = 1080, steadyBitrateFloor(1080), true
 		p.quickStart = !p.hardware && speed >= 2
-		p.limit, p.reason = core.ChannelPictureUntested, pictureReason(core.ChannelPictureUntested, 0)
 		return p
 	}
 	if verdict == transcode.ChannelSlow && !p.hardware {
@@ -138,6 +141,72 @@ func (s *Service) newLibraryPicture(upgrades bool) libraryPicture {
 		}
 	}
 	return p
+}
+
+// uhdKbps is a 4K channel's bitrate ceiling, sound included.
+const uhdKbps = 20000
+
+// pictureCodec is the codec a picture height is sent in. 4K is HEVC only; every
+// smaller picture stays H.264, which every app plays.
+func pictureCodec(height int) string {
+	if height > 1080 {
+		return "hevc"
+	}
+	return "h264"
+}
+
+func pictureProfile(height int) string {
+	if height > 1080 {
+		return "Main"
+	}
+	return "High"
+}
+
+// uhdLibraryPicture makes p a 4K picture when this server's check passed, there
+// is room for it now, and the viewer who starts the channel can play it. It
+// also explains a picture that stays at 1080p. p holds a 1080p reservation.
+func (s *Service) uhdLibraryPicture(p *libraryPicture, measured transcode.ChannelCapability, viewer bool) bool {
+	verdict, _ := measured.Judge("hevc", 2160)
+	p.limit = core.ChannelPictureGraphics
+	if !p.hardware {
+		p.limit = core.ChannelPictureProcessor
+	}
+	p.reason = pictureReason(p.limit, 0)
+	if verdict != transcode.ChannelFast {
+		return false
+	}
+	p.limit, p.reason = core.ChannelPictureNextStart, pictureReason(core.ChannelPictureNextStart, 0)
+	if !viewer || s.uhdFailed.Load() {
+		return false
+	}
+	full := *p
+	if !s.reserveLibraryPicture(&full, 2160) {
+		return false
+	}
+	p.grant.Release()
+	full.height, full.kbps, full.upgraded = 2160, uhdKbps, true
+	full.limit, full.reason = core.ChannelPictureUnlimited, pictureReason(core.ChannelPictureUnlimited, 0)
+	*p = full
+	return true
+}
+
+// playsUHDChannel asks the movie decision whether this app plays the 4K
+// picture a channel sends, untouched.
+func (s *Service) playsUHDChannel(caps core.ClientCaps) bool {
+	tc := s.transcoder()
+	if tc == nil || caps.GuidePreview || caps.MaxHeight > 0 && caps.MaxHeight < 2160 || caps.MaxBitrateKbps > 0 && caps.MaxBitrateKbps < uhdKbps {
+		return false
+	}
+	container := "mpegts"
+	if broadcastUsesFMP4(caps) {
+		container = "mp4"
+	}
+	picture := core.MediaInfo{Container: container, BitrateKbps: uhdKbps, Duration: time.Hour, Streams: []core.StreamInfo{
+		{Index: 0, Type: "video", Codec: "hevc", Profile: "Main", Level: 150, BitDepth: 8, PixelFormat: "yuv420p", Width: 3840, Height: 2160, FrameRate: 30, BitrateKbps: uhdKbps - 192,
+			ColorTransfer: "bt709", ColorPrimaries: "bt709", ColorSpace: "bt709"},
+		{Index: 1, Type: "audio", Codec: "aac", Channels: 2, SampleRate: 48000, BitrateKbps: 128}}}
+	d := tc.Decide(picture, caps, core.DecideOptions{AudioStream: 1, SubtitleStream: -1})
+	return d.Kind == core.DecisionDirectPlay || d.VideoCopy
 }
 
 // pictureSpeed says what the channel check measured.
@@ -154,7 +223,7 @@ func (s *Service) reserveLibraryPicture(p *libraryPicture, height int) bool {
 	if !ok {
 		return false
 	}
-	grant, err := source.ReserveChannelWork(transcode.ChannelWork{Kind: transcode.ChannelWorkOptional, Codec: "h264", Height: height, WorkingHeight: height, FPSNum: 30, FPSDen: 1})
+	grant, err := source.ReserveChannelWork(transcode.ChannelWork{Kind: transcode.ChannelWorkOptional, Codec: pictureCodec(height), Height: height, WorkingHeight: height, FPSNum: 30, FPSDen: 1})
 	if err != nil {
 		return false
 	}
@@ -207,13 +276,13 @@ type libraryStart struct {
 // libraryPictureFor is the picture of the running output for key, or of a new
 // one. A new picture's reservation belongs to the caller; a running one's stays
 // with its output.
-func (s *Service) libraryPictureFor(key broadcastKey) (libraryPicture, transcode.RawFormat) {
+func (s *Service) libraryPictureFor(key broadcastKey, uhd bool) (libraryPicture, transcode.RawFormat) {
 	if running := s.broadcasts.running(key); running != nil && running.picture.height > 0 {
 		p := running.picture
 		p.grant = nil
 		return p, running.format
 	}
-	p := s.newLibraryPicture(libraryUpgradesReady)
+	p := s.newLibraryPicture(libraryUpgradesReady, uhd)
 	return p, s.libraryFormat(p)
 }
 

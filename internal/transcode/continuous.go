@@ -48,6 +48,10 @@ type DecoderRequest struct {
 	InputHeaders http.Header
 	Format       RawFormat // decoder scales, frame-rate converts and resamples to this
 	Offset       time.Duration
+	// Convert selects the library path for sources beyond the ordinary channel
+	// limit: hardware decoding, HDR to SDR and an undistorted picture. It needs
+	// InputVideo. SoftwareDecode keeps such a source off the GPU.
+	Convert, SoftwareDecode bool
 	// Seeked marks a trusted indexed projection already starting at a keyframe.
 	// Offset is then a small forward trim, without another demuxer seek.
 	Seeked bool
@@ -102,6 +106,9 @@ type EncoderRequest struct {
 	Decision        core.Decision   // output codec, size, bitrate, audio; fixed for life; HW from HWAccel
 	ClientCaps      core.ClientCaps // viewer limits used for optional RTX VSR upscale headroom
 	SegmentDuration time.Duration   // 4 s; keyframe exactly at every segment start
+	// Route pins the encoder to one backend ("cpu", "nvenc", ...) with no
+	// fallback, for measurements. Empty chooses as usual.
+	Route string
 	// Grant is the reservation this encoder runs under, or nil to take an
 	// ordinary viewer slot. The caller releases it after Close.
 	Grant         *ChannelGrant

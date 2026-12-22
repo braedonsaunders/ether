@@ -21,7 +21,7 @@ const ChannelSpeedNeeded = 1.4
 
 // channelCheckVersion changes when the measured pipeline does, so a stored
 // result is measured again after an update.
-const channelCheckVersion = 1
+const channelCheckVersion = 2
 
 // channelCheckFormat changes when the stored result's layout does.
 const channelCheckFormat = 1
@@ -333,7 +333,53 @@ func (m *Manager) measureChannelsOnce(ctx context.Context) (ChannelCapability, e
 		}
 		result.Tiers = append(result.Tiers, tier)
 	}
+	if tier, err := m.measureUHD(ctx, dir, result); err == nil {
+		result.Tiers = append(result.Tiers, tier)
+	} else if ctx.Err() == nil {
+		m.log.Info("this server keeps its channels at 1080p", "reason", err)
+	}
 	return result, nil
+}
+
+const (
+	// uhdNeeds1080 is the 1080p speed below which 4K, with four times the
+	// pixels, is not worth trying.
+	uhdNeeds1080 = 3
+	// uhdMemory leaves room for the raw 4K pictures between the processes.
+	uhdMemory = 4 << 30
+)
+
+// measureUHD times a 4K channel from a 4K HDR film: decoding, conversion to
+// SDR, both raw copies and HEVC. Its failure says nothing about smaller pictures.
+func (m *Manager) measureUHD(ctx context.Context, dir string, measured ChannelCapability) (ChannelTier, error) {
+	full, _ := measured.Tier("h264", 1080)
+	switch {
+	case full.Speed < uhdNeeds1080:
+		return ChannelTier{}, fmt.Errorf("1080p runs at %.1fx", full.Speed)
+	case hoststat.OptionalMemoryLimit() < uhdMemory:
+		return ChannelTier{}, errors.New("not enough memory for raw 4K pictures")
+	}
+	clip := filepath.Join(dir, "uhd.mkv")
+	run, cancel := context.WithTimeout(ctx, 3*time.Minute)
+	defer cancel()
+	if err := m.runner.Run(run, Command{Path: m.hardware().ffmpeg, Background: true, channelWork: true, Args: []string{"-v", "error", "-nostdin", "-y",
+		"-f", "lavfi", "-i", "testsrc2=size=3840x2160:rate=24000/1001,scroll=h=0.002:v=0.001,noise=alls=3:allf=t+u",
+		"-f", "lavfi", "-i", "sine=f=440:r=48000", "-t", "3", "-c:v", "libx265", "-preset", "ultrafast", "-b:v", "30M", "-g", "48", "-pix_fmt", "yuv420p10le",
+		"-color_primaries", "bt2020", "-color_trc", "smpte2084", "-colorspace", "bt2020nc",
+		"-x265-params", "log-level=error:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc", "-c:a", "aac", "-ac", "2", clip}}); err != nil {
+		return ChannelTier{}, fmt.Errorf("4K test clip: %w", err)
+	}
+	var best ChannelTier
+	for range 3 {
+		tier, err := m.measureChannelTier(ctx, clip, "hevc", 2160)
+		if err != nil {
+			return ChannelTier{}, err
+		}
+		if tier.Speed > best.Speed {
+			best = tier
+		}
+	}
+	return best, nil
 }
 
 // measureChannelTier runs one channel as fast as it goes for about a second.
@@ -346,7 +392,13 @@ func (m *Manager) measureChannelTier(ctx context.Context, clip, codec string, he
 	}
 	f := RawFormat{Width: height * 16 / 9, Height: height, FPSNum: 30, FPSDen: 1, SampleRate: 48000, Channels: 2, PixelFormat: pixels}
 	id := "channel-check-" + strconv.Itoa(height)
-	dec, err := m.StartDecoder(ctx, DecoderRequest{SessionID: id, InputURL: clip, Format: f, Loop: true})
+	request := DecoderRequest{SessionID: id, InputURL: clip, Format: f, Loop: true}
+	if height > 1080 {
+		request.Convert = true
+		request.InputVideo = &core.StreamInfo{Type: "video", Codec: "hevc", Profile: "Main 10", Width: 3840, Height: 2160, PixelFormat: "yuv420p10le", BitDepth: 10,
+			ColorTransfer: "smpte2084", ColorPrimaries: "bt2020", ColorSpace: "bt2020nc", FrameRate: 24000.0 / 1001}
+	}
+	dec, err := m.StartDecoder(ctx, request)
 	if err != nil {
 		return ChannelTier{}, err
 	}
@@ -355,7 +407,7 @@ func (m *Manager) measureChannelTier(ctx context.Context, clip, codec string, he
 	grant := &ChannelGrant{m: m, yield: make(chan struct{}), slot: &transcodeSlot{}}
 	enc, err := m.StartEncoder(ctx, EncoderRequest{SessionID: id, Source: f, Grant: grant, SegmentDuration: 2 * time.Second,
 		Decision: core.Decision{Kind: core.DecisionTranscode, VideoCodec: codec, AudioCodec: "aac", MaxHeight: height,
-			BitrateKbps: map[int]int{720: 5000, 1080: 8000}[height], AudioChannels: 2, AudioSampleRate: 48000}})
+			BitrateKbps: map[int]int{720: 5000, 1080: 8000, 2160: 20000}[height], AudioChannels: 2, AudioSampleRate: 48000}})
 	if err != nil {
 		return ChannelTier{}, err
 	}

@@ -573,6 +573,10 @@ func (e *continuousEncoder) startOrdinaryChild(startSeq, startTick, tsOffsetTick
 		if candidate != emptyHardwareState && (!hardware || e.forceCPU || e.gpuFailover.failed[routeFor(accel)]) {
 			continue
 		}
+		if e.req.Route != "" && !pinnedEncoder(e.req.Route, enc, hardware, e.req.Decision.VideoCodec) {
+			err = fmt.Errorf("transcode: %s cannot encode %s here", e.req.Route, e.req.Decision.VideoCodec)
+			continue
+		}
 		runHW := candidate
 		if candidate == emptyHardwareState {
 			runHW = hw

@@ -25,7 +25,8 @@ type decoderBuffer struct {
 }
 
 type continuousDecoder struct {
-	took func() // notes that playout took a picture
+	libraryRoute string // decoder used by the library conversion path
+	took         func() // notes that playout took a picture
 	*continuousProcess
 	frames            chan RawFrame
 	readErr           error
@@ -140,6 +141,14 @@ func (m *Manager) startRawDecoderFor(st *hardwareState, ctx context.Context, r D
 	if st == nil {
 		st = m.hardware()
 	}
+	var library *libraryDecode
+	if r.Convert && !r.Live {
+		plan, err := planLibraryDecode(st, r)
+		if err != nil {
+			return nil, err
+		}
+		library = &plan
+	}
 	sockets := make([]*rawSocket, 0, 2)
 	for range 2 {
 		s, e := newRawSocket()
@@ -160,12 +169,15 @@ func (m *Manager) startRawDecoderFor(st *hardwareState, ctx context.Context, r D
 		}
 	}()
 	f := r.Format
-	args := m.continuousDecoderArgsFor(st, r, u, hardware, sockets[0].url(), sockets[1].url())
+	args := m.continuousDecoderArgsFor(st, r, u, hardware, library, sockets[0].url(), sockets[1].url())
 	// One stamp per picture, parsed from showinfo. ffmpeg's filter thread runs
 	// ahead of the sockets by its own queues, so stamps may lead pictures by
 	// dozens; the queue holds far more than that.
 	pts := make(chan time.Duration, 4096)
 	d := &continuousDecoder{videoRoute: core.HWAccel{Name: AccelNone}}
+	if library != nil {
+		d.libraryRoute = library.route
+	}
 	if len(hardware.input) > 0 {
 		d.hardwareFault = make(chan struct{})
 		d.videoRoute = st.hw
@@ -377,10 +389,10 @@ func (d *continuousDecoder) unsupportedHardwareDecode() bool {
 }
 
 func (m *Manager) continuousDecoderArgs(r DecoderRequest, u *url.URL, hardware liveDecodeGraph, videoURL, audioURL string) []string {
-	return m.continuousDecoderArgsFor(m.hardware(), r, u, hardware, videoURL, audioURL)
+	return m.continuousDecoderArgsFor(m.hardware(), r, u, hardware, nil, videoURL, audioURL)
 }
 
-func (m *Manager) continuousDecoderArgsFor(st *hardwareState, r DecoderRequest, u *url.URL, hardware liveDecodeGraph, videoURL, audioURL string) []string {
+func (m *Manager) continuousDecoderArgsFor(st *hardwareState, r DecoderRequest, u *url.URL, hardware liveDecodeGraph, library *libraryDecode, videoURL, audioURL string) []string {
 	if st == nil {
 		st = m.hardware()
 	}
@@ -391,7 +403,7 @@ func (m *Manager) continuousDecoderArgsFor(st *hardwareState, r DecoderRequest, 
 	// memory for the compositor; unsupported source codecs retain software decode.
 	if r.Live {
 		args = append(args, hardware.input...)
-	} else if st.hw.Name == AccelVideoToolbox {
+	} else if st.hw.Name == AccelVideoToolbox && library == nil {
 		args = append(args, "-hwaccel", "videotoolbox")
 	}
 	if r.Live {
@@ -406,7 +418,14 @@ func (m *Manager) continuousDecoderArgsFor(st *hardwareState, r DecoderRequest, 
 	if r.Seeked {
 		args = append(args, "-probesize", "262144", "-analyzeduration", "500000")
 	}
-	videoFilter := fmt.Sprintf("scale=%d:%d,fps=%d/%d,setsar=1,", f.Width, f.Height, f.FPSNum, f.FPSDen)
+	// Keep the film's shape: a wide or 4:3 source gets bars, never a stretch.
+	fitWidth, fitHeight := liveFit(f)
+	videoFilter := fmt.Sprintf("scale=w=%s:h=%s,setsar=1,%s:color=black,fps=%d/%d,", fitWidth, fitHeight, livePad("pad", f), f.FPSNum, f.FPSDen)
+	if library != nil {
+		var input []string
+		input, videoFilter = library.args(r)
+		args = append(args, input...)
+	}
 	if r.Live {
 		videoFilter = liveVideoJumps(f, liveForwardJump(r, u)) + liveDecoderVideoFilter(f, hardware) + ","
 	}
