@@ -53,7 +53,8 @@ func (s *Service) searchForKeep(ctx context.Context, t *core.Title, profile stri
 		if s.indexer != nil {
 			rows, incomplete = s.askForKeep(ctx, search)
 			rows = s.normalizeSearchResults(search, rows)
-			if incomplete == nil && !coverage.Incomplete() {
+			// One source's answer is not the title's.
+			if incomplete == nil && !coverage.Incomplete() && !core.OnlyOneIndexer(ctx) {
 				s.finishSearch(ctx, search, rows, gather)
 			}
 		}

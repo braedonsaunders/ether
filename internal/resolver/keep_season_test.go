@@ -21,12 +21,17 @@ import (
 type seasonIndex struct {
 	*keepIndex
 	asked  []core.SearchRequest
+	ended  int // searches told to be over and complete
 	answer func(context.Context, core.SearchRequest) ([]core.Release, error)
 }
 
 func (i *seasonIndex) Search(ctx context.Context, q core.SearchRequest) ([]core.Release, error) {
 	i.asked = append(i.asked, q)
 	return i.answer(ctx, q)
+}
+
+func (i *seasonIndex) FinishSearch(context.Context, core.SearchRequest, []core.Release, *core.SearchGather) {
+	i.ended++
 }
 
 func lanternEpisode(season, episode int) *core.Title {
@@ -361,6 +366,14 @@ func TestSeasonPickAsksItsSource(t *testing.T) {
 			t.Errorf("%s: asked %v, %v", name, asked, err)
 		}
 	}
+	// One source's answer is not told on as the title's: a plugin that is asked
+	// once for a title would miss the others.
+	if idx.ended != 0 {
+		t.Errorf("%d searches of one source counted as the title's", idx.ended)
+	}
+	if _, err := s.SearchForKeep(t.Context(), dated, "1080p"); err != nil || idx.ended != 1 {
+		t.Errorf("an ordinary search ended %d times, %v", idx.ended, err)
+	}
 	if _, err := s.ReviewSeasonForKeep(t.Context(), []core.KeepSeasonEpisode{{Title: lanternEpisode(2, 1), Profile: "1080p"}}); err != nil || len(asked) != 2 {
 		t.Errorf("a press asked %v, %v", asked, err)
 	}
@@ -412,7 +425,7 @@ func TestSeasonSearchLeavesPlaysNumbers(t *testing.T) {
 
 // Sources that refuse Keep for good leave a search of all of them complete.
 // For a picked release its own source is the only one asked, so its refusal is
-// no answer. A ranking that goes without something is no refusal.
+// no answer.
 func TestSeasonPickRefusedBySource(t *testing.T) {
 	dated := lanternEpisode(2, 1)
 	dated.Genres = []string{"Talk Show"}
