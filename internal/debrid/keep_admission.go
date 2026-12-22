@@ -1,9 +1,11 @@
 package debrid
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -11,6 +13,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/lane"
+	"github.com/braedonsaunders/ether/internal/newznab"
 	"github.com/braedonsaunders/ether/internal/releaseparse"
 )
 
@@ -414,7 +417,10 @@ func (s *Service) AcquireForKeep(ctx context.Context, providerID string, req Kee
 	if err := ctx.Err(); err != nil {
 		return rcpt, err // nothing reserved for an add that cannot run
 	}
-	base, download := keepPayload(rel, hash, req.Download)
+	base, download, err := keepPayload(rel, hash, req.Download)
+	if err != nil {
+		return rcpt, err
+	}
 	pace, _ := keepPaceFor(kind, req.Hinted)
 	if s.closing() {
 		return rcpt, errKeepClosed
@@ -426,7 +432,7 @@ func (s *Service) AcquireForKeep(ctx context.Context, providerID string, req Kee
 	t := newKeepTicket(providerID, rcpt.CredentialFP, hash, e.api, !download)
 	t.class, t.purpose, t.sw, t.recheck, t.waiting, t.beforeSend = class, req.Purpose, &s.keepAdds, req.Recheck, e.playWaiting, s.keepBeforeSend
 	t.authorize, t.authorizeSelect = req.Authorize, req.AuthorizeSelect
-	t.closing = s.closing
+	t.closing = s.keepEntryClosing(providerID, e)
 	parent := ctx
 	// Once admitted, the ticket decides the lane: the add is Keep work for
 	// the life of the ticket, whatever the caller's context does later (a
@@ -477,6 +483,16 @@ func (s *Service) AcquireForKeep(ctx context.Context, providerID string, req Kee
 	return rcpt, err
 }
 
+// keepEntryClosing is a Keep mutation's closing check on the account entry
+// e it was admitted on as providerID: the Service is closing, or providerID
+// no longer names e (disabled, removed or given other credentials, as an
+// UpdateConfig rebuilds it). Read again at the last check, after the
+// mutation's database work, so an account changed while that waited sends
+// nothing. The add and the selection resume use it alike.
+func (s *Service) keepEntryClosing(providerID string, e *entry) func() bool {
+	return func() bool { return s.closing() || s.entryByID(providerID) != e }
+}
+
 // keepSettleTimeout bounds a Keep add's settlement writes.
 const keepSettleTimeout = 5 * time.Second
 
@@ -484,15 +500,77 @@ const keepSettleTimeout = 5 * time.Second
 // so by the release or by any source this process saw it from) is sent
 // unattended only as a bare info hash and only where it is already cached:
 // no tracker data is copied and nothing is downloaded.
-func keepPayload(rel core.Release, hash string, download bool) (Payload, bool) {
-	base := Payload{Key: payloadKey(rel), ReleaseID: rel.ID, InfoHash: hash, Magnet: rel.TorrentMagnet(), torrentData: rel.TorrentData(), Private: rel.Private || core.PrivateHashSeen(hash), Target: rel.Target, Release: rel.Name}
+//
+// What it sends is only what it verified to be the content Keep
+// authorized. A magnet is never sent as given: Keep sends one it builds
+// from the verified hash (the only topic) and the given magnet's name and
+// trackers. A magnet that reads strictly must name hash in a v1 topic and
+// no other content in any (xt or numbered xt.N, any key case, duplicates
+// included); one that does not read strictly gives nothing but the hash.
+// A torrent file is sent as the bytes whose info dictionary was checked
+// to be hash, and only when it is one canonical bencoded dictionary
+// (keepCanonicalTorrent); any other file gives nothing but the hash. A
+// private release never sends its file. A release whose source is other content (one hash and
+// another magnet from an indexer) or cannot be read is refused for Keep,
+// before anything is reserved, authorized or sent.
+func keepPayload(rel core.Release, hash string, download bool) (Payload, bool, error) {
+	base := Payload{Key: payloadKey(rel), ReleaseID: rel.ID, InfoHash: hash, Private: rel.Private || core.PrivateHashSeen(hash), Target: rel.Target, Release: rel.Name}
+	magnet, data := rel.TorrentMagnet(), bytes.Clone(rel.TorrentData())
 	if base.Private {
-		base.Magnet, base.torrentData, download = "", nil, false
+		magnet, data, download = "", nil, false
 	}
-	if base.Magnet == "" {
-		base.Magnet = bareMagnet(hash)
+	var ok bool
+	if base.Magnet, ok = keepMagnet(magnet, hash); ok && len(data) > 0 && !keepCanonicalTorrent(data) {
+		// Not one canonical dictionary (a second info value, data after
+		// the end): a reader may see other content. Only the hash is sent.
+		base.Magnet, data = bareMagnet(hash), nil
 	}
-	return base, download
+	if ok && len(data) > 0 {
+		meta, err := newznab.ParseTorrent(data)
+		ok = err == nil && meta.InfoHash == hash
+		base.torrentData = data
+	}
+	if !ok {
+		return Payload{}, false, fmt.Errorf("debrid: the release's torrent is not its info hash: %w", errors.Join(ErrKeepInvalid, core.ErrReleaseRejected))
+	}
+	return base, download, nil
+}
+
+// keepMagnet is the magnet Keep sends for magnet and the authorized v1
+// info hash hash, or false when magnet is other content or no magnet.
+func keepMagnet(magnet, hash string) (string, bool) {
+	if magnet == "" {
+		return bareMagnet(hash), true
+	}
+	if !newznab.IsMagnetLink(magnet) {
+		return "", false
+	}
+	query := strings.TrimPrefix(magnet[strings.IndexByte(magnet, ':')+1:], "?")
+	values, err := url.ParseQuery(query)
+	if err != nil {
+		return bareMagnet(hash), true // not read strictly: nothing in it is trusted
+	}
+	named := false
+	for key, topics := range values {
+		// Exact topics: xt, and the numbered xt.1, xt.2 of a multi-topic link.
+		if k := strings.ToLower(key); k != "xt" && !strings.HasPrefix(k, "xt.") {
+			continue
+		}
+		for _, xt := range topics {
+			v, isV1 := strings.CutPrefix(strings.ToLower(xt), "urn:btih:")
+			if !isV1 {
+				continue
+			}
+			if newznab.NormalizeInfoHash(v) != hash {
+				return "", false
+			}
+			named = true
+		}
+	}
+	if !named {
+		return "", false
+	}
+	return newznab.MagnetFor(hash, values.Get("dn"), values["tr"]), true
 }
 
 // keepBackupAllowed is the backup-copy rule (owner T91): only with the

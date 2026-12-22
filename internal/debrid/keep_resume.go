@@ -102,7 +102,7 @@ func (s *Service) ResumeKeepSelection(ctx context.Context, providerID string, q 
 		return nil
 	}
 	t.class, t.sw, t.waiting = kind, &s.keepAdds, e.playWaiting
-	t.closing = func() bool { return s.closing() || s.entryByID(providerID) != e }
+	t.closing = s.keepEntryClosing(providerID, e)
 	t.slot, t.resumeItem, t.selects, t.authorizeSelect = keepSlotSpent, c.ItemID, q.SelectCount, q.AuthorizeSelect
 	ctx = context.WithValue(core.WithKeepAdd(keepOwnLane(ctx)), keepTicketKey{}, t)
 	if err := t.finalCheck(ctx); err != nil {

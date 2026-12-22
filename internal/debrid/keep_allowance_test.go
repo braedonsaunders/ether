@@ -12,6 +12,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/newznab"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -320,6 +321,17 @@ func TestKeepRealDebridLedgers(t *testing.T) {
 				for _, upload := range []bool{false, true} {
 					t.Run(fmt.Sprintf("%s/%s/%s/upload=%t", side, wait, caller, upload), func(t *testing.T) {
 						f := newLifecycle(t, config.DebridRealDebrid, "ready")
+						// An upload sends a torrent file, the release's own.
+						hash, data := testHash, []byte(nil)
+						if upload {
+							data = []byte("d4:infod4:name4:Filmee")
+							meta, err := newznab.ParseTorrent(data)
+							if err != nil {
+								t.Fatal(err)
+							}
+							hash = meta.InfoHash
+							f.hash.Store(hash)
+						}
 						var db *sql.DB
 						if side == "database" {
 							db = store.OpenTest(t)
@@ -364,19 +376,15 @@ func TestKeepRealDebridLedgers(t *testing.T) {
 							out, _ := json.Marshal(st)
 							return string(out)
 						}
-						before, playBefore := rdState(), playState(t, s, f.clock.now(), testHash, declined)
-						var data []byte
-						if upload {
-							data = []byte("d4:infod4:name4:Filmee")
-						}
+						before, playBefore := rdState(), playState(t, s, f.clock.now(), hash, declined)
 						var err error
 						hinted := caller != "keep" && caller != "play"
 						if caller == "play" {
-							_, err = s.acquireOn(core.WithExplicitPlay(t.Context()), e, Payload{InfoHash: testHash, Magnet: bareMagnet(testHash), torrentData: data}, acquireReq(false).Choose, true, false)
+							_, err = s.acquireOn(core.WithExplicitPlay(t.Context()), e, Payload{InfoHash: hash, Magnet: bareMagnet(hash), torrentData: data}, acquireReq(false).Choose, true, false)
 						} else {
-							rel := core.Release{Protocol: core.ProtocolTorrent, InfoHash: testHash, Name: "Film"}
+							rel := core.Release{Protocol: core.ProtocolTorrent, InfoHash: hash, Name: "Film"}
 							if upload {
-								rel.SetTorrentSource(bareMagnet(testHash), data)
+								rel.SetTorrentSource(bareMagnet(hash), data)
 							}
 							req := keepAuthorized(KeepAdd{Purpose: KeepPurposeNew, Release: rel, Download: true, Hinted: hinted})
 							switch caller {
@@ -395,7 +403,7 @@ func TestKeepRealDebridLedgers(t *testing.T) {
 							// Everything Play reads before an add (pauses, refusal
 							// marks, answers, the add wait and marks), whatever
 							// the outcome.
-							if after := playState(t, s, f.clock.now(), testHash, declined); after != playBefore {
+							if after := playState(t, s, f.clock.now(), hash, declined); after != playBefore {
 								t.Errorf("a Keep add changed Play's state:\n%s\nwas\n%s", after, playBefore)
 							}
 						}

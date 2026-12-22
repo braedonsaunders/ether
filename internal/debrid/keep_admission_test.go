@@ -605,7 +605,7 @@ func TestKeepPrivatePayload(t *testing.T) {
 			core.NotePrivateHashes(t.Context(), []string{strings.ToUpper(testHash)})
 			t.Cleanup(core.ForgetPrivateHashes)
 		}
-		base, download := keepPayload(tc.rel, testHash, true)
+		base, download, _ := keepPayload(tc.rel, testHash, true)
 		if base.Private != tc.private || download != tc.download || tc.private && (base.Magnet != bareMagnet(testHash) || base.torrentData != nil) {
 			t.Errorf("%s: private=%v download=%v magnet=%q", tc.name, base.Private, download, base.Magnet)
 		}

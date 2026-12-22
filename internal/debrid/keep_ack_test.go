@@ -50,6 +50,9 @@ type lifecycleAccount struct {
 	// itemHash, when set, is the hash a read of item 77 by its id reports
 	// ("-" for none).
 	itemHash atomic.Value // string
+	// sent is what the last add carried: "magnet " and the magnet, or
+	// "torrent " and the uploaded file's bytes.
+	sent atomic.Value // string
 }
 
 func (f *lifecycleAccount) held() {
@@ -141,6 +144,7 @@ func (f *lifecycleAccount) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	class := endpointClass(apiRequest{method: r.Method, path: path, query: q})
 	if class == "add" || path == "/v1/streams" {
 		f.adds.Add(1)
+		f.sent.Store(sentSource(r))
 		switch state {
 		case "reject":
 			w.WriteHeader(401)
@@ -574,4 +578,36 @@ func TestPlayAdapterLifecycle(t *testing.T) {
 			})
 		}
 	}
+}
+
+// sentSource is the content an add request carries: its magnet field, or
+// the torrent file it uploads (a form file or the whole body).
+func sentSource(r *http.Request) string {
+	if strings.HasPrefix(r.Header.Get("Content-Type"), "multipart/") {
+		if err := r.ParseMultipartForm(1 << 20); err == nil {
+			for _, fh := range r.MultipartForm.File {
+				if file, err := fh[0].Open(); err == nil {
+					data, _ := io.ReadAll(file)
+					return "torrent " + string(data)
+				}
+			}
+			for _, k := range []string{"magnet", "magnets[]", "src", "url"} {
+				if v := r.MultipartForm.Value[k]; len(v) > 0 {
+					return "magnet " + v[0]
+				}
+			}
+		}
+		return ""
+	}
+	if r.Method == http.MethodPut {
+		data, _ := io.ReadAll(r.Body)
+		return "torrent " + string(data)
+	}
+	_ = r.ParseForm()
+	for _, k := range []string{"magnet", "magnets[]", "src", "url"} {
+		if v := r.PostForm.Get(k); v != "" {
+			return "magnet " + v
+		}
+	}
+	return ""
 }
