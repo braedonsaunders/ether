@@ -3,9 +3,12 @@ package collections_test
 import (
 	"context"
 	"fmt"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/reqmemo"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -202,5 +205,103 @@ func TestCheckMembersBatchReadsLimitedCollectionsTogether(t *testing.T) {
 	}
 	if got := cols[shows]; got == nil || got.PosterPath != single.PosterPath || got.BackdropPath != single.BackdropPath {
 		t.Fatalf("section header = %+v, want the artwork of %+v", got, single)
+	}
+}
+
+// A Home lays out and proves its collections several times in one read. It
+// reads each member's stored facts once, and applies each viewer's own rules.
+func TestCollectionReadsShareMemberTitlesWithinRequest(t *testing.T) {
+	e := newEnv(t)
+	adult := &core.User{ID: 2, AllowedLibraries: []core.LibraryID{core.LibraryMovies}}
+	child := &core.User{ID: 3, MaxContentRating: "PG"}
+	pg, restricted, other := core.MovieKey(101), core.MovieKey(102), core.MovieKey(103)
+	var ids []string
+	var keys []core.RatingKey
+	want := map[core.RatingKey][]core.RatingKey{}
+	for i, members := range [][]core.RatingKey{{pg, restricted}, {restricted, pg}, {pg, restricted, other}} {
+		var titles []string
+		for _, key := range members {
+			titles = append(titles, key.String())
+		}
+		sp := spec(fmt.Sprintf("Shelf %d", i), "movie", []core.CollectionSource{{Kind: "titles", Keys: titles}})
+		sp.Limit = 10
+		c, err := e.svc.CreateSpec(e.ctx, sp)
+		if err != nil {
+			t.Fatal(err)
+		}
+		key := core.SmartKey(mustInt(t, c.ID))
+		ids, keys = append(ids, c.ID), append(keys, key)
+		want[key] = members
+	}
+	visit := func(ctx context.Context, user *core.User) (rows [][]core.RatingKey, matched map[core.RatingKey]bool) {
+		t.Helper()
+		for _, id := range ids {
+			row, ok := e.svc.LayoutMaterializedRow(ctx, user, id)
+			if !ok || row == nil {
+				t.Fatalf("collection %s was not laid out", id)
+			}
+			var got []core.RatingKey
+			for _, title := range row.Hub.Items {
+				got = append(got, title.Key)
+			}
+			rows = append(rows, got)
+		}
+		for range 2 {
+			var err error
+			if _, matched, err = e.svc.CheckMembersBatch(ctx, user, keys, want, 100); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return rows, matched
+	}
+	served := func(stats *store.QueryStats) (rows int64) {
+		for _, statement := range stats.Statements() {
+			if strings.Contains(statement.SQL, "catalog_keywords") && !strings.Contains(statement.SQL, "catalog_credits") {
+				rows += statement.Rows
+			}
+		}
+		return rows
+	}
+	visit(e.ctx, adult)
+
+	ctx, stats := store.WithQueryStats(reqmemo.With(e.ctx))
+	rows, matched := visit(ctx, adult)
+	if len(rows[2]) != 3 || !matched[keys[0]] || !matched[keys[1]] || !matched[keys[2]] {
+		t.Fatalf("rows = %v, matched = %v", rows, matched)
+	}
+	// Three members to serve, and the seven cards of the three rows.
+	if got := served(stats); got > 3+7 {
+		t.Fatalf("one visit read %d title rows for 3 members: %+v", got, stats.Statements())
+	}
+
+	// The shared facts do not carry one viewer's rules to the next.
+	rows, matched = visit(ctx, child)
+	for _, row := range rows {
+		if slices.Contains(row, restricted) {
+			t.Fatalf("a PG viewer was served an R title: %v", rows)
+		}
+	}
+	if matched[keys[0]] || matched[keys[1]] || matched[keys[2]] {
+		t.Fatalf("a PG viewer's rows proved an R title: %v", matched)
+	}
+
+	// The next request sees a rating that changed after this one.
+	title, err := e.cat.Get(e.ctx, pg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	changed := *title
+	changed.ContentRating, changed.EnforcementRating = "R", "R"
+	if err := e.cat.UpsertTitle(e.ctx, changed, true); err != nil {
+		t.Fatal(err)
+	}
+	row, ok := e.svc.LayoutMaterializedRow(reqmemo.With(e.ctx), child, ids[2])
+	if !ok || row == nil {
+		t.Fatal("the row was not laid out after a rating change")
+	}
+	for _, item := range row.Hub.Items {
+		if item.Key != other {
+			t.Fatalf("a later request still served %d under its old rating", item.Key)
+		}
 	}
 }
