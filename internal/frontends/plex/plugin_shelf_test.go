@@ -373,6 +373,13 @@ func TestColdAppleTVHomeServesAuthorizedRetainedPluginShelves(t *testing.T) {
 				base.Experience = exp
 				srv := newTestServer(base)
 				defer srv.Close()
+				var pageBuilds atomic.Int32
+				srv.mutateHost(func(host *frontend.Host) {
+					host.BrowseBoundary = func(context.Context, time.Time) (time.Time, error) {
+						pageBuilds.Add(1)
+						return time.Time{}, nil
+					}
+				})
 				serve := func() *httptest.ResponseRecorder {
 					ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 					defer cancel()
@@ -402,6 +409,16 @@ func TestColdAppleTVHomeServesAuthorizedRetainedPluginShelves(t *testing.T) {
 				srv.pluginShelfLastGood.mu.Unlock()
 				if savedReads.Load() != wantReads || ordinaryReads.Load() != wantReads || completeSnapshots != 0 {
 					t.Fatalf("saved reads=%d ordinary reads=%d complete snapshots=%d", savedReads.Load(), ordinaryReads.Load(), completeSnapshots)
+				}
+				if visible {
+					before := pageBuilds.Load()
+					reopened := serve()
+					if reopened.Code != http.StatusOK || reopened.Header().Get("X-Ether-Home-Partial") != "1" ||
+						reopened.Header().Get("Cache-Control") != "no-store" || reopened.Body.String() != body ||
+						pageBuilds.Load() != before || savedReads.Load() != wantReads || ordinaryReads.Load() != wantReads {
+						t.Fatalf("reopen rebuilt pending Home: status=%d headers=%v builds=%d saved=%d ordinary=%d",
+							reopened.Code, reopened.Header(), pageBuilds.Load()-before, savedReads.Load(), ordinaryReads.Load())
+					}
 				}
 				assertCurrent := func(current *httptest.ResponseRecorder) {
 					t.Helper()

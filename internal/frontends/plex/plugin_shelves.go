@@ -291,10 +291,12 @@ func finishedPluginShelfRows(ctx context.Context, read *pluginShelfRead) (fronte
 	}
 	responseexpiry.Note(ctx, read.until)
 	responseexpiry.From(ctx).Depend(read.checks)
+	result := read.result
 	if read.partial {
 		frontend.ReportHomeWorkPending(ctx)
+		result.Pending = true
 	}
-	return read.result, read.partial, nil
+	return result, read.partial, nil
 }
 
 // Share one bounded read for each key. Distinct libraries can read their

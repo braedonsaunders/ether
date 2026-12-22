@@ -43,6 +43,8 @@ const (
 	homeCacheMaxBytes   = 48 << 20
 	// homeRefreshAfter: a screen this old is served and rebuilt behind it.
 	homeRefreshAfter = time.Minute
+	// A pending screen can be reused until its inputs settle or this limit.
+	homePartialTTL = 15 * time.Second
 	// homeMaxStale: rebuild on the request if a refresh is not already running.
 	homeMaxStale = 30 * time.Minute
 	// homeRefreshQueue bounds pending background rebuilds; one runs at a time.
@@ -406,6 +408,7 @@ func (s *Server) buildHomeScreen(r *http.Request, build homeBuildFunc) homeBuild
 		// before then would read the same unfinished inputs again.
 		b.partial = true
 		responseexpiry.From(ctx).MarkPartial()
+		responseexpiry.Note(ctx, s.now().Add(homePartialTTL))
 	}
 	b.pluginItems = read.Load()
 	if b.err != nil {
@@ -639,7 +642,8 @@ func detachedTemplate(r *http.Request, pr *Request) (*http.Request, Request) {
 }
 
 func (s *Server) storeHome(ctx context.Context, e *homeEntry) bool {
-	if e.outcome == homeFailed || !responseexpiry.Valid(e.until, s.now()) || !e.checks.Valid(ctx) {
+	if e.outcome == homeFailed || e.partial && e.outcome == homeEmpty ||
+		!responseexpiry.Valid(e.until, s.now()) || !e.checks.Valid(ctx) {
 		return false
 	}
 	e.size = int64(len(e.body)+len(e.gz)) + 2048

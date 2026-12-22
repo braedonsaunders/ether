@@ -219,11 +219,11 @@ func (s *Server) sectionHubs(w http.ResponseWriter, r *http.Request, promotedOnl
 }
 
 type pluginSectionPaint struct {
-	uncacheable bool
-	err         error
-	pages       []hubRender
-	layout      []frontend.NeutralHomeRow
-	served      map[string]frontend.Hub
+	skipCache bool
+	err       error
+	pages     []hubRender
+	layout    []frontend.NeutralHomeRow
+	served    map[string]frontend.Hub
 }
 
 func (p pluginSectionPaint) rows(painted []model.Hub) []model.Hub {
@@ -254,8 +254,11 @@ func (s *Server) preparePluginSectionHubs(ctx context.Context, pr *Request, sec 
 	}
 	secCopy := sec
 	vis := s.sectionVisibility(ctx, sec)
-	uncacheable := stale || result.ScanTruncated
-	plan := pluginSectionPaint{uncacheable: uncacheable, served: map[string]frontend.Hub{}}
+	incomplete := stale || result.ScanTruncated
+	// Pending rows already carry dependencies that expire the Home screen
+	// when work settles. Keep them out of complete shelf generations.
+	skipCache := result.ScanTruncated || stale && !result.Pending
+	plan := pluginSectionPaint{skipCache: skipCache, served: map[string]frontend.Hub{}}
 	for _, row := range result.Rows {
 		rawItems := pluginShelfTitles(row)
 		if len(rawItems) == 0 {
@@ -274,7 +277,7 @@ func (s *Server) preparePluginSectionHubs(ctx context.Context, pr *Request, sec 
 		fh := frontend.Hub{ID: row.ID, Title: row.Title, TitleMessage: row.TitleMessage, Type: hubType, Items: items, Promoted: true}
 		hc := hubCtx{section: sec.ID}
 		key := hubItemsKey(fh, hc)
-		if !uncacheable {
+		if !incomplete {
 			spec := hubSpec{Hub: fh, renderSec: &secCopy, membershipChecked: true}
 			h, shelfHC, _ := hubShelfContext(spec, hc)
 			members, generation := s.shelfSnapshot(ctx, pr, h, shelfHC, func(context.Context) ([]frontend.Title, []model.Metadata) {
@@ -380,7 +383,7 @@ func (s *Server) buildSectionHubs(r *http.Request, sec Section, promotedOnly boo
 			err = ctx.Err()
 		}
 		mc.Hub = stableHomeHubs(pr, hubs)
-		return homeBuild{mc: mc, served: plan.served, section: sec.ID, err: err, skipCache: plan.uncacheable}
+		return homeBuild{mc: mc, served: plan.served, section: sec.ID, err: err, skipCache: plan.skipCache}
 	}
 	if !isVideoSection(sec) {
 		return homeBuild{mc: mc, section: sec.ID}
@@ -1028,7 +1031,7 @@ func (s *Server) buildScopedHomeHubs(r *http.Request, promotedOnly bool) homeBui
 				pages = append(pages, s.prepareHomeHub(ctx, pr, spec, hubCtx{}, s.visibilityCtx(ctx)))
 			}
 			plan := s.preparePluginSectionHubs(ctx, pr, sec, count)
-			pluginUncacheable = pluginUncacheable || plan.uncacheable
+			pluginUncacheable = pluginUncacheable || plan.skipCache
 			if plan.err != nil {
 				pluginErr = plan.err
 			}
