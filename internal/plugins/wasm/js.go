@@ -498,6 +498,21 @@ type jsInstance struct {
 	hot          bool
 	cs           *callState // set for the duration of one call
 	pendingJobs  bool
+
+	// Guest memory when built and at its peak, and when it last grew.
+	// Guarded by the pool's lock while idle.
+	built, peak uint32
+	grew        time.Time
+}
+
+func (in *jsInstance) noteMemory(now time.Time) {
+	if mem := in.rt.Mem(); mem != nil && mem.Size() > in.peak {
+		in.peak, in.grew = mem.Size(), now
+	}
+}
+
+func (in *jsInstance) grownSince() (time.Time, bool) {
+	return in.grew, in.peak >= in.built+grownBytes
 }
 
 func newJSArrayBuffer(qc *qjs.Context, data []byte) (*qjs.Value, error) {
@@ -1211,6 +1226,8 @@ func (e *Engine) LoadJS(id, version, source string, host Host, lim Limits) (*Plu
 			in.closeInstance()
 			return nil, err
 		}
+		in.built = in.rt.Mem().Size()
+		in.peak = in.built
 		return in, nil
 	}
 	makeHot := func(ctx context.Context) (instance, error) {

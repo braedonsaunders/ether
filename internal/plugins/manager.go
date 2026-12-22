@@ -657,6 +657,7 @@ func (m *Manager) runtimeForWithEpoch(ctx context.Context, r Record) (Runtime, u
 		return nil, 0, err
 	}
 	if hosted, ok := rt.(*hostedRuntime); ok {
+		hosted.p.SetCallContext(func(ctx context.Context) context.Context { return withSourceEgress(ctx, r.Manifest) })
 		hosted.p.SetKeepSettings(func(ctx context.Context, leased bool) (wasm.Request, error) {
 			// An emptied document still replaces what an earlier lease saw.
 			settings, err := m.mergedSettings(ctx, r.ID)
