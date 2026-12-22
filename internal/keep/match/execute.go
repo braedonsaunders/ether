@@ -566,7 +566,7 @@ func (p *pass) adopt(ctx context.Context, j keep.Job, d *decision) (*keep.Settle
 			continue
 		}
 		mine := func(r keep.Route) bool {
-			return r.AccountFP == o.AccountFP && (o.ContentKey == "" || o.ContentKey == d.hold.ContentKey) && (o.ItemID == "" || o.ItemID == r.ItemID)
+			return (o.AccountFP == "" || r.AccountFP == o.AccountFP) && (o.ContentKey == "" || o.ContentKey == d.hold.ContentKey) && (o.ItemID == "" || o.ItemID == r.ItemID)
 		}
 		i := slices.IndexFunc(d.routes, func(r keep.Route) bool { return mine(r) && r.ProviderID == o.ProviderID })
 		if i >= 0 && !o.Unreadable && o.State == keep.DispatchPending && o.Charged && o.ItemID != "" {

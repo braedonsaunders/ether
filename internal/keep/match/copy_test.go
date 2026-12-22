@@ -21,8 +21,9 @@ import (
 // add's own is left to the add.
 func TestCopyBindsWhileAddOpen(t *testing.T) {
 	const transfer, uncertain, unreadable = "own add in transfer", "own add's item not known", "own add's row unreadable"
+	const noAccount = "own add's account not readable"
 	for _, account := range []string{"same account", "other account"} {
-		for _, own := range []string{transfer, uncertain, unreadable} {
+		for _, own := range []string{transfer, uncertain, unreadable, noAccount} {
 			for _, picked := range []bool{false, true} {
 				t.Run(fmt.Sprint(account, "/", own, "/picked ", picked), func(t *testing.T) {
 					ctx := t.Context()
@@ -64,6 +65,9 @@ func TestCopyBindsWhileAddOpen(t *testing.T) {
 					if own == unreadable {
 						must(dbOf(s.Store).ExecContext(ctx, `UPDATE keep_dispatches SET selected='x'`))
 					}
+					if own == noAccount {
+						must(dbOf(s.Store).ExecContext(ctx, `UPDATE keep_dispatches SET selected='x',account_fp='',item_id=''`))
+					}
 
 					// A finished copy: another release, or a pick's own content.
 					content := rows[1].TorrentInfoHash()
@@ -86,7 +90,7 @@ func TestCopyBindsWhileAddOpen(t *testing.T) {
 					if r.Settle != nil {
 						t.Fatalf("the match settles the add: %+v", r.Settle)
 					}
-					if picked && own == uncertain && account == "same account" {
+					if picked && (own == uncertain && account == "same account" || own == noAccount) {
 						// It can be the item this very add made.
 						if !errors.Is(r.Err, keep.ErrTitleAddOpen) || r.Publish != nil {
 							t.Fatalf("an item that can be the add's own: %+v", r)
@@ -115,7 +119,7 @@ func TestCopyBindsWhileAddOpen(t *testing.T) {
 						t.Fatalf("binding %+v, open %+v, %d sent, job %+v", before, open, adds, j)
 					}
 
-					if own == unreadable {
+					if own == unreadable || own == noAccount {
 						return // no reading settles an unreadable row
 					}
 
@@ -193,5 +197,83 @@ func TestDiscReleaseBinding(t *testing.T) {
 				t.Fatalf("binding %+v, job %+v", b, j)
 			}
 		})
+	}
+}
+
+// Before a title's file selection goes out again it takes a finished copy
+// it finds, on whatever account: no selection is sent then. Without one, and
+// whatever else the search or the accounts answer, the selection goes on.
+func TestCopyBeforeResumedSelection(t *testing.T) {
+	const same, other = "same account", "other account"
+	for _, picked := range []bool{false, true} {
+		for _, tc := range []struct {
+			name string
+			copy string
+			own  debrid.ObservedState // the state of the add's own item
+			err  error                // of the search
+		}{
+			{"a copy on the other account", other, debrid.ObservedAwaitSelection, nil},
+			{"a copy on the same account", same, debrid.ObservedAwaitSelection, nil},
+			{"no copy", "", debrid.ObservedAwaitSelection, nil},
+			{"only the own item, finished", "", debrid.ObservedFinished, nil},
+			{"the search fails", "", debrid.ObservedAwaitSelection, errors.New("down")},
+		} {
+			t.Run(fmt.Sprint(tc.name, "/picked ", picked), func(t *testing.T) {
+				ctx := t.Context()
+				s, j := execution(t)
+				rows := rankedRows(2)
+				s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return rows, nil }
+				if picked {
+					j.Reason, j.ResumeRelease = keep.ReasonPicked, pickOf(rows[0]).encode()
+					j = must(s.Store.UpdateJob(ctx, j))
+				}
+				s.Add = func(ctx context.Context, id string, q debrid.KeepAdd) (debrid.KeepReceipt, error) {
+					check(t, authorize(ctx, id, q))
+					check(t, q.AuthorizeSelect(ctx, debrid.KeepSelection{ItemID: "mine", FileIDs: []string{"1"}}))
+					return debrid.KeepReceipt{Sent: true, Outcome: debrid.KeepInterrupted, ItemID: "mine", ClaimID: "claim", Origin: "created", Proof: "strong"}, nil
+				}
+				j = settle(t, s, j, s.NewPass().Run(ctx, j))
+				j = leaseJob(t, s, proveSelectionNeeded(t, s, j))
+				one := s.Inventories(ctx)[0]
+				one.Files = func(context.Context, string, string) ([]debrid.KeepFile, error) {
+					return []debrid.KeepFile{file(member)}, nil
+				}
+				two := one
+				two.ProviderID, two.Fingerprint = "two", "second"
+				own, content := rows[0].TorrentInfoHash(), rows[1].TorrentInfoHash()
+				if picked {
+					content = own
+				}
+				one.Items = map[string][]debrid.KeepItem{own: {{ID: "mine", State: tc.own}}}
+				two.Items = map[string][]debrid.KeepItem{}
+				switch tc.copy {
+				case same:
+					one.Items[content] = append(one.Items[content], debrid.KeepItem{ID: "copy", State: debrid.ObservedFinished})
+				case other:
+					two.Items[content] = []debrid.KeepItem{{ID: "copy", State: debrid.ObservedFinished}}
+				}
+				s.Inventories = func(context.Context) []debrid.KeepInventory { return []debrid.KeepInventory{one, two} }
+				if tc.err != nil {
+					s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return nil, tc.err }
+				}
+				resumed := 0
+				s.ResumeSelection = func(context.Context, string, debrid.KeepResume) error { resumed++; return nil }
+				r := s.NewPass().Run(ctx, j)
+				if (resumed == 0) != (tc.copy != "") || resumed > 1 {
+					t.Fatalf("%d selections: %+v", resumed, r)
+				}
+				if tc.copy == "" {
+					if r.Verdict != runner.Downloading || r.Err != nil {
+						t.Fatalf("%+v", r)
+					}
+					return
+				}
+				j = finish(t, s, j, r)
+				b := must(s.Store.Bindings(ctx, j.KeepID))[0]
+				if routes := must(s.Store.AllRoutes(ctx, b.HoldID)); j.Status != keep.JobDone || len(routes) != 1 || routes[0].ItemID != "copy" || routes[0].Origin != keep.OriginMatched || len(must(s.Store.TitleDispatches(ctx, j.KeepID, j.TitleKey))) != 1 {
+					t.Fatalf("routes %+v, job %+v", routes, j)
+				}
+			})
+		}
 	}
 }

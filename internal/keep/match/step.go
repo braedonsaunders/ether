@@ -221,10 +221,11 @@ func (p *pass) Run(ctx context.Context, j keep.Job) (out runner.Result) {
 		}
 	}
 	// The ordinary matcher treats a torrent waiting for selection as
-	// downloading. Finish our own selection before that exit, using the
-	// original target even if the release has left the search results. A
+	// downloading. Our own selection is finished instead (selecting), with
+	// the original target even if the release has left the search results,
+	// unless the title finds a finished copy it can bind. A
 	// picked job selects only on its pick's add, with the pick's target.
-	var own *keep.Dispatch
+	var own, selecting *keep.Dispatch
 	if p.Add != nil || p.ResumeSelection != nil {
 		open, err := p.Store.TitleDispatches(ctx, j.KeepID, j.TitleKey)
 		if err != nil {
@@ -242,7 +243,7 @@ func (p *pass) Run(ctx context.Context, j keep.Job) (out runner.Result) {
 			}
 			if p.ResumeSelection != nil && j.Kind != keep.JobPutBack && j.Adds > 0 && d.JobID == j.ID && d.State == keep.DispatchResumeReady && d.Charged {
 				if !picked || prior.dispatched(d) {
-					return p.resume(stepCtx, j, d)
+					selecting = &open[i]
 				}
 			}
 		}
@@ -272,6 +273,13 @@ func (p *pass) Run(ctx context.Context, j keep.Job) (out runner.Result) {
 	if p.own != nil {
 		if d, ok = p.ownAdd(ctx, j, *p.own, prior, picked, now); ok && len(d.routes) == 0 {
 			return d.result
+		}
+	}
+	if selecting != nil {
+		d, ok = p.copyOf(ctx, j, k.Profile, prior, picked, now)
+		sawPrivate = picked && d.result.PickPrivate
+		if !ok {
+			return p.resume(stepCtx, j, *selecting)
 		}
 	}
 	if !ok && p.own == nil {
@@ -337,6 +345,9 @@ func (p *pass) Run(ctx context.Context, j keep.Job) (out runner.Result) {
 		r.Release = vault.Hold(p.Vault, d.hold.VaultKey)
 		if !p.verified(ctx, &d) {
 			r.Release()
+			if selecting != nil {
+				return p.resume(stepCtx, j, *selecting)
+			}
 			delete(p.results, key)
 			resume := d.result.ResumeRelease
 			if d.capped {
@@ -346,6 +357,10 @@ func (p *pass) Run(ctx context.Context, j keep.Job) (out runner.Result) {
 		}
 		if d.hold.Protocol == core.ProtocolTorrent {
 			r.Settle, r.Err = p.adopt(ctx, j, &d)
+			if selecting != nil && errors.Is(r.Err, keep.ErrTitleAddOpen) {
+				r.Release()
+				return p.resume(stepCtx, j, *selecting) // it found only the add's own item
+			}
 			if r.Err != nil {
 				r.Verdict = runner.Retry
 				return r
@@ -363,6 +378,26 @@ func (p *pass) Run(ctx context.Context, j keep.Job) (out runner.Result) {
 		}
 	}
 	return r
+}
+
+// copyOf looks for a finished copy of j's title before its open add goes on
+// with its file selection, which may start a download. It leaves the
+// selection its share of the step's time; anything but a copy found is
+// false, and the selection goes on.
+func (p *pass) copyOf(ctx context.Context, j keep.Job, profile string, prior Resume, picked bool, now time.Time) (decision, bool) {
+	t, err := p.title(ctx, j.TitleKey)
+	if err != nil || t.IsFutureRelease(now) {
+		return decision{}, false
+	}
+	if at, ok := ctx.Deadline(); ok {
+		var stop context.CancelFunc
+		ctx, stop = context.WithDeadline(ctx, at.Add(-core.DebridProviderTimeout))
+		defer stop()
+	}
+	mctx, coverage := core.WithSearchCoverage(ctx)
+	d := p.match(mctx, t, profile, prior, picked, now)
+	d.result.Coverage = strings.Join(coverage.KeepCoverage(), ",")
+	return d, len(d.routes) > 0 && ctx.Err() == nil && current(p.accounts)
 }
 
 // title reads the job's title. One missing from the catalogue waits for a
