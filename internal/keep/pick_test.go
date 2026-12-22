@@ -669,3 +669,28 @@ func TestNameHidden(t *testing.T) {
 		}
 	}
 }
+
+// The mark of a pick from a season's list stays with the pick through every
+// record a pass leaves, one that does not know it included.
+func TestPickKeepsSeason(t *testing.T) {
+	pick := Pick{Version: 1, Source: "idx", Release: "rel", Content: hash(1), Season: true}
+	plain, other := pick, pick
+	plain.Season = false
+	other.Release, other.Season = "rel-2", false
+	for _, tc := range []struct {
+		name, old, next string
+		seen, want      bool
+	}{
+		{"nothing left", pick.Encode(), "", false, true},
+		{"same", pick.Encode(), pick.Encode(), false, true},
+		{"left out", pick.Encode(), plain.Encode(), false, true},
+		{"left out and private", pick.Encode(), plain.Encode(), true, true},
+		{"another pick", pick.Encode(), other.Encode(), false, true},
+		{"never had it", plain.Encode(), plain.Encode(), true, false},
+	} {
+		got, ok := ParsePick(NextPick(tc.old, tc.next, tc.seen))
+		if !ok || got.Season != tc.want || got.Private != tc.seen || !got.Same(pick) {
+			t.Errorf("%s: %+v", tc.name, got)
+		}
+	}
+}

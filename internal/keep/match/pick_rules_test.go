@@ -359,7 +359,9 @@ func TestPickPrivateEveryExit(t *testing.T) {
 			s, j := execution(t)
 			rows, picked := pickRows()
 			s.Download = func() bool { return true }
-			j.Reason, j.ResumeRelease = keep.ReasonPicked, pickOf(picked).encode()
+			season := pickOf(picked)
+			season.Season = true // sticky like the private flag
+			j.Reason, j.ResumeRelease = keep.ReasonPicked, season.encode()
 			j = must(s.Store.UpdateJob(ctx, j))
 			seen := slices.Clone(rows)
 			seen[4].Private = true
@@ -394,6 +396,9 @@ func TestPickPrivateEveryExit(t *testing.T) {
 			j = finish(t, s, j, s.NewPass().Run(ctx, j))
 			if j.Status == keep.JobDone || !isPrivate(j.ResumeRelease) || !keep.SamePick(j.ResumeRelease, pickOf(picked).encode()) {
 				t.Fatalf("after the %s exit: %+v", exit, j)
+			}
+			if p, _ := keep.ParsePick(j.ResumeRelease); !p.Season {
+				t.Errorf("the %s exit lost the season: %s", exit, j.ResumeRelease)
 			}
 			// The next pass: a public row, nothing on the account.
 			s.Vault, s.RemovalStarted = vaultStore, removal

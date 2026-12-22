@@ -27,18 +27,22 @@ import (
 // and Download from the inverse of the server's cached-only setting.
 // MemberHealth reads existing evidence for one exact member, never samples articles.
 type Sources struct {
-	ResumeSelection   func(context.Context, string, debrid.KeepResume) error
-	Add               func(context.Context, string, debrid.KeepAdd) (debrid.KeepReceipt, error)
-	Claim             func(context.Context, string, string, string, string, string) (debrid.KeepClaim, bool, error)
-	RemovalStarted    func(context.Context, string, string, string) (bool, error)
-	InstallID         string
-	Download          func() bool
-	Store             *keep.Store
-	Vault             vault.Store
-	StoredPrivate     func(ctx context.Context, hash, releaseID string) (bool, error) // debrid.Service.StoredPrivate
-	StoredPrivates    *TermNote                                                       // shared by the passes
-	Title             func(context.Context, core.RatingKey) (*core.Title, error)
-	Search            func(context.Context, *core.Title, string) ([]core.Release, error)
+	ResumeSelection func(context.Context, string, debrid.KeepResume) error
+	Add             func(context.Context, string, debrid.KeepAdd) (debrid.KeepReceipt, error)
+	Claim           func(context.Context, string, string, string, string, string) (debrid.KeepClaim, bool, error)
+	RemovalStarted  func(context.Context, string, string, string) (bool, error)
+	InstallID       string
+	Download        func() bool
+	Store           *keep.Store
+	Vault           vault.Store
+	StoredPrivate   func(ctx context.Context, hash, releaseID string) (bool, error) // debrid.Service.StoredPrivate
+	StoredPrivates  *TermNote                                                       // shared by the passes
+	Title           func(context.Context, core.RatingKey) (*core.Title, error)
+	Search          func(context.Context, *core.Title, string) ([]core.Release, error)
+	// SearchSeason finds a release again that was picked from a season's list
+	// (keep.Pick.Season), at the source it came from and no other:
+	// resolver.SearchSeasonForKeep. Nil searches for it as for any other.
+	SearchSeason      func(ctx context.Context, t *core.Title, profile, source string) ([]core.Release, error)
 	WithinLimits      func(t *core.Title, profile string, rel core.Release) (bool, error) // resolver.KeepWithinLimits; nil allows every release
 	Inventories       func(context.Context) []debrid.KeepInventory
 	UsenetFingerprint string
@@ -115,7 +119,7 @@ type pass struct {
 // Resume carries source identity across a wait. Next advances through the
 // ordered detail probes when a large account needs multiple bounded reads.
 // A picked job's record also carries the rest of its keep.Pick (content,
-// target, name, size, private) under the same JSON names; automatic
+// target, name, size, private, season) under the same JSON names; automatic
 // records leave them empty.
 type Resume struct {
 	Version    int    `json:"v"`
@@ -127,6 +131,7 @@ type Resume struct {
 	Size       int64  `json:"size,omitempty"`
 	Private    bool   `json:"private,omitempty"`
 	Episode    string `json:"episode,omitempty"` // of a pick (keep.Pick)
+	Season     bool   `json:"season,omitempty"`
 	Next       int    `json:"next,omitempty"`
 	Offset     int    `json:"offset,omitempty"`
 	Prefix     string `json:"prefix,omitempty"`
@@ -552,7 +557,13 @@ const (
 const maxShareWaits = 3
 
 func (p *pass) match(ctx context.Context, t *core.Title, profile string, prior Resume, picked bool, now time.Time) (d decision) {
-	rows, searchErr := p.Search(ctx, t, profile)
+	search := p.Search
+	if picked && prior.Season && p.SearchSeason != nil {
+		search = func(ctx context.Context, t *core.Title, profile string) ([]core.Release, error) {
+			return p.SearchSeason(ctx, t, profile, prior.Source)
+		}
+	}
+	rows, searchErr := search(ctx, t, profile)
 	// A search that missed only gaps waits until the earliest one ends,
 	// at most a day, spread a little so titles do not wake together.
 	var gap *core.KeepGapError
@@ -1242,7 +1253,7 @@ func (p *pass) describe(ctx context.Context, d *decision, r core.Release, files 
 
 // pick is r's pick identity without its probe cursor or share waits.
 func (r Resume) pick() Resume {
-	return Resume{Version: r.Version, Source: r.Source, Release: r.Release, Content: r.Content, Target: r.Target, Name: r.Name, Size: r.Size, Private: r.Private, Episode: r.Episode}
+	return Resume{Version: r.Version, Source: r.Source, Release: r.Release, Content: r.Content, Target: r.Target, Name: r.Name, Size: r.Size, Private: r.Private, Episode: r.Episode, Season: r.Season}
 }
 
 // exact keeps the rows of the picked release (picks) and makes each one the

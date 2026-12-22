@@ -37,7 +37,9 @@ var (
 // the one every file selection for the pick uses. Private is not part of
 // the identity: it is sticky, set when the review or any later sighting
 // says the release is private, and every release Keep builds for the pick
-// carries it.
+// carries it. Season is not part of it either: it says that a season's list
+// named the release, so the pick is looked for by a season search again. A
+// search for the one episode may never list it.
 type Pick struct {
 	Version int    `json:"v"`
 	Source  string `json:"source"`
@@ -48,6 +50,7 @@ type Pick struct {
 	Size    int64  `json:"size,omitempty"`
 	Private bool   `json:"private,omitempty"`
 	Episode string `json:"episode,omitempty"` // the release was offered for (Story.id)
+	Season  bool   `json:"season,omitempty"`
 }
 
 // ParsePick decodes a resume record as a pick and reports whether its
@@ -87,22 +90,32 @@ func SamePick(old, next string) bool {
 
 // NextPick is the one rule for the record a picked job keeps after a pass:
 // next when it names the same pick (SamePick), else old; private when old
-// was, next is, or the pass saw the release private (seen). The flag is
-// sticky.
+// was, next is, or the pass saw the release private (seen), and from a
+// season's list when either is. Both flags are sticky.
 func NextPick(old, next string, seen bool) string {
 	rec := old
 	if next != "" && SamePick(old, next) {
 		rec = next
 	}
 	var o, n Pick
-	if json.Unmarshal([]byte(rec), &n) != nil || n.Private || !seen && (json.Unmarshal([]byte(old), &o) != nil || !o.Private) {
+	if json.Unmarshal([]byte(rec), &n) != nil {
+		return rec
+	}
+	_ = json.Unmarshal([]byte(old), &o)
+	private, season := !n.Private && (seen || o.Private), !n.Season && o.Season
+	if !private && !season {
 		return rec
 	}
 	var m map[string]json.RawMessage
 	if json.Unmarshal([]byte(rec), &m) != nil {
 		return rec
 	}
-	m["private"] = json.RawMessage("true")
+	if private {
+		m["private"] = json.RawMessage("true")
+	}
+	if season {
+		m["season"] = json.RawMessage("true")
+	}
 	b, err := json.Marshal(m)
 	if err != nil {
 		return rec
@@ -303,7 +316,7 @@ func (s Service) Pick(ctx context.Context, p Principal, key core.RatingKey, toke
 		if EpisodeOf(episode).Other(now) {
 			return ErrChoiceStale
 		}
-		pick := Pick{Version: 1, Source: choice.Source, Release: choice.Release, Content: choice.Content, Target: choice.Target, Name: row.Name, Size: row.Size, Private: choice.Private, Episode: episode}
+		pick := Pick{Version: 1, Source: choice.Source, Release: choice.Release, Content: choice.Content, Target: choice.Target, Name: row.Name, Size: row.Size, Private: choice.Private, Episode: episode, Season: choice.Season}
 		if !pick.usable() {
 			return ErrChoiceStale
 		}
@@ -428,44 +441,39 @@ func (s Service) pickTx(ctx context.Context, key core.RatingKey, clearing bool, 
 }
 
 // choiceFor is the stored choice token names, with its display row and the
-// episode the list was made for, when the title's candidate list is ready
-// (candidateState); ErrChoiceStale otherwise.
+// episode the list was made for: of the title's own candidate list or of its
+// season's, when that list is ready (candidateState). ErrChoiceStale otherwise,
+// and for a list that cannot be read.
 func (s *Store) choiceFor(ctx context.Context, k Keep, key core.RatingKey, token string) (Choice, Candidate, string, error) {
-	var binding int64
-	var stamp candidateStamp
-	var rawRows, rawChoices sql.NullString
-	err := s.db.QueryRowContext(ctx, `SELECT b.revision,c.keep_revision,c.binding_revision,c.profile,c.checked_at,c.candidates,c.choices
- FROM keep_bindings b LEFT JOIN keep_candidates c ON c.keep_id=b.keep_id AND c.title_key=b.title_key
- WHERE b.keep_id=? AND b.title_key=?`, k.ID, key).Scan(&binding, &stamp.keepRevision, &stamp.bindingRevision, &stamp.profile, &stamp.checked, &rawRows, &rawChoices)
-	if errors.Is(err, sql.ErrNoRows) {
-		return Choice{}, Candidate{}, "", ErrNotFound
-	}
-	if err != nil {
-		return Choice{}, Candidate{}, "", err
-	}
 	now, err := s.DatabaseTime(ctx)
 	if err != nil {
 		return Choice{}, Candidate{}, "", err
 	}
-	if candidateState(k, binding, stamp, now) != CandidatesReady {
-		return Choice{}, Candidate{}, "", ErrChoiceStale
-	}
-	var rows candidateRows
-	var choices []candidateChoice
-	if json.Unmarshal([]byte(rawRows.String), &rows) != nil || json.Unmarshal([]byte(rawChoices.String), &choices) != nil {
-		return Choice{}, Candidate{}, "", ErrChoiceStale
-	}
-	for _, c := range choices {
-		if c.Token == token && c.Row >= 0 && c.Row < len(rows.Eligible) {
-			return c.Choice, safeCandidate(rows.Eligible[c.Row].Candidate), rows.Episode, nil
+	for _, read := range []func(context.Context, Keep, core.RatingKey) (storedList, error){s.titleList, s.seasonList} {
+		l, err := read(ctx, k, key)
+		if errors.Is(err, errListUnreadable) {
+			continue
+		}
+		if err != nil {
+			return Choice{}, Candidate{}, "", err
+		}
+		if choice, row, err := l.choice(token, now); err == nil {
+			return choice, row, l.rows.Episode, nil
 		}
 	}
 	return Choice{}, Candidate{}, "", ErrChoiceStale
 }
 
-// revokeChoices revokes every token of the title's list; its rows stay.
+// revokeChoices revokes every token of the title, in its own list and in its
+// season's; the rows stay.
 func (s *Store) revokeChoices(ctx context.Context, keepID int64, key core.RatingKey) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE keep_candidates SET choices='[]' WHERE keep_id=? AND title_key=? AND choices<>'[]'`, keepID, key)
+	if _, err := s.db.ExecContext(ctx, `UPDATE keep_candidates SET choices='[]' WHERE keep_id=? AND title_key=? AND choices<>'[]'`, keepID, key); err != nil {
+		return err
+	}
+	if ok, err := s.applied(ctx, "keep", seasonStep); err != nil || !ok {
+		return err
+	}
+	_, err := s.db.ExecContext(ctx, `UPDATE keep_season_candidates SET choices='[]' WHERE keep_id=? AND title_key=? AND choices<>'[]'`, keepID, key)
 	return err
 }
 
