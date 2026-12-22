@@ -59,8 +59,8 @@ type Settlement struct {
 	StopUntil   time.Time
 	AccountFull bool // a confirmed refusal that does not spend the release
 	// Held: the account answered that it has the torrent already, under an
-	// item that is not the add's. Nothing was added; the release is passed
-	// over there (HeldUntil), not spent.
+	// item that is not the add's. Nothing was added, so it is no send of the
+	// job's; the release is passed over there (HeldUntil), not spent.
 	Held bool
 	// CanResume is the local eligibility check for the observed selection;
 	// ResumeStop is why it failed, when that is known.
@@ -303,6 +303,9 @@ func (s *Store) SettleDispatch(ctx context.Context, by Settler, in Settlement, n
 		if ended != "" {
 			outcome = ended
 		}
+		if outcome == attemptHeld {
+			dec.Charge = false // "already there": nothing was added
+		}
 		closed := dec.Action == DispatchClose
 		if !j.active() && (dec.Action == DispatchFollow || dec.Action == DispatchResume) {
 			// No job wants the item any more: it stays on the account as a
@@ -360,8 +363,9 @@ func (s *Store) SettleDispatch(ctx context.Context, by Settler, in Settlement, n
 			id = d.ContentKey
 		}
 		// A charge records the send; a close on a row charged before
-		// records only new information.
-		appended := j.ID != 0 && !invalid && (out.Charged || closes && outcome != lastOutcome(j.Attempts, id, d.ContentKey))
+		// records only new information, which "already there" always is: it
+		// says until when.
+		appended := j.ID != 0 && !invalid && (out.Charged || closes && (outcome == attemptHeld || outcome != lastOutcome(j.Attempts, id, d.ContentKey)))
 		if out.Charged {
 			j.Adds++
 		}
