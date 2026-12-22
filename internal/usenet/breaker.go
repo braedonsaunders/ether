@@ -41,6 +41,7 @@ const (
 	tripConnect
 	tripCommand
 	tripCommandSocket // recorded after failures on multiple command sockets
+	tripDial          // a connect failure of one dial, which had an ID if it began after the trip
 )
 
 const minCommandSocketFailures = 3
@@ -208,10 +209,14 @@ func (b *breaker) releaseProbeLocked(id uint64) {
 	}
 }
 
-// connFailureProbe records a failed probe and releases its reservation under
-// one lock hold, cooldown first, so no other dial is admitted between them.
+// connFailureProbe records a failed dial, TLS handshake, greeting, or
+// transport setup. Established sockets are not at fault. It releases the
+// dial's reservation, if it had one, under the same lock hold, cooldown first,
+// so no other dial is admitted between them. Simultaneous-IP capacity refusals
+// open the connect window immediately rather than spending a second login
+// handshake against an IP-locked account.
 func (b *breaker) connFailureProbe(id uint64, err error) time.Duration {
-	return b.open(&b.connectFailures, &b.connectUntil, tripConnect, err, isIPLimitErr(err), id, 0)
+	return b.open(&b.connectFailures, &b.connectUntil, tripDial, err, isIPLimitErr(err), id, 0)
 }
 
 // connectOK resets the connect ladder. A completed command (STAT, including
@@ -335,14 +340,6 @@ func cappedDouble(d, lo, hi time.Duration) time.Duration {
 	return min(max(d*2, lo), hi)
 }
 
-// connFailure records a failed dial, TLS handshake, greeting, or transport
-// setup. Established sockets are not at fault. Simultaneous-IP capacity
-// refusals open the connect window immediately rather than spending a second
-// login handshake against an IP-locked account.
-func (b *breaker) connFailure(err error) time.Duration {
-	return b.connFailureProbe(0, err)
-}
-
 // connLimitFailure records a connection-limit refusal after retries left zero
 // established sockets on the pool, opening connect backoff immediately.
 func (b *breaker) connLimitFailure(probeID uint64, err error) time.Duration {
@@ -415,6 +412,19 @@ func (b *breaker) open(failures *int, until *time.Time, cause tripCause, err err
 		cause = tripCommand
 	} else {
 		b.socketFailures = 0
+	}
+	// Whatever was under way when the backoff began fails with it. That is one
+	// outage, however many dials and commands there were.
+	underWay := probeID == 0 && b.now().Before(*until)
+	if cause == tripDial {
+		// Since the trip, admit has given every dial an ID.
+		cause = tripConnect
+		underWay = probeID == 0 && *failures >= b.failThreshold
+	}
+	if underWay {
+		b.lastErr, b.lastAt = err, b.now()
+		b.connectIPLocked = b.connectIPLocked || cause == tripConnect && isIPLimitErr(err)
+		return 0
 	}
 	*failures++
 	if immediate && *failures < b.failThreshold {
