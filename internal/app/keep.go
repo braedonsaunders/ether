@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/admin"
 	"github.com/braedonsaunders/ether/internal/cluster"
 	"github.com/braedonsaunders/ether/internal/clusterbus"
 	"github.com/braedonsaunders/ether/internal/config"
@@ -139,6 +140,47 @@ func (a *App) keptAccounts() keep.ListAccounts {
 	return out
 }
 
+// keptEvents returns the loop that tells open consoles, on every node, that
+// the kept list changed; nil where no store was built.
+func (a *App) keptEvents() func(context.Context) {
+	s := a.keepRunner.Store
+	if s == nil || a.streamRT == nil {
+		return nil
+	}
+	return func(ctx context.Context) {
+		announceChanges(ctx, s.OnListChange, func() { _ = a.streamRT.Publish(ctx, admin.StreamKeptChanged, nil) })
+	}
+}
+
+// keptEventEvery is the least time between two events of the kept list.
+const keptEventEvery = time.Second
+
+// announceChanges calls publish for the changes subscribe reports, never on
+// the goroutine that made one: at once for the first, then once for all
+// those of each keptEventEvery. Without a change it sets no timer.
+func announceChanges(ctx context.Context, subscribe func(func()) (remove func()), publish func()) {
+	changed := make(chan struct{}, 1)
+	defer subscribe(func() {
+		select {
+		case changed <- struct{}{}:
+		default:
+		}
+	})()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-changed:
+		}
+		publish()
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(keptEventEvery):
+		}
+	}
+}
+
 // startKeptReaders starts, on a specialist node that serves Play, its own
 // Ready record (read-only) and the writer of the kept-open notes its Play
 // hands over. Every specialist run path calls it, explicit or
@@ -148,7 +190,7 @@ func (a *App) startKeptReaders(ctx context.Context, background *backgroundGroup)
 	if a.cfg.Get().Server.NodeRoles.Has(config.RoleLiveTV) {
 		return
 	}
-	for _, run := range []func(context.Context){a.keptRecord(), a.keptNotes()} {
+	for _, run := range []func(context.Context){a.keptRecord(), a.keptNotes(), a.keptEvents()} {
 		if run != nil {
 			background.start(func() { run(ctx) })
 		}

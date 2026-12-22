@@ -1438,6 +1438,9 @@ func (a *App) Run(ctx context.Context) error {
 	if run := a.keptNotes(); run != nil {
 		background.run(ctx, "kept play notes", func(ctx context.Context) { run(ctx) })
 	}
+	if run := a.keptEvents(); run != nil {
+		background.run(ctx, "kept console events", func(ctx context.Context) { run(ctx) })
+	}
 	background.run(ctx, "recommendations ahead", a.loadHomesAhead)
 	background.run(ctx, "warm playback policy", func(ctx context.Context) { a.warmPlaybackPolicy(ctx) })
 	background.run(ctx, "catalog sort title repair", a.whenSettled(a.catalog.RunSortTitleRepair))

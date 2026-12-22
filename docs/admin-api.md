@@ -182,6 +182,14 @@ has changed is searched and sorted by at the latest an hour later. After an
 upgrade or a restore the index is built in the background; until it is
 built these requests answer HTTP 503 with code `keep_upgrading`.
 
+The console stream sends `kept.changed`, without data, when a title was
+kept or unkept, by a second person too, when its state, warning, name, place
+in a sort or search text changed, and when an account was frozen or freed. All
+changes within a second are one event; fetch the page again. What moves no
+title sends none: a further copy on another account, the progress of a batch,
+the time of a next try, a probe that measures a file. So the page also needs a
+slow poll. The stream is for the owner only: other administrators poll.
+
 Without `page`, `q`, `status`, `warning`, `sort` and `dir` the list is the
 older one, oldest keep first. It returns `next` when another page may follow;
 pass it back as `after`. `after` and `attention` cannot be used together with

@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/config"
@@ -120,6 +122,47 @@ func TestKeepProtectionPendingIndex(t *testing.T) {
 			t.Errorf("kept after keep/%d: %v", version, err)
 		}
 	}
+}
+
+// A burst of changes is one event at once and one for the rest, a change
+// after a pause is told at once, and nothing is told without a change.
+func TestKeptEventsAreJoined(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, stop := context.WithCancel(t.Context())
+		var change func()
+		removed := false
+		var told atomic.Int32
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			announceChanges(ctx, func(fn func()) func() { change = fn; return func() { removed = true } }, func() { told.Add(1) })
+		}()
+		synctest.Wait()
+		expect := func(when string, want int32) {
+			t.Helper()
+			synctest.Wait()
+			if got := told.Load(); got != want {
+				t.Fatalf("%s: told %d times, want %d", when, got, want)
+			}
+		}
+		change()
+		expect("first change", 1)
+		for range 100 {
+			change()
+		}
+		expect("burst", 1)
+		time.Sleep(keptEventEvery)
+		expect("after the burst", 2)
+		time.Sleep(time.Hour)
+		expect("quiet", 2)
+		change()
+		expect("next change", 3)
+		stop()
+		<-done
+		if !removed {
+			t.Fatal("still subscribed")
+		}
+	})
 }
 
 // Copies are shown on the first service in the order Ether uses them; without
