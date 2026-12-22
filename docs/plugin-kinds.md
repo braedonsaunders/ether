@@ -2340,6 +2340,11 @@ sees requested versus granted values before install and in the drawer, and can
 raise or lower ceilings under Plugins → Settings or for one plugin. Saving
 stops affected jobs so the new ceilings apply immediately.
 
+A hosted plugin's variables belong to one instance. The next call can reach another
+one, and Ether closes or replaces instances at any time, for example after a timeout
+or to give memory back. Keep anything a later call needs, such as a sign-in token,
+in KV.
+
 Viewer search and playback calls derive their unit budget directly from each
 route's deadline (`10,000 units/s`): `/stream/*` and `/ether/open*` get 3 s
 (30,000 units). `/subtitles/*`, `/ether/subtitles/*`, and kind `/live/resolve`
