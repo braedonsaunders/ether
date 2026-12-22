@@ -114,7 +114,7 @@ func (p *pass) execute(ctx context.Context, j keep.Job, t *core.Title, d decisio
 		if row.ID != "" {
 			r.Search = nil // recorded with the add's start
 			r.Attempts = slices.DeleteFunc(r.Attempts, func(a keep.Attempt) bool { return a.ReleaseID == rel.ID })
-			p.answer(ctx, j, t, a, rel, row.ID, receipt, now, &r)
+			p.answer(ctx, j, t, a, rel, row, receipt, now, &r)
 			if full {
 				r.Settle.AccountFull = true
 			}
@@ -357,9 +357,9 @@ func (p *pass) resume(ctx context.Context, j keep.Job, d keep.Dispatch) runner.R
 	return r
 }
 
-func (p *pass) answer(ctx context.Context, j keep.Job, t *core.Title, a debrid.KeepInventory, rel core.Release, dispatchID string, rc debrid.KeepReceipt, now time.Time, r *runner.Result) {
+func (p *pass) answer(ctx context.Context, j keep.Job, t *core.Title, a debrid.KeepInventory, rel core.Release, row keep.Dispatch, rc debrid.KeepReceipt, now time.Time, r *runner.Result) {
 	in := &keep.Settlement{
-		DispatchID: dispatchID,
+		DispatchID: row.ID,
 		Receipt: keep.Receipt{
 			Outcome: keep.ReceiptOutcome(rc.Outcome), ItemID: rc.ItemID, QueueID: rc.QueueID,
 			ClaimID: rc.ClaimID, Origin: keep.ClaimOrigin(rc.Origin), Proof: keep.ClaimProof(rc.Proof),
@@ -407,12 +407,24 @@ func (p *pass) answer(ctx context.Context, j keep.Job, t *core.Title, a debrid.K
 			r.Err = keep.ErrStale
 			return
 		}
-		if err = p.protect(ctx, j, a, d.routes[0], rel.InfoHash); err != nil {
+		if err = p.protect(ctx, j, a, d.routes[0], rel.InfoHash); err == nil {
+			err = d.sealFor(ctx, row)
+		}
+		if err != nil {
 			r.Err = err
 			return
 		}
 		in.Publication = &keep.Publication{Hold: d.hold, Route: d.routes[0], Binding: d.binding, Check: d.publicationCheck(p.accounts)}
 	}
+}
+
+// sealFor makes the stored record private when the add it is published
+// through is (decision.seal).
+func (d *decision) sealFor(ctx context.Context, o keep.Dispatch) error {
+	if !o.Private || d.seal == nil {
+		return nil
+	}
+	return d.seal(ctx, d)
 }
 
 func (p *pass) protect(ctx context.Context, j keep.Job, a debrid.KeepInventory, r keep.Route, hash string) error {
@@ -458,6 +470,9 @@ func (p *pass) adopt(ctx context.Context, j keep.Job, d decision) (*keep.Settlem
 		}
 		if p.Claim == nil {
 			return nil, keep.ErrStale
+		}
+		if err := d.sealFor(ctx, *pending); err != nil {
+			return nil, err
 		}
 		c, found, err := p.Claim(ctx, pending.ClaimID, pending.InstallID, pending.ProviderID, pending.CredentialFP, pending.ContentKey)
 		if err != nil {

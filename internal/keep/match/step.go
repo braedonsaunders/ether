@@ -120,6 +120,12 @@ type decision struct {
 	// private records how the durable torrent record was written. A
 	// decision made as public is stale once the hash is seen private.
 	private bool
+	// seal rewrites as private the public record a private pick of the
+	// bound copy kept (descriptor), and verifies the binding again; nil
+	// for any other decision. Publication through a private add calls it,
+	// once the item is protected: the store binds such an add only to a
+	// private record.
+	seal func(context.Context, *decision) error
 	// capped marks a decision made on a share-limited search after
 	// maxShareWaits: it is never cached for another job.
 	capped bool
@@ -846,11 +852,22 @@ func (d *decision) addItem(t *core.Title, r core.Release, a debrid.KeepInventory
 
 func (p *pass) describe(ctx context.Context, d *decision, r core.Release, files []debrid.KeepFile, now time.Time) error {
 	r.InfoHash = r.TorrentInfoHash()
-	key, private, err := p.descriptor(ctx, r, files, d.binding)
+	key, private, err := p.descriptor(ctx, r, files, d.binding, p.bound)
 	if err != nil {
 		return err
 	}
 	d.private = private
+	if private && p.bound != "" && string(key) == p.bound {
+		d.seal = func(ctx context.Context, d *decision) error {
+			if _, _, err := p.descriptor(ctx, r, files, d.binding, ""); err != nil {
+				return err
+			}
+			if !p.verified(ctx, d) {
+				return keep.ErrStale
+			}
+			return nil
+		}
+	}
 	d.hold = keep.Hold{ReleaseID: r.ID, Protocol: core.ProtocolTorrent, ContentKey: r.InfoHash, Name: r.Name, Size: r.Size, VaultKey: string(key), VerifiedAt: now}
 	return nil
 }

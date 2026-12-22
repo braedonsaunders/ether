@@ -29,10 +29,11 @@ func (v cancelPut) Put(ctx context.Context, r vault.PutRequest) (vault.Key, erro
 // unproven, and so does one whose file the record has in another size.
 func TestRewriteKeepsProofs(t *testing.T) {
 	const (
+		added    = "a private pick added for a bound title"
 		held     = "a private copy held on the account, for a new title"
 		moreFile = "a file the record does not list, for a new title"
 	)
-	for _, via := range []string{held, moreFile} {
+	for _, via := range []string{added, held, moreFile} {
 		for _, end := range []string{"success", "failed settlement", "cancelled job"} {
 			t.Run(via+"/"+end, func(t *testing.T) {
 				core.ForgetPrivateHashes()
@@ -113,16 +114,28 @@ func TestRewriteKeepsProofs(t *testing.T) {
 				before := revisions()
 
 				// The rewrite: a private record of the same files, or one more.
-				ep, row := 7, rel
+				ep, row := 2, rel
+				if via != added {
+					ep = 7
+				}
 				row.Target = &core.ReleaseTarget{Season: 1, Episode: ep, PackID: "parent"}
 				row.Private = via != moreFile
 				row.ID, row.IndexerID, row.Name = "tracker-1", "tracker", "Signal.S01.1080p.WEB"
 				s.Title = func(context.Context, core.RatingKey) (*core.Title, error) { return title(ep), nil }
 				s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return []core.Release{row}, nil }
-				k := must(s.Store.Add(ctx, keep.Keep{TitleKey: title(ep).Key, Profile: "HD"}, keep.Reason{Reason: "owner"}))
-				keeps[ep] = k.ID
-				a.Items = map[string][]debrid.KeepItem{hash: {{ID: "item"}}}
-				next := leaseJob(t, s, must(s.Store.AddJob(ctx, keep.Job{KeepID: k.ID, Kind: keep.JobAdd})))
+				job := keep.Job{Kind: keep.JobAdd}
+				if via == added {
+					job = keep.Job{KeepID: keeps[2], TitleKey: title(2).Key, Kind: keep.JobRetry, Reason: keep.ReasonPicked, ResumeRelease: privatePick(row)}
+					s.Add = func(ctx context.Context, id string, q debrid.KeepAdd) (debrid.KeepReceipt, error) {
+						check(t, authorize(ctx, id, q))
+						return debrid.KeepReceipt{Sent: true, Outcome: debrid.KeepReady, ItemID: "item", ClaimID: "claim", Origin: "created", Proof: "strong"}, nil
+					}
+				} else {
+					k := must(s.Store.Add(ctx, keep.Keep{TitleKey: title(ep).Key, Profile: "HD"}, keep.Reason{Reason: "owner"}))
+					job.KeepID, keeps[ep] = k.ID, k.ID
+					a.Items = map[string][]debrid.KeepItem{hash: {{ID: "item"}}}
+				}
+				next := leaseJob(t, s, must(s.Store.AddJob(ctx, job)))
 				runCtx, cancel := context.WithCancel(ctx)
 				defer cancel()
 				if end == "cancelled job" {
@@ -138,7 +151,9 @@ func TestRewriteKeepsProofs(t *testing.T) {
 				want := []int{2, 3, 4}
 				if end == "success" {
 					finish(t, s, next, r)
-					want = append(want, 7)
+					if via != added {
+						want = append(want, 7)
+					}
 				} else if r.Release != nil {
 					r.Release()
 				}

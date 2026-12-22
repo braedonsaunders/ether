@@ -457,6 +457,117 @@ func TestPickBoundCopyOnReadyAdd(t *testing.T) {
 	}
 }
 
+// A private pick of the content the title is bound to as a public copy,
+// added because the inventory missed it, binds through its own private
+// add: at the answer, or when the followed item has finished. The stored
+// record turns private only once the item is protected, so a pass that
+// fails before that leaves the old copy Ready, and a later one binds.
+func TestPickPrivateAddOfBoundCopy(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		outcome debrid.KeepOutcome
+		blocked int // passes whose removal check fails
+		lost    int // the pass whose settlement is never applied
+	}{
+		{"bound at the answer", debrid.KeepReady, 0, 0},
+		{"protection fails at the answer", debrid.KeepReady, 1, 0},
+		{"followed, then finished", debrid.KeepPending, 0, 0},
+		{"followed, protection fails once", debrid.KeepPending, 2, 0},
+		{"followed, the settlement is lost once", debrid.KeepPending, 0, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			core.ForgetPrivateHashes()
+			t.Cleanup(core.ForgetPrivateHashes)
+			ctx := t.Context()
+			s, j := execution(t)
+			rows, _ := pickRows()
+			bound := rows[3]
+			heldItems(&s, bound.TorrentInfoHash())
+			a := s.Inventories(ctx)[0]
+			s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return []core.Release{bound}, nil }
+			j = finish(t, s, j, s.NewPass().Run(ctx, j))
+			old := must(s.Store.Bindings(ctx, j.KeepID))[0]
+			check(t, s.Store.RememberAccount(ctx, a.ProviderID, a.CredentialFP, a.Fingerprint, func() bool { return true }))
+			state := func() keep.State {
+				return must(s.Store.Page(ctx, 0, 1, keep.Evidence{Configured: map[string]string{a.ProviderID: a.CredentialFP}})).Keeps[0].Rows[0].State
+			}
+			entryPrivate := func() bool {
+				return must(s.Vault.Entry(core.WithExplicitPlay(ctx), vault.Key(must(s.Store.Hold(ctx, old.HoldID)).VaultKey))).Private
+			}
+			if j.Status != keep.JobDone || state().Kind != keep.Ready || entryPrivate() {
+				t.Fatalf("first bind %+v", j)
+			}
+			picked := bound
+			picked.ID, picked.IndexerID, picked.Name, picked.Private = "tracker-1", "tracker", "Signal.S01.1080p.WEB", true
+			s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return []core.Release{picked}, nil }
+			missed := a
+			missed.Items = map[string][]debrid.KeepItem{}
+			s.Inventories = func(context.Context) []debrid.KeepInventory { return []debrid.KeepInventory{missed} }
+			adds, pass := 0, 0
+			s.Add = func(ctx context.Context, id string, q debrid.KeepAdd) (debrid.KeepReceipt, error) {
+				adds++
+				check(t, authorize(ctx, id, q))
+				return debrid.KeepReceipt{Sent: true, Outcome: tc.outcome, ItemID: "item", ClaimID: "claim", Origin: "created", Proof: "strong"}, nil
+			}
+			s.RemovalStarted = func(context.Context, string, string, string) (bool, error) {
+				if pass <= tc.blocked {
+					return false, errors.New("removal state unreadable")
+				}
+				return false, nil
+			}
+			next := must(s.Store.AddJob(ctx, keep.Job{KeepID: j.KeepID, TitleKey: j.TitleKey, Kind: keep.JobRetry, Reason: keep.ReasonPicked, ResumeRelease: privatePick(picked)}))
+			now := executionTime
+			for pass = 1; pass <= 4; pass++ {
+				if open := must(s.Store.TitleDispatches(ctx, j.KeepID, j.TitleKey)); len(open) != 0 {
+					// The leader finds the item finished and hands it over.
+					now = now.Add(time.Hour)
+					s.Store.SetDatabaseClock(func(context.Context) (time.Time, error) { return now, nil })
+					in := keep.Settlement{DispatchID: open[0].ID, Reading: keep.Reading{State: keep.ReadLookup, At: now, Item: keep.ItemUsable, ItemID: "item"}}
+					must(s.Store.SettleDispatch(ctx, keep.Settler{Node: "leader"}, in, runner.Continuation(runner.Result{})))
+					next = must(s.Store.Job(ctx, next.ID))
+				}
+				next = leaseJob(t, s, next)
+				r := s.NewPass().Run(ctx, next)
+				if pass == tc.lost {
+					if r.Settle == nil || !entryPrivate() {
+						t.Fatalf("pass %d: nothing to lose: %+v", pass, r)
+					}
+					must(s.Store.Requeue(ctx, next.OwnerNode))
+					next = must(s.Store.Job(ctx, next.ID))
+					t.Logf("the bound copy after a lost settlement: %+v", state())
+				} else if r.Settle != nil {
+					// Applied as the runner does: a refused settlement leaves
+					// the job to its next run.
+					if _, err := s.Store.SettleDispatch(ctx, keep.Settler{Node: next.OwnerNode, Owner: next}, *r.Settle, runner.Continuation(r)); err != nil {
+						t.Logf("pass %d: %v", pass, err)
+						must(s.Store.Requeue(ctx, next.OwnerNode))
+					}
+					next = must(s.Store.Job(ctx, next.ID))
+				} else {
+					next = finish(t, s, next, r)
+				}
+				if r.Release != nil {
+					r.Release()
+				}
+				if next.Status == keep.JobDone {
+					break
+				}
+				if pass <= tc.blocked && (state().Kind != keep.Ready || entryPrivate()) {
+					t.Fatalf("pass %d: the bound copy changed before protection: %+v, private %v", pass, state(), entryPrivate())
+				}
+			}
+			b := must(s.Store.Bindings(ctx, j.KeepID))[0]
+			entry := must(s.Vault.Entry(core.WithExplicitPlay(ctx), vault.Key(must(s.Store.Hold(ctx, b.HoldID)).VaultKey)))
+			if next.Status != keep.JobDone || adds != 1 || next.Adds != 1 || len(must(s.Store.TitleDispatches(ctx, j.KeepID, j.TitleKey))) != 0 {
+				t.Fatalf("not bound after %d passes: sent %d, job %+v", pass, adds, next)
+			}
+			if b.ReleaseID != picked.ID || b.BoundBy != keep.BoundByPick || b.HoldID != old.HoldID || !entry.Private || state().Kind != keep.Ready {
+				t.Fatalf("binding %+v, private %v, state %+v", b, entry.Private, state())
+			}
+		})
+	}
+}
+
 // Targets without a file index choose the file by what it is: a reordered
 // list chooses the same file. The position decides only (i) for an
 // index-only target, (ii) for an indexed pack selection, which checks an

@@ -75,7 +75,7 @@ func fileList(files []debrid.KeepFile) ([]debrid.File, keep.Selection, bool) {
 // one step stricter than Play's per-copy rule, because an unattended job
 // must not bind a public twin of a private torrent as public. A private
 // record is written with a bare hash; tracker data is never carried over.
-func (p *pass) descriptor(ctx context.Context, r core.Release, files []debrid.KeepFile, b keep.Binding) (vault.Key, bool, error) {
+func (p *pass) descriptor(ctx context.Context, r core.Release, files []debrid.KeepFile, b keep.Binding, bound string) (vault.Key, bool, error) {
 	key := vault.TorrentKey(r.InfoHash)
 	entry, err := p.Vault.Entry(ctx, key)
 	switch {
@@ -87,11 +87,12 @@ func (p *pass) descriptor(ctx context.Context, r core.Release, files []debrid.Ke
 	}
 	private := r.Private || err == nil && entry.Private || core.PrivateHashSeen(r.InfoHash)
 	old, err := p.Vault.Get(ctx, key)
-	// A pick of the copy the title is bound to (pass.bound) keeps the
-	// record as it is when it covers the file: a privacy-only rewrite
+	// A pick of the copy the title is bound to (bound, pass.bound) keeps
+	// the record as it is when it covers the file: a privacy-only rewrite
 	// would change the record under the published binding before the pick
-	// publishes. The pick itself stays private.
-	if err == nil && b.CoveredBy(old, key) && (!private || entry.Private || p.bound != "" && string(key) == p.bound) {
+	// publishes. The pick itself stays private, and one published through
+	// its own private add rewrites the record then (decision.seal).
+	if err == nil && b.CoveredBy(old, key) && (!private || entry.Private || bound != "" && string(key) == bound) {
 		return key, private, nil
 	}
 	if err != nil && !errors.Is(err, vault.ErrNotFound) && !errors.Is(err, vault.ErrPayloadMissing) {
