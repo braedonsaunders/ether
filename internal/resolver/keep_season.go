@@ -24,9 +24,12 @@ func (s *Service) KeepSeason(t *core.Title) (int, bool) {
 
 // seasonRequest asks for the whole season of t. It has nothing of the episode
 // itself, so every episode of the season asks the same question and shares the
-// answer the indexers' cache holds.
+// answer the indexers' cache holds. The names an anime database has for the
+// season are not in it: they are never sent, and each episode is ranked by its
+// own.
 func seasonRequest(t *core.Title) core.SearchRequest {
 	req := core.AliasSearchRequest(searchRequestFor(t), core.EpisodeNumber{Season: t.Season})
+	req.Anime = t.IsAnime() // else a source that lists only anime is left out
 	req.ItemKey, req.ArrEpisodeTVDB, req.AbsoluteEpisode, req.EpisodeTitle = 0, 0, 0, ""
 	req.Released = time.Time{}
 	return req
@@ -101,6 +104,13 @@ func (s *Service) seasonForKeep(ctx context.Context, t *core.Title, use func(con
 			incomplete = errors.Join(incomplete, core.ErrSourceUnavailable)
 		}
 		incomplete = s.keepVerdict(coverage, gather, incomplete)
+		// The question was for no episode, so nothing a source says of one is
+		// its answer, as when an add-on is asked for the season's first. The
+		// rows are copied: other searches can have the same.
+		rows = slices.Clone(expandReleaseFallbacks(rows))
+		for i, r := range rows {
+			rows[i] = askedAsPack(r)
+		}
 	}
 	use(ctx, func(ctx context.Context, e *core.Title, profile string, review *core.KeepReview) ([]core.Release, error) {
 		if n, ok := s.KeepSeason(e); !ok || n != season {
@@ -111,13 +121,7 @@ func (s *Service) seasonForKeep(ctx context.Context, t *core.Title, use func(con
 		ctx, own := core.WithSearchCoverage(ctx)
 		return s.rankForKeep(ctx, e, profile, review, func(_ context.Context, search core.SearchRequest) ([]core.Release, func() error) {
 			ask()
-			mine := s.normalizeSearchResults(search, rows)
-			if !slices.ContainsFunc(core.EpisodeSearchNumbers(search), func(n core.EpisodeNumber) bool { return n.Season == season }) {
-				// Releases number this episode in another season, which
-				// was not asked for.
-				mine = nil
-			}
-			return mine, func() error {
+			return normalizedRows(search, rows), func() error {
 				return errors.Join(incomplete, s.keepVerdict(own, gather, nil))
 			}
 		})

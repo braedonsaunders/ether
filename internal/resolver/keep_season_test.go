@@ -256,3 +256,103 @@ func TestReviewSeasonUsenet(t *testing.T) {
 		}
 	}
 }
+
+// Each episode is ranked as its own search ranks the same rows: the same
+// order, IDs and targets by its own profile, and the same reasons.
+func TestSeasonRankingIsTheEpisodesOwn(t *testing.T) {
+	rows := []core.Release{
+		lanternRow("pack720", "Paper.Lanterns.S02.720p.WEB-DL.H264-GRP", 9000),
+		lanternRow("single1", "Paper.Lanterns.S02E01.1080p.WEB-DL.H264-GRP", 2000),
+		lanternRow("pack2160", "Paper.Lanterns.S02.2160p.WEB-DL.H265-GRP", 60000),
+		lanternRow("single3", "Paper.Lanterns.S02E03.2160p.WEB-DL.H265-GRP", 7000),
+		lanternRow("range", "Paper.Lanterns.S02E01-E03.1080p.BluRay.H264-GRP", 9000),
+		lanternRow("pack1080", "Paper.Lanterns.S02.1080p.WEB-DL.H264-GRP", 20000),
+		lanternRow("cam", "Paper.Lanterns.S02E01.HDCAM.H264-GRP", 900),
+		lanternRow("other", "Tin.Lanterns.S02.1080p.WEB-DL.H264-GRP", 20000),
+	}
+	anime := func(e *core.Title) *core.Title {
+		e.Keywords, e.Language, e.Genres = []string{"anime"}, "ja", []string{"Animation"}
+		return e
+	}
+	for _, tc := range []struct {
+		name  string
+		title func(season, episode int) *core.Title
+	}{
+		{"series", lanternEpisode},
+		{"anime", func(season, episode int) *core.Title { return anime(lanternEpisode(season, episode)) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, idx := seasonService(t, rows...)
+			var episodes []core.KeepSeasonEpisode
+			for n := 1; n <= 3; n++ {
+				for _, profile := range []string{"1080p", "4K"} {
+					episodes = append(episodes, core.KeepSeasonEpisode{Title: tc.title(2, n), Profile: profile})
+				}
+			}
+			got, err := s.ReviewSeasonForKeep(t.Context(), episodes)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if q := idx.asked[0]; q.Anime != episodes[0].Title.IsAnime() {
+				t.Errorf("asked with anime %v", q.Anime)
+			}
+			for i, e := range episodes {
+				own, err := s.ReviewForKeep(t.Context(), e.Title, e.Profile)
+				if err != nil || len(own.Eligible) < 3 || len(own.RuledOut) == 0 {
+					t.Fatal(names(own.Eligible), err)
+				}
+				if !reflect.DeepEqual(got[i].KeepReview, own) || got[i].Err != nil {
+					t.Errorf("episode %d by %s: %v %v\nits own search: %v", e.Title.Episode, e.Profile, names(got[i].Eligible), got[i].Err, names(own.Eligible))
+				}
+			}
+			if a, b := names(got[0].Eligible), names(got[1].Eligible); slices.Equal(a, b) {
+				t.Errorf("both profiles rank %v", a)
+			}
+		})
+	}
+}
+
+// Whatever a source says of one episode, as an add-on does that was asked
+// for the season by its first, does not reach another: no file name goes with
+// a pack into an episode's target, and the search finds the same release again.
+func TestSeasonRowsNameNoFile(t *testing.T) {
+	for _, name := range []string{"Paper.Lanterns.S02.1080p.WEB-DL.H264-GRP", "Paper.Lanterns.S02E01-E03.1080p.WEB-DL.H264-GRP", "Paper Lanterns Season 2 1080p WEB-DL H264-GRP"} {
+		pack := lanternRow("addon", name, 2000)
+		pack.GUID, pack.FileName = "btih:"+pack.InfoHash, "Pilot.mkv"
+		pack.MagnetURL = "magnet:?xt=urn:btih:" + pack.InfoHash
+		s, _ := seasonService(t, pack)
+		for _, n := range []int{1, 3} {
+			got, err := s.ReviewSeasonForKeep(t.Context(), []core.KeepSeasonEpisode{{Title: lanternEpisode(2, n), Profile: "1080p"}})
+			if err != nil || len(got[0].Eligible) != 1 {
+				t.Fatal(name, got, err)
+			}
+			r := got[0].Eligible[0]
+			if r.FileName != "" || r.Target == nil || r.Target.FileName != "" || r.Target.Episode != n {
+				t.Errorf("%s, episode %d: file %q, target %+v", name, n, r.FileName, r.Target)
+			}
+			again, err := s.SearchSeasonForKeep(t.Context(), lanternEpisode(2, n), "1080p")
+			if err != nil || !reflect.DeepEqual(again, got[0].Eligible) {
+				t.Errorf("%s, episode %d: found again %+v, %v", name, n, again, err)
+			}
+		}
+	}
+}
+
+// Play reads which episode numbers a search has seen. A season search for
+// Keep leaves that alone.
+func TestSeasonSearchLeavesPlaysNumbers(t *testing.T) {
+	s, _ := seasonService(t, lanternRow("single1", "Paper.Lanterns.S02E01.1080p.WEB-DL.H264-GRP", 2000), lanternRow("single2", "Paper.Lanterns.S02E02.1080p.WEB-DL.H264-GRP", 2000))
+	e := lanternEpisode(2, 1)
+	if _, err := s.ReviewSeasonForKeep(t.Context(), []core.KeepSeasonEpisode{{Title: e, Profile: "1080p"}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.SearchSeasonForKeep(t.Context(), e, "1080p"); err != nil {
+		t.Fatal(err)
+	}
+	if len(s.seasonReleaseNumbers) != 0 {
+		t.Errorf("stored %+v", s.seasonReleaseNumbers)
+	}
+	if _, err := s.SearchForKeep(t.Context(), e, "1080p"); err != nil || len(s.seasonReleaseNumbers) != 1 {
+		t.Errorf("the episode's own search stored %+v, %v", s.seasonReleaseNumbers, err)
+	}
+}

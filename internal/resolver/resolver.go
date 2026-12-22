@@ -2095,6 +2095,13 @@ func filterOutPlaceholders(in []core.Release) []core.Release {
 }
 
 func (s *Service) normalizeSearchResults(req core.SearchRequest, results []core.Release) []core.Release {
+	results = normalizedRows(req, results)
+	s.rememberSeasonReleaseNumbers(req, results)
+	return results
+}
+
+// normalizedRows is normalizeSearchResults without a trace of the search.
+func normalizedRows(req core.SearchRequest, results []core.Release) []core.Release {
 	// Indexers can return the same result slice to concurrent searches.
 	results = slices.Clone(filterOutPlaceholders(expandReleaseFallbacks(results)))
 	for i := range results {
@@ -2106,7 +2113,6 @@ func (s *Service) normalizeSearchResults(req core.SearchRequest, results []core.
 		// sees the same per-episode release ID.
 		results[i] = withTarget(results[i], req)
 	}
-	s.rememberSeasonReleaseNumbers(req, results)
 	return results
 }
 
