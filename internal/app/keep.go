@@ -545,6 +545,18 @@ func (a *App) keptService() *keep.Service {
 	return s
 }
 
+// debridAccounts serves the backup and the restore of debrid accounts. A
+// restore under way ends with the server's own work, before the database.
+func (a *App) debridAccounts() *admin.DebridAccounts {
+	if a.debrid == nil || a.auditLog() == nil {
+		return nil // no change to an account goes unrecorded
+	}
+	start := func(run func(context.Context)) bool {
+		return a.workers.Start(originated("debrid account restore", run))
+	}
+	return admin.NewDebridAccounts(a.opts.DataDir, a.debrid, start, a.auditLog(), a.log)
+}
+
 // keepProfile is the library profile user id (zero: the home profile) would
 // play the catalogued title with.
 func (a *App) keepProfile(ctx context.Context, id int64, key core.RatingKey) (string, error) {

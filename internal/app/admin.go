@@ -80,6 +80,7 @@ func (a *App) buildAdmin() http.Handler {
 		Admins:           a.administrators(),
 		Kept:             a.keptService(),
 		OwnRequests:      a.ownRequests,
+		DebridAccounts:   a.debridAccounts(),
 		HasSeasons:       a.hasSeasons,
 		Season:           a.seasonFor,
 		SeasonPrefs:      a.seasonPrefs,

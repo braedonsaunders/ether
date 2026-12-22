@@ -152,10 +152,12 @@ type Deps struct {
 	// Kept serves /api/kept; nil answers 503.
 	Kept *keep.Service
 	// OwnRequests are the titles that a viewer asked for; nil for none.
-	OwnRequests   func(ctx context.Context, viewer int64) ([]OwnRequest, error)
-	ConsoleStream *StreamHub
-	SignInPlugins func(context.Context) ([]SignInChoice, error)
-	SQLiteHealth  func() *store.SQLiteHealth
+	OwnRequests func(ctx context.Context, viewer int64) ([]OwnRequest, error)
+	// DebridAccounts serves /api/debrid; nil answers 503.
+	DebridAccounts *DebridAccounts
+	ConsoleStream  *StreamHub
+	SignInPlugins  func(context.Context) ([]SignInChoice, error)
+	SQLiteHealth   func() *store.SQLiteHealth
 	// ReadyCheck reports whether this node is ready to accept new traffic.
 	// Optional; nil reports ready.
 	ReadyCheck         func(context.Context) (bool, string)
@@ -700,6 +702,7 @@ func (h *Handler) routes() *route.Mux {
 	api("POST /api/kept-requests/seen", h.handleKept)
 	api("POST /api/kept-requests/{id}/answer", h.handleKept)
 	api("POST /api/kept-requests/{id}/allow", h.handleKept)
+	h.debridAccountRoutes(api)
 	// Public bootstrap: minimal, non-sensitive; the SPA needs it before auth.
 	mux.HandleFunc("GET /api/bootstrap", h.handleBootstrap)
 	mux.HandleFunc("GET /api/health", h.handleHealth)
