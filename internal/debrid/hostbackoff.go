@@ -37,6 +37,9 @@ type hostBackoffState struct {
 	failures int
 	until    time.Time
 	last     time.Time // latest failure
+	// recovered is made by the first request that waits and closed when the
+	// host has answered again.
+	recovered chan struct{}
 }
 
 func newHostBackoff(log *slog.Logger) *hostBackoff {
@@ -55,13 +58,18 @@ func (b *hostBackoff) delay(n int) time.Duration {
 	return min(d, b.max)
 }
 
-// wait blocks until host's backoff has passed or ctx ends.
+// wait blocks until host's backoff has passed, another request to it has
+// succeeded, or ctx ends.
 func (b *hostBackoff) wait(ctx context.Context, host string) error {
 	b.mu.Lock()
 	st := b.hosts[host]
 	var d time.Duration
+	var recovered chan struct{}
 	if st != nil {
-		d = st.until.Sub(b.now())
+		if d = st.until.Sub(b.now()); d > 0 && st.recovered == nil {
+			st.recovered = make(chan struct{})
+		}
+		recovered = st.recovered
 	}
 	b.mu.Unlock()
 	if d <= 0 {
@@ -72,6 +80,8 @@ func (b *hostBackoff) wait(ctx context.Context, host string) error {
 	select {
 	case <-t.C:
 		return nil
+	case <-recovered:
+		return ctx.Err()
 	case <-ctx.Done():
 		return ctx.Err()
 	}
@@ -105,11 +115,14 @@ func (b *hostBackoff) down(host string) bool {
 	return st != nil && st.failures >= hostDownAfter && b.now().Sub(st.last) < hostDownTTL
 }
 
-// success clears host's backoff.
+// success clears host's backoff and releases the requests that wait for it.
 func (b *hostBackoff) success(host string) {
 	b.mu.Lock()
 	st := b.hosts[host]
 	delete(b.hosts, host)
+	if st != nil && st.recovered != nil {
+		close(st.recovered)
+	}
 	b.mu.Unlock()
 	if st != nil && b.log != nil {
 		b.log.Info("debrid host recovered", "host", host, "failures", st.failures)
