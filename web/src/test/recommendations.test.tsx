@@ -654,6 +654,77 @@ describe("Recommendations designer", () => {
     expect(slot(south)).toBe(slot(north) + 1);
   });
 
+  it.each(["Cancel", "Escape"])(
+    "does not mark a clean child setup %s as unfinished",
+    async (close) => {
+      const { fake } = renderApp("/recommendations?editing=3");
+      await screen.findByRole("region", { name: "#1: Continue Watching" }, WAIT);
+      fireEvent.click(screen.getByRole("button", { name: "Whose screen" }));
+      fireEvent.click(screen.getByRole("menuitem", { name: "Set up a kid’s viewing" }));
+      const setup = await screen.findByRole("dialog", { name: "Set up The Kids as a child" }, WAIT);
+      fireEvent.click(within(setup).getByRole("radio", { name: "Young children" }));
+      if (close === "Cancel")
+        fireEvent.click(within(setup).getByRole("button", { name: "Cancel" }));
+      else fireEvent.keyDown(setup, { key: "Escape" });
+      await waitFor(() => expect(setup).not.toBeInTheDocument(), WAIT);
+      expect(screen.queryByText("Child setup for The Kids wasn’t finished.")).toBeNull();
+      expect(localStorage.getItem("ether.childSetup.pending:3")).toBeNull();
+      expect(calls(fake, "PATCH", "/users/3")).toHaveLength(0);
+      expect(calls(fake, "PUT", "/safety/policies/3")).toHaveLength(0);
+    },
+  );
+
+  it("can continue or dismiss child setup when a save only partially succeeds", async () => {
+    let savedRating = false;
+    let rejectHomeRead = true;
+    const { fake } = renderApp("/recommendations?editing=3&task=child", {}, (fixture) => {
+      const fetch = fixture.fetch;
+      fixture.fetch = async (input, init) => {
+        const path = String(input);
+        if (savedRating && rejectHomeRead && path.endsWith("/pages/home") && !init?.method) {
+          rejectHomeRead = false;
+          return Response.json({ error: { message: "Fixture Home save failed" } }, { status: 500 });
+        }
+        const response = await fetch(input, init);
+        if (init?.method === "PATCH" && path.endsWith("/users/3") && response.ok)
+          savedRating = true;
+        return response;
+      };
+    });
+    const setup = await screen.findByRole("dialog", { name: "Set up The Kids as a child" }, WAIT);
+    const wizard = within(setup);
+    fireEvent.click(wizard.getByRole("radio", { name: "Young children" }));
+    const next = wizard.getByRole("button", { name: "Next" });
+    for (let step = 0; step < 3; step++) {
+      await waitFor(() => expect(next).toBeEnabled(), WAIT);
+      fireEvent.click(next);
+    }
+    fireEvent.click(wizard.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(rejectHomeRead).toBe(false), WAIT);
+    const cancel = wizard.getByRole("button", { name: "Cancel" });
+    await waitFor(() => expect(cancel).toBeEnabled(), WAIT);
+    expect(calls(fake, "PATCH", "/users/3")[0]?.body).toMatchObject({ maxContentRating: "TV-Y" });
+    expect(calls(fake, "PUT", "/pages/home")).toHaveLength(0);
+    fireEvent.click(cancel);
+
+    const text = "Child setup for The Kids wasn’t finished.";
+    const banner = (await screen.findByText(text, {}, WAIT)).parentElement!;
+    expect(localStorage.getItem("ether.childSetup.pending:3")).toBe("yes");
+    fireEvent.click(within(banner).getByRole("button", { name: "Continue" }));
+    const reopened = await screen.findByRole(
+      "dialog",
+      { name: "Set up The Kids as a child" },
+      WAIT,
+    );
+    expect(screen.queryByText(text)).toBeNull();
+    fireEvent.click(within(reopened).getByRole("button", { name: "Cancel" }));
+    const notice = (await screen.findByText(text, {}, WAIT)).parentElement!;
+    fireEvent.click(within(notice).getByRole("button", { name: "Dismiss" }));
+    expect(screen.queryByText(text)).toBeNull();
+    expect(localStorage.getItem("ether.childSetup.pending:3")).toBeNull();
+    expect(calls(fake, "PATCH", "/users/3")).toHaveLength(1);
+  });
+
   it("keeps saved safety settings when applying a child preset and opting in to its keyword blocks", async () => {
     const { fake } = renderApp("/recommendations?editing=3");
     await fake.fetch("/ether/api/safety/policies/3", {

@@ -2855,6 +2855,11 @@ function PageEditor({
     setChildSetup(true);
   }
 
+  function setChildSetupPending(viewer: number, pending: boolean) {
+    rememberUnfinishedSetup(viewer, pending);
+    setUnfinishedChild((previous) => (pending ? viewer : previous === viewer ? null : previous));
+  }
+
   const hiddenIsGone =
     hidePreview?.context === dedupeContext &&
     preview &&
@@ -3193,15 +3198,25 @@ function PageEditor({
           })}
         </p>
       ) : null}
-      {shownViewerId &&
-      (unfinishedChild === shownViewerId || unfinishedSetup(shownViewerId)) &&
+      {shownViewer &&
+      !shownViewer.isOwner &&
+      (unfinishedChild === shownViewer.id || unfinishedSetup(shownViewer.id)) &&
       !childSetup ? (
-        <p
-          role="status"
-          className="mb-3 rounded-lg border border-warning/40 bg-warning-subtle px-3 py-2 text-sm"
-        >
-          {t("{viewer} isn’t set up yet", { viewer: shownName ?? "" })}
-        </p>
+        <div className="mb-3 flex flex-wrap items-center gap-2 rounded-lg border border-warning/40 bg-warning-subtle px-3 py-2 text-sm">
+          <p role="status" className="flex-1">
+            {t("Child setup for {viewer} wasn’t finished.", { viewer: viewerName(shownViewer) })}
+          </p>
+          <Button size="sm" variant="outline" onClick={() => launchChild(shownViewer.id)}>
+            {t("Continue")}
+          </Button>
+          <Button
+            size="sm"
+            variant="ghost"
+            onClick={() => setChildSetupPending(shownViewer.id, false)}
+          >
+            {t("Dismiss")}
+          </Button>
+        </div>
       ) : null}
       {conflict ? (
         <div className="mb-3 flex flex-wrap items-center gap-3 rounded-xl border border-warning/40 bg-warning-subtle px-4 py-3 text-sm">
@@ -3558,28 +3573,31 @@ function PageEditor({
             })
             .sort((a, b) => a.order - b.order)}
           onClose={() => {
-            rememberUnfinishedSetup(editingViewer.id, true);
-            setUnfinishedChild(editingViewer.id);
             setChildSetup(false);
             if (params.has("task")) setQuery({ task: null });
           }}
+          onPartialSave={() => setChildSetupPending(editingViewer.id, true)}
           onComplete={() => {
-            rememberUnfinishedSetup(editingViewer.id, false);
-            setUnfinishedChild(null);
+            setChildSetupPending(editingViewer.id, false);
             setChildSetup(false);
             if (params.has("task")) setQuery({ task: null });
           }}
           onSavePage={async (rating, onlyFixed, selectedRows, libraryRows) => {
             const viewer = editingViewer.id;
-            if (libraryRows)
-              await Promise.all(
+            if (libraryRows) {
+              const results = await Promise.allSettled(
                 libraryRows.keys.map(async (key) => {
                   const { page } = await api.page(key);
                   const previous = variantFor(page, viewer)?.onlyFixed ?? page.onlyFixed ?? false;
-                  if (previous !== libraryRows.onlyFixed)
+                  if (previous !== libraryRows.onlyFixed) {
                     await api.putPage(withOnlyFixed(page, viewer, libraryRows.onlyFixed), viewer);
+                    setChildSetupPending(viewer, true);
+                  }
                 }),
               );
+              const failed = results.find((result) => result.status === "rejected");
+              if (failed) throw failed.reason;
+            }
             const latest = await api.page(saved.key);
             const current = live.current.draft;
             const commitViewerDraft =
@@ -3589,9 +3607,11 @@ function PageEditor({
               : latest.page;
             if (!rebased) throw new Error(t("Someone else saved this page"));
             const proposed = withChildHomeRows(rebased, viewer, onlyFixed, selectedRows);
-            const next = hasPageChanges(latest.page, proposed)
-              ? await api.putPage(proposed, viewer)
-              : latest;
+            let next = latest;
+            if (hasPageChanges(latest.page, proposed)) {
+              next = await api.putPage(proposed, viewer);
+              setChildSetupPending(viewer, true);
+            }
             if (commitViewerDraft || !current || !hasPageChanges(saved, current)) {
               clearSubmittedDrafts(saved.key, next.page.revision);
               setRecovery(null);

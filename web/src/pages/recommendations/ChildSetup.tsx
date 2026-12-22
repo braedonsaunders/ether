@@ -99,6 +99,7 @@ export function ChildSetup({
   homeRows,
   currentOnlyFixed,
   onClose,
+  onPartialSave,
   onSavePage,
   onComplete,
 }: {
@@ -106,6 +107,7 @@ export function ChildSetup({
   homeRows: HomeRowChoice[];
   currentOnlyFixed: boolean;
   onClose: () => void;
+  onPartialSave: () => void;
   onComplete: () => void;
   onSavePage: (
     rating: string,
@@ -255,7 +257,10 @@ export function ChildSetup({
           ...(limits.rating !== current.rating ? { maxContentRating: limits.rating } : {}),
           ...(libraryChanges.length ? { allowedLibraries: allLibraries ? [] : selectedIds } : {}),
         };
-        if (Object.keys(userChanges).length) await api.updateUser(viewer.id, userChanges);
+        if (Object.keys(userChanges).length) {
+          await api.updateUser(viewer.id, userChanges);
+          onPartialSave();
+        }
         if (!equalValue(limits.policy, current.policy)) {
           const url = `/safety/policies/${viewer.id}`;
           const latest = normalizePolicy(await apiFetch<Partial<SafetyPolicy>>(url));
@@ -270,8 +275,10 @@ export function ChildSetup({
           }
           if (!equalValue(current.policy.bedtime, limits.policy.bedtime))
             next.bedtime = limits.policy.bedtime ?? null;
-          if (!equalValue(latest, next))
+          if (!equalValue(latest, next)) {
             await apiFetch(url, { method: "PUT", body: JSON.stringify(next) });
+            onPartialSave();
+          }
         }
         setAccessSaved(true);
       }
