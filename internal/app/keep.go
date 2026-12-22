@@ -42,6 +42,7 @@ func (a *App) initKeep(installID string) {
 				InstallID: installID, Download: func() bool { return !a.cfg.Read().Debrid.CachedOnly },
 			}.LeaderPass(leader)
 		},
+		AddsOn: func() bool { return a.debrid != nil && a.debrid.KeepAddsAvailable() },
 	}
 }
 
@@ -200,7 +201,8 @@ func (a *App) startKeptReaders(ctx context.Context, background *backgroundGroup)
 	}
 }
 
-// keepStatus reports the Ready record on this node.
+// keepStatus reports Keep on this node: the Ready record, the kept-copy
+// stage, notes, and where Keep adds are on with their measures.
 func (a *App) keepStatus(context.Context) any {
 	if a.keepMirror == nil {
 		return nil
@@ -212,7 +214,21 @@ func (a *App) keepStatus(context.Context) any {
 	if a.keepNotes != nil {
 		out["notes"] = a.keepNotes.Status()
 	}
+	if s := a.keepRunner.Store; s != nil && a.debrid != nil {
+		out["adds"] = keepAddStatus{AddStatus: s.AddStatus(), Kinds: a.debrid.KeepAddKinds(), Clustered: a.clustered(), Available: a.debrid.KeepAddsAvailable()}
+	}
 	return out
+}
+
+// keepAddStatus is where Keep adds are on here, whether an account here
+// takes them now (Available: off on a cluster or for every kind, or with no
+// usable account of a kind that is on), and Keep's add measures on this
+// node since it started.
+type keepAddStatus struct {
+	keep.AddStatus
+	Kinds     []string `json:"kinds"`
+	Clustered bool     `json:"clustered"`
+	Available bool     `json:"available"`
 }
 
 // keptService serves the Kept API on the runner's own store, so its writes
