@@ -195,7 +195,7 @@ func (l *listWorker) readOnce(ctx context.Context, s *Store, accounts ListAccoun
 		var stale []int64
 		err := s.snapshot(ctx, func(st *Store) error {
 			var page Page
-			if err := st.readPage(ctx, &page, after, mirrorPage, Evidence{Configured: accounts.Configured}); err != nil {
+			if err := st.readListed(ctx, &page, after, mirrorPage, Evidence{Configured: accounts.Configured}); err != nil {
 				return err
 			}
 			if more = len(page.Keeps) == mirrorPage; more {
@@ -251,10 +251,10 @@ func (s *Store) staleList(ctx context.Context, ids []int64, keeps []Entry, a Lis
 	return stale, nil
 }
 
-// listOrphans are the rows of keeps that are gone: a server of an older
-// version ended them.
+// listOrphans are the rows of keeps that are gone or not listed: a server of
+// an older version ended them, or lists what only a show keeps.
 func (s *Store) listOrphans(ctx context.Context) (ids []int64, err error) {
-	err = s.each(ctx, `SELECT keep_id FROM keep_list l WHERE NOT EXISTS(SELECT 1 FROM keep_titles k WHERE k.id=l.keep_id AND k.scope='title')`, func(rows *sql.Rows) error {
+	err = s.each(ctx, `SELECT keep_id FROM keep_list l WHERE NOT EXISTS(SELECT 1 FROM keep_titles k WHERE k.id=l.keep_id AND k.scope='title' AND `+listedSQL("k.id")+`)`, func(rows *sql.Rows) error {
 		var id int64
 		err := rows.Scan(&id)
 		ids = append(ids, id)

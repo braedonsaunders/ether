@@ -23,6 +23,7 @@ func legacyTitles(t *testing.T, db *sql.DB) {
 		title := core.MovieKey(int64(i))
 		must(tx.ExecContext(t.Context(), `INSERT INTO keep_titles(title_key,created_at,updated_at) VALUES(?,0,0)`, title))
 		must(tx.ExecContext(t.Context(), `INSERT INTO keep_bindings(keep_id,title_key) SELECT id,title_key FROM keep_titles WHERE title_key=?`, title))
+		must(tx.ExecContext(t.Context(), `INSERT INTO keep_reasons(keep_id,reason,created_at) SELECT id,'owner',0 FROM keep_titles WHERE title_key=?`, title))
 		for _, status := range map[int][]string{0: {"failed"}, 1: {"failed", "queued"}}[i%100] {
 			must(tx.ExecContext(t.Context(), `INSERT INTO keep_jobs(keep_id,title_key,keep_revision,binding_revision,kind,status,outcome,created_at,updated_at)
  SELECT id,title_key,1,1,'add',?,?,0,0 FROM keep_titles WHERE title_key=?`, status, map[string]string{"failed": "exhausted"}[status], title))

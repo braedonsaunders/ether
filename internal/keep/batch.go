@@ -41,6 +41,9 @@ type Entry struct {
 	Keep
 	Reasons []Reason
 	Rows    []TitleRow
+	// Warnings is set for a show on the attention list: how many of the
+	// episodes it alone keeps warn. Rows then has the one of them kept first.
+	Warnings int
 }
 
 type TitleRow struct {
@@ -87,17 +90,26 @@ type TitleRow struct {
 // ErrPending is a read whose index or backfill an upgrade is still building.
 var ErrPending = errors.New("keep: upgrade still building this view")
 
-// List returns up to limit film and episode keeps after the given keep ID.
-// Counts and batch progress are of this page's rows and the jobs they show.
+// List returns up to limit listed film and episode keeps after the given keep
+// ID; an episode that only its show keeps is not listed. Counts and batch
+// progress are of this page's rows and the jobs they show.
 func (s Service) List(ctx context.Context, p Principal, after int64, limit int, e Evidence) (Page, error) {
 	if !p.allows("sources.view") {
 		return Page{}, ErrForbidden
 	}
-	return s.Store.Page(ctx, after, limit, e)
+	var page Page
+	if limit <= 0 {
+		return page, nil
+	}
+	if err := s.Store.snapshot(ctx, func(st *Store) error { return st.readListed(ctx, &page, after, limit, e) }); err != nil {
+		return Page{}, err
+	}
+	return page, nil
 }
 
-// Page reads a single snapshot in a bounded number of statements even for
-// large shows. A caller supplying a transaction controls its isolation.
+// Page returns every film and episode keep, listed or not. It reads a single
+// snapshot in a bounded number of statements. A caller supplying a transaction
+// controls its isolation.
 // At read committed, retry ErrStale if a new ID appears between reads.
 func (s *Store) Page(ctx context.Context, after int64, limit int, e Evidence) (page Page, err error) {
 	if limit <= 0 {
@@ -207,9 +219,18 @@ func (s *Store) each(ctx context.Context, query string, scan func(*sql.Rows) err
 	return rows.Err()
 }
 
+// pageReady is nil once the steps the title rows are read with are there.
+func (s *Store) pageReady(ctx context.Context) error {
+	ready, err := s.applied(ctx, "keep", 18, jobColumnsStep)
+	if err == nil && !ready {
+		err = ErrPending
+	}
+	return err
+}
+
 func (s *Store) readPage(ctx context.Context, p *Page, after int64, n int, e Evidence) error {
-	if ready, err := s.applied(ctx, "keep", 18, jobColumnsStep); err != nil || !ready {
-		return cmp.Or(err, ErrPending)
+	if err := s.pageReady(ctx); err != nil {
+		return err
 	}
 	err := s.each(ctx, `SELECT `+keepColumns+` FROM keep_titles WHERE id>? AND scope='title' ORDER BY id LIMIT ?`, func(rows *sql.Rows) error {
 		k, err := scanKeep(rows)
@@ -701,19 +722,83 @@ func attentionSQL(d store.Dialect) string {
 // titleScope keeps the film and episode keeps Page lists.
 const titleScope = ` AND EXISTS(SELECT 1 FROM keep_titles t WHERE t.id=keep_bindings.keep_id AND t.scope='title')`
 
-// attentionKeys seeks keep_bindings_attention in order after one binding.
+// attentionKeys seeks the listed titles of keep_bindings_attention in order
+// after one binding.
 func attentionKeys(n int) string {
-	return `SELECT keep_id,title_key FROM keep_bindings WHERE job_need<>''` + titleScope + ` AND (keep_id,title_key)>(?,?) ORDER BY keep_id,title_key` + limit(n)
+	return `SELECT keep_id,title_key FROM keep_bindings WHERE job_need<>''` + titleScope + ` AND ` + listedSQL("keep_bindings.keep_id") + ` AND (keep_id,title_key)>(?,?) ORDER BY keep_id,title_key` + limit(n)
 }
 
-// attentionRange is one page of keep_bindings_attention, between the key
-// before it and its last key: named on SQLite, a bounded range on PostgreSQL.
-func attentionRange(d store.Dialect) string {
+// attentionShows counts, by show, the unlisted episodes that warn. It starts
+// from keep_bindings_attention (SQLite keeps the order of a CROSS JOIN): a
+// show without any costs nothing.
+func attentionShows(d store.Dialect) string {
+	from := `keep_bindings b`
 	if d == store.SQLite {
-		return ` WHERE (b.keep_id,b.title_key) IN (SELECT keep_id,title_key FROM keep_bindings INDEXED BY keep_bindings_attention
- WHERE job_need<>'' AND (keep_id,title_key)>(?,?) AND (keep_id,title_key)<=(?,?) AND keep_id BETWEEN ? AND ?)`
+		from += ` INDEXED BY keep_bindings_attention`
 	}
-	return ` WHERE b.job_need<>'' AND (b.keep_id,b.title_key)>(?,?) AND (b.keep_id,b.title_key)<=(?,?) AND b.keep_id BETWEEN ? AND ?`
+	return `SELECT r.source,MIN(b.keep_id),COUNT(*) FROM ` + from + ` CROSS JOIN keep_reasons r
+ WHERE b.job_need<>'' AND r.keep_id=b.keep_id AND ` + showOnlySQL + ` GROUP BY r.source`
+}
+
+// attentionRows selects the rows of an attention page of n keeps.
+func attentionRows(n int) string {
+	return ` WHERE b.keep_id IN (` + marks(n) + `) AND b.job_need<>''`
+}
+
+// attentionEntry is a place on the attention list: a listed title, or a show
+// some of whose unlisted episodes warn, with one of them.
+type attentionEntry struct {
+	keep     int64 // the title's keep, or the show's
+	row      int64 // the keep of the title row shown for it
+	warnings int   // of a show
+}
+
+// attentionEntries are up to n places after (after, title), in the order of
+// the keeps. A show has the place of its own keep.
+func (s *Store) attentionEntries(ctx context.Context, after int64, title core.RatingKey, n int) (out []attentionEntry, err error) {
+	if err := s.each(ctx, attentionKeys(n), func(rows *sql.Rows) error {
+		var e attentionEntry
+		var key core.RatingKey
+		err := rows.Scan(&e.keep, &key)
+		e.row = e.keep
+		out = append(out, e)
+		return err
+	}, after, title); err != nil {
+		return nil, err
+	}
+	// Counting a show's episodes takes every warning there is: only a
+	// household with a show pays for that.
+	var any bool
+	if err := s.db.QueryRowContext(ctx, anyShowEpisodeSQL).Scan(&any); err != nil || !any {
+		return out, err
+	}
+	shows := map[int64]attentionEntry{}
+	if err := s.each(ctx, attentionShows(store.DialectOf(s.pool)), func(rows *sql.Rows) error {
+		var source string
+		var e attentionEntry
+		if err := rows.Scan(&source, &e.row, &e.warnings); err != nil {
+			return err
+		}
+		if e.keep = ShowOf([]Reason{{ReasonMonitor, source}}); e.keep > after {
+			shows[e.keep] = e
+		}
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	// A show that is gone, whose episodes are still to go, has no place.
+	for part := range slices.Chunk(slices.Sorted(maps.Keys(shows)), 256) {
+		if err := s.each(ctx, `SELECT id FROM keep_titles WHERE scope='show' AND id IN (`+marks(len(part))+`)`, func(rows *sql.Rows) error {
+			var id int64
+			err := rows.Scan(&id)
+			out = append(out, shows[id])
+			return err
+		}, anys(part)...); err != nil {
+			return nil, err
+		}
+	}
+	slices.SortFunc(out, func(a, b attentionEntry) int { return cmp.Compare(a.keep, b.keep) })
+	return out[:min(n, len(out))], nil
 }
 
 // attention runs read in one snapshot once the index, the seed and the
@@ -752,35 +837,47 @@ func (s *Store) AttentionFor(ctx context.Context, configured map[string]string) 
 }
 
 // AttentionPage returns, read as Page reads them (Ready or a strict pin can
-// show instead), up to n titles that warn, after (after, title).
+// show instead), up to n titles that warn, after (after, title). Of the
+// episodes a show alone keeps it returns one, in the show's place.
 func (s *Store) AttentionPage(ctx context.Context, after int64, title core.RatingKey, n int, e Evidence) ([]TitleRow, error) {
-	rows, _, err := s.attentionPage(ctx, after, title, n, e)
+	rows, _, _, err := s.attentionPage(ctx, after, title, n, e)
 	return rows, err
 }
 
-// attentionPage is AttentionPage with the progress of the batches its rows show.
-func (s *Store) attentionPage(ctx context.Context, after int64, title core.RatingKey, n int, e Evidence) (rows []TitleRow, batches map[string]Progress, err error) {
-	if n > 0 {
-		err = s.attention(ctx, func(s *Store) error {
-			// The page's last key bounds one range of the partial index. A
-			// caller's read-committed transaction can see flags change after
-			// the keys were read: the page is the keys read, as they hydrate.
-			var last [2]int64
-			keys := map[[2]int64]bool{}
-			err := s.each(ctx, attentionKeys(n), func(rows *sql.Rows) error {
-				err := rows.Scan(&last[0], &last[1])
-				keys[last] = true
-				return err
-			}, after, title)
-			if err == nil && last[0] != 0 {
-				rows, batches, err = s.readRows(ctx, e, attentionRange(store.DialectOf(s.pool)), after, title, last[0], last[1], after, last[0])
-			}
-			rows = slices.DeleteFunc(rows, func(r TitleRow) bool { return !keys[[2]int64{r.KeepID, int64(r.TitleKey)}] })
-			maps.DeleteFunc(batches, func(id string, _ Progress) bool {
-				return !slices.ContainsFunc(rows, func(r TitleRow) bool { return r.Active != nil && r.Active.Batch == id })
-			})
-			return err
-		})
+// attentionPage is AttentionPage with the place each row has and the progress
+// of the batches they show.
+func (s *Store) attentionPage(ctx context.Context, after int64, title core.RatingKey, n int, e Evidence) (rows []TitleRow, places []attentionEntry, batches map[string]Progress, err error) {
+	if n <= 0 {
+		return nil, nil, nil, nil
 	}
-	return rows, batches, err
+	err = s.attention(ctx, func(s *Store) error {
+		entries, err := s.attentionEntries(ctx, after, title, n)
+		if err != nil || len(entries) == 0 {
+			return err
+		}
+		ids := make([]any, len(entries))
+		for i, e := range entries {
+			ids[i] = e.row
+		}
+		var read []TitleRow
+		if read, batches, err = s.readRows(ctx, e, attentionRows(len(ids)), ids...); err != nil {
+			return err
+		}
+		// A caller's read-committed transaction can see flags change after
+		// the entries were read: the page is those, as far as they hydrate.
+		of := make(map[int64]TitleRow, len(read))
+		for _, r := range read {
+			of[r.KeepID] = r
+		}
+		for _, e := range entries {
+			if r, ok := of[e.row]; ok {
+				rows, places = append(rows, r), append(places, e)
+			}
+		}
+		maps.DeleteFunc(batches, func(id string, _ Progress) bool {
+			return !slices.ContainsFunc(rows, func(r TitleRow) bool { return r.Active != nil && r.Active.Batch == id })
+		})
+		return nil
+	})
+	return rows, places, batches, err
 }

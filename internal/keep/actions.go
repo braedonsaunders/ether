@@ -275,22 +275,20 @@ func (s Service) Title(ctx context.Context, p Principal, key core.RatingKey, e E
 // Attention reads up to n titles that warn (a job, or a hand pick that did
 // not open), after (after, title), as AttentionPage reads them with their
 // batches, under their keeps with the keeps' settings and reasons, in one
-// snapshot.
+// snapshot. The episodes only a show keeps are one entry, the show's.
 func (s Service) Attention(ctx context.Context, p Principal, after int64, title core.RatingKey, n int, e Evidence) (Page, error) {
 	if !p.allows("sources.view") {
 		return Page{}, ErrForbidden
 	}
 	var page Page
 	err := s.Store.snapshot(ctx, func(st *Store) error {
-		rows, batches, err := st.attentionPage(ctx, after, title, n, e)
+		rows, places, batches, err := st.attentionPage(ctx, after, title, n, e)
 		if err != nil || len(rows) == 0 {
 			return err
 		}
-		ids := []any{rows[0].KeepID}
-		for _, row := range rows {
-			if ids[len(ids)-1] != any(row.KeepID) {
-				ids = append(ids, row.KeepID)
-			}
+		ids := make([]any, len(places))
+		for i, p := range places {
+			ids[i] = p.keep
 		}
 		in := ` IN (?` + strings.Repeat(`,?`, len(ids)-1) + `)`
 		err = st.each(ctx, `SELECT `+keepColumns+` FROM keep_titles WHERE id`+in+` ORDER BY id`, func(rows *sql.Rows) error {
@@ -298,10 +296,13 @@ func (s Service) Attention(ctx context.Context, p Principal, after int64, title 
 			page.Keeps = append(page.Keeps, Entry{Keep: k})
 			return err
 		}, ids...)
-		if err == nil {
-			err = page.attach(rows)
+		if err == nil && len(page.Keeps) != len(rows) {
+			err = ErrStale
 		}
 		if err == nil {
+			for i, row := range rows {
+				page.Keeps[i].Rows, page.Keeps[i].Warnings = []TitleRow{row}, places[i].warnings
+			}
 			page.Batches, err = batches, st.readReasons(ctx, &page, in, ids...)
 		}
 		return err
@@ -313,10 +314,10 @@ func (s Service) Attention(ctx context.Context, p Principal, after int64, title 
 }
 
 // Mine reports whether p has a reason among reasons and whether any other
-// reason keeps the title.
+// reason but a show's (ShowOf) keeps the title.
 func (p Principal) Mine(reasons []Reason) (mine, others bool) {
 	for _, r := range reasons {
-		mine, others = mine || r == p.reason(), others || r != p.reason()
+		mine, others = mine || r == p.reason(), others || r != p.reason() && r.Reason != ReasonMonitor
 	}
 	return mine, others
 }

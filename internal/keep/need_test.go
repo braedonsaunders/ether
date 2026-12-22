@@ -444,20 +444,34 @@ func TestNeedPlans(t *testing.T) {
 	checkPlans(t, s, exists)
 	// Pages stay within their keys with a tenth of the titles flagged.
 	seedAll(`keep_id BETWEEN 2000 AND 2999`, 1003)
-	page := []any{2100, 0, 2199, 2198, 2100, 2199} // the 100 warnings after keep 2100
-	for _, q := range []string{latestJobsSQL(d, jobColumns, attentionRange(d)), bindingQuery + attentionRange(d)} {
+	var page []any // the 100 warnings after keep 2100
+	for id := 2101; id <= 2200; id++ {
+		page = append(page, id)
+	}
+	for _, q := range []string{latestJobsSQL(d, jobColumns, attentionRows(100)), bindingQuery + attentionRows(100)} {
 		checkBounded(t, db, q, page, 100)
+	}
+	// Without a show nothing counts the warnings.
+	st := *s
+	st.db = noQuery{s.db, attentionShows(d), t}
+	if got := must(st.attentionEntries(ctx, 2100, 0, 100)); len(got) != 100 {
+		t.Fatalf("%d entries", len(got))
 	}
 	if got := must(s.AttentionPage(ctx, 2100, 0, 100, Evidence{})); len(got) != 100 || got[99].KeepID != 2199 {
 		t.Fatalf("page of %d", len(got))
 	}
+	const bindingsByKeep = "keep_bindings_attention|keep_bindings_pkey|sqlite_autoindex_keep_bindings_1"
 	const lockSQL = `SELECT keep_id,title_key,revision,job_need,` + pickOpenFailed + ` FROM keep_bindings b`
 	const seedRange = ` WHERE (b.keep_id,b.title_key)>(?,?) AND (b.keep_id,b.title_key)<=(?,?)`
 	checkPlans(t, s, []planRow{
 		{"warning page in order", "keep_bindings_attention", attentionKeys(100), []any{12, 11}},
-		{"warning jobs", "keep_bindings_attention&keep_jobs_active&keep_jobs_latest", latestJobsSQL(d, jobColumns, attentionRange(d)), page},
-		{"warning bindings", "keep_bindings_attention", bindingQuery + attentionRange(d), page},
-		{"warning notes", "keep_bindings_attention", openFailedSQL + attentionRange(d) + ` AND ` + currentOpenFailed, page},
+		{"any show", "keep_reasons_show", anyShowEpisodeSQL, nil},
+		{"warnings of shows", "keep_bindings_attention", attentionShows(d), nil},
+		{"warning jobs", "keep_jobs_active&keep_jobs_latest", latestJobsSQL(d, jobColumns, attentionRows(100)), page},
+		{"warning bindings", bindingsByKeep, bindingQuery + attentionRows(100), page},
+		{"warning notes", bindingsByKeep, openFailedSQL + attentionRows(100) + ` AND ` + currentOpenFailed, page},
+		{"a show's episodes", "keep_reasons_show", showEpisodesSQL, []any{"7"}},
+		{"listed page in order", "keep_reasons_listed", listedPageSQL(d, true), []any{12, 100}},
 		{"seed chunk end in order", "keep_bindings", `SELECT keep_id,title_key FROM keep_bindings WHERE (keep_id,title_key)>(?,?) ORDER BY keep_id,title_key LIMIT 1 OFFSET 255`, []any{k.ID, 0}},
 		{"seed chunk jobs", "keep_jobs_active&keep_jobs_latest", latestJobsSQL(d, needColumns, seedRange), []any{5000, 0, 5256, 0}},
 		{"job bindings", "keep_jobs_pkey|INTEGER PRIMARY KEY", `SELECT keep_id,title_key FROM keep_jobs WHERE id IN (?,?)`, []any{5, 6}},
@@ -466,18 +480,31 @@ func TestNeedPlans(t *testing.T) {
 	})
 }
 
-// checkBounded fails a read that touches more than max entries of
-// keep_bindings_attention: on PostgreSQL by the rows each node over it
-// returned (custom and generic plan), on SQLite by a search bounded on both
-// sides.
+// noQuery fails the test if query is run.
+type noQuery struct {
+	querier
+	query string
+	t     *testing.T
+}
+
+func (q noQuery) QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
+	if query == q.query {
+		q.t.Error("ran", query)
+	}
+	return q.querier.QueryContext(ctx, query, args...)
+}
+
+// checkBounded fails a read that touches more than max bindings: on PostgreSQL
+// by the rows each node over them returned (custom and generic plan), on
+// SQLite unless it seeks each by its keep.
 func checkBounded(t *testing.T, db *sql.DB, query string, args []any, max int) {
 	t.Helper()
 	ctx := t.Context()
 	if store.DialectOf(db) != store.Postgres {
 		plan := explain(t, db, query, args)
-		bounded := strings.Contains(plan, "keep_bindings_attention ((keep_id,title_key)>(?,?) AND (keep_id,title_key)<(?,?))")
+		bounded := strings.Contains(plan, "SEARCH b USING") && strings.Contains(plan, "(keep_id=?")
 		if !bounded || strings.Contains(plan, "SCAN ") {
-			t.Errorf("unbounded read of the warning index:\n%s", plan)
+			t.Errorf("unbounded read of the bindings:\n%s", plan)
 		}
 		return
 	}
@@ -503,17 +530,17 @@ func checkBounded(t *testing.T, db *sql.DB, query string, args []any, max int) {
 		must(conn.ExecContext(ctx, `DEALLOCATE keep_bounded`))
 		touched := false
 		for _, line := range plan {
-			if !strings.Contains(line, "keep_bindings_attention") {
+			if !strings.Contains(line, "keep_bindings") || !strings.Contains(line, "rows=") {
 				continue
 			}
 			touched = true
 			var got, loops int
 			if _, err := fmt.Sscanf(line[strings.LastIndex(line, "rows="):], "rows=%d loops=%d", &got, &loops); err != nil || got*loops > max {
-				t.Errorf("%s reads %d x %d warning entries:\n%s", mode, got, loops, strings.Join(plan, "\n"))
+				t.Errorf("%s reads %d x %d bindings:\n%s", mode, got, loops, strings.Join(plan, "\n"))
 			}
 		}
 		if !touched {
-			t.Errorf("%s does not read keep_bindings_attention:\n%s", mode, strings.Join(plan, "\n"))
+			t.Errorf("%s does not read keep_bindings:\n%s", mode, strings.Join(plan, "\n"))
 		}
 	}
 	must(conn.ExecContext(ctx, `RESET plan_cache_mode`))

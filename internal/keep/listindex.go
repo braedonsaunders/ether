@@ -16,9 +16,9 @@ import (
 	"github.com/braedonsaunders/ether/internal/textclip"
 )
 
-// keep_list has one row for each film or episode keep: what the kept list
-// searches, filters, sorts and counts by. It is an index and nothing else
-// reads it. What a row of the page says is read again from its sources
+// keep_list has one row for each listed film or episode keep (Listed): what
+// the kept list searches, filters, sorts and counts by. It is an index and
+// nothing else reads it. What a row of the page says is read again from its sources
 // (readRows), so a row here that is behind can misplace a title for a
 // moment and never says anything wrong of it.
 //
@@ -272,6 +272,22 @@ func (s *Store) listFlush(ctx context.Context, m *listMarks, evidence []string) 
 			return err
 		}
 	}
+	// An episode only its show keeps has no row, and gets none here, not even
+	// for a moment. A person's press that commits meanwhile can then store a
+	// row without this change: the press is heard by the list's worker, which
+	// reads the title again.
+	for part := range slices.Chunk(slices.Sorted(maps.Keys(m.keeps)), 256) {
+		err := s.each(ctx, `SELECT r.keep_id FROM keep_reasons r WHERE r.keep_id IN (`+marks(len(part))+`) AND `+showOnlySQL+`
+ AND NOT EXISTS(SELECT 1 FROM keep_list l WHERE l.keep_id=r.keep_id)`, func(rows *sql.Rows) error {
+			var id int64
+			err := rows.Scan(&id)
+			delete(m.keeps, id)
+			return err
+		}, anys(part)...)
+		if err != nil {
+			return err
+		}
+	}
 	if everything = everything || len(m.keeps) > listInline; everything {
 		m.left = true
 		_, err := s.db.ExecContext(ctx, `UPDATE keep_list_reads SET asked=asked+1 WHERE id=1`)
@@ -372,8 +388,8 @@ func (s *Store) storedList(ctx context.Context, ids []int64, lock string) (map[i
 	return out, nil
 }
 
-// listRows are the rows the keeps should have, from what the page reads of
-// them and the names the catalogue stores.
+// listRows are the rows the listed ones of the keeps should have, from what
+// the page reads of them and the names the catalogue stores.
 func (s *Store) listRows(ctx context.Context, keeps []Entry, a ListAccounts) (map[int64]listRow, error) {
 	var keys []int64
 	for _, k := range keeps {
@@ -393,8 +409,8 @@ func (s *Store) listRows(ctx context.Context, keeps []Entry, a ListAccounts) (ma
 	}
 	out := map[int64]listRow{}
 	for _, k := range keeps {
-		if len(k.Rows) != 1 {
-			continue // no binding yet: the write that adds it writes this row
+		if len(k.Rows) != 1 || !Listed(k.Reasons) {
+			continue // not listed, or no binding yet: the write that adds it writes this row
 		}
 		out[k.ID] = k.listRow(names[k.TitleKey], a.Services)
 	}

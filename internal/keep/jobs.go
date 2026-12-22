@@ -362,7 +362,7 @@ func (s *Store) supersede(ctx context.Context, old Job, next Job) (Job, error) {
 		if err != nil {
 			return err
 		}
-		if err := changed(tx.ExecContext(ctx, `UPDATE keep_jobs SET status='cancelled',park='',flag_at=NULL,wait_provider_id='',wait_account_fp='',selection_stop='',due_at=NULL,revision=revision+1,owner_node='',lease_until=0,updated_at=?
+		if err := changed(tx.ExecContext(ctx, cancelActive+`
  WHERE id=? AND keep_id=? AND title_key=? AND revision=? AND status IN ('queued','running','waiting')`, ms(at), old.ID, old.KeepID, old.TitleKey, old.Revision)); err != nil {
 			return err
 		}
@@ -374,6 +374,9 @@ func (s *Store) supersede(ctx context.Context, old Job, next Job) (Job, error) {
 	}
 	return out, err
 }
+
+// cancelActive ends the active job a WHERE clause selects.
+const cancelActive = `UPDATE keep_jobs SET status='cancelled',park='',flag_at=NULL,wait_provider_id='',wait_account_fp='',selection_stop='',due_at=NULL,revision=revision+1,owner_node='',lease_until=0,updated_at=?`
 
 func validateJob(j Job, now time.Time, recordedAdds int) error {
 	if j.Status == JobRunning && (j.OwnerNode == "" || ms(j.LeaseUntil) <= ms(now)) {

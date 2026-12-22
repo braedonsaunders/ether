@@ -3,6 +3,7 @@ package keep
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -345,11 +346,14 @@ func (s *Store) Changed(ctx context.Context) {
 }
 
 // Evidence keys name what a change touched, for OnEvidence: a keep, a
-// hold, a title (pins) or a vault record. Empty means everything.
+// hold, a title (pins), a vault record, or a show for all the episodes it
+// keeps or kept. Empty means everything; so does a show to a server that does
+// not know the key.
 func EvidenceKeep(id int64) string            { return "k:" + strconv.FormatInt(id, 10) }
 func EvidenceHold(id int64) string            { return "h:" + strconv.FormatInt(id, 10) }
 func EvidenceTitle(key core.RatingKey) string { return "t:" + strconv.FormatInt(int64(key), 10) }
 func EvidenceVault(key string) string         { return "v:" + key }
+func EvidenceShow(id int64) string            { return "s:" + strconv.FormatInt(id, 10) }
 
 // OnEvidence adds fn to the functions called, on the writer's goroutine
 // after the commit, with the keys of every committed change to what the
@@ -656,7 +660,7 @@ VALUES(?,?,?,?,?,?,1,?,?) ON CONFLICT(title_key,scope,slot) DO UPDATE SET slot=e
 			}
 		}
 		out = got
-		if err := s.insertReason(ctx, tx, got, r, now); err != nil {
+		if _, err := s.insertReason(ctx, tx, got, r, now, batch); err != nil {
 			return err
 		}
 		if err := s.evidence(ctx, tx, EvidenceKeep(got.ID)); err != nil {
@@ -682,6 +686,7 @@ func sameMonitor(saved json.RawMessage, requested string) bool {
 // RemoveReason, so a concurrent last removal cannot strand this reason.
 func (s *Store) addExisting(ctx context.Context, k Keep, r Reason) (Keep, error) {
 	var existing Keep
+	taken := false
 	err := s.tx(ctx, func(tx *sql.Tx) error {
 		var err error
 		existing, err = scanKeep(tx.QueryRowContext(ctx, `UPDATE keep_titles SET revision=revision
@@ -692,8 +697,14 @@ func (s *Store) addExisting(ctx context.Context, k Keep, r Reason) (Keep, error)
 		if err := s.WithTx(tx).keptAs(ctx, existing, k.story); err != nil {
 			return err
 		}
-		return s.insertReason(ctx, tx, existing, r, ms(s.now()))
+		if taken, err = s.insertReason(ctx, tx, existing, r, ms(s.now()), rand.Text()); err != nil || !taken {
+			return err
+		}
+		return s.notify(ctx, tx)
 	})
+	if taken && err == nil {
+		s.wake(ctx)
+	}
 	return existing, err
 }
 
@@ -707,14 +718,24 @@ func (s *Store) keptAs(ctx context.Context, k Keep, now Story) error {
 	return err
 }
 
-func (s *Store) insertReason(ctx context.Context, tx *sql.Tx, k Keep, r Reason, now int64) error {
+// insertReason adds r. taken: r is a person's and only the show kept the title
+// before (takeUp, with batch), which is a change to notify of.
+func (s *Store) insertReason(ctx context.Context, tx *sql.Tx, k Keep, r Reason, now int64, batch string) (taken bool, err error) {
+	st := s.WithTx(tx)
+	if r.Reason != ReasonMonitor {
+		if taken, err = st.showOnly(ctx, k.ID); err != nil {
+			return false, err
+		}
+	}
 	n, err := changedRows(tx.ExecContext(ctx, `INSERT INTO keep_reasons(keep_id,reason,source,created_at) VALUES(?,?,?,?) ON CONFLICT DO NOTHING`, k.ID, r.Reason, r.Source, now))
 	if err != nil || n == 0 {
-		return err
+		return false, err
 	}
-	st := s.WithTx(tx)
 	st.tellList()
-	return st.recordKept(ctx, k, r)
+	if err := st.recordKept(ctx, k, r); err != nil || !taken {
+		return false, err
+	}
+	return true, s.takeUp(ctx, tx, k, batch)
 }
 
 // covers reports whether the keep can have a copy of title and a job for it.
@@ -724,7 +745,7 @@ func (k Keep) covers(title core.RatingKey) bool {
 }
 
 func validReason(reason string) bool {
-	return reason == "owner" || reason == "list" || reason == "monitor" || reason == "request"
+	return reason == "owner" || reason == "list" || reason == ReasonMonitor || reason == "request"
 }
 
 // RemoveReason drops the keep with its last reason. Only its former
@@ -736,6 +757,7 @@ func (s *Store) RemoveReason(ctx context.Context, id int64, r Reason) (bool, err
 
 // removeReason also reports whether r was one of the keep's reasons.
 func (s *Store) removeReason(ctx context.Context, id int64, r Reason) (removed, deleted bool, err error) {
+	left := false // to its show
 	if !validReason(r.Reason) {
 		return false, false, fmt.Errorf("keep: unknown reason")
 	}
@@ -751,14 +773,23 @@ func (s *Store) removeReason(ctx context.Context, id int64, r Reason) (removed, 
 			return err
 		}
 		deleted = true
-		var left int
-		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM keep_reasons WHERE keep_id=?`, id).Scan(&left); err != nil {
+		var reasons int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM keep_reasons WHERE keep_id=?`, id).Scan(&reasons); err != nil {
 			return err
 		}
-		if left > 0 {
+		if reasons > 0 {
 			st := s.WithTx(tx)
 			st.tellList()
-			return st.recordStopped(ctx, id, r, false)
+			if err := st.recordStopped(ctx, id, r, false); err != nil || r.Reason == ReasonMonitor {
+				return err
+			}
+			if left, err = st.showOnly(ctx, id); err != nil || !left {
+				return err
+			}
+			if err := s.leaveToShow(ctx, tx, id); err != nil {
+				return err
+			}
+			return s.notify(ctx, tx)
 		}
 		// Lock the rows the cascade will visit before locking any hold.
 		if store.DialectOf(s.pool) == store.Postgres {
@@ -810,7 +841,7 @@ func (s *Store) removeReason(ctx context.Context, id int64, r Reason) (removed, 
 		}
 		return s.notify(ctx, tx)
 	})
-	if removed && err == nil {
+	if (removed || left) && err == nil {
 		s.wake(ctx)
 	}
 	return removed && err == nil, deleted && err == nil, err

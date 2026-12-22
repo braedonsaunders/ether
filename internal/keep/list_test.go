@@ -91,6 +91,9 @@ func (w *readyWorld) exact(name string) {
 	}
 	stored := must(w.s.storedList(ctx, ids, ""))
 	for _, k := range page.Keeps {
+		if !Listed(k.Reasons) {
+			continue // staleList finds a row it should not have
+		}
 		got, row := stored[k.ID], k.Rows[0]
 		if got.state != row.State.String() || got.status != row.Status() || got.warning != store.BoolInt(row.Warning != "") {
 			w.t.Errorf("%s: keep %d is stored as %s/%d/%d, reads %s/%s/%q", name, k.ID, got.state, got.status, got.warning, row.State, row.Status(), row.Warning)
@@ -288,6 +291,7 @@ func TestListFollowsEvidence(t *testing.T) {
 	must(w.db.ExecContext(ctx, `DELETE FROM keep_titles WHERE id=?`, other.ID))
 	must(w.db.ExecContext(ctx, `INSERT INTO keep_titles(id,title_key,profile,created_at,updated_at) VALUES(900,?,'HD',0,0)`, core.MovieKey(9)))
 	must(w.db.ExecContext(ctx, `INSERT INTO keep_bindings(keep_id,title_key) VALUES(900,?)`, core.MovieKey(9)))
+	must(w.db.ExecContext(ctx, `INSERT INTO keep_reasons(keep_id,reason,created_at) VALUES(900,'owner',0)`))
 	w.rebuild(m)
 	w.exact("full read")
 	if l := w.query("late 1999", "", "", "", 1, 10); !slices.Equal(listed(l), []int64{film.ID}) {

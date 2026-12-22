@@ -497,6 +497,11 @@ func (h *Handler) keptPage(r *http.Request, p keep.Principal, page keep.Page, de
 		var keys []core.RatingKey
 		for _, k := range page.Keeps {
 			keys = append(keys, k.TitleKey)
+			for _, row := range k.Rows {
+				if row.TitleKey != k.TitleKey {
+					keys = append(keys, row.TitleKey)
+				}
+			}
 		}
 		// Names are decoration: the states stand without them.
 		titles, _ := s.Titles(r.Context(), keys)
@@ -511,7 +516,10 @@ func (h *Handler) keptPage(r *http.Request, p keep.Principal, page keep.Page, de
 	for _, k := range page.Keeps {
 		mine, others := p.Mine(k.Reasons)
 		entry := map[string]any{"keepId": k.ID, "key": k.TitleKey.String(), "kind": keptKinds[k.TitleKey.Kind()], "profile": k.Profile,
-			"mine": mine, "keptByOthers": others}
+			"mine": mine, "keptByOthers": others, "keptByShow": keep.ShowOf(k.Reasons) != 0}
+		if k.Warnings > 0 {
+			entry["warnings"] = k.Warnings
+		}
 		if t, ok := names[k.TitleKey]; ok {
 			entry["title"] = t.Title
 			if t.Year != 0 {
@@ -525,6 +533,9 @@ func (h *Handler) keptPage(r *http.Request, p keep.Principal, page keep.Page, de
 		titles := []any{}
 		for _, row := range k.Rows {
 			title := keptRow(row, details, accounts)
+			if t, ok := names[row.TitleKey]; ok && row.TitleKey != k.TitleKey { // an episode under its show
+				title["title"], title["season"], title["episode"] = t.Title, t.Season, t.Episode
+			}
 			if m, ok := media[keep.MediaKey{KeepID: k.ID, TitleKey: row.TitleKey}]; ok {
 				title["media"] = keptMedia(m, one)
 			}

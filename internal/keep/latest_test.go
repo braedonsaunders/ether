@@ -87,6 +87,7 @@ func deepHistory(t *testing.T, s *Store) Keep {
 	const series = "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<10000) "
 	for _, q := range []string{
 		"INSERT INTO keep_titles(title_key,created_at,updated_at) SELECT i,0,0 FROM n",
+		"INSERT INTO keep_reasons(keep_id,reason,source,created_at) SELECT i+1,'owner','1',0 FROM n",
 		"INSERT INTO keep_reasons(keep_id,reason,created_at) SELECT i+1,'owner',0 FROM n",
 		"INSERT INTO keep_bindings(keep_id,title_key) SELECT i+1,i FROM n",
 		"INSERT INTO keep_jobs(keep_id,title_key,keep_revision,binding_revision,batch,kind,status,created_at,updated_at) SELECT i+1,i,1,1,CAST(i AS TEXT),'add','waiting',0,0 FROM n",
@@ -118,9 +119,10 @@ func checkPlans(t *testing.T, s *Store, rows []planRow) {
 					t.Errorf("%s does not read %s:\n%s", q.name, index, plan)
 				}
 			}
-			// Walking the partial warning index stops at its first entry.
+			// Walking the partial index of the warnings, or of the reasons of
+			// shows, stops at its first entry.
 			walk := plan
-			for _, scan := range []string{"SCAN keep_bindings USING INDEX keep_bindings_attention", "SCAN keep_bindings USING COVERING INDEX keep_bindings_attention"} {
+			for _, scan := range []string{"SCAN keep_bindings USING INDEX keep_bindings_attention", "SCAN keep_bindings USING COVERING INDEX keep_bindings_attention", "SCAN keep_reasons USING COVERING INDEX keep_reasons_show"} {
 				walk = strings.ReplaceAll(walk, scan, "")
 			}
 			if strings.Contains(walk, "Seq Scan on keep_") || strings.Contains(walk, "SCAN keep_") || strings.HasSuffix(q.name, " in order") && (strings.Contains(plan, "TEMP B-TREE") || strings.Contains(plan, "Sort")) {

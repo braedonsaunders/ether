@@ -410,6 +410,13 @@ func (s *Store) replaceChoice(ctx context.Context, b Binding, former int64, park
 		// Only another copy ends the mark of a renumbered title.
 		set = `renumbered_revision=CASE WHEN renumbered_revision=revision THEN revision+1 END,`
 	}
+	if b.HoldID != 0 || former != 0 {
+		if ok, err := s.applied(ctx, "keep", everHeldStep); err != nil {
+			return err
+		} else if ok {
+			set += `ever_held=1,`
+		}
+	}
 	if err := changed(s.db.ExecContext(ctx, `UPDATE keep_bindings SET hold_id=NULLIF(?,0),release_id=?,payload_crc=?,file_path=?,file_size=?,bound_by=?,bound_at=?,`+set+`revision=revision+1 WHERE keep_id=? AND title_key=? AND revision=?`, append(args, b.KeepID, b.TitleKey, b.Revision)...)); err != nil {
 		return err
 	}

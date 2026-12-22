@@ -182,6 +182,7 @@ func TestListFirstKeepElsewhere(t *testing.T) {
 	}
 	must(w.db.ExecContext(ctx, `INSERT INTO keep_titles(id,title_key,profile,created_at,updated_at) VALUES(900,?,'HD',0,0)`, core.MovieKey(9)))
 	must(w.db.ExecContext(ctx, `INSERT INTO keep_bindings(keep_id,title_key) VALUES(900,?)`, core.MovieKey(9)))
+	must(w.db.ExecContext(ctx, `INSERT INTO keep_reasons(keep_id,reason,created_at) VALUES(900,'owner',0)`))
 	check(t, hub.Node("other").Publish(ctx, MirrorTopic, clusterbus.Tag("other", []byte(EvidenceKeep(900)))))
 	w.follow(m)
 	w.exact("heard")

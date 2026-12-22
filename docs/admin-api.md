@@ -202,7 +202,10 @@ list holds only the kept films and episodes that need the owner: their job
 does (nothing could be added, a wait outlasted its bound, or the provider
 wants a file selection), a release picked by hand did not open when it
 was last played (`openFailed`), or its episode was renumbered; `after` must be the whole `next` it
-returned. The list also has `attention`, true when such a title needs the
+returned. The episodes that only a kept show keeps are one entry there, the
+show's: its `kind` is `show`, `warnings` says how many of them need the owner,
+and `titles` has one of them with its `title`, `season` and `episode`. No
+request keeps a show yet. The list also has `attention`, true when such a title needs the
 owner or an account is frozen. While an upgrade is
 still building that view, `attention` is left out and `attentionPending` is
 true; the rest of the list is unchanged and `attention=1` answers HTTP 503
@@ -210,8 +213,11 @@ with code `keep_upgrading`. Until the upgrade has built the index the list
 reads, both GET forms answer that 503.
 
 Both GET forms return `keeps` and `batches`. A keep has `keepId`, `key`,
-`kind` (`movie` or `episode`), `createdAt`, `profile`, `mine` (the caller keeps it),
-`keptByOthers` (someone else keeps it too), and its `titles`. When the
+`kind` (`movie` or `episode`, on the attention list also `show`), `createdAt`,
+`profile`, `mine` (the caller keeps it),
+`keptByOthers` (someone else keeps it too), `keptByShow` (the show it belongs
+to keeps it, which counts as no person), and its `titles`. An episode that
+only its show keeps is on no list; its own GET answers it. When the
 catalogue knows the title it has `title` and `year`, and an episode
 `showTitle`, `season` and `episode`. Each title has `key`, `kind` and
 `state`: `ready`, `not-held/<detail>` or `needs-you/<need>`.
@@ -384,8 +390,9 @@ with code `changed` and keeps nothing, rather than reporting one episode as
 kept for the other. A title that is `needs-you/renumbered` answers the same
 until Search has bound another copy, or has begun when the title has none.
 A title the catalogue does not know gets HTTP 404. `DELETE` returns
-`removed` and `stillKept`, true when another reason still keeps the title.
-It deletes nothing on any account; the keep goes when its last reason goes.
+`removed` and `stillKept`, true when another person, or its show, still keeps
+the title. It deletes nothing on any account; the keep goes when its last
+reason goes.
 A caller with no reason on the title gets HTTP 404.
 
 Retry and Search each replace the title's current job with a new job in a
@@ -473,7 +480,8 @@ count) and:
   when it has a time of its own, `aired`, `state` (`included`, `upcoming` or
   `left-out`) and `why`, the part of the policy that decided: `season`,
   `specials` or `future`. An episode kept already has `kept` with `keepId`,
-  `profile`, `mine`, `keptByOthers`, and `state` and `status` as in the list.
+  `profile`, `mine`, `keptByOthers`, `keptByShow`, and `state` and `status` as
+  in the list.
 
 A copy on an account that belongs to no kept title is not told: only reading
 the accounts would show it. Neither is an episode in a pack that is held for

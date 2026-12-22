@@ -143,7 +143,7 @@ func keptPreviewEpisode(e keep.PreviewEpisode, p keep.Principal) map[string]any 
 	keptTime(out, "airsAt", e.At())
 	if k := e.Kept; k != nil {
 		mine, others := p.Mine(k.Reasons)
-		kept := map[string]any{"keepId": k.ID, "profile": k.Profile, "mine": mine, "keptByOthers": others}
+		kept := map[string]any{"keepId": k.ID, "profile": k.Profile, "mine": mine, "keptByOthers": others, "keptByShow": keep.ShowOf(k.Reasons) != 0}
 		if len(k.Rows) > 0 {
 			kept["state"], kept["status"] = k.Rows[0].State.String(), k.Rows[0].Status().String()
 		}

@@ -49,6 +49,9 @@ type Held struct {
 	OpenFailed string
 	// Story is the episode the copy is bound for (TitleRow.Story).
 	Story Story
+	// Show is the keep of the show that keeps the title, alone or beside a
+	// person; 0 if none does.
+	Show int64
 }
 
 // HeldRoute is one present or cached copy covering the bound file, with
@@ -93,7 +96,7 @@ type mirrorEntry struct {
 	held    Held
 	readSeq uint64       // the sequence when the read that produced it began
 	fresh   bool         // it uses a cell new in its record (see sealed)
-	cells   [4]*markCell // keep, hold, title, vault (nil without a vault key)
+	cells   [5]*markCell // keep, hold, title, vault (nil without a vault key), show (nil without one)
 }
 
 // mirrorSnap is an immutable record: entries and the cells of the keys
@@ -108,6 +111,7 @@ type mirrorSnap struct {
 	holdCells  map[int64]*markCell
 	titleCells map[core.RatingKey]*markCell
 	vaultCells map[string]*markCell
+	showCells  map[int64]*markCell
 	// newCells were made for this record. A change heard during its read
 	// whose key no record had a cell for raised Mirror.unknown instead;
 	// the new cells are raised to it after publication, and entries using
@@ -140,7 +144,8 @@ type snapBuilder struct {
 
 func newBuilder(old *mirrorSnap, keyed bool) *snapBuilder {
 	b := &snapBuilder{old: old, isNew: map[*markCell]bool{}, next: &mirrorSnap{entries: map[heldKey]*mirrorEntry{}, others: map[heldKey]*mirrorEntry{},
-		keepCells: map[int64]*markCell{}, holdCells: map[int64]*markCell{}, titleCells: map[core.RatingKey]*markCell{}, vaultCells: map[string]*markCell{}}}
+		keepCells: map[int64]*markCell{}, holdCells: map[int64]*markCell{}, titleCells: map[core.RatingKey]*markCell{}, vaultCells: map[string]*markCell{},
+		showCells: map[int64]*markCell{}}}
 	if keyed && old != nil {
 		// A keyed read changes a few keeps: the rest, and every cell
 		// (some may go unused until the next full read), carry over.
@@ -150,6 +155,7 @@ func newBuilder(old *mirrorSnap, keyed bool) *snapBuilder {
 		b.next.holdCells = maps.Clone(old.holdCells)
 		b.next.titleCells = maps.Clone(old.titleCells)
 		b.next.vaultCells = maps.Clone(old.vaultCells)
+		b.next.showCells = maps.Clone(old.showCells)
 		b.next.fullSeq = old.fullSeq
 	}
 	return b
@@ -186,7 +192,7 @@ func (b *snapBuilder) add(k Entry, configured map[string]string, seq uint64) {
 		}
 		h := Held{KeepID: k.ID, KeepRevision: k.Revision, BindingRevision: row.Revision, TitleKey: row.TitleKey, Slot: k.Slot, Profile: k.Profile,
 			HoldID: row.HoldID, ReleaseID: row.ReleaseID, ReleaseName: row.Hold.Name, VaultKey: row.Hold.VaultKey, InfoHash: row.Hold.ContentKey,
-			FilePath: row.FilePath, FileSize: row.FileSize, PayloadCRC: row.PayloadCRC, BoundBy: row.BoundBy, OpenFailed: row.OpenFailed, Story: row.Story}
+			FilePath: row.FilePath, FileSize: row.FileSize, PayloadCRC: row.PayloadCRC, BoundBy: row.BoundBy, OpenFailed: row.OpenFailed, Story: row.Story, Show: ShowOf(k.Reasons)}
 		for _, r := range row.Routes {
 			if (r.Status == RoutePresent || r.Status == RouteCached) && r.Selection.Covers(row.FilePath) {
 				h.Routes = append(h.Routes, HeldRoute{ProviderID: r.ProviderID, AccountFP: r.AccountFP, CredentialFP: configured[r.ProviderID],
@@ -200,6 +206,9 @@ func (b *snapBuilder) add(k Entry, configured map[string]string, seq uint64) {
 		if h.VaultKey != "" {
 			e.cells[3] = cellOf(b, b.next.vaultCells, func(s *mirrorSnap) map[string]*markCell { return s.vaultCells }, h.VaultKey)
 		}
+		if h.Show != 0 {
+			e.cells[4] = cellOf(b, b.next.showCells, func(s *mirrorSnap) map[int64]*markCell { return s.showCells }, h.Show)
+		}
 		for _, c := range e.cells {
 			e.fresh = e.fresh || c != nil && b.isNew[c]
 		}
@@ -211,8 +220,8 @@ func (b *snapBuilder) add(k Entry, configured map[string]string, seq uint64) {
 // maxMarks bounds the queue of keys to read again: past it, everything.
 const maxMarks = 256
 
-// mirrorKeyedLimit is the most keeps one keyed reload reads; past it the
-// reload reads everything.
+// mirrorKeyedLimit is the most keeps one keyed reload reads, besides those of
+// the shows it was told of; past it the reload reads everything.
 const mirrorKeyedLimit = 64
 
 // mirrorPage is how many keeps one statement batch of a full reload reads.
@@ -442,6 +451,8 @@ func finder(key string) func(*mirrorSnap) *markCell {
 		return func(s *mirrorSnap) *markCell { return s.holdCells[id] }
 	case "t":
 		return func(s *mirrorSnap) *markCell { return s.titleCells[core.RatingKey(id)] }
+	case "s":
+		return func(s *mirrorSnap) *markCell { return s.showCells[id] }
 	}
 	return nil
 }
@@ -763,11 +774,18 @@ func (m *Mirror) repairEntries(s *mirrorSnap, entries iter.Seq[*mirrorEntry]) {
 	}
 	all := m.all.Load()
 	var keys []string
-	seen := map[int64]bool{}
+	seen := map[string]bool{}
 	for e := range entries {
-		if !seen[e.held.KeepID] && !s.servable(e, all) {
-			seen[e.held.KeepID] = true
-			keys = append(keys, EvidenceKeep(e.held.KeepID))
+		if s.servable(e, all) {
+			continue
+		}
+		key := EvidenceKeep(e.held.KeepID)
+		if c := e.cells[4]; c != nil && c.seq.Load() > e.readSeq {
+			key = EvidenceShow(e.held.Show) // for all of its episodes at once
+		}
+		if !seen[key] {
+			seen[key] = true
+			keys = append(keys, key)
 		}
 	}
 	if len(keys) == 0 {
@@ -808,7 +826,7 @@ func (m *Mirror) reload(ctx context.Context, s *Store) (full bool, err error) {
 		}
 	}
 	var next *mirrorSnap
-	var read []int64 // the keeps a keyed read read again, or found gone
+	var read []int64 // the keeps a keyed read read again, or found gone, as far as the list has them
 	if !full {
 		next, read, full, err = m.readKeyed(ctx, s, old, keys, e, seq)
 	}
@@ -896,10 +914,13 @@ func anyKeep(ctx context.Context, q querier) (bool, error) {
 }
 
 // readKeyed reads again, in one snapshot, the keeps the keys name: those
-// of the entries they name now, and those the database binds to them. Too
-// many keeps reads everything instead (full).
+// of the entries they name now, and those the database binds to them. A show
+// names the episodes the record has of it and those its reasons name now, so
+// one that a person goes on keeping stays. Too many keeps reads everything
+// instead (full), a show's not counted.
 func (m *Mirror) readKeyed(ctx context.Context, s *Store, old *mirrorSnap, keys []string, e Evidence, seq uint64) (next *mirrorSnap, read []int64, full bool, err error) {
-	ids := map[int64]bool{}
+	ids, ofShows := map[int64]bool{}, map[int64]bool{}
+	shows := map[int64]bool{}
 	named := map[string]bool{}
 	holds, titles, vaults := map[int64]bool{}, map[core.RatingKey]bool{}, map[string]bool{}
 	for _, k := range keys {
@@ -915,12 +936,18 @@ func (m *Mirror) readKeyed(ctx context.Context, s *Store, old *mirrorSnap, keys 
 			titles[core.RatingKey(id)] = true
 		case "v":
 			vaults[arg] = true
+		case "s":
+			shows[id] = true
 		}
 	}
 	// The keeps of the entries the keys name now.
-	if len(holds)+len(titles)+len(vaults) > 0 {
+	if len(holds)+len(titles)+len(vaults)+len(shows) > 0 {
 		for en := range old.all() {
-			if h := en.held; holds[h.HoldID] || titles[h.TitleKey] || h.VaultKey != "" && vaults[h.VaultKey] {
+			h := en.held
+			if shows[h.Show] {
+				ofShows[h.KeepID] = true
+			}
+			if holds[h.HoldID] || titles[h.TitleKey] || h.VaultKey != "" && vaults[h.VaultKey] {
 				ids[h.KeepID] = true
 			}
 		}
@@ -932,7 +959,10 @@ func (m *Mirror) readKeyed(ctx context.Context, s *Store, old *mirrorSnap, keys 
 			kind, arg, _ := strings.Cut(k, ":")
 			var q string
 			var a any
+			into := ids
 			switch kind {
+			case "s":
+				q, a, into = showEpisodesSQL, arg, ofShows
 			case "k":
 				id, err := strconv.ParseInt(arg, 10, 64)
 				if err != nil {
@@ -961,7 +991,7 @@ func (m *Mirror) readKeyed(ctx context.Context, s *Store, old *mirrorSnap, keys 
 			if err := st.each(ctx, q, func(rows *sql.Rows) error {
 				var id int64
 				err := rows.Scan(&id)
-				ids[id] = true
+				into[id] = true
 				return err
 			}, a); err != nil {
 				return err
@@ -975,16 +1005,21 @@ func (m *Mirror) readKeyed(ctx context.Context, s *Store, old *mirrorSnap, keys 
 			full = true
 			return nil
 		}
-		sorted := slices.Sorted(maps.Keys(ids))
-		for _, id := range sorted {
+		read = slices.Collect(maps.Keys(ids))
+		maps.Copy(ids, ofShows)
+		if err := st.pageReady(ctx); err != nil {
+			return err
+		}
+		for part := range slices.Chunk(slices.Sorted(maps.Keys(ids)), mirrorPage) {
 			var page Page
-			if err := st.readPage(ctx, &page, id-1, 1, e); err != nil {
+			if err := st.readKeeps(ctx, &page, part, e); err != nil {
 				return err
 			}
-			// A show keep is not on the page: the next title keep is
-			// read instead, and is not this one.
-			if len(page.Keeps) == 1 && page.Keeps[0].ID == id {
-				found = append(found, page.Keeps[0])
+			found = append(found, page.Keeps...)
+		}
+		for _, k := range found {
+			if ofShows[k.ID] && Listed(k.Reasons) {
+				read = append(read, k.ID)
 			}
 		}
 		// A keep read, or a held one not read again, is a keep. Else
@@ -1003,7 +1038,6 @@ func (m *Mirror) readKeyed(ctx context.Context, s *Store, old *mirrorSnap, keys 
 	if err != nil || full {
 		return nil, nil, full, err
 	}
-	read = slices.Collect(maps.Keys(ids))
 	b := newBuilder(old, true)
 	for _, held := range []map[heldKey]*mirrorEntry{b.next.entries, b.next.others} {
 		maps.DeleteFunc(held, func(_ heldKey, en *mirrorEntry) bool { return ids[en.held.KeepID] })
@@ -1024,7 +1058,7 @@ func (m *Mirror) readKeyed(ctx context.Context, s *Store, old *mirrorSnap, keys 
 
 // cellCount is the number of cells the record keeps.
 func (s *mirrorSnap) cellCount() int {
-	return len(s.keepCells) + len(s.holdCells) + len(s.titleCells) + len(s.vaultCells)
+	return len(s.keepCells) + len(s.holdCells) + len(s.titleCells) + len(s.vaultCells) + len(s.showCells)
 }
 
 // all are the entries of every kept title, Ready or not.
@@ -1041,10 +1075,11 @@ func (s *mirrorSnap) all() iter.Seq[*mirrorEntry] {
 }
 
 // overgrown reports that keyed reads left more cells than the entries can
-// use (four each) by more than one keyed read's worth: the next read is a
-// full one, which keeps only the cells of what is held.
+// use (four each, and one for each show) by more than one keyed read's worth:
+// the next read is a full one, which keeps only the cells of what is held.
 func (s *mirrorSnap) overgrown() bool {
-	return s.cellCount() > 4*(len(s.entries)+len(s.others))+mirrorKeyedLimit
+	n := len(s.entries) + len(s.others)
+	return s.cellCount()-len(s.showCells) > 4*n+mirrorKeyedLimit || len(s.showCells) > n+mirrorKeyedLimit
 }
 
 // MirrorTopic carries Ready evidence keys between nodes.

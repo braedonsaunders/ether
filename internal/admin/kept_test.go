@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -466,6 +467,63 @@ func TestKeptCursor(t *testing.T) {
 		f.call(f.read, "GET", "?attention=1&after="+after, 400)
 	}
 	f.call(f.read, "GET", "?after=1", 200)
+}
+
+// What a show keeps is told as such and not as a person: beside a person's
+// keep, and alone, where the episode is on no list and its warning is the
+// show's.
+func TestKeptByShow(t *testing.T) {
+	f := newKeptFixture(t)
+	ctx := t.Context()
+	show, err := f.st.Add(ctx, keep.Keep{TitleKey: core.ShowKey(9), Scope: keep.ScopeShow}, keep.Reason{Reason: "owner", Source: "44"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	alone := core.EpisodeKey(9, 1, 3)
+	f.names = map[core.RatingKey]*core.Title{alone: {Key: alone, Type: core.TypeEpisode, Title: "The Ferry", Season: 1, Episode: 3}}
+	for _, key := range []core.RatingKey{f.episode, alone} {
+		k, err := f.st.Add(ctx, keep.Keep{TitleKey: key}, keep.Reason{Reason: keep.ReasonMonitor, Source: strconv.FormatInt(show.ID, 10)})
+		if err == nil && key == alone {
+			_, err = f.st.AddJob(ctx, keep.Job{KeepID: k.ID, Kind: keep.JobAdd, Status: keep.JobFailed, Outcome: keep.JobExhausted})
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	entry := func(path string) map[string]any {
+		t.Helper()
+		keeps := f.call("owner", "GET", path, 200)["keeps"].([]any)
+		if len(keeps) != 1 {
+			t.Fatalf("%s: %v", path, keeps)
+		}
+		return keeps[0].(map[string]any)
+	}
+	if e := entry("/" + f.film.String()); e["keptByShow"] != false || e["warnings"] != nil {
+		t.Fatalf("film %v", e)
+	}
+	if e := entry("/" + f.episode.String()); e["mine"] != true || e["keptByOthers"] != false || e["keptByShow"] != true {
+		t.Fatalf("mine and the show's %v", e)
+	}
+	if e := entry("/" + alone.String()); e["mine"] != false || e["keptByOthers"] != false || e["keptByShow"] != true {
+		t.Fatalf("the show's %v", e)
+	}
+	list := f.call("owner", "GET", "", 200)
+	for _, k := range list["keeps"].([]any) {
+		if k.(map[string]any)["key"] == alone.String() {
+			t.Fatalf("listed: %v", k)
+		}
+	}
+	if len(list["keeps"].([]any)) != 3 || list["attention"] != true {
+		t.Fatalf("%v", list)
+	}
+	e := entry("?attention=1")
+	titles := e["titles"].([]any)
+	if e["key"] != show.TitleKey.String() || e["kind"] != "show" || e["warnings"] != 1.0 || len(titles) != 1 {
+		t.Fatalf("the show's entry %v", e)
+	}
+	if title := titles[0].(map[string]any); title["key"] != alone.String() || title["title"] != "The Ferry" || title["season"] != 1.0 || title["episode"] != 3.0 || title["warning"] == nil {
+		t.Fatalf("its episode %v", title)
+	}
 }
 
 // places and confirmedAt count every present copy; copies show each
