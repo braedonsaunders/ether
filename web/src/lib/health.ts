@@ -967,18 +967,6 @@ export function transcodeHealth(v: unknown): HealthItem | null {
   };
 }
 
-export function databaseSafetyCopyNotice(value: unknown): string | undefined {
-  if (!isPlainObject(value)) return;
-  const bytes = value.safetyCopyShortfallBytes;
-  if (typeof bytes !== "number" || !Number.isSafeInteger(bytes) || bytes <= 0) return;
-  return t(
-    "Ether skipped the database update’s safety copy because it needed {space} more free space.",
-    {
-      space: formatBytes(bytes),
-    },
-  );
-}
-
 /**
  * The database from the "database" status section: a SQLite file's
  * integrity (checked during maintenance, on demand, or after a restore) or, on a cluster, the shared

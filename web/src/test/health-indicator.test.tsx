@@ -10,26 +10,6 @@ async function openHealthDetail(status: string): Promise<HTMLElement> {
 }
 
 describe("health reporting", () => {
-  it("shows the safety-copy shortfall inline in Overview Health", async () => {
-    renderApp("/", {}, (fake) => {
-      const original = fake.fetch;
-      fake.fetch = async (input, init) => {
-        const response = await original(input, init);
-        if (!String(input).endsWith("/dashboard")) return response;
-        const body = await response.json();
-        body.sections.database.safetyCopyShortfallBytes = 512 * 1024 ** 2;
-        return Response.json(body);
-      };
-    });
-    const health = (await screen.findByText("Health")).closest("section")!;
-    expect(
-      await within(health).findByText(
-        "Ether skipped the database update’s safety copy because it needed 512.0 MiB more free space.",
-      ),
-    ).toBeVisible();
-    expect(screen.queryByRole("dialog")).toBeNull();
-  });
-
   it.each(["/", "/problems"])(
     "keeps hosted policy notices out of attention at %s",
     async (path) => {

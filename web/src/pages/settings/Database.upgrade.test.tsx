@@ -1,4 +1,4 @@
-import { screen } from "@testing-library/react";
+import { screen, waitForElementToBeRemoved } from "@testing-library/react";
 import { expect, it, vi } from "vitest";
 import { databaseApi } from "../../lib/database";
 import { renderApp } from "../../test/harness";
@@ -16,28 +16,30 @@ it("disables the database maintenance task alongside Check again during an upgra
 it("offers database maintenance when there is no upgrade", async () => {
   renderApp("/maintenance/database");
   expect(await screen.findByRole("button", { name: "Run now" })).toBeEnabled();
-  expect(screen.queryByText(/skipped the database update’s safety copy/)).toBeNull();
+  expect(screen.queryByText(/ran without a safety copy/)).toBeNull();
 });
 
-it("shows a measured safety-copy shortfall with no update or popup", async () => {
+it("shows a measured safety-copy shortfall inline until the server clears it", async () => {
+  let shortfall: number | undefined = 3 * 1024 ** 3;
   renderAppWith("/maintenance/database", (method, path) => {
     if (method === "GET" && path === "/status/database")
       return {
         value: {
           engine: "sqlite",
           clustered: false,
-          safetyCopyShortfallBytes: 3 * 1024 ** 3,
+          safetyCopyShortfallBytes: shortfall,
         },
       };
   });
-  expect(
-    await screen.findByText(
-      "Ether skipped the database update’s safety copy because it needed 3.0 GiB more free space.",
-    ),
-  ).toBeVisible();
+  const notice = await screen.findByText(
+    "The last update ran without a safety copy because 3.0 GiB more free space was needed.",
+  );
+  expect(notice).toBeVisible();
   expect(screen.getByRole("button", { name: "Check again" })).toBeEnabled();
   expect(screen.queryByText("Finishing update")).toBeNull();
   expect(screen.queryByRole("dialog")).toBeNull();
+  shortfall = undefined;
+  await waitForElementToBeRemoved(notice, { timeout: 4000 });
 });
 
 it("refreshes the measured file size while upgrade work still defers the check", async () => {

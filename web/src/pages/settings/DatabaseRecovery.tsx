@@ -29,6 +29,7 @@ export function databaseStatusHealth(value: unknown): {
   updateStuck: boolean;
   updateFinishing: boolean;
   checkDeferred: boolean;
+  safetyCopyShortfallBytes: number | undefined;
 } {
   const health = databaseHealth(value);
   const db = isPlainObject(value) ? value : {};
@@ -40,7 +41,10 @@ export function databaseStatusHealth(value: unknown): {
   // With an update running, an "ok" line is always the health drawer's "Finishing update".
   const updateFinishing = upgrade !== null && health?.level === "ok";
   const checkDeferred = isPlainObject(db.check) && db.check.deferred === true;
-  return { health, updateStuck, updateFinishing, checkDeferred };
+  const bytes = db.safetyCopyShortfallBytes;
+  const safetyCopyShortfallBytes =
+    typeof bytes === "number" && Number.isSafeInteger(bytes) && bytes > 0 ? bytes : undefined;
+  return { health, updateStuck, updateFinishing, checkDeferred, safetyCopyShortfallBytes };
 }
 
 export function DatabaseRecovery() {
@@ -78,6 +82,7 @@ export function DatabaseCheck({ status }: { status: DatabaseStatus }) {
     updateStuck,
     updateFinishing,
     checkDeferred: deferred,
+    safetyCopyShortfallBytes,
   } = databaseStatusHealth(value);
   const canCheck = !checking && !deferred;
   useInterval(
@@ -87,7 +92,9 @@ export function DatabaseCheck({ status }: { status: DatabaseStatus }) {
         () => undefined,
       );
     },
-    running || deferred || updateFinishing || updateStuck ? DATABASE_POLL_MS : null,
+    running || deferred || updateFinishing || updateStuck || safetyCopyShortfallBytes
+      ? DATABASE_POLL_MS
+      : null,
   );
   const awaitingCheck =
     !deferred &&

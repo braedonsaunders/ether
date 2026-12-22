@@ -57,7 +57,6 @@ import {
 } from "../lib/format";
 import {
   channelLabel,
-  databaseSafetyCopyNotice,
   isAwaySession,
   isPausedSession,
   isPlayingSession,
@@ -262,12 +261,7 @@ export default function Home() {
                 className="@5xl:col-span-4 @5xl:row-span-2"
               />
               <div className="flex min-h-0 min-w-0 flex-col gap-4 @5xl:col-span-3 @5xl:row-span-2 @5xl:grid @5xl:grid-rows-subgrid">
-                <HealthPanel
-                  loading={!dashboard}
-                  items={health}
-                  verdict={verdict}
-                  databaseNotice={databaseSafetyCopyNotice(dashboard?.sections.database)}
-                />
+                <HealthPanel loading={!dashboard} items={health} verdict={verdict} />
                 <RowsPanel state={rows} />
               </div>
             </div>
@@ -526,14 +520,12 @@ export function HealthPanel({
   loading,
   items,
   verdict,
-  databaseNotice,
   className,
 }: {
   loading: boolean;
   items: HealthItem[];
   /** Defaults to the verdict these items give on their own. */
   verdict?: HealthVerdict;
-  databaseNotice?: string;
   className?: string;
 }) {
   const problems = healthProblems(items);
@@ -552,9 +544,6 @@ export function HealthPanel({
         <LoadingRows rows={4} />
       ) : (
         <>
-          {databaseNotice ? (
-            <p className="px-2 pb-2 text-pretty text-xs text-fg-muted">{databaseNotice}</p>
-          ) : null}
           {problems.length ? (
             <section
               role="region"
