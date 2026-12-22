@@ -78,6 +78,8 @@ type automaticSubtitleFixture struct {
 	// stopProvider takes the provider down and restarts the subtitle service.
 	now     func() time.Time // the subtitle service's clock
 	mounted func(ctx context.Context, a *App, viewer *core.Viewer, item core.RatingKey, stopProvider func() (searches, downloads int32))
+	// onSearch runs before the provider answers a search.
+	onSearch func()
 }
 
 type subtitleHLSTranscoder struct{ *operabilityTranscoder }
@@ -283,6 +285,9 @@ func automaticSubtitleBrokerFlow(t *testing.T, protocol core.Protocol, fixture a
 		switch r.URL.Path {
 		case "/subtitles":
 			searches.Add(1)
+			if fixture.onSearch != nil {
+				fixture.onSearch()
+			}
 			select {
 			case <-releaseSearch:
 			case <-r.Context().Done():

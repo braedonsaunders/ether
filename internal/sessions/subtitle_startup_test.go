@@ -28,6 +28,7 @@ type startupSubtitleWorker struct {
 	// preferred language already in the file): the lookup ends with no track.
 	skip       bool
 	lookupHold chan struct{}
+	track      core.StreamInfo // zero publishes startupTrack
 
 	mu                 sync.Mutex
 	lookups, published int
@@ -90,7 +91,11 @@ func (w *startupSubtitleWorker) run(ctx context.Context, _ *Broker, start Playin
 	w.published++
 	w.publishFormats = append(w.publishFormats, w.format(start.ID))
 	w.mu.Unlock()
-	start.OnStartTrack(startupTrack)
+	track := startupTrack
+	if w.track.Type != "" {
+		track = w.track
+	}
+	start.OnStartTrack(track)
 }
 
 func (w *startupSubtitleWorker) counts() (lookups, published, aborted int) {
@@ -394,6 +399,72 @@ func TestStartupSubtitleEarlyStartKeepsTheWaitBudget(t *testing.T) {
 	}
 	if !strings.Contains(f.logs.String(), "outcome=timeout") {
 		t.Fatalf("logs:\n%s", f.logs.String())
+	}
+}
+
+// An offer found after the play answer left is fetched for the next play, but
+// only where the answer would have selected and fetched it.
+func TestStartupSubtitleFoundLateIsFetched(t *testing.T) {
+	offer := startupTrack
+	offer.ExternalURL, offer.Default = core.PreparedSubtitleURLPrefix+"late", true
+	listed := offer
+	listed.Default = false
+	for _, tc := range []struct {
+		name    string
+		track   core.StreamInfo
+		mutate  func(*brokerSession)
+		after   func(*brokerSession)
+		expired bool
+		list    bool
+		want    int
+	}{
+		{name: "after the wait", track: offer, want: 1},
+		{name: "deadline already over", track: offer, expired: true, want: 1},
+		{name: "automatic downloads off", track: listed},
+		{name: "already a file", track: startupTrack},
+		{name: "adapter does not select", track: offer, list: true},
+		{name: "app without external text", track: offer, mutate: func(s *brokerSession) {
+			s.caps.Profiles = &core.ClientCapabilityProfiles{Subtitles: []core.ClientSubtitleProfile{{Format: "srt", Method: "Encode"}}}
+		}},
+		{name: "chosen by hand meanwhile", track: offer, after: func(s *brokerSession) { s.manualSubtitle = true }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hold := make(chan struct{})
+			f := newStartupFixture(t, &startupSubtitleWorker{lookupHold: hold, track: tc.track}, 50*time.Millisecond)
+			var fetched atomic.Int32
+			f.b.deps.StartPreparedSubtitle = func(playID, _, id string) {
+				if playID != "play-late" || id != offer.ExternalURL {
+					t.Errorf("fetched %q for %q", id, playID)
+				}
+				fetched.Add(1)
+			}
+			revision := f.open(t, "late", tc.mutate)
+			if !f.b.StartPreferredSubtitle(t.Context(), f.access, "late", revision, time.Now()) {
+				t.Fatal("early start refused")
+			}
+			f.startStream("late")
+			ctx := t.Context()
+			if tc.expired {
+				past := time.Now().Add(-time.Minute)
+				ctx = frontend.WithStartupTrackDeadline(ctx, past, past)
+			}
+			if tc.list {
+				ctx = frontend.WithStartupSubtitleSelection(ctx, false)
+			}
+			if _, ok := f.b.PreferredSubtitleAtStart(ctx, f.access, "late", revision); ok {
+				t.Fatal("answered before the search")
+			}
+			if tc.after != nil {
+				f.b.mu.Lock()
+				tc.after(f.b.sessions["late"])
+				f.b.mu.Unlock()
+			}
+			close(hold)
+			f.waitIdle(t)
+			if got := int(fetched.Load()); got != tc.want {
+				t.Fatalf("fetched %d times, want %d", got, tc.want)
+			}
+		})
 	}
 }
 
