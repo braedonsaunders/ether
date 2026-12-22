@@ -501,20 +501,26 @@ func (c *Cache) Has(releaseID string, segment int) bool {
 // HasIndexedSegment reports validated local cache coverage without disk
 // discovery or a query to the shared cache.
 func (c *Cache) HasIndexedSegment(releaseID string, segment int) bool {
+	_, ok := c.IndexedSegmentSize(releaseID, segment)
+	return ok
+}
+
+// IndexedSegmentSize is HasIndexedSegment with the size of what is stored.
+func (c *Cache) IndexedSegmentSize(releaseID string, segment int) (int64, bool) {
 	if c.shared != nil {
 		if fallback := c.shared.localFallback(); fallback != nil {
-			return fallback.HasIndexedSegment(releaseID, segment)
+			return fallback.IndexedSegmentSize(releaseID, segment)
 		}
-		return false
+		return 0, false
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if r := c.rels[releaseID]; !c.closed && !c.passThrough && r != nil {
-		if e := r.segs[segment]; e != nil {
-			return !e.unverified
+		if e := r.segs[segment]; e != nil && !e.unverified {
+			return e.size, true
 		}
 	}
-	return false
+	return 0, false
 }
 
 // Listed reports whether the local index holds the segment. It reads neither

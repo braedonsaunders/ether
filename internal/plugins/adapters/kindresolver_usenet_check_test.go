@@ -992,8 +992,11 @@ func (s *richUsenetMediaSource) SetRepairHandler(func(core.RepairEvent) core.Rep
 }
 func (s *richUsenetMediaSource) SetPlaybackDuration(d time.Duration) { s.duration = d }
 func (s *richUsenetMediaSource) BufferedAhead() int64                { return 8 << 20 }
-func (s *richUsenetMediaSource) Origin() string                      { return "usenet" }
-func (s *richUsenetMediaSource) MIME() string                        { return "video/x-matroska" }
+func (s *richUsenetMediaSource) BufferedFrom(playID string, from int64) (int64, bool) {
+	return from + int64(len(playID)), true
+}
+func (s *richUsenetMediaSource) Origin() string { return "usenet" }
+func (s *richUsenetMediaSource) MIME() string   { return "video/x-matroska" }
 
 func (s *richUsenetMediaSource) DrivingReadAhead(playID string, position, n int64) bool {
 	return playID == "viewer-play" && s.lead > 0 && s.position == position && s.lead == n
@@ -1047,6 +1050,9 @@ func TestWrapUsenetPlaybackSourcePreservesOptionalInterfaces(t *testing.T) {
 	if got := wrapped.(core.MIMESource).MIME(); got != "video/x-matroska" {
 		t.Fatalf("MIME = %q, want video/x-matroska", got)
 	}
+	if n, ok := wrapped.(core.PlayheadBufferSource).BufferedFrom("play", 10); n != 14 || !ok {
+		t.Fatalf("buffer of a playhead forwarded as %d, %v", n, ok)
+	}
 	if !wrapped.(core.ReadAheadLeadSetter).SetReadAheadLead(20, 2) || inner.position != 20 || inner.lead != 2 {
 		t.Fatalf("read-ahead lead not forwarded: position %d, lead %d", inner.position, inner.lead)
 	}
@@ -1080,6 +1086,9 @@ func TestWrapUsenetPlaybackSourcePreservesOptionalInterfaces(t *testing.T) {
 	plainWrapped := kr.wrapUsenetPlaybackSource(plain, "rel-plain", "hash-plain", "cid-plain")
 	if _, ok := plainWrapped.(core.SourceDeliveryReporter); ok {
 		t.Fatal("wrapUsenetPlaybackSource falsely advertised core.SourceDeliveryReporter")
+	}
+	if _, ok := plainWrapped.(core.PlayheadBufferSource).BufferedFrom("play", 10); ok {
+		t.Fatal("a source that cannot tell its buffer answered")
 	}
 	if plainWrapped.(core.ReadAheadLeadSetter).SetReadAheadLead(10, 1) {
 		t.Fatal("a source without a read-ahead lead reported taking one")
