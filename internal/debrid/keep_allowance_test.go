@@ -360,6 +360,7 @@ func TestKeepRealDebridLedgers(t *testing.T) {
 								t.Fatal(err)
 							}
 						}
+						setRemoval(s, true)
 						e := s.active()[0]
 						rdState := func() string {
 							var st rdAddState

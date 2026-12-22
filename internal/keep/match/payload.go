@@ -68,11 +68,24 @@ func fileList(files []debrid.KeepFile) ([]debrid.File, keep.Selection, bool) {
 	return list, selection, true
 }
 
+// Content reads what the vault says of torrent content hash now. Dead
+// content is never bound, so nothing of it is added or selected, its item
+// is no progress, and an add already open for it ends as unusable.
+func Content(v vault.Store) func(ctx context.Context, hash string) (debrid.KeepContent, error) {
+	return func(ctx context.Context, hash string) (debrid.KeepContent, error) {
+		entry, err := alive(ctx, v, hash)
+		dead := errors.Is(err, vault.ErrDead)
+		if dead {
+			err = nil
+		}
+		return debrid.KeepContent{Private: entry.Private, Dead: dead}, err
+	}
+}
+
 // alive returns the vault entry of torrent content hash, empty when there is
-// none, and vault.ErrDead when it is dead. Dead content is never bound, so it
-// is not added either, and an add already open for it ends as unusable.
-func (p *pass) alive(ctx context.Context, hash string) (vault.Entry, error) {
-	entry, err := p.Vault.Entry(ctx, vault.TorrentKey(hash))
+// none, and vault.ErrDead when it is dead.
+func alive(ctx context.Context, v vault.Store, hash string) (vault.Entry, error) {
+	entry, err := v.Entry(ctx, vault.TorrentKey(hash))
 	switch {
 	case errors.Is(err, vault.ErrNotFound):
 		return vault.Entry{}, nil
@@ -91,7 +104,7 @@ func (p *pass) alive(ctx context.Context, hash string) (vault.Entry, error) {
 // record is written with a bare hash; tracker data is never carried over.
 func (p *pass) descriptor(ctx context.Context, r core.Release, files []debrid.KeepFile, b keep.Binding, bound string) (vault.Key, bool, error) {
 	key := vault.TorrentKey(r.InfoHash)
-	entry, err := p.alive(ctx, r.InfoHash)
+	entry, err := alive(ctx, p.Vault, r.InfoHash)
 	if err != nil {
 		return "", false, err
 	}

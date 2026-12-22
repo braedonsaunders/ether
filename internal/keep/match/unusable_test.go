@@ -1,6 +1,7 @@
 package match
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -319,8 +320,8 @@ func TestPermissionStopWakes(t *testing.T) {
 				j = finish(t, s, j, s.NewPass().Run(ctx, j))
 				claimed(t, svc, must(s.Store.TitleDispatches(ctx, j.KeepID, j.TitleKey))[0])
 				src := ReconcileSources{Configured: svc.KeepAccountConfigured, Observe: svc.ObserveKeepAccount, Lookup: svc.LookupKeepItem, Claim: svc.ReadKeepClaim, Clock: s.Store.DatabaseTime,
-					CanResume: func(c debrid.KeepClaim, item string) bool {
-						return downloads && svc.CanResumeKeepSelection(c, item)
+					Content: Content(s.Vault), CanResume: func(c debrid.KeepClaim, item, hash string, known debrid.KeepContent) bool {
+						return svc.CanResumeKeepSelection(c, item, hash, known, downloads)
 					}}
 				read := func() {
 					t.Helper()
@@ -540,6 +541,8 @@ type rdItems struct {
 	selects          []string
 	cut              bool // selections get no answer
 	added            func(n int)
+	after            string // an item's status once its files are selected; downloaded by default
+	removed          []string
 }
 
 func (a *rdItems) RoundTrip(r *http.Request) (*http.Response, error) {
@@ -548,15 +551,25 @@ func (a *rdItems) RoundTrip(r *http.Request) (*http.Response, error) {
 	n := -1
 	if _, id, ok := strings.Cut(r.URL.Path, "s/info/"); ok {
 		_, _ = fmt.Sscan(id, &n)
+	} else if _, id, ok := strings.Cut(r.URL.Path, "/delete/"); ok {
+		_, _ = fmt.Sscan(id, &n)
+		a.removed, a.hashes[n-77] = append(a.removed, id), ""
+		code, n = 204, -1
 	} else if _, id, ok := strings.Cut(r.URL.Path, "/selectFiles/"); ok {
 		_, _ = fmt.Sscan(id, &n)
 	}
 	switch n -= 77; {
+	case code == 204:
+	case n >= 0 && a.hashes[n] == "":
+		code, body = 404, `{"error":"unknown_ressource","error_code":7}`
 	case r.URL.Path == "/user":
 		body = `{"username":"owner","type":"premium"}`
 	case r.URL.Path == "/torrents":
 		var rows []string
 		for i, h := range a.hashes {
+			if h == "" {
+				continue
+			}
 			rows = append(rows, fmt.Sprintf(`{"id":"%d","hash":"%s","status":"%s","bytes":1000000000,"progress":100}`, 77+i, h, a.statuses[i]))
 		}
 		header.Set("X-Total-Count", fmt.Sprint(len(rows)))
@@ -572,7 +585,7 @@ func (a *rdItems) RoundTrip(r *http.Request) (*http.Response, error) {
 		if a.cut {
 			return nil, errors.New("connection lost")
 		}
-		a.selects, a.statuses[n] = append(a.selects, r.URL.Path[len("/torrents/selectFiles/"):]), "downloaded"
+		a.selects, a.statuses[n] = append(a.selects, r.URL.Path[len("/torrents/selectFiles/"):]), cmp.Or(a.after, "downloaded")
 		code = 204
 	case n >= 0:
 		var files, links []string

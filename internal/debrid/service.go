@@ -2826,6 +2826,10 @@ func (s *Service) acquireOn(ctx context.Context, e *entry, base Payload, choose 
 	s.mediaPausedMu.RUnlock()
 	req := AcquireRequest{mediaEngine: mediaEngine, mediaAccount: e.config().ID, provider: e.p, InfoHash: hash, Magnet: base.Magnet, torrentData: base.torrentData, TorrentID: torrentID, search: search, Choose: timedChoose, CachedOnly: cachedOnly,
 		RemoveUncached: cfg.RemoveUncached, Private: base.Private, AllowCompressedZip: base.Target != nil && base.Target.AllowNonVideo, MayRemove: s.mayRemove(e.config().ID)}
+	if t := keepTicketOf(ctx); t != nil {
+		// One answer for the check before a send and the clean-up after it.
+		t.removes = func() bool { return req.enabledNow(s) }
+	}
 	track := !download && !core.KeepWork(ctx) && (!yieldsToPlay(ctx) || forPlaybackTrial(ctx))
 	if trial, _ := ctx.Value(playTrialsKey{}).(*PlayTrials); track && trial != nil && trial.protect != nil {
 		mayRemove := req.MayRemove

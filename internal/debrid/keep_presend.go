@@ -60,6 +60,7 @@ var keepPreSend = []struct {
 	{ErrNoProvider, KeepPreSendOff},
 	{ErrKeepBackupRefused, KeepPreSendOff},
 	{ErrKeepUnmeasured, KeepPreSendOff},
+	{errKeepTrialStays, KeepPreSendOff},
 	{core.ErrDebridAuth, KeepPreSendOff}, // ErrAuth
 	{errDebridgeNoUpstream, KeepPreSendOff},
 	{errDebridgeQuota, KeepPreSendOff},
@@ -79,6 +80,8 @@ var keepPreSend = []struct {
 	{core.ErrWrongContent, KeepPreSendRefused},
 	{errKeepNoSelection, KeepPreSendRefused},
 	{errKeepNotChosen, KeepPreSendRefused},
+	{errKeepDead, KeepPreSendRefused},
+	{errKeepPrivateSelect, KeepPreSendRefused},
 	// A Keep add the caller built wrongly is not about the release.
 	{ErrKeepInvalid, KeepPreSendAbort},
 }

@@ -145,7 +145,7 @@ func TestKeepSentHash(t *testing.T) {
 			}))
 			t.Cleanup(srv.Close)
 			cfg := testCfg()
-			cfg.Debrid = config.Debrid{CachedOnly: true, Providers: []config.DebridProvider{{ID: "rd", Kind: config.DebridRealDebrid, APIKey: "fixture", Enabled: true}}}
+			cfg.Debrid = config.Debrid{CachedOnly: true, RemoveUncached: true, Providers: []config.DebridProvider{{ID: "rd", Kind: config.DebridRealDebrid, APIKey: "fixture", Enabled: true}}}
 			opts.ProviderOptions = debrid.ProviderOptions{BaseURL: srv.URL, RealDebridAddSpacing: time.Millisecond, PollInterval: time.Millisecond}
 			hub := clusterbus.NewHub()
 			makeService := func(name string) *debrid.Service {

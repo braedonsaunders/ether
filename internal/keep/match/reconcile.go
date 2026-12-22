@@ -39,7 +39,8 @@ var notQueued = debrid.IsKeepNotQueued
 // KeepAccountConfigured, CanResumeKeepSelection and the database clock
 // (keep.Store.DatabaseTime).
 type ReconcileSources struct {
-	CanResume  func(debrid.KeepClaim, string) bool
+	CanResume  func(claim debrid.KeepClaim, item, hash string, known debrid.KeepContent) bool
+	Content    func(ctx context.Context, hash string) (debrid.KeepContent, error) // the vault's (Content)
 	Configured func(providerID, kind, credentialFP string) bool
 	Observe    func(ctx context.Context, providerID string, clock func(context.Context) (time.Time, error)) debrid.Observation
 	Lookup     func(ctx context.Context, providerID, credentialFP string, kind debrid.ItemKind, id string) debrid.KeepLookup
@@ -148,6 +149,11 @@ func (a *Accounts) Evidence(ctx context.Context, d keep.Dispatch) Evidence {
 		ev.Reading.Current = func() bool { return current }
 		f = find(d, ev)
 	}
+	if f.verdict == present && a.src.Content != nil {
+		if ev.Content, ev.ContentErr = a.src.Content(ctx, d.ContentKey); ev.ContentErr != nil || ev.Content.Dead {
+			return ev
+		}
+	}
 	if o := ev.Reading; f.verdict == present && f.finished && !f.stranger && own(d, o) && o.Files != nil && a.spend(k) {
 		files, err := o.Files(ctx, d.ContentKey, f.id)
 		ev.DetailErr = err
@@ -168,9 +174,11 @@ func (s ReconcileSources) Pass() func(context.Context, keep.Dispatch) (keep.Sett
 		ev := a.Evidence(ctx, d)
 		in := Reduce(d, ev)
 		if in.Reading.Item == keep.ItemSelect && d.ProviderKind == config.DebridRealDebrid && ev.ClaimFound && s.CanResume != nil {
-			in.CanResume = !d.Private && !core.PrivateHashSeen(d.ContentKey) && s.CanResume(ev.Claim, in.Reading.ItemID)
+			known := ev.Content
+			known.Private = known.Private || d.Private
+			in.CanResume = s.CanResume(ev.Claim, in.Reading.ItemID, d.ContentKey, known)
 		}
-		for _, err := range []error{ev.ClaimErr, ev.Lookup.Err, ev.Reading.Err, ev.DetailErr} {
+		for _, err := range []error{ev.ClaimErr, ev.ContentErr, ev.Lookup.Err, ev.Reading.Err, ev.DetailErr} {
 			if at := core.SourceRetryAt(err); at.After(in.RetryAt) {
 				in.RetryAt = at
 			}
@@ -194,6 +202,8 @@ func (ev Evidence) Failure() error {
 	switch {
 	case ev.ClaimErr != nil:
 		return ev.ClaimErr
+	case ev.ContentErr != nil:
+		return ev.ContentErr
 	case ev.Asked && l.Answer == debrid.KeepUnknown && l.Err != nil && !notQueued(l.Err) && !errors.Is(l.Err, errLookupBudget):
 		return l.Err
 	case ev.DetailErr != nil:
@@ -225,6 +235,10 @@ type Evidence struct {
 	Claim      debrid.KeepClaim
 	ClaimFound bool
 	ClaimErr   error
+	// Content is what the vault says of the add's content, read when its
+	// item is on the account.
+	Content    debrid.KeepContent
+	ContentErr error
 	// Verified is the finished item whose detail check passed (files read,
 	// id and hash checked by the provider's detail read).
 	Verified  string
@@ -241,7 +255,7 @@ type Evidence struct {
 // else waits (ReadFailed), except a confirmed account change (ItemNoAccount).
 func Reduce(d keep.Dispatch, ev Evidence) keep.Settlement {
 	in := keep.Settlement{DispatchID: d.ID, Reading: keep.Reading{State: keep.ReadFailed}}
-	if ev.ClaimErr != nil || d.Unreadable {
+	if ev.ClaimErr != nil || ev.ContentErr != nil || d.Unreadable {
 		return in
 	}
 	if !ev.NoAccountAt.IsZero() {
@@ -252,7 +266,10 @@ func Reduce(d keep.Dispatch, ev Evidence) keep.Settlement {
 		in.Claim = claimEvidence(ev.Claim)
 	}
 	f := find(d, ev)
-	if f.verdict == present && f.finished {
+	if f.verdict == present && !f.stranger && ev.Content.Dead {
+		// Whatever its state, the add's item can never be bound.
+		f.item = keep.ItemUnusable
+	} else if f.verdict == present && f.finished {
 		f.item = keep.ItemUsable
 		// Another add's item closes this one; the matcher reads its files.
 		if !f.stranger && (ev.Verified == "" || ev.Verified != f.id) {

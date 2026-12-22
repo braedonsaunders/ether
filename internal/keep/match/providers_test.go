@@ -53,7 +53,7 @@ func TestExecuteProviders(t *testing.T) {
 				s.Download = func() bool { return state == "pending" }
 				adds := 0
 				transport := scriptedProvider(t, s, j, kind, state, &adds)
-				cfg := config.Debrid{Providers: []config.DebridProvider{{ID: "one", Kind: kind, Enabled: true, APIKey: "test-key-123"}}}
+				cfg := config.Debrid{RemoveUncached: true, Providers: []config.DebridProvider{{ID: "one", Kind: kind, Enabled: true, APIKey: "test-key-123"}}}
 				svc := debrid.NewService(cfg, debrid.Options{DB: store.OpenTest(t), InstallID: s.InstallID, ProviderOptions: debrid.ProviderOptions{BaseURL: "https://provider.invalid", HTTPClient: &http.Client{Transport: transport}, ReadyPolls: 1, PollInterval: time.Millisecond}})
 				t.Cleanup(svc.Close)
 				if state != "disabled" {
@@ -320,7 +320,7 @@ func TestUncertainAddResentThroughAdmission(t *testing.T) {
 			var clock atomic.Int64
 			clock.Store(executionTime.UnixNano())
 			start := func() *debrid.Service {
-				cfg := config.Debrid{Providers: []config.DebridProvider{{ID: "one", Kind: config.DebridRealDebrid, Enabled: true, APIKey: "test-key-123"}}}
+				cfg := config.Debrid{RemoveUncached: true, Providers: []config.DebridProvider{{ID: "one", Kind: config.DebridRealDebrid, Enabled: true, APIKey: "test-key-123"}}}
 				svc := debrid.NewService(cfg, debrid.Options{DB: db, InstallID: s.InstallID, Now: func() time.Time { return time.Unix(0, clock.Load()).UTC() },
 					ProviderOptions: debrid.ProviderOptions{BaseURL: "https://provider.invalid", HTTPClient: &http.Client{Transport: transport}, ReadyPolls: 1, PollInterval: time.Millisecond}})
 				t.Cleanup(svc.Close)
@@ -457,7 +457,7 @@ func TestReconcileListingShapes(t *testing.T) {
 			var clock atomic.Int64
 			clock.Store(executionTime.UnixNano())
 			start := func() *debrid.Service {
-				cfg := config.Debrid{Providers: []config.DebridProvider{{ID: "one", Kind: tc.kind, Enabled: true, APIKey: "test-key-123"}}}
+				cfg := config.Debrid{RemoveUncached: true, Providers: []config.DebridProvider{{ID: "one", Kind: tc.kind, Enabled: true, APIKey: "test-key-123"}}}
 				svc := debrid.NewService(cfg, debrid.Options{DB: db, InstallID: s.InstallID, Now: func() time.Time { return time.Unix(0, clock.Load()).UTC() },
 					ProviderOptions: debrid.ProviderOptions{BaseURL: "https://provider.invalid", HTTPClient: &http.Client{Transport: transport}, ReadyPolls: 1, PollInterval: time.Millisecond}})
 				t.Cleanup(svc.Close)

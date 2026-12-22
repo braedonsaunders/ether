@@ -960,6 +960,11 @@ func (p *realDebrid) acquire(ctx context.Context, req AcquireRequest) (_ *Acquir
 			err = selectFiles(chosen.ID)
 		}
 		if err != nil {
+			if errors.Is(err, errKeepPrivate) && keepTicketOf(ctx).trialRemoved() && cleanup(reasonUncachedTrial) {
+				// Seen private after a cached-only add: its files are never
+				// selected, and nothing of it is left on the account.
+				return nil, fmt.Errorf("real-debrid: the item was removed: %w", errKeepPrivateSelect)
+			}
 			keepSelectionStopped(ctx, id, err)
 			if !errors.Is(err, ErrBlockedFile) && !acquireCancelled(ctx, err) && !keepUndecided(ctx, err) {
 				cleanup(reasonFailedTrial)

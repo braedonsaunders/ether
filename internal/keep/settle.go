@@ -109,10 +109,11 @@ const (
 	ItemSelect                     // present, waiting for its file selection
 	ItemFailed                     // present, failed on the provider
 	ItemNoAccount                  // ReadLookup only: the configured account changed or was removed
-	// ItemUnusable: ReadAdoption only: Keep's file choice proves none of
-	// the item's files is the title, once it is finished or when its file
-	// selection is resumed. It ends the add as a definite failure at its
-	// answer does.
+	// ItemUnusable: the add's own item can never be bound. Keep's file
+	// choice proves none of its files is the title, once it is finished or
+	// when its file selection is resumed (ReadAdoption), or its content is
+	// recorded as dead, whatever the item's state (ReadLookup too). It ends
+	// the add as a definite failure at its answer does.
 	ItemUnusable
 )
 

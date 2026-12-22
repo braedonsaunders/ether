@@ -41,6 +41,7 @@ func TestKeepAddPermissionAtLastCheck(t *testing.T) {
 					f := newLifecycle(t, kind, state)
 					f.cached.Store(tc.cachedOnly)
 					s := keepAll(f.service(store.OpenTest(t), nil))
+					setRemoval(s, true) // a cached-only add with a file selection needs it
 					allowed := true
 					change := func() {
 						allowed = !tc.off
@@ -72,7 +73,7 @@ func TestKeepAddPermissionAtLastCheck(t *testing.T) {
 // The same check stands before a file selection of the add: withdrawn after
 // the item was made, the selection is not sent and waits for the permission.
 func TestKeepSelectionPermissionAtLastCheck(t *testing.T) {
-	for _, name := range []string{"downloads off", "seen private"} {
+	for name, stop := range map[string]string{"downloads off": "download permission unavailable", "seen private": "a private item on the account waits for a file selection"} {
 		t.Run(name, func(t *testing.T) {
 			t.Cleanup(core.ForgetPrivateHashes)
 			a := newRDSelect(t, false, false, "/Show.S01E01.mkv", "/Show.S01E02.mkv")
@@ -88,7 +89,7 @@ func TestKeepSelectionPermissionAtLastCheck(t *testing.T) {
 				return nil
 			}
 			r, err := s.AcquireForKeep(t.Context(), s.active()[0].config().ID, req)
-			if !r.Sent || r.ItemID != "77" || r.SelectionStop != "download permission unavailable" || !slices.Equal(a.selects(), nil) {
+			if !r.Sent || r.ItemID != "77" || r.SelectionStop != stop || !slices.Equal(a.selects(), nil) {
 				t.Fatalf("receipt %+v, selections %v, %v", r, a.selects(), err)
 			}
 		})

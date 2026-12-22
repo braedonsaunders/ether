@@ -83,15 +83,16 @@ func (p *pass) execute(ctx context.Context, j keep.Job, t *core.Title, d decisio
 	// that account before anything was sent, lets the next account try. A
 	// release every account refused or had off is excluded for the job.
 	refused, accounts := false, p.accounts
+	trial := false     // an account waits for a setting (debrid.KeepStopTrial)
 	var here time.Time // the earliest an account that has the torrent may be asked again
 	if !keep.ValidRelease(rel.InfoHash, rel.Size) {
 		// Its own fields cannot be recorded on a dispatch (a negative
 		// size): refused on every account before any is asked.
 		refused, accounts = true, nil
-	} else if _, err := p.alive(ctx, rel.InfoHash); errors.Is(err, vault.ErrDead) {
-		refused, accounts = true, nil // it could never be bound
-	} else if err != nil {
+	} else if c, err := Content(p.Vault)(ctx, rel.InfoHash); err != nil {
 		return runner.Result{Err: err}
+	} else if c.Dead {
+		refused, accounts = true, nil // it could never be bound
 	}
 	for _, a := range accounts {
 		if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) < core.DebridProviderTimeout {
@@ -153,6 +154,7 @@ func (p *pass) execute(ctx context.Context, j keep.Job, t *core.Title, d decisio
 		case receipt.Outcome == debrid.KeepPending:
 			r.Verdict, r.Found = runner.Downloading, ""
 		case class == debrid.KeepPreSendOff:
+			trial = trial || debrid.KeepTrialStays(err)
 			r.Verdict, r.Err, r.Found = runner.AddsOff, nil, ""
 			continue
 		}
@@ -172,6 +174,8 @@ func (p *pass) execute(ctx context.Context, j keep.Job, t *core.Title, d decisio
 		r.Attempts = slices.DeleteFunc(r.Attempts, refusal.Same)
 		r.Attempts = append(r.Attempts, refusal)
 		r.Verdict, r.Err, r.Found = runner.Refused, nil, rel.ID
+	} else if trial {
+		r.Verdict, r.SelectionStop, r.StopUntil = runner.Unverified, debrid.KeepStopTrial, now.Add(6*time.Hour)
 	}
 	return r
 }
@@ -275,10 +279,9 @@ func (p *pass) send(ctx context.Context, j keep.Job, a debrid.KeepInventory, rel
 	defer cancel()
 	var row keep.Dispatch
 	private := rel.Private || core.PrivateHashSeen(rel.InfoHash)
-	canDownload := func() bool {
-		return !private && !core.PrivateHashSeen(rel.InfoHash) && p.Download != nil && p.Download()
-	}
-	q := debrid.KeepAdd{Purpose: debrid.KeepPurposeNew, Release: rel, Download: canDownload(), AllowDownload: canDownload, Sends: j.Adds}
+	canDownload := func() bool { return p.Download != nil && p.Download() }
+	content := func(ctx context.Context) (debrid.KeepContent, error) { return Content(p.Vault)(ctx, rel.InfoHash) }
+	q := debrid.KeepAdd{Purpose: debrid.KeepPurposeNew, Release: rel, Download: !private && canDownload(), AllowDownload: canDownload, Content: content, Sends: j.Adds}
 	q.Authorize = func(ctx context.Context, req debrid.KeepDispatch) error {
 		if !req.CachedOnly && !canDownload() {
 			return keep.ErrStale
@@ -297,7 +300,7 @@ func (p *pass) send(ctx context.Context, j keep.Job, a debrid.KeepInventory, rel
 		var err error
 		row, err = p.Store.BeginDispatch(ctx, keep.Dispatch{
 			ProviderID: a.ProviderID, ProviderKind: a.Kind, AccountFP: a.Fingerprint, CredentialFP: req.CredentialFP,
-			ContentKey: req.InfoHash, ReleaseID: rel.ID, ReleaseName: rel.Name, ReleaseSize: rel.Size, Private: private, Target: target,
+			ContentKey: req.InfoHash, ReleaseID: rel.ID, ReleaseName: rel.Name, ReleaseSize: rel.Size, Private: private || req.Private, Target: target,
 			Purpose: req.Purpose, CachedOnly: req.CachedOnly, ClaimID: req.ClaimID, InstallID: p.InstallID,
 			JobID: j.ID, KeepID: j.KeepID, TitleKey: j.TitleKey, Node: j.OwnerNode,
 			Search: search,
@@ -367,15 +370,16 @@ func (p *pass) resume(ctx context.Context, j keep.Job, d keep.Dispatch) runner.R
 		r.Err, r.Settle = nil, &keep.Settlement{DispatchID: d.ID, Reading: keep.Reading{State: keep.ReadAdoption, At: at, Item: keep.ItemUnusable, ItemID: d.ItemID}}
 		return r
 	}
-	if _, err := p.alive(ctx, d.ContentKey); errors.Is(err, vault.ErrDead) {
-		return unusable()
-	} else if err != nil {
+	content := func(ctx context.Context) (debrid.KeepContent, error) { return Content(p.Vault)(ctx, d.ContentKey) }
+	if c, err := content(ctx); err != nil {
 		return runner.Result{Err: err}
+	} else if c.Dead {
+		return unusable() // whatever its account says
 	}
 	var sent bool
 	r.Err = p.ResumeSelection(ctx, d.ProviderID, debrid.KeepResume{Sent: &sent,
 		ClaimID: d.ClaimID, CredentialFP: d.CredentialFP, ItemID: d.ItemID, SelectCount: d.SelectCount, Release: rel,
-		AllowDownload: p.Download,
+		AllowDownload: p.Download, Content: content,
 		AuthorizeSelect: func(ctx context.Context, sel debrid.KeepSelection) error {
 			return p.bindSelection(ctx, j, d.ID, sel)
 		},
@@ -384,8 +388,8 @@ func (p *pass) resume(ctx context.Context, j keep.Job, d keep.Dispatch) runner.R
 		p.changed(d.AccountFP)
 	}
 	if debrid.KeepContentRefused(r.Err) {
-		// The item holds other content: the add ends as it would have at its
-		// answer.
+		// The item holds other or dead content: the add ends as it would
+		// have at its answer.
 		return unusable()
 	}
 	if reason := debrid.KeepSelectionStop(r.Err, sent); reason != "" {

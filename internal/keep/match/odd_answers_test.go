@@ -31,7 +31,7 @@ func oddService(t *testing.T, s Sources, kind string, rest providerTransport, an
 		}
 		return &http.Response{Request: r, StatusCode: code, Header: h, Body: io.NopCloser(strings.NewReader(body))}, nil
 	})
-	svc := debrid.NewService(config.Debrid{Providers: []config.DebridProvider{{ID: "one", Kind: kind, Enabled: true, APIKey: "test-key-123"}}},
+	svc := debrid.NewService(config.Debrid{RemoveUncached: true, Providers: []config.DebridProvider{{ID: "one", Kind: kind, Enabled: true, APIKey: "test-key-123"}}},
 		debrid.Options{DB: store.OpenTest(t), InstallID: s.InstallID, ProviderOptions: debrid.ProviderOptions{BaseURL: "https://provider.invalid", HTTPClient: &http.Client{Transport: transport}, ReadyPolls: 1, PollInterval: time.Millisecond}})
 	t.Cleanup(svc.Close)
 	check(t, svc.SetKeepAdds(true, kind))

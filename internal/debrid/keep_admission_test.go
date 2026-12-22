@@ -53,6 +53,13 @@ func keepAll(s *Service) *Service {
 	return s
 }
 
+// setRemoval sets whether uncached items of cached-only adds are removed.
+func setRemoval(s *Service, on bool) {
+	cfg := s.Config()
+	cfg.RemoveUncached = on
+	s.UpdateConfig(cfg)
+}
+
 // playState is the state Ether's own Play reads before an add on the
 // account, for the given hashes: the account's add pause and its
 // refusal count, every remembered refusal of a hash (in memory and in

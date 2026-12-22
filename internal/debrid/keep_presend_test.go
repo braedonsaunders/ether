@@ -33,6 +33,9 @@ var keepPreSendSentinels = []struct {
 	{"errKeepMarked", errKeepMarked, KeepPreSendRefused},
 	{"errKeepNoSelection", errKeepNoSelection, KeepPreSendRefused},
 	{"errKeepNotChosen", errKeepNotChosen, KeepPreSendRefused},
+	{"errKeepDead", errKeepDead, KeepPreSendRefused},
+	{"errKeepPrivateSelect", errKeepPrivateSelect, KeepPreSendRefused},
+	{"errKeepPrivate", errKeepPrivate, KeepPreSendAbort}, // the next pass builds the add as private
 	{"errKeepRDDeclined", errKeepRDDeclined, KeepPreSendRefused},
 	{"errNoUsableNonVideo", errNoUsableNonVideo, KeepPreSendRefused},
 	{"errNoVideo", errNoVideo, KeepPreSendRefused},
@@ -53,6 +56,7 @@ var keepPreSendSentinels = []struct {
 	{"ErrKeepAddsOff", ErrKeepAddsOff, KeepPreSendOff},
 	{"ErrKeepBackupRefused", ErrKeepBackupRefused, KeepPreSendOff},
 	{"ErrKeepUnmeasured", ErrKeepUnmeasured, KeepPreSendOff},
+	{"errKeepTrialStays", errKeepTrialStays, KeepPreSendOff},
 	{"ErrNoProvider", ErrNoProvider, KeepPreSendOff},
 	{"errDebridgeNoUpstream", errDebridgeNoUpstream, KeepPreSendOff},
 	{"errDebridgeQuota", errDebridgeQuota, KeepPreSendOff},

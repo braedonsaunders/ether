@@ -89,6 +89,7 @@ type ownRun struct {
 	sql     *sql.DB
 	svc     *debrid.Service
 	now     time.Time
+	removal bool // uncached items of cached-only adds are removed
 	// followed is every item an open add ever recorded; readings counts the
 	// reconciliations.
 	followed []string
@@ -109,7 +110,7 @@ func newOwnRun(t *testing.T, account *ownAccount, releases int) *ownRun {
 	db := store.OpenTest(t)
 	o.sql = db
 	o.db = func() *debrid.Service {
-		svc := debrid.NewService(config.Debrid{Providers: []config.DebridProvider{{ID: "one", Kind: config.DebridRealDebrid, Enabled: true, APIKey: "test-key-123"}}},
+		svc := debrid.NewService(config.Debrid{RemoveUncached: o.removal, Providers: []config.DebridProvider{{ID: "one", Kind: config.DebridRealDebrid, Enabled: true, APIKey: "test-key-123"}}},
 			debrid.Options{DB: db, InstallID: s.InstallID, Now: func() time.Time { return o.now },
 				ProviderOptions: debrid.ProviderOptions{BaseURL: "https://provider.invalid", HTTPClient: &http.Client{Transport: account}, ReadyPolls: 1, PollInterval: time.Millisecond}})
 		check(t, svc.SetKeepAdds(true, config.DebridRealDebrid))
@@ -176,7 +177,9 @@ func (o *ownRun) step(t *testing.T, crash bool) {
 func (o *ownRun) reconcile(t *testing.T, d keep.Dispatch) {
 	t.Helper()
 	src := ReconcileSources{Configured: o.svc.KeepAccountConfigured, Observe: o.svc.ObserveKeepAccount, Lookup: o.svc.LookupKeepItem, Claim: o.svc.ReadKeepClaim,
-		Clock: o.s.Store.DatabaseTime, CanResume: o.svc.CanResumeKeepSelection}
+		Clock: o.s.Store.DatabaseTime, Content: Content(o.s.Vault), CanResume: func(c debrid.KeepClaim, item, hash string, known debrid.KeepContent) bool {
+			return o.svc.CanResumeKeepSelection(c, item, hash, known, o.s.Download())
+		}}
 	in, _ := src.Pass()(t.Context(), d)
 	must(o.s.Store.SettleDispatch(t.Context(), keep.Settler{Node: "leader"}, in, runner.Continuation(runner.Result{})))
 	o.j = must(o.s.Store.Job(t.Context(), o.j.ID))

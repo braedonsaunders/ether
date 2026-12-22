@@ -160,7 +160,9 @@ func TestDeadContent(t *testing.T) {
 				t.Cleanup(svc.Close)
 				check(t, svc.SetKeepAdds(true, config.DebridRealDebrid))
 				s.Inventories, s.Add, s.Claim, s.ResumeSelection = svc.KeepInventories, svc.AcquireForKeep, svc.ReadKeepClaim, svc.ResumeKeepSelection
-				src := ReconcileSources{Configured: svc.KeepAccountConfigured, Observe: svc.ObserveKeepAccount, Lookup: svc.LookupKeepItem, Claim: svc.ReadKeepClaim, Clock: s.Store.DatabaseTime, CanResume: svc.CanResumeKeepSelection}
+				src := ReconcileSources{Configured: svc.KeepAccountConfigured, Observe: svc.ObserveKeepAccount, Lookup: svc.LookupKeepItem, Claim: svc.ReadKeepClaim, Clock: s.Store.DatabaseTime, Content: Content(s.Vault), CanResume: func(c debrid.KeepClaim, item, hash string, known debrid.KeepContent) bool {
+					return svc.CanResumeKeepSelection(c, item, hash, known, true)
+				}}
 				if when == "before the send" {
 					markDead(t, s, rankedHash(0))
 				}
@@ -184,16 +186,13 @@ func TestDeadContent(t *testing.T) {
 				if when == "before the send" {
 					adds = 0
 				}
-				selects := 0
-				if when == "during the add" {
-					selects = 1
-				}
-				if open := must(s.Store.TitleDispatches(ctx, j.KeepID, j.TitleKey)); len(open) != 0 || len(account.hashes) != adds || len(account.selects) != selects || !keep.Spent(j.Attempts, "r000", rankedHash(0)) || picked != (j.Status == keep.JobFailed) {
+				if open := must(s.Store.TitleDispatches(ctx, j.KeepID, j.TitleKey)); len(open) != 0 || len(account.hashes) != adds || len(account.selects) != 0 || !keep.Spent(j.Attempts, "r000", rankedHash(0)) || picked != (j.Status == keep.JobFailed) {
 					t.Fatalf("sent %d, selected %v, open %+v, job %+v", len(account.hashes), account.selects, open, j)
 				}
 				if picked {
 					return
 				}
+				now = now.Add(time.Minute) // past the account's spacing of Keep adds
 				j = leaseJob(t, s, j)
 				j = finish(t, s, j, s.NewPass().Run(ctx, j))
 				if b := must(s.Store.Bindings(ctx, j.KeepID))[0]; b.ReleaseID != "r001" {

@@ -19,20 +19,48 @@ type KeepResume struct {
 	Release                       core.Release
 	SelectCount                   int
 	AllowDownload                 func() bool
+	Content                       func(context.Context) (KeepContent, error) // as KeepAdd.Content
 	AuthorizeSelect               func(context.Context, KeepSelection) error
 }
 
-// CanResumeKeepSelection checks the local gate and the claim read by
-// reconciliation. ResumeKeepSelection reads it again before any request.
-func (s *Service) CanResumeKeepSelection(c KeepClaim, item string) bool {
-	return s.keepAdds.enabled(config.DebridRealDebrid) && s.opts.InstallID != "" && c.InstallID == s.opts.InstallID &&
+// CanResumeKeepSelection reports whether the selection of item's files may
+// be sent now: this installation's claim c, as reconciliation read it, says
+// the add created the item, and the rule for a request that can start a
+// download allows it (keepMayLeave). ResumeKeepSelection checks both again.
+func (s *Service) CanResumeKeepSelection(c KeepClaim, item, hash string, known KeepContent, downloads bool) bool {
+	var off error
+	if !downloads {
+		off = errKeepDownloadOff
+	}
+	return s.keepSelectable(c, item) && keepMayLeave(s.keepAdds.enabled(config.DebridRealDebrid), strings.ToLower(hash), known, false, off) == nil
+}
+
+func (s *Service) keepSelectable(c KeepClaim, item string) bool {
+	return s.opts.InstallID != "" && c.InstallID == s.opts.InstallID &&
 		c.Lane == "keep-add" && c.State == claimAcked && c.Origin == originCreated && c.Proof == proofStrong && c.ItemKind == itemTorrent && item != "" && c.ItemID == item
 }
 
 var (
 	errKeepNoSelection = errors.New("debrid: no selectable file")
 	errKeepDownloadOff = errors.New("debrid: download permission unavailable")
+	errKeepDead        = errors.New("debrid: the content is recorded as dead")
+	// errKeepPrivate: private content is never downloaded unattended.
+	errKeepPrivate = fmt.Errorf("debrid: the content is private: %w", errKeepDownloadOff)
+	// errKeepPrivateSelect: private content on an account that serves a
+	// torrent only once its files are selected. No add is sent.
+	errKeepPrivateSelect = fmt.Errorf("debrid: private content needs a file selection on this account: %w", core.ErrPrivateUncached)
+	// errKeepTrialStays: with downloads off, a file selection of an uncached
+	// torrent would start a download that nothing removes.
+	errKeepTrialStays = errors.New("debrid: downloads and the removal of uncached torrents are off")
 )
+
+// KeepStopTrial is the reason a title waits for errKeepTrialStays.
+const KeepStopTrial = "cached only without removal of uncached torrents"
+
+// KeepTrialStays reports a Keep add not sent, or a selection stopped,
+// because the server allows no download and would not remove the torrent
+// if it turned out not to be cached.
+func KeepTrialStays(err error) bool { return errors.Is(err, errKeepTrialStays) }
 
 // KeepSelectionStop returns a safe reason for a passive wait. Other
 // errors can be retried, respecting the provider's deadline.
@@ -42,6 +70,10 @@ func KeepSelectionStop(err error, sent bool) string {
 		return "permission denied"
 	case errors.Is(err, ErrKeepAddsOff):
 		return "adds disabled"
+	case errors.Is(err, errKeepTrialStays):
+		return KeepStopTrial
+	case errors.Is(err, errKeepPrivate):
+		return "a private item on the account waits for a file selection"
 	case errors.Is(err, errKeepDownloadOff):
 		return "download permission unavailable"
 	case errors.Is(err, ErrNoProvider):
@@ -67,10 +99,13 @@ func keepChoiceRefused(files []File) error {
 	return errKeepNotChosen
 }
 
-// KeepContentRefused reports that a resumed selection found other content:
-// Keep's chooser refused the item's own files. A provider's refusal of the
-// selection and a missing permission are never this.
-func KeepContentRefused(err error) bool { return errors.Is(err, errKeepNotChosen) }
+// KeepContentRefused reports that a resumed selection can never be of use:
+// Keep's chooser refused the item's own files, or the content is recorded
+// as dead. A provider's refusal of the selection and a missing permission
+// are never this.
+func KeepContentRefused(err error) bool {
+	return errors.Is(err, errKeepNotChosen) || errors.Is(err, errKeepDead)
+}
 
 // ResumeKeepSelection sends only a missing file selection. Reconciliation
 // can follow another installation's claim, but only the creating installation
@@ -107,16 +142,17 @@ func (s *Service) ResumeKeepSelection(ctx context.Context, providerID string, q 
 	if err != nil {
 		return err
 	}
-	if !found || !s.CanResumeKeepSelection(c, q.ItemID) {
+	if !found || !s.keepSelectable(c, q.ItemID) {
 		return errKeepSelectOwner
 	}
-	t := newKeepTicket(providerID, q.CredentialFP, hash, e.api, true)
-	t.permitted = t.keepPermitted(q.Release.Private, true, func() bool { return !q.Release.Private && q.AllowDownload != nil && q.AllowDownload() })
+	t := newKeepTicket(providerID, q.CredentialFP, hash, e.api, false)
+	t.private, t.content = q.Release.Private, q.Content
+	t.allow = func() bool { return q.AllowDownload != nil && q.AllowDownload() }
 	t.class, t.sw, t.waiting = kind, &s.keepAdds, e.playWaiting
 	t.closing = s.keepEntryClosing(providerID, e)
 	t.slot, t.resumeItem, t.selects, t.authorizeSelect = keepSlotSpent, c.ItemID, q.SelectCount, q.AuthorizeSelect
 	ctx = context.WithValue(core.WithKeepAdd(keepOwnLane(ctx)), keepTicketKey{}, t)
-	if err := t.finalCheck(ctx); err != nil {
+	if err := t.localChecks(ctx); err != nil {
 		return err
 	}
 	if err := e.blocked(s.now()); err != nil {

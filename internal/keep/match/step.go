@@ -829,7 +829,14 @@ func (p *pass) torrent(ctx context.Context, t *core.Title, r core.Release, b *pr
 		return d, "matched", nil
 	}
 	if pending {
-		return decision{}, "pending", issue
+		// An item of dead content is no progress: it could never be bound.
+		c, err := Content(p.Vault)(ctx, hash)
+		if err != nil {
+			return decision{}, "unreadable", errors.Join(issue, err)
+		}
+		if !c.Dead {
+			return decision{}, "pending", issue
+		}
 	}
 	if issue != nil {
 		return decision{}, "unreadable", issue

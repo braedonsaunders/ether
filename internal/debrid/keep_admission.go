@@ -73,6 +73,12 @@ var (
 	errKeepClosed = fmt.Errorf("debrid: the service is closing: %w", core.ErrNotAvailable)
 )
 
+// KeepContent is what a caller's records say of a release's content.
+type KeepContent struct {
+	Private bool // it is on a private tracker
+	Dead    bool // it does not play: nothing downloads it
+}
+
 // KeepAdd is one Keep add request.
 type KeepAdd struct {
 	Purpose string
@@ -83,6 +89,10 @@ type KeepAdd struct {
 	// AllowDownload is Download's setting as it is now, read from memory at
 	// every last check. Nil leaves it as Download says.
 	AllowDownload func() bool
+	// Content reads what the caller's records say of the release's content.
+	// It runs before the add is built and at every last check. Nil: nothing
+	// is recorded.
+	Content func(context.Context) (KeepContent, error)
 	// Hinted is a release a cache-hint source listed as cached here.
 	Hinted bool
 	// Backup is a second copy of a title already held on another account.
@@ -190,15 +200,19 @@ type keepTicket struct {
 	pacer                          *accountPacer // the account's pacer (e.api)
 	cachedOnly                     bool
 	closing                        func() bool // the Service is closing: checked after each callback
+	private                        bool        // built for private content: a bare hash, cached only
+	allow                          func() bool // the permission now; nil: it was decided once
+	content                        func(context.Context) (KeepContent, error)
+	removes                        func() bool // an uncached item of a cached-only add is removed again, now
 
 	// The mutation boundary (keep_receipt.go), under mu.
 	authorize       func(context.Context, KeepDispatch) error
 	authorizeSelect func(context.Context, KeepSelection) error
-	slot            int          // the one add: free, held or spent (keepSlot*)
-	selects         int          // selection requests on the created item
-	resumeItem      string       // exact item proved by ResumeKeepSelection, with the add slot spent
-	permitted       func() error // the live download permission and privacy (keepPermitted)
-	denied          error        // why the boundary refused a mutation (the first cause)
+	slot            int         // the one add: free, held or spent (keepSlot*)
+	selects         int         // selection requests on the created item
+	resumeItem      string      // exact item proved by ResumeKeepSelection, with the add slot spent
+	known           KeepContent // what content said last
+	denied          error       // why the boundary refused a mutation (the first cause)
 
 	// The receipt (keep_receipt.go), under mu.
 	sent                       bool            // an add request left, in whatever lane
@@ -214,7 +228,8 @@ type keepTicket struct {
 var errKeepPlayWaiting = fmt.Errorf("debrid: a Play waits on the account: %w", core.ErrWaitingForSlot)
 
 // keepLastCheck is the last check before a Keep add request leaves, run
-// after Authorize and the sent claim write: finalCheck, memory only.
+// after Authorize and the sent claim write: what the records say of the
+// content now, then finalCheck, memory only.
 // It does not run the job's re-check again.
 func keepLastCheck(ctx context.Context) error {
 	t := keepTicketOf(ctx)
@@ -223,6 +238,9 @@ func keepLastCheck(ctx context.Context) error {
 	}
 	if t.beforeSend != nil {
 		t.beforeSend()
+	}
+	if err := t.readContent(ctx); err != nil {
+		return err
 	}
 	return t.finalCheck(ctx)
 }
@@ -420,6 +438,14 @@ func (s *Service) AcquireForKeep(ctx context.Context, providerID string, req Kee
 	if err := ctx.Err(); err != nil {
 		return rcpt, err // nothing reserved for an add that cannot run
 	}
+	var known KeepContent
+	if req.Content != nil {
+		var err error
+		if known, err = req.Content(ctx); err != nil {
+			return rcpt, err
+		}
+	}
+	rel.Private = rel.Private || known.Private
 	base, download, err := keepPayload(rel, hash, req.Download)
 	if err != nil {
 		return rcpt, err
@@ -436,7 +462,7 @@ func (s *Service) AcquireForKeep(ctx context.Context, providerID string, req Kee
 	t.class, t.purpose, t.sw, t.recheck, t.waiting, t.beforeSend = class, req.Purpose, &s.keepAdds, req.Recheck, e.playWaiting, s.keepBeforeSend
 	t.authorize, t.authorizeSelect = req.Authorize, req.AuthorizeSelect
 	t.closing = s.keepEntryClosing(providerID, e)
-	t.permitted = t.keepPermitted(base.Private, download, req.AllowDownload)
+	t.private, t.allow, t.content = base.Private, req.AllowDownload, req.Content
 	parent := ctx
 	// Once admitted, the ticket decides the lane: the add is Keep work for
 	// the life of the ticket, whatever the caller's context does later (a

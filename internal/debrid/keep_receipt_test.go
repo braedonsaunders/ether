@@ -84,9 +84,13 @@ type rdSelectAccount struct {
 	f        *lifecycleAccount
 	listed   bool // the account list shows item 77 before any add
 	files    []rdFile
-	denyPack bool   // a selection of more than one file is refused (451)
-	after    string // the item's status once selected (default downloaded)
-	onAdd    func() // run when the add request arrives
+	denyPack bool          // a selection of more than one file is refused (451)
+	deny     bool          // every selection is refused (451)
+	after    string        // the item's status once selected (default downloaded)
+	edit     func(*rdInfo) // changes what the item's read says
+	onList   func()        // run when the account is listed
+	onAdd    func()        // run when the add request arrives
+	onSelect func()        // run when a selection request arrives
 	mu       sync.Mutex
 	chosen   []string
 	bodies   []string
@@ -111,6 +115,9 @@ func (a *rdSelectAccount) selects() []string {
 func (a *rdSelectAccount) serve(w http.ResponseWriter, r *http.Request) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if r.URL.Path == "/torrents" && a.onList != nil {
+		a.onList()
+	}
 	if r.URL.Path == "/torrents/addMagnet" && a.onAdd != nil {
 		a.onAdd()
 	}
@@ -142,14 +149,20 @@ func (a *rdSelectAccount) serve(w http.ResponseWriter, r *http.Request) bool {
 				info.Links = []string{}
 			}
 		}
+		if a.edit != nil {
+			a.edit(&info)
+		}
 		b, _ := json.Marshal(info)
 		_, _ = w.Write(b)
 	case strings.HasPrefix(r.URL.Path, "/torrents/selectFiles/"):
 		a.f.requests.Add(1)
+		if a.onSelect != nil {
+			a.onSelect()
+		}
 		_ = r.ParseForm()
 		ids := r.Form.Get("files")
 		a.bodies = append(a.bodies, strings.TrimPrefix(r.URL.Path, "/torrents/selectFiles/")+":"+ids)
-		if a.denyPack && strings.Contains(ids, ",") {
+		if a.deny || a.denyPack && strings.Contains(ids, ",") {
 			w.WriteHeader(http.StatusUnavailableForLegalReasons)
 			fmt.Fprint(w, `{"error":"infringing_file","error_code":35}`)
 			return true

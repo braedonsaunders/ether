@@ -283,9 +283,10 @@ func (a *App) keepProtected(ctx context.Context, item debrid.KeepRemoval) (bool,
 func (a *App) keepReconcile() *runner.Reconcile {
 	s := a.debrid
 	return &runner.Reconcile{Credentials: s.KeepCredentials, Observe: s.ObserveKeepAccount, RemovalStarted: s.KeepAdoptionRemovalStarted, Removals: s.RecoverKeepRemovals, SubscribeRemovals: s.SubscribeKeepRemovals, Evidence: match.ReconcileSources{
-		CanResume: func(claim debrid.KeepClaim, item string) bool {
-			return !a.cfg.Read().Debrid.CachedOnly && s.CanResumeKeepSelection(claim, item)
+		CanResume: func(claim debrid.KeepClaim, item, hash string, known debrid.KeepContent) bool {
+			return s.CanResumeKeepSelection(claim, item, hash, known, !a.cfg.Read().Debrid.CachedOnly)
 		},
+		Content:    match.Content(a.vault),
 		Configured: s.KeepAccountConfigured, Observe: s.ObserveKeepAccount,
 		Lookup: s.LookupKeepItem, Claim: s.ReadKeepClaim, Clock: a.keepRunner.Store.DatabaseTime,
 	}.Pass}
