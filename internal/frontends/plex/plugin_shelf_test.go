@@ -49,6 +49,78 @@ func (e *pluginShelfTestExperience) PluginLibraryRows(ctx context.Context, v *fr
 	return frontend.PluginShelfRows{Rows: rows, ScanTruncated: slices.ContainsFunc(rows, func(row frontend.Row) bool { return row.ScanTruncated })}, err
 }
 
+func TestHomeReusesThreeIndependentlySettledPluginShelves(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var reads, builds atomic.Int32
+		exp := &revisionedPluginShelfExperience{pluginShelfTestExperience: &pluginShelfTestExperience{
+			kindVideoHubExperience: &kindVideoHubExperience{Experience: frontend.NoopExperience()},
+			read: func(ctx context.Context, _ *frontend.Viewer, _ frontend.Device, view, _ string) ([]frontend.Row, error) {
+				reads.Add(1)
+				timer := time.NewTimer(150 * time.Millisecond)
+				defer timer.Stop()
+				select {
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				case <-timer.C:
+					return []frontend.Row{{ID: "plugin:" + view + ":shelf:featured", Title: "Library " + view}}, nil
+				}
+			},
+		}}
+		srv := newTestServer(testServerDeps{Experience: exp})
+		defer srv.Close()
+		build := func(ctx context.Context, _ *http.Request) homeBuild {
+			builds.Add(1)
+			pr := FromContext(ctx)
+			mc := hubContainer()
+			mc.Hub = []model.Hub{{HubIdentifier: "movie.featured", Title: "Movies", Size: 1}}
+			markHomePluginRead(ctx)
+			for _, library := range []int{9, 10, 11} {
+				shelf, _, err := srv.readPluginShelfRows(ctx, pr, Section{ID: library}, exp, nil)
+				if err != nil {
+					return homeBuild{err: err}
+				}
+				for _, row := range shelf.Rows {
+					mc.Hub = append(mc.Hub, model.Hub{HubIdentifier: row.ID, Title: row.Title, Size: 1})
+				}
+			}
+			mc.Size = len(mc.Hub)
+			return homeBuild{mc: mc}
+		}
+		serve := func() *httptest.ResponseRecorder {
+			ctx := withRequest(t.Context(), &Request{User: &ownerUser, Format: model.JSON, Product: "Plex for Apple TV", Platform: "tvOS"})
+			req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/hubs/promoted", nil)
+			w := httptest.NewRecorder()
+			srv.serveHome(w, req, "hubs/promoted", build)
+			return w
+		}
+		epoch := frontend.HomeWorkEpoch()
+		first := serve()
+		if first.Code != http.StatusOK || first.Header().Get("X-Ether-Home-Partial") != "1" ||
+			first.Header().Get("Cache-Control") != "no-store" || !strings.Contains(first.Body.String(), "Movies") ||
+			strings.Contains(first.Body.String(), "Library 9") {
+			t.Fatalf("Home while the shelves were running: %d %v %s", first.Code, first.Header(), first.Body.String())
+		}
+		time.Sleep(300 * time.Millisecond)
+		synctest.Wait()
+		if frontend.HomeWorkEpoch() != epoch {
+			t.Fatal("Plex shelf completions invalidated unrelated Home work")
+		}
+		before := builds.Load()
+		for range 2 {
+			reopened := serve()
+			body := reopened.Body.String()
+			if reopened.Code != http.StatusOK || reopened.Header().Get("X-Ether-Home-Partial") != "" ||
+				reopened.Header().Get("Cache-Control") == "no-store" ||
+				!strings.Contains(body, "Library 9") || !strings.Contains(body, "Library 10") || !strings.Contains(body, "Library 11") {
+				t.Fatalf("reopen did not serve the finished Home: %d %v %s", reopened.Code, reopened.Header(), body)
+			}
+		}
+		if before != 2 || builds.Load() != before || reads.Load() != 3 {
+			t.Fatalf("page builds before reopen %d, total builds %d, shelf reads %d; want 2/2/3", before, builds.Load(), reads.Load())
+		}
+	})
+}
+
 func TestPluginShelfReadFailureIsRetryable(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		movie := frontend.Title{Key: frontend.MovieKey(100), Type: frontend.TypeMovie, Title: "Healthy Movie", Year: 2025}

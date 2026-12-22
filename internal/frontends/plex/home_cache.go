@@ -7,8 +7,10 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/url"
+	"runtime"
 	"slices"
 	"sort"
 	"strconv"
@@ -72,7 +74,8 @@ type homeBuild struct {
 	skipCache   bool
 	// partial is set when an input was still pending (frontend.ReportHomeWorkPending).
 	// The screen is stored and served until that work finishes.
-	partial bool
+	partial       bool
+	deferredShelf bool
 
 	posterRatings *posterRatingPage
 }
@@ -255,6 +258,9 @@ func (s *Server) serveHome(w http.ResponseWriter, r *http.Request, route string,
 	submitRatings := pr.versionErr == nil
 	if !b.skipCache && cacheable && submitRatings {
 		submitRatings = s.storeHome(buildCtx, e)
+		if submitRatings && b.deferredShelf {
+			s.queueHomeRefresh(key, e)
+		}
 	}
 	if s.writeBody(w, r, http.StatusOK, e.body, e.gz, e.offset, e.total) && submitRatings {
 		b.submitPosterRatings()
@@ -327,6 +333,7 @@ func (s *Server) homeRevision(ctx context.Context, viewer *frontend.User) (front
 }
 
 type homePluginReadKey struct{}
+type homeShelfDeferredKey struct{}
 
 func buildingHomeScreen(ctx context.Context) bool {
 	_, ok := ctx.Value(homePluginReadKey{}).(*atomic.Bool)
@@ -349,12 +356,38 @@ func markHomePluginRead(ctx context.Context) {
 	}
 }
 
+func (s *Server) logHomePending(ctx context.Context, section int) {
+	if !s.log.Enabled(ctx, slog.LevelDebug) {
+		return
+	}
+	var trace [8]uintptr
+	n := runtime.Callers(3, trace[:])
+	if n == 0 {
+		return
+	}
+	frames := runtime.CallersFrames(trace[:n])
+	for {
+		frame, more := frames.Next()
+		if !strings.HasSuffix(frame.Function, ".ReportHomeWorkPending") {
+			s.log.DebugContext(ctx, "Plex Home row is pending", "section", section, "source", frame.Function, "line", frame.Line)
+			return
+		}
+		if !more {
+			return
+		}
+	}
+}
+
 func (s *Server) buildHomeScreen(r *http.Request, build homeBuildFunc) homeBuild {
-	var read, pending atomic.Bool
+	var read, deferred, pending atomic.Bool
 	ctx := frontend.WithPublishedCollectionReads(frontend.WithPublishedAvailability(s.exp().NoProviderWait(r.Context())))
 	ctx = frontend.WithHomeSourceReporter(ctx, s.getHost().ReportHomeSourceFailure)
 	ctx = context.WithValue(ctx, homePluginReadKey{}, &read)
-	ctx = frontend.WithFullHomeWorkPending(reqmemo.WithPageSnapshot(ctx), func() { pending.Store(true) })
+	ctx = context.WithValue(ctx, homeShelfDeferredKey{}, &deferred)
+	ctx = frontend.WithFullHomeWorkPending(reqmemo.WithPageSnapshot(ctx), func() {
+		pending.Store(true)
+		s.logHomePending(r.Context(), 0)
+	})
 	ctx, posterRatings := s.withPosterRatingPage(ctx)
 	b := build(ctx, r.WithContext(ctx))
 	if pending.Load() {
@@ -363,6 +396,11 @@ func (s *Server) buildHomeScreen(r *http.Request, build homeBuildFunc) homeBuild
 		// before then would read the same unfinished inputs again.
 		b.partial = true
 		responseexpiry.From(ctx).MarkPartial()
+	}
+	b.deferredShelf = deferred.Load()
+	if b.deferredShelf {
+		b.partial = true
+		responseexpiry.Note(ctx, s.now().Add(pluginShelfLandingTTL))
 	}
 	b.pluginItems = read.Load()
 	if b.err != nil {
@@ -596,7 +634,8 @@ func detachedTemplate(r *http.Request, pr *Request) (*http.Request, Request) {
 }
 
 func (s *Server) storeHome(ctx context.Context, e *homeEntry) bool {
-	if e.outcome == homeFailed || !responseexpiry.Valid(e.until, s.now()) || !e.checks.Valid(ctx) {
+	if e.outcome == homeFailed || e.partial && e.outcome == homeEmpty ||
+		!responseexpiry.Valid(e.until, s.now()) || !e.checks.Valid(ctx) {
 		return false
 	}
 	e.size = int64(len(e.body)+len(e.gz)) + 2048
@@ -730,7 +769,7 @@ func (s *Server) refreshHome(key string) {
 		// This entry cannot be served under the new visibility rules.
 		return
 	}
-	if isSectionHome(route) && recordedSoft == soft && time.Since(e.builtAt) < homeRefreshAfter {
+	if isSectionHome(route) && !e.partial && recordedSoft == soft && time.Since(e.builtAt) < homeRefreshAfter {
 		return
 	}
 	buildCtx, expiry, cacheable := s.getHost().TrackBrowseExpiry(withSectionHubGateRevision(ctx, rev))
