@@ -170,9 +170,17 @@ func TestSQLiteIntegrityChecksDeferWhileUpgradeIsPending(t *testing.T) {
 		if err := cfg.Update(openWindow); err != nil {
 			t.Fatal(err)
 		}
-		b.brokerPlayback = &activityPlayback{entries: map[string]*core.PlaySession{
-			"playing": {ID: "playing", Liveness: core.SessionLivenessPlaying},
-		}}
+		playback := &activityPlayback{}
+		b.brokerPlayback = playback
+		setStreams := func(count int) {
+			playback.mu.Lock()
+			defer playback.mu.Unlock()
+			playback.entries = make(map[string]*core.PlaySession, count)
+			for _, id := range []string{"first", "second", "third"}[:count] {
+				playback.entries[id] = &core.PlaySession{ID: id, Liveness: core.SessionLivenessPlaying}
+			}
+		}
+		setStreams(1)
 		quietest = 1
 		if active := b.maintenanceStreams(ctx); active != 1 {
 			t.Fatalf("fixture has %d active streams, want 1", active)
@@ -190,6 +198,15 @@ func TestSQLiteIntegrityChecksDeferWhileUpgradeIsPending(t *testing.T) {
 		if err := store.FinishOnlineUpgrade(ctx, db); err != nil {
 			t.Fatal(err)
 		}
+		tasks, err := b.maintenanceTasks(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, task := range tasks {
+			if task.id == "database" && task.due(now, now.AddDate(0, 0, -3), cfg.Read().Updates, 1, 1) {
+				t.Fatal("an overdue database check can start during playback")
+			}
+		}
 		// Observe backup admission independently of the other due tasks.
 		for _, id := range []string{"retention", "database"} {
 			if err := b.saveMaintenance(ctx, id, now, now.Add(time.Hour), "", nil); err != nil {
@@ -201,45 +218,56 @@ func TestSQLiteIntegrityChecksDeferWhileUpgradeIsPending(t *testing.T) {
 		count(2)
 		backupDue(2, 24)
 		pass()
-		prior := count(2)
+		count(2)
 		if _, err := db.ExecContext(ctx, `UPDATE backup_settings SET retain=2 WHERE id=1`); err != nil {
 			t.Fatal(err)
 		}
 		backups.SetOnAirMedia(backup.OnAirMedia{List: func(ctx context.Context, _ *sql.DB) ([]string, error) {
-			// Close the window after admission, while the archive is
-			// still in progress. Give the existing playback guard a poll.
-			if err := cfg.Update(func(c *config.Config) error {
-				c.Updates.MaintenanceEnd = now.Add(-time.Minute).Format("15:04")
-				return nil
-			}); err != nil {
-				return nil, err
+			// Add a second and then a third viewer before the archive is
+			// published, and give the playback guard a poll each time.
+			for _, streams := range []int{2, 3} {
+				setStreams(streams)
+				if streams == 3 {
+					if err := cfg.Update(func(c *config.Config) error {
+						c.Updates.MaintenanceEnd = now.Add(-time.Minute).Format("15:04")
+						return nil
+					}); err != nil {
+						return nil, err
+					}
+				}
+				select {
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				case <-time.After(500 * time.Millisecond):
+				}
 			}
-			select {
-			case <-ctx.Done():
-				return nil, ctx.Err()
-			case <-time.After(500 * time.Millisecond):
-				return nil, nil
-			}
+			return nil, nil
 		}})
-		backupDue(3, 24)
-		pass()
-		got := count(2)
-		if got[0].Name == prior[0].Name || got[1].Name != prior[0].Name {
-			t.Fatalf("overdue backup did not replace the oldest snapshot: before=%v after=%v", prior, got)
-		}
-		settings, err := backups.Settings(ctx)
-		if err != nil || settings.LastRun < now.Unix() {
-			t.Fatalf("overdue backup did not record success: last run=%d err=%v", settings.LastRun, err)
-		}
-		if err := cfg.Update(openWindow); err != nil {
-			t.Fatal(err)
-		}
-		pass()
-		if repeat := count(2); repeat[0].Name != got[0].Name {
-			t.Fatal("the next poll made another backup")
-		}
-		if active := b.maintenanceStreams(ctx); active != 1 {
-			t.Fatalf("backup changed the active stream count to %d", active)
+		for _, initial := range []int{1, 0} {
+			setStreams(initial)
+			quietest = initial
+			prior := count(2)
+			backupDue(3, 24)
+			pass()
+			got := count(2)
+			if got[0].Name == prior[0].Name || got[1].Name != prior[0].Name {
+				t.Fatalf("overdue backup starting with %d streams did not replace the oldest snapshot", initial)
+			}
+			settings, err := backups.Settings(ctx)
+			if err != nil || settings.LastRun < now.Unix() {
+				t.Fatalf("overdue backup did not record success: last run=%d err=%v", settings.LastRun, err)
+			}
+			if active := b.maintenanceStreams(ctx); active != 3 {
+				t.Fatalf("backup finished with %d active streams, want 3", active)
+			}
+			t.Logf("overdue backup started with %d streams and finished with 3 after the window closed", initial)
+			if err := cfg.Update(openWindow); err != nil {
+				t.Fatal(err)
+			}
+			pass()
+			if repeat := count(2); repeat[0].Name != got[0].Name {
+				t.Fatal("the next poll made another backup")
+			}
 		}
 	})
 	if a.databaseIntegrityDeferred(ctx) {

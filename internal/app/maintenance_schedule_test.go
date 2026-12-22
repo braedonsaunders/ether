@@ -13,9 +13,11 @@ func TestMaintenanceSchedule(t *testing.T) {
 	now := time.Date(2026, 12, 3, 17, 0, 0, 0, time.Local)
 	due := now
 	cfg := config.Updates{}
+	task := maintenanceTask{id: "retention"}
 	check := func(active, fewest int, light, want bool) {
 		t.Helper()
-		if got := maintenanceDue(now, due, cfg, active, fewest, light); got != want {
+		task.allowBusy = light
+		if got := task.due(now, due, cfg, active, fewest); got != want {
 			t.Errorf("at %s with %d streams, light=%v: admitted=%v, want %v", now, active, light, got, want)
 		}
 	}
@@ -37,10 +39,13 @@ func TestMaintenanceSchedule(t *testing.T) {
 	check(1, 1, true, false)
 
 	cfg.MaintenanceStart, cfg.MaintenanceEnd = "00:00", "00:00"
+	task.id = "backup"
 	due = now.AddDate(0, 0, -3).Add(time.Second)
 	check(1, 1, true, false)
 	due = due.Add(-time.Second)
 	check(1, 1, true, true)
+	task.id = "retention"
+	check(1, 1, true, false)
 }
 
 func TestFirstQuietCollectionPassKeepsOnlyInMemorySchedule(t *testing.T) {
@@ -87,10 +92,11 @@ func TestMaintenanceOvernight(t *testing.T) {
 	if want := now.Add(time.Minute); !opening.Equal(want) {
 		t.Fatalf("opening = %s, want %s", opening, want)
 	}
-	if !maintenanceDue(opening.Add(2*time.Hour), now, cfg, 0, 0, false) {
+	task := maintenanceTask{id: "database"}
+	if !task.due(opening.Add(2*time.Hour), now, cfg, 0, 0) {
 		t.Fatal("a window can span midnight")
 	}
-	if maintenanceDue(opening.Add(3*time.Hour), now, cfg, 0, 0, false) {
+	if task.due(opening.Add(3*time.Hour), now, cfg, 0, 0) {
 		t.Fatal("window end is exclusive")
 	}
 }

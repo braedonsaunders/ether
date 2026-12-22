@@ -108,7 +108,7 @@ func (a *App) collectionRefresh() maintenanceTask {
 func (a *App) maintenanceTasks(ctx context.Context) ([]maintenanceTask, error) {
 	tasks := []maintenanceTask{
 		{"retention", 24 * time.Hour, true, a.runPruners},
-		{"database", 24 * time.Hour, true, a.maintainDatabase},
+		{"database", 24 * time.Hour, false, a.maintainDatabase},
 	}
 	if a.cache != nil && a.cfg.OperatorPolicy().Allows(operatorpolicy.PersistentCache) {
 		tasks = append(tasks, maintenanceTask{"media-cache", 24 * time.Hour, false, a.maintainMediaCache})
@@ -170,9 +170,7 @@ func (a *App) maintainDatabase(ctx context.Context) error {
 		return fmt.Errorf("a database integrity check is already running")
 	}
 	defer a.integrityChecking.Store(false)
-	// The three-window fallback can run incremental maintenance with an
-	// active stream. A legacy whole-file rewrite still requires idle.
-	if a.activeSessionCount() == 0 && a.maybeAutoCompact(ctx) {
+	if a.maybeAutoCompact(ctx) {
 		return errCompactionDeferred
 	}
 	err := store.Maintain(ctx, store.BackgroundDB(a.db))
@@ -200,25 +198,33 @@ func nextMaintenanceOpening(now time.Time, cfg config.Updates) time.Time {
 	return updater.NextMaintenanceOpening(now, cfg)
 }
 
-func maintenanceDue(now, due time.Time, cfg config.Updates, active, quietest int, allowBusy bool) bool {
+func (task maintenanceTask) due(now, due time.Time, cfg config.Updates, active, quietest int) bool {
+	if !task.needsWindow() {
+		return !now.Before(due)
+	}
 	if now.Before(due) || !updater.InMaintenanceWindow(now, cfg) {
 		return false
 	}
 	if active == 0 {
 		return true
 	}
-	if !allowBusy {
+	if !task.allowBusy || !task.overdue(now, due, cfg) {
 		return false
 	}
 	// Prefer the lowest stream count observed this window. Near closing,
 	// accept the current load so a brief earlier lull cannot starve retention.
 	close := updater.MaintenanceWindowClose(now, cfg)
-	if close.IsZero() {
+	return close.IsZero() || close.Sub(now) <= time.Minute ||
+		(active <= quietest && close.Sub(now) <= 15*time.Minute)
+}
+
+// overdue is evaluated inside an open maintenance window.
+func (task maintenanceTask) overdue(now, due time.Time, cfg config.Updates) bool {
+	if task.id == "backup" && updater.MaintenanceWindowClose(now, cfg).IsZero() {
 		// An always-open schedule has no closes to count.
 		return !due.After(now.AddDate(0, 0, -maintenanceBusyAfter))
 	}
-	return updater.MaintenanceWindowEnds(due, now, cfg) >= maintenanceBusyAfter && (close.Sub(now) <= time.Minute ||
-		(active <= quietest && close.Sub(now) <= 15*time.Minute))
+	return updater.MaintenanceWindowEnds(due, now, cfg) >= maintenanceBusyAfter
 }
 
 func (a *App) maintenanceStreams(ctx context.Context) int {
@@ -465,13 +471,6 @@ func (a *App) maintenancePass(ctx context.Context, quietest *int) error {
 	return nil
 }
 
-func (task maintenanceTask) due(now, due time.Time, cfg config.Updates, active, quietest int) bool {
-	if task.needsWindow() {
-		return maintenanceDue(now, due, cfg, active, quietest, task.allowBusy)
-	}
-	return !now.Before(due)
-}
-
 func (a *App) performMaintenance(ctx context.Context, now time.Time, task maintenanceTask, row maintenanceRow, req *maintenanceRequest, active int) error {
 	c := &a.maintenance
 	c.mu.Lock()
@@ -496,13 +495,14 @@ func (a *App) performMaintenance(ctx context.Context, now time.Time, task mainte
 	// Scheduled retention can be admitted in the last minute of the window.
 	// Give an admitted run a bounded time to finish while guarding playback.
 	finishRetention := req == nil && task.id == "retention"
-	// A backup or check admitted near closing needs time to finish. It
-	// stays cancellable on shutdown or if another stream starts.
-	finishBusy := req == nil && active > 0 && task.allowBusy
 	guardWindow := req == nil && task.needsWindow()
-	if guardWindow && !updater.InMaintenanceWindow(time.Now(), a.cfg.Read().Updates) {
+	cfg := a.cfg.Read().Updates
+	if guardWindow && !updater.InMaintenanceWindow(time.Now(), cfg) {
 		return nil
 	}
+	// Once overdue, a backup needs an uninterrupted chance to finish even
+	// when it starts in a brief lull. The parent context still governs it.
+	finishBackup := req == nil && task.id == "backup" && task.overdue(now, row.due, cfg)
 	var work context.Context
 	var cancel context.CancelFunc
 	if finishRetention {
@@ -519,12 +519,12 @@ func (a *App) performMaintenance(ctx context.Context, now time.Time, task mainte
 		defer close(done)
 		tick := time.NewTicker(250 * time.Millisecond)
 		defer tick.Stop()
-		for !override && (req != nil || task.needsWindow()) {
+		for !override && !finishBackup && (req != nil || task.needsWindow()) {
 			select {
 			case <-work.Done():
 				return
 			case <-tick.C:
-				if (guardWindow && !finishRetention && !finishBusy && !updater.InMaintenanceWindow(time.Now(), a.cfg.Read().Updates)) || a.maintenanceStreams(work) > active {
+				if (guardWindow && !finishRetention && !updater.InMaintenanceWindow(time.Now(), a.cfg.Read().Updates)) || a.maintenanceStreams(work) > active {
 					cancel()
 					return
 				}
