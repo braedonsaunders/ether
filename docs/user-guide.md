@@ -1496,9 +1496,10 @@ To report an issue, use **Problems › Logs › Download logs**. It saves this s
 files (oldest first) as one text file with its version and platform. Ether
 removes tokens, passwords, API keys, URL credentials, `Authorization` and cookie
 headers from every log line as it is written, and again in the download.
-Settings, the credential key and the database are never included. Skim the file
-before sharing it: the scrubbing recognises credentials by name and position,
-not every possible secret.
+Settings, the credential key and the database are never included. Crash reports
+sent by Jellyfin apps are separate `clientlog-*.log` files in the `logs` folder
+of Ether's data directory. Skim the file before sharing it: the scrubbing
+recognises credentials by name and position, not every possible secret.
 
 ## Owner sign-in and playback access
 

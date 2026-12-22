@@ -439,7 +439,10 @@ sudo ./ether service start
 (defaults: `/var/lib/ether` as root on Linux,
 `~/Library/Application Support/Ether` on macOS, `%ProgramData%\Ether`
 on Windows). Logs are written to `<data dir>/logs/ether.log` (rotated)
-and fatal crash traces to `<data dir>/logs/crash.log`.
+and fatal crash traces to `<data dir>/logs/crash.log`. Logs and crash reports
+that Jellyfin apps send to the server are kept there too, as
+`clientlog-<app>-<UTC time>.log`: the newest 20, at most 10 MiB together and
+30 days old. Ether masks the credentials it recognises before saving them.
 
 On Linux, burned-in text subtitles (Plex Web asks for its ASS tracks to
 be burned) need fontconfig and at least one font. Without them the burned

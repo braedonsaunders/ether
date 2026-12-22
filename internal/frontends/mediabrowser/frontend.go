@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
@@ -265,8 +266,10 @@ type instance struct {
 	// listed subtitle tracks (see subtitle_lists.go).
 	subtitleLists  subtitleListShown
 	timelineMisses timelineMissLog
-	findroidOffers findroidOffers
-	rokuSegments   rokuSegmentSources
+	// clientLogUploads counts client log uploads being read or stored.
+	clientLogUploads atomic.Int32
+	findroidOffers   findroidOffers
+	rokuSegments     rokuSegmentSources
 	// plays counts foreground play preparations; background saves wait for
 	// them (see play_preparation.go). Nil never waits.
 	plays *playPreparations

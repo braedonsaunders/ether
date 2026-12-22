@@ -524,8 +524,11 @@ type Host struct {
 	// Support is an owner-initiated, bounded capture; nil disables recording.
 	Support           *diagnostics.Recorder
 	ClientDiagnostics ClientDiagnostics
-	Experience        Experience
-	TitleNames        *TitleNameSearch
+	// KeepClientLog stores an uploaded client log and returns its file name.
+	// Nil keeps none; an error must not fail the upload.
+	KeepClientLog func(context.Context, ClientLog) (string, error)
+	Experience    Experience
+	TitleNames    *TitleNameSearch
 	// TitleDetails supplies optional plugin-owned detail sections on item pages.
 	TitleDetails       TitleDetailSource
 	ReleaseCalendar    ReleaseCalendar

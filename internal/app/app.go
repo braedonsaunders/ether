@@ -59,6 +59,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/livetv"
 	"github.com/braedonsaunders/ether/internal/llm"
 	"github.com/braedonsaunders/ether/internal/localmedia"
+	"github.com/braedonsaunders/ether/internal/logfile"
 	"github.com/braedonsaunders/ether/internal/logredact"
 	"github.com/braedonsaunders/ether/internal/loudness"
 	"github.com/braedonsaunders/ether/internal/lru"
@@ -485,6 +486,7 @@ type App struct {
 	safety             *safety.Service
 	updates            *updateState
 	frontends          *frontendRuntime
+	clientLogs         *logfile.ClientLogs
 	clientsDirOnce     sync.Once
 	clientsDir         config.ClientsDirInfo
 	velaOnce           sync.Once
@@ -609,6 +611,7 @@ func New(ctx context.Context, opts Options) (_ *App, err error) {
 		opts.Version = updater.Version
 	}
 	a := &App{opts: opts, badReleaseWake: make(chan struct{}, 1), catalogStatusWanted: make(chan struct{}, 1), logs: admin.NewLogBuffer(4000), playLogs: stats.NewSessionLogSink()}
+	a.clientLogs = logfile.NewClientLogs(filepath.Join(opts.DataDir, "logs"))
 	if opts.front == nil {
 		// Not started through Serve: nothing will announce a listening moment.
 		a.listening.release()
