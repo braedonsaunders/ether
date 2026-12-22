@@ -831,6 +831,7 @@ func leadershipChange(t *testing.T) {
 	<-started
 	h.c.set(false)
 	<-stopped
+	synctest.Wait() // the term's loop has ended too
 	if got := must(h.view.Job(ctx, running.ID)); got.Status != keep.JobRunning || got.OwnerNode != "a" {
 		t.Fatal("lost leadership but the lease changed", got)
 	}
