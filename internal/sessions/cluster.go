@@ -11,12 +11,14 @@ import (
 	"github.com/braedonsaunders/ether/internal/clusterbus"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/perftrace"
 )
 
 const brokerStopTopic = "sessions:broker-stop"
 const brokerReportTopic = "sessions:broker-report"
 const brokerRetireTopic = "sessions:broker-retire"
 const brokerOwnershipTopic = "sessions:ownership-changed"
+const brokerHeartbeatOrigin = "session broker heartbeat"
 
 type brokerCluster struct {
 	store                clusterStore
@@ -112,7 +114,7 @@ func (c *brokerCluster) heartbeat() {
 				ids = append(ids, id)
 			}
 			c.broker.mu.Unlock()
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			ctx, cancel := context.WithTimeout(perftrace.WithOrigin(context.Background(), brokerHeartbeatOrigin), 5*time.Second)
 			for _, id := range ids {
 				if err := c.store.touch(ctx, id, c.broker.deps.Now()); err != nil && c.broker.deps.OnEventError != nil {
 					c.broker.deps.OnEventError(err)
@@ -206,7 +208,7 @@ func (c *brokerCluster) ownershipChanged(ctx context.Context) {
 // Recheck the elected row while holding the existing owner gate; a losing
 // node tears down only its own output and never sends Stop to the device.
 func (c *brokerCluster) reconcile() {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(perftrace.WithOrigin(context.Background(), brokerHeartbeatOrigin), 5*time.Second)
 	defer cancel()
 	rows, err := c.store.db.QueryContext(ctx, `SELECT id FROM plex_sessions WHERE node_id=? AND active IN (0,3) AND broker_managed=1`, c.store.node)
 	if err != nil {
