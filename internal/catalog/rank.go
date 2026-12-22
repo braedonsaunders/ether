@@ -3,6 +3,7 @@ package catalog
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -287,12 +288,17 @@ func (c *Catalog) rebuildRank(ctx context.Context) (RankRebuild, error) {
 	began := time.Now()
 	var out RankRebuild
 	pg := store.DialectOf(c.db) == store.Postgres
-	exec := func(stmts ...string) error {
+	write := func(changesRankSchema bool, stmts ...string) error {
 		tx, err := store.WorkDB(ctx, c.db).BeginTx(ctx, nil)
 		if err != nil {
 			return err
 		}
 		defer tx.Rollback()
+		if changesRankSchema && !pg {
+			if err := store.GuardMoveTableReplacement(ctx, tx); err != nil {
+				return err
+			}
+		}
 		for _, s := range stmts {
 			if _, err := tx.ExecContext(ctx, s); err != nil {
 				return fmt.Errorf("catalog: rank rebuild: %s: %w", strings.Fields(s)[0], err)
@@ -300,6 +306,7 @@ func (c *Catalog) rebuildRank(ctx context.Context) (RankRebuild, error) {
 		}
 		return tx.Commit()
 	}
+	exec := func(stmts ...string) error { return write(false, stmts...) }
 	var live string
 	bigint, float := "INTEGER", "REAL"
 	widen := false
@@ -340,24 +347,31 @@ func (c *Catalog) rebuildRank(ctx context.Context) (RankRebuild, error) {
 		if pg {
 			err = c.swapRankViewPG(ctx, live, nil)
 		} else {
-			err = exec(rankViewSQL(live)...)
+			err = write(true, rankViewSQL(live)...)
 		}
 		if err != nil {
 			return out, err
 		}
 		c.log.Warn("catalog: popularity rank view read the idle copy; pointed it at the live copy", "live", "catalog_rank_"+live)
 	}
-	// From here the triggers leave the idle copy alone.
-	if err := exec(`DELETE FROM catalog_rank_pending`, `UPDATE catalog_meta SET v='`+idle+`' WHERE k='rank_building'`); err != nil {
-		return out, err
-	}
 	abandon := func(err error) (RankRebuild, error) {
 		// The idle copy is incomplete; the next rebuild starts it again.
 		_ = exec(`UPDATE catalog_meta SET v='' WHERE k='rank_building'`)
 		return out, err
 	}
-	if err := exec(`DROP TABLE IF EXISTS `+t, strings.TrimSuffix(rankTableSQL(idle, bigint, float), ";")); err != nil {
-		return abandon(err)
+	mark := []string{`DELETE FROM catalog_rank_pending`, `UPDATE catalog_meta SET v='` + idle + `' WHERE k='rank_building'`}
+	replace := []string{`DROP TABLE IF EXISTS ` + t, strings.TrimSuffix(rankTableSQL(idle, bigint, float), ";")}
+	if pg {
+		if err := exec(mark...); err != nil {
+			return out, err
+		}
+		if err := exec(replace...); err != nil {
+			return abandon(err)
+		}
+	} else if err := write(true, append(mark, replace...)...); err != nil {
+		// Mark and replace the idle copy together. During a move neither
+		// changes if the replacement would take down its capture triggers.
+		return out, err
 	}
 	last := int64(-1 << 62)
 	for {
@@ -419,7 +433,7 @@ func (c *Catalog) rebuildRank(ctx context.Context) (RankRebuild, error) {
 		// One short transaction: pending keys, the live copy and the view
 		// change together; writers take turns with it.
 		swap := append(append(append([]string{}, catchUp...), `DROP VIEW IF EXISTS catalog_rank`, `CREATE VIEW catalog_rank AS SELECT `+rankColumns+` FROM `+t), finish...)
-		if err := exec(swap...); err != nil {
+		if err := write(true, swap...); err != nil {
 			return abandon(err)
 		}
 	} else {
@@ -447,7 +461,7 @@ func (c *Catalog) rebuildRank(ctx context.Context) (RankRebuild, error) {
 	oldTable := "catalog_rank_" + live
 	var reclaimErr error
 	if !pg {
-		reclaimErr = exec(`DROP TABLE IF EXISTS `+oldTable, strings.TrimSuffix(rankTableSQL(live, bigint, float), ";"))
+		reclaimErr = write(true, `DROP TABLE IF EXISTS `+oldTable, strings.TrimSuffix(rankTableSQL(live, bigint, float), ";"))
 	} else {
 		reclaim := append([]string{`SET LOCAL lock_timeout = '2s'`}, dropRankIndexesSQL(live)...)
 		reclaim = append(reclaim, `TRUNCATE `+oldTable)
@@ -456,7 +470,7 @@ func (c *Catalog) rebuildRank(ctx context.Context) (RankRebuild, error) {
 		}
 		reclaimErr = exec(reclaim...)
 	}
-	if reclaimErr != nil {
+	if reclaimErr != nil && !errors.Is(reclaimErr, store.ErrMoveTableRebuildDeferred) {
 		c.log.Warn("catalog: retired popularity rank copy kept until the next rebuild", "table", oldTable, "err", reclaimErr)
 	}
 	c.rankReady.Store(true)
@@ -489,7 +503,7 @@ func (c *Catalog) rankLoop(ctx context.Context) {
 	for {
 		if c.rankDue(ctx) {
 			if r, err := c.RebuildRank(ctx); err != nil {
-				if ctx.Err() == nil {
+				if ctx.Err() == nil && !errors.Is(err, store.ErrMoveTableRebuildDeferred) {
 					c.log.Warn("catalog: rebuild popularity rank", "err", err)
 				}
 			} else {

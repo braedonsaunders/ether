@@ -287,7 +287,9 @@ func (c *Catalog) MaintainWithRetry(ctx context.Context, retryAt time.Time) erro
 	}
 	if c.rankDue(ctx) {
 		_, err := c.RebuildRank(ctx)
-		errs = append(errs, err)
+		if !errors.Is(err, store.ErrMoveTableRebuildDeferred) {
+			errs = append(errs, err)
+		}
 	}
 	return errors.Join(append(errs, c.deferredSwap(c.swapTitleIndexes(ctx)), c.buildDeferredKeywordFoldIndexes(ctx))...)
 }

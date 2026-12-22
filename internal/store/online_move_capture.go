@@ -621,6 +621,24 @@ func MoveCaptureInstalled(ctx context.Context, db *sql.DB) (bool, error) {
 	return n > 0, err
 }
 
+// ErrMoveTableRebuildDeferred means replacing a SQLite table would remove
+// the triggers that record changes for a database move.
+var ErrMoveTableRebuildDeferred = errors.New("store: table rebuild deferred until the database move ends")
+
+// GuardMoveTableReplacement checks the durable capture marker inside the
+// SQLite writer transaction that would replace a table. The same writer
+// lock serializes the check with installing the capture.
+func GuardMoveTableReplacement(ctx context.Context, tx *sql.Tx) error {
+	var active bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM main.ether_move_capture)`).Scan(&active); err != nil {
+		return err
+	}
+	if active {
+		return ErrMoveTableRebuildDeferred
+	}
+	return nil
+}
+
 // RemoveMoveCapture turns off an online move's change capture and empties
 // its journal: a move that failed or was abandoned, or a backup restored
 // from the middle of one. A server that is not moving calls it at start.
