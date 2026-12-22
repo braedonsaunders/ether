@@ -60,11 +60,16 @@ var (
 	errKeepLookupAccount = errors.New("debrid: the account is not configured with these credentials")
 	errKeepLookupID      = errors.New("debrid: the provider cannot address this id")
 	errKeepLookupAnswer  = errors.New("debrid: the answer does not name the item")
-	// errKeepUnnamed: only the history names this item's hash (keepNamed).
-	errKeepUnnamed = errors.New("debrid: the item's hash is in the history")
+	// errKeepInHistory: only the history names this item's hash (keepNamed).
+	errKeepInHistory = errors.New("debrid: the item's hash is in the history")
 	// errKeepNotQueued: the queue was read whole and does not hold the entry.
 	errKeepNotQueued = fmt.Errorf("debrid: the queue does not hold the entry: %w", errKeepLookupAnswer)
 )
+
+// IsKeepUnnamed reports a whole answer about an item, or a whole queue, that
+// does not name it, as opposed to a read that failed. It says nothing about
+// the item, and asking again may bring the same.
+func IsKeepUnnamed(err error) bool { return errors.Is(err, errKeepLookupAnswer) }
 
 // IsKeepNotQueued reports that a queue lookup read the whole queue and the
 // entry was not in it (it may have become a torrent), as opposed to a
@@ -134,14 +139,14 @@ func (s *Service) lookupKeepItem(ctx context.Context, e *entry, kind ItemKind, i
 		ctx, whole := withKeepWhole(ctx)
 		at = s.now()
 		out = keepLookup(ctx, e.p, kind, id)
-		if _, oc := e.p.(*offcloud); oc && errors.Is(out.Err, errKeepUnnamed) {
+		if _, oc := e.p.(*offcloud); oc && errors.Is(out.Err, errKeepInHistory) {
 			if hash, err := s.keepNamed(ctx, e, k, id); err != nil {
 				out = KeepLookup{Err: err}
 			} else {
 				out.Answer, out.Hash, out.Err = KeepPresent, hash, nil
 			}
 		}
-		if !whole.complete() && (out.Err == nil || IsKeepNotQueued(out.Err)) {
+		if !whole.complete() && (out.Err == nil || IsKeepUnnamed(out.Err)) {
 			out = KeepLookup{Err: ErrListIncomplete} // an answer in part decides nothing about one item
 		}
 		return out.Err
@@ -224,7 +229,7 @@ func keepLookup(ctx context.Context, p Provider, kind ItemKind, id string) KeepL
 			gone, err = keepNoSuchItem(p, &reply, statusErr), statusErr
 			break
 		}
-		return KeepLookup{State: classifyKeepRow(keepCloudRow{Status: status}), Status: status, Progress: -1, Err: errKeepUnnamed}
+		return KeepLookup{State: classifyKeepRow(keepCloudRow{Status: status}), Status: status, Progress: -1, Err: errKeepInHistory}
 	case *debridLink:
 		if t, terr := p.keepTorrent(ctx, id); terr == nil {
 			hash, state, err = t.Row.HashString, t.State, nil
@@ -249,7 +254,7 @@ func keepLookup(ctx context.Context, p Provider, kind ItemKind, id string) KeepL
 	case err == nil && reInfoHash.MatchString(hash):
 		return KeepLookup{Answer: KeepPresent, Hash: hash, State: state, Status: word, Progress: progress}
 	}
-	return KeepLookup{Err: cmp.Or(err, errKeepLookupAnswer)}
+	return KeepLookup{Err: cmp.Or(keepGoneProved(err), errKeepLookupAnswer)}
 }
 
 // named reports that a read of the newest page not older than its time names
@@ -279,7 +284,7 @@ func (s *Service) keepNamed(ctx context.Context, e *entry, k *keepKnown, id stri
 	if !ok {
 		err := s.readKeepPage(ctx, e, k)
 		if hash, ok = k.named(id, s.now()); !ok {
-			if err == nil || errors.Is(err, ErrListIncomplete) {
+			if err == nil { // a history in part, or out of form, is a read that failed
 				err = errKeepLookupAnswer
 			}
 			return "", err

@@ -440,6 +440,9 @@ func keepAddressable(p Provider, id string) bool {
 func keepFiles(ctx context.Context, p Provider, hash, id string) ([]KeepFile, error) {
 	ctx, whole := withKeepWhole(ctx)
 	files, err := keepFileList(ctx, p, hash, id)
+	if IsKeepUnnamed(err) {
+		err = ErrFilesIncomplete
+	}
 	if (err == nil || errors.Is(err, ErrFilesIncomplete)) && !whole.complete() {
 		return nil, ErrListIncomplete
 	}
@@ -539,9 +542,13 @@ func keepCopyFact(files []File, bound KeepFile) KeepCopyFact {
 // keepFileList is the files of the finished item id as the provider lists
 // them. A file is selected when the item has it and a link to it can be
 // asked for.
-func keepFileList(ctx context.Context, p Provider, hash, id string) ([]File, error) {
-	var files []File
-	var err error
+func keepFileList(ctx context.Context, p Provider, hash, id string) (files []File, err error) {
+	finished := false // the answer names the item so
+	defer func() {
+		if finished {
+			err = keepNotListed(err)
+		}
+	}()
 	switch p := p.(type) {
 	case *realDebrid:
 		r, readErr := p.keepInfo(ctx, id, nil)
@@ -551,6 +558,7 @@ func keepFileList(ctx context.Context, p Provider, hash, id string) ([]File, err
 		if !strings.EqualFold(r.Row.Hash, hash) || r.State != ObservedFinished {
 			return nil, ErrListIncomplete
 		}
+		finished = true
 		files, err = keepRDFiles(r.Row.Files, r.Row.Links)
 	case *allDebrid:
 		r, statusErr := p.keepMagnet(ctx, id, nil)
@@ -560,6 +568,7 @@ func keepFileList(ctx context.Context, p Provider, hash, id string) ([]File, err
 		if !strings.EqualFold(r.Row.Hash, hash) || r.State != ObservedFinished {
 			return nil, ErrListIncomplete
 		}
+		finished = true
 		files, err = p.keepMagnetFiles(ctx, id, hash, nil)
 	case *offcloud:
 		status, statusErr := p.keepStatus(ctx, id, nil)
@@ -569,6 +578,7 @@ func keepFileList(ctx context.Context, p Provider, hash, id string) ([]File, err
 		if classifyKeepRow(keepCloudRow{Status: status}) != ObservedFinished {
 			return nil, ErrListIncomplete
 		}
+		finished = true
 		files, err = p.keepExplore(ctx, id, nil)
 	case *torBox:
 		r, err := p.keepTorrent(ctx, id, nil)
@@ -578,6 +588,7 @@ func keepFileList(ctx context.Context, p Provider, hash, id string) ([]File, err
 		if !strings.EqualFold(r.Row.Hash, hash) || r.State != ObservedFinished {
 			return nil, ErrListIncomplete
 		}
+		finished = true
 		rows, err := keepTBFiles(r.Row.Files)
 		if err != nil {
 			return nil, err
@@ -597,7 +608,7 @@ func keepFileList(ctx context.Context, p Provider, hash, id string) ([]File, err
 		if !strings.EqualFold(r.Row.HashString, hash) || r.State != ObservedFinished {
 			return nil, ErrListIncomplete
 		}
-		if r.Row.IsZip {
+		if finished = true; r.Row.IsZip {
 			return nil, ErrFilesIncomplete
 		}
 		rows, err := keepFileRows(r.Row.Files, func(f *keepDLFile) string { return f.Name })
@@ -616,6 +627,7 @@ func keepFileList(ctx context.Context, p Provider, hash, id string) ([]File, err
 		if !strings.EqualFold(r.Row.InfoHash, hash) || r.State != ObservedFinished {
 			return nil, ErrListIncomplete
 		}
+		finished = true
 		files, err = keepTorrinFiles(reply.body)
 	default:
 		return nil, ErrUnsupported
@@ -623,13 +635,22 @@ func keepFileList(ctx context.Context, p Provider, hash, id string) ([]File, err
 	return files, err
 }
 
-// ErrFilesIncomplete: a whole answer about an item that has finished, in the
-// provider's own form, names no usable file list: no file, one without a
-// name, fewer links than files selected, or one archive. It says nothing of
-// the files, so they are asked for again. Everything else, an answer in part
-// (withKeepWhole), in another form or with a null list, a refusal or an error, is
-// a read that failed: ErrListIncomplete, or its own error.
+// ErrFilesIncomplete: whole answers about an item that has finished name no
+// usable file list: they do not name the item, or name no file, one without a
+// name, fewer links than files selected, one archive, or what cannot be read as
+// a list (null). It says nothing of the files, so they are asked for again.
+// Everything else, an answer in part (withKeepWhole), a refusal or an error, is a
+// read that failed: ErrListIncomplete, or its own error.
 var ErrFilesIncomplete = fmt.Errorf("debrid: the item's files are not listed in full: %w", ErrListIncomplete)
+
+// keepNotListed is err from the file list of an item that has finished. What
+// was read whole and is no list is an incomplete one.
+func keepNotListed(err error) error {
+	if errors.Is(err, ErrListIncomplete) && !errors.Is(err, ErrFilesIncomplete) {
+		return ErrFilesIncomplete
+	}
+	return err
+}
 
 // keepUnlisted reports a file list that is not complete: it has no file, or
 // one without a name.

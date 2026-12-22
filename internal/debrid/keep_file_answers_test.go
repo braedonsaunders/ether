@@ -49,13 +49,12 @@ const (
 	listGiven
 )
 
-// Only a whole answer in the provider's own form that lists no file, or one
-// without a name, says that a finished item's files are not listed. Every
-// other answer is a read that failed: a part of an answer, whatever it
-// lists, a refusal, an error, and a form nobody knows. The detail read and
-// the add's own file read judge alike, and an add whose files are not known
-// either way is open, never failed, unless the provider says that the item
-// is gone.
+// A whole answer that lists no file, one without a name, or what is no list at
+// all, says that a finished item's files are not listed. Every other answer is
+// a read that failed: a part of an answer, whatever it lists, a refusal and an
+// error. The detail read and the add's own file read judge alike, and an add
+// whose files are not known either way is open, never failed, unless the
+// provider says that the item is gone.
 func TestFileAnswers(t *testing.T) {
 	for _, p := range fileAnswers {
 		list := func(rows, links string) string {
@@ -77,10 +76,10 @@ func TestFileAnswers(t *testing.T) {
 			{"files, in part", 206, file, listUnread},
 			{"no file, in part", 206, list("[]", p.empty), listUnread},
 			{"a file without a name, in part", 206, list("["+p.none+"]", p.links), listUnread},
-			{"null for the list", 200, list("null", ""), listUnread},
-			{"an object for the list", 200, list("{}", ""), listUnread},
-			{"a file nobody can read", 200, list(`["x"]`, p.links), listUnread},
-			{"no list", 200, fmt.Sprintf(p.body, map[bool]string{true: "{}"}[p.field == ""]), listUnread},
+			{"null for the list", 200, list("null", ""), listNotGiven},
+			{"an object for the list", 200, list("{}", ""), listNotGiven},
+			{"a file nobody can read", 200, list(`["x"]`, p.links), listNotGiven},
+			{"no list", 200, fmt.Sprintf(p.body, map[bool]string{true: "{}"}[p.field == ""]), listNotGiven},
 			{"not JSON", 200, "<html>", listUnread},
 			{"cut short", 200, file[:len(file)-2], listUnread},
 			{"nothing", 200, "", listUnread},
@@ -91,6 +90,12 @@ func TestFileAnswers(t *testing.T) {
 		} {
 			if tc.name == "no magnet" && p.kind != "alldebrid" {
 				continue
+			}
+			switch {
+			case p.kind == "torrin" && (tc.name == "an object for the list" || tc.name == "a file nobody can read"):
+				tc.want = listUnread // nor is the job's state read then
+			case tc.name == "links removed" && (p.kind == "realdebrid" || p.kind == "torrin"):
+				tc.want = listNotGiven // an answer that does not name the item
 			}
 			t.Run(p.kind+"/"+tc.name, func(t *testing.T) {
 				f := newLifecycle(t, p.kind, "ready")

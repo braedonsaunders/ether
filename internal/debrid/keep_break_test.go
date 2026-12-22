@@ -470,14 +470,15 @@ func TestKeepAnotherUserBehindTheKey(t *testing.T) {
 	})
 	k := s.active()[0].keepKnown()
 	k.missed(testHash)
+	k.lastFor("an open add", a.clock.now())
 	k.whole.failed, k.seek.failed = 5, 5
 	a.clock.add(keepReadingLife)
 	inv := readInventories(s, t.Context())[0]
 	if inv.Err == nil || inv.Left || inv.Fingerprint == first.Fingerprint || len(inv.Items) != 0 {
 		t.Errorf("%d items, left out %t: %v", len(inv.Items), inv.Left, inv.Err)
 	}
-	if k.whole.failed != 1 || k.seek.failed != 0 || len(k.want) != 0 {
-		t.Errorf("%d failures, %d searches, missing %v", k.whole.failed, k.seek.failed, k.want)
+	if k.whole.failed != 1 || k.seek.failed != 0 || len(k.want) != 0 || len(k.reads) != 0 {
+		t.Errorf("%d failures, %d searches, missing %v, read for %v", k.whole.failed, k.seek.failed, k.want, k.reads)
 	}
 }
 

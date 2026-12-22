@@ -260,7 +260,7 @@ func TestRequestsForManyAdds(t *testing.T) {
 							Claim: svc.ReadKeepClaim, RemovalStarted: svc.KeepAdoptionRemovalStarted,
 						}.LeaderPass,
 						Reconcile: &runner.Reconcile{Credentials: svc.KeepCredentials, Observe: svc.ObserveKeepAccount, RemovalStarted: svc.KeepAdoptionRemovalStarted,
-							Evidence: match.ReconcileSources{Configured: svc.KeepAccountConfigured, Observe: svc.ObserveKeepAccount, Lookup: svc.LookupKeepItem, Claim: svc.ReadKeepClaim, Clock: st.DatabaseTime, Download: download, Content: match.Content(v, nil)}.Pass}}
+							Evidence: match.ReconcileSources{Configured: svc.KeepAccountConfigured, Observe: svc.ObserveKeepAccount, Last: svc.LastKeepReading, Lookup: svc.LookupKeepItem, Claim: svc.ReadKeepClaim, Clock: st.DatabaseTime, Download: download, Content: match.Content(v, nil)}.Pass}}
 				}
 				if tc.lost {
 					a.lose = adds / 2
@@ -316,7 +316,10 @@ func TestRequestsForManyAdds(t *testing.T) {
 					most++
 				}
 				if tc.lost {
-					most += 2 // to settle the add whose answer was lost
+					// The reconciler reads the account for the add whose answer was
+					// lost, and the add after it reads the whole list instead of
+					// the newest page.
+					most += 2
 				}
 				if a.seen["rows"] > most*(held+titles) || a.seen["requests"] > limit.requests[tc.share-1] {
 					t.Errorf("%d requests, %d rows", a.seen["requests"], a.seen["rows"])

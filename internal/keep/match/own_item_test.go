@@ -196,7 +196,7 @@ func (o *ownRun) step(t *testing.T, crash bool) {
 
 func (o *ownRun) reconcile(t *testing.T, d keep.Dispatch) {
 	t.Helper()
-	src := ReconcileSources{Configured: o.svc.KeepAccountConfigured, Observe: o.svc.ObserveKeepAccount, Lookup: o.svc.LookupKeepItem, Claim: o.svc.ReadKeepClaim,
+	src := ReconcileSources{Configured: o.svc.KeepAccountConfigured, Observe: o.svc.ObserveKeepAccount, Last: o.svc.LastKeepReading, Lookup: o.svc.LookupKeepItem, Claim: o.svc.ReadKeepClaim,
 		Clock: o.s.Store.DatabaseTime, Content: Content(o.s.Vault, o.s.StoredPrivate), Download: o.s.Download, ResumeStop: func(c debrid.KeepClaim, item, hash string, known debrid.KeepContent) string {
 			return o.svc.KeepResumeStop(c, item, hash, known, o.s.Download())
 		}}

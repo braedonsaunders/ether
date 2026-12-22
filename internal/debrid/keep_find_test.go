@@ -486,7 +486,7 @@ func TestKeepSelectedThenOdd(t *testing.T) {
 		{"selection in part", 206, 200, info(`"downloaded"`, "["+video+"]", `["https://rd.example/film"]`), KeepUncertain},
 		{"guard: finished, in part", 204, 206, info(`"downloaded"`, "["+video+"]", `["https://rd.example/film"]`), KeepUncertain},
 		{"finished, no links", 204, 200, info(`"downloaded"`, "["+video+"]", `[]`), KeepPending},
-		{"guard: finished, odd files", 204, 200, info(`"downloaded"`, "["+video+",null]", `["https://rd.example/film"]`), KeepUncertain},
+		{"finished, odd files", 204, 200, info(`"downloaded"`, "["+video+",null]", `["https://rd.example/film"]`), KeepPending},
 		{"finished, nothing selected", 204, 200, info(`"downloaded"`, `[{"id":1,"path":"/Film.mkv","bytes":2000000000,"selected":0}]`, `[]`), KeepPending},
 		{"guard: a state it does not know", 204, 200, info(`"new"`, "["+video+"]", `["https://rd.example/film"]`), KeepUncertain},
 		{"guard: dead", 204, 200, info(`"dead"`, "[]", "[]"), KeepFailed},

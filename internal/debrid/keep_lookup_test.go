@@ -243,7 +243,11 @@ func TestKeepLookupDuplicateIdentity(t *testing.T) {
 					"/cloud/status": {200, `{"status":"downloaded","requestId":"7"}`},
 				})
 				got := s.LookupKeepItem(t.Context(), "id-"+tc.kind, e.accountFP(), tc.ns, "7")
-				if got.Answer != hashes.want || hashes.want == KeepUnknown && (got.Hash != "" || !errors.Is(got.Err, errKeepLookupAnswer)) ||
+				why := errKeepLookupAnswer
+				if tc.kind == config.DebridOffcloud {
+					why = ErrListIncomplete // the history that names the hash is no list
+				}
+				if got.Answer != hashes.want || hashes.want == KeepUnknown && (got.Hash != "" || !errors.Is(got.Err, why)) ||
 					hashes.want == KeepPresent && (got.Hash != testHash || got.Err != nil) {
 					t.Fatalf("duplicate lookup = %+v, want %v", got, hashes.want)
 				}

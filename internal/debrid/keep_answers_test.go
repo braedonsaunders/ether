@@ -49,12 +49,17 @@ func keepAnswers(kind string) (rows []keepAnswer) {
 	// each adds, for the rows of an array, what no array holds, before and
 	// after a row that can be read. For an item's files and links, unlisted is
 	// the outcome of a list with too few rows (none, or one row twice), and of
-	// one with a row {}, a file without a name.
+	// one with a row {}, a file without a name. Of a finished item what is no
+	// list of files at all is no better than such a one: it is asked for again.
 	each := func(name, good string, body func(string) string, unlisted ...KeepOutcome) {
-		unlisted = append(unlisted, KeepUncertain, KeepUncertain)
+		unread := KeepUncertain
+		if step == stepFiles {
+			unread = KeepPending
+		}
+		unlisted = append(unlisted, unread, unread)
 		for _, odd := range oddRows {
 			for place, list := range placed(good, odd) {
-				want := KeepUncertain
+				want := unread
 				if odd == good {
 					want = unlisted[0]
 				} else if odd == "{}" {
@@ -65,7 +70,7 @@ func keepAnswers(kind string) (rows []keepAnswer) {
 		}
 		add(name+": []", body("[]"), unlisted[0])
 		for _, none := range []string{"null", "{}", "7"} {
-			add(name+": "+none, body(none), KeepUncertain)
+			add(name+": "+none, body(none), unread)
 		}
 	}
 	hash, other := `"`+testHash+`"`, `"`+strings.Repeat("cd", 20)+`"`
@@ -120,7 +125,7 @@ func keepAnswers(kind string) (rows []keepAnswer) {
 		const second = `{"id":2,"path":"/Other.mkv","bytes":1000000000,"selected":1}`
 		each("files", video, func(files string) string { return done(files, `["a"]`) }, KeepPending, KeepPending)
 		each("links", `"x"`, func(links string) string { return done("["+video+","+second+"]", links) }, KeepPending) // two files never share one link
-		add("one file without an id", done(`[`+video+`,{"path":"/Other.mkv","bytes":9,"selected":1}]`, `["a","b"]`), KeepUncertain)
+		add("one file without an id", done(`[`+video+`,{"path":"/Other.mkv","bytes":9,"selected":1}]`, `["a","b"]`), KeepPending)
 		add("one link for two files", done("["+video+","+second+"]", `["a","a"]`), KeepPending)
 		add("no file selected", done(`[{"id":1,"path":"/Film.mkv","bytes":9}]`, "[]"), KeepPending)
 		add("no video", done(`[{"id":1,"path":"/Film.txt","bytes":9,"selected":1}]`, `["a"]`), KeepFailed)
@@ -183,10 +188,10 @@ func keepAnswers(kind string) (rows []keepAnswer) {
 		each("files", video, files, KeepPending, KeepPending)
 		each("a folder's files", video, func(list string) string { return files(`[{"n":"d","e":` + list + `}]`) }, KeepPending, KeepPending)
 		each("magnets", `{"id":"77","files":[`+video+`]}`, magnets, KeepPending)
-		add("another magnet", magnets(`[{"id":"78","files":[`+video+`]}]`), KeepUncertain)
+		add("another magnet", magnets(`[{"id":"78","files":[`+video+`]}]`), KeepPending)
 		add("no link", files(`[{"n":"Film.mkv","s":2000000000}]`), KeepPending)
-		add("a node with neither", files(`[`+video+`,{"n":"d"}]`), KeepUncertain)
-		add("a file that holds nodes", files(`[{"n":"Film.mkv","l":"a","e":[`+video+`]}]`), KeepUncertain)
+		add("a node with neither", files(`[`+video+`,{"n":"d"}]`), KeepPending)
+		add("a file that holds nodes", files(`[{"n":"Film.mkv","l":"a","e":[`+video+`]}]`), KeepPending)
 		add("a file with an empty list, spaced", files(`[{"n":"Film.mkv","s":2000000000,"l":"https://alldebrid.com/f/film","e":[ ]}]`), KeepReady)
 		add("a file with an empty list", files(`[{"n":"Film.mkv","s":2000000000,"l":"https://alldebrid.com/f/film","e":[]}]`), KeepReady)
 		add("a file of 0 bytes", files(`[`+video+`,{"n":"empty.txt","s":0,"e":null}]`), KeepReady)

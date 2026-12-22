@@ -875,6 +875,8 @@ func (p *pass) itemState(ctx context.Context, a debrid.KeepInventory, hash strin
 			case errors.Is(l.Err, debrid.ErrKeepRequestsSpent):
 				b.exhausted = true
 				return state, nil
+			case debrid.IsKeepUnnamed(l.Err) && (it.State == debrid.ObservedTransfer || it.State == debrid.ObservedAwaitSelection):
+				state = it.State // a whole answer without the item decides nothing: the list does
 			case l.Err != nil:
 				return debrid.ObservedUnknown, l.Err
 			case l.Ended(hash):

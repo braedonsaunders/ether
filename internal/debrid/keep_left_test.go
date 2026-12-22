@@ -1,10 +1,13 @@
 package debrid
 
 import (
+	"context"
 	"net/http"
 	"testing"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/config"
+	"github.com/braedonsaunders/ether/internal/core"
 )
 
 // Nobody waits any more for an account after the third reading in a row that
@@ -44,5 +47,41 @@ func TestKeepAccountIsLeftOut(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// An open add uses the reading made for it for six hours. Then, and as long as
+// none got to the end of the list, it has the account read again.
+func TestLastKeepReading(t *testing.T) {
+	for _, kind := range obsListingKinds {
+		t.Run(kind, func(t *testing.T) {
+			a, s := newListed(t, kind, findRow{"88", testHash, "finished"})
+			observe := func() {
+				a.clock.add(time.Second)
+				s.ObserveKeepAccount(core.WithKeptBackground(t.Context()), "account", func(context.Context) (time.Time, error) { return s.now(), nil })
+			}
+			last := func(add string, want bool) {
+				t.Helper()
+				a.clock.add(time.Second)
+				if o, ok := s.LastKeepReading("account", add); ok != want || ok && len(o.Rows) != 1 {
+					t.Errorf("%s: %t, %+v", add, ok, o.Rows)
+				}
+			}
+			observe()
+			last("A", false) // it was not made for this add
+			a.with(func() {
+				a.broken = func(_ int, w http.ResponseWriter) bool { w.WriteHeader(http.StatusBadGateway); return true }
+			})
+			for range keepLeftAfter + 1 {
+				observe()
+				last("A", false)
+			}
+			a.with(func() { a.broken = nil })
+			observe()
+			last("A", true)
+			last("B", false)
+			a.clock.add(keepReadingLife)
+			last("A", false)
+		})
 	}
 }

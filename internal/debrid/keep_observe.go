@@ -344,7 +344,10 @@ func (s *Service) keepView(e *entry, cfg config.DebridProvider) Observation {
 			files, err = keepFiles(ctx, e.p, hash, id)
 			if _, oc := e.p.(*offcloud); oc && err == nil { // whose files say no hash
 				named, nerr := s.keepNamed(ctx, e, k, id)
-				if err = nerr; err == nil && named != hash {
+				switch err = nerr; {
+				case IsKeepUnnamed(err):
+					err = ErrFilesIncomplete
+				case err == nil && named != hash:
 					err = ErrGone
 				}
 			}
@@ -540,6 +543,24 @@ func (w *keepWhole) fail() {
 // complete reports that every answer so far was a whole one. A nil grade
 // belongs to no reading and has seen none.
 func (w *keepWhole) complete() bool { return w == nil || !w.part.Load() }
+
+// LastKeepReading is the last whole reading of an account, with the account's
+// by-id reads and no request, for an open add (its id) that has been looked for
+// a while. ok is false when that add is to have the account read again: once in
+// keepReadingLife, whatever is read for others in between.
+func (s *Service) LastKeepReading(providerID, add string) (o Observation, ok bool) {
+	e := s.entryByID(providerID)
+	if e == nil {
+		return o, false
+	}
+	last := e.keepKnown().lastFor(add, s.now())
+	if last == nil {
+		return o, false
+	}
+	o = s.keepView(e, e.config())
+	o.take(last.Observation)
+	return o, true
+}
 
 // ObserveKeepAccount reads just the scheduled listing, under the same
 // policy and background limits as the full account walk.

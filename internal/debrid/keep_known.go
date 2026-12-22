@@ -54,6 +54,8 @@ type keepKnown struct {
 	// waits (seek).
 	want map[string]bool
 	seek keepTry
+
+	reads map[string]time.Time // an open add (LastKeepReading): asked for its own reading
 }
 
 // keepSnapshot is a reading as it was. known are its rows and those beyond them
@@ -183,7 +185,7 @@ func (k *keepKnown) took(p Provider, o Observation, began, now time.Time) *keepS
 	if o.AccountFP != "" && k.account != o.AccountFP {
 		if k.account != "" { // another user's now: nothing of the first is left
 			k.last, k.changes, k.page = nil, nil, keepPage{began: began}
-			k.whole, k.want, k.seek = keepTry{}, nil, keepTry{}
+			k.whole, k.want, k.seek, k.reads = keepTry{}, nil, keepTry{}, nil
 		}
 		k.account = o.AccountFP
 	}
@@ -308,6 +310,24 @@ func (k *keepKnown) left(p Provider, err error, now time.Time) bool {
 	defer k.mu.Unlock()
 	t := k.unread(p, now)
 	return errors.Is(err, ErrAuth) || t.failed >= keepLeftAfter && errors.Is(err, t.err)
+}
+
+// lastFor is the last reading, for an open add that may use one it did not ask
+// for. It is nil once in keepReadingLife: the add then has the account read,
+// again until a reading succeeds.
+func (k *keepKnown) lastFor(add string, now time.Time) *keepSnapshot {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	at, ok := k.reads[add]
+	if ok && k.last != nil && now.Before(at.Add(keepReadingLife)) && !k.last.began.Before(at) {
+		return k.last
+	}
+	maps.DeleteFunc(k.reads, func(_ string, at time.Time) bool { return !now.Before(at.Add(keepReadingLife)) })
+	if k.reads == nil {
+		k.reads = map[string]time.Time{}
+	}
+	k.reads[add] = now
+	return nil
 }
 
 // items are the known items of one torrent, or all with no hash and the ones

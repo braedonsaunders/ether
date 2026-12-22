@@ -871,7 +871,7 @@ func TestKeepFilesTorrinJob(t *testing.T) {
 		requests int
 	}{
 		{"dot id", "..", 200, "", errKeepLookupID, 0},
-		{"another id", "7", 200, `{"id":"8","info_hash":"` + testHash + `","status":"complete"}`, errKeepLookupAnswer, 1},
+		{"another id", "7", 200, `{"id":"8","info_hash":"` + testHash + `","status":"complete"}`, ErrFilesIncomplete, 1},
 		{"gone", "7", http.StatusNotFound, `{"error":"job not found"}`, ErrGone, 1},
 	} {
 		t.Run(c.name, func(t *testing.T) {

@@ -108,6 +108,7 @@ func (p *realDebrid) addedInfo(ctx context.Context, id, hash string) (info *rdIn
 			}
 		case ObservedFinished:
 			info.Files, info.Links, err = keepRDLinked(r.Row.Files, r.Row.Links)
+			err = keepNotListed(err)
 		}
 		return err
 	})
@@ -147,7 +148,7 @@ func (p *allDebrid) addedFiles(ctx context.Context, id, hash string) (files []Fi
 	err = keepAdded(ctx, p, func(ctx context.Context, reply *apiReply) error {
 		list, err := p.keepMagnetFiles(ctx, id, hash, reply)
 		files = keepLinkedFiles(list)
-		return err
+		return keepNotListed(err)
 	})
 	return files, err
 }
@@ -183,7 +184,7 @@ func (p *torBox) addedTorrent(ctx context.Context, id, hash string) (t *tbTorren
 		row.DownloadPresent, row.DownloadFinished = r.State == ObservedFinished, r.State == ObservedFinished
 		if r.State == ObservedFinished {
 			if row.Files, err = keepTBFiles(r.Row.Files); err != nil {
-				return err
+				return keepNotListed(err)
 			}
 		}
 		t, failed = &row, r.State == ObservedFailed
@@ -237,7 +238,7 @@ func (p *offcloud) addedFiles(ctx context.Context, id string) (files []File, err
 				files[i].ID = files[i].Path
 			}
 		}
-		return err
+		return keepNotListed(err)
 	})
 	return files, err
 }

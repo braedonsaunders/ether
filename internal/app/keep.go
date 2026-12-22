@@ -305,7 +305,7 @@ func (a *App) keepReconcile() *runner.Reconcile {
 		},
 		Download:   func() bool { return !a.cfg.Read().Debrid.CachedOnly },
 		Content:    match.Content(a.vault, s.StoredPrivate),
-		Configured: s.KeepAccountConfigured, Observe: s.ObserveKeepAccount,
+		Configured: s.KeepAccountConfigured, Observe: s.ObserveKeepAccount, Last: s.LastKeepReading,
 		Lookup: s.LookupKeepItem, Claim: s.ReadKeepClaim, Clock: a.keepRunner.Store.DatabaseTime,
 	}.Pass}
 }

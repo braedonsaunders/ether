@@ -71,6 +71,11 @@ func lookupErr(err error) Evidence {
 	return Evidence{Asked: true, Lookup: debrid.KeepLookup{Err: err}, LookupAt: rcLook}
 }
 
+func detailNow(ev Evidence) Evidence {
+	ev.DetailAt = rcLook
+	return ev
+}
+
 func TestReduceTable(t *testing.T) {
 	stubPredicates(t)
 	recordedItem := func(d *keep.Dispatch) { d.ItemID, d.State, d.Charged = "I1", keep.DispatchPending, true }
@@ -185,7 +190,18 @@ func TestReduceTable(t *testing.T) {
 		{"id: gone, the reading lacks the hash: closes", recordedItem, with(byIDAnswer(debrid.KeepGone, "", 0), partial(rcRow(debrid.ObservedTorrent, "I9", rcOther, debrid.ObservedTransfer))), miss(rcLook)},
 		{"id: gone, a failed reading: closes", recordedItem, with(byIDAnswer(debrid.KeepGone, "", 0), rcReading(debrid.CoverageFailed, errors.New("throttled"))), miss(rcLook)},
 		{"id: gone, another account's reading: closes", recordedItem, with(byIDAnswer(debrid.KeepGone, "", 0), other(func(o *debrid.Observation) { o.CredentialFP = "x" })), miss(rcLook)},
-		{"id: unknown, never inferred from the reading", recordedItem, with(byIDAnswer(debrid.KeepUnknown, "", 0), complete()), wait(time.Time{})},
+		{"id: a failed lookup, never inferred from the reading", recordedItem, with(byIDAnswer(debrid.KeepUnknown, "", 0), complete()), wait(time.Time{})},
+		// A whole answer that does not name the item: the reading decides.
+		{"id: not named, no reading", recordedItem, lookupErr(notNamed), wait(time.Time{})},
+		{"id: not named, a complete reading without the hash: closes", recordedItem, with(lookupErr(notNamed), complete()), miss(rcAt)},
+		{"id: not named, a partial reading without the hash: waits", recordedItem, with(lookupErr(notNamed), partial()), wait(rcAt)},
+		{"id: not named, the reading shows it in transfer", recordedItem, with(lookupErr(notNamed), complete(torrent("I1", debrid.ObservedTransfer))), look(keep.ItemTransfer, "I1", "", rcAt)},
+		{"id: not named, the reading shows it finished, its files not named either", recordedItem, detail(with(lookupErr(notNamed), complete(torrent("I1", debrid.ObservedFinished))), debrid.ErrFilesIncomplete), look(keep.ItemUnlisted, "I1", "", rcAt)},
+		// The files are asked for by the id, however old the reading is.
+		{"an older reading shows it finished, its files are not listed now", nil, detailNow(detail(claims(with(Evidence{}, complete(torrent("I1", debrid.ObservedFinished))), "I1", ""), debrid.ErrFilesIncomplete)), look(keep.ItemUnlisted, "I1", "", rcLook)},
+		{"an older reading shows it finished, its files are read now", nil, detailNow(verified(claims(with(Evidence{}, complete(torrent("I1", debrid.ObservedFinished))), "I1", ""), "I1")), look(keep.ItemUsable, "I1", "", rcLook)},
+		{"an older reading shows it finished, the read of its files fails", nil, detailNow(detail(claims(with(Evidence{}, complete(torrent("I1", debrid.ObservedFinished))), "I1", ""), debrid.ErrTransient)), wait(rcAt)},
+		{"id: not named, the reading shows it finished, the read of its files failed", recordedItem, detail(with(lookupErr(notNamed), complete(torrent("I1", debrid.ObservedFinished))), debrid.ErrTransient), wait(rcAt)},
 		{"id: unsupported, the reading decides: other id", recordedItem, with(byIDAnswer(debrid.KeepUnsupported, "", 0), complete(torrent("I2", debrid.ObservedTransfer))), look(keep.ItemTransfer, "I2", "", rcAt)},
 		// Debrid-Link has no by-id lookup (Unsupported): its reading decides,
 		// and a partial listing never closes.
@@ -281,10 +297,14 @@ var budgetStop = errors.New("budget stop")
 // entry" (debrid's tests show IsKeepNotQueued on real answers).
 var notInQueue = errors.New("not in the queue")
 
+// notNamed stands for its whole answers without the item
+// (IsKeepUnnamed).
+var notNamed = errors.New("the answer does not name the item")
+
 func stubPredicates(t *testing.T) {
-	savedQueue := notQueued
-	notQueued = func(err error) bool { return errors.Is(err, notInQueue) }
-	t.Cleanup(func() { notQueued = savedQueue })
+	saved := unnamed
+	unnamed = func(err error) bool { return errors.Is(err, notInQueue) || errors.Is(err, notNamed) }
+	t.Cleanup(func() { unnamed = saved })
 }
 
 func rdBudgetErr() error { return budgetStop }

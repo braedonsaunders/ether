@@ -31,13 +31,19 @@ const reconcileReadings = 16
 
 var errLookupBudget = errors.New("keep: the account's lookups for this pass are spent")
 
-var notQueued = debrid.IsKeepNotQueued
+// reconcileFresh is how long after its send an add is looked for in a new
+// reading of the whole account at every check that needs one. Later
+// ReconcileSources.Last says when it has another.
+const reconcileFresh = time.Hour
+
+var unnamed = debrid.IsKeepUnnamed
 
 // ReconcileSources supplies a pass's reads: debrid.Service's
 // ObserveKeepAccount (one account's scheduled reading, which tracks
 // incomplete HTTP successes), LookupKeepItem, ReadKeepClaim,
 // KeepAccountConfigured, KeepResumeStop and the database clock
-// (keep.Store.DatabaseTime). Download says whether the server starts
+// (keep.Store.DatabaseTime). Last is LastKeepReading; without it every reading
+// is a new one. Download says whether the server starts
 // downloads; without it, it does.
 type ReconcileSources struct {
 	ResumeStop func(claim debrid.KeepClaim, item, hash string, known debrid.KeepContent) string
@@ -45,6 +51,7 @@ type ReconcileSources struct {
 	Content    func(ctx context.Context, hash, releaseID string) (debrid.KeepContent, error) // the vault's (Content)
 	Configured func(providerID, kind, credentialFP string) bool
 	Observe    func(ctx context.Context, providerID string, clock func(context.Context) (time.Time, error)) debrid.Observation
+	Last       func(providerID, add string) (debrid.Observation, bool)
 	Lookup     func(ctx context.Context, providerID, credentialFP string, kind debrid.ItemKind, id string) debrid.KeepLookup
 	Claim      func(ctx context.Context, claimID, installID, providerID, credentialFP, hash string) (debrid.KeepClaim, bool, error)
 	Clock      func(context.Context) (time.Time, error)
@@ -76,6 +83,15 @@ func accountOf(d keep.Dispatch) account { return account{d.ProviderID, d.Credent
 func (a *Accounts) reading(ctx context.Context, d keep.Dispatch) debrid.Observation {
 	if o, ok := a.readings[d.ProviderID]; ok {
 		return o
+	}
+	if a.src.Last != nil {
+		if now, err := a.src.Clock(ctx); err == nil && !now.Before(d.AuthorizedAt.Add(reconcileFresh)) {
+			// One begun before this check was due shows its item, whose files
+			// can be asked for, and decides nothing else (keep.SettleDispatch).
+			if o, ok := a.src.Last(d.ProviderID, d.ID); ok {
+				return o
+			}
+		}
 	}
 	if a.listed >= reconcileReadings {
 		return debrid.Observation{}
@@ -134,7 +150,7 @@ func (a *Accounts) Evidence(ctx context.Context, d keep.Dispatch) Evidence {
 			if ev.LookupAt, ev.Lookup.Err = a.src.Clock(ctx); ev.Lookup.Err == nil {
 				ev.Lookup = a.src.Lookup(ctx, d.ProviderID, d.CredentialFP, kind, id)
 			}
-			if ev.Lookup.Answer == debrid.KeepUnknown && !notQueued(ev.Lookup.Err) {
+			if ev.Lookup.Answer == debrid.KeepUnknown && !unnamed(ev.Lookup.Err) {
 				// A failed lookup: the account gets no more requests this pass.
 				a.asked[k] = reconcileRequests
 			}
@@ -157,9 +173,12 @@ func (a *Accounts) Evidence(ctx context.Context, d keep.Dispatch) Evidence {
 		}
 	}
 	if o := ev.Reading; f.verdict == present && f.finished && !f.stranger && own(d, o) && o.Files != nil && a.spend(k) {
-		files, err := o.Files(ctx, d.ContentKey, f.id)
-		ev.DetailErr = err
-		if err == nil && len(files) > 0 {
+		var files []debrid.KeepFile
+		if ev.DetailAt, ev.DetailErr = a.src.Clock(ctx); ev.DetailErr != nil {
+			return ev
+		}
+		files, ev.DetailErr = o.Files(ctx, d.ContentKey, f.id)
+		if ev.DetailErr == nil && len(files) > 0 {
 			ev.Verified = f.id
 		}
 	}
@@ -199,7 +218,7 @@ func (s ReconcileSources) Pass() func(context.Context, keep.Dispatch) (keep.Sett
 var errNoReading = errors.New("keep: no usable reading of the account")
 
 // Failure is the read that failed in ev: the claims record, the by-id
-// lookup (not a spent budget, not a clean "not in the queue"), or the
+// lookup (not a spent budget, not a whole answer without the item), or the
 // account's reading when it was needed. Nil when every read answered.
 func (ev Evidence) Failure() error {
 	l := ev.Lookup
@@ -208,7 +227,7 @@ func (ev Evidence) Failure() error {
 		return ev.ClaimErr
 	case ev.ContentErr != nil:
 		return ev.ContentErr
-	case ev.Asked && l.Answer == debrid.KeepUnknown && l.Err != nil && !notQueued(l.Err) && !errors.Is(l.Err, errLookupBudget):
+	case ev.Asked && l.Answer == debrid.KeepUnknown && l.Err != nil && !unnamed(l.Err) && !errors.Is(l.Err, errLookupBudget):
 		return l.Err
 	case ev.DetailErr != nil:
 		return ev.DetailErr
@@ -247,6 +266,9 @@ type Evidence struct {
 	// id and hash checked by the provider's detail read).
 	Verified  string
 	DetailErr error
+	// DetailAt is the database time read before that check: when the item was
+	// last seen there, however old the reading is that shows it.
+	DetailAt time.Time
 }
 
 // Reduce is the settlement input for d from ev: reconciliation's own, with
@@ -282,6 +304,9 @@ func Reduce(d keep.Dispatch, ev Evidence) keep.Settlement {
 			} else {
 				f.verdict = unknown
 			}
+		}
+		if f.verdict == present && !f.stranger && ev.DetailAt.After(f.at) {
+			f.at = ev.DetailAt
 		}
 	}
 	in.Reading.At = f.at
@@ -369,17 +394,18 @@ func find(d keep.Dispatch, ev Evidence) found {
 func sameHash(hash string, d keep.Dispatch) bool { return strings.EqualFold(hash, d.ContentKey) }
 
 // byID: an item named with another hash says nothing of the add (the
-// reading decides without that id's row), and a queue entry that a queue
-// read cleanly did not hold may have become a torrent, so the reading
-// decides both; a provider without a lookup is read. A lookup that failed
-// (throttle, transport, budget) waits: it never falls through.
+// reading decides without that id's row), and a whole answer that does not
+// name the item, or a queue without the entry (it may have become a torrent),
+// decides nothing, so the reading does; a provider without a lookup is read.
+// A lookup that failed (throttle, transport, budget) waits: it never falls
+// through.
 func byID(d keep.Dispatch, ev Evidence) found {
 	kind, id := recorded(d)
 	l := ev.Lookup
 	switch {
 	case l.Answer == debrid.KeepPresent && l.Hash != "" && !sameHash(l.Hash, d):
 		return found{verdict: readNeeded, skip: true}
-	case l.Answer == debrid.KeepUnsupported, l.Answer == debrid.KeepUnknown && kind == debrid.ObservedQueue && notQueued(l.Err):
+	case l.Answer == debrid.KeepUnsupported, l.Answer == debrid.KeepUnknown && unnamed(l.Err):
 		return found{verdict: readNeeded}
 	case l.Answer == debrid.KeepGone && kind == debrid.ObservedTorrent:
 		return found{verdict: missing, at: ev.LookupAt}

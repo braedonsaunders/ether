@@ -1,0 +1,403 @@
+package match
+
+import (
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/braedonsaunders/ether/internal/admins"
+	"github.com/braedonsaunders/ether/internal/config"
+	"github.com/braedonsaunders/ether/internal/keep"
+)
+
+// openAccount is an account of any provider Keep adds to. Each accepted add
+// makes the next item: 77, 78, ... Item 77 is the one whose answers go wrong;
+// a later one has finished and answers well.
+type openAccount struct {
+	kind   string
+	hashes []string
+	asked  []string // by add request
+	state  string   // of item 77: moving, waiting (Real-Debrid) or finished
+	// lost: the first add gets no answer. unnamed: whole answers about item 77
+	// do not name it; noFiles: they name it, with null where its files belong.
+	lost, unnamed, noFiles bool
+	hidden                 bool // the account does not list item 77
+	odd                    bool // it lists a row nobody can read, so it never reads whole
+	held                   bool // an add of a hash it has is a duplicate
+	refused                int  // the status of every answer; 0 none
+	failing                bool // every request fails
+	readings               int  // whole readings: each asks for the account's name
+	removed                []string
+}
+
+func (a *openAccount) item(id string) (n int, state string) {
+	if _, err := fmt.Sscan(id, &n); err != nil || n < 77 || n-77 >= len(a.hashes) {
+		return -1, ""
+	}
+	if n -= 77; n == 0 {
+		return n, a.state
+	}
+	return n, "finished"
+}
+
+func (a *openAccount) row(n int, state string) string {
+	pick := func(moving, waiting, finished string) string {
+		return map[string]string{"moving": moving, "waiting": waiting, "finished": finished}[state]
+	}
+	switch a.kind {
+	case config.DebridRealDebrid:
+		return fmt.Sprintf(`"id":"%d","hash":"%s","status":"%s","bytes":1000000000,"progress":100`, 77+n, a.hashes[n], pick("downloading", "waiting_files_selection", "downloaded"))
+	case config.DebridAllDebrid:
+		return fmt.Sprintf(`"id":%d,"hash":"%s","statusCode":%s`, 77+n, a.hashes[n], pick("1", "", "4"))
+	case config.DebridTorBox:
+		done := state == "finished"
+		return fmt.Sprintf(`"id":%d,"hash":"%s","download_state":"%s","download_present":%t,"download_finished":%t`, 77+n, a.hashes[n], pick("downloading", "", "completed"), done, done)
+	}
+	return fmt.Sprintf(`"requestId":"%d","originalLink":"magnet:?xt=urn:btih:%s","status":"%s"`, 77+n, a.hashes[n], pick("downloading", "", "downloaded"))
+}
+
+func (a *openAccount) list(newest bool) (string, int) {
+	var rows []string
+	for n := range a.hashes {
+		if n == 0 && a.hidden {
+			continue
+		}
+		_, state := a.item(fmt.Sprint(77 + n))
+		rows = append(rows, "{"+a.row(n, state)+"}")
+	}
+	if a.odd && !newest { // past the newest page, where the list has pages
+		rows = append(rows, map[string]string{
+			config.DebridRealDebrid: `{"id":"5","hash":7,"status":"downloaded"}`,
+			config.DebridAllDebrid:  `{"id":5,"hash":7,"statusCode":4}`,
+			config.DebridTorBox:     `{"id":5,"hash":7,"download_state":"completed"}`,
+			config.DebridOffcloud:   `{"requestId":"5","originalLink":7,"status":"downloaded"}`,
+		}[a.kind])
+	}
+	return "[" + strings.Join(rows, ",") + "]", len(rows)
+}
+
+func (a *openAccount) RoundTrip(r *http.Request) (*http.Response, error) {
+	if a.failing {
+		return nil, errors.New("connection lost")
+	}
+	if r.Body != nil {
+		b, _ := io.ReadAll(r.Body)
+		r.Body = io.NopCloser(strings.NewReader(string(b)))
+	}
+	code, h := 200, http.Header{}
+	body, err := a.answer(r, &code, h)
+	if a.refused != 0 && err == nil {
+		code, body = a.refused, map[string]string{
+			config.DebridRealDebrid: `{"error":"bad_token","error_code":8}`,
+			config.DebridAllDebrid:  `{"status":"error","error":{"code":"AUTH_BAD_APIKEY","message":"x"}}`,
+			config.DebridTorBox:     `{"success":false,"error":"BAD_TOKEN","detail":"x","data":null}`,
+			config.DebridOffcloud:   `{"error":"Unauthorized"}`,
+		}[a.kind]
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &http.Response{Request: r, StatusCode: code, Header: h, Body: io.NopCloser(strings.NewReader(body))}, nil
+}
+
+func (a *openAccount) answer(r *http.Request, code *int, h http.Header) (string, error) {
+	raw := func() string { b, _ := io.ReadAll(r.Body); return string(b) }
+	path, id := r.URL.Path, r.URL.Query().Get("id")
+	add := func() (id int, held bool, err error) {
+		text := raw()
+		if a.kind == config.DebridTorBox {
+			if _, rest, ok := strings.Cut(text, "btih:"); ok {
+				text = "btih:" + rest
+			}
+		}
+		text = strings.ReplaceAll(text, "btih%3A", "btih:")
+		_, hash, ok := strings.Cut(text, "btih:")
+		if !ok || len(hash) < 40 {
+			return 0, false, fmt.Errorf("an add without a hash: %s", text)
+		}
+		hash = strings.ToLower(hash[:40])
+		a.asked = append(a.asked, hash)
+		if a.held && slices.Contains(a.hashes, hash) {
+			return 0, true, nil
+		}
+		a.hashes = append(a.hashes, hash)
+		if a.lost && len(a.asked) == 1 {
+			return 0, false, errors.New("connection lost")
+		}
+		return 76 + len(a.hashes), false, nil
+	}
+	// about answers one read of an item: files is its own list, as named by
+	// what the provider calls it.
+	about := func(id, none, null, format string) string {
+		n, state := a.item(id)
+		if n < 0 || n == 0 && a.unnamed {
+			return none
+		}
+		if n == 0 && a.noFiles && state == "finished" {
+			return fmt.Sprintf(null, a.row(n, state))
+		}
+		return fmt.Sprintf(format, a.row(n, state))
+	}
+	switch a.kind {
+	case config.DebridRealDebrid:
+		switch {
+		case path == "/user":
+			a.readings++
+			return `{"username":"owner","type":"premium"}`, nil
+		case path == "/torrents/addMagnet":
+			id, held, err := add()
+			if held {
+				*code = 409
+				return `{"error":"torrent_already_active","error_code":33}`, nil
+			}
+			*code = 201
+			return fmt.Sprintf(`{"id":"%d"}`, id), err
+		case path == "/torrents":
+			body, n := a.list(r.URL.Query().Get("limit") == "100")
+			h.Set("X-Total-Count", fmt.Sprint(n))
+			return body, nil
+		case strings.HasPrefix(path, "/torrents/info/"):
+			id := strings.TrimPrefix(path, "/torrents/info/")
+			selected, links := 0, ""
+			if _, state := a.item(id); state == "finished" {
+				selected, links = 1, `"https://rd.example/file"`
+			}
+			return about(id, `{}`, `{%s,"files":null,"links":null}`, `{%s,"files":[{"id":1,"path":"/`+member+`","bytes":1000000000,"selected":`+fmt.Sprint(selected)+`}],"links":[`+links+`]}`), nil
+		case strings.HasPrefix(path, "/torrents/selectFiles/"):
+			if strings.HasSuffix(path, "/77") {
+				a.state = "finished"
+			}
+			*code = 204
+			return "", nil
+		case path == "/unrestrict/link":
+			return `{"download":"https://cdn.example/file","filesize":1000000000}`, nil
+		}
+	case config.DebridAllDebrid:
+		switch path {
+		case "/v4/user":
+			a.readings++
+			return `{"status":"success","data":{"user":{"username":"owner","isPremium":true}}}`, nil
+		case "/v4/magnet/upload":
+			id, held, err := add()
+			if held {
+				return `{"status":"error","error":{"code":"MAGNET_PROCESSING","message":"x"}}`, nil
+			}
+			return fmt.Sprintf(`{"status":"success","data":{"magnets":[{"id":%d,"ready":false}]}}`, id), err
+		case "/v4.1/magnet/status":
+			if id == "" {
+				_ = r.ParseForm()
+				id = r.Form.Get("id")
+			}
+			if id == "" {
+				body, _ := a.list(false)
+				return `{"status":"success","data":{"magnets":` + body + `}}`, nil
+			}
+			return `{"status":"success","data":{"magnets":[` + about(id, "", "{%s}", "{%s}") + `]}}`, nil
+		case "/v4/magnet/files":
+			id := "77"
+			if body := raw(); strings.Contains(body, "78") {
+				id = "78"
+			}
+			files := `[{"n":"` + member + `","s":1000000000,"l":"https://alldebrid.com/f/file"}]`
+			if id == "77" && a.noFiles {
+				files = "null"
+			}
+			return `{"status":"success","data":{"magnets":[{"id":"` + id + `","files":` + files + `}]}}`, nil
+		case "/v4/link/unlock":
+			return `{"status":"success","data":{"link":"https://cdn.example/file","filesize":1000000000}}`, nil
+		}
+	case config.DebridTorBox:
+		switch path {
+		case "/user/me":
+			a.readings++
+			return `{"success":true,"data":{"email":"owner","plan":1}}`, nil
+		case "/queued/getqueued":
+			return `{"success":true,"data":[]}`, nil
+		case "/torrents/checkcached":
+			return `{"success":true,"data":{}}`, nil
+		case "/torrents/createtorrent":
+			id, held, err := add()
+			if held {
+				*code = 400
+				return `{"success":false,"error":"DUPLICATE_ITEM","detail":"Download already queued.","data":null}`, nil
+			}
+			return fmt.Sprintf(`{"success":true,"data":{"torrent_id":%d}}`, id), err
+		case "/torrents/mylist":
+			if id == "" {
+				body, _ := a.list(false)
+				return `{"success":true,"data":` + body + `}`, nil
+			}
+			return `{"success":true,"data":` + about(id, `{}`, `{%s,"files":null}`, `{%s,"files":[{"id":0,"name":"`+member+`","size":1000000000,"zipped":false}]}`) + `}`, nil
+		case "/torrents/requestdl":
+			return `{"success":true,"data":"https://cdn.example/file"}`, nil
+		}
+	case config.DebridOffcloud:
+		switch {
+		case path == "/account/info":
+			a.readings++
+			return `{"user_id":"owner","is_premium":true}`, nil
+		case path == "/cache/info":
+			return `[{"cached":true}]`, nil
+		case path == "/cloud":
+			id, _, err := add()
+			return fmt.Sprintf(`{"requestId":"%d"}`, id), err
+		case path == "/cloud/history":
+			body, _ := a.list(false)
+			return body, nil
+		case path == "/cloud/status":
+			_, id, _ := strings.Cut(raw(), `"requestId":"`)
+			id, _, _ = strings.Cut(id, `"`)
+			n, state := a.item(id)
+			if n < 0 || n == 0 && a.unnamed {
+				return `{}`, nil
+			}
+			return `{"status":"` + map[string]string{"moving": "downloading", "finished": "downloaded"}[state] + `"}`, nil
+		case strings.HasPrefix(path, "/cloud/explore/"):
+			if strings.HasSuffix(path, "/77") && a.noFiles {
+				return "null", nil
+			}
+			return `[{"id":"1","path":"` + member + `","size":1000000000,"url":"https://cdn.example/file"}]`, nil
+		}
+	}
+	return "", fmt.Errorf("unexpected %s %s", r.Method, r.URL)
+}
+
+// newOpenRun is a job with releases to add on an account a.
+func newOpenRun(t *testing.T, a *openAccount, releases int, picked bool) *ownRun {
+	t.Helper()
+	o := newOwnRunOn(t, &ownAccount{answer: "normal"}, a, releases)
+	o.kind = a.kind
+	o.restart(t)
+	if picked {
+		o.j.Reason, o.j.ResumeRelease = keep.ReasonPicked, pickOf(rankedRows(1)[0]).encode()
+	}
+	return o
+}
+
+func (o *ownRun) retry(t *testing.T) error {
+	t.Helper()
+	_, err := keep.Service{Store: o.s.Store}.Act(t.Context(), keep.Principal{ID: 1, Role: admins.Role{Permissions: []string{"sources.manage"}}}, o.j.TitleKey, keep.ActionRetry)
+	return err
+}
+
+// boundItem is the item the title is bound to, "" for none.
+func (o *ownRun) boundItem(t *testing.T) string {
+	t.Helper()
+	b := must(o.s.Store.Bindings(t.Context(), o.j.KeepID))
+	if len(b) != 1 || b[0].HoldID == 0 {
+		return ""
+	}
+	return must(o.s.Store.AllRoutes(t.Context(), b[0].HoldID))[0].ItemID
+}
+
+// runFirst goes on until the add of the first release is over, or until so
+// long after its send, and reports whether it is still open.
+func (o *ownRun) runFirst(t *testing.T, until time.Duration) bool {
+	t.Helper()
+	for end := executionTime.Add(until); ; o.advance(t) {
+		if open := o.open(t); len(open) == 0 || open[0].ReleaseID != "r000" {
+			return false
+		}
+		if o.due(t).After(end) {
+			o.now = end
+			return true
+		}
+	}
+}
+
+var openKinds = []string{config.DebridRealDebrid, config.DebridAllDebrid, config.DebridTorBox, config.DebridOffcloud}
+
+// Every open add has an end. A whole answer that does not name its item
+// decides nothing by itself: a complete reading of the account does, and an
+// item it does not show is not there. One it shows as finished, whose answers
+// never name it or its files, ends the add a day after the send at the
+// earliest, once that was seen six hours before. The release is spent, the item
+// stays on the account and the next release has its turn, or a pick fails, and
+// the title is not busy any more. Going on asking costs few whole readings.
+func TestEveryOpenAddEnds(t *testing.T) {
+	const day = 24 * time.Hour
+	for _, tc := range []struct {
+		name    string
+		account openAccount
+		// at changes the account at after: what the answers are from then on.
+		after time.Duration
+		at    func(*openAccount)
+		// open is how long the add is open at least, over when it is over at
+		// the latest. binds: with its own item, else it is spent.
+		open, over time.Duration
+		binds      bool
+	}{
+		{name: "downloading, not named, named later", account: openAccount{state: "moving", unnamed: true}, after: 2 * time.Hour,
+			at: func(a *openAccount) { a.unnamed, a.state = false, "finished" }, open: 2 * time.Hour, over: 3 * time.Hour, binds: true},
+		{name: "downloading, never named, gone from the list later", account: openAccount{state: "moving", unnamed: true}, after: 3 * time.Hour,
+			at: func(a *openAccount) { a.hidden = true }, open: 3 * time.Hour, over: 10 * time.Hour},
+		{name: "waiting for its files, not named, named later", account: openAccount{state: "waiting", unnamed: true}, after: 2 * time.Hour,
+			at: func(a *openAccount) { a.unnamed = false }, open: 2 * time.Hour, over: 3 * time.Hour, binds: true},
+		{name: "waiting for its files, never named", account: openAccount{state: "waiting", unnamed: true}, open: day, over: 32 * time.Hour},
+		{name: "finished, not named, named later", account: openAccount{state: "finished", unnamed: true}, after: 2 * time.Hour,
+			at: func(a *openAccount) { a.unnamed = false }, open: 2 * time.Hour, over: 3 * time.Hour, binds: true},
+		{name: "finished, never named", account: openAccount{state: "finished", unnamed: true}, open: day, over: 32 * time.Hour},
+		{name: "finished, null for its files, named later", account: openAccount{state: "finished", noFiles: true}, after: 2 * time.Hour,
+			at: func(a *openAccount) { a.noFiles = false }, open: 2 * time.Hour, over: 3 * time.Hour, binds: true},
+		{name: "finished, null for its files", account: openAccount{state: "finished", noFiles: true}, open: day, over: 32 * time.Hour},
+		{name: "not named and not on the account", account: openAccount{state: "moving", unnamed: true, hidden: true}, over: time.Hour},
+	} {
+		for _, kind := range openKinds {
+			if tc.account.state == "waiting" && kind != config.DebridRealDebrid {
+				continue // no other provider waits for a selection
+			}
+			for _, picked := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/%s/picked %v", tc.name, kind, picked), func(t *testing.T) {
+					t.Parallel()
+					a := tc.account
+					a.kind = kind
+					o := newOpenRun(t, &a, 2, picked)
+					o.step(t, false)
+					if len(a.asked) != 1 || len(o.open(t)) != 1 {
+						t.Fatalf("sent %v, open %+v, job %+v", a.asked, o.open(t), o.j)
+					}
+					claimed(t, o.svc, o.open(t)[0]) // the item is there by the first check
+					if tc.at != nil {
+						if !o.runFirst(t, tc.after) {
+							t.Fatalf("over after %v: %+v", o.now.Sub(executionTime), o.j)
+						}
+						tc.at(&a)
+					}
+					if tc.open > tc.after && !o.runFirst(t, tc.open) {
+						t.Fatalf("over after %v: %+v", o.now.Sub(executionTime), o.j)
+					}
+					if o.runFirst(t, tc.over) {
+						t.Fatalf("still open after %v, busy: %v; %d whole readings: %+v", o.now.Sub(executionTime), errors.Is(o.retry(t), keep.ErrBusy), a.readings, o.open(t))
+					}
+					if a.readings > 16 {
+						t.Errorf("%d whole readings of the account", a.readings)
+					}
+					if keep.Spent(o.j.Attempts, "r000", rankedHash(0)) == tc.binds {
+						t.Fatalf("spent %v: %+v", !tc.binds, o.j)
+					}
+					o.drive(t, day)
+					bound, sent, status := "78", 2, keep.JobDone
+					switch {
+					case tc.binds:
+						bound, sent = "77", 1
+					case picked:
+						bound, sent, status = "", 1, keep.JobFailed
+					}
+					if got := o.boundItem(t); got != bound || len(a.asked) != sent || o.j.Status != status || len(a.removed) != 0 {
+						t.Fatalf("bound %q, sent %v, job %+v", got, a.asked, o.j)
+					}
+					if status == keep.JobFailed {
+						if err := o.retry(t); errors.Is(err, keep.ErrBusy) {
+							t.Fatalf("Retry: %v", err)
+						}
+					}
+				})
+			}
+		}
+	}
+}

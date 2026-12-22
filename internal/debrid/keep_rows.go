@@ -215,8 +215,14 @@ type keepDLFile struct {
 
 // keepExplore is files for Keep: a file without a link too, not selected.
 func (p *offcloud) keepExplore(ctx context.Context, id string, reply *apiReply) ([]File, error) {
+	if reply == nil {
+		reply = &apiReply{}
+	}
 	data, err := p.do(ctx, apiRequest{method: http.MethodGet, path: "/cloud/explore/" + url.PathEscape(id), query: url.Values{"format": {"detailed"}}, reply: reply, strict: true}, nil)
 	if err != nil {
+		if body := bytes.TrimSpace(reply.body); reply.status == http.StatusOK && json.Valid(body) && body[0] != '{' {
+			return nil, ErrListIncomplete // the answer is the list, and an object may refuse it
+		}
 		return nil, err
 	}
 	raw := json.RawMessage(data)
