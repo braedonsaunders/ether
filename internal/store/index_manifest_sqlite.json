@@ -320,6 +320,7 @@
 {"name":"keep_dispatches_keep","table":"keep_dispatches","def":"ON keep_dispatches(keep_id,id)"},
 {"name":"keep_dispatches_queue","table":"keep_dispatches","def":"ON keep_dispatches(queue_id) WHERE queue_id\u003c\u003e''"},
 {"name":"keep_dispatches_read","table":"keep_dispatches","def":"ON keep_dispatches(read_at,id)"},
+{"name":"keep_grabs_download","table":"keep_grabs","def":"ON keep_grabs(grab_id)"},
 {"name":"keep_history_title","table":"keep_history","def":"ON keep_history(title_key,id)"},
 {"name":"keep_jobs_active","table":"keep_jobs","unique":true,"def":"ON keep_jobs(keep_id,title_key) WHERE status IN ('queued','running','waiting')"},
 {"name":"keep_jobs_adopting","table":"keep_jobs","def":"ON keep_jobs(adopting_hash) WHERE status='running' AND adopting_hash\u003c\u003e''"},

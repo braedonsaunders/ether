@@ -289,4 +289,21 @@ CREATE TABLE keep_candidates(
  FOREIGN KEY(keep_id,title_key) REFERENCES keep_bindings(keep_id,title_key) ON DELETE CASCADE ON UPDATE CASCADE
 );
 `)
+	// keep_grabs is Keep's memory of the NZB downloads it sent (grabs.go):
+	// one row per identity the release has at the indexer, release_id being its
+	// hash, and rows of one download sharing grab_id. Rows stay for good, so nothing is downloaded
+	// twice.
+	store.Register("keep", 29, `
+CREATE TABLE keep_grabs(
+ indexer_id TEXT NOT NULL,
+ release_id TEXT NOT NULL,
+ grab_id TEXT NOT NULL,
+ outcome TEXT NOT NULL DEFAULT '',
+ content_key TEXT NOT NULL DEFAULT '',
+ sent_at INTEGER NOT NULL,
+ settled_at INTEGER NOT NULL DEFAULT 0,
+ PRIMARY KEY(indexer_id,release_id)
+);
+CREATE INDEX keep_grabs_download ON keep_grabs(grab_id);
+`)
 }
