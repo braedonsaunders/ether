@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -35,12 +36,13 @@ type uncachedDebrid struct {
 	selected  map[string]bool   // RD torrent id -> files selected
 	refuse    string            // "", "infringing", "slots": how RD answers an add
 	adds      []string          // hashes added to the account, in order
+	rdDeleted chan struct{}     // wakes account checks after a Real-Debrid delete
 	next      int
 	listTotal int // override the reported size for the read-budget test
 }
 
 func newUncachedDebrid() *uncachedDebrid {
-	return &uncachedDebrid{cached: map[string]bool{}, torrents: map[string]string{}, selected: map[string]bool{}}
+	return &uncachedDebrid{cached: map[string]bool{}, torrents: map[string]string{}, selected: map[string]bool{}, rdDeleted: make(chan struct{}, 1)}
 }
 
 func (d *uncachedDebrid) finish(hash string) {
@@ -139,6 +141,10 @@ func (d *uncachedDebrid) handler() http.Handler {
 		delete(d.torrents, r.PathValue("id"))
 		d.mu.Unlock()
 		w.WriteHeader(204)
+		select {
+		case d.rdDeleted <- struct{}{}:
+		default:
+		}
 	}))
 	mux.HandleFunc("POST /rd/unrestrict/link", auth(func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, `{"download":"https://cdn.example/Fjord.Harbor.1999.1080p.mkv","filesize":4000000000,"filename":"Fjord.Harbor.1999.1080p.mkv"}`)
@@ -282,6 +288,7 @@ func newUncachedEnv(t *testing.T, kind string, cachedOnly, usenet bool, addSpaci
 			po.BaseURL = srv.URL + map[string]string{config.DebridRealDebrid: "/rd", config.DebridTorBox: "/tb"}[pc.Kind]
 			return debrid.NewProvider(pc, po)
 		}})
+	t.Cleanup(dbr.Close)
 	var hashes []string
 	var rels []core.Release
 	for i, q := range []string{"2160p.WEB-DL.DV.HEVC", "1080p.BluRay.x264", "1080p.WEB-DL.H264", "720p.WEB-DL.H264"} {
@@ -364,6 +371,29 @@ func (e *uncachedEnv) onAccount() int {
 	return len(e.remote.torrents)
 }
 
+func (e *uncachedEnv) requireEmptyCachedOnlyAccount(t *testing.T, kind string) {
+	t.Helper()
+	if kind == config.DebridRealDebrid {
+		// Real-Debrid may finish a delete after the playback reply, once
+		// the trial's ownership record commits. Observe the fake provider
+		// while the service and cached-only policy are still active.
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		for e.onAccount() != 0 && ctx.Err() == nil {
+			select {
+			case <-e.remote.rdDeleted:
+			case <-ctx.Done():
+			}
+		}
+	}
+	e.remote.mu.Lock()
+	remaining := maps.Clone(e.remote.torrents)
+	e.remote.mu.Unlock()
+	if len(remaining) != 0 {
+		t.Fatalf("cached-only left torrents on the account (ID to hash): %v", remaining)
+	}
+}
+
 // Cached-only failures finish the attempt. Queued downloads are retryable
 // across decision, start and part routes. Replays follow the same download
 // until it finishes, and changing the cached-only setting applies immediately.
@@ -417,9 +447,7 @@ func TestEveryCandidateUncachedMatrix(t *testing.T) {
 					t.Fatalf("retry: %q, adds %d -> %d", text, adds, len(e.remote.added()))
 				}
 				if cachedOnly {
-					if n := e.onAccount(); n != 0 {
-						t.Fatalf("cached-only left %d torrents on the account", n)
-					}
+					e.requireEmptyCachedOnlyAccount(t, kind)
 					// Turned off in the console: the next Play downloads.
 					e.setCachedOnly(false)
 					if _, text := e.decide(t, "toggled"); text != "Getting playback ready…" {
