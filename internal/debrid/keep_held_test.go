@@ -3,6 +3,7 @@ package debrid
 import (
 	"context"
 	"errors"
+	"fmt"
 	"maps"
 	"net/http"
 	"slices"
@@ -37,6 +38,7 @@ func TestKeepHeldAuthority(t *testing.T) {
 		clock   bool
 		proven  bool
 		held    map[string]bool
+		part    bool // read in part: not kept for the next review
 	}{
 		{name: "two accounts that prove absence", kinds: []string{config.DebridRealDebrid, config.DebridAllDebrid}, clock: true, proven: true, held: map[string]bool{}},
 		{name: "one account without a listing", kinds: []string{config.DebridRealDebrid, config.DebridPremiumize}, clock: true, held: map[string]bool{}},
@@ -45,7 +47,7 @@ func TestKeepHeldAuthority(t *testing.T) {
 		{name: "no clock, no authority", kinds: []string{config.DebridRealDebrid}, held: map[string]bool{}},
 		{name: "a partial HTTP success", kinds: []string{config.DebridAllDebrid}, clock: true, held: map[string]bool{},
 			listing: func(_ string, r *http.Request) (int, string) { return http.StatusPartialContent, obsEmpty[r.URL.Path] }},
-		{name: "one bare object", kinds: []string{config.DebridAllDebrid}, clock: true, held: map[string]bool{heldHashB: true},
+		{name: "one bare object", kinds: []string{config.DebridAllDebrid}, clock: true, held: map[string]bool{heldHashB: true}, part: true,
 			listing: func(string, *http.Request) (int, string) {
 				return 200, `{"status":"success","data":{"magnets":{"id":2,"hash":"` + heldHashB + `","statusCode":4}}}`
 			}},
@@ -79,8 +81,56 @@ func TestKeepHeldAuthority(t *testing.T) {
 				if proven != tc.proven || !maps.Equal(held, tc.held) {
 					t.Fatalf("proven %v, want %v; held %v, want %v", proven, tc.proven, held, tc.held)
 				}
+				if tc.part {
+					tc.held = map[string]bool{}
+				}
 			}
 		})
+	}
+}
+
+// Candidate reviews share one reading of each account while it counts for the
+// matcher, and go by what Ether did there since. An account that cannot be read
+// is not asked again for each of them either.
+func TestKeepHeldSharesOneReading(t *testing.T) {
+	for _, kind := range config.DebridKinds {
+		if !keepPolicies[kind].lists {
+			continue
+		}
+		for _, broken := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/broken %v", kind, broken), func(t *testing.T) {
+				s, requests := obsService(t, []string{kind}, func(string, *http.Request) (int, string) {
+					if broken {
+						return 0, ""
+					}
+					return 200, "" // an empty account
+				})
+				now := time.Now()
+				s.now = func() time.Time { return now }
+				review := func() (map[string]bool, bool) { return s.KeepHeld(keepReadContext(t.Context()), obsClock) }
+				held, proven := review()
+				once := requests[kind].Load()
+				if want := !broken && keepPolicies[kind].absence; proven != want || len(held) != 0 || once == 0 {
+					t.Fatalf("proven %v, want %v; held %v, %d requests", proven, want, held, once)
+				}
+				for range 4 { // more titles
+					if h, p := review(); p != proven || len(h) != 0 {
+						t.Fatalf("proven %v, held %v", p, h)
+					}
+				}
+				if n := requests[kind].Load(); n != once {
+					t.Fatalf("%d requests for five titles, %d for one", n, once)
+				}
+				s.active()[0].keepKnown().learn(ObservedItem{ObservedTorrent, "1", testHash, ObservedFinished}, now)
+				if h, _ := review(); h[testHash] == broken || requests[kind].Load() != once {
+					t.Fatalf("held %v after an add, %d requests", h, requests[kind].Load())
+				}
+				now = now.Add(keepReadingLife)
+				if review(); requests[kind].Load() != 2*once {
+					t.Fatalf("%d requests after the reading's time, want %d", requests[kind].Load(), 2*once)
+				}
+			})
+		}
 	}
 }
 

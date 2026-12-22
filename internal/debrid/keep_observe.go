@@ -221,6 +221,11 @@ func keepListsAtAdd(p Provider) bool { return keepPolicyOf(p).settles }
 // reads details on the same lane with the same refusals; it writes nothing
 // Play reads either.
 func (s *Service) ObserveKeepAccounts(ctx context.Context, clock func(context.Context) (time.Time, error)) []Observation {
+	return s.eachKeepAccount(ctx, func(e *entry, cfg config.DebridProvider) Observation { return s.observeKeepAccount(ctx, e, cfg, clock) })
+}
+
+// eachKeepAccount is read for every active account whose list Keep reads.
+func (s *Service) eachKeepAccount(ctx context.Context, read func(*entry, config.DebridProvider) Observation) []Observation {
 	var out []Observation
 	listed := 0
 	for _, e := range s.active() {
@@ -235,7 +240,7 @@ func (s *Service) ObserveKeepAccounts(ctx context.Context, clock func(context.Co
 			return append(out, Observation{Coverage: CoverageFailed, Err: ErrListIncomplete})
 		}
 		listed++
-		out = append(out, s.observeKeepAccount(ctx, e, cfg, clock))
+		out = append(out, read(e, cfg))
 	}
 	return out
 }

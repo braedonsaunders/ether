@@ -4,10 +4,12 @@ import (
 	"context"
 	"strings"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/config"
 )
 
-// KeepHeld reads every active account once for a Keep candidate review and
-// says what the reading shows about each info hash: true when it is finished
+// KeepHeld says for a Keep candidate review what the last reading of every
+// active account (keepReview) shows about each info hash: true when it is finished
 // on an account, false when it is on one but not finished. proven reports
 // that a hash missing from held is on no account. That needs every active
 // account to prove absence by its own provider's authority
@@ -18,8 +20,43 @@ import (
 // that did not start and is not read at all. Presence is always shown.
 func (s *Service) KeepHeld(ctx context.Context, clock func(context.Context) (time.Time, error)) (held map[string]bool, proven bool) {
 	idle := s.keepIdle() // first: one that starts meanwhile is not read either
-	held, proven = keepHeld(s.ObserveKeepAccounts(ctx, clock))
+	held, proven = keepHeld(s.eachKeepAccount(ctx, func(e *entry, cfg config.DebridProvider) Observation {
+		return s.keepReview(ctx, e, cfg, clock)
+	}))
 	return held, proven && !idle
+}
+
+// keepReview is the last reading of e's account, with what Ether did there
+// since. The account is read only when that is due for the matcher too: all
+// reviews share the reading, and an account that cannot be read is not asked
+// for each of them.
+func (s *Service) keepReview(ctx context.Context, e *entry, cfg config.DebridProvider, clock func(context.Context) (time.Time, error)) Observation {
+	o, k := s.keepView(e, cfg), e.keepKnown()
+	o.Coverage = CoverageFailed
+	release, err := k.reading.take(ctx)
+	if err != nil {
+		o.Err = err
+		return o
+	}
+	defer release()
+	if k.due(s.now()) {
+		read, taken := s.readKeepAccount(ctx, e, cfg, k, clock)
+		if err := noteKeepReading(ctx, e, read, taken); err != nil {
+			o.Err = err
+			return o
+		}
+		if taken != nil || k.lastReading() == nil {
+			return read
+		}
+	}
+	last := k.lastReading()
+	if last == nil {
+		o.Err = ErrListIncomplete
+		return o
+	}
+	o.take(last.Observation)
+	o.Rows = k.items("")
+	return o
 }
 
 // keepIdle reports an enabled account that is not active: its provider did
