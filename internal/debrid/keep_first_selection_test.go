@@ -61,7 +61,9 @@ func TestResumeAsksRememberedBlock(t *testing.T) {
 }
 
 // The first selection of a Keep add is sent only for the item and content
-// the add named, as a later one is. Play's selection asks as before.
+// the add named, as a later one is. An answer that does not name the item is
+// no answer: the add stays open and is asked about again. Play's selection
+// asks as before.
 func TestFirstSelectionAsksIdentity(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -71,8 +73,8 @@ func TestFirstSelectionAsksIdentity(t *testing.T) {
 	}{
 		{"as added", nil, "", true},
 		{"other content", func(i *rdInfo) { i.Hash = strings.Repeat("b", 40) }, "", false}, // the item is gone
-		{"no content named", func(i *rdInfo) { i.Hash = "" }, "creation or item identity not confirmed", false},
-		{"another item", func(i *rdInfo) { i.ID = "78" }, "creation or item identity not confirmed", false},
+		{"no content named", func(i *rdInfo) { i.Hash = "" }, "", false},
+		{"another item", func(i *rdInfo) { i.ID = "78" }, "", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			a := newRDSelect(t, false, false, "/Film.mkv")
