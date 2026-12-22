@@ -74,6 +74,9 @@ func TestKeepStartup(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
+	if kept.Tracks == nil {
+		t.Fatal("no probes for the kept files")
+	}
 	stop()
 	<-done
 	if st, ok := a.keepStatus(ctx).(map[string]any); !ok || st["ready"] == nil {

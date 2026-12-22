@@ -17,6 +17,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/keep/match"
 	"github.com/braedonsaunders/ether/internal/keep/runner"
 	"github.com/braedonsaunders/ether/internal/store"
+	"github.com/braedonsaunders/ether/internal/vault"
 )
 
 // Build the store before debrid so even startup cleanup sees Keep's
@@ -177,6 +178,9 @@ func (a *App) keptService() *keep.Service {
 	}
 	s := &keep.Service{Store: a.keepRunner.Store, Enabled: a.keepOn, Titles: a.catalog.TitleNames, ProfileFor: a.keepProfile,
 		CatalogTitle: a.catalog.Get, Review: a.resolver.ReviewForKeep, Work: a.workers.Enter}
+	if ts, ok := a.vault.(vault.BatchTrackStore); ok {
+		s.Tracks = ts.TracksMany
+	}
 	if a.debrid != nil {
 		s.Configured = a.debrid.KeepCredentials
 		store := a.keepRunner.Store

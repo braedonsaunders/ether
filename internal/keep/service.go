@@ -11,6 +11,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/admins"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/vault"
 )
 
 var ErrForbidden = errors.New("keep: permission denied")
@@ -44,6 +45,8 @@ type Service struct {
 	Configured func() map[string]string
 	// Titles names catalogued titles from the local mirror; optional.
 	Titles func(context.Context, []core.RatingKey) ([]core.Title, error)
+	// Tracks reads the stored probes of files (Media); optional.
+	Tracks func(context.Context, []vault.TrackTarget) (map[vault.TrackTarget]core.MediaInfo, error)
 	// CatalogTitle, Review and Holdings serve a candidate review (candidates.go):
 	// the catalogued title, Keep's own search with what it ruled out, and
 	// one reading of the accounts. Without CatalogTitle or Review a review fails.

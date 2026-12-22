@@ -30,7 +30,7 @@ var keptErrors = []struct {
 	status     int
 	code, text string
 }{
-	{[]error{errKeptInput}, http.StatusBadRequest, "invalid_request", "Invalid title or parameters."},
+	{[]error{errKeptInput, keep.ErrListQuery}, http.StatusBadRequest, "invalid_request", "Invalid title or parameters."},
 	{[]error{errKeptKind}, http.StatusBadRequest, "kind_not_supported", "Only films and episodes can be kept for now."},
 	{[]error{errKeptOff}, http.StatusConflict, "keep_off", "Keep is switched off on this server."},
 	{[]error{errKeptOwner}, http.StatusForbidden, "owner_required", "Only the owner can confirm what an account has lost."},
@@ -193,17 +193,35 @@ func (h *Handler) keptConfirmLoss(r *http.Request, p keep.Principal) (any, error
 	return map[string]any{"confirmed": true}, err
 }
 
-// keptRead lists after the cursor "keepId:titleKey" (next), or reads one
-// title. Only the owner and Sources managers get details; anyone else asking
+// keptPaged are the parameters of the paged list, keptWalked those of the
+// two older ones, which go on from a cursor. They do not mix.
+var (
+	keptPaged  = []string{"page", "q", "status", "warning", "sort", "dir"}
+	keptWalked = []string{"after", "attention"}
+)
+
+// keptRead answers a page of the list (keptPaged), lists after the cursor
+// "keepId:titleKey" (next), or reads one title. Only the owner and Sources managers get details; anyone else asking
 // gets the plain projection.
 func (h *Handler) keptRead(r *http.Request, p keep.Principal) (any, error) {
 	q, raw := r.URL.Query(), r.PathValue("key")
 	for name, v := range q {
-		if len(v) != 1 || name != "details" && (raw != "" || name != "after" && name != "limit" && name != "attention") {
+		if len(v) != 1 || name != "details" && (raw != "" || name != "limit" && !slices.Contains(keptPaged, name) && !slices.Contains(keptWalked, name)) {
 			return nil, errKeptInput
 		}
 	}
-	if q.Has("details") && q.Get("details") != "1" || q.Has("attention") && q.Get("attention") != "1" {
+	for _, name := range []string{"details", "attention", "warning"} {
+		if q.Has(name) && q.Get(name) != "1" {
+			return nil, errKeptInput
+		}
+	}
+	for _, name := range keptPaged {
+		if name != "q" && q.Has(name) && q.Get(name) == "" {
+			return nil, errKeptInput
+		}
+	}
+	paged := slices.ContainsFunc(keptPaged, q.Has)
+	if paged && slices.ContainsFunc(keptWalked, q.Has) {
 		return nil, errKeptInput
 	}
 	details := q.Has("details") && (p.Owner || p.Role.Has("sources.manage"))
@@ -219,13 +237,16 @@ func (h *Handler) keptRead(r *http.Request, p keep.Principal) (any, error) {
 		if err == nil {
 			page, err = s.Title(ctx, p, key, e)
 		}
-		return h.keptPage(r, p, page, details), err
+		return h.keptPage(r, p, page, details, true), err
 	}
 	limit, after, title := 50, int64(0), core.RatingKey(0)
 	if q.Has("limit") {
 		if limit, err = strconv.Atoi(q.Get("limit")); err != nil || limit < 1 || limit > 100 {
 			return nil, errKeptInput
 		}
+	}
+	if paged {
+		return h.keptList(r, p, limit, details, e)
 	}
 	attention := q.Has("attention")
 	if q.Has("after") {
@@ -244,7 +265,7 @@ func (h *Handler) keptRead(r *http.Request, p keep.Principal) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	out, rows := h.keptPage(r, p, page, details), 0
+	out, rows := h.keptPage(r, p, page, details, false), 0
 	out["enabled"] = s.On()
 	for _, k := range page.Keeps {
 		rows += len(k.Rows)
@@ -270,6 +291,47 @@ func (h *Handler) keptRead(r *http.Request, p keep.Principal) (any, error) {
 	return out, nil
 }
 
+// keptList is one page of the searched, filtered and sorted list.
+func (h *Handler) keptList(r *http.Request, p keep.Principal, limit int, details bool, e keep.Evidence) (any, error) {
+	q, n := r.URL.Query(), 1
+	if q.Has("page") {
+		var err error
+		if n, err = strconv.Atoi(q.Get("page")); err != nil || n < 1 || n > maxKeptPage {
+			return nil, errKeptInput
+		}
+	}
+	query, err := keep.NewListQuery(q.Get("q"), q.Get("status"), q.Get("sort"), q.Get("dir"), q.Has("warning"))
+	if err != nil {
+		return nil, err
+	}
+	list, err := h.deps.Kept.Query(r.Context(), p, query, n, limit, e)
+	if err != nil {
+		return nil, err
+	}
+	out := h.keptPage(r, p, list.Page, details, false)
+	counts := map[string]int{"warning": list.Warnings}
+	for s := keep.StatusProblem; s <= keep.StatusReady; s++ {
+		counts[s.String()] = list.Statuses[s]
+	}
+	accounts, frozen := h.keptAccounts(), []any{}
+	for _, a := range list.Frozen {
+		account := map[string]any{"service": accounts[a.ProviderID][1]}
+		keptTime(account, "at", a.At)
+		if p.Owner || p.Role.Has("sources.manage") {
+			account["account"] = a.ProviderID
+			if name := accounts[a.ProviderID][0]; name != "" {
+				account["name"] = name
+			}
+		}
+		frozen = append(frozen, account)
+	}
+	out["page"], out["limit"], out["total"], out["counts"], out["frozen"] = n, limit, list.Total, counts, frozen
+	return out, nil
+}
+
+// maxKeptPage bounds page, and with it the rows a request can skip.
+const maxKeptPage = 100_000
+
 var keptKinds = map[core.KeyKind]string{core.KindMovie: "movie", core.KindShow: "show", core.KindSeason: "season", core.KindEpisode: "episode"}
 
 // keptTime sets name to a known time; an unknown one is left out.
@@ -279,8 +341,22 @@ func keptTime(m map[string]any, name string, at time.Time) {
 	}
 }
 
-// keptPage is the keeps of a page and the progress of their batches.
-func (h *Handler) keptPage(r *http.Request, p keep.Principal, page keep.Page, details bool) map[string]any {
+// keptAccounts are the name and the service of each account, as the Debrid
+// page names them.
+func (h *Handler) keptAccounts() map[string][2]string {
+	accounts := map[string][2]string{"usenet": {"", "Usenet"}}
+	if h.deps.Config != nil {
+		for _, a := range h.deps.Config.Read().Debrid.Providers {
+			info, _ := debrid.LookupKind(a.Kind)
+			accounts[a.ID] = [2]string{strings.TrimSpace(a.Name), info.Label}
+		}
+	}
+	return accounts
+}
+
+// keptPage is the keeps of a page and the progress of their batches; one
+// is the read of a single title, with everything known of its file.
+func (h *Handler) keptPage(r *http.Request, p keep.Principal, page keep.Page, details, one bool) map[string]any {
 	batches := map[string]any{}
 	for id, b := range page.Batches {
 		batches[id] = map[string]int{"total": b.Total, "finished": b.Finished, "adds": b.Adds}
@@ -297,14 +373,9 @@ func (h *Handler) keptPage(r *http.Request, p keep.Principal, page keep.Page, de
 			names[t.Key] = t
 		}
 	}
-	// Accounts are named as the Debrid page names them.
-	accounts := map[string][2]string{"usenet": {"", "Usenet"}}
-	if h.deps.Config != nil {
-		for _, a := range h.deps.Config.Read().Debrid.Providers {
-			info, _ := debrid.LookupKind(a.Kind)
-			accounts[a.ID] = [2]string{strings.TrimSpace(a.Name), info.Label}
-		}
-	}
+	accounts := h.keptAccounts()
+	// So are the facts of the files; an episode's file is found by its number.
+	media := h.deps.Kept.Media(r.Context(), page.Keeps, names)
 	entries := []any{}
 	for _, k := range page.Keeps {
 		mine, others := p.Mine(k.Reasons)
@@ -319,12 +390,14 @@ func (h *Handler) keptPage(r *http.Request, p keep.Principal, page keep.Page, de
 				entry["showTitle"], entry["season"], entry["episode"] = t.ShowTitle, t.Season, t.Episode
 			}
 		}
-		if details {
-			keptTime(entry, "createdAt", k.CreatedAt)
-		}
+		keptTime(entry, "createdAt", k.CreatedAt)
 		titles := []any{}
 		for _, row := range k.Rows {
-			titles = append(titles, keptRow(row, details, accounts))
+			title := keptRow(row, details, accounts)
+			if m, ok := media[keep.MediaKey{KeepID: k.ID, TitleKey: row.TitleKey}]; ok {
+				title["media"] = keptMedia(m, one)
+			}
+			titles = append(titles, title)
 		}
 		entry["titles"] = titles
 		entries = append(entries, entry)
@@ -332,10 +405,35 @@ func (h *Handler) keptPage(r *http.Request, p keep.Principal, page keep.Page, de
 	return map[string]any{"keeps": entries, "batches": batches}
 }
 
+// keptMedia is what is known of the file: for a row of the list what it
+// shows, for a single title everything.
+func keptMedia(m keep.Media, one bool) map[string]any {
+	out := map[string]any{"hdr10": m.HDR10, "dolbyVision": m.DolbyVision}
+	set := func(name string, known bool, v any) {
+		if known {
+			out[name] = v
+		}
+	}
+	set("measured", m.Measured, true)
+	set("height", m.Height > 0, m.Height)
+	set("source", m.Source != "", m.Source)
+	if !one {
+		return out
+	}
+	out["atmos"] = m.Atmos
+	set("videoCodec", m.VideoCodec != "", m.VideoCodec)
+	set("audioCodec", m.AudioCodec != "", m.AudioCodec)
+	set("channels", m.Channels != "", m.Channels)
+	set("bitrate", m.Bitrate > 0, m.Bitrate)
+	set("audioLanguages", len(m.AudioLanguages) > 0, m.AudioLanguages)
+	set("subtitleLanguages", len(m.SubtitleLanguages) > 0, m.SubtitleLanguages)
+	return out
+}
+
 // keptRow is one title's state from what Keep stored; it asks no provider.
 func keptRow(row keep.TitleRow, details bool, accounts map[string][2]string) map[string]any {
 	j := row.Active
-	out := map[string]any{"key": row.TitleKey.String(), "kind": keptKinds[row.TitleKey.Kind()], "state": row.State.String(),
+	out := map[string]any{"key": row.TitleKey.String(), "kind": keptKinds[row.TitleKey.Kind()], "state": row.State.String(), "status": row.Status().String(),
 		"pinned": row.Pin != keep.PinNone, "working": j != nil && (j.Status == keep.JobQueued || j.Status == keep.JobRunning),
 		"found": j != nil && keep.Found(*j),
 		// A bound copy whose proof is missing: idle, not searching.
@@ -377,6 +475,12 @@ func keptRow(row keep.TitleRow, details bool, accounts map[string][2]string) map
 			note["picked"] = true
 		}
 		out["openFailed"] = note
+	}
+	// What the title gives the owner to see to; it can be ready all the same.
+	if row.Warning != "" {
+		warning := map[string]any{"code": row.Warning}
+		keptTime(warning, "at", row.WarningAt)
+		out["warning"] = warning
 	}
 	if details && j != nil {
 		job := map[string]any{"status": j.Status, "outcome": j.Outcome, "tried": j.Tried, "adds": j.Adds}

@@ -115,7 +115,7 @@ Keep is on.
 
 | Request | Result |
 | --- | --- |
-| `GET /ether/api/kept` | Lists kept titles, oldest keep first |
+| `GET /ether/api/kept` | Lists kept titles, a page at a time, with search, filters and sorts |
 | `GET /ether/api/kept/{key}` | Returns the keep of one film or episode |
 | `PUT /ether/api/kept/{key}` | Adds the caller's reason; the first keep fixes the profile and queues the first job |
 | `DELETE /ether/api/kept/{key}` | Removes the caller's own reason |
@@ -138,8 +138,54 @@ over, or the provider was switched off or uses another key or account,
 nothing is changed and the answer is HTTP 409 with code `changed`. Only the
 owner can do this; anyone else gets HTTP 403.
 
-The list accepts `limit` from 1 to 100 (default 50) and returns `next` when
-another page may follow; pass it back as `after`. With `attention=1` the
+The list takes these parameters, each at most once. An unknown or empty
+value gets HTTP 400 with code `invalid_request`; only `q` may be empty.
+
+| Parameter | Meaning |
+| --- | --- |
+| `page` | The page, from 1 (default) to 100000 |
+| `limit` | Titles on a page, 1 to 100 (default 50) |
+| `q` | Up to 100 characters. Every word must be part of the title's name, its show's name, its year or its shown release name; case, accents and punctuation do not matter, and an apostrophe is left out (`oceans` finds "Ocean's") |
+| `status` | Only titles that are `ready`, `downloading`, `looking`, `waiting` or `problem` |
+| `warning` | `1`: only titles with a `warning` |
+| `sort` | `kept` (when it was kept, the default), `title`, `status`, `quality`, `size` or `account` |
+| `dir` | `asc` (default) or `desc` |
+
+With any of them except `limit` the response has `keeps`, `batches`, and:
+
+- `page` and `limit`, as used.
+- `total`: how many titles the search and the filters select.
+- `counts`: how many titles the search alone selects, for each of the five
+  statuses (0 included), and `warning`, how many of them have a warning.
+- `frozen`: the accounts whose missing copies are not acted on until the
+  owner confirms the loss or the copies are seen again. Each has `service`
+  and `at` (since when); the owner and administrators with Sources manage
+  also get `account` (the configured provider ID) and `name`, when the owner
+  named it.
+
+A page past the last one has no `keeps`. A title without the value sorted by
+(no stored name, no release, no known size or copy) is last in both
+directions, and equal titles stay in the order they were kept (`sort=kept`
+with `dir=desc` is exactly the reverse of `asc`). Episodes sort
+by title under their show, by season and number. `status` sorts problems
+first, then downloading, looking, waiting and ready. `quality` goes by the
+release name: height, then source, then HDR. `account` goes by the first
+service, in the order Ether uses the accounts, that has a copy. A hidden
+release name is not searched and has no quality to sort by, so it changes
+neither the total, the counts nor the title's place.
+
+The search, the filters, the sorts and the counts read an index that is
+written with each change to a title, so a title whose pin, stored file or
+account has just changed can be listed in its old place for a moment. What
+is said of each title is always read from the sources. A name the catalogue
+has changed is searched and sorted by at the latest an hour later. After an
+upgrade or a restore the index is built in the background; until it is
+built these requests answer HTTP 503 with code `keep_upgrading`.
+
+Without `page`, `q`, `status`, `warning`, `sort` and `dir` the list is the
+older one, oldest keep first. It returns `next` when another page may follow;
+pass it back as `after`. `after` and `attention` cannot be used together with
+the parameters above. With `attention=1` the
 list holds only the kept films and episodes that need the owner: their job
 does (nothing could be added, a wait outlasted its bound, or the provider
 wants a file selection), or a release picked by hand did not open when it
@@ -152,11 +198,25 @@ with code `keep_upgrading`. Until the upgrade has built the index the list
 reads, both GET forms answer that 503.
 
 Both GET forms return `keeps` and `batches`. A keep has `keepId`, `key`,
-`kind` (`movie` or `episode`), `profile`, `mine` (the caller keeps it),
+`kind` (`movie` or `episode`), `createdAt`, `profile`, `mine` (the caller keeps it),
 `keptByOthers` (someone else keeps it too), and its `titles`. When the
 catalogue knows the title it has `title` and `year`, and an episode
 `showTitle`, `season` and `episode`. Each title has `key`, `kind` and
-`state`: `ready`, `not-held/<detail>` or `needs-you/<need>`. `pinned` is
+`state`: `ready`, `not-held/<detail>` or `needs-you/<need>`. `status` is the
+state in one word: `ready`; `problem` for every `needs-you` state, and for
+`not-held/looking` when no job is working on it; `downloading`; `looking` for
+`not-held/looking` and `not-held/looking-another`; and `waiting` for the
+other `not-held` states. `warning` is there when the title gives the owner
+something to see to, whatever its state, with `code` (`nothing-added`,
+`account-full-or-paused`, `select-files` or `open-failed`) and `at`, since
+when. `media` says what the file is, as far as it is known: `height`,
+`source` (`cam`, `screener`, `dvd`, `hdtv`, `webrip`, `webdl`, `bluray` or
+`remux`), `hdr10` and `dolbyVision`. It comes from the release name until a probe has measured the
+kept file; then `measured` is true, though `source` is still the name's. The
+read of one title also has `videoCodec`, `audioCodec`, `channels` (such as
+`5.1`), `atmos` (the name's word), `bitrate` in bits a second,
+`audioLanguages` and `subtitleLanguages` as codes (`en`, `pt-br`), where
+known. A hidden release name says nothing here. `pinned` is
 true when the title has a strict pin; a fallback pin does not count.
 `working` is true while its job is queued or running. `found` is true while
 the job waits after its add of a found release did not reach an account,
@@ -193,8 +253,7 @@ list. It goes when a kept play of the same release opens, or when the
 title's release changes. The title's state does not change.
 
 With `details=1` (given once, only as `1`) the owner and administrators with
-Sources manage also get `createdAt` on each keep, and on a bound title
-`boundAt`, `boundBy`, `releaseId`, `matchesPin` (a strict pin names that
+Sources manage also get on a bound title `boundAt`, `boundBy`, `releaseId`, `matchesPin` (a strict pin names that
 release), `infoHash` for a torrent, and `copies`: each account whose copy
 covers the file, once, never a copy marked gone, with `account` (the
 configured provider ID), `name` when the owner named the account, `service`,
@@ -204,7 +263,9 @@ whose job is active also gets `job` with `status`, `outcome`, `reason`,
 `updatedAt`, where known. A title that has had a candidate review gets
 `interactiveSearchAt`, the time of its last one. Anyone else asking gets the plain response. These
 come from what Keep stored; a read asks no provider and writes nothing. A
-time that is not known is left out.
+time that is not known is left out. There is no history yet: neither the
+releases tried for a title (`attempts`) nor what its last search found
+(`search`) is part of the details.
 
 `PUT` returns `keepId`, `key` and `profile`. Keeping a title that is
 already kept adds the caller's reason and keeps the first keeper's profile.

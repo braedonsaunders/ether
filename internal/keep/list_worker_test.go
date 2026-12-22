@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -211,6 +212,67 @@ func TestListWritesOnce(t *testing.T) {
 		t.Error("a write that changes no row is told")
 	}
 	w.exact("end")
+}
+
+// Two episodes in one release have a file each: the facts of one are not
+// shown for the other.
+func TestMediaOfOnePack(t *testing.T) {
+	first, second := core.EpisodeKey(9, 1, 1), core.EpisodeKey(9, 1, 2)
+	names := map[core.RatingKey]core.Title{first: {Season: 1, Episode: 1}, second: {Season: 1, Episode: 2}}
+	entry := func(id int64, title core.RatingKey, size int64) Entry {
+		return Entry{Keep: Keep{ID: id, TitleKey: title}, Rows: []TitleRow{{Binding: Binding{KeepID: id, TitleKey: title, HoldID: 5, FileSize: size},
+			Hold: Hold{Name: "Coast.S01.720p.HDTV.H264-GRP", Protocol: core.ProtocolTorrent, ContentKey: hashOf(1)}}}}
+	}
+	key := vault.TorrentKey(hashOf(1))
+	probe := func(size int64, height int) core.MediaInfo {
+		return core.MediaInfo{FileSize: size, Streams: []core.StreamInfo{{Type: "video", Codec: "hevc", Width: height * 16 / 9, Height: height}}}
+	}
+	s := Service{Tracks: func(context.Context, []vault.TrackTarget) (map[vault.TrackTarget]core.MediaInfo, error) {
+		return map[vault.TrackTarget]core.MediaInfo{{Key: key, Season: 1, Episode: 1}: probe(10, 1080), {Key: key, Season: 1, Episode: 2}: probe(20, 2160)}, nil
+	}}
+	keeps := []Entry{entry(1, first, 10), entry(2, second, 20)}
+	for range 2 {
+		media := s.Media(t.Context(), keeps, names)
+		if a, b := media[MediaKey{1, first}], media[MediaKey{2, second}]; !a.Measured || !b.Measured || a.Height != 1080 || b.Height != 2160 {
+			t.Errorf("%+v and %+v", a, b)
+		}
+		slices.Reverse(keeps)
+	}
+}
+
+// A hidden name says nothing of its file, on the row or by its place in a
+// sort; what a probe measured is shown all the same.
+func TestHiddenNameGivesNothingAway(t *testing.T) {
+	hidden := "https://tracker.example/dl/Film.2001.2160p.BluRay.DV.Atmos?passkey=quokka"
+	film := core.MovieKey(1)
+	entry := Entry{Keep: Keep{ID: 1, TitleKey: film}, Rows: []TitleRow{{Binding: Binding{KeepID: 1, TitleKey: film, HoldID: 5, FileSize: 10},
+		Hold: Hold{ID: 5, Name: hidden, Protocol: core.ProtocolTorrent, ContentKey: hashOf(1)}}}}
+	if row := entry.listRow(core.Title{Title: "Film"}, nil); row.quality.Valid {
+		t.Errorf("sorted by quality %d", row.quality.Int64)
+	}
+	s := Service{}
+	if m := s.Media(t.Context(), []Entry{entry}, nil); len(m) != 0 {
+		t.Errorf("%+v", m)
+	}
+	s.Tracks = func(_ context.Context, targets []vault.TrackTarget) (map[vault.TrackTarget]core.MediaInfo, error) {
+		return map[vault.TrackTarget]core.MediaInfo{targets[0]: {FileSize: 10, Streams: []core.StreamInfo{{Type: "video", Codec: "hevc", Width: 1920, Height: 1080}}}}, nil
+	}
+	if m := s.Media(t.Context(), []Entry{entry}, nil)[MediaKey{1, film}]; !m.Measured || m.Height != 1080 || m.Source != "" || m.Atmos {
+		t.Errorf("%+v", m)
+	}
+}
+
+func TestMediaLanguages(t *testing.T) {
+	var got []string
+	for _, l := range []string{"english", "eng", "en-US", "fra", "fre", "multi", "dual", "", "und", "ja", "pt-BR", "zul", "elvish"} {
+		addLanguage(&got, l)
+	}
+	if want := []string{"en", "fr", "ja", "pt-br", "zu"}; !slices.Equal(got, want) {
+		t.Errorf("%v, want %v", got, want)
+	}
+	if m := namedMedia("Film.2001.MULTi.German.1080p.BluRay.H264-GRP"); !slices.Equal(m.AudioLanguages, []string{"de"}) {
+		t.Errorf("%v", m.AudioLanguages)
+	}
 }
 
 // The usual order is read from its index, both ways, at any size.

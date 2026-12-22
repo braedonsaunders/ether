@@ -83,6 +83,10 @@ func newKeptFixture(t *testing.T, prepare ...func(*sql.DB)) *keptFixture {
 	}
 	f := &keptFixture{t: t, db: db, st: keep.NewStore(db, nil), viewer: as("ordinary", ""), read: as("reader", "sources.view"), manage: as("manager", "sources.manage"),
 		film: core.MovieKey(5), waiting: core.MovieKey(6), episode: core.EpisodeKey(9, 1, 2)}
+	f.st.IndexList(func() keep.ListAccounts {
+		return keep.ListAccounts{Configured: map[string]string{"deb-1": "cred-k1", "deb-2": "cred-k2"},
+			Services: []keep.ListService{{ProviderID: "deb-1", Label: "Real-Debrid"}, {ProviderID: "deb-2", Label: "TorBox"}}}
+	})
 	svc := &keep.Service{Store: f.st, Enabled: func() bool { return !f.off },
 		ProfileFor: func(_ context.Context, _ int64, k core.RatingKey) (string, error) {
 			if k == core.MovieKey(404) {
