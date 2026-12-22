@@ -14,6 +14,7 @@ CAPS = {0, 3000, 2500, 2000}
 SMALL = CAPS - {0}
 SETTLE_SECONDS = 8
 RECOVERY_SECONDS = 60
+MAX_CLOCK_GAP_SECONDS = 0.5
 
 
 def utc(value):
@@ -68,12 +69,19 @@ def check_case(media_path, event_path, policy="strict"):
     viewers = {v["requestedCapKbps"]: v for v in media["viewers"]}
     settled_media = {}
     settled_rates = {}
+    clock_gaps = {}
     for cap in sorted(CAPS):
         v = viewers.get(cap, {})
         if v.get("firstProgrammeMarker") is None:
             failures.append(f"cap {cap} did not decode a programme frame")
         if any("error" in s for s in v.get("segments", [])) or any(b["sequenceGap"] for b in v.get("boundaries", [])):
             failures.append(f"cap {cap} has incomplete archived media")
+        jumps = [b for b in v.get("boundaries", []) if any(
+            abs(b.get(track + "GapSeconds") or 0) > MAX_CLOCK_GAP_SECONDS for track in ("video", "audio")
+        )]
+        if jumps:
+            clock_gaps[cap] = jumps
+            failures.append(f"cap {cap} has an audio or video clock jump over {MAX_CLOCK_GAP_SECONDS:g} s")
         samples = captured_between(v, phases, "four_joined", SETTLE_SECONDS)
         valid = [s for s in samples if "error" not in s and s.get("videoFrames", 0) > 0]
         if len(valid) < 2 or len(valid) != len(samples):
@@ -90,6 +98,8 @@ def check_case(media_path, event_path, policy="strict"):
     expected_steady = 3 if limit == 3 and not on_full else 2
     if len(settled) < 2 or any(e["count"] != expected_steady for e in settled):
         failures.append(f"expected {expected_steady} physical encoders after settling")
+    if policy == "cpu-baseline-share" and peak_joining != 2:
+        failures.append(f"processor baseline-share used {peak_joining} physical encoders before VOD, expected two")
     if on_full:
         if any(s["height"] != shared_full_height for cap in (0, 3000) for s in settled_media[cap]) or any(
             settled_rates[cap] is None or settled_rates[cap] > 3000 for cap in (0, 3000)
@@ -178,6 +188,7 @@ def check_case(media_path, event_path, policy="strict"):
         "chargedSlotPeak": max(charged, default=None),
         "settledKbpsByCap": settled_rates, "vod": vod, "fullKbpsAfterDeparture": rate(returned),
         "settledHeightsByCap": {cap: sorted({s["height"] for s in rows}) for cap, rows in settled_media.items()},
+        "clockGapsByCap": clock_gaps,
         "fullFirstSettledAfterDeparture": late_programme[0] if late_programme else None,
         "fullFirstRestoredMedia": restored, "failures": failures,
     }

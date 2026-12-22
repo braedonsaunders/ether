@@ -25,6 +25,10 @@ func TestChannelQualityRealForcedVODAtCapacity(t *testing.T) {
 		t.Skip("set ETHER_CHANNEL_VOD_GATE=1 and ETHER_CHANNEL_NEXT_FIXTURES to the next-programme media directory")
 	}
 	input := filepath.Join(dir, "Channel.Quality.Aurora.2026.720p.WEB-DL.H264.mkv")
+	wantChannelSlots := 3
+	if os.Getenv("ETHER_CHANNEL_CPU_BASELINE_SHARE") == "1" {
+		wantChannelSlots = 2
+	}
 	for _, order := range [][]int{{0, 2500, 2000, 3000}, {3000, 2500, 2000, 0}} {
 		t.Run(fmt.Sprintf("first-%d", order[0]), func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
@@ -110,8 +114,8 @@ func TestChannelQualityRealForcedVODAtCapacity(t *testing.T) {
 					return
 				}
 			}
-			if got := m.EncodingCount(); got != limit {
-				t.Fatalf("the four viewers charge %d slots, want %d before forcing VOD", got, limit)
+			if got := m.EncodingCount(); got != wantChannelSlots {
+				t.Fatalf("the four viewers charge %d slots, want %d before forcing VOD", got, wantChannelSlots)
 			}
 			tuneTime := time.Now()
 			vod, err := m.StartHLS(ctx, core.HLSRequest{SessionID: "forced-vod", InputURL: input, Info: *info, WaitForEncoder: true,
