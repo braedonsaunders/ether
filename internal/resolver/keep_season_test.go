@@ -131,7 +131,7 @@ func TestReviewSeasonForKeep(t *testing.T) {
 	// The pick's way back: the same rows, and the title search does not
 	// ask for the season.
 	for _, i := range []int{0, 1} {
-		rows, err := s.SearchSeasonForKeep(t.Context(), episodes[i].Title, "1080p")
+		rows, err := s.SearchSeasonForKeep(t.Context(), episodes[i].Title, "1080p", "idx")
 		if err != nil || !reflect.DeepEqual(rows, got[i].Eligible) {
 			t.Errorf("episode %d: found again %v %v, want %v", i, names(rows), err, names(got[i].Eligible))
 		}
@@ -330,11 +330,37 @@ func TestSeasonRowsNameNoFile(t *testing.T) {
 			if r.FileName != "" || r.Target == nil || r.Target.FileName != "" || r.Target.Episode != n {
 				t.Errorf("%s, episode %d: file %q, target %+v", name, n, r.FileName, r.Target)
 			}
-			again, err := s.SearchSeasonForKeep(t.Context(), lanternEpisode(2, n), "1080p")
+			again, err := s.SearchSeasonForKeep(t.Context(), lanternEpisode(2, n), "1080p", "idx")
 			if err != nil || !reflect.DeepEqual(again, got[0].Eligible) {
 				t.Errorf("%s, episode %d: found again %+v, %v", name, n, again, err)
 			}
 		}
+	}
+}
+
+// The search for a release picked before asks only the source it came from,
+// also for a show that goes by date by now. A person's press asks all.
+func TestSeasonPickAsksItsSource(t *testing.T) {
+	s, idx := seasonService(t)
+	var asked []string
+	idx.answer = func(ctx context.Context, _ core.SearchRequest) ([]core.Release, error) {
+		asked = nil
+		for _, id := range []string{"idx", "added since"} {
+			if !core.IndexerSkipped(ctx, id) {
+				asked = append(asked, id)
+			}
+		}
+		return nil, nil
+	}
+	dated := lanternEpisode(2, 1)
+	dated.Genres = []string{"Talk Show"}
+	for name, e := range map[string]*core.Title{"season": lanternEpisode(2, 1), "dated": dated} {
+		if _, err := s.SearchSeasonForKeep(t.Context(), e, "1080p", "idx"); err != nil || !slices.Equal(asked, []string{"idx"}) {
+			t.Errorf("%s: asked %v, %v", name, asked, err)
+		}
+	}
+	if _, err := s.ReviewSeasonForKeep(t.Context(), []core.KeepSeasonEpisode{{Title: lanternEpisode(2, 1), Profile: "1080p"}}); err != nil || len(asked) != 2 {
+		t.Errorf("a press asked %v, %v", asked, err)
 	}
 }
 
@@ -346,7 +372,7 @@ func TestSeasonSearchLeavesPlaysNumbers(t *testing.T) {
 	if _, err := s.ReviewSeasonForKeep(t.Context(), []core.KeepSeasonEpisode{{Title: e, Profile: "1080p"}}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.SearchSeasonForKeep(t.Context(), e, "1080p"); err != nil {
+	if _, err := s.SearchSeasonForKeep(t.Context(), e, "1080p", "idx"); err != nil {
 		t.Fatal(err)
 	}
 	if len(s.seasonReleaseNumbers) != 0 {

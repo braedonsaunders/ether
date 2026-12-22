@@ -53,10 +53,13 @@ func (s *Service) ReviewSeasonForKeep(ctx context.Context, episodes []core.KeepS
 	return out, err
 }
 
-// SearchSeasonForKeep is SearchForKeep with a season search: how a release
-// picked from a season's list is found again. A season that can no longer be
-// asked for, as when the show turned out to go by date, is searched by episode.
-func (s *Service) SearchSeasonForKeep(ctx context.Context, t *core.Title, profile string) (rows []core.Release, err error) {
+// SearchSeasonForKeep is SearchForKeep with a season search of one source: how
+// a release picked from a season's list is found again. The pick is of that
+// source's release, so no other could answer it. One that is switched off or
+// gone answers with nothing. A season that can no longer be asked for, as when
+// the show turned out to go by date, is searched by episode.
+func (s *Service) SearchSeasonForKeep(ctx context.Context, t *core.Title, profile, source string) (rows []core.Release, err error) {
+	ctx = core.WithOnlyIndexer(ctx, source)
 	if _, ok := s.KeepSeason(t); !ok {
 		return s.SearchForKeep(ctx, t, profile)
 	}

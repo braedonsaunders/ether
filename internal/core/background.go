@@ -305,8 +305,19 @@ func WithIndexerSkip(ctx context.Context, ids map[string]bool) context.Context {
 	return context.WithValue(ctx, indexerSkipKey{}, ids)
 }
 
+type onlyIndexerKey struct{}
+
+// WithOnlyIndexer leaves out every indexer but id, one that is added or
+// switched on meanwhile included. When id is not there, nobody is asked.
+func WithOnlyIndexer(ctx context.Context, id string) context.Context {
+	return context.WithValue(ctx, onlyIndexerKey{}, id)
+}
+
 // IndexerSkipped reports whether ctx's search leaves out the indexer id.
 func IndexerSkipped(ctx context.Context, id string) bool {
+	if only, ok := ctx.Value(onlyIndexerKey{}).(string); ok && id != only {
+		return true
+	}
 	ids, _ := ctx.Value(indexerSkipKey{}).(map[string]bool)
 	return ids[id]
 }

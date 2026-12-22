@@ -24,10 +24,14 @@ func TestPickFromSeason(t *testing.T) {
 		sends          int
 		title, seasons int  // searches
 		pending        bool // the add's item is not finished yet
+		missing        bool // the source does not have the release
+		answer         error
 	}{
 		{name: "from a season's list", season: true, knows: true, want: "done ", sends: 1, seasons: 1},
 		{name: "after a wait", season: true, knows: true, addsOff: true, want: "done ", sends: 1, seasons: 2},
 		{name: "while its add is open", season: true, knows: true, pending: true, want: "waiting downloading", sends: 1, seasons: 1},
+		{name: "not there any more", season: true, knows: true, missing: true, want: "failed exhausted", seasons: 1},
+		{name: "no answer", season: true, knows: true, missing: true, answer: core.ErrSourceUnavailable, want: "waiting waiting", seasons: 1},
 		{name: "from the title's list", knows: true, want: "failed exhausted", title: 1},
 		{name: "a server without the search", season: true, want: "failed exhausted", title: 1},
 	} {
@@ -37,12 +41,21 @@ func TestPickFromSeason(t *testing.T) {
 			rows, picked := pickRows()
 			pick := pickOf(picked)
 			pick.Season = tc.season
+			if tc.missing {
+				rows = nil
+			}
 			j.Reason, j.ResumeRelease = keep.ReasonPicked, pick.encode()
 			j = must(s.Store.UpdateJob(ctx, j))
 			title, seasons, sends := 0, 0, 0
 			s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { title++; return rows[5:], nil }
 			if tc.knows {
-				s.SearchSeason = func(context.Context, *core.Title, string) ([]core.Release, error) { seasons++; return rows, nil }
+				s.SearchSeason = func(_ context.Context, _ *core.Title, _, source string) ([]core.Release, error) {
+					if source != picked.IndexerID {
+						t.Errorf("asked %q for a pick of %q", source, picked.IndexerID)
+					}
+					seasons++
+					return rows, tc.answer
+				}
 			}
 			off := tc.addsOff
 			s.Add = func(ctx context.Context, id string, q debrid.KeepAdd) (debrid.KeepReceipt, error) {
