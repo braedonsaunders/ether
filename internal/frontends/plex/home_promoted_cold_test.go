@@ -30,6 +30,10 @@ type slowPinnedNativeRows struct {
 	builds atomic.Int32
 }
 
+func (r *slowPinnedNativeRows) HomeHubsFor(ctx context.Context, viewer *frontend.User, _ frontend.HubContext, count int) ([]frontend.Hub, error) {
+	return r.HomeHubs(ctx, viewer, count)
+}
+
 func (r *slowPinnedNativeRows) SectionHubsFor(ctx context.Context, viewer *frontend.User, media frontend.MediaType, hc frontend.HubContext, count int) ([]frontend.Hub, error) {
 	if hc.SectionID != 1 {
 		return nil, nil
