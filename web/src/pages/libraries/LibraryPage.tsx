@@ -140,7 +140,7 @@ function LibraryRulesTab({
   );
 }
 
-/** One library: Browse · Rules · Tabs · Settings (or Folders · Needs a look · Home videos · Settings for local-folders). */
+/** One library: Browse · Rules · Tabs · Settings (local-folders add Folders · Needs a look · Home videos). */
 export function LibraryPage() {
   return (
     <SettingsViewProvider>
@@ -190,20 +190,25 @@ function LibraryPageBody() {
     [localSourceKey],
   );
   const viewingFolderStatus =
-    isLocalFolders && (!rawTab || rawTab === "folders" || rawTab === "settings");
+    isLocalFolders &&
+    (rawTab === "folders" ||
+      rawTab === "settings" ||
+      (!rawTab && localRoots.data !== undefined && localRoots.data.length === 0));
   useInterval(localRoots.reloadIfIdle, viewingFolderStatus ? 1500 : null);
   const activeTabLabel =
-    rawTab === "needs-look"
-      ? t("Needs a look")
-      : rawTab === "personal"
-        ? t("Home videos")
-        : rawTab === "rules"
-          ? t("Rules")
-          : rawTab === "tabs" && !lib?.presentations.adapterOnly
-            ? t("Tabs")
-            : rawTab === "settings"
-              ? t("Settings")
-              : null;
+    rawTab === "folders"
+      ? t("Folders")
+      : rawTab === "needs-look"
+        ? t("Needs a look")
+        : rawTab === "personal"
+          ? t("Home videos")
+          : rawTab === "rules"
+            ? t("Rules")
+            : rawTab === "tabs" && !lib?.presentations.adapterOnly
+              ? t("Tabs")
+              : rawTab === "settings"
+                ? t("Settings")
+                : null;
   usePageTitle(lib ? [t("Libraries"), lib.name, activeTabLabel] : null);
   const catalogHealth = health.find((h) => h.id === "catalog");
   const pluginRunning = Boolean(lib?.source === "plugin" && lib.sync?.running);
@@ -276,8 +281,16 @@ function LibraryPageBody() {
     }
   }
 
+  const browseTabs = [
+    { key: "browse", label: t("Browse") },
+    { key: "rules", label: t("Rules") },
+    ...(!lib.presentations.adapterOnly ? [{ key: "tabs", label: t("Tabs") }] : []),
+  ];
+  // Local-folder libraries get the same Browse, Rules and Tabs as the built-in
+  // libraries, plus their folder management tabs.
   const tabs = isLocalFolders
     ? [
+        browseTabs[0]!,
         { key: "folders", label: t("Folders") },
         {
           key: "needs-look",
@@ -285,15 +298,15 @@ function LibraryPageBody() {
           count: needsLookTotal > 0 ? needsLookTotal : undefined,
         },
         { key: "personal", label: t("Home videos") },
+        ...browseTabs.slice(1),
         { key: "settings", label: t("Settings") },
       ]
-    : [
-        { key: "browse", label: t("Browse") },
-        { key: "rules", label: t("Rules") },
-        ...(!lib.presentations.adapterOnly ? [{ key: "tabs", label: t("Tabs") }] : []),
-        { key: "settings", label: t("Settings") },
-      ];
-  const defaultTab = isLocalFolders ? "folders" : "browse";
+    : [...browseTabs, { key: "settings", label: t("Settings") }];
+  // An empty local library opens on Folders so the owner can add one.
+  const defaultTab =
+    isLocalFolders && localRoots.data !== undefined && localRoots.data.length === 0
+      ? "folders"
+      : "browse";
   const tab = tabs.some((x) => x.key === rawTab) ? rawTab! : defaultTab;
   const catalogType = lib.mediaType || "";
   const syncGuard =
@@ -353,7 +366,8 @@ function LibraryPageBody() {
           </>
         }
       >
-        {isLocalFolders ? (
+        {isLocalFolders &&
+        (tab === "folders" || tab === "needs-look" || tab === "personal" || tab === "settings") ? (
           tab === "folders" ? (
             <LocalFoldersTab
               libraryId={lib.id}
@@ -470,6 +484,7 @@ function LibraryPageBody() {
                       id: lib.id,
                       type: catalogType,
                       hasLocalFiles:
+                        !isLocalFolders &&
                         localSourceIds.length > 0 &&
                         localBrowseSources.data?.key === localSourceKey &&
                         localBrowseSources.data.hasFiles,

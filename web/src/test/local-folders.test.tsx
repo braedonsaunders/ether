@@ -97,8 +97,27 @@ describe("Local folders console UI", () => {
     ]);
   });
 
-  it("renders online and offline folders in one list and handles rescan, change, and safe remove confirmation", async () => {
+  it("opens a local library on Browse with the same tabs as the built-in libraries", async () => {
     const { fake } = renderApp("/libraries/12");
+
+    const tabs = await screen.findByRole("tablist", { name: "Library sections" }, wait);
+    for (const name of ["Browse", "Folders", "Needs a look", "Home videos", "Rules", "Settings"]) {
+      expect(within(tabs).getByRole("tab", { name: new RegExp(`^${name}`) })).toBeVisible();
+    }
+    expect(within(tabs).getByRole("tab", { name: /^Browse/ })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    expect(await screen.findByRole("button", { name: "Find on TMDB" }, wait)).toBeVisible();
+    await settleUi(() => {
+      expect(
+        calls(fake, "POST", "/catalog/browse").some((call) => call.path.includes("libraryId=12")),
+      ).toBe(true);
+    });
+  });
+
+  it("renders online and offline folders in one list and handles rescan, change, and safe remove confirmation", async () => {
+    const { fake } = renderApp("/libraries/12/folders");
 
     expect(
       await screen.findByRole("heading", { name: "Local Media", level: 1 }, wait),
