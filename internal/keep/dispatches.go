@@ -375,6 +375,9 @@ type ItemRef struct {
 	// PossibleAliases are configured providers whose credentials could
 	// belong to the item's account. Their matching references also protect it.
 	PossibleAliases []string
+	// ThisItem leaves out records of the hash that name another item: what
+	// is left names this one or may mean it.
+	ThisItem bool
 }
 
 // ProtectAdoption commits the job's reference before the fresh
@@ -415,16 +418,37 @@ func (s *Store) ProtectAdoption(ctx context.Context, j Job, ref ItemRef, removal
 // through any of its providers, so a removed or renamed alias still counts.
 // One indexed read; the caller treats an error as protected.
 func (s *Store) ItemProtected(ctx context.Context, ref ItemRef) (bool, error) {
-	if ref.ProviderID == "" || slices.Contains(ref.OnAccount, "") || ref.ItemID == "" && ref.QueueID == "" && ref.InfoHash == "" {
-		return false, fmt.Errorf("keep: invalid item")
-	}
-	q, args := itemProtectedSQL(ref)
-	var protected bool
-	err := s.db.QueryRowContext(ctx, q, args...).Scan(&protected)
-	return protected, err
+	got, err := s.ItemsProtected(ctx, []ItemRef{ref})
+	return err == nil && got[0], err
 }
 
-// itemProtectedSQL is ItemProtected's statement: each test starts from one
+// protectedItems is how many items one statement of ItemsProtected asks about.
+const protectedItems = 64
+
+// ItemsProtected is ItemProtected for many items, in their order: the same
+// indexed test of each, a column of one statement.
+func (s *Store) ItemsProtected(ctx context.Context, refs []ItemRef) ([]bool, error) {
+	out := make([]bool, len(refs))
+	for at := 0; at < len(refs); at += protectedItems {
+		end := min(at+protectedItems, len(refs))
+		tests, into := make([]string, 0, end-at), make([]any, 0, end-at)
+		var args []any
+		for i := at; i < end; i++ {
+			ref := refs[i]
+			if ref.ProviderID == "" || slices.Contains(ref.OnAccount, "") || ref.ItemID == "" && ref.QueueID == "" && ref.InfoHash == "" {
+				return nil, fmt.Errorf("keep: invalid item")
+			}
+			test, with := itemProtectedSQL(ref)
+			tests, into, args = append(tests, "("+test+")"), append(into, &out[i]), append(args, with...)
+		}
+		if err := s.db.QueryRowContext(ctx, `SELECT `+strings.Join(tests, ",\n"), args...).Scan(into...); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
+// itemProtectedSQL is ItemProtected's condition: each test starts from one
 // index (keep_dispatches_item, _queue, the dispatch key,
 // keep_routes_by_item, the hold key, keep_jobs_adopting).
 func itemProtectedSQL(ref ItemRef) (string, []any) {
@@ -481,12 +505,21 @@ func itemProtectedSQL(ref ItemRef) (string, []any) {
 		tests = append(tests, `EXISTS(SELECT 1 FROM keep_jobs WHERE status='running' AND adopting_hash<>'')`)
 	}
 	if ref.InfoHash != "" {
+		// mine keeps a record of the hash that names no item yet: it may
+		// become this one.
+		mine := func(t string) string {
+			if !ref.ThisItem {
+				return ""
+			}
+			args = append(args, ref.ItemID)
+			return ` AND (` + t + `.item_id='' OR ` + t + `.item_id=?)`
+		}
 		args = append(args, key, ref.ClaimID)
-		tests = append(tests, `EXISTS(SELECT 1 FROM keep_dispatches d WHERE d.content_key=? AND d.claim_id<>? AND `+scope("d", true)+`)`)
+		tests = append(tests, `EXISTS(SELECT 1 FROM keep_dispatches d WHERE d.content_key=? AND d.claim_id<>? AND `+scope("d", true)+mine("d")+`)`)
 		args = append(args, key)
-		tests = append(tests, `EXISTS(SELECT 1 FROM keep_holds h JOIN keep_routes r ON r.hold_id=h.id WHERE h.protocol='torrent' AND h.content_key=? AND `+scope("r", false)+bound+`)`)
+		tests = append(tests, `EXISTS(SELECT 1 FROM keep_holds h JOIN keep_routes r ON r.hold_id=h.id WHERE h.protocol='torrent' AND h.content_key=? AND `+scope("r", false)+mine("r")+bound+`)`)
 	}
-	return `SELECT ` + strings.Join(tests, "\n OR "), args
+	return strings.Join(tests, "\n OR "), args
 }
 
 // DueCursor continues DueDispatches after the last row it returned.
