@@ -81,6 +81,7 @@ func (a *App) buildAdmin() http.Handler {
 		ViewerReports:    viewerReports{a},
 		NotInterested:    notInterestedPortal{a},
 		ViewerContacts:   contactinfo.Store{DB: a.db},
+		MetadataLanguage: a.viewerLanguages,
 		ViewerAlerts:     &notify.ViewerAlerts{DB: a.db, Active: a.users.ActiveUser},
 		ActiveViewer:     a.users.ActiveUser,
 		AppAddress:       a.frontends.appAddress,
