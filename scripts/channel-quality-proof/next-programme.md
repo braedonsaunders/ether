@@ -25,3 +25,29 @@ python3 -B scripts/channel-quality-proof/fixed-ladder.py \
 ```
 
 Keep the configured FFmpeg rate flags separate from the measured media rates. When exact charged-slot telemetry is unavailable, preserve the null value and the real process evidence.
+
+## Qualified 4K source and fixed picture
+
+Generate the `uhd` suite or reuse its pinned clips. The 1080p blue ordinary
+copy starts first, and the later programme selects the native 3840×2160 green
+pattern. Its three-pixel stripe detail must survive both TS and fMP4. In a
+separate run, refuse the early source and require the magenta ordinary 1080p
+copy to air at the same boundary. Both copies are sent in the same fixed 4K
+output for this test. In the synthetic clock the cut is at four seconds of
+media. The actual schedule has 96 seconds between programmes.
+
+```sh
+python3 -B scripts/channel-quality-proof/fixture.py generate "$fixture_dir" --suite uhd --seconds 24
+ETHER_CHANNEL_UHD_FIXTURES="$fixture_dir" go test ./internal/livetv \
+  -run 'TestChannelQualityRealUHDProgrammeAtFixedHeight|TestChannelUHDUsesBitstreamTransferWithoutContainerTag' -count=1 -v
+```
+
+The synthetic handoff uses SDR and a software H.264 encoder. Run the exact
+normal integrated build with its measured fixed 4K HEVC path separately. For
+the HDR run, establish the source transfer and base layer from the probe,
+compare the SMPTE 2084 and HLG samples to a known SDR conversion, and capture
+the decoded client picture. Pair a 4K-capable client and one capped at 1080p.
+Verify the stream caps, peak physical processes and first-tune times on the
+same hardware as beta 9. A title with only a 4K release cannot take the ordinary
+cold source path. When no ready ordinary substitute exists, record the existing
+channel fallback at the start, then the real source at the next prepared airing.

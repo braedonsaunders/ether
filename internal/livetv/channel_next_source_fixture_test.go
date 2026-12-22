@@ -1,6 +1,7 @@
 package livetv
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -11,41 +12,70 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/releasepolicy"
 	"github.com/braedonsaunders/ether/internal/transcode"
 )
 
+func TestChannelUHDUsesBitstreamTransferWithoutContainerTag(t *testing.T) {
+	caps := core.ClientCaps{BroadcastBitrateKbps: 6000, BroadcastPreloadSource: true, BroadcastSourceMaxHeight: 2160}
+	for name, transfer := range map[string]string{"hevc_hdr10_eac3_ac3_ass.mkv": "smpte2084", "hevc_hlg_dts.mkv": "arib-std-b67"} {
+		data, err := os.ReadFile(filepath.Join("..", "transcode", "testdata", "nativeprobe", name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		// The video Colour element has only its range (55b9), with no transfer
+		// child (55ba). The ordinary native probe reads the HEVC bitstream VUI.
+		if !bytes.Contains(data, []byte{0x55, 0xb0, 0x84, 0x55, 0xb9, 0x81, 0x01}) {
+			t.Fatalf("%s no longer exercises a container without a transfer tag", name)
+		}
+		info, err := transcode.ProbeHeader(t.Context(), bytes.NewReader(data), int64(len(data)), transcode.DefaultHeaderProbeBudget)
+		if err != nil || info.Video() == nil || info.Video().ColorTransfer != transfer {
+			t.Fatalf("%s: expected bitstream transfer %s, media=%+v: %v", name, transfer, info, err)
+		}
+		if !releasepolicy.ChannelPreloadMediaAllowed(core.Release{}, "Untagged.mkv", *info, caps) {
+			t.Fatalf("%s was refused on the qualified HDR conversion path", name)
+		}
+		sdr := caps
+		sdr.BroadcastSourceMaxHeight = 0
+		if releasepolicy.ChannelPreloadMediaAllowed(core.Release{}, "Untagged.mkv", *info, sdr) {
+			t.Fatalf("%s escaped the SDR-only preload", name)
+		}
+	}
+}
+
 type nextSourceFixturePlayback struct {
 	fakePlayback
-	url    string
-	refuse bool
-	mu     sync.Mutex
-	modes  []bool
+	url          string
+	betterMarker string
+	betterHeight int
+	facts        map[string]core.MediaInfo
+	refuse       bool
+	mu           sync.Mutex
+	modes        []int
 }
 
 func (p *nextSourceFixturePlayback) PrepareChannel(_ context.Context, _ *core.User, key core.RatingKey, caps core.ClientCaps, _ string) (*core.PlaySession, error) {
 	p.mu.Lock()
-	p.modes = append(p.modes, caps.BroadcastPreloadSource)
+	p.modes = append(p.modes, caps.ChannelPreloadMaxHeight())
 	p.mu.Unlock()
-	role, height := "baseline", 720
+	role := "baseline"
 	if key != core.MovieKey(1) {
 		role = "next"
 		if caps.BroadcastPreloadSource {
-			if p.refuse {
+			if p.refuse || caps.ChannelPreloadMaxHeight() != p.betterHeight {
 				return nil, core.ErrNotAvailable
 			}
-			role, height = "native1080", 1080
+			role = p.betterMarker
 		}
 	}
-	return &core.PlaySession{ID: role, Info: core.MediaInfo{Duration: 24 * time.Second, Streams: []core.StreamInfo{
-		{Index: 0, Type: "video", Codec: "h264", Width: height * 16 / 9, Height: height},
-		{Index: 1, Type: "audio", Codec: "aac", Channels: 2},
-	}}, Resolution: &core.Resolution{Release: core.Release{ID: role}}}, nil
+	return &core.PlaySession{ID: role, Info: p.facts[role], Resolution: &core.Resolution{Release: core.Release{ID: role}}}, nil
 }
 
 func (p *nextSourceFixturePlayback) InputURL(id string) string { return p.url + "/" + id }
@@ -54,14 +84,47 @@ func (p *nextSourceFixturePlayback) InputURL(id string) string { return p.url + 
 // feed one fixed-format encoder. The schedule leads the next programme by
 // 96 seconds, while four seconds of actual media are enough to test the cut.
 func TestChannelQualityRealNextProgrammeAtFixedHeight(t *testing.T) {
-	dir := os.Getenv("ETHER_CHANNEL_NEXT_FIXTURES")
-	if testing.Short() || dir == "" {
-		t.Skip("set ETHER_CHANNEL_NEXT_FIXTURES to the generated next-programme media directory")
-	}
-	files := map[string]string{
+	checkNextSourceFixture(t, "ETHER_CHANNEL_NEXT_FIXTURES", 1080, 8000, "native1080", map[string]string{
 		"baseline":   "Channel.Quality.Aurora.2026.720p.WEB-DL.H264.mkv",
 		"native1080": "Channel.Quality.Harbor.2026.1080p.WEB-DL.H264.mkv",
 		"next":       "Channel.Quality.Harbor.2026.720p.WEB-DL.H264.mkv",
+	})
+}
+
+func TestChannelQualityRealUHDProgrammeAtFixedHeight(t *testing.T) {
+	checkNextSourceFixture(t, "ETHER_CHANNEL_UHD_FIXTURES", 2160, 24000, "native4k", map[string]string{
+		"baseline": "Channel.Quality.Aurora.2026.1080p.WEB-DL.H264.mkv",
+		"native4k": "Channel.Quality.Aurora.2026.2160p.WEB-DL.H264.mkv",
+		"next":     "Channel.Quality.Harbor.2026.1080p.WEB-DL.H264.mkv",
+	})
+}
+
+func checkNextSourceFixture(t *testing.T, key string, height, bitrate int, better string, files map[string]string) {
+	t.Helper()
+	dir := os.Getenv(key)
+	if testing.Short() || dir == "" {
+		t.Skipf("set %s to the generated programme media directory", key)
+	}
+	facts := make(map[string]core.MediaInfo, len(files))
+	for role, name := range files {
+		f, err := os.Open(filepath.Join(dir, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		stat, err := f.Stat()
+		if err != nil {
+			f.Close()
+			t.Fatal(err)
+		}
+		info, err := transcode.ProbeHeader(t.Context(), f, stat.Size(), transcode.DefaultHeaderProbeBudget)
+		f.Close()
+		if err != nil || info == nil || info.Video() == nil {
+			t.Fatalf("probe %s: %v", role, err)
+		}
+		facts[role] = *info
+	}
+	if v := facts[better].Streams[0]; v.Width != height*16/9 || v.Height != height {
+		t.Fatalf("%s native source is %dx%d", better, v.Width, v.Height)
 	}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		name, ok := files[r.URL.Path[1:]]
@@ -75,8 +138,8 @@ func TestChannelQualityRealNextProgrammeAtFixedHeight(t *testing.T) {
 	for _, tc := range []struct {
 		marker string
 		refuse bool
-		modes  []bool
-	}{{"native1080", false, []bool{false, true}}, {"next", true, []bool{false, true, false}}} {
+		modes  []int
+	}{{better, false, []int{0, height}}, {"next", true, []int{0, height, 0}}} {
 		t.Run(tc.marker, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 			defer cancel()
@@ -85,21 +148,22 @@ func TestChannelQualityRealNextProgrammeAtFixedHeight(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer m.Close()
-			format := transcode.RawFormat{Width: 1920, Height: 1080, FPSNum: 30, FPSDen: 1, SampleRate: 48000, Channels: 2, PixelFormat: "yuv420p"}
+			format := transcode.RawFormat{Width: height * 16 / 9, Height: height, FPSNum: 30, FPSDen: 1, SampleRate: 48000, Channels: 2, PixelFormat: "yuv420p"}
 			enc, err := m.StartEncoder(ctx, transcode.EncoderRequest{Source: format, SegmentDuration: 2 * time.Second,
-				Decision: core.Decision{VideoCodec: "h264", AudioCodec: "aac", MaxHeight: 1080, BitrateKbps: 8000}})
+				Decision: core.Decision{VideoCodec: "h264", AudioCodec: "aac", MaxHeight: height, BitrateKbps: bitrate}})
 			if err != nil {
 				t.Fatal(err)
 			}
 			defer enc.Close()
 			origin := time.Now().UTC()
-			pb := &nextSourceFixturePlayback{url: server.URL, refuse: tc.refuse}
+			pb := &nextSourceFixturePlayback{url: server.URL, betterHeight: height, betterMarker: better, facts: facts, refuse: tc.refuse}
 			s := testService(t, Options{Playback: pb, Now: func() time.Time { return origin }})
 			c := testChannel()
 			if _, err := s.SaveChannel(ctx, c); err != nil {
 				t.Fatal(err)
 			}
-			p := &scheduleBroadcastPlanner{s: s, channel: c, user: core.User{ID: 1, IsOwner: true}, format: format, runner: m, sourceKbps: 3000}
+			p := &scheduleBroadcastPlanner{s: s, channel: c, user: core.User{ID: 1, IsOwner: true}, format: format, runner: m,
+				sourceKbps: 3000, caps: core.ClientCaps{BroadcastSourceMaxHeight: height}}
 			const duration = 96 * time.Second
 			tick := 0
 			for i := range 2 {
@@ -180,8 +244,11 @@ func TestChannelQualityRealNextProgrammeAtFixedHeight(t *testing.T) {
 					if err := os.WriteFile(path, blob, 0600); err != nil {
 						t.Fatal(err)
 					}
-					out, err := exec.CommandContext(ctx, "python3", "-B", script, "inspect", path,
-						"--expect-source", want, "--expect-height", "1080").CombinedOutput()
+					args := []string{"-B", script, "inspect", path, "--expect-source", want, "--expect-height", strconv.Itoa(height)}
+					if want == "native4k" {
+						args = append(args, "--genuine-4k")
+					}
+					out, err := exec.CommandContext(ctx, "python3", args...).CombinedOutput()
 					if err != nil {
 						t.Fatalf("%s source marker %s: %v, %s", container, want, err, out)
 					}
