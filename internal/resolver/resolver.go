@@ -449,7 +449,7 @@ type Service struct {
 	subVerdicts          map[string]bool
 	rejectionWriteMu     sync.Mutex
 	rejections           map[core.RatingKey][]core.Release
-	titleBlocks          map[core.RatingKey]map[string]string
+	titleBlocks          map[core.RatingKey]map[string]titleBlock // by release ID
 	searchObserved       func(context.Context, *core.Title, []core.Release)
 	discovered           func(context.Context, *core.Title) []core.Release
 	offlineLocalFile     func(context.Context, core.SearchRequest, bool) (offline, recovered bool)
@@ -2344,7 +2344,7 @@ func onlyUncachedOrDead(cands []candidate, tr *Trace) bool {
 func (s *Service) rankRejection(ctx context.Context, env rankEnv, key core.RatingKey, rel core.Release) string {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	if _, blocked := s.titleBlocks[key][rel.ID]; blocked {
+	if s.titleReleaseBlockedLocked(key, rel) {
 		return "Blocked for this title by the owner"
 	}
 	rejections := s.rejections[key]
