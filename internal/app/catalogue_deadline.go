@@ -20,8 +20,9 @@ import (
 
 // Only buffer finite catalogue responses. Playback, exports and event streams
 // need to keep writing as data arrives and have their own deadlines.
-func catalogueDeadline(surface string, next http.Handler, admission, sqliteBulkAdmission, sqliteBulkRender *semaphore.Weighted, sqliteReadGate *store.CatalogueReadGate, reserves ...*semaphore.Weighted) http.Handler {
+func catalogueDeadline(surface string, next http.Handler, admission, sqliteBulkAdmission, sqliteBulkRender *semaphore.Weighted, sqliteReadGate *store.CatalogueReadGate, upgradePending func(context.Context) bool, reserves ...*semaphore.Weighted) http.Handler {
 	budget := 15 * time.Second
+	const upgradeHomeBudget = 30 * time.Second
 	if surface == "console" {
 		// The preview may wait for the viewer's first personalization model.
 		budget = 45 * time.Second
@@ -63,12 +64,16 @@ func catalogueDeadline(surface string, next http.Handler, admission, sqliteBulkA
 			next.ServeHTTP(w, r)
 		})
 	}
-	withDeadline := func(gate, render *semaphore.Weighted) http.Handler {
-		return http.TimeoutHandler(serve(gate, render), budget, http.StatusText(http.StatusGatewayTimeout))
+	withDeadline := func(gate, render *semaphore.Weighted, limit time.Duration) http.Handler {
+		return http.TimeoutHandler(serve(gate, render), limit, http.StatusText(http.StatusGatewayTimeout))
 	}
-	regular := withDeadline(admission, nil)
-	authenticated := withDeadline(nil, nil)
-	bulk := withDeadline(sqliteBulkAdmission, sqliteBulkRender)
+	regular := withDeadline(admission, nil, budget)
+	authenticated := withDeadline(nil, nil, budget)
+	bulk := withDeadline(sqliteBulkAdmission, sqliteBulkRender, budget)
+	var upgradeHome http.Handler
+	if surface == "plex" && upgradePending != nil {
+		upgradeHome = withDeadline(nil, nil, upgradeHomeBudget)
+	}
 	var smallHome http.Handler
 	if (surface == "plex" || surface == "jellyfin" || surface == "emby") && smallCatalogueHost() {
 		smallHome = homeResponseHandler(surface, serve(nil, nil), true)
@@ -212,7 +217,13 @@ func catalogueDeadline(surface string, next http.Handler, admission, sqliteBulkA
 		}
 		// Start the catalogue work budget after admission. The parent request
 		// still bounds both stages if the client cancels or sets a deadline.
-		ctx, cancel := context.WithTimeout(ctx, budget)
+		workBudget := budget
+		if hubOverview && upgradeHome != nil && (r.URL.Path == "/hubs" || r.URL.Path == "/hubs/promoted") && upgradePending(ctx) {
+			// The authenticated Home handler keeps the ordinary viewer slots.
+			// Let its existing build and cache publication finish during an upgrade.
+			handler, workBudget = upgradeHome, upgradeHomeBudget
+		}
+		ctx, cancel := context.WithTimeout(ctx, workBudget)
 		defer cancel()
 		handler.ServeHTTP(w, r.WithContext(ctx))
 		if outcome, ok := ctx.Value(catalogueOutcomeKey{}).(*catalogueOutcome); ok {

@@ -556,6 +556,9 @@ func newFrontendRuntime(a *App, cfg config.Config) (*frontendRuntime, error) {
 	r.control.listeners.perf = a.perf
 	r.control.listeners.databaseOutage = a.dbOutage
 	r.control.listeners.catalogueAdmission = a.catalogueAdmission
+	r.control.listeners.upgradePending = func(ctx context.Context) bool {
+		return store.OnlineUpgrade(ctx, a.db).Pending()
+	}
 	if a.clustered() && a.catalog != nil {
 		r.control.listeners.prepareCatalogue = a.catalog.PrepareCatalogueRequest
 	}

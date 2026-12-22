@@ -543,7 +543,7 @@ func (a *App) buildAdmin() http.Handler {
 	a.startCatalogStatus()
 	// A preview can wait for a fresh personalization model. Reserve the
 	// client catalogue slots for interactive pages even while previews run.
-	console := catalogueDeadline("console", sourceOwnerContext(h), semaphore.NewWeighted(1), nil, nil, nil)
+	console := catalogueDeadline("console", sourceOwnerContext(h), semaphore.NewWeighted(1), nil, nil, nil, nil)
 	if a.proxyAuth != nil {
 		return console
 	}

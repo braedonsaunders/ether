@@ -39,6 +39,7 @@ type frontendListeners struct {
 	databaseOutage       *startup.DatabaseOutage
 	catalogueAdmission   *semaphore.Weighted
 	prepareCatalogue     func(context.Context) (context.Context, error)
+	upgradePending       func(context.Context) bool
 	catalogueBulkReserve *semaphore.Weighted
 	sqliteReadGate       *store.CatalogueReadGate
 	sqliteBulkAdmission  *semaphore.Weighted
@@ -618,7 +619,7 @@ func (m *frontendListeners) observe(id frontend.Protocol, mountPrefix string, ne
 		return nil
 	}
 	next = m.observeTraffic(id, mountPrefix, withCatalogueRevision(next, m.prepareCatalogue), tracker)
-	observed := m.perf.wrap(string(id), catalogueDeadline(string(id), next, m.catalogueAdmission, m.sqliteBulkAdmission, m.sqliteBulkRender, m.sqliteReadGate, m.catalogueBulkReserve))
+	observed := m.perf.wrap(string(id), catalogueDeadline(string(id), next, m.catalogueAdmission, m.sqliteBulkAdmission, m.sqliteBulkRender, m.sqliteReadGate, m.upgradePending, m.catalogueBulkReserve))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet || r.Method == http.MethodHead {
 			ctx := context.WithValue(r.Context(), frontendQueryContextKey{}, true)
