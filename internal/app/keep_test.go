@@ -190,3 +190,11 @@ func TestKeptAccounts(t *testing.T) {
 		t.Fatalf("%+v", got)
 	}
 }
+
+// The scheduled reader records a copy under a new id only while it can ask
+// for a removal of it: production must supply that check.
+func TestKeepReconcileChecksRemovals(t *testing.T) {
+	if r := (&App{debrid: &debrid.Service{}}).keepReconcile(); r.Observe == nil || r.RemovalStarted == nil {
+		t.Fatal("the account reader has no removal check")
+	}
+}

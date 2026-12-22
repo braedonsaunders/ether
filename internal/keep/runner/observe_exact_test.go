@@ -44,7 +44,7 @@ func TestObserveExact(t *testing.T) {
 		{"partial positive", []string{"gone", "partial positive", "gone"}, 2, 1},
 		{"queue promotion", []string{"gone", "queued", "promoted", "gone"}, 2, 1},
 		{"different queue namespace", []string{"other queue", "gone"}, 2, 2},
-		{"new unverified copy", []string{"gone", "new id", "gone"}, 2, 1},
+		{"new unverified copy", []string{"gone", "new id", "gone"}, 3, 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newHarness(t)
@@ -80,7 +80,10 @@ func TestObserveExact(t *testing.T) {
 						body = `{"success":true,"data":{}}`
 					}
 				case "/torrents/mylist":
-					if id := r.URL.Query().Get("id"); id != "" {
+					if id := r.URL.Query().Get("id"); id == "9" {
+						// The new copy's files are not answered.
+						status, body = 503, `{"success":false,"error":"DATABASE_ERROR","data":null}`
+					} else if id != "" {
 						if id != "1" || r.URL.Query().Get("bypass_cache") != "true" {
 							t.Errorf("wrong lookup %q", id)
 						}
@@ -119,7 +122,8 @@ func TestObserveExact(t *testing.T) {
 			opts := debrid.ProviderOptions{BaseURL: "https://provider.invalid", HTTPClient: &http.Client{Transport: tr}}
 			svc := debrid.NewService(config.Debrid{Providers: []config.DebridProvider{p}}, debrid.Options{Now: h.clock.now, ProviderOptions: opts})
 			t.Cleanup(func() { svc.Close() })
-			h.rec = &Reconcile{Observe: svc.ObserveKeepAccount}
+			h.rec = &Reconcile{Observe: svc.ObserveKeepAccount,
+				RemovalStarted: func(context.Context, string, string, string) (bool, error) { return false, nil }}
 			h.step = func(context.Context, keep.Job) Result {
 				return Result{Verdict: Matched, Publish: func(ctx context.Context, s *keep.Store, j keep.Job) error {
 					route := keep.Route{ProviderID: "p", AccountFP: fp, ItemID: "1", Origin: keep.OriginMatched, Status: keep.RoutePresent, Selection: keep.Selection{All: true}}

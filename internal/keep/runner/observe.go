@@ -73,6 +73,37 @@ func (w worker) observe(ctx context.Context) error {
 					return exactStatus(answer, hash)
 				}
 			}
+			if facts := o.CopyFacts(); facts != nil && w.rec.RemovalStarted != nil {
+				l.CopyFacts = func(id, hash string, bound []keep.BoundFile) []keep.CopyFact {
+					// The torrent is bound, so no removal can begin after this
+					// check: one that is not there now is not there when the
+					// copy is recorded either (Store.readCopies).
+					if started, err := w.rec.RemovalStarted(ctx, o.CredentialFP, id, hash); started || err != nil {
+						return nil
+					}
+					files := make([]debrid.KeepFile, len(bound))
+					for i, f := range bound {
+						files[i] = debrid.KeepFile{Path: f.Path, Size: f.Size}
+					}
+					got, err := facts(ctx, hash, id, files)
+					if at := observationRetry(now, err); at.After(retry) {
+						retry = at
+					}
+					if err != nil {
+						return nil
+					}
+					out := make([]keep.CopyFact, len(got))
+					for i, f := range got {
+						switch f {
+						case debrid.KeepCopyHas:
+							out[i] = keep.CopyHas
+						case debrid.KeepCopyLacks:
+							out[i] = keep.CopyLacks
+						}
+					}
+					return out
+				}
+			}
 			if err = w.store.CompleteRead(ctx, a, l); err != nil {
 				return err
 			}
