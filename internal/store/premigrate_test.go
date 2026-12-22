@@ -18,7 +18,7 @@ func TestFencedSnapshotSpaceIncludesRemainingWALBudget(t *testing.T) {
 	dir := t.TempDir()
 	dst := filepath.Join(dir, "copy")
 	wal := filepath.Join(dir, "ether.db-wal")
-	const size, budget = 8192, 4096
+	const size, budget, work = 8192, 4096, 2048
 	for _, tc := range []struct {
 		name          string
 		written, free int64
@@ -37,18 +37,18 @@ func TestFencedSnapshotSpaceIncludesRemainingWALBudget(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			short, err := fencedSnapshotSpace(dst, wal, size, budget, func(path string) (int64, int64, error) {
+			short, err := fencedSnapshotSpace(dst, wal, size, budget, work, func(path string) (int64, int64, error) {
 				if path != dir {
 					t.Fatalf("measured %q, want %q", path, dir)
 				}
-				return 1 << 30, snapshotFreeReserve + tc.free, nil
+				return 1 << 30, snapshotFreeReserve + work + tc.free, nil
 			})
 			if short != tc.short || (err != nil) != tc.short {
 				t.Fatalf("short=%v err=%v, want short=%v", short, err, tc.short)
 			}
 		})
 	}
-	short, err := fencedSnapshotSpace(dst, wal, size, budget, func(string) (int64, int64, error) {
+	short, err := fencedSnapshotSpace(dst, wal, size, budget, work, func(string) (int64, int64, error) {
 		return 0, 0, os.ErrPermission
 	})
 	if short || err != nil {

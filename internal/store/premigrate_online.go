@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -249,12 +250,13 @@ func finishFencedSnapshot(ctx context.Context, gate *writeGate, db *sql.DB, mark
 		if wal == "" {
 			wal = walFileOf(f.path)
 		}
+		work := fencedUpgradeWorkReserve(ctx, db, filepath.Dir(tmp), filepath.Dir(wal))
 		var short bool
-		short, err = fencedSnapshotSpace(tmp, wal, st.Size(), budget, datafs.Usage)
+		short, err = fencedSnapshotSpace(tmp, wal, st.Size(), budget, work, datafs.Usage)
 		if short {
 			_ = os.Remove(dst)
 			_ = os.RemoveAll(dst + PreMigrateFilesSuffix)
-			_, err = fencedSnapshotSpace(tmp, wal, st.Size(), budget, datafs.Usage)
+			_, err = fencedSnapshotSpace(tmp, wal, st.Size(), budget, work, datafs.Usage)
 		}
 	}
 	if err == nil {

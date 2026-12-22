@@ -130,7 +130,7 @@ func snapshotVolumeShort(path string, size int64) bool {
 // be measured, as on some network filesystems.
 // The boolean identifies a shortfall on the snapshot volume, where removing
 // the previous snapshot may help.
-func fencedSnapshotSpace(dst, wal string, size, budget int64, usage func(string) (int64, int64, error)) (bool, error) {
+func fencedSnapshotSpace(dst, wal string, size, budget, work int64, usage func(string) (int64, int64, error)) (bool, error) {
 	dir := filepath.Dir(dst)
 	var reserve int64
 	if budget > 0 {
@@ -160,8 +160,8 @@ func fencedSnapshotSpace(dst, wal string, size, budget int64, usage func(string)
 	if err != nil {
 		return false, nil
 	}
-	if free < size || free-size < snapshotFreeReserve+reserve {
-		return true, fmt.Errorf("insufficient space for the upgrade snapshot (%d bytes free, %d bytes for the copy, %d bytes of WAL headroom and %d bytes of free space needed)", free, size, reserve, snapshotFreeReserve)
+	if free < size || free-size < snapshotFreeReserve+reserve+work {
+		return true, fmt.Errorf("insufficient space for the upgrade snapshot (%d bytes free, %d bytes for the copy, %d bytes of WAL headroom and %d bytes for upgrade work and free space needed)", free, size, reserve, work+snapshotFreeReserve)
 	}
 	return false, nil
 }

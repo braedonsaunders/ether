@@ -29,6 +29,7 @@ type updateState struct {
 	boot             updater.StartupResult
 	mgr              *updater.Manager
 	versionRecordErr error
+	space            updateSpaceCache
 }
 
 func (a *App) updatesDir() string { return filepath.Join(a.opts.DataDir, "updates") }
@@ -302,7 +303,16 @@ func (a *App) updatesHandler() http.Handler {
 		writeJSON(w, code, map[string]any{"error": map[string]string{"code": kind, "message": msg}})
 	}
 	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, http.StatusOK, a.updateSnapshot())
+		st := a.updateSnapshot()
+		access, _ := admin.RequestAccess(r.Context())
+		var space *updateSpaceResponse
+		if access.Owner && access.SetupComplete {
+			space = a.estimateUpdateSpace(r.Context(), st.Available)
+		}
+		writeJSON(w, http.StatusOK, struct {
+			updater.ManagerStatus
+			UpdateSpace *updateSpaceResponse `json:"updateSpace,omitempty"`
+		}{st, space})
 	})
 	prefs := identity.NewPreferences(a.db, "owner-console")
 	ownerOnly := func(handler func(http.ResponseWriter, *http.Request, *core.Viewer)) http.HandlerFunc {

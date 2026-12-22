@@ -17,6 +17,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/plextv"
 	"github.com/braedonsaunders/ether/internal/service"
+	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/updater"
 )
 
@@ -68,6 +69,29 @@ type staticChecker struct{ upd *updater.Update }
 func (s staticChecker) Check(context.Context) (*updater.Update, error) { return s.upd, nil }
 func (s staticChecker) Download(context.Context, *updater.Update, string, updater.ProgressFunc) (string, error) {
 	return "", errors.New("not used")
+}
+
+func TestUpdateSpaceUsesTheOfferedRelease(t *testing.T) {
+	a := testUpdateApp(t)
+	a.updates = &updateState{}
+	var err error
+	a.db, err = store.Open(t.Context(), a.opts.DataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.db.Close()
+	offer := &updater.AvailableUpdate{Version: "2.1.0"}
+	if got := a.estimateUpdateSpace(t.Context(), offer); got.State != "unknown" || got.Version != offer.Version {
+		t.Fatalf("offer without a space plan: %+v", got)
+	}
+	offer.SQLiteUpgrade = &updater.SQLiteUpgradePlan{Version: offer.Version, Model: store.SQLiteUpgradeSpaceModel, Receipts: store.SQLiteMigrationVersions()}
+	if got := a.estimateUpdateSpace(t.Context(), offer); got.State != "estimated" || got.SafetyCopy.State != "not_needed" {
+		t.Fatalf("offered schema is already recorded: %+v", got)
+	}
+	offer.Version = "2.2.0"
+	if got := a.estimateUpdateSpace(t.Context(), offer); got.State != "unknown" || got.Version != offer.Version {
+		t.Fatalf("estimate leaked across offered releases: %+v", got)
+	}
 }
 
 func TestUpdatesHandlerAndRestart(t *testing.T) {
