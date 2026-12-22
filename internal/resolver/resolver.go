@@ -434,6 +434,10 @@ type inflight struct {
 
 // Service implements core.Resolver.
 type Service struct {
+	// keepUsenet says whether Keep asks for Usenet releases and ranks them.
+	// Keep cannot add an NZB yet, so nobody could take one: nothing sets it
+	// but the tests of the shared rules. The change that adds NZBs turns it on.
+	keepUsenet                bool
 	forgetRejected            func(context.Context, string) (int, error)
 	dailyShows                dailyShowCache
 	vault                     vault.Store

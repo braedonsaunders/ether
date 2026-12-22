@@ -1,0 +1,126 @@
+package resolver
+
+import (
+	"cmp"
+	"context"
+	"errors"
+	"slices"
+	"time"
+
+	"github.com/braedonsaunders/ether/internal/core"
+)
+
+// KeepSeason is the season a season search for the episode t would ask for.
+// False when there is none to ask: a film, a special (no source can be asked
+// for season 0 as a whole), a show whose releases go by date, and an episode
+// whose search or numbering the owner wrote by hand.
+func (s *Service) KeepSeason(t *core.Title) (int, bool) {
+	if t == nil || !t.HasEpisodeNumbering() || t.Season <= 0 || t.Episode <= 0 ||
+		t.ManualType != "" || t.AttachedSource || s.EpisodeDateIdentified(t) {
+		return 0, false
+	}
+	return t.Season, true
+}
+
+// seasonRequest asks for the whole season of t. It has nothing of the episode
+// itself, so every episode of the season asks the same question and shares the
+// answer the indexers' cache holds.
+func seasonRequest(t *core.Title) core.SearchRequest {
+	req := core.AliasSearchRequest(searchRequestFor(t), core.EpisodeNumber{Season: t.Season})
+	req.ItemKey, req.ArrEpisodeTVDB, req.AbsoluteEpisode, req.EpisodeTitle = 0, 0, 0, ""
+	req.Released = time.Time{}
+	return req
+}
+
+// ReviewSeasonForKeep sends one season search for the kept episodes of one
+// season and ranks its rows, packs and single episodes, for each of them as
+// SearchForKeep would. The reviews come in the order of the episodes. The
+// error is a failure of the whole search; what one episode lacks is in its own
+// review.
+func (s *Service) ReviewSeasonForKeep(ctx context.Context, episodes []core.KeepSeasonEpisode) ([]core.KeepSeasonReview, error) {
+	if len(episodes) == 0 {
+		return nil, core.ErrNotFound
+	}
+	out := make([]core.KeepSeasonReview, len(episodes))
+	err := s.seasonForKeep(ctx, episodes[0].Title, func(ctx context.Context, rank seasonRank) {
+		for i, e := range episodes {
+			out[i].Eligible, out[i].Err = rank(ctx, e.Title, e.Profile, &out[i].KeepReview)
+		}
+	})
+	return out, err
+}
+
+// SearchSeasonForKeep is SearchForKeep with a season search: how a release
+// picked from a season's list is found again. A season that can no longer be
+// asked for, as when the show turned out to go by date, is searched by episode.
+func (s *Service) SearchSeasonForKeep(ctx context.Context, t *core.Title, profile string) (rows []core.Release, err error) {
+	if _, ok := s.KeepSeason(t); !ok {
+		return s.SearchForKeep(ctx, t, profile)
+	}
+	failed := s.seasonForKeep(ctx, t, func(ctx context.Context, rank seasonRank) {
+		rows, err = rank(ctx, t, profile, nil)
+	})
+	return rows, cmp.Or(failed, err)
+}
+
+// seasonRank ranks a season search's rows for one of its episodes.
+type seasonRank func(context.Context, *core.Title, string, *core.KeepReview) ([]core.Release, error)
+
+// seasonForKeep sends the season search for t's season and hands use a
+// function that ranks its rows. The search has keepSearchTime; ranking has
+// the caller's time, so a slow source does not cost the last episodes theirs.
+func (s *Service) seasonForKeep(ctx context.Context, t *core.Title, use func(context.Context, seasonRank)) error {
+	if core.ExplicitPlay(ctx) {
+		return core.ErrNotFound
+	}
+	season, ok := s.KeepSeason(t)
+	if !ok {
+		return core.ErrNotFound
+	}
+	ctx = keepLane(ctx)
+	ctx, _ = core.WithSearchCoverage(ctx)
+	ctx, gather, _ := core.WithSearchGather(ctx)
+	ctx, _ = core.WithPrivateHashes(ctx)
+	var rows []core.Release
+	var incomplete error
+	asked := false
+	// The sources are asked once, by the first episode whose own release has
+	// to be searched for: a season whose episodes are all pinned asks nobody.
+	ask := func() {
+		if asked {
+			return
+		}
+		asked = true
+		search, coverage := core.WithSearchCoverage(ctx)
+		search, stop := context.WithTimeout(search, keepSearchTime)
+		defer stop()
+		if s.indexer != nil {
+			rows, incomplete = s.askForKeep(search, seasonRequest(t))
+		}
+		if search.Err() != nil {
+			incomplete = errors.Join(incomplete, core.ErrSourceUnavailable)
+		}
+		incomplete = s.keepVerdict(coverage, gather, incomplete)
+	}
+	use(ctx, func(ctx context.Context, e *core.Title, profile string, review *core.KeepReview) ([]core.Release, error) {
+		if n, ok := s.KeepSeason(e); !ok || n != season {
+			return nil, core.ErrNotFound
+		}
+		// The episode's own record: what is not known of one episode says
+		// nothing about the next.
+		ctx, own := core.WithSearchCoverage(ctx)
+		return s.rankForKeep(ctx, e, profile, review, func(_ context.Context, search core.SearchRequest) ([]core.Release, func() error) {
+			ask()
+			mine := s.normalizeSearchResults(search, rows)
+			if !slices.ContainsFunc(core.EpisodeSearchNumbers(search), func(n core.EpisodeNumber) bool { return n.Season == season }) {
+				// Releases number this episode in another season, which
+				// was not asked for.
+				mine = nil
+			}
+			return mine, func() error {
+				return errors.Join(incomplete, s.keepVerdict(own, gather, nil))
+			}
+		})
+	})
+	return nil
+}

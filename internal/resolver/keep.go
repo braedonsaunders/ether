@@ -38,17 +38,81 @@ func (s *Service) searchForKeep(ctx context.Context, t *core.Title, profile stri
 	if t == nil || core.ExplicitPlay(ctx) {
 		return nil, core.ErrNotFound
 	}
+	if _, ok := core.FindProfile(s.qualityCfg().Profiles, profile); !ok {
+		return nil, ErrUnknownProfile
+	}
+	ctx, stop := context.WithTimeout(ctx, keepSearchTime)
+	defer stop()
+	ctx = keepLane(ctx)
+	ctx, coverage := core.WithSearchCoverage(ctx)
+	ctx, gather, _ := core.WithSearchGather(ctx)
+	ctx, _ = core.WithPrivateHashes(ctx)
+	return s.rankForKeep(ctx, t, profile, review, func(ctx context.Context, search core.SearchRequest) ([]core.Release, func() error) {
+		var rows []core.Release
+		var incomplete error
+		if s.indexer != nil {
+			rows, incomplete = s.askForKeep(ctx, search)
+			rows = s.normalizeSearchResults(search, rows)
+			if incomplete == nil && !coverage.Incomplete() {
+				s.finishSearch(ctx, search, rows, gather)
+			}
+		}
+		return rows, func() error { return s.keepVerdict(coverage, gather, incomplete) }
+	})
+}
+
+// keepSearchTime bounds one Keep search.
+const keepSearchTime = 30 * time.Second
+
+// keepLane marks work Keep does for itself: it waits behind anyone playing,
+// opens no on-demand stream and pays from Keep's own share.
+func keepLane(ctx context.Context) context.Context {
+	return core.WithIndexerPurpose(core.WithKeptBackground(core.WithoutOnDemandStreams(ctx)), core.IndexerPurposeKeep)
+}
+
+// askForKeep sends search to the indexers and returns their rows as they came.
+func (s *Service) askForKeep(ctx context.Context, search core.SearchRequest) ([]core.Release, error) {
+	if !s.keepUsenet {
+		ctx = core.WithTorrentOnlySearch(ctx)
+	}
+	rows, err := s.indexer.Search(ctx, search)
+	core.NotePrivate(ctx, rows)
+	return s.stripNativeLocalFiles(rows), err
+}
+
+// keepVerdict is why the sources' answer is not complete, nil when it is.
+// incomplete is the fleet's own error.
+func (s *Service) keepVerdict(coverage *core.SearchCoverage, gather *core.SearchGather, incomplete error) error {
+	switch {
+	case gather.Incomplete() || s.indexer == nil:
+		return errors.Join(incomplete, core.ErrSourceUnavailable)
+	case coverage.KeepPolicyOnly():
+		// Sources that refuse Keep by a rule that never ends for Keep
+		// leave the pass complete; the matcher records their kinds. Every
+		// answer missed was such a refusal, so a fleet error is only that.
+		return nil
+	case coverage.Incomplete():
+		incomplete = errors.Join(incomplete, core.ErrSourceUnavailable)
+		if until, gapOnly := coverage.KeepGapUntil(); gapOnly {
+			// Every missing answer can be asked again at a known time.
+			return &core.KeepGapError{Until: until, Share: coverage.KeepShareOnly(), Err: incomplete}
+		}
+	}
+	return incomplete
+}
+
+// rankForKeep ranks for t, by the stored profile, what ask gives for its
+// request together with what the library has, and returns the rows Keep would
+// take, best first. ctx carries keepLane's marks and a coverage record of t's
+// own. ask returns rows as normalizeSearchResults gives them and, for after
+// the library was read, the sources' verdict. It is not called while a strict
+// pin chooses t's release or while t's numbering is not known.
+func (s *Service) rankForKeep(ctx context.Context, t *core.Title, profile string, review *core.KeepReview, ask func(context.Context, core.SearchRequest) ([]core.Release, func() error)) ([]core.Release, error) {
 	p, ok := core.FindProfile(s.qualityCfg().Profiles, profile)
 	if !ok {
 		return nil, ErrUnknownProfile
 	}
-	ctx, stop := context.WithTimeout(ctx, 30*time.Second)
-	defer stop()
-	ctx = core.WithIndexerPurpose(core.WithKeptBackground(core.WithoutOnDemandStreams(ctx)), core.IndexerPurposeKeep)
-	ctx = core.WithTorrentOnlySearch(ctx)
-	ctx, coverage := core.WithSearchCoverage(ctx)
-	ctx, gather, _ := core.WithSearchGather(ctx)
-	ctx, _ = core.WithPrivateHashes(ctx)
+	coverage := core.SearchCoverageFrom(ctx)
 	req := core.ResolveRequest{Title: t}
 	search := s.numberedRequest(ctx, s.searchRequest(ctx, t), true)
 	if review != nil {
@@ -68,20 +132,13 @@ func (s *Service) searchForKeep(ctx context.Context, t *core.Title, profile stri
 		review.Strict = strict
 	}
 	var rows []core.Release
-	var incomplete error
+	verdict := func() error { return s.keepVerdict(coverage, core.SearchGatherFrom(ctx), nil) }
 	indexerRows := 0
-	if s.indexer != nil && !strict {
-		rows, incomplete = s.indexer.Search(ctx, search)
-		core.NotePrivate(ctx, rows)
-		rows = s.normalizeSearchResults(search, s.stripNativeLocalFiles(rows))
-		if review != nil {
-			indexerRows = countIndexerTorrents(rows)
-		}
-		if incomplete == nil && !coverage.Incomplete() {
-			s.finishSearch(ctx, search, rows, gather)
-		}
-	}
 	if !strict {
+		rows, verdict = ask(ctx, search)
+		if review != nil {
+			indexerRows = s.countIndexerRows(rows)
+		}
 		library, _, _, err := s.libraryCandidates(ctx, req, search, p, "", nil, true)
 		if err != nil {
 			return nil, err
@@ -91,21 +148,7 @@ func (s *Service) searchForKeep(ctx context.Context, t *core.Title, profile stri
 		}
 	}
 	// The sources' verdict, before ranking notes refusals of its own.
-	switch {
-	case gather.Incomplete() || s.indexer == nil:
-		incomplete = errors.Join(incomplete, core.ErrSourceUnavailable)
-	case coverage.KeepPolicyOnly():
-		// Sources that refuse Keep by a rule that never ends for Keep
-		// leave the pass complete; the matcher records their kinds. Every
-		// answer missed was such a refusal, so a fleet error is only that.
-		incomplete = nil
-	case coverage.Incomplete():
-		incomplete = errors.Join(incomplete, core.ErrSourceUnavailable)
-		if until, gapOnly := coverage.KeepGapUntil(); gapOnly {
-			// Every missing answer can be asked again at a known time.
-			incomplete = &core.KeepGapError{Until: until, Share: coverage.KeepShareOnly(), Err: incomplete}
-		}
-	}
+	incomplete := verdict()
 	if hasPin {
 		core.NotePrivate(ctx, []core.Release{pin.Release}) // a stored pin's privacy counts after a restart
 	}
@@ -118,7 +161,7 @@ func (s *Service) searchForKeep(ctx context.Context, t *core.Title, profile stri
 	// Mixed sources, the local library and a strict pin can still supply
 	// other protocols. Do not let them change the ranking or the snapshot.
 	all := len(rows)
-	rows = slices.DeleteFunc(slices.Clone(rows), func(r core.Release) bool { return r.Protocol != core.ProtocolTorrent })
+	rows = slices.DeleteFunc(slices.Clone(rows), func(r core.Release) bool { return !s.keepTakes(r.Protocol) })
 	var trace *Trace
 	if review != nil {
 		trace = &Trace{}
@@ -153,6 +196,11 @@ func (s *Service) searchForKeep(ctx context.Context, t *core.Title, profile stri
 		s.ruledOutForKeep(review, t, p, rows, ranked, gated, trace)
 	}
 	return out, incomplete
+}
+
+// keepTakes reports whether Keep ranks releases of this protocol.
+func (s *Service) keepTakes(protocol string) bool {
+	return protocol == core.ProtocolTorrent || s.keepUsenet && protocol == core.ProtocolUsenet
 }
 
 // KeepWithinLimits reports whether a release an add recorded still meets the
@@ -244,13 +292,13 @@ func (s *Service) RankHeldForKeep(ctx context.Context, t *core.Title, profile st
 	return out, ctx.Err()
 }
 
-// countIndexerTorrents counts the torrents an indexer search returned,
-// before library rows join them: attached and native local files are
-// direct releases, never torrents, so they are not counted.
-func countIndexerTorrents(rows []core.Release) int {
+// countIndexerRows counts the releases an indexer search returned that Keep
+// ranks, before library rows join them: attached and native local files are
+// direct releases, so they are not counted.
+func (s *Service) countIndexerRows(rows []core.Release) int {
 	n := 0
 	for _, r := range rows {
-		if r.Protocol == core.ProtocolTorrent && !r.GrantedLocalFile() {
+		if s.keepTakes(r.Protocol) && !r.GrantedLocalFile() {
 			n++
 		}
 	}
@@ -280,7 +328,7 @@ func (s *Service) keepGate(key core.RatingKey, c *candidate) core.KeepReason {
 		return core.KeepTitleBlocked
 	case r.Target != nil && r.Target.PackID != "" && s.titleReleaseBlocked(key, r.Target.PackID):
 		return core.KeepTitleBlocked
-	case r.TorrentInfoHash() == "":
+	case r.Protocol != core.ProtocolUsenet && r.TorrentInfoHash() == "":
 		// Keep never fetches a .torrent from a tracker, so a hashless row
 		// cannot be matched against account inventory.
 		return core.KeepNoInfoHash
