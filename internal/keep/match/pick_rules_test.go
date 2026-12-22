@@ -437,7 +437,7 @@ func TestPickBoundCopyOnReadyAdd(t *testing.T) {
 	picked.ID, picked.IndexerID, picked.Name, picked.Private = "tracker-1", "tracker", "Signal.S01.1080p.WEB", true
 	s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return []core.Release{picked}, nil }
 	missed := a
-	missed.Items = map[string][]debrid.KeepItem{}
+	missed.Items, missed.State = map[string][]debrid.KeepItem{}, goneState
 	s.Inventories = func(context.Context) []debrid.KeepInventory { return []debrid.KeepInventory{missed} }
 	adds := 0
 	s.Add = func(ctx context.Context, id string, q debrid.KeepAdd) (debrid.KeepReceipt, error) {
@@ -501,7 +501,7 @@ func TestPickPrivateAddOfBoundCopy(t *testing.T) {
 			picked.ID, picked.IndexerID, picked.Name, picked.Private = "tracker-1", "tracker", "Signal.S01.1080p.WEB", true
 			s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return []core.Release{picked}, nil }
 			missed := a
-			missed.Items = map[string][]debrid.KeepItem{}
+			missed.Items, missed.State = map[string][]debrid.KeepItem{}, goneState
 			s.Inventories = func(context.Context) []debrid.KeepInventory { return []debrid.KeepInventory{missed} }
 			adds, pass := 0, 0
 			s.Add = func(ctx context.Context, id string, q debrid.KeepAdd) (debrid.KeepReceipt, error) {

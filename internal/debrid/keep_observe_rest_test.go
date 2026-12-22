@@ -490,7 +490,7 @@ func TestKeepObservationReloadDuringReading(t *testing.T) {
 		}
 		return 200, ""
 	})
-	inv := s.KeepInventories(keepReadContext(t.Context()))
+	inv := readInventories(s, keepReadContext(t.Context()))
 	if len(inv) != 2 || inv[0].Err != nil || inv[1].ProviderID != "id-"+kinds[1] || inv[1].Err != ErrListIncomplete || requests[kinds[1]].Load() != 0 {
 		t.Fatalf("%d inventories: %+v", len(inv), inv)
 	}
@@ -656,7 +656,9 @@ func TestKeepObservationFilesLeavePlayAlone(t *testing.T) {
 			}
 			return `{"success":true,"value":[{"id":"7","hashString":"` + testHash + `","status":100,"files":[{"name":"m.mkv","size":9}]}]}`
 		},
-		"/cloud/history":   func(*http.Request) string { return `[]` },
+		"/cloud/history": func(*http.Request) string {
+			return `[{"requestId":"7","originalLink":"magnet:?xt=urn:btih:` + testHash + `","status":"downloaded"}]`
+		},
 		"/cloud/status":    func(*http.Request) string { return `{"status":"downloaded"}` },
 		"/cloud/explore/7": func(*http.Request) string { return `[{"path":"m.mkv","size":9,"url":"u"}]` },
 	}
@@ -846,7 +848,7 @@ func TestKeepInventoryRestViewChanges(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			s, _ := obsService(t, []string{c.kind}, func(_ string, r *http.Request) (int, string) { return 200, c.answer(r) })
-			inv := s.KeepInventories(keepReadContext(t.Context()))[0]
+			inv := s.ObserveKeepAccount(keepReadContext(t.Context()), "id-"+c.kind, obsClock).inventory()
 			if errors.Is(inv.Err, ErrListIncomplete) != c.incomplete {
 				t.Errorf("err %v", inv.Err)
 			}

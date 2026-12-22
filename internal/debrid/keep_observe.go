@@ -98,9 +98,21 @@ type Observation struct {
 	lookupMissing func(context.Context, string) KeepLookup
 	copyFacts     func(context.Context, string, string, []KeepFile) ([]KeepCopyFact, error)
 	whole         *keepWhole
-	// answered: the list was asked for, and the caller, Play and the
-	// provider's pauses let the reading go as far as it went.
-	answered bool
+	reach         keepReach
+	// held: Ether itself kept the reading from being made (the caller left, a
+	// Play goes first, a pause or a full slot), so it says nothing about the
+	// account.
+	held bool
+}
+
+// keepReach is how far a walk of the list got, told by the code that reads the
+// pages. A page is read in its proper form when its answer is whole and a list,
+// and its count and its rows do not contradict each other; rows of it that
+// cannot be read do not count against that.
+type keepReach struct {
+	newest bool // the newest page was read in its proper form
+	ended  bool // so was every page, to the list's end or to Ether's own limit
+	odd    bool // a row could not be read, or a list beside it
 }
 
 // Identified reports whether the current entry resolved its account,
@@ -147,10 +159,15 @@ func (o Observation) CopyFacts() func(context.Context, string, string, []KeepFil
 // config.DebridKinds has an entry; a kind without one (plugins, a new
 // kind) is Unsupported and gets no request.
 type keepPolicy struct {
-	lists   bool // its library has a listing
-	absence bool // which can prove that an item is not held
-	byID    bool // an item's own answer can say that it is gone
-	adds    bool // Keep searches it itself before an add (keepFind)
+	// lists: its library has a listing (Observation.walk). Every such kind can
+	// also confirm by its id that an item is there.
+	lists bool
+	// absence: its whole list proves that an item it does not name is not held.
+	absence bool
+	// gone: the answer to an item's id can say that the item is gone.
+	gone bool
+	// adds: Keep adds there, and searches the account itself before (keepFind).
+	adds bool
 	// settles: an add settles by itself whether the account holds the hash.
 	// AllDebrid reads the account inside its upload, and TorBox answers
 	// "duplicate". Neither is listed before the add as well.
@@ -158,16 +175,16 @@ type keepPolicy struct {
 }
 
 var keepPolicies = map[string]keepPolicy{
-	config.DebridRealDebrid: {lists: true, absence: true, byID: true, adds: true},
-	config.DebridAllDebrid:  {lists: true, absence: true, byID: true, adds: true, settles: true},
+	config.DebridRealDebrid: {lists: true, absence: true, gone: true, adds: true},
+	config.DebridAllDebrid:  {lists: true, absence: true, gone: true, adds: true, settles: true},
 	// Presence only until their walks are shown stable.
-	config.DebridTorrin: {lists: true, byID: true},
-	config.DebridTorBox: {lists: true, byID: true, adds: true, settles: true},
+	config.DebridTorrin: {lists: true, gone: true},
+	config.DebridTorBox: {lists: true, gone: true, adds: true, settles: true},
 	// Its answer to an unknown id is not measured: the ids= list can answer
 	// with the whole account, so an empty answer proves nothing.
 	config.DebridDebridLink: {lists: true},
 	// A rolling history: never proof that an item is gone.
-	config.DebridOffcloud: {lists: true, byID: true, adds: true},
+	config.DebridOffcloud: {lists: true, gone: true, adds: true},
 	// No listing by hash.
 	config.DebridPremiumize: {},
 	config.DebridDebridge:   {},
@@ -175,17 +192,10 @@ var keepPolicies = map[string]keepPolicy{
 	config.DebridDebrider:   {},
 }
 
-// keepLists reports whether p is an adapter Observation.list can walk.
-func keepLists(p Provider) bool {
-	switch p.(type) {
-	case *realDebrid, *allDebrid, *torBox, *debridLink, *offcloud, *torrin:
-		return true
-	}
-	return false
-}
-
+// keepPolicyOf is the row of an adapter whose account's kind was asked for
+// before.
 func keepPolicyOf(p Provider) keepPolicy {
-	if !keepLists(p) {
+	if p == nil {
 		return keepPolicy{}
 	}
 	return keepPolicies[p.Kind()]
@@ -209,8 +219,7 @@ func (s *Service) ObserveKeepAccounts(ctx context.Context, clock func(context.Co
 	for _, e := range s.active() {
 		cfg := e.config()
 		o := Observation{ProviderID: cfg.ID, Kind: cfg.Kind, CredentialFP: e.accountFP()}
-		policy := keepPolicies[cfg.Kind] // no entry: the zero policy, no listing
-		if !policy.lists || !keepLists(e.p) {
+		if !keepPolicies[cfg.Kind].lists {
 			o.Err = ErrUnsupported
 			out = append(out, o)
 			continue
@@ -261,7 +270,7 @@ func (s *Service) readKeepAccount(ctx context.Context, e *entry, cfg config.Debr
 	case clock != nil:
 		o.At, o.Err = clock(ctx)
 	}
-	ctx, o.whole = withKeepWhole(ctx)
+	ctx, o.whole = withKeepWhole(keepShared(ctx))
 	if o.Err == nil {
 		o.Err = read(ctx, func(ctx context.Context) error {
 			account, err := readProviderAccount(ctx, e.p, cfg.APIKey)
@@ -278,11 +287,14 @@ func (s *Service) readKeepAccount(ctx context.Context, e *entry, cfg config.Debr
 			if slices.ContainsFunc(o.Rows, func(row ObservedItem) bool {
 				return providerCredentialEcho(cfg.APIKey, row.ID) || providerCredentialEcho(cfg.APIKey, row.Hash)
 			}) {
-				o.Rows = nil
+				o.Rows, o.reach = nil, keepReach{}
 				return errProviderCredentialEcho
 			}
 			return err
 		})
+	}
+	if o.Err == nil {
+		o.Err = caller.Err() // it is nobody's answer
 	}
 	if o.Err == nil && !o.whole.complete() {
 		o.Err = ErrListIncomplete
@@ -297,15 +309,22 @@ func (s *Service) readKeepAccount(ctx context.Context, e *entry, cfg config.Debr
 		o.Coverage = CoverageFailed
 		o.QueueRead = false
 	}
-	o.answered = started && caller.Err() == nil && !errors.Is(o.Err, ErrAuth) && !errors.Is(o.Err, ErrRateLimited) && core.SourceRetryAt(o.Err).IsZero() &&
-		!errors.Is(o.Err, core.ErrDebridThrottled) && !errors.Is(o.Err, core.ErrBudgetExhausted) && !errors.Is(o.Err, core.ErrWaitingForSlot)
+	o.held = keepHeldBack(caller, o.whole, o.Err)
 	return o, e.keepKnown().took(o, began, s.now())
+}
+
+// keepHeldBack reports a read Ether itself kept from being made, or from being
+// finished: no request of it was answered or failed, the caller left, or Play
+// goes first.
+func keepHeldBack(caller context.Context, whole *keepWhole, err error) bool {
+	return !whole.asked.Load() || caller.Err() != nil || errors.Is(err, core.ErrForegroundOnly) ||
+		errors.Is(err, core.ErrBudgetExhausted) || errors.Is(err, core.ErrWaitingForSlot)
 }
 
 // keepView is an account with its by-id reads and no listing.
 func (s *Service) keepView(e *entry, cfg config.DebridProvider) Observation {
 	o := Observation{ProviderID: cfg.ID, Kind: cfg.Kind, CredentialFP: e.accountFP(), Absence: keepPolicies[cfg.Kind].absence}
-	o.refresh = func(ctx context.Context) KeepInventory { return s.keepInventory(ctx, e, cfg) }
+	o.refresh = func(ctx context.Context) KeepInventory { return s.keepInventory(ctx, e, cfg, true) }
 	o.Current = func() bool { return s.entryByID(cfg.ID) == e }
 	read := func(ctx context.Context, fn func(context.Context) error) error {
 		return s.readForKeep(ctx, e, o.Current, fn)
@@ -314,6 +333,12 @@ func (s *Service) keepView(e *entry, cfg config.DebridProvider) Observation {
 		err = read(ctx, func(ctx context.Context) error {
 			var err error
 			files, err = keepFiles(ctx, e.p, hash, id)
+			if _, oc := e.p.(*offcloud); oc && err == nil { // whose files say no hash
+				named, nerr := s.keepNamed(ctx, e, id)
+				if err = nerr; err == nil && named != hash {
+					err = ErrGone
+				}
+			}
 			scrubProviderError(ctx, &err, cfg.APIKey)
 			if slices.ContainsFunc(files, func(f KeepFile) bool {
 				return providerCredentialEcho(cfg.APIKey, f.Path)
@@ -452,6 +477,7 @@ type keepWhole struct {
 	part atomic.Bool
 	// failed: a request got no answer, or the provider's server failed.
 	failed atomic.Bool
+	asked  atomic.Bool // a request was answered or failed
 	outer  *keepWhole
 }
 
@@ -477,16 +503,18 @@ func keepUnread(ctx context.Context, r apiRequest, class string) bool {
 }
 
 func (w *keepWhole) grade(status int, body []byte, cut bool) {
-	if !cut && json.Valid(body) && (status/100 != 2 || status == http.StatusOK) {
-		return
-	}
+	part := cut || !json.Valid(body) || status/100 == 2 && status != http.StatusOK
 	for ; w != nil; w = w.outer {
-		w.part.Store(true)
+		w.asked.Store(true)
+		if part {
+			w.part.Store(true)
+		}
 	}
 }
 
 func (w *keepWhole) fail() {
 	for ; w != nil; w = w.outer {
+		w.asked.Store(true)
 		w.failed.Store(true)
 	}
 }
@@ -499,7 +527,7 @@ func (w *keepWhole) complete() bool { return w == nil || !w.part.Load() }
 // policy and background limits as the full account walk.
 func (s *Service) ObserveKeepAccount(ctx context.Context, providerID string, clock func(context.Context) (time.Time, error)) Observation {
 	e := s.entryByID(providerID)
-	if e == nil || !keepPolicies[e.config().Kind].lists || !keepLists(e.p) {
+	if e == nil || !keepPolicies[e.config().Kind].lists {
 		return Observation{ProviderID: providerID, Err: ErrUnsupported}
 	}
 	deadline := time.Now().Add(keepReadTimeout)

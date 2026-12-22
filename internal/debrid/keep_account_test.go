@@ -246,7 +246,7 @@ func TestKeepReadingThatBrokeOff(t *testing.T) {
 						a.queue = []findRow{{"3", keepHash(3), ""}}
 					}
 					if before {
-						s.KeepInventories(t.Context())
+						readInventories(s, t.Context())
 						a.clock.add(keepReadingLife)
 						a.readings()
 					}
@@ -254,7 +254,7 @@ func TestKeepReadingThatBrokeOff(t *testing.T) {
 					defer cancel()
 					e := s.active()[0]
 					a.with(func() { a.broken = tc.stop(a, e, cancel) })
-					if inv := s.keepInventory(ctx, e, e.config()); inv.Err == nil {
+					if inv := s.keepInventory(ctx, e, e.config(), true); inv.Err == nil {
 						t.Errorf("the reading that broke off counts: %d items", len(inv.Items))
 					}
 					a.with(func() { a.broken = nil })
@@ -262,11 +262,11 @@ func TestKeepReadingThatBrokeOff(t *testing.T) {
 					e.api.waiting = 0
 					e.api.mu.Unlock()
 					a.readings()
-					inv := s.KeepInventories(t.Context())[0]
+					inv := readInventories(s, t.Context())[0]
 					if inv.Err != nil || len(inv.Items[testHash]) != 1 || a.readings() != 1 {
 						t.Errorf("the next one: %d items, the release's %v: %v", len(inv.Items), inv.Items[testHash], inv.Err)
 					}
-					s.KeepInventories(t.Context())
+					readInventories(s, t.Context())
 					if n := a.readings(); n != 0 {
 						t.Errorf("%d readings after it", n)
 					}
@@ -293,7 +293,7 @@ func TestKeepReadingThatAlwaysBreaksOff(t *testing.T) {
 				served, last := 0, a.clock.now()
 				var gaps []time.Duration
 				for range 6 * 60 {
-					inv := s.KeepInventories(t.Context())[0]
+					inv := readInventories(s, t.Context())[0]
 					if n := a.readings(); n > 1 {
 						t.Fatalf("%d readings at once", n)
 					} else if n == 1 {
@@ -317,7 +317,7 @@ func TestKeepReadingThatAlwaysBreaksOff(t *testing.T) {
 				}
 				a.with(func() { a.broken = nil })
 				a.clock.add(30 * time.Minute)
-				if inv := s.KeepInventories(t.Context())[0]; inv.Err != nil || len(inv.Items[testHash]) != 1 {
+				if inv := readInventories(s, t.Context())[0]; inv.Err != nil || len(inv.Items[testHash]) != 1 {
 					t.Errorf("once it reads whole: %v", inv.Err)
 				}
 			})
@@ -347,12 +347,12 @@ func TestKeepReadingIsNotedBeforeItsUse(t *testing.T) {
 					}
 					return nil
 				})
-				if inv := s.KeepInventories(ctx)[0]; !errors.Is(inv.Err, down) {
+				if inv := readInventories(s, ctx)[0]; !errors.Is(inv.Err, down) {
 					t.Errorf("used and not noted: %v", inv.Err)
 				}
 				down = nil
 				for range 3 {
-					if inv := s.KeepInventories(ctx)[0]; inv.Err != nil || len(inv.Items[testHash]) != 1 {
+					if inv := readInventories(s, ctx)[0]; inv.Err != nil || len(inv.Items[testHash]) != 1 {
 						t.Errorf("%+v", inv)
 					}
 				}
@@ -381,7 +381,7 @@ func TestKeepReadingIsShared(t *testing.T) {
 			a.hold.Store(&hold)
 			read := func(ctx context.Context) chan KeepInventory {
 				out := make(chan KeepInventory, 1)
-				go func() { out <- s.KeepInventories(ctx)[0] }()
+				go func() { out <- readInventories(s, ctx)[0] }()
 				return out
 			}
 			ctx, cancel := context.WithCancel(t.Context())
@@ -389,8 +389,9 @@ func TestKeepReadingIsShared(t *testing.T) {
 			first := read(ctx)
 			<-started
 			gone, leave := context.WithCancel(t.Context())
-			second := read(gone)
-			time.Sleep(50 * time.Millisecond) // it waits by now
+			patient := waiting(gone)
+			second := read(patient)
+			<-patient.on
 			leave()
 			select {
 			case inv := <-second:
@@ -429,19 +430,19 @@ func TestKeepQueueEntryIsItsOwnItem(t *testing.T) {
 	a, s := newListed(t, config.DebridTorBox, findRow{"9", testHash, "finished"})
 	a.queue = []findRow{{"9", keepHash(9), ""}}
 	for range 2 {
-		inv := s.KeepInventories(t.Context())[0]
+		inv := readInventories(s, t.Context())[0]
 		if len(inv.Items[testHash]) != 1 || len(inv.Items[keepHash(9)]) != 1 {
 			t.Fatalf("%+v", inv.Items)
 		}
 		a.clock.add(keepReadingLife)
 	}
-	inv := s.KeepInventories(t.Context())[0]
+	inv := readInventories(s, t.Context())[0]
 	a.with(func() { a.rows, a.queue = append(a.rows, findRow{"10", keepHash(9), "finished"}), nil })
 	a.readings()
-	if state, err := inv.State(t.Context(), keepHash(9), keepQueuedPrefix+"9"); state != ObservedUnknown || err == nil {
+	if state, err := stateNow(t, inv, keepHash(9), keepQueuedPrefix+"9"); state != ObservedUnknown || err == nil {
 		t.Errorf("%v: %v", state, err)
 	}
-	inv = s.KeepInventories(t.Context())[0]
+	inv = readInventories(s, t.Context())[0]
 	if n := a.readings(); n != 1 || len(inv.Items[testHash]) != 1 || len(inv.Items[keepHash(9)]) != 1 || inv.Items[keepHash(9)][0].ID != "10" {
 		t.Errorf("%d readings: %+v", n, inv.Items)
 	}
@@ -464,14 +465,14 @@ func TestKeepKnownItemIsAskedByID(t *testing.T) {
 		} {
 			t.Run(fmt.Sprintf("%s/%s, %s, %s", kind, tc.listed, tc.first, tc.then), func(t *testing.T) {
 				a, s := newListed(t, kind, findRow{"88", testHash, tc.listed})
-				s.KeepInventories(t.Context())
+				readInventories(s, t.Context())
 				for i, state := range []string{tc.first, tc.then} {
 					a.with(func() {
 						if a.rows = nil; state != "" {
 							a.rows = []findRow{{"88", testHash, state}}
 						}
 					})
-					inv := s.KeepInventories(t.Context())[0]
+					inv := readInventories(s, t.Context())[0]
 					if inv.Err != nil || len(inv.Items[testHash]) != 1 {
 						t.Fatalf("question %d: %+v", i, inv)
 					}
@@ -479,7 +480,7 @@ func TestKeepKnownItemIsAskedByID(t *testing.T) {
 					if want == ObservedFailed && kind == config.DebridDebridLink {
 						want = ObservedUnknown
 					}
-					if got, err := inv.State(t.Context(), testHash, "88"); got != want || (err != nil) != (kind == config.DebridDebridLink && state == "") {
+					if got, err := stateNow(t, inv, testHash, "88"); got != want || (err != nil) != (kind == config.DebridDebridLink && state == "") {
 						t.Errorf("question %d: %v, want %v: %v", i, got, want, err)
 					}
 				}
@@ -497,12 +498,12 @@ func TestKeepReadingReplacesWhatWasKnown(t *testing.T) {
 	for _, kind := range obsListingKinds {
 		t.Run(kind, func(t *testing.T) {
 			a, s := newListed(t, kind, odd, findRow{"88", testHash, "finished"}, findRow{"89", keepHash(89), "finished"})
-			if inv := s.KeepInventories(t.Context())[0]; len(inv.Items) != 2 {
+			if inv := readInventories(s, t.Context())[0]; len(inv.Items) != 2 {
 				t.Fatalf("%+v", inv)
 			}
 			a.with(func() { a.rows = a.rows[:2] })
 			a.clock.add(keepReadingLife)
-			if inv := s.KeepInventories(t.Context())[0]; len(inv.Items) != 1 || len(inv.Items[testHash]) != 1 {
+			if inv := readInventories(s, t.Context())[0]; len(inv.Items) != 1 || len(inv.Items[testHash]) != 1 {
 				t.Errorf("%+v", inv.Items)
 			}
 		})
@@ -519,7 +520,11 @@ func TestKeepChangesAreBounded(t *testing.T) {
 	for _, it := range k.items(testHash) {
 		held[it.ID] = true
 	}
-	if len(held) != keepChangesMax || held["9"] || !held["10"] || !held[strconv.Itoa(keepChangesMax+9)] {
-		t.Errorf("%d items, the last dropped %t, the first kept %t", len(held), !held["9"], held["10"])
+	newest := true
+	for i := keepChangesMax / 2; i < keepChangesMax+10; i++ {
+		newest = newest && held[strconv.Itoa(i)]
+	}
+	if len(held) > keepChangesMax || held["0"] || !newest {
+		t.Errorf("%d items, the oldest there %t, the newer half whole %t", len(held), held["0"], newest)
 	}
 }

@@ -19,6 +19,30 @@ func (a *findAccount) set(rows ...findRow) {
 	a.rows, a.lists = rows, 0
 }
 
+// readInventories is the matcher's view of the accounts after it read what was
+// due, with the service's clock where the test brings no leader's.
+func readInventories(s *Service, ctx context.Context) []KeepInventory {
+	if _, ok := ctx.Value(keepReadKey{}).(keepReadHook); !ok {
+		ctx = WithKeepReadings(ctx, func(context.Context) (time.Time, error) { return s.now(), nil }, nil)
+	}
+	out := s.KeepInventories(ctx)
+	for i := range out {
+		if out[i].Refresh != nil {
+			out[i] = out[i].Refresh(ctx)
+		}
+	}
+	return out
+}
+
+// stateNow is what the provider says of an item of hash: failed when it ended.
+func stateNow(t *testing.T, inv KeepInventory, hash, id string) (ObservedState, error) {
+	l := inv.State(t.Context(), hash, id)
+	if l.Ended(hash) {
+		return ObservedFailed, nil
+	}
+	return l.State, l.Err
+}
+
 func (a *findAccount) observe(s *Service) Observation {
 	return s.ObserveKeepAccount(a.t.Context(), "account", func(context.Context) (time.Time, error) { return a.clock.now(), nil })
 }
@@ -104,7 +128,7 @@ func TestKeepReadingKeepsWhatIsNewer(t *testing.T) {
 	k.learn(item("1", 1), began.Add(-time.Second))
 	k.learn(item("2", 2), began.Add(-time.Second))
 	k.learn(item("3", 3), began.Add(time.Second))
-	k.took(Observation{Coverage: CoverageComplete, Rows: []ObservedItem{item("2", 2)}}, began, began)
+	k.took(Observation{At: began, Coverage: CoverageComplete, Rows: []ObservedItem{item("2", 2)}}, began, began)
 	for hash, want := range map[int]string{1: "", 2: "2", 3: "3"} {
 		if found, err := k.find(&realDebrid{}, keepHash(hash), ""); found.id != want || err != nil {
 			t.Errorf("hash %d: %q, want %q: %v", hash, found.id, want, err)
@@ -124,7 +148,7 @@ func TestKeepAddsShareThePage(t *testing.T) {
 	}{
 		{"within its time", nil, keepPageLife - time.Minute, 1, true},
 		{"after its time", nil, keepPageLife, 2, true},
-		{"a row without a hash", []findRow{{"5", "", "finished"}}, time.Minute, 2, false},
+		{"a row without a hash", []findRow{{"5", "", "finished"}}, time.Minute, 1, false},
 	} {
 		for _, kind := range []string{config.DebridRealDebrid, config.DebridOffcloud} {
 			t.Run(kind+"/"+tc.name, func(t *testing.T) {
@@ -180,7 +204,7 @@ func TestKeepAddAsksWhatStopsItFirst(t *testing.T) {
 				t.Fatal(r, err)
 			}
 			a.hash.Store(testHash)
-			s.active()[0].api.known.page = time.Time{}
+			s.active()[0].api.known.page.at = time.Time{}
 			a.adds.Store(0)
 		}, true},
 		{"the minute's adds", []string{config.DebridAllDebrid, config.DebridTorBox, config.DebridOffcloud}, func(_ *testing.T, _ *Service, e *entry, a *findAccount) {
@@ -236,7 +260,7 @@ func TestKeepAddAsksWhatStopsItFirst(t *testing.T) {
 // was told to wait does not count and is made by the next job.
 func TestKeepMatcherSharesOneReading(t *testing.T) {
 	const minute, hour = time.Minute, time.Hour
-	held := func(s *Service, _ *findAccount) { s.KeepInventories(t.Context()) }
+	held := func(s *Service, _ *findAccount) { readInventories(s, t.Context()) }
 	for _, tc := range []struct {
 		name   string
 		first  func(*Service, *findAccount)
@@ -265,7 +289,7 @@ func TestKeepMatcherSharesOneReading(t *testing.T) {
 				}
 				a.clock.add(tc.after)
 				a.status, a.refuse, a.users = 0, 0, 0
-				inv := s.KeepInventories(t.Context())
+				inv := readInventories(s, t.Context())
 				if (a.users == 1) != tc.again || a.users > 1 {
 					t.Errorf("%d more readings", a.users)
 				}
@@ -293,7 +317,7 @@ func TestKeepMatcherWithAListTooLong(t *testing.T) {
 				users int
 			}{{0, 1}, {time.Hour, 1}, {4 * time.Hour, 1}, {time.Hour, 2}} {
 				a.clock.add(step.after)
-				inv := s.KeepInventories(t.Context())[0]
+				inv := readInventories(s, t.Context())[0]
 				if a.users != step.users || inv.Err != nil || inv.Fingerprint == "" || len(inv.Items[testHash]) != 1 {
 					t.Errorf("after %v: %d readings, want %d, %d items: %v", step.after, a.users, step.users, len(inv.Items), inv.Err)
 				}
@@ -310,7 +334,7 @@ func TestKeepMatcherSeesWhatChanged(t *testing.T) {
 		t.Run(kind, func(t *testing.T) {
 			a := newFindAccount(t, kind)
 			s := keepAll(a.service(store.OpenTest(t), nil))
-			inv := s.KeepInventories(t.Context())[0]
+			inv := readInventories(s, t.Context())[0]
 			if len(inv.Items) != 0 || a.users != 1 {
 				t.Fatal(inv, a.users)
 			}
@@ -357,7 +381,7 @@ func TestKeepDuplicateOutdatesTheReading(t *testing.T) {
 				}
 				a := newFindAccount(t, kind, rows...)
 				s := keepAll(a.service(store.OpenTest(t), nil))
-				s.KeepInventories(t.Context())
+				readInventories(s, t.Context())
 				a.answer, a.late = "duplicate", true // the item appears with the first add
 				a.set(append(rows, findRow{"88", testHash, "finished"})...)
 				for i, step := range []struct {
@@ -371,8 +395,8 @@ func TestKeepDuplicateOutdatesTheReading(t *testing.T) {
 					{time.Minute, false, true},
 					{2*keepPageLife - time.Minute, false, false},
 					{time.Minute, false, true},
-					{keepPauseMax, false, true},
-					{keepPauseMax - time.Minute, false, false},
+					{4 * keepPageLife, false, true},
+					{8*keepPageLife - time.Minute, false, false}, // past the half hour of a failure
 					{time.Minute, false, true},
 				} {
 					a.clock.add(step.after)
@@ -386,7 +410,7 @@ func TestKeepDuplicateOutdatesTheReading(t *testing.T) {
 					if r.Outcome != KeepRejected || !KeepHeld(err) {
 						t.Fatal(r, err)
 					}
-					inv := s.KeepInventories(t.Context())[0]
+					inv := readInventories(s, t.Context())[0]
 					if (a.users == 1) != step.again || a.users > 1 || inv.Err != nil || len(inv.Items[testHash]) != 1 {
 						t.Errorf("step %d: %d readings, %+v", i, a.users, inv)
 					}
@@ -404,21 +428,17 @@ func TestKeepMatcherAsksByID(t *testing.T) {
 			t.Run(kind+"/"+state, func(t *testing.T) {
 				a := newFindAccount(t, kind, findRow{"88", testHash, "moving"}, findRow{"89", testHash, "finished"})
 				s := keepAll(a.service(store.OpenTest(t), nil))
-				inv := s.KeepInventories(t.Context())[0]
+				inv := readInventories(s, t.Context())[0]
 				a.set(findRow{"88", testHash, "moving"})
 				asked := a.asked
-				if got, err := inv.State(t.Context(), testHash, "88"); got != ObservedTransfer || err != nil || a.asked == asked {
+				if got, err := stateNow(t, inv, testHash, "88"); got != ObservedTransfer || err != nil || a.asked == asked {
 					t.Errorf("at once: %v, %d requests: %v", got, a.asked-asked, err)
 				}
 				a.set()
-				lists := 0
-				if kind == config.DebridOffcloud && state != "" {
-					lists = 1 // only its history names an item's hash
-				}
 				if state != "" {
 					a.set(findRow{"88", testHash, state})
 				}
-				if got, err := inv.State(t.Context(), testHash, "88"); got != want || err != nil || a.lists != lists {
+				if got, err := stateNow(t, inv, testHash, "88"); got != want || err != nil || a.lists != 0 {
 					t.Errorf("later: %v, want %v, %d lists: %v", got, want, a.lists, err)
 				}
 				if files, err := inv.Files(t.Context(), testHash, "89"); !errors.Is(err, ErrGone) {

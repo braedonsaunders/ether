@@ -67,8 +67,8 @@ func (s *keepSearch) result(err error) (keepFound, error) {
 }
 
 // keepFind reads the account's whole list for one hash: before another add
-// while the answer of an earlier one is missing, and for a private torrent.
-// Any other add asks less (keepLook). It walks the listing once, row by row,
+// while the answer of an earlier one is missing. Any other add asks less
+// (keepLook). It walks the listing once, row by row,
 // and Play's lists learn nothing from it. not is an item that turned out gone.
 // An error means that the account may hold the hash: nothing is added.
 func keepFind(ctx context.Context, p Provider, hash, not string) (keepFound, error) {
@@ -88,7 +88,7 @@ func keepFind(ctx context.Context, p Provider, hash, not string) (keepFound, err
 		s.found.id = held.live
 		return s.result(err)
 	case *torBox:
-		rows, err := p.keepTorrents(ctx)
+		rows, _, err := p.keepTorrents(ctx)
 		for _, r := range rows {
 			s.row(keepTBID(r.Row.ID), r.Row.Hash, r.State)
 		}
@@ -162,8 +162,9 @@ func keepForget(p Provider, id string) {
 // before one is added, Ether looks for another item of the hash (keepLook).
 // The memory of an item that is gone or failed is dropped, and the newest page
 // read before is out of date with it. One that waits for another add's file
-// selection (leftover) is still there.
-func (s *Service) keepReclaim(ctx context.Context, e *entry, hash, stale string, leftover, private bool) (string, func(), error) {
+// selection (leftover) is still there. may is asked before the account is
+// read, and both before the hash is claimed.
+func (s *Service) keepReclaim(ctx context.Context, e *entry, hash, stale string, leftover bool, may func() error) (string, func(), error) {
 	not := stale
 	if leftover {
 		not = ""
@@ -171,19 +172,19 @@ func (s *Service) keepReclaim(ctx context.Context, e *entry, hash, stale string,
 		keepForget(e.p, stale)
 		e.keepKnown().gone(stale, s.now())
 	}
+	found, _ := e.keepKnown().find(e.p, hash, not)
+	if found.id == "" || found.waits {
+		err := may()
+		if err == nil {
+			found, err = s.keepLook(ctx, e, hash, not)
+		}
+		if err != nil {
+			return "", func() {}, err
+		}
+	}
 	id, release, err := s.reclaimAdd(ctx, e, hash, stale)
 	if err != nil || id != "" {
 		return id, release, err
-	}
-	found, _ := e.keepKnown().find(e.p, hash, not)
-	if found.id == "" || found.waits {
-		if err = s.keepReady(ctx, e); err == nil {
-			found, err = s.keepLook(ctx, e, hash, not, private)
-		}
-	}
-	if err != nil {
-		release()
-		return "", func() {}, err
 	}
 	if leftover && found.waits {
 		found.id = "" // stale, or another of no use either

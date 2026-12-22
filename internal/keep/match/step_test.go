@@ -220,7 +220,10 @@ func TestIdentityAndBudget(t *testing.T) {
 	hits := 0
 	s.Inventories = func(context.Context) []debrid.KeepInventory {
 		return []debrid.KeepInventory{{ProviderID: "p", CredentialFP: "cred", Fingerprint: "fp", Items: map[string][]debrid.KeepItem{fixtureHash: items},
-			Current: func() bool { return current }, Files: func(_ context.Context, h, id string) ([]debrid.KeepFile, error) {
+			Current: func() bool { return current }, Files: func(ctx context.Context, h, id string) ([]debrid.KeepFile, error) {
+				if err := debrid.SpendKeepRequest(ctx); err != nil {
+					return nil, err
+				}
 				hits++
 				if id == fmt.Sprint(maxDetails) {
 					return []debrid.KeepFile{file(member)}, nil
@@ -438,7 +441,7 @@ func TestDetailCeiling(t *testing.T) {
 		return []debrid.KeepFile{file(member)}, nil
 	}}
 	for i := range 1050 {
-		b := probes{left: 1, items: sha256.New()}
+		b := probes{items: sha256.New()}
 		must(p.files(t.Context(), a, fixtureHash, fmt.Sprint(i), &b))
 	}
 	if len(p.details) > 1024 || p.detailBytes > 8<<20 {
@@ -487,7 +490,10 @@ func TestProbeIdentityChange(t *testing.T) {
 	}
 	fp := "old"
 	s.Inventories = func(context.Context) []debrid.KeepInventory {
-		return []debrid.KeepInventory{{ProviderID: "p", CredentialFP: "cred", Fingerprint: fp, Items: map[string][]debrid.KeepItem{fixtureHash: items}, Files: func(context.Context, string, string) ([]debrid.KeepFile, error) {
+		return []debrid.KeepInventory{{ProviderID: "p", CredentialFP: "cred", Fingerprint: fp, Items: map[string][]debrid.KeepItem{fixtureHash: items}, Files: func(ctx context.Context, _, _ string) ([]debrid.KeepFile, error) {
+			if err := debrid.SpendKeepRequest(ctx); err != nil {
+				return nil, err
+			}
 			return []debrid.KeepFile{file("wrong.mkv")}, nil
 		}}}
 	}

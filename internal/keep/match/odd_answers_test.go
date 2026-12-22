@@ -85,7 +85,9 @@ func TestOddRowSendsNoAdd(t *testing.T) {
 				return 0, ""
 			})
 			s.Inventories, s.Add = svc.KeepInventories, svc.AcquireForKeep
-			r := s.NewPass().Run(t.Context(), j)
+			// The leader reads by the database's clock.
+			ctx := debrid.WithKeepReadings(t.Context(), func(context.Context) (time.Time, error) { return executionTime, nil }, nil)
+			r := s.NewPass().Run(ctx, j)
 			if tc.kind == config.DebridTorBox && !strings.Contains(tc.name, "state") {
 				if adds != 1 || r.Settle == nil {
 					t.Fatalf("%d adds: %v %v %+v", adds, r.Verdict, r.Err, r.Settle)
@@ -139,6 +141,7 @@ func TestRefusedLinkIsAskedForOnce(t *testing.T) {
 			if adds != 1 || asked != 1 || len(rows) != 1 || r.Settle.Receipt.ItemID != "77" || r.Settle.Receipt.Outcome != keep.ReceiptUncertain {
 				t.Fatalf("%d adds, %d link requests, %d rows, receipt %+v, %v", adds, asked, len(rows), r.Settle.Receipt, r.Err)
 			}
+			claimed(t, svc, rows[0]) // a server's first reading comes a minute after the send
 			src := ReconcileSources{Configured: svc.KeepAccountConfigured, Observe: svc.ObserveKeepAccount, Lookup: svc.LookupKeepItem, Claim: svc.ReadKeepClaim, Clock: s.Store.DatabaseTime}
 			for range 3 {
 				now = now.Add(time.Hour)

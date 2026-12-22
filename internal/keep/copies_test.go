@@ -875,16 +875,23 @@ func TestNewCopyHealthyReading(t *testing.T) {
 	w.pack(episodeFile(1), episodeFile(2))
 	files := map[string][]listedFile{"new": {episodeFile(1), episodeFile(2)}}
 	must(w.db.ExecContext(ctx, `ALTER TABLE keep_dispatches RENAME TO keep_later`))
-	for range 2 {
-		if asked := w.readCopy(map[string]int{"old": 1, "new": 1}, files); len(asked) != 0 {
-			t.Fatalf("read %v", asked)
+	read := func(ids ...string) error {
+		w.clock.db = w.clock.db.Add(accountInterval)
+		l := observed(nil)
+		for _, id := range ids {
+			l.Items[id] = ListedCopy{Hash: hashOf(1), Status: RoutePresent}
 		}
+		l.CopyFacts = func(id, _ string, bound []BoundFile) []CopyFact {
+			t.Error("asked for", id)
+			return factsOf(files[id], bound)
+		}
+		return w.s.CompleteRead(ctx, must(w.s.StartRead(ctx, "p", "a")), l)
+	}
+	for range 2 {
+		check(t, read("old", "new"))
 	}
 	// The check itself: without the recorded one the look is made.
-	w.clock.db = w.clock.db.Add(accountInterval)
-	l := observed(nil)
-	l.Items["new"] = ListedCopy{Hash: hashOf(1), Status: RoutePresent}
-	if err := w.s.CompleteRead(ctx, must(w.s.StartRead(ctx, "p", "a")), l); err == nil {
+	if err := read("new"); err == nil {
 		t.Fatal("the copies of a missing item were not looked at")
 	}
 }

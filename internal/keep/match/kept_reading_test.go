@@ -47,11 +47,11 @@ func TestMatchAsksForListedItems(t *testing.T) {
 				a := s.Inventories(ctx)[0]
 				files := a.Files
 				a.Items = map[string][]debrid.KeepItem{hash: {{ID: "item", State: tc.listed}}}
-				a.State = func(_ context.Context, h, id string) (debrid.ObservedState, error) {
+				a.State = func(_ context.Context, h, id string) debrid.KeepLookup {
 					if h != hash || id != "item" || tc.listed == listedFinished {
 						t.Errorf("asked for %s %s", h, id)
 					}
-					return tc.now, tc.err
+					return stateOf(h, tc.now, tc.err)
 				}
 				a.Files = func(ctx context.Context, h, id string) ([]debrid.KeepFile, error) {
 					if tc.now == debrid.ObservedFailed {

@@ -153,7 +153,10 @@ func TestShareWaitsCount(t *testing.T) {
 					items[r.InfoHash] = []debrid.KeepItem{{ID: fmt.Sprint("x", i), State: debrid.ObservedFinished}}
 				}
 				s.Inventories = func(context.Context) []debrid.KeepInventory {
-					return []debrid.KeepInventory{{ProviderID: "p", CredentialFP: "cred", Fingerprint: "fp", Items: items, Files: func(context.Context, string, string) ([]debrid.KeepFile, error) {
+					return []debrid.KeepInventory{{ProviderID: "p", CredentialFP: "cred", Fingerprint: "fp", Items: items, Files: func(ctx context.Context, _, _ string) ([]debrid.KeepFile, error) {
+						if err := debrid.SpendKeepRequest(ctx); err != nil {
+							return nil, err
+						}
 						return []debrid.KeepFile{file("Other.S05E05.mkv")}, nil
 					}}}
 				}

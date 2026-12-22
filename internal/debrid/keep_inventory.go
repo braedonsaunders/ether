@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"path"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -20,8 +21,15 @@ import (
 // KeepInventory is positive evidence only. Even an incomplete list can
 // supply a match. An error prevents treating a miss as permission to add.
 type KeepInventory struct {
-	// Refresh takes this account's view again, on the original provider entry.
-	Refresh                 func(context.Context) KeepInventory
+	// Refresh takes this account's view again, on the original provider entry,
+	// and reads first what of it is due.
+	Refresh func(context.Context) KeepInventory
+	// Due: the account, or its newest page, is to be read (Refresh) before a
+	// torrent that is not among Items may count as not there.
+	Due bool
+	// Left: the account could not be read for a while (Err), so no title waits
+	// for it any more. NoAdds: none ever does, since it takes no Keep adds.
+	Left, NoAdds            bool
 	Kind                    string
 	ProviderID, Fingerprint string
 	// CredentialFP is the account's credential fingerprint, as a Keep
@@ -33,12 +41,10 @@ type KeepInventory struct {
 	Uncertain map[string]bool
 	Err       error
 	Current   func() bool
-	// State is the state of an item (hash, id) as the provider says now;
-	// ObservedFailed is also one that is gone.
-	State func(context.Context, string, string) (ObservedState, error)
-	// Recalls: State also decides about an item that is not listed, since the
-	// provider can say that it is gone.
-	Recalls bool
+	// State asks the provider for one item (hash, id; a queued one as
+	// "queued:<id>"), listed or not. An item that is there and names another
+	// hash is not the one asked for.
+	State func(ctx context.Context, hash, id string) KeepLookup
 	// Files are those of a finished item; ErrGone is one that has ended since.
 	Files func(context.Context, string, string) ([]KeepFile, error)
 }
@@ -60,20 +66,20 @@ type KeepFile struct {
 }
 
 // KeepInventories takes the matcher's view of each configured account with a
-// library listing, in priority order (keepInventory). Match hashes before
+// library listing, in priority order, as Ether knows it: no request leaves for
+// it, and Due says what is to be read (keepInventory). Match hashes before
 // requesting details. Hot reload replaces an entry on identity edits.
 func (s *Service) KeepInventories(ctx context.Context) []KeepInventory {
 	var out []KeepInventory
 	for _, e := range s.active() {
 		cfg := e.config()
-		// Only adapters with a library listing can prove account holdings.
-		if !keepPolicies[cfg.Kind].lists || !keepLists(e.p) {
+		if !keepPolicies[cfg.Kind].lists {
 			continue
 		}
 		if len(out) >= 16 || ctx.Err() != nil {
 			return append(out, KeepInventory{Err: ErrListIncomplete})
 		}
-		out = append(out, s.keepInventory(ctx, e, cfg))
+		out = append(out, s.keepInventory(ctx, e, cfg, false))
 	}
 	return out
 }
@@ -148,9 +154,13 @@ type keepRowKey struct {
 	id   string
 }
 
-// list reads p's library into o.Rows (rules on Observation and below).
+// list reads p's library into o.Rows (rules on Observation and below) and says
+// in o.reach how far it got.
 func (o *Observation) list(ctx context.Context, p Provider) error {
 	err := o.walk(ctx, p)
+	if _, rd := p.(*realDebrid); !rd { // it cuts answers itself, and grades page by page
+		o.reach.ended = o.reach.ended && keepWholeOf(ctx).complete()
+	}
 	o.Rows = slices.DeleteFunc(o.Rows, func(r ObservedItem) bool { return r.Kind == 0 })
 	return err
 }
@@ -176,9 +186,41 @@ func (p *realDebrid) keepListRows(ctx context.Context, r apiRequest) ([]rdListIt
 	return page, nil
 }
 
+// keepRDPages reads the pages of a Real-Debrid walk and says how far it got.
+type keepRDPages struct {
+	read         rdListRead
+	newest, torn bool // torn: an answer in part, or none at all
+}
+
+func (w *keepRDPages) next(ctx context.Context, r apiRequest) ([]rdListItem, error) {
+	ctx, whole := withKeepWhole(ctx)
+	page, err := w.read(ctx, r)
+	if err != nil {
+		w.torn = w.torn || !errors.Is(err, errRDListBudget) // a smaller page may follow that one
+		return page, err
+	}
+	if !whole.complete() {
+		w.torn = true
+		return page, nil
+	}
+	limit, _ := strconv.Atoi(r.query.Get("limit"))
+	if r.query.Get("offset") == "" && limit > 1 {
+		total, counted := rdTotalCount(r.reply.header)
+		w.newest = validRDListIDs(page, map[string]bool{}) &&
+			(len(r.reply.header.Values("X-Total-Count")) == 0 || counted && len(page) == min(total, limit))
+	}
+	return page, nil
+}
+
+func (w *keepRDPages) reach(rows []rdListItem, err error) keepReach {
+	return keepReach{newest: w.newest, ended: !w.torn && w.newest && (err == nil || IsListBudgetStop(err) || errors.Is(err, errRDRowUnread)),
+		odd: slices.ContainsFunc(rows, func(r rdListItem) bool { return r.unread })}
+}
+
 func (o *Observation) walk(ctx context.Context, p Provider) error {
 	seen := map[keepRowKey]int{} // index+1 in o.Rows
 	var partial error
+	defer func() { o.reach.odd = o.reach.odd || partial != nil }()
 	_, isOffcloud := p.(*offcloud)
 	add := func(kind ItemKind, hash, id string, state ObservedState) {
 		if len(hash) == 64 {
@@ -186,13 +228,13 @@ func (o *Observation) walk(ctx context.Context, p Provider) error {
 				return
 			}
 		}
-		limit := 256
-		if kind == ObservedQueue {
-			limit -= len(keepQueuedPrefix)
-		}
 		hash = strings.ToLower(hash)
 		key := keepRowKey{kind, id}
-		if !reInfoHash.MatchString(hash) || id == "" || !keepAddressable(p, id) || len(id) > limit {
+		full := id // as Keep writes it down
+		if kind == ObservedQueue && id != "" {
+			full = keepQueuedPrefix + id
+		}
+		if !reInfoHash.MatchString(hash) || !keepAddressable(p, full) {
 			partial = ErrListIncomplete
 			return
 		}
@@ -225,10 +267,12 @@ func (o *Observation) walk(ctx context.Context, p Provider) error {
 		o.Rows = append(o.Rows, ObservedItem{kind, id, hash, state})
 		seen[key] = len(o.Rows)
 	}
-	get := apiRequest{method: http.MethodGet, strict: true}
+	get, whole := apiRequest{method: http.MethodGet, strict: true}, keepWholeOf(ctx)
 	switch p := p.(type) {
 	case *realDebrid:
-		rows, _, err := p.listPages(ctx, true, p.keepListRows)
+		pages := keepRDPages{read: p.keepListRows}
+		rows, _, err := p.listPages(ctx, true, pages.next)
+		o.reach = pages.reach(rows, err)
 		for _, r := range rows {
 			add(ObservedTorrent, r.Hash, r.ID, classifyKeepRow(r)) // one it could not read has neither
 		}
@@ -253,6 +297,8 @@ func (o *Observation) walk(ctx context.Context, p Provider) error {
 			}
 			add(ObservedTorrent, r.Row.Hash, id, r.State)
 		}
+		o.reach.ended = rows != nil && !one
+		o.reach.newest = o.reach.ended && whole.complete()
 		if err != nil || one {
 			return ErrListIncomplete
 		}
@@ -271,7 +317,8 @@ func (o *Observation) walk(ctx context.Context, p Provider) error {
 		if queueErr != nil && !errors.Is(queueErr, ErrListIncomplete) {
 			return queueErr
 		}
-		rows, err := p.keepTorrents(ctx)
+		rows, reach, err := p.keepTorrents(ctx)
+		o.reach = reach
 		for _, r := range rows {
 			add(ObservedTorrent, r.Row.Hash, keepTBID(r.Row.ID), r.State)
 		}
@@ -304,6 +351,8 @@ func (o *Observation) walk(ctx context.Context, p Provider) error {
 		for _, r := range rows {
 			add(ObservedTorrent, r.Row.HashString, r.Row.ID, r.State)
 		}
+		o.reach.ended = rows != nil
+		o.reach.newest = o.reach.ended && whole.complete()
 		if err != nil || len(rows) >= 100 {
 			return ErrListIncomplete
 		}
@@ -314,6 +363,8 @@ func (o *Observation) walk(ctx context.Context, p Provider) error {
 			return err
 		}
 		rows, err := keepListedRows(data, keepCloudNamed)
+		o.reach.ended = rows != nil
+		o.reach.newest = o.reach.ended && whole.complete()
 		for _, r := range rows {
 			hash, skip := keepCloudHash(r.Row.OriginalLink)
 			if skip {
@@ -343,6 +394,7 @@ func (o *Observation) walk(ctx context.Context, p Provider) error {
 			if rows == nil {
 				return err
 			}
+			o.reach.newest = o.reach.newest || page == 0 && whole.complete()
 			kept := true
 			for _, l := range rows {
 				r := l.Row
@@ -354,11 +406,13 @@ func (o *Observation) walk(ctx context.Context, p Provider) error {
 			if !kept {
 				return errKeepListChanged
 			}
+			o.reach.ended = len(rows) < 50 || page == 15
 			if len(rows) < 50 {
 				return partial
 			}
 			last := rows[len(rows)-1].Row
-			if last.CreatedAt.IsZero() || last.ID == "" {
+			if last.CreatedAt.IsZero() || last.ID == "" { // no page can follow a row it cannot read
+				o.reach.ended = true
 				return ErrListIncomplete
 			}
 			before = last.CreatedAt
@@ -373,12 +427,12 @@ func (o *Observation) walk(ctx context.Context, p Provider) error {
 }
 
 // keepAddressable reports an id the provider's own detail read can
-// address: never blank; not "." or ".." where it is a path segment
+// address: never blank or longer than 256 bytes; not "." or ".." where it is a path segment
 // (Real-Debrid, Offcloud, Torrin); no comma in Debrid-Link's ids= list,
 // where an id it does not know returns the whole account. AllDebrid and
 // TorBox ids are checked as exact integers before they get here.
 func keepAddressable(p Provider, id string) bool {
-	if strings.TrimSpace(id) == "" {
+	if strings.TrimSpace(id) == "" || len(id) > 256 {
 		return false
 	}
 	switch p.(type) {

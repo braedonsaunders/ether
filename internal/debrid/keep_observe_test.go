@@ -128,6 +128,12 @@ func obsServiceH(t *testing.T, kinds []string, listing func(kind string, r *http
 		}
 		e := newEntry(cfg, 4)
 		e.p = p
+		switch p := p.(type) { // as UpdateConfig sets it
+		case pacedProvider:
+			e.api = p.accountPace()
+		case interface{ apiAccount() *accountPacer }:
+			e.api = p.apiAccount()
+		}
 		s.entries = append(s.entries, e)
 	}
 	return s, requests
@@ -159,17 +165,13 @@ func TestKeepObservationEveryKind(t *testing.T) {
 	for i, o := range obs {
 		kind := kinds[i]
 		lists, absence := slices.Contains(obsListingKinds, kind), slices.Contains(obsAbsenceKinds, kind)
-		want := keepPolicy{lists: lists, absence: absence, byID: lists && kind != config.DebridDebridLink,
+		want := keepPolicy{lists: lists, absence: absence, gone: lists && kind != config.DebridDebridLink,
 			adds: slices.Contains(keepAdding, kind), settles: kind == config.DebridAllDebrid || kind == config.DebridTorBox}
 		if policy := keepPolicies[kind]; policy != want {
 			t.Errorf("%s: policy %+v, want %+v", kind, policy, want)
 		}
-		// For every configured kind, the policy table and the adapter list name
-		// the same readable kinds. (The plugin fixture is a Real-Debrid adapter
-		// under a kind with no policy: the kind gate, not the adapter, refuses it.)
-		if got := keepLists(s.entries[i].p); slices.Contains(config.DebridKinds, kind) && got != keepPolicies[kind].lists {
-			t.Errorf("%s: adapter list says %t, policy table says %t", kind, got, keepPolicies[kind].lists)
-		}
+		// (The plugin fixture is a Real-Debrid adapter under a kind with no
+		// policy: the kind, not the adapter, refuses it.)
 		if o.ProviderID != "id-"+kind || o.Kind != kind || o.CredentialFP != s.entries[i].accountFP() {
 			t.Errorf("%s: unnamed observation %+v", kind, o)
 		}
@@ -193,7 +195,7 @@ func TestKeepObservationEveryKind(t *testing.T) {
 		t.Errorf("%d clock reads for %d listing accounts", clocks, len(obsListingKinds))
 	}
 	var viewed []string
-	for _, inv := range s.KeepInventories(keepReadContext(t.Context())) {
+	for _, inv := range readInventories(s, keepReadContext(t.Context())) {
 		viewed = append(viewed, strings.TrimPrefix(inv.ProviderID, "id-"))
 		if inv.Kind != strings.TrimPrefix(inv.ProviderID, "id-") {
 			t.Errorf("missing provider kind for %s", inv.ProviderID)
@@ -337,7 +339,7 @@ func TestKeepObservationWritesNothingPlayReads(t *testing.T) {
 			t.Errorf("%s: %+v", o.Kind, o)
 		}
 	}
-	s.KeepInventories(keepReadContext(t.Context()))
+	readInventories(s, keepReadContext(t.Context()))
 	for _, e := range s.entries {
 		if list := reflect.ValueOf(e.p).Elem().FieldByName("list"); !list.IsValid() || !list.IsZero() {
 			t.Errorf("%s: Play's list cache written", e.config().Kind)
@@ -1402,17 +1404,6 @@ func TestKeepObservationFiles(t *testing.T) {
 	s.mu.Unlock()
 	if _, err := o.Files(t.Context(), testHash, "7"); err == nil {
 		t.Error("a replaced account read files")
-	}
-}
-
-// A listing kind whose adapter the reading cannot walk (here a wrapped
-// provider) is Unsupported, with no request.
-func TestKeepObservationUnwalkableAdapter(t *testing.T) {
-	s, requests := obsService(t, []string{config.DebridRealDebrid}, nil)
-	s.entries[0].p = struct{ Provider }{s.entries[0].p}
-	o := s.ObserveKeepAccounts(keepReadContext(t.Context()), obsClock)[0]
-	if o.Coverage != CoverageUnsupported || !errors.Is(o.Err, ErrUnsupported) || requests[config.DebridRealDebrid].Load() != 0 {
-		t.Errorf("%d requests, %+v", requests[config.DebridRealDebrid].Load(), o)
 	}
 }
 

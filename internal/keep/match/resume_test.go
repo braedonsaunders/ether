@@ -38,7 +38,10 @@ func TestRankedResume(t *testing.T) {
 			items := map[string][]debrid.KeepItem{rankedHash(0): {{ID: "queued", State: debrid.ObservedTransfer}}}
 			fail := true
 			s.Inventories = func(context.Context) []debrid.KeepInventory {
-				return []debrid.KeepInventory{{ProviderID: "p", CredentialFP: "cred", Fingerprint: "fp", Items: items, Files: func(_ context.Context, h, id string) ([]debrid.KeepFile, error) {
+				return []debrid.KeepInventory{{ProviderID: "p", CredentialFP: "cred", Fingerprint: "fp", Items: items, Files: func(ctx context.Context, h, id string) ([]debrid.KeepFile, error) {
+					if err := debrid.SpendKeepRequest(ctx); err != nil {
+						return nil, err
+					}
 					if id == "five" && fail {
 						fail = false
 						return nil, errors.New("detail unavailable")

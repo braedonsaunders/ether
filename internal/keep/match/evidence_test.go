@@ -51,7 +51,10 @@ func TestPickedDetailContinuation(t *testing.T) {
 		items = append(items, debrid.KeepItem{ID: fmt.Sprint(n), State: debrid.ObservedFinished})
 	}
 	s.Inventories = func(context.Context) []debrid.KeepInventory {
-		return []debrid.KeepInventory{{ProviderID: "p", CredentialFP: "cred", Fingerprint: "f", Items: map[string][]debrid.KeepItem{fixtureHash: items}, Files: func(_ context.Context, _, id string) ([]debrid.KeepFile, error) {
+		return []debrid.KeepInventory{{ProviderID: "p", CredentialFP: "cred", Fingerprint: "f", Items: map[string][]debrid.KeepItem{fixtureHash: items}, Files: func(ctx context.Context, _, id string) ([]debrid.KeepFile, error) {
+			if err := debrid.SpendKeepRequest(ctx); err != nil {
+				return nil, err
+			}
 			if id == fmt.Sprint(maxDetails) {
 				return []debrid.KeepFile{file(member)}, nil
 			}
@@ -86,7 +89,10 @@ func TestEarlierInventoryChanged(t *testing.T) {
 			s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
 				return []core.Release{first, pack}, nil
 			}
-			inv := debrid.KeepInventory{ProviderID: "p", CredentialFP: "cred", Fingerprint: "a", Items: map[string][]debrid.KeepItem{}, Files: func(_ context.Context, h, id string) ([]debrid.KeepFile, error) {
+			inv := debrid.KeepInventory{ProviderID: "p", CredentialFP: "cred", Fingerprint: "a", Items: map[string][]debrid.KeepItem{}, Files: func(ctx context.Context, h, id string) ([]debrid.KeepFile, error) {
+				if err := debrid.SpendKeepRequest(ctx); err != nil {
+					return nil, err
+				}
 				if h == first.InfoHash {
 					return []debrid.KeepFile{file(member)}, nil
 				}

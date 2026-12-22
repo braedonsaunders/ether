@@ -241,6 +241,10 @@ var ErrListIncomplete = errors.New("debrid: torrent list could not be read in fu
 // errListUnsettled is a read whose pages did not add up to one list.
 var errListUnsettled = errors.New("real-debrid: torrent list changed or could not be counted while it was read")
 
+// errRDRowUnread is a read of Keep's in which a row that joins two pages
+// cannot be read.
+var errRDRowUnread = fmt.Errorf("real-debrid: a row between two pages cannot be read: %w", ErrListIncomplete)
+
 // rdListPage is the largest page Real-Debrid documents for GET /torrents.
 const rdListPage = 5000
 
@@ -338,7 +342,7 @@ func (p *realDebrid) listPages(ctx context.Context, boundedLookup bool, read rdL
 			return out, total, err
 		}
 		if len(page) > 0 && (page[0].unread || out[len(out)-1].unread) {
-			return out, total, ErrListIncomplete // the pages cannot be joined
+			return out, total, errRDRowUnread // the pages cannot be joined
 		}
 		if n != total || len(page) == 0 || len(out)+len(page)-1 > total || !sameListRow(page[0], out[len(out)-1]) || !validRDListIDs(page[1:], seen) {
 			return nil, total, errListUnsettled
@@ -355,7 +359,7 @@ func (p *realDebrid) listPages(ctx context.Context, boundedLookup bool, read rdL
 			return out, total, err
 		}
 		if out[0].unread || len(head) == 1 && head[0].unread {
-			return out, total, ErrListIncomplete
+			return out, total, errRDRowUnread
 		}
 		if n != total || len(head) != 1 || !sameListRow(head[0], out[0]) {
 			return nil, total, errListUnsettled

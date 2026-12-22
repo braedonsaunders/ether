@@ -384,6 +384,9 @@ func finishedAdd(t *testing.T, kind string, picked bool, content string, rows []
 	if adds != 1 || len(open) != 1 || open[0].State != keep.DispatchPending {
 		t.Fatalf("followed add: sent %d, open %+v, job %+v", adds, open, j)
 	}
+	if open[0].ItemID != "" {
+		claimed(t, svc, open[0])
+	}
 	finished.Store(true)
 	if content == "dead" {
 		markDead(t, s, rankedHash(0))

@@ -844,6 +844,9 @@ func call(ctx context.Context, hc *http.Client, base string, r apiRequest, auth 
 	if err := core.SpendBackground(ctx, "debrid", base, 1); err != nil {
 		return 0, nil, err
 	}
+	if err := SpendKeepRequest(ctx); err != nil {
+		return 0, nil, err
+	}
 	u := base + r.path
 	if len(r.query) > 0 {
 		u += "?" + r.query.Encode()

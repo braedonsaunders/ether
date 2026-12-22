@@ -41,7 +41,7 @@ func TestKeepReadingsAreWhole(t *testing.T) {
 					recorded = append(recorded, o)
 					return nil
 				})
-				inv := s.KeepInventories(ctx)[0]
+				inv := readInventories(s, ctx)[0]
 				s.ObserveKeepAccount(ctx, inv.ProviderID, obsClock)
 				partial := status == http.StatusPartialContent
 				for name, got := range map[string]KeepInventory{"first": inv, "refresh": inv.Refresh(ctx)} {
@@ -49,7 +49,7 @@ func TestKeepReadingsAreWhole(t *testing.T) {
 						t.Errorf("%s: items %v, error %v", name, got.Items, got.Err)
 					}
 				}
-				if len(recorded) != 3 {
+				if len(recorded) != 2 { // the refresh takes the last reading
 					t.Fatalf("%d readings recorded", len(recorded))
 				}
 				for i, o := range recorded {

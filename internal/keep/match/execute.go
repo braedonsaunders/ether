@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"slices"
 	"time"
@@ -50,6 +51,7 @@ type walk struct {
 	stopped map[keep.OpenContent]bool // other titles' adds stopped at their file selection
 	next    int                       // the first candidate not gone past
 	open    *core.Release             // the first one gone past for such an add
+	left    error                     // an account that might take one cannot be read
 }
 
 // try takes the first candidate the job may still send to the accounts.
@@ -86,6 +88,13 @@ func (p *pass) try(ctx context.Context, j keep.Job, t *core.Title, d decision, w
 		// Never reached (Resume.afterSearch): a pick without its row waits.
 		r.Verdict = runner.Retry
 		return r, false
+	}
+	unread := func(err error) runner.Result {
+		r.Verdict, r.Err, r.Found = runner.AccountUnreadable, err, ""
+		return r
+	}
+	if i < 0 && w.left != nil && j.Adds < keep.MaxAdds {
+		return unread(w.left), false
 	}
 	if i < 0 && w.open != nil && j.Adds < keep.MaxAdds {
 		// The other title may stay stopped for long: try again as rarely as
@@ -136,7 +145,12 @@ func (p *pass) try(ctx context.Context, j keep.Job, t *core.Title, d decision, w
 	} else if c.Dead {
 		refused, accounts = true, nil // it could never be bound
 	}
+	var left error // accounts nobody waits for, which did not get to say
 	for _, a := range accounts {
+		if a.Left && !a.NoAdds {
+			left = errors.Join(left, fmt.Errorf("keep: the account %s cannot be read: %w", a.ProviderID, a.Err))
+			continue
+		}
 		if w.stopped[keep.OpenContent{ContentKey: rel.InfoHash, AccountFP: a.Fingerprint}] {
 			elsewhere = true
 			continue // before the add: it costs nothing and clears no shared note
@@ -222,6 +236,14 @@ func (p *pass) try(ctx context.Context, j keep.Job, t *core.Title, d decision, w
 		r.Verdict, r.Err, r.Found = runner.Refused, nil, rel.ID
 		return r, !noted(j, r, now)
 	}
+	if left != nil {
+		// Another release may go to an account that can be read. This one is
+		// not refused: not every account was asked.
+		if w.left = left; refused && j.Reason != keep.ReasonPicked {
+			return r, true
+		}
+		return unread(left), false
+	}
 	if refused {
 		r.Attempts = slices.DeleteFunc(r.Attempts, refusal.Same)
 		r.Attempts = append(r.Attempts, refusal)
@@ -274,10 +296,8 @@ func (p *pass) ownAdd(ctx context.Context, j keep.Job, o keep.Dispatch, prior Re
 	if err != nil || t == nil || t.Key != j.TitleKey || t.IsFutureRelease(now) {
 		return decision{}, false // Run reports it
 	}
-	if !p.loaded || len(p.reload) > 0 {
-		if p.load(ctx, now) != nil {
-			return decision{}, false
-		}
+	if p.load(ctx, now) != nil {
+		return decision{}, false
 	}
 	i := slices.IndexFunc(p.accounts, func(a debrid.KeepInventory) bool {
 		return a.ProviderID == o.ProviderID && a.Fingerprint == o.AccountFP && a.CredentialFP == o.CredentialFP
@@ -288,10 +308,11 @@ func (p *pass) ownAdd(ctx context.Context, j keep.Job, o keep.Dispatch, prior Re
 		return decision{}, false
 	}
 	a := p.accounts[i]
-	budget := probes{left: 2, prefix: sha256.New()}
+	ctx = debrid.WithKeepRequests(ctx, 4) // an item's state, and its files in two
+	budget := probes{prefix: sha256.New()}
 	for _, it := range a.Items[o.ContentKey] {
 		if it.ID == o.ItemID {
-			if state, err := p.itemState(ctx, a, o.ContentKey, it, &budget); err != nil || state != debrid.ObservedFinished {
+			if state, err := p.itemState(ctx, a, o.ContentKey, it, &budget); err != nil || budget.exhausted || state != debrid.ObservedFinished {
 				return decision{}, false
 			}
 		}
@@ -300,7 +321,7 @@ func (p *pass) ownAdd(ctx context.Context, j keep.Job, o keep.Dispatch, prior Re
 	// finished.
 	budget.candidate(rel, nil)
 	files, err := p.files(ctx, a, o.ContentKey, o.ItemID, &budget)
-	if err != nil || !current(p.accounts) {
+	if err != nil || budget.exhausted || !current(p.accounts) {
 		return decision{}, false
 	}
 	d := decision{uncached: true}

@@ -111,7 +111,7 @@ func TestKeepInventoryCredential(t *testing.T) {
 		return true
 	})
 	s := keepAll(f.service(nil, nil))
-	invs := s.KeepInventories(t.Context())
+	invs := readInventories(s, t.Context())
 	if len(invs) != 1 || invs[0].CredentialFP == "" || invs[0].CredentialFP != s.active()[0].accountFP() {
 		t.Fatalf("inventories %+v", invs)
 	}

@@ -528,7 +528,7 @@ func (s *Service) AcquireForKeep(ctx context.Context, providerID string, req Kee
 	t.class, t.purpose, t.sw, t.recheck, t.waiting, t.beforeSend = class, req.Purpose, &s.keepAdds, req.Recheck, e.playWaiting, s.keepBeforeSend
 	t.authorize, t.authorizeSelect = req.Authorize, req.AuthorizeSelect
 	t.closing = s.keepEntryClosing(providerID, e)
-	t.private, t.allow, t.content = base.Private, req.AllowDownload, req.Content
+	t.private, t.allow, t.content, t.known = base.Private, req.AllowDownload, req.Content, known
 	parent := ctx
 	// Once admitted, the ticket decides the lane: the add is Keep work for
 	// the life of the ticket, whatever the caller's context does later (a

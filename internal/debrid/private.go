@@ -90,16 +90,10 @@ func prepareAcquire(ctx context.Context, p Provider, req AcquireRequest, knownCa
 	}
 	if !knownCached {
 		id := ""
-		if keepSent(ctx) && keepFinds(p) {
-			if keepListsAtAdd(p) { // the others were searched before
-				found, err := keepFind(ctx, p, hash, "")
-				if err != nil {
-					return AcquireRequest{}, err
-				}
-				id = found.id
+		if !keepSent(ctx) || !keepFinds(p) { // whose item keepLook finds
+			if found, ferr := p.Find(ctx, hash); ferr == nil {
+				id = found
 			}
-		} else if found, ferr := p.Find(ctx, hash); ferr == nil {
-			id = found
 		}
 		if id != "" {
 			req.TorrentID = id

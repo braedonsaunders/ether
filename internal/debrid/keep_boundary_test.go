@@ -79,6 +79,8 @@ type keepAddingPlugin struct {
 	adds atomic.Int32
 }
 
+func (p *keepAddingPlugin) Kind() string { return "plugin:fixture" }
+
 func (p *keepAddingPlugin) CheckCached(context.Context, []string) (map[string]bool, error) {
 	return nil, ErrUnsupported
 }

@@ -463,6 +463,8 @@ type lifecyclePlugin struct {
 	gate    chan struct{}
 }
 
+func (p *lifecyclePlugin) Kind() string { return "plugin:fixture" }
+
 func (p *lifecyclePlugin) CheckCached(_ context.Context, hashes []string) (map[string]bool, error) {
 	if !p.f.cached.Load() {
 		return nil, ErrUnsupported

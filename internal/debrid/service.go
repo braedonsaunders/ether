@@ -489,6 +489,11 @@ func (s *Service) UpdateConfig(cfg config.Debrid) {
 		next = append(next, s.plugins[id])
 	}
 	sort.SliceStable(next, func(i, j int) bool { return next[i].config().Priority < next[j].config().Priority })
+	for _, e := range s.entries {
+		if e.api != nil && !slices.ContainsFunc(next, func(n *entry) bool { return n.api == e.api }) {
+			e.api.known.drop() // nobody asks for that account any more
+		}
+	}
 	s.cfg = cfg
 	s.entries = next
 }
@@ -2804,26 +2809,6 @@ func (s *Service) acquireOn(ctx context.Context, e *entry, base Payload, choose 
 		cacheOnlyBackground = true
 		lane.Shadow(lane.SiteAcquireCached, laneOf(ctx), lane.CachedAcquire, e.laneClass(), lane.Yes)
 	}
-	if torrentID == "" && keepSent(ctx) && keepFinds(e.p) {
-		// What can stop the add is asked before the account is read for it.
-		if err := s.keepReady(ctx, e); err != nil {
-			return Payload{}, err
-		}
-		// After an unanswered add the whole list is read instead (keepProgress).
-		if !remembered.needsReconciliation() && !e.api.keepUnanswered(hash) {
-			if e.config().Kind == config.DebridRealDebrid && cfg.RealDebridSkippedAddName(base.Release) != "" {
-				err := fmt.Errorf("%s: %w", displayName(e.config()), errAddNameSkipped)
-				keepNoteAnswer(ctx, err)
-				return Payload{}, err
-			}
-			found, err := s.keepLook(ctx, e, hash, "", base.Private)
-			if err != nil {
-				observe(err)
-				return Payload{}, err
-			}
-			torrentID = found.id
-		}
-	}
 	timedChoose := func(files []File) (File, error) {
 		start := time.Now()
 		defer func() { selectDuration += time.Since(start) }()
@@ -2845,6 +2830,31 @@ func (s *Service) acquireOn(ctx context.Context, e *entry, base Payload, choose 
 	if t := keepTicketOf(ctx); t != nil {
 		// One answer for the check before a send and the clean-up after it.
 		t.removes = func() bool { return req.enabledNow(s) }
+	}
+	// What can stop a Keep add is asked before the account is read for it.
+	keepMay := func() error {
+		if err := s.keepReady(ctx, e); err != nil {
+			return err
+		}
+		if e.config().Kind == config.DebridRealDebrid && cfg.RealDebridSkippedAddName(base.Release) != "" {
+			err := fmt.Errorf("%s: %w", displayName(e.config()), errAddNameSkipped)
+			keepNoteAnswer(ctx, err)
+			return err
+		}
+		return keepTicketOf(ctx).allowed()
+	}
+	// After an unanswered add the whole list is read instead (keepProgress).
+	look := torrentID == "" && keepSent(ctx) && keepFinds(e.p)
+	if look {
+		reconciles := remembered.needsReconciliation() || e.api.keepUnanswered(hash)
+		if reconciles {
+			if err := s.keepReady(ctx, e); err != nil {
+				return Payload{}, err
+			}
+		} else if err := keepMay(); err != nil {
+			return Payload{}, err
+		}
+		look = !reconciles
 	}
 	track := !download && !core.KeepWork(ctx) && (!yieldsToPlay(ctx) || forPlaybackTrial(ctx))
 	if trial, _ := ctx.Value(playTrialsKey{}).(*PlayTrials); track && trial != nil && trial.protect != nil {
@@ -2870,6 +2880,14 @@ func (s *Service) acquireOn(ctx context.Context, e *entry, base Payload, choose 
 			return Payload{}, perr
 		}
 		torrentID = req.TorrentID
+	}
+	if look {
+		found, err := s.keepLook(ctx, e, hash, "")
+		if err != nil {
+			observe(err)
+			return Payload{}, err
+		}
+		torrentID, req.TorrentID = found.id, found.id
 	}
 	if providerCredentialEcho(account.APIKey, torrentID) {
 		return Payload{}, errProviderCredentialEcho
@@ -3081,7 +3099,7 @@ func (s *Service) acquireOn(ctx context.Context, e *entry, base Payload, choose 
 		req.claims.setSite("readd")
 		reclaim := func() (string, func(), error) { return s.reclaimOrFind(ctx, e, hash, torrentID, err) }
 		if keepSent(ctx) && keepFinds(e.p) {
-			reclaim = func() (string, func(), error) { return s.keepReclaim(ctx, e, hash, torrentID, leftover, base.Private) }
+			reclaim = func() (string, func(), error) { return s.keepReclaim(ctx, e, hash, torrentID, leftover, keepMay) }
 		}
 		id, release, cerr := reclaim()
 		if cerr == nil {

@@ -18,27 +18,29 @@ import (
 // The pages stop where the earlier cut of the rows at the bound stopped them
 // (17 pages, 16,200 rows), so no account costs more list requests than it
 // did; the caller applies the bound to distinct ids after resolving repeats.
-func (p *torBox) keepTorrents(ctx context.Context) ([]keepListed[keepTBTorrent], error) {
+func (p *torBox) keepTorrents(ctx context.Context) (rows []keepListed[keepTBTorrent], reach keepReach, err error) {
 	const size, overlap = 1000, 50
 	const pages = rdListMaxRows/(size-overlap) + 1
 	q := url.Values{"bypass_cache": {"true"}, "files": {"false"}, "limit": {strconv.Itoa(size)}}
-	var rows []keepListed[keepTBTorrent]
 	for range 3 {
 		rows = nil
 		var unread error // a row it could not read, on any page
 		for offset, page := 0, 0; ; offset, page = offset+size-overlap, page+1 {
 			if page == pages {
-				return rows, ErrListIncomplete
+				reach.ended = true
+				return rows, reach, ErrListIncomplete
 			}
 			q.Set("offset", strconv.Itoa(offset))
+			ctx, whole := withKeepWhole(ctx)
 			data, err := p.do(ctx, apiRequest{method: http.MethodGet, path: "/torrents/mylist", query: q, strict: true})
 			if err != nil {
-				return rows, err
+				return rows, reach, err
 			}
 			read, err := keepListedRows(data, func(t *keepTBTorrent) bool { return t.Hash != "" })
 			if read == nil || len(read) > size {
-				return rows, ErrListIncomplete
+				return rows, reach, ErrListIncomplete
 			}
+			reach.newest = reach.newest || offset == 0 && whole.complete()
 			unread = cmp.Or(unread, err)
 			if offset != 0 {
 				if len(read) < overlap || !sameKeepPage(rows[offset:], read[:overlap]) {
@@ -48,11 +50,12 @@ func (p *torBox) keepTorrents(ctx context.Context) ([]keepListed[keepTBTorrent],
 			}
 			rows = append(rows, read...)
 			if len(rows) < offset+size {
-				return rows, unread
+				reach.ended = true
+				return rows, reach, unread
 			}
 		}
 	}
-	return rows, errKeepListChanged
+	return rows, reach, errKeepListChanged
 }
 
 func sameKeepPage(a, b []keepListed[keepTBTorrent]) bool {

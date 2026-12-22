@@ -57,7 +57,7 @@ func (s Sources) NewPass() runner.Step {
 
 func (s Sources) newPass() *pass {
 	invalid := s.Store == nil || s.Title == nil || s.Search == nil || s.RemovalStarted == nil || s.Add != nil && (s.Claim == nil || s.InstallID == "")
-	return &pass{invalid: invalid, Sources: s, results: make(map[request]decision), details: make(map[itemKey][]debrid.KeepFile)}
+	return &pass{invalid: invalid, Sources: s, results: make(map[request]decision), details: make(map[itemKey][]debrid.KeepFile), states: map[itemKey]debrid.ObservedState{}}
 }
 
 type request struct {
@@ -75,6 +75,7 @@ type pass struct {
 	results                  map[request]decision
 	details                  map[itemKey][]debrid.KeepFile
 	states                   map[itemKey]debrid.ObservedState // as the provider answered; per run
+	recalled                 map[string]map[string][]string   // Store.HeldItems for a run's releases
 	detailBytes, resultBytes int
 	// bound is the vault key of the hold the current picked job's title is
 	// bound to ("" otherwise), set by Run for every job: every path that
@@ -261,7 +262,7 @@ func (p *pass) Run(ctx context.Context, j keep.Job) (out runner.Result) {
 	if !current(p.accounts) {
 		*p = *p.newPass()
 	}
-	p.states = map[itemKey]debrid.ObservedState{}
+	clear(p.states)
 	p.own, p.unlisted = own, map[keep.OpenContent]bool{} // a new pass knows the job's own add too
 	// Picking the copy the title is bound to republishes that hold as it
 	// is (descriptor), on every path of this run.
@@ -547,7 +548,8 @@ func (p *pass) match(ctx context.Context, t *core.Title, profile string, prior R
 	var attempts []keep.Attempt
 	var issue error
 	var pending, missing, unverified bool
-	budget := probes{left: maxDetails, prefix: sha256.New()}
+	ctx = debrid.WithKeepRequests(ctx, maxDetails)
+	budget := probes{prefix: sha256.New()}
 	// A cursor is a performance hint, never authority to reuse a match.
 	// Reject it if the ordered candidates or account items have changed.
 	start := 0
@@ -572,20 +574,42 @@ func (p *pass) match(ctx context.Context, t *core.Title, profile string, prior R
 		}
 		return decision{result: r}
 	}
-	recalled := false
+	matched := func(d decision, r core.Release) decision {
+		if picked {
+			d.binding.BoundBy = keep.BoundByPick
+		} else {
+			chose(r, keep.ChoseHeld)
+		}
+		d.result = runner.Result{Verdict: runner.Matched, Attempts: append(attempts, keep.Attempt{ReleaseID: r.ID, Outcome: "matched", Content: r.TorrentInfoHash()})}
+		return d
+	}
+	ready := false
 	for i, r := range rows {
-		if r.Protocol == core.ProtocolTorrent && (!recalled || len(p.reload) > 0) {
-			if !p.loaded || len(p.reload) > 0 {
-				if err := p.load(ctx, now); err != nil {
-					return decision{result: runner.Result{Err: err}}
-				}
+		if r.Protocol == core.ProtocolTorrent && !ready {
+			err := p.load(ctx, now)
+			if err == nil {
+				err = p.recall(ctx, rows)
 			}
-			if err := p.recall(ctx, rows); err != nil {
+			if err != nil {
 				return decision{result: runner.Result{Err: err}}
 			}
-			recalled = true
+			// A copy of the best torrent that Ether knows of is bound without
+			// reading an account. Any other has to stand beside what the
+			// accounts show, or a restart would cost the owner quality.
+			best := func() (decision, bool) {
+				if prior.Prefix != "" {
+					return decision{}, false // it was looked at already
+				}
+				look := probes{prefix: sha256.New(), items: sha256.New()}
+				d, outcome, _ := p.torrent(ctx, t, r, &look, now)
+				return d, outcome == "matched"
+			}
+			if d, ok := p.read(ctx, best); ok {
+				return matched(d, r)
+			}
+			ready = true
 		}
-		budget.candidate(r, p.accounts)
+		budget.candidate(r, p)
 		if i < start {
 			continue
 		}
@@ -613,16 +637,10 @@ func (p *pass) match(ctx context.Context, t *core.Title, profile string, prior R
 		default:
 			continue
 		}
-		attempts = append(attempts, keep.Attempt{ReleaseID: r.ID, Outcome: outcome, Content: content})
 		if outcome == "matched" {
-			if picked {
-				d.binding.BoundBy = keep.BoundByPick
-			} else {
-				chose(r, keep.ChoseHeld)
-			}
-			d.result = runner.Result{Verdict: runner.Matched, Attempts: attempts}
-			return d
+			return matched(d, r)
 		}
+		attempts = append(attempts, keep.Attempt{ReleaseID: r.ID, Outcome: outcome, Content: content})
 		if outcome == "pending" {
 			pending = true
 		}
@@ -711,7 +729,12 @@ func (p *pass) changed(fp string) {
 	}
 }
 
+// load takes what Ether knows of the accounts, and again of one this pass
+// changed. No account is read for the first (read).
 func (p *pass) load(ctx context.Context, now time.Time) error {
+	if p.loaded && len(p.reload) == 0 {
+		return nil
+	}
 	if !p.loaded && p.Inventories != nil {
 		p.accounts = p.Inventories(ctx)
 		p.readAt = now
@@ -721,10 +744,12 @@ func (p *pass) load(ctx context.Context, now time.Time) error {
 			if a.Refresh == nil {
 				return debrid.ErrListIncomplete
 			}
-			a = a.Refresh(ctx)
-			p.accounts[i] = a
+			p.accounts[i] = a.Refresh(ctx)
 		}
-		if a.Files == nil && p.Add != nil && a.Err == nil {
+		if err := p.identify(ctx, &p.accounts[i]); err != nil {
+			return err
+		}
+		if a = p.accounts[i]; a.Files == nil && p.Add != nil && a.Err == nil {
 			return debrid.ErrListIncomplete
 		}
 	}
@@ -733,8 +758,45 @@ func (p *pass) load(ctx context.Context, now time.Time) error {
 	return nil
 }
 
-// recall adds the items Keep has bound for these releases that an account's
-// view does not show: a list can end before them. Each is asked for by its id.
+// identify names the user of an account that nobody has read since the start,
+// as Keep wrote it down for the same key.
+func (p *pass) identify(ctx context.Context, a *debrid.KeepInventory) (err error) {
+	if a.Fingerprint == "" && a.ProviderID != "" && a.CredentialFP != "" {
+		a.Fingerprint, err = p.Store.AccountIdentity(ctx, a.ProviderID, a.CredentialFP)
+	}
+	return err
+}
+
+// read reads the accounts that are due, each when its turn comes. Before each,
+// known is asked whether what is known already decides. One there is no time
+// left for keeps the title waiting; those read before it need no reading then.
+func (p *pass) read(ctx context.Context, known func() (decision, bool)) (decision, bool) {
+	for i, a := range p.accounts {
+		if !a.Due {
+			continue
+		}
+		if d, ok := known(); ok {
+			return d, true
+		}
+		if at, ok := ctx.Deadline(); ok && time.Until(at) < core.DebridProviderTimeout {
+			p.accounts[i].Err = context.DeadlineExceeded
+			continue
+		}
+		if a.Refresh == nil {
+			p.accounts[i].Err = debrid.ErrListIncomplete
+			continue
+		}
+		a = a.Refresh(ctx)
+		if err := p.identify(ctx, &a); err != nil {
+			a.Err = errors.Join(a.Err, err)
+		}
+		p.accounts[i] = a
+	}
+	return decision{}, false
+}
+
+// recall looks up the items Keep has bound for these releases: an account's
+// list can end before them. Each is asked for by its id.
 func (p *pass) recall(ctx context.Context, rows []core.Release) error {
 	var hashes []string
 	for _, r := range rows {
@@ -742,36 +804,34 @@ func (p *pass) recall(ctx context.Context, rows []core.Release) error {
 			hashes = append(hashes, h)
 		}
 	}
-	held, err := p.Store.HeldItems(ctx, hashes)
-	if err != nil {
-		return err
-	}
-	for i := range p.accounts {
-		a := &p.accounts[i]
-		for hash, ids := range held[a.Fingerprint] {
-			for _, id := range ids {
-				if !a.Recalls || slices.ContainsFunc(a.Items[hash], func(it debrid.KeepItem) bool { return it.ID == id }) {
-					continue
-				}
-				if a.Items == nil {
-					a.Items = map[string][]debrid.KeepItem{}
-				}
-				a.Items[hash] = append(a.Items[hash], debrid.KeepItem{ID: id})
-			}
+	var err error
+	p.recalled, err = p.Store.HeldItems(ctx, hashes)
+	return err
+}
+
+// items are those a has of the torrent, by its list and by Keep's own record.
+func (p *pass) items(a debrid.KeepInventory, hash string) []debrid.KeepItem {
+	out := a.Items[hash]
+	for _, id := range p.recalled[a.Fingerprint][hash] {
+		if !slices.ContainsFunc(out, func(it debrid.KeepItem) bool { return it.ID == id }) {
+			out = append(slices.Clone(out), debrid.KeepItem{ID: id})
 		}
 	}
-	return nil
+	return out
 }
 
 type itemKey struct{ provider, fp, hash, id string }
+
+// probes goes through the items of the candidates one by one. Its position
+// counts those that were answered, and a later run goes on from there.
 type probes struct {
-	left, skip, position             int
+	skip, position                   int
 	exhausted, invalid, detailFailed bool
 	prefix, items                    hash.Hash
 	want                             string
 }
 
-func (b *probes) candidate(r core.Release, accounts []debrid.KeepInventory) {
+func (b *probes) candidate(r core.Release, p *pass) {
 	b.position = 0
 	// Bind even a skipped release to all relevant inventory rows. Include
 	// empty lists, pending downloads and partial reads, not just detail hits.
@@ -779,11 +839,11 @@ func (b *probes) candidate(r core.Release, accounts []debrid.KeepInventory) {
 	enc := json.NewEncoder(b.prefix)
 	hash := r.TorrentInfoHash()
 	_ = enc.Encode([]string{r.IndexerID, r.ID, r.Protocol, hash, r.ContentID})
-	if r.Protocol == core.ProtocolTorrent {
-		for _, a := range accounts {
+	if r.Protocol == core.ProtocolTorrent && p != nil {
+		for _, a := range p.accounts {
 			_ = enc.Encode([]string{a.ProviderID, a.Fingerprint})
 			_ = enc.Encode(a.Err != nil || a.Uncertain[hash])
-			_ = enc.Encode(a.Items[hash])
+			_ = enc.Encode(p.items(a, hash))
 		}
 	}
 }
@@ -799,21 +859,25 @@ func (b *probes) digest() string {
 	return hex.EncodeToString(data)
 }
 
-// itemState is the state of a listed item. The list may be hours old: one that
-// had not finished is asked for by its id, once in a run and within its budget.
+// itemState is the state of an item as the provider says in this run. The list
+// may be hours old, so each item is asked for by its id. A finished one whose
+// files are not read yet is not: the read of its files answers for it.
 func (p *pass) itemState(ctx context.Context, a debrid.KeepInventory, hash string, it debrid.KeepItem, b *probes) (debrid.ObservedState, error) {
 	state, key := it.State, itemKey{a.ProviderID, a.Fingerprint, hash, it.ID}
-	if state != debrid.ObservedFinished && a.State != nil {
+	if _, read := p.details[key]; a.State != nil && (state != debrid.ObservedFinished || read) {
 		var ok bool
 		if state, ok = p.states[key]; !ok {
-			if b.left == 0 {
+			l := a.State(ctx, hash, it.ID)
+			switch {
+			case errors.Is(l.Err, debrid.ErrKeepRequestsSpent):
 				b.exhausted = true
 				return state, nil
-			}
-			b.left--
-			var err error
-			if state, err = a.State(ctx, hash, it.ID); err != nil {
-				return state, err
+			case l.Err != nil:
+				return debrid.ObservedUnknown, l.Err
+			case l.Ended(hash):
+				state = debrid.ObservedFailed
+			default:
+				state = l.State
 			}
 			p.states[key] = state
 		}
@@ -840,17 +904,20 @@ func (p *pass) files(ctx context.Context, a debrid.KeepInventory, hash, id strin
 		b.position++
 		return f, nil
 	}
-	if b.left == 0 {
+	var f []debrid.KeepFile
+	err := error(debrid.ErrListIncomplete)
+	if a.Files != nil {
+		f, err = a.Files(ctx, hash, id)
+	}
+	if errors.Is(err, debrid.ErrKeepRequestsSpent) {
 		b.exhausted = true
 		return nil, nil
 	}
 	b.note(key)
 	b.position++
-	b.left--
-	if a.Files == nil {
-		return nil, debrid.ErrListIncomplete
+	if err == nil {
+		p.states[key] = debrid.ObservedFinished
 	}
-	f, err := a.Files(ctx, hash, id)
 	if err == nil && len(p.details) < 1024 {
 		size := 0
 		for _, file := range f {
@@ -882,18 +949,26 @@ func (p *pass) torrent(ctx context.Context, t *core.Title, r core.Release, b *pr
 	var d decision
 	var payload []debrid.KeepFile
 	for _, a := range p.accounts {
+		// What keeps this account from being known keeps the title waiting,
+		// unless another account can take it and nobody waits for this one.
+		held := !(a.Left || a.NoAdds) || !slices.ContainsFunc(p.accounts, func(o debrid.KeepInventory) bool { return !o.Left && !o.NoAdds })
+		waits := func(err error) {
+			if held {
+				issue = errors.Join(issue, err)
+			}
+		}
 		if a.Err != nil {
-			issue = errors.Join(issue, a.Err)
+			waits(a.Err)
 		} else if a.Uncertain[hash] {
-			issue = errors.Join(issue, fmt.Errorf("keep: an account shows this release in an unknown state: %w", debrid.ErrListIncomplete))
+			waits(fmt.Errorf("keep: an account shows this release in an unknown state: %w", debrid.ErrListIncomplete))
 		}
 		if a.Fingerprint == "" || a.ProviderID == "" {
 			if issue == nil {
-				issue = debrid.ErrListIncomplete
+				waits(debrid.ErrListIncomplete)
 			}
 			continue
 		}
-		for _, it := range a.Items[hash] {
+		for _, it := range p.items(a, hash) {
 			if ctx.Err() != nil {
 				return decision{}, "unreadable", ctx.Err()
 			}
@@ -902,7 +977,7 @@ func (p *pass) torrent(ctx context.Context, t *core.Title, r core.Release, b *pr
 				if it.State, err = p.itemState(ctx, a, hash, it, b); b.exhausted {
 					break
 				}
-				issue = errors.Join(issue, err)
+				waits(err)
 				// An item waiting for its file selection is progress only for
 				// the open add that owns it. For anyone else it is not held
 				// and not downloading: the add path decides. A failed one
@@ -929,8 +1004,8 @@ func (p *pass) torrent(ctx context.Context, t *core.Title, r core.Release, b *pr
 				continue
 			}
 			if err != nil {
-				b.detailFailed = true
-				issue = errors.Join(issue, err)
+				b.detailFailed = b.detailFailed || held
+				waits(err)
 				continue
 			}
 			if d.addItem(t, r, a, it.ID, files, now) && len(d.routes) == 1 {

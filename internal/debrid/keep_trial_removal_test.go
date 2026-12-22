@@ -44,8 +44,8 @@ func TestTrialReadsRemovalOnce(t *testing.T) {
 			r, err := s.AcquireForKeep(t.Context(), "account", keepAuthorized(KeepAdd{Purpose: KeepPurposeNew, Release: keepFilm()}))
 			flushClaims(t, s.claims)
 			s.Close()
-			if tc.listed && !listed {
-				t.Fatal("the account was not listed")
+			if tc.listed && listed != tc.before { // an add that may not leave reads nothing
+				t.Fatalf("listed %t", listed)
 			}
 			if (a.f.adds.Load() == 1) != tc.sent || (len(a.selects()) == 1) != tc.removed || (a.f.removes.Load() == 1) != tc.removed || KeepTrialStays(err) == tc.removed {
 				t.Fatalf("%d adds, selections %v, %d removed, receipt %+v, %v", a.f.adds.Load(), a.selects(), a.f.removes.Load(), r, err)

@@ -40,11 +40,11 @@ func TestKeepInventoryReadingHook(t *testing.T) {
 	s, _ := obsService(t, []string{"realdebrid"}, nil)
 	var seen []Observation
 	ctx := WithKeepReadings(t.Context(), obsClock, func(_ context.Context, o Observation) error { seen = append(seen, o); return nil })
-	inv := s.KeepInventories(ctx)[0]
+	inv := readInventories(s, ctx)[0]
 	inv.Refresh(ctx)
 	s.ObserveKeepAccounts(ctx, obsClock)
-	if len(seen) != 3 {
-		t.Fatal("missing listing or refresh")
+	if len(seen) != 2 { // the refresh takes the last reading
+		t.Fatal("missing listing, or one written down twice")
 	}
 	for _, o := range seen {
 		if !o.CanShowPresence() || o.AccountFP != inv.Fingerprint || o.CredentialFP != inv.CredentialFP {

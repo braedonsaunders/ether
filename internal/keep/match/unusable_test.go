@@ -81,6 +81,9 @@ func TestFollowedAddUnusableContent(t *testing.T) {
 			if adds != 1 || len(open) != 1 || open[0].State != keep.DispatchPending {
 				t.Fatalf("followed add: sent %d, open %+v", adds, open)
 			}
+			if open[0].ItemID != "" {
+				claimed(t, svc, open[0])
+			}
 			promoted.Store(true)
 			if tc.gone {
 				s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return rankedRows(3)[1:], nil }

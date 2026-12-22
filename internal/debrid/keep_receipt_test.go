@@ -606,6 +606,8 @@ type cancellingPlugin struct {
 	err    error
 }
 
+func (p *cancellingPlugin) Kind() string { return "plugin:fixture" }
+
 func (p *cancellingPlugin) CheckCached(context.Context, []string) (map[string]bool, error) {
 	return nil, ErrUnsupported
 }

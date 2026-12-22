@@ -37,10 +37,11 @@ func TestKeepReadOnly(t *testing.T) {
 		return &http.Response{StatusCode: 200, Header: h, Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
 	})}
 	e := newEntry(config.DebridProvider{Enabled: true, Kind: config.DebridRealDebrid, ID: "rd"}, 4)
-	e.p = newRealDebrid(testKey, opts)
+	rd := newRealDebrid(testKey, opts)
+	e.p, e.api = rd, rd.accountPace()
 	svc := &Service{entries: []*entry{e}, now: time.Now}
 	ctx := t.Context()
-	a := svc.KeepInventories(ctx)[0]
+	a := readInventories(svc, ctx)[0]
 	if a.Err != nil || a.Fingerprint == "" || len(a.Items[testHash]) != 2 || a.Items[testHash][0].State == ObservedFinished {
 		t.Fatal(a.Err, a.Items)
 	}
@@ -49,7 +50,8 @@ func TestKeepReadOnly(t *testing.T) {
 		t.Fatal(files, err)
 	}
 	user = ""
-	unknown := svc.KeepInventories(ctx)[0]
+	e.keepKnown().drop()
+	unknown := readInventories(svc, ctx)[0]
 	if unknown.Err == nil || unknown.Fingerprint != "" || len(unknown.Items) != 0 {
 		t.Fatal("anonymous snapshot")
 	}
@@ -147,7 +149,7 @@ func TestKeepSkipsUnlistedAdaptersBeforeAccountRead(t *testing.T) {
 	db := newEntry(config.DebridProvider{Enabled: true, Kind: config.DebridDebridge, ID: "db"}, 4)
 	db.p = newDebridge(testKey, opts)
 	svc := &Service{entries: []*entry{e, db}, now: time.Now}
-	if accounts := svc.KeepInventories(t.Context()); called || len(accounts) != 0 {
+	if accounts := readInventories(svc, t.Context()); called || len(accounts) != 0 {
 		t.Fatal("nonbinding account included", called, len(accounts))
 	}
 }

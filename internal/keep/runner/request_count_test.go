@@ -34,7 +34,11 @@ type countedAccount struct {
 	rows []string // hashes, oldest first; the id is the place + 1000
 	seen map[string]int
 	at   time.Time
-	lose int // the add whose answer is lost, counted from 1
+	sent map[string]int // adds of each hash
+	// The answer to this add is lost, and Ether dies waiting for it: lose is
+	// counted from 1, die ends the process.
+	lose int
+	die  context.CancelFunc
 }
 
 // files are the names in every torrent, as a JSON list of what each makes of
@@ -71,12 +75,6 @@ func (a *countedAccount) row(id int) string {
 		return fmt.Sprintf(`{"requestId":"%d","originalLink":"magnet:?xt=urn:btih:%s","status":"downloaded"}`, id, hash)
 	}
 	return fmt.Sprintf(`{"id":%d,"hash":%q,"download_state":"cached","download_present":true,"download_finished":true,"files":%s}`, id, hash, a.files(`{"id":%[2]d,"name":"%[1]s","size":2000000000}`))
-}
-
-func (a *countedAccount) count(class string) int {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	return a.seen[class]
 }
 
 // page is part of the list, newest first.
@@ -169,8 +167,12 @@ func (a *countedAccount) RoundTrip(r *http.Request) (*http.Response, error) {
 		code, body = 404, "{}"
 	}
 	a.seen[class]++
-	if class == "add" && a.seen[class] == a.lose {
-		return nil, errors.New("connection reset")
+	if class == "add" {
+		a.sent[hash]++
+		if a.seen[class] == a.lose {
+			a.die()
+			return nil, errors.New("connection reset")
+		}
 	}
 	a.seen["requests"]++
 	return &http.Response{Request: r, StatusCode: code, Header: h, Body: io.NopCloser(strings.NewReader(body))}, nil
@@ -184,7 +186,18 @@ func (a *countedAccount) RoundTrip(r *http.Request) (*http.Response, error) {
 // lost is not sent again.
 func TestRequestsForManyAdds(t *testing.T) {
 	const held, titles = 1241, 120
-	for _, kind := range []string{config.DebridRealDebrid, config.DebridAllDebrid, config.DebridTorBox, config.DebridOffcloud} {
+	// A few more than it takes: requests with one title in a torrent and with
+	// two, and whole readings, by their rows, without a restart.
+	limits := map[string]struct {
+		requests [2]int
+		whole    int
+	}{
+		config.DebridRealDebrid: {[2]int{500, 315}, 3},
+		config.DebridAllDebrid:  {[2]int{735, 495}, 0}, // and one for each add
+		config.DebridTorBox:     {[2]int{507, 327}, 5},
+		config.DebridOffcloud:   {[2]int{625, 447}, 5},
+	}
+	for kind, limit := range limits {
 		for _, tc := range []struct {
 			restart, lost bool // an answer to an add is lost, and the process with it
 			share         int  // titles in one torrent
@@ -196,7 +209,7 @@ func TestRequestsForManyAdds(t *testing.T) {
 					key, name, file = func(i int) core.RatingKey { return core.EpisodeKey(int64(i/2+1), 1, i%2+1) }, "Show.S01.1080p", "Show"
 				}
 				ctx := t.Context()
-				a := &countedAccount{kind: kind, pack: tc.share == 2, seen: map[string]int{}, at: time.UnixMilli(1_900_000_000_000)}
+				a := &countedAccount{kind: kind, pack: tc.share == 2, seen: map[string]int{}, sent: map[string]int{}, at: time.UnixMilli(1_900_000_000_000)}
 				for i := range held {
 					a.add(fmt.Sprintf("%040x", 1<<30+i))
 				}
@@ -208,9 +221,11 @@ func TestRequestsForManyAdds(t *testing.T) {
 				st.SetDatabaseClock(func(context.Context) (time.Time, error) { return a.now(), nil })
 				v, err := vault.Open(ctx, vault.Options{Dir: t.TempDir(), DB: db})
 				check(t, err)
+				keeps := make([]int64, titles)
 				for i := range titles {
 					k, err := st.Add(ctx, keep.Keep{TitleKey: key(i), Profile: "HD"}, keep.Reason{Reason: "owner", Source: "1"})
 					check(t, err)
+					keeps[i] = k.ID
 					_, err = st.AddJob(ctx, keep.Job{KeepID: k.ID, Kind: keep.JobAdd})
 					check(t, err)
 				}
@@ -252,10 +267,16 @@ func TestRequestsForManyAdds(t *testing.T) {
 				}
 				r, began, turns, open := start(), a.now(), 0, titles
 				for ; open > 0 && turns < 2000; turns++ {
-					check(t, runner.TurnOnce(ctx, r, "node"))
+					life, die := context.WithCancel(ctx)
+					a.die = die
+					err := runner.TurnOnce(life, r, "node")
+					died := life.Err() != nil
+					if die(); !died {
+						check(t, err)
+					}
 					var due int64
 					check(t, db.QueryRowContext(ctx, `SELECT COUNT(*),COALESCE(MIN(due_at),0) FROM keep_jobs WHERE status<>'done'`).Scan(&open, &due))
-					if restart && (a.lose == 0 && open <= titles/2 || a.lose != 0 && a.count("add") >= a.lose) {
+					if died || restart && a.lose == 0 && open <= titles/2 {
 						r, restart = start(), false
 					}
 					if at := time.UnixMilli(due); at.After(a.now()) {
@@ -271,14 +292,33 @@ func TestRequestsForManyAdds(t *testing.T) {
 					_ = db.QueryRowContext(ctx, `SELECT status||' '||outcome||' '||reason FROM keep_jobs WHERE status<>'done' LIMIT 1`).Scan(&out)
 					t.Errorf("%d titles are open (%s), %d adds, want %d", open, out, a.seen["add"], adds)
 				}
-				most := 7 // whole readings, by their rows
+				for hash, n := range a.sent {
+					if n != 1 {
+						t.Errorf("%s was added %d times", hash, n)
+					}
+				}
+				for i, id := range keeps {
+					want := "Film.mkv"
+					if a.pack {
+						want = fmt.Sprintf("Show.S01E%02d.mkv", i%2+1)
+					}
+					b, err := st.Bindings(ctx, id)
+					check(t, err)
+					if len(b) != 1 || b[0].FilePath != want {
+						t.Errorf("title %d is bound to %+v, want %s", i, b, want)
+					}
+				}
+				most := limit.whole
 				if kind == config.DebridAllDebrid {
 					most += adds
+				}
+				if tc.restart {
+					most++
 				}
 				if tc.lost {
 					most += 2 // to settle the add whose answer was lost
 				}
-				if a.seen["rows"] > most*(held+titles) || a.seen["requests"] > 7*titles {
+				if a.seen["rows"] > most*(held+titles) || a.seen["requests"] > limit.requests[tc.share-1] {
 					t.Errorf("%d requests, %d rows", a.seen["requests"], a.seen["rows"])
 				}
 			})

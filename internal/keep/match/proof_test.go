@@ -126,6 +126,7 @@ func TestRewriteKeepsProofs(t *testing.T) {
 				job := keep.Job{Kind: keep.JobAdd}
 				if via == added {
 					job = keep.Job{KeepID: keeps[2], TitleKey: title(2).Key, Kind: keep.JobRetry, Reason: keep.ReasonPicked, ResumeRelease: privatePick(row)}
+					a.State = goneState
 					s.Add = func(ctx context.Context, id string, q debrid.KeepAdd) (debrid.KeepReceipt, error) {
 						check(t, authorize(ctx, id, q))
 						return debrid.KeepReceipt{Sent: true, Outcome: debrid.KeepReady, ItemID: "item", ClaimID: "claim", Origin: "created", Proof: "strong"}, nil
