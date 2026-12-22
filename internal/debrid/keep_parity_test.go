@@ -432,8 +432,10 @@ func runParity(t *testing.T, row parityRow, before bool, keepAdd func(context.Co
 			// The item is listed once, then gone from the listing.
 			if !listedOnce {
 				listedOnce = true
+				w.Header().Set("X-Total-Count", "1")
 				fmt.Fprintf(w, `[{"id":"77","hash":"%s","status":"waiting_files_selection"}]`, f.cur())
 			} else {
+				w.Header().Set("X-Total-Count", "0")
 				fmt.Fprint(w, "[]")
 			}
 		case row.special != "" && r.URL.Path == "/torrents/selectFiles/77":
@@ -638,6 +640,11 @@ func TestKeepAddMatchesBase(t *testing.T) {
 			}
 			w = parityCleanupTrace(t, row, w, want)
 			got := runParity(t, row, false, parityKeepAdd)
+			parityOneSearch(t, row, got)
+			if row.kind == "alldebrid" && row.listed {
+				w, got = parityListedState(w), parityListedState(got)
+			}
+			w, got = parityWithoutLists(w), parityWithoutLists(got)
 			if refused := parityDeviations[row.name()]; refused != "" {
 				checkDeviation(t, got, w, refused)
 				return
@@ -668,6 +675,54 @@ func TestKeepAddMatchesBase(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// parityList reports a read of the account's listing. Keep searches it once
+// and with its own readers (keepFind), where the base asked Play's lists, so
+// these reads are checked on their own (parityOneSearch).
+func parityList(st parityStep) bool {
+	return strings.HasPrefix(st.Request, "GET /torrents?") || strings.HasPrefix(st.Request, "GET /cloud/history?") ||
+		st.Request == "GET /v4.1/magnet/status?"
+}
+
+func parityWithoutLists(tr parityTrace) parityTrace {
+	tr.Steps = slices.DeleteFunc(slices.Clone(tr.Steps), parityList)
+	return tr
+}
+
+// parityListedState is the first add of a trace, without the read of the state
+// of an AllDebrid item that the upload's listing already gave.
+func parityListedState(tr parityTrace) parityTrace {
+	if i := slices.IndexFunc(tr.Steps, func(st parityStep) bool { return st.Request == "add returned" }); i >= 0 {
+		tr.Steps = tr.Steps[:i+1]
+	}
+	tr.Steps = slices.DeleteFunc(slices.Clone(tr.Steps), func(st parityStep) bool { return st.Request == "GET /v4.1/magnet/status?id=77" })
+	return tr
+}
+
+// parityOneSearch: the account is listed at most once before an add.
+func parityOneSearch(t *testing.T, row parityRow, got parityTrace) {
+	t.Helper()
+	lists := 0
+	if row.budget {
+		lists-- // the test's own read
+	}
+	for _, st := range got.Steps {
+		switch {
+		case parityList(st):
+			lists++
+		case strings.Contains(st.Request, "/addMagnet"), strings.Contains(st.Request, "/addTorrent"),
+			strings.Contains(st.Request, "/magnet/upload"), strings.HasPrefix(st.Request, "POST /cloud?"):
+			if lists > 1 {
+				t.Errorf("the account was listed %d times before one add", lists)
+			}
+			lists = 0
+		case st.Request == "add returned":
+			if lists = 0; row.budget {
+				lists--
+			}
+		}
 	}
 }
 

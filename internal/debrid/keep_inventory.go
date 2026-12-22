@@ -141,17 +141,18 @@ func (o *Observation) list(ctx context.Context, p Provider) error {
 // read keeps its place, so the pages still add up.
 func (p *realDebrid) keepListRows(ctx context.Context, r apiRequest) ([]rdListItem, error) {
 	var body json.RawMessage
+	r.strict = true
 	if err := p.do(ctx, r, &body); err != nil {
 		return nil, err
 	}
-	rows, _ := keepListedRows(body, func(r *rdListItem) bool { return strings.TrimSpace(r.ID) != "" && r.Hash != "" })
+	rows, _ := keepListedRows(body, func(r *rdListItem) bool { return r.Hash != "" })
 	if rows == nil && len(body) != 0 { // a 204 has no body
 		return nil, ErrListIncomplete
 	}
 	page := make([]rdListItem, len(rows))
 	for i, l := range rows {
 		page[i] = l.Row
-		page[i].unread = l.Row.ID == ""
+		page[i].unread = strings.TrimSpace(l.Row.ID) == ""
 		page[i].odd = l.State == ObservedUnknown
 	}
 	return page, nil
@@ -206,7 +207,7 @@ func (o *Observation) walk(ctx context.Context, p Provider) error {
 		o.Rows = append(o.Rows, ObservedItem{kind, id, hash, state})
 		seen[key] = len(o.Rows)
 	}
-	get := apiRequest{method: http.MethodGet}
+	get := apiRequest{method: http.MethodGet, strict: true}
 	switch p := p.(type) {
 	case *realDebrid:
 		rows, _, err := p.listPages(ctx, true, p.keepListRows)

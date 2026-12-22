@@ -69,6 +69,16 @@ func keepLinked(ctx context.Context, err error) error {
 	return err
 }
 
+// keepEnded marks the end of an item a Keep add works on in a state the
+// provider calls final. A remembered item that ended does not block the
+// release (acquireOn).
+func keepEnded(ctx context.Context, err error) error {
+	if keepSent(ctx) {
+		return fmt.Errorf("%w: %w", errKeepItemFailed, err)
+	}
+	return err
+}
+
 // keepUndecided reports a Keep add's failure that says nothing about its
 // item, which then stays on the account.
 func keepUndecided(ctx context.Context, err error) bool {
@@ -183,48 +193,6 @@ func (p *torBox) addedTorrent(ctx context.Context, id, hash string) (t *tbTorren
 	return t, failed, nil
 }
 
-// keepDuplicate finds the torrent TorBox called a duplicate of the add. A
-// failed one is the answer only from the whole list: the live one may be in
-// the part that could not be read.
-func (p *torBox) keepDuplicate(ctx context.Context, hash string) (string, int, error) {
-	at := p.opts.Now()
-	rows, err := p.keepTorrents(ctx)
-	if err != nil && !errors.Is(err, ErrListIncomplete) {
-		return "", 0, err
-	}
-	held := make([]string, 0, len(rows))
-	found, rank, active := "", 0, 0
-	for _, r := range rows {
-		held = append(held, r.Row.Hash)
-		if r.Row.Active {
-			active++
-		}
-		id := keepTBID(r.Row.ID)
-		if id == "" || !strings.EqualFold(r.Row.Hash, hash) {
-			continue
-		}
-		n := 2
-		switch r.State {
-		case ObservedFinished:
-			n = 1
-		case ObservedFailed:
-			if n = 3; err != nil {
-				continue
-			}
-		}
-		if found == "" || n < rank {
-			found, rank = id, n
-		}
-	}
-	if err == nil {
-		p.list.noteListing(at, held)
-	}
-	if found != "" {
-		return found, active, nil
-	}
-	return "", active, err
-}
-
 // keepQueuedDuplicate finds the duplicate in TorBox's queue.
 func (p *torBox) keepQueuedDuplicate(ctx context.Context, hash string) (string, bool, error) {
 	rows, err := p.keepQueue(ctx, apiRequest{method: http.MethodGet})
@@ -234,6 +202,19 @@ func (p *torBox) keepQueuedDuplicate(ctx context.Context, hash string) (string, 
 		}
 	}
 	return "", false, err
+}
+
+// keepDuplicate is findDuplicate for a Keep add: a usable torrent, else the
+// queue's entry, else a torrent that failed.
+func (p *torBox) keepDuplicate(ctx context.Context, hash string) (id, waiting string, active int, err error) {
+	found, err := keepFind(ctx, p, hash, "")
+	if err != nil || found.id != "" {
+		return found.id, "", found.active, err
+	}
+	if waiting, _, err = p.keepQueuedDuplicate(ctx, hash); err == nil && waiting == "" && len(found.failed) > 0 {
+		id = found.failed[0]
+	}
+	return id, waiting, found.active, err
 }
 
 // addedStatus reads the state of the cloud download an acquisition works on,

@@ -267,8 +267,8 @@ func (p *accountPacer) writeAnswer(ctx context.Context, key answerKey, a learned
 	// A Real-Debrid transport failure also writes a reconciliation answer.
 	// Do not let its ordinary six-hour lifetime outlast this Keep send.
 	if owner != nil && owner.cancelKeep != nil && a.needsReconciliation() {
-		if sent, ok := p.keepSends[owner.hash]; ok && a.expires.After(sent.Add(keepSendWindow)) {
-			a.expires = sent.Add(keepSendWindow)
+		if sent, ok := p.keepSends[owner.hash]; ok && a.expires.After(sent.at.Add(keepSendWindow)) {
+			a.expires = sent.at.Add(keepSendWindow)
 		}
 	}
 	p.cacheAnswerLocked(key, a, now)
@@ -341,9 +341,15 @@ const keepSendLimit = 256
 
 // The caller holds p.mu. Never evict live evidence to admit a new add.
 func (p *accountPacer) pruneKeepSends(now time.Time) {
-	maps.DeleteFunc(p.keepSends, func(_ string, at time.Time) bool {
-		return !now.Before(at.Add(keepSendWindow))
+	maps.DeleteFunc(p.keepSends, func(_ string, sent keepSend) bool {
+		return !now.Before(sent.at.Add(keepSendWindow))
 	})
+}
+
+// keepSend is a Keep add that left and is not settled.
+type keepSend struct {
+	at    time.Time
+	older []string // the hash's failed items from before it (hashOwner.older)
 }
 
 type hashOwnerKey struct{}
@@ -363,6 +369,9 @@ type hashOwner struct {
 	// (Torrin's "job not complete"); keepAddRejected keeps the record.
 	mayHoldItem bool
 	sentAt      time.Time // when the send left (keepSends), under p.mu
+	// older are the items of the hash that were on the account in a final
+	// failed state before a Keep add: none of them is that add's.
+	older []string
 }
 
 // holds reports that o still owns its hash on the account.
@@ -383,7 +392,7 @@ func (o *hashOwner) beginDispatch() error {
 	}
 	if o.cancelKeep != nil {
 		if o.p.keepSends == nil {
-			o.p.keepSends = make(map[string]time.Time)
+			o.p.keepSends = make(map[string]keepSend)
 		}
 		now := o.p.clock()
 		if len(o.p.keepSends) >= keepSendLimit {
@@ -392,7 +401,7 @@ func (o *hashOwner) beginDispatch() error {
 				return core.ErrBudgetExhausted
 			}
 		}
-		o.p.keepSends[o.hash] = now
+		o.p.keepSends[o.hash] = keepSend{now, o.older}
 		o.sent = true
 		o.sentAt = now
 	}
@@ -413,7 +422,8 @@ func (o *hashOwner) confirmed() bool {
 
 func (o *hashOwner) reconcile(ctx context.Context, req *AcquireRequest) error {
 	o.p.mu.Lock()
-	since, sent := o.p.keepSends[o.hash]
+	last, sent := o.p.keepSends[o.hash]
+	since := last.at
 	o.p.mu.Unlock()
 	if !sent && (!clusterGuard(ctx).reconciling() || o.handedBack(ctx)) {
 		return nil
@@ -432,7 +442,25 @@ func (o *hashOwner) reconcile(ctx context.Context, req *AcquireRequest) error {
 	if req.TorrentID == "" {
 		var id string
 		var err error
-		switch provider := req.provider.(type) {
+		provider, keep := req.provider, keepSent(ctx)
+		if keep && keepFinds(provider) {
+			// The search made before this add is the account's answer here
+			// too. A failed item it showed before the send is not the send's.
+			found, older := req.search.found, last.older
+			if !req.search.done {
+				found, err = keepFind(ctx, provider, o.hash, "")
+			} else if req.search.at.Before(since) {
+				older = found.failed
+			}
+			if err == nil {
+				id, err = keepSentItem(ctx, provider, o.hash, found, older)
+			}
+			if rd, ok := provider.(*realDebrid); ok {
+				id, err = rd.reconciled(ctx, o.hash, id, err)
+			}
+			provider = nil
+		}
+		switch provider := provider.(type) {
 		case *realDebrid:
 			if since.IsZero() {
 				since = time.Unix(0, 0)
@@ -506,10 +534,10 @@ func (p *accountPacer) lockHash(ctx context.Context, hash string) (context.Conte
 		!yieldsToPlay(ctx) && !clusterGuard(ctx).reconciling()
 	for {
 		p.mu.Lock()
-		if at, ok := p.keepSends[hash]; ok {
+		if sent, ok := p.keepSends[hash]; ok {
 			// A newly won bare claim means another node settled the
 			// previous send. A failed claim write gives no such proof.
-			if g := clusterGuard(ctx); (g != nil && g.fresh) || !p.clock().Before(at.Add(keepSendWindow)) {
+			if g := clusterGuard(ctx); (g != nil && g.fresh) || !p.clock().Before(sent.at.Add(keepSendWindow)) {
 				delete(p.keepSends, hash)
 			}
 		}
@@ -577,6 +605,7 @@ func (p *accountPacer) acquireUnderHash(ctx context.Context, req AcquireRequest,
 	if err := owner.reconcile(ctx, &req); err != nil {
 		return nil, err
 	}
+	owner.older = req.search.older()
 	got, err := acquire(ctx, req)
 	keepNoteResult(ctx, got, err) // before a takeover below drops it
 	if owner.cancelKeep != nil {
@@ -698,6 +727,8 @@ func (p *accountPacer) acquireLocked(ctx context.Context, req AcquireRequest, no
 		if a.verdict != answerCached || a.torrentID != got.TorrentID || !slices.Equal(a.files, files) || a.expires.Sub(at) <= time.Hour {
 			p.writeAnswer(ctx, key, learnedAnswer{verdict: answerCached, torrentID: got.TorrentID, files: files}, at)
 		}
+	case errors.Is(err, errKeepItemFailed) && req.TorrentID != "" && req.TorrentID == a.torrentID:
+		p.writeAnswer(ctx, key, learnedAnswer{}, now())
 	case keepRefusedHere(ctx, err):
 		// A Keep refusal is remembered by Keep alone (keep_refusals.go).
 	case errors.Is(err, ErrBlockedFile) && chosen.ID != "":

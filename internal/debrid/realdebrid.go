@@ -635,35 +635,48 @@ var errRDAddBlockedRecorded = fmt.Errorf("real-debrid: recorded add decline: %w"
 var errRDAddUnconfirmed = fmt.Errorf("real-debrid: torrent add could not be confirmed: %w", core.ErrSourceUnavailable)
 var errRDAddPaused = fmt.Errorf("real-debrid: adds may be temporarily paused for this account: %w", ErrTransient)
 
-// reconcileAdd bypasses the list snapshot and considers pending torrents as
-// well as downloaded ones; both can be the result of a committed POST. A
-// later pass (since set, the time the add was left unconfirmed) also looks
-// in a whole list read after since when the account holds more than the
-// recent page; a whole list that cannot be read is an error.
-func (p *realDebrid) reconcileAdd(ctx context.Context, hash string, since time.Time) (string, error) {
+// findUnconfirmed is reconcileAdd's read of the account for Play.
+func (p *realDebrid) findUnconfirmed(ctx context.Context, hash string, since time.Time) (id string, err error) {
 	var reply apiReply
-	read := p.listRows
-	if keepSent(ctx) {
-		read = p.keepListRows
-	}
-	items, err := read(ctx, apiRequest{method: http.MethodGet, path: "/torrents", query: url.Values{"limit": {"100"}}, reply: &reply})
+	items, err := p.listRows(ctx, apiRequest{method: http.MethodGet, path: "/torrents", query: url.Values{"limit": {"100"}}, reply: &reply})
 	if err != nil {
 		return "", err
 	}
 	if p.listHasCredentialEcho(items) {
 		return "", errProviderCredentialEcho
 	}
-	id := ""
 	for _, it := range items {
 		if strings.TrimSpace(it.ID) != "" && strings.EqualFold(it.Hash, hash) {
-			id = it.ID
-			break
+			return it.ID, nil
 		}
 	}
-	if id == "" && !since.IsZero() && rdMore(items, reply) && fullListRead(ctx, lane.SiteRDFindSince) {
-		if id, err = p.list.findSince(ctx, p.opts.Now, hash, since, p.loadAll); err != nil {
-			return "", err
+	if !since.IsZero() && rdMore(items, reply) && fullListRead(ctx, lane.SiteRDFindSince) {
+		return p.list.findSince(ctx, p.opts.Now, hash, since, p.loadAll)
+	}
+	return "", nil
+}
+
+// reconcileAdd bypasses the list snapshot and considers pending torrents as
+// well as downloaded ones; both can be the result of a committed POST. A
+// later pass (since set, the time the add was left unconfirmed) also looks
+// in a whole list read after since when the account holds more than the
+// recent page; a whole list that cannot be read is an error.
+func (p *realDebrid) reconcileAdd(ctx context.Context, hash string, since time.Time) (id string, err error) {
+	if keepSent(ctx) {
+		found, ferr := keepFind(ctx, p, hash, "")
+		if err = ferr; err == nil {
+			id, err = keepSentItem(ctx, p, hash, found, keepOlder(ctx))
 		}
+	} else {
+		id, err = p.findUnconfirmed(ctx, hash, since)
+	}
+	return p.reconciled(ctx, hash, id, err)
+}
+
+// reconciled remembers the item an unconfirmed add ended on.
+func (p *realDebrid) reconciled(ctx context.Context, hash, id string, err error) (string, error) {
+	if err != nil {
+		return "", err
 	}
 	if providerCredentialEcho(p.key, id) {
 		return "", errProviderCredentialEcho
@@ -944,7 +957,7 @@ func (p *realDebrid) acquire(ctx context.Context, req AcquireRequest) (_ *Acquir
 	case "magnet_error", "error", "virus", "dead":
 		logProviderResponse(ctx, p.key, http.StatusOK, info.Status, "torrent ended in "+info.Status)
 		cleanup(reasonFailedTrial)
-		return nil, fmt.Errorf("real-debrid: torrent %s: %w", info.Status, core.ErrNotCached)
+		return nil, keepEnded(ctx, fmt.Errorf("real-debrid: torrent %s: %w", info.Status, core.ErrNotCached))
 	default: // queued, downloading, compressing, uploading: not cached
 		err := fmt.Errorf("real-debrid: torrent is %s: %w", info.Status, core.ErrNotCached)
 		if req.CachedOnly && cleanup(reasonUncachedTrial) {

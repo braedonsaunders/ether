@@ -112,7 +112,7 @@ func keepJSONAbsent(raw json.RawMessage) bool {
 // the listing can call finished is not lost to a progress written as 100.0
 // or a field Keep does not read.
 func (p *debridLink) keepTorrent(ctx context.Context, id string) (*keepListed[keepDLRow], error) {
-	data, err := p.do(ctx, apiRequest{method: http.MethodGet, path: "/seedbox/list", query: url.Values{"ids": {id}}})
+	data, err := p.do(ctx, apiRequest{method: http.MethodGet, path: "/seedbox/list", query: url.Values{"ids": {id}}, strict: true})
 	if err != nil {
 		return nil, err
 	}
@@ -146,7 +146,7 @@ type keepRDInfo struct {
 // keepInfo reads torrent id for Keep: Play's readInfo asks the same.
 func (p *realDebrid) keepInfo(ctx context.Context, id string, reply *apiReply) (*keepListed[keepRDInfo], error) {
 	var body json.RawMessage
-	if err := p.send(ctx, apiRequest{method: http.MethodGet, path: "/torrents/info/" + url.PathEscape(id), reply: reply}, &body); err != nil {
+	if err := p.send(ctx, apiRequest{method: http.MethodGet, path: "/torrents/info/" + url.PathEscape(id), reply: reply, strict: true}, &body); err != nil {
 		return nil, err
 	}
 	return keepOne(body, func(r *keepRDInfo) bool { return r.ID != "" && r.ID == id && r.Hash != "" })
@@ -159,7 +159,7 @@ func (p *torrin) keepJob(ctx context.Context, id string, reply *apiReply) (*keep
 		return nil, errKeepLookupID
 	}
 	var body json.RawMessage
-	if _, err := p.do(ctx, apiRequest{method: http.MethodGet, path: path, reply: reply}, &body); err != nil {
+	if _, err := p.do(ctx, apiRequest{method: http.MethodGet, path: path, reply: reply, strict: true}, &body); err != nil {
 		return nil, err
 	}
 	return keepOne(body, func(j *torrinJob) bool { return j.ID == id })
@@ -188,7 +188,7 @@ func keepADUpload(data json.RawMessage) ([]adMagnet, error) {
 // keepMagnet reads magnet id for Keep: exactly one row, and that magnet's.
 // Play's status takes the first row of any answer.
 func (p *allDebrid) keepMagnet(ctx context.Context, id string, reply *apiReply) (*keepListed[adListed], error) {
-	data, err := p.do(ctx, apiRequest{method: http.MethodGet, path: "/v4.1/magnet/status", query: url.Values{"id": {id}}, reply: reply})
+	data, err := p.do(ctx, apiRequest{method: http.MethodGet, path: "/v4.1/magnet/status", query: url.Values{"id": {id}}, reply: reply, strict: true})
 	if err != nil {
 		return nil, err
 	}
@@ -204,7 +204,7 @@ func (p *allDebrid) keepMagnet(ctx context.Context, id string, reply *apiReply) 
 // node it cannot read, or one nested past magnetFiles' depth, refuses the
 // list.
 func (p *allDebrid) keepMagnetFiles(ctx context.Context, id, expectedHash string, reply *apiReply) ([]File, error) {
-	data, err := p.do(ctx, apiRequest{method: http.MethodPost, path: "/v4/magnet/files", form: url.Values{"id[]": {id}}, reply: reply})
+	data, err := p.do(ctx, apiRequest{method: http.MethodPost, path: "/v4/magnet/files", form: url.Values{"id[]": {id}}, reply: reply, strict: true})
 	if err != nil {
 		return nil, err
 	}
@@ -233,7 +233,7 @@ func (p *allDebrid) keepMagnetFiles(ctx context.Context, id, expectedHash string
 
 // keepStatus accepts flat and nested status responses for the requested Offcloud item.
 func (p *offcloud) keepStatus(ctx context.Context, id string, reply *apiReply) (string, error) {
-	data, err := p.do(ctx, apiRequest{method: http.MethodPost, path: "/cloud/status", reply: reply}, map[string]string{"requestId": id})
+	data, err := p.do(ctx, apiRequest{method: http.MethodPost, path: "/cloud/status", reply: reply, strict: true}, map[string]string{"requestId": id})
 	if err != nil {
 		var named struct {
 			RequestID json.RawMessage `json:"requestId"`

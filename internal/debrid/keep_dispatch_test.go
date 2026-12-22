@@ -45,7 +45,7 @@ func (f *lifecycleAccount) evidence(s *Service, want time.Time) {
 	e := s.active()[0]
 	if s.db == nil {
 		e.api.mu.Lock()
-		at := e.api.keepSends[testHash]
+		at := e.api.keepSends[testHash].at
 		e.api.mu.Unlock()
 		if !at.Equal(want) {
 			t.Fatalf("local dispatch %v, want %v", at, want)

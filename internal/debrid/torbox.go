@@ -612,7 +612,12 @@ func (p *torBox) Acquire(ctx context.Context, req AcquireRequest) (_ *Acquired, 
 			// Only this collision needs a fresh account-wide hash lookup;
 			// never identify it by a similar title or delete the existing item.
 			var active int
-			id, active, err = p.findDuplicate(ctx, req.InfoHash)
+			var waiting string // Keep's: the queue is read with the account
+			if keepSent(ctx) {
+				id, waiting, active, err = p.keepDuplicate(ctx, req.InfoHash)
+			} else {
+				id, active, err = p.findDuplicate(ctx, req.InfoHash)
+			}
 			if id != "" && err == nil {
 				att.ack(claimAnswer{itemID: id, itemKind: itemTorrent, origin: originReconciled, proof: proofWeak,
 					evidence: map[string]string{"answer": "duplicate"}})
@@ -625,7 +630,7 @@ func (p *torBox) Acquire(ctx context.Context, req AcquireRequest) (_ *Acquired, 
 			if id == "" {
 				find := func() (string, bool, error) { return p.findQueued(ctx, "", req.InfoHash) }
 				if keepSent(ctx) {
-					find = func() (string, bool, error) { return p.keepQueuedDuplicate(ctx, req.InfoHash) }
+					find = func() (string, bool, error) { return waiting, waiting != "", nil }
 				}
 				qid, ok, qerr := find()
 				if qerr != nil {

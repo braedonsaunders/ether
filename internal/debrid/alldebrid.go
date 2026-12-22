@@ -324,6 +324,7 @@ type adHeld struct {
 	ids         map[string]bool
 	hashPresent bool
 	complete    bool
+	active      int // the account's magnets still moving, of any hash
 }
 
 // readHeld looks the hash up on the account in any state, bypassing the
@@ -334,7 +335,7 @@ type adHeld struct {
 // keepADHeld says which rows it has to read.
 func (p *allDebrid) readHeld(ctx context.Context, hash string, read func(context.Context, apiRequest) (json.RawMessage, error)) (held adHeld, err error) {
 	var reply apiReply
-	data, err := read(ctx, apiRequest{method: http.MethodGet, path: "/v4.1/magnet/status", maxResponseBytes: 32 << 20, reply: &reply})
+	data, err := read(ctx, apiRequest{method: http.MethodGet, path: "/v4.1/magnet/status", maxResponseBytes: 32 << 20, reply: &reply, strict: keepSent(ctx)})
 	if err != nil {
 		return held, err
 	}
@@ -353,13 +354,11 @@ func (p *allDebrid) readHeld(ctx context.Context, hash string, read func(context
 	listed := adMagnetArray(data)
 	held.complete = reply.status == http.StatusOK && listed && !unread && len(ms) <= 1000
 	held.ids = make(map[string]bool, len(ms))
-	defer func() {
-		if err == nil && held.live == "" && keepADActiveFull(ctx, ms) {
-			err = keepPacedUntil("alldebrid", p.opts.Now().Add(time.Minute))
-		}
-	}()
 	for _, magnet := range ms {
 		id := magnet.ID.String()
+		if classifyKeepRow(magnet) == ObservedTransfer {
+			held.active++
+		}
 		if held.ids[id] || !reKeepNumericID.MatchString(id) || magnet.Error != nil || magnet.StatusCode == nil || *magnet.StatusCode < 0 ||
 			!isInfoHashV1(strings.ToLower(magnet.Hash)) {
 			held.complete = false
@@ -369,7 +368,7 @@ func (p *allDebrid) readHeld(ctx context.Context, hash string, read func(context
 			continue
 		}
 		held.hashPresent = true
-		if keepSent(ctx) && (magnet.ID == "" || classifyKeepRow(magnet) == ObservedUnknown) {
+		if keepSent(ctx) && (!reKeepNumericID.MatchString(id) || classifyKeepRow(magnet) == ObservedUnknown) {
 			unread, held.complete = true, false
 			continue
 		}
@@ -419,6 +418,13 @@ func (p *allDebrid) upload(ctx context.Context, add apiRequest, hash string, can
 			held, readErr = p.readHeld(ctx, hash, read)
 			if readErr != nil || held.live != "" {
 				return nil, readErr
+			}
+			if keepSent(ctx) {
+				if held.active >= keepADActiveShare {
+					// Keep adds nothing that could take one of the rest.
+					return nil, keepPacedUntil("alldebrid", p.opts.Now().Add(time.Minute))
+				}
+				keepNoteOlder(ctx, held.failed)
 			}
 			if !canRemove || !held.complete || held.hashPresent || adBaselineFresh(baseline, p.opts.Now()) {
 				break
@@ -586,6 +592,9 @@ func (p *allDebrid) acquire(ctx context.Context, req AcquireRequest) (_ *Acquire
 		if errors.Is(err, errDuplicateTorrent) {
 			held, err = p.readHeld(ctx, req.InfoHash, p.do)
 			id, ready = held.live, held.ready
+			if err == nil && id == "" && keepSent(ctx) {
+				id, err = keepSentItem(ctx, p, req.InfoHash, keepFound{failed: held.failed}, keepOlder(ctx))
+			}
 			if err == nil && id == "" {
 				err = fmt.Errorf("alldebrid: torrent processing: %w", ErrPending)
 			}
@@ -604,6 +613,9 @@ func (p *allDebrid) acquire(ctx context.Context, req AcquireRequest) (_ *Acquire
 		}
 		if id == "" {
 			ms := adMagnets(data)
+			if keepSent(ctx) {
+				ms, _ = keepADUpload(data) // checked as it came (request)
+			}
 			if len(ms) == 0 {
 				return nil, errors.New("alldebrid: upload returned no magnet")
 			}
@@ -661,7 +673,7 @@ func (p *allDebrid) acquire(ctx context.Context, req AcquireRequest) (_ *Acquire
 			if keepSent(ctx) && (st.StatusCode == 11 || errors.Is(verdict, ErrTransport)) {
 				verdict = errKeepItemFailed // the magnet is there, and this is its end
 			}
-			return nil, fmt.Errorf("alldebrid: magnet failed (status %d): %w", st.StatusCode, verdict)
+			return nil, keepEnded(ctx, fmt.Errorf("alldebrid: magnet failed (status %d): %w", st.StatusCode, verdict))
 		}
 		if err := sleep(ctx, p.opts.PollInterval); err != nil {
 			return nil, err
@@ -772,7 +784,7 @@ func (p *allDebrid) checkUncachedRemoval(ctx context.Context, remove apiRequest,
 		return errRemovalKept
 	}
 	var reply apiReply
-	data, err := p.readOnAdmission(ctx, remove, apiRequest{method: http.MethodGet, path: "/v4.1/magnet/status", query: url.Values{"id": {id}}, reply: &reply})
+	data, err := p.readOnAdmission(ctx, remove, apiRequest{method: http.MethodGet, path: "/v4.1/magnet/status", query: url.Values{"id": {id}}, reply: &reply, strict: true}) // every field is checked below
 	if err != nil {
 		return errors.Join(errRemovalKept, err)
 	}

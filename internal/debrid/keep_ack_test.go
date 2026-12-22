@@ -120,7 +120,7 @@ func (f *lifecycleAccount) run(ctx context.Context, s *Service) error {
 }
 
 // noSuchItem is each provider's own answer for an item it does not hold.
-// Offcloud has none.
+// Offcloud's is not in its documentation.
 var noSuchItem = map[string]lookupAnswer{
 	"realdebrid": {404, `{"error":"unknown_ressource","error_code":7}`},
 	"alldebrid":  {200, `{"status":"error","error":{"code":"MAGNET_INVALID_ID","message":"This magnet ID does not exists or is invalid"}}`},
@@ -244,8 +244,10 @@ func (f *lifecycleAccount) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		send(`{"id":"77"}`)
 	case "/torrents":
 		if f.listed.Load() {
+			w.Header().Set("X-Total-Count", "1")
 			send(`[{"id":"77","hash":"%s","status":"downloaded"}]`, f.cur())
 		} else {
+			w.Header().Set("X-Total-Count", "0")
 			send("[]")
 		}
 	case "/torrents/info/88": // a remembered torrent that is gone from the account

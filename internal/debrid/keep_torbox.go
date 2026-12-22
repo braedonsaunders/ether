@@ -31,11 +31,11 @@ func (p *torBox) keepTorrents(ctx context.Context) ([]keepListed[keepTBTorrent],
 				return rows, ErrListIncomplete
 			}
 			q.Set("offset", strconv.Itoa(offset))
-			data, err := p.do(ctx, apiRequest{method: http.MethodGet, path: "/torrents/mylist", query: q})
+			data, err := p.do(ctx, apiRequest{method: http.MethodGet, path: "/torrents/mylist", query: q, strict: true})
 			if err != nil {
 				return rows, err
 			}
-			read, err := keepListedRows(data, func(t *keepTBTorrent) bool { return t.ID != "" && t.Hash != "" })
+			read, err := keepListedRows(data, func(t *keepTBTorrent) bool { return t.Hash != "" })
 			if read == nil || len(read) > size {
 				return rows, ErrListIncomplete
 			}
@@ -112,7 +112,7 @@ type keepTBTorrent struct {
 // error. Play's torrent takes any answer without one for a torrent that is
 // gone.
 func (p *torBox) keepTorrent(ctx context.Context, id string, reply *apiReply) (*keepListed[keepTBTorrent], error) {
-	data, err := p.do(ctx, apiRequest{method: http.MethodGet, path: "/torrents/mylist", query: url.Values{"id": {id}, "bypass_cache": {"true"}}, reply: reply})
+	data, err := p.do(ctx, apiRequest{method: http.MethodGet, path: "/torrents/mylist", query: url.Values{"id": {id}, "bypass_cache": {"true"}}, reply: reply, strict: true})
 	if err != nil {
 		return nil, err
 	}
@@ -131,7 +131,7 @@ const keepQueueLimit = 1000
 // keepQueue is Keep's one read of the TorBox queue: get (its method and
 // reply) with the queue's path and query, decoded by keepTorBoxQueue.
 func (p *torBox) keepQueue(ctx context.Context, get apiRequest) ([]keepListed[tbQueued], error) {
-	get.path = "/queued/getqueued"
+	get.path, get.strict = "/queued/getqueued", true
 	get.query = url.Values{"type": {"torrent"}, "bypass_cache": {"true"}, "limit": {strconv.Itoa(keepQueueLimit)}}
 	data, err := p.do(ctx, get)
 	if err != nil {

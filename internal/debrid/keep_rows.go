@@ -190,7 +190,7 @@ type keepDLFile struct {
 
 // keepExplore is files for Keep: a file without a link too, not selected.
 func (p *offcloud) keepExplore(ctx context.Context, id string, reply *apiReply) ([]File, error) {
-	data, err := p.do(ctx, apiRequest{method: http.MethodGet, path: "/cloud/explore/" + url.PathEscape(id), query: url.Values{"format": {"detailed"}}, reply: reply}, nil)
+	data, err := p.do(ctx, apiRequest{method: http.MethodGet, path: "/cloud/explore/" + url.PathEscape(id), query: url.Values{"format": {"detailed"}}, reply: reply, strict: true}, nil)
 	if err != nil {
 		return nil, err
 	}

@@ -240,6 +240,8 @@ type AcquireRequest struct {
 	// claims records each add this request sends (claims.go); nil records
 	// nothing.
 	claims *claimScope
+	// search is what a Keep add read of the account before it.
+	search keepAddSearch
 }
 
 // mayRemove reports whether a torrent added by this request may be removed.
@@ -475,6 +477,7 @@ type apiRequest struct {
 	body             io.Reader  // raw body (with contentType)
 	ctype            string
 	hash             string // the add's info hash, for Real-Debrid decline tracking
+	strict           bool   // the answer is read by one of Keep's readers (keepReading)
 }
 
 // writeTorrentFile attaches the original metainfo using a fixed filename.
@@ -931,6 +934,7 @@ func call(ctx context.Context, hc *http.Client, base string, r apiRequest, auth 
 	if err := lastCheck(ctx, r, class); err != nil {
 		return 0, nil, err
 	}
+	keepReading(ctx, r, class)
 	client := *hc
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	resource := "debrid"

@@ -116,6 +116,7 @@ func (a *rdSelectAccount) serve(w http.ResponseWriter, r *http.Request) bool {
 	switch {
 	case r.URL.Path == "/torrents" && a.listed:
 		a.f.requests.Add(1)
+		w.Header().Set("X-Total-Count", "1")
 		fmt.Fprintf(w, `[{"id":"77","hash":"%s","status":"waiting_files_selection"}]`, a.f.cur())
 	case r.URL.Path == "/torrents/info/77":
 		a.f.requests.Add(1)

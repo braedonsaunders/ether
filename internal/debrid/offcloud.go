@@ -352,7 +352,7 @@ func (p *offcloud) Acquire(ctx context.Context, req AcquireRequest) (_ *Acquired
 		if state == "error" || state == "canceled" {
 			logProviderResponse(ctx, p.key, http.StatusOK, state, "cloud download "+state)
 			cleanup(reasonFailedTrial)
-			return nil, fmt.Errorf("offcloud: cloud download %s: %w", state, core.ErrNotCached)
+			return nil, keepEnded(ctx, fmt.Errorf("offcloud: cloud download %s: %w", state, core.ErrNotCached))
 		}
 		if err := sleep(ctx, p.opts.PollInterval); err != nil {
 			return nil, err
@@ -391,7 +391,7 @@ func (p *offcloud) Link(ctx context.Context, h Handle) (DirectLink, error) {
 	if u := p.recent.take(h.TorrentID, h.FileID, now); u != "" {
 		return DirectLink{URL: u, Size: h.Size, Expires: now.Add(offcloudLinkTTL)}, nil
 	}
-	files, err := p.files(ctx, h.TorrentID)
+	files, err := p.addedFiles(ctx, h.TorrentID)
 	if err != nil {
 		return DirectLink{}, err
 	}
