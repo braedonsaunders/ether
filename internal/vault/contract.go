@@ -418,7 +418,8 @@ type Options struct {
 	// PinnedReleases reads the owner and playback pins for quota eviction.
 	PinnedReleases func(context.Context, *sql.Tx) ([]core.Release, error)
 	// HealthChanged, when set, is called on this node after a record's
-	// stored health changed. It must not block.
+	// stored health changed, or a torrent's record was removed, stored anew or stored
+	// with another payload. It must not block.
 	HealthChanged func(Key)
 }
 
