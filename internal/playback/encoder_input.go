@@ -162,6 +162,22 @@ func (s *encoderInputScope) HeadersForInput(input string) (map[string]string, er
 	return map[string]string{core.EncoderInputScopeHeader: s.id}, nil
 }
 
+// SubtitleInputCooldown preserves the provider error when FFmpeg can only
+// report a failed or truncated HTTP read. The lease must match the exact input.
+func (s *encoderInputScope) SubtitleInputCooldown(input string) func() error {
+	g, err := s.inputGeneration(input)
+	if err != nil {
+		return nil
+	}
+	previous := g.subtitleCooldown.Load()
+	return func() error {
+		if failure := g.subtitleCooldown.Load(); failure != nil && failure != previous && core.SourceRetryAt(*failure).After(s.manager.now()) {
+			return *failure
+		}
+		return nil
+	}
+}
+
 func (s *encoderInputScope) ZeroSeekInput(ctx context.Context, input string) (string, bool) {
 	if _, err := s.inputGeneration(input); err != nil {
 		return "", false

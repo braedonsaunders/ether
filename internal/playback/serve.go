@@ -1281,6 +1281,12 @@ func (m *Manager) serveLoopback(w http.ResponseWriter, r *http.Request) {
 	if background && (r.URL.Query().Get("subtitle") == "1" || preview != nil && preview.subtitle) {
 		readCtx = core.WithSubtitleRead(readCtx)
 	}
+	scopedSubtitle := preview == nil && r.URL.Query().Get("subtitle") == "1" &&
+		r.Context().Value(encoderInputKey{}) != nil
+	if scopedSubtitle {
+		rep.deferStatusOnZeroRead = true
+		r = r.WithContext(context.WithValue(r.Context(), scopedSubtitleResponseKey{}, true))
+	}
 	if background && r.URL.Query().Get("probe") == "1" {
 		g.mu.Lock()
 		warm := g.warmTrackProbe
@@ -1395,10 +1401,14 @@ func (m *Manager) serveLoopback(w http.ResponseWriter, r *http.Request) {
 			m.log.Info("loopback read", "session", s.id, "offset", start, "length", length, "written", n,
 				"took", time.Since(began), "background", background, "err", errors.Join(rerr, werr))
 		}
+		cooling := scopedSubtitle && errors.Is(rerr, debrid.ErrRateLimited) && core.SourceRetryAt(rerr).After(m.now())
+		if cooling {
+			g.subtitleCooldown.Store(&rerr)
+		}
 		if werr != nil {
 			return werr
 		}
-		if !background {
+		if !background || cooling {
 			m.noteEncoderReadFailure(readCtx, g, start+n, rerr)
 		}
 		return rerr

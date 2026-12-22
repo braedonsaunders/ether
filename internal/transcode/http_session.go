@@ -681,7 +681,7 @@ func (s *httpSession) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				defer cancel()
 				probe.InputScopeHeaders, err = encoderScopeHeaders(lease, probe.Input)
 				if err == nil {
-					err = s.m.prepareTextBurn(preloadCtx, &probe, root.ffmpeg, s.dir, source, s.m.opts.stallTimeout)
+					err = s.m.prepareTextBurn(preloadCtx, &probe, root.ffmpeg, s.dir, source, s.m.opts.stallTimeout, lease)
 				}
 			}()
 		}

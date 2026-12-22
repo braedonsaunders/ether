@@ -519,7 +519,7 @@ func (d *DownloadRemuxer) runDownload(ctx context.Context, hw *hardwareState, re
 			return "", 0, err
 		}
 		defer os.RemoveAll(dir)
-		if err := d.m.prepareTextBurn(ctx, convert, hw.ffmpeg, dir, "", d.m.opts.stallTimeout); err != nil {
+		if err := d.m.prepareTextBurn(ctx, convert, hw.ffmpeg, dir, "", d.m.opts.stallTimeout, nil); err != nil {
 			return "", 0, err
 		}
 	}

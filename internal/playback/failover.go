@@ -3484,6 +3484,14 @@ func (m *Manager) failover(ctx context.Context, s *session, observed *generation
 	return m.failoverWith(ctx, s, observed, at, failoverOpts{reason: reason})
 }
 
+func earliestActiveCooldown(now time.Time, current, candidate error) error {
+	until := core.SourceRetryAt(candidate)
+	if prior := core.SourceRetryAt(current); until.After(now) && (!prior.After(now) || until.Before(prior)) {
+		return candidate
+	}
+	return current
+}
+
 // maxStallContinues bounds how often a session may continue its release past
 // a failover where every alternate failed fast. Bounded, so a genuinely dead
 // release still ends or restarts within a few grace windows (issue #169).
@@ -3549,6 +3557,13 @@ func (m *Manager) failoverWith(ctx context.Context, s *session, observed *genera
 	var sourceErr error
 	if cur == observed && cur != nil {
 		sourceErr = cur.sourceFailure()
+		// A scoped subtitle response can end after sending partial media.
+		// Keep that provider pause even if a concurrent reader saw only EOF.
+		if !permanentSourceFailure(sourceErr) {
+			if failure := cur.subtitleCooldown.Load(); failure != nil {
+				sourceErr = earliestActiveCooldown(started, sourceErr, *failure)
+			}
+		}
 	}
 	unreadable := !fo.encoder && permanentSourceFailure(sourceErr)
 	// Initial segments can be produced without the viewer getting a
@@ -3921,6 +3936,14 @@ func (m *Manager) failoverWith(ctx context.Context, s *session, observed *genera
 		remuxSwitch bool
 		lastErr     error
 	)
+	var cooldown error
+	if !fo.encoder && !fo.ownerBlocked {
+		cooldown = earliestActiveCooldown(started, nil, sourceErr)
+	}
+	noteFailure := func(err error) {
+		lastErr = err
+		cooldown = earliestActiveCooldown(m.now(), cooldown, err)
+	}
 	if fo.down && !fo.repeatedStalls && !fo.startup {
 		defer func() {
 			if g == nil {
@@ -4054,6 +4077,7 @@ func (m *Manager) failoverWith(ctx context.Context, s *session, observed *genera
 		// Any healthy alternate continues an encoder session, so open
 		// several at once instead of stalling through each broken one.
 		var failed []string
+		var raceErr error
 		width := failoverRaceWidth
 		var accept func(context.Context, *generation) error
 		if fo.down {
@@ -4076,10 +4100,11 @@ func (m *Manager) failoverWith(ctx context.Context, s *session, observed *genera
 			raceAlternates = withoutTried(alternates, tried)
 			raceAlternates = raceAlternates[:min(len(raceAlternates), maxStartupCandidates)]
 		}
-		g, failed, lastErr = m.raceGenerations(searchCtx, s, tried, raceAlternates, fallback, width, accept, preferCopy, true, budget)
-		if transientDatabaseOpen(lastErr) {
-			return nil, preparingOpen(lastErr)
+		g, failed, raceErr = m.raceGenerations(searchCtx, s, tried, raceAlternates, fallback, width, accept, preferCopy, true, budget)
+		if transientDatabaseOpen(raceErr) {
+			return nil, preparingOpen(raceErr)
 		}
+		noteFailure(raceErr)
 		if err := ctx.Err(); err != nil {
 			if g != nil {
 				m.dropGeneration(g)
@@ -4145,7 +4170,7 @@ func (m *Manager) failoverWith(ctx context.Context, s *session, observed *genera
 					g, err = nil, core.ErrNotAvailable
 				}
 				if err != nil && res == nil {
-					lastErr = err
+					noteFailure(err)
 					break
 				}
 			} else {
@@ -4163,7 +4188,7 @@ func (m *Manager) failoverWith(ctx context.Context, s *session, observed *genera
 						attempt--
 						continue
 					}
-					lastErr = err
+					noteFailure(err)
 					break
 				}
 				g, err = m.openGenerationRetryDatabase(attemptCtx, s, res, fallback)
@@ -4246,7 +4271,7 @@ func (m *Manager) failoverWith(ctx context.Context, s *session, observed *genera
 				}
 				return nil, preparingOpen(err)
 			}
-			lastErr = err
+			noteFailure(err)
 			if isNeedsEncodingRejection(err) {
 				log.Debug("failover candidate requires video encoding", "release", res.Release.Name, "err", err)
 			} else {
@@ -4341,7 +4366,9 @@ func (m *Manager) failoverWith(ctx context.Context, s *session, observed *genera
 			if fo.stopOnFailure && !fo.startup && m.trySkipDamagedSegment(ctx, s, cur, at) {
 				return cur, nil
 			}
-			if s.offer.Release.ID != "" && core.SourceRetryAt(lastErr).IsZero() {
+			if core.SourceRetryAt(cooldown).After(m.now()) {
+				lastErr = cooldown
+			} else if s.offer.Release.ID != "" && core.SourceRetryAt(lastErr).IsZero() {
 				lastErr = s.offer.Unavailable()
 			} else if lastErr == nil {
 				lastErr = core.ErrNotAvailable
@@ -4555,7 +4582,7 @@ func (m *Manager) failoverWith(ctx context.Context, s *session, observed *genera
 			return cur, nil
 		}
 		if fo.stopOnFailure {
-			lastErr = err
+			noteFailure(err)
 			tryNext := fo.fileRecovery || hlsSwapAttempt+1 < maxHLSSwapAttempts ||
 				errors.Is(err, core.ErrReplacementNeedsHardware)
 			if ctx.Err() == nil && tryNext && !errors.Is(err, core.ErrEncoderExhausted) {
