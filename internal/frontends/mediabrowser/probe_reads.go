@@ -12,33 +12,31 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend/kit/lru"
 )
 
-// Infuse reads a file it lists before anyone plays it: after a search it
-// opens each result's detail and then GET /Videos/{id}/stream?Static=true,
-// with its own Authorization header, no PlaySessionId and no PlaybackInfo
-// before it. With no session for the item, that read reached the lazy
-// broker, which prepared the title as for Play: one search for "Matrix"
-// started eighteen source searches and debrid lookups ("prepare failed ...
-// No copy was found"), each answered 404 in the end.
+// Infuse reads files it lists before anyone plays them: after a search it
+// sends GET /Videos/{id}/stream?Static=true for one result after another,
+// with its own Authorization header, no PlaySessionId and no PlaybackInfo.
+// Each read prepares its title as Play does, a source search and a debrid
+// lookup: one search for "Matrix" started eighteen.
 //
-// Infuse also opens a file with no PlaybackInfo for a real play (resuming
-// an item it already knows, or after Ether restarted), and that read must
-// still prepare (TestInfuseStaticStreamOpensWithoutPlaybackInfo). So only a
-// read that follows a search is a probe: a sessionless static GET an app
-// makes with its own header, of a catalogue movie or episode that a search
-// answered to the same viewer and device within probeWindow, and that the
-// device has not opened. It is answered 404 at once, as the preparation
-// would have ended. Each listing answers one GET; the next read prepares.
+// Such a probe is the same request as the first read of a player that opens
+// the file directly, so no first read is refused. What differs is the pace.
+// The probes logged came one at a time, the next title 0.1 to 0.3 seconds
+// after the last answer; nobody presses Play on another title that fast. So
+// reads that follow a search start preparing at least coldReadSpacing apart
+// on each device. The first starts at once and none waits longer than
+// coldReadSpacing. An app that leaves while its read waits prepares nothing.
 //
-// A play right after the search is served from its first read when it asks
-// PlaybackInfo first (every captured Infuse play does), sends a HEAD first
-// (no probe was seen to), or reads a source Ether already has. Only a bare
-// first GET of a source Ether would have to find looks the same as a probe.
+// Only a sessionless static GET an app makes with its own header can wait,
+// for a catalogue movie or episode that a search answered to the same viewer
+// and device within listedWindow, that the device has not opened, and whose
+// source Ether does not have yet. Each listing covers one GET.
 //
 // Reads that carry only a token in the URL (an external player handed the
 // link, a pasted URL), local files, plugin items, Infuse-Download and every
 // read with a session keep the path they had.
 const (
-	probeWindow = 3 * time.Minute
+	listedWindow    = 3 * time.Minute
+	coldReadSpacing = 2 * time.Second
 	// openWindow is how long after its last read a title stays opened. A
 	// paused player has no session to show it is playing (rangeIdleTimeout).
 	openWindow = 6 * time.Hour
@@ -50,17 +48,22 @@ type listingKey struct {
 	item   frontend.RatingKey
 }
 
+type listingDevice struct {
+	viewer int64
+	device string
+}
+
 type listing struct {
 	at     time.Time
 	opened bool // the device plays the title; a search does not list it again
 }
 
 type searchListings struct {
-	mu    sync.Mutex
-	seen  *lru.Cache[listingKey, listing]
-	now   func() time.Time
-	cap   int
-	probe func(listingKey)
+	mu   sync.Mutex
+	seen *lru.Cache[listingKey, listing]
+	cold *lru.Cache[listingDevice, time.Time] // when its last cold read started
+	now  func() time.Time
+	cap  int
 }
 
 func (s *searchListings) clock() time.Time {
@@ -97,11 +100,13 @@ func (s *searchListings) initLocked() {
 			entries = 4096
 		}
 		s.seen = lru.New(lru.Options[listingKey, listing]{MaxEntries: entries})
+		s.cold = lru.New(lru.Options[listingDevice, time.Time]{MaxEntries: entries})
 	}
 }
 
-// open records that viewer's device asked PlaybackInfo for item or was let
-// through to its file: its reads are a play until openWindow passes.
+// open records that viewer's device asked PlaybackInfo for item, or read its
+// file other than as the first GET after a search: a play until openWindow
+// passes.
 func (s *searchListings) open(viewer int64, device string, item frontend.RatingKey) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -110,7 +115,7 @@ func (s *searchListings) open(viewer int64, device string, item frontend.RatingK
 }
 
 // take ends and reports a listing of item to viewer's device within
-// probeWindow.
+// listedWindow.
 func (s *searchListings) take(viewer int64, device string, item frontend.RatingKey) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -119,15 +124,29 @@ func (s *searchListings) take(viewer int64, device string, item frontend.RatingK
 	}
 	key := listingKey{viewer, device, item}
 	l, ok := s.seen.Peek(key)
-	if !ok || l.opened || s.clock().Sub(l.at) >= probeWindow {
+	if !ok || l.opened || s.clock().Sub(l.at) >= listedWindow {
 		return false
 	}
 	s.seen.Remove(key)
 	return true
 }
 
+// startCold returns how long a cold read by viewer's device waits before it
+// prepares, at most coldReadSpacing.
+func (s *searchListings) startCold(viewer int64, device string) time.Duration {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.initLocked()
+	key, now, wait := listingDevice{viewer, device}, s.clock(), time.Duration(0)
+	if last, ok := s.cold.Peek(key); ok {
+		wait = min(max(last.Add(coldReadSpacing).Sub(now), 0), coldReadSpacing)
+	}
+	s.cold.Add(key, now.Add(wait))
+	return wait
+}
+
 // listSearchResults records the titles a search answers to the viewer's
-// device, whose file reads that follow are probes (probeWindow).
+// device, whose first file reads may be probes (coldReadSpacing).
 func (i *instance) listSearchResults(r *http.Request, v *frontend.Viewer, titles []frontend.Title) {
 	if v == nil || len(titles) == 0 {
 		return
@@ -150,29 +169,38 @@ func appHeaderRead(r *http.Request) bool {
 	return false
 }
 
-// probeRead reports a sessionless static read that follows a search and
-// would search for the source of a title its device has not opened (see
-// probeWindow).
-func (i *instance) probeRead(r *http.Request, req frontend.PlanRequest) bool {
-	key := req.Item
-	if r.Method != http.MethodGet || key == 0 || (key.Kind() != frontend.KindMovie && key.Kind() != frontend.KindEpisode) ||
-		key.IsLocalFileKey() || key.IsPluginKey() || key.IsLocalPersonalKey() ||
-		strings.EqualFold(strings.TrimSpace(req.Device.Client), "Infuse-Download") || !appHeaderRead(r) ||
-		!i.listings.take(req.Viewer.ID, req.Device.ID, key) {
+// awaitStaticRead spaces out the cold reads that follow a search (see
+// coldReadSpacing). It returns false when the app left while its read waited.
+func (i *instance) awaitStaticRead(r *http.Request, req frontend.PlanRequest) bool {
+	if !i.listedRead(r, req) {
+		i.listings.open(req.Viewer.ID, req.Device.ID, req.Item)
+		return true
+	}
+	if held, ok := i.host.LazyStreams.(frontend.AuthenticatedHeldSource); ok && held.HoldsSource(r.Context(), req) {
+		return true
+	}
+	wait := i.listings.startCold(req.Viewer.ID, req.Device.ID)
+	if wait <= 0 {
+		return true
+	}
+	slog.Debug("static read after a search waits before preparing", "component", "mediabrowser",
+		"frontend", string(i.protocol), "client", req.Device.Client, "key", int64(req.Item), "wait", wait)
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return true
+	case <-r.Context().Done():
 		return false
 	}
-	held, ok := i.host.LazyStreams.(frontend.AuthenticatedHeldSource)
-	return !ok || !held.HoldsSource(r.Context(), req)
 }
 
-// answerProbe answers a probe read as a failed preparation was answered,
-// without the preparation.
-func (i *instance) answerProbe(w http.ResponseWriter, r *http.Request, req frontend.PlanRequest) {
-	if i.listings.probe != nil {
-		i.listings.probe(listingKey{req.Viewer.ID, req.Device.ID, req.Item})
-	}
-	slog.Info("static read with no PlaybackInfo answered without preparing", "component", "mediabrowser",
-		"frontend", string(i.protocol), "client", req.Device.Client, "key", int64(req.Item), "method", safeHTTPMethod(r.Method))
-	w.Header().Set("Cache-Control", "no-store")
-	http.Error(w, "Error processing request.", http.StatusNotFound)
+// listedRead reports, once per listing, the first sessionless static GET of
+// a title a search listed and its device has not opened.
+func (i *instance) listedRead(r *http.Request, req frontend.PlanRequest) bool {
+	key := req.Item
+	return r.Method == http.MethodGet && (key.Kind() == frontend.KindMovie || key.Kind() == frontend.KindEpisode) &&
+		!key.IsLocalFileKey() && !key.IsPluginKey() && !key.IsLocalPersonalKey() &&
+		!strings.EqualFold(strings.TrimSpace(req.Device.Client), "Infuse-Download") && appHeaderRead(r) &&
+		i.listings.take(req.Viewer.ID, req.Device.ID, key)
 }

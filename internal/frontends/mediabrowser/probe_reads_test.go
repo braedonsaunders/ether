@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -20,6 +21,7 @@ import (
 type countingLazy struct {
 	lazyStub
 	reads []frontend.PlanRequest
+	at    []time.Time             // when each of reads arrived
 	held  map[core.RatingKey]bool // titles whose source Ether already has
 }
 
@@ -29,6 +31,7 @@ func (s *countingLazy) HoldsSource(_ context.Context, req frontend.PlanRequest) 
 
 func (s *countingLazy) ServeAuthenticated(w http.ResponseWriter, _ *http.Request, _ string, req frontend.PlanRequest) {
 	s.reads = append(s.reads, req)
+	s.at = append(s.at, time.Now())
 	w.WriteHeader(http.StatusPartialContent)
 	_, _ = w.Write([]byte("abcdef"))
 }
@@ -86,14 +89,18 @@ func (p *probeTest) search(t *testing.T, path, header string, keys ...core.Ratin
 	}
 }
 
-func staticRead(inst frontend.Instance, method string, key core.RatingKey, header, query string) *httptest.ResponseRecorder {
+func staticRequest(method string, key core.RatingKey, header, query string) *http.Request {
 	r := httptest.NewRequest(method, "/Videos/"+ids.RatingKeyGUID(key)+"/stream?Static=true&MediaSourceId="+ids.RatingKeyGUID(key)+query, nil)
 	if header != "" {
 		r.Header.Set("Authorization", header)
 	}
 	r.Header.Set("Range", "bytes=0-")
+	return r
+}
+
+func staticRead(inst frontend.Instance, method string, key core.RatingKey, header, query string) *httptest.ResponseRecorder {
 	w := httptest.NewRecorder()
-	inst.Handler().ServeHTTP(w, r)
+	inst.Handler().ServeHTTP(w, staticRequest(method, key, header, query))
 	return w
 }
 
@@ -106,33 +113,70 @@ var infuseSearch = func() string {
 	return "/Users/" + user + "/Items?searchTerm=matrix&IncludeItemTypes=Movie,Series,Episode&Recursive=true&Limit=24"
 }()
 
-// Infuse's search on 20 Dec 2026: for each result it opened the detail and
-// read the file, with no PlaybackInfo, and every read prepared the title.
-// Reading the N titles a search just answered, before any PlaybackInfo for
-// them, now prepares none, and is answered as the preparation ended (404).
-func TestProbeReadsOfUnpreparedTitlesPrepareNothing(t *testing.T) {
+// Infuse's search on 20 Dec 2026: it read the file of one result after
+// another, with no PlaybackInfo, and prepared eighteen titles within seconds.
+// Every such read is still served, but they prepare coldReadSpacing apart.
+func TestProbeReadsAfterSearchAreSpacedOut(t *testing.T) {
 	for _, front := range []frontend.Frontend{Jellyfin{MachineID: "test"}, Emby{MachineID: "test"}} {
-		p := mountProbeTest(t, front)
-		answered := 0
-		p.inst.(*instance).listings.probe = func(listingKey) { answered++ }
-		var keys []core.RatingKey
-		for n := int64(1); n <= 18; n++ {
-			key := core.MovieKey(555000 + n)
-			if n%3 == 0 {
-				key = core.EpisodeKey(1399, 1, int(n))
+		synctest.Test(t, func(t *testing.T) {
+			p := mountProbeTest(t, front)
+			defer p.inst.Close(context.Background())
+			var keys []core.RatingKey
+			for n := int64(1); n <= 18; n++ {
+				key := core.MovieKey(555000 + n)
+				if n%3 == 0 {
+					key = core.EpisodeKey(1399, 1, int(n))
+				}
+				keys = append(keys, key)
 			}
-			keys = append(keys, key)
-		}
-		p.search(t, infuseSearch, infuseHeader, keys[:9]...)
-		p.search(t, "/Search/Hints?searchTerm=matrix", infuseHeader, keys[9:]...)
-		for _, key := range keys {
-			if w := staticRead(p.inst, "GET", key, infuseHeader, ""); w.Code != http.StatusNotFound {
-				t.Fatalf("%T probe %d = %d %q", front, key, w.Code, w.Body.String())
+			p.search(t, infuseSearch, infuseHeader, keys[:9]...)
+			p.search(t, "/Search/Hints?searchTerm=matrix", infuseHeader, keys[9:]...)
+			start := time.Now()
+			for n, key := range keys {
+				p.play(t, key, infuseHeader, "GET")
+				if at := p.lazy.at[n].Sub(start); at != time.Duration(n)*coldReadSpacing {
+					t.Fatalf("%T: read %d prepared after %v", front, n, at)
+				}
+				time.Sleep(200 * time.Millisecond) // as logged between probes
 			}
+		})
+	}
+}
+
+// An app that leaves the results while its read waits prepares nothing, and
+// its next read of the title is served at once.
+func TestProbeReadLeftWhileWaitingPreparesNothing(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := mountProbeTest(t, Jellyfin{MachineID: "test"})
+		defer p.inst.Close(context.Background())
+		p.search(t, infuseSearch, infuseHeader, core.MovieKey(631), core.MovieKey(632))
+		p.play(t, core.MovieKey(631), infuseHeader, "GET")
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		r := staticRequest("GET", core.MovieKey(632), infuseHeader, "").WithContext(ctx)
+		p.inst.Handler().ServeHTTP(httptest.NewRecorder(), r)
+		if len(p.lazy.reads) != 1 {
+			t.Fatalf("an abandoned read prepared its title: %d broker reads", len(p.lazy.reads))
 		}
-		if len(p.lazy.reads) != 0 || answered != 18 {
-			t.Fatalf("%T: probes reached the lazy broker %d times, %d answered as probes", front, len(p.lazy.reads), answered)
+		p.playAtOnce(t, core.MovieKey(632), infuseHeader, "GET")
+	})
+}
+
+// Reads sent together wait no longer than reads sent one by one.
+func TestColdReadWaitIsBounded(t *testing.T) {
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	s := searchListings{now: func() time.Time { return now }}
+	for n := range 18 {
+		if wait := s.startCold(1, "device"); wait != min(time.Duration(n), 1)*coldReadSpacing {
+			t.Fatalf("read %d waits %v", n, wait)
 		}
+	}
+	if s.startCold(1, "other") != 0 || s.startCold(2, "device") != 0 {
+		t.Fatal("another device or viewer waits")
+	}
+	now = now.Add(2 * coldReadSpacing)
+	if wait := s.startCold(1, "device"); wait != 0 {
+		t.Fatalf("a later read waits %v", wait)
 	}
 }
 
@@ -158,60 +202,89 @@ func (p *probeTest) play(t *testing.T, key core.RatingKey, header string, method
 	}
 }
 
-func (p *probeTest) probe(t *testing.T, key core.RatingKey, header string) {
+// playAtOnce fails unless every read is also served without waiting. It runs
+// in a synctest bubble, where only a wait moves the clock.
+func (p *probeTest) playAtOnce(t *testing.T, key core.RatingKey, header string, methods ...string) {
 	t.Helper()
-	before := len(p.lazy.reads)
-	if w := staticRead(p.inst, "GET", key, header, ""); w.Code != http.StatusNotFound || len(p.lazy.reads) != before {
-		t.Fatalf("probe %d = %d, %d broker reads", key, w.Code, len(p.lazy.reads)-before)
+	start := time.Now()
+	p.play(t, key, header, methods...)
+	if took := time.Since(start); took != 0 {
+		t.Fatalf("play %d waited %v", key, took)
 	}
 }
 
-// Search, then Play at once: the first read of the play is served.
+// Search, then Play: the first read of the play is served, whatever came
+// before it, and right after a probe it waits at most coldReadSpacing.
 func TestPlayRightAfterSearchStartsFirstTime(t *testing.T) {
-	const played, probed = 602, 603
+	played, probed := core.MovieKey(602), core.MovieKey(603)
 	other := strings.Replace(infuseHeader, `DeviceId="infuse-device"`, `DeviceId="other-device"`, 1)
 	for name, play := range map[string]func(*testing.T, *probeTest){
+		// A direct cold read: no PlaybackInfo, no HEAD, no source yet.
+		"GET alone": func(t *testing.T, p *probeTest) {
+			p.playAtOnce(t, played, infuseHeader, "GET", "GET")
+		},
+		"GET alone right after a probe of another title": func(t *testing.T, p *probeTest) {
+			p.play(t, probed, infuseHeader, "GET")
+			start := time.Now()
+			p.play(t, played, infuseHeader, "GET")
+			if took := time.Since(start); took != coldReadSpacing {
+				t.Fatalf("play waited %v", took)
+			}
+			p.playAtOnce(t, played, infuseHeader, "GET")
+		},
+		"GET alone some time after a probe": func(t *testing.T, p *probeTest) {
+			p.play(t, probed, infuseHeader, "GET")
+			time.Sleep(coldReadSpacing)
+			p.playAtOnce(t, played, infuseHeader, "GET", "GET")
+		},
 		// The order of every captured Infuse play.
 		"PlaybackInfo then GET": func(t *testing.T, p *probeTest) {
-			p.playbackInfo(t, core.MovieKey(played), infuseHeader)
-			p.play(t, core.MovieKey(played), infuseHeader, "GET", "GET")
+			p.play(t, probed, infuseHeader, "GET")
+			p.playbackInfo(t, played, infuseHeader)
+			p.playAtOnce(t, played, infuseHeader, "GET", "GET")
 		},
 		"HEAD then GET": func(t *testing.T, p *probeTest) {
-			p.play(t, core.MovieKey(played), infuseHeader, "HEAD", "GET", "GET")
+			p.play(t, probed, infuseHeader, "GET")
+			p.playAtOnce(t, played, infuseHeader, "HEAD", "GET", "GET")
 		},
 		"GET of a source Ether has": func(t *testing.T, p *probeTest) {
-			p.lazy.held = map[core.RatingKey]bool{core.MovieKey(played): true}
-			p.play(t, core.MovieKey(played), infuseHeader, "GET", "GET")
+			p.lazy.held = map[core.RatingKey]bool{played: true}
+			p.play(t, probed, infuseHeader, "GET")
+			p.playAtOnce(t, played, infuseHeader, "GET", "GET")
 		},
 		"after its own probe": func(t *testing.T, p *probeTest) {
-			p.probe(t, core.MovieKey(played), infuseHeader)
-			p.play(t, core.MovieKey(played), infuseHeader, "GET", "GET")
+			p.play(t, probed, infuseHeader, "GET")
+			p.play(t, played, infuseHeader, "GET")
+			p.playAtOnce(t, played, infuseHeader, "GET", "GET")
 		},
 		"another device that did not search": func(t *testing.T, p *probeTest) {
-			p.play(t, core.MovieKey(played), other, "GET")
+			p.play(t, probed, infuseHeader, "GET")
+			p.playAtOnce(t, played, other, "GET")
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
-			p := mountProbeTest(t, Jellyfin{MachineID: "test"})
-			p.search(t, infuseSearch, infuseHeader, core.MovieKey(played), core.MovieKey(probed))
-			play(t, p)
-			// Playing one result does not open the others.
-			p.probe(t, core.MovieKey(probed), infuseHeader)
+			synctest.Test(t, func(t *testing.T) {
+				p := mountProbeTest(t, Jellyfin{MachineID: "test"})
+				defer p.inst.Close(context.Background())
+				p.search(t, infuseSearch, infuseHeader, played, probed)
+				play(t, p)
+			})
 		})
 	}
 }
 
 // A raw read's session ends after ten idle seconds, so a paused player has
-// none. A new search on the device must still not refuse its next seek.
+// none. After a new search on the device its next seek still never waits.
 func TestSeekAfterSearchDuringPlayIsServed(t *testing.T) {
-	p := mountProbeTest(t, Jellyfin{MachineID: "test"})
-	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
-	p.inst.(*instance).listings.now = func() time.Time { return now }
-	p.play(t, core.MovieKey(611), infuseHeader, "GET")
-	now = now.Add(2 * time.Hour)
-	p.search(t, infuseSearch, infuseHeader, core.MovieKey(611), core.MovieKey(612))
-	p.play(t, core.MovieKey(611), infuseHeader, "GET", "GET")
-	p.probe(t, core.MovieKey(612), infuseHeader)
+	synctest.Test(t, func(t *testing.T) {
+		p := mountProbeTest(t, Jellyfin{MachineID: "test"})
+		defer p.inst.Close(context.Background())
+		p.play(t, core.MovieKey(611), infuseHeader, "GET")
+		time.Sleep(2 * time.Hour)
+		p.search(t, infuseSearch, infuseHeader, core.MovieKey(611), core.MovieKey(612))
+		p.play(t, core.MovieKey(612), infuseHeader, "GET")
+		p.playAtOnce(t, core.MovieKey(611), infuseHeader, "GET", "GET")
+	})
 }
 
 // A search that found the title but could not send its page lists nothing.
@@ -239,25 +312,33 @@ func TestFailedSearchLeavesPlaybackAlone(t *testing.T) {
 	}
 }
 
-// Reads the gate leaves alone even right after a search listed the item: a
-// URL token alone (a player handed the link, as Jellyfin for Android TV and
-// external players read it), Infuse's download client, and local files,
-// which no debrid service prepares.
-func TestProbeGateKeepsOtherStaticReads(t *testing.T) {
-	p := mountProbeTest(t, Jellyfin{MachineID: "test"})
-	download := strings.Replace(infuseHeader, `Client="Infuse-Direct"`, `Client="Infuse-Download"`, 1)
-	p.search(t, infuseSearch, infuseHeader, core.MovieKey(604), core.RatingKey(5))
-	p.search(t, infuseSearch, download, core.MovieKey(605))
-	if w := staticRead(p.inst, "GET", core.MovieKey(604), "", "&api_key=account-secret&DeviceId=infuse-device"); w.Code != http.StatusPartialContent || len(p.lazy.reads) != 1 {
-		t.Fatalf("api_key read = %d %q, broker reads %d", w.Code, w.Body.String(), len(p.lazy.reads))
-	}
-	if w := staticRead(p.inst, "GET", core.MovieKey(605), download, ""); w.Code != http.StatusPartialContent || len(p.lazy.reads) != 2 {
-		t.Fatalf("Infuse-Download read = %d, broker reads %d", w.Code, len(p.lazy.reads))
-	}
-	// The raw key the other static alias tests read is no catalogue title.
-	if w := staticRead(p.inst, "GET", core.RatingKey(5), infuseHeader, ""); w.Code != http.StatusPartialContent || len(p.lazy.reads) != 3 {
-		t.Fatalf("non-catalogue read = %d, broker reads %d", w.Code, len(p.lazy.reads))
-	}
+// Reads that never wait, even right after a cold read and a search that
+// listed the item: a URL token alone (a player handed the link, as Jellyfin
+// for Android TV and external players read it), Infuse's download client,
+// and local files, which no debrid service prepares.
+func TestOtherStaticReadsNeverWait(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := mountProbeTest(t, Jellyfin{MachineID: "test"})
+		defer p.inst.Close(context.Background())
+		download := strings.Replace(infuseHeader, `Client="Infuse-Direct"`, `Client="Infuse-Download"`, 1)
+		p.search(t, infuseSearch, infuseHeader, core.MovieKey(603), core.MovieKey(604), core.RatingKey(5))
+		p.search(t, infuseSearch, download, core.MovieKey(605))
+		p.play(t, core.MovieKey(603), infuseHeader, "GET")
+		start := time.Now()
+		for n, w := range []*httptest.ResponseRecorder{
+			staticRead(p.inst, "GET", core.MovieKey(604), "", "&api_key=account-secret&DeviceId=infuse-device"),
+			staticRead(p.inst, "GET", core.MovieKey(605), download, ""),
+			// The raw key the other static alias tests read is no catalogue title.
+			staticRead(p.inst, "GET", core.RatingKey(5), infuseHeader, ""),
+		} {
+			if w.Code != http.StatusPartialContent {
+				t.Fatalf("read %d = %d %q", n, w.Code, w.Body.String())
+			}
+		}
+		if took := time.Since(start); took != 0 || len(p.lazy.reads) != 4 {
+			t.Fatalf("reads waited %v, %d broker reads", took, len(p.lazy.reads))
+		}
+	})
 }
 
 func TestSearchListingsExpire(t *testing.T) {
@@ -277,9 +358,9 @@ func TestSearchListingsExpire(t *testing.T) {
 	}
 	now = now.Add(openWindow)
 	s.list(1, "device", []core.RatingKey{core.MovieKey(1)})
-	now = now.Add(probeWindow)
+	now = now.Add(listedWindow)
 	if s.take(1, "device", core.MovieKey(1)) {
-		t.Fatal("listing outlived probeWindow")
+		t.Fatal("listing outlived listedWindow")
 	}
 	s.list(1, "device", []core.RatingKey{core.MovieKey(2), core.MovieKey(3), core.MovieKey(4)})
 	if s.take(1, "device", core.MovieKey(2)) || !s.take(1, "device", core.MovieKey(4)) {

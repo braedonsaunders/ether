@@ -339,9 +339,9 @@ func (p *heldPlayback) HoldsSource(_ context.Context, _ *core.User, key core.Rat
 	return key == p.held && caps.Protocol == "jellyfin" && caps.ClientID != ""
 }
 
-// A bare first GET after a search is served when Ether holds the source, and
-// otherwise answered 404 with nothing prepared; the next read prepares.
-func TestInfuseBareGetAfterSearchPreparesOnlyHeldSource(t *testing.T) {
+// A first GET after a search, with no PlaybackInfo or HEAD before it, returns
+// the file's bytes whether or not Ether has its source yet.
+func TestInfuseFirstGetAfterSearchIsServed(t *testing.T) {
 	ctx := t.Context()
 	db := store.OpenTest(t)
 	active := func(_ context.Context, id int64) (*core.Viewer, error) { return &core.Viewer{ID: id}, nil }
@@ -382,16 +382,16 @@ func TestInfuseBareGetAfterSearchPreparesOnlyHeldSource(t *testing.T) {
 	}
 	infuseSearchFor(t, inst, userID)
 	for _, read := range []struct {
-		key              core.RatingKey
-		served, prepares int
-	}{{cold, 0, 0}, {held, 1, 1}, {cold, 1, 2}} {
+		key      core.RatingKey
+		prepares int
+	}{{cold, 1}, {held, 2}} {
 		guid := ids.RatingKeyGUID(read.key)
 		r := httptest.NewRequest(http.MethodGet, "/jellyfin/Videos/"+guid+"/stream?MediaSourceId="+guid+"&Static=true&UserId="+userID, nil)
 		r.Header.Set("Authorization", infuseAppleTV)
 		r.Header.Set("Range", "bytes=0-3")
 		w := httptest.NewRecorder()
 		inst.Handler().ServeHTTP(w, r)
-		if served := w.Body.String() == "source bytes"; served != (read.served == 1) || playback.prepares != read.prepares {
+		if w.Code != http.StatusOK && w.Code != http.StatusPartialContent || w.Body.String() != "source bytes" || playback.prepares != read.prepares {
 			t.Fatalf("GET %d = %d %q, %d prepares, want %d", read.key, w.Code, w.Body.String(), playback.prepares, read.prepares)
 		}
 	}
