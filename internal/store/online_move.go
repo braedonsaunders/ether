@@ -352,6 +352,9 @@ func OpenOnlineMove(ctx context.Context, o OnlineMoveOptions) (_ *OnlineMove, er
 	if OnlineUpgrade(ctx, o.Source).Pending() {
 		return nil, ErrMoveUpgradePending
 	}
+	if err := rejectStagedSQLiteTier(ctx, o.Source); err != nil {
+		return nil, err
+	}
 	m := &OnlineMove{o: o, log: log, src: o.Source, byName: map[string]*moveTable{}, repairs: newMoveRepairs(false)}
 	m.progress(OnlineMoveProgress{Stage: "prepare"})
 	probe, err := OpenPostgresMonitor(o.TargetURL)

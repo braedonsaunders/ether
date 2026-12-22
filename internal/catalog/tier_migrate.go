@@ -250,6 +250,12 @@ func (c *Catalog) runTierMigration(ctx context.Context) {
 		if err == nil || ctx.Err() != nil {
 			return
 		}
+		if errors.Is(err, store.ErrMoveTableRebuildDeferred) {
+			if !c.waitTier(ctx, tierPausePoll) {
+				return
+			}
+			continue
+		}
 		c.log.Error("catalog: tier migration", "err", err, "retry_after", tierRetry)
 		p := c.TierMigrationStatus(ctx)
 		p.LastError = err.Error()
@@ -320,6 +326,11 @@ func (c *Catalog) migrateTiers(ctx context.Context) error {
 	}
 	if !c.waitTierUnpaused(ctx, &p) {
 		return ctx.Err()
+	}
+	if store.DialectOf(c.db) == store.SQLite {
+		if err := c.deferTierWhileMoving(ctx); err != nil {
+			return err
+		}
 	}
 	p.State = "planning"
 	if err := c.saveTierProgress(ctx, c.db, p); err != nil {

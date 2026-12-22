@@ -512,6 +512,12 @@ func installCapture(ctx context.Context, db *sql.DB, tables []*moveTable, armed 
 	capture := newMoveCapture(tables)
 	ctx = withoutCapture(ctx)
 	if err := RunBackgroundTx(ctx, db, func(tx *sql.Tx) error {
+		// The catalogue may have staged its SQLite-only copy while the
+		// PostgreSQL destination was being prepared. Serialize this check
+		// with the first guarded write of the tier migration.
+		if err := rejectStagedSQLiteTier(ctx, tx); err != nil {
+			return err
+		}
 		if err := clearJournal(ctx, tx); err != nil {
 			return err
 		}
@@ -532,6 +538,25 @@ func installCapture(ctx context.Context, db *sql.DB, tables []*moveTable, armed 
 		return tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(seq),0) FROM `+moveJournal).Scan(&head)
 	})
 	return head, err
+}
+
+func rejectStagedSQLiteTier(ctx context.Context, q queryer) error {
+	var hasMeta, staged bool
+	if err := q.QueryRowContext(ctx, `SELECT
+		EXISTS(SELECT 1 FROM main.sqlite_schema WHERE type='table' AND name='catalog_meta'),
+		EXISTS(SELECT 1 FROM main.sqlite_schema WHERE type='table' AND name IN ('catalog_titles_keep','catalog_titles_tierold'))`).Scan(&hasMeta, &staged); err != nil {
+		return err
+	}
+	if hasMeta && !staged {
+		if err := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM main.catalog_meta WHERE
+			k='tier_migrate_phase' AND v IN ('copy','swap','cleanup','orphans'))`).Scan(&staged); err != nil {
+			return err
+		}
+	}
+	if staged {
+		return fmt.Errorf("%w: resume and finish the SQLite catalogue tier migration before moving to PostgreSQL", ErrMoveUpgradePending)
+	}
+	return nil
 }
 
 // clearJournal empties the journal and restarts its numbering.
