@@ -11,6 +11,7 @@ import {
 import {
   LayerFontControl,
   LogoBoxControls,
+  PosterFramingControls,
   ShadeBandControls,
 } from "../pages/metadata/studio/DesignLayerControls";
 
@@ -71,6 +72,126 @@ describe("exact Studio layers", () => {
     const next = onChange.mock.calls[0]![0] as DesignLayers;
     expect(next.bottomShade).toBeDefined();
     expect(next.topShade).toBeUndefined();
+  });
+
+  it("normalizes frame, border, shade matte, and logo recolor/alignment", () => {
+    expect(normalizeDesignLayers({ frame: { zoom: 1, shiftX: 0, shiftY: 0 } })).toBeUndefined();
+    expect(normalizeDesignLayers({ border: { width: 0 } })).toBeUndefined();
+    expect(
+      normalizeDesignLayers({
+        frame: { zoom: 3, shiftX: -0.9, shiftY: -0.04 },
+        border: { width: 8, color: "#ABCDEF" },
+        bottomShade: { matte: 0.9, height: 0.3, opacity: 0.9, curve: 1, tint: "" },
+        logo: {
+          maxWidth: 0.72,
+          maxHeight: 0.16,
+          bottom: 0.08,
+          anchor: "center",
+          capHeight: 0.18,
+          colorMode: "hex",
+          colorHex: "#FF00AA",
+          hAlign: "left",
+          vAlign: "bottom",
+        },
+      }),
+    ).toEqual({
+      frame: { zoom: 2, shiftX: -0.5, shiftY: -0.04 },
+      border: { width: 8, color: "#abcdef" },
+      bottomShade: { matte: 0.5, height: 0.3, opacity: 0.9, curve: 1, tint: "" },
+      logo: {
+        maxWidth: 0.72,
+        maxHeight: 0.16,
+        bottom: 0.08,
+        anchor: "center",
+        capHeight: 0.18,
+        colorMode: "hex",
+        colorHex: "#ff00aa",
+        hAlign: "left",
+        vAlign: "bottom",
+      },
+    });
+  });
+
+  it("supports Dark Matte and Logoless presets and framing/border controls", () => {
+    for (const id of ["dark_matte", "logoless_clean", "logoless_border"]) {
+      const applied = applyPresetById(normalizeOverlays({}), id);
+      expect(detectPresetId(applied)).toBe(id);
+      if (id.startsWith("logoless_")) {
+        expect(applied.artworkMode).toBe("textless_only");
+        expect(applied.enabled).toBe(true);
+      }
+    }
+    const onChange = vi.fn();
+    const { rerender } = render(<PosterFramingControls layers={undefined} onChange={onChange} />);
+    expect(screen.queryByRole("button", { name: "Reset artwork framing" })).toBeNull();
+    fireEvent.click(screen.getByRole("switch", { name: "Poster border" }));
+    expect((onChange.mock.calls[0]![0] as DesignLayers).border).toEqual({
+      width: 8,
+      color: "#ffffff",
+    });
+    rerender(
+      <PosterFramingControls
+        layers={normalizeDesignLayers({ frame: { zoom: 1.2, shiftY: -0.05 } })}
+        onChange={onChange}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Reset artwork framing" }));
+    expect(onChange.mock.calls[1]![0]).toBeUndefined();
+  });
+
+  it("edits logo color mode and alignment inside LogoBoxControls", () => {
+    const onChange = vi.fn();
+    const layers = normalizeDesignLayers({
+      logo: { maxWidth: 0.75, maxHeight: 0.25, bottom: 0.1, anchor: "center", capHeight: 0.2 },
+    });
+    const { rerender } = render(<LogoBoxControls layers={layers} onChange={onChange} />);
+    const colorGroup = screen.getByRole("group", { name: "Logo color" });
+    expect(within(colorGroup).getByRole("button", { name: "Match poster" })).toBeInTheDocument();
+    expect(within(colorGroup).getByRole("button", { name: "Custom" })).toBeInTheDocument();
+    fireEvent.click(within(colorGroup).getByRole("button", { name: "White" }));
+    expect((onChange.mock.calls[0]![0] as DesignLayers).logo?.colorMode).toBe("white");
+    fireEvent.click(
+      within(screen.getByRole("group", { name: "Horizontal align" })).getByRole("button", {
+        name: "Left",
+      }),
+    );
+    expect((onChange.mock.calls[1]![0] as DesignLayers).logo?.hAlign).toBe("left");
+    expect(screen.getByRole("group", { name: "Vertical align" })).toBeInTheDocument();
+    fireEvent.click(
+      within(screen.getByRole("group", { name: "Logo sits" })).getByRole("button", {
+        name: "On the line",
+      }),
+    );
+    expect((onChange.mock.calls[2]![0] as DesignLayers).logo?.anchor).toBe("bottom");
+    expect((onChange.mock.calls[2]![0] as DesignLayers).logo?.vAlign).toBeUndefined();
+    rerender(
+      <LogoBoxControls
+        layers={normalizeDesignLayers({
+          logo: { maxWidth: 0.75, maxHeight: 0.25, bottom: 0.1, anchor: "bottom", capHeight: 0.2 },
+        })}
+        onChange={onChange}
+      />,
+    );
+    expect(screen.queryByRole("group", { name: "Vertical align" })).toBeNull();
+  });
+
+  it("preserves new quality icon styles and credits icon choices in normalizeOverlays", () => {
+    for (const qualityStyle of ["media_badges", "glass_stack", "minimal_icons"] as const) {
+      const normalized = normalizeOverlays({ quality: true, qualityStyle });
+      expect(normalized.qualityStyle).toBe(qualityStyle);
+    }
+    for (const creditsIcon of [
+      "clapper",
+      "popcorn",
+      "sparkles",
+      "ticket",
+      "film",
+      "star",
+      "text",
+    ] as const) {
+      const normalized = normalizeOverlays({ canvas: { creditsIcon } });
+      expect(normalized.canvas?.creditsIcon).toBe(creditsIcon);
+    }
   });
 
   it("lists server fonts and keeps an unknown imported font visible", async () => {
@@ -146,7 +267,9 @@ describe("exact ratings and ribbon sections", () => {
   it("switches the info line to a Rating Bar with an optional score bar and glow", async () => {
     const { RatingsLayerControls } = await import("../pages/metadata/studio/DesignSectionControls");
     const onChange = vi.fn();
-    const layers = normalizeDesignLayers({ info: { kind: "ratingBar", fields: ["genre", "year"] } });
+    const layers = normalizeDesignLayers({
+      info: { kind: "ratingBar", fields: ["genre", "year"] },
+    });
     render(<RatingsLayerControls layers={layers} onChange={onChange} />);
     expect(screen.queryByRole("button", { name: "Separator" })).toBeNull();
     fireEvent.click(screen.getByRole("switch", { name: "Use Score bar" }));
@@ -172,9 +295,11 @@ describe("exact ratings and ribbon sections", () => {
       fill: "tone",
       textColor: "#e1e1e1",
     });
-    expect(
-      normalizeDesignLayers({ sash: { ...on.sash!, fill: "custom" } })?.sash?.colors,
-    ).toEqual({ hi: "#3cbeb4", lo: "#1e8278", border: "#64dcd2" });
+    expect(normalizeDesignLayers({ sash: { ...on.sash!, fill: "custom" } })?.sash?.colors).toEqual({
+      hi: "#3cbeb4",
+      lo: "#1e8278",
+      border: "#64dcd2",
+    });
     rerender(<RibbonLayerControls layers={on} onChange={onChange} />);
     expect(screen.getByRole("button", { name: "Corner" })).toHaveTextContent("Right");
   });

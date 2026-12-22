@@ -53,6 +53,8 @@ func posterSourceLabel(source core.MetadataSource) (string, string) {
 		return "TMDB", "TMDB"
 	case core.MetadataTVDB:
 		return "TVDB", "TheTVDB"
+	case core.MetadataFanart:
+		return "Fanart.tv", "Fanart.tv"
 	default:
 		name := core.MetadataSourceName(source)
 		return name, name

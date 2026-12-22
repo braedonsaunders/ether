@@ -56,14 +56,21 @@ export function MetadataCatalogue({
   const policyLocks = useAppOptional()?.boot.locked;
   const keyFixed = policyLocks?.includes(`catalog.${provider.key}`);
   const switchFixed = policyLocks?.includes(
-    source === "tvdb" ? "catalog.tvdbDisabled" : "catalog.tmdbDisabled",
+    source === "tvdb"
+      ? "catalog.tvdbDisabled"
+      : source === "fanart"
+        ? "catalog.fanartDisabled"
+        : "catalog.tmdbDisabled",
   );
   const ready = bundled || fromEnvironment || secretConfigured(storedKey);
   const effectiveKey = key ?? storedKey;
   const allowEmptyTest = (bundled && enabled) || fromEnvironment;
   const busy = saving || test.status === "running";
   const switchLocked =
-    locked || switchFixed || (source === "tvdb" && (fromEnvironment || hasDefault));
+    locked ||
+    switchFixed ||
+    (source === "tvdb" && (fromEnvironment || hasDefault)) ||
+    (source === "fanart" && fromEnvironment);
   const actionLabel = enabled
     ? t("Manage {app}", { app: provider.name })
     : t("Set up {app}", { app: provider.name });
@@ -136,11 +143,9 @@ export function MetadataCatalogue({
         ? t("Ether includes a key. You can use your own.")
         : t("Use your own key");
   const emptyKeyDisconnects =
-    source === "tvdb" &&
+    ((source === "tvdb" && !hasDefault && !builtInAvailable) || source === "fanart") &&
     enabled &&
     !fromEnvironment &&
-    !hasDefault &&
-    !builtInAvailable &&
     !effectiveKey.trim();
   const fields = (
     <>
@@ -288,9 +293,17 @@ const attributionLink = (href: string, name: string) => (
   </a>
 );
 
-/** The attribution TMDB's and TheTVDB's terms ask for, for the sources that are on. */
-export function MetadataAttribution({ tmdb, tvdb }: { tmdb: boolean; tvdb: boolean }) {
-  if (!tmdb && !tvdb) return null;
+/** The attribution TMDB's, TheTVDB's and Fanart.tv's terms ask for, for the sources that are on. */
+export function MetadataAttribution({
+  tmdb,
+  tvdb,
+  fanart = false,
+}: {
+  tmdb: boolean;
+  tvdb: boolean;
+  fanart?: boolean;
+}) {
+  if (!tmdb && !tvdb && !fanart) return null;
   return (
     <p className="text-xs text-fg-muted">
       {tmdb
@@ -298,7 +311,7 @@ export function MetadataAttribution({ tmdb, tvdb }: { tmdb: boolean; tvdb: boole
             tmdb: attributionLink("https://www.themoviedb.org", "TMDB"),
           })
         : null}
-      {tmdb && tvdb ? " " : null}
+      {tmdb && (tvdb || fanart) ? " " : null}
       {tvdb
         ? tx(
             "Metadata provided by {tvdb}. Please consider adding missing information or subscribing.",
@@ -306,6 +319,12 @@ export function MetadataAttribution({ tmdb, tvdb }: { tmdb: boolean; tvdb: boole
               tvdb: attributionLink("https://thetvdb.com/subscribe", "TheTVDB"),
             },
           )
+        : null}
+      {tvdb && fanart ? " " : null}
+      {fanart
+        ? tx("Artwork provided by {fanart}.", {
+            fanart: attributionLink("https://fanart.tv", "Fanart.tv"),
+          })
         : null}
     </p>
   );

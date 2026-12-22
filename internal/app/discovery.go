@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"errors"
+	"github.com/braedonsaunders/ether/internal/artwork"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/discovery"
 	"github.com/braedonsaunders/ether/internal/experience"
@@ -195,7 +196,7 @@ func (a *App) buildDiscovery() {
 		deps.Visibility = vis
 		return discoveryLibraryAllowed(experience.BindLibraryTitleScope(vis, deps))(ctx, u, titles)
 	}
-	a.overlays = overlays.New(a.db, overlays.Options{CacheDir: filepath.Join(a.localCacheRoot(), "overlays"), BackgroundDisk: true, PlaybackBusy: func() bool { return a.transcoder.LocalEncodingCount() > 0 }, Images: a.images, PosterSources: a.posterSources, OwnerArtworkVersion: a.studioOwnerArtworkVersion, OwnerArtwork: a.studioOwnerArtwork, SkipTitleLayers: a.studioSkipTitleLayers, CollectionSubject: a.studioCollectionSubject, Allowed: a.safety.ScheduledAllowedInContext, Ratings: a.ratings, CatalogueRatings: a.catalog.TMDBConfigured, CatalogRegion: func() string { return a.cfg.Read().Catalog.Region }, FactsFor: a.overlayFacts, PreparePage: a.prepareOverlayPage, CreditsPage: a.catalog.CreditsPage, ReleaseEvidence: a.posterReleaseEvidence, Variants: a.artworkVariants, PluginBadges: a.overlayPluginBadgeSets, Taste: func(ctx context.Context, u *core.User) []string {
+	a.overlays = overlays.New(a.db, overlays.Options{CacheDir: filepath.Join(a.localCacheRoot(), "overlays"), BackgroundDisk: true, PlaybackBusy: func() bool { return a.transcoder.LocalEncodingCount() > 0 }, Images: a.images, PosterSources: a.posterSources, OwnerArtworkVersion: a.studioOwnerArtworkVersion, OwnerArtwork: a.studioOwnerArtwork, SkipTitleLayers: a.studioSkipTitleLayers, CollectionSubject: a.studioCollectionSubject, Allowed: a.safety.ScheduledAllowedInContext, Ratings: a.ratings, CatalogueRatings: a.catalog.TMDBConfigured, CatalogRegion: func() string { return a.cfg.Read().Catalog.Region }, FactsFor: a.overlayFacts, PreparePage: a.prepareOverlayPage, CreditsPage: a.catalog.CreditsPage, ReleaseEvidence: a.posterReleaseEvidence, Variants: a.artworkVariants, FallbackLogo: a.fanartFallbackLogo, PluginBadges: a.overlayPluginBadgeSets, Taste: func(ctx context.Context, u *core.User) []string {
 		p, err := a.personalize.Taste(ctx, u)
 		if err != nil {
 			return nil
@@ -539,17 +540,56 @@ func (a *App) sourceArtworkVariants(ctx context.Context, t *core.Title, source c
 		return nil
 	}
 	got, err := source.Images(ctx, ref)
-	if err != nil || (len(got.Posters) == 0 && len(got.Backdrops) == 0 && len(got.Thumbs) == 0) {
+	if err != nil || (len(got.Posters) == 0 && len(got.Backdrops) == 0 && len(got.Thumbs) == 0 && len(got.Logos) == 0) {
 		return nil
 	}
 	return &got
 }
 
+func (a *App) fanartFallbackLogo(ctx context.Context, t *core.Title, _ string) string {
+	if t == nil || a.catalog == nil || artwork.IsCachedArtworkOnly(ctx) {
+		return ""
+	}
+	src := a.catalog.MetadataSources().Get(core.MetadataFanart)
+	if src == nil || !src.Configured() || !src.Capabilities().Images {
+		return ""
+	}
+	bounded, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	got := a.sourceArtworkVariants(bounded, t, src)
+	if got == nil || len(got.Logos) == 0 {
+		return ""
+	}
+	return got.Logos[0].FilePath
+}
+
+func appendUniqueVariants(dst []overlays.Variant, src []core.ArtworkImageFile) []overlays.Variant {
+	if len(src) == 0 {
+		return dst
+	}
+	seen := make(map[string]bool, len(dst))
+	for _, v := range dst {
+		seen[v.Path] = true
+	}
+	for _, img := range src {
+		if img.FilePath == "" || seen[img.FilePath] {
+			continue
+		}
+		seen[img.FilePath] = true
+		dst = append(dst, overlays.Variant{Path: img.FilePath, Language: img.ISO639})
+	}
+	return dst
+}
+
 func (a *App) artworkVariants(ctx context.Context, t *core.Title, lang string) (overlays.Artwork, error) {
 	var images *core.Artwork
+	var primarySource core.MetadataSourceID
 	if t != nil && a.catalog != nil {
 		if sourceID, err := a.libraryMetadataSource(ctx, t); err == nil && sourceID != "" && sourceID != core.MetadataTMDB {
 			images = a.sourceArtworkVariants(ctx, t, a.catalog.MetadataSources().Get(sourceID))
+			if images != nil {
+				primarySource = sourceID
+			}
 		}
 	}
 	if images == nil {
@@ -560,6 +600,7 @@ func (a *App) artworkVariants(ctx context.Context, t *core.Title, lang string) (
 			if err != nil {
 				return overlays.Artwork{}, err
 			}
+			primarySource = core.MetadataTMDB
 		case t != nil && t.IDs.TVDB > 0:
 			source := a.catalog.MetadataSources().Get(core.MetadataTVDB)
 			if source == nil || !source.Configured() || !source.Capabilities().Images {
@@ -574,6 +615,7 @@ func (a *App) artworkVariants(ctx context.Context, t *core.Title, lang string) (
 				return overlays.Artwork{}, err
 			}
 			images = &got
+			primarySource = core.MetadataTVDB
 		default:
 			if t != nil && a.catalog != nil {
 				for _, source := range a.catalog.MetadataSources().Configured() {
@@ -582,24 +624,26 @@ func (a *App) artworkVariants(ctx context.Context, t *core.Title, lang string) (
 					}
 					if got := a.sourceArtworkVariants(ctx, t, source); got != nil {
 						images = got
+						primarySource = source.ID()
 						break
 					}
 				}
 			}
-			if images == nil {
-				return overlays.Artwork{}, nil
-			}
 		}
 	}
 	out := overlays.Artwork{}
-	for _, img := range images.Posters {
-		out.Posters = append(out.Posters, overlays.Variant{Path: img.FilePath, Language: img.ISO639})
+	if images != nil {
+		out.Posters = appendUniqueVariants(out.Posters, images.Posters)
+		out.Backdrops = appendUniqueVariants(out.Backdrops, images.Backdrops)
+		out.Stills = appendUniqueVariants(out.Stills, images.Still)
 	}
-	for _, img := range images.Backdrops {
-		out.Backdrops = append(out.Backdrops, overlays.Variant{Path: img.FilePath, Language: img.ISO639})
-	}
-	for _, img := range images.Still {
-		out.Stills = append(out.Stills, overlays.Variant{Path: img.FilePath, Language: img.ISO639})
+	if t != nil && a.catalog != nil && primarySource != core.MetadataFanart {
+		if fanartSrc := a.catalog.MetadataSources().Get(core.MetadataFanart); fanartSrc != nil && fanartSrc.Configured() && fanartSrc.Capabilities().Images {
+			if extra := a.sourceArtworkVariants(ctx, t, fanartSrc); extra != nil {
+				out.Posters = appendUniqueVariants(out.Posters, extra.Posters)
+				out.Backdrops = appendUniqueVariants(out.Backdrops, extra.Backdrops)
+			}
+		}
 	}
 	return out, nil
 }

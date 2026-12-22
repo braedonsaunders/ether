@@ -147,10 +147,37 @@ export function TmdbMark() {
 export function TraktMark() {
   return <BrandMark src={trakt} color="#ed1c24" />;
 }
+export function FanartMark() {
+  return (
+    <svg aria-hidden viewBox="0 0 32 32" className="size-7" fill="none">
+      <rect
+        x="3"
+        y="5"
+        width="26"
+        height="22"
+        rx="4"
+        fill="#32b4f2"
+        fillOpacity="0.16"
+        stroke="#32b4f2"
+        strokeWidth="2"
+      />
+      <circle cx="11" cy="12" r="2.5" fill="#32b4f2" />
+      <path
+        d="M5 23l7-6 5 4 4-3 6 5"
+        stroke="#32b4f2"
+        strokeWidth="2"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+}
 
 /** Vendored service marks, with a shared glyph for unbranded services. */
 export function IntegrationMark({ id }: { id: string }) {
   if (id === "tmdb") return <TmdbMark />;
+  if (id === "tvdb") return <Plug className="size-7" aria-hidden />;
+  if (id === "fanart") return <FanartMark />;
   if (id === "trakt") return <TraktMark />;
   if (id === "simkl") return <SimklMark />;
   if (id === "plexservers") return <PlexMark />;

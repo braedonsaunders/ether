@@ -5,6 +5,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/fanart"
 	"github.com/braedonsaunders/ether/internal/tmdb"
 	"github.com/braedonsaunders/ether/internal/tvdb"
 )
@@ -49,6 +50,7 @@ func (h *Handler) handleMetadataSources(w http.ResponseWriter, _ *http.Request) 
 	cards := []metadataSourceCard{
 		{ID: core.MetadataTMDB, Name: "TMDB", KeySource: tmdbKeySource, Enabled: !cfg.TMDBDisabled, Movies: true, Shows: true},
 		{ID: core.MetadataTVDB, Name: "TheTVDB", KeySource: tvdbKeySource, HasDefault: tvdbHasDefault, Bundled: tvdb.HasBundledKey(), Enabled: tvdb.Enabled(cfg), Movies: true, Shows: true},
+		{ID: core.MetadataFanart, Name: "Fanart.tv", KeySource: fanart.KeySource(cfg), Enabled: fanart.Enabled(cfg), Movies: false, Shows: false},
 	}
 	for i := range cards {
 		if source := registry.Get(cards[i].ID); source != nil {
@@ -59,7 +61,7 @@ func (h *Handler) handleMetadataSources(w http.ResponseWriter, _ *http.Request) 
 		cards[i].MediaTypes = metadataCardMediaTypes(cards[i].Movies, cards[i].Shows)
 	}
 	for _, source := range registry.All() {
-		if source.ID() == core.MetadataTMDB || source.ID() == core.MetadataTVDB {
+		if source.ID() == core.MetadataTMDB || source.ID() == core.MetadataTVDB || source.ID() == core.MetadataFanart {
 			continue
 		}
 		caps := source.Capabilities()

@@ -20,6 +20,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/datafs"
 	"github.com/braedonsaunders/ether/internal/egress"
+	"github.com/braedonsaunders/ether/internal/fanart"
 	"github.com/braedonsaunders/ether/internal/newznab"
 	"github.com/braedonsaunders/ether/internal/operatorpolicy"
 	"github.com/braedonsaunders/ether/internal/plextv"
@@ -730,6 +731,26 @@ func (h *Handler) handleTestTVDB(w http.ResponseWriter, r *http.Request) {
 			ctx = egress.WithOperatorCredential(ctx)
 		}
 		return tvdb.Test(ctx, key)
+	})
+}
+
+func (h *Handler) handleTestFanart(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Key string `json:"key"`
+	}
+	if !decodeTestBody(w, r, &body) {
+		return
+	}
+	key := body.Key
+	var operator bool
+	if isRedacted(key) || strings.TrimSpace(key) == "" {
+		key, operator = fanart.CandidateCredential(h.deps.Config.Get().Catalog)
+	}
+	h.runTest(w, r, func(ctx context.Context) error {
+		if operator {
+			ctx = egress.WithOperatorCredential(ctx)
+		}
+		return fanart.Test(ctx, key)
 	})
 }
 

@@ -16,8 +16,6 @@ import {
   Copy,
   Eye,
   EyeOff,
-  Film,
-  Star,
   Type,
   Lock,
   Plus,
@@ -68,6 +66,7 @@ import {
 import {
   LayerFontControl,
   LogoBoxControls,
+  PosterFramingControls,
   ShadeBandControls,
   TitleTextControls,
 } from "./DesignLayerControls";
@@ -293,6 +292,57 @@ function RibbonShapePreview({ shape }: { shape: Exclude<RibbonShape, "" | "off">
   );
 }
 
+function CreditsIconPreview({
+  icon,
+}: {
+  icon: "clapper" | "popcorn" | "sparkles" | "ticket" | "film" | "star" | "text";
+}) {
+  if (icon === "text") return <Type className="h-5 w-5" aria-hidden="true" />;
+  return (
+    <svg viewBox="0 0 24 24" className="h-5 w-5 fill-current" aria-hidden="true">
+      {icon === "clapper" ? (
+        <>
+          <path d="M3.5 9.2L20.1 4.8l.95 3.55L4.45 12.75 3.5 9.2z" />
+          <path
+            fillRule="evenodd"
+            d="M3 10h18v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-9zm3 2v2h3.5l1.2-2H6zm5.9 0l-1.2 2h3l1.2-2h-3zm4.2 0l-1.2 2H18v-2h-1.9z"
+          />
+        </>
+      ) : icon === "popcorn" ? (
+        <>
+          <circle cx="8" cy="7.5" r="2.6" />
+          <circle cx="12" cy="5.5" r="2.9" />
+          <circle cx="16" cy="7.5" r="2.6" />
+          <circle cx="10.2" cy="8.8" r="2.3" />
+          <circle cx="13.8" cy="8.8" r="2.3" />
+          <path
+            fillRule="evenodd"
+            d="M5.5 10h13l-1.6 10.6a1.6 1.6 0 0 1-1.58 1.4H8.68a1.6 1.6 0 0 1-1.58-1.4L5.5 10zm3.1 2l1 8h1.5l-.6-8H8.6zm4.9 0l-.6 8h1.5l1-8h-1.9z"
+          />
+        </>
+      ) : icon === "sparkles" ? (
+        <>
+          <path d="M10.5 3l1.95 6.05L18.5 11l-6.05 1.95L10.5 19l-1.95-6.05L2.5 11l6.05-1.95L10.5 3z" />
+          <path d="M18.5 3l.85 2.65L22 6.5l-2.65.85L18.5 10l-.85-2.65L15 6.5l2.65-.85L18.5 3z" />
+          <path d="M18 15l.7 2.1L20.8 17.8l-2.1.7L18 20.6l-.7-2.1-2.1-.7 2.1-.7L18 15z" />
+        </>
+      ) : icon === "ticket" ? (
+        <path
+          fillRule="evenodd"
+          d="M3.5 6h17A1.5 1.5 0 0 1 22 7.5v2.3a2.2 2.2 0 0 0 0 4.4v2.3a1.5 1.5 0 0 1-1.5 1.5h-17A1.5 1.5 0 0 1 2 16.5v-2.3a2.2 2.2 0 0 0 0-4.4V7.5A1.5 1.5 0 0 1 3.5 6zM12 8.2l1.05 2.15 2.38.35-1.72 1.67.41 2.36L12 13.62l-2.12 1.11.41-2.36-1.72-1.67 2.38-.35L12 8.2z"
+        />
+      ) : icon === "star" ? (
+        <path d="M12 2.2l2.92 5.91 6.53.95-4.73 4.61 1.12 6.5L12 17.1l-5.84 3.07 1.12-6.5-4.73-4.61 6.53-.95L12 2.2z" />
+      ) : (
+        <path
+          fillRule="evenodd"
+          d="M4 3h16a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2zm0 2v2h2V5H4zm0 4v2h2V9H4zm0 4v2h2v-2H4zm0 4v2h2v-2H4zM18 5v2h2V5h-2zm0 4v2h2V9h-2zm0 4v2h2v-2h-2zm0 4v2h2v-2h-2zM8 5v6h8V5H8zm0 8v6h8v-6H8z"
+        />
+      )}
+    </svg>
+  );
+}
+
 function QualityStylePreview({ style }: { style: Exclude<QualityStyle, "" | "off" | "pills"> }) {
   return (
     <MiniCardCanvas>
@@ -307,9 +357,147 @@ function QualityStylePreview({ style }: { style: Exclude<QualityStyle, "" | "off
         </>
       ) : style === "icon_row" ? (
         <>
-          <rect x="13" y="4" width="8" height="6" rx="2" fill="#38bdf8" />
-          <rect x="22.5" y="4" width="8" height="6" rx="2" fill="#d4a574" />
-          <rect x="32" y="4" width="8" height="6" rx="2" fill="#a78bfa" />
+          <rect
+            x="11"
+            y="4"
+            width="9"
+            height="6"
+            rx="2"
+            fill="#18202c"
+            stroke="#efc76c"
+            strokeWidth="0.8"
+          />
+          <circle cx="13.8" cy="7" r="1.2" fill="#efc76c" />
+          <rect
+            x="21.5"
+            y="4"
+            width="8.5"
+            height="6"
+            rx="2"
+            fill="#2d1962"
+            stroke="#b898ff"
+            strokeWidth="0.8"
+          />
+          <circle cx="24.2" cy="7" r="1.2" fill="#b898ff" />
+          <rect
+            x="31.5"
+            y="4"
+            width="9"
+            height="6"
+            rx="2"
+            fill="#0d253d"
+            stroke="#56c2ff"
+            strokeWidth="0.8"
+          />
+          <circle cx="34.2" cy="7" r="1.2" fill="#56c2ff" />
+        </>
+      ) : style === "media_badges" ? (
+        <>
+          <rect
+            x="13"
+            y="4"
+            width="8.2"
+            height="10"
+            rx="1.8"
+            fill="#0b0f16"
+            stroke="#efc76c"
+            strokeWidth="0.7"
+          />
+          <rect x="14" y="4.5" width="6.2" height="1.2" rx="0.5" fill="#efc76c" />
+          <circle cx="17.1" cy="8.4" r="1.6" fill="#efc76c" />
+          <rect x="14.7" y="11.2" width="4.8" height="1.2" rx="0.5" fill="#ffffff" />
+          <rect
+            x="22.6"
+            y="4"
+            width="8.2"
+            height="10"
+            rx="1.8"
+            fill="#0b0f16"
+            stroke="#b898ff"
+            strokeWidth="0.7"
+          />
+          <rect x="23.6" y="4.5" width="6.2" height="1.2" rx="0.5" fill="#b898ff" />
+          <circle cx="26.7" cy="8.4" r="1.6" fill="#b898ff" />
+          <rect x="24.3" y="11.2" width="4.8" height="1.2" rx="0.5" fill="#ffffff" />
+          <rect
+            x="32.2"
+            y="4"
+            width="8.2"
+            height="10"
+            rx="1.8"
+            fill="#0b0f16"
+            stroke="#56c2ff"
+            strokeWidth="0.7"
+          />
+          <rect x="33.2" y="4.5" width="6.2" height="1.2" rx="0.5" fill="#56c2ff" />
+          <circle cx="36.3" cy="8.4" r="1.6" fill="#56c2ff" />
+          <rect x="33.9" y="11.2" width="4.8" height="1.2" rx="0.5" fill="#ffffff" />
+        </>
+      ) : style === "glass_stack" ? (
+        <>
+          <rect
+            x="25"
+            y="3.5"
+            width="15"
+            height="5"
+            rx="2.5"
+            fill="#0c1018"
+            stroke="#efc76c"
+            strokeWidth="0.8"
+          />
+          <circle cx="27.8" cy="6" r="1.1" fill="#efc76c" />
+          <rect x="30.2" y="5.4" width="7.5" height="1.2" rx="0.6" fill="#ffffff" />
+          <rect
+            x="25"
+            y="9.8"
+            width="15"
+            height="5"
+            rx="2.5"
+            fill="#0c1018"
+            stroke="#b898ff"
+            strokeWidth="0.8"
+          />
+          <circle cx="27.8" cy="12.3" r="1.1" fill="#b898ff" />
+          <rect x="30.2" y="11.7" width="7.5" height="1.2" rx="0.6" fill="#ffffff" />
+          <rect
+            x="25"
+            y="16.1"
+            width="15"
+            height="5"
+            rx="2.5"
+            fill="#0c1018"
+            stroke="#56c2ff"
+            strokeWidth="0.8"
+          />
+          <circle cx="27.8" cy="18.6" r="1.1" fill="#56c2ff" />
+          <rect x="30.2" y="18" width="7.5" height="1.2" rx="0.6" fill="#ffffff" />
+        </>
+      ) : style === "minimal_icons" ? (
+        <>
+          <circle cx="15" cy="7" r="1.5" fill="currentColor" />
+          <rect x="17.3" y="6.3" width="3.5" height="1.4" rx="0.5" fill="currentColor" />
+          <line
+            x1="22.4"
+            y1="5"
+            x2="22.4"
+            y2="9"
+            stroke="currentColor"
+            strokeOpacity="0.45"
+            strokeWidth="0.7"
+          />
+          <circle cx="25.2" cy="7" r="1.5" fill="currentColor" />
+          <rect x="27.5" y="6.3" width="3.5" height="1.4" rx="0.5" fill="currentColor" />
+          <line
+            x1="32.6"
+            y1="5"
+            x2="32.6"
+            y2="9"
+            stroke="currentColor"
+            strokeOpacity="0.45"
+            strokeWidth="0.7"
+          />
+          <circle cx="35.4" cy="7" r="1.5" fill="currentColor" />
+          <rect x="37.7" y="6.3" width="2.8" height="1.4" rx="0.5" fill="currentColor" />
         </>
       ) : (
         <rect
@@ -437,7 +625,7 @@ function RatingLayoutPreview({ layout }: { layout: Exclude<RatingLayout, "" | "o
   );
 }
 
-function ArtworkModePreview({ mode }: { mode: "textless" | "original" }) {
+function ArtworkModePreview({ mode }: { mode: "textless" | "textless_only" | "original" }) {
   return (
     <MiniCardCanvas>
       {mode === "textless" ? (
@@ -461,6 +649,8 @@ function ArtworkModePreview({ mode }: { mode: "textless" | "original" }) {
             strokeLinecap="round"
           />
         </>
+      ) : mode === "textless_only" ? (
+        <rect x="6" y="5" width="32" height="20" rx="2.5" fill="currentColor" fillOpacity="0.14" />
       ) : (
         <>
           <rect x="8" y="6" width="28" height="10" rx="2" fill="currentColor" fillOpacity="0.14" />
@@ -1158,15 +1348,27 @@ export function PosterInspector({
                   "Show a badge when movie information lists a scene during or after the credits.",
                 )}
               </p>
-              <VisualCardGrid<"film" | "star" | "text">
+              <VisualCardGrid<
+                "clapper" | "popcorn" | "sparkles" | "ticket" | "film" | "star" | "text"
+              >
                 label={t("Icon")}
                 columns={3}
                 value={settings.canvas?.creditsIcon || "film"}
                 disabled={disabled}
-                options={(["film", "star", "text"] as const).map((value) => ({
+                options={(
+                  [
+                    { value: "clapper", label: t("Clapperboard") },
+                    { value: "popcorn", label: t("Popcorn") },
+                    { value: "sparkles", label: t("Sparkles") },
+                    { value: "ticket", label: t("Ticket") },
+                    { value: "film", label: t("Film") },
+                    { value: "star", label: t("Star") },
+                    { value: "text", label: t("Text") },
+                  ] as const
+                ).map(({ value, label }) => ({
                   value,
-                  label: value === "film" ? t("Film") : value === "star" ? t("Star") : t("Text"),
-                  preview: value === "film" ? <Film /> : value === "star" ? <Star /> : <Type />,
+                  label,
+                  preview: <CreditsIconPreview icon={value} />,
                 }))}
                 onChange={(creditsIcon) =>
                   commitPatch({ canvas: { ...settings.canvas, creditsIcon } })
@@ -1215,6 +1417,26 @@ export function PosterInspector({
                 }
                 options={[
                   {
+                    value: "media_badges",
+                    label: t("Media emblems"),
+                    preview: <QualityStylePreview style="media_badges" />,
+                  },
+                  {
+                    value: "glass_stack",
+                    label: t("Glass stack"),
+                    preview: <QualityStylePreview style="glass_stack" />,
+                  },
+                  {
+                    value: "icon_row",
+                    label: t("Badge row"),
+                    preview: <QualityStylePreview style="icon_row" />,
+                  },
+                  {
+                    value: "minimal_icons",
+                    label: t("Minimal icons"),
+                    preview: <QualityStylePreview style="minimal_icons" />,
+                  },
+                  {
                     value: "bookmark",
                     label: t("Corner bookmark"),
                     preview: <QualityStylePreview style="bookmark" />,
@@ -1228,11 +1450,6 @@ export function PosterInspector({
                     value: "quality_age",
                     label: t("Quality + age"),
                     preview: <QualityStylePreview style="quality_age" />,
-                  },
-                  {
-                    value: "icon_row",
-                    label: t("Badge row"),
-                    preview: <QualityStylePreview style="icon_row" />,
                   },
                   {
                     value: "age_only",
@@ -1470,20 +1687,31 @@ export function PosterInspector({
 
           {selectedLayer.kind === "logo" ? (
             <>
-              <VisualCardGrid<"textless" | "original">
+              <VisualCardGrid<"textless" | "textless_only" | "original">
                 label={t("Artwork mode")}
-                columns={2}
+                columns={3}
                 disabled={disabled}
-                value={settings.artworkMode === "original" ? "original" : "textless"}
+                value={
+                  settings.artworkMode === "original"
+                    ? "original"
+                    : settings.artworkMode === "textless_only"
+                      ? "textless_only"
+                      : "textless"
+                }
                 options={[
                   {
                     value: "textless",
-                    label: t("Textless + clearlogo"),
+                    label: t("Textless + logo"),
                     preview: <ArtworkModePreview mode="textless" />,
                   },
                   {
+                    value: "textless_only",
+                    label: t("Logoless"),
+                    preview: <ArtworkModePreview mode="textless_only" />,
+                  },
+                  {
                     value: "original",
-                    label: t("Original art"),
+                    label: t("Original"),
                     preview: <ArtworkModePreview mode="original" />,
                   },
                 ]}
@@ -1870,20 +2098,31 @@ export function PosterInspector({
         ) : null}
       </InspectorSection>
       <InspectorSection title={t("Artwork & delivery")} open>
-        <VisualCardGrid<"textless" | "original">
+        <VisualCardGrid<"textless" | "textless_only" | "original">
           label={t("Artwork mode")}
-          columns={2}
+          columns={3}
           disabled={disabled}
-          value={settings.artworkMode === "textless" ? "textless" : "original"}
+          value={
+            settings.artworkMode === "textless"
+              ? "textless"
+              : settings.artworkMode === "textless_only"
+                ? "textless_only"
+                : "original"
+          }
           options={[
             {
               value: "textless",
-              label: t("Textless + clearlogo"),
+              label: t("Textless + logo"),
               preview: <ArtworkModePreview mode="textless" />,
             },
             {
+              value: "textless_only",
+              label: t("Logoless"),
+              preview: <ArtworkModePreview mode="textless_only" />,
+            },
+            {
               value: "original",
-              label: t("Original art"),
+              label: t("Original"),
               preview: <ArtworkModePreview mode="original" />,
             },
           ]}
@@ -1910,25 +2149,40 @@ export function PosterInspector({
           }
         />
 
-        {settings.artworkMode === "textless" ? (
-          <SegmentedToggle<Exclude<LogoSize, "">>
-            label={t("Clearlogo size")}
-            disabled={disabled}
-            value={settings.logoSize || "medium"}
-            options={[
-              { value: "small", label: t("Small") },
-              { value: "medium", label: t("Medium") },
-              { value: "large", label: t("Large") },
-            ]}
-            onChange={(logoSize) => commitPatch({ logoSize })}
-          />
-        ) : null}
-
-        <TitleTextControls
+        <PosterFramingControls
           layers={settings.layers}
           disabled={disabled}
           onChange={(layers) => commitPatch({ layers })}
         />
+
+        {settings.artworkMode === "textless" ? (
+          <>
+            <SegmentedToggle<Exclude<LogoSize, "">>
+              label={t("Clearlogo size")}
+              disabled={disabled}
+              value={settings.logoSize || "medium"}
+              options={[
+                { value: "small", label: t("Small") },
+                { value: "medium", label: t("Medium") },
+                { value: "large", label: t("Large") },
+              ]}
+              onChange={(logoSize) => commitPatch({ logoSize })}
+            />
+            <LogoBoxControls
+              layers={settings.layers}
+              disabled={disabled}
+              onChange={(layers) => commitPatch({ layers })}
+            />
+          </>
+        ) : null}
+
+        {settings.artworkMode !== "textless_only" ? (
+          <TitleTextControls
+            layers={settings.layers}
+            disabled={disabled}
+            onChange={(layers) => commitPatch({ layers })}
+          />
+        ) : null}
 
         <VisualCardGrid<"tinted" | "dark" | "none">
           label={t("Backdrop vignette")}
@@ -1949,6 +2203,12 @@ export function PosterInspector({
             { value: "none", label: t("None"), preview: <VignettePreview mode="none" /> },
           ]}
           onChange={(vignette) => commitPatch({ vignette: vignette as VignetteMode })}
+        />
+
+        <ShadeBandControls
+          layers={settings.layers}
+          disabled={disabled}
+          onChange={(layers) => commitPatch({ layers })}
         />
 
         <div className="space-y-2 border-t border-border/70 pt-3">

@@ -34,7 +34,7 @@ func (c *Catalog) providerShow(ctx context.Context, show *core.Title, source cor
 	switch source.ID() {
 	case core.MetadataTMDB:
 		id = show.IDs.TMDB
-	case core.MetadataTVDB:
+	case core.MetadataTVDB, core.MetadataFanart:
 		id = show.IDs.TVDB
 	}
 	if id > 0 {

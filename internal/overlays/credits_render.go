@@ -33,7 +33,7 @@ func loadCreditsGlyph(ctx context.Context, icon string, height int) image.Image 
 	switch icon {
 	case "":
 		icon = "film"
-	case "film", "star":
+	case "film", "star", "clapper", "popcorn", "sparkles", "ticket":
 	default:
 		return nil
 	}
@@ -106,12 +106,13 @@ func (s *Service) paintCreditsBadge(ctx context.Context, dst *image.RGBA, label,
 	ink := color.NRGBA{R: 255, G: 255, B: 255, A: 255}
 	backdrop := cfg.Canvas.CreditsBackdrop
 	if backdrop != "none" {
-		fill, border, borderWidth := accent, color.NRGBA{}, 0
+		fill, border, borderWidth := accent, color.NRGBA{R: 255, G: 255, B: 255, A: 68}, sc(1)
 		fill.A = 245
 		if backdrop == "frosted" {
 			fill = color.NRGBA{R: tint.R, G: tint.G, B: tint.B, A: 220}
 			border, borderWidth = color.NRGBA{R: 255, G: 255, B: 255, A: 86}, sc(1)
 		}
+		drawSoftDropShadow(dst, rect, sc(8), max(2, sc(2)), 115)
 		paintCanvasPlate(dst, rect, sc(8), fill, border, borderWidth)
 		ink = readableInk(fill)
 	}

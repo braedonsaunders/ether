@@ -621,6 +621,8 @@ export interface EtherConfig {
     tvdbKey: string;
     tvdbDisabled?: boolean;
     tvdbBuiltIn?: boolean;
+    fanartKey?: string;
+    fanartDisabled?: boolean;
     language: string;
     region: string;
     minPopularity: number;

@@ -8,6 +8,28 @@
  * of its height. Field names mirror internal/overlays/design_layers.go.
  */
 
+export type ArtFrame = {
+  zoom?: number;
+  shiftX?: number;
+  shiftY?: number;
+};
+
+export const ART_FRAME_DEFAULT: Required<ArtFrame> = {
+  zoom: 1,
+  shiftX: 0,
+  shiftY: 0,
+};
+
+export type BorderLayer = {
+  width: number;
+  color?: string;
+};
+
+export const BORDER_LAYER_DEFAULT: Required<BorderLayer> = {
+  width: 8,
+  color: "#ffffff",
+};
+
 export type LogoBox = {
   maxWidth: number;
   maxHeight: number;
@@ -15,6 +37,10 @@ export type LogoBox = {
   anchor: "center" | "bottom";
   capHeight: number;
   shadow?: "soft" | "strong" | "wide";
+  colorMode?: "" | "original" | "white" | "match" | "hex";
+  colorHex?: string;
+  hAlign?: "" | "left" | "center" | "right";
+  vAlign?: "" | "top" | "center" | "bottom";
 };
 
 /** Title styling for artwork without a clearlogo. Lengths are fractions of the
@@ -48,6 +74,7 @@ export const TITLE_TEXT_LIMITS = {
 } as const;
 
 export type Shade = {
+  matte?: number;
   height: number;
   opacity: number;
   curve: number;
@@ -182,6 +209,8 @@ export const INFO_LINE_DEFAULT: InfoLine = {
 export type DesignLayers = {
   /** Font id from GET /discovery/overlays/fonts; absent keeps today's font. */
   font?: string;
+  frame?: ArtFrame;
+  border?: BorderLayer;
   logo?: LogoBox;
   titleText?: TitleText;
   topShade?: Shade;
@@ -213,11 +242,33 @@ const num = (v: unknown, min: number, max: number, fallback: number) => {
   return Math.min(max, Math.max(min, n));
 };
 
+function normalizeFrame(v: unknown): ArtFrame | undefined {
+  if (!v || typeof v !== "object" || Array.isArray(v)) return undefined;
+  const o = v as ArtFrame;
+  const zoom = o.zoom ? num(o.zoom, 0.8, 2, 1) : 1;
+  const shiftX = num(o.shiftX, -0.5, 0.5, 0);
+  const shiftY = num(o.shiftY, -0.5, 0.5, 0);
+  if (zoom === 1 && shiftX === 0 && shiftY === 0) return undefined;
+  const out: ArtFrame = {};
+  if (zoom !== 1) out.zoom = zoom;
+  if (shiftX !== 0) out.shiftX = shiftX;
+  if (shiftY !== 0) out.shiftY = shiftY;
+  return out;
+}
+
+function normalizeBorder(v: unknown): BorderLayer | undefined {
+  if (!v || typeof v !== "object" || Array.isArray(v)) return undefined;
+  const o = v as BorderLayer;
+  const width = Math.round(num(o.width, 0, 40, 0));
+  if (width <= 0) return undefined;
+  return { width, color: hex(o.color, BORDER_LAYER_DEFAULT.color) };
+}
+
 function normalizeLogo(v: unknown): LogoBox | undefined {
   if (!v || typeof v !== "object") return undefined;
   const o = v as Partial<LogoBox>;
   const d = LOGO_BOX_DEFAULT;
-  return {
+  const out: LogoBox = {
     maxWidth: num(o.maxWidth, 0.05, 1.5, d.maxWidth),
     maxHeight: num(o.maxHeight, 0.02, 1, d.maxHeight),
     bottom: num(o.bottom, 0, 1, d.bottom),
@@ -225,6 +276,18 @@ function normalizeLogo(v: unknown): LogoBox | undefined {
     capHeight: num(o.capHeight, 0.02, 1, d.capHeight),
     shadow: pick(o.shadow, [undefined, "soft", "strong", "wide"], undefined),
   };
+  const colorMode = pick(
+    o.colorMode,
+    [undefined, "", "original", "white", "match", "hex"],
+    undefined,
+  );
+  if (colorMode) out.colorMode = colorMode;
+  if (colorMode === "hex") out.colorHex = hex(o.colorHex, "#ffffff");
+  const hAlign = pick(o.hAlign, [undefined, "", "left", "center", "right"], undefined);
+  if (hAlign) out.hAlign = hAlign;
+  const vAlign = pick(o.vAlign, [undefined, "", "top", "center", "bottom"], undefined);
+  if (vAlign) out.vAlign = vAlign;
+  return out;
 }
 
 function normalizeTitleText(v: unknown): Required<TitleText> | undefined {
@@ -251,6 +314,7 @@ function normalizeShade(v: unknown, d: Shade): Shade | undefined {
     curve: num(o.curve, 0.2, 4, d.curve),
     tint: o.tint === "poster" ? "poster" : "",
   };
+  if (typeof o.matte === "number" && o.matte > 0) out.matte = num(o.matte, 0, 0.5, 0);
   if (o.withRibbon) out.withRibbon = true;
   if (o.plainWithRibbon) out.plainWithRibbon = true;
   if (o.fade === "smooth") out.fade = "smooth";
@@ -379,6 +443,10 @@ export function normalizeDesignLayers(v: unknown): DesignLayers | undefined {
   const o = v as DesignLayers;
   const out: DesignLayers = {};
   if (typeof o.font === "string" && o.font) out.font = o.font;
+  const frame = normalizeFrame(o.frame);
+  if (frame) out.frame = frame;
+  const border = normalizeBorder(o.border);
+  if (border) out.border = border;
   const logo = normalizeLogo(o.logo);
   if (logo) out.logo = logo;
   const titleText = normalizeTitleText(o.titleText);

@@ -1,23 +1,31 @@
-import { SearchSelect, Switch } from "@braedonsaunders/appkit-ui";
+import { Button, SearchSelect, Switch } from "@braedonsaunders/appkit-ui";
+import { RotateCcw } from "lucide-react";
 import { useId } from "react";
+import { ColorPicker } from "../../../components/ColorPicker";
 import { ScrubNumber } from "../../../components/studio";
 import { t } from "../../../i18n";
 import { searchSelectLabels } from "../../../i18n/appkit-labels";
 import { apiFetch } from "../../../lib/api";
 import { useAsync } from "../../../lib/hooks";
 import {
+  ART_FRAME_DEFAULT,
+  BORDER_LAYER_DEFAULT,
   BOTTOM_SHADE_DEFAULT,
   LOGO_BOX_DEFAULT,
   TITLE_TEXT_DEFAULT,
   TITLE_TEXT_LIMITS,
   TOP_SHADE_DEFAULT,
   withLayerSection,
+  type ArtFrame,
+  type BorderLayer,
   type DesignFont,
   type DesignLayers,
   type LogoBox,
   type Shade,
   type TitleText,
 } from "../designLayers";
+
+const BORDER_SWATCHES = ["#ffffff", "#000000", "#d4a574", "#38bdf8", "#dc2626", "#f5c451"];
 
 /**
  * Inspector controls for the exact layer model. Each section starts on
@@ -338,8 +346,64 @@ export function LogoBoxControls({
               { value: "center", label: t("Centred in box") },
               { value: "bottom", label: t("On the line") },
             ]}
-            onChange={(anchor) => set({ anchor })}
+            onChange={(anchor) =>
+              set({
+                anchor,
+                ...(anchor === "bottom" ? { vAlign: undefined } : {}),
+              })
+            }
           />
+          <Segmented<NonNullable<LogoBox["colorMode"]> | "">
+            label={t("Logo color")}
+            value={box.colorMode ?? ""}
+            disabled={disabled}
+            options={[
+              { value: "", label: t("Original") },
+              { value: "white", label: t("White") },
+              { value: "match", label: t("Match poster") },
+              { value: "hex", label: t("Custom") },
+            ]}
+            onChange={(colorMode) =>
+              set({
+                colorMode: colorMode || undefined,
+                colorHex: colorMode === "hex" ? box.colorHex || "#ffffff" : undefined,
+              })
+            }
+          />
+          {box.colorMode === "hex" ? (
+            <div className={disabled ? "pointer-events-none opacity-55" : "flex"}>
+              <ColorPicker
+                label={t("Logo tint")}
+                value={box.colorHex || "#ffffff"}
+                swatches={BORDER_SWATCHES}
+                onChange={(colorHex) => set({ colorHex })}
+              />
+            </div>
+          ) : null}
+          <Segmented<NonNullable<LogoBox["hAlign"]> | "">
+            label={t("Horizontal align")}
+            value={box.hAlign || "center"}
+            disabled={disabled}
+            options={[
+              { value: "left", label: t("Left") },
+              { value: "center", label: t("Center") },
+              { value: "right", label: t("Right") },
+            ]}
+            onChange={(hAlign) => set({ hAlign: hAlign === "center" ? undefined : hAlign })}
+          />
+          {box.anchor === "center" ? (
+            <Segmented<NonNullable<LogoBox["vAlign"]> | "">
+              label={t("Vertical align")}
+              value={box.vAlign || "center"}
+              disabled={disabled}
+              options={[
+                { value: "top", label: t("Top") },
+                { value: "center", label: t("Center") },
+                { value: "bottom", label: t("Bottom") },
+              ]}
+              onChange={(vAlign) => set({ vAlign: vAlign === "center" ? undefined : vAlign })}
+            />
+          ) : null}
           <Segmented<NonNullable<LogoBox["shadow"]> | "">
             label={t("Shadow")}
             value={box.shadow ?? ""}
@@ -353,6 +417,124 @@ export function LogoBoxControls({
             onChange={(shadow) => set({ shadow: shadow || undefined })}
           />
         </>
+      ) : null}
+    </div>
+  );
+}
+
+/** Poster zoom/shift framing and crisp edge border. */
+export function PosterFramingControls({
+  layers,
+  disabled,
+  onChange,
+}: {
+  layers: DesignLayers | undefined;
+  disabled?: boolean;
+  onChange: (layers: DesignLayers | undefined) => void;
+}) {
+  const frame: Required<ArtFrame> = {
+    zoom: layers?.frame?.zoom ?? ART_FRAME_DEFAULT.zoom,
+    shiftX: layers?.frame?.shiftX ?? ART_FRAME_DEFAULT.shiftX,
+    shiftY: layers?.frame?.shiftY ?? ART_FRAME_DEFAULT.shiftY,
+  };
+  const hasFraming = frame.zoom !== 1 || frame.shiftX !== 0 || frame.shiftY !== 0;
+  const setFrame = (patch: Partial<ArtFrame>) => {
+    const next = { ...frame, ...patch };
+    const active = next.zoom !== 1 || next.shiftX !== 0 || next.shiftY !== 0;
+    onChange(withLayerSection(layers, "frame", active ? next : undefined));
+  };
+  const border = layers?.border;
+  const setBorder = (patch: Partial<BorderLayer>) =>
+    onChange(withLayerSection(layers, "border", { ...(border ?? BORDER_LAYER_DEFAULT), ...patch }));
+
+  return (
+    <div className="space-y-3">
+      <div className="space-y-1.5">
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-[11px] font-medium text-fg-muted">{t("Artwork framing")}</span>
+          {hasFraming ? (
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              disabled={disabled}
+              aria-label={t("Reset artwork framing")}
+              className="h-6 gap-1 px-1.5 text-[11px] text-fg-muted hover:text-fg"
+              onClick={() => onChange(withLayerSection(layers, "frame", undefined))}
+            >
+              <RotateCcw size={11} />
+              {t("Reset")}
+            </Button>
+          ) : null}
+        </div>
+        <div className="grid grid-cols-3 gap-2">
+          <ScrubNumber
+            label={t("Zoom")}
+            ariaLabel={t("Poster zoom")}
+            value={Math.round(frame.zoom * 100)}
+            min={80}
+            max={200}
+            step={1}
+            unit="%"
+            disabled={disabled}
+            onChange={(v) => setFrame({ zoom: Math.round(v) / 100 })}
+          />
+          <ScrubNumber
+            label={t("Shift X")}
+            ariaLabel={t("Poster horizontal shift")}
+            value={Math.round(frame.shiftX * 100)}
+            min={-50}
+            max={50}
+            step={1}
+            unit="%"
+            disabled={disabled}
+            onChange={(v) => setFrame({ shiftX: Math.round(v) / 100 })}
+          />
+          <ScrubNumber
+            label={t("Shift Y")}
+            ariaLabel={t("Poster vertical shift")}
+            value={Math.round(frame.shiftY * 100)}
+            min={-50}
+            max={50}
+            step={1}
+            unit="%"
+            disabled={disabled}
+            onChange={(v) => setFrame({ shiftY: Math.round(v) / 100 })}
+          />
+        </div>
+      </div>
+      <ToggleHeader
+        label={t("Poster border")}
+        checked={Boolean(border && border.width > 0)}
+        disabled={disabled}
+        onChange={(on) =>
+          onChange(withLayerSection(layers, "border", on ? { ...BORDER_LAYER_DEFAULT } : undefined))
+        }
+      />
+      {border && border.width > 0 ? (
+        <div className="flex items-end gap-2">
+          <div className="flex-1">
+            <ScrubNumber
+              label={t("Width")}
+              ariaLabel={t("Border width")}
+              value={border.width}
+              min={1}
+              max={40}
+              step={1}
+              unit="px"
+              disabled={disabled}
+              onChange={(w) => setBorder({ width: Math.round(w) })}
+            />
+          </div>
+          <div className={disabled ? "pointer-events-none opacity-55" : "flex"}>
+            <ColorPicker
+              label={t("Color")}
+              value={border.color || "#ffffff"}
+              swatches={BORDER_SWATCHES}
+              onChange={(color) => setBorder({ color })}
+            />
+          </div>
+        </div>
       ) : null}
     </div>
   );
@@ -382,9 +564,20 @@ function ShadeControls({
       />
       {shade ? (
         <>
-          <div className="grid grid-cols-3 gap-2">
+          <div className="grid grid-cols-2 gap-2">
             <ScrubNumber
-              label={t("Height")}
+              label={t("Matte")}
+              ariaLabel={t("{shade} matte", { shade: label })}
+              value={pct(shade.matte ?? 0)}
+              min={0}
+              max={50}
+              step={1}
+              unit="%"
+              disabled={disabled}
+              onChange={(v) => set({ matte: frac(v) })}
+            />
+            <ScrubNumber
+              label={t("Fade")}
               ariaLabel={t("{shade} height", { shade: label })}
               value={pct(shade.height)}
               min={0}

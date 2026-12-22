@@ -1,7 +1,7 @@
 import { localized, t } from "../../i18n";
 import { normalizeDesignLayers, type DesignLayers } from "./designLayers";
 
-export type ArtworkMode = "" | "original" | "textless";
+export type ArtworkMode = "" | "original" | "textless" | "textless_only";
 export type LogoSize = "" | "small" | "medium" | "large";
 export type VignetteMode = "" | "none" | "dark" | "tinted";
 export type RatingLayout =
@@ -23,7 +23,17 @@ export type RibbonTrigger =
 export type RibbonContent = "" | "text" | "network" | "network_and_label";
 export type NetworkLogoColor = "original" | "white" | "black" | "auto";
 export type QualityStyle =
-  "" | "pills" | "bookmark" | "edge_pill" | "quality_age" | "icon_row" | "age_only" | "off";
+  | ""
+  | "pills"
+  | "bookmark"
+  | "edge_pill"
+  | "quality_age"
+  | "icon_row"
+  | "media_badges"
+  | "glass_stack"
+  | "minimal_icons"
+  | "age_only"
+  | "off";
 export type AgeStyle = "" | "shield" | "pill" | "minimal";
 
 export type StatusFrame = {
@@ -107,7 +117,7 @@ export type LandscapeLook = {
 
 export type CanvasDesign = {
   landscapeLook?: LandscapeLook;
-  creditsIcon?: "film" | "star" | "text";
+  creditsIcon?: "film" | "star" | "clapper" | "popcorn" | "sparkles" | "ticket" | "text";
   creditsBackdrop?: CanvasTextBackdrop;
   networkColor?: NetworkLogoColor;
   networkBackdrop?: CanvasTextBackdrop;
@@ -414,6 +424,9 @@ export function inferOverlaysEnabled(s: Overlays): boolean {
   if ((s.vignette === "dark" || s.vignette === "tinted") && !isHidden("vignette")) return true;
   if (objects?.network && !isHidden("network")) return true;
   if (s.artworkMode === "textless" && !isHidden("logo")) return true;
+  if (s.artworkMode === "textless_only") return true;
+  if (s.layers?.frame || s.layers?.border?.width || s.layers?.topShade || s.layers?.bottomShade)
+    return true;
   if (s.status && s.ribbonShape !== "off" && !isHidden("ribbon")) return true;
   if (s.quality && s.qualityStyle !== "off" && !isHidden("marks")) return true;
   if (
@@ -429,6 +442,100 @@ export function inferOverlaysEnabled(s: Overlays): boolean {
 }
 
 export const STUDIO_PRESETS: StudioPreset[] = localized(() => [
+  {
+    id: "dark_matte",
+    name: t("Dark Matte"),
+    description: t("Textless art · dark bottom matte · uniform white clearlogo · crisp badges"),
+    override: {
+      enabled: true,
+      status: false,
+      quality: true,
+      ratings: true,
+      details: false,
+      ageRating: false,
+      hideDenominator: true,
+      artworkMode: "textless",
+      vignette: "dark",
+      ribbonShape: "off",
+      qualityStyle: "edge_pill",
+      ratingStyle: "combined",
+      ratingSourceFormat: "icon",
+      ratingLayout: "pills",
+      ratingPalette: "tiered",
+      position: "top",
+      style: "solid",
+      size: "small",
+      layers: {
+        frame: { shiftY: -0.04 },
+        logo: {
+          maxWidth: 0.72,
+          maxHeight: 0.16,
+          bottom: 0.08,
+          anchor: "center",
+          capHeight: 0.18,
+          shadow: "soft",
+          colorMode: "white",
+        },
+        titleText: {
+          font: "bebasneue",
+          uppercase: true,
+          maxLines: 2,
+          size: 0.095,
+          lineHeight: 0.92,
+          bottom: 0.11,
+          shadow: 0.004,
+        },
+        topShade: { height: 0.16, opacity: 0.55, curve: 1, tint: "", fade: "smooth" },
+        bottomShade: {
+          height: 0.3,
+          opacity: 0.96,
+          curve: 1,
+          tint: "",
+          matte: 0.12,
+          fade: "smooth",
+        },
+      },
+    },
+  },
+  {
+    id: "logoless_clean",
+    name: t("Logoless"),
+    description: t("Clean textless posters on all titles · no clearlogo or overlays"),
+    override: {
+      enabled: true,
+      status: false,
+      quality: false,
+      ratings: false,
+      details: false,
+      ageRating: false,
+      artworkMode: "textless_only",
+      vignette: "none",
+      ribbonShape: "off",
+      qualityStyle: "off",
+      ratingLayout: "off",
+    },
+  },
+  {
+    id: "logoless_border",
+    name: t("Logoless Border"),
+    description: t("Textless poster · crisp white border · no logo"),
+    override: {
+      enabled: true,
+      status: false,
+      quality: false,
+      ratings: false,
+      details: false,
+      ageRating: false,
+      artworkMode: "textless_only",
+      vignette: "none",
+      ribbonShape: "off",
+      qualityStyle: "off",
+      ratingLayout: "off",
+      layers: {
+        border: { width: 8, color: "#ffffff" },
+      },
+    },
+  },
   {
     id: "release_frame",
     name: t("Release frame"),

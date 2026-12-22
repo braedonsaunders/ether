@@ -308,6 +308,7 @@ func compileSettingLock(path string, raw json.RawMessage) (settingLock, error) {
 		"server.trustedProxyCIDRs": TrustedProxiesEnv,
 		"catalog.tmdbKey":          "ETHER_TMDB_API_KEY",
 		"catalog.tvdbKey":          "ETHER_TVDB_API_KEY",
+		"catalog.fanartKey":        "ETHER_FANART_API_KEY",
 		"database.driver":          DatabaseURLEnv,
 		"database.url":             DatabaseURLEnv,
 	}[path]

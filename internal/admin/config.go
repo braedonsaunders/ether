@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/config"
+	"github.com/braedonsaunders/ether/internal/fanart"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/clientnet"
 	"github.com/braedonsaunders/ether/internal/playback"
 	"github.com/braedonsaunders/ether/internal/plextv"
@@ -322,6 +323,12 @@ func (h *Handler) validateEnvironmentLocks(next, prev config.Config) []FieldErro
 	}
 	if tvdb.EnvKey() != "" && next.Catalog.TVDBBuiltIn != prev.Catalog.TVDBBuiltIn {
 		errs = append(errs, FieldError{Field: "catalog.tvdbBuiltIn", Message: "set by environment (" + tvdb.APIKeyEnv + ")"})
+	}
+	if fanart.EnvKey() != "" && next.Catalog.FanartKey != prev.Catalog.FanartKey {
+		errs = append(errs, FieldError{Field: "catalog.fanartKey", Message: "set by environment (" + fanart.APIKeyEnv + ")"})
+	}
+	if fanart.EnvKey() != "" && next.Catalog.FanartDisabled != prev.Catalog.FanartDisabled {
+		errs = append(errs, FieldError{Field: "catalog.fanartDisabled", Message: "set by environment (" + fanart.APIKeyEnv + ")"})
 	}
 	if env, _ := config.EnvTrustedProxies(); env != nil && !slices.Equal(next.Server.TrustedProxyCIDRs, prev.Server.TrustedProxyCIDRs) {
 		errs = append(errs, FieldError{Field: "server.trustedProxyCIDRs", Message: "set by environment (" + config.TrustedProxiesEnv + ")"})

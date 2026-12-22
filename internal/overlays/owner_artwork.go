@@ -111,11 +111,19 @@ func (s *Service) orderedStudioPoster(ctx context.Context, source studioPosterSo
 	}
 	var logo []byte
 	var textless func(context.Context) string
-	if studio && cfg.ArtworkMode == ArtworkModeTextless && (cfg.Canvas == nil || !cfg.Canvas.isHidden("logo")) {
+	if studio && cfg.ArtworkMode == ArtworkModeTextlessOnly {
 		textless = func(ctx context.Context) string {
 			art := s.resolveArtwork(ctx, u, t, cfg, lang, true, artworkTargetPoster)
 			if art.PosterTextless {
-				logo = s.loadClearlogo(ctx, t)
+				return art.Poster
+			}
+			return ""
+		}
+	} else if studio && cfg.ArtworkMode == ArtworkModeTextless && (cfg.Canvas == nil || !cfg.Canvas.isHidden("logo")) {
+		textless = func(ctx context.Context) string {
+			art := s.resolveArtwork(ctx, u, t, cfg, lang, true, artworkTargetPoster)
+			if art.PosterTextless {
+				logo = s.loadClearlogo(ctx, t, lang)
 				if len(logo) != 0 || cfg.wantsStudioTitle(t) {
 					return art.Poster
 				}

@@ -738,6 +738,8 @@ type Catalog struct {
 	TMDBKey           string                  `json:"tmdbKey"`      // owner override
 	TMDBDisabled      bool                    `json:"tmdbDisabled"` // explicit opt-out, including the bundled key
 	TVDBDisabled      bool                    `json:"tvdbDisabled,omitempty"`
+	FanartKey         string                  `json:"fanartKey,omitempty"`
+	FanartDisabled    bool                    `json:"fanartDisabled,omitempty"`
 	// TVDBBuiltIn records that the owner turned TheTVDB on with the key Ether
 	// ships. A build's key only makes TheTVDB available: it never turns the
 	// source on, so it never changes a server's provider or episode order.

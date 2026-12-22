@@ -156,7 +156,7 @@ func DirectMetadataArtworkURL(path, tmdbBase string) string {
 		return tmdbBase + path
 	}
 	u, err := url.Parse(path)
-	if err == nil && u.Scheme == "https" && u.Host == "artworks.thetvdb.com" && u.User == nil && u.Path != "" {
+	if err == nil && u.Scheme == "https" && (u.Host == "artworks.thetvdb.com" || u.Host == "assets.fanart.tv") && u.User == nil && u.Path != "" {
 		return u.String()
 	}
 	return ""

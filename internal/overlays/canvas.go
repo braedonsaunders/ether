@@ -248,7 +248,7 @@ func validateCanvas(d *CanvasDesign) error {
 		return errors.New("Choose an available network logo backing")
 	}
 	switch d.CreditsIcon {
-	case "", "film", "star", "text":
+	case "", "film", "star", "clapper", "popcorn", "sparkles", "ticket", "text":
 	default:
 		return errors.New("invalid poster design")
 	}
@@ -406,7 +406,8 @@ func (v Settings) hasDesign() bool {
 		(v.hasNetworkLayer() && visible("network")) ||
 		v.showsCreditsLayer() ||
 		(visible("logo") && v.ArtworkMode == ArtworkModeTextless) ||
-		(visible("vignette") && (v.Vignette == VignetteDark || v.Vignette == VignetteTinted)) ||
+		(visible("vignette") && (v.Vignette == VignetteDark || v.Vignette == VignetteTinted || (v.Layers != nil && (v.Layers.TopShade != nil || v.Layers.BottomShade != nil)))) ||
+		(v.Layers != nil && (v.Layers.Frame != nil || (v.Layers.Border != nil && v.Layers.Border.Width > 0) || (v.Layers.ArtGain > 0 && v.Layers.ArtGain < 1))) ||
 		(visible("ribbon") && v.Status && v.RibbonShape != RibbonShapeOff) ||
 		(visible("marks") && v.Quality && v.QualityStyle != QualityStyleOff) ||
 		(visible("ratings") && (v.Ratings || v.Details) && v.RatingLayout != RatingLayoutOff) ||

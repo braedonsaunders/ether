@@ -508,6 +508,16 @@ function PartPicker({
   );
 }
 
+const FANART_HOST = "https://assets.fanart.tv/";
+
+function variantThumbSrc(path: string, tmdbSize: string): string {
+  return path.startsWith("https://") ? path : `https://image.tmdb.org/t/p/${tmdbSize}${path}`;
+}
+
+function isFanartVariant(path: string): boolean {
+  return path.startsWith(FANART_HOST);
+}
+
 /** TMDB's alternates for the title, a season poster or an episode still, with pins. */
 function TmdbChoices({
   target,
@@ -528,6 +538,13 @@ function TmdbChoices({
   const [loadError, setLoadError] = useState<unknown>(null);
   const [saveError, setSaveError] = useState<unknown>(null);
   const [saving, setSaving] = useState(false);
+  const [sourceFilter, setSourceFilter] = useState<"all" | "tmdb" | "fanart">("all");
+  const [textlessOnly, setTextlessOnly] = useState(false);
+
+  useEffect(() => {
+    setSourceFilter("all");
+    setTextlessOnly(false);
+  }, [target.key]);
 
   useEffect(() => {
     const ctl = new AbortController();
@@ -613,17 +630,85 @@ function TmdbChoices({
   const stills = target.type === "episode";
   const posterList = stills ? (choices.stills ?? []) : (choices.posters ?? []);
   const pinnedKey: "pinnedPoster" | "pinnedStill" = stills ? "pinnedStill" : "pinnedPoster";
+  const fanartCount = stills ? 0 : posterList.filter((v) => isFanartVariant(v.path)).length;
+  const tmdbCount = stills ? posterList.length : posterList.length - fanartCount;
+  const textlessCount = stills ? 0 : posterList.filter((v) => !v.language).length;
+  const showSourceFilters = !stills && fanartCount > 0 && tmdbCount > 0;
+  const showTextlessFilter = !stills && textlessCount > 0 && textlessCount < posterList.length;
+  const visiblePosters = stills
+    ? posterList
+    : posterList.filter((v) => {
+        if (sourceFilter === "fanart" && !isFanartVariant(v.path)) return false;
+        if (sourceFilter === "tmdb" && isFanartVariant(v.path)) return false;
+        if (textlessOnly && v.language) return false;
+        return true;
+      });
+  const filterChipClass = (active: boolean) =>
+    cn(
+      "rounded-md border px-2 py-1 text-[11px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary",
+      active
+        ? "border-primary bg-primary/10 text-fg"
+        : "border-border bg-surface text-fg-muted hover:text-fg",
+    );
 
   return (
     <div className="space-y-6">
       {saveError ? <MutationError error={saveError} /> : null}
       <section className="space-y-3" aria-label={stills ? t("Episode stills") : t("Posters")}>
-        <h3 className="text-sm font-semibold text-fg">
-          {stills ? t("Episode still") : t("Poster")}
-        </h3>
-        {posterList.length ? (
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h3 className="text-sm font-semibold text-fg">
+            {stills ? t("Episode still") : t("Poster")}
+          </h3>
+          {showSourceFilters || showTextlessFilter ? (
+            <div className="flex flex-wrap items-center gap-1.5">
+              {showSourceFilters ? (
+                <div
+                  className="flex items-center gap-1"
+                  role="group"
+                  aria-label={t("Filter by source")}
+                >
+                  <button
+                    type="button"
+                    aria-pressed={sourceFilter === "all"}
+                    className={filterChipClass(sourceFilter === "all")}
+                    onClick={() => setSourceFilter("all")}
+                  >
+                    {t("All ({count})", { count: posterList.length })}
+                  </button>
+                  <button
+                    type="button"
+                    aria-pressed={sourceFilter === "tmdb"}
+                    className={filterChipClass(sourceFilter === "tmdb")}
+                    onClick={() => setSourceFilter("tmdb")}
+                  >
+                    {t("TMDB ({count})", { count: tmdbCount })}
+                  </button>
+                  <button
+                    type="button"
+                    aria-pressed={sourceFilter === "fanart"}
+                    className={filterChipClass(sourceFilter === "fanart")}
+                    onClick={() => setSourceFilter("fanart")}
+                  >
+                    {t("Fanart.tv ({count})", { count: fanartCount })}
+                  </button>
+                </div>
+              ) : null}
+              {showTextlessFilter ? (
+                <button
+                  type="button"
+                  aria-pressed={textlessOnly}
+                  className={filterChipClass(textlessOnly)}
+                  onClick={() => setTextlessOnly((on) => !on)}
+                >
+                  {t("Textless ({count})", { count: textlessCount })}
+                </button>
+              ) : null}
+            </div>
+          ) : null}
+        </div>
+        {visiblePosters.length ? (
           <div className={cn("grid gap-3", stills ? "grid-cols-2" : "grid-cols-2 sm:grid-cols-4")}>
-            {posterList.map((variant) => {
+            {visiblePosters.map((variant) => {
               const pinned = art[pinnedKey] === variant.path;
               return (
                 <div key={variant.path} className="space-y-2">
@@ -644,7 +729,7 @@ function TmdbChoices({
                     onClick={() => setArt({ ...art, [pinnedKey]: pinned ? "" : variant.path })}
                   >
                     <Artwork
-                      src={`https://image.tmdb.org/t/p/${stills ? "w300" : "w185"}${variant.path}`}
+                      src={variantThumbSrc(variant.path, stills ? "w300" : "w185")}
                       alt={
                         stills
                           ? t("Episode still")
@@ -657,6 +742,16 @@ function TmdbChoices({
                     {pinned ? (
                       <span className="absolute left-1.5 top-1.5 inline-flex items-center gap-1 rounded bg-primary px-1.5 py-0.5 text-[11px] font-medium text-primary-fg">
                         <Pin size={11} /> {t("Pinned")}
+                      </span>
+                    ) : null}
+                    {!stills && !variant.language ? (
+                      <span className="absolute bottom-1.5 left-1.5 rounded bg-black/70 px-1.5 py-0.5 text-[10px] font-medium text-white">
+                        {t("Textless")}
+                      </span>
+                    ) : null}
+                    {isFanartVariant(variant.path) ? (
+                      <span className="absolute bottom-1.5 right-1.5 rounded bg-black/70 px-1.5 py-0.5 text-[10px] font-medium text-white">
+                        Fanart.tv
                       </span>
                     ) : null}
                   </button>
@@ -679,6 +774,21 @@ function TmdbChoices({
                 </div>
               );
             })}
+          </div>
+        ) : posterList.length > 0 ? (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-bg-subtle px-3 py-2.5 text-xs text-fg-muted">
+            <span>{t("No posters match the current filters.")}</span>
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              onClick={() => {
+                setSourceFilter("all");
+                setTextlessOnly(false);
+              }}
+            >
+              {t("Show all")}
+            </Button>
           </div>
         ) : (
           <p className="flex items-center gap-2 text-sm text-fg-muted">
@@ -715,15 +825,25 @@ function TmdbChoices({
                   })
                 }
                 className={cn(
-                  "overflow-hidden rounded-lg border-2",
+                  "relative overflow-hidden rounded-lg border-2",
                   art.pinnedBackdrop === v.path ? "border-primary" : "border-transparent",
                 )}
               >
                 <Artwork
-                  src={`https://image.tmdb.org/t/p/w300${v.path}`}
+                  src={variantThumbSrc(v.path, "w300")}
                   alt={t("Backdrop {number}", { number: index + 1 })}
                   className="aspect-video"
                 />
+                {!v.language ? (
+                  <span className="absolute bottom-1.5 left-1.5 rounded bg-black/70 px-1.5 py-0.5 text-[10px] font-medium text-white">
+                    {t("Textless")}
+                  </span>
+                ) : null}
+                {isFanartVariant(v.path) ? (
+                  <span className="absolute bottom-1.5 right-1.5 rounded bg-black/70 px-1.5 py-0.5 text-[10px] font-medium text-white">
+                    Fanart.tv
+                  </span>
+                ) : null}
               </button>
             ))}
           </div>
@@ -737,11 +857,14 @@ function TmdbChoices({
               !(choices.backdrops ?? []).some((v) => v.path === art.pinnedBackdrop)
                 ? [{ value: art.pinnedBackdrop, label: t("Pinned") }]
                 : []),
-              ...(choices.backdrops ?? []).map((v, index) => ({
-                value: v.path,
-                label: t("Backdrop {number}", { number: index + 1 }),
-                hint: v.language ? displayLanguage(locale, v.language) : t("Textless"),
-              })),
+              ...(choices.backdrops ?? []).map((v, index) => {
+                const langLabel = v.language ? displayLanguage(locale, v.language) : t("Textless");
+                return {
+                  value: v.path,
+                  label: t("Backdrop {number}", { number: index + 1 }),
+                  hint: isFanartVariant(v.path) ? `Fanart.tv · ${langLabel}` : langLabel,
+                };
+              }),
             ]}
             onChange={(pinnedBackdrop) => setArt({ ...art, pinnedBackdrop })}
             {...searchSelectLabels()}

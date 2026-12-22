@@ -115,7 +115,12 @@ function isBuiltinActive(settings: Overlays, id: BuiltinLayerId): boolean {
         settings.canvas?.landscapeLook?.shade === "colored"
       );
     case "vignette":
-      return settings.vignette === "dark" || settings.vignette === "tinted";
+      return (
+        settings.vignette === "dark" ||
+        settings.vignette === "tinted" ||
+        Boolean(settings.layers?.topShade) ||
+        Boolean(settings.layers?.bottomShade)
+      );
     case "logo":
       return settings.artworkMode === "textless";
     case "credits":

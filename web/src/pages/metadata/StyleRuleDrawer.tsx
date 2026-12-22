@@ -245,6 +245,7 @@ export function StyleRuleDrawer({
                 options={[
                   { value: "", label: t("Inherit") },
                   { value: "textless", label: t("Textless + clearlogo") },
+                  { value: "textless_only", label: t("Logoless (textless only)") },
                   { value: "original", label: t("Original art") },
                 ]}
                 onChange={(v) => setOverride({ artworkMode: v as ArtworkMode })}
@@ -322,6 +323,9 @@ export function StyleRuleDrawer({
                   { value: "edge_pill", label: t("Edge pill") },
                   { value: "quality_age", label: t("Quality + age pill") },
                   { value: "icon_row", label: t("Badge row") },
+                  { value: "media_badges", label: t("Media emblems") },
+                  { value: "glass_stack", label: t("Glass stack") },
+                  { value: "minimal_icons", label: t("Minimal icons") },
                   { value: "age_only", label: t("Age rating only") },
                   { value: "off", label: t("Off") },
                 ]}

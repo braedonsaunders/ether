@@ -65,6 +65,8 @@
   "cache.username",
   "catalog",
   "catalog.exclusions",
+  "catalog.fanartDisabled",
+  "catalog.fanartKey",
   "catalog.hideFranchiseCollections",
   "catalog.includeAdult",
   "catalog.language",

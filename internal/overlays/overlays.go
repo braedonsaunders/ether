@@ -170,6 +170,7 @@ type Options struct {
 	Taste                     func(context.Context, *core.User) []string
 	Now                       func() time.Time
 	Variants                  func(context.Context, *core.Title, string) (Artwork, error)
+	FallbackLogo              func(context.Context, *core.Title, string) string
 	PluginBadges              func(context.Context) []PluginBadgeSet
 }
 type Service struct {
@@ -438,7 +439,7 @@ func validVariantPath(path string) bool {
 		return true
 	}
 	u, err := url.Parse(path)
-	return err == nil && u.Scheme == "https" && u.Host == "artworks.thetvdb.com" &&
+	return err == nil && u.Scheme == "https" && (u.Host == "artworks.thetvdb.com" || u.Host == "assets.fanart.tv") &&
 		u.User == nil && !u.ForceQuery && u.RawQuery == "" && u.Fragment == "" && u.Path != ""
 }
 
@@ -594,8 +595,9 @@ func (s *Service) resolveArtwork(ctx context.Context, u *core.User, t *core.Titl
 	res.FallbackBackdrop = chosenBackdrop
 	res.BackdropPinned = v.PinnedBackdrop != ""
 
-	if cfg.ArtworkMode != ArtworkModeTextless || t.Type == core.TypeEpisode ||
-		(t.LogoPath == "" && !cfg.wantsStudioTitle(t)) {
+	wantsTextless := cfg.ArtworkMode == ArtworkModeTextlessOnly ||
+		(cfg.ArtworkMode == ArtworkModeTextless && (s.logoPath(ctx, t, lang) != "" || cfg.wantsStudioTitle(t)))
+	if !wantsTextless || t.Type == core.TypeEpisode {
 		return res
 	}
 
@@ -755,16 +757,30 @@ func validClearlogo(data []byte) bool {
 	return err == nil && cfg.Width > 0 && cfg.Height > 0 && int64(cfg.Width)*int64(cfg.Height) <= 20_000_000
 }
 
-func (s *Service) loadClearlogo(ctx context.Context, t *core.Title) []byte {
+func (s *Service) logoPath(ctx context.Context, t *core.Title, lang string) string {
+	if t == nil || t.Type == core.TypeEpisode {
+		return ""
+	}
+	if t.LogoPath != "" {
+		return t.LogoPath
+	}
+	if s.o.FallbackLogo == nil || artwork.IsCachedArtworkOnly(ctx) {
+		return ""
+	}
+	return s.o.FallbackLogo(ctx, t, lang)
+}
+
+func (s *Service) loadClearlogo(ctx context.Context, t *core.Title, lang string) []byte {
 	if t != nil && t.ManualArtwork&core.ManualLogo != 0 {
 		if data, _, err := s.ownerArtwork(ctx, t, "logo"); err == nil && validClearlogo(data) {
 			return data
 		}
 	}
-	if t == nil || t.LogoPath == "" || t.Type == core.TypeEpisode {
+	path := s.logoPath(ctx, t, lang)
+	if path == "" {
 		return nil
 	}
-	raw, _, err := s.metadataImage(ctx, t, t.LogoPath, 500)
+	raw, _, err := s.metadataImage(ctx, t, path, 500)
 	if err != nil || !validClearlogo(raw) {
 		return nil
 	}
@@ -931,7 +947,7 @@ func (s *Service) PosterSized(ctx context.Context, u *core.User, t *core.Title, 
 		data, ct, ownerSelected = result.Data, result.ContentType, result.Source == "owner"
 		posterIsTextless = result.Textless
 	} else {
-		logoHidden := preview == nil && cfg.Canvas != nil && cfg.Canvas.isHidden("logo")
+		logoHidden := evalCfg.ArtworkMode != ArtworkModeTextlessOnly && preview == nil && cfg.Canvas != nil && cfg.Canvas.isHidden("logo")
 		extOverride := s.usesExternalPosterOverride(ctx, t)
 		var art resolvedArtwork
 		if evalCfg.Enabled {
@@ -954,7 +970,7 @@ func (s *Service) PosterSized(ctx context.Context, u *core.User, t *core.Title, 
 		}
 
 		if wantStudio && evalCfg.ArtworkMode == ArtworkModeTextless && posterIsTextless {
-			logoBytes = s.loadClearlogo(ctx, t)
+			logoBytes = s.loadClearlogo(ctx, t, lang)
 			if len(logoBytes) == 0 && !evalCfg.wantsStudioTitle(t) {
 				path = art.FallbackPoster
 				posterIsTextless = false
@@ -968,7 +984,7 @@ func (s *Service) PosterSized(ctx context.Context, u *core.User, t *core.Title, 
 		if ownerSelected {
 			logoBytes = nil
 			posterIsTextless = false
-		} else if posterIsTextless && (len(logoBytes) > 0 || evalCfg.wantsStudioTitle(t)) {
+		} else if posterIsTextless && (evalCfg.ArtworkMode == ArtworkModeTextlessOnly || len(logoBytes) > 0 || evalCfg.wantsStudioTitle(t)) {
 			data, ct, err = s.posterInput(sourceCtx, t, path, sourceWidth)
 			if err != nil && art.FallbackPoster != "" && art.FallbackPoster != path {
 				logoBytes = nil
@@ -1253,7 +1269,7 @@ func (s *Service) LandscapeCard(ctx context.Context, u *core.User, t *core.Title
 	if preview != nil && cfg.Canvas != nil {
 		evalCfg.Enabled = true
 	}
-	logoHidden := preview == nil && cfg.Canvas != nil && cfg.Canvas.isHidden("logo")
+	logoHidden := evalCfg.ArtworkMode != ArtworkModeTextlessOnly && preview == nil && cfg.Canvas != nil && cfg.Canvas.isHidden("logo")
 	var art resolvedArtwork
 	if evalCfg.Enabled {
 		art = s.resolveArtwork(ctx, u, t, evalCfg, lang, !logoHidden, artworkTargetLandscape)
@@ -1306,7 +1322,7 @@ func (s *Service) LandscapeCard(ctx context.Context, u *core.User, t *core.Title
 	}
 
 	if len(data) == 0 && wantStudio && evalCfg.ArtworkMode == ArtworkModeTextless && artworkIsTextless {
-		logoBytes = s.loadClearlogo(ctx, t)
+		logoBytes = s.loadClearlogo(ctx, t, lang)
 		if len(logoBytes) == 0 && fallbackPath != "" && !evalCfg.wantsStudioTitle(t) {
 			path = fallbackPath
 			artworkIsTextless = false
@@ -1368,7 +1384,7 @@ func (s *Service) Logo(ctx context.Context, t *core.Title) ([]byte, string, erro
 	if s.o.Images == nil {
 		return nil, "", errors.New("artwork unavailable")
 	}
-	return s.metadataImage(ctx, t, t.LogoPath, 500)
+	return s.metadataImage(ctx, t, s.logoPath(ctx, t, ""), 500)
 }
 
 func (s *Service) visible(ctx context.Context, u *core.User, t *core.Title) bool {
