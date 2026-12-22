@@ -121,3 +121,24 @@ func TestTransferConflictNoticeUsesOnlyTheOffendingName(t *testing.T) {
 		}
 	}
 }
+
+func TestMoveErrorExplainsPausedStagingAndLostCapture(t *testing.T) {
+	for _, tc := range []struct {
+		cause error
+		want  string
+	}{
+		{store.ErrMoveTierStaged, "An earlier database change is still paused. Let it finish first, then start the move."},
+		{store.ErrMoveCaptureLost, "Ether stopped recording changes during the move, so it stopped the copy. Your server still runs on SQLite. Start the move again."},
+		{store.ErrMoveUpgradePending, errMoveUpgrade.Error()},
+		{store.ErrMoveSchemaChanged, errMoveUpdated.Error()},
+		{store.ErrRestoreSchemaChanged, errMoveUpdated.Error()},
+	} {
+		err := fmt.Errorf("private database diagnostic: %w", tc.cause)
+		if got := MoveError(err); got != tc.want {
+			t.Errorf("MoveError(%v) = %q, want %q", tc.cause, got, tc.want)
+		}
+		if params := MoveErrorParams(err); params != nil {
+			t.Errorf("MoveErrorParams(%v) = %v, want nil", tc.cause, params)
+		}
+	}
+}

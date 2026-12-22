@@ -73,6 +73,8 @@ var (
 	errSetupSettings         = setupNotice(extend.T("Ether could not save the cluster settings. Check the Ether logs and the database connection before trying again.").Source)
 	errSetupSave             = setupNotice(extend.T("Ether could not save the PostgreSQL connection in its data folder. Check that the folder is writable and has free space.").Source)
 	errMoveUpgrade           = setupNotice(extend.T("Ether could not finish a database update on SQLite, so the move could not start. Check the Ether logs before trying again.").Source)
+	errMoveTierStaged        = setupNotice(extend.T("An earlier database change is still paused. Let it finish first, then start the move.").Source)
+	errMoveCaptureLost       = setupNotice(extend.T("Ether stopped recording changes during the move, so it stopped the copy. Your server still runs on SQLite. Start the move again.").Source)
 	errMoveUpdated           = setupNotice(extend.T("Ether was updated during the move. Start the move again. It copies everything again.").Source)
 	errMoveDiverged          = setupNotice(extend.T("The copy did not match SQLite when Ether checked it. Check the Ether logs before trying again.").Source)
 	errMoveNoKey             = setupNotice(extend.T("A table in this database cannot be copied while Ether runs. Check the Ether logs before trying again.").Source)
@@ -306,9 +308,13 @@ func MoveError(err error) string {
 		return SetupError(value)
 	}
 	switch {
+	case errors.Is(err, store.ErrMoveTierStaged):
+		return errMoveTierStaged.Error()
 	case errors.Is(err, store.ErrMoveUpgradePending):
 		return errMoveUpgrade.Error()
-	case errors.Is(err, store.ErrMoveSchemaChanged), errors.Is(err, store.ErrMoveCaptureLost), errors.Is(err, store.ErrRestoreSchemaChanged):
+	case errors.Is(err, store.ErrMoveCaptureLost):
+		return errMoveCaptureLost.Error()
+	case errors.Is(err, store.ErrMoveSchemaChanged), errors.Is(err, store.ErrRestoreSchemaChanged):
 		return errMoveUpdated.Error()
 	case errors.Is(err, store.ErrMoveDiverged):
 		return errMoveDiverged.Error()
