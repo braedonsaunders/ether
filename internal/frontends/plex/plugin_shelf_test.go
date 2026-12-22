@@ -321,7 +321,8 @@ func TestColdAppleTVHomeServesAuthorizedRetainedPluginShelves(t *testing.T) {
 				}
 				release := make(chan struct{})
 				var savedReads, ordinaryReads atomic.Int32
-				var ready atomic.Bool
+				var ready, revoked atomic.Bool
+				revoked.Store(tc.revoked)
 				rows := func(v *frontend.Viewer, fresh bool) []frontend.Row {
 					visible := slices.Clone(items)
 					if !v.IsOwner {
@@ -364,9 +365,9 @@ func TestColdAppleTVHomeServesAuthorizedRetainedPluginShelves(t *testing.T) {
 						if ready.Load() {
 							return frontend.PluginShelfRows{}, nil
 						}
-						if tc.revoked {
-							responseexpiry.From(ctx).Depend(responseexpiry.Checks{func(context.Context) bool { return false }})
-						}
+						responseexpiry.From(ctx).Depend(responseexpiry.Checks{func(context.Context) bool {
+							return !revoked.Load()
+						}})
 						return frontend.PluginShelfRows{Rows: rows(v, false), Retained: true, Pending: true}, nil
 					},
 				}
@@ -418,6 +419,14 @@ func TestColdAppleTVHomeServesAuthorizedRetainedPluginShelves(t *testing.T) {
 						pageBuilds.Load() != before || savedReads.Load() != wantReads || ordinaryReads.Load() != wantReads {
 						t.Fatalf("reopen rebuilt pending Home: status=%d headers=%v builds=%d saved=%d ordinary=%d",
 							reopened.Code, reopened.Header(), pageBuilds.Load()-before, savedReads.Load(), ordinaryReads.Load())
+					}
+				}
+				if tc.viewer == restricted && !tc.revoked {
+					revoked.Store(true)
+					reopened := serve()
+					if reopened.Code != http.StatusOK || reopened.Header().Get("X-Ether-Home-Partial") != "1" ||
+						!strings.Contains(reopened.Body.String(), movie.Title) || strings.Contains(reopened.Body.String(), items[0].Title) {
+						t.Fatalf("pending Home kept revoked rows: status=%d headers=%v body=%s", reopened.Code, reopened.Header(), reopened.Body.String())
 					}
 				}
 				assertCurrent := func(current *httptest.ResponseRecorder) {
