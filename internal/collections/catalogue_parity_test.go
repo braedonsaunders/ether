@@ -44,6 +44,22 @@ var unboundedTemplates = map[string]string{
 	"any: genre western | search":  "match any with an unbounded rule reads every title",
 }
 
+// These predicates still bound the candidate rows, but the planner may walk
+// the browsable titles to find them. On the same 500,000-title SQLite fixture,
+// warm medians before and after retiring their indexes were 0.013–0.877 ms
+// and 3.196–4.851 ms with sqlite_stat1, and 0.012–0.967 ms and 3.384–4.594 ms
+// without it. The slowest first read after retirement was 11.447 ms. Keep
+// checking candidate growth and result parity for these templates.
+var browsableWalkTemplates = map[string]bool{
+	"language in is":                 true,
+	"contentRating is pg+r":          true,
+	"contentRating in unknown label": true,
+	"votes gte 1000000":              true,
+	"votes in 1234567":               true,
+	"addedAt within 7d":              true,
+	"etherAdded gte -7d":             true,
+}
+
 type parityTemplate struct {
 	name  string
 	match string
@@ -389,10 +405,11 @@ func TestCatalogueFilterParity(t *testing.T) {
 		walks := r[1].walks && r[1].kept <= 10*max(r[0].kept, 1)/2
 		fmt.Fprintf(&report, "| %s | %s | %d/%d | %d/%d | %.1f | %.1f | %v | %v | %s |\n", tpl.name, kind, r[0].kept, r[0].scanned, r[1].kept, r[1].scanned, over(r[0]), over(r[1]), grows, r[1].walks, r[1].plan)
 		reason, listed := unboundedTemplates[tpl.name]
+		allowWalk := r[1].bounded && browsableWalkTemplates[tpl.name]
 		switch {
 		case grows && !listed:
 			t.Errorf("%s: the read grows with the catalogue (%d of %d titles read at 10x for %d matches)", tpl.name, r[1].scanned, r[1].catalogue, r[1].kept)
-		case walks && !listed:
+		case walks && !listed && !allowWalk:
 			t.Errorf("%s: the read visits every title for %d matches: %s", tpl.name, r[1].kept, r[1].plan)
 		case !grows && !walks && listed:
 			t.Errorf("%s: listed as unbounded (%s) but its read no longer grows; take it off the list", tpl.name, reason)
