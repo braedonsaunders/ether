@@ -234,6 +234,162 @@ func TestUnusableOnResume(t *testing.T) {
 	}
 }
 
+// claimed waits until the claim of the add o names its item: claims are
+// written behind the add.
+func claimed(t *testing.T, svc *debrid.Service, o keep.Dispatch) {
+	t.Helper()
+	for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(time.Millisecond) {
+		c, found, err := svc.ReadKeepClaim(t.Context(), o.ClaimID, o.InstallID, o.ProviderID, o.CredentialFP, o.ContentKey)
+		if err == nil && found && c.ItemID != "" {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("claim %+v, found %v, %v", c, found, err)
+		}
+	}
+}
+
+// A selection stopped at its last check because this server's own setting
+// forbade it (downloads off, Keep adds off) runs once a reading finds the
+// setting back, however soon: before any reading saw it off, or after. So
+// does one whose account was gone from the settings for a moment. A
+// provider's refusal of the same selection stays parked, also when a setting
+// goes off and on again meanwhile.
+func TestPermissionStopWakes(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		off    string // the setting that stops the resumed selection
+		cycle  string // a setting that goes off and on after the stop
+		seen   bool   // a reading happens while it is off
+		reason string
+		wakes  bool
+	}{
+		{"downloads off, back before a reading", "downloads", "", false, "download permission unavailable", true},
+		{"downloads off, back after a reading", "downloads", "", true, "download permission unavailable", true},
+		{"adds off, back before a reading", "adds", "", false, "adds disabled", true},
+		{"adds off, back after a reading", "adds", "", true, "adds disabled", true},
+		{"the provider blocks the file", "", "", false, "no selectable file", false},
+		{"the provider denies permission", "", "", false, "permission denied", false},
+		{"account gone, back before a reading", "account", "", false, "account unavailable", true},
+		{"the provider blocks the file, downloads off and on", "", "downloads", false, "no selectable file", false},
+		{"the provider blocks the file, adds off and on", "", "adds", false, "no selectable file", false},
+		{"the provider denies permission, downloads off and on", "", "downloads", false, "permission denied", false},
+		{"the provider denies permission, adds off and on", "", "adds", false, "permission denied", false},
+	} {
+		for _, picked := range []bool{false, true} {
+			t.Run(fmt.Sprint(tc.name, " picked ", picked), func(t *testing.T) {
+				ctx := t.Context()
+				s, j := execution(t)
+				if picked {
+					j.Reason, j.ResumeRelease = keep.ReasonPicked, pickOf(rankedRows(1)[0]).encode()
+					j = must(s.Store.UpdateJob(ctx, j))
+				}
+				deny := "selection-denied"
+				if tc.reason == "permission denied" {
+					deny = "permission"
+				}
+				downloads := true
+				s.Download = func() bool { return downloads }
+				// A stop that a cycle follows is the add's own first selection:
+				// a second one is still allowed.
+				adds, resumed, selects := 0, tc.cycle != "", 0
+				scripted := scriptedProvider(t, s, j, config.DebridRealDebrid, deny, &adds)
+				transport := providerTransport(func(r *http.Request) (*http.Response, error) {
+					switch r.URL.Path {
+					case "/torrents/selectFiles/77":
+						if !resumed {
+							return nil, errors.New("connection lost")
+						}
+						if selects++; tc.off != "" {
+							return &http.Response{Request: r, StatusCode: 204, Header: http.Header{}, Body: http.NoBody}, nil
+						}
+					case "/torrents/info/77":
+						return &http.Response{Request: r, StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(waitingItem("Signal.S01E02.mkv")))}, nil
+					}
+					return scripted(r)
+				})
+				var clock atomic.Int64
+				clock.Store(executionTime.UnixNano())
+				cfg := config.Debrid{Providers: []config.DebridProvider{{ID: "one", Kind: config.DebridRealDebrid, Enabled: true, APIKey: "test-key-123"}}}
+				svc := debrid.NewService(cfg, debrid.Options{DB: store.OpenTest(t), InstallID: s.InstallID, Now: func() time.Time { return time.Unix(0, clock.Load()).UTC() },
+					ProviderOptions: debrid.ProviderOptions{BaseURL: "https://provider.invalid", HTTPClient: &http.Client{Transport: transport}, ReadyPolls: 1, PollInterval: time.Millisecond}})
+				t.Cleanup(svc.Close)
+				check(t, svc.SetKeepAdds(true, config.DebridRealDebrid))
+				s.Inventories, s.Add, s.Claim, s.ResumeSelection = svc.KeepInventories, svc.AcquireForKeep, svc.ReadKeepClaim, svc.ResumeKeepSelection
+				j = finish(t, s, j, s.NewPass().Run(ctx, j))
+				claimed(t, svc, must(s.Store.TitleDispatches(ctx, j.KeepID, j.TitleKey))[0])
+				src := ReconcileSources{Configured: svc.KeepAccountConfigured, Observe: svc.ObserveKeepAccount, Lookup: svc.LookupKeepItem, Claim: svc.ReadKeepClaim, Clock: s.Store.DatabaseTime,
+					CanResume: func(c debrid.KeepClaim, item string) bool {
+						return downloads && svc.CanResumeKeepSelection(c, item)
+					}}
+				read := func() {
+					t.Helper()
+					row := must(s.Store.TitleDispatches(ctx, j.KeepID, j.TitleKey))[0]
+					now := row.ReadAt.Add(time.Minute)
+					clock.Store(now.UnixNano())
+					s.Store.SetDatabaseClock(func(context.Context) (time.Time, error) { return now, nil })
+					in, err := src.Pass()(ctx, row)
+					check(t, err)
+					must(s.Store.SettleDispatch(ctx, keep.Settler{Node: "leader"}, in, runner.Continuation(runner.Result{})))
+					j = must(s.Store.Job(ctx, j.ID))
+				}
+				set := func(name string, on bool) {
+					switch name {
+					case "downloads":
+						downloads = on
+					case "adds":
+						check(t, svc.SetKeepAdds(on, config.DebridRealDebrid))
+					case "account":
+						now := cfg
+						if !on {
+							now.Providers = nil
+						}
+						svc.UpdateConfig(now)
+					}
+				}
+				allow := func(on bool) { set(tc.off, on) }
+				if tc.cycle == "" {
+					read()
+					if row := must(s.Store.TitleDispatches(ctx, j.KeepID, j.TitleKey))[0]; row.State != keep.DispatchResumeReady {
+						t.Fatalf("not handed off: %+v", row)
+					}
+					resumed = true
+					allow(false)
+					j = leaseJob(t, s, j)
+					j = finish(t, s, j, s.NewPass().Run(ctx, j))
+				}
+				if j.SelectionStop != tc.reason || j.Park != keep.ParkEvidence {
+					t.Fatalf("not stopped: %+v", j)
+				}
+				before := selects
+				if tc.cycle != "" {
+					set(tc.cycle, false)
+					read()
+					set(tc.cycle, true)
+				}
+				if tc.seen {
+					read()
+					if j.SelectionStop == "" || j.Park != keep.ParkEvidence {
+						t.Fatalf("woken while the setting is off: %+v", j)
+					}
+				}
+				allow(true)
+				read()
+				if awake := j.Park == "" && j.SelectionStop == ""; awake != tc.wakes || awake && j.WaitUntil.After(must(s.Store.DatabaseTime(ctx))) {
+					t.Fatalf("after the setting returned: awake %v, want %v: %+v", awake, tc.wakes, j)
+				}
+				if tc.wakes {
+					j = leaseJob(t, s, j)
+					s.NewPass().Run(ctx, j)
+					if selects != before+1 {
+						t.Fatalf("selection sent %d times", selects-before)
+					}
+				}
+			})
+		}
+	}
+}
+
 // Two episode adds on one pack item: the decision is the dispatch's own,
 // for its title and its recorded target. The pack holding only E05 ends
 // the E02 add and leaves the E05 add to bind.
@@ -376,17 +532,58 @@ func TestOwnAddConditions(t *testing.T) {
 	}
 }
 
-// claimed waits until the claim of the add o names its item: claims are
-// written behind the add.
-func claimed(t *testing.T, svc *debrid.Service, o keep.Dispatch) {
-	t.Helper()
-	for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(time.Millisecond) {
-		c, found, err := svc.ReadKeepClaim(t.Context(), o.ClaimID, o.InstallID, o.ProviderID, o.CredentialFP, o.ContentKey)
-		if err == nil && found && c.ItemID != "" {
-			return
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("claim %+v, found %v, %v", c, found, err)
-		}
+// rdItems is a Real-Debrid account on which every add makes a new item that
+// waits for its file selection and is finished once it is made.
+type rdItems struct {
+	hashes, statuses []string // by item: 77, 78, ...
+	files            map[string][]string
+	selects          []string
+	cut              bool // selections get no answer
+}
+
+func (a *rdItems) RoundTrip(r *http.Request) (*http.Response, error) {
+	_ = r.ParseForm()
+	code, body, header := 200, "", http.Header{}
+	n := -1
+	if _, id, ok := strings.Cut(r.URL.Path, "s/info/"); ok {
+		_, _ = fmt.Sscan(id, &n)
+	} else if _, id, ok := strings.Cut(r.URL.Path, "/selectFiles/"); ok {
+		_, _ = fmt.Sscan(id, &n)
 	}
+	switch n -= 77; {
+	case r.URL.Path == "/user":
+		body = `{"username":"owner","type":"premium"}`
+	case r.URL.Path == "/torrents":
+		var rows []string
+		for i, h := range a.hashes {
+			rows = append(rows, fmt.Sprintf(`{"id":"%d","hash":"%s","status":"%s","bytes":1000000000,"progress":100}`, 77+i, h, a.statuses[i]))
+		}
+		header.Set("X-Total-Count", fmt.Sprint(len(rows)))
+		body = "[" + strings.Join(rows, ",") + "]"
+	case r.URL.Path == "/torrents/addMagnet":
+		_, hash, _ := strings.Cut(r.Form.Get("magnet"), "btih:")
+		a.hashes, a.statuses = append(a.hashes, strings.ToLower(hash[:40])), append(a.statuses, "waiting_files_selection")
+		code, body = 201, fmt.Sprintf(`{"id":"%d"}`, 76+len(a.hashes))
+	case strings.HasPrefix(r.URL.Path, "/torrents/selectFiles/"):
+		if a.cut {
+			return nil, errors.New("connection lost")
+		}
+		a.selects, a.statuses[n] = append(a.selects, r.URL.Path[len("/torrents/selectFiles/"):]), "downloaded"
+		code = 204
+	case n >= 0:
+		var files, links []string
+		for i, name := range a.files[a.hashes[n]] {
+			selected := 0
+			if a.statuses[n] == "downloaded" {
+				selected, links = 1, append(links, fmt.Sprintf(`"https://rd.example/file%d"`, len(links))) // no two files share one
+			}
+			files = append(files, fmt.Sprintf(`{"id":%d,"path":"/%s","bytes":1000000000,"selected":%d}`, i+1, name, selected))
+		}
+		body = fmt.Sprintf(`{"id":"%d","hash":"%s","status":"%s","files":[%s],"links":[%s]}`, 77+n, a.hashes[n], a.statuses[n], strings.Join(files, ","), strings.Join(links, ","))
+	case r.URL.Path == "/unrestrict/link":
+		body = `{"download":"https://cdn.example/file","filesize":1000000000}`
+	default:
+		return nil, fmt.Errorf("unexpected %s %s", r.Method, r.URL)
+	}
+	return &http.Response{Request: r, StatusCode: code, Header: header, Body: io.NopCloser(strings.NewReader(body))}, nil
 }

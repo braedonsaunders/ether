@@ -111,6 +111,32 @@ type Settled struct {
 	Malformed bool
 }
 
+// The selection stops that say why this server could not select, not what
+// the provider answered. The first three are debrid.KeepSelectionStop's
+// words: Keep adds off, downloads off, the account not configured. The other
+// two are a reading's own.
+const (
+	stopAddsOff       = "adds disabled"
+	stopDownloadOff   = "download permission unavailable"
+	stopNoAccount     = "account unavailable"
+	stopNotResumable  = "selection unavailable on this installation"
+	stopNotOurs       = "creation not confirmed"
+	stopSelectionsOut = "selections spent"
+)
+
+// disprovable reports a selection stop that a reading able to resume the
+// selection (Settlement.CanResume) disproves: it was read on the account,
+// with the settings and the claim checked again, so it wakes the job. Any
+// other stop is an answer about the item or its account. It stands for as
+// long as the item is the same, whatever the settings do meanwhile.
+func disprovable(stop string) bool {
+	switch stop {
+	case stopAddsOff, stopDownloadOff, stopNoAccount, stopNotResumable, stopNotOurs:
+		return true
+	}
+	return false
+}
+
 // errLeaderPublication refuses a publication from reconciliation: only the
 // job's owner, inline, publishes.
 var errLeaderPublication = errors.New("keep: reconciliation never publishes")
@@ -342,7 +368,7 @@ func (s *Store) SettleDispatch(ctx context.Context, by Settler, in Settlement, n
 				// the row records what is followed.
 				item, queue = "", dec.QueueID
 			}
-			if out.SelectionStopped != "" && out.SelectionStopped != "adds disabled" {
+			if out.SelectionStopped != "" && out.SelectionStopped != stopAddsOff {
 				state = DispatchSelecting
 			} else if dec.Action == DispatchFollow {
 				state = DispatchPending
@@ -379,9 +405,16 @@ func (s *Store) SettleDispatch(ctx context.Context, by Settler, in Settlement, n
 			}
 			if !inline && current && (n.Status == JobParked || n.Status == JobQueued) {
 				// The continuation normally follows the dispatch deadline. An
-				// unchanged observation must not replace a selection wait.
+				// unchanged observation must not replace a selection wait, unless
+				// it disproves the reason the selection stopped for. The row's
+				// state does not count for a stopped one: a setting that goes
+				// off and on moves it.
 				selectionState := d.State == DispatchSelecting || d.State == DispatchResumeReady
-				same := selectionState && d.ItemID == dec.ItemID
+				stands := selectionState
+				if j.SelectionStop != "" {
+					stands = !disprovable(j.SelectionStop)
+				}
+				same := stands && d.ItemID == dec.ItemID
 				retry := j.Outcome == JobWaiting && (!j.WaitingSince.IsZero() || !j.RetryAt.IsZero())
 				waiting := j.Park != "" || retry && selectionState
 				switch {
@@ -401,11 +434,11 @@ func (s *Store) SettleDispatch(ctx context.Context, by Settler, in Settlement, n
 					}
 					n = j
 				case selection:
-					out.SelectionStopped = "selection unavailable on this installation"
+					out.SelectionStopped = stopNotResumable
 					if d.SelectCount >= MaxSelections {
-						out.SelectionStopped = "selections spent"
+						out.SelectionStopped = stopSelectionsOut
 					} else if !dec.Created {
-						out.SelectionStopped = "creation not confirmed"
+						out.SelectionStopped = stopNotOurs
 					}
 				}
 			}
