@@ -375,9 +375,11 @@ type Manager struct {
 	subtitles       subtitleCache
 
 	// qsvModeFailed holds Quick Sync rate controls whose encode failed on a
-	// device during playback (qsv.go). Guarded by qsvModeMu.
-	qsvModeMu     sync.Mutex
-	qsvModeFailed map[qsvModeFailure]bool
+	// device during playback. Continuous channels have their own capped
+	// bitrate modes. Both caches are guarded by qsvModeMu.
+	qsvModeMu          sync.Mutex
+	qsvModeFailed      map[qsvModeFailure]bool
+	continuousQSVModes map[continuousQSVRoute]continuousQSVMode
 
 	liveDecodeSpeeds liveDecodeSpeeds
 

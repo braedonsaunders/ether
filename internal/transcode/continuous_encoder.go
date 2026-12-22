@@ -113,12 +113,6 @@ func (e *continuousEncoder) recoverFromEncoderFailure(child **continuousChild, t
 	if !old.rtx && (!old.hardware || e.forceCPU) {
 		return err
 	}
-	if old.rtx {
-		e.recordRTXFailure(old.attemptKey)
-	} else {
-		e.gpuFailover.rejectEncoderFailure(e.m, runSpec{Accel: old.accel}, nil, err.Error(), "live hardware encoder failed")
-	}
-	e.m.log.Warn("continuous encoder exited; retrying", "session", e.req.SessionID, "tick", tick, "err", err)
 	old.retire()
 	// Nothing the old run still has in flight may arrive after this. Include
 	// every fully published pair before choosing the replacement sequence.
@@ -129,7 +123,16 @@ func (e *continuousEncoder) recoverFromEncoderFailure(child **continuousChild, t
 	baseStart, _ := continuousSegmentFrames(e.req.Source, e.req.SegmentDuration, e.req.LiveSource, e.req.StartSeq)
 	resumeStart, _ := continuousSegmentFrames(e.req.Source, e.req.SegmentDuration, e.req.LiveSource, resumeSeq)
 	tsOffsetTick := resumeStart - baseStart
-	replacement, startErr := e.startOrdinaryChild(resumeSeq, tick, tsOffsetTick)
+	replacement, startErr := e.tryContinuousQSVRecovery(old, err, resumeSeq, tick, tsOffsetTick)
+	if replacement == nil {
+		if old.rtx {
+			e.recordRTXFailure(old.attemptKey)
+		} else {
+			e.gpuFailover.rejectEncoderFailure(e.m, runSpec{Accel: old.accel}, nil, err.Error(), "live hardware encoder failed")
+		}
+		e.m.log.Warn("continuous encoder exited; retrying", "session", e.req.SessionID, "tick", tick, "err", errors.Join(err, startErr))
+		replacement, startErr = e.startOrdinaryChild(resumeSeq, tick, tsOffsetTick)
+	}
 	if startErr != nil {
 		return startErr
 	}
@@ -461,10 +464,31 @@ func appendContinuousInputQueueFor(st *hardwareState, args []string, size string
 }
 
 func (m *Manager) continuousEncodeArgsAt(r EncoderRequest, s []*rawSocket, base string, startSeq, tsOffsetTick int64, accel core.HWAccel) []string {
-	return m.continuousEncodeArgsAtFor(m.hardware(), r, s, base, startSeq, tsOffsetTick, accel)
+	return m.continuousEncodeArgsAtFor(m.hardware(), r, s, base, startSeq, tsOffsetTick, accel, false)
 }
 
-func (m *Manager) continuousEncodeArgsAtFor(st *hardwareState, r EncoderRequest, s []*rawSocket, base string, startSeq, tsOffsetTick int64, accel core.HWAccel) []string {
+func continuousVideoRate(r EncoderRequest) rateControl {
+	ceiling := r.Decision.BitrateKbps
+	if ceiling <= 0 {
+		codec := r.Decision.VideoCodec
+		if codec == "" {
+			codec = "h264"
+		}
+		ceiling = bitrateCeiling(r.Decision.MaxHeight, codec)
+	}
+	budget := max(200, ceiling-max(r.Decision.AudioBitrateKbps, 128)-64)
+	if r.LiveSource {
+		// Within a segment, an I-frame can borrow from later pictures.
+		segment := int(r.SegmentDuration / time.Second)
+		return rateControl{TargetKbps: budget, MaxrateKbps: budget, BufsizeKbps: budget * max(1, segment)}
+	}
+	// Reserve AAC and container overhead, and bound a one-second VBV burst.
+	f := r.Source
+	maxrate := vbvRateLimit(float64(budget), 1, float64(f.FPSNum)/float64(max(1, f.FPSDen)))
+	return rateControl{TargetKbps: maxrate, MaxrateKbps: maxrate, BufsizeKbps: budget - maxrate}
+}
+
+func (m *Manager) continuousEncodeArgsAtFor(st *hardwareState, r EncoderRequest, s []*rawSocket, base string, startSeq, tsOffsetTick int64, accel core.HWAccel, qsvCappedVBR bool) []string {
 	var feat features
 	if st != nil {
 		feat = st.feat
@@ -523,23 +547,10 @@ func (m *Manager) continuousEncodeArgsAtFor(st *hardwareState, r EncoderRequest,
 	}
 	vf := strings.Join(vfParts, ",")
 	args = append(args, "-map", "0:v:0", "-map", "1:a:0", "-vf", vf)
-	spec := runSpec{Decision: r.Decision, Accel: accel, Features: feat}
+	spec := runSpec{Decision: r.Decision, Accel: accel, Features: feat, Rate: continuousVideoRate(r)}
 	spec.Decision.VideoCodec = codec
-	ceiling := r.Decision.BitrateKbps
-	if ceiling <= 0 {
-		ceiling = bitrateCeiling(r.Decision.MaxHeight, codec)
-	}
-	// Reserve AAC and container overhead, and bound a one-second VBV burst:
-	// maxrate + buffer <= remaining budget, with the buffer no smaller than
-	// the minimum VBV window. Keep CRF/mbtree/lookahead intact.
-	budget := max(200, ceiling-max(r.Decision.AudioBitrateKbps, 128)-64)
-	maxrate := vbvRateLimit(float64(budget), 1, float64(f.FPSNum)/float64(max(1, f.FPSDen)))
-	spec.Rate = rateControl{TargetKbps: maxrate, MaxrateKbps: maxrate, BufsizeKbps: budget - maxrate}
-	if r.LiveSource {
-		// A segment's average stays under the ceiling; within it, an I-frame
-		// may borrow from the pictures after it.
-		segment := int(r.SegmentDuration / time.Second)
-		spec.Rate = rateControl{TargetKbps: budget, MaxrateKbps: budget, BufsizeKbps: budget * max(1, segment)}
+	if qsvCappedVBR {
+		applyContinuousQSVCappedVBR(&spec)
 	}
 
 	args = append(args, channelEncodeThreads(planEncodeArgs(spec, picturePlan{w: w, h: h, outRange: rangeSDR}, enc, codec, isVAAPI), enc, h)...)
