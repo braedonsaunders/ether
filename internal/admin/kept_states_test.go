@@ -207,6 +207,10 @@ func seedKeptStates(t testing.TB, ctx context.Context, f *keptFixture) []keptSee
 	k = add("Stuck Selection", mine)
 	job(k, "", func(j *keep.Job) { j.SetSelectionStop("the provider kept the files unselected") })
 	seed(k, keptSeed{state: "needs-you/select-files"})
+	k = add("Moved Number", mine)
+	_, err = f.db.ExecContext(ctx, `UPDATE keep_bindings SET renumbered_revision=revision,renumbered_at=?,renumbered_by=?,job_need='renumbered' WHERE keep_id=?`, at, int64(core.EpisodeKey(7, 2, 5)), k.ID)
+	must(err)
+	seed(k, keptSeed{state: "needs-you/renumbered"})
 	// Who keeps it, and names.
 	k = add("Someone Else's Pick", other)
 	bind(k, "Someone.Elses.Pick.1080p", true, keep.RoutePresent, "deb-2")
@@ -255,7 +259,7 @@ func TestKeptFixtureStates(t *testing.T) {
 	}
 	for _, want := range []string{"ready", "not-held/looking", "not-held/looking-another", "not-held/downloading", "not-held/waiting",
 		"not-held/not-released", "not-held/no-release", "not-held/adds-off", "needs-you/nothing-added", "needs-you/gone-from-account", "needs-you/failed-on-account",
-		"needs-you/account-full-or-paused", "needs-you/pin-unavailable", "needs-you/removed-repeatedly", "needs-you/select-files"} {
+		"needs-you/account-full-or-paused", "needs-you/pin-unavailable", "needs-you/removed-repeatedly", "needs-you/select-files", "needs-you/renumbered"} {
 		if !states[want] {
 			t.Errorf("no title seeded in %s", want)
 		}

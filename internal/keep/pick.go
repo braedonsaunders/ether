@@ -47,6 +47,7 @@ type Pick struct {
 	Name    string `json:"name,omitempty"`
 	Size    int64  `json:"size,omitempty"`
 	Private bool   `json:"private,omitempty"`
+	Episode string `json:"episode,omitempty"` // the release was offered for (Story.id)
 }
 
 // ParsePick decodes a resume record as a pick and reports whether its
@@ -288,13 +289,17 @@ func (s Service) Pick(ctx context.Context, p Principal, key core.RatingKey, toke
 		return "", ErrClosing
 	}
 	defer done()
+	now := s.storyNow(ctx, key)
 	var next Job
 	err := s.pickTx(ctx, key, false, func(st *Store, tx *sql.Tx, k Keep, cur *Job) error {
-		choice, row, err := st.choiceFor(ctx, k, key, token)
+		choice, row, episode, err := st.choiceFor(ctx, k, key, token)
 		if err != nil {
 			return err
 		}
-		pick := Pick{Version: 1, Source: choice.Source, Release: choice.Release, Content: choice.Content, Target: choice.Target, Name: row.Name, Size: row.Size, Private: choice.Private}
+		if EpisodeOf(episode).Other(now) {
+			return ErrChoiceStale
+		}
+		pick := Pick{Version: 1, Source: choice.Source, Release: choice.Release, Content: choice.Content, Target: choice.Target, Name: row.Name, Size: row.Size, Private: choice.Private, Episode: episode}
 		if !pick.usable() {
 			return ErrChoiceStale
 		}
@@ -310,10 +315,13 @@ func (s Service) Pick(ctx context.Context, p Principal, key core.RatingKey, toke
 		if err := st.revokeChoices(ctx, k.ID, key); err != nil {
 			return err
 		}
+		if err := st.searchAnew(ctx, k.ID, key, now, p.ID); err != nil {
+			return err
+		}
 		return st.recordNow(ctx, HistoryEvent{Title: key, Event: EventPicked, Name: row.Name, Size: row.Size, Actor: p.ID})
 	})
 	if err != nil {
-		return "", err
+		return "", s.refused(key, err)
 	}
 	s.Store.Changed(ctx)
 	return next.Batch, nil
@@ -415,10 +423,10 @@ func (s Service) pickTx(ctx context.Context, key core.RatingKey, clearing bool, 
 	})
 }
 
-// choiceFor is the stored choice token names, with its display row, when
-// the title's candidate list is ready (candidateState); ErrChoiceStale
-// otherwise.
-func (s *Store) choiceFor(ctx context.Context, k Keep, key core.RatingKey, token string) (Choice, Candidate, error) {
+// choiceFor is the stored choice token names, with its display row and the
+// episode the list was made for, when the title's candidate list is ready
+// (candidateState); ErrChoiceStale otherwise.
+func (s *Store) choiceFor(ctx context.Context, k Keep, key core.RatingKey, token string) (Choice, Candidate, string, error) {
 	var binding int64
 	var stamp candidateStamp
 	var rawRows, rawChoices sql.NullString
@@ -426,29 +434,29 @@ func (s *Store) choiceFor(ctx context.Context, k Keep, key core.RatingKey, token
  FROM keep_bindings b LEFT JOIN keep_candidates c ON c.keep_id=b.keep_id AND c.title_key=b.title_key
  WHERE b.keep_id=? AND b.title_key=?`, k.ID, key).Scan(&binding, &stamp.keepRevision, &stamp.bindingRevision, &stamp.profile, &stamp.checked, &rawRows, &rawChoices)
 	if errors.Is(err, sql.ErrNoRows) {
-		return Choice{}, Candidate{}, ErrNotFound
+		return Choice{}, Candidate{}, "", ErrNotFound
 	}
 	if err != nil {
-		return Choice{}, Candidate{}, err
+		return Choice{}, Candidate{}, "", err
 	}
 	now, err := s.DatabaseTime(ctx)
 	if err != nil {
-		return Choice{}, Candidate{}, err
+		return Choice{}, Candidate{}, "", err
 	}
 	if candidateState(k, binding, stamp, now) != CandidatesReady {
-		return Choice{}, Candidate{}, ErrChoiceStale
+		return Choice{}, Candidate{}, "", ErrChoiceStale
 	}
 	var rows candidateRows
 	var choices []candidateChoice
 	if json.Unmarshal([]byte(rawRows.String), &rows) != nil || json.Unmarshal([]byte(rawChoices.String), &choices) != nil {
-		return Choice{}, Candidate{}, ErrChoiceStale
+		return Choice{}, Candidate{}, "", ErrChoiceStale
 	}
 	for _, c := range choices {
 		if c.Token == token && c.Row >= 0 && c.Row < len(rows.Eligible) {
-			return c.Choice, safeCandidate(rows.Eligible[c.Row].Candidate), nil
+			return c.Choice, safeCandidate(rows.Eligible[c.Row].Candidate), rows.Episode, nil
 		}
 	}
-	return Choice{}, Candidate{}, ErrChoiceStale
+	return Choice{}, Candidate{}, "", ErrChoiceStale
 }
 
 // revokeChoices revokes every token of the title's list; its rows stay.

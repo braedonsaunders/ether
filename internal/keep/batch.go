@@ -75,6 +75,13 @@ type TitleRow struct {
 	// without one (warn).
 	Warning   string
 	WarningAt time.Time
+	// Story is what the row is about, as far as it is known, and RenumberedAt
+	// since when it waits for the owner because that was renumbered; zero if
+	// it does not. BlockedBy is the title that is where it should go, if one
+	// is.
+	Story        Story
+	RenumberedAt time.Time
+	BlockedBy    core.RatingKey
 }
 
 // ErrPending is a read whose index or backfill an upgrade is still building.
@@ -424,12 +431,18 @@ func (s *Store) readRows(ctx context.Context, e Evidence, where string, args ...
 	if err != nil {
 		return nil, nil, err
 	}
+	stories, err := s.storyNotes(ctx, where, args...)
+	if err != nil {
+		return nil, nil, err
+	}
 	var out []TitleRow
 	for _, b := range bindings {
 		row := TitleRow{Binding: b, Hold: holds[b.HoldID], Routes: routes[b.HoldID], ReviewedAt: reviewed[[2]int64{b.KeepID, int64(b.TitleKey)}], PayloadCRC: crcs[key{b.KeepID, b.TitleKey}]}
 		note := notes[[2]int64{b.KeepID, int64(b.TitleKey)}]
 		row.OpenFailed, row.OpenFailedAt = note.reason, note.at
 		in := Input{Bound: b.HoldID != 0, Pin: e.Pins[b.TitleKey], Losses: LossesWithin(b.RecentLosses, now)}
+		story := stories[[2]int64{b.KeepID, int64(b.TitleKey)}]
+		row.Story, row.RenumberedAt, row.BlockedBy, in.Renumbered = story.story, story.renumberedAt, story.blockedBy, !story.renumberedAt.IsZero()
 		row.Hold.ReleaseID = b.ReleaseID
 		pin, pinned := strict[b.TitleKey]
 		row.Pin, row.PinMet = in.Pin, pinned && b.ReleaseID != "" && b.ReleaseID == pin
@@ -458,7 +471,8 @@ func (s *Store) readRows(ctx context.Context, e Evidence, where string, args ...
 }
 
 // warn sets what the title gives the owner to see to, by the rule of
-// job_need (fillNeeds): its job's end, else a hand pick that did not open.
+// job_need (fillNeeds): its job's end, else that it was renumbered, else a
+// hand pick that did not open.
 func (r *TitleRow) warn(j *Job, out JobOutcome) {
 	switch out {
 	case JobExhausted:
@@ -468,7 +482,10 @@ func (r *TitleRow) warn(j *Job, out JobOutcome) {
 	case JobSelectionStopped:
 		r.Warning = needNames[NeedSelectFiles]
 	default:
-		if r.OpenFailed != "" && r.BoundBy == BoundByPick {
+		switch {
+		case out == JobNone && !r.RenumberedAt.IsZero():
+			r.Warning, r.WarningAt = needNames[NeedRenumbered], r.RenumberedAt
+		case r.OpenFailed != "" && r.BoundBy == BoundByPick:
 			r.Warning, r.WarningAt = string(needOpenFailed), r.OpenFailedAt
 		}
 		return
@@ -522,7 +539,7 @@ func seedNeeds(d store.Dialect) func(context.Context, *sql.Tx, string) (string, 
 		} else if !done {
 			where, args = where+` AND (b.keep_id,b.title_key)<=(?,?)`, append(args, to[0], to[1])
 		}
-		return fmt.Sprint(to[0], to[1]), done, fillNeeds(ctx, tx, d, nil, notesRecorded(ctx, tx), where, args...)
+		return fmt.Sprint(to[0], to[1]), done, fillNeeds(ctx, tx, d, nil, recorded(ctx, tx, 23), recorded(ctx, tx, renumberStep), where, args...)
 	}
 }
 
@@ -553,15 +570,16 @@ func (s *Store) refreshNeeds(ctx context.Context, where string, args ...any) err
 		s.touchKeep(id)
 	}
 	return fillNeeds(ctx, s.db, store.DialectOf(s.pool), func() (bool, error) { return s.applied(ctx, "keep", 18, 19) },
-		func() (bool, error) { return s.applied(ctx, "keep", 23) }, where, args...)
+		func() (bool, error) { return s.applied(ctx, "keep", 23) }, func() (bool, error) { return s.applied(ctx, "keep", renumberStep) }, where, args...)
 }
 
-// notesRecorded reads in q whether keep/23 (the kept-open note) is recorded,
-// for the fills that have no store.
-func notesRecorded(ctx context.Context, q querier) func() (bool, error) {
+// recorded reads in q whether a step of Keep's is recorded (keep/23, the
+// kept-open note; keep/30, the renumbered mark), for the fills that have no
+// store.
+func recorded(ctx context.Context, q querier, version int) func() (bool, error) {
 	return func() (bool, error) {
 		var yes bool
-		err := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE component='keep' AND version=23)`).Scan(&yes)
+		err := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE component='keep' AND version=?)`, version).Scan(&yes)
 		return yes, err
 	}
 }
@@ -602,9 +620,10 @@ const needColumns = `keep_id,title_key,binding_revision,status,outcome`
 // fillNeeds locks the bindings in key order and, once ready says the job
 // index and the column exist, stores what each one warns, wherever that
 // differs from what is stored: its job's outcome if that warns, else, once
-// notes says keep/23 is recorded, a hand pick's current kept-open note
-// (needOpenFailed), else nothing. It is the one rule for job_need.
-func fillNeeds(ctx context.Context, q querier, d store.Dialect, ready, notes func() (bool, error), where string, args ...any) error {
+// marked says keep/30 is recorded, that it was renumbered (needRenumbered),
+// else, once notes says keep/23 is recorded, a hand pick's current kept-open
+// note (needOpenFailed), else nothing. It is the one rule for job_need.
+func fillNeeds(ctx context.Context, q querier, d store.Dialect, ready, notes, marked func() (bool, error), where string, args ...any) error {
 	if ready != nil {
 		if ok, err := ready(); err != nil || !ok {
 			return err
@@ -616,19 +635,26 @@ func fillNeeds(ctx context.Context, q querier, d store.Dialect, ready, notes fun
 	} else if ok {
 		noted = pickOpenFailed
 	}
+	moved := `0`
+	if ok, err := marked(); err != nil {
+		return err
+	} else if ok {
+		moved = `CASE WHEN ` + currentRenumbered + ` THEN 1 ELSE 0 END`
+	}
 	st := &Store{db: q}
 	type binding struct {
 		revision int64
 		need     JobOutcome
 		noted    bool
+		moved    bool
 	}
 	bindings := map[[2]int64]binding{}
-	err := st.each(ctx, `SELECT keep_id,title_key,revision,job_need,`+noted+` FROM keep_bindings b`+where+` ORDER BY keep_id,title_key`+store.ForUpdate(d), func(rows *sql.Rows) error {
+	err := st.each(ctx, `SELECT keep_id,title_key,revision,job_need,`+noted+`,`+moved+` FROM keep_bindings b`+where+` ORDER BY keep_id,title_key`+store.ForUpdate(d), func(rows *sql.Rows) error {
 		var k [2]int64
 		var b binding
-		var note int64
-		err := rows.Scan(&k[0], &k[1], &b.revision, &b.need, &note)
-		b.noted = note == 1
+		var note, moved int64
+		err := rows.Scan(&k[0], &k[1], &b.revision, &b.need, &note, &moved)
+		b.noted, b.moved = note == 1, moved == 1
 		bindings[k] = b
 		return err
 	}, args...)
@@ -644,8 +670,12 @@ func fillNeeds(ctx context.Context, q querier, d store.Dialect, ready, notes fun
 	}, args...)
 	for k, b := range bindings {
 		_, need := jobOutcome(latest[k], b.revision)
+		idle := need == JobNone
 		if need != JobWaitedTooLong && need != JobSelectionStopped && need != JobExhausted {
 			need = JobNone
+		}
+		if idle && b.moved {
+			need = needRenumbered
 		}
 		if need == JobNone && b.noted {
 			need = needOpenFailed

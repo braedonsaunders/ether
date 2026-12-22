@@ -319,6 +319,7 @@
 {"name":"identity_web_codes_expiry","table":"identity_web_codes","def":"ON identity_web_codes USING btree (expires)"},
 {"name":"keep_bindings_attention","table":"keep_bindings","def":"ON keep_bindings USING btree (keep_id, title_key) WHERE (job_need \u003c\u003e ''::text)"},
 {"name":"keep_bindings_hold","table":"keep_bindings","def":"ON keep_bindings USING btree (hold_id)"},
+{"name":"keep_bindings_story","table":"keep_bindings","def":"ON keep_bindings USING btree (story) WHERE (story \u003c\u003e ''::text)"},
 {"name":"keep_bindings_title","table":"keep_bindings","def":"ON keep_bindings USING btree (title_key)"},
 {"name":"keep_dispatches_item","table":"keep_dispatches","def":"ON keep_dispatches USING btree (item_id) WHERE (item_id \u003c\u003e ''::text)"},
 {"name":"keep_dispatches_job","table":"keep_dispatches","def":"ON keep_dispatches USING btree (job_id)"},

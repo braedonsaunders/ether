@@ -3,6 +3,7 @@ package match
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -558,7 +559,9 @@ func TestKeepUnverifiedOrder(t *testing.T) {
 }
 
 // Errors that only a change or an owner action can clear are permanent, so
-// the job waits with no deadline; other failures keep their retry timer.
+// the job waits with no deadline; other failures keep their retry timer. An
+// episode missing from the catalogue can be there again: its job says so and
+// waits with a deadline.
 func TestPermanentStepErrors(t *testing.T) {
 	ctx := t.Context()
 	other := core.Title{Key: core.EpisodeKey(2, 1, 3), Type: core.TypeEpisode, Season: 1, Episode: 3}
@@ -566,26 +569,46 @@ func TestPermanentStepErrors(t *testing.T) {
 		name      string
 		edit      func(*Sources, *keep.Job)
 		permanent bool
+		waits     bool
 	}{
-		{"keep gone", func(_ *Sources, j *keep.Job) { j.KeepID += 1000 }, true},
-		{"pick with an unusable identity", func(_ *Sources, j *keep.Job) { j.Reason = keep.ReasonPicked }, true},
-		{"title missing from the catalogue", func(s *Sources, _ *keep.Job) {
+		{"keep gone", func(_ *Sources, j *keep.Job) { j.KeepID += 1000 }, true, false},
+		{"pick with an unusable identity", func(_ *Sources, j *keep.Job) { j.Reason = keep.ReasonPicked }, true, false},
+		{"film missing from the catalogue", func(s *Sources, j *keep.Job) {
+			j.TitleKey = core.MovieKey(1)
 			s.Title = func(context.Context, core.RatingKey) (*core.Title, error) { return nil, core.ErrNotFound }
-		}, true},
+		}, true, false},
+		{"episode missing from the catalogue", func(s *Sources, _ *keep.Job) {
+			s.Title = func(context.Context, core.RatingKey) (*core.Title, error) { return nil, core.ErrNotFound }
+		}, false, true},
 		{"no title", func(s *Sources, _ *keep.Job) {
 			s.Title = func(context.Context, core.RatingKey) (*core.Title, error) { return nil, nil }
-		}, true},
+		}, false, true},
 		{"another title", func(s *Sources, _ *keep.Job) {
 			s.Title = func(context.Context, core.RatingKey) (*core.Title, error) { return &other, nil }
-		}, true},
+		}, true, false},
+		{"another title, of a row that knows its episode", func(s *Sources, _ *keep.Job) {
+			db, _ := testDBs.Load(s.Store)
+			must(db.(*sql.DB).ExecContext(ctx, `UPDATE keep_bindings SET story='tmdb:50'`))
+			s.Title = func(context.Context, core.RatingKey) (*core.Title, error) {
+				t := other
+				t.IDs.TMDB = 99
+				return &t, nil
+			}
+		}, true, false},
 		{"catalogue unreachable", func(s *Sources, _ *keep.Job) {
 			s.Title = func(context.Context, core.RatingKey) (*core.Title, error) { return nil, errors.New("timeout") }
-		}, false},
+		}, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, j := fixture(t)
 			tc.edit(&s, &j)
 			r := s.NewPass().Run(ctx, j)
+			if tc.waits {
+				if r.Err != nil || r.Verdict != runner.Renumbered {
+					t.Fatalf("%+v", r)
+				}
+				return
+			}
 			if r.Err == nil || runner.IsPermanent(r.Err) != tc.permanent {
 				t.Fatalf("error %v, permanent %v, want %v", r.Err, runner.IsPermanent(r.Err), tc.permanent)
 			}

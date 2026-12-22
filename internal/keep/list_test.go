@@ -114,6 +114,7 @@ func TestListStatusOfEveryState(t *testing.T) {
 		"not-held/waiting": "waiting", "not-held/not-released": "waiting", "not-held/no-release": "waiting", "not-held/adds-off": "waiting",
 		"needs-you/nothing-added": "problem", "needs-you/gone-from-account": "problem", "needs-you/account-full-or-paused": "problem",
 		"needs-you/pin-unavailable": "problem", "needs-you/removed-repeatedly": "problem", "needs-you/select-files": "problem", "needs-you/failed-on-account": "problem",
+		"needs-you/renumbered": "problem",
 	}
 	states := []State{{Kind: Ready}}
 	for d := range detailNames[1:] {

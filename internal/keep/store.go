@@ -60,6 +60,8 @@ type Keep struct {
 	Revision        int64
 	CreatedAt       time.Time
 	UpdatedAt       time.Time
+
+	story Story // the episode a Keep press is for
 }
 
 // Reason is why a title is kept.
@@ -109,6 +111,9 @@ type Binding struct {
 	FileSize        int64
 	BoundBy         BoundBy
 	BoundAt         time.Time
+	// Story comes with a choice: what its file was chosen for. It has to be
+	// what the title is kept for. Reads leave it out (TitleRow.Story).
+	Story Story
 }
 
 // Origin is how a route came to hold a release.
@@ -629,6 +634,19 @@ VALUES(?,?,?,?,?,?,1,?,?) ON CONFLICT(title_key,scope,slot) DO UPDATE SET slot=e
 			if err != nil {
 				return err
 			}
+			if n == 0 {
+				if err := s.WithTx(tx).keptAs(ctx, got, k.story); err != nil {
+					return err
+				}
+			} else if k.story.Known() {
+				ok, err := s.WithTx(tx).applied(ctx, "keep", renumberStep)
+				if err == nil && ok {
+					_, err = tx.ExecContext(ctx, `UPDATE keep_bindings SET story=? WHERE keep_id=? AND title_key=?`, k.story.id(), got.ID, got.TitleKey)
+				}
+				if err != nil {
+					return err
+				}
+			}
 			if n > 0 && batch != "" {
 				// The press is one change: its notification is sent once, below.
 				in := s.WithTx(tx)
@@ -672,9 +690,22 @@ func (s *Store) addExisting(ctx context.Context, k Keep, r Reason) (Keep, error)
 		if err != nil {
 			return err
 		}
+		if err := s.WithTx(tx).keptAs(ctx, existing, k.story); err != nil {
+			return err
+		}
 		return s.insertReason(ctx, tx, existing, r, ms(s.now()))
 	})
 	return existing, err
+}
+
+// keptAs refuses a Keep press for the episode now on a title that is kept for
+// another one.
+func (s *Store) keptAs(ctx context.Context, k Keep, now Story) error {
+	was, _, err := s.about(ctx, k.ID, k.TitleKey)
+	if err == nil && was.Other(now) {
+		err = ErrRenumbered
+	}
+	return err
 }
 
 func (s *Store) insertReason(ctx context.Context, tx *sql.Tx, k Keep, r Reason, now int64) error {

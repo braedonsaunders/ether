@@ -37,6 +37,7 @@ const (
 	NeedRemovedRepeatedly      // lost again and again: automatic put-back stopped
 	NeedSelectFiles
 	NeedFailedOnAccount // the provider marks the chosen release's copy failed and nothing is replacing it
+	NeedRenumbered      // its episode has another number now, and the copy is not right for the one it has
 )
 
 // State is a kept title's state: Detail is set for NotHeld, Need for
@@ -50,7 +51,7 @@ type State struct {
 var (
 	kindNames   = [...]string{"", "ready", "not-held", "needs-you"}
 	detailNames = [...]string{"", "looking", "looking-another", "downloading", "waiting", "not-released", "no-release", "adds-off"}
-	needNames   = [...]string{"", "nothing-added", "gone-from-account", "account-full-or-paused", "pin-unavailable", "removed-repeatedly", "select-files", "failed-on-account"}
+	needNames   = [...]string{"", "nothing-added", "gone-from-account", "account-full-or-paused", "pin-unavailable", "removed-repeatedly", "select-files", "failed-on-account", string(needRenumbered)}
 )
 
 // String is the stored and logged form: "ready", "not-held/looking",
@@ -133,6 +134,9 @@ type Input struct {
 	Pin     Pin
 	Payload bool // the release's payload (torrent descriptor or NZB) is stored
 	Losses  int
+	// Renumbered: the title waits for the owner since its episode was
+	// renumbered (TitleRow.RenumberedAt).
+	Renumbered bool
 }
 
 // held is the routes taken together.
@@ -192,11 +196,12 @@ type view struct {
 	pin     Pin
 	payload bool
 	losses  int
+	moved   bool
 }
 
 // StateOf is a kept title's state. It is pure: no clock, no I/O.
 func StateOf(in Input) State {
-	return decide(view{bound: in.Bound, held: routesHeld(in.Routes), job: in.Job, pin: in.Pin, payload: in.Payload, losses: in.Losses})
+	return decide(view{bound: in.Bound, held: routesHeld(in.Routes), job: in.Job, pin: in.Pin, payload: in.Payload, losses: in.Losses, moved: in.Renumbered})
 }
 
 // decide applies the rules in order; the first that matches wins.
@@ -209,7 +214,7 @@ func decide(v view) State {
 	case v.pin == PinUnavailable:
 		return needs(NeedPinUnavailable)
 	// Bound, on an account, payload stored: plays without a search.
-	case v.bound && v.held == heldPresent && v.payload:
+	case v.bound && v.held == heldPresent && v.payload && !v.moved:
 		return State{Kind: Ready}
 	case v.job == JobSelectionStopped:
 		return needs(NeedSelectFiles)
@@ -217,6 +222,9 @@ func decide(v view) State {
 		return needs(NeedNothingAdded)
 	case v.job == JobWaitedTooLong:
 		return needs(NeedAccountFullPaused)
+	// Before what became of the copy: it may be another episode's.
+	case v.job == JobNone && v.moved:
+		return needs(NeedRenumbered)
 	case v.job == JobNone && (gone || !v.bound) && v.losses >= RepeatedLosses:
 		return needs(NeedRemovedRepeatedly)
 	case gone && v.job == JobNone:

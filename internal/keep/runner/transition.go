@@ -28,7 +28,8 @@ const (
 	Picked
 	Unverified
 	Exhausted
-	Refused // a remembered refusal, without a send
+	Refused    // a remembered refusal, without a send
+	Renumbered // the title's key is another episode's now, or nobody's
 )
 
 // Permanent marks a step error that only a change or an owner action can
@@ -280,6 +281,10 @@ func resolve(j keep.Job, e event) keep.Job {
 			// release would be asked again.
 			j.WaitUntil = e.now.Add(24 * time.Hour)
 		}
+	case Renumbered:
+		// Without a reason: a server from before keep/30 can lead next, and
+		// it closes a job with one it does not know.
+		j.WaitUntil = e.now.Add(6 * time.Hour)
 	case Downloading:
 		if since.IsZero() || !wasDownloading {
 			since = e.now

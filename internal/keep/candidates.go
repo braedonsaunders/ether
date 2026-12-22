@@ -144,6 +144,7 @@ type candidateRows struct {
 	Coverage       string            `json:"coverage,omitempty"`
 	Partial        bool              `json:"partial,omitempty"`
 	HeldIncomplete bool              `json:"heldIncomplete,omitempty"`
+	Episode        string            `json:"episode,omitempty"` // it was made for (Story.id)
 	NonTorrents    int               `json:"nonTorrents,omitempty"`
 	Omitted        int               `json:"omitted,omitempty"`
 	Eligible       []storedCandidate `json:"eligible"`
@@ -321,6 +322,10 @@ func (s Service) review(work context.Context, k Keep, revision int64, key core.R
 	if err != nil {
 		return err
 	}
+	episode := StoryOf(t)
+	if _, _, err := s.Store.asks(ctx, k.ID, key, episode); err != nil {
+		return s.refused(key, err)
+	}
 	if t.IsFutureRelease(now) {
 		return ErrNotReleased
 	}
@@ -355,6 +360,7 @@ func (s Service) review(work context.Context, k Keep, revision int64, key core.R
 		return err
 	}
 	rows, choices := candidateList(found, held, complete)
+	rows.Episode = episode.id()
 	rows.Partial, rows.Coverage = partial, strings.Join(coverage.KeepCoverage(), ",")
 	rawRows, rawChoices, err := fitCandidates(&rows, choices)
 	if err != nil {

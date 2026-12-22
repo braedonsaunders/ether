@@ -53,6 +53,9 @@ type Service struct {
 	CatalogTitle func(context.Context, core.RatingKey) (*core.Title, error)
 	Review       func(context.Context, *core.Title, string) (core.KeepReview, error)
 	Holdings     Holdings
+	// Compare has the leader compare the show of a kept title with the
+	// catalogue at once, and does not wait for it. Nil: when it next does.
+	Compare func(core.RatingKey)
 	// Work admits a review to the server's lifetime work: shutdown cancels
 	// it and waits for it, and admits none after it begins. Nil runs a
 	// review detached (tests).
@@ -80,9 +83,20 @@ func (s Service) Keep(ctx context.Context, p Principal, key core.RatingKey) (Kee
 	default:
 		return Keep{}, errors.New("keep: expected a film, episode or show")
 	}
+	// Without an answer the next comparison fills it in.
+	at, _ := s.episodeAt(ctx, key)
+	k.story = at.Story
 	existing, err := s.Store.addExisting(ctx, k, p.reason())
 	if !errors.Is(err, ErrNotFound) {
-		return existing, err
+		if err != nil {
+			existing = Keep{}
+		}
+		return existing, s.refused(key, err)
+	}
+	if former, err := s.keptBefore(ctx, key, at); err != nil {
+		return Keep{}, err
+	} else if former != 0 {
+		return Keep{}, s.refused(former, ErrRenumbered)
 	}
 	// Resolve outside the write transaction. If another first press wins
 	// meanwhile, the upsert below preserves its settings.
@@ -97,7 +111,22 @@ func (s Service) Keep(ctx context.Context, p Principal, key core.RatingKey) (Kee
 		return Keep{}, errors.New("keep: missing home profile")
 	}
 	k.Profile = profile
-	return s.Store.add(ctx, k, p.reason(), rand.Text())
+	k, err = s.Store.add(ctx, k, p.reason(), rand.Text())
+	return k, s.refused(key, err)
+}
+
+// keptBefore is the key of its show the episode is still kept under although
+// it is not there any more; 0 if there is none. That title is on its way to
+// here.
+func (s Service) keptBefore(ctx context.Context, key core.RatingKey, now CatalogueStory) (core.RatingKey, error) {
+	keys, err := s.Store.keptFor(ctx, now.Story, key)
+	for _, k := range keys {
+		at, linked := s.episodeAt(ctx, k)
+		if same, _ := at.Same(now.Story); !same && !linked && at.Show == now.Show {
+			return k, err
+		}
+	}
+	return 0, err
 }
 
 // Unkeep returns true only when the last reason was removed.

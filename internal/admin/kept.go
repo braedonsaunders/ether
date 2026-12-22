@@ -48,6 +48,7 @@ var keptErrors = []struct {
 	{[]error{keep.ErrPinned}, http.StatusConflict, "pinned", "A strict pin chooses this title's release. Remove the pin to choose another."},
 	{[]error{keep.ErrNotReleased}, http.StatusConflict, "not_released", "This title is not out yet."},
 	{[]error{keep.ErrChanged}, http.StatusConflict, "changed", "This title changed while searching. Search again."},
+	{[]error{keep.ErrRenumbered}, http.StatusConflict, "changed", "Another episode is still kept under this number, because the numbers changed. Try again later."},
 	{[]error{keep.ErrSearchFailed}, http.StatusServiceUnavailable, "search_failed", "The search could not be completed. Try again shortly."},
 	{[]error{keep.ErrClosing}, http.StatusServiceUnavailable, "keep_unavailable", "Keep is not available on this server."},
 	{[]error{keep.ErrChoiceStale}, http.StatusConflict, "choice_stale", "That list is out of date. Search again and choose a release."},
@@ -402,7 +403,7 @@ func (h *Handler) keptHistory(ctx context.Context, p keep.Principal, key core.Ra
 				out["search"] = map[string]any{"at": m["at"], "found": e.Detail.Found, "result": e.Result}
 			}
 		}
-		for name, v := range map[string]string{"why": e.Detail.Why, "coverage": e.Detail.Coverage, "reason": e.Detail.Reason} {
+		for name, v := range map[string]string{"why": e.Detail.Why, "coverage": e.Detail.Coverage, "reason": e.Detail.Reason, "was": e.Detail.Was, "now": e.Detail.Now} {
 			if v != "" {
 				m[name] = v
 			}
@@ -583,6 +584,13 @@ func keptRow(row keep.TitleRow, details bool, accounts map[string][2]string) map
 	if row.Warning != "" {
 		warning := map[string]any{"code": row.Warning}
 		keptTime(warning, "at", row.WarningAt)
+		if by := row.BlockedBy; by != 0 && row.Warning == "renumbered" {
+			blocked := map[string]any{"key": by.String()}
+			if by.Kind() == core.KindEpisode && !by.Allocated() {
+				blocked["season"], blocked["episode"] = by.Season(), by.Episode()
+			}
+			warning["blockedBy"] = blocked
+		}
 		out["warning"] = warning
 	}
 	if details && j != nil {

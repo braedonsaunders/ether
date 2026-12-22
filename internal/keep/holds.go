@@ -387,7 +387,23 @@ func (s *Store) replaceChoice(ctx context.Context, b Binding, former int64, park
 	if b.proof != nil {
 		crc = b.proof.crc
 	}
-	if err := changed(s.db.ExecContext(ctx, `UPDATE keep_bindings SET hold_id=NULLIF(?,0),release_id=?,payload_crc=?,file_path=?,file_size=?,bound_by=?,bound_at=?,revision=revision+1 WHERE keep_id=? AND title_key=? AND revision=?`, b.HoldID, b.ReleaseID, crc, b.FilePath, b.FileSize, b.BoundBy, ms(b.BoundAt), b.KeepID, b.TitleKey, b.Revision)); err != nil {
+	set, args := ``, []any{b.HoldID, b.ReleaseID, crc, b.FilePath, b.FileSize, b.BoundBy, ms(b.BoundAt)}
+	if b.HoldID != 0 && b.Story != (Story{}) {
+		about, marked, err := s.About(ctx, b.KeepID, b.TitleKey)
+		if err != nil {
+			return err
+		}
+		story, ok := about.bound(b.Story, marked)
+		if !ok {
+			return ErrStale // the file was chosen for another episode
+		}
+		if ok, err := s.applied(ctx, "keep", renumberStep); err != nil {
+			return err
+		} else if ok {
+			set, args = `story=?,story_number=?,`, append(args, story.id(), story.number())
+		}
+	}
+	if err := changed(s.db.ExecContext(ctx, `UPDATE keep_bindings SET hold_id=NULLIF(?,0),release_id=?,payload_crc=?,file_path=?,file_size=?,bound_by=?,bound_at=?,`+set+`revision=revision+1 WHERE keep_id=? AND title_key=? AND revision=?`, append(args, b.KeepID, b.TitleKey, b.Revision)...)); err != nil {
 		return err
 	}
 	if err := s.evidence(ctx, s.db, EvidenceKeep(b.KeepID)); err != nil {

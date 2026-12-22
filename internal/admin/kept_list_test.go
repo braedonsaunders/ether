@@ -151,9 +151,13 @@ func TestKeptListStatus(t *testing.T) {
 	if len(got) == 0 || !slices.Equal(got, attention) || page["counts"].(map[string]any)["warning"] != float64(len(got)) {
 		t.Errorf("warning=1 lists %v, attention=1 %v", got, attention)
 	}
-	codes := []string{"nothing-added", "account-full-or-paused", "select-files", "open-failed"}
+	codes := []string{"nothing-added", "account-full-or-paused", "select-files", "open-failed", "renumbered"}
 	for _, k := range page["keeps"].([]any) {
 		w, _ := k.(map[string]any)["titles"].([]any)[0].(map[string]any)["warning"].(map[string]any)
+		by, blocked := w["blockedBy"].(map[string]any)
+		if want := w["code"] == "renumbered"; blocked != want || want && (by["key"] != core.EpisodeKey(7, 2, 5).String() || by["season"] != 2.0 || by["episode"] != 5.0) {
+			t.Errorf("a warning %v", w)
+		}
 		if code, _ := w["code"].(string); !slices.Contains(codes, code) || w["at"] == nil {
 			t.Errorf("%v warns %v", k.(map[string]any)["key"], w)
 		}

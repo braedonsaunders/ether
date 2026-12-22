@@ -78,6 +78,7 @@ const (
 	EventPickCleared     = "pick-cleared"
 	EventLost            = "lost"        // no usable copy has the title's file any more; result failed when one is there and failed
 	EventFoundAgain      = "found-again" // one that was gone or had failed is there again
+	EventRenumbered      = "renumbered"  // its episode has another number now
 	EventAccountFrozen   = "account-frozen"
 	EventAccountReleased = "account-released"
 )
@@ -96,6 +97,8 @@ type HistoryDetail struct {
 	Why      string `json:"why,omitempty"`      // why this release
 	Coverage string `json:"coverage,omitempty"` // core.KeepCoverage kinds, as a job records them
 	Reason   string `json:"reason,omitempty"`   // why it is kept (Reason.Reason), or was tied (BoundBy)
+	Was      string `json:"was,omitempty"`      // the episode a renumbered title was kept for (Story.id), when
+	Now      string `json:"now,omitempty"`      // a person has this one looked for in its place
 }
 
 // HistoryEvent is one event. A writer sets what it knows; record cleans
@@ -137,6 +140,7 @@ var (
 	historyWord    = regexp.MustCompile(`^[a-z][a-z0-9-]{0,30}$`)
 	historyAttempt = regexp.MustCompile(`^[0-9a-f]{32}$`)
 	historyField   = regexp.MustCompile(`^[a-z][A-Za-z0-9]{0,30}$`)
+	historyEpisode = regexp.MustCompile(`^[a-z]{1,16}:[0-9]{1,19}$`)
 	historyAccount = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9 ._-]{0,63}$`)
 )
 
@@ -156,6 +160,11 @@ func word(s string) string {
 func (e HistoryEvent) clean() HistoryEvent {
 	e.Event, e.Result, e.Service = word(e.Event), word(e.Result), word(e.Service)
 	e.Detail.Why, e.Detail.Reason = word(e.Detail.Why), word(e.Detail.Reason)
+	for _, id := range []*string{&e.Detail.Was, &e.Detail.Now} {
+		if !historyEpisode.MatchString(*id) {
+			*id = ""
+		}
+	}
 	if hidden := false; e.Name != "" {
 		e.Name, hidden = ShownName(e.Name)
 		e.NameHidden = e.NameHidden || hidden
@@ -308,6 +317,38 @@ func (r Reason) actor() int64 {
 	return id
 }
 
+// moveHistory gives the events of titles that move their new keys. It sets all
+// of them aside first, as apply does the titles.
+func (s *Store) moveHistory(ctx context.Context, moved []step) error {
+	if ok, err := s.applied(ctx, "keep", 26); err != nil || !ok {
+		return err
+	}
+	left := make([]core.RatingKey, len(moved))
+	for i, m := range moved {
+		left[i] = m.key
+	}
+	if err := inChunks(left, func(in string, args []any) error {
+		_, err := s.db.ExecContext(ctx, asideHistorySQL+in, args...)
+		return err
+	}); err != nil {
+		return err
+	}
+	for part := range slices.Chunk(moved, moveChunk) {
+		query, args := historySQL(part)
+		if _, err := s.db.ExecContext(ctx, query, args...); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+const asideHistorySQL = `UPDATE keep_history SET title_key=-title_key WHERE title_key`
+
+func historySQL(steps []step) (string, []any) {
+	list, args := valuesOf(steps, `BIGINT BIGINT`, func(m step) []any { return []any{-int64(m.key), int64(m.to)} })
+	return `UPDATE keep_history SET title_key=v.column2 FROM ` + list + ` WHERE keep_history.title_key=v.column1`, args
+}
+
 // recordKept tells of reason r keeping k.
 func (s *Store) recordKept(ctx context.Context, k Keep, r Reason) error {
 	return s.recordNow(ctx, HistoryEvent{Title: k.TitleKey, Event: EventKept, Actor: r.actor(), Detail: HistoryDetail{Reason: r.Reason}})
@@ -387,8 +428,9 @@ func (s *Store) recordEnded(ctx context.Context, d Dispatch, outcome string, bou
 
 // RecordStep writes, in the transaction that stores a step's result, the
 // search the step ran and a release it ruled out without an add: refused
-// before, or a pick that is gone. j is the job as claimed, next as it will
-// be stored.
+// before, or a pick that is gone or whose file is the wrong one (a search goes
+// on from such a file, and names the release it chose). j is the job as claimed,
+// next as it will be stored.
 func (s *Store) RecordStep(ctx context.Context, j, next Job, search *HistorySearch, at time.Time) error {
 	var events []HistoryEvent
 	pick, picked := ParsePick(j.ResumeRelease)
@@ -405,7 +447,7 @@ func (s *Store) RecordStep(ctx context.Context, j, next Job, search *HistorySear
 	}
 	added, _ := attemptsAfter(j.Attempts, next.Attempts, at)
 	for _, a := range added {
-		if a.Outcome != "refused" && a.Outcome != attemptGone {
+		if a.Outcome != "refused" && a.Outcome != attemptGone && (a.Outcome != WrongFile || !picked) {
 			continue
 		}
 		e := HistoryEvent{Title: j.TitleKey, Event: EventAddEnded, Result: a.Outcome}

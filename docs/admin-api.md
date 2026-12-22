@@ -198,8 +198,8 @@ pass it back as `after`. `after` and `attention` cannot be used together with
 the parameters above. With `attention=1` the
 list holds only the kept films and episodes that need the owner: their job
 does (nothing could be added, a wait outlasted its bound, or the provider
-wants a file selection), or a release picked by hand did not open when it
-was last played (`openFailed`); `after` must be the whole `next` it
+wants a file selection), a release picked by hand did not open when it
+was last played (`openFailed`), or its episode was renumbered; `after` must be the whole `next` it
 returned. The list also has `attention`, true when such a title needs the
 owner or an account is frozen. While an upgrade is
 still building that view, `attention` is left out and `attentionPending` is
@@ -224,8 +224,13 @@ state in one word: `ready`; `problem` for every `needs-you` state, and for
 `not-held/looking` and `not-held/looking-another`; and `waiting` for the
 other `not-held` states. `warning` is there when the title gives the owner
 something to see to, whatever its state, with `code` (`nothing-added`,
-`account-full-or-paused`, `select-files` or `open-failed`) and `at`, since
-when. `media` says what the file is, as far as it is known: `height`,
+`account-full-or-paused`, `select-files`, `open-failed` or `renumbered`: its
+number is another episode's now, so its copy is not the right one there; the
+copy stays, Play does not take it, and the warning ends when the title is
+right again or `search` binds a copy) and `at`, since when. A
+`renumbered` one has `blockedBy` when the title has a place to go to and
+another kept title has it: `key` of the first one in the way, and `season` and
+`episode` when the key says them. `media` says what the file is, as far as it is known: `height`,
 `source` (`cam`, `screener`, `dvd`, `hdtv`, `webrip`, `webdl`, `bluray` or
 `remux`), `hdr10` and `dolbyVision`. It comes from the release name until a probe has measured the
 kept file; then `measured` is true, though `source` is still the name's. The
@@ -256,7 +261,8 @@ latest job for its current release is a pick (see Picking a release) has
 (passed through the same rule as `release`, with `nameHidden: true` when
 it is hidden), `size` when known, and
 `outcome`: for a failed pick why it failed (`refused`, `failed`,
-`not-arrived`, `no-account`, `gone`, `stalled` or `sends-spent`), otherwise
+`not-arrived`, `no-account`, `gone`, `stalled`, `wrong-file` (the release has
+the file the title was marked `renumbered` with) or `sends-spent`), otherwise
 the job's outcome, for example `adds-off`. A title can be `ready` and have
 a `pick` while a replacement is being added. A title whose kept copy did
 not open at Play has
@@ -278,7 +284,10 @@ configured provider ID), `name` when the owner named the account, `service`,
 `pending` or `failed`) and `seenAt`. A title
 whose job is active also gets `job` with `status`, `outcome`, `reason`,
 `tried`, `adds`, `coverage`, `selectionStop`, `waitingSince` and
-`updatedAt`, where known. A title that has had a candidate review gets
+`updatedAt`, where known. A job whose title's number is another episode's now,
+or in the catalogue no more, has the outcome `waiting` and no reason; it looks
+again some hours later, and at once when the title has moved to its episode.
+A title that has had a candidate review gets
 `interactiveSearchAt`, the time of its last one. Anyone else asking gets the plain response. These
 come from what Keep stored; a read asks no provider and writes nothing. A
 time that is not known is left out.
@@ -301,13 +310,27 @@ is nothing to tell:
   already there; `reason` says by what, `match` or
   `pick`), `picked`, `pick-cleared`, `lost` (no usable copy on an
   account in use has the title's file any more; `result: "failed"` when the
-  provider still lists one and marks it failed) or `found-again` (a lost or
-  failed copy is there again, or another one is found). A
-  search gives `found`
+  provider still lists one and marks it failed), `found-again` (a lost or
+  failed copy is there again, or another one is found) or `renumbered` (the
+  show's episodes got other numbers; `result` below). A search gives `found`
   (the number of releases), the release it chose with `why` (`best`, `next`,
   `picked` or `held`), and `coverage`. Repeated searches with the same end
   and the same choice are one event with `times` and `firstAt`; `at` is the
   latest. The owner alone gets `userId`, who acted.
+
+The `result` of `renumbered`:
+
+| `result` | The kept title |
+|---|---|
+| `followed` | is at its episode, with its copy or still looked for |
+| `needs-you` | kept its copy, which is not the right one for its number, and waits for the owner |
+| `searched-anew` | was kept for an episode that is no longer at this number; from here on another one is looked for, because the owner searched or picked. `was` and `now` are the two episodes' ids at the provider that numbers the show, such as `tvdb:4211` |
+
+A kept episode follows when the show's provider gives it another number: its
+copy, its work and the events above go with it. What belongs to the number
+stays there and does not follow: the watch state, pins and blocked releases.
+Events from a title that was at the number before can be among those of the one
+that is there now. Fix match does not move what is kept.
 
 The `result` of an add, in both lists:
 
@@ -324,6 +347,7 @@ The `result` of an add, in both lists:
 | `no-account` | cannot be looked up: its account is no longer configured |
 | `left-on-account` | was still open, or arrived, when nothing waited for it any more: what came of it stays on the account |
 | `gone` | was not made: the picked release is no longer found |
+| `wrong-file` | was not made: the title is marked `renumbered`, and the picked release has the file it was marked with, or is on no account with another one |
 
 The `result` of a search:
 
@@ -350,6 +374,12 @@ provider's message, and nothing Keep or Play decides comes from the history.
 
 `PUT` returns `keepId`, `key` and `profile`. Keeping a title that is
 already kept adds the caller's reason and keeps the first keeper's profile.
+When a provider gives a show's episodes other numbers, a kept title is at its
+former number for a short while. Until it has moved, `PUT` for the episode that
+is at that number now, or for the kept one at its new number, answers HTTP 409
+with code `changed` and keeps nothing, rather than reporting one episode as
+kept for the other. A title that is `needs-you/renumbered` answers the same
+until Search has bound another copy.
 A title the catalogue does not know gets HTTP 404. `DELETE` returns
 `removed` and `stillKept`, true when another reason still keeps the title.
 It deletes nothing on any account; the keep goes when its last reason goes.
@@ -364,7 +394,14 @@ Search also replaces a wait that only new evidence ends and starts again
 after a job has finished. Each new job has its own limit on adds. Retry of
 a waiting pick keeps the picked release. Search answers 409 with code
 `picked` while the title's latest job is a pick, waiting or failed; drop the
-pick first.
+pick first. It answers 409 with code `changed` while the title is kept for
+another episode than its number has now. If the kept one still has no place in
+its show an hour after Keep first noticed (it is nowhere, it is there twice, or
+another kept title is in its place), Search, a candidate review and a pick are
+for the episode that is there now. While such a job goes on, the title stays at
+its number. The file that the title was marked with is not taken again, and
+its release is not added again: Search goes on to the next one, and a pick of it
+fails.
 
 ### Preview of a show
 
@@ -536,7 +573,7 @@ credentials or cache claims.
 | 404 | `not_found` | The title is not kept as a film or episode |
 | 409 | `pinned` | `POST` while a strict pin chooses the release |
 | 409 | `not_released` | `POST` for a title that is not out yet |
-| 409 | `changed` | The keep, its profile or the bound release changed during the review; nothing was stored |
+| 409 | `changed` | The keep, its profile or the bound release changed during the review; or another episode is still kept under this number, because the show's numbers changed. Nothing was stored |
 | 503 | `search_failed` | The search failed, or was incomplete and found no torrent from an indexer source, or the title could not be read from the catalogue; nothing was stored and the earlier list stays |
 | 503 | `keep_unavailable` | Keep is not available on this server, or the server is shutting down |
 | 503 | `keep_upgrading` | The upgrade that adds candidate reviews has not finished |
@@ -558,8 +595,10 @@ where they are off the pick waits, kept, with outcome `adds-off`. Temporary
 errors wait on the same release. The pick fails, and never moves to another
 release, when the provider refuses the release, the add fails or does not
 arrive, the job's sends run out, or a complete search no longer lists the
-release. A search that misses some sources keeps waiting. On a title
-that is already `ready` the bound release stays bound until the picked one
+release. On a title marked `renumbered` it also fails, with `wrong-file`, when
+the release is the torrent the title was marked with, unless an account has that
+with another file for the title. A search that misses some sources keeps
+waiting. On a title that is already `ready` the bound release stays bound until the picked one
 is verified and bound in its place; nothing is deleted from any account.
 
 `DELETE /ether/api/kept/{key}/pick` takes no body and returns `cleared`. It
@@ -575,7 +614,8 @@ bound title keeps its release and gets no job.
 | 404 | `not_found` | The title is not kept as a film or episode |
 | 409 | `busy` | The title's job is queued or running, or an add of the title is still being confirmed |
 | 409 | `pinned` | A strict pin chooses the release |
-| 409 | `choice_stale` | The token is unknown or revoked, or the list is older than six hours or no longer matches the keep, its profile or the bound release |
+| 409 | `choice_stale` | The token is unknown or revoked, or the list is older than six hours or no longer matches the keep, its profile, its episode or the bound release |
+| 409 | `changed` | Another episode is still kept under this number, because the show's numbers changed |
 | 409 | `no_pick` | `DELETE` when the title has no pick |
 | 503 | `keep_unavailable` | Keep is not available on this server, or the server is shutting down |
 | 503 | `keep_upgrading` | The upgrade that adds candidate reviews has not finished |

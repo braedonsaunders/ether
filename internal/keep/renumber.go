@@ -1,0 +1,894 @@
+package keep
+
+import (
+	"cmp"
+	"context"
+	"database/sql"
+	"errors"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/store"
+	"github.com/jackc/pgx/v5/pgconn"
+	"modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
+)
+
+// A kept episode follows its story, not its key. When a provider gives a
+// show's episodes other numbers, Follower moves the kept rows to where their
+// episodes are now: each by an id that is there once. Nothing is ever deleted
+// or put together. A row with a copy that is not right where it is, and cannot
+// go, is marked: it is not Ready, and Play does not take it, until a later
+// look finds it right or a search binds it anew.
+func init() {
+	// story is the episode the row is kept for (Story.id), story_number the
+	// number that goes with it (Story.number). While the row's binding revision
+	// is in renumbered_revision, renumbered_at says how the row was last seen:
+	// above zero it is marked, since then; below zero it was not right at the
+	// first look, then, and a second one marks it. renumbered_by is the title
+	// in its way, if there is one.
+	//
+	// The index finds an episode that is still kept under its former number. It
+	// is written with a new keep and when a row gets another episode, not when
+	// a row moves or a copy is bound.
+	store.Register("keep", 30, `
+ALTER TABLE keep_bindings ADD COLUMN story TEXT NOT NULL DEFAULT '';
+ALTER TABLE keep_bindings ADD COLUMN story_number TEXT NOT NULL DEFAULT '';
+ALTER TABLE keep_bindings ADD COLUMN renumbered_revision BIGINT;
+ALTER TABLE keep_bindings ADD COLUMN renumbered_at BIGINT;
+ALTER TABLE keep_bindings ADD COLUMN renumbered_by BIGINT;
+CREATE INDEX keep_bindings_story ON keep_bindings(story) WHERE story<>'';
+`)
+}
+
+// ErrRenumbered refuses a request for a key whose kept title is another
+// episode's: its show's numbers changed, and Follower has not settled it yet.
+var ErrRenumbered = errors.New("keep: the title was renumbered")
+
+const renumberStep = 30
+
+// needRenumbered is job_need for a title whose episode was renumbered, so that
+// its copy is not the right one there.
+const needRenumbered JobOutcome = "renumbered"
+
+// currentRenumbered selects, on keep_bindings b, such a title.
+const currentRenumbered = `b.renumbered_revision=b.revision AND b.renumbered_at>0`
+
+const storiesSQL = `SELECT b.keep_id,b.title_key,b.story,b.story_number,CASE WHEN ` + currentRenumbered + ` THEN b.renumbered_at ELSE 0 END,CASE WHEN ` + currentRenumbered + ` THEN COALESCE(b.renumbered_by,0) ELSE 0 END FROM keep_bindings b`
+
+type storyNote struct {
+	story        Story
+	renumberedAt time.Time // zero unless it waits for the owner since
+	blockedBy    core.RatingKey
+}
+
+// storyNotes reads what keep/30 adds to the bindings where (on keep_bindings
+// b, with args) selects; none before it.
+func (s *Store) storyNotes(ctx context.Context, where string, args ...any) (map[[2]int64]storyNote, error) {
+	out := map[[2]int64]storyNote{}
+	if ok, err := s.applied(ctx, "keep", renumberStep); err != nil || !ok {
+		return out, err
+	}
+	return out, s.each(ctx, storiesSQL+where, func(rows *sql.Rows) error {
+		var k [2]int64
+		var id, number string
+		var at int64
+		var note storyNote
+		err := rows.Scan(&k[0], &k[1], &id, &number, &at, &note.blockedBy)
+		if note.story = parseStory(id, number); at != 0 {
+			note.renumberedAt = time.UnixMilli(at)
+		}
+		out[k] = note
+		return err
+	}, args...)
+}
+
+// SecondLook is how long after the first look a row still not right is
+// marked. A provider's change is written in parts, and what is missing now
+// can be there soon.
+const SecondLook = time.Hour
+
+// moveChunk bounds the rows of one statement.
+const moveChunk = 200
+
+// Catalogue is what Follower asks about episodes: only what is stored, never a
+// provider.
+type Catalogue struct {
+	// Stories are the catalogued episodes among keys; any other key is left
+	// out.
+	Stories func(ctx context.Context, keys []core.RatingKey) (map[core.RatingKey]CatalogueStory, error)
+	// Show is all the catalogue has of a show, in one read.
+	Show func(ctx context.Context, show core.RatingKey) (Layout, error)
+}
+
+type CatalogueStory struct {
+	Show core.RatingKey
+	Story
+}
+
+// Layout is a show as the catalogue has it.
+type Layout struct {
+	By       core.MetadataSourceID // who numbers it; empty for a show it does not have
+	Episodes map[core.RatingKey]Story
+	// Whole says for each season whether it has at least as many episodes as
+	// it is said to have.
+	Whole map[int]bool
+	// Keyed: the season in an episode's key is its season.
+	Keyed bool
+}
+
+// whole reports whether the season that has the key, or would, is whole.
+func (l Layout) whole(key core.RatingKey) bool {
+	at, there := l.Episodes[key]
+	switch {
+	case there:
+		return l.Whole[at.Season]
+	case l.Keyed:
+		return l.Whole[key.Season()]
+	}
+	for _, whole := range l.Whole {
+		if !whole {
+			return false
+		}
+	}
+	return len(l.Whole) > 0
+}
+
+// place is where an episode is, and how often the show has it.
+type place struct {
+	key   core.RatingKey
+	times int
+}
+
+// places finds a show's episodes by their ids.
+func (l Layout) places() map[int64]place {
+	out := make(map[int64]place, len(l.Episodes))
+	for key, s := range l.Episodes {
+		if s.Known() {
+			out[s.ID] = place{key, out[s.ID].times + 1}
+		}
+	}
+	return out
+}
+
+// Follower has the kept episodes follow their episodes.
+type Follower struct {
+	Store     *Store
+	Catalogue Catalogue
+}
+
+// RetrySoon is how soon a row held by a running job, or one that changed
+// while it was looked at, is looked at again.
+const RetrySoon = time.Minute
+
+// keptRow is a kept title as Follower read it.
+type keptRow struct {
+	keep, hold, revision int64
+	key                  core.RatingKey
+	slot                 string
+	story                Story
+	seen                 int64          // renumbered_at, for this revision
+	by                   core.RatingKey // renumbered_by
+}
+
+// step is what becomes of a row, which still has to be as it was read.
+type step struct {
+	keptRow
+	to      core.RatingKey
+	now     Story
+	at      int64 // renumbered_at from now on
+	by      core.RatingKey
+	marks   bool           // a second look may mark it: it has a copy, and its season is whole
+	running bool           // its job runs: nothing happens to it yet
+	waits   bool           // it, or one in its way, cannot leave yet
+	root    core.RatingKey // the first one that keeps it from going
+}
+
+// stays is the step of a row nothing happens to.
+func (r keptRow) stays() step { return step{keptRow: r, to: r.key, now: r.story, at: r.seen, by: r.by} }
+
+// marked reports that m sets the mark.
+func (m step) marked() bool { return m.at > 0 && m.seen <= 0 }
+
+// loud reports that readers and jobs have to hear of m.
+func (m step) loud() bool { return m.to != m.key || m.at > 0 != (m.seen > 0) }
+
+func (m step) changes() bool {
+	return m.loud() || m.now != m.story || m.at != m.seen || m.by != m.keptRow.by
+}
+
+const keptColumns = `b.keep_id,b.title_key,COALESCE(b.hold_id,0),b.revision,b.story,b.story_number,
+CASE WHEN b.renumbered_revision=b.revision THEN COALESCE(b.renumbered_at,0) ELSE 0 END,CASE WHEN b.renumbered_revision=b.revision THEN COALESCE(b.renumbered_by,0) ELSE 0 END`
+
+// The keep is looked up a row at a time: joined, PostgreSQL may read all of
+// keep_titles for one page.
+const keptRowsSQL = `SELECT ` + keptColumns + `,
+(SELECT k.scope FROM keep_titles k WHERE k.id=b.keep_id),(SELECT k.slot FROM keep_titles k WHERE k.id=b.keep_id) FROM keep_bindings b WHERE `
+
+func (r *keptRow) scan(rows *sql.Rows, more ...any) error {
+	var id, number string
+	err := rows.Scan(append([]any{&r.keep, &r.key, &r.hold, &r.revision, &id, &number, &r.seen, &r.by}, more...)...)
+	r.story = parseStory(id, number)
+	return err
+}
+
+// keptRows reads kept titles. The episodes of a kept show are not
+// among them: nothing creates those yet.
+func (s *Store) keptRows(ctx context.Context, where string, args ...any) (out []keptRow, err error) {
+	return out, s.each(ctx, keptRowsSQL+where+` ORDER BY b.title_key,b.keep_id`, func(rows *sql.Rows) error {
+		var r keptRow
+		var scope Scope
+		err := r.scan(rows, &scope, &r.slot)
+		if scope == ScopeTitle {
+			out = append(out, r)
+		}
+		return err
+	}, args...)
+}
+
+// inChunks calls fn with ids in ascending order, once each, a chunk at a time.
+func inChunks[T ~int64](ids []T, fn func(in string, args []any) error) error {
+	for part := range slices.Chunk(slices.Compact(slices.Sorted(slices.Values(ids))), moveChunk) {
+		args := make([]any, len(part))
+		for i, id := range part {
+			args[i] = int64(id)
+		}
+		if err := fn(` IN (`+marks(len(part))+`)`, args); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Store) rowsAt(ctx context.Context, keys []core.RatingKey) (out []keptRow, err error) {
+	return out, inChunks(keys, func(in string, args []any) error {
+		rows, err := s.keptRows(ctx, `b.title_key`+in, args...)
+		out = append(out, rows...)
+		return err
+	})
+}
+
+// sooner is the shorter of two waits; 0 is none.
+func sooner(a, b time.Duration) time.Duration {
+	if a == 0 || b != 0 && b < a {
+		return b
+	}
+	return a
+}
+
+// StoryPage is how many bindings one step of the check reads.
+const StoryPage = 256
+
+// storyEndSQL is the title a step of the check ends with.
+const storyEndSQL = `SELECT title_key FROM keep_bindings WHERE title_key>? ORDER BY title_key LIMIT 1 OFFSET ?`
+
+// Check is one step of the walk over everything kept, in key order, for keys
+// after one (0 starts it). It returns the key to go on after, more false at
+// the end, and wait, when a row wants another look; 0 if none does.
+func (f Follower) Check(ctx context.Context, after core.RatingKey) (next core.RatingKey, more bool, wait time.Duration, err error) {
+	s := f.Store
+	if ok, err := s.applied(ctx, "keep", renumberStep); err != nil || !ok {
+		return after, false, 0, err
+	}
+	where, args := `b.title_key>?`, []any{after}
+	switch err := s.db.QueryRowContext(ctx, storyEndSQL, after, StoryPage-1).Scan(&next); {
+	case err == nil:
+		more = true
+		where, args = where+` AND b.title_key<=?`, append(args, next)
+	case !errors.Is(err, sql.ErrNoRows):
+		return after, false, 0, err
+	}
+	rows, err := s.keptRows(ctx, where, args...)
+	if err != nil {
+		return after, false, 0, err
+	}
+	stories, err := f.stories(ctx, rows)
+	if err != nil {
+		return after, false, 0, err
+	}
+	wait, err = f.compare(ctx, rows, stories)
+	return next, more, wait, err
+}
+
+// Look compares the kept titles at keys, and with one that is another episode
+// all of its show, at once.
+func (f Follower) Look(ctx context.Context, keys []core.RatingKey) (wait time.Duration, err error) {
+	if ok, err := f.Store.applied(ctx, "keep", renumberStep); err != nil || !ok {
+		return 0, err
+	}
+	rows, err := f.Store.rowsAt(ctx, keys)
+	if err != nil {
+		return RetrySoon, err
+	}
+	stories, err := f.stories(ctx, rows)
+	if err != nil {
+		return RetrySoon, err
+	}
+	return f.compare(ctx, rows, stories)
+}
+
+// compare gives a row that does not know its episode, as every one from
+// before keep/30, the one at its key, and looks at the whole show of a row
+// that differs from the catalogue.
+func (f Follower) compare(ctx context.Context, rows []keptRow, stories map[core.RatingKey]CatalogueStory) (wait time.Duration, err error) {
+	var learned []step
+	var differ []core.RatingKey
+	for _, r := range rows {
+		at, there := stories[r.key]
+		switch same, told := at.Same(r.story); {
+		case !r.story.Known():
+			if m := r.learns(at.Story); m.changes() {
+				learned = append(learned, m)
+			}
+		case there && at.By != r.story.By, told && same && r.seen == 0:
+		case showOf(r.key, at, there) != 0:
+			differ = append(differ, showOf(r.key, at, there))
+		}
+	}
+	if len(learned) > 0 {
+		clock, e := f.Store.DatabaseTime(ctx)
+		if err = e; err == nil {
+			err = f.Store.apply(ctx, learned, clock)
+		}
+		if err != nil {
+			wait = RetrySoon
+		}
+	}
+	slices.Sort(differ)
+	for _, show := range slices.Compact(differ) {
+		again, e := f.follow(ctx, show)
+		wait, err = sooner(wait, again), errors.Join(err, e)
+	}
+	return wait, err
+}
+
+func (f Follower) stories(ctx context.Context, rows []keptRow) (map[core.RatingKey]CatalogueStory, error) {
+	keys := make([]core.RatingKey, 0, len(rows))
+	for _, r := range rows {
+		if r.key.Kind() == core.KindEpisode {
+			keys = append(keys, r.key)
+		}
+	}
+	if len(keys) == 0 {
+		return nil, nil
+	}
+	return f.Catalogue.Stories(ctx, slices.Compact(slices.Sorted(slices.Values(keys))))
+}
+
+// showOf is the show of an episode's key; 0 for a key the catalogue does not
+// have and that does not say it.
+func showOf(key core.RatingKey, at CatalogueStory, there bool) core.RatingKey {
+	if there && at.Show != 0 {
+		return at.Show
+	}
+	return key.Parent().Parent()
+}
+
+// rowsOf reads what is kept of a show: under the keys it has, and under its
+// numbers the ones it does not have any more.
+func (s *Store) rowsOf(ctx context.Context, show core.RatingKey, l Layout) ([]keptRow, error) {
+	var own []core.RatingKey
+	for key := range l.Episodes {
+		if key.Allocated() {
+			own = append(own, key)
+		}
+	}
+	rows, err := s.rowsAt(ctx, own)
+	if err != nil || show.Allocated() {
+		return rows, err
+	}
+	numbered, err := s.keptRows(ctx, `b.title_key BETWEEN ? AND ?`, int64(core.EpisodeKey(show.TMDB(), 0, 0)), int64(core.EpisodeKey(show.TMDB(), 999, 9999)))
+	return append(rows, numbered...), err
+}
+
+// follow brings the kept rows of a show to where their episodes are. wait is
+// when to look again.
+//
+// Each move is proven by itself, so what cannot leave holds up only what
+// would take its place. All that go go in one transaction.
+func (f Follower) follow(ctx context.Context, show core.RatingKey) (wait time.Duration, err error) {
+	s := f.Store
+	l, err := f.Catalogue.Show(ctx, show)
+	if err != nil {
+		return RetrySoon, err
+	}
+	rows, err := s.rowsOf(ctx, show, l)
+	if err != nil {
+		return RetrySoon, err
+	}
+	busy := map[int64]bool{}
+	if err := s.each(ctx, busySQL, func(rows *sql.Rows) error {
+		var id int64
+		err := rows.Scan(&id)
+		busy[id] = true
+		return err
+	}); err != nil {
+		return RetrySoon, err
+	}
+	clock, err := s.DatabaseTime(ctx) // the second look can be another node's
+	if err != nil {
+		return RetrySoon, err
+	}
+	now, places, steps := ms(clock), l.places(), make([]step, len(rows))
+	for i, r := range rows {
+		steps[i] = r.judge(l, places, now)
+		steps[i].running = busy[r.keep]
+	}
+	arrange(steps, now)
+	for _, m := range steps {
+		if m.waits {
+			wait = sooner(wait, RetrySoon)
+		} else if left := now0(m.at, now); m.at < 0 && left > 0 {
+			wait = sooner(wait, time.Duration(left)*time.Millisecond)
+		}
+	}
+	steps = slices.DeleteFunc(steps, func(m step) bool { return !m.changes() })
+	if err := s.apply(ctx, steps, clock); errors.Is(err, ErrStale) { // changed since it was read
+		return RetrySoon, nil
+	} else if err != nil {
+		return RetrySoon, err
+	}
+	return wait, nil
+}
+
+// busySQL reads the running jobs, of which there are few, from an index that
+// has only those.
+const busySQL = `SELECT keep_id FROM keep_jobs WHERE status='running' AND lease_until>0`
+
+// now0 is how many milliseconds are left until the second look.
+func now0(at, now int64) int64 { return SecondLook.Milliseconds() - (now + at) }
+
+// learns is the step of a row that never knew its episode: it is the one at
+// its key, unless its copy was chosen by another number.
+func (r keptRow) learns(at Story) step {
+	m := r.stays()
+	if !at.Known() || r.story.Episode != 0 && !r.story.SameNumber(at) {
+		return m
+	}
+	if m.now = at; r.hold == 0 {
+		m.now = Story{By: at.By, ID: at.ID}
+	}
+	return m
+}
+
+// judge is the one rule for what a row and its show say.
+//
+// A row goes where its id is, if it is there once. It is marked if it has a
+// copy and its key is another episode, or none, at a second look, as a
+// provider's change is written in parts. What cannot be told changes nothing.
+func (r keptRow) judge(l Layout, places map[int64]place, now int64) step {
+	m := r.stays()
+	if !r.story.Known() || r.story.By != l.By {
+		return m
+	}
+	at, there := l.Episodes[r.key]
+	m.marks = r.hold != 0 && l.whole(r.key)
+	found := places[r.story.ID]
+	switch same, _ := at.Same(r.story); {
+	case same:
+		m.at, m.by = 0, 0
+	case found.times == 1:
+		m.to, m.at, m.by = found.key, 0, 0
+	default:
+		m.by = 0
+		if m.at = max(r.seen, 0); found.times == 0 && (r.story.Other(at) || !there && l.whole(r.key)) {
+			m.late(now)
+		}
+	}
+	return m
+}
+
+// late notes the row's first look, or marks it at the second. One that may
+// not be marked keeps the time: an hour later the owner's Search may take the
+// key for what it is now.
+func (m *step) late(now int64) {
+	switch {
+	case m.seen > 0:
+		m.at = m.seen
+	case m.seen < 0 && now0(m.seen, now) <= 0 && m.marks:
+		m.at = now
+	default:
+		m.at = cmp.Or(m.seen, -now)
+	}
+}
+
+// seat is where only one kept title can be.
+type seat struct {
+	key  core.RatingKey
+	slot string
+}
+
+// arrange decides which steps go: nobody goes to where one stays, also not
+// at the end of a chain, and in a ring all go. What has no place stays, and
+// with a copy is marked, by the first one in the way.
+func arrange(steps []step, now int64) {
+	at := make(map[seat]int, len(steps))
+	for i, m := range steps {
+		at[seat{m.key, m.slot}] = i
+	}
+	const (
+		leaves = iota + 1
+		remains
+	)
+	state, taken := make([]int, len(steps)), map[seat]bool{}
+	var goes func(int) bool
+	goes = func(i int) bool {
+		m := &steps[i]
+		if state[i] != 0 {
+			return state[i] == leaves
+		}
+		state[i] = remains
+		if m.running && m.loud() {
+			m.remain()
+			m.waits = true
+			return false
+		}
+		if m.to == m.key {
+			return false
+		}
+		state[i] = leaves // so that a ring closes
+		to := seat{m.to, m.slot}
+		if j, met := at[to]; met && !goes(j) {
+			state[i] = remains
+			if o := steps[j]; o.waits {
+				m.remain()
+				m.waits = true
+			} else {
+				m.block(cmp.Or(o.root, o.key), now)
+			}
+			return false
+		}
+		if taken[to] {
+			state[i] = remains
+			m.block(m.to, now)
+			return false
+		}
+		taken[to] = true
+		return true
+	}
+	for i := range steps {
+		goes(i)
+	}
+}
+
+// remain has the row be as it was read, for now.
+func (m *step) remain() { m.to, m.now, m.at, m.by = m.key, m.story, m.seen, m.keptRow.by }
+
+// block has the row stay because of the one at by.
+func (m *step) block(by core.RatingKey, now int64) {
+	m.remain()
+	m.root, m.by = by, by
+	m.late(now)
+}
+
+// apply does steps in one transaction; ErrStale when a row is not as it was
+// read. Those that move are first set aside, all of them, under keys nobody
+// outside the transaction can see: then no order among them matters.
+func (s *Store) apply(ctx context.Context, steps []step, clock time.Time) error {
+	if len(steps) == 0 {
+		return nil
+	}
+	slices.SortFunc(steps, func(a, b step) int { return cmp.Compare(a.keep, b.keep) })
+	var moved, loud, marked []step
+	for _, m := range steps {
+		if m.to != m.key {
+			moved = append(moved, m)
+		}
+		if m.loud() {
+			loud = append(loud, m)
+		}
+		if m.marked() {
+			marked = append(marked, m)
+		}
+	}
+	err := s.WithLeaderTx(ctx, func(tx *sql.Tx) error {
+		st := s.WithTx(tx)
+		if err := st.lockSteps(ctx, steps); err != nil {
+			return err
+		}
+		exec := func(query string, args []any) error {
+			_, err := tx.ExecContext(ctx, query, args...)
+			return err
+		}
+		if err := inChunks(keepsOf(moved), func(in string, args []any) error { return exec(asideSQL+in, args) }); err != nil {
+			return err
+		}
+		for part := range slices.Chunk(moved, moveChunk) {
+			if err := exec(movedSQL(part)); err != nil {
+				return err
+			}
+		}
+		for part := range slices.Chunk(steps, moveChunk) {
+			if err := exec(boundSQL(part)); err != nil {
+				return err
+			}
+		}
+		for part := range slices.Chunk(moved, moveChunk) {
+			if err := exec(addsSQL(part)); err != nil {
+				return err
+			}
+		}
+		if err := st.settleWork(ctx, moved, marked); err != nil {
+			return err
+		}
+		var keys []string
+		for _, m := range steps {
+			if m.loud() || m.now != m.story { // Play compares the episodes
+				keys = append(keys, EvidenceKeep(m.keep))
+			}
+		}
+		if err := s.evidence(ctx, tx, keys...); err != nil || len(loud) == 0 {
+			return err
+		}
+		for _, m := range loud {
+			st.touchKeep(m.keep)
+		}
+		if err := inChunks(keepsOf(loud), func(in string, args []any) error { return st.refreshNeeds(ctx, ` WHERE b.keep_id`+in, args...) }); err != nil {
+			return err
+		}
+		if err := st.moveHistory(ctx, moved); err != nil {
+			return err
+		}
+		events := make([]HistoryEvent, len(loud))
+		for i, m := range loud {
+			if events[i] = (HistoryEvent{Title: m.to, Event: EventRenumbered, Result: "followed"}); m.at > 0 {
+				events[i].Result = "needs-you"
+			}
+		}
+		if err := st.record(ctx, clock, events...); err != nil {
+			return err
+		}
+		return s.notify(ctx, tx)
+	})
+	if keyTaken(err) {
+		return ErrStale // somebody kept that title just now
+	}
+	if err == nil && len(loud) > 0 {
+		s.wake(ctx)
+	}
+	return err
+}
+
+func keepsOf(steps []step) []int64 {
+	out := make([]int64, len(steps))
+	for i, m := range steps {
+		out[i] = m.keep
+	}
+	return out
+}
+
+// valuesOf is a VALUES list, one row for each step, whose columns have types.
+func valuesOf(steps []step, types string, row func(step) []any) (list string, args []any) {
+	one := `(CAST(? AS ` + strings.ReplaceAll(types, ` `, `),CAST(? AS `) + `))`
+	for _, m := range steps {
+		args = append(args, row(m)...)
+	}
+	return `(VALUES ` + strings.TrimSuffix(strings.Repeat(one+`,`, len(steps)), `,`) + `) AS v`, args
+}
+
+const asideSQL = `UPDATE keep_titles SET title_key=-title_key WHERE id`
+
+func movedSQL(steps []step) (string, []any) {
+	list, args := valuesOf(steps, `BIGINT BIGINT`, func(m step) []any { return []any{m.keep, int64(m.to)} })
+	return `UPDATE keep_titles SET title_key=v.column2 FROM ` + list + ` WHERE keep_titles.id=v.column1`, args
+}
+
+// boundSQL writes what the steps say of their rows. Their jobs and candidates
+// get the key with them. A mark ends the row's work.
+func boundSQL(steps []step) (string, []any) {
+	list, args := valuesOf(steps, `BIGINT BIGINT TEXT TEXT BIGINT BIGINT BIGINT`, func(m step) []any {
+		revision := m.revision
+		if m.marked() {
+			revision++
+		}
+		return []any{m.keep, int64(m.to), m.now.id(), m.now.number(), revision, m.at, int64(m.by)}
+	})
+	return `UPDATE keep_bindings SET title_key=v.column2,story=v.column3,story_number=v.column4,revision=v.column5,
+renumbered_revision=CASE WHEN v.column6=0 THEN NULL ELSE v.column5 END,renumbered_at=NULLIF(v.column6,0),renumbered_by=NULLIF(v.column7,0)
+FROM ` + list + ` WHERE keep_bindings.keep_id=v.column1`, args
+}
+
+// addsSQL has the open adds go along: they are for the same episodes.
+func addsSQL(steps []step) (string, []any) {
+	list, args := valuesOf(steps, `BIGINT BIGINT`, func(m step) []any { return []any{m.keep, int64(m.to)} })
+	return `UPDATE keep_dispatches SET title_key=v.column2 FROM ` + list + ` WHERE keep_dispatches.keep_id=v.column1`, args
+}
+
+// lockSteps locks what steps change, in the order of locks.go, and finds
+// every row as it was read. A running job has the old key at hand: it ends
+// first.
+func (s *Store) lockSteps(ctx context.Context, steps []step) error {
+	lock := store.ForUpdate(store.DialectOf(s.pool))
+	rows := make(map[int64]step, len(steps))
+	var keeps, moved []int64
+	for _, m := range steps {
+		rows[m.keep] = m
+		if keeps = append(keeps, m.keep); m.loud() {
+			moved = append(moved, m.keep)
+		}
+	}
+	found := 0
+	if err := inChunks(moved, func(in string, args []any) error {
+		return s.each(ctx, `SELECT id,title_key FROM keep_titles WHERE id`+in+` ORDER BY id`+lock, func(r *sql.Rows) error {
+			var keep, key int64
+			err := r.Scan(&keep, &key)
+			if found++; err == nil && int64(rows[keep].key) != key {
+				err = ErrStale
+			}
+			return err
+		}, args...)
+	}); err != nil {
+		return err
+	}
+	if found != len(moved) {
+		return ErrStale
+	}
+	// All jobs, also the ended ones: they get the new key as well.
+	var jobs []int64
+	if err := inChunks(moved, func(in string, args []any) error {
+		return s.each(ctx, `SELECT id FROM keep_jobs WHERE keep_id`+in, func(r *sql.Rows) error {
+			var id int64
+			err := r.Scan(&id)
+			jobs = append(jobs, id)
+			return err
+		}, args...)
+	}); err != nil {
+		return err
+	}
+	if err := inChunks(jobs, func(in string, args []any) error {
+		return s.each(ctx, `SELECT status FROM keep_jobs WHERE id`+in+` ORDER BY id`+lock, func(r *sql.Rows) error {
+			var status JobStatus
+			err := r.Scan(&status)
+			if err == nil && status == JobRunning {
+				err = ErrStale
+			}
+			return err
+		}, args...)
+	}); err != nil {
+		return err
+	}
+	found = 0
+	if err := inChunks(keeps, func(in string, args []any) error {
+		return s.each(ctx, `SELECT `+keptColumns+` FROM keep_bindings b WHERE b.keep_id`+in+` ORDER BY b.keep_id,b.title_key`+lock, func(r *sql.Rows) error {
+			var now keptRow
+			err := now.scan(r)
+			was := rows[now.keep].keptRow
+			now.slot = was.slot
+			if found++; err == nil && now != was {
+				err = ErrStale
+			}
+			return err
+		}, args...)
+	}); err != nil {
+		return err
+	}
+	if found != len(keeps) {
+		return ErrStale
+	}
+	return inChunks(moved, func(in string, args []any) error {
+		return s.each(ctx, `SELECT id FROM keep_dispatches WHERE keep_id`+in+` ORDER BY id`+lock, func(*sql.Rows) error { return nil }, args...)
+	})
+}
+
+// settleWork makes the jobs due that waited because their title's key was
+// another episode's, or nobody's, and ends the work and the choices of what is
+// marked. All other work goes on under the new number.
+func (s *Store) settleWork(ctx context.Context, moved, marked []step) error {
+	for _, end := range []struct {
+		steps         []step
+		which, update string
+	}{
+		{moved, waitingSQL, releaseSet + `revision=revision+1,updated_at=? WHERE status='waiting' AND id`},
+		{marked, activeSQL, cancelActiveSQL},
+	} {
+		var ids []int64
+		if err := inChunks(keepsOf(end.steps), func(in string, args []any) error {
+			return s.each(ctx, end.which+in, func(rows *sql.Rows) error {
+				var id int64
+				err := rows.Scan(&id)
+				ids = append(ids, id)
+				return err
+			}, args...)
+		}); err != nil {
+			return err
+		}
+		if _, err := s.byIDs(ctx, end.update, ids); err != nil {
+			return err
+		}
+	}
+	return inChunks(keepsOf(marked), func(in string, args []any) error {
+		_, err := s.db.ExecContext(ctx, `DELETE FROM keep_candidates WHERE keep_id`+in, args...)
+		return err
+	})
+}
+
+const (
+	waitingSQL      = `SELECT id FROM keep_jobs WHERE status='waiting' AND (park='permanent' OR park='' AND (reason='` + ReasonRenumbered + `' OR reason='` + ReasonPicked + `' AND outcome='waiting')) AND keep_id`
+	activeSQL       = `SELECT id FROM keep_jobs WHERE status IN ('queued','running','waiting') AND keep_id`
+	cancelActiveSQL = `UPDATE keep_jobs SET status='cancelled',park='',flag_at=NULL,wait_provider_id='',wait_account_fp='',selection_stop='',due_at=NULL,revision=revision+1,owner_node='',lease_until=0,updated_at=?
+ WHERE status IN ('queued','running','waiting') AND id`
+)
+
+// About is which episode a title is kept for, and whether it is marked: then
+// its jobs, which the owner asked for, look for what its key is now. Before
+// keep/30 nothing is known.
+func (s *Store) About(ctx context.Context, keepID int64, key core.RatingKey) (story Story, marked bool, err error) {
+	story, seen, err := s.about(ctx, keepID, key)
+	return story, seen > 0, err
+}
+
+func (s *Store) about(ctx context.Context, keepID int64, key core.RatingKey) (story Story, seen int64, err error) {
+	if ok, err := s.applied(ctx, "keep", renumberStep); err != nil || !ok {
+		return Story{}, 0, err
+	}
+	var id, number string
+	err = s.db.QueryRowContext(ctx, `SELECT b.story,b.story_number,CASE WHEN b.renumbered_revision=b.revision THEN COALESCE(b.renumbered_at,0) ELSE 0 END FROM keep_bindings b WHERE b.keep_id=? AND b.title_key=?`, keepID, int64(key)).Scan(&id, &number, &seen)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Story{}, 0, nil // a job makes it
+	}
+	return parseStory(id, number), seen, err
+}
+
+// asks refuses with ErrRenumbered what is asked of a title for the episode at
+// its key, now, while the title is kept for another. givenUp says that the
+// title may be given up to this one: it is marked, or was seen to be another
+// an hour ago.
+func (s *Store) asks(ctx context.Context, keepID int64, key core.RatingKey, now Story) (was Story, givenUp bool, err error) {
+	was, seen, err := s.about(ctx, keepID, key)
+	if err != nil || !was.Other(now) || seen > 0 {
+		return was, err == nil && was.Other(now), err
+	}
+	if seen < 0 {
+		clock, err := s.DatabaseTime(ctx)
+		if err != nil || now0(seen, ms(clock)) <= 0 {
+			return was, err == nil, err
+		}
+	}
+	return was, false, ErrRenumbered
+}
+
+// searchAnew asks for the owner's Search or Pick. A title that is given up is
+// looked for as what its key is now: without a copy it is about that from here
+// on, with one it is marked, and is when another copy is bound. It comes after
+// the job's writes, in the order of locks.go.
+func (s *Store) searchAnew(ctx context.Context, keepID int64, key core.RatingKey, now Story, actor int64) error {
+	was, givenUp, err := s.asks(ctx, keepID, key, now)
+	if err != nil || !givenUp {
+		return err
+	}
+	if _, err := s.db.ExecContext(ctx, `UPDATE keep_bindings SET story=CASE WHEN hold_id IS NULL THEN ? ELSE story END,story_number=CASE WHEN hold_id IS NULL THEN '' ELSE story_number END,
+renumbered_at=CASE WHEN hold_id IS NULL THEN NULL ELSE ABS(renumbered_at) END WHERE keep_id=? AND title_key=?`, now.id(), keepID, int64(key)); err != nil {
+		return err
+	}
+	if err := s.refreshNeeds(ctx, oneBinding, keepID, int64(key)); err != nil {
+		return err
+	}
+	if err := s.evidence(ctx, s.db, EvidenceKeep(keepID)); err != nil {
+		return err
+	}
+	return s.recordNow(ctx, HistoryEvent{Title: key, Event: EventRenumbered, Result: "searched-anew", Actor: actor, Detail: HistoryDetail{Was: was.id(), Now: now.id()}})
+}
+
+const keptForSQL = `SELECT b.title_key FROM keep_bindings b WHERE b.story=? AND b.story<>'' AND b.title_key<>? ORDER BY b.title_key`
+
+// keptFor are the other keys under which the episode is kept.
+func (s *Store) keptFor(ctx context.Context, episode Story, but core.RatingKey) (keys []core.RatingKey, err error) {
+	if ok, err := s.applied(ctx, "keep", renumberStep); err != nil || !ok || !episode.Known() {
+		return nil, err
+	}
+	return keys, s.each(ctx, keptForSQL, func(rows *sql.Rows) error {
+		var key core.RatingKey
+		err := rows.Scan(&key)
+		keys = append(keys, key)
+		return err
+	}, episode.id(), int64(but))
+}
+
+// keyTaken reports whether err says that another row has a unique key.
+func keyTaken(err error) bool {
+	var pg *pgconn.PgError
+	var lite *sqlite.Error
+	return errors.As(err, &pg) && pg.Code == "23505" || errors.As(err, &lite) && lite.Code() == sqlite3.SQLITE_CONSTRAINT_UNIQUE
+}

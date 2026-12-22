@@ -2,6 +2,7 @@ package match
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"testing"
@@ -201,10 +202,12 @@ func TestPickAddsSwitchedOn(t *testing.T) {
 // is never a failure: a confirmed item on the account is bound as the
 // pick, an unconfirmed one keeps waiting. A finished item whose files are
 // not the title ends the add as a failed one (TestFollowedAddUnusableContent).
+// An episode that got another number since keeps the number that the file is
+// chosen by.
 func TestPickGoneWithOpenAdd(t *testing.T) {
-	for _, tc := range []struct{ arrived, private, unusable bool }{{false, false, false}, {true, false, false}, {true, true, false}, {true, false, true}} {
+	for _, tc := range []struct{ arrived, private, unusable, renumbered bool }{{}, {arrived: true}, {arrived: true, renumbered: true}, {arrived: true, private: true}, {arrived: true, unusable: true}} {
 		arrived := tc.arrived
-		t.Run(fmt.Sprint("arrived ", arrived, " private ", tc.private, " unusable ", tc.unusable), func(t *testing.T) {
+		t.Run(fmt.Sprint("arrived ", arrived, " private ", tc.private, " unusable ", tc.unusable, " renumbered ", tc.renumbered), func(t *testing.T) {
 			ctx := t.Context()
 			s, j := execution(t)
 			rows, picked := pickRows()
@@ -225,6 +228,11 @@ func TestPickGoneWithOpenAdd(t *testing.T) {
 				t.Fatalf("pending: %+v", j)
 			}
 			s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return rows[:3], nil }
+			if tc.renumbered {
+				now := episode
+				now.Episode, now.IDs.TMDB = 7, 5
+				s.Title = func(context.Context, core.RatingKey) (*core.Title, error) { t := now; return &t, nil }
+			}
 			if arrived {
 				heldItems(&s, picked.TorrentInfoHash())
 				// Everything the recovery reads is Keep background work.
@@ -273,6 +281,11 @@ func TestPickGoneWithOpenAdd(t *testing.T) {
 				}
 				if entry := must(s.Vault.Entry(core.WithExplicitPlay(ctx), vault.Key(must(s.Store.Hold(ctx, b.HoldID)).VaultKey))); entry.Private != tc.private {
 					t.Fatalf("stored record private %v, want %v", entry.Private, tc.private)
+				}
+				v, _ := testDBs.Load(s.Store)
+				var number string
+				if err := v.(*sql.DB).QueryRowContext(ctx, `SELECT story_number FROM keep_bindings`).Scan(&number); err != nil || number != "s1e2" || b.FilePath != member {
+					t.Errorf("bound %s as %q, %v", b.FilePath, number, err)
 				}
 				return
 			}

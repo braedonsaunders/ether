@@ -77,6 +77,14 @@ func (s Service) Act(ctx context.Context, p Principal, key core.RatingKey, a Act
 	if a != ActionRetry && a != ActionSearch {
 		return "", errors.New("keep: unknown action")
 	}
+	var now Story
+	if a == ActionSearch {
+		at, _, err := s.episodeAt(ctx, key)
+		if err != nil {
+			return "", err
+		}
+		now = at.Story
+	}
 	var next Job
 	err := s.Store.tx(ctx, func(tx *sql.Tx) error {
 		st := s.Store.WithTx(tx)
@@ -133,10 +141,13 @@ func (s Service) Act(ctx context.Context, p Principal, key core.RatingKey, a Act
 		case errors.Is(err, ErrNotFound):
 			next, err = st.AddJob(ctx, Job{KeepID: k.ID, TitleKey: key, Kind: JobRetry, Batch: rand.Text()})
 		}
+		if err == nil && a == ActionSearch {
+			err = st.searchAnew(ctx, k.ID, key, now, p.ID)
+		}
 		return err
 	})
 	if err != nil {
-		return "", err
+		return "", s.refused(key, err)
 	}
 	// In a caller's transaction nothing is committed yet: the caller calls
 	// Changed after its commit (WithTx), so its evidence is not applied early.
@@ -187,6 +198,37 @@ func (s *Store) retryStop(ctx context.Context, j Job, d Dispatch) (Job, error) {
 	}
 	_, err = s.db.ExecContext(ctx, `UPDATE keep_dispatches SET read_at=? WHERE dispatch_id=?`, ms(read), d.ID)
 	return j, err
+}
+
+// episodeAt is the episode the catalogue has at key, with its show; without a
+// story if it does not say. A catalogue that cannot be read is an error, not
+// an episode that is not known. linked says that the key leads to another title
+// since a match: what is kept at such a key stays as it is.
+func (s Service) episodeAt(ctx context.Context, key core.RatingKey) (at CatalogueStory, linked bool, err error) {
+	if at.Show = showOf(key, at, false); s.StoredTitle == nil || key.Kind() != core.KindEpisode {
+		return at, false, nil
+	}
+	t, err := s.StoredTitle(ctx, key)
+	switch {
+	case errors.Is(err, core.ErrNotFound) || err == nil && t == nil:
+		return at, false, nil
+	case err != nil:
+		return at, false, err
+	case t.Key != key:
+		return at, true, nil
+	}
+	at.Show = showOf(key, CatalogueStory{Show: t.ShowKey}, true)
+	at.Story = StoryOf(t)
+	return at, false, nil
+}
+
+// refused passes err on, and has the show of a title that is kept for another
+// episode compared at once.
+func (s Service) refused(key core.RatingKey, err error) error {
+	if errors.Is(err, ErrRenumbered) && s.Compare != nil {
+		s.Compare(key)
+	}
+	return err
 }
 
 // UnkeepTitle removes the caller's own reason from the film or episode keep

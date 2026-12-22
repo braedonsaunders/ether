@@ -282,7 +282,7 @@ func (p *pass) usenet(ctx context.Context, t *core.Title, r core.Release, now ti
 	itemID := fmt.Sprintf("member:%x", sha256.Sum256([]byte(member.Name)))
 	return decision{
 		hold:    keep.Hold{ReleaseID: r.ID, Protocol: core.ProtocolUsenet, ContentKey: string(key), VaultKey: string(key), Name: r.Name, Size: r.Size, VerifiedAt: at},
-		binding: keep.Binding{FilePath: f.Path, FileSize: f.Size, BoundBy: keep.BoundByMatch},
+		binding: keep.Binding{FilePath: f.Path, FileSize: f.Size, BoundBy: keep.BoundByMatch, Story: keep.StoryOf(t)},
 		routes:  []keep.Route{{ProviderID: "usenet", ItemID: itemID, AccountFP: p.UsenetFingerprint, Origin: keep.OriginServed, Status: keep.RoutePresent, Selection: keep.Selection{Paths: []string{f.Path}}, SeenAt: at}},
 	}, "matched", nil
 }

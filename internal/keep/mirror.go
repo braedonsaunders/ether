@@ -47,6 +47,8 @@ type Held struct {
 	// OpenFailed is the binding revision's kept-open note when it was read
 	// (TitleRow.OpenFailed); empty without one.
 	OpenFailed string
+	// Story is the episode the copy is bound for (TitleRow.Story).
+	Story Story
 }
 
 // HeldRoute is one present or cached copy covering the bound file, with
@@ -184,7 +186,7 @@ func (b *snapBuilder) add(k Entry, configured map[string]string, seq uint64) {
 		}
 		h := Held{KeepID: k.ID, KeepRevision: k.Revision, BindingRevision: row.Revision, TitleKey: row.TitleKey, Slot: k.Slot, Profile: k.Profile,
 			HoldID: row.HoldID, ReleaseID: row.ReleaseID, ReleaseName: row.Hold.Name, VaultKey: row.Hold.VaultKey, InfoHash: row.Hold.ContentKey,
-			FilePath: row.FilePath, FileSize: row.FileSize, PayloadCRC: row.PayloadCRC, BoundBy: row.BoundBy, OpenFailed: row.OpenFailed}
+			FilePath: row.FilePath, FileSize: row.FileSize, PayloadCRC: row.PayloadCRC, BoundBy: row.BoundBy, OpenFailed: row.OpenFailed, Story: row.Story}
 		for _, r := range row.Routes {
 			if (r.Status == RoutePresent || r.Status == RouteCached) && r.Selection.Covers(row.FilePath) {
 				h.Routes = append(h.Routes, HeldRoute{ProviderID: r.ProviderID, AccountFP: r.AccountFP, CredentialFP: configured[r.ProviderID],

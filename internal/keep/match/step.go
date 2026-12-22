@@ -2,6 +2,7 @@
 package match
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -48,6 +49,9 @@ type Sources struct {
 	// both it only searches.
 	RankHeld func(context.Context, *core.Title, string, []core.Release) ([]core.Release, error)
 	Episodes func(context.Context, core.RatingKey) ([]core.RatingKey, error)
+	// Stories, for the same, are the stored episodes at these keys now
+	// (keep.Catalogue).
+	Stories func(context.Context, []core.RatingKey) (map[core.RatingKey]keep.CatalogueStory, error)
 }
 
 // stepTime bounds a job's step.
@@ -73,7 +77,10 @@ type request struct {
 	title           core.RatingKey
 	profile, choice string
 	picked          bool
+	episode         keep.Story // the title was then, if the row says which one it is kept for
+	marked          keep.Marked
 }
+
 type pass struct {
 	Sources
 	invalid                  bool
@@ -90,7 +97,11 @@ type pass struct {
 	// bound to ("" otherwise), set by Run for every job: every path that
 	// describes a payload during the run reads it (descriptor).
 	bound string
-	own   *keep.Dispatch // this job's open add; per run
+	// marked is what the current job's title was marked with; zero for a title
+	// that is not marked, or whose own episode is back.
+	marked keep.Marked
+	titled *core.Title    // the current job's title, once it is read (title)
+	own    *keep.Dispatch // this job's open add; per run
 	// unlisted is what an account holds only as a finished item whose files
 	// are not known: an add there could only name that item; per run.
 	unlisted map[keep.OpenContent]bool
@@ -115,6 +126,7 @@ type Resume struct {
 	Name       string `json:"name,omitempty"`
 	Size       int64  `json:"size,omitempty"`
 	Private    bool   `json:"private,omitempty"`
+	Episode    string `json:"episode,omitempty"` // of a pick (keep.Pick)
 	Next       int    `json:"next,omitempty"`
 	Offset     int    `json:"offset,omitempty"`
 	Prefix     string `json:"prefix,omitempty"`
@@ -242,6 +254,39 @@ func (p *pass) Run(ctx context.Context, j keep.Job) (out runner.Result) {
 			prior = Resume{}
 		}
 	}
+	if !current(p.accounts) {
+		*p = *p.newPass()
+	}
+	clear(p.states)
+	p.titled, p.own = nil, nil
+	// The key can have become another episode's since the title was kept or its
+	// release was picked. Nothing is looked for, chosen or bound then, a
+	// cached decision and a waiting selection included, until the title is
+	// where its own is. A key that leads to another title since a match (title)
+	// is not asked about.
+	about, marked, err := p.Store.About(ctx, j.KeepID, j.TitleKey)
+	if err != nil {
+		return runner.Result{Err: err}
+	}
+	// The title is read once: what is compared here is what is searched for.
+	if about.Known() || prior.Episode != "" {
+		t, untitled := p.title(ctx, j.TitleKey)
+		if t == nil && !runner.IsPermanent(untitled.Err) {
+			if untitled.Verdict == runner.Renumbered {
+				return p.elsewhere(ctx, j)
+			}
+			return untitled
+		}
+		key.episode = keep.StoryOf(t)
+		if !marked && about.Other(key.episode) || keep.EpisodeOf(prior.Episode).Other(key.episode) {
+			return p.elsewhere(ctx, j)
+		}
+	}
+	if same, _ := about.Same(key.episode); marked && !same {
+		if key.marked, err = p.Store.Marked(ctx, j.KeepID, j.TitleKey); err != nil {
+			return runner.Result{Err: err}
+		}
+	}
 	if picked {
 		if _, ok := keep.ParsePick(j.ResumeRelease); !ok {
 			// Only a new pick or Clear can replace an unusable identity: a
@@ -283,11 +328,8 @@ func (p *pass) Run(ctx context.Context, j keep.Job) (out runner.Result) {
 	if picked || prior.Prefix != "" {
 		key.choice = j.ResumeRelease
 	}
-	if !current(p.accounts) {
-		*p = *p.newPass()
-	}
-	clear(p.states)
-	p.own, p.unlisted = own, map[keep.OpenContent]bool{} // a new pass knows the job's own add too
+	p.marked = key.marked
+	p.own, p.unlisted = own, map[keep.OpenContent]bool{}
 	p.job, p.excluded = j, map[keep.OpenContent]keep.Exclusion{}
 	// Picking the copy the title is bound to republishes that hold as it
 	// is (descriptor), on every path of this run.
@@ -323,9 +365,9 @@ func (p *pass) Run(ctx context.Context, j keep.Job) (out runner.Result) {
 		ok = false
 	}
 	if !ok {
-		t, err := p.title(ctx, j.TitleKey)
-		if err != nil {
-			return runner.Result{Err: err}
+		t, untitled := p.title(ctx, j.TitleKey)
+		if t == nil {
+			return untitled
 		}
 		if t.IsFutureRelease(now) {
 			return runner.Result{Verdict: runner.Unreleased, ReleaseDate: t.Released}
@@ -433,8 +475,8 @@ func (p *pass) Run(ctx context.Context, j keep.Job) (out runner.Result) {
 // selection its share of the step's time; anything but a copy found is
 // false, and the selection goes on.
 func (p *pass) copyOf(ctx context.Context, j keep.Job, profile string, prior Resume, picked bool, now time.Time) (decision, bool) {
-	t, err := p.title(ctx, j.TitleKey)
-	if err != nil || t.IsFutureRelease(now) {
+	t, _ := p.title(ctx, j.TitleKey)
+	if t == nil || t.IsFutureRelease(now) {
 		return decision{}, false
 	}
 	if at, ok := ctx.Deadline(); ok {
@@ -448,14 +490,26 @@ func (p *pass) copyOf(ctx context.Context, j keep.Job, profile string, prior Res
 	return d, len(d.routes) > 0 && ctx.Err() == nil && current(p.accounts)
 }
 
-// title reads the job's title. One missing from the catalogue waits for a
-// change, not a timer.
-func (p *pass) title(ctx context.Context, key core.RatingKey) (*core.Title, error) {
-	t, err := p.Title(ctx, key)
-	if errors.Is(err, core.ErrNotFound) || err == nil && (t == nil || t.Key != key) {
-		return nil, runner.Permanent(core.ErrNotFound)
+// title reads the job's title from the catalogue, once in a run; nil with what
+// becomes of the job without one. An episode that is missing can be there again, under its number or
+// another one, so its job waits like one whose key is another episode's. The
+// job of a missing film, or of a key that a match has led to another title,
+// waits for a change, not a timer.
+func (p *pass) title(ctx context.Context, key core.RatingKey) (*core.Title, runner.Result) {
+	if p.titled != nil && p.titled.Key == key {
+		return p.titled, runner.Result{}
 	}
-	return t, err
+	t, err := p.Title(ctx, key)
+	switch {
+	case err != nil && !errors.Is(err, core.ErrNotFound):
+		return nil, runner.Result{Err: err}
+	case err == nil && t != nil && t.Key == key:
+		p.titled = t
+		return t, runner.Result{}
+	case (err != nil || t == nil) && key.Kind() == core.KindEpisode:
+		return nil, runner.Result{Verdict: runner.Renumbered}
+	}
+	return nil, runner.Result{Err: runner.Permanent(cmp.Or(err, core.ErrNotFound))}
 }
 
 func (p *pass) verified(ctx context.Context, d *decision) bool {
@@ -1023,6 +1077,10 @@ func (p *pass) torrent(ctx context.Context, t *core.Title, r core.Release, b *pr
 	var pending bool
 	var d decision
 	var payload []debrid.KeepFile
+	// The torrent a title was marked with is only used where it is held with
+	// another file. Where it is not there yet or cannot be read it is passed
+	// over; only an account that cannot be read at all counts against that.
+	wanted := p.marked.Allows(hash, "")
 	for _, a := range p.accounts {
 		// What keeps this account from being known keeps the title waiting,
 		// unless another account can take it and nobody waits for this one.
@@ -1034,7 +1092,7 @@ func (p *pass) torrent(ctx context.Context, t *core.Title, r core.Release, b *pr
 		}
 		if a.Err != nil {
 			waits(a.Err)
-		} else if a.Uncertain[hash] {
+		} else if a.Uncertain[hash] && wanted {
 			waits(fmt.Errorf("keep: an account shows this release in an unknown state: %w", debrid.ErrListIncomplete))
 		}
 		if a.Fingerprint == "" || a.ProviderID == "" {
@@ -1052,7 +1110,9 @@ func (p *pass) torrent(ctx context.Context, t *core.Title, r core.Release, b *pr
 				if it.State, err = p.itemState(ctx, a, hash, it, b); b.exhausted {
 					break
 				}
-				waits(err)
+				if wanted {
+					waits(err)
+				}
 				// An item waiting for its file selection is progress only for
 				// the open add that owns it. For anyone else it is not held
 				// and not downloading: the add path decides. A failed one
@@ -1060,7 +1120,7 @@ func (p *pass) torrent(ctx context.Context, t *core.Title, r core.Release, b *pr
 				// account does not get done.
 				own := p.owns(a, hash, it.ID)
 				_, out := p.excluded[keep.OpenContent{ContentKey: hash, AccountFP: a.Fingerprint}]
-				pending = pending || it.State == debrid.ObservedTransfer && (own || !out) || it.State == debrid.ObservedAwaitSelection && own
+				pending = pending || wanted && (it.State == debrid.ObservedTransfer && (own || !out) || it.State == debrid.ObservedAwaitSelection && own)
 				if it.State != debrid.ObservedFinished {
 					b.note(itemKey{a.ProviderID, a.Fingerprint, hash, it.ID}) // one step of the cursor, as a file read is
 					b.position++
@@ -1081,12 +1141,15 @@ func (p *pass) torrent(ctx context.Context, t *core.Title, r core.Release, b *pr
 				p.unlisted[keep.OpenContent{ContentKey: hash, AccountFP: a.Fingerprint}] = true
 				continue
 			}
+			if err != nil && !wanted {
+				continue
+			}
 			if err != nil {
 				b.detailFailed = b.detailFailed || held
 				waits(err)
 				continue
 			}
-			if d.addItem(t, r, a, it.ID, files, now) && len(d.routes) == 1 {
+			if d.addItem(t, r, a, it.ID, files, now, p.marked) && len(d.routes) == 1 {
 				payload = files
 			}
 		}
@@ -1108,6 +1171,9 @@ func (p *pass) torrent(ctx context.Context, t *core.Title, r core.Release, b *pr
 			return decision{}, "missing", err
 		}
 		return d, "matched", nil
+	}
+	if !wanted && !b.exhausted && !b.invalid {
+		return decision{}, keep.WrongFile, issue
 	}
 	if pending {
 		// An item of dead content is no progress: it could never be bound.
@@ -1134,16 +1200,16 @@ func (p *pass) owns(a debrid.KeepInventory, hash, id string) bool {
 	return p.own != nil && p.own.Owns(keep.Claim{}, item, queue) && p.own.ContentKey == hash && p.own.ProviderID == a.ProviderID && p.own.AccountFP == a.Fingerprint
 }
 
-func (d *decision) addItem(t *core.Title, r core.Release, a debrid.KeepInventory, id string, files []debrid.KeepFile, now time.Time) bool {
+func (d *decision) addItem(t *core.Title, r core.Release, a debrid.KeepInventory, id string, files []debrid.KeepFile, now time.Time, marked keep.Marked) bool {
 	if len(files) == 0 {
 		return false
 	}
 	choice, selection, ok := choose(t, r, files)
-	if !ok {
+	if !ok || !marked.Allows(r.TorrentInfoHash(), choice.Path) {
 		return false
 	}
 	if len(d.routes) == 0 {
-		d.binding = keep.Binding{FilePath: choice.Path, FileSize: choice.Size, BoundBy: keep.BoundByMatch}
+		d.binding = keep.Binding{FilePath: choice.Path, FileSize: choice.Size, BoundBy: keep.BoundByMatch, Story: keep.StoryOf(t)}
 	}
 	if choice.Path != d.binding.FilePath || choice.Size != d.binding.FileSize {
 		return false
@@ -1176,7 +1242,7 @@ func (p *pass) describe(ctx context.Context, d *decision, r core.Release, files 
 
 // pick is r's pick identity without its probe cursor or share waits.
 func (r Resume) pick() Resume {
-	return Resume{Version: r.Version, Source: r.Source, Release: r.Release, Content: r.Content, Target: r.Target, Name: r.Name, Size: r.Size, Private: r.Private}
+	return Resume{Version: r.Version, Source: r.Source, Release: r.Release, Content: r.Content, Target: r.Target, Name: r.Name, Size: r.Size, Private: r.Private, Episode: r.Episode}
 }
 
 // exact keeps the rows of the picked release (picks) and makes each one the
