@@ -70,10 +70,13 @@ type databaseMoveStatus struct {
 type databaseMove struct {
 	mu       sync.Mutex
 	onlineMu sync.Mutex // serializes a serving copy with startup cleanup
-	dir      string
-	status   databaseMoveStatus
-	tracker  *startup.Tracker
-	log      *slog.Logger
+	// Guarded by mu. A new request can cancel an unreachable old target's
+	// cleanup before the new copy waits for onlineMu.
+	cancelCleanup context.CancelFunc
+	dir           string
+	status        databaseMoveStatus
+	tracker       *startup.Tracker
+	log           *slog.Logger
 	// front holds clients during the switch.
 	front *frontDoor
 	// switching is the move whose copy is ready: the App stopped for it,
@@ -273,6 +276,9 @@ func (m *databaseMove) saveOnlineStart(cfg *config.Store, url string, st databas
 		m.dropTarget()
 		return err
 	}
+	if m.cancelCleanup != nil {
+		m.cancelCleanup()
+	}
 	return nil
 }
 
@@ -322,11 +328,22 @@ func (m *databaseMove) cleanEarlierMove(ctx context.Context, db *sql.DB, url str
 	defer m.onlineMu.Unlock()
 	// The listener opened before this job was queued. A newly accepted move
 	// may already own the journal and the saved destination.
-	if m.snapshot().State == "running" {
+	m.mu.Lock()
+	if m.status.State == "running" {
+		m.mu.Unlock()
 		return
 	}
+	ctx, cancel := context.WithCancel(ctx)
+	m.cancelCleanup = cancel
+	m.mu.Unlock()
+	defer func() {
+		cancel()
+		m.mu.Lock()
+		m.cancelCleanup = nil
+		m.mu.Unlock()
+	}()
 	if !saved {
-		if err := store.RemoveMoveCapture(ctx, db); err != nil {
+		if err := store.RemoveMoveCapture(ctx, db); err != nil && ctx.Err() == nil {
 			m.log.Warn("could not remove an earlier database move's change capture", "err", err)
 		}
 		return

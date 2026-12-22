@@ -23,6 +23,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/plextv"
+	"github.com/braedonsaunders/ether/internal/startup"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -38,7 +39,21 @@ func TestStartupMoveCleanupPreservesNewCapture(t *testing.T) {
 		INSERT INTO ether_move_journal(tbl,k) VALUES('audit_log','7');`); err != nil {
 		t.Fatal(err)
 	}
-	move := &databaseMove{dir: dir, log: quietLog(), status: databaseMoveStatus{Kind: "move", State: "running", Stage: "copy"}}
+	cfg, err := config.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cfg.Close()
+	oldCleanup, cancel := context.WithCancel(ctx)
+	defer cancel()
+	move := &databaseMove{dir: dir, log: quietLog(), tracker: startup.NewTracker("test", time.Now), cancelCleanup: cancel}
+	status := databaseMoveStatus{Kind: "move", State: "running", Stage: "prepare"}
+	if err := move.saveOnlineStart(cfg, "postgresql://localhost/fixture", status); err != nil {
+		t.Fatal(err)
+	}
+	if !errors.Is(oldCleanup.Err(), context.Canceled) {
+		t.Fatal("new move did not cancel startup cleanup of the previous destination")
+	}
 	// The cleanup was queued before an owner accepted this move, when the
 	// server had no saved destination. The new move now owns the journal.
 	move.cleanEarlierMove(ctx, db, "", false)
