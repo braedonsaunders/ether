@@ -41,6 +41,7 @@ type Result struct {
 	ExpectedStatus int    `json:"expectedStatus,omitempty"`
 	retryAfter     bool
 	partialHome    bool
+	sweepNoStore   bool
 	sweepTarget    string
 	Bytes          int           `json:"bytes"`
 	BodySHA        string        `json:"bodySha256,omitempty"`
@@ -439,6 +440,13 @@ func (r *Runner) doAt(ctx context.Context, phase string, c Client, s *session, s
 	}
 	partialHome := resp.Header.Get("X-Ether-Home-Partial") == "1"
 	res.partialHome = partialHome
+	if res.sweepTarget != "" {
+		for _, value := range resp.Header.Values("Cache-Control") {
+			for directive := range strings.SplitSeq(value, ",") {
+				res.sweepNoStore = res.sweepNoStore || strings.EqualFold(strings.TrimSpace(directive), "no-store")
+			}
+		}
+	}
 	if st.requiredSectionHubs > 0 && bodyComplete {
 		evidence := readSweepSectionEvidence(buf, partialHome)
 		res.sectionHubs = &evidence

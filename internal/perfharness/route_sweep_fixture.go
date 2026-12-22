@@ -577,8 +577,8 @@ func (r *Runner) prepareSweepRequest(ctx context.Context, worker SweepWorker, vi
 			switch {
 			case res.Skipped != "" || !res.outcome().success() || res.Status < 200 || res.Status >= 300:
 				coldErr = fmt.Errorf("%s failed (HTTP %d)", handle.Name, res.Status)
-			case repeat && res.partialHome:
-				coldErr = fmt.Errorf("%s returned partial Home", handle.Name)
+			case repeat && (res.partialHome || res.sweepNoStore || res.retryAfter || res.Status == http.StatusPartialContent):
+				coldErr = fmt.Errorf("%s did not return a complete response", handle.Name)
 			case err != nil:
 				coldErr = fmt.Errorf("%s: %w", handle.Name, err)
 			case trace.Tag == "":

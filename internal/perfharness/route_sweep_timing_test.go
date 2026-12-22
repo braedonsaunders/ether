@@ -64,6 +64,8 @@ func TestRouteSweepWarmTimingRejectsFailedAnswers(t *testing.T) {
 	}{
 		{"error status", func(m *sweepMeasurement) { m.sample.Status = http.StatusServiceUnavailable }},
 		{"partial response", func(m *sweepMeasurement) { m.response.partialHome = true }},
+		{"partial HTTP status", func(m *sweepMeasurement) { m.sample.Status = http.StatusPartialContent }},
+		{"pending MediaBrowser page", func(m *sweepMeasurement) { m.response.sweepNoStore = true }},
 		{"unattributed reads", func(m *sweepMeasurement) { m.sample.Issue = "unattributed database work during the request" }},
 		{"unfinished response", func(m *sweepMeasurement) { m.response.BodySHA = "" }},
 		{"changed page", func(m *sweepMeasurement) { m.sample.OutputRows++ }},
@@ -118,6 +120,7 @@ func TestRouteSweepWarmTimingRestoresAndPrimes(t *testing.T) {
 	var force []bool
 	var calls []string
 	primed, cold := false, false
+	pending := false
 	worker := SweepWorker{
 		ConfirmWarm: true,
 		Cold: func(forceRestore bool) error {
@@ -138,7 +141,11 @@ func TestRouteSweepWarmTimingRestoresAndPrimes(t *testing.T) {
 		}
 		calls = append(calls, phase)
 		primed = true
-		return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"SearchHints":[{"ItemId":"one"}],"TotalRecordCount":1}`))}, nil
+		header := make(http.Header)
+		if pending {
+			header.Set("Cache-Control", "private, no-store")
+		}
+		return &http.Response{StatusCode: 200, Header: header, Body: io.NopCloser(strings.NewReader(`{"SearchHints":[{"ItemId":"one"}],"TotalRecordCount":1}`))}, nil
 	})
 	ctx := t.Context()
 	s, _, ok, err := r.prepareSweepRequest(ctx, worker, viewer, request, false)
@@ -162,12 +169,28 @@ func TestRouteSweepWarmTimingRestoresAndPrimes(t *testing.T) {
 		{Surface: "plex", Method: http.MethodGet, Pattern: "/video/:/transcode/universal/decision"},
 		{Surface: "plex", Method: http.MethodGet, Pattern: "/:/scrobble"},
 		{Surface: "emby", Method: http.MethodPost, Pattern: "/emby/Search/Hints"},
+		{Surface: "vela", Method: http.MethodGet, Pattern: "/vela/v0/bootstrap"},
+		{Surface: "vela", Method: http.MethodHead, Pattern: "/vela/v0/bootstrap"},
+		{Surface: "vela", Method: http.MethodGet, Pattern: "/vela/v0/libraries/{id}/rows"},
 	} {
 		unsafe := request
 		unsafe.key = key
+		unsafe.variant = false
 		if warmRepeatEligible(worker, unsafe, firstCold, firstWarm) {
-			t.Errorf("stateful request qualified: %+v", key)
+			t.Errorf("request without a safe, distinguishable complete response qualified: %+v", key)
 		}
+	}
+	recommendations := request
+	recommendations.variant = false
+	recommendations.key.Pattern = "/emby/Shows/Recommendations"
+	recommendationAnswer := firstWarm.response
+	recommendationAnswer.sweepTarget = "/emby/Shows/Recommendations?ParentId=plugin"
+	if sweepRepeatableRead(recommendations, recommendationAnswer) {
+		t.Fatal("scoped recommendations qualified without a publication marker")
+	}
+	recommendationAnswer.sweepTarget = "/emby/Shows/Recommendations?Limit=24"
+	if !sweepRepeatableRead(recommendations, recommendationAnswer) {
+		t.Fatal("default native recommendations did not qualify")
 	}
 	partialCold := firstCold
 	partialCold.response.partialHome = true
@@ -182,6 +205,10 @@ func TestRouteSweepWarmTimingRestoresAndPrimes(t *testing.T) {
 		!slices.Equal(calls, []string{"sweep-cold", "sweep-warm", "sweep-cold", "sweep-warm", "sweep-cold", "sweep-warm", "sweep-cold", "sweep-warm"}) ||
 		result.WarmRepeatIssue != "" || len(result.WarmRepeats) != 3 {
 		t.Fatalf("repeats did not start with identical fresh primes: forced=%v calls=%v result=%+v", force, calls, result)
+	}
+	pending, calls = true, nil
+	if _, issue := r.repeatSweepWarm(ctx, worker, viewer, request, firstCold); !strings.HasPrefix(issue, "cold prime:") || !slices.Equal(calls, []string{"sweep-cold"}) {
+		t.Fatalf("an unfinished prime did not stop the warm repeat: issue=%q calls=%v", issue, calls)
 	}
 }
 

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"reflect"
 	"slices"
 	"strings"
@@ -49,19 +50,30 @@ func sweepRepeatableRead(request sweepRequest, response Result) bool {
 		}
 	case "emby", "jellyfin":
 		switch strings.TrimPrefix(path, "/"+request.key.Surface) {
-		case "/Search/Hints", "/Movies/Recommendations", "/Shows/Recommendations", "/Items",
+		case "/Movies/Recommendations", "/Shows/Recommendations":
+			// The sweep's default view is native. A scoped plugin can serve
+			// rows while its publication is pending without a wire marker.
+			_, query, _ := strings.Cut(response.sweepTarget, "?")
+			params, err := url.ParseQuery(query)
+			if err != nil {
+				return false
+			}
+			for name := range params {
+				if strings.EqualFold(name, "parentId") {
+					return false
+				}
+			}
+			return true
+		case "/Search/Hints", "/Items",
 			"/Genres", "/Studios", "/Items/Latest", "/Shows/NextUp", "/UserViews":
 			return true
 		}
 		userPath, ok := strings.CutPrefix(path, "/"+request.key.Surface+"/Users/")
 		_, browse, hasPath := strings.Cut(userPath, "/")
 		return ok && hasPath && slices.Contains([]string{"Items", "Items/Latest", "Items/Resume", "Views"}, browse)
-	case "vela":
-		switch path {
-		case "/vela/v0/bootstrap", "/vela/v0/libraries", "/vela/v0/rows", "/vela/v0/libraries/{id}/rows", "/vela/v0/search":
-			return true
-		}
 	}
+	// Vela bootstrap and row feeds can serve unfinished HTTP 200 bodies
+	// without a partial header. Keep their original timing verdict.
 	return false
 }
 
@@ -72,6 +84,9 @@ func warmTimingIssue(m sweepMeasurement) string {
 	}
 	if m.response.partialHome {
 		return "partial Home response"
+	}
+	if m.response.sweepNoStore || m.response.retryAfter || s.Status == http.StatusPartialContent {
+		return "response could not be confirmed complete"
 	}
 	if s.Skip != "" || !sweepHasResponse(s) || s.Status < 200 || s.Status >= 300 ||
 		m.response.BodySHA == "" || s.ResponseTime <= 0 {
