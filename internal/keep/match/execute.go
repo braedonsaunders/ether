@@ -439,62 +439,84 @@ func (p *pass) protect(ctx context.Context, j keep.Job, a debrid.KeepInventory, 
 	return p.Store.ProtectAdoption(ctx, j, keep.ItemRef{InfoHash: hash, ItemID: r.ItemID, CredentialFP: a.CredentialFP}, p.RemovalStarted)
 }
 
-// An inventory proves presence only. Only the exact pending item handed
-// back to this job can be bound through the open dispatch.
-func (p *pass) adopt(ctx context.Context, j keep.Job, d decision) (*keep.Settlement, error) {
+// adopt is what a verified match does about the job's own open add. The
+// add's own item settles through the add, which then claims it. Any other
+// finished copy, on whatever account, publishes as a match, and the add stays
+// open for reconciliation: nil with the copies left in d.routes. An item that
+// can be the add's own but cannot settle it now waits for reconciliation
+// (keep.ErrTitleAddOpen): bound as a match, it would lose its origin.
+func (p *pass) adopt(ctx context.Context, j keep.Job, d *decision) (*keep.Settlement, error) {
 	open, err := p.Store.TitleDispatches(ctx, j.KeepID, j.TitleKey)
 	if err != nil {
 		return nil, err
 	}
-	var pending *keep.Dispatch
-	for i, o := range open {
-		if o.JobID != j.ID || !slices.ContainsFunc(d.routes, func(r keep.Route) bool { return r.AccountFP == o.AccountFP }) {
+	copies := d.routes
+	for _, o := range open {
+		if o.JobID != j.ID {
 			continue
 		}
-		if o.Unreadable || o.State != keep.DispatchPending || !o.Charged || o.ItemID == "" || o.ContentKey != d.hold.ContentKey {
-			return nil, keep.ErrTitleAddOpen
+		mine := func(r keep.Route) bool {
+			return r.AccountFP == o.AccountFP && (o.ContentKey == "" || o.ContentKey == d.hold.ContentKey) && (o.ItemID == "" || o.ItemID == r.ItemID)
 		}
-		pending = &open[i]
-		break
+		i := slices.IndexFunc(d.routes, func(r keep.Route) bool { return mine(r) && r.ProviderID == o.ProviderID })
+		if i >= 0 && !o.Unreadable && o.State == keep.DispatchPending && o.Charged && o.ItemID != "" {
+			return p.settleOwn(ctx, j, *d, o, d.routes[i])
+		}
+		copies = slices.DeleteFunc(slices.Clone(copies), mine)
 	}
-	for _, route := range d.routes {
-		if pending != nil && (route.ProviderID != pending.ProviderID || route.AccountFP != pending.AccountFP || route.ItemID != pending.ItemID) {
-			continue
-		}
-		i := slices.IndexFunc(p.accounts, func(a debrid.KeepInventory) bool {
-			return a.ProviderID == route.ProviderID && a.Fingerprint == route.AccountFP
-		})
-		if i < 0 || pending != nil && p.accounts[i].CredentialFP != pending.CredentialFP {
-			return nil, keep.ErrStale
-		}
-		if err := p.protect(ctx, j, p.accounts[i], route, d.hold.ContentKey); err != nil {
-			return nil, err
-		}
-		if pending == nil {
-			continue
-		}
-		if p.Claim == nil {
-			return nil, keep.ErrStale
-		}
-		if err := d.sealFor(ctx, *pending); err != nil {
-			return nil, err
-		}
-		c, found, err := p.Claim(ctx, pending.ClaimID, pending.InstallID, pending.ProviderID, pending.CredentialFP, pending.ContentKey)
+	if len(copies) == 0 {
+		return nil, keep.ErrTitleAddOpen
+	}
+	d.routes = copies
+	for _, r := range copies {
+		a, err := p.account(r)
 		if err != nil {
 			return nil, err
 		}
-		in := &keep.Settlement{
-			DispatchID:  pending.ID,
-			Reading:     keep.Reading{State: keep.ReadAdoption, At: p.readAt, Item: keep.ItemUsable, ItemID: route.ItemID},
-			Publication: &keep.Publication{Hold: d.hold, Route: route, Binding: d.binding, Check: d.publicationCheck(p.accounts)},
+		if err := p.protect(ctx, j, a, r, d.hold.ContentKey); err != nil {
+			return nil, err
 		}
-		if found {
-			in.Claim = claimEvidence(c)
-		}
-		return in, nil
-	}
-	if pending != nil {
-		return nil, keep.ErrTitleAddOpen
 	}
 	return nil, nil
+}
+
+// account is the inventory route r was read from.
+func (p *pass) account(r keep.Route) (debrid.KeepInventory, error) {
+	i := slices.IndexFunc(p.accounts, func(a debrid.KeepInventory) bool {
+		return a.ProviderID == r.ProviderID && a.Fingerprint == r.AccountFP
+	})
+	if i < 0 {
+		return debrid.KeepInventory{}, keep.ErrStale
+	}
+	return p.accounts[i], nil
+}
+
+// settleOwn settles the job's add o with its own finished item r.
+func (p *pass) settleOwn(ctx context.Context, j keep.Job, d decision, o keep.Dispatch, r keep.Route) (*keep.Settlement, error) {
+	a, err := p.account(r)
+	if err != nil {
+		return nil, err
+	}
+	if a.CredentialFP != o.CredentialFP || p.Claim == nil {
+		return nil, keep.ErrStale
+	}
+	if err := p.protect(ctx, j, a, r, d.hold.ContentKey); err != nil {
+		return nil, err
+	}
+	if err := d.sealFor(ctx, o); err != nil {
+		return nil, err
+	}
+	c, found, err := p.Claim(ctx, o.ClaimID, o.InstallID, o.ProviderID, o.CredentialFP, o.ContentKey)
+	if err != nil {
+		return nil, err
+	}
+	in := &keep.Settlement{
+		DispatchID:  o.ID,
+		Reading:     keep.Reading{State: keep.ReadAdoption, At: p.readAt, Item: keep.ItemUsable, ItemID: r.ItemID},
+		Publication: &keep.Publication{Hold: d.hold, Route: r, Binding: d.binding, Check: d.publicationCheck(p.accounts)},
+	}
+	if found {
+		in.Claim = claimEvidence(c)
+	}
+	return in, nil
 }

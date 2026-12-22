@@ -585,6 +585,17 @@ func TestExecuteAdoption(t *testing.T) {
 				}
 				return
 			}
+			if name == "substitute" {
+				// Another finished item of the content is a match; the add
+				// stays open for reconciliation.
+				j = finish(t, s, j, r)
+				b := must(s.Store.Bindings(ctx, j.KeepID))[0]
+				route := must(s.Store.AllRoutes(ctx, b.HoldID))[0]
+				if r.Settle != nil || route.ItemID != "other" || route.Origin != keep.OriginMatched || len(must(s.Store.TitleDispatches(ctx, j.KeepID, j.TitleKey))) != 1 {
+					t.Fatal(r, route)
+				}
+				return
+			}
 			if name == "duplicate" || name == "missing claim" {
 				got := settle(t, s, j, r)
 				b := must(s.Store.Bindings(ctx, j.KeepID))[0]

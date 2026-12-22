@@ -348,7 +348,7 @@ func (p *pass) Run(ctx context.Context, j keep.Job) (out runner.Result) {
 			return runner.Result{Err: vault.ErrPayloadMissing, ResumeRelease: resume}
 		}
 		if d.hold.Protocol == core.ProtocolTorrent {
-			r.Settle, r.Err = p.adopt(ctx, j, d)
+			r.Settle, r.Err = p.adopt(ctx, j, &d)
 			if r.Err != nil {
 				r.Verdict = runner.Retry
 				return r
