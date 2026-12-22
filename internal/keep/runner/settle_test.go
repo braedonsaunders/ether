@@ -308,3 +308,43 @@ func TestSelectionTransitions(t *testing.T) {
 		}
 	}
 }
+
+// An add that was sent has its answer recorded although the show that alone
+// kept the title stopped meanwhile, whether the job hears of that while it
+// works, at its next renewal, or only at its end.
+func TestAnswerOfStoppedShow(t *testing.T) {
+	ctx := t.Context()
+	db := store.OpenTest(t)
+	s := testStore(db)
+	w := worker{store: s, node: "a"}
+	n := int64(50)
+	for _, hears := range []string{"at once", "at a renewal", "at the end"} {
+		for _, tc := range []struct {
+			receipt keep.ReceiptOutcome
+			adds    int
+		}{{keep.ReceiptRejected, 1}, {keep.ReceiptUnsent, 0}} {
+			n++
+			j, d := claimedAdd(t, s, w, n)
+			wake, heartbeat := make(chan struct{}), make(chan time.Time, 1)
+			step := stepFunc(func(child context.Context, _ keep.Job) Result {
+				must(db.ExecContext(ctx, `UPDATE keep_reasons SET reason='monitor',source='999' WHERE keep_id=?`, j.KeepID))
+				switch hears {
+				case "at once":
+					close(wake)
+					<-child.Done()
+				case "at a renewal":
+					heartbeat <- time.Time{}
+					<-child.Done()
+				}
+				return Result{Settle: &keep.Settlement{DispatchID: d.ID, Receipt: keep.Receipt{Outcome: tc.receipt}}}
+			})
+			if err := w.run(ctx, j, step, wake, heartbeat); err != nil && !errors.Is(err, keep.ErrStale) {
+				t.Fatal(err)
+			}
+			open, _, _ := dispatchRow(t, db, d.ID)
+			if got := must(s.Job(ctx, j.ID)); open || got.Status != keep.JobCancelled || got.Adds != tc.adds {
+				t.Errorf("%s, %s: open=%v job %+v", tc.receipt, hears, open, got)
+			}
+		}
+	}
+}

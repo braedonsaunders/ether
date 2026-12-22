@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"reflect"
 	"testing"
 	"time"
@@ -68,12 +69,82 @@ func TestPressOnShow(t *testing.T) {
 		must(svc.UnkeepShow(ctx, p, key))
 	}
 	again := must(svc.KeepShow(ctx, second, key, &Policy{Seasons: []int{4}}))
-	if sh := w.read(); again.ID != k.ID || !sh.kept || !reflect.DeepEqual(sh.policy.Policy, Policy{Seasons: []int{4}}) || sh.narrowed == nil || !sh.narrowed.All {
+	if sh := w.read(); again.ID != k.ID || !sh.kept || !reflect.DeepEqual(sh.policy.Policy, Policy{Seasons: []int{4}}) || !sh.anew {
 		t.Fatalf("kept anew %+v", sh)
 	}
-	wantSaid(t, s, key, "kept owner", "kept owner", "show-changed changed", "show-changed changed", "show-changed changed", "stopped still-kept", "stopped", "kept owner", "show-changed narrowed")
+	wantSaid(t, s, key, "kept owner", "kept owner", "show-changed changed", "show-changed changed", "show-changed changed", "stopped still-kept", "stopped", "kept owner")
 	if _, err := svc.KeepShow(ctx, actor(3, "sources.view"), key, nil); !errors.Is(err, ErrForbidden) {
 		t.Fatal(err)
+	}
+}
+
+// What a press after a stop leaves is the same whether the show's end had been
+// seen to by then or not, but for the copies it wants, which stay: no choice, no
+// profile and no episode of the show as it was. An edit of that show, however
+// long it was open, does not meet the new one.
+func TestPressAfterStop(t *testing.T) {
+	for _, seenTo := range []bool{false, true} {
+		w := newShowWorld(t, Policy{Seasons: []int{1}}, 3, 2, 1)
+		ctx := t.Context()
+		w.pass(20)
+		w.choose(ep(1, 2), choiceOff)
+		w.choose(ep(2, 1), choiceOn)
+		w.pass(20)
+		w.wants("at first", "s1e1 s1e3 s2e1")
+		w.hold(ep(1, 1), ep(2, 1))
+		svc, p, old := wishes(w.s), actor(1, "sources.manage"), w.read()
+		must(svc.UnkeepShow(ctx, keeper, w.show.TitleKey))
+		if seenTo {
+			w.pass(20)
+		}
+		again := must(svc.KeepShow(ctx, p, w.show.TitleKey, &Policy{Seasons: []int{1}}))
+		// The revisions the old show had, and those it would have had.
+		last, want := again.Revision-1, ErrStale
+		if seenTo {
+			last, want = again.Revision+3, ErrNotFound
+		}
+		for revision := int64(1); revision <= last; revision++ {
+			if _, err := svc.EditShow(ctx, p, old.id, revision, ShowEdit{Policy: &Policy{}}); !errors.Is(err, want) {
+				t.Errorf("seen to %t: an old edit at revision %d: %v", seenTo, revision, err)
+			}
+		}
+		w.show = again
+		w.pass(20)
+		w.wants(fmt.Sprintf("seen to %t", seenTo), "s1e1 s1e2 s1e3")
+		if sh := w.read(); sh.profile != "tv" || sh.anew || w.find(ep(1, 1)).Profile != "tv" {
+			t.Errorf("seen to %t: %+v", seenTo, sh)
+		}
+		if held := must(w.s.Bindings(ctx, w.find(ep(1, 1)).ID))[0].HoldID != 0; held == seenTo {
+			t.Errorf("seen to %t: the wanted copy is there: %t", seenTo, held)
+		}
+		for _, m := range must(w.s.readMembers(ctx, again.ID)) {
+			if m.choice != "" {
+				t.Errorf("seen to %t: %+v", seenTo, m)
+			}
+		}
+	}
+}
+
+// Whether a press needs a profile is known only when it is made: one more
+// person on a kept show does not, a show that starts anew does.
+func TestPressWithoutProfile(t *testing.T) {
+	w := newShowWorld(t, Policy{All: true}, 1)
+	ctx := t.Context()
+	none := errors.New("no profile")
+	svc := Service{Store: w.s, ProfileFor: func(context.Context, int64, core.RatingKey) (string, error) { return "", none }}
+	p := actor(2, "sources.manage")
+	if k, err := svc.KeepShow(ctx, p, w.show.TitleKey, nil); err != nil || k.Profile != "HD" {
+		t.Fatalf("%+v, %v", k, err)
+	}
+	for _, who := range []Principal{keeper, p} {
+		must(svc.UnkeepShow(ctx, who, w.show.TitleKey))
+	}
+	before := w.all()
+	if _, err := svc.KeepShow(ctx, p, w.show.TitleKey, nil); !errors.Is(err, none) || w.all() != before {
+		t.Fatalf("after the end: %v", err)
+	}
+	if _, err := svc.KeepShow(ctx, p, core.ShowKey(77), nil); !errors.Is(err, none) {
+		t.Fatalf("a new show: %v", err)
 	}
 }
 
@@ -88,7 +159,7 @@ func TestEditShow(t *testing.T) {
 	edit := func(name string, e ShowEdit, changes bool, narrowed *Policy) showRow {
 		t.Helper()
 		before := w.read()
-		k, err := svc.EditShow(ctx, other, w.show.TitleKey, before.revision, e)
+		k, err := svc.EditShow(ctx, other, w.show.ID, before.revision, e)
 		sh := w.read()
 		if err != nil || k.Revision != sh.revision || (sh.revision != before.revision) != changes || !reflect.DeepEqual(sh.narrowed, narrowed) {
 			t.Fatalf("%s: %+v, revision %d after %d, narrowed %+v, %v", name, k, sh.revision, before.revision, sh.narrowed, err)
@@ -118,20 +189,20 @@ func TestEditShow(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
 		who      Principal
-		key      core.RatingKey
+		id       int64
 		revision int64
 		e        ShowEdit
 		want     error
 	}{
-		{"as it was before", other, w.show.TitleKey, revision - 1, ShowEdit{Feeds: &yes}, ErrStale},
-		{"another show", other, core.ShowKey(77), revision, ShowEdit{Feeds: &yes}, ErrNotFound},
-		{"no right", actor(3, "sources.view"), w.show.TitleKey, revision, ShowEdit{Feeds: &yes}, ErrForbidden},
+		{"as it was before", other, w.show.ID, revision - 1, ShowEdit{Feeds: &yes}, ErrStale},
+		{"another show", other, w.show.ID + 77, revision, ShowEdit{Feeds: &yes}, ErrNotFound},
+		{"no right", actor(3, "sources.view"), w.show.ID, revision, ShowEdit{Feeds: &yes}, ErrForbidden},
 	} {
-		if _, err := svc.EditShow(ctx, tc.who, tc.key, tc.revision, tc.e); !errors.Is(err, tc.want) {
+		if _, err := svc.EditShow(ctx, tc.who, tc.id, tc.revision, tc.e); !errors.Is(err, tc.want) {
 			t.Errorf("%s: %v", tc.name, err)
 		}
 	}
-	if _, err := svc.EditShow(ctx, other, w.show.TitleKey, revision, ShowEdit{Profile: &none}); err == nil {
+	if _, err := svc.EditShow(ctx, other, w.show.ID, revision, ShowEdit{Profile: &none}); err == nil {
 		t.Error("a show without a profile")
 	}
 	if _, err := w.s.Update(ctx, must(w.s.Get(ctx, w.show.ID))); err == nil {
@@ -147,7 +218,7 @@ func TestStopShow(t *testing.T) {
 	w := newShowWorld(t, Policy{All: true}, 2)
 	ctx := t.Context()
 	svc, other := Service{Store: w.s}, actor(2, "sources.manage")
-	must(w.s.keepShow(ctx, w.show, ShowPolicy{}, other.reason()))
+	must(w.s.keepShow(ctx, w.show, ShowPolicy{}, other.reason(), nil))
 	w.pass(20)
 	stop := func(p Principal, still bool, n int) {
 		t.Helper()
@@ -161,7 +232,7 @@ func TestStopShow(t *testing.T) {
 		t.Fatalf("someone without a part in it: %v", err)
 	}
 	stop(other, false, 1)
-	if _, err := svc.EditShow(ctx, other, w.show.TitleKey, w.read().revision, ShowEdit{}); !errors.Is(err, ErrNotFound) {
+	if _, err := svc.EditShow(ctx, other, w.show.ID, w.read().revision, ShowEdit{}); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("an edit after the stop: %v", err)
 	}
 	w.pass(20)
@@ -202,9 +273,9 @@ func TestChooseEpisode(t *testing.T) {
 }
 
 // Nothing is done for an episode only a show keeps from the moment the show
-// does not want it, before any pass: no add, no file selection, no copy bound,
-// whoever brings it, and no search or pick. A person who keeps it has all of
-// that.
+// does not want it, before any pass: no job is begun or goes on, no add, no
+// file selection, no copy bound, whoever brings it, and no search, retry, list
+// of candidates or pick. A person who keeps it has all of that.
 func TestShowEpisodeWanted(t *testing.T) {
 	manager := actor(2, "sources.manage")
 	for _, cause := range []struct {
@@ -217,7 +288,7 @@ func TestShowEpisodeWanted(t *testing.T) {
 			must(Service{Store: w.s}.UnkeepShow(w.t.Context(), keeper, w.show.TitleKey))
 		}, false},
 		{"its season taken out", func(w *showWorld) {
-			must(Service{Store: w.s}.EditShow(w.t.Context(), manager, w.show.TitleKey, w.read().revision, ShowEdit{Policy: &Policy{Seasons: []int{2}}}))
+			must(Service{Store: w.s}.EditShow(w.t.Context(), manager, w.show.ID, w.read().revision, ShowEdit{Policy: &Policy{Seasons: []int{2}}}))
 		}, false},
 		{"its own off", func(w *showWorld) {
 			check(w.t, Service{Store: w.s}.ChooseEpisode(w.t.Context(), manager, w.show.TitleKey, ep(1, 1), false))
@@ -242,7 +313,26 @@ func TestShowEpisodeWanted(t *testing.T) {
 				d := must(w.s.BeginDispatch(w.t.Context(), dispatchFor(w.running(), "acct", hashA)))
 				return func() error { _, err := w.s.BindSelection(w.t.Context(), d.ID, "T1", []string{"1"}); return err }
 			}},
-			{"settlement of its own add", ErrStale, func(w *showWorld) func() error {
+			{"claim of a job", ErrStale, func(w *showWorld) func() error {
+				j := must(w.s.AddJob(w.t.Context(), Job{KeepID: w.find(ep(1, 1)).ID, Kind: JobAdd}))
+				return func() error {
+					out, err := w.s.Advance(w.t.Context(), j, "a", 0, func(_ *Store, j Job, now time.Time, valid bool) (Job, error) {
+						if j.Status = JobCancelled; valid {
+							j.Status, j.OwnerNode, j.LeaseUntil = JobRunning, "a", now.Add(time.Minute)
+						}
+						return j, nil
+					})
+					if err == nil && out.Status == JobCancelled {
+						err = ErrStale
+					}
+					return err
+				}
+			}},
+			{"job at work", ErrStale, func(w *showWorld) func() error {
+				j := w.running()
+				return func() error { return w.s.CheckLease(w.t.Context(), j) }
+			}},
+			{"copy of its own add", ErrStale, func(w *showWorld) func() error {
 				j := w.running()
 				d := must(w.s.BeginDispatch(w.t.Context(), dispatchFor(j, "acct", hashA)))
 				return func() error {
@@ -251,7 +341,7 @@ func TestShowEpisodeWanted(t *testing.T) {
 						return j, nil
 					})
 					if err == nil && !out.Bound {
-						return errors.New("settled without the copy")
+						err = ErrStale // settled without the copy (TestSettlementOfUnwanted)
 					}
 					return err
 				}
@@ -266,6 +356,31 @@ func TestShowEpisodeWanted(t *testing.T) {
 			{"search", ErrNotEligible, func(w *showWorld) func() error {
 				return func() error {
 					_, err := Service{Store: w.s}.Act(w.t.Context(), manager, ep(1, 1), ActionSearch)
+					return err
+				}
+			}},
+			{"retry", ErrNotEligible, func(w *showWorld) func() error {
+				must(w.s.AddJob(w.t.Context(), Job{KeepID: w.find(ep(1, 1)).ID, Kind: JobAdd, Status: JobParked, Outcome: JobNoRelease, WaitUntil: w.clock.db.Add(6 * time.Hour)}))
+				return func() error {
+					_, err := Service{Store: w.s}.Act(w.t.Context(), manager, ep(1, 1), ActionRetry)
+					return err
+				}
+			}},
+			{"list of candidates", ErrNotEligible, func(w *showWorld) func() error {
+				return func() error {
+					searched := false
+					_, err := Service{Store: w.s,
+						CatalogTitle: func(_ context.Context, key core.RatingKey) (*core.Title, error) {
+							return &core.Title{Key: key, Title: "Episode", Released: testEpoch.AddDate(-1, 0, 0)}, nil
+						},
+						Holdings: func(context.Context) (map[string]bool, bool) { return nil, true },
+						Review: func(context.Context, *core.Title, string) (core.KeepReview, error) {
+							searched = true
+							return core.KeepReview{}, nil
+						}}.SearchCandidates(w.t.Context(), manager, ep(1, 1))
+					if searched && err != nil {
+						w.t.Error("refused after the search")
+					}
 					return err
 				}
 			}},
@@ -305,39 +420,67 @@ func (w *showWorld) running() Job {
 	return must(w.s.AddJob(w.t.Context(), Job{KeepID: w.find(ep(1, 1)).ID, Kind: JobAdd, Status: JobRunning, OwnerNode: "a", LeaseUntil: w.clock.db.Add(90 * time.Second)}))
 }
 
-// What arrives of an add after the show stopped wanting it stays on the
-// account: the job goes at the next pass, and the add closes bound to nothing.
-func TestLateArrivalOfStoppedShow(t *testing.T) {
-	w := newShowWorld(t, Policy{All: true}, 1, 1)
-	ctx := t.Context()
-	w.pass(20)
-	w.exec(`UPDATE keep_bindings SET ever_held=1 WHERE title_key=?`, ep(1, 1)) // so it stays
-	j := w.running()
-	d := must(w.s.BeginDispatch(ctx, dispatchFor(j, "acct", hashA)))
-	w.edit(Policy{Seasons: []int{2}}, "")
-	settle := func() (Settled, error) {
-		w.clock.db = w.clock.db.Add(DispatchSendBound + DispatchReadAfter + time.Second)
-		return w.s.SettleDispatch(ctx, leader, Settlement{DispatchID: d.ID, Claim: strongClaim(d, "T1"), Reading: complete(w.clock.db, ItemUsable, "T1")}, park)
+// The answer of an add that was sent is recorded also when the show does not
+// want the episode any more, by its owner and by the leader. Nothing is bound or
+// handed on, what is on its way is not followed, and the job ends. Only an add
+// nobody has an answer for yet stays open.
+func TestSettlementOfUnwanted(t *testing.T) {
+	at := testEpoch.Add(DispatchSendBound + DispatchReadAfter + time.Second)
+	receipt := func(outcome ReceiptOutcome, item string) func(Dispatch) Settlement {
+		return func(Dispatch) Settlement { return Settlement{Receipt: Receipt{Outcome: outcome, ItemID: item}} }
 	}
-	w.exec(`UPDATE keep_jobs SET status='waiting',owner_node='',lease_until=0,wait_until=? WHERE id=?`, ms(w.clock.db.Add(time.Hour)), j.ID)
-	if out, err := settle(); err != nil || out.Adopt || out.Bound {
-		t.Fatalf("before the pass %+v %v", out, err)
-	}
-	w.pass(20)
-	w.wants("held once", "s1e1 s2e1")
-	if got := must(w.s.Job(ctx, j.ID)); got.Status != JobCancelled {
-		t.Fatalf("job %+v", got)
-	}
-	if _, open := openRow(t, w.db, d.ID); open {
-		if _, err := settle(); err != nil {
-			t.Fatal(err)
+	reading := func(item ItemState) func(Dispatch) Settlement {
+		return func(d Dispatch) Settlement {
+			return Settlement{Claim: strongClaim(d, "T1"), Reading: complete(at, item, "T1"), CanResume: true}
 		}
 	}
-	if _, open := openRow(t, w.db, d.ID); open {
-		t.Fatal("the add is still open")
-	}
-	if b := must(w.s.Bindings(ctx, w.find(ep(1, 1)).ID)); b[0].HoldID != 0 {
-		t.Fatalf("bound %+v", b)
+	for _, tc := range []struct {
+		name  string
+		owner bool // settled by the job itself
+		in    func(Dispatch) Settlement
+		adds  int
+		open  bool
+	}{
+		{"refused", true, receipt(ReceiptRejected, ""), 1, false},
+		{"never sent", true, receipt(ReceiptUnsent, ""), 0, false},
+		{"there", true, func(d Dispatch) Settlement {
+			return Settlement{Receipt: Receipt{Outcome: ReceiptReady, ItemID: "T1"}, Publication: pubFor(d, "T1")}
+		}, 1, false},
+		{"on its way", true, receipt(ReceiptPending, "T1"), 1, false},
+		{"no answer", true, receipt(ReceiptUncertain, ""), 0, true},
+		{"read as there", false, reading(ItemUsable), 1, false},
+		{"read as on its way", false, reading(ItemTransfer), 1, false},
+		{"read as waiting for its files", false, reading(ItemSelect), 1, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newShowWorld(t, Policy{All: true}, 1, 1)
+			ctx := t.Context()
+			w.pass(20)
+			j := w.running()
+			d := must(w.s.BeginDispatch(ctx, dispatchFor(j, "acct", hashA)))
+			by := inline(j)
+			w.edit(Policy{Seasons: []int{2}}, "")
+			if !tc.owner {
+				by = leader
+				w.exec(`UPDATE keep_jobs SET status='waiting',owner_node='',lease_until=0,wait_until=? WHERE id=?`, ms(at.Add(time.Hour)), j.ID)
+				w.clock.db = at
+			}
+			in := tc.in(d)
+			in.DispatchID = d.ID
+			out, err := w.s.SettleDispatch(ctx, by, in, park)
+			if err != nil || out.Bound || out.Adopt {
+				t.Fatalf("%+v, %v", out, err)
+			}
+			if got := must(w.s.Job(ctx, j.ID)); got.Status != JobCancelled || got.Adds != tc.adds {
+				t.Errorf("job %+v", got)
+			}
+			if row, open := openRow(t, w.db, d.ID); open != tc.open {
+				t.Errorf("open %t: %+v", open, row)
+			}
+			if b := must(w.s.Bindings(ctx, w.find(ep(1, 1)).ID)); b[0].HoldID != 0 {
+				t.Errorf("bound %+v", b)
+			}
+		})
 	}
 }
 
@@ -347,11 +490,11 @@ func TestPressOnShowIsTold(t *testing.T) {
 	ctx := t.Context()
 	told := 0
 	defer s.OnChangeTx(func(context.Context, *sql.Tx) error { told++; return nil })()
-	k := must(s.keepShow(ctx, Keep{TitleKey: core.ShowKey(1), Profile: "HD"}, ShowPolicy{Policy: Policy{All: true}}, owner))
+	k := must(s.keepShow(ctx, Keep{TitleKey: core.ShowKey(1), Profile: "HD"}, ShowPolicy{Policy: Policy{All: true}}, owner, nil))
 	if told != 1 || k.Revision == 0 {
 		t.Fatalf("told %d times of %+v", told, k)
 	}
-	must(s.keepShow(ctx, Keep{TitleKey: core.ShowKey(1), Profile: "HD"}, ShowPolicy{Policy: Policy{All: true}}, owner))
+	must(s.keepShow(ctx, Keep{TitleKey: core.ShowKey(1), Profile: "HD"}, ShowPolicy{Policy: Policy{All: true}}, owner, nil))
 	if told != 1 {
 		t.Fatalf("told %d times", told)
 	}

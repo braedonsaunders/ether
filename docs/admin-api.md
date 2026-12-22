@@ -318,7 +318,8 @@ is nothing to tell:
   `searched`, `add-started`, `add-ended`, `tied` (bound to a copy that was
   already there; `reason` says by what, `match` or
   `pick`), `picked`, `pick-cleared`, `switched-on` and `switched-off` (the
-  episode by itself, in a kept show), `lost` (no usable copy on an
+  episode by itself, in a kept show), `show-changed` (of a show: what of it is
+  kept, or how; `result: "narrowed"` when a part was taken away), `lost` (no usable copy on an
   account in use has the title's file any more; `result: "failed"` when the
   provider still lists one and marks it failed), `found-again` (a lost or
   failed copy is there again, or another one is found) or `renumbered` (the

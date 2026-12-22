@@ -341,6 +341,17 @@ func TestClearPick(t *testing.T) {
 			}
 		})
 	}
+	t.Run("only a show's, and not wanted", func(t *testing.T) {
+		f := newPickFixture(t)
+		f.setJob(t, JobDone, JobNone)
+		must(f.svc.Pick(t.Context(), f.manager, f.film.TitleKey, f.token(t, 0)))
+		picked := f.setJob(t, JobParked, JobWaiting)
+		must(f.db.ExecContext(t.Context(), `UPDATE keep_reasons SET reason='monitor',source='77' WHERE keep_id=?`, f.film.ID))
+		check(t, f.svc.ClearPick(t.Context(), f.manager, f.film.TitleKey))
+		if last := f.job(t); last.ID != picked.ID || last.Status != JobCancelled {
+			t.Fatalf("job after clear %+v", last)
+		}
+	})
 	t.Run("no pick", func(t *testing.T) {
 		f := newPickFixture(t)
 		f.setJob(t, JobParked, JobNoRelease)

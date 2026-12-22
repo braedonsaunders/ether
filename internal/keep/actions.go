@@ -18,7 +18,7 @@ var (
 	// running, or an add of the title is still open: that work settles first.
 	ErrBusy = errors.New("keep: the title is busy")
 	// ErrNotEligible refuses Retry when the title has no wait a retry changes,
-	// and Retry, Search and Pick of an episode only a show keeps and the show
+	// and any search or Pick of an episode only a show keeps and the show
 	// does not want (wanted): to keep it is the person's to say first.
 	ErrNotEligible = errors.New("keep: nothing to retry")
 )

@@ -612,7 +612,7 @@ func (s *Store) add(ctx context.Context, k Keep, r Reason, batch string) (Keep, 
 				return Keep{}, err
 			}
 		}
-		return s.keepShow(ctx, k, want, r)
+		return s.keepShow(ctx, k, want, r, nil)
 	default:
 		return Keep{}, fmt.Errorf("keep: invalid scope")
 	}

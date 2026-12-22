@@ -26,33 +26,32 @@ type ShowEdit struct {
 
 // KeepShow keeps a show for p, with what want asks for beside what of it is
 // kept already: a press adds and never takes away. A nil want is the default
-// (DefaultShowPolicy). The first press settles the profile.
+// (DefaultShowPolicy). The first press settles the profile. A show nobody
+// keeps any more starts anew, whether its episodes have gone already or not.
 func (s Service) KeepShow(ctx context.Context, p Principal, key core.RatingKey, want *Policy) (Keep, error) {
 	if !p.allows("sources.manage") {
 		return Keep{}, ErrForbidden
 	}
 	k := Keep{TitleKey: key, Scope: ScopeShow, Slot: AutoSlot}
-	if _, err := s.Store.Find(ctx, key, ScopeShow, AutoSlot); errors.Is(err, ErrNotFound) {
-		if k.Profile, err = s.profile(ctx, p, key); err != nil {
-			return Keep{}, err
-		}
-	} else if err != nil {
-		return Keep{}, err
-	}
+	// Whether it is needed is known only in the transaction, and so is
+	// whether it matters that there is none.
+	var lacking error
+	k.Profile, lacking = s.profile(ctx, p, key)
 	policy := ShowPolicy{Policy: Policy{All: true, Future: true}, Feeds: true, Auto: true}
 	if want != nil {
 		policy.Policy = *want
 	}
-	return s.Store.keepShow(ctx, k, policy, p.reason())
+	return s.Store.keepShow(ctx, k, policy, p.reason(), lacking)
 }
 
-// EditShow changes a kept show. revision is the keep's as it was shown: another
-// edit since then is ErrStale.
-func (s Service) EditShow(ctx context.Context, p Principal, key core.RatingKey, revision int64, e ShowEdit) (Keep, error) {
+// EditShow changes a kept show. id and revision are the keep's as it was shown:
+// another edit since then is ErrStale. The id is never given again, so an edit
+// cannot meet a show that was ended and kept anew.
+func (s Service) EditShow(ctx context.Context, p Principal, id, revision int64, e ShowEdit) (Keep, error) {
 	if !p.allows("sources.manage") {
 		return Keep{}, ErrForbidden
 	}
-	return s.Store.editShow(ctx, p, key, revision, e)
+	return s.Store.editShow(ctx, p, id, revision, e)
 }
 
 // ChooseEpisode says for an episode of a kept show, by itself, that it is kept
@@ -81,8 +80,9 @@ func (s *Store) showReady(ctx context.Context) error {
 
 // keepShow adds r to the show's reasons, making its keep if there is none. A
 // show nobody keeps any more, whose episodes are still to go, is kept anew
-// with what is asked for now.
-func (s *Store) keepShow(ctx context.Context, k Keep, want ShowPolicy, r Reason) (out Keep, err error) {
+// with what is asked for now, its episodes' own choices forgotten. lacking is
+// why k has no profile, if it has none: the error of a show that needs one.
+func (s *Store) keepShow(ctx context.Context, k Keep, want ShowPolicy, r Reason, lacking error) (out Keep, err error) {
 	if k.TitleKey.Kind() != core.KindShow || !validReason(r.Reason) || r.Reason == ReasonMonitor {
 		return Keep{}, errors.New("keep: expected a show and a person's reason")
 	}
@@ -115,14 +115,22 @@ func (s *Store) keepShow(ctx context.Context, k Keep, want ShowPolicy, r Reason)
 		if _, err := s.insertReason(ctx, tx, out, r, now, ""); err != nil {
 			return err
 		}
-		next := want
+		next, profile := want, k.Profile
 		if sh.kept {
-			next = sh.policy
+			next, profile = sh.policy, sh.profile
 			next.Policy = sh.policy.widened(want.Policy)
-		} else if err := s.evidence(ctx, tx, EvidenceKeep(out.ID)); err != nil {
-			return err
+		} else {
+			if lacking != nil {
+				return lacking
+			}
+			if _, err := tx.ExecContext(ctx, `UPDATE keep_members SET choice='' WHERE show_id=? AND choice<>''`, sh.id); err != nil {
+				return err
+			}
+			if err := s.evidence(ctx, tx, EvidenceKeep(out.ID)); err != nil {
+				return err
+			}
 		}
-		if woken, err = st.changeShow(ctx, sh, next, sh.profile, r); err != nil || !woken {
+		if woken, err = st.changeShow(ctx, sh, next, profile, r); err != nil || !woken {
 			return err
 		}
 		out, err = st.Get(ctx, out.ID)
@@ -134,13 +142,14 @@ func (s *Store) keepShow(ctx context.Context, k Keep, want ShowPolicy, r Reason)
 	return out, err
 }
 
-// lockShow locks a kept show and reads it. One nobody keeps is ErrNotFound.
-func (s *Store) lockShow(ctx context.Context, key core.RatingKey) (showRow, error) {
+// lockShow locks the kept show where selects and reads it. One nobody keeps is
+// ErrNotFound.
+func (s *Store) lockShow(ctx context.Context, where string, args ...any) (showRow, error) {
 	if err := s.showReady(ctx); err != nil {
 		return showRow{}, err
 	}
 	var id int64
-	err := s.db.QueryRowContext(ctx, `SELECT id FROM keep_titles WHERE title_key=? AND scope='show' AND slot=?`+store.ForUpdate(store.DialectOf(s.pool)), key, AutoSlot).Scan(&id)
+	err := s.db.QueryRowContext(ctx, `SELECT id FROM keep_titles WHERE scope='show' AND `+where+store.ForUpdate(store.DialectOf(s.pool)), args...).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
 		return showRow{}, ErrNotFound
 	}
@@ -154,11 +163,11 @@ func (s *Store) lockShow(ctx context.Context, key core.RatingKey) (showRow, erro
 	return sh, err
 }
 
-func (s *Store) editShow(ctx context.Context, p Principal, key core.RatingKey, revision int64, e ShowEdit) (out Keep, err error) {
+func (s *Store) editShow(ctx context.Context, p Principal, id, revision int64, e ShowEdit) (out Keep, err error) {
 	woken := false
 	err = s.tx(ctx, func(tx *sql.Tx) error {
 		st := s.WithTx(tx)
-		sh, err := st.lockShow(ctx, key)
+		sh, err := st.lockShow(ctx, `id=?`, id)
 		if err != nil {
 			return err
 		}
@@ -205,7 +214,8 @@ func (s *Store) editShow(ctx context.Context, p Principal, key core.RatingKey, r
 // can the pass tell what a person took away from what a corrected date did.
 // Of several such edits before a pass the first counts. The change raises the
 // revision, which stops a pass that is under way. It reports false if there is
-// nothing to change; a show nobody kept is always looked at.
+// nothing to change. A show nobody kept changes in any case: it is a new one
+// that has the old one's place (anew).
 func (s *Store) changeShow(ctx context.Context, sh showRow, next ShowPolicy, profile string, by Reason) (bool, error) {
 	was, err := json.Marshal(sh.policy)
 	if err != nil {
@@ -219,15 +229,17 @@ func (s *Store) changeShow(ctx context.Context, sh showRow, next ShowPolicy, pro
 	if same && sh.kept {
 		return false, nil
 	}
-	before, result := "", "changed"
-	if sh.policy.narrows(next.Policy) {
+	before, result, first := "", "changed", `CASE WHEN narrowed='' THEN ? ELSE narrowed END`
+	if !sh.kept && sh.looks > 0 { // it was kept before
+		before, first = anew, `?`
+	} else if sh.policy.narrows(next.Policy) {
 		before, result = string(was), "narrowed"
 	}
-	if _, err := s.db.ExecContext(ctx, `UPDATE keep_titles SET monitor=?,profile=?,narrowed=CASE WHEN narrowed='' THEN ? ELSE narrowed END,updated_at=? WHERE id=?`,
+	if _, err := s.db.ExecContext(ctx, `UPDATE keep_titles SET monitor=?,profile=?,narrowed=`+first+`,updated_at=? WHERE id=?`,
 		string(now), profile, before, ms(s.now()), sh.id); err != nil {
 		return false, err
 	}
-	if !same {
+	if sh.kept {
 		if err := s.recordNow(ctx, HistoryEvent{Title: sh.key, Event: EventShowChanged, Result: result, Actor: by.actor()}); err != nil {
 			return false, err
 		}
@@ -259,7 +271,7 @@ func (s *Store) chooseEpisode(ctx context.Context, p Principal, show, episode co
 	woken := false
 	err := s.tx(ctx, func(tx *sql.Tx) error {
 		st := s.WithTx(tx)
-		sh, err := st.lockShow(ctx, show)
+		sh, err := st.lockShow(ctx, `title_key=? AND slot=?`, show, AutoSlot)
 		if err != nil {
 			return err
 		}
@@ -292,11 +304,12 @@ func (s *Store) readMember(ctx context.Context, show int64, episode core.RatingK
 }
 
 // wanted is the one question before anything is done for a title that costs
-// something or lasts: an add, a file selection, a settlement that binds, and
-// every bind. A title a person keeps is. One only shows keep is as long as one
-// of them is kept and wants it by its policy as it is now, not as the last pass
-// left it: a stop and an edit take effect at once. The shows are read without
-// a lock, for they come before their episodes in the lock order.
+// something or lasts: when a job is claimed, renewed or finished, before a
+// search, an add and a file selection, and at every bind. A title a person
+// keeps is. One only shows keep is as long as one of them is kept and wants it
+// by its policy as it is now, not as the last pass left it: a stop and an edit
+// take effect at once. The shows are read without a lock, for they come before
+// their episodes in the lock order.
 func (s *Store) wanted(ctx context.Context, id int64) (bool, error) {
 	if ok, err := s.applied(ctx, "keep", showPassStep); err != nil || !ok {
 		return err == nil, err

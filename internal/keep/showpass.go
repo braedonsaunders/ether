@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"slices"
 	"strings"
 	"time"
@@ -27,6 +28,7 @@ import (
 // held leaves only by a person: by the episode's own off, by the end of the
 // show, or when a narrowing edit takes away what the policy before it wanted
 // of today's episodes. That policy is in narrowed until a pass has finished.
+// Without today's episodes a pass changes nothing but what a stop asks for.
 //
 // Every page locks the show first and goes on only while its revision is the
 // one the pass read: every edit, press and stop raises it. looks counts the
@@ -73,9 +75,9 @@ const (
 	// showLookEvery is the longest a show is not looked at. Nothing tells of a
 	// change of the catalogue.
 	showLookEvery = 24 * time.Hour
-	// showLookRetry is when a show is looked at again whose episodes could not
-	// be read.
-	showLookRetry = 10 * time.Minute
+	// ShowRetry is when a show is looked at again that could not be read or
+	// written.
+	ShowRetry = 10 * time.Minute
 )
 
 // memberState is what became of a member at the last pass. Only a pass writes
@@ -121,6 +123,11 @@ func (r memberRow) monitored(p Policy) bool {
 	return yes
 }
 
+// anew is stored in the place of a policy that was narrowed when a show is
+// kept again that nobody kept any more: whatever the new policy does not want
+// goes, as if the end of the show had been seen to before.
+const anew = `"stopped"`
+
 // episodeID is who an episode is at the provider that numbers its show, as
 // "tvdb:22"; empty if that is not known. The ids of other providers do not
 // tell: they can still be the former episode's.
@@ -138,6 +145,15 @@ func episodeID(order core.EpisodeOrder, ids core.IDs) string {
 	return fmt.Sprintf("%s:%d", source, id)
 }
 
+// sameEpisode reports whether two ids are one episode's, and whether that can
+// be told: only if one provider gave both.
+func sameEpisode(a, b string) (same, told bool) {
+	by, _, ok := strings.Cut(a, ":")
+	other, _, known := strings.Cut(b, ":")
+	told = ok && known && by == other
+	return told && a == b, told
+}
+
 // showRow is a kept show as a pass read it.
 type showRow struct {
 	id       int64
@@ -148,6 +164,7 @@ type showRow struct {
 	looks    int64
 	policy   ShowPolicy
 	narrowed *Policy // the policy before the first narrowing no pass has finished
+	anew     bool    // or it was kept again after its end
 	kept     bool    // somebody keeps it
 	gone     bool    // there is no such show any more, only its episodes
 }
@@ -174,12 +191,11 @@ type showPlan struct {
 	profile   []int64          // to get the show's
 	idle      []int64          // held and not wanted: no work goes on
 	next      time.Time        // the next episode wanted airs
-	unsettled bool             // some were passed over: their keeps have not followed them
 }
 
 // planShow is the one rule for what a show keeps and lets go. Without a list
-// (the catalogue does not have the show, or has another one there) it goes by
-// the members it knows, and keeps nothing new.
+// (the catalogue does not have the show, or has another one there) only a stop
+// changes anything: everything else is asked of today's episodes.
 func planShow(sh showRow, list *core.EpisodeList, stored []memberRow, keeps []showKeep, now time.Time) showPlan {
 	var p showPlan
 	kept := make(map[core.RatingKey]showKeep, len(keeps))
@@ -192,16 +208,16 @@ func planShow(sh showRow, list *core.EpisodeList, stored []memberRow, keeps []sh
 		}
 		return p
 	}
+	if list == nil {
+		return p
+	}
 	old := make(map[core.RatingKey]memberRow, len(stored))
 	for _, r := range stored {
 		old[r.key] = r
 	}
 	rows := maps.Clone(old)
-	var moved, unsettled map[core.RatingKey]bool
-	if list != nil {
-		moved, unsettled, p.drops = takeList(rows, *list, kept)
-		p.unsettled = len(unsettled) > 0
-	}
+	moved, unsettled, drops := takeList(rows, *list, kept)
+	p.drops = drops
 	for _, key := range slices.Sorted(maps.Keys(rows)) {
 		if unsettled[key] {
 			continue
@@ -229,17 +245,31 @@ func planShow(sh showRow, list *core.EpisodeList, stored []memberRow, keeps []sh
 		case has:
 		case !r.member().Aired(now):
 			p.next = earliest(p.next, fromMS(r.airsAt))
-		case list != nil:
+		default:
 			p.attach = append(p.attach, key)
 		}
 	}
 	for _, k := range keeps {
 		r, known := rows[k.key]
-		if unsettled[k.key] || known && r.state == memberMonitored {
+		if unsettled[k.key] && k.about != "" && k.about != r.id {
+			// The rows of unsettled places are as they were, and this keep has
+			// left its own already.
+			r, known = memberRow{}, false
+			for place := range unsettled {
+				if own := rows[place]; own.id == k.about {
+					r, known = own, true
+				}
+			}
+			if !known {
+				continue
+			}
+		}
+		if known && r.state != memberLeft && r.monitored(sh.policy.Policy) {
 			continue
 		}
 		switch {
-		case known && r.choice == choiceOff,
+		case sh.anew,
+			known && r.choice == choiceOff,
 			known && sh.narrowed != nil && r.monitored(*sh.narrowed) && !r.monitored(sh.policy.Policy):
 			p.end = append(p.end, k.id)
 		case !k.held:
@@ -255,12 +285,15 @@ func planShow(sh showRow, list *core.EpisodeList, stored []memberRow, keeps []sh
 // left only if its season is all there. One whose number changed takes its
 // choice along: moved are the places that concerns, gone those nobody has now.
 //
-// A keep follows its episode by its own means. While one is still kept under
-// its former number, the places of all that moved are unsettled: they stay as
-// they are, and nothing is kept there a second time. Which episode the keep at
-// a former number is about it says itself (showKeep.about). If it does not, it
-// is taken for the one that moved away as long as that has none at its new
-// number.
+// Who an episode is is asked of one provider at a time. When another one
+// numbers the show now, the catalogue's key says it, as for an id that is not
+// known.
+//
+// A keep follows its episode by its own means. The places of episodes that
+// moved are unsettled while a keep at one of them is about another episode than
+// the one there now, or does not say which it is about (showKeep.about): they
+// stay as they are, all of them, and nothing is kept there a second time.
+// Otherwise a choice would meet the keep of another episode.
 func takeList(rows map[core.RatingKey]memberRow, list core.EpisodeList, kept map[core.RatingKey]showKeep) (moved, unsettled map[core.RatingKey]bool, gone []core.RatingKey) {
 	moved, unsettled = map[core.RatingKey]bool{}, map[core.RatingKey]bool{}
 	at, times := map[string]core.RatingKey{}, map[string]int{}
@@ -272,28 +305,32 @@ func takeList(rows map[core.RatingKey]memberRow, list core.EpisodeList, kept map
 	}
 	known, _ := members(list)
 	fresh := make(map[core.RatingKey]memberRow, len(known))
-	waits := false
 	for i, m := range known {
 		e := list.Episodes[i]
 		own := earliest(e.AirDate, e.PlayableAt)
 		r := memberRow{key: e.Key, id: episodeID(list.Order, e.IDs), season: e.Season, episode: e.Episode, airsAt: ms(m.AirsAt), dated: !own.IsZero() && own.Equal(m.AirsAt), out: m.Out}
 		here, was := rows[e.Key]
-		from, elsewhere := at[r.id]
-		switch {
+		same, told := sameEpisode(r.id, here.id)
+		switch from, elsewhere := at[r.id]; {
 		case elsewhere && from != e.Key && times[r.id] == 1:
 			r.choice = rows[from].choice
 			moved[e.Key], moved[from] = true, true
-			k, still := kept[from]
-			_, arrived := kept[e.Key]
-			waits = waits || still && (k.about == r.id || k.about == "" && !arrived)
-		case was && (r.id == here.id || r.id == "" || here.id == ""):
+		case was && (same || !told):
 			r.choice = here.choice
 			r.id = cmp.Or(r.id, here.id)
 		}
 		fresh[e.Key] = r
 	}
-	if waits {
-		moved, unsettled = unsettled, moved
+	for place := range moved {
+		k, held := kept[place]
+		if !held {
+			continue
+		}
+		now, there := fresh[place]
+		if same, told := sameEpisode(k.about, now.id); k.about == "" || !there || told && !same {
+			moved, unsettled = unsettled, moved
+			break
+		}
 	}
 	whole := map[int]bool{}
 	for _, s := range list.Seasons {
@@ -338,7 +375,7 @@ func (s *Store) readShow(ctx context.Context, id int64) (showRow, error) {
 	if err == nil {
 		err = json.Unmarshal([]byte(monitor), &sh.policy)
 	}
-	if err == nil && narrowed != "" {
+	if sh.anew = narrowed == anew; err == nil && narrowed != "" && !sh.anew {
 		var before ShowPolicy
 		err = json.Unmarshal([]byte(narrowed), &before)
 		sh.narrowed = &before.Policy
@@ -396,8 +433,29 @@ type ShowEpisodes func(context.Context, core.RatingKey) (core.EpisodeList, error
 // pages that change something, of which it used some. While done is false the
 // show stays due and it has to be called again. A show that is gone has its
 // episodes let go. Its caller leads (AsLeader). A show that was edited in
-// between is ErrStale, and due.
+// between is ErrStale, and due. Any other failure, of the catalogue or of a
+// write, puts the show off (ShowRetry), so that it holds up nothing: then done
+// is true beside the error. It is false if not even that could be written.
 func (s *Store) ReconcileShow(ctx context.Context, id int64, episodes ShowEpisodes, pages int) (used int, done bool, err error) {
+	sh := showRow{looks: math.MaxInt64} // whatever they are, if it cannot be read
+	used, done, err = s.reconcileShow(ctx, id, &sh, episodes, pages)
+	if err == nil || errors.Is(err, ErrStale) || ctx.Err() != nil {
+		return used, done, err
+	}
+	var n int64
+	later := s.WithLeaderTx(ctx, func(tx *sql.Tx) error {
+		at, err := s.WithTx(tx).DatabaseTime(ctx)
+		if err != nil {
+			return err
+		}
+		n, err = changedRows(tx.ExecContext(ctx, `UPDATE keep_titles SET look_at=? WHERE scope='show' AND id=? AND looks<=?`, ms(at.Add(ShowRetry)), id, sh.looks))
+		return err
+	})
+	// Without a row it is a lost show, or one that is due again already.
+	return used, later == nil && n > 0, errors.Join(err, later)
+}
+
+func (s *Store) reconcileShow(ctx context.Context, id int64, read *showRow, episodes ShowEpisodes, pages int) (used int, done bool, err error) {
 	var sh showRow
 	var stored []memberRow
 	var keeps []showKeep
@@ -417,12 +475,13 @@ func (s *Store) ReconcileShow(ctx context.Context, id int64, episodes ShowEpisod
 	}); err != nil {
 		return 0, false, err
 	}
+	*read = sh
 	var list *core.EpisodeList
 	if sh.kept {
 		switch l, err := episodes(ctx, sh.key); {
 		case errors.Is(err, core.ErrNotFound):
 		case err != nil:
-			return 0, true, errors.Join(err, s.lookLater(ctx, sh, now.Add(showLookRetry)))
+			return 0, false, err
 		case l.Show == sh.key: // else a link was followed to another show
 			list = &l
 		}
@@ -470,10 +529,9 @@ func (s *Store) ReconcileShow(ctx context.Context, id int64, episodes ShowEpisod
 		if !p.next.IsZero() && p.next.Before(at) {
 			at = p.next
 		}
-		// What a narrowing takes away may be among those passed over.
 		over := `narrowed='',`
-		if p.unsettled {
-			over = ``
+		if list == nil {
+			over = `` // what an edit takes away is still to be seen to
 		}
 		return changed(st.db.ExecContext(ctx, `UPDATE keep_titles SET `+over+`look_at=? WHERE id=? AND looks=?`, ms(at), sh.id, sh.looks))
 	}); err != nil {
@@ -497,19 +555,6 @@ func (s *Store) showTx(ctx context.Context, sh showRow, change func(*Store) erro
 		}
 		return change(s.WithTx(tx))
 	})
-}
-
-// lookLater puts off a look that could not be made. One asked for again, or a
-// show that was edited, stays due.
-func (s *Store) lookLater(ctx context.Context, sh showRow, at time.Time) error {
-	err := s.showTx(ctx, sh, func(st *Store) error {
-		_, err := st.db.ExecContext(ctx, `UPDATE keep_titles SET look_at=? WHERE id=? AND looks=?`, ms(at), sh.id, sh.looks)
-		return err
-	})
-	if errors.Is(err, ErrStale) && !errors.Is(err, ErrNotLeader) {
-		return nil
-	}
-	return err
 }
 
 // endShow deletes a show nobody keeps, once no episode has it as a reason.
@@ -691,7 +736,8 @@ func (s *Store) letGo(ctx context.Context, sh showRow, ids []int64, unheld bool)
 	return s.evidence(ctx, s.db, EvidenceShow(sh.id))
 }
 
-// endWork cancels the active jobs of keeps only a show has.
+// endWork cancels the active jobs of keeps only a show has. One that runs or is
+// due ends by itself (wanted); one that is parked for good never would.
 func (s *Store) endWork(ctx context.Context, ids []int64) error {
 	if err := s.lockKeeps(ctx, ids); err != nil {
 		return err
@@ -713,10 +759,12 @@ func (s *Store) takeProfile(ctx context.Context, sh showRow, ids []int64) error 
 		return err
 	}
 	in := ` IN (` + marks(len(ids)) + `)`
-	if _, err := s.db.ExecContext(ctx, `UPDATE keep_titles SET profile=?,revision=revision+1,updated_at=? WHERE id`+in+` AND NOT `+listedSQL("keep_titles.id"), append([]any{sh.profile, ms(s.now())}, anys(ids)...)...); err != nil {
+	// One a person has taken up meanwhile stays as it is, its job too.
+	given, err := s.readIDs(ctx, `UPDATE keep_titles SET profile=?,revision=revision+1,updated_at=? WHERE id`+in+` AND NOT `+listedSQL("keep_titles.id")+` RETURNING id`, append([]any{sh.profile, ms(s.now())}, anys(ids)...)...)
+	if err != nil || len(given) == 0 {
 		return err
 	}
-	parked, err := s.lockParked(ctx, `keep_id`+in, anys(ids)...)
+	parked, err := s.lockParked(ctx, `keep_id IN (`+marks(len(given))+`)`, anys(given)...)
 	if err != nil {
 		return err
 	}

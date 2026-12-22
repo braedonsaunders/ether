@@ -258,13 +258,16 @@ func (s *Store) SettleDispatch(ctx context.Context, by Settler, in Settlement, n
 		// One clock: every write below (row, job, publication) uses at, so
 		// the job can take a handoff now while the dispatch waits to be read.
 		st.clock = func(context.Context) (time.Time, error) { return at, nil }
-		current := j.ID != 0 && j.KeepID == k.ID && k.Revision == j.KeepRevision && binding == j.BindingRevision
-		if current {
-			// What arrives for a show that stopped wanting it is bound to nothing.
-			if current, err = st.wanted(ctx, k.ID); err != nil {
-				return err
-			}
+		fresh := j.ID != 0 && j.KeepID == k.ID && k.Revision == j.KeepRevision && binding == j.BindingRevision
+		// An add that was sent gets its answer recorded, whatever it is. If
+		// the title is not wanted any more, nothing goes on from there: no
+		// copy is bound or handed on, what is still on its way is not followed,
+		// and the job ends.
+		wanted, err := st.wanted(ctx, k.ID)
+		if err != nil {
+			return err
 		}
+		current := fresh && wanted
 		dec, adopt := settleRules(d, in, at, !inline, j.active() && current)
 		// An adoption reading only binds its item or, proven unusable,
 		// closes its add.
@@ -329,7 +332,7 @@ func (s *Store) SettleDispatch(ctx context.Context, by Settler, in Settlement, n
 				return err
 			}
 		}
-		if !j.active() && (dec.Action == DispatchFollow || dec.Action == DispatchResume) {
+		if (!j.active() || !wanted) && (dec.Action == DispatchFollow || dec.Action == DispatchResume) {
 			// No job wants the item any more: it stays on the account as a
 			// possible match, and the row closes.
 			dec.Action = DispatchClose
@@ -366,7 +369,7 @@ func (s *Store) SettleDispatch(ctx context.Context, by Settler, in Settlement, n
 			out.SelectionStopped, out.StopUntil = stop, until
 		}
 		live := j.Status == JobRunning && ms(j.LeaseUntil) > ms(at)
-		if inline && (j.ID != by.Owner.ID || j.Revision != by.Owner.Revision || !live || j.OwnerNode != by.Node || !out.Current) || !inline && j.Status == JobRunning {
+		if inline && (j.ID != by.Owner.ID || j.Revision != by.Owner.Revision || !live || j.OwnerNode != by.Node || !fresh) || !inline && j.Status == JobRunning {
 			return ErrStale
 		}
 		if dec.Charge && j.ID != 0 {

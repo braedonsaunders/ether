@@ -125,6 +125,9 @@ func TestPressedTitleBeforeShows(t *testing.T) {
 	}
 	h.step = func(_ context.Context, j keep.Job) Result {
 		say(fmt.Sprint("film ", j.TitleKey.TMDB()))
+		if j.TitleKey.TMDB() == 1 {
+			h.job(3, keep.Job{}) // while the turn's jobs run
+		}
 		return Result{Verdict: Matched}
 	}
 	l.onRead = func(show core.RatingKey) {
@@ -141,7 +144,7 @@ func TestPressedTitleBeforeShows(t *testing.T) {
 	h.settle()
 	mu.Lock()
 	defer mu.Unlock()
-	if got := strings.Join(order, ", "); got != "film 1, show 1, film 2, show 2, show 3" {
+	if got := strings.Join(order, ", "); got != "film 1, film 3, show 1, film 2, show 2, show 3" {
 		t.Fatal(got)
 	}
 }
@@ -174,8 +177,9 @@ func TestManyShowsAtOnce(t *testing.T) {
 	}
 }
 
-// One show that cannot be read, and one that cannot be written, hold up none
-// of the others. The first is put off; for the second the turn is retried.
+// A show that cannot be read or written is put off and holds up none of the
+// others, however often it fails. Only for one that cannot even be put off is
+// the turn retried.
 func TestOneShowFails(t *testing.T) {
 	h := newHarness(t)
 	l := h.library()
@@ -198,9 +202,28 @@ func TestOneShowFails(t *testing.T) {
 	fine = h.show(l, 2, longAgo)
 	h.start()
 	s := h.settle()
-	if h.keptOf(broken) != 0 || h.keptOf(fine) != 1 || !s.armed || s.wait != retryFirst {
+	if h.keptOf(broken) != 0 || h.keptOf(fine) != 1 || !s.armed || s.wait != keep.ShowRetry {
 		t.Fatalf("kept %d and %d, sleeps %+v", h.keptOf(broken), h.keptOf(fine), s)
 	}
+	for range 9 { // more often than a failing turn is tried again
+		h.elapse(s)
+		if s = h.settle(); !s.armed || s.wait != keep.ShowRetry {
+			t.Fatalf("sleeps %+v", s)
+		}
+	}
+	late := h.show(l, 3, longAgo)
+	if s = h.settle(); h.keptOf(late) != 1 {
+		t.Fatalf("%d kept beside it", h.keptOf(late))
+	}
+	must(h.db.ExecContext(t.Context(), fmt.Sprintf(`CREATE TRIGGER stuck BEFORE UPDATE OF look_at ON keep_titles WHEN NEW.id=%d BEGIN SELECT RAISE(ABORT,'injected'); END`, broken.ID)))
+	last := h.show(l, 4, longAgo)
+	h.settle()
+	h.clock.add(keep.ShowRetry)
+	h.s.Changed(t.Context())
+	if s = h.settle(); h.keptOf(last) != 1 || !s.armed || s.wait != retryFirst {
+		t.Fatalf("%d kept beside it, sleeps %+v", h.keptOf(last), s)
+	}
+	must(h.db.ExecContext(t.Context(), `DROP TRIGGER stuck`))
 	must(h.db.ExecContext(t.Context(), `DROP TRIGGER broken`))
 	h.elapse(s)
 	if s = h.settle(); h.keptOf(broken) != 1 || s.wait < time.Hour {
@@ -250,9 +273,44 @@ func TestShowsWaitForOlderServer(t *testing.T) {
 	if h.keptOf(third) != 1 {
 		t.Fatalf("%d kept after the older server left", h.keptOf(third))
 	}
-	// Nobody waits for a server now: one that joins or leaves wakes nobody.
+
+	// One that comes and goes while no show is due can have ended one too.
+	must(h.db.ExecContext(ctx, `DELETE FROM keep_titles WHERE id=?`, second.ID))
 	check(t, h.c.Publish(ctx, cluster.TopicMembers, []byte("c")))
-	h.quiet(s)
+	if s = h.settle(); h.keptOf(second) != 0 {
+		t.Fatalf("%d kept of the show it ended", h.keptOf(second))
+	}
+
+	// One that comes while shows are looked at ends that before the next show.
+	l.onRead = func(core.RatingKey) {
+		l.old.Store(true)
+		check(t, h.c.Publish(ctx, cluster.TopicMembers, []byte("d")))
+	}
+	read := len(l.reads())
+	h.elapse(s)
+	if s = h.settle(); len(l.reads()) != read+1 || s.wait != showsBlockedCheck {
+		t.Fatalf("%d shows read, sleeps %+v", len(l.reads())-read, s)
+	}
+}
+
+// A job of an episode the show does not want any more ends without a step,
+// although no show is looked at because of an older server.
+func TestStoppedShowRunsNoJob(t *testing.T) {
+	h := newHarness(t)
+	ctx := t.Context()
+	l := h.library()
+	show := h.show(l, 1, longAgo)
+	h.start()
+	h.settle()
+	l.old.Store(true)
+	must(h.s.RemoveReason(ctx, show.ID, reason))
+	h.settle()
+	k := must(h.view.Find(ctx, core.EpisodeKey(1, 1, 1), keep.ScopeTitle, keep.AutoSlot))
+	j := must(h.s.AddJob(ctx, keep.Job{KeepID: k.ID, Kind: keep.JobAdd}))
+	h.settle()
+	if got := must(h.view.Job(ctx, j.ID)); got.Status != keep.JobCancelled || h.visited(j.ID) != 0 {
+		t.Fatalf("%d steps, %+v", h.visited(j.ID), got)
+	}
 }
 
 // A new term clears up what was left of a show that is gone, although no show

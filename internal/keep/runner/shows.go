@@ -37,132 +37,124 @@ const (
 // showState is what a term knows of the shows from turn to turn.
 type showState struct {
 	// members: a server joined or left since the last turn. Set from the bus.
-	members atomic.Bool
-	blocked atomic.Bool // by an older server; read from the bus
-	again   time.Time   // while blocked, when to ask again
-	lostAt  time.Time   // when to look for lost shows next; zero is now
-	more    bool        // a turn's bound was reached
-}
-
-// memberChanged notes that a server joined or left, and reports whether the
-// leader waits for that.
-func (s *showState) memberChanged() bool {
-	s.members.Store(true)
-	return s.blocked.Load()
+	members  atomic.Bool
+	blocked  bool      // by an older server
+	again    time.Time // while blocked, when to ask again
+	lostAt   time.Time // when to look for lost shows next; zero is now
+	lostSoon bool      // lostAt is worth a turn of its own
 }
 
 // showsTurn looks at the shows that are due, after the turn's jobs, and first
 // at those that are gone and left episodes behind. now is the turn's database
-// time. It returns how much it did. A show that cannot be written leaves the
-// others their turn; its error is returned with theirs. One whose episodes
-// could not be read has been put off (ReconcileShow), and is only reported.
-func (w worker) showsTurn(ctx context.Context, now time.Time) (progress int, err error) {
+// time; woken is closed by a wake since the turn began: what a person did, or a
+// server that joined or left, comes before the next show. It returns how much
+// it did. A show that failed was put off (ReconcileShow) and is only reported;
+// one that could not even be put off leaves the others their turn, and its
+// error is the turn's.
+func (w worker) showsTurn(ctx context.Context, now time.Time, woken <-chan struct{}) (progress int, err error) {
 	if w.shows == nil {
 		return 0, nil
 	}
+	interrupted := func() bool {
+		select {
+		case <-woken:
+			return true
+		default:
+			return false
+		}
+	}
 	st := w.showState
-	st.more = false
 	if st.members.Swap(false) {
 		st.lostAt, st.again = time.Time{}, time.Time{}
 	}
-	if now.Before(st.again) {
+	if now.Before(st.again) || interrupted() {
 		return 0, nil
 	}
 	w.seams.note("shows")
-	var lost []int64
-	looked := !now.Before(st.lostAt)
+	next, err := w.store.NextShowLook(ctx)
+	if err != nil {
+		return 0, err
+	}
+	// While an older server is there, and once it is gone, it can have ended
+	// shows without their episodes.
+	var lost, due []int64
+	looked := st.blocked || !now.Before(st.lostAt)
 	if looked {
 		if lost, err = w.store.LostShows(ctx); err != nil {
 			return 0, err
 		}
 	}
-	var due []int64
-	if at, err := w.store.NextShowLook(ctx); err != nil {
-		return 0, err
-	} else if !at.IsZero() && !at.After(now) {
+	isDue := !next.IsZero() && !next.After(now)
+	if known := next.IsZero() && len(lost) == 0 || !isDue && !looked; !known && w.shows.Known != nil {
+		if known, err = w.shows.Known(ctx); err != nil || !known {
+			// Not knowing is no reason to go on, nor to fail the turn.
+			report(ctx, err)
+			if !st.blocked && err == nil {
+				slog.Info("keep: kept shows wait until every server is up to date")
+			}
+			st.blocked, st.again = true, now.Add(showsBlockedCheck)
+			return 0, nil
+		}
+	}
+	st.blocked, st.again = false, time.Time{}
+	if looked {
+		st.lostAt, st.lostSoon = now.Add(lostShowsEvery), false
+	}
+	if isDue {
 		if due, err = w.store.DueShows(ctx, showsATurn); err != nil {
 			return 0, err
 		}
 	}
-	if len(lost)+len(due) > 0 && w.shows.Known != nil {
-		known, err := w.shows.Known(ctx)
-		if err != nil || !known {
-			// Not knowing is no reason to go on, nor to fail the turn.
-			report(ctx, err)
-			if !st.blocked.Swap(true) && err == nil {
-				slog.Info("keep: kept shows wait until every server is up to date")
-			}
-			st.again = now.Add(showsBlockedCheck)
-			return 0, nil
-		}
-		if st.blocked.Swap(false) && !looked {
-			// It can have ended shows while it was here.
-			if lost, err = w.store.LostShows(ctx); err != nil {
-				return 0, err
-			}
-			looked = true
-		}
-	} else {
-		st.blocked.Store(false)
-	}
-	st.again = time.Time{}
-	if looked {
-		st.lostAt = now.Add(lostShowsEvery)
-	}
-	var woken <-chan struct{}
-	if w.wake != nil {
-		woken = w.wake.next()
-	}
 	pages := showPages
 	var errs error
 	for i, id := range append(lost, due...) {
+		if pages <= 0 || interrupted() {
+			if i < len(lost) {
+				st.lostAt = time.Time{}
+			}
+			break
+		}
 		w.seams.note("show")
 		used, done, err := w.store.ReconcileShow(ctx, id, w.shows.Episodes, pages)
 		pages, progress = pages-used, progress+used
 		switch {
 		case errors.Is(err, keep.ErrNotLeader) || ctx.Err() != nil:
 			return progress, errors.Join(err, ctx.Err())
+		case errors.Is(err, keep.ErrStale): // changed in between: it is due
+		case err != nil && i < len(lost): // it has no row to put it off in
+			report(ctx, err)
+			st.lostAt, st.lostSoon = now.Add(keep.ShowRetry), true
+			continue
 		case err != nil && done:
 			report(ctx, err)
-		case errors.Is(err, keep.ErrStale): // changed in between: it is due
 		case err != nil:
 			errs = errors.Join(errs, err)
 		}
 		if done {
 			progress++
-		}
-		if i < len(lost) && !done {
+		} else if i < len(lost) {
 			st.lostAt = time.Time{}
 		}
-		// What a person did meanwhile comes first.
-		stop := pages <= 0 || i+1 == len(lost)+showsATurn
-		select {
-		case <-woken:
-			stop = true
-		default:
-		}
-		if stop {
-			if i+1 < len(lost) {
-				st.lostAt = time.Time{}
-			}
-			break
-		}
 	}
-	st.more = errs == nil && st.lostAt.IsZero()
 	return progress, errs
 }
 
-// nextShow is when the shows want the next turn; zero for never. A turn that
-// could not finish wants it now.
+// nextShow is when the shows want the next turn; zero for never.
 func (w worker) nextShow(ctx context.Context, now time.Time) (time.Time, error) {
-	switch st := w.showState; {
-	case w.shows == nil:
+	if w.shows == nil {
 		return time.Time{}, nil
-	case st.more:
-		return now, nil
-	case now.Before(st.again):
+	}
+	st := w.showState
+	if now.Before(st.again) {
 		return st.again, nil
 	}
+	if st.lostAt.IsZero() {
+		return now, nil // some are left
+	}
 	w.seams.note("next-show")
-	return w.store.NextShowLook(ctx)
+	at, err := w.store.NextShowLook(ctx)
+	if st.lostSoon {
+		at = earliest(at, st.lostAt)
+	}
+	return at, err
 }

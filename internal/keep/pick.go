@@ -347,7 +347,8 @@ func (s Service) Pick(ctx context.Context, p Principal, key core.RatingKey, toke
 // ClearPick drops the title's pick, active or failed: a waiting picked job
 // is cancelled, a failed one is closed as cancelled so its warning goes.
 // An unbound title returns to automatic matching (a new job); a bound one
-// keeps its binding and gets no job. Every token of the list is revoked.
+// keeps its binding and gets no job, and neither does one a show alone keeps
+// and does not want. Every token of the list is revoked.
 func (s Service) ClearPick(ctx context.Context, p Principal, key core.RatingKey) error {
 	if !p.allows("sources.manage") {
 		return ErrForbidden
@@ -369,7 +370,18 @@ func (s Service) ClearPick(ctx context.Context, p Principal, key core.RatingKey)
 		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(hold_id,0) FROM keep_bindings WHERE keep_id=? AND title_key=?`, k.ID, key).Scan(&hold); err != nil {
 			return err
 		}
+		wanted, err := st.wanted(ctx, k.ID)
+		if err != nil {
+			return err
+		}
 		switch {
+		case !wanted: // nothing is started for it
+			if err = st.dismissPick(ctx, j); err == nil {
+				err = st.refreshNeeds(ctx, oneBinding, k.ID, key)
+			}
+			if err == nil {
+				err = st.notify(ctx, tx)
+			}
 		case hold == 0 && j.Status == JobParked:
 			_, err = st.supersede(ctx, j, Job{KeepID: k.ID, TitleKey: key, Kind: JobRetry, Batch: rand.Text()})
 		case hold == 0:
