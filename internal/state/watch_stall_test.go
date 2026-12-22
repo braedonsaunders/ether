@@ -6,6 +6,8 @@ import (
 	"errors"
 	"os"
 	"os/exec"
+	"runtime"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -249,6 +251,7 @@ func TestRetryAcrossACrashCountsOnce(t *testing.T) {
 		{"other client", "", "phone", 2},
 		{"no identity", "no identity", "", 2}, // cannot be told apart
 		{"answered before", "answered", "tv", 2},
+		{"changed since", "", "tv", 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -262,6 +265,14 @@ func TestRetryAcrossACrashCountsOnce(t *testing.T) {
 			db := openWatchFile(t, dir)
 			s := openWatchState(t, db, Options{})
 			ctx := fromClient(t.Context(), tc.client)
+			if tc.name == "changed since" {
+				must(t, s.UnscrobbleMany(ctx, 1, []core.RatingKey{key}))
+				must(t, s.Scrobble(ctx, 1, key))
+				waitWatchIdle(t, s)
+				requireWatch(t, s, 1, key, 1, 0)
+				requirePlays(t, db, key, tc.plays)
+				return
+			}
 			must(t, s.Scrobble(ctx, 1, key))
 			waitWatchIdle(t, s)
 			requireWatch(t, s, 1, key, tc.plays, 0)
@@ -340,4 +351,243 @@ func TestWaitingReportsAreBounded(t *testing.T) {
 	must(t, <-saved)
 	waitSaved(t, s)
 	must(t, s.Scrobble(t.Context(), 1, core.MovieKey(112)))
+}
+
+// arriveWhileHeld submits each step in turn while the first one's commit
+// hangs, and returns their results in order once it is released.
+func arriveWhileHeld(t *testing.T, s *State, started <-chan struct{}, release func(), steps ...func() error) {
+	t.Helper()
+	results := make([]chan error, len(steps))
+	for i, step := range steps {
+		results[i] = make(chan error, 1)
+		go func() { results[i] <- step() }()
+		if i == 0 {
+			<-started
+			continue
+		}
+		for deadline := time.Now().Add(time.Minute); ; time.Sleep(time.Millisecond) {
+			s.pending.mu.Lock()
+			arrived := s.pending.awaiting == i+1
+			s.pending.mu.Unlock()
+			if arrived {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("step %d did not arrive", i)
+			}
+		}
+	}
+	release()
+	for i := range results {
+		if err := <-results[i]; err != nil {
+			t.Fatalf("step %d: %v", i, err)
+		}
+	}
+}
+
+// The newest choice wins, even when it looks like a retry of an older one
+// whose save still hangs.
+func TestHeldSaveKeepsTheLatestChoice(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		steps        string // w: watched, u: unwatched, p: new playback, l: late beat, o: watched on another client
+		views, plays int
+		offset       time.Duration
+	}{
+		{"watched unwatched watched", "wuw", 1, 2, 0},
+		{"unwatched watched unwatched", "uwu", 0, 1, 0},
+		{"retry of the latest", "wuww", 1, 2, 0},
+		{"watched playing watched", "wpw", 2, 2, 0},
+		{"retry after a late beat", "wlw", 1, 1, 0},
+		{"retry around another client", "wow", 2, 2, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := openWatchFile(t, t.TempDir())
+			s := openWatchState(t, db, Options{})
+			setWatchSaveLimit(s, time.Hour)
+			key := core.MovieKey(120)
+			tv := WithOrigin(t.Context(), Origin{Surface: "jellyfin", ClientID: "tv", SessionID: "one"})
+			next := WithOrigin(t.Context(), Origin{Surface: "jellyfin", ClientID: "tv", SessionID: "two"})
+			var steps []func() error
+			for _, step := range tc.steps {
+				steps = append(steps, func() error {
+					switch step {
+					case 'w':
+						return s.Scrobble(tv, 1, key)
+					case 'u':
+						return s.Unscrobble(tv, 1, key)
+					case 'o':
+						return s.Scrobble(fromClient(t.Context(), "phone"), 1, key)
+					case 'p':
+						return s.Progress(next, 1, key, 20*time.Minute, time.Hour, "playing")
+					default:
+						return s.Progress(tv, 1, key, 20*time.Minute, time.Hour, "playing")
+					}
+				})
+			}
+			started, release := stickWatchSave(t)
+			arriveWhileHeld(t, s, started, release, steps...)
+			waitWatchIdle(t, s)
+			requireWatch(t, s, 1, key, tc.views, tc.offset)
+			requirePlays(t, db, key, tc.plays)
+		})
+	}
+}
+
+// Retries sharing one hung save are bounded with everything else, and none
+// may start a new wait on a write that is already late.
+func TestSharedWaitsAreBounded(t *testing.T) {
+	db := openWatchFile(t, t.TempDir())
+	s := openWatchState(t, db, Options{})
+	setWatchSaveLimit(s, time.Hour)
+	key, tv := core.MovieKey(121), fromClient(t.Context(), "tv")
+	started, release := stickWatchSave(t)
+	const extra = 40
+	results := make(chan error, watchArrivingMax+extra)
+	mark := func() { results <- s.Scrobble(tv, 1, key) }
+	go mark()
+	<-started
+	for range watchArrivingMax + extra - 1 {
+		go mark()
+	}
+	for range extra { // everyone else keeps waiting
+		if err := <-results; err == nil {
+			t.Fatal("a retry was answered while the save hung")
+		}
+	}
+	p := s.pending
+	p.mu.Lock()
+	awaiting, arriving, waiters := p.awaiting, len(p.arriving), p.arriving[0].waiters
+	p.mu.Unlock()
+	if awaiting != watchArrivingMax || arriving != 1 || waiters != watchArrivingMax {
+		t.Fatalf("waiting %d on %d writes, %d on the first; want %d on 1", awaiting, arriving, waiters, watchArrivingMax)
+	}
+
+	// Late now, though earlier callers still wait on it. The disk operation
+	// itself is not overdue, and there is room for one more.
+	p.mu.Lock()
+	p.arriving[0].arrived = time.Now().Add(-2 * time.Hour)
+	p.awaiting -= extra
+	p.mu.Unlock()
+	if err := s.Scrobble(tv, 1, key); !errors.Is(err, ErrWatchSaveStalled) {
+		t.Fatalf("retry on a late write: %v", err)
+	}
+	p.mu.Lock()
+	joined := p.arriving[0].waiters != waiters
+	p.awaiting += extra
+	p.mu.Unlock()
+	if joined {
+		t.Fatal("a retry joined a late write")
+	}
+	release()
+	for range watchArrivingMax {
+		must(t, <-results)
+	}
+	waitWatchIdle(t, s)
+	requirePlays(t, db, key, 1)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.awaiting != 0 {
+		t.Fatalf("%d waits were not released", p.awaiting)
+	}
+}
+
+func countStacks(t *testing.T, fn string) int {
+	t.Helper()
+	buf := make([]byte, 16<<20)
+	return strings.Count(string(buf[:runtime.Stack(buf, true)]), fn)
+}
+
+// Every viewer change waits for the journal to forget the viewer. While that
+// hangs, each one times out, and none leaves work behind.
+func TestTimedOutFencesShareOneRetirement(t *testing.T) {
+	ctx := t.Context()
+	db := openWatchFile(t, t.TempDir())
+	s := openWatchState(t, db, Options{})
+	syncCommits := syncWatchCommits
+	hung, free := make(chan struct{}), make(chan struct{})
+	hang, release := sync.OnceFunc(func() { close(hung) }), sync.OnceFunc(func() { close(free) })
+	syncWatchCommits = func(file string) error {
+		hang()
+		<-free
+		return syncCommits(file)
+	}
+	t.Cleanup(func() {
+		release()
+		s.pending.retiring.Lock()
+		defer s.pending.retiring.Unlock()
+		syncWatchCommits = syncCommits
+	})
+	key := core.MovieKey(122)
+	must(t, s.Scrobble(ctx, 1, key))
+	waitWatchIdle(t, s)
+	fence := func(limit time.Duration) (func(bool), error) {
+		short, cancel := context.WithTimeout(ctx, limit)
+		defer cancel()
+		return s.FenceViewerWrites(short, 1, 0)
+	}
+	for i := range 60 {
+		if _, err := fence(5 * time.Millisecond); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("fence %d while the journal hangs: %v", i, err)
+		}
+	}
+	<-hung
+	// The shared run, and the worker's own.
+	if n := countStacks(t, "(*pendingWrites).retireApplied("); n < 1 || n > 2 {
+		t.Fatalf("%d retirements are running after 60 timed-out fences, want at most 2", n)
+	}
+	release()
+	unfence, err := fence(time.Minute)
+	must(t, err)
+	if n := journalRows(t, s); n != 0 {
+		t.Fatalf("the fence returned with %d journal rows left", n)
+	}
+	unfence(false)
+	must(t, s.Scrobble(ctx, 1, key))
+}
+
+// The mark can be applied between its save and the late beat's turn. The
+// beat still trails that mark, and must not reopen the title.
+func TestLateBeatDoesNotReopenAnAppliedMark(t *testing.T) {
+	db := openWatchFile(t, t.TempDir())
+	s := openWatchState(t, db, Options{})
+	setWatchSaveLimit(s, time.Hour)
+	p, key := s.pending, core.MovieKey(123)
+	tv := WithOrigin(t.Context(), Origin{Surface: "jellyfin", ClientID: "tv", SessionID: "one"})
+	results := make(chan error, 3)
+	arrive := func(n int, write func() error) {
+		go func() { results <- write() }()
+		for deadline := time.Now().Add(time.Minute); ; time.Sleep(time.Millisecond) {
+			p.mu.Lock()
+			arrived := p.awaiting == n
+			p.mu.Unlock()
+			if arrived {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Errorf("write %d did not arrive", n)
+				return
+			}
+		}
+	}
+	failWatchCommits(t, func(call int) (bool, bool) {
+		if call == 1 { // saving the mark
+			arrive(2, func() error { return s.Progress(tv, 1, key, 20*time.Minute, time.Hour, "playing") })
+			arrive(3, func() error { return s.Scrobble(tv, 1, key) }) // its retry
+		}
+		return false, false
+	})
+	p.admit.Lock()
+	arrive(1, func() error { return s.Scrobble(tv, 1, key) })
+	p.admitArrivals()
+	waitWatchIdle(t, s) // the mark is applied, and the beat has yet to be admitted
+	requirePlays(t, db, key, 1)
+	p.admit.Unlock()
+	for range 3 {
+		must(t, <-results)
+	}
+	waitSaved(t, s)
+	waitWatchIdle(t, s)
+	requireWatch(t, s, 1, key, 1, 0)
+	requirePlays(t, db, key, 1)
 }

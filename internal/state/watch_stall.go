@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 )
 
@@ -28,7 +29,8 @@ import (
 const (
 	// watchSaveLimit is how long a report waits for its save.
 	watchSaveLimit = 2 * time.Second
-	// watchArrivingMax bounds the reports waiting for a save.
+	// watchArrivingMax bounds the requests waiting for a save, retries that
+	// share one included, and the writes they brought.
 	watchArrivingMax = 1024
 	// watchDoubtWindow is how long after a start a retry is expected.
 	watchDoubtWindow = 10 * time.Minute
@@ -67,23 +69,93 @@ func sameMark(a, b progressWrite) bool {
 	return a.manual() && a.kind == b.kind && a.state == b.state && SameViewing(a.origin, b.origin)
 }
 
-// answeredMarkLocked finds the recovered mark a retry repeats.
-func (p *pendingWrites) answeredMarkLocked(k progressKey, w progressWrite) (time.Time, bool) {
-	now := time.Now()
-	for i, doubt := range p.doubts[k] {
-		if now.Before(doubt.until) && sameMark(doubt.action, w) {
-			p.doubts[k] = append(p.doubts[k][:i:i], p.doubts[k][i+1:]...)
-			return doubt.action.at, true
-		}
+// supersedes reports whether later changes what the mark a left behind, so
+// that repeating a afterwards is a new choice and not a retry. A playback
+// report the mark would have rejected changes nothing.
+func (p *pendingWrites) supersedes(a, later progressWrite) bool {
+	if later.manual() {
+		return later.kind != a.kind || later.state != a.state
 	}
-	return time.Time{}, false
+	_, applies := mergePendingWatch(a, later, p.s.ResumeAfter())
+	return applies
 }
 
-// unansweredMarkLocked finds the same mark still waiting for its save.
+// doubtLocked finds the recovered mark a retry repeats, unless something
+// that arrived since then changes the item.
+func (p *pendingWrites) doubtLocked(k progressKey, w progressWrite) *watchDoubt {
+	now := time.Now()
+	for _, doubt := range p.doubts[k] {
+		if !now.Before(doubt.until) || !sameMark(doubt.action, w) {
+			continue
+		}
+		for _, a := range p.arriving {
+			if a.key == k && !a.withdrawn && p.supersedes(doubt.action, a.write.progress) {
+				return nil
+			}
+		}
+		return doubt
+	}
+	return nil
+}
+
+// answeredMark answers a retry from the mark the last run saved for it.
+func (p *pendingWrites) answeredMark(k progressKey, w progressWrite) (time.Time, bool, error) {
+	p.mu.Lock()
+	doubt := p.doubtLocked(k, w)
+	p.mu.Unlock()
+	if doubt == nil {
+		return time.Time{}, false, nil
+	}
+	// Direct writes do not pass through the queue. If one has changed the
+	// item, this is the viewer's newest choice.
+	ctx, cancel := context.WithTimeout(context.Background(), p.limit())
+	defer cancel()
+	ws, err := p.s.Get(ctx, k.user, k.key)
+	if err != nil {
+		return time.Time{}, false, fmt.Errorf("%w: %w", errWatchNotDurable, err)
+	}
+	if IsWatched(ws) != (w.kind == watchScrobble || w.state == "explicit-offline-complete") || ws.ViewOffset != 0 {
+		return time.Time{}, false, nil
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.doubtLocked(k, w) != doubt || p.refusalLocked(k.user) != nil {
+		return time.Time{}, false, nil
+	}
+	p.doubts[k] = slices.DeleteFunc(p.doubts[k], func(d *watchDoubt) bool { return d == doubt })
+	return doubt.action.at, true, nil
+}
+
+// addDoubtLocked and settleDoubtsLocked keep only the marks nothing newer
+// has changed.
+func (p *pendingWrites) addDoubtLocked(k progressKey, w progressWrite) {
+	if p.doubts == nil {
+		p.doubts = make(map[progressKey][]*watchDoubt)
+	}
+	p.doubts[k] = append(p.doubts[k], &watchDoubt{action: w, until: time.Now().Add(watchDoubtWindow)})
+}
+
+func (p *pendingWrites) settleDoubtsLocked(k progressKey, later progressWrite) {
+	if doubts := slices.DeleteFunc(p.doubts[k], func(d *watchDoubt) bool { return p.supersedes(d.action, later) }); len(doubts) != 0 {
+		p.doubts[k] = doubts
+	} else {
+		delete(p.doubts, k)
+	}
+}
+
+// unansweredMarkLocked finds the same mark still waiting for its save. It
+// looks from the newest back and stops at anything that changes the item
+// after it: watched, unwatched, watched must end watched.
 func (p *pendingWrites) unansweredMarkLocked(k progressKey, w progressWrite) *admission {
-	for _, a := range p.arriving {
-		if a.key == k && !a.finished && !a.withdrawn && sameMark(a.write.progress, w) {
+	for _, a := range slices.Backward(p.arriving) {
+		if a.key != k || a.finished || a.withdrawn {
+			continue
+		}
+		if sameMark(a.write.progress, w) {
 			return a
+		}
+		if p.supersedes(w, a.write.progress) {
+			return nil
 		}
 	}
 	return nil
@@ -136,6 +208,11 @@ func (p *pendingWrites) overdue() error {
 
 // await returns the result of a save, or gives up on it.
 func (p *pendingWrites) await(a *admission) (bool, time.Time, error) {
+	defer func() {
+		p.mu.Lock()
+		p.awaiting--
+		p.mu.Unlock()
+	}()
 	timer := time.NewTimer(p.limit())
 	defer timer.Stop()
 	select {
@@ -225,19 +302,53 @@ func (p *pendingWrites) lockPrepared(ctx context.Context, now bool) error {
 	}
 }
 
-// within runs fn, which cannot be cancelled, and stops waiting when ctx ends.
-func within(ctx context.Context, fn func() error) error {
-	done := make(chan error, 1)
-	go func() { done <- fn() }()
+// diskJob is work that cannot be cancelled. Everyone who needs it waits on
+// the one run, so a hung disk holds one goroutine however many ask.
+type diskJob struct {
+	done chan struct{}
+	err  error
+}
+
+// joinJob waits for the running job in slot, starting fn when there is none.
+func (p *pendingWrites) joinJob(ctx context.Context, slot **diskJob, fn func() error) error {
+	p.mu.Lock()
+	job := *slot
+	if job == nil {
+		job = &diskJob{done: make(chan struct{})}
+		*slot = job
+		go func() {
+			err := fn()
+			p.mu.Lock()
+			job.err, *slot = err, nil
+			p.mu.Unlock()
+			close(job.done)
+		}()
+	}
+	p.mu.Unlock()
 	select {
-	case err := <-done:
-		return err
+	case <-job.done:
+		return job.err
 	case <-ctx.Done():
-		select {
-		case err := <-done:
+		return ctx.Err()
+	}
+}
+
+// retireWithin clears everything applied so far from the journal, or
+// returns when ctx ends. A run that was already going may have started too
+// early to include all of it.
+func (p *pendingWrites) retireWithin(ctx context.Context) error {
+	p.mu.Lock()
+	wanted := slices.Clone(p.applied)
+	p.mu.Unlock()
+	for {
+		p.mu.Lock()
+		left := p.unsure || slices.ContainsFunc(wanted, func(seq uint64) bool { _, held := p.held[seq]; return held })
+		p.mu.Unlock()
+		if !left {
+			return nil
+		}
+		if err := p.joinJob(ctx, &p.retireJob, p.retireApplied); err != nil {
 			return err
-		default:
-			return ctx.Err()
 		}
 	}
 }

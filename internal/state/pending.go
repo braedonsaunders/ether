@@ -62,7 +62,12 @@ type admission struct {
 	// The rest is guarded by the queue's mutex. saving is set once it may
 	// be on disk, and finished once its result stands. Before that, every
 	// waiter giving up withdraws it or, while it is saving, abandons it.
-	waiters                                int
+	waiters int
+	arrived time.Time
+	// behind is the write to this item that was still unsaved when this
+	// playback report arrived. The report is judged against it even if the
+	// worker has applied it by then.
+	behind                                 *admission
 	saving, finished, withdrawn, abandoned bool
 }
 
@@ -98,7 +103,9 @@ type pendingWrites struct {
 	// answeredSaved what the journal says of it. A start after a crash has
 	// doubts about the marks in between.
 	answered, answeredSaved uint64
-	doubts                  map[progressKey][]watchDoubt
+	doubts                  map[progressKey][]*watchDoubt
+	awaiting                int // requests waiting in await
+	retireJob, closeJob     *diskJob
 
 	// file is the main database, "" when it is in memory. Its journal is
 	// opened under admit; journalErr is why there is none, and journalNext
@@ -186,11 +193,9 @@ func (p *pendingWrites) openJournal(ctx context.Context) {
 	p.seq = max(p.seq, newest)
 	for _, w := range rows.held {
 		p.seq = max(p.seq, w.seq)
+		p.settleDoubtsLocked(w.key, w.action)
 		if w.seq > rows.answered && w.action.manual() && identifiedViewing(w.action.origin) {
-			if p.doubts == nil {
-				p.doubts = make(map[progressKey][]watchDoubt)
-			}
-			p.doubts[w.key] = append(p.doubts[w.key], watchDoubt{action: w.action, until: time.Now().Add(watchDoubtWindow)})
+			p.addDoubtLocked(w.key, w.action)
 		}
 		p.held[w.seq] = w.seq <= receipts[w.key]
 		if p.held[w.seq] {
@@ -266,29 +271,30 @@ func (p *pendingWrites) put(k progressKey, w pendingWrite) (bool, error) {
 // order decides: a title's writes get increasing times (see watchFloors).
 func (p *pendingWrites) submit(k progressKey, w pendingWrite) (bool, time.Time, error) {
 	w.progress.kind = w.kind
+	if at, ok, err := p.answeredMark(k, w.progress); ok || err != nil {
+		return ok, at, err
+	}
 	p.mu.Lock()
-	if at, ok := p.answeredMarkLocked(k, w.progress); ok && p.refusalLocked(k.user) == nil {
-		p.mu.Unlock()
-		return true, at, nil
-	}
-	if a := p.unansweredMarkLocked(k, w.progress); a != nil {
-		if a.abandoned {
-			p.mu.Unlock()
-			return false, time.Time{}, fmt.Errorf("%w: %w", errWatchNotDurable, ErrWatchSaveStalled)
-		}
-		a.waiters++
-		p.mu.Unlock()
-		return p.await(a)
-	}
 	if err := p.overdueLocked(); err != nil {
 		p.mu.Unlock()
 		return false, time.Time{}, err
 	}
-	if len(p.arriving) >= watchArrivingMax {
+	if p.awaiting >= watchArrivingMax || len(p.arriving) >= watchArrivingMax {
 		p.mu.Unlock()
 		return false, time.Time{}, errors.New("state: too many watch changes are waiting to be saved")
 	}
-	a := &admission{key: k, write: w, done: make(chan struct{}), waiters: 1}
+	if a := p.unansweredMarkLocked(k, w.progress); a != nil {
+		if a.abandoned || time.Since(a.arrived) >= p.limitLocked() {
+			p.mu.Unlock()
+			return false, time.Time{}, fmt.Errorf("%w: %w", errWatchNotDurable, ErrWatchSaveStalled)
+		}
+		a.waiters++
+		p.awaiting++
+		p.mu.Unlock()
+		return p.await(a)
+	}
+	a := &admission{key: k, write: w, done: make(chan struct{}), waiters: 1, arrived: time.Now()}
+	p.awaiting++
 	at := w.progress.at
 	if at.IsZero() {
 		at = p.s.now().UTC()
@@ -297,6 +303,14 @@ func (p *pendingWrites) submit(k progressKey, w pendingWrite) (bool, time.Time, 
 		at = last.Add(time.Nanosecond)
 	}
 	a.write.progress.at = at
+	if !w.progress.manual() {
+		for _, earlier := range slices.Backward(p.arriving) {
+			if earlier.key == k && !earlier.withdrawn {
+				a.behind = earlier
+				break
+			}
+		}
+	}
 	p.arriving = append(p.arriving, a)
 	if !p.leading {
 		p.leading = true
@@ -367,7 +381,7 @@ func (p *pendingWrites) admitArrivals() {
 	p.mu.Lock()
 	p.arriving = slices.Delete(p.arriving, 0, len(batch))
 	for _, a := range batch {
-		a.finished = true
+		a.finished, a.behind = true, nil
 		close(a.done)
 	}
 	if !p.unsure {
@@ -428,6 +442,11 @@ func (p *pendingWrites) admitBatch(batch []*admission, floors map[progressKey]ti
 				continue
 			}
 		} else {
+			if a.behind != nil && a.behind.accepted {
+				if _, keep := mergePendingWatch(a.behind.write.progress, w.progress, p.s.ResumeAfter()); !keep {
+					continue
+				}
+			}
 			created++
 		}
 		p.seq++
@@ -437,9 +456,7 @@ func (p *pendingWrites) admitBatch(batch []*admission, floors map[progressKey]ti
 		}
 		staged[a.key] = w
 		a.accepted = true
-		if w.progress.manual() {
-			delete(p.doubts, a.key) // a later choice, not a retry
-		}
+		p.settleDoubtsLocked(a.key, a.write.progress)
 		if p.journal != nil {
 			add = append(add, journaledWatch{key: a.key, seq: w.seq, action: w.progress})
 			p.held[w.seq] = false
@@ -709,7 +726,7 @@ func (s *State) FenceViewerWrites(ctx context.Context, from, into int64) (func(b
 	case <-fence.done:
 		err := fence.err
 		if err == nil {
-			err = within(ctx, p.retireApplied)
+			err = p.retireWithin(ctx)
 		}
 		if err == nil {
 			return release, nil
@@ -1134,7 +1151,7 @@ func (p *pendingWrites) queued() []progressKey {
 func (p *pendingWrites) closeJournal(ctx context.Context) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), closeAllowance(ctx))
 	defer cancel()
-	if err := within(ctx, p.releaseJournal); err != nil {
+	if err := p.joinJob(ctx, &p.closeJob, p.releaseJournal); err != nil {
 		p.s.log.Warn("state: the watch journal could not be closed in time", "err", err)
 	}
 }
