@@ -628,19 +628,15 @@ func (m *OnlineMove) start(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	occupied, err := occupiedTables(ctx, m.run, all)
+	occupied, err := occupiedTables(ctx, m.run, all, func(table string) bool {
+		return !omitLogicalTable(table, true)
+	})
 	if err != nil {
 		return err
 	}
 	tx = m.tx()
 	if err := m.loadTables(ctx); err != nil {
 		return err
-	}
-	seeded := seededTables()
-	for _, t := range occupied {
-		if _, copied := m.byName[t]; copied && !seeded[t] {
-			return fmt.Errorf("%w (table %s has rows)", ErrNotEmpty, t)
-		}
 	}
 	seeds, err := snapshotRows(ctx, tx, occupied)
 	if err != nil {

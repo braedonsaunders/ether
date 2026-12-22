@@ -15,6 +15,9 @@ import (
 // A multi-statement migration exercising every translation rule; it runs on
 // whichever backend the store tests use.
 func init() {
+	postgresRestoreSeedRows["storetest_settings"] = postgresRestoreSeeds{1, []string{
+		`[{"id": 1, "note": "semi;colon 'quoted'"}]`,
+	}}
 	for _, table := range []string{"storetest_queue", "storetest_links", "storetest_settings", "storetest_child",
 		"storetest_hist", "storenul_items", "storenul_refs", "always_identity", "move_parent", "move_child", "move_text", "move_trigger_audit"} {
 		postgresTransferTables[table] = true

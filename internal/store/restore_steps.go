@@ -436,11 +436,20 @@ func restoreTableBatches(ctx context.Context, q queryer, tables []string) ([][]s
 
 // occupiedTables returns the tables that hold at least one row, a few
 // tables per step so the read does not lock the whole schema at once.
-func occupiedTables(ctx context.Context, run *restoreRun, tables []string) ([]string, error) {
+func occupiedTables(ctx context.Context, run *restoreRun, tables []string, replaced func(string) bool) ([]string, error) {
 	var out []string
 	for i, table := range tables {
 		var any bool
-		if err := run.tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM `+quoteIdent(table)+`)`).Scan(&any); err != nil {
+		if replaced(table) {
+			occupied, pristine, err := postgresRestoreContents(ctx, run.tx, table)
+			if err != nil {
+				return nil, err
+			}
+			if !pristine {
+				return nil, fmt.Errorf("%w (table %s differs from its initial contents)", ErrNotEmpty, table)
+			}
+			any = occupied
+		} else if err := run.tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM `+quoteIdent(table)+`)`).Scan(&any); err != nil {
 			return nil, err
 		}
 		if any {
@@ -643,8 +652,8 @@ func serverColumnNames(ctx context.Context, tx *sql.Tx, table string) ([]string,
 }
 
 // EmptyEtherSchema reports whether db's schema holds an Ether database with
-// no data of its own: migrated, with rows only in the tables Ether's
-// updates seed, or holding a restore that stopped part way, which the next
+// no data of its own: migrated, with only the rows Ether's updates seed,
+// or holding a restore that stopped part way, which the next
 // restore undoes before it checks the same. A copy that fails leaves its
 // target like this, so moving to PostgreSQL can be retried on it.
 func EmptyEtherSchema(ctx context.Context, db *sql.DB) (bool, error) {
@@ -662,13 +671,8 @@ func EmptyEtherSchema(ctx context.Context, db *sql.DB) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	seeded := seededTables()
 	for _, table := range tables {
-		if seeded[table] {
-			continue
-		}
-		var rows bool
-		if err := db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM `+quoteIdent(table)+`)`).Scan(&rows); err != nil || rows {
+		if _, pristine, err := postgresRestoreContents(ctx, db, table); err != nil || !pristine {
 			return false, err
 		}
 	}

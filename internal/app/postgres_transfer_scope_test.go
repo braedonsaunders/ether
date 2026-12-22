@@ -1,7 +1,9 @@
 package app
 
 import (
+	"bytes"
 	"database/sql"
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
@@ -22,6 +24,64 @@ func TestPostgresTransferInventory(t *testing.T) {
 	assertPostgresTransferInventory(t, db, "")
 }
 
+func TestPostgresTransferRequiresUnchangedSeedRows(t *testing.T) {
+	ctx := t.Context()
+	targetURL := moveTarget(t)
+	dst, _, err := store.OpenWith(ctx, store.Options{URL: targetURL, Logger: quietLog()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dst.Close()
+	if empty, err := store.EmptyEtherSchema(ctx, dst); err != nil || !empty {
+		t.Fatalf("newly migrated target: empty=%t err=%v", empty, err)
+	}
+	if err := clusterconfig.CheckDestination(ctx, targetURL); err != nil {
+		t.Fatalf("setup rejected a newly migrated target: %v", err)
+	}
+	var dump bytes.Buffer
+	if err := store.ExportLogical(ctx, dst, &dump); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := dst.ExecContext(ctx, `UPDATE backup_settings SET retain=31 WHERE id=1`); err != nil {
+		t.Fatal(err)
+	}
+	if empty, err := store.EmptyEtherSchema(ctx, dst); err != nil || empty {
+		t.Fatalf("target with changed retention: empty=%t err=%v", empty, err)
+	}
+	if err := clusterconfig.CheckDestination(ctx, targetURL); err == nil {
+		t.Fatal("setup accepted a target with changed retention")
+	}
+	assertTargetUntouched := func() {
+		t.Helper()
+		var retain int
+		var marked bool
+		if err := dst.QueryRowContext(ctx, `SELECT retain,to_regclass(quote_ident(current_schema())||
+			'.logical_restore_state') IS NOT NULL FROM backup_settings WHERE id=1`).Scan(&retain, &marked); err != nil {
+			t.Fatal(err)
+		}
+		if retain != 31 || marked {
+			t.Fatalf("target changed: retain=%d restore table=%t", retain, marked)
+		}
+	}
+	if err := store.ImportLogical(ctx, dst, bytes.NewReader(dump.Bytes())); !errors.Is(err, store.ErrNotEmpty) || !strings.Contains(err.Error(), "backup_settings") {
+		t.Fatalf("restore with changed retention: %v", err)
+	}
+	assertTargetUntouched()
+	src, err := store.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer src.Close()
+	move, err := store.OpenOnlineMove(ctx, store.OnlineMoveOptions{Source: src, TargetURL: targetURL})
+	if move != nil {
+		move.Close()
+	}
+	if !errors.Is(err, store.ErrNotEmpty) || !strings.Contains(err.Error(), "backup_settings") {
+		t.Fatalf("move with changed retention: %v", err)
+	}
+	assertTargetUntouched()
+}
+
 func TestPostgresTransferInventoryFrom041(t *testing.T) {
 	targetURL := moveTarget(t)
 	old := openPostgresURL(t, targetURL)
@@ -35,6 +95,9 @@ func TestPostgresTransferInventoryFrom041(t *testing.T) {
 			t.Fatal(err)
 		}
 	})
+	if empty, err := store.EmptyEtherSchema(t.Context(), old); err != nil || !empty {
+		t.Fatalf("pristine 0.4.1 target: empty=%t err=%v", empty, err)
+	}
 	db, _, err := store.OpenWith(t.Context(), store.Options{URL: targetURL, Logger: quietLog()})
 	if err != nil {
 		t.Fatal(err)

@@ -663,23 +663,18 @@ func importLogical(ctx context.Context, db *sql.DB, r io.Reader, digest string, 
 	for _, t := range targetTables {
 		known[t] = true
 	}
-	seeded := seededTables()
 	var occupied []string
 	if run.split {
 		all, err := schemaTables(ctx, tx)
 		if err != nil {
 			return err
 		}
-		if occupied, err = occupiedTables(ctx, run, all); err != nil {
+		if occupied, err = occupiedTables(ctx, run, all, func(table string) bool { return known[table] }); err != nil {
 			return err
 		}
 		tx = run.tx
-		for _, t := range occupied {
-			if known[t] && !seeded[t] {
-				return fmt.Errorf("%w (table %s has rows)", ErrNotEmpty, t)
-			}
-		}
 	} else {
+		seeded := seededTables()
 		for _, t := range targetTables {
 			var any int
 			if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM (SELECT 1 FROM `+quoteIdent(t)+` LIMIT 1) x`).Scan(&any); err != nil {
