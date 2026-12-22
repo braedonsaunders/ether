@@ -182,7 +182,7 @@ func catalogueDeadline(surface string, next http.Handler, admission, sqliteBulkA
 			// airing facts to this screen so concurrent Home fills cannot
 			// change which batches it reads or the evidence used by a row.
 			ctx = catalog.WithPageTitleSnapshots(ctx)
-			ctx = frontend.WithHomeResponseBudget(ctx, 3*time.Second)
+			ctx = frontend.WithHomeResponseBudget(ctx, 8*time.Second)
 		} else if catalogueRowSnapshotRoute(surface, r.URL.Path) {
 			ctx = catalog.WithPageTitleSnapshots(ctx)
 			ctx = availability.WithDiscoveryMemo(frontend.WithPublishedAvailability(ctx))

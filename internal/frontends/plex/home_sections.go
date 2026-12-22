@@ -569,7 +569,9 @@ func (s *Server) buildSectionHubs(r *http.Request, sec Section, promotedOnly boo
 		return homeBuild{mc: &mc, served: served, section: sec.ID, outcome: outcome, skipCache: incomplete}
 	}
 	traceSectionHubPhase(ctx, "section_hubs_shelf_render")
-	painted := s.paintHomePages(ctx, pr, pages)
+	painted := s.paintHomePagesWithReady(ctx, pr, pages, nil, func(rows []model.Hub) {
+		s.checkpointHome(r.WithContext(ctx), assemble(rows).mc)
+	})
 	traceSectionHubPhase(ctx, "section_hubs_layout")
 	return assemble(painted)
 }
@@ -965,7 +967,7 @@ func (s *Server) buildScopedHomeHubs(r *http.Request, promotedOnly bool) homeBui
 		sharedDisc, filter = s.homeDiscovery(ctx, pr, count)
 		ctx = homefilter.With(ctx, filter)
 	}
-	type finishSection func([]model.Hub) ([]model.Hub, map[string]frontend.Hub)
+	type finishSection func([]model.Hub, bool) ([]model.Hub, map[string]frontend.Hub)
 	var pages []hubRender
 	var ready map[int]model.Hub
 	if len(earlyRows) > 0 {
@@ -1065,7 +1067,7 @@ func (s *Server) buildScopedHomeHubs(r *http.Request, promotedOnly bool) homeBui
 			}
 			start := len(pages)
 			pages = append(pages, plan.pages...)
-			return func(painted []model.Hub) ([]model.Hub, map[string]frontend.Hub) {
+			return func(painted []model.Hub, readyOnly bool) ([]model.Hub, map[string]frontend.Hub) {
 				secServed := map[string]frontend.Hub{}
 				kindHubs := plan.rows(painted[start : start+len(plan.pages)])
 				if musicVideos.Size > 0 {
@@ -1081,7 +1083,9 @@ func (s *Server) buildScopedHomeHubs(r *http.Request, promotedOnly bool) homeBui
 						secServed["home.ondeck"] = progress[1].Hub
 					}
 				}
-				homeRows = append(homeRows, collectionHubs()...)
+				if !readyOnly {
+					homeRows = append(homeRows, collectionHubs()...)
+				}
 				if sec.ID == firstSec {
 					homeRows = append(homeRows, live...)
 				}
@@ -1198,7 +1202,7 @@ func (s *Server) buildScopedHomeHubs(r *http.Request, promotedOnly bool) homeBui
 			queuePage(spec, renderHC, vis)
 		}
 		pageEnd := len(pages)
-		return func(rows []model.Hub) ([]model.Hub, map[string]frontend.Hub) {
+		return func(rows []model.Hub, readyOnly bool) ([]model.Hub, map[string]frontend.Hub) {
 			secServed := map[string]frontend.Hub{}
 			var secRows []model.Hub
 			var layoutHubs []frontend.Hub
@@ -1236,8 +1240,10 @@ func (s *Server) buildScopedHomeHubs(r *http.Request, promotedOnly bool) homeBui
 					layoutTitles[libraryHubID(row.HubIdentifier, sec)] = pages[pageStart+len(progress)+i].titles
 				}
 			}
-			for _, row := range collectionHubs() {
-				appendRow(row, frontend.Hub{}, false)
+			if !readyOnly {
+				for _, row := range collectionHubs() {
+					appendRow(row, frontend.Hub{}, false)
+				}
 			}
 			if sec.ID == firstSec {
 				for _, row := range live {
@@ -1317,7 +1323,7 @@ func (s *Server) buildScopedHomeHubs(r *http.Request, promotedOnly bool) homeBui
 		prepare()
 	}
 	perftrace.CataloguePhase(ctx, "home_render")
-	assemble := func(painted []model.Hub) homeBuild {
+	assemble := func(painted []model.Hub, readyOnly bool) homeBuild {
 		clear(layoutIDs)
 		clear(layoutTitles)
 
@@ -1331,7 +1337,7 @@ func (s *Server) buildScopedHomeHubs(r *http.Request, promotedOnly bool) homeBui
 			if selected == nil && parentOf[sec.ID] != 0 {
 				continue
 			}
-			rows, secServed := finish[sec.ID](painted)
+			rows, secServed := finish[sec.ID](painted, readyOnly)
 			secBuilt[sec.ID] = rows
 			for id, h := range secServed {
 				served[id] = h
@@ -1350,7 +1356,7 @@ func (s *Server) buildScopedHomeHubs(r *http.Request, promotedOnly bool) homeBui
 				}
 				for _, pSec := range explicitPinnedSecs {
 					if pSec.ID == pID {
-						pRows, _ := parentFinish[pID](painted)
+						pRows, _ := parentFinish[pID](painted, readyOnly)
 						parentIdx[pID] = indexParentHubRows(pRows, pID, parentRefCap)
 						break
 					}
@@ -1364,7 +1370,7 @@ func (s *Server) buildScopedHomeHubs(r *http.Request, promotedOnly bool) homeBui
 			if selected != nil || parentOf[sec.ID] == 0 {
 				continue
 			}
-			rows, secServed := finish[sec.ID](painted)
+			rows, secServed := finish[sec.ID](painted, readyOnly)
 			if idx, ok := parentIdx[parentOf[sec.ID]]; ok {
 				filtered := make([]model.Hub, 0, len(rows))
 				for _, mh := range rows {
@@ -1491,11 +1497,13 @@ func (s *Server) buildScopedHomeHubs(r *http.Request, promotedOnly bool) homeBui
 		}
 		return homeBuild{mc: mc, served: served, section: buildSec, outcome: outcome, err: pluginErr, skipCache: skipCache}
 	}
-	painted := s.paintHomePagesWithReady(ctx, pr, pages, ready)
+	painted := s.paintHomePagesWithReady(ctx, pr, pages, ready, func(rows []model.Hub) {
+		s.checkpointHome(r.WithContext(ctx), assemble(rows, true).mc)
+	})
 	if !playlistRead {
 		playlistRows = readPlaylistRows()
 	}
-	return assemble(painted)
+	return assemble(painted, false)
 }
 
 // arrangeScopedHomeRows places the available library projections together

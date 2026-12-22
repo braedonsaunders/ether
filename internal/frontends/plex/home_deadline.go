@@ -79,6 +79,7 @@ func (s *Server) startColdHomeLocked(r *http.Request, build homeBuildFunc, key, 
 				flight.err = errors.New("Plex Home build failed")
 			}
 		}()
+		perftrace.CataloguePhase(ctx, "home_build_admission")
 		work, finish, ok := frontend.StartHomeBuild(ctx, func(stage string) {
 			s.log.Warn("Plex Home build timed out", "stage", stage)
 		})

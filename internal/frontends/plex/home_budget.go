@@ -67,10 +67,10 @@ func readPaintedHomeHub(ctx context.Context, pr *Request, paint func(context.Con
 }
 
 func (s *Server) paintHomePages(ctx context.Context, pr *Request, pages []hubRender) []model.Hub {
-	return s.paintHomePagesWithReady(ctx, pr, pages, nil)
+	return s.paintHomePagesWithReady(ctx, pr, pages, nil, nil)
 }
 
-func (s *Server) paintHomePagesWithReady(ctx context.Context, pr *Request, pages []hubRender, ready map[int]model.Hub) []model.Hub {
+func (s *Server) paintHomePagesWithReady(ctx context.Context, pr *Request, pages []hubRender, ready map[int]model.Hub, checkpoint func([]model.Hub)) []model.Hub {
 	if !buildingHomeScreen(ctx) {
 		return s.paintHubPages(ctx, pr, pages)
 	}
@@ -91,29 +91,39 @@ func (s *Server) paintHomePagesWithReady(ctx context.Context, pr *Request, pages
 	ctx, batch := s.prepareHubPages(ctx, pr, pages)
 	rows := make([]model.Hub, len(pages))
 	slotsByRow := make([]slotMediaPage, len(pages))
-	var refs []frontend.VariantRef
+	timed := ctx.Value(homeCheckpointKey{}) != nil && checkpoint != nil
+	var ordinary, counted []int
 	for i := range pages {
 		if row, ok := ready[i]; ok {
 			rows[i] = row
 			continue
 		}
-		rows[i] = readPaintedHomeHub(ctx, pr, func(ctx context.Context) model.Hub {
-			rowBatch := batch
-			rowBatch.slots = &slotsByRow[i]
-			return pages[i].paint(context.WithValue(ctx, hubTitlePageKey{}, rowBatch))
-		})
-		if rows[i].HubIdentifier != "" {
-			refs = append(refs, slotsByRow[i].refs...)
-
-		}
-		if ctx.Err() != nil {
-			break
+		if timed && len(s.homeTallyShows(pages[i].titles, func(frontend.RatingKey) bool { return false })) > 0 {
+			counted = append(counted, i)
+		} else {
+			ordinary = append(ordinary, i)
 		}
 	}
-	if len(refs) > 0 {
-		// One read supplies the IDs for every painted card.
+	paint := func(indices []int) {
+		var refs []frontend.VariantRef
+		for _, i := range indices {
+			if ctx.Err() != nil {
+				break
+			}
+			rows[i] = readPaintedHomeHub(ctx, pr, func(ctx context.Context) model.Hub {
+				rowBatch := batch
+				rowBatch.slots = &slotsByRow[i]
+				return pages[i].paint(context.WithValue(ctx, hubTitlePageKey{}, rowBatch))
+			})
+			if rows[i].HubIdentifier != "" {
+				refs = append(refs, slotsByRow[i].refs...)
+			}
+		}
+		if len(refs) == 0 {
+			return
+		}
 		ids, err := s.variantIDsFor(ctx, refs)
-		for i := range rows {
+		for _, i := range indices {
 			slots := &slotsByRow[i]
 			if rows[i].HubIdentifier == "" || len(slots.refs) == 0 {
 				continue
@@ -128,6 +138,12 @@ func (s *Server) paintHomePagesWithReady(ctx context.Context, pr *Request, pages
 			}
 		}
 	}
-
+	paint(ordinary)
+	if len(ordinary) > 0 && len(counted) > 0 && ctx.Err() == nil {
+		// Complete movie and other unaffected rows before the shared
+		// episode tally. The full response keeps its original row order.
+		checkpoint(rows)
+	}
+	paint(counted)
 	return rows
 }

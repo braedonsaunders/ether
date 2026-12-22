@@ -214,18 +214,14 @@ func (s *Server) readPluginShelfRows(ctx context.Context, pr *Request, sec Secti
 				s.finishPluginShelfReadDetached(readKey, read, false)
 				return useSnapshot(), false, nil
 			}
-			if !frontend.FullHomeBuild(ctx) {
-				deadline, err := pluginHomeReadDeadline(ctx)
-				wait := time.Until(deadline)
-				if err != nil || wait <= 0 {
-					return deferForHome()
-				}
-				timer := time.NewTimer(wait)
-				defer timer.Stop()
-				cutoff = timer.C
+			deadline, err := pluginHomeReadDeadline(ctx)
+			wait := time.Until(deadline)
+			if err != nil || wait <= 0 {
+				return deferForHome()
 			}
-			// A detached screen can wait for its ordinary inputs and
-			// publish a completed result for the next open.
+			timer := time.NewTimer(wait)
+			defer timer.Stop()
+			cutoff = timer.C
 		}
 	}
 	// A request for a shelf the published rows still hold is answered from

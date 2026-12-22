@@ -108,6 +108,8 @@ type homeEntry struct {
 	pr          Request
 	queued      bool
 	flight      *homeFlight
+	retryAt     time.Time
+	retryEpoch  uint64
 }
 
 type homeFlight struct {
@@ -197,7 +199,13 @@ func (s *Server) serveHome(w http.ResponseWriter, r *http.Request, route string,
 	now := time.Now()
 	c.mu.Lock()
 	e := c.entries[key]
-	valid := e != nil && e.hard.matches(hard, e.pluginItems) && responseexpiry.Valid(e.until, s.now())
+	valid, recommendationStale := false, false
+	if e != nil && responseexpiry.Valid(e.until, s.now()) && e.hard.matchesExceptRecommendations(hard, e.pluginItems) {
+		recommendationStale = e.hard.recommendations != hard.recommendations
+		// A recommendation publication changes which authorized titles we
+		// suggest. Keep the complete screen while its replacement is read.
+		valid = !recommendationStale || timed && !section && e.outcome == homeComplete && !e.partial
+	}
 	if valid && len(e.checks) != 0 {
 		c.mu.Unlock()
 		valid = e.checks.Valid(ctx)
@@ -214,7 +222,7 @@ func (s *Server) serveHome(w http.ResponseWriter, r *http.Request, route string,
 				e.tmpl, e.pr = detachedTemplate(r, pr)
 				e.smallHost = smallHost
 			}
-			stale := e.soft != soft || age >= homeRefreshAfter
+			stale := recommendationStale || e.soft != soft || age >= homeRefreshAfter
 			body, gz, offset, total, partial := e.body, e.gz, e.offset, e.total, e.partial
 			impressions, warm, section := e.impressions, e.warm, e.section
 			c.mu.Unlock()
@@ -536,7 +544,11 @@ type homeStamp struct {
 }
 
 func (s homeStamp) matches(other homeStamp, pluginItems bool) bool {
-	return s.authorization == other.authorization && s.recommendations == other.recommendations && s.sectionCatalogue == other.sectionCatalogue && (!pluginItems || s.kindSync == other.kindSync)
+	return s.recommendations == other.recommendations && s.matchesExceptRecommendations(other, pluginItems)
+}
+
+func (s homeStamp) matchesExceptRecommendations(other homeStamp, pluginItems bool) bool {
+	return s.authorization == other.authorization && s.sectionCatalogue == other.sectionCatalogue && (!pluginItems || s.kindSync == other.kindSync)
 }
 
 // homeStamps returns the hard stamp (a mismatch rebuilds on the request)
@@ -699,7 +711,10 @@ func (s *Server) queueHomeRefresh(key string, expected *homeEntry) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	e := c.entries[key]
-	if c.closing || e != expected || e.queued || e.flight != nil || len(c.queue) == cap(c.queue) {
+	if c.closing || e == nil || e != expected || e.queued || e.flight != nil || len(c.queue) == cap(c.queue) {
+		return
+	}
+	if s.now().Before(e.retryAt) && e.retryEpoch == frontend.HomeWorkEpoch() {
 		return
 	}
 	e.queued = true
@@ -787,6 +802,16 @@ func (s *Server) refreshHome(key string) {
 	r := tmpl.WithContext(buildCtx)
 	b := s.buildHomeScreen(r, build)
 	if b.err != nil || b.skipCache || b.outcome == homeFailed || pr.versionErr != nil || ctx.Err() != nil {
+		return
+	}
+	if b.partial && e.outcome == homeComplete && !e.partial &&
+		recorded.matchesExceptRecommendations(hard, e.pluginItems) && responseexpiry.Valid(e.until, s.now()) && e.checks.Valid(ctx) {
+		c.mu.Lock()
+		if c.entries[key] == e && e.flight == flight {
+			e.retryAt = expiry.Until()
+			e.retryEpoch = frontend.HomeWorkEpochFor(buildCtx)
+		}
+		c.mu.Unlock()
 		return
 	}
 	entry, err := s.prepareHomeEntry(r, b, homeEntry{key: key, route: route, hard: hard, soft: soft,

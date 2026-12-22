@@ -70,18 +70,21 @@ func (s *Server) applyHomeLeafCounts(ctx context.Context, pr *Request, items []m
 	shows := s.homeTallyShows(titles, func(show frontend.RatingKey) bool { return order.grouped[show] })
 	_, owned := ownedLibrarySource(ctx)
 	var canonical map[frontend.RatingKey]frontend.AiredEpisodeTally
-	if page, ok := ctx.Value(hubTitlePageKey{}).(hubTitlePage); ok && page.homeTallies != nil && !owned {
+	if page, ok := ctx.Value(hubTitlePageKey{}).(hubTitlePage); ok && page.homeTallies != nil && !owned && len(shows) > 0 {
+		pageTallies := page.homeTallies()
 		// The screen read these shows for every hub at once.
-		canonical = make(map[frontend.RatingKey]frontend.AiredEpisodeTally, len(shows))
-		var missing []frontend.RatingKey
-		for _, show := range shows {
-			if page.homeTallies.read[show] {
-				canonical[show] = page.homeTallies.counts[show]
-			} else {
-				missing = append(missing, show)
+		if pageTallies != nil {
+			canonical = make(map[frontend.RatingKey]frontend.AiredEpisodeTally, len(shows))
+			var missing []frontend.RatingKey
+			for _, show := range shows {
+				if pageTallies.read[show] {
+					canonical[show] = pageTallies.counts[show]
+				} else {
+					missing = append(missing, show)
+				}
 			}
+			shows = missing
 		}
-		shows = missing
 	}
 	if len(shows) > 0 {
 		var err error

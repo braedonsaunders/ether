@@ -697,7 +697,7 @@ type hubTitlePage struct {
 	searchShared bool
 	// homeTallies holds the aired and played episode counts of every show
 	// on a Home screen, read once for all of its hubs.
-	homeTallies *homeEpisodeTallies
+	homeTallies func() *homeEpisodeTallies
 }
 
 func (s *Server) withHubVersionPage(ctx context.Context, pr *Request, titles []frontend.Title) context.Context {
@@ -802,7 +802,10 @@ func (s *Server) prepareHubPages(ctx context.Context, pr *Request, pages []hubRe
 		if buildingHomeScreen(ctx) {
 			ctx, batch.spokenCounts = s.homeSpokenFacts(ctx, pr, all)
 			batch.spokenPrepared = true
-			batch.homeTallies = s.prefetchHomeEpisodeTallies(ctx, pr, all)
+			tallyCtx := ctx
+			batch.homeTallies = sync.OnceValue(func() *homeEpisodeTallies {
+				return s.prefetchHomeEpisodeTallies(tallyCtx, pr, all)
+			})
 		}
 		batch.state = s.stateFor(ctx, pr, watch)
 		if pr.User != nil {
@@ -1457,7 +1460,9 @@ func (s *Server) buildHomeHubs(r *http.Request, promotedOnly bool) homeBuild {
 		})
 		return homeBuild{mc: &mc, served: served, outcome: outcome}
 	}
-	paintedRows := s.paintHomePagesWithReady(ctx, pr, pages, ready)
+	paintedRows := s.paintHomePagesWithReady(ctx, pr, pages, ready, func(rows []model.Hub) {
+		s.checkpointHome(r.WithContext(ctx), assemble(rows).mc)
+	})
 	if !playlistRead {
 		playlist, _, hasPlaylist = s.playlistsHubProjection(ctx, pr, count)
 	}

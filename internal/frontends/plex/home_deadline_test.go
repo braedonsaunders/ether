@@ -91,6 +91,164 @@ func TestWholeHomeDeadlineReusesReadyAndFinishedRows(t *testing.T) {
 	}
 }
 
+func TestWholeHomeKeepsCompletePageDuringRefresh(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var recommendation atomic.Uint64
+		var permission atomic.Int64
+		var builds atomic.Int32
+		var pending atomic.Bool
+		srv := newTestServer(testServerDeps{HomeCache: &testHomeCache{Revision: func(context.Context, *frontend.User) (frontend.HomeRevision, error) {
+			return frontend.HomeRevision{Viewer: "stable", Policy: permission.Load(), Recommendations: recommendation.Load()}, nil
+		}}})
+		defer srv.Close()
+		viewer := frontend.User{ID: 2, MaxContentRating: "PG"}
+		build := func(ctx context.Context, _ *http.Request) homeBuild {
+			builds.Add(1)
+			mc := hubContainer()
+			mc.Hub = []model.Hub{{HubIdentifier: "movie.new", Title: "New Movies", Size: 1}}
+			switch {
+			case pending.Load():
+				frontend.ReportHomeWorkPending(ctx)
+			case permission.Load() == 0:
+				mc.Hub = append(mc.Hub, model.Hub{HubIdentifier: "movie.private", Title: "Private Movies", Size: 1})
+			}
+			mc.Size = len(mc.Hub)
+			return homeBuild{mc: mc}
+		}
+		serve := func() *httptest.ResponseRecorder {
+			ctx := frontend.WithHomeResponseBudget(t.Context(), 8*time.Second)
+			ctx = withRequest(ctx, &Request{User: &viewer, Format: model.JSON})
+			w := httptest.NewRecorder()
+			srv.serveHome(w, httptest.NewRequestWithContext(ctx, http.MethodGet, "/hubs", nil), "hubs", build)
+			return w
+		}
+		first := serve()
+		if first.Code != http.StatusOK || !strings.Contains(first.Body.String(), "Private Movies") {
+			t.Fatalf("initial Home: %d %s", first.Code, first.Body.String())
+		}
+		pending.Store(true)
+		recommendation.Store(1)
+		for range 2 {
+			reopened := serve()
+			if reopened.Code != http.StatusOK || reopened.Header().Get("X-Ether-Home-Partial") != "" ||
+				reopened.Body.String() != first.Body.String() {
+				t.Fatalf("reopen replaced complete Home: %d %v %s", reopened.Code, reopened.Header(), reopened.Body.String())
+			}
+			synctest.Wait()
+		}
+		if got := builds.Load(); got != 2 {
+			t.Fatalf("reopening pending refresh built %d pages, want initial and one refresh", got)
+		}
+		pending.Store(false)
+		permission.Store(1)
+		safe := serve()
+		if safe.Code != http.StatusOK || strings.Contains(safe.Body.String(), "Private Movies") {
+			t.Fatalf("reopen reused obsolete permissions: %d %s", safe.Code, safe.Body.String())
+		}
+	})
+}
+
+func TestWholeHomeGivesOrdinaryRowsTimeToFinish(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		srv := newTestServer(testServerDeps{HomeCache: &testHomeCache{Revision: func(context.Context, *frontend.User) (frontend.HomeRevision, error) {
+			return frontend.HomeRevision{Viewer: "stable"}, nil
+		}}})
+		defer srv.Close()
+		var builds atomic.Int32
+		build := func(ctx context.Context, r *http.Request) homeBuild {
+			builds.Add(1)
+			mc := hubContainer()
+			mc.Hub = []model.Hub{{HubIdentifier: "home.continue", Title: "Continue Watching", Size: 1}}
+			srv.checkpointHome(r, mc)
+			time.Sleep(4 * time.Second)
+			mc.Hub = append(mc.Hub, model.Hub{HubIdentifier: "movie.new", Title: "New Movies", Size: 1})
+			mc.Size = len(mc.Hub)
+			return homeBuild{mc: mc}
+		}
+		serve := func() *httptest.ResponseRecorder {
+			ctx := frontend.WithHomeResponseBudget(t.Context(), 8*time.Second)
+			ctx = withRequest(ctx, &Request{User: &ownerUser, Format: model.JSON})
+			w := httptest.NewRecorder()
+			srv.serveHome(w, httptest.NewRequestWithContext(ctx, http.MethodGet, "/hubs/promoted", nil), "hubs/promoted", build)
+			return w
+		}
+		started := time.Now()
+		for range 2 {
+			got := serve()
+			if got.Code != http.StatusOK || got.Header().Get("X-Ether-Home-Partial") != "" ||
+				!strings.Contains(got.Body.String(), "New Movies") || builds.Load() != 1 {
+				t.Fatalf("Home after %d builds: %d %v %s", builds.Load(), got.Code, got.Header(), got.Body.String())
+			}
+		}
+		if elapsed := time.Since(started); elapsed != 4*time.Second {
+			t.Fatalf("cold open and reopen took %s, want 4s", elapsed)
+		}
+	})
+}
+
+func TestWholeHomeServesReadyMoviesBeforeBlockedShowRow(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		srv := newTestServer(testServerDeps{
+			Catalog: &fakeCatalog{},
+			HomeCache: &testHomeCache{Revision: func(context.Context, *frontend.User) (frontend.HomeRevision, error) {
+				return frontend.HomeRevision{Viewer: "stable"}, nil
+			}},
+		})
+		defer srv.Close()
+		release := make(chan struct{})
+		unblock := sync.OnceFunc(func() { close(release) })
+		defer unblock()
+		movie := frontend.Title{Key: frontend.MovieKey(100), Type: frontend.TypeMovie}
+		show := frontend.Title{Key: frontend.ShowKey(101), Type: frontend.TypeShow}
+		build := func(ctx context.Context, r *http.Request) homeBuild {
+			pr := FromContext(ctx)
+			pages := []hubRender{
+				{titles: []frontend.Title{show}, paint: func(ctx context.Context) model.Hub {
+					select {
+					case <-release:
+					case <-ctx.Done():
+						return model.Hub{}
+					}
+					return model.Hub{HubIdentifier: "tv.new", Title: "Ready Shows", Metadata: []model.Metadata{{Title: "Show"}}}
+				}},
+				{titles: []frontend.Title{movie}, paint: func(context.Context) model.Hub {
+					return model.Hub{HubIdentifier: "movie.new", Title: "Ready Movies", Metadata: []model.Metadata{{Title: "Movie"}}}
+				}},
+			}
+			container := func(rows []model.Hub) *model.MediaContainer {
+				mc := hubContainer()
+				mc.Hub = stableHomeHubs(pr, rows)
+				mc.Size = len(mc.Hub)
+				return mc
+			}
+			rows := srv.paintHomePagesWithReady(ctx, pr, pages, nil, func(rows []model.Hub) {
+				srv.checkpointHome(r, container(rows))
+			})
+			return homeBuild{mc: container(rows)}
+		}
+		serve := func() *httptest.ResponseRecorder {
+			ctx := frontend.WithHomeResponseBudget(t.Context(), 8*time.Second)
+			ctx = withRequest(ctx, &Request{User: &ownerUser, Format: model.JSON})
+			w := httptest.NewRecorder()
+			srv.serveHome(w, httptest.NewRequestWithContext(ctx, http.MethodGet, "/hubs", nil), "hubs", build)
+			return w
+		}
+		first := serve()
+		if first.Code != http.StatusOK || first.Header().Get("X-Ether-Home-Partial") != "1" ||
+			!strings.Contains(first.Body.String(), "Ready Movies") || strings.Contains(first.Body.String(), "Ready Shows") {
+			t.Fatalf("Home while the show row was blocked: %d %v %s", first.Code, first.Header(), first.Body.String())
+		}
+		unblock()
+		synctest.Wait()
+		finished := serve()
+		body := finished.Body.String()
+		if shows, movies := strings.Index(body, "Ready Shows"), strings.Index(body, "Ready Movies"); finished.Code != http.StatusOK ||
+			finished.Header().Get("X-Ether-Home-Partial") != "" || shows < 0 || movies <= shows {
+			t.Fatalf("completed Home changed row order: %d %v %s", finished.Code, finished.Header(), body)
+		}
+	})
+}
+
 type slowHomeRecommender struct {
 	fakeRecommender
 	release <-chan struct{}
