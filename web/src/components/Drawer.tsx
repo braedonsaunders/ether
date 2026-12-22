@@ -2,7 +2,6 @@ import { Drawer as AppKitDrawer, Spinner, type DrawerProps, cn } from "@braedons
 import {
   Suspense,
   createContext,
-  useCallback,
   useContext,
   useEffect,
   useId,
@@ -44,27 +43,32 @@ function RecordTitle({ children }: { children: ReactNode }) {
 }
 
 /**
- * AppKit Drawer mounts its portal after a mounted-state flip, then focuses
- * `[autofocus] ?? firstFocusable` on a 0ms timer. Mark and focus the
- * non-outlined body container via ref callback so header buttons (like
- * Fullscreen or ⋯) never receive an unintended initial focus ring, while
- * respecting any explicit autoFocus input or `[autofocus]` target in the body.
+ * Let AppKit record the opener before moving focus. The body is the fallback
+ * when the editor has no autofocus target, so header buttons keep their usual
+ * focus appearance. Handle portals that mount after AppKit's initial timer.
  */
 function DrawerBodyFocus() {
-  const ref = useCallback((el: HTMLSpanElement | null) => {
-    const body = el?.parentElement;
-    if (!body) return;
-    const dialog = body.closest<HTMLElement>('[role="dialog"]');
-    if (dialog?.contains(document.activeElement)) return;
+  const ref = useRef<HTMLSpanElement>(null);
+  useEffect(() => {
+    const body = ref.current?.parentElement;
+    const dialog = body?.closest<HTMLElement>('[role="dialog"]');
+    if (!body || !dialog || dialog.contains(document.activeElement)) return;
     const preferred = body.querySelector<HTMLElement>("[autofocus]");
-    if (preferred && preferred !== body) {
-      preferred.focus({ preventScroll: true });
-      return;
+    if (!preferred) {
+      body.tabIndex = -1;
+      body.classList.add("outline-none");
+      body.setAttribute("autofocus", "");
     }
-    body.tabIndex = -1;
-    body.classList.add("outline-none");
-    body.setAttribute("autofocus", "");
-    body.focus({ preventScroll: true });
+    const timer = window.setTimeout(() => {
+      if (!dialog.isConnected || dialog.contains(document.activeElement)) return;
+      if (
+        dialog.closest('[data-drawer-layer="base"]') &&
+        document.querySelector('[data-drawer-layer="nested"]')
+      )
+        return;
+      (preferred ?? body).focus({ preventScroll: true });
+    }, 0);
+    return () => window.clearTimeout(timer);
   }, []);
   return <span ref={ref} hidden aria-hidden="true" />;
 }
