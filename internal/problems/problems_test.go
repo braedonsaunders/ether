@@ -30,6 +30,35 @@ func newTestService(t *testing.T, opts Options) (*Service, *clock) {
 	return New(opts), c
 }
 
+func TestUpgradeHealthEventUsesBackgroundWriter(t *testing.T) {
+	db, err := store.Open(t.Context(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	bus, rec := events.NewTestBus(t)
+	s := New(Options{DB: db, Bus: bus})
+	s.Start()
+	defer s.Close()
+
+	census := store.StartCensus()
+	defer census.Stop()
+	bus.Publish(envelope(t, events.EventSystemHealthChanged, time.Now(), events.SystemHealthChangedPayload{
+		Component: "database_upgrade", FromStatus: "ok", ToStatus: "degraded", Summary: "The database upgrade has made no progress",
+	}))
+	opened := rec.WaitFor(t, events.EventSystemProblemOpened, 5*time.Second)
+	payload, err := events.DecodePayload[events.SystemProblemPayload](opened)
+	if err != nil || payload.Kind != TypeHealth {
+		t.Fatalf("upgrade problem event = %+v, err = %v", payload, err)
+	}
+	for _, origin := range census.Origins() {
+		if origin.Origin == "problem events" && origin.BackgroundTurns == 1 && origin.ForegroundTurns == 0 && origin.WriteTxns == 1 {
+			return
+		}
+	}
+	t.Fatalf("expected one background write transaction for the Problems subscriber, got %+v", census.Origins())
+}
+
 func TestPluginSourceHealthIsCoalescedAndNeverStored(t *testing.T) {
 	svc, clock := newTestService(t, Options{})
 	ctx := t.Context()
