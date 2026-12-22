@@ -64,11 +64,9 @@ type watchDoubt struct {
 	until    time.Time
 	answered bool
 
-	// Retries share one read of the item's stored state. begun and ended
-	// count the reads, and ws and err are the last one's result.
-	read         *diskJob
+	// Retries share the reads of the item's stored state. begun and ended
+	// count them, and ws and err are the last one's result.
 	begun, ended int
-	started      time.Time
 	ws           core.WatchStatus
 	err          error
 }
@@ -144,8 +142,10 @@ func (p *pendingWrites) answeredMark(ctx context.Context, k progressKey, w progr
 }
 
 // storedForDoubt reads the item's state. One read serves everyone who asked
-// before it began; a hung one holds one goroutine and is not waited on again
-// once it is late.
+// before it began. Reads for all items take turns: a crash can leave as many
+// doubts as requests fit in the bound, and a hung disk must not hold a
+// goroutine and a connection for each. Once a read is late, nobody starts to
+// wait on it.
 func (p *pendingWrites) storedForDoubt(ctx context.Context, k progressKey, doubt *watchDoubt) (core.WatchStatus, error) {
 	p.mu.Lock()
 	// A read already running may have missed a change made since it began.
@@ -157,16 +157,15 @@ func (p *pendingWrites) storedForDoubt(ctx context.Context, k progressKey, doubt
 			defer p.mu.Unlock()
 			return doubt.ws, doubt.err
 		}
-		late := doubt.read != nil && !doubt.started.IsZero() && time.Since(doubt.started) >= p.limitLocked()
+		late := p.doubtRead != nil && time.Since(p.doubtRead.started) >= p.limitLocked()
 		p.mu.Unlock()
 		if late {
 			return core.WatchStatus{}, ErrWatchSaveStalled
 		}
-		err := p.joinJob(ctx, &doubt.read, func() error {
+		err := p.joinJob(ctx, &p.doubtRead, func() error {
 			defer p.trackIO(false)()
 			p.mu.Lock()
 			doubt.begun++
-			doubt.started = time.Now()
 			read := p.readStored
 			p.mu.Unlock()
 			if read == nil {
@@ -358,16 +357,21 @@ func (p *pendingWrites) lockPrepared(ctx context.Context, now bool) error {
 // diskJob is work that cannot be cancelled. Everyone who needs it waits on
 // the one run, so a hung disk holds one goroutine however many ask.
 type diskJob struct {
-	done chan struct{}
-	err  error
+	started time.Time
+	done    chan struct{}
+	err     error
 }
 
-// joinJob waits for the running job in slot, starting fn when there is none.
+// joinJob waits for the running job in slot, starting fn when there is none
+// and the caller still has time.
 func (p *pendingWrites) joinJob(ctx context.Context, slot **diskJob, fn func() error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	p.mu.Lock()
 	job := *slot
 	if job == nil {
-		job = &diskJob{done: make(chan struct{})}
+		job = &diskJob{started: time.Now(), done: make(chan struct{})}
 		*slot = job
 		go func() {
 			err := fn()

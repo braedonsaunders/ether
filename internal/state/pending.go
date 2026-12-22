@@ -108,6 +108,7 @@ type pendingWrites struct {
 	// readStored replaces State.Get for a doubt's read in tests.
 	readStored          func(context.Context, int64, core.RatingKey) (core.WatchStatus, error)
 	retireJob, closeJob *diskJob
+	doubtRead           *diskJob // one at a time, whatever the item
 
 	// file is the main database, "" when it is in memory. Its journal is
 	// opened under admit; journalErr is why there is none, and journalNext
@@ -295,6 +296,11 @@ func (p *pendingWrites) submit(k progressKey, w pendingWrite) (bool, time.Time, 
 	defer cancel()
 	if at, ok, err := p.answeredMark(ctx, k, w.progress); ok || err != nil {
 		return ok, at, err
+	}
+	if ctx.Err() != nil {
+		// The read used up the time. Nothing is written for a request that
+		// can no longer be told.
+		return false, time.Time{}, fmt.Errorf("%w: %w", errWatchNotDurable, ErrWatchSaveStalled)
 	}
 	p.mu.Lock()
 	if err := p.overdueLocked(); err != nil {

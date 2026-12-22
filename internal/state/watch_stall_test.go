@@ -769,3 +769,92 @@ func TestRecoveredRetryDoesNotTrustAnOlderRead(t *testing.T) {
 	requireWatch(t, s, 1, key, 1, 0)
 	requirePlays(t, db, key, 2)
 }
+
+// A crash can leave many titles in doubt. Retries for all of them must not
+// each leave a read on a hung disk.
+func TestDoubtfulTitlesShareOneReadSlot(t *testing.T) {
+	const titles = 50
+	ctx := t.Context()
+	db := openWatchFile(t, t.TempDir())
+	s := openWatchState(t, db, Options{})
+	tv := fromClient(ctx, "tv")
+	key := func(i int) core.RatingKey { return core.MovieKey(int64(200 + i)) }
+	for i := range titles {
+		recoveredMark(t, s, tv, key(i))
+	}
+	blocked := blockDoubtReads(t, s)
+	setWatchSaveLimit(s, 5*time.Millisecond)
+	for range 2 {
+		for i := range titles {
+			if err := s.Scrobble(tv, 1, key(i)); !errors.Is(err, ErrWatchSaveStalled) || errors.Is(err, errWatchUnconfirmed) {
+				t.Fatalf("retry for title %d: %v, want a definite refusal", i, err)
+			}
+		}
+	}
+	if n := blocked.calls.Load(); n != 1 {
+		t.Fatalf("%d reads started on the hung disk, want 1", n)
+	}
+	if n := countStacks(t, "(*blockedRead)") + countStacks(t, "blockDoubtReads.func"); n < 1 {
+		t.Fatal("the hung read is not running")
+	}
+
+	// Every doubt survives the stall and still answers its retry.
+	setWatchSaveLimit(s, time.Hour)
+	blocked.release()
+	results := make(chan error, titles)
+	for i := range titles {
+		go func() { results <- s.Scrobble(tv, 1, key(i)) }()
+	}
+	for range titles {
+		must(t, <-results)
+	}
+	waitWatchIdle(t, s)
+	for i := range titles {
+		requirePlays(t, db, key(i), 1)
+	}
+}
+
+// A request whose time is up starts no disk work: not a shared job, and not
+// a save.
+func TestExpiredRequestStartsNoDiskWork(t *testing.T) {
+	db := openWatchFile(t, t.TempDir())
+	// Admitting a report is what gives it a time.
+	var admitted atomic.Int32
+	s := openWatchState(t, db, Options{Now: func() time.Time { admitted.Add(1); return time.Now() }})
+	p := s.pending
+	expired, cancel := context.WithCancel(t.Context())
+	cancel()
+	var slot *diskJob
+	for range 50 {
+		if err := p.joinJob(expired, &slot, func() error { t.Error("an expired caller started a job"); return nil }); !errors.Is(err, context.Canceled) {
+			t.Fatalf("join after the deadline: %v", err)
+		}
+	}
+	p.mu.Lock()
+	if slot != nil {
+		t.Error("an expired caller left a job behind")
+	}
+	p.mu.Unlock()
+
+	var commits atomic.Int32
+	failWatchCommits(t, func(int) (bool, bool) { commits.Add(1); return false, false })
+	key := core.MovieKey(130)
+	setWatchSaveLimit(s, time.Nanosecond)
+	admitted.Store(0)
+	for range 50 {
+		if err := s.Scrobble(t.Context(), 1, key); !errors.Is(err, ErrWatchSaveStalled) || errors.Is(err, errWatchUnconfirmed) {
+			t.Fatalf("mark without time left: %v, want a definite refusal", err)
+		}
+	}
+	if n := admitted.Load(); n != 0 {
+		t.Fatalf("%d expired requests were admitted", n)
+	}
+	waitSaved(t, s)
+	if n := commits.Load(); n != 0 {
+		t.Fatalf("%d saves started for expired requests", n)
+	}
+	setWatchSaveLimit(s, time.Hour)
+	must(t, s.Scrobble(t.Context(), 1, key))
+	waitWatchIdle(t, s)
+	requirePlays(t, db, key, 1)
+}
