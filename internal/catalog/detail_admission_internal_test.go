@@ -87,6 +87,10 @@ func TestTierCopyFailureKeepsCanonicalAndResumes(t *testing.T) {
 func TestPausedSQLiteTierStagingRefusesMove(t *testing.T) {
 	c := admissionCatalog(t)
 	ctx := t.Context()
+	key := core.MovieKey(1)
+	if err := c.UpsertTitle(ctx, core.Title{Key: key, Type: core.TypeMovie, Title: "Still serving"}, true); err != nil {
+		t.Fatal(err)
+	}
 	if err := c.setMeta(ctx, tierMetaArmed, "1"); err != nil {
 		t.Fatal(err)
 	}
@@ -104,6 +108,10 @@ func TestPausedSQLiteTierStagingRefusesMove(t *testing.T) {
 	if made, err := store.MoveCaptureInstalled(ctx, c.db); err != nil || made || c.getMeta(ctx, tierMetaPhase) != "copy" || !c.TierMigrationStatus(ctx).Paused {
 		t.Fatalf("refusal changed the source or its pause: capture=%v err=%v status=%+v", made, err, c.TierMigrationStatus(ctx))
 	}
+	var title string
+	if err := c.db.QueryRowContext(ctx, `SELECT title FROM catalog_titles WHERE key=?`, key).Scan(&title); err != nil || title != "Still serving" {
+		t.Fatalf("refusal changed the live catalogue: %q, %v", title, err)
+	}
 }
 
 func TestSQLiteTierYieldsToAnActiveMove(t *testing.T) {
@@ -113,6 +121,9 @@ func TestSQLiteTierYieldsToAnActiveMove(t *testing.T) {
 	}
 	c := admissionCatalog(t)
 	ctx := t.Context()
+	if err := c.UpsertTitle(ctx, core.Title{Key: core.MovieKey(2), Type: core.TypeMovie, Title: "Copied while paused"}, true); err != nil {
+		t.Fatal(err)
+	}
 	if err := c.setMeta(ctx, tierMetaArmed, "1"); err != nil {
 		t.Fatal(err)
 	}
