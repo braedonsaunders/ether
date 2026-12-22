@@ -684,17 +684,22 @@ export default function Cache() {
   const preloadFailures = preloadFailureReasons(snap?.preload.failureSummary).filter(
     (reason) => reason.count,
   );
+  const storageScope = snap?.shared
+    ? snap.clustered
+      ? { label: t("Shared cluster pool"), compact: t("Cluster") }
+      : { label: t("NAS storage"), compact: "NAS" }
+    : { label: t("This node"), compact: t("Local") };
 
   return (
     <Workspace
       title={t("Cache")}
+      showTitleBadgesOnPhone
       titleBadges={
-        <Badge variant="secondary">
-          {snap?.shared
-            ? snap.clustered
-              ? t("Shared cluster pool")
-              : t("NAS storage")
-            : t("This node")}
+        <Badge variant="secondary" title={storageScope.label} className="max-sm:px-1.5">
+          <span className="max-sm:sr-only">{storageScope.label}</span>
+          <span className="max-w-8 truncate sm:hidden" aria-hidden>
+            {storageScope.compact}
+          </span>
         </Badge>
       }
       actions={

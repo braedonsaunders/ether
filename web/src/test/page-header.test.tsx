@@ -15,7 +15,7 @@ function layout(row: number) {
 
 afterEach(() => vi.restoreAllMocks());
 
-function show(active: string, onSelect = vi.fn(), onSection = vi.fn()) {
+function show(active: string, onSelect = vi.fn(), onSection = vi.fn(), sectionLabel = "List") {
   render(
     <PageSectionsProvider>
       <PageHeader
@@ -28,7 +28,7 @@ function show(active: string, onSelect = vi.fn(), onSection = vi.fn()) {
           ariaLabel="Two sections"
           active="list"
           tabs={[
-            { key: "list", label: "List" },
+            { key: "list", label: sectionLabel },
             { key: "settings", label: "Settings" },
           ]}
           onSelect={onSection}
@@ -77,4 +77,14 @@ it("opens a tab's own tabs from the keyboard and gives focus back", async () => 
   await userEvent.keyboard("{Enter}{ArrowDown}{Enter}");
   expect(onSection).toHaveBeenCalledWith("settings");
   expect(tab).toHaveFocus();
+});
+
+it("shows a shared tab and section label once while keeping the section menu", async () => {
+  const { onSection } = show("two", vi.fn(), vi.fn(), "Two");
+  const tab = screen.getByRole("tab", { name: "Two", selected: true });
+  await userEvent.click(tab);
+  const menu = screen.getByRole("menu", { name: "Two sections" });
+  expect(within(menu).getByRole("menuitemradio", { name: "Two" })).toBeChecked();
+  await userEvent.click(within(menu).getByRole("menuitemradio", { name: "Settings" }));
+  expect(onSection).toHaveBeenCalledWith("settings");
 });

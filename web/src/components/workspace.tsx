@@ -22,6 +22,7 @@ export function Workspace({
   hideHeader = false,
   titleIcon,
   titleBadges,
+  showTitleBadgesOnPhone,
   subtitle,
   actions,
   aside,
@@ -49,6 +50,7 @@ export function Workspace({
   hideHeader?: boolean;
   titleIcon?: ReactNode;
   titleBadges?: ReactNode;
+  showTitleBadgesOnPhone?: boolean;
   subtitle?: ReactNode;
   actions?: ReactNode;
   aside?: ReactNode;
@@ -87,6 +89,7 @@ export function Workspace({
               leading={leading}
               titleIcon={titleIcon}
               titleBadges={titleBadges}
+              showTitleBadgesOnPhone={showTitleBadgesOnPhone}
               subtitle={subtitle}
               actions={actions}
               toolbar={toolbar}

@@ -1286,16 +1286,17 @@ export function ArtworkSettings() {
         <button
           type="button"
           aria-label={t("Applies to")}
-          title={activeScope.hint}
+          aria-description={activeScope.label}
+          title={activeScope.label}
           aria-haspopup="listbox"
           aria-expanded={openMenu === "scope"}
           onClick={() => setOpenMenu((m) => (m === "scope" ? null : "scope"))}
           className={cn(
-            "inline-flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border border-border bg-surface px-2.5 text-xs font-medium text-fg shadow-xs transition-colors hover:border-border-strong hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50",
+            "inline-flex h-8 min-w-0 max-w-full shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border border-border bg-surface px-2.5 text-xs font-medium text-fg shadow-xs transition-colors hover:border-border-strong hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50",
             openMenu === "scope" && "border-primary/40 bg-primary-subtle",
           )}
         >
-          <span>{activeScope.label}</span>
+          <span className="truncate">{activeScope.label}</span>
           <ChevronDown size={13} className="shrink-0 text-fg-subtle" aria-hidden="true" />
         </button>
       }
@@ -1321,7 +1322,7 @@ export function ArtworkSettings() {
               )}
             >
               <span className="min-w-0 flex-1">
-                <span className="block truncate">{opt.label}</span>
+                <span className="block [overflow-wrap:anywhere]">{opt.label}</span>
                 {opt.hint ? (
                   <span className="block truncate text-[11px] font-normal text-fg-subtle">
                     {opt.hint}

@@ -337,10 +337,13 @@ export function HeaderTabs({
   const hidden = all.filter((tab) => !shown.includes(tab));
   const lone = hidden.length > 0 && shown.length === 1;
   const section = sections?.tabs.find((tab) => tab.key === sections.active);
-  const sectionOf = (tab: MenuTab) => (tab.key === set.active ? section?.label : undefined);
+  const sectionOf = (tab: MenuTab) =>
+    tab.key === set.active && section?.label !== tab.label ? section?.label : undefined;
   const face = (tab: MenuTab) => (
     <>
-      <span>{tab.label}</span>
+      <span className="min-w-0 truncate" title={lone ? tab.label : undefined}>
+        {tab.label}
+      </span>
       <TabCount count={tab.count} />
       <AlarmDot status={[tab.status]} />
       {sectionOf(tab) ? (
@@ -431,6 +434,7 @@ export function PageHeader({
   leading,
   titleIcon,
   titleBadges,
+  showTitleBadgesOnPhone = false,
   subtitle,
   actions,
   toolbar = false,
@@ -443,6 +447,7 @@ export function PageHeader({
   leading?: ReactNode;
   titleIcon?: ReactNode;
   titleBadges?: ReactNode;
+  showTitleBadgesOnPhone?: boolean;
   /** A short aside after the title, on wide screens. */
   subtitle?: ReactNode;
   actions?: ReactNode;
@@ -476,12 +481,22 @@ export function PageHeader({
           >
             {leading ? <div className="shrink-0">{leading}</div> : null}
             {titleIcon}
-            <h1 className="flex min-w-0 items-center gap-2 text-xl font-semibold text-fg sm:text-2xl">
+            <h1
+              className={cn(
+                "flex min-w-0 items-center gap-2 text-xl font-semibold text-fg sm:text-2xl",
+                showTitleBadgesOnPhone && "max-sm:gap-1",
+              )}
+            >
               <span className={cn("min-w-0", strip ? "truncate" : "break-words md:truncate")}>
                 {title}
               </span>
               {titleBadges ? (
-                <span className={cn("flex shrink-0 gap-2", strip && "max-sm:hidden")}>
+                <span
+                  className={cn(
+                    "flex shrink-0 gap-2",
+                    strip && !showTitleBadgesOnPhone && "max-sm:hidden",
+                  )}
+                >
                   {titleBadges}
                 </span>
               ) : null}
