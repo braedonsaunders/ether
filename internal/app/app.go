@@ -1180,6 +1180,7 @@ func (a *App) applyConfig(c config.Config) {
 		a.keepMirror.MarkAll()
 	}
 	a.resolver.UpdateConfig(sources)
+	a.keptSources(sources)
 	previousShelfPolicy := a.catalog.PluginTitleCataloguePolicy(nil)
 	a.catalog.UpdateConfig(c.Catalog)
 	if previousShelfPolicy.DigitalOnly != (c.Catalog.ReleaseMode == config.ModeDigital) ||

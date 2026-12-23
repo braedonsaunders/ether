@@ -54,6 +54,9 @@ type Runner struct {
 	// Alerts, when set, has the leader tell the owner of what needs them.
 	// Nil: never.
 	Alerts *Alerts
+	// Seasons, when set, has the leader get kept shows the episodes they miss.
+	// Nil: never.
+	Seasons *Seasons
 
 	seams *seams // tests only
 }
@@ -81,6 +84,8 @@ type seams struct {
 	// arm starts the one timer the loop sleeps on: until deadline (database
 	// clock) after wait, or a local retry delay when deadline is zero.
 	arm func(deadline time.Time, wait time.Duration) (<-chan time.Time, func() bool)
+	// armSeasons is arm for the loop of the seasons.
+	armSeasons func(wait time.Duration) (<-chan time.Time, func() bool)
 	// read names each store call the loop or a running job makes.
 	read func(string)
 	// asleep is called just before the loop blocks; pending reports a wake
@@ -99,6 +104,9 @@ func (s *seams) clock() time.Time {
 	}
 	return time.Now()
 }
+
+// off reports that Keep is switched off (Enabled).
+func (r Runner) off() bool { return r.Enabled == nil || !r.Enabled() }
 
 func (r Runner) arm(deadline time.Time, wait time.Duration) (<-chan time.Time, func() bool) {
 	if r.seams != nil && r.seams.arm != nil {
@@ -218,7 +226,7 @@ type verdict struct {
 func (r Runner) lead(ctx context.Context, wake *signal, asked *looks, removalGeneration func() uint64, shows *showState) {
 	shows.members.Store(true) // another leader's term may have left something
 	w := worker{store: r.Store, node: r.Cluster.Self().ID, wake: wake, seams: r.seams, rec: r.Reconcile, rs: &reconState{}, needs: &needsCheck{}, addsOn: r.AddsOn, owed: &owedWake{}, catalogue: r.Catalogue, looks: asked, shows: r.Shows, showState: shows, alerts: r.Alerts, alertState: &alertState{},
-		off: func() bool { return r.Enabled == nil || !r.Enabled() }}
+		off: r.off}
 	if r.Cluster.Mode() == cluster.ModePostgres {
 		w.epoch = r.Cluster.Epoch()
 		if w.epoch == 0 {
@@ -227,6 +235,8 @@ func (r Runner) lead(ctx context.Context, wake *signal, asked *looks, removalGen
 	}
 	// Recoveries commit only under this term's epoch, like job progress.
 	w.store = r.Store.AsLeader(w.node, w.epoch)
+	w.ended = newSignal()
+	defer r.leadSeasons(ctx, w.store, wake, w.ended)()
 	// known is the earliest deadline ahead at the last successful read
 	// (database clock), how far ahead it was, and the local time of that
 	// read. It is forgotten once reached, or when a read finds no deadline
@@ -451,6 +461,9 @@ func (w worker) turn(ctx context.Context, started *bool, newPass func() Step) ve
 		return verdict{err: errors.Join(alertErr, ctx.Err())}
 	}
 	changed += handled + flags + looked
+	if changed > 0 && w.ended != nil {
+		w.ended.poke()
+	}
 	reconErr = errors.Join(reconErr, evidenceErr, alertErr)
 	left := err == nil && reconErr == nil && failed > 0
 	err = errors.Join(err, reconErr)
@@ -798,6 +811,8 @@ type worker struct {
 	// alerts is Runner.Alerts; alertState the term's, with it.
 	alerts     *Alerts
 	alertState *alertState
+
+	ended *signal // told when a turn did something; nil: nobody listens
 }
 
 // needsCheck is how far a term's one check of the stored warnings
@@ -1035,12 +1050,19 @@ func (w worker) run(ctx context.Context, j keep.Job, step Step, invalid <-chan s
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
+			bound := r.Publish != nil
 			if r.Settle != nil {
 				in := *r.Settle
 				in.Jitter, in.Search = rand.Float64(), r.Search
-				_, err = w.store.SettleDispatch(ctx, keep.Settler{Node: w.node, Epoch: w.epoch, Owner: j}, in, Continuation(r))
+				var s keep.Settled
+				s, err = w.store.SettleDispatch(ctx, keep.Settler{Node: w.node, Epoch: w.epoch, Owner: j}, in, Continuation(r))
+				bound = s.Bound
 			} else {
 				_, err = w.advance(ctx, j, finish, r)
+			}
+			if bound && err == nil && w.ended != nil {
+				// Others of its show may have their file in the same torrent.
+				report(ctx, w.store.AskShow(ctx, j.KeepID))
 			}
 			if r.Publish != nil && r.Settle == nil && errors.Is(err, keep.ErrStale) || r.Settle != nil && (errors.Is(err, keep.ErrStale) || errors.Is(err, keep.ErrNotFound)) {
 				// Publication or settlement rolled back (a settlement's row is

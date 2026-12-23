@@ -33,22 +33,29 @@ func (a *App) initKeep(installID string) {
 	}
 	storedPrivates := &match.TermNote{Note: func(ctx context.Context) error { return a.debrid.NoteStoredPrivate(ctx) }} // made later
 	kept := a.keptCatalogue()
+	sources := func() match.Sources {
+		return match.Sources{
+			Title: a.catalog.Get, Search: a.resolver.SearchForKeep, WithinLimits: a.resolver.KeepWithinLimits, Vault: a.vault,
+			Inventories: a.debrid.KeepInventories, Add: a.debrid.AcquireForKeep,
+			ResumeSelection: a.debrid.ResumeKeepSelection, StoredPrivate: a.debrid.StoredPrivate, StoredPrivates: storedPrivates,
+			Claim: a.debrid.ReadKeepClaim, RemovalStarted: a.debrid.KeepAdoptionRemovalStarted,
+			InstallID: installID, Download: func() bool { return !a.cfg.Read().Debrid.CachedOnly },
+			RankHeld: a.resolver.RankHeldForKeep, Episodes: a.showEpisodes, Stories: kept.Stories, SearchSeason: a.resolver.SearchSeasonForKeep, Offered: a.resolver.OfferedForKeep, Bars: a.resolver.KeepBars,
+		}
+	}
+	addsOn := func() bool { return a.debrid != nil && a.debrid.KeepAddsAvailable() }
 	a.keepRunner = runner.Runner{Store: store, Catalogue: &kept, Cluster: a.cluster, Enabled: a.keepOn,
-		NewPass: func(leader *keep.Store) runner.Step {
-			return match.Sources{
-				Title: a.catalog.Get, Search: a.resolver.SearchForKeep, WithinLimits: a.resolver.KeepWithinLimits, Vault: a.vault,
-				Inventories: a.debrid.KeepInventories, Add: a.debrid.AcquireForKeep,
-				ResumeSelection: a.debrid.ResumeKeepSelection, StoredPrivate: a.debrid.StoredPrivate, StoredPrivates: storedPrivates,
-				Claim: a.debrid.ReadKeepClaim, RemovalStarted: a.debrid.KeepAdoptionRemovalStarted,
-				InstallID: installID, Download: func() bool { return !a.cfg.Read().Debrid.CachedOnly },
-				RankHeld: a.resolver.RankHeldForKeep, Episodes: a.showEpisodes, Stories: kept.Stories, SearchSeason: a.resolver.SearchSeasonForKeep, Offered: a.resolver.OfferedForKeep, Bars: a.resolver.KeepBars,
-			}.LeaderPass(leader)
-		},
-		AddsOn: func() bool { return a.debrid != nil && a.debrid.KeepAddsAvailable() },
+		NewPass: func(leader *keep.Store) runner.Step { return sources().LeaderPass(leader) },
+		AddsOn:  addsOn,
 		Shows: &runner.Shows{Known: a.keptShowsKnown, Episodes: func(ctx context.Context, show core.RatingKey) (core.EpisodeList, error) {
 			return a.catalog.StoredEpisodeList(ctx, show)
 		}},
 		Alerts: &runner.Alerts{Configured: func() map[string]string { return a.keptAccounts().Configured }, Announce: a.announceKept},
+		Seasons: &runner.Seasons{Term: func(leader *keep.Store) *keep.Seasons {
+			service, held := *a.keptService(), sources()
+			service.Store, held.Store = leader, leader
+			return &keep.Seasons{Store: leader, Search: service.SearchSeasonAuto, Bind: held.BindEpisodes, Searchable: a.seasonSearchable, AddsOn: addsOn, Known: a.keptShowsKnown}
+		}},
 	}
 }
 
@@ -67,6 +74,29 @@ func (a *App) watchKeep() {
 			a.keepMirror.MarkAll()
 		}
 	})
+}
+
+// seasonSearchable reports whether the sources can be asked for the episode's
+// season, by what is stored of it.
+func (a *App) seasonSearchable(ctx context.Context, episode core.RatingKey) (bool, error) {
+	t, err := a.catalog.CachedTitle(ctx, episode)
+	if err != nil {
+		return false, err
+	}
+	_, ok := a.resolver.KeepSeason(t)
+	return ok, nil
+}
+
+// keptSources tells Keep which sources are switched on that can have torrents.
+func (a *App) keptSources(c config.Config) {
+	var on []string
+	for _, i := range c.Indexers {
+		usenet := i.Protocol == "usenet" || i.Protocol == "" && (i.Kind == "" || i.Kind == config.IndexerKindNewznab)
+		if i.Enabled && !usenet {
+			on = append(on, i.ID)
+		}
+	}
+	a.keepRunner.SourcesChanged(context.Background(), on)
 }
 
 // keptShowsKnown reports whether every live server of the household knows kept

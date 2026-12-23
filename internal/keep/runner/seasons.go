@@ -1,0 +1,126 @@
+package runner
+
+import (
+	"context"
+	"errors"
+	"slices"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/braedonsaunders/ether/internal/keep"
+)
+
+// Seasons is what the leader needs to get kept shows the episodes they miss
+// (keep.Seasons). It has a loop of its own beside the jobs': a search and the
+// reading of a torrent take up to a minute and a half, and nobody who presses
+// waits for them.
+type Seasons struct {
+	// Term makes what a term works with, on the leader's store.
+	Term func(*keep.Store) *keep.Seasons
+
+	accounts atomic.Bool // they changed, and no loop has been told yet
+	source   atomic.Bool // there is a new one, and no loop has been told yet
+
+	mu      sync.Mutex
+	sources []string // that are switched on; nil until they are known
+}
+
+// SourcesChanged says which sources are switched on. When there is one that was
+// not, the leader has the seasons searched again that were found nothing for. The
+// first call only says what there is.
+func (r Runner) SourcesChanged(ctx context.Context, sources []string) {
+	s := r.Seasons
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	before := s.sources
+	s.sources = append([]string{}, sources...)
+	s.mu.Unlock()
+	if before != nil && slices.ContainsFunc(sources, func(id string) bool { return !slices.Contains(before, id) }) {
+		s.source.Store(true)
+		r.Store.Changed(ctx)
+	}
+}
+
+// seasonLoop works for the seasons until ctx ends: while there is something to
+// do at once, then when the next one is due, a wake comes or a turn of the jobs
+// did something (ended). While Keep is off it starts nothing and sleeps until a
+// wake, which switching Keep on is. A failure that could be written down holds up its season
+// alone, any other is tried again as a turn is.
+func (r Runner) seasonLoop(ctx context.Context, store *keep.Store, wake, ended *signal) {
+	term := r.Seasons.Term(store)
+	r.Seasons.source.Store(false) // of a time when another server led, which saw to it
+	failed := 0
+	for ctx.Err() == nil {
+		// Taken before the work: what changes during it is met by another turn.
+		woken, over := wake.next(), ended.next()
+		if r.off() {
+			select {
+			case <-ctx.Done():
+			case <-woken:
+			}
+			continue
+		}
+		if r.Seasons.accounts.Swap(false) {
+			term.AccountsChanged()
+		}
+		if r.Seasons.source.Swap(false) {
+			term.SourceAdded()
+		}
+		r.seams.note("seasons")
+		did, wait, err := term.Next(ctx)
+		if errors.Is(err, keep.ErrNotLeader) || ctx.Err() != nil {
+			report(ctx, err)
+			return
+		}
+		report(ctx, err)
+		if did {
+			failed = 0
+			continue
+		}
+		if err == nil {
+			failed = 0
+		} else if failed < retryTries {
+			wait = min(retryFirst<<failed, retryLast)
+			failed++
+		}
+		var due <-chan time.Time
+		stop := func() bool { return false }
+		if wait > 0 {
+			due, stop = r.armSeasons(wait)
+		}
+		select {
+		case <-ctx.Done():
+		case <-woken:
+			failed = 0
+		case <-over:
+		case <-due:
+		}
+		stop()
+	}
+}
+
+func (r Runner) armSeasons(wait time.Duration) (<-chan time.Time, func() bool) {
+	if r.seams != nil && r.seams.armSeasons != nil {
+		return r.seams.armSeasons(wait)
+	}
+	t := time.NewTimer(wait)
+	return t.C, t.Stop
+}
+
+// leadSeasons starts the loop for a term, if there is one, and returns how to end
+// it: it is over then.
+func (r Runner) leadSeasons(ctx context.Context, store *keep.Store, wake, ended *signal) (stop func()) {
+	if r.Seasons == nil {
+		return func() {}
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	var loop sync.WaitGroup
+	loop.Go(func() { r.seasonLoop(ctx, store, wake, ended) })
+	return func() {
+		cancel()
+		loop.Wait()
+	}
+}

@@ -137,6 +137,8 @@ type harness struct {
 	titles  *keep.Catalogue
 	shows   *Shows // the runner's Shows, when set
 	alerts  *Alerts
+	seasons *Seasons
+	waits   chan time.Duration // how long the loop of the seasons sleeps, when set
 	visits  map[int64]int
 	onIdle  func()
 	onRead  func(n int)   // called with the count after each named call
@@ -360,7 +362,7 @@ func (h *harness) start() {
 	if h.cl != nil {
 		c = h.cl
 	}
-	r := Runner{Store: h.s, Cluster: c, Enabled: func() bool { return !h.off.Load() }, Reconcile: h.rec, AddsOn: h.addsOn, Catalogue: h.titles, Shows: h.shows, Alerts: h.alerts, NewPass: func(*keep.Store) Step {
+	r := Runner{Store: h.s, Cluster: c, Enabled: func() bool { return !h.off.Load() }, Reconcile: h.rec, AddsOn: h.addsOn, Catalogue: h.titles, Shows: h.shows, Seasons: h.seasons, Alerts: h.alerts, NewPass: func(*keep.Store) Step {
 		return stepFunc(func(ctx context.Context, j keep.Job) Result {
 			h.mu.Lock()
 			h.visits[j.ID]++
@@ -371,6 +373,10 @@ func (h *harness) start() {
 	}}
 	r.seams = &seams{
 		now: h.clock.now,
+		armSeasons: func(wait time.Duration) (<-chan time.Time, func() bool) {
+			h.waits <- wait
+			return nil, func() bool { return true }
+		},
 		read: func(name string) {
 			h.mu.Lock()
 			h.reads = append(h.reads, name)

@@ -181,7 +181,8 @@ func (a *App) buildSources(ctx context.Context, cfg config.Config) error {
 			return a.sites.Backend(ix)
 		},
 	})
-	a.indexers.ApplyConfig(a.withAddonIndexers(cfg))
+	sources := a.withAddonIndexers(cfg)
+	a.indexers.ApplyConfig(sources)
 	a.syncVaultSourceNames(ctx, cfg.Indexers)
 	a.closers = append(a.closers, a.indexers.Close)
 	a.indexers.Subscribe(func(ev newznab.Event) {
@@ -195,6 +196,7 @@ func (a *App) buildSources(ctx context.Context, cfg config.Config) error {
 		log.Warn("debrid: installation id unavailable", "err", installErr)
 	}
 	a.initKeep(installID)
+	a.keptSources(sources)
 	var removalNotify func(context.Context, *sql.Tx) error
 	if publisher, ok := a.cluster.(cluster.TxPublisher); ok {
 		removalNotify = func(ctx context.Context, tx *sql.Tx) error {
