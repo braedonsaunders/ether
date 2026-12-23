@@ -3597,6 +3597,7 @@ func (c *Client) fetchNZB(ctx context.Context, r core.Release) ([]byte, bool, er
 		if reserved {
 			c.throttleRecovered(hctx, began)
 		}
+		body = nzb.WithoutHints(body)
 		if err := c.keepPlaybackNZB(ctx, r, body); err != nil {
 			if errors.Is(err, core.ErrNotMediaFile) {
 				return nil, reserved, err
@@ -3674,7 +3675,7 @@ func (c *Client) fetchNZB(ctx context.Context, r core.Release) ([]byte, bool, er
 	if err != nil {
 		return nil, sent, err
 	}
-	nzb, kind, ok, err := unwrapNZB(body, c.maxNZB)
+	doc, kind, ok, err := unwrapNZB(body, c.maxNZB)
 	if err != nil {
 		return nil, true, fmt.Errorf("%w: %w", errNotNZB, err)
 	}
@@ -3689,7 +3690,7 @@ func (c *Client) fetchNZB(ctx context.Context, r core.Release) ([]byte, bool, er
 		}
 		return nil, true, fmt.Errorf("newznab: response for %q is %w: the indexer sent %s", r.Name, errNotNZB, kind)
 	}
-	body = nzb
+	body = nzb.WithoutHints(doc)
 	if err := c.keepPlaybackNZB(ctx, r, body); errors.Is(err, core.ErrNotMediaFile) {
 		return nil, true, err
 	}
