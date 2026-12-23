@@ -7,6 +7,7 @@ import (
 	"math"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -767,35 +768,7 @@ func (e *Engine) finalizeHomeRowsForSituation(ctx context.Context, user *core.Us
 			taste = model.taste
 		}
 	}
-	kept := rows[:0]
-	for _, r := range rows {
-		if r.Kind == KindRecentlyAdded {
-			p := pl.match(r)
-			always := p != nil && p.Status == "always" && p.active(user.ID, hc)
-			curated := curateFeed(r, taste)
-			if curated.Hidden {
-				if !always && len(curated.Items) > 0 {
-					setMinimumDiagnostic(&curated, len(curated.Items), recentlyAddedMinItems)
-					kept = append(kept, curated)
-				}
-				if always {
-					if len(curated.Items) > 0 {
-						curated.Hidden = false
-						curated.HiddenCode = ""
-						curated.HiddenReason = ""
-						curated.Hub.Items = curated.Items
-						kept = append(kept, curated)
-					} else if rowHasItems(r) {
-						kept = append(kept, r)
-					}
-				}
-				continue
-			}
-			r = curated
-			r.Hub.Items = curated.Items
-		}
-		kept = append(kept, r)
-	}
+	kept := curateRecentlyAddedRows(rows, pl, user.ID, hc, taste)
 	rows = e.applyEtherCollections(ctx, pl, user, hc, kept)
 	rows = e.skipHomeUtilityTitles(ctx, user, hc, pl, rows)
 	var arranged []core.HomeRow
@@ -1499,4 +1472,66 @@ func (e *Engine) tvDiscoveryHubs(ctx context.Context, user *core.User, media cor
 		limit = libraryCardWindow
 	}
 	return e.opts.TVDiscoveryRows(ctx, user, hc, limit, rows)
+}
+
+// curateRecentlyAddedRows trims each Recently Added row to what the viewer
+// could plausibly want (curateFeed). A local folders library's row is left
+// alone: its titles are files the owner put there, so the newest of them
+// are the point of the row, whatever their ratings or language.
+func curateRecentlyAddedRows(rows []core.HomeRow, pl *pagePlan, viewer int64, hc core.HubContext, taste *Taste) []core.HomeRow {
+	kept := rows[:0]
+	for _, r := range rows {
+		if r.Kind == KindRecentlyAdded && !pl.localFeed(r) {
+			p := pl.match(r)
+			always := p != nil && p.Status == "always" && p.active(viewer, hc)
+			curated := curateFeed(r, taste)
+			if curated.Hidden {
+				if !always && len(curated.Items) > 0 {
+					setMinimumDiagnostic(&curated, len(curated.Items), recentlyAddedMinItems)
+					kept = append(kept, curated)
+				}
+				if always {
+					if len(curated.Items) > 0 {
+						curated.Hidden = false
+						curated.HiddenCode = ""
+						curated.HiddenReason = ""
+						curated.Hub.Items = curated.Items
+						kept = append(kept, curated)
+					} else if rowHasItems(r) {
+						kept = append(kept, r)
+					}
+				}
+				continue
+			}
+			r = curated
+			r.Hub.Items = curated.Items
+		}
+		kept = append(kept, r)
+	}
+	return kept
+}
+
+// localFeed reports whether a Recently Added row belongs to a local folders
+// library. Matched files carry TMDB rating keys, not KindLocal ones, so
+// curateFeed's per-title exemption misses them; the library tells instead.
+// PMS-style rows name their library in the hub id ("movie.recentlyadded.5",
+// maybe with "@5"), and a section id is its library id.
+func (pl *pagePlan) localFeed(r core.HomeRow) bool {
+	if pl == nil {
+		return false
+	}
+	lib := r.Library
+	if lib == 0 {
+		_, rest, ok := strings.Cut(r.HubID, ".recentlyadded.")
+		if !ok {
+			return false
+		}
+		rest, _, _ = strings.Cut(rest, "@")
+		id, err := strconv.Atoi(rest)
+		if err != nil {
+			return false
+		}
+		lib = core.LibraryID(id)
+	}
+	return pl.libraries[lib].Local
 }

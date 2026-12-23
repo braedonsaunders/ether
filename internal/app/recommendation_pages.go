@@ -96,6 +96,7 @@ func (a *App) loadPageLibraries(ctx context.Context) ([]core.PageLibrary, error)
 			pl.MediaType = lib.MediaType
 			pl.Card = lib.EffectiveCardShape("")
 			pl.Caps = catalogueLibraryCaps(lib.MediaType)
+			pl.Local = lib.FolderOnly()
 		}
 		for _, t := range c.effectiveTabs(ctx, lib) {
 			if t.Kind == core.TabRecommended {

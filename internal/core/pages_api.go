@@ -74,6 +74,9 @@ type PageLibrary struct {
 	// Plugin is the providing plugin's display name ("" for catalogue).
 	Plugin   string `json:"plugin,omitempty"`
 	PluginID string `json:"-"`
+	// Local is set for a local folders library: its titles are the owner's
+	// own files, so its Recently Added is not trimmed to the viewer's taste.
+	Local bool `json:"-"`
 	// Caps are the Cap* values the library has.
 	Caps []string `json:"caps"`
 	// Card is the library's card shape.
