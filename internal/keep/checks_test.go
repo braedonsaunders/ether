@@ -53,9 +53,10 @@ func TestNZBCheckNext(t *testing.T) {
 		"no answer":        {silent(day, 30*time.Minute), silent(time.Hour, time.Hour), silent(time.Hour, 2*time.Hour), silent(2*time.Hour, 4*time.Hour), silent(4*time.Hour, 8*time.Hour), silent(8*time.Hour, 16*time.Hour), silent(day, day), silent(day, day), good, silent(day, 30*time.Minute)},
 		"no answer between two misses": {first, {after: time.Hour, on: "s", status: present, missed: true, due: 30 * time.Minute, whole: true, why: NZBWhyMissing},
 			{after: 30 * time.Minute, result: gone, on: "s", status: lost, missed: true, due: 7 * day, whole: true, why: NZBWhyMissing}},
-		"others are missing too": {trouble(day, 30*time.Minute), trouble(time.Hour, time.Hour), trouble(22*time.Hour, 2*time.Hour),
+		"others are missing too": {trouble(day, 30*time.Minute), trouble(time.Hour, time.Hour), trouble(22*time.Hour, time.Hour), // a day after the first
 			{after: time.Hour, result: troubled, on: "s", status: lost, missed: true, due: 7 * day, whole: true, why: NZBWhyMissing}},
 		"others were missing, and are there now":   {trouble(day, 30*time.Minute), {after: 30 * time.Hour, result: gone, on: "s", status: present, missed: true, due: time.Hour, whole: true, why: NZBWhyMissing}, loss},
+		"trouble at the second look":               {first, {after: time.Hour, result: troubled, on: "s", status: present, missed: true, due: 30 * time.Minute, whole: true, why: NZBWhyTrouble}, {after: 30 * time.Minute, result: gone, on: "s", status: lost, missed: true, due: 7 * day, whole: true, why: NZBWhyMissing}},
 		"trouble that was over begins anew":        {trouble(day, 30*time.Minute), good, trouble(25*time.Hour, 30*time.Minute)},
 		"a missing article on another set":         {first, {after: time.Hour, set: "o", result: gone, on: "s", status: present, missed: true, due: time.Hour, whole: true, why: NZBWhyMissing}, {after: time.Hour, set: "o", result: gone, on: "o", status: lost, missed: true, due: 7 * day, whole: true, why: NZBWhyMissing}},
 		"trouble on another set":                   {trouble(day, 30*time.Minute), {after: 25 * time.Hour, set: "o", result: troubled, on: "s", status: present, due: 30 * time.Minute, whole: true, why: NZBWhyTrouble}},
@@ -63,8 +64,8 @@ func TestNZBCheckNext(t *testing.T) {
 		"no answer on another set":                 {{after: day, set: "o", on: "s", status: present, due: 30 * time.Minute, why: NZBWhySilent}},
 		"not to be proven":                         {{after: day, result: unsure, on: "s", status: present, due: 30 * day, why: NZBWhyUnproven}, good},
 		"not to be proven after a missing article": {first, {after: time.Hour, result: unsure, on: "s", status: present, due: 30 * day, why: NZBWhyUnproven}},
-		"cannot be read": {{after: day, result: unread, on: "s", status: present, due: 30 * time.Minute, why: NZBWhyUnread}, {after: 6 * day, result: unread, on: "s", status: present, due: time.Hour, why: NZBWhyUnread},
-			{after: day, result: unread, on: "s", status: present, missed: true, due: time.Hour, whole: true, why: NZBWhyUnread}, {after: time.Hour, result: unread, on: "s", status: lost, missed: true, due: 7 * day, whole: true, why: NZBWhyUnread}},
+		"cannot be read": {{after: day, result: unread, on: "s", status: present, due: 30 * time.Minute, why: NZBWhyUnread}, {after: 7*day - 20*time.Minute, result: unread, on: "s", status: present, due: 20 * time.Minute, why: NZBWhyUnread},
+			{after: 20 * time.Minute, result: unread, on: "s", status: present, missed: true, due: time.Hour, whole: true, why: NZBWhyUnread}, {after: time.Hour, result: unread, on: "s", status: lost, missed: true, due: 7 * day, whole: true, why: NZBWhyUnread}},
 		"can be read again": {{after: day, result: unread, on: "s", status: present, due: 30 * time.Minute, why: NZBWhyUnread}, silent(day, time.Hour), {after: 6 * day, result: unread, on: "s", status: present, due: 2 * time.Hour, why: NZBWhyUnread}},
 	} {
 		t.Run(name, func(t *testing.T) {

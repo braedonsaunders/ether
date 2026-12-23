@@ -121,11 +121,11 @@ func (s Sources) lookAtNZB(ctx context.Context, c keep.NZBCheck, set string) (r 
 	} else if err != nil {
 		return r, err
 	}
-	decided := c.Status == keep.RouteGone || c.Second(set)
+	lost := c.Status == keep.RouteGone // already: nothing more follows
 	b := keep.Binding{FilePath: c.File, FileSize: c.Size}
 	if !b.Prove(rec, crc, c.Key) {
 		r.Answer, err = s.learnAgain(ctx, c)
-		if err == nil && r.Answer == keep.NZBGone && !decided {
+		if err == nil && r.Answer == keep.NZBGone && !lost {
 			err = s.control(ctx, c, set, &r)
 		}
 		if err != nil || r.Answer != keep.NZBThere {
@@ -145,7 +145,7 @@ func (s Sources) lookAtNZB(ctx context.Context, c keep.NZBCheck, set string) (r 
 		r.Proof = &b
 	}
 	ask := NZBAsk{Member: rec.Layout.Members[slices.IndexFunc(rec.Layout.Members, func(m vault.Member) bool { return m.Name == c.File })],
-		Whole: c.State.Whole || decided || !same, Round: c.State.Round, First: c.State.Article}
+		Whole: c.State.Whole || lost || c.Second(set) || !same, Round: c.State.Round, First: c.State.Article}
 	for {
 		var got NZBAnswer
 		if r.Answer, got, err = s.askNZB(ctx, rec, ask, set); err != nil {
@@ -161,7 +161,7 @@ func (s Sources) lookAtNZB(ctx context.Context, c keep.NZBCheck, set string) (r 
 			ask.First = got.Article
 		}
 	}
-	if r.Answer != keep.NZBGone || decided {
+	if r.Answer != keep.NZBGone || lost {
 		return r, nil
 	}
 	return r, s.control(ctx, c, set, &r)

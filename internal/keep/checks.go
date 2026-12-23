@@ -197,6 +197,12 @@ func (c NZBCheck) next(set string, r NZBResult, now time.Time, spread float64) n
 	past := func(since int64, d time.Duration) bool { return since != 0 && !now.Before(fromMS(since).Add(d)) }
 	wait := func(why string) nzbNext {
 		n.due = now.Add(min(nzbWait<<min(n.state.Waits, 10), nzbWaitMost))
+		// Not past the time from which the answer counts.
+		for since, d := range map[int64]time.Duration{n.state.Trouble: nzbTrouble, n.state.Unread: nzbUnread} {
+			if end := fromMS(since).Add(d); since != 0 && end.After(now) {
+				n.due = earliest(n.due, end)
+			}
+		}
 		n.state.Waits++
 		if n.state.Why = why; c.Status == RouteGone {
 			n.state.Why, n.due = c.State.Why, now.Add(nzbLostAgain)

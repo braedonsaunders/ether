@@ -121,7 +121,8 @@ func TestCheckNZB(t *testing.T) {
 	}
 	run("nobody answers for the others", c, [2]core.CopyResult{missing, missing}, silent, keep.NZBTroubled, true, few...)
 
-	// The second time it is asked for in full at once, and decides alone.
+	// The second time it is asked for in full at once, and that makes the loss: the
+	// others say again whose trouble it is.
 	at := now
 	s.Store.SetDatabaseClock(func(context.Context) (time.Time, error) { return at, nil })
 	check(t, s.Store.WriteNZBCheck(ctx, c, n.set, keep.NZBResult{Answer: keep.NZBGone, Whole: true, Article: article}, 1))
@@ -130,7 +131,11 @@ func TestCheckNZB(t *testing.T) {
 		must(db.(*sql.DB).ExecContext(ctx, `UPDATE keep_routes SET next_due=? WHERE hold_id=(SELECT id FROM keep_holds WHERE release_id=?)`, at.Add(time.Hour).UnixMilli(), fmt.Sprint("o", i)))
 	}
 	second := nextCheck(t, s, n.set)
-	run("missing again", second, [2]core.CopyResult{ok, missing}, missing, keep.NZBGone, true, "a whole first")
+	run("missing again", second, [2]core.CopyResult{ok, missing}, ok, keep.NZBGone, true, few[1:]...)
+	run("missing again, and the others too", second, [2]core.CopyResult{ok, missing}, missing, keep.NZBTroubled, true, few[1:]...)
+	lost := second
+	lost.Status = keep.RouteGone
+	run("lost already", lost, [2]core.CopyResult{ok, missing}, missing, keep.NZBGone, true, "a whole first")
 
 	// On providers it was never found on, what cannot be told has to be asked in full.
 	n.set = "new"

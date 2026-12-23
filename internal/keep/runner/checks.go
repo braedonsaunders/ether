@@ -32,10 +32,10 @@ const (
 // checkLoop looks at one file of a kept NZB after the other until ctx ends, and
 // sleeps until the next one's date or a wake.
 func (r Runner) checkLoop(ctx context.Context, store *keep.Store, wake *signal) {
-	failed := 0
+	failed, broken := 0, nzbFile{}
 	for ctx.Err() == nil {
 		woken := wake.next() // before the read
-		wait, wakes, err := r.checkOne(ctx, store)
+		wait, wakes, err := r.checkOne(ctx, store, &broken)
 		if errors.Is(err, keep.ErrNotLeader) || ctx.Err() != nil {
 			report(ctx, err)
 			return
@@ -64,9 +64,17 @@ func (r Runner) checkLoop(ctx context.Context, store *keep.Store, wake *signal) 
 	}
 }
 
+// nzbFile is a file of a kept NZB.
+type nzbFile struct {
+	hold int64
+	item string
+}
+
 // checkOne looks at the next file if there is one now. wait is how long there is
-// nothing more to do, 0 without an end; wakes says whether a wake ends it.
-func (r Runner) checkOne(ctx context.Context, store *keep.Store) (wait time.Duration, wakes bool, err error) {
+// nothing more to do, 0 without an end; wakes says whether a wake ends it. broken is
+// the file whose look failed the last time: if it does again, that counts as no
+// answer for this file, and the others have their turn.
+func (r Runner) checkOne(ctx context.Context, store *keep.Store, broken *nzbFile) (wait time.Duration, wakes bool, err error) {
 	set := ""
 	if !r.off() {
 		set = r.Checks.Set()
@@ -84,8 +92,14 @@ func (r Runner) checkOne(ctx context.Context, store *keep.Store) (wait time.Dura
 	began := r.seams.clock()
 	found, counts, err := r.Checks.Look(ctx, store, c, set)
 	if err != nil {
-		return 0, false, err
+		file := nzbFile{c.Hold, c.Item}
+		if *broken != file || ctx.Err() != nil {
+			*broken = file
+			return 0, false, err
+		}
+		found, counts = keep.NZBResult{Answer: keep.NZBSilent}, true
 	}
+	*broken = nzbFile{}
 	if !counts {
 		return checkGaveWay, false, nil
 	}

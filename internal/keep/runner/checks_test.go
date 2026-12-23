@@ -57,7 +57,7 @@ func TestCheckLoop(t *testing.T) {
 		if set = ""; off {
 			set = "s"
 		}
-		if wait, wakes, err := r.checkOne(ctx, h.s); wait != 0 || !wakes || err != nil {
+		if wait, wakes, err := r.checkOne(ctx, h.s, &nzbFile{}); wait != 0 || !wakes || err != nil {
 			t.Fatal(wait, wakes, err)
 		}
 	}
@@ -94,12 +94,15 @@ func TestCheckLoop(t *testing.T) {
 	yielded.over <- time.Time{}
 	failed := sleeps(retryFirst, 2)
 	failed.over <- time.Time{}
-	failed = sleeps(2*retryFirst, 3)
+	failed = sleeps(checkRest*took, 3) // twice for the same file: no answer, and the next one's turn
 	broken = nil
 	failed.over <- time.Time{}
+	waits := sleeps(30*time.Minute, 3)
+	h.clock.add(30 * time.Minute)
+	waits.over <- time.Time{}
 	rested := sleeps(checkRest*took, 4)
 	rested.over <- time.Time{}
-	sleeps(time.Hour-4*took, 4)
+	sleeps(30*time.Minute-4*took, 4)
 	set = "other" // asked of both, one after the other
 	wake.poke()
 	rested = sleeps(checkRest*took, 5)
