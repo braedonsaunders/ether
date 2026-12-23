@@ -89,7 +89,7 @@ func (h *household) term() {
 		}
 		return out, nil
 	}
-	h.seasons = &Seasons{Store: h.s, Search: svc.SearchSeasonAuto, Bind: h.bind, AddsOn: func() bool { return h.adds },
+	h.seasons = &Seasons{Store: h.s, Search: svc.SearchSeasonAuto, Bind: h.bind, AddsOn: func() bool { return h.adds }, Takers: func() []string { return []string{"cred"} },
 		Known:      func(context.Context) (bool, error) { return h.known, nil },
 		Searchable: func(context.Context, core.RatingKey) (bool, error) { return true, nil }}
 }
@@ -211,7 +211,20 @@ func (h *household) tryJobs() (n int, err error) {
 		name := h.names[p.Content]
 		k := must(h.s.Get(ctx, j.KeepID))
 		end := ""
+		noRoom := func(until time.Time) error {
+			j.EndSeason(EndNoRoom, until)
+			_, err := h.s.UpdateJob(ctx, j)
+			return err
+		}
 		if _, _, err := h.s.TorrentHold(ctx, p.Content); errors.Is(err, ErrNotFound) {
+			if full, err := h.s.FullAccounts(ctx, []string{"cred"}, h.clock.db); err != nil {
+				return n, err
+			} else if len(full) > 0 {
+				if err := noRoom(full["cred"]); err != nil {
+					return n, err
+				}
+				continue
+			}
 			if end = h.ends(name); end != AttemptUnfit {
 				if j.Adds == 0 {
 					j.Adds++
@@ -249,6 +262,18 @@ func (h *household) tryJobs() (n int, err error) {
 			a.Account = "a"
 		}
 		j.Attempts = append(j.Attempts, a)
+		if end == attemptFull {
+			until := h.clock.db.Add(HeldFor)
+			if err := h.s.WithLeaderTx(ctx, func(tx *sql.Tx) error {
+				return h.s.WithTx(tx).noteFull(ctx, "cred", until, h.clock.db)
+			}); err != nil {
+				return n, err
+			}
+			if err := noRoom(until); err != nil {
+				return n, err
+			}
+			continue
+		}
 		j.EndSeason(EndOf(a, "", h.clock.db))
 		if _, err := h.s.UpdateJob(ctx, j); err != nil {
 			return n, err
@@ -607,7 +632,7 @@ func TestSeasonsChangedBetween(t *testing.T) {
 	for len(h.searches) == 0 {
 		turned(h.seasons.Next(ctx))
 	}
-	st, f, show, err := h.s.lookAtSeason(ctx, season, true)
+	st, f, show, err := h.s.lookAtSeason(ctx, season, true, nil)
 	check(t, err)
 	step := nextStep(f)
 	if step.do != stepLead {
@@ -929,9 +954,9 @@ func TestSeasonsShareLeads(t *testing.T) {
 	}
 }
 
-// Once no account takes anything the household stops sending but for one try in
-// six hours, however long that lasts, and no season stops for good. It goes on
-// when there is room again, at once if the accounts are changed.
+// Once every account is full the household stops sending but for one try in six
+// hours, however long that lasts and whoever leads, and no season stops for good.
+// It goes on when there is room again, at once if the accounts are changed.
 func TestSeasonsNoAccount(t *testing.T) {
 	for _, edited := range []bool{true, false} {
 		t.Run(fmt.Sprintf("edited %t", edited), func(t *testing.T) {
@@ -947,9 +972,11 @@ func TestSeasonsNoAccount(t *testing.T) {
 			for n := int64(1); n <= 10; n++ {
 				shows = append(shows, h.keep(n, 3))
 			}
-			h.days(4, shows...)
+			h.days(2, shows...)
+			h.term()
+			h.days(2, shows...)
 			n := len(h.sent)
-			if n < 5+4 || n > 5+4*4 {
+			if n < 4 || n > 1+4*4 {
 				t.Errorf("sent %d in four days", n)
 			}
 			for n := int64(1); n <= 10; n++ {
@@ -958,7 +985,6 @@ func TestSeasonsNoAccount(t *testing.T) {
 				}
 			}
 			if full = false; edited {
-				h.term()
 				must(h.s.AccountsEdited(t.Context()))
 				h.work()
 			} else {
@@ -977,10 +1003,11 @@ func TestSeasonsThaw(t *testing.T) {
 	full := true
 	h.ends = func(string) string {
 		if full {
-			return "account-full"
+			return "no-account"
 		}
 		return ""
 	}
+	h.offers = func(core.ListedEpisode) string { return "p1.1:2*" }
 	h.keep(1, 3)
 	must(h.db.ExecContext(t.Context(), `INSERT INTO keep_account_freezes(account_fp,frozen_at) VALUES('a',1)`))
 	h.work()

@@ -315,6 +315,14 @@ func (k *keepKnown) left(p Provider, err error, now time.Time) bool {
 	return errors.Is(err, ErrAuth) || t.failed >= keepLeftAfter && errors.Is(err, t.err)
 }
 
+// leftNow is left for what the last read said.
+func (k *keepKnown) leftNow(p Provider, now time.Time) bool {
+	k.mu.Lock()
+	err := k.unread(p, now).err
+	k.mu.Unlock()
+	return err != nil && k.left(p, err, now)
+}
+
 // lastFor is the last reading, for an open add that may use one it did not ask
 // for. It is nil once in keepReadingLife: the add then has the account read,
 // again until a reading succeeds.

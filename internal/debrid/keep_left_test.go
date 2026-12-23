@@ -3,6 +3,7 @@ package debrid
 import (
 	"context"
 	"net/http"
+	"slices"
 	"testing"
 	"time"
 
@@ -12,7 +13,8 @@ import (
 
 // Nobody waits any more for an account after the third reading in a row that
 // failed, or read of its newest page. One good one brings it back. What is
-// known of its items stays usable meanwhile.
+// known of its items stays usable meanwhile. KeepTakers says the same as the
+// matcher's view does.
 func TestKeepAccountIsLeftOut(t *testing.T) {
 	for _, kind := range obsListingKinds {
 		for _, page := range []bool{false, true} { // which of the two fails
@@ -25,7 +27,17 @@ func TestKeepAccountIsLeftOut(t *testing.T) {
 			}
 			t.Run(kind+"/"+name, func(t *testing.T) {
 				a, s := newListed(t, kind, findRow{"88", testHash, "finished"})
-				readInventories(s, t.Context())
+				takes := func(inv KeepInventory) {
+					t.Helper()
+					var want []string
+					if !inv.Left && !inv.NoAdds {
+						want = []string{inv.CredentialFP}
+					}
+					if got := s.KeepTakers(); !slices.Equal(got, want) {
+						t.Errorf("takers %v, left out %t, no adds %t", got, inv.Left, inv.NoAdds)
+					}
+				}
+				takes(readInventories(s, t.Context())[0])
 				after := keepReadingLife
 				if page {
 					after = keepPageLife
@@ -39,11 +51,20 @@ func TestKeepAccountIsLeftOut(t *testing.T) {
 					if inv.Err == nil || inv.Left != (reading >= 3) || len(inv.Items[testHash]) != 1 {
 						t.Errorf("reading %d: left out %t, items %v: %v", reading, inv.Left, inv.Items, inv.Err)
 					}
+					takes(inv)
 					a.clock.add(keepPauseMax)
 				}
 				a.with(func() { a.broken = nil })
-				if inv := readInventories(s, t.Context())[0]; inv.Err != nil || inv.Left {
+				inv := readInventories(s, t.Context())[0]
+				if inv.Err != nil || inv.Left {
 					t.Errorf("a good one: left out %t: %v", inv.Left, inv.Err)
+				}
+				takes(inv)
+				for _, on := range []bool{true, false} {
+					if err := s.SetKeepAdds(on, kind); err != nil {
+						continue // a kind without numbers for Keep stays off
+					}
+					takes(readInventories(s, t.Context())[0])
 				}
 			})
 		}

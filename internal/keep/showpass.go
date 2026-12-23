@@ -38,8 +38,9 @@ const showPassStep = 34
 // ShowStep is the version of Keep's schema a server has to know before shows
 // are looked at beside it: one that does not lists their episodes one by one,
 // and ends a show without them. One that does not know a season's job closes it,
-// and what a season has tried is lost on it.
-const ShowStep = seasonTurnStep
+// what a season has tried is lost on it. One that does not know how a season's job
+// ends without room (EndNoRoom) counts that as a try.
+const ShowStep = roomStep
 
 func init() {
 	// keep_members is the catalogue's list as the last pass saw it, kept or not.

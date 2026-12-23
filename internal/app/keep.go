@@ -61,7 +61,7 @@ func (a *App) initKeep(installID string) {
 		Seasons: &runner.Seasons{Term: func(leader *keep.Store) *keep.Seasons {
 			service, held := *a.keptService(), sources()
 			service.Store, held.Store = leader, leader
-			return &keep.Seasons{Store: leader, Search: service.SearchSeasonAuto, Bind: held.BindEpisodes, Searchable: a.seasonSearchable, AddsOn: addsOn, Known: a.keptShowsKnown}
+			return &keep.Seasons{Store: leader, Search: service.SearchSeasonAuto, Bind: held.BindEpisodes, Searchable: a.seasonSearchable, AddsOn: addsOn, Takers: a.debrid.KeepTakers, Known: a.keptShowsKnown}
 		}, Updates: a.showUpdates},
 	}
 }

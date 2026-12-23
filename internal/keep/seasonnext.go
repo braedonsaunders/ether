@@ -103,7 +103,7 @@ type seasonFacts struct {
 	sends   []seasonSend
 	reads   []seasonRead
 	// Until when there is no lead: rests because too many in a row brought
-	// nothing, paused because no account of the household takes anything, and
+	// nothing, paused because every account that takes adds is full (NoRoom), and
 	// person because the season is left to a person who searched it.
 	rests, paused, person time.Time
 	misses                int // leads in a row that brought no copy
@@ -425,16 +425,14 @@ func (st *seasonState) settle(over map[int64]*Job, now time.Time) {
 		}
 		st.over = true
 		own := j.Kind == JobSeason // else it went with its keep, or is a person's now
-		switch {
-		case own && j.Status == JobDone:
-			st.took = true
+		if own && j.Status == JobDone {
 			return true
-		case own && j.noAccount():
-			st.full = true
-		default:
+		}
+		what, until := j.SeasonEnd()
+		if what != EndNoRoom {
 			st.misses++
 		}
-		switch what, until := j.SeasonEnd(); {
+		switch {
 		case what == EndRelease:
 			st.send(l.Content).Refused = true
 		case what == EndAccount, what == EndNoRoom:
@@ -521,14 +519,4 @@ func (st *seasonState) noteRead(content string, keeps []int64, got map[int64]Fil
 		wait = unclearWaits[t.Unclear]
 	}
 	t.Unclear, t.Again = t.Unclear+1, ms(now.Add(wait))
-}
-
-// noAccount reports that a season's job ended because no account took an add of
-// anything, not only of its release.
-func (j Job) noAccount() bool {
-	if what, _ := j.SeasonEnd(); what == EndNoRoom {
-		return true
-	}
-	a, _ := j.LastAttempt()
-	return a.Outcome == "account-full" || a.Outcome == "no-account"
 }

@@ -331,28 +331,29 @@ func TestSettleLeads(t *testing.T) {
 		job   *Job
 		sends []seasonSend // without Content
 		miss  int
-		full  bool
 	}{
-		{"bound", &Job{Kind: JobSeason, Status: JobDone, Adds: 1}, nil, 0, false},
-		{"a person's", &Job{Kind: JobAdd, Status: JobParked, Adds: 1}, []seasonSend{{Until: week}}, 1, false},
-		{"a person's that sent nothing", &Job{Kind: JobAdd, Status: JobQueued}, nil, 1, false},
-		{"a person's, and over", &Job{Kind: JobAdd, Status: JobFailed, Adds: 1}, []seasonSend{{Until: week}}, 1, false},
-		{"refused", ended(EndRelease, time.Time{}, 1, "refused"), []seasonSend{{Refused: true}}, 1, false},
-		{"stalled", ended(EndAccount, later, 1, attemptStalled), []seasonSend{{Until: ms(later), Account: true}}, 1, false},
-		{"the accounts are full", ended(EndAccount, later, 1, "account-full"), []seasonSend{{Until: ms(later), Account: true}}, 0, true},
-		{"it waited for a day", ended(EndAccount, later, 0, ""), []seasonSend{{Until: ms(later), Account: true}}, 1, false},
-		{"unfit", ended(EndEpisode, time.Time{}, 0, AttemptUnfit), []seasonSend{{Keeps: []int64{1}, KeepsUntil: week}}, 1, false},
-		{"not in it", ended(EndEpisode, time.Time{}, 1, AttemptNoFile), []seasonSend{{Keeps: []int64{1}, KeepsUntil: week}}, 1, false},
-		{"cancelled", &Job{KeepID: 1, Kind: JobSeason, Status: JobCancelled}, nil, 1, false},
-		{"cancelled after it was sent", &Job{KeepID: 1, Kind: JobSeason, Status: JobCancelled, Adds: 1}, []seasonSend{{Until: week}}, 1, false},
-		{"gone", nil, []seasonSend{{Until: week}}, 1, false},
+		{"bound", &Job{Kind: JobSeason, Status: JobDone, Adds: 1}, nil, 0},
+		{"a person's", &Job{Kind: JobAdd, Status: JobParked, Adds: 1}, []seasonSend{{Until: week}}, 1},
+		{"a person's that sent nothing", &Job{Kind: JobAdd, Status: JobQueued}, nil, 1},
+		{"a person's, and over", &Job{Kind: JobAdd, Status: JobFailed, Adds: 1}, []seasonSend{{Until: week}}, 1},
+		{"refused", ended(EndRelease, time.Time{}, 1, "refused"), []seasonSend{{Refused: true}}, 1},
+		{"stalled", ended(EndAccount, later, 1, attemptStalled), []seasonSend{{Until: ms(later), Account: true}}, 1},
+		{"the accounts are full", ended(EndNoRoom, later, 1, "account-full"), []seasonSend{{Until: ms(later), Account: true}}, 0},
+		{"they were full before the send", ended(EndNoRoom, later, 0, ""), []seasonSend{{Until: ms(later), Account: true}}, 0},
+		{"no account there any more", ended(EndAccount, later, 1, "no-account"), []seasonSend{{Until: ms(later), Account: true}}, 1},
+		{"it waited for a day", ended(EndAccount, later, 0, ""), []seasonSend{{Until: ms(later), Account: true}}, 1},
+		{"unfit", ended(EndEpisode, time.Time{}, 0, AttemptUnfit), []seasonSend{{Keeps: []int64{1}, KeepsUntil: week}}, 1},
+		{"not in it", ended(EndEpisode, time.Time{}, 1, AttemptNoFile), []seasonSend{{Keeps: []int64{1}, KeepsUntil: week}}, 1},
+		{"cancelled", &Job{KeepID: 1, Kind: JobSeason, Status: JobCancelled}, nil, 1},
+		{"cancelled after it was sent", &Job{KeepID: 1, Kind: JobSeason, Status: JobCancelled, Adds: 1}, []seasonSend{{Until: week}}, 1},
+		{"gone", nil, []seasonSend{{Until: week}}, 1},
 	} {
 		st := seasonState{leads: []seasonLead{{Job: 7, Content: hashA, Keeps: []int64{1, 2}}, {Job: 8, Content: hashB}}}
 		st.settle(map[int64]*Job{7: tc.job}, now)
 		for i := range tc.sends {
 			tc.sends[i].Content = hashA
 		}
-		if len(st.leads) != 1 || st.leads[0].Job != 8 || fmt.Sprintf("%+v", st.sends) != fmt.Sprintf("%+v", tc.sends) || st.misses != tc.miss || st.full != tc.full {
+		if len(st.leads) != 1 || st.leads[0].Job != 8 || fmt.Sprintf("%+v", st.sends) != fmt.Sprintf("%+v", tc.sends) || st.misses != tc.miss {
 			t.Errorf("%s: %+v; want %+v", tc.name, st, tc.sends)
 		}
 	}

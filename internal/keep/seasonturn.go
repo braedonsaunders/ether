@@ -138,9 +138,7 @@ type seasonState struct {
 	searched time.Time
 	newest   time.Time
 
-	// Of the leads that are over just now: there are some, one says that no
-	// account takes anything, or one has its copy.
-	over, full, took bool
+	over bool // a lead is over just now
 }
 
 const seasonColumns = `show_key,season,COALESCE(look_at,0),marks,waits,leads,sends,reads,known,misses,rests_until,searched_at,newest_at`

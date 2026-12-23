@@ -24,7 +24,10 @@ type Seasons struct {
 	// for (resolver.KeepSeason).
 	Searchable func(ctx context.Context, episode core.RatingKey) (bool, error)
 	AddsOn     func() bool // some account takes an add
-	Sources    func() bool // some source is switched on that can have torrents; nil: yes
+	// Takers are the credentials of the accounts that take adds and can be read,
+	// nil: not known. While they are all full there is no lead (NoRoom).
+	Takers  func() []string
+	Sources func() bool // some source is switched on that can have torrents; nil: yes
 	// Known reports whether every live server knows ShowStep. While one does not,
 	// nothing is done.
 	Known func(context.Context) (bool, error)
@@ -36,7 +39,6 @@ type Seasons struct {
 	begun    bool
 	adds     bool      // as the last turn found it
 	frozen   []string  // the accounts that were
-	paused   time.Time // until then no account takes anything; zero once one did
 	noSearch time.Time // until then no source can be asked
 	served   map[core.RatingKey]int
 	turns    int
@@ -45,10 +47,7 @@ type Seasons struct {
 const (
 	// seasonLeads is how many leads are at work in the household at once.
 	seasonLeads = 5
-	// leadsRest is how long no season gets a lead once one ended because no
-	// account takes anything, or until the accounts are changed, and searchRest
-	// how long none is searched once a search could ask nobody.
-	leadsRest  = HeldFor
+	// searchRest is how long none is searched once a search could ask nobody.
 	searchRest = 10 * time.Minute
 	// freshFor is how long a season with a new episode comes before the others.
 	freshFor = 14 * 24 * time.Hour
@@ -70,7 +69,7 @@ func (t *Seasons) SourceAdded() { t.source = true }
 // until the next one is due, zero for a change (OnChange).
 func (t *Seasons) Next(ctx context.Context) (did bool, wait time.Duration, err error) {
 	s := t.Store
-	if ok, err := s.applied(ctx, "keep", seasonStep, seasonAutoStep, seasonJobStep, seasonTurnStep); err != nil || !ok {
+	if ok, err := s.applied(ctx, "keep", seasonStep, seasonAutoStep, seasonJobStep, seasonTurnStep, roomStep); err != nil || !ok {
 		return false, 0, err
 	}
 	var some bool
@@ -94,7 +93,6 @@ func (t *Seasons) Next(ctx context.Context) (did bool, wait time.Duration, err e
 		if err := s.askAccounts(ctx); err != nil {
 			return false, 0, err
 		}
-		t.paused = time.Time{}
 	}
 	t.frozen = frozen
 	if !t.begun && (t.Sources == nil || t.Sources()) {
@@ -160,11 +158,7 @@ func (t *Seasons) choose(ctx context.Context, now time.Time) (season *seasonKey,
 	if !t.adds {
 		return nil, "", next, nil
 	}
-	most := seasonLeads
-	if !t.paused.IsZero() {
-		most = 1 // it shows whether there is room again
-	}
-	if leads < most {
+	if leads < seasonLeads {
 		if season, err := t.inLine(ctx, leadLineSQL, now); err != nil || season != nil {
 			return season, SeasonWaitsLead, next, err
 		}
@@ -257,7 +251,11 @@ func (s *Store) leading(ctx context.Context, now time.Time) (leads int, ended *s
 // leaves the season as it was.
 func (t *Seasons) look(ctx context.Context, season seasonKey, may string) (done bool, err error) {
 	s := t.Store
-	st, f, show, err := s.lookAtSeason(ctx, season, t.adds)
+	var takers []string
+	if t.Takers != nil {
+		takers = t.Takers()
+	}
+	st, f, show, err := s.lookAtSeason(ctx, season, t.adds, takers)
 	switch {
 	case ctx.Err() != nil:
 		return false, ctx.Err()
@@ -267,13 +265,7 @@ func (t *Seasons) look(ctx context.Context, season seasonKey, may string) (done 
 		later := t.putOff(ctx, season)
 		return later == nil, errors.Join(err, later)
 	}
-	switch {
-	case st.full:
-		t.paused = f.now.Add(leadsRest)
-	case st.took:
-		t.paused = time.Time{}
-	}
-	f.paused, f.sources = t.paused, t.Sources == nil || t.Sources()
+	f.sources = t.Sources == nil || t.Sources()
 	// failed is told of beside what is written, unless the season changed.
 	write := func(at time.Time, waits string, failed error) (bool, error) {
 		st.lookAt, st.waits = at, waits

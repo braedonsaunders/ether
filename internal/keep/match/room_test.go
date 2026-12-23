@@ -625,6 +625,34 @@ func TestPickBesideFullAccount(t *testing.T) {
 	h.took(j, "one")
 }
 
+// The end of a season's search beside a full account: the second one takes none of
+// twelve packs. None of that is a try of the season's, so nothing rests for a week,
+// and once the first has room it gets the best of them.
+func TestSeasonBesideFullAccount(t *testing.T) {
+	for _, sent := range []bool{false, true} {
+		w := newTurning(t, 6, 6)
+		h := newHousehold(t, &w.Sources, "one", "two")
+		w.seasons.Takers = func() []string { return []string{"one cred", "two cred"} }
+		w.found = func(ep int) (rows []core.Release, steps []int) {
+			for i := range 12 {
+				r := packFor(ep, rankedHash(i))
+				r.ID, r.Info.FullSeason, r.Info.Seasons = fmt.Sprint("pack", i), true, []int{1}
+				rows, steps = append(rows, r), append(steps, 12-i)
+			}
+			return rows, steps
+		}
+		h.answer["one"], h.answer["two"] = says(true, core.ErrDownloadLimit), says(sent, core.ErrNotCached)
+		wait := w.turns()
+		if n := len(h.sent); wait != fullFor || !sent && n != 1 || sent && n != 13 {
+			t.Fatalf("sent %t: waits %s, sent %v", sent, wait, h.sent)
+		}
+		h.now, h.answer["one"], h.sent = h.now.Add(fullFor), nil, nil
+		if w.turns(); !slices.Equal(h.sent, []string{"one"}) {
+			t.Errorf("then sent %v", h.sent)
+		}
+	}
+}
+
 // What is known of an account ends with its credential, and an edit of the
 // accounts has everybody look again. A new leader knows it as the last one did.
 func TestFullAccountIsForgotten(t *testing.T) {
@@ -691,4 +719,34 @@ func follow(t *testing.T, s Sources, j keep.Job) keep.Job {
 	}
 	t.Fatalf("no end: %+v", j)
 	return j
+}
+
+// The season's turn with real jobs: the pack goes to the second account when the
+// first is full, with one search. When both are, one job finds it out for the
+// household, and no other is made until the first of them has room.
+func TestSeasonTurnFullAccounts(t *testing.T) {
+	for _, both := range []bool{false, true} {
+		w := newTurning(t, 6, 6)
+		h := newHousehold(t, &w.Sources, "one", "two")
+		w.seasons.Takers = func() []string { return []string{"one cred", "two cred"} }
+		limit := says(true, core.ErrDownloadLimit)
+		if h.answer["one"] = limit; both {
+			h.answer["two"] = limit
+		}
+		wait := w.turns()
+		if !slices.Equal(h.sent, []string{"one", "two"}) || w.searches != 1 {
+			t.Fatalf("both %t: sent %v, %d searches", both, h.sent, w.searches)
+		}
+		if !both {
+			continue
+		}
+		if wait != fullFor {
+			t.Errorf("waits %s", wait)
+		}
+		h.now, h.answer["one"] = h.now.Add(fullFor), nil
+		w.turns()
+		if !slices.Equal(h.sent, []string{"one", "two", "one"}) || w.searches != 1 {
+			t.Errorf("then sent %v, %d searches", h.sent, w.searches)
+		}
+	}
 }

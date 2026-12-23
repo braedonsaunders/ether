@@ -16,7 +16,7 @@ import (
 // database and without a request. The row comes as it is once the leads that are
 // over are settled; writeSeason keeps that. A show that is not kept, or gets
 // nothing by itself, misses nothing.
-func (s *Store) lookAtSeason(ctx context.Context, season seasonKey, adds bool) (st seasonState, f seasonFacts, show showRow, err error) {
+func (s *Store) lookAtSeason(ctx context.Context, season seasonKey, adds bool, takers []string) (st seasonState, f seasonFacts, show showRow, err error) {
 	err = s.snapshot(ctx, func(in *Store) error {
 		if st, err = in.readSeason(ctx, season); err != nil {
 			return err
@@ -25,6 +25,11 @@ func (s *Store) lookAtSeason(ctx context.Context, season seasonKey, adds bool) (
 		if f.now, err = in.DatabaseTime(ctx); err != nil {
 			return err
 		}
+		full, err := in.FullAccounts(ctx, takers, f.now)
+		if err != nil {
+			return err
+		}
+		f.paused = NoRoom(takers, full)
 		if err := in.settleLeads(ctx, &st, f.now); err != nil {
 			return err
 		}

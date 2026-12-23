@@ -58,7 +58,7 @@ func newTurnWorld(t *testing.T, seasons ...int) *turnWorld {
 
 func (w *turnWorld) look(season int) (seasonState, seasonFacts) {
 	w.t.Helper()
-	st, f, _, err := w.s.lookAtSeason(w.t.Context(), seasonKey{w.show.TitleKey, season}, true)
+	st, f, _, err := w.s.lookAtSeason(w.t.Context(), seasonKey{w.show.TitleKey, season}, true, nil)
 	check(w.t, err)
 	return st, f
 }

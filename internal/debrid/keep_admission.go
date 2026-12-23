@@ -191,6 +191,18 @@ func (s *Service) KeepAddsAvailable() bool {
 	return false
 }
 
+// KeepTakers are the credential fingerprints of the accounts that Keep's adds
+// can go to now and that can be read: those the matcher waits for
+// (KeepInventory.NoAdds, Left).
+func (s *Service) KeepTakers() (out []string) {
+	for _, e := range s.active() {
+		if cfg := e.config(); keepPolicies[cfg.Kind].lists && s.keepAdds.enabled(keepClass(cfg.Kind)) && !e.keepKnown().leftNow(e.p, s.now()) {
+			out = append(out, e.accountFP())
+		}
+	}
+	return out
+}
+
 // KeepAddKinds lists the provider kinds whose Keep adds are on, in
 // config.DebridKinds order.
 func (s *Service) KeepAddKinds() []string {
