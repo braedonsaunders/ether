@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -611,5 +612,101 @@ func TestSeasonPacePlan(t *testing.T) {
 	}
 	if want := "keep_season_searches_auto"; !strings.Contains(plan, want) {
 		t.Errorf("plan without %s:\n%s", want, plan)
+	}
+}
+
+// A press and a start in the background that wait for the same row: whichever
+// has it first, the person's search runs and its list stays. The one in the
+// background read the clock before the press did, and does not take that for a
+// search of the future.
+func TestSeasonPressAndAutoAtTheLock(t *testing.T) {
+	for _, first := range []string{"press", "background"} {
+		t.Run(first+" first", func(t *testing.T) {
+			f := newAutoFixture(t)
+			if store.DialectOf(f.db) != store.Postgres {
+				t.Skip("on SQLite writers take turns from their beginning")
+			}
+			auto := &autoFixture{seasonFixture: f.node()}
+			auto.sources(auto.seasonFixture)
+			var clock atomic.Int64
+			for _, s := range []*Store{f.s, auto.s} {
+				s.SetDatabaseClock(func(context.Context) (time.Time, error) { return fromMS(clock.Load()), nil })
+			}
+			at := func(seconds int) { clock.Store(ms(testEpoch.Add(time.Duration(seconds) * time.Second))) }
+
+			ctx, stop := context.WithTimeout(t.Context(), time.Minute)
+			defer stop()
+			// Each search lasts until the other side is through.
+			pressDone, autoDone := make(chan struct{}), make(chan struct{})
+			until := func(done chan struct{}) func() {
+				return func() {
+					select {
+					case <-done:
+					case <-ctx.Done():
+						t.Error("the other did not come through")
+					}
+				}
+			}
+			var pressed SeasonCandidates
+			var searched SeasonSearch
+			var pressErr, autoErr error
+			press := func() {
+				defer close(pressDone)
+				pressed, pressErr = f.svc.SearchSeason(ctx, f.manager, seasonEp(1))
+			}
+			background := func() {
+				defer close(autoDone)
+				searched, autoErr = auto.svc.SearchSeasonAuto(ctx, core.ShowKey(5), 1, missingEps(1, 2))
+			}
+
+			blocker := must(f.db.BeginTx(ctx, nil))
+			defer blocker.Rollback()
+			must(blocker.ExecContext(ctx, `SELECT id FROM keep_titles WHERE id=? FOR UPDATE`, f.kept[1].ID))
+			waiting := func(n int) {
+				t.Helper()
+				for have := 0; have < n; time.Sleep(time.Millisecond) {
+					if err := f.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM pg_stat_activity WHERE datname=current_database() AND cardinality(pg_blocking_pids(pid))>0`).Scan(&have); err != nil {
+						stop()
+						t.Fatalf("%d of %d wait: %v", have, n, err)
+					}
+				}
+			}
+			if first == "press" {
+				f.before = until(autoDone)
+				at(1)
+				go press()
+				waiting(1)
+				at(0)
+				go background()
+			} else {
+				auto.before = until(pressDone)
+				at(0)
+				go background()
+				waiting(1)
+				at(1)
+				go press()
+			}
+			waiting(2)
+			at(2)
+			check(t, blocker.Commit())
+			<-pressDone
+			<-autoDone
+
+			if pressErr != nil || pressed.State != CandidatesReady || f.searched.Load() != 1 {
+				t.Errorf("the press: %+v, %v, %d searches", pressed, pressErr, f.searched.Load())
+			}
+			if autoErr != nil || searched.Started != (first == "background") {
+				t.Errorf("in the background: %+v, %v", searched, autoErr)
+			}
+			if want := testEpoch.Add(time.Second + seasonRest); first == "press" && !searched.NotBefore.Equal(want) {
+				t.Errorf("not before %s, want %s", searched.NotBefore, want)
+			}
+			if l := f.read(1); !reflect.DeepEqual(l, pressed) {
+				t.Errorf("then %+v\nwant %+v", l, pressed)
+			}
+			if w := f.wait(2); w.Searches != 1 || w.Tries != 0 {
+				t.Errorf("counted %+v", w)
+			}
+		})
 	}
 }
