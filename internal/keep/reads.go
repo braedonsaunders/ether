@@ -365,6 +365,19 @@ const (
 	markGone      = "misses=2,status='gone',gone_at=?"
 )
 
+// readWriteSQL sets what a reading says of n routes, named by provider, hold
+// and item. Each database gets the form that finds them quickly while its
+// statistics are behind, as after many titles were just kept: in the other
+// one it compares every copy of the account with every name.
+func readWriteSQL(d store.Dialect, set string, n int) string {
+	names := `(VALUES ` + strings.TrimSuffix(strings.Repeat("(?,CAST(? AS BIGINT),?),", n), ",") + `)`
+	where := ` WHERE (provider_id,hold_id,item_id) IN ` + names
+	if d == store.Postgres {
+		where = ` FROM ` + names + ` v WHERE provider_id=v.column1 AND hold_id=v.column2 AND item_id=v.column3`
+	}
+	return `UPDATE keep_routes SET ` + set + `,updated_at=?` + where + ` AND account_fp=? AND next_due>0 AND updated_at<?`
+}
+
 func (s *Store) applyRead(ctx context.Context, a ReadStart, c readChanges, now time.Time, complete bool) (bool, error) {
 	// An outage blocks every second miss. Record it once, on the first
 	// reading that misses a copy in it: the provider can come back in
@@ -404,15 +417,12 @@ func (s *Store) applyRead(ctx context.Context, a ReadStart, c readChanges, now t
 	}
 	write := func(group []readRoute, set string, args ...any) error {
 		for batch := range store.Chunks(group, 300) {
-			keys := strings.TrimSuffix(strings.Repeat("(?,CAST(? AS BIGINT),?),", len(batch)), ",")
-			query := `UPDATE keep_routes SET ` + set + `,updated_at=?
- WHERE account_fp=? AND next_due>0 AND updated_at<?
- AND (provider_id,hold_id,item_id) IN (VALUES ` + keys + ")"
-			values := append(args, ms(now), a.fp, ms(a.at))
+			values := append(args, ms(now))
 			for _, r := range batch {
 				values = append(values, r.provider, r.hold, r.id)
 			}
-			if _, err := s.db.ExecContext(ctx, query, values...); err != nil {
+			values = append(values, a.fp, ms(a.at))
+			if _, err := s.db.ExecContext(ctx, readWriteSQL(store.DialectOf(s.pool), set, len(batch)), values...); err != nil {
 				return err
 			}
 		}

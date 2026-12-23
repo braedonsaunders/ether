@@ -496,6 +496,43 @@ func TestObservationPlans(t *testing.T) {
 	}
 }
 
+// The write of a reading compares no copy with every name of a group, also
+// while the statistics know nothing of the copies: many titles were just
+// kept.
+func TestObservationWritePlan(t *testing.T) {
+	ctx := t.Context()
+	s, db, _ := newTestStore(t)
+	trackedCopy(t, s, 1, "p", "a", "1")
+	pg := store.DialectOf(db) == store.Postgres
+	if pg {
+		must(db.ExecContext(ctx, `ALTER TABLE keep_routes SET (autovacuum_enabled=false)`))
+	}
+	must(db.ExecContext(ctx, `ANALYZE keep_routes`))
+	must(db.ExecContext(ctx, `WITH RECURSIVE n(i) AS (SELECT 2 UNION ALL SELECT i+1 FROM n WHERE i<10000)
+ INSERT INTO keep_holds(id,protocol,content_key,created_at) SELECT i+100,'torrent','content'||CAST(i AS TEXT),1 FROM n`))
+	must(db.ExecContext(ctx, `INSERT INTO keep_routes(hold_id,provider_id,account_fp,item_id,status,origin,updated_at,next_due)
+ SELECT id,'p','a','item'||CAST(id AS TEXT),'present','matched',1,1 FROM keep_holds WHERE id>100`))
+	const n = 300
+	args := []any{2}
+	for i := range n {
+		args = append(args, "p", 102+i, fmt.Sprint("item", 102+i))
+	}
+	query := readWriteSQL(store.DialectOf(db), "misses=0,first_miss_at=NULL", n)
+	args = append(args, "a", 2)
+	plans := map[string]string{"custom": explain(t, db, query, args)}
+	if pg {
+		plans["generic"] = genericPlan(t, db, query)
+	}
+	for mode, plan := range plans {
+		if strings.Contains(plan, "Join Filter") || !pg && !strings.Contains(plan, "LIST SUBQUERY") {
+			t.Errorf("%s: every copy is compared with every name:\n%s", mode, plan)
+		}
+	}
+	if got := must(changedRows(db.ExecContext(ctx, query, args...))); got != n {
+		t.Errorf("%d copies written, want %d", got, n)
+	}
+}
+
 func TestObservationChangeDuringRead(t *testing.T) {
 	for _, event := range []string{"rotation", "unkeep", "refresh", "leadership", "reload", "reload during lookup", "partial"} {
 		t.Run(event, func(t *testing.T) {
