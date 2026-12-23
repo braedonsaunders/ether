@@ -33,61 +33,125 @@ func continueIdentity(ctx context.Context, db ancestryReader, key core.RatingKey
 // keeps its resume state. The removal of each in-progress movie or episode
 // it covers is journaled for account sync in the same transaction.
 func (s *State) HideContinue(ctx context.Context, uid int64, key core.RatingKey) error {
-	return s.hideContinue(ctx, uid, key, false)
+	_, err := s.hideContinue(ctx, uid, key, false, nil)
+	return err
+}
+
+// DismissContinue is HideContinue for a card the viewer may have been looking
+// at for a while. It reports false and removes nothing when the title, or
+// another episode of its show, has been watched since the card was drawn. The
+// check and the removal share one transaction, after accepted progress.
+func (s *State) DismissContinue(ctx context.Context, uid int64, key core.RatingKey, card core.ContinueCard) (bool, error) {
+	return s.hideContinue(ctx, uid, key, false, &card)
 }
 
 // HideContinueAccount is HideContinue for a removal read from the viewer's
 // account: it is not journaled, so it is never sent back.
 func (s *State) HideContinueAccount(ctx context.Context, uid int64, key core.RatingKey) error {
-	return s.hideContinue(ctx, uid, key, true)
+	_, err := s.hideContinue(ctx, uid, key, true, nil)
+	return err
 }
 
-func (s *State) hideContinue(ctx context.Context, uid int64, key core.RatingKey, account bool) error {
+func (s *State) hideContinue(ctx context.Context, uid int64, key core.RatingKey, account bool, card *core.ContinueCard) (bool, error) {
 	reopen, err := s.FenceViewerWrites(ctx, uid, 0)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer reopen(false)
 	if err := s.lockWrites(ctx); err != nil {
-		return err
+		return false, err
 	}
 	defer s.unlockWrites()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer tx.Rollback()
+	identity, err := continueIdentity(ctx, tx, key)
+	if err != nil {
+		return false, err
+	}
+	if card != nil {
+		stale, err := continueCardStale(ctx, tx, uid, key, identity, *card)
+		if err != nil || stale {
+			return false, err
+		}
+	}
 	cur, err := loadTx(ctx, tx, uid, key)
 	if err != nil {
-		return err
+		return false, err
 	}
 	now := s.now().UTC()
 	cur.ws.UpdatedAt = now
 	if err := saveTx(ctx, tx, uid, cur); err != nil {
-		return err
-	}
-	identity, err := continueIdentity(ctx, tx, key)
-	if err != nil {
-		return err
+		return false, err
 	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO state_continue_hidden(user_id,item_key,hidden_at) VALUES(?,?,?)
 		ON CONFLICT(user_id,item_key) DO UPDATE SET hidden_at=excluded.hidden_at`, uid, identity, now.UnixNano()); err != nil {
-		return err
+		return false, err
 	}
 	if !account {
 		evs, err := continueRemovals(ctx, tx, uid, identity, now)
 		if err != nil {
-			return err
+			return false, err
 		}
 		if err := s.journalEvents(ctx, tx, evs, false); err != nil {
-			return err
+			return false, err
 		}
 	}
 	if err := tx.Commit(); err != nil {
-		return err
+		return false, err
 	}
 	s.gen.Add(1)
-	return nil
+	return true, nil
+}
+
+// continueCardStale reports whether the viewer watched the card's title, or
+// another episode of its show, after the card was drawn. An in-progress card
+// carries the time of its resume point. A Next Up card has no time, but it
+// always follows the show's latest viewing: it is stale once that viewing is
+// unfinished or has reached the card's episode.
+func continueCardStale(ctx context.Context, tx *sql.Tx, uid int64, key, identity core.RatingKey, card core.ContinueCard) (bool, error) {
+	lo, hi := identity, identity+1
+	if identity.Kind() == core.KindShow {
+		lo, hi = 0, 0
+		if !identity.Allocated() {
+			lo, hi = core.EpisodeKey(identity.TMDB(), 0, 0), core.EpisodeKey(identity.TMDB()+1, 0, 0)
+		}
+	}
+	var latest core.RatingKey
+	var offset, viewed int64
+	err := tx.QueryRowContext(ctx, `SELECT rating_key,view_offset_ns,last_viewed_at FROM (
+		SELECT rating_key,view_offset_ns,last_viewed_at FROM state_watch
+		WHERE user_id=? AND rating_key>=? AND rating_key<? AND last_viewed_at>0
+		UNION ALL SELECT w.rating_key,w.view_offset_ns,w.last_viewed_at FROM catalog_allocated_child a JOIN state_watch w ON w.rating_key=a.key
+		WHERE a.show_key=? AND a.kind=4 AND w.user_id=? AND w.last_viewed_at>0) AS viewings
+		ORDER BY last_viewed_at DESC,rating_key DESC LIMIT 1`, uid, lo, hi, identity, uid).Scan(&latest, &offset, &viewed)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if !card.ProgressAt.IsZero() {
+		// Clients carry the time in milliseconds.
+		return unixTime(viewed).Truncate(time.Millisecond).After(card.ProgressAt), nil
+	}
+	if offset > 0 || latest == key {
+		return true, nil
+	}
+	if key.Kind() != core.KindEpisode || latest.Kind() != core.KindEpisode {
+		return false, nil
+	}
+	_, _, season, episode, err := store.ChildCoordinates(ctx, tx, key)
+	if err != nil {
+		return false, err
+	}
+	_, _, latestSeason, latestEpisode, err := store.ChildCoordinates(ctx, tx, latest)
+	if err != nil {
+		return false, err
+	}
+	return latestSeason > season || latestSeason == season && latestEpisode >= episode, nil
 }
 
 // continueRemovals lists the in-progress titles a removal covers: the movie

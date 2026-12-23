@@ -673,6 +673,14 @@ type WatchStatus struct {
 	UpdatedAt       time.Time        `json:"updatedAt"`
 }
 
+// ContinueCard is what a client saw on the Continue Watching or Next Up card
+// it asks to remove.
+type ContinueCard struct {
+	// ProgressAt is the time of the card's resume point; zero for a Next Up
+	// card, whose episode has not been started.
+	ProgressAt time.Time
+}
+
 type HistoryEntry struct {
 	Snapshot  *Title    `json:"snapshot,omitempty"`
 	ID        int64     `json:"id"`

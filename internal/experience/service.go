@@ -293,6 +293,7 @@ type ServiceDeps struct {
 	WatchlistMembership     func(context.Context, *core.User, core.RatingKey) (frontend.Membership, error)
 	SetWatchlistSource      func(context.Context, *core.User, core.RatingKey, bool) error
 	RemoveContinue          func(context.Context, *core.User, core.RatingKey) error
+	DismissContinue         func(context.Context, *core.User, core.RatingKey, core.ContinueCard) (bool, error)
 	CanFavoriteEntity       func(context.Context, *core.User, frontend.FavoriteRef) bool
 	SetEntityFavoriteSource func(context.Context, *core.User, frontend.FavoriteRef, bool) error
 	EntityFavoritesSource   func(context.Context, *core.User, []frontend.FavoriteRef) (map[frontend.FavoriteRef]bool, error)
@@ -4148,6 +4149,22 @@ func (s *Service) RemoveFromContinue(ctx context.Context, v *core.Viewer, k core
 		}
 		return core.ErrNotFound
 	})
+}
+
+var _ frontend.ContinueDismisser = (*Service)(nil)
+
+func (s *Service) DismissContinue(ctx context.Context, v *core.Viewer, k core.RatingKey, card core.ContinueCard) (bool, error) {
+	ctx = state.WithOrigin(ctx, state.Origin{Surface: s.d.Protocol})
+	removed := false
+	err := s.mutate(ctx, v, k, func(u *core.User, k core.RatingKey) error {
+		if s.d.DismissContinue == nil {
+			return core.ErrNotAvailable
+		}
+		var err error
+		removed, err = s.d.DismissContinue(ctx, u, k, card)
+		return err
+	})
+	return removed, err
 }
 
 func (s *Service) LibraryGUIDs() frontend.LibraryGUIDs {
