@@ -17,8 +17,8 @@ const listsATurn = 64
 // next is Lists.Depart or Lists.Next.
 // woken is closed by a wake since the turn began: what a person did comes first, but
 // for one piece, so that lists have their turn however often somebody does something.
-// A piece that failed is put off and only told of. It returns how much it did and
-// how long until there is more, zero for a change.
+// A piece that failed is put off and only told of. It returns how much it did, but for
+// readings with nothing new, and how long until there is more, zero for a change.
 func (w worker) listsTurn(ctx context.Context, woken <-chan struct{}, next func(context.Context) (bool, time.Duration, error)) (progress int, wait time.Duration, err error) {
 	for i := range listsATurn {
 		select {
@@ -41,7 +41,9 @@ func (w worker) listsTurn(ctx context.Context, woken <-chan struct{}, next func(
 			return progress, wait, err
 		}
 		report(ctx, err)
-		progress++
+		if !w.lists.Quiet() {
+			progress++
+		}
 	}
 	return progress, time.Millisecond, nil
 }

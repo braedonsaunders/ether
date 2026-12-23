@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -18,37 +19,26 @@ import (
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
-var listStates = []ListState{"", ListNew, ListBeyond, ListWaiting, ListAsking, ListKept, ListLeaving, ListLeft, ListStopped}
+var listStates = []ListState{"", ListBeyond, ListWaiting, ListAsking, ListKept, ListLeaving, ListLeft, ListStopped}
 
 // Every state of a title with every fact.
 func TestNextListed(t *testing.T) {
-	whole := listFacts{whole: true, admits: true}
-	on := whole
-	on.on, on.counts = true, true
-	beyond := whole
-	beyond.on = true
-	grown, first, beyondGrown, off, beyondLeft := on, on, beyond, whole, beyond
-	grown.asks, beyondGrown.asks = true, true
-	first.imports = true
-	off.left, beyondLeft.left = true, true
-	part := listFacts{on: true, counts: true}
-	partOfFirst := listFacts{on: true, counts: true, admits: true, imports: true}
 	for _, c := range []struct {
 		name string
 		f    listFacts
 		want map[ListState]ListState // of the states that change
 	}{
-		{"on it", on, map[ListState]ListState{"": ListWaiting, ListNew: ListWaiting, ListBeyond: ListWaiting, ListLeaving: ListKept, ListLeft: ListWaiting}},
-		{"on it, which grew suddenly", grown, map[ListState]ListState{"": ListAsking, ListNew: ListAsking, ListBeyond: ListWaiting, ListLeaving: ListKept, ListLeft: ListWaiting}},
-		{"on it, all of which was confirmed", first, map[ListState]ListState{"": ListWaiting, ListNew: ListWaiting, ListBeyond: ListWaiting, ListAsking: ListWaiting, ListLeaving: ListKept, ListLeft: ListWaiting}},
-		{"not among the first ones", beyond, map[ListState]ListState{"": ListBeyond, ListNew: ListBeyond, ListWaiting: ListBeyond, ListKept: ListLeaving}},
-		{"not among the first ones of one that grew suddenly", beyondGrown, map[ListState]ListState{"": ListAsking, ListNew: ListAsking, ListWaiting: ListBeyond, ListKept: ListLeaving}},
-		{"not among the first ones, and had left before", beyondLeft, map[ListState]ListState{"": ListLeft, ListNew: ListLeft, ListBeyond: ListLeft, ListWaiting: ListLeft, ListKept: ListLeaving}},
-		{"gone", whole, map[ListState]ListState{ListNew: "", ListBeyond: "", ListWaiting: "", ListAsking: "", ListKept: ListLeaving}},
-		{"gone, and had left before", off, map[ListState]ListState{ListNew: ListLeft, ListBeyond: ListLeft, ListWaiting: ListLeft, ListAsking: ListLeft, ListKept: ListLeaving}},
-		{"in a part", part, map[ListState]ListState{"": ListNew}},
-		{"in a part of the first import", partOfFirst, map[ListState]ListState{"": ListWaiting, ListNew: ListWaiting, ListBeyond: ListWaiting, ListAsking: ListWaiting, ListLeaving: ListKept, ListLeft: ListWaiting}},
-		{"not in a part", listFacts{}, nil},
+		{"on it", listFacts{on: true, counts: true}, map[ListState]ListState{"": ListWaiting, ListBeyond: ListWaiting, ListLeaving: ListKept, ListLeft: ListWaiting}},
+		{"on it, which grew suddenly", listFacts{on: true, counts: true, asks: true}, map[ListState]ListState{"": ListAsking, ListBeyond: ListWaiting, ListLeaving: ListKept, ListLeft: ListWaiting}},
+		{"on it, all of which was confirmed", listFacts{on: true, counts: true, asks: true, imports: true}, map[ListState]ListState{"": ListWaiting, ListBeyond: ListWaiting, ListAsking: ListWaiting, ListLeaving: ListKept, ListLeft: ListWaiting}},
+		{"not among the first ones", listFacts{on: true}, map[ListState]ListState{"": ListBeyond, ListWaiting: ListBeyond}},
+		{"not among them for good", listFacts{on: true, gone: true}, map[ListState]ListState{"": ListBeyond, ListWaiting: ListBeyond, ListKept: ListLeaving}},
+		{"not among the first ones of one that grew suddenly", listFacts{on: true, asks: true}, map[ListState]ListState{"": ListAsking, ListWaiting: ListBeyond}},
+		{"not among the first ones, and had left before", listFacts{on: true, left: true}, map[ListState]ListState{"": ListLeft, ListBeyond: ListLeft, ListWaiting: ListLeft}},
+		{"missing", listFacts{}, map[ListState]ListState{ListWaiting: ListBeyond}},
+		{"missing, and had left before", listFacts{left: true}, map[ListState]ListState{ListBeyond: ListLeft, ListWaiting: ListLeft}},
+		{"gone", listFacts{gone: true}, map[ListState]ListState{ListBeyond: "", ListWaiting: "", ListAsking: "", ListKept: ListLeaving}},
+		{"gone, and had left before", listFacts{gone: true, left: true}, map[ListState]ListState{ListBeyond: ListLeft, ListWaiting: ListLeft, ListAsking: ListLeft, ListKept: ListLeaving}},
 	} {
 		for _, state := range listStates {
 			want, changes := c.want[state]
@@ -82,23 +72,25 @@ func TestNextListed(t *testing.T) {
 		}
 	}
 	for _, state := range listStates {
-		for n := range 1 << 10 {
+		for n := range 1 << 9 {
 			bit := func(i int) bool { return n>>i&1 == 1 }
-			f := listFacts{state: state, on: bit(0), counts: bit(1), whole: bit(2), admits: bit(3), imports: bit(4), asks: bit(5), left: bit(6), locked: bit(7), others: bit(8), stays: bit(9)}
+			f := listFacts{state: state, on: bit(0), counts: bit(1), gone: bit(2), imports: bit(3), asks: bit(4), left: bit(5), locked: bit(6), others: bit(7), stays: bit(8)}
 			next, move := nextListed(f)
 			name := fmt.Sprintf("%+v: %q, %d", f, next, move)
 			switch {
 			case state == ListStopped && (next != ListStopped || move != listNothing):
 				t.Error("what a person stopped moved:", name)
-			case state != ListStopped && !f.locked && !f.whole && !f.on && (next != state || move != listNothing):
-				t.Error("a part of a list let something go:", name)
+			case state != "" && state != ListStopped && !f.locked && !f.gone && (next == "" || next == ListLeaving && state != ListLeaving):
+				t.Error("what is not gone went:", name)
+			case !f.locked && !(f.on && f.counts) && next == ListWaiting:
+				t.Error("one that is missing is begun:", name)
 			case !f.locked && move != listNothing:
 				t.Error("a keep was changed without looking:", name)
 			case move == listRelease && f.stays && !f.others:
 				t.Error("something held went:", name)
 			case !f.locked && (state == ListKept || state == ListLeaving) && next != ListKept && next != ListLeaving:
 				t.Error("a keep was forgotten:", name)
-			case !f.locked && f.whole && !f.on && f.left && state != ListKept && state != ListLeaving && state != ListStopped && next != ListLeft:
+			case !f.locked && f.gone && !f.on && f.left && state != ListKept && state != ListLeaving && state != ListStopped && next != ListLeft:
 				t.Error("what is held of it was forgotten:", name)
 			}
 		}
@@ -123,11 +115,26 @@ type listsWorld struct {
 	feeder *Lists
 	list   List
 	has    []core.RatingKey
-	part   bool // the source answers in part
+	// stamp is that of its readings. Without one it is a list of nobody else's (own),
+	// and what a reading misses has been missing for long (overdue).
+	stamp  ListStamp
 	failed error
 	addsOn bool
 	noName map[core.RatingKey]bool
 	second []core.RatingKey // what the source of a second list has, "b:1"
+}
+
+var ownReadings atomic.Int64
+
+// own is a reading of a list with no source outside: every one of them is new.
+func own(titles ...core.RatingKey) ListReading {
+	return ListReading{Titles: titles, Stamp: ListStamp{"ether": fmt.Sprint(ownReadings.Add(1))}, Settled: true}
+}
+
+// overdue has the next new reading be the last that it takes for what it misses.
+func (w *listsWorld) overdue() {
+	w.t.Helper()
+	w.exec(`UPDATE keep_list_titles SET missed=?,missed_at=? WHERE state NOT IN ('leaving','left','stopped')`, listGoneReadings-1, ms(w.clock.db.Add(-listGoneAfter)))
 }
 
 func newListsWorld(t *testing.T, c ListChoice, has ...core.RatingKey) *listsWorld {
@@ -147,9 +154,12 @@ func newListsWorld(t *testing.T, c ListChoice, has ...core.RatingKey) *listsWorl
 	w.feeder = &Lists{Store: s, Profile: w.svc.ProfileFor, AddsOn: func() bool { return w.addsOn },
 		Read: func(_ context.Context, source string) (ListReading, error) {
 			if source == "b:1" {
-				return ListReading{Titles: w.second, Complete: true}, nil
+				return own(w.second...), nil
 			}
-			return ListReading{Titles: w.has, Complete: !w.part}, w.failed
+			if w.stamp == nil {
+				return own(w.has...), w.failed
+			}
+			return ListReading{Titles: w.has, Stamp: w.stamp}, w.failed
 		}}
 	c.Source = "a:1"
 	w.list = must(w.svc.SwitchOnList(t.Context(), keeper, c))
@@ -169,8 +179,7 @@ func (w *listsWorld) feed() (n int) {
 	}
 }
 
-// other is the one title of a list that has none of a test's: a list without any
-// is not believed.
+// other is the one title of a list that has none of a test's.
 var other = core.MovieKey(99999)
 
 // read has the list read again, and all that follows done.
@@ -178,6 +187,9 @@ func (w *listsWorld) read(has ...core.RatingKey) {
 	w.t.Helper()
 	if w.has = has; len(has) == 0 {
 		w.has = []core.RatingKey{other}
+	}
+	if w.stamp == nil {
+		w.overdue()
 	}
 	check(w.t, w.s.LookAtList(w.t.Context(), "a:1"))
 	w.feed()
@@ -283,7 +295,7 @@ func TestListImport(t *testing.T) {
 		}
 	}
 	l := must(w.svc.Lists(t.Context(), keeper))[0]
-	if l.Titles[ListKept] != len(has) || l.Had != len(has) || l.CompleteAt.IsZero() {
+	if l.Titles[ListKept] != len(has) || l.Had != len(has) || l.SettledAt.IsZero() {
 		t.Errorf("%+v", l)
 	}
 }
@@ -482,6 +494,18 @@ func TestListWithoutProfile(t *testing.T) {
 	if _, wait, err := w.feeder.Next(ctx); err != nil || wait != listProfileRetry {
 		t.Error(wait, err)
 	}
+	// With nothing that waits for one there is nothing the matter.
+	w.exec(`UPDATE keep_list_titles SET state='stopped'`)
+	w.read(films(1, 10)...)
+	if l := must(w.svc.Lists(ctx, keeper))[0]; l.Trouble != ListFine {
+		t.Errorf("nothing waits: %+v", l)
+	}
+	w.exec(`UPDATE keep_list_titles SET state='waiting'`)
+	w.exec(`UPDATE keep_lists SET trouble=?`, ListNoProfile)
+	w.read(films(1, 10)...)
+	if l := must(w.svc.Lists(ctx, keeper))[0]; l.Trouble != ListNoProfile {
+		t.Errorf("ten wait: %+v", l)
+	}
 	profile = "HD"
 	w.clock.db = w.clock.db.Add(listProfileRetry + time.Second)
 	w.feed()
@@ -509,10 +533,12 @@ func TestListLeaves(t *testing.T) {
 	all := map[core.RatingKey]ListState{never: ListKept, held: ListKept, both: ListKept, show: ListKept, empty: ListKept}
 	w.is("at first", all)
 
-	w.part = true
+	w.stamp = ListStamp{"a": "1"}
 	w.read()
-	w.is("a part of the list, with nothing in it", all)
-	w.part = false
+	w.is("missing for the first time", all)
+	w.stamp = nil
+	w.read()
+	w.is("from other sources, for the first time", all)
 	w.failed = errors.New("away")
 	check(t, w.s.LookAtList(ctx, "a:1"))
 	_, _, _ = w.feeder.Next(ctx)
@@ -520,7 +546,7 @@ func TestListLeaves(t *testing.T) {
 	w.is("a reading that failed", all)
 
 	w.read()
-	w.is("an empty list", map[core.RatingKey]ListState{held: ListLeft, show: ListLeft})
+	w.is("gone", map[core.RatingKey]ListState{held: ListLeft, show: ListLeft})
 	if _, ok := w.keep(never); ok {
 		t.Error("a film without a copy stays")
 	}
@@ -738,38 +764,34 @@ func (w *listsWorld) now() List {
 	return must(w.svc.Lists(w.t.Context(), keeper))[0]
 }
 
-// Only whole readings decide. The first import asks nothing, in however many
-// readings it comes; what is new later waits for a whole one, and for a yes if there
-// is much of it since the last.
+// All that turns up before the sources were read anew was there from the beginning, and
+// nobody is asked about it; what is new later waits for a yes if there is much of it.
 func TestListGrowth(t *testing.T) {
 	ctx := t.Context()
 	first := films(1, 40)
 	w := newListsWorld(t, ListChoice{}, first[:10]...)
-	w.part = true
+	w.stamp = ListStamp{"a": "1"}
 	w.feed()
-	w.read(first...) // the rest of the import
-	if n := w.now().Titles; n[ListKept]+n[ListWaiting] != 40 {
-		t.Fatal("a part brings in the first import:", n)
+	w.read(first...) // the others were not matched yet
+	w.stamp = ListStamp{"a": "2", "b": "1"}
+	w.read(append(films(50, 30), first...)...) // nor was another source there
+	if l := w.now(); l.Titles[ListKept]+l.Titles[ListWaiting] != 70 || !l.SettledAt.IsZero() {
+		t.Fatalf("the beginning: %+v", l)
 	}
-	w.part = false
+	w.stamp = ListStamp{"a": "3", "b": "2"}
+	first = append(films(50, 30), first...)
 	w.read(first...)
+	if w.now().SettledAt.IsZero() {
+		t.Fatal("not settled")
+	}
 	w.read(append(films(100, 20), first...)...)
-	if n := w.now().Titles; n[ListAsking] != 0 || n[ListKept]+n[ListWaiting] != 60 {
-		t.Fatal("20 more:", n)
+	if n := w.now().Titles; n[ListAsking] != 0 || n[ListKept]+n[ListWaiting] != 90 {
+		t.Fatal("20 more, by the same stamp:", n)
 	}
-	// Two different parts of 15 each: shown, and kept by neither.
-	has := append(films(100, 20), first...)
-	w.part = true
-	w.read(append(films(200, 15), has...)...)
-	w.read(append(films(215, 15), has...)...)
-	if n := w.now().Titles; n[ListNew] != 30 || n[ListAsking] != 0 {
-		t.Fatal("two parts:", n)
-	}
-	w.part = false
-	has = append(films(200, 30), has...)
+	has := append(append(films(200, 30), films(100, 20)...), first...)
 	w.read(has...)
-	if n := w.now().Titles; n[ListAsking] != 30 || n[ListNew] != 0 {
-		t.Fatal("the whole:", n)
+	if n := w.now().Titles; n[ListAsking] != 30 {
+		t.Fatal("30 more:", n)
 	}
 	before := w.now()
 	w.read(append(films(300, 40), has...)...)
@@ -796,19 +818,192 @@ func TestListGrowth(t *testing.T) {
 	}
 }
 
+// The first build of a list can be stored while most of its titles are still being
+// matched. The next one, which has them, belongs to the beginning; what the third one
+// adds does not.
+func TestListBeginning(t *testing.T) {
+	w := newListsWorld(t, ListChoice{}, films(1, 100)...)
+	for i, step := range []struct{ titles, asking int }{{100, 0}, {500, 0}, {700, 200}} {
+		w.stamp = ListStamp{"a": fmt.Sprint(i)}
+		w.read(films(1, step.titles)...)
+		if n := w.now().Titles; n[ListAsking] != step.asking || n[ListKept]+n[ListWaiting] != step.titles-step.asking {
+			t.Errorf("%d titles: %v", step.titles, n)
+		}
+	}
+}
+
+// Beside the last new reading's stamp another one is new, says nothing more of what is
+// missing, or is a beginning.
+func TestListStamp(t *testing.T) {
+	for _, c := range []struct {
+		last, now ListStamp
+		want      listNews
+	}{
+		{nil, ListStamp{"a": "1"}, listOthers},
+		{nil, nil, listOthers},
+		{ListStamp{"a": "1"}, nil, listOthers},
+		{ListStamp{"a": "1"}, ListStamp{"a": "1"}, listSame},
+		{ListStamp{"a": "1"}, ListStamp{"a": "2"}, listAnew},
+		{ListStamp{"a": "1"}, ListStamp{"b": "2"}, listOthers},
+		{ListStamp{"a": "1", "b": "1"}, ListStamp{"a": "2", "b": "1"}, listSame},
+		{ListStamp{"a": "1", "b": "1"}, ListStamp{"a": "2", "b": "2"}, listAnew},
+		{ListStamp{"a": "1", "b": "1"}, ListStamp{"a": "1"}, listOthers},
+		{ListStamp{"a": "1"}, ListStamp{"a": "1", "b": "1"}, listOthers},
+		{ListStamp{"a": ""}, ListStamp{"a": ""}, listSame},
+		{ListStamp{"a": "1"}, ListStamp{"a": ""}, listSame},
+		{ListStamp{"a": ""}, ListStamp{"a": "1"}, listAnew},
+		{ListStamp{"a": "1", "b": ""}, ListStamp{"a": "2", "b": ""}, listSame},
+	} {
+		if got := c.now.beside(c.last); got != c.want {
+			t.Errorf("%v beside %v: %d, want %d", c.now, c.last, got, c.want)
+		}
+	}
+}
+
+// When a title is gone: after three new readings in a row without it, over 72 hours.
+// Every reading is by another leader. Then the list has it again.
+func TestListTitleGone(t *testing.T) {
+	const missing, there = false, true
+	type reading struct {
+		hour  int
+		stamp ListStamp
+		has   bool
+	}
+	one := func(mark string) ListStamp { return ListStamp{"a": mark} }
+	two := func(a, b string) ListStamp { return ListStamp{"a": a, "b": b} }
+	var week, still []reading
+	for i := range 10 {
+		week = append(week, reading{1 + 16*i, one("1"), missing})
+		still = append(still, reading{1 + 16*i, one("0"), missing})
+	}
+	film := core.MovieKey(1)
+	for _, c := range []struct {
+		name string
+		all  []reading
+		gone bool
+	}{
+		{"never read anew", still, false},
+		{"one stamp ten times in a week", week, false},
+		{"three in two hours", []reading{{1, one("1"), missing}, {2, one("2"), missing}, {3, one("3"), missing}}, false},
+		{"three in two hours, and the last one again", []reading{{1, one("1"), missing}, {2, one("2"), missing}, {3, one("3"), missing}, {200, one("3"), missing}}, false},
+		{"three in two hours, and one more", []reading{{1, one("1"), missing}, {2, one("2"), missing}, {3, one("3"), missing}, {73, one("4"), missing}}, true},
+		{"two over four days", []reading{{1, one("1"), missing}, {97, one("2"), missing}}, false},
+		{"three over 72 hours", []reading{{1, one("1"), missing}, {30, one("2"), missing}, {73, one("3"), missing}}, true},
+		{"three over 71 hours", []reading{{1, one("1"), missing}, {30, one("2"), missing}, {72, one("3"), missing}}, false},
+		{"back in between", []reading{{1, one("1"), missing}, {30, one("2"), missing}, {72, one("2"), there}, {73, one("3"), missing}, {80, one("4"), missing}, {90, one("5"), missing}}, false},
+		{"one source does not answer", []reading{{1, one("1"), missing}, {2, two("1", "1"), missing}, {30, two("2", "1"), missing}, {80, two("3", "1"), missing}, {200, two("4", "1"), missing}}, false},
+		{"a source that was never read", []reading{{1, two("1", ""), missing}, {30, two("2", ""), missing}, {80, two("3", ""), missing}, {200, two("4", ""), missing}}, false},
+		{"another account", []reading{{1, one("1"), missing}, {30, one("2"), missing}, {80, ListStamp{"other": "9"}, missing}, {90, ListStamp{"other": "10"}, missing}, {100, ListStamp{"other": "11"}, missing}}, false},
+	} {
+		for _, held := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, held %t", c.name, held), func(t *testing.T) {
+				w := newListsWorld(t, ListChoice{}, film, other)
+				w.stamp = one("0")
+				w.feed()
+				if held {
+					w.hold(film)
+				}
+				began := w.clock.db
+				read := func(r reading) {
+					w.clock.db, w.stamp = began.Add(time.Duration(r.hour)*time.Hour), r.stamp
+					f := *w.feeder
+					w.feeder = &f
+					w.feeder.filling = false
+					if w.read(other); r.has {
+						w.read(film, other)
+					}
+				}
+				for i, r := range c.all {
+					read(r)
+					if state := w.states()[film]; i < len(c.all)-1 && state != ListKept {
+						t.Fatalf("%q after %d readings", state, i+1)
+					}
+				}
+				want := map[bool]ListState{false: ListKept, true: map[bool]ListState{false: "", true: ListLeft}[held]}[c.gone]
+				if state := w.states()[film]; state != want {
+					t.Errorf("%q, want %q", state, want)
+				}
+				if _, kept := w.keep(film); kept != (held || !c.gone) {
+					t.Errorf("is kept: %t", kept)
+				}
+				read(reading{c.all[len(c.all)-1].hour, c.all[len(c.all)-1].stamp, there})
+				if state := w.states()[film]; state != ListKept {
+					t.Errorf("on the list again: %q", state)
+				}
+			})
+		}
+	}
+}
+
+// Nothing is begun for a title that waits and is missing, by whatever reading, and it
+// goes on when it is back.
+func TestListWaitingTitleMissing(t *testing.T) {
+	w := newListsWorld(t, ListChoice{}, films(1, 3)...)
+	w.addsOn, w.stamp = false, ListStamp{"a": "1"}
+	w.feed()
+	w.read(films(2, 2)...) // the same stamp
+	w.is("missing", map[core.RatingKey]ListState{core.MovieKey(1): ListBeyond, core.MovieKey(2): ListWaiting, core.MovieKey(3): ListWaiting})
+	w.stamp = ListStamp{"a": "2"}
+	w.addsOn = true
+	w.read(films(2, 2)...)
+	if got := w.keptInOrder(); !slices.Equal(got, films(2, 2)) {
+		t.Error("kept", got)
+	}
+	w.read(films(1, 3)...)
+	if n := w.now().Titles; n[ListKept] != 3 {
+		t.Error("back:", n)
+	}
+	// One that waits for a yes goes on waiting for it, and begins only when it is there.
+	w.read(append(films(1, 3), films(100, 70)...)...)
+	w.read(append(films(1, 3), films(100, 60)...)...)
+	if n := w.now().Titles; n[ListAsking] != 70 {
+		t.Fatal("asks for", n)
+	}
+	check(t, w.svc.AnswerList(t.Context(), keeper, w.list.ID, w.now().Revision, true))
+	w.feed()
+	if n := w.now().Titles; n[ListAsking] != 0 || n[ListBeyond] != 10 {
+		t.Error("after a yes:", n)
+	}
+}
+
+// Two titles that change places at the end of the first ones every day stay both.
+func TestListFirstInTurn(t *testing.T) {
+	w := newListsWorld(t, ListChoice{First: 3}, films(1, 4)...)
+	w.stamp = ListStamp{"a": "start"}
+	w.feed()
+	for day := range 10 {
+		w.clock.db = w.clock.db.Add(24 * time.Hour)
+		w.stamp = ListStamp{"a": fmt.Sprint(day)}
+		last := []core.RatingKey{core.MovieKey(4), core.MovieKey(3)}
+		if day%2 == 1 {
+			slices.Reverse(last)
+		}
+		w.finish()
+		w.read(append(films(1, 2), last...)...)
+		if n := w.now().Titles; n[ListKept] != 4 {
+			t.Fatalf("day %d: %v", day, n)
+		}
+	}
+	var told int
+	check(t, w.db.QueryRowContext(t.Context(), `SELECT COUNT(*) FROM keep_history`).Scan(&told))
+	if told != 4 {
+		t.Errorf("%d events", told)
+	}
+	for day := range 4 { // it stays where it is
+		w.clock.db = w.clock.db.Add(24 * time.Hour)
+		w.stamp = ListStamp{"a": fmt.Sprint("then", day)}
+		w.read(films(1, 4)...)
+	}
+	w.is("then", map[core.RatingKey]ListState{core.MovieKey(1): ListKept, core.MovieKey(2): ListKept, core.MovieKey(3): ListKept, core.MovieKey(4): ListBeyond})
+}
+
 // The first ones follow the list. Titles that move among them are no growth, and
 // neither are those that somebody asked for by raising their number.
 func TestListFirst(t *testing.T) {
 	ctx := t.Context()
 	all := films(1, 100)
 	w := newListsWorld(t, ListChoice{First: 30}, append([]core.RatingKey{core.EpisodeKey(1, 1, 1), all[0]}, all...)...)
-	w.part = true
 	w.feed()
-	if n := w.now().Titles; n[ListNew] != 100 || n[ListWaiting]+n[ListKept] != 0 {
-		t.Fatal("a part does not say which are the first:", n)
-	}
-	w.part = false
-	w.read(w.has...)
 	if n := w.now().Titles; n[ListKept]+n[ListWaiting] != 30 || n[ListBeyond] != 70 {
 		t.Fatal(n)
 	}
@@ -890,7 +1085,7 @@ func TestListOrder(t *testing.T) {
 	w.feed()
 	turned := films(1, 3)
 	slices.Reverse(turned)
-	if must(w.s.ReadList(t.Context(), w.now(), ListReading{Titles: turned, Complete: true})) {
+	if must(w.s.ReadList(t.Context(), w.now(), own(turned...))) {
 		t.Error("another order of what is kept was written")
 	}
 	w.addsOn = false
@@ -906,28 +1101,99 @@ func TestListOrder(t *testing.T) {
 	}
 }
 
-// A list that had titles and says that it has none is not believed.
+// An empty reading is one as any other: nothing more is begun, and the rest goes by the
+// same rule. What the list shows is that it has none now.
 func TestListWithoutTitles(t *testing.T) {
 	ctx := t.Context()
-	w := newListsWorld(t, ListChoice{}, films(1, 30)...)
-	w.feed()
-	before := w.states()
-	w.has = nil
-	check(t, w.s.LookAtList(ctx, "a:1"))
-	if did, _, err := w.feeder.Next(ctx); !did || !errors.Is(err, errListEmpty) {
-		t.Error(did, err)
-	}
-	if got := w.states(); !maps.Equal(got, before) || w.now().Trouble != ListEmpty {
-		t.Error(w.now())
-	}
-	w.read(films(1, 30)...)
-	if l := w.now(); l.Trouble != ListFine || l.Titles[ListAsking] != 0 {
-		t.Errorf("%+v", l)
+	held, kept, waits := core.MovieKey(1), core.MovieKey(2), core.MovieKey(3)
+	for name, source := range map[string]string{"what a friend had, who is none any more": "own", "a source that says so for days": "a"} {
+		t.Run(name, func(t *testing.T) {
+			w := newListsWorld(t, ListChoice{}, held, kept)
+			w.stamp = ListStamp{"a": "0"}
+			w.feed()
+			w.hold(held)
+			w.addsOn = false
+			w.read(held, kept, waits)
+			before := map[core.RatingKey]ListState{held: ListKept, kept: ListKept, waits: ListBeyond}
+			began := w.clock.db
+			empty := func(hour int, want map[core.RatingKey]ListState) {
+				t.Helper()
+				w.clock.db, w.has = began.Add(time.Duration(hour)*time.Hour), nil
+				w.stamp = ListStamp{source: fmt.Sprint(hour)}
+				check(t, w.s.LookAtList(ctx, "a:1"))
+				w.addsOn = true // room comes, and what was taken off is not begun
+				w.feed()
+				w.is(fmt.Sprint("after ", hour, " hours"), want)
+				if l := w.now(); l.Trouble != ListFine || l.Had != 0 {
+					t.Errorf("after %d hours: %+v", hour, l)
+				}
+			}
+			for _, hour := range []int{1, 20, 40, 71} {
+				empty(hour, before)
+			}
+			empty(96, map[core.RatingKey]ListState{held: ListLeft})
+			w.stamp = ListStamp{source: "back"}
+			w.read(held, kept, waits)
+			w.is("back", map[core.RatingKey]ListState{held: ListKept, kept: ListKept, waits: ListKept})
+		})
 	}
 	none := newListsWorld(t, ListChoice{})
 	none.feed()
-	if l := none.now(); l.Trouble != ListFine || l.CompleteAt.IsZero() {
+	if l := none.now(); l.Trouble != ListFine || l.SettledAt.IsZero() {
 		t.Errorf("a list that never had one: %+v", l)
+	}
+}
+
+// Every build and every sync tells of a change. Where no list is on for its source,
+// nothing is written.
+func TestLookAtNoList(t *testing.T) {
+	w := newListsWorld(t, ListChoice{})
+	look := func(source string) int {
+		t.Helper()
+		ctx, stats := store.WithQueryStats(t.Context())
+		check(t, w.s.LookAtList(ctx, source))
+		return int(stats.WriteTransactions())
+	}
+	if n := look("b:1"); n != 0 {
+		t.Errorf("%d transactions for a source without a list", n)
+	}
+	if look("a:1") == 0 {
+		t.Error("nothing written for a list that is on")
+	}
+	check(t, w.svc.SwitchOffList(t.Context(), keeper, w.list.ID))
+	if n := look("a:1"); n != 0 {
+		t.Errorf("%d transactions for a list that is off", n)
+	}
+}
+
+// Of a list for which nothing is gathered the first reading is the whole beginning, and
+// what is added a minute later was added. For what is missing it is a list as any other.
+func TestOwnList(t *testing.T) {
+	w := newListsWorld(t, ListChoice{}, films(1, 10)...)
+	read := func(titles ...core.RatingKey) {
+		t.Helper()
+		w.has = titles
+		check(t, w.s.LookAtList(t.Context(), "a:1"))
+		w.feed()
+	}
+	w.feed()
+	if w.now().SettledAt.IsZero() {
+		t.Error("not settled")
+	}
+	read(films(1, 40)...)
+	if n := w.now().Titles; n[ListAsking] != 30 || n[ListKept] != 10 {
+		t.Errorf("30 more: %v", n)
+	}
+	for hour := range 71 {
+		w.clock.db = w.clock.db.Add(time.Hour)
+		if read(films(2, 39)...); w.states()[core.MovieKey(1)] != ListKept {
+			t.Fatalf("gone after %d hours", hour)
+		}
+	}
+	w.clock.db = w.clock.db.Add(2 * time.Hour)
+	read(films(2, 39)...)
+	if state, has := w.states()[core.MovieKey(1)]; has {
+		t.Errorf("after three days: %q", state)
 	}
 }
 
@@ -1042,7 +1308,7 @@ func TestListOff(t *testing.T) {
 		t.Error(got)
 	}
 	l := must(w.svc.SwitchOnList(ctx, actor(2, "sources.manage"), ListChoice{Source: "a:1"}))
-	if l.ID != w.list.ID || l.By != 2 || !l.On || !l.CompleteAt.IsZero() {
+	if l.ID != w.list.ID || l.By != 2 || !l.On || !l.SettledAt.IsZero() {
 		t.Errorf("%+v", l)
 	}
 	w.feed()
@@ -1153,9 +1419,12 @@ func TestListsAndPeopleAtOnce(t *testing.T) {
 	}
 	run(func(int, core.RatingKey) error { _, _, err := w.feeder.Next(ctx); return err })
 	run(func(round int, _ core.RatingKey) error {
-		in := ListReading{Titles: has, Complete: true}
+		in := own(has...)
 		if round%2 == 0 {
 			in.Titles = has[:len(has)/2]
+			if _, err := w.db.ExecContext(ctx, `UPDATE keep_list_titles SET missed=?,missed_at=1 WHERE state='kept'`, listGoneReadings-1); err != nil {
+				return err
+			}
 		}
 		_, err := w.s.ReadList(ctx, w.now(), in)
 		return err
@@ -1638,6 +1907,10 @@ var workOfFilm = map[string]func(w *listsWorld, k Keep){
 	"waiting for days": func(w *listsWorld, k Keep) {
 		w.exec(`UPDATE keep_jobs SET status='waiting',outcome='no-release',adds=3,tried=4,wait_until=?,due_at=?,waiting_since=1 WHERE id=(SELECT MAX(id) FROM keep_jobs WHERE keep_id=?)`, ms(testEpoch.Add(72*time.Hour)), ms(testEpoch.Add(72*time.Hour)), k.ID)
 	},
+	"trying what the feeds brought": func(w *listsWorld, k Keep) {
+		record := must(fedOffer{Picks: []Pick{{Version: 1, Source: "s", Release: "r", Content: hashA}}, Wait: ms(testEpoch.Add(72 * time.Hour)), Since: 1, Outcome: JobNoRelease}.encode())
+		w.exec(`UPDATE keep_jobs SET status='waiting',outcome='no-release',adds=3,tried=4,wait_until=0,due_at=0,waiting_since=1,resume_release=? WHERE id=(SELECT MAX(id) FROM keep_jobs WHERE keep_id=?)`, record, k.ID)
+	},
 	"failed": func(w *listsWorld, k Keep) {
 		w.exec(`UPDATE keep_jobs SET status='failed',outcome='exhausted',adds=10,due_at=NULL WHERE id=(SELECT MAX(id) FROM keep_jobs WHERE keep_id=?)`, k.ID)
 		check(w.t, w.s.refreshNeeds(w.t.Context(), oneBinding, k.ID, int64(k.TitleKey)))
@@ -1762,14 +2035,15 @@ func TestWhileLeaving(t *testing.T) {
 	marks := map[string]func(w *listsWorld){
 		"off": func(w *listsWorld) { check(t, w.svc.SwitchOffList(ctx, keeper, w.list.ID)) },
 		"gone from it": func(w *listsWorld) {
-			must(w.s.ReadList(ctx, w.now(), ListReading{Titles: []core.RatingKey{other}, Complete: true}))
+			w.overdue()
+			must(w.s.ReadList(ctx, w.now(), own(other)))
 		},
 	}
 	again := func(w *listsWorld) {
 		if !w.now().On {
 			must(w.svc.SwitchOnList(ctx, keeper, ListChoice{Source: "a:1"}))
 		}
-		must(w.s.ReadList(ctx, w.now(), ListReading{Titles: []core.RatingKey{film, other}, Complete: true}))
+		must(w.s.ReadList(ctx, w.now(), own(film, other)))
 	}
 	type end struct {
 		state  ListState // of the list; of one that is held, if another
@@ -1795,7 +2069,7 @@ func TestWhileLeaving(t *testing.T) {
 			w.second = []core.RatingKey{film}
 			must(w.svc.SwitchOnList(ctx, keeper, ListChoice{Source: "b:1"}))
 			l := must(w.svc.Lists(ctx, keeper))[1]
-			must(w.s.ReadList(ctx, l, ListReading{Titles: w.second, Complete: true}))
+			must(w.s.ReadList(ctx, l, own(w.second...)))
 			must(w.s.db.ExecContext(ctx, `UPDATE keep_list_titles SET after_at=? WHERE state='leaving'`, ms(testEpoch.Add(time.Minute))))
 			w.feed() // it keeps it first
 			must(w.s.db.ExecContext(ctx, `UPDATE keep_list_titles SET after_at=0 WHERE state='leaving'`))
@@ -1984,7 +2258,7 @@ func TestLeftAsksNothing(t *testing.T) {
 		why   string
 	}{
 		"no loss is known": {}, "again and again": {RepeatedLosses, lossDaily}, "given up": {1, lossGivenUp},
-		"a pick waits": {1, lossPick}, "its turn": {1, ""},
+		"a pick waits": {1, lossPick}, "another release": {1, lossAnother}, "its turn": {1, ""},
 	} {
 		t.Run(name, func(t *testing.T) {
 			w := newListsWorld(t, ListChoice{}, film, show)
@@ -2025,5 +2299,39 @@ func TestLeftAsksNothing(t *testing.T) {
 				t.Errorf("the show: %+v, %d warn", sum, all.warns)
 			}
 		})
+	}
+}
+
+// Whoever switches off an episode with an open loss waits for its hold before the loss is
+// locked, as the owner's confirmation and a reading take them.
+func TestSwitchOffLocksLossLast(t *testing.T) {
+	ctx := t.Context()
+	show, two := core.ShowKey(showNumber), actor(2, "sources.manage")
+	w := newListsWorld(t, ListChoice{}, show)
+	w.feed()
+	w.show, _ = w.keep(show)
+	w.pass(20)
+	must(w.svc.ChooseEpisode(ctx, two, show, sxe(1, 1), "", true))
+	w.hold(sxe(1, 1))
+	k, _ := w.keep(sxe(1, 1))
+	hold := must(w.s.Bindings(ctx, k.ID))[0].HoldID
+	w.exec(`INSERT INTO keep_losses(keep_id,hold_id,account_fp,cause,at,times,due) VALUES(?,?,'a','gone',1,1,0)`, k.ID, hold)
+	off := func(ctx context.Context, s *Store) error {
+		_, err := s.chooseEpisode(ctx, two, show, sxe(1, 1), "", false, nil)
+		return err
+	}
+	if store.DialectOf(w.db) == store.Postgres {
+		blocker, done := blockedWriter(t, w.db, `SELECT id FROM keep_holds WHERE id=? FOR UPDATE`, hold, func(ctx context.Context, tx *sql.Tx) error { return off(ctx, w.s.WithTx(tx)) })
+		var id int64
+		if err := blocker.QueryRowContext(ctx, `SELECT id FROM keep_losses WHERE keep_id=? FOR UPDATE SKIP LOCKED`, k.ID).Scan(&id); err != nil {
+			t.Error("the loss was locked before the hold:", err)
+		}
+		check(t, blocker.Rollback())
+		check(t, <-done)
+	} else {
+		check(t, off(ctx, w.s))
+	}
+	if r := must(w.s.Reasons(ctx, k.ID)); slices.Contains(r, two.reason()) {
+		t.Error("still kept for that person:", r)
 	}
 }

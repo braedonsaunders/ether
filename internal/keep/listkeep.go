@@ -25,9 +25,9 @@ type ListChoice struct {
 }
 
 // SwitchOnList has a list keep what is on it now and what is added later, or
-// changes what was chosen for one that does. Whoever switches it on, or asks for
-// more of its titles, confirms all that is on it: its titles are not asked for one
-// by one. What was stopped by hand stays so.
+// changes what was chosen for one that does. Whoever switches it on confirms all that
+// is on it, and whoever asks for more of its titles those it had: they are not asked
+// for one by one. What was stopped by hand stays so.
 //
 // Whoever calls this refuses it while an older server is there (Lists.Known).
 func (s Service) SwitchOnList(ctx context.Context, p Principal, c ListChoice) (l List, err error) {
@@ -63,25 +63,26 @@ func (s Service) SwitchOnList(ctx context.Context, p Principal, c ListChoice) (l
 		}
 		again := !l.On
 		if again {
-			// What was leaving and is not seen to yet has not left: the next whole
-			// reading says whether it does.
+			// What was leaving and is not seen to yet has not left: readings say whether
+			// it does. They begin anew, as for a list that was never read.
 			if _, err := st.db.ExecContext(ctx, `UPDATE keep_list_titles SET state=?,after_at=0 WHERE list_id=? AND state=?`, ListKept, id, ListLeaving); err != nil {
 				return err
 			}
-			l.By = p.ID
+			l.By, l.stamp, l.SettledAt, l.Had = p.ID, nil, time.Time{}, 0
 		}
 		if again || l.First != c.First {
-			// Which of them count is another question now, for the next whole reading.
+			// Which of them count is another question now, for the next reading.
 			// They are known, and so no growth.
 			if _, err := st.db.ExecContext(ctx, `UPDATE keep_list_titles SET state=?,after_at=0 WHERE list_id=? AND state IN (?,?)`, ListBeyond, id, ListWaiting, ListAsking); err != nil {
 				return err
 			}
 		}
-		if again || l.First > 0 && (c.First == 0 || c.First > l.First) { // a yes to all that is on it
-			l.CompleteAt, l.Had = time.Time{}, 0
+		stamp, err := json.Marshal(l.stamp)
+		if err != nil {
+			return err
 		}
-		if err := changed(st.db.ExecContext(ctx, `UPDATE keep_lists SET enabled=1,by_id=?,policy=?,most=?,complete_at=?,had=?,look_at=?,rest_until=0,trouble='',revision=revision+1 WHERE id=?`,
-			l.By, string(policy), c.First, ms(l.CompleteAt), l.Had, ms(at), id)); err != nil {
+		if err := changed(st.db.ExecContext(ctx, `UPDATE keep_lists SET enabled=1,by_id=?,policy=?,most=?,stamp=?,settled_at=?,had=?,look_at=?,rest_until=0,trouble='',revision=revision+1 WHERE id=?`,
+			l.By, string(policy), c.First, string(stamp), ms(l.SettledAt), l.Had, ms(at), id)); err != nil {
 			return err
 		}
 		l, err = st.lockList(ctx, id)
@@ -104,15 +105,16 @@ func (s Service) SwitchOffList(ctx context.Context, p Principal, id int64) error
 			return err
 		}
 		l.On = false
-		if _, err := st.sortList(ctx, l, ListReading{Complete: true}); err != nil {
+		if _, err := st.sortList(ctx, l, ListReading{}, time.Time{}); err != nil {
 			return err
 		}
-		return changed(st.db.ExecContext(ctx, `UPDATE keep_lists SET enabled=0,look_at=NULL,rest_until=0,trouble='',complete_at=0,had=0,revision=revision+1 WHERE id=?`, id))
+		return changed(st.db.ExecContext(ctx, `UPDATE keep_lists SET enabled=0,look_at=NULL,rest_until=0,trouble='',revision=revision+1 WHERE id=?`, id))
 	})
 }
 
 // AnswerList answers for all titles of a list that wait for a yes because it grew
-// suddenly: with yes they are as any other title of it, with no they are stopped.
+// suddenly: with yes they are as any other title of it, and the next reading, which
+// comes at once, says which of them count; with no they are stopped.
 // revision is the list's as it was shown; if more have come to wait since, it is
 // ErrStale.
 func (s Service) AnswerList(ctx context.Context, p Principal, id, revision int64, yes bool) error {
@@ -129,10 +131,7 @@ func (s Service) AnswerList(ctx context.Context, p Principal, id, revision int64
 		}
 		next := ListStopped
 		if yes {
-			// Of a list whose first titles count the next whole reading says which.
-			if next = ListWaiting; l.First > 0 {
-				next = ListBeyond
-			}
+			next = ListBeyond
 		}
 		if _, err := st.db.ExecContext(ctx, `UPDATE keep_list_titles SET state=?,after_at=0 WHERE list_id=? AND state=?`, next, id, ListAsking); err != nil {
 			return err
@@ -277,7 +276,12 @@ func (s *Store) LookAtList(ctx context.Context, source string) error {
 		}
 		return err
 	}
+	// Every build and every sync comes by here, and hardly any has a list: only then
+	// is something written.
 	asked := false
+	if err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM keep_lists WHERE source=? AND enabled=1)`, source).Scan(&asked); err != nil || !asked {
+		return err
+	}
 	err := s.tx(ctx, func(tx *sql.Tx) error {
 		at, err := s.WithTx(tx).DatabaseTime(ctx)
 		if err != nil {

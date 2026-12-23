@@ -931,36 +931,15 @@ func (s *Store) removeReason(ctx context.Context, id int64, r Reason) (removed, 
 
 // endKeeps ends keeps whose last reason, r, has gone, with their bindings and
 // jobs, in the caller's transaction, which has locked them in ID order and
-// publishes the change. It locks everything of one table for all of them
-// before it goes on to the next, in the order of locks.go: ended one after the
-// other, the second's jobs would be locked after the first's holds.
+// publishes the change. All of them at once: ended one after the other, the second's
+// jobs would be locked after the first's holds (lockAllOf).
 func (s *Store) endKeeps(ctx context.Context, ids []int64, r Reason) error {
 	in, args := ` IN (`+marks(len(ids))+`)`, anys(ids)
-	if store.DialectOf(s.pool) == store.Postgres {
-		// The rows the delete goes on to.
-		if _, err := s.lockIDs(ctx, `SELECT id FROM keep_jobs WHERE keep_id`+in, args...); err != nil {
-			return err
-		}
-		if _, err := s.db.ExecContext(ctx, `SELECT title_key FROM keep_bindings WHERE keep_id`+in+` ORDER BY keep_id,title_key FOR UPDATE`, args...); err != nil {
-			return err
-		}
-	}
-	var holds []int64
-	if err := s.each(ctx, `SELECT DISTINCT hold_id FROM keep_bindings WHERE keep_id`+in+` AND hold_id IS NOT NULL ORDER BY hold_id`, func(rows *sql.Rows) error {
-		var id int64
-		err := rows.Scan(&id)
-		holds = append(holds, id)
-		return err
-	}, args...); err != nil {
-		return err
-	}
-	if err := s.lockHolds(ctx, holds...); err != nil {
+	holds, err := s.lockAllOf(ctx, ids)
+	if err != nil {
 		return err
 	}
 	if err := s.recordStopped(ctx, ids, r, true); err != nil {
-		return err
-	}
-	if err := s.lockHoldRoutes(ctx, holds...); err != nil {
 		return err
 	}
 	if err := s.endLosses(ctx, ids); err != nil {
@@ -982,6 +961,46 @@ func (s *Store) endKeeps(ctx context.Context, ids []int64, r Reason) error {
 		}
 	}
 	return nil
+}
+
+// lockAllOf locks what there is of keeps, which are locked in ID order: their jobs,
+// bindings, holds, routes and open losses, each table for all of them before the next
+// (locks.go). It returns the holds. Whoever changes several keeps in turn and may end
+// one of them calls it before the first.
+func (s *Store) lockAllOf(ctx context.Context, ids []int64) ([]int64, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	in, args := ` IN (`+marks(len(ids))+`)`, anys(ids)
+	if store.DialectOf(s.pool) == store.Postgres {
+		// The rows the delete goes on to.
+		if _, err := s.lockIDs(ctx, `SELECT id FROM keep_jobs WHERE keep_id`+in, args...); err != nil {
+			return nil, err
+		}
+		if _, err := s.db.ExecContext(ctx, `SELECT title_key FROM keep_bindings WHERE keep_id`+in+` ORDER BY keep_id,title_key FOR UPDATE`, args...); err != nil {
+			return nil, err
+		}
+	}
+	var holds []int64
+	if err := s.each(ctx, `SELECT DISTINCT hold_id FROM keep_bindings WHERE keep_id`+in+` AND hold_id IS NOT NULL ORDER BY hold_id`, func(rows *sql.Rows) error {
+		var id int64
+		err := rows.Scan(&id)
+		holds = append(holds, id)
+		return err
+	}, args...); err != nil {
+		return nil, err
+	}
+	if err := s.lockHolds(ctx, holds...); err != nil {
+		return nil, err
+	}
+	if err := s.lockHoldRoutes(ctx, holds...); err != nil {
+		return nil, err
+	}
+	if ok, err := s.lossesKnown(ctx); err != nil || !ok {
+		return holds, err
+	}
+	_, err := s.lockIDs(ctx, `SELECT id FROM keep_losses WHERE ended IS NULL AND keep_id`+in, args...)
+	return holds, err
 }
 
 // Get returns keep id.

@@ -411,9 +411,6 @@ func (s *Store) chooseEpisode(ctx context.Context, p Principal, show, episode co
 		if err != nil {
 			return err
 		}
-		if err := st.lockLossesOf(ctx, keeps); err != nil {
-			return err
-		}
 		var ofPeople bool
 		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM keep_reasons WHERE keep_id=? AND reason IN (`+peopleReasons+`))`, sh.id).Scan(&ofPeople); err != nil {
 			return err
@@ -421,6 +418,20 @@ func (s *Store) chooseEpisode(ctx context.Context, p Principal, show, episode co
 		choice, event := choiceOff, EventSwitchedOff
 		if on {
 			choice, event = choiceOn, EventSwitchedOn
+		}
+		ids := make([]int64, len(keeps))
+		for i, k := range keeps {
+			ids[i] = k.id
+		}
+		// What follows changes one keep after another. A wish of its own has their losses
+		// looked at; switched off, a keep may end with all there is of it.
+		if !on {
+			_, err = st.lockAllOf(ctx, ids)
+		} else if !ofPeople {
+			err = st.lockLossesOf(ctx, keeps)
+		}
+		if err != nil {
+			return err
 		}
 		var spoken, ends bool
 		if on && !ofPeople {
@@ -449,10 +460,6 @@ func (s *Store) chooseEpisode(ctx context.Context, p Principal, show, episode co
 			}
 		}
 		if len(keeps) > 0 && !on {
-			ids := make([]int64, len(keeps))
-			for i, k := range keeps {
-				ids[i] = k.id
-			}
 			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM keep_reasons WHERE reason<>'monitor' AND keep_id IN (`+marks(len(ids))+`))`, anys(ids)...).Scan(&byItself); err != nil {
 				return err
 			}

@@ -32,6 +32,7 @@ type Lists struct {
 	Known func(context.Context) (bool, error)
 
 	filling bool // the work before was mostly done, and more is added up to listAhead
+	quiet   bool // Quiet
 }
 
 const (
@@ -65,8 +66,13 @@ func (l *Lists) Depart(ctx context.Context) (did bool, wait time.Duration, err e
 	return l.next(ctx, false)
 }
 
+// Quiet reports whether the last piece was a reading that gave no title another state,
+// of which nobody has to hear.
+func (l *Lists) Quiet() bool { return l.quiet }
+
 func (l *Lists) next(ctx context.Context, all bool) (did bool, wait time.Duration, err error) {
 	s := l.Store
+	l.quiet = false
 	if err := s.listsReady(ctx); err != nil {
 		if errors.Is(err, ErrPending) {
 			err = nil
@@ -101,9 +107,8 @@ func (l *Lists) next(ctx context.Context, all bool) (did bool, wait time.Duratio
 		var in ListReading
 		if in, err = l.Read(ctx, piece.list.Source); err == nil {
 			var changes bool
-			if changes, err = s.ReadList(ctx, piece.list, in); err == nil && !changes {
-				return l.next(ctx, all) // nobody has to hear of a reading with nothing new
-			}
+			changes, err = s.ReadList(ctx, piece.list, in)
+			l.quiet = err == nil && !changes
 		}
 	case piece.state == ListLeaving:
 		err = s.listLeaves(ctx, *piece)
@@ -401,12 +406,8 @@ func (s *Store) putOffListed(ctx context.Context, p listPiece, why error) error 
 		}
 		switch {
 		case p.title == 0:
-			trouble, wait := ListUnread, listErrorRetry
-			if errors.Is(why, errListEmpty) {
-				trouble, wait = ListEmpty, listLookEvery
-			}
 			_, err = tx.ExecContext(ctx, `UPDATE keep_lists SET trouble=?,look_at=CASE WHEN look_at=? THEN CAST(? AS BIGINT) ELSE look_at END WHERE id=? AND enabled=1`,
-				trouble, p.list.lookAt, ms(at.Add(wait)), p.list.ID)
+				ListUnread, p.list.lookAt, ms(at.Add(listErrorRetry)), p.list.ID)
 		case errors.Is(why, errNoHomeProfile):
 			_, err = tx.ExecContext(ctx, `UPDATE keep_lists SET trouble=?,rest_until=? WHERE id=?`, ListNoProfile, ms(at.Add(listProfileRetry)), p.list.ID)
 		default:

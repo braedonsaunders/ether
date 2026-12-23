@@ -351,7 +351,7 @@ func TestFilmOfAListWaitsForItsHomeRelease(t *testing.T) {
 	must(svc.Unkeep(ctx, keep.Principal{ID: 1, Owner: true}, must(w.Store.Find(ctx, w.key, keep.ScopeTitle, keep.AutoSlot)).ID))
 	must(svc.SwitchOnList(ctx, keep.Principal{ID: 1, Owner: true}, keep.ListChoice{Source: "a:1"}))
 	lists := &keep.Lists{Store: w.Store, Profile: svc.ProfileFor, Read: func(context.Context, string) (keep.ListReading, error) {
-		return keep.ListReading{Titles: []core.RatingKey{w.key}, Complete: true}, nil
+		return keep.ListReading{Titles: []core.RatingKey{w.key}, Stamp: keep.ListStamp{"a": "1"}}, nil
 	}}
 	for did := true; did; {
 		var err error

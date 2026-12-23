@@ -1,11 +1,12 @@
 package keep
 
+import "time"
+
 // ListState is what became of a title of a list.
 type ListState string
 
 const (
-	ListNew     ListState = "new"     // seen in a part of the list; the next whole reading decides
-	ListBeyond  ListState = "beyond"  // on the list, but not among the first ones that count
+	ListBeyond  ListState = "beyond"  // not among those that count, or missing just now: nothing is begun
 	ListWaiting ListState = "waiting" // for its turn to be kept
 	ListAsking  ListState = "asking"  // for a yes: the list grew suddenly
 	ListKept    ListState = "kept"    // the only state in which the list wants it
@@ -15,14 +16,75 @@ const (
 )
 
 const (
-	// A list grew suddenly when more titles than listGrowth are new since it was
-	// last read whole, and more than one for every listGrowthPart it had then.
+	// A list grew suddenly when more titles than listGrowth are new, and more than
+	// one for every listGrowthPart it had at its last new reading.
 	listGrowth     = 20
 	listGrowthPart = 4
+	// A title is gone from its list after so many new readings without it in a row,
+	// the last of them so long after the first. No source can prove that a reading
+	// has all there is; and any reading that has the title brings it back.
+	listGoneReadings = 3
+	listGoneAfter    = 72 * time.Hour
 )
 
+// ListStamp says how new a reading is: for each source it was made from, by a name
+// that is another one for another account, a mark that moves whenever that source was
+// read anew. The mark is empty while a source was never read, and that is no news.
+type ListStamp map[string]string
+
+// listNews is what a stamp says beside that of the last reading that was new.
+type listNews uint8
+
+const (
+	listSame   listNews = iota // some source was not read anew
+	listAnew                   // every source was
+	listOthers                 // there are other sources, or there was no reading: a beginning
+)
+
+func (s ListStamp) beside(last ListStamp) listNews {
+	news := listAnew
+	for source, mark := range s {
+		was, there := last[source]
+		if !there {
+			return listOthers
+		}
+		if mark == was || mark == "" {
+			news = listSame
+		}
+	}
+	if len(s) == 0 || len(s) != len(last) {
+		return listOthers
+	}
+	return news
+}
+
+// missing is since when a title was missed, and by how many new readings in a row,
+// listGoneReadings at most. The zero value is for one that is there.
+type missing struct {
+	since int64
+	times int
+}
+
+// after is m once a reading at now has missed the title too. Readings of other
+// sources than before begin a count of their own.
+func (m missing) after(news listNews, now time.Time) missing {
+	switch {
+	case news == listSame:
+		return m
+	case news == listOthers, m.times == 0:
+		return missing{ms(now), 1}
+	}
+	m.times = min(m.times+1, listGoneReadings)
+	return m
+}
+
+// long reports whether the title is gone, at a new reading: time alone lets nothing go.
+func (m missing) long(now time.Time) bool {
+	return m.times >= listGoneReadings && now.Sub(fromMS(m.since)) >= listGoneAfter
+}
+
 // grewSuddenly reports whether so many new titles wait for a yes, on a list that
-// had so many when it was last read whole.
+// had so many before.
 func grewSuddenly(had, anew int) bool {
 	return anew > listGrowth && anew*listGrowthPart > had
 }
@@ -31,14 +93,11 @@ func grewSuddenly(had, anew int) bool {
 type listFacts struct {
 	state ListState // "" for one the list did not have
 	// on: the reading has it. counts: among the titles that count, which is all of
-	// them, or the first ones if a person chose that. A list that is switched off
-	// has no title, and that is a whole reading.
-	on, counts, whole bool
-	// admits: the reading may bring titles in. A whole one may; a part only before
-	// the first whole one, and only if the place of a title does not matter.
-	admits bool
-	// imports: the list was not read whole since it was switched on or more of its
-	// titles were asked for. That was a yes to all that is on it.
+	// them, or the first ones if a person chose that.
+	on, counts bool
+	gone       bool // it is missing, and that is believed (missing.long), or was a person's doing
+	// imports: the list is at its beginning still (List.SettledAt). Whoever switched
+	// it on said yes to all that is on it.
 	imports bool
 	asks    bool // the list grew suddenly
 	left    bool // the list keeps what is held of it, and wants it no more (ReasonLeft)
@@ -61,10 +120,12 @@ const (
 // at all, and what is done with its keep. That a waiting title gets its keep is
 // the feeder's (Lists).
 //
-// Only a whole reading lets a title go. What is held never goes. What a person
-// stopped stays stopped, on the list or not. Of a list that grew suddenly all new
-// titles wait for a yes, also those that are not among the first ones: whoever says
-// no says it for all of them.
+// A title of which nothing was begun is not begun while the list does not have it
+// among those that count, and goes on when it does again. What is kept already goes
+// only once it is gone, and what is held never does. What a person stopped stays
+// stopped, on the list or not. Of a list that grew suddenly all new titles wait for a
+// yes, also those that are not among the first ones: whoever says no says it for all
+// of them.
 func nextListed(f listFacts) (ListState, listMove) {
 	switch {
 	case f.state == ListStopped:
@@ -77,24 +138,19 @@ func nextListed(f listFacts) (ListState, listMove) {
 			return ListBeyond, listRelease
 		}
 		return "", listRelease
-	case f.on && !f.admits:
-		if f.state == "" {
-			return ListNew, listNothing
-		}
-		return f.state, listNothing
-	case f.on && !f.imports && (f.state == ListAsking || f.asks && (f.state == "" || f.state == ListNew)):
+	case f.on && !f.imports && (f.state == ListAsking || f.asks && f.state == ""):
 		return ListAsking, listNothing
 	case f.on && f.counts && (f.state == ListKept || f.state == ListLeaving):
 		return ListKept, listNothing
 	case f.on && f.counts:
 		return ListWaiting, listNothing
-	case !f.whole:
-		return f.state, listNothing
-	case f.state == ListKept, f.state == ListLeaving:
+	case f.state == ListKept && f.gone:
 		return ListLeaving, listNothing
-	case f.state == ListLeft, f.left:
+	case f.state == ListKept, f.state == ListLeaving, f.state == ListLeft, f.state == ListAsking && !f.on && !f.gone:
+		return f.state, listNothing
+	case f.left:
 		return ListLeft, listNothing
-	case f.on:
+	case f.on || !f.gone:
 		return ListBeyond, listNothing
 	}
 	return "", listNothing
