@@ -229,7 +229,10 @@ CREATE INDEX keep_routes_due ON keep_routes(next_due,provider_id,account_fp,hold
 	store.Register("keep", 11, `
 CREATE INDEX keep_routes_account ON keep_routes(account_fp,provider_id,hold_id,item_id) WHERE next_due IS NOT NULL;
 `)
+	// keep_routes_item goes: whoever looks for an account's copies reads
+	// keep_routes_account, and one copy is found by the primary key.
 	store.Register("keep", 12, `
+DROP INDEX IF EXISTS keep_routes_item;
 ALTER TABLE keep_routes ADD COLUMN first_miss_at INTEGER;
 ALTER TABLE keep_routes ADD COLUMN gone_at INTEGER;
 CREATE TABLE keep_account_freezes(
