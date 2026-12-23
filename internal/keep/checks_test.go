@@ -1,6 +1,7 @@
 package keep
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -288,6 +289,35 @@ func TestNZBChecksOfAPack(t *testing.T) {
 	check(t, p.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM keep_routes WHERE item_id=?`, NZBItem("a.mkv")).Scan(&n))
 	if p.state(k, "new", "ready"); n != 1 {
 		t.Fatal(n, "routes")
+	}
+}
+
+// A title is bound to a file again while that is taken off the schedule: it stays on.
+func TestNZBBoundWhileItEnds(t *testing.T) {
+	ctx, p := t.Context(), newPosts(t)
+	if store.DialectOf(p.db) != store.Postgres {
+		t.Skip("one writer at a time")
+	}
+	_, films := p.keep("s", "a.mkv")
+	bind := func(db interface {
+		ExecContext(context.Context, string, ...any) (sql.Result, error)
+	}, file string) {
+		must(db.ExecContext(ctx, `UPDATE keep_bindings SET file_path=? WHERE keep_id=?`, file, films[0].ID))
+	}
+	bind(p.db, "other.mkv")
+	p.clock.db = p.clock.db.Add(48 * time.Hour)
+	var hold int64
+	check(t, p.db.QueryRowContext(ctx, `SELECT hold_id FROM keep_bindings WHERE keep_id=?`, films[0].ID).Scan(&hold))
+	var got NZBCheck
+	blocker, done := blockedWriter(t, p.db, `SELECT id FROM keep_holds WHERE id=? FOR UPDATE`, hold, func(ctx context.Context, tx *sql.Tx) (err error) {
+		got, _, _, err = p.s.WithTx(tx).NextNZBCheck(ctx, "s")
+		return err
+	})
+	bind(blocker, "a.mkv")
+	check(t, blocker.Commit())
+	check(t, <-done)
+	if got.File != "a.mkv" {
+		t.Fatalf("looks at %q", got.File)
 	}
 }
 

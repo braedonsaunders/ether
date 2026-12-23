@@ -364,7 +364,15 @@ func (s *Store) NextNZBCheck(ctx context.Context, set string) (c NZBCheck, wait 
 			return c, 0, false, err
 		}
 		// Nobody is bound to it any more.
-		if _, err := s.fenced(ctx, func(st *Store) (int64, error) { return 0, st.scheduleNZB(ctx, c.Hold) }); err != nil {
+		if _, err := s.fenced(ctx, func(st *Store) (int64, error) {
+			if err := st.lockHolds(ctx, c.Hold); err != nil {
+				return 0, err
+			}
+			if err := st.lockHoldRoutes(ctx, c.Hold); err != nil {
+				return 0, err
+			}
+			return 0, st.scheduleNZB(ctx, c.Hold)
+		}); err != nil {
 			return c, 0, false, err
 		}
 	}
@@ -504,7 +512,7 @@ func (s *Store) LostNZB(ctx context.Context, key vault.Key, file, set string) (l
 }
 
 // scheduleNZB takes the files of a kept NZB off the schedule that no title is bound
-// to any more, though others of it still are. The hold is locked.
+// to any more, though others of it still are. The hold and its routes are locked.
 func (s *Store) scheduleNZB(ctx context.Context, hold int64) error {
 	if ok, err := s.applied(ctx, "keep", nzbCheckStep); err != nil || !ok {
 		return err
