@@ -467,6 +467,11 @@ func keptRows() []keptRow {
 	}
 	return []keptRow{
 		{name: "ready film", hit: true},
+		{name: "a film before its home release", setup: func(s *keptSetup) {
+			t := *s.title
+			t.HomeVideoReleased = time.Now().Add(10 * 24 * time.Hour)
+			s.title = &t
+		}, hit: true},
 		{name: "ready episode in a pack", setup: func(s *keptSetup) { *s = packSetup() }, hit: true},
 		{name: "phone client, nothing cached", caps: phoneCaps(), hit: true},
 		{name: "language wish the copy fits", ctx: audioWish(func(core.Release) bool { return false }, nil), hit: true},

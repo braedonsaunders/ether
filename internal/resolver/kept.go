@@ -204,7 +204,7 @@ func (s *Service) playKept(ctx context.Context, req core.ResolveRequest, sreq co
 	local := *trace
 	local.Candidates = slices.Clone(trace.Candidates)
 	local.Discovery = slices.Clone(trace.Discovery)
-	ranked, _, err := s.rankCandidatesLocal(core.WithLocalResponse(ctx), req, sreq, profile, []core.Release{rel}, &local, "", false)
+	ranked, _, err := s.rankCandidatesWith(core.WithLocalResponse(ctx), req, sreq, profile, []core.Release{rel}, &local, "", rankEnv{bound: true})
 	if err != nil || len(ranked) != 1 || ranked[0].rel.ID != rel.ID {
 		return nil, keptRank
 	}

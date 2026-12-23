@@ -2320,6 +2320,7 @@ type rankEnv struct {
 	// no evidence one release lends another, and no reused ranking.
 	descriptorOnly bool
 	homeSince      time.Time // core.HomeSince, of Keep's rankings alone
+	bound          bool      // the kept copy, whose dates were judged when it was taken
 }
 
 // audio fills the request's wanted and accepted audio languages.
@@ -2567,6 +2568,9 @@ func (s *Service) rankPass(ctx context.Context, env rankEnv, req core.ResolveReq
 	inputs := make([]rankInput, len(results))
 	corroborated := false
 	publication := releasepolicy.MoviePublicationFor(t, now)
+	if env.bound {
+		publication = releasepolicy.MoviePublication{}
+	}
 	for i, rel := range results {
 		if sreq.Type == core.TypeMovie {
 			rel = withMovieSourceIdentity(rel)
