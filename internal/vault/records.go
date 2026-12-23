@@ -968,11 +968,17 @@ func members(ctx context.Context, tx *sql.Tx, k Key, m []Member, sums map[int]in
 // lockRecord locks k's row before the question which files are needed. Whoever
 // binds a file holds that row too: a title is either seen by the question, or
 // finds the new record.
+//
+// Every write to vault_releases locks the library's totals before a release's
+// row (vault_library_write_lock, vault/20, and vault_library_backfill_lock while
+// the counts are backfilled). A SELECT ... FOR UPDATE does not, and the write
+// after it would then take them in the other order. An update that changes
+// nothing takes them all as any other write does.
 func (v *library) lockRecord(ctx context.Context, tx *sql.Tx, k Key) error {
 	if store.DialectOf(v.DB) != store.Postgres {
 		return nil // one writer at a time
 	}
-	_, e := tx.ExecContext(ctx, `SELECT 1 FROM vault_releases WHERE key=? FOR UPDATE`, k)
+	_, e := tx.ExecContext(ctx, `UPDATE vault_releases SET crc=crc WHERE key=?`, k)
 	return e
 }
 
@@ -994,9 +1000,6 @@ func (v *library) SetLayout(ctx context.Context, k Key, l Layout) error {
 	l.FirstArticles = first
 	var needed []string
 	err := v.write(ctx, func(tx *sql.Tx) error {
-		if e := v.lockRecord(ctx, tx, k); e != nil {
-			return e
-		}
 		loc, e := v.loc(ctx, tx, k)
 		if e != nil {
 			return e
@@ -1010,6 +1013,11 @@ func (v *library) SetLayout(ctx context.Context, k Key, l Layout) error {
 			return e
 		}
 		if v.NeededFiles != nil && r.NZB != nil {
+			// The record read above stays: write lets one writer of records
+			// in at a time.
+			if e = v.lockRecord(ctx, tx, k); e != nil {
+				return e
+			}
 			if needed, e = v.NeededFiles(ctx, tx, k); e != nil {
 				return e
 			}
