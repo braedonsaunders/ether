@@ -11,21 +11,25 @@ import (
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
-// A show belongs to the household: whoever may keep titles changes its policy
-// for everyone, and only their own reason by a stop. What is written here takes
-// effect at once for work that is under way (wanted); the episodes follow in
-// the next pass (ReconcileShow), but for one that is switched off by itself.
+// A show is kept by the household, with what any of its people wants of it
+// (showwish.go): each says and stops only what they want themselves. How its
+// episodes are got, its profile and what is said of a single episode are for all
+// of them. What is written here takes effect at once for work that is under way
+// (wanted); the episodes follow in the next pass (ReconcileShow), but for one that
+// is switched off by itself.
 
 // ShowEdit is what an edit changes of a kept show; nil leaves a part as it is.
 type ShowEdit struct {
-	Policy  *Policy // without Since: as it was, or from now if Future is new
+	// Policy is the editor's own wish, who keeps the show from then on. Without
+	// Since: as in their last one, or from now if Future is new to them.
+	Policy  *Policy
 	Feeds   *bool
 	Auto    *bool
 	Profile *string // for the episodes the show alone keeps
 }
 
-// KeepShow keeps a show for p, with what want asks for beside what of it is
-// kept already: a press adds and never takes away. A nil want is the default
+// KeepShow keeps a show for p, with what want asks for beside what p wants of it
+// already: a press adds and never takes away. A nil want is the default
 // (DefaultShowPolicy). The first press settles the profile. A show nobody
 // keeps any more starts anew, whether its episodes have gone already or not.
 func (s Service) KeepShow(ctx context.Context, p Principal, key core.RatingKey, want *Policy) (Keep, error) {
@@ -116,13 +120,25 @@ func (s *Store) keepShow(ctx context.Context, k Keep, want ShowPolicy, r Reason,
 		if err != nil {
 			return err
 		}
+		wishes, err := st.wishes(ctx, out.ID)
+		if err != nil {
+			return err
+		}
 		if _, err := s.insertReason(ctx, tx, out, r, now, ""); err != nil {
+			return err
+		}
+		if mine, there := wishes[r]; there {
+			want.Policy = mine.widened(want.Policy)
+		}
+		wished, err := st.wish(ctx, out.ID, r, want.Policy)
+		if err != nil {
 			return err
 		}
 		next, profile := want, k.Profile
 		if sh.kept {
+			wishes[r] = want.Policy
 			next, profile = sh.policy, sh.profile
-			next.Policy = sh.policy.widened(want.Policy)
+			next.Policy = together(wishes)
 		} else {
 			if lacking != nil {
 				return lacking
@@ -134,7 +150,7 @@ func (s *Store) keepShow(ctx context.Context, k Keep, want ShowPolicy, r Reason,
 				return err
 			}
 		}
-		if woken, err = st.changeShow(ctx, sh, next, profile, r); err != nil || !woken {
+		if woken, err = st.changeShow(ctx, sh, next, profile, r, wished); err != nil || !woken {
 			return err
 		}
 		out, err = st.Get(ctx, out.ID)
@@ -178,16 +194,31 @@ func (s *Store) editShow(ctx context.Context, p Principal, id, revision int64, e
 		if sh.revision != revision {
 			return ErrStale
 		}
-		next, profile := sh.policy, sh.profile
+		next, profile, wished := sh.policy, sh.profile, false
 		if e.Policy != nil {
-			next.Policy = *e.Policy
-			if next.Future && next.Since.IsZero() {
-				if next.Since = sh.policy.Since; !sh.policy.Future {
-					if next.Since, err = st.DatabaseTime(ctx); err != nil {
+			wishes, err := st.wishes(ctx, sh.id)
+			if err != nil {
+				return err
+			}
+			want, r := *e.Policy, p.reason()
+			mine, there := wishes[r]
+			if want.Future && want.Since.IsZero() {
+				if want.Since = mine.Since; !mine.Future {
+					if want.Since, err = st.DatabaseTime(ctx); err != nil {
 						return err
 					}
 				}
 			}
+			if !there {
+				if _, err := s.insertReason(ctx, tx, Keep{ID: sh.id, TitleKey: sh.key, Scope: ScopeShow}, r, ms(s.now()), ""); err != nil {
+					return err
+				}
+			}
+			if wished, err = st.wish(ctx, sh.id, r, want); err != nil {
+				return err
+			}
+			wishes[r] = want
+			next.Policy = together(wishes)
 		}
 		if e.Feeds != nil {
 			next.Feeds = *e.Feeds
@@ -200,7 +231,7 @@ func (s *Store) editShow(ctx context.Context, p Principal, id, revision int64, e
 				return errors.New("keep: a show needs a profile")
 			}
 		}
-		if woken, err = st.changeShow(ctx, sh, next, profile, p.reason()); err != nil {
+		if woken, err = st.changeShow(ctx, sh, next, profile, p.reason(), wished); err != nil {
 			return err
 		}
 		out, err = st.Get(ctx, sh.id)
@@ -212,15 +243,42 @@ func (s *Store) editShow(ctx context.Context, p Principal, id, revision int64, e
 	return out, err
 }
 
-// changeShow is the one way what a show wants is changed, for a press and an
-// edit, with the show locked and read as sh. If something of what it wanted is
-// taken away, the policy it had is kept until a pass has seen to it: only so
-// can the pass tell what a person took away from what a corrected date did.
-// Of several such edits before a pass the first counts. The change raises the
-// revision, which stops a pass that is under way. It reports false if there is
-// nothing to change. A show nobody kept changes in any case: it is a new one
-// that has the old one's place (anew).
-func (s *Store) changeShow(ctx context.Context, sh showRow, next ShowPolicy, profile string, by Reason) (bool, error) {
+// narrowedBy is what the show wanted before, with what a person takes away from it
+// by next: all that wanted since the last pass that saw to such an edit.
+func (sh showRow) narrowedBy(next Policy) *Policy {
+	switch {
+	case !sh.policy.narrows(next):
+		return sh.narrowed
+	case sh.narrowed == nil:
+		return &sh.policy.Policy
+	}
+	before := sh.narrowed.widened(sh.policy.Policy)
+	return &before
+}
+
+// wishesChanged has a show that was read as sh follow what those who still keep it
+// want, after a reason of it was taken off.
+func (s *Store) wishesChanged(ctx context.Context, sh showRow, by Reason) (bool, error) {
+	wishes, err := s.wishes(ctx, sh.id)
+	if err != nil {
+		return false, err
+	}
+	next := sh.policy
+	next.Policy = together(wishes)
+	return s.changeShow(ctx, sh, next, sh.profile, by, true)
+}
+
+// changeShow is the one way what a show wants is changed, for a press, an edit
+// and a stop, with the show locked and read as sh. If a person takes away something
+// of what it wanted, the policy it had is kept until a pass has seen to it, with those
+// of all such edits before the pass (narrowedBy): only so can the pass tell what a
+// person took away from what a corrected date did, or a reason that went and is no
+// person's. wished says that some wish is another one now: then the revision is raised
+// also when the show wants the same, so that nobody edits what they have not seen.
+// That stops a pass that is under way. It reports false if there is nothing to
+// change. A show nobody kept changes in any case: it is a new one that has the old
+// one's place (anew).
+func (s *Store) changeShow(ctx context.Context, sh showRow, next ShowPolicy, profile string, by Reason, wished bool) (bool, error) {
 	was, err := json.Marshal(sh.policy)
 	if err != nil {
 		return false, err
@@ -231,16 +289,26 @@ func (s *Store) changeShow(ctx context.Context, sh showRow, next ShowPolicy, pro
 	}
 	same := string(was) == string(now) && sh.profile == profile
 	if same && sh.kept {
-		return false, nil
+		if !wished {
+			return false, nil
+		}
+		return true, s.showChanged(ctx, sh.id)
 	}
-	before, result, first := "", "changed", `CASE WHEN narrowed='' THEN ? ELSE narrowed END`
+	before, result, write := "", "changed", false
 	if !sh.kept && sh.looks > 0 { // it was kept before
-		before, first = anew, `?`
-	} else if sh.policy.narrows(next.Policy) {
-		before, result = string(was), "narrowed"
+		before, write = anew, true
+	} else if by.Reason == "owner" && sh.policy.narrows(next.Policy) {
+		result = "narrowed"
+		if !sh.anew {
+			raw, err := json.Marshal(ShowPolicy{Policy: *sh.narrowedBy(next.Policy)})
+			if err != nil {
+				return false, err
+			}
+			before, write = string(raw), true
+		}
 	}
-	if _, err := s.db.ExecContext(ctx, `UPDATE keep_titles SET monitor=?,profile=?,narrowed=`+first+`,updated_at=? WHERE id=?`,
-		string(now), profile, before, ms(s.now()), sh.id); err != nil {
+	if _, err := s.db.ExecContext(ctx, `UPDATE keep_titles SET monitor=?,profile=?,narrowed=CASE WHEN ?=1 THEN ? ELSE narrowed END,updated_at=? WHERE id=?`,
+		string(now), profile, store.BoolInt(write), before, ms(s.now()), sh.id); err != nil {
 		return false, err
 	}
 	if sh.kept {

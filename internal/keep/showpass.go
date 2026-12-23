@@ -48,12 +48,14 @@ func init() {
 	// for its season in a new order, at the one before (writeList).
 	//
 	// keep_show_choices is what people said of single episodes, by who they are
-	// (memberRow.who).
+	// (memberRow.who). keep_reasons.policy is what a reason of a show wants of it
+	// (showwish.go), and empty for any other.
 	store.Register("keep", showPassStep, `
 ALTER TABLE keep_titles ADD COLUMN look_at BIGINT;
 ALTER TABLE keep_titles ADD COLUMN looks INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE keep_titles ADD COLUMN narrowed TEXT NOT NULL DEFAULT '';
 ALTER TABLE keep_titles ADD COLUMN order_by TEXT NOT NULL DEFAULT '';
+ALTER TABLE keep_reasons ADD COLUMN policy TEXT NOT NULL DEFAULT '';
 CREATE INDEX keep_titles_look ON keep_titles(look_at,id) WHERE look_at IS NOT NULL;
 CREATE TABLE keep_members(
  show_id INTEGER NOT NULL REFERENCES keep_titles(id) ON DELETE CASCADE,

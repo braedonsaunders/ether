@@ -28,9 +28,9 @@ func (w *showWorld) changes(do func()) (woken int, revision, looks int64) {
 	return woken, after.revision - before.revision, after.looks - before.looks
 }
 
-// A press adds to what of a show is kept and never takes anything away; one
-// that adds nothing changes nothing but who keeps it. After a stop it starts
-// anew, also while the show's episodes are still being let go.
+// A press adds to what somebody wants of a show and never takes anything away; one
+// that adds nothing changes nothing. After a stop the show starts anew, also while
+// its episodes are still being let go.
 func TestPressOnShow(t *testing.T) {
 	s, _, clock := newTestStore(t)
 	ctx := t.Context()
@@ -52,12 +52,15 @@ func TestPressOnShow(t *testing.T) {
 			t.Fatal("a press took something away")
 		}
 	}
+	press(first, &Policy{Seasons: []int{2}}, false)
+	press(second, &Policy{Seasons: []int{2}}, true) // one more who wants it
 	press(second, &Policy{Seasons: []int{2}}, false)
 	press(second, &Policy{Seasons: []int{3}, Specials: true}, true)
 	press(first, &Policy{Future: true}, true)
 	since := clock.db
 	clock.db = clock.db.Add(48 * time.Hour)
-	press(second, &Policy{Future: true}, false) // new since the first time it was asked for
+	press(second, &Policy{Future: true}, true) // new to them since now, to the show since before
+	press(second, &Policy{Future: true}, false)
 	if sh := w.read(); !reflect.DeepEqual(sh.policy.Policy, Policy{Seasons: []int{2, 3}, Future: true, Since: since, Specials: true}) {
 		t.Fatalf("%+v", sh.policy)
 	}
@@ -65,14 +68,16 @@ func TestPressOnShow(t *testing.T) {
 	if sh := w.read(); !sh.policy.All || !sh.policy.Specials || !sh.policy.Since.Equal(since) {
 		t.Fatalf("%+v", sh.policy)
 	}
-	for _, p := range []Principal{first, second} {
-		must(svc.UnkeepShow(ctx, p, key))
+	must(svc.UnkeepShow(ctx, first, key))
+	if sh := w.read(); !reflect.DeepEqual(sh.policy.Policy, Policy{Seasons: []int{2, 3}, Future: true, Since: clock.db, Specials: true}) || sh.narrowed == nil {
+		t.Fatalf("what the other one wants: %+v", sh)
 	}
+	must(svc.UnkeepShow(ctx, second, key))
 	again := must(svc.KeepShow(ctx, second, key, &Policy{Seasons: []int{4}}))
 	if sh := w.read(); again.ID != k.ID || !sh.kept || !reflect.DeepEqual(sh.policy.Policy, Policy{Seasons: []int{4}}) || !sh.anew {
 		t.Fatalf("kept anew %+v", sh)
 	}
-	wantSaid(t, s, key, "kept owner", "kept owner", "show-changed changed", "show-changed changed", "show-changed changed", "stopped still-kept", "stopped", "kept owner")
+	wantSaid(t, s, key, "kept owner", "kept owner", "show-changed changed", "show-changed changed", "show-changed changed", "stopped still-kept", "show-changed narrowed", "stopped", "kept owner")
 	if _, err := svc.KeepShow(ctx, actor(3, "sources.view"), key, nil); !errors.Is(err, ErrForbidden) {
 		t.Fatal(err)
 	}
@@ -146,7 +151,7 @@ func TestPressWithoutProfile(t *testing.T) {
 	}
 }
 
-// An edit is of the show as it was shown, for the whole household. The policy
+// An edit is of the show as it was shown, and of what its editor wants. The policy
 // before the first one that takes something away is kept until a pass; an edit
 // that takes nothing away keeps none.
 func TestEditShow(t *testing.T) {
@@ -157,7 +162,7 @@ func TestEditShow(t *testing.T) {
 	edit := func(name string, e ShowEdit, changes bool, narrowed *Policy) showRow {
 		t.Helper()
 		before := w.read()
-		k, err := svc.EditShow(ctx, other, w.show.ID, before.revision, e)
+		k, err := svc.EditShow(ctx, keeper, w.show.ID, before.revision, e)
 		sh := w.read()
 		if err != nil || k.Revision != sh.revision || (sh.revision != before.revision) != changes || !reflect.DeepEqual(sh.narrowed, narrowed) {
 			t.Fatalf("%s: %+v, revision %d after %d, narrowed %+v, %v", name, k, sh.revision, before.revision, sh.narrowed, err)
@@ -225,7 +230,7 @@ func TestStopShow(t *testing.T) {
 			t.Fatalf("still kept %t, %d wakes, revision +%d", kept, woken, revision)
 		}
 	}
-	stop(keeper, true, 0)
+	stop(keeper, true, 1)
 	if _, err := svc.UnkeepShow(ctx, actor(3, "sources.manage"), w.show.TitleKey); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("someone without a part in it: %v", err)
 	}
@@ -286,7 +291,7 @@ func TestShowEpisodeWanted(t *testing.T) {
 			must(Service{Store: w.s}.UnkeepShow(w.t.Context(), keeper, w.show.TitleKey))
 		}, false},
 		{"its season taken out", func(w *showWorld) {
-			must(Service{Store: w.s}.EditShow(w.t.Context(), manager, w.show.ID, w.read().revision, ShowEdit{Policy: &Policy{Seasons: []int{2}}}))
+			must(Service{Store: w.s}.EditShow(w.t.Context(), keeper, w.show.ID, w.read().revision, ShowEdit{Policy: &Policy{Seasons: []int{2}}}))
 		}, false},
 		{"off since before it was kept", func(w *showWorld) {
 			w.exec(`INSERT INTO keep_show_choices(show_id,episode,choice) VALUES(?,'tmdb:1001','off')`, w.show.ID)

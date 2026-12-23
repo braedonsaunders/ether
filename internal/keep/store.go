@@ -766,7 +766,7 @@ func (s *Store) RemoveReason(ctx context.Context, id int64, r Reason) (bool, err
 
 // removeReason also reports whether r was one of the keep's reasons.
 func (s *Store) removeReason(ctx context.Context, id int64, r Reason) (removed, deleted bool, err error) {
-	left := false // to its show
+	left := false // to its show, or a show to those who still keep it
 	if !validReason(r.Reason) {
 		return false, false, fmt.Errorf("keep: unknown reason")
 	}
@@ -776,6 +776,17 @@ func (s *Store) removeReason(ctx context.Context, id int64, r Reason) (removed, 
 			return nil
 		} else if err != nil {
 			return err
+		}
+		var sh showRow // as it was
+		if scope == ScopeShow {
+			st := s.WithTx(tx)
+			err := st.showReady(ctx)
+			if err == nil {
+				sh, err = st.readShow(ctx, id)
+			}
+			if err != nil {
+				return err
+			}
 		}
 		res, err := tx.ExecContext(ctx, `DELETE FROM keep_reasons WHERE keep_id=? AND reason=? AND source=?`, id, r.Reason, r.Source)
 		if err != nil {
@@ -795,6 +806,10 @@ func (s *Store) removeReason(ctx context.Context, id int64, r Reason) (removed, 
 			if err := st.recordStopped(ctx, []int64{id}, r, false); err != nil || r.Reason == ReasonMonitor {
 				return err
 			}
+			if scope == ScopeShow {
+				left, err = st.wishesChanged(ctx, sh, r)
+				return err
+			}
 			if left, err = st.showOnly(ctx, id); err != nil || !left {
 				return err
 			}
@@ -805,9 +820,6 @@ func (s *Store) removeReason(ctx context.Context, id int64, r Reason) (removed, 
 		}
 		if scope == ScopeShow {
 			st := s.WithTx(tx)
-			if err := st.showReady(ctx); err != nil {
-				return err
-			}
 			removed = true
 			if err := st.recordStopped(ctx, []int64{id}, r, true); err != nil {
 				return err

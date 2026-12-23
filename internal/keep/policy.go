@@ -47,16 +47,23 @@ func (p Policy) clean() Policy {
 }
 
 func (p ShowPolicy) MarshalJSON() ([]byte, error) {
-	c := p.clean()
-	out := storedPolicy{Seasons: json.RawMessage(`"all"`), Future: c.Future, Since: ms(c.Since), Specials: c.Specials, Feeds: &p.Feeds, Auto: &p.Auto}
-	if !c.All {
-		seasons, err := json.Marshal(append([]int{}, c.Seasons...))
-		if err != nil {
-			return nil, err
-		}
-		out.Seasons = seasons
+	out, err := p.stored()
+	if err != nil {
+		return nil, err
 	}
+	out.Feeds, out.Auto = &p.Feeds, &p.Auto
 	return json.Marshal(out)
+}
+
+func (p Policy) stored() (storedPolicy, error) {
+	c := p.clean()
+	out := storedPolicy{Seasons: json.RawMessage(`"all"`), Future: c.Future, Since: ms(c.Since), Specials: c.Specials}
+	if c.All {
+		return out, nil
+	}
+	seasons, err := json.Marshal(append([]int{}, c.Seasons...))
+	out.Seasons = seasons
+	return out, err
 }
 
 func (p *ShowPolicy) UnmarshalJSON(data []byte) error {
@@ -85,9 +92,10 @@ func (p Policy) widened(q Policy) Policy {
 }
 
 // narrows reports whether q takes away something p kept: a season, all of
-// them, what is to come, the specials, or a part of what is new.
+// them, what is to come, the specials, or a part of what is new. Whoever keeps
+// every season keeps what is to come, whatever else is said.
 func (p Policy) narrows(q Policy) bool {
 	p, q = p.clean(), q.clean()
 	return p.All && !q.All || slices.ContainsFunc(p.Seasons, func(n int) bool { return !q.chooses(n) }) ||
-		p.Specials && !q.Specials || p.Future && (!q.Future || q.Since.After(p.Since))
+		p.Specials && !q.Specials || p.Future && !q.All && (!q.Future || q.Since.After(p.Since))
 }
