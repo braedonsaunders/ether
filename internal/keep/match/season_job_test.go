@@ -173,7 +173,7 @@ func TestSeasonJob(t *testing.T) {
 			}
 			if j.Status == keep.JobParked && len(must(w.Store.TitleDispatches(t.Context(), j.KeepID, j.TitleKey))) > 0 {
 				// As after a restart: its add is open, so nothing is sent again.
-				if j = w.run(w.NewPass(), j); j.Status != keep.JobParked || len(*sent) != tc.sent {
+				if j = w.run(w.NewPass(), j); j.Status == keep.JobFailed || len(*sent) != tc.sent {
 					t.Errorf("then %+v, sent %v", j, *sent)
 				}
 			}
@@ -184,7 +184,7 @@ func TestSeasonJob(t *testing.T) {
 			if bound := j.Status == keep.JobDone; bound != (b.HoldID != 0) || bound && (b.FilePath != epFile(4) || b.BoundBy != keep.BoundByMatch) {
 				t.Errorf("binding %+v", b)
 			}
-			if tried, until := keep.TriedRelease(j); tried != (j.Status == keep.JobFailed) || !until.Equal(tc.until) && tc.until != week || tc.until == week && until.Before(week) {
+			if tried, until := keep.TriedRelease(j); tried != (j.Status == keep.JobFailed && tc.note != "") || !until.Equal(tc.until) && tc.until != week || tc.until == week && until.Before(week) {
 				t.Errorf("tried %t until %s", tried, until)
 			}
 			if warned, _, err := w.Store.Attention(t.Context()); err != nil || warned {

@@ -10,7 +10,8 @@ import (
 // stored profile, as SearchForKeep and a season search rank what they find: with
 // the same gates, blocks, pins and limits. The row for t is among those returned
 // if Keep would take it. No indexer is asked. rel can come as it was ranked for
-// an episode: it is judged as the whole torrent and gets t's own target.
+// an episode: it is judged as the whole torrent, with the title IDs its source
+// reported (its target has them), and gets t's own target.
 func (s *Service) OfferedForKeep(ctx context.Context, t *core.Title, profile string, rel core.Release) ([]core.Release, error) {
 	if t == nil || core.ExplicitPlay(ctx) {
 		return nil, core.ErrNotFound
@@ -23,6 +24,9 @@ func (s *Service) OfferedForKeep(ctx context.Context, t *core.Title, profile str
 	ctx, _ = core.WithSearchCoverage(ctx)
 	ctx, _, _ = core.WithSearchGather(ctx)
 	ctx, _ = core.WithPrivateHashes(ctx)
+	if rel.Target != nil && rel.TitleIDs == (core.IDs{}) {
+		rel.TitleIDs = rel.Target.ReportedIDs
+	}
 	rel = askedAsPack(rel)
 	core.NotePrivate(ctx, []core.Release{rel})
 	return s.rankForKeep(ctx, t, profile, nil, normalizedRows, func(_ context.Context, search core.SearchRequest) ([]core.Release, func() error) {

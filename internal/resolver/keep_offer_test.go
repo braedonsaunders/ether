@@ -18,12 +18,19 @@ func TestOfferedForKeep(t *testing.T) {
 	uhd := lanternRow("uhd", "Paper.Lanterns.S02.2160p.WEB-DL.H265-GRP", 90000)
 	wrong := lanternRow("wrongseason", "Paper.Lanterns.S03.1080p.WEB-DL.H264-GRP", 20000)
 	other := lanternRow("othershow", "Harbor.Lights.S02.1080p.WEB-DL.H264-GRP", 20000)
-	all := []core.Release{pack, several, one, private, uhd, wrong, other}
+	// What only the source says decides: whose release it is, and its language.
+	named := lanternRow("named", "Lampions.S02.1080p.WEB-DL.H264-GRP", 20000)
+	named.TitleIDs = core.IDs{TVDB: 9077}
+	conflict := lanternRow("conflict", "Paper.Lanterns.S02.1080p.WEB-DL.H264-OTHER", 20000)
+	conflict.TitleIDs = core.IDs{TVDB: 1}
+	dual := lanternRow("dual", "Paper.Lanterns.S02.DUAL.1080p.WEB-DL.H264-GRP", 20000)
+	dual.SourceLanguage = "pt-BR"
+	all := []core.Release{pack, several, one, private, uhd, wrong, other, named, conflict, dual}
 	s, idx := seasonService(t, all...)
 	episodes := []*core.Title{lanternEpisode(2, 1), lanternEpisode(2, 3)}
 	// What a season's job carries of a row, for the episode of its list.
 	carried := func(r core.Release) core.Release {
-		return core.Release{Protocol: core.ProtocolTorrent, IndexerID: r.IndexerID, ID: r.ID, InfoHash: r.TorrentInfoHash(), Name: r.Name, Size: r.Size, Private: r.Private, Target: r.Target}
+		return core.Release{Protocol: core.ProtocolTorrent, IndexerID: r.IndexerID, ID: r.ID, InfoHash: r.TorrentInfoHash(), Name: r.Name, Size: r.Size, Private: r.Private, SourceLanguage: r.SourceLanguage, Target: r.Target}
 	}
 	found := map[string][2]*core.Release{}
 	for i, title := range episodes {

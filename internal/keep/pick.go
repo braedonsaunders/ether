@@ -51,6 +51,10 @@ type Pick struct {
 	Private bool   `json:"private,omitempty"`
 	Episode string `json:"episode,omitempty"` // the release was offered for (Story.id)
 	Season  bool   `json:"season,omitempty"`
+	// Language is what the source says of its releases' language
+	// (core.Release.SourceLanguage). Only a season's job has it: it is ranked
+	// without its source.
+	Language string `json:"language,omitempty"`
 }
 
 // ParsePick decodes a resume record as a pick and reports whether its

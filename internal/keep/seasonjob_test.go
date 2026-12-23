@@ -237,8 +237,10 @@ func TestSeasonJobEnded(t *testing.T) {
 		{"bound", Job{Status: JobDone}, false, time.Time{}},
 		{"refused", Job{Status: JobFailed, Outcome: JobNoRelease, Attempts: []Attempt{{ReleaseID: "pack", Content: hashA, Outcome: "refused"}}}, true, time.Time{}},
 		{"passed over", Job{Status: JobFailed, Outcome: JobNoRelease, Attempts: []Attempt{HeldNote("pack", hashA, until)}}, true, until},
+		{"excluded nowhere, but its episode is not out", Job{Status: JobFailed, Outcome: JobNoRelease, Attempts: []Attempt{{ReleaseID: "pack", Content: hashA, Outcome: "not-held"}}}, false, time.Time{}},
 		{"cancelled before anything was sent", Job{Status: JobCancelled}, false, time.Time{}},
-		{"cancelled later", Job{Status: JobCancelled, Adds: 1}, true, time.Time{}},
+		{"cancelled later", Job{Status: JobCancelled, Adds: 1, Attempts: []Attempt{{ReleaseID: "pack", Content: hashA, Outcome: "sent"}}}, true, time.Time{}},
+		{"cancelled while the account was full", Job{Status: JobCancelled, Adds: 1, Attempts: []Attempt{{ReleaseID: "pack", Content: hashA, Outcome: "account-full"}}}, false, time.Time{}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			w := newShowWorld(t, Policy{All: true}, 1)

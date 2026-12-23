@@ -135,6 +135,7 @@ type Resume struct {
 	Private    bool   `json:"private,omitempty"`
 	Episode    string `json:"episode,omitempty"` // of a pick (keep.Pick)
 	Season     bool   `json:"season,omitempty"`
+	Language   string `json:"language,omitempty"` // of a season's job (keep.Pick)
 	Next       int    `json:"next,omitempty"`
 	Offset     int    `json:"offset,omitempty"`
 	Prefix     string `json:"prefix,omitempty"`
@@ -1267,7 +1268,7 @@ func (p *pass) describe(ctx context.Context, d *decision, r core.Release, files 
 
 // pick is r's pick identity without its probe cursor or share waits.
 func (r Resume) pick() Resume {
-	return Resume{Version: r.Version, Source: r.Source, Release: r.Release, Content: r.Content, Target: r.Target, Name: r.Name, Size: r.Size, Private: r.Private, Episode: r.Episode, Season: r.Season}
+	return Resume{Version: r.Version, Source: r.Source, Release: r.Release, Content: r.Content, Target: r.Target, Name: r.Name, Size: r.Size, Private: r.Private, Episode: r.Episode, Season: r.Season, Language: r.Language}
 }
 
 // exact keeps the rows of the picked release (picks) and makes each one the
@@ -1294,7 +1295,7 @@ func (r Resume) exact(rows []core.Release) ([]core.Release, Resume) {
 
 // release is what a season's job carries, as its source listed it.
 func (r Resume) release() core.Release {
-	return core.Release{Protocol: core.ProtocolTorrent, IndexerID: r.Source, ID: r.Release, InfoHash: r.Content, Name: r.Name, Size: r.Size, Private: r.Private, Target: r.target()}
+	return core.Release{Protocol: core.ProtocolTorrent, IndexerID: r.Source, ID: r.Release, InfoHash: r.Content, Name: r.Name, Size: r.Size, Private: r.Private, SourceLanguage: r.Language, Target: r.target()}
 }
 
 // target is a fresh copy of the pick's stored file target; nil when it is

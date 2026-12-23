@@ -101,6 +101,11 @@ func TestBindHeldMeanwhile(t *testing.T) {
 			must(w.s.Update(w.t.Context(), k))
 		}, 3, nil},
 		{"its own off", func(w *showWorld) { w.choose(sxe(1, 3), choiceOff) }, 3, nil},
+		{"a person's, and no more the show's", func(w *showWorld) {
+			k := w.find(sxe(1, 3))
+			w.exec(`INSERT INTO keep_reasons(keep_id,reason,source,created_at) VALUES(?,?,?,0)`, k.ID, owner.Reason, owner.Source)
+			w.exec(`DELETE FROM keep_reasons WHERE keep_id=? AND reason='monitor'`, k.ID)
+		}, 3, nil},
 		{"the show stopped", (*showWorld).stop, 0, nil},
 		{"the show does nothing by itself", func(w *showWorld) { w.change(ShowEdit{Auto: &off}) }, 0, nil},
 		{"the lead let go", func(w *showWorld) { w.exec(`UPDATE keep_bindings SET hold_id=NULL WHERE title_key=?`, sxe(1, 1)) }, 0, ErrStale},
@@ -134,5 +139,32 @@ func TestBindHeldMeanwhile(t *testing.T) {
 	w, fills := heldShow(t, 3)
 	if _, err := w.s.BindHeld(t.Context(), w.show.ID, hashOf(1), fills, func() error { return ErrStale }); !errors.Is(err, ErrStale) {
 		t.Errorf("a private torrent chosen as public: %v", err)
+	}
+}
+
+// Cut between two pages, the first stays bound and is reported; the next call
+// binds the rest.
+func TestBindHeldCutBetweenPages(t *testing.T) {
+	w, fills := heldShow(t, 71)
+	ctx := t.Context()
+	boom, commits := errors.New("cut"), 0
+	w.s.commit = func(tx *sql.Tx) error {
+		if commits++; commits == 2 {
+			_ = tx.Rollback()
+			return boom
+		}
+		return tx.Commit()
+	}
+	bound, err := w.s.BindHeld(ctx, w.show.ID, hashOf(1), fills, fine)
+	if !errors.Is(err, boom) || len(bound) != showPage {
+		t.Fatalf("%d bound, %v", len(bound), err)
+	}
+	if rest := must(w.s.BindHeld(ctx, w.show.ID, hashOf(1), fills, fine)); len(rest) != 70-showPage {
+		t.Fatalf("then %d bound", len(rest))
+	}
+	for n := 2; n <= 71; n++ {
+		if b := must(w.s.Bindings(ctx, w.find(sxe(1, n)).ID))[0]; b.HoldID == 0 || b.Revision != 2 {
+			t.Fatalf("episode %d: %+v", n, b)
+		}
 	}
 }

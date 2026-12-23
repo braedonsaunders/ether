@@ -61,9 +61,9 @@ type Fill struct {
 // BindHeld binds titles of a show to files of the torrent content, which another
 // title has bound already, and returns the keeps it bound. A page is one
 // transaction, with one question to the show and one word to whoever listens. A
-// title that is not as its vacancy says any more, or that is not wanted, is left
-// out; so is everything if the show does not fill itself any more. ErrStale: the
-// torrent is not held as it was read. check is asked before anything is written.
+// title that is not as its vacancy says any more, that is not wanted, or that the
+// show does nothing for by itself (filledBy), is left out. ErrStale: the torrent
+// is not held as it was read. check is asked before anything is written.
 func (s *Store) BindHeld(ctx context.Context, show int64, content string, fills []Fill, check func() error) (bound []int64, err error) {
 	fills = slices.Clone(fills)
 	slices.SortFunc(fills, func(a, b Fill) int { return cmp.Compare(a.KeepID, b.KeepID) })
@@ -97,7 +97,11 @@ func (s *Store) bindPage(ctx context.Context, show int64, content string, page [
 		}
 	}
 	sh, err := s.readShow(ctx, show)
-	if err != nil || !sh.fills() {
+	if err != nil {
+		return nil, err
+	}
+	its, err := s.filledBy(ctx, sh, ids)
+	if err != nil || len(its) == 0 {
 		return nil, err
 	}
 	vacant, err := s.Vacancies(ctx, ids)
@@ -109,7 +113,7 @@ func (s *Store) bindPage(ctx context.Context, show int64, content string, page [
 		return nil, err
 	}
 	page = slices.DeleteFunc(slices.Clone(page), func(f Fill) bool {
-		return vacant[f.KeepID] != f.Vacancy || slices.Contains(not, f.KeepID)
+		return vacant[f.KeepID] != f.Vacancy || !slices.Contains(its, f.KeepID) || slices.Contains(not, f.KeepID)
 	})
 	if len(page) == 0 {
 		return nil, nil

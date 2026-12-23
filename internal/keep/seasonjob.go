@@ -47,14 +47,8 @@ func (s *Store) permitted(ctx context.Context, j Job) (bool, error) {
 	if ok, err := s.applied(ctx, "keep", showPassStep); err != nil || !ok {
 		return false, err
 	}
-	var profile string
-	var reasons []Reason
-	if err := s.each(ctx, `SELECT k.profile,r.reason,r.source FROM keep_titles k JOIN keep_reasons r ON r.keep_id=k.id WHERE k.id=?`, func(rows *sql.Rows) error {
-		var r Reason
-		err := rows.Scan(&profile, &r.Reason, &r.Source)
-		reasons = append(reasons, r)
-		return err
-	}, j.KeepID); err != nil {
+	reasons, err := s.Reasons(ctx, j.KeepID)
+	if err != nil {
 		return false, err
 	}
 	for _, r := range reasons {
@@ -66,15 +60,27 @@ func (s *Store) permitted(ctx context.Context, j Job) (bool, error) {
 		if err != nil {
 			return false, err
 		}
-		if sh.fills() && sh.profile == profile && (sh.narrowed == nil || !Listed(reasons)) {
-			return true, nil
+		if fills, err := s.filledBy(ctx, sh, []int64{j.KeepID}); err != nil || len(fills) > 0 {
+			return err == nil, err
 		}
 	}
 	return false, nil
 }
 
-// fills reports whether the show gets its missing episodes by itself.
-func (sh showRow) fills() bool { return sh.kept && !sh.anew && sh.policy.Auto }
+// filledBy are those of keeps for which the show does something by itself, as
+// far as the show and its reason say (permitted); none if it does nothing by
+// itself at all.
+func (s *Store) filledBy(ctx context.Context, sh showRow, keeps []int64) ([]int64, error) {
+	if !sh.kept || sh.anew || !sh.policy.Auto {
+		return nil, nil
+	}
+	q := `SELECT k.id FROM keep_titles k JOIN keep_reasons r ON r.keep_id=k.id AND r.reason=? AND r.source=? WHERE k.profile=? AND k.id IN (` + marks(len(keeps)) + `)`
+	if sh.narrowed != nil {
+		q += ` AND NOT ` + listedSQL("k.id")
+	}
+	by := showReason(sh.id)
+	return s.readIDs(ctx, q, append([]any{by.Reason, by.Source, sh.profile}, anys(keeps)...)...)
+}
 
 // permittedAdd is permitted for the job of the open add d.
 func (s *Store) permittedAdd(ctx context.Context, d Dispatch) (bool, error) {
@@ -119,14 +125,15 @@ func (s *Store) takeOver(ctx context.Context, tx *sql.Tx, j Job, batch string) e
 
 // TriedRelease is what a season's job says of its release once it has ended
 // without a copy: whether that is a reason not to take it for the season again,
-// and until when; zero is for good. A job that a server closed because it does
-// not know the kind says nothing, nor does one that was cancelled before
-// anything was sent.
+// and until when; zero is for good. Only what became of the release counts, as
+// its attempts say. A job that ended for its title (not out, renumbered, not
+// wanted) before that says nothing, and neither does one that found the account
+// full or one closed by a server that does not know the kind.
 func TriedRelease(j Job) (tried bool, until time.Time) {
-	switch {
-	case j.active(), j.Status == JobDone, j.Reason == ReasonInvalidJob, j.Status == JobCancelled && j.Adds == 0:
+	p, _ := ParsePick(j.ResumeRelease)
+	last, ok := lastAttempt(j.Attempts, p.Release, p.Content)
+	if !ok || j.active() || j.Status == JobDone || j.Reason == ReasonInvalidJob || last.seen() || last.Outcome == "account-full" {
 		return false, time.Time{}
 	}
-	p, _ := ParsePick(j.ResumeRelease)
 	return true, HeldUntil(j.Attempts, p.Release, p.Content, time.Time{})
 }
