@@ -110,6 +110,9 @@ func TestKeptListPage(t *testing.T) {
 			t.Errorf("%s: %v, want %v", query, got, want)
 		}
 	}
+	if !page["enabled"].(bool) {
+		t.Fatal("the list does not say that Keep is on")
+	}
 	one := f.call(f.read, "GET", "/"+episode, 200)
 	if entry := one["keeps"].([]any)[0].(map[string]any); entry["kind"] != "episode" || entry["createdAt"] == nil || len(one) != 2 {
 		t.Fatal(one)

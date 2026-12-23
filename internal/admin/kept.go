@@ -326,6 +326,7 @@ func (h *Handler) keptList(r *http.Request, p keep.Principal, limit int, details
 		frozen = append(frozen, account)
 	}
 	out["page"], out["limit"], out["total"], out["counts"], out["frozen"] = n, limit, list.Total, counts, frozen
+	out["enabled"] = h.deps.Kept.On()
 	return out, nil
 }
 
