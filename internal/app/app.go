@@ -1165,12 +1165,9 @@ func (a *App) applyConfig(c config.Config) {
 	a.tmdb.UpdateConfig(c.Catalog)
 	a.llmHealth.SetConfig(c.LLM)
 	a.llm.UpdateConfig(c.LLM)
-	usenet, providers := a.resolver.KeepsUsenet(), "" // nothing is kept on them else
-	if usenet {
-		providers = a.fetcher.ProviderSet()
-	}
+	providers := a.keepSet()
 	a.fetcher.UpdateConfig(c.Usenet)
-	providersChanged := usenet && a.fetcher.ProviderSet() != providers
+	providersChanged := a.keepSet() != providers
 	a.syncProviderScope()
 	a.sites.ApplyConfig(c)
 	// Plugin sources join the search manager and the resolver in the one
@@ -1189,7 +1186,7 @@ func (a *App) applyConfig(c config.Config) {
 	if accountsChanged || providersChanged {
 		a.keepMirror.MarkAll() // the kept list follows it
 	}
-	if providersChanged && a.resolver.KeepsUsenet() {
+	if providersChanged && a.keepRunner.Store != nil {
 		a.keepRunner.Store.Changed(context.Background()) // nobody has asked these for the kept NZBs
 	}
 	a.resolver.UpdateConfig(sources)

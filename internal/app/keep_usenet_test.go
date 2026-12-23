@@ -25,8 +25,7 @@ import (
 )
 
 // The whole way on this server's own wiring, from the press to Ready: a film
-// that only Usenet has. While it is held back, neither the indexer nor the
-// provider hears anything of it.
+// that only Usenet has. Without a provider the indexer hears nothing of it.
 func TestKeepUsenet(t *testing.T) {
 	for _, on := range []bool{true, false} {
 		t.Run(fmt.Sprint(on), func(t *testing.T) {
@@ -80,20 +79,15 @@ func TestKeepUsenet(t *testing.T) {
 			t.Cleanup(func() { a.Close() })
 			if err := a.cfg.Update(func(c *config.Config) error {
 				c.Keep.Enabled = true
-				c.Usenet.Providers = []config.UsenetProvider{srv.Provider("p", 4)}
+				if on {
+					c.Usenet.Providers = []config.UsenetProvider{srv.Provider("p", 4)}
+				}
 				c.Indexers = []config.Indexer{{ID: "news", Name: "News", URL: indexer.URL, APIKey: "test-key", Enabled: true}}
 				return nil
 			}); err != nil {
 				t.Fatal(err)
 			}
-			if a.fetcher.ProviderSet() == "" {
-				a.fetcher.Update([]config.UsenetProvider{srv.Provider("p", 4)})
-				a.indexers.ApplyConfig(*a.cfg.Get())
-			}
-			if on {
-				a.resolver.KeepUsenetForTests()
-			}
-			// Held back, the Usenet providers are none of Keep's business.
+			a.applyConfig(*a.cfg.Get())
 			if _, got := a.keepConfigured()[keep.UsenetProvider]; got != on {
 				t.Fatal("configured:", got)
 			}
@@ -134,7 +128,7 @@ func TestKeepUsenet(t *testing.T) {
 			if !on {
 				until("the search", func(r keep.TitleRow) bool { return r.Active != nil && r.Active.Status == keep.JobParked })
 				if got := srv.Stats().Commands; searches.Load()+downloads.Load() != 0 || len(got) != 0 {
-					t.Fatalf("held back: %d searches, %d downloads, %v", searches.Load(), downloads.Load(), got)
+					t.Fatalf("no provider: %d searches, %d downloads, %v", searches.Load(), downloads.Load(), got)
 				}
 				return
 			}

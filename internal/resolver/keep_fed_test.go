@@ -69,6 +69,8 @@ func TestRankFedForKeep(t *testing.T) {
 	}
 	s.vault = askedLibrary{Store: library, t: t}
 	idx.asked = nil
+	// A search finds NZBs as well then; what the feeds bring is torrents alone.
+	s.keepUsenet, s.keepMayFetch = func() bool { return true }, func(core.Release) bool { return true }
 	got := s.RankFedForKeep(t.Context(), asked("1080p", first, second, lanternEpisode(2, 3)), all, never)
 	if len(got) != 3 || got[0].Err != nil || got[1].Err != nil || got[2].Err != nil || !slices.Equal(names(got[0].Eligible), names(want)) {
 		t.Fatalf("a feed's are %+v, want %v", got, names(want))

@@ -246,7 +246,7 @@ func TestReviewSeasonUsenet(t *testing.T) {
 		return []core.Release{pack, single, other}, nil
 	}
 	for _, on := range []bool{false, true} {
-		s.keepUsenet, s.keepMayFetch = on, func(core.Release) bool { return true }
+		s.keepUsenet, s.keepMayFetch = func() bool { return on }, func(core.Release) bool { return true }
 		got, err := s.ReviewSeasonForKeep(t.Context(), []core.KeepSeasonEpisode{{Title: lanternEpisode(2, 1), Profile: "1080p"}})
 		if err != nil || got[0].Err != nil {
 			t.Fatal(on, got, err)

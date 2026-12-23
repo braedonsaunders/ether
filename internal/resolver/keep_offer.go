@@ -97,7 +97,7 @@ func (s *Service) RankFedForKeep(ctx context.Context, titles []core.KeepSeasonEp
 	ctx, _, _ = core.WithSearchGather(ctx)
 	ctx, _ = core.WithPrivateHashes(ctx)
 	core.NotePrivate(ctx, rows)
-	rows = seasonRows(rows)
+	rows = slices.DeleteFunc(seasonRows(rows), func(r core.Release) bool { return r.Protocol != core.ProtocolTorrent }) // an NZB is found by a search
 	var out []core.KeepSeasonReview
 	for i, t := range titles {
 		if ctx.Err() != nil || i > 0 && giveWay() {

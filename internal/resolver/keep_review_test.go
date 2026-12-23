@@ -367,9 +367,9 @@ func TestKeepReviewVerdicts(t *testing.T) {
 	}
 }
 
-// Once Keep takes Usenet, NZBs are asked for and ranked with the torrents by
+// With Usenet providers, NZBs are asked for and ranked with the torrents by
 // the same rules, each only from where Keep may download it or when it is
-// stored. Until then no Usenet source is asked and none is listed.
+// stored. Without any no Usenet source is asked and none is listed.
 func TestKeepSearchUsenet(t *testing.T) {
 	nzb := func(id, name, indexer string) core.Release {
 		r := rel(id, name, 8000)
@@ -389,12 +389,9 @@ func TestKeepSearchUsenet(t *testing.T) {
 	}
 	for _, on := range []bool{false, true} {
 		idx := &keepIndex{t: t, fakeIndexer: &fakeIndexer{releases: rows()}}
-		s := New(idx, nil, store.OpenTest(t), testCfg(), Options{KeepMayFetch: func(r core.Release) bool { return r.IndexerID == "news" },
+		s := New(idx, nil, store.OpenTest(t), testCfg(), Options{KeepUsenet: func() bool { return on }, KeepMayFetch: func(r core.Release) bool { return r.IndexerID == "news" },
 			KeepPrivate: func(_ context.Context, r core.Release) bool { return r.IndexerID == "news" }})
 		t.Cleanup(func() { _ = s.Close() })
-		if on {
-			s.KeepUsenetForTests()
-		}
 		review, err := s.ReviewForKeep(t.Context(), matrixTitle(), "1080p")
 		if err != nil {
 			t.Fatal(err)
@@ -415,7 +412,7 @@ func TestKeepSearchUsenet(t *testing.T) {
 		if on {
 			want, others = "vault-nzb:x hd best small", 0 // as Play ranks them
 		}
-		if strings.Join(got, " ") != want || review.NonTorrents != others || s.KeepsUsenet() != on {
+		if strings.Join(got, " ") != want || review.NonTorrents != others {
 			t.Errorf("usenet %v: %q, %d others", on, got, review.NonTorrents)
 		}
 		if on && (reasons["addon"] != core.KeepNotEligible || reasons["other"] != core.KeepTitleMismatch) {

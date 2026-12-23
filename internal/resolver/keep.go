@@ -15,8 +15,8 @@ import (
 	"github.com/braedonsaunders/ether/internal/vault"
 )
 
-// SearchForKeep returns the releases Keep can get, torrents and, once that is
-// switched on, NZBs (keepTakes), ranked together under the stored profile.
+// SearchForKeep returns the releases Keep can get, torrents and, where there are
+// Usenet providers, NZBs (keepTakes), ranked together under the stored profile.
 // An incomplete result can prove a match, never a definitive miss. Run only
 // the primary search, without Play's live search, rescue or health checks.
 // Private torrents are ranked as Play ranks them: privacy is recorded
@@ -78,7 +78,8 @@ func keepLane(ctx context.Context) context.Context {
 // A source that refuses Keep for good is no gap in a search of all of them, but
 // when it is the only one asked nobody has answered.
 func (s *Service) askForKeep(ctx context.Context, search core.SearchRequest) ([]core.Release, error) {
-	if !s.keepUsenet {
+	usenet := s.keepsNZBs()
+	if !usenet {
 		ctx = core.WithTorrentOnlySearch(ctx)
 	}
 	rows, err := s.indexer.Search(ctx, search)
@@ -87,7 +88,7 @@ func (s *Service) askForKeep(ctx context.Context, search core.SearchRequest) ([]
 		core.NoteSearchIncomplete(ctx)
 	}
 	rows = s.stripNativeLocalFiles(rows)
-	if s.keepUsenet {
+	if usenet {
 		// A pick and its candidate say so before anything is downloaded.
 		rows = slices.Clone(rows)
 		for i := range rows {
@@ -181,7 +182,8 @@ func (s *Service) rankForKeep(ctx context.Context, t *core.Title, profile string
 	// Mixed sources, the local library and a strict pin can still supply
 	// other protocols. Do not let them change the ranking or the snapshot.
 	all := len(rows)
-	rows = slices.DeleteFunc(slices.Clone(rows), func(r core.Release) bool { return !s.keepTakes(r.Protocol) })
+	usenet := s.keepsNZBs()
+	rows = slices.DeleteFunc(slices.Clone(rows), func(r core.Release) bool { return !keepTakes(r, usenet) })
 	var trace *Trace
 	if review != nil {
 		trace = &Trace{}
@@ -217,7 +219,7 @@ func (s *Service) rankForKeep(ctx context.Context, t *core.Title, profile string
 	}
 	if review != nil {
 		review.IndexerRows, review.Ranked = indexerRows, !strict
-		if !s.keepUsenet { // else NZBs are listed, and the rest is nothing Keep could get
+		if !usenet { // else NZBs are listed, and the rest is nothing Keep could get
 			review.NonTorrents = all - len(rows)
 		}
 		s.ruledOutForKeep(review, t, p, rows, ranked, gated, trace)
@@ -248,13 +250,13 @@ func withSaid(r core.Release, said map[string]core.Release) core.Release {
 	return r
 }
 
-// keepTakes reports whether Keep ranks releases of this protocol.
-func (s *Service) keepTakes(protocol string) bool {
-	return protocol == core.ProtocolTorrent || s.keepUsenet && protocol == core.ProtocolUsenet
-}
+// keepsNZBs reports whether Keep can get copies from Usenet here now.
+func (s *Service) keepsNZBs() bool { return s.keepUsenet != nil && s.keepUsenet() }
 
-// KeepsUsenet reports whether Keep gets Usenet copies on this server.
-func (s *Service) KeepsUsenet() bool { return s.keepUsenet }
+// keepTakes reports whether Keep ranks releases of r's protocol.
+func keepTakes(r core.Release, usenet bool) bool {
+	return r.Protocol == core.ProtocolTorrent || usenet && r.Protocol == core.ProtocolUsenet
+}
 
 // playStarts counts the plays a source is being looked for.
 type playStarts struct {
@@ -278,10 +280,6 @@ const playOpens = 10 * time.Second
 func (s *Service) PlayStarts() bool {
 	return s.plays.now.Load() > 0 || time.Since(time.Unix(0, s.plays.last.Load())) < playOpens
 }
-
-// KeepUsenetForTests lets Keep get Usenet copies. Call it before the server
-// or the matcher runs.
-func (s *Service) KeepUsenetForTests() { s.keepUsenet = true }
 
 // KeepSameQuality reports whether the stored profile holds a and b for the
 // same quality: one group of its order or, without an order, one source and
@@ -391,9 +389,9 @@ func (s *Service) RankHeldForKeep(ctx context.Context, t *core.Title, profile st
 // ranks, before library rows join them: attached and native local files are
 // direct releases, so they are not counted.
 func (s *Service) countIndexerRows(rows []core.Release) int {
-	n := 0
+	n, usenet := 0, s.keepsNZBs()
 	for _, r := range rows {
-		if s.keepTakes(r.Protocol) && !r.GrantedLocalFile() {
+		if keepTakes(r, usenet) && !r.GrantedLocalFile() {
 			n++
 		}
 	}

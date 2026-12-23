@@ -18,15 +18,14 @@ import (
 	"github.com/braedonsaunders/ether/internal/vault"
 )
 
-// keepUsenet is how Keep gets a copy from Usenet here. It is nil while that is
-// held back (resolver.Service.KeepsUsenet), so nothing is downloaded or
-// checked then.
+// keepUsenet is how Keep gets a copy from Usenet here. Without providers (keepSet)
+// it gets none.
 func (a *App) keepUsenet() *match.Usenet {
-	if !a.resolver.KeepsUsenet() || a.indexers == nil || a.engine == nil {
+	if a.indexers == nil || a.engine == nil {
 		return nil
 	}
 	return &match.Usenet{
-		Set: a.fetcher.ProviderSet, Known: a.keptNZBsKnown, Playing: a.somebodyPlays,
+		Set: a.keepSet, Known: a.keptNZBsKnown, Playing: a.somebodyPlays,
 		SameQuality: a.resolver.KeepSameQuality,
 		Names:       a.indexers.KeepNames, Stored: a.indexers.StoredNZB, Fetch: a.indexers.FetchForKeep, End: a.indexers.KeepFetchEnd, Later: a.keepLater,
 		Layout: a.keepLayout, Check: a.keepCheck, Look: a.keepLook, Turn: a.keepNZBTurn,
@@ -71,12 +70,7 @@ func (a *App) keepLook(ctx context.Context, rec *vault.Record, ask match.NZBAsk)
 }
 
 // keepSet is the set of providers whose copies Keep looks after, "" for none.
-func (a *App) keepSet() string {
-	if !a.resolver.KeepsUsenet() {
-		return ""
-	}
-	return a.fetcher.ProviderSet()
-}
+func (a *App) keepSet() string { return a.fetcher.ProviderSet() }
 
 // somebodyPlays is the one question before each thing Keep asks of Usenet. A play
 // that only starts counts too.
@@ -140,7 +134,7 @@ func (n *nzbNotes) take() (key vault.Key, note nzbNote, ok bool) {
 
 // noteNZB is told of a stored NZB on this server.
 func (a *App) noteNZB(key vault.Key, note nzbNote) {
-	if a.resolver != nil && a.resolver.KeepsUsenet() {
+	if a.keepOn() && a.keepSet() != "" {
 		a.keepNZBNotes.add(key, note)
 	}
 }

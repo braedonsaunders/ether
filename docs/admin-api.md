@@ -767,8 +767,8 @@ Keep's own source refusals the search met, as on a job. `heldIncomplete`
 is true unless every active debrid account was read completely by a
 listing that can prove a release is not there; accounts without a listing
 (Premiumize, Debridge) and presence-only or rolling listings (TorBox,
-Torrin, Debrid-Link, Offcloud) leave it true. `nonTorrents` counts the releases of other protocols left out while Keep
-takes torrents only, and is 0 once Usenet releases are listed. `omitted` counts releases left off the list: at most 128
+Torrin, Debrid-Link, Offcloud) leave it true. `nonTorrents` counts the releases of other protocols left out while the
+server has no Usenet providers, and is 0 once it has: Usenet releases are listed then. `omitted` counts releases left off the list: at most 128
 eligible and 64 ruled-out releases are kept, within a size limit.
 
 `eligible` lists the releases Keep would take, best first, and `ruledOut`
@@ -866,6 +866,7 @@ The response is a candidate review's, with these fields besides:
   this season it has; and `accounts`, each configured account that has the
   torrent, with `account` (its ID), `name`, `service` and `finished`. The
   row's `size` is 0 when the source gave only that of one file.
+  A Usenet row has an empty `accounts`: its `held` says whether the server has the NZB.
   `contents` is `named` when the release name lists the episodes, `known` when
   a file list Ether already stored has been read for them, and `unknown` in
   every other case: when the name says only the season, when releases may
@@ -939,6 +940,7 @@ bound title keeps its release and gets no job.
 | 409 | `busy` | The title's job is queued or running, or an add of the title is still being confirmed |
 | 409 | `pinned` | A strict pin chooses the release |
 | 409 | `choice_stale` | The token is unknown or revoked, or the list is older than six hours or no longer matches the keep, its profile, its episode or the bound release |
+| 409 | `older_server` | The release is on Usenet, and one server of the cluster runs a version that does not know such copies |
 | 409 | `changed` | Another episode is still kept under this number, because the show's numbers changed |
 | 409 | `no_pick` | `DELETE` when the title has no pick |
 | 503 | `keep_unavailable` | Keep is not available on this server, or the server is shutting down |

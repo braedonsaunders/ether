@@ -157,6 +157,9 @@ type Options struct {
 	// KeptCredentials is the live debrid provider to credential map the
 	// kept copy's routes are checked against.
 	KeptCredentials func() map[string]string
+	// KeepUsenet reports whether this server has Usenet providers now: without any
+	// Keep neither asks for NZBs nor lists them. Nil for none.
+	KeepUsenet func() bool
 	// KeepMayFetch reports whether Keep may download a release's NZB from
 	// where it was found; nil: from nowhere.
 	KeepMayFetch func(core.Release) bool
@@ -446,9 +449,7 @@ type inflight struct {
 
 // Service implements core.Resolver.
 type Service struct {
-	// keepUsenet says whether Keep asks for Usenet releases and gets them. It
-	// is off, and only tests turn it on, until that has been proven.
-	keepUsenet                bool
+	keepUsenet                func() bool                              // Options.KeepUsenet
 	plays                     playStarts                               // for Keep, which gives way to them
 	keepMayFetch              func(core.Release) bool                  // Options.KeepMayFetch
 	keepPrivate               func(context.Context, core.Release) bool // Options.KeepPrivate
@@ -700,6 +701,7 @@ func New(indexer core.Indexer, health core.HealthChecker, db *sql.DB, cfg config
 		keptContent:          opts.KeptContent,
 		keptMissing:          opts.KeptMissing,
 		keptCredentials:      opts.KeptCredentials,
+		keepUsenet:           opts.KeepUsenet,
 		keepMayFetch:         opts.KeepMayFetch,
 		keepPrivate:          opts.KeepPrivate,
 		fetchHeld:            opts.FetchHeld,

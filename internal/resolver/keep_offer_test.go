@@ -162,8 +162,8 @@ func TestOfferedNZBForKeep(t *testing.T) {
 		}
 		return row
 	}
-	offered("held back", false)
-	s.keepUsenet = true
+	offered("no providers", false)
+	s.keepUsenet = func() bool { return true }
 	ranked := offered("found", true)
 	pin := func(r core.Release) {
 		t.Helper()
