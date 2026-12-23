@@ -8,6 +8,7 @@ import (
 	"errors"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -44,6 +45,93 @@ func (c *Catalog) StoredEpisodeList(ctx context.Context, show core.RatingKey) (c
 	}
 	defer tx.Rollback()
 	return c.readEpisodeList(ctx, tx, t, out)
+}
+
+// LoadSeasons loads those of a show's seasons that were never published, in the
+// order the household sees the show in, waits for them, and returns how many are
+// published now. One that was published costs no request here, however old it is
+// or however many episodes it lacks. A season that fails keeps none of the others
+// back. One that the show's stored list of seasons does not have is passed over.
+func (c *Catalog) LoadSeasons(ctx context.Context, show core.RatingKey, seasons []int) (loaded int, err error) {
+	if show.Kind() != core.KindShow {
+		return 0, core.ErrNotFound
+	}
+	t, err := c.bareStoredTitle(ctx, show)
+	if err != nil {
+		return 0, err
+	}
+	if t.Adult {
+		return 0, core.ErrNotFound
+	}
+	effective, err := c.effectiveEpisodeOrder(ctx, t)
+	if err != nil {
+		return 0, err
+	}
+	placed, own, err := c.neverPublished(ctx, t, effective.Order, seasons)
+	if err != nil || len(placed)+len(own) == 0 {
+		return 0, err
+	}
+	for _, season := range placed {
+		if ctx.Err() == nil {
+			err = errors.Join(err, c.ensureOrderSeason(ctx, t, effective.Order, season))
+		}
+	}
+	if c.TMDBConfigured() {
+		errs := make([]error, len(own))
+		slots := make(chan struct{}, seasonLoads)
+		var loads sync.WaitGroup
+		for i, season := range own {
+			slots <- struct{}{}
+			loads.Go(func() {
+				defer func() { <-slots }()
+				if ctx.Err() == nil {
+					_, errs[i] = c.fetchSeason(ctx, t.IDs.TMDB, season)
+				}
+			})
+		}
+		loads.Wait()
+		err = errors.Join(err, errors.Join(errs...))
+	}
+	if ctx.Err() != nil {
+		err = errors.Join(err, ctx.Err())
+	}
+	// Counted also when ctx is over: some were stored before.
+	still, stillOwn, unread := c.neverPublished(context.WithoutCancel(ctx), t, effective.Order, seasons)
+	if unread != nil {
+		return 0, errors.Join(err, unread)
+	}
+	return len(placed) + len(own) - len(still) - len(stillOwn), err
+}
+
+// neverPublished are those of a show's seasons that its order's provider lists
+// (placed), and those that the catalogue has a header of its own of, without
+// one of them ever having been published.
+func (c *Catalog) neverPublished(ctx context.Context, show *core.Title, order core.EpisodeOrder, seasons []int) (placed []orderSeason, own []int, err error) {
+	if providerLayout(show, order) {
+		listed, _, err := readOrderManifest(ctx, c.db, show.Key, order)
+		if err != nil {
+			return nil, nil, err
+		}
+		for _, s := range listed {
+			if s.fetched <= 0 && slices.Contains(seasons, s.Season) {
+				placed = append(placed, s)
+			}
+		}
+		if !addsSpecials(show, order) || !slices.Contains(seasons, 0) {
+			return placed, nil, nil
+		}
+		seasons = []int{0}
+	}
+	counts := map[int]seasonCount{}
+	if _, err := c.canonicalSeasonCounts(ctx, c.db, show.Key, counts); err != nil {
+		return nil, nil, err
+	}
+	for _, season := range seasons {
+		if n, there := counts[season]; there && !n.published {
+			own = append(own, season)
+		}
+	}
+	return placed, own, nil
 }
 
 // beginEpisodeList starts a transaction whose reads all see one state.
@@ -113,11 +201,16 @@ func (c *Catalog) seasonCounts(ctx context.Context, db identityQueryDB, show *co
 	for _, s := range seasons {
 		counts[s.Season] = seasonCount{s.EpisodeCount, s.fetched > 0}
 	}
-	if order.Source != core.MetadataTMDB && show.IDs.TMDB > 0 && !show.Key.Allocated() {
-		// TMDB's specials are added to this order's. Nobody counts both.
-		counts[0] = seasonCount{}
+	if addsSpecials(show, order) {
+		counts[0] = seasonCount{} // nobody counts both
 	}
 	return counts, true, nil
+}
+
+// addsSpecials reports whether TMDB's specials are added to those of another
+// provider's order.
+func addsSpecials(show *core.Title, order core.EpisodeOrder) bool {
+	return providerLayout(show, order) && order.Source != core.MetadataTMDB && show.IDs.TMDB > 0 && !show.Key.Allocated()
 }
 
 // canonicalSeasonCounts reads the headers of the catalogue's own seasons, and
