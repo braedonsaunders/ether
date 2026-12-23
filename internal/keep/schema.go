@@ -262,6 +262,12 @@ CREATE INDEX keep_jobs_wait_account ON keep_jobs(wait_provider_id,wait_account_f
 	store.Register("keep", 18, `
 CREATE INDEX keep_jobs_latest ON keep_jobs(keep_id,title_key,id DESC);
 `)
-	// Job.Found; an existing job has found nothing.
-	store.Register("keep", 21, `ALTER TABLE keep_jobs ADD COLUMN found INTEGER NOT NULL DEFAULT 0;`)
+	// Job.Found; an existing job has found nothing. keep_jobs_keep is the
+	// beginning of keep_jobs_latest, and progress is counted from the jobs
+	// shown, so nothing looks for a batch.
+	store.Register("keep", 21, `
+ALTER TABLE keep_jobs ADD COLUMN found INTEGER NOT NULL DEFAULT 0;
+DROP INDEX IF EXISTS keep_jobs_keep;
+DROP INDEX IF EXISTS keep_jobs_batch;
+`)
 }
