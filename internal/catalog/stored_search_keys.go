@@ -656,8 +656,9 @@ func consolidateSingleTermPostings(query searchQuery, arms []storedPostingArm) [
 		switch {
 		case arm.franchise, strings.HasPrefix(arm.gram, "u:"), arm.tier == postingCorrection:
 			extra = append(extra, arm)
-		case !short && arm.tier == postingWordStart && arm.gram != coverageGram:
+		case !short && arm.tier == postingWordStart && (arm.gram != coverageGram || arm.gramEnd != ""):
 			// Strict vocabulary extensions (for example v:alphabet for "alpha").
+			// Several of them are one range that starts at the coverage gram.
 			extra = append(extra, arm)
 		case !short && arm.gramEnd != "" && (strings.HasPrefix(arm.gram, "n:") || strings.HasPrefix(arm.gram, "a:")):
 			// Multi-word joined prefixes not already covered by v:<word>.
