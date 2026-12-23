@@ -103,6 +103,7 @@ import { createQualityMock } from "./quality";
 import { createSitesMock } from "./sites";
 import { createTrashMock } from "./trash";
 import { createCacheMock } from "./cache";
+import { KEPT_LIST_COLLECTION, createKeptListsMock, type KeptListScene } from "./keptLists";
 import { createCalendarMock } from "./calendar";
 import { createFlowsMock } from "./flows";
 import { createLiveTVMock } from "./livetv";
@@ -143,6 +144,8 @@ export interface FakeOptions {
   collectionBulkDemo?: boolean;
   collectionRowsDemo?: boolean;
   collectionBuildDemo?: boolean;
+  /** Lists whose titles are kept, with a collection to keep. */
+  keptLists?: KeptListScene;
   collectionMemberDemo?: boolean;
   /** Preview the one-time release notes drawer after an update. */
   whatsNew?: boolean;
@@ -1303,6 +1306,7 @@ export function createFakeServer(opts: FakeOptions = {}) {
   );
   const sites = createSitesMock();
   const preloadPreview = previewParams.get("preloadPreview");
+  const keptListsMock = createKeptListsMock(opts.keptLists);
   const cacheMock = createCacheMock(
     opts.cacheRestart,
     (key) => byKey.get(String(key))?.title,
@@ -1806,6 +1810,19 @@ export function createFakeServer(opts: FakeOptions = {}) {
       }
     });
   const demoBuildItems = new Map<string, TitleCard[]>();
+  if (opts.keptLists) {
+    const spec = normalizeSpec({
+      id: KEPT_LIST_COLLECTION,
+      name: "Westerns",
+      sources: [{ kind: "mdblist", url: "https://mdblist.com/lists/demo/westerns" }],
+      refresh: "daily",
+      sort: "source",
+      lastBuiltAt: new Date(Date.now() - 3 * 3600_000).toISOString(),
+    });
+    const { items } = evaluate(spec);
+    demoBuildItems.set(KEPT_LIST_COLLECTION, items);
+    state.collections.push({ ...spec, itemCount: items.length });
+  }
   if (opts.collectionBuildDemo) {
     for (const [id, name] of [
       ["festival-picks", "Festival Picks"],
@@ -6535,6 +6552,9 @@ export function createFakeServer(opts: FakeOptions = {}) {
       url.searchParams,
     );
     if (cached) return json(cached.body, cached.status);
+
+    const kept = keptListsMock(method, "/" + seg.join("/"), body, url.searchParams);
+    if (kept) return json(kept.body, kept.status);
 
     const site = sites.handle(method, seg, body, state.config);
     if (site) return json(site.body, site.status);
