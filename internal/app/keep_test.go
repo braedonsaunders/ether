@@ -186,10 +186,7 @@ func TestKeptAccounts(t *testing.T) {
 	if len(got.Services) != 3 || got.Services[0].ProviderID != "first" || got.Services[1].ProviderID != "later" || got.Services[2].ProviderID != "usenet" || got.Configured == nil {
 		t.Fatalf("%+v", got)
 	}
-	service := a.debrid
-	a.debrid = nil
-	defer func() { a.debrid = service }()
-	if got := a.keptAccounts(); got.Configured != nil {
+	if got := (&App{}).keptAccounts(); got.Configured != nil {
 		t.Fatalf("%+v", got)
 	}
 }
