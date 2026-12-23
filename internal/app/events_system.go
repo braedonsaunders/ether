@@ -612,8 +612,10 @@ func (a *App) onAuthViewerEvent(ev auth.ViewerEvent) {
 		a.publishViewerPluginShelfAdmission(context.Background(), ev.ViewerID)
 	case "deactivated":
 		a.removeViewerPluginShelfAdmission(context.Background(), ev.ViewerID)
+		a.lookAtKeptList(keptListSource(keptWatchlist, ev.ViewerID)) // it goes off with a viewer who is gone
 	case "merged":
 		a.removeViewerPluginShelfAdmission(context.Background(), ev.FromViewerID)
+		a.lookAtKeptList(keptListSource(keptWatchlist, ev.FromViewerID))
 		a.publishViewerPluginShelfAdmission(context.Background(), ev.IntoViewerID)
 	}
 	if a.eventBus == nil {

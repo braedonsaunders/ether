@@ -37,7 +37,7 @@ func TestListsTurn(t *testing.T) {
 	h.lists = func(s *keep.Store) *keep.Lists {
 		return &keep.Lists{Store: s, Profile: profile, Known: h.shows.Known, Read: func(context.Context, string) (keep.ListReading, error) { return in, nil }}
 	}
-	svc := keep.Service{Store: h.s, ProfileFor: profile}
+	svc := keep.Service{Store: h.s, ProfileFor: profile, ListNeeds: nothingMissing}
 	person := keep.Principal{ID: 2, Role: admins.Role{Permissions: []string{"sources.manage"}}}
 	var mu sync.Mutex
 	var order []int64
@@ -99,7 +99,7 @@ func TestListsTurnBesideWakes(t *testing.T) {
 	h := newHarness(t)
 	profile := func(context.Context, int64, core.RatingKey) (string, error) { return "HD", nil }
 	in := keep.ListReading{Titles: []core.RatingKey{core.MovieKey(1), core.MovieKey(2), core.MovieKey(3)}, Stamp: keep.ListStamp{"a": "1"}}
-	svc := keep.Service{Store: h.s, ProfileFor: profile}
+	svc := keep.Service{Store: h.s, ProfileFor: profile, ListNeeds: nothingMissing}
 	must(svc.SwitchOnList(t.Context(), keep.Principal{ID: 1, Owner: true}, keep.ListChoice{Source: "a:1"}))
 	w := worker{store: h.s, lists: &keep.Lists{Store: h.s, Profile: profile, Read: func(context.Context, string) (keep.ListReading, error) { return in, nil }}}
 	woken := make(chan struct{})
@@ -126,7 +126,7 @@ func TestListsOffBeginNothing(t *testing.T) {
 	h.lists = func(s *keep.Store) *keep.Lists {
 		return &keep.Lists{Store: s, Profile: profile, Read: func(context.Context, string) (keep.ListReading, error) { return in, nil }}
 	}
-	svc := keep.Service{Store: h.s, ProfileFor: profile}
+	svc := keep.Service{Store: h.s, ProfileFor: profile, ListNeeds: nothingMissing}
 	person := keep.Principal{ID: 2, Role: admins.Role{Permissions: []string{"sources.manage"}}}
 	var mu sync.Mutex
 	var order []int64
@@ -183,7 +183,7 @@ func (h *harness) listOfShows(shows int64) (src *seasonSource, calm func() sleep
 	h.lists = func(s *keep.Store) *keep.Lists {
 		return &keep.Lists{Store: s, Profile: profile, Read: func(context.Context, string) (keep.ListReading, error) { return in, nil }}
 	}
-	must(keep.Service{Store: h.s, ProfileFor: profile}.SwitchOnList(h.t.Context(), keep.Principal{ID: 1, Owner: true}, keep.ListChoice{Source: "a:1"}))
+	must(keep.Service{Store: h.s, ProfileFor: profile, ListNeeds: nothingMissing}.SwitchOnList(h.t.Context(), keep.Principal{ID: 1, Owner: true}, keep.ListChoice{Source: "a:1"}))
 	h.onRead = func(n int) {
 		if n > 100000 { // of all that they ask
 			h.t.Errorf("the loops do not sleep, after %d rounds", h.turns())
@@ -331,7 +331,7 @@ func TestListsReadAgainAndAgain(t *testing.T) {
 			}
 			return Result{Verdict: NoRelease}
 		}
-		must(keep.Service{Store: h.s, ProfileFor: profile}.SwitchOnList(t.Context(), person, keep.ListChoice{Source: "a:1"}))
+		must(keep.Service{Store: h.s, ProfileFor: profile, ListNeeds: nothingMissing}.SwitchOnList(t.Context(), person, keep.ListChoice{Source: "a:1"}))
 		h.start()
 		select {
 		case after := <-searched:
@@ -344,3 +344,5 @@ func TestListsReadAgainAndAgain(t *testing.T) {
 		h.stop()
 	}
 }
+
+func nothingMissing(context.Context) ([]keep.ListNeed, error) { return nil, nil }

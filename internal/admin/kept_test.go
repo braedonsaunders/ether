@@ -34,6 +34,8 @@ type keptFixture struct {
 	// names overrides the catalogue stub per key; nil means not stored.
 	names map[core.RatingKey]*core.Title
 	off   bool // Keep is switched off
+	// as is the token of a new administrator with those permissions.
+	as func(name, permissions string) string
 }
 
 // newKeptFixture keeps a bound film with a copy on a configured account, an
@@ -68,7 +70,7 @@ func newKeptFixture(t *testing.T, prepare ...func(*sql.DB)) *keptFixture {
 			t.Fatal(err)
 		}
 		if permission != "" {
-			role, err := roles.SaveRole(ctx, admins.Role{Name: name, Permissions: []string{permission}})
+			role, err := roles.SaveRole(ctx, admins.Role{Name: name, Permissions: strings.Fields(permission)})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -84,6 +86,7 @@ func newKeptFixture(t *testing.T, prepare ...func(*sql.DB)) *keptFixture {
 	}
 	f := &keptFixture{t: t, db: db, st: keep.NewStore(db, nil), viewer: as("ordinary", ""), read: as("reader", "sources.view"), manage: as("manager", "sources.manage"),
 		film: core.MovieKey(5), waiting: core.MovieKey(6), episode: core.EpisodeKey(9, 1, 2)}
+	f.as = as
 	f.st.IndexList(func() keep.ListAccounts {
 		return keep.ListAccounts{Configured: map[string]string{"deb-1": "cred-k1", "deb-2": "cred-k2"},
 			Services: []keep.ListService{{ProviderID: "deb-1", Label: "Real-Debrid"}, {ProviderID: "deb-2", Label: "TorBox"}}}

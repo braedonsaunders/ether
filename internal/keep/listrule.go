@@ -1,6 +1,10 @@
 package keep
 
-import "time"
+import (
+	"maps"
+	"slices"
+	"time"
+)
 
 // ListState is what became of a title of a list.
 type ListState string
@@ -13,6 +17,7 @@ const (
 	ListLeaving ListState = "leaving" // the list wants it no more, and its keep is still to be told (listLeaves)
 	ListLeft    ListState = "left"    // it stays with what is held of it, wanting nothing
 	ListStopped ListState = "stopped" // by a person: the list does not bring it back
+	ListBefore  ListState = "before"  // on it before what is kept from now on (List.Now)
 )
 
 const (
@@ -24,6 +29,7 @@ const (
 	// the last of them so long after the first. No source can prove that a reading
 	// has all there is; and any reading that has the title brings it back.
 	listGoneReadings = 3
+	listWasGone      = listGoneReadings + 1 // instead of a count: it was gone
 	listGoneAfter    = 72 * time.Hour
 )
 
@@ -58,8 +64,32 @@ func (s ListStamp) beside(last ListStamp) listNews {
 	return news
 }
 
+// unread reports whether a source was never read.
+func (s ListStamp) unread() bool {
+	return slices.Contains(slices.Collect(maps.Values(s)), "")
+}
+
+// begins reports whether a reading belongs to the beginning of the list, and since
+// when that is over once it is counted. It ends with the first reading after every
+// source was read anew, for what was matched late is there by then. Where nothing is
+// gathered (ListReading.Settled) that is the reading a person confirms, or the first
+// one at all. Whoever wants only what is added from now on has it begin again with
+// other sources, for what those have was not added; their first reading can still have
+// the titles of the old ones.
+func (l List) begins(in ListReading, confirmed bool, at time.Time) (beginning bool, settledAt time.Time) {
+	since, news := l.SettledAt, in.Stamp.beside(l.stamp)
+	settled := in.Settled && (confirmed || len(l.stamp) == 0)
+	if l.Now && news == listOthers {
+		since = time.Time{}
+	}
+	if beginning = since.IsZero(); beginning && (news == listAnew || settled) {
+		since = at
+	}
+	return beginning, since
+}
+
 // missing is since when a title was missed, and by how many new readings in a row,
-// listGoneReadings at most. The zero value is for one that is there.
+// listGoneReadings at most, or listWasGone. The zero value is for one that is there.
 type missing struct {
 	since int64
 	times int
@@ -69,7 +99,7 @@ type missing struct {
 // sources than before begin a count of their own.
 func (m missing) after(news listNews, now time.Time) missing {
 	switch {
-	case news == listSame:
+	case news == listSame || m.times == listWasGone:
 		return m
 	case news == listOthers, m.times == 0:
 		return missing{ms(now), 1}
@@ -100,6 +130,8 @@ type listFacts struct {
 	// it on said yes to all that is on it.
 	imports bool
 	asks    bool // the list grew suddenly
+	now     bool // the list keeps only what is added from now on (List.Now)
+	back    bool // it was gone, for good as far as anybody knew
 	left    bool // the list keeps what is held of it, and wants it no more (ReasonLeft)
 	// Of one that is leaving, asked with its title locked.
 	locked bool
@@ -116,6 +148,20 @@ const (
 	listRelease          // the list's reason goes, and the keep with the last one
 )
 
+// before reports whether a title is one that such a list had at its beginning, or that
+// has left it, and that was not gone since. What waits was added.
+func (f listFacts) before() bool {
+	switch {
+	case !f.now:
+		return false
+	case f.state == ListBefore:
+		return true
+	case f.state == ListLeft || f.state == ListLeaving:
+		return f.on && (f.imports || !f.back)
+	}
+	return f.on && f.imports && f.state == ""
+}
+
 // nextListed is the one rule for a title of a list: its next state, "" for no row
 // at all, and what is done with its keep. That a waiting title gets its keep is
 // the feeder's (Lists).
@@ -125,7 +171,8 @@ const (
 // only once it is gone, and what is held never does. What a person stopped stays
 // stopped, on the list or not. Of a list that grew suddenly all new titles wait for a
 // yes, also those that are not among the first ones: whoever says no says it for all
-// of them.
+// of them. A list of which only what is added counts leaves what it had at its
+// beginning alone, until that was gone and is added again.
 func nextListed(f listFacts) (ListState, listMove) {
 	switch {
 	case f.state == ListStopped:
@@ -134,11 +181,22 @@ func nextListed(f listFacts) (ListState, listMove) {
 		if !f.others && f.stays {
 			return ListLeft, listRest
 		}
-		if f.on {
+		switch {
+		case f.now && !f.back: // it only left because the list was switched off
+			return ListBefore, listRelease
+		case f.on:
 			return ListBeyond, listRelease
 		}
 		return "", listRelease
-	case f.on && !f.imports && (f.state == ListAsking || f.asks && f.state == ""):
+	case f.before() && (f.state == ListLeft || f.state == ListLeaving):
+		return f.state, listNothing
+	case f.before() && f.left:
+		return ListLeft, listNothing
+	case f.before() && (f.on || !f.gone):
+		return ListBefore, listNothing
+	case f.before():
+		return "", listNothing
+	case f.on && (!f.imports || f.now) && (f.state == ListAsking || f.asks && f.state == ""):
 		return ListAsking, listNothing
 	case f.on && f.counts && (f.state == ListKept || f.state == ListLeaving):
 		return ListKept, listNothing

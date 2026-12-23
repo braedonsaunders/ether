@@ -19,7 +19,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
-var listStates = []ListState{"", ListBeyond, ListWaiting, ListAsking, ListKept, ListLeaving, ListLeft, ListStopped}
+var listStates = []ListState{"", ListBeyond, ListWaiting, ListAsking, ListKept, ListLeaving, ListLeft, ListStopped, ListBefore}
 
 // Every state of a title with every fact.
 func TestNextListed(t *testing.T) {
@@ -38,10 +38,20 @@ func TestNextListed(t *testing.T) {
 		{"missing", listFacts{}, map[ListState]ListState{ListWaiting: ListBeyond}},
 		{"missing, and had left before", listFacts{left: true}, map[ListState]ListState{ListBeyond: ListLeft, ListWaiting: ListLeft}},
 		{"gone", listFacts{gone: true}, map[ListState]ListState{ListBeyond: "", ListWaiting: "", ListAsking: "", ListKept: ListLeaving}},
+		{"on it before", listFacts{on: true, counts: true, now: true, imports: true, asks: true}, map[ListState]ListState{"": ListBefore, ListBeyond: ListWaiting}},
+		{"on it since", listFacts{on: true, counts: true, now: true}, map[ListState]ListState{"": ListWaiting, ListBeyond: ListWaiting, ListLeaving: ListLeaving, ListLeft: ListLeft}},
+		{"gone, and added again", listFacts{on: true, counts: true, now: true, back: true}, map[ListState]ListState{"": ListWaiting, ListBeyond: ListWaiting, ListLeaving: ListKept, ListLeft: ListWaiting}},
+		{"missing from what is added", listFacts{now: true}, map[ListState]ListState{ListWaiting: ListBeyond}},
+		{"gone from what is added", listFacts{now: true, gone: true}, map[ListState]ListState{ListBeyond: "", ListWaiting: "", ListAsking: "", ListBefore: "", ListKept: ListLeaving}},
 		{"gone, and had left before", listFacts{gone: true, left: true}, map[ListState]ListState{ListBeyond: ListLeft, ListWaiting: ListLeft, ListAsking: ListLeft, ListKept: ListLeaving}},
 	} {
 		for _, state := range listStates {
 			want, changes := c.want[state]
+			if state == ListBefore && !c.f.now { // of no matter now that all counts
+				if want, changes = c.want[ListBeyond]; !changes {
+					want, changes = ListBeyond, true
+				}
+			}
 			if !changes {
 				want = state
 			}
@@ -71,10 +81,23 @@ func TestNextListed(t *testing.T) {
 			t.Errorf("%+v: %q, %d", c, next, move)
 		}
 	}
+	// On a list that keeps what is added, one that only left because the list was
+	// switched off was there before.
+	for _, f := range []listFacts{{}, {on: true}, {on: true, others: true, stays: true}} {
+		f.state, f.locked, f.now = ListLeaving, true, true
+		if next, move := nextListed(f); next != ListBefore || move != listRelease {
+			t.Errorf("%+v: %q, %d", f, next, move)
+		}
+		if f.back = true; f.on {
+			if next, move := nextListed(f); next != ListBeyond || move != listRelease {
+				t.Errorf("%+v: %q, %d", f, next, move)
+			}
+		}
+	}
 	for _, state := range listStates {
-		for n := range 1 << 9 {
+		for n := range 1 << 11 {
 			bit := func(i int) bool { return n>>i&1 == 1 }
-			f := listFacts{state: state, on: bit(0), counts: bit(1), gone: bit(2), imports: bit(3), asks: bit(4), left: bit(5), locked: bit(6), others: bit(7), stays: bit(8)}
+			f := listFacts{state: state, on: bit(0), counts: bit(1), gone: bit(2), imports: bit(3), asks: bit(4), left: bit(5), locked: bit(6), others: bit(7), stays: bit(8), now: bit(9), back: bit(10)}
 			next, move := nextListed(f)
 			name := fmt.Sprintf("%+v: %q, %d", f, next, move)
 			switch {
@@ -84,6 +107,10 @@ func TestNextListed(t *testing.T) {
 				t.Error("what is not gone went:", name)
 			case !f.locked && !(f.on && f.counts) && next == ListWaiting:
 				t.Error("one that is missing is begun:", name)
+			case !f.locked && f.now && (f.imports && state == "" || state == ListBefore || state == ListLeft && !f.back) && next == ListWaiting:
+				t.Error("what was there before is begun:", name)
+			case !f.now && state != ListStopped && next == ListBefore:
+				t.Error("left out though all counts:", name)
 			case !f.locked && move != listNothing:
 				t.Error("a keep was changed without looking:", name)
 			case move == listRelease && f.stays && !f.others:
@@ -145,7 +172,7 @@ func newListsWorld(t *testing.T, c ListChoice, has ...core.RatingKey) *listsWorl
 	for e := 1; e <= 3; e++ {
 		w.showWorld.list.Episodes = append(w.showWorld.list.Episodes, core.ListedEpisode{Key: sxe(1, e), Season: 1, Episode: e, IDs: core.IDs{TMDB: int64(1000 + e)}, AirDate: day(e)})
 	}
-	w.svc = Service{Store: s, ProfileFor: func(_ context.Context, _ int64, key core.RatingKey) (string, error) {
+	w.svc = Service{Store: s, ListNeeds: nothingMissing, ProfileFor: func(_ context.Context, _ int64, key core.RatingKey) (string, error) {
 		if w.noName[key] {
 			return "", core.ErrNotFound
 		}

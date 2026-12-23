@@ -3,13 +3,18 @@ package app
 import (
 	"context"
 	"errors"
+	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/admin"
+	"github.com/braedonsaunders/ether/internal/cluster"
 	"github.com/braedonsaunders/ether/internal/collections"
 	"github.com/braedonsaunders/ether/internal/keep"
+	"github.com/braedonsaunders/ether/internal/watchlist"
 )
 
 // What Keep calls the source of a list: one of these and its id.
@@ -22,20 +27,57 @@ var errListSource = errors.New("unknown source of a list")
 
 func keptListSource(kind string, id int64) string { return kind + strconv.FormatInt(id, 10) }
 
+// keptListID is the kind of a source and its id, by the one way each is written.
+func keptListID(source string) (kind string, id int64, err error) {
+	kind, number, _ := strings.Cut(source, ":")
+	id, err = strconv.ParseInt(number, 10, 64)
+	if kind += ":"; err != nil || id <= 0 || kind != keptCollection && kind != keptWatchlist || keptListSource(kind, id) != source {
+		return "", 0, errListSource
+	}
+	return kind, id, nil
+}
+
+// keptListViewer is the viewer whose watchlist a source is, 0 for none.
+func keptListViewer(source string) int64 {
+	if kind, id, _ := keptListID(source); kind == keptWatchlist {
+		return id
+	}
+	return 0
+}
+
 // readStoredList reads what the list at source has. It asks nobody.
 func (a *App) readStoredList(ctx context.Context, source string) (keep.ListReading, error) {
-	kind, number, _ := strings.Cut(source, ":")
-	id, err := strconv.ParseInt(number, 10, 64)
-	if err != nil || id <= 0 {
-		return keep.ListReading{}, errListSource
+	l, err := a.storedListAt(ctx, source)
+	for _, why := range []error{errListSource, collections.ErrNoList, collections.ErrListNotBuilt, watchlist.ErrDisabled} {
+		if errors.Is(err, why) {
+			err = fmt.Errorf("%w: %w", keep.ErrListUnread, err)
+			break
+		}
 	}
-	switch kind + ":" {
-	case keptCollection:
+	return l, err
+}
+
+func (a *App) storedListAt(ctx context.Context, source string) (keep.ListReading, error) {
+	kind, id, err := keptListID(source)
+	if err != nil {
+		return keep.ListReading{}, err
+	}
+	// Whether it is gone is told by its row alone: neither ids are given again.
+	row := `SELECT EXISTS(SELECT 1 FROM auth_users WHERE id=?)`
+	if kind == keptCollection {
+		row = `SELECT EXISTS(SELECT 1 FROM collections_specs WHERE id=?)`
+	}
+	var there bool
+	if err := a.db.QueryRowContext(ctx, row, id).Scan(&there); err != nil {
+		return keep.ListReading{}, err
+	}
+	if !there {
+		return keep.ListReading{}, keep.ErrListGone
+	}
+	if kind == keptCollection {
 		return a.storedCollection(ctx, id)
-	case keptWatchlist:
-		return a.storedWatchlist(ctx, id)
 	}
-	return keep.ListReading{}, errListSource
+	return a.storedWatchlist(ctx, id)
 }
 
 func (a *App) storedCollection(ctx context.Context, id int64) (keep.ListReading, error) {
@@ -61,14 +103,99 @@ func (a *App) storedWatchlist(ctx context.Context, viewer int64) (keep.ListReadi
 	if err != nil {
 		return keep.ListReading{}, err
 	}
-	out := keep.ListReading{Titles: l.Titles, Stamp: keep.ListStamp{}, Settled: len(l.Sources) == 0}
-	if out.Settled { // it is only here, and each time as it is now
+	out := keep.ListReading{Titles: l.Titles, Stamp: keep.ListStamp{}, Settled: true}
+	if len(l.Sources) == 0 { // it is only here, and each time as it is now
 		out.Stamp["ether"] = markOfNow()
 	}
 	for _, s := range l.Sources {
 		out.Stamp[s.Name+" "+s.Account] = s.Mark
+		out.Settled = out.Settled && s.Mark != "" // else what it has is still to come
 	}
 	return out, nil
+}
+
+// keptListNeeds is what is missing before a list can be switched on. A server that
+// knows keep.ShowStep knows lists, and takes what the feeds bring for seasons and for
+// films. Without feeds a list would be searched for once and then forgotten.
+func (a *App) keptListNeeds(ctx context.Context) ([]keep.ListNeed, error) {
+	nodes, err := a.cluster.Nodes(ctx)
+	if err != nil {
+		return nil, err
+	}
+	feeds := 0
+	if a.availability != nil {
+		feeds = len(a.availability.PolledFeeds())
+	}
+	return listNeeds(nodes, a.cfg.Read().Availability.Monitor, feeds, a.debrid != nil && a.debrid.KeepAddsAvailable()), nil
+}
+
+func listNeeds(nodes []cluster.Node, monitor bool, feeds int, addsOn bool) (missing []keep.ListNeed) {
+	if !slices.ContainsFunc(nodes, func(n cluster.Node) bool { return n.Live }) ||
+		!nodesKnow(nodes, keep.ShowStep) {
+		missing = append(missing, keep.ListNeedServers)
+	}
+	if !monitor {
+		missing = append(missing, keep.ListNeedMonitor)
+	}
+	if feeds == 0 {
+		missing = append(missing, keep.ListNeedFeed)
+	}
+	if !addsOn {
+		missing = append(missing, keep.ListNeedAccount)
+	}
+	return missing
+}
+
+// errKeptList answers whoever changes a collection that Keep reads without the
+// right to say what is kept.
+type errKeptList struct{}
+
+func (errKeptList) Error() string {
+	return "Ether keeps what is in this collection. Changing it needs the Sources permission."
+}
+func (errKeptList) Conflict() bool { return true }
+
+// keptListText is what is said of a change that failed, else as it says itself if it
+// was refused for a list that is kept.
+func keptListText(err error, otherwise string) string {
+	if errors.Is(err, errKeptList{}) {
+		return errKeptList{}.Error()
+	}
+	return otherwise
+}
+
+// keptListMayChange lets a collection be changed that no list keeps, or by whoever
+// may switch lists on. A change that comes from no administrator is Ether's own, a
+// plugin's, or one of an app that has asked who it is.
+func (a *App) keptListMayChange(ctx context.Context, id int64) error {
+	access, asked := admin.RequestAccess(ctx)
+	if !asked {
+		return nil
+	}
+	return a.keptListAllows(ctx, id, access)
+}
+
+func (a *App) keptListAllows(ctx context.Context, id int64, access admin.Access) error {
+	if access.Owner || access.Admins && access.AdminsRole.Has("sources.manage") {
+		return nil
+	}
+	l, err := a.keptListOf(ctx, id)
+	if err == nil && l.On {
+		err = errKeptList{}
+	}
+	return err
+}
+
+// keptListOf is the list of a collection, empty if there is none.
+func (a *App) keptListOf(ctx context.Context, id int64) (keep.List, error) {
+	if a.keepRunner.Store == nil {
+		return keep.List{}, nil
+	}
+	l, err := a.keepRunner.Store.ListAt(ctx, keptListSource(keptCollection, id))
+	if errors.Is(err, keep.ErrNotFound) || errors.Is(err, keep.ErrPending) {
+		return keep.List{}, nil
+	}
+	return l, err
 }
 
 // keptLooks are the sources of lists that changed and are still to be told to Keep.

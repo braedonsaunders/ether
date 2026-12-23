@@ -35,6 +35,7 @@ var keptErrors = []struct {
 	status     int
 	code, text string
 }{
+	{[]error{keep.ErrListUnread}, http.StatusConflict, "list_unread", "This list cannot be read now. A collection has to be built first, and has to be made of lists or of titles picked by hand."},
 	{[]error{errKeptInput, keep.ErrListQuery}, http.StatusBadRequest, "invalid_request", "Invalid title or parameters."},
 	{[]error{errKeptKind}, http.StatusBadRequest, "kind_not_supported", "This is not possible for this kind of title."},
 	{[]error{errKeptOff}, http.StatusConflict, "keep_off", "Keep is switched off on this server."},
@@ -60,7 +61,33 @@ var keptErrors = []struct {
 	{[]error{keep.ErrOlderServer}, http.StatusConflict, "older_server", "Another Ether server still runs an older version. Update it, then choose this release."},
 	{[]error{keep.ErrNoSeason}, http.StatusConflict, "season_not_supported", "This title cannot be searched by season. Use its own Search instead."},
 	{[]error{keep.ErrNoPick}, http.StatusConflict, "no_pick", "No release was picked for this title."},
+	{[]error{errListID}, http.StatusNotFound, "not_found", "There is no such list."},
+	{[]error{errListRevision}, http.StatusConflict, "changed", "This list has changed since it was loaded. Load it again."},
+	{[]error{keep.ErrOtherViewer}, http.StatusForbidden, "forbidden", "Another viewer's watchlist also requires Viewers and Library permission. Only the owner can open the owner's watchlist or change an administrator's."},
+	{[]error{keep.ErrListsNotReady}, http.StatusConflict, "lists_not_ready", "Something is missing before lists can be switched on."},
+	{[]error{keep.ErrListNeverRead}, http.StatusConflict, "never_read", "Not all of this list has been read yet. Until then only everything on it can be kept."},
+	{[]error{keep.ErrListChanged}, http.StatusConflict, "list_changed", "The list has many more titles than in the preview. Look at the preview again."},
 	{[]error{keep.ErrPicked}, http.StatusConflict, "picked", "A release was picked for this title. Let Ether choose again first."},
+}
+
+// KeptPrincipal is who asks Keep for something.
+func KeptPrincipal(access Access) keep.Principal {
+	if !access.Owner && access.Admins {
+		return keep.Principal{ID: access.AdministratorID, Role: access.AdminsRole}
+	}
+	return keep.Principal{Owner: access.Owner, ID: access.OwnerID}
+}
+
+// keptWhileOff: with Keep off what is kept can be read, previewed and let go,
+// and nothing is started.
+func keptWhileOff(method, path string) bool {
+	switch path {
+	case "/api/kept/{key}", "/api/kept-lists/{id}":
+		return method != http.MethodPut
+	case "/api/kept-lists/preview", "/api/kept-lists/{id}/let-go":
+		return true
+	}
+	return method == http.MethodGet || method == http.MethodHead
 }
 
 // handleKept serves /api/kept. The service checks the caller: the owner
@@ -71,18 +98,17 @@ func (h *Handler) handleKept(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	access, _ := RequestAccess(r.Context())
-	p := keep.Principal{Owner: access.Owner, ID: access.OwnerID}
-	if !access.Owner && access.Admins {
-		p.ID, p.Role = access.AdministratorID, access.AdminsRole
-	}
+	p := KeptPrincipal(access)
 	var out any
 	var err error
 	// The path decides before the method: nothing under a title's own
 	// routes may reach the title's read or Unkeep.
 	read := r.Method == http.MethodGet || r.Method == http.MethodHead
 	switch _, path, _ := strings.Cut(r.Pattern, " "); {
-	case !read && !h.deps.Kept.On() && !(r.Method == http.MethodDelete && path == "/api/kept/{key}"):
-		err = errKeptOff // what is kept can be read and let go, and starts nothing
+	case !h.deps.Kept.On() && !keptWhileOff(r.Method, path):
+		err = errKeptOff
+	case strings.HasPrefix(path, "/api/kept-lists"):
+		out, err = h.keptLists(r, p, path)
 	case path == "/api/kept/{key}/preview":
 		out, err = h.keptPreview(r, p)
 	case path == "/api/kept/{key}/episodes/{episode}":
@@ -133,6 +159,9 @@ func keptKey(raw string) (core.RatingKey, error) {
 }
 
 func (h *Handler) keptWrite(r *http.Request, p keep.Principal) (any, error) {
+	if q := r.URL.Query(); r.Method == http.MethodDelete && q.Has("for") {
+		return h.keptStop(r, p, q)
+	}
 	if show, ok := keptShowKey(r); ok && r.Method != http.MethodPost {
 		return h.keptShowWrite(r, p, show)
 	}
@@ -473,13 +502,17 @@ func (h *Handler) keptHistory(ctx context.Context, p keep.Principal, key core.Ra
 				m[name] = v
 			}
 		}
+		who := map[string]int64{"userId": e.Actor, "listId": e.List, "askedBy": e.AskedBy, "approvedBy": e.ApprovedBy}
 		for name, v := range e.Later {
-			if _, known := m[name]; !known && name != "userId" {
+			_, known := m[name]
+			if _, private := who[name]; !known && !private {
 				m[name] = v
 			}
 		}
-		if e.Actor != 0 {
-			m["userId"] = e.Actor
+		for name, id := range who {
+			if id != 0 {
+				m[name] = id
+			}
 		}
 		history = append(history, m)
 	}

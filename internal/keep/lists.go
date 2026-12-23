@@ -30,7 +30,8 @@ func init() {
 	// A list's row stays when it is switched off (enabled): what was stopped by
 	// hand and what is still held are told by its titles. source is who can read
 	// it, in the reader's own words; by_id who switched it on; policy how much of
-	// a show it keeps; most how many of its first titles count, 0 for all.
+	// a show it keeps; most how many of its first titles count, 0 for all;
+	// now_on that only those count that are added from now on.
 	// stamp is that of its last new reading (ListStamp) and had how many titles it
 	// had then; settled_at when its beginning was over (List.SettledAt), 0 until then.
 	// revision is the version
@@ -53,6 +54,7 @@ CREATE TABLE keep_lists(
  by_id INTEGER NOT NULL DEFAULT 0,
  policy TEXT NOT NULL,
  most INTEGER NOT NULL DEFAULT 0,
+ now_on INTEGER NOT NULL DEFAULT 0,
  stamp TEXT NOT NULL DEFAULT '',
  settled_at BIGINT NOT NULL DEFAULT 0,
  had INTEGER NOT NULL DEFAULT 0,
@@ -91,6 +93,7 @@ type ListTrouble string
 const (
 	ListFine      ListTrouble = ""
 	ListUnread    ListTrouble = "unread"     // its source could not be read
+	ListNeverRead ListTrouble = "never-read" // one of its sources was never read, or not to its end: nothing goes
 	ListNoProfile ListTrouble = "no-profile" // there is no profile to keep its titles with
 )
 
@@ -101,6 +104,7 @@ type List struct {
 	On     bool
 	By     int64  // who switched it on, whose profile its titles get
 	Shows  Policy // how much of a show it keeps; a show somebody wants already stays as it is
+	Now    bool   // only what is added from now on counts
 	First  int    // only so many of its first titles; 0 for all
 	// SettledAt is when its sources had all been read anew since it was switched on,
 	// zero until then: what turns up before and by that reading was there from the
@@ -124,20 +128,20 @@ type List struct {
 type ListReading struct {
 	Titles []core.RatingKey
 	Stamp  ListStamp
-	// Settled: nothing of this list is still being gathered, so that its first
-	// reading is its whole beginning (List.SettledAt). The rest of it is as with any
+	// Settled: nothing of this list is still being gathered, so that the reading a
+	// person confirms is its whole beginning (List.SettledAt). The rest of it is as with any
 	// other: also of a list that only a person changes nobody can say why a title is
 	// missing.
 	Settled bool
 }
 
-const listColumns = `id,source,enabled,by_id,policy,most,stamp,settled_at,had,trouble,COALESCE(look_at,0),revision,created_at`
+const listColumns = `id,source,enabled,by_id,policy,most,now_on,stamp,settled_at,had,trouble,COALESCE(look_at,0),revision,created_at`
 
 func scanList(row interface{ Scan(...any) error }) (List, error) {
 	var l List
-	var on, settled, created int64
+	var on, now, settled, created int64
 	var policy, stamp string
-	err := row.Scan(&l.ID, &l.Source, &on, &l.By, &policy, &l.First, &stamp, &settled, &l.Had, &l.Trouble, &l.lookAt, &l.Revision, &created)
+	err := row.Scan(&l.ID, &l.Source, &on, &l.By, &policy, &l.First, &now, &stamp, &settled, &l.Had, &l.Trouble, &l.lookAt, &l.Revision, &created)
 	if errors.Is(err, sql.ErrNoRows) {
 		return List{}, ErrNotFound
 	}
@@ -153,6 +157,7 @@ func scanList(row interface{ Scan(...any) error }) (List, error) {
 			return List{}, fmt.Errorf("keep: list %d: %w", l.ID, err)
 		}
 	}
+	l.Now = now != 0
 	l.On, l.Shows, l.SettledAt, l.CreatedAt = on != 0, shows.Policy, fromMS(settled), fromMS(created)
 	return l, nil
 }
@@ -218,38 +223,51 @@ func (s *Store) ReadList(ctx context.Context, l List, in ListReading) (changes b
 		if !now.On {
 			return errListMoved
 		}
-		at, err := st.DatabaseTime(ctx)
-		if err != nil {
-			return err
-		}
-		sorted, err := st.sortList(ctx, now, in, at)
-		if err != nil {
-			return err
-		}
-		// Without a profile the titles that wait go on waiting for one (keepListed).
-		set, args := `trouble=CASE WHEN trouble=? AND EXISTS(SELECT 1 FROM keep_list_titles t WHERE t.list_id=keep_lists.id AND t.state='waiting') THEN trouble ELSE '' END,look_at=CASE WHEN look_at=? THEN CAST(? AS BIGINT) ELSE look_at END`, []any{ListNoProfile, l.lookAt, ms(at.Add(listLookEvery))}
-		news := in.Stamp.beside(now.stamp)
-		// Other sources do not settle a list, and leave it settled that was.
-		if now.SettledAt.IsZero() && (news == listAnew || in.Settled) {
-			now.SettledAt = at
-			set, args = set+`,settled_at=?`, append(args, ms(at))
-		}
-		if news != listSame {
-			stamp, err := json.Marshal(in.Stamp)
-			if err != nil {
-				return err
-			}
-			set, args = set+`,stamp=?,had=?`, append(args, string(stamp), sorted.titles)
-		}
-		if sorted.asks { // what a person is asked is another question now
-			set += `,revision=revision+1`
-		}
-		if changes = sorted.changes; changes || now.Trouble != ListFine {
-			st.tellList()
-		}
-		return changed(tx.ExecContext(ctx, `UPDATE keep_lists SET `+set+` WHERE id=?`, append(args, l.ID)...))
+		changes, err = st.takeIn(ctx, now, in, l.lookAt, false)
+		return err
 	})
 	return changes && err == nil, err
+}
+
+// takeIn is ReadList for a list that is locked. lookAt is when the reading was due.
+// confirmed: a person saw what is on the list and said yes to it, so that nothing of
+// it is asked about.
+func (s *Store) takeIn(ctx context.Context, l List, in ListReading, lookAt int64, confirmed bool) (changes bool, err error) {
+	at, err := s.DatabaseTime(ctx)
+	if err != nil {
+		return false, err
+	}
+	sorted, err := s.sortList(ctx, l, in, at, confirmed)
+	if err != nil {
+		return false, err
+	}
+	trouble := ListFine
+	if in.Stamp.unread() {
+		trouble = ListNeverRead
+	}
+	// Without a profile the titles that wait go on waiting for one (keepListed).
+	set, args := `trouble=CASE WHEN trouble=? AND EXISTS(SELECT 1 FROM keep_list_titles t WHERE t.list_id=keep_lists.id AND t.state='waiting') THEN trouble ELSE ? END,look_at=CASE WHEN look_at=? THEN CAST(? AS BIGINT) ELSE look_at END`, []any{ListNoProfile, trouble, lookAt, ms(at.Add(listLookEvery))}
+	news := in.Stamp.beside(l.stamp)
+	if _, settled := l.begins(in, confirmed, at); !settled.Equal(l.SettledAt) {
+		set, args = set+`,settled_at=?`, append(args, ms(settled))
+	}
+	if news != listSame {
+		stamp, err := json.Marshal(in.Stamp)
+		if err != nil {
+			return false, err
+		}
+		set, args = set+`,stamp=?`, append(args, string(stamp))
+	}
+	if news != listSame || confirmed {
+		set, args = set+`,had=?`, append(args, sorted.titles)
+	}
+	if sorted.asks { // what a person is asked is another question now
+		set += `,revision=revision+1`
+	}
+	if sorted.changes || l.Trouble != trouble {
+		s.tellList()
+	}
+	return sorted.changes, changed(s.db.ExecContext(ctx, `UPDATE keep_lists SET `+set+` WHERE id=?`, append(args, l.ID)...))
 }
 
 // sortedList is what sortList did.
@@ -262,7 +280,7 @@ type sortedList struct {
 // sortList gives every title of the list l, which is locked, and of a reading its
 // next state (nextListed). A list that is being switched off is read as one without any
 // title, and all of them are gone at once.
-func (s *Store) sortList(ctx context.Context, l List, in ListReading, at time.Time) (out sortedList, err error) {
+func (s *Store) sortList(ctx context.Context, l List, in ListReading, at time.Time, confirmed bool) (out sortedList, err error) {
 	rows := map[core.RatingKey]titleOnList{}
 	if err := s.each(ctx, `SELECT title_key,place,state,on_list,missed_at,missed FROM keep_list_titles WHERE list_id=?`, func(r *sql.Rows) error {
 		var t titleOnList
@@ -281,8 +299,8 @@ func (s *Store) sortList(ctx context.Context, l List, in ListReading, at time.Ti
 	out.titles = len(places)
 	counts := func(place int) bool { return l.First == 0 || place < l.First }
 	news, anew := in.Stamp.beside(l.stamp), 0
-	// The reading that settles the list belongs to its beginning, too.
-	imports := l.SettledAt.IsZero()
+	imports, _ := l.begins(in, confirmed, at)
+	imports = imports || confirmed && !l.Now
 	var unsure []core.RatingKey // that have waited and are not to be kept: they can have left it before
 	for key := range places {
 		if _, known := rows[key]; !known {
@@ -308,17 +326,24 @@ func (s *Store) sortList(ctx context.Context, l List, in ListReading, at time.Ti
 			continue
 		}
 		place, on := places[key]
-		f := listFacts{state: t.state, on: on, counts: on && counts(place), imports: imports, asks: asks, left: left[key]}
-		// What is kept is missing also while it is only not among the first ones; what
-		// has left, or is about to, has been.
+		f := listFacts{state: t.state, on: on, counts: on && counts(place), imports: imports, asks: asks, now: l.Now, back: t.times == listWasGone, left: left[key]}
+		// What is kept is missing also while it is only not among the first ones.
 		var away missing
-		if !f.counts && t.state == ListKept || !on && t.state != ListKept && t.state != ListLeft && t.state != ListLeaving {
+		if !on || !f.counts && t.state == ListKept {
 			away = t.missing.after(news, at)
-			f.gone = !l.On || news == listAnew && away.long(at)
+			// What is not there at the beginning is added when it comes.
+			begins := confirmed && l.Now && (t.state == ListLeft || t.state == ListLeaving || t.state == ListBefore)
+			f.gone = !l.On || begins || news == listAnew && away.long(at)
 		}
 		state, _ := nextListed(f)
+		// What has left, or is about to, is counted on, until it was gone.
 		if state == ListLeaving || state == ListLeft {
-			away = missing{}
+			switch {
+			case on || !l.On:
+				away = missing{}
+			case f.gone:
+				away.times = listWasGone
+			}
 		}
 		next := titleOnList{key: key, place: t.place, state: state, on: on, missing: away}
 		if on && (state == ListWaiting || state == ListAsking) {

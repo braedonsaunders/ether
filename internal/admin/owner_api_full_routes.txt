@@ -338,6 +338,12 @@ POST /api/kept/{key}/season-candidates
 POST /api/kept/{key}/pick
 DELETE /api/kept/{key}/pick
 POST /api/kept/confirm-loss
+GET /api/kept-lists
+PUT /api/kept-lists
+POST /api/kept-lists/preview
+DELETE /api/kept-lists/{id}
+POST /api/kept-lists/{id}/answer
+POST /api/kept-lists/{id}/let-go
 GET /api/releases/pins
 POST /api/releases/pins
 POST /api/releases/pins/batch

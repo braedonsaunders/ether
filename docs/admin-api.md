@@ -121,7 +121,7 @@ Keep is on.
 | `GET /ether/api/kept` | Lists kept titles, a page at a time, with search, filters and sorts |
 | `GET /ether/api/kept/{key}` | Returns the keep of one film, episode or show |
 | `PUT /ether/api/kept/{key}` | Adds the caller's reason; the first keep fixes the profile and queues the first job |
-| `DELETE /ether/api/kept/{key}` | Removes the caller's own reason |
+| `DELETE /ether/api/kept/{key}` | Removes the caller's own reason. With `?for=all`, also for a show, the reasons of lists and requests too, and no list brings the title back |
 | `PUT /ether/api/kept/{key}/episodes/{episode}` | Switches one episode of a kept show on or off |
 | `POST /ether/api/kept/{key}/retry` | Runs a timed wait again now |
 | `POST /ether/api/kept/{key}/search` | Searches again |
@@ -427,12 +427,15 @@ why, as for an add, or `unfit`: the title's profile, pins or blocks do not take 
 any more, or `no-file`), `repair-another` (another release is looked for in place
 of the lost one `name`; `result` says why: `failed`, `given-up`, `unfit`,
 `sent-twice`, `no-account`, `blocked`, `adds-off`, `frozen`, `account-wait` or `articles-missing`, as `waits`
-above; the events after it say which release the title gets) or `renumbered` (the
+above; the events after it say which release the title gets), `list-left` (its list does
+not have it any more; what it has stays), `list-back` (the list has it again) or `renumbered` (the
   show's episodes got other numbers; `result` below). A search gives `found`
   (the number of releases), the release it chose with `why` (`best`, `next`,
   `picked` or `held`), and `coverage`. Repeated searches with the same end
   and the same choice are one event with `times` and `firstAt`; `at` is the
-  latest. The owner alone gets `userId`, who acted.
+  latest. `listId` is the list that keeps the title or did, for whoever may see that
+  list. The owner alone gets `userId`, who acted, `askedBy`, whose request it was, and
+  `approvedBy`, who approved that or switched the list on.
 
 The `result` of `renumbered`:
 
@@ -534,7 +537,9 @@ fails.
 
 A show is kept by the household, with what any of its people wants of it. Each of
 them has a wish of their own; the show's `policy` is all of them together, and what
-nobody wants any more goes. Its profile, and what is said of a single episode, are
+nobody wants any more goes. An approved request counts as the wish of whoever asked.
+What [lists](#kept-lists) want of a show counts only while no person keeps it, also
+again when the last one stops. Its profile, and what is said of a single episode, are
 for everybody. A wish and a policy have the same form:
 
 | Part | Meaning | Left out |
@@ -548,7 +553,8 @@ The whole show is `{"seasons":"all"}`; some seasons and whatever is still to com
 `{"seasons":[1,2]}`; only what is new, `{"seasons":"none"}`.
 
 `PUT /ether/api/kept/{key}` for a show without a body adds the whole show to what
-the caller wants. It takes nothing away, neither from them nor from anybody else.
+the caller wants. It takes nothing away, neither from them nor from anybody else: who
+is the first to keep a show that lists keep wants also what those do.
 With a body it says all that the caller wants from then on. Besides a wish the body
 can have:
 
@@ -577,9 +583,10 @@ have the show's episodes, a change that takes something away is refused with HTT
 to let go of episodes.
 
 `DELETE /ether/api/kept/{key}` for a show ends the caller's part in it, without
-asking, and returns `removed` and `stillKept`. A preview with `without=me` says
-before what goes. A show that is stopped while Keep is off keeps its episodes until
-Keep is on again.
+asking, and returns `removed` and `stillKept`, which is true also when only a list
+keeps it from then on. A preview with `without=me` says before what goes. With
+`?for=all` it ends what lists and requests want of it too. A show that is stopped
+while Keep is off keeps its episodes until Keep is on again.
 
 `PUT /ether/api/kept/{key}/episodes/{episode}` with `{"kept":false}` switches one
 episode off, or on with `true`, whatever the policy says, for everybody. Off lets go
@@ -950,6 +957,71 @@ bound title keeps its release and gets no job.
 | 503 | `keep_unavailable` | Keep is not available on this server, or the server is shutting down |
 | 503 | `keep_upgrading` | The upgrade that adds candidate reviews has not finished |
 | 500 | `keep_failed` | Any other failure |
+
+## Kept lists
+
+A viewer's watchlist or a collection can keep what is on it. Its `source` is
+`watchlist:` with the viewer's ID or `collection:` with the collection's. A
+collection has to be made of lists (Trakt, MDBList, Letterboxd, AniList, StevenLu,
+TMDB lists) or of titles picked by hand, and show everybody the same titles.
+Reading needs Sources view, everything else Sources manage; the errors have the
+form of those above. While Keep is off a list can be read, previewed, switched off
+and have its titles let go; the rest answers HTTP 409 with code `keep_off`.
+
+| Request | Result |
+| --- | --- |
+| `GET /ether/api/kept-lists` | The lists that are or were switched on, and what is missing before one can be |
+| `POST /ether/api/kept-lists/preview` | Tells what a choice would begin; changes nothing |
+| `PUT /ether/api/kept-lists` | Switches a list on, or changes what was chosen for it |
+| `DELETE /ether/api/kept-lists/{id}` | Switches it off. What has a copy stays |
+| `POST /ether/api/kept-lists/{id}/answer` | Answers for the titles of a list that grew suddenly |
+| `POST /ether/api/kept-lists/{id}/let-go` | Ends the list's part in titles that it wants no more and that stayed because of a copy |
+
+A choice is `{"source":"collection:42"}` with, optionally, one of `"first":25`
+(only its first titles, 1 to 5000) and `"now":true` (only what is added from now
+on), and `"shows":{"seasons":"all","future":true,"specials":false}`, how much is
+kept of a show that nobody keeps yet; `seasons` is `all` or `none`. Without
+`shows` it is the whole show. `PUT` also takes `seen`, the `titles` of the preview
+that was shown, and `revision`, that of the list if it is there already. It confirms
+what is on the list then: whatever comes later was added later. The answer has the list
+with what became of its titles.
+
+A viewer's watchlist is `watchlist:7`. Another viewer's also requires what it takes to see
+it in the console, Viewers view and Library view, and to preview or change it Viewers
+manage. Without that the answers leave it out and do not count it, and by its `id` there
+is no such list. As on the viewer pages an administrator who is not the owner never sees the
+owner's, and does not change that of another administrator. A list whose collection or viewer is gone is switched off.
+
+A preview has `titles` (on the list), `counts` (of them that the choice counts),
+`stopped` (of those, by hand; they stay so and are not in what follows),
+`films` with `counts`, `kept`, `held` (kept, with a copy now or before) and
+`waiting` (not out yet, without a date or only in cinemas), and `shows` with `counts` and `kept`. For the shows that
+are not kept yet it adds up `seasons` and `episodes` to search for, `upcoming` and
+`episodesUnknown`; `unknown` shows have nothing stored, and `uncounted` are beyond the
+first 300. `days` is how long the searches for the seasons take at the least; what the feeds
+bring of one is taken without waiting for its search. Nothing is searched for here,
+so nothing tells what will be found.
+
+The list has for each `id`, `source`, `on`, `first`, `now`, `shows`, `revision`,
+`gathering` (until all of the list was read once: a collection whose titles are still
+being matched, or an account that was never read. With `now`, what comes until then was
+there before) and `has`, how many titles it had when it was last read anew, and
+`titles`, how many are in which state: `waiting`, `kept`, `asking` (for an answer),
+`beyond` (not among the first ones, or missing just now), `before` (there before
+"from now on"), `leaving`, `left` (wanted no more, but with a copy) and `stopped`.
+`trouble` is `unread`, `never-read` (one of its accounts or lists was never read, or
+not to its end) or `no-profile`; `now` and `first` cannot be chosen meanwhile. `missing` has `servers`, `monitor` (feeds are not watched), `feed` (no
+source gives one) and `accounts` (none takes an add).
+
+An answer is `{"revision":7,"yes":true}` with the `revision` that was shown.
+
+| Status | Code | When |
+| --- | --- | --- |
+| 409 | `lists_not_ready` | Something is `missing` |
+| 409 | `list_unread` | The source is no such list, or its collection has to be built first |
+| 409 | `list_changed` | The list grew suddenly since the preview |
+| 409 | `never_read` | `now` or `first` while some of the list was never read |
+| 409 | `changed` | The list is another since `revision`, or there is one and none was sent |
 
 ## Manage viewers
 

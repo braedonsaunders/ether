@@ -109,6 +109,8 @@ func (l *Lists) next(ctx context.Context, all bool) (did bool, wait time.Duratio
 			var changes bool
 			changes, err = s.ReadList(ctx, piece.list, in)
 			l.quiet = err == nil && !changes
+		} else if errors.Is(err, ErrListGone) {
+			err = s.endList(ctx, piece.list)
 		}
 	case piece.state == ListLeaving:
 		err = s.listLeaves(ctx, *piece)
@@ -126,6 +128,19 @@ func (l *Lists) next(ctx context.Context, all bool) (did bool, wait time.Duratio
 	}
 	later := s.putOffListed(ctx, *piece, err)
 	return later == nil, 0, errors.Join(err, later)
+}
+
+// endList switches a list off whose source is gone, as a person would.
+func (s *Store) endList(ctx context.Context, l List) error {
+	return s.WithLeaderTx(ctx, func(tx *sql.Tx) error {
+		st := s.WithTx(tx)
+		now, err := st.lockListAt(ctx, l)
+		if err != nil {
+			return err
+		}
+		st.tellList()
+		return st.switchOff(ctx, now)
+	})
 }
 
 // listPiece is what is done next: a list to be read, or one title of it. list is as
@@ -293,7 +308,7 @@ func (s *Store) listWork(ctx context.Context, now time.Time) (work int, err erro
 // listTitle has do work on the title of a piece, with its list locked, in a
 // transaction of the leader that tells nobody to start: the leader itself goes on.
 // errListMoved if the title or the list is not as it was when the piece was chosen.
-func (s *Store) listTitle(ctx context.Context, p listPiece, do func(st *Store, l List, on bool) (ListState, error)) error {
+func (s *Store) listTitle(ctx context.Context, p listPiece, do func(st *Store, l List, t titleOnList) (ListState, error)) error {
 	return s.WithLeaderTx(ctx, func(tx *sql.Tx) error {
 		st := s.WithTx(tx)
 		st.quiet = true
@@ -302,14 +317,14 @@ func (s *Store) listTitle(ctx context.Context, p listPiece, do func(st *Store, l
 			return err
 		}
 		t := titleOnList{key: p.title}
-		err = tx.QueryRowContext(ctx, `SELECT place,state,on_list FROM keep_list_titles WHERE list_id=? AND title_key=?`, l.ID, p.title).Scan(&t.place, &t.state, &t.on)
+		err = tx.QueryRowContext(ctx, `SELECT place,state,on_list,missed_at,missed FROM keep_list_titles WHERE list_id=? AND title_key=?`, l.ID, p.title).Scan(&t.place, &t.state, &t.on, &t.since, &t.times)
 		if errors.Is(err, sql.ErrNoRows) || err == nil && t.state != p.state {
 			return errListMoved
 		}
 		if err != nil {
 			return err
 		}
-		if t.state, err = do(st, l, t.on); err != nil {
+		if t.state, err = do(st, l, t); err != nil {
 			return err
 		}
 		st.tellList()
@@ -325,7 +340,7 @@ func (s *Store) listTitle(ctx context.Context, p listPiece, do func(st *Store, l
 // kept for it, and one that only lists want has what any of them does (together). One
 // that rested goes on as if it were new.
 func (s *Store) keepListed(ctx context.Context, p listPiece, profile string) error {
-	return s.listTitle(ctx, p, func(st *Store, l List, _ bool) (ListState, error) {
+	return s.listTitle(ctx, p, func(st *Store, l List, _ titleOnList) (ListState, error) {
 		if l.Trouble == ListNoProfile {
 			if _, err := st.db.ExecContext(ctx, `UPDATE keep_lists SET trouble='' WHERE id=?`, l.ID); err != nil {
 				return "", err
@@ -345,8 +360,8 @@ func (s *Store) keepListed(ctx context.Context, p listPiece, profile string) err
 // an Unkeep does to a person's (nextListed). An open add of it ends as one of a
 // title that nobody keeps.
 func (s *Store) listLeaves(ctx context.Context, p listPiece) error {
-	return s.listTitle(ctx, p, func(st *Store, l List, on bool) (ListState, error) {
-		f := listFacts{state: ListLeaving, on: on, locked: true}
+	return s.listTitle(ctx, p, func(st *Store, l List, t titleOnList) (ListState, error) {
+		f := listFacts{state: ListLeaving, on: t.on, locked: true, now: l.On && l.Now, back: t.times == listWasGone}
 		k, err := scanKeep(st.db.QueryRowContext(ctx, `UPDATE keep_titles SET revision=revision WHERE title_key=? AND scope=? AND slot=? RETURNING `+keepColumns, p.title, scopeOf(p.title), AutoSlot))
 		if errors.Is(err, ErrNotFound) {
 			next, _ := nextListed(f)

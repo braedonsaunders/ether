@@ -74,6 +74,15 @@ func TestKeepStartup(t *testing.T) {
 	if kept.Season == nil || kept.EpisodeNumbers == nil || kept.ReviewSeason == nil || kept.HeldOn == nil || kept.PackEpisodes == nil {
 		t.Fatal("no season search")
 	}
+	// An ordinary viewer's watchlist is for whoever may see it, the owner's is not.
+	for id, role := range map[int64]string{81: "owner", 82: "viewer"} {
+		if _, err := a.db.ExecContext(ctx, `INSERT INTO auth_users(id,plex_id,username,active,is_owner,created_at,updated_at) VALUES(?,?,?,1,?,0,0)`, id, id, role, store.BoolInt(role == "owner")); err != nil {
+			t.Fatal(err)
+		}
+		if may := kept.MayTarget(ctx, id, true); may != (role == "viewer") {
+			t.Errorf("the watchlist of the %s: %t", role, may)
+		}
+	}
 	if _, err := kept.ProfileFor(ctx, 0, core.MovieKey(424242)); !errors.Is(err, core.ErrNotFound) {
 		t.Fatalf("profile of an unknown title: %v", err)
 	}

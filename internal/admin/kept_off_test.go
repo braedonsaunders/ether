@@ -18,7 +18,7 @@ func TestKeptOff(t *testing.T) {
 	f.off = true
 	before := count()
 	key := "/" + f.film.String()
-	for _, tc := range [][2]string{{"PUT", "/" + f.waiting.String()}, {"PUT", "/9999"}, {"DELETE", key + "/pick"}, {"POST", key + "/pick"}, {"POST", key + "/candidates"}, {"POST", key + "/retry"}, {"POST", key + "/search"},
+	for _, tc := range [][2]string{{"PUT", "/" + f.waiting.String()}, {"PUT", "/9999"}, {"DELETE", key + "/pick"}, {"POST", key + "/pick"}, {"POST", key + "/candidates"}, {"POST", key + "/season-candidates"}, {"POST", key + "/retry"}, {"POST", key + "/search"},
 		{"POST", "/confirm-loss"}} {
 		for _, token := range []string{"owner", f.manage} {
 			if got := f.call(token, tc[0], tc[1], 409); keptCode(got) != "keep_off" {

@@ -454,7 +454,11 @@ func (a *App) keptService() *keep.Service {
 	s := &keep.Service{Store: a.keepRunner.Store, Enabled: a.keepOn, Titles: a.catalog.TitleNames, HomeWaits: a.homeWaits, ProfileFor: a.keepProfile,
 		Compare: a.compareKept, CatalogTitle: a.catalog.Get, StoredTitle: a.catalog.CachedTitle, Review: a.resolver.ReviewForKeep, Work: a.workers.Enter,
 		Season: a.resolver.KeepSeason, EpisodeNumbers: a.episodeNumbers, ReviewSeason: a.resolver.ReviewSeasonForKeep}
-	s.Episodes = a.catalog.StoredEpisodeList
+	s.Episodes, s.ListNeeds, s.ReadSource, s.ViewerOf = a.catalog.StoredEpisodeList, a.keptListNeeds, a.readStoredList, keptListViewer
+	roles := a.administrators()
+	s.MayTarget = func(ctx context.Context, viewer int64, change bool) bool {
+		return admin.MayTarget(ctx, a.users.PolicyUser, roles, viewer, change)
+	}
 	s.KnownProfile = func(name string) bool {
 		return slices.ContainsFunc(a.cfg.Read().Quality.Profiles, func(p core.QualityProfile) bool { return p.Name == name })
 	}

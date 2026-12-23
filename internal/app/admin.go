@@ -36,8 +36,13 @@ import (
 	"golang.org/x/sync/semaphore"
 )
 
-func (a *App) buildAdmin() http.Handler {
+// administrators are the roles of those who are not the owner.
+func (a *App) administrators() *admins.Store {
 	a.adminRolesOnce.Do(func() { a.adminRoles = admins.NewStore(a.db) })
+	return a.adminRoles
+}
+
+func (a *App) buildAdmin() http.Handler {
 	local, _ := identity.NewLocal(a.db)
 	grants, _ := identity.NewGrants(a.db, a.users, 30*24*time.Hour, nil, a.cfg)
 	limiter, _ := identity.NewLoginLimiter(a.db, 15*time.Minute, 30, 8, nil)
@@ -72,7 +77,7 @@ func (a *App) buildAdmin() http.Handler {
 		EventBus:         a.eventBus,
 		AuditLog:         a.auditLog(),
 		Problems:         a.problemsHandler(),
-		Admins:           a.adminRoles,
+		Admins:           a.administrators(),
 		Kept:             a.keptService(),
 		HasSeasons:       a.hasSeasons,
 		Season:           a.seasonFor,

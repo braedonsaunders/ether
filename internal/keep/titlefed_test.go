@@ -568,6 +568,36 @@ func TestFedTitlesOfLists(t *testing.T) {
 	is("then its film", list.TitleKey, mayHint)
 }
 
+// Of the titles of a list only those it keeps are offered what the feeds bring: not one
+// that was there before, that has left it, with a copy or since it lost that, or that
+// was stopped.
+func TestFedTitlesByState(t *testing.T) {
+	ctx := t.Context()
+	kept, stopped, held, gone, before := core.MovieKey(1), core.MovieKey(2), core.MovieKey(3), core.MovieKey(4), core.MovieKey(5)
+	w := newListsWorld(t, ListChoice{}, kept, stopped, held, gone)
+	w.svc.ReadSource = w.feeder.Read
+	offered := func(what string, want ...core.RatingKey) {
+		t.Helper()
+		w.finish()
+		if keys, _, err := w.s.waitingTitles(ctx, 0, 0, w.clock.db); err != nil || !slices.Equal(keys, want) {
+			t.Errorf("%s: %v wait for what the feeds bring, want %v: %v", what, keys, want, err)
+		}
+	}
+	w.feed()
+	offered("all are kept", kept, stopped, held, gone)
+	w.hold(held)
+	must(w.svc.Stop(ctx, keeper, stopped))
+	offered("one has a copy, one is stopped", kept, gone)
+	w.read(kept, stopped)
+	w.exec(`UPDATE keep_bindings SET hold_id=NULL`)
+	offered("two have left", kept)
+	w.has = []core.RatingKey{kept, stopped, before}
+	must(w.svc.SwitchOnList(ctx, keeper, ListChoice{Source: "a:1", Now: true}))
+	w.feed()
+	w.is("then", map[core.RatingKey]ListState{kept: ListKept, stopped: ListStopped, held: ListLeft, before: ListBefore})
+	offered("from now on", kept)
+}
+
 // Whoever wants a title now does not wait as the list did, also if it was just trying
 // what the feeds brought. Else a try changes nothing of how a list's title waits, nor
 // a press of a wait that is not for a search.

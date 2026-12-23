@@ -347,7 +347,7 @@ func (w *filmRun) look(after time.Duration) keep.Job {
 // it, nor when a person presses it too, until it is out at home.
 func TestFilmOfAListWaitsForItsHomeRelease(t *testing.T) {
 	ctx, w := t.Context(), newFilmRun(t)
-	svc := keep.Service{Store: w.Store, ProfileFor: func(context.Context, int64, core.RatingKey) (string, error) { return "HD", nil }}
+	svc := keep.Service{Store: w.Store, ListNeeds: func(context.Context) ([]keep.ListNeed, error) { return nil, nil }, ProfileFor: func(context.Context, int64, core.RatingKey) (string, error) { return "HD", nil }}
 	must(svc.Unkeep(ctx, keep.Principal{ID: 1, Owner: true}, must(w.Store.Find(ctx, w.key, keep.ScopeTitle, keep.AutoSlot)).ID))
 	must(svc.SwitchOnList(ctx, keep.Principal{ID: 1, Owner: true}, keep.ListChoice{Source: "a:1"}))
 	lists := &keep.Lists{Store: w.Store, Profile: svc.ProfileFor, Read: func(context.Context, string) (keep.ListReading, error) {

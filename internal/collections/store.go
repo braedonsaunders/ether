@@ -648,6 +648,19 @@ func (s *Service) deleteRow(ctx context.Context, id int64) error {
 }
 
 func (s *Service) deleteRowMatching(ctx context.Context, id int64, expected *specRow, check func() error) error {
+	if err := s.MayChange(ctx, id); err != nil {
+		return err
+	}
+	if err := s.deleteRowOnce(ctx, id, expected, check); err != nil {
+		return err
+	}
+	if s.deleted != nil {
+		s.deleted(ctx, id)
+	}
+	return nil
+}
+
+func (s *Service) deleteRowOnce(ctx context.Context, id int64, expected *specRow, check func() error) error {
 	remove := func() error {
 		if check != nil {
 			if err := check(); err != nil {

@@ -5,18 +5,25 @@ import (
 	"database/sql"
 	"errors"
 	"maps"
+	"net/http"
 	"slices"
 	"strconv"
 	"testing"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/admin"
+	"github.com/braedonsaunders/ether/internal/admins"
 	"github.com/braedonsaunders/ether/internal/auth"
+	"github.com/braedonsaunders/ether/internal/availability"
 	"github.com/braedonsaunders/ether/internal/catalog"
+	"github.com/braedonsaunders/ether/internal/cluster"
 	"github.com/braedonsaunders/ether/internal/collections"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/keep"
+	"github.com/braedonsaunders/ether/internal/newznab"
 	"github.com/braedonsaunders/ether/internal/plextv"
+	"github.com/braedonsaunders/ether/internal/resolver"
 	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/watchlist"
 )
@@ -54,10 +61,15 @@ func TestKeptLists(t *testing.T) {
 	a := &App{db: db, catalog: cat, log: quietLog()}
 	t.Cleanup(a.background.Close)
 	a.keepRunner.Store = keep.NewStore(db, nil)
-	if a.collections, err = collections.New(db, cat, quietLog(), collections.WithOnRebuilt(a.onCollectionRebuilt)); err != nil {
+	if a.collections, err = collections.New(db, cat, quietLog(), collections.WithOnRebuilt(a.onCollectionRebuilt), collections.WithReader(a.keptListMayChange, func(_ context.Context, id int64) {
+		a.lookAtKeptList(keptListSource(keptCollection, id))
+	})); err != nil {
 		t.Fatal(err)
 	}
 	viewer := core.User{ID: 7, Username: "viewer"}
+	if _, err := db.ExecContext(ctx, `INSERT INTO auth_users(id,plex_id,username,active,created_at,updated_at) VALUES(7,70,'viewer',1,0,0)`); err != nil {
+		t.Fatal(err)
+	}
 	linked := &linkedAccount{titles: titles[:1]}
 	a.watchlist = watchlist.New(db, watchlist.Options{Catalog: cat, Trakt: linked, OnSynced: a.onWatchlistSynced,
 		OnChanged: func(id int64) { a.lookAtKeptList(keptListSource(keptWatchlist, id)) },
@@ -83,7 +95,8 @@ func TestKeptLists(t *testing.T) {
 		}
 		return at
 	}
-	service := keep.Service{Store: a.keepRunner.Store, ProfileFor: func(context.Context, int64, core.RatingKey) (string, error) { return "HD", nil }}
+	service := keep.Service{Store: a.keepRunner.Store, ProfileFor: func(context.Context, int64, core.RatingKey) (string, error) { return "HD", nil },
+		ListNeeds: func(context.Context) ([]keep.ListNeed, error) { return nil, nil }}
 	for _, source := range []string{picked, watched} {
 		if _, err := service.SwitchOnList(ctx, keep.Principal{Owner: true}, keep.ListChoice{Source: source}); err != nil {
 			t.Fatal(err)
@@ -162,13 +175,14 @@ func TestKeptLists(t *testing.T) {
 	}
 	looked(watched, func() error { return a.watchlist.Sync(ctx, &viewer) })
 	got, err := a.readStoredList(ctx, watched)
-	if err != nil || len(got.Titles) != 2 || got.Stamp["trakt one"] == "" {
+	if err != nil || len(got.Titles) != 2 || got.Stamp["trakt one"] == "" || !got.Settled {
 		t.Fatalf("after it: %+v, %v", got, err)
 	}
 
 	for source, want := range map[string]error{"": errListSource, "collection": errListSource, "collection:x": errListSource, "collection:0": errListSource,
-		"friends:1": errListSource, "collection:999999": core.ErrNotFound, "watchlist:99": core.ErrNotFound} {
-		if got, err := a.readStoredList(ctx, source); !errors.Is(err, want) {
+		"friends:1": errListSource, "collection:0" + strconv.FormatInt(id, 10): errListSource, "watchlist:+7": errListSource, "watchlist:7 ": errListSource,
+		"collection:999999": keep.ErrListGone, "watchlist:99": keep.ErrListGone} {
+		if got, err := a.readStoredList(ctx, source); !errors.Is(err, want) || !errors.Is(err, keep.ErrListUnread) {
 			t.Errorf("%q: %+v, %v", source, got, err)
 		}
 	}
@@ -228,6 +242,111 @@ func TestKeptLists(t *testing.T) {
 	edit([]core.RatingKey{film}, nil)
 	if got := state(); got != keep.ListKept {
 		t.Fatalf("back: %q", got)
+	}
+
+	// Whoever may change collections does not thereby say what is kept.
+	role := func(permissions ...string) admin.Access {
+		return admin.Access{Admins: true, AdministratorID: 3, AdminsRole: admins.Role{Permissions: permissions}}
+	}
+	for _, tc := range []struct {
+		name   string
+		id     int64
+		access admin.Access
+		want   error
+	}{
+		{"library", id, role("library.manage"), errKeptList{}},
+		{"library, sources seen", id, role("library.manage", "sources.view"), errKeptList{}},
+		{"library and sources", id, role("library.manage", "sources.manage"), nil},
+		{"owner", id, admin.Access{Owner: true}, nil},
+		{"a collection nobody keeps", id + 1, role("library.manage"), nil},
+	} {
+		if err := a.keptListAllows(ctx, tc.id, tc.access); err != tc.want {
+			t.Errorf("%s: %v", tc.name, err)
+		}
+	}
+	if err := a.collections.DeleteSpec(ctx, made.ID); err != nil {
+		t.Fatal(err)
+	}
+	// The list of what is gone goes off, once Keep reads it; a viewer who is only paused,
+	// or not shared with any more, can come back.
+	goes := func(source string, on bool) {
+		t.Helper()
+		for did := true; did; {
+			if did, _, err = feeder.Next(ctx); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if l, err := kept.ListAt(ctx, source); err != nil || l.On != on {
+			t.Fatalf("%s: %+v, %v", source, l, err)
+		}
+	}
+	due := func(source string, do func()) {
+		t.Helper()
+		if _, err := db.ExecContext(ctx, `UPDATE keep_lists SET look_at=? WHERE enabled=1`, time.Now().Add(time.Hour).UnixMilli()); err != nil {
+			t.Fatal(err)
+		}
+		do()
+		for end := time.Now().Add(10 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+			var due bool
+			if err := db.QueryRowContext(ctx, `SELECT look_at<=? FROM keep_lists WHERE source=?`, time.Now().UnixMilli(), source).Scan(&due); err != nil {
+				t.Fatal(err)
+			}
+			if due {
+				return
+			}
+			if time.Now().After(end) {
+				t.Fatalf("%s is not read soon", source)
+			}
+		}
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE keep_lists SET look_at=? WHERE source=?`, 1, picked); err != nil {
+		t.Fatal(err)
+	}
+	goes(picked, false)
+	goes(watched, true)
+	due(watched, func() {
+		if _, err := db.ExecContext(ctx, `UPDATE auth_users SET active=0 WHERE id=7`); err != nil {
+			t.Fatal(err)
+		}
+		a.onAuthViewerEvent(auth.ViewerEvent{Kind: "deactivated", ViewerID: 7})
+	})
+	goes(watched, true)
+	due(watched, func() {
+		if _, err := db.ExecContext(ctx, `DELETE FROM auth_users WHERE id=7`); err != nil {
+			t.Fatal(err)
+		}
+		a.onAuthViewerEvent(auth.ViewerEvent{Kind: "merged", FromViewerID: 7, IntoViewerID: 8})
+	})
+	goes(watched, false)
+	if err := a.keptListAllows(ctx, id, role("library.manage")); err != nil {
+		t.Fatalf("a list that is off: %v", err)
+	}
+}
+
+func TestListNeeds(t *testing.T) {
+	node := func(live bool, step int) cluster.Node {
+		return cluster.Node{Live: live, Migrations: map[string]int{"keep": step}}
+	}
+	ready := []cluster.Node{node(true, keep.ShowStep), node(false, 1)}
+	for _, tc := range []struct {
+		name    string
+		nodes   []cluster.Node
+		monitor bool
+		feeds   int
+		adds    bool
+		want    []keep.ListNeed
+	}{
+		{"nothing", ready, true, 1, true, nil},
+		{"an older server", append(slices.Clone(ready), node(true, keep.ShowStep-1)), true, 1, true, []keep.ListNeed{keep.ListNeedServers}},
+		{"no server", nil, true, 1, true, []keep.ListNeed{keep.ListNeedServers}},
+		{"feeds not watched", ready, false, 1, true, []keep.ListNeed{keep.ListNeedMonitor}},
+		{"no feed", ready, true, 0, true, []keep.ListNeed{keep.ListNeedFeed}},
+		{"no account", ready, true, 1, false, []keep.ListNeed{keep.ListNeedAccount}},
+		{"all", []cluster.Node{node(true, 1)}, false, 0, false, []keep.ListNeed{keep.ListNeedServers, keep.ListNeedMonitor, keep.ListNeedFeed, keep.ListNeedAccount}},
+	} {
+		if got := listNeeds(tc.nodes, tc.monitor, tc.feeds, tc.adds); !slices.Equal(got, tc.want) {
+			t.Errorf("%s: %v", tc.name, got)
+		}
 	}
 }
 
@@ -299,5 +418,106 @@ func TestDiscoveryAccountOfTheHome(t *testing.T) {
 		if got := read(name); got != want {
 			t.Errorf("%s: %v", name, got)
 		}
+	}
+}
+
+type someNodes struct {
+	cluster.Cluster
+	nodes []cluster.Node
+}
+
+func (c someNodes) Nodes(context.Context) ([]cluster.Node, error) { return c.nodes, nil }
+
+// A feed is one that is really read: a source that only answers searches is none, nor is
+// one that the household did not choose.
+func TestListNeedsAFeedThatIsRead(t *testing.T) {
+	db := store.OpenTest(t)
+	cat, err := catalog.New(db, nil, config.Defaults(t.TempDir()).Catalog, quietLog())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(cat.Close)
+	cfg, err := config.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := resolver.New(nil, nil, db, cfg.Read(), resolver.Options{})
+	t.Cleanup(func() { _ = check.Close() })
+	const usenet, addon = "usenet", "addon"
+	for _, tc := range []struct {
+		name    string
+		sources []string
+		chosen  []string
+		feed    bool
+	}{
+		{"none", nil, nil, false},
+		{"one that only answers searches", []string{addon}, nil, false},
+		{"one with a feed", []string{usenet, addon}, nil, true},
+		{"which is chosen", []string{usenet, addon}, []string{usenet}, true},
+		{"which is not chosen", []string{usenet, addon}, []string{addon}, false},
+	} {
+		var sources []config.Indexer
+		for _, id := range tc.sources {
+			ix := config.Indexer{ID: id, Name: id, URL: "https://" + id + ".invalid", Enabled: true, APIKey: "test"}
+			if id == addon {
+				ix.Kind = config.IndexerKindStremio
+			}
+			sources = append(sources, ix)
+		}
+		if err := cfg.Update(func(c *config.Config) error {
+			c.Availability.Monitor, c.Availability.IndexerIDs = true, tc.chosen
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		fleet := newznab.NewManager(nil, sources, newznab.Options{})
+		watch, err := availability.New(availability.Deps{DB: db, Config: cfg.Read, Feeds: fleet, Catalog: cat, Validator: check, Logger: quietLog()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		a := &App{db: db, cfg: cfg, log: quietLog(), indexers: fleet, availability: watch,
+			cluster: someNodes{nodes: []cluster.Node{{Live: true, Migrations: map[string]int{"keep": keep.ShowStep}}}}}
+		got, err := a.keptListNeeds(t.Context())
+		if err != nil || slices.Contains(got, keep.ListNeedFeed) == tc.feed || slices.Contains(got, keep.ListNeedMonitor) || slices.Contains(got, keep.ListNeedServers) {
+			t.Errorf("%s: %v, %v", tc.name, got, err)
+		}
+		fleet.Close()
+	}
+}
+
+// A change that is refused because a list keeps the collection says so.
+func TestKeptListRefusesPicks(t *testing.T) {
+	ctx, db := t.Context(), store.OpenTest(t)
+	cat, err := catalog.New(db, nil, config.Defaults(t.TempDir()).Catalog, quietLog())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(cat.Close)
+	film := core.MovieKey(9101)
+	if err := cat.UpsertDetailedTitle(ctx, core.Title{Key: film, Type: core.TypeMovie, IDs: core.IDs{TMDB: film.TMDB()}, Title: "Film", Released: time.Now().AddDate(-1, 0, 0)}); err != nil {
+		t.Fatal(err)
+	}
+	cols, err := collections.New(db, cat, quietLog(), collections.WithReader(func(context.Context, int64) error { return errKeptList{} }, nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	made, err := cols.CreateSpec(ctx, core.CollectionSpec{Name: "Picked", MediaType: "movie", Match: "all", Sort: "source", Refresh: "daily",
+		Sources: []core.CollectionSource{{Kind: "titles", Keys: []string{film.String()}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := strconv.ParseInt(made.ID, 10, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := &App{db: db, catalog: cat, collections: cols, log: quietLog()}
+	lib := core.Library{Source: core.LibraryCollection, CollectionID: id, MediaType: core.TypeMovie}
+	for what, err := range map[string]error{"add": a.addLibraryPicks(ctx, lib, []core.RatingKey{film}), "remove": a.removeLibraryPick(ctx, lib, film)} {
+		if got := libErrStatus(err); got != http.StatusConflict || keptListText(err, "Could not") != (errKeptList{}).Error() {
+			t.Errorf("%s: %d, %v", what, got, err)
+		}
+	}
+	if got := keptListText(core.ErrNotFound, "Could not"); got != "Could not" {
+		t.Error(got)
 	}
 }

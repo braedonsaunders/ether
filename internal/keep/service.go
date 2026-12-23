@@ -95,6 +95,17 @@ type Service struct {
 	Episodes func(context.Context, core.RatingKey) (core.EpisodeList, error)
 	// KnownProfile reports whether there is a library profile of that name; nil: any.
 	KnownProfile func(string) bool
+	// ReadSource is what a list has (Lists.Read), for its preview.
+	ReadSource func(ctx context.Context, source string) (ListReading, error)
+	// ViewerOf is the viewer whose own list a source is, 0 for none: what another
+	// viewer wants is not for everybody (sees, mayChoose). Optional.
+	ViewerOf func(source string) int64
+	// MayTarget is whether somebody who is not the owner may see what is another
+	// viewer's, or change it, whatever their permissions. Without it nobody may.
+	MayTarget func(ctx context.Context, viewer int64, change bool) bool
+	// ListNeeds is what is missing before a list can be switched on. Without it
+	// none can.
+	ListNeeds func(context.Context) ([]ListNeed, error)
 }
 
 // On reports whether Keep is switched on. The API asks before every change.

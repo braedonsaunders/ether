@@ -22,26 +22,129 @@ type ListChoice struct {
 	Shows *Policy
 	// First keeps only so many of the first titles; 0 is the whole list.
 	First int
+	// Now keeps only what is added to the list from now on. It does not go with
+	// First, for what is among the first ones changes without anything being added.
+	Now bool
+	// Seen is how many titles the list had in the preview that was shown, nil
+	// without one. A list that grew suddenly since is refused (ErrListChanged).
+	Seen *int
+	// Revision is that of the list as it was shown, 0 for one that was never switched
+	// on; nil without one. Another one since is ErrStale.
+	Revision *int64
+}
+
+// shows is the policy for the list's shows.
+func (c ListChoice) shows() Policy {
+	if c.Shows != nil {
+		return *c.Shows
+	}
+	return Policy{All: true, Future: true}
+}
+
+// part reports whether c counts only some of the list, which takes one that was read
+// to its end.
+func (c ListChoice) part() bool { return c.Now || c.First > 0 }
+
+// mayChoose refuses the list of another viewer, and all that is done to it, to whoever
+// may not change what is that viewer's, or not even see that list (sees). Like sees it
+// asks outside of any transaction.
+func (s Service) mayChoose(ctx context.Context, p Principal, source string) error {
+	if v := s.ofAnother(p, source); v != 0 && !p.Owner && (!p.allows("viewers.manage") || s.MayTarget == nil || !s.MayTarget(ctx, v, true)) {
+		return ErrOtherViewer
+	}
+	return s.sees(ctx, p, source)
+}
+
+// sees refuses the list of another viewer to whoever does not see it in the console:
+// the viewer's page needs one permission, and the watchlist on it the other, and some
+// viewers are not for everybody who has both (MayTarget).
+func (s Service) sees(ctx context.Context, p Principal, source string) error {
+	if v := s.ofAnother(p, source); v != 0 && !p.Owner && (!p.allows("viewers.view") || !p.allows("library.view") || s.MayTarget == nil || !s.MayTarget(ctx, v, false)) {
+		return ErrOtherViewer
+	}
+	return nil
+}
+
+// ofAnother is the viewer whose own list a source is, 0 for p's and for one that is
+// nobody's.
+func (s Service) ofAnother(p Principal, source string) int64 {
+	if s.ViewerOf == nil {
+		return 0
+	}
+	if v := s.ViewerOf(source); v != p.ID {
+		return v
+	}
+	return 0
+}
+
+// seen is the list id, or ErrNotFound: one that p may not see is not there.
+func (s Service) seen(ctx context.Context, p Principal, id int64) (List, error) {
+	if err := s.Store.listsReady(ctx); err != nil {
+		return List{}, err
+	}
+	l, err := scanList(s.Store.db.QueryRowContext(ctx, `SELECT `+listColumns+` FROM keep_lists WHERE id=?`, id))
+	if err == nil && s.sees(ctx, p, l.Source) != nil {
+		err = ErrNotFound
+	}
+	return l, err
+}
+
+// mayChange is mayChoose for a list that p names by its ID. The source of a list never
+// changes, so it is asked before the list is locked.
+func (s Service) mayChange(ctx context.Context, p Principal, id int64) error {
+	l, err := s.seen(ctx, p, id)
+	if err != nil {
+		return err
+	}
+	return s.mayChoose(ctx, p, l.Source)
+}
+
+// changeList is changeLists for one list, which is locked, that p may change.
+func (s Service) changeList(ctx context.Context, p Principal, id int64, change func(*Store, List) error) error {
+	if err := s.mayChange(ctx, p, id); err != nil {
+		return err
+	}
+	return s.changeLists(ctx, p, func(st *Store) error {
+		l, err := st.lockList(ctx, id)
+		if err != nil {
+			return err
+		}
+		return change(st, l)
+	})
 }
 
 // SwitchOnList has a list keep what is on it now and what is added later, or
-// changes what was chosen for one that does. Whoever switches it on confirms all that
-// is on it, and whoever asks for more of its titles those it had: they are not asked
-// for one by one. What was stopped by hand stays so.
+// changes what was chosen for one that does. Whoever does it confirms all that is on
+// it: the reading it was checked with is taken in with the choice, so what comes later
+// was added later. Nothing of it is asked about; only with Now what waits for a yes
+// goes on waiting. What was stopped by hand stays so.
 //
-// Whoever calls this refuses it while an older server is there (Lists.Known).
+// A list does not begin while something is missing for lists (ListNeeds). The list is
+// returned with what became of its titles.
 func (s Service) SwitchOnList(ctx context.Context, p Principal, c ListChoice) (l List, err error) {
 	if !p.allows("sources.manage") {
 		return List{}, ErrForbidden
 	}
-	if c.Source == "" || c.First < 0 {
-		return List{}, errors.New("keep: a list needs a source, and a number that is not negative")
+	if c.Source == "" || c.First < 0 || c.First > 0 && c.Now {
+		return List{}, errors.New("keep: a list needs a source, and a number that is not negative, or what is added from now on")
 	}
-	shows := Policy{All: true, Future: true}
-	if c.Shows != nil {
-		shows = *c.Shows
+	if err := s.mayChoose(ctx, p, c.Source); err != nil {
+		return List{}, err
 	}
-	policy, err := json.Marshal(ShowPolicy{Policy: shows, Feeds: true, Auto: true})
+	was, err := s.Store.ListAt(ctx, c.Source)
+	if err != nil && !errors.Is(err, ErrNotFound) {
+		return List{}, err
+	}
+	if !was.On {
+		if err := s.needLists(ctx); err != nil {
+			return List{}, err
+		}
+	}
+	in, err := s.confirmed(ctx, c, was)
+	if err != nil {
+		return List{}, err
+	}
+	policy, err := json.Marshal(ShowPolicy{Policy: c.shows(), Feeds: true, Auto: true})
 	if err != nil {
 		return List{}, err
 	}
@@ -50,7 +153,7 @@ func (s Service) SwitchOnList(ctx context.Context, p Principal, c ListChoice) (l
 		if err != nil {
 			return err
 		}
-		n, err := changedRows(st.db.ExecContext(ctx, `INSERT INTO keep_lists(source,by_id,policy,most,look_at,created_at) VALUES(?,?,?,?,?,?) ON CONFLICT(source) DO NOTHING`, c.Source, p.ID, string(policy), c.First, ms(at), ms(at)))
+		n, err := changedRows(st.db.ExecContext(ctx, `INSERT INTO keep_lists(source,by_id,policy,most,now_on,look_at,created_at) VALUES(?,?,?,?,?,?,?) ON CONFLICT(source) DO NOTHING`, c.Source, p.ID, string(policy), c.First, store.BoolInt(c.Now), ms(at), ms(at)))
 		if err != nil {
 			return err
 		}
@@ -58,37 +161,112 @@ func (s Service) SwitchOnList(ctx context.Context, p Principal, c ListChoice) (l
 		if err := st.db.QueryRowContext(ctx, `SELECT id FROM keep_lists WHERE source=?`, c.Source).Scan(&id); err != nil {
 			return err
 		}
-		if l, err = st.lockList(ctx, id); err != nil || n > 0 {
+		if l, err = st.lockList(ctx, id); err != nil {
 			return err
 		}
-		again := !l.On
-		if again {
-			// What was leaving and is not seen to yet has not left: readings say whether
-			// it does. They begin anew, as for a list that was never read.
-			if _, err := st.db.ExecContext(ctx, `UPDATE keep_list_titles SET state=?,after_at=0 WHERE list_id=? AND state=?`, ListKept, id, ListLeaving); err != nil {
-				return err
+		if n == 0 {
+			if c.Revision != nil && *c.Revision != l.Revision || was.On && !l.On {
+				return ErrStale
 			}
-			l.By, l.stamp, l.SettledAt, l.Had = p.ID, nil, time.Time{}, 0
-		}
-		if again || l.First != c.First {
-			// Which of them count is another question now, for the next reading.
-			// They are known, and so no growth.
-			if _, err := st.db.ExecContext(ctx, `UPDATE keep_list_titles SET state=?,after_at=0 WHERE list_id=? AND state IN (?,?)`, ListBeyond, id, ListWaiting, ListAsking); err != nil {
+			if err := st.choose(ctx, &l, p, c, string(policy), at); err != nil {
 				return err
 			}
 		}
-		stamp, err := json.Marshal(l.stamp)
-		if err != nil {
-			return err
+		if in != nil {
+			// What changed at the source since it was read is read soon: the time of
+			// the next reading stays.
+			if _, err := st.takeIn(ctx, l, *in, -1, true); err != nil {
+				return err
+			}
+			if l, err = st.lockList(ctx, id); err != nil {
+				return err
+			}
 		}
-		if err := changed(st.db.ExecContext(ctx, `UPDATE keep_lists SET enabled=1,by_id=?,policy=?,most=?,stamp=?,settled_at=?,had=?,look_at=?,rest_until=0,trouble='',revision=revision+1 WHERE id=?`,
-			l.By, string(policy), c.First, string(stamp), ms(l.SettledAt), l.Had, ms(at), id)); err != nil {
-			return err
-		}
-		l, err = st.lockList(ctx, id)
-		return err
+		return st.countTitles(ctx, map[int64]*List{id: &l}, ` WHERE list_id=?`, id)
 	})
 	return l, err
+}
+
+// confirmed is the reading that whoever chooses c says yes to, once it is as they saw
+// it. A list that is on can be changed while its source cannot be read; then there is
+// none, and the next one says what the choice comes to.
+func (s Service) confirmed(ctx context.Context, c ListChoice, was List) (*ListReading, error) {
+	if s.ReadSource == nil {
+		return nil, nil
+	}
+	in, err := s.ReadSource(ctx, c.Source)
+	switch {
+	case errors.Is(err, ErrListUnread) && !errors.Is(err, ErrListGone) && was.On && c.Now == was.Now:
+		return nil, nil
+	case err != nil:
+		return nil, err
+	case c.part() && in.Stamp.unread():
+		return nil, ErrListNeverRead // the rest of it would be added later, or come before the first ones
+	case c.Seen != nil && !c.Now && grewSuddenly(*c.Seen, len(distinct(in.Titles))-*c.Seen):
+		return nil, ErrListChanged
+	}
+	return &in, nil
+}
+
+// choose writes another choice for the list l, which is locked.
+func (s *Store) choose(ctx context.Context, l *List, p Principal, c ListChoice, policy string, at time.Time) error {
+	again := !l.On
+	if again {
+		l.By, l.stamp, l.SettledAt, l.Had = p.ID, nil, time.Time{}, 0
+	}
+	if again && !c.Now {
+		// What was leaving and is not seen to yet has not left: readings say whether
+		// it does.
+		if _, err := s.db.ExecContext(ctx, `UPDATE keep_list_titles SET state=?,after_at=0 WHERE list_id=? AND state=?`, ListKept, l.ID, ListLeaving); err != nil {
+			return err
+		}
+	}
+	const waits = ` WHERE list_id=? AND state IN ('waiting','asking','beyond')`
+	switch {
+	case c.Now && (again || !l.Now):
+		// It begins now: what is known of it and not kept was there before. What is
+		// held of a title that had left stays the list's.
+		l.stamp, l.SettledAt = nil, time.Time{}
+		if _, err := s.db.ExecContext(ctx, `UPDATE keep_list_titles SET state='left',after_at=0`+waits+` AND EXISTS(SELECT 1 FROM keep_titles k JOIN keep_reasons r ON r.keep_id=k.id WHERE k.title_key=keep_list_titles.title_key AND r.reason=? AND r.source=?)`,
+			l.ID, l.left().Reason, l.left().Source); err != nil {
+			return err
+		}
+		if _, err := s.db.ExecContext(ctx, `UPDATE keep_list_titles SET state='before',after_at=0`+waits, l.ID); err != nil {
+			return err
+		}
+	case again || l.First != c.First || l.Now != c.Now:
+		// Which of them count is another question now, for the next reading.
+		if _, err := s.db.ExecContext(ctx, `UPDATE keep_list_titles SET state='beyond',after_at=0`+waits, l.ID); err != nil {
+			return err
+		}
+	}
+	stamp, err := json.Marshal(l.stamp)
+	if err != nil {
+		return err
+	}
+	if err := changed(s.db.ExecContext(ctx, `UPDATE keep_lists SET enabled=1,by_id=?,policy=?,most=?,now_on=?,stamp=?,settled_at=?,had=?,look_at=?,rest_until=0,trouble='',revision=revision+1 WHERE id=?`,
+		l.By, policy, c.First, store.BoolInt(c.Now), string(stamp), ms(l.SettledAt), l.Had, ms(at), l.ID)); err != nil {
+		return err
+	}
+	*l, err = s.lockList(ctx, l.ID)
+	return err
+}
+
+// countTitles has each list say what became of its titles.
+func (s *Store) countTitles(ctx context.Context, lists map[int64]*List, where string, args ...any) error {
+	for _, l := range lists {
+		l.Titles = map[ListState]int{}
+	}
+	return s.each(ctx, `SELECT list_id,state,COUNT(*) FROM keep_list_titles`+where+` GROUP BY list_id,state`, func(rows *sql.Rows) error {
+		var id int64
+		var state ListState
+		var n int
+		err := rows.Scan(&id, &state, &n)
+		if l := lists[id]; l != nil {
+			l.Titles[state] = n
+		}
+		return err
+	}, args...)
 }
 
 // SwitchOffList ends a list. The leader sees to its titles one by one, before it
@@ -99,17 +277,21 @@ func (s Service) SwitchOffList(ctx context.Context, p Principal, id int64) error
 	if !p.allows("sources.manage") {
 		return ErrForbidden
 	}
-	return s.changeLists(ctx, p, func(st *Store) error {
-		l, err := st.lockList(ctx, id)
-		if err != nil || !l.On {
-			return err
+	return s.changeList(ctx, p, id, func(st *Store, l List) error {
+		if !l.On {
+			return nil
 		}
-		l.On = false
-		if _, err := st.sortList(ctx, l, ListReading{}, time.Time{}); err != nil {
-			return err
-		}
-		return changed(st.db.ExecContext(ctx, `UPDATE keep_lists SET enabled=0,look_at=NULL,rest_until=0,trouble='',revision=revision+1 WHERE id=?`, id))
+		return st.switchOff(ctx, l)
 	})
+}
+
+// switchOff is SwitchOffList for a list that is locked and on.
+func (s *Store) switchOff(ctx context.Context, l List) error {
+	l.On = false
+	if _, err := s.sortList(ctx, l, ListReading{}, time.Time{}, false); err != nil {
+		return err
+	}
+	return changed(s.db.ExecContext(ctx, `UPDATE keep_lists SET enabled=0,look_at=NULL,rest_until=0,trouble='',revision=revision+1 WHERE id=?`, l.ID))
 }
 
 // AnswerList answers for all titles of a list that wait for a yes because it grew
@@ -121,11 +303,7 @@ func (s Service) AnswerList(ctx context.Context, p Principal, id, revision int64
 	if !p.allows("sources.manage") {
 		return ErrForbidden
 	}
-	return s.changeLists(ctx, p, func(st *Store) error {
-		l, err := st.lockList(ctx, id)
-		if err != nil {
-			return err
-		}
+	return s.changeList(ctx, p, id, func(st *Store, l List) error {
 		if l.Revision != revision {
 			return ErrStale
 		}
@@ -153,7 +331,7 @@ func (s Service) LetGoOfLeft(ctx context.Context, p Principal, id int64) (n int,
 		return 0, ErrForbidden
 	}
 	var keys []core.RatingKey
-	if err := s.Store.listsReady(ctx); err != nil {
+	if err := s.mayChange(ctx, p, id); err != nil {
 		return 0, err
 	}
 	if err := s.Store.each(ctx, `SELECT title_key FROM keep_list_titles WHERE list_id=? AND state=? ORDER BY title_key`, func(rows *sql.Rows) error {
@@ -171,7 +349,7 @@ func (s Service) LetGoOfLeft(ctx context.Context, p Principal, id int64) (n int,
 				return err
 			}
 			t := titleOnList{key: key}
-			if err := st.db.QueryRowContext(ctx, `SELECT place,on_list FROM keep_list_titles WHERE list_id=? AND title_key=? AND state=?`, id, key, ListLeft).Scan(&t.place, &t.on); errors.Is(err, sql.ErrNoRows) {
+			if err := st.db.QueryRowContext(ctx, `SELECT place,on_list,missed_at,missed FROM keep_list_titles WHERE list_id=? AND title_key=? AND state=?`, id, key, ListLeft).Scan(&t.place, &t.on, &t.since, &t.times); errors.Is(err, sql.ErrNoRows) {
 				return nil // the list wants it again
 			} else if err != nil {
 				return err
@@ -184,7 +362,10 @@ func (s Service) LetGoOfLeft(ctx context.Context, p Principal, id int64) (n int,
 			} else if !errors.Is(err, ErrNotFound) {
 				return err
 			}
-			if t.state = ListBeyond; !t.on {
+			switch t.state = ListBeyond; {
+			case l.On && l.Now && t.times != listWasGone: // it would be kept again, also when it is only missing
+				t.state = ListBefore
+			case !t.on:
 				return st.writeListed(ctx, id, nil, []core.RatingKey{key})
 			}
 			return st.writeListed(ctx, id, []titleOnList{t}, nil)
@@ -301,7 +482,8 @@ func (s *Store) LookAtList(ctx context.Context, source string) error {
 	return err
 }
 
-// Lists are the lists that were ever switched on, with how far each one is.
+// Lists are the lists that are or were switched on and that p may see, with what
+// became of their titles.
 func (s Service) Lists(ctx context.Context, p Principal) (out []List, err error) {
 	if !p.allows("sources.view") {
 		return nil, ErrForbidden
@@ -310,33 +492,23 @@ func (s Service) Lists(ctx context.Context, p Principal) (out []List, err error)
 		return nil, err
 	}
 	err = s.Store.snapshot(ctx, func(st *Store) error {
-		lists := map[int64]List{}
+		lists := map[int64]*List{}
 		if err := st.each(ctx, `SELECT `+listColumns+` FROM keep_lists`, func(rows *sql.Rows) error {
 			l, err := scanList(rows)
-			l.Titles = map[ListState]int{}
-			lists[l.ID] = l
+			lists[l.ID] = &l
 			return err
 		}); err != nil {
 			return err
 		}
-		if err := st.each(ctx, `SELECT list_id,state,COUNT(*) FROM keep_list_titles GROUP BY list_id,state`, func(rows *sql.Rows) error {
-			var id int64
-			var state ListState
-			var n int
-			err := rows.Scan(&id, &state, &n)
-			if l, ok := lists[id]; ok {
-				l.Titles[state] = n
-			}
-			return err
-		}); err != nil {
+		if err := st.countTitles(ctx, lists, ""); err != nil {
 			return err
 		}
 		for _, id := range slices.Sorted(maps.Keys(lists)) {
-			out = append(out, lists[id])
+			out = append(out, *lists[id])
 		}
 		return nil
 	})
-	return out, err
+	return slices.DeleteFunc(out, func(l List) bool { return s.sees(ctx, p, l.Source) != nil }), err
 }
 
 // changeLists runs a person's change of lists in one transaction, tells of it

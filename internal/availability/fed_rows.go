@@ -479,15 +479,11 @@ func (s *Service) unkeyedRows(ctx context.Context) (page []core.FeedPlace, diges
 // WatchesFeeds reports whether the household watches any feed now.
 func (s *Service) WatchesFeeds() bool { return len(s.watchedFeeds()) > 0 }
 
-// watchedFeeds are those, by their IDs.
+// watchedFeeds are those, by their IDs: the polled ones, while it watches at all.
 func (s *Service) watchedFeeds() map[string]core.ReleaseFeed {
-	cfg := s.cfg().Availability
 	feeds := map[string]core.ReleaseFeed{}
-	if !cfg.Monitor {
-		return feeds
-	}
-	for _, f := range s.feedSources() {
-		if f.Supported && selected(cfg.IndexerIDs, f.ID) {
+	if s.cfg().Availability.Monitor {
+		for _, f := range s.PolledFeeds() {
 			feeds[f.ID] = f
 		}
 	}

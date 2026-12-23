@@ -581,6 +581,18 @@ func (s *Service) settled() bool {
 	}
 }
 
+// polled reports whether a feed is read while the household watches its feeds: it has
+// recent releases, and is one of those that were chosen.
+func polled(cfg config.Availability, f core.ReleaseFeed) bool {
+	return f.Supported && selected(cfg.IndexerIDs, f.ID)
+}
+
+// PolledFeeds are the feeds that are read while the household watches its feeds.
+func (s *Service) PolledFeeds() []core.ReleaseFeed {
+	cfg := s.cfg().Availability
+	return slices.DeleteFunc(slices.Clone(s.feedSources()), func(f core.ReleaseFeed) bool { return !polled(cfg, f) })
+}
+
 func (s *Service) cycle(ctx context.Context, seedDiscovery bool) error {
 	if !s.runMu.TryLock() {
 		return nil
@@ -617,7 +629,7 @@ func (s *Service) cycle(ctx context.Context, seedDiscovery bool) error {
 		}
 		var work []due
 		for _, f := range feeds {
-			if !f.Supported || !selected(cfg.IndexerIDs, f.ID) {
+			if !polled(cfg, f) {
 				continue
 			}
 			st, err := s.feedState(ctx, f)

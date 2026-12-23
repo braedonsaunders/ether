@@ -71,6 +71,10 @@ func TestReadStoredList(t *testing.T) {
 	if _, err := db.Exec(`UPDATE collections_specs SET partial_build=1 WHERE id=10`); err != nil {
 		t.Fatal(err)
 	}
+	putStoredList(t, db, 11, core.CollectionSpec{Sources: sources}, 100, "h", film)
+	if _, err := db.Exec(`UPDATE collections_specs SET owner_user_id=7 WHERE id=11`); err != nil {
+		t.Fatal(err)
+	}
 	putStoredList(t, db, 7, core.CollectionSpec{Sources: sources}, 100, "h") // built and empty
 	if _, err := db.Exec(`UPDATE collections_members SET shared=0 WHERE spec_id=1 AND pos=3`); err != nil {
 		t.Fatal(err)
@@ -91,6 +95,7 @@ func TestReadStoredList(t *testing.T) {
 		{8, nil, false, core.ErrNotFound},
 		{9, many[:10], false, nil}, // shown as a top 10
 		{10, []core.RatingKey{film}, false, nil},
+		{11, nil, false, ErrNoList},
 	} {
 		got, err := s.ReadStoredList(t.Context(), tc.id)
 		if !errors.Is(err, tc.err) || !slices.Equal(got.Titles, tc.titles) || got.ByHand != tc.byHand || got.Partial != (tc.id == 10) {
@@ -193,6 +198,7 @@ func TestKeepableList(t *testing.T) {
 		{"lists", core.CollectionSpec{Sources: list, Sort: "source", Limit: 5}, true},
 		{"a rule for everybody", core.CollectionSpec{Sources: list, Rules: []core.CollectionRule{{Field: "year"}}}, true},
 		{"nothing", core.CollectionSpec{}, false},
+		{"a viewer's own", core.CollectionSpec{Sources: list, OwnerUserID: 7}, false},
 		{"a chart beside a list", core.CollectionSpec{Sources: append(slices.Clone(list), core.CollectionSource{Kind: "tmdbList"})}, false},
 		{"rotating", core.CollectionSpec{Sources: list, Rotate: &core.CollectionRotate{Size: 3, Every: "daily"}}, false},
 		{"random", core.CollectionSpec{Sources: list, Sort: "random"}, false},

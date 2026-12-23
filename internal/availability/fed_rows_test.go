@@ -70,6 +70,33 @@ func lantern(id, name string) core.Release {
 	return core.Release{ID: id, Name: name, Protocol: core.ProtocolTorrent, InfoHash: strings.Repeat("0", 40-len(id)) + strings.Map(func(r rune) rune { return 'a' + r%6 }, id), Size: 1000}
 }
 
+// The feeds that the cycle reads, those that a list needs one of, and those whose rows
+// count are the same ones.
+func TestWatchedFeeds(t *testing.T) {
+	for name, tc := range map[string]struct {
+		monitor bool
+		chosen  []string
+		polled  []string
+	}{
+		"all":                {true, nil, []string{"a", "b"}},
+		"one is chosen":      {true, []string{"b"}, []string{"b"}},
+		"one without a feed": {true, []string{"none"}, nil},
+		"not watched":        {false, nil, []string{"a", "b"}},
+	} {
+		x := setup(t)
+		x.f.sources = []core.ReleaseFeed{{ID: "a", Supported: true}, {ID: "b", Supported: true}, {ID: "none"}}
+		x.c.Availability.Monitor, x.c.Availability.IndexerIDs = tc.monitor, tc.chosen
+		var polled []string
+		for _, f := range x.s.PolledFeeds() {
+			polled = append(polled, f.ID)
+		}
+		watched := slices.Sorted(maps.Keys(x.s.watchedFeeds()))
+		if want := map[bool][]string{true: tc.polled}[tc.monitor]; !slices.Equal(polled, tc.polled) || !slices.Equal(watched, want) || x.s.WatchesFeeds() != (len(want) > 0) {
+			t.Errorf("%s: polled %v, watched %v, any %t", name, polled, watched, x.s.WatchesFeeds())
+		}
+	}
+}
+
 // What a feed brought stays as it was brought, whatever a cached search says of
 // it, until the feed says otherwise.
 func TestFedRowStaysAsBrought(t *testing.T) {

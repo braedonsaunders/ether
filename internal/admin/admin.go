@@ -682,6 +682,12 @@ func (h *Handler) routes() *route.Mux {
 	api("POST /api/kept/{key}/pick", h.handleKept)
 	api("DELETE /api/kept/{key}/pick", h.handleKept)
 	api("POST /api/kept/confirm-loss", h.handleKept)
+	api("GET /api/kept-lists", h.handleKept)
+	api("PUT /api/kept-lists", h.handleKept)
+	api("POST /api/kept-lists/preview", h.handleKept)
+	api("DELETE /api/kept-lists/{id}", h.handleKept)
+	api("POST /api/kept-lists/{id}/answer", h.handleKept)
+	api("POST /api/kept-lists/{id}/let-go", h.handleKept)
 	// Public bootstrap: minimal, non-sensitive; the SPA needs it before auth.
 	mux.HandleFunc("GET /api/bootstrap", h.handleBootstrap)
 	mux.HandleFunc("GET /api/health", h.handleHealth)

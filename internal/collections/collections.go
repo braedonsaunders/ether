@@ -100,6 +100,8 @@ type Service struct {
 	images              *artwork.Images
 	catCfg              func() config.Catalog
 	scopeMembers        func(context.Context, core.LibraryID, []core.RatingKey) (map[core.RatingKey]bool, error)
+	mayChange           func(context.Context, int64) error // WithReader
+	deleted             func(context.Context, int64)
 	pluginCardPolicy    func(context.Context, *core.User) (string, []any, error)
 	pluginMemberAccess  func(context.Context, *core.User, []core.RatingKey) (map[core.RatingKey]bool, error)
 	librarySections     func(context.Context) map[int]core.MediaType

@@ -45,14 +45,30 @@ var listKinds = map[string]bool{
 }
 
 // KeepableList reports whether a collection is made of lists only and shows
-// every viewer the same titles until it is built again.
+// every viewer the same titles until it is built again. A viewer's own collection
+// is nobody else's.
 func KeepableList(sp core.CollectionSpec) bool {
-	if len(sp.Sources) == 0 || rotatingCollection(sp) || includesFuture(sp) || sp.Sort == "random" || sp.Sort == "personal" {
+	if sp.OwnerUserID != 0 || len(sp.Sources) == 0 || rotatingCollection(sp) || includesFuture(sp) || sp.Sort == "random" || sp.Sort == "personal" {
 		return false
 	}
 	perViewer := func(r core.CollectionRule) bool { return ruleFields[r.Field] == classBool }
 	return !slices.ContainsFunc(sp.Rules, perViewer) && !slices.ContainsFunc(sp.Exclude, perViewer) &&
 		!slices.ContainsFunc(sp.Sources, func(src core.CollectionSource) bool { return !listKinds[src.Kind] })
+}
+
+// WithReader names who reads collections as lists. mayChange is asked before a
+// person or an app changes which titles a collection has, or deletes it, and
+// deleted is told once it is gone.
+func WithReader(mayChange func(ctx context.Context, id int64) error, deleted func(ctx context.Context, id int64)) Option {
+	return func(s *Service) { s.mayChange, s.deleted = mayChange, deleted }
+}
+
+// MayChange is nil if whoever reads the collection as a list lets it be changed.
+func (s *Service) MayChange(ctx context.Context, id int64) error {
+	if s.mayChange == nil {
+		return nil
+	}
+	return s.mayChange(ctx, id)
 }
 
 // ReadStoredList reads the titles a collection shows and the build they are of, from what
@@ -67,7 +83,8 @@ func (s *Service) ReadStoredList(ctx context.Context, id int64) (StoredList, err
 	var out StoredList
 	var raw, hash string
 	var partial int
-	err = tx.QueryRowContext(ctx, `SELECT spec_json,last_built_at,build_hash,partial_build FROM collections_specs WHERE id=?`, id).Scan(&raw, &out.Built, &hash, &partial)
+	var owner int64
+	err = tx.QueryRowContext(ctx, `SELECT spec_json,last_built_at,build_hash,partial_build,owner_user_id FROM collections_specs WHERE id=?`, id).Scan(&raw, &out.Built, &hash, &partial, &owner)
 	if errors.Is(err, sql.ErrNoRows) {
 		return StoredList{}, core.ErrNotFound
 	}
@@ -78,7 +95,7 @@ func (s *Service) ReadStoredList(ctx context.Context, id int64) (StoredList, err
 	if err := json.Unmarshal([]byte(raw), &sp); err != nil {
 		return StoredList{}, err
 	}
-	if !KeepableList(sp) {
+	if sp.OwnerUserID = owner; !KeepableList(sp) {
 		return StoredList{}, ErrNoList
 	}
 	if out.Built == 0 || hash == "" {

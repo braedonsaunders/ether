@@ -808,7 +808,8 @@ func (s *Store) PruneHistory(ctx context.Context, after core.RatingKey) (next co
 }
 
 // TitleHistory is a title's events, newest first, for those who manage
-// sources. Who acted is for the owner alone.
+// sources. Who acted is for the owner alone, and the list that kept it for whoever may
+// see that.
 func (s Service) TitleHistory(ctx context.Context, p Principal, key core.RatingKey) ([]HistoryEvent, error) {
 	if !p.allows("sources.manage") {
 		return nil, ErrForbidden
@@ -816,7 +817,19 @@ func (s Service) TitleHistory(ctx context.Context, p Principal, key core.RatingK
 	if key == 0 {
 		return nil, nil // the accounts' events belong to no title
 	}
-	return s.Store.readTitleEvents(ctx, key, p.Owner)
+	events, err := s.Store.readTitleEvents(ctx, key, p.Owner)
+	hidden := map[int64]bool{0: false}
+	for i := range events {
+		id := events[i].List
+		if _, asked := hidden[id]; !asked {
+			_, err := s.seen(ctx, p, id)
+			hidden[id] = err != nil
+		}
+		if hidden[id] {
+			events[i].List = 0
+		}
+	}
+	return events, err
 }
 
 func (s *Store) readTitleEvents(ctx context.Context, key core.RatingKey, owner bool) ([]HistoryEvent, error) {
