@@ -75,16 +75,30 @@ type AccountBackupInfo struct {
 
 const (
 	maxAccountBytes = 32 << 20
-	accountKeepFor  = 7 * 24 * time.Hour
-	// All backups together. The last part of either limit is kept for the
-	// backups a clean-up needs before it may remove anything.
-	maxBackupBytes, preDeleteBytes = 512 << 20, 64 << 20
-	maxBackupFiles, preDeleteFiles = 2048, 1024
+	// Ordinary backups: one of 1,200 items takes about 267 KB, so the number
+	// is reached before the size.
+	accountKeepFor                 = 7 * 24 * time.Hour
+	maxBackupFiles, maxBackupBytes = 1024, 448 << 20
+	// Backups taken before a removal stay longer, since a missing item may
+	// only be noticed weeks later. Each holds what one removal takes, 50
+	// items at most and about 21 KB with the longest names, so 1,200 items
+	// removed one by one fit, and here too the number is reached first.
+	preDeleteKeepFor               = 90 * 24 * time.Hour
+	preDeleteFiles, preDeleteBytes = 2048, 64 << 20
 )
+
+// backupLimits says how long backups of this reason stay, and how many and
+// how much of them may be kept. The two kinds never take each other's room.
+func backupLimits(reason string) (keep time.Duration, files int, bytes int64) {
+	if reason == "pre-delete" {
+		return preDeleteKeepFor, preDeleteFiles, preDeleteBytes
+	}
+	return accountKeepFor, maxBackupFiles, maxBackupBytes
+}
 
 // ErrAccountBackupsFull is a backup refused at the limits. No backup that
 // is not expired is removed to make room.
-var ErrAccountBackupsFull = errors.New("the account backups are full: older ones are removed after a week")
+var ErrAccountBackupsFull = errors.New("the account backups are full: older ones are removed after 7 days, those taken before a removal after 90")
 
 var (
 	accountID      = regexp.MustCompile(`^v1-([0-9]{19})-(manual|scheduled|pre-delete|import)-(true|false)-[A-Z2-7]{26}$`)
@@ -205,30 +219,33 @@ func (b *AccountBackups) save(ctx context.Context, reason string, o debrid.Obser
 // next time; the backup just written stands either way.
 func (b *AccountBackups) prune(list []AccountBackupInfo, now time.Time) {
 	for _, old := range list {
-		if now.Sub(old.Created) > accountKeepFor {
+		if keep, _, _ := backupLimits(old.Reason); now.Sub(old.Created) > keep {
 			_ = os.Remove(filepath.Join(b.dir, old.ID+".json"))
 		}
 	}
 }
 
-// room reports whether a backup of size bytes fits. Every file of the
-// directory counts, whatever left it there.
+// room reports whether a backup of size bytes fits beside those of its kind.
+// Every file of the directory counts, whatever left it there: one that is no
+// backup counts with the ordinary ones.
 func (b *AccountBackups) room(reason string, size int) bool {
 	entries, err := os.ReadDir(b.dir)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return false
 	}
-	files, bytes := maxBackupFiles, int64(maxBackupBytes)
-	if reason != "pre-delete" {
-		files, bytes = files-preDeleteFiles, bytes-preDeleteBytes
-	}
+	_, files, bytes := backupLimits(reason)
 	bytes -= int64(size)
 	for _, e := range entries {
+		m := accountID.FindStringSubmatch(strings.TrimSuffix(e.Name(), ".json"))
+		if (m != nil && m[2] == "pre-delete") != (reason == "pre-delete") {
+			continue
+		}
+		files--
 		if fi, err := e.Info(); err == nil {
 			bytes -= fi.Size()
 		}
 	}
-	return len(entries) < files && bytes >= 0
+	return files > 0 && bytes >= 0
 }
 
 func (b *AccountBackups) Take(ctx context.Context, providerID, reason string) (string, error) {

@@ -122,7 +122,7 @@ func TestAccountBackupCapture(t *testing.T) {
 		t.Fatal(err)
 	}
 	list, err = b.List(ctx)
-	if err != nil || len(list) != 2 || list[0].Reason != "import" || list[0].OK {
+	if err != nil || len(list) != 3 || list[0].Reason != "import" || list[0].OK || list[2].Reason != "pre-delete" {
 		t.Fatal(list, err)
 	}
 }
@@ -333,60 +333,124 @@ func TestAccountBackupClean(t *testing.T) {
 	}
 }
 
-// The limits hold for every backup, with room left for the ones a clean-up
-// needs. Expired files make room; others are never removed for it.
+// Ordinary backups and those taken before a removal each have their own
+// limits: the one kind, however much of it there is, never keeps the other
+// from being written. Expired files make room; others are never removed for
+// it.
 func TestAccountBackupLimits(t *testing.T) {
+	const day = 24 * time.Hour
+	for _, tc := range []struct {
+		reason, other string
+		keep          time.Duration
+		files         int
+		bytes         int64
+	}{
+		{"manual", "pre-delete", 7 * day, 1024, 448 << 20},
+		{"pre-delete", "manual", 90 * day, 2048, 64 << 20},
+	} {
+		t.Run(tc.reason, func(t *testing.T) {
+			b, ctx, o, now := backupFixture(t)
+			o.Rows = []debrid.ObservedItem{{Kind: debrid.ObservedTorrent, ID: "7", Hash: backupHash}}
+			if err := os.MkdirAll(b.dir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			serial := 0
+			write := func(reason string, size int64) string {
+				t.Helper()
+				serial++
+				path := filepath.Join(b.dir, fmt.Sprintf("v1-%019d-%s-true-%s.json", now.UnixNano()-int64(serial), reason, strings.Repeat("A", 26)))
+				if err := os.WriteFile(path, nil, 0600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Truncate(path, size); err != nil {
+					t.Fatal(err)
+				}
+				return path
+			}
+			save := func(reason string) error {
+				if reason == "pre-delete" {
+					_, err := b.BeforeDelete(ctx, *o, o.Rows)
+					return err
+				}
+				_, err := b.Take(ctx, "account", reason)
+				return err
+			}
+			full := func(what string) {
+				t.Helper()
+				if err := save(tc.reason); !errors.Is(err, ErrAccountBackupsFull) {
+					t.Fatalf("%s: %v", what, err)
+				}
+				if err := save(tc.other); err != nil {
+					t.Fatalf("%s keeps %s from being written: %v", what, tc.other, err)
+				}
+			}
+			for range tc.files {
+				write(tc.reason, 2)
+			}
+			full("full by number")
+			if tc.reason == "manual" {
+				if _, err := b.Import(ctx, []byte("[]")); !errors.Is(err, ErrAccountBackupsFull) {
+					t.Fatal("an upload is an ordinary one:", err)
+				}
+			}
+			if list, err := b.List(ctx); err != nil || len(list) != tc.files+1 {
+				t.Fatal("a backup in date was removed", len(list), err)
+			}
+			*now = now.Add(tc.keep)
+			if err := save(tc.reason); err != nil {
+				t.Fatal("expired files make no room:", err)
+			}
+			big := write(tc.reason, tc.bytes)
+			full("full by size")
+			if err := os.Truncate(big, tc.bytes-1<<20); err != nil {
+				t.Fatal(err)
+			}
+			if err := save(tc.reason); err != nil {
+				t.Fatal("there is room:", err)
+			}
+		})
+	}
+}
+
+// What was taken before a removal stays 90 days, since a missing item may
+// only be noticed weeks later. Any other backup stays 7.
+func TestAccountBackupStays(t *testing.T) {
+	const day = 24 * time.Hour
 	b, ctx, o, now := backupFixture(t)
 	o.Rows = []debrid.ObservedItem{{Kind: debrid.ObservedTorrent, ID: "7", Hash: backupHash}}
-	if err := os.MkdirAll(b.dir, 0700); err != nil {
+	if _, err := b.Take(ctx, "account", "manual"); err != nil {
 		t.Fatal(err)
 	}
-	serial := 0
-	write := func(age time.Duration, size int64) string {
-		serial++
-		path := filepath.Join(b.dir, fmt.Sprintf("v1-%019d-manual-true-%s.json", now.Add(-age).UnixNano()-int64(serial), strings.Repeat("A", 26)))
-		if err := os.WriteFile(path, nil, 0600); err != nil {
+	if _, err := b.Import(ctx, []byte("[]")); err != nil {
+		t.Fatal(err)
+	}
+	id, err := b.BeforeDelete(ctx, *o, o.Rows)
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := *now
+	for _, tc := range []struct {
+		age  time.Duration
+		left int
+		has  bool
+	}{{7 * day, 3, true}, {7*day + time.Second, 1, true}, {90 * day, 1, true}, {90*day + time.Second, 0, false}} {
+		*now = start.Add(tc.age)
+		if _, err := b.Take(ctx, "account", "scheduled"); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.Truncate(path, size); err != nil {
+		list, err := b.List(ctx)
+		if err != nil {
 			t.Fatal(err)
 		}
-		return path
-	}
-	refused := func(want bool, what string) {
-		t.Helper()
-		if _, err := b.Take(ctx, "account", "manual"); errors.Is(err, ErrAccountBackupsFull) != want || !want && err != nil {
-			t.Fatalf("%s: %v", what, err)
+		left := 0
+		for _, info := range list {
+			if info.Reason != "scheduled" {
+				left++
+			}
 		}
-	}
-	for range maxBackupFiles - preDeleteFiles {
-		write(time.Hour, 2)
-	}
-	refused(true, "full by number")
-	if _, err := b.Import(ctx, []byte("[]")); !errors.Is(err, ErrAccountBackupsFull) {
-		t.Fatal(err)
-	}
-	if _, err := b.BeforeDelete(ctx, *o, o.Rows); err != nil {
-		t.Fatal("no room kept for a clean-up:", err)
-	}
-	if list, err := b.List(ctx); err != nil || len(list) != maxBackupFiles-preDeleteFiles+1 {
-		t.Fatal("a backup in date was removed", len(list), err)
-	}
-	*now = now.Add(accountKeepFor)
-	refused(false, "expired files make room")
-	if list, err := b.List(ctx); err != nil || len(list) != 2 {
-		t.Fatal(len(list), err)
-	}
-	big := write(time.Hour, maxBackupBytes-preDeleteBytes)
-	refused(true, "full by size")
-	if _, err := b.BeforeDelete(ctx, *o, o.Rows); err != nil {
-		t.Fatal("no room kept for a clean-up:", err)
-	}
-	if err := os.Truncate(big, maxBackupBytes); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := b.BeforeDelete(ctx, *o, o.Rows); !errors.Is(err, ErrAccountBackupsFull) {
-		t.Fatal("no limit for a clean-up:", err)
+		if _, err := b.Download(ctx, id); left != tc.left || (err == nil) != tc.has {
+			t.Errorf("after %s: %d of the first three left, want %d; before the removal %v", tc.age, left, tc.left, err)
+		}
 	}
 }
 
