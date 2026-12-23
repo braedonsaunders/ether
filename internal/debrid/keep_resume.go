@@ -36,8 +36,10 @@ var (
 
 // KeepSelectionStop returns a safe reason for a passive wait. Other
 // errors can be retried, respecting the provider's deadline.
-func KeepSelectionStop(err error) string {
+func KeepSelectionStop(err error, sent bool) string {
 	switch {
+	case sent && errors.Is(err, ErrAuth):
+		return "permission denied"
 	case errors.Is(err, ErrKeepAddsOff):
 		return "adds disabled"
 	case errors.Is(err, errKeepSelectionDownloadOff):
@@ -113,14 +115,21 @@ func (s *Service) ResumeKeepSelection(ctx context.Context, providerID string, q 
 		return err
 	}
 	defer e.release()
-	info, err := p.readInfo(ctx, c.ItemID, nil)
+	info, err := p.addedInfo(ctx, c.ItemID, hash)
 	if err != nil {
 		return e.withCooldown(err)
 	}
-	if info.ID != c.ItemID || !strings.EqualFold(info.Hash, hash) || info.Status != "waiting_files_selection" {
+	switch classifyKeepRow(rdListItem{Status: info.Status}) {
+	case ObservedTransfer, ObservedFinished:
+		return nil // the owner already selected files
+	case ObservedAwaitSelection:
+	default:
 		return errKeepSelectOwner
 	}
 	files := rdFiles(info)
+	if len(files) == 0 {
+		return ErrListIncomplete
+	}
 	chosen, err := chooseKeepReleaseFile(files, q.Release)
 	if err != nil {
 		return fmt.Errorf("%w: %w", errKeepNoSelection, err)

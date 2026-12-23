@@ -1,0 +1,309 @@
+package admin
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/braedonsaunders/ether/internal/atomicfile"
+	"github.com/braedonsaunders/ether/internal/debrid"
+)
+
+// AccountBackups belongs to the owner console and starts no workers.
+type AccountBackups struct {
+	dir  string
+	now  func() time.Time
+	read func(context.Context, string) debrid.Observation
+	// private says which hashes Ether knows as private.
+	private func(ctx context.Context, hashes []string) (map[string]bool, error)
+	mu      sync.Mutex
+}
+
+func NewAccountBackups(dataDir string, s *debrid.Service) *AccountBackups {
+	b := &AccountBackups{now: time.Now}
+	b.read = func(ctx context.Context, id string) debrid.Observation {
+		return s.ObserveKeepAccount(ctx, id, func(context.Context) (time.Time, error) { return b.now(), nil })
+	}
+	b.private = func(ctx context.Context, hashes []string) (map[string]bool, error) {
+		if err := s.NoteStoredPrivate(ctx); err != nil {
+			return nil, err
+		}
+		return s.PrivateHashes(ctx, hashes)
+	}
+	if dataDir != "" {
+		b.dir = filepath.Join(dataDir, "account-backups")
+	}
+	return b
+}
+
+func backupOwner(ctx context.Context) (int64, error) {
+	a, ok := RequestAccess(ctx)
+	if !ok || !a.Owner || a.OwnerAPIScope != "" {
+		return 0, errors.New("account backups require the owner")
+	}
+	return a.OwnerID, ctx.Err()
+}
+
+// Keep filename and hash first for readers that use only those fields.
+type accountRow struct {
+	Filename string    `json:"filename"`
+	Hash     string    `json:"hash"`
+	Size     int64     `json:"size,omitempty"`
+	Added    time.Time `json:"added,omitzero"`
+	Provider string    `json:"provider,omitempty"`
+	// Private: known as private when the backup was taken. Without it
+	// nothing is known, which is not the same as public.
+	Private bool `json:"private,omitempty"`
+}
+
+// The filename carries the run metadata even for an empty array.
+type AccountBackupInfo struct {
+	ID, Reason string
+	OK         bool
+	Created    time.Time
+}
+
+const (
+	maxAccountBytes = 32 << 20
+	// Ordinary backups: one of 1,200 items takes about 267 KB, so the number
+	// is reached before the size.
+	accountKeepFor                 = 7 * 24 * time.Hour
+	maxBackupFiles, maxBackupBytes = 1024, 448 << 20
+	// Backups taken before a removal stay longer, since a missing item may
+	// only be noticed weeks later. Each holds what one removal takes, 50
+	// items at most and about 21 KB with the longest names, so 1,200 items
+	// removed one by one fit, and here too the number is reached first.
+	preDeleteKeepFor               = 90 * 24 * time.Hour
+	preDeleteFiles, preDeleteBytes = 2048, 64 << 20
+)
+
+// backupLimits says how long backups of this reason stay, and how many and
+// how much of them may be kept. The two kinds never take each other's room.
+func backupLimits(reason string) (keep time.Duration, files int, bytes int64) {
+	if reason == "pre-delete" {
+		return preDeleteKeepFor, preDeleteFiles, preDeleteBytes
+	}
+	return accountKeepFor, maxBackupFiles, maxBackupBytes
+}
+
+// ErrAccountBackupsFull is a backup refused at the limits. No backup that
+// is not expired is removed to make room.
+var ErrAccountBackupsFull = errors.New("the account backups are full: older ones are removed after 7 days, those taken before a removal after 90")
+
+var (
+	accountID      = regexp.MustCompile(`^v1-([0-9]{19})-(manual|scheduled|pre-delete|import)-(true|false)-[A-Z2-7]{26}$`)
+	accountHash    = regexp.MustCompile(`^[0-9a-fA-F]{40}$`)
+	errAccountFile = errors.New("invalid account backup")
+)
+
+func (b *AccountBackups) List(ctx context.Context) ([]AccountBackupInfo, error) {
+	if _, err := backupOwner(ctx); err != nil {
+		return nil, err
+	}
+	if b.dir == "" {
+		return nil, errAccountFile
+	}
+	entries, err := os.ReadDir(b.dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var list []AccountBackupInfo
+	for _, e := range entries {
+		id, ok := strings.CutSuffix(e.Name(), ".json")
+		if !ok || !e.Type().IsRegular() {
+			continue
+		}
+		m := accountID.FindStringSubmatch(id)
+		if m == nil {
+			continue
+		}
+		n, err := strconv.ParseInt(m[1], 10, 64)
+		if err == nil {
+			list = append(list, AccountBackupInfo{ID: id, Reason: m[2], OK: m[3] == "true", Created: time.Unix(0, n).UTC()})
+		}
+	}
+	slices.Reverse(list)
+	return list, nil
+}
+
+func (b *AccountBackups) Download(ctx context.Context, id string) ([]byte, error) {
+	if _, err := backupOwner(ctx); err != nil {
+		return nil, err
+	}
+	if b.dir == "" || !accountID.MatchString(id) {
+		return nil, errAccountFile
+	}
+	path := filepath.Join(b.dir, id+".json")
+	fi, err := os.Lstat(path)
+	if err != nil || !fi.Mode().IsRegular() || fi.Size() > maxAccountBytes {
+		return nil, errAccountFile
+	}
+	return atomicfile.Read(ctx, path)
+}
+
+func decodeAccount(data []byte) ([]accountRow, error) {
+	var rows []accountRow
+	if len(data) > maxAccountBytes || json.Unmarshal(data, &rows) != nil || rows == nil || len(rows) > 16000 {
+		return nil, errAccountFile
+	}
+	for i, r := range rows {
+		if !accountHash.MatchString(r.Hash) || r.Size < 0 {
+			return nil, errAccountFile
+		}
+		rows[i] = cleanAccountRow(r)
+	}
+	return rows, nil
+}
+
+func (b *AccountBackups) Import(ctx context.Context, data []byte) (string, error) {
+	if _, err := backupOwner(ctx); err != nil {
+		return "", err
+	}
+	rows, err := decodeAccount(data)
+	if err != nil {
+		return "", err
+	}
+	// An upload has no account reading to establish completeness.
+	return b.save(ctx, "import", debrid.Observation{}, rows)
+}
+
+func (b *AccountBackups) save(ctx context.Context, reason string, o debrid.Observation, rows []accountRow) (string, error) {
+	data, err := json.Marshal(rows)
+	if err != nil || len(data) > maxAccountBytes {
+		return "", errAccountFile
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	list, err := b.List(ctx)
+	if err != nil {
+		return "", err
+	}
+	now := b.now().UTC()
+	if !b.room(reason, len(data)) {
+		b.prune(list, now)
+		if !b.room(reason, len(data)) {
+			return "", ErrAccountBackupsFull
+		}
+	}
+	id := fmt.Sprintf("v1-%019d-%s-%t-%s", now.UnixNano(), reason, o.CompleteForBackup(len(rows)), rand.Text())
+	if err := os.MkdirAll(b.dir, 0700); err != nil {
+		return "", err
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	if err := atomicfile.Write(filepath.Join(b.dir, id+".json"), data, 0600); err != nil {
+		return "", err
+	}
+	if err := atomicfile.SyncDir(b.dir); err != nil {
+		return "", err
+	}
+	b.prune(list, now)
+	return id, nil
+}
+
+// prune removes expired backups. One that cannot be removed stays for the
+// next time; the backup just written stands either way.
+func (b *AccountBackups) prune(list []AccountBackupInfo, now time.Time) {
+	for _, old := range list {
+		if keep, _, _ := backupLimits(old.Reason); now.Sub(old.Created) > keep {
+			_ = os.Remove(filepath.Join(b.dir, old.ID+".json"))
+		}
+	}
+}
+
+// room reports whether a backup of size bytes fits beside those of its kind.
+// Every file of the directory counts, whatever left it there: one that is no
+// backup counts with the ordinary ones.
+func (b *AccountBackups) room(reason string, size int) bool {
+	entries, err := os.ReadDir(b.dir)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return false
+	}
+	_, files, bytes := backupLimits(reason)
+	bytes -= int64(size)
+	for _, e := range entries {
+		m := accountID.FindStringSubmatch(strings.TrimSuffix(e.Name(), ".json"))
+		if (m != nil && m[2] == "pre-delete") != (reason == "pre-delete") {
+			continue
+		}
+		files--
+		if fi, err := e.Info(); err == nil {
+			bytes -= fi.Size()
+		}
+	}
+	return files > 0 && bytes >= 0
+}
+
+func (b *AccountBackups) Take(ctx context.Context, providerID, reason string) (string, error) {
+	if _, err := backupOwner(ctx); err != nil {
+		return "", err
+	}
+	if reason != "manual" && reason != "scheduled" || providerID == "" {
+		return "", errAccountFile
+	}
+	o := b.read(ctx, providerID)
+	if o.ProviderID != providerID || o.Coverage == debrid.CoverageUnsupported {
+		return "", debrid.ErrUnsupported
+	}
+	return b.capture(ctx, o, reason, o.Rows)
+}
+
+// BeforeDelete must succeed before the first delete. Never substitute
+// another copy with the same hash.
+func (b *AccountBackups) BeforeDelete(ctx context.Context, o debrid.Observation, items []debrid.ObservedItem) (string, error) {
+	if _, err := backupOwner(ctx); err != nil {
+		return "", err
+	}
+	if !o.CanShowPresence() || len(items) == 0 || len(items) > 50 {
+		return "", errAccountFile
+	}
+	listed := make(map[debrid.ObservedItem]bool, len(o.Rows))
+	for _, item := range o.Rows {
+		listed[item] = true
+	}
+	for _, item := range items {
+		if !listed[item] || item.Kind != debrid.ObservedTorrent || item.ID == "" {
+			return "", errAccountFile
+		}
+		delete(listed, item)
+	}
+	return b.capture(ctx, o, "pre-delete", items)
+}
+
+func (b *AccountBackups) capture(ctx context.Context, o debrid.Observation, reason string, items []debrid.ObservedItem) (string, error) {
+	// Without rows only a whole answer says that the account is empty.
+	if !o.CanShowPresence() || len(items) == 0 && !o.CompleteForBackup(0) {
+		return "", errors.Join(debrid.ErrListIncomplete, o.Err)
+	}
+	hashes := make([]string, len(items))
+	for i, item := range items {
+		hashes[i] = item.Hash
+	}
+	private, err := b.private(ctx, hashes)
+	if err != nil {
+		return "", err
+	}
+	rows := make([]accountRow, 0, len(items))
+	for _, item := range items {
+		if !accountHash.MatchString(item.Hash) {
+			return "", errAccountFile
+		}
+		d := o.Display[item]
+		rows = append(rows, cleanAccountRow(accountRow{Filename: d.Name, Hash: item.Hash, Size: d.Size, Added: d.Added, Provider: o.Kind, Private: private[strings.ToLower(item.Hash)]}))
+	}
+	return b.save(ctx, reason, o, rows)
+}

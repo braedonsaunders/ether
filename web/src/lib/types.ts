@@ -467,6 +467,7 @@ export interface ConfigResponse {
 
 export interface EtherConfig {
   mediux?: { disabled: boolean };
+  keep?: { enabled: boolean };
   prowlarr?: { disabled?: boolean };
   frontends?: Record<
     string,

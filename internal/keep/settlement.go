@@ -51,6 +51,8 @@ type Publication struct {
 // are the owner's, from the request it sent: a reconciliation caller passes
 // none it did not receive itself, and never a reused one.
 type Settlement struct {
+	SelectionStop string // the initial selection could not finish on a created item
+	AccountFull   bool   // a confirmed refusal that does not spend the release
 	// CanResume is the local eligibility check for the observed selection.
 	CanResume  bool
 	DispatchID string
@@ -100,8 +102,9 @@ type Settled struct {
 	// it.
 	Adopt bool
 	// Malformed: the row has no authorization time. It may have sent: it
-	// waits with backoff, keeps its reserved send and is never released; the
-	// caller reports it.
+	// waits with backoff, keeps its reserved send and is never released.
+	// Reconciliation gives such a row a conservative time before it settles
+	// it (RestampDispatch), so only an inline settlement can meet one.
 	Malformed bool
 }
 
@@ -204,8 +207,8 @@ func (s *Store) SettleDispatch(ctx context.Context, by Settler, in Settlement, n
 			r.ProviderID, r.AccountFP = d.ProviderID, d.AccountFP
 			// Whatever origin the decision gives the route later, its live
 			// descriptor is locked now, in order.
-			if p.Hold.VaultKey != "" {
-				if described, descriptorPrivate, err = st.lockLive(ctx, p.Hold.VaultKey); err != nil {
+			if p.Binding.proof != nil || p.Hold.VaultKey != "" {
+				if described, descriptorPrivate, err = st.lockLive(ctx, p.Hold, p.Binding); err != nil {
 					return err
 				}
 			}
@@ -253,7 +256,10 @@ func (s *Store) SettleDispatch(ctx context.Context, by Settler, in Settlement, n
 			dec.Action = DispatchFollow
 		}
 		unreadable := in.Reading.State == ReadFailed || in.Reading.State == ReadPartial
-		out = Settled{Decision: dec, Unreadable: unreadable, Current: current, Adopt: adopt, Malformed: ms(d.AuthorizedAt) == 0}
+		out = Settled{Decision: dec, Unreadable: unreadable, Current: current, Adopt: adopt, Malformed: !stamped(ms(d.AuthorizedAt))}
+		if inline && dec.Action == DispatchFollow && dec.Created && in.Receipt.Outcome == ReceiptPending {
+			out.SelectionStopped = in.SelectionStop
+		}
 		live := j.Status == JobRunning && ms(j.LeaseUntil) > ms(at)
 		if inline && (j.ID != by.Owner.ID || j.Revision != by.Owner.Revision || !live || j.OwnerNode != by.Node || !out.Current) || !inline && j.Status == JobRunning {
 			return ErrStale
@@ -293,6 +299,9 @@ func (s *Store) SettleDispatch(ctx context.Context, by Settler, in Settlement, n
 			}
 			var claimID *string
 			r.Origin = OriginMatched
+			if in.Publication.Binding.proof != nil && !described {
+				return ErrStale
+			}
 			if dec.Created {
 				r.Origin = OriginAdded
 				claimID = &d.ClaimID
@@ -304,6 +313,7 @@ func (s *Store) SettleDispatch(ctx context.Context, by Settler, in Settlement, n
 				return err
 			}
 			b := in.Publication.Binding
+			b.ReleaseID = h.ReleaseID
 			b.KeepID, b.TitleKey, b.HoldID, b.KeepRevision, b.Revision = k.ID, j.TitleKey, h.ID, j.KeepRevision, binding
 			if err := st.bindLocked(ctx, k, b, former, nil); err != nil {
 				return err
@@ -327,7 +337,9 @@ func (s *Store) SettleDispatch(ctx context.Context, by Settler, in Settlement, n
 				// the row records what is followed.
 				item, queue = "", dec.QueueID
 			}
-			if dec.Action == DispatchFollow {
+			if out.SelectionStopped != "" && out.SelectionStopped != "adds disabled" {
+				state = DispatchSelecting
+			} else if dec.Action == DispatchFollow {
 				state = DispatchPending
 			} else if dec.Action == DispatchResume {
 				state = DispatchSelecting
@@ -336,7 +348,7 @@ func (s *Store) SettleDispatch(ctx context.Context, by Settler, in Settlement, n
 				}
 			}
 			updated := at
-			if dec.Action == DispatchWait && ms(d.AuthorizedAt) == 0 {
+			if dec.Action == DispatchWait && !stamped(ms(d.AuthorizedAt)) {
 				// Its backoff runs from updated_at (settleRules).
 				updated = d.UpdatedAt
 			}
@@ -369,17 +381,21 @@ func (s *Store) SettleDispatch(ctx context.Context, by Settler, in Settlement, n
 				waiting := j.Park != "" || retry && selectionState
 				switch {
 				case out.Adopt || dec.Action == DispatchClose || resume && !(same && waiting):
+					n.SetSelectionStop("")
 					n.Park, n.RetryAt = "", time.Time{}
 					if n.Status == JobParked {
 						n.WaitUntil = at
 					}
+				case j.SelectionStop != "" && dec.Action == DispatchFollow && in.Reading.Item == ItemTransfer:
+					// The owner may have selected the files at the provider.
+					n.SetSelectionStop("")
+					n.Park, n.WaitUntil = "", out.ReadAt
 				case j.Park != "" || waiting && (resume || dec.Action == DispatchWait):
 					if selection && j.Status == JobParked && !out.Charged && !appended {
 						return st.notify(ctx, tx)
 					}
 					n = j
 				case selection:
-					n.Status, n.Outcome, n.Park, n.WaitUntil, n.RetryAt = JobParked, JobWaiting, ParkEvidence, Passive, time.Time{}
 					out.SelectionStopped = "selection unavailable on this installation"
 					if d.SelectCount >= MaxSelections {
 						out.SelectionStopped = "selections spent"
@@ -387,6 +403,9 @@ func (s *Store) SettleDispatch(ctx context.Context, by Settler, in Settlement, n
 						out.SelectionStopped = "creation not confirmed"
 					}
 				}
+			}
+			if out.SelectionStopped != "" {
+				n.SetSelectionStop(out.SelectionStopped)
 			}
 			if _, err := st.updateJob(ctx, n); err != nil {
 				return err
@@ -429,6 +448,9 @@ func (s *Store) releaseRow(ctx context.Context, id string) error {
 //     read_at or SentBy + DispatchReadAfter, whatever it shows (Bind, Follow,
 //     Resume, a linked failure or a miss): it waits until then; a definite
 //     receipt is not delayed;
+//   - a miss that would let the same release be sent again (resendable)
+//     waits until a reading begun at resendGate (the send window plus
+//     DispatchReadAfter after the send);
 //   - a Bind for a job that cannot bind closes the row unpublished;
 //   - a Bind without a verified publication: reconciliation keeps the item
 //     and the charge as a Follow for the execution step to adopt (adopt);
@@ -470,7 +492,7 @@ func settleRules(d Dispatch, in Settlement, at time.Time, recovery, canBind bool
 	failed := in.Reading.Item == ItemFailed && linkOf(d, in.Receipt, in.Claim, in.Reading.ItemID, in.Reading.QueueID) != LinkNone
 	adopt := false
 	switch {
-	case dec.Action == DispatchRelease && ms(d.AuthorizedAt) == 0:
+	case dec.Action == DispatchRelease && !stamped(ms(d.AuthorizedAt)):
 		dec = DispatchDecision{Action: DispatchWait}
 	case recovery && !byReceipt && dec.Action != DispatchWait && ms(in.Reading.At) < gate:
 		dec = DispatchDecision{Action: DispatchWait, ReadAt: fromMS(gate)}
@@ -481,6 +503,8 @@ func settleRules(d Dispatch, in Settlement, at time.Time, recovery, canBind bool
 		dec = DispatchDecision{Action: DispatchWait, ReadAt: at.Add(DownloadRecheck)}
 	case dec.Action == DispatchClose && !receipt && !failed && ms(in.Reading.At) < gate:
 		dec = DispatchDecision{Action: DispatchWait, ReadAt: fromMS(gate)}
+	case dec.Action == DispatchClose && !receipt && resendable(d, in) && ms(in.Reading.At) < resendGate(d, in):
+		dec = DispatchDecision{Action: DispatchWait, ReadAt: fromMS(resendGate(d, in))}
 	case dec.Action == DispatchResume && d.SelectCount >= MaxSelections:
 		dec.Action = DispatchFollow
 	}
@@ -491,7 +515,7 @@ func settleRules(d Dispatch, in Settlement, at time.Time, recovery, canBind bool
 	timed := in.Reading.State == ReadComplete && ms(in.Reading.At) != 0
 	if dec.Action == DispatchWait && (ms(dec.ReadAt) == 0 || none || !timed && ms(dec.ReadAt) <= ms(at)) {
 		from, floor := d.AuthorizedAt, int64(0)
-		if ms(from) != 0 {
+		if stamped(ms(from)) {
 			floor = ms(from) + after
 		} else {
 			from = d.UpdatedAt
@@ -533,6 +557,37 @@ func oneItem(d Dispatch, in Settlement) bool {
 	return one(d.ItemID, in.Receipt.ItemID, item) && one(d.QueueID, in.Receipt.QueueID, queue)
 }
 
+// Spent reports whether the attempts spend release id for this job: its
+// last recorded send was refused, failed, never arrived or found no
+// account, or UnconfirmedMisses of its sends were never seen on the
+// account before a clean reading missed them. Matching skips a spent
+// release and found never names one.
+func Spent(attempts []Attempt, id string) bool {
+	switch lastOutcome(attempts, id) {
+	case "refused", "failed", "not-arrived", "no-account":
+		return true
+	}
+	misses := 0
+	for _, a := range attempts {
+		if a.ReleaseID == id && a.Outcome == unconfirmedMiss {
+			misses++
+		}
+	}
+	return misses >= UnconfirmedMisses
+}
+
+// unconfirmedMiss is the attempt record of an add that nothing ever showed
+// on its account (no item or queue entry recorded, received or named by
+// its answered claim, no refusal recorded) and that a reading with the
+// provider's own authority to prove absence, begun after the send window
+// (resendGate), then missed: the request may never have left. The same release may be sent again until
+// UnconfirmedMisses of these spend it.
+const unconfirmedMiss = "unconfirmed-miss"
+
+// UnconfirmedMisses spends a release for a job: two sends again after the
+// first unconfirmed miss, then the next candidate.
+const UnconfirmedMisses = 3
+
 // lastOutcome is the outcome last recorded for release id, if any.
 func lastOutcome(attempts []Attempt, id string) string {
 	for i := len(attempts) - 1; i >= 0; i-- {
@@ -551,11 +606,52 @@ func attemptOutcome(dec DispatchDecision, in Settlement, d Dispatch) string {
 	case dec.Action != DispatchClose:
 		return "sent"
 	case in.Receipt.Outcome == ReceiptRejected:
+		if in.AccountFull {
+			return "account-full"
+		}
 		return "refused"
 	case in.Reading.State == ReadLookup && in.Reading.Item == ItemNoAccount:
 		return "no-account"
 	case in.Receipt.Outcome == ReceiptFailed || in.Reading.Item == ItemFailed && linkOf(d, in.Receipt, in.Claim, in.Reading.ItemID, in.Reading.QueueID) != LinkNone:
 		return "failed"
+	case resendable(d, in):
+		return unconfirmedMiss
 	}
 	return "not-arrived"
+}
+
+// unseen reports whether nothing ever showed the add on its account: the
+// row records no item, queue entry, selection or charge (fresh), neither
+// the receipt nor an answered claim names one, and the claim does not
+// record a refusal (the provider answered; the same release again would
+// spend adds on another refusal). A wait can drop a receipt's ids, so the
+// claim is read too.
+func unseen(d Dispatch, in Settlement) bool {
+	named := in.Claim.State == ClaimAcked && (in.Claim.ItemID != "" || in.Claim.QueueID != "")
+	return fresh(d) && in.Receipt.ItemID == "" && in.Receipt.QueueID == "" && !named && in.Claim.State != ClaimRefused
+}
+
+// resendable reports whether closing d on this settlement lets the same
+// release be sent again (an unconfirmed miss): nothing ever showed the add
+// (unseen), and the reading missed its content with the provider's own
+// authority to prove absence (Reading.Proven). A miss without that
+// authority closes as "not-arrived", as before.
+func resendable(d Dispatch, in Settlement) bool {
+	r := in.Reading
+	return r.Item == ItemAbsent && r.Proven && (r.State == ReadLookup || r.State == ReadComplete) && unseen(d, in)
+}
+
+// resendGate is the earliest start of a reading that may close d as an
+// unconfirmed miss: the provider layer's send window plus
+// DispatchReadAfter after the latest the request can have left. Inline
+// that is SentBy (never before authorization); when it is not known (reconciliation, after a restart:
+// it is never stored) it is authorization plus DispatchSendBound. The
+// provider layer keeps its guard in memory; this keeps a restart from
+// sending inside the window.
+func resendGate(d Dispatch, in Settlement) int64 {
+	sent := ms(d.AuthorizedAt) + DispatchSendBound.Milliseconds()
+	if !in.SentBy.IsZero() {
+		sent = max(ms(d.AuthorizedAt), ms(in.SentBy))
+	}
+	return sent + (DispatchSendWindow + DispatchReadAfter).Milliseconds()
 }
