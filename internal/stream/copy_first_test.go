@@ -11,8 +11,8 @@ import (
 )
 
 // The article a read failed on is asked for by its body, whatever a provider
-// claims of it, and it belongs to the member: the read needed it. For another
-// member of the posting it says nothing.
+// claims of it. It counts only if it surely belongs to the member: the read can have
+// been of another one of the posting.
 func TestCheckMemberAsksForOneFirst(t *testing.T) {
 	const part = 2000
 	srv := nntptest.Start(t, nntptest.Options{})
@@ -55,7 +55,7 @@ func TestCheckMemberAsksForOneFirst(t *testing.T) {
 	}{
 		{"claimed, and nobody asks for its body", sure, false, 2, core.CopyOK},
 		{"claimed and gone", sure, true, 2, core.CopyMissing},
-		{"one that need not be the member's", doubtful, true, 2, core.CopyMissing},
+		{"one that need not be the member's", doubtful, true, 2, core.CopyUnclear},
 		{"another member's", sure, true, 1, core.CopyOK},
 	} {
 		for _, whole := range []bool{true, false} {

@@ -29,9 +29,9 @@ type MemberCheck struct {
 	// Round moves the evenly spread part of the sample, so that repeated
 	// checks come to ask for every article. Round 0 is playback's sample.
 	Round int
-	// First is an article to ask for before all others, by body. It is taken
-	// to belong to the member for certain: a read of the member needed it. One
-	// the member does not use is left out.
+	// First is an article to ask for before all others, by body: a read missed it,
+	// or a check. Whether it belongs to the member the record says, as of any other:
+	// the read can have been of another member. One the member does not use is left out.
 	First *MissingArticle
 	// EveryProvider and Playing are those of core.CopyCheck.
 	EveryProvider bool
@@ -128,8 +128,8 @@ func (e *Engine) CheckMember(ctx context.Context, rec *vault.Record, check Membe
 		all := withHead(nil, postedFiles(vols), math.MaxInt)
 		refs, body = slices.Compact([]slotRef{all[0], all[len(all)/2], all[len(all)-1]}), nil
 	}
-	first := -1
 	if want := check.First; want != nil {
+		var first int
 		if refs, first = askFirst(refs, at, *want); first >= 0 {
 			moved := map[int]bool{0: true}
 			for i := range body {
@@ -146,7 +146,7 @@ func (e *Engine) CheckMember(ctx context.Context, rec *vault.Record, check Membe
 	articles := make([]core.CopyArticle, len(refs))
 	for i, ref := range refs {
 		s := ref.pf.slots[ref.slot]
-		articles[i] = core.CopyArticle{IDs: append([]string{s.msgID}, s.alts...), Groups: ref.pf.groups, Doubtful: !at[ref].sure && !(first >= 0 && i == 0), Body: body[i]}
+		articles[i] = core.CopyArticle{IDs: append([]string{s.msgID}, s.alts...), Groups: ref.pf.groups, Doubtful: !at[ref].sure, Body: body[i]}
 	}
 	got := checker.CheckCopy(ctx, core.CopyCheck{Articles: articles, EveryProvider: check.EveryProvider, Playing: check.Playing})
 	res := MemberResult{Verdict: got.Verdict, Asked: got.Asked, Why: got.Why, Providers: got.Providers}
