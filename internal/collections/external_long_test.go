@@ -403,6 +403,87 @@ func TestListsOfOneSiteShareThePages(t *testing.T) {
 	}
 }
 
+// Titles that nobody can match are looked up once, not in every build, so a
+// long list is matched after enough builds however many there are.
+func TestUnknownTitlesAreRememberedForAWhile(t *testing.T) {
+	for name, src := range longListSources {
+		t.Run(name, func(t *testing.T) {
+			f := newLongListFixture(t, 1000, 0)
+			f.lists.films = filmRange(2, 1000)
+			id := f.create(src)
+			f.mustRun(id, false)
+
+			f.now = f.now.Add(25 * time.Hour)
+			f.lists.films = filmRange(1, 1150)
+			builds := 1
+			for err := f.run(t.Context(), id, false); err != nil; err = f.run(t.Context(), id, false) {
+				if builds++; !errors.Is(err, errIncompleteBuild) || builds > 10 {
+					t.Fatalf("build %d returned %v", builds, err)
+				}
+				if _, warnings := f.stored(id); !strings.Contains(strings.Join(warnings, " "), "still being matched") {
+					t.Errorf("warnings = %v, want the reason", warnings)
+				}
+			}
+			if builds < 2 {
+				t.Error("150 unknown titles were looked up in one build")
+			}
+			f.wantStored(id, filmRange(1, 1000))
+			// 150 titles are more than one build may look up: a build that is
+			// not refused did not look them up again.
+			f.now = f.now.Add(25 * time.Hour)
+			f.mustRun(id, false)
+			f.now = f.now.Add(missFor)
+			if err := f.run(t.Context(), id, false); !errors.Is(err, errIncompleteBuild) {
+				t.Errorf("the titles were not looked up again after a week: %v", err)
+			}
+		})
+	}
+}
+
+func TestOnlyADefiniteAnswerIsRemembered(t *testing.T) {
+	f := newLongListFixture(t, 1, 0)
+	unanswered := newLongListFixture(t, 1, 0)
+	unanswered.tmdb.down = true
+	yes := func() bool { return true }
+	for _, tc := range []struct {
+		name string
+		ref  extRef
+	}{
+		{"IMDb id", extRef{IMDB: "tt7700001", Type: "movie"}},
+		{"IMDb id of a show", extRef{IMDB: "tt7700002", Type: "show"}},
+		{"TVDB id", extRef{TVDB: 7700003, Type: "show"}},
+		{"title", extRef{Title: "No Such Film", Year: 1999, Type: "movie"}},
+		{"title of 4 KiB", extRef{Title: strings.Repeat("Long ", 820), Type: "movie"}},
+		{"ids and title", extRef{IMDB: "tt7700004", TVDB: 7700004, Title: "No Such Show", Type: "show"}},
+	} {
+		for _, f := range []*longListFixture{unanswered, f} {
+			if key, pending := f.svc.resolveRef(t.Context(), "traktList", tc.ref, yes, yes, nil); key != 0 || pending {
+				t.Fatalf("%s: key %d, pending %v", tc.name, key, pending)
+			}
+			if got := f.svc.knownMiss(t.Context(), missID(tc.ref)); got == f.tmdb.down {
+				t.Errorf("%s: remembered %v, TMDB down %v", tc.name, got, f.tmdb.down)
+			}
+		}
+	}
+	for _, f := range []*longListFixture{unanswered, f} {
+		gone := core.MovieKey(7700005)
+		if titles, waiting := f.svc.titlesForBounded(t.Context(), []core.RatingKey{gone}, yes); len(titles) != 0 || waiting[gone] {
+			t.Fatalf("TMDB id: titles %v, waiting %v", titles, waiting)
+		}
+		if got := f.svc.knownMiss(t.Context(), gone.String()); got == f.tmdb.down {
+			t.Errorf("TMDB id: remembered %v, TMDB down %v", got, f.tmdb.down)
+		}
+	}
+	if n := len(missID(extRef{Title: strings.Repeat("Long ", 820)})); n > 100 {
+		t.Errorf("the key of a long title has %d characters", n)
+	}
+	// A list that knows more about a title asks for itself.
+	more := extRef{IMDB: "tt7700001", Title: "Film", Type: "movie"}
+	if f.svc.knownMiss(t.Context(), missID(more)) {
+		t.Error("an answer for the id alone was taken for the id with a title")
+	}
+}
+
 // A library reads the first ten pages as they come, and so does a preview.
 func TestLibraryAndPreviewReadTheFirstPagesOnly(t *testing.T) {
 	for name, src := range longListSources {

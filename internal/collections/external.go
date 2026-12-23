@@ -746,6 +746,9 @@ func (s *Service) letterboxdFilmTMDB(ctx context.Context, slug string) (int64, s
 		id, _ := strconv.ParseInt(string(m[2]), 10, 64)
 		return id, string(m[1]), nil
 	}
+	if !letterboxdPageIs(body, "/film/"+slug+"/") {
+		return 0, "", errors.New("letterboxd: not a film page")
+	}
 	return 0, "", errUnresolved
 }
 
