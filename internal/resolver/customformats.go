@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"regexp"
 	"slices"
 	"strings"
@@ -48,6 +49,8 @@ type compiledFormat struct {
 type FormatScorer struct {
 	formats []compiledFormat
 	strict  bool // a check that did not finish is an error (forKeep)
+	// plain matches a name without its revision tags; nil is matchTitleSpecs.
+	plain func([]compiledSpec, string) (bool, error)
 	// The compiled formats are immutable. Config reload replaces the scorer
 	// and its memo together.
 	memo formatMemo
@@ -61,7 +64,7 @@ func (s *FormatScorer) forKeep(sizes bool) *FormatScorer {
 	if s == nil {
 		return nil
 	}
-	out := &FormatScorer{strict: true}
+	out := &FormatScorer{strict: true, plain: s.plain}
 	for _, f := range s.formats {
 		if sizes || !slices.ContainsFunc(f.specs, func(c compiledSpec) bool { return c.implementation == "SizeSpecification" }) {
 			out.formats = append(out.formats, f)
@@ -366,6 +369,19 @@ func (s *FormatScorer) scoreFormats(r core.Release, scores map[string]int, origi
 	return total, matches, nil
 }
 
+// addScore adds two scores and stops at the largest and the smallest number, so
+// that no sum changes its sign.
+func addScore(a, b int) int {
+	switch sum := a + b; {
+	case a > 0 && b > 0 && sum < 0:
+		return math.MaxInt
+	case a < 0 && b < 0 && sum >= 0:
+		return math.MinInt
+	default:
+		return sum
+	}
+}
+
 func (s *FormatScorer) applyScores(matched []formatMemoMatch, scores map[string]int) (int, []FormatMatch) {
 	if len(matched) == 0 {
 		return 0, nil
@@ -375,7 +391,7 @@ func (s *FormatScorer) applyScores(matched []formatMemoMatch, scores map[string]
 	for i, m := range matched {
 		f := s.formats[m.index]
 		score := scores[f.def.ID]
-		total += score
+		total = addScore(total, score)
 		matches[i] = FormatMatch{
 			ID:       f.def.ID,
 			Name:     f.def.Name,
@@ -440,7 +456,11 @@ func (s *FormatScorer) matchFormats(r core.Release, original string) ([]formatMe
 				withoutRevision[f.def.App] = plain
 			}
 			if plain != in.Name {
-				match, err := matchTitleSpecs(f.specs, plain)
+				check := matchTitleSpecs
+				if s.plain != nil {
+					check = s.plain
+				}
+				match, err := check(f.specs, plain)
 				// A failed revision check leaves the format match intact.
 				// Skip memoizing it so the next score can retry the check.
 				m.revisionCandidate = err == nil && !match

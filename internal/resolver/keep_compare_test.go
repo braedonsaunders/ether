@@ -43,6 +43,8 @@ func compareService(t *testing.T, profiles ...core.QualityProfile) *Service {
 		format("flux", "FLUX", nil, `[{"name":"g","implementation":"ReleaseGroupSpecification","fields":{"value":"^FLUX$"}}]`),
 		format("repack", "Repack", nil, `[{"name":"r","implementation":"ReleaseTitleSpecification","fields":{"value":"\\b(repack|proper)\\d*\\b"}}]`),
 		format("flux-not-small", "FLUX, not small", nil, `[{"name":"g","implementation":"ReleaseGroupSpecification","fields":{"value":"^FLUX$"}},{"name":"s","implementation":"SizeSpecification","negate":true,"fields":{"min":0,"max":10}}]`),
+		format("not-flux", "Not FLUX", nil, `[{"name":"g","implementation":"ReleaseGroupSpecification","negate":true,"fields":{"value":"^FLUX$"}}]`),
+		format("flux-too", "FLUX again", nil, `[{"name":"g","implementation":"ReleaseTitleSpecification","fields":{"value":"-FLUX$"}}]`),
 		format("big", "Big", nil, `[{"name":"s","implementation":"SizeSpecification","fields":{"min":10,"max":100}}]`),
 	}
 	s := New(nil, nil, nil, cfg, Options{})
@@ -161,10 +163,18 @@ func TestCompareForKeep(t *testing.T) {
 			better: true, why: core.KeepWhyScore, back: core.KeepWhyLowerScore, state: core.KeepTargetBelow, stateWhy: core.KeepWhyQuality},
 		{name: "a maximum of 360", profile: core.QualityProfile{MaxHeight: 360, CustomFormatScores: map[string]int{"flux": 100}}, held: "360p.WEB-DL.x264-GRP", cand: "360p.WEB-DL.x264-FLUX",
 			why: core.KeepWhyAtTarget, back: core.KeepWhyLowerScore, state: core.KeepTargetReached},
+		{name: "a score for naming no group", profile: named(func(p *core.QualityProfile) { p.CustomFormatScores = map[string]int{"not-flux": 100} }), held: "1080p.WEB-DL.x264-FLUX", cand: "1080p.WEB-DL.x264",
+			why: core.KeepWhyUnknownCandidate, back: core.KeepWhyLowerScore, state: core.KeepTargetBelow, stateWhy: core.KeepWhyQuality},
+		{name: "a better quality without a group", profile: plain, held: "720p.WEB-DL.x264-FLUX", cand: "1080p.WEB-DL.x264",
+			better: true, why: core.KeepWhyQuality, back: core.KeepWhyLowerQuality, state: core.KeepTargetBelow, stateWhy: core.KeepWhyQuality},
+		{name: "scores that add up past the largest number", profile: named(func(p *core.QualityProfile) {
+			p.CustomFormatScores = map[string]int{"flux": -math.MaxInt, "flux-too": -math.MaxInt}
+		}), held: "1080p.WEB-DL.x264-GRP", cand: "1080p.WEB-DL.x264-FLUX",
+			why: core.KeepWhyLowerScore, back: core.KeepWhyScore, state: core.KeepTargetBelow, stateWhy: core.KeepWhyQuality},
 		{name: "a repair with no group", profile: noRepack, held: "1080p.WEB-DL.x264", cand: "PROPER.1080p.WEB-DL.x264",
 			why: core.KeepWhySame, back: core.KeepWhySame, state: core.KeepTargetBelow, stateWhy: core.KeepWhyQuality},
 		{name: "an upscale by its own name", profile: plain, held: "1080p.WEB-DL.x264-GRP", cand: "2160p.AI.Upscale.REMUX.HDR.HEVC-GRP",
-			why: core.KeepWhyLowerQuality, back: core.KeepWhyQuality, state: core.KeepTargetBelow, stateWhy: core.KeepWhyQuality},
+			why: core.KeepWhyLowerQuality, back: core.KeepWhySame, state: core.KeepTargetBelow, stateWhy: core.KeepWhyQuality},
 		{name: "an upscale without an order", profile: core.QualityProfile{MaxHeight: 2160, AllowHDR: true, CustomFormatScores: map[string]int{core.FormatHDR: 50}}, held: "1080p.WEB-DL.x264-GRP", cand: "2160p.60fps.WEB-DL.HDR.HEVC-GRP",
 			why: core.KeepWhySame, back: core.KeepWhySame, state: core.KeepTargetBelow, stateWhy: core.KeepWhyQuality},
 		{name: "two qualities the profile does not list", profile: plain, held: "576p.BluRay.x264-GRP", cand: "480p.HDTV.x264-FLUX",
@@ -210,11 +220,81 @@ func TestCompareForKeep(t *testing.T) {
 	}
 }
 
+// A copy of a quality that the profile does not list gives way only to a listed one of a
+// higher resolution, while it is below the resolution of the quality to stop at itself:
+// not for a score, nor for a repair. A recording from a cinema gives way to all others.
+func TestCompareForKeepUnlistedCopy(t *testing.T) {
+	listed := map[int]string{720: "720p.WEB-DL.x264", 1080: "1080p.WEB-DL.x264", 2160: "2160p.WEB-DL.x265"}
+	profile := func(until string, items ...core.QualityItem) core.QualityProfile {
+		return core.QualityProfile{Name: "guide", MaxHeight: 2160, QualityOrder: items, Upgrade: &core.ProfileUpgrade{UntilQuality: until, UntilScore: new(1000)}, CustomFormatScores: map[string]int{"flux": 100}}
+	}
+	item := func(q ...string) core.QualityItem { return core.QualityItem{Qualities: q} }
+	three := []core.QualityItem{item("webdl-2160"), item("webdl-1080"), item("webdl-720")}
+	low := profile("", item("webdl-2160", "webdl-1080", "webdl-720"))
+	low.MaxHeight = 1080
+	for _, p := range []struct {
+		name string
+		core.QualityProfile
+		stop int
+	}{
+		{"up to the best", profile("", three...), 2160},
+		{"up to the second", profile("webdl-1080", three...), 1080},
+		{"up to the last", profile("webdl-720", three...), 720},
+		{"a group of all", profile("", item("webdl-720", "webdl-2160", "webdl-1080")), 2160},
+		{"a group of all, up to one of it", profile("webdl-1080", item("webdl-2160", "webdl-1080", "webdl-720")), 1080},
+		{"a group of all, under a maximum height", low, 1080},
+	} {
+		s := compareService(t, p.QualityProfile)
+		for _, held := range []struct {
+			name   string
+			height int // 0 is lower than everything
+		}{
+			{"480p.WEB-DL.x264", 480}, {"DVDRip.x264", 480}, {"720p.HDTV.x264", 720}, {"1080p.HDTV.x264", 1080}, {"1080p.BluRay.REMUX.AVC", 1080}, {"2160p.UHD.BluRay.REMUX.HEVC", 2160},
+			{"2160p.AI.Upscale.BluRay.x265", 1080}, {"1080p.HDCAM.x264", 0}, {"2160p.TS.x264", 0}, {"720p.DVDSCR.x264", 0},
+		} {
+			is := core.KeepCopy{Name: signal + held.name + "-FLUX"}
+			target := core.KeepTarget{State: core.KeepTargetBelow, Why: core.KeepWhyQuality}
+			if held.height >= p.stop {
+				target = core.KeepTarget{State: core.KeepTargetReached, Why: core.KeepWhyUnlisted}
+			}
+			if got, err := s.KeepTargetFor(matrixTitle(), "guide", is.Name); err != nil || got != target {
+				t.Errorf("%s: %s is %+v, %v; want %+v", p.name, held.name, got, err, target)
+			}
+			for height, quality := range listed {
+				for _, revision := range []string{"", "PROPER."} {
+					c := core.KeepCopy{Name: signal + revision + quality + "-FLUX"}
+					got, err := s.CompareForKeep(matrixTitle(), "guide", is, c)
+					if want := height > held.height && held.height < p.stop; err != nil || got.Better != want || want && got.Why != core.KeepWhyQuality {
+						t.Errorf("%s: %s over %s: %+v, %v; want %v", p.name, c.Name, held.name, got, err, want)
+					}
+					if back, err := s.CompareForKeep(matrixTitle(), "guide", c, is); err != nil || back.Better {
+						t.Errorf("%s: %s over %s: %+v, %v", p.name, held.name, c.Name, back, err)
+					}
+				}
+			}
+			for _, other := range []string{"PROPER." + held.name, "2160p.BluRay.x265", "1080p.HDCAM.x265"} {
+				if got, err := s.CompareForKeep(matrixTitle(), "guide", is, core.KeepCopy{Name: signal + other + "-FLUX"}); err != nil || got.Better {
+					t.Errorf("%s: %s over %s, neither listed: %+v, %v", p.name, other, held.name, got, err)
+				}
+			}
+		}
+	}
+	// A cinema's recording that is listed is of its step, and no better than one that is not.
+	s := compareService(t, profile("", item("webdl-1080"), item("cam-1080")))
+	cam, web := core.KeepCopy{Name: signal + "1080p.HDCAM.x264-GRP"}, core.KeepCopy{Name: signal + "1080p.WEB-DL.x264-GRP"}
+	if got, err := s.CompareForKeep(matrixTitle(), "guide", cam, web); err != nil || !got.Better {
+		t.Errorf("over a listed recording: %+v, %v", got, err)
+	}
+	if got, err := s.CompareForKeep(matrixTitle(), "guide", core.KeepCopy{Name: signal + "720p.HDTV.x264-GRP"}, cam); err != nil || got.Better {
+		t.Errorf("a listed recording over what is not listed: %+v, %v", got, err)
+	}
+}
+
 // Whatever replaces whatever, no row of replacements of any length comes back
 // to a release it left, for every mix of known and unknown sizes.
 func TestCompareForKeepNeverReturns(t *testing.T) {
 	var copies []core.KeepCopy
-	for _, quality := range []string{"2160p.UHD.BluRay.REMUX.HEVC", "2160p.WEB-DL.x265", "1080p.BluRay.x264", "1080p.WEB-DL.x264", "720p.WEB-DL.x264", "480p.WEB-DL.x264", "1080p.x264", "WEB-DL.x264", "2160p.AI.Upscale.WEB-DL.x265", "480p.HDTV.x264"} {
+	for _, quality := range []string{"2160p.UHD.BluRay.REMUX.HEVC", "2160p.WEB-DL.x265", "1080p.BluRay.x264", "1080p.WEB-DL.x264", "720p.WEB-DL.x264", "480p.WEB-DL.x264", "1080p.x264", "WEB-DL.x264", "2160p.AI.Upscale.WEB-DL.x265", "480p.HDTV.x264", "1080p.HDTV.x264", "2160p.HDTV.x265", "1080p.HDCAM.x264", "720p.DVDSCR.x264"} {
 		for _, revision := range []string{"", "PROPER.", "REPACK2."} {
 			for _, group := range []string{"-FLUX", "-GRP", ""} {
 				for _, size := range []int64{0, 1 << 29, 20 << 30} {
@@ -226,13 +306,22 @@ func TestCompareForKeepNeverReturns(t *testing.T) {
 	for _, file := range []string{"", "The.Signal.S01E01.mkv"} {
 		copies = append(copies, core.KeepCopy{Name: "The.Signal.S01E01E02.1080p.WEB-DL.x264-FLUX", File: file, Size: 3 << 30})
 	}
+	for _, group := range []string{"-FLUX", "-GRP", ""} {
+		copies = append(copies, core.KeepCopy{Name: signal + "1080p.BluRay.TrueHD.x264" + group}, core.KeepCopy{Name: signal + "720p.BluRay.AAC.x264" + group})
+	}
+	ruled := guideProfile(nil)
+	ruled.CustomFormatScores = map[string]int{"flux": 100, "not-flux": 30, "rule:p": 40}
+	ruled.ReleaseRules = []core.ReleaseRule{
+		{ID: "r", Name: "r", Action: "require", Conditions: []core.ReleaseCondition{{Field: "audio", Operator: "equals", Value: "truehd"}}, Fallback: []core.ReleaseCondition{{Field: "group", Operator: "equals", Value: "FLUX"}}},
+		{ID: "p", Name: "p", Action: "prefer", Conditions: []core.ReleaseCondition{{Field: "audio", Operator: "equals", Value: "truehd"}}},
+	}
 	native, _ := core.FindProfile(config.DefaultQuality().Profiles, "4K")
 	native.Name = "guide"
 	noRepack := guideProfile(&core.ProfileUpgrade{UntilQuality: "bluray-1080", UntilScore: new(math.MaxInt32)})
 	delete(noRepack.CustomFormatScores, "repack")
 	for name, p := range map[string]core.QualityProfile{
 		"plain": guideProfile(nil), "score to reach": guideProfile(&core.ProfileUpgrade{UntilScore: new(1000), MinScoreGain: new(0)}),
-		"revisions not scored": noRepack, "a negated size": {Name: "guide", QualityOrder: guideProfile(nil).QualityOrder, CustomFormatScores: map[string]int{"flux-not-small": 100, "big": 50}}, "shipped": native, "height": {Name: "guide", MaxHeight: 2160}, "unlimited": {Name: "guide", CustomFormatScores: map[string]int{"flux": 100, "big": 500}},
+		"revisions not scored": noRepack, "a negated size": {Name: "guide", QualityOrder: guideProfile(nil).QualityOrder, CustomFormatScores: map[string]int{"flux-not-small": 100, "big": 50}}, "shipped": native, "release rules": ruled, "height": {Name: "guide", MaxHeight: 2160}, "unlimited": {Name: "guide", CustomFormatScores: map[string]int{"flux": 100, "big": 500}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			k, err := compareService(t, p).keepScale(matrixTitle(), "guide")
@@ -372,8 +461,8 @@ func TestUpgradeSettingsAreNotPlays(t *testing.T) {
 	}
 	s := New(nil, nil, nil, with, Options{})
 	defer s.Close()
-	if p, ok := s.keepProfile("4K"); !ok || p.Upgrade == nil || p.Upgrade.UntilQuality != "webdl-720" {
-		t.Fatalf("Keep does not see them: %+v", p.Upgrade)
+	if k, err := s.keepScale(nil, "4K"); err != nil || k.profile.Upgrade == nil || k.profile.Upgrade.UntilQuality != "webdl-720" {
+		t.Fatalf("Keep does not see them: %+v, %v", k.profile.Upgrade, err)
 	}
 }
 
@@ -393,14 +482,15 @@ func TestImportUpgradeSettings(t *testing.T) {
 		{"a film profile", AppRadarr, `"language":"Original","upgradeAllowed":true,"cutoff":"Remux-1080p","cutoffFormatScore":10000,"minUpgradeFormatScore":1,`, u(new(true), "remux-1080", new(10000), new(1)), false},
 		{"an episode profile, a group", AppSonarr, `"trash_quality_definition":"series","upgradeAllowed":true,"cutoff":"WEB 1080p","cutoffFormatScore":10000,`, u(new(true), "webrip-1080", new(10000), nil), false},
 		{"a quality of a group", AppRadarr, `"cutoff":"WEBDL-1080p",`, u(nil, "webdl-1080", nil, nil), false},
-		{"an unknown quality of a group", AppRadarr, `"cutoff":"BR-DISK",`, u(nil, "BR-DISK", nil, nil), true},
-		{"off, with a quality that is off", AppRadarr, `"upgradeAllowed":false,"cutoff":"Bluray-720p",`, u(new(false), "Bluray-720p", nil, nil), true},
+		{"an unknown quality of a group", AppRadarr, `"cutoff":"BR-DISK",`, u(nil, "unknown:BR-DISK", nil, nil), true},
+		{"off, with a quality that is off", AppRadarr, `"upgradeAllowed":false,"cutoff":"Bluray-720p",`, u(new(false), "unknown:Bluray-720p", nil, nil), true},
 		{"nothing said", AppRadarr, ``, nil, false},
 		{"null", AppRadarr, `"upgradeAllowed":null,"cutoff":null,"cutoffFormatScore":null,`, nil, false},
 		{"false and zero", AppRadarr, `"upgradeAllowed":false,"cutoffFormatScore":0,"minUpgradeFormatScore":0,`, u(new(false), "", new(0), new(0)), false},
-		{"a quality Ether has not", AppRadarr, `"upgradeAllowed":true,"cutoff":"Raw-HD",`, u(new(true), "Raw-HD", nil, nil), true},
-		{"a quality that is off", AppRadarr, `"cutoff":"Bluray-720p",`, u(nil, "Bluray-720p", nil, nil), true},
-		{"a number", AppRadarr, `"cutoff":1001,`, u(nil, "1001", nil, nil), true},
+		{"a quality Ether has not", AppRadarr, `"upgradeAllowed":true,"cutoff":"Raw-HD",`, u(new(true), "unknown:Raw-HD", nil, nil), true},
+		{"a quality that is off", AppRadarr, `"cutoff":"Bluray-720p",`, u(nil, "unknown:Bluray-720p", nil, nil), true},
+		{"a group named like a quality, off", AppSonarr, `"cutoff":"webdl-1080",`, u(nil, "unknown:webdl-1080", nil, nil), true},
+		{"a number", AppRadarr, `"cutoff":1001,`, u(nil, "unknown:1001", nil, nil), true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			raw := `{"trash_id":"p","name":"P",` + tc.fields + items + `,"formatItems":{}}`
@@ -481,7 +571,7 @@ func TestImportDictionarryUpgradeSettings(t *testing.T) {
 	d := NewDictionarry(DictionarryOptions{ArchiveURL: srv.URL + "/database-v2.tar.gz"})
 	for id, want := range map[string]*core.ProfileUpgrade{
 		"2160p-remux":     {Allowed: new(true), UntilQuality: "remux-2160", UntilScore: new(1000000), MinScoreGain: new(1)},
-		"1080p-efficient": {Allowed: new(false), UntilQuality: "Bluray-720p", UntilScore: new(0), MinScoreGain: new(1)},
+		"1080p-efficient": {Allowed: new(false), UntilQuality: "unknown:Bluray-720p", UntilScore: new(0), MinScoreGain: new(1)},
 	} {
 		imp, _, err := d.Import(t.Context(), AppRadarr, id)
 		if err != nil || !sameUpgrade(imp.Profile.Upgrade, want) {
@@ -510,13 +600,12 @@ func TestCompareForKeepFixedInputs(t *testing.T) {
 			}
 		}
 	}
-	// A format that is answered at once for a Proper, and never for the same
-	// name without it, which is how a revision is told from any other match.
-	scorer, err := NewFormatScorer([]core.CustomFormat{format("slow", "Slow", nil,
-		`[{"name":"r","implementation":"ReleaseTitleSpecification","fields":{"value":"^(?:(?=.*proper)|(\\w+[.-]?)+!$)"}}]`)})
+	// How a revision is told from any other match: by the name without it.
+	scorer, err := NewFormatScorer([]core.CustomFormat{format("repack", "Repack", nil, `[{"name":"r","implementation":"ReleaseTitleSpecification","fields":{"value":"proper"}}]`)})
 	if err != nil {
 		t.Fatal(err)
 	}
+	scorer.plain = func([]compiledSpec, string) (bool, error) { return false, errFormatTimeout }
 	k, err := compareService(t, guideProfile(nil)).keepScale(title, "guide")
 	if err != nil {
 		t.Fatal(err)
@@ -524,7 +613,7 @@ func TestCompareForKeepFixedInputs(t *testing.T) {
 	proper := keepRelease(core.KeepCopy{Name: signal + "PROPER.1080p.WEB-DL.x264-GRP"})
 	k.byName.scorer = scorer
 	if _, err := k.stand(proper, false); err != nil {
-		t.Fatalf("the format does not match as meant: %v", err)
+		t.Fatalf("for playing it is a match all the same: %v", err)
 	}
 	k.byName.scorer = scorer.forKeep(false)
 	if st, err := k.stand(proper, false); !errors.Is(err, errFormatTimeout) {

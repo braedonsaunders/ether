@@ -3483,7 +3483,7 @@ func scoreReleaseWith(scorer *FormatScorer, rel core.Release, profile core.Quali
 			score = viewerLanguageScore(score, facts.viewerLanguage.Rank)
 			name = viewerLanguageFormatName(facts.viewerLanguage)
 		}
-		total += score
+		total = addScore(total, score)
 		matches = append(matches, FormatMatch{ID: id, Name: name, Score: score})
 	}
 	for _, r := range profile.ReleaseRules {
@@ -3492,7 +3492,7 @@ func scoreReleaseWith(scorer *FormatScorer, rel core.Release, profile core.Quali
 		}
 		id := core.RuleFormatPrefix + r.ID
 		score := profile.CustomFormatScores[id]
-		total += score
+		total = addScore(total, score)
 		matches = append(matches, FormatMatch{ID: id, Name: r.Name, Score: score})
 	}
 	return releaseScore{total: total, counted: counted, matches: matches, compat: compatibilityNote(formatRel, caps, t)}, nil

@@ -89,7 +89,7 @@ const (
 type KeepTargetState string
 
 const (
-	KeepTargetReached KeepTargetState = "reached"
+	KeepTargetReached KeepTargetState = "reached" // Why: unlisted, or none
 	KeepTargetBelow   KeepTargetState = "below"   // Why: quality or score
 	KeepTargetNone    KeepTargetState = "none"    // the profile has no best quality
 	KeepTargetOff     KeepTargetState = "off"     // the profile upgrades nothing

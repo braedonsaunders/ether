@@ -223,8 +223,9 @@ func ImportQualityProfile(data []byte) (QualityImport, error) {
 	}
 	upgrade := core.ProfileUpgrade{Allowed: native.UpgradeAllowed, UntilQuality: until, UntilScore: native.CutoffFormatScore, MinScoreGain: native.MinUpgradeFormatScore}
 	if cutoff != "" && until == "" {
-		// Kept as it came: without it the best quality would be the target.
-		upgrade.UntilQuality = cutoff
+		// Without it the best quality would be the target. No quality of an
+		// order has this form, so none is ever taken for it.
+		upgrade.UntilQuality = "unknown:" + cutoff
 		imp.CutoffWarning = fmt.Sprintf("Upgrades stop at %s, which is none of the qualities this profile takes in Ether. Titles kept with this profile are not upgraded.", cutoff)
 		imp.Warnings = append(imp.Warnings, imp.CutoffWarning)
 	}

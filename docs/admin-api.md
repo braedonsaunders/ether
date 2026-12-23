@@ -281,8 +281,11 @@ known. A hidden release name says nothing here. The read of one title also has
 `upgrade` for a title with a copy: `state` says where the copy is with what the
 title's quality profile upgrades to, judged by the release name as `release`
 shows it. `reached`: nothing better is wanted, except a repair of the same
-release by its own group. `below`: something better is, with `why` `quality` or
-`score`. `none`: the profile has neither a quality order nor a maximum height,
+release by its own group; with `why` `unlisted` the copy is of a quality that the
+profile does not list, in at least the resolution of the one to stop at, and nothing
+replaces it. `below`: something better is, with `why` `quality` or
+`score`; a copy of a quality that is not listed gives way only to a listed one of a
+higher resolution, and a recording from a cinema to any listed one. `none`: the profile has neither a quality order nor a maximum height,
 so a higher resolution is always better. `off`: the profile upgrades nothing.
 `unknown`: it cannot be said, with `why` `unknown-copy` (the name does not say
 the quality, or is hidden), `unknown-target` (the profile names a quality to

@@ -29,14 +29,9 @@ func withoutUpgrades(q config.Quality) (config.Quality, map[string]*core.Profile
 	return q, upgrades
 }
 
-// keepProfile is a stored profile with its upgrade settings.
+// keepProfile is a stored profile with its upgrade settings. The caller holds
+// cfgMu.
 func (s *Service) keepProfile(name string) (core.QualityProfile, bool) {
-	s.cfgMu.RLock()
-	defer s.cfgMu.RUnlock()
-	return s.keepProfileLocked(name)
-}
-
-func (s *Service) keepProfileLocked(name string) (core.QualityProfile, bool) {
 	p, ok := core.FindProfile(s.quality.Profiles, name)
 	p.Upgrade = s.keepUpgrades[p.Name]
 	return p, ok
@@ -54,6 +49,7 @@ type keepScale struct {
 	byName   keepRules
 	bySize   keepRules
 	step     int // upgradeUntil
+	height   int // stopHeight
 	none, ok bool
 }
 
@@ -66,7 +62,7 @@ type keepRules struct {
 // states of them.
 func (s *Service) keepScale(t *core.Title, profile string) (k keepScale, err error) {
 	s.cfgMu.RLock()
-	p, known := s.keepProfileLocked(profile)
+	p, known := s.keepProfile(profile)
 	k = keepScale{title: t, profile: p, hardSubs: s.rcfg.HardSubtitles != "allow",
 		byName: keepRules{scorer: s.keepByName}, bySize: keepRules{scorer: s.keepBySize}}
 	err = s.scorerErr
@@ -79,6 +75,7 @@ func (s *Service) keepScale(t *core.Title, profile string) (k keepScale, err err
 	}
 	k.wanted = wantedAudio(p, nil, "")
 	k.step, k.none, k.ok = upgradeUntil(p)
+	k.height = stopHeight(p, k.step)
 	if k.byName.policy, err = releasepolicy.Compile(keepReleaseRules(p.ReleaseRules, false)); err == nil {
 		k.bySize.policy, err = releasepolicy.Compile(keepReleaseRules(p.ReleaseRules, true))
 	}
@@ -100,7 +97,9 @@ func keepReleaseRules(rules []core.ReleaseRule, sizes bool) []core.ReleaseRule {
 // unknown, the order is step, then score, then revision.
 type keepStanding struct {
 	known    bool
-	step     int // place in the quality order, or the resolution without one
+	step     int  // place in the quality order, or the resolution without one
+	unlisted bool // of no quality in the order
+	height   int  // the resolution, 0 for a recording from a cinema
 	score    int
 	counted  int // of score, what the profile's target counts
 	revision int
@@ -156,16 +155,19 @@ func (k keepScale) stand(rel core.Release, sized bool) (keepStanding, error) {
 	st := keepStanding{group: rel.Info.Group, revision: keepRevision(rel)}
 	upscaled := upscaleEvidence{}.isUpscale(rel, false) // by its own name alone
 	height := gradedHeight(rel.Info.Height, low || upscaled)
+	if height == 0 && rel.Info.Source == core.SourceDVD {
+		height = 480
+	}
 	if order := k.profile.QualityOrder; len(order) > 0 {
 		st.step = core.QualityPosition(order, rel.Info, height)
+		st.unlisted = st.step == 0
 		// A name that says no source can be of a quality that is listed.
 		st.known = core.ReleaseQualityName(rel.Info, height) != "" && (st.step > 0 || rel.Info.Source != core.SourceUnknown)
 	} else {
-		if height == 0 && rel.Info.Source == core.SourceDVD {
-			height = 480
-		}
-		st.step = core.ResolutionTier(0, height)
-		st.known = height > 0
+		st.step, st.known = core.ResolutionTier(0, height), height > 0
+	}
+	if src := rel.Info.Source; src != core.SourceCam && src != core.SourceScreener {
+		st.height = core.ResolutionTier(0, height)
 	}
 	original := titleOriginalLanguage(k.title)
 	policy := rules.policy.Evaluate(rel, releasepolicy.Context{OriginalLanguage: original})
@@ -206,6 +208,28 @@ func upgradeUntil(p core.QualityProfile) (step int, none, ok bool) {
 	return 0, false, false
 }
 
+// stopHeight is the resolution of the quality at that step of the order: of the one
+// that the profile names, or else the best of its item, as far as its maximum height
+// lets it in.
+func stopHeight(p core.QualityProfile, step int) (height int) {
+	if step == 0 || len(p.QualityOrder) == 0 {
+		return 0
+	}
+	for _, q := range p.QualityOrder[len(p.QualityOrder)-step].Qualities {
+		if p.Upgrade != nil && p.Upgrade.UntilQuality != "" && q != p.Upgrade.UntilQuality {
+			continue
+		}
+		_, h, _ := strings.Cut(q, "-")
+		if n, err := strconv.Atoi(h); err == nil {
+			height = max(height, n)
+		}
+	}
+	if p.MaxHeight > 0 {
+		height = min(height, p.MaxHeight)
+	}
+	return core.ResolutionTier(0, height)
+}
+
 // withinHeight reports whether a release of the item can be under the
 // profile's maximum height.
 func withinHeight(item core.QualityItem, maxHeight int) bool {
@@ -228,6 +252,8 @@ func (k keepScale) target(held keepStanding) core.KeepTarget {
 		return core.KeepTarget{State: core.KeepTargetUnknown, Why: core.KeepWhyUnknownCopy}
 	case k.none:
 		return core.KeepTarget{State: core.KeepTargetNone}
+	case held.unlisted && held.height >= k.height: // better leaves it as it is
+		return core.KeepTarget{State: core.KeepTargetReached, Why: core.KeepWhyUnlisted}
 	case held.step < k.step:
 		return core.KeepTarget{State: core.KeepTargetBelow, Why: core.KeepWhyQuality}
 	case u != nil && u.UntilScore != nil && held.counted < *u.UntilScore:
@@ -239,6 +265,12 @@ func (k keepScale) target(held keepStanding) core.KeepTarget {
 // better reports whether c is better than the kept copy and why. Whatever is,
 // is higher in step, score and revision, in that order, so no row of
 // replacements comes back to a release it left.
+//
+// Of a kept copy that the profile's order does not list nobody can say where it
+// stands in that. Such a one gives way only to a listed one of a higher resolution,
+// and while its own is below that of the quality to stop at: never for a score or a
+// revision. It is replaced once at most, for nothing goes back to one that is not
+// listed.
 func (k keepScale) better(held, c keepStanding) (bool, core.KeepWhy) {
 	u := k.profile.Upgrade
 	switch {
@@ -257,6 +289,17 @@ func (k keepScale) better(held, c keepStanding) (bool, core.KeepWhy) {
 	case c.step == 0 && len(k.profile.QualityOrder) > 0:
 		return false, core.KeepWhyUnlisted
 	}
+	if held.unlisted {
+		switch {
+		case held.height >= k.height:
+			return false, core.KeepWhyAtTarget
+		case c.height > held.height:
+			return true, core.KeepWhyQuality
+		case c.height < held.height:
+			return false, core.KeepWhyLowerQuality
+		}
+		return false, core.KeepWhySame
+	}
 	belowQuality := k.none || held.step < k.step
 	if c.step > held.step {
 		if !belowQuality {
@@ -273,6 +316,9 @@ func (k keepScale) better(held, c keepStanding) (bool, core.KeepWhy) {
 	// Unsigned, so that no two scores are too far apart.
 	gained := c.score > held.score && uint(c.score)-uint(held.score) >= uint(u.Gain())
 	switch {
+	case gained && c.group == "" && held.group != "":
+		// A format can reward a name for not naming some group.
+		return false, core.KeepWhyUnknownCandidate
 	case gained && scoreWanted:
 		return true, core.KeepWhyScore
 	case c.score < held.score:
