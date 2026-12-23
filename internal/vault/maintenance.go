@@ -126,6 +126,7 @@ func (v *library) migrateOne(ctx context.Context, path, id string) error {
 	if e != nil {
 		return e
 	}
+	b = nzb.WithoutHints(b)
 	doc, e := nzb.Parse(b)
 	if e != nil {
 		return fmt.Errorf("%w: %v", errUnreadableNZB, e)

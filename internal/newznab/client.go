@@ -4313,6 +4313,7 @@ func (c *Client) keptNZB(ctx context.Context, r core.Release) ([]byte, error) {
 		if c.legacyDir != nil {
 			if dir := c.legacyDir(); dir != "" {
 				if body, err := os.ReadFile(filepath.Join(dir, id+".nzb")); err == nil && len(body) > 0 {
+					body = nzb.WithoutHints(body)
 					if err := c.keepNZB(ctx, r, body); errors.Is(err, core.ErrNotMediaFile) {
 						return nil, err
 					}
