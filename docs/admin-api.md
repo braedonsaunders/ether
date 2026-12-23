@@ -390,10 +390,11 @@ stored review and asks no indexer or account. Neither the list nor any
 read of keeps loads a stored review, apart from `GET` on this route.
 
 Each review replaces the last, including with an empty list, and is
-removed with the keep. A response has `state`: `none` (never reviewed),
-`ready`, `expired` (six hours after `searchedAt`, by the database clock)
-or `stale` (the keep's profile or settings, or the bound release, changed
-since). An expired or stale list is still returned, without tokens.
+removed with the keep, or by a daily clean-up once it is 14 days old: the
+title then has none, as if never reviewed. A response has `state`: `none`
+(never reviewed), `ready`, `expired` (six hours after `searchedAt`, by the
+database clock) or `stale` (the keep's profile or settings, or the bound
+release, changed since). An expired or stale list is still returned, without tokens.
 `searchedAt`, `pickableUntil` and `profile` describe it. `pinned` is true
 while a strict pin chooses the release. `coverage` lists the kinds of
 Keep's own source refusals the search met, as on a job. `heldIncomplete`

@@ -741,6 +741,59 @@ func TestHistoryPruneSteps(t *testing.T) {
 	}
 }
 
+// A candidate review goes with the walk 14 days after it was made, for a
+// title with a history or without, and the title is then one that was never
+// reviewed.
+func TestHistoryPrunesReviews(t *testing.T) {
+	ctx := t.Context()
+	f := newReviewFixture(t)
+	owns := Principal{Owner: true, ID: 1}
+	key := f.film.TitleKey
+	review := func() {
+		t.Helper()
+		must(f.svc.SearchCandidates(ctx, owns, key))
+	}
+	state := func(when, want string) {
+		t.Helper()
+		pruneAll(t, f.s)
+		got := must(f.s.candidates(ctx, key))
+		at := must(f.s.reviewedAt(ctx, ""))
+		if got.State != want || (len(at) == 0) != (want == CandidatesNone) || got.SearchedAt.IsZero() != (want == CandidatesNone) {
+			t.Fatalf("%s: %+v, reviewed %v", when, got, at)
+		}
+	}
+	review()
+	start := f.clock.db
+	f.clock.db = start.Add(reviewAfter - time.Millisecond)
+	state("a moment before", CandidatesExpired)
+	f.clock.db = start.Add(reviewAfter)
+	state("after 14 days", CandidatesNone)
+	review()
+	state("reviewed again", CandidatesReady)
+
+	// Many old ones go in steps; none of the titles has a history.
+	const old = 2*reviewPrune + 7
+	must(f.db.ExecContext(ctx, `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<?)
+ INSERT INTO keep_titles(id,title_key,created_at,updated_at) SELECT i+1000,i+CAST(? AS BIGINT),0,0 FROM n`, old, int64(core.MovieKey(5000))))
+	must(f.db.ExecContext(ctx, `INSERT INTO keep_bindings(keep_id,title_key) SELECT id,title_key FROM keep_titles WHERE id>1000`))
+	must(f.db.ExecContext(ctx, `INSERT INTO keep_candidates(keep_id,title_key,keep_revision,binding_revision,profile,checked_at,candidates) SELECT id,title_key,1,1,'',1,'{}' FROM keep_titles WHERE id>1000`))
+	steps, left := 0, old+1
+	for after, more := core.RatingKey(-1), true; more; steps++ {
+		var err error
+		after, more, err = f.s.PruneHistory(ctx, after)
+		check(t, err)
+		before := left
+		check(t, f.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM keep_candidates`).Scan(&left))
+		if before-left > reviewPrune {
+			t.Fatalf("a step removed %d", before-left)
+		}
+	}
+	if left != 1 || steps != 3 {
+		t.Errorf("%d reviews left after %d steps", left, steps)
+	}
+	state("the new one stays", CandidatesReady)
+}
+
 // insertHistory writes per rows for each of titles titles in one statement.
 func insertHistory(t *testing.T, db *sql.DB, titles, per int) {
 	t.Helper()

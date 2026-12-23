@@ -600,11 +600,23 @@ const pruneSQL = `DELETE FROM keep_history WHERE id IN (SELECT h.id FROM (
 // pruneEndSQL is the title a step of the walk ends with.
 const pruneEndSQL = `SELECT title_key FROM keep_history WHERE title_key>? ORDER BY title_key LIMIT 1 OFFSET ?`
 
+// A candidate review can take maxCandidateBytes and nobody reads it again
+// once its releases are out of date. The walk removes the old ones too, among
+// the titles of a step and at most reviewPrune of them; the title is then one
+// that was never reviewed.
+const (
+	reviewAfter = 14 * 24 * time.Hour
+	reviewPrune = 100
+
+	pruneReviewsSQL = `DELETE FROM keep_candidates WHERE (keep_id,title_key) IN (SELECT keep_id,title_key FROM keep_candidates
+ WHERE title_key>? AND title_key<=? AND checked_at<=? LIMIT ?)`
+)
+
 // PruneHistory is one step of the walk over the history, in title order, for
 // titles after a key; -1 starts it. It returns the key to go on after, and
 // more false at the end. A step commits only under the leader's epoch.
 func (s *Store) PruneHistory(ctx context.Context, after core.RatingKey) (next core.RatingKey, more bool, err error) {
-	if ok, err := s.applied(ctx, "keep", 26); err != nil || !ok {
+	if ok, err := s.applied(ctx, "keep", 22, 26); err != nil || !ok {
 		return after, false, err
 	}
 	end := int64(math.MaxInt64)
@@ -614,9 +626,13 @@ func (s *Store) PruneHistory(ctx context.Context, after core.RatingKey) (next co
 	case !errors.Is(err, sql.ErrNoRows):
 		return after, false, err
 	}
+	var reviews int64
 	n, err := s.fenced(ctx, func(st *Store) (int64, error) {
 		now, err := st.DatabaseTime(ctx)
 		if err != nil {
+			return 0, err
+		}
+		if reviews, err = changedRows(st.db.ExecContext(ctx, pruneReviewsSQL, int64(after), end, ms(now.Add(-reviewAfter)), reviewPrune)); err != nil {
 			return 0, err
 		}
 		return changedRows(st.db.ExecContext(ctx, pruneSQL, int64(after), end, historyRows, ms(now.Add(-historyAfter)), historyPrune))
@@ -624,7 +640,7 @@ func (s *Store) PruneHistory(ctx context.Context, after core.RatingKey) (next co
 	if err != nil {
 		return after, false, err
 	}
-	if n == historyPrune { // these titles can have more
+	if n == historyPrune || reviews == reviewPrune { // these titles can have more
 		return after, true, nil
 	}
 	return core.RatingKey(end), more, nil
