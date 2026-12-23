@@ -229,6 +229,17 @@ func (i *instance) sectionCards(r *http.Request, v *frontend.Viewer, credential 
 			if duration > st.ViewOffset {
 				item["duration_seconds"] = duration.Seconds()
 			}
+			// The app offers "Remove from Continue Watching" only on a card
+			// that carries the time of its resume point.
+			// Without either time the card carries none: the current time
+			// would restamp an old resume point on every refresh.
+			at := st.UpdatedAt
+			if at.IsZero() {
+				at = st.LastViewedAt
+			}
+			if !at.IsZero() {
+				item["progress_updated_at"] = at.UTC().Format("2006-01-02T15:04:05.000Z")
+			}
 		}
 		i.paintCardArtwork(r, artwork[t.Key], item)
 		if row.PreviewOnFocus {
