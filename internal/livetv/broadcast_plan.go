@@ -18,11 +18,16 @@ type programmeSourceState struct {
 	recoveryTried map[core.RatingKey]bool
 	key           core.RatingKey
 	release       string
+	reopenedAt    time.Time // when a failed 4K copy was last opened again at once
+	tryAgainAfter time.Time // earliest time for one more try after every copy failed
 }
 
 // scheduleBroadcastPlanner snapshots the channel recipe and owns bounded
 // release exclusions for its currently prepared airings.
 type scheduleBroadcastPlanner struct {
+	// sourceKbps is the ordinary source limit; it never follows an upgrade.
+	sourceKbps int
+
 	sourceMu sync.Mutex
 	sources  map[string]*programmeSourceState
 
@@ -224,13 +229,16 @@ func (p *scheduleBroadcastPlanner) programme(programme Programme, plannedAt ...t
 	if plan.programme {
 		plan.failed = func(err error) time.Time {
 			retry := p.s.o.Now().Add(15 * time.Second)
+			if errors.Is(err, context.Canceled) {
+				return retry
+			}
 			p.sourceMu.Lock()
 			if state := p.sources[plan.id]; state != nil {
 				if state.release != "" {
 					state.excluded[state.key] = append(state.excluded[state.key], state.release)
 					state.release = ""
 					retry = p.s.o.Now().Add(100 * time.Millisecond)
-				} else if !errors.Is(err, core.ErrStreamLimit) && !errors.Is(err, context.Canceled) {
+				} else if !errors.Is(err, core.ErrStreamLimit) {
 					if state.recoveryTried == nil {
 						state.recoveryTried = make(map[core.RatingKey]bool)
 					}

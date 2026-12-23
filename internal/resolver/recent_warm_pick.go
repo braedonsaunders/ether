@@ -25,7 +25,7 @@ type warmPickKey struct {
 }
 
 func recentWarmKey(req core.ResolveRequest) (warmPickKey, bool) {
-	if req.Prefer != "" || len(req.Exclude) != 0 || len(req.ExcludeReleases) != 0 {
+	if req.Prefer != "" || len(req.Exclude) != 0 || len(req.ExcludeReleases) != 0 || len(req.SetAsideSlow) != 0 {
 		return warmPickKey{}, false
 	}
 	return playPickKey(req)
@@ -46,6 +46,7 @@ type recentWarmPick struct {
 	nzb        []byte
 	verified   bool
 	optimistic bool
+	resolvedAt time.Time
 	expires    time.Time
 }
 
@@ -55,7 +56,7 @@ func (s *Service) rememberWarmPick(key warmPickKey, res *core.Resolution, unveri
 		return
 	}
 	now := s.now()
-	pick := recentWarmPick{release: res.Release, profile: res.ProfileIdentity, nzb: bytes.Clone(res.NZB), verified: res.HealthVerified, optimistic: optimistic, expires: now.Add(recentWarmPickTTL)}
+	pick := recentWarmPick{release: res.Release, profile: res.ProfileIdentity, nzb: bytes.Clone(res.NZB), verified: res.HealthVerified, optimistic: optimistic, resolvedAt: res.ResolvedAt, expires: now.Add(recentWarmPickTTL)}
 	pick.release.Fallbacks = nil
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -66,11 +67,32 @@ func (s *Service) rememberWarmPick(key warmPickKey, res *core.Resolution, unveri
 	s.recentWarmPicks[key] = pick
 }
 
+// ForgetTransientPick drops in-memory warm and automatic-slot caches for a
+// release whose playback open failed or timed out, so the next press does not
+// reuse the stalled pick before exclusions run.
+func (s *Service) ForgetTransientPick(title core.RatingKey, rel core.Release) {
+	if s == nil || (rel.ID == "" && rel.EffectiveContentID() == "" && rel.SourceHash == "" && rel.InfoHash == "" && rel.StreamURL == "") {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for k, pick := range s.recentWarmPicks {
+		if k.title == title && (pick.release.ID == rel.ID || core.SameReleaseContent(rel, pick.release)) {
+			delete(s.recentWarmPicks, k)
+		}
+	}
+	for k, pick := range s.recentAutoSelections {
+		if k.title == title && !pick.pinned && (pick.release.ID == rel.ID || core.SameReleaseContent(rel, pick.release)) {
+			delete(s.recentAutoSelections, k)
+		}
+	}
+}
+
 func (s *Service) peekWarmPick(key warmPickKey) recentWarmPick {
 	s.mu.RLock()
 	pick := s.recentWarmPicks[key]
 	s.mu.RUnlock()
-	if !s.now().Before(pick.expires) {
+	if !s.now().Before(pick.expires) || s.playbackPassForgotten(s.allVerificationKeys(pick.release), pick.resolvedAt) {
 		return recentWarmPick{}
 	}
 	return pick
@@ -81,7 +103,7 @@ func (s *Service) takeWarmPick(key warmPickKey) recentWarmPick {
 	pick := s.recentWarmPicks[key]
 	delete(s.recentWarmPicks, key)
 	s.mu.Unlock()
-	if !s.now().Before(pick.expires) {
+	if !s.now().Before(pick.expires) || s.playbackPassForgotten(s.allVerificationKeys(pick.release), pick.resolvedAt) {
 		return recentWarmPick{}
 	}
 	return pick
@@ -186,13 +208,15 @@ func (s *Service) reuseVerifiedPlay(ctx context.Context, req core.ResolveRequest
 	}
 	favorRequestedSource(ranked, req.Client)
 	prioritizeOwnerTracksAt(ranked, declaredHeight(req.Client))
+	s.preferCachedUsenetPeers(ctx, req, ranked, &local)
 	rankAutoVideoCopy(ranked)
+	keepAudioFallbacksLast(ranked)
 	i := slices.IndexFunc(ranked, func(c candidate) bool { return pick.matches(c.rel) })
 	if i < 0 || !s.canReuseAutoWinner(req.Title.Key, ranked, i, &local) {
 		return nil
 	}
 	c := ranked[i]
-	if core.PlaybackAudioSearch(ctx).PrefersVerifiedAudio() && c.audioEvidence != core.AudioConfirmed {
+	if c.audioEvidence < core.AudioUnknown || core.PlaybackAudioSearch(ctx).PrefersVerifiedAudio() && c.audioEvidence != core.AudioConfirmed {
 		return nil
 	}
 	if c.identityWeak || c.identityConflict || c.audioUnverified || !pick.matches(c.rel) ||

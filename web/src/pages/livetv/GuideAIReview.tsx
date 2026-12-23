@@ -544,7 +544,7 @@ export function GuideAIReviewDrawer({
       title={t("Match with AI")}
       size="xl"
       stacked
-      bodyClassName="flex min-h-0 flex-1 flex-col overflow-hidden p-0"
+      bodyClassName="flex min-h-0 flex-1 flex-col overflow-y-auto p-0 md:overflow-hidden"
       footer={
         <div className="flex w-full flex-wrap items-center gap-2">
           <span className="mr-auto text-xs text-fg-muted">
@@ -561,11 +561,11 @@ export function GuideAIReviewDrawer({
         </div>
       }
     >
-      <div className="max-h-[52vh] shrink-0 space-y-3 overflow-y-auto border-b border-border px-4 py-3 sm:max-h-none sm:px-6">
+      <div className="shrink-0 space-y-3 border-b border-border px-4 py-3 sm:px-6">
         <p className="text-xs text-fg-muted">
           {t("AI suggestions need your review. Confidence is an estimate.")}
         </p>
-        <div className="grid grid-cols-4 gap-2">
+        <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
           {[
             [t("Already matched"), counts.matched],
             [t("Unmatched"), counts.unmatched],
@@ -772,7 +772,8 @@ export function GuideAIReviewDrawer({
           const el = e.currentTarget;
           setView({ top: el.scrollTop, height: el.clientHeight });
         }}
-        className="min-h-32 flex-1 overflow-auto outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-primary"
+        data-keep-inner-scroll=""
+        className="min-h-[50dvh] flex-1 overflow-auto outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-primary md:min-h-32"
         data-guide-review-grid
       >
         <div style={{ height: filtered.length * ROW, position: "relative" }}>

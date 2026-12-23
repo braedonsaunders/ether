@@ -42,6 +42,7 @@ type features struct {
 	vaapiToneMap        func(vaapiToneKey) vaapiToneMethod
 	vaapiMeasured       bool
 	vaapiVulkan         *vaapiVulkanState
+	drm                 *drmGraphicsFacts
 	// A one-frame device probe confirms the installed CUDA filter accepts
 	// P010 output. A filter name or version alone does not establish this.
 	cudaP010ToneMap bool
@@ -151,7 +152,7 @@ func parseFilters(out []byte) map[string]bool {
 	return m
 }
 
-func probeFeatures(ctx context.Context, r Runner, ffmpeg string, probeHardware bool) (features, error) {
+func probeFeatures(ctx context.Context, r Runner, ffmpeg string, probeVideo, probeHardware bool) (features, error) {
 	run := func(args ...string) ([]byte, error) {
 		ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 		defer cancel()
@@ -173,7 +174,7 @@ func probeFeatures(ctx context.Context, r Runner, ffmpeg string, probeHardware b
 		return f, fmt.Errorf("transcode: ffmpeg encoders: %w", err)
 	}
 	f.encoders = enc
-	if probeHardware && f.hasEncoder("libx265") {
+	if probeVideo && f.hasEncoder("libx265") {
 		if help, helpErr := run("-h", "encoder=libx265"); helpErr == nil {
 			f.x265DolbyVisionOption = filterHasOption(help, "-dolbyvision")
 		}
@@ -219,7 +220,7 @@ func probeFeatures(ctx context.Context, r Runner, ffmpeg string, probeHardware b
 	}
 	// Newer FFmpeg builds keep thread_queue_size for muxers only. Probe
 	// the input position, since finding the option in help is ambiguous.
-	if probeHardware {
+	if probeVideo {
 		_, queueErr := run("-loglevel", "error", "-thread_queue_size", "8", "-f", "lavfi", "-i", "nullsrc=s=16x16", "-frames:v", "1", "-f", "null", "-")
 		f.inputThreadQueue = queueErr == nil
 	}
@@ -752,7 +753,7 @@ func (d hwDetector) detectDevices(ctx context.Context, mode, vaapiDevice string,
 	case missingEncoder != "":
 		reason = fmt.Sprintf("%s is not included in this FFmpeg build, so video conversion uses the CPU.", accelDisplayName(missingEncoder))
 	case missingDevice == "/dev/dri":
-		reason = "No graphics device was found under /dev/dri, so video conversion uses the CPU."
+		reason = noGraphicsDeviceReason
 	case missingDevice != "":
 		reason = fmt.Sprintf("Graphics device %s was not found, so video conversion uses the CPU.", missingDevice)
 	case missingIntelDevice:
@@ -766,6 +767,8 @@ func (d hwDetector) detectDevices(ctx context.Context, mode, vaapiDevice string,
 	}
 	return cpu, reason
 }
+
+const noGraphicsDeviceReason = "No graphics device was found under /dev/dri, so video conversion uses the CPU."
 
 const vaapiMain10 = "hevc_vaapi/main10"
 

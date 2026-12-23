@@ -60,11 +60,19 @@ func (i *instance) resolveDevice(ctx context.Context, token string, d frontend.D
 		return nil, 0, errors.New("device authentication unavailable")
 	}
 	v, expiry, err := identity.ResolveDevice(ctx, token, d)
-	seconds := int64(time.Until(expiry) / time.Second)
+	seconds := i.grantSeconds(expiry)
 	if err != nil || v == nil || seconds <= 0 || i.viewerWireID(ctx, v.ID) == "" {
 		return nil, 0, errors.New("invalid device grant")
 	}
 	return v, seconds, nil
+}
+
+func (i *instance) grantSeconds(expiry time.Time) int64 {
+	now := time.Now
+	if i.authNow != nil {
+		now = i.authNow
+	}
+	return max(0, int64(expiry.Sub(now())/time.Second))
 }
 
 func (i *instance) deviceViewer(r *http.Request) (*frontend.Viewer, string, error) {
@@ -79,6 +87,7 @@ func (i *instance) deviceViewer(r *http.Request) (*frontend.Viewer, string, erro
 	if profile := r.Header.Get("X-Profile-Id"); profile != "" && profile != i.viewerWireID(r.Context(), v.ID) {
 		return nil, "", errors.New("profile mismatch")
 	}
+	i.observeAuthenticatedDevice(r)
 	support.Seen(r, i.host.Support, "silo", v, device(r))
 	return v, token, nil
 }
@@ -96,11 +105,17 @@ func (i *instance) viewer(r *http.Request) (*frontend.Viewer, string, error) {
 			return nil, "", errors.New("profile mismatch")
 		}
 	}
-	if err == nil && v != nil && i.host.ClientSeen != nil {
-		i.host.ClientSeen(device(r).ID)
+	if err == nil && v != nil {
+		i.observeAuthenticatedDevice(r)
 	}
 	return v, token, err
 }
+func (i *instance) observeAuthenticatedDevice(r *http.Request) {
+	if !frontend.QuietIdentity(r.Context()) && i.host.ClientSeen != nil {
+		i.host.ClientSeen(device(r).ID)
+	}
+}
+
 func (i *instance) user(r *http.Request, v *frontend.Viewer) map[string]any {
 	role := "user"
 	if v.IsOwner {
@@ -142,6 +157,7 @@ func (i *instance) login(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Unavailable", 503)
 		return
 	}
+	i.observeAuthenticatedDevice(r)
 	reply(w, 200, map[string]any{"access_token": token, "refresh_token": refresh, "expires_in": ttl, "user": i.user(r, v)})
 }
 
@@ -186,7 +202,12 @@ func (i *instance) refresh(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Bad Request", 400)
 		return
 	}
-	access, refresh, err := i.host.Identity.Refresh(i.identityContext(r), b.Token, device(r))
+	identity, ok := i.host.Identity.(frontend.DeviceRefreshIdentity)
+	if !ok {
+		http.Error(w, "Unavailable", 503)
+		return
+	}
+	access, refresh, expiry, err := identity.RefreshDevice(i.identityContext(r), b.Token, device(r))
 	if err != nil {
 		switch {
 		case errors.Is(err, frontend.ErrRateLimited):
@@ -201,13 +222,8 @@ func (i *instance) refresh(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	_, ttl, err := i.resolveDevice(r.Context(), access, device(r))
-	if err != nil {
-		_ = i.host.Identity.Revoke(r.Context(), access)
-		http.Error(w, "Unavailable", 503)
-		return
-	}
-	reply(w, 200, map[string]any{"access_token": access, "refresh_token": refresh, "expires_in": ttl})
+	i.observeAuthenticatedDevice(r)
+	reply(w, 200, map[string]any{"access_token": access, "refresh_token": refresh, "expires_in": i.grantSeconds(expiry)})
 }
 func (i *instance) logout(w http.ResponseWriter, r *http.Request) {
 	v, token, err := i.viewer(r)
@@ -296,5 +312,6 @@ func (i *instance) devicePoll(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Unavailable", 503)
 		return
 	}
+	i.observeAuthenticatedDevice(r)
 	reply(w, 200, map[string]any{"status": "approved", "poll_after": 5, "profile_id": "", "profile_token": "", "temporary": false, "tokens": map[string]any{"access_token": access, "refresh_token": refresh, "expires_in": ttl, "user": i.user(r, v)}})
 }

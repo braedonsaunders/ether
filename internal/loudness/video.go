@@ -26,12 +26,21 @@ CREATE TABLE loudness_video_tracks (
 	threshold_lufs REAL NOT NULL,
 	PRIMARY KEY (rating_key, source, stream_index)
 );`)
+	store.Register("loudness", 4, `
+ALTER TABLE loudness_video_tracks ADD COLUMN is_default INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE loudness_video_tracks ADD COLUMN measured_at BIGINT NOT NULL DEFAULT 0;`)
 }
 
 type videoTrackKey struct {
 	key    core.RatingKey
 	source string
 	stream int
+}
+
+type videoMeasurement struct {
+	value      core.Loudness
+	isDefault  int
+	measuredAt int64
 }
 
 func videoTrack(input core.VideoLoudnessInput) videoTrackKey {
@@ -47,7 +56,7 @@ func (s *Service) VideoCompleted(input core.VideoLoudnessInput) {
 	k := videoTrack(input)
 	s.videoMu.Lock()
 	defer s.videoMu.Unlock()
-	if _, ok := s.video[k]; ok || s.videoPending[k] {
+	if existing, ok := s.video[k]; s.videoPending[k] || (ok && (!input.Default || existing.isDefault != 0)) {
 		return
 	}
 	select {
@@ -62,32 +71,67 @@ func (s *Service) VideoTrackLoudness(key core.RatingKey, source string, stream i
 	s.videoMu.RLock()
 	defer s.videoMu.RUnlock()
 	value, ok := s.video[videoTrackKey{key, source, stream}]
-	return value, ok
+	return value.value, ok
+}
+
+// PageVideoLoudness uses the same in-memory measurements as playback.
+// A card has no selected version or track, so it uses a measured default
+// when known and otherwise the most recent measured track for the title.
+func (s *Service) PageVideoLoudness(keys []core.RatingKey) map[core.RatingKey]core.Loudness {
+	s.videoMu.RLock()
+	defer s.videoMu.RUnlock()
+	out := make(map[core.RatingKey]core.Loudness)
+	for _, key := range keys {
+		if track, ok := s.videoPage[key]; ok {
+			out[key] = s.video[track].value
+		}
+	}
+	return out
+}
+
+func betterVideoPageTrack(k videoTrackKey, value videoMeasurement, current videoTrackKey, old videoMeasurement) bool {
+	if value.isDefault != old.isDefault {
+		return value.isDefault > old.isDefault
+	}
+	if value.measuredAt != old.measuredAt {
+		return value.measuredAt > old.measuredAt
+	}
+	// Legacy rows carry no time or default flag. Choose a stable measured track.
+	if k.source != current.source {
+		return k.source < current.source
+	}
+	return k.stream < current.stream
 }
 
 func (s *Service) loadVideo(ctx context.Context) error {
 	if s.o.DB == nil {
 		return nil
 	}
-	rows, err := s.o.DB.QueryContext(ctx, `SELECT rating_key, source, stream_index, lufs, peak_dbtp, range_lu, threshold_lufs FROM loudness_video_tracks`)
+	rows, err := s.o.DB.QueryContext(ctx, `SELECT rating_key, source, stream_index, lufs, peak_dbtp, range_lu, threshold_lufs, is_default, measured_at FROM loudness_video_tracks`)
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
-	values := make(map[videoTrackKey]core.Loudness)
+	values := make(map[videoTrackKey]videoMeasurement)
+	page := make(map[core.RatingKey]videoTrackKey)
 	for rows.Next() {
 		var k videoTrackKey
 		var r Result
-		if err := rows.Scan(&k.key, &k.source, &k.stream, &r.LUFS, &r.PeakDBFS, &r.RangeLU, &r.ThresholdLUFS); err != nil {
+		var value videoMeasurement
+		if err := rows.Scan(&k.key, &k.source, &k.stream, &r.LUFS, &r.PeakDBFS, &r.RangeLU, &r.ThresholdLUFS, &value.isDefault, &value.measuredAt); err != nil {
 			return err
 		}
-		values[k] = videoLoudness(r)
+		value.value = videoLoudness(r)
+		values[k] = value
+		if current, ok := page[k.key]; !ok || betterVideoPageTrack(k, value, current, values[current]) {
+			page[k.key] = k
+		}
 	}
 	if err := rows.Err(); err != nil {
 		return err
 	}
 	s.videoMu.Lock()
-	s.video = values
+	s.video, s.videoPage = values, page
 	s.videoMu.Unlock()
 	return nil
 }
@@ -104,14 +148,32 @@ func (s *Service) runVideo(ctx context.Context, input core.VideoLoudnessInput) {
 		delete(s.videoPending, k)
 		s.videoMu.Unlock()
 	}()
-	if _, ok := s.VideoTrackLoudness(k.key, k.source, k.stream); ok {
-		return
-	}
-	r, err := s.measureVideo(ctx, input)
-	if err == nil {
-		_, err = s.o.DB.ExecContext(ctx, `INSERT INTO loudness_video_tracks(rating_key, source, stream_index, lufs, peak_dbtp, range_lu, threshold_lufs)
-			VALUES(?, ?, ?, ?, ?, ?, ?) ON CONFLICT (rating_key, source, stream_index) DO NOTHING`,
-			int64(k.key), k.source, k.stream, r.LUFS, r.PeakDBFS, r.RangeLU, r.ThresholdLUFS)
+	s.videoMu.RLock()
+	value, exists := s.video[k]
+	s.videoMu.RUnlock()
+	var err error
+	if exists {
+		if !input.Default || value.isDefault != 0 {
+			return
+		}
+		// A replay can identify a legacy measurement as the default without
+		// reading or decoding the media again.
+		_, err = s.o.DB.ExecContext(ctx, `UPDATE loudness_video_tracks SET is_default = 1
+			WHERE rating_key = ? AND source = ? AND stream_index = ?`, int64(k.key), k.source, k.stream)
+		value.isDefault = 1
+	} else {
+		var r Result
+		r, err = s.measureVideo(ctx, input)
+		if err == nil {
+			value = videoMeasurement{value: videoLoudness(r), measuredAt: s.o.Now().Unix()}
+			if input.Default {
+				value.isDefault = 1
+			}
+			_, err = s.o.DB.ExecContext(ctx, `INSERT INTO loudness_video_tracks(rating_key, source, stream_index, lufs, peak_dbtp, range_lu, threshold_lufs, is_default, measured_at)
+				VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (rating_key, source, stream_index) DO UPDATE
+				SET is_default = 1 WHERE excluded.is_default = 1`,
+				int64(k.key), k.source, k.stream, r.LUFS, r.PeakDBFS, r.RangeLU, r.ThresholdLUFS, value.isDefault, value.measuredAt)
+		}
 	}
 	if err != nil {
 		if !errors.Is(err, context.Canceled) {
@@ -120,7 +182,10 @@ func (s *Service) runVideo(ctx context.Context, input core.VideoLoudnessInput) {
 		return
 	}
 	s.videoMu.Lock()
-	s.video[k] = videoLoudness(r)
+	s.video[k] = value
+	if current, ok := s.videoPage[k.key]; !ok || betterVideoPageTrack(k, value, current, s.video[current]) {
+		s.videoPage[k.key] = k
+	}
 	s.videoMu.Unlock()
 }
 

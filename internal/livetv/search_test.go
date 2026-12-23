@@ -102,6 +102,29 @@ func TestLiveSearchAcrossGuidesScale(t *testing.T) {
 			t.Fatalf("programme %q: %+v %v", query, hits, e)
 		}
 	}
+	repeat := p
+	repeat.Start, repeat.End = p.Start.Add(2*time.Hour), p.End.Add(2*time.Hour)
+	otherEpisode := repeat
+	otherEpisode.Start, otherEpisode.End = p.Start.Add(3*time.Hour), p.End.Add(3*time.Hour)
+	otherEpisode.Item.EpisodeTitle = "Moon Landing"
+	for _, airing := range []Programme{repeat, otherEpisode} {
+		raw, err := json.Marshal(airing)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = s.o.DB.ExecContext(ctx, `INSERT INTO livetv_programmes(source_id,channel_id,start_ms,end_ms,data) VALUES(?,?,?,?,?)`, "provider", "c00042", airing.Start.UnixMilli(), airing.End.UnixMilli(), raw); err != nil {
+			t.Fatal(err)
+		}
+	}
+	grouped, err := host.searchLiveTV(ctx, owner, "Morning Report", 2, true)
+	if err != nil || len(grouped.Programmes) != 2 || !grouped.Programmes[0].Start.Equal(p.Start) ||
+		!grouped.Programmes[1].Start.Equal(otherEpisode.Start) {
+		t.Fatalf("grouped search should keep the earliest repeat and a distinct episode: %+v %v", grouped, err)
+	}
+	ungrouped, err := host.SearchLiveTV(ctx, owner, "Morning Report", 3)
+	if err != nil || len(ungrouped.Programmes) != 3 {
+		t.Fatalf("frontend search should keep each airing: %+v %v", ungrouped, err)
+	}
 	hits, err := host.SearchLiveTV(ctx, owner, "c09999", 20)
 	if err != nil || len(hits.Channels) != 0 {
 		t.Fatalf("hidden: %+v %v", hits, err)
@@ -184,6 +207,72 @@ func TestLiveSearchAcrossGuidesScale(t *testing.T) {
 	}
 	if !indexed {
 		t.Fatal("search lost its FTS index")
+	}
+}
+
+func TestLiveProgrammeSearchKeepsActiveGenerationAndCandidateOrder(t *testing.T) {
+	ctx := t.Context()
+	now := time.Date(2026, 11, 14, 12, 0, 0, 0, time.UTC)
+	s := testService(t, Options{Now: func() time.Time { return now }})
+	tx, err := s.o.DB.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `INSERT INTO livetv_guide_generations(storage_id,source_id,active)
+		VALUES ('guide-active','guide',1), ('guide-retired','guide',0), ('guide-staged','guide',0)`); err != nil {
+		t.Fatal(err)
+	}
+	// More than 400 channels share the same timestamp and guide ID. Insert
+	// them backwards so the final candidate depends on the channel ID order.
+	for n := 400; n >= 0; n-- {
+		id := fmt.Sprintf("c%03d", n)
+		channel := Channel{ID: id, Name: "Station " + id, Kind: "iptv", Enabled: true,
+			SourceID: "stream", GuideSourceID: "guide", GuideID: "shared"}
+		data, err := json.Marshal(channel)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO livetv_channels(id,data) VALUES (?,?)`, id, string(data)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i, airing := range []struct{ storage, title string }{
+		{"guide-active", "Bulletin Current"},
+		{"guide-retired", "Bulletin Retired"},
+		{"guide-staged", "Bulletin Staged"},
+		{"guide", "Bulletin Legacy"},
+	} {
+		p := Programme{Start: now.Add(-time.Duration(i+1) * time.Minute), End: now.Add(time.Hour),
+			Item: Item{Title: airing.title, Rating: "G"}}
+		data, err := json.Marshal(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO livetv_programmes(source_id,channel_id,start_ms,end_ms,data) VALUES (?,?,?,?,?)`,
+			airing.storage, "shared", p.Start.UnixMilli(), p.End.UnixMilli(), string(data)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	viewer := &core.User{ID: 2}
+	if err := s.SavePolicy(ctx, Policy{UserID: viewer.ID, Restricted: true, Channels: []string{"c399", "c400"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.demandSearchIndex(ctx); err != nil {
+		t.Fatal(err)
+	}
+	s.searchMu.Lock()
+	ready := s.searchDone
+	s.searchMu.Unlock()
+	if ready != nil {
+		<-ready
+	}
+	hits, err := (liveTVHost{s: s}).SearchLiveTV(ctx, viewer, "Bulletin", 24)
+	if err != nil || hits.Partial || len(hits.Programmes) != 1 || hits.Programmes[0].ChannelID != "c399" || hits.Programmes[0].Item.Title != "Bulletin Current" {
+		t.Fatalf("expected only the authorized active airing inside the 400 candidates, got %+v (err %v)", hits, err)
 	}
 }
 
@@ -322,6 +411,7 @@ func TestLiveSearchRestoreDemand(t *testing.T) {
 	if err := store.ImportLogical(ctx, target.o.DB, bytes.NewReader(dump.Bytes())); err != nil {
 		t.Fatal(err)
 	}
+	target.enabled(ctx) // a restored database is read at the next start
 	guide, err := target.GuideChannels(ctx, "été", "guide", 10)
 	if err != nil || len(guide) != 1 || guide[0].GuideID != "summer.fr" {
 		t.Fatalf("GuideChannels after restore = %+v, %v, want summer.fr", guide, err)

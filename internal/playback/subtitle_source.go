@@ -56,7 +56,9 @@ func (m *Manager) leaseSubtitleSource(ctx context.Context, id, revision, allowed
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	g := s.cur
-	if s.closed || (s.viewerState != "playing" && s.viewerState != allowedState) || g == nil || !g.acquire() {
+	stateOK := s.viewerState == "playing" || s.viewerState == allowedState ||
+		(allowedState == "" && s.viewerState == "buffering")
+	if s.closed || !stateOK || g == nil || !g.acquire() {
 		return nil, core.ErrSourceChanged
 	}
 	if err := ctx.Err(); err != nil {

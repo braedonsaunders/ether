@@ -88,6 +88,7 @@ func (a *App) registerWarmingControls(mux interface {
 			return
 		}
 		a.cachefill.Wake()
+		a.invalidateCacheSnapshots()
 		w.WriteHeader(http.StatusNoContent)
 	})
 }

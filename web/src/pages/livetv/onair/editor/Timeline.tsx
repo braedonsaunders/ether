@@ -551,7 +551,7 @@ export function Timeline(p: {
         <Popover
           open={animateOpen}
           onOpenChange={setAnimateOpen}
-          className="max-h-[65vh] w-80 overflow-y-auto p-3"
+          className="max-h-[65vh] w-80 max-w-[calc(100vw-2rem)] overflow-y-auto p-3"
           trigger={
             <Button
               size="sm"

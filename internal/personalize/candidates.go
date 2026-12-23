@@ -60,6 +60,8 @@ type candRow struct {
 	// Continue Watching); assembly keeps their identity.
 	hub    *core.Hub
 	scoped *core.ScopedCollectionItems
+	// A request-local alternative for placements with Hide watched.
+	unwatched *candRow
 	// coldHome section rows also appear on new viewers' Homes; coldOnly
 	// rows appear only for new viewers.
 	coldHome, coldOnly bool
@@ -100,6 +102,13 @@ func (r *candRow) candidateTitles(pool []core.Title) []core.Title {
 // userModel is everything precomputed for one viewer: the taste model and
 // the candidate rows. Assembly for a request context is pure CPU over it.
 type userModel struct {
+	librarySource        libraryCandidateSource
+	sharedGate           [2]string
+	libraryRevision      uint64
+	watchRevision        uint64
+	watchMembership      uint64
+	playUpdatedAt        int64
+	lastPlayID           int64
 	catalogRulesRevision int64
 	user                 core.User
 	generic              bool
@@ -108,15 +117,38 @@ type userModel struct {
 	fatigue              map[core.RatingKey]float64 // item key -> 0..1
 	// crowd and buzz are the build's crowd graph and trend momentum by
 	// taste key (crowd.go, buzz.go): ranker features and Top 10 freshness.
-	crowd   map[core.RatingKey]crowdFeat
-	buzz    map[core.RatingKey]float64
-	builtAt time.Time
-	took    time.Duration
+	crowd            map[core.RatingKey]crowdFeat
+	buzz             map[core.RatingKey]float64
+	tasteComplete    bool
+	publishedInputAt time.Time
+	builtAt          time.Time
+	took             time.Duration
 	// version identifies the build (memo keys).
 	version             uint64
 	preferenceRevision  uint64
 	preferenceSignature string
 	degraded            bool
+	// rules is the modelRules the build ran with, 0 before they were recorded.
+	rules int
+}
+
+// modelRules numbers the rules by which the generators make rows. Raise it
+// when a change adds, drops or refills rows: models published under lower
+// rules are then stale, so an upgrade does not serve them until ModelTTL.
+const modelRules = 1
+
+func (m *userModel) sharedGateRevision(media core.MediaType) string {
+	if m == nil {
+		return ""
+	}
+	switch media {
+	case core.TypeMovie:
+		return m.sharedGate[0]
+	case core.TypeShow:
+		return m.sharedGate[1]
+	default:
+		return ""
+	}
 }
 
 // builder builds one userModel.

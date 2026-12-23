@@ -2,6 +2,7 @@ package livetv
 
 import (
 	"encoding/json"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -166,5 +167,30 @@ func TestCatchUpLibrarySearch(t *testing.T) {
 	}
 	if page, err := h.CatchUpItems(t.Context(), &core.User{ID: 2}, frontend.CatchUpQuery{Search: "world"}); err != nil || len(page.Items) != 0 {
 		t.Fatalf("restricted viewer finds airings: %d, %v", len(page.Items), err)
+	}
+}
+
+func TestCatchUpLibraryVisiblePagesByStoredKey(t *testing.T) {
+	s := testService(t, Options{})
+	ctx := t.Context()
+	// A stale ID at the page boundary sorts beyond the one visible
+	// channel. The private channels on page one must remain private.
+	for i := 0; i <= 16; i++ {
+		id := "ch-" + strconv.Itoa(100+i)
+		ch := Channel{ID: id, Kind: "iptv", Enabled: true, Private: i < 16, Archive: &ChannelArchive{Days: 2, Mode: "xtream"}}
+		if i == 15 {
+			ch.ID = "zz-stale"
+		}
+		raw, err := json.Marshal(ch)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.o.DB.ExecContext(ctx, "INSERT INTO livetv_channels(id,data) VALUES(?,?)", id, raw); err != nil {
+			t.Fatal(err)
+		}
+	}
+	h := s.Frontend().(frontend.CatchUpLibrary)
+	if visible, err := h.CatchUpLibraryVisible(ctx, &core.User{ID: 2}); err != nil || !visible {
+		t.Fatalf("missed visible channel on second page: visible=%v err=%v", visible, err)
 	}
 }

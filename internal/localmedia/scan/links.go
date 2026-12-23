@@ -43,10 +43,29 @@ func NewLinkResolver(roots []string, paths LinkPaths) LinkResolver {
 	return r
 }
 
+// scope names the allowed folders and where they lead.
+func (r LinkResolver) scope() string {
+	var b strings.Builder
+	for _, root := range r.roots {
+		b.WriteString(root.path + "\x00" + root.real + "\x00")
+	}
+	return b.String()
+}
+
 // ErrLinkOutside marks a link that leads outside all allowed folders.
 var ErrLinkOutside = errors.New("link target is outside the allowed folders")
 
 func (r LinkResolver) Resolve(name string) (string, error) {
+	real, err := r.ResolveForScan(name)
+	if err != nil {
+		return "", err
+	}
+	return real, nil
+}
+
+// ResolveForScan also returns the destination of a rejected link for reporting.
+// Only a successful result may be used as a file path.
+func (r LinkResolver) ResolveForScan(name string) (string, error) {
 	name, err := filepath.Abs(name)
 	if err != nil {
 		return "", err
@@ -64,16 +83,28 @@ func (r LinkResolver) Resolve(name string) (string, error) {
 				err = ErrLinkOutside
 			}
 		}
-		if r.translate == nil && filepath.Separator != '\\' {
-			return "", err
-		}
 		mapped, ok := r.translatePath(name)
 		if !ok {
-			return "", err
+			return real, err
 		}
 		name = mapped
 	}
 	return "", ErrLinkOutside
+}
+
+func (run *scanRun) skipLink(rel, resolved string, err error) {
+	run.sum.RecordSkippedLink(rel, resolved, err)
+}
+
+// RecordSkippedLink adds a rejected link and its reason to the scan summary.
+func (sum *Summary) RecordSkippedLink(rel, resolved string, err error) {
+	sum.SkippedLinks = append(sum.SkippedLinks, rel)
+	if errors.Is(err, ErrLinkOutside) && resolved != "" {
+		sum.RejectedLinkTargets = append(sum.RejectedLinkTargets, resolved)
+	}
+	if errors.Is(err, fs.ErrNotExist) {
+		sum.BrokenLinkCount++
+	}
 }
 
 func (r LinkResolver) locate(name string, canonical bool) (linkRoot, string, bool) {
@@ -146,6 +177,9 @@ func (r LinkResolver) translatePath(name string) (string, bool) {
 		// Follow an intermediate link when it leads into an approved
 		// folder. This also handles native Windows directory junctions.
 		if _, _, ok := r.locate(target, false); ok {
+			return filepath.Join(target, tail), true
+		}
+		if _, _, ok := r.locate(target, true); ok {
 			return filepath.Join(target, tail), true
 		}
 	}

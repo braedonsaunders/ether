@@ -253,6 +253,13 @@ func (s *Service) encodeSlate(ctx context.Context, c Channel, p slateProfile) (*
 	if err := cmd.Start(); err != nil {
 		return nil, err
 	}
+	waited := false
+	defer func() {
+		if !waited {
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+		}
+	}()
 	frames := int(p.segment.Seconds()*30) + 2
 	for i := 0; i < frames; i++ {
 		f, err := dec.Next(ctx)
@@ -264,6 +271,7 @@ func (s *Service) encodeSlate(ctx context.Context, c Channel, p slateProfile) (*
 		}
 	}
 	stdin.Close()
+	waited = true
 	if err := cmd.Wait(); err != nil {
 		return nil, fmt.Errorf("slate encode: %w: %s", err, stderr.String())
 	}

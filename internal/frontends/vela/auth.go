@@ -35,6 +35,10 @@ func (i *instance) viewerAvatar(r *http.Request, v *frontend.Viewer, token strin
 	if err != nil || secret == "" {
 		return nil
 	}
+	return avatarWire(img, secret)
+}
+
+func avatarWire(img frontend.Image, secret string) object {
 	return object{
 		"id":    hash(img.Path),
 		"kind":  frontend.ImagePerson,

@@ -30,10 +30,11 @@ func (e flagErr) Upstream() bool      { return e.upstr }
 
 // fakeStudio is an in-memory CollectionStudio.
 type fakeStudio struct {
-	specs     map[string]core.CollectionSpec
-	favorites map[string]bool
-	lastPrev  core.CollectionSpec
-	rebuild   func(context.Context, string) (*core.CollectionSpec, error)
+	specs      map[string]core.CollectionSpec
+	favorites  map[string]bool
+	lastPrev   core.CollectionSpec
+	previewErr func(context.Context) error
+	rebuild    func(context.Context, string) (*core.CollectionSpec, error)
 }
 
 func newFakeStudio() *fakeStudio {
@@ -102,6 +103,9 @@ func (f *fakeStudio) DeleteSpec(ctx context.Context, id string) error {
 
 func (f *fakeStudio) Preview(ctx context.Context, s core.CollectionSpec, n int) (*core.CollectionPreview, error) {
 	f.lastPrev = s
+	if f.previewErr != nil {
+		return nil, f.previewErr(ctx)
+	}
 	return &core.CollectionPreview{Total: 42, MatchedTotal: 168, TookMs: 7, Warnings: []string{"heads up"}, Items: []core.Title{
 		{Key: core.MovieKey(5), Type: core.TypeMovie, Title: "Five", Year: 1999, PosterPath: "/five.jpg", BackdropPath: "/bd.jpg",
 			Runtime: 95 * time.Minute, Rating: 7.86, VoteCount: 512, Popularity: 12.25, Genres: []string{"Drama"}},
@@ -244,6 +248,44 @@ func TestCollectionFavoriteAPI(t *testing.T) {
 			list.Collections[1].ID != "top-rated-movie" || list.Collections[1].Favorite != tc.want {
 			t.Fatalf("favorite list: %s", rec.Body)
 		}
+	}
+}
+
+func TestCollectionPreviewCancellation(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		err        error
+		disconnect bool
+		status     int
+	}{
+		{"client left", context.Canceled, true, 0},
+		{"service canceled", context.Canceled, false, http.StatusInternalServerError},
+		{"preview timeout", context.DeadlineExceeded, false, http.StatusGatewayTimeout},
+		{"other failure", errors.New("preview failed"), true, http.StatusInternalServerError},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, st, _ := studioHandler(t)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			st.previewErr = func(context.Context) error {
+				if tc.disconnect {
+					cancel()
+				}
+				return tc.err
+			}
+			r := authed(req(http.MethodPost, "/ether/api/collections/preview", `{"name":"P","sources":[{"kind":"catalog"}]}`))
+			rec := serve(h, r.WithContext(ctx))
+			if st.lastPrev.Name != "P" {
+				t.Fatal("preview was never called")
+			}
+			if tc.status == 0 {
+				if rec.Code >= 400 || rec.Body.Len() != 0 {
+					t.Fatalf("wrote error after disconnect: %d %s", rec.Code, rec.Body)
+				}
+			} else if rec.Code != tc.status {
+				t.Fatalf("got %d, want %d", rec.Code, tc.status)
+			}
+		})
 	}
 }
 

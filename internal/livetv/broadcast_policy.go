@@ -49,21 +49,34 @@ type broadcastPolicyRequest struct {
 // One indexed statement observes policy writes from every node and channel
 // edits. Parsing and decisions are reused for the life of the viewer session.
 func (s *Service) broadcastPolicyContext(ctx context.Context, ss *session, u *core.User) (context.Context, error) {
+	return s.readBroadcastPolicy(ctx, ss, u, false)
+}
+
+// A tune can arrive after a lineup edit commits but before the guide worker
+// publishes the new lineup. Read the one channel with its policy in the same
+// database snapshot so a tune neither fails on that gap nor uses stale rules.
+func (s *Service) readBroadcastPolicy(ctx context.Context, ss *session, u *core.User, opening bool) (context.Context, error) {
 	if cached, ok := ctx.Value(broadcastPolicyContextKey{}).(broadcastPolicyRequest); ok && cached.session == ss {
 		return ctx, nil
 	}
 	ss.mu.Lock()
 	ss.broadcastPolicyRead++
 	read := ss.broadcastPolicyRead
+	channelID := ss.info.Channel.ID
 	ss.mu.Unlock()
 	prevGroupRev, prevGroupIdx := s.getOwnerGroupCacheState()
 	var epoch int64
 	var raw, rawGroups string
-	err := s.o.DB.QueryRowContext(
-		ctx,
-		`SELECT generation,COALESCE((SELECT data FROM livetv_policies WHERE user_id=?),'{}'),CASE WHEN generation=? THEN '' ELSE COALESCE((SELECT data FROM livetv_owner_groups WHERE id=1),'[]') END FROM livetv_channel_epoch WHERE id=1`,
-		u.ID, prevGroupRev,
-	).Scan(&epoch, &raw, &rawGroups)
+	var rawChannel []byte
+	const policyColumns = `SELECT generation,COALESCE((SELECT data FROM livetv_policies WHERE user_id=?),'{}'),CASE WHEN generation=? THEN '' ELSE COALESCE((SELECT data FROM livetv_owner_groups WHERE id=1),'[]') END`
+	const epochRow = ` FROM livetv_channel_epoch WHERE id=1`
+	var err error
+	if opening {
+		err = s.o.DB.QueryRowContext(ctx, policyColumns+`,(SELECT data FROM livetv_channels WHERE id=?)`+epochRow,
+			u.ID, prevGroupRev, channelID).Scan(&epoch, &raw, &rawGroups, &rawChannel)
+	} else {
+		err = s.o.DB.QueryRowContext(ctx, policyColumns+epochRow, u.ID, prevGroupRev).Scan(&epoch, &raw, &rawGroups)
+	}
 	if err != nil {
 		return ctx, err
 	}
@@ -83,22 +96,26 @@ func (s *Service) broadcastPolicyContext(ctx context.Context, ss *session, u *co
 	defer ss.mu.Unlock()
 	cache := ss.broadcastPolicy
 	if cache.decisions == nil || cache.epoch != epoch || cache.revision != revision || cache.raw != raw || !reflect.DeepEqual(cache.user, *u) {
-		c := ss.info.Channel
-
-		// Channel saves/background refresh publish decoded records. An external
-		// edit waits for that refresh instead of decoding a recipe on this request.
+		var c Channel
 		s.chanSnap.mu.Lock()
-		if s.chanSnap.generation != epoch {
-			s.chanSnap.mu.Unlock()
-			s.wakeVirtualGuide()
-			return ctx, core.ErrNotAvailable
-		}
-		at, exists := s.chanSnap.byID[c.ID]
-		if exists {
+		current := s.chanSnap.generation == epoch
+		at, exists := s.chanSnap.byID[channelID]
+		if current && exists {
 			c = s.chanSnap.list[at]
 		}
 		s.chanSnap.mu.Unlock()
-		if !exists {
+		if !current {
+			s.wakeVirtualGuide()
+			if !opening {
+				return ctx, core.ErrNotAvailable
+			}
+			if len(rawChannel) == 0 {
+				return ctx, core.ErrNotFound
+			}
+			if err := json.Unmarshal(rawChannel, &c); err != nil {
+				return ctx, err
+			}
+		} else if !exists {
 			return ctx, core.ErrNotFound
 		}
 

@@ -246,6 +246,13 @@ func (a *BreakAnalyzer) runBreakCommand(ctx context.Context, args []string, spar
 	if err = cmd.Start(); err != nil {
 		return breakSignals{}, nil, 0, err
 	}
+	waited := false
+	defer func() {
+		if !waited {
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+		}
+	}()
 	var signals breakSignals
 	silenceStart := -1.0
 	rms := rmsRuns{start: -1}
@@ -280,6 +287,7 @@ func (a *BreakAnalyzer) runBreakCommand(ctx context.Context, args []string, spar
 	if scan.Err() != nil {
 		_ = cmd.Process.Kill()
 	}
+	waited = true
 	waitErr := cmd.Wait()
 	cost := time.Duration(0)
 	if cmd.ProcessState != nil {

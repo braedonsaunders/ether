@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -345,29 +346,31 @@ func TestStartupSubtitleWaitPointMatchesLateStart(t *testing.T) {
 }
 
 func TestStartupSubtitleWaitReturnsAtOnceWhenEarlyWorkDone(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	f := newStartupFixture(t, &startupSubtitleWorker{skip: true}, 5*time.Second)
-	revision := f.open(t, "done", nil)
-	if !f.b.StartPreferredSubtitle(ctx, f.access, "done", revision, time.Now()) {
-		t.Fatal("early start refused")
-	}
-	waitSignal(t, f.worker.exited, "early worker did not finish")
-	f.waitIdle(t)
-	f.startStream("done")
-	started := time.Now()
-	if _, ok := f.b.PreferredSubtitleAtStart(ctx, f.access, "done", revision); ok {
-		t.Fatal("track offered for a viewer that needs none")
-	}
-	if waited := time.Since(started); waited > time.Second {
-		t.Fatalf("wait point waited %s after the early work finished", waited)
-	}
-	if lookups, _, _ := f.worker.counts(); lookups != 1 {
-		t.Fatalf("lookups = %d, want 1 (no second worker)", lookups)
-	}
-	if logs := f.logs.String(); !strings.Contains(logs, "outcome=no_track") || !strings.Contains(logs, "early=true outcome=none") {
-		t.Fatalf("logs:\n%s", logs)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		f := newStartupFixture(t, &startupSubtitleWorker{skip: true}, 5*time.Second)
+		revision := f.open(t, "done", nil)
+		if !f.b.StartPreferredSubtitle(ctx, f.access, "done", revision, time.Now()) {
+			t.Fatal("early start refused")
+		}
+		waitSignal(t, f.worker.exited, "early worker did not finish")
+		f.waitIdle(t)
+		f.startStream("done")
+		started := time.Now()
+		if _, ok := f.b.PreferredSubtitleAtStart(ctx, f.access, "done", revision); ok {
+			t.Fatal("track offered for a viewer that needs none")
+		}
+		if waited := time.Since(started); waited > time.Second {
+			t.Fatalf("wait point waited %s after the early work finished", waited)
+		}
+		if lookups, _, _ := f.worker.counts(); lookups != 1 {
+			t.Fatalf("lookups = %d, want 1 (no second worker)", lookups)
+		}
+		if logs := f.logs.String(); !strings.Contains(logs, "outcome=no_track") || !strings.Contains(logs, "early=true outcome=none") {
+			t.Fatalf("logs:\n%s", logs)
+		}
+	})
 }
 
 func TestStartupSubtitleEarlyStartKeepsTheWaitBudget(t *testing.T) {

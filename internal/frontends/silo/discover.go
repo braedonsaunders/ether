@@ -122,7 +122,7 @@ func siloSectionType(row frontend.Row, library bool) string {
 	}
 	kind := map[frontend.RowPurpose]string{
 		frontend.RowContinue:         "continue_watching",
-		frontend.RowNextUp:           "returning_shows",
+		frontend.RowNextUp:           "next_up",
 		frontend.RowRecentlyReleased: "recently_added",
 		frontend.RowRecentlyAdded:    "recently_added",
 		frontend.RowRecommendation:   "recommended_for_you",
@@ -197,6 +197,7 @@ func (i *instance) sectionCards(r *http.Request, v *frontend.Viewer, credential 
 		}
 		overlays, batched = i.editionOverlays(r, v, keys)
 		artwork = i.sectionArtwork(r, v, credential, titles)
+		r = r.WithContext(i.host.WithReleaseSummaryPage(r.Context(), titles, i.host.BrowseClock()))
 	}
 	badges := make(map[frontend.RatingKey]string)
 	for _, entry := range row.Entries {

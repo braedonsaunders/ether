@@ -185,7 +185,7 @@ export function LanguageModelSettings({
                 id="speech-base-url"
                 aria-label={t("Speech-to-text endpoint")}
                 value={value.speechBaseUrl ?? ""}
-                placeholder="http://192.168.68.85:1234/v1"
+                placeholder="http://192.168.1.50:1234/v1"
                 onChange={(e) => set({ speechBaseUrl: e.currentTarget.value })}
                 spellCheck={false}
               />

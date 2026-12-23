@@ -15,8 +15,9 @@ import (
 
 type releaseClient struct {
 	TMDB
-	details map[int64]*tmdb.MovieDetails
-	calls   int
+	details   map[int64]*tmdb.MovieDetails
+	searchIDs []int64
+	calls     int
 }
 
 func (f *releaseClient) MovieDetails(_ context.Context, id int64) (*tmdb.MovieDetails, error) {
@@ -30,7 +31,11 @@ func (f *releaseClient) MovieDetailsFresh(ctx context.Context, id int64) (*tmdb.
 	return f.MovieDetails(ctx, id)
 }
 func (f *releaseClient) SearchMovies(_ context.Context, _ string, _ int) (*tmdb.Paged[tmdb.Movie], error) {
-	return &tmdb.Paged[tmdb.Movie]{Results: []tmdb.Movie{f.details[1].Movie, f.details[3].Movie}}, nil
+	result := &tmdb.Paged[tmdb.Movie]{}
+	for _, id := range f.searchIDs {
+		result.Results = append(result.Results, f.details[id].Movie)
+	}
+	return result, nil
 }
 func (f *releaseClient) MovieList(_ context.Context, _ string, _ int) (*tmdb.Paged[tmdb.Movie], error) {
 	return &tmdb.Paged[tmdb.Movie]{Results: []tmdb.Movie{f.details[1].Movie, f.details[3].Movie}, TotalPages: 1}, nil
@@ -54,7 +59,7 @@ func TestHomeReleaseGateBackfillAndCorrections(t *testing.T) {
 	}
 	defer db.Close()
 	now := time.Date(2025, 4, 1, 12, 0, 0, 0, time.UTC)
-	client := &releaseClient{details: map[int64]*tmdb.MovieDetails{
+	client := &releaseClient{searchIDs: []int64{1, 3}, details: map[int64]*tmdb.MovieDetails{
 		1: releaseDetail(t, `{"id":1,"title":"A","release_date":"2025-01-01","release_dates":{"results":[{"iso_3166_1":"US","release_dates":[{"type":5,"release_date":"2025-07-01T00:00:00Z"}]},{"iso_3166_1":"CA","release_dates":[{"type":4,"release_date":"2025-04-01T00:00:00Z"}]}]}}`),
 		2: releaseDetail(t, `{"id":2,"title":"B","release_date":"2025-01-01","release_dates":{"results":[]}}`),
 		3: releaseDetail(t, `{"id":3,"title":"C","release_date":"2025-01-01","release_dates":{"results":[{"iso_3166_1":"US","release_dates":[{"type":4,"release_date":"2025-05-01T00:00:00Z"}]}]}}`),
@@ -259,7 +264,9 @@ func TestHomeReleaseOffsetDaysAcrossCatalogAndSearch(t *testing.T) {
 	// Movie 2: no digital date, cinema release 90 days before now (< 120d fallback).
 	// Movie 3: digital release 2026-10-20 (7 days before now), cinema > 200 days before now.
 	// Movie 4: no digital date, cinema release 150 days before now (> 120d fallback).
-	client := &releaseClient{details: map[int64]*tmdb.MovieDetails{
+	// The provider result for "Odyssey" contains only that title. Whether
+	// the parallel provider read finishes cannot introduce unrelated hits.
+	client := &releaseClient{searchIDs: []int64{1}, details: map[int64]*tmdb.MovieDetails{
 		1: releaseDetail(t, `{"id":1,"title":"Odyssey","release_date":"2026-09-01","release_dates":{"results":[{"iso_3166_1":"US","release_dates":[{"type":4,"release_date":"2026-11-17T00:00:00Z"}]}]}}`),
 		2: releaseDetail(t, `{"id":2,"title":"RecentCinema","release_date":"2026-07-29","release_dates":{"results":[]}}`),
 		3: releaseDetail(t, `{"id":3,"title":"RecentDigital","release_date":"2026-03-01","release_dates":{"results":[{"iso_3166_1":"US","release_dates":[{"type":5,"release_date":"2026-10-20T00:00:00Z"}]}]}}`),
@@ -269,6 +276,7 @@ func TestHomeReleaseOffsetDaysAcrossCatalogAndSearch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer c.Close()
 	for id, rel := range map[int64]string{1: "2026-09-01", 2: "2026-07-29", 3: "2026-03-01", 4: "2026-05-01"} {
 		dt, _ := time.Parse("2006-01-02", rel)
 		if err := c.UpsertTitle(ctx, core.Title{

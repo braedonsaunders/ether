@@ -6,6 +6,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/braedonsaunders/ether/internal/artwork/selection"
 	"github.com/braedonsaunders/ether/internal/contentrating"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/releaseparse"
@@ -32,10 +33,6 @@ func foldedSortTitleForRow(title, stored string) string {
 // FoldSortTitle normalizes an explicit sort title to lowercase with Latin
 // diacritics and ligatures folded to base ASCII letters and numeric collation.
 func FoldSortTitle(s string) string {
-	return core.FoldSortTitle(s)
-}
-
-func foldSortTitle(s string) string {
 	return core.FoldSortTitle(s)
 }
 
@@ -135,6 +132,13 @@ func logoPath(img *tmdb.Images) string {
 		}
 	}
 	return img.Logos[0].FilePath
+}
+
+func titledBackdropPath(serverLang string, img *tmdb.Images) (string, string) {
+	if img == nil {
+		return "", ""
+	}
+	return selection.PickTitledLandscape(selection.EffectiveLocale(serverLang, ""), img, core.ValidArtworkPath)
 }
 
 func creditsToPeople(cr *tmdb.Credits) (cast, directors, writers, crew []core.Person) {
@@ -267,6 +271,8 @@ const (
 // by years, even when TMDB uses the cinema date as its primary date.
 func applyMovieYear(t *core.Title, primary time.Time, dates *tmdb.ReleaseDates) {
 	t.PrimaryReleased = primary
+	t.FirstPublicScreening = earliestDatedRelease(dates, 1, 2, 3, 4)
+	t.HomeVideoReleased = earliestDatedRelease(dates, 4, 5)
 	date, source := primary, yearSourcePrimary
 	if date.IsZero() {
 		date, source = earliestDatedRelease(dates, 1), yearSourcePremiere
@@ -298,6 +304,11 @@ func (c *Catalog) movieDetailsToTitle(ctx context.Context, d *tmdb.MovieDetails)
 	t.Tagline = d.Tagline
 	t.SummaryLanguage, t.TaglineLanguage = d.Translations.DescriptionLanguages(t.Summary, t.Tagline)
 	t.Status = d.Status
+	t.PosterBrand = &core.PosterBrand{}
+	if len(d.ProductionCompany) > 0 {
+		brand := d.ProductionCompany[0]
+		t.PosterBrand = posterBrand(brand.ID, brand.Name, brand.LogoPath)
+	}
 	if d.Runtime > 0 {
 		t.Runtime = time.Duration(d.Runtime) * time.Minute
 	}
@@ -312,6 +323,7 @@ func (c *Catalog) movieDetailsToTitle(ctx context.Context, d *tmdb.MovieDetails)
 	t.Countries = countryNames(d.ProductionCountry)
 	t.Cast, t.Directors, t.Writers, t.Crew = creditsToPeople(d.Credits)
 	t.LogoPath = logoPath(d.Images)
+	t.TitledBackdropPath, t.TitledBackdropLanguage = titledBackdropPath(c.config().Language, d.Images)
 	if d.BelongsTo != nil {
 		t.CollectionID = d.BelongsTo.ID
 		t.CollectionName = d.BelongsTo.Name
@@ -351,6 +363,11 @@ func (c *Catalog) tvDetailsToTitle(ctx context.Context, d *tmdb.TVDetails) core.
 	t.Tagline = d.Tagline
 	t.SummaryLanguage, t.TaglineLanguage = d.Translations.DescriptionLanguages(t.Summary, t.Tagline)
 	t.Status = d.Status
+	t.PosterBrand = &core.PosterBrand{}
+	if len(d.Networks) > 0 {
+		brand := d.Networks[0]
+		t.PosterBrand = posterBrand(brand.ID, brand.Name, brand.LogoPath)
+	}
 	t.LastAirDate = tmdb.ParseDate(d.LastAirDate)
 	if len(d.EpisodeRunTime) > 0 && d.EpisodeRunTime[0] > 0 {
 		t.Runtime = time.Duration(d.EpisodeRunTime[0]) * time.Minute
@@ -359,6 +376,7 @@ func (c *Catalog) tvDetailsToTitle(ctx context.Context, d *tmdb.TVDetails) core.
 		t.IDs.IMDB = d.ExternalIDs.IMDBID
 		t.IDs.TVDB = d.ExternalIDs.TVDBID
 	}
+	c.rememberNetworkArtwork(ctx, d.Networks)
 	t.Studios = companies(d.ProductionCompany)
 	for _, n := range d.Networks {
 		if n.Name == "" {
@@ -404,6 +422,7 @@ func (c *Catalog) tvDetailsToTitle(ctx context.Context, d *tmdb.TVDetails) core.
 		t.Crew = creators
 	}
 	t.LogoPath = logoPath(d.Images)
+	t.TitledBackdropPath, t.TitledBackdropLanguage = titledBackdropPath(c.config().Language, d.Images)
 	t.ChildCount = d.NumberOfSeasons
 	t.LeafCount = d.NumberOfEpisodes
 	certs := tvCertifications(d.ContentRatings)

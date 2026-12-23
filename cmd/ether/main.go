@@ -40,7 +40,7 @@ func main() {
 		return
 	}
 	if len(os.Args) > 1 && os.Args[1] == "version" {
-		fmt.Printf("ether %s (%s, %s)\n", updater.Version, updater.Commit, updater.Date)
+		fmt.Printf("ether %s (commit %s, commit date %s)\n", updater.Version, updater.Commit, updater.Date)
 		return
 	}
 
@@ -129,8 +129,8 @@ func logLevelFor(flagLevel, dataDir string) slog.Level {
 	level := slog.LevelInfo
 	if flagLevel != "" {
 		_ = level.UnmarshalText([]byte(strings.ToUpper(flagLevel)))
-	} else if envLevel := strings.TrimSpace(os.Getenv("ETHER_LOG_LEVEL")); envLevel != "" {
-		_ = level.UnmarshalText([]byte(strings.ToUpper(envLevel)))
+	} else if envLevel, set := config.EnvLogLevel(); set {
+		level = envLevel
 	} else if cfg, err := config.Read(dataDir); err == nil {
 		_ = level.UnmarshalText([]byte(strings.ToUpper(cfg.Server.LogLevel)))
 	}

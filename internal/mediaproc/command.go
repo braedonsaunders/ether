@@ -23,6 +23,7 @@ type Cmd struct {
 	cancel  context.CancelFunc
 	mu      sync.Mutex
 	cleanup func()
+	wait    func() error
 }
 
 func CommandContext(parent context.Context, timeout time.Duration, name string, args ...string) *Cmd {
@@ -60,10 +61,30 @@ func (c *Cmd) Start() error {
 		return err
 	}
 	c.cleanup = cleanup
+	c.wait = sync.OnceValue(c.waitProcess)
 	c.mu.Unlock()
 	return nil
 }
+
+// Wait reports the exit of a successfully started command.
 func (c *Cmd) Wait() error {
+	if c.wait == nil {
+		return fmt.Errorf("media tool was not started")
+	}
+	return c.wait()
+}
+
+// Abort kills and reaps an unfinished streaming command. Defer it after Start
+// to cover early returns and panics while consuming a pipe.
+func (c *Cmd) Abort() {
+	if c.wait == nil {
+		return
+	}
+	c.cancel()
+	_ = c.Wait()
+}
+
+func (c *Cmd) waitProcess() error {
 	err := c.Cmd.Wait()
 	c.mu.Lock()
 	Stop(c.Cmd)

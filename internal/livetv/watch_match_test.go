@@ -109,11 +109,7 @@ func TestWatchTimeIndexQueryPlanUsesIndex(t *testing.T) {
 
 func TestWatchCandidatesWindowVisibilityAndStremioEventChannel(t *testing.T) {
 	ctx := context.Background()
-	db, err := store.Open(context.Background(), t.TempDir())
-	if err != nil {
-		t.Fatalf("store.Open: %v", err)
-	}
-	defer db.Close()
+	db := store.OpenTest(t)
 
 	now := time.Date(2026, 11, 22, 18, 0, 0, 0, time.UTC)
 	svc, err := New(Options{DB: db, Now: func() time.Time { return now }})
@@ -131,6 +127,7 @@ func TestWatchCandidatesWindowVisibilityAndStremioEventChannel(t *testing.T) {
 		if _, err := db.ExecContext(ctx, `INSERT INTO livetv_channels(id, data) VALUES(?, ?)`, c.ID, string(b)); err != nil {
 			t.Fatalf("insert channel %s: %v", c.ID, err)
 		}
+		svc.enabled(ctx) // direct SQL: read channel existence as a commit would
 	}
 	saveProg := func(srcID, guideID string, p Programme) {
 		t.Helper()
@@ -290,11 +287,7 @@ func TestWatchCandidatesWindowVisibilityAndStremioEventChannel(t *testing.T) {
 
 func TestWatchCandidatesHealthSignalsAndRevisionInvalidation(t *testing.T) {
 	ctx := context.Background()
-	db, err := store.Open(ctx, t.TempDir())
-	if err != nil {
-		t.Fatalf("store.Open: %v", err)
-	}
-	defer db.Close()
+	db := store.OpenTest(t)
 
 	baseNow := time.Date(2026, 11, 22, 18, 0, 0, 0, time.UTC)
 	var clockNano atomic.Int64
@@ -328,6 +321,7 @@ func TestWatchCandidatesHealthSignalsAndRevisionInvalidation(t *testing.T) {
 		if _, err := db.ExecContext(ctx, `INSERT INTO livetv_channels(id, data) VALUES(?, ?)`, c.ID, string(b)); err != nil {
 			t.Fatalf("insert channel %s: %v", c.ID, err)
 		}
+		svc.enabled(ctx) // direct SQL: read channel existence as a commit would
 	}
 	saveProg := func(srcID, guideID string, p Programme) {
 		t.Helper()

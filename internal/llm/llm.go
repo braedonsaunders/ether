@@ -803,14 +803,6 @@ func parseRows(content string, allowPlainText bool) []ThemedRow {
 	return asShelf(row.Titles)
 }
 
-// ParseTitlesLinesOnly extracts refs from plain text replies.
-func ParseTitlesLinesOnly(content string) []TitleRef {
-	if extractJSON(content) != "" {
-		return nil
-	}
-	return parseTitleLines(content, false)
-}
-
 func parseTitleLines(content string, skipJSONLines bool) []TitleRef {
 	var out []TitleRef
 	for _, line := range strings.Split(content, "\n") {

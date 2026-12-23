@@ -64,6 +64,8 @@ func TestGuideIndexedScale(t *testing.T) {
 	if err = tx.Commit(); err != nil {
 		t.Fatal(err)
 	}
+	// Direct SQL bypasses the lineup commit path; read channel existence as a commit would.
+	s.enabled(ctx)
 	// Cache warmup is not part of the request's programme read cost.
 	if _, err = s.Channels(ctx); err != nil {
 		t.Fatal(err)

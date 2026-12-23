@@ -176,6 +176,11 @@ func TestIPTVSlowProbeStartupBudget(t *testing.T) {
 
 			synctest.Test(t, func(t *testing.T) {
 				client := &http.Client{Transport: lifecycleTransport(func(r *http.Request) (*http.Response, error) {
+					if steady {
+						// Leave less than the codec sample time in the original
+						// seven-second window without timing out the prefix.
+						time.Sleep(3 * time.Second)
+					}
 					h := make(http.Header)
 					h.Set("Content-Type", "application/vnd.apple.mpegurl")
 					return &http.Response{

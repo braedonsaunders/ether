@@ -88,7 +88,7 @@ export function GuideChannelSearch({
           {t("No guide channels match. Add an XMLTV guide source to bring in more listings.")}
         </p>
       ) : null}
-      <ul className="max-h-72 space-y-0.5 overflow-y-auto" aria-label={t("Guide channels")}>
+      <ul className="space-y-0.5 md:max-h-72 md:overflow-y-auto" aria-label={t("Guide channels")}>
         {(items ?? []).map((g) => (
           <li key={`${g.sourceId}/${g.guideId}`}>
             <button
@@ -674,7 +674,7 @@ export function GuideWorkbench({
               {t("Select all")}
             </label>
           ) : null}
-          <ul className="max-h-80 min-w-0 space-y-1 overflow-x-hidden overflow-y-auto">
+          <ul className="min-w-0 space-y-1 overflow-x-hidden md:max-h-80 md:overflow-y-auto">
             {proposals.map((p) => {
               const c = byId.get(p.channelId);
               const on = accepted.has(p.channelId);

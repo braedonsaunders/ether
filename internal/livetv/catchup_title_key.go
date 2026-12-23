@@ -40,7 +40,10 @@ func init() {
 		return backfillCatchUpTitleKeys(ctx, tx)
 	})
 	// A dump from before livetv 30 restores its guide rows without keys.
-	store.RegisterRestore("livetv_title_keys", func(context.Context, *sql.Tx) (func(context.Context, *sql.Tx) error, error) {
+	store.RegisterRestore("livetv_title_keys", func(ctx context.Context, _ *sql.Tx) (func(context.Context, *sql.Tx) error, error) {
+		if store.RestoreSourceVersion(ctx, "livetv") >= 30 {
+			return nil, nil
+		}
 		return backfillCatchUpTitleKeys, nil
 	})
 }
@@ -164,7 +167,7 @@ const (
 // catchUpGroupAiringsSQL is the airing lookup for one title filter (with its
 // start bounds) and the optional guide channel filter.
 func catchUpGroupAiringsSQL(filter, guideFilter string) string {
-	return `SELECT source_id, channel_id, data FROM livetv_programmes
+	return `SELECT source_id, channel_id, data FROM livetv_active_programmes
 			WHERE ` + filter + guideFilter + ` AND end_ms<=? AND end_ms>start_ms`
 }
 
@@ -174,6 +177,38 @@ func catchUpGroupAiringsSQL(filter, guideFilter string) string {
 // the whole window, so its cost follows the groups asked for. view is the
 // viewer's catch-up view when the caller already read it, or nil.
 func (h liveTVHost) catchUpGroupAirings(ctx context.Context, u *core.User, view *catchUpView, groups []string) (map[string][]Programme, error) {
+	now := h.s.clockNow()
+	return h.catchUpGroupAiringsIn(ctx, u, view, groups, time.Time{}, now.Add(time.Millisecond), now)
+}
+
+// newestCatchUpAiring finds the newest airing of one show or season the viewer
+// may play. It looks back in growing windows: a show that is always on is in
+// the first, and one that is not has few rows in any.
+func (h liveTVHost) newestCatchUpAiring(ctx context.Context, u *core.User, id string) (Programme, bool, error) {
+	ctx, view, err := h.catchUpViewOf(ctx, u)
+	if err != nil || view == nil {
+		return Programme{}, false, err
+	}
+	now := h.s.clockNow()
+	earliest := now.Add(-time.Duration(view.maxDays) * 24 * time.Hour)
+	until := now.Add(time.Millisecond)
+	for back := 6 * time.Hour; until.After(earliest); back *= 4 {
+		from := until.Add(-back)
+		airings, err := h.catchUpGroupAiringsIn(ctx, u, view, []string{id}, from, until, now)
+		if err != nil {
+			return Programme{}, false, err
+		}
+		if found := airings[id]; len(found) > 0 {
+			return found[0], true, nil
+		}
+		until = from
+	}
+	return Programme{}, false, nil
+}
+
+// catchUpGroupAiringsIn is catchUpGroupAirings for the airings that start in
+// a part of the archive window, from inclusive.
+func (h liveTVHost) catchUpGroupAiringsIn(ctx context.Context, u *core.User, view *catchUpView, groups []string, from, until, now time.Time) (map[string][]Programme, error) {
 	whole := make(map[string][]string)  // title key -> group ids
 	prefix := make(map[string][]string) // GUID key prefix -> group ids
 	seen := make(map[string]bool, len(groups))
@@ -210,8 +245,10 @@ func (h liveTVHost) catchUpGroupAirings(ctx context.Context, u *core.User, view 
 			byID[ch.ID] = ch
 		}
 	}
-	now := h.s.clockNow()
 	earliest := now.Add(-time.Duration(maxDays) * 24 * time.Hour).UnixMilli()
+	if !from.IsZero() {
+		earliest = max(earliest, from.UnixMilli())
+	}
 	// Only archive channels' rows are wanted. Filtered in SQL, other
 	// channels' airings of a common title are not read out; the expressions
 	// keep both engines on the title index rather than a per-channel window
@@ -245,7 +282,7 @@ func (h liveTVHost) catchUpGroupAirings(ctx context.Context, u *core.User, view 
 	}
 	var found []Programme
 	for i, filter := range filters {
-		args := append(filterArgs[i], earliest, now.Add(time.Millisecond).UnixMilli())
+		args := append(filterArgs[i], earliest, until.UnixMilli())
 		args = append(append(args, guideArgs...), now.UnixMilli())
 		rows, err := h.s.o.DB.QueryContext(ctx, catchUpGroupAiringsSQL(filter, guideFilter), args...)
 		if err != nil {

@@ -47,7 +47,7 @@ export function TitlePicker({
       {show ? (
         <div className="flex flex-wrap items-end gap-3" role="group" aria-label={t("Episode")}>
           <p className="w-full text-sm font-medium text-fg">{show.title}</p>
-          <Field label={t("Season")} htmlFor={`${id}-season`} className="w-48">
+          <Field label={t("Season")} htmlFor={`${id}-season`} className="w-full sm:w-48">
             <Select
               id={`${id}-season`}
               aria-label={t("Season")}
@@ -63,7 +63,11 @@ export function TitlePicker({
               ))}
             </Select>
           </Field>
-          <Field label={t("Episode")} htmlFor={`${id}-episode`} className="min-w-64 flex-1">
+          <Field
+            label={t("Episode")}
+            htmlFor={`${id}-episode`}
+            className="w-full sm:w-auto sm:min-w-64 sm:flex-1"
+          >
             <Select
               id={`${id}-episode`}
               aria-label={t("Episode")}

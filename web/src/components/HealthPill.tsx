@@ -1,4 +1,5 @@
-import { Drawer, cn } from "@braedonsaunders/appkit-ui";
+import { cn } from "@braedonsaunders/appkit-ui";
+import { Drawer } from "./Drawer";
 import { ChevronRight } from "lucide-react";
 import { useState } from "react";
 import { Link } from "react-router-dom";
@@ -10,13 +11,15 @@ import {
   type HealthItem,
   type HealthLevel,
 } from "../lib/health";
+import { canReadProblems, useProblemCounts } from "../lib/problems";
 import { Meter } from "./charts";
-import { LEVEL_LABEL, LevelBadge, StatusDot } from "./status";
+import { LEVEL_LABEL, LevelBadge, StatusDot, UpgradeStepLine } from "./status";
 
 /** The one-line answer to "is everything working?", and how loud to say it. */
 export interface HealthVerdict {
   level: HealthLevel;
   label: string;
+  openProblems?: number;
   /** A sentence for the detail drawer when the label alone is not enough. */
   hint?: string;
 }
@@ -27,8 +30,7 @@ export function healthProblems(items: HealthItem[]): HealthItem[] {
 }
 
 /**
- * One verdict for a set of health items. The console header and the Overview
- * both show it, so they can never disagree.
+ * The verdict for the live health checks.
  */
 export function healthVerdict(
   items: HealthItem[],
@@ -72,14 +74,24 @@ export function healthVerdict(
   return { level: "ok", label: hasExemptDiagnostic(items) ? t("Operational") : t("All healthy") };
 }
 
-/** The verdict for this server, from the dashboard every page already holds. */
-export function useServerVerdict(): HealthVerdict {
+/** Combine live checks with recorded problems the viewer can read. */
+export function useServerVerdict({ prioritizeOpenProblems = false } = {}): HealthVerdict {
   const { health, dashboard, dashboardError, boot } = useApp();
-  return healthVerdict(health, {
+  const counts = useProblemCounts(canReadProblems(boot.admins));
+  const verdict = healthVerdict(health, {
     settingUp: !boot.setupComplete,
     failed: Boolean(dashboardError),
     pending: !dashboard,
   });
+  const open = counts?.open ?? 0;
+  if (open && (prioritizeOpenProblems || verdict.level === "ok")) {
+    return {
+      level: "warn",
+      label: tn(open, "{count} problem", "{count} problems"),
+      openProblems: open,
+    };
+  }
+  return verdict;
 }
 
 /**
@@ -169,6 +181,11 @@ export function HealthDrawer({
         <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
           <LevelBadge level={verdict.level} label={verdict.label} />
           {verdict.hint ? <p className="text-sm text-fg-muted">{verdict.hint}</p> : null}
+          {verdict.openProblems ? (
+            <Link to="/problems" onClick={follow} className="text-sm text-primary underline">
+              {t("Problems")}
+            </Link>
+          ) : null}
         </div>
         {group(t("Needs attention"), problems, true)}
         {group(t("To set up"), setupGaps)}
@@ -179,8 +196,10 @@ export function HealthDrawer({
 }
 
 function HealthDetail({ h, fix, onFollow }: { h: HealthItem; fix: boolean; onFollow: () => void }) {
+  const statusText = h.statusLabel ?? LEVEL_LABEL[h.level];
+  const summary = h.summary && h.summary !== statusText ? h.summary : "";
   // Some items repeat their summary or note as a detail line; say it once.
-  const details = h.details.filter((line) => line !== h.summary && line !== h.note);
+  const details = h.details.filter((line) => line !== summary && line !== h.note);
   return (
     <li>
       <Link
@@ -194,7 +213,10 @@ function HealthDetail({ h, fix, onFollow }: { h: HealthItem; fix: boolean; onFol
             {h.label}
             <LevelBadge level={h.level} label={h.statusLabel} />
           </span>
-          <span className="block text-pretty text-sm text-fg-muted">{h.summary}</span>
+          {summary ? (
+            <span className="block text-pretty text-sm text-fg-muted">{summary}</span>
+          ) : null}
+          {h.step ? <UpgradeStepLine step={h.step} className="mt-1" /> : null}
           {h.fill !== undefined ? (
             <span className="mt-1.5 block max-w-xs">
               <Meter

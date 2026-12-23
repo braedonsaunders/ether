@@ -478,7 +478,7 @@ func pruneCatchUpWatch(ctx context.Context, tx *sql.Tx, sourceID string, now tim
 		args []any
 	}{
 		{`DELETE FROM livetv_catchup_watch WHERE guide_source=? AND NOT EXISTS (SELECT 1 FROM livetv_programmes p
-			WHERE p.source_id=livetv_catchup_watch.guide_source AND p.channel_id=livetv_catchup_watch.guide_id AND p.start_ms=livetv_catchup_watch.start_ms)`, []any{sourceID}},
+			WHERE p.source_id=` + guideStorageFor("livetv_catchup_watch.guide_source") + ` AND p.channel_id=livetv_catchup_watch.guide_id AND p.start_ms=livetv_catchup_watch.start_ms)`, []any{sourceID}},
 		{`DELETE FROM livetv_catchup_watch WHERE start_ms<?`, []any{now.Add(-catchUpWatchMaxAge).UnixMilli()}},
 	} {
 		res, err := tx.ExecContext(ctx, q.sql, q.args...)
@@ -492,4 +492,86 @@ func pruneCatchUpWatch(ctx context.Context, tx *sql.Tx, sourceID string, now tim
 		n += m
 	}
 	return n, nil
+}
+
+// pruneImportedCatchUpWatch uses separate, bounded PostgreSQL transactions
+// for source orphans and globally expired state.
+func pruneImportedCatchUpWatch(ctx context.Context, write guideImportWriter, sourceID string, now time.Time, batch int) error {
+	for _, q := range []struct {
+		where string
+		arg   any
+	}{
+		{`guide_source=? AND NOT EXISTS (SELECT 1 FROM livetv_programmes p
+			WHERE p.source_id=` + guideStorageFor("w.guide_source") + ` AND p.channel_id=w.guide_id AND p.start_ms=w.start_ms)`, sourceID},
+		{`start_ms<?`, now.Add(-catchUpWatchMaxAge).UnixMilli()},
+	} {
+		for {
+			var deleted int64
+			if err := write(func(tx *sql.Tx) error {
+				res, err := tx.ExecContext(ctx, `DELETE FROM livetv_catchup_watch WHERE (user_id, programme_id) IN
+					(SELECT user_id, programme_id FROM livetv_catchup_watch w WHERE `+q.where+` LIMIT ?)`, q.arg, batch)
+				if err != nil {
+					return err
+				}
+				deleted, err = res.RowsAffected()
+				return err
+			}); err != nil {
+				return err
+			}
+			if deleted < int64(batch) {
+				break
+			}
+		}
+	}
+	return nil
+}
+
+// pruneSQLiteCatchUpWatch reads candidate keys without taking the writer.
+// Each deletion rechecks the guide at the write snapshot.
+func (s *Service) pruneSQLiteCatchUpWatch(ctx context.Context, source string, now time.Time) error {
+	cutoff := now.Add(-catchUpWatchMaxAge).UnixMilli()
+	for _, where := range []struct {
+		predicate string
+		args      []any
+	}{
+		{"start_ms<?", []any{cutoff}},
+		{`guide_source=? AND NOT EXISTS (
+			SELECT 1 FROM livetv_programmes p WHERE p.source_id=` + guideStorageFor("w.guide_source") + ` AND p.channel_id=w.guide_id AND p.start_ms=w.start_ms)`,
+			[]any{source}},
+	} {
+		var pace guideImportPace
+		for {
+			limit := pace.rows()
+			args := append(slices.Clone(where.args), limit)
+			rows, err := s.o.DB.QueryContext(ctx, `SELECT rowid FROM livetv_catchup_watch w WHERE `+where.predicate+` LIMIT ?`, args...)
+			if err != nil {
+				return err
+			}
+			var ids []any
+			for rows.Next() {
+				var id int64
+				if err := rows.Scan(&id); err != nil {
+					rows.Close()
+					return err
+				}
+				ids = append(ids, id)
+			}
+			rows.Close()
+			if err := rows.Err(); err != nil {
+				return err
+			}
+			if len(ids) == 0 {
+				break
+			}
+			marks := strings.TrimSuffix(strings.Repeat("?,", len(ids)), ",")
+			if _, err := pace.exec(ctx, s.o.DB, len(ids), `DELETE FROM livetv_catchup_watch AS w WHERE rowid IN (`+marks+`) AND `+where.predicate,
+				append(ids, where.args...)...); err != nil {
+				return err
+			}
+			if len(ids) < limit {
+				break
+			}
+		}
+	}
+	return nil
 }

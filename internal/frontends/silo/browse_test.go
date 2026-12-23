@@ -82,8 +82,30 @@ func TestHomeNextUpReportsActualSource(t *testing.T) {
 	r.Header.Set("Authorization", "Bearer grant")
 	w := httptest.NewRecorder()
 	inst.Handler().ServeHTTP(w, r)
-	if w.Code != 200 || !strings.Contains(w.Body.String(), `"item_source":"next_up"`) {
-		t.Fatalf("next-up source: %d %s", w.Code, w.Body.String())
+	if w.Code != 200 {
+		t.Fatalf("next-up response: %d %s", w.Code, w.Body.String())
+	}
+	var body struct {
+		Sections []struct {
+			ID          string `json:"id"`
+			SectionType string `json:"section_type"`
+			Items       []struct {
+				ItemSource string `json:"item_source"`
+			} `json:"items"`
+		} `json:"sections"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+		t.Fatalf("decode next-up response: %v", err)
+	}
+	if len(body.Sections) != 1 || body.Sections[0].ID != "next" {
+		t.Fatalf("expected the next-up section: %s", w.Body.String())
+	}
+	section := body.Sections[0]
+	if section.SectionType != "next_up" {
+		t.Errorf("next-up section type = %q, want next_up", section.SectionType)
+	}
+	if len(section.Items) != 1 || section.Items[0].ItemSource != "next_up" {
+		t.Errorf("expected a next-up item with source next_up: %s", w.Body.String())
 	}
 }
 

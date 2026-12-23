@@ -163,6 +163,11 @@ func (s *playSession) updateServerHandoff() {
 
 // Adapt via the same generation-advancing handoff as an explicit switch.
 func (i *instance) adaptDirectPlayback(w http.ResponseWriter, r *http.Request, v *frontend.Viewer, s *playSession, playerFailed bool) (adapted, current bool) {
+	if !playerFailed {
+		if adapted, current := i.adaptHLSCopy(w, r, v, s); adapted || !current {
+			return adapted, current
+		}
+	}
 	d := &s.directDelivery
 	now := time.Now()
 	if (d.buffering.IsZero() && !playerFailed) || now.Sub(d.attempted) < 2*directBufferingWindow || s.commandActive {
@@ -205,7 +210,7 @@ func (i *instance) adaptDirectPlayback(w http.ResponseWriter, r *http.Request, v
 	s.commandActive = true
 	defer func() { s.commandActive = false }()
 	d.attempted = now
-	ok, err := i.switchPlaybackPath(w, r, v, s, path, s.position, 0, true, playerFailed)
+	ok, err := i.switchPlaybackPath(w, r, v, s, path, s.position, 0, true, playerFailed, nil)
 	if err != nil {
 		d.failed = true
 		return false, true

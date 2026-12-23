@@ -85,6 +85,15 @@ func TestStoreRulesAndPlanner(t *testing.T) {
 	if err != nil || len(left) != 1 || left[0].ID != running.ID {
 		t.Fatalf("after delete = %+v, %v", left, err)
 	}
+	if owner, err := st.RemovedOwner(ctx, "rule", rule.ID); err != nil || owner != rule.UserID {
+		t.Fatalf("removed rule owner = %d, %v", owner, err)
+	}
+	if owner, err := st.RemovedOwner(ctx, "job", jobs[0].ID); err != nil || owner != jobs[0].UserID {
+		t.Fatalf("removed job owner = %d, %v", owner, err)
+	}
+	if _, err := st.RemovedOwner(ctx, "job", running.ID); !errors.Is(err, core.ErrNotFound) {
+		t.Fatalf("active job was marked removed: %v", err)
+	}
 }
 
 func TestStoreScheduleOnceAndGuideErrors(t *testing.T) {

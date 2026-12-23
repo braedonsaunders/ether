@@ -39,7 +39,7 @@ func (s *Service) SearchEvidenceCandidate(ctx context.Context, t *core.Title, re
 	}
 	defer e.Close()
 	req, _, env := e.request(t)
-	search := s.withAnimeNames(s.numberedRequest(ctx, s.cachedSearchRequest(t), true), t)
+	search := s.withAnimeNames(ctx, s.numberedRequest(ctx, s.cachedSearchRequest(t), true), t)
 	for i, release := range releases {
 		if ctx.Err() != nil {
 			break
@@ -68,7 +68,7 @@ func (s *Service) feedEvaluationForProfile(ctx context.Context, media string, p 
 	if err != nil {
 		return nil, err
 	}
-	e := &feedEvaluation{s: s, media: normalizeMedia(media), profile: p, env: rankEnv{policy: policy, exclude: map[string]bool{}, rcfg: s.resolverCfg(), lang: s.catalogLanguage()}}
+	e := &feedEvaluation{s: s, media: normalizeMedia(media), profile: p, env: rankEnv{policy: policy, rcfg: s.resolverCfg(), lang: s.catalogLanguage()}}
 	if usesPluginRanking(p) {
 		e.env.hot = s.rankingSession(ctx, feedClient)
 	}
@@ -245,6 +245,11 @@ func (e *feedEvaluation) judge(ctx context.Context, t *core.Title, r core.Releas
 func (e *feedEvaluation) judgeWith(ctx context.Context, req core.ResolveRequest, sreq core.SearchRequest, env rankEnv, r core.Release) (core.Release, string, error) {
 	if reason := packEvidenceReason(r, sreq); reason != "" {
 		return r, reason, nil
+	}
+	// The evaluation may be reused under another context, so the kind is
+	// recorded where each release is judged.
+	if env.hot == nil && usesPluginRanking(e.profile) {
+		notePluginRankingUnavailable(ctx)
 	}
 	trace := Trace{}
 	candidates, _, err := e.s.rankWith(ctx, env, req, sreq, e.profile, []core.Release{r}, &trace, "")

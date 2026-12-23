@@ -330,6 +330,7 @@ func (s *Service) buildPersonal(ctx context.Context, c Channel, u *core.User) er
 		}
 		s.personalRecipes[k] = string(fingerprint)
 		s.personalMu.Unlock()
+		s.noteGuideWarmed()
 		if s.o.PersonalChanged != nil {
 			s.o.PersonalChanged(u.ID)
 		}
