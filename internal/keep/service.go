@@ -35,7 +35,9 @@ func (p Principal) reason() Reason {
 type ProfileFor func(context.Context, int64, core.RatingKey) (string, error)
 
 type Service struct {
-	Store      *Store
+	Store *Store
+	// Enabled is the owner's switch for Keep as a whole; nil is off.
+	Enabled    func() bool
 	ProfileFor ProfileFor
 	// Configured is the current credential fingerprint of each enabled
 	// debrid provider, read for each page (Evidence.Configured).
@@ -43,6 +45,9 @@ type Service struct {
 	// Titles names catalogued titles from the local mirror; optional.
 	Titles func(context.Context, []core.RatingKey) ([]core.Title, error)
 }
+
+// On reports whether Keep is switched on. The API asks before every change.
+func (s Service) On() bool { return s.Enabled != nil && s.Enabled() }
 
 // Keep records the wish and, for a film or episode, its first job atomically.
 // Show expansion will enqueue episodes together after catalogue resolution.

@@ -95,6 +95,7 @@ type Config struct {
 	Personalize Personalize `json:"personalize"`
 	Extras      Extras      `json:"extras"`
 	Debrid      Debrid      `json:"debrid"`
+	Keep        Keep        `json:"keep"`
 	// Clients holds owner overrides of the capability registry.
 	Clients ClientCompatibility `json:"clients"`
 	// Database is node-local storage selection (SQLite or PostgreSQL).
@@ -109,6 +110,13 @@ type Config struct {
 // Older configurations default to allowing it.
 type MediUX struct {
 	Disabled bool `json:"disabled"`
+}
+
+// Keep is the switch for kept titles as a whole. Off, nothing new is kept,
+// searched, added or read for them, and Play does not use kept copies. What is
+// kept stays, and stays protected.
+type Keep struct {
+	Enabled bool `json:"enabled"`
 }
 
 // DiscMenus contains the global disc-menu preference and optional runtimes.

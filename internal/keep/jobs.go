@@ -577,6 +577,25 @@ func (s *Store) NextDeadlines(ctx context.Context, walked, recovered time.Time) 
 	return d, nil
 }
 
+// LeaseDeadlines is NextDeadlines without the jobs' own deadlines, for a
+// leader that starts no job: only a lease that runs out is still its work.
+func (s *Store) LeaseDeadlines(ctx context.Context, recovered time.Time) (Deadlines, error) {
+	clock, args, err := s.clockSQL(ctx)
+	if err != nil {
+		return Deadlines{}, err
+	}
+	var now int64
+	var lease, next sql.NullInt64
+	err = s.db.QueryRowContext(ctx, `WITH c(now) AS (SELECT `+clock+`) SELECT c.now,(`+earliestLeaseSQL+`),(`+nextLeaseSQL("c.now")+`) FROM c`, args...).Scan(&now, &lease, &next)
+	if err != nil {
+		return Deadlines{}, err
+	}
+	d := Deadlines{Now: time.UnixMilli(now), Next: fromMS(next.Int64), Expired: lease.Valid && lease.Int64 <= now}
+	d.Survived = lease.Valid && lease.Int64 <= ms(recovered)
+	d.Fell = d.Expired && !d.Survived
+	return d, nil
+}
+
 // FlagAccountWaits lets the leader advance one page without claiming
 // anything. Return the page size on progress, zero when nothing moved.
 func (s *Store) FlagAccountWaits(ctx context.Context, at time.Time) (int, error) {

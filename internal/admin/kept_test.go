@@ -31,6 +31,7 @@ type keptFixture struct {
 	film, waiting, episode core.RatingKey
 	// names overrides the catalogue stub per key; nil means not stored.
 	names map[core.RatingKey]*core.Title
+	off   bool // Keep is switched off
 }
 
 // newKeptFixture keeps a bound film with a copy on a configured account, an
@@ -81,7 +82,7 @@ func newKeptFixture(t *testing.T, prepare ...func(*sql.DB)) *keptFixture {
 	}
 	f := &keptFixture{t: t, db: db, st: keep.NewStore(db, nil), viewer: as("ordinary", ""), read: as("reader", "sources.view"), manage: as("manager", "sources.manage"),
 		film: core.MovieKey(5), waiting: core.MovieKey(6), episode: core.EpisodeKey(9, 1, 2)}
-	svc := &keep.Service{Store: f.st,
+	svc := &keep.Service{Store: f.st, Enabled: func() bool { return !f.off },
 		ProfileFor: func(_ context.Context, _ int64, k core.RatingKey) (string, error) {
 			if k == core.MovieKey(404) {
 				return "", core.ErrNotFound

@@ -150,7 +150,7 @@ func TestLeaderChecksWarnings(t *testing.T) {
 	ctx, lose := context.WithCancel(t.Context())
 	defer lose()
 	need := make(chan string, 1)
-	r := Runner{Store: s, Cluster: c, NewPass: func(*keep.Store) Step {
+	r := Runner{Store: s, Cluster: c, Enabled: func() bool { return true }, NewPass: func(*keep.Store) Step {
 		return stepFunc(func(ctx context.Context, _ keep.Job) Result {
 			need <- jobNeed(ctx, db, quiet.ID)
 			<-ctx.Done()
@@ -245,7 +245,7 @@ func TestLeaderRestart(t *testing.T) {
 		close(stopped)
 		return Result{Verdict: Matched}
 	})
-	r := Runner{Store: s, Cluster: c, NewPass: func(*keep.Store) Step { return step }}
+	r := Runner{Store: s, Cluster: c, Enabled: func() bool { return true }, NewPass: func(*keep.Store) Step { return step }}
 	done := make(chan struct{})
 	go func() { r.Run(ctx); close(done) }()
 	select {

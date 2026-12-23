@@ -22,6 +22,7 @@ var (
 	errKeptKind  = errors.New("only films and episodes can be kept")
 	errKeptOwner = errors.New("only the owner can confirm a loss")
 	errKeptSet   = errors.New("the frozen set changed")
+	errKeptOff   = errors.New("keep is switched off")
 )
 
 var keptErrors = []struct {
@@ -31,6 +32,7 @@ var keptErrors = []struct {
 }{
 	{[]error{errKeptInput}, http.StatusBadRequest, "invalid_request", "Invalid title or parameters."},
 	{[]error{errKeptKind}, http.StatusBadRequest, "kind_not_supported", "Only films and episodes can be kept for now."},
+	{[]error{errKeptOff}, http.StatusConflict, "keep_off", "Keep is switched off on this server."},
 	{[]error{errKeptOwner}, http.StatusForbidden, "owner_required", "Only the owner can confirm what an account has lost."},
 	{[]error{errKeptSet}, http.StatusConflict, "changed", "What this account reports has changed since the list was loaded. Load it again."},
 	{[]error{keep.ErrForbidden}, http.StatusForbidden, "forbidden", "This action requires Sources permission."},
@@ -54,11 +56,15 @@ func (h *Handler) handleKept(w http.ResponseWriter, r *http.Request) {
 	}
 	var out any
 	var err error
-	if _, path, _ := strings.Cut(r.Pattern, " "); path == "/api/kept/confirm-loss" {
+	read := r.Method == http.MethodGet || r.Method == http.MethodHead
+	switch _, path, _ := strings.Cut(r.Pattern, " "); {
+	case !read && !h.deps.Kept.On() && !(r.Method == http.MethodDelete && path == "/api/kept/{key}"):
+		err = errKeptOff // what is kept can be read and let go, and starts nothing
+	case path == "/api/kept/confirm-loss":
 		out, err = h.keptConfirmLoss(r, p)
-	} else if r.Method == http.MethodGet || r.Method == http.MethodHead {
+	case read:
 		out, err = h.keptRead(r, p)
-	} else {
+	default:
 		out, err = h.keptWrite(r, p)
 	}
 	if err == nil {
@@ -178,6 +184,7 @@ func (h *Handler) keptRead(r *http.Request, p keep.Principal) (any, error) {
 		return nil, err
 	}
 	out, rows := h.keptPage(r, p, page, details), 0
+	out["enabled"] = s.On()
 	for _, k := range page.Keeps {
 		rows += len(k.Rows)
 	}

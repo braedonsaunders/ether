@@ -3,8 +3,10 @@ package app
 import (
 	"context"
 	"errors"
+	"sync/atomic"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/debrid"
 	"github.com/braedonsaunders/ether/internal/keep"
@@ -17,7 +19,7 @@ import (
 // references. Only a full server runs the leader loop.
 func (a *App) initKeep(installID string) {
 	store := keep.NewStore(a.db, nil)
-	a.keepRunner = runner.Runner{Store: store, Cluster: a.cluster,
+	a.keepRunner = runner.Runner{Store: store, Cluster: a.cluster, Enabled: a.keepOn,
 		NewPass: func(leader *keep.Store) runner.Step {
 			return match.Sources{
 				Title: a.catalog.Get, Search: a.resolver.SearchForKeep, Vault: a.vault,
@@ -30,13 +32,29 @@ func (a *App) initKeep(installID string) {
 	}
 }
 
+// keepOn is the owner's switch for Keep as a whole (config keep.enabled). The
+// leader's runner and the API ask it, each where its work begins. What protects
+// a held item from removal does not.
+func (a *App) keepOn() bool { return a.cfg.Read().Keep.Enabled }
+
+// watchKeep tells the leader when Keep is switched on or off.
+func (a *App) watchKeep() {
+	var was atomic.Bool
+	was.Store(a.keepOn())
+	a.cfg.Subscribe(func(config.Config) {
+		if on := a.keepOn(); was.Swap(on) != on {
+			a.keepRunner.Store.Changed(context.Background())
+		}
+	})
+}
+
 // keptService serves the Kept API on the runner's own store, so its writes
 // reach the runner's change hooks. Nil where no store was built.
 func (a *App) keptService() *keep.Service {
 	if a.keepRunner.Store == nil || a.catalog == nil || a.resolver == nil {
 		return nil
 	}
-	s := &keep.Service{Store: a.keepRunner.Store, Titles: a.catalog.TitleNames, ProfileFor: a.keepProfile}
+	s := &keep.Service{Store: a.keepRunner.Store, Enabled: a.keepOn, Titles: a.catalog.TitleNames, ProfileFor: a.keepProfile}
 	if a.debrid != nil {
 		s.Configured = a.debrid.KeepCredentials
 	}

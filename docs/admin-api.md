@@ -102,6 +102,16 @@ episode. A show or season key gets HTTP 400 with code `kind_not_supported`.
 Send the write headers described above. The writes take no body and no
 query parameters; either gets HTTP 400 with code `invalid_request`.
 
+Keep is off until the owner switches it on: `PUT /ether/api/config/keep` with
+`{"enabled":true}`, without a restart. While it is off every request here but
+GET, HEAD and `DELETE /ether/api/kept/{key}` answers HTTP 409 with code
+`keep_off`, and nothing is searched, added or read for kept titles. Adds and
+removals that are already open are still settled, except that a download which
+has reached an account waits for Keep to be switched on. What is kept stays
+listed, and its
+items stay protected from automatic removal. A list has `enabled`, true while
+Keep is on.
+
 | Request | Result |
 | --- | --- |
 | `GET /ether/api/kept` | Lists kept titles, oldest keep first |

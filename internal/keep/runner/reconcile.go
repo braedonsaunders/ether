@@ -103,6 +103,12 @@ func (w worker) reconcile(ctx context.Context) (reconciled, error) {
 			if handled == pageSize {
 				break
 			}
+			if w.noJobs {
+				waits, err := w.store.WaitsForJob(ctx, d)
+				if errs = errors.Join(errs, err); waits || err != nil {
+					continue // its item is on the account; the rest is its job's
+				}
+			}
 			worked, moved, err := w.reconcileRow(ctx, by, evidence, d, &notes)
 			if errors.Is(err, keep.ErrNotLeader) || ctx.Err() != nil {
 				return out, errors.Join(err, ctx.Err())
