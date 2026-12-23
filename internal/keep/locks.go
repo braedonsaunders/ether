@@ -13,6 +13,9 @@ import (
 //
 //	titles -> jobs -> bindings -> holds -> routes -> dispatches -> cluster_leader
 //
+// A download of an NZB locks keep_grabs, then cluster_leader, and the
+// indexer's client then the indexer's budget.
+//
 // and the rows of one table in ascending key order. Several jobs are locked
 // only through lockIDs (ascending ID), and an update of several jobs then
 // changes only the IDs it locked (byIDs). SQLite serializes writers at

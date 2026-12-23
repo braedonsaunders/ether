@@ -213,4 +213,21 @@ CREATE INDEX keep_routes_by_item ON keep_routes(item_id,hold_id) WHERE item_id<>
 	store.Register("keep", 8, `
 CREATE INDEX keep_jobs_adopting ON keep_jobs(adopting_hash) WHERE status='running' AND adopting_hash<>'';
 `)
+	// keep_grabs is Keep's memory of the NZB downloads it sent (grabs.go):
+	// one row per identity the release has at the indexer, release_id being its
+	// hash, and rows of one download sharing grab_id. Rows stay for good, so nothing is downloaded
+	// twice.
+	store.Register("keep", 29, `
+CREATE TABLE keep_grabs(
+ indexer_id TEXT NOT NULL,
+ release_id TEXT NOT NULL,
+ grab_id TEXT NOT NULL,
+ outcome TEXT NOT NULL DEFAULT '',
+ content_key TEXT NOT NULL DEFAULT '',
+ sent_at INTEGER NOT NULL,
+ settled_at INTEGER NOT NULL DEFAULT 0,
+ PRIMARY KEY(indexer_id,release_id)
+);
+CREATE INDEX keep_grabs_download ON keep_grabs(grab_id);
+`)
 }

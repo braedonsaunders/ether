@@ -476,7 +476,15 @@ func (c *Client) acquireHost(ctx context.Context, rawURL string) (context.Contex
 	if keepFlight(ctx) && paceClassFor(ctx) != paceGrab {
 		return c.keepAdmission(ctx, rawURL, "hit")
 	}
-	if err := c.paceBeforeHost(ctx, pKey); err != nil {
+	if keepGrabFor(ctx, "grab") != nil && pKey != "" {
+		// Wait before taking a slot, and leave the turn to the departure.
+		started := time.Now()
+		err := c.hosts.pacer(pKey).waitTurn(ctx, paceClassFor(ctx), c.paceHeadroom(ctx), true)
+		noteLocalWait(ctx, time.Since(started))
+		if err != nil {
+			return ctx, nil, err
+		}
+	} else if err := c.paceBeforeHost(ctx, pKey); err != nil {
 		return ctx, nil, err
 	}
 	return c.acquireHostPaced(ctx, rawURL, pKey, true)
