@@ -105,7 +105,8 @@ query parameters; either gets HTTP 400 with code `invalid_request`.
 Keep is off until the owner switches it on: `PUT /ether/api/config/keep` with
 `{"enabled":true}`, without a restart. While it is off every request here but
 GET, HEAD and `DELETE /ether/api/kept/{key}` answers HTTP 409 with code
-`keep_off`, and nothing is searched, added or read for kept titles. Adds and
+`keep_off`, nothing is searched, added or read for kept titles, and Play does
+not use their copies. Adds and
 removals that are already open are still settled, except that a download which
 has reached an account waits for Keep to be switched on. What is kept stays
 listed, and its

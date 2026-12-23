@@ -40,8 +40,8 @@ func (a *App) initKeep(installID string) {
 }
 
 // keepOn is the owner's switch for Keep as a whole (config keep.enabled). The
-// leader's runner and the API ask it, each where its work begins. What protects
-// a held item from removal does not.
+// leader's runner, the API and Play ask it, each where its work begins. What
+// protects a held item from removal does not.
 func (a *App) keepOn() bool { return a.cfg.Read().Keep.Enabled }
 
 // watchKeep tells the leader when Keep is switched on or off.
@@ -51,6 +51,7 @@ func (a *App) watchKeep() {
 	a.cfg.Subscribe(func(config.Config) {
 		if on := a.keepOn(); was.Swap(on) != on {
 			a.keepRunner.Store.Changed(context.Background())
+			a.keepMirror.MarkAll()
 		}
 	})
 }
@@ -71,6 +72,15 @@ func (a *App) keepBus() (bus clusterbus.Bus, tp keep.TxPublisher, connected func
 		connected = c.BusConnected
 	}
 	return node, tp, connected
+}
+
+// keptCopy is the kept copy Play tries first. With Keep off there is none, and
+// Play goes its ordinary way.
+func (a *App) keptCopy(k core.RatingKey) (keep.Held, bool) {
+	if !a.keepOn() {
+		return keep.Held{}, false
+	}
+	return a.keepMirror.Lookup(k, keep.AutoSlot)
 }
 
 // keptRecord returns the Ready record's loop, which listens to the cluster

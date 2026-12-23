@@ -71,7 +71,7 @@ func (a *App) buildSources(ctx context.Context, cfg config.Config) error {
 	a.applyOutbound(cfg)
 	a.fetcher = usenet.New(cfg.Usenet.Providers, usenet.Options{Logger: log.With("component", "usenet"), MinIdle: cfg.Usenet.MinIdle, Balanced: cfg.Usenet.Balanced(), PrefetchFraction: cfg.Usenet.PrefetchFraction(), TraceProtocol: os.Getenv("ETHER_USENET_TRACE") == "1", DialContext: egress.Dial, OnStateChange: a.usenetStateChanged, Events: a.eventBus})
 	a.closers = append(a.closers, a.shutdownCloser("Usenet connections", "services", func() { _ = a.fetcher.Close() }))
-	a.keepMirror = &keep.Mirror{Log: log.With("component", "keep"), Configured: func() map[string]string {
+	a.keepMirror = &keep.Mirror{Log: log.With("component", "keep"), Paused: func() bool { return !a.keepOn() }, Configured: func() map[string]string {
 		if a.debrid == nil {
 			return nil
 		}
@@ -279,7 +279,7 @@ func (a *App) buildSources(ctx context.Context, cfg config.Config) error {
 	a.closers = append(a.closers, a.releaseHealth.Close)
 	a.sources.SetUsenetDescriptorCheck(a.releaseHealth.CheckBlocklist)
 	a.cfg.Subscribe(func(c config.Config) { a.releaseHealth.UpdateSubscriptions(c.Usenet.ReleaseHealth) })
-	a.resolver = resolver.New(indexer, health, a.db, cfg, resolver.Options{OfflineLocalFile: a.hasOfflineLocalFile, ReleaseHealth: a.releaseHealth, PinVisibilityChanged: a.invalidatePinVisibility, PinsChanged: a.pinUpkeepWake.poke, PinChanged: a.keepMirror.MarkTitle, KeptCopy: func(k core.RatingKey) (keep.Held, bool) { return a.keepMirror.Lookup(k, keep.AutoSlot) }, KeptCredentials: a.keepMirror.Configured, FetchHeld: a.sources.FetchHeld, KeptOpen: a.keepNotes.Open, Vault: a.vault, Events: a.eventBus, Verifier: a.vaultVerifier(), ProviderScope: a.fetcher.Scope, DeadHereKey: a.indexers.DeadHereKey, ForgetRejected: a.indexers.ForgetRejected, EpisodeCrosswalk: func(ctx context.Context, req core.SearchRequest, cachedOnly bool) (core.ReleaseNumbering, error) {
+	a.resolver = resolver.New(indexer, health, a.db, cfg, resolver.Options{OfflineLocalFile: a.hasOfflineLocalFile, ReleaseHealth: a.releaseHealth, PinVisibilityChanged: a.invalidatePinVisibility, PinsChanged: a.pinUpkeepWake.poke, PinChanged: a.keepMirror.MarkTitle, KeptCopy: a.keptCopy, KeptCredentials: a.keepMirror.Configured, FetchHeld: a.sources.FetchHeld, KeptOpen: a.keepNotes.Open, Vault: a.vault, Events: a.eventBus, Verifier: a.vaultVerifier(), ProviderScope: a.fetcher.Scope, DeadHereKey: a.indexers.DeadHereKey, ForgetRejected: a.indexers.ForgetRejected, EpisodeCrosswalk: func(ctx context.Context, req core.SearchRequest, cachedOnly bool) (core.ReleaseNumbering, error) {
 		show := req.ArrTitleKey
 		if show.Kind() != core.KindShow && req.IDs.TMDB > 0 {
 			show = core.ShowKey(req.IDs.TMDB)

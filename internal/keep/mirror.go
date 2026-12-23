@@ -229,6 +229,10 @@ type Mirror struct {
 	// Configured is the live provider to credential map the page reads
 	// with (Evidence.Configured). Nil reads with an empty map.
 	Configured func() map[string]string
+	// Paused, when set, reports that nothing asks the record now (Keep is
+	// off): changes are still read, but no hourly read is made. MarkAll
+	// starts it again.
+	Paused func() bool
 	// AfterRead, if set, runs on the worker after each successful read.
 	AfterRead func(context.Context)
 	Log       *slog.Logger
@@ -531,7 +535,7 @@ func (m *Mirror) timer(d time.Duration) (<-chan time.Time, func() bool) {
 // Run listens to bus (nil on a single server) and builds the record in the
 // background, keeping it current until ctx ends: everything at start (until
 // Keep's schema is ready, each read is retried), then what each change
-// names, a full read hourly while any keep exists, and a failed read again
+// names, a full read hourly while any keep exists and it is not Paused, and a failed read again
 // after a backoff that new changes do not shorten. connected, when set,
 // reports whether the bus listener is up. Attach must have been called.
 func (m *Mirror) Run(ctx context.Context, s *Store, bus clusterbus.Bus, connected func() bool) {
@@ -598,7 +602,7 @@ func (m *Mirror) Run(ctx context.Context, s *Store, bus clusterbus.Bus, connecte
 		}
 		m.failing.Store(0)
 		switch {
-		case m.noKeeps.Load():
+		case m.noKeeps.Load() || m.Paused != nil && m.Paused():
 			m.nextFull.Store(0)
 		case full || m.nextFull.Load() == 0:
 			// The backstop counts from the last full read, or starts with
