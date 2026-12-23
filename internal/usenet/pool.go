@@ -1462,7 +1462,7 @@ func commandPriority(ctx context.Context) core.Priority {
 type commandYieldKey struct{}
 
 // A verification may spend only the connection capacity left by playback.
-var errPlaybackCheckDeferred = fmt.Errorf("Usenet check yielded to playback: %w", core.ErrBudgetExhausted)
+var errPlaybackCheckDeferred = fmt.Errorf("Usenet check yielded: %w: %w", core.ErrPlaybackFirst, core.ErrBudgetExhausted)
 
 // withConn runs fn on a pooled connection. A transport failure can retry
 // once on another socket without consuming the fetcher's provider retries.

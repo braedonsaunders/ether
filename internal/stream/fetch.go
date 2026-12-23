@@ -158,6 +158,9 @@ func (e *Engine) segmentRaw(ctx context.Context, rel *release, pf *postedFile, i
 		prio = core.PriorityPrefetch
 		fo.burstUntil = time.Time{}
 	}
+	if rel.yield != nil && rel.yield() {
+		return nil, core.ErrPlaybackFirst
+	}
 hedge:
 	if prio == core.PriorityLive && !fo.hedged {
 		independent, waited := false, false
@@ -371,7 +374,9 @@ func (e *Engine) segmentOnce(ctx context.Context, rel *release, pf *postedFile, 
 			}
 		}
 		e.flights[fkey] = fl
-		e.indexArticleFlightLocked(fl, fkey, pf, i)
+		if rel.yield == nil { // playback may join it
+			e.indexArticleFlightLocked(fl, fkey, pf, i)
+		}
 		rel.refs++ // pin this untrimmed instance through hot and disk publication
 		e.wg.Add(1)
 		fctx = core.WithSourceProgress(fctx, &core.SourceProgress{Received: fl.transfer.Receive})

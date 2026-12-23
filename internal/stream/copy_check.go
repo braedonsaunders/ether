@@ -71,17 +71,11 @@ type MissingArticle struct {
 // ctx: there is none here. The check also ends with the engine, whose Close
 // waits for it.
 func (e *Engine) CheckMember(ctx context.Context, rec *vault.Record, check MemberCheck) (MemberResult, error) {
-	e.mu.Lock()
-	if e.closed {
-		e.mu.Unlock()
-		return MemberResult{}, ErrClosed
+	ctx, leave, err := e.enter(ctx)
+	if err != nil {
+		return MemberResult{}, err
 	}
-	e.wg.Add(1)
-	e.mu.Unlock()
-	defer e.wg.Done()
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	defer context.AfterFunc(e.ctx, cancel)()
+	defer leave()
 
 	if rec == nil || rec.NZB == nil || rec.Layout == nil {
 		return MemberResult{}, ErrNoSavedLayout

@@ -1,0 +1,140 @@
+package newznab
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"testing"
+	"time"
+
+	"github.com/braedonsaunders/ether/internal/config"
+	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/events"
+	"github.com/braedonsaunders/ether/internal/vault"
+)
+
+// What the end of a download for Keep says of the release, by what the
+// indexer answered, and whether a receipt is left.
+func TestKeepFetchEnd(t *testing.T) {
+	status := func(code int, header ...string) http.HandlerFunc {
+		return func(w http.ResponseWriter, _ *http.Request) {
+			for i := 0; i+1 < len(header); i += 2 {
+				w.Header().Set(header[i], header[i+1])
+			}
+			w.WriteHeader(code)
+		}
+	}
+	body := func(s string) http.HandlerFunc {
+		return func(w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, s) }
+	}
+	for _, tc := range []struct {
+		name   string
+		answer http.HandlerFunc
+		setup  func(*config.Indexer)
+		spent  int // downloads by others today
+		want   core.KeepFetchEnd
+		sent   bool
+		until  bool // a time is known
+	}{
+		{name: "an NZB", answer: body(playableNZB), want: core.KeepFetchSaved, sent: true},
+		{name: "not found", answer: status(http.StatusNotFound), want: core.KeepFetchRefused, sent: true},
+		{name: "an error document", answer: body(`<error code="300" description="No such item"/>`), want: core.KeepFetchRefused, sent: true},
+		{name: "a page", answer: body("<html>hello</html>"), want: core.KeepFetchRefused, sent: true},
+		{name: "a program", answer: body(unplayableExecutableNZB), want: core.KeepFetchUnusable, sent: true},
+		{name: "too few pieces", answer: body(unplayableSparseNZB), want: core.KeepFetchIncomplete, sent: true},
+		{name: "too many requests", answer: status(http.StatusTooManyRequests, "Retry-After", "600"), want: core.KeepFetchLater, sent: true, until: true},
+		{name: "server error", answer: status(http.StatusBadGateway), want: core.KeepFetchUnclear, sent: true},
+		{name: "a download server that fails", answer: func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/file" {
+				http.Redirect(w, r, "/file", http.StatusFound)
+				return
+			}
+			w.WriteHeader(http.StatusBadGateway)
+		}, want: core.KeepFetchUnclear, sent: true},
+		{name: "server error that names a wait", answer: status(http.StatusServiceUnavailable, "Retry-After", "600"), want: core.KeepFetchLater, sent: true, until: true},
+		{name: "grabbed before", answer: body(`<error code="910" description="NZB already grabbed within 24 hours"/>`), want: core.KeepFetchOnceMore, sent: true, until: true},
+		{name: "wrong key", answer: status(http.StatusUnauthorized), want: core.KeepFetchOnceMore, sent: true},
+		{name: "forbidden", answer: status(http.StatusForbidden), want: core.KeepFetchOnceMore, sent: true},
+		{name: "cut short", answer: func(http.ResponseWriter, *http.Request) { panic(http.ErrAbortHandler) }, want: core.KeepFetchUnclear, sent: true},
+		{name: "half of the day used", setup: func(c *config.Indexer) { c.DailyGrabs = 2 }, spent: 1, want: core.KeepFetchDay, until: true},
+		{name: "one download a day", setup: func(c *config.Indexer) { c.DailyGrabs = 1 }, want: core.KeepFetchNever},
+		{name: "switched off", setup: func(c *config.Indexer) { c.Enabled = false }, want: core.KeepFetchNever},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newGrabHouse(t, "sqlite")
+			if tc.setup != nil {
+				tc.setup(&h.cfg)
+			}
+			if tc.answer != nil {
+				h.serve(tc.answer)
+			}
+			bus := events.NewBus(events.BusOptions{})
+			t.Cleanup(bus.Close)
+			told := bus.Subscribe(events.SubscriptionOptions{})
+			lib, err := vault.Open(t.Context(), vault.Options{Dir: t.TempDir(), DB: h.db, Events: bus})
+			if err != nil {
+				t.Fatal(err)
+			}
+			m := NewManager(h.db, []config.Indexer{h.cfg}, Options{Vault: lib, Now: h.now})
+			t.Cleanup(m.Close)
+			r := h.release("a")
+			if tc.spent > 0 {
+				if err := h.keepFetch(m.clients[0], h.release("other")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if key, err := m.StoredNZB(t.Context(), r); key != "" || err != nil {
+				t.Fatal(key, err)
+			}
+			key, err := m.FetchForKeep(core.WithKeepGrab(keptContext(t.Context()), h.receipts.NewGrab()), r)
+			sent := h.receipted(m.clients[0], r)
+			end, until := m.KeepFetchEnd(err, sent)
+			if end != tc.want || sent != tc.sent || until.After(h.now()) != tc.until {
+				t.Fatalf("end %v, sent %v, until %v: %v", end, sent, until, err)
+			}
+			stored, lookup := m.StoredNZB(t.Context(), r)
+			if lookup != nil || stored != key || (key != "") != (tc.want == core.KeepFetchSaved) {
+				t.Fatalf("stored %q, fetched %q, %v", stored, key, lookup)
+			}
+			if may := m.KeepMayFetch(r); may != (tc.name != "switched off") {
+				t.Fatal("may fetch:", may)
+			}
+			for len(told.C()) > 0 {
+				if e := <-told.C(); e.Type == events.EventVaultRecordStored {
+					t.Fatal("an NZB nobody asked for was told of outside")
+				}
+			}
+			if tc.want == core.KeepFetchSaved {
+				if indexer, names := m.KeepNames(r); indexer != "idx1" || len(names) == 0 {
+					t.Fatal(indexer, names)
+				}
+				if entry, err := lib.Entry(t.Context(), key); err != nil || !entry.Private {
+					t.Fatal("not private:", err)
+				}
+			}
+		})
+	}
+}
+
+// A download that ends with its caller says nothing, sent or not.
+func TestKeepFetchEndOfAStoppedJob(t *testing.T) {
+	m := &Manager{}
+	for _, err := range []error{context.Canceled, fmt.Errorf("x: %w", context.DeadlineExceeded)} {
+		if end, _ := m.KeepFetchEnd(err, true); end != core.KeepFetchUnclear {
+			t.Error(err, end)
+		}
+		if end, _ := m.KeepFetchEnd(err, false); end != core.KeepFetchLater {
+			t.Error(err, end)
+		}
+	}
+	if end, until := m.KeepFetchEnd(errors.Join(errKeepGrabHeld, &core.SourceCooldownError{Until: time.Unix(9, 0)}), false); end != core.KeepFetchLater || until.Unix() != 9 {
+		t.Error(end, until)
+	}
+	if end, until := m.KeepFetchEnd(&GrabRefusal{RetryAt: time.Unix(9, 0)}, false); end != core.KeepFetchLater || until.Unix() != 9 {
+		t.Error("a refusal known before the request:", end, until)
+	}
+	if end, _ := m.KeepFetchEnd(vault.ErrDead, true); end != core.KeepFetchIncomplete {
+		t.Error("the posting is known to be gone:", end)
+	}
+}

@@ -10,9 +10,16 @@ import (
 var ErrCopyArticleUncertain = errors.New("a missing article may not belong to this copy")
 
 // ErrCopyProviderContradicts leaves a check unclear: a provider denies
-// articles it serves, or claims articles it does not have, and no other one
-// settles it. Asking again soon brings the same answer.
+// articles that it serves, so no "no" of it proves anything. Every other
+// article of the copy was found.
 var ErrCopyProviderContradicts = errors.New("a Usenet provider contradicts its own answers about this copy")
+
+// ErrCopyClaimsUnread leaves a check unclear: a provider claims articles and
+// does not deliver them, also when they are asked for again.
+var ErrCopyClaimsUnread = errors.New("a Usenet provider does not deliver articles it claims to have")
+
+// ErrPlaybackFirst ends background work on Usenet because somebody plays.
+var ErrPlaybackFirst = errors.New("playback goes first")
 
 // CopyVerdict is the answer to "is every article of this copy still there?".
 // The zero value is unclear, so an unfinished check never reads as an answer.

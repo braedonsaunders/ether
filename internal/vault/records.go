@@ -545,7 +545,10 @@ func (v *library) put(ctx context.Context, p PutRequest, enforceCap bool) (_ Key
 	if e == nil && checkedCap != nil {
 		checkedCap.checked.Store(true)
 	}
-	if e == nil && written && v.Events != nil {
+	// An event leaves the server with the release's name. Nobody asked for an
+	// NZB that Keep fetched by itself, so a private one is not told of.
+	quiet := core.KeepWork(ctx) && r.NZB != nil && (p.Private || p.Release.Private)
+	if e == nil && written && !quiet && v.Events != nil {
 		v.publishEvent(events.EventVaultRecordStored, events.VaultRecordStoredPayload{
 			VaultKey:        string(k),
 			Kind:            string(r.Kind),
@@ -766,8 +769,12 @@ func (v *library) emitPayloadMissing(ctx context.Context, k Key, packID string) 
 		return
 	}
 	var titleKey string
+	var private int
 	if v.DB != nil {
-		_ = v.DB.QueryRowContext(ctx, `SELECT title_key FROM vault_releases WHERE key=?`, k).Scan(&titleKey)
+		_ = v.DB.QueryRowContext(ctx, `SELECT title_key,private FROM vault_releases WHERE key=?`, k).Scan(&titleKey, &private)
+	}
+	if private != 0 && core.KeepWork(ctx) {
+		return // as in put: the key names the posting
 	}
 	v.publishEvent(events.EventVaultPayloadMissing, events.VaultPayloadMissingPayload{
 		VaultKey: string(k),

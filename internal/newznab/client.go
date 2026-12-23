@@ -3675,15 +3675,18 @@ func (c *Client) fetchNZB(ctx context.Context, r core.Release) ([]byte, bool, er
 	}
 	nzb, kind, ok, err := unwrapNZB(body, c.maxNZB)
 	if err != nil {
-		return nil, true, err
+		return nil, true, fmt.Errorf("%w: %w", errNotNZB, err)
 	}
 	if !ok {
 		fetchRecordFrom(ctx).setOutcome(FetchNotNZB)
 		// A Newznab error document (bad API key, grab limit) says why.
 		if _, perr := parseFeed(body, c.Name()); perr != nil {
+			if api := (*APIError)(nil); !errors.As(perr, &api) {
+				perr = fmt.Errorf("%w: %w", errNotNZB, perr)
+			}
 			return nil, true, perr
 		}
-		return nil, true, fmt.Errorf("newznab: response for %q is not an NZB: the indexer sent %s", r.Name, kind)
+		return nil, true, fmt.Errorf("newznab: response for %q is %w: the indexer sent %s", r.Name, errNotNZB, kind)
 	}
 	body = nzb
 	if err := c.keepPlaybackNZB(ctx, r, body); errors.Is(err, core.ErrNotMediaFile) {

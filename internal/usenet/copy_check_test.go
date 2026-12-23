@@ -953,6 +953,36 @@ func TestCopyCheckTriesDeniedArticlesByBody(t *testing.T) {
 	}
 }
 
+// A provider that denies what it serves does not end the check: every other
+// article is asked for. Only when all of them are there is the copy one that
+// merely cannot be proven.
+func TestCopyCheckGoesOnPastDenials(t *testing.T) {
+	ids := numbered("a", 3*copyCheckWindow)
+	denied, late := ids[:copyDenialsServed+3], ids[len(ids)-1]
+	for _, tc := range []struct {
+		name  string
+		fault func(string, string, int) *nntptest.Fault
+		only  bool // nothing but the denials is left open
+	}{
+		{"all others are there", refuses("STAT", 0, denied...), true},
+		{"another one is denied at the end", refuses("STAT", 0, append(slices.Clone(denied), late)...), true},
+		{"another one gets no answer", func(cmd, id string, n int) *nntptest.Fault {
+			if id == late {
+				return &nntptest.Fault{Drop: true}
+			}
+			return refuses("STAT", 0, denied...)(cmd, id, n)
+		}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, _ := copyFetcher(t, []copyStore{{has: ids, fault: tc.fault}}, nil)
+			got := f.CheckCopy(t.Context(), core.CopyCheck{Articles: copyArticles(ids...)})
+			if got.Verdict != core.CopyUnclear || errors.Is(got.Why, core.ErrCopyProviderContradicts) != tc.only || got.Asked < len(ids)-copyCheckWindow || tc.only && got.Asked != len(ids) {
+				t.Fatalf("got %+v", got)
+			}
+		})
+	}
+}
+
 // Only the answer to BODY counts as a refused body, not one to the GROUP
 // before it.
 func TestCopyCheckGroupRefusalIsNoAnswer(t *testing.T) {

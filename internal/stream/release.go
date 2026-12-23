@@ -30,6 +30,7 @@ type release struct {
 	feedbackMu   sync.Mutex // orders health writes from concurrent reads
 
 	saved       *vault.Layout
+	yield       func() bool // set for LearnLayout: asked before every article
 	e           *Engine
 	digest      string
 	doc         *nzb.NZB

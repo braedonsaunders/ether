@@ -637,7 +637,7 @@ func (e *Engine) reportOpenedLayout(p *plan, releaseID, feedbackID string) {
 			rel.refs++
 			e.wg.Go(func() {
 				defer e.release(rel)
-				if l := p.vaultLayout(e.ctx, releaseID); l != nil && e.ctx.Err() == nil {
+				if l, _ := p.vaultLayout(e.ctx, releaseID); l != nil && e.ctx.Err() == nil {
 					cb(feedbackID, *l)
 				}
 			})

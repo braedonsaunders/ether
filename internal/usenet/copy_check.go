@@ -107,6 +107,7 @@ type copyArticle struct {
 	answered bool
 	present  bool
 	unclear  bool // nobody can prove it gone
+	denied   bool // for one reason only: who denies it denies what it serves
 	waiting  bool // in copyCheck.again
 	retaken  bool // was in it before
 }
@@ -146,7 +147,7 @@ func (f *Fetcher) CheckCopy(ctx context.Context, req core.CopyCheck) core.CopyRe
 		}
 	}
 	arts := c.articles(req.Articles)
-	open := func(a *copyArticle) bool { return !a.present && !a.waiting && !(a.doubtful && c.lost(a)) }
+	open := func(a *copyArticle) bool { return !a.present && !a.waiting && !a.denied && !(a.doubtful && c.lost(a)) }
 	// What was taken back is asked again last, when the other articles have
 	// shown what the provider's word is worth.
 	for queue, first := arts, true; len(queue) > 0; first = false {
@@ -165,12 +166,14 @@ func (f *Fetcher) CheckCopy(ctx context.Context, req core.CopyCheck) core.CopyRe
 	}
 	// Judge by what holds now: a provider that failed later took its "no"
 	// back, one that was caught lost its claims.
-	hole, complete := -1, true
+	// An article that is only denied does not end the check, so the others
+	// are all asked for.
+	hole, complete, rest := -1, true, true
 	for i, a := range arts {
 		if a.answered {
 			res.Asked++
 		}
-		complete = complete && a.present
+		complete, rest = complete && a.present, rest && (a.present || a.denied)
 		if c.settles(a) && res.Missing < 0 {
 			res.Missing = i
 		} else if hole < 0 && c.lost(a) {
@@ -192,10 +195,14 @@ func (f *Fetcher) CheckCopy(ctx context.Context, req core.CopyCheck) core.CopyRe
 			res.Why = ctx.Err()
 		case c.yield:
 			res.Why = errPlaybackCheckDeferred
+		case c.stuck:
+			res.Why = core.ErrCopyClaimsUnread
 		case hole >= 0:
 			res.Why = cmp.Or(c.why, core.ErrCopyArticleUncertain)
+		case rest:
+			res.Why = core.ErrCopyProviderContradicts
 		default:
-			res.Why = cmp.Or(c.why, core.ErrCopyProviderContradicts)
+			res.Why = cmp.Or(c.why, core.ErrCopyClaimsUnread)
 		}
 	}
 	return res
@@ -399,7 +406,7 @@ func (c *copyCheck) prove(ctx context.Context, a *copyArticle) {
 				continue
 			}
 			if c.served[p] >= copyDenialsServed {
-				c.why, a.unclear = cmp.Or(c.why, core.ErrCopyProviderContradicts), true
+				a.unclear, a.denied = true, true
 				continue // another provider may still serve it
 			}
 			if c.wait(ctx, n.at.Add(copySecondLook)) != nil || c.halted(ctx) {

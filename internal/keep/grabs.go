@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 // GrabOutcome is how an NZB download ended.
@@ -26,13 +27,18 @@ const (
 	GrabSaved GrabOutcome = "saved"
 	// GrabRefused: the indexer answered without an NZB.
 	GrabRefused GrabOutcome = "refused"
-	// GrabRejected: the NZB cannot be used.
+	// GrabRejected: the NZB has nothing that can be played.
 	GrabRejected GrabOutcome = "rejected"
+	// GrabIncomplete: articles of it are known to be gone.
+	GrabIncomplete GrabOutcome = "incomplete"
+	// GrabWaits: the indexer would not hand it over now. It may leave once
+	// more, from SettledAt on, and then never again.
+	GrabWaits GrabOutcome = "waits"
 )
 
 // GrabReceipt is what Keep remembers of one NZB download, for as long as the
-// owner does not unblock the release. Whatever the outcome, Keep does not
-// send that download again.
+// owner does not unblock the release. Keep does not send that download again,
+// but once after GrabWaits.
 type GrabReceipt struct {
 	ID         string
 	IndexerID  string
@@ -47,7 +53,9 @@ type GrabReceipt struct {
 type Grab struct {
 	ID    string
 	store *Store
+	job   Job // the claimed job it is for; none in tests
 	used  atomic.Bool
+	last  bool // it left after a GrabWaits: there is no other
 }
 
 var errGrabUsed = errors.New("keep: a permission is for one download")
@@ -58,9 +66,18 @@ var _ core.KeepGrab = (*Grab)(nil)
 // download leaves.
 func (s *Store) NewGrab() *Grab { return &Grab{ID: rand.Text(), store: s} }
 
-// Depart implements core.KeepGrab. Like any add it is fenced by the
-// leadership, and it waits for another download of the same release that has
-// not committed yet.
+// NewGrabFor is NewGrab for the job j as it was claimed. The download leaves
+// only while j still runs under that claim, with the settings and the choice
+// it had then; else Depart returns ErrStale.
+func (s *Store) NewGrabFor(j Job) *Grab {
+	g := s.NewGrab()
+	g.job = j
+	return g
+}
+
+// Depart implements core.KeepGrab. Like any add it is fenced by its job and
+// by the leadership, and it waits for another download of the same release
+// that has not committed yet.
 func (g *Grab) Depart(ctx context.Context, tx *sql.Tx, indexerID string, releaseIDs []string) error {
 	if !g.used.CompareAndSwap(false, true) {
 		return errGrabUsed
@@ -69,10 +86,29 @@ func (g *Grab) Depart(ctx context.Context, tx *sql.Tx, indexerID string, release
 	if indexerID == "" || len(names) == 0 {
 		return errors.New("keep: a download needs a release")
 	}
-	at, err := g.store.WithTx(tx).DatabaseTime(ctx)
+	st := g.store.WithTx(tx)
+	// The title's rows first, as every writer of Keep locks them.
+	if g.job.ID != 0 {
+		if err := st.lockClaimed(ctx, tx, g.job); err != nil {
+			return err
+		}
+	}
+	at, err := st.DatabaseTime(ctx)
 	if err != nil {
 		return err
 	}
+	// A download that had to wait leaves under this receipt.
+	where, args, _ := grabWhere(indexerID, releaseIDs)
+	res, err := tx.ExecContext(ctx, `UPDATE keep_grabs SET grab_id=?,outcome='',content_key='',sent_at=?,settled_at=0
+ WHERE grab_id IN (SELECT grab_id FROM keep_grabs WHERE `+where+` AND outcome=? AND settled_at<=?)`, append(append([]any{g.ID, ms(at)}, args...), GrabWaits, ms(at))...)
+	if err != nil {
+		return err
+	}
+	took, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	g.last = took > 0
 	for _, name := range names {
 		res, err := tx.ExecContext(ctx, `INSERT INTO keep_grabs(indexer_id,release_id,grab_id,sent_at) VALUES(?,?,?,?) ON CONFLICT DO NOTHING`, indexerID, name, g.ID, ms(at))
 		if err != nil {
@@ -80,7 +116,13 @@ func (g *Grab) Depart(ctx context.Context, tx *sql.Tx, indexerID string, release
 		}
 		if n, err := res.RowsAffected(); err != nil {
 			return err
-		} else if n == 0 {
+		} else if n > 0 {
+			continue
+		}
+		var by string
+		if err := tx.QueryRowContext(ctx, `SELECT grab_id FROM keep_grabs WHERE indexer_id=? AND release_id=?`, indexerID, name).Scan(&by); err != nil {
+			return err
+		} else if by != g.ID {
 			return core.ErrKeepGrabbed
 		}
 	}
@@ -88,9 +130,66 @@ func (g *Grab) Depart(ctx context.Context, tx *sql.Tx, indexerID string, release
 }
 
 // Return implements core.KeepGrab.
-func (g *Grab) Return(ctx context.Context, tx *sql.Tx) error {
-	_, err := tx.ExecContext(ctx, `DELETE FROM keep_grabs WHERE grab_id=?`, g.ID)
+func (g *Grab) Return(ctx context.Context, tx *sql.Tx) error { return g.lift(ctx, tx) }
+
+// lift undoes the departure, while nobody has settled it.
+func (g *Grab) lift(ctx context.Context, q querier) error {
+	if g.last {
+		_, err := q.ExecContext(ctx, `UPDATE keep_grabs SET outcome=?,settled_at=sent_at WHERE grab_id=? AND outcome=''`, GrabWaits, g.ID)
+		return err
+	}
+	_, err := q.ExecContext(ctx, `DELETE FROM keep_grabs WHERE grab_id=? AND outcome=''`, g.ID)
 	return err
+}
+
+// Sent reports whether this download left.
+func (g *Grab) Sent(ctx context.Context) (sent bool, err error) {
+	err = g.store.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM keep_grabs WHERE grab_id=?)`, g.ID).Scan(&sent)
+	return sent, err
+}
+
+// Forget takes the receipt back after an answer that only asked to wait and
+// counted nothing. Another download's receipt is not touched.
+func (g *Grab) Forget(ctx context.Context) error { return g.lift(ctx, g.store.db) }
+
+// Wait settles a download the indexer would not hand over now: it may leave
+// once more, from until on. more is false when this was that once, and the
+// release is refused.
+func (g *Grab) Wait(ctx context.Context, until time.Time) (more bool, err error) {
+	outcome := GrabWaits
+	if g.last {
+		outcome = GrabRefused
+	}
+	return !g.last, changed(g.store.db.ExecContext(ctx, `UPDATE keep_grabs SET outcome=?,settled_at=? WHERE grab_id=? AND outcome=''`, outcome, ms(until), g.ID))
+}
+
+// lockClaimed locks the rows of the claimed job j and returns ErrStale when
+// the claim, the settings or the choice are not those it was claimed with.
+func (s *Store) lockClaimed(ctx context.Context, tx *sql.Tx, j Job) error {
+	lock := store.ForUpdate(store.DialectOf(s.pool))
+	var settings, binding int64
+	err := tx.QueryRowContext(ctx, `SELECT revision FROM keep_titles WHERE id=?`+lock, j.KeepID).Scan(&settings)
+	var now Job
+	if err == nil {
+		now, err = scanJob(tx.QueryRowContext(ctx, `SELECT `+jobColumns+` FROM keep_jobs WHERE id=?`+lock, j.ID))
+	}
+	if err == nil {
+		err = tx.QueryRowContext(ctx, `SELECT revision FROM keep_bindings WHERE keep_id=? AND title_key=?`+lock, j.KeepID, j.TitleKey).Scan(&binding)
+	}
+	if errors.Is(err, sql.ErrNoRows) || errors.Is(err, ErrNotFound) {
+		return ErrStale
+	} else if err != nil {
+		return err
+	}
+	at, err := s.DatabaseTime(ctx)
+	if err != nil {
+		return err
+	}
+	if now.KeepID != j.KeepID || now.TitleKey != j.TitleKey || now.Status != JobRunning || now.OwnerNode != j.OwnerNode || ms(now.LeaseUntil) <= ms(at) ||
+		now.KeepRevision != j.KeepRevision || now.BindingRevision != j.BindingRevision || now.KeepRevision != settings || now.BindingRevision != binding {
+		return ErrStale
+	}
+	return nil
 }
 
 // SettleGrab records how a download ended. A late answer may still come after
