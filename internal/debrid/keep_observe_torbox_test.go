@@ -73,8 +73,12 @@ func TestKeepObservationTorBoxReads(t *testing.T) {
 	}{
 		{"both clean", 200, queued, 200, listed, CoverageComplete, true, true, 2, nil, false},
 		{"empty queue []", 200, `{"success":true,"data":[]}`, 200, listed, CoverageComplete, true, true, 1, nil, false},
-		{"empty queue null", 200, `{"success":true,"data":null}`, 200, listed, CoverageComplete, true, true, 1, nil, false},
-		{"empty queue 204", 204, "", 200, listed, CoverageComplete, true, true, 1, nil, false},
+		// Only an array says that nothing is queued.
+		{"queue null", 200, `{"success":true,"data":null}`, 200, listed, CoveragePartial, false, true, 1, ErrListIncomplete, false},
+		{"queue 200 without a body", 200, " ", 200, listed, CoveragePartial, false, true, 1, ErrListIncomplete, false},
+		{"queue 204", 204, "", 200, listed, CoveragePartial, false, true, 1, ErrListIncomplete, false},
+		{"queue 206 without a body", 206, "", 200, listed, CoveragePartial, false, true, 1, ErrListIncomplete, false},
+		{"queue 206 []", 206, `{"success":true,"data":[]}`, 200, listed, CoveragePartial, false, true, 1, ErrListIncomplete, false},
 		{"queue answers an object", 200, `{"success":true,"data":{"message":"bad"}}`, 200, listed, CoveragePartial, false, true, 1, ErrListIncomplete, false},
 		{"queue row without id", 200, `{"success":true,"data":[{"hash":"` + strings.Repeat("ab", 20) + `","type":"torrent"}]}`, 200, listed, CoveragePartial, false, true, 1, ErrListIncomplete, false},
 		{"queue answer without data", 200, `{"success":true}`, 200, listed, CoveragePartial, false, true, 1, ErrListIncomplete, false},
@@ -82,13 +86,13 @@ func TestKeepObservationTorBoxReads(t *testing.T) {
 		// A raw {} is not a successful answer (no success flag): a failure.
 		{"queue raw empty object", 200, `{}`, 200, listed, CoverageFailed, false, false, 0, ErrTransport, false},
 		{"raw empty array", 200, `[]`, 200, listed, CoverageComplete, true, true, 1, nil, false},
-		{"raw null", 200, `null`, 200, listed, CoverageComplete, true, true, 1, nil, false},
+		{"raw null", 200, `null`, 200, listed, CoveragePartial, false, true, 1, ErrListIncomplete, false},
 		{"queue duplicate id", 200, `{"success":true,"data":[{"id":5,"hash":"` + strings.Repeat("ab", 20) + `","type":"torrent"},{"id":5,"hash":"` + strings.Repeat("cd", 20) + `","type":"torrent"}]}`, 200, listed, CoveragePartial, false, true, 1, ErrListIncomplete, false},
 		{"queue duplicate id reversed", 200, `{"success":true,"data":[{"id":5,"hash":"` + strings.Repeat("cd", 20) + `","type":"torrent"},{"id":5,"hash":"` + strings.Repeat("ab", 20) + `","type":"torrent"}]}`, 200, listed, CoveragePartial, false, true, 1, ErrListIncomplete, false},
 		{"queue corrupt hash", 200, `{"success":true,"data":[{"id":5,"hash":"xyz","type":"torrent"}]}`, 200, listed, CoveragePartial, false, true, 1, ErrListIncomplete, false},
 		{"queue v2-only hash", 200, `{"success":true,"data":[{"id":5,"hash":"` + strings.Repeat("a", 64) + `","type":"torrent"}]}`, 200, listed, CoverageComplete, true, true, 1, nil, false},
 		{"empty queue, list refused", 200, `{"success":true,"data":[]}`, 401, `{"success":false,"error":"AUTH_ERROR"}`, CoverageFailed, false, true, 0, ErrAuth, false},
-		{"queue unreadable", 200, `{"success":true,"data":"text"}`, 200, listed, CoverageFailed, false, false, 0, nil, false},
+		{"queue answers a string", 200, `{"success":true,"data":"text"}`, 200, listed, CoveragePartial, false, true, 1, ErrListIncomplete, false},
 		{"queue refused", 401, `{"success":false,"error":"AUTH_ERROR"}`, 200, listed, CoverageFailed, false, false, 0, ErrAuth, false},
 		{"queue rate limited", 429, `{"success":false,"error":"RATE_LIMITED"}`, 200, listed, CoverageFailed, false, false, 0, nil, true},
 		{"queue outage", 503, `{"success":false,"error":"failure"}`, 200, listed, CoverageFailed, false, false, 0, nil, false},
@@ -261,29 +265,29 @@ func TestKeepInventoryTorBoxViewChanges(t *testing.T) {
 		incomplete        bool
 		items, otherItems []KeepItem
 	}{
-		{"stalled row offered as pending", `[]`, 200, tbList(`{"id":1,"hash":"` + testHash + `","download_state":"stalled (no seeds)"}`), 0, false, []KeepItem{{"1", true}}, nil},
+		{"stalled row offered as pending", `[]`, 200, tbList(`{"id":1,"hash":"` + testHash + `","download_state":"stalled (no seeds)"}`), 0, false, []KeepItem{{"1", ObservedTransfer}}, nil},
 		{"finished, not present, offered as pending", `[]`, 200,
-			tbList(`{"id":1,"hash":"` + testHash + `","download_state":"completed","download_present":false,"download_finished":true}`), 0, false, []KeepItem{{"1", true}}, nil},
+			tbList(`{"id":1,"hash":"` + testHash + `","download_state":"completed","download_present":false,"download_finished":true}`), 0, false, []KeepItem{{"1", ObservedTransfer}}, nil},
 		{"fractional id not offered", `[]`, 200, tbList(tbRow("1.5", testHash, "cached")), 0, true, []KeepItem{}, nil},
 		{"integer above int64 offered as written", `[]`, 200, tbList(tbRow("9223372036854775809", testHash, "cached")), 0, false,
-			[]KeepItem{{"9223372036854775809", false}}, nil},
+			[]KeepItem{{"9223372036854775809", ObservedFinished}}, nil},
 		{"failed row with a corrupt hash", `[]`, 200, tbList(tbRow("1", testHash, "cached"), `{"id":2,"hash":"xyz","download_state":"error"}`), 0, true,
-			[]KeepItem{{"1", false}}, nil},
+			[]KeepItem{{"1", ObservedFinished}}, nil},
 		{"failed row, then a finished row with its id", `[]`, 200,
-			tbList(`{"id":1,"hash":"`+testHash+`","download_state":"error"}`, tbRow("1", testHash, "cached")), 0, true, []KeepItem{{"1", false}}, nil},
+			tbList(`{"id":1,"hash":"`+testHash+`","download_state":"error"}`, tbRow("1", testHash, "cached")), 0, true, []KeepItem{{"1", ObservedFinished}}, nil},
 		{"queue refused: no list rows", `{"success":false,"error":"failure"}`, 503, tbList(tbRow("1", testHash, "cached")), 0, false, []KeepItem{}, nil},
-		{"queue rows kept beside a list error", `[{"id":5,"hash":"` + other + `","type":"torrent"}]`, 200, `{"success":false,"error":"failure"}`, 503, false, []KeepItem{}, []KeepItem{{"queued:5", true}}},
-		{"queue answer without data", `{"success":true}`, 200, tbList(tbRow("1", testHash, "cached")), 0, true, []KeepItem{{"1", false}}, nil},
+		{"queue rows kept beside a list error", `[{"id":5,"hash":"` + other + `","type":"torrent"}]`, 200, `{"success":false,"error":"failure"}`, 503, false, []KeepItem{}, []KeepItem{{"queued:5", ObservedTransfer}}},
+		{"queue answer without data", `{"success":true}`, 200, tbList(tbRow("1", testHash, "cached")), 0, true, []KeepItem{{"1", ObservedFinished}}, nil},
 		// A repeated id keeps its first usable row: a row now moving (a stall,
 		// or completed but not yet present) is offered instead of a later
 		// finished row with the same id, on an incomplete account.
 		{"repeated id: a stall, then the finished row", `[]`, 200,
-			tbList(`{"id":7,"hash":"`+testHash+`","download_state":"stalledUP","download_present":true}`, tbRow("7", testHash, "cached")), 0, true, []KeepItem{{"7", true}}, nil},
+			tbList(`{"id":7,"hash":"`+testHash+`","download_state":"stalledUP","download_present":true}`, tbRow("7", testHash, "cached")), 0, true, []KeepItem{{"7", ObservedTransfer}}, nil},
 		{"repeated id: completed but not present, then the finished row", `[]`, 200,
-			tbList(`{"id":7,"hash":"`+testHash+`","download_state":"completed","download_present":false,"download_finished":true}`, tbRow("7", testHash, "cached")), 0, true, []KeepItem{{"7", true}}, nil},
+			tbList(`{"id":7,"hash":"`+testHash+`","download_state":"completed","download_present":false,"download_finished":true}`, tbRow("7", testHash, "cached")), 0, true, []KeepItem{{"7", ObservedTransfer}}, nil},
 		{"stalled with both flags offered as held", `[]`, 200,
-			tbList(`{"id":1,"hash":"` + testHash + `","download_state":"stalledUP","download_present":true,"download_finished":true}`), 0, false, []KeepItem{{"1", false}}, nil},
-		{"promotion between the reads seen", `[{"id":5,"hash":"` + other + `","type":"torrent"}]`, 200, tbList(), 0, false, []KeepItem{}, []KeepItem{{"queued:5", true}}},
+			tbList(`{"id":1,"hash":"` + testHash + `","download_state":"stalledUP","download_present":true,"download_finished":true}`), 0, false, []KeepItem{{"1", ObservedFinished}}, nil},
+		{"promotion between the reads seen", `[{"id":5,"hash":"` + other + `","type":"torrent"}]`, 200, tbList(), 0, false, []KeepItem{}, []KeepItem{{"queued:5", ObservedTransfer}}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			reads := 0
@@ -337,7 +341,9 @@ func TestKeepFilesTorBoxExactID(t *testing.T) {
 
 // The page overlap confirms only rows whose ids are written the same.
 func TestKeepTorBoxOverlapExact(t *testing.T) {
-	row := func(id string) []tbTorrent { return []tbTorrent{{ID: json.Number(id), Hash: testHash}} }
+	row := func(id string) []keepListed[keepTBTorrent] {
+		return []keepListed[keepTBTorrent]{{Row: keepTBTorrent{tbTorrent: tbTorrent{ID: json.Number(id), Hash: testHash}}}}
+	}
 	for _, c := range []struct {
 		a, b string
 		same bool
@@ -379,6 +385,7 @@ func TestKeepTorBoxStateFlags(t *testing.T) {
 		{"error", [4]ObservedState{X, X, X, X}},
 		{"failed", [4]ObservedState{X, X, X, X}},
 		{"missingFiles", [4]ObservedState{X, X, X, X}},
+		{"failed (uploading)", [4]ObservedState{X, X, X, F}}, {"failed (encrypted)", [4]ObservedState{X, X, X, F}},
 		{"reported missing", [4]ObservedState{X, X, X, X}},
 		{"cancelled", [4]ObservedState{X, X, X, X}},
 		{"canceled", [4]ObservedState{X, X, X, X}},
@@ -387,7 +394,7 @@ func TestKeepTorBoxStateFlags(t *testing.T) {
 	} {
 		for i, flags := range [4][2]bool{{false, false}, {true, false}, {false, true}, {true, true}} {
 			r := tbTorrent{DownloadState: c.state, DownloadPresent: flags[0], DownloadFinished: flags[1]}
-			if got := classifyKeepRow(r); got != c.want[i] {
+			if got := classifyKeepRow(keepTBTorrent{tbTorrent: r}); got != c.want[i] {
 				t.Errorf("%q present %t finished %t: %d, want %d", c.state, flags[0], flags[1], got, c.want[i])
 			}
 		}
@@ -440,7 +447,7 @@ func TestKeepInventoryTorBoxBoundWithQueue(t *testing.T) {
 	o.Err = o.list(keepReadContext(t.Context()), p)
 	inv := o.inventory()
 	if !errors.Is(inv.Err, ErrListIncomplete) || len(inv.Items) != rdListMaxRows || len(inv.Items[other]) != 0 ||
-		!slices.Equal(inv.Items[fmt.Sprintf("%040x", rdListMaxRows)], []KeepItem{{fmt.Sprint(rdListMaxRows), false}}) {
+		!slices.Equal(inv.Items[fmt.Sprintf("%040x", rdListMaxRows)], []KeepItem{{fmt.Sprint(rdListMaxRows), ObservedFinished}}) {
 		t.Errorf("%d hashes, queued %v, err %v", len(inv.Items), inv.Items[other], inv.Err)
 	}
 	// The queue row the bound left out is not queue evidence.
@@ -627,5 +634,25 @@ func TestKeepObservationTorBoxRequestBudget(t *testing.T) {
 	// A late page's overlap fails once: that pass up to it, then a full pass.
 	if lists, o := list(5000, func(off, pass int) bool { return off == 3800 && pass == 1 }); lists != 5+6 || o.Coverage != CoverageComplete || len(o.Rows) != 5000 {
 		t.Errorf("late shift once: %d list requests, coverage %d, %d rows", lists, o.Coverage, len(o.Rows))
+	}
+}
+
+// Keep binds no archive: a list that holds one is whole, and it is not among
+// the selected files and has no size, as no file is chosen without one. An item
+// with nothing else has no usable content, which an open add ends on.
+func TestKeepFilesTorBoxArchive(t *testing.T) {
+	for _, c := range []struct {
+		files string
+		want  []KeepFile
+	}{
+		{`{"name":"movie.mkv","size":9,"zipped":true}`, []KeepFile{{"movie.mkv", 0, false}}},
+		{`{"name":"more.zip","size":3,"zipped":true},{"name":"movie.mkv","size":9}`, []KeepFile{{"more.zip", 0, false}, {"movie.mkv", 9, true}}},
+	} {
+		p := newTorBox(testKey, keepReadOptions(func(*http.Request) (int, string) {
+			return 200, `{"success":true,"data":{"id":1,"hash":"` + testHash + `","download_state":"cached","download_present":true,"download_finished":true,"files":[` + c.files + `]}}`
+		}))
+		if files, err := keepFiles(keepReadContext(t.Context()), p, testHash, "1"); err != nil || !slices.Equal(files, c.want) {
+			t.Errorf("%s: files %v, err %v", c.files, files, err)
+		}
 	}
 }

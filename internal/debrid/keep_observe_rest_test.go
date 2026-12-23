@@ -154,8 +154,8 @@ func TestKeepFilesDebridLinkDetail(t *testing.T) {
 		{"file progress a string", `"status":100,` + fmt.Sprintf(file, `"x"`), 1, "", nil},
 		{"name a number", `"status":100,"name":5,` + fmt.Sprintf(file, "100"), 1, "", nil},
 		{"moving", `"status":4,"downloadPercent":50,` + fmt.Sprintf(file, "50"), 0, "", ErrListIncomplete},
-		{"zip", `"status":100,"isZip":true,` + fmt.Sprintf(file, "100"), 0, "", ErrListIncomplete},
-		{"zip unreadable", `"status":100,"isZip":"x",` + fmt.Sprintf(file, "100"), 0, "debrid-link: unexpected torrent list", nil},
+		{"zip", `"status":100,"isZip":true,` + fmt.Sprintf(file, "100"), 0, "", ErrFilesIncomplete},
+		{"zip unreadable", `"status":100,"isZip":"x",` + fmt.Sprintf(file, "100"), 0, "", ErrListIncomplete},
 		{"gone", "", 0, "", ErrGone},
 		{"refused", "refused", 0, "", ErrAuth},
 	} {
@@ -490,7 +490,7 @@ func TestKeepObservationReloadDuringReading(t *testing.T) {
 		}
 		return 200, ""
 	})
-	inv := s.KeepInventories(keepReadContext(t.Context()))
+	inv := readInventories(s, keepReadContext(t.Context()))
 	if len(inv) != 2 || inv[0].Err != nil || inv[1].ProviderID != "id-"+kinds[1] || inv[1].Err != ErrListIncomplete || requests[kinds[1]].Load() != 0 {
 		t.Fatalf("%d inventories: %+v", len(inv), inv)
 	}
@@ -656,7 +656,9 @@ func TestKeepObservationFilesLeavePlayAlone(t *testing.T) {
 			}
 			return `{"success":true,"value":[{"id":"7","hashString":"` + testHash + `","status":100,"files":[{"name":"m.mkv","size":9}]}]}`
 		},
-		"/cloud/history":   func(*http.Request) string { return `[]` },
+		"/cloud/history": func(*http.Request) string {
+			return `[{"requestId":"7","originalLink":"magnet:?xt=urn:btih:` + testHash + `","status":"downloaded"}]`
+		},
 		"/cloud/status":    func(*http.Request) string { return `{"status":"downloaded"}` },
 		"/cloud/explore/7": func(*http.Request) string { return `[{"path":"m.mkv","size":9,"url":"u"}]` },
 	}
@@ -781,34 +783,34 @@ func TestKeepInventoryRestViewChanges(t *testing.T) {
 	}{
 		{"Debrid-Link 0% row offered as pending", config.DebridDebridLink, func(*http.Request) string {
 			return dl(held, dlRow("2", other, `"status":4,"downloadPercent":0`))
-		}, false, map[string][]KeepItem{testHash: {{"1", false}}, other: {{"2", true}}}},
+		}, false, map[string][]KeepItem{testHash: {{"1", ObservedFinished}}, other: {{"2", ObservedTransfer}}}},
 		{"Debrid-Link fractional progress offered", config.DebridDebridLink, func(*http.Request) string {
 			return dl(held, dlRow("2", other, `"status":4,"downloadPercent":12.5`))
-		}, false, map[string][]KeepItem{testHash: {{"1", false}}, other: {{"2", true}}}},
+		}, false, map[string][]KeepItem{testHash: {{"1", ObservedFinished}}, other: {{"2", ObservedTransfer}}}},
 		{"Debrid-Link combined finished status offered as held", config.DebridDebridLink, func(*http.Request) string {
 			return dl(held, dlRow("2", other, `"status":104,"downloadPercent":50`))
-		}, false, map[string][]KeepItem{testHash: {{"1", false}}, other: {{"2", false}}}},
+		}, false, map[string][]KeepItem{testHash: {{"1", ObservedFinished}}, other: {{"2", ObservedFinished}}}},
 		{"Debrid-Link blank id not offered", config.DebridDebridLink, func(*http.Request) string {
 			return dl(held, dlRow(" ", other, `"status":100`))
-		}, true, map[string][]KeepItem{testHash: {{"1", false}}}},
+		}, true, map[string][]KeepItem{testHash: {{"1", ObservedFinished}}}},
 		{"Debrid-Link comma id not offered", config.DebridDebridLink, func(*http.Request) string {
 			return dl(held, dlRow("2,3", other, `"status":100`))
-		}, true, map[string][]KeepItem{testHash: {{"1", false}}}},
+		}, true, map[string][]KeepItem{testHash: {{"1", ObservedFinished}}}},
 		{"Debrid-Link repeated id: 0%, then the finished row", config.DebridDebridLink, func(*http.Request) string {
 			return dl(dlRow("1", testHash, `"status":4,"downloadPercent":0`), held)
-		}, true, map[string][]KeepItem{testHash: {{"1", true}}}},
+		}, true, map[string][]KeepItem{testHash: {{"1", ObservedTransfer}}}},
 		{"Debrid-Link unreadable progress concerns its own row", config.DebridDebridLink, func(*http.Request) string {
 			return dl(held, dlRow("2", other, `"status":4,"downloadPercent":"unknown"`), dlRow("3", strings.Repeat("ef", 20), `"status":100,"downloadPercent":"x"`))
-		}, true, map[string][]KeepItem{testHash: {{"1", false}}, strings.Repeat("ef", 20): {{"3", false}}}},
+		}, false, map[string][]KeepItem{testHash: {{"1", ObservedFinished}}, other: {{"2", ObservedUnknown}}, strings.Repeat("ef", 20): {{"3", ObservedFinished}}}},
 		{"Debrid-Link field Keep does not read keeps the row", config.DebridDebridLink, func(*http.Request) string {
 			return dl(held, dlRow("2", other, `"status":4,"downloadPercent":50,"name":5,"files":[{"id":"f","name":"m","size":9,"downloadPercent":"x"}]`))
-		}, false, map[string][]KeepItem{testHash: {{"1", false}}, other: {{"2", true}}}},
+		}, false, map[string][]KeepItem{testHash: {{"1", ObservedFinished}}, other: {{"2", ObservedTransfer}}}},
 		{"Debrid-Link row that does not decode costs only itself", config.DebridDebridLink, func(*http.Request) string {
 			return dl(held, dlRow("2", other, `"status":100,"srvMaint":"x"`))
-		}, true, map[string][]KeepItem{testHash: {{"1", false}}}},
+		}, false, map[string][]KeepItem{testHash: {{"1", ObservedFinished}}, other: {{"2", ObservedUnknown}}}},
 		{"Debrid-Link status written as a string costs only its row", config.DebridDebridLink, func(*http.Request) string {
 			return dl(held, dlRow("2", other, `"status":"4","downloadPercent":50`))
-		}, true, map[string][]KeepItem{testHash: {{"1", false}}}},
+		}, false, map[string][]KeepItem{testHash: {{"1", ObservedFinished}}, other: {{"2", ObservedUnknown}}}},
 		{"Offcloud failed rows count toward the row bound", config.DebridOffcloud, func(*http.Request) string {
 			rows := make([]string, 0, rdListMaxRows+1)
 			for i := range rdListMaxRows {
@@ -816,37 +818,37 @@ func TestKeepInventoryRestViewChanges(t *testing.T) {
 			}
 			return oc(append(rows, ocRow("1", mag(other), "downloaded"))...)
 		}, true, map[string][]KeepItem{}},
-		{"Offcloud stalled row is failed", config.DebridOffcloud, func(*http.Request) string {
+		{"Offcloud stalled row is moving", config.DebridOffcloud, func(*http.Request) string {
 			return oc(ocRow("1", mag(testHash), "downloaded"), ocRow("2", mag(other), "stalled"))
-		}, false, map[string][]KeepItem{testHash: {{"1", false}}}},
+		}, false, map[string][]KeepItem{testHash: {{"1", ObservedFinished}}, other: {{"2", ObservedTransfer}}}},
 		{"Offcloud other scheme without an info hash skipped", config.DebridOffcloud, func(*http.Request) string {
 			return oc(ocRow("1", mag(testHash), "downloaded"), ocRow("2", "ftp://example.invalid/f", "downloaded"))
-		}, false, map[string][]KeepItem{testHash: {{"1", false}}}},
+		}, false, map[string][]KeepItem{testHash: {{"1", ObservedFinished}}}},
 		{"Offcloud other scheme naming an unreadable hash still incomplete", config.DebridOffcloud, func(*http.Request) string {
 			return oc(ocRow("1", mag(testHash), "downloaded"), ocRow("2", "ftp://example.invalid/?xt=urn:btih:%zz", "downloaded"))
-		}, true, map[string][]KeepItem{testHash: {{"1", false}}}},
+		}, true, map[string][]KeepItem{testHash: {{"1", ObservedFinished}}}},
 		{"Offcloud base32 hash offered as hex", config.DebridOffcloud, func(*http.Request) string {
 			return oc(ocRow("1", mag(strings.Repeat("VK", 16)), "downloaded"))
-		}, false, map[string][]KeepItem{strings.Repeat("aa", 20): {{"1", false}}}},
+		}, false, map[string][]KeepItem{strings.Repeat("aa", 20): {{"1", ObservedFinished}}}},
 		{"Offcloud dot id not offered", config.DebridOffcloud, func(*http.Request) string {
 			return oc(ocRow("1", mag(testHash), "downloaded"), ocRow("..", mag(other), "downloaded"))
-		}, true, map[string][]KeepItem{testHash: {{"1", false}}}},
+		}, true, map[string][]KeepItem{testHash: {{"1", ObservedFinished}}}},
 		{"Offcloud failed row with an unreadable hash", config.DebridOffcloud, func(*http.Request) string {
 			return oc(ocRow("1", mag(testHash), "downloaded"), ocRow("2", mag("xyz"), "error"))
-		}, true, map[string][]KeepItem{testHash: {{"1", false}}}},
+		}, true, map[string][]KeepItem{testHash: {{"1", ObservedFinished}}}},
 		{"Offcloud repeated id: a failed row, then the finished row", config.DebridOffcloud, func(*http.Request) string {
 			return oc(ocRow("1", mag(testHash), "error"), ocRow("1", mag(testHash), "downloaded"))
-		}, true, map[string][]KeepItem{testHash: {{"1", false}}}},
+		}, true, map[string][]KeepItem{testHash: {{"1", ObservedFinished}}}},
 		{"Offcloud repeated id: a stall, then the finished row", config.DebridOffcloud, func(*http.Request) string {
 			return oc(ocRow("1", mag(testHash), "stalled"), ocRow("1", mag(testHash), "downloaded"))
-		}, true, map[string][]KeepItem{testHash: {{"1", false}}}},
+		}, true, map[string][]KeepItem{testHash: {{"1", ObservedTransfer}}}},
 		{"Real-Debrid dot id not offered", config.DebridRealDebrid, func(*http.Request) string {
 			return `[{"id":"1","hash":"` + testHash + `","status":"downloaded"},{"id":".","hash":"` + other + `","status":"downloaded"}]`
-		}, true, map[string][]KeepItem{testHash: {{"1", false}}}},
+		}, true, map[string][]KeepItem{testHash: {{"1", ObservedFinished}}}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			s, _ := obsService(t, []string{c.kind}, func(_ string, r *http.Request) (int, string) { return 200, c.answer(r) })
-			inv := s.KeepInventories(keepReadContext(t.Context()))[0]
+			inv := s.ObserveKeepAccount(keepReadContext(t.Context()), "id-"+c.kind, obsClock).inventory()
 			if errors.Is(inv.Err, ErrListIncomplete) != c.incomplete {
 				t.Errorf("err %v", inv.Err)
 			}
@@ -857,9 +859,9 @@ func TestKeepInventoryRestViewChanges(t *testing.T) {
 	}
 }
 
-// Torrin's detail read for Keep keeps Play's job rules: an id with no job
-// path is gone without a request, a job answering for another id is
-// refused as transient, and a job reported gone stays gone.
+// Torrin's detail read for Keep: an id with no job path is refused without a
+// request, a job answering for another id does not name the item, and a job
+// reported gone is gone.
 func TestKeepFilesTorrinJob(t *testing.T) {
 	for _, c := range []struct {
 		name, id string
@@ -868,8 +870,8 @@ func TestKeepFilesTorrinJob(t *testing.T) {
 		is       error
 		requests int
 	}{
-		{"dot id", "..", 200, "", ErrGone, 0},
-		{"another id", "7", 200, `{"id":"8","info_hash":"` + testHash + `","status":"complete"}`, ErrTransient, 1},
+		{"dot id", "..", 200, "", errKeepLookupID, 0},
+		{"another id", "7", 200, `{"id":"8","info_hash":"` + testHash + `","status":"complete"}`, ErrFilesIncomplete, 1},
 		{"gone", "7", http.StatusNotFound, `{"error":"job not found"}`, ErrGone, 1},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -882,5 +884,171 @@ func TestKeepFilesTorrinJob(t *testing.T) {
 				t.Errorf("%v, %d requests", err, requests)
 			}
 		})
+	}
+}
+
+// TestKeepCopyFacts: what the read of a possible copy says about each bound
+// file, alone (a film) and with a second one (a pack). It has a file exactly
+// when a kept Play can open it there. Files nobody is bound to say nothing;
+// only a whole answer says that a file is not there.
+func TestKeepCopyFacts(t *testing.T) {
+	// off: not selected on Real-Debrid, packed on TorBox, without a link on
+	// AllDebrid. size is as the provider writes it, "" when it leaves it out.
+	type file struct {
+		id, path, size string
+		off            bool
+	}
+	one, two := file{"1", "Signal.S01E01.mkv", "9", false}, file{"2", "Signal.S01E02.mkv", "9", false}
+	extra := func(id, path string, off bool) file { return file{id, path, "7", off} }
+	replace := func(path, from, to string) func(map[string]string) {
+		return func(b map[string]string) { b[path] = strings.Replace(b[path], from, to, 1) }
+	}
+	deep := `{"n":"Extra.mkv","s":9,"l":"https://ad.example/3"}`
+	for range 18 {
+		deep = `{"n":"d","e":[` + deep + `]}`
+	}
+	node := func(n string) func(map[string]string) {
+		return replace("/v4/magnet/files", `"files":[`, `"files":[`+n+`,`)
+	}
+	all := []string{config.DebridRealDebrid, config.DebridTorBox, config.DebridAllDebrid}
+	rd, tb, ad := all[:1], all[1:2], all[2:]
+	const none = "-" // no answer
+	for _, c := range []struct {
+		name   string
+		kinds  []string
+		files  []file
+		change func(map[string]string)
+		want   string // for the first file and the second one
+	}{
+		{"both files", all, []file{one, two}, nil, "has has"},
+		{"one of them", all, []file{one}, nil, "has lacks"},
+		{"another size", all, []file{one, {"2", two.path, "8", false}}, nil, "has lacks"},
+		{"size 0", all, []file{one, {"2", two.path, "0", false}}, nil, "has unknown"},
+		{"size left out", all, []file{one, {"2", two.path, "", false}}, nil, "has unknown"},
+		{"size of another type", all, []file{one, {"2", two.path, `"9"`, false}}, nil, none},
+		{"its path twice", all, []file{one, two, {"3", two.path, "9", false}}, nil, "has unknown"},
+		{"its path in other letters too", all, []file{one, two, {"3", "signal.s01e02.mkv", "9", false}}, nil, "has unknown"},
+		{"its path in other letters", all, []file{one, {"2", "signal.s01e02.mkv", "9", false}}, nil, "has unknown"},
+		{"its id twice", all, []file{one, two, {"2", "Extra.mkv", "7", false}}, nil, "has unknown"},
+		{"not openable", all, []file{one, {"2", two.path, "9", true}}, nil, "has lacks"},
+		{"an extra that is not openable", all, []file{one, two, extra("3", "Extra.mkv", true)}, nil, "has has"},
+		{"extras alike", all, []file{one, two, extra("3", "Extra.mkv", true), extra("3", "extra.mkv", true)}, nil, "has has"},
+		{"an extra without a size", all, []file{one, two, {"3", "Extra.mkv", "", false}}, nil, "has has"},
+		{"no files", all, nil, nil, none},
+		{"an extra without an id", rd, []file{one, two, extra("0", "Extra.mkv", true)}, nil, none},
+		// Play takes no file of such a list, yet one odd id says nothing about
+		// the bound file: it is not lost by it.
+		{"an extra's id spelled otherwise", tb, []file{one, two, extra("3.0", "Extra.mkv", false)}, nil, "unknown unknown"},
+		{"one archive", rd, []file{one, two}, replace("/torrents/info/7", `"https://rd.example/0",`, ""), "lacks lacks"},
+		{"one link for both", rd, []file{one, two}, replace("/torrents/info/7", `"https://rd.example/0"`, `"https://rd.example/1"`), "lacks lacks"},
+		{"a link it cannot read", rd, []file{one, two}, replace("/torrents/info/7", `"https://rd.example/0"`, "null"), none},
+		{"a node it cannot read", ad, []file{one, two}, node(`{"n":4}`), none},
+		{"a folder too deep", ad, []file{one, two}, node(deep), none},
+		{"another torrent", all, []file{one, two}, func(b map[string]string) {
+			for path := range b {
+				b[path] = strings.Replace(b[path], testHash, strings.Repeat("e", 40), 1)
+			}
+		}, none},
+	} {
+		for _, kind := range c.kinds {
+			t.Run(kind+"/"+c.name, func(t *testing.T) {
+				var out, links []string
+				for i, f := range c.files {
+					size, link := map[string]string{config.DebridRealDebrid: `,"bytes":`, config.DebridTorBox: `,"size":`, config.DebridAllDebrid: `,"s":`}[kind]+f.size, ""
+					if f.size == "" {
+						size = ""
+					}
+					if !f.off {
+						links = append(links, fmt.Sprintf(`"https://rd.example/%d"`, i))
+						link = `,"l":"https://ad.example/` + f.id + `"`
+					}
+					if kind == config.DebridAllDebrid && size+link == "" {
+						size = `,"s":0`
+					}
+					selected := map[bool]string{true: "0", false: "1"}[f.off]
+					out = append(out, map[string]string{
+						config.DebridRealDebrid: `{"id":` + f.id + `,"path":"/` + f.path + `","selected":` + selected + size + `}`,
+						config.DebridTorBox:     `{"id":` + f.id + `,"name":"` + f.path + `","zipped":` + fmt.Sprint(f.off) + size + `}`,
+						config.DebridAllDebrid:  `{"n":"` + f.path + `"` + size + link + `}`,
+					}[kind])
+				}
+				list := strings.Join(out, ",")
+				b := map[string]string{
+					"/torrents/info/7":    `{"id":"7","hash":"` + testHash + `","status":"downloaded","files":[` + list + `],"links":[` + strings.Join(links, ",") + `]}`,
+					"/torrents/mylist":    `{"success":true,"data":{"id":7,"hash":"` + testHash + `","download_state":"cached","download_present":true,"download_finished":true,"files":[` + list + `]}}`,
+					"/v4.1/magnet/status": `{"status":"success","data":{"magnets":{"id":7,"hash":"` + testHash + `","statusCode":4}}}`,
+					"/v4/magnet/files":    `{"status":"success","data":{"magnets":[{"id":"7","files":[` + list + `]}]}}`,
+					"/unrestrict/link":    `{"download":"https://cdn.example/x","filesize":9}`,
+					"/torrents/requestdl": `{"success":true,"data":"https://cdn.example/x"}`,
+					"/v4/link/unlock":     `{"status":"success","data":{"link":"https://cdn.example/x","filesize":9}}`,
+				}
+				if c.change != nil {
+					c.change(b)
+				}
+				status := 200
+				info, _ := LookupKind(kind)
+				p, err := info.factory(config.DebridProvider{Enabled: true, Kind: kind, ID: "p", APIKey: testKey}, keepReadOptions(func(r *http.Request) (int, string) { return status, b[r.URL.Path] }))
+				if err != nil {
+					t.Fatal(err)
+				}
+				bound := []KeepFile{{Path: one.path, Size: 9}, {Path: two.path, Size: 9}}
+				for n := 1; n <= len(bound); n++ {
+					facts, err := keepCopyFacts(keepReadContext(t.Context()), p, testHash, "7", bound[:n])
+					want := strings.Fields(c.want)
+					if c.want == none {
+						if err == nil || facts != nil {
+							t.Errorf("%d bound: %v, want no answer", n, facts)
+						}
+						continue
+					}
+					var got []string
+					for _, f := range facts {
+						got = append(got, [...]string{"unknown", "has", "lacks"}[f])
+					}
+					if err != nil || !slices.Equal(got, want[:n]) {
+						t.Errorf("%d bound: %v %v, want %v", n, got, err, want[:n])
+					}
+				}
+				for i, f := range bound {
+					_, _, err := openHeldFile(keepReadContext(t.Context()), p, "7", testHash, f.Path, f.Size, func([]File, int) error { return nil })
+					if has := c.want != none && strings.Fields(c.want)[i] == "has"; has != (err == nil) {
+						t.Errorf("%s: has=%v, but opening it says %v", f.Path, has, err)
+					}
+				}
+				status = http.StatusPartialContent
+				if facts, err := keepCopyFacts(keepReadContext(t.Context()), p, testHash, "7", bound); err == nil || facts != nil {
+					t.Errorf("an answer in part: %v", facts)
+				}
+			})
+		}
+	}
+}
+
+// TestObservationCopyFacts: a possible copy is read only after a whole walk
+// of an account on which a recorded item can be proven gone, by the listing
+// itself or by an exact lookup.
+func TestObservationCopyFacts(t *testing.T) {
+	_, whole := withKeepWhole(t.Context())
+	read := func(context.Context, string, string, []KeepFile) ([]KeepCopyFact, error) { return nil, nil }
+	for _, c := range []struct {
+		name   string
+		change func(*Observation)
+		want   bool
+	}{
+		{"the listing proves it", func(o *Observation) { o.Absence = true }, true},
+		{"a lookup by id proves it", func(o *Observation) {
+			o.QueueRead, o.lookupMissing = true, func(context.Context, string) KeepLookup { return KeepLookup{} }
+		}, true},
+		{"nothing proves it", func(*Observation) {}, false},
+		{"a listing in part", func(o *Observation) { o.Absence, o.Coverage = true, CoveragePartial }, false},
+		{"a failed walk", func(o *Observation) { o.Absence, o.Err = true, ErrListIncomplete }, false},
+		{"another account now", func(o *Observation) { o.Absence, o.Current = true, func() bool { return false } }, false},
+	} {
+		o := Observation{ProviderID: "p", Kind: "k", AccountFP: "a", CredentialFP: "c", At: obsTime, Coverage: CoverageComplete,
+			Current: func() bool { return true }, whole: whole, copyFacts: read}
+		c.change(&o)
+		if got := o.CopyFacts() != nil; got != c.want {
+			t.Errorf("%s: offered=%v, want %v", c.name, got, c.want)
+		}
 	}
 }

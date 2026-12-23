@@ -135,10 +135,16 @@ func indexerChecks() []indexerCheck {
 		}},
 		{"newznab.grab", lane.Grab, false, func(ctx context.Context) (lane.Cell, lane.Read) {
 			r := indexerLane(ctx)
-			allowed := !backgroundSearch(ctx)
-			if !allowed {
+			var allowed bool
+			switch {
+			case keepFlight(ctx):
+				r.Granted = core.KeepGrabFrom(ctx) != nil
+				allowed = r.Granted
+			case backgroundSearch(ctx):
 				r.Granted = core.SpeculativeGrabsAllowed(ctx)
 				allowed = r.Granted
+			default:
+				allowed = true
 			}
 			return lane.Bool(allowed), r
 		}},

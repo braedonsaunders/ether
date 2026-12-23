@@ -7,7 +7,9 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+	"time"
 
+	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
@@ -78,6 +80,7 @@ type KeepDispatch struct {
 	InfoHash     string
 	Purpose      string
 	CachedOnly   bool // the request adds only what the provider holds cached
+	Private      bool // the request was built for private content
 }
 
 // KeepSelection describes the selection request about to leave, for
@@ -124,7 +127,10 @@ type KeepReceipt struct {
 	Origin, Proof string
 	// Chosen is the file the adapter returned in its payload; zero when
 	// the acquisition returned none.
-	Chosen KeepReceiptFile
+	Chosen        KeepReceiptFile
+	SelectionStop string // a definite stop on the item still awaiting selection
+	// StopUntil, with a SelectionStop, is when that refusal ends (KeepStopUntil).
+	StopUntil time.Time
 }
 
 var (
@@ -229,8 +235,8 @@ func (t *keepTicket) releaseAdd() {
 }
 
 // localChecks are the checks before a callback, and a selection's checks
-// after it: the cluster claim is still this node's (a read, so first),
-// then finalCheck.
+// after it: the cluster claim is still this node's and what the records say
+// of the content (reads, so first), then finalCheck.
 func (t *keepTicket) localChecks(ctx context.Context) error {
 	if g := clusterGuard(ctx); g != nil && strings.HasPrefix(g.token, "keep/") && !g.current(ctx) {
 		if err := ctx.Err(); err != nil {
@@ -238,16 +244,42 @@ func (t *keepTicket) localChecks(ctx context.Context) error {
 		}
 		return core.ErrBudgetExhausted
 	}
+	if err := t.readContent(ctx); err != nil {
+		return err
+	}
 	return t.finalCheck(ctx)
+}
+
+// trialRemoved reports a cached-only add whose item, when it is not
+// cached, is removed again as things are now.
+func (t *keepTicket) trialRemoved() bool { return t.cachedOnly && t.removes != nil && t.removes() }
+
+// readContent reads what the caller's records say of the content now, for
+// the finalCheck that follows.
+func (t *keepTicket) readContent(ctx context.Context) error {
+	if t.content == nil {
+		return nil
+	}
+	c, err := t.content(ctx)
+	if cerr := ctx.Err(); cerr != nil {
+		return cerr
+	}
+	if err != nil {
+		return err
+	}
+	t.mu.Lock()
+	t.known = c
+	t.mu.Unlock()
+	return nil
 }
 
 // finalCheck is the mutation's last check, after its last database work
 // and its callbacks: the caller still waits, the Service is not closing,
-// the class is still switched on, no Play waits on the account and the
-// hash lock is still this add's. It reads memory only (the Play check takes
-// the account's locks, so the switch is read after it). An add then
-// commits at beginDispatch, which may still refuse a Play's takeover; a
-// Close after finalCheck does not stop the request.
+// the request may still leave (keepMayLeave), no Play waits on the account
+// and the hash lock is still this add's. It reads memory only (the Play
+// check takes the account's locks, so the switch is read after it). An add
+// then commits at beginDispatch, which may still refuse a Play's takeover;
+// a Close after finalCheck does not stop the request.
 func (t *keepTicket) finalCheck(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -256,8 +288,8 @@ func (t *keepTicket) finalCheck(ctx context.Context) error {
 		return err
 	}
 	waiting := t.waiting != nil && t.waiting()
-	if !t.sw.enabled(t.class) {
-		return ErrKeepAddsOff
+	if err := t.allowed(); err != nil {
+		return err
 	}
 	if waiting {
 		return errKeepPlayWaiting
@@ -265,12 +297,67 @@ func (t *keepTicket) finalCheck(ctx context.Context) error {
 	if o, _ := ctx.Value(hashOwnerKey{}).(*hashOwner); o != nil && !o.holds() {
 		return core.ErrBudgetExhausted
 	}
-	if t.selectionCheck != nil {
-		if err := t.selectionCheck(); err != nil {
-			return err
-		}
-	}
 	return ctx.Err()
+}
+
+// keepMayLeave is the one rule for a request that can start a download: an
+// add, a file selection (the chosen file alone too) and a resumed
+// selection. The account's class takes Keep adds (adds), no record says
+// the content of hash is dead, it is not private (what known says, or any
+// source this process saw it from), and the server allows the download
+// (download: why it does not). bare: an add built for private content, a
+// bare hash that adds only what is cached; it alone may leave for private
+// content.
+func keepMayLeave(adds bool, hash string, known KeepContent, bare bool, download error) error {
+	switch {
+	case !adds:
+		return ErrKeepAddsOff
+	case known.Dead:
+		return errKeepDead
+	case !bare && (known.Private || core.PrivateHashSeen(hash)):
+		return errKeepPrivate
+	}
+	return download
+}
+
+// allowed asks keepMayLeave for the request about to leave, with the values
+// of this moment. An add whose needed file selection the rule would refuse
+// now is never sent: it could only leave an item waiting on the account.
+func (t *keepTicket) allowed() error {
+	t.mu.Lock()
+	adding, known := !t.sent && t.resumeItem == "", t.known
+	t.mu.Unlock()
+	known.Private = known.Private || t.private
+	ask := func(add bool) error {
+		return keepMayLeave(t.sw.enabled(t.class), t.hash, known, add && t.private, t.downloadOff(add))
+	}
+	if !adding {
+		return ask(false)
+	}
+	if err := ask(true); err != nil || t.class != config.DebridRealDebrid {
+		return err
+	}
+	err := ask(false)
+	if t.private && errors.Is(err, errKeepPrivate) {
+		return errKeepPrivateSelect
+	}
+	return err
+}
+
+// downloadOff is why the server does not allow the download a request can
+// start, nil when it does. An add sent as cached-only needs no permission. Its file selection starts a download when the content is
+// not cached after all, so with downloads off it leaves only while such an
+// item is removed again.
+func (t *keepTicket) downloadOff(add bool) error {
+	switch on := t.allow != nil && t.allow() || t.allow == nil && !t.cachedOnly; {
+	case on, add && t.cachedOnly:
+		return nil
+	case !t.cachedOnly:
+		return errKeepDownloadOff
+	case t.trialRemoved():
+		return nil
+	}
+	return errKeepTrialStays
 }
 
 // authorizeAdd runs the caller's Authorize, once per ticket: it is spent
@@ -319,7 +406,7 @@ func callGuarded(fn func() error) (err error) {
 
 // dispatch describes the add request in ctx for Authorize.
 func (t *keepTicket) dispatch(ctx context.Context) KeepDispatch {
-	d := KeepDispatch{ProviderID: t.providerID, CredentialFP: t.credentialFP, InfoHash: t.hash, Purpose: t.purpose, CachedOnly: t.cachedOnly}
+	d := KeepDispatch{ProviderID: t.providerID, CredentialFP: t.credentialFP, InfoHash: t.hash, Purpose: t.purpose, CachedOnly: t.cachedOnly, Private: t.private}
 	if a := claimFrom(ctx); a != nil {
 		d.ClaimID = a.id
 		if a.scope != nil {
@@ -346,13 +433,7 @@ func guardSelect(ctx context.Context, r apiRequest) error {
 	if err != nil || id == "" {
 		return t.deny(errKeepSelectOwner)
 	}
-	t.mu.Lock()
-	var add *claimAttempt
-	if n := len(t.adds); n > 0 {
-		add = t.adds[n-1] // the ticket's one add
-	}
-	t.mu.Unlock()
-	if id != t.resumeItem && !createdBy(add, id) {
+	if !t.ownsItem(id) {
 		return t.deny(errKeepSelectOwner)
 	}
 	if err := t.localChecks(ctx); err != nil {
@@ -387,6 +468,72 @@ func guardSelect(ctx context.Context, r apiRequest) error {
 	return nil
 }
 
+// ownsItem reports that the ticket may select on item id: the one its own
+// add created, or the one ResumeKeepSelection proved.
+func (t *keepTicket) ownsItem(id string) bool {
+	t.mu.Lock()
+	var add *claimAttempt
+	if n := len(t.adds); n > 0 {
+		add = t.adds[n-1] // the ticket's one add
+	}
+	t.mu.Unlock()
+	return id == t.resumeItem || createdBy(add, id)
+}
+
+// errKeepLeftover: the listed item waits for a selection a Keep add may not
+// make, because another add made it. The acquisition adds anew. The item is
+// not gone: nothing remembered about it changes.
+var errKeepLeftover = errors.New("debrid: the listed item waits for a file selection of another add")
+
+// errKeepHeld: the provider answered a Keep add that it has the torrent
+// already, and added nothing.
+var errKeepHeld = errors.New("debrid: the account already has this torrent")
+
+// KeepHeld reports that the account already has the torrent of a Keep add
+// under an item the add does not own, and that nothing was added for it.
+func KeepHeld(err error) bool { return errors.Is(err, errKeepHeld) }
+
+// keepUnnamed ends a Keep add whose request got no answer, or an answer
+// that names no item (cause; nil for a success without an id). An item is
+// the add's own only by the id the provider gave it, or by its claim, so
+// whatever else has its hash on the account is not looked up and never
+// recorded for it. "Already there" is an answer: nothing was added.
+// Otherwise the add stays unconfirmed. nil for a Play.
+func keepUnnamed(ctx context.Context, cause error) error {
+	t := keepTicketOf(ctx)
+	if t == nil {
+		return nil
+	}
+	t.mu.Lock()
+	sent := t.sent
+	t.mu.Unlock()
+	switch {
+	case !sent && cause != nil:
+		return cause
+	case !errors.Is(cause, errDuplicateTorrent):
+		return errRDAddUnconfirmed
+	}
+	if o, _ := ctx.Value(hashOwnerKey{}).(*hashOwner); o != nil {
+		o.noItem = true
+	}
+	keepNoteNoItem(ctx)
+	return errKeepHeld
+}
+
+// keepLeftover reports that item id, found on the account, waits for a
+// selection the Keep add in ctx may not make and that no add was sent yet.
+// A Play selects on any waiting item.
+func keepLeftover(ctx context.Context, id string) bool {
+	t := keepTicketOf(ctx)
+	if t == nil {
+		return false
+	}
+	t.mu.Lock()
+	sent := t.sent
+	t.mu.Unlock()
+	return !sent && !t.ownsItem(id)
+}
+
 // keepSelectRefusal is a selection's refusal at a local check: a cancel
 // stays a cancel (the adapter settles it as a cancel at the request); any
 // other cause is the boundary's.
@@ -397,8 +544,10 @@ func keepSelectRefusal(ctx context.Context, t *keepTicket, err error) error {
 	if errors.Is(err, ErrKeepDenied) {
 		return err
 	}
-	if errors.Is(err, errKeepSelectionDownloadOff) {
-		return errors.Join(t.deny(err), errKeepSelectionDownloadOff)
+	for _, rule := range []error{ErrKeepAddsOff, errKeepDownloadOff, errKeepDead, errKeepTrialStays} {
+		if errors.Is(err, rule) {
+			return errors.Join(t.deny(err), err)
+		}
 	}
 	return t.deny(err)
 }
@@ -434,6 +583,34 @@ func keepNoteResult(ctx context.Context, got *Acquired, err error) {
 	}
 	if q, ok := pendingQueue(err); ok {
 		t.result.queueID = q.queuedID
+	}
+}
+
+// A denied file at the later link request is a different answer.
+func keepSelectionStopped(ctx context.Context, id string, err error) {
+	if t := keepTicketOf(ctx); t != nil {
+		if errors.Is(err, errBackgroundUndecided) && !t.sw.enabled(t.class) {
+			err = ErrKeepAddsOff
+		}
+		t.mu.Lock()
+		if errors.Is(err, ErrKeepDenied) {
+			err = t.denied
+		}
+		t.stoppedItem, t.selectionStop = id, KeepSelectionStop(err, t.selects > 0 && t.denied == nil)
+		if t.stopUntil = KeepStopUntil(err, t.pacer.now()); !t.stopUntil.IsZero() && !t.blockedUntil.IsZero() {
+			t.stopUntil = t.blockedUntil
+		}
+		t.mu.Unlock()
+	}
+}
+
+// keepNoteBlocked records when the remembered block of the file the add
+// chose ends.
+func keepNoteBlocked(ctx context.Context, until time.Time) {
+	if t := keepTicketOf(ctx); t != nil {
+		t.mu.Lock()
+		t.blockedUntil = until
+		t.mu.Unlock()
 	}
 }
 
@@ -479,14 +656,14 @@ type keepResult struct {
 // keepAddAnswer is an add's claim and answer, read under its lock.
 type keepAddAnswer struct {
 	claimID, origin, proof string
-	acked                  bool
+	acked, removed         bool
 	kind, itemID, altID    string
 }
 
 func keepAnswerOf(a *claimAttempt) keepAddAnswer {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return keepAddAnswer{claimID: a.id, origin: a.origin, proof: a.proof, acked: a.state == claimAcked,
+	return keepAddAnswer{claimID: a.id, origin: a.origin, proof: a.proof, acked: a.state == claimAcked, removed: a.removedOK,
 		kind: a.itemKind, itemID: a.itemID, altID: a.altID}
 }
 
@@ -504,6 +681,7 @@ func (t *keepTicket) receipt(r KeepReceipt, p Payload, err error, stopped bool) 
 	t.mu.Lock()
 	adds, res, noItem := slices.Clone(t.adds), t.result, t.noItem
 	r.Sent, r.Purpose = t.sent, t.purpose
+	stoppedItem, stop, stopUntil := t.stoppedItem, t.selectionStop, t.stopUntil
 	t.mu.Unlock()
 	answers := make([]keepAddAnswer, len(adds))
 	for i, a := range adds {
@@ -540,9 +718,10 @@ func (t *keepTicket) receipt(r KeepReceipt, p Payload, err error, stopped bool) 
 	if claim < 0 && r.ItemID == "" && r.QueueID == "" && len(answers) > 0 {
 		claim = len(answers) - 1
 	}
+	removed := false
 	if claim >= 0 {
 		a := answers[claim]
-		r.ClaimID, r.Origin, r.Proof = a.claimID, a.origin, a.proof
+		r.ClaimID, r.Origin, r.Proof, removed = a.claimID, a.origin, a.proof, a.removed
 	}
 	switch {
 	case r.ItemID != "":
@@ -553,8 +732,11 @@ func (t *keepTicket) receipt(r KeepReceipt, p Payload, err error, stopped bool) 
 	// Pending only as the add answers the caller: an answer turned into
 	// another (a private torrent that can never download, a Play that took
 	// the hash over) is not pending.
+	// An item that has finished is pending too while its files are not
+	// known: its id is recorded, and it is read again.
 	_, queued := pendingQueue(err)
-	pendingNow := pendingTorrent(err) != "" || queued
+	unlisted := errors.Is(err, ErrFilesIncomplete)
+	pendingNow := pendingTorrent(err) != "" || queued || r.ItemID != "" && stop == "" && unlisted
 	known := r.ItemID != "" || r.QueueID != ""
 	switch {
 	case err == nil && r.Sent:
@@ -567,12 +749,21 @@ func (t *keepTicket) receipt(r KeepReceipt, p Payload, err error, stopped bool) 
 		r.Outcome = KeepUnsent
 	case noItem:
 		r.Outcome = KeepRejected
+	case known && errors.Is(err, errKeepDead):
+		r.Outcome = KeepFailed // it can never be bound
 	case known && keepStoppedHere(err, stopped):
 		r.Outcome = KeepInterrupted
-	case known && keepDefinite(err):
+	case r.QueueID != "" && r.ItemID == "" && !removed && keepQueuedUncached(err):
+		// A queue entry this add made starts on its own: it is followed
+		// until it binds or is gone, never settled as nothing made.
+		r.Outcome = KeepPending
+	case known && (keepDefinite(err) || stop != "" && unlisted):
 		r.Outcome = KeepFailed
 	default:
 		r.Outcome = KeepUncertain
+	}
+	if err != nil && r.Sent && !unsafeID && r.ItemID != "" && r.ItemID == stoppedItem && r.Origin == originCreated && r.Proof == proofStrong {
+		r.SelectionStop, r.StopUntil = stop, stopUntil
 	}
 	// The ids are the ones the adapter used. One that reads as a link is
 	// not carried: an unsent or rejected outcome stays, any other is open.
@@ -589,6 +780,16 @@ func (t *keepTicket) receipt(r KeepReceipt, p Payload, err error, stopped bool) 
 		r.Outcome = KeepUncertain
 	}
 	return r
+}
+
+// keepQueuedUncached reports a definite answer that only says the content
+// is not cached (core.ErrNotCached, which ErrPrivateUncached wraps): the
+// queue entry it left can still become the content. A refusal, which also
+// reads as not cached, is a failure even with an entry, as are a block, an
+// item gone or failed, and unusable content, none of which reads as not
+// cached.
+func keepQueuedUncached(err error) bool {
+	return keepDefinite(err) && errors.Is(err, core.ErrNotCached) && !keepRefused(err)
 }
 
 // keepStoppedHere reports an acquisition this side stopped: a dispatch
@@ -610,7 +811,7 @@ func keepDefinite(err error) bool {
 		}
 	}
 	for _, definite := range []error{core.ErrNotCached, core.ErrPrivateUncached, ErrGone, ErrBlocked, ErrTooLarge, errNoVideo,
-		core.ErrWrongContent, core.ErrReleaseRejected} {
+		core.ErrWrongContent, core.ErrReleaseRejected, errKeepItemFailed} {
 		if errors.Is(err, definite) {
 			return true
 		}

@@ -23,7 +23,7 @@ func TestKeepReadWindow(t *testing.T) {
 							t.Errorf("endpoint cap: %v", err)
 						}
 					}
-					if _, err := tb.keepTorrents(keep); err != nil {
+					if _, _, err := tb.keepTorrents(keep); err != nil {
 						t.Fatal(i, err)
 					}
 				} else if a, err := p.Account(keep); err != nil || a.User != "owner" {
@@ -32,7 +32,7 @@ func TestKeepReadWindow(t *testing.T) {
 			}
 			var err error
 			if tb, ok := p.(*torBox); ok {
-				_, err = tb.keepTorrents(keep)
+				_, _, err = tb.keepTorrents(keep)
 			} else {
 				_, err = p.Account(keep)
 			}

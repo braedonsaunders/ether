@@ -1,13 +1,17 @@
 package keep
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
+	"database/sql"
 	"errors"
+	"maps"
 	"strconv"
 
 	"github.com/braedonsaunders/ether/internal/admins"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/vault"
 )
 
 var ErrForbidden = errors.New("keep: permission denied")
@@ -32,9 +36,31 @@ func (p Principal) reason() Reason {
 type ProfileFor func(context.Context, int64, core.RatingKey) (string, error)
 
 type Service struct {
-	Store      *Store
+	Store *Store
+	// Enabled is the owner's switch for Keep as a whole; nil is off.
+	Enabled    func() bool
 	ProfileFor ProfileFor
+	// Configured is the current credential fingerprint of each enabled
+	// debrid provider, read for each page (Evidence.Configured).
+	Configured func() map[string]string
+	// Titles names catalogued titles from the local mirror; optional.
+	Titles func(context.Context, []core.RatingKey) ([]core.Title, error)
+	// Tracks reads the stored probes of files (Media); optional.
+	Tracks func(context.Context, []vault.TrackTarget) (map[vault.TrackTarget]core.MediaInfo, error)
+	// CatalogTitle, Review and Holdings serve a candidate review (candidates.go):
+	// the catalogued title, Keep's own search with what it ruled out, and
+	// one reading of the accounts. Without CatalogTitle or Review a review fails.
+	CatalogTitle func(context.Context, core.RatingKey) (*core.Title, error)
+	Review       func(context.Context, *core.Title, string) (core.KeepReview, error)
+	Holdings     Holdings
+	// Work admits a review to the server's lifetime work: shutdown cancels
+	// it and waits for it, and admits none after it begins. Nil runs a
+	// review detached (tests).
+	Work func(context.Context) (context.Context, func(), bool)
 }
+
+// On reports whether Keep is switched on. The API asks before every change.
+func (s Service) On() bool { return s.Enabled != nil && s.Enabled() }
 
 // Keep records the wish and, for a film or episode, its first job atomically.
 // Show expansion will enqueue episodes together after catalogue resolution.
@@ -77,4 +103,84 @@ func (s Service) Unkeep(ctx context.Context, p Principal, id int64) (bool, error
 		return false, ErrForbidden
 	}
 	return s.Store.RemoveReason(ctx, id, p.reason())
+}
+
+// ConfirmLoss ends the freeze of the account a configured provider uses and
+// accepts the missing copies as they were shown (frozenSet): they are gone.
+// When the set has changed since, or the provider no longer uses a frozen
+// account, it changes nothing and returns ErrStale.
+func (s Service) ConfirmLoss(ctx context.Context, p Principal, provider, set string) error {
+	configured := map[string]string{}
+	if s.Configured != nil {
+		// Asked before the transaction holds a lock of the database.
+		maps.Copy(configured, s.Configured())
+	}
+	return s.confirmLoss(ctx, p, set, func(st *Store) (freeze, error) {
+		frozen, err := st.freezes(ctx, configured)
+		for _, f := range frozen {
+			if f.provider == provider {
+				return f, err
+			}
+		}
+		return freeze{}, cmp.Or(err, ErrStale)
+	})
+}
+
+// confirmLoss confirms the set of the freeze that frozen finds inside the
+// transaction.
+func (s Service) confirmLoss(ctx context.Context, p Principal, set string, frozen func(*Store) (freeze, error)) error {
+	if !p.Owner {
+		return ErrForbidden
+	}
+	return s.Store.tx(ctx, func(tx *sql.Tx) error {
+		st := s.Store.WithTx(tx)
+		if err := st.lockReadings(ctx); err != nil {
+			return err
+		}
+		f, err := frozen(st)
+		if err != nil {
+			return err
+		}
+		// No reading can add a miss now. A copy seen meanwhile only leaves
+		// the set, and the update below then leaves it alone.
+		shown, err := st.frozenSet(ctx, f)
+		if err != nil {
+			return err
+		}
+		if shown != set {
+			return ErrStale
+		}
+		fp := f.account
+		if err := changed(tx.ExecContext(ctx, `DELETE FROM keep_account_freezes WHERE account_fp=? AND frozen_at=?`, fp, f.at)); err != nil {
+			return err
+		}
+		st.tellList()
+		now, err := st.DatabaseTime(ctx)
+		if err != nil {
+			return err
+		}
+		released := HistoryEvent{Event: EventAccountReleased, Result: "confirmed", Actor: p.ID}
+		holds := map[int64]string{}
+		if err := st.each(ctx, `SELECT hold_id,provider_id FROM keep_routes WHERE `+missingRoutes, func(rows *sql.Rows) error {
+			var id int64
+			err := rows.Scan(&id, &released.Account)
+			holds[id] = released.Account
+			return err
+		}, fp); err != nil {
+			return err
+		}
+		if err := st.noteCopies(ctx, holds); err != nil {
+			return err
+		}
+		if err := st.lockRoutes(ctx, missingRoutes, fp); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE keep_routes SET `+markGone+`,updated_at=? WHERE `+missingRoutes, ms(now), ms(now), fp); err != nil {
+			return err
+		}
+		if err := st.record(ctx, now, released); err != nil {
+			return err
+		}
+		return s.Store.evidence(ctx, tx, "")
+	})
 }

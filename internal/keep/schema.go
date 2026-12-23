@@ -213,4 +213,97 @@ CREATE INDEX keep_routes_by_item ON keep_routes(item_id,hold_id) WHERE item_id<>
 	store.Register("keep", 8, `
 CREATE INDEX keep_jobs_adopting ON keep_jobs(adopting_hash) WHERE status='running' AND adopting_hash<>'';
 `)
+	// An old route starts at zero. The leader checks its binding before
+	// arming it. NULL routes include copies left behind by Unkeep.
+	store.Register("keep", 9, `
+CREATE TABLE keep_identities(
+ provider_id TEXT PRIMARY KEY,
+ credential_fp TEXT NOT NULL,
+ account_fp TEXT NOT NULL
+);
+ALTER TABLE keep_routes ADD COLUMN next_due INTEGER DEFAULT 0;
+`)
+	store.Register("keep", 10, `
+CREATE INDEX keep_routes_due ON keep_routes(next_due,provider_id,account_fp,hold_id) WHERE next_due IS NOT NULL;
+`)
+	// keep_routes_item goes: whoever looks for an account's copies reads
+	// keep_routes_account, and one copy is found by the primary key. It is
+	// dropped here because a step of indexes alone runs after the server
+	// listens, as keep/18 does.
+	store.Register("keep", 11, `
+CREATE INDEX keep_routes_account ON keep_routes(account_fp,provider_id,hold_id,item_id) WHERE next_due IS NOT NULL;
+DROP INDEX IF EXISTS keep_routes_item;
+`)
+	store.Register("keep", 12, `
+ALTER TABLE keep_routes ADD COLUMN first_miss_at INTEGER;
+ALTER TABLE keep_routes ADD COLUMN gone_at INTEGER;
+CREATE TABLE keep_account_freezes(
+ account_fp TEXT PRIMARY KEY,
+ frozen_at INTEGER NOT NULL
+);
+`)
+	store.Register("keep", 13, `
+ALTER TABLE keep_jobs ADD COLUMN wait_account_fp TEXT NOT NULL DEFAULT '';
+ALTER TABLE keep_jobs ADD COLUMN flag_at BIGINT;
+ALTER TABLE keep_jobs ADD COLUMN selection_stop TEXT NOT NULL DEFAULT '';
+`)
+	store.Register("keep", 14, `
+CREATE INDEX keep_jobs_flag ON keep_jobs(flag_at,id) WHERE flag_at IS NOT NULL AND status='waiting' AND outcome='waiting';
+`)
+	store.Register("keep", 15, `
+ALTER TABLE keep_bindings ADD COLUMN release_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE keep_bindings ADD COLUMN payload_crc BIGINT;
+`)
+	store.Register("keep", 16, `
+ALTER TABLE keep_jobs ADD COLUMN wait_provider_id TEXT NOT NULL DEFAULT '';
+`)
+	store.Register("keep", 17, `
+CREATE INDEX keep_jobs_wait_account ON keep_jobs(wait_provider_id,wait_account_fp) WHERE wait_account_fp<>'' AND status='waiting';
+`)
+	// A title's newest job, for a title with no active one (latestJobsSQL).
+	// keep_jobs_keep is its beginning, and progress is counted from the jobs
+	// shown, so nothing looks for a batch: both go.
+	store.Register("keep", 18, `
+CREATE INDEX keep_jobs_latest ON keep_jobs(keep_id,title_key,id DESC);
+DROP INDEX IF EXISTS keep_jobs_keep;
+DROP INDEX IF EXISTS keep_jobs_batch;
+`)
+	// Job.Found; an existing job has found nothing.
+	store.Register("keep", 21, `
+ALTER TABLE keep_jobs ADD COLUMN found INTEGER NOT NULL DEFAULT 0;
+`)
+	// A title's last candidate review (candidates.go): one row per binding,
+	// replaced by each review and removed with the binding. candidates holds
+	// the display rows, choices the tokens and the exact releases they name.
+	store.Register("keep", 22, `
+CREATE TABLE keep_candidates(
+ keep_id INTEGER NOT NULL,
+ title_key INTEGER NOT NULL,
+ keep_revision INTEGER NOT NULL,
+ binding_revision INTEGER NOT NULL,
+ profile TEXT NOT NULL,
+ checked_at INTEGER NOT NULL,
+ candidates TEXT NOT NULL,
+ choices TEXT NOT NULL DEFAULT '[]',
+ PRIMARY KEY(keep_id, title_key),
+ FOREIGN KEY(keep_id,title_key) REFERENCES keep_bindings(keep_id,title_key) ON DELETE CASCADE ON UPDATE CASCADE
+);
+`)
+	// keep_grabs is Keep's memory of the NZB downloads it sent (grabs.go):
+	// one row per identity the release has at the indexer, release_id being its
+	// hash, and rows of one download sharing grab_id. Rows stay for good, so nothing is downloaded
+	// twice.
+	store.Register("keep", 29, `
+CREATE TABLE keep_grabs(
+ indexer_id TEXT NOT NULL,
+ release_id TEXT NOT NULL,
+ grab_id TEXT NOT NULL,
+ outcome TEXT NOT NULL DEFAULT '',
+ content_key TEXT NOT NULL DEFAULT '',
+ sent_at INTEGER NOT NULL,
+ settled_at INTEGER NOT NULL DEFAULT 0,
+ PRIMARY KEY(indexer_id,release_id)
+);
+CREATE INDEX keep_grabs_download ON keep_grabs(grab_id);
+`)
 }
