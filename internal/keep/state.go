@@ -34,7 +34,7 @@ const (
 	NeedGoneFromAccount        // the chosen release left the account and nothing is putting it back
 	NeedAccountFullPaused      // waited on a full or paused account past the bound on waits
 	NeedPinUnavailable         // the title's pinned release cannot be had
-	NeedRemovedRepeatedly      // lost again and again: automatic put-back stopped
+	NeedRemovedRepeatedly      // lost again and again: put back once a day at most
 	NeedSelectFiles
 	NeedFailedOnAccount // the provider marks the chosen release's copy failed and nothing is replacing it
 	NeedRenumbered      // its number is another episode's now, or nobody's, and its own cannot be followed
@@ -111,8 +111,8 @@ const (
 	PinUnavailable            // a strict pin whose release cannot be had
 )
 
-// Loss rules: the third loss of a kept release within the window stops
-// automatic put-back and asks the owner.
+// Loss rules: the third loss of a kept title within the window is told to the
+// owner, and from then on it is put back once a day at most.
 const (
 	RepeatedLosses = 3
 	LossWindow     = 30 * 24 * time.Hour
@@ -125,6 +125,16 @@ type FileRoute struct {
 	Covers bool
 }
 
+// Repair is what becomes of a title whose copy is gone and that has no job.
+type Repair uint8
+
+const (
+	RepairNone    Repair = iota // nothing puts it back by itself
+	RepairQueued                // it has its turn later
+	RepairAddsOff               // the account takes no adds
+	RepairLost                  // the account it was lost on is not in use any more
+)
+
 // Input is everything State reads. Routes are the bound hold's routes
 // (empty when nothing is bound); Losses is LossesWithin's count.
 type Input struct {
@@ -134,6 +144,7 @@ type Input struct {
 	Pin     Pin
 	Payload bool // the release's payload (torrent descriptor or NZB) is stored
 	Losses  int
+	Repair  Repair
 	// Renumbered: the title waits for the owner since its episode was
 	// renumbered (TitleRow.RenumberedAt).
 	Renumbered bool
@@ -196,12 +207,13 @@ type view struct {
 	pin     Pin
 	payload bool
 	losses  int
+	repair  Repair
 	moved   bool
 }
 
 // StateOf is a kept title's state. It is pure: no clock, no I/O.
 func StateOf(in Input) State {
-	return decide(view{bound: in.Bound, held: routesHeld(in.Routes), job: in.Job, pin: in.Pin, payload: in.Payload, losses: in.Losses, moved: in.Renumbered})
+	return decide(view{bound: in.Bound, held: routesHeld(in.Routes), job: in.Job, pin: in.Pin, payload: in.Payload, losses: in.Losses, repair: in.Repair, moved: in.Renumbered})
 }
 
 // decide applies the rules in order; the first that matches wins.
@@ -227,6 +239,12 @@ func decide(v view) State {
 		return needs(NeedRenumbered)
 	case v.job == JobNone && (gone || !v.bound) && v.losses >= RepeatedLosses:
 		return needs(NeedRemovedRepeatedly)
+	case v.bound && v.held == heldNone && v.job == JobNone && v.repair == RepairLost:
+		return needs(NeedGoneFromAccount)
+	case gone && v.job == JobNone && v.repair == RepairQueued:
+		return notHeld(Waiting)
+	case gone && v.job == JobNone && v.repair == RepairAddsOff:
+		return notHeld(AddsOff)
 	case gone && v.job == JobNone:
 		return needs(NeedGoneFromAccount)
 	case failed && v.job == JobNone:

@@ -199,10 +199,15 @@ func seedKeptStates(t testing.TB, ctx context.Context, f *keptFixture) []keptSee
 	must(err)
 	seed(k, keptSeed{state: "needs-you/pin-unavailable"})
 	k = add("Again and Again", mine)
+	bind(k, "Again.and.Again.1080p", true, keep.RouteGone, "deb-1")
 	bs, err := f.st.Bindings(ctx, k.ID)
 	must(err)
-	bs[0].RecentLosses = []time.Time{now.Add(-72 * time.Hour), now.Add(-48 * time.Hour), now.Add(-24 * time.Hour)}
-	must(f.st.UpdateHistory(ctx, bs[0]))
+	_, err = f.db.ExecContext(ctx, `INSERT INTO keep_losses(keep_id,hold_id,account_fp,cause,at,times,due) VALUES(?,?,'deb-1','gone',?,3,0)`, k.ID, bs[0].HoldID, now.AddDate(0, 0, -1).UnixMilli())
+	must(err)
+	for cursor, done := "", false; !done; { // as the leader does once a term
+		cursor, done, err = f.st.CheckNeeds(ctx, cursor)
+		must(err)
+	}
 	seed(k, keptSeed{state: "needs-you/removed-repeatedly"})
 	k = add("Stuck Selection", mine)
 	job(k, "", func(j *keep.Job) { j.SetSelectionStop("the provider kept the files unselected") })

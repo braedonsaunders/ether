@@ -57,8 +57,8 @@ type showProgress struct {
 	// warns are its episodes that warn and that nobody else keeps: any other has a
 	// place of its own on the list.
 	warns int
-	// Of any episode: a copy is on no account in use and nobody is at work on that;
-	// one is on its way; a job is at work.
+	// Of any episode: a copy is on no account in use and nothing puts it back by
+	// itself (lossTurnSQL); one is on its way; a job is at work.
 	lost, downloading, looking bool
 }
 
@@ -76,23 +76,30 @@ func (s *Store) showProgress(ctx context.Context, id int64, accounts map[string]
 	all, out := &showProgress{show: sh}, map[int]SeasonProgress{}
 	all.seasons = out
 	there, args := copySQL(accounts)
+	loss := `0`
+	if known, err := s.lossesKnown(ctx); err != nil {
+		return nil, err
+	} else if known {
+		loss = lossTurnSQL
+	}
 	without := map[int64]int{} // the season of each keep that has no copy
 	by := showReason(sh.id)
 	if err := s.each(ctx, `SELECT m.season,k.id,CASE WHEN b.hold_id IS NULL THEN 0 ELSE 1 END,CASE WHEN b.hold_id IS NULL THEN 0 ELSE `+there+` END,m.airs_at,m.out,
- CASE WHEN b.job_need<>'' AND NOT `+listedSQL("k.id")+` THEN 1 ELSE 0 END,COALESCE(j.kind,''),COALESCE(j.outcome,''),CASE WHEN j.id IS NULL THEN 0 ELSE 1 END`+ofShowSQL+`
+ `+loss+`,CASE WHEN b.job_need<>'' AND NOT `+listedSQL("k.id")+` THEN 1 ELSE 0 END,COALESCE(j.kind,''),COALESCE(j.outcome,''),CASE WHEN j.id IS NULL THEN 0 ELSE 1 END`+ofShowSQL+`
  LEFT JOIN keep_jobs j ON j.keep_id=b.keep_id AND j.title_key=b.title_key AND j.status IN ('queued','running','waiting') AND j.binding_revision=b.revision`+inShowWhere, func(rows *sql.Rows) error {
-		var n, held, copied, aired, warns, active int
+		var n, held, copied, aired, loss, warns, active int
 		var id, airs int64
 		var j Job
-		err := rows.Scan(&n, &id, &held, &copied, &airs, &aired, &warns, &j.Kind, &j.Outcome, &active)
+		err := rows.Scan(&n, &id, &held, &copied, &airs, &aired, &loss, &warns, &j.Kind, &j.Outcome, &active)
 		all.warns += warns
 		at := JobNone
 		if j.Status = JobQueued; active != 0 {
 			_, at = jobOutcome(&j, 0)
 		}
 		all.downloading = all.downloading || at == JobDownloading || copied == 1
-		all.looking = all.looking || at == JobLooking || at == JobLookingAnother
-		all.lost = all.lost || held != 0 && copied == 0 && at == JobNone
+		gone := held != 0 && copied == 0 && at == JobNone
+		all.looking = all.looking || at == JobLooking || at == JobLookingAnother || gone && loss == lossTurn
+		all.lost = all.lost || gone && loss < lossTurn
 		if held == 0 && !(Member{AirsAt: fromMS(airs), Out: aired != 0}).Aired(now) {
 			return err
 		}
@@ -162,6 +169,17 @@ func (s *Store) showProgress(ctx context.Context, id int64, accounts map[string]
 	return all, nil
 }
 
+// How an open loss goes on (lossTurnSQL).
+const (
+	lossTurn  = 2 // it has its turn, or is at work
+	lossRests = 3 // it goes on by itself, later
+)
+
+// lossTurnSQL is that of the title of a binding b: 0 for none, and 1 for one that
+// waits for a person.
+var lossTurnSQL = `CASE WHEN ` + lossNeedSQL + `<>'' THEN 1 ELSE COALESCE((SELECT CASE WHEN l.why='` + lossPick + `' THEN 1 WHEN COALESCE(l.due,0)=0 THEN 2 ELSE 3 END
+ FROM keep_losses l WHERE l.keep_id=b.keep_id AND l.ended IS NULL AND l.why<>'` + lossBack + `'),0) END`
+
 // copySQL is what there is of the hold of a binding b on the accounts in use: 2 for
 // a copy, 1 for one on its way, else 0.
 func copySQL(accounts map[string]string) (query string, args []any) {
@@ -180,7 +198,8 @@ type ShowSum struct {
 }
 
 // sum is the one rule for it. An episode that misses a copy without a job is no
-// problem: its season has its turn. One that warns is, or whose copy went.
+// problem: its season has its turn. One that warns is, or whose copy went and does
+// not come back by itself.
 func (p *showProgress) sum() ShowSum {
 	var out ShowSum
 	looking := p.looking

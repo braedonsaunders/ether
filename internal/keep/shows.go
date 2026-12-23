@@ -152,11 +152,12 @@ func (s *Store) takeUp(ctx context.Context, tx *sql.Tx, k Keep, batch string) er
 // leaveToShow follows the last person's Unkeep of a title its show still
 // keeps, in its transaction: the title leaves the list, and whatever was
 // started for people ends, a search or a pick, at work or failed, with what it
-// warned of. A season's job goes on: it was the show's. What an open add of a
+// warned of. A season's job goes on, for it was the show's, and so does one that
+// puts a lost copy back, which nobody pressed for. What an open add of a
 // person's brings stays on the account, tied to nothing, as after an Unkeep.
 func (s *Store) leaveToShow(ctx context.Context, tx *sql.Tx, id int64) error {
 	st := s.WithTx(tx)
-	jobs, err := st.lockIDs(ctx, `SELECT id FROM keep_jobs WHERE keep_id=? AND kind<>'`+string(JobSeason)+`' AND (status IN ('queued','running','waiting') OR status='failed' AND id=(SELECT MAX(id) FROM keep_jobs WHERE keep_id=?))`, id, id)
+	jobs, err := st.lockIDs(ctx, `SELECT id FROM keep_jobs WHERE keep_id=? AND kind NOT IN ('`+string(JobSeason)+`','`+string(JobPutBack)+`') AND (status IN ('queued','running','waiting') OR status='failed' AND id=(SELECT MAX(id) FROM keep_jobs WHERE keep_id=?))`, id, id)
 	if err != nil {
 		return err
 	}

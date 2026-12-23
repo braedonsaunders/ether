@@ -265,3 +265,21 @@ func TestActiveJobOrder(t *testing.T) {
 		}
 	}
 }
+
+// What a title without a job shows of the repair that is to come, or is not.
+func TestStateOfRepair(t *testing.T) {
+	for repair, want := range map[Repair]string{RepairNone: "needs-you/gone-from-account", RepairQueued: "not-held/waiting", RepairAddsOff: "not-held/adds-off", RepairLost: "needs-you/gone-from-account"} {
+		in := Input{Bound: true, Routes: []FileRoute{{Status: RouteGone, Covers: true}}, Repair: repair}
+		if got := StateOf(in).String(); got != want {
+			t.Errorf("%d: %s, want %s", repair, got, want)
+		}
+		in.Routes[0].Status = RouteFailed
+		if got := StateOf(in).String(); got != "needs-you/failed-on-account" {
+			t.Errorf("%d, failed: %s", repair, got)
+		}
+		// The account is not in use: its copies are not read.
+		if in.Routes = nil; (StateOf(in).String() == "needs-you/gone-from-account") != (repair == RepairLost) {
+			t.Errorf("%d, no copy: %s", repair, StateOf(in))
+		}
+	}
+}

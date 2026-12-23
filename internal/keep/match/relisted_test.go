@@ -92,7 +92,7 @@ func TestPackListedAgain(t *testing.T) {
 				k := must(s.Add(ctx, keep.Keep{TitleKey: core.EpisodeKey(2, 1, n)}, keep.Reason{Reason: "owner"}))
 				run(n, must(s.AddJob(ctx, keep.Job{KeepID: k.ID, Kind: keep.JobAdd})))
 			}
-			const ready, lost = "ready ", "needs-you/gone-from-account "
+			const ready, lost = "ready ", "not-held/waiting "
 			states("kept", ready+ready)
 			read(keep.CopyHas)
 			read(keep.CopyHas)

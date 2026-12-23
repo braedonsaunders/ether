@@ -88,6 +88,119 @@ type TitleRow struct {
 	Story        Story
 	RenumberedAt time.Time
 	BlockedBy    core.RatingKey
+	// Loss is the title's open loss, nil for none or while it is Ready.
+	Loss *TitleLoss
+}
+
+// TitleLoss is a title's lost copy that nothing has replaced yet.
+type TitleLoss struct {
+	Cause string // gone or failed
+	At    time.Time
+	Times int    // which loss of the title it was within LossWindow
+	Waits string // why it is not put back now; empty while its own job does, or it is about to be
+	Next  time.Time
+	need  string // lossNeedSQL
+}
+
+// repair is what the loss means for the title's state: it waits only where
+// something will be tried at a time that is known.
+func (l *TitleLoss) repair() Repair {
+	switch {
+	case l == nil:
+		return RepairNone
+	case l.Waits == lossNoAccount:
+		return RepairLost
+	case l.Cause != lossGone:
+		return RepairNone
+	case l.Waits == lossAddsOff:
+		return RepairAddsOff
+	case slices.Contains([]string{"", lossAllowance, lossDaily, lossWait, lossWithPack, lossSearch}, l.Waits):
+		return RepairQueued
+	}
+	return RepairNone
+}
+
+// titleLosses reads the open losses of the bindings where (on keep_bindings b)
+// selects, by keep.
+func (s *Store) titleLosses(ctx context.Context, where string, now time.Time, args ...any) (map[int64]*TitleLoss, error) {
+	out, turns, working := map[int64]*TitleLoss{}, map[*TitleLoss]string{}, map[int64]LostTorrent{}
+	if ok, err := s.lossesKnown(ctx); err != nil || !ok {
+		return out, err
+	}
+	if err := s.each(ctx, `SELECT l.keep_id,l.cause,l.at,l.times,COALESCE(l.due,-1),l.why,l.account_fp,l.hold_id,`+lossNeedSQL+` FROM keep_bindings b JOIN keep_losses l ON l.keep_id=b.keep_id AND l.ended IS NULL`+where, func(rows *sql.Rows) error {
+		var keep, at, due, hold int64
+		var account string
+		l := &TitleLoss{}
+		err := rows.Scan(&keep, &l.Cause, &at, &l.Times, &due, &l.Waits, &account, &hold, &l.need)
+		l.At = fromMS(at)
+		switch {
+		case due == -1:
+			l.Waits, working[keep] = "", LostTorrent{hold, account}
+		case due > ms(now):
+			l.Next = fromMS(due)
+		case l.Waits == "" || l.Waits == lossAllowance:
+			turns[l] = account
+		}
+		out[keep] = l
+		return err
+	}, args...); err != nil {
+		return out, err
+	}
+	if err := s.waitingLosses(ctx, out, working, now); err != nil || len(turns) == 0 {
+		return out, err
+	}
+	places, err := s.places(ctx, now)
+	for l, account := range turns {
+		if free, full := places[account]; full {
+			l.Waits, l.Next = lossAllowance, free
+		}
+	}
+	return out, err
+}
+
+// lossJobsSQL selects the jobs at work for titles whose loss waits for one.
+const lossJobsSQL = `SELECT l.keep_id,l.hold_id,l.account_fp,j.kind='put-back',COALESCE(j.due_at,0) FROM keep_losses l JOIN keep_jobs j ON j.keep_id=l.keep_id AND j.status IN ` + activeStatus + ` WHERE l.ended IS NULL AND l.due IS NULL`
+
+// waitingLosses says of the losses whose torrents are in working what job they
+// wait for, and when that goes on, if it waits itself: the repair that another
+// title of the torrent leads, or else what the title's own job does.
+func (s *Store) waitingLosses(ctx context.Context, losses map[int64]*TitleLoss, working map[int64]LostTorrent, now time.Time) error {
+	if len(working) == 0 {
+		return nil
+	}
+	type job struct {
+		keep int64
+		at   time.Time
+	}
+	leads, own := map[LostTorrent]job{}, map[int64]job{}
+	if err := s.each(ctx, lossJobsSQL, func(rows *sql.Rows) error {
+		var keep, at int64
+		var lost LostTorrent
+		var repairs bool
+		err := rows.Scan(&keep, &lost.Hold, &lost.Account, &repairs, &at)
+		j := job{keep: keep}
+		if at > ms(now) {
+			j.at = fromMS(at)
+		}
+		if repairs {
+			leads[lost] = j
+		} else {
+			own[keep] = j
+		}
+		return err
+	}); err != nil {
+		return err
+	}
+	for keep, lost := range working {
+		if j, ok := leads[lost]; ok {
+			if j.keep != keep {
+				losses[keep].Waits, losses[keep].Next = lossWithPack, j.at
+			}
+		} else if j, ok := own[keep]; ok {
+			losses[keep].Waits, losses[keep].Next = lossSearch, j.at
+		}
+	}
+	return nil
 }
 
 // ErrPending is a read whose index or backfill an upgrade is still building.
@@ -172,7 +285,8 @@ func (s *Store) applied(ctx context.Context, component string, versions ...int) 
 // on cards and in job_need: nothing without the binding's revision; looking
 // for an active job without an outcome; a failed job's outcome. A season's job
 // gives nobody anything to see to, whatever it waits for and whoever closed it:
-// the season goes on with another release.
+// the season goes on with another release. The end of one that puts a lost copy
+// back says nothing either: its loss does.
 func jobOutcome(j *Job, revision int64) (active *Job, out JobOutcome) {
 	switch {
 	case j == nil || j.BindingRevision != revision:
@@ -183,6 +297,8 @@ func jobOutcome(j *Job, revision int64) (active *Job, out JobOutcome) {
 		return j, cmp.Or(j.Outcome, JobLooking)
 	case j.Status == JobFailed && j.Kind == JobSeason:
 		return nil, JobNoRelease
+	case j.Status == JobFailed && j.Kind == JobPutBack:
+		return nil, JobNone
 	case j.Status == JobFailed:
 		return nil, j.Outcome
 	}
@@ -465,12 +581,20 @@ func (s *Store) readRows(ctx context.Context, e Evidence, where string, args ...
 	if err != nil {
 		return nil, nil, err
 	}
+	losses, err := s.titleLosses(ctx, where, now, args...)
+	if err != nil {
+		return nil, nil, err
+	}
 	var out []TitleRow
 	for _, b := range bindings {
 		row := TitleRow{Binding: b, Hold: holds[b.HoldID], Routes: routes[b.HoldID], ReviewedAt: reviewed[[2]int64{b.KeepID, int64(b.TitleKey)}], PayloadCRC: crcs[key{b.KeepID, b.TitleKey}]}
 		note := notes[[2]int64{b.KeepID, int64(b.TitleKey)}]
 		row.OpenFailed, row.OpenFailedAt = note.reason, note.at
-		in := Input{Bound: b.HoldID != 0, Pin: e.Pins[b.TitleKey], Losses: LossesWithin(b.RecentLosses, now)}
+		in := Input{Bound: b.HoldID != 0, Pin: e.Pins[b.TitleKey]}
+		loss := losses[b.KeepID]
+		if in.Repair = loss.repair(); loss != nil {
+			in.Losses = loss.Times
+		}
 		story := stories[[2]int64{b.KeepID, int64(b.TitleKey)}]
 		row.Story, row.RenumberedAt, row.BlockedBy, in.Renumbered = story.story, story.renumberedAt, story.blockedBy, !story.renumberedAt.IsZero()
 		row.Hold.ReleaseID = b.ReleaseID
@@ -488,9 +612,12 @@ func (s *Store) readRows(ctx context.Context, e Evidence, where string, args ...
 			in.Routes = append(in.Routes, FileRoute{Status: r.Status, Covers: r.Selection.Covers(b.FilePath)})
 		}
 		row.Active, in.Job = jobOutcome(latest[key{b.KeepID, b.TitleKey}], b.Revision)
+		row.Loss = loss
 		row.warn(latest[key{b.KeepID, b.TitleKey}], in.Job)
 		row.Pick = pickSummary(latest[key{b.KeepID, b.TitleKey}], b.Revision)
-		row.State = StateOf(in)
+		if row.State = StateOf(in); row.State.Kind == Ready {
+			row.Loss = nil
+		}
 		adds := sent[key{b.KeepID, b.TitleKey}]
 		if row.AddOpen = len(adds) > 0; row.Active != nil {
 			row.AddSentAt = adds[row.Active.ID]
@@ -501,8 +628,9 @@ func (s *Store) readRows(ctx context.Context, e Evidence, where string, args ...
 }
 
 // warn sets what the title gives the owner to see to, by the rule of
-// job_need (fillNeeds): its job's end, else that it was renumbered, else a
-// hand pick that did not open.
+// job_need (fillNeeds): its job's end, else that it was renumbered, else that it
+// was lost again and again or cannot be put back, else a hand pick that did not
+// open.
 func (r *TitleRow) warn(j *Job, out JobOutcome) {
 	switch out {
 	case JobExhausted:
@@ -515,6 +643,8 @@ func (r *TitleRow) warn(j *Job, out JobOutcome) {
 		switch {
 		case out == JobNone && !r.RenumberedAt.IsZero():
 			r.Warning, r.WarningAt = needNames[NeedRenumbered], r.RenumberedAt
+		case r.Loss != nil && r.Loss.need != "":
+			r.Warning, r.WarningAt = r.Loss.need, r.Loss.At
 		case r.OpenFailed != "" && r.BoundBy == BoundByPick:
 			r.Warning, r.WarningAt = string(needOpenFailed), r.OpenFailedAt
 		}
@@ -569,7 +699,7 @@ func seedNeeds(d store.Dialect) func(context.Context, *sql.Tx, string) (string, 
 		} else if !done {
 			where, args = where+` AND (b.keep_id,b.title_key)<=(?,?)`, append(args, to[0], to[1])
 		}
-		_, err = fillNeeds(ctx, tx, d, nil, recorded(ctx, tx, 23), recorded(ctx, tx, renumberStep), where, args...)
+		_, err = fillNeeds(ctx, tx, d, nil, recorded(ctx, tx, 23), recorded(ctx, tx, renumberStep), recorded(ctx, tx, lossStep), where, args...)
 		return fmt.Sprint(to[0], to[1]), done, err
 	}
 }
@@ -607,7 +737,7 @@ func (s *Store) needsMoved(ctx context.Context, where string, args ...any) (bool
 		s.touchKeep(id)
 	}
 	moved, err := fillNeeds(ctx, s.db, store.DialectOf(s.pool), func() (bool, error) { return s.applied(ctx, "keep", 18, 19) },
-		func() (bool, error) { return s.applied(ctx, "keep", 23) }, func() (bool, error) { return s.applied(ctx, "keep", renumberStep) }, where, args...)
+		func() (bool, error) { return s.applied(ctx, "keep", 23) }, func() (bool, error) { return s.applied(ctx, "keep", renumberStep) }, func() (bool, error) { return s.lossesKnown(ctx) }, where, args...)
 	if moved {
 		s.tellList() // also of a title that has no row there
 	}
@@ -661,11 +791,12 @@ const needColumns = `keep_id,title_key,binding_revision,kind,status,outcome`
 // fillNeeds locks the bindings in key order and, once ready says the job
 // index and the column exist, stores what each one warns, wherever that
 // differs from what is stored: its job's outcome if that warns, else, once
-// marked says keep/30 is recorded, that it was renumbered (needRenumbered),
-// else, once notes says keep/23 is recorded, a hand pick's current kept-open
+// marked says keep/30 is recorded, that it was renumbered (needRenumbered), else
+// once losses says keep/42 is, what its loss gives to see to (lossNeedSQL), also
+// with a job at work, else, once notes says keep/23 is recorded, a hand pick's current kept-open
 // note (needOpenFailed), else nothing. It is the one rule for job_need. moved:
 // one of them changed.
-func fillNeeds(ctx context.Context, q querier, d store.Dialect, ready, notes, marked func() (bool, error), where string, args ...any) (moved bool, err error) {
+func fillNeeds(ctx context.Context, q querier, d store.Dialect, ready, notes, marked, losses func() (bool, error), where string, args ...any) (moved bool, err error) {
 	if ready != nil {
 		if ok, err := ready(); err != nil || !ok {
 			return false, err
@@ -683,19 +814,26 @@ func fillNeeds(ctx context.Context, q querier, d store.Dialect, ready, notes, ma
 	} else if ok {
 		renumbered = `CASE WHEN ` + currentRenumbered + ` THEN 1 ELSE 0 END`
 	}
+	lost := `''`
+	if ok, err := losses(); err != nil {
+		return false, err
+	} else if ok {
+		lost = lossNeedSQL
+	}
 	st := &Store{db: q}
 	type binding struct {
 		revision int64
 		need     JobOutcome
 		noted    bool
 		moved    bool
+		lost     JobOutcome
 	}
 	bindings := map[[2]int64]binding{}
-	err = st.each(ctx, `SELECT keep_id,title_key,revision,job_need,`+noted+`,`+renumbered+` FROM keep_bindings b`+where+` ORDER BY keep_id,title_key`+store.ForUpdate(d), func(rows *sql.Rows) error {
+	err = st.each(ctx, `SELECT keep_id,title_key,revision,job_need,`+noted+`,`+renumbered+`,`+lost+` FROM keep_bindings b`+where+` ORDER BY keep_id,title_key`+store.ForUpdate(d), func(rows *sql.Rows) error {
 		var k [2]int64
 		var b binding
 		var note, moved int64
-		err := rows.Scan(&k[0], &k[1], &b.revision, &b.need, &note, &moved)
+		err := rows.Scan(&k[0], &k[1], &b.revision, &b.need, &note, &moved, &b.lost)
 		b.noted, b.moved = note == 1, moved == 1
 		bindings[k] = b
 		return err
@@ -718,6 +856,9 @@ func fillNeeds(ctx context.Context, q querier, d store.Dialect, ready, notes, ma
 		}
 		if idle && b.moved {
 			need = needRenumbered
+		}
+		if need == JobNone {
+			need = b.lost
 		}
 		if need == JobNone && b.noted {
 			need = needOpenFailed

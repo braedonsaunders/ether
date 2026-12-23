@@ -84,6 +84,9 @@ func (s *Store) Advance(ctx context.Context, expected Job, node string, epoch in
 		if next.Status != JobRunning {
 			next.OwnerNode = j.OwnerNode
 		}
+		if err := st.lockRepaired(ctx, next); err != nil {
+			return err
+		}
 		if err := checkLeader(ctx, tx, s.pool, node, epoch); err != nil {
 			return err
 		}

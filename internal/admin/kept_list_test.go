@@ -151,7 +151,7 @@ func TestKeptListStatus(t *testing.T) {
 	if len(got) == 0 || !slices.Equal(got, attention) || page["counts"].(map[string]any)["warning"] != float64(len(got)) {
 		t.Errorf("warning=1 lists %v, attention=1 %v", got, attention)
 	}
-	codes := []string{"nothing-added", "account-full-or-paused", "select-files", "open-failed", "renumbered"}
+	codes := []string{"nothing-added", "account-full-or-paused", "select-files", "open-failed", "removed-repeatedly", "gone-from-account", "renumbered"}
 	for _, k := range page["keeps"].([]any) {
 		w, _ := k.(map[string]any)["titles"].([]any)[0].(map[string]any)["warning"].(map[string]any)
 		by, blocked := w["blockedBy"].(map[string]any)

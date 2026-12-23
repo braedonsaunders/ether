@@ -29,7 +29,7 @@ func TestObserveNewCopy(t *testing.T) {
 	const (
 		hash    = "0123456789012345678901234567890123456789"
 		ready   = "ready"
-		lost    = "needs-you/gone-from-account"
+		lost    = "not-held/waiting" // to be put back
 		present = " 1:present/0"
 		first   = " 1:present/1"
 		gone    = " 1:gone/2"

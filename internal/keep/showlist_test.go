@@ -139,6 +139,24 @@ func TestListedShow(t *testing.T) {
 		check(t, l.s.tx(ctx, func(tx *sql.Tx) error { return l.s.evidence(ctx, tx, EvidenceHold(b.HoldID)) }))
 		l.told(string(step.status), step.want)
 	}
+	// A copy that went is no problem while something puts it back.
+	l.exec(`UPDATE keep_routes SET status='gone' WHERE hold_id=?`, b.HoldID)
+	l.exec(`INSERT INTO keep_losses(keep_id,hold_id,account_fp,cause,at,times) VALUES(?,?,'a','gone',1,1)`, b.KeepID, b.HoldID)
+	loss := func(due any, why, want string) {
+		t.Helper()
+		l.exec(`UPDATE keep_losses SET due=?,why=?`, due, why)
+		check(t, l.s.RefreshList(ctx, []int64{b.KeepID}))
+		l.told("lost: "+why, want)
+	}
+	later := ms(l.clock.db.AddDate(0, 0, 1))
+	loss(0, "", "looking 2/3")
+	loss(nil, "", "looking 2/3")
+	loss(later, lossDaily, "waiting 2/3")
+	loss(later, lossPick, "problem 2/3")
+	loss(later, lossGivenUp, "problem 2/3")
+	l.exec(`DELETE FROM keep_losses`)
+	l.exec(`UPDATE keep_routes SET status='present' WHERE hold_id=?`, b.HoldID)
+	check(t, l.s.RefreshList(ctx, []int64{b.KeepID}))
 	l.inUse = map[string]string{"p": "another"}
 	l.worker.hear(true)
 	l.told("its account is not in use", "problem 0/3")

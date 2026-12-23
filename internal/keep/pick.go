@@ -55,6 +55,12 @@ type Pick struct {
 	// (core.Release.SourceLanguage). Only a season's job has it: it is ranked
 	// without its source.
 	Language string `json:"language,omitempty"`
+	// By, FileSize and Account are of a release that is put back (Job.Repairs):
+	// what had made it the title's choice, which it is again, the size of its
+	// file, and the account that lost it.
+	By       BoundBy `json:"by,omitempty"`
+	FileSize int64   `json:"file_size,omitempty"`
+	Account  string  `json:"account,omitempty"`
 	// Sent: a season's job has begun its one add (Job.Sent).
 	Sent bool `json:"sent,omitempty"`
 	// End and EndUntil (milliseconds) are how a season's job ended
@@ -387,6 +393,10 @@ func (s Service) ClearPick(ctx context.Context, p Principal, key core.RatingKey)
 		if err != nil {
 			return err
 		}
+		// Its loss is locked before the season's rows (locks.go).
+		if err := st.lookAgain(ctx, k.ID); err != nil {
+			return err
+		}
 		switch {
 		case !wanted: // nothing is started for it
 			if err = st.dismissPick(ctx, j); err == nil {
@@ -459,7 +469,7 @@ func (s Service) pickTx(ctx context.Context, key core.RatingKey, clearing bool, 
 		}
 		var cur *Job
 		switch j, err := activeJob(ctx, tx, k.ID, key); {
-		case err == nil && j.Status != JobParked && (clearing || j.Kind != JobSeason):
+		case err == nil && j.Status != JobParked && (clearing || !j.yields()):
 			return ErrBusy
 		case err == nil:
 			cur = &j

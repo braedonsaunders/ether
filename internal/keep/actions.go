@@ -116,7 +116,8 @@ func (s Service) Act(ctx context.Context, p Principal, key core.RatingKey, a Act
 			}
 			return ErrBusy
 		}
-		if err == nil && cur.Status != JobParked && (a != ActionSearch || cur.Kind != JobSeason) {
+		_, repairs := cur.Repairs()
+		if err == nil && cur.Status != JobParked && !repairs && (a != ActionSearch || cur.Kind != JobSeason) {
 			return ErrBusy
 		}
 		if a == ActionSearch && (err == nil || errors.Is(err, ErrNotFound)) {
@@ -134,7 +135,7 @@ func (s Service) Act(ctx context.Context, p Principal, key core.RatingKey, a Act
 			current = picked && last.ID == cur.ID
 		}
 		switch {
-		case err == nil && a == ActionRetry && !Retryable(cur):
+		case err == nil && a == ActionRetry && !repairs && !Retryable(cur):
 			return ErrNotEligible
 		case current:
 			// Retry keeps the exact release; only its probe cursor is dropped.

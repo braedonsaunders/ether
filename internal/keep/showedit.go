@@ -326,6 +326,9 @@ func (s *Store) changeShow(ctx context.Context, sh showRow, next ShowPolicy, pro
 		string(now), profile, store.BoolInt(write), before, ms(s.now()), sh.id); err != nil {
 		return false, err
 	}
+	if err := s.changeLosses(ctx, lossChange{where: `why IN (?,?,?) AND keep_id IN (` + showEpisodesSQL + `)`, args: []any{lossAutoOff, lossNotWanted, lossUnfit, showReason(sh.id).Source}}); err != nil {
+		return false, err
+	}
 	if sh.kept {
 		if err := s.recordNow(ctx, HistoryEvent{Title: sh.key, Event: EventShowChanged, Result: result, Actor: by.actor()}); err != nil {
 			return false, err

@@ -277,6 +277,12 @@ func (s *Store) Publish(ctx context.Context, j Job, h Hold, r Route, b Binding) 
 				return err
 			}
 		}
+		if refused != nil {
+			r.HoldID = h.ID
+			if err := st.sighted(ctx, r); err != nil {
+				return err
+			}
+		}
 		return s.notify(ctx, tx)
 	})
 	if err != nil {
@@ -453,9 +459,6 @@ func (s *Store) replaceChoice(ctx context.Context, b Binding, former int64, park
 	if err := s.cancelParked(ctx, parked); err != nil {
 		return err
 	}
-	if err := s.refreshNeeds(ctx, oneBinding, b.KeepID, b.TitleKey); err != nil {
-		return err
-	}
 	if b.HoldID != 0 {
 		now, err := s.DatabaseTime(ctx)
 		if err != nil {
@@ -465,10 +468,34 @@ func (s *Store) replaceChoice(ctx context.Context, b Binding, former int64, park
 			return err
 		}
 	}
+	if err := s.rebound(ctx, b); err != nil {
+		return err
+	}
+	// Its loss is one of the things that are warned of.
+	if err := s.refreshNeeds(ctx, oneBinding, b.KeepID, b.TitleKey); err != nil {
+		return err
+	}
 	if former != 0 && former != b.HoldID {
 		return removeUnused(ctx, s.db, former)
 	}
 	return nil
+}
+
+// rebound says of a title that got another binding, or lost its own, what that
+// means for its loss and for those of its torrent.
+func (s *Store) rebound(ctx context.Context, b Binding) error {
+	if any, err := s.AnyLost(ctx); err != nil || !any {
+		return err
+	}
+	at, err := s.DatabaseTime(ctx)
+	if err != nil {
+		return err
+	}
+	c := lossChange{at: at, where: `keep_id=?`, args: []any{b.KeepID}}
+	if b.HoldID != 0 {
+		c.holds = []int64{b.HoldID}
+	}
+	return s.changeLosses(ctx, c)
 }
 
 // removeUnused drops a hold nothing is bound to any more, or takes its routes

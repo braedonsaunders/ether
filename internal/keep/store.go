@@ -252,9 +252,10 @@ type Store struct {
 
 // changeHook is shared by a store and its transaction views.
 type changeHook struct {
-	mu    sync.Mutex
-	local []*func(context.Context)
-	inTx  []*func(context.Context, *sql.Tx) error
+	repairs RepairEnv // SetRepairs
+	mu      sync.Mutex
+	local   []*func(context.Context)
+	inTx    []*func(context.Context, *sql.Tx) error
 	// The evidence hooks hear of committed changes to what the Kept page
 	// reads for Ready, with the keys they touch (EvidenceKeep and its
 	// kin; empty is everything). They are not gated by quiet.
@@ -744,6 +745,12 @@ func (s *Store) insertReason(ctx context.Context, tx *sql.Tx, k Keep, r Reason, 
 		return false, err
 	}
 	st.tellList()
+	if r.Reason != ReasonMonitor {
+		// Of what its show does not repair by itself a person has it repaired.
+		if err := st.lookAgain(ctx, k.ID); err != nil {
+			return false, err
+		}
+	}
 	if err := st.recordKept(ctx, k, r); err != nil || r.Reason == ReasonMonitor {
 		return false, err
 	}
@@ -895,6 +902,9 @@ func (s *Store) endKeeps(ctx context.Context, ids []int64, r Reason) error {
 	if err := s.lockHoldRoutes(ctx, holds...); err != nil {
 		return err
 	}
+	if err := s.endLosses(ctx, ids); err != nil {
+		return err
+	}
 	if ok, err := s.applied(ctx, "keep", seasonStep); err != nil {
 		return err
 	} else if ok {
@@ -995,6 +1005,10 @@ WHERE id=? AND revision=?`, k.Slot, k.Profile, monitor, targets, ms(now), k.ID, 
 			return err
 		}
 		if _, err := st.byIDs(ctx, releaseSQL, ids); err != nil {
+			return err
+		}
+		// What its lost copy had nothing for may do now.
+		if err := st.lookAgain(ctx, k.ID); err != nil {
 			return err
 		}
 		if err := s.evidence(ctx, tx, EvidenceKeep(k.ID)); err != nil {

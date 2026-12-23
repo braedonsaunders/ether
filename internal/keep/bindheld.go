@@ -153,6 +153,9 @@ func (s *Store) bindPage(ctx context.Context, show int64, seen SeasonSeen, conte
 	if err := s.lockHoldRoutes(ctx, h.ID); err != nil {
 		return nil, err
 	}
+	if err := s.lockLosses(ctx, 0, content); err != nil { // before the season's row (locks.go)
+		return nil, err
+	}
 	if seen.Season != 0 {
 		if same, err := s.sameSeason(ctx, seasonKey{sh.key, seen.Season}, seen.Marks); err != nil || !same {
 			return nil, cmp.Or(err, ErrStale)
@@ -255,5 +258,5 @@ func (s *Store) seenAgain(ctx context.Context, show, hold int64, page []Fill) er
 			return err
 		}
 	}
-	return nil
+	return s.sighted(ctx, Route{HoldID: hold, Status: RoutePresent})
 }

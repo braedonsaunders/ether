@@ -814,6 +814,10 @@ func (s *Store) lockSteps(ctx context.Context, steps []step) error {
 	if found != len(keeps) {
 		return ErrStale
 	}
+	// A lost copy may be put back once its title is right again.
+	if err := s.lookAgain(ctx, keeps...); err != nil {
+		return err
+	}
 	if err := inChunks(moved, func(in string, args []any) error {
 		return s.each(ctx, `SELECT id FROM keep_dispatches WHERE keep_id`+in+` ORDER BY id`+lock, func(*sql.Rows) error { return nil }, args...)
 	}); err != nil {

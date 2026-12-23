@@ -270,6 +270,9 @@ func (s Service) confirmLoss(ctx context.Context, p Principal, set string, accou
 		if err := st.wipeEvidence(ctx, fp, failures); err != nil {
 			return err
 		}
+		if err := st.changeLosses(ctx, lossChange{holds: slices.Collect(maps.Keys(holds)), at: now, where: thawed, args: []any{fp}}); err != nil {
+			return err
+		}
 		if failures {
 			if _, err := tx.ExecContext(ctx, `UPDATE keep_account_reads SET confirmed_at=? WHERE account_fp=?`, ms(now), fp); err != nil {
 				return err

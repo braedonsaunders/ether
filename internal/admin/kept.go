@@ -682,6 +682,19 @@ func keptRow(row keep.TitleRow, details bool, accounts map[string][2]string) map
 		}
 		out["openFailed"] = note
 	}
+	// Its copy is gone or failed, and nothing has replaced it yet.
+	if l := row.Loss; l != nil {
+		loss := map[string]any{"cause": l.Cause}
+		keptTime(loss, "at", l.At)
+		if l.Times > 0 {
+			loss["times"] = l.Times
+		}
+		if l.Waits != "" {
+			loss["waits"] = l.Waits
+			keptTime(loss, "nextAt", l.Next)
+		}
+		out["loss"] = loss
+	}
 	// What the title gives the owner to see to; it can be ready all the same.
 	if row.Warning != "" {
 		warning := map[string]any{"code": row.Warning}

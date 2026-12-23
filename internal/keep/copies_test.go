@@ -124,7 +124,7 @@ func TestNewCopyOfPack(t *testing.T) {
 			w.readCopy(map[string]int{}, nil)
 			w.readCopy(map[string]int{"new": 1}, files)
 			for e, k := range keeps {
-				want := "needs-you/gone-from-account"
+				want := "not-held/waiting" // lost, to be put back
 				if tc.ready[e] {
 					want = "ready"
 				}
@@ -245,7 +245,7 @@ func TestNewCopiesTogether(t *testing.T) {
 // whose answers leave it open loses nothing, and what a recorded copy did
 // not prove at first is asked again, never taken as lacking.
 func TestNewCopyTitleByTitle(t *testing.T) {
-	const ready, lost = "ready", "needs-you/gone-from-account"
+	const ready, lost = "ready", "not-held/waiting"
 	e1, e2, unsized, short := episodeFile(1), episodeFile(2), episodeFile(2), episodeFile(2)
 	unsized.Size, short.Size = 0, short.Size-1
 	twin := listedFile{Path: e1.Path}

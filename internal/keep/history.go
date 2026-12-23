@@ -81,9 +81,11 @@ const (
 	EventSeasonLead      = "season-add"      // a release of a season is got; name is the release
 	EventSwitchedOn      = "switched-on"     // an episode by itself, in its show
 	EventSwitchedOff     = "switched-off"
-	EventLost            = "lost"        // no usable copy has the title's file any more; result failed when one is there and failed
-	EventFoundAgain      = "found-again" // one that was gone or had failed is there again
-	EventRenumbered      = "renumbered"  // its episode has another number now
+	EventLost            = "lost"           // no usable copy has the title's file any more; result failed when one is there and failed
+	EventFoundAgain      = "found-again"    // one that was gone or had failed is there again
+	EventRenumbered      = "renumbered"     // its episode has another number now
+	EventRepairStarted   = "repair-started" // the torrent of a lost copy is put back
+	EventRepairEnded     = "repair-ended"   // it cannot be had for now; result says why
 	EventAccountFrozen   = "account-frozen"
 	EventAccountReleased = "account-released"
 )
@@ -445,7 +447,8 @@ func (s *Store) recordEnded(ctx context.Context, d Dispatch, outcome string, bou
 func (s *Store) RecordStep(ctx context.Context, j, next Job, search *HistorySearch, at time.Time) error {
 	var events []HistoryEvent
 	pick, picked := ParsePick(j.ResumeRelease)
-	named := picked && (j.Reason == ReasonPicked || j.Kind == JobSeason) // the job has one release
+	_, repairs := j.Repairs()
+	named := picked && (j.Reason == ReasonPicked || j.Kind == JobSeason || repairs) // the job has one release
 	picked = picked && j.Reason == ReasonPicked
 	if search != nil {
 		result := string(next.Outcome)
@@ -690,8 +693,9 @@ const (
 
 // PruneHistory is one step of the walk over the history, in title order, for
 // titles after a key; -1 starts it. It returns the key to go on after, and
-// more false at the end, where the seasons nobody keeps go as well
-// (pruneSeasons, pruneSeasonTurns). A step commits only under the leader's epoch.
+// more false at the end, where the losses that count no more, the seasons nobody keeps
+// and the records of repairs go as well (pruneLosses, pruneSeasons, pruneSeasonTurns,
+// pruneRepairs). A step commits only under the leader's epoch.
 func (s *Store) PruneHistory(ctx context.Context, after core.RatingKey) (next core.RatingKey, more bool, err error) {
 	if ok, err := s.applied(ctx, "keep", 22, 26); err != nil || !ok {
 		return after, false, err
@@ -703,7 +707,7 @@ func (s *Store) PruneHistory(ctx context.Context, after core.RatingKey) (next co
 	case !errors.Is(err, sql.ErrNoRows):
 		return after, false, err
 	}
-	var reviews int64
+	var reviews, losses int64
 	n, err := s.fenced(ctx, func(st *Store) (int64, error) {
 		now, err := st.DatabaseTime(ctx)
 		if err != nil {
@@ -713,16 +717,23 @@ func (s *Store) PruneHistory(ctx context.Context, after core.RatingKey) (next co
 			return 0, err
 		}
 		if !more { // the walk's end
+			if losses, err = st.pruneLosses(ctx, now); err != nil {
+				return 0, err
+			}
 			if err := errors.Join(st.pruneSeasons(ctx, now), st.pruneSeasonTurns(ctx, now)); err != nil {
 				return 0, err
 			}
 		}
-		return changedRows(st.db.ExecContext(ctx, pruneSQL, int64(after), end, historyRows, ms(now.Add(-historyAfter)), historyPrune))
+		n, err := changedRows(st.db.ExecContext(ctx, pruneSQL, int64(after), end, historyRows, ms(now.Add(-historyAfter)), historyPrune))
+		if err != nil || more {
+			return n, err
+		}
+		return n, st.pruneRepairs(ctx, now)
 	})
 	if err != nil {
 		return after, false, err
 	}
-	if n == historyPrune || reviews == reviewPrune { // these titles can have more
+	if n == historyPrune || reviews == reviewPrune || losses == historyPrune { // there can be more
 		return after, true, nil
 	}
 	return core.RatingKey(end), more, nil

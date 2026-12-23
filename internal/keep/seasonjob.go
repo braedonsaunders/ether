@@ -60,8 +60,13 @@ func (j Job) carries() bool {
 // title, is kept, has Auto, and the title has its profile. A person who keeps the
 // title too does not stand in for any of that. Of such a title wanted says
 // nothing about the show, so while a narrowing of the show is not finished,
-// whose pass takes the reason away, there is no permission.
+// whose pass takes the reason away, there is no permission. A repair asks what
+// its turn asked (startable).
 func (s *Store) permitted(ctx context.Context, j Job) (bool, error) {
+	if j.Kind == JobPutBack {
+		not, err := s.startable(ctx, []int64{j.KeepID})
+		return err == nil && not[j.KeepID] == "", err
+	}
 	if ok, err := s.wanted(ctx, j.KeepID); err != nil || !ok || j.Kind != JobSeason {
 		return ok, err
 	}

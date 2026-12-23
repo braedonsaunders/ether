@@ -294,6 +294,19 @@ VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'[]',0,?,?,?) ON CO
 		if ok, err := st.permitted(ctx, j); err != nil || !ok {
 			return cmp.Or(err, ErrStale)
 		}
+		if p, ok := j.Repairs(); ok || d.Purpose == purposeRestore {
+			// The torrent of the repair, to the account that lost it, and only as
+			// long as it may be.
+			if !ok || d.Purpose != purposeRestore || p.Content != d.ContentKey || p.Account != d.AccountFP {
+				return ErrStale
+			}
+			if may, err := st.repairMay(ctx, j); err != nil || !may {
+				return cmp.Or(err, ErrStale)
+			}
+			if err := st.repairSent(ctx, d.ContentKey, d.AccountFP, 1); err != nil {
+				return err
+			}
+		}
 		// Asked once the row is this add's own: another add of the torrent
 		// on this account has ended by now, and said how.
 		if err := st.excluded(ctx, j, d.AccountFP, d.ReleaseID, d.ContentKey, at); err != nil {

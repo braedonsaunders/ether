@@ -218,7 +218,7 @@ the parameters above. With `attention=1` the
 list holds only the kept films and episodes that need the owner: their job
 does (nothing could be added, a wait outlasted its bound, or the provider
 wants a file selection), a release picked by hand did not open when it
-was last played (`openFailed`), or its episode was renumbered; `after` must be the whole `next` it
+was last played (`openFailed`), its copy was gone three times in 30 days or cannot be put back, or its episode was renumbered; `after` must be the whole `next` it
 returned. The episodes that only a kept show keeps are one entry there, the
 show's: its `kind` is `show`, `warnings` says how many of them need the owner,
 and `titles` has one of them with its `title`, `season` and `episode`. This
@@ -249,7 +249,9 @@ state in one word: `ready`; `problem` for every `needs-you` state, and for
 `not-held/looking` and `not-held/looking-another`; and `waiting` for the
 other `not-held` states. `warning` is there when the title gives the owner
 something to see to, whatever its state, with `code` (`nothing-added`,
-`account-full-or-paused`, `select-files`, `open-failed` or `renumbered`: its
+`account-full-or-paused`, `select-files`, `open-failed`, `removed-repeatedly`
+(its copy was gone three times in 30 days; it is still put back, once a day at
+most), `gone-from-account` (its copy cannot be put back, see `loss`) or `renumbered`: its
 number is another episode's now, or no episode's, so nothing is searched for it
 by itself, and a copy it has is not the right one there; the copy stays, and Play
 does not take it. The warning ends when the title is right again, when `search`
@@ -281,6 +283,28 @@ cinemas. `homeRelease` has `date`, the known home release
 date (the digital or disc one, or the one on television where no such date is
 known), left out while none is known, and `searchFrom`, when Keep searches for
 it at the latest. `search` looks for it at once.
+`loss` is there while the title's copy is gone or failed and nothing has
+replaced it: `cause` (`gone` or `failed`), `at` (left out for a loss from before
+the server wrote it down), `times` (which loss of the title it was in 30 days),
+and, unless the title's own repair is under way, `waits` with `nextAt`, when it
+goes on. A copy that is gone is put back by itself: the same torrent on the account
+that lost it, without a search. The title is `not-held/waiting` while that is still
+to come. `waits` says why it does not begin now. It has its time: `its-turn` (ten
+torrents in six hours for one account), `once-a-day` (it had its try for the day)
+or `account-wait` (the account named a time). Another job goes on, `nextAt` being
+the time that job waits for, if it does: `with-pack` (another title of the same
+torrent leads its repair) or `search` (the title's own search or pick, which a
+repair does not take the place of). It cannot be had, and the title warns
+`gone-from-account`: `given-up` (refused, dead or not to be had; tried again each
+day), `unfit` (the torrent has nothing for the title), `sent-twice` (it was sent
+twice to an account that does not prove that it did not arrive) or `no-account`
+(the account it was lost on is not in use any more). Something else has to end
+first: `frozen` (the account, see `frozen` above), `adds-off` (the account takes no
+adds), `older-server` (a live server does not know this yet), `blocked` (a block or
+a pin of the title is against the release), `auto-off` (only its show keeps it, and
+the show is set to begin nothing by itself), `not-wanted`, `renumbered`, `pick` (a
+release was picked and could not be had), `add-open` (an earlier add is not settled)
+or `failed` (a failed copy is not replaced yet).
 `unverified` is true for a bound copy that is not proven yet; nothing is
 searching for it. A title with a bound release has `release` (`name`,
 `size`), `places` and `confirmedAt`. A release name that could carry a
@@ -354,7 +378,10 @@ is nothing to tell:
   `name` for the `season`), `lost` (no usable copy on an
   account in use has the title's file any more; `result: "failed"` when the
   provider still lists one and marks it failed), `found-again` (a lost or
-  failed copy is there again, or another one is found) or `renumbered` (the
+  failed copy is there again, or another one is found), `repair-started` (its
+torrent is put back), `repair-ended` (that cannot be had for now; `result` says
+why, as for an add, or `unfit`: the title's profile, pins or blocks do not take it
+any more, or `no-file`) or `renumbered` (the
   show's episodes got other numbers; `result` below). A search gives `found`
   (the number of releases), the release it chose with `why` (`best`, `next`,
   `picked` or `held`), and `coverage`. Repeated searches with the same end

@@ -249,6 +249,12 @@ func (s *Store) SettleDispatch(ctx context.Context, by Settler, in Settlement, n
 				return err
 			}
 		}
+		_, repairs := j.Repairs()
+		if in.Publication != nil || repairs {
+			if err := st.lockLosses(ctx, d.KeepID, d.ContentKey); err != nil {
+				return err
+			}
+		}
 		if d, err = scanDispatch(tx.QueryRowContext(ctx, settleRowSQL+lock, in.DispatchID)); err != nil {
 			return err
 		}
@@ -413,15 +419,15 @@ func (s *Store) SettleDispatch(ctx context.Context, by Settler, in Settlement, n
 		if there {
 			a.Account = d.AccountFP
 		}
+		if outcome == attemptHeld {
+			a.Until = ms(at.Add(HeldFor))
+		}
 		known, _ := lastAttempt(j.Attempts, id, d.ContentKey)
 		appended := j.ID != 0 && !invalid && (out.Charged || closes && (outcome != known.Outcome || a.Account != known.Account))
 		if out.Charged {
 			j.Adds++
 		}
 		if appended {
-			if outcome == attemptHeld {
-				a.Until = ms(at.Add(HeldFor))
-			}
 			j = addAttempt(j, a)
 		}
 		if dec.Action == DispatchBind && j.active() && out.Current {
@@ -583,8 +589,17 @@ func (s *Store) SettleDispatch(ctx context.Context, by Settler, in Settlement, n
 		}
 		switch dec.Action {
 		case DispatchRelease:
-			err = st.unsent(ctx, d)
+			if err = st.unsent(ctx, d); err == nil && d.Purpose == purposeRestore {
+				err = st.repairSent(ctx, d.ContentKey, d.AccountFP, -1)
+			}
 		case DispatchBind, DispatchClose:
+			if closed && d.Purpose == purposeRestore && !strange(d, in) {
+				// Also without the job: the others of the torrent go by it. Where
+				// the account has it as another item there is nothing to rest for.
+				if err := st.torrentRests(ctx, d.TitleKey, Pick{Content: d.ContentKey, Account: d.AccountFP, Name: d.ReleaseName, Size: d.ReleaseSize}, a, at); err != nil {
+					return err
+				}
+			}
 			if in.Search != nil && out.Bound {
 				if err := st.record(ctx, at, in.Search.event(d.TitleKey, "matched")); err != nil {
 					return err

@@ -331,7 +331,7 @@ VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,?,?,?,?,NULLIF(CAST(? AS BIGI
 			return err
 		}
 		created = true
-		if j.Kind != JobSeason { // nobody pressed
+		if j.Kind != JobSeason && j.Kind != JobPutBack { // nobody pressed
 			if err := s.pressed(ctx, tx, k.ID, j.TitleKey, at); err != nil {
 				return err
 			}
@@ -505,6 +505,9 @@ WHERE id=? AND revision=? AND adds<=? AND tried<=? AND status IN ('queued','runn
 		// A stop that sent nothing leaves the selection where the last
 		// reading put it: with the job, which no longer has it.
 		_, err = s.db.ExecContext(ctx, stopSelectionSQL, out.ID)
+	}
+	if err == nil && out.repairFailed() {
+		err = s.repairEnded(ctx, out)
 	}
 	return out, err
 }
@@ -1096,8 +1099,18 @@ func (s *Store) closeInvalid(ctx context.Context, id, revision int64) (int64, er
 	}
 	n, err := changedRows(s.db.ExecContext(ctx, `UPDATE keep_jobs SET status='failed',outcome=?,reason=?,park='',flag_at=NULL,wait_provider_id='',wait_account_fp='',selection_stop='',due_at=NULL,owner_node='',lease_until=0,revision=revision+1,updated_at=?
  WHERE id=? AND revision=? AND status IN ('queued','waiting')`, JobExhausted, ReasonInvalidJob, ms(at), id, revision))
-	if err == nil && n > 0 {
-		err = s.refreshJobs(ctx, []int64{id})
+	if err != nil || n == 0 {
+		return n, err
+	}
+	if err := s.refreshJobs(ctx, []int64{id}); err != nil {
+		return n, err
+	}
+	j, err := s.Job(ctx, id)
+	if j.Kind == JobPutBack && (err == nil || errors.Is(err, ErrInvalidJob)) {
+		err = s.repairEnded(ctx, j)
+	}
+	if errors.Is(err, ErrInvalidJob) {
+		err = nil
 	}
 	return n, err
 }

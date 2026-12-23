@@ -33,8 +33,26 @@ func (s *Store) PutRoute(ctx context.Context, r Route) error {
 		if err := st.lockHoldRoutes(ctx, r.HoldID); err != nil {
 			return err
 		}
-		return st.putRoute(ctx, r, nil)
+		if err := st.putRoute(ctx, r, nil); err != nil {
+			return err
+		}
+		return st.sighted(ctx, r)
 	})
+}
+
+// sighted says of a route that was written what it means for losses.
+func (s *Store) sighted(ctx context.Context, r Route) error {
+	if r.Status != RoutePresent {
+		return nil
+	}
+	if any, err := s.AnyLost(ctx); err != nil || !any {
+		return err
+	}
+	at, err := s.DatabaseTime(ctx)
+	if err != nil {
+		return err
+	}
+	return s.changeLosses(ctx, lossChange{holds: []int64{r.HoldID}, at: at})
 }
 
 // Only a settlement that proved creation supplies a claim. A later sighting
@@ -1283,7 +1301,7 @@ func (s *Store) applyRead(ctx context.Context, a ReadStart, c readChanges, now t
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return false, err
 		}
-		if err = s.PutRoute(ctx, r); err != nil {
+		if err = s.putRoute(ctx, r, nil); err != nil {
 			return false, err
 		}
 	}
@@ -1332,6 +1350,24 @@ func (s *Store) applyRead(ctx context.Context, a ReadStart, c readChanges, now t
 	}
 	if !c.failures {
 		return notice, nil
+	}
+	lost := lossChange{holds: slices.Collect(maps.Keys(holds)), at: now}
+	if step.thaw {
+		lost.where, lost.args = thawed, []any{a.fp}
+	}
+	if err := s.changeLosses(ctx, lost); err != nil {
+		return false, err
+	}
+	there := map[int64]bool{}
+	for _, r := range c.seen {
+		there[r.hold] = true
+	}
+	for _, r := range c.tied {
+		there[r.HoldID] = there[r.HoldID] || r.Status == RoutePresent
+	}
+	maps.DeleteFunc(there, func(_ int64, is bool) bool { return !is })
+	if err := s.thereAgain(ctx, a.fp, there); err != nil {
+		return false, err
 	}
 	return notice, s.keepTurns(ctx, a.fp, c.turns, c.stale)
 }

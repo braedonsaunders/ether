@@ -11,7 +11,7 @@ import (
 
 // Lock order. A writer takes only the rows it needs, tables in this order:
 //
-//	titles -> jobs -> bindings -> holds -> routes -> dispatches -> cluster_leader
+//	titles -> jobs -> bindings -> holds -> routes -> losses -> dispatches -> cluster_leader
 //
 // A download of an NZB locks keep_grabs, then cluster_leader, and the
 // indexer's client then the indexer's budget.
@@ -35,6 +35,20 @@ import (
 // routes, and no title, job or binding. keep_copy_turns is written after
 // the routes of its account, by a reading alone.
 //
+// keep_losses is written after the routes, by whoever has the hold locked that a
+// loss is of, or its title. A reading and a confirmation open rows and make them
+// due; they take no title for it. Its rows have no foreign key, or that would.
+// Every row a transaction can change is locked at once, by ID, before the first
+// is written (changeLosses, lockLosses), and before any row of a season's.
+// keep_repairs comes last, after
+// cluster_leader for the leader's writers; whoever has one of its rows waits for
+// nothing more.
+//
+// The owner's confirmation makes losses due of titles whose holds it has not
+// locked (thawed). Beside a settlement that binds such a title to another torrent
+// PostgreSQL can therefore end one of the two; nothing of it is written then, and
+// it is made again.
+//
 // The leader's transactions about the owner's alerts (alerts.go) lock rows of
 // keep_alerts alone, then those of the notification, then cluster_leader.
 //
@@ -57,8 +71,9 @@ import (
 // After all of them comes keep_list, whose rows a transaction locks once,
 // near its end (listFlush). keep_history is never waited for, so an event can
 // be written at any point, and last of all what changed of a title's copies
-// (tellCopies). PruneHistory then locks old candidate reviews, the seasons
-// nobody uses and the leadership alone.
+// (tellCopies). PruneHistory locks old candidate reviews, the losses
+// that count no more, the seasons nobody uses, the leadership and then the records of
+// repairs, and nothing else.
 func (s *Store) lockChoice(ctx context.Context, keepID int64, title core.RatingKey) (int64, error) {
 	var id int64
 	err := s.db.QueryRowContext(ctx, `SELECT COALESCE(hold_id,0) FROM keep_bindings WHERE keep_id=? AND title_key=?`+store.ForUpdate(store.DialectOf(s.pool)), keepID, title).Scan(&id)

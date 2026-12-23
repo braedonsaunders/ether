@@ -760,7 +760,7 @@ func (w *readyWorld) readBeside(by, lists string, files map[string][]listedFile)
 // at once and on every account. The failed one keeps its own count and its
 // state. What cannot be used is one question with one answer per torrent.
 func TestNewCopyBesideFailed(t *testing.T) {
-	const ready, failed, gone = "ready", "needs-you/failed-on-account", "needs-you/gone-from-account"
+	const ready, failed, gone = "ready", "needs-you/failed-on-account", "not-held/waiting"
 	e1, e2 := episodeFile(1), episodeFile(2)
 	files := map[string][]listedFile{"new": {e1, e2}, "one": {e1}, "other": {episodeFile(8)}, "unread": nil}
 	type reading struct{ lists, asked, want string }

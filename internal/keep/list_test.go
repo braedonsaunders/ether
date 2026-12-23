@@ -146,26 +146,6 @@ func TestListStatusOfEveryState(t *testing.T) {
 	}
 }
 
-// Losses are the only input that time alone changes. Of every generated
-// input they move a title to another status only while its job has had no
-// outcome yet: its next step writes the row, so nothing else has to because
-// time passed.
-func TestListStatusAsTimePasses(t *testing.T) {
-	for _, v := range views() {
-		for _, working := range []bool{true, false} {
-			if !v.bound && v.held != heldNone || working && v.job == JobNone {
-				continue // copies are of a bound release
-			}
-			aged := v
-			aged.losses = 0
-			before, known := listStatus(decide(v), working)
-			if after, _ := listStatus(decide(aged), working); after != before || !known {
-				t.Errorf("%+v, working %v: %s (known %v), and %s when its losses have aged", v, working, before, known, after)
-			}
-		}
-	}
-}
-
 // The stored row is right after every write that can change it: each job
 // outcome, a binding, a loss, a pick's failed open, settings and the Unkeep.
 func TestListFollowsWrites(t *testing.T) {
