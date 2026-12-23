@@ -59,6 +59,26 @@ describe("health reporting", () => {
     expect(screen.queryByRole("link", { name: "Server health: Checking…" })).toBeNull();
   });
 
+  it("reports an open problem on Overview even when the live checks are healthy", async () => {
+    renderApp("/", {}, (fake) => {
+      const original = fake.fetch;
+      fake.fetch = async (input, init) =>
+        String(input).endsWith("/problems/summary")
+          ? Response.json({ open: 1, critical: 1 })
+          : original(input, init);
+    });
+    expect(
+      await screen.findByRole("link", { name: "Server health: 1 problem" }),
+    ).toBeInTheDocument();
+    const health = (await screen.findByText("Health")).closest("section")!;
+    fireEvent.click(within(health).getByRole("button", { name: "1 problem" }));
+    const detail = await screen.findByRole("dialog", { name: "Server health" });
+    expect(within(detail).getByRole("link", { name: "Problems" })).toHaveAttribute(
+      "href",
+      "/problems",
+    );
+  });
+
   it("shows Checking only until the initial dashboard response arrives", async () => {
     let release!: () => void;
     const pending = new Promise<void>((resolve) => {

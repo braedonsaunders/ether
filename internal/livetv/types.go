@@ -159,7 +159,10 @@ type Channel struct {
 	DVRMinutes           int             `json:"dvrMinutes,omitempty"`
 	Personal             *PersonalRecipe `json:"personal,omitempty"`
 	personalViewer       *core.User
-	Screens              *ChannelScreens `json:"screens,omitempty"`
+	// scheduleBound, set on a check copy while the schedule builds, is the
+	// rating bound that stands in for the unknown programme airing now.
+	scheduleBound *string
+	Screens       *ChannelScreens `json:"screens,omitempty"`
 
 	Look *ChannelLook `json:"look,omitempty"`
 	// clipDuration is supplied on a channel copy; scheduling performs no I/O.
@@ -176,22 +179,23 @@ type Channel struct {
 	// Private channels are hidden from every viewer whose policy does not
 	// grant them: a restricted viewer needs it in Channels, an unrestricted
 	// one in Granted. Owners always see them.
-	Private               bool               `json:"private,omitempty"`
-	Number                string             `json:"number"`
-	Name                  string             `json:"name"`
-	Kind                  string             `json:"kind"` // virtual or iptv
-	Enabled               bool               `json:"enabled"`
-	HiddenApps            []string           `json:"hiddenApps,omitempty"` // explicit per-channel hides (override OwnerGroup.Apps)
-	ShownApps             []string           `json:"shownApps,omitempty"`  // explicit per-channel shows (override OwnerGroup.Apps hides)
-	Favorite              bool               `json:"favorite"`
-	Logo                  string             `json:"logo,omitempty"`
-	LogoMatched           bool               `json:"logoMatched,omitempty"`
-	CustomLogo            bool               `json:"customLogo,omitempty"` // preserve owner logo across provider refresh
-	ProviderAdult         bool               `json:"providerAdult,omitempty"`
-	Rating                string             `json:"rating,omitempty"`
-	SourceID              string             `json:"sourceId,omitempty"`
-	GuideID               string             `json:"guideId,omitempty"`
-	TvgName               string             `json:"tvgName,omitempty"` // provider's label; a guide-matching hint
+	Private               bool     `json:"private,omitempty"`
+	Number                string   `json:"number"`
+	Name                  string   `json:"name"`
+	Kind                  string   `json:"kind"` // virtual or iptv
+	Enabled               bool     `json:"enabled"`
+	HiddenApps            []string `json:"hiddenApps,omitempty"` // explicit per-channel hides (override OwnerGroup.Apps)
+	ShownApps             []string `json:"shownApps,omitempty"`  // explicit per-channel shows (override OwnerGroup.Apps hides)
+	Favorite              bool     `json:"favorite"`
+	Logo                  string   `json:"logo,omitempty"`
+	LogoMatched           bool     `json:"logoMatched,omitempty"`
+	CustomLogo            bool     `json:"customLogo,omitempty"` // preserve owner logo across provider refresh
+	ProviderAdult         bool     `json:"providerAdult,omitempty"`
+	Rating                string   `json:"rating,omitempty"`
+	SourceID              string   `json:"sourceId,omitempty"`
+	GuideID               string   `json:"guideId,omitempty"`
+	TvgName               string   `json:"tvgName,omitempty"` // provider's label; a guide-matching hint
+	publicArchiveWindow   bool
 	Archive               *ChannelArchive    `json:"archive,omitempty"`
 	StreamURL             string             `json:"streamUrl,omitempty"`     // owner API only
 	StreamSources         []StreamSource     `json:"streamSources,omitempty"` // ordered inputs; independent of channel/guide identity
@@ -245,6 +249,12 @@ type Channel struct {
 	ProviderGuideID string `json:"providerGuideId,omitempty"`
 
 	PlaylistIdentity *playlistIdentity `json:"playlistIdentity,omitempty"`
+
+	// ImportedInputs are the inputs the source supplied at the last import,
+	// in its order. A refresh compares them with StreamSources to tell the
+	// owner's changes (removed, renamed or reordered inputs) from the
+	// provider's. Empty when the import supplied only the playlist entry.
+	ImportedInputs []importedInput `json:"importedInputs,omitempty"`
 
 	// ProviderLogo is the logo the source (or logo index / guide fallback) gave
 	// this channel at the last import. While CustomLogo is false the channel
@@ -315,6 +325,11 @@ type Source struct {
 	// the last playlist import left out. It is persisted with the source so
 	// the console can report what the import dropped.
 	SkippedVOD int `json:"skippedVod,omitempty"`
+	// KeptChannels names (up to maxKeptChannelNames) the channels whose new
+	// streams the last import could not use; they keep their earlier
+	// streams. KeptChannelCount is how many there were in total.
+	KeptChannels     []string `json:"keptChannels,omitempty"`
+	KeptChannelCount int      `json:"keptChannelCount,omitempty"`
 	// Read-only statistics computed by Sources(); ignored on import.
 	HasPlaylist       bool       `json:"hasPlaylist"`
 	HasGuide          bool       `json:"hasGuide"`
@@ -457,17 +472,31 @@ type Policy struct {
 	channelSet map[string]struct{} // Channels as a set for long lists; see indexChannels
 }
 type Options struct {
+	// Settled, when set, holds back the first plan of the guide refreshes
+	// until it is closed, some time after a start.
+	Settled <-chan struct{}
+	// WorkAllowed gates the local Live TV worker. Shared lineup reads remain
+	// available on the serving node when media processing is placed elsewhere.
+	WorkAllowed     func() bool
+	AdmitWork       func(context.Context) (context.Context, func(), error)
+	PlacedGuide     func(context.Context, string) (PlacedGuideSnapshot, error)
+	PlacedVODSearch func(context.Context, core.SearchRequest, func([]core.Release)) ([]core.Release, error)
+
 	CheckProfilePIN func(context.Context, int64, core.LivePIN) error
 	OperatorPolicy  operatorpolicy.Policy
 	ActivityChanged func(bool) // worker lifetime transition after channels appear or disappear
 	NewTimer        func(time.Duration) *time.Timer
 	NewTicker       func(time.Duration) *time.Ticker
 
-	VODChanged      func()                                                      // provider index or connection changed
-	SessionsChanged func()                                                      // viewer live sessions started, stopped or expired
-	SessionExpired  func(string)                                                // called with the live session ID after idle expiration
-	ObserveSession  func(session *core.PlaySession, ended bool, problem string) // called on media delivery, stop/expiry and tune failure
-	SourcesChanged  func()                                                      // IPTV source health or lineup changed
+	VODChanged        func()                                                      // provider index or connection changed
+	VODSourceChanged  func(providerID string, refreshIfStale bool)                // one Xtream source's VOD index or state changed
+	UHDPaused         func(until time.Time)                                       // 4K channels are held back after repeated failures
+	UHDWorks          func()                                                      // a 4K channel plays, so an earlier pause is over
+	SessionsChanged   func()                                                      // viewer live sessions started, stopped or expired
+	SessionExpired    func(string)                                                // called with the live session ID after idle expiration
+	VelaPlaybackEvent func(context.Context, string, *core.PlaySession)            // direct Vela tunes without broker events
+	ObserveSession    func(session *core.PlaySession, ended bool, problem string) // called on media delivery, stop/expiry and tune failure
+	SourcesChanged    func()                                                      // IPTV source health or lineup changed
 	// BreakInput opens an exclusive background playback source, never a viewer session.
 	// The final argument is an identity captured from an admitted save, never
 	// a request context. The callback must revalidate it on each background run.
@@ -492,31 +521,39 @@ type Options struct {
 	GuideProvider   guideprovider.Provider
 	ImageURL        core.ImageURLFunc
 
-	ConfirmAdmission     func(context.Context, *core.User, bool, time.Time) (*core.User, error)
-	CanPlay              func(*core.User, bool, time.Time) bool
-	StreamLimit          func(*core.User) int
-	RemoteUploadCap      func(ctx context.Context, sessionID string, caps core.ClientCaps, allowTranscoding bool, existingCapKbps int, demandKbps int) (capKbps int, fromBudget bool)
-	DB                   *sql.DB
-	Catalog              core.Catalog
-	Collections          core.Collections
-	Playback             core.Playback
-	Transcoder           core.Transcoder
-	HTTPClient           *http.Client
-	LogoHTTP             *http.Client // optional test transport for the logo index; nil uses the guarded client
-	LogoIndexURL         func() string
-	HealthSweepMinutes   func() int // 0 defaults to 15; negative disables
-	TimeshiftMinutes     func() int
-	TimeshiftBudgetBytes func() int64
-	TimeshiftDir         string
-	LatencyProfile       func() string // owner preference; nil means Automatic
-	Stability            func() string // server-wide stability preset; nil or "" is balanced (reserve_policy.go)
-	Now                  func() time.Time
+	ConfirmAdmission      func(context.Context, *core.User, bool, time.Time) (*core.User, error)
+	CanPlay               func(*core.User, bool, time.Time) bool
+	StreamLimit           func(*core.User) int
+	RemoteUploadCap       func(ctx context.Context, sessionID string, caps core.ClientCaps, allowTranscoding bool, existingCapKbps int, demandKbps int) (capKbps int, fromBudget bool)
+	DB                    *sql.DB
+	Catalog               core.Catalog
+	CatchUpTitleAdmission CatchUpTitleAdmission
+	Collections           core.Collections
+	Playback              core.Playback
+	Transcoder            core.Transcoder
+	HTTPClient            *http.Client
+	LogoHTTP              *http.Client // optional test transport for the logo index; nil uses the guarded client
+	LogoIndexURL          func() string
+	HealthSweepMinutes    func() int // 0 defaults to 15; negative disables
+	TimeshiftMinutes      func() int
+	TimeshiftBudgetBytes  func() int64
+	TimeshiftDir          string
+	LatencyProfile        func() string // owner preference; nil means Automatic
+	Stability             func() string // server-wide stability preset; nil or "" is balanced (reserve_policy.go)
+	Now                   func() time.Time
 	// Logger receives credential-safe import, playback and delivery diagnostics.
 	Logger *slog.Logger
 	// Events receives Live TV domain events when non-nil.
 	Events *events.Bus
 	// Allowed applies additional owner title/genre policies to every surface.
-	Allowed func(*core.User, *core.Title) bool
+	Allowed func(context.Context, *core.User, *core.Title) bool
+	// TitlesRestricted reports whether this viewer has rules of their own in
+	// Allowed (blocked genres, keywords or tags, a share filter, custom
+	// catalogue rules) that can hide a title the owner would see. A lineup
+	// hides a channel whose programme is not known yet from such a viewer.
+	// When nil, every viewer except the owner counts as restricted whenever
+	// Allowed is set.
+	TitlesRestricted func(*core.User) bool
 	// Warm resolves/primes a title without opening a viewer stream.
 	Warm func(context.Context, core.RatingKey, time.Duration) error
 	// Availability is the resolver's cached playability. Known-unavailable

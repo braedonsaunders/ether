@@ -175,9 +175,6 @@ func (s *Service) newRelayProducer(ss *session, info core.MediaInfo, caps core.C
 	// a dropped opening cut or a restarted producer must not leave the
 	// first published segment's media seconds away from its playlist place.
 	tl.rebaseMedia = true
-	tl.guardOutputDeadline = caps.Protocol == "vela" && dec.EncodesVideo(info) && !browserRelayStartup(caps)
-	tl.copyOutputDeadline = dec.VideoCopy
-	tl.holdCopyCut = dec.VideoCopy && dec.Container == transcode.ContainerFMP4 && !ss.copyFirst
 	output := liveRelayInfo(info, dec)
 	container := "ts"
 	if dec.Container == transcode.ContainerFMP4 {
@@ -219,6 +216,7 @@ func (s *Service) newRelayProducer(ss *session, info core.MediaInfo, caps core.C
 		}
 	}
 	p := &relayProducer{s: s, tl: tl, log: log, caps: caps, info: info, dec: dec, cut: cut, copyFirst: ss.copyFirst}
+	p.updateOutputDeadline(info, dec, false)
 	p.bind(ss)
 	tl.producing = p.producing.Load
 	tl.inputHealth = func() (UpstreamHealth, bool) { return p.s.inputHealth(p.sess.Load()) }
@@ -238,6 +236,12 @@ func keyframeRelayOpening(info core.MediaInfo) bool {
 
 func browserRelayStartup(caps core.ClientCaps) bool {
 	return caps.NativeBrowserLiveHLS || strings.EqualFold(caps.Product, "Plex Web")
+}
+
+func (p *relayProducer) updateOutputDeadline(info core.MediaInfo, dec core.Decision, retainCopyInput bool) {
+	guardEncoded := p.caps.Protocol == "vela" && dec.EncodesVideo(info) && !browserRelayStartup(p.caps)
+	holdCopyCut := dec.Container == transcode.ContainerFMP4 && !p.copyFirst && (dec.VideoCopy || retainCopyInput)
+	p.tl.setRelayOutputDeadline(guardEncoded, dec.VideoCopy, holdCopyCut)
 }
 
 // runRelay starts publishing; the lease's release stops the producer.
@@ -402,7 +406,7 @@ func (p *relayProducer) adoptRelay(id string, hls core.HLSSession, cancel contex
 	p.openedMedia, p.droppedSkewed = false, 0
 	p.startedAt = time.Now()
 	p.tl.producerStarted(p.startedAt)
-	p.tl.setCopyOutputDeadline(dec.VideoCopy, dec.Container == transcode.ContainerFMP4 && !p.copyFirst && (dec.VideoCopy || retainCopyInput))
+	p.updateOutputDeadline(info, dec, retainCopyInput)
 	origin := &localRelayOrigin{hls: hls, name: id}
 	if p.ingest.origin == nil {
 		p.ingest.origin = origin
@@ -987,7 +991,7 @@ func (p *relayProducer) reencodeDecision() (core.Decision, bool) {
 	p.mu.Lock()
 	info, dec := p.info, p.dec
 	p.mu.Unlock()
-	next := p.s.transcoder().Decide(info, p.caps, core.DecideOptions{DirectStream: false, AudioStream: -1, SubtitleStream: -1})
+	next := p.s.transcoder().Decide(info, p.caps, liveAudioOptions(info, p.caps))
 	if next.VideoCopy {
 		return next, false
 	}
@@ -1161,7 +1165,7 @@ func (p *relayProducer) reopenPlan(f mediaFormat) (core.MediaInfo, core.Decision
 		// play stays surround through the ordinary decision.
 		caps := p.caps
 		caps.AudioCodecs = []string{"aac"}
-		next := p.s.transcoder().Decide(info, caps, core.DecideOptions{DirectStream: false, AudioStream: -1, SubtitleStream: -1})
+		next := p.s.transcoder().Decide(info, caps, liveAudioOptions(info, caps))
 		if !next.AudioCopy && !next.VideoCopy {
 			next.Container = prev.Container
 			dec = next

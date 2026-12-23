@@ -66,6 +66,8 @@ func TestCurrentProgrammeDoesNotScanTheGuide(t *testing.T) {
 	if err = tx.Commit(); err != nil {
 		t.Fatal(err)
 	}
+	// Direct SQL bypasses the lineup commit path; read channel existence as a commit would.
+	s.enabled(ctx)
 	owner := &core.User{ID: 1, IsOwner: true}
 	channels, err := s.AllowedChannels(ctx, owner)
 	if err != nil || len(channels) != sourcesN*channelsN {

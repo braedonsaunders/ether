@@ -39,7 +39,8 @@ type liveSearch struct {
 	keepRunning bool
 	canceled    bool
 	cancel      context.CancelFunc
-	answer      *searchCacheEntry
+	playAnswer  *searchCacheEntry // Final candidates for matching Auto followers.
+	sourceRound *sourceRound
 }
 
 func mergeLiveRelease(existing, incoming core.Release) core.Release {
@@ -79,6 +80,10 @@ func (ls *liveSearch) mergeLocked(norm []core.Release) {
 }
 
 func (ls *liveSearch) add(s *Service, batch []core.Release) {
+	ls.publishBatch(s.bgCtx, s, batch)
+}
+
+func (ls *liveSearch) publishBatch(ctx context.Context, s *Service, batch []core.Release) {
 	if ls == nil || len(batch) == 0 {
 		return
 	}
@@ -86,7 +91,7 @@ func (ls *liveSearch) add(s *Service, batch []core.Release) {
 	req := ls.req
 	ls.mu.Unlock()
 	norm := s.normalizeSearchResults(req, append([]core.Release(nil), batch...))
-	if len(norm) == 0 {
+	if len(norm) == 0 || !s.publishSearchParts(ctx, req.ItemKey, norm) {
 		return
 	}
 	ls.mu.Lock()
@@ -252,10 +257,9 @@ func (s *Service) startLiveSearch(req core.SearchRequest, sharePlay bool, shareK
 }
 
 // finishLiveSearch marks ls complete and removes it from s.liveSearches.
-// Callers must write s.storeSearchCache before calling finishLiveSearch so
-// observers see no gap between liveSearch completion and the populated cache.
-// Safe to call more than once.
-func (s *Service) finishLiveSearch(ls *liveSearch, final []core.Release) {
+// Callers pass only rows whose Parts were published and write any final cache
+// entry first so observers see no gap. Safe to call more than once.
+func (s *Service) finishLiveSearch(ls *liveSearch, published []core.Release) {
 	if ls == nil {
 		return
 	}
@@ -267,8 +271,8 @@ func (s *Service) finishLiveSearch(ls *liveSearch, final []core.Release) {
 		ls.mu.Unlock()
 		return
 	}
-	if len(final) > 0 && !forgotten {
-		ls.mergeLocked(final)
+	if len(published) > 0 && !forgotten {
+		ls.mergeLocked(published)
 	}
 	ls.done = true
 	ls.cancel = nil
@@ -372,7 +376,8 @@ func (s *Service) WatchVersionSlots(
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		vs, err := s.versionSlotsWithResults(ctx, req, limit, true, results, searchWarm)
+		// These lists only schedule header probes; no client sees them.
+		vs, err := s.versionSlotsWithResults(withProbeCandidates(ctx), req, limit, true, results, searchWarm)
 		if err == nil && len(vs) > 0 {
 			emit(vs)
 		}
@@ -530,7 +535,7 @@ func (s *Service) forgetSearchLocked(req core.SearchRequest) {
 	}
 	s.liveMu.Unlock()
 	if s.vault != nil {
-		boundMap(s.searchCache, maxSearchCache, func(e searchCacheEntry) bool { return !s.now().Before(e.expires) })
+		s.boundSearchCacheLocked(s.now(), 0)
 		s.searchCache[key] = searchCacheEntry{forgotten: true}
 	}
 }

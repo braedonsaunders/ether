@@ -46,6 +46,8 @@ func postgresSearchMarks() string {
 	return marks.String()
 }
 
+const virtualSearchFoldBackfill = "livetv_search_virtual_fold_backfill"
+
 func init() {
 	arg := func(args []driver.Value, i int) string {
 		s, _ := args[i].(string)
@@ -106,9 +108,8 @@ func init() {
  CREATE TRIGGER livetv_search_virtual_update AFTER UPDATE ON livetv_search_virtual BEGIN
   DELETE FROM livetv_search_virtual_fts WHERE rowid=old.rowid;
   INSERT OR REPLACE INTO livetv_search_virtual_fts(rowid,body) VALUES(new.rowid,livetv_search_fold(new.body)); END;
- INSERT OR REPLACE INTO livetv_search_virtual_fts(rowid,body) SELECT rowid,livetv_search_fold(body) FROM livetv_search_virtual;
  UPDATE livetv_search_state SET ready=0 WHERE id=1;
- `
+ ` + store.BackfillPending(virtualSearchFoldBackfill)
 	postgresNormalization := `
  CREATE FUNCTION livetv_strip_search_marks(value text) RETURNS text
  LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$
@@ -127,6 +128,11 @@ func init() {
 
 	store.Register("livetv", 34, sqliteNormalization)
 	store.RegisterDialect("livetv", 34, store.Postgres, postgresNormalization)
+	// Folding the stored virtual bodies reads every row, so it runs after
+	// the server listens; a row keeps its unfolded entry until then.
+	store.RegisterRangeBackfill(virtualSearchFoldBackfill, "livetv", 34, "livetv_search_virtual", "rowid", 2000,
+		[]string{`INSERT OR REPLACE INTO livetv_search_virtual_fts(rowid,body)
+ SELECT rowid,livetv_search_fold(body) FROM livetv_search_virtual WHERE $range`}, []string{})
 
 	// Beta assigned version 34 to the archive index. Reconcile the schema
 	// from either branch even when version 34 is already recorded.

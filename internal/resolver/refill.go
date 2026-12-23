@@ -66,11 +66,21 @@ func (s *Service) startSearchRefill(title *core.Title, req core.SearchRequest, p
 	if done := s.refills[key]; done != nil {
 		return done
 	}
-	if s.now().Before(s.refillRetryAfter[key]) || len(s.refills) >= maxSearchRefills || s.activeLiveSearch(queryKey) != nil {
+	if s.now().Before(s.refillRetryAfter[key]) || len(s.refills) >= maxSearchRefills {
 		return nil
 	}
+	if ls := s.activeLiveSearch(queryKey); ls != nil {
+		ls.mu.Lock()
+		running := !ls.done
+		ls.mu.Unlock()
+		if running {
+			return nil
+		}
+	}
 	entry, cached := s.searchEntryFor(req)
-	if cached && (play && !entry.incomplete || !play && !entry.emptyFromSharedSearch()) {
+	// An incomplete answer cannot fill the version menu, so it must not
+	// block the detail refill that would complete it.
+	if cached && (play && !entry.incomplete || !play && entry.completeForVersionSlots()) {
 		return nil
 	}
 	if s.refills == nil {
@@ -94,6 +104,9 @@ func (s *Service) startSearchRefill(title *core.Title, req core.SearchRequest, p
 		defer cancel()
 		if write != nil {
 			defer s.endSearchWrite(write)
+		}
+		if play {
+			s.warmSeaDexForPlayback(title, req)
 		}
 		results, _, err := s.searchCached(ctx, req, play && cached)
 		if err == nil && len(results) > 0 {
@@ -139,7 +152,9 @@ func (s *Service) speculativeBudgetPaused(ctx context.Context) bool {
 }
 
 func (s *Service) noteSpeculativeBudgetExhausted(ctx context.Context) {
-	if !core.SpeculativeIndexerWork(ctx) {
+	// An admitted search has an allowance of its own. Spending it says
+	// nothing about what other background work may still ask.
+	if !core.SpeculativeIndexerWork(ctx) || core.AdmittedBackgroundSearch(ctx) {
 		return
 	}
 	purpose := core.IndexerPurpose(ctx)

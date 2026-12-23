@@ -11,6 +11,7 @@ import {
   indexersHealth,
   normalizeSessions,
   overallLevel,
+  playbackSourceLabel,
   plexDirectHealth,
   remoteHealth,
   usenetHealth,
@@ -196,7 +197,7 @@ const LIVE = {
       grabsRemaining: 40,
     },
     {
-      indexer: "DOGnzb",
+      indexer: "Example Indexer",
       hitsUsed: 20,
       hitsLimit: 20,
       hitsRemaining: 0,
@@ -372,7 +373,13 @@ describe("health", () => {
     const paused = indexersHealth(
       [
         healthyNzb,
-        { indexer: "DOGnzb", hitsLimit: 100, hitsRemaining: 80, enabled: true, pausedUntil },
+        {
+          indexer: "Example Indexer",
+          hitsLimit: 100,
+          hitsRemaining: 80,
+          enabled: true,
+          pausedUntil,
+        },
       ],
       { enabled: false },
       now,
@@ -702,6 +709,20 @@ describe("health", () => {
     ]);
     expect(active).toMatchObject({ release: "Show.S01E03.mkv", origin: "Usenet" });
     expect(hidden).toMatchObject({ release: "", origin: "" });
+  });
+  it("says how much of a session's source reads came from the cache", () => {
+    const [s] = normalizeSessions([
+      { ID: "s1", origin: "Usenet", sourceServedBytes: 1000, sourceCachedBytes: 640 },
+    ]);
+    if (!s) throw new Error("no session");
+    expect(s).toMatchObject({ sourceServedBytes: 1000, sourceCachedBytes: 640 });
+    expect(playbackSourceLabel(s.origin, s.sourceServedBytes, s.sourceCachedBytes)).toBe(
+      "Usenet · 64% from cache",
+    );
+    expect(playbackSourceLabel("Usenet", 1000, 1000)).toBe("Usenet · 100% from cache");
+    expect(playbackSourceLabel("Usenet", 1000, 0)).toBe("Usenet");
+    expect(playbackSourceLabel("Usenet", 1000, 4)).toBe("Usenet");
+    expect(playbackSourceLabel("Usenet")).toBe("Usenet");
   });
   it("normalizes now-playing sessions from Go field names", () => {
     const [s] = normalizeSessions([

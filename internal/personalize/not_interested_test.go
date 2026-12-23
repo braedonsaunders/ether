@@ -40,13 +40,16 @@ func TestNotInterestedHomeAndPostPlayInvalidateWithoutChangingContinue(t *testin
 	if err != nil || !reflect.DeepEqual(original, empty) {
 		t.Fatalf("empty exclusions changed Home: %v", err)
 	}
-	picks, err := h.e.PostPlay(ctx, &viewer, movieKey(0, 4), hc, 12)
+	// BuildPostPlay is the ranking and cache that PostPlay reads under its
+	// client budget. A cold rank can outlast that budget on a loaded runner,
+	// so the assertions use the builder, as playback prefetch does.
+	picks, err := h.e.BuildPostPlay(ctx, &viewer, movieKey(0, 4), hc, 12)
 	if err != nil || len(picks) == 0 {
 		t.Fatalf("missing postplay: %v", err)
 	}
 	target := picks[0].Title.Key
 	rejected = []NotInterestedSignal{{Key: target, AddedAt: testNow}}
-	filtered, err := h.e.PostPlay(ctx, &viewer, movieKey(0, 4), hc, 12)
+	filtered, err := h.e.BuildPostPlay(ctx, &viewer, movieKey(0, 4), hc, 12)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -70,7 +73,7 @@ func TestNotInterestedHomeAndPostPlayInvalidateWithoutChangingContinue(t *testin
 		}
 	}
 	rejected = nil
-	restored, err := h.e.PostPlay(ctx, &viewer, movieKey(0, 4), hc, 12)
+	restored, err := h.e.BuildPostPlay(ctx, &viewer, movieKey(0, 4), hc, 12)
 	if err != nil || !reflect.DeepEqual(restored, picks) {
 		t.Fatalf("undo did not restore postplay: %v", err)
 	}
@@ -329,7 +332,7 @@ func TestFallbackHubFiltersExcludedAndHiddenTitles(t *testing.T) {
 		o.NotInterested = func(context.Context, *core.User) ([]NotInterestedSignal, error) {
 			return []NotInterestedSignal{{Key: keys[0]}}, nil
 		}
-		o.Allowed = func(_ *core.User, title *core.Title) bool { return title.Key != keys[1] }
+		o.Allowed = func(_ context.Context, _ *core.User, title *core.Title) bool { return title.Key != keys[1] }
 	})
 	row := testRow(KindTop10, "fallback", items(h.cat, keys...))
 	row.keepOrder = true

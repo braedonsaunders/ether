@@ -35,7 +35,7 @@ var routeGuidance = map[string]string{
 	"/livetv/look":            "This is Create, the live style builder. Use look_draft WITHOUT prompt to submit your own cumulative look: first submit the brand kit, roles for all 9 roles (ident, upnext, tonight, break, back, offair, welcome, lowerthird, bug), meaningful controls, and scenes: [], then submit the cumulative look adding 1–2 complete, richly layered scenes per call until missingRoles is empty. Never stop or say the style is finished while missingRoles is non-empty. When context draft.sceneId is set, pass sceneId to look_draft and revise only that scene while preserving every other scene and the brand. Preserve the context draft look IDs, channelIds, and unrelated content. Narrate each step in one short sentence before calling. Each call validates the full draft with scene.Decode and cost limits; repair any errors before proceeding. Keep lowerthird and bug as transparent overlays over live video (no full-screen background rect, post: []). Build three-plane depth, considered keyframe motion, safe-area layout and high-contrast typography using the renderer grammar in the tool description. Never invent assets. Finish with a complete 9-role style, never save: the owner chooses Keep this then Save. Never mention tools or JSON.",
 	"/plugins/studio":         "This is Studio, where the owner builds plugins that extend Ether by describing them. Start with studio_project_create using the closest starter. Use content_kind for a new library and list for Home rows and collections. Use the page starter when the owner explicitly asks for a console page. For a request that depends on a real service, use web_search and web_fetch as needed to verify its API, then replace example data and hosts with the requested source. Build a working draft straight away from the closest template instead of asking clarifying questions, keep real data sources (never typed-in sample titles or channels), check that it saves without diagnostics, preview problems or install-check errors, then summarise in two or three plain sentences what it adds and where it will appear, and offer one or two refinements. Talk to the owner in plain words: never mention plugin ids, runtimes, shadow mode, routes or tool names. Installing is the owner's choice through the install approval. Native hosted code reads non-secret settings with ether.settings.get() (a synchronous object); use defaults for missing values. Settings controls require both ether.settings: {\"$ref\": \"settings.schema.json\"} in manifest.json and that file with {\"fields\": [{\"key\": \"maxItems\", \"kind\": \"number\", \"label\": \"$t:max_items\"}]}. Define label text in i18n/en.json, read the value in the actual handler, and validate POST /ether/configure body fields with {status:200,body:{errors:{field:message}}}. Do not claim settings exist unless the referenced schema and consuming code are saved and validated. ether.kv.get(key) returns string or null; put(key,string), delete(key), and list(prefix) are synchronous. JSON-stringify objects before put and parse get results. Never probe guessed globals or private host calls; use the public APIs, and explain any remaining limitation instead of repeating checks. When the open draft was made from a Stremio add-on (template addon), it is the owner's real add-on as native code: read it with studio_project_read, then change it in place. Ether offers exactly the catalogues listed in manifest.json catalogs, so to drop catalogues save one edit to manifest.json with a JSON patch that removes their entries, using the paths in manifestOutline (highest index first); never resend the manifest whole. Reshape results in editCatalog, editMeta, editStreams or editSubtitles; it reaches the add-on only through ether.addon.get, whose link Ether keeps sealed. Never rewrite it from a template or add network permissions for the add-on.",
 	DescribeCollectionRoute:   collectionDraftGuidance,
-	CatalogSearchRoute:        collectionDraftGuidance + " This is a temporary catalogue search, not the collection editor. Return matching titles through the same drafts and previews. Do not offer to save or edit a collection, and do not ask the owner to choose filters. Explain how the results fit their request. Keep the final explanation about the titles and their tone, without discussing drafts, rules or internal steps.",
+	CatalogSearchRoute:        collectionDraftGuidance + " This is a temporary catalogue search, not the collection editor. Return matching titles through the same drafts and previews. Call collection_draft in the first response when the request is clear. If the request is an unrecognised name or cannot be turned into meaningful rules, return no matches. Do not draft a popularity list to fill an empty search. Do not offer to save or edit a collection, and do not ask the owner to choose filters. Explain how the results fit their request. Keep the final explanation about the titles and their tone, without discussing drafts, rules or internal steps.",
 }
 
 // routeTools narrows the catalogue on pages with one job. Studio builds and
@@ -69,10 +69,11 @@ var errMissingToolCall = errors.New("model did not complete its promised tool ca
 const missingToolNote = "The model could not finish the requested step. Try again."
 
 type turnOutcome struct {
-	reason string
-	note   string
-	err    error
-	parts  []part
+	reason         string
+	workLimitSteps int
+	note           string
+	err            error
+	parts          []part
 }
 
 // loop runs the bounded tool-calling loop for one turn.
@@ -87,7 +88,7 @@ func (s *Service) loop(ctx context.Context, p tools.Principal, threadID, turnID,
 	persistProgress := func() error {
 		return s.saveTurnParts(ctx, turnID, append(parts, part{"type": "step-start", "turnStatus": "pending"}))
 	}
-	tokensUsed := 0
+	tokensUsed, previousInput := 0, 0
 	textSeq := 0
 
 	p.Route = tc.Route
@@ -226,7 +227,7 @@ func (s *Service) loop(ctx context.Context, p tools.Principal, threadID, turnID,
 		}
 		var text strings.Builder
 		textID := ""
-		stepInput, stepOutput := 0, 0
+		stepInput, stepCachedInput, stepOutput := 0, 0, 0
 		var calls []llm.ToolCall
 		var streamErr error
 		for ev := range ch {
@@ -258,6 +259,7 @@ func (s *Service) loop(ctx context.Context, p tools.Principal, threadID, turnID,
 			case llm.EventUsage:
 				if ev.InputTokens > 0 {
 					stepInput = ev.InputTokens
+					stepCachedInput = ev.CachedInputTokens
 				}
 				if ev.OutputTokens > 0 {
 					stepOutput = ev.OutputTokens
@@ -288,7 +290,17 @@ func (s *Service) loop(ctx context.Context, p tools.Principal, threadID, turnID,
 			}
 			stepOutput = (outputBytes + 3) / 4
 		}
-		tokensUsed += stepInput + stepOutput
+		if stepInput > 0 {
+			inputAdded := max(0, stepInput-previousInput)
+			if stepCachedInput > 0 {
+				// Uncached work includes any new input that missed the cache.
+				// Charge the larger amount so that overlap is counted once.
+				inputAdded = max(inputAdded, stepInput-stepCachedInput)
+			}
+			tokensUsed += inputAdded
+			previousInput = stepInput
+		}
+		tokensUsed += stepOutput
 		budgetExhausted := tokensUsed >= budget
 		if text.Len() > 0 || (streamErr == nil && len(calls) > 0) {
 			parts = append(parts, part{"type": "step-start"})
@@ -480,7 +492,7 @@ func (s *Service) loop(ctx context.Context, p tools.Principal, threadID, turnID,
 			if s.headlessDescribe {
 				return turnOutcome{reason: "tool-calls"}
 			}
-			return turnOutcome{reason: "other", note: "I stopped because this turn used its token budget. Ask me to continue, or narrow the request."}
+			return turnOutcome{reason: "other", workLimitSteps: iterations}
 		}
 	}
 	if len(pendingRepairs) > 0 || len(incompleteLookRoles) > 0 {
@@ -490,8 +502,8 @@ func (s *Service) loop(ctx context.Context, p tools.Principal, threadID, turnID,
 		return turnOutcome{reason: "tool-calls"}
 	}
 	return turnOutcome{
-		reason: "tool-calls",
-		note:   fmt.Sprintf("I stopped after %d steps without finishing. Ask me to continue and I will pick up from here.", maxSteps),
+		reason:         "tool-calls",
+		workLimitSteps: iterations,
 	}
 }
 
@@ -599,14 +611,10 @@ func (s *Service) executeTool(ctx context.Context, p tools.Principal, threadID, 
 		})
 		status = "proposal"
 		if aerr == nil {
-			detailParts := []any{}
-			for _, d := range prop.Details {
-				detailParts = append(detailParts, map[string]any{"label": d.Label, "value": d.Value})
-			}
 			toolPart["__extraPart"] = part{
 				"type": "approval-request", "approvalId": appr.ID,
 				"categoryLabel": prop.Category, "description": prop.Description,
-				"details": detailParts, "status": "pending",
+				"details": json.RawMessage(details), "status": "pending",
 			}
 			output["status"] = "pending_approval"
 			output["approvalId"] = appr.ID
@@ -725,7 +733,8 @@ func (s *Service) DecideApproval(ctx context.Context, p tools.Principal, id, dec
 }
 
 func (s *Service) applyApproval(ctx context.Context, p tools.Principal, appr *Approval) error {
-	tool, ok := s.catalogue.Lookup(ctx, p, appr.ToolName)
+	replayCtx := tools.WithApprovalReplay(ctx)
+	tool, ok := s.catalogue.Lookup(replayCtx, p, appr.ToolName)
 	if !ok {
 		return tools.Userf("The tool for this change is no longer available.")
 	}
@@ -742,7 +751,7 @@ func (s *Service) applyApproval(ctx context.Context, p tools.Principal, appr *Ap
 		return tools.Userf("The stored change no longer validates: %v", err)
 	}
 	start := time.Now()
-	result, err := tool.Execute(tools.WithApprovalReplay(ctx), p, input)
+	result, err := tool.Execute(replayCtx, p, input)
 	if err != nil {
 		_ = s.store.Audit(ctx, appr.ThreadID, appr.ToolName, principalLabel(p), "error", tools.SafeMessage(err), time.Since(start))
 		return err
@@ -775,6 +784,7 @@ func (s *Service) applyApproval(ctx context.Context, p tools.Principal, appr *Ap
 	applied, err := result.Proposal.Apply(ctx)
 	if err == nil {
 		appr.Result = applied.Data
+		appr.ConsoleInviteURL = applied.ConsoleInviteURL
 		appr.Undo = applied.Undo
 		if len(appr.Undo) > 0 {
 			appr.Result["canUndo"] = true

@@ -233,7 +233,7 @@ func (s *Service) unexpiredGuideProgrammes(ctx context.Context, sourceID string,
 	if len(used) == 0 {
 		return nil, nil
 	}
-	rows, err := s.o.DB.QueryContext(ctx, `SELECT data FROM livetv_programmes WHERE source_id=? AND end_ms>?`, sourceID, now.UnixMilli())
+	rows, err := s.o.DB.QueryContext(ctx, `SELECT data FROM livetv_programmes WHERE source_id=`+guideStorageParam()+` AND end_ms>?`, sourceID, now.UnixMilli())
 	if err != nil {
 		return nil, err
 	}
@@ -272,7 +272,7 @@ func (s *Service) previewProgrammes(ctx context.Context, c Channel, from, until 
 	// other nodes and when consecutive refreshes share the same clock.
 	var generation int64
 	err = s.o.DB.QueryRowContext(ctx, `SELECT generation FROM livetv_channel_epoch WHERE id=1
-		AND EXISTS(SELECT 1 FROM livetv_guide_channels WHERE source_id=? AND guide_id=?)`, src.ID, c.GuideID).Scan(&generation)
+		AND EXISTS(SELECT 1 FROM livetv_guide_channels WHERE source_id=`+guideStorageParam()+` AND guide_id=?)`, src.ID, c.GuideID).Scan(&generation)
 	if err != nil {
 		return nil, fmt.Errorf("unknown Plex guide channel")
 	}

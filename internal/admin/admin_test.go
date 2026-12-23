@@ -912,6 +912,62 @@ func TestDatabaseSettingsRedactedAndNotEditable(t *testing.T) {
 	}
 }
 
+func TestDatabaseDeferMigrationsEditableAndEnvLocked(t *testing.T) {
+	const dbURL = "postgres://ether:db-secret@db.invalid:5432/ether"
+	store := newStore(t, func(c *config.Config) {
+		seededConfig(c)
+		c.SetupComplete = true
+		c.Database = config.Database{Driver: config.DatabasePostgres, Mode: config.DatabaseModeCluster, URL: dbURL}
+	})
+	h := admin.NewHandler(admin.Deps{Config: store, IsOwnerToken: storedOwner(store)})
+	r := req(http.MethodPut, "/ether/api/config/database", `{"driver":"sqlite","mode":"standalone","url":"postgres://evil/x","deferMigrations":true}`)
+	r.Header.Set("X-Plex-Token", ownerToken)
+	rec := serve(h, r)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT /api/config/database = %d %s", rec.Code, rec.Body)
+	}
+	got := store.Get().Database
+	if !got.DeferMigrations {
+		t.Fatal("deferMigrations did not persist")
+	}
+	if got.Driver != config.DatabasePostgres || got.Mode != config.DatabaseModeCluster || got.URL != dbURL {
+		t.Fatalf("immutable database fields changed: %+v", got.Redacted())
+	}
+	t.Setenv(config.DatabaseDeferMigrationsEnv, "true")
+	lockedStore, err := config.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lockedStore.Close()
+	if err := lockedStore.Update(func(c *config.Config) error {
+		seededConfig(c)
+		c.SetupComplete = true
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	hLocked := admin.NewHandler(admin.Deps{Config: lockedStore, IsOwnerToken: storedOwner(lockedStore)})
+	r2 := req(http.MethodPut, "/ether/api/config/database", `{"deferMigrations":false}`)
+	r2.Header.Set("X-Plex-Token", ownerToken)
+	rec2 := serve(hLocked, r2)
+	var lockErr struct {
+		Error struct {
+			Code   string             `json:"code"`
+			Fields []admin.FieldError `json:"fields"`
+		} `json:"error"`
+	}
+	decode(t, rec2, &lockErr)
+	fields := lockErr.Error.Fields
+	if rec2.Code != http.StatusBadRequest || lockErr.Error.Code != "validation" || len(fields) != 1 ||
+		fields[0].Field != "database.deferMigrations" ||
+		fields[0].Message != "set by environment ("+config.DatabaseDeferMigrationsEnv+")" {
+		t.Fatalf("locked PUT /api/config/database = %d %s, want 400 env lock validation", rec2.Code, rec2.Body)
+	}
+	if !lockedStore.Get().Database.DeferMigrations {
+		t.Fatal("env-locked deferMigrations changed despite environment lock")
+	}
+}
+
 func TestValidateLLMProvider(t *testing.T) {
 	fields := func(l config.LLM) map[string]bool {
 		cfg := config.Defaults(t.TempDir())

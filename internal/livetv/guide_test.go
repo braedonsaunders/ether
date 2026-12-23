@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -569,6 +570,7 @@ func TestGzipGuideURLAndDecompressedCap(t *testing.T) {
 // Data imported before guide channels were persisted keeps working: the guide
 // channel list falls back to programme channel ids until the next refresh.
 func TestLegacyGuideDataWithoutGuideChannels(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	db, err := sql.Open("sqlite", "file::memory:")
 	if err != nil {
@@ -998,5 +1000,36 @@ func TestGuideChannelsMatchesUnicodeCaseInsensitively(t *testing.T) {
 	got, err = svc.GuideChannels(ctx, "été.legacy", "legacy", 10)
 	if err != nil || len(got) != 1 || got[0].GuideID != "ÉTÉ.legacy" {
 		t.Fatalf("GuideChannels(été.legacy) = %+v, %v, want one programme-derived channel", got, err)
+	}
+}
+
+// The refresh planner's guide channels match what the decoded lineup says:
+// enabled IPTV channels with a guide id, under their guide source override.
+func TestRefreshGuideKeysMatchLineup(t *testing.T) {
+	ctx := t.Context()
+	s := testService(t, Options{DB: store.OpenTest(t)})
+	for _, c := range []Channel{
+		{ID: "a", Number: "1", Kind: "iptv", Enabled: true, SourceID: "src", GuideID: "g1"},
+		{ID: "b", Number: "2", Kind: "iptv", Enabled: true, SourceID: "src", GuideSourceID: "other", GuideID: "g2"},
+		{ID: "c", Number: "3", Kind: "iptv", Enabled: false, SourceID: "src", GuideID: "g3"},
+		{ID: "d", Number: "4", Kind: "iptv", Enabled: true, SourceID: "src"},
+		{ID: "e", Number: "5", Kind: "virtual", Enabled: true, GuideID: "g5"},
+		{ID: "f", Number: "6", Kind: "iptv", Enabled: true, GuideID: "g6"},
+	} {
+		b, err := json.Marshal(c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.o.DB.ExecContext(ctx, `INSERT INTO livetv_channels(id,data) VALUES(?,?)`, c.ID, string(b)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := s.refreshGuideKeys(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[guideKey]bool{{"src", "g1"}: true, {"other", "g2"}: true, {"", "g6"}: true}
+	if !maps.Equal(got, want) {
+		t.Fatalf("guide keys = %v, want %v", got, want)
 	}
 }

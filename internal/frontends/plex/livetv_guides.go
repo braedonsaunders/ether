@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"iter"
 	"net/url"
 	"slices"
 	"sort"
@@ -23,7 +24,63 @@ const (
 	liveGuideMinGenreChannels    = 3
 	liveGuideGenreCap            = 8
 	liveGuideChannelGenreKeysMax = 32
+	liveGuideProjectionChannels  = 32
 )
+
+type liveGuideBatch struct {
+	channels   []frontend.LiveTVChannel
+	programmes []frontend.LiveTVProgramme
+}
+
+// liveGuideBatches combines several guide reads while preserving the channel
+// batches Plex uses to project its tabs and merge its shelves in lineup order.
+func liveGuideBatches(ctx context.Context, live frontend.LiveTV, viewer *frontend.User, from, until time.Time, channels []frontend.LiveTVChannel) iter.Seq2[liveGuideBatch, error] {
+	return func(yield func(liveGuideBatch, error) bool) {
+		reader, combined := live.(frontend.LiveTVGuideBatchReader)
+		readSize := liveGuideProjectionChannels
+		if combined {
+			readSize = frontend.MaxLiveGuideBatchChannels
+		}
+		for chunk := range slices.Chunk(channels, readSize) {
+			if err := ctx.Err(); err != nil {
+				yield(liveGuideBatch{}, err)
+				return
+			}
+			var batches [][]string
+			for group := range slices.Chunk(chunk, liveGuideProjectionChannels) {
+				ids := make([]string, len(group))
+				for i, c := range group {
+					ids[i] = c.ID
+				}
+				batches = append(batches, ids)
+			}
+			var programmes [][]frontend.LiveTVProgramme
+			var err error
+			if combined {
+				programmes, err = reader.GuideForChannelBatches(ctx, viewer, from, until, batches)
+			} else {
+				var rows []frontend.LiveTVProgramme
+				rows, err = live.GuideForChannels(ctx, viewer, from, until, batches[0])
+				programmes = [][]frontend.LiveTVProgramme{rows}
+			}
+			if err != nil {
+				yield(liveGuideBatch{}, err)
+				return
+			}
+			i := 0
+			for group := range slices.Chunk(chunk, liveGuideProjectionChannels) {
+				if err := ctx.Err(); err != nil {
+					yield(liveGuideBatch{}, err)
+					return
+				}
+				if !yield(liveGuideBatch{channels: group, programmes: programmes[i]}, nil) {
+					return
+				}
+				i++
+			}
+		}
+	}
+}
 
 type liveGuideGenre struct {
 	id    string
@@ -211,7 +268,7 @@ func (s *Server) liveGuideDaySnapshot(ctx context.Context, viewer *frontend.User
 			s.wg.Add(1)
 			go func() {
 				defer s.wg.Done()
-				workerCtx, cancel := context.WithTimeout(s.ctx, 2*time.Minute)
+				workerCtx, cancel := context.WithTimeout(frontend.CarryQueryStats(s.ctx, ctx), 2*time.Minute)
 				defer cancel()
 				snapshot, err := s.buildLiveGuideDay(workerCtx, user, dayStart, dayEnd, queryFrom)
 				c.mu.Lock()
@@ -283,22 +340,15 @@ func (s *Server) buildLiveGuideDay(ctx context.Context, viewer *frontend.User, d
 	}
 	genresByID := map[string]*genreAcc{}
 
-	for start := 0; start < len(cs); start += 32 {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		chunk := cs[start:min(start+32, len(cs))]
-		ids := make([]string, len(chunk))
-		allowed := make(map[string]struct{}, len(chunk))
-		for i, c := range chunk {
-			ids[i] = c.ID
-			allowed[c.ID] = struct{}{}
-		}
-		ps, err := live.GuideForChannels(ctx, viewer, queryFrom, dayEnd, ids)
+	for batch, err := range liveGuideBatches(ctx, live, viewer, queryFrom, dayEnd, cs) {
 		if err != nil {
 			return nil, err
 		}
-		for _, p := range ps {
+		allowed := make(map[string]struct{}, len(batch.channels))
+		for _, c := range batch.channels {
+			allowed[c.ID] = struct{}{}
+		}
+		for _, p := range batch.programmes {
 			if _, ok := allowed[p.ChannelID]; !ok || !p.End.After(dayStart) || !p.Start.Before(dayEnd) {
 				continue
 			}

@@ -20,8 +20,8 @@ import (
 
 type adaptiveOutputFixture struct {
 	outputFixture
-	cap    atomic.Int64
-	primed string
+	cap     atomic.Int64
+	opening string
 }
 
 func (f *adaptiveOutputFixture) AdaptiveRungs() []core.HLSRung {
@@ -33,10 +33,10 @@ func (f *adaptiveOutputFixture) AdaptiveRungs() []core.HLSRung {
 
 func (f *adaptiveOutputFixture) AdaptiveBitrateLimit() int { return int(f.cap.Load()) }
 
-func (f *adaptiveOutputFixture) PrimedOpeningRenditionID() string { return f.primed }
+func (f *adaptiveOutputFixture) PreferredOpeningRenditionID() string { return f.opening }
 
-func TestAdaptivePlanReportsPrimedRendition(t *testing.T) {
-	output := &adaptiveOutputFixture{primed: "720p-hdr", outputFixture: outputFixture{rungs: []core.HLSRung{
+func TestAdaptivePlanReportsPreferredRendition(t *testing.T) {
+	output := &adaptiveOutputFixture{opening: "720p-hdr", outputFixture: outputFixture{rungs: []core.HLSRung{
 		{ID: "base", Bandwidth: 40_000_000, Width: 3840, Height: 2160, DynamicRange: "hdr10", Codec: "hevc"},
 		{ID: "720p-hdr", Bandwidth: 6_000_000, Width: 1280, Height: 720, DynamicRange: "hdr10", Codec: "hevc"},
 	}}}
@@ -46,8 +46,8 @@ func TestAdaptivePlanReportsPrimedRendition(t *testing.T) {
 	s := &playSession{plan: object{"paths": []object{path}}}
 	s.client.Features.AdaptiveHLS = true
 	i.refreshOutput(t.Context(), "id", s)
-	if path["adaptive"] != true || path["initialRenditionId"] != output.primed {
-		t.Fatalf("adaptive plan did not advertise the primed rendition: %+v", path)
+	if path["adaptive"] != true || path["initialRenditionId"] != output.opening {
+		t.Fatalf("adaptive plan did not advertise the preferred rendition: %+v", path)
 	}
 }
 

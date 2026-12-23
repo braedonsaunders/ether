@@ -6,6 +6,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"sync"
 	"time"
 
@@ -125,6 +126,15 @@ func (s surface) StartStream(ctx context.Context, a frontend.SessionAccess, id s
 		return "", core.ErrUnauthorized
 	}
 	return s.broker.StartStream(ctx, a, id, r)
+}
+
+func (s surface) VelaDirectOpeningFits(ctx context.Context, a frontend.SessionAccess, id string, hint *frontend.VelaABRHint) (bool, frontend.VelaOpeningDecision) {
+	if a.Protocol == s.protocol && s.protocol == "vela" {
+		if admission, ok := s.broker.(frontend.VelaDirectOpeningAdmitter); ok {
+			return admission.VelaDirectOpeningFits(ctx, a, id, hint)
+		}
+	}
+	return false, frontend.VelaOpeningDecision{}
 }
 
 // SwitchVersion forwards a version switch on this surface's own session to
@@ -311,20 +321,6 @@ func (s surface) Report(ctx context.Context, a frontend.SessionAccess, id string
 		return core.ErrUnauthorized
 	}
 	return s.broker.Report(ctx, a, id, t)
-}
-
-// UnderlyingBroker unwraps a surface binding to the broker that stores
-// Plex activities. A non-broker Sessions value has none.
-func UnderlyingBroker(s frontend.Sessions) *Broker {
-	switch v := s.(type) {
-	case *Broker:
-		return v
-	case surface:
-		b, _ := v.broker.(*Broker)
-		return b
-	default:
-		return nil
-	}
 }
 
 func (s surface) StopPlayback(ctx context.Context, playID string) bool {
@@ -1045,4 +1041,28 @@ func (s surface) CheckVersionDelivery(req frontend.PlanRequest, variant core.Rel
 		return checker.CheckVersionDelivery(req, variant)
 	}
 	return false, nil
+}
+
+func (s surface) VelaMasterRungs(id string, hs frontend.HLSSession, query url.Values) []frontend.HLSRung {
+	if ladder, ok := s.broker.(frontend.VelaMasterLadder); s.protocol == "vela" && ok {
+		return ladder.VelaMasterRungs(id, hs, query)
+	}
+	return nil
+}
+
+func (s surface) KeepPrerollAlive(a frontend.SessionAccess, item frontend.RatingKey, id string, opened bool) {
+	if control, ok := s.broker.(frontend.PrerollSessionControl); ok && a.Protocol == s.protocol {
+		control.KeepPrerollAlive(a, item, id, opened)
+	}
+}
+
+func (s surface) PrerollSessionReady(a frontend.SessionAccess, item frontend.RatingKey, id string) bool {
+	control, ok := s.broker.(frontend.PrerollSessionControl)
+	return ok && a.Protocol == s.protocol && control.PrerollSessionReady(a, item, id)
+}
+
+func (s surface) NotePrerollHandoff(a frontend.SessionAccess, item frontend.RatingKey, id string, clipAt, featureAt time.Time) {
+	if timing, ok := s.broker.(frontend.PrerollPlaybackTiming); ok && a.Protocol == s.protocol {
+		timing.NotePrerollHandoff(a, item, id, clipAt, featureAt)
+	}
 }

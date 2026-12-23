@@ -63,3 +63,49 @@ func (s *Server) endVersionFlow(ctx context.Context, k playIdentityKey) {
 		}
 	}
 }
+
+// liveOtherVersion returns the play ID of a live session this client already
+// admitted for p.key on a different Media than the one p asked for, or "".
+// Plex apps can send a decision for each listed Media of the title they are
+// starting. A failed decision for one version answers that request only: it
+// must not record the failure for, terminate, or thaw the session already
+// admitted on another version.
+func (s *Server) liveOtherVersion(pr *Request, p *playRequest) string {
+	if pr == nil || pr.User == nil || p == nil || p.key == 0 || s.playback() == nil {
+		return ""
+	}
+	admittedMedia, playID := s.playIDs.admitted(s.playIdentityFor(pr, p.key))
+	if playID == "" || admittedMedia == 0 {
+		return ""
+	}
+	requested := p.mediaID
+	if requested == 0 {
+		switch {
+		case p.mediaIndex == 0 && p.requestedPart == 0:
+			requested = int64(p.key) // Auto
+		case p.mediaIndex > 0 && admittedMedia == int64(p.key):
+			// A listed version other than the admitted Auto row.
+		default:
+			return ""
+		}
+	}
+	if requested == admittedMedia {
+		return ""
+	}
+	ps, ok := s.playback().Session(playID)
+	if !ok || ps == nil || ps.Liveness == frontend.SessionLivenessStopped {
+		return ""
+	}
+	return playID
+}
+
+// endFailedVersionFlow ends the version flow after a failed admission,
+// unless another version of the title is already live for this client.
+func (s *Server) endFailedVersionFlow(ctx context.Context, pr *Request, p *playRequest) {
+	if playID := s.liveOtherVersion(pr, p); playID != "" {
+		s.log.Info("plex version admission failed; kept the admitted version", "key", p.key, "client", pr.ClientID,
+			"mediaIndex", p.mediaIndex, "mediaID", p.mediaID, "admitted", playID)
+		return
+	}
+	s.endVersionFlow(ctx, s.playIdentityFor(pr, p.key))
+}

@@ -51,6 +51,8 @@ func TestMovieYearCorrectionUsesStoredDatesThenRefreshesTheRest(t *testing.T) {
 	entered := make(chan struct{})
 	release := make(chan struct{})
 	var once sync.Once
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
 	var calls atomicCalls
 	c.SetTMDB(&yearTMDB{details: func(id int64) (*tmdb.MovieDetails, error) {
 		calls.add()
@@ -67,22 +69,28 @@ func TestMovieYearCorrectionUsesStoredDatesThenRefreshesTheRest(t *testing.T) {
 		return &d, nil
 	}})
 	runCtx, cancel := context.WithCancel(context.Background())
-	defer cancel()
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
 		c.correctMovieYears(runCtx)
 	}()
-	select {
-	case <-entered:
-	case <-time.After(5 * time.Second):
-		t.Fatal("year refresh did not reach TMDB")
-	}
-	getCtx, getCancel := context.WithTimeout(context.Background(), 5*time.Second)
-	got, err := c.Get(getCtx, other)
-	getCancel()
-	if err != nil || got.Title != "Other" {
-		t.Fatalf("browse waited on the year refresh: %v %+v", err, got)
+	defer func() {
+		unblock()
+		cancel()
+		<-done
+	}()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		c.yearMu.RLock()
+		finished := c.yearState.Finished
+		c.yearMu.RUnlock()
+		if finished {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("stored year correction did not finish")
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 	var summaryYear, rememberedYear, showYear int
 	var summarySource, rememberedSource string
@@ -101,8 +109,28 @@ func TestMovieYearCorrectionUsesStoredDatesThenRefreshesTheRest(t *testing.T) {
 	if err := c.db.QueryRowContext(ctx, `SELECT year FROM catalog_titles WHERE key=?`, int64(show)).Scan(&showYear); err != nil || showYear != 1960 {
 		t.Fatalf("show year %d err %v", showYear, err)
 	}
-	close(release)
-	deadline := time.Now().Add(5 * time.Second)
+	if calls.n() != 0 {
+		t.Fatalf("local correction made %d TMDB calls", calls.n())
+	}
+	getCtx, getCancel := context.WithTimeout(ctx, 5*time.Second)
+	got, err := c.CachedGet(getCtx, casablanca)
+	getCancel()
+	if err != nil || got == nil || got.Year != 1943 {
+		t.Fatalf("open waited on the year refresh: %v %+v", err, got)
+	}
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("opening the remaining movie did not refresh its year")
+	}
+	getCtx, getCancel = context.WithTimeout(ctx, 5*time.Second)
+	got, err = c.Get(getCtx, other)
+	getCancel()
+	if err != nil || got.Title != "Other" {
+		t.Fatalf("other title read waited on the year refresh: %v %+v", err, got)
+	}
+	unblock()
+	deadline = time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
 		var gotYear int
 		var gotSource string

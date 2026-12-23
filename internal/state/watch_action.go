@@ -9,6 +9,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 type watchActionKind string
@@ -27,17 +28,15 @@ type progressWrite struct {
 	state            string
 	timelineState    string
 	at               time.Time
+	membershipSeq    uint64
 	before           *progressWrite
 	origin           Origin
+	attribution      store.QueryAttribution
 	skipResume       bool
 	discAuthored     bool
 	publishLocalMark bool
 	offline          *frontend.OfflineProgress
 	offlineResult    *frontend.TimelinePersistenceResult
-}
-
-func (w progressWrite) keepsEarlyResume(offset, duration, resumeAfter time.Duration) bool {
-	return w.discAuthored && (offset == 0 || notStartedWith(offset, duration, resumeAfter))
 }
 
 func (w progressWrite) explicit() bool {
@@ -55,7 +54,10 @@ func (w progressWrite) resumes(resumeAfter time.Duration) bool {
 	if w.explicit() {
 		return w.state == "explicit-resume" || w.state == "explicit-begin"
 	}
-	return w.state != "progress" && !w.completes() && !notStartedWith(w.offset, w.duration, resumeAfter)
+	if w.state == "progress" {
+		return core.ResumeEligible(w.offset, 0, resumeAfter, true)
+	}
+	return w.offset > 0 && !w.completes() && (w.origin.StartOver || !notStartedWith(w.offset, w.duration, resumeAfter))
 }
 
 func mergeProgress(old, w progressWrite, resumeAfter time.Duration) progressWrite {
@@ -367,13 +369,22 @@ func reduceTimelineAction(cur *row, w progressWrite, now time.Time, resumeAfter 
 		applyWatchTransition(cur, completeWatch, 0, count)
 	case w.offline != nil && cur.ws.ViewCount > 0:
 		// A delayed partial viewing cannot undo a completed viewing.
-	case !w.skipResume && w.keepsEarlyResume(offset, cur.ws.Duration, resumeAfter):
-		// Disc navigation can move the playhead into an early chapter
-		// without the viewer choosing to restart their library playback.
-	case (!explicitCompletion || offset == 0) && notStartedWith(offset, cur.ws.Duration, resumeAfter):
-		// Not really started (or rewound to the beginning): no resume
-		// point. `counted` is left alone so scrubbing back and forth
-		// over the end of one viewing cannot inflate the view count.
+	case w.origin.StartOver && !w.skipResume && w.offline == nil:
+		started = offset > 0 && cur.ws.ViewOffset == 0 && !cur.counted && w.state != "stopped"
+		applyWatchTransition(cur, beginWatch, offset, 0)
+	case (!explicitCompletion || offset == 0) && notStartedWith(offset, cur.ws.Duration, resumeAfter),
+		offset == 0 && cur.ws.ViewOffset > 0:
+		// Not really started, or back at zero over a saved position. A first
+		// start at zero with an unknown duration still begins a viewing.
+		live := w.offline == nil && (w.discAuthored || w.origin.Surface != "" || w.timelineState != "")
+		if live && !w.skipResume && cur.ws.ViewOffset > 0 {
+			// A short restart keeps the saved position and its recency. A
+			// late stop for an older episode must not move it ahead of the
+			// episode the viewer has progressed to.
+			cur.watchAt = now
+			return watchEffect{applied: true, offset: offset, fraction: frac}
+		}
+		// A standalone update can still clear the saved position.
 		cur.ws.ViewOffset = 0
 	default:
 		started = !w.skipResume && cur.ws.ViewOffset == 0 && !cur.counted && w.state != "stopped"
@@ -453,6 +464,9 @@ func (s *State) applyWatchChainLocked(ctx context.Context, k progressKey, w prog
 	for i := len(actions) - 1; i >= 0; i-- {
 		action := *actions[i]
 		actx := WithOrigin(ctx, action.origin)
+		if pending {
+			actx = action.attribution.WithContext(actx)
+		}
 		if pending || action.explicit() {
 			actx = context.WithValue(actx, watchReplayKey{}, true)
 		}

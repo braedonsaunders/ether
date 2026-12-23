@@ -82,15 +82,16 @@ const (
 
 // Event is one streamed model output unit.
 type Event struct {
-	Kind         EventKind
-	Text         string
-	ToolCallID   string
-	ToolName     string
-	InputDelta   string
-	Input        json.RawMessage
-	InputTokens  int
-	OutputTokens int
-	FinishReason string
+	Kind              EventKind
+	Text              string
+	ToolCallID        string
+	ToolName          string
+	InputDelta        string
+	Input             json.RawMessage
+	InputTokens       int // Total input, including cache reads and writes.
+	CachedInputTokens int // Input served from an existing cache.
+	OutputTokens      int
+	FinishReason      string
 	// Signature accompanies EventToolCall; see ToolCall.Signature.
 	Signature string
 	Err       error
@@ -484,8 +485,12 @@ func (c *Client) streamOpenAI(ctx context.Context, base string, cfg config.LLM, 
 				FinishReason string `json:"finish_reason"`
 			} `json:"choices"`
 			Usage *struct {
-				PromptTokens     int `json:"prompt_tokens"`
-				CompletionTokens int `json:"completion_tokens"`
+				PromptTokens         int `json:"prompt_tokens"`
+				CompletionTokens     int `json:"completion_tokens"`
+				PromptCacheHitTokens int `json:"prompt_cache_hit_tokens"`
+				PromptTokensDetails  struct {
+					CachedTokens int `json:"cached_tokens"`
+				} `json:"prompt_tokens_details"`
 			} `json:"usage"`
 			Error *struct {
 				Message string `json:"message"`
@@ -499,7 +504,8 @@ func (c *Client) streamOpenAI(ctx context.Context, base string, cfg config.LLM, 
 			return false
 		}
 		if chunk.Usage != nil {
-			sendEvent(ctx, out, Event{Kind: EventUsage, InputTokens: chunk.Usage.PromptTokens, OutputTokens: chunk.Usage.CompletionTokens})
+			u := chunk.Usage
+			sendEvent(ctx, out, Event{Kind: EventUsage, InputTokens: u.PromptTokens, CachedInputTokens: max(u.PromptTokensDetails.CachedTokens, u.PromptCacheHitTokens), OutputTokens: u.CompletionTokens})
 		}
 		for _, ch := range chunk.Choices {
 			if ch.Delta.Content != "" {
@@ -632,8 +638,11 @@ func (c *Client) streamOpenAIResponses(ctx context.Context, base string, cfg con
 					Reason string `json:"reason"`
 				} `json:"incomplete_details"`
 				Usage *struct {
-					InputTokens  int `json:"input_tokens"`
-					OutputTokens int `json:"output_tokens"`
+					InputTokens        int `json:"input_tokens"`
+					OutputTokens       int `json:"output_tokens"`
+					InputTokensDetails struct {
+						CachedTokens int `json:"cached_tokens"`
+					} `json:"input_tokens_details"`
 				} `json:"usage"`
 				Error *struct {
 					Message string `json:"message"`
@@ -675,7 +684,7 @@ func (c *Client) streamOpenAIResponses(ctx context.Context, base string, cfg con
 				}
 			}
 			if u := ev.Response.Usage; u != nil && (u.InputTokens > 0 || u.OutputTokens > 0) {
-				stream.emit(Event{Kind: EventUsage, InputTokens: u.InputTokens, OutputTokens: u.OutputTokens})
+				stream.emit(Event{Kind: EventUsage, InputTokens: u.InputTokens, CachedInputTokens: u.InputTokensDetails.CachedTokens, OutputTokens: u.OutputTokens})
 			}
 			stream.done = true
 			return false
@@ -779,8 +788,10 @@ func (c *Client) streamAnthropic(ctx context.Context, base string, cfg config.LL
 			Index   int    `json:"index"`
 			Message struct {
 				Usage struct {
-					InputTokens  int `json:"input_tokens"`
-					OutputTokens int `json:"output_tokens"`
+					InputTokens              int `json:"input_tokens"`
+					OutputTokens             int `json:"output_tokens"`
+					CacheReadInputTokens     int `json:"cache_read_input_tokens"`
+					CacheCreationInputTokens int `json:"cache_creation_input_tokens"`
 				} `json:"usage"`
 			} `json:"message"`
 			ContentBlock struct {
@@ -812,8 +823,10 @@ func (c *Client) streamAnthropic(ctx context.Context, base string, cfg config.LL
 				return false
 			}
 		case "message_start":
-			if ev.Message.Usage.InputTokens > 0 {
-				sendEvent(ctx, out, Event{Kind: EventUsage, InputTokens: ev.Message.Usage.InputTokens, OutputTokens: ev.Message.Usage.OutputTokens})
+			u := ev.Message.Usage
+			input := u.InputTokens + u.CacheReadInputTokens + u.CacheCreationInputTokens
+			if input > 0 || u.OutputTokens > 0 {
+				sendEvent(ctx, out, Event{Kind: EventUsage, InputTokens: input, CachedInputTokens: u.CacheReadInputTokens, OutputTokens: u.OutputTokens})
 			}
 		case "content_block_start":
 			if ev.ContentBlock.Type == "tool_use" {
@@ -846,36 +859,6 @@ func (c *Client) streamAnthropic(ctx context.Context, base string, cfg config.LL
 }
 
 // --- Google Gemini (native) ---
-
-func geminiSchema(raw json.RawMessage) json.RawMessage {
-	var v any
-	if json.Unmarshal(schemaOrEmpty(raw), &v) != nil {
-		return schemaOrEmpty(raw)
-	}
-	var strip func(x any) any
-	strip = func(x any) any {
-		switch t := x.(type) {
-		case map[string]any:
-			out := map[string]any{}
-			for k, val := range t {
-				if k == "$schema" || k == "additionalProperties" {
-					continue
-				}
-				out[k] = strip(val)
-			}
-			return out
-		case []any:
-			for i := range t {
-				t[i] = strip(t[i])
-			}
-			return t
-		default:
-			return x
-		}
-	}
-	b, _ := json.Marshal(strip(v))
-	return b
-}
 
 func (c *Client) streamGemini(ctx context.Context, base string, cfg config.LLM, req ToolRequest, out chan<- Event) error {
 	type part struct {
@@ -927,7 +910,11 @@ func (c *Client) streamGemini(ctx context.Context, base string, cfg config.LLM, 
 	}
 	decls := []map[string]any{}
 	for _, t := range req.Tools {
-		decls = append(decls, map[string]any{"name": t.Name, "description": t.Description, "parameters": geminiSchema(t.InputSchema)})
+		decl := map[string]any{"name": t.Name, "description": t.Description}
+		if params := GeminiSchema(t.InputSchema); params != nil {
+			decl["parameters"] = params
+		}
+		decls = append(decls, decl)
 	}
 	body := map[string]any{"contents": contents}
 	if req.System != "" {
@@ -978,8 +965,9 @@ func (c *Client) streamGemini(ctx context.Context, base string, cfg config.LLM, 
 				} `json:"content"`
 			} `json:"candidates"`
 			UsageMetadata *struct {
-				PromptTokenCount     int `json:"promptTokenCount"`
-				CandidatesTokenCount int `json:"candidatesTokenCount"`
+				PromptTokenCount        int `json:"promptTokenCount"`
+				CandidatesTokenCount    int `json:"candidatesTokenCount"`
+				CachedContentTokenCount int `json:"cachedContentTokenCount"`
 			} `json:"usageMetadata"`
 			Error *struct {
 				Message string `json:"message"`
@@ -993,7 +981,8 @@ func (c *Client) streamGemini(ctx context.Context, base string, cfg config.LLM, 
 			return false
 		}
 		if chunk.UsageMetadata != nil {
-			sendEvent(ctx, out, Event{Kind: EventUsage, InputTokens: chunk.UsageMetadata.PromptTokenCount, OutputTokens: chunk.UsageMetadata.CandidatesTokenCount})
+			u := chunk.UsageMetadata
+			sendEvent(ctx, out, Event{Kind: EventUsage, InputTokens: u.PromptTokenCount, CachedInputTokens: u.CachedContentTokenCount, OutputTokens: u.CandidatesTokenCount})
 		}
 		for _, cand := range chunk.Candidates {
 			for _, p := range cand.Content.Parts {

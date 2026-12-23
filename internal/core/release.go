@@ -81,6 +81,9 @@ type ReleaseInfo struct {
 	// SubtitleLanguages are subtitle languages a release declares without
 	// claiming the audio (VOSTFR, VOSE, SUBFRENCH) (additive).
 	SubtitleLanguages []string `json:"subtitleLanguages,omitempty"`
+	// OriginalAudioTagged records a declaration such as VOSTFR. The
+	// subtitle language says nothing about the original track's language.
+	OriginalAudioTagged bool `json:"-"`
 	// AbsoluteEpisodes are episode numbers counted from the series start,
 	// as anime releases number them ("Show - 1071") (additive).
 	AbsoluteEpisodes []int `json:"absoluteEpisodes,omitempty"`
@@ -100,11 +103,27 @@ type ReleaseInfo struct {
 	CourRelative bool `json:"courRelative,omitempty"`
 }
 
+// ReleaseOrigin describes the feed item's indexer for owner-facing display.
+type ReleaseOrigin struct {
+	ID    string `json:"id"`
+	Label string `json:"label"`
+}
+
 // Release is an indexer search result for a title.
 type Release struct {
+	Origin *ReleaseOrigin `json:"-"`
+
+	// RememberedVersion marks a playback pick made by a saved viewer choice.
+	RememberedVersion bool `json:"-"`
+	// RuntimeRejection is set on the resolver’s title-scoped rejection record.
+	RuntimeRejection         string        `json:"runtimeRejection,omitempty"`
+	RuntimeRejectionDuration time.Duration `json:"runtimeRejectionDuration,omitempty"`
 	// LocalEpisode is the requested coordinate on a native local release,
 	// which can cover several episodes under one file ID.
 	LocalEpisode EpisodeNumber `json:"-"`
+	// LocalFileIdentity groups console rows that read the same local file.
+	// The release ID still addresses one specific library binding.
+	LocalFileIdentity string `json:"-"`
 	// QueueTitleKey is the resolved catalogue title or episode for debrid queue deduplication.
 	QueueTitleKey RatingKey `json:"-"`
 	// ScopedQueueKey and ScopedQueueLimit are assigned by the ticket host.
@@ -117,6 +136,7 @@ type Release struct {
 	Fallbacks        []Release   `json:"-"`                    // alternate indexer copies merged during multi-indexer search
 	ID               string      `json:"id"`                   // stable: sha1(indexer + guid)
 	GUID             string      `json:"guid"`                 // indexer guid
+	GUIDAttr         string      `json:"guidAttr,omitempty"`   // plain refetch id vetted by the indexer client: the newznab guid attribute, else a bare <guid> (often a details link); never a link or a configured secret; read by search history only
 	Indexer          string      `json:"indexer"`              // indexer name
 	Name             string      `json:"name"`                 // release name
 	NZBURL           string      `json:"nzbUrl"`
@@ -131,6 +151,8 @@ type Release struct {
 	Score            float64     `json:"score"`
 
 	EnclosureLength int64 `json:"enclosureLength,omitempty"` // Newznab enclosure length, when positive
+	// ExecutablePayload records a rejection from an already inspected NZB.
+	ExecutablePayload bool `json:"executablePayload,omitempty"`
 
 	// DisplayName overrides a synthetic Name with source-supplied display text.
 	// A pointer to an empty string marks a source with no display name.
@@ -203,6 +225,11 @@ type Release struct {
 	// PlaybackPluginName is set by the host for sources opened through a
 	// content plugin. It is separate from release discovery and indexer data.
 	PlaybackPluginName string `json:"-"`
+	KindAllowStereo    bool   `json:"-"` // This selected plugin source opted into compatible automatic 3D playback.
+	// PlaybackProvider is the actual debrid account, when known at playback.
+	PlaybackProvider string `json:"-"`
+	// PlaybackHTTPHost is the link authority for plugin sources that keep the URL separately.
+	PlaybackHTTPHost string `json:"-"`
 
 	// HTTP stream releases (ProtocolHTTP, additive). StreamURL is the URL
 	// the addon answered with; it and StreamHeaders (request headers the
@@ -228,6 +255,13 @@ type Release struct {
 	// release (the Newznab "subs" attribute), as release language names.
 	// Empty means the indexer said nothing, not that there are none (additive).
 	IndexerSubtitles []string `json:"indexerSubtitles,omitempty"`
+	// IndexerAudioLanguages are the audio languages the indexer states for
+	// the release (repeated Newznab "language" attributes), as release
+	// language names. The feed parser also merges them into Info.Languages,
+	// so they rank like languages named in the release title; languages
+	// verified from the file's own tracks replace both. Subtitle languages
+	// stay in IndexerSubtitles. Empty means the indexer said nothing (additive).
+	IndexerAudioLanguages []string `json:"indexerAudioLanguages,omitempty"`
 }
 
 // GrantedLocalFile identifies direct media from a native local file
@@ -262,6 +296,10 @@ type AddonSubtitle struct {
 	Language  string `json:"language"`
 	Reference string `json:"reference"`
 	Forced    bool   `json:"forced,omitempty"`
+	// Label is the track name to show; empty lets clients name the language.
+	Label string `json:"label,omitempty"`
+	// Codec is the file's format ("srt" or "webvtt"); empty is SubRip.
+	Codec string `json:"codec,omitempty"`
 }
 
 // DeliveryOrigin is the fallback delivery label when the source reports none.
@@ -278,6 +316,23 @@ func (r Release) DeliveryOrigin() string {
 		return "HTTP"
 	case "direct":
 		return r.Indexer
+	}
+	return ""
+}
+
+const (
+	PlaybackSourceUsenet  = "usenet"
+	PlaybackSourceTorrent = "torrent"
+)
+
+// PlaybackSourceKind identifies the release transport for play history.
+// A debrid service can deliver either kind, so a service name is insufficient.
+func (r Release) PlaybackSourceKind() string {
+	switch {
+	case r.Protocol == ProtocolTorrent || r.TorrentInfoHash() != "":
+		return PlaybackSourceTorrent
+	case (r.Protocol == ProtocolUsenet && r.DeliveryOrigin() == "Usenet") || strings.HasPrefix(r.GUID, "nzb:"):
+		return PlaybackSourceUsenet
 	}
 	return ""
 }
@@ -601,10 +656,11 @@ func (r Release) ProbeContentKeys() []string {
 // Resolution is the resolver's answer for a title and client: the winning
 // release, already health-checked, plus fallbacks for mid-stream failover.
 type Resolution struct {
-	Screen              ScreenSize          `json:"screen,omitzero"`
-	AutoSelectionReason AutoSelectionReason `json:"autoSelectionReason,omitempty"`
-	SelectionDetail     string              `json:"-"`
-	ProfileIdentity     string              `json:"-"`
+	// AllowScreenEncodeLimit applies only to a video encode already required.
+	AllowScreenEncodeLimit bool                `json:"-"`
+	AutoSelectionReason    AutoSelectionReason `json:"autoSelectionReason,omitempty"`
+	SelectionDetail        string              `json:"-"`
+	ProfileIdentity        string              `json:"-"`
 	// VersionSelector is the configured slot that this concrete release fulfilled.
 	VersionSelector string `json:"versionSelector,omitempty"`
 	// AudioFallbackVersion is the cold language slot admitted with an Auto release.
@@ -617,8 +673,8 @@ type Resolution struct {
 	Release         Release   `json:"release"`
 	NZB             []byte    `json:"-"`
 	Alternates      []Release `json:"alternates"` // next candidates, best first
-	// VideoCopyAlternates identifies the alternatives that can copy video
-	// under the current Auto policy. Nil means ordinary fallback ordering.
+	// VideoCopyAlternates records video-copy eligibility for the selected
+	// release and its alternates. Nil means ordinary fallback ordering.
 	VideoCopyAlternates map[string]bool `json:"-"`
 	// VerifiedAlternates carries the payloads of checked alternates. Treat it as read-only.
 	VerifiedAlternates map[string][]byte `json:"-"`
@@ -636,6 +692,8 @@ type Resolution struct {
 	// Usenet payload before the full health verdict when selection is settled
 	// or its ranked health check was inconclusive.
 	DeferredPlaybackHealth bool `json:"-"`
+	// UnverifiedPlaybackFallback identifies a lead used after ranked health checks timed out.
+	UnverifiedPlaybackFallback bool `json:"-"`
 	// CacheTier is the cache tier the decision gave the chosen copy: 2 =
 	// complete in the segment cache, 1 = the last-played copy, partly cached,
 	// 0 = neither.
@@ -760,6 +818,7 @@ type QualityProfile struct {
 	// case MaxHeight itself is the configured value. Runtime-only,
 	// never persisted with the profile.
 	ConfiguredMaxHeight int `json:"-"`
+	ConfiguredMinHeight int `json:"-"` // original floor, valid when ConfiguredMaxHeight is set
 	// CeilingSource names the runtime declaration, registry default, owner
 	// override, quality rule, or download reshape that lowered MaxHeight
 	// below ConfiguredMaxHeight. Runtime-only, never persisted.
@@ -939,6 +998,13 @@ func normalizedReleaseIdentity(name string) string {
 	return b.String()
 }
 
+// PlayingCopy is the source evidence from a local playback session.
+type PlayingCopy struct {
+	Resolution Resolution
+	Media      MediaInfo
+	LastPlayed time.Time
+}
+
 // ReleaseCacheState describes the indexed local segments for one release.
 type ReleaseCacheState struct {
 	Bytes, Size int64
@@ -952,4 +1018,12 @@ type ReleaseCacheState struct {
 // cannot prove this file is all there; such a copy is treated as partial.
 func CacheComplete(bytes, size int64) bool {
 	return size > 0 && bytes >= size && bytes-size <= size/100
+}
+
+// XtreamVODIndexerID identifies the built-in IPTV video-on-demand indexer.
+const XtreamVODIndexerID = "Xtream"
+
+// IsIPTVVOD identifies an Xtream VOD release among direct HTTP links.
+func (r Release) IsIPTVVOD() bool {
+	return r.Protocol == ProtocolHTTP && r.IndexerID == XtreamVODIndexerID
 }

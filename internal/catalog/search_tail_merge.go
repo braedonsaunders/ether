@@ -71,8 +71,7 @@ func (c *Catalog) inLibrary(key core.RatingKey) bool {
 
 // mergeTailHits adds the tail hits to the library's, each tail hit scored
 // with the outside margin, dropping tail hits the library already holds,
-// best first. It keeps up to max(limit*3, 30) titles: visibility filters
-// run after it.
+// best first, keeping the requested prefix.
 func mergeTailHits(lib []core.Title, tail []core.Title, tailScore map[core.RatingKey]float64, limit int) []core.Title {
 	out := make([]core.Title, 0, len(lib)+len(tail))
 	seen := make(map[core.RatingKey]bool, len(lib)+len(tail))
@@ -94,8 +93,8 @@ func mergeTailHits(lib []core.Title, tail []core.Title, tailScore map[core.Ratin
 		}
 		return out[i].Popularity > out[j].Popularity
 	})
-	if keep := max(limit*3, 30); len(out) > keep {
-		out = out[:keep]
+	if len(out) > limit {
+		out = out[:limit]
 	}
 	return out
 }

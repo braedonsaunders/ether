@@ -9,10 +9,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"net/http"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -22,6 +24,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/iso"
 	"github.com/braedonsaunders/ether/internal/langtag"
 	"github.com/braedonsaunders/ether/internal/logredact"
+	"github.com/braedonsaunders/ether/internal/perftrace"
 	"github.com/braedonsaunders/ether/internal/releasehealth"
 	"github.com/braedonsaunders/ether/internal/releaseparse"
 	"github.com/braedonsaunders/ether/internal/releasepolicy"
@@ -63,18 +66,40 @@ func (m *Manager) ResumeInProgress(ctx context.Context, userID int64, key core.R
 
 // preparedResolution reuses a compatible warm or saved source. During
 // resume the saved source takes precedence over a new detail warm-up.
-func (m *Manager) preparedResolution(ctx context.Context, s *session, profile core.QualityProfile, original, prefer string, continuing bool, holds *[]func()) (*core.Resolution, *probeCache, bool) {
+func (m *Manager) preparedResolution(ctx context.Context, s *session, profile core.QualityProfile, original, prefer string, continuing bool, holds *[]func()) (*core.Resolution, *probeCache, bool, *core.User) {
 	if s.caps.BroadcastReadyRelease != "" || s.offer.SameTier {
-		return nil, nil, false
+		return nil, nil, false, nil
 	}
 	var res *core.Resolution
 	var cached *probeCache
 	fromResume := false
+	var probeViewer *core.User
 	takeWarm := func() {
 		if warm := m.takeWarmResolution(ctx, s.ident, profile, s.caps, prefer, original, holds); warm != nil {
+			recentPlayProbe := (warm.plexTap || warm.playProbe) && !warm.resolvedAt.IsZero() && m.now().Sub(warm.resolvedAt) < playProbeReuseWindow
+			if recentPlayProbe || warm.detailPreparation && isWarmPlay(ctx) {
+				u := m.effectiveResolveUser(ctx, s.user)
+				w := warm.resolveViewer
+				if w.ID != u.ID || w.IsOwner != u.IsOwner || w.PreferOriginal != u.PreferOriginal ||
+					!slices.Equal(w.AudioLanguages, u.AudioLanguages) || !slices.Equal(w.SubtitleLanguages, u.SubtitleLanguages) ||
+					!slices.Equal(w.AllowedLibraries, u.AllowedLibraries) {
+					return
+				}
+				if recentPlayProbe {
+					probeViewer = &u
+				}
+			}
+			if checks := warm.missingUsenet; checks != nil {
+				checks.mu.Lock()
+				completed := slices.Clone(checks.checks)
+				checks.mu.Unlock()
+				for _, check := range completed {
+					core.ReportMissingUsenetCheck(ctx, check.releaseID, check.elapsed)
+				}
+			}
 			res, cached = warm.res, warm.probe
-			if m.titleReleaseRejected(ctx, s.ident.key, res.Release) {
-				res, cached = nil, nil
+			if m.titleReleaseRejected(ctx, s.ident.key, res.Release) || m.releaseNeedsStallVerification(s.ident.key, res.Release.ID) {
+				res, cached, probeViewer = nil, nil, nil
 			}
 		}
 	}
@@ -95,7 +120,7 @@ func (m *Manager) preparedResolution(ctx context.Context, s *session, profile co
 			} else if !continuing && core.IsExplicitVersionSlotSelector(res.VersionSelector) {
 				// An explicit non-Auto slot pick stays behind its own version slot
 				// instead of replacing Auto, unless promoted by a remembered choice.
-				if reader, ok := m.deps.Resolver.(viewerChoiceReader); !ok || s.title == nil || reader.ActiveViewerChoiceRelease(core.ResolveRequest{Title: s.title, Client: s.caps, User: &s.user, Prefer: prefer}) != res.Release.ID {
+				if reader, ok := m.deps.Resolver.(viewerChoiceReader); !ok || s.title == nil || reader.ActiveViewerChoiceRelease(ctx, core.ResolveRequest{Title: s.title, Client: s.caps, User: &s.user, Prefer: prefer}) != res.Release.ID {
 					res = nil
 				}
 			}
@@ -120,10 +145,21 @@ func (m *Manager) preparedResolution(ctx context.Context, s *session, profile co
 	if res == nil && continuing {
 		takeWarm()
 	}
+	if res != nil {
+		allowed, remembered := m.rememberedChoiceMatch(ctx, s, res.Release.ID)
+		if !allowed {
+			return nil, nil, false, nil
+		}
+		if s.caps.Protocol == "vela" && (remembered || res.Release.RememberedVersion) {
+			copy := *res
+			copy.Release.RememberedVersion = remembered || m.RememberedVersionMatches(ctx, s.user.ID, s.title, res.Release)
+			res = &copy
+		}
+	}
 	if res != nil && m.videoOff(s.caps) {
 		if cached != nil {
-			if _, needs := m.sourceNeedsVideoTranscode(ctx, cached.info, s.caps); needs {
-				return nil, nil, false
+			if m.sourceCopyRejection(ctx, cached.info, res, s.caps) != nil {
+				return nil, nil, false, nil
 			}
 		} else {
 			capKbps := s.caps.MaxBitrateKbps
@@ -135,19 +171,21 @@ func (m *Manager) preparedResolution(ctx context.Context, s *session, profile co
 				dur = s.title.Runtime
 			}
 			if !rememberedCodecCurrent(res.Release, s.caps) || !sourceFitsBitrate(res.Release.Size, dur, 0, capKbps) {
-				return nil, nil, false
+				return nil, nil, false, nil
 			}
 		}
 	}
 	// An eligible preferred release the session has not tried is resolved
 	// before a warm or remembered source.
-	if res != nil && (!m.sourceAllowedByAlwaysUsenet(res.Release) || !m.ownerPinAllows(s, res.Release.ID) || !m.preferenceAllows(s, res.Release.ID, nil) || !m.rememberedChoiceAllows(s, res.Release.ID) || slices.Contains(s.caps.BroadcastExclude, res.Release.ID) || !m.channelSourceAllowed(s, res.Release) || m.titleReleaseRejected(ctx, s.ident.key, res.Release)) {
-		return nil, nil, false
+	if res != nil && (!m.sourceAllowedByAlwaysUsenet(res.Release) || !m.ownerPinAllows(s, res.Release.ID) || !m.preferenceAllows(s, res.Release.ID, nil) || slices.Contains(s.caps.BroadcastExclude, res.Release.ID) || !m.channelSourceAllowed(ctx, s, res.Release) || m.titleReleaseRejected(ctx, s.ident.key, res.Release)) {
+		return nil, nil, false, nil
 	}
 	offer := core.PlaybackVersionOffer(ctx, prefer)
-	if res != nil && ((!s.exact && m.isReleaseStale(s.ident.key, res.Release.ID)) ||
-		(core.IsExplicitVersionSlotSelector(prefer) && offer.ID != "" && offer.ID != res.Release.ID)) {
-		return nil, nil, false
+	isSlot := core.IsExplicitVersionSlotSelector(prefer)
+	if res != nil && ((!s.exact && (isSlot || !(continuing && fromResume)) &&
+		!m.ownerChoiceCovers(s, res.Release.ID) && m.preparedSourceCoolingDown(ctx, s.ident.key, prefer, res)) ||
+		(isSlot && offer.ID != "" && offer.ID != res.Release.ID)) {
+		return nil, nil, false, nil
 	}
 	if res != nil && (!m.rememberedReleaseMatchesTitle(ctx, res.Release, s.title) || !payloadMatchesTitle(res.NZB, s.title)) {
 		// An older stored/warmed selection may predate the series identity
@@ -157,9 +195,9 @@ func (m *Manager) preparedResolution(ctx context.Context, s *session, profile co
 		if s.prefer == res.Release.ID && offer.ID == "" {
 			s.prefer, s.exact = "", false
 		}
-		return nil, nil, false
+		return nil, nil, false, nil
 	}
-	if fromResume && res != nil && s.caps.Protocol == "vela" && isAutoVersionSelector(prefer) && !m.hasAuthoritativeAutoChoice(s, res.Release.ID) {
+	if fromResume && res != nil && s.caps.Protocol == "vela" && isAutoVersionSelector(prefer) && !m.hasAuthoritativeAutoChoice(ctx, s, res.Release.ID) {
 		copy := *res
 		copy.AutoSelectionReason = core.AutoResumeSource
 		res = &copy
@@ -174,7 +212,7 @@ func (m *Manager) preparedResolution(ctx context.Context, s *session, profile co
 			res = &copy
 		}
 	}
-	return res, cached, fromResume
+	return res, cached, fromResume, probeViewer
 }
 
 type preparedAutoRechecker interface {
@@ -194,17 +232,57 @@ func (m *Manager) openInitial(ctx context.Context, s *session, profile core.Qual
 
 func (m *Manager) selectInitialSource(ctx context.Context, s *session, profile core.QualityProfile, admit func(*generation) error) (selected *generation, err error) {
 	ctx = core.WithOnDemandPlay(releasehealth.WithPlayback(ctx), s.addonPlay)
+	ctx = withEpisodeRuntimeReprobe(ctx, m.titleWithEffectiveRuntime(s.title))
+	var reportedMissing sync.Map
+	timelineCtx := ctx
+	ctx = core.WithMissingUsenetCheck(ctx, func(id string, elapsed time.Duration) {
+		if _, reported := reportedMissing.LoadOrStore(id, struct{}{}); !reported {
+			m.recordMissingUsenetCheck(timelineCtx, s, elapsed)
+		}
+	})
+	if s.caps.Protocol == "vela" && core.ExplicitPlay(ctx) {
+		timingCtx := ctx
+		ctx = core.WithSourceSelectionTiming(ctx, func(stage string) func() {
+			return m.velaSelectionStage(timingCtx, s, stage)
+		})
+	}
+	selectionStarted := time.Now()
+	if core.ExplicitPlay(ctx) {
+		var once sync.Once
+		ctx = core.WithPreferredDebridHoldObserver(ctx, func() {
+			once.Do(func() {
+				m.recordTimelineContext(timelineCtx, s, TimelineEvent{
+					Kind: "preferred_debrid_hold", Level: "info",
+					Message: "Waited for debrid sources (preferred)",
+				})
+			})
+		})
+		defer func() {
+			m.log.DebugContext(ctx, "playback source selection finished", "session", s.id,
+				"selection_ms", time.Since(selectionStarted).Milliseconds(), "selected", selected != nil,
+				"outcome", logredact.ErrorKind(err))
+		}()
+	}
 	// Health checks of this selection warm the open and probe of a release
 	// whose plan is ready while its sample still runs (early_warm.go).
-	warmOpening := s.caps.Protocol == "vela" && core.ExplicitPlay(ctx) && !core.DiscNavigation(ctx)
+	warmOpening := shouldWarmOpening(ctx, s.caps)
 	ctx, warms := m.withEarlyWarms(ctx, warmOpening)
+	if warms != nil {
+		warms.admissionIndex = warmOpening && s.caps.AwaitAdmissionIndex && transcode.AndroidMatroskaHLS(s.caps)
+	}
 	defer warms.close()
+	finishPolicy := m.velaSelectionStage(ctx, s, "source_preferences")
 	original := m.titleOriginalLanguage(s.title)
 	isSlot := core.IsExplicitVersionSlotSelector(s.prefer)
-	var slotAudioFallback string
+	slotLanguage := core.VersionSlotLanguage(s.prefer)
+	untaggedSlotCandidate := func(rel core.Release) bool {
+		return slotLanguage != "" && len(rel.Info.Languages) == 0 && strings.TrimSpace(rel.SourceLanguage) == "" &&
+			releaseparse.LanguageMatch(original, slotLanguage) == releaseparse.LanguageNoMatch
+	}
 	auto := !s.exact && isAutoVersionSelector(s.prefer)
 	hdrAuto := s.caps.Protocol == "vela" && (s.caps.DolbyVision && profile.AllowDolbyVision || s.caps.HDR10 && profile.AllowHDR)
-	wanted, _ := m.wantedAudioLanguages(s, profile)
+	wanted, preferOriginal, catalogDefault := m.wantedAudioPolicy(s, profile)
+	checkPreferredAudio := s.caps.Protocol != "plex" || !catalogDefault
 	if s.offer.Release.ID != "" {
 		offer := s.offer
 		if len(offer.Info.Streams) == 0 {
@@ -226,9 +304,11 @@ func (m *Manager) selectInitialSource(ctx context.Context, s *session, profile c
 			info, ok := m.CachedReleaseProbe(rel)
 			return ok && len(releasepolicy.ProbedAudioLanguages(info.Streams)) > 0 &&
 				(probedRequiredAudioRejection(profile, s.title, rel, info, false) != "" ||
-					!m.probedAudioAcceptable(s, profile, info))
+					checkPreferredAudio && !probedAudioAcceptableFor(info, wanted, preferOriginal))
 		})
-		if len(wanted) > 0 && original != "" && releaseparse.LanguageMatch(wanted[0], original) == releaseparse.LanguageNoMatch {
+		if s.caps.Protocol == "plex" && len(wanted) > 0 {
+			setPlexAudioEvidence(audioSearch, wanted, original, preferOriginal, catalogDefault)
+		} else if len(wanted) > 0 && original != "" && releaseparse.LanguageMatch(wanted[0], original) == releaseparse.LanguageNoMatch {
 			audioSearch.SetPreference(func(rel core.Release, info core.MediaInfo) core.AudioEvidence {
 				return audioLanguageEvidenceFor(rel, info, wanted[:1], original)
 			})
@@ -241,21 +321,39 @@ func (m *Manager) selectInitialSource(ctx context.Context, s *session, profile c
 		}
 		s.mu.Unlock()
 	}
-	resuming := auto && !s.caps.Download && s.caps.BroadcastBitrateKbps == 0 && !core.DiscNavigation(ctx) &&
-		m.resume != nil && m.ResumeInProgress(ctx, s.ident.userID, s.ident.key)
+	finishPolicy()
+	finishReplay := m.velaSelectionStage(ctx, s, "quality_replay")
+	res, replayMiss := m.resolveVelaReplay(ctx, s, profile)
+	finishReplay()
+	replaying := res != nil
+	if replayMiss != "" {
+		m.log.InfoContext(ctx, "Vela Play is checking for sources again", "session", s.id, "reason", replayMiss)
+	} else if replaying {
+		m.log.InfoContext(ctx, "Vela Play reused the previous source selection for the new quality limit",
+			"session", s.id, "candidates", len(res.Alternates)+1)
+	}
+	var cached *probeCache
+	var fromResume, resuming bool
+	var probeViewer *core.User
 	var warmHolds []func()
 	defer func() {
 		for _, release := range warmHolds {
 			release()
 		}
 	}()
-	res, cached, fromResume := m.preparedResolution(ctx, s, profile, original, s.prefer, resuming, &warmHolds)
+	if !replaying {
+		finishPrepared := m.velaSelectionStage(ctx, s, "prepared_source")
+		resuming = auto && !s.caps.Download && s.caps.BroadcastBitrateKbps == 0 && !core.DiscNavigation(ctx) &&
+			m.resume != nil && m.ResumeInProgress(ctx, s.ident.userID, s.ident.key)
+		res, cached, fromResume, probeViewer = m.preparedResolution(ctx, s, profile, original, s.prefer, resuming, &warmHolds)
+		finishPrepared()
+	}
 	resumeRelease := ""
 	if resuming && fromResume {
 		resumeRelease = res.Release.ID
 	}
 	if res == nil && !hdrAuto && s.prefer != "" && !s.exact && !isSlot {
-		if auto, facts, remembered := m.preparedResolution(ctx, s, profile, original, "", false, &warmHolds); auto != nil && !prefersFreshQualitySource(s, auto, facts) {
+		if auto, facts, remembered, _ := m.preparedResolution(ctx, s, profile, original, "", false, &warmHolds); auto != nil && !prefersFreshQualitySource(s, auto, facts) {
 			// Resolve only the explicit pick. Resolving a fresh automatic
 			// fallback would health-check a source we then discard in favour
 			// of the already checked remembered source below.
@@ -287,45 +385,65 @@ func (m *Manager) selectInitialSource(ctx context.Context, s *session, profile c
 	var preparedFallback *core.Resolution
 	var preparedFacts *probeCache
 	var preparedResume bool
+	if s.caps.PreloadsChannelSource() && auto && res != nil && !m.hasAuthoritativeAutoChoice(ctx, s, res.Release.ID) {
+		// A tune may have saved a source selected under the smaller envelope.
+		// Give normal resolution its chance before using that ready source.
+		preparedFallback, preparedFacts, preparedResume = res, cached, fromResume
+		res, cached, fromResume = nil, nil, false
+	}
 	var recheckLocalFallback bool
 	var preparedTried []string
-	slowPrepared := auto && res != nil && !racedWarm && s.offlineOriginal == nil && !s.caps.Download &&
+	var setAsideSlowID string
+	reusePlexTap := s.caps.Protocol == "plex" && probeViewer != nil && res != nil &&
+		(res.ProfileIdentity == "" || res.ProfileIdentity == profileKey(profile))
+	slowPrepared := !replaying && !reusePlexTap && auto && res != nil && !racedWarm && resumeRelease == "" && s.offlineOriginal == nil && !s.caps.Download &&
 		s.caps.BroadcastBitrateKbps == 0 && !core.DiscNavigation(ctx) &&
-		m.rememberedSourceSlow(s.ident.key, res.Release.ID) && !m.hasAuthoritativeAutoChoice(s, res.Release.ID)
+		m.rememberedSourceSlow(ctx, s.ident.key, playbackDeliveryRelease(res, nil)) && !m.hasAuthoritativeAutoChoice(ctx, s, res.Release.ID)
 	if slowPrepared {
 		preparedFallback, preparedFacts, preparedResume = res, cached, fromResume
-		preparedTried = []string{res.Release.ID}
+		setAsideSlowID = res.Release.ID
 		res, cached, fromResume = nil, nil, false
 	}
 	profileChanged := res != nil && res.ProfileIdentity != "" && res.ProfileIdentity != profileKey(profile)
 	if res != nil && !s.exact && !profileChanged {
 		preparedTried = slices.Clone(res.FailedReleases)
+		if ctx.Value(localSourceRecheckKey{}) != nil && !fromResume && !res.Release.GrantedLocalFile() {
+			// A short speculative file check can time out while a disk wakes.
+			// Give native files their foreground admission budget.
+			preparedTried = slices.DeleteFunc(preparedTried, func(id string) bool {
+				return strings.HasPrefix(id, "local:")
+			})
+		}
 		if id := res.PreferenceFailed; id != "" && !slices.Contains(preparedTried, id) {
 			preparedTried = append(preparedTried, id)
 		}
 	}
-	if auto && res != nil && !racedWarm && resumeRelease == "" && s.offlineOriginal == nil && !core.DiscNavigation(ctx) &&
+	if !replaying && !reusePlexTap && auto && res != nil && !racedWarm && resumeRelease == "" && s.offlineOriginal == nil && !core.DiscNavigation(ctx) &&
 		s.caps.BroadcastBitrateKbps == 0 && !m.ownerChoiceCovers(s, res.Release.ID) &&
 		(!s.caps.Download || m.mayHaveLocalFile(ctx, core.ResolveRequest{Title: s.title, Client: s.caps, User: &s.user})) {
 		if checker, ok := m.deps.Resolver.(preparedAutoRechecker); ok && !s.isKind() {
-			u := m.effectiveResolveUser(ctx, s.user)
-			req := core.ResolveRequest{Title: s.title, Client: s.caps, User: &u, Prefer: s.prefer, Exclude: slices.Clone(preparedTried)}
-			m.mu.Lock()
-			for _, id := range m.staleReleasesLocked(s.ident.key, m.now()) {
-				if !slices.Contains(req.Exclude, id) {
-					req.Exclude = append(req.Exclude, id)
-				}
+			u := probeViewer
+			if u == nil {
+				current := m.effectiveResolveUser(ctx, s.user)
+				u = &current
 			}
-			for id := range m.openFailures[s.ident.key] {
-				if !slices.Contains(req.Exclude, id) {
-					req.Exclude = append(req.Exclude, id)
-				}
-			}
-			m.mu.Unlock()
+			req, _, _ := m.sourceSelectionExclusions(ctx, core.ResolveRequest{
+				Title: s.title, Client: s.caps, User: u, Prefer: s.prefer, Exclude: preparedTried,
+			}, s.ident.key, "")
 			resolveCtx := releasehealth.WithLookupBudget(core.WithIndexerPurpose(ctx, core.IndexerPurposePlayback))
+			finishRecheck := m.velaSelectionStage(ctx, s, "prepared_source_recheck")
+			recheck := checker.RecheckPreparedAuto
+			if probeViewer != nil && !profileChanged {
+				if recent, ok := checker.(interface {
+					RecheckPlayProbeAuto(context.Context, core.ResolveRequest, *core.Resolution) (*core.Resolution, error)
+				}); ok {
+					recheck = recent.RecheckPlayProbeAuto
+				}
+			}
 			next, recheckErr := resolveWithSearchEvidence(resolveCtx, func(ctx context.Context) (*core.Resolution, error) {
-				return checker.RecheckPreparedAuto(ctx, req, res)
+				return recheck(ctx, req, res)
 			})
+			finishRecheck()
 			if recheckErr == nil && next != nil {
 				preparedTried = append(preparedTried, next.FailedReleases...)
 				if next.PreferenceFailed != "" && !slices.Contains(preparedTried, next.PreferenceFailed) {
@@ -354,7 +472,7 @@ func (m *Manager) selectInitialSource(ctx context.Context, s *session, profile c
 			}
 		} else if ranker, ok := m.deps.Resolver.(interface {
 			BetterPreparedReleases(context.Context, core.ResolveRequest, core.QualityProfile, *core.Resolution, core.MediaInfo) []core.Release
-		}); ok && !m.hasAuthoritativeAutoChoice(s, res.Release.ID) {
+		}); ok && !m.hasAuthoritativeAutoChoice(ctx, s, res.Release.ID) {
 			u := m.effectiveResolveUser(ctx, s.user)
 			req := core.ResolveRequest{Title: s.title, Client: s.caps, User: &u}
 			var facts core.MediaInfo
@@ -370,7 +488,7 @@ func (m *Manager) selectInitialSource(ctx context.Context, s *session, profile c
 				}
 				next, searchErr := m.nextResolutionTracking(tryCtx, s, &attempted, nil, better[:limit], searchKnownAlternates)
 				if errors.Is(tryCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
-					m.log.Warn("prepared source upgrade exhausted startup budget", "session", s.id, "candidates", limit)
+					m.log.WarnContext(ctx, "prepared source upgrade exhausted startup budget", "session", s.id, "candidates", limit)
 				}
 				cancel()
 				if searchErr == nil && next != nil {
@@ -438,7 +556,7 @@ func (m *Manager) selectInitialSource(ctx context.Context, s *session, profile c
 	rt := newRuntimeTracker(func(g *generation, res *core.Resolution) bool {
 		info := g.infoSnapshot()
 		if s.offlineOriginal == nil && m.videoOff(s.caps) {
-			if _, needs := m.sourceNeedsVideoTranscode(ctx, info, s.caps); needs {
+			if m.sourceCopyRejection(ctx, info, res, s.caps) != nil {
 				return false
 			}
 		}
@@ -448,7 +566,7 @@ func (m *Manager) selectInitialSource(ctx context.Context, s *session, profile c
 			if video := info.Video(); video != nil {
 				file.Info.Height = max(file.Info.Height, core.ResolutionTier(video.Width, video.Height))
 			}
-			if !m.channelSourceAllowed(s, file) {
+			if !m.channelSourceAllowed(ctx, s, file) {
 				return false
 			}
 		}
@@ -462,7 +580,7 @@ func (m *Manager) selectInitialSource(ctx context.Context, s *session, profile c
 	})
 	defer rt.close(m)
 	rt.onRejected = func(r core.Release) {
-		m.notePreferredOpenFailure(ctx, s, r.ID, r.ID, fmt.Errorf("probe %s: %w: runtime doesn't match this title", r.Name, core.ErrReleaseRejected))
+		m.notePreferredOpenFailure(ctx, s, r.ID, r.ID, &runtimeMismatchError{reason: r.RuntimeRejection, cause: core.ErrReleaseRejected})
 	}
 	var usenetLimitErr error
 	defer func() {
@@ -471,6 +589,7 @@ func (m *Manager) selectInitialSource(ctx context.Context, s *session, profile c
 		}
 	}()
 	adoptInitial := func(g *generation, extraTried ...string) (*generation, error) {
+		primary := g.res
 		if race := warmRaceFrom(ctx); race != nil {
 			race.winner.CompareAndSwap(warmRacePending, warmRacePlay)
 			if race.winner.Load() == warmRaceWarm {
@@ -480,7 +599,14 @@ func (m *Manager) selectInitialSource(ctx context.Context, s *session, profile c
 		}
 		admitted := false
 		if s.offlineOriginal == nil && len(audioRejected) == 0 && g.releaseID() != resumeRelease {
-			if alt := m.preferVideoCopy(ctx, s, profile, g, tried); alt != nil {
+			finishAlternates := m.velaSelectionStage(ctx, s, "video_copy_alternates")
+			alternateCheckCtx := ctx
+			if replaying {
+				alternateCheckCtx = context.WithValue(ctx, velaReplayAlternatesKey{}, true)
+			}
+			alt := m.preferVideoCopy(alternateCheckCtx, s, profile, g, tried)
+			finishAlternates()
+			if alt != nil {
 				var err error
 				if admit != nil {
 					err = admit(alt)
@@ -490,13 +616,13 @@ func (m *Manager) selectInitialSource(ctx context.Context, s *session, profile c
 					g, admitted = alt, true
 				} else {
 					m.dropGeneration(alt)
-					if !errors.Is(err, core.ErrStreamLimit) {
-						m.dropGeneration(g)
-						return nil, err
-					}
+					// The candidate's admission result applies only to that
+					// candidate. Try admitting the already-open primary.
 				}
 			}
 		}
+		finishAdmission := m.velaSelectionStage(ctx, s, "source_admission")
+		defer finishAdmission()
 		if admit != nil && !admitted {
 			if err := admit(g); err != nil {
 				m.dropGeneration(g)
@@ -504,8 +630,9 @@ func (m *Manager) selectInitialSource(ctx context.Context, s *session, profile c
 			}
 		}
 		rt.commitPendingRejections(m.ctx, m, s)
+		s.rememberVelaCandidates(ctx, primary, g.res)
 		if s.offer.SameTier {
-			m.recordTimeline(s, versionCopyTimelineEvent())
+			m.recordTimelineContext(ctx, s, versionCopyTimelineEvent())
 		}
 		s.mu.Lock()
 		s.tried = append(s.tried, tried...)
@@ -531,11 +658,12 @@ func (m *Manager) selectInitialSource(ctx context.Context, s *session, profile c
 			g.historyReason = g.res.SelectionDetail
 		}
 		if s.offlineOriginal == nil {
+			g.mu.Lock()
+			g.needOpeningWarm = shouldWarmOpening(ctx, s.caps)
+			g.mu.Unlock()
 			m.startGenerationFills(g.ctx, g)
 		}
-		if g.res != nil && (s.caps.Protocol == "vela" || g.res.SelectionDetail != "" || len(tried) > 0) {
-			m.recordSourceSelection(s, g, profile, tried)
-		}
+		m.recordSourceSelection(ctx, s, g, profile, tried)
 		return g, nil
 	}
 	// adoptFallback plays the held fallback. settled is true only when the
@@ -562,15 +690,14 @@ func (m *Manager) selectInitialSource(ctx context.Context, s *session, profile c
 		if !ok {
 			return nil, nil
 		}
-		m.recordConsensusRuntime(m.ctx, s.title, med)
+		m.recordConsensusRuntime(m.ctx, s.title, med, true)
 		for _, r := range disagree {
 			if err := m.rejectRuntimeRelease(m.ctx, s, r); err != nil {
 				m.log.Debug("persist runtime rejection failed", "key", s.title.Key, "release", r.ID, "err", err)
 			}
-			m.rememberOpenFailure(s, r, core.ErrReleaseRejected)
 			rt.rejected(r)
 		}
-		m.log.Info("probed runtime consensus overrides catalogue runtime",
+		m.log.InfoContext(ctx, "probed runtime consensus overrides catalogue runtime",
 			"session", s.id, "release", fRes.Release.Name, "consensus", med, "catalogue", s.title.Runtime, "fallback", true)
 		return adoptInitial(g, extraTried...)
 	}
@@ -580,11 +707,13 @@ func (m *Manager) selectInitialSource(ctx context.Context, s *session, profile c
 		return info
 	}
 	if res != nil && preparedFallback == nil {
-		msg := "Reused prepared release " + releaseLabel(res.Release)
-		if fromResume {
-			msg = "Reused remembered release " + releaseLabel(res.Release)
+		msg := "Reused prepared release " + timelineReleaseName(res.Release)
+		if replaying {
+			msg = "Selected release " + timelineReleaseName(res.Release)
+		} else if fromResume {
+			msg = "Reused remembered release " + timelineReleaseName(res.Release)
 		}
-		m.recordTimeline(s, TimelineEvent{
+		m.recordTimelineContext(ctx, s, TimelineEvent{
 			Kind:    "resolve",
 			Level:   "info",
 			Message: msg,
@@ -603,9 +732,7 @@ func (m *Manager) selectInitialSource(ctx context.Context, s *session, profile c
 	if res != nil {
 		videoCopyAlternates = res.VideoCopyAlternates
 	}
-	alternateOrder := func(a, b core.Release) int {
-		return initialAlternateOrder(s, videoCopyAlternates, a, b)
-	}
+	sequentialStartup := false
 	var cooldown core.EarliestSourceCooldown
 	openFailuresSettled := true
 	noteOpenCooldown := func(err error) {
@@ -613,6 +740,7 @@ func (m *Manager) selectInitialSource(ctx context.Context, s *session, profile c
 		openFailuresSettled = openFailuresSettled && settledCooldownCandidate(err)
 	}
 	for attempt := 0; (m.attemptAllowed(attempt) || res == nil && preparedFallback != nil) && ctx.Err() == nil && !audioSearch.Exhausted(); attempt++ {
+		resetPlexHeaderProbe(ctx)
 		if slowPrepared && (capFallbackAttempted || !m.attemptAllowed(attempt)) {
 			slowPrepared, capFallbackAttempted = false, false
 			alternates = nil
@@ -625,30 +753,13 @@ func (m *Manager) selectInitialSource(ctx context.Context, s *session, profile c
 				break
 			}
 		}
-		if videoCopyAlternates == nil {
-			alternates = s.orderFallbackQuality(alternates)
-		} else if !slices.IsSortedFunc(alternates, alternateOrder) {
-			alternates = slices.Clone(alternates)
-			slices.SortStableFunc(alternates, alternateOrder)
-		}
+		alternates = orderInitialAlternates(s, alternates, videoCopyAlternates, verifiedAlternates, auto)
 		alternateCtx := context.WithValue(openCtx, verifiedAlternatesKey{}, verifiedAlternates)
 		if videoCopyAlternates != nil {
 			alternateCtx = context.WithValue(alternateCtx, initialVideoCopyKey{}, videoCopyAlternates)
 		}
-		if len(verifiedAlternates) > 0 && auto {
-			alternates = slices.Clone(alternates)
-			slices.SortStableFunc(alternates, func(a, b core.Release) int {
-				switch {
-				case videoCopyAlternates[a.ID] != videoCopyAlternates[b.ID]:
-					return alternateOrder(a, b)
-				case len(verifiedAlternates[a.ID]) > 0 && len(verifiedAlternates[b.ID]) == 0:
-					return -1
-				case len(verifiedAlternates[a.ID]) == 0 && len(verifiedAlternates[b.ID]) > 0:
-					return 1
-				default:
-					return 0
-				}
-			})
+		if s.caps.Protocol == "plex" {
+			alternates = m.plexAudioAlternates(ctx, audioSearch, alternates)
 		}
 		if !slowPrepared && !capFallbackAttempted && res == nil && preparedFallback != nil && (!hdrAuto || len(alternates) == 0) {
 			localAlternate := auto && slices.ContainsFunc(alternates, func(r core.Release) bool {
@@ -657,31 +768,42 @@ func (m *Manager) selectInitialSource(ctx context.Context, s *session, profile c
 			copyAlternate := slices.ContainsFunc(alternates, func(r core.Release) bool {
 				return videoCopyAlternates[r.ID] && !slices.Contains(tried, r.ID)
 			})
-			if !recheckLocalFallback && !localAlternate && !copyAlternate {
+			earlyAlternates := s.caps.PreloadsChannelSource() && (attempt == 0 || slices.ContainsFunc(alternates, func(r core.Release) bool {
+				return !slices.Contains(tried, r.ID)
+			}))
+			if !earlyAlternates && !recheckLocalFallback && !localAlternate && !copyAlternate {
 				res, cached, fromResume = preparedFallback, preparedFacts, preparedResume
 				preparedFallback = nil
 			}
 			recheckLocalFallback = false
 		}
-		if audioSearch.Remaining() < 0 && res == nil && attempt > 0 && s.offlineOriginal == nil && !s.exact && (s.prefer == "" || isSlot) && m.deps.FetchNZB != nil &&
-			s.caps.BroadcastReadyRelease == "" && !s.isKind() && fallbackGen == nil && (len(alternates) >= 2 || len(verifiedAlternates) > 0 && len(alternates) > 0) {
+		// Keep unknown-language slot opens on the sequential probe budget.
+		if !sequentialStartup && audioSearch.Remaining() < 0 && res == nil && attempt > 0 && s.offlineOriginal == nil && !s.exact && (s.prefer == "" || isSlot) && m.deps.FetchNZB != nil &&
+			s.caps.BroadcastReadyRelease == "" && !s.isKind() && fallbackGen == nil && (len(alternates) >= 2 || len(verifiedAlternates) > 0 && len(alternates) > 0) &&
+			(slotLanguage == "" || !slices.ContainsFunc(alternates, untaggedSlotCandidate)) {
 			maxBudget := 0
 			if m.opts.MaxAttempts > 0 {
 				maxBudget = m.opts.MaxAttempts - attempt
 			}
+			finishRace := m.velaSelectionStage(ctx, s, "alternate_open")
 			out := m.raceInitialAlternates(alternateCtx, s, profile, tried, audioRejected, alternates, fallback, failoverRaceWidth, maxBudget)
+			finishRace()
 			tried = append(tried, out.failed...)
 			if out.cooldown != nil {
 				cooldown.Add(out.cooldown)
 			}
 			openFailuresSettled = openFailuresSettled && !out.unsettled
-			if isSlot && s.offer.Release.ID == "" {
+			if s.offer.Release.ID == "" {
 				reason := "failed to open during picked version failover"
 				if out.lastErr != nil {
 					reason = out.lastErr.Error()
 				}
 				for _, failedID := range out.staleFailed {
-					m.noteStaleRelease(s.ident.key, failedID, s.title, "", reason)
+					if isSlot {
+						m.noteStaleRelease(s.ident.key, failedID, s.title, "", reason)
+					} else if !s.exact && !m.ownerChoiceCovers(s, failedID) {
+						m.noteStaleReleaseDetails(s.ident.key, failedID, core.Release{}, s.title, "", reason, slowSourceTTL, true)
+					}
 				}
 			}
 			audioRejected = append(audioRejected, out.audioRejected...)
@@ -730,9 +852,14 @@ func (m *Manager) selectInitialSource(ctx context.Context, s *session, profile c
 			}
 		}
 		if res == nil {
+			if replaying {
+				m.log.InfoContext(ctx, "Vela Play is checking for sources again", "session", s.id,
+					"reason", "the previous source could not be used")
+				replaying = false
+			}
 			fromResume = false
 			var err error
-			if len(audioRejected) > 0 {
+			if len(audioRejected) > 0 && s.caps.Protocol != "plex" {
 				alternates = m.audioSearchAlternates(audioSearch, wanted, fallbackLanguage, original, alternates)
 			}
 			resolveCtx := context.WithValue(ctx, verifiedAlternatesKey{}, verifiedAlternates)
@@ -743,7 +870,7 @@ func (m *Manager) selectInitialSource(ctx context.Context, s *session, profile c
 				resolveCtx = core.WithValidationPass(resolveCtx, continuation, morePasses == maxMoreCandidatePasses)
 			}
 			var rankedPool core.RankedCandidatePool
-			checkAudioPool := !checkedAudioPool && auto && len(wanted) > 0 && supportsAudioVerdicts && len(tried) == 0 && len(alternates) == 0
+			checkAudioPool := !checkedAudioPool && auto && len(wanted) > 0 && supportsAudioVerdicts && len(tried) == 0 && setAsideSlowID == "" && len(alternates) == 0
 			if checkAudioPool {
 				checkedAudioPool = true
 				resolveCtx = core.WithRankedCandidatePool(resolveCtx, func(pool core.RankedCandidatePool) { rankedPool = pool })
@@ -753,18 +880,20 @@ func (m *Manager) selectInitialSource(ctx context.Context, s *session, profile c
 			if capFallbackAttempted {
 				mode = searchKnownAlternates
 			}
-			if slotAudioFallback != "" {
-				mode = searchAutoLanguageFallback
-			}
-			res, err = m.nextResolutionTracking(resolveCtx, s, &tried, audioRejected, alternates, mode)
-			if mode == searchAllAlternates && s.offer.Release.ID == "" && !s.caps.Download &&
-				s.offlineOriginal == nil && ctx.Err() == nil && errors.Is(err, core.ErrVersionLanguageMissing) {
-				if lang := core.VersionSlotLanguage(s.prefer); lang != "" {
-					slotAudioFallback = lang
-					alternates = nil
-					attempt--
-					continue
+			if s.caps.Protocol == "plex" && len(audioRejected) > 0 && len(alternates) > 0 && mode == searchAllAlternates {
+				// A usable source is already held. Try the ranked alternates
+				// before widening discovery or switching search strategy.
+				res, err = m.nextResolutionWithSetAside(resolveCtx, s, &tried, audioRejected, alternates, searchKnownAlternates, nil, setAsideSlowID)
+				if res == nil && ctx.Err() == nil && !audioSearch.Exhausted() && !transientDatabaseOpen(err) {
+					if !searchExhausted(err) {
+						noteTransientSearch(resolveCtx)
+					}
+					// The alternate receipt is bounded and can omit sources
+					// from late discovery, rescue, or a lower quality tier.
+					res, err = m.nextResolutionWithSetAside(resolveCtx, s, &tried, audioRejected, nil, mode, nil, setAsideSlowID)
 				}
+			} else {
+				res, err = m.nextResolutionWithSetAside(resolveCtx, s, &tried, audioRejected, alternates, mode, nil, setAsideSlowID)
 			}
 			if transientDatabaseOpen(err) {
 				return nil, preparingOpen(err)
@@ -817,7 +946,7 @@ func (m *Manager) selectInitialSource(ctx context.Context, s *session, profile c
 					return nil, err
 				}
 				rt.commitPendingRejections(m.ctx, m, s)
-				m.recordTimeline(s, TimelineEvent{
+				m.recordTimelineContext(ctx, s, TimelineEvent{
 					Kind:    "resolve",
 					Level:   "warn",
 					Failing: true,
@@ -834,9 +963,15 @@ func (m *Manager) selectInitialSource(ctx context.Context, s *session, profile c
 						return nil, cooled
 					}
 				}
+				if errors.Is(err, core.ErrVersionLanguageMissing) {
+					return nil, s.pickedVersionUnavailable(err, false)
+				}
 				if s.exact && !core.DiscNavigation(ctx) && errors.Is(err, core.ErrNotCached) && !errors.Is(err, core.ErrDownloadQueued) &&
 					!errors.Is(err, core.ErrDownloadRefused) && !errors.Is(err, core.ErrDownloadLimit) {
 					return nil, s.pickedVersionUnavailable(err, true)
+				}
+				if errors.Is(err, core.ErrLocalRootOffline) || errors.Is(lastErr, core.ErrLocalRootOffline) && errors.Is(err, core.ErrNotAvailable) {
+					return nil, core.ErrLocalRootOffline
 				}
 				if s.offer.Release.ID != "" && !core.DiscNavigation(ctx) && !errors.Is(err, core.ErrNotCached) && (errors.Is(err, core.ErrVersionUnavailable) || errors.Is(err, core.ErrNotAvailable) || errors.Is(err, core.ErrMoreCandidates)) {
 					return nil, s.pickedVersionUnavailable(err, false)
@@ -873,6 +1008,8 @@ func (m *Manager) selectInitialSource(ctx context.Context, s *session, profile c
 					}
 					if !errors.Is(err, core.ErrNotCached) && !errors.Is(err, core.ErrNoSources) {
 						switch {
+						case errors.Is(lastErr, core.ErrPlaybackSourceTimeout):
+							return nil, fmt.Errorf("%w (last failure: %w)", err, lastErr)
 						case errors.Is(lastErr, context.DeadlineExceeded):
 							return nil, fmt.Errorf("%w (last failure: %v): %w", err, lastErr, context.DeadlineExceeded)
 						case errors.Is(lastErr, core.ErrSourceUnavailable), errors.Is(lastErr, core.ErrArticleMissing), errors.Is(lastErr, core.ErrArticleCorrupt), errors.Is(lastErr, core.ErrReleaseRejected):
@@ -893,11 +1030,6 @@ func (m *Manager) selectInitialSource(ctx context.Context, s *session, profile c
 		capFallbackAttempted = capFallbackAttempted || res.ValidationFallback
 		if s.caps.BroadcastReadyRelease != "" && cached == nil {
 			cached = m.persistedProbe(ctx, s.ident.userID, s.ident.key, res.Release.ID, res.NZB)
-		}
-		if slotAudioFallback != "" {
-			copy := *res
-			copy.AudioFallbackVersion = s.prefer
-			res = &copy
 		}
 		if s.exact && !res.AcceptsVersion(s.prefer) {
 			return nil, fmt.Errorf("%w: %w", core.ErrNotAvailable, core.ErrSourceChanged)
@@ -931,10 +1063,19 @@ func (m *Manager) selectInitialSource(ctx context.Context, s *session, profile c
 			continue
 		}
 		if cached == nil {
+			finishProbeLookup := m.velaSelectionStage(ctx, s, "source_facts")
 			cached = m.persistedProbe(ctx, s.ident.userID, s.ident.key, res.Release.ID, res.NZB)
+			finishProbeLookup()
 		}
+		untaggedSlotProbe := untaggedSlotCandidate(res.Release) &&
+			(cached == nil || cached.info.Estimated || len(releasepolicy.ProbedAudioLanguages(cached.info.Streams)) == 0)
 		needsAudioProbe := false
-		if !s.exact && !pinned {
+		if untaggedSlotProbe {
+			if unknownAudioProbes >= maxUnknownAudioProbes {
+				return nil, s.pickedVersionUnavailable(core.ErrVersionLanguageMissing, false)
+			}
+			unknownAudioProbes++
+		} else if !s.exact && !pinned {
 			if langs, unverified := candidateNeedsAudioVerification(profile, s.title, res.Release); unverified {
 				if unknownAudioProbes >= maxUnknownAudioProbes {
 					if reqLang := normalizedProfileLanguage(profile); reqLang != "" && strings.EqualFold(langs[0], reqLang) {
@@ -959,7 +1100,19 @@ func (m *Manager) selectInitialSource(ctx context.Context, s *session, profile c
 		if res.PreferenceUsed != "" {
 			rt.tryingPreferred(res.PreferenceUsed)
 		}
-		g, err := m.openGenerationRetryDatabase(openCtx, s, res, fallback, cached)
+		finishOpen := m.velaSelectionStage(ctx, s, "open_and_probe")
+		attemptOpenCtx := openCtx
+		cancelOpen := func() {}
+		if auto && !pinned && !fromResume && s.offlineOriginal == nil && boundedStartup(ctx, s.caps) && res.UnverifiedPlaybackFallback && !res.HealthVerified {
+			sequentialStartup = true
+			if m.attemptAllowed(attempt + 1) {
+				attemptOpenCtx, cancelOpen = m.unverifiedLeadContext(attemptOpenCtx, s, res, tried, audioRejected, videoCopyAlternates, verifiedAlternates, capFallbackAttempted, wanted, fallbackLanguage, original)
+			}
+		}
+		g, err := m.openInitialGeneration(attemptOpenCtx, s, res, fallback, cached)
+		leadInterrupted := attemptOpenCtx.Err() != nil && ctx.Err() == nil
+		cancelOpen()
+		finishOpen()
 		if transientDatabaseOpen(err) {
 			if fallbackGen != nil {
 				return adoptFallback(false)
@@ -974,23 +1127,17 @@ func (m *Manager) selectInitialSource(ctx context.Context, s *session, profile c
 			err = frontend.ErrTrackSourceUnavailable
 		}
 		if err == nil && s.offlineOriginal == nil && m.videoOff(s.caps) {
-			if dec, needs := m.sourceNeedsVideoTranscode(ctx, g.infoSnapshot(), s.caps); needs {
-				reason := core.ErrVideoTranscodingDisabled.Error()
-				if dec.Reason != "" {
-					reason += " (" + dec.Reason + ")"
-				}
-				m.log.Info("trying next candidate", "session", s.id, "release", res.Release.Name, "reason", reason)
-				m.recordTimeline(s, TimelineEvent{
+			if refusal := m.sourceCopyRejection(ctx, g.infoSnapshot(), res, s.caps); refusal != nil {
+				reason := refusal.Error()
+				m.log.InfoContext(ctx, "trying next candidate", "session", s.id, "release", res.Release.Name, "reason", reason)
+				m.recordTimelineContext(ctx, s, TimelineEvent{
 					Kind:    "candidate",
 					Level:   "info",
-					Message: "Skipped candidate " + releaseLabel(res.Release),
+					Message: "Skipped candidate " + timelineReleaseName(res.Release),
 					Detail:  reason,
 				})
 				m.dropGeneration(g)
-				lastErr = core.ErrVideoTranscodingDisabled
-				if dec.Reason != "" {
-					lastErr = fmt.Errorf("%w (%s)", lastErr, dec.Reason)
-				}
+				lastErr = refusal
 				if pinned {
 					lastErr = pinnedOpenError(res.Release, lastErr)
 				}
@@ -1021,17 +1168,17 @@ func (m *Manager) selectInitialSource(ctx context.Context, s *session, profile c
 			res, cached, fromResume = nil, nil, false
 			continue
 		}
-		if err == nil && (auto || slotAudioFallback != "") && !pinned {
+		if err == nil && auto && !pinned {
 			info := g.infoSnapshot()
 			required := probedRequiredAudioLanguage(profile, s.title, res.Release, info, fromResume)
-			audioOK := slotAudioFallback != "" || m.probedAudioAcceptable(s, profile, info)
+			audioOK := m.probedAudioAcceptable(s, profile, info)
 			if !audioOK && res.Release.ID == resumeRelease {
 				audioOK = true
 				if len(wanted) > 0 {
 					m.selectAudioFallback(ctx, s, g, wanted[0])
 				}
 			}
-			if !audioOK && m.hasAuthoritativeAutoChoice(s, res.Release.ID) && m.ownerPinAllows(s, res.Release.ID) && m.rememberedChoiceAllows(s, res.Release.ID) {
+			if !audioOK && m.hasAuthoritativeAutoChoice(ctx, s, res.Release.ID) && m.ownerPinAllows(s, res.Release.ID) && m.rememberedChoiceAllows(ctx, s, res.Release.ID) {
 				audioOK = true
 			}
 			if !audioOK && required == "" && !burned && len(wanted) > 0 {
@@ -1044,6 +1191,7 @@ func (m *Manager) selectInitialSource(ctx context.Context, s *session, profile c
 						}
 					}
 				} else if !checkedAudioPool && supportsAudioVerdicts && len(tried) == 0 &&
+					(s.caps.Protocol != "plex" || len(res.Alternates) == 0) &&
 					s.offlineOriginal == nil && !s.isKind() && s.caps.BroadcastReadyRelease == "" {
 					// Ask for the whole pool before excluding the prepared release.
 					// Exclusion retries skip feed and vault discovery.
@@ -1083,11 +1231,11 @@ func (m *Manager) selectInitialSource(ctx context.Context, s *session, profile c
 				} else {
 					m.dropGeneration(g)
 				}
-				m.log.Info("trying next candidate", "session", s.id, "release", res.Release.Name, "reason", reason)
-				m.recordTimeline(s, TimelineEvent{
+				m.log.InfoContext(ctx, "trying next candidate", "session", s.id, "release", res.Release.Name, "reason", reason)
+				m.recordTimelineContext(ctx, s, TimelineEvent{
 					Kind:    "candidate",
 					Level:   "info",
-					Message: "Skipped candidate " + releaseLabel(res.Release),
+					Message: "Skipped candidate " + timelineReleaseName(res.Release),
 					Detail:  reason,
 				})
 				allUncached = false
@@ -1107,11 +1255,8 @@ func (m *Manager) selectInitialSource(ctx context.Context, s *session, profile c
 			}
 		}
 		if err == nil {
-			if slotAudioFallback != "" && matchingFallbackTrack(g.infoSnapshot(), "audio", []string{slotAudioFallback}) < 0 {
-				m.selectAudioFallback(ctx, s, g, slotAudioFallback)
-			}
 			selected, admitErr := adoptInitial(g)
-			if !errors.Is(admitErr, core.ErrStreamLimit) || (s.exact && slotAudioFallback == "") || strictPin || ctx.Err() != nil {
+			if !errors.Is(admitErr, core.ErrStreamLimit) || s.exact || strictPin || ctx.Err() != nil {
 				return selected, admitErr
 			}
 			usenetLimitErr, searchIncomplete, allUncached = admitErr, true, false
@@ -1121,8 +1266,15 @@ func (m *Manager) selectInitialSource(ctx context.Context, s *session, profile c
 			continue
 		}
 		if ctx.Err() != nil {
-			if !s.exact && errors.Is(ctx.Err(), context.DeadlineExceeded) && m.ctx.Err() == nil {
-				m.log.Warn("release failed to open", "session", s.id, "release", res.Release.Name, "err", err)
+			if !s.exact && playbackAttemptTimedOut(ctx) && m.ctx.Err() == nil {
+				m.log.WarnContext(ctx, "release failed to open", "session", s.id, "release", res.Release.Name, "err", err)
+				// The attempt deadline firing on this candidate is the event
+				// that remembers it; no wall-clock share of the attempt is
+				// required, so scheduling cannot make the next press repeat
+				// the same stall.
+				if auto && !pinned {
+					m.noteTransientAttemptFailure(s.ident.key, s.title, res, err)
+				}
 				if fallbackGen != nil {
 					return adoptFallback(false, res.Release.ID)
 				}
@@ -1133,14 +1285,27 @@ func (m *Manager) selectInitialSource(ctx context.Context, s *session, profile c
 			}
 			return nil, ctx.Err()
 		}
-		if pinned {
-			if !m.notePinnedFailure(ctx, s, res.Release, err) {
+		if errors.Is(err, core.ErrVersionLanguageMissing) {
+			if strictPin || untaggedSlotProbe && unknownAudioProbes >= maxUnknownAudioProbes {
+				return nil, s.pickedVersionUnavailable(err, false)
+			}
+			lastErr, allUncached = err, false
+			tried = append(tried, res.Release.ID)
+			alternates = res.Alternates
+			res, cached, fromResume = nil, nil, false
+			continue
+		}
+		if pinned && !errors.Is(err, core.ErrLocalRootOffline) {
+			if !leadInterrupted && !m.notePinnedFailure(ctx, s, res.Release, err) {
 				m.notePreferredOpenFailure(ctx, s, res.PreferenceUsed, res.Release.ID, err)
 			}
 			err = pinnedOpenError(res.Release, err)
 			if strictPin {
 				return nil, err
 			}
+		}
+		if strictPin && errors.Is(err, core.ErrLocalRootOffline) {
+			return nil, err
 		}
 		lastErr = err
 		noteOpenCooldown(err)
@@ -1162,13 +1327,13 @@ func (m *Manager) selectInitialSource(ctx context.Context, s *session, profile c
 			wrongContentSkips++
 			attempt--
 		}
-		if s.exact && slotAudioFallback == "" && !s.offer.SameTier {
+		if s.exact && !s.offer.SameTier {
 			if cooled := cooldown.Failure(); cooled != nil && openFailuresSettled {
 				return nil, cooled
 			}
 			if errors.Is(err, frontend.ErrTrackSourceUnavailable) || errors.Is(err, core.ErrDownloadQueued) ||
 				errors.Is(err, core.ErrPreparing) || errors.Is(err, core.ErrDownloadLimit) || errors.Is(err, core.ErrDownloadRefused) ||
-				errors.Is(err, core.ErrReleaseIdentity) {
+				errors.Is(err, core.ErrReleaseIdentity) || errors.Is(err, core.ErrLocalRootOffline) {
 				return nil, err
 			}
 			if errors.Is(err, core.ErrNotFound) {
@@ -1180,13 +1345,17 @@ func (m *Manager) selectInitialSource(ctx context.Context, s *session, profile c
 			return nil, fmt.Errorf("%w: %w", core.ErrNotAvailable, s.pickedVersionUnavailable(err, false))
 		}
 		allUncached = allUncached && errors.Is(err, core.ErrNotCached)
-		if core.SourceRetryAt(err).IsZero() {
-			m.log.Warn("release failed to open", "session", s.id, "release", res.Release.Name, "err", err)
+		if !leadInterrupted && core.SourceRetryAt(err).IsZero() {
+			m.log.WarnContext(ctx, "release failed to open", "session", s.id, "release", res.Release.Name, "err", err)
 		}
-		if core.SourceRetryAt(err).IsZero() && isSlot && !errors.Is(err, releasehealth.ErrBlocked) && !errors.Is(err, core.ErrVersionUnavailable) && !errors.Is(err, core.ErrReleaseIdentity) {
+		var mismatch *runtimeMismatchError
+		if core.SourceRetryAt(err).IsZero() && !leadInterrupted && isSlot && !errors.Is(err, errChannelSourceLimit) && !errors.As(err, &mismatch) && !isPlaybackFileFailure(err) && !errors.Is(err, core.ErrLocalRootOffline) && !errors.Is(err, releasehealth.ErrBlocked) && !errors.Is(err, core.ErrVersionUnavailable) && !errors.Is(err, core.ErrReleaseIdentity) {
 			m.noteStaleRelease(s.ident.key, res.Release.ID, s.title, "", err.Error())
 		}
-		if !pinned && core.SourceRetryAt(err).IsZero() {
+		if auto && !pinned && (leadInterrupted || shouldRememberTransientOpenFailure(err, fromResume)) {
+			m.noteTransientAttemptFailure(s.ident.key, s.title, res, err)
+		}
+		if !pinned && !leadInterrupted && !errors.Is(err, core.ErrLocalRootOffline) && core.SourceRetryAt(err).IsZero() {
 			m.notePreferredOpenFailure(ctx, s, res.PreferenceUsed, res.Release.ID, err)
 		}
 		tried = append(tried, res.Release.ID)
@@ -1194,7 +1363,7 @@ func (m *Manager) selectInitialSource(ctx context.Context, s *session, profile c
 		res, cached, fromResume = nil, nil, false
 	}
 	if ctx.Err() != nil {
-		if !s.exact && errors.Is(ctx.Err(), context.DeadlineExceeded) && m.ctx.Err() == nil {
+		if !s.exact && playbackAttemptTimedOut(ctx) && m.ctx.Err() == nil {
 			if fallbackGen != nil {
 				return adoptFallback(false)
 			}
@@ -1215,6 +1384,12 @@ func (m *Manager) selectInitialSource(ctx context.Context, s *session, profile c
 			return g, aerr
 		}
 		rt.commitPendingRejections(m.ctx, m, s)
+	}
+	if errors.Is(lastErr, core.ErrLocalRootOffline) {
+		return nil, core.ErrLocalRootOffline
+	}
+	if errors.Is(lastErr, core.ErrVersionLanguageMissing) {
+		return nil, s.pickedVersionUnavailable(lastErr, false)
 	}
 	if s.offer.Release.ID != "" {
 		return nil, s.offer.Unavailable()
@@ -1287,6 +1462,7 @@ func resolveWithSearchEvidence(ctx context.Context, resolve func(context.Context
 func searchExhausted(err error) bool {
 	return errors.Is(err, core.ErrNotAvailable) &&
 		!errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, context.Canceled) &&
+		!errors.Is(err, core.ErrPlaybackSourceTimeout) &&
 		!errors.Is(err, core.ErrMoreCandidates) && !errors.Is(err, core.ErrNotCached) &&
 		!errors.Is(err, core.ErrDebridAuth) && !errors.Is(err, core.ErrSourceUnavailable)
 }
@@ -1317,6 +1493,7 @@ func settledCooldownCandidate(err error) bool {
 
 func releasesFailed(n int, lastErr error, allUncached bool) error {
 	var reqLang *core.RequiredAudioLanguageError
+	var incompatible *frontend.NoCompatiblePathError
 	switch {
 	case errors.Is(lastErr, core.ErrPreparing):
 		return lastErr
@@ -1324,7 +1501,7 @@ func releasesFailed(n int, lastErr error, allUncached bool) error {
 		return fmt.Errorf("%w: %w", core.ErrPreparing, lastErr)
 	case !core.SourceRetryAt(lastErr).IsZero():
 		return fmt.Errorf("%d releases failed: %w", n, lastErr)
-	case errors.Is(lastErr, core.ErrVideoTranscodingDisabled):
+	case errors.Is(lastErr, core.ErrVideoTranscodingDisabled), errors.As(lastErr, &incompatible):
 		return fmt.Errorf("%d releases failed: %w", n, lastErr)
 	case errors.As(lastErr, &reqLang):
 		return fmt.Errorf("%d releases failed: %w", n, lastErr)
@@ -1336,6 +1513,8 @@ func releasesFailed(n int, lastErr error, allUncached bool) error {
 		// Keep the typed last cause, including queued/refused/limit and
 		// UncachedError's settings, for the protocol adapter to explain.
 		return fmt.Errorf("%d releases failed: %w", n, lastErr)
+	case errors.Is(lastErr, core.ErrPlaybackSourceTimeout):
+		return fmt.Errorf("%w: %d releases failed (last: %w)", core.ErrNotAvailable, n, lastErr)
 	case errors.Is(lastErr, context.DeadlineExceeded):
 		return fmt.Errorf("%w: %d releases failed (last: %v): %w", core.ErrNotAvailable, n, lastErr, context.DeadlineExceeded)
 	case errors.Is(lastErr, core.ErrSourceUnavailable), errors.Is(lastErr, core.ErrArticleMissing), errors.Is(lastErr, core.ErrArticleCorrupt), errors.Is(lastErr, core.ErrReleaseRejected):
@@ -1375,7 +1554,6 @@ const (
 	searchKnownAlternates
 	searchStallRecovery
 	searchSlowStartup
-	searchAutoLanguageFallback
 	searchReadAheadAlternate
 )
 
@@ -1386,21 +1564,43 @@ func (m *Manager) nextResolutionTracking(ctx context.Context, s *session, tried 
 	return m.nextResolutionWithBudget(ctx, s, tried, audioRejected, alternates, mode, nil)
 }
 
+type slowSourceSearchKey struct{}
+
+func (s *session) slowSourceExclusions(current core.Release) []core.Release {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append(slices.Clone(s.slowSourceTried), current)
+}
+
+// Claim the content before starting a provider fetch. The live search may
+// proceed while a standby opens, but both share this claim for the play.
+func (s *session) claimSlowSourceCandidate(current, candidate core.Release) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if core.SameReleaseContent(current, candidate) || audioExcluded(s.slowSourceTried, candidate) {
+		return false
+	}
+	s.slowSourceTried = append(s.slowSourceTried, candidate)
+	return true
+}
+
 // nextResolutionWithBudget charges alternates before fetching them and
 // resolver results when selected for opening. Resolver passes that only
 // discover candidates do not spend a candidate attempt.
 func (m *Manager) nextResolutionWithBudget(ctx context.Context, s *session, tried *[]string, audioRejected []core.Release, alternates []core.Release, mode alternateSearch, budget *failoverBudget) (*core.Resolution, error) {
+	return m.nextResolutionWithSetAside(ctx, s, tried, audioRejected, alternates, mode, budget, "")
+}
+
+func (m *Manager) nextResolutionWithSetAside(ctx context.Context, s *session, tried *[]string, audioRejected []core.Release, alternates []core.Release, mode alternateSearch, budget *failoverBudget, setAsideSlowID string) (*core.Resolution, error) {
+	if s.trials != nil {
+		ctx = s.trials.Context(ctx)
+	}
+	slowCurrent, slowSearch := ctx.Value(slowSourceSearchKey{}).(core.Release)
 	readAhead := mode == searchReadAheadAlternate
 	knownOnly := mode == searchKnownAlternates || readAhead
 	prefer, offer, exact := s.prefer, s.offer, s.exact
 	if ownerReleaseSwitch(ctx) {
 		prefer, offer, exact = "", core.VersionOffer{}, false
-	}
-	if mode == searchAutoLanguageFallback {
-		// A language slot issued before discovery can fall back to Auto.
-		// Its own alternates were ranked for the selected language.
-		prefer, offer, exact = "", core.VersionOffer{}, false
-		alternates = nil
 	}
 	ctx = core.WithPlaybackDelivery(core.WithPlaybackVersionOffer(ctx, prefer, offer))
 	ctx = releasehealth.WithLookupBudget(core.WithIndexerPurpose(ctx, core.IndexerPurposePlayback))
@@ -1419,20 +1619,17 @@ func (m *Manager) nextResolutionWithBudget(ctx context.Context, s *session, trie
 	}
 	strictPin := !m.ownerPinAllows(s, "")
 	isSlot := core.IsExplicitVersionSlotSelector(prefer)
-	m.mu.Lock()
-	for id := range m.openFailures[s.ident.key] {
-		if id != pref && !slices.Contains(exclude, id) {
-			exclude = append(exclude, id)
-		}
+	// Disc admission selected a specific source. Keep its exact fence
+	// unless a recovery mode below explicitly permits another source.
+	req := core.ResolveRequest{Title: s.title, Client: s.caps, Prefer: prefer, PreferredOnly: exact, Exclude: exclude, ExcludeReleases: audioRejected}
+	if setAsideSlowID != "" && !slices.Contains(exclude, setAsideSlowID) {
+		req.SetAsideSlow = []string{setAsideSlowID}
 	}
-	if !exact {
-		for _, id := range m.staleReleasesLocked(s.ident.key, m.now()) {
-			if id != pref && !slices.Contains(exclude, id) {
-				exclude = append(exclude, id)
-			}
-		}
+	if slowSearch {
+		req.ExcludeReleases = append(slices.Clone(req.ExcludeReleases), s.slowSourceExclusions(slowCurrent)...)
 	}
-	m.mu.Unlock()
+	req, withoutTransient, hadTransientExclusions := m.sourceSelectionExclusions(ctx, req, s.ident.key, pref)
+	exclusions := req.ReleaseExclusions()
 	fetch := m.deps.FetchNZB
 	if fetch == nil && knownOnly {
 		fetch = func(ctx context.Context, r core.Release) ([]byte, error) {
@@ -1455,30 +1652,33 @@ func (m *Manager) nextResolutionWithBudget(ctx context.Context, s *session, trie
 	if fetch != nil {
 		cfg := m.config().Resolver
 		usenetFirst := strings.EqualFold(strings.TrimSpace(cfg.SourcePreference), "usenet")
-		altSel, altFallback, screen := s.alternateMeta()
+		altSel, altFallback, allowScreenEncodeLimit := s.alternateMeta()
 		// Fetches run sequentially. A timed-out on-demand fetch has returned
 		// and cancelled its request, so the next eligible source may open.
 		var fetchErr error
 		fetched := 0
-		gate := m.failoverPreferenceGate(ctx, s, exclude)
+		gate := m.failoverPreferenceGate(ctx, s, req.Exclude)
 		for i, alt := range alternates {
 			// Let the resolver exhaust Usenet before using other sources.
 			if usenetFirst && alt.Protocol != core.ProtocolUsenet &&
 				(cfg.SourceAlwaysFirst || !knownOnly && !exact && isAutoVersionSelector(prefer)) {
 				continue
 			}
-			if alt.ID == "" || !m.ownerPinAllows(s, alt.ID) || gate.blocks(alt.ID) || !m.channelSourceAllowed(s, alt) || m.titleReleaseRejected(ctx, s.ident.key, alt) || m.releaseNamesakeRejected(ctx, s, alt) || slices.Contains(exclude, alt.ID) || audioExcluded(audioRejected, alt) || !m.releaseMatchesTitle(ctx, alt, s.title) {
+			if alt.ID == "" || m.alternateUnreachable(alt) || !m.ownerPinAllows(s, alt.ID) || gate.blocks(alt.ID) || !m.channelSourceAllowed(ctx, s, alt) || m.titleReleaseRejected(ctx, s.ident.key, alt) || m.releaseNamesakeRejected(ctx, s, alt) || exclusions.Match(alt) != core.ReleaseNotExcluded || !m.releaseMatchesTitle(ctx, alt, s.title) {
 				continue
 			}
 			if !budget.available() || (budget == nil && !m.attemptAllowed(fetched)) {
 				return nil, fetchErr
 			}
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			if slowSearch && !s.claimSlowSourceCandidate(slowCurrent, alt) {
+				continue
+			}
 			fetched++
 			if !core.PlaybackAudioSearch(ctx).Admit() {
 				return nil, core.ErrNotAvailable
-			}
-			if err := ctx.Err(); err != nil {
-				return nil, err
 			}
 			budget.charge()
 			fetchCtx := ctx
@@ -1486,7 +1686,9 @@ func (m *Manager) nextResolutionWithBudget(ctx context.Context, s *session, trie
 			if ctx.Value(initialAlternateSearchKey{}) == true {
 				fetchCtx, cancelFetch = coldAlternateFetchContext(ctx, s, alt, i+1 < len(alternates))
 			}
+			finishFetch := m.velaSelectionStage(ctx, s, "alternate_source_fetch")
 			nzb, err := m.fetchAlternate(fetchCtx, alt, fetch)
+			finishFetch()
 			cancelFetch()
 			if err != nil {
 				if alt.OpensOnDemand() && (errors.Is(err, core.ErrPreparing) || errors.Is(err, context.Canceled)) {
@@ -1502,7 +1704,7 @@ func (m *Manager) nextResolutionWithBudget(ctx context.Context, s *session, trie
 				if ctx.Err() != nil {
 					if errors.Is(ctx.Err(), context.DeadlineExceeded) && m.ctx.Err() == nil {
 						if core.SourceRetryAt(err).IsZero() {
-							m.log.Warn("alternate nzb fetch failed", "session", s.id, "release", alt.Name, "err", err)
+							m.log.WarnContext(ctx, "alternate nzb fetch failed", "session", s.id, "release", alt.Name, "err", err)
 						}
 					}
 					return nil, ctx.Err()
@@ -1510,12 +1712,12 @@ func (m *Manager) nextResolutionWithBudget(ctx context.Context, s *session, trie
 				fetchCooldown.Add(err)
 				fetchesSettled = fetchesSettled && settledCooldownCandidate(err)
 				if !readAhead && core.SourceRetryAt(err).IsZero() {
-					m.log.Warn("alternate nzb fetch failed", "session", s.id, "release", alt.Name, "err", err)
-					m.recordTimeline(s, TimelineEvent{
+					m.log.WarnContext(ctx, "alternate nzb fetch failed", "session", s.id, "release", alt.Name, "err", err)
+					m.recordTimelineContext(ctx, s, TimelineEvent{
 						Kind:    "candidate",
 						Level:   "warn",
 						Failing: true,
-						Message: "Candidate failed: " + releaseLabel(alt),
+						Message: "Candidate failed: " + timelineReleaseName(alt),
 						Detail:  OwnerError(err),
 					})
 				}
@@ -1528,30 +1730,34 @@ func (m *Manager) nextResolutionWithBudget(ctx context.Context, s *session, trie
 					m.noteStaleRelease(s.ident.key, alt.ID, s.title, "", err.Error())
 				}
 				// A fresh Resolve must not retry a link that just failed.
-				exclude = append(exclude, alt.ID)
+				req.Exclude = append(req.Exclude, alt.ID)
+				exclusions.AddTried(alt.ID)
 				if !slices.Contains(*tried, alt.ID) {
 					*tried = append(*tried, alt.ID)
 				}
 				continue
 			}
+			if excludedResolution(exclusions, &core.Resolution{Release: alt, NZB: nzb}) {
+				continue
+			}
 			if !readAhead {
-				m.recordTimeline(s, TimelineEvent{
+				m.recordTimelineContext(ctx, s, TimelineEvent{
 					Kind:    "resolve",
 					Level:   "info",
-					Message: "Selected alternate " + releaseLabel(alt),
+					Message: "Selected alternate " + timelineReleaseName(alt),
 					Detail:  timelineCandidateDetail(alt, len(alternates)-i-1),
 				})
 			}
 			return &core.Resolution{
-				VersionSelector: altSel,
-				QualityFallback: altFallback,
-				Screen:          screen,
-				Title:           s.ident.key,
-				Release:         alt,
-				HealthVerified:  len(verifiedAlternate(ctx, alt)) > 0,
-				NZB:             nzb,
-				Alternates:      slices.Clone(alternates[i+1:]),
-				ResolvedAt:      m.now(),
+				VersionSelector:        altSel,
+				QualityFallback:        altFallback,
+				AllowScreenEncodeLimit: allowScreenEncodeLimit,
+				Title:                  s.ident.key,
+				Release:                alt,
+				HealthVerified:         len(verifiedAlternate(ctx, alt)) > 0,
+				NZB:                    nzb,
+				Alternates:             slices.Clone(alternates[i+1:]),
+				ResolvedAt:             m.now(),
 			}, nil
 		}
 		if fetchErr != nil && (!budget.available() || (budget == nil && !m.attemptAllowed(fetched))) {
@@ -1565,15 +1771,17 @@ func (m *Manager) nextResolutionWithBudget(ctx context.Context, s *session, trie
 		return nil, core.ErrNotAvailable
 	}
 	u := m.effectiveResolveUser(ctx, s.user)
-	if !strictPin && pref == "" && s.caps.BroadcastReadyRelease != "" {
+	req.User = &u
+	openReadyUHD := s.caps.OpensReadyUHDChannelSource()
+	if openReadyUHD || (!strictPin && pref == "" && s.caps.BroadcastReadyRelease != "") {
 		ready, ok := m.deps.Resolver.(interface {
 			ResolveReadyChannel(context.Context, core.ResolveRequest) (*core.Resolution, error)
 		})
 		if !ok {
 			return nil, core.ErrNotAvailable
 		}
-		req := core.ResolveRequest{Title: s.title, Client: s.caps, User: &u, Exclude: exclude, ExcludeReleases: slices.Clone(audioRejected), Prefer: s.caps.BroadcastReadyRelease}
-		if !exact && isAutoVersionSelector(prefer) {
+		req.Prefer, req.PreferredOnly = s.caps.BroadcastReadyRelease, false
+		if !openReadyUHD && !exact && isAutoVersionSelector(prefer) {
 			req.Prefer = ""
 		}
 		// A freshly verified source may already have its exact payload on
@@ -1598,19 +1806,6 @@ func (m *Manager) nextResolutionWithBudget(ctx context.Context, s *session, trie
 	}
 	search := core.PlaybackAudioSearch(ctx)
 	remaining := search.Remaining()
-	req := core.ResolveRequest{
-		Title:           s.title,
-		Client:          s.caps,
-		User:            &u,
-		Exclude:         slices.Clone(exclude),
-		ExcludeReleases: slices.Clone(audioRejected),
-		Prefer:          prefer,
-		// Disc admission already selected a concrete authored-disc offer.
-		// Let the broker retry another disc when this one cannot be validated;
-		// accepting the resolver's ordinary-video fallback would only fail the
-		// exact-release fence as a misleading ErrSourceChanged.
-		PreferredOnly: exact,
-	}
 	if _, recovering := ctx.Value(unreadableInputRecoveryKey{}).(releasepolicy.VersionFallback); recovering {
 		req.PreferredOnly = false
 		if !isSlot {
@@ -1632,9 +1827,37 @@ func (m *Manager) nextResolutionWithBudget(ctx context.Context, s *session, trie
 			}
 		}
 	}
+	finishResolve := m.velaSelectionStage(ctx, s, "resolver")
 	res, err := resolveWithSearchEvidence(ctx, func(ctx context.Context) (*core.Resolution, error) {
+		if core.IsAutoVersionSelector(req.Prefer) && !req.PreferredOnly && core.ExplicitPlay(ctx) {
+			ctx = core.WithPlaybackIdentityCheck(ctx, m.checkCandidateIdentity)
+		}
 		return m.deps.Resolver.Resolve(ctx, req)
 	})
+	finishResolve()
+	if err != nil && ctx.Err() == nil && hadTransientExclusions &&
+		!exact && isAutoVersionSelector(prefer) && !req.PreferredOnly &&
+		len(*tried) == 0 && len(audioRejected) == 0 && !slowSearch && mode == searchAllAlternates &&
+		(errors.Is(err, core.ErrNotAvailable) || errors.Is(err, core.ErrNoSources)) {
+		// The excluded pass found no other candidate, so the transient
+		// memory must not block what may be the only copy: retry with
+		// only the transient exclusions lifted. Non-transient stale
+		// exclusions and every base exclusion stay in force.
+		req.Exclude, req.ExcludeReleases = withoutTransient.Exclude, withoutTransient.ExcludeReleases
+		exclusions = req.ReleaseExclusions()
+		hadTransientExclusions = false
+		finishRetry := m.velaSelectionStage(ctx, s, "resolver")
+		res, err = resolveWithSearchEvidence(ctx, func(ctx context.Context) (*core.Resolution, error) {
+			if core.IsAutoVersionSelector(req.Prefer) && !req.PreferredOnly && core.ExplicitPlay(ctx) {
+				ctx = core.WithPlaybackIdentityCheck(ctx, m.checkCandidateIdentity)
+			}
+			return m.deps.Resolver.Resolve(ctx, req)
+		})
+		finishRetry()
+	}
+	if hadTransientExclusions {
+		noteTransientSearch(ctx)
+	}
 	if err != nil {
 		if fetchesSettled && ctx.Err() == nil && (errors.Is(err, core.ErrNotAvailable) || errors.Is(err, core.ErrNoSources)) {
 			if paused := fetchCooldown.Failure(); paused != nil {
@@ -1646,11 +1869,16 @@ func (m *Manager) nextResolutionWithBudget(ctx context.Context, s *session, trie
 	if res == nil || res.Release.ID == "" || len(res.NZB) == 0 {
 		return nil, fmt.Errorf("%w: resolver returned no usable release", core.ErrNotAvailable)
 	}
-	if id := res.PreferenceFailed; id != "" && !slices.Contains(exclude, id) {
+	if id := res.PreferenceFailed; id != "" && !slices.Contains(req.Exclude, id) {
 		// The preferred release could not be used: later sequential and
 		// raced attempts of this session must not return to it.
 		*tried = append(*tried, id)
 		m.noteStaleRelease(s.ident.key, id, s.title, res.Release.ID, "preferred release failed validation")
+	}
+	if slowSearch && !s.claimSlowSourceCandidate(slowCurrent, res.Release) {
+		// A standby can claim this release while Resolve is in flight.
+		// Refresh the exclusions before spending the live candidate attempt.
+		return nil, core.ErrMoreCandidates
 	}
 	pinned := m.ownerChoiceCovers(s, res.Release.ID)
 	if !pinned && (search.KnownWrong(res.Release) || (remaining == search.Remaining() && !search.Admit())) {
@@ -1661,13 +1889,13 @@ func (m *Manager) nextResolutionWithBudget(ctx context.Context, s *session, trie
 			m.noteStaleRelease(s.ident.key, failedID, s.title, res.Release.ID, "failed validation during picked version failover")
 		}
 	}
-	if !strictPin && slices.Contains(exclude, res.Release.ID) {
+	if !pinned && !strictPin && excludedResolution(exclusions, res) {
 		return nil, fmt.Errorf("%w: resolver returned an excluded release", core.ErrNotAvailable)
 	}
-	m.recordTimeline(s, TimelineEvent{
+	m.recordTimelineContext(ctx, s, TimelineEvent{
 		Kind:    "resolve",
 		Level:   "info",
-		Message: "Resolved " + releaseLabel(res.Release),
+		Message: "Resolved " + timelineReleaseName(res.Release),
 		Detail:  timelineCandidateDetail(res.Release, len(res.Alternates)),
 	})
 	budget.charge()
@@ -1711,16 +1939,23 @@ func preparingOpen(err error) error {
 // back to the caller. It never spends another candidate or searches again.
 func (m *Manager) openGenerationRetryDatabase(ctx context.Context, s *session, res *core.Resolution, fallback func(int64) core.MediaInfo, cached ...*probeCache) (*generation, error) {
 	g, err := m.openGeneration(ctx, s, res, fallback, cached...)
+	if waitTransientSourceOpen(ctx, err) {
+		return m.openGeneration(ctx, s, res, fallback, cached...)
+	}
+	return g, err
+}
+
+func waitTransientSourceOpen(ctx context.Context, err error) bool {
 	if !transientDatabaseOpen(err) || ctx.Err() != nil {
-		return g, err
+		return false
 	}
 	timer := time.NewTimer(75 * time.Millisecond)
 	defer timer.Stop()
 	select {
 	case <-ctx.Done():
-		return nil, err
+		return false
 	case <-timer.C:
-		return m.openGeneration(ctx, s, res, fallback, cached...)
+		return true
 	}
 }
 
@@ -1729,6 +1964,13 @@ func (m *Manager) openGenerationRetryDatabase(ctx context.Context, s *session, r
 // marked bad. When the probe fails for another reason, fallback supplies the
 // media info.
 func (m *Manager) openGeneration(ctx context.Context, s *session, res *core.Resolution, fallback func(size int64) core.MediaInfo, cached ...*probeCache) (*generation, error) {
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	resetPlexHeaderProbe(ctx)
+	if s.trials != nil {
+		ctx = s.trials.Context(ctx)
+	}
 	if s != nil && (s.user.ID != 0 || s.user.IsOwner || len(s.user.AllowedLibraries) > 0) {
 		ctx = core.WithCatalogViewer(ctx, &s.user)
 	}
@@ -1740,10 +1982,15 @@ func (m *Manager) openGeneration(ctx context.Context, s *session, res *core.Reso
 	}
 	pinned := m.ownerChoiceCovers(s, res.Release.ID)
 	if pinned {
+		if s.title != nil {
+			if _, reason := m.broadcastReleaseMatch(ctx, s.title, res.Release); reason != "" {
+				return nil, fmt.Errorf("%w: %s", core.ErrReleaseIdentity, reason)
+			}
+		}
 		ctx = core.WithOwnerPinnedRelease(ctx, res.Release.ID)
 	}
-	if !pinned && (slices.Contains(s.caps.BroadcastExclude, res.Release.ID) || !m.channelSourceAllowed(s, res.Release)) {
-		return nil, fmt.Errorf("%w: source exceeds channel delivery budget", core.ErrNotAvailable)
+	if (!pinned || s.caps.OpensReadyUHDChannelSource()) && (slices.Contains(s.caps.BroadcastExclude, res.Release.ID) || !m.channelSourceAllowed(ctx, s, res.Release)) {
+		return nil, fmt.Errorf("%w: %w", core.ErrNotAvailable, errChannelSourceLimit)
 	}
 	if !pinned && m.titleReleaseRejected(ctx, s.ident.key, res.Release) {
 		return nil, core.ErrReleaseRejected
@@ -1766,14 +2013,27 @@ func (m *Manager) openGeneration(ctx context.Context, s *session, res *core.Reso
 	}
 	// Recheck at the shared open boundary, including failover and old
 	// cached alternates. A mismatch is request-specific, not a bad release.
-	if !pinned && (!m.releaseMatchesTitle(ctx, res.Release, s.title) || !payloadMatchesTitle(res.NZB, s.title)) {
-		if s.title != nil && s.title.Type == core.TypeMovie {
-			return nil, core.ErrReleaseIdentity
+	if !pinned {
+		reason := m.releaseMatchRejection(ctx, res.Release, s.title)
+		if reason == "" && !payloadMatchesTitle(res.NZB, s.title) {
+			reason = "episode_file"
 		}
-		return nil, fmt.Errorf("%w: release does not match requested episode", core.ErrReleaseIdentity)
+		if err := playbackIdentityError(s.title, reason); err != nil {
+			if s.title != nil && ctx.Err() == nil && reason != "torrent_target_identity" {
+				m.rememberPlaybackIdentityFailure(identityFailureKey(s.title, res.Release), err)
+			}
+			return nil, err
+		}
 	}
 	if sourced, ok := ctx.Value(prepareSourceReadyKey{}).(func()); ok {
 		sourced()
+	}
+	// A retained resolution can skip candidate validation entirely.
+	// Warm its index during verification/opening as soon as the payload is known.
+	if core.ExplicitPlay(ctx) && debrid.IsPayload(res.NZB) {
+		if warms := earlyWarmsFrom(ctx); warms != nil {
+			warms.planReady(res.Release.ID, res.NZB, 0)
+		}
 	}
 	_, canDeferHealth := m.deps.Resolver.(deferredPlaybackHealthChecker)
 	deferHealth := canDeferHealth && res.DeferredPlaybackHealth && !res.HealthVerified && !pinned &&
@@ -1781,33 +2041,64 @@ func (m *Manager) openGeneration(ctx context.Context, s *session, res *core.Reso
 	if verifier, ok := m.deps.Resolver.(interface {
 		VerifyPlaybackResolution(context.Context, *core.Resolution) error
 	}); ok && !deferHealth && res.StagedHealth == nil && !res.HealthVerified && !res.Release.GrantedLocalFile() && !res.Release.OpensOnDemand() {
-		if err := verifier.VerifyPlaybackResolution(core.WithIndexerPurpose(ctx, core.IndexerPurposePlayback), res); err != nil {
+		noteStartupPhase(ctx, "release_validation")
+		started := time.Now()
+		finishVerification := m.velaSelectionStage(ctx, s, "release_validation")
+		healthCtx := core.WithIndexerPurpose(ctx, core.IndexerPurposePlayback)
+		cancelHealth := func() {}
+		if hasPlayHealthBudget(ctx) && !debrid.IsPayload(res.NZB) {
+			healthCtx, cancelHealth = core.WithUsenetHealthTimeout(healthCtx, core.PlayStartBudget, nil)
+		}
+		err := verifier.VerifyPlaybackResolution(healthCtx, res)
+		cancelHealth()
+		finishVerification()
+		m.log.DebugContext(ctx, "playback pre-open verification", "session", s.id,
+			"release_ref", logredact.Fingerprint(res.Release.ID), "verify_ms", time.Since(started).Milliseconds(),
+			"outcome", logredact.ErrorKind(err))
+		if err != nil {
 			if transientDatabaseOpen(err) {
 				return nil, preparingOpen(err)
 			}
 			return nil, fmt.Errorf("check %s before playback: %w", res.Release.Name, err)
 		}
+		noteStartupAdvance(ctx)
 		verified := *res
 		verified.HealthVerified = true
 		res = &verified
 	}
+	noteStartupPhase(ctx, "open")
 	ctx = observeUsenetOpen(ctx)
 	openStarted := time.Now()
 	openCtx := ctx
 	if !pinned && !s.exact && res.Release.GrantedLocalFile() && bytes.HasPrefix(res.NZB, []byte("ETHER-LOCAL/1\n")) {
 		var cancel context.CancelFunc
-		openCtx, cancel = context.WithTimeout(ctx, core.LocalFileProbeTimeout(ctx))
+		openCtx, cancel = core.WithLocalStartupTimeout(ctx, core.LocalFileProbeTimeout(ctx), nil)
 		defer cancel()
 	}
+	if debrid.IsPayload(res.NZB) && m.deps.NativeProbe != nil {
+		openCtx = debrid.WithDeferredMP4Tail(openCtx)
+	}
 	src, finish, err := m.openSource(openCtx, s.sources, res)
+	if err == nil {
+		noteStartupAdvance(ctx)
+		if err = readLocalStartup(openCtx, src); err != nil {
+			finish(src.Close())
+		}
+	}
 	confirmWarm := len(cached) > 0 && cached[0] != nil && cached[0].confirmOpening &&
 		cached[0].releaseID == res.Release.ID && cached[0].nzbHash == nzbHash(res.NZB)
 	requireOpening := deferHealth || res.StagedHealth != nil
+	if err == nil && ctx.Err() != nil {
+		finish(src.Close())
+		err = ctx.Err()
+	}
 	if err == nil && (requireOpening || confirmWarm) && src.Size() > 0 {
-		readErr := confirmPlaybackOpening(ctx, src)
+		noteStartupPhase(ctx, "read_opening")
+		readErr := confirmPlaybackOpening(core.WithStartupArticle(ctx), src)
 		switch {
 		case readErr == nil:
-			m.log.Info("playback opening confirmed before full health check", "session", s.id, "release_ref", logredact.Fingerprint(res.Release.ID))
+			noteStartupAdvance(ctx)
+			m.log.InfoContext(ctx, "playback opening confirmed before full health check", "session", s.id, "release_ref", logredact.Fingerprint(res.Release.ID))
 		case !requireOpening && errors.Is(readErr, core.ErrNotAvailable) && ctx.Err() == nil:
 			// Play already owns an open source and a matching probe. A
 			// pending optional prefetch (or a source without contextual
@@ -1817,23 +2108,26 @@ func (m *Manager) openGeneration(ctx context.Context, s *session, res *core.Reso
 			err = fmt.Errorf("read opening: %w", readErr)
 		}
 	}
-	m.log.Debug("playback candidate open", "session", s.id, "release", res.Release.ID, "duration", time.Since(openStarted), "ok", err == nil)
+	m.log.DebugContext(ctx, "playback candidate open", "session", s.id, "release", res.Release.ID, "duration", time.Since(openStarted), "ok", err == nil)
 	m.noteLiveOpen(ctx, s.id, res, time.Since(openStarted), err)
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		if transientDatabaseOpen(err) {
 			return nil, preparingOpen(err)
 		}
 		m.rememberOpenFailure(s, res.Release, err)
-		if !pinned && permanentSourceFailure(err) {
+		if ctx.Err() == nil && !pinned && permanentSourceFailure(err) {
 			m.markBad(res.Release.ID, "invalid source on open")
 		}
 		openErr := fmt.Errorf("open %s: %w", res.Release.Name, err)
 		if ctx.Err() == nil {
-			m.recordTimeline(s, TimelineEvent{
+			m.recordTimelineContext(ctx, s, TimelineEvent{
 				Kind:    "candidate",
 				Level:   "warn",
 				Failing: true,
-				Message: "Candidate failed: " + releaseLabel(res.Release),
+				Message: "Candidate failed: " + timelineReleaseName(res.Release),
 				Detail:  OwnerError(openErr),
 			})
 		}
@@ -1843,11 +2137,11 @@ func (m *Manager) openGeneration(ctx context.Context, s *session, res *core.Reso
 		finish(src.Close())
 		openErr := fmt.Errorf("open %s: empty media file", res.Release.Name)
 		if ctx.Err() == nil {
-			m.recordTimeline(s, TimelineEvent{
+			m.recordTimelineContext(ctx, s, TimelineEvent{
 				Kind:    "candidate",
 				Level:   "warn",
 				Failing: true,
-				Message: "Candidate failed: " + releaseLabel(res.Release),
+				Message: "Candidate failed: " + timelineReleaseName(res.Release),
 				Detail:  OwnerError(openErr),
 			})
 		}
@@ -1855,29 +2149,34 @@ func (m *Manager) openGeneration(ctx context.Context, s *session, res *core.Reso
 	}
 	g, err := m.probeGeneration(ctx, s, res, src, finish, fallback, cached...)
 	if err == nil && g != nil {
+		noteStartupPhase(ctx, "staged_health")
 		if err = m.stagedHealthGate(ctx, s, g); err != nil {
 			m.dropGeneration(g)
 			return nil, err
 		}
 	}
-	if err == nil && g != nil && !pinned && s.caps.BroadcastBitrateKbps > 0 {
+	if err == nil && g != nil && s.caps.BroadcastBitrateKbps > 0 && (!pinned || s.caps.PreloadsChannelSource()) {
 		// Resolve may only know a pack's size. Admit the selected file using
 		// its actual byte size, never the aggregate pack or an unknown size.
 		file := res.Release
 		file.Size, file.Info.FullSeason = g.src.Size(), false
-		file.Info.Stereo3D = releaseparse.StereoLayout(file, g.src.Name(), g.infoSnapshot())
-		if video := g.infoSnapshot().Video(); video != nil {
-			file.Info.Height = max(file.Info.Height, core.ResolutionTier(video.Width, video.Height))
+		info := g.infoSnapshot()
+		file.Info.Stereo3D = releaseparse.StereoLayout(file, g.src.Name(), info)
+		sourceTier := 0
+		if video := info.Video(); video != nil {
+			sourceTier = core.ResolutionTier(video.Width, video.Height)
+			file.Info.Height = max(file.Info.Height, sourceTier)
 		}
-		if !m.channelSourceAllowed(s, file) {
+		preloadDenied := s.caps.PreloadsChannelSource() && !releasepolicy.ChannelPreloadMediaAllowed(file, g.src.Name(), info, s.caps)
+		if preloadDenied || (s.caps.OpensReadyUHDChannelSource() && sourceTier != 2160) || !m.channelSourceAllowed(ctx, s, file) {
 			m.dropGeneration(g)
-			budgetErr := fmt.Errorf("%w: selected file exceeds channel delivery budget", core.ErrNotAvailable)
+			budgetErr := fmt.Errorf("%w: %w", core.ErrNotAvailable, errChannelSourceLimit)
 			if ctx.Err() == nil {
-				m.recordTimeline(s, TimelineEvent{
+				m.recordTimelineContext(ctx, s, TimelineEvent{
 					Kind:    "candidate",
 					Level:   "warn",
 					Failing: true,
-					Message: "Candidate failed: " + releaseLabel(res.Release),
+					Message: "Candidate failed: " + timelineReleaseName(res.Release),
 					Detail:  OwnerError(budgetErr),
 				})
 			}
@@ -1887,26 +2186,32 @@ func (m *Manager) openGeneration(ctx context.Context, s *session, res *core.Reso
 	if transientDatabaseOpen(err) {
 		return nil, preparingOpen(err)
 	}
+	if ctx.Err() != nil {
+		if g != nil {
+			m.dropGeneration(g)
+		}
+		return nil, ctx.Err()
+	}
 	if !errors.Is(err, errRuntimeMismatchDeferred) && !errors.Is(err, frontend.ErrVersionUnavailable) {
 		m.rememberOpenFailure(s, res.Release, err)
 	}
 	if err != nil {
 		if ctx.Err() == nil {
-			m.recordTimeline(s, TimelineEvent{
+			m.recordTimelineContext(ctx, s, TimelineEvent{
 				Kind:    "candidate",
 				Level:   "warn",
 				Failing: true,
-				Message: "Candidate failed: " + releaseLabel(res.Release),
+				Message: "Candidate failed: " + timelineReleaseName(res.Release),
 				Detail:  OwnerError(err),
 			})
 		}
 		return nil, err
 	}
 	if g != nil {
-		m.recordTimeline(s, TimelineEvent{
+		m.recordTimelineContext(ctx, s, TimelineEvent{
 			Kind:    "candidate",
 			Level:   "info",
-			Message: "Opened candidate " + releaseLabel(res.Release),
+			Message: "Opened candidate " + timelineReleaseName(res.Release),
 			Detail:  timelineOpenedDetail(g.infoSnapshot(), res.Release, g.src.Size()),
 		})
 	}
@@ -1925,10 +2230,16 @@ func confirmPlaybackOpening(ctx context.Context, src core.MediaSource) error {
 	if !ok {
 		return core.ErrNotAvailable
 	}
-	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
-	defer cancel()
+	if core.SourceProgressFrom(ctx) == nil {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+	}
 	var first [1]byte
 	n, err := reader.ReadAtContext(core.WithPlaybackProbe(ctx), first[:], 0)
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
 	if err == nil && n != len(first) {
 		return io.ErrUnexpectedEOF
 	}
@@ -1936,6 +2247,12 @@ func confirmPlaybackOpening(ctx context.Context, src core.MediaSource) error {
 }
 
 func (m *Manager) probeGeneration(ctx context.Context, s *session, res *core.Resolution, src core.MediaSource, finish func(error), fallback func(int64) core.MediaInfo, cached ...*probeCache) (*generation, error) {
+	if probeOnly, _ := ctx.Value(startupProbeOnlyKey{}).(bool); probeOnly {
+		attempt, progress, cancel := startupAttemptContext(ctx)
+		defer cancel()
+		g, err := m.probeGenerationFile(attempt, s, res, src, finish, fallback, 0, cached...)
+		return m.finishStartupAttempt(attempt, progress, s, res, g, err)
+	}
 	return m.probeGenerationFile(ctx, s, res, src, finish, fallback, 0, cached...)
 }
 
@@ -1943,6 +2260,7 @@ func (m *Manager) probeGeneration(ctx context.Context, s *session, res *core.Res
 const maxRuntimeFileRetries = 3
 
 func (m *Manager) probeGenerationFile(ctx context.Context, s *session, res *core.Resolution, src core.MediaSource, finish func(error), fallback func(int64) core.MediaInfo, fileRetry int, cached ...*probeCache) (*generation, error) {
+	noteStartupPhase(ctx, "probe")
 	inner, closeShared := unwrapShared(src)
 	// Probes, revisions and optional source interfaces must see the backend,
 	// not the refcount wrapper. Close stays on the wrapper.
@@ -1980,26 +2298,59 @@ func (m *Manager) probeGenerationFile(ctx context.Context, s *session, res *core
 	if used, _ := ctx.Value(usenetOpenKey{}).(*atomic.Bool); used != nil {
 		g.usenetUsed.Store(used.Load())
 	}
+	g.fileFailureKey = m.fileFailureKey(s, res, openedRevision)
 	g.ctx, g.cancel = context.WithCancel(m.ctx)
 	if core.IsBackgroundAnalysis(ctx) {
 		g.ctx = core.WithBackgroundAnalysis(g.ctx)
+	}
+	if core.IsUnattendedMedia(ctx) {
+		g.ctx = core.WithUnattendedMedia(g.ctx)
 	}
 	m.mu.Lock()
 	m.tokens[s.id+"/"+g.token] = g
 	m.mu.Unlock()
 
+	if !s.ident.discNavigation && !s.caps.Download && !s.caps.StaticRead {
+		if err := m.previousFileFailure(g.fileFailureKey); err != nil {
+			m.dropGeneration(g)
+			return nil, err
+		}
+	}
+
 	ctx = core.WithUsenetRead(ctx, func(context.Context) error {
 		g.usenetUsed.Store(true)
 		return nil
 	})
+	if res.Release.Protocol == core.ProtocolUsenet && !s.caps.Download && !s.caps.StaticRead {
+		if err := m.verifyStalledRanges(ctx, g); err != nil {
+			m.dropGeneration(g)
+			return nil, err
+		}
+	}
+	if headers, ok := ctx.Value(plexHeaderProbeKey{}).(*plexHeaderProbe); ok {
+		headers.started()
+	}
 	probeStarted := time.Now()
 	pctx, cancel := context.WithTimeout(ctx, m.opts.ProbeTimeout)
 	var info *core.MediaInfo
 	var perr error
 	var facts *probeCache
 	prober := "cache"
-	if len(cached) > 0 && cached[0] != nil && cached[0].releaseID == res.Release.ID && cached[0].info.Size == src.Size() &&
-		(cached[0].fileScope == "" || cached[0].fileScope == encodeFileScope(res.Release.SelectedFileScope())) && !cached[0].info.Estimated && !cached[0].info.StreamListIncomplete &&
+	storedLocalFacts := false
+	if m.deps.ArrPlaybackFacts != nil {
+		var media core.MediaInfo
+		media, storedLocalFacts = m.deps.ArrPlaybackFacts(pctx, res.Release)
+		if storedLocalFacts {
+			if media.Size != src.Size() || media.Estimated || media.Video() == nil || media.Duration <= 0 {
+				cancel()
+				m.dropGeneration(g)
+				return nil, core.ErrSourceUnavailable
+			}
+			info, prober = &media, "arr-store"
+		}
+	}
+	if info == nil && len(cached) > 0 && cached[0] != nil && cached[0].releaseID == res.Release.ID && cached[0].info.Size == src.Size() &&
+		(cached[0].fileScope == "" || cached[0].fileScope == encodeFileScope(res.Release.SelectedFileScope())) && !cached[0].info.Estimated && !cached[0].info.ExternalProbe && !cached[0].info.StreamListIncomplete &&
 		(s.caps.Protocol != "vela" || (cached[0].info.Duration > 0 && cached[0].info.HasPlayableMedia())) &&
 		(cached[0].nzbHash == "" || (len(res.NZB) > 0 && cached[0].nzbHash == nzbHash(res.NZB))) {
 		facts = cached[0]
@@ -2015,40 +2366,108 @@ func (m *Manager) probeGenerationFile(ctx context.Context, s *session, res *core
 			}
 		}
 	}
+	if info == nil && !s.isKind() && fileRetry == 0 {
+		if clean, ok := m.cachedReleaseProbeForPayload(ctx, res.Release, res.NZB, src.Size(), s.caps.Protocol); ok {
+			facts = &probeCache{releaseID: res.Release.ID, info: clean, needsAugment: true}
+			copy := facts.info
+			info = &copy
+			prober = "release-cache"
+		}
+	}
+	if rel := res.Release; !storedLocalFacts && rel.GrantedLocalFile() && m.deps.ProbeDeferredLocal != nil &&
+		!core.IsBackgroundFileProbe(ctx) && !core.IsPlaybackProbe(ctx) && !core.IsWarmExtras(ctx) &&
+		(!core.PrerollPreparation(ctx) || core.ExplicitPlay(ctx)) {
+		if media, ok := m.deps.ProbeDeferredLocal(pctx, rel); ok && info == nil {
+			if clean, valid := validCachedPlaybackProbe(media, src.Size(), s.caps.Protocol); valid {
+				facts = &probeCache{info: clean, needsAugment: true}
+				info = &facts.info
+				prober = "local-store"
+			}
+		}
+	}
+	if info == nil && s.isKind() && plexMusicKind(s) &&
+		s.offlineOriginal == nil && !s.caps.Download && !s.caps.StaticRead && !knownDisc {
+		if audio, ok := src.(interface {
+			ProbePluginFLAC(context.Context) *core.MediaInfo
+		}); ok {
+			if candidate := audio.ProbePluginFLAC(core.WithReadOrigin(pctx, "playback.probe", "FLAC header")); candidate != nil {
+				info, prober = candidate, "plugin-flac-header"
+			}
+		}
+	}
+	fullKindProbe, _ := ctx.Value(fullKindProbeKey{}).(bool)
+	if info == nil && !fullKindProbe && s.isKind() && s.caps.Protocol == "vela" &&
+		s.offlineOriginal == nil && !s.caps.Download && !knownDisc {
+		if audio, ok := src.(interface{ VerifiedPluginAudio() *core.MediaInfo }); ok {
+			if candidate := audio.VerifiedPluginAudio(); candidate != nil && candidate.Size == src.Size() {
+				candidate.PreferredAudioLanguage = s.profileAudioLanguage
+				if directPluginAudio(ctx, *candidate, res) {
+					info, prober = candidate, "plugin-audio-header"
+					g.pluginAudioHeader = true
+				}
+			}
+		}
+	}
 	if info == nil {
 		info, prober, perr = m.probeMedia(pctx, g, src, false)
 	}
+	probeErr := pctx.Err()
 	cancel()
 	probeDuration := time.Since(probeStarted)
+	if perr == nil && info != nil {
+		noteStartupAdvance(ctx)
+	}
 	m.noteLiveProbe(ctx, s.id, res, prober, perr == nil && info != nil, probeStarted, probeDuration)
 	var mi core.MediaInfo
 	switch {
+	case ctx.Err() != nil:
+		m.dropGeneration(g)
+		return nil, ctx.Err()
 	case g.sourceFailure() != nil || g.articleMissing.Load():
 		failure := g.sourceFailure()
+		if probeErr != nil {
+			failure = probeErr
+		}
 		if failure == nil {
 			failure = errSourceBroken
 		}
 		m.dropGeneration(g)
-		if !pinned && permanentSourceFailure(failure) {
+		if ctx.Err() == nil && !pinned && permanentSourceFailure(failure) {
 			m.markBad(res.Release.ID, "invalid source while probing")
 		}
 		return nil, failure
+	case isPlaybackFileFailure(perr) && !s.ident.discNavigation && !s.caps.Download && !s.caps.StaticRead:
+		if probeErr == nil && ctx.Err() == nil {
+			m.rememberFileFailure(g, perr)
+		}
+		m.dropGeneration(g)
+		if probeErr != nil {
+			return nil, probeErr
+		}
+		return nil, perr
 	case transientDatabaseOpen(perr):
 		m.dropGeneration(g)
 		return nil, preparingOpen(perr)
-	case ctx.Err() != nil:
-		m.dropGeneration(g)
-		return nil, ctx.Err()
-	case errors.Is(perr, core.ErrSourceUnavailable) || (prober == "native" && permanentSourceFailure(perr)):
+	case errors.Is(perr, core.ErrSourceUnavailable) || prober == "native" && permanentSourceFailure(perr):
 		// The native probe read the source directly, so the loopback
 		// server never saw the failure.
 		m.dropGeneration(g)
-		if !pinned && permanentSourceFailure(perr) {
+		if probeErr != nil {
+			return nil, probeErr
+		}
+		if ctx.Err() == nil && !pinned && permanentSourceFailure(perr) {
 			m.markBad(res.Release.ID, "invalid source while probing")
 		}
 		return nil, perr
+	case (res.Release.Protocol == core.ProtocolTorrent || res.Release.IsAddonHTTPStream()) &&
+		(errors.Is(perr, context.DeadlineExceeded) || errors.Is(probeErr, context.DeadlineExceeded) && (perr != nil || info == nil)):
+		m.dropGeneration(g)
+		if probeErr != nil {
+			return nil, probeErr
+		}
+		return nil, perr
 	case perr != nil || info == nil:
-		m.log.Warn("probe failed; using estimated media info", "session", s.id, "release", res.Release.Name, "err", perr)
+		m.log.WarnContext(ctx, "probe failed; using estimated media info", "session", s.id, "release", res.Release.Name, "err", perr)
 		mi = core.CloneMediaInfo(fallback(src.Size()))
 		mi.Estimated = true
 		mi.StreamListIncomplete = true
@@ -2063,7 +2482,13 @@ func (m *Manager) probeGenerationFile(ctx context.Context, s *session, res *core
 	explicit := s.exact && res.Release.ID == s.prefer && !s.ident.automaticVersion && s.caps.BroadcastBitrateKbps == 0
 	isStereo := releaseparse.IsStereo(stereo)
 	autoStereo := releaseparse.AutoStereo(stereo, s.threeDMode, s.caps)
-	if !isStereo && s.threeDMode == core.ThreeDRequire && !explicit && !pinned && !s.isKind() {
+	requiresStereo := s.threeDMode == core.ThreeDRequire && !s.isKind()
+	if s.isKind() && s.title != nil && s.title.Key.IsPluginKey() {
+		allowStereo := s.title.KindAllowStereo || res.Release.KindAllowStereo
+		autoStereo = isStereo && releaseparse.KindAutoSource(stereo, allowStereo, core.KindStereoPolicy{Client: s.caps, Mode: s.threeDMode})
+		requiresStereo = allowStereo && s.threeDMode == core.ThreeDRequire
+	}
+	if !isStereo && requiresStereo && !explicit && !pinned {
 		m.dropGeneration(g)
 		return nil, core.ErrThreeDRequired
 	}
@@ -2073,6 +2498,7 @@ func (m *Manager) probeGenerationFile(ctx context.Context, s *session, res *core
 				if payload, ok := selector.NZBWithoutStream(res.NZB); ok {
 					next := *res
 					next.NZB = payload
+					resetPlexHeaderProbe(ctx)
 					nextSource, nextFinish, err := m.openSource(ctx, s.sources, &next)
 					if err == nil || transientDatabaseOpen(err) {
 						m.dropGeneration(g)
@@ -2105,7 +2531,7 @@ func (m *Manager) probeGenerationFile(ctx context.Context, s *session, res *core
 	// failed/incomplete probe cannot supply those identities. Let the bounded
 	// candidate loop try another release, without blacklisting this one.
 	if s.caps.Protocol == "vela" && !knownDisc && (mi.Estimated || mi.Duration <= 0 || !mi.HasPlayableMedia() || len(mi.Streams) == 0) {
-		m.log.Warn("source lacks verified playback facts", "session", s.id, "release", res.Release.Name, "sourceSize", src.Size(), "releaseSize", res.Release.Size, "duration", mi.Duration, "estimated", mi.Estimated, "probeError", perr)
+		m.log.WarnContext(ctx, "source lacks verified playback facts", "session", s.id, "release", res.Release.Name, "sourceSize", src.Size(), "releaseSize", res.Release.Size, "duration", mi.Duration, "estimated", mi.Estimated, "probeError", perr)
 		m.dropGeneration(g)
 		if pinned && perr != nil {
 			return nil, fmt.Errorf("could not read the media tracks: %w", perr)
@@ -2116,10 +2542,27 @@ func (m *Manager) probeGenerationFile(ctx context.Context, s *session, res *core
 		m.dropGeneration(g)
 		return nil, frontend.ErrVersionUnavailable
 	}
-	if s.offer.Release.ID != "" && (!s.versionFallback.Allows(res.Release, mi) ||
-		(s.offer.SameTier && res.Release.ID == s.offer.Release.ID)) {
-		m.dropGeneration(g)
-		return nil, s.offer.Unavailable()
+	slotLanguage := core.VersionSlotLanguage(s.prefer)
+	if lang := slotLanguage; lang != "" && !mi.Estimated {
+		if known := releasepolicy.ProbedAudioLanguages(mi.Streams); len(known) > 0 &&
+			!slices.ContainsFunc(known, func(track string) bool {
+				return releaseparse.LanguageMatch(track, lang) != releaseparse.LanguageNoMatch
+			}) {
+			m.saveReleaseProbe(ctx, res.Release, res.NZB, mi, true)
+			if m.deps.OnVersionProbed != nil {
+				m.deps.OnVersionProbed(s.ident.key, res.Release)
+			}
+			m.dropGeneration(g)
+			return nil, core.ErrVersionLanguageMissing
+		}
+	}
+	if s.offer.Release.ID != "" {
+		allowed := s.versionFallback.Allows(res.Release, mi) ||
+			(slotLanguage != "" && s.versionFallback.AllowsUntagged(res.Release, mi))
+		if !allowed || (s.offer.SameTier && res.Release.ID == s.offer.Release.ID) {
+			m.dropGeneration(g)
+			return nil, s.offer.Unavailable()
+		}
 	}
 	if version, recovering := ctx.Value(unreadableInputRecoveryKey{}).(releasepolicy.VersionFallback); recovering && !version.Allows(res.Release, mi) {
 		m.dropGeneration(g)
@@ -2130,18 +2573,59 @@ func (m *Manager) probeGenerationFile(ctx context.Context, s *session, res *core
 	rt := runtimeTrackerFrom(ctx)
 	effTitle := m.titleWithEffectiveRuntime(s.title)
 	holdRuntimeFallback := false
+	var runtimeReason string
 	if !pinned && !mi.Estimated && !mi.DurationEstimated && mi.Duration > 0 && effTitle != nil && !knownDisc && !(s.ident.discNavigation && s.isKind()) {
-		mismatch := releaseRuntimeMismatch(effTitle, res.Release, src.Name(), mi.Duration) ||
-			(!res.Release.GrantedLocalFile() && m.namesakeRequest(ctx, effTitle) && effTitle.Type != core.TypeEpisode &&
-				namesakeDurationMismatch(effTitle.Runtime, mi.Duration))
+		implicitPair := implicitDoubleEpisode(s.title, res.Release, src.Name(), mi.Duration)
+		slotMismatch := implicitPair && m.broadcastSlotMismatch(ctx, s.title, res, src.Name())
+		mismatch := releaseRuntimeMismatch(effTitle, res.Release, src.Name(), mi.Duration, slotMismatch) ||
+			(!res.Release.GrantedLocalFile() && effTitle.Type == core.TypeMovie && m.namesakeRequest(ctx, effTitle) &&
+				!movieRuntimeVariesByEdition(res.Release) && namesakeDurationMismatch(effTitle.Runtime, mi.Duration))
+		runtimeAllowed := mismatch && m.runtimeReleaseAllowed(ctx, s.title.Key, res.Release.ID)
+		if runtimeAllowed {
+			mismatch, slotMismatch = false, false
+		}
+		tentative, _ := ctx.Value(tentativeStartupProbeKey{}).(bool)
+		singleEpisode := effTitle.Type == core.TypeEpisode && effTitle.KindLevel == "" &&
+			!namesakeTitleConflict(effTitle, res.Release) && episodeRuntimeCandidate(res.Release, src.Name())
+		if singleEpisode && !slotMismatch && !runtimeAllowed {
+			if mismatch && facts != nil && facts.consensusExpected == effTitle.Runtime &&
+				durationsAgree(facts.consensusRuntime, mi.Duration) {
+				mismatch = false
+				if !tentative {
+					m.recordConsensusRuntime(ctx, s.title, facts.consensusRuntime, true)
+				}
+			}
+			// The show's observed episode lengths can corroborate a longer
+			// cut, but cannot excuse a sample or other severe shortfall.
+			if !durationsAgree(effTitle.Runtime, mi.Duration) && !shortEpisodeRuntime(effTitle, mi.Duration) &&
+				mi.Duration >= 5*time.Minute && m.siblingEpisodeRuntime(effTitle, mi.Duration) {
+				mismatch = false
+				if !tentative && !implicitPair && effTitle.Runtime != mi.Duration.Round(time.Second) {
+					m.recordConsensusRuntime(ctx, s.title, mi.Duration, false)
+				}
+			}
+			if !mismatch && !tentative {
+				m.observeEpisodeRuntime(effTitle, mi.Duration)
+			}
+		}
+		runtimeRelease := res.Release
+		if mismatch {
+			expected := expectedReleaseRuntime(effTitle, res.Release, src.Name())
+			if slotMismatch {
+				expected = s.title.Runtime
+			}
+			runtimeReason = runtimeMismatchReason(mi.Duration, expected)
+			runtimeRelease.RuntimeRejection = runtimeReason
+		}
 		if mismatch && fileRetry < maxRuntimeFileRetries && res.Release.Protocol == core.ProtocolUsenet {
 			if selector, ok := src.(interface{ NZBWithoutStream([]byte) ([]byte, bool) }); ok {
 				if payload, ok := selector.NZBWithoutStream(res.NZB); ok {
 					next := *res
 					next.NZB = payload
-					m.log.Info("trying next file in NZB", "session", s.id, "release", res.Release.Name,
+					m.log.InfoContext(ctx, "trying next file in NZB", "session", s.id, "release", res.Release.Name,
 						"reason", "runtime doesn't match this title", "file", src.Name(), "file_size", src.Size(),
 						"probed", mi.Duration, "catalogue", effTitle.Runtime)
+					resetPlexHeaderProbe(ctx)
 					nextSource, nextFinish, err := m.openSource(ctx, s.sources, &next)
 					if err == nil {
 						m.dropGeneration(g)
@@ -2155,58 +2639,73 @@ func (m *Manager) probeGenerationFile(ctx context.Context, s *session, res *core
 			}
 		}
 
-		tentative, _ := ctx.Value(tentativeStartupProbeKey{}).(bool)
 		if tentative && mismatch {
 			// This optional race already has a playable primary. A late
 			// loser cannot add a held fallback or reject the title's cut.
 			m.dropGeneration(g)
-			return nil, fmt.Errorf("probe %s: %w: alternate runtime differs from this title", res.Release.Name, errRuntimeMismatchDeferred)
+			return nil, &runtimeMismatchError{reason: runtimeReason, cause: errRuntimeMismatchDeferred}
+		}
+		if slotMismatch {
+			// Matching lengths across these releases cannot corroborate the
+			// episode identity when they use the same broadcast numbering.
+			m.dropGeneration(g)
+			if err := m.rejectRuntimeRelease(ctx, s, runtimeRelease); err != nil {
+				return nil, fmt.Errorf("remember runtime rejection: %w", err)
+			}
+			return nil, &runtimeMismatchError{reason: runtimeReason, cause: core.ErrReleaseRejected}
 		}
 		if !mismatch {
-			if rt != nil && !tentative {
-				rt.observeMatch(res.Release, mi.Duration)
+			if rt != nil && !tentative && !runtimeAllowed && (effTitle.Type != core.TypeEpisode || singleEpisode ||
+				(!implicitPair && durationsAgree(effTitle.Runtime, mi.Duration) && episodeRuntimeMatchInPack(effTitle, res.Release, src.Name()))) {
+				rt.observeMatch()
 			}
 		} else if rt != nil {
-			decision, consensusDur, disagree := rt.observeMismatch(res.Release, mi.Duration, runtimeConsensusEligible(effTitle, res.Release, src.Name(), mi.Duration))
+			eligible := runtimeConsensusEligible(effTitle, res.Release, src.Name(), mi.Duration)
+			if eligible {
+				runtimeRelease.RuntimeRejectionDuration = mi.Duration
+			}
+			decision, consensusDur, disagree := rt.observeMismatch(runtimeRelease, mi.Duration, eligible, shortEpisodeRuntime(effTitle, mi.Duration))
 			switch decision {
 			case runtimeAcceptLive:
-				m.recordConsensusRuntime(ctx, s.title, consensusDur)
+				m.recordConsensusRuntime(ctx, s.title, consensusDur, true)
 				for _, r := range disagree {
 					if err := m.rejectRuntimeRelease(ctx, s, r); err != nil {
 						m.log.Debug("persist runtime rejection failed", "key", s.title.Key, "release", r.ID, "err", err)
 					}
-					m.rememberOpenFailure(s, r, core.ErrReleaseRejected)
 					rt.rejected(r)
 				}
-				m.log.Info("probed runtime consensus overrides catalogue runtime",
+				m.log.InfoContext(ctx, "probed runtime consensus overrides catalogue runtime",
 					"session", s.id, "release", res.Release.Name, "consensus", consensusDur, "catalogue", effTitle.Runtime)
 			case runtimeHoldFallback:
 				holdRuntimeFallback = true
 			case runtimeDefer:
 				m.dropGeneration(g)
-				m.log.Info("trying next candidate", "session", s.id, "release", res.Release.Name, "reason", "runtime doesn't match this title",
+				m.log.InfoContext(ctx, "trying next candidate", "session", s.id, "release", res.Release.Name, "reason", "runtime doesn't match this title",
 					"file", src.Name(), "file_size", src.Size(),
 					"probed", mi.Duration, "catalogue", effTitle.Runtime)
-				return nil, fmt.Errorf("probe %s: %w: runtime doesn't match this title", res.Release.Name, errRuntimeMismatchDeferred)
+				return nil, &runtimeMismatchError{reason: runtimeReason, cause: errRuntimeMismatchDeferred}
 			default:
 				m.dropGeneration(g)
-				if err := m.rejectRuntimeRelease(ctx, s, res.Release); err != nil {
+				if err := m.rejectRuntimeRelease(ctx, s, runtimeRelease); err != nil {
 					return nil, fmt.Errorf("remember runtime rejection: %w", err)
 				}
-				m.log.Info("trying next candidate", "session", s.id, "release", res.Release.Name, "reason", "runtime doesn't match this title",
+				m.log.InfoContext(ctx, "trying next candidate", "session", s.id, "release", res.Release.Name, "reason", "runtime doesn't match this title",
 					"file", src.Name(), "file_size", src.Size(),
 					"probed", mi.Duration, "catalogue", effTitle.Runtime)
-				return nil, fmt.Errorf("probe %s: %w: runtime doesn't match this title", res.Release.Name, core.ErrReleaseRejected)
+				return nil, &runtimeMismatchError{reason: runtimeReason, cause: core.ErrReleaseRejected}
 			}
 		} else {
 			m.dropGeneration(g)
-			if err := m.rejectRuntimeRelease(ctx, s, res.Release); err != nil {
+			if effTitle.Type == core.TypeEpisode && runtimeConsensusEligible(effTitle, res.Release, src.Name(), mi.Duration) {
+				return nil, &runtimeMismatchError{reason: runtimeReason, cause: errRuntimeMismatchDeferred}
+			}
+			if err := m.rejectRuntimeRelease(ctx, s, runtimeRelease); err != nil {
 				return nil, fmt.Errorf("remember runtime rejection: %w", err)
 			}
-			m.log.Info("trying next candidate", "session", s.id, "release", res.Release.Name, "reason", "runtime doesn't match this title",
+			m.log.InfoContext(ctx, "trying next candidate", "session", s.id, "release", res.Release.Name, "reason", "runtime doesn't match this title",
 				"file", src.Name(), "file_size", src.Size(),
 				"probed", mi.Duration, "catalogue", effTitle.Runtime)
-			return nil, fmt.Errorf("probe %s: %w: runtime doesn't match this title", res.Release.Name, core.ErrReleaseRejected)
+			return nil, &runtimeMismatchError{reason: runtimeReason, cause: core.ErrReleaseRejected}
 		}
 	}
 	if size := src.Size(); size > 0 {
@@ -2226,10 +2725,15 @@ func (m *Manager) probeGenerationFile(ctx context.Context, s *session, res *core
 	// rebuilt from the persisted probe had their per-viewer sidecars
 	// stripped before they reached disk, so they augment again.
 	augmentStarted := time.Now()
+	noteStartupPhase(ctx, "source_metadata")
 	if s.offlineOriginal == nil && (facts == nil || facts.needsAugment) && m.deps.AugmentMedia != nil {
 		m.deps.AugmentMedia(ctx, s.title, &s.user, res, src, &mi)
 	}
-	m.log.Debug("media preparation completed", "session", s.id, "release", res.Release.ID,
+	if err := ctx.Err(); err != nil {
+		m.dropGeneration(g)
+		return nil, err
+	}
+	m.log.DebugContext(ctx, "media preparation completed", "session", s.id, "release", res.Release.ID,
 		"probe", probeDuration, "probeCached", facts != nil, "prober", prober, "estimated", mi.Estimated,
 		"augment", time.Since(augmentStarted))
 	var points []IndexPoint
@@ -2245,13 +2749,22 @@ func (m *Manager) probeGenerationFile(ctx context.Context, s *session, res *core
 		points = indexPointsOf(mi.Keyframes)
 		pointsSource = mi.KeyframesSource
 	}
+	if len(points) == 0 && !mi.Estimated && mi.Duration > 0 && fileRetry == 0 {
+		if cachedPts, cachedSrc, ok := m.cachedReleaseIndexForPayload(ctx, s.isKind(), s.ident.key, res.Release, res.NZB, src.Size()); ok {
+			points = cachedPts
+			pointsSource = cachedSrc
+		} else if earlyPoints, earlySource := earlyWarmsFrom(ctx).indexPoints(res.Release.ID, src.Size(), src.Name()); len(earlyPoints) > 0 {
+			points = earlyPoints
+			pointsSource = earlySource
+		}
+	}
 	mi.Keyframes = keyframesOf(points)
 	if len(mi.Keyframes) > 0 {
 		mi.KeyframesSource = pointsSource
 	} else {
 		mi.KeyframesSource = ""
 	}
-	needIndex := len(points) == 0 && !mi.Estimated && mi.Duration > 0
+	needIndex := !g.pluginAudioHeader && len(points) == 0 && !mi.Estimated && mi.Duration > 0
 	// A historical open observation is never fresh authorization. Validation
 	// belongs to source opening/probing, outside manager/session locks; a path
 	// replacement or unsupported identity leaves all source facts unknown.
@@ -2278,17 +2791,22 @@ func (m *Manager) probeGenerationFile(ctx context.Context, s *session, res *core
 	setPlaybackRate(src, mi, points)
 	g.mu.Lock()
 	g.needIndex = needIndex
-	g.needTrackProbe = s.caps.Protocol == "plex" && mi.StreamListIncomplete && s.offlineOriginal == nil
+	if fileRetry == 0 && needIndex {
+		g.earlyIndexes = earlyWarmsFrom(ctx)
+	}
+	g.arrStoredMedia = storedLocalFacts
+	g.needTrackProbe = !storedLocalFacts && s.caps.Protocol == "plex" && mi.StreamListIncomplete && s.offlineOriginal == nil
 	g.needTrailer = prober == "native" || (facts != nil && facts.needsAugment)
+	g.needOpeningWarm = shouldWarmOpening(ctx, s.caps)
 	g.mu.Unlock()
 	if holdRuntimeFallback {
 		if !rt.tryStashFallback(g, res, mi.Duration) {
 			m.dropGeneration(g)
 		}
-		m.log.Info("trying next candidate", "session", s.id, "release", res.Release.Name, "reason", "runtime doesn't match this title",
+		m.log.InfoContext(ctx, "trying next candidate", "session", s.id, "release", res.Release.Name, "reason", "runtime doesn't match this title",
 			"file", src.Name(), "file_size", src.Size(),
 			"probed", mi.Duration, "catalogue", effTitle.Runtime)
-		return nil, fmt.Errorf("probe %s: %w: runtime doesn't match this title", res.Release.Name, errRuntimeMismatchDeferred)
+		return nil, &runtimeMismatchError{reason: runtimeReason, cause: errRuntimeMismatchDeferred}
 	}
 	if !generationFillsDeferred(ctx) {
 		m.startGenerationFills(g.ctx, g)
@@ -2304,19 +2822,24 @@ func (m *Manager) startGenerationFills(ctx context.Context, g *generation) {
 		return
 	}
 	g.mu.Lock()
-	needIndex, needTrailer, needTrackProbe := g.needIndex, g.needTrailer, g.needTrackProbe
-	g.needIndex, g.needTrailer, g.needTrackProbe = false, false, false
+	needIndex, needTrailer, needTrackProbe, needOpeningWarm := g.needIndex, g.needTrailer, g.needTrackProbe, g.needOpeningWarm
+	g.needIndex, g.needTrailer, g.needTrackProbe, g.needOpeningWarm = false, false, false, false
+	g.indexFillStarted = g.indexFillStarted || needIndex
+	indexFillStarted := g.indexFillStarted
 	g.mu.Unlock()
 	if !core.IsWarmExtras(ctx) && g.res != nil && g.res.DeferredPlaybackHealth && !g.res.HealthVerified {
 		if checker, ok := m.deps.Resolver.(deferredPlaybackHealthChecker); ok {
 			g.deferredHealth.Do(func() { checker.CheckDeferredPlaybackHealth(g.res) })
 		}
 	}
+	if src, ok := g.src.(interface{ StartDeferredTailPrefetch() }); ok {
+		src.StartDeferredTailPrefetch()
+	}
 	if needIndex {
 		// Play never waits for the container index: publish now and fill
 		// TimeMap.Points / MediaInfo.Keyframes in the background.
 		m.startIndexFill(ctx, g)
-	} else {
+	} else if !indexFillStarted {
 		g.markIndexReady()
 	}
 	if needTrackProbe {
@@ -2326,6 +2849,13 @@ func (m *Manager) startGenerationFills(ctx context.Context, g *generation) {
 		// Persisted facts predate any tail fill; it only fills facts
 		// that are still unknown, so a running decision never changes.
 		m.startTrailerFill(ctx, g)
+	}
+	if !core.IsWarmExtras(ctx) && g.sess != nil && g.sess.offlineOriginal == nil &&
+		g.src != nil && g.src.Size() > openingWarmMinFileSize &&
+		(needOpeningWarm || shouldWarmOpening(ctx, g.sess.caps)) &&
+		!g.sess.caps.Download && !g.sess.caps.OriginalDownload &&
+		g.sess.caps.BroadcastBitrateKbps == 0 && !g.sess.ident.discNavigation {
+		m.warmGenerationOpening(g)
 	}
 }
 
@@ -2356,6 +2886,7 @@ func (m *Manager) probeMedia(ctx context.Context, g *generation, src core.MediaS
 		src = warmFillSource(ctx, g)
 	}
 	addon := g.res != nil && g.res.Release.IsAddonHTTPStream()
+	remoteHTTP := addon || g.res != nil && g.res.Release.Protocol == core.ProtocolTorrent
 	debridMKV := false
 	if g.res != nil && g.res.Release.Protocol == core.ProtocolTorrent && debrid.IsPayload(g.res.NZB) &&
 		m.deps.NativeTrailer != nil && !core.IsBackgroundAnalysis(ctx) {
@@ -2363,11 +2894,13 @@ func (m *Manager) probeMedia(ctx context.Context, g *generation, src core.MediaS
 		debridMKV = strings.HasSuffix(name, ".mkv") || strings.HasSuffix(name, ".webm")
 	}
 	if addon || debridMKV {
+		noteStartupPhase(ctx, "container_headers")
 		// Publish duration and tracks before optional trailer statistics. The
 		// adopted generation still loads its seek index and trailer facts.
 		started := time.Now()
 		probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 		info, err := transcode.ProbeHeader(core.WithReadOrigin(probeCtx, "playback.probe", "container headers"), src, src.Size(), transcode.DefaultHeaderProbeBudget)
+		headerErr := probeCtx.Err()
 		cancel()
 		m.log.DebugContext(ctx, "playback header probe", "release", g.releaseID(), "took", time.Since(started), "ok", err == nil)
 		if err == nil && (addon || info != nil && info.Duration > 0) {
@@ -2376,24 +2909,41 @@ func (m *Manager) probeMedia(ctx context.Context, g *generation, src core.MediaS
 			}
 			return applyAuthoredDuration(info), "native", nil
 		}
-		if ctx.Err() != nil || permanentSourceFailure(err) || errors.Is(err, core.ErrSourceUnavailable) {
+		if ctx.Err() != nil || permanentSourceFailure(err) || errors.Is(err, core.ErrSourceUnavailable) ||
+			headerErr == nil && errors.Is(err, context.DeadlineExceeded) {
 			return nil, "native", err
 		}
 	}
 	if m.deps.NativeProbe != nil {
+		noteStartupPhase(ctx, "native_probe")
 		started := time.Now()
-		info, err := m.deps.NativeProbe(core.WithReadOrigin(ctx, "playback.probe", "container facts"), src)
+		probeCtx := core.WithReadOrigin(ctx, "playback.probe", "container facts")
+		var info *core.MediaInfo
+		var err error
+		if g.res != nil && debrid.IsPayload(g.res.NZB) && debrid.IsMP4Name(src.Name()) {
+			info = earlyWarmsFrom(ctx).remoteMP4Probe(probeCtx, g.res, src)
+			if info == nil {
+				if err = probeCtx.Err(); err != nil {
+					return nil, "native", err
+				}
+				info, err = m.probeRemoteMP4(probeCtx, src)
+			}
+		} else {
+			info, err = m.deps.NativeProbe(probeCtx, src)
+		}
 		if err == nil && info != nil {
 			if m.opts.VerifyNativeProbe && g.res != nil {
 				m.startProbeVerify(g.sess.sources, g.res, *info)
 			}
 			return applyAuthoredDuration(info), "native", nil
 		}
-		if ctx.Err() != nil || permanentSourceFailure(err) || errors.Is(err, core.ErrSourceUnavailable) {
+		if ctx.Err() != nil || permanentSourceFailure(err) || errors.Is(err, core.ErrSourceUnavailable) ||
+			remoteHTTP && errors.Is(err, context.DeadlineExceeded) {
 			return nil, "native", err
 		}
 		m.log.Debug("native probe deferred to ffprobe", "release", g.releaseID(), "took", time.Since(started), "err", err)
 	}
+	noteStartupPhase(ctx, "ffprobe")
 	input := m.urlFor(g) + "?probe=1"
 	if background {
 		input += "&background=1"
@@ -2409,7 +2959,28 @@ func (m *Manager) probeMedia(ctx context.Context, g *generation, src core.MediaS
 			tracks = m.startMatroskaTrackRead(trackCtx, g, src)
 		}
 	}
+	if progress := core.SourceProgressFrom(ctx); progress != nil {
+		g.startupProbeProgress.Store(progress)
+		defer g.startupProbeProgress.Store(nil)
+	}
+	if !background && g.res != nil && g.sess.caps.Protocol == "plex" && !g.res.Release.GrantedLocalFile() {
+		switch containerFromName(src.Name()) {
+		case "mkv", "webm":
+			ctx = transcode.WithRemoteMatroskaProbe(ctx, g.res.Release.Info.DolbyVision)
+		}
+	}
+	reads := &probeRangeReads{}
+	countReads := g.probeRangeReads.CompareAndSwap(nil, reads)
+	if countReads {
+		defer g.probeRangeReads.CompareAndSwap(reads, nil)
+	}
+	started := time.Now()
 	info, err := m.deps.Transcoder.Probe(ctx, input)
+	if countReads {
+		m.log.DebugContext(ctx, "ffprobe source reads", "session", g.sess.id, "release", g.releaseID(),
+			"ranges", reads.ranges.Load(), "source_reads", reads.reads.Load(), "source_bytes", reads.bytes.Load(),
+			"ffprobe_ms", time.Since(started).Milliseconds())
+	}
 	info = applyAuthoredDuration(info)
 	if err == nil && m.deps.ReadMatroskaTracks != nil && transcode.NeedsMatroskaSubtitleTracks(info) {
 		if tracks == nil && trackCtx != nil {
@@ -2417,6 +2988,19 @@ func (m *Manager) probeMedia(ctx context.Context, g *generation, src core.MediaS
 			tracks = m.startMatroskaTrackRead(trackCtx, g, src)
 		}
 		transcode.CompleteMatroskaSubtitleTracks(info, awaitMatroskaTracks(ctx, tracks))
+	} else if err == nil && tracks != nil && info != nil && info.Container == "mkv" && !info.Estimated &&
+		slices.ContainsFunc(info.Streams, func(st core.StreamInfo) bool {
+			return st.Type == "audio" && !st.External && st.Language == ""
+		}) {
+		// FFprobe can list the subtitles but miss a BCP 47 audio tag.
+		// A missing optional header must not invalidate a complete probe.
+		if header := awaitMatroskaTracks(ctx, tracks); len(header) > 0 {
+			supplemented := *info
+			transcode.CompleteMatroskaSubtitleTracks(&supplemented, header)
+			if !supplemented.StreamListIncomplete {
+				info = &supplemented
+			}
+		}
 	}
 	return info, "ffprobe", err
 }
@@ -2505,7 +3089,7 @@ func (m *Manager) ProbeChapters(ctx context.Context, id, expectedRevision string
 		return nil, false
 	}
 	info := g.infoSnapshot()
-	if !info.ChaptersProbed && info.Container == "mkv" && !info.Estimated {
+	if !g.arrStoredMedia && !info.ChaptersProbed && info.Container == "mkv" && !info.Estimated {
 		readCtx, cancel := context.WithTimeout(ctx, 750*time.Millisecond)
 		m.deps.NativeTrailer(core.WithReadOrigin(readCtx, "playback.trailer", "requested chapters"), g.src, &info)
 		cancel()
@@ -2635,7 +3219,15 @@ func (m *Manager) startIndexFill(parent context.Context, g *generation) {
 	g.fills.Add(1)
 	m.wg.Add(1)
 	m.mu.Unlock()
+	var early *earlyWarm
+	if g.res != nil {
+		early = g.earlyIndexes.retainIndex(g.res.Release.ID, g.res.NZB)
+	}
+	g.earlyIndexes = nil
 	go func() {
+		if early != nil {
+			defer early.cancel()
+		}
 		// Release can block in a backend Close. Leave the manager wait group
 		// first so shutdown is not pinned behind that Close.
 		defer g.release()
@@ -2648,7 +3240,33 @@ func (m *Manager) startIndexFill(parent context.Context, g *generation) {
 			return
 		}
 		started := time.Now()
-		points, source, err := containerIndexWithSourceErr(core.WithReadOrigin(ctx, "playback.index", "container keyframes"), warmFillSource(ctx, g), g.src.Size())
+		var points []IndexPoint
+		var source core.KeyframeIndexSource
+		var err error
+		if early != nil {
+			// Debrid shares its range cache with the early opener. Let the
+			// selected generation request the same bytes at metadata
+			// priority immediately, without spending its startup window
+			// waiting for the speculative parser to finish.
+			if g.res != nil && debrid.IsPayload(g.res.NZB) {
+				points, source = early.completedIndex(g.src.Size(), g.src.Name())
+			} else {
+				join := time.NewTimer(androidAdmissionIndexWait)
+				select {
+				case <-join.C:
+					early.cancel()
+				case <-early.indexDone:
+					points, source = early.completedIndex(g.src.Size(), g.src.Name())
+				case <-ctx.Done():
+					join.Stop()
+					return
+				}
+				join.Stop()
+			}
+		}
+		if len(points) == 0 {
+			points, source, err = containerIndexWithSourceErr(core.WithReadOrigin(ctx, "playback.index", "container keyframes"), warmFillSource(ctx, g), g.src.Size())
+		}
 		indexTime := time.Since(started)
 		if ctx.Err() != nil {
 			return
@@ -2669,6 +3287,13 @@ func (m *Manager) startIndexFill(parent context.Context, g *generation) {
 		}
 		s.mu.Unlock()
 		g.markIndexReady()
+		if g.res != nil {
+			saveParent := m.ctx
+			if core.IsWarmExtras(parent) {
+				saveParent = parent
+			}
+			m.saveReleaseIndex(saveParent, s.isKind(), s.ident.key, g.res.Release, g.res.NZB, g.src.Size(), points, source, true)
+		}
 		if m.resume != nil && g.res != nil && len(g.res.NZB) > 0 {
 			m.resume.noteLiveIndex(s.ident.userID, s.ident.key, g.res.Release, g.res.NZB, g.src.Size(), points, source)
 			saveParent := m.ctx
@@ -2709,6 +3334,12 @@ func (m *Manager) forgetUnreadable(s *session, g *generation, reason string) {
 	if g == nil || g.res == nil || g.releaseID() == "" || s.isKind() || !g.badReadMarked.CompareAndSwap(false, true) {
 		return
 	}
+	cause := g.sourceFailure()
+	if cause == nil {
+		cause = core.ErrReleaseRejected
+	}
+	m.recordVaultPlaybackHealth(g, cause)
+
 	if m.ownerChoiceCovers(s, g.releaseID()) {
 		cause := g.sourceFailure()
 		if cause == nil {
@@ -2759,30 +3390,86 @@ func (m *Manager) FailoverInput(ctx context.Context, sessionID, inputURL string,
 	if g == nil || m.urlFor(g) != inputURL {
 		return nil // another reader already recovered this input
 	}
-	_, err := m.failoverWith(ctx, s, g, at, failoverOpts{reason: "encoder input failed", stopOnFailure: true, inputFailure: true})
+	fo := failoverOpts{reason: "encoder input failed", stopOnFailure: true, inputFailure: true, preserveBuffer: true}
+	if reason := g.filePlaybackFailure.Load(); reason != nil {
+		fo.reason, fo.fileRecovery = *reason, true
+	}
+	if reason := g.loopbackFailure.Load(); reason != nil {
+		fo.reason = *reason
+	}
+	_, err := m.failoverWith(ctx, s, g, at, fo)
+	if errors.Is(err, errRequireRemux) {
+		return nil
+	}
 	return err
+}
+
+// NoteEncoderInputFailure records the cause against the play that owned this
+// input, before recovery can retire it or change the selected release.
+func (m *Manager) NoteEncoderInputFailure(sessionID, inputURL string, failure error) {
+	s := m.lookup(sessionID)
+	if s == nil || failure == nil {
+		return
+	}
+	g := s.current()
+	if g == nil || m.urlFor(g) != inputURL {
+		return
+	}
+	m.rememberFileFailure(g, failure)
+	m.recordEncoderFailure(g, OwnerError(failure), false)
+}
+
+func (m *Manager) recordEncoderFailure(g *generation, reason string, loopback bool) {
+	s := g.sess
+	s.mu.Lock()
+	if s.closed || s.cur != g || s.caps.NoPlaybackTelemetry {
+		s.mu.Unlock()
+		return
+	}
+	if loopback {
+		g.loopbackFailure.Store(&reason)
+	} else if primary := g.loopbackFailure.Load(); primary != nil {
+		reason = *primary
+	}
+	changed := s.inputFailureReason != reason
+	s.inputFailureReason = reason
+	s.mu.Unlock()
+	if !changed {
+		return
+	}
+	m.recordTimeline(s, TimelineEvent{
+		Kind: "error", Level: "warn", Failing: true,
+		Message: "Playback failed", Detail: reason,
+	})
+	// This can run while the encoder is waiting for the HTTP response.
+	// Emit the source snapshot without querying the encoder here.
+	m.emitEvent("input_failure", s, nil)
 }
 
 // failoverOpts controls candidate selection and recovery behavior. Permanent
 // source failures are marked bad independently of these options.
 type failoverOpts struct {
-	ownerBlocked   bool
-	encoder        bool        // encoder shortage: only accept a video-copy candidate
-	stillNeeded    func() bool // speculative recovery rechecks before publishing a swap
-	quietFailure   bool
-	preserveBuffer bool
-	reason         string
-	down           bool
-	repeatedStalls bool
-	sourceBps      float64 // sustainable throughput of the current source
-	sourceMeasured bool
-	sourceStarved  bool // sustained slow delivery with no buffered media
-	startup        bool
-	stopOnFailure  bool
-	inputFailure   bool // recovery of an encoder input, by the reader or the encoder
-	missingArticle bool // a direct read reached a confirmed gap
-	repairDeadline bool // repair forecast predicts a gap the viewer will reach
-	strictDirect   bool // a different release needs a new direct-play decision
+	ownerBlocked    bool
+	encoder         bool        // encoder shortage: only accept a video-copy candidate
+	stillNeeded     func() bool // speculative recovery rechecks before publishing a swap
+	quietFailure    bool
+	preserveBuffer  bool
+	reason          string
+	down            bool
+	repeatedStalls  bool
+	sourceBps       float64 // sustainable throughput of the current source
+	sourceMeasured  bool
+	clientLimitKbps int
+	slowSource      bool // measured input shortage, independent of the client link
+	hardStall       bool // a sustained blocked read with no source progress
+	sourceStarved   bool // sustained slow delivery with no buffered media
+	startup         bool
+	stopOnFailure   bool
+	fileRecovery    bool // a deterministic copy failure must walk the ranked candidates
+	inputFailure    bool // recovery of an encoder input, by the reader or the encoder
+	missingArticle  bool // a direct read reached a confirmed gap
+	repairDeadline  bool // repair forecast predicts a gap the viewer will reach
+	strictDirect    bool // a different release needs a new direct-play decision
 	// stallRecovery: the trigger is a stalled media host, not bad data.
 	// When every alternate fails fast, the session may continue its
 	// original release once instead of handing off over the same edge.
@@ -2825,6 +3512,9 @@ func (s *session) takeStallContinue(cur *generation) bool {
 // observed the same failing generation share one swap: the first does the
 // work and the others return the generation it installed.
 func (m *Manager) failoverWith(ctx context.Context, s *session, observed *generation, at time.Duration, fo failoverOpts) (result *generation, retErr error) {
+	if s.trials != nil {
+		ctx = s.trials.Context(ctx)
+	}
 	ctx, cancel := context.WithCancel(releasehealth.WithPlayback(ctx))
 	defer cancel()
 	if s.stopCtx != nil {
@@ -2851,6 +3541,8 @@ func (m *Manager) failoverWith(ctx context.Context, s *session, observed *genera
 
 	s.mu.Lock()
 	cur, closed, failovers := s.cur, s.closed, s.failovers
+	deliveryDecision := s.deliveryDecision
+	deliveryVideoCopy := s.decisionVideoCopy
 	ctx = core.WithOnDemandPlay(ctx, s.addonPlay)
 	// A release that is provably unreadable (corrupt or missing data) can
 	// never deliver this session, wherever its selection came from.
@@ -2870,9 +3562,13 @@ func (m *Manager) failoverWith(ctx context.Context, s *session, observed *genera
 	if !fo.startup && !beforePicture {
 		ctx = core.WithDebridActiveRecovery(ctx)
 	}
-	replaceable := fo.ownerBlocked || s.replaceableLocked(unreadable || fo.repeatedStalls || fo.startup || (fo.sourceStarved && beforePicture))
-	picked := s.binding == core.SourceBindingExplicit
-	canSwapPick := picked && s.sourcePins == 0 && s.originalRevision == "" && !s.isKind()
+	rememberedSlow := fo.slowSource && s.binding == core.SourceBindingRemembered
+	replaceable := fo.ownerBlocked || s.replaceableLocked(unreadable || fo.fileRecovery || fo.repeatedStalls || fo.startup || fo.hardStall || rememberedSlow || (fo.sourceStarved && beforePicture))
+	picked := s.binding == core.SourceBindingExplicit ||
+		fo.hardStall && s.exact && s.binding != core.SourceBindingAuto && s.binding != core.SourceBindingRemembered
+	revisionPinned := s.sourcePins > 0
+	canSwapPick := picked && !revisionPinned && s.originalRevision == "" && !s.isKind()
+	canRecoverStall := fo.hardStall && s.originalRevision == "" && !s.isKind()
 	// Keep the existing candidate order and parallel search for transport
 	// streams. Publication applies the same restart requirement to every file.
 	direct := fo.strictDirect || (s.decision == core.DecisionDirectPlay && !isTransportStream(s.container, s.name))
@@ -2936,15 +3632,37 @@ func (m *Manager) failoverWith(ctx context.Context, s *session, observed *genera
 	if unreadable {
 		m.forgetUnreadable(s, cur, fo.reason)
 	}
+	if direct && fo.clientLimitKbps > 0 {
+		if m.restartDirectAtBitrate(s, cur, at, fo.clientLimitKbps, core.ClientLinkQualityPrefix) {
+			return cur, errRequireRemux
+		}
+		return cur, nil
+	}
 	if strictPin {
 		if unreadable {
 			return nil, pinnedOpenError(cur.res.Release, sourceErr)
 		}
 		return nil, fmt.Errorf("%w: pinned release is still selected", core.ErrNotAvailable)
 	}
-	if deadInput {
+	var pinnedTracks interface {
+		core.HLSSession
+		CheckStalledInputTracks(core.MediaInfo) error
+	}
+	if canRecoverStall && revisionPinned && m.deps.HLSLookup != nil {
+		if hls, ok := m.deps.HLSLookup(s.id); ok {
+			pinnedTracks, _ = hls.(interface {
+				core.HLSSession
+				CheckStalledInputTracks(core.MediaInfo) error
+			})
+			if pinnedTracks != nil {
+				replaceable = !picked
+				direct = false
+			}
+		}
+	}
+	if deadInput || canRecoverStall {
 		var version releasepolicy.VersionFallback
-		if canSwapPick && m.startupHasOutput(s) {
+		if (canSwapPick || picked && pinnedTracks != nil) && m.startupHasOutput(s) {
 			if hls, ok := m.deps.HLSLookup(s.id); ok && hls != nil {
 				replaceable = true
 				direct = false
@@ -2959,13 +3677,17 @@ func (m *Manager) failoverWith(ctx context.Context, s *session, observed *genera
 		}
 		ctx = context.WithValue(ctx, unreadableInputRecoveryKey{}, version)
 	}
+	if fo.hardStall && direct && !s.canRestartDirectPlay() {
+		return cur, nil
+	}
+	refused := m.recordProviderRefusal(ctx, s, sourceErr)
 	if !replaceable {
 		if fo.stopOnFailure && !fo.startup && m.trySkipDamagedSegment(ctx, s, cur, at) {
 			return cur, nil
 		}
 		if unreadable {
 			if !deadInput {
-				m.recordTimeline(s, TimelineEvent{
+				m.recordTimelineContext(ctx, s, TimelineEvent{
 					Kind:    "error",
 					Level:   "error",
 					Failing: true,
@@ -2977,11 +3699,14 @@ func (m *Manager) failoverWith(ctx context.Context, s *session, observed *genera
 		}
 		return nil, fmt.Errorf("%w: selected release cannot be replaced", core.ErrNotAvailable)
 	}
-	if failovers >= m.opts.MaxFailovers && !fo.ownerBlocked {
+	if failovers >= m.opts.MaxFailovers && !fo.ownerBlocked && !fo.fileRecovery {
 		if fo.stopOnFailure && !fo.startup && m.trySkipDamagedSegment(ctx, s, cur, at) {
 			return cur, nil
 		}
 		return nil, fmt.Errorf("%w: session %s gave up after %d failovers", core.ErrNotAvailable, s.id, failovers)
+	}
+	if refused {
+		ctx = context.WithValue(ctx, refusingSourceRecoveryKey{}, true)
 	}
 	if errors.Is(sourceErr, debrid.ErrRateLimited) {
 		fo.reason = "upstream rate limit: " + OwnerError(sourceErr)
@@ -2989,11 +3714,11 @@ func (m *Manager) failoverWith(ctx context.Context, s *session, observed *genera
 	log := m.log.With("session", s.id, "key", s.ident.key, "at", at)
 	if !fo.encoder && !fo.ownerBlocked {
 		log.Warn("failing over", "release", cur.res.Release.Name, "reason", fo.reason, "down", fo.down)
-		failMsg := "Failing over from " + releaseLabel(cur.res.Release)
+		failMsg := "Failing over from " + timelineReleaseName(cur.res.Release)
 		if fo.down {
-			failMsg = "Adapting down from " + releaseLabel(cur.res.Release)
+			failMsg = "Adapting down from " + timelineReleaseName(cur.res.Release)
 		}
-		m.recordTimeline(s, TimelineEvent{
+		m.recordTimelineContext(ctx, s, TimelineEvent{
 			Kind:    "failover",
 			Level:   "warn",
 			Failing: true,
@@ -3003,7 +3728,7 @@ func (m *Manager) failoverWith(ctx context.Context, s *session, observed *genera
 	}
 	// An unexplained encoder exit can be a truncated file. Only a known
 	// slowdown or provider outage gets the shorter slot cooldown.
-	if !fo.encoder && !fo.ownerBlocked && core.IsExplicitVersionSlotSelector(s.prefer) {
+	if !fo.encoder && !fo.ownerBlocked && !fo.fileRecovery && core.IsExplicitVersionSlotSelector(s.prefer) {
 		ttl := stalePreferTTL
 		slow := fo.down || fo.stallRecovery
 		if fo.stopOnFailure {
@@ -3036,14 +3761,78 @@ func (m *Manager) failoverWith(ctx context.Context, s *session, observed *genera
 	s.mu.Unlock()
 
 	oldInfo := cur.infoSnapshot()
+	var videoCost func(core.MediaInfo) transcode.SwapVideoCost
+	if !fo.encoder && !direct {
+		if hls, ok := m.deps.HLSLookup(s.id); ok && hls != nil {
+			if planner, ok := hls.(interface {
+				SwapVideoCost(core.MediaInfo) transcode.SwapVideoCost
+			}); ok && (deliveryDecision != nil && deliveryDecision.VideoCopy || canSwapToVideoCopy(hls)) {
+				videoCost = planner.SwapVideoCost
+			}
+		}
+	} else if direct && (deliveryDecision != nil && deliveryDecision.VideoCopy || deliveryVideoCopy) {
+		videoCost = func(info core.MediaInfo) transcode.SwapVideoCost {
+			if info.Estimated {
+				return transcode.SwapVideoUnknown
+			}
+			decision, encodes := m.probedNeedsVideoTranscode(info, s.caps)
+			if encodes {
+				return transcode.SwapVideoEncode
+			}
+			if decision.VideoCopy {
+				return transcode.SwapVideoCopy
+			}
+			return transcode.SwapVideoUnknown
+		}
+	}
+	// Rank from existing probe facts so delivery cost does not add opens.
+	orderCopyCost := func(alts []core.Release) []core.Release {
+		if videoCost == nil || len(alts) < 2 || core.SingleOnDemandAddon(alts) != "" {
+			return alts
+		}
+		ordered := slices.Clone(alts)
+		probeCtx := m.withPreloadedReleaseProbes(ctx, ordered)
+		ranks := make(map[string]int, len(ordered))
+		for _, release := range ordered {
+			rank := transcode.SwapVideoUnknown
+			if info, ok := m.cachedReleaseProbe(probeCtx, release); ok {
+				rank = videoCost(info)
+			}
+			ranks[release.ID] = int(rank)
+		}
+		sortStableByRank(ordered, func(r core.Release) int { return ranks[r.ID] })
+		return ordered
+	}
+	var wantedAudio []string
+	if fo.down {
+		wantedAudio = failoverAudioLanguages(oldInfo, deliveryDecision, m.effectiveResolveUser(ctx, s.user).AudioLanguages)
+	}
 	current := cur.res.Release
 	current.Size = cur.src.Size()
-	orderAlternates := func(alts []core.Release) []core.Release {
+	if fo.slowSource {
+		ctx = context.WithValue(ctx, slowSourceSearchKey{}, current)
+		if s.isKind() {
+			for _, rel := range s.slowSourceExclusions(current) {
+				tried = append(tried, rel.ID)
+			}
+		}
+	}
+	orderByPolicy := func(alts []core.Release) []core.Release {
 		if core.SingleOnDemandAddon(alts) != "" {
 			return alts
 		}
 		if fo.down {
-			return s.orderFallbackQuality(orderLowerBitrateFirst(alts, current))
+			ordered := slices.Clone(s.orderFallbackQuality(orderLowerBitrateFirst(alts, current)))
+			if len(wantedAudio) > 0 {
+				probeCtx := m.withPreloadedReleaseProbes(ctx, ordered)
+				ranks := make(map[string]int, len(ordered))
+				for _, release := range ordered {
+					info, _ := m.cachedReleaseProbe(probeCtx, release)
+					ranks[release.ID] = failoverAudioRank(release, info, wantedAudio)
+				}
+				sortStableByRank(ordered, func(r core.Release) int { return ranks[r.ID] })
+			}
+			return ordered
 		}
 		if direct {
 			// Identical-size reposts are worth checking before other
@@ -3065,6 +3854,9 @@ func (m *Manager) failoverWith(ctx context.Context, s *session, observed *genera
 			return ordered
 		}
 		return s.orderFallbackQuality(alts)
+	}
+	orderAlternates := func(alts []core.Release) []core.Release {
+		return orderCopyCost(orderByPolicy(alts))
 	}
 	alternates = orderAlternates(alternates)
 	if fo.encoder {
@@ -3099,6 +3891,7 @@ func (m *Manager) failoverWith(ctx context.Context, s *session, observed *genera
 		info.Size = size
 		info.Estimated = true
 		info.FormatStartTime = nil
+		info.StartupMedia = core.MediaByteSpan{}
 		info.Keyframes = nil
 		info.KeyframesSource = ""
 		return info
@@ -3113,7 +3906,7 @@ func (m *Manager) failoverWith(ctx context.Context, s *session, observed *genera
 		}
 		return sourceBudget
 	}
-	maxSourceBps := fo.sourceBps * 0.8
+	maxSourceBps := fo.sourceBps * downFailoverHeadroom
 	maxOutputBps := 0.0
 	if fo.down {
 		maxOutputBps = outputBudget(maxSourceBps)
@@ -3139,7 +3932,7 @@ func (m *Manager) failoverWith(ctx context.Context, s *session, observed *genera
 	if fo.repairDeadline || fo.missingArticle || (fo.inputFailure && errors.Is(sourceErr, core.ErrArticleMissing)) {
 		ctx = cur.withReadAheadAlternate(ctx)
 	}
-	if !fo.encoder && !fo.repeatedStalls {
+	if !fo.encoder && !fo.repeatedStalls && !fo.slowSource {
 		prepared = cur.takeDamageResolution(tried)
 	}
 	copyCandidate := func(next *generation) bool {
@@ -3151,44 +3944,71 @@ func (m *Manager) failoverWith(ctx context.Context, s *session, observed *genera
 		return ok && p.SwapWouldCopyVideo(next.infoSnapshot())
 	}
 	trialAt := at
-	acceptDown := func(ctx context.Context, next *generation) error {
+	acceptCandidate := func(ctx context.Context, next *generation) error {
+		bps := replacementBps(next, oldInfo.Duration)
+		if fo.hardStall {
+			if pinnedTracks != nil {
+				if err := pinnedTracks.CheckStalledInputTracks(next.infoSnapshot()); err != nil {
+					return err
+				}
+			}
+			rate, err := m.trialReplacementRead(ctx, next, AlignTime(trialAt, oldInfo.Duration, next.infoSnapshot().Duration), bps)
+			if err == nil && rate < bps {
+				err = core.ErrSourceUnavailable
+			}
+			return err
+		}
 		if !fo.down {
 			return nil
 		}
-		bps := replacementBps(next, oldInfo.Duration)
 		if bps <= 0 || bps >= curBps || (cur.src.Size() > 0 && next.src.Size() >= cur.src.Size()) {
 			return fmt.Errorf("down-failover candidate is not a lower-bitrate smaller source (candidate %.0f B/s, current %.0f B/s): %w", bps, curBps, core.ErrNotAvailable)
 		}
 		budget, origin, release := maxSourceBps, budgetSource, cur.releaseID()
-		if !currentMeasured && !fo.repeatedStalls {
+		if !currentMeasured || fo.slowSource && bps > budget {
+			if fo.repeatedStalls && bps > curBps*downFailoverHeadroom {
+				return core.ErrNotAvailable
+			}
 			rate, err := m.trialReplacementRead(ctx, next, AlignTime(trialAt, oldInfo.Duration, next.infoSnapshot().Duration), bps)
 			if err != nil {
 				return err
 			}
 			next.trialSourceBps = rate
-			budget, origin, release = rate*0.8, "candidate", next.releaseID()
+			budget, origin, release = rate*downFailoverHeadroom, "candidate", next.releaseID()
 		}
 		log.Debug("down-failover source budget", "budgetSource", origin, "budgetRelease", release,
 			"candidateRelease", next.releaseID(), "candidateBps", int64(bps), "sourceBudgetBps", int64(budget))
-		if origin != "unmeasured" && bps > budget {
+		if bps > budget {
 			return fmt.Errorf("down-failover candidate exceeds %s source budget (candidate %.0f B/s, budget %.0f B/s): %w", origin, bps, budget, core.ErrNotAvailable)
+		}
+		info := next.infoSnapshot()
+		if pos, lang := failoverAudioTrack(info, wantedAudio); pos >= 0 {
+			index := info.Streams[pos].Index
+			next.mu.Lock()
+			next.info.PreferredAudioLanguage = lang
+			next.restartAudioStream = &index
+			next.mu.Unlock()
+		} else if len(wantedAudio) > 0 && !info.Estimated && !info.StreamListIncomplete &&
+			len(releasepolicy.ProbedAudioLanguages(info.Streams)) > 0 {
+			return &core.RequiredAudioLanguageError{Language: releaseparse.LanguageDisplayName(wantedAudio[0])}
 		}
 		return nil
 	}
-	if fo.down && !fo.repeatedStalls {
-		g = m.joinSpeedAlternate(ctx, cur, tried)
-		if g != nil {
-			err := acceptDown(ctx, g)
-			if err == nil {
-				err = m.preflightSwap(ctx, s, g)
-			}
-			if err != nil {
-				log.Debug("prepared alternate rejected", "release", g.res.Release.Name, "err", err)
-				tried = append(tried, g.releaseID())
-				m.dropGeneration(g)
-				g = nil
-			}
+	acceptStandby := func(next *generation) *generation {
+		if next == nil {
+			return nil
 		}
+		err := acceptCandidate(ctx, next)
+		if err == nil {
+			err = m.preflightSwap(ctx, s, next)
+		}
+		if err != nil {
+			log.Debug("prepared alternate rejected", "release", next.res.Release.Name, "err", err)
+			tried = append(tried, next.releaseID())
+			m.dropGeneration(next)
+			return nil
+		}
+		return next
 	}
 	var preferCopy func(*generation) bool
 	if !direct && !fo.encoder {
@@ -3198,12 +4018,39 @@ func (m *Manager) failoverWith(ctx context.Context, s *session, observed *genera
 			}
 		}
 	}
+	replacementRank := func(next *generation) int {
+		rank := 0
+		if preferCopy != nil && !preferCopy(next) {
+			rank += 2
+		}
+		if fo.slowSource && currentMeasured && replacementBps(next, oldInfo.Duration) > maxSourceBps {
+			// A candidate trial can admit a larger input. Prefer a copy
+			// that already fits the sustained rate over that fallback.
+			rank++
+		}
+		return rank
+	}
+	if fo.down && !fo.repeatedStalls {
+		g = acceptStandby(m.joinSpeedAlternate(ctx, cur, tried))
+		if fo.slowSource && g != nil && replacementRank(g) > 0 {
+			fallbackGen, g = g, nil
+		}
+	}
 	var budget *failoverBudget
-	if m.opts.MaxAttempts > 0 {
+	if fo.slowSource {
+		budget = &failoverBudget{remaining: 1}
+	} else if m.opts.MaxAttempts > 0 && !fo.fileRecovery {
 		budget = &failoverBudget{remaining: m.opts.MaxAttempts}
 	}
+	searchCtx := ctx
+	if fo.down && !fo.startup && maxOutputBps > 0 {
+		// Bound the time spent searching while the current source still plays.
+		var stopSearch context.CancelFunc
+		searchCtx, stopSearch = context.WithTimeout(ctx, 12*time.Second)
+		defer stopSearch()
+	}
 	const maxStartupCandidates = 6
-	if g == nil && !direct && prepared == nil && !s.isKind() {
+	if g == nil && !direct && prepared == nil && !s.isKind() && !fo.slowSource {
 		// Any healthy alternate continues an encoder session, so open
 		// several at once instead of stalling through each broken one.
 		var failed []string
@@ -3211,7 +4058,10 @@ func (m *Manager) failoverWith(ctx context.Context, s *session, observed *genera
 		var accept func(context.Context, *generation) error
 		if fo.down {
 			width = 2
-			accept = acceptDown
+			accept = acceptCandidate
+		}
+		if fo.hardStall {
+			accept = acceptCandidate
 		}
 		if fo.encoder {
 			accept = func(_ context.Context, next *generation) error {
@@ -3226,7 +4076,7 @@ func (m *Manager) failoverWith(ctx context.Context, s *session, observed *genera
 			raceAlternates = withoutTried(alternates, tried)
 			raceAlternates = raceAlternates[:min(len(raceAlternates), maxStartupCandidates)]
 		}
-		g, failed, lastErr = m.raceGenerations(ctx, s, tried, raceAlternates, fallback, width, accept, preferCopy, true, budget)
+		g, failed, lastErr = m.raceGenerations(searchCtx, s, tried, raceAlternates, fallback, width, accept, preferCopy, true, budget)
 		if transientDatabaseOpen(lastErr) {
 			return nil, preparingOpen(lastErr)
 		}
@@ -3244,13 +4094,15 @@ func (m *Manager) failoverWith(ctx context.Context, s *session, observed *genera
 		search = searchKnownAlternates
 	} else if fo.repeatedStalls {
 		search = searchStallRecovery
-	} else if fo.sourceStarved && beforePicture {
+	} else if rememberedSlow || fo.sourceStarved && beforePicture {
 		search = searchSlowStartup
 	}
 	const maxFailoverMorePasses = 8
 	const maxHLSSwapAttempts = 3
 	var newInfo core.MediaInfo
 	var hasHLS bool
+	var restartHeight int
+	var restartOutput interface{ RequireReplacementRestart(string) }
 	var releaseClaim func()
 	var usenetLimitErr error
 	defer func() {
@@ -3263,7 +4115,7 @@ func (m *Manager) failoverWith(ctx context.Context, s *session, observed *genera
 		var copySearchCancel context.CancelFunc
 		morePasses := 0
 		for attempt := 0; g == nil && !(fo.down && direct && !fo.startup && !s.canRestartDirectPlay()) && budget.available() && (!fo.startup || attempt < maxStartupCandidates); attempt++ {
-			attemptCtx := ctx
+			attemptCtx := searchCtx
 			if copySearchCtx != nil {
 				attemptCtx = copySearchCtx
 			}
@@ -3278,6 +4130,9 @@ func (m *Manager) failoverWith(ctx context.Context, s *session, observed *genera
 				}
 				return nil, ctx.Err()
 			}
+			if attemptCtx.Err() != nil {
+				break
+			}
 			var (
 				res *core.Resolution
 				err error
@@ -3285,6 +4140,10 @@ func (m *Manager) failoverWith(ctx context.Context, s *session, observed *genera
 			if s.isKind() {
 				budget.charge()
 				g, res, err = m.openKindCandidate(attemptCtx, s, tried, fallback)
+				if fo.slowSource && err == nil && !s.claimSlowSourceCandidate(current, res.Release) {
+					m.dropGeneration(g)
+					g, err = nil, core.ErrNotAvailable
+				}
 				if err != nil && res == nil {
 					lastErr = err
 					break
@@ -3292,13 +4151,13 @@ func (m *Manager) failoverWith(ctx context.Context, s *session, observed *genera
 			} else {
 				res = prepared
 				prepared = nil
-				if res == nil {
+				if res == nil || m.alternateUnreachable(res.Release) {
 					res, err = m.nextResolutionWithBudget(attemptCtx, s, &tried, nil, alternates, search, budget)
 				} else {
 					budget.charge()
 				}
 				if err != nil {
-					if errors.Is(err, core.ErrMoreCandidates) && attemptCtx.Err() == nil && morePasses < maxFailoverMorePasses {
+					if errors.Is(err, core.ErrMoreCandidates) && attemptCtx.Err() == nil && (fo.fileRecovery || morePasses < maxFailoverMorePasses) {
 						morePasses++
 						alternates = nil
 						attempt--
@@ -3309,6 +4168,13 @@ func (m *Manager) failoverWith(ctx context.Context, s *session, observed *genera
 				}
 				g, err = m.openGenerationRetryDatabase(attemptCtx, s, res, fallback)
 			}
+			if err == nil && (fo.down || fo.hardStall) {
+				err = acceptCandidate(attemptCtx, g)
+				if err != nil {
+					m.dropGeneration(g)
+					g = nil
+				}
+			}
 			if err == nil {
 				if perr := m.preflightSwap(attemptCtx, s, g); perr != nil {
 					m.dropGeneration(g)
@@ -3318,13 +4184,6 @@ func (m *Manager) failoverWith(ctx context.Context, s *session, observed *genera
 			if err == nil && fo.encoder && !copyCandidate(g) {
 				m.dropGeneration(g)
 				g, err = nil, errReplacementNeedsEncoding
-			}
-			if err == nil {
-				err = acceptDown(attemptCtx, g)
-				if err != nil {
-					m.dropGeneration(g)
-					g = nil
-				}
 			}
 			// Every newly opened file needs a fresh representation. Keep it
 			// available for a remux restart while applying the stall grace.
@@ -3344,15 +4203,18 @@ func (m *Manager) failoverWith(ctx context.Context, s *session, observed *genera
 					break
 				}
 			}
-			if err == nil && !direct && fallbackGen != nil && s.compareFallbackQuality(g.res.Release, fallbackGen.res.Release) > 0 {
+			if err == nil && !fo.slowSource && !direct && fallbackGen != nil && s.compareFallbackQuality(g.res.Release, fallbackGen.res.Release) > 0 {
 				m.dropGeneration(g)
 				g = nil
 				break
 			}
-			if err == nil && preferCopy != nil && !preferCopy(g) {
+			if err == nil && replacementRank(g) > 0 {
 				if fallbackGen == nil {
 					fallbackGen = g
-					copySearchCtx, copySearchCancel = context.WithTimeout(ctx, 500*time.Millisecond)
+					copySearchCtx, copySearchCancel = context.WithTimeout(searchCtx, 500*time.Millisecond)
+				} else if fo.slowSource && replacementRank(g) < replacementRank(fallbackGen) {
+					m.dropGeneration(fallbackGen)
+					fallbackGen = g
 				} else {
 					m.dropGeneration(g)
 				}
@@ -3399,7 +4261,7 @@ func (m *Manager) failoverWith(ctx context.Context, s *session, observed *genera
 		if copySearchCancel != nil {
 			copySearchCancel()
 		}
-		if g == nil && fo.stallRecovery && direct && !fo.encoder && !fo.down {
+		if g == nil && fo.stallRecovery && direct && !fo.encoder && !fo.down && !refused {
 			if fo.stillNeeded != nil && !fo.stillNeeded() {
 				// Progress during the candidate search already cleared the
 				// stall: leave recovery as it is without spending the grace,
@@ -3434,6 +4296,17 @@ func (m *Manager) failoverWith(ctx context.Context, s *session, observed *genera
 				return cur, nil
 			}
 		}
+		if fo.slowSource && !direct && g == nil && ctx.Err() == nil {
+			// Give an already-started standby time to finish when the live
+			// search found no preferred replacement.
+			if ready := acceptStandby(waitSpeedAlternate(searchCtx, cur, tried, 2*time.Second)); ready != nil {
+				if fallbackGen == nil || replacementRank(ready) < replacementRank(fallbackGen) {
+					g = ready
+				} else {
+					m.dropGeneration(ready)
+				}
+			}
+		}
 		if g == nil && fallbackGen != nil {
 			// Keep the healthy alternate available for the next decision.
 			g, fallbackGen = fallbackGen, nil
@@ -3453,8 +4326,13 @@ func (m *Manager) failoverWith(ctx context.Context, s *session, observed *genera
 			if usenetLimitErr != nil && ctx.Err() == nil {
 				return cur, usenetLimitErr
 			}
-			if !fo.startup && maxOutputBps > 0 && !direct && ctx.Err() == nil {
-				if err := m.reduceOutputBitrate(ctx, s, cur, int(maxOutputBps*8/1000)); err == nil {
+			if fo.down && !fo.slowSource && !fo.startup && maxOutputBps > 0 && ctx.Err() == nil {
+				limit := int(maxOutputBps * 8 / 1000)
+				if direct {
+					if m.restartDirectAtBitrate(s, cur, at, limit, fo.reason) {
+						return cur, errRequireRemux
+					}
+				} else if err := m.reduceOutputBitrate(ctx, s, cur, limit, fo.reason); err == nil {
 					return cur, nil
 				} else if !errors.Is(err, core.ErrNotAvailable) {
 					lastErr = err
@@ -3472,7 +4350,7 @@ func (m *Manager) failoverWith(ctx context.Context, s *session, observed *genera
 				log.Debug("failover found no working release", "err", lastErr)
 			} else if !fo.startup && !deadInput && core.SourceRetryAt(lastErr).IsZero() {
 				log.Error("failover found no working release", "err", lastErr)
-				m.recordTimeline(s, TimelineEvent{
+				m.recordTimelineContext(ctx, s, TimelineEvent{
 					Kind:    "failover",
 					Level:   "warn",
 					Failing: true,
@@ -3514,6 +4392,10 @@ func (m *Manager) failoverWith(ctx context.Context, s *session, observed *genera
 		// An HLS session restarts ffmpeg on fresh headers.
 		hls, foundHLS := m.deps.HLSLookup(s.id)
 		hasHLS = foundHLS && hls != nil
+		if pinnedTracks != nil && hls != pinnedTracks {
+			m.dropGeneration(g)
+			return cur, core.ErrSourceChanged
+		}
 		if hasHLS {
 			remuxSwitch = false
 		}
@@ -3524,6 +4406,19 @@ func (m *Manager) failoverWith(ctx context.Context, s *session, observed *genera
 		newInfo = g.infoSnapshot()
 		if !hasHLS {
 			break
+		}
+		if planner, ok := hls.(interface{ ReplacementRestartHeight(core.MediaInfo) int }); ok {
+			restartHeight = planner.ReplacementRestartHeight(newInfo)
+			if restartHeight > 0 {
+				// Fixed headers require a fresh client decision to change size.
+				// Publish the selected source and its lower output limit together.
+				hasHLS, remuxSwitch = false, true
+				restartOutput, _ = hls.(interface{ RequireReplacementRestart(string) })
+				if position, ok := hls.(core.PlaybackPosition); ok && fo.followPlayer {
+					at = position.RequestedPosition()
+				}
+				break
+			}
 		}
 		var seekAt time.Time
 		if source, ok := hls.(core.RecoveryBufferSource); ok {
@@ -3607,13 +4502,20 @@ func (m *Manager) failoverWith(ctx context.Context, s *session, observed *genera
 			if fo.down {
 				budget := maxOutputBps
 				if g.trialSourceBps > 0 {
-					budget = outputBudget(g.trialSourceBps * 0.8)
+					budget = outputBudget(g.trialSourceBps * downFailoverHeadroom)
 				}
 				if adaptive, ok := hls.(core.AdaptiveBitrateCapper); ok && budget > 0 {
 					if _, capErr := adaptive.CapAdaptiveBitrate(m.urlFor(g), int(budget*8/1000)); capErr != nil {
 						log.Debug("adaptive bitrate cap could not be applied after source replacement", "err", capErr)
 					}
 				}
+			}
+			if pinnedTracks != nil && hls == pinnedTracks {
+				revision := cur.stalledFromRevision
+				if revision == "" || cur.stalledEncoderID != hls.ID() {
+					revision = core.SourceRevision(&core.PlaySession{Key: s.ident.key, Source: cur.src})
+				}
+				g.stalledFromRevision, g.stalledEncoderID = revision, hls.ID()
 			}
 			break
 		}
@@ -3624,10 +4526,17 @@ func (m *Manager) failoverWith(ctx context.Context, s *session, observed *genera
 		// Never roll back to an input that already failed encoder input
 		// (fo.stopOnFailure): rolling back revives the broken source and
 		// ping-pongs forever with the failing replacement (#694).
-		rolledBack := changed && !fo.stopOnFailure && m.rollbackHLS(s, hls, cur, g, at, seekAt)
+		rolledBack := changed && !fo.stopOnFailure && !fo.hardStall && m.rollbackHLS(s, hls, cur, g, at, seekAt)
 		releaseClaim()
 		releaseClaim = nil
 		failedID := g.releaseID()
+		if isPlaybackFileFailure(err) {
+			m.rememberFileFailure(g, err)
+			m.recordTimelineContext(ctx, s, TimelineEvent{
+				Kind: "candidate", Level: "warn", Failing: true,
+				Message: "Candidate failed: " + timelineReleaseName(g.res.Release), Detail: OwnerError(err),
+			})
+		}
 		if permanentSourceFailure(g.sourceFailure()) {
 			m.forgetUnreadable(s, g, fo.reason)
 		}
@@ -3647,7 +4556,9 @@ func (m *Manager) failoverWith(ctx context.Context, s *session, observed *genera
 		}
 		if fo.stopOnFailure {
 			lastErr = err
-			if ctx.Err() == nil && hlsSwapAttempt+1 < maxHLSSwapAttempts && !errors.Is(err, core.ErrEncoderExhausted) {
+			tryNext := fo.fileRecovery || hlsSwapAttempt+1 < maxHLSSwapAttempts ||
+				errors.Is(err, core.ErrReplacementNeedsHardware)
+			if ctx.Err() == nil && tryNext && !errors.Is(err, core.ErrEncoderExhausted) {
 				log.Warn("hls replacement failed; trying next release", "release", failedID, "err", err, "attempt", hlsSwapAttempt+1)
 				g = nil
 				remuxSwitch = false
@@ -3666,71 +4577,64 @@ func (m *Manager) failoverWith(ctx context.Context, s *session, observed *genera
 		return cur, fmt.Errorf("playback: swap hls input: %w", err)
 	}
 
-	// Pin before publishing g: a Stop right after the swap unpins s.cur,
-	// and must find this pin rather than leave one taken later behind.
-	s.mu.Lock()
-	if s.closed {
-		s.mu.Unlock()
-		m.dropGeneration(g)
-		m.unpinLive(g.releaseID())
-		return nil, fmt.Errorf("playback: session %s ended: %w", s.id, core.ErrNotFound)
+	// Once an encoder accepted the input, a canceled caller still needs
+	// to publish that input. The session must still be open.
+	publishCtx := ctx
+	if hasHLS {
+		publishCtx = context.WithoutCancel(ctx)
 	}
-	if err := ctx.Err(); !hasHLS && err != nil {
-		s.mu.Unlock()
-		m.dropGeneration(g)
-		m.unpinLive(g.releaseID())
-		fo.stopOnFailure = false
+	if err := m.replaceGeneration(publishCtx, s, cur, g, "", func() {
+		// Publish the restart requirement with the source so readers using
+		// the original URL never see incompatible replacement bytes.
+		if !hasHLS && (s.decision == core.DecisionDirectPlay || fo.strictDirect) && g != s.virtualGen {
+			remuxSwitch = true
+		}
+		g.historyReason, g.historyFailover = "Switched from "+timelineReleaseName(cur.res.Release)+": "+fo.reason, true
+		if remuxSwitch {
+			s.requiresRemux = true
+			s.directRestartBitrate = 0
+			s.replacementRestartHeight = restartHeight
+			s.directRestartAt = AlignTime(at, oldInfo.Duration, newInfo.Duration)
+		}
+		if fo.down {
+			s.downFailovers++
+		}
+		// Racers that failed after the winner may already have been recorded.
+		if fo.encoder {
+			tried = []string{cur.releaseID()}
+		}
+		for _, id := range tried {
+			if !slices.Contains(s.tried, id) {
+				s.tried = append(s.tried, id)
+			}
+		}
+		if len(g.res.Alternates) > 0 {
+			s.alternates = g.res.Alternates
+		} else {
+			s.alternates = withoutTried(alternates, append(slices.Clone(s.tried), g.releaseID()))
+		}
+	}, func() {
+		if rec, ok := m.deps.Cache.(core.CacheProvenanceRecorder); ok && g.src != nil {
+			rec.RecordProvenance(core.CacheProvenance{ReleaseID: g.releaseID(), RatingKey: g.res.Title, File: g.src.Name(), Size: g.src.Size(), Source: releaseLabel(g.res.Release), Indexer: g.res.Release.Indexer, Origin: sourceOrigin(g.src, g.res.Release), Cause: core.CacheCauseFailover})
+		}
+	}); err != nil {
+		if !hasHLS && errors.Is(err, ctx.Err()) {
+			fo.stopOnFailure = false
+		}
 		return nil, err
 	}
-	// Publish the new generation and its restart requirement together. Readers
-	// using the original URL must never see incompatible replacement bytes.
-	if !hasHLS && (s.decision == core.DecisionDirectPlay || fo.strictDirect) && g != s.virtualGen {
-		remuxSwitch = true
+	if restartOutput != nil {
+		restartOutput.RequireReplacementRestart(m.urlFor(cur))
 	}
-	g.historyReason, g.historyFailover = "Switched from "+releaseLabel(cur.res.Release)+": "+fo.reason, true
-	s.cur = g
-	if remuxSwitch {
-		s.requiresRemux = true
-		s.directRestartAt = AlignTime(at, oldInfo.Duration, newInfo.Duration)
-	}
-	s.failovers++
-	if fo.down {
-		s.downFailovers++
-	}
-	// Racers that failed after the winner may already have been recorded.
-	if fo.encoder {
-		tried = []string{cur.releaseID()}
-	}
-	for _, id := range tried {
-		if !slices.Contains(s.tried, id) {
-			s.tried = append(s.tried, id)
-		}
-	}
-	if len(g.res.Alternates) > 0 {
-		s.alternates = g.res.Alternates
-	} else {
-		s.alternates = withoutTried(alternates, append(slices.Clone(s.tried), g.releaseID()))
-	}
-	s.mu.Unlock()
-
-	if rec, ok := m.deps.Cache.(core.CacheProvenanceRecorder); ok && g.src != nil {
-		rec.RecordProvenance(core.CacheProvenance{ReleaseID: g.releaseID(), RatingKey: g.res.Title, File: g.src.Name(), Size: g.src.Size(), Source: releaseLabel(g.res.Release), Indexer: g.res.Release.Indexer, Origin: sourceOrigin(g.src, g.res.Release), Cause: core.CacheCauseFailover})
-	}
-
-	m.mu.Lock()
-	delete(m.tokens, s.id+"/"+cur.token)
-	m.mu.Unlock()
-	cur.retire()
-	m.unpinLive(cur.releaseID())
 	m.saveResume(ctx, s, g)
 	s.resetSpeed(m.now(), m.opts.SpeedGrace)
 
 	if fo.down {
-		m.recordTimeline(s, TimelineEvent{
+		m.recordTimelineContext(ctx, s, TimelineEvent{
 			Kind:    "quality",
 			Level:   "warn",
 			Failing: true,
-			Message: "Switched to lower-bitrate release " + releaseLabel(g.res.Release),
+			Message: "Switched to lower-bitrate release " + timelineReleaseName(g.res.Release),
 			Detail:  strings.TrimPrefix(fo.reason+" · "+timelineOpenedDetail(newInfo, g.res.Release, g.src.Size()), " · "),
 		})
 		m.emitSourceFailover(s, cur, g, true, fo.reason)
@@ -3744,10 +4648,10 @@ func (m *Manager) failoverWith(ctx context.Context, s *session, observed *genera
 				detail = "switching to remux"
 			}
 		}
-		m.recordTimeline(s, TimelineEvent{
+		m.recordTimelineContext(ctx, s, TimelineEvent{
 			Kind:    "failover",
 			Level:   "info",
-			Message: "Switched to " + releaseLabel(g.res.Release),
+			Message: "Switched to " + timelineReleaseName(g.res.Release),
 			Detail:  detail,
 		})
 		m.emitSourceFailover(s, cur, g, false, fo.reason)
@@ -3760,7 +4664,7 @@ func (m *Manager) failoverWith(ctx context.Context, s *session, observed *genera
 	log.Info("failed over", "release", g.res.Release.Name, "size", g.src.Size(), "duration", newInfo.Duration, "remuxSwitch", remuxSwitch,
 		"reason", fo.reason, "chosen_score", g.res.Release.Score, "previous_score", cur.res.Release.Score,
 		"candidateBps", int64(replacementBps(g, oldInfo.Duration)), "budgetSource", finalBudgetSource, "budgetRelease", budgetRelease,
-		"measuredSourceBps", int64(measured), "sourceBudgetBps", int64(measured*0.8))
+		"measuredSourceBps", int64(measured), "sourceBudgetBps", int64(measured*downFailoverHeadroom))
 	if remuxSwitch {
 		return g, errRequireRemux
 	}
@@ -4011,7 +4915,7 @@ func (m *Manager) loadResumeResolution(ctx context.Context, userID int64, key co
 	if m.resume == nil || m.deps.Availability.Down() {
 		return nil
 	}
-	if res := m.resume.rememberedResolution(userID, key, profile, profileKey(profile), originalLanguage, caps); res != nil && !m.releaseBlocked(ctx, res.Release.ID) && m.resumeSourceAllowed(res.Release) {
+	if res := m.resume.rememberedResolution(userID, key, profile, profileKey(profile), originalLanguage, caps); res != nil && !m.releaseNeedsStallVerification(key, res.Release.ID) && !m.releaseBlocked(ctx, res.Release.ID) && m.resumeSourceAllowed(res.Release) {
 		return res
 	}
 	rec, err := m.resume.get(ctx, userID, key)
@@ -4019,7 +4923,7 @@ func (m *Manager) loadResumeResolution(ctx context.Context, userID int64, key co
 		m.log.Warn("resume lookup failed", "err", err)
 		return nil
 	}
-	if rec == nil || m.releaseBlocked(ctx, rec.releaseID) || (!allowOldProfile && rec.profile != profileKey(profile)) || !rememberedOriginalAudioCurrent(profile, rec.originalLanguage, originalLanguage, rec.release) || !offlineSourceFits(rec.release, caps, rec.size, rec.duration) || !m.resumeSourceAllowed(rec.release) || !sourceFitsBitrate(rec.size, rec.duration, 0, caps.BroadcastBitrateKbps) {
+	if rec == nil || m.releaseNeedsStallVerification(key, rec.releaseID) || m.releaseBlocked(ctx, rec.releaseID) || (!allowOldProfile && rec.profile != profileKey(profile)) || !rememberedOriginalAudioCurrent(profile, rec.originalLanguage, originalLanguage, rec.release) || !offlineSourceFits(rec.release, caps, rec.size, rec.duration) || !m.resumeSourceAllowed(rec.release) || !sourceFitsBitrate(rec.size, rec.duration, 0, caps.ChannelSourceBitrateLimit()) {
 		return nil
 	}
 	if caps.BroadcastBitrateKbps > 0 && (rec.size <= 0 || rec.duration <= 0) {
@@ -4028,7 +4932,7 @@ func (m *Manager) loadResumeResolution(ctx context.Context, userID int64, key co
 	if caps.BroadcastBitrateKbps > 0 {
 		file := rec.release
 		file.Size = rec.size
-		if !releasepolicy.ChannelSourceAllowed(file, rec.duration, caps.BroadcastBitrateKbps) {
+		if !releasepolicy.ChannelSourceAllowed(file, rec.duration, caps) {
 			return nil
 		}
 	}
@@ -4053,7 +4957,7 @@ func (m *Manager) saveResume(ctx context.Context, s *session, g *generation) {
 	steppedDownSlot := core.IsExplicitVersionSlotSelector(s.prefer) && g.res != nil && !g.res.MatchesVersion(s.prefer)
 	if m.resume == nil || g.res == nil || len(g.res.NZB) == 0 || steppedDownSlot {
 		if m.resume != nil && g.res != nil && len(g.res.NZB) == 0 && !steppedDownSlot {
-			m.forgetOtherResume(s.ident.userID, s.ident.key, g.res.Release.ID)
+			m.forgetOtherResume(ctx, s.ident.userID, s.ident.key, g.res.Release.ID)
 		}
 		if g.res != nil || s.ident.key.IsPluginKey() {
 			var rel core.Release
@@ -4080,28 +4984,13 @@ func (m *Manager) saveResume(ctx context.Context, s *session, g *generation) {
 		}
 		return
 	}
-	selector := ""
-	if isAutoVersionSelector(s.prefer) && core.IsExplicitVersionSlotSelector(g.res.VersionSelector) {
-		selector = g.res.VersionSelector
-	}
-	if s.prefer != "" && !isAutoVersionSelector(s.prefer) && g.res.MatchesVersion(s.prefer) {
-		if g.res.VersionSelector != "" && !isAutoVersionSelector(g.res.VersionSelector) {
-			selector = g.res.VersionSelector
-		} else {
-			// A slot's listed release opened exactly records the slot.
-			selector = s.recordedSelector(g.res)
-		}
-		if selector == core.VersionCopySelector {
-			selector = g.releaseID()
-		}
-	}
 	rec := resumeRecord{
 		userID:           s.ident.userID,
 		key:              s.ident.key,
 		release:          g.res.Release,
 		profile:          s.profileKey,
 		originalLanguage: s.originalLanguage,
-		versionSelector:  selector,
+		versionSelector:  resumeVersionSelector(s, g),
 		size:             g.src.Size(),
 		duration:         info.Duration,
 		healthVerified:   g.res.HealthVerified,
@@ -4207,6 +5096,25 @@ func (m *Manager) saveResume(ctx context.Context, s *session, g *generation) {
 	}()
 }
 
+func resumeVersionSelector(s *session, g *generation) string {
+	selector := ""
+	if isAutoVersionSelector(s.prefer) && core.IsExplicitVersionSlotSelector(g.res.VersionSelector) {
+		selector = g.res.VersionSelector
+	}
+	if s.prefer != "" && !isAutoVersionSelector(s.prefer) && g.res.MatchesVersion(s.prefer) {
+		if g.res.VersionSelector != "" && !isAutoVersionSelector(g.res.VersionSelector) {
+			selector = g.res.VersionSelector
+		} else {
+			// A slot's listed release opened exactly records the slot.
+			selector = s.recordedSelector(g.res)
+		}
+		if selector == core.VersionCopySelector {
+			selector = g.releaseID()
+		}
+	}
+	return selector
+}
+
 type playingResumeWrite struct {
 	rec  resumeRecord
 	nzb  []byte
@@ -4246,12 +5154,14 @@ func (m *Manager) storePlayingResume(ctx context.Context, rec resumeRecord, nzb 
 // still name the release that served before: a re-request, such as Vela
 // restarting a stalled session, reopened that release instead of this one.
 // The next prepare resolves afresh. A record of the same release is kept.
-func (m *Manager) forgetOtherResume(userID int64, key core.RatingKey, serving string) {
+func (m *Manager) forgetOtherResume(request context.Context, userID int64, key core.RatingKey, serving string) {
 	if live := m.resume.livePoint(userID, key); live != nil && live.Release.ID != serving {
 		m.resume.forgetFresh(userID, key)
 	}
 	m.beginResumeSave()
+	finish := perftrace.BeginBackgroundWork(request)
 	go func() {
+		defer finish()
 		defer m.endResumeSave()
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
@@ -4287,7 +5197,7 @@ func (m *Manager) resumeEpisodeTitle(ctx context.Context, key core.RatingKey, kn
 	if key.Kind() != core.KindEpisode {
 		return nil
 	}
-	needCatalog := key.Allocated() || (rel.Target != nil && (rel.Target.SeasonSplit ||
+	needCatalog := key.Allocated() || (rel.Target != nil && (rel.Target.SeasonSplit || rel.Target.BroadcastDate != "" ||
 		(rel.Target.CanonicalEpisode > 0 && (rel.Target.CanonicalSeason != key.Season() || rel.Target.CanonicalEpisode != key.Episode()))))
 	if needCatalog && m.deps.Catalog != nil {
 		load := func() (*core.Title, error) {
@@ -4355,6 +5265,13 @@ func (m *Manager) resumePointForTitle(ctx context.Context, userID int64, key cor
 		return rec.point(nil), nil // the track view reads no keyframes either
 	}
 	nzb, err := m.resume.readResumeNZB(ctx, rec)
+	if errors.Is(err, fs.ErrNotExist) {
+		// In a cluster the resume row is shared, but its NZB stays on the
+		// node that saved it. Another node has no stored point to offer, so
+		// it resolves afresh, as Prepare does, instead of failing every
+		// resume warm and list view of the title.
+		return nil, nil
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -4432,7 +5349,10 @@ func (m *Manager) resumeForTitle(ctx context.Context, user *core.User, key core.
 	if err != nil || rp == nil {
 		return nil, err
 	}
-	prof := m.selectProfile(caps, user, key)
+	return m.resumeForProfile(ctx, user, key, known, caps, rp, m.selectProfile(caps, user, key))
+}
+
+func (m *Manager) resumeForProfile(ctx context.Context, user *core.User, key core.RatingKey, known *core.Title, caps core.ClientCaps, rp *ResumePoint, prof core.QualityProfile) (*ResumePoint, error) {
 	current := ""
 	if releasepolicy.UsesOriginalAudio(prof.ReleaseRules) {
 		if known != nil {
@@ -4569,15 +5489,22 @@ func (m *Manager) probedAudioAcceptable(s *session, profile core.QualityProfile,
 	if s.title == nil || info.Estimated || info.StreamListIncomplete {
 		return true
 	}
-	wanted, original := m.wantedAudioLanguages(s, profile)
+	wanted, original, catalogDefault := m.wantedAudioPolicy(s, profile)
+	if s.caps.Protocol == "plex" && catalogDefault {
+		return true
+	}
+	return probedAudioAcceptableFor(info, wanted, original)
+}
+
+func probedAudioAcceptableFor(info core.MediaInfo, wanted []string, original bool) bool {
+	if info.Estimated || info.StreamListIncomplete || len(wanted) == 0 {
+		return true
+	}
 	if original {
 		langs := releasepolicy.ProbedAudioLanguages(info.Streams)
 		return len(langs) == 0 || slices.ContainsFunc(langs, func(lang string) bool {
 			return releaseparse.LanguageMatch(lang, wanted[0]) != releaseparse.LanguageNoMatch
 		})
-	}
-	if len(wanted) == 0 {
-		return true
 	}
 	audioCount := 0
 	for _, st := range info.Streams {
@@ -4603,7 +5530,13 @@ func (m *Manager) probedAudioAcceptable(s *session, profile core.QualityProfile,
 // profile's and the viewer's general preferences, so playing the
 // Italian version defaults to the Italian track of a dual-audio file.
 func (m *Manager) wantedAudioLanguages(s *session, profile core.QualityProfile) ([]string, bool) {
-	wanted, original := m.baseWantedAudioLanguages(s, profile)
+	wanted, original, _ := m.wantedAudioPolicy(s, profile)
+	return wanted, original
+}
+
+// wantedAudioPolicy also reports when only the catalogue supplies a language.
+func (m *Manager) wantedAudioPolicy(s *session, profile core.QualityProfile) (languages []string, preferOriginal, catalogDefault bool) {
+	wanted, original, catalogDefault := m.baseWantedAudioLanguages(s, profile)
 	if lang := core.VersionSlotLanguage(s.prefer); lang != "" {
 		out := []string{lang}
 		for _, w := range wanted {
@@ -4611,9 +5544,9 @@ func (m *Manager) wantedAudioLanguages(s *session, profile core.QualityProfile) 
 				out = append(out, w)
 			}
 		}
-		return out, false
+		return out, false, false
 	}
-	return wanted, original
+	return wanted, original, catalogDefault
 }
 
 func (m *Manager) titleOriginalLanguage(t *core.Title) string {
@@ -4633,22 +5566,22 @@ func (m *Manager) titleOriginalLanguage(t *core.Title) string {
 	return orig
 }
 
-func (m *Manager) baseWantedAudioLanguages(s *session, profile core.QualityProfile) ([]string, bool) {
+func (m *Manager) baseWantedAudioLanguages(s *session, profile core.QualityProfile) ([]string, bool, bool) {
 	if s.title == nil {
-		return nil, false
+		return nil, false, false
 	}
 	orig := m.titleOriginalLanguage(s.title)
 	// The profile's Language (Radarr-style) decides first: Any accepts
 	// every probed track, a specific language is the wanted one.
 	profileLang := strings.ToLower(strings.TrimSpace(profile.Language))
 	if profileLang == core.ProfileLanguageAny {
-		return nil, false
+		return nil, false, false
 	}
 	user := m.effectiveResolveUser(m.ctx, s.user)
 	userAudio := user.AudioLanguages
 	preferOriginal := releasepolicy.PrefersOriginalAudio(profile, &user)
 	if preferOriginal && orig != "" {
-		return []string{orig}, true
+		return []string{orig}, true, false
 	}
 	specificProfileLang := profileLang != "" && profileLang != core.ProfileLanguageOriginal && releaseparse.KnownLanguage(profileLang)
 	var wanted []string
@@ -4667,10 +5600,10 @@ func (m *Manager) baseWantedAudioLanguages(s *session, profile core.QualityProfi
 	default:
 		if serverLang := strings.TrimSpace(m.config().Catalog.Language); serverLang != "" {
 			base, _, _ := strings.Cut(serverLang, "-")
-			wanted = append(wanted, base)
+			return []string{base}, false, true
 		}
 	}
-	return wanted, false
+	return wanted, false, false
 }
 
 // A size/runtime estimate is sufficient for admission; never publish that
@@ -4688,7 +5621,8 @@ func replacementBps(g *generation, duration time.Duration) float64 {
 }
 
 func (m *Manager) rememberOpenFailure(s *session, r core.Release, err error) {
-	if !permanentSourceFailure(err) || m.ownerChoiceCovers(s, r.ID) {
+	var mismatch *runtimeMismatchError
+	if !permanentSourceFailure(err) || errors.As(err, &mismatch) || m.ownerChoiceCovers(s, r.ID) {
 		return
 	}
 	m.mu.Lock()

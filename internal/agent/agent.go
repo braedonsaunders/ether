@@ -212,7 +212,13 @@ func historyToModel(msgs []Message) []llm.StreamMessage {
 			}
 		}
 	}
+	var previousLimit string
 	for i, m := range msgs {
+		// RunTurn stores the new prompt before loading history. Keep the
+		// preceding turn's notice when this is that trailing user message.
+		if m.Role == "user" && i+1 < len(msgs) {
+			previousLimit = ""
+		}
 		if m.Role != "assistant" && m.Role != "user" {
 			continue
 		}
@@ -239,6 +245,19 @@ func historyToModel(msgs []Message) []llm.StreamMessage {
 				}
 			case typ == "step-start":
 				flush()
+				previousLimit = ""
+			case typ == workLimitPartType && m.Role == "assistant":
+				data, _ := p["data"].(map[string]any)
+				if data["kind"] != workLimitKind {
+					continue
+				}
+				count, _ := data["steps"].(json.Number)
+				steps, _ := count.Int64()
+				previousLimit = "Ether ended the previous turn at its per-turn work limit"
+				if steps > 0 {
+					previousLimit += fmt.Sprintf(" after %d steps", steps)
+				}
+				previousLimit += "; continue from where it stopped."
 			case typ == "text":
 				if txt, _ := p["text"].(string); txt != "" {
 					if sm.Content != "" {
@@ -263,6 +282,9 @@ func historyToModel(msgs []Message) []llm.StreamMessage {
 			}
 		}
 		flush()
+	}
+	if previousLimit != "" {
+		out = append(out, llm.StreamMessage{Role: "system", Content: previousLimit})
 	}
 	return out
 }
@@ -396,7 +418,7 @@ func (s *Service) ContinueAfterApproval(ctx context.Context, p tools.Principal, 
 }
 
 func (s *Service) claimApprovalFollowup(appr Approval) bool {
-	return s.model != nil && s.store != nil && s.catalogue != nil && appr.ThreadID != "" && s.claimThread(appr.ThreadID)
+	return s.store != nil && s.catalogue != nil && appr.ThreadID != "" && s.Status().Enabled && s.claimThread(appr.ThreadID)
 }
 
 func (s *Service) runApprovalFollowup(ctx context.Context, p tools.Principal, appr Approval, tc TurnContext) error {
@@ -488,10 +510,14 @@ func (s *Service) finalizeTurn(ctx context.Context, threadID, turnID string, tc 
 		}
 	}
 
+	var notice part
 	if reason == "error" {
 		outcome.parts = append(outcome.parts, part{"type": "text", "text": note, "turnStatus": "error"})
 	} else if note != "" {
 		outcome.parts = append(outcome.parts, part{"type": "step-start"}, part{"type": "text", "text": note, "turnStatus": reason})
+	} else if outcome.workLimitSteps > 0 {
+		notice = workLimitPart(outcome.workLimitSteps)
+		outcome.parts = append(outcome.parts, notice)
 	}
 	saveErr := s.saveTurnParts(ctx, turnID, outcome.parts)
 	if saveErr != nil {
@@ -506,6 +532,8 @@ func (s *Service) finalizeTurn(ctx context.Context, threadID, turnID string, tc 
 		_ = emit(chunkTextStart(id))
 		_ = emit(chunkTextDelta(id, note))
 		_ = emit(chunkTextEnd(id))
+	} else if notice != nil {
+		_ = emit(Chunk(notice))
 	}
 	return errors.Join(saveErr, emit(chunkFinish(reason)))
 }

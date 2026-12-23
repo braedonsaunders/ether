@@ -82,7 +82,7 @@ function CollectionTitleInspector({
   memberAction?: ReactNode;
 }) {
   const [titleKey, setTitleKey] = useState(item.key);
-  const { watchButton, watchlistPicker } = useCatalogWatchlist([titleKey]);
+  const { watchlistAction, watchlistPicker } = useCatalogWatchlist([titleKey]);
   const source = library?.sources?.length === 1 ? library.sources[0] : undefined;
   return (
     <TitleInspector
@@ -93,17 +93,9 @@ function CollectionTitleInspector({
       onMatch={setTitleKey}
       onClose={onClose}
       onLibraryChange={onLibraryChange}
-      watchlistAction={
-        memberAction ? (
-          <>
-            {watchButton(titleKey)}
-            {memberAction}
-          </>
-        ) : (
-          watchButton(titleKey)
-        )
-      }
-      watchlistViewers={watchlistPicker()}
+      watchlistAction={watchlistAction(titleKey)}
+      memberAction={memberAction}
+      watchlistViewers={watchlistPicker(false, "drawer")}
     />
   );
 }

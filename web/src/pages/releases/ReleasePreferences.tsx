@@ -32,7 +32,7 @@ import {
 } from "../../lib/extend";
 import { withRuleScores } from "../../lib/qualityRanking";
 import type { QualityProfile, ReleaseCondition, ReleaseRule } from "../../lib/types";
-import type { ConsoleRelease } from "../../lib/releases";
+import { NOT_MEDIA_FILE_REASON, releaseReasonLabel, type ConsoleRelease } from "../../lib/releases";
 import { TitlePicker } from "./TitlePicker";
 
 /**
@@ -400,7 +400,7 @@ function ConditionEditor({
       {valueless ? (
         <p className="text-xs text-fg-muted sm:flex-1">{textOf(desc?.hint)}</p>
       ) : numeric ? (
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <Input
             className="w-24"
             type="number"
@@ -526,7 +526,7 @@ export function RuleEditorCard({
   const [advanced, setAdvanced] = useState(false);
   return (
     <article className={`space-y-3 px-3 py-3 ${r.disabled ? "opacity-60" : ""}`}>
-      <div className="flex items-center gap-2">
+      <div className="flex flex-wrap items-center gap-2 sm:flex-nowrap">
         {handle ? <DragHandle handle={handle} label={t("Move rule")} /> : null}
         {stepNumber != null ? (
           <span className="w-5 text-xs tabular-nums text-fg-muted">{stepNumber}</span>
@@ -534,17 +534,19 @@ export function RuleEditorCard({
         <Input
           aria-label={t("Rule name")}
           value={r.name}
-          className="min-w-0 flex-1 font-medium"
+          className="min-w-36 flex-1 font-medium sm:min-w-0"
           onChange={(e) => onChange({ name: e.target.value })}
         />
-        <Switch
-          aria-label={t("Enabled")}
-          checked={!r.disabled}
-          onChange={(e) => onChange({ disabled: !e.currentTarget.checked })}
-        />
-        <Button variant="ghost" size="icon" aria-label={t("Remove rule")} onClick={onRemove}>
-          <Trash2 size={14} />
-        </Button>
+        <span className="ms-auto flex shrink-0 items-center gap-2">
+          <Switch
+            aria-label={t("Enabled")}
+            checked={!r.disabled}
+            onChange={(e) => onChange({ disabled: !e.currentTarget.checked })}
+          />
+          <Button variant="ghost" size="icon" aria-label={t("Remove rule")} onClick={onRemove}>
+            <Trash2 size={14} />
+          </Button>
+        </span>
       </div>
       <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
         <Select
@@ -778,7 +780,7 @@ export function FilterRulesEditor({
   }
 
   return (
-    <div className="space-y-4 border-t border-border px-5 py-4">
+    <div className="space-y-4 border-t border-border px-4 py-4 sm:px-5">
       <div className="space-y-1">
         <h4 className="text-sm font-medium text-fg">{t("Rules")}</h4>
         <p className="text-xs text-fg-muted">
@@ -958,7 +960,7 @@ export function RulePreview({ profile }: { profile: QualityProfile }) {
     };
   }, [serialized, names, key, mode, requested, attempt]);
   return (
-    <div className="space-y-3 border-t border-border px-5 py-4">
+    <div className="space-y-3 border-t border-border px-4 py-4 sm:px-5">
       <h4 className="text-sm font-medium">{t("Try before saving")}</h4>
       <Select
         aria-label={t("Preview source")}
@@ -1033,19 +1035,29 @@ export function RulePreview({ profile }: { profile: QualityProfile }) {
               </span>
               <Badge
                 variant={
-                  row.rejected ? "warning" : row.preferences?.fallback ? "secondary" : "success"
+                  row.reason === NOT_MEDIA_FILE_REASON
+                    ? "destructive"
+                    : row.rejected
+                      ? "warning"
+                      : row.preferences?.fallback
+                        ? "secondary"
+                        : "success"
                 }
               >
-                {row.rejected
-                  ? row.preferences?.unknown
-                    ? t("Needs verification")
-                    : t("Excluded")
-                  : row.preferences?.fallback
-                    ? t("Fallback")
-                    : t("Matches")}
+                {row.reason === NOT_MEDIA_FILE_REASON
+                  ? t("Rejected")
+                  : row.rejected
+                    ? row.preferences?.unknown
+                      ? t("Needs verification")
+                      : t("Excluded")
+                    : row.preferences?.fallback
+                      ? t("Fallback")
+                      : t("Matches")}
               </Badge>
             </div>
-            {row.reason && <p className="mb-1 text-xs text-danger">{row.reason}</p>}
+            {row.reason && (
+              <p className="mb-1 text-xs text-danger">{releaseReasonLabel(row.reason)}</p>
+            )}
             {row.preferences?.explanations.map((e) => (
               <p key={e.id} className="text-xs text-fg-muted">
                 <span className="font-medium">{e.name}</span>

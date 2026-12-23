@@ -19,6 +19,11 @@ const defaultBudgetLeaseTimeout = config.MaxIndexerTimeoutSeconds * time.Second
 func reapBudgetLeases(ctx context.Context, db *sql.DB, now time.Time) error {
 	// The matching provisional charges are excluded from completed usage.
 	// Dropping an expired lease is enough to stop it holding capacity.
+	// Look first: most runs find nothing expired and should not write.
+	var expired bool
+	if err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM newznab_budget_leases WHERE expires_at<=?)`, now.UnixNano()).Scan(&expired); err != nil || !expired {
+		return err
+	}
 	_, err := db.ExecContext(ctx, `DELETE FROM newznab_budget_leases WHERE expires_at<=?`, now.UnixNano())
 	return err
 }
@@ -67,13 +72,19 @@ func (c *Client) reserveDBBudget(ctx context.Context, ep quotaEndpoint, day, kin
 	if err := writeBudgetCharge(ctx, tx, ep.id, day, kind, feed, 1, store.BoolInt(pending)); err != nil {
 		return nil, err
 	}
+	keep := keepFlight(ctx) && kind == "hit"
 	if !pending {
+		if keep {
+			if _, err := tx.ExecContext(ctx, `UPDATE newznab_budget SET keep_hits=keep_hits+1 WHERE indexer_id=? AND day=?`, ep.id, day); err != nil {
+				return nil, err
+			}
+		}
 		return func(sent bool) (bool, error) { return sent, nil }, tx.Commit()
 	}
 	lease := rand.Text()
 	expires := now.Add(max(timeout, defaultBudgetLeaseTimeout) + budgetLeaseGrace)
-	if _, err := tx.ExecContext(ctx, `INSERT INTO newznab_budget_leases(id, indexer_id, day, kind, feed, expires_at)
-		VALUES (?, ?, ?, ?, ?, ?)`, lease, ep.id, day, kind, store.BoolInt(feed), expires.UnixNano()); err != nil {
+	if _, err := tx.ExecContext(ctx, `INSERT INTO newznab_budget_leases(id, indexer_id, day, kind, feed, expires_at,keep_hit)
+		VALUES (?, ?, ?, ?, ?, ?,?)`, lease, ep.id, day, kind, store.BoolInt(feed), expires.UnixNano(), store.BoolInt(keep)); err != nil {
 		return nil, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -85,7 +96,7 @@ func (c *Client) reserveDBBudget(ctx context.Context, ep quotaEndpoint, day, kin
 			defer cancel()
 			return c.settleBudgetLease(wctx, lease, ep.id, day, kind, feed, sent)
 		}
-		if !playbackAccounting(ctx) || store.DialectOf(c.db) != store.SQLite {
+		if !c.playbackAccounting(ctx) || store.DialectOf(c.db) != store.SQLite {
 			return settle(context.WithoutCancel(ctx), 2*time.Second)
 		}
 		// Use a fresh context. The immediate admission policy must not be
@@ -108,13 +119,18 @@ func (c *Client) settleBudgetLease(ctx context.Context, lease, id, day, kind str
 	if _, err := tx.ExecContext(ctx, `UPDATE newznab_budget SET day=day WHERE indexer_id=? AND day=?`, id, day); err != nil {
 		return false, err
 	}
-	var removed string
-	err = tx.QueryRowContext(ctx, `DELETE FROM newznab_budget_leases WHERE id=? RETURNING id`, lease).Scan(&removed)
+	var keep int
+	err = tx.QueryRowContext(ctx, `DELETE FROM newznab_budget_leases WHERE id=? RETURNING keep_hit`, lease).Scan(&keep)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
 	if err != nil {
 		return false, err
+	}
+	if keep != 0 && sent {
+		if _, err := tx.ExecContext(ctx, `UPDATE newznab_budget SET keep_hits=keep_hits+1 WHERE indexer_id=? AND day=?`, id, day); err != nil {
+			return false, err
+		}
 	}
 	// A sent request keeps the charge. An unsent request returns it along
 	// with its provisional offset.

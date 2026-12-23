@@ -340,10 +340,16 @@ func (e *encoderPipeline) runOnce(ctx context.Context, ffmpegBin, accel string, 
 		_ = cmd.Wait()
 		return false, fmt.Errorf("bdj/stream: own ffmpeg process: %w", ownErr)
 	}
+	waited := false
 	defer func() {
 		mediaproc.Stop(cmd)
 		if cleanup != nil {
 			cleanup()
+		}
+		if !waited {
+			_ = stdin.Close()
+			_ = stdout.Close()
+			_ = cmd.Wait()
 		}
 	}()
 
@@ -386,6 +392,7 @@ func (e *encoderPipeline) runOnce(ctx context.Context, ffmpegBin, accel string, 
 	}()
 
 	wg.Wait()
+	waited = true
 	waitErr := cmd.Wait()
 
 	if resizedFlag {

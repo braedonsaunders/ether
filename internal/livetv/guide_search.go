@@ -97,7 +97,7 @@ func backfillGuideSearch(ctx context.Context, tx *sql.Tx) error {
 }
 
 const postgresGuideSearchCTE = `WITH gc(source_id, guide_id, name, logo, search_name, search_id, search_names) AS (
-	SELECT source_id, guide_id, name, logo, search_name, search_id, search_names FROM livetv_guide_channels
+	SELECT source_id, guide_id, name, logo, search_name, search_id, search_names FROM livetv_active_guide_channels
 	UNION ALL
 	SELECT source_id, channel_id, channel_id, '',
 		livetv_guide_search_fold(channel_id), livetv_guide_search_fold(channel_id), '[]'

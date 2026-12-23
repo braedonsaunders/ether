@@ -78,6 +78,21 @@ func (p *Planner) Run(ctx context.Context) (Plan, error) {
 	return total, firstErr
 }
 
+// RunViewer reconciles a single viewer's schedule using the same planning
+// and locking rules as the background planner.
+func (p *Planner) RunViewer(ctx context.Context, userID int64) error {
+	now := time.Now()
+	if p.Now != nil {
+		now = p.Now()
+	}
+	rules, err := p.Store.Rules(ctx, userID)
+	if err != nil {
+		return err
+	}
+	_, err = p.runUser(ctx, now, userID, rules)
+	return err
+}
+
 func (p *Planner) runUser(ctx context.Context, now time.Time, userID int64, rules []Rule) (Plan, error) {
 	from, until := now.Add(-12*time.Hour), now.Add(Horizon)
 	query := JobQuery{UserID: userID, From: now.Add(-lookback), Until: until}
@@ -148,6 +163,7 @@ func (p *Planner) reconcile(ctx context.Context, now time.Time, query JobQuery, 
 	}
 
 	recorded := make(map[string]bool)
+	var findRecording func(string) (bool, error)
 	var lookupErr error
 	plan := expand(now, p.Location, rules, guide, jobs, leased, func(key string) bool {
 		if found, checked := recorded[key]; checked {
@@ -156,7 +172,13 @@ func (p *Planner) reconcile(ctx context.Context, now time.Time, query JobQuery, 
 		if lookupErr != nil {
 			return false
 		}
-		found, err := hasRecording(ctx, tx, query.UserID, key)
+		if findRecording == nil {
+			findRecording, lookupErr = recordingMatcher(ctx, tx, query.UserID)
+			if lookupErr != nil {
+				return false
+			}
+		}
+		found, err := findRecording(key)
 		lookupErr = err
 		recorded[key] = found
 		return found

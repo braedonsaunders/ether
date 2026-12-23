@@ -152,7 +152,10 @@ func (s *Service) commitGuideReview(ctx context.Context, req GuideMatchRequest) 
 		if req.AI == "commit" {
 			entries[i].AfterSource = c.GuideSourceID
 		}
-		b, _ := json.Marshal(c)
+		b, e := marshalStoredChannel(c)
+		if e != nil {
+			return res, e
+		}
 		result, e := tx.ExecContext(ctx, `UPDATE livetv_channels SET data=? WHERE id=? AND CAST(data AS TEXT)=?`, string(b), c.ID, string(raw))
 		if e != nil {
 			return res, e

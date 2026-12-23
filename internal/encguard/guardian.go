@@ -19,6 +19,7 @@ import (
 	"os"
 	"os/exec"
 	"runtime"
+	"sync"
 	"time"
 )
 
@@ -67,38 +68,45 @@ func run(path string, argv []string) int {
 	if err := cmd.Start(); err != nil {
 		return 127
 	}
+	flushOutput := sync.OnceFunc(func() { close(ready) })
+	wait := sync.OnceValue(cmd.Wait)
+	var cleanup func()
+	stop := sync.OnceFunc(func() {
+		if cleanup == nil {
+			// Job ownership was never established on Windows.
+			_ = cmd.Process.Kill()
+			return
+		}
+		Stop(cmd.Process)
+		cleanup()
+	})
+	defer func() {
+		flushOutput()
+		stop()
+		_ = wait()
+	}()
+
 	cleanup, err := Own(cmd.Process)
 	if err != nil {
-		close(ready)
-		_ = cmd.Process.Kill()
-		_ = cmd.Wait()
 		return 127
 	}
 	pid := uint64(cmd.Process.Pid)
 	handshake := [8]byte{byte(pid >> 56), byte(pid >> 48), byte(pid >> 40), byte(pid >> 32), byte(pid >> 24), byte(pid >> 16), byte(pid >> 8), byte(pid)}
 	if _, err := os.Stdout.Write(handshake[:]); err != nil {
-		close(ready)
-		Stop(cmd.Process)
-		cleanup()
-		_ = cmd.Wait()
 		return 127
 	}
-	close(ready)
+	flushOutput()
 	lost := make(chan struct{})
 	go func() { _, _ = io.Copy(io.Discard, os.Stdin); close(lost) }()
 	done := make(chan error, 1)
-	go func() { done <- cmd.Wait() }()
+	go func() { done <- wait() }()
 	var exitErr error
 	select {
 	case exitErr = <-done:
 	case <-lost:
-		Stop(cmd.Process)
-		cleanup()
+		stop()
 		exitErr = <-done
 	}
-	// Clean up descendants even when the encoder exited before them.
-	Stop(cmd.Process)
-	cleanup()
 	if exitErr != nil {
 		return 1
 	}

@@ -265,6 +265,9 @@ func (c *URLClient) do(ctx context.Context, req Request) (*http.Response, contex
 		return nil, nil, err
 	}
 	ctx, cancel, deadline := deadlineFor(ctx, req, c.timeout)
+	if c.plain {
+		ctx = safefetch.WithLinkLocalBlocked(ctx)
+	}
 	if c.trusted {
 		ctx = safefetch.WithTrustedOriginFor(ctx, c.base.String(), target)
 	}

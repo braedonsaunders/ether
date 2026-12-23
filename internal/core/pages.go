@@ -194,6 +194,8 @@ type RowLook struct {
 	SkipRepeats bool `json:"skipRepeats,omitempty"`
 	// BannerSource applies to the featured banner. Empty follows the default.
 	BannerSource string `json:"bannerSource,omitempty"`
+	// CleanBackdrop skips logo/title compositing on wide cards.
+	CleanBackdrop bool `json:"cleanBackdrop,omitempty"`
 }
 
 // ValidRowStyle reports whether s is a row style an owner may choose.
