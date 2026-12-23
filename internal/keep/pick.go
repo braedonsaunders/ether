@@ -285,9 +285,9 @@ func (s *Store) latestPick(ctx context.Context, keepID int64, key core.RatingKey
 
 // Pick starts the job for the release token names in the title's ready
 // candidate list. It refuses with ErrPinned under a strict pin, ErrBusy
-// while a job is queued or running or an add is open, and ErrChoiceStale
-// when the token is not current. A parked job is superseded, otherwise a
-// job is added; every token of the list is revoked in the same
+// while a job (but a season's) is queued or running or an add is open, and
+// ErrChoiceStale when the token is not current. The title's job is superseded,
+// or else one is added; every token of the list is revoked in the same
 // transaction. The binding of a bound title moves only when the picked
 // release is published.
 func (s Service) Pick(ctx context.Context, p Principal, key core.RatingKey, token string) (string, error) {
@@ -414,10 +414,10 @@ func (s Service) ClearPick(ctx context.Context, p Principal, key core.RatingKey)
 }
 
 // pickTx runs fn under the keep's lock after Act's checks: the title is
-// kept, has no open add and no queued or running job; unless clearing, no
-// strict pin chooses its release. fn gets the keep as locked and cur, the
-// parked job, if any. Before keep/22 there is no candidate list:
-// ErrPending.
+// kept, has no open add and no queued or running job but a season's, which a
+// pick replaces; unless clearing, no strict pin chooses its release. fn gets the
+// keep as locked and cur, the job to replace, if any. Before keep/22 there is no
+// candidate list: ErrPending.
 func (s Service) pickTx(ctx context.Context, key core.RatingKey, clearing bool, fn func(*Store, *sql.Tx, Keep, *Job) error) error {
 	return s.Store.tx(ctx, func(tx *sql.Tx) error {
 		st := s.Store.WithTx(tx)
@@ -446,7 +446,7 @@ func (s Service) pickTx(ctx context.Context, key core.RatingKey, clearing bool, 
 		}
 		var cur *Job
 		switch j, err := activeJob(ctx, tx, k.ID, key); {
-		case err == nil && j.Status != JobParked:
+		case err == nil && j.Status != JobParked && (clearing || j.Kind != JobSeason):
 			return ErrBusy
 		case err == nil:
 			cur = &j

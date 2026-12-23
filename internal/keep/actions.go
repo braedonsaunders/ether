@@ -69,8 +69,9 @@ func ShownName(name string) (string, bool) {
 
 // Act replaces the title's current job with a new job in a batch of its
 // own and returns that batch. It refuses with ErrBusy while a job is queued
-// or running or any add of the title is open, and never edits a job row
-// except through SupersedeJob. Only a Retry of a job stopped at the file
+// or running or any add of the title is open (a Search replaces a season's job
+// also while that is queued or running), and never edits a job row except
+// through SupersedeJob. Only a Retry of a job stopped at the file
 // selection of its own open add goes on with that job (retryStop). Search needs no job to replace.
 func (s Service) Act(ctx context.Context, p Principal, key core.RatingKey, a Action) (string, error) {
 	if !p.allows("sources.manage") {
@@ -115,7 +116,7 @@ func (s Service) Act(ctx context.Context, p Principal, key core.RatingKey, a Act
 			}
 			return ErrBusy
 		}
-		if err == nil && cur.Status != JobParked {
+		if err == nil && cur.Status != JobParked && (a != ActionSearch || cur.Kind != JobSeason) {
 			return ErrBusy
 		}
 		if a == ActionSearch && (err == nil || errors.Is(err, ErrNotFound)) {

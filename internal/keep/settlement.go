@@ -263,7 +263,9 @@ func (s *Store) SettleDispatch(ctx context.Context, by Settler, in Settlement, n
 		// the title is not wanted any more, nothing goes on from there: no
 		// copy is bound or handed on, what is still on its way is not followed,
 		// and the job ends.
-		wanted, err := st.wanted(ctx, k.ID)
+		asks := j
+		asks.KeepID = k.ID // also when the job is gone
+		wanted, err := st.permitted(ctx, asks)
 		if err != nil {
 			return err
 		}
@@ -762,6 +764,10 @@ const attemptFailed = "failed"
 // UnconfirmedMisses spends a release for a job: two sends again after the
 // first miss, unconfirmed or unselected, then the next candidate.
 const UnconfirmedMisses = 3
+
+// AttemptUnfit is the attempt record of a season's release that the title's
+// profile, pins or blocks do not take (any more).
+const AttemptUnfit = "unfit"
 
 // attemptHeld is the attempt record of a release an account has already
 // under an item Keep may not use.

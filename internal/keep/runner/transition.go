@@ -213,13 +213,12 @@ func resolve(j keep.Job, e event) keep.Job {
 		j = keep.NoteAttempts(j, r.Attempts, e.now)
 	}
 	j.Found = r.Found != "" && !keep.Spent(j.Attempts, r.Found, r.FoundContent)
-	picked := j.Reason == keep.ReasonPicked
-	if picked {
+	picked, season := j.Reason == keep.ReasonPicked, j.Kind == keep.JobSeason
+	if picked || season {
 		// A retry may move an exact pick's probe cursor, never its identity;
 		// private is sticky (keep.NextPick).
 		j.ResumeRelease = keep.NextPick(j.ResumeRelease, r.ResumeRelease, r.PickPrivate)
-	}
-	if !picked {
+	} else {
 		// A definitive search supersedes the previous automatic choice.
 		// A transient wait can resume where the last search stopped.
 		switch {
@@ -323,6 +322,14 @@ func resolve(j keep.Job, e event) keep.Job {
 		j.Status, j.Outcome = keep.JobFailed, keep.JobExhausted
 		j.RetryAt, j.WaitUntil, j.WaitingSince, j.Park = time.Time{}, time.Time{}, time.Time{}, ""
 	}
+	if season && seasonEnds(j, r, wasDownloading, e.now) {
+		// An outcome that warns nobody, on an older server neither.
+		j.Status, j.Outcome, j.Reason = keep.JobFailed, keep.JobNoRelease, ""
+		j.RetryAt, j.WaitUntil, j.WaitingSince, j.Park = time.Time{}, time.Time{}, time.Time{}, ""
+		j.SetAccountWait("", "", e.now, time.Time{})
+		j.SetSelectionStop("")
+		return j
+	}
 	j.StopSelection(r.SelectionStop, r.StopUntil)
 	j.SetAccountWait(r.WaitProviderID, r.WaitAccountFP, e.now, r.ReleaseDate)
 	// A paid retry on a full account uses the normal rematch interval.
@@ -336,7 +343,24 @@ func resolve(j keep.Job, e event) keep.Job {
 	return j
 }
 
-// pickSpent reports whether the picked job j's release has a spent attempt
+// seasonEnds reports whether a season's job is over: its release cannot be had
+// now, whether by its rules, by every account that could take it or by what
+// became of its add, or its title cannot use it. Whatever only has to be waited
+// for, an account or a download, ends nothing.
+func seasonEnds(j keep.Job, r Result, downloading bool, now time.Time) bool {
+	switch r.Verdict {
+	case Matched:
+		return false
+	case NoRelease, Refused, Exhausted, AwaitingAdd:
+		return true
+	case Unreleased, Renumbered:
+		return !downloading
+	}
+	p, _ := keep.ParsePick(j.ResumeRelease)
+	return pickSpent(j) || !keep.HeldUntil(j.Attempts, p.Release, p.Content, now).IsZero() || IsPermanent(r.Err) && r.SelectionStop == ""
+}
+
+// pickSpent reports whether the exact release of job j has a spent attempt
 // (keep.Spent).
 func pickSpent(j keep.Job) bool {
 	p, ok := keep.ParsePick(j.ResumeRelease)

@@ -161,6 +161,7 @@ const (
 	JobAdd     JobKind = "add"
 	JobRetry   JobKind = "retry"
 	JobPutBack JobKind = "put-back"
+	JobSeason  JobKind = "season" // one release for a season of a kept show (seasonjob.go)
 )
 
 // JobStatus is where a job is in its run.

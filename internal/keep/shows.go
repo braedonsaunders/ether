@@ -112,9 +112,10 @@ func (s *Store) readListed(ctx context.Context, p *Page, after int64, n int, e E
 
 // takeUp follows a person's press on a title only its show kept, in its
 // transaction: the title is listed now, and searched for if it never had a
-// copy and nothing is at work on it. As a Search it never replaces a pick,
-// waiting or failed: ClearPick does. One that has a copy, or lost it, gets no
-// job from a press, as any other title.
+// copy and nothing is at work on it; a season's job for it becomes the
+// person's (takeOver). As a Search it never replaces a pick, waiting or failed:
+// ClearPick does. One that has a copy, or lost it, gets no job from a press, as
+// any other title.
 func (s *Store) takeUp(ctx context.Context, tx *sql.Tx, k Keep, batch string) error {
 	in := s.WithTx(tx)
 	in.quiet = true // the press is one change
@@ -134,7 +135,14 @@ func (s *Store) takeUp(ctx context.Context, tx *sql.Tx, k Keep, batch string) er
 		if _, picked, err := in.latestPick(ctx, k.ID, k.TitleKey); err != nil || picked {
 			return errors.Join(err, s.evidence(ctx, tx, EvidenceKeep(k.ID)))
 		}
-		if _, err := in.AddJob(ctx, Job{KeepID: k.ID, Kind: JobAdd, Batch: batch}); err != nil {
+		j, err := activeJob(ctx, tx, k.ID, k.TitleKey)
+		switch {
+		case err == nil && j.Kind == JobSeason:
+			err = in.takeOver(ctx, tx, j, batch)
+		case err == nil || errors.Is(err, ErrNotFound):
+			_, err = in.AddJob(ctx, Job{KeepID: k.ID, Kind: JobAdd, Batch: batch})
+		}
+		if err != nil {
 			return err
 		}
 	}
@@ -144,11 +152,11 @@ func (s *Store) takeUp(ctx context.Context, tx *sql.Tx, k Keep, batch string) er
 // leaveToShow follows the last person's Unkeep of a title its show still
 // keeps, in its transaction: the title leaves the list, and whatever was
 // started for people ends, a search or a pick, at work or failed, with what it
-// warned of. What an open add of it brings stays on the account, tied to
-// nothing, as after an Unkeep.
+// warned of. A season's job goes on: it was the show's. What an open add of a
+// person's brings stays on the account, tied to nothing, as after an Unkeep.
 func (s *Store) leaveToShow(ctx context.Context, tx *sql.Tx, id int64) error {
 	st := s.WithTx(tx)
-	jobs, err := st.lockIDs(ctx, `SELECT id FROM keep_jobs WHERE keep_id=? AND (status IN ('queued','running','waiting') OR status='failed' AND id=(SELECT MAX(id) FROM keep_jobs WHERE keep_id=?))`, id, id)
+	jobs, err := st.lockIDs(ctx, `SELECT id FROM keep_jobs WHERE keep_id=? AND kind<>'`+string(JobSeason)+`' AND (status IN ('queued','running','waiting') OR status='failed' AND id=(SELECT MAX(id) FROM keep_jobs WHERE keep_id=?))`, id, id)
 	if err != nil {
 		return err
 	}

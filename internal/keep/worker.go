@@ -11,7 +11,7 @@ import (
 )
 
 // CheckLease lets a long step notice Unkeep, replacement, changed settings, or
-// that the show which alone keeps the title does not want it any more (wanted),
+// that nothing may be done for the title any more (permitted),
 // between renewals. Advance rechecks under lock before committing any result.
 func (s *Store) CheckLease(ctx context.Context, j Job) error {
 	clock, args, err := s.clockSQL(ctx)
@@ -29,7 +29,7 @@ func (s *Store) CheckLease(ctx context.Context, j Job) error {
 	if err != nil {
 		return err
 	}
-	if ok, err := s.wanted(ctx, j.KeepID); err != nil || !ok {
+	if ok, err := s.permitted(ctx, j); err != nil || !ok {
 		return cmp.Or(err, ErrStale)
 	}
 	return nil
@@ -70,7 +70,7 @@ func (s *Store) Advance(ctx context.Context, expected Job, node string, epoch in
 		st.stepAt = now
 		current := settings == j.KeepRevision && binding == j.BindingRevision
 		if current { // a job for what nobody wants ends here
-			if current, err = st.wanted(ctx, j.KeepID); err != nil {
+			if current, err = st.permitted(ctx, j); err != nil {
 				return err
 			}
 		}

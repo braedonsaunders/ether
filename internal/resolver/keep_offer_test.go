@@ -1,0 +1,106 @@
+package resolver
+
+import (
+	"reflect"
+	"testing"
+
+	"github.com/braedonsaunders/ether/internal/core"
+)
+
+// A release a season search found is ranked again as it was then, for the
+// episode it was found for and for another, and no source is asked.
+func TestOfferedForKeep(t *testing.T) {
+	pack := lanternRow("pack", "Paper.Lanterns.S02.1080p.WEB-DL.H264-GRP", 20000)
+	several := lanternRow("several", "Paper.Lanterns.S01-S03.1080p.WEB-DL.H264-GRP", 60000)
+	one := lanternRow("single1", "Paper.Lanterns.S02E01.1080p.WEB-DL.H264-GRP", 2000)
+	private := lanternRow("private", "Paper.Lanterns.S02.1080p.BluRay.x264-GRP", 30000)
+	private.Private = true
+	uhd := lanternRow("uhd", "Paper.Lanterns.S02.2160p.WEB-DL.H265-GRP", 90000)
+	wrong := lanternRow("wrongseason", "Paper.Lanterns.S03.1080p.WEB-DL.H264-GRP", 20000)
+	other := lanternRow("othershow", "Harbor.Lights.S02.1080p.WEB-DL.H264-GRP", 20000)
+	all := []core.Release{pack, several, one, private, uhd, wrong, other}
+	s, idx := seasonService(t, all...)
+	episodes := []*core.Title{lanternEpisode(2, 1), lanternEpisode(2, 3)}
+	// What a season's job carries of a row, for the episode of its list.
+	carried := func(r core.Release) core.Release {
+		return core.Release{Protocol: core.ProtocolTorrent, IndexerID: r.IndexerID, ID: r.ID, InfoHash: r.TorrentInfoHash(), Name: r.Name, Size: r.Size, Private: r.Private, Target: r.Target}
+	}
+	found := map[string][2]*core.Release{}
+	for i, title := range episodes {
+		rows, err := s.SearchSeasonForKeep(t.Context(), title, "1080p", "idx")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, r := range rows {
+			at := found[r.Name]
+			at[i] = &r
+			found[r.Name] = at
+		}
+	}
+	for name, n := range map[string]int{pack.Name: 2, several.Name: 2, one.Name: 1, private.Name: 2, uhd.Name: 0, wrong.Name: 0, other.Name: 0} {
+		have := 0
+		for _, r := range found[name] {
+			if r != nil {
+				have++
+			}
+		}
+		if have != n {
+			t.Fatalf("%s is in %d lists, want %d", name, have, n)
+		}
+	}
+	idx.asked = nil
+	for _, r := range all {
+		offer := carried(r)
+		for _, at := range found[r.Name] {
+			if at != nil {
+				offer = carried(*at)
+			}
+		}
+		for i, title := range episodes {
+			rows, err := s.OfferedForKeep(t.Context(), title, "1080p", offer)
+			if err != nil {
+				t.Fatal(r.Name, err)
+			}
+			want := found[r.Name][i]
+			if want == nil {
+				if len(rows) != 0 {
+					t.Errorf("%s: taken for episode %d", r.Name, title.Episode)
+				}
+				continue
+			}
+			if len(rows) != 1 || rows[0].ID != want.ID || rows[0].IndexerID != want.IndexerID || rows[0].Private != want.Private || rows[0].Size != want.Size || !reflect.DeepEqual(rows[0].Target, want.Target) {
+				t.Errorf("%s, episode %d: %+v, want %+v", r.Name, title.Episode, rows, *want)
+			}
+		}
+	}
+	offer := carried(*found[pack.Name][0])
+	refused := func(name string) {
+		t.Helper()
+		if rows, err := s.OfferedForKeep(t.Context(), episodes[0], "1080p", offer); err != nil || len(rows) != 0 {
+			t.Errorf("%s: %v %v", name, names(rows), err)
+		}
+	}
+	if err := s.setTitleBlock(t.Context(), episodes[0], pack.ID, pack.Name, true, nil); err != nil {
+		t.Fatal(err)
+	}
+	refused("blocked")
+	if err := s.setTitleBlock(t.Context(), episodes[0], pack.ID, pack.Name, false, nil); err != nil {
+		t.Fatal(err)
+	}
+	if rows, err := s.OfferedForKeep(t.Context(), episodes[0], "1080p", offer); err != nil || len(rows) != 1 {
+		t.Fatalf("unblocked: %v %v", names(rows), err)
+	}
+	if _, err := s.PinWithFallback(t.Context(), episodes[0].Key, "", *found[several.Name][0], "", false); err != nil {
+		t.Fatal(err)
+	}
+	refused("another one is pinned")
+	if _, err := s.OfferedForKeep(t.Context(), episodes[1], "deleted", offer); err != ErrUnknownProfile {
+		t.Errorf("a missing profile: %v", err)
+	}
+	if _, err := s.OfferedForKeep(core.WithExplicitPlay(t.Context()), episodes[1], "1080p", offer); err != core.ErrNotFound {
+		t.Errorf("for a Play: %v", err)
+	}
+	if len(idx.asked) != 0 {
+		t.Errorf("asked %+v", idx.asked)
+	}
+}

@@ -42,7 +42,10 @@ type Sources struct {
 	// SearchSeason finds a release again that was picked from a season's list
 	// (keep.Pick.Season), at the source it came from and no other:
 	// resolver.SearchSeasonForKeep. Nil searches for it as for any other.
-	SearchSeason      func(ctx context.Context, t *core.Title, profile, source string) ([]core.Release, error)
+	SearchSeason func(ctx context.Context, t *core.Title, profile, source string) ([]core.Release, error)
+	// Offered ranks the one release a season's job carries, without a search:
+	// resolver.OfferedForKeep.
+	Offered           func(ctx context.Context, t *core.Title, profile string, rel core.Release) ([]core.Release, error)
 	WithinLimits      func(t *core.Title, profile string, rel core.Release) (bool, error) // resolver.KeepWithinLimits; nil allows every release
 	Inventories       func(context.Context) []debrid.KeepInventory
 	UsenetFingerprint string
@@ -118,9 +121,9 @@ type pass struct {
 
 // Resume carries source identity across a wait. Next advances through the
 // ordered detail probes when a large account needs multiple bounded reads.
-// A picked job's record also carries the rest of its keep.Pick (content,
-// target, name, size, private, season) under the same JSON names; automatic
-// records leave them empty.
+// A picked job's record, and a season's, also carries the rest of its keep.Pick
+// (content, target, name, size, private, season) under the same JSON names;
+// automatic records leave them empty.
 type Resume struct {
 	Version    int    `json:"v"`
 	Source     string `json:"source"`
@@ -253,6 +256,7 @@ func (p *pass) Run(ctx context.Context, j keep.Job) (out runner.Result) {
 	key := request{title: j.TitleKey, profile: k.Profile}
 	var prior Resume
 	picked := j.Reason == keep.ReasonPicked
+	exact := picked || j.Kind == keep.JobSeason // its record names the release
 	key.picked = picked
 	if j.ResumeRelease != "" {
 		if json.Unmarshal([]byte(j.ResumeRelease), &prior) != nil {
@@ -292,7 +296,7 @@ func (p *pass) Run(ctx context.Context, j keep.Job) (out runner.Result) {
 			return runner.Result{Err: err}
 		}
 	}
-	if picked {
+	if exact {
 		if _, ok := keep.ParsePick(j.ResumeRelease); !ok {
 			// Only a new pick or Clear can replace an unusable identity: a
 			// missing or malformed source, release, content or file target.
@@ -323,14 +327,14 @@ func (p *pass) Run(ctx context.Context, j keep.Job) (out runner.Result) {
 				core.NotePrivateHashes(ctx, []string{d.ContentKey})
 			}
 			if p.ResumeSelection != nil && j.Kind != keep.JobPutBack && j.Adds > 0 && d.JobID == j.ID && d.State == keep.DispatchResumeReady && d.Charged {
-				if !picked || prior.dispatched(d) {
+				if !exact || prior.dispatched(d) {
 					selecting = &open[i]
 				}
 			}
 		}
 	}
 
-	if picked || prior.Prefix != "" {
+	if exact || prior.Prefix != "" {
 		key.choice = j.ResumeRelease
 	}
 	p.marked = key.marked
@@ -358,7 +362,7 @@ func (p *pass) Run(ctx context.Context, j keep.Job) (out runner.Result) {
 	}
 	if selecting != nil {
 		d, ok = p.copyOf(ctx, j, k.Profile, prior, picked, now)
-		sawPrivate = picked && d.result.PickPrivate
+		sawPrivate = exact && d.result.PickPrivate
 		if !ok {
 			return p.resume(stepCtx, j, *selecting, k.Profile)
 		}
@@ -390,7 +394,7 @@ func (p *pass) Run(ctx context.Context, j keep.Job) (out runner.Result) {
 		if !found {
 			d = p.match(mctx, t, k.Profile, prior, picked, now)
 		}
-		sawPrivate = picked && d.result.PickPrivate
+		sawPrivate = exact && d.result.PickPrivate
 		// Keep's own refusals the search met, recorded with the verdict.
 		d.result.Coverage = strings.Join(coverage.KeepCoverage(), ",")
 		if d.result.Search != nil {
@@ -432,7 +436,7 @@ func (p *pass) Run(ctx context.Context, j keep.Job) (out runner.Result) {
 			}
 		}
 	}
-	sawPrivate = sawPrivate || picked && d.result.PickPrivate // a cached decision
+	sawPrivate = sawPrivate || exact && d.result.PickPrivate // a cached decision
 	r := d.result
 	if len(d.routes) > 0 {
 		// Bridge the gap between verification and the durable binding. A cached
@@ -557,8 +561,15 @@ const (
 const maxShareWaits = 3
 
 func (p *pass) match(ctx context.Context, t *core.Title, profile string, prior Resume, picked bool, now time.Time) (d decision) {
-	search := p.Search
-	if picked && prior.Season && p.SearchSeason != nil {
+	search, season := p.Search, p.job.Kind == keep.JobSeason
+	switch {
+	case season && p.Offered == nil:
+		return decision{result: runner.Result{Err: runner.Permanent(errors.New("keep: incomplete matcher sources"))}}
+	case season:
+		search = func(ctx context.Context, t *core.Title, profile string) ([]core.Release, error) {
+			return p.Offered(ctx, t, profile, prior.release())
+		}
+	case picked && prior.Season && p.SearchSeason != nil:
 		search = func(ctx context.Context, t *core.Title, profile string) ([]core.Release, error) {
 			return p.SearchSeason(ctx, t, profile, prior.Source)
 		}
@@ -617,7 +628,7 @@ func (p *pass) match(ctx context.Context, t *core.Title, profile string, prior R
 			d.result.ResumeRelease = kept.encode()
 		}()
 	}
-	if searchErr == nil {
+	if searchErr == nil && !season { // nobody was asked for that
 		// Set before the pick narrows the rows; the choice is filled in
 		// below. Every exit carries it to the history.
 		search := &keep.HistorySearch{Found: len(rows)}
@@ -626,23 +637,26 @@ func (p *pass) match(ctx context.Context, t *core.Title, profile string, prior R
 			search.Name, search.Size, search.Why = r.Name, r.Size, why
 		}
 	}
-	if picked {
+	if picked || season {
 		rows, prior = prior.exact(rows)
-		// Every exit says whether the pick is private now (Run, resolve).
+		// Every exit says whether the release is private now (Run, resolve).
 		defer func() { d.result.PickPrivate = prior.Private }()
 	}
 	rows = slices.DeleteFunc(slices.Clone(rows), func(r core.Release) bool {
 		// Private torrents match as Play would use them; Usenet is unchanged.
 		return r.ID == "" || r.Protocol == core.ProtocolUsenet && r.Private || r.Protocol != core.ProtocolTorrent && r.Protocol != core.ProtocolUsenet
 	})
-	if picked {
+	if picked || season {
 		if d, decided := prior.afterSearch(len(rows) != 0, searchErr, shareWait, capped); decided {
+			if season && d.gone {
+				d.result.Attempts[0].Outcome = keep.AttemptUnfit
+			}
 			return d
 		}
 	}
 	var best Resume
 	switch {
-	case picked && len(rows) != 0:
+	case (picked || season) && len(rows) != 0:
 		chose(rows[0], keep.ChosePicked)
 		// A pick's cursor always carries its whole identity.
 		best = prior.pick()
@@ -1276,6 +1290,11 @@ func (r Resume) exact(rows []core.Release) ([]core.Release, Resume) {
 		out[i].Private = r.Private
 	}
 	return out, r
+}
+
+// release is what a season's job carries, as its source listed it.
+func (r Resume) release() core.Release {
+	return core.Release{Protocol: core.ProtocolTorrent, IndexerID: r.Source, ID: r.Release, InfoHash: r.Content, Name: r.Name, Size: r.Size, Private: r.Private, Target: r.target()}
 }
 
 // target is a fresh copy of the pick's stored file target; nil when it is

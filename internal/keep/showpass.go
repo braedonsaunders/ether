@@ -37,8 +37,8 @@ const showPassStep = 34
 
 // ShowStep is the version of Keep's schema a server has to know before shows
 // are looked at beside it: one that does not lists their episodes one by one,
-// and ends a show without them.
-const ShowStep = showPassStep
+// and ends a show without them. One that does not know a season's job closes it.
+const ShowStep = seasonJobStep
 
 func init() {
 	// keep_members is the catalogue's list as the last pass saw it, kept or not.

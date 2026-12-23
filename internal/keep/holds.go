@@ -225,6 +225,12 @@ func (s *Store) Publish(ctx context.Context, j Job, h Hold, r Route, b Binding) 
 		}
 		if job.ID == 0 || job.Revision != j.Revision || job.KeepID != k.ID || !job.active() || job.Status == JobRunning && (job.OwnerNode != j.OwnerNode || !job.LeaseUntil.After(at)) {
 			refused = ErrStale
+		} else if job.Kind == JobSeason { // bindLocked asks for any other
+			if ok, err := st.permitted(ctx, job); err != nil {
+				return err
+			} else if !ok {
+				refused = ErrStale
+			}
 		}
 		if refused != nil && r.Origin != OriginAdded {
 			return refused

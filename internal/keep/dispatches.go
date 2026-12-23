@@ -197,8 +197,8 @@ func scanPaged(row interface{ Scan(...any) error }) (Dispatch, error) {
 // another add of the content, and the row carries that later database
 // time. While an add of the job's title is open (TitleDispatches) only the
 // same content on the same account gets past to the unique key; anything
-// else is refused (ErrTitleAddOpen). A title only a show keeps, and the show
-// does not want, is stale (wanted). Leadership: the epoch of an AsLeader view, else d.Epoch; epoch 0
+// else is refused (ErrTitleAddOpen). A job nothing may be done for is stale
+// (permitted). Leadership: the epoch of an AsLeader view, else d.Epoch; epoch 0
 // only while no node leads (a server without a cluster). It changes no
 // job: neither its revision nor its adds.
 func (s *Store) BeginDispatch(ctx context.Context, d Dispatch) (Dispatch, error) {
@@ -244,7 +244,7 @@ func (s *Store) BeginDispatch(ctx context.Context, d Dispatch) (Dispatch, error)
 		if j.Status != JobRunning || j.OwnerNode != d.Node || ms(j.LeaseUntil) <= ms(at) || j.KeepRevision != settings || j.BindingRevision != binding {
 			return ErrStale
 		}
-		if ok, err := st.wanted(ctx, j.KeepID); err != nil || !ok {
+		if ok, err := st.permitted(ctx, j); err != nil || !ok {
 			return cmp.Or(err, ErrStale)
 		}
 		var reserved int
@@ -343,8 +343,8 @@ func dispatchLeader(ctx context.Context, tx *sql.Tx, pool *sql.DB, node string, 
 // the row is read after the leadership lock. The row's next reading moves,
 // never earlier, to DispatchReadAfter after the latest the selection can
 // leave (DispatchSendBound). Whether the job's lease and settings still
-// allow the selection is the caller's to check; that a show which alone keeps
-// the title still wants it is checked here (wanted).
+// allow the selection is the caller's to check; that something may still be
+// done for the title is checked here (permitted).
 func (s *Store) BindSelection(ctx context.Context, dispatchID, itemID string, fileIDs []string) (Dispatch, error) {
 	if itemID == "" || len(fileIDs) == 0 || slices.Contains(fileIDs, "") {
 		return Dispatch{}, fmt.Errorf("keep: invalid selection")
@@ -365,7 +365,7 @@ func (s *Store) BindSelection(ctx context.Context, dispatchID, itemID string, fi
 		if d.SelectCount >= MaxSelections {
 			return ErrSelectionsSpent
 		}
-		if ok, err := s.WithTx(tx).wanted(ctx, d.KeepID); err != nil || !ok {
+		if ok, err := s.WithTx(tx).permittedAdd(ctx, d); err != nil || !ok {
 			return cmp.Or(err, ErrStale)
 		}
 		if err := dispatchLeader(ctx, tx, s.pool, s.leader, s.epoch); err != nil {

@@ -167,13 +167,17 @@ func (s *Store) applied(ctx context.Context, component string, versions ...int) 
 
 // jobOutcome is the one rule for what a binding's job (latestJobsSQL) says,
 // on cards and in job_need: nothing without the binding's revision; looking
-// for an active job without an outcome; a failed job's outcome.
+// for an active job without an outcome; a failed job's outcome. A season's job
+// that ended gives nobody anything to see to, whoever closed it: the season goes
+// on with another release.
 func jobOutcome(j *Job, revision int64) (active *Job, out JobOutcome) {
 	switch {
 	case j == nil || j.BindingRevision != revision:
 		return nil, JobNone
 	case j.active():
 		return j, cmp.Or(j.Outcome, JobLooking)
+	case j.Status == JobFailed && j.Kind == JobSeason:
+		return nil, JobNoRelease
 	case j.Status == JobFailed:
 		return nil, j.Outcome
 	}
@@ -647,7 +651,7 @@ func (s *Store) refreshJobs(ctx context.Context, ids []int64) error {
 // needColumns is what jobOutcome reads of a job, all from keep/1. A column
 // a later step adds must not come in here: it would stop the seed, and with
 // it the upgrade, of a database that has not reached that step.
-const needColumns = `keep_id,title_key,binding_revision,status,outcome`
+const needColumns = `keep_id,title_key,binding_revision,kind,status,outcome`
 
 // fillNeeds locks the bindings in key order and, once ready says the job
 // index and the column exist, stores what each one warns, wherever that
@@ -697,7 +701,7 @@ func fillNeeds(ctx context.Context, q querier, d store.Dialect, ready, notes, ma
 	latest := map[[2]int64]*Job{}
 	err = st.each(ctx, latestJobsSQL(d, needColumns, where), func(rows *sql.Rows) error {
 		var j Job
-		err := rows.Scan(&j.KeepID, &j.TitleKey, &j.BindingRevision, &j.Status, &j.Outcome)
+		err := rows.Scan(&j.KeepID, &j.TitleKey, &j.BindingRevision, &j.Kind, &j.Status, &j.Outcome)
 		latest[[2]int64{j.KeepID, int64(j.TitleKey)}] = &j
 		return err
 	}, args...)

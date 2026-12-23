@@ -44,6 +44,13 @@ func (p *pass) execute(ctx context.Context, j keep.Job, t *core.Title, d decisio
 		if !on {
 			return r
 		}
+		if j.Kind == keep.JobSeason && w.open != nil {
+			// Nobody waits for the time it may be tried again: the season has
+			// other releases.
+			note(&r, keep.HeldNote(w.open.ID, w.open.TorrentInfoHash(), w.again))
+			r.Verdict, r.Err, r.Found = runner.Exhausted, nil, ""
+			return r
+		}
 	}
 }
 
@@ -282,7 +289,7 @@ func (p *pass) try(ctx context.Context, j keep.Job, t *core.Title, d decision, w
 		w.again = sooner(w.again, until)
 	}
 	if barred && j.Reason != keep.ReasonPicked {
-		if latest := now.Add(keep.HeldFor); again.After(latest) {
+		if latest := now.Add(keep.HeldFor); again.After(latest) && j.Kind != keep.JobSeason {
 			again = latest
 		}
 		if refused || !here.IsZero() {

@@ -323,7 +323,9 @@ VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,?,?,?,?,NULLIF(CAST(? AS BIGI
 			return err
 		}
 		created = true
-		s.pressed(tx)
+		if j.Kind != JobSeason { // nobody pressed
+			s.pressed(tx)
+		}
 		if err := s.WithTx(tx).refreshNeeds(ctx, oneBinding, k.ID, j.TitleKey); err != nil {
 			return err
 		}
@@ -410,7 +412,7 @@ func validateJob(j Job, now time.Time, recordedAdds int) error {
 	}
 	known := j.Reason == ReasonUnverified || j.Reason == ReasonAwaitingAdd || j.Reason == ReasonAccountUnreadable || j.Reason == ReasonPicked || j.Reason == ReasonInvalidJob
 	slotWait := j.Reason == ReasonWaitingForSlot && j.Outcome == JobWaiting
-	if !slices.Contains([]JobKind{JobAdd, JobRetry, JobPutBack}, j.Kind) || !slices.Contains(jobOutcomes, j.Outcome) || j.Reason != "" && !known && !slotWait && !slices.Contains(needNames[1:], j.Reason) {
+	if !slices.Contains([]JobKind{JobAdd, JobRetry, JobPutBack, JobSeason}, j.Kind) || j.active() && !j.carries() || !slices.Contains(jobOutcomes, j.Outcome) || j.Reason != "" && !known && !slotWait && !slices.Contains(needNames[1:], j.Reason) {
 		return fmt.Errorf("%w kind, outcome or reason", ErrInvalidJob)
 	}
 	return nil
