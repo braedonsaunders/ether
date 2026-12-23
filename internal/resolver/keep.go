@@ -111,7 +111,7 @@ func (s *Service) keepVerdict(coverage *core.SearchCoverage, gather *core.Search
 // request together with what the library has, and returns the rows Keep would
 // take, best first. ctx carries keepLane's marks and a coverage record of t's
 // own. normalize prepares the library's rows, normalizeSearchResults or
-// normalizedRows. ask returns rows prepared the same way and, for after the
+// normalizedRows; nil leaves them out. ask returns rows prepared the same way and, for after the
 // library was read, the sources' verdict. It is not called while a strict pin
 // chooses t's release or while t's numbering is not known.
 func (s *Service) rankForKeep(ctx context.Context, t *core.Title, profile string, review *core.KeepReview, normalize func(core.SearchRequest, []core.Release) []core.Release, ask func(context.Context, core.SearchRequest) ([]core.Release, func() error)) ([]core.Release, error) {
@@ -146,9 +146,11 @@ func (s *Service) rankForKeep(ctx context.Context, t *core.Title, profile string
 		if review != nil {
 			indexerRows = s.countIndexerRows(rows)
 		}
-		library, _ := s.libraryReleases(ctx, req, search)
-		for _, r := range normalize(search, library) {
-			rows = withRelease(rows, r)
+		if normalize != nil {
+			library, _ := s.libraryReleases(ctx, req, search)
+			for _, r := range normalize(search, library) {
+				rows = withRelease(rows, r)
+			}
 		}
 	}
 	// The sources' verdict, before ranking notes refusals of its own.

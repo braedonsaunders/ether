@@ -2,7 +2,10 @@ package resolver
 
 import (
 	"context"
+	"errors"
+	"slices"
 
+	"github.com/braedonsaunders/ether/internal/animemap"
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
@@ -64,4 +67,111 @@ func (s *Service) KeepBars(key core.RatingKey, rel core.Release) bool {
 	}
 	return s.isBadRelease(rel) || s.titleNameBlocked(key, rel.Name) || s.titleReleaseBlocked(key, rel.ID) ||
 		rel.Target != nil && rel.Target.PackID != "" && s.titleReleaseBlocked(key, rel.Target.PackID)
+}
+
+// RankFedForKeep ranks rows, all that feeds brought and that can be of these
+// titles, for each of them: for an episode as ReviewSeasonForKeep ranks what a
+// search for its season found, for a film as ReviewForKeep does, but without the
+// library's. It causes no request at all. Where the ranking would need one the
+// title's Err says so, which is not the same as nothing: core.ErrSourceUnavailable
+// if numbers or names of an anime are not loaded yet, another for good if a rule of
+// a plugin counts. Only a row
+// whose year or ID is not the title's, and would have to be asked about, is left
+// out alone, unless a search asked before. Between two titles it asks giveWay
+// whether somebody waits, and returns what it has.
+func (s *Service) RankFedForKeep(ctx context.Context, titles []core.KeepSeasonEpisode, rows []core.Release, giveWay func() bool) []core.KeepSeasonReview {
+	if core.ExplicitPlay(ctx) {
+		return nil
+	}
+	ctx = keepLane(core.WithLocalResponse(ctx))
+	ctx, _, _ = core.WithSearchGather(ctx)
+	ctx, _ = core.WithPrivateHashes(ctx)
+	core.NotePrivate(ctx, rows)
+	rows = seasonRows(rows)
+	var out []core.KeepSeasonReview
+	for i, t := range titles {
+		if ctx.Err() != nil || i > 0 && giveWay() {
+			break
+		}
+		var review core.KeepSeasonReview
+		review.Eligible, review.Err = s.rankFed(ctx, t, rows, &review.KeepReview)
+		out = append(out, review)
+	}
+	return out
+}
+
+// errPluginRanking says that the feeds have no answer, now or later.
+var errPluginRanking = errors.New("a plugin has a say in the ranking, and is not asked")
+
+func (s *Service) rankFed(ctx context.Context, e core.KeepSeasonEpisode, rows []core.Release, review *core.KeepReview) ([]core.Release, error) {
+	t := e.Title
+	if t == nil {
+		return nil, core.ErrNotFound
+	}
+	if _, ok := s.KeepSeason(t); !ok && t.Type != core.TypeMovie {
+		return nil, core.ErrNotFound
+	}
+	if p, ok := core.FindProfile(s.qualityCfg().Profiles, e.Profile); ok && usesPluginRanking(p) {
+		return nil, errPluginRanking
+	}
+	brought := map[string]core.Release{}
+	for _, r := range rows {
+		hash := r.TorrentInfoHash()
+		if had, twice := brought[hash]; hash != "" && (!twice || r.Private && !had.Private) {
+			brought[hash] = r
+		}
+	}
+	if pin, ok := s.PinFor(t.Key); ok && !pin.Fallback {
+		if _, ok := brought[pin.Release.TorrentInfoHash()]; !ok {
+			review.Strict = true
+			return nil, nil // it chooses another
+		}
+	}
+	ctx, stop := context.WithTimeout(ctx, keepSearchTime)
+	defer stop()
+	ctx, coverage := core.WithSearchCoverage(ctx)
+	ranked, err := s.rankSeasonRows(ctx, t, e.Profile, review, nil, func() ([]core.Release, error) { return rows, nil })
+	if review.Strict && err == core.ErrSourceUnavailable && !coverage.MissingEvidence() {
+		return nil, nil // the pinned one is among them, and does not fit
+	}
+	// A pin is stored without all that the feed says of the torrent, and can be
+	// another by now.
+	ranked = slices.DeleteFunc(ranked, func(r core.Release) bool {
+		_, ok := brought[r.TorrentInfoHash()]
+		return !ok && r.Protocol == core.ProtocolTorrent
+	})
+	for i := range ranked {
+		r := &ranked[i]
+		from := brought[r.TorrentInfoHash()]
+		r.Private = r.Private || from.Private
+		if r.TitleIDs == (core.IDs{}) {
+			r.TitleIDs, r.TitleIDsEchoed = from.TitleIDs, from.TitleIDsEchoed
+		}
+		if r.PubDate.IsZero() {
+			r.PubDate = from.PubDate
+		}
+	}
+	return ranked, err
+}
+
+// KeepAnimeNames are the names an anime database has for show t and its parts, in
+// the order by air date, from memory. known is false while they are not loaded.
+func (s *Service) KeepAnimeNames(t *core.Title) (names []string, known bool) {
+	memory, ok := s.animeIDs.(interface {
+		EntriesMemory(core.SearchRequest) ([]animemap.Entry, uint64)
+	})
+	if !ok || t == nil {
+		return nil, s.animeIDs == nil
+	}
+	order := t.EpisodeOrder.Normalized()
+	if order.Kind != core.OrderAired {
+		return nil, true // its parts are those of the order by air date
+	}
+	entries, loaded := memory.EntriesMemory(core.SearchRequest{Type: core.TypeEpisode, IDs: t.IDs, Anime: true, Season: 1, Episode: 1, EpisodeSource: order.Source, EpisodeOrder: order})
+	for _, e := range entries {
+		if episodic(e) {
+			names = append(names, e.Names...)
+		}
+	}
+	return names, loaded != 0
 }

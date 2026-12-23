@@ -107,31 +107,46 @@ func (s *Service) seasonForKeep(ctx context.Context, t *core.Title, use func(con
 			incomplete = errors.Join(incomplete, core.ErrSourceUnavailable)
 		}
 		incomplete = s.keepVerdict(coverage, gather, incomplete)
-		// The question was for no episode, so nothing a source says of one is
-		// its answer, as when an add-on is asked for the season's first. The
-		// rows are copied: other searches can have the same. A size beside the
-		// name of a file is that file's, so the pack's is not known.
-		rows = slices.Clone(expandReleaseFallbacks(rows))
-		for i, r := range rows {
-			rows[i] = askedAsPack(r)
-			if r.FileName != "" && (r.Info.FullSeason || len(r.Info.Episodes) > 1) {
-				rows[i].Size = 0
-			}
-		}
+		rows = seasonRows(rows)
 	}
 	use(ctx, func(ctx context.Context, e *core.Title, profile string, review *core.KeepReview) ([]core.Release, error) {
 		if n, ok := s.KeepSeason(e); !ok || n != season {
 			return nil, core.ErrNotFound
 		}
-		// The episode's own record: what is not known of one episode says
-		// nothing about the next.
-		ctx, own := core.WithSearchCoverage(ctx)
-		return s.rankForKeep(ctx, e, profile, review, normalizedRows, func(_ context.Context, search core.SearchRequest) ([]core.Release, func() error) {
+		return s.rankSeasonRows(ctx, e, profile, review, normalizedRows, func() ([]core.Release, error) {
 			ask()
-			return normalizedRows(search, rows), func() error {
-				return errors.Join(incomplete, s.keepVerdict(own, gather, nil))
-			}
+			return rows, incomplete
 		})
 	})
 	return nil
+}
+
+// seasonRows prepares what was found for a whole season, whoever found it. The
+// question was for no episode, so nothing a source says of one is its answer, as
+// when an add-on is asked for the season's first. The rows are copied: other
+// searches can have the same. A size beside the name of a file is that file's, so
+// the pack's is not known.
+func seasonRows(rows []core.Release) []core.Release {
+	rows = slices.Clone(expandReleaseFallbacks(rows))
+	for i, r := range rows {
+		rows[i] = askedAsPack(r)
+		if r.FileName != "" && (r.Info.FullSeason || len(r.Info.Episodes) > 1) {
+			rows[i].Size = 0
+		}
+	}
+	return rows
+}
+
+// rankSeasonRows ranks what found gives, a season's rows (seasonRows) and why they
+// are not all, for one episode of it. normalize is as in rankForKeep.
+func (s *Service) rankSeasonRows(ctx context.Context, e *core.Title, profile string, review *core.KeepReview, normalize func(core.SearchRequest, []core.Release) []core.Release, found func() ([]core.Release, error)) ([]core.Release, error) {
+	// The episode's own record: what is not known of one episode says nothing
+	// about the next.
+	ctx, own := core.WithSearchCoverage(ctx)
+	return s.rankForKeep(ctx, e, profile, review, normalize, func(_ context.Context, search core.SearchRequest) ([]core.Release, func() error) {
+		rows, incomplete := found()
+		return normalizedRows(search, rows), func() error {
+			return errors.Join(incomplete, s.keepVerdict(own, core.SearchGatherFrom(ctx), nil))
+		}
+	})
 }
