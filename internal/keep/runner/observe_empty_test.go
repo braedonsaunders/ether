@@ -14,8 +14,8 @@ import (
 )
 
 // Real-Debrid can answer an empty account with 204 and a count of zero.
-// That states the list as [] does: over two readings one kept copy is lost,
-// and three at once freeze the account's losses. A 204 with no count, or
+// That states the list as [] does: it freezes the account's losses, with one
+// kept title as with three, and none is lost. A 204 with no count, or
 // another one, says nothing about a copy.
 func TestObserveEmptyAccount(t *testing.T) {
 	for _, tc := range []struct {
@@ -23,9 +23,9 @@ func TestObserveEmptyAccount(t *testing.T) {
 		status, titles    int
 		gone, frozen      bool
 	}{
-		{"an empty array", "[]", "0", 200, 1, true, false},
-		{"204 with count 0", "", "0", 204, 1, true, false},
-		{"204 with repeated count 0", "", "0, 0", 204, 1, true, false},
+		{"an empty array", "[]", "0", 200, 1, false, true},
+		{"204 with count 0", "", "0", 204, 1, false, true},
+		{"204 with repeated count 0", "", "0, 0", 204, 1, false, true},
 		{"204 with another count", "", "5", 204, 1, false, false},
 		{"204 with a count that is no number", "", "none", 204, 1, false, false},
 		{"204 without a count", "", "", 204, 1, false, false},

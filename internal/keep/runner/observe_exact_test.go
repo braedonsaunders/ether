@@ -25,6 +25,7 @@ func TestObserveExact(t *testing.T) {
 	const hash = "0123456789012345678901234567890123456789"
 	const gone = `{"success":true,"error":"ITEM_NOT_FOUND","data":{}}`
 	const finished = `{"id":1,"hash":"` + hash + `","download_state":"cached","download_present":true,"download_finished":true}`
+	other := `{"id":2,"hash":"` + strings.Repeat("c", 40) + `","download_state":"cached","download_present":true,"download_finished":true}`
 	for _, tc := range []struct {
 		name           string
 		rounds         []string
@@ -96,6 +97,7 @@ func TestObserveExact(t *testing.T) {
 							status, body = 200, `{"success":true,"data":`+finished+`}`
 						}
 					} else {
+						body = `{"success":true,"data":[` + other + `]}` // the account is not empty
 						switch state {
 						case "206":
 							status = 206

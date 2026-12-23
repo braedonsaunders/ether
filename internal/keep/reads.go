@@ -190,9 +190,23 @@ func (a ReadStart) changes(routes []readRoute, l Listing, now time.Time, exact m
 			delete(missing, hold)
 		}
 	}
-	n, m := len(held), len(missing)
-	c.outage = n >= 10 && 4*m >= n || n < 10 && m >= 3 && 2*m >= n
+	empty := l.CanMiss && len(l.Items) == 0 && len(l.Uncertain) == 0
+	c.outage = outage(len(held), len(missing), empty)
 	return c
+}
+
+// outage reports that a reading misses too much of what is kept on the
+// account to be believed: a quarter, and of fewer than ten copies at least
+// three and half of them. An account that lists nothing at all is not
+// believed about even one.
+func outage(held, missing int, empty bool) bool {
+	switch {
+	case empty:
+		return missing > 0
+	case held < 10:
+		return missing >= 3 && 2*missing >= held
+	}
+	return 4*missing >= held
 }
 
 func (s *Store) readRoutes(ctx context.Context, a ReadStart, l *Listing) ([]readRoute, error) {

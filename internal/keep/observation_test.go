@@ -103,7 +103,7 @@ func TestObservationLoss(t *testing.T) {
 		{"boundary", 3, 1, 6 * time.Hour, true},
 		{"exact early", 3, 1, 6*time.Hour - time.Millisecond, false},
 		{"exact boundary", 3, 1, 6 * time.Hour, true},
-		{"one of one", 1, 1, 6 * time.Hour, true},
+		{"one of one", 1, 1, 6 * time.Hour, false}, // the account lists nothing
 		{"one of two", 2, 1, 6 * time.Hour, true},
 		{"two of three", 3, 2, 6 * time.Hour, true},
 		{"two of four", 4, 2, 6 * time.Hour, true},
@@ -156,6 +156,70 @@ func TestObservationLoss(t *testing.T) {
 					t.Fatalf("item %d status=%s misses=%d seen=%v, want gone=%v", i+1, r.Status, r.Misses, r.SeenAt, tc.gone)
 				}
 			}
+		})
+	}
+}
+
+// An account that lists nothing at all is not believed about even one kept
+// copy. The owner decides, or a later reading that lists something: what is
+// still missing then has to be missed twice again.
+func TestObservationEmptyAnswer(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		total         int
+		exact         bool // each missing item is asked for by its id
+		change        func(*Listing)
+		frozen, wrote bool
+	}{
+		{"one title", 1, false, func(*Listing) {}, true, false},
+		{"two titles", 2, false, func(*Listing) {}, true, false},
+		{"one title, asked by id", 1, true, func(*Listing) {}, true, false},
+		{"another item is listed", 1, false, func(l *Listing) { l.Items["other"] = ListedCopy{Hash: hashB, Status: RoutePresent} }, false, true},
+		{"another item is listed, asked by id", 1, true, func(l *Listing) { l.Items["other"] = ListedCopy{Hash: hashB, Status: RoutePresent} }, false, true},
+		{"another item is queued", 1, false, func(l *Listing) { l.Uncertain = map[string]bool{hashB: true} }, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			s, db, clock := newTestStore(t)
+			for i := 1; i <= tc.total; i++ {
+				trackedCopy(t, s, i, "p", "a", fmt.Sprint(i))
+			}
+			read := func(change func(*Listing)) {
+				clock.db = clock.db.Add(accountInterval)
+				l := observed(nil)
+				if tc.exact {
+					l.CanMiss, l.CheckMissing = false, func(string, string) RouteStatus { return RouteGone }
+				}
+				change(&l)
+				check(t, s.CompleteRead(ctx, must(s.StartRead(ctx, "p", "a")), l))
+			}
+			expect := func(when string, frozen bool, gone int) {
+				t.Helper()
+				var f bool
+				var n int
+				check(t, db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM keep_account_freezes),(SELECT COUNT(*) FROM keep_routes WHERE status='gone')`).Scan(&f, &n))
+				if f != frozen || n != gone {
+					t.Fatalf("%s: frozen %t with %d gone, want %t with %d", when, f, n, frozen, gone)
+				}
+			}
+			gone := 0
+			if tc.wrote {
+				gone = tc.total
+			}
+			read(tc.change)
+			expect("first reading", tc.frozen, 0)
+			read(tc.change)
+			expect("second reading", tc.frozen, gone)
+			if !tc.frozen {
+				return
+			}
+			other := func(l *Listing) { l.Items["other"] = ListedCopy{Hash: hashB, Status: RoutePresent} }
+			read(other)
+			expect("something is listed", false, 0)
+			read(other)
+			expect("missed once since", false, 0)
+			read(other)
+			expect("missed twice since", false, tc.total)
 		})
 	}
 }
@@ -715,7 +779,7 @@ func TestObservationExact(t *testing.T) {
 		total, omitted, lookups int
 		freeze, gone            bool
 	}{
-		{"single", 1, 1, 1, false, true},
+		{"single", 1, 1, 1, true, false}, // the account lists nothing
 		{"aliases", 6, 3, 3, true, false},
 		{"small below half", 6, 2, 2, false, true},
 		{"quarter", 12, 3, 3, true, false},
