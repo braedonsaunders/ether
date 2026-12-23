@@ -1,7 +1,6 @@
 package silo
 
 import (
-	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
@@ -22,53 +21,25 @@ const householdProofTTL = 30 * 24 * time.Hour
 
 type householdProof struct {
 	anchor, target int64
+	pin            string // identity of the PIN that was checked
 	expires        time.Time
 }
 
 type householdState struct {
-	mu      sync.Mutex
-	proofs  map[string]householdProof
-	members map[int64]householdMembers
-}
-
-type householdMembers struct {
-	list []frontend.Profile
-	at   time.Time
+	mu     sync.Mutex
+	proofs map[string]householdProof
 }
 
 var households sync.Map // instance id -> *householdState
 
 func (i *instance) household() *householdState {
-	s, _ := households.LoadOrStore(i, &householdState{proofs: map[string]householdProof{}, members: map[int64]householdMembers{}})
+	s, _ := households.LoadOrStore(i, &householdState{proofs: map[string]householdProof{}})
 	return s.(*householdState)
 }
 
 func (i *instance) householdIdentity() (frontend.HouseholdIdentity, bool) {
 	h, ok := i.host.Identity.(frontend.HouseholdIdentity)
 	return h, ok
-}
-
-// householdMembers lists anchor's profiles, cached briefly per anchor.
-func (i *instance) householdMembers(ctx context.Context, anchor int64) ([]frontend.Profile, error) {
-	h, ok := i.householdIdentity()
-	if !ok {
-		return nil, errors.New("household unavailable")
-	}
-	s := i.household()
-	s.mu.Lock()
-	cached, found := s.members[anchor]
-	s.mu.Unlock()
-	if found && time.Since(cached.at) < 30*time.Second {
-		return cached.list, nil
-	}
-	list, err := h.HouseholdMembers(ctx, anchor)
-	if err != nil {
-		return nil, err
-	}
-	s.mu.Lock()
-	s.members[anchor] = householdMembers{list: list, at: time.Now()}
-	s.mu.Unlock()
-	return list, nil
 }
 
 // profileViewer applies X-Profile-Id to the signed-in viewer.
@@ -89,30 +60,19 @@ func (i *instance) profileViewer(r *http.Request, anchor *frontend.Viewer) (*fro
 	if err != nil || target <= 0 {
 		return nil, errors.New("profile mismatch")
 	}
-	members, err := i.householdMembers(r.Context(), anchor.ID)
-	if err != nil {
-		return nil, err
-	}
-	var member *frontend.Profile
-	for k := range members {
-		if members[k].ID == target {
-			member = &members[k]
-		}
-	}
-	if member == nil {
-		return nil, errors.New("profile mismatch")
-	}
-	if member.PINRequired && !i.householdProofValid(r.Header.Get("X-Profile-Token"), anchor.ID, target) {
-		return nil, errors.New("profile PIN required")
-	}
-	v, err := h.HouseholdViewer(r.Context(), anchor.ID, target)
+	// Membership and PIN are read on every request, so leaving the group, or
+	// changing or removing the PIN, ends an earlier approval at once.
+	v, pin, err := h.HouseholdViewer(r.Context(), anchor.ID, target)
 	if err != nil || v == nil {
 		return nil, errors.New("profile mismatch")
+	}
+	if pin != "" && !i.householdProofValid(r.Header.Get("X-Profile-Token"), anchor.ID, target, pin) {
+		return nil, errors.New("profile PIN required")
 	}
 	return v, nil
 }
 
-func (i *instance) householdProofValid(token string, anchor, target int64) bool {
+func (i *instance) householdProofValid(token string, anchor, target int64, pin string) bool {
 	if token == "" {
 		return false
 	}
@@ -124,10 +84,17 @@ func (i *instance) householdProofValid(token string, anchor, target int64) bool 
 		delete(s.proofs, token)
 		return false
 	}
-	return p.anchor == anchor && p.target == target
+	if p.anchor != anchor || p.target != target {
+		return false
+	}
+	if p.pin != pin {
+		delete(s.proofs, token)
+		return false
+	}
+	return true
 }
 
-func (i *instance) issueHouseholdProof(anchor, target int64) (string, time.Time) {
+func (i *instance) issueHouseholdProof(anchor, target int64, pin string) (string, time.Time) {
 	b := make([]byte, 24)
 	_, _ = rand.Read(b)
 	token := hex.EncodeToString(b)
@@ -139,7 +106,7 @@ func (i *instance) issueHouseholdProof(anchor, target int64) (string, time.Time)
 			delete(s.proofs, k)
 		}
 	}
-	s.proofs[token] = householdProof{anchor: anchor, target: target, expires: expires}
+	s.proofs[token] = householdProof{anchor: anchor, target: target, pin: pin, expires: expires}
 	s.mu.Unlock()
 	return token, expires
 }

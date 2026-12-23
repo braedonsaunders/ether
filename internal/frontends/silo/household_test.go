@@ -36,26 +36,26 @@ func (h householdTestIdentity) HouseholdMembers(_ context.Context, viewer int64)
 	return out, nil
 }
 
-func (h householdTestIdentity) HouseholdViewer(_ context.Context, anchor, target int64) (*frontend.Viewer, error) {
+func (h householdTestIdentity) HouseholdViewer(_ context.Context, anchor, target int64) (*frontend.Viewer, string, error) {
 	a, b := false, false
 	for _, id := range h.group {
 		a, b = a || id == anchor, b || id == target
 	}
 	if anchor != target && !(a && b) {
-		return nil, core.ErrNotFound
+		return nil, "", core.ErrNotFound
 	}
-	return h.viewers[target], nil
+	return h.viewers[target], h.pins[target], nil
 }
 
-func (h householdTestIdentity) CheckHouseholdPIN(_ context.Context, target int64, pin, _ string) error {
+func (h householdTestIdentity) CheckHouseholdPIN(_ context.Context, target int64, pin, _ string) (string, error) {
 	want, ok := h.pins[target]
 	switch {
 	case !ok:
-		return core.ErrLivePINSetup
+		return "", core.ErrLivePINSetup
 	case pin != want:
-		return core.ErrLivePINIncorrect
+		return "", core.ErrLivePINIncorrect
 	}
-	return nil
+	return want, nil
 }
 
 func TestHouseholdProfilesSwitchWithinViewerGroup(t *testing.T) {
@@ -149,5 +149,77 @@ func TestHouseholdProfilesSwitchWithinViewerGroup(t *testing.T) {
 	}
 	if w := call("GET", "/api/v2/account/me", "", "X-Profile-Id", "1", "X-Profile-Token", proof.Token); w.Code != 401 {
 		t.Fatalf("proof from another anchor %d", w.Code)
+	}
+}
+
+// A device approved with a PIN loses the profile at its next request once the
+// PIN is changed or removed, or the group no longer shares it, long before
+// its token expires.
+func TestHouseholdApprovalEndsWithThePIN(t *testing.T) {
+	at := time.Unix(10000, 0)
+	viewers := map[int64]*frontend.Viewer{
+		1:  {ID: 1, Username: "owner", IsOwner: true, CreatedAt: at, UpdatedAt: at},
+		11: {ID: 11, Username: "virginie", CreatedAt: at, UpdatedAt: at},
+	}
+	ident := &householdTestIdentity{
+		Identity: frontendtest.Identity{ResolveFunc: func(context.Context, string) (*frontend.Viewer, error) { return viewers[11], nil }},
+		viewers:  viewers, group: []int64{1, 11}, pins: map[int64]string{1: "4321"},
+	}
+	inst, err := (Frontend{MachineID: "test"}).Mount(context.Background(), frontend.Host{Identity: ident})
+	if err != nil {
+		t.Fatal(err)
+	}
+	call := func(method, path, body, token string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(method, path, strings.NewReader(body))
+		r.Header.Set("Authorization", "Bearer grant")
+		r.Header.Set("X-Silo-Device-Id", "tv")
+		if token != "" {
+			r.Header.Set("X-Profile-Id", "1")
+			r.Header.Set("X-Profile-Token", token)
+		}
+		w := httptest.NewRecorder()
+		inst.Handler().ServeHTTP(w, r)
+		return w
+	}
+	approve := func(pin string) string {
+		t.Helper()
+		w := call("POST", "/api/v2/profiles/1/verify-pin", `{"pin":"`+pin+`"}`, "")
+		var proof struct {
+			Token   string    `json:"profile_token"`
+			Expires time.Time `json:"expires_at"`
+		}
+		if json.Unmarshal(w.Body.Bytes(), &proof) != nil || proof.Token == "" || time.Until(proof.Expires) < time.Hour {
+			t.Fatalf("approval %d %s", w.Code, w.Body.String())
+		}
+		return proof.Token
+	}
+	use := func(token string) int { return call("GET", "/api/v2/account/me", "", token).Code }
+
+	first := approve("4321")
+	if code := use(first); code != 200 {
+		t.Fatalf("approved device %d", code)
+	}
+	ident.pins[1] = "8765"
+	if code := use(first); code != 401 {
+		t.Fatalf("approval outlived a changed PIN: %d", code)
+	}
+	second := approve("8765")
+	if code := use(second); code != 200 {
+		t.Fatalf("approval with the new PIN %d", code)
+	}
+	// Without a PIN the profile is open to its group. The old approval does
+	// not come back with the next PIN.
+	delete(ident.pins, 1)
+	if code := use(second); code != 200 {
+		t.Fatalf("profile without a PIN %d", code)
+	}
+	ident.pins[1] = "1357"
+	if code := use(second); code != 401 {
+		t.Fatalf("approval outlived a removed PIN: %d", code)
+	}
+	third := approve("1357")
+	ident.group = []int64{11}
+	if code := use(third); code != 401 {
+		t.Fatalf("approval outlived the group: %d", code)
 	}
 }

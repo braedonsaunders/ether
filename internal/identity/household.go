@@ -2,6 +2,10 @@ package identity
 
 import (
 	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"errors"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
@@ -52,24 +56,50 @@ func (g *Grants) HouseholdMembers(ctx context.Context, viewer int64) ([]frontend
 	return out, nil
 }
 
-// HouseholdViewer returns target when it shares a profile group with anchor.
-func (g *Grants) HouseholdViewer(ctx context.Context, anchor, target int64) (*core.User, error) {
+// HouseholdViewer returns target and its current PIN's identity when it
+// shares a profile group with anchor.
+func (g *Grants) HouseholdViewer(ctx context.Context, anchor, target int64) (*core.User, string, error) {
 	if anchor <= 0 || target <= 0 {
-		return nil, core.ErrNotFound
+		return nil, "", core.ErrNotFound
 	}
 	if anchor != target {
 		var shared bool
 		if err := g.db.QueryRowContext(ctx, `SELECT `+householdShared, anchor, target).Scan(&shared); err != nil {
-			return nil, err
+			return nil, "", err
 		}
 		if !shared {
-			return nil, core.ErrNotFound
+			return nil, "", core.ErrNotFound
 		}
 	}
-	return g.viewers.ActiveUser(ctx, target)
+	pin, err := g.profilePINIdentity(ctx, target)
+	if err != nil {
+		return nil, "", err
+	}
+	v, err := g.viewers.ActiveUser(ctx, target)
+	return v, pin, err
 }
 
-// CheckHouseholdPIN checks target's existing profile PIN.
-func (g *Grants) CheckHouseholdPIN(ctx context.Context, target int64, pin, device string) error {
-	return CheckLivePIN(ctx, g.db, target, core.LivePIN{PIN: pin, Device: device})
+// CheckHouseholdPIN checks target's existing profile PIN. The identity is
+// read first: a PIN changed during the check yields one that no longer matches.
+func (g *Grants) CheckHouseholdPIN(ctx context.Context, target int64, pin, device string) (string, error) {
+	identity, err := g.profilePINIdentity(ctx, target)
+	if err != nil {
+		return "", err
+	}
+	return identity, CheckLivePIN(ctx, g.db, target, core.LivePIN{PIN: pin, Device: device})
+}
+
+// profilePINIdentity digests the stored hash, whose salt is new each time a
+// PIN is set. The row's revision restarts when a PIN is removed and set again.
+func (g *Grants) profilePINIdentity(ctx context.Context, viewer int64) (string, error) {
+	var hash string
+	err := g.db.QueryRowContext(ctx, `SELECT password_hash FROM vela_profile_pins WHERE viewer_id=?`, viewer).Scan(&hash)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256([]byte(hash))
+	return hex.EncodeToString(sum[:]), nil
 }

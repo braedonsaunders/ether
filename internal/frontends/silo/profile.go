@@ -151,18 +151,20 @@ func (i *instance) profiles(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	items := []any{}
-	members, err := i.householdMembers(r.Context(), anchor.ID)
-	if err != nil || len(members) == 0 {
-		members = []frontend.Profile{{ID: v.ID}}
-	}
+	members := []frontend.Profile{{ID: v.ID}}
 	h, household := i.householdIdentity()
+	if household {
+		if list, err := h.HouseholdMembers(r.Context(), anchor.ID); err == nil && len(list) > 0 {
+			members = list
+		}
+	}
 	for _, m := range members {
 		member := v
 		if m.ID != v.ID {
 			if !household {
 				continue
 			}
-			if member, err = h.HouseholdViewer(r.Context(), anchor.ID, m.ID); err != nil || member == nil {
+			if member, _, err = h.HouseholdViewer(r.Context(), anchor.ID, m.ID); err != nil || member == nil {
 				continue
 			}
 		}
@@ -392,7 +394,7 @@ func (i *instance) verifyProfilePIN(w http.ResponseWriter, r *http.Request) {
 		notFound(w)
 		return
 	}
-	if _, err := h.HouseholdViewer(r.Context(), anchor.ID, target); err != nil {
+	if _, _, err := h.HouseholdViewer(r.Context(), anchor.ID, target); err != nil {
 		notFound(w)
 		return
 	}
@@ -403,9 +405,9 @@ func (i *instance) verifyProfilePIN(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Bad Request", http.StatusBadRequest)
 		return
 	}
-	switch err := h.CheckHouseholdPIN(r.Context(), target, body.PIN, device(r).ID); {
+	switch checked, err := h.CheckHouseholdPIN(r.Context(), target, body.PIN, device(r).ID); {
 	case err == nil:
-		token, expires := i.issueHouseholdProof(anchor.ID, target)
+		token, expires := i.issueHouseholdProof(anchor.ID, target, checked)
 		reply(w, http.StatusOK, map[string]any{"valid": true, "profile_token": token, "expires_at": expires.UTC().Format("2006-01-02T15:04:05.000Z")})
 	case errors.Is(err, frontend.ErrLivePINIncorrect), errors.Is(err, frontend.ErrLivePINRequired):
 		reply(w, http.StatusOK, map[string]any{"valid": false})

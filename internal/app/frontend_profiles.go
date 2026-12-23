@@ -46,16 +46,16 @@ func (s surfaceIdentity) HouseholdMembers(ctx context.Context, viewer int64) ([]
 	return s.grants.HouseholdMembers(ctx, viewer)
 }
 
-func (s surfaceIdentity) HouseholdViewer(ctx context.Context, anchor, target int64) (*core.Viewer, error) {
+func (s surfaceIdentity) HouseholdViewer(ctx context.Context, anchor, target int64) (*core.Viewer, string, error) {
 	if s.grants == nil {
-		return nil, core.ErrUnauthorized
+		return nil, "", core.ErrUnauthorized
 	}
 	return s.grants.HouseholdViewer(ctx, anchor, target)
 }
 
-func (s surfaceIdentity) CheckHouseholdPIN(ctx context.Context, target int64, pin, device string) error {
+func (s surfaceIdentity) CheckHouseholdPIN(ctx context.Context, target int64, pin, device string) (string, error) {
 	if s.grants == nil {
-		return core.ErrUnauthorized
+		return "", core.ErrUnauthorized
 	}
 	return s.grants.CheckHouseholdPIN(ctx, target, pin, device)
 }
