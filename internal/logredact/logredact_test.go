@@ -3,6 +3,7 @@ package logredact
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -256,6 +257,93 @@ func TestStringRemovesAPIKeysAndMediaBrowserPasswords(t *testing.T) {
 		}
 		if !strings.Contains(out, Mask) {
 			t.Errorf("missing mask: %q -> %q", in, out)
+		}
+	}
+}
+
+func TestStringRemovesLeadingMediaBrowserToken(t *testing.T) {
+	for in, want := range map[string]string{
+		`Authorization: MediaBrowser Token="` + secret + `", Client="x", Device="y"`:            `Authorization: [redacted], Client="x", Device="y"`,
+		`Authorization: Emby token="` + secret + `"`:                                            `Authorization: [redacted]`,
+		`X-Emby-Authorization: MediaBrowser Token="` + secret + `", Client="x"`:                 `X-Emby-Authorization: [redacted], Client="x"`,
+		`map[X-Emby-Authorization:[MediaBrowser Token="` + secret + `", Client="x"] Accept:[]]`: `map[X-Emby-Authorization:[[redacted], Client="x"] Accept:[]]`,
+		`Authorization: MediaBrowser Token="` + secret:                                          `Authorization: [redacted]`,
+		// Unchanged: a token after another field.
+		`Authorization: MediaBrowser Client="x", Token="` + secret + `"`: `Authorization: [redacted]"x", Token=[redacted]`,
+	} {
+		got := String(in)
+		if got != want {
+			t.Errorf("String(%q) = %q, want %q", in, got, want)
+		}
+		if twice := String(got); twice != got {
+			t.Errorf("not idempotent: %q then %q", got, twice)
+		}
+	}
+}
+
+func TestStringRemovesColonSeparatedAccessToken(t *testing.T) {
+	for in, want := range map[string]string{
+		"accessToken: " + secret:                         "accessToken: [redacted]",
+		`accessToken: "` + secret + `"`:                  "accessToken: [redacted]",
+		"access_token: " + secret:                        "access_token: [redacted]",
+		"{AccessToken:" + secret + " UserID:1}":          "{AccessToken:[redacted] UserID:1}",
+		`X-Emby-Token: "` + secret + `"`:                 "X-Emby-Token: [redacted]",
+		`{"AccessToken":"` + secret + `","UserID":"1"}`:  `{"AccessToken":"[redacted]","UserID":"1"}`,
+		`{"error":"no accessToken: ","detail":"signed"}`: `{"error":"no accessToken: ","detail":"signed"}`,
+	} {
+		got := String(in)
+		if got != want {
+			t.Errorf("String(%q) = %q, want %q", in, got, want)
+		}
+		if twice := String(got); twice != got {
+			t.Errorf("not idempotent: %q then %q", got, twice)
+		}
+	}
+}
+
+func TestStringRemovesEscapedAndSchemedTokens(t *testing.T) {
+	headers := []string{
+		`Authorization: MediaBrowser Token="` + secret + `", Client="x"`,
+		`Authorization: MediaBrowser Client="x", Token="` + secret + `"`,
+		`X-Emby-Authorization: MediaBrowser Token="` + secret + `", Client="x"`,
+		`X-Emby-Token: "` + secret + `"`,
+		`accessToken: "` + secret + `"`,
+		`{"AccessToken":"` + secret + `"}`,
+	}
+	inputs := []string{
+		"accessToken: Bearer " + secret,
+		"accessToken: Basic " + secret,
+		"accessToken: Bearer abc42",
+		`accessToken: "Bearer ` + secret + `"`,
+		"accessToken: Authorization: " + secret,
+		`accessToken: token="` + secret + `"`,
+		`{"error":"Authorization: Token=","password":"` + secret + `"}`,
+		// An empty Token= at the end of a JSON string must not swallow the
+		// quote and bracket that follow it.
+		`{"req":{"error":"Authorization: Token="},"password":"` + secret + `"}`,
+		`{"req":["Authorization: Token="],"password":"` + secret + `"}`,
+		`{"req":[{"error":"Authorization: MediaBrowser Token="}],"password":"` + secret + `"}`,
+		`{"req":{"error":"X-Emby-Token: "},"password":"` + secret + `"}`,
+	}
+	for _, header := range headers {
+		encoded, err := json.Marshal(header)
+		if err != nil {
+			t.Fatal(err)
+		}
+		inputs = append(inputs, fmt.Sprintf("%q", header), string(encoded))
+	}
+	dump, err := json.Marshal(map[string][]string{"Authorization": {`MediaBrowser Token="` + secret + `", Client="x"`}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	inputs = append(inputs, string(dump))
+	for _, in := range inputs {
+		got := String(in)
+		if strings.Contains(got, secret) || strings.Contains(got, "abc42") || !strings.Contains(got, Mask) {
+			t.Errorf("leaked: %q -> %q", in, got)
+		}
+		if twice := String(got); twice != got {
+			t.Errorf("not idempotent: %q then %q", got, twice)
 		}
 	}
 }

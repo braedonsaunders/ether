@@ -90,10 +90,18 @@ var (
 	jsonField     = regexp.MustCompile(`("([^"\\]{1,64})"\s*:\s*)"((?:[^"\\]|\\.)*)"`)
 	// Header lines and Go's map[Name:[value]] dumps: cookies to the end of
 	// the line, token headers and Authorization (in its canonical spelling,
-	// so prose such as "authorization: failed" is left alone) one value.
+	// so prose such as "authorization: failed" is left alone) one value. An
+	// Authorization value can start with a quoted token: MediaBrowser Token="…".
+	// Quoted values exclude JSON punctuation, so that a message ending in
+	// Token= cannot take in the structure after its closing quote.
 	cookie      = regexp.MustCompile(`(?i)\b(cookie|set-cookie)(\s*:\s*\[?|:\[)([^\]\r\n]+)`)
-	tokenHeader = regexp.MustCompile(`(?i)\b(x-plex-token|x-ether-admin-token|x-ether-recovery-token|x-ether-stream-token|x-ether-read-token|x-ether-resolve-token|x-ether-viewer-token|x-ether-delivery-token|x-ether-plugin-credential|x-ether-backup-password|x-ether-pick|x-emby-token|x-mediabrowser-token|x-room-token|x-api-key|api-key|client-key)(\s*:\s*\[?|:\[)([^\s\],;"]+)`)
-	authHeader  = regexp.MustCompile(`\b(Authorization|Proxy-Authorization)(: ?\[?|:\[)((?:[A-Za-z]+ )?[^\s\],;"]+)`)
+	tokenHeader = regexp.MustCompile(`(?i)\b(x-plex-token|x-ether-admin-token|x-ether-recovery-token|x-ether-stream-token|x-ether-read-token|x-ether-resolve-token|x-ether-viewer-token|x-ether-delivery-token|x-ether-plugin-credential|x-ether-backup-password|x-ether-pick|x-emby-token|x-mediabrowser-token|x-room-token|x-api-key|api-key|client-key)(\s*:\s*\[?|:\[)(\\*"[^\s,;:"\[\]{}]+"|[^\s\],;"]+)`)
+	authHeader  = regexp.MustCompile(`\b(Authorization|Proxy-Authorization)(: ?\[?|:\[)((?:[A-Za-z]+ )?(?:(?i:token)=\\*"[^\s,;:"\[\]{}]+"?|[^\s\],;"]+))`)
+	// Token=\"…\" where %q or JSON has escaped the quotes of a header.
+	escapedToken = regexp.MustCompile(`(?i)\b(token)(=)(\\+"[^\s,;:"\[\]{}]+")`)
+	// accessToken: value in YAML-like text and %+v dumps. It runs last, so it
+	// never hides the start of a credential from the other patterns.
+	accessToken = regexp.MustCompile(`(?i)\b(access[-_]?token)((?:\\+")?\s*:\s*\[?)((?:(?:bearer|basic)\s+)?(?:\\*"[^\s,;"]+"|(?:\[redacted\]|[^\s\],;"\\}])+))`)
 	// scheme://user:password@host
 	userinfo = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://[^/\s:@]*):([^@/\s]+)@`)
 	// Bearer/Basic credentials wherever they appear.
@@ -142,6 +150,7 @@ func stringDepth(s string, depth int) string {
 	s = maskValue(cookie, s)
 	s = maskValue(tokenHeader, s)
 	s = maskValue(authHeader, s)
+	s = maskValue(escapedToken, s)
 	s = replaceIf(scheme, s, "${1} "+Mask)
 	s = replaceIf(userinfo, s, "${1}:"+Mask+"@")
 	s = replaceIf(own, s, "ether-${1}-"+Mask)
@@ -174,7 +183,7 @@ func stringDepth(s string, depth int) string {
 		}
 		return sub[1] + `"` + Mask + `"`
 	})
-	return s
+	return maskValue(accessToken, s)
 }
 
 // These short names also label ordinary log fields. Scrub them in queries.
