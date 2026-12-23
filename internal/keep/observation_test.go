@@ -40,7 +40,7 @@ func TestObservationSchedule(t *testing.T) {
 
 func TestObservationMigration(t *testing.T) {
 	checkIndexAfterListening(t, 10, "keep_routes_due")
-	checkIndexAfterListening(t, 11, "keep_routes_account")
+	checkIndexAfterListening(t, 11, "keep_routes_account", "keep_routes_item")
 }
 
 func TestObservationIdentity(t *testing.T) {

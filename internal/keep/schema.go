@@ -226,13 +226,15 @@ ALTER TABLE keep_routes ADD COLUMN next_due INTEGER DEFAULT 0;
 	store.Register("keep", 10, `
 CREATE INDEX keep_routes_due ON keep_routes(next_due,provider_id,account_fp,hold_id) WHERE next_due IS NOT NULL;
 `)
+	// keep_routes_item goes: whoever looks for an account's copies reads
+	// keep_routes_account, and one copy is found by the primary key. It is
+	// dropped here because a step of indexes alone runs after the server
+	// listens, as keep/18 does.
 	store.Register("keep", 11, `
 CREATE INDEX keep_routes_account ON keep_routes(account_fp,provider_id,hold_id,item_id) WHERE next_due IS NOT NULL;
-`)
-	// keep_routes_item goes: whoever looks for an account's copies reads
-	// keep_routes_account, and one copy is found by the primary key.
-	store.Register("keep", 12, `
 DROP INDEX IF EXISTS keep_routes_item;
+`)
+	store.Register("keep", 12, `
 ALTER TABLE keep_routes ADD COLUMN first_miss_at INTEGER;
 ALTER TABLE keep_routes ADD COLUMN gone_at INTEGER;
 CREATE TABLE keep_account_freezes(
@@ -259,16 +261,16 @@ ALTER TABLE keep_jobs ADD COLUMN wait_provider_id TEXT NOT NULL DEFAULT '';
 CREATE INDEX keep_jobs_wait_account ON keep_jobs(wait_provider_id,wait_account_fp) WHERE wait_account_fp<>'' AND status='waiting';
 `)
 	// A title's newest job, for a title with no active one (latestJobsSQL).
+	// keep_jobs_keep is its beginning, and progress is counted from the jobs
+	// shown, so nothing looks for a batch: both go.
 	store.Register("keep", 18, `
 CREATE INDEX keep_jobs_latest ON keep_jobs(keep_id,title_key,id DESC);
-`)
-	// Job.Found; an existing job has found nothing. keep_jobs_keep is the
-	// beginning of keep_jobs_latest, and progress is counted from the jobs
-	// shown, so nothing looks for a batch.
-	store.Register("keep", 21, `
-ALTER TABLE keep_jobs ADD COLUMN found INTEGER NOT NULL DEFAULT 0;
 DROP INDEX IF EXISTS keep_jobs_keep;
 DROP INDEX IF EXISTS keep_jobs_batch;
+`)
+	// Job.Found; an existing job has found nothing.
+	store.Register("keep", 21, `
+ALTER TABLE keep_jobs ADD COLUMN found INTEGER NOT NULL DEFAULT 0;
 `)
 	// A title's last candidate review (candidates.go): one row per binding,
 	// replaced by each review and removed with the binding. candidates holds

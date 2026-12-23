@@ -75,7 +75,9 @@ func TestLatestJobPending(t *testing.T) {
 	}
 }
 
-func TestLatestJobIndex(t *testing.T) { checkIndexAfterListening(t, 18, "keep_jobs_latest") }
+func TestLatestJobIndex(t *testing.T) {
+	checkIndexAfterListening(t, 18, "keep_jobs_latest", "keep_jobs_keep", "keep_jobs_batch")
+}
 
 // deepHistory is 10,000 finished jobs on one binding and 10,000 other
 // film keeps with a waiting job each, analysed.
