@@ -901,6 +901,30 @@ func TestRepairLeavesSearch(t *testing.T) {
 	}
 }
 
+// A lost copy is put back from its own torrent. What the feeds bring is offered neither
+// to the job that does that, whatever it waits for, nor to a search beside the loss,
+// for that title has its copy still. One that never had a copy is offered it.
+func TestLostTitleIsOfferedNothing(t *testing.T) {
+	w, ids, _ := packWorld(t, 3)
+	ctx := t.Context()
+	waits := func(j Job, outcome JobOutcome) {
+		j.Status, j.Outcome, j.WaitUntil = JobParked, outcome, w.clock.db.Add(6*time.Hour)
+		must(w.s.UpdateJob(ctx, j))
+	}
+	waits(must(w.s.AddJob(ctx, Job{KeepID: ids[2], Kind: JobRetry})), JobNoRelease)
+	if got := w.repairs(RepairEnv{}); !slices.Equal(got, ids[1:2]) {
+		t.Fatalf("began for %v", got)
+	}
+	never := must(w.s.Add(ctx, Keep{TitleKey: core.EpisodeKey(9, 1, 7)}, owner))
+	waits(must(w.s.AddJob(ctx, Job{KeepID: never.ID, Kind: JobAdd})), JobNoRelease)
+	for _, outcome := range []JobOutcome{JobWaiting, JobNoRelease, JobExhausted} {
+		waits(must(w.s.jobs(ctx, `SELECT `+jobColumns+` FROM keep_jobs WHERE keep_id=? AND kind='put-back'`, ids[1]))[0], outcome)
+		if keys, _, err := w.s.waitingTitles(ctx, 0, 0, w.clock.db); err != nil || !slices.Equal(keys, []core.RatingKey{never.TitleKey}) {
+			t.Errorf("%s: %v wait for what the feeds bring, %v", outcome, keys, err)
+		}
+	}
+}
+
 // Losses from before the server wrote them down are found once a term, have no
 // date and come after those that have one. An account that was replaced since has
 // lost nothing.

@@ -73,11 +73,11 @@ func (t *Seasons) SourceAdded() { t.source = true }
 // until the next one is due, zero for a change (OnChange).
 func (t *Seasons) Next(ctx context.Context) (did bool, wait time.Duration, err error) {
 	s := t.Store
-	if ok, err := s.applied(ctx, "keep", seasonStep, seasonAutoStep, seasonJobStep, seasonTurnStep, roomStep); err != nil || !ok {
+	if ok, err := s.applied(ctx, "keep", seasonStep, seasonAutoStep, seasonJobStep, seasonTurnStep, roomStep, titleFedStep); err != nil || !ok {
 		return false, 0, err
 	}
 	var some bool
-	if err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM keep_seasons)`).Scan(&some); err != nil || !some {
+	if err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM keep_seasons)`).Scan(&some); err != nil || !some && t.feeds() == nil {
 		return false, 0, err
 	}
 	now, err := s.DatabaseTime(ctx)
@@ -122,6 +122,7 @@ func (t *Seasons) Next(ctx context.Context) (did bool, wait time.Duration, err e
 		t.source, t.noSearch = false, time.Time{}
 	}
 	more, unheard := t.readHints(ctx, now)
+	unheard = errors.Join(unheard, t.sweep(ctx, now))
 	if ctx.Err() != nil {
 		return false, 0, ctx.Err()
 	}
@@ -132,6 +133,9 @@ func (t *Seasons) Next(ctx context.Context) (did bool, wait time.Duration, err e
 	if season == nil {
 		if again := t.hints.again; again.After(now) {
 			next = earliest(next, again)
+		}
+		if at := t.hints.sweepAt; at.After(now) && t.adds && t.feeds() != nil {
+			next = earliest(next, at)
 		}
 		if !next.IsZero() {
 			wait = max(next.Sub(now), time.Millisecond)
@@ -146,6 +150,9 @@ func (t *Seasons) Next(ctx context.Context) (did bool, wait time.Duration, err e
 	if may == mayHint {
 		t.hints.due[*season] = now.Add(seasonRetry) // unless it can be looked at
 	}
+	if season.season == aTitle {
+		return true, 0, errors.Join(t.lookAtTitle(ctx, season.show, now), unheard)
+	}
 	did, err = t.look(ctx, *season, may)
 	return did, 0, errors.Join(err, unheard)
 }
@@ -153,7 +160,8 @@ func (t *Seasons) Next(ctx context.Context) (did bool, wait time.Duration, err e
 // choose is the season whose turn it is, and what it may do: get a release, be
 // searched, or neither. One with a lead that is over comes first, then those whose
 // time has come, then those in line for a lead, then in turn one that a feed hinted
-// at (mayHint) and one in line for a search. Without one next is when to ask again.
+// at (mayHint), or a title that is kept by itself (aTitle), and one in line for a
+// search. Without one next is when to ask again.
 func (t *Seasons) choose(ctx context.Context, now time.Time) (season *seasonKey, may string, next time.Time, err error) {
 	s := t.Store
 	leads, ended, err := s.leading(ctx, now)
@@ -193,18 +201,22 @@ func (t *Seasons) choose(ctx context.Context, now time.Time) (season *seasonKey,
 			season, next = nil, earliest(next, until)
 		}
 	}
-	if t.feeds() != nil {
-		hinted, at := t.hints.hinted(now)
-		if hinted != nil {
-			// It can only put a season in line for a lead. While there is no room
-			// it stays, and is taken once there is, whatever makes it.
-			full, err := s.FullAccounts(ctx, t.takers(), now)
-			if err != nil {
-				return nil, "", next, err
-			}
-			if until := NoRoom(t.takers(), full); !until.IsZero() {
-				hinted, at = nil, until
-			}
+	if t.feeds() != nil && (len(t.hints.due) > 0 || len(t.hints.tries) > 0) {
+		// A hint can only put a season in line for a lead, or have a job try an add.
+		// While there is no room it stays, and is taken once there is, whatever
+		// makes it.
+		full, err := s.FullAccounts(ctx, t.takers(), now)
+		if err != nil {
+			return nil, "", next, err
+		}
+		until := NoRoom(t.takers(), full)
+		tries, again, err := t.tries(ctx, until.IsZero(), now)
+		if err != nil {
+			return nil, "", next, err
+		}
+		hinted, at := t.hints.hinted(now, !tries)
+		if at = earliest(at, again); !until.IsZero() {
+			hinted, at = nil, until
 		}
 		if hinted != nil && (season == nil || !t.hints.turn) {
 			t.hints.turn = true

@@ -39,8 +39,9 @@ const showPassStep = 34
 // are looked at beside it: one that does not lists their episodes one by one,
 // and ends a show without them. One that does not know a season's job closes it,
 // what a season has tried is lost on it. One that does not know how a season's job
-// ends without room (EndNoRoom) counts that as a try.
-const ShowStep = roomStep
+// ends without room (EndNoRoom) counts that as a try, and one that does not know what a
+// title is offered from the feeds (titleFedStep) searches for it.
+const ShowStep = titleFedStep
 
 func init() {
 	// keep_members is the catalogue's list as the last pass saw it, kept or not.

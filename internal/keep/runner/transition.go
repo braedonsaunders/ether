@@ -119,10 +119,13 @@ type event struct {
 	current bool
 	result  Result
 	jitter  float64 // [0,1)
-	// Of a season's job: it has an add open once this is stored, and the
-	// reason that the one a settlement closed ended for (keep.Settled.EndedBy).
+	// Of a season's job, and of one that tries what the feeds brought: it has an
+	// add open once this is stored. Of a season's: the reason that the one a
+	// settlement closed ended for (keep.Settled.EndedBy).
 	adding  bool
 	endedBy string
+	unsent  bool // a settlement of an add of which nothing was sent
+	full    bool // a settlement after which the title waits for an account with room
 }
 
 // transition returns the replacement for this same job, or false if the
@@ -192,6 +195,7 @@ func Continuation(r Result) func(keep.Job, keep.Settled, time.Time) (keep.Job, e
 			r.Coverage = j.Coverage
 		}
 		until := s.ReadAt
+		full := s.Decision.Action == keep.DispatchClose && r.Settle != nil && !r.Settle.FullUntil.IsZero() && s.Full && !r.NoRoom.IsZero()
 		switch a := s.Decision.Action; a {
 		case keep.DispatchBind:
 			r.Verdict = Matched
@@ -228,9 +232,14 @@ func Continuation(r Result) func(keep.Job, keep.Settled, time.Time) (keep.Job, e
 			}
 		}
 		next, ok := transition(j, event{action: settle, node: j.OwnerNode, now: now, current: s.Current, result: r, endedBy: s.EndedBy,
-			adding: s.Decision.Action != keep.DispatchBind && s.Decision.Action != keep.DispatchClose && s.Decision.Action != keep.DispatchRelease})
+			unsent: s.Decision.Action == keep.DispatchRelease, full: full || r.Anew, adding: s.Decision.Action != keep.DispatchBind && s.Decision.Action != keep.DispatchClose && s.Decision.Action != keep.DispatchRelease})
 		if !ok {
 			return keep.Job{}, keep.ErrStale
+		}
+		if _, fed := j.Fed(); fed {
+			if _, fed = next.Fed(); !fed {
+				return next, nil // it waits on as before (keep.Job.WaitOn)
+			}
 		}
 		if next.Status == keep.JobParked && next.Park == "" && !until.IsZero() {
 			next.RetryAt, next.WaitUntil = time.Time{}, until
@@ -245,13 +254,26 @@ func resolve(j keep.Job, e event) keep.Job {
 		j = keep.NoteAttempts(j, r.Attempts, e.now)
 	}
 	j.Found = r.Found != "" && !keep.Spent(j.Attempts, r.Found, r.FoundContent)
+	_, fed := j.Fed()
+	if fed && !goesOn(j, e) {
+		if e.action == finish && (r.Verdict == NoRelease || r.Verdict == Exhausted && j.Adds < keep.MaxAdds) {
+			j.RefuseFed(e.now) // the step went through all of the offer
+		}
+		if j.Adds < keep.MaxAdds || e.full {
+			if j.WaitOn(); r.Anew {
+				j.CountAnew()
+			}
+			return j
+		}
+		r.Verdict, r.Err, r.SelectionStop = Exhausted, nil, "" // its adds are spent, as any job's
+	}
 	picked, season := j.Reason == keep.ReasonPicked, j.Kind == keep.JobSeason
 	_, repairs := j.Repairs()
 	if picked || season || repairs {
 		// A retry may move an exact pick's probe cursor, never its identity;
 		// private is sticky (keep.NextPick).
 		j.ResumeRelease = keep.NextPick(j.ResumeRelease, r.ResumeRelease, r.PickPrivate)
-	} else {
+	} else if !fed { // else the record is that of its wait
 		// A definitive search supersedes the previous automatic choice.
 		// A transient wait can resume where the last search stopped.
 		record := j.ResumeRelease
@@ -390,6 +412,23 @@ func resolve(j keep.Job, e event) keep.Job {
 		}
 	}
 	return j
+}
+
+// goesOn reports whether a job that tries what the feeds brought (keep.Job.Fed) is
+// still at it: it has a copy or an add open, or its step was refused a release, or
+// sent one in vain, and there can be another. After anything else it waits on as
+// before the try, which ends as well with an add that a reading saw end later, and
+// when no account is left with room: the leader sees to that.
+func goesOn(j keep.Job, e event) bool {
+	switch r := e.result; {
+	case e.adding, r.Verdict == Matched:
+		return true
+	case e.action == settle:
+		return !e.unsent && !e.full && (r.Settle != nil || j.Adds >= keep.MaxAdds)
+	case r.Verdict == Refused:
+		return !j.Found || !keep.HeldUntil(j.Attempts, r.Found, r.FoundContent, time.Time{}).IsZero()
+	}
+	return false
 }
 
 // seasonEnd is the one rule for how a season's job ends, what that is about and

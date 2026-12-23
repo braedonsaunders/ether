@@ -22,10 +22,11 @@ import (
 // namesEpisode asks for more, of a torrent nobody chose for its title.
 
 // another reports whether the file choice for t takes a file from the torrent of
-// a season's job that is named as something else. Every other job goes by the choice alone.
+// a season's job, or of one that tries what the feeds brought of an episode, that is
+// named as something else. Every other job goes by the choice alone.
 // A repair takes the file that was lost, which its record names, or none.
 func (p *pass) another(t *core.Title, r core.Release, files []debrid.KeepFile) bool {
-	if p.job.Kind != keep.JobSeason && !p.repairs {
+	if _, fed := p.job.Fed(); p.job.Kind != keep.JobSeason && !p.repairs && !(fed && t.Type == core.TypeEpisode) {
 		return false
 	}
 	f, _, ok := choose(t, r, files)

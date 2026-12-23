@@ -750,3 +750,9 @@ func TestSeasonTurnFullAccounts(t *testing.T) {
 		}
 	}
 }
+
+// bound is the release the title of j is bound to.
+func bound(t *testing.T, s Sources, j keep.Job) string {
+	t.Helper()
+	return must(s.Store.Bindings(t.Context(), j.KeepID))[0].ReleaseID
+}

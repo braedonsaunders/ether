@@ -8,10 +8,40 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/braedonsaunders/ether/internal/availability"
+	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/keep"
 	"github.com/braedonsaunders/ether/internal/plextv"
 )
+
+// Feeds that the household begins to watch have Keep's leader look at once, for until
+// then nothing may have been due. When it stops nobody is told.
+func TestWatchingFeedsWakesKeep(t *testing.T) {
+	a := setupTestApp(t, true)
+	av, err := availability.New(availability.Deps{DB: a.db, Config: a.cfg.Read, Feeds: &pageFeed{}, Catalog: a.catalog, Validator: a.resolver, Logger: quietLog()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(av.Close)
+	woken := 0
+	set := func(on bool, wakes int) {
+		t.Helper()
+		if err := a.cfg.Update(func(c *config.Config) error { c.Availability.Monitor = on; return nil }); err != nil {
+			t.Fatal(err)
+		}
+		if a.availability.WatchesFeeds() != on || woken != wakes {
+			t.Errorf("watched %t: woken %d times, want %d", on, woken, wakes)
+		}
+	}
+	a.availability = av
+	set(false, 0)
+	defer a.keepRunner.Store.OnChange(func(context.Context) { woken++ })()
+	set(true, 1)
+	set(true, 1)
+	set(false, 1)
+	set(true, 2)
+}
 
 // Keep is off until the owner switches it on in the settings, for the API and
 // the leader alike and without a restart. A settings document of an older

@@ -471,6 +471,14 @@ func (s *Store) RecordStep(ctx context.Context, j, next Job, search *HistorySear
 			e.Name, e.Size = pick.Name, pick.Size
 		case search != nil:
 			e.Name, e.Size = search.Name, search.Size
+		default:
+			fed, _ := j.Fed()
+			for _, p := range fed {
+				if a.about(p.Release, p.Content) {
+					e.Name, e.Size = p.Name, p.Size
+					break
+				}
+			}
 		}
 		events = append(events, e)
 	}

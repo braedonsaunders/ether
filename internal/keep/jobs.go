@@ -86,7 +86,7 @@ const attemptNotes = 256
 func NoteAttempts(j Job, notes []Attempt, now time.Time) Job {
 	refusals := 0
 	for _, a := range j.Attempts {
-		if a.Outcome == "refused" {
+		if a.Outcome == "refused" || a.Outcome == AttemptUnfit {
 			refusals++
 		}
 	}
@@ -100,7 +100,7 @@ func NoteAttempts(j Job, notes []Attempt, now time.Time) Job {
 		case a.Outcome == attemptGone:
 		case Spent(j.Attempts, a.ReleaseID, a.Content):
 			continue
-		case a.Outcome == "refused":
+		case a.Outcome == "refused", a.Outcome == AttemptUnfit:
 			if refusals >= attemptNotes {
 				continue
 			}

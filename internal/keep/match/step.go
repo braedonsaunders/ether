@@ -399,7 +399,7 @@ func (p *pass) Run(ctx context.Context, j keep.Job) (out runner.Result) {
 			return p.resume(stepCtx, j, *selecting, k.Profile)
 		}
 	}
-	if !ok && p.own == nil {
+	if _, fed := j.Fed(); !ok && p.own == nil && !fed {
 		d, ok = p.results[key]
 	}
 	if ok && d.hold.Protocol == core.ProtocolUsenet && len(d.routes) > 0 && now.Sub(d.hold.VerifiedAt) >= memberFreshness {
@@ -420,6 +420,9 @@ func (p *pass) Run(ctx context.Context, j keep.Job) (out runner.Result) {
 		if err != nil {
 			return runner.Result{Err: err}
 		}
+		if l.fed && !l.film.Search && !sending {
+			return runner.Result{Verdict: runner.Unreleased} // its date is another now
+		}
 		found := false
 		if l.waits {
 			var waits runner.Result
@@ -436,7 +439,9 @@ func (p *pass) Run(ctx context.Context, j keep.Job) (out runner.Result) {
 		}
 		mctx, coverage := core.WithSearchCoverage(ctx)
 		if !found {
-			d = p.match(mctx, l.search, t, k.Profile, prior, picked, now)
+			if d = p.match(mctx, l.search, t, k.Profile, prior, picked, now); l.fed {
+				d.uncached, d.result.Search = true, nil // nobody was asked
+			}
 		}
 		sawPrivate = exact && d.result.PickPrivate
 		// Keep's own refusals the search met, recorded with the verdict.
@@ -544,7 +549,7 @@ func (p *pass) copyOf(ctx context.Context, j keep.Job, profile string, prior Res
 	}
 	mctx, coverage := core.WithSearchCoverage(ctx)
 	d := p.match(mctx, l.search, t, profile, prior, j.Reason == keep.ReasonPicked, now)
-	if l.waits {
+	if l.waits || l.fed {
 		d.result.Search = nil
 	}
 	d.result.Coverage = strings.Join(coverage.KeepCoverage(), ",")

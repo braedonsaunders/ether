@@ -476,6 +476,24 @@ func (s *Service) unkeyedRows(ctx context.Context) (page []core.FeedPlace, diges
 	return page, digests, keys, private, unread, rows.Err()
 }
 
+// WatchesFeeds reports whether the household watches any feed now.
+func (s *Service) WatchesFeeds() bool { return len(s.watchedFeeds()) > 0 }
+
+// watchedFeeds are those, by their IDs.
+func (s *Service) watchedFeeds() map[string]core.ReleaseFeed {
+	cfg := s.cfg().Availability
+	feeds := map[string]core.ReleaseFeed{}
+	if !cfg.Monitor {
+		return feeds
+	}
+	for _, f := range s.feedSources() {
+		if f.Supported && selected(cfg.IndexerIDs, f.ID) {
+			feeds[f.ID] = f
+		}
+	}
+	return feeds
+}
+
 // FedRows are up to n rows that feeds brought and that have one of the keys
 // (releaseparse.TitleFeedKeys), after a place and in no order that means
 // anything, and the place to go on from, nil at the end. Only rows of sources
@@ -488,14 +506,8 @@ func (s *Service) FedRows(ctx context.Context, keys []string, after *core.FeedPl
 			return nil, nil, cmp.Or(err, core.ErrSourceUnavailable)
 		}
 	}
-	cfg := s.cfg().Availability
-	feeds := map[string]core.ReleaseFeed{}
-	for _, f := range s.feedSources() {
-		if f.Supported && selected(cfg.IndexerIDs, f.ID) {
-			feeds[f.ID] = f
-		}
-	}
-	if len(keys) == 0 || len(feeds) == 0 || !cfg.Monitor {
+	feeds := s.watchedFeeds()
+	if len(keys) == 0 || len(feeds) == 0 {
 		return nil, nil, nil
 	}
 	if after == nil {

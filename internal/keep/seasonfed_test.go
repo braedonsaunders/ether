@@ -24,9 +24,11 @@ type fedHousehold struct {
 	*household
 	rows   []fedRow
 	broken error // of all reads of the feeds
+	unread error // of those for a title
 	// What the ranking says of all, and what is known of an anime.
 	refuses error
 	cold    bool
+	bad     core.RatingKey                             // it cannot be read
 	hidden  bool                                       // the catalogue leaves the shows out
 	gaps    func(what string, e *core.Title) (no bool) // of the stored file list of a pack
 	parts   []int                                      // of how many episodes each judgement was
@@ -52,7 +54,7 @@ func newFedHousehold(t *testing.T) *fedHousehold {
 					out = append(out, core.FedRelease{Release: r.Release, First: r.first})
 				}
 			}
-			return out, nil, w.broken
+			return out, nil, errors.Join(w.broken, w.unread)
 		},
 		Since: func(_ context.Context, after core.FeedMark, n int) (out []core.FeedNews, _ error) {
 			w.reads.since++
@@ -69,7 +71,9 @@ func newFedHousehold(t *testing.T) *fedHousehold {
 			w.reads.titles += len(keys)
 			for _, key := range keys {
 				t := core.Title{Key: key, Type: core.TypeShow, Title: fmt.Sprintf("Series Number%d", key.TMDB()), Year: 2020, IDs: core.IDs{TMDB: key.TMDB()}}
-				if w.cold {
+				if key.Kind() == core.KindMovie {
+					t = fedFilm(key)
+				} else if w.cold {
 					t.Language, t.Genres, t.Keywords = "ja", []string{"Animation"}, []string{"anime"}
 				}
 				if w.hidden {
@@ -83,6 +87,13 @@ func newFedHousehold(t *testing.T) *fedHousehold {
 		Anime: func(*core.Title) ([]string, bool) { return nil, !w.cold },
 		Load:  func(*core.Title) { w.reads.loads++ },
 		Title: func(_ context.Context, key core.RatingKey) (*core.Title, error) {
+			if key == w.bad {
+				return nil, errors.New("not this one")
+			}
+			if key.Kind() == core.KindMovie {
+				film := fedFilm(key)
+				return &film, nil
+			}
 			e, ok := w.episode[key]
 			if !ok {
 				return nil, core.ErrNotFound
@@ -101,7 +112,7 @@ func newFedHousehold(t *testing.T) *fedHousehold {
 				r := core.KeepReview{Ranked: true}
 				for _, rel := range rows {
 					in := rel.Info
-					if !slices.Contains(in.Seasons, t.Title.Season) || len(in.Episodes) > 0 && !slices.Contains(in.Episodes, t.Title.Episode) {
+					if t.Title.Type == core.TypeEpisode && !slices.Contains(in.Seasons, t.Title.Season) || len(in.Episodes) > 0 && !slices.Contains(in.Episodes, t.Title.Episode) {
 						continue
 					}
 					for _, have := range w.rows {
@@ -121,11 +132,17 @@ func newFedHousehold(t *testing.T) *fedHousehold {
 	return w
 }
 
+func fedFilm(key core.RatingKey) core.Title {
+	return core.Title{Key: key, Type: core.TypeMovie, Title: fmt.Sprintf("Film Number%d", key.TMDB()), Year: 2020, IDs: core.IDs{TMDB: key.TMDB()}}
+}
+
+func fedHash(what string) string { return fmt.Sprintf("%x", sha1.Sum([]byte(what))) }
+
 // brings has a feed list a torrent now, which is called what in the test: "e" and
 // anything for a single episode, else a pack. With step 0 the ranking refuses it.
 // The leader is not told.
 func (w *fedHousehold) brings(what, source, name string, step int) {
-	hash := fmt.Sprintf("%x", sha1.Sum([]byte(what)))
+	hash := fedHash(what)
 	w.names[hash] = what
 	w.rows = append(w.rows, fedRow{first: w.clock.db, step: step, Release: core.Release{ID: what + "@" + source, IndexerID: source, Name: name, InfoHash: hash,
 		Protocol: core.ProtocolTorrent, Size: 9, Info: releaseparse.Parse(name)}})
@@ -229,7 +246,7 @@ func TestFedAndSearchedTogether(t *testing.T) {
 
 // One torrent of a search and of the feeds is one offer, with what either knows.
 func TestFedJoinsByTorrent(t *testing.T) {
-	hash := func(what string) string { return fmt.Sprintf("%x", sha1.Sum([]byte(what))) }
+	hash := fedHash
 	listed := func(what string, step int, private bool) seasonOffered {
 		return seasonOffered{pick: Pick{Version: 1, Source: "search", Release: what, Content: hash(what), Name: "S01", Private: private}, step: step, pack: true, onAccount: true}
 	}

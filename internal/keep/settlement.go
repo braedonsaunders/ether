@@ -583,7 +583,10 @@ func (s *Store) SettleDispatch(ctx context.Context, by Settler, in Settlement, n
 			if n.Status != JobRunning {
 				n.OwnerNode = j.OwnerNode
 			}
-			if !inline && current && (n.Status == JobParked || n.Status == JobQueued) {
+			_, tried := j.Fed()
+			_, tries := n.Fed()
+			waitsOn := tried && !tries // as before the try, whatever ended (WaitOn)
+			if !inline && current && !waitsOn && (n.Status == JobParked || n.Status == JobQueued) {
 				// The continuation normally follows the dispatch deadline.
 				retry := j.Outcome == JobWaiting && (!j.WaitingSince.IsZero() || !j.RetryAt.IsZero())
 				waiting := passive || retry && selectionState
@@ -848,7 +851,8 @@ const attemptFailed = "failed"
 const UnconfirmedMisses = 3
 
 // AttemptUnfit is the attempt record of a season's release that the title's
-// profile, pins or blocks do not take (any more).
+// profile, pins or blocks do not take (any more), and of one that a feed brought and
+// the title's job does not take for whatever reason (Job.RefuseFed).
 const AttemptUnfit = "unfit"
 
 // AttemptNoFile is the attempt record of a season's release whose torrent has no

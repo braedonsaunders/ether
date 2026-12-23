@@ -107,11 +107,16 @@ func (a *App) showUpdates(leader *keep.Store) *keep.ShowUpdates {
 // protects a held item from removal does not.
 func (a *App) keepOn() bool { return a.cfg.Read().Keep.Enabled }
 
-// watchKeep tells the leader when Keep is switched on or off.
+// watchKeep tells the leader when Keep is switched on or off, and when the household
+// begins to watch feeds: a loop without a season to look at sleeps until then.
 func (a *App) watchKeep() {
-	var was atomic.Bool
+	var was, watched atomic.Bool
 	was.Store(a.keepOn())
+	watched.Store(a.watchesFeeds())
 	a.cfg.Subscribe(func(config.Config) {
+		if on := a.watchesFeeds(); watched.Swap(on) != on && on {
+			a.keepRunner.Store.Changed(context.Background())
+		}
 		if on := a.keepOn(); was.Swap(on) != on {
 			a.keepRunner.Store.Changed(context.Background())
 			a.keepMirror.MarkAll()
@@ -162,10 +167,12 @@ func nodesKnow(nodes []cluster.Node, step int) bool {
 	return !slices.ContainsFunc(nodes, func(n cluster.Node) bool { return n.Live && n.Migrations["keep"] < step })
 }
 
+func (a *App) watchesFeeds() bool { return a.availability != nil && a.availability.WatchesFeeds() }
+
 // keptFeeds is what the household's feeds brought, for kept titles; nil while it
 // watches none. Nothing of it asks an indexer.
 func (a *App) keptFeeds() *keep.Feeds {
-	if a.availability == nil || !a.cfg.Read().Availability.Monitor {
+	if !a.watchesFeeds() {
 		return nil
 	}
 	feeds := &keep.Feeds{

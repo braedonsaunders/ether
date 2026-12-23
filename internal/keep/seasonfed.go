@@ -1,6 +1,7 @@
 package keep
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/releaseparse"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 // What the household's feeds brought of a kept show counts for its seasons like
@@ -55,14 +57,23 @@ type seasonHints struct {
 	again        time.Time                    // after a failure not read before
 	heard        map[core.FeedPlace]time.Time // the rows that would be read again
 
-	shows   map[core.RatingKey]showNames
-	names   map[string][]core.RatingKey // the shows that have a key
-	namesAt time.Time                   // when all names were read
+	shows   map[core.RatingKey]showNames // and films
+	paging  bool                         // in the middle of new rows, with the titles that may wait
+	titles  map[int64]core.RatingKey     // by their keeps
+	filled  map[core.RatingKey]bool      // the shows that take what feeds bring for their seasons
+	names   map[string][]core.RatingKey  // the shows that have a key
+	namesAt time.Time                    // when all names were read
 
-	due     map[seasonKey]time.Time // when to look at a hinted season
+	// due is when to look at a hinted season, or title that is kept by itself: that
+	// has its own key and the season aTitle (titlefed.go).
+	due     map[seasonKey]time.Time
 	looked  map[seasonKey]time.Time // when the feeds were asked for one last
 	loading map[seasonKey]time.Time // when something of one was not loaded
 	turn    bool                    // the last turn was a hint's, not a search's
+
+	tries   []fedTry
+	sweepAt time.Time // when the titles that wait are gone through next, or on
+	swept   int64     // the keep of the last of them
 }
 
 // showNames are the keys that a row of a show can have, as far as its names are
@@ -285,8 +296,17 @@ func fedPick(rel core.Release, about Story) Pick {
 		Episode: about.id(), Language: rel.SourceLanguage, Posted: ms(rel.PubDate)}
 	named := releaseparse.Parse(rel.Name).Languages
 	p.Audio = strings.Join(slices.DeleteFunc(slices.Clone(rel.Info.Languages), func(l string) bool { return slices.Contains(named, l) }), ",")
+	target := core.ReleaseTarget{}
 	if rel.Target != nil {
-		b, _ := json.Marshal(rel.Target)
+		target = *rel.Target
+	}
+	// A film's target does not say whose release its source said it is, by which
+	// the job judges it again (resolver.Service.OfferedForKeep).
+	if target.ReportedIDs == (core.IDs{}) {
+		target.ReportedIDs = rel.ReportedTitleIDs()
+	}
+	if rel.Target != nil || target.ReportedIDs != (core.IDs{}) {
+		b, _ := json.Marshal(target)
 		p.Target = string(b)
 	}
 	return p
@@ -333,17 +353,24 @@ func (h *seasonHints) loads(season seasonKey, now time.Time) {
 	h.hint(season, now.Add(loadedAfter))
 }
 
-// hinted is the season whose hint is due longest, or when the next one is.
-func (h *seasonHints) hinted(now time.Time) (season *seasonKey, next time.Time) {
-	var since time.Time
-	for key, at := range h.due {
-		if at.After(now) {
-			next = earliest(next, at)
-		} else if season == nil || at.Before(since) {
-			season, since = &key, at
+// hinted is the season, or the title, whose hint is due longest, or when the next one
+// is. Seasons come before titles; without titles it is of seasons alone.
+func (h *seasonHints) hinted(now time.Time, titles bool) (due *seasonKey, next time.Time) {
+	var at time.Time
+	before := func(a, b seasonKey, at, bt time.Time) bool {
+		return cmp.Or(cmp.Compare(store.BoolInt(a.season == aTitle), store.BoolInt(b.season == aTitle)),
+			at.Compare(bt), cmp.Compare(a.show, b.show), cmp.Compare(a.season, b.season)) < 0
+	}
+	for key, when := range h.due {
+		switch {
+		case key.season == aTitle && !titles:
+		case when.After(now):
+			next = earliest(next, when)
+		case due == nil || before(key, *due, when, at):
+			due, at = &key, when
 		}
 	}
-	return season, next
+	return due, next
 }
 
 // readHints reads one page of the rows that feeds listed for the first time since
@@ -355,9 +382,8 @@ func (t *Seasons) readHints(ctx context.Context, now time.Time) (more bool, err 
 		return false, nil
 	}
 	h.again = now.Add(seasonRetry) // unless all of this works
-	if err := t.readNames(ctx, feeds, now); err != nil {
-		return false, err
-	}
+	paging := h.paging
+	h.paging = false
 	after := h.after
 	if !h.began {
 		after = core.FeedMark{First: now.Add(-hintsFrom)}
@@ -368,6 +394,16 @@ func (t *Seasons) readHints(ctx context.Context, now time.Time) (more bool, err 
 	}
 	if err != nil {
 		return false, err
+	}
+	if !paging {
+		// Once for all pages of a batch, and after its rows: a title that began to wait
+		// before a row was there is among them.
+		if h.titles, err = t.Store.mayWait(ctx, now); err != nil {
+			return false, err
+		}
+		if err := t.readNames(ctx, feeds, h.titles, now); err != nil {
+			return false, err
+		}
 	}
 	shows := map[core.RatingKey]bool{}
 	for _, row := range rows {
@@ -381,6 +417,21 @@ func (t *Seasons) readHints(ctx context.Context, now time.Time) (more bool, err 
 		}
 	}
 	var seasons []seasonKey
+	var keeps []int64
+	for keep, key := range h.titles {
+		if shows[rootOf(key)] {
+			keeps = append(keeps, keep)
+		}
+	}
+	slices.Sort(keeps)
+	titles, err := t.Store.theyWait(ctx, keeps, now)
+	if err != nil {
+		return false, err
+	}
+	for _, key := range titles {
+		seasons = append(seasons, seasonKey{key, aTitle})
+	}
+	maps.DeleteFunc(shows, func(show core.RatingKey, _ bool) bool { return !h.filled[show] })
 	if len(shows) > 0 {
 		if err := inChunks(slices.Collect(maps.Keys(shows)), func(in string, args []any) error {
 			// Not one that is about to be looked at, or that has a lead: it is
@@ -406,7 +457,8 @@ func (t *Seasons) readHints(ctx context.Context, now time.Time) (more bool, err 
 	}
 	maps.DeleteFunc(h.heard, func(_ core.FeedPlace, first time.Time) bool { return first.Before(h.first.Add(-hintsAgain)) })
 	h.began, h.again, h.fresh = true, time.Time{}, len(rows) == feedPage
-	if !h.fresh {
+	if h.paging = h.fresh; !h.fresh {
+		h.titles = nil
 		h.after = core.FeedMark{First: now.Add(-hintsFrom)}
 		if !h.first.IsZero() {
 			h.after.First = h.first.Add(-hintsAgain)
@@ -415,27 +467,42 @@ func (t *Seasons) readHints(ctx context.Context, now time.Time) (more bool, err 
 	return h.fresh, nil
 }
 
+// rootOf is the film, or the show of an episode: whose names a release has.
+func rootOf(key core.RatingKey) core.RatingKey {
+	if key.Kind() == core.KindEpisode {
+		return key.Parent().Parent()
+	}
+	return key
+}
+
 // feedShowsSQL has the shows with a season to look at. It begins with those: of all
 // that is kept they are few.
 const feedShowsSQL = `SELECT title_key,monitor FROM keep_titles k WHERE title_key IN (SELECT show_key FROM keep_seasons) AND scope='show' AND slot=? ORDER BY title_key`
 
 // readNames sees to it that the names are known by which a row can be of a kept
-// show that takes what feeds bring. It reads those of shows that are new to it, or
+// show that takes what feeds bring, or of titles that may wait. It reads those of shows that are new to it, or
 // of which not all were known, and of all once a day. It loads nothing.
-func (t *Seasons) readNames(ctx context.Context, feeds *Feeds, now time.Time) error {
+func (t *Seasons) readNames(ctx context.Context, feeds *Feeds, titles map[int64]core.RatingKey, now time.Time) error {
 	h := &t.hints
 	var kept []core.RatingKey
+	h.filled = map[core.RatingKey]bool{}
 	if err := t.Store.each(ctx, feedShowsSQL, func(rows *sql.Rows) error {
 		var key core.RatingKey
 		var monitor string
 		var policy ShowPolicy
 		err := rows.Scan(&key, &monitor)
 		if json.Unmarshal([]byte(monitor), &policy) == nil && policy.Auto && policy.Feeds {
-			kept = append(kept, key)
+			kept, h.filled[key] = append(kept, key), true
 		}
 		return err
 	}, AutoSlot); err != nil {
 		return err
+	}
+	known := maps.Clone(h.filled)
+	for _, key := range titles {
+		if root := rootOf(key); root != 0 && !known[root] {
+			kept, known[root] = append(kept, root), true
+		}
 	}
 	shows, all := h.shows, h.shows == nil || now.Sub(h.namesAt) >= namesAnew
 	if all {

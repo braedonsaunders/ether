@@ -100,6 +100,9 @@ type look struct {
 	waits  bool
 	search searcher
 	found  []keep.Pick // by the search a person asked for (keep.Job.Answer)
+	// fed: the job tries what the feeds brought alone (keep.Job.Fed), and asks no
+	// indexer as long as it does.
+	fed bool
 }
 
 // look decides that. A pick and a season's job have their own release, and a
@@ -108,6 +111,10 @@ type look struct {
 // a film that waits. With an error only waits is to be relied on.
 func (p *pass) look(ctx context.Context, j keep.Job, t *core.Title, exact, sending bool, now time.Time) (look, error) {
 	l := look{film: Film{Out: true, Home: true, Search: true}, search: p.Search}
+	fed, ok := j.Fed()
+	if l.fed = ok && !exact; l.fed {
+		l.search = p.again(fed)
+	}
 	if p.Home == nil || t.Type != core.TypeMovie {
 		return l, nil
 	}
@@ -116,7 +123,11 @@ func (p *pass) look(ctx context.Context, j keep.Job, t *core.Title, exact, sendi
 		return l, nil
 	}
 	found, answered := j.Answer()
-	if l.waits = !l.film.Search; j.Kind == keep.JobRetry && !answered && !(l.waits && sending) {
+	if l.waits = !l.film.Search && !l.fed; l.fed {
+		if !l.film.Search && !sending {
+			l.search = nil // its date is another now
+		}
+	} else if j.Kind == keep.JobRetry && !answered && !(l.waits && sending) {
 		l.waits, l.search = false, p.asked(j)
 		return l, nil
 	}

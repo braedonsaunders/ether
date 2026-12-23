@@ -2,6 +2,8 @@ package match
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"slices"
 	"testing"
 	"time"
@@ -423,6 +425,154 @@ func TestFilmWithoutDates(t *testing.T) {
 			t.Fatalf("%+v", j)
 		}
 	}
+}
+
+// offers has the job try these rows of the feeds now, as the leader does.
+func (w *filmRun) offers(rows ...core.Release) {
+	w.Helper()
+	j := w.job()
+	must(dbOf(w.Store).ExecContext(w.Context(), `UPDATE keep_jobs SET resume_release=?,wait_until=0,retry_at=0,due_at=0,revision=revision+1 WHERE id=?`, fedRecord(j, rows...), j.ID))
+}
+
+// fedRecord is the record of a job that is offered rows, and waited as j does.
+func fedRecord(j keep.Job, rows ...core.Release) string {
+	picks := []keep.Pick{}
+	for _, r := range rows {
+		p := keep.Pick{Version: 1, Source: r.IndexerID, Release: r.ID, Content: r.TorrentInfoHash(), Name: r.Name, Size: r.Size}
+		if r.Target != nil {
+			p.Target = string(must(json.Marshal(r.Target)))
+		}
+		picks = append(picks, p)
+	}
+	return string(must(json.Marshal(map[string]any{"fed": map[string]any{"picks": picks, "was": j.ResumeRelease, "wait": j.WaitUntil.UnixMilli(), "outcome": j.Outcome}})))
+}
+
+// A film that is out and waits for its next search gets what the feeds brought, and
+// no source is asked for that. When it comes to nothing the next search is made when
+// it would have been.
+func TestFilmFromTheFeeds(t *testing.T) {
+	rows := filmRows()
+	rows[0].Name = "Paper.Harbour.2030.1080p.WEB.H264-GRP"
+	begin := func(t *testing.T) (*filmRun, keep.Job) {
+		w := newFilmRun(t)
+		w.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { *w.searches++; return nil, nil }
+		j := w.look(40 * day)
+		if j.Outcome != keep.JobNoRelease || *w.searches != 1 {
+			t.Fatalf("%+v, %d searches", j, *w.searches)
+		}
+		j.ResumeRelease = `{"v":1,"source":"s","release":"r","share_waits":3}`
+		must(dbOf(w.Store).ExecContext(t.Context(), `UPDATE keep_jobs SET resume_release=? WHERE id=?`, j.ResumeRelease, j.ID))
+		w.offers(rows...)
+		return w, j
+	}
+	asBefore := func(t *testing.T, w *filmRun, j, before keep.Job, sent ...string) {
+		t.Helper()
+		if j.ResumeRelease != before.ResumeRelease || j.Outcome != before.Outcome || !j.WaitUntil.Equal(before.WaitUntil) || *w.searches != 1 || !slices.Equal(w.sent, sent) {
+			t.Fatalf("%+v, sent %v, %d searches", j, w.sent, *w.searches)
+		}
+		if w.look(7 * time.Hour); *w.searches != 2 {
+			t.Errorf("%d searches at the next time", *w.searches)
+		}
+	}
+	pending := debrid.KeepReceipt{Outcome: debrid.KeepPending, Sent: true, ItemID: "item", ClaimID: "claim", Origin: "created", Proof: "strong"}
+	t.Run("an add", func(t *testing.T) {
+		w, _ := begin(t)
+		w.answer = func(debrid.KeepAdd) (debrid.KeepReceipt, error) { return pending, nil }
+		if j := w.look(time.Minute); j.Outcome != keep.JobDownloading || !slices.Equal(w.sent, []string{"r000"}) || *w.searches != 1 {
+			t.Fatalf("%+v, sent %v, %d searches", j, w.sent, *w.searches)
+		}
+	})
+	t.Run("refused", func(t *testing.T) {
+		w, before := begin(t)
+		w.answer = func(debrid.KeepAdd) (debrid.KeepReceipt, error) {
+			return debrid.KeepReceipt{Outcome: debrid.KeepUnsent}, debrid.ErrBlockedHash
+		}
+		j := w.look(time.Minute)
+		if !keep.Spent(j.Attempts, "r000", rows[0].InfoHash) || !keep.Spent(j.Attempts, "r001", rows[1].InfoHash) {
+			t.Errorf("it would be tried again: %+v", j.Attempts)
+		}
+		asBefore(t, w, j, before, "r000", "r001")
+	})
+	t.Run("the second after one that was sent", func(t *testing.T) {
+		w, _ := begin(t)
+		w.answer = func(q debrid.KeepAdd) (debrid.KeepReceipt, error) {
+			if q.Release.ID == "r000" {
+				return debrid.KeepReceipt{Sent: true, Outcome: debrid.KeepRejected}, errors.New("no")
+			}
+			return pending, nil
+		}
+		if j := w.look(time.Minute); j.Outcome != keep.JobDownloading || !slices.Equal(w.sent, []string{"r000", "r001"}) || *w.searches != 1 {
+			t.Fatalf("%+v, sent %v, %d searches", j, w.sent, *w.searches)
+		}
+	})
+	t.Run("a full account", func(t *testing.T) {
+		w, before := begin(t)
+		w.answer = func(debrid.KeepAdd) (debrid.KeepReceipt, error) {
+			return debrid.KeepReceipt{Sent: true, Outcome: debrid.KeepRejected}, core.ErrDownloadLimit
+		}
+		j := w.look(time.Minute)
+		if j.Adds != 0 || j.WaitAccountFP != "" {
+			t.Errorf("%+v", j)
+		}
+		asBefore(t, w, j, before, "r000")
+	})
+	unfit := func(j keep.Job) (n int) {
+		for _, a := range j.Attempts {
+			if a.Outcome == keep.AttemptUnfit {
+				n++
+			}
+		}
+		return n
+	}
+	t.Run("nobody would take it any more", func(t *testing.T) {
+		w, before := begin(t)
+		w.Offered = func(context.Context, *core.Title, string, core.Release) ([]core.Release, error) { return nil, nil }
+		j := w.look(time.Minute)
+		if unfit(j) != len(rows) {
+			t.Errorf("it is offered them again: %+v", j.Attempts)
+		}
+		asBefore(t, w, j, before)
+	})
+	for name, err := range map[string]error{"somebody plays": core.ErrWaitingForSlot, "its pace is used up": until(executionTime.Add(41*day), core.ErrWaitingForSlot), "it takes too long": context.DeadlineExceeded} {
+		t.Run(name, func(t *testing.T) {
+			w, before := begin(t)
+			answer := func(debrid.KeepAdd) (debrid.KeepReceipt, error) {
+				return debrid.KeepReceipt{Outcome: debrid.KeepUnsent}, err
+			}
+			w.answer = answer
+			if j := w.look(time.Minute); unfit(j) != 0 || j.ResumeRelease != before.ResumeRelease || !j.WaitUntil.Equal(before.WaitUntil) {
+				t.Fatalf("%+v", j)
+			}
+			w.answer, w.sent = func(debrid.KeepAdd) (debrid.KeepReceipt, error) { return pending, nil }, nil
+			w.offers(rows...)
+			if j := w.look(12 * time.Minute); j.Outcome != keep.JobDownloading || !slices.Equal(w.sent, []string{"r000"}) || *w.searches != 1 {
+				t.Errorf("then %+v, sent %v, %d searches", j, w.sent, *w.searches)
+			}
+		})
+	}
+	t.Run("its home release is later now", func(t *testing.T) {
+		w, before := begin(t)
+		film := filmIn(executionTime.Add(-10*day), w.now.Add(30*day))
+		title := w.Title
+		w.Title = func(context.Context, core.RatingKey) (*core.Title, error) { return &film, nil }
+		j := w.look(time.Minute)
+		if w.Title = title; unfit(j) != 0 {
+			t.Errorf("that says nothing of them: %+v", j.Attempts)
+		}
+		asBefore(t, w, j, before)
+	})
+	t.Run("its account cannot be read", func(t *testing.T) {
+		w, before := begin(t)
+		read := w.Inventories
+		w.Inventories = func(ctx context.Context) []debrid.KeepInventory {
+			a := read(ctx)[0]
+			a.Err = errors.New("not now")
+			return []debrid.KeepInventory{a}
+		}
+		j := w.look(time.Minute)
+		w.Inventories = read
+		asBefore(t, w, j, before)
+	})
 }
 
 // The job judges an offer by what the feed said of it, all the time that it carries it.

@@ -1011,7 +1011,8 @@ func (w worker) advance(ctx context.Context, j keep.Job, a action, r Result) (ke
 	return w.store.Advance(ctx, j, w.node, w.epoch, func(tx *keep.Store, current keep.Job, now time.Time, valid bool) (keep.Job, error) {
 		adding := false
 		_, repairs := current.Repairs()
-		if (current.Kind == keep.JobSeason || repairs) && (a == claim || a == finish) {
+		_, fed := current.Fed()
+		if (current.Kind == keep.JobSeason || repairs) && (a == claim || a == finish) || fed && a == finish {
 			open, err := tx.TitleDispatches(ctx, current.KeepID, current.TitleKey)
 			if err != nil {
 				return keep.Job{}, err
