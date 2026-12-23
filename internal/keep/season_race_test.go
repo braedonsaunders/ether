@@ -410,3 +410,80 @@ func TestNewSourceBesideSeasonWriters(t *testing.T) {
 		}
 	}
 }
+
+// A person's press on an episode and a page of others bound from a held pack,
+// beside each other, the end of a search and a pass, whichever has the season's
+// row first: both end. The page is bound if it was first, and else is not, for
+// the season is not as it was seen any more.
+func TestSeasonPressAndPage(t *testing.T) {
+	type writer struct {
+		name string
+		do   func(*showWorld, context.Context, SeasonSeen, []Fill) error
+	}
+	press := writer{"a press", func(w *showWorld, ctx context.Context, _ SeasonSeen, _ []Fill) error {
+		_, err := w.s.AddJob(ctx, Job{KeepID: w.find(sxe(1, 2)).ID, Kind: JobAdd})
+		return err
+	}}
+	page := writer{"a page", func(w *showWorld, ctx context.Context, seen SeasonSeen, fills []Fill) error {
+		bound, err := w.s.BindHeld(ctx, w.show.ID, seen, hashOf(1), fills, fine)
+		if err == nil && len(bound) != len(fills) {
+			err = fmt.Errorf("bound %v", bound)
+		}
+		return err
+	}}
+	search := writer{"a search that ends", func(w *showWorld, ctx context.Context, _ SeasonSeen, _ []Fill) error {
+		end := seasonEnd{releases: "[]"}
+		for n := 2; n <= 5; n++ {
+			end.episodes = append(end.episodes, seasonEpisode{keep: w.find(sxe(1, n)), revision: 1})
+		}
+		return w.s.finishSeason(ctx, seasonKey{w.show.TitleKey, 1}, "a", end)
+	}}
+	pass := writer{"a pass", func(w *showWorld, ctx context.Context, _ SeasonSeen, _ []Fill) error {
+		show := w.read()
+		return w.s.showTx(ctx, show, func(st *Store) error { return st.askMissing(ctx, show, testEpoch) })
+	}}
+	for _, pair := range [][2]writer{{press, page}, {press, search}, {press, pass}, {page, search}, {page, pass}} {
+		for range 2 {
+			pair[0], pair[1] = pair[1], pair[0]
+			t.Run(pair[0].name+", then "+pair[1].name, func(t *testing.T) {
+				w, all := heldShow(t, 5)
+				w.exec(pinsTable)
+				w.exec(`INSERT INTO keep_season_searches(show_key,season,search_id,started_at,state) VALUES(?,1,'a',1,?)`, w.show.TitleKey, SeasonSearching)
+				for n := 2; n <= 5; n++ {
+					k := w.find(sxe(1, n))
+					w.exec(`INSERT INTO keep_season_candidates(keep_id,title_key,show_key,season,keep_revision,binding_revision,profile) VALUES(?,?,?,1,1,1,'HD')`, k.ID, k.TitleKey, w.show.TitleKey)
+				}
+				var fills []Fill // of the third and the fourth
+				for _, f := range all {
+					if n := f.TitleKey.Episode(); n == 3 || n == 4 {
+						fills = append(fills, f)
+					}
+				}
+				seen := SeasonSeen{1, must(w.s.readSeason(t.Context(), seasonKey{w.show.TitleKey, 1})).marks}
+				var errs [2]error
+				if store.DialectOf(w.db) == store.Postgres {
+					r := newRaceWorld(t, w)
+					held := r.begin(func(ctx context.Context, tx *sql.Tx) error {
+						_, err := tx.ExecContext(ctx, `SELECT 1 FROM keep_seasons WHERE season=1 FOR UPDATE`)
+						return err
+					})
+					var ends []chan error
+					for _, one := range pair {
+						ends = append(ends, r.start(func(ctx context.Context) error { return one.do(w, ctx, seen, fills) }))
+					}
+					check(t, held.Commit())
+					errs = [2]error{<-ends[0], <-ends[1]}
+				} else {
+					for i, one := range pair {
+						errs[i] = one.do(w, t.Context(), seen, fills)
+					}
+				}
+				for i, err := range errs {
+					if late := i == 1 && pair[i].name == page.name; late && !errors.Is(err, ErrStale) || !late && err != nil {
+						t.Errorf("%s: %v", pair[i].name, err)
+					}
+				}
+			})
+		}
+	}
+}

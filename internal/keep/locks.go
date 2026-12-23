@@ -45,7 +45,9 @@ import (
 // before its episodes'; a pick writes its episode's row under the title's lock.
 // The daily walk deletes unused seasons before it takes the leadership, so a
 // writer that needs both takes the leadership last. A season's turn
-// (keep_seasons) comes after those rows and before the leadership.
+// (keep_seasons) comes after those rows and before the leadership. A person's press
+// takes the episode's own row and then the season's after its title (seasonTaken), a
+// page of bindings the season's after its routes.
 //
 // Whoever changes or deletes several rows of keep_season_searches,
 // keep_season_candidates or keep_seasons, by a cascade too, locks them first in
