@@ -58,7 +58,7 @@ func newTurnWorld(t *testing.T, seasons ...int) *turnWorld {
 
 func (w *turnWorld) look(season int) (seasonState, seasonFacts) {
 	w.t.Helper()
-	st, f, _, err := w.s.lookAtSeason(w.t.Context(), seasonKey{w.show.TitleKey, season}, true)
+	st, f, _, err := w.s.lookAtSeason(w.t.Context(), seasonKey{w.show.TitleKey, season}, true, time.Time{})
 	check(w.t, err)
 	return st, f
 }
@@ -233,7 +233,7 @@ func TestSeasonKeptAgain(t *testing.T) {
 	if !st.searched.Equal(w.clock.db) {
 		t.Fatalf("searched %s", st.searched)
 	}
-	check(t, w.s.changeSeason(t.Context(), st, func(_ *Store, row *seasonState) error { row.searched = st.searched; return nil }))
+	check(t, w.s.writeSeason(t.Context(), st))
 	searched := w.clock.db
 	w.clock.db = w.clock.db.Add(time.Hour)
 	w.clock.t = w.clock.db

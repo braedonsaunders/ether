@@ -306,7 +306,7 @@ func TestSeasonLeadWithoutItsFile(t *testing.T) {
 				t.Fatalf("next %+v, binding %+v", next, b)
 			}
 			got, err := w.bind(hash, 6)
-			if err != nil || count(got, FilledBound) != 4 || got[4] == FilledBound {
+			if err != nil || count(got, keep.FilledBound) != 4 || got[4] == keep.FilledBound {
 				t.Fatal(got, err)
 			}
 			if n := w.ready(); n != 5 {

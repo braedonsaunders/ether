@@ -31,6 +31,8 @@ const (
 	// maxSeasonTries searches in a row that rank an episode with no source's
 	// answer count as one that did.
 	maxSeasonTries = 7
+	// maxSeasonSearches is how many searches with an answer an episode gets.
+	maxSeasonSearches = 3
 	// unaskedFor is how long a season waits at most when no source could be
 	// asked, and unaskedHeld when one can be later and does not say when.
 	unaskedFor  = 24 * time.Hour

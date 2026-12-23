@@ -62,6 +62,17 @@ type Fill struct {
 	Allowed func() bool
 }
 
+// Filled is what match.Sources.BindEpisodes says of an episode.
+type Filled string
+
+const (
+	FilledBound   Filled = "bound"
+	FilledAbsent  Filled = "absent"  // every item was read, and none has a file for it
+	FilledUnclear Filled = "unclear" // nobody can tell now: an item, a record or a fact could not be read
+	FilledSkipped Filled = "skipped" // it may not have the torrent, or nothing may be bound to it (now)
+	FilledUseless Filled = "useless" // the torrent is dead, has one episode only, or numbers the show as it was before: for nobody, and for good
+)
+
 // BindMost is how many titles are bound at once.
 const BindMost = 64
 

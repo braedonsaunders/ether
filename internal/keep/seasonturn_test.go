@@ -126,22 +126,20 @@ func TestSeasonChanged(t *testing.T) {
 	ctx, season := t.Context(), seasonKey{w.show.TitleKey, 1}
 	st := must(w.s.readSeason(ctx, season))
 	later := w.clock.db.Add(time.Hour)
-	change := func(_ *Store, st *seasonState) error {
-		st.lookAt, st.waits = later, "search"
-		st.leads = append(st.leads, seasonLead{Job: 7, Content: hashA, Keeps: []int64{1, 2}, Made: 5})
-		st.tried = append(st.tried, seasonTried{Content: hashB, End: EndRelease})
-		return nil
-	}
-	check(t, w.s.changeSeason(ctx, st, change))
+	st.lookAt, st.waits, st.searched = later, "search", later
+	st.leads = []seasonLead{{Job: 7, Content: hashA, Keeps: []int64{1, 2}, Made: 5}}
+	st.tried = []seasonTried{{Content: hashB, End: EndRelease, Off: map[int64]int64{3: 4}}}
+	check(t, w.s.writeSeason(ctx, st))
 	w.wantTurns("written", "1 1h0m0s search")
 	must(w.s.askSeason(ctx, season, w.clock.db))
-	check(t, w.s.changeSeason(ctx, st, change))
+	st.waits = "due"
+	st.leads = append(st.leads, seasonLead{Job: 8})
+	st.searched = later.Add(time.Hour)
+	check(t, w.s.writeSeason(ctx, st))
 	w.wantTurns("asked for meanwhile", "1 due")
-	if st = must(w.s.readSeason(ctx, season)); len(st.leads) != 2 || len(st.tried) != 2 || st.leads[1].Job != 7 || !slices.Equal(st.leads[1].Keeps, []int64{1, 2}) || st.tried[1].End != EndRelease {
-		t.Errorf("%+v", st)
-	}
-	if err := w.s.changeSeason(ctx, seasonState{seasonKey: seasonKey{w.show.TitleKey, 2}}, change); err != ErrNotFound {
-		t.Error(err)
+	got := must(w.s.readSeason(ctx, season))
+	if len(got.leads) != 2 || got.leads[0].Job != 7 || !slices.Equal(got.leads[0].Keeps, []int64{1, 2}) || got.tried[0].End != EndRelease || got.tried[0].Off[3] != 4 || !got.searched.Equal(later) {
+		t.Errorf("%+v", got)
 	}
 }
 

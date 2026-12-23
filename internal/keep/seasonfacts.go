@@ -14,14 +14,15 @@ import (
 
 // lookAtSeason reads all that decides about a season, in one state of the
 // database and without a request. The row comes as it is once the leads that are
-// over are settled; whoever writes it says so (changeSeason). A show that is not
+// over are settled; writeSeason keeps that. accounts is when the household's
+// accounts were last changed, as far as the leader knows. A show that is not
 // kept, or gets nothing by itself, misses nothing.
-func (s *Store) lookAtSeason(ctx context.Context, season seasonKey, adds bool) (st seasonState, f seasonFacts, show showRow, err error) {
+func (s *Store) lookAtSeason(ctx context.Context, season seasonKey, adds bool, accounts time.Time) (st seasonState, f seasonFacts, show showRow, err error) {
 	err = s.snapshot(ctx, func(in *Store) error {
 		if st, err = in.readSeason(ctx, season); err != nil {
 			return err
 		}
-		f = seasonFacts{adds: adds, edited: st.edited}
+		f = seasonFacts{adds: adds, accounts: accounts, edited: st.edited}
 		if f.now, err = in.DatabaseTime(ctx); err != nil {
 			return err
 		}
@@ -41,6 +42,12 @@ func (s *Store) lookAtSeason(ctx context.Context, season seasonKey, adds bool) (
 		}
 		if err := in.readMissing(ctx, season, show, &f); err != nil || len(f.missing) == 0 {
 			return err
+		}
+		st.newest = time.Time{}
+		for _, e := range f.missing {
+			if e.wait.Out.After(st.newest) {
+				st.newest = e.wait.Out
+			}
 		}
 		if err := in.readSearches(ctx, &st, &f, show); err != nil {
 			return err
@@ -192,6 +199,7 @@ func (s *Store) readSearches(ctx context.Context, st *seasonState, f *seasonFact
 	if err != nil {
 		return err
 	}
+	f.free = q.free(f.now)
 	if q.runs(f.now) && !q.automatic {
 		f.person = fromMS(q.started).Add(seasonDeadline)
 	} else if at := fromMS(q.forPerson); q.forPerson != 0 && !f.now.Before(at) {
@@ -209,7 +217,7 @@ func (s *Store) heldPacks(ctx context.Context, season seasonKey, show showRow) (
  WHERE r.reason='monitor' AND r.source=? AND b.bound_by<>?) AND protocol=? AND vault_key<>'' AND EXISTS(SELECT 1 FROM keep_routes WHERE hold_id=h.id AND status=?) ORDER BY id DESC`, func(rows *sql.Rows) error {
 		var content, name string
 		err := rows.Scan(&content, &name)
-		if i := releaseparse.Parse(name); (i.FullSeason || max(len(i.Episodes), len(i.AbsoluteEpisodes)) != 1) && (len(i.Seasons) == 0 || slices.Contains(i.Seasons, season.season)) {
+		if in := releaseparse.Parse(name).Seasons; severalEpisodes(name) && (len(in) == 0 || slices.Contains(in, season.season)) {
 			contents = append(contents, content)
 		}
 		return err

@@ -122,43 +122,51 @@ func (s *Store) permittedAdd(ctx context.Context, d Dispatch, kind JobKind) (boo
 // ErrStale: v is not as it was read any more, or the show does nothing for it by
 // itself. The show is locked first, as for a page (bindPage), so no edit and no
 // stop of it comes in between.
-func (s *Store) StartSeasonJob(ctx context.Context, show int64, v Vacancy, batch string, p Pick) (Job, error) {
-	var out Job
-	p.Sent, p.End, p.EndUntil = false, "", 0
-	err := s.WithLeaderTx(ctx, func(tx *sql.Tx) error {
-		st := s.WithTx(tx)
-		sh, err := st.lockShow(ctx, `id=?`, show)
-		if errors.Is(err, ErrNotFound) {
-			return ErrStale
-		} else if err != nil {
-			return err
-		}
-		if _, err := lockKeep(ctx, tx, v.KeepID); errors.Is(err, ErrNotFound) {
-			return ErrStale
-		} else if err != nil {
-			return err
-		}
-		vacant, err := st.Vacancies(ctx, []int64{v.KeepID})
-		if err != nil {
-			return err
-		}
-		if now, ok := vacant[v.KeepID]; !ok || now != v {
-			return ErrStale
-		}
-		if its, err := st.filledBy(ctx, sh, []int64{v.KeepID}); err != nil || len(its) == 0 {
-			return cmp.Or(err, ErrStale)
-		}
-		j := Job{KeepID: v.KeepID, Kind: JobSeason, Batch: batch, ResumeRelease: p.Encode()}
-		if ok, err := st.permitted(ctx, j); err != nil || !ok {
-			return cmp.Or(err, ErrStale)
-		}
-		out, err = st.addJob(ctx, j)
+func (s *Store) StartSeasonJob(ctx context.Context, show int64, v Vacancy, batch string, p Pick) (out Job, err error) {
+	err = s.WithLeaderTx(ctx, func(tx *sql.Tx) (err error) {
+		out, err = s.WithTx(tx).startSeasonJob(ctx, tx, show, v, batch, p)
 		return err
 	})
 	if err == nil {
 		s.wake(ctx)
 	}
 	return out, err
+}
+
+// startSeasonJob is StartSeasonJob in the transaction of a leader who has more to
+// write. The job is due now, and so comes after those that people started.
+func (s *Store) startSeasonJob(ctx context.Context, tx *sql.Tx, show int64, v Vacancy, batch string, p Pick) (Job, error) {
+	p.Sent, p.End, p.EndUntil = false, "", 0
+	sh, err := s.lockShow(ctx, `id=?`, show)
+	if errors.Is(err, ErrNotFound) {
+		return Job{}, ErrStale
+	} else if err != nil {
+		return Job{}, err
+	}
+	if _, err := lockKeep(ctx, tx, v.KeepID); errors.Is(err, ErrNotFound) {
+		return Job{}, ErrStale
+	} else if err != nil {
+		return Job{}, err
+	}
+	vacant, err := s.Vacancies(ctx, []int64{v.KeepID})
+	if err != nil {
+		return Job{}, err
+	}
+	if now, ok := vacant[v.KeepID]; !ok || now != v {
+		return Job{}, ErrStale
+	}
+	if its, err := s.filledBy(ctx, sh, []int64{v.KeepID}); err != nil || len(its) == 0 {
+		return Job{}, cmp.Or(err, ErrStale)
+	}
+	at, err := s.DatabaseTime(ctx)
+	if err != nil {
+		return Job{}, err
+	}
+	j := Job{KeepID: v.KeepID, Kind: JobSeason, Batch: batch, ResumeRelease: p.Encode(), RetryAt: at}
+	if ok, err := s.permitted(ctx, j); err != nil || !ok {
+		return Job{}, cmp.Or(err, ErrStale)
+	}
+	return s.addJob(ctx, j)
 }
 
 // takeOver makes the active season's job j an ordinary one of a person's batch,

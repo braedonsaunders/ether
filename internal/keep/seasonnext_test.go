@@ -128,12 +128,22 @@ func TestNextStep(t *testing.T) {
 		{"a pack of lower quality", newSeasonCase().missing(1, 24, "e#:2 p:1*"), "get e1 by 1 for 1"},
 		{"one single is better than the pack", newSeasonCase().missing(1, 1, "e1:3 p:2*").missing(2, 24, "e#:2 p:2*"), "get p by 2 for 1-24"},
 		{"all but one single are better", newSeasonCase().missing(1, 23, "e#:3 p:2*").missing(24, 24, "e24:2 p:2*"), "get e1 by 1 for 1"},
+		{"and the first is the odd one", newSeasonCase().missing(1, 1, "p:2* e1:2").missing(2, 24, "e#:3 p:2*"), "get e1 by 1 for 1"},
+		{"and it is only in the pack", newSeasonCase().missing(1, 1, "p:2*").missing(2, 24, "e#:3 p:2*"), "get e2 by 2 for 2"},
+		{"or as a worse single", newSeasonCase().missing(1, 1, "p:2* e1:1").missing(2, 24, "e#:3 p:2*"), "get e2 by 2 for 2"},
+		{"all but two are better", newSeasonCase().missing(1, 22, "e#:3 p:2*").missing(23, 24, "p:2*"), "get e1 by 1 for 1"},
+		{"and the first are the odd ones", newSeasonCase().missing(1, 2, "p:2*").missing(3, 24, "e#:3 p:2*"), "get e3 by 3 for 3"},
+		{"half are better", newSeasonCase().missing(1, 2, "e#:3 p:2*").missing(3, 4, "p:2*"), "get p by 3 for 1-4"},
+		{"the odd ones are left", newSeasonCase().missing(23, 24, "p:2*"), "get p by 23 for 23-24"},
 		{"the pack for more", newSeasonCase().missing(1, 6, "a:2* b:2*").missing(7, 9, "b:2*"), "get b by 1 for 1-9"},
 		{"the better pack for fewer", newSeasonCase().missing(1, 6, "a:3* b:2*").missing(7, 24, "b:2*"), "get a by 1 for 1-6"},
 		{"the better rank", newSeasonCase().missing(1, 9, "b:2* a:2*"), "get b by 1 for 1-9"},
 		{"a pack with one that is missing", newSeasonCase().missing(5, 5, "e5:2 p:2*"), "get e5 by 5 for 5"},
 		{"only a pack", newSeasonCase().missing(5, 5, "p:1*"), "get p by 5 for 5"},
-		{"a pack on an account", newSeasonCase().missing(1, 9, "p:3* e#:3 there:1*!"), "get there by 1 for 1-9"},
+		{"a pack on an account", newSeasonCase().missing(1, 9, "p:3* e#:3 there:3*!"), "get there by 1 for 1-9"},
+		{"on an account, and most have better", newSeasonCase().missing(1, 2, "there:1*!").missing(3, 9, "e#:3 there:1*!"), "get e3 by 3 for 3"},
+		{"on an account, and most have not", newSeasonCase().missing(1, 2, "e#:3 there:1*!").missing(3, 9, "there:1*!"), "get there by 1 for 1-9"},
+		{"on an account, and nothing better listed", newSeasonCase().missing(1, 1, "there:1*!"), "get there by 1 for 1"},
 		{"a single on an account", newSeasonCase().missing(1, 2, "e#:3 there#:1!"), "get e1 by 1 for 1"},
 		{"none of the first has any", newSeasonCase().missing(1, 2, "").missing(3, 4, "e#:1").searched(1, time.Hour), "get e3 by 3 for 3"},
 
@@ -145,8 +155,8 @@ func TestNextStep(t *testing.T) {
 		{"no account at all", newSeasonCase().missing(1, 9, "p:3* q:3*").tried(seasonTried{Content: "p", End: EndAccount, Until: in(day), Accounts: true}), "wait 24h0m0s for account"},
 		{"nothing for the first", newSeasonCase().missing(1, 3, "p:3*").tried(seasonTried{Content: "p", End: EndEpisode, Ends: 1, Keeps: []int64{1}}), "get p by 2 for 2-3"},
 		{"nothing for three", newSeasonCase().missing(1, 9, "p:3* q:3*").tried(seasonTried{Content: "p", End: EndEpisode, Ends: 3, Keeps: []int64{1, 2, 3}}), "get q by 1 for 1-9"},
-		{"put off", newSeasonCase().missing(1, 2, "e#:1").tried(seasonTried{Keeps: []int64{1}, Until: in(time.Hour)}), "get e2 by 2 for 2"},
-		{"both put off", newSeasonCase().missing(1, 2, "e#:1").tried(seasonTried{Keeps: []int64{1, 2}, Until: in(time.Hour)}), "wait 1h0m0s for due"},
+		{"put off", newSeasonCase().missing(1, 2, "e#:1").tried(seasonTried{Off: map[int64]int64{1: in(time.Hour), 2: in(0)}}), "get e2 by 2 for 2"},
+		{"both put off", newSeasonCase().missing(1, 2, "e#:1").tried(seasonTried{Off: map[int64]int64{1: in(time.Hour), 2: in(2 * time.Hour)}}), "wait 1h0m0s for due"},
 		{"ten sends", newSeasonCase().missing(1, 9, "p:3*").tried(seasonTried{Content: "a", End: EndRelease, Sent: []int64{1, 2, 3, 4, 5}}, seasonTried{Content: "b", End: EndRelease, Sent: []int64{1, 2, 3, 4, 5}}), "rest sends"},
 		{"ten sends before the last copy", newSeasonCase().missing(1, 9, "p:3*").tried(seasonTried{Content: "a", End: EndRelease, Sent: []int64{1, 2, 3, 4, 5}}, seasonTried{Content: "b", End: EndRelease, Sent: []int64{1, 2, 3, 4, 5}}).also(func(f *seasonFacts) { f.since = fromMS(1) }), "get p by 1 for 1-9"},
 
@@ -210,8 +220,8 @@ func TestSettleLeads(t *testing.T) {
 		{"nobody took it for a day", new(ended(EndAccount, later, 0, "")), false, false, []seasonTried{{End: EndAccount, Until: ms(later), Accounts: true}}},
 		{"unfit", new(ended(EndEpisode, time.Time{}, 0, AttemptUnfit)), false, false, []seasonTried{{End: EndEpisode, Ends: 1, Keeps: []int64{1}}}},
 		{"not in it", new(ended(EndEpisode, time.Time{}, 1, AttemptNoFile)), false, false, []seasonTried{{End: EndEpisode, Ends: 1, Keeps: []int64{1}, Sent: sent}}},
-		{"cancelled", &Job{KeepID: 1, Kind: JobSeason, Status: JobCancelled}, false, false, []seasonTried{{Until: ms(now.Add(HeldFor)), Keeps: []int64{1}}}},
-		{"cancelled after it was sent", &Job{KeepID: 1, Kind: JobSeason, Status: JobCancelled, Adds: 1}, false, false, []seasonTried{{Until: ms(now.Add(HeldFor)), Keeps: []int64{1}}, {End: EndAccount, Until: ms(now.Add(HeldFor)), Sent: sent}}},
+		{"cancelled", &Job{KeepID: 1, Kind: JobSeason, Status: JobCancelled}, false, false, []seasonTried{{Off: map[int64]int64{1: ms(now.Add(HeldFor))}}}},
+		{"cancelled after it was sent", &Job{KeepID: 1, Kind: JobSeason, Status: JobCancelled, Adds: 1}, false, false, []seasonTried{{Off: map[int64]int64{1: ms(now.Add(HeldFor))}}, {End: EndAccount, Until: ms(now.Add(HeldFor)), Sent: sent}}},
 		{"gone", nil, false, false, []seasonTried{{End: EndAccount, Until: ms(now.Add(HeldFor)), Sent: sent}}},
 	} {
 		st := seasonState{leads: []seasonLead{{Job: 7, Content: hashA, Keeps: []int64{1, 2}, Made: made}}}
@@ -229,6 +239,23 @@ func TestSettleLeads(t *testing.T) {
 		if len(st.leads) == 1 != tc.stays || fmt.Sprintf("%+v", st.tried) != fmt.Sprintf("%+v", tc.tried) {
 			t.Errorf("%s: %d leads, tried %+v; want %+v", tc.name, len(st.leads), st.tried, tc.tried)
 		}
+	}
+
+	// Each episode is put off for its own time.
+	off := seasonState{}
+	for _, at := range []int{0, 5, 7} {
+		off.leads = []seasonLead{{Job: 7, Content: hashA}}
+		off.settle(map[int64]Job{7: {KeepID: int64(1 + at), Kind: JobSeason, Status: JobCancelled}}, nil, testEpoch.Add(time.Duration(at)*time.Hour))
+	}
+	if got := off.tried[0].Off; len(off.tried) != 1 || len(got) != 2 || got[6] != ms(testEpoch.Add(11*time.Hour)) || got[8] != ms(testEpoch.Add(13*time.Hour)) {
+		t.Errorf("put off %+v", off.tried)
+	}
+
+	// Once an account has it, that none took it before says nothing.
+	came := seasonState{leads: []seasonLead{{Job: 7, Content: hashA}}, tried: []seasonTried{{Content: hashA, End: EndAccount, Until: ms(later), Accounts: true, Sent: sent}}}
+	came.settle(map[int64]Job{7: {Kind: JobSeason, Status: JobDone}}, nil, now)
+	if got := came.tried[0]; got.End != EndNothing || got.Until != 0 || got.Accounts || !slices.Equal(got.Sent, sent) {
+		t.Errorf("then it came: %+v", got)
 	}
 
 	// Another end of the same release adds to it.

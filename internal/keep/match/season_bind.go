@@ -12,27 +12,16 @@ import (
 	"github.com/braedonsaunders/ether/internal/vault"
 )
 
-// Filled is what BindEpisodes says of an episode.
-type Filled string
-
-const (
-	FilledBound   Filled = "bound"
-	FilledAbsent  Filled = "absent"  // every item was read, and none has a file for it
-	FilledUnclear Filled = "unclear" // nobody can tell now: an item, a record or a fact could not be read
-	FilledSkipped Filled = "skipped" // it may not have the torrent, or nothing may be bound to it (now)
-	FilledUseless Filled = "useless" // the torrent is dead, has one episode only, or numbers the show as it was before: for nobody, and for good
-)
-
 // BindEpisodes binds episodes of a kept show (its keep, and theirs), keep.BindMost
 // at most, to the torrent content, which another title holds. Each gets its own
 // file, by the proof the season's job goes by (namedOtherwise). It searches for
 // nothing and lists no account, reads each item once and binds all in one
 // transaction. After an error nothing is bound; it can be called again.
-func (s Sources) BindEpisodes(ctx context.Context, show int64, content string, keeps []int64) (map[int64]Filled, error) {
+func (s Sources) BindEpisodes(ctx context.Context, show int64, content string, keeps []int64) (map[int64]keep.Filled, error) {
 	keeps = slices.Compact(slices.Sorted(slices.Values(keeps)))
-	out := map[int64]Filled{}
+	out := map[int64]keep.Filled{}
 	for _, id := range keeps {
-		out[id] = FilledSkipped
+		out[id] = keep.FilledSkipped
 	}
 	p := s.newPass()
 	if p.invalid || p.RankHeld == nil || p.Episodes == nil {
@@ -86,7 +75,7 @@ func (s Sources) BindEpisodes(ctx context.Context, show int64, content string, k
 		}
 		if t == nil {
 			if untitled.Err != nil {
-				out[id] = FilledUnclear
+				out[id] = keep.FilledUnclear
 			}
 			continue
 		}
@@ -95,7 +84,7 @@ func (s Sources) BindEpisodes(ctx context.Context, show int64, content string, k
 		}
 		rows, err := p.RankHeld(ctx, t, v.Profile, []core.Release{held})
 		if err != nil {
-			out[id] = FilledUnclear
+			out[id] = keep.FilledUnclear
 		} else if len(rows) > 0 {
 			open = append(open, want{v, t, rows[0]})
 		}
@@ -137,8 +126,8 @@ func (s Sources) BindEpisodes(ctx context.Context, show int64, content string, k
 		}
 	})
 	for _, w := range open {
-		if out[w.vacancy.KeepID] = FilledUnclear; read && !partly && unread == nil && !there[w.vacancy.KeepID] {
-			out[w.vacancy.KeepID] = FilledAbsent
+		if out[w.vacancy.KeepID] = keep.FilledUnclear; read && !partly && unread == nil && !there[w.vacancy.KeepID] {
+			out[w.vacancy.KeepID] = keep.FilledAbsent
 		}
 	}
 	// The record has to stay until the bindings name it. It is described once for
@@ -154,7 +143,7 @@ func (s Sources) BindEpisodes(ctx context.Context, show int64, content string, k
 	var record decision
 	for _, it := range items {
 		for _, f := range it.with {
-			out[f.vacancy.KeepID] = FilledUnclear
+			out[f.vacancy.KeepID] = keep.FilledUnclear
 		}
 		// One the record does not list, if there is one: it lists all then.
 		f := it.with[max(0, slices.IndexFunc(it.with, func(f *found) bool { return !f.binding.CoveredBy(rec, key) }))]
@@ -162,8 +151,8 @@ func (s Sources) BindEpisodes(ctx context.Context, show int64, content string, k
 		err := p.describe(ctx, &d, held, it.files, now)
 		if errors.Is(err, vault.ErrDead) {
 			for id, was := range out {
-				if was == FilledUnclear || was == FilledAbsent {
-					out[id] = FilledUseless
+				if was == keep.FilledUnclear || was == keep.FilledAbsent {
+					out[id] = keep.FilledUseless
 				}
 			}
 			return out, nil
@@ -193,27 +182,27 @@ func (s Sources) BindEpisodes(ctx context.Context, show int64, content string, k
 		return out, err
 	}
 	for _, f := range fills {
-		out[f.KeepID] = FilledSkipped // it changed meanwhile
+		out[f.KeepID] = keep.FilledSkipped // it changed meanwhile
 	}
 	for _, id := range bound {
-		out[id] = FilledBound
+		out[id] = keep.FilledBound
 	}
 	return out, nil
 }
 
 // heldPack is the torrent content as another title holds it, or why none of the
 // show's episodes gets a file of it.
-func (p *pass) heldPack(ctx context.Context, show core.RatingKey, content string) (r core.Release, not Filled, err error) {
+func (p *pass) heldPack(ctx context.Context, show core.RatingKey, content string) (r core.Release, not keep.Filled, err error) {
 	h, picked, err := p.Store.TorrentHold(ctx, content)
 	switch {
 	case errors.Is(err, keep.ErrNotFound) || err == nil && h.VaultKey == "":
-		return r, FilledUnclear, nil
+		return r, keep.FilledUnclear, nil
 	case err != nil:
 		return r, "", err
 	case picked:
-		return r, FilledSkipped, nil // for its title alone
+		return r, keep.FilledSkipped, nil // for its title alone
 	case !severalEpisodes(h.Name):
-		return r, FilledUseless, nil
+		return r, keep.FilledUseless, nil
 	}
 	episodes, err := p.Episodes(ctx, show)
 	if err != nil {
@@ -224,14 +213,14 @@ func (p *pass) heldPack(ctx context.Context, show core.RatingKey, content string
 		return r, "", err
 	}
 	if otherwise[h.VaultKey] {
-		return r, FilledUseless, nil
+		return r, keep.FilledUseless, nil
 	}
 	r, err = p.recorded(ctx, h)
 	switch {
 	case errors.Is(err, vault.ErrNotFound):
-		return r, FilledUnclear, nil
+		return r, keep.FilledUnclear, nil
 	case errors.Is(err, vault.ErrDead):
-		return r, FilledUseless, nil
+		return r, keep.FilledUseless, nil
 	}
 	return r, "", err
 }

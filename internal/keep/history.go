@@ -76,8 +76,10 @@ const (
 	EventTied            = "tied" // bound to a copy that was already there
 	EventPicked          = "picked"
 	EventPickCleared     = "pick-cleared"
-	EventShowChanged     = "show-changed" // what a show keeps, or how; result narrowed if a part was taken away
-	EventSwitchedOn      = "switched-on"  // an episode by itself, in its show
+	EventShowChanged     = "show-changed"    // what a show keeps, or how; result narrowed if a part was taken away
+	EventSeasonSearched  = "season-searched" // of a show, in the background; result as SeasonSearch.Outcome
+	EventSeasonLead      = "season-add"      // a release of a season is got; name is the release
+	EventSwitchedOn      = "switched-on"     // an episode by itself, in its show
 	EventSwitchedOff     = "switched-off"
 	EventLost            = "lost"        // no usable copy has the title's file any more; result failed when one is there and failed
 	EventFoundAgain      = "found-again" // one that was gone or had failed is there again
@@ -102,6 +104,7 @@ type HistoryDetail struct {
 	Reason   string `json:"reason,omitempty"`   // why it is kept (Reason.Reason), or was tied (BoundBy)
 	Was      string `json:"was,omitempty"`      // the episode a renumbered title was kept for (Story.id), when
 	Now      string `json:"now,omitempty"`      // a person has this one looked for in its place
+	Season   int    `json:"season,omitempty"`   // of a show's event that is about one
 }
 
 // HistoryEvent is one event. A writer sets what it knows; record cleans
