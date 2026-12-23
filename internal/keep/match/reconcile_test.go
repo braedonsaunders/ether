@@ -178,7 +178,13 @@ func TestReduceTable(t *testing.T) {
 		{"hash: partial, awaiting selection", nil, with(Evidence{}, partial(torrent("I1", debrid.ObservedAwaitSelection))), look(keep.ItemSelect, "I1", "", rcAt)},
 		{"hash: partial, finished, verified", nil, verified(with(Evidence{}, partial(torrent("I1", debrid.ObservedFinished))), "I1"), look(keep.ItemUsable, "I1", "", rcAt)},
 		{"hash: complete, finished, not verified", nil, with(Evidence{}, complete(torrent("I1", debrid.ObservedFinished))), wait(rcAt)},
-		{"hash: partial, failed", nil, with(Evidence{}, partial(torrent("I1", debrid.ObservedFailed))), look(keep.ItemFailed, "I1", "", rcAt)},
+		// An old failed copy may be listed before the item of this add: with no
+		// item id of its own the add fails only on the whole list.
+		{"hash: partial, failed: waits", nil, with(Evidence{}, partial(torrent("I1", debrid.ObservedFailed))), wait(rcAt)},
+		{"hash: a budget stop, failed: waits", nil, with(Evidence{}, budget(torrent("I1", debrid.ObservedFailed))), wait(rcAt)},
+		{"hash: the whole list, failed", nil, with(Evidence{}, complete(torrent("I1", debrid.ObservedFailed))), look(keep.ItemFailed, "I1", "", rcAt)},
+		{"hash: the whole list with the live one: the live one", nil, with(Evidence{}, complete(torrent("I1", debrid.ObservedFailed), torrent("I2", debrid.ObservedTransfer))), look(keep.ItemTransfer, "I2", "", rcAt)},
+		{"hash: partial, failed, the item its claim names", nil, with(Evidence{ClaimFound: true, Claim: debrid.KeepClaim{ItemID: "I1"}}, partial(torrent("I1", debrid.ObservedFailed))), look(keep.ItemFailed, "I1", "", rcAt)},
 		{"hash: complete, queue entry", nil, with(Evidence{}, complete(rcRow(debrid.ObservedQueue, "Q7", rcHash, debrid.ObservedTransfer))), look(keep.ItemTransfer, "", "Q7", rcAt)},
 		{"hash: complete, missing", nil, with(Evidence{}, complete(rcRow(debrid.ObservedTorrent, "I9", rcOther, debrid.ObservedTransfer))), miss(rcAt)},
 		{"hash: partial, missing", nil, with(Evidence{}, partial(rcRow(debrid.ObservedTorrent, "I9", rcOther, debrid.ObservedTransfer))), wait(rcAt)},

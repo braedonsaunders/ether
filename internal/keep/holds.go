@@ -325,6 +325,15 @@ func (s *Store) replaceChoice(ctx context.Context, b Binding, former int64, park
 	if err := s.cancelParked(ctx, parked); err != nil {
 		return err
 	}
+	if b.HoldID != 0 {
+		now, err := s.DatabaseTime(ctx)
+		if err != nil {
+			return err
+		}
+		if err = s.trackHold(ctx, b.HoldID, now); err != nil {
+			return err
+		}
+	}
 	if former != 0 && former != b.HoldID {
 		return removeUnused(ctx, s.db, former)
 	}
@@ -332,6 +341,9 @@ func (s *Store) replaceChoice(ctx context.Context, b Binding, former int64, park
 }
 
 func removeUnused(ctx context.Context, q querier, id int64) error {
+	if _, err := q.ExecContext(ctx, `UPDATE keep_routes SET next_due=NULL WHERE hold_id=? AND next_due IS NOT NULL AND NOT EXISTS(SELECT 1 FROM keep_bindings WHERE hold_id=?)`, id, id); err != nil {
+		return err
+	}
 	_, err := q.ExecContext(ctx, `DELETE FROM keep_holds WHERE id=? AND NOT EXISTS(SELECT 1 FROM keep_bindings WHERE hold_id=?) AND NOT EXISTS(SELECT 1 FROM keep_routes WHERE hold_id=?)`, id, id, id)
 	return err
 }

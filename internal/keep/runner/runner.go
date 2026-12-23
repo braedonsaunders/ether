@@ -298,6 +298,8 @@ func (r Runner) lead(ctx context.Context, wake *signal, removalGeneration func()
 func (w worker) turn(ctx context.Context, started *bool, newPass func() Step) verdict {
 	changed := 0
 	var recovered time.Time
+	observing := w.rec != nil && w.rec.Observe != nil
+	starting := !*started
 	if !*started {
 		// RunAsLeader has joined the last term, including its step.
 		// Release this node's old leases and expired ones, and give work
@@ -322,6 +324,10 @@ func (w worker) turn(ctx context.Context, started *bool, newPass func() Step) ve
 		}
 		changed, recovered = n, at
 	}
+	observeCtx := ctx
+	if observing {
+		ctx = debrid.WithKeepReadings(ctx, w.store.DatabaseTime, w.remember)
+	}
 	// Reconciliation runs before the walk, which then meets a job it made
 	// due (an adoption, a closed add) in the same turn. Its store errors
 	// fail the turn, after the walk.
@@ -338,6 +344,9 @@ func (w worker) turn(ctx context.Context, started *bool, newPass func() Step) ve
 	walked, handled, failed, err := w.pass(ctx, time.Now, newPass)
 	if errors.Is(err, keep.ErrNotLeader) || ctx.Err() != nil {
 		return verdict{err: err}
+	}
+	if observing {
+		reconErr = errors.Join(reconErr, w.observe(observeCtx, starting))
 	}
 	changed += handled
 	left := err == nil && reconErr == nil && failed > 0
@@ -369,6 +378,11 @@ func (w worker) turn(ctx context.Context, started *bool, newPass func() Step) ve
 				dueRecon = due(&d, at) || dueRecon
 			}
 		}
+	}
+	if observing && readErr == nil {
+		var at time.Time
+		at, _, _, _, readErr = w.store.NextAccountRead(ctx)
+		dueRecon = due(&d, at) || dueRecon
 	}
 	switch {
 	case readErr != nil:

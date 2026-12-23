@@ -61,6 +61,8 @@ func TestFileFit(t *testing.T) {
 		{"two versions", episode, []debrid.KeepFile{file("A/" + member), file("B/" + member)}, ""},
 		{"single season", episode, []debrid.KeepFile{file("Signal.E02.mkv")}, "Signal.E02.mkv"},
 		{"duplicate", episode, []debrid.KeepFile{file(member), file(member)}, ""},
+		{"unknown size", episode, []debrid.KeepFile{{Path: member, Selected: true}}, ""},
+		{"unknown size beside it", episode, []debrid.KeepFile{{Path: "Signal.S01E01.mkv", Selected: true}, file(member)}, member},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			release := core.Release{}

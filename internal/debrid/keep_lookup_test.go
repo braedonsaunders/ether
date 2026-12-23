@@ -87,8 +87,8 @@ func lookupService(t *testing.T, kind string, answers map[string]lookupAnswer) (
 // answer comes with, is exactly that answer, and the provider's own
 // classifier reads it as gone and as nothing else. Real-Debrid's 404
 // unknown_ressource and TorBox's 404 ITEM_NOT_FOUND were measured after a
-// delete; AllDebrid's 200 MAGNET_INVALID_ID and Torrin's 404 "job not found"
-// are documented. Offcloud has no confirmed absence response. Every neighbour (the same
+// delete, and so was AllDebrid's 200 MAGNET_INVALID_ID; Torrin's 404 "job not
+// found" is documented. Offcloud has no confirmed absence response. Every neighbour (the same
 // status with another code, the same code with another status, an empty,
 // HTML or cut body, an auth error, a throttle) and every answer naming
 // another id is Unknown, whatever Play makes of it.
@@ -162,6 +162,9 @@ func TestKeepLookupAnswers(t *testing.T) {
 		{config.DebridOffcloud, "finished", "7", map[string]lookupAnswer{ocStatus: {200, `{"status":{"status":"downloaded","requestId":"7"}}`}, ocHistory: ocHeld}, KeepPresent, ObservedFinished},
 		{config.DebridOffcloud, "flat status", "7", map[string]lookupAnswer{ocStatus: {200, `{"status":"downloading"}`}, ocHistory: ocHeld}, KeepPresent, ObservedTransfer},
 		{config.DebridOffcloud, "not found", "7", map[string]lookupAnswer{ocStatus: {404, `{"error":"not found"}`}}, KeepUnknown, 0},
+		{config.DebridOffcloud, "transfer not found", "7", map[string]lookupAnswer{ocStatus: noSuchItem[config.DebridOffcloud]}, KeepGone, 0},
+		{config.DebridOffcloud, "transfer not found, of another request", "7", map[string]lookupAnswer{ocStatus: {404, `{"error":"Transfer not found","requestId":"8"}`}}, KeepUnknown, 0},
+		{config.DebridOffcloud, "history in part", "7", map[string]lookupAnswer{ocStatus: {200, `{"status":"downloaded"}`}, ocHistory: {206, ocHeld.body}}, KeepUnknown, 0},
 		{config.DebridOffcloud, "route not found", "7", map[string]lookupAnswer{ocStatus: {404, `{"error":"route not found"}`}}, KeepUnknown, 0},
 		{config.DebridOffcloud, "not found, empty body", "7", map[string]lookupAnswer{ocStatus: {404, ``}}, KeepUnknown, 0},
 		{config.DebridOffcloud, "no auth on a 404", "7", map[string]lookupAnswer{ocStatus: {404, `{"error":"NOAUTH"}`}}, KeepUnknown, 0},

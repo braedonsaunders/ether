@@ -2,6 +2,7 @@ package debrid
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -23,7 +24,7 @@ import (
 // have a library listing Keep reads, and which listings can prove absence.
 var (
 	obsListingKinds = []string{config.DebridRealDebrid, config.DebridTorBox, config.DebridTorrin, config.DebridAllDebrid, config.DebridDebridLink, config.DebridOffcloud}
-	obsAbsenceKinds = []string{config.DebridRealDebrid, config.DebridTorrin, config.DebridAllDebrid}
+	obsAbsenceKinds = []string{config.DebridRealDebrid, config.DebridAllDebrid}
 )
 
 // list fills the matcher's view from one reading of p, as KeepInventories
@@ -32,7 +33,7 @@ func (inv *KeepInventory) list(ctx context.Context, p Provider) error {
 	var o Observation
 	o.Err = o.list(ctx, p)
 	view := o.inventory()
-	inv.Items = view.Items
+	inv.Items, inv.Uncertain = view.Items, view.Uncertain
 	return view.Err
 }
 
@@ -101,7 +102,9 @@ func obsServiceH(t *testing.T, kinds []string, listing func(kind string, r *http
 			if h == nil {
 				h = http.Header{}
 				if r.URL.Path == "/torrents" {
-					h.Set("X-Total-Count", fmt.Sprint(strings.Count(body, `"id"`)))
+					var rows []json.RawMessage
+					_ = json.Unmarshal([]byte(body), &rows)
+					h.Set("X-Total-Count", fmt.Sprint(len(rows)))
 				}
 				if status == http.StatusTooManyRequests {
 					h.Set("Retry-After", "120")
@@ -427,7 +430,7 @@ func obsRowProviders() []obsRowProvider {
 			states: map[string]ObservedState{
 				"downloaded": ObservedFinished, "DOWNLOADED": ObservedFinished,
 				"created": ObservedTransfer, "queued": ObservedTransfer, "downloading": ObservedTransfer,
-				"stalled": ObservedFailed, "Stalled": ObservedFailed, "error": ObservedFailed, "failed": ObservedFailed, "canceled": ObservedFailed, "cancelled": ObservedFailed,
+				"stalled": ObservedTransfer, "Stalled": ObservedTransfer, "error": ObservedFailed, "failed": ObservedFailed, "canceled": ObservedFailed, "cancelled": ObservedFailed,
 				"other": ObservedUnknown, "": ObservedUnknown,
 			}},
 		{kind: config.DebridTorrin, badIDs: []string{" ", ".", "..", strings.Repeat("a", 257)}, goodIDs: [][2]string{{"a/b", "a/b"}, {strings.Repeat("a", 256), strings.Repeat("a", 256)}},
@@ -502,8 +505,8 @@ func obsHeld(kind string) string {
 //     hash, blank, inexact or repeated id) leaves the reading Partial, never
 //     proving absence, and is not kept;
 //   - a valid v2-only hash is skipped without poisoning the reading;
-//   - the matcher's view never offers a failed row and keeps the
-//     account-level error for an Unknown one.
+//   - the matcher's view never offers a failed row, and names the hash of an
+//     Unknown one as uncertain without an error for the account.
 func TestKeepObservationRowRules(t *testing.T) {
 	hashB := strings.Repeat("cd", 20)
 	for _, pv := range obsRowProviders() {
@@ -553,7 +556,7 @@ func TestKeepObservationRowRules(t *testing.T) {
 						}
 					default:
 						kept := []ObservedItem{first}
-						if pv.pagedIDs && (strings.TrimSpace(id.id) == "" || id.id == "1") || pv.kind == config.DebridOffcloud && id.name == "repeated id" {
+						if pv.pagedIDs && id.id == "1" || pv.kind == config.DebridOffcloud && id.name == "repeated id" {
 							kept = nil
 						}
 						if o.Coverage != CoveragePartial || o.Err == nil || o.CanProveAbsence() || !slices.Equal(o.Rows, kept) {
@@ -566,8 +569,8 @@ func TestKeepObservationRowRules(t *testing.T) {
 						(!id.valid || want == ObservedFailed || want == ObservedUnknown) && len(got) != 0 {
 						t.Errorf("view rows %v", got)
 					}
-					if id.valid && want == ObservedUnknown && !errors.Is(err, ErrListIncomplete) || id.valid && want != ObservedUnknown && err != nil {
-						t.Errorf("view error %v", err)
+					if id.valid && err != nil || inv.Uncertain[testHash] || inv.Uncertain[hashB] != (id.valid && want == ObservedUnknown) {
+						t.Errorf("view error %v, uncertain %v", err, inv.Uncertain)
 					}
 				})
 			}
@@ -604,7 +607,8 @@ func TestKeepObservationAllDebridEmpty(t *testing.T) {
 // kept to the cursor. After the first page any row, skipped ones included,
 // without a time, newer than the cursor or repeating the cursor's own id
 // ends the walk on that page as Partial; so do a null page and the page
-// budget. The rows read are kept.
+// budget. Even a complete walk can only confirm sightings because ties
+// at the cursor can hide rows.
 func TestKeepObservationTorrinWalk(t *testing.T) {
 	// rows answers ids from..to, each one second older than the last.
 	rows := func(from, to int, newest time.Time) string {
@@ -637,6 +641,24 @@ func TestKeepObservationTorrinWalk(t *testing.T) {
 			return rows(51, 52, obsTime)
 		}, true, 52},
 		{"empty", func(int) string { return "[]" }, true, 0},
+		{"tied first page with out-of-order cursor", func(n int) string {
+			if n > 0 {
+				return "[]"
+			}
+			return strings.Replace(tied(2, 51, obsTime), `"j51"`, `"j1"`, 1)
+		}, true, 50},
+		{"disordered first page", func(n int) string {
+			if n > 0 {
+				return "[]"
+			}
+			return strings.Replace(rows(1, 50, obsTime), obsTime.Add(-20*time.Second).Format(time.RFC3339Nano), obsTime.Add(-45*time.Second).Format(time.RFC3339Nano), 1)
+		}, true, 50},
+		{"missing time in first full page", func(n int) string {
+			if n > 0 {
+				return "[]"
+			}
+			return strings.Replace(rows(1, 50, obsTime), obsTime.Add(-20*time.Second).Format(time.RFC3339Nano), time.Time{}.Format(time.RFC3339Nano), 1)
+		}, true, 50},
 		{"null first page", func(int) string { return "null" }, false, 0},
 		{"null second page", func(n int) string {
 			if n == 0 {
@@ -724,8 +746,8 @@ func TestKeepObservationTorrinWalk(t *testing.T) {
 				return 200, body
 			})
 			o := s.ObserveKeepAccounts(keepReadContext(t.Context()), obsClock)[0]
-			if (o.Coverage == CoverageComplete) != c.complete || o.CanProveAbsence() != c.complete || !c.complete && o.Coverage != CoveragePartial || len(o.Rows) != c.kept {
-				t.Errorf("coverage %d, %d rows, err %v", o.Coverage, len(o.Rows), o.Err)
+			if (o.Coverage == CoverageComplete) != c.complete || !o.CanShowPresence() || o.CanProveAbsence() || !c.complete && o.Coverage != CoveragePartial || len(o.Rows) != c.kept {
+				t.Errorf("coverage %d, %d rows, absence %t, err %v", o.Coverage, len(o.Rows), o.CanProveAbsence(), o.Err)
 			}
 			// A second page that breaks the cursor ends the walk there.
 			if pages > 16 || twoPages[c.name] && pages != 2 {
@@ -779,7 +801,7 @@ func TestKeepInventoryViewChanges(t *testing.T) {
 		items      []KeepItem // when set, the matcher is still offered exactly these
 	}{
 		{"AllDebrid code after the documented errors", func(o ProviderOptions) Provider { return newAllDebrid(testKey, o) },
-			[]string{ad(`"magnets":[{"id":1,"hash":"` + testHash + `","statusCode":16}]`)}, true, nil},
+			[]string{ad(`"magnets":[{"id":1,"hash":"` + testHash + `","statusCode":16}]`)}, false, []KeepItem{}},
 		{"AllDebrid id zero", func(o ProviderOptions) Provider { return newAllDebrid(testKey, o) },
 			[]string{ad(`"magnets":[{"id":0,"hash":"` + testHash + `","statusCode":4}]`)}, true, nil},
 		{"AllDebrid fractional id", func(o ProviderOptions) Provider { return newAllDebrid(testKey, o) },
@@ -1378,13 +1400,13 @@ func TestKeepObservationUnwalkableAdapter(t *testing.T) {
 }
 
 // An AllDebrid id with a leading zero never reaches the id rule: JSON has no
-// such number and json.Number refuses such a string, so the listing fails.
+// such number, and json.Number refuses such a string: that row is unreadable.
 func TestKeepObservationAllDebridLeadingZero(t *testing.T) {
 	for _, id := range []string{`01`, `"01"`} {
 		s, _ := obsService(t, []string{config.DebridAllDebrid}, func(string, *http.Request) (int, string) {
 			return 200, `{"status":"success","data":{"magnets":[{"id":` + id + `,"hash":"` + testHash + `","statusCode":4}]}}`
 		})
-		if o := s.ObserveKeepAccounts(keepReadContext(t.Context()), obsClock)[0]; o.Coverage != CoverageFailed || len(o.Rows) != 0 || o.CanShowPresence() {
+		if o := s.ObserveKeepAccounts(keepReadContext(t.Context()), obsClock)[0]; o.Coverage == CoverageComplete || len(o.Rows) != 0 || o.CanProveAbsence() {
 			t.Errorf("%s: %+v", id, o)
 		}
 	}

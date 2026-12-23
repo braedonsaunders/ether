@@ -610,7 +610,7 @@ func keepDefinite(err error) bool {
 		}
 	}
 	for _, definite := range []error{core.ErrNotCached, core.ErrPrivateUncached, ErrGone, ErrBlocked, ErrTooLarge, errNoVideo,
-		core.ErrWrongContent, core.ErrReleaseRejected} {
+		core.ErrWrongContent, core.ErrReleaseRejected, errKeepItemFailed} {
 		if errors.Is(err, definite) {
 			return true
 		}

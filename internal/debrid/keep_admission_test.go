@@ -626,15 +626,13 @@ func TestKeepSwitchReadAtGate(t *testing.T) {
 		for _, purpose := range []string{KeepPurposeNew, KeepPurposeRestore} {
 			for _, refusal := range []string{"veto", "switch-off"} {
 				for _, account := range []string{"uncached", "cached", "stale"} {
-					if account == "stale" && (kind == "debridge" || kind == "premiumize") {
-						continue // no remembered torrent: they keep no torrent id
+					if _, says := noSuchItem[kind]; account == "stale" && !says {
+						continue // it cannot tell Keep that a remembered torrent is gone, so there is no re-add
 					}
 					t.Run(fmt.Sprintf("%s/%s/%s/%s", kind, purpose, refusal, account), func(t *testing.T) {
 						state := "pending"
 						switch { // the remembered torrent is gone (RD: its id 88)
 						case account != "stale" || kind == "realdebrid":
-						case kind == "plugin":
-							state = "terminal"
 						default:
 							state = "invisible"
 						}

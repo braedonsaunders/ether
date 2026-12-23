@@ -227,6 +227,10 @@ type rdListItem struct {
 	ID     string `json:"id"`
 	Hash   string `json:"hash"`
 	Status string `json:"status"`
+
+	// Keep's reading only (keepListRows): a row that could not be read, which
+	// keeps its place in the page, and one whose status could not.
+	unread, odd bool
 }
 
 // ErrListIncomplete reports that an account's torrent list could not be
@@ -277,7 +281,7 @@ func IsListBudgetStop(err error) bool {
 // failure (transport, authentication, a rate limit, a pacer refusal); the
 // error wraps ErrListIncomplete.
 func (p *realDebrid) listAll(ctx context.Context) ([]rdListItem, error) {
-	items, _, err := p.listPages(ctx, false)
+	items, _, err := p.listPages(ctx, false, p.listRows)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrListIncomplete, err)
 	}
@@ -286,15 +290,15 @@ func (p *realDebrid) listAll(ctx context.Context) ([]rdListItem, error) {
 
 // listPages returns a validated prefix with errRDListBudget if playback
 // runs out of room. Full-list callers stop as soon as the count is over budget.
-func (p *realDebrid) listPages(ctx context.Context, boundedLookup bool) ([]rdListItem, int, error) {
+func (p *realDebrid) listPages(ctx context.Context, boundedLookup bool, read rdListRead) ([]rdListItem, int, error) {
 	remaining := int64(rdListMaxBytes)
 	limit := rdListPage
-	page, total, err := p.listPage(ctx, 0, limit, &remaining)
+	page, total, err := p.listPage(ctx, 0, limit, &remaining, read)
 	if boundedLookup && errors.Is(err, errRDListBudget) {
 		// A page with unusually large rows can exceed the byte limit on
 		// its own. Spend the remaining budget on a smaller first page.
 		limit = 100
-		page, total, err = p.listPage(ctx, 0, limit, &remaining)
+		page, total, err = p.listPage(ctx, 0, limit, &remaining, read)
 		if err == nil && len(page) == limit && len(page) < total {
 			if !validRDListIDs(page, make(map[string]bool, len(page))) {
 				return nil, total, errListUnsettled
@@ -306,7 +310,7 @@ func (p *realDebrid) listPages(ctx context.Context, boundedLookup bool) ([]rdLis
 		// A response can supply clean rows without a count. Confirm an
 		// oversized account with the small request before treating it as
 		// a budget stop. Match the head so both reads refer to the same list.
-		head, n, probeErr := p.listPage(ctx, 0, 1, &remaining)
+		head, n, probeErr := p.listPage(ctx, 0, 1, &remaining, read)
 		if probeErr != nil {
 			return nil, total, probeErr
 		}
@@ -330,8 +334,11 @@ func (p *realDebrid) listPages(ctx context.Context, boundedLookup bool) ([]rdLis
 			return out, total, errRDListBudget
 		}
 		var n int
-		if page, n, err = p.listPage(ctx, len(out)-1, limit, &remaining); err != nil {
+		if page, n, err = p.listPage(ctx, len(out)-1, limit, &remaining, read); err != nil {
 			return out, total, err
+		}
+		if len(page) > 0 && (page[0].unread || out[len(out)-1].unread) {
+			return out, total, ErrListIncomplete // the pages cannot be joined
 		}
 		if n != total || len(page) == 0 || len(out)+len(page)-1 > total || !sameListRow(page[0], out[len(out)-1]) || !validRDListIDs(page[1:], seen) {
 			return nil, total, errListUnsettled
@@ -343,9 +350,12 @@ func (p *realDebrid) listPages(ctx context.Context, boundedLookup bool) ([]rdLis
 		return nil, total, errListUnsettled
 	}
 	if pages > 1 {
-		head, n, err := p.listPage(ctx, 0, 1, &remaining)
+		head, n, err := p.listPage(ctx, 0, 1, &remaining, read)
 		if err != nil {
 			return out, total, err
+		}
+		if out[0].unread || len(head) == 1 && head[0].unread {
+			return out, total, ErrListIncomplete
 		}
 		if n != total || len(head) != 1 || !sameListRow(head[0], out[0]) {
 			return nil, total, errListUnsettled
@@ -358,12 +368,24 @@ func (p *realDebrid) listPages(ctx context.Context, boundedLookup bool) ([]rdLis
 // means the rows do not make up one list.
 func validRDListIDs(items []rdListItem, seen map[string]bool) bool {
 	for _, it := range items {
+		if it.unread {
+			continue
+		}
 		if strings.TrimSpace(it.ID) == "" || seen[it.ID] {
 			return false
 		}
 		seen[it.ID] = true
 	}
 	return true
+}
+
+// rdListRead reads one page of the account's list: Play's listRows, or
+// Keep's keepListRows.
+type rdListRead func(context.Context, apiRequest) ([]rdListItem, error)
+
+func (p *realDebrid) listRows(ctx context.Context, r apiRequest) (page []rdListItem, err error) {
+	err = p.do(ctx, r, &page)
+	return page, err
 }
 
 // sameListRow reports whether a row read twice is the same torrent: the
@@ -375,23 +397,22 @@ func sameListRow(a, b rdListItem) bool {
 		}
 		return strings.ToLower(strings.TrimSpace(h))
 	}
-	return a.ID == b.ID && a.Status == b.Status && hash(a.Hash) == hash(b.Hash)
+	return !a.unread && !b.unread && a.ID == b.ID && a.Status == b.Status && hash(a.Hash) == hash(b.Hash)
 }
 
 // listPage reads rows and their reported account total. A 204 can only
 // establish an empty account when the provider also reports a zero count.
-func (p *realDebrid) listPage(ctx context.Context, offset, limit int, remaining *int64) ([]rdListItem, int, error) {
+func (p *realDebrid) listPage(ctx context.Context, offset, limit int, remaining *int64, read rdListRead) ([]rdListItem, int, error) {
 	if *remaining <= 0 {
 		return nil, 0, errRDListBudget
 	}
-	var page []rdListItem
 	var reply apiReply
 	query := url.Values{"limit": {strconv.Itoa(limit)}}
 	if offset != 0 {
 		query.Set("offset", strconv.Itoa(offset))
 	}
 	budget := min(*remaining, rdListPageBytes)
-	err := p.do(ctx, apiRequest{method: http.MethodGet, path: "/torrents", query: query, reply: &reply, maxResponseBytes: budget}, &page)
+	page, err := read(ctx, apiRequest{method: http.MethodGet, path: "/torrents", query: query, reply: &reply, maxResponseBytes: budget, statesEmpty: rdStatesEmpty})
 	total, counted := rdTotalCount(reply.header)
 	if err != nil {
 		if errors.Is(err, errRDListBudget) {
@@ -420,6 +441,13 @@ func (p *realDebrid) listPage(ctx context.Context, offset, limit int, remaining 
 		return nil, total, fmt.Errorf("%w: response rows do not match the request or count (HTTP %d)", errListUnsettled, reply.status)
 	}
 	return page, total, nil
+}
+
+// rdStatesEmpty reports a count of zero, which makes a 204 the whole list of
+// an empty account.
+func rdStatesEmpty(header http.Header) bool {
+	total, counted := rdTotalCount(header)
+	return counted && total == 0
 }
 
 // Repeated counts can arrive as separate fields or a comma-joined field.
@@ -489,7 +517,7 @@ func (p *realDebrid) findOther(ctx context.Context, hash, stale string, cause er
 
 // loadAll checks as much of the account as fits within the list budget.
 func (p *realDebrid) loadAll(ctx context.Context) (rdList, error) {
-	items, total, err := p.listPages(ctx, true)
+	items, total, err := p.listPages(ctx, true, p.listRows)
 	if errors.Is(err, errRDListBudget) && len(items) > 0 {
 		if core.KeepWork(ctx) {
 			return rdList{}, errRDListUnknown
@@ -607,32 +635,48 @@ var errRDAddBlockedRecorded = fmt.Errorf("real-debrid: recorded add decline: %w"
 var errRDAddUnconfirmed = fmt.Errorf("real-debrid: torrent add could not be confirmed: %w", core.ErrSourceUnavailable)
 var errRDAddPaused = fmt.Errorf("real-debrid: adds may be temporarily paused for this account: %w", ErrTransient)
 
-// reconcileAdd bypasses the list snapshot and considers pending torrents as
-// well as downloaded ones; both can be the result of a committed POST. A
-// later pass (since set, the time the add was left unconfirmed) also looks
-// in a whole list read after since when the account holds more than the
-// recent page; a whole list that cannot be read is an error.
-func (p *realDebrid) reconcileAdd(ctx context.Context, hash string, since time.Time) (string, error) {
-	var items []rdListItem
+// findUnconfirmed is reconcileAdd's read of the account for Play.
+func (p *realDebrid) findUnconfirmed(ctx context.Context, hash string, since time.Time) (id string, err error) {
 	var reply apiReply
-	if err := p.do(ctx, apiRequest{method: http.MethodGet, path: "/torrents", query: url.Values{"limit": {"100"}}, reply: &reply}, &items); err != nil {
+	items, err := p.listRows(ctx, apiRequest{method: http.MethodGet, path: "/torrents", query: url.Values{"limit": {"100"}}, reply: &reply})
+	if err != nil {
 		return "", err
 	}
 	if p.listHasCredentialEcho(items) {
 		return "", errProviderCredentialEcho
 	}
-	id := ""
 	for _, it := range items {
 		if strings.TrimSpace(it.ID) != "" && strings.EqualFold(it.Hash, hash) {
-			id = it.ID
-			break
+			return it.ID, nil
 		}
 	}
-	if id == "" && !since.IsZero() && rdMore(items, reply) && fullListRead(ctx, lane.SiteRDFindSince) {
-		var err error
-		if id, err = p.list.findSince(ctx, p.opts.Now, hash, since, p.loadAll); err != nil {
-			return "", err
+	if !since.IsZero() && rdMore(items, reply) && fullListRead(ctx, lane.SiteRDFindSince) {
+		return p.list.findSince(ctx, p.opts.Now, hash, since, p.loadAll)
+	}
+	return "", nil
+}
+
+// reconcileAdd bypasses the list snapshot and considers pending torrents as
+// well as downloaded ones; both can be the result of a committed POST. A
+// later pass (since set, the time the add was left unconfirmed) also looks
+// in a whole list read after since when the account holds more than the
+// recent page; a whole list that cannot be read is an error.
+func (p *realDebrid) reconcileAdd(ctx context.Context, hash string, since time.Time) (id string, err error) {
+	if keepSent(ctx) {
+		found, ferr := keepFind(ctx, p, hash, "")
+		if err = ferr; err == nil {
+			id, err = keepSentItem(ctx, p, hash, found, keepOlder(ctx))
 		}
+	} else {
+		id, err = p.findUnconfirmed(ctx, hash, since)
+	}
+	return p.reconciled(ctx, hash, id, err)
+}
+
+// reconciled remembers the item an unconfirmed add ended on.
+func (p *realDebrid) reconciled(ctx context.Context, hash, id string, err error) (string, error) {
+	if err != nil {
+		return "", err
 	}
 	if providerCredentialEcho(p.key, id) {
 		return "", errProviderCredentialEcho
@@ -844,14 +888,14 @@ func (p *realDebrid) acquire(ctx context.Context, req AcquireRequest) (_ *Acquir
 			p.pace.writeAnswer(ctx, key, learnedAnswer{verdict: answerPending, torrentID: id}, p.opts.Now())
 		}
 	}()
-	info, err := p.info(ctx, id)
+	info, err := p.addedInfo(ctx, id, req.InfoHash)
 	for polls := 0; err == nil && info.Status == "magnet_conversion" && polls < p.opts.ReadyPolls*2; polls++ {
 		if err = sleep(ctx, p.opts.PollInterval); err == nil {
-			info, err = p.info(ctx, id)
+			info, err = p.addedInfo(ctx, id, req.InfoHash)
 		}
 	}
 	if err != nil {
-		if added && !errors.Is(err, context.Canceled) && !acquireCancelled(ctx, err) {
+		if added && !errors.Is(err, context.Canceled) && !acquireCancelled(ctx, err) && !keepUndecided(ctx, err) {
 			cleanup(reasonFailedTrial)
 		}
 		return nil, err
@@ -866,14 +910,19 @@ func (p *realDebrid) acquire(ctx context.Context, req AcquireRequest) (_ *Acquir
 	switch info.Status {
 	case "waiting_files_selection":
 		if chosen, err = req.Choose(rdFiles(info)); err != nil {
-			if !acquireCancelled(ctx, err) {
+			if !acquireCancelled(ctx, err) && !keepUndecided(ctx, err) {
 				cleanup(reasonFailedTrial)
 			}
 			return nil, err
 		}
 		selection := rdSelection(rdFiles(info), chosen)
 		selectFiles := func(ids string) error {
-			return p.do(ctx, apiRequest{method: http.MethodPost, path: "/torrents/selectFiles/" + url.PathEscape(id), form: url.Values{"files": {ids}}}, nil)
+			var reply apiReply
+			err := p.do(ctx, apiRequest{method: http.MethodPost, path: "/torrents/selectFiles/" + url.PathEscape(id), form: url.Values{"files": {ids}}, reply: &reply}, nil)
+			if keepSent(ctx) {
+				err = keepGoneBy(p, &reply, err)
+			}
+			return err
 		}
 		err = selectFiles(selection)
 		if errors.Is(err, ErrBlockedFile) && selection != chosen.ID {
@@ -882,14 +931,14 @@ func (p *realDebrid) acquire(ctx context.Context, req AcquireRequest) (_ *Acquir
 			err = selectFiles(chosen.ID)
 		}
 		if err != nil {
-			if !errors.Is(err, ErrBlockedFile) && !acquireCancelled(ctx, err) {
+			if !errors.Is(err, ErrBlockedFile) && !acquireCancelled(ctx, err) && !keepUndecided(ctx, err) {
 				cleanup(reasonFailedTrial)
 			}
 			return nil, err
 		}
 		for polls := 0; polls < p.opts.ReadyPolls; polls++ {
-			if info, err = p.info(ctx, id); err != nil {
-				if !acquireCancelled(ctx, err) {
+			if info, err = p.addedInfo(ctx, id, req.InfoHash); err != nil {
+				if !acquireCancelled(ctx, err) && !keepUndecided(ctx, err) {
 					cleanup(reasonFailedTrial)
 				}
 				return nil, err
@@ -908,7 +957,7 @@ func (p *realDebrid) acquire(ctx context.Context, req AcquireRequest) (_ *Acquir
 	case "magnet_error", "error", "virus", "dead":
 		logProviderResponse(ctx, p.key, http.StatusOK, info.Status, "torrent ended in "+info.Status)
 		cleanup(reasonFailedTrial)
-		return nil, fmt.Errorf("real-debrid: torrent %s: %w", info.Status, core.ErrNotCached)
+		return nil, keepEnded(ctx, fmt.Errorf("real-debrid: torrent %s: %w", info.Status, core.ErrNotCached))
 	default: // queued, downloading, compressing, uploading: not cached
 		err := fmt.Errorf("real-debrid: torrent is %s: %w", info.Status, core.ErrNotCached)
 		if req.CachedOnly && cleanup(reasonUncachedTrial) {
