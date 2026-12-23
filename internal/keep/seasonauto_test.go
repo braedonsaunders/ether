@@ -19,8 +19,9 @@ type autoFixture struct {
 	*seasonFixture
 	few []bool // whether each search was held to few requests
 	// part is how the one source took part, and why.
-	part core.SourceAnswer
-	why  string
+	part  core.SourceAnswer
+	until time.Time
+	why   string
 	// unranked: the episodes could not be ranked.
 	unranked bool
 }
@@ -37,9 +38,9 @@ func (f *autoFixture) sources(n *seasonFixture) {
 	n.svc.ReviewSeason = func(ctx context.Context, episodes []core.KeepSeasonEpisode) ([]core.KeepSeasonReview, error) {
 		f.few = append(f.few, core.FewRequests(core.WithKeptBackground(ctx)))
 		if f.why != "" {
-			core.NoteSourceAnswer(ctx, f.part, f.why)
+			core.NoteSourceAnswer(ctx, f.part, f.until, f.why)
 		} else {
-			core.NoteSourceAnswer(ctx, f.part)
+			core.NoteSourceAnswer(ctx, f.part, f.until)
 		}
 		found, err := review(ctx, episodes)
 		for i := range found {
@@ -94,6 +95,9 @@ func TestSeasonWaitNext(t *testing.T) {
 		{"no answer six times", SeasonWait{Out: at(-day), Kept: at(0), Tries: 6, Tried: at(day)}, at(2 * day)},
 		{"no answer seven times", SeasonWait{Out: at(-day), Kept: at(0), Tries: 7, Tried: at(day)}, at(4 * day)},
 		{"no answer after a search", SeasonWait{Out: at(-day), Kept: at(0), Searches: 1, Searched: at(day), Tries: 1, Tried: at(4 * day)}, at(4*day + time.Hour)},
+		{"nobody to ask", SeasonWait{Out: at(-day), Kept: at(0), Tries: 1, Tried: at(day), Unasked: at(2 * day)}, at(2 * day)},
+		{"nobody to ask, but not due before", SeasonWait{Out: at(-day), Kept: at(0), Searches: 1, Searched: at(day), Unasked: at(2 * day)}, at(4 * day)},
+		{"nobody to ask, after three", SeasonWait{Out: at(-day), Kept: at(0), Searches: 3, Searched: at(day), Unasked: at(2 * day)}, time.Time{}},
 		{"no answer seven times after two searches", SeasonWait{Out: at(-day), Kept: at(0), Searches: 2, Searched: at(day), Tries: 7, Tried: at(9 * day)}, time.Time{}},
 	} {
 		if next, ok := tc.wait.Next(); !next.Equal(tc.next) || ok == tc.next.IsZero() {
@@ -102,8 +106,8 @@ func TestSeasonWaitNext(t *testing.T) {
 	}
 }
 
-// Whatever the searches bring, each is due later than the one before, and
-// there are none after three times seven.
+// Whatever the sources that were asked bring, each search is due later than the
+// one before, and there are none after three times seven.
 func TestSeasonWaitsEnd(t *testing.T) {
 	type state struct{ searches, tries int }
 	seen := map[state]bool{}
@@ -209,6 +213,9 @@ func TestSeasonAutoOutcomes(t *testing.T) {
 		{"refused", func(f *autoFixture) {
 			f.review, f.part, f.why = nothing, core.SourceRefused, core.KeepCoverageSignedOut
 		}, SeasonUnasked, []string{core.KeepCoverageSignedOut}, 0, SeasonFailed},
+		{"signed out when asked", func(f *autoFixture) {
+			f.review, f.part, f.why = nothing, core.SourceFailed, core.KeepCoverageSignedOut
+		}, SeasonUnanswered, []string{core.KeepCoverageSignedOut}, 0, SeasonDone},
 		{"no source", func(f *autoFixture) { f.review, f.part = nothing, core.SourceUnused }, SeasonUnasked, []string{UnaskedNoSource}, 0, SeasonFailed},
 		{"numbers not known", func(f *autoFixture) {
 			f.review, f.part, f.unranked = silent, core.SourceUnused, true
@@ -224,13 +231,73 @@ func TestSeasonAutoOutcomes(t *testing.T) {
 			if !got.Started || got.Outcome != tc.outcome || !slices.Equal(got.Why, tc.why) || (len(got.Ranked) == 1) != (tc.searches == 1) || len(got.Ranked)+len(got.NotRanked) != 1 {
 				t.Errorf("%+v", got)
 			}
-			if w := f.wait(1); w.Searches != tc.searches || w.Tries != 1-tc.searches {
+			tries := 1 - tc.searches
+			if tc.outcome == SeasonUnasked {
+				tries = 0
+			}
+			if w := f.wait(1); w.Searches != tc.searches || w.Tries != tries || w.Unasked.Equal(testEpoch.Add(unaskedFor)) != (tc.outcome == SeasonUnasked) {
 				t.Errorf("counted %+v", w)
 			}
 			if l := f.read(1); l.Search != tc.state {
 				t.Errorf("state %s, want %s", l.Search, tc.state)
 			}
 		})
+	}
+}
+
+// A search that could ask no source is none of an episode's tries, however
+// often that happens, and is due again when a source can be asked, at the latest
+// after a day. When one can, all the searches are still there.
+func TestSeasonAutoUnasked(t *testing.T) {
+	f := newAutoFixture(t)
+	first := f.press(1)
+	f.clock.db = f.clock.db.Add(candidateWindow)
+	f.review, f.part = silent, core.SourceFailed
+	f.auto(2)
+	tried := f.wait(2)
+	f.clock.db = f.clock.db.Add(seasonPace)
+	f.part, f.why = core.SourceHeld, core.KeepCoverageIndexerShare
+	for _, tc := range []struct {
+		name  string
+		until time.Duration // 0: not known
+		next  time.Duration
+	}{
+		{"for three days", 72 * time.Hour, unaskedFor},
+		{"for two", 48 * time.Hour, unaskedFor},
+		{"for one", unaskedFor, unaskedFor},
+		{"for an hour or so", 90 * time.Minute, 90 * time.Minute},
+		{"nobody knows", 0, unaskedHeld},
+	} {
+		now := f.clock.db
+		f.until = time.Time{}
+		if tc.until > 0 {
+			f.until = now.Add(tc.until)
+		}
+		got := f.auto(2)
+		if got.Outcome != SeasonUnasked || !got.NotBefore.Equal(now.Add(tc.next)) || !slices.Equal(got.Why, []string{core.KeepCoverageIndexerShare}) || !slices.Equal(got.NotRanked, seasonEps(2)) {
+			t.Errorf("%s: %+v", tc.name, got)
+		}
+		w := f.wait(2)
+		if w.Searches != tried.Searches || w.Tries != tried.Tries || !w.Tried.Equal(tried.Tried) || !w.Searched.Equal(tried.Searched) {
+			t.Errorf("%s: counted %+v, before %+v", tc.name, w, tried)
+		}
+		w.Out, w.Kept = testEpoch.Add(-time.Hour), testEpoch
+		w.Searches, w.Searched = 0, time.Time{} // as without the press
+		if next, ok := w.Next(); !ok || !next.Equal(now.Add(tc.next)) {
+			t.Errorf("%s: due at %s", tc.name, next)
+		}
+		if l := f.read(1); !reflect.DeepEqual(names(l.Eligible), names(first.Eligible)) {
+			t.Errorf("%s: the list went: %+v", tc.name, l)
+		}
+		f.clock.db = now.Add(tc.next)
+	}
+	f.part, f.why, f.until = core.SourceAnswered, "", time.Time{}
+	f.review = nothing
+	if got := f.auto(2); got.Outcome != SeasonAnswered || !got.NotBefore.IsZero() {
+		t.Errorf("then %+v", got)
+	}
+	if w := f.wait(2); w.Searches != tried.Searches+1 || w.Tries != 0 || !w.Unasked.IsZero() {
+		t.Errorf("then %+v", w)
 	}
 }
 

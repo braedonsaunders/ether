@@ -6,6 +6,7 @@ import (
 	"net/url"
 	"slices"
 	"sync/atomic"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 )
@@ -47,24 +48,36 @@ func (c *Client) Search(ctx context.Context, req core.SearchRequest) ([]core.Rel
 	}
 	ctx, missed := core.WithSearchCoverage(context.WithValue(ctx, sourceRequestsKey{}, asked))
 	rows, err := c.search(ctx, req)
-	var never *core.KeepPolicyError
-	switch {
-	case errors.As(err, &never):
-		core.NoteSourceAnswer(ctx, core.SourceRefused, never.Kind)
-	case err != nil:
-		core.NoteSourceAnswer(ctx, core.SourceFailed)
-	case len(rows) > 0:
-		core.NoteSourceAnswer(ctx, core.SourceAnswered)
-	case missed.KeepPolicyOnly():
-		core.NoteSourceAnswer(ctx, core.SourceRefused, missed.KeepCoverage()...)
-	case missed.Incomplete():
-		core.NoteSourceAnswer(ctx, core.SourceFailed)
-	case asked.known.Load() || asked.charged.Load() > 0:
-		core.NoteSourceAnswer(ctx, core.SourceAnswered)
-	default:
-		core.NoteSourceAnswer(ctx, core.SourceUnused)
-	}
+	how, until, kinds := asked.part(rows, err, missed)
+	core.NoteSourceAnswer(ctx, how, until, kinds...)
 	return rows, err
+}
+
+// part is how the source took part in the search that ended with rows and err
+// and missed what missed says. Only one that was asked nothing was held or
+// refused: a request that finds a site signed out is a try without an answer.
+func (r *sourceRequests) part(rows []core.Release, err error, missed *core.SearchCoverage) (how core.SourceAnswer, until time.Time, kinds []string) {
+	charged := r.charged.Load() > 0
+	if err != nil {
+		// The error says what the fleet makes of it (noteSearchMiss).
+		var ctx context.Context
+		ctx, missed = core.WithSearchCoverage(core.WithKeptBackground(context.Background()))
+		noteSearchMiss(ctx, err)
+	}
+	kinds = missed.KeepCoverage()
+	until, held := missed.KeepGapUntil()
+	held = held || errors.Is(err, core.ErrBudgetExhausted) || errors.Is(err, ErrIndexerPaused) || errors.Is(err, core.ErrIndexerHostBusy)
+	switch {
+	case err == nil && (len(rows) > 0 || !missed.Incomplete() && (charged || r.known.Load())):
+		return core.SourceAnswered, time.Time{}, kinds
+	case charged || missed.Incomplete() && !held && !missed.KeepPolicyOnly():
+		return core.SourceFailed, time.Time{}, kinds
+	case held:
+		return core.SourceHeld, until, kinds
+	case missed.KeepPolicyOnly():
+		return core.SourceRefused, time.Time{}, kinds
+	}
+	return core.SourceUnused, time.Time{}, nil
 }
 
 // noteKnown records that the search was answered without a request.

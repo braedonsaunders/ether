@@ -94,7 +94,7 @@ func TestKeepFewRequests(t *testing.T) {
 				if !slices.Equal(asked, want) {
 					t.Errorf("round %d asked %q, want %q", round, asked, want)
 				}
-				if _, unasked := answers.Unasked(); unasked || answers.Answered() != (tc.answer == core.SourceAnswered) {
+				if unasked, _, _ := answers.Unasked(); unasked || answers.Answered() != (tc.answer == core.SourceAnswered) {
 					t.Errorf("round %d: answered %v, unasked %v", round, answers.Answered(), unasked)
 				}
 			}
@@ -149,6 +149,7 @@ func TestKeepFewRequestsShare(t *testing.T) {
 
 // What a fleet says of a search: who answered, and why nobody could be asked.
 func TestKeepSourceAnswers(t *testing.T) {
+	until := time.Now().Add(time.Hour)
 	refused := func(ctx context.Context) error {
 		core.NoteKeepPolicy(ctx, core.KeepCoverageSignedOut)
 		return nil
@@ -159,12 +160,22 @@ func TestKeepSourceAnswers(t *testing.T) {
 		charge   bool
 		answered bool
 		unasked  bool
+		until    time.Duration // of a source held back
+		held     bool
 		why      string
 	}{
 		{name: "nothing found", charge: true, answered: true},
 		{name: "nothing it could be asked", unasked: true},
 		{name: "signed out", search: refused, unasked: true, why: core.KeepCoverageSignedOut},
-		{name: "signed out, found out by a request", search: refused, charge: true, unasked: true, why: core.KeepCoverageSignedOut},
+		{name: "signed out, found out by a request", search: refused, charge: true, why: core.KeepCoverageSignedOut},
+		{name: "share spent", search: func(context.Context) error {
+			return &core.KeepShareError{Kind: core.KeepCoverageIndexerShare, Until: until, Err: core.ErrBudgetExhausted}
+		}, unasked: true, held: true, until: time.Hour, why: core.KeepCoverageIndexerShare},
+		{name: "paused until a known time", search: func(context.Context) error {
+			return &searchGapError{until: until, err: ErrIndexerPaused}
+		}, unasked: true, held: true, until: time.Hour},
+		{name: "paused", search: func(context.Context) error { return ErrIndexerPaused }, unasked: true, held: true},
+		{name: "unreachable before it was asked", search: func(context.Context) error { return core.ErrSourceUnavailable }},
 		{name: "failed", search: func(context.Context) error { return core.ErrSourceUnavailable }, charge: true},
 		{name: "in part, with nothing", search: func(ctx context.Context) error { core.NoteSearchIncomplete(ctx); return nil }, charge: true},
 	} {
@@ -185,7 +196,11 @@ func TestKeepSourceAnswers(t *testing.T) {
 			c := New(cfg, nil, Options{Backend: func(config.Indexer) (Backend, error) { return b, nil }})
 			ctx, answers := core.WithSourceAnswers(keepCtx(t.Context()))
 			_, _ = c.Search(ctx, core.SearchRequest{Type: core.TypeEpisode, Title: "Paper Lanterns", Season: 2})
-			kinds, unasked := answers.Unasked()
+			kinds := answers.Refusals()
+			unasked, held, at := answers.Unasked()
+			if held != tc.held || at.IsZero() != (tc.until == 0) || !at.IsZero() && !at.Equal(until) {
+				t.Errorf("held %v until %s", held, at)
+			}
 			if answers.Answered() != tc.answered || unasked != tc.unasked || strings.Join(kinds, ",") != tc.why {
 				t.Errorf("answered %v, unasked %v %q", answers.Answered(), unasked, kinds)
 			}

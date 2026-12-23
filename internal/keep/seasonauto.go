@@ -32,6 +32,10 @@ const (
 	// maxSeasonTries searches in a row that rank an episode with no source's
 	// answer count as one that did.
 	maxSeasonTries = 7
+	// unaskedFor is how long a season waits at most when no source could be
+	// asked, and unaskedHeld when one can be later and does not say when.
+	unaskedFor  = 24 * time.Hour
+	unaskedHeld = time.Hour
 	// automaticPoll is how often a press looks whether one has ended.
 	automaticPoll = 250 * time.Millisecond
 )
@@ -44,14 +48,17 @@ func init() {
 	// that a server did not finish counts.
 	//
 	// Of a season: auto_search_id is the last one in the background, the same as
-	// search_id while it is the last of all. When it began, and when a person's
-	// search made the season's lists, is there since keep/31.
+	// search_id while it is the last of all; unasked_until is until when it is not
+	// searched because no source could be asked by the last one. When that one
+	// began, and when a person's search made the season's lists, is there since
+	// keep/31.
 	store.Register("keep", seasonAutoStep, `
 ALTER TABLE keep_season_candidates ADD COLUMN searches INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE keep_season_candidates ADD COLUMN searched_at BIGINT NOT NULL DEFAULT 0;
 ALTER TABLE keep_season_candidates ADD COLUMN tries INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE keep_season_candidates ADD COLUMN tried_at BIGINT NOT NULL DEFAULT 0;
 ALTER TABLE keep_season_searches ADD COLUMN auto_search_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE keep_season_searches ADD COLUMN unasked_until BIGINT NOT NULL DEFAULT 0;
 `)
 }
 
@@ -65,6 +72,9 @@ type SeasonWait struct {
 	Searched time.Time
 	Tries    int
 	Tried    time.Time
+	// Unasked is until when no source can be asked, as the last search found.
+	// That one is not counted.
+	Unasked time.Time
 }
 
 // settled counts maxSeasonTries without an answer as one search with one.
@@ -78,7 +88,8 @@ func (w SeasonWait) settled() SeasonWait {
 // Next is when a search in the background is due for the episode: when it was
 // kept if it was out by then, else a day after it is out; then 3 and 4 days
 // after the search before. One that no source answered is repeated after an
-// hour, then six, then daily. False when there is none any more.
+// hour, then six, then daily, and one that could ask nobody when the first
+// source can be asked again (Unasked). False when there is none any more.
 func (w SeasonWait) Next() (time.Time, bool) {
 	if w = w.settled(); w.Out.IsZero() {
 		return time.Time{}, false
@@ -107,8 +118,10 @@ func (w SeasonWait) Next() (time.Time, bool) {
 	default:
 		after = w.Tried.Add(day)
 	}
-	if after.After(at) {
-		at = after
+	for _, t := range []time.Time{after, w.Unasked} {
+		if t.After(at) {
+			at = t
+		}
 	}
 	return at, true
 }
@@ -127,11 +140,13 @@ const UnaskedNoSource = "no-source"
 // SeasonSearch is what a season search in the background did.
 type SeasonSearch struct {
 	// Started is false when it was not its time. NotBefore is when to ask
-	// again.
+	// again, then and when no source could be asked.
 	Started   bool
 	NotBefore time.Time
 	Outcome   string
-	Why       []string // core's KeepCoverage kinds, or UnaskedNoSource
+	// Why has the kinds of the sources' refusals (core's KeepCoverage), and
+	// UnaskedNoSource when none could be asked and none refused.
+	Why []string
 	// Ranked are the missing episodes the search was ranked for, with a list or
 	// with nothing found; NotRanked are the others.
 	Ranked, NotRanked []core.RatingKey
@@ -175,9 +190,15 @@ func (s Service) SearchSeasonAuto(ctx context.Context, show core.RatingKey, numb
 		var answers *core.SourceAnswers
 		var ranked bool
 		answers, ranked, err = s.runSeason(ctx, season, id, episodes, true)
-		if kinds, unasked := answers.Unasked(); unasked && ranked {
-			if out.Outcome, out.Why = SeasonUnasked, kinds; len(kinds) == 0 {
+		out.Why = answers.Refusals()
+		if unasked, held, until := answers.Unasked(); unasked && ranked {
+			out.Outcome = SeasonUnasked
+			if len(out.Why) == 0 && !held {
 				out.Why = []string{UnaskedNoSource}
+			}
+			var end error
+			if out.NotBefore, end = s.Store.endUnasked(ctx, season, id, auto, held, until); end != nil {
+				err = end
 			}
 		} else if answers.Answered() {
 			out.Outcome = SeasonAnswered
@@ -200,8 +221,9 @@ func (s Service) SearchSeasonAuto(ctx context.Context, show core.RatingKey, numb
 // background.
 type automaticStart struct {
 	missing   []core.RatingKey
-	chosen    []seasonEpisode // to be ranked
-	notBefore time.Time       // of a start that was refused
+	chosen    []seasonEpisode               // to be ranked
+	before    map[core.RatingKey]SeasonWait // theirs, before this start
+	notBefore time.Time                     // of a start that was refused
 }
 
 // seasonStarts is when a season was last searched, and for whom.
@@ -298,12 +320,13 @@ func (s *Store) paced(ctx context.Context, now time.Time) (time.Time, error) {
 // without Out and Kept. One that was part of none is missing.
 func (s *Store) SeasonWaits(ctx context.Context, show core.RatingKey, number int) (map[core.RatingKey]SeasonWait, error) {
 	out := map[core.RatingKey]SeasonWait{}
-	err := s.each(ctx, `SELECT title_key,searches,searched_at,tries,tried_at FROM keep_season_candidates WHERE show_key=? AND season=?`, func(rows *sql.Rows) error {
+	err := s.each(ctx, `SELECT c.title_key,c.searches,c.searched_at,c.tries,c.tried_at,q.unasked_until FROM keep_season_candidates c
+ JOIN keep_season_searches q ON q.show_key=c.show_key AND q.season=c.season WHERE c.show_key=? AND c.season=?`, func(rows *sql.Rows) error {
 		var key core.RatingKey
 		var w SeasonWait
-		var searched, tried int64
-		err := rows.Scan(&key, &w.Searches, &searched, &w.Tries, &tried)
-		w.Searched, w.Tried = fromMS(searched), fromMS(tried)
+		var searched, tried, unasked int64
+		err := rows.Scan(&key, &w.Searches, &searched, &w.Tries, &tried, &unasked)
+		w.Searched, w.Tried, w.Unasked = fromMS(searched), fromMS(tried), fromMS(unasked)
 		out[key] = w
 		return err
 	}, show, number)
@@ -331,14 +354,47 @@ func (s *Store) chooseWaiting(ctx context.Context, season seasonKey, auto *autom
 	}
 	slices.SortStableFunc(auto.chosen, func(a, b seasonEpisode) int { return last(a).Compare(last(b)) })
 	auto.chosen = auto.chosen[:min(len(auto.chosen), maxSeasonEpisodes)]
+	auto.before = map[core.RatingKey]SeasonWait{}
 	for _, e := range auto.chosen {
 		w := waits[e.keep.TitleKey].settled()
+		auto.before[e.keep.TitleKey] = w
 		if _, err := s.db.ExecContext(ctx, `UPDATE keep_season_candidates SET searches=?,searched_at=?,tries=?,tried_at=? WHERE keep_id=? AND title_key=?`,
 			w.Searches, ms(w.Searched), w.Tries+1, ms(start), e.keep.ID, e.keep.TitleKey); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// endUnasked takes back what the start of search id counted, because it could
+// ask no source, and says until when none can be asked: until, a time of a
+// source's, at the latest after unaskedFor. The start keeps its place in the
+// household's pace: each search still reads the accounts.
+func (s *Store) endUnasked(ctx context.Context, season seasonKey, id string, auto *automaticStart, held bool, until time.Time) (time.Time, error) {
+	err := s.tx(ctx, func(tx *sql.Tx) error {
+		now, err := s.WithTx(tx).DatabaseTime(ctx)
+		if err != nil {
+			return err
+		}
+		switch most := now.Add(unaskedFor); {
+		case held && until.IsZero():
+			until = now.Add(unaskedHeld)
+		case !held || until.After(most):
+			until = most
+		}
+		if n, err := changedRows(tx.ExecContext(ctx, `UPDATE keep_season_searches SET unasked_until=? WHERE show_key=? AND season=? AND search_id=?`, ms(until), season.show, season.season, id)); err != nil || n == 0 {
+			return err
+		}
+		for _, e := range auto.chosen {
+			w := auto.before[e.keep.TitleKey]
+			if _, err := tx.ExecContext(ctx, `UPDATE keep_season_candidates SET tries=?,tried_at=? WHERE keep_id=? AND title_key=? AND show_key=? AND season=?`,
+				w.Tries, ms(w.Tried), e.keep.ID, e.keep.TitleKey, season.show, season.season); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	return until, err
 }
 
 // countSearch counts an answered search for the episodes it ranked.

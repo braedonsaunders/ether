@@ -4,6 +4,7 @@ import (
 	"context"
 	"slices"
 	"sync"
+	"time"
 )
 
 type fewRequestsKey struct{}
@@ -27,8 +28,9 @@ type SourceAnswer uint8
 
 const (
 	SourceAnswered SourceAnswer = iota // it answered, now or for an earlier search
-	SourceFailed                       // it gave no answer, or was not asked for a time
-	SourceRefused                      // Keep cannot ask it (KeepCoverage kinds)
+	SourceFailed                       // it was asked and gave no answer
+	SourceHeld                         // it was not asked, but can be at another time
+	SourceRefused                      // Keep cannot ask it
 	SourceUnused                       // it has nothing it could be asked for the title
 )
 
@@ -36,7 +38,9 @@ const (
 type SourceAnswers struct {
 	mu               sync.Mutex
 	answered, failed int
-	refused          []string
+	held             bool
+	until            time.Time // the first time a held one can be asked
+	kinds            []string
 }
 
 type sourceAnswersKey struct{}
@@ -48,8 +52,10 @@ func WithSourceAnswers(ctx context.Context) (context.Context, *SourceAnswers) {
 	return context.WithValue(ctx, sourceAnswersKey{}, a), a
 }
 
-// NoteSourceAnswer records one source's part, with the kinds of its refusal.
-func NoteSourceAnswer(ctx context.Context, how SourceAnswer, kinds ...string) {
+// NoteSourceAnswer records one source's part, with the kinds of its refusal
+// (KeepCoverage). until is when one that was held can be asked, zero when that
+// is not known.
+func NoteSourceAnswer(ctx context.Context, how SourceAnswer, until time.Time, kinds ...string) {
 	a, _ := ctx.Value(sourceAnswersKey{}).(*SourceAnswers)
 	if a == nil {
 		return
@@ -61,9 +67,13 @@ func NoteSourceAnswer(ctx context.Context, how SourceAnswer, kinds ...string) {
 		a.answered++
 	case SourceFailed:
 		a.failed++
-	case SourceRefused:
-		a.refused = append(a.refused, kinds...)
+	case SourceHeld:
+		a.held = true
+		if !until.IsZero() && (a.until.IsZero() || until.Before(a.until)) {
+			a.until = until
+		}
 	}
+	a.kinds = append(a.kinds, kinds...)
 }
 
 // Answered reports whether at least one source answered.
@@ -73,15 +83,20 @@ func (a *SourceAnswers) Answered() bool {
 	return a.answered > 0
 }
 
-// Unasked reports whether no source could be asked, and the kinds of the
-// refusals (KeepCoverage): none when there is no source for the title.
-func (a *SourceAnswers) Unasked() (kinds []string, unasked bool) {
+// Refusals are the kinds of the refusals (KeepCoverage), sorted.
+func (a *SourceAnswers) Refusals() []string {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.answered+a.failed > 0 {
-		return nil, false
-	}
-	kinds = slices.Clone(a.refused)
+	kinds := slices.Clone(a.kinds)
 	slices.Sort(kinds)
-	return slices.Compact(kinds), true
+	return slices.Compact(kinds)
+}
+
+// Unasked reports whether no source could be asked; then held reports whether
+// one can be at another time, and until when the first can, zero when that is
+// not known.
+func (a *SourceAnswers) Unasked() (unasked, held bool, until time.Time) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.answered+a.failed == 0, a.held, a.until
 }

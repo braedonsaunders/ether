@@ -322,7 +322,7 @@ func (s Service) runSeason(ctx context.Context, season seasonKey, id string, epi
 			ranked = ranked || r.Ranked
 			episodes[i].counted = r.Ranked && answers.Answered()
 		}
-		if _, unasked := answers.Unasked(); automatic && unasked && ranked {
+		if unasked, _, _ := answers.Unasked(); automatic && unasked && ranked {
 			// It says nothing of what there is, so the last lists stay.
 			err = fmt.Errorf("%w: no source could be asked", ErrSearchFailed)
 		} else {
@@ -763,6 +763,11 @@ func (s *Store) startSeason(ctx context.Context, season seasonKey, id string, pr
 		}
 		if _, err := tx.ExecContext(ctx, `UPDATE keep_season_searches SET search_id=?,started_at=?,state=? WHERE show_key=? AND season=?`, id, ms(start), SeasonSearching, season.show, season.season); err != nil {
 			return err
+		}
+		if counts {
+			if _, err := tx.ExecContext(ctx, `UPDATE keep_season_searches SET unasked_until=0 WHERE show_key=? AND season=?`, season.show, season.season); err != nil {
+				return err
+			}
 		}
 		if auto != nil {
 			if _, err := tx.ExecContext(ctx, `UPDATE keep_season_searches SET auto_started_at=started_at,auto_search_id=search_id WHERE show_key=? AND season=?`, season.show, season.season); err != nil {
