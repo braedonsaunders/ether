@@ -276,8 +276,9 @@ const (
 	nzbUnaskedAbove = nzbSelect + ` AND r.checked_set>? ORDER BY r.checked_set,r.checked_at LIMIT 1`
 	nzbDue          = nzbSelect + ` AND r.next_due<=? ORDER BY r.next_due,r.hold_id,r.item_id LIMIT 1`
 	nzbNextDue      = `SELECT MIN(next_due) FROM keep_routes WHERE next_due IS NOT NULL AND provider_id=' usenet'`
-	// Those that were found when they were last asked for, on the present set.
-	nzbGoodOnes = nzbSelect + ` AND r.checked_set=? AND r.account_fp=r.checked_set AND r.seen_at=r.checked_at AND r.status='present' AND r.first_miss_at IS NULL AND r.hold_id<>? ORDER BY r.checked_at DESC,r.hold_id DESC,r.item_id DESC LIMIT ?`
+	// Those that were found when they were last asked for, on the present set. No
+	// equality of the two times: PostgreSQL would expect next to none, and sort them.
+	nzbGoodOnes = nzbSelect + ` AND r.checked_set=? AND r.account_fp=r.checked_set AND r.seen_at>=r.checked_at AND r.status='present' AND r.first_miss_at IS NULL AND r.hold_id<>? ORDER BY r.checked_at DESC,r.hold_id DESC,r.item_id DESC LIMIT ?`
 )
 
 func (s *Store) nzbChecks(ctx context.Context, query string, args ...any) (out []NZBCheck, err error) {

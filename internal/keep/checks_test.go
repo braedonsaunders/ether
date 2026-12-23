@@ -271,8 +271,13 @@ func TestNZBChecksOfAPack(t *testing.T) {
 
 	// Let go, the first file has no date any more, while the second still has.
 	check(t, func() error { _, err := p.s.RemoveReason(ctx, films[0].ID, owner); return err }())
-	var left string
-	check(t, p.db.QueryRowContext(ctx, `SELECT group_concat(selection) FROM keep_routes WHERE next_due IS NOT NULL`).Scan(&left))
+	left := ""
+	check(t, p.s.each(ctx, `SELECT selection FROM keep_routes WHERE next_due IS NOT NULL`, func(rows *sql.Rows) error {
+		var s string
+		err := rows.Scan(&s)
+		left += s
+		return err
+	}))
 	if strings.Contains(left, "a.mkv") || !strings.Contains(left, "b.mkv") {
 		t.Fatal(left)
 	}
@@ -351,10 +356,12 @@ func TestNZBRecordChanged(t *testing.T) {
 func TestNZBCheckPlans(t *testing.T) {
 	ctx, p := t.Context(), newPosts(t)
 	p.keep("s", "a.mkv")
-	must(p.db.ExecContext(ctx, `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<4000)
- INSERT INTO keep_routes(hold_id,provider_id,account_fp,item_id,status,origin,updated_at,next_due,checked_set,checked_at)
- SELECT h.id,CASE WHEN i%2=0 THEN ' usenet' ELSE 'p' END,'s','old'||CAST(i AS TEXT),'present','served',1,CASE WHEN i%2=0 THEN 5 ELSE 5000+i END,'s',i FROM keep_holds h CROSS JOIN n`))
+	must(p.db.ExecContext(ctx, `WITH RECURSIVE n(i) AS (SELECT 2 UNION ALL SELECT i+1 FROM n WHERE i<8000)
+ INSERT INTO keep_holds(id,release_id,protocol,content_key,vault_key,name,created_at) SELECT i,'old','usenet','nzb:'||CAST(i AS TEXT),'nzb:'||CAST(i AS TEXT),'old',1 FROM n`))
+	must(p.db.ExecContext(ctx, `INSERT INTO keep_routes(hold_id,provider_id,account_fp,item_id,status,origin,updated_at,next_due,checked_set,checked_at,seen_at)
+ SELECT id,CASE WHEN id%2=0 THEN ' usenet' ELSE 'p' END,'s','old','present','served',1,CASE WHEN id%2=0 THEN 5 ELSE 5000 END+id,'s',id,id FROM keep_holds WHERE id>1`))
 	must(p.db.ExecContext(ctx, "ANALYZE keep_routes"))
+	must(p.db.ExecContext(ctx, "ANALYZE keep_holds"))
 	for _, q := range []planRow{
 		{"accounts", "keep_routes_read", earliestAccountSQL, nil},
 		{"below", "keep_routes_nzb_set", nzbUnaskedBelow, []any{"s"}},
@@ -368,7 +375,7 @@ func TestNZBCheckPlans(t *testing.T) {
 		}
 	}
 	at, provider, _, _, err := p.s.NextAccountRead(ctx)
-	if check(t, err); provider != "p" || at.UnixMilli() != 5001 {
+	if check(t, err); provider != "p" || at.UnixMilli() != 5003 {
 		t.Error("the account to read:", provider, at)
 	}
 	for _, m := range store.MigrationScripts(map[string]int{"keep": 3}) {

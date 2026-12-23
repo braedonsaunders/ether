@@ -178,7 +178,6 @@ func TestCheckNZB(t *testing.T) {
 	// The layout names another file: it is read again before that counts.
 	exec := func(query string, args ...any) { must(db.(*sql.DB).ExecContext(ctx, query, args...)) }
 	forget := func() {
-		exec(`UPDATE vault_members SET member='gone.mkv' WHERE key=?`, key)
 		exec(`UPDATE keep_bindings SET file_path='other.mkv' WHERE hold_id=?`, c.Hold)
 		check(t, s.Vault.SetLayout(ctx, key, vault.Layout{Container: "raw", Members: []vault.Member{wholeFile("gone.mkv", 0)}}))
 		exec(`UPDATE keep_bindings SET file_path=? WHERE hold_id=?`, member, c.Hold)
