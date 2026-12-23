@@ -2,6 +2,8 @@ package newznab
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"net"
 	"net/url"
 	"path"
@@ -134,30 +136,38 @@ func (l *HostLimiter) sweepPacersLocked(now time.Time) {
 func (c *Client) keepAdmission(ctx context.Context, rawURL, kind string) (context.Context, func(), error) {
 	ctx = c.withCooldownAccount(ctx)
 	key := c.paceKey(rawURL)
-	for waited := true; waited; {
+	var finish func(bool) error
+	var hctx context.Context
+	var release func()
+	for {
 		started := time.Now()
 		var err error
 		if key != "" {
 			err = c.hosts.pacer(key).waitTurn(ctx, paceClassFor(ctx), c.paceHeadroom(ctx), true)
 		}
-		if waited = false; err == nil {
+		waited := false
+		if err == nil {
 			waited, err = c.hosts.AfterFew(ctx, rawURL, c.indexerID())
 		}
 		noteLocalWait(ctx, time.Since(started))
 		if err != nil {
 			return ctx, nil, err
 		}
-	}
-	finish, err := c.reserveRequest(ctx, kind, defaultBudgetLeaseTimeout)
-	if err != nil {
-		return ctx, nil, err
-	}
-	hctx, release, err := c.acquireHostPaced(ctx, rawURL, key, true)
-	if err != nil {
+		if waited {
+			continue
+		}
+		if finish, err = c.reserveRequest(ctx, kind, defaultBudgetLeaseTimeout); err != nil {
+			return ctx, nil, err
+		}
+		if hctx, release, err = c.acquireHostPaced(ctx, rawURL, key, true); err == nil {
+			break
+		}
 		if refund := finish(false); refund != nil {
 			return ctx, nil, refund
 		}
-		return ctx, nil, err
+		if !errors.Is(err, ErrFewRequestsHold) {
+			return ctx, nil, err
+		}
 	}
 	hit := &PendingHit{finish: finish}
 	return hit.Context(hctx), sync.OnceFunc(func() {
@@ -280,8 +290,12 @@ func (l *HostLimiter) Acquire(ctx context.Context, rawURL, indexerID string) (fu
 	}
 	if background {
 		if _, busy := g.indexers[indexerID]; busy {
+			err := core.ErrIndexerHostBusy
+			if g.few[indexerID] != nil && keepFlight(ctx) && !core.FewRequests(ctx) {
+				err = ErrFewRequestsHold
+			}
 			l.mu.Unlock()
-			return nil, core.ErrIndexerHostBusy
+			return nil, err
 		}
 		g.indexers[indexerID] = struct{}{}
 		if core.FewRequests(ctx) {
@@ -331,6 +345,10 @@ func (l *HostLimiter) Acquire(ctx context.Context, rawURL, indexerID string) (fu
 		})
 	}, nil
 }
+
+// ErrFewRequestsHold refuses a slot to a Keep search because a search with few
+// requests has it: the caller waits (AfterFew) and tries again.
+var ErrFewRequestsHold = fmt.Errorf("%w: held for a moment", core.ErrIndexerHostBusy)
 
 // AfterFew waits while a request of a search with few requests is on its way to
 // the indexer, so that no other Keep search is refused for it, and reports

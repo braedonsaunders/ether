@@ -4,12 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -306,6 +308,93 @@ func TestKeepWaitsForFewRequests(t *testing.T) {
 		if waited, err := c.hosts.AfterFew(gone, cfg.URL, c.indexerID()); !waited || !errors.Is(err, context.Canceled) {
 			t.Errorf("out of time: %v, %v", waited, err)
 		}
+	})
+}
+
+// Whenever a search with few requests takes the indexer while another Keep
+// search is on its way in, and once more after that, the other one waits and
+// comes through.
+func TestKeepAdmissionBesideFewRequests(t *testing.T) {
+	reached := 0
+	for n := 1; n <= 12; n++ {
+		synctest.Test(t, func(t *testing.T) {
+			cfg := testConfig("https://index.invalid")
+			keep := keepCtx(t.Context())
+			few := core.WithFewRequests(keep)
+			var c *Client
+			var calls int
+			var armed bool
+			c = New(cfg, nil, Options{Now: func() time.Time {
+				if armed {
+					if calls++; calls == n {
+						armed = false
+						reached++
+						release, err := c.hosts.Acquire(few, cfg.URL, c.indexerID())
+						if err != nil {
+							return time.Now() // the other one is in
+						}
+						go func() {
+							time.Sleep(time.Second)
+							release()
+							if release, err := c.hosts.Acquire(few, cfg.URL, c.indexerID()); err == nil {
+								time.Sleep(time.Second)
+								release()
+							}
+						}()
+					}
+				}
+				return time.Now()
+			}})
+			armed = true
+			_, free, err := c.keepAdmission(keep, cfg.URL, "hit")
+			armed = false
+			if err != nil {
+				t.Errorf("taken at reading %d of the clock: %v", n, err)
+				return
+			}
+			free()
+			if c.mem.pendingHits != 0 || c.mem.hits != 0 {
+				t.Errorf("%d: %+v is still charged", n, c.mem)
+			}
+		})
+	}
+	if reached == 0 {
+		t.Error("the indexer was never taken")
+	}
+}
+
+// A query that a search with few requests has under way, and may be refused by
+// its smaller share, is not another's: that one asks for itself.
+func TestKeepFewRequestsAreNotShared(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var asked atomic.Int32
+		gate := make(chan struct{})
+		rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Query().Get("t") != "caps" {
+				asked.Add(1)
+				<-gate
+			}
+			return &http.Response{Request: r, Header: http.Header{}, StatusCode: 200, Body: io.NopCloser(strings.NewReader("<rss><channel/></rss>"))}, nil
+		})
+		cfg := testConfig("https://index.invalid")
+		cfg.UnlimitedDailyLimit = true
+		c := New(cfg, nil, Options{UnguardedTransportForTests: rt, MaxPerHost: -1})
+		query := url.Values{"t": {"search"}, "q": {"Paper Lanterns S02"}}
+		id := c.identityFor(config.RequestSearch, cfg.URL, config.IdentityMediaTypeForSearch(core.SearchRequest{Type: core.TypeEpisode}))
+		var wg sync.WaitGroup
+		for _, ctx := range []context.Context{core.WithFewRequests(keepCtx(t.Context())), keepCtx(t.Context())} {
+			wg.Go(func() {
+				if _, err := c.doSearch(ctx, query, id, config.IdentityMediaTypeForSearch(core.SearchRequest{Type: core.TypeEpisode})); err != nil {
+					t.Error(err)
+				}
+			})
+			synctest.Wait()
+		}
+		if n := asked.Load(); n != 2 {
+			t.Errorf("%d requests, want one each", n)
+		}
+		close(gate)
+		wg.Wait()
 	})
 }
 

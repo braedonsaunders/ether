@@ -468,12 +468,12 @@ func (f *autoFixture) crashAuto() {
 	}
 }
 
-// A search a server did not finish has counted as one without an answer. A
-// press takes its place at once.
+// A search a server did not finish counts nothing: the episode is due again,
+// when the household's pace lets it. A press takes its place at once.
 func TestSeasonAutoCrash(t *testing.T) {
 	f := newAutoFixture(t)
 	f.crashAuto()
-	if w := f.wait(1); w.Tries != 1 || w.Searches != 0 {
+	if w := f.wait(1); w != (SeasonWait{}) {
 		t.Errorf("%+v", w)
 	}
 	if l := f.read(1); l.Search != SeasonSearching {
@@ -486,46 +486,116 @@ func TestSeasonAutoCrash(t *testing.T) {
 	if l := f.press(1); l.State != CandidatesReady || f.searched.Load() != 1 {
 		t.Errorf("a press %+v, %d searches", l, f.searched.Load())
 	}
+	f = newAutoFixture(t)
+	f.crashAuto()
+	f.clock.db = f.clock.db.Add(seasonPace)
+	if got := f.auto(1); !got.Started || !slices.Equal(got.Ranked, seasonEps(1)) {
+		t.Errorf("then %+v", got)
+	}
 }
 
-// A press takes the place of a search in the background that runs, on this
-// server or another: it searches at once, and the other stores nothing, not even
-// the tries its start had counted.
+// What a search makes of the counts there are: seven tries are one search first,
+// six are none.
+func TestSeasonAutoCounts(t *testing.T) {
+	for _, tc := range []struct {
+		searches, tries int
+		answered        bool
+		want            SeasonWait
+	}{
+		{0, 0, true, SeasonWait{Searches: 1}},
+		{0, 0, false, SeasonWait{Tries: 1}},
+		{1, 6, true, SeasonWait{Searches: 2}},
+		{1, 6, false, SeasonWait{Searches: 1, Tries: 7}},
+		{1, 7, true, SeasonWait{Searches: 3}},
+		{1, 7, false, SeasonWait{Searches: 2, Tries: 1}},
+	} {
+		f := newAutoFixture(t)
+		must(f.db.ExecContext(t.Context(), `INSERT INTO keep_season_searches(show_key,season,search_id,started_at,state) VALUES(?,1,'before',1,'failed')`, core.ShowKey(5)))
+		must(f.db.ExecContext(t.Context(), `INSERT INTO keep_season_candidates(keep_id,title_key,show_key,season,keep_revision,binding_revision,profile,searches,searched_at,tries,tried_at) VALUES(?,?,?,1,1,1,'tv',?,1,?,2)`,
+			f.kept[1].ID, seasonEp(1), core.ShowKey(5), tc.searches, tc.tries))
+		f.review = nothing
+		if !tc.answered {
+			f.review, f.part = silent, core.SourceFailed
+		}
+		if got := f.auto(1); !got.Started {
+			t.Fatalf("%+v: %+v", tc, got)
+		}
+		if w := f.wait(1); w.Searches != tc.want.Searches || w.Tries != tc.want.Tries || tc.answered && !w.Searched.Equal(testEpoch) || !tc.answered && !w.Tried.Equal(testEpoch) {
+			t.Errorf("%+v: %+v", tc, w)
+		}
+	}
+}
+
+// A press takes the place of a search in the background at any point of it: it
+// searches at once, and the other stores and counts nothing, whether the press
+// finds anything or not.
 func TestSeasonPressDuringAuto(t *testing.T) {
-	for _, where := range []string{"same server", "another"} {
-		t.Run(where, func(t *testing.T) {
-			f := newAutoFixture(t)
-			presser := f.seasonFixture
-			if where == "another" {
-				presser = f.node()
-				f.sources(presser)
+	for _, tc := range []struct {
+		point string
+		hook  func(auto *autoFixture, press func())
+		held  bool // the press came before the start, which is then none
+	}{
+		{"before the start", func(a *autoFixture, press func()) { a.catalogue = press }, true},
+		{"while titles are read", func(a *autoFixture, press func()) {
+			read := a.svc.CatalogTitle
+			a.svc.CatalogTitle = func(ctx context.Context, key core.RatingKey) (*core.Title, error) {
+				press()
+				return read(ctx, key)
 			}
-			var pressed SeasonCandidates
-			f.before = func() {
-				f.before = nil
-				third := f.titles[seasonEp(3)]
-				delete(f.titles, seasonEp(3)) // the press cannot rank it
-				pressed = presser.press(1)
-				f.titles[seasonEp(3)] = third
+		}, false},
+		{"while accounts are read", func(a *autoFixture, press func()) {
+			read := a.svc.HeldOn
+			a.svc.HeldOn = func(ctx context.Context) (map[string][]Place, bool) {
+				press()
+				return read(ctx)
 			}
-			if got := f.auto(2, 3); !got.Started {
-				t.Errorf("%+v", got)
-			}
-			if !reflect.DeepEqual(f.few, []bool{true, false}) {
-				t.Errorf("few %v", f.few)
-			}
-			if pressed.State != CandidatesReady || !pressed.NextSearchAt.Equal(testEpoch.Add(seasonRest)) {
-				t.Errorf("the press %+v", pressed)
-			}
-			if l := f.read(1); !reflect.DeepEqual(l, pressed) {
-				t.Errorf("then %+v\nwant %+v", l, pressed)
-			}
-			for n, searches := range map[int]int{1: 1, 2: 1, 3: 0} {
-				if w := f.wait(n); w.Searches != searches || w.Tries != 0 {
-					t.Errorf("episode %d: %+v", n, w)
+		}, false},
+		{"during the search", func(a *autoFixture, press func()) { a.before = press }, false},
+	} {
+		for _, finds := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s, finds %v", tc.point, finds), func(t *testing.T) {
+				f := newAutoFixture(t)
+				f.press(1)
+				must(f.db.ExecContext(t.Context(), `UPDATE keep_season_candidates SET searches=0,searched_at=0,tries=3,tried_at=?`, ms(testEpoch)))
+				before := f.wait(2)
+				list := f.read(1)
+				f.clock.db = testEpoch.Add(24 * time.Hour)
+				if !finds {
+					f.review, f.part = silent, core.SourceFailed
 				}
-			}
-		})
+				auto := &autoFixture{seasonFixture: f.node()}
+				auto.sources(auto.seasonFixture)
+				var pressed SeasonCandidates
+				var pressErr error
+				once := false
+				tc.hook(auto, func() {
+					if !once {
+						once = true
+						pressed, pressErr = f.svc.SearchSeason(t.Context(), f.manager, seasonEp(1))
+					}
+				})
+				if got := auto.auto(2, 3); got.Started == tc.held {
+					t.Errorf("%+v", got)
+				}
+				if !once || f.searched.Load() != 2 || (pressErr == nil) != finds {
+					t.Fatalf("the press: %v, %d searches", pressErr, f.searched.Load())
+				}
+				got := f.read(1)
+				if finds && !reflect.DeepEqual(got, pressed) {
+					t.Errorf("then %+v\nwant %+v", got, pressed)
+				}
+				if !finds && !reflect.DeepEqual(names(got.Eligible), names(list.Eligible)) {
+					t.Errorf("the list went: %+v", got)
+				}
+				want := before
+				if finds {
+					want = SeasonWait{Searches: 1, Searched: f.clock.db}
+				}
+				if w := f.wait(2); w.Searches != want.Searches || w.Tries != want.Tries || !w.Tried.Equal(want.Tried) || !w.Searched.Equal(want.Searched) {
+					t.Errorf("counted %+v, want %+v", w, want)
+				}
+			})
+		}
 	}
 }
 

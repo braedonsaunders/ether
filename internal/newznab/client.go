@@ -1971,6 +1971,9 @@ func (c *Client) doSearch(ctx context.Context, params url.Values, id config.Iden
 	if fresh {
 		flight += "|fresh"
 	}
+	if core.FewRequests(ctx) {
+		flight += fewKey // its share is smaller, so another must not get its refusal
+	}
 	return c.queryFlights.run(ctx, flight, emit, func(ctx context.Context) ([]core.Release, error) {
 		if !fresh {
 			if cached, ok := c.cacheGet(ctx, key); ok {

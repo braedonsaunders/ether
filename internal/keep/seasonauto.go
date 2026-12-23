@@ -39,10 +39,9 @@ const (
 
 func init() {
 	// Of an episode: searches is how many searches that a source answered
-	// ranked it, a person's too, and searched_at when the last did; tries is how
-	// many in the background began for it since without such an answer, and
-	// tried_at when the last did. tries is raised with the start, so a search
-	// that a server did not finish counts.
+	// ranked it, a person's too, and searched_at when the last ended; tries is how
+	// many in the background ended for it since without such an answer, and
+	// tried_at when the last did (SeasonWait).
 	//
 	// Of a season: automatic says that its last search was one in the background;
 	// unasked_until is until when it is not searched because no source could be
@@ -77,6 +76,18 @@ type SeasonWait struct {
 func (w SeasonWait) settled() SeasonWait {
 	if w.Tries >= maxSeasonTries {
 		w.Searches, w.Searched, w.Tries, w.Tried = w.Searches+1, w.Tried, 0, time.Time{}
+	}
+	return w
+}
+
+// after is w once a search has ended at at: with a source's answer that was
+// ranked for the episode, or without.
+func (w SeasonWait) after(answered bool, at time.Time) SeasonWait {
+	w = w.settled()
+	if answered {
+		w.Searches, w.Searched, w.Tries, w.Tried = w.Searches+1, at, 0, time.Time{}
+	} else {
+		w.Tries, w.Tried = w.Tries+1, at
 	}
 	return w
 }
@@ -193,21 +204,17 @@ func (s Service) SearchSeasonAuto(ctx context.Context, show core.RatingKey, numb
 	out := SeasonSearch{Started: true, Outcome: SeasonUnanswered}
 	episodes := s.rankedEpisodes(ctx, season, nil, auto.chosen)
 	if len(episodes) == 0 {
-		err = s.Store.endSeason(ctx, season, id, nil)
+		err = s.Store.finishSeason(ctx, season, id, seasonEnd{auto: auto})
 	} else {
-		var answers *core.SourceAnswers
-		answers, _, err = s.runSeason(ctx, season, id, episodes, true)
-		out.Why = answers.Refusals()
-		reached := slices.ContainsFunc(episodes, func(e seasonEpisode) bool { return e.reached })
-		if unasked, held, until := answers.Unasked(); unasked && reached {
-			out.Outcome = SeasonUnasked
-			if len(out.Why) == 0 && !held {
+		var end seasonEnd
+		end, _, err = s.runSeason(ctx, season, id, episodes, auto)
+		switch out.Why = end.answers.Refusals(); {
+		case end.unasked():
+			out.Outcome, out.NotBefore = SeasonUnasked, auto.notBefore
+			if _, held, _ := end.answers.Unasked(); len(out.Why) == 0 && !held {
 				out.Why = []string{UnaskedNoSource}
 			}
-			var end error
-			out.NotBefore, end = s.Store.endUnasked(ctx, season, id, auto, held, until)
-			err = errors.Join(err, end)
-		} else if answers.Answered() {
+		case end.answered():
 			out.Outcome = SeasonAnswered
 		}
 	}
@@ -229,9 +236,8 @@ func (s Service) SearchSeasonAuto(ctx context.Context, show core.RatingKey, numb
 // background.
 type automaticStart struct {
 	missing   []MissingEpisode
-	chosen    []seasonEpisode               // to be ranked
-	before    map[core.RatingKey]SeasonWait // theirs, before this start
-	notBefore time.Time                     // of a start that was refused
+	chosen    []seasonEpisode // to be ranked
+	notBefore time.Time       // of a start that was refused, or a search that could ask nobody
 }
 
 // seasonStarts is when a season was last searched, and for whom.
@@ -324,15 +330,15 @@ func (s *Store) chooseDue(ctx context.Context, season seasonKey, auto *automatic
 		at[e.keep.TitleKey] = e
 	}
 	due := map[core.RatingKey]time.Time{}
-	auto.before = map[core.RatingKey]SeasonWait{}
 	known := false
 	for _, m := range auto.missing {
 		e, ok := at[m.Key]
-		if !ok || auto.before[m.Key] != (SeasonWait{}) {
+		if !ok {
 			continue
 		}
 		known = true
-		w := waits[m.Key].settled()
+		delete(at, m.Key) // named twice, it is searched for once
+		w := waits[m.Key]
 		w.Out, w.Kept = m.Out, m.Kept
 		next, ok := w.Next()
 		if !ok {
@@ -344,7 +350,7 @@ func (s *Store) chooseDue(ctx context.Context, season seasonKey, auto *automatic
 			}
 			continue
 		}
-		auto.before[m.Key], due[m.Key] = w, next
+		due[m.Key] = next
 		auto.chosen = append(auto.chosen, e)
 	}
 	if !known {
@@ -359,56 +365,44 @@ func (s *Store) chooseDue(ctx context.Context, season seasonKey, auto *automatic
 	return true, nil
 }
 
-// countStart counts the start for the chosen episodes.
-func (s *Store) countStart(ctx context.Context, auto *automaticStart, start time.Time) error {
-	for _, e := range auto.chosen {
-		w := auto.before[e.keep.TitleKey]
-		if _, err := s.db.ExecContext(ctx, `UPDATE keep_season_candidates SET searches=?,searched_at=?,tries=?,tried_at=? WHERE keep_id=? AND title_key=?`,
-			w.Searches, ms(w.Searched), w.Tries+1, ms(start), e.keep.ID, e.keep.TitleKey); err != nil {
-			return err
+// countSeason is what the search that ended at at makes of the episodes' counts.
+// One with an answer counts for those it was ranked for, a person's too. One in
+// the background is a try for all others it was for, and when it could ask
+// nobody, nothing for anyone.
+func (s *Store) countSeason(ctx context.Context, season seasonKey, end seasonEnd, same []seasonEpisode, at time.Time) (map[core.RatingKey]SeasonWait, error) {
+	out := map[core.RatingKey]SeasonWait{}
+	if end.auto != nil && end.unasked() {
+		return out, nil
+	}
+	waits, err := s.SeasonWaits(ctx, season.show, season.season)
+	if err != nil {
+		return nil, err
+	}
+	if end.auto != nil {
+		for _, e := range end.auto.chosen {
+			out[e.keep.TitleKey] = waits[e.keep.TitleKey].after(false, at)
 		}
 	}
-	return nil
+	for _, e := range same {
+		if e.reached && end.answered() {
+			out[e.keep.TitleKey] = waits[e.keep.TitleKey].after(true, at)
+		}
+	}
+	return out, nil
 }
 
-// takeOver takes back the try of a search in the background that a person's
-// takes the place of.
-func (s *Store) takeOver(ctx context.Context, season seasonKey, last seasonStarts) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE keep_season_candidates SET tries=tries-1 WHERE show_key=? AND season=? AND tries>0 AND tried_at=?`, season.show, season.season, last.started)
-	return err
-}
-
-// countSQL counts an answered search, after the tries before it, if they count
-// as one (SeasonWait.settled).
-const countSQL = `searches=searches+1+CASE WHEN tries>=? THEN 1 ELSE 0 END,searched_at=?,tries=0,tried_at=0`
-
-// endUnasked takes back what the start of search id counted, because it could
-// ask no source, and says until when none can be asked: until, a time of a
-// source's, at the latest after unaskedFor. The start keeps its place in the
-// household's pace: each search still reads the accounts.
-func (s *Store) endUnasked(ctx context.Context, season seasonKey, id string, auto *automaticStart, held bool, until time.Time) (time.Time, error) {
-	err := s.tx(ctx, func(tx *sql.Tx) error {
-		now, err := s.WithTx(tx).DatabaseTime(ctx)
-		if err != nil {
-			return err
-		}
-		switch most := now.Add(unaskedFor); {
-		case held && until.IsZero():
-			until = now.Add(unaskedHeld)
-		case !held || until.After(most):
-			until = most
-		}
-		if n, err := changedRows(tx.ExecContext(ctx, `UPDATE keep_season_searches SET unasked_until=? WHERE show_key=? AND season=? AND search_id=?`, ms(until), season.show, season.season, id)); err != nil || n == 0 {
-			return err
-		}
-		for _, e := range auto.chosen {
-			w := auto.before[e.keep.TitleKey]
-			if _, err := tx.ExecContext(ctx, `UPDATE keep_season_candidates SET tries=?,tried_at=? WHERE keep_id=? AND title_key=? AND show_key=? AND season=?`,
-				w.Tries, ms(w.Tried), e.keep.ID, e.keep.TitleKey, season.show, season.season); err != nil {
-				return err
-			}
-		}
-		return nil
-	})
-	return until, err
+// unaskedUntil is until when a season is not searched after a search at now that
+// could ask nobody: when the first source can be asked, at the latest after
+// unaskedFor. Its start keeps its place in the household's pace, since every
+// search reads the accounts.
+func (e seasonEnd) unaskedUntil(now time.Time) time.Time {
+	_, held, until := e.answers.Unasked()
+	switch most := now.Add(unaskedFor); {
+	case held && until.IsZero():
+		until = now.Add(unaskedHeld)
+	case !held || until.After(most):
+		until = most
+	}
+	e.auto.notBefore = until
+	return until
 }

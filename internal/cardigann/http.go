@@ -256,6 +256,9 @@ func (s *httpSession) acquireHost(ctx context.Context, target string, chargeHit 
 			}
 		}
 		release, err := s.hosts.Acquire(ctx, target, s.site)
+		if errors.Is(err, newznab.ErrFewRequestsHold) {
+			continue
+		}
 		if err != nil {
 			return nil, err
 		}
