@@ -61,6 +61,8 @@ func TestFileFit(t *testing.T) {
 		{"two versions", episode, []debrid.KeepFile{file("A/" + member), file("B/" + member)}, ""},
 		{"single season", episode, []debrid.KeepFile{file("Signal.E02.mkv")}, "Signal.E02.mkv"},
 		{"duplicate", episode, []debrid.KeepFile{file(member), file(member)}, ""},
+		{"unknown size", episode, []debrid.KeepFile{{Path: member, Selected: true}}, ""},
+		{"unknown size beside it", episode, []debrid.KeepFile{{Path: "Signal.S01E01.mkv", Selected: true}, file(member)}, member},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			release := core.Release{}
@@ -94,6 +96,7 @@ func fixture(t *testing.T) (Sources, keep.Job) {
 	ctx := t.Context()
 	db := store.OpenTest(t)
 	s := keep.NewStore(db, nil)
+	testDBs.Store(s, db)
 	v := must(vault.Open(ctx, vault.Options{Dir: t.TempDir(), DB: db}))
 	k := must(s.Add(ctx, keep.Keep{TitleKey: episode.Key, Profile: "HD"}, keep.Reason{Reason: "owner", Source: "1"}))
 	j := must(s.AddJob(ctx, keep.Job{KeepID: k.ID, Kind: keep.JobAdd}))
@@ -142,7 +145,7 @@ func TestOverlap(t *testing.T) {
 			}}}
 	}
 	c := cluster.NewSolo(cluster.Local{Roles: config.NodeRoles{config.RoleServer}, Identity: cluster.Identity{NodeID: "node"}}, nil)
-	runner.Runner{Store: s.Store, Cluster: c, NewPass: s.LeaderPass}.Run(ctx)
+	runner.Runner{Store: s.Store, Cluster: c, Enabled: func() bool { return true }, NewPass: s.LeaderPass}.Run(ctx)
 	ctx = t.Context()
 	if searches != 1 || lists != 1 || reads != 2 {
 		t.Fatal(searches, lists, reads)
@@ -421,8 +424,10 @@ func TestPickedSource(t *testing.T) {
 	if r := step.Run(ctx, j); r.Verdict != runner.Retry {
 		t.Fatal("invalid pick reused a cached decision")
 	}
-	j.ResumeRelease = Resume{Version: 1, Source: "different", Release: pack.ID}.encode()
-	if r := step.Run(ctx, j); r.Publish != nil || len(r.Attempts) > 0 {
+	other := pickOf(pack)
+	other.Source = "different"
+	j.ResumeRelease = other.encode()
+	if r := step.Run(ctx, j); r.Publish != nil || r.Settle != nil || r.Verdict == runner.Matched {
 		t.Fatal("substituted another source")
 	}
 }

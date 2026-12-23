@@ -71,7 +71,8 @@ func (pass *resolvePass) prepareSearch() passAnswer {
 // tryReadySource answers Auto from a source known to be playable now.
 func (pass *resolvePass) tryReadySource() passAnswer {
 	s := pass.s
-	if !pass.profileChanged && !pass.retryLibrary && !pass.forgotten && pass.pin == nil && pass.showChoice == nil && pass.titleChoice == nil && (!pass.hasExclude || pass.prepared != nil) && !pass.early.disabled && !pass.waitForLocal {
+	if !pass.profileChanged && !pass.retryLibrary && !pass.forgotten && (!pass.hasExclude || pass.prepared != nil) && !pass.early.disabled && !pass.waitForLocal &&
+		autoFastStart(pass.ctx, pass.req, &pass.trace, savedChoices{pin: pass.pin != nil, title: func() bool { return pass.titleChoice != nil }, show: func() bool { return pass.showChoice != nil }}) {
 		if res := s.resolveReadyAuto(pass.ctx, pass.req, pass.search, pass.profile, pass.prepared, pass.library, pass.discovered, &pass.trace); res != nil {
 			if pass.req.Prefer != "" {
 				pass.selector, pass.slotRelease = pass.req.Prefer, res.Release.ID

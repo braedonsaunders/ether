@@ -28,6 +28,10 @@ type Step interface {
 type Runner struct {
 	Store   *keep.Store
 	Cluster cluster.Cluster
+	// Enabled is the owner's switch for Keep as a whole; nil is off. Off, the
+	// leader only settles the adds and removals that are already open. A
+	// change of it is reported to the store like any other (Store.Changed).
+	Enabled func() bool
 	// NewPass creates a step with the leader store and shared inventory.
 	// Long passes refresh it independently of SQL page boundaries.
 	NewPass func(*keep.Store) Step
@@ -50,6 +54,9 @@ const (
 	// in all; then only a wake or the last deadline read runs it again.
 	retryFirst = 30 * time.Second
 	retryLast  = 30 * time.Minute
+	// needsRetry is how soon an idle leader asks again whether an upgrade
+	// has built the columns of the stored warnings.
+	needsRetry = time.Minute
 	retryTries = 7
 )
 
@@ -169,7 +176,8 @@ type verdict struct {
 // counts afresh. So the loop sleeps with no timer while work is due only
 // once the scheduled row retries or store retries are used up.
 func (r Runner) lead(ctx context.Context, wake *signal, removalGeneration func() uint64) {
-	w := worker{store: r.Store, node: r.Cluster.Self().ID, wake: wake, seams: r.seams, rec: r.Reconcile, rs: &reconState{}}
+	w := worker{store: r.Store, node: r.Cluster.Self().ID, wake: wake, seams: r.seams, rec: r.Reconcile, rs: &reconState{}, needs: &needsCheck{},
+		off: func() bool { return r.Enabled == nil || !r.Enabled() }}
 	if r.Cluster.Mode() == cluster.ModePostgres {
 		w.epoch = r.Cluster.Epoch()
 		if w.epoch == 0 {
@@ -298,6 +306,7 @@ func (r Runner) lead(ctx context.Context, wake *signal, removalGeneration func()
 func (w worker) turn(ctx context.Context, started *bool, newPass func() Step) verdict {
 	changed := 0
 	var recovered time.Time
+	observing := w.rec != nil && w.rec.Observe != nil
 	if !*started {
 		// RunAsLeader has joined the last term, including its step.
 		// Release this node's old leases and expired ones, and give work
@@ -313,6 +322,9 @@ func (w worker) turn(ctx context.Context, started *bool, newPass func() Step) ve
 			return verdict{err: err}
 		}
 		*started, changed, recovered = true, n+m, at
+		if observing {
+			w.rec.changed.Store(true) // owed until it succeeds, whatever fails first
+		}
 	} else {
 		// A lease ran out: its worker stopped renewing it.
 		w.seams.note("requeue-expired")
@@ -321,6 +333,33 @@ func (w worker) turn(ctx context.Context, started *bool, newPass func() Step) ve
 			return verdict{err: err}
 		}
 		changed, recovered = n, at
+	}
+	if w.off != nil && w.off() {
+		return w.settleOpen(ctx, recovered)
+	}
+	if err := w.checkNeeds(ctx); err != nil {
+		return verdict{err: err}
+	}
+	if observing && w.rec.changed.Swap(false) {
+		var configured map[string]string
+		if w.rec.Credentials != nil {
+			configured = w.rec.Credentials()
+		}
+		if err := w.store.PrepareAccountReads(ctx, configured); err != nil {
+			w.rec.changed.Store(true)
+			return verdict{err: err}
+		}
+	}
+	flags, evidenceErr := w.store.FlagAccountWaits(ctx, recovered)
+	if errors.Is(evidenceErr, keep.ErrNotLeader) || ctx.Err() != nil {
+		return verdict{err: evidenceErr}
+	}
+	if flags == pageSize && evidenceErr == nil {
+		return verdict{again: true}
+	}
+	observeCtx := ctx
+	if observing {
+		ctx = debrid.WithKeepReadings(ctx, w.store.DatabaseTime, w.remember)
 	}
 	// Reconciliation runs before the walk, which then meets a job it made
 	// due (an adoption, a closed add) in the same turn. Its store errors
@@ -339,7 +378,15 @@ func (w worker) turn(ctx context.Context, started *bool, newPass func() Step) ve
 	if errors.Is(err, keep.ErrNotLeader) || ctx.Err() != nil {
 		return verdict{err: err}
 	}
-	changed += handled
+	if errors.Is(err, errOff) {
+		return verdict{again: true}
+	}
+	if observing {
+		reconErr = errors.Join(reconErr, w.observe(observeCtx))
+	}
+	w.prune(ctx, recovered)
+	changed += handled + flags
+	reconErr = errors.Join(reconErr, evidenceErr)
 	left := err == nil && reconErr == nil && failed > 0
 	err = errors.Join(err, reconErr)
 	if left {
@@ -356,8 +403,15 @@ func (w worker) turn(ctx context.Context, started *bool, newPass func() Step) ve
 	// A failed read of the open adds' deadline fails the turn like a store
 	// error and keeps the deadlines read: the runner still wakes for them.
 	dueRecon := false
+	if readErr == nil && due(&d, d.Flag) && evidenceErr == nil {
+		if flags > 0 || d.Flag.After(recovered) {
+			d.Fell = true
+		} else if err == nil {
+			left, err = true, errLeft
+		}
+	}
 	if w.rec != nil && readErr == nil {
-		dueRecon = more || due(&d, w.rs.next)
+		dueRecon = due(&d, w.rs.next) || more || dueRecon
 		if w.rec.Evidence != nil {
 			w.seams.note("dispatch-deadline")
 			if at, err2 := w.store.EarliestDispatchRead(ctx); err2 != nil {
@@ -369,6 +423,14 @@ func (w worker) turn(ctx context.Context, started *bool, newPass func() Step) ve
 				dueRecon = due(&d, at) || dueRecon
 			}
 		}
+	}
+	if observing && readErr == nil {
+		var at time.Time
+		at, _, _, _, readErr = w.store.NextAccountRead(ctx)
+		dueRecon = due(&d, at) || dueRecon
+	}
+	if readErr == nil && w.needs != nil && w.needs.pending {
+		due(&d, d.Now.Add(needsRetry))
 	}
 	switch {
 	case readErr != nil:
@@ -398,6 +460,107 @@ func (w worker) turn(ctx context.Context, started *bool, newPass func() Step) ve
 	return verdict{d: d, read: true}
 }
 
+// errOff ends a walk in which Keep was switched off. The job that ran then was
+// finished; the others stay due.
+var errOff = errors.New("keep runner: switched off")
+
+// settleOpen is the rest of a turn while Keep is off, after the recovery of
+// leases: it settles the open adds and the removals, and starts no job, search
+// or scheduled reading. An add whose item is known to be on the account waits
+// for its job, and is not read again until Keep is on. With nothing else open
+// there is no deadline, so the leader sleeps until a wake; switching Keep on is
+// one.
+func (w worker) settleOpen(ctx context.Context, recovered time.Time) verdict {
+	w.noJobs = true
+	var r reconciled
+	var err error
+	if w.rec != nil {
+		pass := ctx
+		if w.rec.Observe != nil {
+			pass = debrid.WithKeepReadings(ctx, w.store.DatabaseTime, w.remember)
+		}
+		r, err = w.reconcile(pass)
+		if errors.Is(err, keep.ErrNotLeader) || ctx.Err() != nil {
+			return verdict{err: err}
+		}
+	}
+	w.seams.note("lease-deadlines")
+	d, readErr := w.store.LeaseDeadlines(ctx, recovered)
+	if readErr != nil {
+		return verdict{err: errors.Join(err, readErr)}
+	}
+	again := d.Fell || r.more
+	if w.rec != nil {
+		again = due(&d, w.rs.next) || again
+		if w.rec.Evidence != nil {
+			w.seams.note("dispatch-deadline")
+			at, readErr := w.store.EarliestUnansweredRead(ctx)
+			err = errors.Join(err, readErr)
+			again = due(&d, at) || again
+		}
+	}
+	switch {
+	case err != nil:
+		return verdict{d: d, read: true, err: err}
+	case d.Survived:
+		return verdict{d: d, read: true, left: true, err: errLeft}
+	}
+	return verdict{d: d, read: true, again: again}
+}
+
+// checkNeeds corrects the stored warnings once a term, after a server of an
+// earlier version may have led or written. A later turn goes on where a
+// failure or an unfinished upgrade stopped it; the upgrade wakes nobody, so
+// the turn then sets a deadline of its own (needsRetry).
+func (w worker) checkNeeds(ctx context.Context) error {
+	for w.needs != nil && !w.needs.done {
+		next, done, err := w.store.CheckNeeds(ctx, w.needs.cursor)
+		if errors.Is(err, keep.ErrPending) {
+			w.needs.pending = true
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		*w.needs = needsCheck{cursor: next, done: done}
+	}
+	return nil
+}
+
+// prune walks the history once a day, on turns that run anyway and after
+// their work: pruneSteps short transactions a turn, and the next turn goes
+// on. A term's first walk waits an hour, so a start has nothing extra to do.
+// A failure is reported and tried again on a later turn: the history is
+// never a reason to run or to fail one.
+func (w worker) prune(ctx context.Context, now time.Time) {
+	if w.rs == nil {
+		return
+	}
+	if w.rs.pruneAt.IsZero() {
+		w.rs.pruneAfter, w.rs.pruneAt = -1, now.Add(pruneFirst)
+	}
+	if now.Before(w.rs.pruneAt) {
+		return
+	}
+	for range pruneSteps {
+		w.seams.note("history")
+		next, more, err := w.store.PruneHistory(ctx, w.rs.pruneAfter)
+		if err != nil {
+			report(ctx, err)
+			return
+		}
+		if w.rs.pruneAfter = next; !more {
+			w.rs.pruneAfter, w.rs.pruneAt = -1, now.Add(keep.HistoryPruneEvery)
+			return
+		}
+	}
+}
+
+const (
+	pruneSteps = 20
+	pruneFirst = time.Hour
+)
+
 func report(ctx context.Context, err error) {
 	if err != nil && ctx.Err() == nil && (!errors.Is(err, keep.ErrStale) || errors.Is(err, keep.ErrNotLeader)) {
 		slog.Warn("keep runner", "error", err)
@@ -412,6 +575,19 @@ type worker struct {
 	seams *seams
 	rec   *Reconcile  // nil: no reconciliation
 	rs    *reconState // the term's, with rec
+	off   func() bool // Keep is switched off; nil: never
+	// noJobs is set for a turn that starts no job: it leaves alone the open
+	// adds that only their job can finish.
+	noJobs bool
+	needs  *needsCheck // the term's; nil: no check
+}
+
+// needsCheck is how far a term's one check of the stored warnings
+// (keep.CheckNeeds) has come.
+type needsCheck struct {
+	cursor  string
+	done    bool
+	pending bool // an upgrade has not built the columns yet
 }
 
 // pass visits the jobs due at the database time it returns, from the start
@@ -426,6 +602,9 @@ func (w worker) pass(ctx context.Context, now func() time.Time, newPass func() S
 	var storeErr error
 	handled, failed := 0, 0
 	walked, err := w.store.WalkDueJobs(ctx, pageSize, func(j keep.Job) error {
+		if w.off != nil && w.off() {
+			return errOff
+		}
 		// Watch for invalidation from before the claim, so a change that
 		// lands between the claim and the step is still seen.
 		var invalid <-chan struct{}
@@ -524,6 +703,11 @@ func (w worker) advance(ctx context.Context, j keep.Job, a action, r Result) (ke
 		if !ok {
 			return keep.Job{}, keep.ErrStale
 		}
+		if valid && a == finish {
+			if err := tx.RecordStep(ctx, current, next, r.Search, now); err != nil {
+				return keep.Job{}, err
+			}
+		}
 		if valid && a == finish && r.Publish != nil {
 			if err := r.Publish(ctx, tx, current); err != nil {
 				return keep.Job{}, err
@@ -546,6 +730,10 @@ func (w worker) run(ctx context.Context, j keep.Job, step Step, invalid <-chan s
 	go func() { done <- step.Run(child, input) }()
 	var err error
 	var stalePoll bool
+	// seenPrivate holds, for the whole claim, that the step saw the picked
+	// release private: every result this claim writes carries it, a retry
+	// written in place of a rolled-back one included (resolve stores it).
+	var seenPrivate bool
 	for err == nil {
 		select {
 		case <-ctx.Done():
@@ -566,12 +754,13 @@ func (w worker) run(ctx context.Context, j keep.Job, step Step, invalid <-chan s
 			if r.Release != nil {
 				defer r.Release()
 			}
+			seenPrivate = seenPrivate || r.PickPrivate
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
 			if r.Settle != nil {
 				in := *r.Settle
-				in.Jitter = rand.Float64()
+				in.Jitter, in.Search = rand.Float64(), r.Search
 				_, err = w.store.SettleDispatch(ctx, keep.Settler{Node: w.node, Epoch: w.epoch, Owner: j}, in, Continuation(r))
 			} else {
 				_, err = w.advance(ctx, j, finish, r)
@@ -580,7 +769,7 @@ func (w worker) run(ctx context.Context, j keep.Job, step Step, invalid <-chan s
 				// Publication or settlement rolled back (a settlement's row is
 				// left for a later one). Retry only under the original lease and
 				// epoch so a successor can never be parked by the old worker.
-				_, err = w.advance(ctx, j, finish, Result{Verdict: Retry})
+				_, err = w.advance(ctx, j, finish, Result{Verdict: Retry, PickPrivate: seenPrivate})
 			}
 			return err
 		}
