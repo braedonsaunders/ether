@@ -516,11 +516,13 @@ count) and:
 | `person` | Somebody searched the season just now and may pick a release first |
 | `held` | A torrent that is held may have the episodes and could not be read |
 | `account` | No account takes what was found |
-| `source` | No source can be asked |
+| `source` | No source can be asked. Without `until` there is none for it, and a new one starts it again |
 | `release` | It was searched often enough and nothing was found. A new episode, an edit of the show or a new source starts it again |
-| `sends` | Ten releases were added in a row and none brought a copy. A new episode, a copy or an edit of the show starts it again |
+| `sends` | Ten releases in a row brought no copy. It goes on at `until`, or once there is a new episode, a copy or an edit of the show |
 | `pin` | Pins choose the releases of the episodes that are missing |
 | `no-search` | It cannot be searched as a season: specials, or a show that goes by date |
+| `retry` | It could not be read just now |
+| `elsewhere` | The episodes without a copy are not looked for as a season: somebody searches or picked for them, their copy was lost, or they got another number |
 | `adds-off` | Nothing may be added to an account |
 | `off` | The show adds nothing by itself |
 

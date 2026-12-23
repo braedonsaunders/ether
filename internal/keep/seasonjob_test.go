@@ -332,13 +332,19 @@ func TestSeasonJobEnds(t *testing.T) {
 	says(must(w.s.Job(ctx, j.ID)), EndNothing, time.Time{})
 }
 
+// start makes the season's job that gets p for v.
+func (w *showWorld) start(v Vacancy, p Pick) (j Job, err error) {
+	err = w.s.WithLeaderTx(w.t.Context(), func(tx *sql.Tx) (err error) {
+		j, err = w.s.WithTx(tx).startSeasonJob(w.t.Context(), tx, w.show.ID, v, p)
+		return err
+	})
+	return j, err
+}
+
 // A season's job is made for the vacancy its season saw, and for nothing that
 // came after it.
 func TestStartSeasonJob(t *testing.T) {
 	off := false
-	start := func(w *showWorld, v Vacancy) (Job, error) {
-		return w.s.StartSeasonJob(w.t.Context(), w.show.ID, v, "batch", offered)
-	}
 	for _, tc := range []struct {
 		name    string
 		change  func(w *showWorld)
@@ -370,12 +376,12 @@ func TestStartSeasonJob(t *testing.T) {
 			id := w.find(sxe(1, 1)).ID
 			v := must(w.s.Vacancies(t.Context(), []int64{id}))[id]
 			tc.change(w)
-			j, err := start(w, v)
+			j, err := w.start(v, offered)
 			if tc.started {
-				if check(t, err); j.Kind != JobSeason || j.Status != JobQueued || j.Batch != "batch" || w.s.AddStatus().Presses != 0 && tc.name == "nothing" {
+				if check(t, err); j.Kind != JobSeason || j.Status != JobQueued || w.s.AddStatus().Presses != 0 && tc.name == "nothing" {
 					t.Errorf("job %+v", j)
 				}
-				if _, err := start(w, v); !errors.Is(err, ErrStale) {
+				if _, err := w.start(v, offered); !errors.Is(err, ErrStale) {
 					t.Errorf("a second one: %v", err)
 				}
 			} else if !errors.Is(err, ErrStale) {
@@ -388,14 +394,14 @@ func TestStartSeasonJob(t *testing.T) {
 	id := w.find(sxe(1, 1)).ID
 	v := must(w.s.Vacancies(t.Context(), []int64{id}))[id]
 	for _, p := range []Pick{{}, {Version: 1, Source: "ix", Release: "pack"}} {
-		if _, err := w.s.StartSeasonJob(t.Context(), w.show.ID, v, "", p); !errors.Is(err, ErrInvalidJob) {
+		if _, err := w.start(v, p); !errors.Is(err, ErrInvalidJob) {
 			t.Errorf("%+v: %v", p, err)
 		}
 	}
 	// What another job's record says of its own way is not taken over.
 	used := offered
 	used.Sent, used.End, used.EndUntil = true, EndAccount, 7
-	if j := must(w.s.StartSeasonJob(t.Context(), w.show.ID, v, "", used)); j.ResumeRelease != offered.Encode() {
+	if j := must(w.start(v, used)); j.ResumeRelease != offered.Encode() {
 		t.Errorf("record %s", j.ResumeRelease)
 	}
 	if _, err := w.s.AddJob(t.Context(), Job{KeepID: id, Kind: JobSeason, ResumeRelease: offered.Encode()}); !errors.Is(err, ErrInvalidJob) {

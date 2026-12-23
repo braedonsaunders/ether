@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha1"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -40,13 +41,14 @@ type household struct {
 	sent     []string // releases
 	reads    []string // the torrents whose files were read for others
 	names    map[string]string
+	added    map[int64]bool // the jobs whose send is in sent
 }
 
 func newHousehold(t *testing.T) *household {
 	t.Helper()
 	s, db, clock := newTestStore(t)
 	must(db.ExecContext(t.Context(), pinsTable))
-	h := &household{t: t, s: s, db: db, clock: clock, episode: map[core.RatingKey]core.ListedEpisode{}, adds: true, known: true, names: map[string]string{},
+	h := &household{t: t, s: s, db: db, clock: clock, episode: map[core.RatingKey]core.ListedEpisode{}, adds: true, known: true, names: map[string]string{}, added: map[int64]bool{},
 		offers: func(e core.ListedEpisode) string {
 			return fmt.Sprintf("p%d.%d:2* e%d:2", e.Key.Parent().Parent().TMDB(), e.Season, e.Episode)
 		},
@@ -112,6 +114,10 @@ func (h *household) airs(show int64, season, n int, at time.Time) {
 
 func (h *household) pass(k Keep) {
 	h.t.Helper()
+	check(h.t, h.tryPass(k))
+}
+
+func (h *household) tryPass(k Keep) error {
 	l := core.EpisodeList{Show: k.TitleKey, Listed: true}
 	for _, e := range h.episode {
 		if e.Key.Parent().Parent() == k.TitleKey {
@@ -126,9 +132,10 @@ func (h *household) pass(k Keep) {
 	for done := false; !done; {
 		var err error
 		if _, done, err = h.s.ReconcileShow(h.t.Context(), k.ID, func(context.Context, core.RatingKey) (core.EpisodeList, error) { return l, nil }, 50); err != nil {
-			h.t.Fatal(err)
+			return err
 		}
 	}
+	return nil
 }
 
 // tie binds a keep to the torrent, as its job or a page would.
@@ -179,8 +186,20 @@ func (h *household) bind(ctx context.Context, _ int64, content string, keeps []i
 // jobs has the runner work off the leads. It returns how many there were.
 func (h *household) jobs() (n int) {
 	h.t.Helper()
+	n, err := h.tryJobs()
+	check(h.t, err)
+	return n
+}
+
+// tryJobs is jobs until a write fails. As with the runner a send is written down
+// before it goes out, and is not made again by the same job.
+func (h *household) tryJobs() (n int, err error) {
 	ctx := h.t.Context()
-	for _, j := range must(h.s.DueJobs(ctx, 100)) {
+	due, err := h.s.DueJobs(ctx, 100)
+	if err != nil {
+		return 0, err
+	}
+	for _, j := range due {
 		if j.Kind != JobSeason {
 			continue
 		}
@@ -191,18 +210,35 @@ func (h *household) jobs() (n int) {
 		end := ""
 		if _, _, err := h.s.TorrentHold(ctx, p.Content); errors.Is(err, ErrNotFound) {
 			if end = h.ends(name); end != AttemptUnfit {
-				h.sent = append(h.sent, name)
-				j.Adds++
+				if j.Adds == 0 {
+					j.Adds++
+					if j, err = h.s.UpdateJob(ctx, j); err != nil {
+						return n, err
+					}
+				}
+				if !h.added[j.ID] {
+					h.added[j.ID], h.sent = true, append(h.sent, name)
+				}
 			}
 		}
 		if end == "" && !h.files(name, h.episode[k.TitleKey]) {
 			end = AttemptNoFile
 		}
 		if end == "" {
-			j.Status, j.Outcome = JobDone, JobNone
-			must(h.s.UpdateJob(ctx, j))
-			h.tie(j.KeepID, p.Content)
-			check(h.t, h.s.AskShow(ctx, j.KeepID))
+			// One transaction, as a settlement; the wake after it can be lost.
+			if err := h.s.WithLeaderTx(ctx, func(tx *sql.Tx) error {
+				in := h.s.WithTx(tx)
+				j.Status, j.Outcome = JobDone, JobNone
+				if _, err := in.UpdateJob(ctx, j); err != nil {
+					return err
+				}
+				return h.tieIn(ctx, in, j.KeepID, p.Content)
+			}); err != nil {
+				return n, err
+			}
+			if err := h.s.AskShow(ctx, j.KeepID); err != nil {
+				return n, err
+			}
 			continue
 		}
 		a := Attempt{ReleaseID: p.Release, Content: p.Content, Outcome: end}
@@ -211,9 +247,11 @@ func (h *household) jobs() (n int) {
 		}
 		j.Attempts = append(j.Attempts, a)
 		j.EndSeason(EndOf(a, "", h.clock.db))
-		must(h.s.UpdateJob(ctx, j))
+		if _, err := h.s.UpdateJob(ctx, j); err != nil {
+			return n, err
+		}
 	}
-	return n
+	return n, nil
 }
 
 // work does all that can be done at this time and says how long the seasons wait.
@@ -292,12 +330,9 @@ func TestSeasonsWhole(t *testing.T) {
 // with the show stopped and kept again after it, no release is sent twice while
 // its end counts, and it goes on with the next one, a few times.
 func TestSeasonsEveryEnd(t *testing.T) {
-	for _, end := range []struct {
-		name, end string
-		again     bool // the same release may be sent once its time is over
-	}{
-		{"refused", "refused", false}, {"dead", attemptFailed, false}, {"stalled", attemptStalled, true}, {"never arrived", "not-arrived", false},
-		{"lost", unconfirmedMiss, true}, {"without the lead's file", AttemptNoFile, true}, {"unfit", AttemptUnfit, false},
+	for _, end := range []struct{ name, end string }{
+		{"refused", "refused"}, {"dead", attemptFailed}, {"stalled", attemptStalled}, {"never arrived", "not-arrived"},
+		{"lost", unconfirmedMiss}, {"without the lead's file", AttemptNoFile}, {"unfit", AttemptUnfit},
 	} {
 		for _, then := range []string{"goes on", "new leader", "stopped and kept again"} {
 			t.Run(end.name+", "+then, func(t *testing.T) {
@@ -324,13 +359,14 @@ func TestSeasonsEveryEnd(t *testing.T) {
 						h.term()
 					}
 				}
-				h.days(5, k)
+				h.days(6, k)
 				for i, r := range h.sent {
-					if slices.Contains(h.sent[:i], r) && !(end.end == AttemptNoFile || then == "stopped and kept again") {
+					// Without a file for one episode it is tried for two others.
+					if times := len(slices.DeleteFunc(slices.Clone(h.sent[:i]), func(s string) bool { return s != r })); times > 0 && (end.end != AttemptNoFile || times >= releaseLeads) {
 						t.Errorf("%s was sent again: %v", r, h.sent)
 					}
 				}
-				if len(h.sent) > seasonSends || h.missing() != 0 || !slices.Contains(h.sent, "good") {
+				if len(h.sent) > seasonMisses || h.missing() != 0 || !slices.Contains(h.sent, "good") {
 					t.Errorf("sent %v, %d missing", h.sent, h.missing())
 				}
 			})
@@ -338,9 +374,16 @@ func TestSeasonsEveryEnd(t *testing.T) {
 	}
 }
 
-// Cut before or after any commit, and gone on with by a new leader: the same
-// releases are sent, and the same is there in the end.
+// Cut before or after any commit, of the turn, of a send, of a job's end, and of
+// a stop that deletes the job, and gone on with by a new leader: the same releases
+// are sent, once each, and the same is there in the end.
 func TestSeasonsCutAnywhere(t *testing.T) {
+	for _, stopped := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stopped %t", stopped), func(t *testing.T) { cutAnywhere(t, stopped) })
+	}
+}
+
+func cutAnywhere(t *testing.T, stopped bool) {
 	cut := errors.New("cut")
 	run := func(cutAt int, after bool) (h *household, commits int) {
 		h = newHousehold(t)
@@ -357,77 +400,232 @@ func TestSeasonsCutAnywhere(t *testing.T) {
 			return ""
 		}
 		h.files = func(release string, e core.ListedEpisode) bool { return release != "p" || e.Episode != 5 }
-		h.keep(1, 5)
-		for range 200 {
-			h.s.commit = func(tx *sql.Tx) error {
-				if commits++; commits != cutAt {
-					return tx.Commit()
-				}
-				if after {
-					check(t, tx.Commit())
-				} else {
-					check(t, tx.Rollback())
-				}
-				return cut
+		k := h.keep(1, 5)
+		h.s.commit = func(tx *sql.Tx) error {
+			if commits++; commits != cutAt {
+				return tx.Commit()
 			}
+			if after {
+				check(t, tx.Commit())
+			} else {
+				check(t, tx.Rollback())
+			}
+			return cut
+		}
+		defer func() { h.s.commit = nil }()
+		// went does it until it is through, as whoever does it would.
+		went := func(do func() error) {
+			for {
+				err := do()
+				if err == nil || errors.Is(err, ErrNotFound) {
+					return
+				}
+				if !errors.Is(err, cut) && !strings.Contains(err.Error(), cut.Error()) {
+					t.Fatalf("cut %d: %v", cutAt, err)
+				}
+			}
+		}
+		for range 300 {
 			h.term()
-			did, _, err := h.seasons.Next(t.Context())
-			h.s.commit = nil
+			did, wait, n := false, time.Duration(0), 0
+			var err error
+			if did, wait, err = h.seasons.Next(t.Context()); err == nil && !did {
+				n, err = h.tryJobs()
+			}
 			if err != nil && !errors.Is(err, cut) && !strings.Contains(err.Error(), cut.Error()) {
 				t.Fatalf("cut %d: %v", cutAt, err)
 			}
-			if did || err != nil {
-				continue
+			if stopped && k.ID != 0 && slices.Equal(h.sent, []string{"bad"}) && len(must(h.s.DueJobs(t.Context(), 1))) == 0 {
+				went(func() error { _, err := wishes(h.s).UnkeepShow(t.Context(), keeper, k.TitleKey); return err })
+				went(func() error { return h.tryPass(k) })
+				went(func() (err error) { k, err = wishes(h.s).KeepShow(t.Context(), keeper, k.TitleKey, nil); return err })
+				went(func() error { return h.tryPass(k) })
+				k.ID = 0
 			}
-			if h.jobs() > 0 {
+			if did || err != nil || n > 0 {
 				continue
 			}
 			if h.missing() == 0 {
 				return h, commits
 			}
-			at := h.clock.db.Add(seasonPace)
+			at := h.clock.db.Add(max(wait, seasonPace))
 			h.clock.db, h.clock.t = at, at
 		}
 		return h, commits
 	}
 	want, commits := run(0, false)
-	want.want("not cut", 1, []string{"bad", "p", "e5"}, 1, 0)
-	if commits < 10 {
-		t.Fatalf("only %d commits", commits)
+	if !slices.Equal(want.sent, []string{"bad", "p", "e5"}) || want.missing() != 0 || commits < 12 {
+		t.Fatalf("not cut: sent %v, %d missing, %d commits", want.sent, want.missing(), commits)
 	}
 	for at := 1; at <= commits; at++ {
 		for _, after := range []bool{false, true} {
 			h, _ := run(at, after)
-			if !slices.Equal(h.sent, want.sent) || h.missing() != 0 || len(h.searches) > 2 {
+			if !slices.Equal(h.sent, want.sent) || h.missing() != 0 || len(h.searches) > len(want.searches)+1 {
 				t.Errorf("cut at commit %d (after it: %t): sent %v, %d searches, %d missing", at, after, h.sent, len(h.searches), h.missing())
 			}
 		}
 	}
 }
 
-// A season stops after ten sends, and goes on when an episode comes out.
-func TestSeasonsSendLimit(t *testing.T) {
-	h := newHousehold(t)
-	h.offers = func(core.ListedEpisode) string {
-		var out []string
-		for i := range 30 {
-			out = append(out, fmt.Sprintf("r%d:1*", i))
-		}
-		return strings.Join(out, " ")
-	}
-	h.ends = func(string) string { return "refused" }
-	k := h.keep(1, 3)
-	h.days(2, k)
-	if len(h.sent) != seasonSends || h.waits(1, 1) != SeasonWaitsSends {
-		t.Fatalf("sent %v, waits for %q", h.sent, h.waits(1, 1))
-	}
-	h.airs(1, 1, 4, h.clock.db.Add(time.Hour))
-	h.pass(k)
-	h.days(2, k)
-	if len(h.sent) != 2*seasonSends || h.sent[10] != "r10" {
-		t.Errorf("then sent %v", h.sent)
+// A season stops for a week after ten leads in a row that brought nothing,
+// whatever became of them, and goes on at once when an episode comes out. What
+// was refused is not sent again, however much of it there is.
+func TestSeasonsLeadLimit(t *testing.T) {
+	for _, end := range []string{"refused", AttemptUnfit} {
+		t.Run(end, func(t *testing.T) {
+			h := newHousehold(t)
+			h.offers = func(core.ListedEpisode) string {
+				var out []string
+				for i := range 40 {
+					out = append(out, fmt.Sprintf("r%d:1", i))
+				}
+				return strings.Join(out, " ")
+			}
+			var tried []string
+			h.ends = func(release string) string { tried = append(tried, release); return end }
+			k := h.keep(1, 1)
+			h.days(6, k)
+			if len(tried) != seasonMisses || h.waits(1, 1) != SeasonWaitsSends {
+				t.Fatalf("tried %v, waits for %q", tried, h.waits(1, 1))
+			}
+			h.airs(1, 1, 2, h.clock.db.Add(-time.Hour))
+			h.pass(k)
+			h.days(1, k)
+			if len(tried) != 2*seasonMisses {
+				t.Errorf("one more came out: tried %v", tried)
+			}
+			h.days(13, k)
+			if n := len(tried); n <= 2*seasonMisses || n > 4*seasonMisses || h.waits(1, 1) == "" {
+				t.Errorf("two weeks later: %d tried %v, waits for %q", n, tried, h.waits(1, 1))
+			}
+			if end == "refused" {
+				h.days(30, k)
+				slices.Sort(tried)
+				if n := len(tried); len(slices.Compact(tried)) != n {
+					t.Errorf("sent again: %v", tried)
+				}
+			}
+		})
 	}
 }
+
+// With forty refused releases remembered, a held pack that lacks an episode is
+// read once.
+func TestSeasonsManyRefused(t *testing.T) {
+	h := newHousehold(t)
+	h.offers = func(core.ListedEpisode) string { return "" }
+	k := h.keep(1, 2)
+	var refused []seasonSend
+	for i := range 40 {
+		refused = append(refused, seasonSend{Content: hashOf(i), Refused: true})
+	}
+	must(h.db.ExecContext(t.Context(), `UPDATE keep_seasons SET sends=?`, string(must(json.Marshal(refused)))))
+	h.files = func(_ string, e core.ListedEpisode) bool { return e.Episode == 1 }
+	h.names[hashA] = "mine"
+	h.tie(h.of(1, 1, 1).ID, hashA)
+	h.days(5, k)
+	if len(h.reads) != 1 || len(must(h.s.readSeason(t.Context(), seasonKey{k.TitleKey, 1})).sends) != 40 {
+		t.Errorf("read %v", h.reads)
+	}
+}
+
+// of is the keep of an episode.
+func (h *household) of(show int64, season, n int) Keep {
+	h.t.Helper()
+	return must(h.s.Find(h.t.Context(), core.EpisodeKey(show, season, n), ScopeTitle, AutoSlot))
+}
+
+// A release that was refused is bound once somebody holds it all the same.
+func TestSeasonsRefusedAndHeld(t *testing.T) {
+	h := newHousehold(t)
+	h.offers = func(core.ListedEpisode) string { return "p:2*" }
+	h.ends = func(string) string { return "refused" }
+	k := h.keep(1, 4)
+	h.days(1, k)
+	h.want("refused", 1, []string{"p"}, 0, 4)
+	for content, name := range h.names {
+		if name == "p" {
+			h.tie(h.of(1, 1, 3).ID, content)
+		}
+	}
+	check(t, h.s.AskShow(t.Context(), h.of(1, 1, 3).ID))
+	h.work()
+	h.want("held", 1, []string{"p"}, 1, 0)
+}
+
+// A season that cannot be read is put off, also with a lead that is over, and
+// the others go on.
+func TestSeasonsUnreadable(t *testing.T) {
+	h := newHousehold(t)
+	h.keep(1, 2)
+	h.keep(2, 2)
+	for len(must(h.s.DueJobs(t.Context(), 1))) == 0 {
+		did, _, err := h.seasons.Next(t.Context())
+		if check(t, err); !did {
+			t.Fatal("no lead")
+		}
+	}
+	bad := int64(core.ShowKey(1))
+	if strings.HasPrefix(h.searches[0], "2/") {
+		bad = int64(core.ShowKey(2))
+	}
+	h.ends = func(string) string { return "refused" }
+	h.jobs()
+	h.ends = func(string) string { return "" }
+	must(h.db.ExecContext(t.Context(), `UPDATE keep_titles SET monitor='{' WHERE title_key=?`, bad))
+	failed := 0
+	for range 50 {
+		did, wait, err := h.seasons.Next(t.Context())
+		if err != nil {
+			failed++
+		}
+		if !did && h.jobs() == 0 {
+			if wait <= 0 {
+				t.Fatal("nothing to wait for")
+			}
+			at := h.clock.db.Add(min(wait, seasonPace))
+			h.clock.db, h.clock.t = at, at
+		}
+		if h.missing() == 2 {
+			break
+		}
+	}
+	if failed != 1 || h.missing() != 2 {
+		t.Errorf("%d failures, %d missing", failed, h.missing())
+	}
+}
+
+// What a look decided is not done once the season is not as it was: no job and
+// no search.
+func TestSeasonsChangedBetween(t *testing.T) {
+	h := newHousehold(t)
+	h.keep(1, 3)
+	ctx, season := t.Context(), seasonKey{core.ShowKey(1), 1}
+	for len(h.searches) == 0 {
+		turned(h.seasons.Next(ctx))
+	}
+	st, f, show, err := h.s.lookAtSeason(ctx, season, true)
+	check(t, err)
+	step := nextStep(f)
+	if step.do != stepLead {
+		t.Fatal(step)
+	}
+	must(h.s.askSeason(ctx, season, h.clock.db))
+	if err := h.s.startLead(ctx, show.id, st, step); !errors.Is(err, ErrStale) || len(must(h.s.DueJobs(ctx, 1))) != 0 {
+		t.Errorf("a lead: %v", err)
+	}
+	at := h.clock.db.Add(4 * 24 * time.Hour)
+	h.clock.db, h.clock.t = at, at
+	var missing []MissingEpisode
+	for _, e := range f.missing {
+		missing = append(missing, MissingEpisode{e.TitleKey, e.wait.Out, e.wait.Kept})
+	}
+	if _, err := h.seasons.Search(ctx, season.show, season.season, st.marks, missing); !errors.Is(err, ErrStale) || len(h.searches) != 1 {
+		t.Errorf("a search: %v, %d", err, len(h.searches))
+	}
+}
+
+func turned(did bool, _ time.Duration, err error) bool { return must(did, err) }
 
 // A release that is nothing for three episodes is tried no more, and an episode
 // that no pack has gets its single.
@@ -507,20 +705,20 @@ func TestSeasonsNewSource(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		answer core.SourceAnswer
+		later  core.SourceAnswer // from the fifth day on
 		waits  string
-	}{{"nothing found", core.SourceAnswered, SeasonWaitsRelease}, {"nobody to ask", core.SourceRefused, SeasonWaitsNoSource}} {
+	}{{"nothing found", core.SourceAnswered, core.SourceAnswered, SeasonWaitsRelease}, {"no answer any more", core.SourceAnswered, core.SourceFailed, SeasonWaitsRelease},
+		{"nobody to ask", core.SourceUnused, core.SourceUnused, SeasonWaitsNoSource}} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newHousehold(t)
 			found := h.offers
 			h.offers, h.answer = func(core.ListedEpisode) string { return "" }, tc.answer
 			k := h.keep(1, 3)
-			if tc.waits == SeasonWaitsRelease {
-				h.days(60, k)
-			} else {
-				h.work()
-			}
+			h.days(5, k)
+			h.answer = tc.later
+			h.days(55, k)
 			n := len(h.searches)
-			if h.waits(1, 1) != tc.waits || n == 0 {
+			if h.waits(1, 1) != tc.waits || n == 0 || tc.waits == SeasonWaitsNoSource && n != 1 {
 				t.Fatalf("waits for %q after %d searches", h.waits(1, 1), n)
 			}
 			h.clock.db = h.clock.db.Add(seasonPace)
@@ -536,6 +734,42 @@ func TestSeasonsNewSource(t *testing.T) {
 				t.Errorf("%d more searches, %d missing, waits for %q", len(h.searches)-n, h.missing(), h.waits(1, 1))
 			}
 		})
+	}
+}
+
+// While no source is switched on nothing is searched, and no account is read.
+func TestSeasonsNoSource(t *testing.T) {
+	h := newHousehold(t)
+	on := false
+	h.seasons.Sources = func() bool { return on }
+	k := h.keep(1, 3)
+	h.days(3, k)
+	h.want("none", 0, nil, 0, 3)
+	if h.waits(1, 1) != SeasonWaitsNoSource {
+		t.Errorf("waits for %q", h.waits(1, 1))
+	}
+	on = true
+	h.seasons.SourceAdded()
+	h.work()
+	h.want("one", 1, []string{"p1.1"}, 1, 0)
+}
+
+// A season is searched for the episodes for which that can be done.
+func TestSeasonsSearchable(t *testing.T) {
+	h := newHousehold(t)
+	var asked []int
+	offers := h.offers
+	h.offers = func(e core.ListedEpisode) string { asked = append(asked, e.Episode); return offers(e) }
+	h.seasons.Searchable = func(_ context.Context, key core.RatingKey) (bool, error) {
+		if key == core.EpisodeKey(1, 1, 2) {
+			return false, errors.New("not now")
+		}
+		return key != core.EpisodeKey(1, 1, 1), nil
+	}
+	h.keep(1, 4)
+	h.work()
+	if !slices.Equal(asked, []int{3, 4}) || h.missing() != 0 {
+		t.Errorf("asked for %v, %d missing", asked, h.missing())
 	}
 }
 
@@ -565,7 +799,8 @@ func TestSeasonsFilmFirst(t *testing.T) {
 	}
 }
 
-// Singles of one season do not take every lead while others wait.
+// Singles of one season do not take every lead while others wait: as leads end,
+// the places go round.
 func TestSeasonsShareLeads(t *testing.T) {
 	h := newHousehold(t)
 	h.offers = func(e core.ListedEpisode) string {
@@ -574,34 +809,76 @@ func TestSeasonsShareLeads(t *testing.T) {
 	for n := int64(1); n <= 3; n++ {
 		h.keep(n, 9)
 	}
-	h.ends = func(string) string { t.Fatal("no job is run"); return "" }
-	for range 3 {
+	turns := func() {
 		for did := true; did; {
-			var err error
-			did, _, err = h.seasons.Next(t.Context())
-			check(t, err)
+			did = turned(h.seasons.Next(t.Context()))
 		}
+	}
+	for range 3 { // all are searched, while the first has every lead
+		turns()
 		at := h.clock.db.Add(seasonPace)
 		h.clock.db, h.clock.t = at, at
 	}
-	// The first season that was searched took its leads before the others were:
-	// as they end, the slots go round.
-	h.ends = func(string) string { return "" }
-	h.work()
-	h.sent = nil
-	for range 3 {
-		at := h.clock.db.Add(seasonPace)
-		h.clock.db, h.clock.t = at, at
-		h.work()
+	for h.jobs() > 0 {
+		turns()
 	}
-	if h.missing() != 0 {
-		t.Errorf("%d missing, waits %q %q %q", h.missing(), h.waits(1, 1), h.waits(2, 1), h.waits(3, 1))
+	if len(h.sent) != 27 || h.missing() != 0 {
+		t.Fatalf("sent %v, %d missing", h.sent, h.missing())
+	}
+	for from := 5; from+5 <= 15; from += 5 {
+		of := map[string]int{}
+		for _, r := range h.sent[from : from+5] {
+			show, _, _ := strings.Cut(r, ".")
+			if of[show]++; of[show] > 2 {
+				t.Errorf("%s has too many of %v", show, h.sent[from:from+5])
+			}
+		}
 	}
 }
 
-// Once no account takes anything the household stops sending: one season finds
-// that out, the others wait, until the accounts are changed.
+// Once no account takes anything the household stops sending but for one try in
+// six hours, however long that lasts, and no season stops for good. It goes on
+// when there is room again, at once if the accounts are changed.
 func TestSeasonsNoAccount(t *testing.T) {
+	for _, edited := range []bool{true, false} {
+		t.Run(fmt.Sprintf("edited %t", edited), func(t *testing.T) {
+			h := newHousehold(t)
+			full := true
+			h.ends = func(string) string {
+				if full {
+					return "account-full"
+				}
+				return ""
+			}
+			var shows []Keep
+			for n := int64(1); n <= 10; n++ {
+				shows = append(shows, h.keep(n, 3))
+			}
+			h.days(4, shows...)
+			n := len(h.sent)
+			if n < 5+4 || n > 5+4*4 {
+				t.Errorf("sent %d in four days", n)
+			}
+			for n := int64(1); n <= 10; n++ {
+				if w := h.waits(n, 1); w != SeasonWaitsAccount {
+					t.Errorf("show %d waits for %q", n, w)
+				}
+			}
+			if full = false; edited {
+				h.seasons.AccountsChanged()
+				h.work()
+			} else {
+				h.days(1, shows...)
+			}
+			if len(h.sent) != n+10 || h.missing() != 0 {
+				t.Errorf("then %d, %d missing", len(h.sent)-n, h.missing())
+			}
+		})
+	}
+}
+
+// An account that is not frozen any more is as one that was changed.
+func TestSeasonsThaw(t *testing.T) {
 	h := newHousehold(t)
 	full := true
 	h.ends = func(string) string {
@@ -610,24 +887,15 @@ func TestSeasonsNoAccount(t *testing.T) {
 		}
 		return ""
 	}
-	for n := int64(1); n <= 10; n++ {
-		h.keep(n, 3)
-	}
-	h.days(1)
-	if n := len(h.sent); n < 2 || n > 40 {
-		t.Errorf("sent %d in a day", n)
-	}
-	n := len(h.sent)
-	full = false
-	h.seasons.AccountsChanged()
+	h.keep(1, 3)
+	must(h.db.ExecContext(t.Context(), `INSERT INTO keep_account_freezes(account_fp,frozen_at) VALUES('a',1)`))
 	h.work()
-	if len(h.sent) != n+10 || h.missing() != 0 {
-		var waits []string
-		for n := int64(1); n <= 10; n++ {
-			waits = append(waits, h.waits(n, 1))
-		}
-		t.Errorf("then %d, %d missing, waits %q", len(h.sent)-n, h.missing(), waits)
-	}
+	full = false
+	h.work()
+	h.want("frozen", 1, []string{"p1.1"}, 0, 3)
+	must(h.db.ExecContext(t.Context(), `DELETE FROM keep_account_freezes`))
+	h.work()
+	h.want("thawed", 1, []string{"p1.1", "p1.1"}, 1, 0)
 }
 
 // With adds off a season is bound to what is held, and nothing is searched or
@@ -647,7 +915,7 @@ func TestSeasonsAddsOff(t *testing.T) {
 	}
 	h.adds = true
 	h.work()
-	h.want("on", 1, []string{"p1.1"}, 1, 0)
+	h.want("on", 1, []string{"e4"}, 1, 0)
 }
 
 // While an older server is there nothing is done, and what is due stays so.
@@ -669,6 +937,7 @@ func TestSeasonsOlderServer(t *testing.T) {
 // again.
 func TestSeasonsPersonBetween(t *testing.T) {
 	h := newHousehold(t)
+	h.offers = func(core.ListedEpisode) string { return "p:2*" }
 	k := h.keep(1, 3)
 	for len(must(h.s.DueJobs(t.Context(), 9))) == 0 {
 		did, _, err := h.seasons.Next(t.Context())
@@ -681,7 +950,7 @@ func TestSeasonsPersonBetween(t *testing.T) {
 		must(wishes(h.s).Keep(t.Context(), owner2, core.EpisodeKey(1, 1, n)))
 	}
 	h.work()
-	if len(h.sent) != 1 || h.missing() != 2 {
+	if len(h.sent) != 0 || h.missing() != 3 {
 		t.Errorf("sent %v, %d missing", h.sent, h.missing())
 	}
 	for _, n := range []int{1, 2} {
@@ -690,7 +959,17 @@ func TestSeasonsPersonBetween(t *testing.T) {
 			t.Errorf("episode %d has %+v", n, j)
 		}
 	}
-	_ = k
+	// The first ends badly for the person. What the lead sent is not sent for the
+	// others for a week, for nobody can tell what became of it.
+	must(h.db.ExecContext(t.Context(), `UPDATE keep_jobs SET status='failed',outcome='no-release',adds=1`))
+	h.days(6, k)
+	if len(h.sent) != 0 {
+		t.Errorf("sent again: %v", h.sent)
+	}
+	h.days(3, k)
+	if len(h.sent) != 1 || h.missing() != 0 {
+		t.Errorf("after a week: %v, %d missing", h.sent, h.missing())
+	}
 }
 
 var owner2 = Principal{ID: 2, Owner: true}
@@ -707,6 +986,22 @@ func TestSeasonsFormerLeader(t *testing.T) {
 	}
 	if after := must(h.s.readSeason(t.Context(), seasonKey{core.ShowKey(1), 1})); fmt.Sprint(after) != fmt.Sprint(before) {
 		t.Errorf("%+v, was %+v", after, before)
+	}
+}
+
+// The two lines are read from their indexes, however many seasons rest.
+func TestSeasonLinePlans(t *testing.T) {
+	h := newHousehold(t)
+	tx := must(h.db.BeginTx(t.Context(), nil))
+	for n := range 5000 {
+		must(tx.ExecContext(t.Context(), `INSERT INTO keep_seasons(show_key,season,waits) VALUES(?,1,?)`, n+1, map[bool]string{true: SeasonWaitsLead, false: SeasonWaitsRelease}[n%1000 == 0]))
+	}
+	check(t, tx.Commit())
+	must(h.db.ExecContext(t.Context(), `ANALYZE keep_seasons`))
+	for query, index := range map[string]string{leadLineSQL: "keep_seasons_lead_line", searchLineSQL: "keep_seasons_search_line"} {
+		if plan := explain(t, h.db, query, nil); !strings.Contains(plan, index) {
+			t.Errorf("plan without %s:\n%s", index, plan)
+		}
 	}
 }
 

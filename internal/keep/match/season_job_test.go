@@ -67,7 +67,9 @@ func (w *seasonShow) give(ep int, hash string) keep.Job {
 	w.Helper()
 	id := w.of(ep).ID
 	p, _ := keep.ParsePick(pickOf(packFor(ep, hash)).encode())
-	return must(w.Store.StartSeasonJob(w.Context(), w.show.ID, must(w.Store.Vacancies(w.Context(), []int64{id}))[id], "", p))
+	j := must(w.Store.AddJob(w.Context(), keep.Job{KeepID: id, Kind: keep.JobAdd}))
+	must(dbOf(w.Store).ExecContext(w.Context(), `UPDATE keep_jobs SET kind=?,resume_release=? WHERE id=?`, keep.JobSeason, p.Encode(), j.ID))
+	return must(w.Store.Job(w.Context(), j.ID))
 }
 
 // answers has the account answer adds with outcome. It returns what was sent.

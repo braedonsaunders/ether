@@ -118,24 +118,13 @@ func (s *Store) permittedAdd(ctx context.Context, d Dispatch, kind JobKind) (boo
 	return s.permitted(ctx, j)
 }
 
-// StartSeasonJob makes the season's job that gets p for the vacancy v of show.
-// ErrStale: v is not as it was read any more, or the show does nothing for it by
-// itself. The show is locked first, as for a page (bindPage), so no edit and no
-// stop of it comes in between.
-func (s *Store) StartSeasonJob(ctx context.Context, show int64, v Vacancy, batch string, p Pick) (out Job, err error) {
-	err = s.WithLeaderTx(ctx, func(tx *sql.Tx) (err error) {
-		out, err = s.WithTx(tx).startSeasonJob(ctx, tx, show, v, batch, p)
-		return err
-	})
-	if err == nil {
-		s.wake(ctx)
-	}
-	return out, err
-}
-
-// startSeasonJob is StartSeasonJob in the transaction of a leader who has more to
-// write. The job is due now, and so comes after those that people started.
-func (s *Store) startSeasonJob(ctx context.Context, tx *sql.Tx, show int64, v Vacancy, batch string, p Pick) (Job, error) {
+// startSeasonJob makes the season's job that gets p for the vacancy v of show, in
+// the transaction of a leader who writes it down with the season. ErrStale: v is
+// not as it was read any more, or the show does nothing for it by itself. The
+// show is locked first, as for a page (bindPage), so no edit and no stop of it
+// comes in between. The job is due now, and so comes after those that people
+// started.
+func (s *Store) startSeasonJob(ctx context.Context, tx *sql.Tx, show int64, v Vacancy, p Pick) (Job, error) {
 	p.Sent, p.End, p.EndUntil = false, "", 0
 	sh, err := s.lockShow(ctx, `id=?`, show)
 	if errors.Is(err, ErrNotFound) {
@@ -162,7 +151,7 @@ func (s *Store) startSeasonJob(ctx context.Context, tx *sql.Tx, show int64, v Va
 	if err != nil {
 		return Job{}, err
 	}
-	j := Job{KeepID: v.KeepID, Kind: JobSeason, Batch: batch, ResumeRelease: p.Encode(), RetryAt: at}
+	j := Job{KeepID: v.KeepID, Kind: JobSeason, ResumeRelease: p.Encode(), RetryAt: at}
 	if ok, err := s.permitted(ctx, j); err != nil || !ok {
 		return Job{}, cmp.Or(err, ErrStale)
 	}

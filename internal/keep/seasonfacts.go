@@ -14,22 +14,21 @@ import (
 
 // lookAtSeason reads all that decides about a season, in one state of the
 // database and without a request. The row comes as it is once the leads that are
-// over are settled; writeSeason keeps that. accounts is when the household's
-// accounts were last changed, as far as the leader knows. A show that is not
-// kept, or gets nothing by itself, misses nothing.
-func (s *Store) lookAtSeason(ctx context.Context, season seasonKey, adds bool, accounts time.Time) (st seasonState, f seasonFacts, show showRow, err error) {
+// over are settled; writeSeason keeps that. A show that is not kept, or gets
+// nothing by itself, misses nothing.
+func (s *Store) lookAtSeason(ctx context.Context, season seasonKey, adds bool) (st seasonState, f seasonFacts, show showRow, err error) {
 	err = s.snapshot(ctx, func(in *Store) error {
 		if st, err = in.readSeason(ctx, season); err != nil {
 			return err
 		}
-		f = seasonFacts{adds: adds, accounts: accounts, edited: st.edited}
+		f = seasonFacts{adds: adds, sources: true}
 		if f.now, err = in.DatabaseTime(ctx); err != nil {
 			return err
 		}
 		if err := in.settleLeads(ctx, &st, f.now); err != nil {
 			return err
 		}
-		f.leads, f.tried = st.leads, st.tried
+		f.leads, f.sends = st.leads, st.sends
 		var id int64
 		switch err := in.db.QueryRowContext(ctx, `SELECT id FROM keep_titles WHERE scope='show' AND slot=? AND title_key=?`, AutoSlot, season.show).Scan(&id); {
 		case errors.Is(err, sql.ErrNoRows):
@@ -40,8 +39,12 @@ func (s *Store) lookAtSeason(ctx context.Context, season seasonKey, adds bool, a
 		if show, err = in.readShow(ctx, id); err != nil || !show.kept || show.anew || !show.policy.Auto {
 			return err
 		}
-		if err := in.readMissing(ctx, season, show, &f); err != nil || len(f.missing) == 0 {
+		if err := in.readMissing(ctx, &st, show, &f); err != nil {
 			return err
+		}
+		f.rests = st.rests
+		if len(f.missing) == 0 {
+			return nil
 		}
 		st.newest = time.Time{}
 		for _, e := range f.missing {
@@ -49,44 +52,60 @@ func (s *Store) lookAtSeason(ctx context.Context, season seasonKey, adds bool, a
 				st.newest = e.wait.Out
 			}
 		}
-		if err := in.readSearches(ctx, &st, &f, show); err != nil {
+		if err := in.readSearches(ctx, &st, &f); err != nil {
 			return err
 		}
-		if f.held, err = in.heldPacks(ctx, season, show); err != nil || !adds {
+		if f.held, err = in.heldPacks(ctx, season, show); err != nil {
 			return err
+		}
+		// What was read of one that is not held any more says nothing.
+		st.reads = slices.DeleteFunc(st.reads, func(t seasonRead) bool { return !slices.Contains(f.held, t.Content) })
+		if f.reads = st.reads; !adds {
+			return nil
 		}
 		return in.readOffers(ctx, season, &f)
 	})
 	return st, f, show, err
 }
 
-// settleLeads is settle with the leads' jobs and open adds as they are now.
+// leadSQL is whether the season's job ? is still at work, or an add of it is
+// open. A job that a person took over is the person's.
+const leadSQL = `SELECT EXISTS(SELECT 1 FROM keep_jobs WHERE id=? AND kind='season' AND status IN ('queued','running','waiting')),EXISTS(SELECT 1 FROM keep_dispatches WHERE job_id=?)`
+
+// leadAtWork reports whether a lead is not over yet.
+func (s *Store) leadAtWork(ctx context.Context, l seasonLead) (bool, error) {
+	var active, adding bool
+	err := s.db.QueryRowContext(ctx, leadSQL, l.Job, l.Job).Scan(&active, &adding)
+	return active || adding, err
+}
+
+// settleLeads is settle with the leads' jobs as they are now.
 func (s *Store) settleLeads(ctx context.Context, st *seasonState, now time.Time) error {
-	if len(st.leads) == 0 {
-		return nil
-	}
-	jobs, adding := map[int64]Job{}, map[int64]bool{}
+	over := map[int64]*Job{}
 	for _, l := range st.leads {
-		j, err := s.Job(ctx, l.Job)
-		if err != nil && !errors.Is(err, ErrNotFound) {
+		if on, err := s.leadAtWork(ctx, l); err != nil {
+			return err
+		} else if on {
+			continue
+		}
+		over[l.Job] = nil
+		switch j, err := s.Job(ctx, l.Job); {
+		case err == nil:
+			over[l.Job] = &j
+		case !errors.Is(err, ErrNotFound):
 			return err
 		}
-		if err == nil {
-			jobs[l.Job] = j
-		}
-		var open bool
-		if err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM keep_dispatches WHERE job_id=?)`, l.Job).Scan(&open); err != nil {
-			return err
-		}
-		adding[l.Job] = open
 	}
-	st.settle(jobs, adding, now)
+	st.settle(over, now)
 	return nil
 }
 
 // readMissing reads the episodes of the season that the show misses and gets by
-// itself: in its list and out, wanted, and free to be bound.
-func (s *Store) readMissing(ctx context.Context, season seasonKey, show showRow, f *seasonFacts) error {
+// itself: in its list and out, wanted, and free to be bound. It counts the leads
+// by them (count).
+func (s *Store) readMissing(ctx context.Context, st *seasonState, show showRow, f *seasonFacts) error {
+	var held, all, missing []int64
+	defer func() { st.count(missing, held, all, f.now) }()
 	by := showReason(show.id)
 	var since int64 // the show is kept
 	if err := s.db.QueryRowContext(ctx, `SELECT COALESCE(MIN(created_at),0) FROM keep_reasons WHERE keep_id=?`, show.id).Scan(&since); err != nil {
@@ -99,21 +118,21 @@ func (s *Store) readMissing(ctx context.Context, season seasonKey, show showRow,
 	}
 	of := map[int64]member{}
 	var ids []int64
-	var bound int64
-	if err := s.each(ctx, `SELECT k.id,r.created_at,b.bound_at,m.title_key,m.external_id,m.episode,m.airs_at,m.dated,m.out FROM keep_members m
+	if err := s.each(ctx, `SELECT k.id,r.created_at,CASE WHEN b.hold_id IS NULL THEN 0 ELSE 1 END,m.title_key,m.external_id,m.episode,m.airs_at,m.dated,m.out FROM keep_members m
  JOIN keep_titles k ON k.title_key=m.title_key AND k.scope='title' AND k.slot=? JOIN keep_reasons r ON r.keep_id=k.id AND r.reason=? AND r.source=?
  JOIN keep_bindings b ON b.keep_id=k.id AND b.title_key=k.title_key WHERE m.show_id=? AND m.season=? ORDER BY m.episode,m.title_key`, func(rows *sql.Rows) error {
-		var id, at int64
-		var dated, out int
-		m := member{memberRow: memberRow{season: season.season}}
-		err := rows.Scan(&id, &m.taken, &at, &m.key, &m.id, &m.episode, &m.airsAt, &dated, &out)
+		var id int64
+		var bound, dated, out int
+		m := member{memberRow: memberRow{season: st.season}}
+		err := rows.Scan(&id, &m.taken, &bound, &m.key, &m.id, &m.episode, &m.airsAt, &dated, &out)
 		m.dated, m.out = dated != 0, out != 0
-		bound = max(bound, at)
-		if (Member{AirsAt: fromMS(m.airsAt), Out: m.out}).Aired(f.now) {
+		if all = append(all, int64(m.key)); bound != 0 {
+			held = append(held, int64(m.key))
+		} else if (Member{AirsAt: fromMS(m.airsAt), Out: m.out}).Aired(f.now) {
 			of[id], ids = m, append(ids, id)
 		}
 		return err
-	}, show.slot, by.Reason, by.Source, show.id, season.season); err != nil || len(ids) == 0 {
+	}, show.slot, by.Reason, by.Source, show.id, st.season); err != nil || len(ids) == 0 {
 		return err
 	}
 	vacant, err := s.Vacancies(ctx, ids)
@@ -135,11 +154,14 @@ func (s *Store) readMissing(ctx context.Context, season seasonKey, show showRow,
 	if err != nil {
 		return err
 	}
-	pins, err := s.strictPins(ctx, season.show)
+	pins, err := s.strictPins(ctx, st.show)
 	if err != nil {
 		return err
 	}
-	f.since = fromMS(max(bound, ms(f.edited)))
+	off, err := s.putOff(ctx, ids, f.now)
+	if err != nil {
+		return err
+	}
 	for _, id := range ids {
 		if !slices.Contains(its, id) || slices.Contains(not, id) {
 			continue
@@ -150,15 +172,31 @@ func (s *Store) readMissing(ctx context.Context, season seasonKey, show showRow,
 		out := fromMS(m.taken)
 		if m.dated && !fromMS(m.airsAt).After(f.now) {
 			out = fromMS(m.airsAt)
-			if out.After(f.since) {
-				f.since = out
-			}
 		} else if out.Before(kept.Add(showLookEvery)) {
 			out = kept
 		}
-		f.missing = append(f.missing, missingEpisode{Vacancy: vacant[id], number: m.episode, wait: SeasonWait{Out: out, Kept: kept}, pinned: slices.Contains(pins, m.key)})
+		f.missing = append(f.missing, missingEpisode{Vacancy: vacant[id], number: m.episode, wait: SeasonWait{Out: out, Kept: kept}, pinned: slices.Contains(pins, m.key), off: off[id]})
+		missing = append(missing, int64(m.key))
 	}
 	return nil
+}
+
+// putOff are those of keeps whose last season's job ended lately for a reason of
+// their own (EndNothing), and until when they get no other.
+func (s *Store) putOff(ctx context.Context, keeps []int64, now time.Time) (map[int64]time.Time, error) {
+	off := map[int64]time.Time{}
+	return off, inChunks(keeps, func(in string, args []any) error {
+		return s.each(ctx, `SELECT keep_id,kind,status,reason,resume_release,updated_at FROM keep_jobs WHERE kind='season' AND updated_at>? AND keep_id`+in+` ORDER BY id`, func(rows *sql.Rows) error {
+			var j Job
+			var at int64
+			err := rows.Scan(&j.KeepID, &j.Kind, &j.Status, &j.Reason, &j.ResumeRelease, &at)
+			delete(off, j.KeepID)
+			if what, _ := j.SeasonEnd(); what == EndNothing && (j.Status == JobFailed || j.Status == JobCancelled) && at <= ms(now) {
+				off[j.KeepID] = fromMS(at).Add(HeldFor)
+			}
+			return err
+		}, append([]any{ms(now.Add(-HeldFor))}, args...)...)
+	})
 }
 
 // strictPins are the titles whose release a strict pin chooses.
@@ -176,7 +214,7 @@ func (s *Store) strictPins(ctx context.Context, show core.RatingKey) (keys []cor
 // due, and until when it is a person's. An episode that lost its counts with its
 // keep, because the show was stopped and kept again, was part of the season's
 // last search all the same if it was out by then.
-func (s *Store) readSearches(ctx context.Context, st *seasonState, f *seasonFacts, show showRow) error {
+func (s *Store) readSearches(ctx context.Context, st *seasonState, f *seasonFacts) error {
 	if ok, err := s.applied(ctx, "keep", seasonStep, seasonAutoStep); err != nil || !ok {
 		return err
 	}
@@ -208,16 +246,19 @@ func (s *Store) readSearches(ctx context.Context, st *seasonState, f *seasonFact
 	return nil
 }
 
+// maxHeld is how many of the show's torrents a season looks into.
+const maxHeld = 30
+
 // heldPacks are the torrents the show's episodes are bound to that can have
-// others of the season, by their names, the last one first. One that somebody
-// picked for a title alone is not among them.
+// others of the season, by their names, the newest maxHeld of them, the last one
+// first. One that somebody picked for a title alone is not among them.
 func (s *Store) heldPacks(ctx context.Context, season seasonKey, show showRow) (contents []string, err error) {
 	by := showReason(show.id)
 	err = s.each(ctx, `SELECT content_key,name FROM keep_holds h WHERE id IN (SELECT b.hold_id FROM keep_reasons r JOIN keep_bindings b ON b.keep_id=r.keep_id
  WHERE r.reason='monitor' AND r.source=? AND b.bound_by<>?) AND protocol=? AND vault_key<>'' AND EXISTS(SELECT 1 FROM keep_routes WHERE hold_id=h.id AND status=?) ORDER BY id DESC`, func(rows *sql.Rows) error {
 		var content, name string
 		err := rows.Scan(&content, &name)
-		if in := releaseparse.Parse(name).Seasons; severalEpisodes(name) && (len(in) == 0 || slices.Contains(in, season.season)) {
+		if in := releaseparse.Parse(name).Seasons; len(contents) < maxHeld && SeveralEpisodes(name) && (len(in) == 0 || slices.Contains(in, season.season)) {
 			contents = append(contents, content)
 		}
 		return err

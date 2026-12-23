@@ -47,11 +47,20 @@ func TestSeasonProgress(t *testing.T) {
 	if got := told(1); !strings.HasPrefix(got, "1: 0 of 3 adding, 2: 0 of 2") {
 		t.Errorf("with a lead: %s", got)
 	}
+	must(h.db.ExecContext(t.Context(), `UPDATE keep_jobs SET status='cancelled'`))
+	if got := told(1); !strings.HasPrefix(got, "1: 0 of 3 queued") {
+		t.Errorf("with a lead that is over: %s", got)
+	}
+	must(h.db.ExecContext(t.Context(), `UPDATE keep_jobs SET status='queued'`))
 	h.work()
 	h.clock.db = h.clock.db.Add(seasonPace)
 	h.work()
 	if got := told(1); !strings.HasPrefix(got, "1: 2 of 3 due 7") || !strings.Contains(got, "2: 0 of 2 due 7") {
 		t.Errorf("done: %s", got)
+	}
+	must(wishes(h.s).Keep(t.Context(), owner2, core.EpisodeKey(1, 1, 3)))
+	if got := told(1); !strings.HasPrefix(got, "1: 2 of 3 elsewhere, ") {
+		t.Errorf("a person's job: %s", got)
 	}
 	off := false
 	must(wishes(h.s).EditShow(t.Context(), keeper, k.ID, must(h.s.Get(t.Context(), k.ID)).Revision, ShowEdit{Auto: &off}))

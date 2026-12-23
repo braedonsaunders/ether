@@ -201,7 +201,7 @@ func (p *pass) heldPack(ctx context.Context, show core.RatingKey, content string
 		return r, "", err
 	case picked:
 		return r, keep.FilledSkipped, nil // for its title alone
-	case !severalEpisodes(h.Name):
+	case !keep.SeveralEpisodes(h.Name):
 		return r, keep.FilledUseless, nil
 	}
 	episodes, err := p.Episodes(ctx, show)

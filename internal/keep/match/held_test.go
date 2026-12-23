@@ -584,7 +584,7 @@ func TestSeveralEpisodes(t *testing.T) {
 		"Signal.S01.1080p": true, "Signal.S01E01-E03.1080p": true, "Signal.S01E02.1080p": false,
 		"[Sub] Signal - 07 [1080p]": false, "[Sub] Signal - 1071 [1080p]": false, "[Sub] Signal (01-12) [1080p]": true, "Signal.Complete.1080p": true,
 	} {
-		if severalEpisodes(name) != want {
+		if keep.SeveralEpisodes(name) != want {
 			t.Errorf("%s: %v", name, !want)
 		}
 	}

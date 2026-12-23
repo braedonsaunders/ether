@@ -144,6 +144,14 @@ func (p showPlan) lists(sh showRow) bool {
 	return p.by != "" && p.by != sh.by || len(p.rows)+len(p.drops)+len(p.said) > 0
 }
 
+// renumbers reports whether some number is another episode's now.
+func (p showPlan) renumbers(sh showRow, stored map[core.RatingKey]memberRow) bool {
+	return sh.by != "" && p.by != sh.by || slices.ContainsFunc(p.rows, func(r memberRow) bool {
+		was := stored[r.key].id
+		return was != "" && r.id != was
+	})
+}
+
 // planShow is the one rule for what a show keeps and lets go. Without a list
 // (the catalogue has none of the show, or has another one there) only a stop
 // changes anything: everything else is asked of today's episodes.
@@ -424,7 +432,12 @@ func (s *Store) reconcileShow(ctx context.Context, id int64, read *showRow, epis
 		return err
 	}
 	if p.lists(sh) {
-		if err := run(func(st *Store) (bool, error) { return true, st.writeList(ctx, sh, p) }); err != nil {
+		if err := run(func(st *Store) (bool, error) {
+			if err := st.writeList(ctx, sh, p); err != nil || !p.renumbers(sh, stored) {
+				return true, err
+			}
+			return true, st.startOver(ctx, sh.key, now, false)
+		}); err != nil {
 			return used, false, err
 		}
 		sh.looks++ // as writeList did: a look somebody asked for is one more

@@ -58,19 +58,19 @@ func newTurnWorld(t *testing.T, seasons ...int) *turnWorld {
 
 func (w *turnWorld) look(season int) (seasonState, seasonFacts) {
 	w.t.Helper()
-	st, f, _, err := w.s.lookAtSeason(w.t.Context(), seasonKey{w.show.TitleKey, season}, true, time.Time{})
+	st, f, _, err := w.s.lookAtSeason(w.t.Context(), seasonKey{w.show.TitleKey, season}, true)
 	check(w.t, err)
 	return st, f
 }
 
 func (w *turnWorld) search(season int) {
 	w.t.Helper()
-	_, f := w.look(season)
+	st, f := w.look(season)
 	var missing []MissingEpisode
 	for _, e := range f.missing {
 		missing = append(missing, MissingEpisode{e.TitleKey, e.wait.Out, e.wait.Kept})
 	}
-	must(w.svc.SearchSeasonAuto(w.t.Context(), w.show.TitleKey, season, missing))
+	must(w.svc.SearchSeasonAuto(w.t.Context(), w.show.TitleKey, season, st.marks, missing))
 }
 
 func numbers(f seasonFacts) (out []int) {
@@ -142,9 +142,6 @@ func TestSeasonOut(t *testing.T) {
 	if got := due(); !slices.Equal(got, []string{"1 0s", "2 0s", "3 240h0m0s", "4 264h0m0s"}) {
 		t.Error(got)
 	}
-	if _, f := w.look(1); !f.since.Equal(kept.Add(9 * day)) {
-		t.Errorf("sends count from %s", f.since)
-	}
 }
 
 // The turn goes by the stored list with what a job needs, longer than a person
@@ -204,7 +201,7 @@ func TestSeasonOffers(t *testing.T) {
 func (w *turnWorld) usable(f seasonFacts) bool {
 	w.t.Helper()
 	e := f.missing[1]
-	_, err := w.s.StartSeasonJob(w.t.Context(), w.show.ID, e.Vacancy, "", e.offers[1].pick)
+	_, err := w.start(e.Vacancy, e.offers[1].pick)
 	check(w.t, err)
 	w.exec(`DELETE FROM keep_jobs`)
 	return err == nil
@@ -233,7 +230,7 @@ func TestSeasonKeptAgain(t *testing.T) {
 	if !st.searched.Equal(w.clock.db) {
 		t.Fatalf("searched %s", st.searched)
 	}
-	check(t, w.s.writeSeason(t.Context(), st))
+	must(w.s.writeSeason(t.Context(), st))
 	searched := w.clock.db
 	w.clock.db = w.clock.db.Add(time.Hour)
 	w.clock.t = w.clock.db

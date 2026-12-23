@@ -53,7 +53,17 @@ func (f *autoFixture) sources(n *seasonFixture) {
 
 func (f *autoFixture) auto(numbers ...int) SeasonSearch {
 	f.Helper()
-	return must(f.svc.SearchSeasonAuto(f.Context(), core.ShowKey(5), 1, missingEps(numbers...)))
+	return must(searchAuto(f.Context(), f.svc, 1, missingEps(numbers...)))
+}
+
+// seenNow has a season of the show be as a look sees it now.
+func seenNow(ctx context.Context, s *Store, season int) int64 {
+	must(s.db.ExecContext(ctx, `INSERT INTO keep_seasons(show_key,season) VALUES(?,?) ON CONFLICT DO NOTHING`, core.ShowKey(5), season))
+	return must(s.readSeason(ctx, seasonKey{core.ShowKey(5), season})).marks
+}
+
+func searchAuto(ctx context.Context, svc Service, season int, missing []MissingEpisode) (SeasonSearch, error) {
+	return svc.SearchSeasonAuto(ctx, core.ShowKey(5), season, seenNow(ctx, svc.Store, season), missing)
 }
 
 // missingEps are episodes that were out when they were kept, at the epoch.
@@ -246,7 +256,7 @@ func TestSeasonAutoOutcomes(t *testing.T) {
 			if tc.outcome == SeasonUnasked {
 				tries = 0
 			}
-			if w := f.wait(1); w.Searches != tc.searches || w.Tries != tries || w.Unasked.Equal(testEpoch.Add(unaskedFor)) != (tc.outcome == SeasonUnasked) {
+			if w := f.wait(1); w.Searches != tc.searches || w.Tries != tries || w.NoSource != (tc.name == "no source") || w.Unasked.Equal(testEpoch.Add(unaskedFor)) != (tc.outcome == SeasonUnasked && !w.NoSource) {
 				t.Errorf("counted %+v", w)
 			}
 			if l := f.read(1); l.Search != tc.state {
@@ -349,7 +359,7 @@ func TestSeasonAutoDue(t *testing.T) {
 		}
 	}
 	f.clock.db = f.clock.db.Add(seasonPace)
-	if _, err := f.svc.SearchSeasonAuto(t.Context(), core.ShowKey(5), 1, missingEps(4)); !errors.Is(err, ErrNotFound) {
+	if _, err := searchAuto(t.Context(), f.svc, 1, missingEps(4)); !errors.Is(err, ErrNotFound) {
 		t.Errorf("one nobody keeps: %v", err)
 	}
 	count(2, 0, 7)
@@ -430,7 +440,7 @@ func TestSeasonAutoHeldBack(t *testing.T) {
 		{"one for another season", func(f *autoFixture) {
 			next := core.EpisodeKey(5, 2, 1)
 			must(f.svc.Keep(f.Context(), Principal{Owner: true, ID: 1}, next))
-			must(f.svc.SearchSeasonAuto(f.Context(), core.ShowKey(5), 2, []MissingEpisode{{next, testEpoch.AddDate(-1, 0, 0), testEpoch}}))
+			must(searchAuto(f.Context(), f.svc, 2, []MissingEpisode{{next, testEpoch.AddDate(-1, 0, 0), testEpoch}}))
 		}, seasonPace},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -463,7 +473,7 @@ func (f *autoFixture) readAny(n int) SeasonCandidates {
 // crashAuto leaves a search in the background as a server does that stops in it.
 func (f *autoFixture) crashAuto() {
 	f.Helper()
-	if _, reserved, err := f.s.startSeason(f.Context(), seasonKey{core.ShowKey(5), 1}, "gone in the background", nil, nil, &automaticStart{missing: missingEps(1)}); err != nil || !reserved {
+	if _, reserved, err := f.s.startSeason(f.Context(), seasonKey{core.ShowKey(5), 1}, "gone in the background", nil, nil, &automaticStart{missing: missingEps(1), seen: seenNow(f.Context(), f.s, 1)}); err != nil || !reserved {
 		f.Fatal(reserved, err)
 	}
 }
@@ -605,7 +615,7 @@ func TestSeasonAutoDuringPress(t *testing.T) {
 	other := f.node()
 	f.before = func() {
 		for name, svc := range map[string]Service{"same": f.svc, "another": other.svc} {
-			got, err := svc.SearchSeasonAuto(t.Context(), core.ShowKey(5), 1, missingEps(1))
+			got, err := searchAuto(t.Context(), svc, 1, missingEps(1))
 			if err != nil || got.Started || !got.NotBefore.Equal(testEpoch.Add(seasonRest)) {
 				t.Errorf("%s server: %+v, %v", name, got, err)
 			}
@@ -624,7 +634,7 @@ func TestSeasonAutoRefused(t *testing.T) {
 	f := newAutoFixture(t)
 	led := f.svc
 	led.Store = f.s.AsLeader("gone", 7)
-	_, err := led.SearchSeasonAuto(t.Context(), core.ShowKey(5), 1, missingEps(1))
+	_, err := searchAuto(t.Context(), led, 1, missingEps(1))
 	var rows int
 	check(t, f.db.QueryRowContext(t.Context(), `SELECT COUNT(*) FROM keep_season_searches`).Scan(&rows))
 	if !errors.Is(err, ErrNotLeader) || f.searched.Load() != 0 || rows != 0 {
@@ -640,7 +650,7 @@ func TestSeasonAutoRefused(t *testing.T) {
 	old.service(old.s)
 	old.review = old.packAndSingles
 	old.keep(1)
-	if _, err := old.svc.SearchSeasonAuto(ctx, core.ShowKey(5), 1, missingEps(1)); !errors.Is(err, ErrPending) {
+	if _, err := old.svc.SearchSeasonAuto(ctx, core.ShowKey(5), 1, 0, missingEps(1)); !errors.Is(err, ErrPending) {
 		t.Errorf("before the step: %v", err)
 	}
 	if l := old.press(1); l.State != CandidatesReady || l.NextSearchAt.IsZero() {
@@ -657,7 +667,7 @@ func TestSeasonAutoRefused(t *testing.T) {
 	old.s = old.clock.store(db)
 	old.service(old.s)
 	old.clock.db = testEpoch.Add(2 * seasonRest)
-	if got := must(old.svc.SearchSeasonAuto(ctx, core.ShowKey(5), 1, missingEps(1))); got.Started || !got.NotBefore.Equal(testEpoch.Add(candidateWindow)) {
+	if got := must(searchAuto(ctx, old.svc, 1, missingEps(1))); got.Started || !got.NotBefore.Equal(testEpoch.Add(candidateWindow)) {
 		t.Errorf("after the step: %+v", got)
 	}
 }
@@ -726,7 +736,7 @@ func TestSeasonPressAndAutoAtTheLock(t *testing.T) {
 			}
 			background := func() {
 				defer close(autoDone)
-				searched, autoErr = auto.svc.SearchSeasonAuto(ctx, core.ShowKey(5), 1, missingEps(1, 2))
+				searched, autoErr = searchAuto(ctx, auto.svc, 1, missingEps(1, 2))
 			}
 
 			blocker := must(f.db.BeginTx(ctx, nil))
@@ -778,5 +788,20 @@ func TestSeasonPressAndAutoAtTheLock(t *testing.T) {
 				t.Errorf("counted %+v", w)
 			}
 		})
+	}
+}
+
+// Searched often enough is the same for a wait and for a row.
+func TestSeasonSpent(t *testing.T) {
+	f := newAutoFixture(t)
+	for searches := range maxSeasonSearches + 2 {
+		for tries := range maxSeasonTries + 2 {
+			var row bool
+			check(t, f.db.QueryRowContext(t.Context(), `SELECT CASE WHEN `+spentSQL+` THEN 1 ELSE 0 END FROM (SELECT CAST(? AS BIGINT) AS searches,CAST(? AS BIGINT) AS tries) w`, searches, tries).Scan(&row))
+			w := SeasonWait{Out: testEpoch, Kept: testEpoch, Searches: searches, Tries: tries}
+			if _, more := w.Next(); row != w.spent() || more == row {
+				t.Errorf("%d searches, %d tries: %t in the row, %t, another one %t", searches, tries, row, w.spent(), more)
+			}
+		}
 	}
 }

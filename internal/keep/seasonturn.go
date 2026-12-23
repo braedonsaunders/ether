@@ -1,7 +1,6 @@
 package keep
 
 import (
-	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -25,18 +24,23 @@ import (
 // keeps the show, so that one that is stopped and kept again neither gets the
 // same release twice nor is searched at once again.
 //
-// The leader alone writes it (writeSeason), but for the request to look at a
-// season (askSeason, askMissing, AskShow) and an edit (startOver), which count
-// marks, so that one made during a look is not lost.
+// marks is the season's version. Everything that a look goes by and that somebody
+// else changes raises it (askSeason, askWhere, askMissing): an edit of the show, a
+// stop, a new order, a person's search, other accounts, a new source. What a look
+// decided holds only while it is the same: a lead, the start of a search and what
+// is written down ask for it with the row locked (writeSeason, sameSeason). If it
+// is not, nothing is done, and the season is looked at again.
 const seasonTurnStep = 41
 
 func init() {
 	// look_at is when to look, NULL while the season rests until something
 	// changes, or is in line for a lead or a search; waits is what it waits for
-	// (SeasonWaits*). leads and tried are
-	// seasonLead and seasonTried, '' for none. edited_at is when a person last
-	// changed what the show wants, searched_at when a search of the season that a source answered
-	// last ended, seen_at when a pass last found the show kept, newest_at when the
+	// (SeasonWaits*). leads, sends and reads are seasonLead, seasonSend and
+	// seasonRead, '' for none, known the titles that a look found missing and
+	// that had no copy since. misses is how many leads in a row brought no copy,
+	// rests_until until when there is none because those were too many.
+	// searched_at is when a search of the season that a source answered last
+	// ended, seen_at when a pass last found the show kept, newest_at when the
 	// newest of its missing episodes came out.
 	store.Register("keep", seasonTurnStep, `
 CREATE TABLE keep_seasons(
@@ -46,8 +50,11 @@ CREATE TABLE keep_seasons(
  marks INTEGER NOT NULL DEFAULT 0,
  waits TEXT NOT NULL DEFAULT '',
  leads TEXT NOT NULL DEFAULT '',
- tried TEXT NOT NULL DEFAULT '',
- edited_at BIGINT NOT NULL DEFAULT 0,
+ sends TEXT NOT NULL DEFAULT '',
+ reads TEXT NOT NULL DEFAULT '',
+ known TEXT NOT NULL DEFAULT '',
+ misses INTEGER NOT NULL DEFAULT 0,
+ rests_until BIGINT NOT NULL DEFAULT 0,
  searched_at BIGINT NOT NULL DEFAULT 0,
  seen_at BIGINT NOT NULL DEFAULT 0,
  newest_at BIGINT NOT NULL DEFAULT 0,
@@ -55,6 +62,8 @@ CREATE TABLE keep_seasons(
 );
 CREATE INDEX keep_seasons_look ON keep_seasons(look_at,show_key,season) WHERE look_at IS NOT NULL;
 CREATE INDEX keep_seasons_leads ON keep_seasons(show_key,season) WHERE leads<>'';
+CREATE INDEX keep_seasons_lead_line ON keep_seasons(newest_at,show_key,season) WHERE waits='lead';
+CREATE INDEX keep_seasons_search_line ON keep_seasons(newest_at,show_key,season) WHERE waits='search';
 `)
 }
 
@@ -66,35 +75,49 @@ type seasonLead struct {
 	Job     int64   `json:"job"`
 	Content string  `json:"content"`
 	Keeps   []int64 `json:"keeps"` // it was chosen for, its own among them
-	Made    int64   `json:"made"`
 }
 
-// seasonTried is what is known of a release for the season. The one with an empty
-// Content is of no release: it has the episodes that are put off (Off).
-type seasonTried struct {
-	Content string    `json:"content,omitempty"`
-	End     SeasonEnd `json:"end,omitempty"` // of its last lead; EndRelease: not again for the season
-	Until   int64     `json:"until,omitempty"`
-	// At is when this was last written. An edit of the show and time end what
-	// Keeps, Ends, Unclear and Again say (seasonFacts.counts).
-	At int64 `json:"at"`
-	// Accounts: until then no account takes any release, so no other lead is
-	// made for the season either.
-	Accounts bool    `json:"accounts,omitempty"`
-	Sent     []int64 `json:"sent,omitempty"`  // when its leads that sent it were made
-	Ends     int     `json:"ends,omitempty"`  // of leads that found it nothing for their episode
-	Keeps    []int64 `json:"keeps,omitempty"` // it is nothing for these
-	// Of a torrent that is held: how many readings in a row could not tell what
-	// is in it, and until when it is not read again.
-	Unclear int   `json:"unclear,omitempty"`
-	Again   int64 `json:"again,omitempty"`
-	// Off are keeps whose lead ended for a reason of their own, and until when
-	// they get no other.
-	Off map[int64]int64 `json:"off,omitempty"`
+// seasonSend is what the leads of a release say against another one of it. It
+// says nothing of a torrent that is held.
+type seasonSend struct {
+	Content string `json:"content"`
+	Refused bool   `json:"refused,omitempty"` // or dead: not again for the season
+	// Until: no lead before. Account says that this is an account's answer, and
+	// so over when the accounts are changed; else nobody can tell what became of
+	// a send.
+	Until   int64 `json:"until,omitempty"`
+	Account bool  `json:"account,omitempty"`
+	// Keeps are those whose lead found it nothing for them, which counts until
+	// KeepsUntil. After releaseLeads of them it is nothing for anybody.
+	Keeps      []int64 `json:"keeps,omitempty"`
+	KeepsUntil int64   `json:"keepsUntil,omitempty"`
 }
 
-// maxTried bounds what is remembered of a season's releases.
-const maxTried = 30
+// says reports whether t still rules something out.
+func (t seasonSend) says(now time.Time) bool {
+	return t.Refused || t.Until > ms(now) || t.KeepsUntil > ms(now)
+}
+
+// bars reports whether a lead for keep is ruled out, but for Until.
+func (t seasonSend) bars(keep int64, now time.Time) bool {
+	return t.Refused || t.KeepsUntil > ms(now) && (len(t.Keeps) >= releaseLeads || slices.Contains(t.Keeps, keep))
+}
+
+// seasonRead is what the last reading of a torrent that is held said.
+type seasonRead struct {
+	Content string  `json:"content"`
+	Useless bool    `json:"useless,omitempty"` // for anybody
+	Keeps   []int64 `json:"keeps,omitempty"`   // it has nothing for these
+	// Unclear is how many readings in a row could not tell what is in it.
+	Unclear int `json:"unclear,omitempty"`
+	// Until is how long that counts. After an unclear one it is not read before.
+	Until int64 `json:"until"`
+}
+
+// lacks reports whether the torrent is known to have nothing for keep.
+func (t seasonRead) lacks(keep int64, now time.Time) bool {
+	return t.Until > ms(now) && (t.Useless || slices.Contains(t.Keeps, keep))
+}
 
 // seasonState is a season's row.
 type seasonState struct {
@@ -103,30 +126,40 @@ type seasonState struct {
 	marks    int64
 	waits    string
 	leads    []seasonLead
-	tried    []seasonTried
-	edited   time.Time
+	sends    []seasonSend
+	reads    []seasonRead
+	known    []int64
+	misses   int
+	rests    time.Time
 	searched time.Time
 	newest   time.Time
+
+	// Of the leads that are over just now: one says that no account takes
+	// anything, or one has its copy.
+	full, took bool
 }
 
-const seasonColumns = `show_key,season,COALESCE(look_at,0),marks,waits,leads,tried,edited_at,searched_at,newest_at`
+const seasonColumns = `show_key,season,COALESCE(look_at,0),marks,waits,leads,sends,reads,known,misses,rests_until,searched_at,newest_at`
 
 func scanSeason(row interface{ Scan(...any) error }) (seasonState, error) {
 	var st seasonState
-	var look, edited, searched, newest int64
-	var leads, tried string
-	err := row.Scan(&st.show, &st.season, &look, &st.marks, &st.waits, &leads, &tried, &edited, &searched, &newest)
+	var look, rests, searched, newest int64
+	var leads, sends, reads, known string
+	err := row.Scan(&st.show, &st.season, &look, &st.marks, &st.waits, &leads, &sends, &reads, &known, &st.misses, &rests, &searched, &newest)
 	if errors.Is(err, sql.ErrNoRows) {
 		return st, ErrNotFound
 	}
-	st.lookAt, st.edited, st.searched, st.newest = fromMS(look), fromMS(edited), fromMS(searched), fromMS(newest)
-	if err == nil {
-		// What cannot be read says nothing.
-		if json.Unmarshal([]byte(cmp.Or(leads, "[]")), &st.leads) != nil || json.Unmarshal([]byte(cmp.Or(tried, "[]")), &st.tried) != nil {
-			st.leads, st.tried = nil, nil
-		}
-	}
+	st.lookAt, st.rests, st.searched, st.newest = fromMS(look), fromMS(rests), fromMS(searched), fromMS(newest)
+	st.leads, st.sends, st.reads, st.known = listOf[seasonLead](leads), listOf[seasonSend](sends), listOf[seasonRead](reads), listOf[int64](known)
 	return st, err
+}
+
+// listOf reads a stored list; what cannot be read says nothing.
+func listOf[T any](raw string) (out []T) {
+	if raw == "" || json.Unmarshal([]byte(raw), &out) != nil {
+		return nil
+	}
+	return out
 }
 
 // readSeason reads a season's row; ErrNotFound without one.
@@ -135,46 +168,34 @@ func (s *Store) readSeason(ctx context.Context, season seasonKey) (seasonState, 
 }
 
 // writeSeason writes a season's row as a look leaves it, in a transaction of the
-// leader. If somebody asked for another look since it was read, or changed what
-// the show wants, its time stays, and so does when it was searched.
-func (s *Store) writeSeason(ctx context.Context, st seasonState) error {
-	var leads, tried []byte
-	var err error
-	if len(st.leads) > 0 {
-		if leads, err = json.Marshal(st.leads); err != nil {
-			return err
+// leader, if it is as the look read it (marks). It reports whether it was.
+func (s *Store) writeSeason(ctx context.Context, st seasonState) (same bool, err error) {
+	list := func(n int, of any) string {
+		if n == 0 || err != nil {
+			return ""
 		}
+		var raw []byte
+		raw, err = json.Marshal(of)
+		return string(raw)
 	}
-	if st.tried = fewTried(st.tried); len(st.tried) > 0 {
-		if tried, err = json.Marshal(st.tried); err != nil {
-			return err
-		}
+	args := []any{ms(st.lookAt), st.waits, list(len(st.leads), st.leads), list(len(st.sends), st.sends), list(len(st.reads), st.reads), list(len(st.known), st.known),
+		st.misses, ms(st.rests), ms(st.searched), ms(st.newest), st.show, st.season, st.marks}
+	if err != nil {
+		return false, err
 	}
-	same := `CASE WHEN marks=? THEN `
-	_, err = s.db.ExecContext(ctx, `UPDATE keep_seasons SET look_at=`+same+`NULLIF(CAST(? AS BIGINT),0) ELSE look_at END,waits=`+same+`? ELSE waits END,searched_at=`+same+`CAST(? AS BIGINT) ELSE searched_at END,leads=?,tried=?,newest_at=? WHERE show_key=? AND season=?`,
-		st.marks, ms(st.lookAt), st.marks, st.waits, st.marks, ms(st.searched), string(leads), string(tried), ms(st.newest), st.show, st.season)
-	return err
+	n, err := changedRows(s.db.ExecContext(ctx, `UPDATE keep_seasons SET look_at=NULLIF(CAST(? AS BIGINT),0),waits=?,leads=?,sends=?,reads=?,known=?,misses=?,rests_until=?,searched_at=?,newest_at=?
+ WHERE show_key=? AND season=? AND marks=?`, args...))
+	return n > 0, err
 }
 
-// fewTried drops what goes over maxTried: first what was never sent and does not
-// rule the release out, then the longest ago.
-func fewTried(tried []seasonTried) []seasonTried {
-	last := func(t seasonTried) int64 {
-		if len(t.Sent) == 0 {
-			return 0
-		}
-		return slices.Max(t.Sent)
+// sameSeason locks a season's row and reports whether it is as a look read it.
+func (s *Store) sameSeason(ctx context.Context, season seasonKey, marks int64) (bool, error) {
+	var now int64
+	err := s.db.QueryRowContext(ctx, `SELECT marks FROM keep_seasons WHERE show_key=? AND season=?`+store.ForUpdate(store.DialectOf(s.pool)), season.show, season.season).Scan(&now)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
 	}
-	for len(tried) > maxTried {
-		least := 0
-		for i, t := range tried {
-			if cmp.Or(cmp.Compare(store.BoolInt(t.End == EndRelease), store.BoolInt(tried[least].End == EndRelease)), cmp.Compare(last(t), last(tried[least]))) < 0 {
-				least = i
-			}
-		}
-		tried = slices.Delete(tried, least, least+1)
-	}
-	return tried
+	return err == nil && now == marks, err
 }
 
 // askSeason has a season looked at now and reports whether it has a row.
@@ -196,11 +217,24 @@ func (s *Store) AskShow(ctx context.Context, keep int64) error {
 	var name string
 	err := s.db.QueryRowContext(ctx, `SELECT h.name FROM keep_bindings b JOIN keep_holds h ON h.id=b.hold_id WHERE b.keep_id=? AND h.protocol=?
  AND EXISTS(SELECT 1 FROM keep_reasons r WHERE r.keep_id=b.keep_id AND r.reason='monitor') LIMIT 1`, keep, core.ProtocolTorrent).Scan(&name)
-	if errors.Is(err, sql.ErrNoRows) || err == nil && !severalEpisodes(name) {
+	if errors.Is(err, sql.ErrNoRows) || err == nil && !SeveralEpisodes(name) {
 		return nil
 	}
 	if err != nil {
 		return err
+	}
+	reasons, err := s.Reasons(ctx, keep)
+	if err != nil {
+		return err
+	}
+	var shows []any
+	for _, r := range reasons {
+		if id := ShowOf([]Reason{r}); id != 0 {
+			shows = append(shows, id)
+		}
+	}
+	if len(shows) == 0 {
+		return nil
 	}
 	return s.WithLeaderTx(ctx, func(tx *sql.Tx) error {
 		in := s.WithTx(tx)
@@ -208,13 +242,13 @@ func (s *Store) AskShow(ctx context.Context, keep int64) error {
 		if err != nil {
 			return err
 		}
-		return in.askWhere(ctx, at, `show_key IN (SELECT sh.title_key FROM keep_reasons r JOIN keep_titles sh ON sh.scope='show' AND sh.id=CAST(r.source AS BIGINT) WHERE r.keep_id=? AND r.reason='monitor')`, keep)
+		return in.askWhere(ctx, at, `show_key IN (SELECT title_key FROM keep_titles WHERE scope='show' AND id IN (`+marks(len(shows))+`))`, shows...)
 	})
 }
 
-// severalEpisodes reports whether a torrent of this name can have more than one
+// SeveralEpisodes reports whether a torrent of this name can have more than one
 // episode.
-func severalEpisodes(name string) bool {
+func SeveralEpisodes(name string) bool {
 	i := releaseparse.Parse(name)
 	return i.FullSeason || max(len(i.Episodes), len(i.AbsoluteEpisodes)) != 1
 }
@@ -228,6 +262,46 @@ func (s *Store) askWhere(ctx context.Context, at time.Time, where string, args .
 	return err
 }
 
+// changeSeasons has the seasons looked at that a condition selects, each changed
+// before.
+func (s *Store) changeSeasons(ctx context.Context, at time.Time, change func(*seasonState), where string, args ...any) error {
+	if err := s.lockSeasons(ctx, where, args...); err != nil {
+		return err
+	}
+	var of []seasonState
+	if err := s.each(ctx, `SELECT `+seasonColumns+` FROM keep_seasons WHERE `+where+` ORDER BY show_key,season`, func(rows *sql.Rows) error {
+		st, err := scanSeason(rows)
+		of = append(of, st)
+		return err
+	}, args...); err != nil {
+		return err
+	}
+	for _, st := range of {
+		change(&st)
+		if _, err := s.writeSeason(ctx, st); err != nil {
+			return err
+		}
+		if _, err := s.askSeason(ctx, st.seasonKey, at); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// askAccounts has every season looked at that waits for an account, or that has a
+// release none took: the accounts are not what they were.
+func (s *Store) askAccounts(ctx context.Context, at time.Time) error {
+	return s.WithLeaderTx(ctx, func(tx *sql.Tx) error {
+		return s.WithTx(tx).changeSeasons(ctx, at, func(st *seasonState) {
+			for i := range st.sends {
+				if t := &st.sends[i]; t.Account {
+					t.Until, t.Account = 0, false
+				}
+			}
+		}, `(waits IN (?,?) OR sends LIKE '%"account"%')`, SeasonWaitsAddsOff, SeasonWaitsAccount)
+	})
+}
+
 // askSources has every season searched again that could ask nobody, or whose
 // episodes were searched for often enough: there is a new source.
 func (s *Store) askSources(ctx context.Context, at time.Time) error {
@@ -237,44 +311,49 @@ func (s *Store) askSources(ctx context.Context, at time.Time) error {
 		if err := in.lockSearches(ctx, `TRUE`); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE keep_season_searches SET unasked_until=0 WHERE unasked_until>0`); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE keep_season_searches SET unasked_until=0 WHERE unasked_until<>0`); err != nil {
 			return err
 		}
-		if err := in.lockSeasonEpisodes(ctx, `searches>=?`, maxSeasonSearches); err != nil {
+		if err := in.lockSeasonEpisodes(ctx, spentSQL); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE keep_season_candidates SET searches=0,searched_at=0,tries=0,tried_at=0 WHERE searches>=?`, maxSeasonSearches); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE keep_season_candidates SET searches=0,searched_at=0,tries=0,tried_at=0 WHERE `+spentSQL); err != nil {
 			return err
 		}
 		return in.askWhere(ctx, at, `waits IN (?,?,?)`, SeasonWaitsNoSource, SeasonWaitsRelease, SeasonWaitsDue)
 	})
 }
 
-// startOver forgets how many sends the seasons of a show have spent, and with
-// counts what was searched for its episodes: a person asked for something else.
-// The pass that follows has them looked at. The show is locked.
+// startOver forgets what the seasons of a show went by before a person asked for
+// something else, or the show got another order: what was read in its torrents,
+// for whom a release was nothing, and how many leads brought no copy. A release
+// that was refused stays so. With counts it also forgets what was searched for
+// its episodes. The show is locked.
 func (s *Store) startOver(ctx context.Context, show core.RatingKey, at time.Time, counts bool) error {
 	if ok, err := s.applied(ctx, "keep", seasonStep, seasonAutoStep, seasonTurnStep); err != nil || !ok {
 		return err
 	}
 	const ofShow = `show_key=?`
 	if counts {
-		if err := errors.Join(s.lockSearches(ctx, ofShow, show), s.lockSeasonEpisodes(ctx, ofShow, show)); err != nil {
+		if err := s.lockSearches(ctx, ofShow, show); err != nil {
+			return err
+		}
+		if err := s.lockSeasonEpisodes(ctx, ofShow, show); err != nil {
 			return err
 		}
 		if _, err := s.db.ExecContext(ctx, `UPDATE keep_season_candidates SET searches=0,searched_at=0,tries=0,tried_at=0 WHERE show_key=?`, show); err != nil {
 			return err
 		}
 	}
-	if err := s.lockSeasons(ctx, ofShow, show); err != nil {
-		return err
-	}
-	set := `edited_at=?,marks=marks+1`
-	if counts {
-		set += `,searched_at=0`
-	}
-	_, err := s.db.ExecContext(ctx, `UPDATE keep_seasons SET `+set+` WHERE show_key=?`, ms(at), show)
-	return err
+	return s.changeSeasons(ctx, at, func(st *seasonState) {
+		st.reads, st.misses, st.rests = nil, 0, time.Time{}
+		for i := range st.sends {
+			st.sends[i].Keeps, st.sends[i].KeepsUntil = nil, 0
+		}
+		if counts {
+			st.searched = time.Time{}
+		}
+	}, ofShow, show)
 }
 
 // askMissing has every season looked at of which the show keeps an episode that
@@ -282,6 +361,10 @@ func (s *Store) startOver(ctx context.Context, show core.RatingKey, at time.Time
 // no season's job.
 func (s *Store) askMissing(ctx context.Context, sh showRow, at time.Time) error {
 	if ok, err := s.applied(ctx, "keep", seasonTurnStep); err != nil || !ok {
+		return err
+	}
+	// All of them, for the last statement here has the others too.
+	if err := s.lockSeasons(ctx, `show_key=?`, sh.key); err != nil {
 		return err
 	}
 	by := showReason(sh.id)

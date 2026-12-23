@@ -44,6 +44,13 @@ func (r Runner) SourcesChanged(ctx context.Context, sources []string) {
 	}
 }
 
+// anySource reports whether a source is switched on, as far as it is known.
+func (s *Seasons) anySource() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.sources == nil || len(s.sources) > 0
+}
+
 // seasonLoop works for the seasons until ctx ends: while there is something to
 // do at once, then when the next one is due, a wake comes or a turn of the jobs
 // did something (ended). While Keep is off it starts nothing and sleeps until a
@@ -51,6 +58,7 @@ func (r Runner) SourcesChanged(ctx context.Context, sources []string) {
 // alone, any other is tried again as a turn is.
 func (r Runner) seasonLoop(ctx context.Context, store *keep.Store, wake, ended *signal) {
 	term := r.Seasons.Term(store)
+	term.Sources = r.Seasons.anySource
 	r.Seasons.source.Store(false) // of a time when another server led, which saw to it
 	failed := 0
 	for ctx.Err() == nil {

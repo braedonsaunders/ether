@@ -17,7 +17,6 @@ import (
 	"github.com/braedonsaunders/ether/internal/debrid"
 	"github.com/braedonsaunders/ether/internal/keep"
 	"github.com/braedonsaunders/ether/internal/keep/runner"
-	"github.com/braedonsaunders/ether/internal/releaseparse"
 	"github.com/braedonsaunders/ether/internal/vault"
 )
 
@@ -86,7 +85,7 @@ func (p *pass) heldBy(ctx context.Context, show core.RatingKey) ([]core.Release,
 	}
 	var out []core.Release
 	for _, h := range holds {
-		if !severalEpisodes(h.Name) || otherwise[h.VaultKey] {
+		if !keep.SeveralEpisodes(h.Name) || otherwise[h.VaultKey] {
 			continue
 		}
 		r, err := p.recorded(ctx, h)
@@ -146,13 +145,6 @@ func (p *pass) numberedOtherwise(ctx context.Context, episodes []core.RatingKey)
 		}
 	}
 	return out, nil
-}
-
-// severalEpisodes reports whether a torrent of this name can hold more than
-// one episode, as the library lists it.
-func severalEpisodes(name string) bool {
-	info := releaseparse.Parse(name)
-	return info.FullSeason || max(len(info.Episodes), len(info.AbsoluteEpisodes)) != 1
 }
 
 // heldCopy is t's copy in the torrent r. The error says that an item could not

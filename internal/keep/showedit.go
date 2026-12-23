@@ -316,7 +316,7 @@ func (s *Store) changeShow(ctx context.Context, sh showRow, next ShowPolicy, pro
 			return false, err
 		}
 	}
-	if !sh.kept || sh.profile != profile || next.Auto && !sh.policy.Auto || next.narrows(sh.policy.Policy) {
+	if sh.profile != profile || sh.kept && (next.Auto && !sh.policy.Auto || next.narrows(sh.policy.Policy)) {
 		at, err := s.DatabaseTime(ctx)
 		if err != nil {
 			return false, err
@@ -328,7 +328,7 @@ func (s *Store) changeShow(ctx context.Context, sh showRow, next ShowPolicy, pro
 	return true, s.showChanged(ctx, sh.id)
 }
 
-// showChanged raises a show's revision and has it looked at.
+// showChanged raises a show's revision and has it and its seasons looked at.
 func (s *Store) showChanged(ctx context.Context, id int64) error {
 	at, err := s.DatabaseTime(ctx)
 	if err != nil {
@@ -336,6 +336,13 @@ func (s *Store) showChanged(ctx context.Context, id int64) error {
 	}
 	if err := changed(s.db.ExecContext(ctx, `UPDATE keep_titles SET revision=revision+1,looks=looks+1,look_at=? WHERE id=?`, ms(at), id)); err != nil {
 		return err
+	}
+	if turns, err := s.applied(ctx, "keep", seasonTurnStep); err != nil {
+		return err
+	} else if turns {
+		if err := s.askWhere(ctx, at, `show_key=(SELECT title_key FROM keep_titles WHERE id=?)`, id); err != nil {
+			return err
+		}
 	}
 	tx, ok := s.db.(*sql.Tx)
 	if !ok {

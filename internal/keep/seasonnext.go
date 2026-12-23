@@ -2,9 +2,11 @@ package keep
 
 import (
 	"cmp"
-	"maps"
+	"math"
 	"slices"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 // nextStep is the one rule for what a season's turn does next, from what a look
@@ -19,9 +21,10 @@ import (
 // now is the household's question, not the season's: the turn asks it.
 
 const (
-	// seasonSends is how many sends a season has since something last changed
-	// (seasonFacts.since).
-	seasonSends = 10
+	// seasonMisses is how many leads in a row may bring no copy before there is
+	// none for missesRest.
+	seasonMisses = 10
+	missesRest   = 7 * 24 * time.Hour
 	// releaseLeads is how many leads may find that a release is nothing for
 	// their episode before it is nothing for the season.
 	releaseLeads = 3
@@ -30,9 +33,11 @@ const (
 	listFor = 7 * 24 * time.Hour
 	// listForPerson is how long a person's list is left to the person.
 	listForPerson = 10 * time.Minute
-	// keepsFor is how long a torrent is not looked at again for an episode it is
-	// nothing for.
-	keepsFor = 7 * 24 * time.Hour
+	// nothingFor is how long it counts that a torrent has nothing for an episode,
+	// as its reading or its lead found, and lostFor how long a release gets no
+	// lead after one of which nobody can tell whether it sent.
+	nothingFor = 7 * 24 * time.Hour
+	lostFor    = 7 * 24 * time.Hour
 )
 
 // What a season waits for, or why it rests (keep_seasons.waits).
@@ -46,10 +51,11 @@ const (
 	SeasonWaitsAccount  = "account"   // no account takes what there is
 	SeasonWaitsNoSource = "source"    // no source can be asked
 	SeasonWaitsAddsOff  = "adds-off"  // nothing may be added
-	SeasonWaitsSends    = "sends"     // its sends are spent
+	SeasonWaitsSends    = "sends"     // too many leads in a row brought no copy
 	SeasonWaitsRelease  = "release"   // it was searched often enough and nothing was found
 	SeasonWaitsPin      = "pin"       // a pin chooses what is missing
 	SeasonWaitsNothing  = "no-search" // its releases go by date, or it cannot be searched by season
+	SeasonWaitsRetry    = "retry"     // it could not be read or written just now
 )
 
 // missingEpisode is an episode that the show keeps and wants, that is out, and
@@ -59,8 +65,22 @@ type missingEpisode struct {
 	number int // in the season
 	wait   SeasonWait
 	pinned bool
+	// off is until when it gets no other lead: its last one ended for a reason of
+	// its own.
+	off    time.Time
 	offers []seasonOffered // of the stored list, best first
+	find   findable
 }
+
+// findable is whether a season search can be made for an episode. It is asked
+// only when a search is next (Seasons.look).
+type findable uint8
+
+const (
+	findsIt    findable = iota // it can, or nobody asked yet
+	findsNot                   // it cannot
+	findsLater                 // nobody can tell now
+)
 
 // seasonOffered is a release in the list of an episode.
 type seasonOffered struct {
@@ -74,23 +94,19 @@ type seasonOffered struct {
 type seasonFacts struct {
 	now     time.Time
 	adds    bool // some account takes an add
+	sources bool // some source is switched on
 	missing []missingEpisode
 	held    []string // the show's torrents that can have several episodes, by their hash
 	leads   []seasonLead
-	tried   []seasonTried
-	// since is when a person last changed what the show wants, a copy of the
-	// season was last bound, or the newest missing episode came out: sends before
-	// that do not count.
-	since time.Time
-	// person is until when the season is left to a person who searched it.
-	person time.Time
+	sends   []seasonSend
+	reads   []seasonRead
+	// Until when there is no lead: rests because too many in a row brought
+	// nothing, paused because no account of the household takes anything, and
+	// person because the season is left to a person who searched it.
+	rests, paused, person time.Time
 	// free is until when its searches so far keep one in the background from
 	// starting (seasonStarts.free).
-	free   time.Time
-	edited time.Time
-	// accounts is when the household's accounts were last changed. What no account
-	// took before that is asked for again.
-	accounts time.Time
+	free time.Time
 }
 
 type stepKind uint8
@@ -112,49 +128,23 @@ type seasonMove struct {
 	at      time.Time
 }
 
-// of is what was tried of a release; the zero value for one never tried.
-func (f seasonFacts) of(content string) seasonTried {
-	for _, t := range f.tried {
+// sent and read are what is known of a release; the zero value for nothing.
+func (f seasonFacts) sent(content string) (none seasonSend) {
+	for _, t := range f.sends {
 		if t.Content == content {
 			return t
 		}
 	}
-	return seasonTried{}
+	return none
 }
 
-// counts reports whether what t says of episodes and of a held torrent still does.
-func (f seasonFacts) counts(t seasonTried) bool {
-	return t.At >= ms(f.edited) && f.now.Sub(fromMS(t.At)) < keepsFor
-}
-
-// until is until when the release is not asked for again.
-func (f seasonFacts) until(t seasonTried) time.Time {
-	if t.Accounts && t.At < ms(f.accounts) {
-		return time.Time{}
-	}
-	return fromMS(t.Until)
-}
-
-// nothingFor reports whether the release is known to be nothing for the episode.
-func (f seasonFacts) nothingFor(t seasonTried, keep int64) bool {
-	return t.End == EndRelease || f.counts(t) && (t.Ends >= releaseLeads || slices.Contains(t.Keeps, keep))
-}
-
-func (f seasonFacts) sent() (n int) {
-	after := func(at int64) {
-		if at > ms(f.since) {
-			n++
+func (f seasonFacts) read(content string) (none seasonRead) {
+	for _, t := range f.reads {
+		if t.Content == content {
+			return t
 		}
 	}
-	for _, l := range f.leads {
-		after(l.Made)
-	}
-	for _, t := range f.tried {
-		for _, at := range t.Sent {
-			after(at)
-		}
-	}
-	return n
+	return none
 }
 
 func nextStep(f seasonFacts) seasonMove {
@@ -172,19 +162,19 @@ func nextStep(f seasonFacts) seasonMove {
 	// that nobody can tell of whether they are in one.
 	waitsFor := map[int64][]string{}
 	for _, content := range f.held {
-		t := f.of(content)
+		t := f.read(content)
 		var keeps []int64
 		for _, e := range f.missing {
-			if !f.nothingFor(t, e.KeepID) {
+			if !t.lacks(e.KeepID, f.now) {
 				keeps = append(keeps, e.KeepID)
 			}
 		}
 		switch {
 		case len(keeps) == 0:
-		case !f.counts(t) || t.Again <= ms(f.now):
+		case t.Until <= ms(f.now) || t.Unclear == 0:
 			return seasonMove{do: stepBind, content: content, keeps: keeps[:min(len(keeps), BindMost)]}
 		case t.Unclear <= len(unclearWaits):
-			until(fromMS(t.Again), SeasonWaitsHeld)
+			until(fromMS(t.Until), SeasonWaitsHeld)
 			for _, id := range keeps {
 				waitsFor[id] = append(waitsFor[id], content)
 			}
@@ -195,24 +185,22 @@ func nextStep(f seasonFacts) seasonMove {
 	var open []missingEpisode
 	pins := 0
 	for _, e := range f.missing {
-		off := f.of("")
 		switch {
 		case e.pinned:
 			pins++
 		case slices.ContainsFunc(f.leads, func(l seasonLead) bool {
 			return slices.Contains(l.Keeps, e.KeepID) || slices.ContainsFunc(e.offers, func(o seasonOffered) bool { return o.pick.Content == l.Content })
 		}):
-		case off.At >= ms(f.edited) && off.Off[e.KeepID] > ms(f.now):
-			until(fromMS(off.Off[e.KeepID]), SeasonWaitsDue)
+		case e.off.After(f.now):
+			until(e.off, SeasonWaitsDue)
 		default:
 			open = append(open, e)
 		}
 	}
 	rest := func(why string) seasonMove {
 		if len(f.leads) > 0 {
-			why = SeasonWaitsAdd
-		}
-		if wait.at.IsZero() || len(f.leads) > 0 {
+			wait.waits = SeasonWaitsAdd
+		} else if wait.at.IsZero() {
 			wait.waits = why
 		}
 		return wait
@@ -223,21 +211,18 @@ func nextStep(f seasonFacts) seasonMove {
 	case len(open) == 0:
 		return rest(SeasonWaitsDue)
 	case !f.adds:
-		wait = rest(SeasonWaitsAddsOff)
-		if len(f.leads) == 0 {
+		if wait = rest(SeasonWaitsAddsOff); len(f.leads) == 0 {
 			wait.waits = SeasonWaitsAddsOff
 		}
 		return wait
-	case f.person.After(f.now):
-		until(f.person, SeasonWaitsPerson)
-		return rest(SeasonWaitsPerson)
-	case f.sent() >= seasonSends:
-		return rest(SeasonWaitsSends)
 	}
-	for _, t := range f.tried {
-		if at := f.until(t); t.Accounts && at.After(f.now) {
-			until(at, SeasonWaitsAccount)
-			return rest(SeasonWaitsAccount)
+	for _, no := range []struct {
+		until time.Time
+		why   string
+	}{{f.person, SeasonWaitsPerson}, {f.rests, SeasonWaitsSends}, {f.paused, SeasonWaitsAccount}} {
+		if no.until.After(f.now) {
+			until(no.until, no.why)
+			return rest(no.why)
 		}
 	}
 
@@ -245,14 +230,21 @@ func nextStep(f seasonFacts) seasonMove {
 	for i := range open {
 		e := &open[i]
 		e.offers = slices.DeleteFunc(slices.Clone(e.offers), func(o seasonOffered) bool {
-			t := f.of(o.pick.Content)
-			if at := f.until(t); at.After(f.now) && !f.nothingFor(t, e.KeepID) {
-				until(at, SeasonWaitsAccount)
+			t := f.sent(o.pick.Content)
+			if t.bars(e.KeepID, f.now) || f.read(o.pick.Content).lacks(e.KeepID, f.now) {
+				return true
+			}
+			if at := fromMS(t.Until); at.After(f.now) {
+				why := SeasonWaitsDue
+				if t.Account {
+					why = SeasonWaitsAccount
+				}
+				until(at, why)
 				return true
 			}
 			// What may be in a torrent that is held is not got from another.
 			in := waitsFor[e.KeepID]
-			return f.nothingFor(t, e.KeepID) || len(in) > 0 && !slices.Contains(in, o.pick.Content)
+			return len(in) > 0 && !slices.Contains(in, o.pick.Content)
 		})
 		if len(e.offers) == 0 && len(waitsFor[e.KeepID]) == 0 {
 			without = append(without, *e)
@@ -261,33 +253,52 @@ func nextStep(f seasonFacts) seasonMove {
 	if step, ok := chooseLead(open); ok {
 		return step
 	}
+	if len(f.leads) > 0 {
+		return rest(SeasonWaitsAdd) // no search beside it: it would replace the lists
+	}
+
+	search := seasonMove{do: stepSearch, waits: SeasonWaitsSearch}
+	why := ""
 	for _, e := range without {
-		switch at, ok := e.wait.Next(); {
+		at, ok := e.wait.Next()
+		switch {
+		case e.find == findsNot:
+			why = cmp.Or(why, SeasonWaitsNothing)
+		case !f.sources || e.wait.NoSource:
+			why = SeasonWaitsNoSource
 		case !ok:
-		case !at.After(f.now) && f.free.After(f.now):
-			until(f.free, SeasonWaitsDue)
-		case !at.After(f.now):
-			return seasonMove{do: stepSearch, waits: SeasonWaitsSearch}
-		case at.Equal(e.wait.Unasked):
+			if why != SeasonWaitsNoSource {
+				why = SeasonWaitsRelease
+			}
+		case at.After(f.now) && at.Equal(e.wait.Unasked):
 			until(at, SeasonWaitsNoSource)
-		default:
+		case at.After(f.now):
 			until(at, SeasonWaitsDue)
+		case f.free.After(f.now):
+			until(f.free, SeasonWaitsDue)
+		case e.find == findsLater:
+			until(f.now.Add(seasonRetry), SeasonWaitsRetry)
+		default:
+			search.keeps = append(search.keeps, e.KeepID)
 		}
 	}
-	return rest(SeasonWaitsRelease)
+	if len(search.keeps) > 0 {
+		return search
+	}
+	return rest(cmp.Or(why, SeasonWaitsRelease))
 }
 
 // chooseLead chooses a release for the open episodes, each with those of its
 // offers that may be taken now, and the episode whose job gets it. Once a pack is
 // there every episode in it that still misses gets its file of it, also one that
-// had something better listed. So a pack that is not the best quality there is
-// for at least half of them waits (below) until those have theirs. In this order:
+// had something better listed. So there is one question for a pack: it goes first
+// only if it is the best quality there is for at least two episodes and for at
+// least half of those in it. Of several such packs one that is finished on an
+// account comes first, for it costs no send, then the best quality, the most
+// episodes it is best for, and the rank.
 //
-//   - a pack that is finished on an account, for it costs no send: the one for
-//     the most episodes;
-//   - a pack that is the best quality there is for at least two. Of several the
-//     best quality first, then the most such episodes, then the rank;
-//   - the best release of the first episode that has another than such a pack.
+// Without one it is the best release for a single episode, of the first that has
+// one. Last come the packs that are left: what is better than those is on its way.
 func chooseLead(open []missingEpisode) (seasonMove, bool) {
 	type group struct {
 		step, rank  int   // rank: the sum of its places in the lists it is best in
@@ -296,190 +307,188 @@ func chooseLead(open []missingEpisode) (seasonMove, bool) {
 	}
 	groups := map[string]*group{}
 	var order []string
+	// The offer of each torrent for each episode. Two sources can list it; the
+	// higher step counts.
+	offers := make([]map[string]seasonOffered, len(open))
 	for i, e := range open {
-		best := 0
+		best := math.MinInt
+		offers[i] = map[string]seasonOffered{}
+		var listed []string
 		for _, o := range e.offers {
+			content := o.pick.Content
+			had, again := offers[i][content]
+			if !again {
+				listed = append(listed, content)
+			}
+			if !again || o.step > had.step {
+				offers[i][content] = o
+			}
+			if groups[content] == nil {
+				groups[content] = &group{step: math.MinInt}
+				order = append(order, content)
+			}
+			g := groups[content]
+			g.pack, g.there, g.step = g.pack || o.pack, g.there || o.onAccount, max(g.step, o.step)
 			best = max(best, o.step)
 		}
-		for n, o := range e.offers {
-			g := groups[o.pick.Content]
-			if g == nil {
-				g = &group{}
-				groups[o.pick.Content] = g
-				order = append(order, o.pick.Content)
-			}
-			if slices.Contains(g.all, i) {
-				continue // the same torrent from another source, which ranks lower
-			}
-			g.all, g.step = append(g.all, i), max(g.step, o.step)
-			g.pack, g.there = g.pack || o.pack, g.there || o.onAccount
-			if o.step == best {
+		for n, content := range listed {
+			g := groups[content]
+			if g.all = append(g.all, i); offers[i][content].step == best {
 				g.best, g.rank = append(g.best, i), g.rank+n
 			}
 		}
 	}
 	lead := func(content string, own int) (seasonMove, bool) {
-		step := seasonMove{do: stepLead, waits: SeasonWaitsLead, content: content, episode: open[own].Vacancy}
+		step := seasonMove{do: stepLead, waits: SeasonWaitsLead, content: content, episode: open[own].Vacancy, pick: offers[own][content].pick}
 		for _, i := range groups[content].all {
 			step.keeps = append(step.keeps, open[i].KeepID)
 		}
-		at := slices.IndexFunc(open[own].offers, func(o seasonOffered) bool { return o.pick.Content == content })
-		step.pick = open[own].offers[at].pick
 		return step, true
 	}
-	// above: most of the episodes in it have nothing better.
-	above := func(g *group) bool { return 2*len(g.best) >= len(g.all) }
-	below := func(content string) bool { return groups[content].pack && !above(groups[content]) }
-	// Equal ones stay in the order of the lists.
-	first := func(may func(*group) bool, compare func(a, b *group) int) (string, bool) {
-		var out []string
-		for _, content := range order {
-			if may(groups[content]) {
-				out = append(out, content)
-			}
+	var first *group
+	var pack string
+	for _, content := range order {
+		g := groups[content]
+		if !g.pack || len(g.best) < 2 || 2*len(g.best) < len(g.all) {
+			continue
 		}
-		slices.SortStableFunc(out, func(a, b string) int { return compare(groups[a], groups[b]) })
-		if len(out) == 0 {
-			return "", false
+		// Equal ones stay in the order of the lists.
+		if first == nil || cmp.Or(cmp.Compare(store.BoolInt(first.there), store.BoolInt(g.there)), cmp.Compare(first.step, g.step),
+			cmp.Compare(len(first.best), len(g.best)), cmp.Compare(g.rank, first.rank)) < 0 {
+			first, pack = g, content
 		}
-		return out[0], true
 	}
-	if content, ok := first(func(g *group) bool { return g.pack && g.there && above(g) }, func(a, b *group) int {
-		return cmp.Or(cmp.Compare(len(b.all), len(a.all)), cmp.Compare(b.step, a.step))
-	}); ok {
-		return lead(content, groups[content].all[0])
+	if first != nil {
+		return lead(pack, first.best[0])
 	}
-	if content, ok := first(func(g *group) bool { return g.pack && len(g.best) > 1 && above(g) }, func(a, b *group) int {
-		return cmp.Or(cmp.Compare(b.step, a.step), cmp.Compare(len(b.best), len(a.best)), cmp.Compare(a.rank, b.rank))
-	}); ok {
-		return lead(content, groups[content].best[0])
-	}
-	for i, e := range open {
-		for _, o := range e.offers {
-			if slices.Contains(groups[o.pick.Content].best, i) && !below(o.pick.Content) {
-				return lead(o.pick.Content, i)
+	for _, packs := range []bool{false, true} {
+		for i, e := range open {
+			for _, o := range e.offers {
+				if g := groups[o.pick.Content]; g.pack == packs && slices.Contains(g.best, i) {
+					return lead(o.pick.Content, i)
+				}
 			}
 		}
 	}
-	// Nobody has an offer: what is best of all is below nothing.
-	return seasonMove{}, false
+	return seasonMove{}, false // nobody has an offer
 }
 
 // unclearWaits is how long a held torrent is not read again after a reading that
 // could not tell what is in it, the first, the second and the third time in a
-// row. After the next it is keepsFor, and the episodes do not wait for it.
+// row. After the next it is nothingFor, and the episodes do not wait for it.
 var unclearWaits = []time.Duration{10 * time.Minute, time.Hour, 6 * time.Hour}
 
-// about is the entry of a release, a new one if there is none.
-func (st *seasonState) about(content string, now time.Time) *seasonTried {
-	i := slices.IndexFunc(st.tried, func(t seasonTried) bool { return t.Content == content })
+// send is the entry of a release, a new one if there is none.
+func (st *seasonState) send(content string) *seasonSend {
+	i := slices.IndexFunc(st.sends, func(t seasonSend) bool { return t.Content == content })
 	if i < 0 {
-		i = len(st.tried)
-		st.tried = append(st.tried, seasonTried{Content: content})
+		i = len(st.sends)
+		st.sends = append(st.sends, seasonSend{Content: content})
 	}
-	t := &st.tried[i]
-	if t.At < ms(st.edited) || now.Sub(fromMS(t.At)) >= keepsFor {
-		t.Keeps, t.Ends, t.Unclear, t.Again, t.Off = nil, 0, 0, 0, nil // it does not count any more (seasonFacts.counts)
-	}
-	t.At = ms(now)
-	return t
+	return &st.sends[i]
 }
 
-// arrived: an account has the torrent, so what none took before says nothing.
-func (t *seasonTried) arrived() {
-	if t.End == EndAccount {
-		t.End = EndNothing
-	}
-	t.Until, t.Accounts = 0, false
-}
-
-func (t *seasonTried) nothing(keep int64) {
-	if !slices.Contains(t.Keeps, keep) {
-		t.Keeps = append(t.Keeps, keep)
-	}
-}
-
-// settle turns the leads that are over into what was tried. jobs are those of
-// the leads that are still there; adding says of which an add is open.
-func (st *seasonState) settle(jobs map[int64]Job, adding map[int64]bool, now time.Time) {
+// settle sees to the leads that are over, by their jobs; nil for one that is gone.
+func (st *seasonState) settle(over map[int64]*Job, now time.Time) {
 	st.leads = slices.DeleteFunc(st.leads, func(l seasonLead) bool {
-		j, there := jobs[l.Job]
-		if adding[l.Job] || there && j.Kind == JobSeason && j.active() {
+		job, over := over[l.Job]
+		if !over {
 			return false
 		}
-		if there && j.Kind != JobSeason {
-			return true // a person's now
+		var j Job
+		if job != nil {
+			j = *job
 		}
-		if there && j.Status == JobDone {
-			if slices.ContainsFunc(st.tried, func(t seasonTried) bool { return t.Content == l.Content }) {
-				st.about(l.Content, now).arrived()
-			}
+		own := j.Kind == JobSeason // else it went with its keep, or is a person's now
+		switch {
+		case own && j.Status == JobDone:
+			st.took = true
 			return true
+		case own && j.noAccount():
+			st.full = true
+		default:
+			st.misses++
 		}
-		// Of a job that went with its keep nobody can tell whether it sent.
-		sent := !there || j.Sent()
-		what, until := j.SeasonEnd()
-		if what == EndNothing && there {
-			off := st.about("", now)
-			maps.DeleteFunc(off.Off, func(_, until int64) bool { return until <= ms(now) })
-			if off.Off == nil {
-				off.Off = map[int64]int64{}
+		switch what, until := j.SeasonEnd(); {
+		case what == EndRelease:
+			st.send(l.Content).Refused = true
+		case what == EndAccount:
+			t := st.send(l.Content)
+			t.Until, t.Account = ms(until), true
+		case what == EndEpisode:
+			t := st.send(l.Content)
+			if t.KeepsUntil <= ms(now) {
+				t.Keeps = nil
 			}
-			off.Off[j.KeepID] = ms(now.Add(HeldFor))
-		}
-		if what == EndNothing && !sent {
-			return true
-		}
-		t := st.about(l.Content, now)
-		if sent {
-			t.Sent = append(t.Sent, l.Made)
-		}
-		t.End, t.Until, t.Accounts = what, 0, false
-		switch what {
-		case EndAccount:
-			t.Until, t.Accounts = ms(until), j.noAccount()
-		case EndEpisode:
-			t.nothing(j.KeepID)
-			t.Ends++
-		case EndNothing:
-			t.End, t.Until = EndAccount, ms(now.Add(HeldFor))
+			t.Keeps, t.KeepsUntil = append(t.Keeps, j.KeepID), ms(now.Add(nothingFor))
+		case !own || j.Sent():
+			// Nobody can tell what became of a send.
+			t := st.send(l.Content)
+			t.Until, t.Account = ms(now.Add(lostFor)), false
 		}
 		return true
 	})
+	st.sends = slices.DeleteFunc(st.sends, func(t seasonSend) bool { return !t.says(now) })
 }
 
-// read notes what the reading of a held torrent for the episodes keeps said, or
-// that it failed. gone are those that may not be bound any more, of which it says
-// nothing.
-func (st *seasonState) read(content string, keeps []int64, got map[int64]Filled, failed bool, gone []int64, now time.Time) {
-	t := st.about(content, now)
-	t.arrived() // it is held
+// count goes by the titles that miss now and those that have a copy: once one
+// that missed has a copy, or another misses, the leads before that count no
+// more. Too many of them in a row end the leads for a time. all are the season's
+// kept titles. By their keys: a show that is kept again has other keeps.
+func (st *seasonState) count(missing, held, all []int64, now time.Time) {
+	in := func(of []int64) func(int64) bool { return func(key int64) bool { return slices.Contains(of, key) } }
+	known := in(st.known)
+	if slices.ContainsFunc(held, known) || slices.ContainsFunc(missing, func(key int64) bool { return !known(key) }) || !st.rests.IsZero() && !st.rests.After(now) {
+		st.misses, st.rests = 0, time.Time{}
+	}
+	if st.misses >= seasonMisses && st.rests.IsZero() {
+		st.rests = now.Add(missesRest)
+	}
+	// One that is not missing for the moment, as while its job is at work, stays.
+	st.known = slices.DeleteFunc(st.known, func(key int64) bool { return in(held)(key) || !in(all)(key) || in(missing)(key) })
+	st.known = append(st.known, missing...)
+	slices.Sort(st.known)
+}
+
+// noteRead notes what the reading of a held torrent for the episodes keeps said,
+// or that it failed. gone are those that may not be bound any more, of which it
+// says nothing.
+func (st *seasonState) noteRead(content string, keeps []int64, got map[int64]Filled, failed bool, gone []int64, now time.Time) {
+	i := slices.IndexFunc(st.reads, func(t seasonRead) bool { return t.Content == content })
+	if i < 0 {
+		i = len(st.reads)
+		st.reads = append(st.reads, seasonRead{Content: content})
+	}
+	t := &st.reads[i]
+	if t.Until <= ms(now) {
+		t.Useless, t.Keeps, t.Until = false, nil, ms(now.Add(nothingFor))
+	}
 	unclear := failed
 	for _, id := range keeps {
 		switch f := got[id]; {
 		case failed || f == FilledBound:
 		case f == FilledUseless:
-			t.End = EndRelease
+			t.Useless = true
 		case f == FilledUnclear:
 			unclear = true
-		case !slices.Contains(gone, id): // absent, or its rules do not take it
-			t.nothing(id)
+		case !slices.Contains(gone, id) && !slices.Contains(t.Keeps, id): // absent, or its rules do not take it
+			t.Keeps = append(t.Keeps, id)
 		}
 	}
 	if !unclear {
-		t.Unclear, t.Again = 0, 0
+		t.Unclear = 0
 		return
 	}
-	wait := keepsFor
+	wait := nothingFor
 	if t.Unclear < len(unclearWaits) {
 		wait = unclearWaits[t.Unclear]
 	}
-	t.Unclear, t.Again = t.Unclear+1, ms(now.Add(wait))
+	t.Unclear, t.Until = t.Unclear+1, ms(now.Add(wait))
 }
 
 // noAccount reports that a season's job ended because no account took an add of
 // anything, not only of its release.
 func (j Job) noAccount() bool {
-	a, ok := j.LastAttempt()
-	return !ok || a.Outcome == "account-full" || a.Outcome == "no-account"
+	a, _ := j.LastAttempt()
+	return a.Outcome == "account-full" || a.Outcome == "no-account"
 }

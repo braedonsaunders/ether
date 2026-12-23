@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -252,7 +253,7 @@ type seasonWriter struct {
 var seasonTables = map[string]struct{ untouched, first, last string }{
 	"keep_season_candidates": {`searches=3 AND ranked='x'`, `keep_id=(SELECT MIN(keep_id) FROM keep_season_candidates)`, `keep_id=(SELECT MAX(keep_id) FROM keep_season_candidates)`},
 	"keep_season_searches":   {`unasked_until=5`, `season=1`, `season=2`},
-	"keep_seasons":           {`marks=77`, `season=1`, `season=2`},
+	"keep_seasons":           {`marks=77 AND seen_at=7`, `season=1`, `season=2`},
 }
 
 func seasonWriters() []seasonWriter {
@@ -281,19 +282,26 @@ func seasonWriters() []seasonWriter {
 				return w.s.WithTx(tx).endKeeps(ctx, ids, showReason(w.show.ID))
 			})
 		}},
-		{"other numbers", episodes, func(w *showWorld) {
-			a, b := w.at(sxe(1, 1)), w.at(sxe(1, 2))
-			a.IDs, b.IDs = b.IDs, a.IDs
-			check(w.t, w.s.LookAt(w.t.Context(), w.show.TitleKey))
-		}, func(w *showWorld, ctx context.Context) error {
-			_, _, err := w.s.ReconcileShow(ctx, w.show.ID, w.episodes, 50)
-			return err
+		{"other numbers", episodes, nil, func(w *showWorld, ctx context.Context) error {
+			rows, err := w.s.rowsAt(ctx, []core.RatingKey{sxe(1, 1), sxe(1, 2)})
+			if err != nil || len(rows) != 2 {
+				return errors.Join(err, fmt.Errorf("%d rows", len(rows)))
+			}
+			a, b := rows[0].stays(), rows[1].stays()
+			a.to, b.to = b.key, a.key
+			return w.s.apply(ctx, []step{a, b}, testEpoch)
 		}},
 		{"a new source", searches, nil, source},
 		{"the daily walk", searches, func(w *showWorld) { w.exec(`DELETE FROM keep_season_candidates`) }, daily((*Store).pruneSeasons)},
 		{"a new source", seasons, nil, source},
 		{"an edit", seasons, nil, edit},
-		{"the daily walk", seasons, func(w *showWorld) { w.exec(`UPDATE keep_seasons SET show_key=show_key+1,seen_at=0`) }, daily((*Store).pruneSeasonTurns)},
+		// It misses only the second, which it would lock first.
+		{"a pass", seasons, func(w *showWorld) { w.hold(sxe(1, 1), sxe(1, 2)) }, func(w *showWorld, ctx context.Context) error {
+			show := w.read()
+			return w.s.WithLeaderTx(ctx, func(tx *sql.Tx) error { return w.s.WithTx(tx).askMissing(ctx, show, testEpoch) })
+		}},
+		{"other accounts", seasons, func(w *showWorld) { w.exec(`UPDATE keep_seasons SET waits='account'`) }, func(w *showWorld, ctx context.Context) error { return w.s.askAccounts(ctx, testEpoch) }},
+		{"the daily walk", seasons, func(w *showWorld) { w.exec(`UPDATE keep_seasons SET show_key=show_key+1`) }, daily((*Store).pruneSeasonTurns)},
 	}
 }
 
@@ -308,7 +316,7 @@ func seasonRows(t *testing.T, writers ...seasonWriter) *showWorld {
 		k := w.find(sxe(1, season))
 		w.exec(`INSERT INTO keep_season_candidates(keep_id,title_key,show_key,season,keep_revision,binding_revision,profile,ranked,searches) VALUES(?,?,?,1,1,1,'HD','x',3)`, k.ID, k.TitleKey, w.show.TitleKey)
 	}
-	w.exec(`UPDATE keep_seasons SET look_at=NULL,waits='release',marks=77`)
+	w.exec(`UPDATE keep_seasons SET look_at=NULL,waits='release',marks=77,seen_at=7`)
 	for _, by := range writers {
 		if by.prepare != nil {
 			by.prepare(w)

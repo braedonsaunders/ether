@@ -18,12 +18,13 @@ type Seasons struct {
 	Store *Store // the leader's (AsLeader)
 	// Search is Service.SearchSeasonAuto with that store, Bind
 	// match.Sources.BindEpisodes.
-	Search func(ctx context.Context, show core.RatingKey, season int, missing []MissingEpisode) (SeasonSearch, error)
+	Search func(ctx context.Context, show core.RatingKey, season int, seen int64, missing []MissingEpisode) (SeasonSearch, error)
 	Bind   func(ctx context.Context, show int64, content string, keeps []int64) (map[int64]Filled, error)
 	// Searchable reports whether the episode is one that a season search is made
 	// for (resolver.KeepSeason).
 	Searchable func(ctx context.Context, episode core.RatingKey) (bool, error)
 	AddsOn     func() bool // some account takes an add
+	Sources    func() bool // some source is switched on that can have torrents; nil: yes
 	// Known reports whether every live server knows ShowStep. While one does not,
 	// nothing is done.
 	Known func(context.Context) (bool, error)
@@ -34,8 +35,8 @@ type Seasons struct {
 	// than needed.
 	begun    bool
 	adds     bool      // as the last turn found it
-	accounts time.Time // when they were last changed
-	noLeads  time.Time // until then no account takes anything
+	frozen   []string  // the accounts that were
+	paused   time.Time // until then no account takes anything; zero once one did
 	noSearch time.Time // until then no source can be asked
 	served   map[core.RatingKey]int
 	turns    int
@@ -45,9 +46,9 @@ const (
 	// seasonLeads is how many leads are at work in the household at once.
 	seasonLeads = 5
 	// leadsRest is how long no season gets a lead once one ended because no
-	// account takes anything, and searchRest how long none is searched once a
-	// search could ask nobody.
-	leadsRest  = time.Hour
+	// account takes anything, or until the accounts are changed, and searchRest
+	// how long none is searched once a search could ask nobody.
+	leadsRest  = HeldFor
 	searchRest = 10 * time.Minute
 	// freshFor is how long a season with a new episode comes before the others.
 	freshFor = 14 * 24 * time.Hour
@@ -83,10 +84,25 @@ func (t *Seasons) Next(ctx context.Context) (did bool, wait time.Duration, err e
 	if err != nil {
 		return false, 0, err
 	}
-	adds := t.AddsOn != nil && t.AddsOn()
-	if t.changed || !t.begun || adds != t.adds {
-		// What waited for an account goes on, or what waits for its turn has none.
-		waits := []any{SeasonWaitsAddsOff, SeasonWaitsAccount}
+	var frozen []string
+	if err := s.each(ctx, `SELECT account_fp FROM keep_account_freezes`, func(rows *sql.Rows) error {
+		var fp string
+		err := rows.Scan(&fp)
+		frozen = append(frozen, fp)
+		return err
+	}); err != nil {
+		return false, 0, err
+	}
+	if t.changed || slices.ContainsFunc(t.frozen, func(fp string) bool { return !slices.Contains(frozen, fp) }) {
+		if err := s.askAccounts(ctx, now); err != nil {
+			return false, 0, err
+		}
+		t.changed, t.paused = false, time.Time{}
+	}
+	t.frozen = frozen
+	if adds := t.AddsOn != nil && t.AddsOn(); !t.begun || adds != t.adds {
+		// What waited for this goes on, or what waits for its turn has none.
+		waits := []any{SeasonWaitsAddsOff, SeasonWaitsAddsOff}
 		if !adds {
 			waits = []any{SeasonWaitsLead, SeasonWaitsSearch}
 		}
@@ -94,9 +110,6 @@ func (t *Seasons) Next(ctx context.Context) (did bool, wait time.Duration, err e
 			return false, 0, err
 		}
 		t.begun, t.adds = true, adds
-		if t.changed {
-			t.changed, t.accounts, t.noLeads = false, now, time.Time{}
-		}
 	}
 	if t.source {
 		if err := s.askSources(ctx, now); err != nil {
@@ -145,14 +158,16 @@ func (t *Seasons) choose(ctx context.Context, now time.Time) (season *seasonKey,
 	if !t.adds {
 		return nil, "", next, nil
 	}
-	if leads < seasonLeads {
-		if t.noLeads.After(now) {
-			next = earliest(next, t.noLeads)
-		} else if season, err := t.inLine(ctx, SeasonWaitsLead, now); err != nil || season != nil {
+	most := seasonLeads
+	if !t.paused.IsZero() {
+		most = 1 // it shows whether there is room again
+	}
+	if leads < most {
+		if season, err := t.inLine(ctx, leadLineSQL, now); err != nil || season != nil {
 			return season, SeasonWaitsLead, next, err
 		}
 	}
-	if season, err = t.inLine(ctx, SeasonWaitsSearch, now); err != nil || season == nil {
+	if season, err = t.inLine(ctx, searchLineSQL, now); err != nil || season == nil {
 		return nil, "", next, err
 	}
 	until, err := s.paced(ctx, now)
@@ -165,24 +180,30 @@ func (t *Seasons) choose(ctx context.Context, now time.Time) (season *seasonKey,
 	return season, SeasonWaitsSearch, next, nil
 }
 
+// The two lines, each of its own index.
+const (
+	leadLineSQL   = `SELECT newest_at,show_key,season FROM keep_seasons WHERE waits='` + SeasonWaitsLead + `'`
+	searchLineSQL = `SELECT newest_at,show_key,season FROM keep_seasons WHERE waits='` + SeasonWaitsSearch + `'`
+)
+
 // inLine is the first of the seasons that wait for their turn to get a release,
 // or to be searched: those with an episode that came out not long ago come first,
 // then one season of each show in turn, the newest first. They have no time of
 // their own.
-func (t *Seasons) inLine(ctx context.Context, waits string, now time.Time) (*seasonKey, error) {
+func (t *Seasons) inLine(ctx context.Context, lineSQL string, now time.Time) (*seasonKey, error) {
 	type turn struct {
 		seasonKey
 		newest time.Time
 	}
 	var line []turn
-	if err := t.Store.each(ctx, `SELECT show_key,season,newest_at FROM keep_seasons WHERE waits=? AND look_at IS NULL`, func(rows *sql.Rows) error {
+	if err := t.Store.each(ctx, lineSQL, func(rows *sql.Rows) error {
 		var w turn
 		var newest int64
-		err := rows.Scan(&w.show, &w.season, &newest)
+		err := rows.Scan(&newest, &w.show, &w.season)
 		w.newest = fromMS(newest)
 		line = append(line, w)
 		return err
-	}, waits); err != nil || len(line) == 0 {
+	}); err != nil || len(line) == 0 {
 		return nil, err
 	}
 	old := func(w turn) int { return store.BoolInt(now.Sub(w.newest) >= freshFor) }
@@ -194,6 +215,8 @@ func (t *Seasons) inLine(ctx context.Context, waits string, now time.Time) (*sea
 }
 
 // leading is how many leads are at work, and a season that has one that is over.
+// One that was put off is not, before its time. A lead that cannot be read counts
+// as both: the look at its season says why, and puts it off.
 func (s *Store) leading(ctx context.Context, now time.Time) (leads int, ended *seasonKey, err error) {
 	var of []seasonState
 	if err := s.each(ctx, `SELECT `+seasonColumns+` FROM keep_seasons WHERE leads<>'' ORDER BY show_key,season`, func(rows *sql.Rows) error {
@@ -204,23 +227,27 @@ func (s *Store) leading(ctx context.Context, now time.Time) (leads int, ended *s
 		return 0, nil, err
 	}
 	for _, st := range of {
-		had := len(st.leads)
-		if err := s.settleLeads(ctx, &st, now); err != nil {
-			return 0, nil, err
-		}
-		if leads += len(st.leads); len(st.leads) < had && ended == nil {
-			ended = &st.seasonKey
+		off := st.waits == SeasonWaitsRetry && st.lookAt.After(now)
+		for _, l := range st.leads {
+			on, err := s.leadAtWork(ctx, l)
+			if on || err != nil {
+				leads++
+			}
+			if (!on || err != nil) && !off && ended == nil {
+				ended = &st.seasonKey
+			}
 		}
 	}
 	return leads, ended, nil
 }
 
 // look looks at a season and does what comes next: a lead or a search only when
-// it is the season's turn (may). done says that it is written; a look that is cut
-// off before leaves the season as it was.
+// it is the season's turn (may). done says that it is written, or that the season
+// is not as it was any more and is looked at again; a look that is cut off before
+// leaves the season as it was.
 func (t *Seasons) look(ctx context.Context, season seasonKey, may string) (done bool, err error) {
 	s := t.Store
-	st, f, show, err := s.lookAtSeason(ctx, season, t.adds, t.accounts)
+	st, f, show, err := s.lookAtSeason(ctx, season, t.adds)
 	switch {
 	case ctx.Err() != nil:
 		return false, ctx.Err()
@@ -230,24 +257,31 @@ func (t *Seasons) look(ctx context.Context, season seasonKey, may string) (done 
 		later := t.putOff(ctx, season)
 		return later == nil, errors.Join(err, later)
 	}
-	for _, r := range f.tried {
-		if r.Accounts && r.At == ms(f.now) { // a lead's end just now
-			t.noLeads = f.now.Add(leadsRest)
-		}
+	switch {
+	case st.full:
+		t.paused = f.now.Add(leadsRest)
+	case st.took:
+		t.paused = time.Time{}
 	}
-	// failed is told of beside what is written, events are for the show's history.
-	write := func(at time.Time, waits string, failed error, events ...HistoryEvent) (bool, error) {
+	f.paused, f.sources = t.paused, t.Sources == nil || t.Sources()
+	// failed is told of beside what is written.
+	write := func(at time.Time, waits string, failed error) (bool, error) {
 		st.lookAt, st.waits = at, waits
 		err := s.WithLeaderTx(ctx, func(tx *sql.Tx) error {
-			in := s.WithTx(tx)
-			if err := in.writeSeason(ctx, st); err != nil || len(events) == 0 {
-				return err
-			}
-			return in.recordNow(ctx, events...)
+			_, err := s.WithTx(tx).writeSeason(ctx, st)
+			return err
 		})
 		return err == nil, errors.Join(failed, err)
 	}
 	step := nextStep(f)
+	var unread error
+	if step.do == stepSearch {
+		unread = t.finds(ctx, &f)
+		step = nextStep(f)
+	}
+	if ctx.Err() != nil {
+		return false, ctx.Err()
+	}
 	if may != "" && step.waits == may {
 		if t.served == nil {
 			t.served = map[core.RatingKey]int{}
@@ -265,7 +299,7 @@ func (t *Seasons) look(ctx context.Context, season seasonKey, may string) (done 
 		if err != nil {
 			return false, errors.Join(failed, err)
 		}
-		st.read(step.content, step.keeps, got, failed != nil, gone, now)
+		st.noteRead(step.content, step.keeps, got, failed != nil, gone, now)
 		return write(now, "", failed)
 	case stepLead:
 		if may != SeasonWaitsLead {
@@ -275,7 +309,7 @@ func (t *Seasons) look(ctx context.Context, season seasonKey, may string) (done 
 		case errors.Is(err, ErrStale):
 			return write(f.now.Add(seasonAgain), "", nil)
 		case errors.Is(err, ErrInvalidJob):
-			st.about(step.content, f.now).End = EndRelease // no job can be made of it
+			st.send(step.content).Refused = true // no job can be made of it
 			return write(f.now, "", err)
 		default:
 			return err == nil, err
@@ -284,24 +318,39 @@ func (t *Seasons) look(ctx context.Context, season seasonKey, may string) (done 
 		if may != SeasonWaitsSearch {
 			return write(time.Time{}, SeasonWaitsSearch, nil)
 		}
-		return t.search(ctx, st.seasonKey, f, write)
+		return t.search(ctx, st, f, step.keeps, write)
 	}
-	return write(step.at, step.waits, nil)
+	return write(step.at, step.waits, unread)
 }
 
-func (t *Seasons) search(ctx context.Context, season seasonKey, f seasonFacts, write func(time.Time, string, error, ...HistoryEvent) (bool, error)) (bool, error) {
+// finds asks for each episode that a search is due for whether one can be made.
+// One that cannot be read now is passed over.
+func (t *Seasons) finds(ctx context.Context, f *seasonFacts) (unread error) {
+	for i := range f.missing {
+		e := &f.missing[i]
+		if at, ok := e.wait.Next(); e.pinned || !ok || at.After(f.now) {
+			continue
+		}
+		switch ok, err := t.Searchable(ctx, e.TitleKey); {
+		case err != nil:
+			e.find, unread = findsLater, err
+		case !ok:
+			e.find = findsNot
+		}
+	}
+	return unread
+}
+
+// search searches the season for keeps. A search that was made has the season
+// looked at anew itself (finishSeason).
+func (t *Seasons) search(ctx context.Context, st seasonState, f seasonFacts, keeps []int64, write func(time.Time, string, error) (bool, error)) (bool, error) {
 	var missing []MissingEpisode
 	for _, e := range f.missing {
-		if !e.pinned {
+		if slices.Contains(keeps, e.KeepID) {
 			missing = append(missing, MissingEpisode{Key: e.TitleKey, Out: e.wait.Out, Kept: e.wait.Kept})
 		}
 	}
-	if ok, err := t.Searchable(ctx, missing[0].Key); err != nil {
-		return write(f.now.Add(seasonRetry), SeasonWaitsDue, err)
-	} else if !ok {
-		return write(time.Time{}, SeasonWaitsNothing, nil)
-	}
-	found, failed := t.Search(ctx, season.show, season.season, missing)
+	found, failed := t.Search(ctx, st.show, st.season, st.marks, missing)
 	if ctx.Err() != nil {
 		return false, ctx.Err()
 	}
@@ -309,16 +358,15 @@ func (t *Seasons) search(ctx context.Context, season seasonKey, f seasonFacts, w
 	switch {
 	case err != nil:
 		return false, errors.Join(failed, err)
-	case errors.Is(failed, ErrNotFound): // nobody is kept there any more
-		return write(now.Add(seasonRetry), SeasonWaitsDue, nil)
+	case errors.Is(failed, ErrStale), errors.Is(failed, ErrNotFound): // changed since, or nobody is kept there
+		return write(now.Add(seasonAgain), "", nil)
 	case failed != nil:
-		return write(now.Add(seasonRetry), SeasonWaitsDue, failed)
+		return write(now.Add(seasonRetry), SeasonWaitsRetry, failed)
 	case found.Started:
 		if found.Outcome == SeasonUnasked {
 			t.noSearch = now.Add(searchRest)
 		}
-		// The season goes by what it found.
-		return write(now, "", nil, HistoryEvent{Title: season.show, Event: EventSeasonSearched, Result: found.Outcome, Detail: HistoryDetail{Season: season.season}})
+		return true, nil
 	}
 	// It was not its time: the household's, or somebody searched it meanwhile.
 	if until, err := t.Store.paced(ctx, now); err != nil || until.After(now) {
@@ -338,7 +386,7 @@ func (t *Seasons) putOff(ctx context.Context, season seasonKey) error {
 		if err != nil {
 			return err
 		}
-		_, err = tx.ExecContext(ctx, `UPDATE keep_seasons SET look_at=?,waits=? WHERE show_key=? AND season=?`, ms(now.Add(seasonRetry)), SeasonWaitsDue, season.show, season.season)
+		_, err = tx.ExecContext(ctx, `UPDATE keep_seasons SET look_at=?,waits=? WHERE show_key=? AND season=?`, ms(now.Add(seasonRetry)), SeasonWaitsRetry, season.show, season.season)
 		return err
 	})
 }
@@ -360,11 +408,12 @@ func (s *Store) stillMissing(ctx context.Context, f seasonFacts, keeps []int64) 
 
 // startLead makes the job of a lead and writes it down with its season, in one
 // transaction. The season wants another look at once: others may miss episodes
-// that this release is not for.
+// that this release is not for. ErrStale: the season, or the episode, is not as the
+// look saw it, and nothing was done.
 func (s *Store) startLead(ctx context.Context, show int64, st seasonState, step seasonMove) error {
 	err := s.WithLeaderTx(ctx, func(tx *sql.Tx) error {
 		in := s.WithTx(tx)
-		j, err := in.startSeasonJob(ctx, tx, show, step.episode, "", step.pick)
+		j, err := in.startSeasonJob(ctx, tx, show, step.episode, step.pick)
 		if err != nil {
 			return err
 		}
@@ -372,10 +421,10 @@ func (s *Store) startLead(ctx context.Context, show int64, st seasonState, step 
 		if err != nil {
 			return err
 		}
-		st.leads = append(slices.Clone(st.leads), seasonLead{Job: j.ID, Content: step.content, Keeps: step.keeps, Made: ms(at)})
+		st.leads = append(slices.Clone(st.leads), seasonLead{Job: j.ID, Content: step.content, Keeps: step.keeps})
 		st.lookAt, st.waits = at, ""
-		if err := in.writeSeason(ctx, st); err != nil {
-			return err
+		if same, err := in.writeSeason(ctx, st); err != nil || !same {
+			return cmp.Or(err, ErrStale)
 		}
 		return in.record(ctx, at, HistoryEvent{Title: st.show, Event: EventSeasonLead, Name: step.pick.Name, Size: step.pick.Size, Detail: HistoryDetail{Season: st.season}})
 	})

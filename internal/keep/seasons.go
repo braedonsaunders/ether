@@ -795,6 +795,14 @@ func (s *Store) startSeason(ctx context.Context, season seasonKey, id string, pr
 			}
 		}
 		reserved = true
+		if auto == nil {
+			// It is this person's season now: what a look decided before is over.
+			_, err := st.askSeason(ctx, season, start)
+			return err
+		}
+		if same, err := st.sameSeason(ctx, season, auto.seen); err != nil || !same {
+			return cmp.Or(err, ErrStale)
+		}
 		return nil
 	})
 	return kept, reserved && err == nil, err
@@ -871,7 +879,11 @@ func (e seasonEnd) unasked() bool {
 // another one has replaced stores and counts nothing.
 func (s *Store) finishSeason(ctx context.Context, season seasonKey, id string, end seasonEnd) error {
 	asked := false
-	err := s.tx(ctx, func(tx *sql.Tx) error {
+	begin := s.tx
+	if end.auto != nil {
+		begin = s.WithLeaderTx
+	}
+	err := begin(ctx, func(tx *sql.Tx) error {
 		st := s.WithTx(tx)
 		all := end.all()
 		same, err := st.unchanged(ctx, tx, all)
@@ -895,11 +907,20 @@ func (s *Store) finishSeason(ctx context.Context, season seasonKey, id string, e
 			set, args = `state=?,listed_at=?,person_listed_at=?,releases=?`, []any{SeasonDone, ms(at), ms(byPerson), end.releases}
 		}
 		if end.auto != nil && end.unasked() {
-			set, args = set+`,unasked_until=?`, append(args, ms(end.unaskedUntil(at)))
+			set, args = set+`,unasked_until=?`, append(args, end.unaskedUntil(at))
 		}
 		if n, err := changedRows(tx.ExecContext(ctx, `UPDATE keep_season_searches SET `+set+` WHERE show_key=? AND season=? AND search_id=?`,
 			append(args, season.show, season.season, id)...)); err != nil || n == 0 {
+			if end.auto != nil {
+				end.auto.outcome, end.auto.notBefore = SeasonReplaced, time.Time{}
+			}
 			return err
+		}
+		if end.auto != nil {
+			end.auto.outcome = end.outcome()
+			if err := st.recordNow(ctx, HistoryEvent{Title: season.show, Event: EventSeasonSearched, Result: end.auto.outcome, Detail: HistoryDetail{Season: season.season}}); err != nil {
+				return err
+			}
 		}
 		if end.releases != "" {
 			// Every list names the releases just replaced.

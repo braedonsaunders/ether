@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"errors"
+	"fmt"
 	"slices"
 	"time"
 
@@ -70,8 +71,10 @@ type SeasonWait struct {
 	Tries    int
 	Tried    time.Time
 	// Unasked is until when no source can be asked, as the last search found.
-	// That one is not counted.
-	Unasked time.Time
+	// That one is not counted. NoSource: it found that there is none at all, so
+	// there is no other before one is added.
+	Unasked  time.Time
+	NoSource bool
 }
 
 // settled counts maxSeasonTries without an answer as one search with one.
@@ -81,6 +84,12 @@ func (w SeasonWait) settled() SeasonWait {
 	}
 	return w
 }
+
+// spent reports whether the episode was searched for often enough, and spentSQL
+// the same of its row in keep_season_candidates.
+func (w SeasonWait) spent() bool { return w.settled().Searches >= maxSeasonSearches }
+
+var spentSQL = fmt.Sprintf(`searches+CASE WHEN tries>=%d THEN 1 ELSE 0 END>=%d`, maxSeasonTries, maxSeasonSearches)
 
 // after is w once a search has ended at at: with a source's answer that was
 // ranked for the episode, or without.
@@ -100,9 +109,10 @@ func (w SeasonWait) after(answered bool, at time.Time) SeasonWait {
 // hour, then six, then daily, and one that could ask nobody when the first
 // source can be asked again (Unasked). False when there is none any more.
 func (w SeasonWait) Next() (time.Time, bool) {
-	if w = w.settled(); w.Out.IsZero() {
+	if w.Out.IsZero() || w.NoSource || w.spent() {
 		return time.Time{}, false
 	}
+	w = w.settled()
 	const day = 24 * time.Hour
 	at := w.Kept
 	if w.Out.After(w.Kept) {
@@ -120,13 +130,10 @@ func (w SeasonWait) Next() (time.Time, bool) {
 	}
 	var again time.Time
 	switch w.Searches {
-	case 0:
 	case 1:
 		again = w.Searched.Add(3 * day)
 	case 2:
 		again = w.Searched.Add(4 * day)
-	default:
-		return time.Time{}, false
 	}
 	for _, t := range []time.Time{again, retry, w.Unasked} {
 		if t.After(at) {
@@ -141,6 +148,7 @@ const (
 	SeasonAnswered   = "answered"   // at least one source answered
 	SeasonUnanswered = "unanswered" // none did
 	SeasonUnasked    = "unasked"    // none could be asked (Why)
+	SeasonReplaced   = "replaced"   // somebody else's search took its place, and it stored nothing
 )
 
 // UnaskedNoSource is why no source could be asked when none refused: there is
@@ -173,12 +181,14 @@ type SeasonSearch struct {
 // SearchSeasonAuto searches a season in the background for those of its missing
 // episodes that are due (SeasonWait.Next), maxSeasonEpisodes at most, those due
 // longest first. The caller leads (Store.AsLeader) and asks for one season at a
-// time. What a search did not find is no error.
-func (s Service) SearchSeasonAuto(ctx context.Context, show core.RatingKey, number int, missing []MissingEpisode) (SeasonSearch, error) {
+// time. It starts only while the season is as the caller saw it (seen, the marks
+// of keep_seasons), else it is ErrStale, and its end is written only by the same
+// leader. What a search did not find is no error.
+func (s Service) SearchSeasonAuto(ctx context.Context, show core.RatingKey, number int, seen int64, missing []MissingEpisode) (SeasonSearch, error) {
 	if s.ReviewSeason == nil || s.Season == nil || s.CatalogTitle == nil {
 		return SeasonSearch{}, ErrSearchFailed
 	}
-	if ok, err := s.Store.applied(ctx, "keep", 22, seasonStep, seasonAutoStep); err != nil || !ok {
+	if ok, err := s.Store.applied(ctx, "keep", 22, seasonStep, seasonAutoStep, seasonTurnStep); err != nil || !ok {
 		return SeasonSearch{}, cmp.Or(err, ErrPending)
 	}
 	ctx, done, ok := s.enter(ctx)
@@ -193,7 +203,7 @@ func (s Service) SearchSeasonAuto(ctx context.Context, show core.RatingKey, numb
 	if err != nil {
 		return SeasonSearch{}, err
 	}
-	auto := &automaticStart{missing: missing}
+	auto := &automaticStart{missing: missing, seen: seen}
 	id := rand.Text()
 	_, reserved, err := s.Store.startSeason(ctx, season, id, nil, numbers, auto)
 	if err != nil || !reserved {
@@ -203,23 +213,18 @@ func (s Service) SearchSeasonAuto(ctx context.Context, show core.RatingKey, numb
 		}
 		return out, err
 	}
-	out := SeasonSearch{Started: true, Outcome: SeasonUnanswered}
+	out := SeasonSearch{Started: true}
 	episodes := s.rankedEpisodes(ctx, season, nil, auto.chosen)
 	if len(episodes) == 0 {
 		err = s.Store.finishSeason(ctx, season, id, seasonEnd{auto: auto})
 	} else {
 		var end seasonEnd
 		end, _, err = s.runSeason(ctx, season, id, episodes, auto)
-		switch out.Why = end.answers.Refusals(); {
-		case end.unasked():
-			out.Outcome, out.NotBefore = SeasonUnasked, auto.notBefore
-			if _, held, _ := end.answers.Unasked(); len(out.Why) == 0 && !held {
-				out.Why = []string{UnaskedNoSource}
-			}
-		case end.answered():
-			out.Outcome = SeasonAnswered
+		if out.Why = end.answers.Refusals(); end.noSource() {
+			out.Why = []string{UnaskedNoSource}
 		}
 	}
+	out.Outcome, out.NotBefore = auto.outcome, auto.notBefore
 	reached := map[core.RatingKey]bool{}
 	for _, e := range episodes {
 		reached[e.keep.TitleKey] = e.reached
@@ -240,6 +245,8 @@ type automaticStart struct {
 	missing   []MissingEpisode
 	chosen    []seasonEpisode // to be ranked
 	notBefore time.Time       // of a start that was refused, or a search that could ask nobody
+	seen      int64
+	outcome   string // of the search, once its end is stored
 }
 
 // seasonStarts is when a season was last searched, and for whom.
@@ -313,7 +320,7 @@ func (s *Store) SeasonWaits(ctx context.Context, show core.RatingKey, number int
 		var w SeasonWait
 		var searched, tried, unasked int64
 		err := rows.Scan(&key, &w.Searches, &searched, &w.Tries, &tried, &unasked)
-		w.Searched, w.Tried, w.Unasked = fromMS(searched), fromMS(tried), fromMS(unasked)
+		w.Searched, w.Tried, w.Unasked, w.NoSource = fromMS(searched), fromMS(tried), fromMS(max(unasked, 0)), unasked < 0
 		out[key] = w
 		return err
 	}, show, number)
@@ -393,11 +400,25 @@ func (s *Store) countSeason(ctx context.Context, season seasonKey, end seasonEnd
 	return out, nil
 }
 
+// noSource reports that the search could ask nobody because there is no source
+// for it: none can be asked at another time, and none said why not.
+func (e seasonEnd) noSource() bool {
+	if !e.unasked() {
+		return false
+	}
+	_, held, _ := e.answers.Unasked()
+	return !held && len(e.answers.Refusals()) == 0
+}
+
 // unaskedUntil is until when a season is not searched after a search at now that
-// could ask nobody: when the first source can be asked, at the latest after
-// unaskedFor. Its start keeps its place in the household's pace, since every
-// search reads the accounts.
-func (e seasonEnd) unaskedUntil(now time.Time) time.Time {
+// could ask nobody, as unasked_until has it: when the first source can be asked,
+// at the latest after unaskedFor, and -1 for until there is a new one (noSource).
+// Its start keeps its place in the household's pace, since every search reads the
+// accounts.
+func (e seasonEnd) unaskedUntil(now time.Time) int64 {
+	if e.noSource() {
+		return -1
+	}
 	_, held, until := e.answers.Unasked()
 	switch most := now.Add(unaskedFor); {
 	case held && until.IsZero():
@@ -406,5 +427,16 @@ func (e seasonEnd) unaskedUntil(now time.Time) time.Time {
 		until = most
 	}
 	e.auto.notBefore = until
-	return until
+	return ms(until)
+}
+
+// outcome is what became of a search in the background that nobody replaced.
+func (e seasonEnd) outcome() string {
+	switch {
+	case e.unasked():
+		return SeasonUnasked
+	case e.answered():
+		return SeasonAnswered
+	}
+	return SeasonUnanswered
 }
