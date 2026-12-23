@@ -162,6 +162,13 @@ func KeepContentRefused(err error) bool {
 	return errors.Is(err, errKeepNotChosen) || errors.Is(err, errKeepDead)
 }
 
+// KeepFileMissing reports that an add or a selection ended because the torrent
+// has no file for the title, or none to tell from others: that says nothing of
+// the torrent for another title.
+func KeepFileMissing(err error) bool {
+	return errors.Is(err, core.ErrWrongContent) && !errors.Is(err, errKeepDead)
+}
+
 // ResumeKeepSelection sends only a missing file selection. Reconciliation
 // can follow another installation's claim, but only the creating installation
 // may select. The caller records each attempt before it leaves.

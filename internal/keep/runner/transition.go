@@ -112,7 +112,7 @@ type event struct {
 	result  Result
 	jitter  float64 // [0,1)
 	// Of a season's job: it has an add open once this is stored, and the
-	// selection stop that ended the one a settlement closed.
+	// reason that the one a settlement closed ended for (keep.Settled.EndedBy).
 	adding  bool
 	endedBy string
 }
@@ -146,6 +146,11 @@ func transition(j keep.Job, e event) (keep.Job, bool) {
 		case claim:
 			if running || e.node == "" || j.RetryAt.After(e.now) || j.Status == keep.JobParked && j.WaitUntil.After(e.now) {
 				return j, false
+			}
+			if j.Kind == keep.JobSeason && !e.adding && !e.now.Before(j.CreatedAt.Add(keep.SeasonJobWait)) {
+				// Its time is over: nothing is sent now that was not before.
+				j.EndSeason(keep.EndOf(keep.Attempt{}, "", e.now))
+				break
 			}
 			j.Status, j.OwnerNode, j.Found = keep.JobRunning, e.node, false
 			j.LeaseUntil = e.now.Add(lease)
@@ -343,8 +348,8 @@ func resolve(j keep.Job, e event) keep.Job {
 	if picked && (j.Status == keep.JobParked || j.Status == keep.JobFailed) {
 		j.Reason = keep.ReasonPicked
 	}
-	if last := j.CreatedAt.Add(keep.SeasonWait); season && !e.adding && j.Status == keep.JobParked && (j.WaitUntil.After(last) || j.RetryAt.After(last)) {
-		// It is looked at once more then, whatever it waits for, and ends.
+	if last := j.CreatedAt.Add(keep.SeasonJobWait); season && !e.adding && j.Status == keep.JobParked && (j.WaitUntil.After(last) || j.RetryAt.After(last)) {
+		// It is claimed once more then, whatever it waits for, and ends.
 		j.Park, j.WaitUntil = "", last
 		if j.RetryAt.After(last) {
 			j.RetryAt = last
@@ -356,7 +361,7 @@ func resolve(j keep.Job, e event) keep.Job {
 // seasonEnd is the one rule for how a season's job ends, what that is about and
 // until when. It goes on while an add of it is open. Without one it is over once
 // it has sent its release, whatever became of that, once the release cannot be
-// had or its title cannot use it, and SeasonWait after it was made.
+// had or its title cannot use it, and SeasonJobWait after it was made.
 func seasonEnd(j keep.Job, e event) (what keep.SeasonEnd, until time.Time, over bool) {
 	r := e.result
 	if r.Verdict == Matched || e.adding {
@@ -364,11 +369,11 @@ func seasonEnd(j keep.Job, e event) (what keep.SeasonEnd, until time.Time, over 
 	}
 	last, _ := j.LastAttempt()
 	switch {
-	case j.Adds > 0:
+	case j.Sent():
 	case r.Verdict == Unreleased, r.Verdict == Renumbered, IsPermanent(r.Err) && r.SelectionStop == "":
 		return keep.EndNothing, time.Time{}, true
 	case r.Verdict == NoRelease, r.Verdict == Refused, r.Verdict == Exhausted, r.Verdict == AwaitingAdd, pickSpent(j), last.Holds(e.now):
-	case !e.now.Before(j.CreatedAt.Add(keep.SeasonWait)):
+	case !e.now.Before(j.CreatedAt.Add(keep.SeasonJobWait)):
 		last = keep.Attempt{} // it has waited long enough
 	default:
 		return "", time.Time{}, false

@@ -375,8 +375,8 @@ func sooner(a, b time.Time) time.Time {
 // another release in its place.
 //
 // exact: the job has one release, which its record names (a pick, or a
-// season's). A season's job whose title has no file in the torrent, or may not
-// have it any more, leaves the item as Keep's, for others (keepItem).
+// season's). A season's job says of an item without a file for its title that
+// this is about the title alone.
 func (p *pass) ownAdd(ctx context.Context, j keep.Job, o keep.Dispatch, prior Resume, exact bool, now time.Time) (decision, bool) {
 	if o.JobID != j.ID || !o.Followed() || !o.Charged || o.ItemID == "" || p.Claim == nil || exact && !prior.dispatched(o) {
 		return decision{}, false
@@ -422,34 +422,11 @@ func (p *pass) ownAdd(ctx context.Context, j keep.Job, o keep.Dispatch, prior Re
 	}
 	d.result = p.failOwn(ctx, j, o)
 	if in := d.result.Settle; in != nil && j.Kind == keep.JobSeason && !dead {
-		kept, err := p.keepItem(ctx, rel, a, o.ItemID, files, now)
-		switch {
-		case errors.Is(err, vault.ErrDead), errors.Is(err, vault.ErrPayloadMissing):
-			return d, true // nothing in it can be bound to anybody
-		case err != nil:
-			return decision{}, false // read again
+		if in.Unusable = keep.AttemptNoFile; barred {
+			in.Unusable = keep.AttemptUnfit
 		}
-		in.Publication, in.Unusable = kept, keep.AttemptNoFile
-		d.result.Release = vault.Hold(p.Vault, kept.Hold.VaultKey)
 	}
 	return d, true
-}
-
-// keepItem is the finished item of a torrent that none of its files is bound to
-// a title of yet: its hold, with the record that lists its files, and its route.
-func (p *pass) keepItem(ctx context.Context, rel core.Release, a debrid.KeepInventory, id string, files []debrid.KeepFile, now time.Time) (*keep.Publication, error) {
-	d := decision{}
-	for _, f := range files { // the record has to list one, and lists all with it
-		if f.Size > 0 && f.Selected {
-			d.binding = keep.Binding{FilePath: f.Path, FileSize: f.Size}
-			break
-		}
-	}
-	if err := p.describe(ctx, &d, rel, files, now); err != nil {
-		return nil, err
-	}
-	_, selection := fileList(files)
-	return &keep.Publication{Hold: d.hold, Route: keep.Route{ProviderID: a.ProviderID, AccountFP: a.Fingerprint, ItemID: id, Origin: keep.OriginMatched, Status: keep.RoutePresent, Selection: selection, SeenAt: now}}, nil
 }
 
 // ownFiles reads the files of the finished item of j's own add o by its id; not
@@ -603,7 +580,7 @@ func (p *pass) bindSelection(ctx context.Context, j keep.Job, id string, sel deb
 	if err = p.Store.CheckLease(ctx, live); err != nil {
 		return err
 	}
-	_, err = p.Store.BindSelection(ctx, id, sel.ItemID, sel.FileIDs)
+	_, err = p.Store.BindJobSelection(ctx, j.Kind, id, sel.ItemID, sel.FileIDs)
 	return err
 }
 
@@ -707,8 +684,12 @@ func (p *pass) resume(ctx context.Context, j keep.Job, d keep.Dispatch, profile 
 	if sent && p.loaded {
 		p.changed(d.AccountFP, d.ContentKey)
 	}
-	if debrid.KeepContentRefused(r.Err) {
-		return ended() // the item holds other or dead content
+	if debrid.KeepContentRefused(r.Err) { // the item holds other or dead content
+		missing := season && debrid.KeepFileMissing(r.Err)
+		if r = ended(); missing && r.Settle != nil {
+			r.Settle.Unusable = keep.AttemptNoFile
+		}
+		return r
 	}
 	if reason := debrid.KeepSelectionStop(r.Err, sent); reason != "" {
 		return stop(reason)
@@ -736,6 +717,9 @@ func (p *pass) answer(ctx context.Context, j keep.Job, t *core.Title, a debrid.K
 		},
 	}
 	in.CachedOnly = !p.downloads()
+	if j.Kind == keep.JobSeason && rc.Outcome == debrid.KeepFailed && debrid.KeepFileMissing(r.Err) {
+		in.Unusable = keep.AttemptNoFile
+	}
 	r.Settle = in
 	defer func() { in.RetryAt = core.SourceRetryAt(r.Err) }()
 	// An add whose login is refused is no add: the account cannot be used, and

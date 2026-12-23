@@ -216,6 +216,18 @@ func TestBindEpisodesPartly(t *testing.T) {
 		t.Fatal(got, err)
 	}
 
+	// An item on an account whose user nobody knows at the moment.
+	w = newSeasonShow(t, 6, 6)
+	second = w.has("two", func(context.Context) ([]debrid.KeepFile, error) { return w.files, nil })
+	second.Fingerprint, second.Items = "another user", w.account.Items
+	w.more = []debrid.KeepInventory{second}
+	w.holds()
+	w.account = w.has("one", func(context.Context) ([]debrid.KeepFile, error) { return w.files[:4], nil })
+	w.more[0].Fingerprint, w.more[0].CredentialFP = "", "new cred"
+	if got, err := w.bindAll(6); err != nil || count(got, FilledBound) != 3 || got[5] != FilledUnclear || got[6] != FilledUnclear {
+		t.Fatal("an account not identified:", got, err)
+	}
+
 	w = newSeasonShow(t, 6, 6)
 	w.holds()
 	alias := w.account

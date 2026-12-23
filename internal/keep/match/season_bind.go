@@ -24,9 +24,8 @@ const (
 )
 
 // BindEpisodes binds episodes of a kept show (its keep, and theirs), keep.BindMost
-// at most, to the torrent content, which Keep holds: for another of them, or for
-// none yet, after the job that got it found no file for its own. Each gets its
-// own file, by the proof the season's job goes by (anotherShow). It searches for
+// at most, to the torrent content, which another title holds. Each gets its own
+// file, by the proof the season's job goes by (namedOtherwise). It searches for
 // nothing and lists no account, reads each item once and binds all in one
 // transaction. After an error nothing is bound; it can be called again.
 func (s Sources) BindEpisodes(ctx context.Context, show int64, content string, keeps []int64) (map[int64]Filled, error) {
@@ -55,7 +54,7 @@ func (s Sources) BindEpisodes(ctx context.Context, show int64, content string, k
 	if err != nil || len(vacant) == 0 {
 		return out, err
 	}
-	held, loose, not, err := p.heldPack(ctx, kept.TitleKey, content)
+	held, not, err := p.heldPack(ctx, kept.TitleKey, content)
 	if err != nil {
 		return out, err
 	}
@@ -123,7 +122,7 @@ func (s Sources) BindEpisodes(ctx context.Context, show int64, content string, k
 		var rest []want
 		for _, w := range open {
 			f := &found{want: w}
-			if f.addItem(w.title, w.row, it.on, it.id, it.files, now, keep.Marked{}) && !anotherShow(f.binding.FilePath, w.title, w.row, it.files) {
+			if f.addItem(w.title, w.row, it.on, it.id, it.files, now, keep.Marked{}) && !namedOtherwise(f.binding.FilePath, w.title, w.row, it.files) {
 				here, there[w.vacancy.KeepID] = append(here, f), true
 			} else {
 				rest = append(rest, w)
@@ -189,15 +188,7 @@ func (s Sources) BindEpisodes(ctx context.Context, show int64, content string, k
 	if !keep.VerifyTorrent(ctx, p.Vault, key, files...) || !p.privacyHolds(ctx, record) {
 		return out, nil
 	}
-	if loose {
-		// Nothing else keeps the items from being removed.
-		for _, it := range items {
-			if started, err := p.RemovalStarted(ctx, it.on.CredentialFP, it.id, content); err != nil || started {
-				return out, err
-			}
-		}
-	}
-	bound, err := p.Store.BindHeld(ctx, show, content, loose, fills, record.publicationCheck(p.accounts))
+	bound, err := p.Store.BindHeld(ctx, show, content, fills, record.publicationCheck(p.accounts))
 	if err != nil {
 		return out, err
 	}
@@ -210,39 +201,37 @@ func (s Sources) BindEpisodes(ctx context.Context, show int64, content string, k
 	return out, nil
 }
 
-// heldPack is the torrent content as Keep holds it, or why none of the show's
-// episodes gets a file of it. loose: no title is bound to it.
-func (p *pass) heldPack(ctx context.Context, show core.RatingKey, content string) (r core.Release, loose bool, not Filled, err error) {
-	h, bound, loose, err := p.Store.TorrentHold(ctx, content)
-	if errors.Is(err, keep.ErrNotFound) || err == nil && h.VaultKey == "" {
-		return r, loose, FilledUnclear, nil
-	}
-	if err != nil {
-		return r, loose, "", err
-	}
-	if !bound && !loose {
-		return r, loose, FilledSkipped, nil // picked by hand, for its title alone
-	}
-	if !severalEpisodes(h.Name) {
-		return r, loose, FilledUseless, nil
+// heldPack is the torrent content as another title holds it, or why none of the
+// show's episodes gets a file of it.
+func (p *pass) heldPack(ctx context.Context, show core.RatingKey, content string) (r core.Release, not Filled, err error) {
+	h, picked, err := p.Store.TorrentHold(ctx, content)
+	switch {
+	case errors.Is(err, keep.ErrNotFound) || err == nil && h.VaultKey == "":
+		return r, FilledUnclear, nil
+	case err != nil:
+		return r, "", err
+	case picked:
+		return r, FilledSkipped, nil // for its title alone
+	case !severalEpisodes(h.Name):
+		return r, FilledUseless, nil
 	}
 	episodes, err := p.Episodes(ctx, show)
 	if err != nil {
-		return r, loose, "", err
+		return r, "", err
 	}
 	otherwise, err := p.numberedOtherwise(ctx, episodes)
 	if err != nil {
-		return r, loose, "", err
+		return r, "", err
 	}
 	if otherwise[h.VaultKey] {
-		return r, loose, FilledUseless, nil
+		return r, FilledUseless, nil
 	}
 	r, err = p.recorded(ctx, h)
 	switch {
 	case errors.Is(err, vault.ErrNotFound):
-		return r, loose, FilledUnclear, nil
+		return r, FilledUnclear, nil
 	case errors.Is(err, vault.ErrDead):
-		return r, loose, FilledUseless, nil
+		return r, FilledUseless, nil
 	}
-	return r, loose, "", err
+	return r, "", err
 }

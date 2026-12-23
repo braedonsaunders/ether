@@ -50,13 +50,13 @@ func TestSeasonJobVerdicts(t *testing.T) {
 		{name: "stood still, sent", adds: 1, had: note("stalled", "acct"), want: "failed no-release", end: keep.EndAccount},
 		{name: "answer lost, sent", adds: 1, had: note("unconfirmed-miss", ""), want: "failed no-release", end: keep.EndAccount},
 		{name: "account full, sent", adds: 1, had: note("account-full", ""), want: "failed no-release", end: keep.EndAccount},
-		{name: "without its file", adds: 1, had: note(keep.AttemptNoFile, ""), want: "failed no-release", end: keep.EndHeld},
+		{name: "without its file", adds: 1, had: note(keep.AttemptNoFile, ""), want: "failed no-release", end: keep.EndEpisode},
 	} {
 		for _, at := range []struct {
 			name   string
 			age    time.Duration
 			adding bool
-		}{{"at once", time.Minute, false}, {"a day later", keep.SeasonWait, false}, {"its add open", 9 * keep.SeasonWait, true}} {
+		}{{"at once", time.Minute, false}, {"a day later", keep.SeasonJobWait, false}, {"its add open", 9 * keep.SeasonJobWait, true}} {
 			t.Run(tc.name+", "+at.name, func(t *testing.T) {
 				made := now.Add(-at.age)
 				j := keep.Job{ID: 1, Kind: keep.JobSeason, Status: keep.JobRunning, OwnerNode: "a", LeaseUntil: now.Add(time.Minute), ResumeRelease: release.Encode(), Attempts: tc.had, Adds: tc.adds, CreatedAt: made}
@@ -65,7 +65,7 @@ func TestSeasonJobVerdicts(t *testing.T) {
 					t.Fatalf("%+v", got)
 				}
 				want, end := tc.want, tc.end
-				if at.age == keep.SeasonWait && tc.late != "" {
+				if at.age == keep.SeasonJobWait && tc.late != "" {
 					want, end = "failed no-release", tc.late
 				}
 				if at.adding && tc.result.Verdict != Matched {
@@ -80,7 +80,7 @@ func TestSeasonJobVerdicts(t *testing.T) {
 				if what, _ := got.SeasonEnd(); what != end {
 					t.Errorf("about %q, want %q", what, end)
 				}
-				last := made.Add(keep.SeasonWait)
+				last := made.Add(keep.SeasonJobWait)
 				if got.Status == keep.JobParked && (got.Park != "" || got.WaitUntil.After(last) || got.RetryAt.After(last)) {
 					t.Errorf("nobody looks at it by %s: %+v", last, got)
 				}
@@ -92,6 +92,32 @@ func TestSeasonJobVerdicts(t *testing.T) {
 	}
 }
 
+// A job whose time is over is not claimed for work, so nothing is sent then; one
+// with an add open is, and so is one in time.
+func TestSeasonJobClaimedTooLate(t *testing.T) {
+	now := time.Unix(1000000, 0)
+	release := keep.Pick{Version: 1, Source: "ix", Release: "pack", Content: fmt.Sprintf("%040x", 1)}.Encode()
+	for _, tc := range []struct {
+		name   string
+		kind   keep.JobKind
+		age    time.Duration
+		adding bool
+		want   keep.JobStatus
+	}{
+		{"in time", keep.JobSeason, keep.SeasonJobWait - time.Second, false, keep.JobRunning},
+		{"too late", keep.JobSeason, keep.SeasonJobWait, false, keep.JobFailed},
+		{"its add open", keep.JobSeason, 9 * keep.SeasonJobWait, true, keep.JobRunning},
+		{"an ordinary one", keep.JobAdd, 9 * keep.SeasonJobWait, false, keep.JobRunning},
+	} {
+		j := keep.Job{ID: 1, Kind: tc.kind, Status: keep.JobQueued, ResumeRelease: release, CreatedAt: now.Add(-tc.age)}
+		got, ok := transition(j, event{action: claim, node: "a", now: now, current: true, adding: tc.adding})
+		what, until := got.SeasonEnd()
+		if over := tc.want == keep.JobFailed; !ok || got.Status != tc.want || over != (what == keep.EndAccount && until.Equal(now.Add(keep.HeldFor)) && got.OwnerNode == "") {
+			t.Errorf("%s: %+v", tc.name, got)
+		}
+	}
+}
+
 // How a settlement goes on: an add that closes ends the job, whatever the step
 // said, and one that stays open does not.
 func TestSeasonJobContinuation(t *testing.T) {
@@ -99,7 +125,7 @@ func TestSeasonJobContinuation(t *testing.T) {
 	hash := fmt.Sprintf("%040x", 1)
 	for action, over := range map[keep.DispatchAction]bool{keep.DispatchClose: true, keep.DispatchWait: false, keep.DispatchFollow: false, keep.DispatchResume: false} {
 		j := keep.Job{ID: 1, Kind: keep.JobSeason, Status: keep.JobParked, Adds: 1, ResumeRelease: keep.Pick{Version: 1, Source: "ix", Release: "pack", Content: hash}.Encode(),
-			Attempts: []keep.Attempt{{ReleaseID: "pack", Content: hash, Outcome: "failed"}}, CreatedAt: now.Add(-9 * keep.SeasonWait)}
+			Attempts: []keep.Attempt{{ReleaseID: "pack", Content: hash, Outcome: "failed"}}, CreatedAt: now.Add(-9 * keep.SeasonJobWait)}
 		got, err := Continuation(Result{Verdict: NoRelease})(j, keep.Settled{Current: true, Decision: keep.DispatchDecision{Action: action}, EndedBy: keep.StopInstallation}, now)
 		if what, _ := got.SeasonEnd(); err != nil || over != (got.Status == keep.JobFailed) || over && what != keep.EndAccount {
 			t.Errorf("action %v: %+v, %v", action, got, err)

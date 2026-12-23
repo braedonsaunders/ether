@@ -53,6 +53,7 @@ func TestSeasonJobPermission(t *testing.T) {
 		{"stopped, and a person's", func(w *showWorld) { w.person(); stop(w) }, false},
 		{"its season taken out", func(w *showWorld) { w.change(ShowEdit{Policy: &Policy{Seasons: []int{2}}}) }, false},
 		{"its season taken out, and a person's", func(w *showWorld) { w.person(); w.change(ShowEdit{Policy: &Policy{Seasons: []int{2}}}) }, false},
+		{"itself off, and a person's", func(w *showWorld) { w.person(); w.choose(sxe(1, 1), choiceOff) }, false},
 		{"only a person's", func(w *showWorld) {
 			w.person()
 			w.exec(`DELETE FROM keep_reasons WHERE reason='monitor'`)
@@ -259,6 +260,7 @@ func TestSeasonJobEnds(t *testing.T) {
 	}{
 		{name: "refused", last: Attempt{Outcome: "refused"}, want: EndRelease},
 		{name: "never arrived", last: Attempt{Outcome: "not-arrived"}, want: EndRelease},
+		{name: "not seen, which proves nothing", last: Attempt{Outcome: "not-arrived"}, stop: endUnproven, want: EndAccount, until: hours},
 		{name: "failed", last: Attempt{Outcome: "failed"}, want: EndRelease},
 		{name: "failed on an account", last: Attempt{Outcome: "failed", Account: "acct"}, want: EndAccount, until: week},
 		{name: "stood still on an account", last: Attempt{Outcome: "stalled", Account: "acct"}, want: EndAccount, until: week},
@@ -274,7 +276,7 @@ func TestSeasonJobEnds(t *testing.T) {
 		{name: "nothing known", want: EndAccount, until: hours},
 		{name: "does not fit", last: Attempt{Outcome: AttemptUnfit}, want: EndEpisode},
 		{name: "the wrong file", last: Attempt{Outcome: WrongFile}, want: EndEpisode},
-		{name: "no file for it", last: Attempt{Outcome: AttemptNoFile}, want: EndHeld},
+		{name: "no file for it", last: Attempt{Outcome: AttemptNoFile}, want: EndEpisode},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got, until := EndOf(tc.last, tc.stop, at); got != tc.want || !until.Equal(tc.until) {
@@ -335,7 +337,7 @@ func TestSeasonJobEnds(t *testing.T) {
 func TestStartSeasonJob(t *testing.T) {
 	off := false
 	start := func(w *showWorld, v Vacancy) (Job, error) {
-		return w.s.StartSeasonJob(w.t.Context(), v, "batch", offered)
+		return w.s.StartSeasonJob(w.t.Context(), w.show.ID, v, "batch", offered)
 	}
 	for _, tc := range []struct {
 		name    string
@@ -360,6 +362,7 @@ func TestStartSeasonJob(t *testing.T) {
 			must(w.s.RemoveReason(w.t.Context(), w.find(sxe(1, 1)).ID, showReason(w.show.ID)))
 		}, false},
 		{"the show does nothing by itself", func(w *showWorld) { w.change(ShowEdit{Auto: &off}) }, false},
+		{"the show stopped", (*showWorld).stop, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			w := newShowWorld(t, Policy{All: true}, 1)
@@ -385,9 +388,15 @@ func TestStartSeasonJob(t *testing.T) {
 	id := w.find(sxe(1, 1)).ID
 	v := must(w.s.Vacancies(t.Context(), []int64{id}))[id]
 	for _, p := range []Pick{{}, {Version: 1, Source: "ix", Release: "pack"}} {
-		if _, err := w.s.StartSeasonJob(t.Context(), v, "", p); !errors.Is(err, ErrInvalidJob) {
+		if _, err := w.s.StartSeasonJob(t.Context(), w.show.ID, v, "", p); !errors.Is(err, ErrInvalidJob) {
 			t.Errorf("%+v: %v", p, err)
 		}
+	}
+	// What another job's record says of its own way is not taken over.
+	used := offered
+	used.Sent, used.End, used.EndUntil = true, EndAccount, 7
+	if j := must(w.s.StartSeasonJob(t.Context(), w.show.ID, v, "", used)); j.ResumeRelease != offered.Encode() {
+		t.Errorf("record %s", j.ResumeRelease)
 	}
 	if _, err := w.s.AddJob(t.Context(), Job{KeepID: id, Kind: JobSeason, ResumeRelease: offered.Encode()}); !errors.Is(err, ErrInvalidJob) {
 		t.Errorf("made without its vacancy: %v", err)
@@ -416,13 +425,69 @@ func TestSeasonJobSendsOnce(t *testing.T) {
 			t.Errorf("%s: %v", tc.name, err)
 		}
 	}
+	// An add that was begun and then not charged, as when the login is refused,
+	// was the one all the same; the job's worker goes on with the job it has.
+	w := newShowWorld(t, Policy{All: true}, 1)
+	w.pass(20)
+	j := w.season(Job{Status: JobRunning})
+	d := must(w.s.BeginDispatch(t.Context(), dispatchFor(j, "acct", hashA)))
+	check(t, w.s.CheckLease(t.Context(), j))
+	out := must(w.s.SettleDispatch(t.Context(), inline(j), Settlement{DispatchID: d.ID, Receipt: Receipt{Outcome: ReceiptUnsent}}, func(j Job, _ Settled, _ time.Time) (Job, error) {
+		if !j.Sent() || j.Adds != 0 {
+			t.Errorf("job %+v", j)
+		}
+		j.Status, j.OwnerNode, j.LeaseUntil = JobQueued, "", time.Time{}
+		return j, nil
+	}))
+	if j = must(w.s.Job(t.Context(), j.ID)); out.Decision.Action != DispatchRelease || !j.Sent() || !SamePick(j.ResumeRelease, offered.Encode()) || !(Job{ResumeRelease: NextPick(j.ResumeRelease, offered.Encode(), false)}).Sent() {
+		t.Errorf("%v, job %+v", out.Decision, j)
+	}
 	for _, change := range []string{`UPDATE keep_jobs SET status='cancelled',due_at=NULL`, `DELETE FROM keep_jobs`} {
 		w := newShowWorld(t, Policy{All: true}, 1)
 		w.pass(20)
 		d := must(w.s.BeginDispatch(t.Context(), dispatchFor(w.season(Job{Status: JobRunning}), "acct", hashA)))
 		w.exec(change)
-		if _, err := w.s.BindSelection(t.Context(), d.ID, "T1", []string{"1"}); !errors.Is(err, ErrStale) {
+		if _, err := w.s.BindJobSelection(t.Context(), JobSeason, d.ID, "T1", []string{"1"}); !errors.Is(err, ErrStale) {
 			t.Errorf("%s: %v", change, err)
+		}
+	}
+}
+
+// An add nobody finds: only an account that can prove it is not there says that
+// the release did not arrive.
+func TestSeasonJobNotFound(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		seen   bool // its item was there once
+		proven bool
+		want   SeasonEnd
+	}{
+		{"never seen, no proof", false, false, EndAccount},
+		{"never seen", false, true, EndAccount},
+		{"seen before, no proof", true, false, EndAccount},
+		{"seen before", true, true, EndRelease},
+	} {
+		w := newShowWorld(t, Policy{All: true}, 1)
+		ctx := t.Context()
+		w.pass(20)
+		j := w.season(Job{Status: JobRunning})
+		d := must(w.s.BeginDispatch(ctx, dispatchFor(j, "acct", hashA)))
+		if tc.seen {
+			w.exec(`UPDATE keep_dispatches SET state=?,item_id='T1',charged=1 WHERE dispatch_id=?`, DispatchPending, d.ID)
+		}
+		j = must(w.s.Job(ctx, j.ID))
+		j.Status, j.Outcome, j.WaitUntil = JobParked, JobDownloading, d.ReadAt
+		j = must(w.s.UpdateJob(ctx, j))
+		w.clock.db = w.clock.db.Add(3 * time.Hour)
+		var ended Job
+		out, err := w.s.SettleDispatch(ctx, leader, Settlement{DispatchID: d.ID, Reading: Reading{State: ReadComplete, At: w.clock.db, Item: ItemAbsent, Proven: tc.proven}}, func(j Job, out Settled, at time.Time) (Job, error) {
+			last, _ := j.LastAttempt()
+			j.EndSeason(EndOf(last, out.EndedBy, at))
+			ended = j
+			return j, nil
+		})
+		if end, _ := ended.SeasonEnd(); err != nil || out.Decision.Action != DispatchClose || end != tc.want {
+			t.Errorf("%s: about %q, %+v, %v", tc.name, end, out, err)
 		}
 	}
 }

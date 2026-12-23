@@ -1329,6 +1329,11 @@ func (r Resume) itself(rows []core.Release) []core.Release {
 	for _, row := range rows {
 		if row.TorrentInfoHash() == r.Content && len(out) == 0 {
 			row.ID, row.IndexerID, row.Name, row.Size = r.Release, r.Source, r.Name, r.Size
+			if mine := r.target(); mine != nil && row.Target != nil {
+				target := *row.Target
+				target.PackID, target.FileName = mine.PackID, mine.FileName // its source's own words
+				row.Target = &target
+			}
 			out = append(out, row)
 		}
 	}

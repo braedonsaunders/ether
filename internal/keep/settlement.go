@@ -87,11 +87,9 @@ type Settlement struct {
 	// Search is the search that led the job's owner here, for the title's
 	// history: a bind records it.
 	Search *HistorySearch
-	// Unusable, with an ItemUnusable of the job's owner, is the attempt that
-	// says what the item is no use for, "" for one that is of no use at all
-	// (attemptFailed). With AttemptNoFile or AttemptUnfit a Publication keeps the
-	// item for other titles: its hold and route are written, and nothing is
-	// bound to them.
+	// Unusable is what the job's owner says of an add that closes, instead of
+	// attemptFailed: the torrent is of no use to this title alone (AttemptNoFile,
+	// AttemptUnfit).
 	Unusable string
 	// Notes are what the step that led here says of releases (NoteAttempts).
 	// It met them before this add, so they stand before the add's own note.
@@ -119,7 +117,8 @@ type Settled struct {
 	Charged bool
 	// Bound: the item became the job's choice.
 	Bound bool
-	// EndedBy is the selection stop that ended the add, if one did.
+	// EndedBy is what ended the add, where its attempt does not say it: the
+	// selection stop, or endUnproven.
 	EndedBy string
 	// Current: the job's settings and binding revisions are current.
 	Current bool
@@ -331,7 +330,7 @@ func (s *Store) SettleDispatch(ctx context.Context, by Settler, in Settlement, n
 		switch {
 		case ended != "":
 			outcome = ended
-		case in.Unusable != "" && in.Reading.State == ReadAdoption && dec.Action == DispatchClose:
+		case in.Unusable != "" && dec.Action == DispatchClose:
 			outcome = in.Unusable
 		}
 		closed := dec.Action == DispatchClose
@@ -383,6 +382,8 @@ func (s *Store) SettleDispatch(ctx context.Context, by Settler, in Settlement, n
 		}
 		if closed && (ended == attemptFailed || in.Reading.State == ReadAdoption && in.SelectionStop != "") {
 			out.EndedBy = why
+		} else if closed && outcome == "not-arrived" && in.Reading.Item == ItemAbsent && !in.Reading.Proven {
+			out.EndedBy = endUnproven
 		}
 		live := j.Status == JobRunning && ms(j.LeaseUntil) > ms(at)
 		if inline && (j.ID != by.Owner.ID || j.Revision != by.Owner.Revision || !live || j.OwnerNode != by.Node || !fresh) || !inline && j.Status == JobRunning {
@@ -457,16 +458,6 @@ func (s *Store) SettleDispatch(ctx context.Context, by Settler, in Settlement, n
 				return err
 			}
 			out.Bound = true
-		}
-		if closed && outcome == in.Unusable && in.Publication != nil && described && (descriptorPrivate || !d.Private) {
-			r.Origin = OriginMatched
-			var claimID *string
-			if linkOf(d, in.Receipt, in.Claim, in.Reading.ItemID, "") == LinkCreated {
-				r.Origin, claimID = OriginAdded, &d.ClaimID
-			}
-			if _, err := st.publishLocked(ctx, former, in.Publication.Hold, r, claimID, func(Hold) error { return nil }); err != nil {
-				return err
-			}
 		}
 		switch dec.Action {
 		case DispatchRelease:
@@ -793,8 +784,8 @@ const UnconfirmedMisses = 3
 // profile, pins or blocks do not take (any more).
 const AttemptUnfit = "unfit"
 
-// AttemptNoFile is the attempt record of a season's release whose torrent is
-// there, finished, without a file for the title.
+// AttemptNoFile is the attempt record of a season's release whose torrent has no
+// file for the title.
 const AttemptNoFile = "no-file"
 
 // attemptHeld is the attempt record of a release an account has already

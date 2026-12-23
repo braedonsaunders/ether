@@ -962,7 +962,7 @@ func (s *signal) take() (<-chan struct{}, uint64) {
 func (w worker) advance(ctx context.Context, j keep.Job, a action, r Result) (keep.Job, error) {
 	return w.store.Advance(ctx, j, w.node, w.epoch, func(tx *keep.Store, current keep.Job, now time.Time, valid bool) (keep.Job, error) {
 		adding := false
-		if current.Kind == keep.JobSeason && a == finish {
+		if current.Kind == keep.JobSeason && (a == claim || a == finish) {
 			open, err := tx.TitleDispatches(ctx, current.KeepID, current.TitleKey)
 			if err != nil {
 				return keep.Job{}, err

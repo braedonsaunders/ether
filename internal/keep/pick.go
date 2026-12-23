@@ -55,6 +55,8 @@ type Pick struct {
 	// (core.Release.SourceLanguage). Only a season's job has it: it is ranked
 	// without its source.
 	Language string `json:"language,omitempty"`
+	// Sent: a season's job has begun its one add (Job.Sent).
+	Sent bool `json:"sent,omitempty"`
 	// End and EndUntil (milliseconds) are how a season's job ended
 	// (Job.SeasonEnd).
 	End      SeasonEnd `json:"end,omitempty"`
@@ -98,8 +100,8 @@ func SamePick(old, next string) bool {
 
 // NextPick is the one rule for the record a picked job keeps after a pass:
 // next when it names the same pick (SamePick), else old; private when old
-// was, next is, or the pass saw the release private (seen), and from a
-// season's list when either is. Both flags are sticky.
+// was, next is, or the pass saw the release private (seen), from a season's
+// list when either is, and sent when old was. These flags are sticky.
 func NextPick(old, next string, seen bool) string {
 	rec := old
 	if next != "" && SamePick(old, next) {
@@ -110,8 +112,8 @@ func NextPick(old, next string, seen bool) string {
 		return rec
 	}
 	_ = json.Unmarshal([]byte(old), &o)
-	private, season := !n.Private && (seen || o.Private), !n.Season && o.Season
-	if !private && !season {
+	private, season, sent := !n.Private && (seen || o.Private), !n.Season && o.Season, !n.Sent && o.Sent
+	if !private && !season && !sent {
 		return rec
 	}
 	var m map[string]json.RawMessage
@@ -120,6 +122,9 @@ func NextPick(old, next string, seen bool) string {
 	}
 	if private {
 		m["private"] = json.RawMessage("true")
+	}
+	if sent {
+		m["sent"] = json.RawMessage("true")
 	}
 	if season {
 		m["season"] = json.RawMessage("true")

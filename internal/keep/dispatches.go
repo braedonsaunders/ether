@@ -200,7 +200,8 @@ func scanPaged(row interface{ Scan(...any) error }) (Dispatch, error) {
 // else is refused (ErrTitleAddOpen). A job nothing may be done for is stale
 // (permitted). Leadership: the epoch of an AsLeader view, else d.Epoch; epoch 0
 // only while no node leads (a server without a cluster). It changes no
-// job: neither its revision nor its adds.
+// job: neither its revision nor its adds, but for the note of a season's job
+// that it has sent (noteSent).
 func (s *Store) BeginDispatch(ctx context.Context, d Dispatch) (Dispatch, error) {
 	d.ContentKey = strings.ToLower(d.ContentKey)
 	if s.epoch != 0 {
@@ -248,11 +249,7 @@ func (s *Store) BeginDispatch(ctx context.Context, d Dispatch) (Dispatch, error)
 		if err := tx.QueryRowContext(ctx, reservedSQL, j.ID).Scan(&reserved); err != nil {
 			return err
 		}
-		most := MaxAdds
-		if j.Kind == JobSeason {
-			most = 1 // whatever becomes of it, the season decides what is next
-		}
-		if j.Adds+reserved >= most {
+		if j.Adds+reserved >= MaxAdds || j.Kind == JobSeason && j.Sent() {
 			return ErrSendsSpent
 		}
 		open, err := st.TitleDispatches(ctx, j.KeepID, j.TitleKey)
@@ -307,6 +304,11 @@ VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'[]',0,?,?,?) ON CO
 		if err != nil {
 			return err
 		}
+		if j.Kind == JobSeason {
+			if err := st.noteSent(ctx, j); err != nil {
+				return err
+			}
+		}
 		begun := out
 		begun.Search = d.Search
 		return st.recordStarted(ctx, begun, at)
@@ -340,7 +342,8 @@ func dispatchLeader(ctx context.Context, tx *sql.Tx, pool *sql.DB, node string, 
 }
 
 // BindSelection records, by dispatch ID, the item a file selection is about
-// to go to and its exact file IDs. The item cannot change once recorded, a queued dispatch
+// to go to and its exact file IDs. It does not depend on the title still
+// being kept, but for a season's job (BindJobSelection). The item cannot change once recorded, a queued dispatch
 // has no item to select on, and at most MaxSelections selections are
 // recorded across restarts. It is fenced as BeginDispatch is, by the
 // leadership of this view (AsLeader), not the epoch the row was begun
@@ -348,9 +351,15 @@ func dispatchLeader(ctx context.Context, tx *sql.Tx, pool *sql.DB, node string, 
 // the row is read after the leadership lock. The row's next reading moves,
 // never earlier, to DispatchReadAfter after the latest the selection can
 // leave (DispatchSendBound). Whether the job's lease and settings still
-// allow the selection is the caller's to check; that the job is still at work
-// and something may still be done for it is checked here (permittedAdd).
+// allow the selection is the caller's to check; that something may still be
+// done for the title is checked here (permittedAdd).
 func (s *Store) BindSelection(ctx context.Context, dispatchID, itemID string, fileIDs []string) (Dispatch, error) {
+	return s.BindJobSelection(ctx, "", dispatchID, itemID, fileIDs)
+}
+
+// BindJobSelection is BindSelection for an add of a job of the kind given: that
+// of a season's has to be at work still.
+func (s *Store) BindJobSelection(ctx context.Context, kind JobKind, dispatchID, itemID string, fileIDs []string) (Dispatch, error) {
 	if itemID == "" || len(fileIDs) == 0 || slices.Contains(fileIDs, "") {
 		return Dispatch{}, fmt.Errorf("keep: invalid selection")
 	}
@@ -373,7 +382,7 @@ func (s *Store) BindSelection(ctx context.Context, dispatchID, itemID string, fi
 		if err := dispatchLeader(ctx, tx, s.pool, s.leader, s.epoch); err != nil {
 			return err
 		}
-		if ok, err := s.WithTx(tx).permittedAdd(ctx, d); err != nil || !ok {
+		if ok, err := s.WithTx(tx).permittedAdd(ctx, d, kind); err != nil || !ok {
 			return cmp.Or(err, ErrStale)
 		}
 		at, err := s.WithTx(tx).DatabaseTime(ctx)

@@ -1054,15 +1054,15 @@ func (s *Store) HeldTorrents(ctx context.Context, titles []core.RatingKey) ([]Ho
 	return out, err
 }
 
-// TorrentHold is the hold of the torrent content, ErrNotFound without one.
-// bound: a title is bound to it, though not only by a pick, which counts for its
-// title alone (HeldTorrents); loose: none is.
-func (s *Store) TorrentHold(ctx context.Context, content string) (h Hold, bound, loose bool, err error) {
-	if h, err = scanHold(s.db.QueryRowContext(ctx, `SELECT `+holdColumns+` FROM keep_holds WHERE protocol=? AND content_key=?`, core.ProtocolTorrent, content)); err != nil {
-		return Hold{}, false, false, err
+// TorrentHold is the hold of the torrent content that a title is bound to,
+// ErrNotFound without one. picked: only by a pick, which counts for its title
+// alone (HeldTorrents).
+func (s *Store) TorrentHold(ctx context.Context, content string) (h Hold, picked bool, err error) {
+	if h, err = scanHold(s.db.QueryRowContext(ctx, `SELECT `+holdColumns+` FROM keep_holds WHERE protocol=? AND content_key=? AND EXISTS(SELECT 1 FROM keep_bindings WHERE hold_id=keep_holds.id)`, core.ProtocolTorrent, content)); err != nil {
+		return Hold{}, false, err
 	}
-	err = s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM keep_bindings WHERE hold_id=? AND bound_by<>?),NOT EXISTS(SELECT 1 FROM keep_bindings WHERE hold_id=?)`, h.ID, BoundByPick, h.ID).Scan(&bound, &loose)
-	return h, bound, loose, err
+	err = s.db.QueryRowContext(ctx, `SELECT NOT EXISTS(SELECT 1 FROM keep_bindings WHERE hold_id=? AND bound_by<>?)`, h.ID, BoundByPick).Scan(&picked)
+	return h, picked, err
 }
 
 // HasNoCopy reports whether the keep has the title and no copy for it.

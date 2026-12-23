@@ -208,6 +208,13 @@ func (p *pass) heldItems(ctx context.Context, r core.Release, try func(heldItem)
 	var unread error
 	look := probes{prefix: sha256.New()}
 	look.candidate(r, nil)
+	// An item on an account that no provider is known for: it can be the one
+	// whose user is not known now.
+	unknown := slices.ContainsFunc(p.accounts, func(a debrid.KeepInventory) bool { return a.Fingerprint == "" })
+	for fp, held := range ids {
+		on := func(a debrid.KeepInventory) bool { return a.Fingerprint == fp }
+		partly = partly || unknown && len(held[hash]) > 0 && !slices.ContainsFunc(p.accounts, on)
+	}
 	for _, a := range p.accounts {
 		if !debrid.KeepConfirmsByID(a.Kind) {
 			partly = partly || len(ids[a.Fingerprint][hash]) > 0

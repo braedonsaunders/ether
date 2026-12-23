@@ -65,19 +65,18 @@ type Fill struct {
 // BindMost is how many titles are bound at once.
 const BindMost = 64
 
-// BindHeld binds titles of a show to files of the torrent content, which Keep
-// holds, and returns the keeps it bound: in one transaction, with one question to
+// BindHeld binds titles of a show to files of the torrent content, which another
+// title has bound already, and returns the keeps it bound: in one transaction, with one question to
 // the show and one word to whoever listens. A title that is not as its vacancy
 // says any more, that is not wanted or not allowed, or that the show does nothing
-// for by itself (filledBy), is left out. loose: no title was bound to the torrent
-// when it was read. ErrStale: the torrent is not held as it was read. check is
-// asked before anything is written.
-func (s *Store) BindHeld(ctx context.Context, show int64, content string, loose bool, fills []Fill, check func() error) (bound []int64, err error) {
+// for by itself (filledBy), is left out. ErrStale: the torrent is not held as it
+// was read. check is asked before anything is written.
+func (s *Store) BindHeld(ctx context.Context, show int64, content string, fills []Fill, check func() error) (bound []int64, err error) {
 	if len(fills) > BindMost {
 		return nil, errTooMany
 	}
 	err = s.WithLeaderTx(ctx, func(tx *sql.Tx) (err error) {
-		bound, err = s.WithTx(tx).bindPage(ctx, show, content, loose, fills, check)
+		bound, err = s.WithTx(tx).bindPage(ctx, show, content, fills, check)
 		return err
 	})
 	if err != nil {
@@ -91,7 +90,7 @@ var errTooMany = fmt.Errorf("keep: more than %d titles to bind at once", BindMos
 // bindPage locks the show, so that no edit and no stop of it comes in between,
 // and then as Publish does. No title of the page has a job to lock: one that got
 // one since is no vacancy, and none can come while the titles are locked.
-func (s *Store) bindPage(ctx context.Context, show int64, content string, loose bool, page []Fill, check func() error) ([]int64, error) {
+func (s *Store) bindPage(ctx context.Context, show int64, content string, page []Fill, check func() error) ([]int64, error) {
 	page = slices.Clone(page)
 	slices.SortFunc(page, func(a, b Fill) int { return cmp.Compare(a.KeepID, b.KeepID) })
 	var ids []int64
@@ -158,7 +157,7 @@ func (s *Store) bindPage(ctx context.Context, show int64, content string, loose 
 	if err := check(); err != nil {
 		return nil, err
 	}
-	if err := s.seenAgain(ctx, show, h.ID, loose, page); err != nil {
+	if err := s.seenAgain(ctx, show, h.ID, page); err != nil {
 		return nil, err
 	}
 	at, err := s.DatabaseTime(ctx)
@@ -186,9 +185,6 @@ func (s *Store) bindPage(ctx context.Context, show int64, content string, loose 
 	if err := s.refreshNeeds(ctx, ` WHERE b.keep_id IN (`+marks(len(ids))+`)`, anys(ids)...); err != nil {
 		return nil, err
 	}
-	if err := s.trackHold(ctx, h.ID, at); err != nil {
-		return nil, err
-	}
 	if err := s.evidence(ctx, s.db, EvidenceShow(show)); err != nil {
 		return nil, err
 	}
@@ -197,12 +193,12 @@ func (s *Store) bindPage(ctx context.Context, show int64, content string, loose 
 
 // seenAgain stores the readings the page goes by, each item once, on the route
 // that names it: the provider it was read through can be another one of the same
-// account. ErrStale if that is gone, or if a title was bound to the torrent when
-// it was read and none is now: only that kept the item from being removed since
+// account. ErrStale if that is gone, or if no title is bound to the torrent any
+// more: only that kept the item from being removed since it was read
 // (ItemProtected). Of titles the show does not keep each is told of by itself,
 // not all of the torrent's, which would have a Ready record read everything
 // again.
-func (s *Store) seenAgain(ctx context.Context, show, hold int64, loose bool, page []Fill) error {
+func (s *Store) seenAgain(ctx context.Context, show, hold int64, page []Fill) error {
 	type item struct{ account, id string }
 	seen := map[item]bool{}
 	told := []string{EvidenceShow(show)}
@@ -219,7 +215,7 @@ func (s *Store) seenAgain(ctx context.Context, show, hold int64, loose bool, pag
 		on := item{r.AccountFP, r.ItemID}
 		// Whose item it is stays as it was.
 		err := s.db.QueryRowContext(ctx, `SELECT provider_id,origin FROM keep_routes WHERE hold_id=? AND account_fp=? AND item_id=? AND status<>?
- AND (? OR EXISTS(SELECT 1 FROM keep_bindings WHERE hold_id=?)) ORDER BY CASE WHEN provider_id=? THEN 0 ELSE 1 END,provider_id LIMIT 1`, hold, r.AccountFP, r.ItemID, RouteGone, loose, hold, r.ProviderID).Scan(&r.ProviderID, &r.Origin)
+ AND EXISTS(SELECT 1 FROM keep_bindings WHERE hold_id=?) ORDER BY CASE WHEN provider_id=? THEN 0 ELSE 1 END,provider_id LIMIT 1`, hold, r.AccountFP, r.ItemID, RouteGone, hold, r.ProviderID).Scan(&r.ProviderID, &r.Origin)
 		if errors.Is(err, sql.ErrNoRows) {
 			return ErrStale
 		}
