@@ -218,8 +218,7 @@ func (r *keptRow) scan(rows *sql.Rows, more ...any) error {
 	return err
 }
 
-// keptRows reads kept titles. The episodes of a kept show are not
-// among them: nothing creates those yet.
+// keptRows reads kept titles, those only a show keeps as well.
 func (s *Store) keptRows(ctx context.Context, where string, args ...any) (out []keptRow, err error) {
 	return out, s.each(ctx, keptRowsSQL+where+` ORDER BY b.title_key,b.keep_id`, func(rows *sql.Rows) error {
 		var r keptRow
@@ -436,6 +435,11 @@ func (f Follower) follow(ctx context.Context, show core.RatingKey) (wait time.Du
 		return RetrySoon, nil
 	} else if err != nil {
 		return RetrySoon, err
+	}
+	if slices.ContainsFunc(steps, func(m step) bool { return m.to != m.key || m.by != 0 && m.seen == 0 }) {
+		// Some have made room for others the show wants, or one is in the way
+		// that the show may let go of: before a second look marks any.
+		return wait, s.LookAt(ctx, show)
 	}
 	return wait, nil
 }

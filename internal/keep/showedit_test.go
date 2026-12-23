@@ -87,11 +87,11 @@ func TestPressAfterStop(t *testing.T) {
 		w := newShowWorld(t, Policy{Seasons: []int{1}}, 3, 2, 1)
 		ctx := t.Context()
 		w.pass(20)
-		w.choose(ep(1, 2), choiceOff)
-		w.choose(ep(2, 1), choiceOn)
+		w.choose(sxe(1, 2), choiceOff)
+		w.choose(sxe(2, 1), choiceOn)
 		w.pass(20)
 		w.wants("at first", "s1e1 s1e3 s2e1")
-		w.hold(ep(1, 1), ep(2, 1))
+		w.hold(sxe(1, 1), sxe(2, 1))
 		svc, p, old := wishes(w.s), actor(1, "sources.manage"), w.read()
 		must(svc.UnkeepShow(ctx, keeper, w.show.TitleKey))
 		if seenTo {
@@ -111,16 +111,14 @@ func TestPressAfterStop(t *testing.T) {
 		w.show = again
 		w.pass(20)
 		w.wants(fmt.Sprintf("seen to %t", seenTo), "s1e1 s1e2 s1e3")
-		if sh := w.read(); sh.profile != "tv" || sh.anew || w.find(ep(1, 1)).Profile != "tv" {
+		if sh := w.read(); sh.profile != "tv" || sh.anew || w.find(sxe(1, 1)).Profile != "tv" {
 			t.Errorf("seen to %t: %+v", seenTo, sh)
 		}
-		if held := must(w.s.Bindings(ctx, w.find(ep(1, 1)).ID))[0].HoldID != 0; held == seenTo {
+		if held := must(w.s.Bindings(ctx, w.find(sxe(1, 1)).ID))[0].HoldID != 0; held == seenTo {
 			t.Errorf("seen to %t: the wanted copy is there: %t", seenTo, held)
 		}
-		for _, m := range must(w.s.readMembers(ctx, again.ID)) {
-			if m.choice != "" {
-				t.Errorf("seen to %t: %+v", seenTo, m)
-			}
+		if said := w.said(); len(said) != 0 {
+			t.Errorf("seen to %t: %+v", seenTo, said)
 		}
 	}
 }
@@ -246,28 +244,28 @@ func TestChooseEpisode(t *testing.T) {
 	w := newShowWorld(t, Policy{Seasons: []int{1}}, 2, 1)
 	ctx := t.Context()
 	svc, p := Service{Store: w.s}, actor(2, "sources.manage")
-	if err := svc.ChooseEpisode(ctx, p, w.show.TitleKey, ep(1, 1), false); !errors.Is(err, ErrNotFound) {
+	if err := svc.ChooseEpisode(ctx, p, w.show.TitleKey, sxe(1, 1), "", false); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("before the first pass: %v", err)
 	}
 	w.pass(20)
 	choose := func(key core.RatingKey, on bool, n int) {
 		t.Helper()
-		if woken, revision, _ := w.changes(func() { check(t, svc.ChooseEpisode(ctx, p, w.show.TitleKey, key, on)) }); woken != n || revision != int64(n) {
+		if woken, revision, _ := w.changes(func() { check(t, svc.ChooseEpisode(ctx, p, w.show.TitleKey, key, "", on)) }); woken != n || revision != int64(n) {
 			t.Fatalf("%d wakes, revision +%d, want %d", woken, revision, n)
 		}
 	}
-	w.hold(ep(1, 1))
-	choose(ep(1, 1), false, 1)
-	choose(ep(1, 1), false, 0)
-	choose(ep(2, 1), true, 1)
+	w.hold(sxe(1, 1))
+	choose(sxe(1, 1), false, 1)
+	choose(sxe(1, 1), false, 0)
+	choose(sxe(2, 1), true, 1)
 	if w.read().narrowed != nil {
 		t.Error("an episode's own choice narrows the show")
 	}
 	w.pass(20)
 	w.wants("chosen", "s1e2 s2e1")
-	wantSaid(t, w.s, ep(1, 1), "kept monitor", "switched-off", "stopped")
-	wantSaid(t, w.s, ep(2, 1), "switched-on", "kept monitor")
-	if err := svc.ChooseEpisode(ctx, actor(3, "sources.view"), w.show.TitleKey, ep(1, 1), true); !errors.Is(err, ErrForbidden) {
+	wantSaid(t, w.s, sxe(1, 1), "kept monitor", "switched-off", "stopped")
+	wantSaid(t, w.s, sxe(2, 1), "switched-on", "kept monitor")
+	if err := svc.ChooseEpisode(ctx, actor(3, "sources.view"), w.show.TitleKey, sxe(1, 1), "", true); !errors.Is(err, ErrForbidden) {
 		t.Error(err)
 	}
 }
@@ -290,13 +288,16 @@ func TestShowEpisodeWanted(t *testing.T) {
 		{"its season taken out", func(w *showWorld) {
 			must(Service{Store: w.s}.EditShow(w.t.Context(), manager, w.show.ID, w.read().revision, ShowEdit{Policy: &Policy{Seasons: []int{2}}}))
 		}, false},
-		{"its own off", func(w *showWorld) {
-			check(w.t, Service{Store: w.s}.ChooseEpisode(w.t.Context(), manager, w.show.TitleKey, ep(1, 1), false))
+		{"off since before it was kept", func(w *showWorld) {
+			w.exec(`INSERT INTO keep_show_choices(show_id,episode,choice) VALUES(?,'tmdb:1001','off')`, w.show.ID)
 		}, false},
-		{"left the catalogue", func(w *showWorld) { w.exec(`UPDATE keep_members SET state='left' WHERE title_key=?`, ep(1, 1)) }, false},
+		{"its own off", func(w *showWorld) { // its keep is gone at once
+			check(w.t, Service{Store: w.s}.ChooseEpisode(w.t.Context(), manager, w.show.TitleKey, sxe(1, 1), "", false))
+		}, false},
+		{"left the catalogue", func(w *showWorld) { w.exec(`DELETE FROM keep_members WHERE title_key=?`, sxe(1, 1)) }, false},
 		{"the show gone", func(w *showWorld) { w.exec(`DELETE FROM keep_titles WHERE id=?`, w.show.ID) }, false},
 		{"stopped, and a person's", func(w *showWorld) {
-			w.exec(`INSERT INTO keep_reasons(keep_id,reason,source,created_at) VALUES(?,?,?,0)`, w.find(ep(1, 1)).ID, owner.Reason, owner.Source)
+			w.exec(`INSERT INTO keep_reasons(keep_id,reason,source,created_at) VALUES(?,?,?,0)`, w.find(sxe(1, 1)).ID, owner.Reason, owner.Source)
 			must(Service{Store: w.s}.UnkeepShow(w.t.Context(), keeper, w.show.TitleKey))
 		}, true},
 	} {
@@ -314,7 +315,7 @@ func TestShowEpisodeWanted(t *testing.T) {
 				return func() error { _, err := w.s.BindSelection(w.t.Context(), d.ID, "T1", []string{"1"}); return err }
 			}},
 			{"claim of a job", ErrStale, func(w *showWorld) func() error {
-				j := must(w.s.AddJob(w.t.Context(), Job{KeepID: w.find(ep(1, 1)).ID, Kind: JobAdd}))
+				j := must(w.s.AddJob(w.t.Context(), Job{KeepID: w.find(sxe(1, 1)).ID, Kind: JobAdd}))
 				return func() error {
 					out, err := w.s.Advance(w.t.Context(), j, "a", 0, func(_ *Store, j Job, now time.Time, valid bool) (Job, error) {
 						if j.Status = JobCancelled; valid {
@@ -347,7 +348,7 @@ func TestShowEpisodeWanted(t *testing.T) {
 				}
 			}},
 			{"bind", ErrStale, func(w *showWorld) func() error {
-				k := w.find(ep(1, 1))
+				k := w.find(sxe(1, 1))
 				h := must(w.s.PutHold(w.t.Context(), Hold{Protocol: "torrent", ContentKey: hashB}))
 				return func() error {
 					return w.s.Bind(w.t.Context(), Binding{KeepID: k.ID, KeepRevision: k.Revision, TitleKey: k.TitleKey, Revision: 1, HoldID: h.ID, BoundBy: BoundByMatch, FilePath: "f"})
@@ -355,14 +356,14 @@ func TestShowEpisodeWanted(t *testing.T) {
 			}},
 			{"search", ErrNotEligible, func(w *showWorld) func() error {
 				return func() error {
-					_, err := Service{Store: w.s}.Act(w.t.Context(), manager, ep(1, 1), ActionSearch)
+					_, err := Service{Store: w.s}.Act(w.t.Context(), manager, sxe(1, 1), ActionSearch)
 					return err
 				}
 			}},
 			{"retry", ErrNotEligible, func(w *showWorld) func() error {
-				must(w.s.AddJob(w.t.Context(), Job{KeepID: w.find(ep(1, 1)).ID, Kind: JobAdd, Status: JobParked, Outcome: JobNoRelease, WaitUntil: w.clock.db.Add(6 * time.Hour)}))
+				must(w.s.AddJob(w.t.Context(), Job{KeepID: w.find(sxe(1, 1)).ID, Kind: JobAdd, Status: JobParked, Outcome: JobNoRelease, WaitUntil: w.clock.db.Add(6 * time.Hour)}))
 				return func() error {
-					_, err := Service{Store: w.s}.Act(w.t.Context(), manager, ep(1, 1), ActionRetry)
+					_, err := Service{Store: w.s}.Act(w.t.Context(), manager, sxe(1, 1), ActionRetry)
 					return err
 				}
 			}},
@@ -373,11 +374,11 @@ func TestShowEpisodeWanted(t *testing.T) {
 						CatalogTitle: func(_ context.Context, key core.RatingKey) (*core.Title, error) {
 							return &core.Title{Key: key, Title: "Episode", Released: testEpoch.AddDate(-1, 0, 0)}, nil
 						},
-						Holdings: func(context.Context) (map[string]bool, bool) { return nil, true },
+						HeldOn: func(context.Context) (map[string][]Place, bool) { return nil, true },
 						Review: func(context.Context, *core.Title, string) (core.KeepReview, error) {
 							searched = true
 							return core.KeepReview{}, nil
-						}}.SearchCandidates(w.t.Context(), manager, ep(1, 1))
+						}}.SearchCandidates(w.t.Context(), manager, sxe(1, 1))
 					if searched && err != nil {
 						w.t.Error("refused after the search")
 					}
@@ -387,7 +388,7 @@ func TestShowEpisodeWanted(t *testing.T) {
 			{"pick", ErrNotEligible, func(w *showWorld) func() error {
 				return func() error {
 					// Without a list no token is current: that is all a wanted one lacks.
-					_, err := Service{Store: w.s}.Pick(w.t.Context(), manager, ep(1, 1), "token")
+					_, err := Service{Store: w.s}.Pick(w.t.Context(), manager, sxe(1, 1), "token")
 					if errors.Is(err, ErrChoiceStale) {
 						err = nil
 					}
@@ -406,6 +407,13 @@ func TestShowEpisodeWanted(t *testing.T) {
 				if cause.wanted {
 					want = nil
 				}
+				if _, err := w.s.Find(t.Context(), sxe(1, 1), ScopeTitle, AutoSlot); errors.Is(err, ErrNotFound) {
+					// A selection is asked for by a job, which is gone too (CheckLease).
+					if err := try(); err == nil && door.name != "file selection" {
+						t.Fatal("not refused")
+					}
+					return
+				}
 				if err := try(); !errors.Is(err, want) || want == nil && err != nil {
 					t.Fatalf("%v, want %v", err, want)
 				}
@@ -417,7 +425,7 @@ func TestShowEpisodeWanted(t *testing.T) {
 // running is a job at work on the first episode.
 func (w *showWorld) running() Job {
 	w.t.Helper()
-	return must(w.s.AddJob(w.t.Context(), Job{KeepID: w.find(ep(1, 1)).ID, Kind: JobAdd, Status: JobRunning, OwnerNode: "a", LeaseUntil: w.clock.db.Add(90 * time.Second)}))
+	return must(w.s.AddJob(w.t.Context(), Job{KeepID: w.find(sxe(1, 1)).ID, Kind: JobAdd, Status: JobRunning, OwnerNode: "a", LeaseUntil: w.clock.db.Add(90 * time.Second)}))
 }
 
 // The answer of an add that was sent is recorded also when the show does not
@@ -477,7 +485,7 @@ func TestSettlementOfUnwanted(t *testing.T) {
 			if row, open := openRow(t, w.db, d.ID); open != tc.open {
 				t.Errorf("open %t: %+v", open, row)
 			}
-			if b := must(w.s.Bindings(ctx, w.find(ep(1, 1)).ID)); b[0].HoldID != 0 {
+			if b := must(w.s.Bindings(ctx, w.find(sxe(1, 1)).ID)); b[0].HoldID != 0 {
 				t.Errorf("bound %+v", b)
 			}
 		})

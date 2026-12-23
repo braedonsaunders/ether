@@ -14,7 +14,7 @@ import (
 // A show belongs to the household: whoever may keep titles changes its policy
 // for everyone, and only their own reason by a stop. What is written here takes
 // effect at once for work that is under way (wanted); the episodes follow in
-// the next pass (ReconcileShow).
+// the next pass (ReconcileShow), but for one that is switched off by itself.
 
 // ShowEdit is what an edit changes of a kept show; nil leaves a part as it is.
 type ShowEdit struct {
@@ -55,12 +55,16 @@ func (s Service) EditShow(ctx context.Context, p Principal, id, revision int64, 
 }
 
 // ChooseEpisode says for an episode of a kept show, by itself, that it is kept
-// or that it is not, whatever the policy says of its season.
-func (s Service) ChooseEpisode(ctx context.Context, p Principal, show, episode core.RatingKey, on bool) error {
+// or that it is not, whatever the policy says of its season. Off lets go of its
+// copy, also if it was off before and has got one or is known only now. id is who the
+// episode at that key was when it was shown ("tvdb:22"): that one is meant,
+// also if the numbers changed since, and one that the catalogue does not have
+// any more as long as it is kept. Without an id it is the one at the key.
+func (s Service) ChooseEpisode(ctx context.Context, p Principal, show, episode core.RatingKey, id string, on bool) error {
 	if !p.allows("sources.manage") {
 		return ErrForbidden
 	}
-	return s.Store.chooseEpisode(ctx, p, show, episode, on)
+	return s.Store.chooseEpisode(ctx, p, show, episode, id, on)
 }
 
 // UnkeepShow stops keeping a show for p and reports whether another person
@@ -71,7 +75,7 @@ func (s Service) UnkeepShow(ctx context.Context, p Principal, key core.RatingKey
 
 // showReady is nil once shows can be kept.
 func (s *Store) showReady(ctx context.Context) error {
-	ok, err := s.applied(ctx, "keep", everHeldStep, showReasonsStep, showPassStep)
+	ok, err := s.applied(ctx, "keep", renumberStep, everHeldStep, showReasonsStep, showPassStep)
 	if err == nil && !ok {
 		err = ErrPending
 	}
@@ -123,7 +127,7 @@ func (s *Store) keepShow(ctx context.Context, k Keep, want ShowPolicy, r Reason,
 			if lacking != nil {
 				return lacking
 			}
-			if _, err := tx.ExecContext(ctx, `UPDATE keep_members SET choice='' WHERE show_id=? AND choice<>''`, sh.id); err != nil {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM keep_show_choices WHERE show_id=?`, sh.id); err != nil {
 				return err
 			}
 			if err := s.evidence(ctx, tx, EvidenceKeep(out.ID)); err != nil {
@@ -263,7 +267,11 @@ func (s *Store) showChanged(ctx context.Context, id int64) error {
 	return s.notify(ctx, tx)
 }
 
-func (s *Store) chooseEpisode(ctx context.Context, p Principal, show, episode core.RatingKey, on bool) error {
+func (s *Store) chooseEpisode(ctx context.Context, p Principal, show, episode core.RatingKey, id string, on bool) error {
+	about := parseStory(id, "")
+	if id != "" && !about.Known() {
+		return ErrNotFound
+	}
 	choice, event := choiceOff, EventSwitchedOff
 	if on {
 		choice, event = choiceOn, EventSwitchedOn
@@ -275,79 +283,27 @@ func (s *Store) chooseEpisode(ctx context.Context, p Principal, show, episode co
 		if err != nil {
 			return err
 		}
-		m, err := st.readMember(ctx, sh.id, episode)
-		if err != nil || m.choice == choice {
+		at, keeps, spoken, err := st.choose(ctx, sh, episode, about, choice)
+		ends := !on && len(keeps) > 0
+		if err != nil || !spoken && !ends {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE keep_members SET choice=? WHERE show_id=? AND title_key=?`, choice, sh.id, episode); err != nil {
-			return err
+		if spoken {
+			if err := st.recordNow(ctx, HistoryEvent{Title: at, Event: event, Actor: p.ID}); err != nil {
+				return err
+			}
 		}
-		if err := st.recordNow(ctx, HistoryEvent{Title: episode, Event: event, Actor: p.ID}); err != nil {
-			return err
+		// Here and not in a pass: only now is it certain which one is meant.
+		if ends {
+			if err := st.letGo(ctx, sh, keeps, false); err != nil {
+				return err
+			}
 		}
 		woken = true
 		return st.showChanged(ctx, sh.id)
 	})
 	if woken && err == nil {
 		s.wake(ctx)
-	}
-	return err
-}
-
-// readMember reads an episode of a show; ErrNotFound for one it does not know.
-func (s *Store) readMember(ctx context.Context, show int64, episode core.RatingKey) (memberRow, error) {
-	m, err := scanMember(s.db.QueryRowContext(ctx, `SELECT `+memberColumns+` FROM keep_members WHERE show_id=? AND title_key=?`, show, episode))
-	if errors.Is(err, sql.ErrNoRows) {
-		err = ErrNotFound
-	}
-	return m, err
-}
-
-// wanted is the one question before anything is done for a title that costs
-// something or lasts: when a job is claimed, renewed or finished, before a
-// search, an add and a file selection, and at every bind. A title a person
-// keeps is. One only shows keep is as long as one of them is kept and wants it
-// by its policy as it is now, not as the last pass left it: a stop and an edit
-// take effect at once. The shows are read without a lock, for they come before
-// their episodes in the lock order.
-func (s *Store) wanted(ctx context.Context, id int64) (bool, error) {
-	if ok, err := s.applied(ctx, "keep", showPassStep); err != nil || !ok {
-		return err == nil, err
-	}
-	var title core.RatingKey
-	var shows []int64
-	if err := s.each(ctx, `SELECT k.title_key,r.source FROM keep_reasons r JOIN keep_titles k ON k.id=r.keep_id WHERE r.keep_id=? AND `+showOnlySQL, func(rows *sql.Rows) error {
-		var source string
-		err := rows.Scan(&title, &source)
-		shows = append(shows, ShowOf([]Reason{{ReasonMonitor, source}}))
-		return err
-	}, id); err != nil || len(shows) == 0 {
-		return err == nil, err
-	}
-	for _, show := range shows {
-		sh, err := s.readShow(ctx, show)
-		if err != nil {
-			return false, err
-		}
-		m, err := s.readMember(ctx, show, title)
-		if errors.Is(err, ErrNotFound) {
-			continue
-		}
-		if err != nil {
-			return false, err
-		}
-		if sh.kept && m.state != memberLeft && m.monitored(sh.policy.Policy) {
-			return true, nil
-		}
-	}
-	return false, nil
-}
-
-// eligible refuses a person's action on a title nothing may be done for.
-func (s *Store) eligible(ctx context.Context, id int64) error {
-	ok, err := s.wanted(ctx, id)
-	if err == nil && !ok {
-		err = ErrNotEligible
 	}
 	return err
 }

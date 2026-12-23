@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"testing"
@@ -34,7 +35,7 @@ const showNumber = 9
 // keeper is the person who keeps a showWorld's show.
 var keeper = Principal{ID: 1, Owner: true}
 
-func ep(season, n int) core.RatingKey { return core.EpisodeKey(showNumber, season, n) }
+func sxe(season, n int) core.RatingKey { return core.EpisodeKey(showNumber, season, n) }
 
 // newShowWorld keeps a show whose seasons have so many episodes, all out for
 // long, with ids of their own.
@@ -45,7 +46,7 @@ func newShowWorld(t *testing.T, p Policy, seasons ...int) *showWorld {
 	w.list = core.EpisodeList{Show: core.ShowKey(showNumber), Listed: true}
 	for i, n := range seasons {
 		for e := 1; e <= n; e++ {
-			w.list.Episodes = append(w.list.Episodes, core.ListedEpisode{Key: ep(i+1, e), Season: i + 1, Episode: e,
+			w.list.Episodes = append(w.list.Episodes, core.ListedEpisode{Key: sxe(i+1, e), Season: i + 1, Episode: e,
 				IDs: core.IDs{TMDB: int64(1000*(i+1) + e)}, AirDate: day(1).AddDate(i, 0, e)})
 		}
 		w.list.Seasons = append(w.list.Seasons, core.ListedSeason{Season: i + 1, Count: n, Whole: true})
@@ -96,10 +97,10 @@ func (w *showWorld) edit(p Policy, narrowed string) {
 		string(must(json.Marshal(ShowPolicy{Policy: p}))), narrowed, w.show.ID)
 }
 
+// choose says for the episode at key now that it is on or off, as a person does.
 func (w *showWorld) choose(key core.RatingKey, choice string) {
 	w.t.Helper()
-	w.exec(`UPDATE keep_members SET choice=? WHERE show_id=? AND title_key=?`, choice, w.show.ID, key)
-	w.exec(`UPDATE keep_titles SET revision=revision+1,looks=looks+1,look_at=0 WHERE id=?`, w.show.ID)
+	check(w.t, Service{Store: w.s}.ChooseEpisode(w.t.Context(), actor(2, "sources.manage"), w.show.TitleKey, key, "", choice == choiceOn))
 }
 
 // stop takes the last person's reason off the show.
@@ -124,6 +125,13 @@ func (w *showWorld) at(key core.RatingKey) *core.ListedEpisode {
 func (w *showWorld) find(key core.RatingKey) Keep {
 	w.t.Helper()
 	return must(w.s.Find(w.t.Context(), key, ScopeTitle, AutoSlot))
+}
+
+func (w *showWorld) members() map[core.RatingKey]memberRow {
+	w.t.Helper()
+	out := map[core.RatingKey]memberRow{}
+	check(w.t, w.s.readMembers(w.t.Context(), out, w.show.ID, ``))
+	return out
 }
 
 // hold binds a copy to a kept episode.
@@ -169,12 +177,13 @@ func (w *showWorld) all() string {
 	w.t.Helper()
 	var b strings.Builder
 	for _, q := range []string{
-		`SELECT title_key,scope,slot,profile,monitor,narrowed,revision FROM keep_titles ORDER BY scope,title_key`,
+		`SELECT title_key,scope,slot,profile,monitor,narrowed,order_by,revision FROM keep_titles ORDER BY scope,title_key`,
 		`SELECT k.title_key,r.reason,r.source FROM keep_reasons r JOIN keep_titles k ON k.id=r.keep_id ORDER BY 1,2,3`,
-		`SELECT b.title_key,COALESCE(h.content_key,''),b.revision,b.job_need FROM keep_bindings b LEFT JOIN keep_holds h ON h.id=b.hold_id ORDER BY 1`,
+		`SELECT b.title_key,b.story,COALESCE(h.content_key,''),b.revision,b.job_need FROM keep_bindings b LEFT JOIN keep_holds h ON h.id=b.hold_id ORDER BY 1`,
 		`SELECT title_key,status,revision FROM keep_jobs ORDER BY id`,
 		`SELECT content_key FROM keep_holds ORDER BY 1`,
 		`SELECT ` + memberColumns + ` FROM keep_members ORDER BY 1`,
+		`SELECT episode,choice FROM keep_show_choices ORDER BY 1`,
 		`SELECT title_key,event,result,COUNT(*) FROM keep_history GROUP BY 1,2,3 ORDER BY 1,2,3`,
 	} {
 		check(w.t, w.s.each(w.t.Context(), q, func(rows *sql.Rows) error {
@@ -200,23 +209,23 @@ func (w *showWorld) all() string {
 func TestReconcileNewShow(t *testing.T) {
 	w := newShowWorld(t, Policy{All: true}, 3, 4)
 	ctx := t.Context()
-	w.at(ep(2, 3)).AirDate = w.clock.db.Add(5 * time.Hour)
-	w.at(ep(2, 4)).AirDate = w.clock.db.Add(40 * time.Hour)
-	w.list.Episodes = append([]core.ListedEpisode{{Key: ep(0, 1), Season: 0, Episode: 1, AirDate: day(1)}}, w.list.Episodes...)
+	w.at(sxe(2, 3)).AirDate = w.clock.db.Add(5 * time.Hour)
+	w.at(sxe(2, 4)).AirDate = w.clock.db.Add(40 * time.Hour)
+	w.list.Episodes = append([]core.ListedEpisode{{Key: sxe(0, 1), Season: 0, Episode: 1, AirDate: day(1)}}, w.list.Episodes...)
 	w.pass(20)
 	w.wants("first", "s1e1 s1e2 s1e3 s2e1 s2e2")
 	if at, _ := w.lookAt(); at != ms(w.clock.db.Add(5*time.Hour)) {
 		t.Errorf("looks again at %v", fromMS(at))
 	}
-	members := must(w.s.readMembers(ctx, w.show.ID))
-	if len(members) != 8 || members[0].state != memberOff || members[7].state != memberMonitored || members[7].id != "tmdb:2004" || !members[7].dated || members[7].episode != 4 {
+	members := w.members()
+	if last := members[sxe(2, 4)]; len(members) != 8 || last.id != "tmdb:2004" || !last.dated || last.season != 2 || last.episode != 4 {
 		t.Errorf("members %+v", members)
 	}
-	k := w.find(ep(1, 1))
+	k := w.find(sxe(1, 1))
 	if k.Profile != "HD" || len(must(w.s.Jobs(ctx, k.ID))) != 0 || len(must(w.s.Bindings(ctx, k.ID))) != 1 {
 		t.Errorf("kept as %+v", k)
 	}
-	wantSaid(t, w.s, ep(1, 1), "kept monitor")
+	wantSaid(t, w.s, sxe(1, 1), "kept monitor")
 
 	before := w.all()
 	w.pass(20)
@@ -246,23 +255,30 @@ func TestReconcileCutAnywhere(t *testing.T) {
 		{"a new show", func(*showWorld) {}},
 		{"an edit", func(w *showWorld) {
 			ctx := w.t.Context()
-			w.hold(ep(1, 1), ep(2, 1), ep(2, 2), ep(3, 1))
-			must(w.s.Add(ctx, Keep{TitleKey: ep(2, 3), Profile: "HD"}, owner))
-			must(w.s.AddJob(ctx, Job{KeepID: w.find(ep(3, 1)).ID, Kind: JobAdd}))
+			w.hold(sxe(1, 1), sxe(2, 1), sxe(2, 2), sxe(3, 1))
+			must(w.s.Add(ctx, Keep{TitleKey: sxe(2, 3), Profile: "HD"}, owner))
+			must(w.s.AddJob(ctx, Job{KeepID: w.find(sxe(3, 1)).ID, Kind: JobAdd}))
 			// Season 3 goes; 3x01, held, by what the show wanted before.
 			w.edit(Policy{Seasons: []int{1, 2}}, `{"seasons":"all","future":false}`)
-			w.choose(ep(1, 1), choiceOff)
+			w.choose(sxe(1, 1), choiceOff)
 			w.exec(`UPDATE keep_titles SET profile='4K' WHERE id=?`, w.show.ID)
-			w.list.Episodes = slices.DeleteFunc(w.list.Episodes, func(e core.ListedEpisode) bool { return e.Key == ep(2, 70) })
-			a, b := w.at(ep(2, 68)), w.at(ep(2, 69))
+			w.list.Episodes = slices.DeleteFunc(w.list.Episodes, func(e core.ListedEpisode) bool { return e.Key == sxe(2, 70) })
+			a, b := w.at(sxe(2, 68)), w.at(sxe(2, 69))
 			a.IDs, b.IDs = b.IDs, a.IDs
-			w.choose(ep(2, 69), choiceOff)
+			w.choose(sxe(2, 69), choiceOff)
+		}},
+		{"another order", func(w *showWorld) {
+			w.list.Order.Source = core.MetadataTVDB
+			for i := range w.list.Episodes {
+				w.list.Episodes[i].IDs.TVDB = 50000 + w.list.Episodes[i].IDs.TMDB
+			}
+			check(w.t, w.s.LookAt(w.t.Context(), w.show.TitleKey))
 		}},
 		{"a stop", func(w *showWorld) { w.stop() }},
 	}
 	run := func(cutAt int, after bool) (left []string, commits int) {
 		w := newShowWorld(t, Policy{All: true}, 2, 70, 70)
-		must(w.s.Add(t.Context(), Keep{TitleKey: ep(1, 2), Profile: "SD"}, owner))
+		must(w.s.Add(t.Context(), Keep{TitleKey: sxe(1, 2), Profile: "SD"}, owner))
 		for _, stage := range stages {
 			stage.change(w)
 			w.s.commit = func(tx *sql.Tx) error {
@@ -294,7 +310,7 @@ func TestReconcileCutAnywhere(t *testing.T) {
 		return left, commits
 	}
 	want, commits := run(0, false)
-	if !strings.Contains(want[1], "4K") || strings.Count(want[2], "\n") < 5 {
+	if !strings.Contains(want[1], "4K") || !strings.Contains(want[2], "tvdb:52069") || strings.Count(want[3], "\n") < 5 {
 		t.Fatalf("the stages leave\n%s", strings.Join(want, "\n---\n"))
 	}
 	if commits < 12 {
@@ -317,21 +333,21 @@ func TestReconcileCutAnywhere(t *testing.T) {
 func TestReconcileStop(t *testing.T) {
 	w := newShowWorld(t, Policy{All: true}, 3)
 	ctx := t.Context()
-	own := must(w.s.Add(ctx, Keep{TitleKey: ep(1, 2), Profile: "4K"}, owner))
+	own := must(w.s.Add(ctx, Keep{TitleKey: sxe(1, 2), Profile: "4K"}, owner))
 	w.pass(20)
-	if k := w.find(ep(1, 2)); k.ID != own.ID || k.Profile != "4K" || len(must(w.s.Reasons(ctx, k.ID))) != 2 {
+	if k := w.find(sxe(1, 2)); k.ID != own.ID || k.Profile != "4K" || len(must(w.s.Reasons(ctx, k.ID))) != 2 {
 		t.Fatalf("the person's own %+v", k)
 	}
-	w.hold(ep(1, 1), ep(1, 2))
+	w.hold(sxe(1, 1), sxe(1, 2))
 	w.stop()
 	w.pass(20)
 	w.wants("stopped", "")
 	if left := must(w.s.List(ctx)); len(left) != 1 || left[0].ID != own.ID || must(w.s.Bindings(ctx, own.ID))[0].HoldID == 0 {
 		t.Fatalf("left %+v", left)
 	}
-	wantSaid(t, w.s, ep(1, 1), "kept monitor", "stopped")
-	wantSaid(t, w.s, ep(1, 2), "kept owner", "kept monitor", "stopped still-kept")
-	if n := len(must(w.s.readMembers(ctx, w.show.ID))); n != 0 {
+	wantSaid(t, w.s, sxe(1, 1), "kept monitor", "stopped")
+	wantSaid(t, w.s, sxe(1, 2), "kept owner", "kept monitor", "stopped still-kept")
+	if n := len(w.members()); n != 0 {
 		t.Errorf("%d members left", n)
 	}
 	// A pass for a show that is gone has nothing to do.
@@ -346,13 +362,13 @@ func TestReconcileKeepsWhatWasHeld(t *testing.T) {
 	p := Policy{Seasons: []int{2}, Future: true, Since: since}
 	w := newShowWorld(t, p, 3, 3)
 	for n := 1; n <= 3; n++ {
-		w.at(ep(1, n)).AirDate = since.AddDate(0, 0, n)
+		w.at(sxe(1, n)).AirDate = since.AddDate(0, 0, n)
 	}
 	w.pass(20)
 	w.wants("at first", "s1e1 s1e2 s1e3 s2e1 s2e2 s2e3")
-	w.hold(ep(1, 1), ep(1, 3), ep(2, 1), ep(2, 2))
+	w.hold(sxe(1, 1), sxe(1, 3), sxe(2, 1), sxe(2, 2))
 	for n := 1; n <= 3; n++ {
-		w.at(ep(1, n)).AirDate = since.AddDate(0, 0, -30) // it was an old season after all
+		w.at(sxe(1, n)).AirDate = since.AddDate(0, 0, -30) // it was an old season after all
 	}
 	check(t, w.s.LookAt(t.Context(), w.show.TitleKey))
 	w.pass(20)
@@ -362,7 +378,7 @@ func TestReconcileKeepsWhatWasHeld(t *testing.T) {
 	w.wants("widened", "s1e1 s1e3 s2e1 s2e2 s2e3")
 	before := string(must(json.Marshal(ShowPolicy{Policy: Policy{Seasons: []int{2, 3}, Future: true, Since: since}})))
 	w.edit(Policy{Seasons: []int{3}, Future: true, Since: since}, before)
-	w.choose(ep(2, 2), choiceOn)
+	w.choose(sxe(2, 2), choiceOn)
 	w.pass(20)
 	w.wants("season 2 taken out", "s1e1 s1e3 s2e2")
 	if _, narrowed := w.lookAt(); narrowed != "" {
@@ -371,33 +387,29 @@ func TestReconcileKeepsWhatWasHeld(t *testing.T) {
 	w.edit(Policy{Seasons: []int{3}, Future: true, Since: since.AddDate(1, 0, 0)}, before)
 	w.pass(20)
 	w.wants("new from later on", "s1e1 s1e3 s2e2")
-	w.choose(ep(1, 3), choiceOff)
+	w.choose(sxe(1, 3), choiceOff)
 	w.pass(20)
 	w.wants("its own off", "s1e1 s2e2")
 }
 
-// Episodes whose numbers changed are passed over until their keeps have
-// followed them. A narrowing does not wait for them: their rows still say of
-// their keeps what they were, and it is in force no longer than for one pass.
+// A narrowing does not wait for keeps that have not followed their episodes yet:
+// it is asked of the episodes, wherever they are, and is in force no longer
+// than for one pass.
 func TestReconcileNarrowingWithMoves(t *testing.T) {
 	w := newShowWorld(t, Policy{All: true}, 2, 2)
 	w.pass(20)
-	w.hold(ep(1, 1), ep(1, 2), ep(2, 1))
-	first := *w.at(ep(1, 1))
+	w.hold(sxe(1, 1), sxe(1, 2), sxe(2, 1))
+	first := *w.at(sxe(1, 1))
 	first.IDs.TMDB = 7777
 	for n := 2; n > 0; n-- {
-		e := w.at(ep(1, n))
-		e.Key, e.Episode = ep(1, n+1), n+1
+		e := w.at(sxe(1, n))
+		e.Key, e.Episode = sxe(1, n+1), n+1
 	}
 	w.list.Episodes = append([]core.ListedEpisode{first}, w.list.Episodes...)
 	w.list.Seasons[0].Count = 3
-	stored := fmt.Sprint(must(w.s.readMembers(t.Context(), w.show.ID)))
 	check(t, w.s.LookAt(t.Context(), w.show.TitleKey))
 	w.pass(20)
 	w.wants("moved", "s1e1 s1e2 s2e1 s2e2")
-	if got := fmt.Sprint(must(w.s.readMembers(t.Context(), w.show.ID))); got != stored {
-		t.Errorf("members\n%s\nwant\n%s", got, stored)
-	}
 	w.edit(Policy{Seasons: []int{2}}, `{"seasons":"all","future":false}`)
 	w.pass(20)
 	w.wants("season 1 taken out", "s2e1 s2e2")
@@ -412,11 +424,11 @@ func TestReconcileEndsWork(t *testing.T) {
 	w := newShowWorld(t, Policy{All: true}, 2, 2)
 	ctx := t.Context()
 	w.pass(20)
-	w.hold(ep(1, 1), ep(1, 2))
-	must(w.s.Add(ctx, Keep{TitleKey: ep(1, 2), Profile: "HD"}, owner))
+	w.hold(sxe(1, 1), sxe(1, 2))
+	must(w.s.Add(ctx, Keep{TitleKey: sxe(1, 2), Profile: "HD"}, owner))
 	var jobs []Job
 	for n := 1; n <= 2; n++ {
-		jobs = append(jobs, must(w.s.AddJob(ctx, Job{KeepID: w.find(ep(1, n)).ID, Kind: JobAdd, Status: JobParked, WaitUntil: Passive, Park: ParkPermanent})))
+		jobs = append(jobs, must(w.s.AddJob(ctx, Job{KeepID: w.find(sxe(1, n)).ID, Kind: JobAdd, Status: JobParked, WaitUntil: Passive, Park: ParkPermanent})))
 	}
 	w.edit(Policy{Seasons: []int{2}}, "") // as if the date had moved: no narrowing
 	w.pass(20)
@@ -434,6 +446,9 @@ func TestReconcileWithoutTheList(t *testing.T) {
 		break_ func(*showWorld)
 	}{
 		{"not in the catalogue", func(w *showWorld) { w.failing = core.ErrNotFound }},
+		{"nothing loaded in the order it is in now", func(w *showWorld) {
+			w.list = core.EpisodeList{Show: w.show.TitleKey, Order: core.EpisodeOrder{Source: core.MetadataTVDB}}
+		}},
 		{"another show there", func(w *showWorld) {
 			w.list = core.EpisodeList{Show: core.ShowKey(77), Listed: true, Seasons: []core.ListedSeason{{Season: 1, Count: 1, Whole: true}}, Episodes: []core.ListedEpisode{{Key: core.EpisodeKey(77, 1, 1), Season: 1, Episode: 1, AirDate: day(1)}}}
 		}},
@@ -441,7 +456,7 @@ func TestReconcileWithoutTheList(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			w := newShowWorld(t, Policy{All: true}, 2, 1)
 			w.pass(20)
-			w.hold(ep(1, 1), ep(2, 1))
+			w.hold(sxe(1, 1), sxe(2, 1))
 			listed := w.list
 			tc.break_(w)
 			before := w.all()
@@ -515,10 +530,10 @@ func TestReconcileWhileThingsChange(t *testing.T) {
 	}
 	w.pass(20)
 
-	w.at(ep(2, 1)).AirDate = time.Time{}
+	w.at(sxe(2, 1)).AirDate = time.Time{}
 	w.edit(Policy{Future: true, Since: day(1).AddDate(20, 0, 0)}, "")
 	// By an add that was settled before the edit.
-	w.reading = func() { w.exec(`UPDATE keep_bindings SET ever_held=1 WHERE title_key=?`, ep(2, 1)) }
+	w.reading = func() { w.exec(`UPDATE keep_bindings SET ever_held=1 WHERE title_key=?`, sxe(2, 1)) }
 	check(t, once(w))
 	w.wants("a copy arrived", "s2e1")
 
@@ -557,25 +572,25 @@ func TestReconcileStopThenKeep(t *testing.T) {
 func TestReconcileProfile(t *testing.T) {
 	w := newShowWorld(t, Policy{All: true}, 3)
 	ctx := t.Context()
-	must(w.s.Add(ctx, Keep{TitleKey: ep(1, 2), Profile: "SD"}, owner))
+	must(w.s.Add(ctx, Keep{TitleKey: sxe(1, 2), Profile: "SD"}, owner))
 	w.pass(20)
-	j := must(w.s.AddJob(ctx, Job{KeepID: w.find(ep(1, 1)).ID, Kind: JobAdd, Status: JobParked, WaitUntil: Passive, Park: ParkPermanent}))
+	j := must(w.s.AddJob(ctx, Job{KeepID: w.find(sxe(1, 1)).ID, Kind: JobAdd, Status: JobParked, WaitUntil: Passive, Park: ParkPermanent}))
 	w.exec(`UPDATE keep_titles SET profile='4K',revision=revision+1,looks=looks+1,look_at=0 WHERE id=?`, w.show.ID)
 	w.pass(20)
 	for n, want := range []string{"4K", "SD", "4K"} {
-		if k := w.find(ep(1, n+1)); k.Profile != want || (k.Revision == 2) != (want == "4K") {
+		if k := w.find(sxe(1, n+1)); k.Profile != want || (k.Revision == 2) != (want == "4K") {
 			t.Errorf("episode %d %+v", n+1, k)
 		}
 	}
 	released(t, w.s, "the profile", must(w.s.Job(ctx, j.ID)))
 
 	// One a person takes up after the pass has read it stays as it is.
-	own := w.find(ep(1, 2))
+	own := w.find(sxe(1, 2))
 	parked := must(w.s.AddJob(ctx, Job{KeepID: own.ID, Kind: JobAdd, Status: JobParked, WaitUntil: Passive, Park: ParkPermanent}))
 	sh := w.read()
-	ids := slices.Sorted(slices.Values([]int64{own.ID, w.find(ep(1, 1)).ID}))
+	ids := slices.Sorted(slices.Values([]int64{own.ID, w.find(sxe(1, 1)).ID}))
 	check(t, w.s.showTx(ctx, sh, func(st *Store) error { return st.takeProfile(ctx, sh, ids) }))
-	if k, got := w.find(ep(1, 2)), must(w.s.Job(ctx, parked.ID)); k.Profile != "SD" || k.Revision != own.Revision || got.Park != ParkPermanent {
+	if k, got := w.find(sxe(1, 2)), must(w.s.Job(ctx, parked.ID)); k.Profile != "SD" || k.Revision != own.Revision || got.Park != ParkPermanent {
 		t.Errorf("a person's own %+v, its job %+v", k, got)
 	}
 }
@@ -584,7 +599,7 @@ func TestReconcileProfile(t *testing.T) {
 func TestReconcileLostShow(t *testing.T) {
 	w := newShowWorld(t, Policy{All: true}, 3)
 	ctx := t.Context()
-	must(w.s.Add(ctx, Keep{TitleKey: ep(1, 2), Profile: "HD"}, owner))
+	must(w.s.Add(ctx, Keep{TitleKey: sxe(1, 2), Profile: "HD"}, owner))
 	w.pass(20)
 	if lost := must(w.s.LostShows(ctx)); len(lost) != 0 {
 		t.Fatalf("lost %v", lost)
@@ -595,7 +610,7 @@ func TestReconcileLostShow(t *testing.T) {
 	}
 	w.pass(1)
 	w.wants("let go", "")
-	if left := must(w.s.List(ctx)); len(left) != 1 || left[0].TitleKey != ep(1, 2) || len(must(w.s.LostShows(ctx))) != 0 {
+	if left := must(w.s.List(ctx)); len(left) != 1 || left[0].TitleKey != sxe(1, 2) || len(must(w.s.LostShows(ctx))) != 0 {
 		t.Fatalf("left %+v", left)
 	}
 }
@@ -608,109 +623,145 @@ func planned(p showPlan) string {
 			out = append(out, fmt.Sprintf("%s s%de%d", what, k.Season(), k.Episode()))
 		}
 	}
-	rows := func(what string, rows []memberRow) {
-		for _, r := range rows {
-			s := fmt.Sprintf("%s s%de%d %s", what, r.key.Season(), r.key.Episode(), r.state)
-			if r.choice != "" {
-				s += "," + r.choice
-			}
-			out = append(out, s)
-		}
-	}
 	ids := func(what string, ids []int64) {
 		for _, id := range ids {
 			out = append(out, fmt.Sprintf("%s %d", what, id))
 		}
 	}
-	rows("move", p.moves)
+	for _, r := range p.rows {
+		add("write", r.key)
+	}
 	add("drop", p.drops...)
-	rows("write", p.rows)
-	add("keep", p.attach...)
+	for _, from := range slices.Sorted(maps.Keys(p.renamed)) {
+		out = append(out, strings.TrimSpace(fmt.Sprintf("%s is %s %s", from, p.renamed[from], p.said[from])))
+	}
+	for _, r := range p.attach {
+		add("keep", r.key)
+	}
 	ids("end", p.end)
 	ids("end-unheld", p.endUnheld)
-	ids("idle", p.idle)
 	ids("profile", p.profile)
 	return strings.Join(out, "; ")
 }
 
-// An episode that has left, one that gets another number, and one whose keep
-// has not followed yet.
-func TestPlanShowMembers(t *testing.T) {
+// Each keep is judged by the episode it is about, each episode by whether a keep
+// is about it, and a choice goes with its episode.
+func TestPlanShowEpisodes(t *testing.T) {
 	now := day(28)
-	listed := func(season, n int, id int64) core.ListedEpisode {
-		return core.ListedEpisode{Key: ep(season, n), Season: season, Episode: n, IDs: core.IDs{TMDB: id}, AirDate: day(1)}
+	listed := func(n int, tmdb int64) core.ListedEpisode {
+		return core.ListedEpisode{Key: sxe(1, n), Season: 1, Episode: n, IDs: core.IDs{TMDB: tmdb}, AirDate: day(1)}
 	}
-	// tvdb is the episode as another provider numbers it.
+	// tvdb is an episode as the other provider numbers it.
 	tvdb := func(n int, id int64) core.ListedEpisode {
-		e := listed(1, n, 0)
-		e.IDs = core.IDs{TMDB: 100 + int64(n), TVDB: id}
+		e := listed(n, 100+int64(n))
+		e.IDs.TVDB = id
 		return e
 	}
-	row := func(n int, id int64, choice string) memberRow {
-		state := memberMonitored
-		if choice == choiceOff {
-			state = memberOff
+	list := func(episodes ...core.ListedEpisode) []core.ListedEpisode { return episodes }
+	row := func(n int, id string) memberRow {
+		return memberRow{key: sxe(1, n), id: id, season: 1, episode: n, airsAt: ms(day(1)), dated: true}
+	}
+	rows := func(ids ...int64) (out []memberRow) {
+		for i, id := range ids {
+			out = append(out, row(i+1, fmt.Sprintf("tmdb:%d", id)))
 		}
-		return memberRow{key: ep(1, n), id: fmt.Sprintf("tmdb:%d", id), season: 1, episode: n, airsAt: ms(day(1)), dated: true, choice: choice, state: state}
+		return out
 	}
-	held := func(id int64, n int) showKeep { return showKeep{id: id, key: ep(1, n), profile: "HD", held: true} }
-	about := func(id int64, n int, episode int64) showKeep {
-		k := held(id, n)
-		k.about = fmt.Sprintf("tmdb:%d", episode)
+	empty := func(id int64, n int, about string) showKeep {
+		return showKeep{id: id, key: sxe(1, n), profile: "HD", about: parseStory(about, "")}
+	}
+	held := func(id int64, n int, about string) showKeep {
+		k := empty(id, n, about)
+		k.held = true
 		return k
 	}
-	listedToo := func(id int64, n int) showKeep {
-		k := held(id, n)
-		k.listed = true
-		return k
+	was := func(rows []memberRow, more ...memberRow) []memberRow { return append(rows, more...) }
+	off := func(who ...string) map[string]string {
+		out := map[string]string{}
+		for _, one := range who {
+			out[one] = choiceOff
+		}
+		return out
 	}
-	swapped := []core.ListedEpisode{listed(1, 1, 102), listed(1, 2, 101)}
+	number := func(n int) string { return keyed(sxe(1, n)) }
+	narrow := func(before Policy) func(*showRow, *core.EpisodeList) {
+		return func(sh *showRow, _ *core.EpisodeList) { sh.policy.Policy, sh.narrowed = Policy{}, &before }
+	}
 	whole, half := []core.ListedSeason{{Season: 1, Count: 2, Whole: true}}, []core.ListedSeason{{Season: 1, Count: 9}}
-	left := row(3, 103, "")
-	left.state = memberLeft
+	type said = map[string]string
+	type keeps = []showKeep
+	first := Policy{Seasons: []int{1}}
 	for _, tc := range []struct {
 		name     string
 		episodes []core.ListedEpisode
 		seasons  []core.ListedSeason
-		unlisted bool
 		stored   []memberRow
-		keeps    []showKeep
+		said     said
+		keeps    keeps
 		want     string
+		change   func(*showRow, *core.EpisodeList)
 	}{
-		{"gone from a whole season, held", []core.ListedEpisode{listed(1, 1, 101)}, whole, false, []memberRow{row(1, 101, ""), row(2, 102, "")}, []showKeep{held(11, 1), held(12, 2)}, "write s1e2 left"},
-		{"gone, never held", []core.ListedEpisode{listed(1, 1, 101)}, whole, false, []memberRow{row(1, 101, ""), row(2, 102, "")}, []showKeep{held(11, 1), {id: 12, key: ep(1, 2), profile: "HD"}}, "write s1e2 left; end-unheld 12"},
-		{"missing from a season that is not all there", []core.ListedEpisode{listed(1, 1, 101)}, half, false, []memberRow{row(1, 101, ""), row(2, 102, "")}, []showKeep{held(11, 1), {id: 12, key: ep(1, 2), profile: "HD"}}, ""},
-		{"its season gone from the list", nil, nil, false, []memberRow{row(2, 102, "")}, []showKeep{held(12, 2)}, "write s1e2 left"},
-		{"its season gone, the list not all there", nil, nil, true, []memberRow{row(2, 102, "")}, []showKeep{held(12, 2)}, ""},
-		{"back again", []core.ListedEpisode{listed(1, 3, 103)}, whole, false, []memberRow{left}, []showKeep{held(13, 3)}, "write s1e3 monitored"},
-		{"two change places, neither kept", swapped, whole, false, []memberRow{row(1, 101, choiceOff), row(2, 102, "")}, nil, "move s1e1 monitored; move s1e2 off,off; keep s1e1"},
-		{"two change places, the keep still behind", swapped, whole, false, []memberRow{row(1, 101, ""), row(2, 102, choiceOff)}, []showKeep{about(11, 1, 101)}, ""},
-		{"two change places, the keep has followed", swapped, whole, false, []memberRow{row(1, 101, ""), row(2, 102, choiceOff)}, []showKeep{about(11, 2, 101)}, "move s1e1 off,off; move s1e2 monitored"},
-		{"two change places, both keeps behind", swapped, whole, false, []memberRow{row(1, 101, ""), row(2, 102, "")}, []showKeep{about(11, 1, 101), about(12, 2, 102)}, ""},
-		{"two change places, both keeps have followed", swapped, whole, false, []memberRow{row(1, 101, ""), row(2, 102, "")}, []showKeep{about(12, 1, 102), about(11, 2, 101)}, "move s1e1 monitored; move s1e2 monitored"},
-		{"one in front, the neighbour not kept", []core.ListedEpisode{listed(1, 1, 100), listed(1, 2, 101), listed(1, 3, 102)}, whole, false, []memberRow{row(1, 101, ""), row(2, 102, choiceOff)}, []showKeep{about(11, 2, 101)},
-			"move s1e1 monitored; move s1e2 monitored; move s1e3 off,off; keep s1e1"},
-		{"one in front, the keep still behind", []core.ListedEpisode{listed(1, 1, 100), listed(1, 2, 101)}, whole, false, []memberRow{row(1, 101, choiceOn)}, []showKeep{held(11, 1)}, ""},
-		{"one in front, the keep has followed", []core.ListedEpisode{listed(1, 1, 100), listed(1, 2, 101)}, whole, false, []memberRow{row(1, 101, choiceOn)}, []showKeep{about(11, 2, 101)},
-			"move s1e1 monitored; move s1e2 monitored,on; keep s1e1"},
-		{"two change places, both kept, nobody knows for whom", swapped, whole, false, []memberRow{row(1, 101, choiceOff), row(2, 102, "")}, []showKeep{listedToo(11, 1), held(12, 2)}, "end 11"},
-		{"one in front, one dropped, every place kept", []core.ListedEpisode{listed(1, 1, 100), listed(1, 2, 101), listed(1, 3, 102)}, whole, false, []memberRow{row(1, 101, ""), row(2, 102, choiceOn), row(3, 103, "")},
-			[]showKeep{held(11, 1), held(12, 2), held(13, 3)}, ""},
-		{"one in front, some keeps have followed", []core.ListedEpisode{listed(1, 1, 100), listed(1, 2, 101), listed(1, 3, 102), listed(1, 4, 103)}, whole, false,
-			[]memberRow{row(1, 101, ""), row(2, 102, ""), row(3, 103, choiceOff)}, []showKeep{about(11, 1, 101), about(12, 3, 102), about(13, 4, 103)}, "end 13"},
-		{"another provider's ids, off", []core.ListedEpisode{tvdb(1, 21)}, whole, false, []memberRow{row(1, 101, choiceOff)}, nil, "write s1e1 off,off"},
-		{"another provider's ids, on", []core.ListedEpisode{tvdb(1, 21)}, whole, false, []memberRow{row(1, 101, choiceOn)}, []showKeep{held(11, 1)}, "write s1e1 monitored,on"},
-		{"others go on while a keep is behind", []core.ListedEpisode{listed(1, 1, 100), listed(1, 2, 101), listed(1, 5, 105)}, whole, false, []memberRow{row(1, 101, "")}, []showKeep{held(11, 1)}, "write s1e5 monitored; keep s1e5"},
-		{"moved, its place empty", []core.ListedEpisode{listed(1, 4, 101)}, whole, false, []memberRow{row(1, 101, choiceOff)}, nil, "move s1e4 off,off; drop s1e1"},
-		{"another episode at its number", []core.ListedEpisode{listed(1, 1, 999)}, whole, false, []memberRow{row(1, 101, choiceOff)}, nil, "write s1e1 monitored; keep s1e1"},
-		{"its id not known this time", []core.ListedEpisode{listed(1, 1, 0)}, whole, false, []memberRow{row(1, 101, choiceOff)}, nil, ""},
+		{"gone, held", list(listed(1, 101)), whole, rows(101, 102), nil, keeps{held(11, 1, "tmdb:101"), held(12, 2, "tmdb:102")}, "drop s1e2", nil},
+		{"gone, never held", list(listed(1, 101)), whole, rows(101, 102), nil, keeps{held(11, 1, "tmdb:101"), empty(12, 2, "tmdb:102")}, "drop s1e2; end-unheld 12", nil},
+		{"gone, held and off", list(listed(1, 101)), whole, rows(101, 102), off("tmdb:102"), keeps{held(12, 2, "tmdb:102")}, "drop s1e2; keep s1e1", nil},
+		{"missing from a season that is not all there", list(listed(1, 101)), half, rows(101, 102), nil, keeps{held(11, 1, "tmdb:101"), empty(12, 2, "tmdb:102")}, "", nil},
+		{"at another number of a season that is not all there", list(listed(1, 101), listed(3, 102)), half, rows(101, 102), nil, nil, "write s1e3; drop s1e2; keep s1e1; keep s1e3", nil},
+		{"its season gone from the list", nil, nil, rows(101), nil, keeps{held(11, 1, "tmdb:101")}, "drop s1e1", nil},
+		{"its season gone, the list not all there", nil, nil, rows(101), nil, keeps{empty(11, 1, "tmdb:101")}, "", func(_ *showRow, l *core.EpisodeList) { l.Listed = false }},
+		{"back again", list(listed(1, 101), listed(2, 102)), whole, rows(101), off("tmdb:102"), keeps{held(11, 1, "tmdb:101")}, "write s1e2", nil},
+
+		{"two change places, one off, none kept", list(listed(1, 102), listed(2, 101)), whole, rows(101, 102), off("tmdb:101"), nil, "write s1e1; write s1e2; keep s1e1", nil},
+		{"two change places, one off, the other's keep behind", list(listed(1, 102), listed(2, 101)), whole, rows(101, 102), off("tmdb:102"), keeps{held(11, 1, "tmdb:101")}, "write s1e1; write s1e2", nil},
+		{"and its keep has followed", list(listed(1, 102), listed(2, 101)), whole, rows(101, 102), off("tmdb:102"), keeps{held(11, 2, "tmdb:101")}, "write s1e1; write s1e2", nil},
+		{"two change places, both keeps behind", list(listed(1, 102), listed(2, 101)), whole, rows(101, 102), nil, keeps{held(11, 1, "tmdb:101"), held(12, 2, "tmdb:102")}, "write s1e1; write s1e2", nil},
+		{"a new one in front of keeps that are behind", list(listed(1, 100), listed(2, 101), listed(3, 102)), whole, rows(101, 102), nil, keeps{held(11, 1, "tmdb:101"), held(12, 2, "tmdb:102")}, "write s1e1; write s1e2; write s1e3", nil},
+		{"and they have followed", list(listed(1, 100), listed(2, 101), listed(3, 102)), whole, rows(101, 102), nil, keeps{held(11, 2, "tmdb:101"), held(12, 3, "tmdb:102")}, "write s1e1; write s1e2; write s1e3; keep s1e1", nil},
+		{"a new one in front, the last one gone", list(listed(1, 100), listed(2, 101)), whole, rows(101, 102), nil, keeps{held(11, 1, "tmdb:101"), empty(12, 2, "tmdb:102")}, "write s1e1; write s1e2; end-unheld 12", nil},
+		{"another one at its number", list(listed(1, 999)), whole, rows(101), off("tmdb:101"), nil, "write s1e1; keep s1e1", nil},
+		{"another one at its number, never held", list(listed(1, 999)), whole, rows(101), nil, keeps{empty(11, 1, "tmdb:101")}, "write s1e1; keep s1e1; end-unheld 11", nil},
+		{"twice in the list", list(listed(1, 101), listed(2, 101)), whole, nil, nil, nil, "write s1e1; write s1e2; keep s1e1", nil},
+		{"twice, kept at the second place", list(listed(1, 101), listed(2, 101)), whole, nil, nil, keeps{held(11, 2, "tmdb:101")}, "write s1e1; write s1e2", nil},
+
+		{"its id not known this time", list(listed(1, 0)), whole, rows(101), off("tmdb:101"), nil, "", nil},
+		{"its id known at last", list(listed(1, 101)), whole, was(nil, row(1, "")), off(number(1)), nil, "write s1e1; #n1 is tmdb:101 off", nil},
+		{"nobody knows an id", list(listed(1, 0), listed(2, 0)), whole, was(nil, row(1, ""), row(2, "")), off(number(1)), keeps{held(11, 1, ""), empty(12, 2, "")}, "", nil},
+		{"nobody knows an id, never held", list(listed(1, 0), listed(2, 0)), whole, was(nil, row(1, ""), row(2, "")), off(number(1)), keeps{empty(11, 1, ""), held(12, 2, "")}, "end-unheld 11", nil},
+		{"nobody knows an id, its season taken out", list(listed(1, 0)), whole, was(nil, row(1, "")), nil, keeps{held(11, 1, "")}, "", narrow(first)},
+		{"kept under the number of one without an id that is off", list(listed(1, 101), listed(2, 0)), whole, was(rows(101), row(2, "")), off(number(2)), keeps{held(11, 2, "tmdb:101")}, "", nil},
+
+		{"no story, the one there off", list(listed(1, 101)), whole, rows(101), off("tmdb:101"), keeps{held(11, 1, ""), empty(12, 1, "")}, "end-unheld 12", nil},
+		{"no story, its season taken out", list(listed(1, 101)), whole, rows(101), nil, keeps{held(11, 1, "")}, "", narrow(first)},
+		{"its season taken out", list(listed(1, 101)), whole, rows(101), nil, keeps{held(11, 1, "tmdb:101")}, "end 11", narrow(first)},
+		{"twice, its season taken out", list(listed(1, 101), listed(2, 101)), whole, rows(101), nil, keeps{held(11, 1, "tmdb:101")}, "write s1e2", narrow(first)},
+		{"of the former order, its season taken out", list(listed(1, 101)), whole, rows(101), nil, keeps{held(11, 1, "tvdb:21")}, "", narrow(first)},
+		{"of the former order, off", list(listed(1, 101)), whole, rows(101), off("tvdb:21"), keeps{held(11, 1, "tvdb:21")}, "", nil},
+		{"no story, stopped before", list(listed(1, 101)), whole, rows(101), nil, keeps{held(11, 1, "")}, "end 11", func(sh *showRow, _ *core.EpisodeList) { sh.policy.Policy, sh.anew = Policy{}, true }},
+
+		{"another order, off", list(tvdb(1, 21)), whole, rows(101), off("tmdb:101"), nil, "write s1e1; tmdb:101 is tvdb:21 off", nil},
+		{"another order, kept", list(tvdb(1, 21)), whole, rows(101), nil, keeps{held(11, 1, "tmdb:101")}, "write s1e1; tmdb:101 is tvdb:21", nil},
+		{"another order, moved before", list(tvdb(1, 21), tvdb(2, 22)), whole, rows(102, 101), off("tmdb:102"), keeps{held(11, 1, "tmdb:101")}, "write s1e1; write s1e2; tmdb:101 is tvdb:22; tmdb:102 is tvdb:21 off", nil},
+		{"another order, a part of it", list(tvdb(1, 21)), half, rows(101, 102), nil, keeps{held(11, 1, "tmdb:101"), empty(12, 2, "tmdb:102")}, "write s1e1; tmdb:101 is tvdb:21", nil},
+		{"and the rest", list(tvdb(1, 21), tvdb(2, 22)), whole, was(nil, row(1, "tvdb:21"), row(2, "tmdb:102")), off("tmdb:102"), keeps{held(11, 1, "tvdb:21"), held(12, 2, "tmdb:102")}, "write s1e2; tmdb:102 is tvdb:22 off", nil},
+		{"another order, all of it without one", list(tvdb(1, 21)), whole, rows(101, 102), nil, keeps{held(11, 1, "tmdb:101"), empty(12, 2, "tmdb:102")}, "write s1e1; drop s1e2; tmdb:101 is tvdb:21; end-unheld 12", nil},
+		{"another order, a former row without an id", list(tvdb(1, 21)), half, was(rows(101), row(2, "")), nil, nil, "write s1e1; drop s1e2; tmdb:101 is tvdb:21; keep s1e1", nil},
+		{"another order, a former special", list(tvdb(1, 21)), whole, was(rows(101), memberRow{key: sxe(0, 1), id: "tmdb:5"}), nil, nil, "write s1e1; tmdb:101 is tvdb:21; keep s1e1", nil},
+		{"an order without ids", list(listed(1, 101), listed(2, 102)), whole, rows(101, 102), off("tmdb:102"), keeps{held(11, 1, "tmdb:101"), held(12, 2, "tmdb:102")}, "write s1e1; write s1e2; tmdb:101 is #n1; tmdb:102 is #n2 off",
+			func(_ *showRow, l *core.EpisodeList) { l.Order.Source = "plugin" }},
 	} {
-		sh := showRow{id: 1, profile: "HD", kept: true, policy: ShowPolicy{Policy: Policy{All: true}}}
-		list := &core.EpisodeList{Listed: !tc.unlisted, Seasons: tc.seasons, Episodes: tc.episodes}
-		if len(tc.episodes) > 0 && tc.episodes[0].IDs.TVDB != 0 {
-			list.Order.Source = core.MetadataTVDB
+		sh := showRow{id: 1, profile: "HD", kept: true, by: core.MetadataTMDB, policy: ShowPolicy{Policy: Policy{All: true}}}
+		today := &core.EpisodeList{Listed: true, Seasons: tc.seasons, Episodes: tc.episodes}
+		if slices.ContainsFunc(tc.episodes, func(e core.ListedEpisode) bool { return e.IDs.TVDB != 0 }) {
+			today.Order.Source = core.MetadataTVDB
 		}
-		if got := planned(planShow(sh, list, tc.stored, tc.keeps, now)); got != tc.want {
+		if tc.change != nil {
+			tc.change(&sh, today)
+		}
+		stored := map[core.RatingKey]memberRow{}
+		for _, r := range tc.stored {
+			stored[r.key] = r
+		}
+		got := planned(planShow(sh, today, stored, tc.said, tc.keeps, now))
+		if got = strings.NewReplacer(number(1), "#n1", number(2), "#n2").Replace(got); got != tc.want {
 			t.Errorf("%s:\n got %s\nwant %s", tc.name, got, tc.want)
 		}
 	}
@@ -730,9 +781,10 @@ func TestShowLookPlans(t *testing.T) {
 		{"next look in order", "keep_titles_look", nextLookSQL, nil},
 		{"due shows", "keep_titles_look", dueShowsSQL + limit(20), []any{20}},
 		{"a show's keeps", "keep_reasons_show", showKeepsSQL, []any{"7"}},
+		{"one episode of a show", "keep_members_id", `SELECT ` + memberColumns + ` FROM keep_members WHERE show_id=? AND external_id IN (?)`, []any{7, "tmdb:101"}},
 	})
 	for _, m := range store.MigrationScripts(map[string]int{"keep": showPassStep - 1}) {
-		if m.Component == "keep" && m.Version == showPassStep && (len(m.Statements) != 4 || len(m.Postgres) != 4) {
+		if m.Component == "keep" && m.Version == showPassStep && (len(m.Statements) != 7 || len(m.Postgres) != 7) {
 			t.Errorf("before listening %d and %d statements", len(m.Statements), len(m.Postgres))
 		}
 	}

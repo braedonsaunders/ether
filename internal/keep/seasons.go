@@ -211,6 +211,9 @@ func (s Service) SearchSeason(ctx context.Context, p Principal, key core.RatingK
 		if k, err = st.Find(ctx, key, ScopeTitle, AutoSlot); err != nil {
 			return err
 		}
+		if err := st.eligible(ctx, k.ID); err != nil {
+			return err
+		}
 		pinned, err := st.strictPin(ctx, key)
 		return errors.Join(err, pinnedErr(pinned))
 	})
@@ -534,7 +537,8 @@ func (s *Store) numbered(ctx context.Context, show core.RatingKey, order map[cor
 	return out, err
 }
 
-// seasonKeeps are the kept episodes of the season, pressed always among them,
+// seasonKeeps are the kept episodes of the season, without those only a show
+// keeps and does not want (wanted), pressed always among them,
 // by the ID of their keep and with their number in the season. numbers are the
 // show's (numbered); an episode that is not there has those in its key. Nothing
 // is read of the catalogue here, in the transaction that reserves the season.
@@ -571,11 +575,22 @@ func (s *Store) seasonKeeps(ctx context.Context, season seasonKey, pressed *core
 		case !ok:
 			n = core.EpisodeNumber{Season: k.TitleKey.Season(), Episode: k.TitleKey.Episode()}
 		}
-		if n.Season == season.season {
-			out = append(out, seasonEpisode{keep: k, number: n.Episode})
+		if n.Season != season.season {
+			continue
+		}
+		out = append(out, seasonEpisode{keep: k, number: n.Episode})
+	}
+	var ids []int64
+	for _, e := range out {
+		if e.keep.TitleKey != pressed.Key { // that one was asked about before
+			ids = append(ids, e.keep.ID)
 		}
 	}
-	return out, nil
+	not, err := s.unwanted(ctx, ids)
+	if err != nil {
+		return nil, err
+	}
+	return slices.DeleteFunc(out, func(e seasonEpisode) bool { _, found := slices.BinarySearch(not, e.keep.ID); return found }), nil
 }
 
 // seasonRests is resting for the kept episode key, asked before a search is

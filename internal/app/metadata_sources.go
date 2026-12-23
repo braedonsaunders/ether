@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"log/slog"
 	"slices"
 
 	"github.com/braedonsaunders/ether/internal/admin"
@@ -267,5 +268,15 @@ func (a *App) SetTitleEpisodeOrder(ctx context.Context, key core.RatingKey, orde
 	if show.Type != core.TypeShow || show.Adult {
 		return core.ErrNotFound
 	}
-	return a.catalog.SetEpisodeOrder(ctx, key, order)
+	if err := a.catalog.SetEpisodeOrder(ctx, key, order); err != nil {
+		return err
+	}
+	// A kept show learns the new provider's ids while the numbers are still
+	// those its episodes are kept under.
+	if s := a.keepRunner.Store; s != nil {
+		if err := s.LookAt(context.WithoutCancel(ctx), key); err != nil {
+			slog.Warn("keep: a show whose order changed is looked at within a day", "error", err)
+		}
+	}
+	return nil
 }

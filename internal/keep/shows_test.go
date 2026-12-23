@@ -28,7 +28,7 @@ func keptShow(t *testing.T, s *Store, n int64) Keep {
 func byShow(t *testing.T, s *Store, show Keep, episode int) Keep {
 	t.Helper()
 	k := must(s.Add(t.Context(), Keep{TitleKey: core.EpisodeKey(show.TitleKey.TMDB(), 1, episode), Profile: "4K"}, monitorOf(show)))
-	must(s.db.ExecContext(t.Context(), `INSERT INTO keep_members(show_id,title_key,season,episode,out,state) VALUES(?,?,1,?,1,'monitored') ON CONFLICT DO NOTHING`, show.ID, k.TitleKey, episode))
+	must(s.db.ExecContext(t.Context(), `INSERT INTO keep_members(show_id,title_key,season,episode,out) VALUES(?,?,1,?,1) ON CONFLICT DO NOTHING`, show.ID, k.TitleKey, episode))
 	return k
 }
 

@@ -1,7 +1,6 @@
 package keep
 
 import (
-	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -25,14 +24,15 @@ import (
 // smaller difference.
 //
 // What a show wants is worked out anew on every pass (Monitored). What was
-// held leaves only by a person: by the episode's own off, by the end of the
-// show, or when a narrowing edit takes away what the policy before it wanted
-// of today's episodes. That policy is in narrowed until a pass has finished.
+// held leaves only by a person: by the episode's own off, at once, by the end
+// of the show, or when a narrowing edit takes away what the policy before it
+// wanted of today's episodes. That policy is in narrowed until a pass has finished.
 // Without today's episodes a pass changes nothing but what a stop asks for.
 //
 // Every page locks the show first and goes on only while its revision is the
 // one the pass read: every edit, press and stop raises it. looks counts the
-// times somebody asked for a look, so one asked for during a pass is not lost.
+// times somebody asked for a look, so one asked for during a pass is not lost,
+// and the lists written.
 const showPassStep = 34
 
 // ShowStep is the version of Keep's schema a server has to know before shows
@@ -41,15 +41,19 @@ const showPassStep = 34
 const ShowStep = showPassStep
 
 func init() {
-	// A member is an episode the catalogue has or had of the show, kept or
-	// not. dated: airs_at is its own time, not one that later episodes set.
-	// out: it is out, whatever airs_at says (Member.Out). choice is its own
-	// 'on' or 'off'. external_id is who it is at the provider that numbers the
-	// show, so that a choice stays with the episode when the numbers change.
+	// keep_members is the catalogue's list as the last pass saw it, kept or not.
+	// dated: airs_at is the episode's own time, not one that later episodes set.
+	// out: it is out, whatever airs_at says (Member.Out). external_id is who it
+	// is at the provider that numbers the show, order_by, or for a row that waits
+	// for its season in a new order, at the one before (writeList).
+	//
+	// keep_show_choices is what people said of single episodes, by who they are
+	// (memberRow.who).
 	store.Register("keep", showPassStep, `
 ALTER TABLE keep_titles ADD COLUMN look_at BIGINT;
 ALTER TABLE keep_titles ADD COLUMN looks INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE keep_titles ADD COLUMN narrowed TEXT NOT NULL DEFAULT '';
+ALTER TABLE keep_titles ADD COLUMN order_by TEXT NOT NULL DEFAULT '';
 CREATE INDEX keep_titles_look ON keep_titles(look_at,id) WHERE look_at IS NOT NULL;
 CREATE TABLE keep_members(
  show_id INTEGER NOT NULL REFERENCES keep_titles(id) ON DELETE CASCADE,
@@ -60,16 +64,21 @@ CREATE TABLE keep_members(
  airs_at INTEGER NOT NULL DEFAULT 0,
  dated INTEGER NOT NULL DEFAULT 0,
  out INTEGER NOT NULL DEFAULT 0,
- choice TEXT NOT NULL DEFAULT '',
- state TEXT NOT NULL,
  PRIMARY KEY(show_id,title_key)
+);
+CREATE INDEX keep_members_id ON keep_members(show_id,external_id);
+CREATE TABLE keep_show_choices(
+ show_id INTEGER NOT NULL REFERENCES keep_titles(id) ON DELETE CASCADE,
+ episode TEXT NOT NULL,
+ choice TEXT NOT NULL,
+ PRIMARY KEY(show_id,episode)
 );
 `)
 }
 
 const (
 	// showPage is the most episodes a page keeps or lets go, membersPage the
-	// most it only writes down.
+	// most rows one statement names.
 	showPage    = 64
 	membersPage = 256
 	// showLookEvery is the longest a show is not looked at. Nothing tells of a
@@ -80,79 +89,10 @@ const (
 	ShowRetry = 10 * time.Minute
 )
 
-// memberState is what became of a member at the last pass. Only a pass writes
-// it, for counting; what may be done for an episode is asked of the policy.
-type memberState string
-
-const (
-	memberMonitored memberState = "monitored"
-	memberOff       memberState = "off"
-	memberLeft      memberState = "left" // the catalogue has it no more
-)
-
-const (
-	choiceOn  = "on"
-	choiceOff = "off"
-)
-
-// memberRow is a row of keep_members.
-type memberRow struct {
-	key        core.RatingKey
-	id         string
-	season     int
-	episode    int
-	airsAt     int64
-	dated, out bool
-	choice     string
-	state      memberState
-}
-
-// member is the episode as a policy sees it.
-func (r memberRow) member() Member {
-	m := Member{Season: r.season, AirsAt: fromMS(r.airsAt), Out: r.out}
-	if r.choice != "" {
-		on := r.choice == choiceOn
-		m.Choice = &on
-	}
-	return m
-}
-
-// monitored is Monitored for a stored member.
-func (r memberRow) monitored(p Policy) bool {
-	yes, _ := Monitored(p, r.member())
-	return yes
-}
-
 // anew is stored in the place of a policy that was narrowed when a show is
 // kept again that nobody kept any more: whatever the new policy does not want
 // goes, as if the end of the show had been seen to before.
 const anew = `"stopped"`
-
-// episodeID is who an episode is at the provider that numbers its show, as
-// "tvdb:22"; empty if that is not known. The ids of other providers do not
-// tell: they can still be the former episode's.
-func episodeID(order core.EpisodeOrder, ids core.IDs) string {
-	source, id := order.Normalized().Source, int64(0)
-	switch source {
-	case core.MetadataTMDB:
-		id = ids.TMDB
-	case core.MetadataTVDB:
-		id = ids.TVDB
-	}
-	if id <= 0 {
-		return ""
-	}
-	return fmt.Sprintf("%s:%d", source, id)
-}
-
-// sameEpisode reports whether two ids are one episode's, and whether that can
-// be told: only if one provider gave both.
-func sameEpisode(a, b string) (same, told bool) {
-	by, _, ok := strings.Cut(a, ":")
-	other, _, known := strings.Cut(b, ":")
-	told = ok && known && by == other
-	return told && a == b, told
-}
 
 // showRow is a kept show as a pass read it.
 type showRow struct {
@@ -162,6 +102,7 @@ type showRow struct {
 	profile  string
 	revision int64
 	looks    int64
+	by       core.MetadataSourceID // whose ids its rows have; empty before the first list
 	policy   ShowPolicy
 	narrowed *Policy // the policy before the first narrowing no pass has finished
 	anew     bool    // or it was kept again after its end
@@ -174,34 +115,47 @@ type showKeep struct {
 	id      int64
 	key     core.RatingKey
 	profile string
-	about   string // who it is kept for (memberRow.id), if that is known
-	listed  bool   // somebody else keeps it too
-	held    bool   // it has or had a copy
-	working bool   // a job is active
+	about   Story // the episode it is kept for
+	marked  bool  // its copy is for another number: its work is for what its key is now (Store.About)
+	listed  bool  // somebody else keeps it too
+	held    bool  // it has or had a copy
+	working bool  // a job is active
 }
 
 // showPlan is what a pass has to change.
 type showPlan struct {
-	moves     []memberRow      // members whose numbers changed: written together
-	drops     []core.RatingKey // the places they left, with the moves
-	rows      []memberRow
-	attach    []core.RatingKey // to be kept for the show, in key order
-	end       []int64          // the show is no reason any more
-	endUnheld []int64          // nor for these, if there still never was a copy
-	profile   []int64          // to get the show's
-	idle      []int64          // held and not wanted: no work goes on
-	next      time.Time        // the next episode wanted airs
+	by        core.MetadataSourceID // whose ids the list has
+	rows      []memberRow           // of the list that are new or not as they were
+	drops     []core.RatingKey      // members that have left
+	renamed   map[string]string     // who an episode is from now on
+	said      map[string]string     // the choices of those, by who they were
+	attach    []memberRow           // to be kept for the show, in key order
+	end       []int64               // the show is no reason any more
+	endUnheld []int64               // nor for these, if there still never was a copy
+	profile   []int64               // to get the show's
+	next      time.Time             // the next episode wanted airs
+}
+
+// lists reports whether the show's list has to be written.
+func (p showPlan) lists(sh showRow) bool {
+	return p.by != "" && p.by != sh.by || len(p.rows)+len(p.drops)+len(p.said) > 0
 }
 
 // planShow is the one rule for what a show keeps and lets go. Without a list
-// (the catalogue does not have the show, or has another one there) only a stop
+// (the catalogue has none of the show, or has another one there) only a stop
 // changes anything: everything else is asked of today's episodes.
-func planShow(sh showRow, list *core.EpisodeList, stored []memberRow, keeps []showKeep, now time.Time) showPlan {
+//
+// Each keep is judged by the episode it is about, and each episode of the list
+// by whether some keep is about it, one by one: a keep that cannot follow its
+// episode yet holds up only the one whose place it has.
+//
+// What has or had a copy ends here only for a certain reason: the show was
+// stopped, or a narrowing took away what it is certainly about (find). In any
+// other case it stays as it is. An off has ended it when it was said
+// (chooseEpisode); one that is only written down says no more than that the
+// episode is not wanted.
+func planShow(sh showRow, list *core.EpisodeList, stored map[core.RatingKey]memberRow, choices map[string]string, keeps []showKeep, now time.Time) showPlan {
 	var p showPlan
-	kept := make(map[core.RatingKey]showKeep, len(keeps))
-	for _, k := range keeps {
-		kept[k.key] = k
-	}
 	if !sh.kept {
 		for _, k := range keeps {
 			p.end = append(p.end, k.id)
@@ -211,163 +165,130 @@ func planShow(sh showRow, list *core.EpisodeList, stored []memberRow, keeps []sh
 	if list == nil {
 		return p
 	}
-	old := make(map[core.RatingKey]memberRow, len(stored))
-	for _, r := range stored {
-		old[r.key] = r
+	p.by = list.Order.Normalized().Source
+	members, all := today(stored, sh.by, *list)
+	p.renamed, p.said = renamed(p.by, stored, members), map[string]string{}
+	choices = maps.Clone(choices)
+	for from, to := range p.renamed {
+		if choice := choices[from]; choice != "" {
+			p.said[from], choices[to] = choice, choice
+			delete(choices, from)
+		}
 	}
-	rows := maps.Clone(old)
-	moved, unsettled, drops := takeList(rows, *list, kept)
-	p.drops = drops
-	for _, key := range slices.Sorted(maps.Keys(rows)) {
-		if unsettled[key] {
-			continue
-		}
-		r := rows[key]
-		if r.state != memberLeft {
-			r.state = memberOff
-			if r.monitored(sh.policy.Policy) {
-				r.state = memberMonitored
-			}
-			rows[key] = r
-		}
-		if moved[key] {
-			p.moves = append(p.moves, r)
-		} else if r != old[key] {
+	for _, key := range slices.Sorted(maps.Keys(members)) {
+		if r := members[key]; r != stored[key] {
 			p.rows = append(p.rows, r)
 		}
-		if r.state != memberMonitored {
-			continue
-		}
-		k, has := kept[key]
-		switch {
-		case has && !k.listed && k.profile != sh.profile:
-			p.profile = append(p.profile, k.id)
-		case has:
-		case !r.member().Aired(now):
-			p.next = earliest(p.next, fromMS(r.airsAt))
-		default:
-			p.attach = append(p.attach, key)
+	}
+	for _, key := range slices.Sorted(maps.Keys(stored)) {
+		if _, there := members[key]; !there {
+			p.drops = append(p.drops, key)
 		}
 	}
+
+	e := newShowEpisodes(p.by, members, choices)
+	// taken are the places of keeps that stay, kept those of the episodes the
+	// keeps are about.
+	taken, kept := map[core.RatingKey]bool{}, map[core.RatingKey]bool{}
 	for _, k := range keeps {
-		r, known := rows[k.key]
-		if unsettled[k.key] && k.about != "" && k.about != r.id {
-			// The rows of unsettled places are as they were, and this keep has
-			// left its own already.
-			r, known = memberRow{}, false
-			for place := range unsettled {
-				if own := rows[place]; own.id == k.about {
-					r, known = own, true
-				}
-			}
-			if !known {
-				continue
-			}
+		if to := p.renamed[k.about.id()]; to != "" {
+			k.about = parseStory(to, "")
 		}
-		if known && r.state != memberLeft && r.monitored(sh.policy.Policy) {
+		r, there, certain := e.find(k)
+		if there {
+			kept[e.places[r.who()].key] = true
+		}
+		stays := true
+		switch {
+		case there && e.wants(sh.policy.Policy, r):
+			if !k.listed && k.profile != sh.profile {
+				p.profile = append(p.profile, k.id)
+			}
+		case sh.anew, certain && sh.narrowed != nil && e.wants(*sh.narrowed, r):
+			p.end = append(p.end, k.id)
+			stays = false
+		case !k.held && (there || all || k.about.By == p.by):
+			p.endUnheld = append(p.endUnheld, k.id)
+			stays = false
+		}
+		taken[k.key] = taken[k.key] || stays || k.listed
+	}
+	for _, key := range slices.Sorted(maps.Keys(e.members)) {
+		r := e.members[key]
+		if e.places[r.who()].key != key || !e.wants(sh.policy.Policy, r) || kept[key] || taken[key] {
 			continue
 		}
-		switch {
-		case sh.anew,
-			known && r.choice == choiceOff,
-			known && sh.narrowed != nil && r.monitored(*sh.narrowed) && !r.monitored(sh.policy.Policy):
-			p.end = append(p.end, k.id)
-		case !k.held:
-			p.endUnheld = append(p.endUnheld, k.id)
-		case !k.listed && k.working:
-			p.idle = append(p.idle, k.id)
+		if (Member{AirsAt: fromMS(r.airsAt), Out: r.out}).Aired(now) {
+			p.attach = append(p.attach, r)
+		} else {
+			p.next = earliest(p.next, fromMS(r.airsAt))
 		}
 	}
 	return p
 }
 
-// takeList brings the members up to a list. An episode that is not in it has
-// left only if its season is all there. One whose number changed takes its
-// choice along: moved are the places that concerns, gone those nobody has now.
+// today is the list as members, of a show whose rows were numbered by was, and
+// whether it is all there, so that what it does not have is nowhere.
 //
-// Who an episode is is asked of one provider at a time. When another one
-// numbers the show now, the catalogue's key says it, as for an id that is not
-// known.
-//
-// A keep follows its episode by its own means. The places of episodes that
-// moved are unsettled while a keep at one of them is about another episode than
-// the one there now, or does not say which it is about (showKeep.about): they
-// stay as they are, all of them, and nothing is kept there a second time.
-// Otherwise a choice would meet the keep of another episode.
-func takeList(rows map[core.RatingKey]memberRow, list core.EpisodeList, kept map[core.RatingKey]showKeep) (moved, unsettled map[core.RatingKey]bool, gone []core.RatingKey) {
-	moved, unsettled = map[core.RatingKey]bool{}, map[core.RatingKey]bool{}
-	at, times := map[string]core.RatingKey{}, map[string]int{}
-	for key, r := range rows {
-		if r.id != "" {
-			at[r.id] = key
-			times[r.id]++
-		}
-	}
-	known, _ := members(list)
-	fresh := make(map[core.RatingKey]memberRow, len(known))
-	for i, m := range known {
+// An episode that is not in it stays one while its season is not known to be all
+// there. The numbers of another order say nothing of the seasons here: a row of
+// one stays, for whoever is still to be told who it is now (renamed), until all
+// the seasons are there.
+func today(stored map[core.RatingKey]memberRow, was core.MetadataSourceID, list core.EpisodeList) (out map[core.RatingKey]memberRow, all bool) {
+	by := list.Order.Normalized().Source
+	airs, _ := members(list)
+	out = make(map[core.RatingKey]memberRow, len(airs))
+	for i, m := range airs {
 		e := list.Episodes[i]
 		own := earliest(e.AirDate, e.PlayableAt)
-		r := memberRow{key: e.Key, id: episodeID(list.Order, e.IDs), season: e.Season, episode: e.Episode, airsAt: ms(m.AirsAt), dated: !own.IsZero() && own.Equal(m.AirsAt), out: m.Out}
-		here, was := rows[e.Key]
-		same, told := sameEpisode(r.id, here.id)
-		switch from, elsewhere := at[r.id]; {
-		case elsewhere && from != e.Key && times[r.id] == 1:
-			r.choice = rows[from].choice
-			moved[e.Key], moved[from] = true, true
-		case was && (same || !told):
-			r.choice = here.choice
-			r.id = cmp.Or(r.id, here.id)
+		r := memberRow{key: e.Key, id: StoryOf(&core.Title{Type: core.TypeEpisode, IDs: e.IDs, EpisodeOrder: list.Order}).id(),
+			season: e.Season, episode: e.Episode, airsAt: ms(m.AirsAt), dated: !own.IsZero() && own.Equal(m.AirsAt), out: m.Out}
+		if before := stored[e.Key]; r.id == "" && !before.former(by) {
+			r.id = before.id // the provider's id is missing for now
 		}
-		fresh[e.Key] = r
+		out[e.Key] = r
 	}
-	for place := range moved {
-		k, held := kept[place]
-		if !held {
-			continue
-		}
-		now, there := fresh[place]
-		if same, told := sameEpisode(k.about, now.id); k.about == "" || !there || told && !same {
-			moved, unsettled = unsettled, moved
-			break
-		}
-	}
-	whole := map[int]bool{}
+	whole, listed := map[int]bool{}, map[string]bool{}
+	all = list.Listed
 	for _, s := range list.Seasons {
 		whole[s.Season] = s.Whole
+		all = all && (s.Whole || s.Season == 0)
 	}
-	for key, r := range rows {
-		if _, there := fresh[key]; there || unsettled[key] {
+	for _, r := range out {
+		listed[r.id] = r.id != ""
+	}
+	for key, r := range stored {
+		if _, there := out[key]; there || listed[r.id] {
 			continue
 		}
-		if moved[key] {
-			delete(rows, key)
-			gone = append(gone, key)
-			continue
+		var gone bool
+		switch {
+		case r.former(by):
+			gone = all && r.season > 0
+		case was != by: // it has no id, and its number is of the other order
+			gone = true
+		default:
+			// Of the specials nothing is said when no season 0 is listed.
+			known := false
+			if gone, known = whole[r.season]; !known {
+				gone = list.Listed && r.season > 0
+			}
 		}
-		// Of the specials nothing is said when no season 0 is listed.
-		if all, listed := whole[r.season]; all || !listed && list.Listed && r.season > 0 {
-			r.state = memberLeft
-			rows[key] = r
+		if !gone {
+			out[key] = r
 		}
 	}
-	for key, r := range fresh {
-		if !unsettled[key] {
-			rows[key] = r
-		}
-	}
-	slices.Sort(gone)
-	return moved, unsettled, gone
+	return out, all
 }
 
-const showSQL = `SELECT id,title_key,slot,profile,revision,looks,monitor,narrowed,created_at,EXISTS(SELECT 1 FROM keep_reasons WHERE keep_id=keep_titles.id) FROM keep_titles WHERE scope='show' AND id=?`
+const showSQL = `SELECT id,title_key,slot,profile,revision,looks,order_by,monitor,narrowed,created_at,EXISTS(SELECT 1 FROM keep_reasons WHERE keep_id=keep_titles.id) FROM keep_titles WHERE scope='show' AND id=?`
 
 // readShow reads a show; one that is not there is gone.
 func (s *Store) readShow(ctx context.Context, id int64) (showRow, error) {
 	sh := showRow{id: id}
 	var monitor, narrowed string
 	var created int64
-	err := s.db.QueryRowContext(ctx, showSQL, id).Scan(&sh.id, &sh.key, &sh.slot, &sh.profile, &sh.revision, &sh.looks, &monitor, &narrowed, &created, &sh.kept)
+	err := s.db.QueryRowContext(ctx, showSQL, id).Scan(&sh.id, &sh.key, &sh.slot, &sh.profile, &sh.revision, &sh.looks, &sh.by, &monitor, &narrowed, &created, &sh.kept)
 	if errors.Is(err, sql.ErrNoRows) {
 		sh.gone = true
 		return sh, nil
@@ -390,36 +311,21 @@ func (s *Store) readShow(ctx context.Context, id int64) (showRow, error) {
 	return sh, nil
 }
 
-const memberColumns = `title_key,external_id,season,episode,airs_at,dated,out,choice,state`
-
-func scanMember(row interface{ Scan(...any) error }) (memberRow, error) {
-	var r memberRow
-	var dated, out int
-	err := row.Scan(&r.key, &r.id, &r.season, &r.episode, &r.airsAt, &dated, &out, &r.choice, &r.state)
-	r.dated, r.out = dated != 0, out != 0
-	return r, err
-}
-
-func (s *Store) readMembers(ctx context.Context, show int64) (out []memberRow, err error) {
-	err = s.each(ctx, `SELECT `+memberColumns+` FROM keep_members WHERE show_id=? ORDER BY title_key`, func(rows *sql.Rows) error {
-		r, err := scanMember(rows)
-		out = append(out, r)
-		return err
-	}, show)
-	return out, err
-}
-
 // everHeldSQL is whether a binding b has or had a copy.
 const everHeldSQL = `(b.hold_id IS NOT NULL OR b.ever_held=1)`
 
 var showKeepsSQL = `SELECT k.id,k.title_key,k.profile,` + listedSQL("k.id") + `,EXISTS(SELECT 1 FROM keep_bindings b WHERE b.keep_id=k.id AND ` + everHeldSQL + `),
+ COALESCE((SELECT b.story FROM keep_bindings b WHERE b.keep_id=k.id AND b.title_key=k.title_key),''),
+ EXISTS(SELECT 1 FROM keep_bindings b WHERE b.keep_id=k.id AND b.title_key=k.title_key AND ` + currentRenumbered + `),
  EXISTS(SELECT 1 FROM keep_jobs j WHERE j.keep_id=k.id AND j.status IN ('queued','running','waiting'))
  FROM keep_titles k WHERE k.id IN (` + showEpisodesSQL + `) ORDER BY k.id`
 
 func (s *Store) readShowKeeps(ctx context.Context, show int64) (out []showKeep, err error) {
 	err = s.each(ctx, showKeepsSQL, func(rows *sql.Rows) error {
 		var k showKeep
-		err := rows.Scan(&k.id, &k.key, &k.profile, &k.listed, &k.held, &k.working)
+		var story string
+		err := rows.Scan(&k.id, &k.key, &k.profile, &k.listed, &k.held, &story, &k.marked, &k.working)
+		k.about = parseStory(story, "")
 		out = append(out, k)
 		return err
 	}, showReason(show).Source)
@@ -457,14 +363,14 @@ func (s *Store) ReconcileShow(ctx context.Context, id int64, episodes ShowEpisod
 
 func (s *Store) reconcileShow(ctx context.Context, id int64, read *showRow, episodes ShowEpisodes, pages int) (used int, done bool, err error) {
 	var sh showRow
-	var stored []memberRow
+	stored, choices := map[core.RatingKey]memberRow{}, map[string]string{}
 	var keeps []showKeep
 	var now time.Time
 	if err := s.snapshot(ctx, func(st *Store) (err error) {
 		if sh, err = st.readShow(ctx, id); err != nil {
 			return err
 		}
-		if stored, err = st.readMembers(ctx, id); err != nil {
+		if err := errors.Join(st.readMembers(ctx, stored, id, ``), st.readChoices(ctx, choices, id, ``)); err != nil {
 			return err
 		}
 		if keeps, err = st.readShowKeeps(ctx, id); err != nil {
@@ -482,41 +388,72 @@ func (s *Store) reconcileShow(ctx context.Context, id int64, read *showRow, epis
 		case errors.Is(err, core.ErrNotFound):
 		case err != nil:
 			return 0, false, err
-		case l.Show == sh.key: // else a link was followed to another show
+		case l.Show == sh.key && len(l.Seasons)+len(l.Episodes) > 0:
+			// Else a link was followed to another show, or nothing was ever
+			// loaded of this one in the order it is in now.
 			list = &l
 		}
 	}
-	p := planShow(sh, list, stored, keeps, now)
-	var work []func(*Store) error
-	if len(p.moves)+len(p.drops) > 0 {
-		work = append(work, func(st *Store) error { return st.moveMembers(ctx, sh, p.moves, p.drops) })
-	}
-	for part := range slices.Chunk(p.rows, membersPage) {
-		work = append(work, func(st *Store) error { return st.writeMembers(ctx, sh, part) })
-	}
+	p := planShow(sh, list, stored, choices, keeps, now)
+	// A page reports whether it changed anything: only then it is progress.
+	var work []func(*Store) (bool, error)
 	for part := range slices.Chunk(p.end, showPage) {
-		work = append(work, func(st *Store) error { return st.letGo(ctx, sh, part, false) })
+		work = append(work, func(st *Store) (bool, error) { return true, st.letGo(ctx, sh, part, false) })
 	}
 	for part := range slices.Chunk(p.endUnheld, showPage) {
-		work = append(work, func(st *Store) error { return st.letGo(ctx, sh, part, true) })
-	}
-	for part := range slices.Chunk(p.idle, showPage) {
-		work = append(work, func(st *Store) error { return st.endWork(ctx, part) })
+		work = append(work, func(st *Store) (bool, error) { return true, st.letGo(ctx, sh, part, true) })
 	}
 	for part := range slices.Chunk(p.profile, showPage) {
-		work = append(work, func(st *Store) error { return st.takeProfile(ctx, sh, part) })
+		work = append(work, func(st *Store) (bool, error) { return true, st.takeProfile(ctx, sh, part) })
 	}
 	for part := range slices.Chunk(p.attach, showPage) {
-		work = append(work, func(st *Store) error { return st.keepForShow(ctx, sh, part) })
+		work = append(work, func(st *Store) (bool, error) { return st.keepForShow(ctx, sh, part) })
+	}
+	run := func(change func(*Store) (bool, error)) error {
+		did := false
+		err := s.showTx(ctx, sh, func(st *Store) (err error) {
+			did, err = change(st)
+			return err
+		})
+		if err == nil && did {
+			used++
+		}
+		return err
+	}
+	if p.lists(sh) {
+		if err := run(func(st *Store) (bool, error) { return true, st.writeList(ctx, sh, p) }); err != nil {
+			return used, false, err
+		}
+		sh.looks++ // as writeList did: a look somebody asked for is one more
+		read.looks = sh.looks
 	}
 	for _, change := range work {
 		if used == pages {
 			return used, false, nil
 		}
-		if err := s.showTx(ctx, sh, change); err != nil {
+		if err := run(change); err != nil {
 			return used, false, err
 		}
-		used++
+	}
+	// By what was just written: a job nobody wants ends also if it is parked
+	// for good and would never ask.
+	var working []int64
+	for _, k := range keeps {
+		if sh.kept && list != nil && k.working && !k.listed {
+			working = append(working, k.id)
+		}
+	}
+	idle, err := s.unwanted(ctx, working)
+	if err != nil {
+		return used, false, err
+	}
+	for part := range slices.Chunk(idle, showPage) {
+		if used == pages {
+			return used, false, nil
+		}
+		if err := run(func(st *Store) (bool, error) { return st.endWork(ctx, part) }); err != nil {
+			return used, false, err
+		}
 	}
 	if sh.gone {
 		return used, true, nil
@@ -574,33 +511,6 @@ func values(rows, columns int) string {
 	return strings.TrimSuffix(strings.Repeat(`(`+marks(columns)+`),`, rows), ",")
 }
 
-func (s *Store) writeMembers(ctx context.Context, sh showRow, rows []memberRow) error {
-	args := make([]any, 0, 10*len(rows))
-	for _, r := range rows {
-		args = append(args, sh.id, r.key, r.id, r.season, r.episode, r.airsAt, store.BoolInt(r.dated), store.BoolInt(r.out), r.choice, r.state)
-	}
-	_, err := s.db.ExecContext(ctx, `INSERT INTO keep_members(show_id,`+memberColumns+`) VALUES `+values(len(rows), 10)+`
- ON CONFLICT(show_id,title_key) DO UPDATE SET external_id=excluded.external_id,season=excluded.season,episode=excluded.episode,
- airs_at=excluded.airs_at,dated=excluded.dated,out=excluded.out,choice=excluded.choice,state=excluded.state`, args...)
-	return err
-}
-
-// moveMembers writes every member that changed its place in one transaction:
-// a choice in the middle of a swap would be nobody's.
-func (s *Store) moveMembers(ctx context.Context, sh showRow, moves []memberRow, drops []core.RatingKey) error {
-	for part := range slices.Chunk(moves, membersPage) {
-		if err := s.writeMembers(ctx, sh, part); err != nil {
-			return err
-		}
-	}
-	for part := range slices.Chunk(drops, membersPage) {
-		if _, err := s.db.ExecContext(ctx, `DELETE FROM keep_members WHERE show_id=? AND title_key IN (`+marks(len(part))+`)`, append([]any{sh.id}, anys(part)...)...); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
 // lockKeeps locks the films and episodes a page changes, by ID.
 func (s *Store) lockKeeps(ctx context.Context, ids []int64) error {
 	if store.DialectOf(s.pool) != store.Postgres {
@@ -625,8 +535,15 @@ func (s *Store) readIDs(ctx context.Context, query string, args ...any) (ids []i
 // gets the show as another reason and stays as it is, any other a keep with
 // the show's profile, no copy and no job. Those that exist are locked by ID
 // before new ones are made, in key order. One that a person keeps in the
-// middle of this is left to the next pass, which then follows at once.
-func (s *Store) keepForShow(ctx context.Context, sh showRow, keys []core.RatingKey) error {
+// middle of this is left to the next pass, which then follows at once. A key
+// under which another episode is kept, and an episode of the show that is kept
+// under another key, are left alone: Follower brings them to where they are
+// now. It reports whether it changed anything.
+func (s *Store) keepForShow(ctx context.Context, sh showRow, episodes []memberRow) (bool, error) {
+	keys, who, stories := make([]core.RatingKey, len(episodes)), map[core.RatingKey]Story{}, make([]Story, len(episodes))
+	for i, r := range episodes {
+		keys[i], who[r.key], stories[i] = r.key, r.about(), r.about()
+	}
 	type keep struct {
 		id  int64
 		key core.RatingKey
@@ -641,7 +558,29 @@ func (s *Store) keepForShow(ctx context.Context, sh showRow, keys []core.RatingK
 		}
 	}
 	if err := s.each(ctx, `SELECT id,title_key FROM keep_titles WHERE scope='title' AND slot=? AND title_key IN (`+marks(len(keys))+`) ORDER BY id`+store.ForUpdate(store.DialectOf(s.pool)), into(&all), append([]any{sh.slot}, anys(keys)...)...); err != nil {
+		return false, err
+	}
+	away := map[core.RatingKey]bool{}
+	if err := s.each(ctx, `SELECT b.title_key,b.story FROM keep_bindings b JOIN keep_titles k ON k.id=b.keep_id WHERE k.scope='title' AND k.slot=? AND b.title_key IN (`+marks(len(keys))+`)`, func(rows *sql.Rows) error {
+		var key core.RatingKey
+		var id string
+		err := rows.Scan(&key, &id)
+		away[key] = parseStory(id, "").Other(who[key])
 		return err
+	}, append([]any{sh.slot}, anys(keys)...)...); err != nil {
+		return false, err
+	}
+	under, err := s.keptUnder(ctx, sh, stories)
+	if err != nil {
+		return false, err
+	}
+	for _, key := range keys {
+		away[key] = away[key] || slices.ContainsFunc(under[who[key]], func(at core.RatingKey) bool { return at != key })
+	}
+	keys = slices.DeleteFunc(keys, func(key core.RatingKey) bool { return away[key] })
+	all = slices.DeleteFunc(all, func(k keep) bool { return away[k.key] })
+	if len(keys) == 0 {
+		return false, nil
 	}
 	var evidence []string
 	there := map[core.RatingKey]bool{}
@@ -659,21 +598,21 @@ func (s *Store) keepForShow(ctx context.Context, sh showRow, keys []core.RatingK
 	if len(args) > 0 {
 		if err := s.each(ctx, `INSERT INTO keep_titles(title_key,scope,slot,profile,created_at,updated_at) VALUES `+values(len(args)/6, 6)+`
  ON CONFLICT(title_key,scope,slot) DO NOTHING RETURNING id,title_key`, into(&made), args...); err != nil {
-			return err
+			return false, err
 		}
 	}
 	if len(made) > 0 {
 		args = args[:0]
 		for _, k := range made {
-			args = append(args, k.id, k.key)
+			args = append(args, k.id, k.key, who[k.key].id())
 		}
-		if _, err := s.db.ExecContext(ctx, `INSERT INTO keep_bindings(keep_id,title_key) VALUES `+values(len(made), 2), args...); err != nil {
-			return err
+		if _, err := s.db.ExecContext(ctx, `INSERT INTO keep_bindings(keep_id,title_key,story) VALUES `+values(len(made), 3), args...); err != nil {
+			return false, err
 		}
 	}
 	if all = append(all, made...); len(all) < len(keys) {
 		if _, err := s.db.ExecContext(ctx, `UPDATE keep_titles SET looks=looks+1 WHERE id=?`, sh.id); err != nil || len(all) == 0 {
-			return err
+			return err == nil, err
 		}
 	}
 	r := showReason(sh.id)
@@ -684,16 +623,16 @@ func (s *Store) keepForShow(ctx context.Context, sh showRow, keys []core.RatingK
 		events = append(events, HistoryEvent{Title: k.key, Event: EventKept, Detail: HistoryDetail{Reason: r.Reason}})
 	}
 	if _, err := s.db.ExecContext(ctx, `INSERT INTO keep_reasons(keep_id,reason,source,created_at) VALUES `+values(len(all), 4)+` ON CONFLICT DO NOTHING`, args...); err != nil {
-		return err
+		return false, err
 	}
 	if err := s.recordNow(ctx, events...); err != nil {
-		return err
+		return false, err
 	}
 	if len(evidence) == 0 {
-		return nil // an empty keep makes nothing Ready
+		return true, nil // an empty keep makes nothing Ready
 	}
 	s.tellList()
-	return s.evidence(ctx, s.db, evidence...)
+	return true, s.evidence(ctx, s.db, evidence...)
 }
 
 // letGo takes the show from the reasons of keeps; those it leaves without one
@@ -722,8 +661,8 @@ func (s *Store) letGo(ctx context.Context, sh showRow, ids []int64, unheld bool)
 	if err != nil {
 		return err
 	}
+	s.tellList() // also of one that ends: its warning goes with it
 	if len(stay) > 0 {
-		s.tellList()
 		if err := s.recordStopped(ctx, stay, r, false); err != nil {
 			return err
 		}
@@ -738,18 +677,18 @@ func (s *Store) letGo(ctx context.Context, sh showRow, ids []int64, unheld bool)
 
 // endWork cancels the active jobs of keeps only a show has. One that runs or is
 // due ends by itself (wanted); one that is parked for good never would.
-func (s *Store) endWork(ctx context.Context, ids []int64) error {
+func (s *Store) endWork(ctx context.Context, ids []int64) (bool, error) {
 	if err := s.lockKeeps(ctx, ids); err != nil {
-		return err
+		return false, err
 	}
 	jobs, err := s.lockIDs(ctx, `SELECT id FROM keep_jobs WHERE keep_id IN (`+marks(len(ids))+`) AND status IN ('queued','running','waiting') AND NOT `+listedSQL("keep_jobs.keep_id"), anys(ids)...)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if _, err := s.byIDs(ctx, cancelActive+` WHERE id`, jobs); err != nil {
-		return err
+		return false, err
 	}
-	return s.refreshJobs(ctx, jobs)
+	return len(jobs) > 0, s.refreshJobs(ctx, jobs)
 }
 
 // takeProfile gives the keeps only the show has its profile, as an edit of
@@ -779,7 +718,11 @@ func (s *Store) takeProfile(ctx context.Context, sh showRow, ids []int64) error 
 func (s *Store) LookAt(ctx context.Context, show core.RatingKey) error {
 	asked := false
 	err := s.tx(ctx, func(tx *sql.Tx) error {
-		at, err := s.WithTx(tx).DatabaseTime(ctx)
+		st := s.WithTx(tx)
+		if ok, err := st.applied(ctx, "keep", showPassStep); err != nil || !ok {
+			return err
+		}
+		at, err := st.DatabaseTime(ctx)
 		if err != nil {
 			return err
 		}
