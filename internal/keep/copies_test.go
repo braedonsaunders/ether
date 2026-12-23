@@ -919,8 +919,8 @@ func TestReadRoutesAscend(t *testing.T) {
 		{"the next deadline", func(ctx context.Context, w *readyWorld, s *Store, a ReadStart, _ Listing) error {
 			return s.FinishAccountRead(ctx, a, w.clock.db, false)
 		}},
-		{"the owner accepts the losses", func(ctx context.Context, _ *readyWorld, s *Store, _ ReadStart, _ Listing) error {
-			return Service{Store: s}.ConfirmAccountLoss(ctx, Principal{ID: 1, Owner: true}, "a", fromMS(1))
+		{"the owner accepts the losses", func(ctx context.Context, w *readyWorld, s *Store, _ ReadStart, _ Listing) error {
+			return Service{Store: s}.ConfirmAccountLoss(ctx, Principal{ID: 1, Owner: true}, "a", setOf(t, w.s, "a"))
 		}},
 		{"the last unkeep", func(ctx context.Context, _ *readyWorld, s *Store, _ ReadStart, _ Listing) error {
 			_, err := s.RemoveReason(ctx, must(s.Find(ctx, core.MovieKey(1), ScopeTitle, AutoSlot)).ID, owner)

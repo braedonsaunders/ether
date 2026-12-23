@@ -47,8 +47,9 @@ func TestHistoryScale(t *testing.T) {
 		return nil
 	}))
 	exec(`ANALYZE`)
+	set := setOf(t, s, "fp-a")
 	at := time.Now()
-	check(t, Service{Store: s}.ConfirmAccountLoss(ctx, Principal{ID: 3, Owner: true}, "fp-a", fromMS(7)))
+	check(t, Service{Store: s}.ConfirmAccountLoss(ctx, Principal{ID: 3, Owner: true}, "fp-a", set))
 	took := time.Since(at)
 	var lost int
 	check(t, db.QueryRowContext(ctx, `SELECT COUNT(*) FROM keep_history WHERE event='lost'`).Scan(&lost))

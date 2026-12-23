@@ -75,7 +75,7 @@ func (s *Store) putRoute(ctx context.Context, r Route, claimID *string) error {
 		erase := ""
 		if r.Status == RoutePresent {
 			// Whatever time the sighting carries, an earlier failure counts no more.
-			failures, err := s.WithTx(tx).applied(ctx, "keep", failedCopyStep)
+			failures, err := s.WithTx(tx).applied(ctx, "keep", failedAtStep)
 			if err != nil {
 				return err
 			}
@@ -149,7 +149,7 @@ type Listing struct {
 	Over    func() bool
 	Current func() bool
 
-	failures bool // the server knows failed copies (failedCopyStep)
+	failures bool // the server knows failed copies (failedAtStep)
 
 	// copies is what CopyFacts answered about each item that was asked; nil
 	// before it ran. bound is the files bound to each hold before that.
@@ -203,7 +203,7 @@ type ListedCopy struct {
 }
 
 // failedCopyStep is the keep version that adds what is stored of failed
-// copies. Before it no copy is judged failed, and no turn is kept.
+// copies. They are judged, and turns are kept, from failedAtStep on.
 const failedCopyStep = 27
 
 // eraseFailure is what every write of a finished sighting adds.
@@ -211,19 +211,29 @@ func eraseFailure(failures bool) string {
 	if !failures {
 		return ""
 	}
-	return ",first_failed_at=NULL,failed_open_at=NULL"
+	return ",first_failed_at=NULL,failed_open_at=NULL,failed_at=NULL"
 }
 
 const trackedRoutes = ` FROM keep_routes r JOIN keep_holds h ON h.id=r.hold_id
  WHERE r.account_fp=? AND r.next_due>0 AND r.item_id<>'' AND r.status IN ('present','failed','gone')
  ORDER BY r.provider_id,r.hold_id,r.item_id`
 
-func trackedRoutesSQL(failures bool) string {
-	stored := `r.first_failed_at,r.failed_open_at`
+// routeEvidence is what a route says of its copy, as scanReadRoute reads it
+// after the provider, the hold, the item and the hash.
+func routeEvidence(failures bool) string {
 	if !failures {
-		stored = `CAST(NULL AS BIGINT),CAST(NULL AS BIGINT)`
+		return `status,updated_at,first_miss_at,gone_at,seen_at,CAST(NULL AS BIGINT),CAST(NULL AS BIGINT),CAST(NULL AS BIGINT)`
 	}
-	return `SELECT r.provider_id,r.hold_id,r.item_id,h.content_key,r.status,r.updated_at,r.first_miss_at,r.gone_at,r.seen_at,` + stored + trackedRoutes
+	return `status,updated_at,first_miss_at,gone_at,seen_at,first_failed_at,failed_open_at,failed_at`
+}
+
+func trackedRoutesSQL(failures bool) string {
+	return `SELECT r.provider_id,r.hold_id,r.item_id,h.content_key,` + routeEvidence(failures) + trackedRoutes
+}
+
+func scanReadRoute(rows *sql.Rows) (r readRoute, err error) {
+	err = rows.Scan(&r.provider, &r.hold, &r.id, &r.hash, &r.status, &r.updated, &r.first, &r.gone, &r.seenAt, &r.firstFailed, &r.open, &r.failedAt)
+	return r, err
 }
 
 type readRoute struct {
@@ -233,6 +243,7 @@ type readRoute struct {
 	status             RouteStatus
 	first, gone        sql.NullInt64
 	firstFailed, open  sql.NullInt64 // first_failed_at, failed_open_at
+	failedAt           sql.NullInt64
 }
 
 // failing reports a first failure that still counts. A finished sighting
@@ -276,7 +287,7 @@ type readChanges struct {
 	unchecked                  []readRoute
 	unread                     []*readHold         // holds with copies to read
 	tied                       []Route             // copies to record
-	before, turns              map[string]copyTurn // of the items asked, before and after
+	turns                      map[string]copyTurn // of the items asked, after it
 	stale                      []string            // items whose turn goes
 	account                    accountReading
 	failures                   bool // Listing.failures
@@ -341,7 +352,7 @@ type readHold struct {
 	busy, odd     bool                // it lists one still on its way; one that says nothing
 	seen          bool                // a recorded copy is listed as finished
 	covered       bool                // one of those has every title's file on its own
-	there         bool                // so has a recorded copy listed in any state
+	there         bool                // so has a recorded copy listed in any state but failed
 	verdict       verdict
 	loose         bool // the reading itself leaves open what the account has of it
 	pending       bool // so does the answer of a copy that is not spent
@@ -392,7 +403,7 @@ func (a ReadStart) holds(ctx context.Context, s *Store, routes []readRoute, l Li
 			continue
 		}
 		if l.Items[r.id].Hash == r.hash && h.covers(r.id) {
-			h.there = true
+			h.there = h.there || l.Items[r.id].Status != RouteFailed || !l.Answered
 			h.covered = h.covered || r.listed(l)
 		}
 		h.seen = h.seen || r.listed(l)
@@ -624,23 +635,20 @@ func (a ReadStart) fails(r readRoute, h *readHold) bool {
 	return old(r.firstFailed, accountInterval) && (h.verdict == copyHeld || h.verdict != copyWaits && !h.pending && (!h.loose || old(r.open, openFailure)))
 }
 
-// Count each hold once across all aliases. Missing holds include first
-// negatives now and losses in the preceding day. Older losses fall out
-// of both sets until the copy is seen again. A copy confirmed as failed that
-// is no longer listed was cleaned up: it is in neither set.
+// changes is what a reading says of the stored routes: the evidence on each
+// copy, and what the account's rule (accountReading.step) goes by. An item
+// listed in an unfinished state says nothing: it cannot end a freeze.
 //
-// An item the listing names is on the account, so a hold with one that has
-// every title's file is never missing, whatever the item's state and whatever
-// other copies are gone. One marked failed is an answer about it. One in any
-// other unfinished state says nothing: it cannot end a freeze.
+// One reading looks up only so many missing items by id (maxMissingChecks).
+// One it did not come to is answered by an earlier reading that found it gone,
+// as long as none has listed it since: that is what a first miss says.
 //
 // A copy is failed after two answered scheduled readings that both say so
 // (fails), with no finished sighting between them. A finished sighting makes
-// it present again. No other answer counts, and neither does a reading taken
-// in an outage (applyRead).
+// it present again. No other answer counts. In an outage or a freeze the first
+// is written and the second is not (accountReading.step).
 func (a ReadStart) changes(routes []readRoute, l Listing, now time.Time, exact map[string]string, holds map[int64]*readHold) readChanges {
-	c := readChanges{failures: l.failures, turns: map[string]copyTurn{}, account: accountReading{proves: l.CanMiss}}
-	held, missing := map[int64]bool{}, map[int64]bool{}
+	c := readChanges{failures: l.failures, turns: map[string]copyTurn{}, account: accountReading{answers: l.CanMiss || l.Answered}}
 	listed := map[string]bool{}
 	for _, item := range l.Items {
 		listed[item.Hash] = true
@@ -657,17 +665,10 @@ func (a ReadStart) changes(routes []readRoute, l Listing, now time.Time, exact m
 		item, found := l.Items[r.id]
 		here := found && item.Hash == r.hash
 		cleaned := r.known() && !found
-		recent := r.gone.Valid && r.gone.Int64 >= ms(now.Add(-lossWindow))
-		if h.seen || !cleaned && (r.status != RouteGone || recent) {
-			held[r.hold] = true
-		}
-		newer := a.newer(r, now)
-		if recent && !cleaned && (newer || !here) {
-			missing[r.hold] = true
-		}
-		if newer {
+		if a.newer(r, now) {
 			continue
 		}
+		lost, recent := r.lost(now)
 		covered := h.verdict == copyHeld
 		// Only a finished sighting or a proven absence resolves a copy.
 		// An unresolved hold can contribute to an outage but never a loss.
@@ -676,7 +677,7 @@ func (a ReadStart) changes(routes []readRoute, l Listing, now time.Time, exact m
 			c.seen = append(c.seen, r)
 			continue
 		case r.status == RouteGone:
-			if recent && here && item.Status != RouteFailed && l.CanMiss && !covered {
+			if recent && here && item.Status != RouteFailed && !covered {
 				c.account.unresolved = true
 			}
 			continue
@@ -704,13 +705,9 @@ func (a ReadStart) changes(routes []readRoute, l Listing, now time.Time, exact m
 			// The first miss stands and none is added: a later reading decides.
 		case h.verdict == copyUnsaid:
 			// Nor here, and no later reading decides. A finished copy is
-			// listed, so the hold neither weighs in an outage nor keeps a
-			// freeze open.
+			// listed, so the hold does not keep a freeze open.
 			continue
 		case l.CanMiss:
-			if !cleaned {
-				missing[r.hold] = true
-			}
 			if !r.first.Valid {
 				c.first = append(c.first, r)
 			} else if r.first.Int64 <= ms(a.at.Add(-accountInterval)) {
@@ -718,27 +715,22 @@ func (a ReadStart) changes(routes []readRoute, l Listing, now time.Time, exact m
 			}
 			continue
 		}
-		if l.CanMiss && !covered && !cleaned {
-			if !here {
-				missing[r.hold] = true
-			}
-			c.account.unresolved = true
+		if !covered && !cleaned && (!lost || recent) {
+			// One lookup by id was made in an earlier reading, and none in
+			// this one: that it was gone then still stands.
+			_, asked := exact[r.id]
+			answered := exact != nil && !asked && r.first.Valid && h.verdict == copyLost && len(h.finished) == 0
+			c.account.unresolved = c.account.unresolved || !answered
 		}
 	}
-	// A known copy of the same pack can select a different episode.
-	for hold := range missing {
-		if h := holds[hold]; h != nil && (h.verdict == copyHeld || h.there) {
-			delete(missing, hold)
-		}
-	}
-	c.account.tracked, c.account.affected = len(held), len(missing)
+	c.account.tracked, c.account.affected = a.weigh(routes, l, now, holds)
 	c.account.empty = l.CanMiss && len(l.Items) == 0 && len(l.Uncertain) == 0
-	c.account.accuses = len(c.first)+len(c.second) > 0
+	c.account.accuses = len(c.first)+len(c.failing)+len(c.second)+len(c.failed) > 0
 	return c
 }
 
 func (s *Store) readRoutes(ctx context.Context, a ReadStart, l *Listing) ([]readRoute, error) {
-	failures, err := s.applied(ctx, "keep", failedCopyStep)
+	failures, err := s.applied(ctx, "keep", failedAtStep)
 	if err != nil {
 		return nil, err
 	}
@@ -750,8 +742,8 @@ func (s *Store) readRoutes(ctx context.Context, a ReadStart, l *Listing) ([]read
 	defer rows.Close()
 	var routes []readRoute
 	for rows.Next() {
-		var r readRoute
-		if err = rows.Scan(&r.provider, &r.hold, &r.id, &r.hash, &r.status, &r.updated, &r.first, &r.gone, &r.seenAt, &r.firstFailed, &r.open); err != nil {
+		r, err := scanReadRoute(rows)
+		if err != nil {
 			return nil, err
 		}
 		// Above the inventory bound retain only further exact
@@ -931,6 +923,8 @@ func (s *Store) readCopies(ctx context.Context, l *Listing, turn []holdTurn) err
 	return nil
 }
 
+// checkMissing looks missing items up by id, and notes in gone the hash of
+// each that is, and an empty one for each that got no answer.
 func (l *Listing) checkMissing(ctx context.Context, generation int64, routes []readRoute, gone map[string]string) error {
 	hashes := map[string]string{}
 	var ids []string
@@ -961,6 +955,8 @@ func (l *Listing) checkMissing(ctx context.Context, generation int64, routes []r
 		switch status := l.CheckMissing(id, hash); status {
 		case RouteGone:
 			gone[id] = hash
+		default:
+			gone[id] = "" // asked, and no answer
 		case RoutePresent, RoutePending, RouteFailed:
 			if l.Items == nil {
 				l.Items = map[string]ListedCopy{}
@@ -979,7 +975,8 @@ func (s *Store) RecordSightings(ctx context.Context, provider, fp string, at tim
 }
 
 // CompleteRead applies only to routes that predate the read. A sighting
-// resets the first miss. Only complete walks may change the account freeze.
+// resets the first miss. Only a scheduled reading may change the account
+// freeze: one that proves absence, or whose every answer was a whole one.
 func (s *Store) CompleteRead(ctx context.Context, a ReadStart, l Listing) error {
 	if a.at.IsZero() || l.Current == nil || !l.Current() {
 		return ErrStale
@@ -1021,7 +1018,7 @@ func (s *Store) CompleteRead(ctx context.Context, a ReadStart, l Listing) error 
 			h.turns = turns
 		}
 		c := a.changes(routes, l, now, exact, holds)
-		if c.before, c.stale = turns, stale; l.refused {
+		if c.stale = stale; l.refused {
 			for id := range l.copies {
 				c.turns[id] = turns[id].uncounted(now)
 			}
@@ -1054,6 +1051,10 @@ func (s *Store) CompleteRead(ctx context.Context, a ReadStart, l Listing) error 
 				return 0, err
 			}
 			if err = changed(st.db.ExecContext(ctx, `UPDATE keep_account_reads SET generation=generation+1,previous_complete_at=complete_at,complete_at=?,attempted_at=?,items=?,updated_at=? WHERE provider_id=? AND account_fp=? AND generation=?`, ms(now), ms(a.at), len(l.Items), ms(now), a.provider, a.fp, a.generation)); err != nil {
+				return 0, err
+			}
+		} else if l.Answered {
+			if err = st.lockReadings(ctx); err != nil {
 				return 0, err
 			}
 		}
@@ -1093,6 +1094,24 @@ func markGone(failures bool) string {
 		set += ",failed_open_at=NULL,first_failed_at=CASE WHEN status='failed' THEN first_failed_at END"
 	}
 	return set
+}
+
+// markFailed is what a confirmed failure writes.
+const markFailed = "misses=0,first_miss_at=NULL,status='failed',failed_at=?"
+
+// writeRoutes sets the same on routes of an account that are as they were
+// read.
+func (s *Store) writeRoutes(ctx context.Context, fp string, now time.Time, group []readRoute, set string, args ...any) error {
+	for batch := range store.Chunks(group, 300) {
+		values := append(slices.Clone(args), ms(now))
+		for _, r := range batch {
+			values = append(values, r.provider, r.hold, r.id, r.updated) // unchanged since it was read
+		}
+		if _, err := s.db.ExecContext(ctx, readWriteSQL(store.DialectOf(s.pool), set, len(batch)), append(values, fp)...); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // markOpen writes that a reading left torrents of its account open. The first
@@ -1148,28 +1167,18 @@ func (s *Store) applyRead(ctx context.Context, a ReadStart, c readChanges, now t
 		return false, err
 	}
 	step := c.account.step()
-	if c.account.outage() || c.account.frozen {
-		// An account in trouble is not believed about single copies either:
-		// such a reading neither begins nor completes a failure, and leaves
-		// nothing open, and no turn goes. The items are listed all the same,
-		// which ends a run of misses, and the copies it asked go to the end of
-		// the line.
-		for _, r := range slices.Concat(c.failing, c.failed) {
+	if !step.second {
+		for _, r := range c.failed {
 			if r.first.Valid {
-				c.reset = append(c.reset, r)
+				c.reset = append(c.reset, r) // the item is listed: that ends a run of misses
 			}
 		}
-		c.failing, c.failed, c.open = nil, nil, nil
-		for id := range c.turns {
-			c.turns[id] = c.before[id].uncounted(now)
-		}
+		c.second, c.failed = nil, nil
+		// Nor does a turn go: what the list lacks can be back in the next.
 		c.stale = nil
 	}
 	if !step.first {
-		c.first = nil
-	}
-	if !step.second {
-		c.second = nil
+		c.first, c.failing, c.open = nil, nil, nil
 	}
 	if step.freeze {
 		err := changed(s.db.ExecContext(ctx, `INSERT INTO keep_account_freezes(account_fp,frozen_at) VALUES(?,?) ON CONFLICT DO NOTHING`, a.fp, ms(now)))
@@ -1196,17 +1205,7 @@ func (s *Store) applyRead(ctx context.Context, a ReadStart, c readChanges, now t
 		}
 	}
 	write := func(group []readRoute, set string, args ...any) error {
-		for batch := range store.Chunks(group, 300) {
-			values := append(args, ms(now))
-			for _, r := range batch {
-				values = append(values, r.provider, r.hold, r.id, r.updated) // unchanged since it was read
-			}
-			values = append(values, a.fp)
-			if _, err := s.db.ExecContext(ctx, readWriteSQL(store.DialectOf(s.pool), set, len(batch)), values...); err != nil {
-				return err
-			}
-		}
-		return nil
+		return s.writeRoutes(ctx, a.fp, now, group, set, args...)
 	}
 	set := "status='present',misses=0,first_miss_at=NULL,seen_at=?" + eraseFailure(c.failures)
 	args := []any{ms(now)}
@@ -1276,7 +1275,7 @@ func (s *Store) applyRead(ctx context.Context, a ReadStart, c readChanges, now t
 		if _, err := s.db.ExecContext(ctx, `UPDATE keep_routes SET misses=0,first_miss_at=NULL WHERE `+missingRoutes, a.fp); err != nil {
 			return false, err
 		}
-		// Nor does a first failure from before the freeze count. One already
+		// Nor does a first failure from before the thaw count. One already
 		// confirmed, also of a copy that is gone since, stays.
 		if c.failures {
 			if _, err := s.db.ExecContext(ctx, `UPDATE keep_routes SET first_failed_at=NULL,failed_open_at=NULL WHERE account_fp=? AND next_due>0 AND status='present' AND first_failed_at IS NOT NULL`, a.fp); err != nil {
@@ -1303,7 +1302,7 @@ func (s *Store) applyRead(ctx context.Context, a ReadStart, c readChanges, now t
 	if err := write(c.failing, "misses=0,first_miss_at=NULL,first_failed_at=?,failed_open_at=NULL", ms(now)); err != nil {
 		return false, err
 	}
-	if err := write(c.failed, "misses=0,first_miss_at=NULL,status='failed'"); err != nil {
+	if err := write(c.failed, markFailed, ms(now)); err != nil {
 		return false, err
 	}
 	if err := write(c.second, markGone(c.failures), ms(now)); err != nil {

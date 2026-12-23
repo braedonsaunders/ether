@@ -42,9 +42,19 @@ func (w *readyWorld) oldFailures(n int) ([]Keep, map[string]ListedCopy) {
 	return keeps, items
 }
 
+// healthy keeps films whose copies stay finished, for an account in which the
+// others are no outage.
+func (w *readyWorld) healthy(from, to int, items map[string]ListedCopy) {
+	for i := from; i <= to; i++ {
+		_, h := w.readyFilm(i, "p", "a")
+		items[fmt.Sprint("item", i)] = ListedCopy{Hash: h.ContentKey, Status: RoutePresent}
+	}
+}
+
 // TestFailedWaitsForTurn: however many torrents wait for their other items to
 // be read, and however often the server starts again, none is judged before
-// its turn and all have one. Every fourth has no item with the file.
+// its turn and all have one. Every fifth has no item with the file. Until
+// enough of the others are found the account is frozen.
 func TestFailedWaitsForTurn(t *testing.T) {
 	for _, tc := range []struct {
 		n       int
@@ -54,7 +64,7 @@ func TestFailedWaitsForTurn(t *testing.T) {
 			w, _ := newListWorld(t)
 			keeps, items := w.oldFailures(tc.n)
 			lacks := map[string]bool{}
-			for i := 4; i <= tc.n; i += 4 {
+			for i := 5; i <= tc.n; i += 5 {
 				lacks[hashOf(i)] = true
 			}
 			lost := func() (n int) {
@@ -137,13 +147,14 @@ func TestFailedManyOtherItems(t *testing.T) {
 }
 
 // TestOutageLeavesOutFailed: a copy known to have failed that is then deleted
-// is no sign of an outage, neither while it is missed nor once it is gone.
+// a day or more later is no sign of an outage, neither while it is missed nor
+// once it is gone.
 func TestOutageLeavesOutFailed(t *testing.T) {
-	const total, bad = 40, 10
+	const total, bad = 40, 9
 	for _, tc := range []struct {
 		name    string
-		cleaned bool // the ten that failed are deleted
-		vanish  int  // and so many of the thirty others
+		cleaned bool // the nine that failed are deleted
+		vanish  int  // and so many of the others
 		freezes bool
 	}{
 		{"failed ones deleted", true, 0, false},
@@ -165,6 +176,7 @@ func TestOutageLeavesOutFailed(t *testing.T) {
 			}
 			w.next(l)
 			w.next(l)
+			w.clock.db = w.clock.db.Add(lossWindow)
 			for i := 1; i <= total; i++ {
 				if i <= bad && tc.cleaned || i > bad && i <= bad+tc.vanish {
 					delete(l.Items, fmt.Sprint("item", i))

@@ -117,12 +117,13 @@ type KeptList struct {
 	Frozen   []FrozenAccount
 }
 
-// FrozenAccount is a configured account whose losses are held back until
+// FrozenAccount is a configured account whose losses and failures are held back until
 // the owner confirms them or the copies are seen again.
 type FrozenAccount struct {
-	ProviderID string
-	At         time.Time
-	Set        string // what ConfirmLoss is told: the missing copies as they are now
+	ProviderID      string
+	At              time.Time
+	Missing, Failed int    // torrents, by what the account says of them
+	Set             string // names just these copies, for ConfirmLoss
 }
 
 // Query returns the given page (from 1) of up to limit film and episode
@@ -196,14 +197,27 @@ func (s *Store) frozenAccounts(ctx context.Context, configured map[string]string
 		return nil, nil // none is known to be in use
 	}
 	frozen, err := s.freezes(ctx, configured)
+	if err != nil || len(frozen) == 0 {
+		return nil, err
+	}
+	failures, err := s.applied(ctx, "keep", failedAtStep)
+	if err != nil {
+		return nil, err
+	}
+	now, err := s.DatabaseTime(ctx)
+	if err != nil {
+		return nil, err
+	}
 	for _, f := range frozen {
-		set, err := s.frozenSet(ctx, f)
+		set, err := s.frozenSet(ctx, f.account, f.at, now, failures)
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, FrozenAccount{ProviderID: f.provider, At: fromMS(f.at), Set: set})
+		a := FrozenAccount{ProviderID: f.provider, At: fromMS(f.at), Set: set.id}
+		a.Missing, a.Failed = set.torrents()
+		out = append(out, a)
 	}
-	return out, err
+	return out, nil
 }
 
 // readKeeps reads the film and episode keeps of ids, in that order, as

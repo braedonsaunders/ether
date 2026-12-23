@@ -24,10 +24,16 @@ import (
 // reading starts a job, runs one again, adds anything or asks more than a
 // reading of a healthy account, and each one is saved.
 func TestObserveOldFailures(t *testing.T) {
-	const total, kept, bad, twice = 1238, 100, 41, 5
-	const lost = bad - twice
-	for _, p := range failingAccounts[:3] { // Real-Debrid, AllDebrid, TorBox
-		t.Run(p.kind, func(t *testing.T) {
+	const total, bad, twice = 1238, 41, 5
+	for i := range 6 {
+		p := failingAccounts[i%3] // Real-Debrid, AllDebrid, TorBox
+		// Of a hundred titles they are too many at once: the second reading
+		// freezes the account, and none is shown as failed.
+		kept, lost, frozen := 200, bad-twice, 0
+		if i >= 3 {
+			kept, lost, frozen = 100, 0, 1
+		}
+		t.Run(fmt.Sprintf("%s, %d titles", p.kind, kept), func(t *testing.T) {
 			h := newHarness(t)
 			ctx := t.Context()
 			must(vault.Open(ctx, vault.Options{Dir: t.TempDir(), DB: h.db}))
@@ -152,8 +158,8 @@ func TestObserveOldFailures(t *testing.T) {
 				if n, r := count(`SELECT COUNT(*) FROM keep_jobs`), runs(); n != jobs || r != ran {
 					t.Errorf("reading %d: %d jobs and %d runs, had %d and %d", reading+1, n, r, jobs, ran)
 				}
-				if n := count(`SELECT COUNT(*) FROM keep_dispatches`) + count(`SELECT COUNT(*) FROM keep_account_freezes`); n != 0 {
-					t.Errorf("reading %d: %d adds or freezes", reading+1, n)
+				if n, f := count(`SELECT COUNT(*) FROM keep_dispatches`), count(`SELECT COUNT(*) FROM keep_account_freezes`); n != 0 || f != frozen {
+					t.Errorf("reading %d: %d adds, %d freezes", reading+1, n, f)
 				}
 				told := map[int]int{}
 				rows := must(h.db.QueryContext(ctx, `SELECT title_key,times FROM keep_history WHERE event='lost'`))

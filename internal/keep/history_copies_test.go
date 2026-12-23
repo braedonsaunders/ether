@@ -106,11 +106,7 @@ func (w *copyWorld) lose(provider string, releases ...int) {
 }
 
 func (w *copyWorld) confirm(s *Store, fp string) error {
-	var at int64
-	if err := w.db.QueryRowContext(w.t.Context(), `SELECT frozen_at FROM keep_account_freezes WHERE account_fp=?`, fp).Scan(&at); err != nil {
-		return err
-	}
-	return Service{Store: s}.ConfirmAccountLoss(w.t.Context(), Principal{ID: 3, Owner: true}, fp, fromMS(at))
+	return Service{Store: s}.ConfirmAccountLoss(w.t.Context(), Principal{ID: 3, Owner: true}, fp, setOf(w.t, w.s, fp))
 }
 
 // overlap starts next while first has written and not committed, and waits

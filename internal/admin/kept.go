@@ -370,7 +370,7 @@ func (h *Handler) keptList(r *http.Request, p keep.Principal, limit int, details
 	}
 	accounts, frozen := h.keptAccounts(), []any{}
 	for _, a := range list.Frozen {
-		account := map[string]any{"service": accounts[a.ProviderID][1]}
+		account := map[string]any{"service": accounts[a.ProviderID][1], "missing": a.Missing, "failed": a.Failed}
 		keptTime(account, "at", a.At)
 		if p.Owner || p.Role.Has("sources.manage") {
 			account["account"], account["set"] = a.ProviderID, a.Set

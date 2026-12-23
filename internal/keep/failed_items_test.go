@@ -61,8 +61,9 @@ func TestFailedSlowFirstCopy(t *testing.T) {
 	}
 }
 
-// TestFailedNoAnswerInOutage: what a reading in an outage or a freeze leaves
-// open is not the first of the two turns a title is given up after.
+// TestFailedNoAnswerInOutage: what a reading leaves open in an outage is
+// forgotten when the freeze ends, as a first failure is, whether the account
+// was frozen before or by that reading.
 func TestFailedNoAnswerInOutage(t *testing.T) {
 	for _, frozen := range []bool{false, true} {
 		for _, asks := range []bool{true, false} { // the copy does not answer, or the list leaves it open
@@ -307,6 +308,7 @@ func TestRefusedReading(t *testing.T) {
 	w, _ := newListWorld(t)
 	keeps, items := w.oldFailures(8)
 	missing, h := w.readyFilm(9, "p", "a")
+	w.healthy(10, 40, items)
 	asked, answers := map[string]bool{}, 0
 	read := func(refuses bool) {
 		l, refused := whole(items), false

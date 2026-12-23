@@ -419,7 +419,7 @@ func TestListChangeOfEverything(t *testing.T) {
 	}
 	check(t, newListWorker().read(ctx, w.s))
 	must(w.db.ExecContext(ctx, `INSERT INTO keep_account_freezes(account_fp,frozen_at) VALUES('b',?)`, ms(testEpoch)))
-	check(t, Service{Store: w.s}.ConfirmAccountLoss(ctx, Principal{Owner: true}, "b", testEpoch))
+	check(t, Service{Store: w.s}.ConfirmAccountLoss(ctx, Principal{Owner: true}, "b", setOf(t, w.s, "b")))
 	if asked, done, err := w.s.listReads(ctx); err != nil || asked <= done {
 		t.Errorf("confirmed loss: asked %d, done %d, %v", asked, done, err)
 	}

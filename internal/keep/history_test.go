@@ -416,9 +416,7 @@ func TestHistoryLosses(t *testing.T) {
 	wantSaid(t, s, 0, "account-frozen", "account-released seen-again")
 	readAccount(t, s, clock, 5)
 	readAccount(t, s, clock, 5)
-	var at int64
-	check(t, db.QueryRowContext(ctx, `SELECT frozen_at FROM keep_account_freezes`).Scan(&at))
-	check(t, Service{Store: s}.ConfirmAccountLoss(ctx, Principal{ID: 3, Owner: true}, "fp-a", fromMS(at)))
+	check(t, Service{Store: s}.ConfirmAccountLoss(ctx, Principal{ID: 3, Owner: true}, "fp-a", setOf(t, s, "fp-a")))
 	got = wantSaid(t, s, 0, "account-frozen", "account-released seen-again", "account-frozen", "account-released confirmed")
 	if got[0].Actor != 3 || got[0].Account != "p" {
 		t.Fatalf("%+v", got[0])

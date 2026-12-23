@@ -2,6 +2,7 @@ package keep
 
 import (
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"testing"
@@ -117,24 +118,24 @@ func TestFailedCopyOlderServerSighting(t *testing.T) {
 // make that loss an outage and freeze the account; otherwise the loss
 // stands. An account already frozen thaws only when every copy has an
 // answer and few are missing.
-func TestOutageCountsOnlyMissingCopies(t *testing.T) {
+func TestOutageCountsCopies(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
 		listed  bool
 		state   RouteStatus // as listed
 		exact   bool        // a presence-only account is asked by id for what its list omits
 		answer  RouteStatus // to that question
-		missing bool        // counts as missing
+		missing bool        // counts as missing or failed
 		says    bool        // counts as an answer
 		status  RouteStatus // after two readings
 	}{
 		{name: "listed finished", listed: true, state: RoutePresent, says: true, status: RoutePresent},
-		{name: "listed failed", listed: true, state: RouteFailed, says: true, status: RouteFailed},
+		{name: "listed failed", listed: true, state: RouteFailed, missing: true, says: true, status: RoutePresent},
 		{name: "listed downloading or unreadable", listed: true, status: RoutePresent},
 		{name: "not listed", missing: true, says: true, status: RoutePresent},
 		{name: "not listed, gone by id", exact: true, answer: RouteGone, missing: true, says: true, status: RoutePresent},
 		{name: "not listed, no answer by id", exact: true, missing: true, status: RoutePresent},
-		{name: "not listed, failed by id", exact: true, answer: RouteFailed, says: true, status: RouteFailed},
+		{name: "not listed, failed by id", exact: true, answer: RouteFailed, missing: true, says: true, status: RoutePresent},
 		{name: "not listed, downloading by id", exact: true, answer: RoutePending, status: RoutePresent},
 	} {
 		for _, frozen := range []bool{false, true} {
@@ -177,13 +178,9 @@ func TestOutageCountsOnlyMissingCopies(t *testing.T) {
 				if got := frozenAccount(t, s); got != want {
 					t.Errorf("frozen=%v, want %v", got, want)
 				}
-				status := tc.status
-				if frozen && status == RouteFailed {
-					status = RoutePresent // the first reading only ended the freeze
-				}
 				for i, h := range holds[:3] {
-					if r := must(s.AllRoutes(ctx, h.ID))[0]; r.Status != status {
-						t.Errorf("copy %d is %s, want %s", i+1, r.Status, status)
+					if r := must(s.AllRoutes(ctx, h.ID))[0]; r.Status != tc.status {
+						t.Errorf("copy %d is %s, want %s", i+1, r.Status, tc.status)
 					}
 				}
 				if r := must(s.AllRoutes(ctx, holds[3].ID))[0]; !frozen && (r.Status == RouteGone) == tc.missing {
@@ -278,7 +275,7 @@ func TestFailedCopyConfirmedLoss(t *testing.T) {
 			t.Fatalf("reading %d: frozen=%v", i+1, i < 2)
 		}
 	}
-	check(t, (Service{Store: w.s}).ConfirmAccountLoss(ctx, Principal{Owner: true}, "a", w.clock.db.Add(-accountInterval)))
+	check(t, (Service{Store: w.s}).ConfirmAccountLoss(ctx, Principal{Owner: true}, "a", setOf(t, w.s, "a")))
 	for i, h := range holds[:4] {
 		if r := must(w.s.AllRoutes(ctx, h.ID))[0]; r.Status != gone {
 			t.Errorf("copy %d is %s after the confirmation", i+1, r.Status)
@@ -333,7 +330,7 @@ func TestFailedCopyEndsReady(t *testing.T) {
 // Until the column exists a reading works as before and judges no failure.
 func TestFailedCopyBeforeUpgrade(t *testing.T) {
 	ctx := t.Context()
-	db := must(store.OpenMemory(store.WithMigrationCeiling(ctx, map[string]int{"keep": failedCopyStep - 1})))
+	db := must(store.OpenMemory(store.WithMigrationCeiling(ctx, map[string]int{"keep": failedAtStep - 1})))
 	t.Cleanup(func() { db.Close() })
 	clock := &testClock{t: testEpoch, db: testEpoch}
 	s := clock.store(db)
@@ -359,11 +356,12 @@ func TestFailedCopyBeforeUpgrade(t *testing.T) {
 	_, taken := trackedCopy(t, s, 3, "p", "a", "3")
 	must(db.ExecContext(ctx, `INSERT INTO keep_account_freezes(account_fp,frozen_at) VALUES('a',1)`))
 	must(db.ExecContext(ctx, `UPDATE keep_routes SET misses=1,first_miss_at=1 WHERE hold_id=?`, taken.ID))
-	check(t, (Service{Store: s}).ConfirmAccountLoss(ctx, Principal{Owner: true}, "a", fromMS(1)))
+	check(t, (Service{Store: s}).ConfirmAccountLoss(ctx, Principal{Owner: true}, "a", setOf(t, s, "a")))
 	if r := must(s.AllRoutes(ctx, taken.ID))[0]; r.Status != RouteGone {
 		t.Fatalf("confirmed before the upgrade: %s", r.Status)
 	}
 	check(t, migrateKeep(t, db, 0))
+	clock.db = clock.db.Add(lossWindow) // the two that are gone are no outage with it
 	read()
 	read()
 	if r := must(s.AllRoutes(ctx, h.ID))[0]; r.Status != RouteFailed {
@@ -431,37 +429,33 @@ func TestFailedCopyEndsMisses(t *testing.T) {
 	}
 }
 
-// Failed copies stay in the number an outage is measured against: three
-// losses among thirteen copies are losses, though the other ten failed.
-func TestFailedCopiesCountAsHeld(t *testing.T) {
+// Copies that failed long ago are not in the number an outage is measured
+// against: three losses among thirteen copies freeze the account when the
+// other ten had failed before, as they are all it had left.
+func TestOldFailuresHideNoOutage(t *testing.T) {
 	ctx := t.Context()
-	s, _, clock := newTestStore(t)
+	s, db, clock := newTestStore(t)
 	l := whole(nil)
 	var holds []Hold
 	for i := 1; i <= 13; i++ {
 		_, h := trackedCopy(t, s, i, "p", "a", fmt.Sprint(i))
 		holds = append(holds, h)
-		l.Items[fmt.Sprint(i)] = ListedCopy{h.ContentKey, RoutePresent}
 		if i > 3 {
 			l.Items[fmt.Sprint(i)] = ListedCopy{h.ContentKey, RouteFailed}
+			must(db.ExecContext(ctx, `UPDATE keep_routes SET status='failed',first_failed_at=seen_at+1 WHERE hold_id=?`, h.ID))
 		}
 	}
-	for i := range 4 {
-		if i == 2 {
-			for id := 1; id <= 3; id++ {
-				delete(l.Items, fmt.Sprint(id))
-			}
-		}
+	for range 2 {
 		clock.db = clock.db.Add(accountInterval)
 		check(t, s.CompleteRead(ctx, must(s.StartRead(ctx, "p", "a")), l))
 	}
-	if frozenAccount(t, s) {
-		t.Error("three losses among thirteen copies froze the account")
+	if !frozenAccount(t, s) {
+		t.Error("the last three copies went at once and the account is not frozen")
 	}
 	for i, h := range holds {
 		want := RouteFailed
 		if i < 3 {
-			want = RouteGone
+			want = RoutePresent
 		}
 		if r := must(s.AllRoutes(ctx, h.ID))[0]; r.Status != want {
 			t.Errorf("copy %d is %s, want %s", i+1, r.Status, want)
@@ -470,8 +464,9 @@ func TestFailedCopiesCountAsHeld(t *testing.T) {
 }
 
 // A reading taken while the account is frozen, or that looks like an
-// outage itself, neither begins nor completes a failure. What it lists is
-// there all the same: a miss counted before is over.
+// outage itself, completes no failure, and the end of a freeze forgets those
+// begun before it. What it lists is there all the same: a miss counted before
+// is over.
 func TestFailedCopiesDuringOutage(t *testing.T) {
 	ctx := t.Context()
 	s, db, clock := newTestStore(t)
@@ -480,13 +475,16 @@ func TestFailedCopiesDuringOutage(t *testing.T) {
 		_, h := trackedCopy(t, s, i, "p", "a", fmt.Sprint(i))
 		holds = append(holds, h)
 	}
-	// Copies 1 to 3 as given, 4 to 6 failed or finished.
-	list := func(three, rest RouteStatus) Listing {
+	// Copies 1 to 3 and copy 6 as given, 4 and 5 finished.
+	list := func(three, six RouteStatus) Listing {
 		l := whole(nil)
 		for i, h := range holds {
 			status := three
 			if i >= 3 {
-				status = rest
+				status = RoutePresent
+			}
+			if i == 5 {
+				status = six
 			}
 			if status != RouteGone {
 				l.Items[fmt.Sprint(i+1)] = ListedCopy{h.ContentKey, status}
@@ -499,9 +497,9 @@ func TestFailedCopiesDuringOutage(t *testing.T) {
 		frozen     bool
 		three, six RouteStatus
 	}{
-		{list(RouteGone, RouteFailed), true, RoutePresent, RoutePresent},     // half are missing: an outage, frozen
+		{list(RouteGone, RouteFailed), true, RoutePresent, RoutePresent},     // four of six: an outage, frozen
 		{list(RouteGone, RouteFailed), true, RoutePresent, RoutePresent},     // and again
-		{list(RouteFailed, ""), true, RoutePresent, RoutePresent},            // frozen, nothing missing
+		{list(RouteFailed, ""), true, RoutePresent, RoutePresent},            // frozen, three still failed
 		{list(RoutePresent, RouteFailed), false, RoutePresent, RoutePresent}, // ends the freeze, counts nothing
 		{list(RoutePresent, RouteFailed), false, RoutePresent, RoutePresent}, // the first that counts
 		{list(RouteGone, RouteFailed), true, RoutePresent, RoutePresent},     // an outage does not complete it, it freezes
@@ -516,7 +514,7 @@ func TestFailedCopiesDuringOutage(t *testing.T) {
 		}
 		for j, h := range holds {
 			want := step.three
-			if j >= 3 {
+			if j == 5 {
 				want = step.six
 			}
 			if r := must(s.AllRoutes(ctx, h.ID))[0]; r.Status != want {
@@ -542,8 +540,9 @@ func TestFailedCopiesDuringOutage(t *testing.T) {
 	}
 }
 
-// Copies lost in the last day that the account lists again are not
-// missing. One listed in a state that says nothing keeps a freeze.
+// Copies lost in the last day that the account lists as failed still count,
+// and with one more they are an outage. One listed in a state that says
+// nothing does not count, and keeps a freeze.
 func TestOutageListedAgain(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
@@ -589,8 +588,9 @@ func TestOutageListedAgain(t *testing.T) {
 					return
 				}
 				read()
-				if r := must(s.AllRoutes(ctx, holds[3].ID))[0]; r.Status != RouteGone || frozenAccount(t, s) {
-					t.Errorf("the fourth copy is %s, frozen=%v: want one loss, no outage", r.Status, frozenAccount(t, s))
+				outage := tc.again == RouteFailed
+				if r := must(s.AllRoutes(ctx, holds[3].ID))[0]; (r.Status == RouteGone) == outage || frozenAccount(t, s) != outage {
+					t.Errorf("the fourth copy is %s, frozen=%v: want an outage: %v", r.Status, frozenAccount(t, s), outage)
 				}
 			})
 		}
@@ -940,7 +940,7 @@ func TestFailedCopyBesideMissing(t *testing.T) {
 	s, _, clock := newTestStore(t)
 	l := whole(nil)
 	var holds []Hold
-	for i := 1; i <= 6; i++ {
+	for i := 1; i <= 9; i++ {
 		_, h := trackedCopy(t, s, i, "p", "a", fmt.Sprint(i))
 		holds = append(holds, h)
 		switch {
@@ -959,7 +959,7 @@ func TestFailedCopyBesideMissing(t *testing.T) {
 		t.Error("the account is frozen")
 	}
 	for i, h := range holds {
-		want := []string{"failed gone", "failed gone", "gone", "present", "present", "present"}[i]
+		want := []string{"failed gone", "failed gone", "gone", "present", "present", "present", "present", "present", "present"}[i]
 		var got []string
 		for _, r := range must(s.AllRoutes(ctx, h.ID)) {
 			got = append(got, string(r.Status))
@@ -970,8 +970,8 @@ func TestFailedCopyBesideMissing(t *testing.T) {
 	}
 }
 
-// TestManyFailedToldOnce: when every copy of an account fails and comes
-// back, each title is told lost once and found again once, however many
+// TestManyFailedToldOnce: when many copies of an account fail and come
+// back, too few for an outage, each title is told lost once and found again once, however many
 // readings say the same.
 func TestManyFailedToldOnce(t *testing.T) {
 	w, _ := newListWorld(t)
@@ -982,13 +982,16 @@ func TestManyFailedToldOnce(t *testing.T) {
 		keeps = append(keeps, k)
 		items[fmt.Sprint("item", i)] = ListedCopy{Hash: hashOf(i)}
 	}
+	others := map[string]ListedCopy{}
+	w.healthy(13, 50, others)
 	for _, status := range []RouteStatus{RouteFailed, RouteFailed, RouteFailed, RouteFailed, "", RouteFailed, RoutePresent, RoutePresent, RouteFailed, RoutePresent} {
 		for id, item := range items {
 			item.Status = status
 			items[id] = item
 		}
-		w.clock.db = w.clock.db.Add(accountInterval)
-		check(t, w.s.CompleteRead(t.Context(), must(w.s.StartRead(t.Context(), "p", "a")), whole(items)))
+		l := whole(items)
+		maps.Copy(l.Items, others)
+		w.next(l)
 		w.exact(string(status))
 	}
 	for _, k := range keeps {

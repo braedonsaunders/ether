@@ -191,30 +191,40 @@ func TestKeptListInput(t *testing.T) {
 }
 
 // Everyone who reads the list learns which service is frozen and since
-// when; only who manages accounts learns which account, and what names its
-// missing copies.
+// when, and how many copies are missing or failed; only who manages accounts
+// learns which account, and what names its set.
 func TestKeptListFrozen(t *testing.T) {
 	f := newKeptFixture(t)
 	f.indexed()
 	if _, err := f.db.ExecContext(t.Context(), `INSERT INTO keep_account_freezes(account_fp,frozen_at) VALUES('acct-fp-1',?),('acct-fp-2',?)`, 1_800_000_000_000, 1_800_000_060_000); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := f.db.ExecContext(t.Context(), `UPDATE keep_routes SET next_due=1,first_miss_at=CASE WHEN account_fp='acct-fp-1' THEN 2 END,first_failed_at=CASE WHEN account_fp='acct-fp-2' THEN seen_at+1 END`); err != nil {
+		t.Fatal(err)
+	}
+	torrents := func(account string) (n float64) {
+		if err := f.db.QueryRowContext(t.Context(), `SELECT COUNT(DISTINCT hold_id) FROM keep_routes WHERE account_fp=?`, account).Scan(&n); err != nil || n == 0 {
+			t.Fatal(account, n, err)
+		}
+		return n
+	}
+	missing, failed := torrents("acct-fp-1"), torrents("acct-fp-2")
 	at1, at2 := time.UnixMilli(1_800_000_000_000).UTC().Format(time.RFC3339), time.UnixMilli(1_800_000_060_000).UTC().Format(time.RFC3339)
 	for token, want := range map[string][]any{
-		f.read:   {map[string]any{"service": "Real-Debrid", "at": at1}, map[string]any{"service": "TorBox", "at": at2}},
-		f.manage: {map[string]any{"service": "Real-Debrid", "at": at1, "account": "deb-1", "name": "Home"}, map[string]any{"service": "TorBox", "at": at2, "account": "deb-2"}},
+		f.read:   {map[string]any{"service": "Real-Debrid", "at": at1, "missing": missing, "failed": 0.0}, map[string]any{"service": "TorBox", "at": at2, "missing": 0.0, "failed": failed}},
+		f.manage: {map[string]any{"service": "Real-Debrid", "at": at1, "missing": missing, "failed": 0.0, "account": "deb-1", "name": "Home"}, map[string]any{"service": "TorBox", "at": at2, "missing": 0.0, "failed": failed, "account": "deb-2"}},
 	} {
 		got, sets := f.call(token, "GET", "?page=1", 200)["frozen"].([]any), map[any]bool{}
 		for _, a := range got {
-			if set := a.(map[string]any)["set"]; set != nil && set != "" {
-				sets[set] = true
-			}
-			delete(a.(map[string]any), "set")
 			at, err := time.Parse(time.RFC3339Nano, a.(map[string]any)["at"].(string))
 			if err != nil {
 				t.Fatal(err)
 			}
 			a.(map[string]any)["at"] = at.UTC().Format(time.RFC3339)
+			if set := a.(map[string]any)["set"]; set != nil && set != "" {
+				sets[set] = true
+			}
+			delete(a.(map[string]any), "set")
 		}
 		if len(sets) != map[string]int{f.manage: 2}[token] {
 			t.Errorf("sets %v", sets)

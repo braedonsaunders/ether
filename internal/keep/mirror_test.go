@@ -441,7 +441,7 @@ func TestMirrorOwnerConfirmedLoss(t *testing.T) {
 	if len(n.pageReady()) != 4 {
 		t.Fatal("three of four missing should freeze, not lose")
 	}
-	check(t, (Service{Store: n.sb}).ConfirmAccountLoss(ctx, Principal{Owner: true}, "a", n.clock.db.Add(-accountInterval)))
+	check(t, (Service{Store: n.sb}).ConfirmAccountLoss(ctx, Principal{Owner: true}, "a", setOf(t, n.sb, "a")))
 	if len(n.pageReady()) != 1 {
 		t.Fatal("the confirmation lost nothing")
 	}

@@ -276,14 +276,14 @@ func TestObservationRecovery(t *testing.T) {
 				t.Fatal("freeze changed on restart")
 			}
 			svc := Service{Store: s}
-			if err := svc.ConfirmAccountLoss(ctx, Principal{}, "a", at); err != ErrForbidden {
+			if err := svc.ConfirmAccountLoss(ctx, Principal{}, "a", setOf(t, s, "a")); err != ErrForbidden {
 				t.Fatal(err)
 			}
-			if err := svc.ConfirmAccountLoss(ctx, Principal{Owner: true}, "a", at.Add(-time.Hour)); err != ErrStale {
+			if err := svc.ConfirmAccountLoss(ctx, Principal{Owner: true}, "a", "another"); err != ErrStale {
 				t.Fatal(err)
 			}
 			if byOwner {
-				check(t, svc.ConfirmAccountLoss(ctx, Principal{Owner: true}, "a", at))
+				check(t, svc.ConfirmAccountLoss(ctx, Principal{Owner: true}, "a", setOf(t, s, "a")))
 				if must(s.AllRoutes(ctx, h.ID))[0].Status != RouteGone {
 					t.Fatal("confirmation ignored")
 				}
@@ -484,6 +484,7 @@ func TestObservationPlans(t *testing.T) {
 		{"replaced accounts", "keep_routes_due", `UPDATE keep_routes SET next_due=0 WHERE next_due=-1`, nil},
 		{"selective", "keep_routes_account", trackedRoutesSQL(true), []any{"other1"}},
 		{"common", "keep_routes_account", trackedRoutesSQL(true), []any{"a"}},
+		{"frozen", "keep_routes_account", frozenSetSQL(true), []any{"other1"}},
 	} {
 		plan := explain(t, db, q.query, q.args)
 		// For the fingerprint that dominates history PostgreSQL can
@@ -694,7 +695,7 @@ func TestObservationAccountShare(t *testing.T) {
 				read(tc.old)
 				read(tc.old)
 				if tc.old >= 3 {
-					check(t, (Service{Store: s}).ConfirmAccountLoss(ctx, Principal{Owner: true}, "a", clock.db.Add(-accountInterval)))
+					check(t, (Service{Store: s}).ConfirmAccountLoss(ctx, Principal{Owner: true}, "a", setOf(t, s, "a")))
 				}
 				lostAt := clock.db
 				clock.db = clock.db.Add(30 * 24 * time.Hour)
@@ -813,7 +814,7 @@ func TestObservationAccountRecovery(t *testing.T) {
 				t.Error("healthy listing lost its sighting")
 			}
 			if tc.confirm {
-				check(t, (Service{Store: s}).ConfirmAccountLoss(ctx, Principal{Owner: true}, "a", at))
+				check(t, (Service{Store: s}).ConfirmAccountLoss(ctx, Principal{Owner: true}, "a", setOf(t, s, "a")))
 				for i := 1; i <= 6; i++ {
 					want := i >= tc.from && i <= tc.to
 					if (route(i).Status == RouteGone) != want {

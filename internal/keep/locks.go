@@ -28,10 +28,11 @@ import (
 // lock (wanted). keep_members and keep_show_choices are written under their
 // show's lock alone.
 //
-// A complete reading and the confirmation of a loss take the rows of
-// keep_account_reads (lockReadings), then keep_account_freezes, before their
-// holds and routes, and no title, job or binding. keep_copy_turns is written
-// after the routes of its account, by a reading alone.
+// A scheduled reading that can freeze an account or end a freeze and the
+// confirmation of a loss take the rows of keep_account_reads (lockReadings),
+// then keep_account_freezes, before their holds and routes, and no title, job
+// or binding. keep_copy_turns is written after the routes of its account, by a
+// reading alone.
 //
 // The rows of keep_exclusions are written after cluster_leader, and only by a
 // writer that holds it. BeginDispatch reads them and locks none.

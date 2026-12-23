@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"errors"
 	"maps"
+	"slices"
 	"strconv"
 
 	"github.com/braedonsaunders/ether/internal/admins"
@@ -167,29 +168,30 @@ func (s Service) Unkeep(ctx context.Context, p Principal, id int64) (bool, error
 }
 
 // ConfirmLoss ends the freeze of the account a configured provider uses and
-// accepts the missing copies as they were shown (frozenSet): they are gone.
-// When the set has changed since, or the provider no longer uses a frozen
-// account, it changes nothing and returns ErrStale.
+// accepts the frozen set as it was shown (FrozenAccount.Set): what is missing
+// is gone, what is listed as failed is failed. When anything of it has changed
+// since, or the provider no longer uses a frozen account, it changes nothing
+// and returns ErrStale.
 func (s Service) ConfirmLoss(ctx context.Context, p Principal, provider, set string) error {
 	configured := map[string]string{}
 	if s.Configured != nil {
 		// Asked before the transaction holds a lock of the database.
 		maps.Copy(configured, s.Configured())
 	}
-	return s.confirmLoss(ctx, p, set, func(st *Store) (freeze, error) {
+	return s.confirmLoss(ctx, p, set, func(st *Store) (string, error) {
 		frozen, err := st.freezes(ctx, configured)
 		for _, f := range frozen {
 			if f.provider == provider {
-				return f, err
+				return f.account, err
 			}
 		}
-		return freeze{}, cmp.Or(err, ErrStale)
+		return "", cmp.Or(err, ErrStale)
 	})
 }
 
-// confirmLoss confirms the set of the freeze that frozen finds inside the
+// confirmLoss confirms the set of the account that is found inside the
 // transaction.
-func (s Service) confirmLoss(ctx context.Context, p Principal, set string, frozen func(*Store) (freeze, error)) error {
+func (s Service) confirmLoss(ctx context.Context, p Principal, set string, account func(*Store) (string, error)) error {
 	if !p.Owner {
 		return ErrForbidden
 	}
@@ -198,51 +200,60 @@ func (s Service) confirmLoss(ctx context.Context, p Principal, set string, froze
 		if err := st.lockReadings(ctx); err != nil {
 			return err
 		}
-		f, err := frozen(st)
+		fp, err := account(st)
 		if err != nil {
 			return err
 		}
-		// No reading can add a miss now. A copy seen meanwhile only leaves
-		// the set, and the update below then leaves it alone.
-		shown, err := st.frozenSet(ctx, f)
-		if err != nil {
-			return err
-		}
-		if shown != set {
+		var at int64
+		if err := tx.QueryRowContext(ctx, `DELETE FROM keep_account_freezes WHERE account_fp=? RETURNING frozen_at`, fp).Scan(&at); errors.Is(err, sql.ErrNoRows) {
 			return ErrStale
-		}
-		fp := f.account
-		if err := changed(tx.ExecContext(ctx, `DELETE FROM keep_account_freezes WHERE account_fp=? AND frozen_at=?`, fp, f.at)); err != nil {
+		} else if err != nil {
 			return err
 		}
-		st.tellList()
+		failures, err := st.applied(ctx, "keep", failedAtStep)
+		if err != nil {
+			return err
+		}
 		now, err := st.DatabaseTime(ctx)
 		if err != nil {
 			return err
 		}
+		// A copy can be seen or let go beside this until its hold and route
+		// are locked, so the set is compared again after that.
+		shown, err := st.frozenSet(ctx, fp, at, now, failures)
+		if err != nil {
+			return err
+		}
+		if shown.id != set {
+			return ErrStale
+		}
 		released := HistoryEvent{Event: EventAccountReleased, Result: "confirmed", Actor: p.ID}
 		holds := map[int64]string{}
-		if err := st.each(ctx, `SELECT hold_id,provider_id FROM keep_routes WHERE `+missingRoutes, func(rows *sql.Rows) error {
-			var id int64
-			err := rows.Scan(&id, &released.Account)
-			holds[id] = released.Account
-			return err
-		}, fp); err != nil {
+		for _, r := range slices.Concat(shown.missing, shown.failed) {
+			holds[r.hold], released.Account = r.provider, r.provider
+		}
+		if err := st.lockHolds(ctx, slices.Collect(maps.Keys(holds))...); err != nil {
 			return err
 		}
 		if err := st.noteCopies(ctx, holds); err != nil {
 			return err
 		}
-		if err := st.lockRoutes(ctx, missingRoutes, fp); err != nil {
+		if err := st.lockRoutes(ctx, evidenceRoutes(failures), fp); err != nil {
 			return err
 		}
-		failures, err := st.applied(ctx, "keep", failedCopyStep)
-		if err != nil {
+		if shown, err = st.frozenSet(ctx, fp, at, now, failures); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE keep_routes SET `+markGone(failures)+`,updated_at=? WHERE `+missingRoutes, ms(now), ms(now), fp); err != nil {
+		if shown.id != set {
+			return ErrStale
+		}
+		if err := st.writeRoutes(ctx, fp, now, shown.missing, markGone(failures), ms(now)); err != nil {
 			return err
 		}
+		if err := st.writeRoutes(ctx, fp, now, shown.failed, markFailed, ms(now)); err != nil {
+			return err
+		}
+		st.tellList()
 		if err := st.record(ctx, now, released); err != nil {
 			return err
 		}

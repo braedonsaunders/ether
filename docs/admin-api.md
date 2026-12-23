@@ -161,11 +161,13 @@ With any of them except `limit` the response has `keeps`, `batches`, and:
 - `total`: how many titles the search and the filters select.
 - `counts`: how many titles the search alone selects, for each of the five
   statuses (0 included), and `warning`, how many of them have a warning.
-- `frozen`: the accounts whose missing copies are not acted on until the
-  owner confirms the loss or the copies are seen again. Each has `service`
-  and `at` (since when); the owner and administrators with Sources manage
-  also get `account` (the configured provider ID), `set` (the name of its
-  missing copies, for `confirm-loss`) and `name`, when the owner named it.
+- `frozen`: the accounts that reported so many copies missing or failed at
+  once that nothing is done about them until the owner confirms it or the
+  copies are seen again. Each has `service`, `at` (since when), `missing` and
+  `failed` (how many torrents wait, by what the account says of them); the
+  owner and administrators with Sources manage also get `account` (the
+  configured provider ID), `name`, when the owner named it, and `set`, which
+  names exactly these copies and changes when they do.
 
 A page past the last one has no `keeps`. A title without the value sorted by
 (no stored name, no release, no known size or copy) is last in both

@@ -635,7 +635,7 @@ func TestListChange(t *testing.T) {
 		t.Fatalf("%d changes after that person left", heard)
 	}
 	must(w.db.ExecContext(ctx, `INSERT INTO keep_account_freezes(account_fp,frozen_at) VALUES('b',?)`, ms(testEpoch)))
-	check(t, Service{Store: w.s}.ConfirmAccountLoss(ctx, Principal{Owner: true}, "b", testEpoch))
+	check(t, Service{Store: w.s}.ConfirmAccountLoss(ctx, Principal{Owner: true}, "b", setOf(t, w.s, "b")))
 	if heard != 3 {
 		t.Fatalf("%d changes after a freeze was confirmed", heard)
 	}

@@ -12,6 +12,7 @@ import (
 func TestFailedReadingTimeUp(t *testing.T) {
 	w, _ := newListWorld(t)
 	keeps, items := w.oldFailures(3)
+	w.healthy(4, 7, items)
 	var asked []string
 	for reading := 1; reading <= 9; reading++ {
 		l, over := whole(items), false
