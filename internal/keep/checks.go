@@ -648,7 +648,7 @@ type NZBCopy struct {
 	// still plays.
 	Moved bool
 
-	unconfirmed, missed bool
+	unconfirmed, missed, gone bool
 }
 
 // nzbCopies reads the files of kept NZBs of the holds by hold and item, as they are
@@ -667,7 +667,7 @@ func (s *Store) nzbCopies(ctx context.Context, holds []int64, set string) (map[i
 			if err := rows.Scan(&hold, &item, &on, &asked, &status, &seen, &checked, &missed, &state, &due); err != nil {
 				return err
 			}
-			c := NZBCopy{CheckedAt: fromMS(checked), Next: fromMS(due), Why: parseNZBState(state).Why, missed: missed.Valid && asked == set}
+			c := NZBCopy{CheckedAt: fromMS(checked), Next: fromMS(due), Why: parseNZBState(state).Why, missed: missed.Valid && asked == set, gone: status == RouteGone}
 			c.Moved = status == RoutePresent && on != set && !c.missed
 			if on == set {
 				c.SeenAt = fromMS(seen)

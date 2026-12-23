@@ -86,36 +86,64 @@ func (s *Store) showProgress(ctx context.Context, id int64, accounts map[string]
 	// its season gets it another release.
 	without := map[int64]int{}
 	by := showReason(sh.id)
+	type episode struct {
+		id, airs, hold                           int64
+		season, held, copied, aired, loss, warns int
+		protocol, file                           string
+		at                                       JobOutcome
+	}
+	var episodes []episode
+	var nzbs []int64
 	if err := s.each(ctx, `SELECT m.season,k.id,CASE WHEN b.hold_id IS NULL OR `+another+` THEN 0 ELSE 1 END,CASE WHEN b.hold_id IS NULL THEN 0 ELSE `+there+` END,m.airs_at,m.out,
- `+loss+`,CASE WHEN b.job_need<>'' AND NOT `+listedSQL("k.id")+` THEN 1 ELSE 0 END,COALESCE(j.kind,''),COALESCE(j.outcome,''),CASE WHEN j.id IS NULL THEN 0 ELSE 1 END`+ofShowSQL+`
+ `+loss+`,CASE WHEN b.job_need<>'' AND NOT `+listedSQL("k.id")+` THEN 1 ELSE 0 END,COALESCE(j.kind,''),COALESCE(j.outcome,''),CASE WHEN j.id IS NULL THEN 0 ELSE 1 END,
+ COALESCE(b.hold_id,0),b.file_path,COALESCE((SELECT h.protocol FROM keep_holds h WHERE h.id=b.hold_id),'')`+ofShowSQL+`
  LEFT JOIN keep_jobs j ON j.keep_id=b.keep_id AND j.title_key=b.title_key AND j.status IN ('queued','running','waiting') AND j.binding_revision=b.revision`+inShowWhere, func(rows *sql.Rows) error {
-		var n, held, copied, aired, loss, warns, active int
-		var id, airs int64
+		var e episode
+		var active int
 		var j Job
-		err := rows.Scan(&n, &id, &held, &copied, &airs, &aired, &loss, &warns, &j.Kind, &j.Outcome, &active)
-		all.warns += warns
-		at := JobNone
+		err := rows.Scan(&e.season, &e.id, &e.held, &e.copied, &e.airs, &e.aired, &e.loss, &e.warns, &j.Kind, &j.Outcome, &active, &e.hold, &e.file, &e.protocol)
+		e.at = JobNone
 		if j.Status = JobQueued; active != 0 {
-			_, at = jobOutcome(&j, 0)
+			_, e.at = jobOutcome(&j, 0)
 		}
-		all.downloading = all.downloading || at == JobDownloading || copied == 1
-		gone := held != 0 && copied == 0 && at == JobNone
-		all.looking = all.looking || at == JobLooking || at == JobLookingAnother || gone && loss == lossTurn
-		all.lost = all.lost || gone && loss < lossTurn
-		if held == 0 && !(Member{AirsAt: fromMS(airs), Out: aired != 0}).Aired(now) {
-			return err
+		if e.protocol == UsenetProtocol {
+			nzbs = append(nzbs, e.hold)
 		}
-		p := out[n]
-		if p.Wanted++; copied == 2 {
-			p.Held++
-		}
-		if held == 0 {
-			without[id] = n
-		}
-		out[n] = p
+		episodes = append(episodes, e)
 		return err
 	}, append(args, sh.slot, by.Reason, by.Source, sh.id)...); err != nil {
 		return nil, err
+	}
+	copies, err := s.nzbCopies(ctx, nzbs, accounts[UsenetProvider])
+	if err != nil {
+		return nil, err
+	}
+	for _, e := range episodes {
+		all.warns += e.warns
+		unsure := false
+		if e.protocol == UsenetProtocol { // each of its files is there or not
+			e.copied = 0
+			if c, ok := copies[e.hold][NZBItem(e.file)]; ok && c.unconfirmed {
+				unsure = true // it is looked at again, and waits for that
+			} else if ok && !c.gone {
+				e.copied = 2
+			}
+		}
+		all.downloading = all.downloading || e.at == JobDownloading || e.copied == 1
+		gone := e.held != 0 && e.copied == 0 && e.at == JobNone && !unsure
+		all.looking = all.looking || e.at == JobLooking || e.at == JobLookingAnother || gone && e.loss == lossTurn
+		all.lost = all.lost || gone && e.loss < lossTurn
+		if e.held == 0 && !(Member{AirsAt: fromMS(e.airs), Out: e.aired != 0}).Aired(now) {
+			continue
+		}
+		p := out[e.season]
+		if p.Wanted++; e.copied == 2 {
+			p.Held++
+		}
+		if e.held == 0 {
+			without[e.id] = e.season
+		}
+		out[e.season] = p
 	}
 	mine, err := s.Vacancies(ctx, slices.Collect(maps.Keys(without)))
 	if err != nil {

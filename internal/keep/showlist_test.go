@@ -216,3 +216,31 @@ func TestListShowsBesideTitles(t *testing.T) {
 		}
 	}
 }
+
+// Episodes from one posting count file by file. One that is still to be found on
+// the providers makes no problem of its show, and does not count as there.
+func TestListedShowFromUsenet(t *testing.T) {
+	l := newListedShow(t, Policy{All: true}, 2)
+	ctx := t.Context()
+	l.pass(20)
+	l.exec(`UPDATE keep_seasons SET look_at=NULL,waits=?`, SeasonWaitsRelease)
+	l.inUse = map[string]string{UsenetProvider: "set"}
+	h := must(l.s.PutHold(ctx, Hold{Protocol: core.ProtocolUsenet, ContentKey: "nzb:" + hash(1)}))
+	for i, key := range []core.RatingKey{sxe(1, 1), sxe(1, 2)} {
+		k, file := l.find(key), fmt.Sprintf("e%d.mkv", i+1)
+		check(t, l.s.Bind(ctx, Binding{KeepID: k.ID, KeepRevision: k.Revision, TitleKey: key, Revision: 1, HoldID: h.ID, BoundBy: BoundByMatch, FilePath: file}))
+		check(t, l.s.PutRoute(ctx, Route{HoldID: h.ID, ProviderID: UsenetProvider, AccountFP: "set", ItemID: NZBItem(file), Origin: OriginServed, Status: RoutePresent, Selection: Selection{Paths: []string{file}}, SeenAt: testEpoch}))
+	}
+	for _, step := range []struct{ name, set, change, want string }{
+		{"both there", "set", `checked_set='set'`, "ready 2/2"},
+		{"other providers", "other", `checked_set='set'`, "waiting 0/2"},
+		{"one of them asked", "other", `account_fp='other',checked_set='other'`, "waiting 1/2"},
+		{"it misses an article there", "other", `first_miss_at=1`, "waiting 0/2"},
+		{"the articles are gone", "other", `status='gone'`, "problem 0/2"},
+	} {
+		l.inUse[UsenetProvider] = step.set
+		l.exec(`UPDATE keep_routes SET `+step.change+` WHERE item_id=?`, NZBItem("e2.mkv"))
+		l.worker.hear(true)
+		l.told(step.name, step.want)
+	}
+}
