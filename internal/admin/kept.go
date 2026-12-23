@@ -166,7 +166,7 @@ func (h *Handler) keptRead(r *http.Request, p keep.Principal) (any, error) {
 		out["next"] = strconv.FormatInt(k.ID, 10) + ":" + title.String()
 	}
 	// A view an upgrade is still building leaves the signal out.
-	if jobs, frozen, err := s.Store.Attention(ctx); errors.Is(err, keep.ErrPending) {
+	if jobs, frozen, err := s.Store.AttentionFor(ctx, e.Configured); errors.Is(err, keep.ErrPending) {
 		out["attentionPending"] = true
 	} else if err != nil {
 		return nil, err

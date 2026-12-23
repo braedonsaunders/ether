@@ -117,10 +117,9 @@ func checkPlans(t *testing.T, s *Store, rows []planRow) {
 					t.Errorf("%s does not read %s:\n%s", q.name, index, plan)
 				}
 			}
-			// Walking the partial warning index stops at its first entry, and
-			// the freezes table is read for one row, if any.
+			// Walking the partial warning index stops at its first entry.
 			walk := plan
-			for _, scan := range []string{"SCAN keep_bindings USING INDEX keep_bindings_attention", "SCAN keep_bindings USING COVERING INDEX keep_bindings_attention", "SCAN keep_account_freezes", "Seq Scan on keep_account_freezes"} {
+			for _, scan := range []string{"SCAN keep_bindings USING INDEX keep_bindings_attention", "SCAN keep_bindings USING COVERING INDEX keep_bindings_attention"} {
 				walk = strings.ReplaceAll(walk, scan, "")
 			}
 			if strings.Contains(walk, "Seq Scan on keep_") || strings.Contains(walk, "SCAN keep_") || strings.HasSuffix(q.name, " in order") && (strings.Contains(plan, "TEMP B-TREE") || strings.Contains(plan, "Sort")) {

@@ -238,6 +238,7 @@ func TestNeedTransitions(t *testing.T) {
 		}},
 		{"last Unkeep", func() { must(s.RemoveReason(ctx, k.ID, owner)) }},
 		{"frozen account", func() {
+			must(db.ExecContext(ctx, `INSERT INTO keep_identities(provider_id,credential_fp,account_fp) VALUES('frozen','cred','acct')`))
 			must(db.ExecContext(ctx, `INSERT INTO keep_account_freezes(account_fp,frozen_at) VALUES('acct',0)`))
 		}},
 	} {

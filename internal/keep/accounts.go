@@ -118,6 +118,30 @@ func (s *Store) AccountIdentity(ctx context.Context, provider, credential string
 	return fp, err
 }
 
+// freeze is a frozen account in use, as a provider entry on it names it.
+type freeze struct {
+	provider, account string
+	at                int64
+}
+
+// freezes are the frozen accounts that count, once for each configured
+// provider that uses one now. An account no provider uses keeps its freeze,
+// which the account's next reading decides if it comes back, but nobody is
+// told of it: nothing could end it. With configured nil the credentials are
+// not known, and each provider counts with its last identified account.
+func (s *Store) freezes(ctx context.Context, configured map[string]string) (out []freeze, err error) {
+	err = s.each(ctx, `SELECT i.provider_id,i.credential_fp,f.account_fp,f.frozen_at FROM keep_account_freezes f JOIN keep_identities i ON i.account_fp=f.account_fp ORDER BY i.provider_id`, func(rows *sql.Rows) error {
+		var f freeze
+		var credential string
+		err := rows.Scan(&f.provider, &credential, &f.account, &f.at)
+		if current, ok := configured[f.provider]; configured == nil || ok && current == credential {
+			out = append(out, f)
+		}
+		return err
+	})
+	return out, err
+}
+
 // RememberAccount records a resolved user even if the listing fails.
 // Only a different user moves routes off the schedule. Current rejects
 // readings from an entry replaced while the request was in flight.

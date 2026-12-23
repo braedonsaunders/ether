@@ -530,7 +530,7 @@ func attentionSQL(d store.Dialect) string {
 	if d == store.SQLite {
 		from += ` INDEXED BY keep_bindings_attention`
 	}
-	return `SELECT (SELECT keep_id FROM ` + from + ` WHERE job_need<>''` + titleScope + ` ORDER BY keep_id,title_key LIMIT 1) IS NOT NULL,EXISTS(SELECT 1 FROM keep_account_freezes)`
+	return `SELECT (SELECT keep_id FROM ` + from + ` WHERE job_need<>''` + titleScope + ` ORDER BY keep_id,title_key LIMIT 1) IS NOT NULL`
 }
 
 // titleScope keeps the film and episode keeps Page lists.
@@ -569,8 +569,19 @@ func (s *Store) attention(ctx context.Context, read func(*Store) error) error {
 // Attention reports whether the job of any film or episode keep warns the
 // owner and whether any account is frozen. Pins, lost routes and repeated losses show on cards.
 func (s *Store) Attention(ctx context.Context) (jobs, frozen bool, err error) {
+	return s.AttentionFor(ctx, nil)
+}
+
+// AttentionFor is Attention with the credentials configured now, by which an
+// account counts as in use (freezes).
+func (s *Store) AttentionFor(ctx context.Context, configured map[string]string) (jobs, frozen bool, err error) {
 	err = s.attention(ctx, func(s *Store) error {
-		return s.db.QueryRowContext(ctx, attentionSQL(store.DialectOf(s.pool))).Scan(&jobs, &frozen)
+		if err := s.db.QueryRowContext(ctx, attentionSQL(store.DialectOf(s.pool))).Scan(&jobs); err != nil {
+			return err
+		}
+		list, err := s.freezes(ctx, configured)
+		frozen = len(list) > 0
+		return err
 	})
 	return jobs, frozen, err
 }
