@@ -1,6 +1,7 @@
 package newznab
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -406,7 +407,9 @@ func (c *Client) keepShareRefusal(ctx context.Context, kind string, snap budgetS
 // assumed limit when neither says. used is what Keep spent of it. Playback
 // never looks at it. A download also counts in the combined limit, so that
 // one bounds it too. The unlimited setting lifts the combined and the assumed
-// limit; a download limit that is known still halves.
+// limit; a download limit that is known still halves. Without a known one Keep
+// may download the indexer's KeepDailyGrabs, whole: a service with no limit in
+// writing often has one for fair use.
 //
 // Keep stays inside the part of the day open to background work as well. With
 // a small limit that can close the day before its half is used: at a limit of
@@ -424,7 +427,10 @@ func keepHalf(cfg config.Indexer, b budgetSnapshot, kind string) (used, half int
 		}
 	}
 	if daily == 0 {
-		if cfg.UnlimitedDailyLimit {
+		switch {
+		case cfg.UnlimitedDailyLimit && kind == "grab":
+			return used, cmp.Or(cfg.KeepDailyGrabs, config.DefaultKeepDailyGrabs), true
+		case cfg.UnlimitedDailyLimit:
 			return used, 0, false
 		}
 		daily = config.AssumedDailyLimit

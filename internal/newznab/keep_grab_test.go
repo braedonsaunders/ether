@@ -151,14 +151,16 @@ func eachGrabStore(t *testing.T, kinds []string, f func(*testing.T, *grabHouse))
 	}
 }
 
-// Keep downloads at most half of what an indexer allows a day. Playback gets
-// all the rest and never meets Keep's limit.
+// Keep downloads at most half of what an indexer allows a day, and at one set
+// to unlimited that names no limit a number of its own. Playback gets all the
+// rest and never meets Keep's limit.
 func TestKeepGrabHalf(t *testing.T) {
 	for _, tc := range []struct {
 		name                    string
 		own, combined, reported int // DailyGrabs, DailyLimit, the service's
 		unlimited               bool
-		half                    int // -1: no limit
+		keep                    int // KeepDailyGrabs
+		half                    int
 		limit                   int // what playback may spend, 0: not tried
 	}{
 		{name: "no limit known", half: config.AssumedDailyLimit / 2},
@@ -171,24 +173,23 @@ func TestKeepGrabHalf(t *testing.T) {
 		{name: "the owner's below the reported", own: 6, reported: 100, half: 3, limit: 6},
 		{name: "combined limit only", combined: 8, half: 4, limit: 8},
 		{name: "combined below the downloads", own: 20, combined: 8, half: 4, limit: 8},
-		{name: "unlimited", unlimited: true, half: -1},
-		{name: "unlimited, the combined does not count", unlimited: true, combined: 4, half: -1},
+		{name: "unlimited", unlimited: true, half: 100},
+		{name: "unlimited, the combined does not count", unlimited: true, combined: 4, half: 100},
+		{name: "unlimited, the owner's number for Keep", unlimited: true, keep: 7, half: 7},
+		{name: "unlimited, one for Keep", unlimited: true, keep: 1, half: 1},
+		{name: "a known limit before the number for Keep", unlimited: true, own: 6, keep: 50, half: 3, limit: 6},
+		{name: "a reported limit before the number for Keep", unlimited: true, reported: 6, keep: 50, half: 3},
+		{name: "not unlimited, the number for Keep does not count", own: 6, keep: 50, half: 3, limit: 6},
 		{name: "unlimited, reported", unlimited: true, reported: 4, half: 2},
 		{name: "unlimited with a download limit", unlimited: true, own: 5, half: 2, limit: 5},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			eachGrabStore(t, grabStores, func(t *testing.T, h *grabHouse) {
 				h.cfg.DailyGrabs, h.cfg.DailyLimit, h.cfg.UnlimitedDailyLimit = tc.own, tc.combined, tc.unlimited
+				h.cfg.KeepDailyGrabs = tc.keep
 				c := h.client(Options{})
 				if tc.reported > 0 {
 					h.report(c, tc.reported)
-				}
-				if tc.half < 0 {
-					h.seed(c, 5000, 5000)
-					if err := h.keepFetch(c, h.release("a")); err != nil {
-						t.Fatal(err)
-					}
-					return
 				}
 				if tc.half > 0 {
 					h.seed(c, tc.half-1, tc.half-1)
@@ -215,7 +216,7 @@ func TestKeepGrabHalf(t *testing.T) {
 				}
 				if tc.unlimited && tc.own == 0 {
 					// The setting is playback's: it goes on past the reported limit.
-					for i := range tc.reported {
+					for i := range max(tc.reported, 5) {
 						if _, err := c.FetchNZB(playContext(t.Context()), h.release(fmt.Sprint("play", i))); err != nil {
 							t.Fatalf("playback without a limit: %v", err)
 						}
