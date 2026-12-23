@@ -307,7 +307,7 @@ func TestListTellsOfFreeze(t *testing.T) {
 	for i, step := range []struct {
 		items Listing
 		want  int
-	}{{lost, 0}, {lost, 1}, {lost, 0}, {seen, 1}} {
+	}{{lost, 1}, {lost, 0}, {lost, 0}, {seen, 1}} {
 		clock.db = clock.db.Add(accountInterval)
 		heard = 0
 		check(t, s.CompleteRead(ctx, must(s.StartRead(ctx, "p", "a")), step.items))
