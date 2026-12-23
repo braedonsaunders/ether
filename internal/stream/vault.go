@@ -223,9 +223,10 @@ func (r *release) useTargetSlots(view *release) error {
 	}
 	_, episode := r.doc.EpisodeHint()
 	hint, _ := r.doc.NonVideoHint()
-	if episode || hint.ExplicitFile || r.doc.MetaValue(nzb.MetaMember) != "" {
+	if episode || hint.ExplicitFile {
 		r.targetFiles = selected
 	}
+	r.targetMember()
 	base = max(base, initialSegmentBase(r.doc))
 	for _, pf := range r.files {
 		if !selected[pf] {
@@ -309,6 +310,18 @@ func (p *plan) vaultLayout(ctx context.Context, cacheID string) (*vault.Layout, 
 	return l, nil
 }
 
+// targetMember restricts r to the files of its member hint.
+func (r *release) targetMember() {
+	h, ok := r.doc.MemberHint()
+	if !ok || len(r.files) != len(r.doc.Files) {
+		return
+	}
+	r.targetFiles = make(map[*postedFile]bool, len(h.Files))
+	for _, i := range h.Files {
+		r.targetFiles[r.files[i]] = true
+	}
+}
+
 // memberName is the name of p in a layout.
 func (p *plan) memberName() string { return cmp.Or(p.member, p.name) }
 
@@ -328,8 +341,8 @@ func (b *builder) restore(ctx context.Context, l *vault.Layout) (*plan, error) {
 	if _, ok := b.rel.doc.MovieHint(); ok {
 		m = nil
 	}
-	if want := b.rel.doc.MetaValue(nzb.MetaMember); want != "" {
-		i := slices.IndexFunc(l.Members, func(v vault.Member) bool { return v.Name == want })
+	if want, ok := b.rel.doc.MemberHint(); ok {
+		i := slices.IndexFunc(l.Members, func(v vault.Member) bool { return v.Name == want.Name })
 		if i < 0 {
 			return nil, nil
 		}

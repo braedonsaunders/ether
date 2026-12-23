@@ -104,11 +104,11 @@ func TestKeptNZBPlays(t *testing.T) {
 				t.Fatalf("%v, %v, told of %q", err, status, told)
 			}
 			doc, err := nzb.Parse(res.NZB)
-			if err != nil || len(doc.Files) != 1 || doc.Files[0].Segments[0].MessageID != "one@x" {
-				t.Fatalf("%s, %v", res.NZB, err)
+			if err != nil {
+				t.Fatal(err)
 			}
-			if named := doc.MetaValue(nzb.MetaMember); named != "" != tc.pack || tc.pack && named != keptFilmPath {
-				t.Errorf("names %q", named)
+			if h, named := doc.MemberHint(); named != tc.pack || tc.pack && (h.Name != keptFilmPath || len(h.Files) != 1 || doc.Files[h.Files[0]].Segments[0].MessageID != "one@x") {
+				t.Errorf("names %+v", h)
 			}
 		})
 	}

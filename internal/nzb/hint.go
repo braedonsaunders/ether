@@ -63,9 +63,32 @@ func (n *NZB) EpisodeHint() (EpisodeHint, bool) {
 // tried and ruled out by the playback runtime gate.
 const MetaRuntimeExcluded = "ether-runtime-excluded"
 
-// MetaMember names the one file inside a posting that is to be played, as the stored
-// layout names it. No other is played in its place, whatever the other hints say.
+// MetaMember names the one file inside a posting that is to be played (MemberHint). No
+// other is played in its place, whatever the other hints say.
 const MetaMember = "ether-member"
+
+// MemberHint is a file as the stored layout names it, and the posted files it is in, by
+// their place in the document. The document is never narrowed to them: what is cached of
+// a release goes by the place of its articles.
+type MemberHint struct {
+	Name  string `json:"name"`
+	Files []int  `json:"files"`
+}
+
+func (h MemberHint) String() string { b, _ := json.Marshal(h); return string(b) }
+
+// MemberHint returns the document's member hint, if it has one that can be followed.
+func (n *NZB) MemberHint() (h MemberHint, ok bool) {
+	if json.Unmarshal([]byte(n.MetaValue(MetaMember)), &h) != nil || h.Name == "" || len(h.Files) == 0 {
+		return MemberHint{}, false
+	}
+	for _, i := range h.Files {
+		if i < 0 || i >= len(n.Files) {
+			return MemberHint{}, false
+		}
+	}
+	return h, true
+}
 
 // MetaMovie carries the requested movie identity and audio language preferences
 // into multi-file NZB and archive member selection.

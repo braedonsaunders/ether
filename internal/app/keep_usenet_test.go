@@ -3,6 +3,7 @@ package app
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -281,5 +282,62 @@ func TestUsenetIsNoAccount(t *testing.T) {
 	}
 	if config.SourceIDProblem(keep.UsenetProtocol, false) != "" {
 		t.Fatal("this name was free for an account before")
+	}
+}
+
+// After a restart a session has its release and no document. The file that the
+// release names is opened, and not the one its number says.
+func TestResumedCopyOpensItsFile(t *testing.T) {
+	ctx := t.Context()
+	srv := nntptest.Start(t, nntptest.Options{})
+	files := map[string][]byte{}
+	order := []string{"Show.S01E01.mkv", "Show.S01E02.mkv"}
+	for i, name := range order {
+		files[name] = append([]byte{0x1a, 0x45, 0xdf, 0xa3}, bytes.Repeat([]byte{byte(i + 1)}, 100_000+i)...)
+	}
+	posting, err := srv.Post(files, 5000, nntptest.PostOptions{Order: order})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := New(ctx, Options{DataDir: t.TempDir(), plextvHTTP: &http.Client{Transport: fakePlexTVTransport{}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { a.Close() })
+	a.fetcher.Update([]config.UsenetProvider{srv.Provider("p", 4)})
+	key, err := a.vault.Put(ctx, vault.PutRequest{NZB: posting.NZB, Release: core.Release{ID: "pack", IndexerID: "news", Name: "Show.S01.1080p.WEB-DL"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	layout := vault.Layout{Container: "raw"}
+	for i, name := range order {
+		layout.Members = append(layout.Members, vault.Member{Name: name, Size: int64(len(files[name])), Stored: true, Extents: []vault.Extent{{File: i, Size: int64(len(files[name]))}}})
+	}
+	if err := a.vault.SetLayout(ctx, key, layout); err != nil {
+		t.Fatal(err)
+	}
+	// One after the other under one release ID: what is cached of one is not the other's.
+	for _, tc := range [][2]string{{"", order[0]}, {order[1], order[1]}, {"Show.S01E09.mkv", order[0]}, {order[1], order[1]}} {
+		named, want := tc[0], tc[1]
+		rel := vault.ReleaseFor(vaultEntry(t, a.vault, key))
+		rel.Info.FullSeason, rel.FileName = true, named
+		rel.Target = &core.ReleaseTarget{Season: 1, Episode: 1, PackID: rel.ID}
+		stored, err := json.Marshal(rel)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var back core.Release
+		if err := json.Unmarshal(stored, &back); err != nil {
+			t.Fatal(err)
+		}
+		src, err := a.openVaultResolution(ctx, &core.Resolution{Release: back})
+		if err != nil {
+			t.Fatalf("%q: %v", named, err)
+		}
+		got, err := io.ReadAll(io.NewSectionReader(src, 0, src.Size()))
+		src.Close()
+		if err != nil || !bytes.Equal(got, files[want]) {
+			t.Errorf("%q: %d bytes, %v", named, len(got), err)
+		}
 	}
 }

@@ -221,10 +221,18 @@ func (a *App) openVaultResolution(ctx context.Context, res *core.Resolution) (sr
 	}
 	copyRec := wantedRecord(rec, r.Target, !r.Info.FullSeason)
 	var target []byte
-	if len(res.NZB) == 0 && r.UsenetEpisodePack() && r.Target != nil && r.Target.Episode > 0 {
-		// A record-only resume has no resolver payload. Recreate the same
+	// A record-only resume has no resolver payload: the release can name its file
+	// (resolver.playKept), which goes before any choice by number.
+	named := false
+	if len(res.NZB) == 0 && r.FileName != "" {
+		target, named = rec.MemberNZB(r.FileName)
+	}
+	if named || len(res.NZB) == 0 && r.UsenetEpisodePack() && r.Target != nil && r.Target.Episode > 0 {
+		// Recreate the same
 		// episode selection as FetchNZB so subsequent warmers see its slots.
-		target, err = debrid.PackEpisodeNZB(rec.XML, r)
+		if !named {
+			target, err = debrid.PackEpisodeNZB(rec.XML, r)
+		}
 		if err != nil {
 			return nil, err
 		}

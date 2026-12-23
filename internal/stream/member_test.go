@@ -28,10 +28,9 @@ func TestPlaysTheNamedMember(t *testing.T) {
 		name  string
 		files map[string][]byte
 		order []string
-		keeps int // files of the narrowed document
 	}{
-		{"files", map[string][]byte{"Show.S01E01.mkv": one, "Show.S01E02.mkv": two}, []string{"Show.S01E01.mkv", "Show.S01E02.mkv"}, 1},
-		{"archive", rars, order, len(order)},
+		{"files", map[string][]byte{"Show.S01E01.mkv": one, "Show.S01E02.mkv": two}, []string{"Show.S01E01.mkv", "Show.S01E02.mkv"}},
+		{"archive", rars, order},
 	} {
 		srv := nntptest.Start(t, nntptest.Options{})
 		rec, posting := savedPosting(t, srv, 2000, tc.order, tc.files)
@@ -39,10 +38,6 @@ func TestPlaysTheNamedMember(t *testing.T) {
 		payload, ok := rec.MemberNZB("Show.S01E02.mkv")
 		if !ok {
 			t.Fatal(tc.name, "no document")
-		}
-		narrow, err := nzb.Parse(payload)
-		if err != nil || len(narrow.Files) != tc.keeps {
-			t.Fatalf("%s: %d files, %v", tc.name, len(narrow.Files), err)
 		}
 		if _, ok := rec.MemberNZB("Show.S01E03.mkv"); ok {
 			t.Error(tc.name, "a file that is not there")
@@ -64,6 +59,19 @@ func TestPlaysTheNamedMember(t *testing.T) {
 				t.Errorf("%s, layout %v: %d bytes, %v", tc.name, layout != nil, len(got), err)
 			}
 			src.Close()
+			// The check before a play asks for its own articles alone.
+			first := posting.Files[0].Segments[0].MessageID
+			srv.SetFault(func(_, arg string) nntptest.Fault {
+				if arg == first {
+					return nntptest.Fault{Code: 430, Text: "no such article"}
+				}
+				return nntptest.Fault{}
+			})
+			ok, err := e.CheckRelease(t.Context(), "", payload)
+			if alone := tc.name == "files"; ok != alone {
+				t.Errorf("%s: healthy %v, %v", tc.name, ok, err)
+			}
+			srv.SetFault(nil)
 		}
 	}
 	// Alone in its posting it is the document as it is stored.

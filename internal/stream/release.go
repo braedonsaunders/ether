@@ -93,6 +93,7 @@ func newRelease(e *Engine, digest string, doc *nzb.NZB) *release {
 			r.postings = append(r.postings, pf)
 		}
 	}
+	r.targetMember()
 	r.indexArticleCheckNames()
 	r.archivePlanLocked()
 	return r
@@ -207,7 +208,7 @@ func (r *release) ensurePlanWithCandidate(ctx context.Context, prio core.Priorit
 	if err == nil && (p == nil || p.layout() == nil) {
 		err = fmt.Errorf("stream: planner returned no layout: %w", ErrCorrupt)
 	}
-	if want := r.doc.MetaValue(nzb.MetaMember); err == nil && want != "" && p.memberName() != want {
+	if want, ok := r.doc.MemberHint(); err == nil && ok && p.memberName() != want.Name {
 		err = fmt.Errorf("stream: another file than the one asked for: %w", ErrNoPlayableFile)
 	}
 	if err != nil {

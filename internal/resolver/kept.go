@@ -251,6 +251,11 @@ func (s *Service) playKept(ctx context.Context, req core.ResolveRequest, sreq co
 	*trace = local
 	trace.Discovery = append(trace.Discovery, DiscoveryTrace{Path: "kept", Count: 1})
 	res := s.acceptResolution(ctx, req.Title.Key, ranked, 0, payload, trace)
+	if held.Protocol == keep.UsenetProtocol {
+		// A session that outlives a restart has the release and not the document:
+		// this names the file there (openVaultResolution).
+		res.Release.FileName = held.FilePath
+	}
 	res.SelectionDetail = keptSelectionDetail
 	return res, 0
 }

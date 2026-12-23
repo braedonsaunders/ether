@@ -3,7 +3,7 @@ package vault
 import "github.com/braedonsaunders/ether/internal/nzb"
 
 // MemberNZB is the NZB of the record for playing the file its layout names file, and
-// no other: narrowed to what the file is posted in, with its name (nzb.MetaMember).
+// no other: it names the file and what that is posted in (nzb.MemberHint).
 // Where the posting has nothing else to play it is the document as it is stored. ok is
 // false when the layout does not have the file.
 func (r *Record) MemberNZB(file string) (data []byte, ok bool) {
@@ -49,6 +49,11 @@ func (r *Record) MemberNZB(file string) (data []byte, ok bool) {
 	if alone {
 		return r.XML, len(r.XML) > 0
 	}
-	index := nzb.Par2Index(files)
-	return r.NZB.SubsetMeta(func(f *nzb.File) bool { return used[f] || f != nil && f == index }, map[string]string{nzb.MetaMember: file})
+	hint := nzb.MemberHint{Name: file}
+	for i, f := range files {
+		if used[f] {
+			hint.Files = append(hint.Files, i)
+		}
+	}
+	return r.NZB.SubsetMeta(func(*nzb.File) bool { return true }, map[string]string{nzb.MetaMember: hint.String()})
 }
