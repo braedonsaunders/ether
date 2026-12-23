@@ -53,8 +53,8 @@ func (w *readyWorld) healthy(from, to int, items map[string]ListedCopy) {
 
 // TestFailedWaitsForTurn: however many torrents wait for their other items to
 // be read, and however often the server starts again, none is judged before
-// its turn and all have one. Every fifth has no item with the file. Until
-// enough of the others are found the account is frozen.
+// its turn and all have one. Every fifth has no item with the file. They are
+// no outage: a torrent counts once its items were compared.
 func TestFailedWaitsForTurn(t *testing.T) {
 	for _, tc := range []struct {
 		n       int

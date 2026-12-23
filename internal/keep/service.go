@@ -12,6 +12,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/admins"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/vault"
 )
 
@@ -167,34 +168,32 @@ func (s Service) Unkeep(ctx context.Context, p Principal, id int64) (bool, error
 	return s.Store.RemoveReason(ctx, id, p.reason())
 }
 
-// ConfirmLoss ends the freeze of the account a configured provider uses and
-// accepts the frozen set as it was shown (FrozenAccount.Set): what is missing
-// is gone, what is listed as failed is failed, and neither counts towards
-// another freeze. When anything of the set has changed since, or the provider
-// no longer uses a frozen account, it changes nothing and returns ErrStale.
+// ConfirmLoss ends the freeze of the account a provider entry uses and accepts
+// the frozen set as it was shown (FrozenAccount.Set): what is missing is gone,
+// what is listed as failed is failed, and neither counts towards another
+// freeze. When anything of the set has changed since, or the entry is switched
+// off or has another key, it changes nothing and returns ErrStale.
 func (s Service) ConfirmLoss(ctx context.Context, p Principal, provider, set string) error {
-	configured := map[string]string{}
-	if s.Configured != nil {
-		// Asked before the transaction holds a lock of the database.
-		maps.Copy(configured, s.Configured())
-	}
-	return s.confirmLoss(ctx, p, set, func(st *Store) (string, error) {
-		frozen, err := st.freezes(ctx, configured)
-		for _, f := range frozen {
-			if f.provider == provider {
-				return f.account, err
-			}
-		}
-		return "", cmp.Or(err, ErrStale)
-	})
-}
-
-// confirmLoss confirms the set of the account that is found inside the
-// transaction.
-func (s Service) confirmLoss(ctx context.Context, p Principal, set string, account func(*Store) (string, error)) error {
 	if !p.Owner {
 		return ErrForbidden
 	}
+	// Asked before the transaction holds a lock of the database.
+	var credential string
+	if s.Configured != nil {
+		credential = s.Configured()[provider]
+	}
+	return s.confirmLoss(ctx, p, set, func(st *Store) (fp string, err error) {
+		err = st.db.QueryRowContext(ctx, `SELECT account_fp FROM keep_identities WHERE provider_id=? AND credential_fp=? AND credential_fp<>''`+store.ForUpdate(store.DialectOf(st.pool)), provider, credential).Scan(&fp)
+		if errors.Is(err, sql.ErrNoRows) {
+			err = ErrStale
+		}
+		return fp, err
+	})
+}
+
+// confirmLoss confirms the set of the account that account names inside the
+// transaction.
+func (s Service) confirmLoss(ctx context.Context, p Principal, set string, account func(*Store) (string, error)) error {
 	return s.Store.tx(ctx, func(tx *sql.Tx) error {
 		st := s.Store.WithTx(tx)
 		if err := st.lockReadings(ctx); err != nil {

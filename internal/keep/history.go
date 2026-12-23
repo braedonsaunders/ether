@@ -641,8 +641,10 @@ func (s *Store) tellCopies(ctx context.Context, m *listMarks) error {
 	return s.record(ctx, at, events...)
 }
 
-// lockReading makes sure of the row of a scheduled reading's account and locks
-// it before the reading looks at anything the owner's confirmation writes.
+// lockReading makes sure of a scheduled reading's own row and locks all rows of
+// its account, before the reading looks at anything the owner's confirmation
+// writes. A provider entry can be new, and its row with it: a confirmation
+// under way has the others.
 func (s *Store) lockReading(ctx context.Context, a ReadStart) error {
 	now, err := s.DatabaseTime(ctx)
 	if err != nil {
@@ -651,7 +653,7 @@ func (s *Store) lockReading(ctx context.Context, a ReadStart) error {
 	if _, err = s.db.ExecContext(ctx, `INSERT INTO keep_account_reads(provider_id,account_fp,updated_at) VALUES(?,?,?) ON CONFLICT DO NOTHING`, a.provider, a.fp, ms(now)); err != nil || store.DialectOf(s.pool) != store.Postgres {
 		return err
 	}
-	_, err = s.db.ExecContext(ctx, `SELECT 1 FROM keep_account_reads WHERE provider_id=? AND account_fp=? FOR UPDATE`, a.provider, a.fp)
+	_, err = s.db.ExecContext(ctx, `SELECT 1 FROM keep_account_reads WHERE account_fp=? ORDER BY provider_id FOR UPDATE`, a.fp)
 	return err
 }
 

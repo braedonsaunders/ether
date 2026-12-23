@@ -28,6 +28,12 @@ func waiting(t *testing.T, s *Store, fp string) frozenSet {
 	return must(s.frozenSet(t.Context(), fp, at, must(s.DatabaseTime(t.Context())), must(s.applied(t.Context(), "keep", failedAtStep))))
 }
 
+// ConfirmAccountLoss confirms by the account itself, for tests without a
+// configured provider.
+func (s Service) ConfirmAccountLoss(ctx context.Context, p Principal, fp, set string) error {
+	return s.confirmLoss(ctx, p, set, func(*Store) (string, error) { return fp, nil })
+}
+
 // The rule itself: what follows from the counts and from what a reading can
 // say.
 func TestAccountStep(t *testing.T) {
@@ -382,13 +388,19 @@ func TestFrozenSet(t *testing.T) {
 	if now.Missing != 1 || now.Failed != 2 || now.Set == was.Set {
 		t.Errorf("one was seen: %+v, was %+v", now, was)
 	}
-	owner, svc := Principal{ID: 1, Owner: true}, Service{Store: w.s, Configured: func() map[string]string { return map[string]string{"p": "cred"} }}
-	for _, err := range []error{
-		svc.ConfirmLoss(ctx, owner, "p", was.Set),
-		svc.ConfirmLoss(ctx, owner, "unknown", now.Set),
+	owner := Principal{ID: 1, Owner: true}
+	with := func(configured map[string]string) Service {
+		return Service{Store: w.s, Configured: func() map[string]string { return configured }}
+	}
+	svc := with(w.configured())
+	for name, err := range map[string]error{
+		"an older set":     svc.ConfirmLoss(ctx, owner, "p", was.Set),
+		"no such provider": svc.ConfirmLoss(ctx, owner, "unknown", now.Set),
+		"switched off":     with(nil).ConfirmLoss(ctx, owner, "p", now.Set),
+		"another key":      with(map[string]string{"p": "new"}).ConfirmLoss(ctx, owner, "p", now.Set),
 	} {
 		if !errors.Is(err, ErrStale) {
-			t.Error(err)
+			t.Errorf("%s: %v", name, err)
 		}
 	}
 	if got := w.copies(); got != "frozen 6p" {
@@ -404,6 +416,77 @@ func TestFrozenSet(t *testing.T) {
 			told = append(told, want)
 		}
 		wantSaid(t, w.s, core.MovieKey(int64(i+1)), told...)
+	}
+}
+
+// What is lost is a file. One that every item answered it lacks is lost,
+// whatever is open about another file of the torrent.
+func TestOutageLostFile(t *testing.T) {
+	ctx := t.Context()
+	w, _ := newListWorld(t)
+	l := whole(nil)
+	for i := 1; i <= 12; i++ {
+		_, h := w.readyFilm(i, "p", "a")
+		l.Items[fmt.Sprint("item", i)] = ListedCopy{h.ContentKey, RoutePresent}
+		if i > 3 {
+			continue
+		}
+		k := must(w.s.Add(ctx, Keep{TitleKey: core.MovieKey(int64(100 + i))}, owner))
+		check(t, w.s.Bind(ctx, Binding{KeepID: k.ID, KeepRevision: k.Revision, TitleKey: k.TitleKey, Revision: 1, HoldID: h.ID, FilePath: "extra", FileSize: 2048, BoundBy: BoundByMatch}))
+		l.Items[fmt.Sprint("item", i)] = ListedCopy{h.ContentKey, RouteFailed}
+		l.Items[fmt.Sprint("has", i)] = ListedCopy{h.ContentKey, RoutePresent}
+		l.Items[fmt.Sprint("open", i)] = ListedCopy{h.ContentKey, RoutePresent}
+	}
+	l.CopyFacts = func(id, _ string, bound []BoundFile) (out []CopyFact) {
+		for _, f := range bound {
+			switch {
+			case f.Path == "extra":
+				out = append(out, CopyLacks)
+			case strings.HasPrefix(id, "has"):
+				out = append(out, CopyHas)
+			default:
+				out = append(out, CopyUnknown)
+			}
+		}
+		return out
+	}
+	w.next(l)
+	w.next(l)
+	var failed int
+	check(t, w.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM keep_routes WHERE status='failed'`).Scan(&failed))
+	if !frozenAccount(t, w.s) || failed != 0 {
+		t.Errorf("frozen=%v, %d copies failed: want a freeze and none", frozenAccount(t, w.s), failed)
+	}
+}
+
+// A torrent with more finished items than a reading asks for is not compared:
+// it makes no outage of two others. What a reading would decide after a day
+// counts all the same, before it is written.
+func TestOutageManyDuplicates(t *testing.T) {
+	w, _ := newListWorld(t)
+	l := whole(nil)
+	l.Place = map[string]int{}
+	for i := 1; i <= 12; i++ {
+		_, h := w.readyFilm(i, "p", "a")
+		status := RoutePresent
+		if i <= 3 {
+			status = RouteFailed
+		}
+		l.Items[fmt.Sprint("item", i)] = ListedCopy{h.ContentKey, status}
+		for n := range maxMissingChecks + 1 {
+			if id := fmt.Sprintf("dup%02d", n); i == 3 {
+				l.Items[id], l.Place[id] = ListedCopy{h.ContentKey, RoutePresent}, n+1
+			}
+		}
+	}
+	l.CopyFacts = func(_, _ string, bound []BoundFile) []CopyFact {
+		return slices.Repeat([]CopyFact{CopyLacks}, len(bound))
+	}
+	for reading, want := range []string{"12p", "2f 10p", "2f 10p", "2f 10p", "frozen 2f 10p"} {
+		w.next(l)
+		if got := w.copies(); got != want {
+			t.Errorf("reading %d: %s, want %s", reading+1, got, want)
+		}
 	}
 }
 
@@ -485,75 +568,79 @@ func TestSightingsLeaveFreeze(t *testing.T) {
 }
 
 // A scheduled reading and the owner's confirmation run one after the other,
-// also on an install where no reading ever proved an absence: the second sees
-// what the first wrote.
+// also on an install where no reading ever proved an absence, and when the
+// reading is the first through another provider entry of the account: the second
+// sees what the first wrote.
 func TestReadingBesideConfirmation(t *testing.T) {
-	for _, proves := range []bool{true, false} {
-		for _, readsFirst := range []bool{true, false} {
-			t.Run(fmt.Sprintf("absence proved=%v, reading first=%v", proves, readsFirst), func(t *testing.T) {
-				ctx := t.Context()
-				w := newLockWorld(t)
-				w.account("p", "cred", "a")
-				var hashes []string
-				for i := 1; i <= 4; i++ {
-					_, h := w.readyFilm(i, "p", "a")
-					hashes = append(hashes, h.ContentKey)
-				}
-				bad := "list 4!"
-				if proves {
-					bad = "4!"
-				}
-				w.outageReading(bad, hashes)
-				w.outageReading(bad, hashes)
-				set := setOf(t, w.s, "a")
-				good := whole(nil)
-				good.CanMiss = proves
-				for i, hash := range hashes {
-					good.Items[fmt.Sprint("item", i+1)] = ListedCopy{hash, RoutePresent}
-				}
-				read := func(ctx context.Context, s *Store) error {
-					return s.CompleteRead(ctx, must(s.StartRead(ctx, "p", "a")), good)
-				}
-				confirm := func(ctx context.Context, s *Store) error {
-					return Service{Store: s}.ConfirmAccountLoss(ctx, Principal{Owner: true}, "a", set)
-				}
-				first, second := confirm, read
-				if readsFirst {
-					first, second = read, confirm
-				}
-				w.clock.db = w.clock.db.Add(accountInterval)
-				var err1, err2 error
-				if store.DialectOf(w.db) != store.Postgres {
-					err1 = first(ctx, w.s) // SQLite serializes writers
-					w.clock.db = w.clock.db.Add(time.Second)
-					err2 = second(ctx, w.s)
-				} else {
-					s := *w.s
-					ready, release, done := make(chan struct{}), make(chan struct{}), make(chan error, 1)
-					s.commit = func(tx *sql.Tx) error {
-						close(ready)
-						<-release
-						return tx.Commit()
-					}
-					go func() { done <- first(ctx, &s) }()
-					select {
-					case <-ready:
-					case err := <-done:
-						t.Fatal("the first ended before its commit", err)
-					}
-					w.clock.db = w.clock.db.Add(time.Second)
-					next := w.waits(1, second)
-					close(release)
-					err1, err2 = <-done, <-next
-				}
-				check(t, err1)
-				if readsFirst != errors.Is(err2, ErrStale) || !readsFirst && err2 != nil {
-					t.Fatal(err2)
-				}
-				if got := w.copies(); got != "4p" {
-					t.Error(got)
-				}
-			})
+	for i := range 8 {
+		proves, readsFirst, provider := i&1 != 0, i&2 != 0, "p"
+		if i&4 != 0 {
+			provider = "q"
 		}
+		t.Run(fmt.Sprintf("absence proved=%v, reading first=%v, through %s", proves, readsFirst, provider), func(t *testing.T) {
+			ctx := t.Context()
+			w := newLockWorld(t)
+			w.account("p", "cred", "a")
+			w.account("q", "cred-q", "a")
+			var hashes []string
+			for i := 1; i <= 4; i++ {
+				_, h := w.readyFilm(i, "p", "a")
+				hashes = append(hashes, h.ContentKey)
+			}
+			bad := "list 4!"
+			if proves {
+				bad = "4!"
+			}
+			w.outageReading(bad, hashes)
+			w.outageReading(bad, hashes)
+			set := setOf(t, w.s, "a")
+			good := whole(nil)
+			good.CanMiss = proves
+			for i, hash := range hashes {
+				good.Items[fmt.Sprint("item", i+1)] = ListedCopy{hash, RoutePresent}
+			}
+			read := func(ctx context.Context, s *Store) error {
+				return s.CompleteRead(ctx, must(s.StartRead(ctx, provider, "a")), good)
+			}
+			confirm := func(ctx context.Context, s *Store) error {
+				return Service{Store: s}.ConfirmAccountLoss(ctx, Principal{Owner: true}, "a", set)
+			}
+			first, second := confirm, read
+			if readsFirst {
+				first, second = read, confirm
+			}
+			w.clock.db = w.clock.db.Add(accountInterval)
+			var err1, err2 error
+			if store.DialectOf(w.db) != store.Postgres {
+				err1 = first(ctx, w.s) // SQLite serializes writers
+				w.clock.db = w.clock.db.Add(time.Second)
+				err2 = second(ctx, w.s)
+			} else {
+				s := *w.s
+				ready, release, done := make(chan struct{}), make(chan struct{}), make(chan error, 1)
+				s.commit = func(tx *sql.Tx) error {
+					close(ready)
+					<-release
+					return tx.Commit()
+				}
+				go func() { done <- first(ctx, &s) }()
+				select {
+				case <-ready:
+				case err := <-done:
+					t.Fatal("the first ended before its commit", err)
+				}
+				w.clock.db = w.clock.db.Add(time.Second)
+				next := w.waits(1, second)
+				close(release)
+				err1, err2 = <-done, <-next
+			}
+			check(t, err1)
+			if readsFirst != errors.Is(err2, ErrStale) || !readsFirst && err2 != nil {
+				t.Fatal(err2)
+			}
+			if got := w.copies(); got != "4p" {
+				t.Error(got)
+			}
+		})
 	}
 }

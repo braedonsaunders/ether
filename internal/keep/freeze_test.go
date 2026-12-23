@@ -1,17 +1,10 @@
 package keep
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"testing"
 )
-
-// ConfirmAccountLoss confirms for an account by its name, for tests without a
-// configured provider.
-func (s Service) ConfirmAccountLoss(ctx context.Context, p Principal, fp, set string) error {
-	return s.confirmLoss(ctx, p, set, func(*Store) (string, error) { return fp, nil })
-}
 
 // The owner confirms what was shown and nothing else: when a copy came back,
 // another is missing, the freeze is another one or the provider is not on a

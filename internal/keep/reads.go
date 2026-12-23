@@ -371,7 +371,7 @@ type readHold struct {
 	seen          bool                // a recorded copy is listed as finished
 	covered       bool                // one of those has every title's file on its own
 	verdict       verdict
-	uncompared    bool // one of finished can still have a file that no other has
+	uncompared    bool // what is lost of it may be in an item that is not compared, and only that
 	loose         bool // the reading itself leaves open what the account has of it
 	pending       bool // so does the answer of a copy that is not spent
 }
@@ -526,6 +526,7 @@ func (a ReadStart) judge(c *readChanges, h *readHold, l Listing, now time.Time) 
 		return copyHeld
 	}
 	has, unsaid, fresh := make([]bool, len(h.files)), make([]bool, len(h.files)), make([]bool, len(h.files))
+	unread := false // an item that can have any of the files was not compared
 	wanted := false
 	for i, f := range h.files {
 		if !f.named() {
@@ -547,11 +548,11 @@ func (a ReadStart) judge(c *readChanges, h *readHold, l Listing, now time.Time) 
 		// it lacks from one that its answer left open.
 		recorded := h.recorded[id]
 		if h.unsettled(id) {
-			open, h.uncompared = true, true // it may be that add's: its settlement records it
+			open, unread = true, true // it may be that add's: its settlement records it
 			continue
 		}
 		if i >= h.asks() {
-			open, h.loose = true, true
+			open, h.loose, unread = true, true, true
 			break
 		}
 		if l.copies == nil {
@@ -564,7 +565,7 @@ func (a ReadStart) judge(c *readChanges, h *readHold, l Listing, now time.Time) 
 		facts, asked := l.copies[id]
 		if !asked {
 			open, waits = true, waits || !turn.spent()
-			h.uncompared = h.uncompared || !turn.said() && !turn.spent()
+			unread = unread || !turn.said() && !turn.spent()
 			continue
 		}
 		// No answer, or the bindings are not the ones it was read under.
@@ -579,9 +580,8 @@ func (a ReadStart) judge(c *readChanges, h *readHold, l Listing, now time.Time) 
 		}
 		turn = turn.next(said, now)
 		c.turns[id] = turn
-		h.uncompared = h.uncompared || !turn.said() && !turn.spent()
 		if !read {
-			open, h.pending = true, h.pending || !turn.spent()
+			open, h.pending, unread = true, h.pending || !turn.spent(), unread || !turn.spent()
 			continue
 		}
 		var paths []string
@@ -598,11 +598,13 @@ func (a ReadStart) judge(c *readChanges, h *readHold, l Listing, now time.Time) 
 		}
 		c.tied = append(c.tied, a.ties(h.id, id, recorded, paths, now)...)
 	}
-	lost, quiet := false, false
-	for i := range h.files {
+	lost, quiet, certain := false, false, false
+	for i, f := range h.files {
 		lost, quiet = lost || !has[i], quiet || !has[i] && unsaid[i]
 		h.pending = h.pending || !has[i] && fresh[i]
+		certain = certain || !has[i] && !(f.named() && (unread || fresh[i]))
 	}
+	h.uncompared = lost && !certain
 	switch {
 	case len(h.files) > 0 && !lost:
 		return copyHeld
@@ -721,6 +723,13 @@ func (a ReadStart) changes(routes []readRoute, l Listing, now time.Time, exact m
 			} else if r.first.Int64 <= ms(a.at.Add(-accountInterval)) {
 				c.second = append(c.second, r)
 			}
+		}
+	}
+	// What this reading would decide counts, whatever was not compared: that
+	// was waited for long enough.
+	for _, r := range slices.Concat(c.second, c.failed) {
+		if h := holds[r.hold]; h != nil {
+			h.uncompared = false
 		}
 	}
 	c.account.tracked, c.account.affected = a.weigh(routes, l, now, state.since, holds)

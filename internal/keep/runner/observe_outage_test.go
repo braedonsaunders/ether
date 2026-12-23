@@ -11,7 +11,7 @@ import (
 )
 
 // TestObserveOutage: every provider that can say an item failed. Five of six
-// kept items fail at once and the sixth leaves the list for good. The second
+// kept items fail at once and the sixth leaves the list for good. The first
 // reading freezes the account and nothing is lost. When the five are back the
 // freeze ends, also where nothing can prove that the sixth is gone.
 func TestObserveOutage(t *testing.T) {
@@ -44,7 +44,7 @@ func TestObserveOutage(t *testing.T) {
 			}
 			h.start()
 			next := h.settle()
-			for reading, want := range []bool{false, true, true, false} {
+			for reading, want := range []bool{true, true, true, false} {
 				if reading == 3 {
 					state = "good"
 				}

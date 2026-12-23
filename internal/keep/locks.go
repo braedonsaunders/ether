@@ -28,10 +28,11 @@ import (
 // lock (wanted). keep_members and keep_show_choices are written under their
 // show's lock alone.
 //
-// A scheduled reading takes its account's row of keep_account_reads
+// A scheduled reading takes its account's rows of keep_account_reads
 // (lockReading) and the confirmation of a loss all of them (lockReadings),
-// before they read anything else; then keep_account_freezes, their holds and
-// their routes, and no title, job or binding. keep_copy_turns is written after
+// before they read anything else; the confirmation then takes its provider's
+// row of keep_identities. Then come keep_account_freezes, their holds and their
+// routes, and no title, job or binding. keep_copy_turns is written after
 // the routes of its account, by a reading alone.
 //
 // The rows of keep_exclusions are written after cluster_leader, and only by a

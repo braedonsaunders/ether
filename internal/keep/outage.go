@@ -155,8 +155,7 @@ func (a ReadStart) weigh(routes []readRoute, l Listing, now time.Time, since int
 		case h == nil || h.verdict == copyHeld || !w.failed && !w.missing:
 			tracked++
 		case h.uncompared:
-			// Another finished item may have its files: neither, until it was
-			// asked.
+			// Neither, until the items that may have its files were compared.
 		case !w.failed && h.verdict == copyUnsaid:
 			tracked++ // that item may be the missing one under a new id
 		default:
@@ -236,11 +235,14 @@ func frozenSetSQL(failures bool) string {
 // frozenSet reads the set of an account frozen at a time.
 func (s *Store) frozenSet(ctx context.Context, fp string, at int64, now time.Time, failures bool) (out frozenSet, err error) {
 	var waiting []readRoute
-	accused := map[int64][]string{} // items with evidence, by torrent
+	accused := map[int64]map[string]bool{} // items with evidence, by torrent
 	err = s.each(ctx, frozenSetSQL(failures), func(rows *sql.Rows) error {
 		r, err := scanReadRoute(rows)
 		if cause, _ := r.undecided(now); cause != "" {
-			waiting, accused[r.hold] = append(waiting, r), append(accused[r.hold], r.id)
+			if waiting = append(waiting, r); accused[r.hold] == nil {
+				accused[r.hold] = map[string]bool{}
+			}
+			accused[r.hold][r.id] = true
 		}
 		return err
 	}, fp)
@@ -251,10 +253,14 @@ func (s *Store) frozenSet(ctx context.Context, fp string, at int64, now time.Tim
 	if err != nil {
 		return out, err
 	}
+	covered := map[int64]bool{}
+	for id, items := range accused {
+		covered[id] = copies[id].coveredWithout(items)
+	}
 	sum := sha256.New()
 	fmt.Fprintln(sum, at)
 	for _, r := range waiting {
-		if copies[r.hold].coveredWithout(accused[r.hold]) {
+		if covered[r.hold] {
 			continue
 		}
 		cause, since := r.undecided(now)
@@ -271,13 +277,13 @@ func (s *Store) frozenSet(ctx context.Context, fp string, at int64, now time.Tim
 
 // coveredWithout reports that present copies other than the given items have
 // the files of all titles.
-func (h holdCopies) coveredWithout(items []string) bool {
+func (h holdCopies) coveredWithout(items map[string]bool) bool {
 	return len(h.files) > 0 && !slices.ContainsFunc(h.files, func(f boundFile) bool {
 		if !f.named() {
 			return true
 		}
 		for id, routes := range h.recorded {
-			if !slices.Contains(items, id) && slices.ContainsFunc(routes, func(r Route) bool { return r.Status == RoutePresent && r.Selection.Covers(f.Path) }) {
+			if !items[id] && slices.ContainsFunc(routes, func(r Route) bool { return r.Status == RoutePresent && r.Selection.Covers(f.Path) }) {
 				return false
 			}
 		}

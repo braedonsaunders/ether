@@ -195,8 +195,9 @@ built these requests answer HTTP 503 with code `keep_upgrading`.
 from an entry of `frozen`, ends that freeze: what was missing is gone, what
 had failed is failed, and neither counts towards another freeze. Only the
 owner can do this. It returns `{"confirmed":true}`. When a copy came back,
-another joined or the freeze is over, nothing is changed and the answer is
-HTTP 409 with code `changed`: load the list again and show the new numbers. A
+another joined, the freeze is over, or the account was switched off or got
+another key, nothing is changed and the answer is HTTP 409 with code
+`changed`: load the list again and show the new numbers. A
 confirmed copy that the account lists as finished later counts as there again.
 
 The console stream sends `kept.changed`, without data, when a title was

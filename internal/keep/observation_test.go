@@ -276,7 +276,7 @@ func TestObservationRecovery(t *testing.T) {
 				t.Fatal("freeze changed on restart")
 			}
 			svc := Service{Store: s}
-			if err := svc.ConfirmAccountLoss(ctx, Principal{}, "a", setOf(t, s, "a")); err != ErrForbidden {
+			if err := svc.ConfirmLoss(ctx, Principal{}, "p", setOf(t, s, "a")); err != ErrForbidden {
 				t.Fatal(err)
 			}
 			if err := svc.ConfirmAccountLoss(ctx, Principal{Owner: true}, "a", "another"); err != ErrStale {
