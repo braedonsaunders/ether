@@ -267,6 +267,7 @@ type Summary struct {
 	BrokenLinkCount     int
 	RejectedLinkTargets []string
 	Incomplete          bool // an I/O error prevented a complete walk
+	TimedOut            int  // network directory calls abandoned after NetworkCallTimeout
 	linksFollowed       int  // links resolved to their destination in a listing
 }
 
@@ -302,8 +303,20 @@ type Scanner struct {
 	IndexedOnly   func(context.Context) bool
 	IndexedSource func(context.Context) IndexedSource
 
+	// NetworkCallTimeout bounds one directory listing or directory stat on
+	// a network root (ClassNetwork). A call still running then is left to
+	// finish in the background; the walk skips that directory, marks the
+	// scan Incomplete and goes on, so one stuck mount call cannot stop the
+	// whole scan and the matching after it. Defaults to 2 minutes; negative
+	// disables the bound.
+	NetworkCallTimeout time.Duration
+
 	// readDirFn is overridden in tests to inject mid-walk ReadDir errors.
 	readDirFn func(abs string) ([]os.DirEntry, error)
+	// statDirFn is overridden in tests to inject a stuck directory stat.
+	statDirFn func(abs string) (os.FileInfo, error)
+	// classOverride forces the device class in tests.
+	classOverride DeviceClass
 
 	rootsMu   sync.RWMutex
 	roots     []Root
@@ -596,6 +609,9 @@ func (s *Scanner) scan(ctx context.Context, root Root, onlyDir, onlyDiskRel stri
 }
 
 func (run *scanRun) detectClass(status RootStatus) DeviceClass {
+	if run.s.classOverride != ClassUnknown {
+		return run.s.classOverride
+	}
 	if status.Network {
 		return ClassNetwork
 	}
@@ -727,8 +743,17 @@ func (run *scanRun) visitDir(ctx context.Context, rel, diskRel, abs string, ance
 			return nil, nil
 		}
 	}
-	info, err := os.Stat(abs)
+	statFn := os.Stat
+	if s.statDirFn != nil {
+		statFn = s.statDirFn
+	}
+	info, err := boundCall(ctx, run.callTimeout(), func() (os.FileInfo, error) { return statFn(abs) })
 	if err != nil {
+		if errors.Is(err, errCallTimedOut) {
+			run.sum.TimedOut++
+			run.sum.Incomplete = true
+			return nil, nil // the mount is stuck: checkOffline would block too
+		}
 		if errors.Is(err, fs.ErrNotExist) {
 			if offline, oerr := run.checkOffline(); oerr != nil || offline {
 				return nil, oerr
@@ -897,4 +922,52 @@ func slashClean(p string) string {
 		return ""
 	}
 	return p
+}
+
+// errCallTimedOut reports a filesystem call abandoned after its bound.
+var errCallTimedOut = errors.New("scan: filesystem call timed out")
+
+// callTimeout is the bound for one directory call on this run's device.
+func (run *scanRun) callTimeout() time.Duration {
+	if run.class != ClassNetwork {
+		return 0
+	}
+	switch t := run.s.NetworkCallTimeout; {
+	case t < 0:
+		return 0
+	case t == 0:
+		return 2 * time.Minute
+	default:
+		return t
+	}
+}
+
+// boundCall runs fn, returning errCallTimedOut if it has not returned
+// within timeout (0 means no bound) or ctx.Err() if ctx ends first. Go
+// cannot interrupt a blocked filesystem call, so fn keeps running in its
+// goroutine and its result is dropped.
+func boundCall[T any](ctx context.Context, timeout time.Duration, fn func() (T, error)) (T, error) {
+	if timeout <= 0 {
+		return fn()
+	}
+	type result struct {
+		v   T
+		err error
+	}
+	done := make(chan result, 1)
+	go func() {
+		v, err := fn()
+		done <- result{v, err}
+	}()
+	t := time.NewTimer(timeout)
+	defer t.Stop()
+	var zero T
+	select {
+	case r := <-done:
+		return r.v, r.err
+	case <-t.C:
+		return zero, errCallTimedOut
+	case <-ctx.Done():
+		return zero, ctx.Err()
+	}
 }
