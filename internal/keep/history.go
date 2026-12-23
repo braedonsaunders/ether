@@ -428,7 +428,7 @@ func (s *Store) recordEnded(ctx context.Context, d Dispatch, outcome string, bou
 	switch {
 	case outcome == unconfirmedMiss:
 		e.Result = "not-arrived"
-	case outcome == "sent" || outcome == "arrived" && !bound:
+	case outcome == "sent" || outcome == AttemptNoFile || outcome == AttemptUnfit || outcome == "arrived" && !bound:
 		e.Result = "left-on-account"
 	}
 	return s.record(ctx, at, e)
@@ -442,6 +442,7 @@ func (s *Store) recordEnded(ctx context.Context, d Dispatch, outcome string, bou
 func (s *Store) RecordStep(ctx context.Context, j, next Job, search *HistorySearch, at time.Time) error {
 	var events []HistoryEvent
 	pick, picked := ParsePick(j.ResumeRelease)
+	named := picked && (j.Reason == ReasonPicked || j.Kind == JobSeason) // the job has one release
 	picked = picked && j.Reason == ReasonPicked
 	if search != nil {
 		result := string(next.Outcome)
@@ -460,7 +461,7 @@ func (s *Store) RecordStep(ctx context.Context, j, next Job, search *HistorySear
 		}
 		e := HistoryEvent{Title: j.TitleKey, Event: EventAddEnded, Result: a.Outcome}
 		switch {
-		case picked:
+		case named:
 			e.Name, e.Size = pick.Name, pick.Size
 		case search != nil:
 			e.Name, e.Size = search.Name, search.Size

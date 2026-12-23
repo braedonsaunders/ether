@@ -45,7 +45,10 @@ type Sources struct {
 	SearchSeason func(ctx context.Context, t *core.Title, profile, source string) ([]core.Release, error)
 	// Offered ranks the one release a season's job carries, without a search:
 	// resolver.OfferedForKeep.
-	Offered           func(ctx context.Context, t *core.Title, profile string, rel core.Release) ([]core.Release, error)
+	Offered func(ctx context.Context, t *core.Title, profile string, rel core.Release) ([]core.Release, error)
+	// Bars reports whether a block or a pin of the title keeps a torrent from it
+	// now: resolver.KeepBars. It must not wait: it is asked under Keep's locks.
+	Bars              func(title core.RatingKey, rel core.Release) bool
 	WithinLimits      func(t *core.Title, profile string, rel core.Release) (bool, error) // resolver.KeepWithinLimits; nil allows every release
 	Inventories       func(context.Context) []debrid.KeepInventory
 	UsenetFingerprint string
@@ -357,7 +360,7 @@ func (p *pass) Run(ctx context.Context, j keep.Job) (out runner.Result) {
 	var d decision
 	ok := false
 	if p.own != nil {
-		if d, ok = p.ownAdd(ctx, j, *p.own, prior, picked, now); ok && len(d.routes) == 0 {
+		if d, ok = p.ownAdd(ctx, j, *p.own, prior, exact, now); ok && len(d.routes) == 0 {
 			return d.result
 		}
 	}
@@ -383,7 +386,7 @@ func (p *pass) Run(ctx context.Context, j keep.Job) (out runner.Result) {
 			return runner.Result{Verdict: runner.Unreleased, ReleaseDate: t.Released}
 		}
 		found := false
-		if !picked && !sending {
+		if !exact && !sending { // a season's job takes its own torrent alone
 			if d, found = p.fromHeld(ctx, j, t, k.Profile, now); !found {
 				// The search has all of its time, however long the look took.
 				again, stopAgain := context.WithTimeout(parent, stepTime)
@@ -469,7 +472,7 @@ func (p *pass) Run(ctx context.Context, j keep.Job) (out runner.Result) {
 				return r
 			}
 		}
-		check := d.publicationCheck(p.accounts)
+		check := p.publicationCheck(d)
 		r.Publish = func(ctx context.Context, tx *keep.Store, j keep.Job) error {
 			if err := check(); err != nil {
 				return err
@@ -529,6 +532,29 @@ func (p *pass) verified(ctx context.Context, d *decision) bool {
 	}
 	rec, err := p.Vault.Get(ctx, key)
 	return err == nil && rec != nil && rec.Key == key
+}
+
+// publicationCheck is the decision's, and for a season's job also that nothing
+// was blocked or pinned for the title since.
+func (p *pass) publicationCheck(d decision) func() error {
+	check := d.publicationCheck(p.accounts)
+	if p.job.Kind != keep.JobSeason {
+		return check
+	}
+	key, rel := p.job.TitleKey, p.job.ResumeRelease
+	return func() error {
+		if p.barred(key, rel) {
+			return keep.ErrStale
+		}
+		return check()
+	}
+}
+
+// barred reports whether a rule of the title keeps the release of its season's
+// job, by the job's record, from it now.
+func (p *pass) barred(key core.RatingKey, record string) bool {
+	var r Resume
+	return p.Bars != nil && json.Unmarshal([]byte(record), &r) == nil && p.Bars(key, r.release())
 }
 
 func (d decision) publicationCheck(accounts []debrid.KeepInventory) func() error {
@@ -639,6 +665,9 @@ func (p *pass) match(ctx context.Context, t *core.Title, profile string, prior R
 		}
 	}
 	if picked || season {
+		if season {
+			rows = prior.itself(rows)
+		}
 		rows, prior = prior.exact(rows)
 		// Every exit says whether the release is private now (Run, resolve).
 		defer func() { d.result.PickPrivate = prior.Private }()
@@ -1175,7 +1204,7 @@ func (p *pass) torrent(ctx context.Context, t *core.Title, r core.Release, b *pr
 				waits(err)
 				continue
 			}
-			if d.addItem(t, r, a, it.ID, files, now, p.marked) && len(d.routes) == 1 {
+			if !p.another(t, r, files) && d.addItem(t, r, a, it.ID, files, now, p.marked) && len(d.routes) == 1 {
 				payload = files
 			}
 		}
@@ -1291,6 +1320,19 @@ func (r Resume) exact(rows []core.Release) ([]core.Release, Resume) {
 		out[i].Private = r.Private
 	}
 	return out, r
+}
+
+// itself makes the row of the offered torrent the release the season's job
+// carries: a strict pin gives it as another source listed it.
+func (r Resume) itself(rows []core.Release) []core.Release {
+	var out []core.Release
+	for _, row := range rows {
+		if row.TorrentInfoHash() == r.Content && len(out) == 0 {
+			row.ID, row.IndexerID, row.Name, row.Size = r.Release, r.Source, r.Name, r.Size
+			out = append(out, row)
+		}
+	}
+	return out
 }
 
 // release is what a season's job carries, as its source listed it.

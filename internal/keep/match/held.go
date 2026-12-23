@@ -89,18 +89,30 @@ func (p *pass) heldBy(ctx context.Context, show core.RatingKey) ([]core.Release,
 		if !severalEpisodes(h.Name) || otherwise[h.VaultKey] {
 			continue
 		}
-		e, err := p.Vault.Entry(ctx, vault.Key(h.VaultKey))
-		if errors.Is(err, vault.ErrNotFound) || err == nil && e.Health == vault.HealthDead {
+		r, err := p.recorded(ctx, h)
+		if errors.Is(err, vault.ErrNotFound) || errors.Is(err, vault.ErrDead) {
 			continue
 		}
 		if err != nil {
 			return nil, err
 		}
-		r := vault.ReleaseFor(e)
-		r.Private = e.Private
 		out = append(out, r)
 	}
 	return out, nil
+}
+
+// recorded is the release that the record of the held torrent h describes.
+func (p *pass) recorded(ctx context.Context, h keep.Hold) (core.Release, error) {
+	e, err := p.Vault.Entry(ctx, vault.Key(h.VaultKey))
+	if err == nil && e.Health == vault.HealthDead {
+		err = vault.ErrDead
+	}
+	if err != nil {
+		return core.Release{}, err
+	}
+	r := vault.ReleaseFor(e)
+	r.Private = e.Private
+	return r, nil
 }
 
 // numberedOtherwise are the records of which a kept episode has a file under
@@ -148,9 +160,9 @@ func severalEpisodes(name string) bool {
 func (p *pass) heldCopy(ctx context.Context, t *core.Title, r core.Release, now time.Time) (decision, bool, error) {
 	var d decision
 	var files []debrid.KeepFile
-	unread := p.heldItems(ctx, r, func(it heldItem) func() bool {
-		found, ok := it.fileFor(t, r, now, p.marked)
-		if !ok {
+	_, unread := p.heldItems(ctx, r, func(it heldItem) func() bool {
+		var found decision
+		if !found.addItem(t, r, it.on, it.id, it.files, now, p.marked) || !namesEpisode(found.binding.FilePath, r.Name, t.Season, t.Episode) {
 			return nil
 		}
 		return func() bool {
@@ -185,27 +197,29 @@ type heldItem struct {
 // ids, one after the other and each once, until enough is taken; an account that
 // names an item's torrent only in its list is not asked. try says what it would
 // take from an item, nil for nothing. That is taken if no removal of the item
-// has begun, and says whether it is enough. The error says that an item could
-// not be read.
-func (p *pass) heldItems(ctx context.Context, r core.Release, try func(heldItem) (take func() (enough bool))) error {
+// has begun, and says whether it is enough. partly: an item is there whose files
+// nobody can tell yet. The error says that an item could not be read.
+func (p *pass) heldItems(ctx context.Context, r core.Release, try func(heldItem) (take func() (enough bool))) (partly bool, _ error) {
 	hash := r.TorrentInfoHash()
 	ids, err := p.Store.HeldItems(ctx, []string{hash})
 	if err != nil {
-		return err
+		return false, err
 	}
 	var unread error
 	look := probes{prefix: sha256.New()}
 	look.candidate(r, nil)
 	for _, a := range p.accounts {
 		if !debrid.KeepConfirmsByID(a.Kind) {
+			partly = partly || len(ids[a.Fingerprint][hash]) > 0
 			continue
 		}
 		for _, id := range ids[a.Fingerprint][hash] {
 			files, err := p.files(ctx, a, hash, id, &look)
 			if look.exhausted {
-				return debrid.ErrKeepRequestsSpent
+				return partly, debrid.ErrKeepRequestsSpent
 			}
 			if errors.Is(err, debrid.ErrGone) || errors.Is(err, debrid.ErrFilesIncomplete) {
+				partly = partly || !errors.Is(err, debrid.ErrGone)
 				continue
 			}
 			if err != nil {
@@ -220,18 +234,11 @@ func (p *pass) heldItems(ctx context.Context, r core.Release, try func(heldItem)
 			if err != nil {
 				unread = errors.Join(unread, err)
 			} else if !started && take() {
-				return unread
+				return partly, unread
 			}
 		}
 	}
-	return unread
-}
-
-// fileFor is the file of the item for t, by the file choice for t's row r of the
-// torrent and only if the file's own name proves the episode.
-func (it heldItem) fileFor(t *core.Title, r core.Release, now time.Time, marked keep.Marked) (d decision, ok bool) {
-	ok = d.addItem(t, r, it.on, it.id, it.files, now, marked) && namesEpisode(d.binding.FilePath, r.Name, t.Season, t.Episode)
-	return d, ok
+	return partly, unread
 }
 
 var (

@@ -55,6 +55,10 @@ type Pick struct {
 	// (core.Release.SourceLanguage). Only a season's job has it: it is ranked
 	// without its source.
 	Language string `json:"language,omitempty"`
+	// End and EndUntil (milliseconds) are how a season's job ended
+	// (Job.SeasonEnd).
+	End      SeasonEnd `json:"end,omitempty"`
+	EndUntil int64     `json:"end_until,omitempty"`
 }
 
 // ParsePick decodes a resume record as a pick and reports whether its

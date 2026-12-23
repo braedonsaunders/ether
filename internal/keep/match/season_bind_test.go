@@ -11,6 +11,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/debrid"
 	"github.com/braedonsaunders/ether/internal/keep"
+	"github.com/braedonsaunders/ether/internal/vault"
 )
 
 // holds has the second episode hold the pack, and forgets what that took.
@@ -25,11 +26,16 @@ func (w *seasonShow) holds() {
 
 func (w *seasonShow) bindAll(episodes int) (map[int]Filled, error) {
 	w.Helper()
+	return w.bind(fixtureHash, episodes)
+}
+
+func (w *seasonShow) bind(hash string, episodes int) (map[int]Filled, error) {
+	w.Helper()
 	var ids []int64
 	for ep := 1; ep <= episodes; ep++ {
 		ids = append(ids, w.of(ep).ID)
 	}
-	got, err := w.BindEpisodes(w.Context(), w.show.ID, fixtureHash, ids)
+	got, err := w.BindEpisodes(w.Context(), w.show.ID, hash, ids)
 	out := map[int]Filled{}
 	for i, id := range ids {
 		out[i+1] = got[id]
@@ -48,7 +54,7 @@ func count(got map[int]Filled, want Filled) (n int) {
 
 // A pack fills every episode with its own file, and its files are read once.
 func TestBindEpisodes(t *testing.T) {
-	for _, episodes := range []int{24, 70} {
+	for _, episodes := range []int{24, keep.BindMost} {
 		t.Run(fmt.Sprint(episodes), func(t *testing.T) {
 			w := newSeasonShow(t, episodes, episodes)
 			w.holds()
@@ -93,7 +99,10 @@ func TestBindEpisodesEach(t *testing.T) {
 				w.files = append(w.files, file(fmt.Sprintf("Harbour.Lights.S01E%02d.mkv", ep+6)))
 			}
 		}},
-		{name: "a name that does not say it", setup: func(w *seasonShow) { w.files[3] = file("04. Fourth.mkv") }, want: map[int]Filled{4: FilledAbsent}},
+		{name: "a name that says the number alone", setup: func(w *seasonShow) { w.files[3] = file("04. Fourth.mkv") }, want: map[int]Filled{}},
+		{name: "blocked for one while the files are read", setup: func(w *seasonShow) {
+			w.Bars = func(key core.RatingKey, _ core.Release) bool { return key == core.EpisodeKey(2, 1, 4) }
+		}, want: map[int]Filled{4: FilledSkipped}},
 		{name: "refused for one by its rules", setup: func(w *seasonShow) {
 			rank := w.RankHeld
 			w.RankHeld = func(ctx context.Context, title *core.Title, profile string, held []core.Release) ([]core.Release, error) {
@@ -124,6 +133,16 @@ func TestBindEpisodesEach(t *testing.T) {
 		{name: "being removed", setup: func(w *seasonShow) {
 			w.RemovalStarted = func(context.Context, string, string, string) (bool, error) { return true, nil }
 		}, all: FilledUnclear},
+		{name: "its files not known yet", setup: unread(debrid.ErrFilesIncomplete), all: FilledUnclear},
+		{name: "dead", setup: func(w *seasonShow) {
+			check(w.T, w.Vault.MarkHealth(w.Context(), vault.TorrentKey(fixtureHash), vault.HealthDead))
+		}, all: FilledUseless},
+		{name: "one episode by its name", setup: func(w *seasonShow) {
+			must(dbOf(w.Store).ExecContext(w.Context(), `UPDATE keep_holds SET name='Signal.S01E02.1080p'`))
+		}, all: FilledUseless},
+		{name: "picked by hand for its one title", setup: func(w *seasonShow) {
+			must(dbOf(w.Store).ExecContext(w.Context(), `UPDATE keep_bindings SET bound_by='pick' WHERE hold_id IS NOT NULL`))
+		}, all: FilledSkipped},
 		{name: "not held any more", setup: func(w *seasonShow) {
 			must(dbOf(w.Store).ExecContext(w.Context(), `UPDATE keep_routes SET status='gone'`))
 		}, all: FilledUnclear},
@@ -177,6 +196,41 @@ func TestBindEpisodesOnTwoAccounts(t *testing.T) {
 	}
 	if n := w.ready(); n != 6 {
 		t.Errorf("%d ready", n)
+	}
+}
+
+// What one account's item lacks is not absent while nobody knows the files of
+// another's, and the providers of one account are the same item.
+func TestBindEpisodesPartly(t *testing.T) {
+	w := newSeasonShow(t, 6, 6)
+	second := w.has("two", func(context.Context) ([]debrid.KeepFile, error) { return w.files, nil })
+	second.Items = w.account.Items
+	w.more = []debrid.KeepInventory{second}
+	w.holds()
+	w.account = w.has("one", func(context.Context) ([]debrid.KeepFile, error) { return w.files[:4], nil })
+	w.more[0].Files = func(context.Context, string, string) ([]debrid.KeepFile, error) {
+		return nil, debrid.ErrFilesIncomplete
+	}
+	got, err := w.bindAll(6)
+	if err != nil || count(got, FilledBound) != 3 || got[5] != FilledUnclear || got[6] != FilledUnclear {
+		t.Fatal(got, err)
+	}
+
+	w = newSeasonShow(t, 6, 6)
+	w.holds()
+	alias := w.account
+	alias.ProviderID = "alias"
+	w.more, w.account = []debrid.KeepInventory{w.account}, alias
+	if got, err := w.bindAll(6); err != nil || count(got, FilledBound) != 5 {
+		t.Fatal("under an alias:", got, err)
+	}
+}
+
+func TestBindEpisodesTooMany(t *testing.T) {
+	w := newSeasonShow(t, keep.BindMost+1, 2)
+	w.holds()
+	if got, err := w.bindAll(keep.BindMost + 1); err == nil || count(got, FilledBound) != 0 || len(w.asked) != 0 {
+		t.Fatal(got, err)
 	}
 }
 

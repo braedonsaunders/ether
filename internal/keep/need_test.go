@@ -19,7 +19,8 @@ var needOf = map[JobOutcome]Need{JobExhausted: NeedNothingAdded, JobWaitedTooLon
 
 // wantNeed recomputes a binding's warning from all of its keep's jobs
 // (oldest first) without the selection query: the one active job, else the
-// newest; then the binding's revision; then the warning outcomes.
+// newest, which warns nobody if it is a season's; then the binding's revision;
+// then the warning outcomes.
 func wantNeed(jobs []Job, title core.RatingKey, revision int64) JobOutcome {
 	var pick *Job
 	for i := range jobs {
@@ -31,7 +32,7 @@ func wantNeed(jobs []Job, title core.RatingKey, revision int64) JobOutcome {
 			break
 		}
 	}
-	if pick == nil || pick.BindingRevision != revision || needOf[pick.Outcome] == NoNeed {
+	if pick == nil || pick.Kind == JobSeason || pick.BindingRevision != revision || needOf[pick.Outcome] == NoNeed {
 		return JobNone
 	}
 	if s := pick.Status; s == JobQueued || s == JobRunning || s == JobParked || s == JobFailed {

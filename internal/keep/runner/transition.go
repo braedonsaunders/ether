@@ -111,6 +111,10 @@ type event struct {
 	current bool
 	result  Result
 	jitter  float64 // [0,1)
+	// Of a season's job: it has an add open once this is stored, and the
+	// selection stop that ended the one a settlement closed.
+	adding  bool
+	endedBy string
 }
 
 // transition returns the replacement for this same job, or false if the
@@ -196,7 +200,8 @@ func Continuation(r Result) func(keep.Job, keep.Settled, time.Time) (keep.Job, e
 				until = now
 			}
 		}
-		next, ok := transition(j, event{action: settle, node: j.OwnerNode, now: now, current: s.Current, result: r})
+		next, ok := transition(j, event{action: settle, node: j.OwnerNode, now: now, current: s.Current, result: r, endedBy: s.EndedBy,
+			adding: s.Decision.Action != keep.DispatchBind && s.Decision.Action != keep.DispatchClose && s.Decision.Action != keep.DispatchRelease})
 		if !ok {
 			return keep.Job{}, keep.ErrStale
 		}
@@ -322,13 +327,11 @@ func resolve(j keep.Job, e event) keep.Job {
 		j.Status, j.Outcome = keep.JobFailed, keep.JobExhausted
 		j.RetryAt, j.WaitUntil, j.WaitingSince, j.Park = time.Time{}, time.Time{}, time.Time{}, ""
 	}
-	if season && seasonEnds(j, r, wasDownloading, e.now) {
-		// An outcome that warns nobody, on an older server neither.
-		j.Status, j.Outcome, j.Reason = keep.JobFailed, keep.JobNoRelease, ""
-		j.RetryAt, j.WaitUntil, j.WaitingSince, j.Park = time.Time{}, time.Time{}, time.Time{}, ""
-		j.SetAccountWait("", "", e.now, time.Time{})
-		j.SetSelectionStop("")
-		return j
+	if season {
+		if what, until, over := seasonEnd(j, e); over {
+			j.EndSeason(what, until)
+			return j
+		}
 	}
 	j.StopSelection(r.SelectionStop, r.StopUntil)
 	j.SetAccountWait(r.WaitProviderID, r.WaitAccountFP, e.now, r.ReleaseDate)
@@ -340,24 +343,38 @@ func resolve(j keep.Job, e event) keep.Job {
 	if picked && (j.Status == keep.JobParked || j.Status == keep.JobFailed) {
 		j.Reason = keep.ReasonPicked
 	}
+	if last := j.CreatedAt.Add(keep.SeasonWait); season && !e.adding && j.Status == keep.JobParked && (j.WaitUntil.After(last) || j.RetryAt.After(last)) {
+		// It is looked at once more then, whatever it waits for, and ends.
+		j.Park, j.WaitUntil = "", last
+		if j.RetryAt.After(last) {
+			j.RetryAt = last
+		}
+	}
 	return j
 }
 
-// seasonEnds reports whether a season's job is over: its release cannot be had
-// now, whether by its rules, by every account that could take it or by what
-// became of its add, or its title cannot use it. Whatever only has to be waited
-// for, an account or a download, ends nothing.
-func seasonEnds(j keep.Job, r Result, downloading bool, now time.Time) bool {
-	switch r.Verdict {
-	case Matched:
-		return false
-	case NoRelease, Refused, Exhausted, AwaitingAdd:
-		return true
-	case Unreleased, Renumbered:
-		return !downloading
+// seasonEnd is the one rule for how a season's job ends, what that is about and
+// until when. It goes on while an add of it is open. Without one it is over once
+// it has sent its release, whatever became of that, once the release cannot be
+// had or its title cannot use it, and SeasonWait after it was made.
+func seasonEnd(j keep.Job, e event) (what keep.SeasonEnd, until time.Time, over bool) {
+	r := e.result
+	if r.Verdict == Matched || e.adding {
+		return "", time.Time{}, false
 	}
-	p, _ := keep.ParsePick(j.ResumeRelease)
-	return pickSpent(j) || !keep.HeldUntil(j.Attempts, p.Release, p.Content, now).IsZero() || IsPermanent(r.Err) && r.SelectionStop == ""
+	last, _ := j.LastAttempt()
+	switch {
+	case j.Adds > 0:
+	case r.Verdict == Unreleased, r.Verdict == Renumbered, IsPermanent(r.Err) && r.SelectionStop == "":
+		return keep.EndNothing, time.Time{}, true
+	case r.Verdict == NoRelease, r.Verdict == Refused, r.Verdict == Exhausted, r.Verdict == AwaitingAdd, pickSpent(j), last.Holds(e.now):
+	case !e.now.Before(j.CreatedAt.Add(keep.SeasonWait)):
+		last = keep.Attempt{} // it has waited long enough
+	default:
+		return "", time.Time{}, false
+	}
+	what, until = keep.EndOf(last, e.endedBy, e.now)
+	return what, until, true
 }
 
 // pickSpent reports whether the exact release of job j has a spent attempt

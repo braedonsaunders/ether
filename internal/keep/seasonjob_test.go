@@ -1,6 +1,7 @@
 package keep
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"slices"
@@ -17,7 +18,7 @@ func (w *showWorld) season(j Job) Job {
 	if j.Status == JobRunning {
 		j.OwnerNode, j.LeaseUntil = "a", w.clock.db.Add(90*time.Second)
 	}
-	return must(w.s.AddJob(w.t.Context(), j))
+	return must(w.s.addJob(w.t.Context(), j))
 }
 
 func (w *showWorld) person() {
@@ -131,7 +132,7 @@ func TestSeasonJobTakenOver(t *testing.T) {
 		{"queued", Job{}, false, true},
 		{"running", Job{Status: JobRunning}, false, true},
 		{"waiting", Job{Status: JobParked, Outcome: JobWaiting, Reason: ReasonAccountUnreadable, WaitUntil: hour, WaitProviderID: "rd-1", WaitAccountFP: "acct", FlagAt: hour}, false, true},
-		{"running, its add sent", Job{Status: JobRunning}, true, true},
+		{"running, its add sent", Job{Status: JobRunning}, true, false},
 		{"downloading", Job{Status: JobRunning}, true, false},
 	} {
 		start := func(t *testing.T) (*showWorld, Job) {
@@ -161,8 +162,12 @@ func TestSeasonJobTakenOver(t *testing.T) {
 			if got.Kind != JobAdd || got.Batch == j.Batch || got.ResumeRelease != "" || got.Revision == j.Revision || len(activeJobs(t, w.s, w.find(j.TitleKey))) != 1 {
 				t.Fatalf("job %+v", got)
 			}
-			if tc.queued != (got.Status == JobQueued) || tc.queued && (got.OwnerNode != "" || !got.WaitUntil.IsZero()) || !tc.queued && (got.Status != j.Status || got.Outcome != j.Outcome || !got.WaitUntil.Equal(j.WaitUntil)) {
-				t.Fatalf("job %+v", got)
+			until := j.WaitUntil
+			if j.Status == JobRunning && tc.open { // its answer is lost: the reading of the add comes first
+				until = must(w.s.TitleDispatches(ctx, j.KeepID, j.TitleKey))[0].ReadAt
+			}
+			if tc.queued != (got.Status == JobQueued) || got.OwnerNode != "" || tc.queued && !got.WaitUntil.IsZero() || !tc.queued && (got.Status != JobParked || got.Outcome != JobDownloading || !got.WaitUntil.Equal(until)) {
+				t.Fatalf("job %+v, until %s", got, until)
 			}
 			if !tc.open && (got.Outcome != "" || got.Reason != "" || got.WaitAccountFP != "") {
 				t.Fatalf("it still waits: %+v", got)
@@ -179,6 +184,23 @@ func TestSeasonJobTakenOver(t *testing.T) {
 			w.stop()
 			if ok := must(w.s.permitted(ctx, got)); !ok {
 				t.Error("not permitted for the person")
+			}
+		})
+		t.Run("press of somebody else, "+tc.name, func(t *testing.T) {
+			w, j := start(t)
+			ctx := t.Context()
+			w.person()
+			woken := 0
+			defer w.s.OnChange(func(context.Context) { woken++ })()
+			must(wishes(w.s).Keep(ctx, actor(1, "sources.manage"), j.TitleKey))
+			if got := must(w.s.Job(ctx, j.ID)); got.Kind != JobAdd || woken == 0 || len(must(w.s.Reasons(ctx, j.KeepID))) != 3 {
+				t.Fatalf("job %+v, woken %d", got, woken)
+			}
+			// It is theirs now: one more has nothing to take over.
+			before := must(w.s.Job(ctx, j.ID)).Revision
+			must(wishes(w.s).Keep(ctx, actor(3, "sources.manage"), j.TitleKey))
+			if got := must(w.s.Job(ctx, j.ID)); got.Revision != before {
+				t.Errorf("taken over again: %+v", got)
 			}
 		})
 		for _, door := range []string{"search", "pick"} {
@@ -223,67 +245,184 @@ func TestSeasonJobTakenOver(t *testing.T) {
 	}
 }
 
-// What an ended job says of its release, and that none warns anybody, one
-// closed by a server that does not know the kind neither.
-func TestSeasonJobEnded(t *testing.T) {
-	until := testEpoch.Add(5 * time.Hour)
+// What an end is about, by what became of the release, and that no end and no
+// wait of such a job warns anybody.
+func TestSeasonJobEnds(t *testing.T) {
+	at := testEpoch
+	week, hours := at.Add(ExcludedFor), at.Add(HeldFor)
 	for _, tc := range []struct {
 		name  string
-		job   Job
-		tried bool
+		last  Attempt
+		stop  string
+		want  SeasonEnd
 		until time.Time
 	}{
-		{"queued", Job{}, false, time.Time{}},
-		{"bound", Job{Status: JobDone}, false, time.Time{}},
-		{"refused", Job{Status: JobFailed, Outcome: JobNoRelease, Attempts: []Attempt{{ReleaseID: "pack", Content: hashA, Outcome: "refused"}}}, true, time.Time{}},
-		{"passed over", Job{Status: JobFailed, Outcome: JobNoRelease, Attempts: []Attempt{HeldNote("pack", hashA, until)}}, true, until},
-		{"excluded nowhere, but its episode is not out", Job{Status: JobFailed, Outcome: JobNoRelease, Attempts: []Attempt{{ReleaseID: "pack", Content: hashA, Outcome: "not-held"}}}, false, time.Time{}},
-		{"cancelled before anything was sent", Job{Status: JobCancelled}, false, time.Time{}},
-		{"cancelled later", Job{Status: JobCancelled, Adds: 1, Attempts: []Attempt{{ReleaseID: "pack", Content: hashA, Outcome: "sent"}}}, true, time.Time{}},
-		{"cancelled while the account was full", Job{Status: JobCancelled, Adds: 1, Attempts: []Attempt{{ReleaseID: "pack", Content: hashA, Outcome: "account-full"}}}, false, time.Time{}},
+		{name: "refused", last: Attempt{Outcome: "refused"}, want: EndRelease},
+		{name: "never arrived", last: Attempt{Outcome: "not-arrived"}, want: EndRelease},
+		{name: "failed", last: Attempt{Outcome: "failed"}, want: EndRelease},
+		{name: "failed on an account", last: Attempt{Outcome: "failed", Account: "acct"}, want: EndAccount, until: week},
+		{name: "stood still on an account", last: Attempt{Outcome: "stalled", Account: "acct"}, want: EndAccount, until: week},
+		{name: "its files refused", last: Attempt{Outcome: "failed"}, stop: StopBlocked, want: EndRelease},
+		{name: "every selection used", last: Attempt{Outcome: "failed"}, stop: StopSelectionsSpent, want: EndRelease},
+		{name: "downloads are off", last: Attempt{Outcome: "failed"}, stop: StopDownloadOff, want: EndAccount, until: hours},
+		{name: "another installation's", last: Attempt{Outcome: "failed"}, stop: StopInstallation, want: EndAccount, until: hours},
+		{name: "a trial nobody can repeat", last: Attempt{Outcome: "unselected"}, want: EndAccount, until: hours},
+		{name: "the answer lost", last: Attempt{Outcome: "unconfirmed-miss"}, want: EndAccount, until: hours},
+		{name: "the account full", last: Attempt{Outcome: "account-full"}, want: EndAccount, until: hours},
+		{name: "the account gone", last: Attempt{Outcome: "no-account"}, want: EndAccount, until: hours},
+		{name: "passed over", last: HeldNote("pack", hashA, at.Add(time.Hour)), want: EndAccount, until: at.Add(time.Hour)},
+		{name: "nothing known", want: EndAccount, until: hours},
+		{name: "does not fit", last: Attempt{Outcome: AttemptUnfit}, want: EndEpisode},
+		{name: "the wrong file", last: Attempt{Outcome: WrongFile}, want: EndEpisode},
+		{name: "no file for it", last: Attempt{Outcome: AttemptNoFile}, want: EndHeld},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got, until := EndOf(tc.last, tc.stop, at); got != tc.want || !until.Equal(tc.until) {
+				t.Errorf("%q until %s", got, until)
+			}
+		})
+	}
+
+	w := newShowWorld(t, Policy{All: true}, 1)
+	ctx := t.Context()
+	w.pass(20)
+	quiet := func(what string) {
+		t.Helper()
+		if warned, _ := must3(w.s.Attention(ctx)); warned {
+			t.Errorf("%s: it warns", what)
+		}
+		checkNeeds(t, w.s)
+	}
+	says := func(j Job, want SeasonEnd, until time.Time) {
+		t.Helper()
+		if got, at := j.SeasonEnd(); got != want || !at.Equal(until) {
+			t.Errorf("%q until %s, want %q", got, at, want)
+		}
+	}
+	j := w.season(Job{})
+	for _, outcome := range []JobOutcome{JobWaiting, JobWaitedTooLong, JobSelectionStopped, JobAddsOff, JobExhausted} {
+		j.Status, j.Outcome, j.WaitUntil = JobParked, outcome, at.Add(time.Hour)
+		j = must(w.s.UpdateJob(ctx, j))
+		quiet(string(outcome))
+	}
+	says(j, EndNothing, time.Time{})
+	j.EndSeason(EndAccount, hours)
+	j = must(w.s.UpdateJob(ctx, j))
+	quiet("ended")
+	says(j, EndAccount, hours)
+	if j.Status != JobFailed || !SamePick(j.ResumeRelease, offered.Encode()) {
+		t.Errorf("%+v", j)
+	}
+
+	// An older server closes one, and stores the warning by its own rule; the
+	// next leader corrects it.
+	j = w.season(Job{})
+	if closed := must(w.s.CloseInvalid(ctx, j.ID, j.Revision)); !closed {
+		t.Fatal("not closed")
+	}
+	w.exec(`UPDATE keep_bindings SET job_need='exhausted' WHERE keep_id=?`, j.KeepID)
+	for cursor, done := "", false; !done; {
+		var err error
+		cursor, done, err = w.s.CheckNeeds(ctx, cursor)
+		check(t, err)
+	}
+	quiet("closed by an older server")
+	says(must(w.s.Job(ctx, j.ID)), EndNothing, time.Time{})
+}
+
+// A season's job is made for the vacancy its season saw, and for nothing that
+// came after it.
+func TestStartSeasonJob(t *testing.T) {
+	off := false
+	start := func(w *showWorld, v Vacancy) (Job, error) {
+		return w.s.StartSeasonJob(w.t.Context(), v, "batch", offered)
+	}
+	for _, tc := range []struct {
+		name    string
+		change  func(w *showWorld)
+		started bool
+	}{
+		{"nothing", func(*showWorld) {}, true},
+		{"a search that found nothing", func(w *showWorld) {
+			must(w.s.AddJob(w.t.Context(), Job{KeepID: w.find(sxe(1, 1)).ID, Kind: JobAdd, Status: JobFailed, Outcome: JobExhausted}))
+		}, true},
+		{"a copy", func(w *showWorld) { w.hold(sxe(1, 1)) }, false},
+		{"a job", func(w *showWorld) { must(w.s.AddJob(w.t.Context(), Job{KeepID: w.find(sxe(1, 1)).ID, Kind: JobAdd})) }, false},
+		{"a pick that failed", func(w *showWorld) {
+			must(w.s.AddJob(w.t.Context(), Job{KeepID: w.find(sxe(1, 1)).ID, Kind: JobRetry, Status: JobFailed, Reason: ReasonPicked, ResumeRelease: offered.Encode()}))
+		}, false},
+		{"a copy that went again", func(w *showWorld) {
+			w.hold(sxe(1, 1))
+			w.exec(`UPDATE keep_bindings SET hold_id=NULL,ever_held=0,revision=revision+1 WHERE title_key=?`, sxe(1, 1))
+		}, false},
+		{"other settings", func(w *showWorld) { must(w.s.Update(w.t.Context(), w.find(sxe(1, 1)))) }, false},
+		{"let go", func(w *showWorld) {
+			must(w.s.RemoveReason(w.t.Context(), w.find(sxe(1, 1)).ID, showReason(w.show.ID)))
+		}, false},
+		{"the show does nothing by itself", func(w *showWorld) { w.change(ShowEdit{Auto: &off}) }, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			w := newShowWorld(t, Policy{All: true}, 1)
 			w.pass(20)
-			j := w.season(tc.job)
-			if tried, at := TriedRelease(j); tried != tc.tried || !at.Equal(tc.until) {
-				t.Errorf("tried %t until %s", tried, at)
+			id := w.find(sxe(1, 1)).ID
+			v := must(w.s.Vacancies(t.Context(), []int64{id}))[id]
+			tc.change(w)
+			j, err := start(w, v)
+			if tc.started {
+				if check(t, err); j.Kind != JobSeason || j.Status != JobQueued || j.Batch != "batch" || w.s.AddStatus().Presses != 0 && tc.name == "nothing" {
+					t.Errorf("job %+v", j)
+				}
+				if _, err := start(w, v); !errors.Is(err, ErrStale) {
+					t.Errorf("a second one: %v", err)
+				}
+			} else if !errors.Is(err, ErrStale) {
+				t.Errorf("%+v, %v", j, err)
 			}
-			if warned, _ := must3(w.s.Attention(t.Context())); warned {
-				t.Error("it warns")
-			}
-			checkNeeds(t, w.s)
 		})
 	}
-	t.Run("closed by an older server", func(t *testing.T) {
+	w := newShowWorld(t, Policy{All: true}, 1)
+	w.pass(20)
+	id := w.find(sxe(1, 1)).ID
+	v := must(w.s.Vacancies(t.Context(), []int64{id}))[id]
+	for _, p := range []Pick{{}, {Version: 1, Source: "ix", Release: "pack"}} {
+		if _, err := w.s.StartSeasonJob(t.Context(), v, "", p); !errors.Is(err, ErrInvalidJob) {
+			t.Errorf("%+v: %v", p, err)
+		}
+	}
+	if _, err := w.s.AddJob(t.Context(), Job{KeepID: id, Kind: JobSeason, ResumeRelease: offered.Encode()}); !errors.Is(err, ErrInvalidJob) {
+		t.Errorf("made without its vacancy: %v", err)
+	}
+}
+
+// It sends once, whatever became of that, and its files are selected only while
+// it is at work.
+func TestSeasonJobSendsOnce(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		job  Job
+		open bool
+		err  error
+	}{
+		{"sent before", Job{Status: JobRunning, Adds: 1}, false, ErrSendsSpent},
+		{"being sent elsewhere", Job{Status: JobRunning}, true, ErrSendsSpent},
+	} {
 		w := newShowWorld(t, Policy{All: true}, 1)
-		ctx := t.Context()
 		w.pass(20)
-		j := w.season(Job{})
-		if closed := must(w.s.CloseInvalid(ctx, j.ID, j.Revision)); !closed {
-			t.Fatal("not closed")
+		j := w.season(tc.job)
+		if tc.open {
+			must(w.s.BeginDispatch(t.Context(), dispatchFor(j, "acct", hashA)))
 		}
-		// It stores the warning by its own rule; the next leader corrects it.
-		w.exec(`UPDATE keep_bindings SET job_need='exhausted' WHERE keep_id=?`, j.KeepID)
-		for cursor, done := "", false; !done; {
-			var err error
-			cursor, done, err = w.s.CheckNeeds(ctx, cursor)
-			check(t, err)
+		if _, err := w.s.BeginDispatch(t.Context(), dispatchFor(j, "other", hashA)); !errors.Is(err, tc.err) {
+			t.Errorf("%s: %v", tc.name, err)
 		}
-		if warned, _ := must3(w.s.Attention(ctx)); warned {
-			t.Error("it warns")
-		}
-		if tried, _ := TriedRelease(must(w.s.Job(ctx, j.ID))); tried {
-			t.Error("a failure of the release")
-		}
-	})
-	t.Run("without a release", func(t *testing.T) {
+	}
+	for _, change := range []string{`UPDATE keep_jobs SET status='cancelled',due_at=NULL`, `DELETE FROM keep_jobs`} {
 		w := newShowWorld(t, Policy{All: true}, 1)
 		w.pass(20)
-		for _, raw := range []string{"", "{}", Pick{Version: 1, Source: "ix", Release: "pack"}.Encode()} {
-			if _, err := w.s.AddJob(t.Context(), Job{KeepID: w.find(sxe(1, 1)).ID, Kind: JobSeason, ResumeRelease: raw}); !errors.Is(err, ErrInvalidJob) {
-				t.Errorf("%q: %v", raw, err)
-			}
+		d := must(w.s.BeginDispatch(t.Context(), dispatchFor(w.season(Job{Status: JobRunning}), "acct", hashA)))
+		w.exec(change)
+		if _, err := w.s.BindSelection(t.Context(), d.ID, "T1", []string{"1"}); !errors.Is(err, ErrStale) {
+			t.Errorf("%s: %v", change, err)
 		}
-	})
+	}
 }

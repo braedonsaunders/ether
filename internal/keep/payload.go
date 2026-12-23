@@ -38,13 +38,22 @@ func (b Binding) CoveredBy(rec *vault.Record, key vault.Key) bool {
 // VerifyTorrent reads outside the publishing transaction. A missing
 // frame leaves no evidence, even if the index row survived a restore.
 func (b *Binding) VerifyTorrent(ctx context.Context, v vault.Store, key vault.Key) bool {
-	b.proof = nil
+	return VerifyTorrent(ctx, v, key, b)
+}
+
+// VerifyTorrent is Binding.VerifyTorrent for files of one record, which it
+// reads once. All of them have to be in it.
+func VerifyTorrent(ctx context.Context, v vault.Store, key vault.Key, bs ...*Binding) bool {
 	rec, crc, err := vault.ReadTorrentFrame(ctx, v, key)
-	if err != nil || !b.CoveredBy(rec, key) {
-		return false
+	all := err == nil
+	for _, b := range bs {
+		if b.proof = nil; all && b.CoveredBy(rec, key) {
+			b.proof = &torrentProof{string(key), b.FilePath, b.FileSize, crc}
+		} else {
+			all = false
+		}
 	}
-	b.proof = &torrentProof{string(key), b.FilePath, b.FileSize, crc}
-	return true
+	return all
 }
 
 // CarryProofs keeps the bindings on torrent record key proven when the

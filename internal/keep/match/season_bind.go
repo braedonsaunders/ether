@@ -3,6 +3,7 @@ package match
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -16,17 +17,20 @@ type Filled string
 
 const (
 	FilledBound   Filled = "bound"
-	FilledAbsent  Filled = "absent"  // no selected file of the torrent is this episode's by its name
+	FilledAbsent  Filled = "absent"  // every item was read, and none has a file for it
 	FilledUnclear Filled = "unclear" // nobody can tell now: an item, a record or a fact could not be read
 	FilledSkipped Filled = "skipped" // it may not have the torrent, or nothing may be bound to it (now)
+	FilledUseless Filled = "useless" // the torrent is dead, has one episode only, or numbers the show as it was before: for nobody, and for good
 )
 
-// BindEpisodes binds episodes of a kept show (its keep, and theirs) to the
-// torrent content, which another of its episodes holds: each to its own file, by
-// the choice and the proofs an episode's job goes by (heldCopy). It searches for
-// nothing and lists no account, and reads each item once for all of them. After
-// an error the answers are as far as it came; it can be called again.
+// BindEpisodes binds episodes of a kept show (its keep, and theirs), keep.BindMost
+// at most, to the torrent content, which Keep holds: for another of them, or for
+// none yet, after the job that got it found no file for its own. Each gets its
+// own file, by the proof the season's job goes by (anotherShow). It searches for
+// nothing and lists no account, reads each item once and binds all in one
+// transaction. After an error nothing is bound; it can be called again.
 func (s Sources) BindEpisodes(ctx context.Context, show int64, content string, keeps []int64) (map[int64]Filled, error) {
+	keeps = slices.Compact(slices.Sorted(slices.Values(keeps)))
 	out := map[int64]Filled{}
 	for _, id := range keeps {
 		out[id] = FilledSkipped
@@ -34,6 +38,9 @@ func (s Sources) BindEpisodes(ctx context.Context, show int64, content string, k
 	p := s.newPass()
 	if p.invalid || p.RankHeld == nil || p.Episodes == nil {
 		return out, errors.New("keep: incomplete matcher sources")
+	}
+	if len(keeps) > keep.BindMost {
+		return out, fmt.Errorf("keep: more than %d episodes at once", keep.BindMost)
 	}
 	if core.ExplicitPlay(ctx) {
 		return out, core.ErrSourceUnavailable
@@ -48,11 +55,16 @@ func (s Sources) BindEpisodes(ctx context.Context, show int64, content string, k
 	if err != nil || len(vacant) == 0 {
 		return out, err
 	}
-	held, err := p.heldBy(ctx, kept.TitleKey)
+	held, loose, not, err := p.heldPack(ctx, kept.TitleKey, content)
 	if err != nil {
 		return out, err
 	}
-	i := slices.IndexFunc(held, func(r core.Release) bool { return r.TorrentInfoHash() == content })
+	if not != "" {
+		for id := range vacant {
+			out[id] = not
+		}
+		return out, nil
+	}
 	now, err := p.Store.DatabaseTime(ctx)
 	if err != nil {
 		return out, err
@@ -64,13 +76,9 @@ func (s Sources) BindEpisodes(ctx context.Context, show int64, content string, k
 		row     core.Release
 	}
 	var open []want
-	for _, id := range slices.Compact(slices.Sorted(slices.Values(keeps))) {
+	for _, id := range keeps {
 		v, ok := vacant[id]
 		if !ok {
-			continue
-		}
-		if i < 0 {
-			out[id] = FilledUnclear // it is not held any more, or its names say nothing
 			continue
 		}
 		t, untitled := p.title(ctx, v.TitleKey)
@@ -86,7 +94,7 @@ func (s Sources) BindEpisodes(ctx context.Context, show int64, content string, k
 		if t.IsFutureRelease(now) || v.About.Other(keep.StoryOf(t)) {
 			continue
 		}
-		rows, err := p.RankHeld(ctx, t, v.Profile, held[i:i+1])
+		rows, err := p.RankHeld(ctx, t, v.Profile, []core.Release{held})
 		if err != nil {
 			out[id] = FilledUnclear
 		} else if len(rows) > 0 {
@@ -102,17 +110,21 @@ func (s Sources) BindEpisodes(ctx context.Context, show int64, content string, k
 	type found struct {
 		want
 		decision
-		files []debrid.KeepFile
 	}
-	var with []found
+	type taken struct {
+		heldItem
+		with []*found
+	}
+	var items []taken
 	read, there := false, map[int64]bool{}
-	unread := p.heldItems(debrid.WithKeepRequests(ctx, maxDetails), held[i], func(it heldItem) func() bool {
+	partly, unread := p.heldItems(debrid.WithKeepRequests(ctx, maxDetails), held, func(it heldItem) func() bool {
 		read = true
-		var here []found
+		var here []*found
 		var rest []want
 		for _, w := range open {
-			if d, ok := it.fileFor(w.title, w.row, now, keep.Marked{}); ok {
-				here, there[w.vacancy.KeepID] = append(here, found{w, d, it.files}), true
+			f := &found{want: w}
+			if f.addItem(w.title, w.row, it.on, it.id, it.files, now, keep.Marked{}) && !anotherShow(f.binding.FilePath, w.title, w.row, it.files) {
+				here, there[w.vacancy.KeepID] = append(here, f), true
 			} else {
 				rest = append(rest, w)
 			}
@@ -121,52 +133,116 @@ func (s Sources) BindEpisodes(ctx context.Context, show int64, content string, k
 			return nil
 		}
 		return func() bool {
-			with, open = append(with, here...), rest
+			items, open = append(items, taken{it, here}), rest
 			return len(open) == 0
 		}
 	})
 	for _, w := range open {
-		if out[w.vacancy.KeepID] = FilledUnclear; read && unread == nil && !there[w.vacancy.KeepID] {
+		if out[w.vacancy.KeepID] = FilledUnclear; read && !partly && unread == nil && !there[w.vacancy.KeepID] {
 			out[w.vacancy.KeepID] = FilledAbsent
 		}
 	}
-	// The record has to stay until the bindings name it.
-	defer vault.Hold(p.Vault, string(vault.TorrentKey(content)))()
-	described := with[:0]
-	for _, f := range with {
-		out[f.vacancy.KeepID] = FilledUnclear
-		if p.describe(ctx, &f.decision, f.row, f.files, now) == nil {
-			described = append(described, f)
-		}
+	// The record has to stay until the bindings name it. It is described once for
+	// each item, and read again once for all the files it has to have.
+	key := vault.TorrentKey(content)
+	defer vault.Hold(p.Vault, string(key))()
+	rec, err := p.Vault.Get(ctx, key)
+	if err != nil {
+		rec = nil // describe writes it anew, or says why not
 	}
 	var fills []keep.Fill
-	var checks []func() error
-	for _, f := range described {
-		if !p.verified(ctx, &f.decision) {
+	var files []*keep.Binding
+	var record decision
+	for _, it := range items {
+		for _, f := range it.with {
+			out[f.vacancy.KeepID] = FilledUnclear
+		}
+		// One the record does not list, if there is one: it lists all then.
+		f := it.with[max(0, slices.IndexFunc(it.with, func(f *found) bool { return !f.binding.CoveredBy(rec, key) }))]
+		d := decision{binding: f.binding}
+		err := p.describe(ctx, &d, held, it.files, now)
+		if errors.Is(err, vault.ErrDead) {
+			for id, was := range out {
+				if was == FilledUnclear || was == FilledAbsent {
+					out[id] = FilledUseless
+				}
+			}
+			return out, nil
+		}
+		if err != nil {
 			continue
 		}
-		f.binding.ReleaseID = f.hold.ReleaseID
-		fills = append(fills, keep.Fill{Vacancy: f.vacancy, Binding: f.binding, Route: f.routes[0]})
-		checks = append(checks, f.publicationCheck(p.accounts))
+		record = d
+		for _, f := range it.with {
+			f.binding.ReleaseID = f.row.ID
+			title, row := f.title.Key, f.row
+			fills = append(fills, keep.Fill{Vacancy: f.vacancy, Binding: f.binding, Route: f.routes[0],
+				Allowed: func() bool { return p.Bars == nil || !p.Bars(title, row) }})
+		}
+	}
+	for i := range fills {
+		files = append(files, &fills[i].Binding)
 	}
 	if err := ctx.Err(); err != nil || len(fills) == 0 {
 		return out, err
 	}
-	bound, err := p.Store.BindHeld(ctx, show, content, fills, func() error {
-		for _, check := range checks {
-			if err := check(); err != nil {
-				return err
+	if !keep.VerifyTorrent(ctx, p.Vault, key, files...) || !p.privacyHolds(ctx, record) {
+		return out, nil
+	}
+	if loose {
+		// Nothing else keeps the items from being removed.
+		for _, it := range items {
+			if started, err := p.RemovalStarted(ctx, it.on.CredentialFP, it.id, content); err != nil || started {
+				return out, err
 			}
 		}
-		return nil
-	})
-	if err == nil {
-		for _, f := range fills {
-			out[f.KeepID] = FilledSkipped // it changed meanwhile
-		}
+	}
+	bound, err := p.Store.BindHeld(ctx, show, content, loose, fills, record.publicationCheck(p.accounts))
+	if err != nil {
+		return out, err
+	}
+	for _, f := range fills {
+		out[f.KeepID] = FilledSkipped // it changed meanwhile
 	}
 	for _, id := range bound {
 		out[id] = FilledBound
 	}
-	return out, err
+	return out, nil
+}
+
+// heldPack is the torrent content as Keep holds it, or why none of the show's
+// episodes gets a file of it. loose: no title is bound to it.
+func (p *pass) heldPack(ctx context.Context, show core.RatingKey, content string) (r core.Release, loose bool, not Filled, err error) {
+	h, bound, loose, err := p.Store.TorrentHold(ctx, content)
+	if errors.Is(err, keep.ErrNotFound) || err == nil && h.VaultKey == "" {
+		return r, loose, FilledUnclear, nil
+	}
+	if err != nil {
+		return r, loose, "", err
+	}
+	if !bound && !loose {
+		return r, loose, FilledSkipped, nil // picked by hand, for its title alone
+	}
+	if !severalEpisodes(h.Name) {
+		return r, loose, FilledUseless, nil
+	}
+	episodes, err := p.Episodes(ctx, show)
+	if err != nil {
+		return r, loose, "", err
+	}
+	otherwise, err := p.numberedOtherwise(ctx, episodes)
+	if err != nil {
+		return r, loose, "", err
+	}
+	if otherwise[h.VaultKey] {
+		return r, loose, FilledUseless, nil
+	}
+	r, err = p.recorded(ctx, h)
+	switch {
+	case errors.Is(err, vault.ErrNotFound):
+		return r, loose, FilledUnclear, nil
+	case errors.Is(err, vault.ErrDead):
+		return r, loose, FilledUseless, nil
+	}
+	return r, loose, "", err
 }

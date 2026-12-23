@@ -244,14 +244,15 @@ func (s *Store) BeginDispatch(ctx context.Context, d Dispatch) (Dispatch, error)
 		if j.Status != JobRunning || j.OwnerNode != d.Node || ms(j.LeaseUntil) <= ms(at) || j.KeepRevision != settings || j.BindingRevision != binding {
 			return ErrStale
 		}
-		if ok, err := st.permitted(ctx, j); err != nil || !ok {
-			return cmp.Or(err, ErrStale)
-		}
 		var reserved int
 		if err := tx.QueryRowContext(ctx, reservedSQL, j.ID).Scan(&reserved); err != nil {
 			return err
 		}
-		if j.Adds+reserved >= MaxAdds {
+		most := MaxAdds
+		if j.Kind == JobSeason {
+			most = 1 // whatever becomes of it, the season decides what is next
+		}
+		if j.Adds+reserved >= most {
 			return ErrSendsSpent
 		}
 		open, err := st.TitleDispatches(ctx, j.KeepID, j.TitleKey)
@@ -290,6 +291,11 @@ VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'[]',0,?,?,?) ON CO
 		}
 		if ms(j.LeaseUntil) <= ms(at) {
 			return ErrStale
+		}
+		// Asked last, for the same reason: a show can have been stopped or
+		// edited meanwhile, and nothing here locks it.
+		if ok, err := st.permitted(ctx, j); err != nil || !ok {
+			return cmp.Or(err, ErrStale)
 		}
 		// Asked once the row is this add's own: another add of the torrent
 		// on this account has ended by now, and said how.
@@ -334,8 +340,7 @@ func dispatchLeader(ctx context.Context, tx *sql.Tx, pool *sql.DB, node string, 
 }
 
 // BindSelection records, by dispatch ID, the item a file selection is about
-// to go to and its exact file IDs. It does not depend on the title still
-// being kept. The item cannot change once recorded, a queued dispatch
+// to go to and its exact file IDs. The item cannot change once recorded, a queued dispatch
 // has no item to select on, and at most MaxSelections selections are
 // recorded across restarts. It is fenced as BeginDispatch is, by the
 // leadership of this view (AsLeader), not the epoch the row was begun
@@ -343,8 +348,8 @@ func dispatchLeader(ctx context.Context, tx *sql.Tx, pool *sql.DB, node string, 
 // the row is read after the leadership lock. The row's next reading moves,
 // never earlier, to DispatchReadAfter after the latest the selection can
 // leave (DispatchSendBound). Whether the job's lease and settings still
-// allow the selection is the caller's to check; that something may still be
-// done for the title is checked here (permitted).
+// allow the selection is the caller's to check; that the job is still at work
+// and something may still be done for it is checked here (permittedAdd).
 func (s *Store) BindSelection(ctx context.Context, dispatchID, itemID string, fileIDs []string) (Dispatch, error) {
 	if itemID == "" || len(fileIDs) == 0 || slices.Contains(fileIDs, "") {
 		return Dispatch{}, fmt.Errorf("keep: invalid selection")
@@ -365,11 +370,11 @@ func (s *Store) BindSelection(ctx context.Context, dispatchID, itemID string, fi
 		if d.SelectCount >= MaxSelections {
 			return ErrSelectionsSpent
 		}
-		if ok, err := s.WithTx(tx).permittedAdd(ctx, d); err != nil || !ok {
-			return cmp.Or(err, ErrStale)
-		}
 		if err := dispatchLeader(ctx, tx, s.pool, s.leader, s.epoch); err != nil {
 			return err
+		}
+		if ok, err := s.WithTx(tx).permittedAdd(ctx, d); err != nil || !ok {
+			return cmp.Or(err, ErrStale)
 		}
 		at, err := s.WithTx(tx).DatabaseTime(ctx)
 		if err != nil {

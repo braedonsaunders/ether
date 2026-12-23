@@ -58,6 +58,7 @@ func TestOfferedForKeep(t *testing.T) {
 	idx.asked = nil
 	for _, r := range all {
 		offer := carried(r)
+		offer.Target = &core.ReleaseTarget{Season: 2, Episode: 1, ReportedIDs: r.TitleIDs} // no list has it, but one would say so
 		for _, at := range found[r.Name] {
 			if at != nil {
 				offer = carried(*at)
@@ -101,6 +102,34 @@ func TestOfferedForKeep(t *testing.T) {
 		t.Fatal(err)
 	}
 	refused("another one is pinned")
+	if !s.KeepBars(episodes[0].Key, offer) || s.KeepBars(episodes[1].Key, offer) {
+		t.Error("the pin of the first episode counts wrongly")
+	}
+	// The same torrent, pinned as another source lists it.
+	same := *found[pack.Name][0]
+	same.ID, same.IndexerID = "elsewhere", "idx-b"
+	if _, err := s.PinWithFallback(t.Context(), episodes[0].Key, "", same, "", false); err != nil {
+		t.Fatal(err)
+	}
+	if rows, err := s.OfferedForKeep(t.Context(), episodes[0], "1080p", offer); err != nil || len(rows) != 1 || rows[0].TorrentInfoHash() != offer.InfoHash {
+		t.Errorf("itself pinned: %+v %v", rows, err)
+	}
+	if s.KeepBars(episodes[0].Key, offer) {
+		t.Error("barred by its own pin")
+	}
+	if err := s.setTitleBlock(t.Context(), episodes[0], pack.ID, pack.Name, true, nil); err != nil {
+		t.Fatal(err)
+	}
+	if !s.KeepBars(episodes[0].Key, offer) {
+		t.Error("a block is not seen")
+	}
+	// The pin does not make it fit: that is an answer, not a missing one.
+	large := *found[pack.Name][0]
+	large.Name = uhd.Name
+	if _, err := s.PinWithFallback(t.Context(), episodes[0].Key, "", large, "", false); err != nil {
+		t.Fatal(err)
+	}
+	refused("pinned, but does not fit")
 	if _, err := s.OfferedForKeep(t.Context(), episodes[1], "deleted", offer); err != ErrUnknownProfile {
 		t.Errorf("a missing profile: %v", err)
 	}

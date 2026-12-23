@@ -373,12 +373,16 @@ func sooner(a, b time.Time) time.Time {
 // add is not charged or names no item, or it is not the job's pick;
 // reconciliation follows it. A search can neither hide the item nor put
 // another release in its place.
-func (p *pass) ownAdd(ctx context.Context, j keep.Job, o keep.Dispatch, prior Resume, picked bool, now time.Time) (decision, bool) {
-	if o.JobID != j.ID || !o.Followed() || !o.Charged || o.ItemID == "" || p.Claim == nil || picked && !prior.dispatched(o) {
+//
+// exact: the job has one release, which its record names (a pick, or a
+// season's). A season's job whose title has no file in the torrent, or may not
+// have it any more, leaves the item as Keep's, for others (keepItem).
+func (p *pass) ownAdd(ctx context.Context, j keep.Job, o keep.Dispatch, prior Resume, exact bool, now time.Time) (decision, bool) {
+	if o.JobID != j.ID || !o.Followed() || !o.Charged || o.ItemID == "" || p.Claim == nil || exact && !prior.dispatched(o) {
 		return decision{}, false
 	}
 	rel := core.Release{Protocol: core.ProtocolTorrent, ID: o.ReleaseID, Name: o.ReleaseName, Size: o.ReleaseSize, InfoHash: o.ContentKey, Private: o.Private}
-	if picked {
+	if exact {
 		rel.IndexerID, rel.Private = prior.Source, o.Private || prior.Private
 	}
 	if o.Target != "" && json.Unmarshal([]byte(o.Target), &rel.Target) != nil {
@@ -393,8 +397,9 @@ func (p *pass) ownAdd(ctx context.Context, j keep.Job, o keep.Dispatch, prior Re
 		return decision{}, false
 	}
 	d := decision{uncached: true}
-	dead := false
-	if d.addItem(t, rel, a, o.ItemID, files, now, p.marked) {
+	dead, another := false, p.another(t, rel, files)
+	barred := j.Kind == keep.JobSeason && p.barred(j.TitleKey, j.ResumeRelease)
+	if !another && !barred && d.addItem(t, rel, a, o.ItemID, files, now, p.marked) {
 		d.binding.Story = chosenBy(d.binding.Story, rel.Target)
 		err := p.describe(ctx, &d, rel, files, now)
 		if dead = errors.Is(err, vault.ErrDead); err != nil && !dead {
@@ -405,18 +410,46 @@ func (p *pass) ownAdd(ctx context.Context, j keep.Job, o keep.Dispatch, prior Re
 		}
 	}
 	if len(d.routes) != 0 {
-		if picked {
+		if exact && j.Kind != keep.JobSeason {
 			d.binding.BoundBy = keep.BoundByPick
 		}
-		d.result = runner.Result{Verdict: runner.Matched, Coverage: j.Coverage, PickPrivate: picked && rel.Private,
+		d.result = runner.Result{Verdict: runner.Matched, Coverage: j.Coverage, PickPrivate: exact && rel.Private,
 			Attempts: []keep.Attempt{{ReleaseID: rel.ID, Outcome: "matched", Content: o.ContentKey}}}
 		return d, true
 	}
-	if !dead && !unusable(t, rel, files, p.marked) {
+	if !dead && !another && !barred && !unusable(t, rel, files, p.marked) {
 		return decision{}, false
 	}
 	d.result = p.failOwn(ctx, j, o)
+	if in := d.result.Settle; in != nil && j.Kind == keep.JobSeason && !dead {
+		kept, err := p.keepItem(ctx, rel, a, o.ItemID, files, now)
+		switch {
+		case errors.Is(err, vault.ErrDead), errors.Is(err, vault.ErrPayloadMissing):
+			return d, true // nothing in it can be bound to anybody
+		case err != nil:
+			return decision{}, false // read again
+		}
+		in.Publication, in.Unusable = kept, keep.AttemptNoFile
+		d.result.Release = vault.Hold(p.Vault, kept.Hold.VaultKey)
+	}
 	return d, true
+}
+
+// keepItem is the finished item of a torrent that none of its files is bound to
+// a title of yet: its hold, with the record that lists its files, and its route.
+func (p *pass) keepItem(ctx context.Context, rel core.Release, a debrid.KeepInventory, id string, files []debrid.KeepFile, now time.Time) (*keep.Publication, error) {
+	d := decision{}
+	for _, f := range files { // the record has to list one, and lists all with it
+		if f.Size > 0 && f.Selected {
+			d.binding = keep.Binding{FilePath: f.Path, FileSize: f.Size}
+			break
+		}
+	}
+	if err := p.describe(ctx, &d, rel, files, now); err != nil {
+		return nil, err
+	}
+	_, selection := fileList(files)
+	return &keep.Publication{Hold: d.hold, Route: keep.Route{ProviderID: a.ProviderID, AccountFP: a.Fingerprint, ItemID: id, Origin: keep.OriginMatched, Status: keep.RoutePresent, Selection: selection, SeenAt: now}}, nil
 }
 
 // ownFiles reads the files of the finished item of j's own add o by its id; not
@@ -500,7 +533,11 @@ func (p *pass) elsewhere(ctx context.Context, j keep.Job) runner.Result {
 		}
 		rel := core.Release{Protocol: core.ProtocolTorrent, ID: o.ReleaseID, InfoHash: o.ContentKey}
 		if _, _, ok := p.ownFiles(ctx, o, rel, now); ok {
-			return p.failOwn(ctx, j, o)
+			r := p.failOwn(ctx, j, o)
+			if r.Settle != nil && j.Kind == keep.JobSeason {
+				r.Settle.Unusable = keep.AttemptUnfit
+			}
+			return r
 		}
 	}
 	return waits
@@ -560,7 +597,7 @@ func (p *pass) bindSelection(ctx context.Context, j keep.Job, id string, sel deb
 	if err != nil {
 		return err
 	}
-	if live.OwnerNode != j.OwnerNode || !current(p.accounts) {
+	if live.OwnerNode != j.OwnerNode || !current(p.accounts) || j.Kind == keep.JobSeason && p.barred(j.TitleKey, j.ResumeRelease) {
 		return keep.ErrStale
 	}
 	if err = p.Store.CheckLease(ctx, live); err != nil {
@@ -571,8 +608,8 @@ func (p *pass) bindSelection(ctx context.Context, j keep.Job, id string, sel deb
 }
 
 // resume finishes the file selection of the add d. For a picked job (Run
-// checked d with Resume.dispatched) the release carries the pick's stored
-// target and its sticky private flag.
+// checked d with Resume.dispatched), and for a season's, the release carries the
+// record's target and its sticky private flag.
 func (p *pass) resume(ctx context.Context, j keep.Job, d keep.Dispatch, profile string) runner.Result {
 	r := runner.Result{Coverage: j.Coverage}
 	// ended closes the add as failed, as it would have at its answer.
@@ -583,6 +620,18 @@ func (p *pass) resume(ctx context.Context, j keep.Job, d keep.Dispatch, profile 
 		}
 		r.Err, r.Settle = nil, &keep.Settlement{DispatchID: d.ID, Reading: keep.Reading{State: keep.ReadAdoption, At: at, Item: keep.ItemUnusable, ItemID: d.ItemID}}
 		return r
+	}
+	season := j.Kind == keep.JobSeason
+	// unfit closes it so for a rule of the title, which says nothing of the
+	// release to a season.
+	unfit := func() runner.Result {
+		if r = ended(); season && r.Settle != nil {
+			r.Settle.Unusable = keep.AttemptUnfit
+		}
+		return r
+	}
+	if season && p.barred(j.TitleKey, j.ResumeRelease) {
+		return unfit()
 	}
 	stop := func(reason string) runner.Result {
 		at, err := p.Store.DatabaseTime(ctx)
@@ -613,7 +662,7 @@ func (p *pass) resume(ctx context.Context, j keep.Job, d keep.Dispatch, profile 
 	}
 	rel := core.Release{Protocol: core.ProtocolTorrent, ID: d.ReleaseID, Name: d.ReleaseName, Size: d.ReleaseSize, InfoHash: d.ContentKey, Private: d.Private}
 	var pick Resume
-	if j.Reason == keep.ReasonPicked && json.Unmarshal([]byte(j.ResumeRelease), &pick) == nil {
+	if (season || j.Reason == keep.ReasonPicked) && json.Unmarshal([]byte(j.ResumeRelease), &pick) == nil {
 		rel.Private = rel.Private || pick.Private
 		rel.Target = pick.target()
 	} else if d.Target != "" {
@@ -640,7 +689,7 @@ func (p *pass) resume(ctx context.Context, j keep.Job, d keep.Dispatch, profile 
 		if ok, err := p.WithinLimits(t, profile, rel); err != nil {
 			return runner.Result{Err: err}
 		} else if !ok {
-			return ended()
+			return unfit()
 		}
 	}
 	var sent bool
@@ -715,7 +764,7 @@ func (p *pass) answer(ctx context.Context, j keep.Job, t *core.Title, a debrid.K
 		ctx = core.WithIndexerPurpose(core.WithKeptBackground(ctx), core.IndexerPurposeKeep)
 		files, err := a.Files(ctx, rel.InfoHash, rc.ItemID)
 		var d decision
-		if err != nil || !d.addItem(t, rel, a, rc.ItemID, files, now, p.marked) {
+		if err != nil || p.another(t, rel, files) || !d.addItem(t, rel, a, rc.ItemID, files, now, p.marked) {
 			r.Err = err
 			return
 		}
@@ -738,7 +787,7 @@ func (p *pass) answer(ctx context.Context, j keep.Job, t *core.Title, a debrid.K
 			r.Err = err
 			return
 		}
-		in.Publication = &keep.Publication{Hold: d.hold, Route: d.routes[0], Binding: d.binding, Check: d.publicationCheck(p.accounts)}
+		in.Publication = &keep.Publication{Hold: d.hold, Route: d.routes[0], Binding: d.binding, Check: p.publicationCheck(d)}
 	}
 }
 
@@ -834,7 +883,7 @@ func (p *pass) settleOwn(ctx context.Context, j keep.Job, d decision, o keep.Dis
 	in := &keep.Settlement{
 		DispatchID:  o.ID,
 		Reading:     keep.Reading{State: keep.ReadAdoption, At: p.readAt, Item: keep.ItemUsable, ItemID: r.ItemID},
-		Publication: &keep.Publication{Hold: d.hold, Route: r, Binding: d.binding, Check: d.publicationCheck(p.accounts)},
+		Publication: &keep.Publication{Hold: d.hold, Route: r, Binding: d.binding, Check: p.publicationCheck(d)},
 	}
 	if found {
 		in.Claim = claimEvidence(c)

@@ -729,7 +729,8 @@ func (s *Store) keptAs(ctx context.Context, k Keep, now Story) error {
 }
 
 // insertReason adds r. taken: r is a person's and only the show kept the title
-// before (takeUp, with batch), which is a change to notify of.
+// before, or the season has a job for it (takeUp, with batch), which is a change
+// to notify of.
 func (s *Store) insertReason(ctx context.Context, tx *sql.Tx, k Keep, r Reason, now int64, batch string) (taken bool, err error) {
 	st := s.WithTx(tx)
 	if r.Reason != ReasonMonitor {
@@ -742,8 +743,22 @@ func (s *Store) insertReason(ctx context.Context, tx *sql.Tx, k Keep, r Reason, 
 		return false, err
 	}
 	st.tellList()
-	if err := st.recordKept(ctx, k, r); err != nil || !taken {
+	if err := st.recordKept(ctx, k, r); err != nil || r.Reason == ReasonMonitor {
 		return false, err
+	}
+	if !taken {
+		// Somebody else keeps it already, so nothing more is started for this
+		// person, but what the season does for it is not the season's any more.
+		if batch == "" {
+			return false, nil
+		}
+		j, err := activeJob(ctx, tx, k.ID, k.TitleKey)
+		if errors.Is(err, ErrNotFound) || err == nil && j.Kind != JobSeason {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
 	}
 	return true, s.takeUp(ctx, tx, k, batch)
 }
@@ -1037,6 +1052,17 @@ func (s *Store) HeldTorrents(ctx context.Context, titles []core.RatingKey) ([]Ho
 		return err
 	}, arg)
 	return out, err
+}
+
+// TorrentHold is the hold of the torrent content, ErrNotFound without one.
+// bound: a title is bound to it, though not only by a pick, which counts for its
+// title alone (HeldTorrents); loose: none is.
+func (s *Store) TorrentHold(ctx context.Context, content string) (h Hold, bound, loose bool, err error) {
+	if h, err = scanHold(s.db.QueryRowContext(ctx, `SELECT `+holdColumns+` FROM keep_holds WHERE protocol=? AND content_key=?`, core.ProtocolTorrent, content)); err != nil {
+		return Hold{}, false, false, err
+	}
+	err = s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM keep_bindings WHERE hold_id=? AND bound_by<>?),NOT EXISTS(SELECT 1 FROM keep_bindings WHERE hold_id=?)`, h.ID, BoundByPick, h.ID).Scan(&bound, &loose)
+	return h, bound, loose, err
 }
 
 // HasNoCopy reports whether the keep has the title and no copy for it.

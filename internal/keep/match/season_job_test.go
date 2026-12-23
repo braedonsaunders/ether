@@ -2,7 +2,9 @@ package match
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"slices"
 	"testing"
 	"time"
 
@@ -63,7 +65,9 @@ func (w *seasonShow) of(ep int) keep.Keep {
 // give gives an episode the season's job for the torrent hash.
 func (w *seasonShow) give(ep int, hash string) keep.Job {
 	w.Helper()
-	return must(w.Store.AddJob(w.Context(), keep.Job{KeepID: w.of(ep).ID, Kind: keep.JobSeason, ResumeRelease: pickOf(packFor(ep, hash)).encode()}))
+	id := w.of(ep).ID
+	p, _ := keep.ParsePick(pickOf(packFor(ep, hash)).encode())
+	return must(w.Store.StartSeasonJob(w.Context(), must(w.Store.Vacancies(w.Context(), []int64{id}))[id], "", p))
 }
 
 // answers has the account answer adds with outcome. It returns what was sent.
@@ -89,9 +93,8 @@ func (w *seasonShow) exclude(hash string, until time.Time) {
 	must(dbOf(w.Store).ExecContext(w.Context(), `INSERT INTO keep_exclusions(account_fp,content_key,reason,until) VALUES('one user',?,'failed',?)`, hash, until.UnixMilli()))
 }
 
-// The job takes what is held, else adds its one release, and ends when that
-// cannot be had. It waits only for a download or an account, and it never
-// searches.
+// The job adds its one release, unless it is there, and ends when that cannot be
+// had. It waits only for a download or an account, and it never searches.
 func TestSeasonJob(t *testing.T) {
 	hash := rankedHash(3)
 	unlisted := func(w *seasonShow) { w.account.Items = nil }
@@ -104,6 +107,7 @@ func TestSeasonJob(t *testing.T) {
 		want    string // status and outcome
 		sent    int
 		note    string // the last attempt
+		end     keep.SeasonEnd
 		until   time.Time
 	}{
 		{name: "added", outcome: debrid.KeepReady, want: "done ", sent: 1, note: "arrived"},
@@ -111,24 +115,29 @@ func TestSeasonJob(t *testing.T) {
 			w.account.Items = map[string][]debrid.KeepItem{hash: {{ID: "item", State: debrid.ObservedFinished}}}
 		}, want: "done ", note: "matched"},
 		{name: "downloading", outcome: debrid.KeepPending, want: "waiting downloading", sent: 1, note: "sent"},
-		{name: "refused", outcome: debrid.KeepRejected, want: "failed no-release", sent: 1, note: "refused"},
-		{name: "failed", outcome: debrid.KeepFailed, want: "failed no-release", sent: 1, note: "failed"},
-		{name: "refused before it was sent", err: core.ErrReleaseRejected, want: "failed no-release", note: "refused"},
-		{name: "its own file missing", setup: func(w *seasonShow) { w.files = []debrid.KeepFile{file(epFile(2)), file(epFile(3))} }, outcome: debrid.KeepReady, want: "waiting waiting", sent: 1},
-		{name: "failed on the only account not long ago", setup: func(w *seasonShow) { w.exclude(hash, week) }, outcome: debrid.KeepReady, want: "failed no-release", note: "held", until: week},
+		{name: "refused", outcome: debrid.KeepRejected, want: "failed no-release", sent: 1, note: "refused", end: keep.EndRelease},
+		{name: "failed", outcome: debrid.KeepFailed, want: "failed no-release", sent: 1, note: "failed", end: keep.EndRelease},
+		{name: "refused before it was sent", err: core.ErrReleaseRejected, want: "failed no-release", note: "refused", end: keep.EndRelease},
+		{name: "failed on the only account not long ago", setup: func(w *seasonShow) { w.exclude(hash, week) }, outcome: debrid.KeepReady, want: "failed no-release", note: "held", end: keep.EndAccount, until: week},
 		{name: "does not fit any more", setup: func(w *seasonShow) {
 			w.Offered = func(context.Context, *core.Title, string, core.Release) ([]core.Release, error) { return nil, nil }
-		}, want: "failed no-release", note: "unfit"},
+		}, want: "failed no-release", note: "unfit", end: keep.EndEpisode},
+		{name: "taken from another source by its pin", setup: func(w *seasonShow) {
+			w.Offered = func(_ context.Context, _ *core.Title, _ string, rel core.Release) ([]core.Release, error) {
+				rel.ID, rel.IndexerID = "pinned", "other"
+				return []core.Release{rel}, nil
+			}
+		}, outcome: debrid.KeepReady, want: "done ", sent: 1, note: "arrived"},
 		{name: "has another target now", setup: func(w *seasonShow) {
 			w.Offered = func(_ context.Context, _ *core.Title, _ string, rel core.Release) ([]core.Release, error) {
 				rel.Target = &core.ReleaseTarget{Season: 1, Episode: 5, PackID: "parent"}
 				return []core.Release{rel}, nil
 			}
-		}, want: "failed no-release", note: "unfit"},
+		}, want: "failed no-release", note: "unfit", end: keep.EndEpisode},
 		{name: "dead", setup: func(w *seasonShow) {
 			key := must(w.Vault.Put(w.Context(), vault.TorrentRecord(packFor(4, hash), []vault.TorrentFile{{Path: "f", Size: 1}}, nil)))
 			check(w.T, w.Vault.MarkHealth(w.Context(), key, vault.HealthDead))
-		}, want: "failed no-release", note: "refused"},
+		}, want: "failed no-release", note: "refused", end: keep.EndRelease},
 		{name: "not out", setup: func(w *seasonShow) {
 			w.Title = func(_ context.Context, key core.RatingKey) (*core.Title, error) {
 				title := epTitle(key)
@@ -150,7 +159,7 @@ func TestSeasonJob(t *testing.T) {
 			}
 		}, want: "waiting waiting"},
 		{name: "adds off", err: debrid.ErrKeepAddsOff, want: "waiting adds-off", note: "not-held"},
-		{name: "the account full", outcome: debrid.KeepRejected, err: core.ErrDownloadLimit, want: "waiting waiting", sent: 1, note: "account-full"},
+		{name: "the account full", outcome: debrid.KeepRejected, err: core.ErrDownloadLimit, want: "failed no-release", sent: 1, note: "account-full", end: keep.EndAccount, until: executionTime.Add(keep.HeldFor)},
 		{name: "the account cannot be read", setup: func(w *seasonShow) {
 			w.account.Err = core.ErrWaitingForSlot
 		}, want: "waiting waiting", note: "unreadable"},
@@ -184,8 +193,20 @@ func TestSeasonJob(t *testing.T) {
 			if bound := j.Status == keep.JobDone; bound != (b.HoldID != 0) || bound && (b.FilePath != epFile(4) || b.BoundBy != keep.BoundByMatch) {
 				t.Errorf("binding %+v", b)
 			}
-			if tried, until := keep.TriedRelease(j); tried != (j.Status == keep.JobFailed && tc.note != "") || !until.Equal(tc.until) && tc.until != week || tc.until == week && until.Before(week) {
-				t.Errorf("tried %t until %s", tried, until)
+			if end, until := j.SeasonEnd(); end != tc.end || until.Before(tc.until) || until.Sub(tc.until) > 5*time.Minute {
+				t.Errorf("about %q until %s", end, until)
+			}
+			if j.Status == keep.JobParked && len(must(w.Store.TitleDispatches(t.Context(), j.KeepID, j.TitleKey))) == 0 {
+				// Nothing is on its way: a day later it is over.
+				late := executionTime.Add(keep.SeasonWait)
+				w.Store.SetDatabaseClock(func(context.Context) (time.Time, error) { return late, nil })
+				if j.WaitUntil.After(late) {
+					t.Errorf("not looked at before %s", j.WaitUntil)
+				}
+				j = w.run(w.NewPass(), j)
+				if end, until := j.SeasonEnd(); end != keep.EndAccount || !until.After(late) {
+					t.Errorf("then %+v", j)
+				}
 			}
 			if warned, _, err := w.Store.Attention(t.Context()); err != nil || warned {
 				t.Errorf("warns %t %v", warned, err)
@@ -194,49 +215,140 @@ func TestSeasonJob(t *testing.T) {
 	}
 }
 
-// A torrent another episode holds is taken before anything is ranked or sent.
-func TestSeasonJobTakesWhatIsHeld(t *testing.T) {
+// Of what the show holds the job takes its own torrent, and no other one.
+func TestSeasonJobTakesItsOwn(t *testing.T) {
 	w := newSeasonShow(t, 6, 6)
 	sent := w.answers(debrid.KeepReady, nil)
 	if j := w.run(w.NewPass(), w.give(2, fixtureHash)); j.Status != keep.JobDone {
 		t.Fatalf("lead %+v", j)
 	}
-	w.Offered = nil
+	if j := w.run(w.NewPass(), w.give(3, fixtureHash)); j.Status != keep.JobDone || len(*sent) != 0 {
+		t.Fatalf("held: %+v, sent %v", j, *sent)
+	}
 	j := w.run(w.NewPass(), w.give(4, rankedHash(3)))
-	if b := w.binding(j); j.Status != keep.JobDone || b.FilePath != epFile(4) || len(*sent) != 0 {
-		t.Fatalf("job %+v, binding %+v, sent %v", j, b, *sent)
+	if j.Status != keep.JobDone || !slices.Equal(*sent, []string{rankedHash(3)}) {
+		t.Fatalf("job %+v, sent %v", j, *sent)
+	}
+	if h, _, _, err := w.Store.TorrentHold(t.Context(), rankedHash(3)); err != nil || h.ID != w.binding(j).HoldID {
+		t.Errorf("bound to %+v, %v", w.binding(j), err)
 	}
 }
 
-// The torrent has no file for the lead. That ends the lead's job. The next
-// episode finds the same torrent on the account and sends nothing.
-func TestSeasonLeadWithoutItsFile(t *testing.T) {
-	w := newSeasonShow(t, 6, 0)
-	hash := rankedHash(3)
-	w.files = []debrid.KeepFile{file(epFile(2)), file(epFile(3))}
+// sendTo has the episode's job send the torrent hash, which is finished on the
+// account then and handed to the job by the leader's reading.
+func (w *seasonShow) sendTo(ep int, hash string) keep.Job {
+	w.Helper()
+	ctx := w.Context()
 	w.account.Items = nil
-	sent := w.answers(debrid.KeepReady, nil)
-	j := w.run(w.NewPass(), w.give(4, hash))
+	w.answers(debrid.KeepPending, nil)
+	j := w.run(w.NewPass(), w.give(ep, hash))
 	w.account.Items = map[string][]debrid.KeepItem{hash: {{ID: "item", State: debrid.ObservedFinished}}}
-	// The leader's reading shows the finished item, and hands it to the job.
 	at := executionTime.Add(time.Hour)
 	w.Store.SetDatabaseClock(func(context.Context) (time.Time, error) { return at, nil })
-	open := must(w.Store.TitleDispatches(t.Context(), j.KeepID, j.TitleKey))
+	open := must(w.Store.TitleDispatches(ctx, j.KeepID, j.TitleKey))
 	if len(open) != 1 {
-		t.Fatalf("open %+v", open)
+		w.Fatalf("open %+v", open)
 	}
-	must(w.Store.SettleDispatch(t.Context(), keep.Settler{Node: "node"}, keep.Settlement{DispatchID: open[0].ID,
+	w.Claim = func(context.Context, string, string, string, string, string) (debrid.KeepClaim, bool, error) {
+		return debrid.KeepClaim{ClaimID: open[0].ClaimID, InstallID: "local", State: "acked", Origin: "created", Proof: "strong", Lane: "keep-add", ItemID: "item"}, true, nil
+	}
+	must(w.Store.SettleDispatch(ctx, keep.Settler{Node: "node"}, keep.Settlement{DispatchID: open[0].ID,
 		Claim:   keep.Claim{State: keep.ClaimAcked, Origin: keep.ClaimOriginCreated, Proof: keep.ClaimProofStrong, KeepLane: true, ClaimID: open[0].ClaimID, InstallID: "local", ItemID: "item"},
 		Reading: keep.Reading{State: keep.ReadComplete, At: at, Item: keep.ItemUsable, ItemID: "item"}}, runner.Continuation(runner.Result{})))
-	j = w.run(w.NewPass(), must(w.Store.Job(t.Context(), j.ID)))
-	if j.Status != keep.JobFailed || w.binding(j).HoldID != 0 {
-		t.Fatalf("lead %+v", j)
+	return must(w.Store.Job(ctx, j.ID))
+}
+
+// The torrent is there without a file for the job's own episode, or with one
+// that a rule of it does not take any more. That ends the job, sends nothing
+// more, and leaves the torrent to the others: they are bound without a job.
+func TestSeasonLeadWithoutItsFile(t *testing.T) {
+	hash := rankedHash(3)
+	for _, tc := range []struct {
+		name  string
+		setup func(w *seasonShow)
+	}{
+		{"not in it", func(w *seasonShow) { w.files = slices.Delete(w.files, 3, 4) }},
+		{"another show's in its place", func(w *seasonShow) { w.files[3] = file("Harbour.Lights.S01E04.mkv") }},
+		{"blocked while it was on its way", func(w *seasonShow) {
+			w.Bars = func(key core.RatingKey, rel core.Release) bool {
+				if rel.Name != pack.Name || rel.TorrentInfoHash() != hash {
+					t.Errorf("asked about %+v", rel)
+				}
+				return key == core.EpisodeKey(2, 1, 4)
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newSeasonShow(t, 6, 6)
+			ctx := t.Context()
+			tc.setup(w)
+			j := w.sendTo(4, hash)
+			j = w.run(w.NewPass(), j)
+			if end, _ := j.SeasonEnd(); end != keep.EndHeld || j.Adds != 1 || w.binding(j).HoldID != 0 {
+				t.Fatalf("job %+v", j)
+			}
+			if open := must(w.Store.TitleDispatches(ctx, j.KeepID, j.TitleKey)); len(open) != 0 {
+				t.Fatalf("open %+v", open)
+			}
+			h, bound, loose, err := w.Store.TorrentHold(ctx, hash)
+			if err != nil || bound || !loose {
+				t.Fatalf("hold %+v %t %t %v", h, bound, loose, err)
+			}
+			if r := must(w.Store.AllRoutes(ctx, h.ID)); len(r) != 1 || r[0].Origin != keep.OriginAdded || r[0].ItemID != "item" {
+				t.Errorf("routes %+v", r)
+			}
+			w.answers("", errors.New("sent again"))
+			w.RemovalStarted = func(context.Context, string, string, string) (bool, error) { return true, nil }
+			if got, err := w.bind(hash, 6); err != nil || count(got, FilledBound) != 0 || got[3] != FilledUnclear {
+				t.Fatal("being removed:", got, err)
+			}
+			w.RemovalStarted = func(context.Context, string, string, string) (bool, error) { return false, nil }
+			got, err := w.bind(hash, 6)
+			if err != nil || count(got, FilledBound) != 5 || got[4] == FilledBound {
+				t.Fatal(got, err)
+			}
+			if n := w.ready(); n != 5 {
+				t.Errorf("%d ready", n)
+			}
+		})
 	}
-	if open := must(w.Store.TitleDispatches(t.Context(), j.KeepID, j.TitleKey)); len(open) != 0 {
-		t.Fatalf("open %+v", open)
-	}
-	next := w.run(w.NewPass(), w.give(3, hash))
-	if b := w.binding(next); next.Status != keep.JobDone || b.FilePath != epFile(3) || len(*sent) != 1 {
-		t.Fatalf("job %+v, binding %+v, sent %v", next, b, *sent)
+}
+
+// Both read a finished item by one proof: the file choice, and no name of
+// another show.
+func TestSeasonFileNames(t *testing.T) {
+	const release = "Signal.S01.1080p.WEB-DL-GRP"
+	title := epTitle(core.EpisodeKey(2, 1, 4))
+	title.ShowTitle, title.ShowAlternativeTitles = "Signal", []string{"Das Zeichen"}
+	for _, tc := range []struct {
+		file    string
+		beside  []string
+		another bool
+	}{
+		{"Signal.S01E04.mkv", []string{"Signal.S01E03.mkv"}, false},
+		{"signal 1x04 fourth.mkv", []string{"Signal.S01E03.mkv"}, false},
+		{"Signal.2019.S01E04.mkv", []string{"Signal.S01E03.mkv"}, false},
+		{"[Grp] Signal - 04 [1080p].mkv", []string{"[Grp] Signal - 03 [1080p].mkv"}, false},
+		{"Das.Zeichen.S01E04.mkv", []string{"Signal.S01E03.mkv"}, false},
+		{"04.mkv", []string{"Signal.S01E03.mkv"}, false},
+		{"04. Fourth.mkv", []string{"03. Third.mkv"}, false},
+		{"04 - Fourth.mkv", []string{"Signal.S01E03.mkv"}, false},
+		{"S01E04 - Fourth.mkv", []string{"Signal.S01E03.mkv"}, false},
+		{"Episode 04.mkv", []string{"Signal.S01E03.mkv"}, false},
+		{"Harbour.Lights.S01E04.mkv", []string{"Signal.S01E03.mkv"}, true},
+		{"Harbour.Lights.S01E04.mkv", []string{"04.mkv", "Tides.S01E03.mkv"}, true},
+		{"Signal/Harbour.Lights.S01E04.mkv", []string{"Signal/Signal.S01E03.mkv"}, true},
+		{"[Grp] Harbour Lights - 04 [1080p].mkv", []string{"Signal.S01E03.mkv"}, true},
+		{"Harbour.Lights.1x04.mkv", []string{"Signal.S01E03.mkv"}, true},
+		// The show under a name nobody listed, as it is of every file.
+		{"Harbour.Lights.S01E04.mkv", []string{"Harbour.Lights.S01E03.mkv", "extras/interview.mkv"}, false},
+	} {
+		files := []debrid.KeepFile{file(tc.file)}
+		for _, f := range tc.beside {
+			files = append(files, file(f))
+		}
+		if got := anotherShow(tc.file, title, core.Release{Name: release}, files); got != tc.another {
+			t.Errorf("%s beside %q: %t", tc.file, tc.beside, got)
+		}
 	}
 }

@@ -65,8 +65,8 @@ func (a Attempt) seen() bool {
 	return false
 }
 
-// holds reports a hold (HeldNote) that has not ended at now.
-func (a Attempt) holds(now time.Time) bool { return a.Outcome == attemptHeld && a.Until > ms(now) }
+// Holds reports a hold (HeldNote) that has not ended at now.
+func (a Attempt) Holds(now time.Time) bool { return a.Outcome == attemptHeld && a.Until > ms(now) }
 
 // attemptNotes bounds a job's search notes, and by itself its refusals.
 // Sends are bounded by MaxAdds.
@@ -103,7 +103,7 @@ func NoteAttempts(j Job, notes []Attempt, now time.Time) Job {
 			}
 			refusals++
 		case a.seen():
-			if full || last.holds(now) || slices.ContainsFunc(j.Attempts, func(o Attempt) bool { return o.Account != "" && o.about(a.ReleaseID, a.Content) }) {
+			if full || last.Holds(now) || slices.ContainsFunc(j.Attempts, func(o Attempt) bool { return o.Account != "" && o.about(a.ReleaseID, a.Content) }) {
 				continue
 			}
 		case a.Outcome == attemptHeld || a.Account != "":
@@ -129,7 +129,7 @@ func NoteAttempts(j Job, notes []Attempt, now time.Time) Job {
 
 // droppable reports a note that a full history may lose.
 func (a Attempt) droppable(now time.Time) bool {
-	return a.seen() || a.Outcome == attemptHeld && !a.holds(now)
+	return a.seen() || a.Outcome == attemptHeld && !a.Holds(now)
 }
 
 // attemptsAfter is what next has beyond the history old. ok is false when old
@@ -277,8 +277,16 @@ func scanJob(row interface{ Scan(...any) error }) (Job, error) {
 }
 
 // AddJob returns the active job for this title, creating one if necessary.
-// SupersedeJob is the explicit way to replace active work.
+// SupersedeJob is the explicit way to replace active work, StartSeasonJob the
+// one to a season's job.
 func (s *Store) AddJob(ctx context.Context, j Job) (Job, error) {
+	if j.Kind == JobSeason {
+		return Job{}, fmt.Errorf("%w kind", ErrInvalidJob)
+	}
+	return s.addJob(ctx, j)
+}
+
+func (s *Store) addJob(ctx context.Context, j Job) (Job, error) {
 	if j.Status == "" {
 		j.Status = JobQueued
 	}

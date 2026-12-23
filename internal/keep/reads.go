@@ -40,6 +40,11 @@ func (s *Store) PutRoute(ctx context.Context, r Route) error {
 // Only a settlement that proved creation supplies a claim. A later sighting
 // never replaces it or fills one in for an existing route.
 func (s *Store) putRoute(ctx context.Context, r Route, claimID *string) error {
+	return s.writeRoute(ctx, r, claimID, EvidenceHold(r.HoldID))
+}
+
+// writeRoute is putRoute with the evidence that tells of a change.
+func (s *Store) writeRoute(ctx context.Context, r Route, claimID *string, told ...string) error {
 	if r.AccountFP == "" || r.ProviderID == "" || !sighting(r.Status) || r.Origin != OriginAdded && r.Origin != OriginMatched && r.Origin != OriginServed {
 		return fmt.Errorf("keep: invalid route")
 	}
@@ -66,7 +71,7 @@ func (s *Store) putRoute(ctx context.Context, r Route, claimID *string) error {
 		err = tx.QueryRowContext(ctx, `SELECT status,selection FROM keep_routes WHERE hold_id=? AND provider_id=? AND account_fp=? AND item_id=?`+store.ForUpdate(store.DialectOf(s.pool)), r.HoldID, r.ProviderID, r.AccountFP, r.ItemID).Scan(&status, &stored)
 		if errors.Is(err, sql.ErrNoRows) || err == nil && (status != string(r.Status) || string(selection) != "{}" && string(selection) != stored) {
 			if err = s.WithTx(tx).noteCopies(ctx, map[int64]string{r.HoldID: r.ProviderID}); err == nil {
-				err = s.evidence(ctx, tx, EvidenceHold(r.HoldID))
+				err = s.evidence(ctx, tx, told...)
 			}
 		}
 		if err != nil {

@@ -10,58 +10,99 @@ import (
 	"github.com/braedonsaunders/ether/internal/keep"
 )
 
-// What a verdict makes of a season's job: its release cannot be had, and it is
-// over, or something has to be waited for. It is never a wait for another search.
+// What a verdict makes of a season's job. While an add of it is open it goes on,
+// whatever a step finds. Once it has sent, or its release cannot be had, it is
+// over. Whatever else it waits for lasts a day at the most.
 func TestSeasonJobVerdicts(t *testing.T) {
-	now := time.Unix(100000, 0)
+	now := time.Unix(1000000, 0)
 	hash := fmt.Sprintf("%040x", 1)
 	release := keep.Pick{Version: 1, Source: "ix", Release: "pack", Content: hash}
 	note := func(outcome, account string) []keep.Attempt {
 		return []keep.Attempt{{ReleaseID: "pack", Content: hash, Outcome: outcome, Account: account}}
 	}
 	for _, tc := range []struct {
-		name        string
-		result      Result
-		had         []keep.Attempt
-		downloading bool
-		want        string
+		name   string
+		result Result
+		had    []keep.Attempt
+		adds   int
+		want   string // without an open add, a minute after it was made
+		end    keep.SeasonEnd
+		late   keep.SeasonEnd // a day after it was made, if it was still waiting
 	}{
 		{name: "matched", result: Result{Verdict: Matched}, want: "done "},
-		{name: "downloading", result: Result{Verdict: Downloading}, want: "waiting downloading"},
-		{name: "does not fit", result: Result{Verdict: NoRelease, Attempts: note(keep.AttemptUnfit, "")}, want: "failed no-release"},
-		{name: "refused", result: Result{Verdict: Refused, Attempts: note("refused", "")}, want: "failed no-release"},
-		{name: "every way tried", result: Result{Verdict: Exhausted}, want: "failed no-release"},
-		{name: "nobody to add it", result: Result{Verdict: AwaitingAdd}, want: "failed no-release"},
+		{name: "somebody else's download", result: Result{Verdict: Downloading}, want: "waiting downloading", late: keep.EndAccount},
+		{name: "does not fit", result: Result{Verdict: NoRelease, Attempts: note(keep.AttemptUnfit, "")}, want: "failed no-release", end: keep.EndEpisode},
+		{name: "refused", result: Result{Verdict: Refused, Attempts: note("refused", "")}, want: "failed no-release", end: keep.EndRelease},
+		{name: "passed over", result: Result{Verdict: Refused, Attempts: []keep.Attempt{keep.HeldNote("pack", hash, now.Add(time.Hour))}}, want: "failed no-release", end: keep.EndAccount},
+		{name: "nobody to add it", result: Result{Verdict: AwaitingAdd, Attempts: note("not-held", "")}, want: "failed no-release", end: keep.EndAccount},
 		{name: "not out", result: Result{Verdict: Unreleased}, want: "failed no-release"},
-		{name: "not out, but downloading", result: Result{Verdict: Unreleased}, downloading: true, want: "waiting unreleased"},
 		{name: "renumbered", result: Result{Verdict: Renumbered}, want: "failed no-release"},
-		{name: "renumbered, but downloading", result: Result{Verdict: Renumbered}, downloading: true, want: "waiting waiting"},
 		{name: "never to be answered", result: Result{Err: Permanent(errors.New("no title"))}, want: "failed no-release"},
-		{name: "no answer", result: Result{Err: core.ErrSourceUnavailable}, want: "waiting waiting"},
-		{name: "adds off", result: Result{Verdict: AddsOff}, want: "waiting adds-off"},
-		{name: "account unreadable", result: Result{Verdict: AccountUnreadable}, want: "waiting waiting"},
-		{name: "a file selection stopped", result: Result{Verdict: Unverified, SelectionStop: keep.StopTrial, StopUntil: now.Add(time.Hour)}, want: "waiting selection-stopped"},
-		{name: "after a failed add", result: Result{}, had: note("failed", ""), want: "failed no-release"},
-		{name: "after one that failed on one account", result: Result{}, had: note("failed", "acct"), want: "waiting waiting"},
-		{name: "after one passed over", result: Result{}, had: []keep.Attempt{keep.HeldNote("pack", hash, now.Add(time.Hour))}, want: "failed no-release"},
-		{name: "after one passed over long ago", result: Result{}, had: []keep.Attempt{keep.HeldNote("pack", hash, now.Add(-time.Hour))}, want: "waiting waiting"},
-		{name: "after one that never arrived", result: Result{}, had: note("unconfirmed-miss", ""), want: "waiting waiting"},
+		{name: "no answer", result: Result{Err: core.ErrSourceUnavailable}, want: "waiting waiting", late: keep.EndAccount},
+		{name: "adds off", result: Result{Verdict: AddsOff}, want: "waiting adds-off", late: keep.EndAccount},
+		{name: "account unreadable", result: Result{Verdict: AccountUnreadable}, want: "waiting waiting", late: keep.EndAccount},
+		{name: "account full before the send", result: Result{WaitProviderID: "rd", WaitAccountFP: "acct"}, want: "waiting waiting", late: keep.EndAccount},
+		{name: "health not known", result: Result{Verdict: Unverified}, want: "waiting waiting", late: keep.EndAccount},
+		{name: "a trial that would stay", result: Result{Verdict: Unverified, SelectionStop: keep.StopTrial, StopUntil: now.Add(6 * time.Hour)}, want: "waiting selection-stopped", late: keep.EndAccount},
+		{name: "a stop without a time", result: Result{Verdict: Unverified, SelectionStop: keep.StopAddsOff}, want: "waiting selection-stopped", late: keep.EndAccount},
+		{name: "failed, sent", adds: 1, had: note("failed", ""), want: "failed no-release", end: keep.EndRelease},
+		{name: "failed on one account, sent", adds: 1, had: note("failed", "acct"), want: "failed no-release", end: keep.EndAccount},
+		{name: "stood still, sent", adds: 1, had: note("stalled", "acct"), want: "failed no-release", end: keep.EndAccount},
+		{name: "answer lost, sent", adds: 1, had: note("unconfirmed-miss", ""), want: "failed no-release", end: keep.EndAccount},
+		{name: "account full, sent", adds: 1, had: note("account-full", ""), want: "failed no-release", end: keep.EndAccount},
+		{name: "without its file", adds: 1, had: note(keep.AttemptNoFile, ""), want: "failed no-release", end: keep.EndHeld},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			j := keep.Job{ID: 1, Kind: keep.JobSeason, Status: keep.JobRunning, OwnerNode: "a", LeaseUntil: now.Add(time.Minute), ResumeRelease: release.Encode(), Attempts: tc.had}
-			if tc.downloading {
-				j.Outcome, j.WaitingSince = keep.JobDownloading, now.Add(-time.Hour)
-			}
-			got, ok := transition(j, event{action: finish, node: "a", now: now, current: true, result: tc.result})
-			if s := fmt.Sprint(got.Status, " ", got.Outcome); !ok || s != tc.want {
-				t.Fatalf("%q, want %q: %+v", s, tc.want, got)
-			}
-			if !keep.SamePick(got.ResumeRelease, release.Encode()) || got.OwnerNode != "" {
-				t.Errorf("%+v", got)
-			}
-			if got.Status == keep.JobFailed && (got.Park != "" || !got.WaitUntil.IsZero() || !got.RetryAt.IsZero() || got.Reason != "" || got.SelectionStop != "" || got.WaitAccountFP != "") {
-				t.Errorf("it is over and waits: %+v", got)
-			}
-		})
+		for _, at := range []struct {
+			name   string
+			age    time.Duration
+			adding bool
+		}{{"at once", time.Minute, false}, {"a day later", keep.SeasonWait, false}, {"its add open", 9 * keep.SeasonWait, true}} {
+			t.Run(tc.name+", "+at.name, func(t *testing.T) {
+				made := now.Add(-at.age)
+				j := keep.Job{ID: 1, Kind: keep.JobSeason, Status: keep.JobRunning, OwnerNode: "a", LeaseUntil: now.Add(time.Minute), ResumeRelease: release.Encode(), Attempts: tc.had, Adds: tc.adds, CreatedAt: made}
+				got, ok := transition(j, event{action: finish, node: "a", now: now, current: true, result: tc.result, adding: at.adding})
+				if !ok || !keep.SamePick(got.ResumeRelease, release.Encode()) || got.OwnerNode != "" {
+					t.Fatalf("%+v", got)
+				}
+				want, end := tc.want, tc.end
+				if at.age == keep.SeasonWait && tc.late != "" {
+					want, end = "failed no-release", tc.late
+				}
+				if at.adding && tc.result.Verdict != Matched {
+					if got.Status != keep.JobParked {
+						t.Errorf("it left its add: %+v", got)
+					}
+					return
+				}
+				if s := fmt.Sprint(got.Status, " ", got.Outcome); s != want {
+					t.Fatalf("%q, want %q: %+v", s, want, got)
+				}
+				if what, _ := got.SeasonEnd(); what != end {
+					t.Errorf("about %q, want %q", what, end)
+				}
+				last := made.Add(keep.SeasonWait)
+				if got.Status == keep.JobParked && (got.Park != "" || got.WaitUntil.After(last) || got.RetryAt.After(last)) {
+					t.Errorf("nobody looks at it by %s: %+v", last, got)
+				}
+				if got.Status == keep.JobFailed && (got.Park != "" || !got.WaitUntil.IsZero() || !got.RetryAt.IsZero() || got.Reason != "" || got.SelectionStop != "" || got.WaitAccountFP != "") {
+					t.Errorf("it is over and waits: %+v", got)
+				}
+			})
+		}
+	}
+}
+
+// How a settlement goes on: an add that closes ends the job, whatever the step
+// said, and one that stays open does not.
+func TestSeasonJobContinuation(t *testing.T) {
+	now := time.Unix(1000000, 0)
+	hash := fmt.Sprintf("%040x", 1)
+	for action, over := range map[keep.DispatchAction]bool{keep.DispatchClose: true, keep.DispatchWait: false, keep.DispatchFollow: false, keep.DispatchResume: false} {
+		j := keep.Job{ID: 1, Kind: keep.JobSeason, Status: keep.JobParked, Adds: 1, ResumeRelease: keep.Pick{Version: 1, Source: "ix", Release: "pack", Content: hash}.Encode(),
+			Attempts: []keep.Attempt{{ReleaseID: "pack", Content: hash, Outcome: "failed"}}, CreatedAt: now.Add(-9 * keep.SeasonWait)}
+		got, err := Continuation(Result{Verdict: NoRelease})(j, keep.Settled{Current: true, Decision: keep.DispatchDecision{Action: action}, EndedBy: keep.StopInstallation}, now)
+		if what, _ := got.SeasonEnd(); err != nil || over != (got.Status == keep.JobFailed) || over && what != keep.EndAccount {
+			t.Errorf("action %v: %+v, %v", action, got, err)
+		}
 	}
 }

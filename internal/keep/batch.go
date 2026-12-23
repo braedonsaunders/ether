@@ -168,12 +168,14 @@ func (s *Store) applied(ctx context.Context, component string, versions ...int) 
 // jobOutcome is the one rule for what a binding's job (latestJobsSQL) says,
 // on cards and in job_need: nothing without the binding's revision; looking
 // for an active job without an outcome; a failed job's outcome. A season's job
-// that ended gives nobody anything to see to, whoever closed it: the season goes
-// on with another release.
+// gives nobody anything to see to, whatever it waits for and whoever closed it:
+// the season goes on with another release.
 func jobOutcome(j *Job, revision int64) (active *Job, out JobOutcome) {
 	switch {
 	case j == nil || j.BindingRevision != revision:
 		return nil, JobNone
+	case j.active() && j.Kind == JobSeason && j.Outcome != JobDownloading:
+		return j, JobLooking
 	case j.active():
 		return j, cmp.Or(j.Outcome, JobLooking)
 	case j.Status == JobFailed && j.Kind == JobSeason:

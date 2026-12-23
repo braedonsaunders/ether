@@ -961,7 +961,15 @@ func (s *signal) take() (<-chan struct{}, uint64) {
 
 func (w worker) advance(ctx context.Context, j keep.Job, a action, r Result) (keep.Job, error) {
 	return w.store.Advance(ctx, j, w.node, w.epoch, func(tx *keep.Store, current keep.Job, now time.Time, valid bool) (keep.Job, error) {
-		next, ok := transition(current, event{action: a, node: w.node, now: now, current: valid, result: r, jitter: rand.Float64()})
+		adding := false
+		if current.Kind == keep.JobSeason && a == finish {
+			open, err := tx.TitleDispatches(ctx, current.KeepID, current.TitleKey)
+			if err != nil {
+				return keep.Job{}, err
+			}
+			adding = slices.ContainsFunc(open, func(d keep.Dispatch) bool { return d.JobID == current.ID })
+		}
+		next, ok := transition(current, event{action: a, node: w.node, now: now, current: valid, result: r, jitter: rand.Float64(), adding: adding})
 		if !ok {
 			return keep.Job{}, keep.ErrStale
 		}

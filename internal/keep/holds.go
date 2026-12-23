@@ -305,8 +305,9 @@ func (s *Store) publishLocked(ctx context.Context, former int64, h Hold, r Route
 }
 
 // lockLive locks the live descriptor with key, if there is one, and
-// reports whether it exists and is private.
-func (s *Store) lockLive(ctx context.Context, h Hold, b Binding) (live, private bool, err error) {
+// reports whether it exists and is private. ErrStale: it is not what one of bs
+// was proven by.
+func (s *Store) lockLive(ctx context.Context, h Hold, bs ...Binding) (live, private bool, err error) {
 	var crc int64
 	var kind string
 	var privacy int
@@ -316,8 +317,10 @@ func (s *Store) lockLive(ctx context.Context, h Hold, b Binding) (live, private 
 	} else if err != nil {
 		return false, false, err
 	}
-	if p := b.proof; p != nil && (kind != core.ProtocolTorrent || h.Protocol != kind || h.VaultKey != string(vault.TorrentKey(h.ContentKey)) || p.key != h.VaultKey || p.path != b.FilePath || p.size != b.FileSize || p.crc != crc) {
-		return false, false, ErrStale
+	for _, b := range bs {
+		if p := b.proof; p != nil && (kind != core.ProtocolTorrent || h.Protocol != kind || h.VaultKey != string(vault.TorrentKey(h.ContentKey)) || p.key != h.VaultKey || p.path != b.FilePath || p.size != b.FileSize || p.crc != crc) {
+			return false, false, ErrStale
+		}
 	}
 	return true, privacy == 1, nil
 }

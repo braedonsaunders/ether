@@ -427,14 +427,13 @@ func TestConcurrentDispatchOneWins(t *testing.T) {
 }
 
 // BindSelection records the item and the exact file IDs by dispatch ID,
-// also after an Unkeep; the item never changes and at most two selections
-// are recorded.
+// while the add's job is at work; the item never changes and at most two
+// selections are recorded.
 func TestBindSelection(t *testing.T) {
 	s, db, clock := newTestStore(t)
 	ctx := t.Context()
 	j := runningJob(t, s, clock, 1)
 	d := must(s.BeginDispatch(ctx, dispatchFor(j, "acct", hashA)))
-	must(s.RemoveReason(ctx, j.KeepID, owner))
 	clock.db = clock.db.Add(time.Second)
 	got := must(s.BindSelection(ctx, d.ID, "ITEM1", []string{"3", "1"}))
 	if got.ItemID != "ITEM1" || !slices.Equal(got.Selected, []string{"3", "1"}) || got.SelectCount != 1 || got.State != DispatchSelecting || !got.UpdatedAt.Equal(clock.db) || !got.AuthorizedAt.Equal(d.AuthorizedAt) {
@@ -453,6 +452,12 @@ func TestBindSelection(t *testing.T) {
 	must(db.ExecContext(ctx, `UPDATE keep_dispatches SET queue_id='Q1' WHERE dispatch_id=?`, q.ID))
 	if _, err := s.BindSelection(ctx, q.ID, "ITEM1", []string{"1"}); !errors.Is(err, ErrStale) {
 		t.Fatalf("a queued dispatch: %v", err)
+	}
+	gone := runningJob(t, s, clock, 3)
+	left := must(s.BeginDispatch(ctx, dispatchFor(gone, "acct", hashOf(3))))
+	must(s.RemoveReason(ctx, gone.KeepID, owner))
+	if _, err := s.BindSelection(ctx, left.ID, "ITEM3", []string{"1"}); !errors.Is(err, ErrStale) {
+		t.Fatalf("after an Unkeep: %v", err)
 	}
 	if _, err := s.BindSelection(ctx, "unknown", "ITEM1", []string{"1"}); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("unknown dispatch: %v", err)

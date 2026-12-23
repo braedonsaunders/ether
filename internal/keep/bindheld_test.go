@@ -45,31 +45,73 @@ func heldShow(t *testing.T, episodes int) (*showWorld, []Fill) {
 
 func fine() error { return nil }
 
-// All are bound, a page in one transaction with one word to those who listen,
-// and whose item it is stays as it was.
+// All are bound in one transaction with one word to those who listen, which
+// makes nobody read everything again, and whose item it is stays as it was.
 func TestBindHeld(t *testing.T) {
-	w, fills := heldShow(t, 71)
+	w, fills := heldShow(t, BindMost+1)
 	ctx := t.Context()
 	var heard []string
 	defer w.s.OnEvidence(func(_ context.Context, keys []string) {
-		heard = append(heard, slices.DeleteFunc(slices.Clone(keys), func(k string) bool { return k[0] == 'h' })...)
+		heard = append(heard, keys...)
 	})()
-	bound := must(w.s.BindHeld(ctx, w.show.ID, hashOf(1), fills, fine))
-	if len(bound) != 70 || !slices.Equal(heard, []string{EvidenceShow(w.show.ID), EvidenceShow(w.show.ID)}) {
+	bound := must(w.s.BindHeld(ctx, w.show.ID, hashOf(1), false, fills, fine))
+	if len(bound) != BindMost || !slices.Equal(slices.Compact(heard), []string{EvidenceShow(w.show.ID)}) {
 		t.Fatalf("%d bound, heard %v", len(bound), heard)
 	}
-	for n := 2; n <= 71; n++ {
+	for n := 2; n <= BindMost+1; n++ {
 		b := must(w.s.Bindings(ctx, w.find(sxe(1, n)).ID))[0]
 		if b.HoldID == 0 || b.FilePath != fmt.Sprint("e", n) || b.ReleaseID != b.FilePath || b.BoundBy != BoundByMatch {
 			t.Fatalf("episode %d: %+v", n, b)
 		}
 	}
 	wantSaid(t, w.s, sxe(1, 9), "kept monitor", "tied match")
-	if r := must(w.s.AllRoutes(ctx, 1)); len(r) != 1 || r[0].Origin != OriginAdded || !r[0].Selection.Covers("e71") {
+	if r := must(w.s.AllRoutes(ctx, 1)); len(r) != 1 || r[0].Origin != OriginAdded || !r[0].Selection.Covers("e65") {
 		t.Errorf("routes %+v", r)
 	}
-	if again := must(w.s.BindHeld(ctx, w.show.ID, hashOf(1), fills, fine)); len(again) != 0 {
+	if again := must(w.s.BindHeld(ctx, w.show.ID, hashOf(1), false, fills, fine)); len(again) != 0 {
 		t.Errorf("bound again %v", again)
+	}
+	if _, err := w.s.BindHeld(ctx, w.show.ID, hashOf(1), false, append(fills, fills[0]), fine); !errors.Is(err, errTooMany) {
+		t.Errorf("too many: %v", err)
+	}
+}
+
+// Of a title the show does not keep, and that is bound to the same torrent, is
+// told by itself.
+func TestBindHeldTellsOthers(t *testing.T) {
+	w, fills := heldShow(t, 3)
+	ctx := t.Context()
+	lead := w.find(sxe(1, 1))
+	w.person()
+	w.exec(`DELETE FROM keep_reasons WHERE keep_id=? AND reason='monitor'`, lead.ID)
+	var heard []string
+	defer w.s.OnEvidence(func(_ context.Context, keys []string) { heard = append(heard, keys...) })()
+	must(w.s.BindHeld(ctx, w.show.ID, hashOf(1), false, fills, fine))
+	slices.Sort(heard)
+	if !slices.Equal(slices.Compact(heard), []string{EvidenceKeep(lead.ID), EvidenceShow(w.show.ID)}) {
+		t.Errorf("heard %v", heard)
+	}
+}
+
+// A torrent no title is bound to is held for whoever has a file in it.
+func TestBindHeldLoose(t *testing.T) {
+	w, fills := heldShow(t, 4)
+	ctx := t.Context()
+	w.exec(`UPDATE keep_bindings SET hold_id=NULL WHERE title_key=?`, sxe(1, 1))
+	w.exec(`UPDATE keep_routes SET next_due=NULL`)
+	if _, bound, loose, err := w.s.TorrentHold(ctx, hashOf(1)); err != nil || bound || !loose {
+		t.Fatal(bound, loose, err)
+	}
+	if bound := must(w.s.BindHeld(ctx, w.show.ID, hashOf(1), true, fills, fine)); len(bound) != 3 {
+		t.Fatalf("bound %v", bound)
+	}
+	var due sql.NullInt64
+	check(t, w.db.QueryRowContext(ctx, `SELECT next_due FROM keep_routes`).Scan(&due))
+	if !due.Valid {
+		t.Error("nobody looks after the item")
+	}
+	if _, bound, loose, err := w.s.TorrentHold(ctx, hashOf(1)); err != nil || !bound || loose {
+		t.Error(bound, loose, err)
 	}
 }
 
@@ -109,6 +151,8 @@ func TestBindHeldMeanwhile(t *testing.T) {
 		{"the show stopped", (*showWorld).stop, 0, nil},
 		{"the show does nothing by itself", func(w *showWorld) { w.change(ShowEdit{Auto: &off}) }, 0, nil},
 		{"the lead let go", func(w *showWorld) { w.exec(`UPDATE keep_bindings SET hold_id=NULL WHERE title_key=?`, sxe(1, 1)) }, 0, ErrStale},
+		{"the item under another provider of the account", func(w *showWorld) { w.exec(`UPDATE keep_routes SET provider_id='rd-0'`) }, 4, nil},
+		{"the item was failed before it was read", func(w *showWorld) { w.exec(`UPDATE keep_routes SET status='failed'`) }, 4, nil},
 		{"the item gone", func(w *showWorld) { w.exec(`UPDATE keep_routes SET status='gone'`) }, 0, ErrStale},
 		{"the record rewritten", func(w *showWorld) { w.exec(`UPDATE vault_releases SET crc=8`) }, 0, ErrStale},
 		{"the record dead", func(w *showWorld) { w.exec(`UPDATE vault_releases SET dead=1`) }, 0, ErrStale},
@@ -121,7 +165,7 @@ func TestBindHeldMeanwhile(t *testing.T) {
 			ctx := t.Context()
 			tc.change(w)
 			before := snapshot(t, w.db)
-			bound, err := w.s.BindHeld(ctx, w.show.ID, hashOf(1), fills, fine)
+			bound, err := w.s.BindHeld(ctx, w.show.ID, hashOf(1), false, fills, fine)
 			if len(bound) != tc.bound || !errors.Is(err, tc.err) || tc.err == nil && err != nil {
 				t.Fatalf("bound %v, %v", bound, err)
 			}
@@ -130,41 +174,19 @@ func TestBindHeldMeanwhile(t *testing.T) {
 			}
 			if tc.err == boom {
 				w.s.commit = nil
-				if again := must(w.s.BindHeld(ctx, w.show.ID, hashOf(1), fills, fine)); len(again) != 4 {
+				if again := must(w.s.BindHeld(ctx, w.show.ID, hashOf(1), false, fills, fine)); len(again) != 4 {
 					t.Errorf("then bound %v", again)
 				}
 			}
 		})
 	}
 	w, fills := heldShow(t, 3)
-	if _, err := w.s.BindHeld(t.Context(), w.show.ID, hashOf(1), fills, func() error { return ErrStale }); !errors.Is(err, ErrStale) {
+	fills[0].Allowed = func() bool { return false }
+	if bound := must(w.s.BindHeld(t.Context(), w.show.ID, hashOf(1), false, fills, fine)); len(bound) != 1 || bound[0] == fills[0].KeepID {
+		t.Errorf("one is blocked meanwhile: bound %v", bound)
+	}
+	w, fills = heldShow(t, 3)
+	if _, err := w.s.BindHeld(t.Context(), w.show.ID, hashOf(1), false, fills, func() error { return ErrStale }); !errors.Is(err, ErrStale) {
 		t.Errorf("a private torrent chosen as public: %v", err)
-	}
-}
-
-// Cut between two pages, the first stays bound and is reported; the next call
-// binds the rest.
-func TestBindHeldCutBetweenPages(t *testing.T) {
-	w, fills := heldShow(t, 71)
-	ctx := t.Context()
-	boom, commits := errors.New("cut"), 0
-	w.s.commit = func(tx *sql.Tx) error {
-		if commits++; commits == 2 {
-			_ = tx.Rollback()
-			return boom
-		}
-		return tx.Commit()
-	}
-	bound, err := w.s.BindHeld(ctx, w.show.ID, hashOf(1), fills, fine)
-	if !errors.Is(err, boom) || len(bound) != showPage {
-		t.Fatalf("%d bound, %v", len(bound), err)
-	}
-	if rest := must(w.s.BindHeld(ctx, w.show.ID, hashOf(1), fills, fine)); len(rest) != 70-showPage {
-		t.Fatalf("then %d bound", len(rest))
-	}
-	for n := 2; n <= 71; n++ {
-		if b := must(w.s.Bindings(ctx, w.find(sxe(1, n)).ID))[0]; b.HoldID == 0 || b.Revision != 2 {
-			t.Fatalf("episode %d: %+v", n, b)
-		}
 	}
 }
