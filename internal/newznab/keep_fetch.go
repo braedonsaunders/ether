@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -27,6 +28,23 @@ func (m *Manager) KeepMayFetch(r core.Release) bool {
 func (m *Manager) KeepPrivate(ctx context.Context, r core.Release) bool {
 	cl, _, ok := m.indexerUsenetRelease(r)
 	return ok && (cl.publicIndexer == nil || !cl.publicIndexer(ctx, cl.Config()))
+}
+
+// KeepLater is r with its GUID and link as they can be written down for a later
+// download: without what gives access to the indexer, which is added again when it
+// is asked. ok is false for a release Keep may not download, and for one at an
+// address other than the indexer's own, which could carry anything.
+func (m *Manager) KeepLater(r core.Release) (_ core.Release, ok bool) {
+	cl, r, ok := m.indexerUsenetRelease(r)
+	if !ok || !cl.keepGrabSource(r) || r.NZBURL == "" {
+		return r, false
+	}
+	u, err := url.Parse(r.NZBURL)
+	if err != nil || !isSameOriginLink(cl.Config(), u, r.NZBURL) {
+		return r, false
+	}
+	r.GUID, r.NZBURL = cl.StripLinkAuth(r.GUID), cl.StripLinkAuth(r.NZBURL)
+	return r, true
 }
 
 // KeepNames is the indexer r comes from and every name its receipts go by

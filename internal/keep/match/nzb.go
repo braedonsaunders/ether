@@ -29,6 +29,9 @@ type Usenet struct {
 	Names func(core.Release) (indexer string, names []string)
 	// Stored is the vault key of the release's NZB, "" when it has none.
 	Stored func(context.Context, core.Release) (vault.Key, error)
+	// Later is a release with its GUID and link as they are written down (keep.Pick);
+	// false if it could not be downloaded later.
+	Later func(core.Release) (core.Release, bool)
 	// Fetch downloads the NZB into the vault, under the receipt in its
 	// context. End is what its error says; sent: the request left.
 	Fetch func(context.Context, core.Release) (vault.Key, error)

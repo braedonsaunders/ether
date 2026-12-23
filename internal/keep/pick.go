@@ -57,10 +57,16 @@ type Pick struct {
 	// offered it (Job.Fed). Language is that of the source's releases
 	// (core.Release.SourceLanguage). Audio has the languages of this one that its name
 	// does not have, with commas between them, and Posted is when it was posted, in
-	// milliseconds; only feeds say those.
+	// milliseconds. Only feeds say those, but for when an NZB was posted, which the
+	// search says that found it.
 	Language string `json:"language,omitempty"`
 	Audio    string `json:"audio,omitempty"`
 	Posted   int64  `json:"posted,omitempty"`
+	// GUID and Link are how an NZB is asked for that an earlier search found: Link
+	// is at the indexer's own address, without what gives access to it. A pick is
+	// looked for again and has neither.
+	GUID string `json:"guid,omitempty"`
+	Link string `json:"link,omitempty"`
 	// By, FileSize and Account are of a release that is put back (Job.Repairs):
 	// what had made it the title's choice, which it is again, the size of its
 	// file, and the account that lost it.

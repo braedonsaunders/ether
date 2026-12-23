@@ -212,6 +212,10 @@ func (p *pass) look(ctx context.Context, j keep.Job, t *core.Title, exact, sendi
 	return l, err
 }
 
+// askedNZBs is how many NZBs are written down of a search, beside keep.MaxAdds
+// torrents. Trying one costs a download from the indexer's daily share.
+const askedNZBs = 10
+
 // asked is the search a person asked for. What it finds is written down before
 // anything is done with it.
 func (p *pass) asked(j keep.Job) searcher {
@@ -227,14 +231,25 @@ func (p *pass) asked(j keep.Job) searcher {
 			return out.Eligible, err
 		}
 		var found []keep.Pick
+		torrents, nzbs := 0, 0
 		for _, r := range out.Eligible {
-			if len(found) == keep.MaxAdds {
-				break
-			}
-			if r.Protocol != core.ProtocolTorrent || !torrentHash(r.TorrentInfoHash()) {
+			f := keep.Pick{Version: 1, Source: r.IndexerID, Release: r.ID, Content: r.TorrentInfoHash(), Name: r.Name, Size: r.Size, Private: r.Private, Language: r.SourceLanguage}
+			switch {
+			case r.Protocol == core.ProtocolTorrent && torrentHash(f.Content) && torrents < keep.MaxAdds:
+				torrents++
+			case r.Protocol == core.ProtocolUsenet && nzbs < askedNZBs && p.nzbs():
+				later, ok := p.Usenet.Later(r)
+				if !ok {
+					continue // it could not be asked for later
+				}
+				nzbs++
+				f.Protocol, f.Content, f.GUID, f.Link = keep.UsenetProtocol, "", later.GUID, later.NZBURL
+				if !r.PubDate.IsZero() {
+					f.Posted = r.PubDate.UnixMilli()
+				}
+			default:
 				continue
 			}
-			f := keep.Pick{Version: 1, Source: r.IndexerID, Release: r.ID, Content: r.TorrentInfoHash(), Name: r.Name, Size: r.Size, Private: r.Private, Language: r.SourceLanguage}
 			if r.Target != nil { // what its source said; the rest is the title's
 				b, jerr := json.Marshal(core.ReleaseTarget{PackID: r.Target.PackID, FileName: r.Target.FileName, ReportedIDs: r.Target.ReportedIDs})
 				if jerr != nil {

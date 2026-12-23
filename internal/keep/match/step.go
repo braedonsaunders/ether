@@ -160,6 +160,8 @@ type Resume struct {
 	Language string `json:"language,omitempty"`
 	Audio    string `json:"audio,omitempty"`
 	Posted   int64  `json:"posted,omitempty"`
+	GUID     string `json:"guid,omitempty"` // of an NZB found earlier (keep.Pick)
+	Link     string `json:"link,omitempty"`
 	// Of a release that is put back (keep.Pick).
 	By        keep.BoundBy `json:"by,omitempty"`
 	FileSize  int64        `json:"file_size,omitempty"`
@@ -1387,12 +1389,16 @@ func (r Resume) exact(rows []core.Release) ([]core.Release, Resume) {
 	return out, r
 }
 
-// itself makes the row of the offered torrent the release the season's job
-// carries: a strict pin gives it as another source listed it.
+// itself makes the row of the offered release what was found or what the season's job
+// carries: a strict pin gives a torrent as another source listed it.
 func (r Resume) itself(rows []core.Release) []core.Release {
 	var out []core.Release
 	for _, row := range rows {
-		if row.TorrentInfoHash() == r.Content && len(out) == 0 {
+		same := row.Protocol == core.ProtocolTorrent && row.TorrentInfoHash() == r.Content
+		if r.Protocol == keep.UsenetProtocol {
+			same = row.Protocol == core.ProtocolUsenet && row.IndexerID == r.Source && row.GUID == r.GUID
+		}
+		if same && len(out) == 0 {
 			row.ID, row.IndexerID, row.Name, row.Size = r.Release, r.Source, r.Name, r.Size
 			if mine := r.target(); mine != nil && row.Target != nil {
 				target := *row.Target
@@ -1411,10 +1417,13 @@ func offered(p keep.Pick) (r Resume) {
 	return r
 }
 
-// release is what a season's job carries, or one that is offered it, as its source
-// listed it.
+// release is what was found, what a season's job carries, or what is offered a job, as
+// its source listed it.
 func (r Resume) release() core.Release {
 	rel := core.Release{Protocol: core.ProtocolTorrent, IndexerID: r.Source, ID: r.Release, InfoHash: r.Content, Name: r.Name, Size: r.Size, Private: r.Private, SourceLanguage: r.Language, Target: r.target()}
+	if r.Protocol == keep.UsenetProtocol {
+		rel.Protocol, rel.InfoHash, rel.GUID, rel.NZBURL = core.ProtocolUsenet, "", r.GUID, r.Link
+	}
 	if r.Posted != 0 {
 		rel.PubDate = time.UnixMilli(r.Posted)
 	}

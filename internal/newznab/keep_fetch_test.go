@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -180,6 +181,46 @@ func TestKeepWaitsAfterAWrongKey(t *testing.T) {
 		cfg.APIKey = "another"
 		if m.clients[0].UpdateConfig(cfg); !m.clients[0].keepPausedUntil().IsZero() {
 			t.Fatal("a new key is held")
+		}
+	}
+}
+
+// What an earlier search found is downloaded later, and what is written down of it
+// gives nobody access to the indexer.
+func TestKeepLater(t *testing.T) {
+	h := newGrabHouse(t, "sqlite")
+	h.cfg.APIKey = "topsecretkey"
+	keyed := func(raw string) string { return raw + "&apikey=" + h.cfg.APIKey }
+	var asked []string
+	h.serve(func(w http.ResponseWriter, r *http.Request) {
+		asked = append(asked, r.URL.Query().Get("apikey"))
+		fmt.Fprint(w, playableNZB)
+	})
+	lib, err := vault.Open(t.Context(), vault.Options{Dir: t.TempDir(), DB: h.db})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := NewManager(h.db, []config.Indexer{h.cfg}, Options{Vault: lib, Now: h.now})
+	t.Cleanup(m.Close)
+	r := h.release("a")
+	r.GUID, r.NZBURL = keyed(h.cfg.URL+"/details?id=a"), keyed(r.NZBURL)
+	later, ok := m.KeepLater(r)
+	if !ok || later.ID != r.ID || later.GUID == "" || later.NZBURL == "" || strings.Contains(later.GUID+later.NZBURL, h.cfg.APIKey) {
+		t.Fatalf("%v %q %q", ok, later.GUID, later.NZBURL)
+	}
+	back := core.Release{Protocol: core.ProtocolUsenet, IndexerID: r.IndexerID, ID: r.ID, GUID: later.GUID, NZBURL: later.NZBURL, Name: r.Name, Size: r.Size}
+	key, err := m.FetchForKeep(core.WithKeepGrab(keptContext(t.Context()), h.receipts.NewGrab()), back)
+	if err != nil || key == "" || len(asked) != 1 || asked[0] != h.cfg.APIKey {
+		t.Fatalf("%q %v, asked %d times", key, err, len(asked))
+	}
+	if same, err := m.StoredNZB(t.Context(), r); err != nil || same != key {
+		t.Errorf("the search's own row finds %q, %v", same, err)
+	}
+	elsewhere, nowhere, torrent := r, r, r
+	elsewhere.NZBURL, nowhere.NZBURL, torrent.Protocol = "https://files.example/get?t=token", "", core.ProtocolTorrent
+	for name, r := range map[string]core.Release{"elsewhere": elsewhere, "nowhere": nowhere, "torrent": torrent} {
+		if got, ok := m.KeepLater(r); ok {
+			t.Errorf("%s: %q", name, got.NZBURL)
 		}
 	}
 }

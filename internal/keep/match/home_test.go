@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"maps"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -735,5 +737,53 @@ func TestOfferCarriesWhatTheFeedSaid(t *testing.T) {
 	p.Audio, p.Posted = "", 0
 	if rel := offered(p).release(); !rel.PubDate.IsZero() {
 		t.Errorf("%+v", rel)
+	}
+}
+
+// A person's search before the home release finds an NZB while somebody plays. It is
+// downloaded later by what was written down, and no indexer is searched again.
+func TestSearchOfFilmKeepsItsNZBs(t *testing.T) {
+	w := newFilmRun(t)
+	if j := w.look(0); j.Outcome != keep.JobUnreleased {
+		t.Fatalf("kept: %+v", j)
+	}
+	n := usenet(t, &w.Sources, map[string]upload{"r001": {}})
+	n.playing = true
+	posted := executionTime.Add(-day).Truncate(time.Millisecond)
+	w.Usenet.Later = func(r core.Release) (core.Release, bool) {
+		r.NZBURL = strings.TrimSuffix(r.NZBURL, "&key")
+		return r, r.ID != "elsewhere"
+	}
+	var many []core.Release
+	for i, name := range []string{"elsewhere", "r001"} {
+		many = append(many, core.Release{ID: name, IndexerID: "news", GUID: "guid-" + name, NZBURL: "https://news.example/" + name + "&key",
+			Name: fmt.Sprintf("Paper.Harbour.2025.1080p.WEB-DL.H264-G%d", i), PubDate: posted, Private: true})
+	}
+	for i := range 2 * askedNZBs {
+		r := many[1]
+		r.ID, r.GUID = fmt.Sprintf("more%d", i), fmt.Sprintf("guid-%d", i)
+		many = append(many, r)
+	}
+	w.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
+		*w.searches++
+		return many, nil
+	}
+	var offered []core.Release
+	w.Offered = func(_ context.Context, _ *core.Title, _ string, r core.Release) ([]core.Release, error) {
+		offered = append(offered, r)
+		return []core.Release{r}, nil
+	}
+	w.search()
+	j := w.look(time.Minute)
+	found, ok := j.Answer()
+	if !ok || len(found) != askedNZBs || found[0].Release != "r001" || found[0].GUID != "guid-r001" || found[0].Link != "https://news.example/r001" || !found[0].Private || len(n.fetched) != 0 {
+		t.Fatalf("%+v, %d found, downloaded %v", j, len(found), n.fetched)
+	}
+	n.playing = false
+	if j = w.look(time.Hour); j.Status != keep.JobDone || *w.searches != 1 || !slices.Equal(n.fetched, []string{"r001"}) {
+		t.Fatalf("%+v, %d searches, downloaded %v", j, *w.searches, n.fetched)
+	}
+	if r := offered[0]; r.Protocol != core.ProtocolUsenet || r.NZBURL != "https://news.example/r001" || !r.PubDate.Equal(posted) {
+		t.Errorf("offered %+v", r)
 	}
 }

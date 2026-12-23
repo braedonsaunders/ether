@@ -140,3 +140,46 @@ func TestOfferedForKeep(t *testing.T) {
 		t.Errorf("asked %+v", idx.asked)
 	}
 }
+
+// An NZB found earlier is ranked again as a torrent is, and keeps how it is asked for.
+func TestOfferedNZBForKeep(t *testing.T) {
+	s, idx := seasonService(t)
+	s.keepMayFetch = func(core.Release) bool { return true }
+	title := lanternEpisode(2, 1)
+	offer := core.Release{Protocol: core.ProtocolUsenet, IndexerID: "news", ID: "one", GUID: "guid-one", NZBURL: "https://news.example/get?id=one",
+		Name: "Paper.Lanterns.S02E01.1080p.WEB-DL.H264-GRP", Size: 2000 << 20, Private: true}
+	offered := func(name string, want bool) (row core.Release) {
+		t.Helper()
+		rows, err := s.OfferedForKeep(t.Context(), title, "1080p", offer)
+		if err != nil || len(rows) != 0 != want {
+			t.Fatalf("%s: %+v %v", name, rows, err)
+		}
+		if want && (rows[0].GUID != offer.GUID || rows[0].NZBURL != offer.NZBURL || rows[0].IndexerID != "news" || !rows[0].Private) {
+			t.Errorf("%s: %+v", name, rows[0])
+		}
+		if want {
+			row = rows[0]
+		}
+		return row
+	}
+	offered("held back", false)
+	s.keepUsenet = true
+	ranked := offered("found", true)
+	pin := func(r core.Release) {
+		t.Helper()
+		if _, err := s.PinWithFallback(t.Context(), title.Key, "", r, "", false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	other := offer
+	other.ID, other.GUID = "two", "guid-two"
+	pin(other)
+	offered("another NZB is pinned", false)
+	pin(lanternRow("torrent", offer.Name, 2000))
+	offered("a torrent is pinned", false)
+	pin(ranked)
+	offered("itself pinned", true)
+	if len(idx.asked) != 0 {
+		t.Errorf("asked %+v", idx.asked)
+	}
+}

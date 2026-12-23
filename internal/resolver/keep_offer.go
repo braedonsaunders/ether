@@ -9,7 +9,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
-// OfferedForKeep ranks rel, a torrent that an earlier search found, for t by the
+// OfferedForKeep ranks rel, a torrent or an NZB that an earlier search found, for t by the
 // stored profile, as SearchForKeep and a season search rank what they find: with
 // the same gates, blocks, pins and limits. The row for t is among those returned
 // if Keep would take it, by its torrent: a strict pin of the same one gives the
@@ -21,7 +21,7 @@ func (s *Service) OfferedForKeep(ctx context.Context, t *core.Title, profile str
 		return nil, core.ErrNotFound
 	}
 	pin, pinned := s.PinFor(t.Key)
-	if pinned = pinned && !pin.Fallback; pinned && pin.Release.TorrentInfoHash() != rel.TorrentInfoHash() {
+	if pinned = pinned && !pin.Fallback; pinned && !sameOffer(pin.Release, rel) {
 		return nil, nil // the pin chooses another
 	}
 	ctx, stop := context.WithTimeout(keepLane(ctx), keepSearchTime)
@@ -39,9 +39,18 @@ func (s *Service) OfferedForKeep(ctx context.Context, t *core.Title, profile str
 		return normalizedRows(search, []core.Release{rel}), func() error { return nil }
 	})
 	if pinned && err == core.ErrSourceUnavailable && !core.SearchCoverageFrom(ctx).MissingEvidence() {
-		return nil, nil // the pinned one is this torrent, and does not fit
+		return nil, nil // the pinned one is this release, and does not fit
 	}
 	return rows, err
+}
+
+// sameOffer reports that two releases are one: the same torrent, or what one indexer
+// calls the same.
+func sameOffer(a, b core.Release) bool {
+	if ha, hb := a.TorrentInfoHash(), b.TorrentInfoHash(); ha != "" || hb != "" {
+		return ha == hb
+	}
+	return a.IndexerID == b.IndexerID && a.GUID != "" && a.GUID == b.GUID
 }
 
 // StoredForKeep ranks what the library has for t by the stored profile, as

@@ -28,9 +28,17 @@ func (a *App) keepUsenet() *match.Usenet {
 	return &match.Usenet{
 		Set: a.fetcher.ProviderSet, Playing: a.somebodyPlays,
 		SameQuality: a.resolver.KeepSameQuality,
-		Names:       a.indexers.KeepNames, Stored: a.indexers.StoredNZB, Fetch: a.indexers.FetchForKeep, End: a.indexers.KeepFetchEnd,
+		Names:       a.indexers.KeepNames, Stored: a.indexers.StoredNZB, Fetch: a.indexers.FetchForKeep, End: a.indexers.KeepFetchEnd, Later: a.keepLater,
 		Layout: a.keepLayout, Check: a.keepCheck, Look: a.keepLook, Turn: a.keepNZBTurn,
 	}
+}
+
+// keepLater is KeepLater for the indexers' releases; the library's need no address.
+func (a *App) keepLater(r core.Release) (core.Release, bool) {
+	if vault.KeyOf(r) != "" {
+		return r, true
+	}
+	return a.indexers.KeepLater(r)
 }
 
 // keepCheck asks for every article of m. No provider that answers has to be
