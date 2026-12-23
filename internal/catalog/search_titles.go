@@ -1223,7 +1223,8 @@ func TitleNameMatcher(query string) func(core.Title) TitleNameRank {
 }
 
 // RankTitleNames preserves the existing order within each group and returns
-// the strongest title evidence in the candidate window.
+// the strongest title evidence in the candidate window. A title from outside
+// the library is evidence but leads no group: its score has placed it.
 func RankTitleNames(query string, items []core.Title) TitleNameRank {
 	if len(items) == 0 {
 		return UnmatchedTitleName
@@ -1235,6 +1236,9 @@ func RankTitleNames(query string, items []core.Title) TitleNameRank {
 	for i, item := range items {
 		ranks[i] = match(item)
 		best = max(best, ranks[i])
+		if item.SearchOutside {
+			ranks[i] = UnmatchedTitleName
+		}
 		if i > 0 && ranks[i] > ranks[i-1] {
 			ordered = false
 		}
