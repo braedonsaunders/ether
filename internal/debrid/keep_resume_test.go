@@ -17,7 +17,7 @@ func TestResumeKeepSelection(t *testing.T) {
 		want []string
 	}{
 		{"own", []string{"77:2,1"}}, {"denied pack", []string{"77:2,1", "77:2"}}, {"one left", []string{"77:2"}},
-		{"play", nil}, {"finished", nil}, {"missing", nil}, {"off", nil}, {"closed", nil}, {"foreign", nil}, {"other account", nil}, {"other hash", nil},
+		{"play", nil}, {"finished", nil}, {"downloading", nil}, {"missing", nil}, {"off", nil}, {"closed", nil}, {"foreign", nil}, {"other account", nil}, {"other hash", nil},
 		{"other item", nil}, {"other lane", nil}, {"partial", nil}, {"reconciled", nil},
 		{"spent", nil}, {"veto", nil}, {"changed hash", nil},
 		{"private", nil}, {"permission revoked during authorization", nil},
@@ -35,7 +35,10 @@ func TestResumeKeepSelection(t *testing.T) {
 			lane, proof, origin := "keep-add", "strong", "created"
 			n := 0
 			switch tc.name {
-			case "finished":
+			case "finished", "downloading":
+				if tc.name == "downloading" {
+					a.after = "downloading"
+				}
 				a.chosen = []string{"2"}
 			case "foreign":
 				row.install = "other"
@@ -104,10 +107,11 @@ func TestResumeKeepSelection(t *testing.T) {
 			if sent != (tc.want != nil) {
 				t.Errorf("selection sent %v, want %v", sent, tc.want != nil)
 			}
-			if (err == nil) != (tc.want != nil) || !slices.Equal(allowed, tc.want) || !slices.Equal(a.selects(), tc.want) || a.f.adds.Load() != 0 {
+			selected := tc.name == "finished" || tc.name == "downloading"
+			if (err == nil) != (tc.want != nil || selected) || !slices.Equal(allowed, tc.want) || !slices.Equal(a.selects(), tc.want) || a.f.adds.Load() != 0 {
 				t.Fatalf("allowed %v, selected %v, err %v", allowed, a.selects(), err)
 			}
-			if tc.want == nil && tc.name != "veto" && tc.name != "changed hash" && tc.name != "finished" && a.f.requests.Load() != 0 {
+			if tc.want == nil && tc.name != "veto" && tc.name != "changed hash" && !selected && a.f.requests.Load() != 0 {
 				t.Fatal("provider contacted without authority")
 			}
 		})

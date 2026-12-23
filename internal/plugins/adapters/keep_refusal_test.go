@@ -277,7 +277,7 @@ func runVerdict(t *testing.T, ctx context.Context, db *sql.DB, res *resolver.Ser
 			return title, nil
 		}
 		c := cluster.NewSolo(cluster.Local{Roles: config.NodeRoles{config.RoleServer}, Identity: cluster.Identity{NodeID: "node"}}, nil)
-		runner.Runner{Store: st, Cluster: c, NewPass: src.LeaderPass}.Run(walk)
+		runner.Runner{Store: st, Cluster: c, Enabled: func() bool { return true }, NewPass: src.LeaderPass}.Run(walk)
 		if errors.Is(walk.Err(), context.DeadlineExceeded) {
 			t.Fatal("walk did not reach the second title")
 		}

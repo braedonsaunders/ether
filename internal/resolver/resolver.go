@@ -28,6 +28,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/debrid"
 	"github.com/braedonsaunders/ether/internal/events"
 	"github.com/braedonsaunders/ether/internal/flight"
+	"github.com/braedonsaunders/ether/internal/keep"
 	"github.com/braedonsaunders/ether/internal/nzb"
 	"github.com/braedonsaunders/ether/internal/releasehealth"
 	"github.com/braedonsaunders/ether/internal/releaseparse"
@@ -138,6 +139,24 @@ type Options struct {
 	// later read sees the change; a change whose cluster notification is
 	// lost is seen only at such a read. It must not block.
 	PinsChanged func()
+	// PinChanged is called with a title whose strict or preferred pin may
+	// have changed (zero: every title): after this node's pin writes and
+	// before a reload of pins another node changed. It must not block.
+	PinChanged func(core.RatingKey)
+	// KeptCopy reads the kept copy of a title the Kept page calls Ready
+	// (keep.Mirror.Lookup in the Auto slot); nil: kept titles play the
+	// ordinary way.
+	KeptCopy func(core.RatingKey) (keep.Held, bool)
+	// KeptCredentials is the live debrid provider to credential map the
+	// kept copy's routes are checked against.
+	KeptCredentials func() map[string]string
+	// FetchHeld opens a recorded debrid item, never acquiring.
+	FetchHeld func(context.Context, core.Release, debrid.HeldItem) ([]byte, error)
+	// KeptOpen is told that the kept copy is opened now, before any request
+	// for it; what it returns is told how the open ended: the reason it
+	// failed, when that says something about the copy, or empty when it
+	// opened. Neither may block. Nil: nobody listens.
+	KeptOpen func(keep.Held) func(reason string)
 	// SeriesNamesake reports a same-name show with a different premiere year.
 	SeriesNamesake func(ctx context.Context, show core.RatingKey, title string, year int) (bool, error)
 	// SeriesYearConflict reports whether the catalogue holds a different
@@ -459,6 +478,12 @@ type Service struct {
 	invalidated          func(context.Context, string)
 	pinVisibilityChanged func()
 	pinsChanged          func()
+	pinChanged           func(core.RatingKey)
+	keptCopy             func(core.RatingKey) (keep.Held, bool)
+	keptCredentials      func() map[string]string
+	fetchHeld            func(context.Context, core.Release, debrid.HeldItem) ([]byte, error)
+	keptOpen             func(keep.Held) func(string)
+	kept                 keptStats
 
 	savedVersionCandidates func(context.Context, *core.Title) []core.Release
 
@@ -495,6 +520,7 @@ type Service struct {
 	quality              config.Quality
 	catalogLang          string // catalogue metadata language ("en-US"): the server's language
 	debridCachedOnly     bool
+	debridOrder          map[string]int // provider id to its place in the debrid config
 	slowPlaybackPaths    playbackSourcePaths
 	directSourceAccounts bool
 	pinUpkeep            bool // config.Availability.PinUpkeep (pin_upkeep.go)
@@ -644,6 +670,12 @@ func New(indexer core.Indexer, health core.HealthChecker, db *sql.DB, cfg config
 		events:               opts.Events,
 		pinVisibilityChanged: opts.PinVisibilityChanged,
 		pinsChanged:          opts.PinsChanged,
+		pinChanged:           opts.PinChanged,
+		keptCopy:             opts.KeptCopy,
+		keptCredentials:      opts.KeptCredentials,
+		fetchHeld:            opts.FetchHeld,
+		keptOpen:             opts.KeptOpen,
+		kept:                 keptStats{openFailed: newKeptOpenCounters()},
 	}
 	s.SetProbedMedia(opts.ProbedMedia)
 	s.bgCtx, s.bgCancel = context.WithCancel(context.Background())
@@ -791,6 +823,10 @@ func (s *Service) UpdateConfig(cfg config.Config) {
 	s.quality = cfg.Quality
 	s.catalogLang = cfg.Catalog.Language
 	s.debridCachedOnly = cfg.Debrid.CachedOnly
+	s.debridOrder = make(map[string]int, len(cfg.Debrid.Providers))
+	for i, p := range cfg.Debrid.Providers {
+		s.debridOrder[p.ID] = i
+	}
 	s.slowPlaybackPaths = configuredPlaybackPaths(cfg)
 	s.directSourceAccounts = slices.ContainsFunc(cfg.Debrid.Providers, func(p config.DebridProvider) bool { return p.Enabled }) ||
 		slices.ContainsFunc(cfg.Usenet.Providers, func(p config.UsenetProvider) bool { return p.Enabled })

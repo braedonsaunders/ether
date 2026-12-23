@@ -127,8 +127,13 @@ func TestCompleteRead(t *testing.T) {
 	s, db, _ := newTestStore(t)
 	ctx := t.Context()
 	h := must(s.PutHold(ctx, Hold{ReleaseID: "one", Protocol: "torrent", ContentKey: "abc"}))
+	k := must(s.Add(ctx, Keep{TitleKey: core.MovieKey(1)}, owner))
+	check(t, s.Bind(ctx, Binding{KeepID: k.ID, KeepRevision: k.Revision, Revision: 1, TitleKey: k.TitleKey, HoldID: h.ID, BoundBy: BoundByMatch}))
 	for _, id := range []string{"", "p", "x"} {
 		r := Route{HoldID: h.ID, AccountFP: "account", ProviderID: "rd", ItemID: id, Origin: OriginAdded, Status: RoutePending}
+		if id == "x" {
+			r.Status = RoutePresent
+		}
 		if id == "" {
 			r.Origin, r.Status = OriginServed, RouteCached
 		}
@@ -136,29 +141,29 @@ func TestCompleteRead(t *testing.T) {
 	}
 	ageRoutes(t, db)
 	a := must(s.StartRead(ctx, "rd", "account"))
-	check(t, s.CompleteRead(ctx, a, map[string]RouteStatus{"p": RoutePending, "x": RoutePresent}))
-	if err := s.CompleteRead(ctx, a, nil); !errors.Is(err, ErrStale) {
+	check(t, s.CompleteRead(ctx, a, observed(map[string]RouteStatus{"p": "", "x": RoutePresent})))
+	if err := s.CompleteRead(ctx, a, observed(nil)); !errors.Is(err, ErrStale) {
 		t.Fatal("replay", err)
 	}
 	ageRoutes(t, db)
 	a = must(s.StartRead(ctx, "rd", "account"))
-	if err := s.CompleteRead(ctx, a, map[string]RouteStatus{"p": RouteGone}); err == nil {
+	if err := s.CompleteRead(ctx, a, observed(map[string]RouteStatus{"p": RouteGone})); err == nil {
 		t.Fatal("invalid inventory")
 	}
 	if got := must(s.AccountRead(ctx, "rd", "account")); got.Generation != 1 || got.Items != 2 {
 		t.Fatal(got)
 	}
-	check(t, s.CompleteRead(ctx, a, nil))
+	check(t, s.CompleteRead(ctx, a, observed(nil)))
 	rs := must(s.Routes(ctx, h.ID, map[string]string{"rd": "account"}))
-	if rs[1].Status != RoutePending || rs[2].Status != RoutePresent || rs[1].Misses != 1 || rs[1].SeenGeneration != 1 || StateOf(Input{Bound: true, Payload: true, Routes: []FileRoute{{rs[1].Status, true}}}).Kind == Ready {
+	if rs[1].Status != RoutePending || rs[2].Status != RoutePresent || rs[1].Misses != 0 || rs[2].Misses != 1 || rs[2].SeenGeneration != 1 || StateOf(Input{Bound: true, Payload: true, Routes: []FileRoute{{rs[1].Status, true}}}).Kind == Ready {
 		t.Fatal(rs)
 	}
 	previous := must(s.AccountRead(ctx, "rd", "account")).CompleteAt
 	ageRoutes(t, db)
 	a = must(s.StartRead(ctx, "rd", "account"))
-	check(t, s.CompleteRead(ctx, a, map[string]RouteStatus{"x": RoutePresent}))
+	check(t, s.CompleteRead(ctx, a, observed(map[string]RouteStatus{"x": RoutePresent})))
 	rs = must(s.Routes(ctx, h.ID, map[string]string{"rd": "account"}))
-	if rs[0].Misses != 0 || rs[1].Status != RouteGone || rs[1].Misses != 2 || rs[2].Misses != 0 || rs[2].SeenGeneration != 3 {
+	if rs[0].Misses != 0 || rs[1].Status != RoutePending || rs[1].Misses != 0 || rs[2].Misses != 0 || rs[2].SeenGeneration != 3 {
 		t.Fatal(rs)
 	}
 	if got := must(s.AccountRead(ctx, "rd", "account")); got.Generation != 3 || !got.PreviousCompleteAt.Equal(previous) || got.Items != 1 {
