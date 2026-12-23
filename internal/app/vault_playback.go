@@ -82,7 +82,7 @@ func (a *App) vaultStreamOptions(cfg config.Config) stream.Options {
 			_ = a.vault.SetLayout(ctx, vault.Key(k), l)
 		}
 	}
-	o.OnMissing = func(id, _ string) {
+	o.OnMissing = func(id, article string) {
 		if k, ok := strings.CutPrefix(id, vaultStreamPrefix); ok && a.vault != nil {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
@@ -91,6 +91,9 @@ func (a *App) vaultStreamOptions(cfg config.Config) stream.Options {
 			// if those changed since, the miss proves nothing about these.
 			opened, known := a.streamScopes.get(vault.Key(k))
 			_ = vault.MarkPlaybackMissing(ctx, a.vault, vault.Key(k), scope, locked || !known || opened != scope)
+			if known && opened == scope {
+				a.noteNZB(vault.Key(k), article)
+			}
 		}
 	}
 	// A genuine healthy read may clear a Dead seen mid-play; ordinary

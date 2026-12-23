@@ -50,6 +50,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/httpclient"
 	"github.com/braedonsaunders/ether/internal/identity"
 	"github.com/braedonsaunders/ether/internal/keep"
+	"github.com/braedonsaunders/ether/internal/keep/match"
 	"github.com/braedonsaunders/ether/internal/keep/runner"
 	"github.com/braedonsaunders/ether/internal/lane"
 	"github.com/braedonsaunders/ether/internal/langfeat"
@@ -421,6 +422,8 @@ type App struct {
 	keepRunner    runner.Runner
 	keepMirror    *keep.Mirror    // Ready kept titles; built before the vault and resolver report to it
 	keepNotes     *keep.PlayNotes // kept-open notes Play hands over; written in the background
+	keepNZBNotes  *nzbNotes
+	keepNZBTurn   *match.NZBTurn
 	debrid        *debrid.Service
 	media         *debrid.Engine  // core.Engine + core.HealthChecker over engine
 	sources       *debrid.Indexer // core.Indexer over indexers
@@ -1186,6 +1189,9 @@ func (a *App) applyConfig(c config.Config) {
 	if accountsChanged || providersChanged {
 		a.keepMirror.MarkAll() // the kept list follows it
 	}
+	if providersChanged && a.resolver.KeepsUsenet() {
+		a.keepRunner.Store.Changed(context.Background()) // nobody has asked these for the kept NZBs
+	}
 	a.resolver.UpdateConfig(sources)
 	a.keptSources(sources)
 	previousShelfPolicy := a.catalog.PluginTitleCataloguePolicy(nil)
@@ -1442,6 +1448,9 @@ func (a *App) Run(ctx context.Context) error {
 	background.run(ctx, "keep", a.keepRunner.Run)
 	if run := a.keptRecord(); run != nil {
 		background.run(ctx, "kept ready record", func(ctx context.Context) { run(ctx) })
+	}
+	if run := a.keptNZBNotes(); run != nil {
+		background.run(ctx, "kept NZB notes", func(ctx context.Context) { run(ctx) })
 	}
 	if run := a.keptNotes(); run != nil {
 		background.run(ctx, "kept play notes", func(ctx context.Context) { run(ctx) })

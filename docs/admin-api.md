@@ -243,7 +243,11 @@ as failed or expired in two account reads at least six hours apart, no
 other item of the release is known to have the title's file, and nothing is
 replacing it. While reads leave open whether another item has it, the title
 stays `ready`, until one a day after the first such read leaves it open too. It ends when a read shows the copy finished again
-or finds another copy with the title's file. `status` is the
+or finds another copy with the title's file. `not-held/unconfirmed` is a
+copy from Usenet that is not known to be whole on the present providers: they
+are others than before and have not been asked yet, an article was missing and
+is asked for once more after an hour, or the stored NZB describes the file
+otherwise now. The stored NZB can still play. `status` is the
 state in one word: `ready`; `problem` for every `needs-you` state, and for
 `not-held/looking` when no job is working on it; `downloading`; `looking` for
 `not-held/looking` and `not-held/looking-another`; and `waiting` for the
@@ -328,9 +332,12 @@ not match the text). `places` is a list of objects such as `{"service":"Real-Deb
 one for each service with a present copy covering the file, and
 `confirmedAt` is the latest time an account read saw such a copy. The place
 of a Usenet copy is `Usenet`: nothing is on an account, the server has the
-NZB, and `confirmedAt` is when all articles of the file were last found. It
+NZB, and `confirmedAt` is when articles of the file were last asked for and
+found: all of them when it was chosen, later a sample as Play takes, and all
+again when one was missing. It is asked for again after as long as its post is
+old, a day at least and 30 days at most. It
 counts for the Usenet providers it was checked on: when they change, the
-title is no longer `ready`. A title
+title is `not-held/unconfirmed` until the new ones were asked. A title
 whose job is active has `batch`; `batches` gives the `total`, `finished`
 and `adds` of each batch on the page, on both lists. `nextAt` is when a
 timed wait runs again; a wait that only new evidence or a Search ends has

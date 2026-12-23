@@ -445,6 +445,7 @@ type Service struct {
 	// keepUsenet says whether Keep asks for Usenet releases and gets them. It
 	// is off, and only tests turn it on, until that has been proven.
 	keepUsenet                bool
+	plays                     playStarts                               // for Keep, which gives way to them
 	keepMayFetch              func(core.Release) bool                  // Options.KeepMayFetch
 	keepPrivate               func(context.Context, core.Release) bool // Options.KeepPrivate
 	forgetRejected            func(context.Context, string) (int, error)
@@ -1332,6 +1333,9 @@ func (s *Service) Resolve(ctx context.Context, req core.ResolveRequest) (*core.R
 		!req.Client.Download && !req.Client.OriginalDownload && req.Client.BroadcastBitrateKbps == 0 &&
 		!core.IsBackgroundCheck(ctx) && !core.IsSpeculative(ctx) && !core.DiscNavigation(ctx) {
 		ctx = context.WithValue(ctx, nzbOpeningBudgetKey{}, &atomic.Bool{})
+	}
+	if core.ExplicitPlay(ctx) && playbackSearch(ctx) {
+		defer s.plays.begin()()
 	}
 	resolved, err := s.resolveRequest(ctx, req)
 	if resolved != nil || s.offlineLocalFile == nil || req.Title == nil || ctx.Err() != nil ||

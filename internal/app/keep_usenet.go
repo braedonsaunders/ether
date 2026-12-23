@@ -2,8 +2,12 @@ package app
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
+	"slices"
+	"sync"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/archive"
 	"github.com/braedonsaunders/ether/internal/core"
@@ -25,7 +29,7 @@ func (a *App) keepUsenet() *match.Usenet {
 		Set: a.fetcher.ProviderSet, Playing: a.somebodyPlays,
 		SameQuality: a.resolver.KeepSameQuality,
 		Names:       a.indexers.KeepNames, Stored: a.indexers.StoredNZB, Fetch: a.indexers.FetchForKeep, End: a.indexers.KeepFetchEnd,
-		Layout: a.keepLayout, Check: a.keepCheck,
+		Layout: a.keepLayout, Check: a.keepCheck, Look: a.keepLook, Turn: a.keepNZBTurn,
 	}
 }
 
@@ -40,8 +44,141 @@ func (a *App) keepCheck(ctx context.Context, rec *vault.Record, m vault.Member) 
 	return core.CopyResult{Verdict: got.Verdict, Asked: got.Asked, Why: got.Why, Providers: got.Providers}, err
 }
 
-// somebodyPlays is the one question before each thing Keep asks of Usenet.
-func (a *App) somebodyPlays() bool { return a.activeSessionCount() > 0 }
+// keepLook asks for a file that is kept already. Where that can end with the copy
+// lost, every provider is asked for what one of them lacks.
+func (a *App) keepLook(ctx context.Context, rec *vault.Record, ask match.NZBAsk) (out match.NZBAnswer, err error) {
+	check := stream.MemberCheck{Member: ask.Member, Whole: ask.Whole, Few: ask.Few, Round: ask.Round, EveryProvider: ask.Whole, Playing: ask.Yield}
+	if f := ask.First; f != nil {
+		check.First = &stream.MissingArticle{File: f.File, Part: f.Part, ID: f.ID}
+	}
+	got, err := a.engine.CheckMember(ctx, rec, check)
+	if errors.Is(err, stream.ErrNoSavedLayout) {
+		err = errors.Join(core.ErrNotMediaFile, err)
+	}
+	out.CopyResult = core.CopyResult{Verdict: got.Verdict, Asked: got.Asked, Why: got.Why, Providers: got.Providers}
+	if m := got.Missing; m != nil {
+		out.Article = &keep.NZBArticle{File: m.File, Part: m.Part, ID: m.ID}
+	}
+	return out, err
+}
+
+// keepSet is the set of providers whose copies Keep looks after, "" for none.
+func (a *App) keepSet() string {
+	if !a.resolver.KeepsUsenet() {
+		return ""
+	}
+	return a.fetcher.ProviderSet()
+}
+
+// somebodyPlays is the one question before each thing Keep asks of Usenet. A play
+// that only starts counts too.
+func (a *App) somebodyPlays() bool { return a.activeSessionCount() > 0 || a.resolver.PlayStarts() }
+
+// nzbNotes are the stored NZBs of which this server learned something that may
+// matter to a kept title: by key, the article a play missed, or "" when the record
+// itself changed. Whoever learns it does not wait; a note lost with the server is
+// made good by the next look.
+type nzbNotes struct {
+	mu   sync.Mutex
+	of   map[vault.Key]string
+	more chan struct{}
+}
+
+// nzbNotesMost bounds the notes that wait.
+const nzbNotesMost = 1000
+
+func newNZBNotes() *nzbNotes {
+	return &nzbNotes{of: map[vault.Key]string{}, more: make(chan struct{}, 1)}
+}
+
+func (n *nzbNotes) add(key vault.Key, article string) {
+	if n == nil {
+		return
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	was, noted := n.of[key]
+	if !noted && len(n.of) >= nzbNotesMost {
+		return
+	}
+	n.of[key] = cmp.Or(article, was)
+	select {
+	case n.more <- struct{}{}:
+	default:
+	}
+}
+
+func (n *nzbNotes) take() (key vault.Key, article string, ok bool) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	for key, article = range n.of {
+		delete(n.of, key)
+		return key, article, true
+	}
+	return "", "", false
+}
+
+// noteNZB is told of a stored NZB on this server.
+func (a *App) noteNZB(key vault.Key, article string) {
+	if a.resolver != nil && a.resolver.KeepsUsenet() {
+		a.keepNZBNotes.add(key, article)
+	}
+}
+
+// keptNZBNotes returns the loop that has the kept files looked at that the notes
+// are of; nil where no store was built.
+func (a *App) keptNZBNotes() func(context.Context) {
+	n, s := a.keepNZBNotes, a.keepRunner.Store
+	if n == nil || s == nil {
+		return nil
+	}
+	return func(ctx context.Context) {
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-n.more:
+			}
+			for key, article, ok := n.take(); ok && ctx.Err() == nil; key, article, ok = n.take() {
+				if err := a.lookAtNZB(ctx, s, key, article); err != nil && ctx.Err() == nil {
+					a.log.Warn("Could not note what happened to a kept NZB", "err", err)
+				}
+			}
+		}
+	}
+}
+
+func (a *App) lookAtNZB(ctx context.Context, s *keep.Store, key vault.Key, article string) error {
+	ctx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	files, err := s.KeptNZB(ctx, key)
+	if err != nil || len(files) == 0 {
+		return err
+	}
+	if article != "" {
+		rec, _, err := vault.ReadRecordFrame(ctx, a.vault, key)
+		if err != nil {
+			return err
+		}
+		missing := stream.MissingArticle{ID: article}
+		files = slices.DeleteFunc(files, func(file string) bool {
+			if rec.Layout == nil {
+				return true
+			}
+			i := slices.IndexFunc(rec.Layout.Members, func(m vault.Member) bool { return m.Name == file })
+			if i < 0 {
+				return true // it is looked at because the record does not name it
+			}
+			needs, err := stream.MemberNeeds(rec, rec.Layout.Members[i], missing)
+			return err != nil || !needs
+		})
+		if _, err := s.MissedArticle(ctx, key, keep.NZBArticle{ID: article}, files); err != nil {
+			return err
+		}
+	}
+	_, err = s.RecordChanged(ctx, key)
+	return err
+}
 
 // keepLayout learns which files a stored posting has, the one that would play
 // for r first.

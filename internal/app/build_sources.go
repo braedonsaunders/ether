@@ -73,6 +73,7 @@ func (a *App) buildSources(ctx context.Context, cfg config.Config) error {
 	a.closers = append(a.closers, a.shutdownCloser("Usenet connections", "services", func() { _ = a.fetcher.Close() }))
 	a.keepMirror = &keep.Mirror{Log: log.With("component", "keep"), Paused: func() bool { return !a.keepOn() }, Configured: a.keepConfigured}
 	a.keepNotes = keep.NewPlayNotes(log.With("component", "keep"))
+	a.keepNZBNotes = newNZBNotes()
 	local, err := a.openStartupCache(ctx, cfg)
 	if err != nil {
 		return err

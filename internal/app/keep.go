@@ -26,6 +26,7 @@ import (
 // Build the store before debrid so even startup cleanup sees Keep's
 // references. Only a full server runs the leader loop.
 func (a *App) initKeep(installID string) {
+	a.keepNZBTurn = match.NewNZBTurn()
 	store := keep.NewStore(a.db, nil)
 	store.IndexList(a.keptAccounts)
 	store.SetRepairs(keep.RepairEnv{
@@ -66,6 +67,11 @@ func (a *App) initKeep(installID string) {
 		}},
 		Repairs: &runner.Repairs{Known: a.keptLossesKnown},
 		Alerts:  &runner.Alerts{Configured: func() map[string]string { return a.keptAccounts().Configured }, Announce: a.announceKept},
+		Checks: &runner.Checks{Set: a.keepSet, Playing: a.somebodyPlays, Look: func(ctx context.Context, leader *keep.Store, c keep.NZBCheck, set string) (keep.NZBResult, bool, error) {
+			with := sources()
+			with.Store = leader
+			return with.CheckNZB(ctx, c, set)
+		}},
 		Seasons: &runner.Seasons{Term: func(leader *keep.Store) *keep.Seasons {
 			service, held := *a.keptService(), sources()
 			service.Store, held.Store = leader, leader

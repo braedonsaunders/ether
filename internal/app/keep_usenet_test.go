@@ -7,6 +7,7 @@ import (
 	"math/rand/v2"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -144,6 +145,31 @@ func TestKeepUsenet(t *testing.T) {
 			a.fetcher.Update([]config.UsenetProvider{other})
 			if state := row().State; state.Kind == keep.Ready {
 				t.Fatal("Ready on providers nobody asked")
+			}
+			// They are, and have it all.
+			notes, end := context.WithCancel(ctx)
+			var noted sync.WaitGroup
+			noted.Go(func() { a.keptNZBNotes()(notes) })
+			defer func() { end(); noted.Wait() }()
+			a.keepRunner.Store.Changed(ctx)
+			until("Ready on the new providers", ready)
+			// One article is gone. A play that misses it has the file looked at, and
+			// it is asked for once more in an hour before the copy counts as lost.
+			gone := posting.Files[0].Segments[40].MessageID
+			srv.SetFault(func(_, arg string) nntptest.Fault {
+				if arg == gone {
+					return nntptest.Fault{Code: 430, Text: "no such article"}
+				}
+				return nntptest.Fault{}
+			})
+			a.streamScopes.note(key, a.fetcher)
+			a.vaultStreamOptions(*a.cfg.Get()).OnMissing(vaultStreamPrefix+string(key), gone)
+			until("asked for again", func(r keep.TitleRow) bool { return r.State.Detail == keep.Unconfirmed })
+			if n := row().NZB; n.Why != keep.NZBWhyMissing || n.Next.Sub(n.CheckedAt) != time.Hour {
+				t.Fatalf("%+v", n)
+			}
+			if downloads.Load() != 1 {
+				t.Fatal(downloads.Load(), "downloads")
 			}
 		})
 	}

@@ -6,6 +6,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -254,6 +255,29 @@ func (s *Service) keepTakes(protocol string) bool {
 
 // KeepsUsenet reports whether Keep gets Usenet copies on this server.
 func (s *Service) KeepsUsenet() bool { return s.keepUsenet }
+
+// playStarts counts the plays a source is being looked for.
+type playStarts struct {
+	now  atomic.Int32
+	last atomic.Int64 // when the last search ended, in nanoseconds
+}
+
+func (p *playStarts) begin() (end func()) {
+	p.now.Add(1)
+	return func() {
+		p.last.Store(time.Now().UnixNano())
+		p.now.Add(-1)
+	}
+}
+
+// playOpens is how long after its source was found a play can take to count as
+// one that runs.
+const playOpens = 10 * time.Second
+
+// PlayStarts reports whether somebody pressed Play here and does not watch yet.
+func (s *Service) PlayStarts() bool {
+	return s.plays.now.Load() > 0 || time.Since(time.Unix(0, s.plays.last.Load())) < playOpens
+}
 
 // KeepUsenetForTests lets Keep get Usenet copies. Call it before the server
 // or the matcher runs.
