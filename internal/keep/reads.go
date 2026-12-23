@@ -353,10 +353,12 @@ const (
 
 func (s *Store) applyRead(ctx context.Context, a ReadStart, c readChanges, now time.Time, complete bool) (bool, error) {
 	// An outage blocks every second miss. Record it once, on the first
-	// proposed loss. Recovery discards the whole account's negative run,
+	// reading that misses a copy in it: the provider can come back in
+	// parts, and what it then still leaves out may be too little to look
+	// like an outage. Recovery discards the whole account's negative run,
 	// including misses on this reading.
 	var notice bool
-	if c.outage && len(c.second) > 0 {
+	if c.outage && len(c.first)+len(c.second) > 0 {
 		err := changed(s.db.ExecContext(ctx, `INSERT INTO keep_account_freezes(account_fp,frozen_at) VALUES(?,?) ON CONFLICT DO NOTHING`, a.fp, ms(now)))
 		if err != nil && err != ErrStale {
 			return false, err

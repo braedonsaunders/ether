@@ -196,15 +196,15 @@ func TestObservationRecovery(t *testing.T) {
 				return at
 			}
 			read(true, false)
+			at := clock.db
 			read(false, true)
 			read(true, false)
 			if r := must(s.AllRoutes(ctx, h.ID))[0]; r.Misses != 1 || !r.SeenAt.Equal(clock.db.Add(-accountInterval)) {
 				t.Fatal(r)
 			}
 			read(true, false)
-			at := clock.db
 			if frozen() != ms(at) {
-				t.Fatal("not frozen")
+				t.Fatal("not frozen since the first reading")
 			}
 			s = clock.store(db)
 			read(true, false)
@@ -564,7 +564,7 @@ func TestObservationAccountShare(t *testing.T) {
 				read(tc.old)
 				read(tc.old)
 				if tc.old >= 3 {
-					check(t, (Service{Store: s}).ConfirmAccountLoss(ctx, Principal{Owner: true}, "a", clock.db))
+					check(t, (Service{Store: s}).ConfirmAccountLoss(ctx, Principal{Owner: true}, "a", clock.db.Add(-accountInterval)))
 				}
 				lostAt := clock.db
 				clock.db = clock.db.Add(30 * 24 * time.Hour)
@@ -659,8 +659,8 @@ func TestObservationAccountRecovery(t *testing.T) {
 				missing = len(holds)
 			}
 			read("p", 1, missing, false)
-			read("p", 1, missing, false)
 			at := clock.db
+			read("p", 1, missing, false)
 			if swapBack {
 				swapAway := func() {
 					check(t, s.RememberAccount(ctx, "p", "other", "b", func() bool { return true }))
