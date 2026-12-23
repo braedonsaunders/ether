@@ -66,6 +66,9 @@ type Service struct {
 	HeldOn      func(context.Context) (on map[string][]Place, proven bool)
 	// SavedNZBs says of each release whether its NZB is stored; nil: unknown.
 	SavedNZBs func(context.Context, []core.Release) ([]bool, error)
+	// NZBsKnown reports whether every live server knows kept NZBs as this one does
+	// (NZBCheckStep); nil for yes.
+	NZBsKnown func(context.Context) (bool, error)
 	// Compare has the leader compare the show of a kept title with the
 	// catalogue at once, and does not wait for it. Nil: when it next does.
 	Compare func(core.RatingKey)

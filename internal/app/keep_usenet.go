@@ -26,7 +26,7 @@ func (a *App) keepUsenet() *match.Usenet {
 		return nil
 	}
 	return &match.Usenet{
-		Set: a.fetcher.ProviderSet, Playing: a.somebodyPlays,
+		Set: a.fetcher.ProviderSet, Known: a.keptNZBsKnown, Playing: a.somebodyPlays,
 		SameQuality: a.resolver.KeepSameQuality,
 		Names:       a.indexers.KeepNames, Stored: a.indexers.StoredNZB, Fetch: a.indexers.FetchForKeep, End: a.indexers.KeepFetchEnd, Later: a.keepLater,
 		Layout: a.keepLayout, Check: a.keepCheck, Look: a.keepLook, Turn: a.keepNZBTurn,

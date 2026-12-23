@@ -57,6 +57,7 @@ var keptErrors = []struct {
 	{[]error{keep.ErrSearchFailed}, http.StatusServiceUnavailable, "search_failed", "The search could not be completed. Try again shortly."},
 	{[]error{keep.ErrClosing}, http.StatusServiceUnavailable, "keep_unavailable", "Keep is not available on this server."},
 	{[]error{keep.ErrChoiceStale}, http.StatusConflict, "choice_stale", "That list is out of date. Search again and choose a release."},
+	{[]error{keep.ErrOlderServer}, http.StatusConflict, "older_server", "Another Ether server still runs an older version. Update it, then choose this release."},
 	{[]error{keep.ErrNoSeason}, http.StatusConflict, "season_not_supported", "This title cannot be searched by season. Use its own Search instead."},
 	{[]error{keep.ErrNoPick}, http.StatusConflict, "no_pick", "No release was picked for this title."},
 	{[]error{keep.ErrPicked}, http.StatusConflict, "picked", "A release was picked for this title. Let Ether choose again first."},

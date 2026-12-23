@@ -67,7 +67,7 @@ func (a *App) initKeep(installID string) {
 		}},
 		Repairs: &runner.Repairs{Known: a.keptLossesKnown},
 		Alerts:  &runner.Alerts{Configured: func() map[string]string { return a.keptAccounts().Configured }, Announce: a.announceKept},
-		Checks: &runner.Checks{Set: a.keepSet, Playing: a.somebodyPlays, Known: func(ctx context.Context) (bool, error) { return a.keepKnown(ctx, keep.NZBCheckStep) }, Look: func(ctx context.Context, leader *keep.Store, c keep.NZBCheck, set string) (keep.NZBResult, bool, error) {
+		Checks: &runner.Checks{Set: a.keepSet, Playing: a.somebodyPlays, Known: a.keptNZBsKnown, Look: func(ctx context.Context, leader *keep.Store, c keep.NZBCheck, set string) (keep.NZBResult, bool, error) {
 			with := sources()
 			with.Store = leader
 			return with.CheckNZB(ctx, c, set)
@@ -170,6 +170,11 @@ func (a *App) keptShowsKnown(ctx context.Context) (bool, error) {
 // keptLossesKnown is that for lost copies.
 func (a *App) keptLossesKnown(ctx context.Context) (bool, error) {
 	return a.keepKnown(ctx, keep.RepairStep)
+}
+
+// keptNZBsKnown is that for kept NZBs.
+func (a *App) keptNZBsKnown(ctx context.Context) (bool, error) {
+	return a.keepKnown(ctx, keep.NZBCheckStep)
 }
 
 func (a *App) keepKnown(ctx context.Context, step int) (bool, error) {
@@ -464,6 +469,7 @@ func (a *App) keptService() *keep.Service {
 		if m, ok := a.vault.(vault.Membership); ok {
 			s.SavedNZBs = m.Kept
 		}
+		s.NZBsKnown = a.keptNZBsKnown
 		s.HeldOn = func(ctx context.Context) (map[string][]keep.Place, bool) {
 			on, proven := a.debrid.KeepHeldOn(ctx, store.DatabaseTime)
 			out := make(map[string][]keep.Place, len(on))

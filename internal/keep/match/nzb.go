@@ -19,6 +19,10 @@ import (
 type Usenet struct {
 	// Set is the fingerprint of the providers now, "" without any.
 	Set func() string
+	// Known reports whether every live server knows kept NZBs as this one does
+	// (keep.NZBCheckStep); nil for yes. While one does not, no job takes one: that
+	// server may get the job next.
+	Known func(context.Context) (bool, error)
 	// Playing reports that somebody plays on this server.
 	Playing func() bool
 	// SameQuality reports whether the profile holds two releases for the same
@@ -80,7 +84,7 @@ type nzbEnd struct {
 const nzbRounds = 3
 
 // nzbs reports whether Keep takes Usenet copies here now.
-func (p *pass) nzbs() bool { return p.Usenet != nil && p.Usenet.Set() != "" }
+func (p *pass) nzbs() bool { return p.Usenet != nil && !p.older && p.Usenet.Set() != "" }
 
 // tryNZB is the step's work on the NZB of rel, the one thing the step does. A
 // release that cannot be used ends it as refused, and the job goes on at once

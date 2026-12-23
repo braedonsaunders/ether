@@ -23,6 +23,8 @@ var (
 	// earlier pick or clear, or belongs to a list that expired or no longer
 	// matches the keep, its profile or the binding.
 	ErrChoiceStale = errors.New("keep: the choice is no longer current")
+	// ErrOlderServer refuses what an older server beside this one would undo.
+	ErrOlderServer = errors.New("keep: an older server of the household does not know this")
 	// ErrNoPick refuses a clear when the title has no pick to clear.
 	ErrNoPick = errors.New("keep: the title has no pick")
 	// ErrPicked refuses Search while a pick, active or failed, is the
@@ -320,7 +322,8 @@ func (s *Store) latestPick(ctx context.Context, keepID int64, key core.RatingKey
 // Pick starts the job for the release token names in the title's ready
 // candidate list. It refuses with ErrPinned under a strict pin, ErrBusy
 // while a job (but a season's) is queued or running or an add is open, and
-// ErrChoiceStale when the token is not current. The title's job is superseded,
+// ErrChoiceStale when the token is not current, and with ErrOlderServer for an NZB
+// while one of the household's servers would not know it. The title's job is superseded,
 // or else one is added; every token of the list is revoked in the same
 // transaction. The binding of a bound title moves only when the picked
 // release is published.
@@ -341,6 +344,12 @@ func (s Service) Pick(ctx context.Context, p Principal, key core.RatingKey, toke
 		return "", err
 	}
 	now := at.Story
+	nzbs := true
+	if s.NZBsKnown != nil {
+		if nzbs, err = s.NZBsKnown(ctx); err != nil {
+			return "", err
+		}
+	}
 	var next Job
 	err = s.pickTx(ctx, key, false, func(st *Store, tx *sql.Tx, k Keep, cur *Job) error {
 		choice, row, episode, err := st.choiceFor(ctx, k, key, token)
@@ -353,6 +362,9 @@ func (s Service) Pick(ctx context.Context, p Principal, key core.RatingKey, toke
 		pick := Pick{Version: 1, Protocol: choice.Protocol, Source: choice.Source, Release: choice.Release, Content: choice.Content, Target: choice.Target, Name: row.Name, Size: row.Size, Private: choice.Private, Episode: episode, Season: choice.Season}
 		if !pick.usable() {
 			return ErrChoiceStale
+		}
+		if pick.Protocol == UsenetProtocol && !nzbs {
+			return ErrOlderServer
 		}
 		successor := Job{KeepID: k.ID, TitleKey: key, Kind: JobRetry, Batch: rand.Text(), Reason: ReasonPicked, ResumeRelease: pick.Encode()}
 		if cur != nil {

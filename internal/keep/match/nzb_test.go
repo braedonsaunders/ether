@@ -1069,3 +1069,30 @@ func TestAddErrorAndNZB(t *testing.T) {
 		}
 	}
 }
+
+// Beside an older server no job takes an NZB. A picked one waits, and is had when
+// that server is gone; the others go on with torrents.
+func TestNoNZBBesideAnOlderServer(t *testing.T) {
+	for _, picked := range []bool{false, true} {
+		s, j := execution(t)
+		n := usenet(t, &s, map[string]upload{"a": {}})
+		known := false
+		s.Usenet.Known = func(context.Context) (bool, error) { return known, nil }
+		s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
+			return []core.Release{nzbRow("a", 1080)}, nil
+		}
+		if picked {
+			j.Reason, j.ResumeRelease = keep.ReasonPicked, pickOf(nzbRow("a", 1080)).encode()
+			j = must(s.Store.UpdateJob(t.Context(), j))
+		}
+		j = leaseJob(t, s, j)
+		r := s.NewPass().Run(t.Context(), j)
+		if len(n.fetched)+n.learned != 0 || r.Publish != nil || picked != errors.Is(r.Err, core.ErrSourceUnavailable) || runner.IsPermanent(r.Err) {
+			t.Fatalf("picked %v: %+v, downloaded %v", picked, r, n.fetched)
+		}
+		known = true
+		if j = follow(t, s, j); j.Status != keep.JobDone || bound(t, s, j) != "a" {
+			t.Errorf("picked %v: %+v", picked, j)
+		}
+	}
+}

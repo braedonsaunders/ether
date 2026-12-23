@@ -104,6 +104,7 @@ type request struct {
 type pass struct {
 	Sources
 	invalid                  bool
+	older                    bool // a live server does not know kept NZBs (Usenet.Known)
 	reload                   map[string]bool
 	loaded                   bool
 	readAt                   time.Time
@@ -300,6 +301,16 @@ func (p *pass) Run(ctx context.Context, j keep.Job) (out runner.Result) {
 	}
 	if !current(p.accounts) {
 		*p = *p.newPass()
+	}
+	p.older = false
+	if p.nzbs() && p.Usenet.Known != nil {
+		known, err := p.Usenet.Known(ctx)
+		if err != nil {
+			return runner.Result{Err: err}
+		}
+		if p.older = !known; p.older && exact && prior.Protocol == keep.UsenetProtocol {
+			return runner.Result{Err: core.ErrSourceUnavailable} // it waits, and is not lost
+		}
 	}
 	clear(p.states)
 	p.titled, p.own = nil, nil
