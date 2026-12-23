@@ -780,6 +780,7 @@ func TestShowLookPlans(t *testing.T) {
 	checkPlans(t, s, []planRow{
 		{"next look in order", "keep_titles_look", nextLookSQL, nil},
 		{"due shows", "keep_titles_look", dueShowsSQL + limit(20), []any{20}},
+		{"every kept show", "keep_titles_look", keptShowsSQL, nil},
 		{"a show's keeps", "keep_reasons_show", showKeepsSQL, []any{"7"}},
 		{"one episode of a show", "keep_members_id", `SELECT ` + memberColumns + ` FROM keep_members WHERE show_id=? AND external_id IN (?)`, []any{7, "tmdb:101"}},
 	})

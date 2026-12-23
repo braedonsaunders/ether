@@ -180,3 +180,53 @@ func TestSourcesChanged(t *testing.T) {
 		}
 	}
 }
+
+// What the catalogue knows of the shows is brought up to date when no season has
+// anything to do. A show that changes during a search is seen to after it, once
+// the pause since the last one is over. With Keep off nobody is asked.
+func TestShowUpdatesBesideSeasons(t *testing.T) {
+	h := newHarness(t)
+	src := h.season(0)
+	src.hold = make(chan struct{})
+	asked := make(chan int64, 9)
+	h.seasons.Updates = func(leader *keep.Store) *keep.ShowUpdates {
+		return &keep.ShowUpdates{Store: leader,
+			Episodes: func(_ context.Context, show core.RatingKey) (core.EpisodeList, error) {
+				return core.EpisodeList{Show: show}, nil
+			},
+			Refresh: func(_ context.Context, show core.RatingKey) (time.Time, error) {
+				asked <- show.TMDB()
+				return time.Time{}, nil
+			}}
+	}
+	h.off.Store(true)
+	h.start()
+	h.idle()
+	h.s.Changed(t.Context())
+	h.idle()
+	if len(asked) != 0 {
+		t.Fatal("asked with Keep off")
+	}
+	h.off.Store(false)
+	h.s.Changed(t.Context())
+	select {
+	case n := <-asked:
+		if n != 1 {
+			t.Errorf("show %d", n)
+		}
+	case <-time.After(hang):
+		t.Fatal("no refresh")
+	}
+	select {
+	case <-src.begun:
+	case <-time.After(hang):
+		t.Fatal("no search")
+	}
+	must(0, h.s.LookAt(t.Context(), core.ShowKey(1)))
+	close(src.hold)
+	for src.sleeps() != 5*time.Second {
+	}
+	if len(asked) != 0 {
+		t.Error("asked again")
+	}
+}

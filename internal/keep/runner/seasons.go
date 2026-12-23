@@ -18,6 +18,10 @@ import (
 type Seasons struct {
 	// Term makes what a term works with, on the leader's store.
 	Term func(*keep.Store) *keep.Seasons
+	// Updates makes what keeps the catalogue's knowledge of the kept shows up to
+	// date, on the leader's store; nil: nothing does. The loop comes to it when it
+	// has nothing else to do.
+	Updates func(*keep.Store) *keep.ShowUpdates
 
 	accounts atomic.Bool // they changed, and no loop has been told yet
 	source   atomic.Bool // there is a new one, and no loop has been told yet
@@ -51,15 +55,20 @@ func (s *Seasons) anySource() bool {
 	return s.sources == nil || len(s.sources) > 0
 }
 
-// seasonLoop works for the seasons until ctx ends: while there is something to
-// do at once, then when the next one is due, a wake comes or a turn of the jobs
-// did something (ended). While Keep is off it starts nothing and sleeps until a
+// seasonLoop works for the seasons until ctx ends, and between them for what the
+// catalogue knows of their shows (Updates): while there is something to do at
+// once, then when the next one is due, a wake comes or a turn of the jobs did
+// something (ended). While Keep is off it starts nothing and sleeps until a
 // wake, which switching Keep on is. A failure that could be written down holds up its season
 // alone, any other is tried again as a turn is.
 func (r Runner) seasonLoop(ctx context.Context, store *keep.Store, wake, ended *signal) {
 	term := r.Seasons.Term(store)
 	term.Sources = r.Seasons.anySource
 	r.Seasons.source.Store(false) // of a time when another server led, which saw to it
+	var updates *keep.ShowUpdates
+	if r.Seasons.Updates != nil {
+		updates = r.Seasons.Updates(store)
+	}
 	failed := 0
 	for ctx.Err() == nil {
 		// Taken before the work: what changes during it is met by another turn.
@@ -79,6 +88,13 @@ func (r Runner) seasonLoop(ctx context.Context, store *keep.Store, wake, ended *
 		}
 		r.seams.note("seasons")
 		did, wait, err := term.Next(ctx)
+		if !did && updates != nil && ctx.Err() == nil && !errors.Is(err, keep.ErrNotLeader) {
+			updated, next, failed := updates.Next(ctx)
+			did, err = updated, errors.Join(err, failed)
+			if wait <= 0 || next > 0 && next < wait {
+				wait = next
+			}
+		}
 		if errors.Is(err, keep.ErrNotLeader) || ctx.Err() != nil {
 			report(ctx, err)
 			return

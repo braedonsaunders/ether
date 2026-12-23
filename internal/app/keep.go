@@ -18,6 +18,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/keep/match"
 	"github.com/braedonsaunders/ether/internal/keep/runner"
 	"github.com/braedonsaunders/ether/internal/store"
+	"github.com/braedonsaunders/ether/internal/tmdb"
 	"github.com/braedonsaunders/ether/internal/vault"
 )
 
@@ -55,8 +56,21 @@ func (a *App) initKeep(installID string) {
 			service, held := *a.keptService(), sources()
 			service.Store, held.Store = leader, leader
 			return &keep.Seasons{Store: leader, Search: service.SearchSeasonAuto, Bind: held.BindEpisodes, Searchable: a.seasonSearchable, AddsOn: addsOn, Known: a.keptShowsKnown}
-		}},
+		}, Updates: a.showUpdates},
 	}
+}
+
+// showUpdates has the catalogue learn what kept shows need of it. It gives way to
+// what people ask the catalogue and TMDB for.
+func (a *App) showUpdates(leader *keep.Store) *keep.ShowUpdates {
+	behind := func(ctx context.Context) context.Context { return tmdb.Background(store.WithBackgroundDB(ctx)) }
+	return &keep.ShowUpdates{Store: leader, Episodes: a.catalog.StoredEpisodeList,
+		Refresh: func(ctx context.Context, show core.RatingKey) (time.Time, error) {
+			return a.catalog.RefreshSchedule(behind(ctx), show)
+		},
+		Load: func(ctx context.Context, show core.RatingKey, seasons []int) (int, error) {
+			return a.catalog.LoadSeasons(behind(ctx), show, seasons)
+		}}
 }
 
 // keepOn is the owner's switch for Keep as a whole (config keep.enabled). The

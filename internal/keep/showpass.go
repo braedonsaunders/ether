@@ -84,8 +84,8 @@ const (
 	// most rows one statement names.
 	showPage    = 64
 	membersPage = 256
-	// showLookEvery is the longest a show is not looked at. Nothing tells of a
-	// change of the catalogue.
+	// showLookEvery is the longest a show is not looked at. ShowUpdates tells of
+	// what it had the catalogue load, and nothing of any other change there.
 	showLookEvery = 24 * time.Hour
 	// ShowRetry is when a show is looked at again that could not be read or
 	// written.
