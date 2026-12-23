@@ -154,6 +154,9 @@ func (a *App) buildDiscovery() {
 			a.publishWatchlistChange(ctx, userID, title.Key, frontend.EventCauseUnavailable)
 		},
 		OnSynced: a.onWatchlistSynced,
+		OnChanged: func(viewer int64) {
+			a.lookAtKeptList(keptListSource(keptWatchlist, viewer))
+		},
 		OnFriendsRSSChanged: func(ctx context.Context) {
 			if a.collections != nil {
 				if err := a.collections.SyncFriendsWatchlist(ctx); err != nil && a.log != nil {
