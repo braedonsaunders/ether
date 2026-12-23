@@ -5,8 +5,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"regexp"
 	"slices"
+	"sync/atomic"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/config"
@@ -90,23 +92,40 @@ type Observation struct {
 	// identified and admitted. Only then may a queue entry's absence suggest
 	// a promotion. Always false when Coverage is Failed.
 	QueueRead bool
+	// byID: the listing was read whole and is too long to prove an absence
+	// alone, so a missing item is asked for by its id (AllDebrid).
+	byID          bool
+	lookupMissing func(context.Context, string) KeepLookup
+	whole         *keepWhole
 }
 
-func (o Observation) identified() bool {
+// Identified reports whether the current entry resolved its account,
+// even if the first library page failed.
+func (o Observation) Identified() bool {
 	return o.ProviderID != "" && o.Kind != "" && o.AccountFP != "" && o.CredentialFP != "" && !o.At.IsZero() && o.Current != nil && o.Current()
 }
 
 // CanShowPresence reports whether the rows may be used as positive
 // evidence: a named, current account read at a known time.
 func (o Observation) CanShowPresence() bool {
-	return o.identified() && (o.Coverage == CoveragePartial || o.Coverage == CoverageComplete)
+	return o.Identified() && (o.Coverage == CoveragePartial || o.Coverage == CoverageComplete)
 }
 
 // CanProveAbsence reports whether a hash missing from Rows is not held:
 // only after a complete, error-free walk of a listing that can prove it.
 // An Unknown row still blocks a decision about its own hash.
 func (o Observation) CanProveAbsence() bool {
-	return o.identified() && o.Coverage == CoverageComplete && o.Absence && o.Err == nil
+	return o.Identified() && o.Coverage == CoverageComplete && o.Absence && o.Err == nil
+}
+
+// MissingLookup returns an exact torrent check only for a scheduled
+// reading with a complete walk that cannot prove loss alone: TorBox's queue
+// and torrents, and an AllDebrid list above adListAlone rows.
+func (o Observation) MissingLookup() func(context.Context, string) KeepLookup {
+	if !o.QueueRead && !o.byID || o.Coverage != CoverageComplete || o.Err != nil || !o.Identified() || !o.whole.complete() {
+		return nil
+	}
+	return o.lookupMissing
 }
 
 // keepPolicy is what Keep may read from a provider kind. Every kind in
@@ -117,8 +136,8 @@ type keepPolicy struct{ lists, absence bool }
 var keepPolicies = map[string]keepPolicy{
 	config.DebridRealDebrid: {lists: true, absence: true},
 	config.DebridAllDebrid:  {lists: true, absence: true},
-	config.DebridTorrin:     {lists: true, absence: true},
 	// Presence only until their walks are shown stable.
+	config.DebridTorrin:     {lists: true},
 	config.DebridTorBox:     {lists: true},
 	config.DebridDebridLink: {lists: true},
 	// A rolling history: never proof that an item is gone.
@@ -143,8 +162,8 @@ func keepLists(p Provider) bool {
 // priority order, on the kept background lane, refusing during explicit
 // Play; the listing writes nothing Play reads. clock is read after those
 // refusals and before the slot and the first provider request of each
-// reading; its error ends that reading before any request. A nil clock
-// leaves At zero (no authority). Errors are the provider path's own,
+// reading; its error ends that reading before any request. Without a clock or
+// a reading hook At stays zero (no authority). Errors are the provider path's own,
 // pauses included: the breaker's own check refuses a paused account. Files
 // reads details on the same lane with the same refusals; it writes nothing
 // Play reads either.
@@ -177,6 +196,10 @@ func (s *Service) observeKeepAccount(ctx context.Context, e *entry, cfg config.D
 	read := func(ctx context.Context, fn func(context.Context) error) error {
 		return s.readForKeep(ctx, e, current, fn)
 	}
+	hook, _ := ctx.Value(keepReadKey{}).(keepReadHook)
+	if clock == nil {
+		clock = hook.clock
+	}
 	started := false
 	switch {
 	case !current() || core.ExplicitPlay(ctx):
@@ -184,6 +207,7 @@ func (s *Service) observeKeepAccount(ctx context.Context, e *entry, cfg config.D
 	case clock != nil:
 		o.At, o.Err = clock(ctx)
 	}
+	ctx, o.whole = withKeepWhole(ctx)
 	if o.Err == nil {
 		o.Err = read(ctx, func(ctx context.Context) error {
 			account, err := readProviderAccount(ctx, e.p, cfg.APIKey)
@@ -206,6 +230,10 @@ func (s *Service) observeKeepAccount(ctx context.Context, e *entry, cfg config.D
 			return err
 		})
 	}
+	if o.Err == nil && !o.whole.complete() {
+		o.Err = ErrListIncomplete
+		o.QueueRead = false
+	}
 	switch {
 	case o.Err == nil:
 		o.Coverage = CoverageComplete
@@ -214,6 +242,11 @@ func (s *Service) observeKeepAccount(ctx context.Context, e *entry, cfg config.D
 	default:
 		o.Coverage = CoverageFailed
 		o.QueueRead = false
+	}
+	if hook.record != nil && o.Identified() {
+		if err := hook.record(ctx, o); err != nil {
+			return Observation{ProviderID: o.ProviderID, Kind: o.Kind, CredentialFP: o.CredentialFP, Coverage: CoverageFailed, Err: err}
+		}
 	}
 	o.Files = func(ctx context.Context, hash, id string) (files []KeepFile, err error) {
 		err = read(ctx, func(ctx context.Context) error {
@@ -233,6 +266,8 @@ func (s *Service) observeKeepAccount(ctx context.Context, e *entry, cfg config.D
 	return o
 }
 
+const keepReadTimeout = 20 * time.Second
+
 // readForKeep runs fn on e under a Keep reading's refusals (e no longer
 // current, explicit Play, the breaker's pause, a busy account), on the kept
 // background lane, within 20 s.
@@ -240,7 +275,7 @@ func (s *Service) readForKeep(ctx context.Context, e *entry, current func() bool
 	if !current() || core.ExplicitPlay(ctx) {
 		return ErrListIncomplete
 	}
-	ctx, cancel := context.WithTimeout(core.WithIndexerPurpose(core.WithKeptBackground(ctx), core.IndexerPurposeKeep), 20*time.Second)
+	ctx, cancel := context.WithTimeout(core.WithIndexerPurpose(core.WithKeptBackground(ctx), core.IndexerPurposeKeep), keepReadTimeout)
 	defer cancel()
 	if err := e.blocked(s.now()); err != nil {
 		return err
@@ -255,8 +290,8 @@ func (s *Service) readForKeep(ctx context.Context, e *entry, current func() bool
 const keepQueuedPrefix = "queued:"
 
 // inventory is the matcher's view. It omits failed rows (the matcher would
-// probe their details), keeps the account-level error for an Unknown row,
-// and spells a queue id "queued:<id>".
+// probe their details), names the hash of an Unknown row as uncertain, and
+// spells a queue id "queued:<id>".
 func (o Observation) inventory() KeepInventory {
 	inv := KeepInventory{Refresh: o.refresh, ProviderID: o.ProviderID, Kind: o.Kind, Fingerprint: o.AccountFP, CredentialFP: o.CredentialFP,
 		Items: make(map[string][]KeepItem), Err: o.Err, Current: o.Current, Files: o.Files}
@@ -265,9 +300,10 @@ func (o Observation) inventory() KeepInventory {
 		case ObservedFailed:
 			continue
 		case ObservedUnknown:
-			if inv.Err == nil {
-				inv.Err = ErrListIncomplete
+			if inv.Uncertain == nil {
+				inv.Uncertain = map[string]bool{}
 			}
+			inv.Uncertain[r.Hash] = true
 			continue
 		}
 		id := r.ID
@@ -287,20 +323,133 @@ const adStatusLastError = 15
 // text and never rounded through a float. The id cap bounds its length.
 var reKeepNumericID = regexp.MustCompile(`^[1-9][0-9]*$`)
 
-// keepADMagnets decodes AllDebrid's listing for Keep only (Play's decoder
-// is unchanged): an empty account is proved only by an explicit [];
-// a missing, null or {} magnets field is an incomplete read.
-func keepADMagnets(raw json.RawMessage) ([]adListed, error) {
-	rows, err := decodeADMagnetList(raw, true)
-	if err != nil || len(rows) > 0 {
-		return rows, err
-	}
-	// The decoder accepted it with no rows: an array here can only be [].
+// keepADRows decodes AllDebrid's magnets for Keep only (Play's decoder is
+// unchanged). one reports a single magnet written as a bare object: the
+// answer about one id, but only a sighting in a listing, where nothing but
+// an array is the account's list.
+func keepADRows(data json.RawMessage) (rows []keepListed[adListed], one bool, err error) {
 	var wrap struct {
 		Magnets json.RawMessage `json:"magnets"`
 	}
-	if json.Unmarshal(raw, &wrap) != nil || !bytes.HasPrefix(bytes.TrimSpace(wrap.Magnets), []byte("[")) {
-		return nil, ErrListIncomplete
+	if json.Unmarshal(data, &wrap) != nil {
+		return nil, false, ErrListIncomplete
 	}
-	return nil, nil
+	raw := wrap.Magnets
+	if one = bytes.HasPrefix(raw, []byte("{")); one {
+		raw = slices.Concat([]byte("["), raw, []byte("]"))
+	}
+	rows, err = keepListedRows(raw, func(m *adListed) bool { return m.ID != "" && m.Hash != "" })
+	return rows, one, err
+}
+
+var reKeepV2Hash = regexp.MustCompile(`^[0-9a-fA-F]{64}$`)
+
+// keepADHeld decodes the listing a Keep add reads before its upload. unread
+// reports a row whose hash cannot be read: it may be the release, so its
+// absence is not known. A row that names its hash is judged by it alone:
+// whatever else of the row cannot be read is left out, and an odd old
+// magnet does not stop every add.
+func keepADHeld(data json.RawMessage) (ms []adListed, unread bool, err error) {
+	rows, err := adMagnetRows(data)
+	for _, row := range rows {
+		var m adListed
+		if json.Unmarshal(row, &m) != nil {
+			var named struct {
+				Hash string `json:"hash"`
+			}
+			_ = json.Unmarshal(row, &named)
+			m = adListed{Hash: named.Hash}
+		}
+		if !reInfoHash.MatchString(m.Hash) && !reKeepV2Hash.MatchString(m.Hash) {
+			unread = true
+			continue
+		}
+		ms = append(ms, m)
+	}
+	return ms, unread, err
+}
+
+// keepWhole grades the answers of one Keep reading. Only a reading whose
+// every answer was a whole one may say that something is not there; any
+// other shows only what it holds. Every Keep reading of an account, an item
+// or an item's files carries one (withKeepWhole).
+type keepWhole struct {
+	// part: an answer was cut, was not JSON (no body is not), or was a
+	// success other than 200. A 204 whose headers state an empty list is not
+	// graded: each provider says itself when its 204 is a whole answer
+	// (apiRequest.statesEmpty).
+	part  atomic.Bool
+	outer *keepWhole
+}
+
+type keepWholeKey struct{}
+
+// withKeepWhole starts a grade; an enclosing reading's gets the same marks.
+func withKeepWhole(ctx context.Context) (context.Context, *keepWhole) {
+	w := &keepWhole{outer: keepWholeOf(ctx)}
+	return context.WithValue(ctx, keepWholeKey{}, w), w
+}
+
+func keepWholeOf(ctx context.Context) *keepWhole {
+	w, _ := ctx.Value(keepWholeKey{}).(*keepWhole)
+	return w
+}
+
+// keepUnread reports a request of Keep's whose answer in part (206) says
+// nothing, whatever its body reads: every request of an admitted add, and
+// every read of a Keep reading but a listing. A listing's rows are sightings;
+// the reading stays incomplete (keepWhole).
+func keepUnread(ctx context.Context, r apiRequest, class string) bool {
+	return keepSent(ctx) || keepWholeOf(ctx) != nil && class != "list" && r.path != "/queued/getqueued"
+}
+
+func (w *keepWhole) grade(status int, body []byte, cut bool) {
+	if !cut && json.Valid(body) && (status/100 != 2 || status == http.StatusOK) {
+		return
+	}
+	for ; w != nil; w = w.outer {
+		w.part.Store(true)
+	}
+}
+
+// complete reports that every answer so far was a whole one. A nil grade
+// belongs to no reading and has seen none.
+func (w *keepWhole) complete() bool { return w == nil || !w.part.Load() }
+
+// ObserveKeepAccount reads just the scheduled listing, under the same
+// policy and background limits as the full account walk.
+func (s *Service) ObserveKeepAccount(ctx context.Context, providerID string, clock func(context.Context) (time.Time, error)) Observation {
+	e := s.entryByID(providerID)
+	if e == nil || !keepPolicies[e.config().Kind].lists || !keepLists(e.p) {
+		return Observation{ProviderID: providerID, Err: ErrUnsupported}
+	}
+	deadline := time.Now().Add(keepReadTimeout)
+	o := s.observeKeepAccount(ctx, e, e.config(), clock)
+	if o.QueueRead || o.byID {
+		whole := o.whole
+		current, credential := o.Current, o.CredentialFP
+		o.lookupMissing = func(ctx context.Context, id string) KeepLookup {
+			if !current() {
+				return KeepLookup{Err: errKeepLookupAccount}
+			}
+			// Release the slot between requests and share the walk's timeout.
+			ctx, cancel := context.WithDeadline(ctx, deadline)
+			defer cancel()
+			return s.LookupKeepItem(context.WithValue(ctx, keepWholeKey{}, whole), providerID, credential, ObservedTorrent, id)
+		}
+	}
+	return o
+}
+
+type keepReadHook struct {
+	clock  func(context.Context) (time.Time, error)
+	record func(context.Context, Observation) error
+}
+type keepReadKey struct{}
+
+// WithKeepReadings lets the Keep leader retain identity and listing evidence
+// from matching (including refresh) and reconciliation.
+// A by-id lookup never passes through this hook.
+func WithKeepReadings(ctx context.Context, clock func(context.Context) (time.Time, error), record func(context.Context, Observation) error) context.Context {
+	return context.WithValue(ctx, keepReadKey{}, keepReadHook{clock, record})
 }

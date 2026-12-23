@@ -94,6 +94,8 @@ const (
 // Binding is a keep's current hold for one title: the kept title, or an
 // episode of a kept show.
 type Binding struct {
+	ReleaseID       string        // the chosen release of this file, even when the content is shared
+	proof           *torrentProof // only supplied by a fresh file check
 	KeepID          int64
 	TitleKey        core.RatingKey
 	HoldID          int64 // zero while unbound
@@ -187,6 +189,11 @@ type Job struct {
 	ResumeRelease   string
 	WaitUntil       time.Time
 	WaitingSince    time.Time
+	WaitProviderID  string
+	WaitAccountFP   string    // the account blocking this add, independent of the pick
+	Found           bool      // settlement recorded an eligible release its add did not put on an account
+	FlagAt          time.Time // deadline for showing the wait, never a dispatch time
+	SelectionStop   string    // safe reason why the provider needs a file selection
 	// Park says why a passive wait (WaitUntil == Passive) waits: ParkEvidence
 	// or ParkPermanent. It is empty for every other job.
 	Park string
@@ -223,6 +230,8 @@ type Store struct {
 	// gates (AsLeader).
 	leader string
 	epoch  int64
+	// reviews joins concurrent candidate reviews of a title.
+	reviews *reviews
 }
 
 // changeHook is shared by a store and its transaction views.
@@ -237,7 +246,7 @@ func NewStore(db *sql.DB, now func() time.Time) *Store {
 	if now == nil {
 		now = time.Now
 	}
-	return &Store{pool: db, db: db, now: now, changes: &changeHook{}}
+	return &Store{pool: db, db: db, now: now, changes: &changeHook{}, reviews: &reviews{}}
 }
 
 // A change is a committed write that creates, replaces, invalidates or
@@ -527,11 +536,16 @@ func validReason(reason string) bool {
 // RemoveReason drops the keep with its last reason. Only its former
 // holds are candidates for cleanup. Provider items are never touched.
 func (s *Store) RemoveReason(ctx context.Context, id int64, r Reason) (bool, error) {
+	removed, _, err := s.removeReason(ctx, id, r)
+	return removed, err
+}
+
+// removeReason also reports whether r was one of the keep's reasons.
+func (s *Store) removeReason(ctx context.Context, id int64, r Reason) (removed, deleted bool, err error) {
 	if !validReason(r.Reason) {
-		return false, fmt.Errorf("keep: unknown reason")
+		return false, false, fmt.Errorf("keep: unknown reason")
 	}
-	removed := false
-	err := s.tx(ctx, func(tx *sql.Tx) error {
+	err = s.tx(ctx, func(tx *sql.Tx) error {
 		if _, err := tx.ExecContext(ctx, `UPDATE keep_titles SET revision=revision WHERE id=?`, id); err != nil {
 			return err
 		}
@@ -542,6 +556,7 @@ func (s *Store) RemoveReason(ctx context.Context, id int64, r Reason) (bool, err
 		if n, err := res.RowsAffected(); err != nil || n == 0 {
 			return err
 		}
+		deleted = true
 		var left int
 		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM keep_reasons WHERE keep_id=?`, id).Scan(&left); err != nil {
 			return err
@@ -593,7 +608,7 @@ func (s *Store) RemoveReason(ctx context.Context, id int64, r Reason) (bool, err
 	if removed && err == nil {
 		s.wake(ctx)
 	}
-	return removed && err == nil, err
+	return removed && err == nil, deleted && err == nil, err
 }
 
 // Get returns keep id.

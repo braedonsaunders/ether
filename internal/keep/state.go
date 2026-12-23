@@ -21,6 +21,8 @@ const (
 	Downloading           // an uncached release is downloading on an account
 	Waiting               // behind a Play, a paused account or provider pacing
 	NotReleased           // nothing to find yet
+	NoRelease
+	AddsOff
 )
 
 // Need is the one reason a title needs the owner.
@@ -33,6 +35,7 @@ const (
 	NeedAccountFullPaused      // waited on a full or paused account past the bound on waits
 	NeedPinUnavailable         // the title's pinned release cannot be had
 	NeedRemovedRepeatedly      // lost again and again: automatic put-back stopped
+	NeedSelectFiles
 )
 
 // State is a kept title's state: Detail is set for NotHeld, Need for
@@ -45,8 +48,8 @@ type State struct {
 
 var (
 	kindNames   = [...]string{"", "ready", "not-held", "needs-you"}
-	detailNames = [...]string{"", "looking", "looking-another", "downloading", "waiting", "not-released"}
-	needNames   = [...]string{"", "nothing-added", "gone-from-account", "account-full-or-paused", "pin-unavailable", "removed-repeatedly"}
+	detailNames = [...]string{"", "looking", "looking-another", "downloading", "waiting", "not-released", "no-release", "adds-off"}
+	needNames   = [...]string{"", "nothing-added", "gone-from-account", "account-full-or-paused", "pin-unavailable", "removed-repeatedly", "select-files"}
 )
 
 // String is the stored and logged form: "ready", "not-held/looking",
@@ -81,17 +84,20 @@ const (
 type JobOutcome string
 
 const (
-	JobNone           JobOutcome = ""                // no job, or it finished
-	JobLooking        JobOutcome = "looking"         // searching or adding
-	JobLookingAnother JobOutcome = "looking-another" // replacing a lost or failed release
-	JobDownloading    JobOutcome = "downloading"     // left an uncached release downloading
-	JobWaiting        JobOutcome = "waiting"         // a wait: behind a Play, paused account, pacing
-	JobWaitedTooLong  JobOutcome = "waited-too-long" // the wait outlasted its bound
-	JobExhausted      JobOutcome = "exhausted"       // nothing could be added
-	JobUnreleased     JobOutcome = "unreleased"      // the title is not out yet
+	JobNone             JobOutcome = ""                // no job, or it finished
+	JobLooking          JobOutcome = "looking"         // searching or adding
+	JobLookingAnother   JobOutcome = "looking-another" // replacing a lost or failed release
+	JobDownloading      JobOutcome = "downloading"     // left an uncached release downloading
+	JobWaiting          JobOutcome = "waiting"         // a wait: behind a Play, paused account, pacing
+	JobWaitedTooLong    JobOutcome = "waited-too-long" // the wait outlasted its bound
+	JobExhausted        JobOutcome = "exhausted"       // nothing could be added
+	JobNoRelease        JobOutcome = "no-release"
+	JobAddsOff          JobOutcome = "adds-off"
+	JobSelectionStopped JobOutcome = "selection-stopped"
+	JobUnreleased       JobOutcome = "unreleased" // the title is not out yet
 )
 
-var jobOutcomes = []JobOutcome{JobNone, JobLooking, JobLookingAnother, JobDownloading, JobWaiting, JobWaitedTooLong, JobExhausted, JobUnreleased}
+var jobOutcomes = []JobOutcome{JobNone, JobLooking, JobLookingAnother, JobDownloading, JobWaiting, JobWaitedTooLong, JobExhausted, JobUnreleased, JobNoRelease, JobAddsOff, JobSelectionStopped}
 
 // Pin is the title's pin as the keep sees it.
 type Pin uint8
@@ -197,6 +203,8 @@ func decide(v view) State {
 	// Bound, on an account, payload stored: plays without a search.
 	case v.bound && v.held == heldPresent && v.payload:
 		return State{Kind: Ready}
+	case v.job == JobSelectionStopped:
+		return needs(NeedSelectFiles)
 	case v.job == JobExhausted:
 		return needs(NeedNothingAdded)
 	case v.job == JobWaitedTooLong:
@@ -209,6 +217,10 @@ func decide(v view) State {
 		return notHeld(NotReleased)
 	case v.job == JobDownloading, v.held == heldPending:
 		return notHeld(Downloading)
+	case v.job == JobNoRelease:
+		return notHeld(NoRelease)
+	case v.job == JobAddsOff:
+		return notHeld(AddsOff)
 	case v.job == JobWaiting:
 		return notHeld(Waiting)
 	case v.job == JobLookingAnother, lost:

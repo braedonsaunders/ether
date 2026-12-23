@@ -128,12 +128,14 @@ func TestWishPage(t *testing.T) {
 	must(s.UpdateJob(ctx, j))
 	must(svc.Keep(ctx, a, ep))
 	e := Evidence{Accounts: map[string]string{"p": "current"}, Payload: func(h Hold, b Binding) bool { return h.VaultKey == "key" && b.FilePath == "file" }}
+	// The page lists films and episodes, with the progress of the job
+	// each row shows; a batch across several jobs is read on its own.
 	page := must(svc.List(ctx, a, 0, 1, e))
-	if len(page.Keeps) != 1 || len(page.Keeps[0].Rows) != 3 || page.Counts[State{Kind: NotHeld, Detail: Waiting}] != 3 || page.Batches[j.Batch] != (Progress{Total: 4, Finished: 1}) {
+	if len(page.Keeps) != 1 || page.Keeps[0].ID != direct.ID || len(page.Keeps[0].Rows) != 1 || page.Counts[State{Kind: Ready}] != 1 || page.Batches[j.Batch] != (Progress{Total: 1, Finished: 1}) {
 		t.Fatal(page)
 	}
-	if page.Keeps[0].Rows[0].Active.Reason != ReasonAwaitingAdd {
-		t.Fatal(page)
+	if must(s.BatchProgress(ctx, j.Batch)) != (Progress{Total: 4, Finished: 1}) || must(s.Jobs(ctx, show.ID))[0].Reason != ReasonAwaitingAdd {
+		t.Fatal("show jobs")
 	}
 	read := func() TitleRow { return must(svc.List(ctx, a, show.ID, 1, e)).Keeps[0].Rows[0] }
 	row := read()

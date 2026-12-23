@@ -1,0 +1,124 @@
+package runner
+
+import (
+	"context"
+	"errors"
+	"time"
+
+	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/debrid"
+	"github.com/braedonsaunders/ether/internal/keep"
+)
+
+// AccountsChanged wakes the leader after a provider configuration change.
+func (r Runner) AccountsChanged(ctx context.Context) {
+	if r.Reconcile != nil && r.Reconcile.Observe != nil {
+		r.Reconcile.changed.Store(true)
+		r.Store.Changed(ctx)
+	}
+}
+
+func (w worker) remember(ctx context.Context, o debrid.Observation) error {
+	if !o.Identified() {
+		return nil
+	}
+	if err := w.store.RememberAccount(ctx, o.ProviderID, o.CredentialFP, o.AccountFP, o.Current); err != nil {
+		return err
+	}
+	if !o.CanShowPresence() || len(o.Rows) == 0 {
+		return nil
+	}
+	return w.store.RecordSightings(ctx, o.ProviderID, o.AccountFP, o.At, listing(o))
+}
+
+// Observe at most one account per turn, outside any job or transaction.
+// Deadlines left due are visited by the next turn.
+func (w worker) observe(ctx context.Context) error {
+	at, provider, fp, hold, err := w.store.NextAccountRead(ctx)
+	if err != nil || at.IsZero() {
+		return err
+	}
+	if at.UnixMilli() == 0 {
+		return w.store.SeedAccountRead(ctx, hold)
+	}
+	now, err := w.store.DatabaseTime(ctx)
+	if err != nil || at.After(now) {
+		return err
+	}
+	a, err := w.store.StartRead(ctx, provider, fp)
+	if err != nil {
+		return err
+	}
+	o := w.rec.Observe(ctx, provider, w.store.DatabaseTime)
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	retry := observationRetry(now, o.Err)
+	swapped := false
+	if o.ProviderID == provider && o.Identified() {
+		if err = w.store.RememberAccount(ctx, o.ProviderID, o.CredentialFP, o.AccountFP, o.Current); err != nil {
+			return err
+		}
+		swapped = o.AccountFP != fp
+		if !swapped && o.CanShowPresence() {
+			l := listing(o)
+			l.CanMiss = o.CanProveAbsence()
+			if lookup := o.MissingLookup(); lookup != nil {
+				l.StillComplete = func() bool { return o.MissingLookup() != nil }
+				l.CheckMissing = func(id, hash string) keep.RouteStatus {
+					answer := lookup(ctx, id)
+					if at := observationRetry(now, answer.Err); at.After(retry) {
+						retry = at
+					}
+					return exactStatus(answer, hash)
+				}
+			}
+			if err = w.store.CompleteRead(ctx, a, l); err != nil {
+				return err
+			}
+		}
+	}
+	return w.store.FinishAccountRead(ctx, a, retry, swapped)
+}
+
+func observationRetry(now time.Time, err error) time.Time {
+	retry := core.SourceRetryAt(err)
+	if (errors.Is(err, debrid.ErrUnsupported) || errors.Is(err, debrid.ErrAuth)) && retry.Before(now.Add(24*time.Hour)) {
+		return now.Add(24 * time.Hour)
+	}
+	return retry
+}
+
+func exactStatus(answer debrid.KeepLookup, hash string) keep.RouteStatus {
+	switch {
+	case answer.Err != nil:
+		return ""
+	case answer.Answer == debrid.KeepGone:
+		return keep.RouteGone
+	case answer.Answer == debrid.KeepPresent && answer.Hash == hash:
+		if answer.State == debrid.ObservedFinished {
+			return keep.RoutePresent
+		}
+		return keep.RoutePending
+	default:
+		return ""
+	}
+}
+
+// A queue, transfer, failure or unknown row makes its hash uncertain.
+// Only a finished torrent can refresh a bound copy's confirmation date.
+func listing(o debrid.Observation) keep.Listing {
+	l := keep.Listing{Items: make(map[string]keep.ListedCopy), Uncertain: make(map[string]bool), Current: o.Current}
+	for _, row := range o.Rows {
+		item := keep.ListedCopy{Hash: row.Hash}
+		if row.Kind == debrid.ObservedTorrent && row.State == debrid.ObservedFinished {
+			item.Status = keep.RoutePresent
+		} else {
+			l.Uncertain[row.Hash] = true
+		}
+		if row.Kind == debrid.ObservedTorrent {
+			l.Items[row.ID] = item
+		}
+	}
+	return l
+}

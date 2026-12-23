@@ -33,6 +33,7 @@ var configSections = map[string]string{
 	"downloads":    "downloads",
 	"extras":       "extras",
 	"personalize":  "personalize",
+	"keep":         "keep",
 	"markers":      "markers", "server": "server", "plex": "plex", "usenet": "usenet", "indexers": "indexers",
 	"cache": "cache", "catalog": "catalog", "resolver": "resolver", "quality": "quality",
 	"transcode": "transcode", "trakt": "trakt", "simkl": "simkl", "opensubtitles": "openSubtitles",
@@ -500,7 +501,7 @@ func (h *Handler) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	hasCache, hasPlexServers, hasLLM, hasOutboundRules, hasDatabase, hasMediUX := false, false, false, false, false, false
+	hasCache, hasPlexServers, hasLLM, hasOutboundRules, hasDatabase, hasMediUX, hasKeep := false, false, false, false, false, false, false
 	for field, raw := range fields {
 		if strings.EqualFold(field, "outbound") {
 			var section map[string]json.RawMessage
@@ -516,6 +517,7 @@ func (h *Handler) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 		hasLLM = hasLLM || strings.EqualFold(field, "llm")
 		hasDatabase = hasDatabase || strings.EqualFold(field, "database")
 		hasMediUX = hasMediUX || strings.EqualFold(field, "mediux")
+		hasKeep = hasKeep || strings.EqualFold(field, "keep")
 	}
 	errs, err := h.saveConfig(func(prev config.Config) (config.Config, []FieldError, error) {
 		var candidate config.Config
@@ -539,6 +541,9 @@ func (h *Handler) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 		}
 		if !hasMediUX {
 			candidate.MediUX = prev.MediUX
+		}
+		if !hasKeep {
+			candidate.Keep = prev.Keep // an older console does not know it
 		}
 		candidate, errs := UnredactConfig(candidate, prev)
 		if !hasLLM && prev.LLM.UsingBuiltIn() {
