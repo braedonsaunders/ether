@@ -211,6 +211,7 @@ func TestPickGoneWithOpenAdd(t *testing.T) {
 			if tc.private {
 				picked.Private = true
 				rows[4].Private = true
+				t.Cleanup(core.ForgetPrivateHashes)
 			}
 			j.Reason, j.ResumeRelease = keep.ReasonPicked, pickOf(picked).encode()
 			j = must(s.Store.UpdateJob(ctx, j))

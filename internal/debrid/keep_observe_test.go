@@ -397,7 +397,7 @@ func obsRowProviders() []obsRowProvider {
 			},
 			states: map[string]ObservedState{
 				"0": ObservedTransfer, "1": ObservedTransfer, "2": ObservedTransfer, "3": ObservedTransfer, "4": ObservedFinished,
-				"5": ObservedFailed, "6": ObservedFailed, "7": ObservedFailed, "8": ObservedFailed, "9": ObservedFailed, "10": ObservedFailed,
+				"5": ObservedFailed, "6": ObservedFailed, "7": ObservedFailed, "8": ObservedTooLarge, "9": ObservedFailed, "10": ObservedFailed,
 				"11": ObservedFailed, "12": ObservedFailed, "13": ObservedFailed, "14": ObservedFailed, "15": ObservedFailed,
 				"16": ObservedUnknown, "99": ObservedUnknown, "-1": ObservedUnknown, "null": ObservedUnknown,
 			}},
@@ -569,8 +569,8 @@ func TestKeepObservationRowRules(t *testing.T) {
 					}
 					inv := o.inventory()
 					err := inv.Err
-					if got := inv.Items[hashB]; id.valid && want != ObservedFailed && !slices.Equal(got, []KeepItem{{id.want, want}}) ||
-						(!id.valid || want == ObservedFailed) && len(got) != 0 {
+					if got := inv.Items[hashB]; id.valid && !want.Failed() && !slices.Equal(got, []KeepItem{{id.want, want}}) ||
+						(!id.valid || want.Failed()) && len(got) != 0 {
 						t.Errorf("view rows %v", got)
 					}
 					if id.valid && err != nil || len(inv.Uncertain) != 0 {

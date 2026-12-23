@@ -184,8 +184,9 @@ func TestAdoptionUnusable(t *testing.T) {
 			}
 			check(t, err)
 			j = must(s.Job(ctx, j.ID))
-			if got.Bound || got.Decision.Action != DispatchClose || lastOutcome(j.Attempts, d.ReleaseID, "") != "failed" || !Spent(j.Attempts, d.ReleaseID, "") || j.Adds != adds {
-				t.Fatalf("unusable: %+v, outcome %q, job %+v", got, lastOutcome(j.Attempts, d.ReleaseID, ""), j)
+			last, _ := lastAttempt(j.Attempts, d.ReleaseID, "")
+			if got.Bound || got.Decision.Action != DispatchClose || last.Outcome != "failed" || !Spent(j.Attempts, d.ReleaseID, "") || j.Adds != adds {
+				t.Fatalf("unusable: %+v, outcome %q, job %+v", got, last.Outcome, j)
 			}
 			if last := j.Attempts[len(j.Attempts)-1]; last.Content != d.ContentKey {
 				t.Errorf("the attempt names content %q, want %q", last.Content, d.ContentKey)

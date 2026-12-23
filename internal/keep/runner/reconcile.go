@@ -51,6 +51,8 @@ type reconState struct {
 	// The walk over the history: where it goes on, and when the next starts.
 	pruneAfter core.RatingKey
 	pruneAt    time.Time
+	// pruneExcluded: what keep.PruneExclusions deletes is not done yet.
+	pruneExcluded bool
 }
 
 // reconciled is what one pass did: rows it settled or deferred and

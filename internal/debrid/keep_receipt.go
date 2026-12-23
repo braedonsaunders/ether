@@ -129,6 +129,10 @@ type KeepReceipt struct {
 	// the acquisition returned none.
 	Chosen        KeepReceiptFile
 	SelectionStop string // a definite stop on the item still awaiting selection
+	// ItemFailed, with KeepFailed: the provider itself says that the item
+	// failed. Another account may get the torrent done. False when the content
+	// is of no use anywhere, or too large.
+	ItemFailed bool
 	// StopUntil, with a SelectionStop, is when that refusal ends (KeepStopUntil).
 	StopUntil time.Time
 }
@@ -759,6 +763,7 @@ func (t *keepTicket) receipt(r KeepReceipt, p Payload, err error, stopped bool) 
 		r.Outcome = KeepPending
 	case known && (keepDefinite(err) || stop != "" && unlisted):
 		r.Outcome = KeepFailed
+		r.ItemFailed = errors.Is(err, errKeepItemFailed) && !refusal(err)
 	default:
 		r.Outcome = KeepUncertain
 	}

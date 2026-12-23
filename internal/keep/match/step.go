@@ -85,6 +85,11 @@ type pass struct {
 	// unlisted is what an account holds only as a finished item whose files
 	// are not known: an add there could only name that item; per run.
 	unlisted map[keep.OpenContent]bool
+	// job is the one of this run, excluded what its accounts did not get done
+	// of its releases (Store.Exclusions), now the database's time at its start.
+	job      keep.Job
+	excluded map[keep.OpenContent]keep.Exclusion
+	now      time.Time
 }
 
 // Resume carries source identity across a wait. Next advances through the
@@ -148,20 +153,21 @@ func (d decision) publish(ctx context.Context, tx *keep.Store, j keep.Job) error
 	if err := tx.Publish(ctx, j, d.hold, d.routes[0], d.binding); err != nil {
 		return err
 	}
-	if len(d.routes) == 1 {
-		return nil
-	}
-	h, err := tx.PutHold(ctx, d.hold)
-	if err != nil {
-		return err
-	}
-	for _, r := range d.routes[1:] {
-		r.HoldID = h.ID
-		if err := tx.PutRoute(ctx, r); err != nil {
+	accounts := []string{d.routes[0].AccountFP}
+	if len(d.routes) > 1 {
+		h, err := tx.PutHold(ctx, d.hold)
+		if err != nil {
 			return err
 		}
+		for _, r := range d.routes[1:] {
+			r.HoldID = h.ID
+			if err := tx.PutRoute(ctx, r); err != nil {
+				return err
+			}
+			accounts = append(accounts, r.AccountFP)
+		}
 	}
-	return nil
+	return tx.Arrived(ctx, d.hold.ContentKey, accounts)
 }
 
 func current(accounts []debrid.KeepInventory) bool {
@@ -194,6 +200,9 @@ func (p *pass) Run(ctx context.Context, j keep.Job) (out runner.Result) {
 	ctx = core.WithIndexerPurpose(core.WithKeptBackground(stepCtx), core.IndexerPurposeKeep)
 	defer stop()
 	defer func() {
+		if out.Settle != nil {
+			out.Settle.Notes = out.Attempts
+		}
 		if out.Settle != nil && stepCtx.Err() != nil {
 			// The runner still checks its own context and lease. These
 			// receipts need no publication or further provider evidence.
@@ -264,6 +273,7 @@ func (p *pass) Run(ctx context.Context, j keep.Job) (out runner.Result) {
 	}
 	clear(p.states)
 	p.own, p.unlisted = own, map[keep.OpenContent]bool{} // a new pass knows the job's own add too
+	p.job, p.excluded = j, map[keep.OpenContent]keep.Exclusion{}
 	// Picking the copy the title is bound to republishes that hold as it
 	// is (descriptor), on every path of this run.
 	p.bound = ""
@@ -276,6 +286,7 @@ func (p *pass) Run(ctx context.Context, j keep.Job) (out runner.Result) {
 	if err != nil {
 		return runner.Result{Err: err}
 	}
+	p.now = now
 	var d decision
 	ok := false
 	if p.own != nil {
@@ -324,7 +335,8 @@ func (p *pass) Run(ctx context.Context, j keep.Job) (out runner.Result) {
 		if picked && d.hold.VaultKey != "" && d.hold.VaultKey == p.bound {
 			d.uncached = true // it depends on the title's current binding
 		}
-		d.uncached = d.uncached || p.own != nil // its item can read as progress (owns)
+		d.uncached = d.uncached || p.own != nil                  // its item can read as progress (owns)
+		d.uncached = d.uncached || picked && len(p.excluded) > 0 // it depends on the job's own attempts
 		if p.Add != nil && d.result.Verdict == runner.AwaitingAdd && j.Kind != keep.JobPutBack {
 			return p.execute(stepCtx, j, t, d, now)
 		}
@@ -589,8 +601,11 @@ func (p *pass) match(ctx context.Context, t *core.Title, profile string, prior R
 	for i, r := range rows {
 		if r.Protocol == core.ProtocolTorrent && !ready {
 			err := p.load(ctx, now)
+			torrents := hashes(rows)
 			if err == nil {
-				err = p.recall(ctx, rows)
+				// The items Keep has bound for these releases: an account's
+				// list can end before them. Each is asked for by its id.
+				p.recalled, err = p.Store.HeldItems(ctx, torrents)
 			}
 			if err != nil {
 				return decision{result: runner.Result{Err: err}}
@@ -608,6 +623,11 @@ func (p *pass) match(ctx context.Context, t *core.Title, profile string, prior R
 			}
 			if d, ok := p.read(ctx, best); ok {
 				return matched(d, r)
+			}
+			// Asked once every account that is read has a name. The look before
+			// that takes finished copies only, and those count everywhere.
+			if err := p.exclude(ctx, torrents); err != nil {
+				return decision{result: runner.Result{Err: err}}
 			}
 			ready = true
 		}
@@ -798,17 +818,25 @@ func (p *pass) read(ctx context.Context, known func() (decision, bool)) (decisio
 	return decision{}, false
 }
 
-// recall looks up the items Keep has bound for these releases: an account's
-// list can end before them. Each is asked for by its id.
-func (p *pass) recall(ctx context.Context, rows []core.Release) error {
-	var hashes []string
+// hashes are the torrents of rows.
+func hashes(rows []core.Release) (out []string) {
 	for _, r := range rows {
 		if h := r.TorrentInfoHash(); r.Protocol == core.ProtocolTorrent && torrentHash(h) {
-			hashes = append(hashes, h)
+			out = append(out, h)
 		}
 	}
-	var err error
-	p.recalled, err = p.Store.HeldItems(ctx, hashes)
+	return out
+}
+
+// exclude reads which of these torrents an account did not get done.
+func (p *pass) exclude(ctx context.Context, torrents []string) (err error) {
+	var accounts []string
+	for _, a := range p.accounts {
+		if a.Fingerprint != "" {
+			accounts = append(accounts, a.Fingerprint)
+		}
+	}
+	p.excluded, err = p.Store.Exclusions(ctx, p.job, accounts, torrents, p.now)
 	return err
 }
 
@@ -821,6 +849,18 @@ func (p *pass) items(a debrid.KeepInventory, hash string) []debrid.KeepItem {
 		}
 	}
 	return out
+}
+
+// stands reports that a has an unfinished item of the torrent, a queue entry
+// included, as far as this run has read.
+func (p *pass) stands(a debrid.KeepInventory, hash string) bool {
+	return slices.ContainsFunc(p.items(a, hash), func(it debrid.KeepItem) bool {
+		state, asked := p.states[itemKey{a.ProviderID, a.Fingerprint, hash, it.ID}]
+		if !asked {
+			state = it.State
+		}
+		return state == debrid.ObservedTransfer
+	})
 }
 
 type itemKey struct{ provider, fp, hash, id string }
@@ -986,8 +1026,11 @@ func (p *pass) torrent(ctx context.Context, t *core.Title, r core.Release, b *pr
 				// An item waiting for its file selection is progress only for
 				// the open add that owns it. For anyone else it is not held
 				// and not downloading: the add path decides. A failed one
-				// ended since it was listed.
-				pending = pending || it.State == debrid.ObservedTransfer || it.State == debrid.ObservedAwaitSelection && p.owns(a, hash, it.ID)
+				// ended since it was listed. Nobody waits for a torrent the
+				// account does not get done.
+				own := p.owns(a, hash, it.ID)
+				_, out := p.excluded[keep.OpenContent{ContentKey: hash, AccountFP: a.Fingerprint}]
+				pending = pending || it.State == debrid.ObservedTransfer && (own || !out) || it.State == debrid.ObservedAwaitSelection && own
 				if it.State != debrid.ObservedFinished {
 					b.note(itemKey{a.ProviderID, a.Fingerprint, hash, it.ID}) // one step of the cursor, as a file read is
 					b.position++
@@ -1054,7 +1097,11 @@ func (p *pass) torrent(ctx context.Context, t *core.Title, r core.Release, b *pr
 
 // owns reports the item of this job's open add.
 func (p *pass) owns(a debrid.KeepInventory, hash, id string) bool {
-	return p.own != nil && p.own.Owns(keep.Claim{}, id, "") && p.own.ContentKey == hash && p.own.ProviderID == a.ProviderID && p.own.AccountFP == a.Fingerprint
+	item, queue := id, ""
+	if q, ok := debrid.KeepQueued(id); ok {
+		item, queue = "", q
+	}
+	return p.own != nil && p.own.Owns(keep.Claim{}, item, queue) && p.own.ContentKey == hash && p.own.ProviderID == a.ProviderID && p.own.AccountFP == a.Fingerprint
 }
 
 func (d *decision) addItem(t *core.Title, r core.Release, a debrid.KeepInventory, id string, files []debrid.KeepFile, now time.Time) bool {

@@ -408,6 +408,16 @@ func TestActOnPick(t *testing.T) {
 // revision, active or failed, read from the job row alone.
 func TestPickSummary(t *testing.T) {
 	pick := Pick{Version: 1, Source: "idx", Release: "rel", Content: hash(1), Name: "Film.2029.1080p", Size: 9}.Encode()
+	seen, held, miss := Attempt{ReleaseID: "rel", Outcome: "not-held"}, HeldNote("rel", "", testEpoch), Attempt{ReleaseID: "rel", Outcome: "unconfirmed-miss"}
+	on := func(outcome, account string) Attempt {
+		return Attempt{ReleaseID: "rel", Outcome: outcome, Account: account}
+	}
+	ended := func(attempts ...Attempt) Job {
+		return Job{Status: JobFailed, Outcome: JobExhausted, Attempts: attempts}
+	}
+	told := func(outcome string) *PickSummary {
+		return &PickSummary{PickFailed, outcome, "Film.2029.1080p", 9, false, ""}
+	}
 	hidden := Pick{Version: 1, Source: "idx", Release: "rel", Content: hash(1), Name: "magnet:?xt=urn:btih:" + hash(1)}.Encode()
 	for _, tc := range []struct {
 		name string
@@ -427,6 +437,19 @@ func TestPickSummary(t *testing.T) {
 		{"not arrived", Job{Status: JobFailed, Outcome: JobExhausted, Attempts: []Attempt{{ReleaseID: "rel", Outcome: "not-arrived"}, {ReleaseID: "other", Outcome: "refused"}}}, &PickSummary{PickFailed, "not-arrived", "Film.2029.1080p", 9, false, ""}},
 		{"repeated clean miss", Job{Status: JobFailed, Outcome: JobExhausted, Attempts: []Attempt{{ReleaseID: "rel", Outcome: "unconfirmed-miss"}}}, &PickSummary{PickFailed, "not-arrived", "Film.2029.1080p", 9, false, ""}},
 		{"send cap after a wait", Job{Status: JobFailed, Outcome: JobExhausted, Adds: 3, Attempts: []Attempt{{ReleaseID: "rel", Outcome: "not-held"}, {ReleaseID: "rel", Outcome: "account-full"}}}, &PickSummary{PickFailed, "sends-spent", "Film.2029.1080p", 9, false, ""}},
+		{"failed there, seen after", ended(on("failed", "a"), seen), told("failed")},
+		{"stalled there, seen after", ended(on("stalled", "a"), seen), told("stalled")},
+		{"stalled there, passed over, seen after", ended(on("stalled", "a"), held, seen), told("stalled")},
+		{"failed on one, stalled on the other", ended(on("failed", "a"), on("stalled", "b"), seen), told("stalled")},
+		{"passed over, then gone", ended(held, Attempt{ReleaseID: "rel", Outcome: "gone"}), told("gone")},
+		{"failed there, then gone", ended(on("failed", "a"), Attempt{ReleaseID: "rel", Outcome: "gone"}), told("gone")},
+		{"passed over, then refused", ended(held, Attempt{ReleaseID: "rel", Outcome: "refused"}), told("refused")},
+		{"of no use anywhere", ended(on("failed", "a"), on("failed", "")), told("failed")},
+		{"only passed over", ended(held, seen), told("sends-spent")},
+		{"failed there, then an add nobody saw end", ended(on("failed", "a"), Attempt{ReleaseID: "rel", Outcome: "sent"}), told("sends-spent")},
+		{"one miss, seen after", ended(Attempt{ReleaseID: "rel", Outcome: "unconfirmed-miss"}, seen), told("sends-spent")},
+		{"spent by misses, passed over", ended(miss, miss, miss, held), told("not-arrived")},
+		{"another release failed", ended(Attempt{ReleaseID: "other", Outcome: "failed", Account: "a"}, seen), told("sends-spent")},
 		{"no attempts", Job{Status: JobFailed, Outcome: JobExhausted}, &PickSummary{PickFailed, "sends-spent", "Film.2029.1080p", 9, false, ""}},
 		{"hidden name", Job{Status: JobQueued, ResumeRelease: hidden}, &PickSummary{PickQueued, "", HiddenName, 0, true, ""}},
 		{"done", Job{Status: JobDone}, nil},

@@ -286,6 +286,11 @@ VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'[]',0,?,?,?) ON CO
 		if ms(j.LeaseUntil) <= ms(at) {
 			return ErrStale
 		}
+		// Asked once the row is this add's own: another add of the torrent
+		// on this account has ended by now, and said how.
+		if err := st.excluded(ctx, j, d.AccountFP, d.ReleaseID, d.ContentKey, at); err != nil {
+			return err
+		}
 		out, err = scanDispatch(tx.QueryRowContext(ctx, `UPDATE keep_dispatches SET authorized_at=?,read_at=?,updated_at=? WHERE id=? RETURNING `+dispatchColumns,
 			ms(at), ms(at.Add(DispatchReadAfter)), ms(at), rowID))
 		if err != nil {

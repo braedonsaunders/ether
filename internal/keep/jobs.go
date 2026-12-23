@@ -30,6 +30,11 @@ type Attempt struct {
 	// Until, on a "held" note, is when the release may be tried again (Unix
 	// milliseconds).
 	Until int64 `json:"until,omitempty"`
+	// Account, on a "failed" or "stalled" attempt, is the account that did not
+	// get the torrent done: the release stays open on every other one. A
+	// "failed" attempt without it says that the release is of no use anywhere.
+	// The word is the same because an older server knows it.
+	Account string `json:"account,omitempty"`
 }
 
 // about reports whether a is an attempt on the release id of content hash:
@@ -41,18 +46,41 @@ func (a Attempt) about(id, hash string) bool {
 	return a.ReleaseID == id
 }
 
-// Same reports whether two attempts are on the same release (about).
-func (a Attempt) Same(b Attempt) bool { return a.about(b.ReleaseID, b.Content) }
+// Same reports whether two attempts are on the same release (about) and say it
+// of the same account.
+func (a Attempt) Same(b Attempt) bool {
+	return a.about(b.ReleaseID, b.Content) && a.Account == b.Account
+}
+
+// attemptGone is the note of a pick that a complete search no longer lists.
+const attemptGone = "gone"
+
+// seen reports a note of what a search saw of a release. It says nothing of a
+// send or of when the release may be tried again.
+func (a Attempt) seen() bool {
+	switch a.Outcome {
+	case "not-held", "no-hash", "missing", "unreadable", "pending", "wrong-file", "health-unverified":
+		return a.Account == ""
+	}
+	return false
+}
+
+// holds reports a hold (HeldNote) that has not ended at now.
+func (a Attempt) holds(now time.Time) bool { return a.Outcome == attemptHeld && a.Until > ms(now) }
 
 // attemptNotes bounds a job's search notes, and by itself its refusals.
 // Sends are bounded by MaxAdds.
 const attemptNotes = 256
 
-// NoteAttempts appends a step's notes to j's history, which it never
-// shortens (updateJob). A note equal to the release's last one adds nothing,
-// and neither does one on a release already spent (Spent): a later search
-// never overwrites what became of a send.
-func NoteAttempts(j Job, notes []Attempt) Job {
+// NoteAttempts is how a step's notes get into j's history. A note equal to the
+// release's last one adds nothing, and neither does one on a release already
+// spent (Spent): a later search never overwrites what became of a send. What a
+// search saw is not noted while the release is passed over (HeldUntil), nor
+// after a note with an account, and not once the history is full. A hold or a
+// note with an account takes the place of the oldest thing a search saw, or
+// else of the oldest hold that is over (attemptsAfter). That a pick is gone is
+// always noted.
+func NoteAttempts(j Job, notes []Attempt, now time.Time) Job {
 	refusals := 0
 	for _, a := range j.Attempts {
 		if a.Outcome == "refused" {
@@ -60,20 +88,62 @@ func NoteAttempts(j Job, notes []Attempt) Job {
 		}
 	}
 	for _, a := range notes {
-		full := len(j.Attempts) >= attemptNotes
-		if a.Outcome == "refused" {
-			full = refusals >= attemptNotes
-		}
 		last, _ := lastAttempt(j.Attempts, a.ReleaseID, a.Content)
-		if full || last.Outcome == a.Outcome && last.Until == a.Until || Spent(j.Attempts, a.ReleaseID, a.Content) {
+		if last.Outcome == a.Outcome && last.Until == a.Until && last.Account == a.Account {
 			continue
 		}
-		if a.Outcome == "refused" {
+		full := len(j.Attempts) >= attemptNotes
+		switch {
+		case a.Outcome == attemptGone:
+		case Spent(j.Attempts, a.ReleaseID, a.Content):
+			continue
+		case a.Outcome == "refused":
+			if refusals >= attemptNotes {
+				continue
+			}
 			refusals++
+		case a.seen():
+			if full || last.holds(now) || slices.ContainsFunc(j.Attempts, func(o Attempt) bool { return o.Account != "" && o.about(a.ReleaseID, a.Content) }) {
+				continue
+			}
+		case a.Outcome == attemptHeld || a.Account != "":
+			if !full {
+				break
+			}
+			i := slices.IndexFunc(j.Attempts, Attempt.seen)
+			if i < 0 {
+				i = slices.IndexFunc(j.Attempts, func(o Attempt) bool { return o.droppable(now) })
+			}
+			if i >= 0 {
+				j.Attempts = slices.Delete(slices.Clone(j.Attempts), i, i+1)
+			} else if a.Outcome == attemptHeld {
+				continue
+			}
+		case full:
+			continue
 		}
 		j = addAttempt(j, a)
 	}
 	return j
+}
+
+// droppable reports a note that a full history may lose.
+func (a Attempt) droppable(now time.Time) bool {
+	return a.seen() || a.Outcome == attemptHeld && !a.holds(now)
+}
+
+// attemptsAfter is what next has beyond the history old. ok is false when old
+// is not in next, in order: a history only grows, but for what a full one may
+// lose (droppable).
+func attemptsAfter(old, next []Attempt, now time.Time) (added []Attempt, ok bool) {
+	for _, a := range old {
+		if len(next) > 0 && next[0] == a {
+			next = next[1:]
+		} else if !a.droppable(now) {
+			return nil, false
+		}
+	}
+	return next, true
 }
 
 // MaxAdds applies to one job for one title, including after a restart.
@@ -376,12 +446,15 @@ func (s *Store) updateJob(ctx context.Context, j Job) (Job, error) {
 	if err != nil {
 		return Job{}, err
 	}
-	if current.Revision != j.Revision || len(j.Attempts) < len(current.Attempts) || !slices.Equal(current.Attempts, j.Attempts[:len(current.Attempts)]) {
+	if current.Revision != j.Revision {
 		return Job{}, ErrStale
 	}
 	at, err := s.DatabaseTime(ctx)
 	if err != nil {
 		return Job{}, err
+	}
+	if _, ok := attemptsAfter(current.Attempts, j.Attempts, at); !ok {
+		return Job{}, ErrStale
 	}
 	if j.Status == JobRunning && j.OwnerNode != "" && !j.LeaseUntil.IsZero() && ms(j.LeaseUntil) <= ms(at) {
 		return Job{}, fmt.Errorf("keep: job lease expired: %w", ErrStale)
@@ -1167,7 +1240,7 @@ func recordAdd(ctx context.Context, tx *sql.Tx, j Job, h Hold, at time.Time) err
 // addAttempt appends a to j's history, counting its release as tried the
 // first time it appears there.
 func addAttempt(j Job, a Attempt) Job {
-	if !slices.ContainsFunc(j.Attempts, a.Same) {
+	if !slices.ContainsFunc(j.Attempts, func(o Attempt) bool { return o.about(a.ReleaseID, a.Content) }) {
 		j.Tried++
 	}
 	j.Attempts = append(slices.Clone(j.Attempts), a)

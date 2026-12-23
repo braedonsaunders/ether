@@ -254,7 +254,7 @@ latest job for its current release is a pick (see Picking a release) has
 (passed through the same rule as `release`, with `nameHidden: true` when
 it is hidden), `size` when known, and
 `outcome`: for a failed pick why it failed (`refused`, `failed`,
-`not-arrived`, `no-account`, `gone` or `sends-spent`), otherwise
+`not-arrived`, `no-account`, `gone`, `stalled` or `sends-spent`), otherwise
 the job's outcome, for example `adds-off`. A title can be `ready` and have
 a `pick` while a replacement is being added. A title whose kept copy did
 not open at Play has
@@ -317,6 +317,7 @@ The `result` of an add, in both lists:
 | `refused` | was refused by the provider, now or earlier |
 | `account-full` | was refused because the account has no room |
 | `failed` | was accepted, and the provider then failed to get it |
+| `stalled` | was accepted, and its download did not move for a day (two, where it waits for its turn or the provider does not say that it transfers and how far it is); the item stays on the account |
 | `not-arrived` | was sent and is not on the account |
 | `no-account` | cannot be looked up: its account is no longer configured |
 | `left-on-account` | was still open, or arrived, when nothing waited for it any more: what came of it stays on the account |

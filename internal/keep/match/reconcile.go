@@ -315,7 +315,7 @@ func Reduce(d keep.Dispatch, ev Evidence) keep.Settlement {
 	switch {
 	case f.at.IsZero():
 	case f.verdict == present:
-		in.Reading = keep.Reading{State: keep.ReadLookup, At: f.at, Item: f.item, ItemID: f.id, QueueID: f.queue}
+		in.Reading = keep.Reading{State: keep.ReadLookup, At: f.at, Item: f.item, ItemID: f.id, QueueID: f.queue, Motion: f.motion}
 	case f.verdict == missing:
 		in.Reading = keep.Reading{State: keep.ReadLookup, At: f.at, Item: keep.ItemAbsent, Proven: f.proven}
 	case f.verdict == unseen:
@@ -340,8 +340,9 @@ type found struct {
 	item      keep.ItemState
 	id, queue string
 	finished  bool
-	stranger  bool // another add's item (keep.Dispatch.Owns)
-	blocked   bool // a row of a state Ether does not know carries the hash
+	motion    keep.Motion // of an item in transfer, asked for by its id
+	stranger  bool        // another add's item (keep.Dispatch.Owns)
+	blocked   bool        // a row of a state Ether does not know carries the hash
 	// skip: a readNeeded whose recorded id now names other content; the
 	// reading decides without that id's row.
 	skip bool
@@ -363,8 +364,11 @@ func recorded(d keep.Dispatch) (debrid.ItemKind, string) {
 
 // closes reports a by-id answer that would close the add: gone, or failed.
 func closes(f found) bool {
-	return f.verdict == missing || f.verdict == present && f.item == keep.ItemFailed
+	return f.verdict == missing || f.verdict == present && f.ended()
 }
+
+// ended reports an item that the provider says will never be finished.
+func (f found) ended() bool { return f.item == keep.ItemFailed || f.item == keep.ItemUnusable }
 
 // find applies the evidence in its order: the by-id answer, then the hash
 // in the reading. Content gone or failed by id is still there when the
@@ -375,7 +379,7 @@ func find(d keep.Dispatch, ev Evidence) found {
 		f := byID(d, ev)
 		if closes(f) && ev.Reading.ProviderID != "" {
 			kind, id := recorded(d)
-			if h := byHash(d, ev, kind, id); h.blocked || h.verdict == present && h.item != keep.ItemFailed {
+			if h := byHash(d, ev, kind, id); h.blocked || h.verdict == present && !h.ended() {
 				return h
 			}
 		}
@@ -421,7 +425,25 @@ func byID(d keep.Dispatch, ev Evidence) found {
 	if f.verdict == present {
 		f.at = ev.LookupAt
 	}
+	if f.item == keep.ItemTransfer {
+		f.motion = motion(l)
+	}
 	return f
+}
+
+// motion is how far the account says its unfinished item is.
+func motion(l debrid.KeepLookup) keep.Motion {
+	m := keep.Motion{State: keep.MotionUnknown}
+	switch l.Phase {
+	case debrid.KeepPhaseWaits:
+		m.State = keep.MotionWaiting
+	case debrid.KeepPhaseTransfer:
+		m.State = keep.MotionTransferring
+	}
+	if l.Progress >= 0 {
+		m.Told, m.Progress = true, int64(l.Progress*1e6)
+	}
+	return m
 }
 
 // row is a present item as the settlement names it; a state Ether does not
@@ -431,6 +453,8 @@ func row(r debrid.ObservedItem) found {
 	switch r.State {
 	case debrid.ObservedFailed:
 		f.item = keep.ItemFailed
+	case debrid.ObservedTooLarge:
+		f.item = keep.ItemUnusable // that refuses the torrent
 	case debrid.ObservedTransfer:
 		f.item = keep.ItemTransfer
 	case debrid.ObservedAwaitSelection:
@@ -441,7 +465,7 @@ func row(r debrid.ObservedItem) found {
 		return found{}
 	}
 	if r.Kind == debrid.ObservedQueue {
-		if f.item != keep.ItemFailed {
+		if !f.ended() {
 			f.item, f.finished = keep.ItemTransfer, false
 		}
 		f.queue = r.ID
@@ -498,9 +522,9 @@ func byHash(d keep.Dispatch, ev Evidence, skipKind debrid.ItemKind, skipID strin
 		f.stranger = !d.Owns(claim, f.id, f.queue)
 		var n int
 		switch {
-		case f.stranger && (f.item == keep.ItemFailed || f.item == keep.ItemSelect), f.item == keep.ItemFailed && !whole:
+		case f.stranger && (f.ended() || f.item == keep.ItemSelect), f.ended() && !whole:
 			continue
-		case f.item == keep.ItemFailed:
+		case f.ended():
 			n = 6
 		case f.finished:
 			n = 0

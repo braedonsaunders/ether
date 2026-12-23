@@ -81,3 +81,39 @@ func TestPruneOnExistingTurns(t *testing.T) {
 	}
 	h.quiet(s)
 }
+
+// What the runner remembers of accounts is cleared after the history, on the
+// turns that follow until nothing is left. It arms no timer either.
+func TestPruneExclusionsOnExistingTurns(t *testing.T) {
+	h := newHarness(t)
+	ctx := t.Context()
+	_, err := h.db.ExecContext(ctx, `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<10600)
+ INSERT INTO keep_exclusions(account_fp,content_key,reason,stalled_at,until) SELECT 'a',CAST(i AS TEXT),'stalled',0,1 FROM n`)
+	check(t, err)
+	left := func() (n int) {
+		check(t, h.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM keep_exclusions`).Scan(&n))
+		return n
+	}
+	h.start()
+	s := h.idle()
+	wake := func() {
+		check(t, h.c.Publish(ctx, Topic, nil))
+		s = h.idle()
+	}
+	if n := left(); n != 10600 {
+		t.Fatalf("%d left at the start of a term", n)
+	}
+	h.clock.add(pruneFirst)
+	wake()
+	for i, want := range []int{600, 0} {
+		wake()
+		if n := left(); n != want {
+			t.Fatalf("turn %d: %d left, want %d", i+1, n, want)
+		}
+	}
+	wake()
+	if steps := slices.DeleteFunc(h.readsSince(sleep{}), func(r string) bool { return r != "exclusions" }); len(steps) != 22 {
+		t.Errorf("%d steps, want 22", len(steps))
+	}
+	h.quiet(s)
+}

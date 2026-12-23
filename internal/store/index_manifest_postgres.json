@@ -325,6 +325,8 @@
 {"name":"keep_dispatches_keep","table":"keep_dispatches","def":"ON keep_dispatches USING btree (keep_id, id)"},
 {"name":"keep_dispatches_queue","table":"keep_dispatches","def":"ON keep_dispatches USING btree (queue_id) WHERE (queue_id \u003c\u003e ''::text)"},
 {"name":"keep_dispatches_read","table":"keep_dispatches","def":"ON keep_dispatches USING btree (read_at, id)"},
+{"name":"keep_exclusions_stalled","table":"keep_exclusions","def":"ON keep_exclusions USING btree (account_fp, stalled_at) WHERE (stalled_at IS NOT NULL)"},
+{"name":"keep_exclusions_until","table":"keep_exclusions","def":"ON keep_exclusions USING btree (until)"},
 {"name":"keep_grabs_download","table":"keep_grabs","def":"ON keep_grabs USING btree (grab_id)"},
 {"name":"keep_history_title","table":"keep_history","def":"ON keep_history USING btree (title_key, id)"},
 {"name":"keep_jobs_active","table":"keep_jobs","unique":true,"def":"ON keep_jobs USING btree (keep_id, title_key) WHERE (status = ANY (ARRAY['queued'::text, 'running'::text, 'waiting'::text]))"},

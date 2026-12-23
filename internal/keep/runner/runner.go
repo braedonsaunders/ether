@@ -559,6 +559,9 @@ func (w worker) prune(ctx context.Context, now time.Time) {
 	if w.rs.pruneAt.IsZero() {
 		w.rs.pruneAfter, w.rs.pruneAt = -1, now.Add(pruneFirst)
 	}
+	if w.rs.pruneExcluded {
+		w.pruneExcluded(ctx)
+	}
 	if now.Before(w.rs.pruneAt) {
 		return
 	}
@@ -571,6 +574,23 @@ func (w worker) prune(ctx context.Context, now time.Time) {
 		}
 		if w.rs.pruneAfter = next; !more {
 			w.rs.pruneAfter, w.rs.pruneAt = -1, now.Add(keep.HistoryPruneEvery)
+			w.rs.pruneExcluded = true
+			return
+		}
+	}
+}
+
+// pruneExcluded follows the walk over the history, from the next turn on until
+// nothing is left.
+func (w worker) pruneExcluded(ctx context.Context) {
+	for range pruneSteps {
+		w.seams.note("exclusions")
+		more, err := w.store.PruneExclusions(ctx)
+		if err != nil {
+			report(ctx, err)
+			return
+		}
+		if w.rs.pruneExcluded = more; !more {
 			return
 		}
 	}

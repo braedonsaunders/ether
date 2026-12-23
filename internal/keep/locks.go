@@ -26,6 +26,9 @@ import (
 // holds and routes, and no title, job or binding. keep_copy_turns is written
 // after the routes of its account, by a reading alone.
 //
+// The rows of keep_exclusions are written after cluster_leader, and only by a
+// writer that holds it. BeginDispatch reads them and locks none.
+//
 // After all of them comes keep_list, whose rows a transaction locks once,
 // near its end (listFlush). keep_history is never waited for, so an event can
 // be written at any point, and last of all what changed of a title's copies

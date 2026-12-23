@@ -34,12 +34,11 @@ type KeepLookup struct {
 	Kind   ItemKind
 	Answer KeepAnswer
 	// Of an item that is there (KeepPresent): its lowercase v1 info hash, its
-	// state, the provider's own word for that state ("" when it says none) and
-	// how far its download is in percent, as exactly as the provider tells it
-	// (-1 when it does not).
+	// state, what it does while it is in transfer, and how far its download is
+	// in percent, as exactly as the provider tells it (-1 when it does not).
 	Hash     string
 	State    ObservedState
-	Status   string
+	Phase    KeepPhase
 	Progress float64
 	// At is the service's clock just before the request, zero when none was
 	// made. It is not the database's: who compares it with times other
@@ -53,7 +52,7 @@ type KeepLookup struct {
 // Whoever records something reads from Answer, State and Hash which of the three
 // it is.
 func (l KeepLookup) Ended(hash string) bool {
-	return l.Answer == KeepGone || l.Answer == KeepPresent && (l.State == ObservedFailed || l.Hash != hash)
+	return l.Answer == KeepGone || l.Answer == KeepPresent && (l.State.Failed() || l.Hash != hash)
 }
 
 var (
@@ -170,8 +169,9 @@ func (s *Service) lookupKeepItem(ctx context.Context, e *entry, kind ItemKind, i
 func keepLookup(ctx context.Context, p Provider, kind ItemKind, id string) KeepLookup {
 	var reply apiReply
 	get := apiRequest{method: http.MethodGet, reply: &reply}
-	var hash, word string
+	var hash string
 	var state ObservedState
+	var phase KeepPhase
 	progress := -1.0
 	gone, err := false, errKeepLookupAnswer // until an answer names the item
 	switch p := p.(type) {
@@ -181,7 +181,7 @@ func keepLookup(ctx context.Context, p Provider, kind ItemKind, id string) KeepL
 			gone, err = keepNoSuchItem(p, &reply, rerr), rerr
 		} else {
 			hash, state, err = r.Row.Hash, r.State, nil
-			word, progress = r.Row.Status, keepPercent(reply.body, 1, "progress")
+			phase, progress = keepPhase(r.Row.rdListItem), keepPercent(reply.body, 1, "progress")
 		}
 	case *torBox:
 		if kind == ObservedQueue {
@@ -199,7 +199,7 @@ func keepLookup(ctx context.Context, p Provider, kind ItemKind, id string) KeepL
 					if !reInfoHash.MatchString(strings.ToLower(q.Row.Hash)) || hash != "" && !strings.EqualFold(hash, q.Row.Hash) {
 						return KeepLookup{Err: errKeepLookupAnswer}
 					}
-					hash, state, err = q.Row.Hash, q.State, nil
+					hash, state, phase, err = q.Row.Hash, q.State, keepPhase(q.Row), nil
 				case "":
 					if errors.Is(err, errKeepNotQueued) {
 						err = ErrListIncomplete
@@ -213,7 +213,7 @@ func keepLookup(ctx context.Context, p Provider, kind ItemKind, id string) KeepL
 			gone, err = keepNoSuchItem(p, &reply, derr), derr
 		} else {
 			hash, state, err = t.Row.Hash, t.State, nil
-			word, progress = t.Row.DownloadState, keepPercent(reply.body, 100, "data", "progress")
+			phase, progress = keepPhase(t.Row), keepPercent(reply.body, 100, "data", "progress")
 		}
 	case *allDebrid:
 		row, derr := p.keepMagnet(ctx, id, &reply)
@@ -221,7 +221,7 @@ func keepLookup(ctx context.Context, p Provider, kind ItemKind, id string) KeepL
 			gone, err = keepNoSuchItem(p, &reply, derr), derr
 		} else {
 			hash, state, err = row.Row.Hash, row.State, nil
-			word, progress = keepADTold(reply.body)
+			phase, progress = keepPhase(row.Row), keepADPercent(reply.body)
 		}
 	case *offcloud:
 		status, statusErr := p.keepStatus(ctx, id, &reply)
@@ -229,14 +229,12 @@ func keepLookup(ctx context.Context, p Provider, kind ItemKind, id string) KeepL
 			gone, err = keepNoSuchItem(p, &reply, statusErr), statusErr
 			break
 		}
-		return KeepLookup{State: classifyKeepRow(keepCloudRow{Status: status}), Status: status, Progress: -1, Err: errKeepInHistory}
+		row := keepCloudRow{Status: status}
+		return KeepLookup{State: classifyKeepRow(row), Phase: keepPhase(row), Progress: -1, Err: errKeepInHistory}
 	case *debridLink:
 		if t, terr := p.keepTorrent(ctx, id); terr == nil {
 			hash, state, err = t.Row.HashString, t.State, nil
-			if !keepJSONAbsent(t.Row.Status) {
-				word = string(t.Row.Status) // a number
-			}
-			progress = keepPercentOf(t.Row.DownloadPercent, 1)
+			phase, progress = keepPhase(t.Row), keepPercentOf(t.Row.DownloadPercent, 1)
 		} else if !errors.Is(terr, ErrGone) { // not listed says nothing here
 			err = terr
 		}
@@ -245,14 +243,14 @@ func keepLookup(ctx context.Context, p Provider, kind ItemKind, id string) KeepL
 		if jerr != nil {
 			gone, err = keepNoSuchItem(p, &reply, jerr), jerr
 		} else {
-			hash, state, word, err = job.Row.InfoHash, job.State, job.Row.Status, nil
+			hash, state, phase, err = job.Row.InfoHash, job.State, keepPhase(job.Row), nil
 		}
 	}
 	switch hash = strings.ToLower(hash); {
 	case gone && err != nil: // and no row named the item
 		return KeepLookup{Answer: KeepGone}
 	case err == nil && keepNames(hash):
-		return KeepLookup{Answer: KeepPresent, Hash: hash, State: state, Status: word, Progress: progress}
+		return KeepLookup{Answer: KeepPresent, Hash: hash, State: state, Phase: phase, Progress: progress}
 	}
 	return KeepLookup{Err: cmp.Or(keepGoneProved(err), errKeepLookupAnswer)}
 }
@@ -316,36 +314,31 @@ func keepPercentOf(raw json.RawMessage, times float64) float64 {
 	return min(times*f, 100)
 }
 
-// keepADTold is what AllDebrid's answer about one magnet says of its state
-// and its bytes. A magnet whose size it does not know yet has no progress.
-func keepADTold(body []byte) (word string, progress float64) {
+// keepADPercent is the progress in AllDebrid's answer about one magnet, from
+// its bytes; -1 for one whose size it does not know yet.
+func keepADPercent(body []byte) float64 {
 	var answer struct {
 		Data struct {
 			Magnets json.RawMessage `json:"magnets"`
 		} `json:"data"`
 	}
-	type told struct {
-		Status           json.RawMessage `json:"status"`
-		Downloaded, Size json.RawMessage
-	}
-	var one []told
+	var one []struct{ Downloaded, Size json.RawMessage }
 	if json.Unmarshal(body, &answer) != nil {
-		return "", -1
+		return -1
 	}
 	raw := answer.Data.Magnets
 	if bytes.HasPrefix(raw, []byte("{")) {
 		raw = slices.Concat([]byte("["), raw, []byte("]"))
 	}
 	if json.Unmarshal(raw, &one) != nil || len(one) != 1 {
-		return "", -1
+		return -1
 	}
-	_ = json.Unmarshal(one[0].Status, &word)
 	size, ok := keepNumber(one[0].Size)
 	if !ok || size.Sign() <= 0 {
-		return word, -1
+		return -1
 	}
 	all, _ := size.Float64()
-	return word, keepPercentOf(one[0].Downloaded, 100/all)
+	return keepPercentOf(one[0].Downloaded, 100/all)
 }
 
 // keepNoSuchItem reports that err, from p's read of an item by id answered

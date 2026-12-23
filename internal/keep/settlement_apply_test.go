@@ -771,8 +771,12 @@ func TestSettleAttempts(t *testing.T) {
 		j = renew(t, s, clock, j)
 		must(s.SettleDispatch(ctx, inline(j), in, park))
 		got := must(s.Job(ctx, j.ID)).Attempts
+		want := Attempt{ReleaseID: d.ReleaseID, Outcome: tc.want, Content: d.ContentKey}
+		if tc.name == "failed on the account" {
+			want.Account = d.AccountFP // the release stays open on every other one
+		}
 		switch {
-		case tc.want == "" && len(got) != 0, tc.want != "" && (len(got) != 1 || got[0] != Attempt{ReleaseID: d.ReleaseID, Outcome: tc.want, Content: d.ContentKey}):
+		case tc.want == "" && len(got) != 0, tc.want != "" && (len(got) != 1 || got[0] != want):
 			t.Errorf("%s: %+v", tc.name, got)
 		}
 	}

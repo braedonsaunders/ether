@@ -114,6 +114,9 @@ func classifyKeepRow(row any) ObservedState {
 		if *r.StatusCode < adStatusReady {
 			return ObservedTransfer
 		}
+		if *r.StatusCode == adStatusTooLarge {
+			return ObservedTooLarge
+		}
 		// 5-15 are AllDebrid's documented errors; a later code is Unknown.
 		if *r.StatusCode <= adStatusLastError {
 			return ObservedFailed
@@ -147,6 +150,54 @@ func classifyKeepRow(row any) ObservedState {
 		}
 	}
 	return ObservedUnknown
+}
+
+// KeepPhase is what an unfinished item does, in Ether's own words.
+type KeepPhase uint8
+
+const (
+	KeepPhaseUnknown  KeepPhase = iota
+	KeepPhaseWaits              // for its turn, its metadata or its owner
+	KeepPhaseTransfer           // it has its turn, with or without peers
+)
+
+// keepPhase is the phase of a row that classifyKeepRow calls in transfer.
+func keepPhase(row any) KeepPhase {
+	word := ""
+	switch r := row.(type) {
+	case rdListItem:
+		word = r.Status
+	case adListed:
+		if r.StatusCode == nil {
+			return KeepPhaseUnknown
+		}
+		if *r.StatusCode == 0 {
+			return KeepPhaseWaits
+		}
+		return KeepPhaseTransfer
+	case keepTBTorrent:
+		word = r.DownloadState
+	case tbQueued:
+		return KeepPhaseWaits
+	case keepCloudRow:
+		word = r.Status
+	case keepTorrinRow:
+		word = r.Status
+	case torrinJob:
+		word = r.Status
+	default: // Debrid-Link's numbers are not documented
+		return KeepPhaseUnknown
+	}
+	word = strings.ToLower(strings.TrimSpace(word))
+	for _, p := range []string{"queued", "checking", "paused", "magnet_conversion", "metadl", "created", "pending"} {
+		if strings.HasPrefix(word, p) {
+			return KeepPhaseWaits
+		}
+	}
+	if word == "" {
+		return KeepPhaseUnknown
+	}
+	return KeepPhaseTransfer
 }
 
 type keepRowKey struct {
@@ -242,7 +293,7 @@ func (o *Observation) walk(ctx context.Context, p Provider, form *keepForm) erro
 		}
 		key := it.known()
 		hash = it.Hash
-		usableState := func(s ObservedState) bool { return s != ObservedFailed && s != ObservedUnknown }
+		usableState := func(s ObservedState) bool { return !s.Failed() && s != ObservedUnknown }
 		i := seen[key]
 		if i == 0 && len(seen) >= rdListMaxRows {
 			// The row bound counts distinct ids: an id already read never

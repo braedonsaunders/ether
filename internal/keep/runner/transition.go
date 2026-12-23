@@ -208,7 +208,9 @@ func Continuation(r Result) func(keep.Job, keep.Settled, time.Time) (keep.Job, e
 
 func resolve(j keep.Job, e event) keep.Job {
 	r := e.result
-	j = keep.NoteAttempts(j, r.Attempts)
+	if r.Settle == nil { // the settlement has noted them (Settlement.Notes)
+		j = keep.NoteAttempts(j, r.Attempts, e.now)
+	}
 	j.Found = r.Found != "" && !keep.Spent(j.Attempts, r.Found, r.FoundContent)
 	picked := j.Reason == keep.ReasonPicked
 	if picked {
@@ -272,7 +274,8 @@ func resolve(j keep.Job, e event) keep.Job {
 		j.WaitUntil = e.now.Add(6 * time.Hour)
 	case Refused:
 		j.WaitUntil = e.now
-		if j.Found && keep.HeldUntil(j.Attempts, r.Found, r.FoundContent, e.now).IsZero() {
+		// A hold can have ended while the step ran: then it is tried at once.
+		if j.Found && keep.HeldUntil(j.Attempts, r.Found, r.FoundContent, time.Time{}).IsZero() {
 			// The refusal could not be recorded (attemptNotes), so the same
 			// release would be asked again.
 			j.WaitUntil = e.now.Add(24 * time.Hour)

@@ -90,7 +90,7 @@ func TestExecuteProviders(t *testing.T) {
 						t.Fatal(got, r.Err, rows)
 					}
 				} else if state == "account-full" {
-					if keep.Spent(got.Attempts, "r000", rankedHash(0)) || got.Attempts[0].Outcome != "account-full" || !got.WaitUntil.After(executionTime) || len(rows) != 0 {
+					if keep.Spent(got.Attempts, "r000", rankedHash(0)) || got.Attempts[len(got.Attempts)-1].Outcome != "account-full" || !got.WaitUntil.After(executionTime) || len(rows) != 0 {
 						t.Fatal(got, r.Err, rows)
 					}
 				} else if state == "pending" {
@@ -109,7 +109,7 @@ func TestExecuteProviders(t *testing.T) {
 					if must(s.Store.AllRoutes(ctx, b.HoldID))[0].Origin != want {
 						t.Fatal(r.Settle)
 					}
-				} else if len(rows) != 0 || got.Attempts[0].Outcome != state {
+				} else if len(rows) != 0 || got.Attempts[len(got.Attempts)-1].Outcome != state {
 					t.Fatal(got, rows)
 				}
 			})

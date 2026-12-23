@@ -87,6 +87,9 @@ type Settlement struct {
 	// Search is the search that led the job's owner here, for the title's
 	// history: a bind records it.
 	Search *HistorySearch
+	// Notes are what the step that led here says of releases (NoteAttempts).
+	// It met them before this add, so they stand before the add's own note.
+	Notes []Attempt
 }
 
 // Settler is who settles: the job's owner inline, with Owner the leased
@@ -287,6 +290,10 @@ func (s *Store) SettleDispatch(ctx context.Context, by Settler, in Settlement, n
 			if d.State == DispatchUnlisted { // each such check reads the whole account
 				dec.ReadAt = fromMS(max(ms(dec.ReadAt), ms(at.Add(min(at.Sub(d.UpdatedAt), StopRepeat)))))
 			}
+		case j.active() && dec.Ours && dec.Action == DispatchFollow && in.Reading.Item == ItemTransfer:
+			if ended, err = st.stalledAdd(ctx, d, in.Reading, at); err != nil {
+				return err
+			}
 		case j.active() && dec.Ours && in.Reading.Item == ItemSelect && (dec.Action == DispatchFollow || dec.Action == DispatchResume):
 			ended = d.unselected(j, in, can, at)
 			switch {
@@ -306,6 +313,16 @@ func (s *Store) SettleDispatch(ctx context.Context, by Settler, in Settlement, n
 			outcome = ended
 		}
 		closed := dec.Action == DispatchClose
+		// there: the account did not get the torrent done, by its own word or
+		// as it stood still. Any other end says nothing about the account.
+		there := closed && (ended == attemptStalled || ended == "" && outcome == attemptFailed && failedThere(in))
+		if there {
+			// Without the step nothing keeps the torrent off that account, so
+			// the release is spent.
+			if there, err = st.applied(ctx, "keep", stallStep); err != nil {
+				return err
+			}
+		}
 		if !j.active() && (dec.Action == DispatchFollow || dec.Action == DispatchResume) {
 			// No job wants the item any more: it stays on the account as a
 			// possible match, and the row closes.
@@ -361,14 +378,21 @@ func (s *Store) SettleDispatch(ctx context.Context, by Settler, in Settlement, n
 		if id == "" {
 			id = d.ContentKey
 		}
+		if j.active() {
+			j = NoteAttempts(j, in.Notes, at)
+		}
 		// A charge records the send; a close on a row charged before
 		// records only new information.
-		appended := j.ID != 0 && !invalid && (out.Charged || closes && outcome != lastOutcome(j.Attempts, id, d.ContentKey))
+		a := Attempt{ReleaseID: id, Outcome: outcome, Content: d.ContentKey}
+		if there {
+			a.Account = d.AccountFP
+		}
+		known, _ := lastAttempt(j.Attempts, id, d.ContentKey)
+		appended := j.ID != 0 && !invalid && (out.Charged || closes && (outcome != known.Outcome || a.Account != known.Account))
 		if out.Charged {
 			j.Adds++
 		}
 		if appended {
-			a := Attempt{ReleaseID: id, Outcome: outcome, Content: d.ContentKey}
 			if outcome == attemptHeld {
 				a.Until = ms(at.Add(HeldFor))
 			}
@@ -413,7 +437,14 @@ func (s *Store) SettleDispatch(ctx context.Context, by Settler, in Settlement, n
 		case DispatchRelease:
 			err = st.releaseRow(ctx, d.ID)
 		case DispatchBind, DispatchClose:
-			err = changed(tx.ExecContext(ctx, settleDeleteSQL, d.ID))
+			if err = changed(tx.ExecContext(ctx, settleDeleteSQL, d.ID)); err == nil {
+				switch {
+				case there:
+					err = st.exclude(ctx, d.AccountFP, d.ContentKey, outcome, at)
+				case out.Bound:
+					err = st.endExclusions(ctx, d.ContentKey, []string{d.AccountFP}, at)
+				}
+			}
 		default:
 			out.ReadAt = dec.ReadAt
 			state, item, queue := d.State, d.ItemID, d.QueueID
@@ -451,6 +482,11 @@ func (s *Store) SettleDispatch(ctx context.Context, by Settler, in Settlement, n
 				updated = d.UpdatedAt // since when (unlisted, lastTurn)
 			}
 			err = changed(tx.ExecContext(ctx, settleMoveSQL, state, item, queue, ms(dec.ReadAt), ms(updated), d.ID))
+			if err == nil && dec.Charge && dec.made(in) {
+				// This item takes the place of what stood still there once:
+				// other titles wait for it (Exclusion.Over).
+				err = st.endExclusions(ctx, d.ContentKey, []string{d.AccountFP}, at)
+			}
 			if err == nil && in.Reading.State == ReadLookup && item != d.ItemID && d.SelectCount > 0 && d.SelectCount < MaxSelections {
 				// A lookup found the content under another item than the one
 				// the row's selections went to: their authority does not move
@@ -674,10 +710,14 @@ func oneItem(d Dispatch, in Settlement) bool {
 // clean reading missed them, or their file selection did not get through
 // (unselectedMiss). Every release of a spent content is spent
 // (Attempt). Matching skips a spent release and found never names one.
+// A send that one account did not get done (Attempt.Account) spends nothing:
+// that account is asked about on its own (excluded).
 func Spent(attempts []Attempt, id, hash string) bool {
-	switch lastOutcome(attempts, id, hash) {
-	case "refused", attemptFailed, "not-arrived", "no-account":
+	switch last, _ := lastAttempt(attempts, id, hash); last.Outcome {
+	case "refused", "not-arrived", "no-account":
 		return true
+	case attemptFailed:
+		return last.Account == ""
 	}
 	misses := 0
 	for _, a := range attempts {
@@ -703,7 +743,7 @@ const unconfirmedMiss = "unconfirmed-miss"
 const unselectedMiss = "unselected"
 
 // attemptFailed is the attempt record of an add whose item can never be of
-// use.
+// use or, with an account, that this account declared failed (failedThere).
 const attemptFailed = "failed"
 
 // UnconfirmedMisses spends a release for a job: two sends again after the
@@ -744,11 +784,6 @@ func lastAttempt(attempts []Attempt, id, hash string) (Attempt, bool) {
 	return Attempt{}, false
 }
 
-func lastOutcome(attempts []Attempt, id, hash string) string {
-	a, _ := lastAttempt(attempts, id, hash)
-	return a.Outcome
-}
-
 // attemptOutcome is what the job's attempt record says of the send.
 func attemptOutcome(dec DispatchDecision, in Settlement, d Dispatch) string {
 	// Nothing read is the add's own.
@@ -776,6 +811,15 @@ func attemptOutcome(dec DispatchDecision, in Settlement, d Dispatch) string {
 		return unconfirmedMiss
 	}
 	return "not-arrived"
+}
+
+// failedThere reports that a failed add ended by the account's own word about
+// its item, and not because the content is of no use.
+func failedThere(in Settlement) bool {
+	if in.Receipt.Outcome == ReceiptFailed {
+		return in.Receipt.Listed
+	}
+	return in.Reading.Item == ItemFailed
 }
 
 // unseen reports whether nothing ever showed the add on its account: the

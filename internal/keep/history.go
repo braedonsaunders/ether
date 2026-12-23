@@ -403,8 +403,9 @@ func (s *Store) RecordStep(ctx context.Context, j, next Job, search *HistorySear
 		}
 		events = append(events, search.event(j.TitleKey, result))
 	}
-	for _, a := range next.Attempts[min(len(j.Attempts), len(next.Attempts)):] {
-		if a.Outcome != "refused" && a.Outcome != "gone" {
+	added, _ := attemptsAfter(j.Attempts, next.Attempts, at)
+	for _, a := range added {
+		if a.Outcome != "refused" && a.Outcome != attemptGone {
 			continue
 		}
 		e := HistoryEvent{Title: j.TitleKey, Event: EventAddEnded, Result: a.Outcome}

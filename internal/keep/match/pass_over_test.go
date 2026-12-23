@@ -200,9 +200,10 @@ func TestReleaseOpenForAnotherTitle(t *testing.T) {
 	}
 }
 
-// The same for a release an account already has under another item: with no
-// room left for the note, the next release goes in the same step.
-func TestGoesPastUnnotedHeldRelease(t *testing.T) {
+// The same for a release an account already has under another item, in a job
+// whose history is full: the note takes the place of the oldest one that only
+// says what a search saw, and the next release goes.
+func TestGoesPastHeldReleaseWithFullHistory(t *testing.T) {
 	account := &ownAccount{answer: "held", stranger: "waiting_files_selection"}
 	o := newOwnRun(t, account, 2)
 	for i := range 256 {

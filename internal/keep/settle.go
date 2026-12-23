@@ -29,6 +29,8 @@ type Receipt struct {
 	ClaimID string
 	Origin  ClaimOrigin
 	Proof   ClaimProof
+	// Listed, with ReceiptFailed: the account itself lists the item as failed.
+	Listed bool
 }
 
 // ClaimState is the state of the debrid claims record of the add.
@@ -135,6 +137,8 @@ type Reading struct {
 	// state Ether does not know). Only such a miss lets the same release
 	// be sent again (an unconfirmed miss); any other closes as before.
 	Proven bool
+	// Motion, with ItemTransfer: how far the account says it is.
+	Motion Motion
 }
 
 // Link is how strongly an item is tied to a dispatch.

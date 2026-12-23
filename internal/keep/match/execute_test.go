@@ -155,7 +155,7 @@ func TestExecuteReceipt(t *testing.T) {
 			}
 			switch tc.name {
 			case "refused", "failed":
-				if !got.WaitUntil.Equal(executionTime) || got.Attempts[0].Outcome != tc.name {
+				if !got.WaitUntil.Equal(executionTime) || got.Attempts[len(got.Attempts)-1].Outcome != tc.name {
 					t.Fatal(got)
 				}
 				got = leaseJob(t, s, got)

@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"slices"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
@@ -218,22 +219,38 @@ func pickSummary(j *Job, revision int64) *PickSummary {
 }
 
 // pickFailures maps the attempt note that ended a pick to the summary's
-// outcome. A job that failed with any other last note ran out of sends (its
-// adds, the send cap or the spent-send rule).
+// outcome (pickFailure). A job that failed with any other note ran out of
+// sends (its adds, the send cap or the spent-send rule).
 var pickFailures = map[string]string{
-	"refused": "refused", "failed": "failed", "not-arrived": "not-arrived", "no-account": "no-account", "gone": "gone",
+	"refused": "refused", "failed": "failed", "not-arrived": "not-arrived", "no-account": "no-account", attemptGone: attemptGone,
 	// Repeated misses, once they spend.
 	unconfirmedMiss: "not-arrived", unselectedMiss: attemptFailed,
+	attemptStalled: attemptStalled,
 }
 
 // pickFailure is why the failed pick p of job j ended: one of pickFailures'
-// values or "sends-spent".
+// values or "sends-spent". The last note that says something of the pick
+// decides: what a search saw afterwards, or how long the release was passed
+// over, does not. A single miss that has not spent it (Spent) says so only as
+// the very last one.
 func pickFailure(j *Job, p Pick) string {
-	if j.Adds >= MaxAdds && !Spent(j.Attempts, p.Release, p.Content) {
+	spent := Spent(j.Attempts, p.Release, p.Content)
+	if j.Adds >= MaxAdds && !spent {
 		return "sends-spent"
 	}
-	if out, ok := pickFailures[lastOutcome(j.Attempts, p.Release, p.Content)]; ok {
-		return out
+	last := true
+	for _, a := range slices.Backward(j.Attempts) {
+		if !a.about(p.Release, p.Content) {
+			continue
+		}
+		miss := a.Outcome == unconfirmedMiss || a.Outcome == unselectedMiss
+		if out, ok := pickFailures[a.Outcome]; ok && (!miss || spent || last) {
+			return out
+		}
+		if !a.seen() && a.Outcome != attemptHeld {
+			break
+		}
+		last = false
 	}
 	return "sends-spent"
 }

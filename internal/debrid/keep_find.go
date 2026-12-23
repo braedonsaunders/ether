@@ -35,7 +35,7 @@ func (s *keepSearch) row(id, hash string, state ObservedState) {
 	case !strings.EqualFold(hash, s.hash):
 	case !keepAddressable(s.p, id):
 		s.undecided = true
-	case state == ObservedFailed:
+	case state.Failed():
 	case state == ObservedUnknown || id == s.not: // not is known to be gone, and is listed
 		s.undecided = true
 	default:

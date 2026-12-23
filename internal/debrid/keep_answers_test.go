@@ -356,6 +356,12 @@ func TestKeepAnswers(t *testing.T) {
 					if r.Outcome != tc.want || (err == nil) != (tc.want == KeepReady) || r.ItemID != item || !r.Sent || f.adds.Load() != 1 {
 						t.Fatalf("outcome %v (want %v), item %q (want %q), sent %d: %v", r.Outcome, tc.want, r.ItemID, item, f.adds.Load(), err)
 					}
+					// Another account may get done what this one calls failed, but
+					// for a torrent too large (AllDebrid's 8).
+					failed := strings.HasPrefix(tc.name, "failed: ") && !(kind == config.DebridAllDebrid && strings.HasPrefix(tc.name, "failed: 8"))
+					if r.ItemFailed != failed {
+						t.Errorf("the item failed there: %v, want %v: %v", r.ItemFailed, failed, err)
+					}
 					if tc.want != KeepFailed && f.removes.Load() != 0 {
 						t.Errorf("%d deletes", f.removes.Load())
 					}

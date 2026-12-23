@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"regexp"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -55,7 +56,13 @@ const (
 	// about usability, ownership or deletion rights.
 	ObservedFinished
 	ObservedFailed
+	// ObservedTooLarge: it failed because the torrent is larger than the account
+	// takes. That is a refusal of the torrent.
+	ObservedTooLarge
 )
+
+// Failed reports an item that ended without its files.
+func (s ObservedState) Failed() bool { return s == ObservedFailed || s == ObservedTooLarge }
 
 // ObservedItem is one identifiable row of a Keep account reading.
 type ObservedItem struct {
@@ -170,7 +177,7 @@ func (o Observation) Whole() bool {
 
 // ShowsFailed reports that row says its item failed.
 func (o Observation) ShowsFailed(row ObservedItem) bool {
-	return row.Kind == ObservedTorrent && row.State == ObservedFailed && o.Answered() && !o.Contradicted(row)
+	return row.Kind == ObservedTorrent && row.State.Failed() && o.Answered() && !o.Contradicted(row)
 }
 
 // Contradicted reports that the walk showed the row's id again, on the same
@@ -476,6 +483,9 @@ func KeepUnasked(err error) bool {
 
 const keepQueuedPrefix = "queued:"
 
+// KeepQueued is the queue entry that a KeepItem's id names, if it names one.
+func KeepQueued(id string) (string, bool) { return strings.CutPrefix(id, keepQueuedPrefix) }
+
 // inventory is the matcher's view. It omits failed rows (the matcher would
 // probe their details), names the hash of a row nobody can ask for as
 // uncertain, and spells a queue id "queued:<id>".
@@ -484,7 +494,7 @@ func (o Observation) inventory() KeepInventory {
 		Items: make(map[string][]KeepItem), Err: o.Err, Current: o.Current, Files: o.Files}
 	for _, r := range o.Rows {
 		switch {
-		case r.State == ObservedFailed:
+		case r.State.Failed():
 			continue
 		case r.State == ObservedUnknown && r.ID == "":
 			if inv.Uncertain == nil {
@@ -503,7 +513,10 @@ func (o Observation) inventory() KeepInventory {
 }
 
 // adStatusLastError is the last of AllDebrid's documented error codes (5-15).
-const adStatusLastError = 15
+const (
+	adStatusTooLarge  = 8
+	adStatusLastError = 15
+)
 
 // reKeepNumericID is an exact AllDebrid or TorBox id: a positive decimal integer
 // written exactly (no sign, leading zero, fraction or exponent), compared as

@@ -64,7 +64,7 @@ func torrent(id string, state debrid.ObservedState) debrid.ObservedItem {
 }
 
 func byIDAnswer(a debrid.KeepAnswer, hash string, state debrid.ObservedState) Evidence {
-	return Evidence{Asked: true, Lookup: debrid.KeepLookup{Answer: a, Hash: hash, State: state}, LookupAt: rcLook}
+	return Evidence{Asked: true, Lookup: debrid.KeepLookup{Answer: a, Hash: hash, State: state, Progress: -1}, LookupAt: rcLook}
 }
 
 func lookupErr(err error) Evidence {
@@ -80,6 +80,10 @@ func TestReduceTable(t *testing.T) {
 	stubPredicates(t)
 	recordedItem := func(d *keep.Dispatch) { d.ItemID, d.State, d.Charged = "I1", keep.DispatchPending, true }
 	recordedQueue := func(d *keep.Dispatch) { d.QueueID, d.State, d.Charged = "Q1", keep.DispatchPending, true }
+	asked := func(r keep.Reading) keep.Reading {
+		r.Motion.State = keep.MotionUnknown
+		return r
+	}
 	complete := func(rows ...debrid.ObservedItem) debrid.Observation {
 		return rcReading(debrid.CoverageComplete, nil, rows...)
 	}
@@ -133,7 +137,7 @@ func TestReduceTable(t *testing.T) {
 		want keep.Reading
 	}{
 		// Recorded item, by id.
-		{"id: transfer", recordedItem, byIDAnswer(present, rcHash, debrid.ObservedTransfer), look(keep.ItemTransfer, "I1", "", rcLook)},
+		{"id: transfer", recordedItem, byIDAnswer(present, rcHash, debrid.ObservedTransfer), asked(look(keep.ItemTransfer, "I1", "", rcLook))},
 		{"id: awaiting selection", recordedItem, byIDAnswer(present, rcHash, debrid.ObservedAwaitSelection), look(keep.ItemSelect, "I1", "", rcLook)},
 		{"id: finished, verified", recordedItem, verified(byIDAnswer(present, rcHash, debrid.ObservedFinished), "I1"), look(keep.ItemUsable, "I1", "", rcLook)},
 		{"id: finished, not verified", recordedItem, byIDAnswer(present, rcHash, debrid.ObservedFinished), wait(rcLook)},
@@ -175,7 +179,7 @@ func TestReduceTable(t *testing.T) {
 		// Failed by id, with a reading the pass already holds: the same rule as
 		// gone. A viable row of the hash under another id is the content;
 		// otherwise the failed item closes.
-		{"id: transfer, another copy under another id in the reading: the recorded item", recordedItem, with(byIDAnswer(present, rcHash, debrid.ObservedTransfer), complete(torrent("I2", debrid.ObservedFinished))), look(keep.ItemTransfer, "I1", "", rcLook)},
+		{"id: transfer, another copy under another id in the reading: the recorded item", recordedItem, with(byIDAnswer(present, rcHash, debrid.ObservedTransfer), complete(torrent("I2", debrid.ObservedFinished))), asked(look(keep.ItemTransfer, "I1", "", rcLook))},
 		{"id: failed, a transfer under another id: followed", recordedItem, with(byIDAnswer(present, rcHash, debrid.ObservedFailed), partial(torrent("I2", debrid.ObservedTransfer))), look(keep.ItemTransfer, "I2", "", rcAt)},
 		{"id: failed, finished under another id, verified: adopted", recordedItem, verified(with(byIDAnswer(present, rcHash, debrid.ObservedFailed), complete(torrent("I2", debrid.ObservedFinished))), "I2"), look(keep.ItemUsable, "I2", "", rcAt)},
 		{"id: failed, a queue entry with the hash: followed", recordedItem, with(byIDAnswer(present, rcHash, debrid.ObservedFailed), complete(rcRow(debrid.ObservedQueue, "Q7", rcHash, debrid.ObservedTransfer))), look(keep.ItemTransfer, "", "Q7", rcAt)},
@@ -214,7 +218,7 @@ func TestReduceTable(t *testing.T) {
 		{"debrid-link: no reading", debridLink, byIDAnswer(debrid.KeepUnsupported, "", 0), wait(time.Time{})},
 		{"id: present, no lookup time", recordedItem, Evidence{Asked: true, Lookup: debrid.KeepLookup{Answer: present, Hash: rcHash, State: debrid.ObservedTransfer}}, wait(time.Time{})},
 		// Recorded queue entry.
-		{"queue: present", recordedQueue, byIDAnswer(present, rcHash, debrid.ObservedTransfer), look(keep.ItemTransfer, "", "Q1", rcLook)},
+		{"queue: present", recordedQueue, byIDAnswer(present, rcHash, debrid.ObservedTransfer), asked(look(keep.ItemTransfer, "", "Q1", rcLook))},
 		{"queue: present, failed", recordedQueue, byIDAnswer(present, rcHash, debrid.ObservedFailed), look(keep.ItemFailed, "", "Q1", rcLook)},
 		{"queue: not in the queue, a torrent with the hash", recordedQueue, with(lookupErr(notInQueue), complete(torrent("I5", debrid.ObservedTransfer))), look(keep.ItemTransfer, "I5", "Q1", rcAt)},
 		{"queue: not in the queue, a torrent awaiting selection: the entry's", recordedQueue, with(lookupErr(notInQueue), complete(torrent("I5", debrid.ObservedAwaitSelection))), look(keep.ItemSelect, "I5", "Q1", rcAt)},
@@ -550,10 +554,10 @@ func TestAccountsPerPass(t *testing.T) {
 		// the settlement records Q on the row and clears A (keep's
 		// TestSettleLookupFollowsReplacement). Pass two holds no reading: Q
 		// is asked, A never again, and the add is not closed.
-		f := &fakeAccounts{answers: map[string]debrid.KeepLookup{"A": {Answer: debrid.KeepGone}, "Q": {Answer: debrid.KeepPresent, Hash: rcHash, State: debrid.ObservedTransfer}}}
+		f := &fakeAccounts{answers: map[string]debrid.KeepLookup{"A": {Answer: debrid.KeepGone}, "Q": {Answer: debrid.KeepPresent, Hash: rcHash, State: debrid.ObservedTransfer, Phase: debrid.KeepPhaseWaits, Progress: -1}}}
 		d := onAccount("a", "ca", func(d *keep.Dispatch) { d.QueueID, d.State = "Q", keep.DispatchPending })
 		r := Reduce(d, f.sources().NewAccounts().Evidence(ctx, d)).Reading
-		if want := (keep.Reading{State: keep.ReadLookup, At: rcAt, Item: keep.ItemTransfer, QueueID: "Q"}); r != want || fmt.Sprint(f.lookups) != "[a/Q]" || f.observe != 0 {
+		if want := (keep.Reading{State: keep.ReadLookup, At: rcAt, Item: keep.ItemTransfer, QueueID: "Q", Motion: keep.Motion{State: keep.MotionWaiting}}); r != want || fmt.Sprint(f.lookups) != "[a/Q]" || f.observe != 0 {
 			t.Errorf("%+v, lookups %v, observed %d", r, f.lookups, f.observe)
 		}
 	})

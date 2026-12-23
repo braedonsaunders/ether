@@ -95,7 +95,7 @@ func (t *keepTry) fails(err error, now time.Time, first, longest time.Duration) 
 func (t *keepTry) rests(now time.Time) bool { return now.Before(t.next) }
 
 type keepChange struct {
-	ObservedItem // ObservedFailed is also one that is gone
+	ObservedItem // a failed one is also one that is gone
 	at           time.Time
 }
 
@@ -351,7 +351,7 @@ func (k *keepKnown) items(hash string, seen ...ObservedItem) (out []ObservedItem
 		}
 	}
 	for _, c := range k.changes {
-		if c.State != ObservedFailed && (hash == "" || c.Hash == hash) {
+		if !c.State.Failed() && (hash == "" || c.Hash == hash) {
 			out = append(out, c.ObservedItem)
 		}
 	}
