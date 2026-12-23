@@ -191,17 +191,13 @@ func (s *Store) readList(ctx context.Context, out *KeptList, q ListQuery, page, 
 
 // frozenAccounts are the configured providers whose account is frozen.
 func (s *Store) frozenAccounts(ctx context.Context, configured map[string]string) (out []FrozenAccount, err error) {
-	err = s.each(ctx, `SELECT i.provider_id,i.credential_fp,f.frozen_at FROM keep_account_freezes f JOIN keep_identities i ON i.account_fp=f.account_fp ORDER BY i.provider_id`, func(rows *sql.Rows) error {
-		var a FrozenAccount
-		var credential string
-		var at int64
-		err := rows.Scan(&a.ProviderID, &credential, &at)
-		a.At = fromMS(at)
-		if current, ok := configured[a.ProviderID]; ok && current == credential {
-			out = append(out, a)
-		}
-		return err
-	})
+	if configured == nil {
+		return nil, nil // none is known to be in use
+	}
+	frozen, err := s.freezes(ctx, configured)
+	for _, f := range frozen {
+		out = append(out, FrozenAccount{ProviderID: f.provider, At: fromMS(f.at)})
+	}
 	return out, err
 }
 
