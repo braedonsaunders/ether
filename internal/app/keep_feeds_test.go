@@ -146,18 +146,38 @@ func TestFeedsBroughtTellsTheLeader(t *testing.T) {
 	}
 }
 
-// A film from the feed's row to the add, through the real availability, catalogue,
-// resolver, runner and matcher: it was searched for once, in vain, and waits.
+// Films from the feed's rows to the add, through the real availability, catalogue,
+// resolver, runner and matcher. One is out: it was searched for once, in vain, and
+// waits. Nobody searches for the others before their home release, and of those a
+// dated copy is taken from 14 days before it, or if no date is known, and never a
+// recording from a cinema.
 func TestFeedPageGetsAFilm(t *testing.T) {
 	index := &packIndex{}
 	a, _ := heldShow(t, 1, index)
 	ctx, stop := context.WithTimeout(t.Context(), time.Minute)
 	defer stop()
-	film := core.MovieKey(77)
-	if _, err := a.db.ExecContext(ctx, `INSERT INTO catalog_titles(key,type,tmdb_id,imdb,title,sort_title,year,released_ts,runtime_sec,browsable,detail) VALUES(?,'movie',77,'tt0000077','Glass Harbour','Glass Harbour',2011,?,6600,1,1)`,
-		int64(film), time.Date(2011, 5, 1, 0, 0, 0, 0, time.UTC).Unix()); err != nil {
-		t.Fatal(err)
+	now := time.Now()
+	exec := func(q string, args ...any) {
+		t.Helper()
+		if _, err := a.db.ExecContext(ctx, q, args...); err != nil {
+			t.Fatal(err)
+		}
 	}
+	// A film is out in cinemas and, if home is not 0, at home so many days from now.
+	film := func(id int64, title string, cinema time.Time, home int) core.RatingKey {
+		key := core.MovieKey(id)
+		exec(`INSERT INTO catalog_titles(key,type,tmdb_id,imdb,title,sort_title,year,released_ts,runtime_sec,browsable,detail) VALUES(?,'movie',?,?,?,?,?,?,6600,1,1)`, int64(key), id, fmt.Sprintf("tt%07d", id), title, title, cinema.Year(), cinema.Unix())
+		exec(`INSERT INTO catalog_home_release_dates(key,country,kind,released_ts) VALUES(?,'US',3,?)`, int64(key), cinema.Unix())
+		at := int64(0)
+		if home != 0 {
+			at = now.AddDate(0, 0, home).Unix()
+			exec(`INSERT INTO catalog_home_release_dates(key,country,kind,released_ts) VALUES(?,'US',4,?)`, int64(key), at)
+		}
+		exec(`INSERT INTO catalog_home_release(key,checked,earliest_ts,theatrical) VALUES(?,1,?,1)`, int64(key), at)
+		return key
+	}
+	cinema := now.AddDate(0, 0, -60)
+	name := func(title, rest string) string { return fmt.Sprintf("%s.%d.%s", title, cinema.Year(), rest) }
 	var err error
 	if a.cfg, err = config.Open(t.TempDir()); err != nil {
 		t.Fatal(err)
@@ -166,13 +186,36 @@ func TestFeedPageGetsAFilm(t *testing.T) {
 		t.Fatal(err)
 	}
 	a.log, a.cluster = quietLog(), cluster.NewSolo(cluster.Local{Roles: config.NodeRoles{config.RoleServer}, Identity: cluster.Identity{NodeID: "node"}}, nil)
-	row := func(id, name string) core.Release {
-		return core.Release{ID: id, IndexerID: "idx", Indexer: "Fake", Name: name, InfoHash: fmt.Sprintf("%040x", len(name)*1000+len(id)), Protocol: core.ProtocolTorrent, Size: 6 << 30, PubDate: time.Now()}
+	feed := &pageFeed{}
+	row := func(id, name string) *core.Release {
+		n := len(feed.page) + 1
+		feed.page = append(feed.page, core.Release{ID: id, IndexerID: "idx", Indexer: "Fake", Name: name, InfoHash: fmt.Sprintf("%040x", n), Protocol: core.ProtocolTorrent, Size: 6 << 30, PubDate: now})
+		return &feed.page[n-1]
 	}
+	row("cam", "Glass.Harbour.2011.HDCAM.x264-GRP")
 	// Named by the year of its festival, so the ID that the source gives decides.
-	want := row("a", "Glass.Harbour.2009.1080p.WEB-DL.H264-GRP")
-	want.Private, want.TitleIDs = true, core.IDs{IMDB: "tt0000077"}
-	feed := &pageFeed{page: []core.Release{row("bb", "Glass.Harbour.2011.HDCAM.x264-GRP"), want, row("ccc", "Glass.Harbour.1987.1080p.WEB-DL.H264-GRP"), row("dddd", "Another.Harbour.2011.1080p.WEB-DL.H264-GRP")}}
+	out := row("out", "Glass.Harbour.2009.1080p.WEB-DL.H264-GRP")
+	out.Private, out.TitleIDs = true, core.IDs{IMDB: "tt0000077"}
+	row("year", "Glass.Harbour.1987.1080p.WEB-DL.H264-GRP")
+	row("another", "Another.Harbour.2011.1080p.WEB-DL.H264-GRP")
+	row("too early", name("Paper.Meadow", "1080p.WEB-DL.H264-GRP"))
+	row("recording", name("Copper.Tide", "HDCAM.x264-GRP"))
+	row("undated", name("Copper.Tide", "1080p.WEB-DL.H264-GRP")).PubDate = time.Time{}
+	row("another cam", name("Winter.Signal", "HDCAM.x264-GRP"))
+	row("early", name("Winter.Signal", "1080p.WEB-DL.H264-GRP"))
+	row("first", name("Quiet.Lantern", "1080p.WEB-DL.H264-GRP"))
+	// By their keys, for that is the order in which they are looked at.
+	films := []struct {
+		key  core.RatingKey
+		want string // what is sent for it
+		job  keep.Job
+	}{
+		{key: film(71, "Paper Meadow", cinema, 20)},
+		{key: film(72, "Copper Tide", cinema, 10)},
+		{key: film(73, "Winter Signal", cinema, 10), want: "early"},
+		{key: film(74, "Quiet Lantern", cinema, 0), want: "first"},
+		{key: film(77, "Glass Harbour", time.Date(2011, 5, 1, 0, 0, 0, 0, time.UTC), 0), want: "out"},
+	}
 	if a.availability, err = availability.New(availability.Deps{DB: a.db, Config: func() config.Config { c := a.cfg.Read(); c.Availability.Verify = false; return c }, Feeds: feed, Catalog: a.catalog, Validator: a.resolver, Logger: quietLog(),
 		FeedsBrought: a.feedsBrought}); err != nil {
 		t.Fatal(err)
@@ -180,12 +223,14 @@ func TestFeedPageGetsAFilm(t *testing.T) {
 	t.Cleanup(a.availability.Close)
 
 	s := keep.NewStore(a.db, nil)
-	k, err := s.Add(ctx, keep.Keep{TitleKey: film, Profile: "1080p"}, keep.Reason{Reason: "owner"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := s.AddJob(ctx, keep.Job{KeepID: k.ID, Kind: keep.JobAdd}); err != nil {
-		t.Fatal(err)
+	for i, f := range films {
+		k, err := s.Add(ctx, keep.Keep{TitleKey: f.key, Profile: "1080p"}, keep.Reason{Reason: "owner"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if films[i].job, err = s.AddJob(ctx, keep.Job{KeepID: k.ID, Kind: keep.JobAdd}); err != nil {
+			t.Fatal(err)
+		}
 	}
 	var sent []core.Release
 	a.keepRunner = runner.Runner{Store: s, Cluster: a.cluster, Enabled: func() bool { return true }, AddsOn: func() bool { return true },
@@ -215,24 +260,45 @@ func TestFeedPageGetsAFilm(t *testing.T) {
 	ended := make(chan struct{})
 	go func() { defer close(ended); a.keepRunner.Run(ctx) }()
 	defer func() { stop(); <-ended }()
-	comesTo := func(outcome keep.JobOutcome) {
+	comesTo := func(outcomes ...keep.JobOutcome) {
 		t.Helper()
+		var got []keep.JobOutcome
 		for ; ctx.Err() == nil; time.Sleep(10 * time.Millisecond) {
-			if jobs, err := s.Jobs(ctx, k.ID); err == nil && len(jobs) == 1 && jobs[0].Status == keep.JobParked && jobs[0].Outcome == outcome {
+			got = got[:0]
+			for _, f := range films {
+				if j, err := s.Job(ctx, f.job.ID); err == nil && j.Status == keep.JobParked {
+					got = append(got, j.Outcome)
+				}
+			}
+			if slices.Equal(got, outcomes) {
 				return
 			}
 		}
-		jobs, _ := s.Jobs(t.Context(), k.ID)
-		t.Fatalf("it does not come to %q: %+v", outcome, jobs)
+		for _, f := range films {
+			j, err := s.Job(t.Context(), f.job.ID)
+			t.Logf("%+v, %v", j, err)
+		}
+		t.Fatalf("they do not come to %q", outcomes)
 	}
-	comesTo(keep.JobNoRelease)
+	comesTo(keep.JobUnreleased, keep.JobUnreleased, keep.JobUnreleased, keep.JobUnreleased, keep.JobNoRelease)
 	if err := a.availability.Cycle(ctx); err != nil {
 		t.Fatal(err)
 	}
-	comesTo(keep.JobDownloading)
+	comesTo(keep.JobUnreleased, keep.JobUnreleased, keep.JobDownloading, keep.JobDownloading, keep.JobDownloading)
 	stop()
 	<-ended
-	if len(sent) != 1 || sent[0].ID != want.ID || sent[0].InfoHash != want.InfoHash || !sent[0].Private || len(index.searches) != 1 {
-		t.Errorf("sent %+v after %d searches", sent, len(index.searches))
+	var got, want []string
+	for _, r := range sent {
+		if got = append(got, r.ID); r.Private != (r.ID == "out") {
+			t.Errorf("sent %+v", r)
+		}
+	}
+	for _, f := range films {
+		if f.want != "" {
+			want = append(want, f.want)
+		}
+	}
+	if !slices.Equal(got, want) || len(index.searches) != 1 {
+		t.Errorf("sent %q, want %q, after %d searches", got, want, len(index.searches))
 	}
 }

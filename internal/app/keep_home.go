@@ -44,6 +44,19 @@ func (a *App) homeRules(ctx context.Context, t *core.Title) (match.HomeRules, er
 	return out, err
 }
 
+// fedNow is keep.Feeds.When: whoever Keep looks for now, and a film shortly before
+// its home release.
+func (a *App) fedNow(ctx context.Context, t *core.Title) (since time.Time, takes func(core.Release) bool, err error) {
+	var rules match.HomeRules
+	if t.Type == core.TypeMovie {
+		if rules, err = a.homeRules(ctx, t); err != nil {
+			return since, nil, err
+		}
+	}
+	since, takes = match.SearchFrom(t, rules, time.Now()).Fed()
+	return since, takes, nil
+}
+
 func (a *App) homeSettings() match.HomeRules {
 	c := a.cfg.Read().Availability
 	return match.HomeRules{Mode: c.ModeFor("movie"), OffsetDays: c.HomeReleaseOffsetDays}

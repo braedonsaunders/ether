@@ -130,7 +130,7 @@ func (s *Service) rankFed(ctx context.Context, e core.KeepSeasonEpisode, rows []
 	}
 	ctx, stop := context.WithTimeout(ctx, keepSearchTime)
 	defer stop()
-	ctx, coverage := core.WithSearchCoverage(ctx)
+	ctx, coverage := core.WithSearchCoverage(core.WithHomeSince(ctx, e.HomeSince))
 	ranked, err := s.rankSeasonRows(ctx, t, e.Profile, review, nil, brought, func() ([]core.Release, error) { return rows, nil })
 	if review.Strict && err == core.ErrSourceUnavailable && !coverage.MissingEvidence() {
 		return nil, nil // the pinned one is among them, and does not fit

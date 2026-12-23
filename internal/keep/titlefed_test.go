@@ -329,7 +329,6 @@ func TestFedTitleFalseHint(t *testing.T) {
 // can take it.
 func TestFedTitleNotNow(t *testing.T) {
 	for name, set := range map[string]func(*Job){
-		"not out": func(j *Job) { j.Outcome = JobUnreleased },
 		"a pick": func(j *Job) {
 			j.Reason = ReasonPicked
 			j.ResumeRelease = Pick{Version: 1, Source: "s", Release: "r", Content: fedHash("p")}.Encode()
@@ -574,6 +573,62 @@ func TestWaitingPlans(t *testing.T) {
 					t.Errorf("%s (statistics %t): %s, in\n%s", q.name, analyzed, bad, plan)
 				}
 			}
+		}
+	}
+}
+
+// When says what a title may be offered: a film before its home release, or an
+// episode whose job does not know yet that it aired, waits as "unreleased". Without
+// anything the rows are not read; what it does not take is not ranked.
+func TestFedTitleWhen(t *testing.T) {
+	since := testEpoch.Add(-time.Hour)
+	for name, tc := range map[string]struct {
+		takes func(core.Release) bool
+		err   error
+		want  []string
+		reads int
+	}{
+		"nothing yet":     {},
+		"one of them":     {takes: func(r core.Release) bool { return r.InfoHash == fedHash("web") }, want: []string{"web"}, reads: 1},
+		"none of them":    {takes: func(core.Release) bool { return false }, reads: 1},
+		"nobody can tell": {err: errors.New("no database")},
+	} {
+		w := newFedHousehold(t)
+		film := w.waiting(core.MovieKey(1), func(j *Job) { j.Outcome = JobUnreleased })
+		feeds := w.seasons.Feeds()
+		rank := feeds.Rank
+		feeds.When = func(_ context.Context, title *core.Title) (time.Time, func(core.Release) bool, error) {
+			if title.Key != film.TitleKey {
+				t.Errorf("%s: asked of %v", name, title.Key)
+			}
+			return since, tc.takes, tc.err
+		}
+		feeds.Rank = func(ctx context.Context, titles []core.KeepSeasonEpisode, rows []core.Release, giveWay func() bool) []core.KeepSeasonReview {
+			if len(rows) != len(tc.want) || !titles[0].HomeSince.Equal(since) {
+				t.Errorf("%s: %d rows are ranked since %v", name, len(rows), titles[0].HomeSince)
+			}
+			return rank(ctx, titles, rows, giveWay)
+		}
+		w.seasons.Feeds = func() *Feeds { return feeds }
+		w.work()
+		w.brings("web", "one", filmName(1), 2)
+		w.brings("cam", "one", filmName(1), 2)
+		for i := range w.rows {
+			w.rows[i].PubDate = testEpoch
+		}
+		w.seasons.FeedsRead()
+		if _, _, err := w.seasons.Next(t.Context()); (err != nil) != (tc.err != nil) {
+			t.Errorf("%s: %v", name, err)
+		}
+		if got := w.offered(film); !slices.Equal(got, tc.want) || w.reads.rows != tc.reads {
+			t.Errorf("%s: offered %v after %d reads", name, got, w.reads.rows)
+		}
+		if picks, _ := must(w.s.Job(t.Context(), film.ID)).Fed(); len(picks) > 0 && picks[0].Posted != testEpoch.UnixMilli() {
+			t.Errorf("%s: %+v", name, picks)
+		}
+		w.comesToNothing(film)
+		if j := must(w.s.Job(t.Context(), film.ID)); j.Outcome != JobUnreleased || !j.WaitUntil.Equal(film.WaitUntil) {
+			t.Errorf("%s: it waits otherwise: %+v", name, j)
 		}
 	}
 }

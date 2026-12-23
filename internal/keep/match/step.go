@@ -420,7 +420,7 @@ func (p *pass) Run(ctx context.Context, j keep.Job) (out runner.Result) {
 		if err != nil {
 			return runner.Result{Err: err}
 		}
-		if l.fed && !l.film.Search && !sending {
+		if _, takes := l.film.Fed(); l.fed && takes == nil {
 			return runner.Result{Verdict: runner.Unreleased} // its date is another now
 		}
 		found := false

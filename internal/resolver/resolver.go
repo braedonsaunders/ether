@@ -2319,6 +2319,7 @@ type rankEnv struct {
 	// verification, runtime or title-warm verdict, no time-dependent fact,
 	// no evidence one release lends another, and no reused ranking.
 	descriptorOnly bool
+	homeSince      time.Time // core.HomeSince, of Keep's rankings alone
 }
 
 // audio fills the request's wanted and accepted audio languages.
@@ -2570,7 +2571,7 @@ func (s *Service) rankPass(ctx context.Context, env rankEnv, req core.ResolveReq
 		if sreq.Type == core.TypeMovie {
 			rel = withMovieSourceIdentity(rel)
 		}
-		if reason := publication.Reject(rel); reason != "" {
+		if reason := publication.RejectSince(env.homeSince, rel); reason != "" {
 			inputs[i] = rankInput{identityReason: reason}
 			continue
 		}

@@ -15,6 +15,10 @@ import (
 	"github.com/braedonsaunders/ether/internal/releasepolicy"
 )
 
+// earlyDays is how long before its known home release date a film's home
+// release from a feed is believed.
+const earlyDays = 14
+
 // HomeRules is what SearchFrom takes into account besides a film's dates.
 type HomeRules struct {
 	Mode       string // the availability mode for films (config.Availability.ModeFor)
@@ -32,6 +36,10 @@ type Film struct {
 	// known home release date. Without a Date, From is where Ether stops
 	// waiting for one.
 	From, Date time.Time
+	// believed: a home release that a feed brings, posted since, is taken though none
+	// should exist yet.
+	believed bool
+	since    time.Time
 }
 
 // SearchFrom is the one rule for when Keep looks for a film by itself: once it
@@ -52,7 +60,14 @@ func SearchFrom(t *core.Title, r HomeRules, now time.Time) Film {
 	from, dated := catalog.MovieHomeReleaseFrom(t, home, r.OffsetDays)
 	f.Home = catalog.MovieHomeReleaseAdmitted(t, home, now, 0)
 	f.Out = f.Home || !t.Released.IsZero()
+	if dated {
+		f.since = home.AddDate(0, 0, -earlyDays)
+		f.believed = !now.Before(f.since)
+	}
 	if !t.Released.IsZero() && t.Released.Before(now.AddDate(-1, 0, 0)) {
+		if f.believed = true; home.After(t.Released.AddDate(1, 0, 0)) {
+			f.since = time.Time{} // not its first home release
+		}
 		return f
 	}
 	if catalog.MovieHomeReleaseAdmitted(t, home, now, r.OffsetDays) {
@@ -82,6 +97,31 @@ func homeDate(t *core.Title) time.Time {
 func homeTaken(t *core.Title, now time.Time) bool {
 	posted := core.Release{Info: core.ReleaseInfo{Source: core.SourceWEBDL}, PubDate: now}
 	return releasepolicy.MoviePublicationFor(t, now).Reject(posted) == ""
+}
+
+// Fed says what of the film Keep takes from the feeds now, nil for nothing: what a
+// search would find once there is one, and before that a home release alone, if it
+// says when it was posted: from earlyDays before a known date, or without one, for
+// then it is itself what a source has listed. A search still waits. since is when a
+// home release was posted at the earliest that is believed (core.WithHomeSince), zero
+// if only the date counts.
+func (f Film) Fed() (since time.Time, takes func(core.Release) bool) {
+	if f.believed {
+		since = f.since
+	}
+	switch {
+	case f.Search:
+		return since, func(r core.Release) bool { return !f.tooEarly(r) }
+	case f.believed:
+		return since, func(r core.Release) bool {
+			return !f.tooEarly(r) && releasepolicy.IsHomeVideoSource(releaseparse.Parse(r.Name).Source) && !r.PubDate.IsZero() && !r.PubDate.Before(since)
+		}
+	case f.Out && f.Date.IsZero():
+		return since, func(r core.Release) bool {
+			return releasepolicy.IsHomeVideoSource(releaseparse.Parse(r.Name).Source) && !r.PubDate.IsZero()
+		}
+	}
+	return time.Time{}, nil
 }
 
 // tooEarly reports a cinema recording or a screener before the home release.
@@ -119,15 +159,24 @@ func (p *pass) look(ctx context.Context, j keep.Job, t *core.Title, exact, sendi
 		return l, nil
 	}
 	rules, err := p.Home(ctx, t)
-	if l.film = SearchFrom(t, rules, now); exact || l.film.Home && l.film.Search {
+	l.film = SearchFrom(t, rules, now)
+	if l.fed {
+		search := l.search
+		l.search = func(ctx context.Context, t *core.Title, profile string) ([]core.Release, error) {
+			since, takes := l.film.Fed()
+			if takes == nil {
+				return nil, nil // its date is another now
+			}
+			rows, err := search(core.WithHomeSince(ctx, since), t, profile)
+			return slices.DeleteFunc(slices.Clone(rows), func(r core.Release) bool { return !takes(r) }), err
+		}
+		return l, err
+	}
+	if exact || l.film.Home && l.film.Search {
 		return l, nil
 	}
 	found, answered := j.Answer()
-	if l.waits = !l.film.Search && !l.fed; l.fed {
-		if !l.film.Search && !sending {
-			l.search = nil // its date is another now
-		}
-	} else if j.Kind == keep.JobRetry && !answered && !(l.waits && sending) {
+	if l.waits = !l.film.Search; j.Kind == keep.JobRetry && !answered && !(l.waits && sending) {
 		l.waits, l.search = false, p.asked(j)
 		return l, nil
 	}

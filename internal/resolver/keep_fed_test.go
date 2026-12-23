@@ -333,6 +333,52 @@ func TestLoadAnimeNames(t *testing.T) {
 	}
 }
 
+// newFilm is a film that came to cinemas 60 days ago, with this home date. It has no
+// year: that of its releases is long past.
+func newFilm(home time.Time) core.Title {
+	t := *matrixTitle()
+	t.Year, t.Released, t.HomeVideoReleased = 0, time.Now().AddDate(0, 0, -60), home
+	t.HomeReleaseChecked, t.TheatricalReleaseKnown = true, true
+	return t
+}
+
+// Before the home release a feed's row is taken from the time asked for on, if it
+// says when it was posted, and only for the title that asks for it. A search and
+// Play go by the date. When it is offered to the job later it is judged alike.
+func TestRankFedBeforeHomeRelease(t *testing.T) {
+	now := time.Now()
+	title := newFilm(now.Add(10 * 24 * time.Hour))
+	since := title.HomeVideoReleased.AddDate(0, 0, -14)
+	row := func(id, name string, posted time.Time) core.Release {
+		r := lanternRow(id, name, 6000)
+		r.PubDate = posted
+		return r
+	}
+	rows := []core.Release{
+		row("old", "The.Signal.1999.1080p.WEB-DL.H264-OLD", since.Add(-time.Hour)),
+		row("undated", "The.Signal.1999.1080p.WEB-DL.H264-NONE", time.Time{}),
+		row("early", "The.Signal.1999.1080p.WEB-DL.H264-GRP", now),
+	}
+	s, idx := seasonService(t, rows...)
+	got := s.RankFedForKeep(t.Context(), []core.KeepSeasonEpisode{{Title: &title, Profile: "1080p", HomeSince: since}, {Title: &title, Profile: "1080p"}}, rows, never)
+	if len(got) != 2 || got[0].Err != nil || got[1].Err != nil || !slices.Equal(names(got[0].Eligible), []string{rows[2].Name}) || len(got[1].Eligible) != 0 {
+		t.Fatalf("%+v", got)
+	}
+	offered := func(ctx context.Context) int {
+		rows, err := s.OfferedForKeep(ctx, &title, "1080p", got[0].Eligible[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(rows)
+	}
+	if offered(core.WithHomeSince(t.Context(), since)) != 1 || offered(t.Context()) != 0 || offered(core.WithHomeSince(t.Context(), now.Add(time.Hour))) != 0 {
+		t.Error("the job judges it otherwise")
+	}
+	if len(idx.asked) != 0 {
+		t.Errorf("asked %v", idx.asked)
+	}
+}
+
 // What a feed says of a torrent beside its name counts for the job that is offered it
 // as it did when the feed was read, also where the library has the torrent or a strict
 // pin chooses it: neither says any of it.

@@ -177,7 +177,7 @@ func (a *App) keptFeeds() *keep.Feeds {
 	}
 	feeds := &keep.Feeds{
 		Rows: a.availability.FedRows, Since: a.availability.FedSince, Title: a.catalog.CachedTitle, Titles: a.catalog.FeedTitles,
-		Anime: a.resolver.KeepAnimeNames, Load: a.resolver.LoadAnimeNames, Rank: a.resolver.RankFedForKeep,
+		Anime: a.resolver.KeepAnimeNames, Load: a.resolver.LoadAnimeNames, Rank: a.resolver.RankFedForKeep, When: a.fedNow,
 	}
 	if a.vault != nil {
 		feeds.PackEpisodes = match.PackEpisodes(a.vault)

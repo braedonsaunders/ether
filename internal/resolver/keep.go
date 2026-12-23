@@ -174,7 +174,7 @@ func (s *Service) rankForKeep(ctx context.Context, t *core.Title, profile string
 	if review != nil {
 		trace = &Trace{}
 	}
-	ranked, _, err := s.rankCandidatesWith(ctx, req, search, p, rows, trace, "", rankEnv{})
+	ranked, _, err := s.rankCandidatesWith(ctx, req, search, p, rows, trace, "", rankEnv{homeSince: core.HomeSince(ctx)})
 	if err != nil {
 		return nil, err
 	}

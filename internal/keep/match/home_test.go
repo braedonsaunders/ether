@@ -439,6 +439,9 @@ func fedRecord(j keep.Job, rows ...core.Release) string {
 	picks := []keep.Pick{}
 	for _, r := range rows {
 		p := keep.Pick{Version: 1, Source: r.IndexerID, Release: r.ID, Content: r.TorrentInfoHash(), Name: r.Name, Size: r.Size}
+		if !r.PubDate.IsZero() {
+			p.Posted = r.PubDate.UnixMilli()
+		}
 		if r.Target != nil {
 			p.Target = string(must(json.Marshal(r.Target)))
 		}
@@ -573,6 +576,96 @@ func TestFilmFromTheFeeds(t *testing.T) {
 		w.Inventories = read
 		asBefore(t, w, j, before)
 	})
+}
+
+// What Keep takes from the feeds: all a search would find once there is one, and
+// before that a dated home release from 14 days before the home date.
+func TestFilmFed(t *testing.T) {
+	now := executionTime
+	at := func(days int) time.Time { return now.Add(time.Duration(days) * day) }
+	never := time.Time{}
+	show, soon := episode, episode
+	show.Released, soon.Released = at(-1), at(1)
+	const web, undated, stale, cam, odd = "web", "undated", "stale", "cam", "odd"
+	rows := map[string]core.Release{
+		web:     {Name: "Paper.Harbour.2030.1080p.WEB-DL.H264-GRP", PubDate: now},
+		undated: {Name: "Paper.Harbour.2030.1080p.WEB-DL.H264-GRP"},
+		stale:   {Name: "Paper.Harbour.2030.1080p.WEB-DL.H264-GRP", PubDate: at(-30)},
+		cam:     {Name: "Paper.Harbour.2030.HDCAM.x264-GRP", PubDate: now},
+		odd:     {Name: "Paper.Harbour.2030.1080p.x264-GRP", PubDate: now},
+	}
+	all := []string{cam, odd, stale, undated, web}
+	for _, tc := range []struct {
+		name  string
+		title core.Title
+		rules HomeRules
+		since time.Time
+		takes []string
+	}{
+		{"15 days before", filmIn(at(-60), at(15)), HomeRules{}, never, nil},
+		{"14 days before", filmIn(at(-60), at(14)), HomeRules{}, now, []string{web}},
+		{"the day before", filmIn(at(-60), at(1)), HomeRules{}, at(-13), []string{web}},
+		{"out at home", filmIn(at(-60), at(-1)), HomeRules{}, at(-15), all},
+		{"no home date", filmIn(at(-45), never), HomeRules{}, never, []string{stale, web}}, // the ranking judges since when
+		{"no home date, seen", filmIn(at(-45), never), HomeRules{Seen: true}, never, []string{odd, stale, undated, web}},
+		{"no date at all, seen", filmIn(never, never), HomeRules{Seen: true}, never, []string{odd, stale, undated, web}},
+		{"no date at all", filmIn(never, never), HomeRules{}, never, nil},
+		{"not in cinemas yet", filmIn(at(3), at(10)), HomeRules{}, never, nil},
+		{"an episode that aired", show, HomeRules{}, never, all},
+		{"an episode tomorrow", soon, HomeRules{}, never, nil},
+	} {
+		since, takes := SearchFrom(&tc.title, tc.rules, now).Fed()
+		var got []string
+		for _, name := range all {
+			if takes != nil && takes(rows[name]) {
+				got = append(got, name)
+			}
+		}
+		if !since.Equal(tc.since) || !slices.Equal(got, tc.takes) {
+			t.Errorf("%s: %v since %v", tc.name, got, since)
+		}
+	}
+}
+
+// A film that waits for its home release gets what a feed brought shortly before it,
+// and waits on for the date if it comes to nothing. Nobody searches before that.
+func TestFilmFromTheFeedsEarly(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		home int // days from now
+		sent int
+		kept bool
+	}{{"shortly before", 10, 1, true}, {"refused", 10, 1, false}, {"later than it was", 20, 0, false}} {
+		w := newFilmRun(t)
+		film := filmIn(executionTime.Add(-60*day), executionTime.Add(time.Duration(tc.home)*day))
+		w.Title = func(context.Context, core.RatingKey) (*core.Title, error) { return &film, nil }
+		w.answer = func(debrid.KeepAdd) (debrid.KeepReceipt, error) {
+			if tc.kept {
+				return debrid.KeepReceipt{Outcome: debrid.KeepPending, Sent: true, ItemID: "item", ClaimID: "claim", Origin: "created", Proof: "strong"}, nil
+			}
+			return debrid.KeepReceipt{Outcome: debrid.KeepUnsent}, debrid.ErrBlockedHash
+		}
+		w.Offered = func(ctx context.Context, _ *core.Title, _ string, r core.Release) ([]core.Release, error) {
+			if want := film.HomeReleased.AddDate(0, 0, -14); !core.HomeSince(ctx).Equal(want) || !r.PubDate.Equal(executionTime) {
+				t.Errorf("%s: %+v judged with %v", tc.name, r, core.HomeSince(ctx))
+			}
+			return []core.Release{r}, nil
+		}
+		before := w.look(0)
+		if before.Outcome != keep.JobUnreleased {
+			t.Fatalf("%s: %+v", tc.name, before)
+		}
+		row := filmRows()[1]
+		row.Name, row.PubDate = "Paper.Harbour.2030.1080p.WEB-DL.H264-GRP", executionTime
+		w.offers(row)
+		j := w.look(time.Minute)
+		if len(w.sent) != tc.sent || *w.searches != 0 {
+			t.Fatalf("%s: sent %v, %d searches", tc.name, w.sent, *w.searches)
+		}
+		if _, fed := j.Fed(); fed != tc.kept || tc.kept != (j.Outcome == keep.JobDownloading) || !tc.kept && (j.Outcome != keep.JobUnreleased || !j.WaitUntil.Equal(before.WaitUntil)) {
+			t.Errorf("%s: %+v", tc.name, j)
+		}
+	}
 }
 
 // The job judges an offer by what the feed said of it, all the time that it carries it.

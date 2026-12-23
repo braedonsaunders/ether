@@ -112,7 +112,8 @@ func (j *Job) WaitOn() {
 
 // waitsSQL is the one rule for the jobs j that are offered what the feeds brought,
 // with the time now: a title's own job that waits for its next search or its next
-// try, not for a person, an account or an add, and may send one. Its title has no
+// try, or for its title to be out (Feeds.When says what of that may be offered
+// already), not for a person, an account or an add, and may send one. Its title has no
 // copy, and is as the job was made for it. The three states are those of the index keep_jobs_active, by which a part of
 // the waiting jobs or those of a title are found; the plus keeps SQLite from walking
 // through all deadlines instead (TestWaitingPlans).
@@ -121,7 +122,7 @@ var waitsSQL = jobWaitsSQL + ` AND EXISTS(SELECT 1 FROM keep_bindings b JOIN kee
  AND NOT EXISTS(SELECT 1 FROM keep_dispatches d WHERE d.keep_id=j.keep_id)`
 
 // jobWaitsSQL is what the job's own row says of that.
-var jobWaitsSQL = `j.status='waiting' AND j.status IN ('queued','running','waiting') AND +j.due_at>? AND j.kind IN ('add','retry') AND j.reason='' AND j.outcome IN ('no-release','exhausted','waiting')
+var jobWaitsSQL = `j.status='waiting' AND j.status IN ('queued','running','waiting') AND +j.due_at>? AND j.kind IN ('add','retry') AND j.reason='' AND j.outcome IN ('no-release','exhausted','waiting','unreleased')
  AND j.park='' AND j.selection_stop='' AND j.wait_account_fp='' AND j.adds<` + strconv.Itoa(MaxAdds)
 
 var (
@@ -279,13 +280,22 @@ func (t *Seasons) lookAtTitle(ctx context.Context, key core.RatingKey, now time.
 // what there is. loading says that something of an anime is not known yet.
 func (t *Seasons) offerTitle(ctx context.Context, feeds *Feeds, title *core.Title, jobs []waitingJob, now time.Time) (loading bool, err error) {
 	giveWay := func() bool { return ctx.Err() != nil }
+	since, takes := time.Time{}, func(core.Release) bool { return true }
+	if feeds.When != nil {
+		if since, takes, err = feeds.When(ctx, title); err != nil || takes == nil {
+			return false, err
+		}
+	}
 	rows, err := feeds.find(ctx, feedRoot(title), now, giveWay)
-	if err != nil || rows == nil || len(rows.offered) == 0 {
+	if err != nil || rows == nil {
 		return errors.Is(err, errLoading), err
+	}
+	if rows.offered = slices.DeleteFunc(rows.offered, func(r core.Release) bool { return !takes(r) }); len(rows.offered) == 0 {
+		return false, nil
 	}
 	var asks []core.KeepSeasonEpisode
 	for _, j := range jobs {
-		asks = append(asks, core.KeepSeasonEpisode{Title: title, Profile: j.profile})
+		asks = append(asks, core.KeepSeasonEpisode{Title: title, Profile: j.profile, HomeSince: since})
 	}
 	found := feeds.rank(ctx, asks, rows, giveWay)
 	gaps := feeds.gaps(ctx, asks, found)

@@ -28,7 +28,11 @@ type Feeds struct {
 	Title        func(context.Context, core.RatingKey) (*core.Title, error)
 	Since        func(ctx context.Context, after core.FeedMark, n int) ([]core.FeedNews, error)
 	PackEpisodes func(ctx context.Context, rows []core.Release, titles []*core.Title) (has []bool, known bool, err error)
-	Rank         func(ctx context.Context, titles []core.KeepSeasonEpisode, rows []core.Release, giveWay func() bool) []core.KeepSeasonReview
+	// When says what a title that is kept by itself may be offered now: takes is nil
+	// for nothing, and since is KeepSeasonEpisode.HomeSince. Without When it may be
+	// all.
+	When func(ctx context.Context, t *core.Title) (since time.Time, takes func(core.Release) bool, err error)
+	Rank func(ctx context.Context, titles []core.KeepSeasonEpisode, rows []core.Release, giveWay func() bool) []core.KeepSeasonReview
 }
 
 const (
