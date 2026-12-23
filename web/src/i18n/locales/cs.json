@@ -2362,6 +2362,7 @@
   "m_0481f4d1bb15e8": "Přihlašují se jako {username}.",
   "m_04825abc94b7d2": "{start}–{end} z {total}",
   "m_0482626328aea1": "Kontrolují se tituly",
+  "m_04836dac4d27b9": "Naplní se, když se blíží události",
   "m_0483e49a2dffde": "Dokumentaci API se nepodařilo načíst.",
   "m_0483f3042f3cf9": {
     "few": "Povoluje {count} připojení",
@@ -3478,7 +3479,6 @@
   "m_06bf644183cfb3": "Přímé odkazy MP4 a Archive.org fungují okamžitě. Nainstalujte na server stahovač videa pro import z videoportálů.",
   "m_06bf9439486443": "Dramatické seriály",
   "m_06bfbc58c1fd1e": "Všechna pravidla",
-  "m_06c0cd4fc8d035": "Naplní se v aplikacích Plex, když se blíží události",
   "m_06c0e2e5af9bd1": "Akce vrstvy",
   "m_06c12e2ed9b98b": "Právě v kinech",
   "m_06c18848dd6f5b": "Používá se nahraný soubor",
@@ -7582,7 +7582,6 @@
   "m_0ee3cb3edd70d5": "Oceňované a dosud nezhlédnuté",
   "m_0ee4c7e00373d0": "Plánovaný přehled sledování; pouze e-mailové kanály.",
   "m_0ee61883b60be2": "Vrátit data, která tento server měl před poslední obnovou.",
-  "m_0ee65f218dbe1b": "Sport, zápasy a další události, které brzy začnou, od nejbližší. Zobrazuje se v aplikacích Plex. Vyžaduje plugin se seznamem živých událostí, například Sports.",
   "m_0ee6dccdfae2f6": {
     "few": "Vráceny {count} změny",
     "many": "Vráceno {count} změny",
@@ -15118,6 +15117,7 @@
   "m_1d7ec625ff9566": "Nedostupná kolekce",
   "m_1d7fa0c5090dad": "Populární tituly streamované na Prime Video ve vašem regionu.",
   "m_1d7fad2ef78308": "žádné parametry",
+  "m_1d7fc7b2046ac1": "Sport, zápasy a další události, které brzy začnou, od nejbližší. Vyžaduje plugin se seznamem živých událostí, například Sports.",
   "m_1d819cd903aaa1": "Až {max}. Alokace stále omezuje, kolik se jich vejde.",
   "m_1d82ea69ab8f1e": "Chyby",
   "m_1d8325f452d5cf": "Část diskového rozpočtu na média dostupná pro přednačtenou nabídku. Nemůže překročit celkový diskový rozpočet na média. Je-li přednačítání zapnuté, musí být vyšší než nula.",

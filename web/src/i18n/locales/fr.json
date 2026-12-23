@@ -2314,6 +2314,7 @@
   "m_0481f4d1bb15e8": "Ils se connectent sous le nom {username}.",
   "m_04825abc94b7d2": "{start}–{end} sur {total}",
   "m_0482626328aea1": "Vérification des titres",
+  "m_04836dac4d27b9": "Se remplit quand des événements approchent",
   "m_0483e49a2dffde": "Impossible de charger la documentation de l’API.",
   "m_0483f3042f3cf9": {
     "many": "Autorise {count} connexions",
@@ -3413,7 +3414,6 @@
   "m_06bf644183cfb3": "Les liens MP4 directs et Archive.org fonctionnent immédiatement. Installez un outil de téléchargement vidéo sur le serveur pour importer depuis des sites vidéo.",
   "m_06bf9439486443": "Séries dramatiques",
   "m_06bfbc58c1fd1e": "Toutes les règles",
-  "m_06c0cd4fc8d035": "Se remplit dans les applications Plex quand des événements approchent",
   "m_06c0e2e5af9bd1": "Actions du calque",
   "m_06c12e2ed9b98b": "Actuellement au cinéma",
   "m_06c18848dd6f5b": "Utilisation du fichier téléversé",
@@ -7435,7 +7435,6 @@
   "m_0ee3cb3edd70d5": "Acclamés et encore inédits pour vous",
   "m_0ee4c7e00373d0": "Résumé de visionnage planifié ; canaux e-mail uniquement.",
   "m_0ee61883b60be2": "Remettre les données que ce serveur avait avant la dernière restauration.",
-  "m_0ee65f218dbe1b": "Sports, combats et autres événements qui commencent bientôt, les plus proches d'abord. Affiché dans les applications Plex. Nécessite un plugin qui répertorie des événements en direct, comme Sports.",
   "m_0ee6dccdfae2f6": {
     "many": "{count} modifications annulées",
     "one": "{count} modification annulée",
@@ -14823,6 +14822,7 @@
   "m_1d7ec625ff9566": "Collection indisponible",
   "m_1d7fa0c5090dad": "Titres populaires diffusés sur Prime Video dans votre région.",
   "m_1d7fad2ef78308": "aucun paramètre",
+  "m_1d7fc7b2046ac1": "Sports, combats et autres événements qui commencent bientôt, les plus proches d'abord. Nécessite un plugin qui répertorie des événements en direct, comme Sports.",
   "m_1d819cd903aaa1": "Jusqu’à {max}. L’allocation limite toujours le nombre qui peuvent tenir.",
   "m_1d82ea69ab8f1e": "Erreurs",
   "m_1d8325f452d5cf": "Part du cache de médias réservée aux titres téléchargés à l’avance. Elle doit rester dans la limite du cache et être supérieure à zéro si le téléchargement à l’avance est activé.",

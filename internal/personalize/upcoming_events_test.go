@@ -67,7 +67,7 @@ func TestUpcomingEventsRowScopeAndPreview(t *testing.T) {
 	}
 	for _, row := range preview.Rows {
 		if row.RowID == doc.Rows[0].ID {
-			if !row.Ghost || row.HiddenCode != "plex_only" || row.HiddenReason == "" {
+			if !row.Ghost || row.HiddenCode != "events" || row.HiddenReason == "" {
 				t.Errorf("preview row = ghost %t, %q %q", row.Ghost, row.HiddenCode, row.HiddenReason)
 			}
 			return

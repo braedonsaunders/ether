@@ -6,6 +6,7 @@ import (
 	"errors"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -182,5 +183,60 @@ func TestSelectUpcoming(t *testing.T) {
 				t.Errorf("got %v, want %v", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestScheduledEventID(t *testing.T) {
+	clk := newFakeClock(time.Date(2026, 12, 22, 18, 0, 0, 0, time.UTC))
+	src := newFakePluginSource(FeedInfo{PluginID: "plug.a", FeedID: "scores", MinIntervalSec: 15})
+	var started atomic.Bool
+	src.handler = func(_ context.Context, _ string, req plugins.Request) (plugins.Response, error) {
+		var events []core.LiveEvent
+		if req.Query["from"] == "2026-12-24T00:00:00Z" {
+			state := "pre"
+			if started.Load() {
+				state = "in"
+			}
+			events = append(events, scheduled("next", "2026-12-25T01:00:00Z", state))
+		}
+		body, err := json.Marshal(core.LiveEventsResponse{Events: events, NextPollSec: 15})
+		return plugins.Response{Status: 200, Body: body}, err
+	}
+	hub := NewHub(Options{Source: src, Clock: clk})
+	defer hub.Close()
+	ctx, id := context.Background(), "plug.a:scores:next"
+	key := core.EventKey(id)
+	find := func() bool {
+		got, ok := hub.ScheduledEventID(ctx, key)
+		return ok && got == id
+	}
+
+	// Nothing has drawn the row here, so the first question starts the read.
+	if find() {
+		t.Fatal("event known before the schedule was read")
+	}
+	for deadline := time.Now().Add(5 * time.Second); !find(); time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("asking for an event did not read the schedule")
+		}
+	}
+
+	waitSchedule(t, hub, 2)
+	started.Store(true)
+	clk.Advance(scheduleRefreshAfter)
+	hub.Schedule(ctx, 2)
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
+		if _, listed := hub.ScheduledEvent(ctx, id); !listed {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("started event stayed in the schedule")
+		}
+	}
+	if !find() {
+		t.Fatal("an open details page loses its event once it starts")
+	}
+	if _, ok := hub.ScheduledEventID(ctx, core.EventKey("plug.a:scores:other")); ok {
+		t.Fatal("unknown event found")
 	}
 }

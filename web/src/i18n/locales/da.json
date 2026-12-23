@@ -2266,6 +2266,7 @@
   "m_0481f4d1bb15e8": "De logger ind som {username}.",
   "m_04825abc94b7d2": "{start}–{end} af {total}",
   "m_0482626328aea1": "Kontrollerer titler",
+  "m_04836dac4d27b9": "Udfyldes, når der er kommende begivenheder",
   "m_0483e49a2dffde": "API-dokumentationen kunne ikke indlæses.",
   "m_0483f3042f3cf9": {
     "one": "Tillader {count} forbindelse",
@@ -3348,7 +3349,6 @@
   "m_06bf644183cfb3": "Direkte MP4- og Archive.org-links virker med det samme. Installer en videodownloader på serveren for at importere fra videosider.",
   "m_06bf9439486443": "Dramaserier",
   "m_06bfbc58c1fd1e": "Alle regler",
-  "m_06c0cd4fc8d035": "Udfyldes i Plex-apps, når der er kommende begivenheder",
   "m_06c0e2e5af9bd1": "Laghandlinger",
   "m_06c12e2ed9b98b": "I biografen nu",
   "m_06c18848dd6f5b": "Bruger den uploadede fil",
@@ -7290,7 +7290,6 @@
   "m_0ee3cb3edd70d5": "Anmelderrost, som du ikke har set",
   "m_0ee4c7e00373d0": "Planlagt visningsoversigt; kun e-mailkanaler.",
   "m_0ee61883b60be2": "Læg de data tilbage, som denne server havde før den seneste gendannelse.",
-  "m_0ee65f218dbe1b": "Sport, kampe og andre begivenheder, der snart starter, de nærmeste først. Vises i Plex-apps. Kræver et plugin med livebegivenheder, f.eks. Sports.",
   "m_0ee6dccdfae2f6": {
     "one": "Fortrød {count} ændring",
     "other": "Fortrød {count} ændringer"
@@ -14539,6 +14538,7 @@
   "m_1d7ec625ff9566": "Utilgængelig samling",
   "m_1d7fa0c5090dad": "Populære titler, der streames på Prime Video i dit område.",
   "m_1d7fad2ef78308": "ingen parametre",
+  "m_1d7fc7b2046ac1": "Sport, kampe og andre begivenheder, der snart starter, de nærmeste først. Kræver et plugin med livebegivenheder, f.eks. Sports.",
   "m_1d819cd903aaa1": "Op til {max}. Allokeringen begrænser stadig, hvor mange der kan være.",
   "m_1d82ea69ab8f1e": "Fejl",
   "m_1d8325f452d5cf": "Den andel af diskbudgettet for medier, som hylden med forudindlæst indhold må fylde. Den kan ikke overstige hele mediebudgettet. Med forudindlæsning slået til skal den være over nul.",

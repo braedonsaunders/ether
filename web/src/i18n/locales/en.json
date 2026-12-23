@@ -2266,6 +2266,7 @@
   "m_0481f4d1bb15e8": "They sign in as {username}.",
   "m_04825abc94b7d2": "{start}–{end} of {total}",
   "m_0482626328aea1": "Checking titles",
+  "m_04836dac4d27b9": "Fills in when events are coming up",
   "m_0483e49a2dffde": "Could not load the API docs.",
   "m_0483f3042f3cf9": {
     "one": "Allows {count} connection",
@@ -3351,7 +3352,6 @@
   "m_06bf644183cfb3": "Direct MP4 and Archive.org links work right away. Install a video downloader on the server to import from video sites.",
   "m_06bf9439486443": "Drama Series",
   "m_06bfbc58c1fd1e": "All rules",
-  "m_06c0cd4fc8d035": "Fills in Plex apps when events are coming up",
   "m_06c0e2e5af9bd1": "Layer actions",
   "m_06c12e2ed9b98b": "Now in cinemas",
   "m_06c18848dd6f5b": "Using the uploaded file",
@@ -7297,7 +7297,6 @@
   "m_0ee3cb3edd70d5": "Acclaimed & Unseen",
   "m_0ee4c7e00373d0": "Scheduled viewing summary; email channels only.",
   "m_0ee61883b60be2": "Put back the data this server had before the last restore.",
-  "m_0ee65f218dbe1b": "Sports, fights and other events that start soon, soonest first. Shown in Plex apps. Needs a plugin that lists live events, such as Sports.",
   "m_0ee6dccdfae2f6": {
     "one": "Undid {count} change",
     "other": "Undid {count} changes"
@@ -14557,6 +14556,7 @@
   "m_1d7ec625ff9566": "Unavailable collection",
   "m_1d7fa0c5090dad": "Popular titles streaming on Prime Video in your region.",
   "m_1d7fad2ef78308": "no parameters",
+  "m_1d7fc7b2046ac1": "Sports, fights and other events that start soon, soonest first. Needs a plugin that lists live events, such as Sports.",
   "m_1d819cd903aaa1": "Up to {max}. The allocation still limits how many fit.",
   "m_1d82ea69ab8f1e": "Errors",
   "m_1d8325f452d5cf": "How much of the media disk budget the preloaded shelf may fill. It is a share of the budget, so it cannot be larger than the media disk budget. If preloading is on, it must be above zero.",

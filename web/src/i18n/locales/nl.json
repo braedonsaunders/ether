@@ -2266,6 +2266,7 @@
   "m_0481f4d1bb15e8": "Ze melden zich aan als {username}.",
   "m_04825abc94b7d2": "{start}–{end} van {total}",
   "m_0482626328aea1": "Titels controleren",
+  "m_04836dac4d27b9": "Wordt gevuld wanneer er evenementen aankomen",
   "m_0483e49a2dffde": "De API-documentatie kon niet worden geladen.",
   "m_0483f3042f3cf9": {
     "one": "Staat {count} verbinding toe",
@@ -3348,7 +3349,6 @@
   "m_06bf644183cfb3": "Directe MP4- en Archive.org-links werken meteen. Installeer een videodownloader op de server om vanaf videosites te importeren.",
   "m_06bf9439486443": "Dramaseries",
   "m_06bfbc58c1fd1e": "Alle regels",
-  "m_06c0cd4fc8d035": "Wordt gevuld in Plex-apps wanneer er evenementen aankomen",
   "m_06c0e2e5af9bd1": "Laagacties",
   "m_06c12e2ed9b98b": "Nu in de bioscoop",
   "m_06c18848dd6f5b": "Het geüploade bestand wordt gebruikt",
@@ -7290,7 +7290,6 @@
   "m_0ee3cb3edd70d5": "Geprezen en nog niet gezien",
   "m_0ee4c7e00373d0": "Gepland kijkoverzicht; alleen e-mailkanalen.",
   "m_0ee61883b60be2": "Zet de gegevens terug die deze server had vóór het laatste herstel.",
-  "m_0ee65f218dbe1b": "Sport, gevechten en andere evenementen die binnenkort beginnen, de eerstvolgende eerst. Wordt getoond in Plex-apps. Vereist een plug-in met live-evenementen, zoals Sports.",
   "m_0ee6dccdfae2f6": {
     "one": "{count} wijziging ongedaan gemaakt",
     "other": "{count} wijzigingen ongedaan gemaakt"
@@ -14539,6 +14538,7 @@
   "m_1d7ec625ff9566": "Collectie niet beschikbaar",
   "m_1d7fa0c5090dad": "Populaire titels die worden gestreamd op Prime Video in jouw regio.",
   "m_1d7fad2ef78308": "geen parameters",
+  "m_1d7fc7b2046ac1": "Sport, gevechten en andere evenementen die binnenkort beginnen, de eerstvolgende eerst. Vereist een plug-in met live-evenementen, zoals Sports.",
   "m_1d819cd903aaa1": "Maximaal {max}. De toewijzing bepaalt nog steeds hoeveel er passen.",
   "m_1d82ea69ab8f1e": "Fouten",
   "m_1d8325f452d5cf": "Welk deel van het schijfbudget voor media de vooraf geladen rij mag vullen. Het kan niet boven het mediabudget uitkomen. Als vooraf laden aanstaat, moet dit meer dan nul zijn.",

@@ -267,7 +267,7 @@ function builtinSources(): Omit<PageSource, "available" | "used" | "libraries">[
       kind: "upcoming-events",
       title: "Upcoming events",
       description:
-        "Sports, fights and other events that start soon, soonest first. Shown in Plex apps. Needs a plugin that lists live events, such as Sports.",
+        "Sports, fights and other events that start soon, soonest first. Needs a plugin that lists live events, such as Sports.",
       keywords: ["sports", "ppv", "schedule"],
       group: "live",
       personal: false,

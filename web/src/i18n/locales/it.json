@@ -2314,6 +2314,7 @@
   "m_0481f4d1bb15e8": "Accedono come {username}.",
   "m_04825abc94b7d2": "{start}–{end} di {total}",
   "m_0482626328aea1": "Controllo dei titoli",
+  "m_04836dac4d27b9": "Si riempie quando ci sono eventi in arrivo",
   "m_0483e49a2dffde": "Impossibile caricare la documentazione dell’API.",
   "m_0483f3042f3cf9": {
     "many": "Consente {count} connessioni",
@@ -3413,7 +3414,6 @@
   "m_06bf644183cfb3": "I link diretti MP4 e Archive.org funzionano subito. Installa un downloader video sul server per importare dai siti video.",
   "m_06bf9439486443": "Serie drammatiche",
   "m_06bfbc58c1fd1e": "Tutte le regole",
-  "m_06c0cd4fc8d035": "Si riempie nelle app Plex quando ci sono eventi in arrivo",
   "m_06c0e2e5af9bd1": "Azioni livello",
   "m_06c12e2ed9b98b": "Ora al cinema",
   "m_06c18848dd6f5b": "Uso del file caricato",
@@ -7435,7 +7435,6 @@
   "m_0ee3cb3edd70d5": "Acclamati che non hai visto",
   "m_0ee4c7e00373d0": "Riepilogo di visione pianificato; solo canali email.",
   "m_0ee61883b60be2": "Rimetti i dati che questo server aveva prima dell'ultimo ripristino.",
-  "m_0ee65f218dbe1b": "Sport, incontri e altri eventi che iniziano a breve, prima i più vicini. Visibile nelle app Plex. Richiede un plugin che elenchi eventi dal vivo, come Sports.",
   "m_0ee6dccdfae2f6": {
     "many": "{count} modifiche annullate",
     "one": "{count} modifica annullata",
@@ -14827,6 +14826,7 @@
   "m_1d7ec625ff9566": "Raccolta non disponibile",
   "m_1d7fa0c5090dad": "Titoli popolari in streaming su Prime Video nella tua regione.",
   "m_1d7fad2ef78308": "nessun parametro",
+  "m_1d7fc7b2046ac1": "Sport, incontri e altri eventi che iniziano a breve, prima i più vicini. Richiede un plugin che elenchi eventi dal vivo, come Sports.",
   "m_1d819cd903aaa1": "Fino a {max}. Lo spazio assegnato limita comunque quanti ne entrano.",
   "m_1d82ea69ab8f1e": "Errori",
   "m_1d8325f452d5cf": "Parte dello spazio della cache multimediale che può essere occupata dai titoli scaricati in anticipo. Con il precaricamento attivo deve essere superiore a zero e non può superare lo spazio totale della cache.",

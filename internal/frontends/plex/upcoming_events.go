@@ -4,9 +4,6 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
-	"slices"
-	"strconv"
-	"strings"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
@@ -51,17 +48,7 @@ func (s *Server) upcomingEvents(r *http.Request, limit int) ([]frontend.LiveEven
 		return nil, nil
 	}
 	now := s.now()
-	query := frontend.UpcomingEventsQuery{Now: now, Days: frontend.UpcomingEventsDefaultDays, Limit: limit,
-		FavoritesOnly: options[frontend.UpcomingEventsFavorites] == "true"}
-	if days, err := strconv.Atoi(options[frontend.UpcomingEventsDays]); err == nil && days > 0 {
-		query.Days = days
-	}
-	for name := range strings.SplitSeq(options[frontend.UpcomingEventsLeagues], ",") {
-		if name = strings.TrimSpace(name); name != "" {
-			query.Leagues = append(query.Leagues, name)
-		}
-	}
-	events, pending, err := schedule.UpcomingEvents(r.Context(), pr.User, query)
+	events, pending, err := schedule.UpcomingEvents(r.Context(), pr.User, frontend.NewUpcomingEventsQuery(options, now, limit))
 	if err != nil {
 		return nil, err
 	}
@@ -70,7 +57,7 @@ func (s *Server) upcomingEvents(r *http.Request, limit int) ([]frontend.LiveEven
 	}
 	if len(events) > 0 {
 		// The first card leaves the row when its event starts.
-		responseexpiry.Note(r.Context(), eventStart(events[0]))
+		responseexpiry.Note(r.Context(), s.eventText(r, events[0]).Start)
 	}
 	return events, nil
 }
@@ -149,49 +136,30 @@ func (s *Server) upcomingEvent(r *http.Request, id string) (*frontend.LiveEvent,
 // upcomingEventMetadata presents an event the way unreleased movies are: a
 // details page with no Media, which leaves apps nothing to play.
 func (s *Server) upcomingEventMetadata(r *http.Request, event frontend.LiveEvent) model.Metadata {
-	lang := FromContext(r.Context()).RowLocale
-	now, start := s.now().Local(), eventStart(event)
+	text := s.eventText(r, event)
 	key := frontend.UpcomingEventKey(event.ID)
 	md := model.Metadata{
 		RatingKey: key, Key: "/library/metadata/" + key, GUID: "ether://event/" + url.PathEscape(event.ID),
-		Type: "movie", Title: eventTitle(event), Studio: event.League.Name,
-		Tagline: rowtext.EventTime(start, now, lang),
-		Thumb:   upcomingEventArtPrefix + key + "/" + s.upcomingEventPoster(r, event).Stamp(),
+		Type: "movie", Title: text.Title, Studio: event.League.Name, Tagline: text.When, Summary: text.Summary,
+		Thumb: upcomingEventArtPrefix + key + "/" + s.upcomingEventPoster(r, event).Stamp(),
 	}
-	if !start.IsZero() {
-		md.OriginallyAvailableAt = start.In(now.Location()).Format(time.DateOnly)
+	if !text.Start.IsZero() {
+		md.OriginallyAvailableAt = text.Start.Format(time.DateOnly)
 	}
-	var lines []string
-	if start.After(now) {
-		lines = append(lines, rowtext.Phrase("Not available yet", rowtext.Locale(lang)))
+	if text.Start.After(s.now()) {
+		md.Summary = rowtext.Phrase("Not available yet", rowtext.Locale(FromContext(r.Context()).RowLocale)) + "\n" + md.Summary
 	}
-	// Plex apps do not send their time zone, so name the one the time is in.
-	lines = append(lines, strings.Join(nonEmpty(event.League.Name, md.Tagline+" "+start.In(now.Location()).Format("MST")), " · "))
-	if event.Venue != "" {
-		lines = append(lines, rowtext.Template("Venue: {venue}", "venue", event.Venue).Render(rowtext.Locale(lang), "Venue: "+event.Venue))
-	}
-	var channels []string
-	for _, broadcast := range event.Broadcasts {
-		if name := strings.TrimSpace(broadcast.Name); name != "" && !slices.Contains(channels, name) {
-			channels = append(channels, name)
-		}
-	}
-	if len(channels) > 0 {
-		names := strings.Join(channels, ", ")
-		lines = append(lines, rowtext.Template("On {channels}", "channels", names).Render(rowtext.Locale(lang), "On "+names))
-	}
-	md.Summary = strings.Join(lines, "\n")
 	return md
 }
 
+func (s *Server) eventText(r *http.Request, event frontend.LiveEvent) frontend.EventText {
+	return frontend.DescribeEvent(event, s.now().Local(), FromContext(r.Context()).RowLocale)
+}
+
 func (s *Server) upcomingEventPoster(r *http.Request, event frontend.LiveEvent) frontend.TitlePoster {
-	league := event.League.Abbr
-	if league == "" {
-		league = event.League.Name
-	}
-	when := rowtext.EventPosterTime(eventStart(event), s.now().Local(), FromContext(r.Context()).RowLocale)
+	text := s.eventText(r, event)
 	// Events of one league share a colour.
-	return frontend.TitlePoster{Key: event.League.ID, Title: eventTitle(event), Kind: "EVENT", Subtitle: strings.Join(nonEmpty(league, when), " · ")}
+	return frontend.TitlePoster{Key: event.League.ID, Title: text.Title, Kind: "EVENT", Subtitle: text.PosterLabel}
 }
 
 func (s *Server) handleUpcomingEventArt(w http.ResponseWriter, r *http.Request) {
@@ -227,26 +195,4 @@ func (s *Server) serveUpcomingEventArt(w http.ResponseWriter, r *http.Request, k
 	w.Header().Add("Vary", "X-Plex-Product")
 	w.Header().Add("Vary", "X-Plex-Token")
 	writeArtworkBytes(w, r, data, contentType, kitimages.Revalidate)
-}
-
-func eventStart(event frontend.LiveEvent) time.Time {
-	start, _ := time.Parse(time.RFC3339, event.Start)
-	return start
-}
-
-func eventTitle(event frontend.LiveEvent) string {
-	if event.Title != "" {
-		return event.Title
-	}
-	return event.League.Name
-}
-
-func nonEmpty(values ...string) []string {
-	out := make([]string, 0, len(values))
-	for _, value := range values {
-		if value != "" {
-			out = append(out, value)
-		}
-	}
-	return out
 }

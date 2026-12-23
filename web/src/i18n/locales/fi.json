@@ -2266,6 +2266,7 @@
   "m_0481f4d1bb15e8": "He kirjautuvat nimellä {username}.",
   "m_04825abc94b7d2": "{start}–{end} / {total}",
   "m_0482626328aea1": "Tarkistetaan nimikkeitä",
+  "m_04836dac4d27b9": "Täyttyy, kun tapahtumia on tulossa",
   "m_0483e49a2dffde": "API-ohjeita ei voitu ladata.",
   "m_0483f3042f3cf9": {
     "one": "Sallii {count} yhteyden",
@@ -3348,7 +3349,6 @@
   "m_06bf644183cfb3": "Suorat MP4- ja Archive.org-linkit toimivat heti. Asenna palvelimelle videolataaja tuodaksesi videosivustoilta.",
   "m_06bf9439486443": "Draamasarjat",
   "m_06bfbc58c1fd1e": "Kaikki säännöt",
-  "m_06c0cd4fc8d035": "Täyttyy Plex-sovelluksissa, kun tapahtumia on tulossa",
   "m_06c0e2e5af9bd1": "Tason toiminnot",
   "m_06c12e2ed9b98b": "Nyt elokuvateattereissa",
   "m_06c18848dd6f5b": "Käytetään ladattua tiedostoa",
@@ -7290,7 +7290,6 @@
   "m_0ee3cb3edd70d5": "Kehutut ja vielä katsomatta",
   "m_0ee4c7e00373d0": "Ajastettu katseluyhteenveto; vain sähköpostikanavat.",
   "m_0ee61883b60be2": "Palauta tiedot, jotka tällä palvelimella oli ennen viimeisintä palautusta.",
-  "m_0ee65f218dbe1b": "Pian alkavat urheilutapahtumat, ottelut ja muut tapahtumat, lähimmät ensin. Näytetään Plex-sovelluksissa. Vaatii live-tapahtumia luettelevan lisäosan, kuten Sports.",
   "m_0ee6dccdfae2f6": {
     "one": "Kumottiin {count} muutos",
     "other": "Kumottiin {count} muutosta"
@@ -14539,6 +14538,7 @@
   "m_1d7ec625ff9566": "Kokoelma ei ole käytettävissä",
   "m_1d7fa0c5090dad": "Alueesi Prime Video -palvelussa striimaavat suositut otsikot.",
   "m_1d7fad2ef78308": "ei parametreja",
+  "m_1d7fc7b2046ac1": "Pian alkavat urheilutapahtumat, ottelut ja muut tapahtumat, lähimmät ensin. Vaatii live-tapahtumia luettelevan lisäosan, kuten Sports.",
   "m_1d819cd903aaa1": "Enintään {max}. Varaus rajoittaa edelleen, kuinka monta mahtuu.",
   "m_1d82ea69ab8f1e": "Virheet",
   "m_1d8325f452d5cf": "Kuinka suuren osuuden median levybudjetista esiladattu hylly saa täyttää. Osuus ei voi ylittää koko levybudjettia. Jos esilataus on käytössä, osuuden on oltava nollaa suurempi.",

@@ -2314,6 +2314,7 @@
   "m_0481f4d1bb15e8": "Elas entram como {username}.",
   "m_04825abc94b7d2": "{start}–{end} de {total}",
   "m_0482626328aea1": "Verificando títulos",
+  "m_04836dac4d27b9": "É preenchida quando há eventos próximos",
   "m_0483e49a2dffde": "Não foi possível carregar a documentação da API.",
   "m_0483f3042f3cf9": {
     "many": "Permite {count} conexões",
@@ -3413,7 +3414,6 @@
   "m_06bf644183cfb3": "Links diretos de MP4 e do Archive.org funcionam imediatamente. Instale um baixador de vídeos no servidor para importar de sites de vídeo.",
   "m_06bf9439486443": "Séries de drama",
   "m_06bfbc58c1fd1e": "Todas as regras",
-  "m_06c0cd4fc8d035": "É preenchida nos aplicativos Plex quando há eventos próximos",
   "m_06c0e2e5af9bd1": "Ações da camada",
   "m_06c12e2ed9b98b": "Em cartaz nos cinemas",
   "m_06c18848dd6f5b": "Usando o arquivo enviado",
@@ -7435,7 +7435,6 @@
   "m_0ee3cb3edd70d5": "Aclamados que você ainda não viu",
   "m_0ee4c7e00373d0": "Resumo de visualização agendado; somente canais de e-mail.",
   "m_0ee61883b60be2": "Recoloque os dados que este servidor tinha antes da última restauração.",
-  "m_0ee65f218dbe1b": "Esportes, lutas e outros eventos que começam em breve, os mais próximos primeiro. Exibido nos aplicativos Plex. Requer um plugin que liste eventos ao vivo, como o Sports.",
   "m_0ee6dccdfae2f6": {
     "many": "{count} alterações desfeitas",
     "one": "{count} alteração desfeita",
@@ -14827,6 +14826,7 @@
   "m_1d7ec625ff9566": "Coleção indisponível",
   "m_1d7fa0c5090dad": "Títulos populares transmitidos no Prime Video em sua região.",
   "m_1d7fad2ef78308": "sem parâmetros",
+  "m_1d7fc7b2046ac1": "Esportes, lutas e outros eventos que começam em breve, os mais próximos primeiro. Requer um plugin que liste eventos ao vivo, como o Sports.",
   "m_1d819cd903aaa1": "Até {max}. A alocação continua limitando quantos cabem.",
   "m_1d82ea69ab8f1e": "Erros",
   "m_1d8325f452d5cf": "Parcela do cache de mídia que pode ser usada para títulos completos baixados de antemão. Se essa função estiver ativa, a parcela precisa ser maior que zero e não pode ultrapassar o espaço total do cache.",

@@ -11,6 +11,20 @@ import (
 )
 
 type crossLibraryBrowseKey struct{}
+type itemLanguageKey struct{}
+
+// WithItemLanguage carries the client's language to items the server words
+// itself, such as upcoming events.
+func WithItemLanguage(ctx context.Context, language string) context.Context {
+	return context.WithValue(ctx, itemLanguageKey{}, language)
+}
+
+// ItemLanguage returns the language set by WithItemLanguage.
+func ItemLanguage(ctx context.Context) string {
+	language, _ := ctx.Value(itemLanguageKey{}).(string)
+	return language
+}
+
 type skipLocalPersonalMergeKey struct{}
 
 func withCrossLibraryBrowse(ctx context.Context) context.Context {
@@ -85,6 +99,10 @@ func (s *Service) localPersonalLibraryAllowed(ctx context.Context, v *core.User,
 func (s *Service) localPersonalItemAllowed(ctx context.Context, v *core.User, item LocalPersonalItem, pubCache map[core.LibraryID]bool) bool {
 	if item.Title.Key == 0 || !s.IsLocalPersonalKey(item.Title.Key) {
 		return false
+	}
+	if item.Title.Key.IsEventKey() {
+		// Events belong to no library. The policy checks the plugin's grant.
+		return TitleAllowedContext(ctx, s.d.Visibility.Policy, v, &item.Title)
 	}
 	libID := item.Title.LibraryID
 	allowedLib, cached := pubCache[libID]

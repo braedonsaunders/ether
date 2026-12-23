@@ -2362,6 +2362,7 @@
   "m_0481f4d1bb15e8": "Logują się jako: {username}.",
   "m_04825abc94b7d2": "{start}–{end} z {total}",
   "m_0482626328aea1": "Sprawdzanie tytułów",
+  "m_04836dac4d27b9": "Wypełnia się, gdy zbliżają się wydarzenia",
   "m_0483e49a2dffde": "Nie udało się wczytać dokumentacji API.",
   "m_0483f3042f3cf9": {
     "few": "Pozwala na {count} połączenia",
@@ -3478,7 +3479,6 @@
   "m_06bf644183cfb3": "Bezpośrednie linki MP4 oraz Archive.org działają od razu. Zainstaluj narzędzie do pobierania wideo na serwerze, aby importować z serwisów wideo.",
   "m_06bf9439486443": "Seriale dramatyczne",
   "m_06bfbc58c1fd1e": "Wszystkie reguły",
-  "m_06c0cd4fc8d035": "Wypełnia się w aplikacjach Plex, gdy zbliżają się wydarzenia",
   "m_06c0e2e5af9bd1": "Działania warstwy",
   "m_06c12e2ed9b98b": "Teraz w kinach",
   "m_06c18848dd6f5b": "Używany jest przesłany plik",
@@ -7582,7 +7582,6 @@
   "m_0ee3cb3edd70d5": "Docenione i jeszcze nieobejrzane",
   "m_0ee4c7e00373d0": "Zaplanowane podsumowanie oglądania; tylko kanały e-mail.",
   "m_0ee61883b60be2": "Przywróć dane, które ten serwer miał przed ostatnim przywracaniem.",
-  "m_0ee65f218dbe1b": "Sport, walki i inne wydarzenia, które wkrótce się zaczną, od najbliższych. Widoczne w aplikacjach Plex. Wymaga wtyczki z listą wydarzeń na żywo, np. Sports.",
   "m_0ee6dccdfae2f6": {
     "few": "Cofnięto {count} zmiany",
     "many": "Cofnięto {count} zmian",
@@ -15118,6 +15117,7 @@
   "m_1d7ec625ff9566": "Kolekcja niedostępna",
   "m_1d7fa0c5090dad": "Popularne tytuły przesyłane strumieniowo w Prime Video w Twoim regionie.",
   "m_1d7fad2ef78308": "brak parametrów",
+  "m_1d7fc7b2046ac1": "Sport, walki i inne wydarzenia, które wkrótce się zaczną, od najbliższych. Wymaga wtyczki z listą wydarzeń na żywo, np. Sports.",
   "m_1d819cd903aaa1": "Do {max}. Przydział nadal ogranicza, ile się zmieści.",
   "m_1d82ea69ab8f1e": "Błędy",
   "m_1d8325f452d5cf": "Ile miejsca ze wspólnego limitu multimediów może zająć półka pobranych tytułów. Nie może przekraczać limitu dyskowego multimediów. Jeśli pobieranie z wyprzedzeniem jest włączone, wartość musi przekraczać zero.",

@@ -2314,6 +2314,7 @@
   "m_0481f4d1bb15e8": "Inician sesión como {username}.",
   "m_04825abc94b7d2": "{start}–{end} de {total}",
   "m_0482626328aea1": "Comprobando títulos",
+  "m_04836dac4d27b9": "Se llena cuando hay eventos próximos",
   "m_0483e49a2dffde": "No se pudo cargar la documentación de la API.",
   "m_0483f3042f3cf9": {
     "many": "Permite {count} conexiones",
@@ -3413,7 +3414,6 @@
   "m_06bf644183cfb3": "Los enlaces MP4 directos y de Archive.org funcionan al instante. Instala un descargador de vídeo en el servidor para importar desde sitios de vídeo.",
   "m_06bf9439486443": "Series dramáticas",
   "m_06bfbc58c1fd1e": "Todas las reglas",
-  "m_06c0cd4fc8d035": "Se llena en las aplicaciones de Plex cuando hay eventos próximos",
   "m_06c0e2e5af9bd1": "Acciones de capa",
   "m_06c12e2ed9b98b": "En cines ahora",
   "m_06c18848dd6f5b": "Usando el archivo subido",
@@ -7435,7 +7435,6 @@
   "m_0ee3cb3edd70d5": "Aclamados que aún no has visto",
   "m_0ee4c7e00373d0": "Resumen de visualización programado; solo canales de correo electrónico.",
   "m_0ee61883b60be2": "Recupera los datos que tenía este servidor antes de la última restauración.",
-  "m_0ee65f218dbe1b": "Deportes, combates y otros eventos que empiezan pronto, primero los más cercanos. Se muestra en las aplicaciones de Plex. Necesita un plugin que ofrezca eventos en directo, como Sports.",
   "m_0ee6dccdfae2f6": {
     "many": "{count} cambios deshechos",
     "one": "{count} cambio deshecho",
@@ -14823,6 +14822,7 @@
   "m_1d7ec625ff9566": "Colección no disponible",
   "m_1d7fa0c5090dad": "Títulos populares que se transmiten en Prime Video en tu región.",
   "m_1d7fad2ef78308": "sin parámetros",
+  "m_1d7fc7b2046ac1": "Deportes, combates y otros eventos que empiezan pronto, primero los más cercanos. Necesita un plugin que ofrezca eventos en directo, como Sports.",
   "m_1d819cd903aaa1": "Hasta {max}. La asignación sigue limitando cuántos caben.",
   "m_1d82ea69ab8f1e": "Errores",
   "m_1d8325f452d5cf": "Parte de la caché multimedia que pueden ocupar los títulos descargados completos. Si las descargas anticipadas están activadas, la cantidad debe superar cero y no puede exceder el espacio total de la caché multimedia.",

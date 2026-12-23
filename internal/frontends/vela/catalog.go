@@ -84,7 +84,11 @@ func titleWireForShow(t frontend.Title, regions []string, showKey frontend.Ratin
 		out["year"] = t.Year
 	}
 	if date := cmp.Or(t.EpisodeAirDate, t.Released); !date.IsZero() {
-		out["airDate"] = date.UTC().Format("2006-01-02")
+		if !t.Key.IsEventKey() {
+			// An event has a start time. Its day is the one the summary names.
+			date = date.UTC()
+		}
+		out["airDate"] = date.Format("2006-01-02")
 	}
 	if t.DateDisplay == "date" {
 		out["dateDisplay"] = "date"

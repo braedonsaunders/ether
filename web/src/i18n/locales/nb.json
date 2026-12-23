@@ -2266,6 +2266,7 @@
   "m_0481f4d1bb15e8": "De logger inn som {username}.",
   "m_04825abc94b7d2": "{start}–{end} av {total}",
   "m_0482626328aea1": "Kontrollerer titler",
+  "m_04836dac4d27b9": "Fylles når det kommer arrangementer",
   "m_0483e49a2dffde": "Kunne ikke laste inn API-dokumentasjonen.",
   "m_0483f3042f3cf9": {
     "one": "Tillater {count} tilkobling",
@@ -3348,7 +3349,6 @@
   "m_06bf644183cfb3": "Direkte MP4- og Archive.org-lenker fungerer med en gang. Installer en videonedlaster på serveren for å importere fra videosider.",
   "m_06bf9439486443": "Dramaserier",
   "m_06bfbc58c1fd1e": "Alle regler",
-  "m_06c0cd4fc8d035": "Fylles i Plex-apper når det kommer arrangementer",
   "m_06c0e2e5af9bd1": "Laghandlinger",
   "m_06c12e2ed9b98b": "På kino nå",
   "m_06c18848dd6f5b": "Bruker den opplastede filen",
@@ -7290,7 +7290,6 @@
   "m_0ee3cb3edd70d5": "Kritikerrost og usett",
   "m_0ee4c7e00373d0": "Planlagt visningsoppsummering; kun e-postkanaler.",
   "m_0ee61883b60be2": "Legg tilbake dataene denne serveren hadde før forrige gjenoppretting.",
-  "m_0ee65f218dbe1b": "Sport, kamper og andre arrangementer som starter snart, de nærmeste først. Vises i Plex-apper. Krever et programtillegg med direktesendte arrangementer, for eksempel Sports.",
   "m_0ee6dccdfae2f6": {
     "one": "Angret {count} endring",
     "other": "Angret {count} endringer"
@@ -14539,6 +14538,7 @@
   "m_1d7ec625ff9566": "Utilgjengelig samling",
   "m_1d7fa0c5090dad": "Populære titler som strømmes på Prime Video i din region.",
   "m_1d7fad2ef78308": "ingen parametere",
+  "m_1d7fc7b2046ac1": "Sport, kamper og andre arrangementer som starter snart, de nærmeste først. Krever et programtillegg med direktesendte arrangementer, for eksempel Sports.",
   "m_1d819cd903aaa1": "Opptil {max}. Kvoten begrenser fortsatt hvor mange som får plass.",
   "m_1d82ea69ab8f1e": "Feil",
   "m_1d8325f452d5cf": "Hvor mye av mediediskbudsjettet den forhåndslastede hyllen kan fylle. Andelen kan ikke overstige hele mediediskbudsjettet. Hvis forhåndslasting er på, må verdien være over null.",

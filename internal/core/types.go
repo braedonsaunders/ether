@@ -157,6 +157,7 @@ type Title struct {
 	KindPresentation       *KindTitlePresentation `json:"-"`
 	LandscapeCard          bool                   `json:"-"`
 	DateDisplay            string                 `json:"-"`
+	Event                  *TitleEvent            `json:"-"` // set for an upcoming live event
 	// MBItemType is the MediaBrowser (Jellyfin/Emby) item type the owning
 	// kind's presentation declares for KindLevel (MusicAlbum, Audio, Book,
 	// AudioBook, …); empty for catalogue titles and for levels the kind

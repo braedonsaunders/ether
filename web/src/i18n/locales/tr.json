@@ -2266,6 +2266,7 @@
   "m_0481f4d1bb15e8": "{username} olarak giriş yaparlar.",
   "m_04825abc94b7d2": "{total} içinden {start}–{end}",
   "m_0482626328aea1": "Yapımlar kontrol ediliyor",
+  "m_04836dac4d27b9": "Yaklaşan etkinlikler olduğunda dolar",
   "m_0483e49a2dffde": "API belgeleri yüklenemedi.",
   "m_0483f3042f3cf9": {
     "one": "{count} bağlantıya izin verir",
@@ -3348,7 +3349,6 @@
   "m_06bf644183cfb3": "Doğrudan MP4 ve Archive.org bağlantıları hemen çalışır. Video sitelerinden içe aktarmak için sunucuya bir video indirici kurun.",
   "m_06bf9439486443": "Drama Dizileri",
   "m_06bfbc58c1fd1e": "Tüm kurallar",
-  "m_06c0cd4fc8d035": "Yaklaşan etkinlikler olduğunda Plex uygulamalarında dolar",
   "m_06c0e2e5af9bd1": "Katman işlemleri",
   "m_06c12e2ed9b98b": "Şu an vizyonda",
   "m_06c18848dd6f5b": "Yüklenen dosya kullanılıyor",
@@ -7281,7 +7281,6 @@
   "m_0ee3cb3edd70d5": "Beğenilen ve izlemediklerin",
   "m_0ee4c7e00373d0": "Zamanlanmış izleme özeti; yalnızca e-posta kanalları.",
   "m_0ee61883b60be2": "Bu sunucunun son geri yüklemeden önceki verilerini geri getirin.",
-  "m_0ee65f218dbe1b": "Yakında başlayacak spor karşılaşmaları, dövüşler ve diğer etkinlikler, en yakın olan önce. Plex uygulamalarında gösterilir. Sports gibi canlı etkinlikleri listeleyen bir eklenti gerekir.",
   "m_0ee6dccdfae2f6": {
     "one": "{count} değişiklik geri alındı",
     "other": "{count} değişiklik geri alındı"
@@ -14527,6 +14526,7 @@
   "m_1d7ec625ff9566": "Koleksiyon kullanılamıyor",
   "m_1d7fa0c5090dad": "Bölgenizdeki Prime Video'da yayınlanan popüler içerikler.",
   "m_1d7fad2ef78308": "parametre yok",
+  "m_1d7fc7b2046ac1": "Yakında başlayacak spor karşılaşmaları, dövüşler ve diğer etkinlikler, en yakın olan önce. Sports gibi canlı etkinlikleri listeleyen bir eklenti gerekir.",
   "m_1d819cd903aaa1": "En fazla {max}. Kaç tanesinin sığacağını yine de ayrım belirler.",
   "m_1d82ea69ab8f1e": "Hatalar",
   "m_1d8325f452d5cf": "Önceden yüklenen içerik rafının medya diski bütçesinden ne kadar yer kullanabileceği. Genel medya diski bütçesini aşamaz. Önceden yükleme açıksa sıfırdan büyük olmalıdır.",

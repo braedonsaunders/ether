@@ -33,8 +33,11 @@ type scheduleCache struct {
 type scheduleDay struct {
 	generation uint64
 	events     []core.LiveEvent
-	fetchedAt  time.Time
-	triedAt    time.Time
+	// ids keeps the events the day has listed, so a details page that is
+	// already open still finds its event once it has started.
+	ids       map[core.RatingKey]string
+	fetchedAt time.Time
+	triedAt   time.Time
 }
 
 // Schedule returns the events every active feed lists as not started, for the
@@ -137,6 +140,33 @@ func (h *Hub) ScheduledEvent(ctx context.Context, id string) (core.LiveEvent, bo
 	return found.Clone(), true
 }
 
+// ScheduledEventID returns the event a key names, if the schedule has listed
+// it. A server that has not read the schedule, such as one that just started or
+// another cluster node, starts reading it, so asking again finds the event.
+func (h *Hub) ScheduledEventID(ctx context.Context, key core.RatingKey) (string, bool) {
+	if h == nil || !key.IsEventKey() {
+		return "", false
+	}
+	if id, ok := h.scheduledEventID(key); ok {
+		return id, true
+	}
+	h.Schedule(ctx, MaxScheduleDays)
+	return "", false
+}
+
+func (h *Hub) scheduledEventID(key core.RatingKey) (string, bool) {
+	h.schedule.mu.Lock()
+	defer h.schedule.mu.Unlock()
+	for _, feed := range h.schedule.days {
+		for _, day := range feed {
+			if id, ok := day.ids[key]; ok {
+				return id, true
+			}
+		}
+	}
+	return "", false
+}
+
 // ScheduleRevision changes when a background read changed the schedule.
 func (h *Hub) ScheduleRevision() uint64 {
 	if h == nil {
@@ -174,6 +204,12 @@ func (h *Hub) refreshSchedule(feed FeedInfo, dates []string) {
 		if err == nil {
 			changed = !slices.EqualFunc(day.events, events, sameScheduledEvent)
 			day.events, day.fetchedAt = events, now
+			if day.ids == nil {
+				day.ids = make(map[core.RatingKey]string, len(events))
+			}
+			for _, event := range events {
+				day.ids[core.EventKey(event.ID)] = event.ID
+			}
 		}
 		c.mu.Unlock()
 		if changed {

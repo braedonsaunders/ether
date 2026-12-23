@@ -122,7 +122,7 @@ func (e *Engine) RecordNeutralEntryImpression(user *core.User, imp core.NeutralI
 
 func recommendationPurpose(purpose core.RowPurpose) bool {
 	switch purpose {
-	case frontend.RowContinue, frontend.RowNextUp, frontend.RowWatchlist, frontend.RowLiked, frontend.RowRecentContexts, frontend.RowLive:
+	case frontend.RowContinue, frontend.RowNextUp, frontend.RowWatchlist, frontend.RowLiked, frontend.RowRecentContexts, frontend.RowLive, frontend.RowEvents:
 		return false
 	default:
 		return true

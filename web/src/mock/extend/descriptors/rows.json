@@ -1099,7 +1099,7 @@
       "source": "Upcoming events"
     },
     "hint": {
-      "source": "Sports, fights and other events that start soon, soonest first. Shown in Plex apps. Needs a plugin that lists live events, such as Sports."
+      "source": "Sports, fights and other events that start soon, soonest first. Needs a plugin that lists live events, such as Sports."
     },
     "group": "live",
     "order": 630,

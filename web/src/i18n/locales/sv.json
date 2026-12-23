@@ -2266,6 +2266,7 @@
   "m_0481f4d1bb15e8": "De loggar in som {username}.",
   "m_04825abc94b7d2": "{start}–{end} av {total}",
   "m_0482626328aea1": "Kontrollerar titlar",
+  "m_04836dac4d27b9": "Fylls när evenemang är på väg",
   "m_0483e49a2dffde": "Det gick inte att läsa in API-dokumentationen.",
   "m_0483f3042f3cf9": {
     "one": "Tillåter {count} anslutning",
@@ -3348,7 +3349,6 @@
   "m_06bf644183cfb3": "Direkta MP4- och Archive.org-länkar fungerar direkt. Installera en videonedladdare på servern för att importera från videosajter.",
   "m_06bf9439486443": "Dramaserier",
   "m_06bfbc58c1fd1e": "Alla regler",
-  "m_06c0cd4fc8d035": "Fylls i Plex-appar när evenemang är på väg",
   "m_06c0e2e5af9bd1": "Lageråtgärder",
   "m_06c12e2ed9b98b": "Går på bio nu",
   "m_06c18848dd6f5b": "Använder den uppladdade filen",
@@ -7290,7 +7290,6 @@
   "m_0ee3cb3edd70d5": "Kritikerrosat som du inte sett",
   "m_0ee4c7e00373d0": "Schemalagd visningssammanfattning; endast e-postkanaler.",
   "m_0ee61883b60be2": "Lägg tillbaka de data som servern hade före den senaste återställningen.",
-  "m_0ee65f218dbe1b": "Sport, matcher och andra evenemang som snart börjar, de närmaste först. Visas i Plex-appar. Kräver ett tillägg med liveevenemang, till exempel Sports.",
   "m_0ee6dccdfae2f6": {
     "one": "Ångrade {count} ändring",
     "other": "Ångrade {count} ändringar"
@@ -14539,6 +14538,7 @@
   "m_1d7ec625ff9566": "Otillgänglig samling",
   "m_1d7fa0c5090dad": "Populära titlar som streamas på Prime Video i din region.",
   "m_1d7fad2ef78308": "inga parametrar",
+  "m_1d7fc7b2046ac1": "Sport, matcher och andra evenemang som snart börjar, de närmaste först. Kräver ett tillägg med liveevenemang, till exempel Sports.",
   "m_1d819cd903aaa1": "Upp till {max}. Utrymmet begränsar fortfarande hur många som ryms.",
   "m_1d82ea69ab8f1e": "Fel",
   "m_1d8325f452d5cf": "Hur mycket av medieutrymmet som hyllan med förhandshämtade titlar får använda. Andelen kan inte överstiga medieutrymmet. När förhandshämtning är på måste värdet vara över noll.",

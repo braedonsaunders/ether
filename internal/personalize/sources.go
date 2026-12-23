@@ -129,9 +129,9 @@ func builtinSources() []core.RowSourceInfo {
 		{Kind: KindLive, Title: "Live Now", Description: "What's on your Live TV channels right now.", Keywords: []string{"live tv", "on air", "broadcast"},
 			Group: groupLive, HomeOnly: true, Needs: []string{core.CapLive}, Purpose: core.PurposeLive},
 		{Kind: core.UpcomingEvents, Title: extend.T("Upcoming events").Source,
-			Description: extend.T("Sports, fights and other events that start soon, soonest first. Shown in Plex apps. Needs a plugin that lists live events, such as Sports.").Source,
+			Description: extend.T("Sports, fights and other events that start soon, soonest first. Needs a plugin that lists live events, such as Sports.").Source,
 			Keywords:    []string{"sports", "ppv", "pay-per-view", "schedule", "fixtures", "games", "boxing", "ufc"},
-			Group:       groupLive, HomeOnly: true, Purpose: core.PurposeLive, Apps: []string{"plex"},
+			Group:       groupLive, HomeOnly: true, Purpose: core.PurposeEvents, Apps: []string{"plex", "jellyfin", "emby", "vela", "silo"},
 			Params: []core.RowParam{
 				{Key: core.UpcomingEventsDays, Label: extend.T("Days ahead").Source, Type: core.ParamCount, Default: strconv.Itoa(core.UpcomingEventsDefaultDays), Min: 1, Max: core.UpcomingEventsMaxDays},
 				{Key: core.UpcomingEventsLeagues, Label: extend.T("Leagues (separate with commas)").Source, Type: core.ParamText, Max: 200},

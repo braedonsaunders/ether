@@ -2266,6 +2266,7 @@
   "m_0481f4d1bb15e8": "Sie melden sich als {username} an.",
   "m_04825abc94b7d2": "{start}–{end} von {total}",
   "m_0482626328aea1": "Titel werden geprüft",
+  "m_04836dac4d27b9": "Wird gefüllt, wenn Events anstehen",
   "m_0483e49a2dffde": "Die API-Dokumentation konnte nicht geladen werden.",
   "m_0483f3042f3cf9": {
     "one": "Erlaubt {count} Verbindung",
@@ -3348,7 +3349,6 @@
   "m_06bf644183cfb3": "Direkte MP4- und Archive.org-Links funktionieren sofort. Installieren Sie einen Video-Downloader auf dem Server, um von Videoseiten zu importieren.",
   "m_06bf9439486443": "Dramaserien",
   "m_06bfbc58c1fd1e": "Alle Regeln",
-  "m_06c0cd4fc8d035": "Wird in Plex-Apps gefüllt, wenn Events anstehen",
   "m_06c0e2e5af9bd1": "Ebenenaktionen",
   "m_06c12e2ed9b98b": "Aktuell im Kino",
   "m_06c18848dd6f5b": "Die hochgeladene Datei wird verwendet",
@@ -7290,7 +7290,6 @@
   "m_0ee3cb3edd70d5": "Gelobt und noch ungesehen",
   "m_0ee4c7e00373d0": "Geplante Wiedergabezusammenfassung; nur E-Mail-Kanäle.",
   "m_0ee61883b60be2": "Die Daten zurückholen, die dieser Server vor der letzten Wiederherstellung hatte.",
-  "m_0ee65f218dbe1b": "Sport, Kämpfe und andere Events, die bald beginnen, die nächsten zuerst. Wird in Plex-Apps angezeigt. Benötigt ein Plugin mit Live-Events, z. B. Sports.",
   "m_0ee6dccdfae2f6": {
     "one": "{count} Änderung rückgängig gemacht",
     "other": "{count} Änderungen rückgängig gemacht"
@@ -14539,6 +14538,7 @@
   "m_1d7ec625ff9566": "Nicht verfügbare Sammlung",
   "m_1d7fa0c5090dad": "Beliebte Titel, die in Ihrer Region auf Prime Video gestreamt werden.",
   "m_1d7fad2ef78308": "keine Parameter",
+  "m_1d7fc7b2046ac1": "Sport, Kämpfe und andere Events, die bald beginnen, die nächsten zuerst. Benötigt ein Plugin mit Live-Events, z. B. Sports.",
   "m_1d819cd903aaa1": "Bis zu {max}. Die Zuteilung begrenzt weiterhin, wie viele hineinpassen.",
   "m_1d82ea69ab8f1e": "Fehler",
   "m_1d8325f452d5cf": "Anteil des Mediencaches für vollständig vorgeladene Titel. Bei aktivem Vorladen muss der Anteil größer als null sein und darf den gesamten Mediencache nicht überschreiten.",

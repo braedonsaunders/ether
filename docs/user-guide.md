@@ -764,7 +764,8 @@ More ready-made rows for films and shows are under **Collections › Templates**
 ### Show upcoming sports and events on Home
 
 The **Upcoming events** row lists games, fights and other events that have not
-started, soonest first. Plex apps show it. Live TV does not have to be on.
+started, soonest first. It shows in Plex, Jellyfin, Emby, Vela and Silo apps.
+Live TV does not have to be on.
 
 1. In **Plugins**, install one that lists live events, such as **Sports**, and
    turn on the leagues you follow in its settings.
@@ -774,8 +775,9 @@ started, soonest first. Plex apps show it. Live TV does not have to be on.
 3. Choose **Save** and reload your app.
 
 Each card opens a details page with the start time, venue and broadcasters. It
-cannot be played. Times are in the server's time zone, because Plex apps do not
-send theirs. Ether reads the schedule in the background, so the row can take a
+cannot be played. In Plex the card's name starts with the time; in the other
+apps the time is on the poster. Times are in the server's time zone, because
+apps do not send theirs. Ether reads the schedule in the background, so the row can take a
 minute to appear the first time. It is hidden when nothing is coming up, and
 from viewers with a content rating limit, because events carry no rating.
 

@@ -54,6 +54,7 @@ const (
 	RowLive             RowPurpose = "live"
 	RowWatchlist        RowPurpose = "watchlist"
 	RowRecentContexts   RowPurpose = core.PurposeRecentContexts
+	RowEvents           RowPurpose = core.PurposeEvents
 	RowLiked            RowPurpose = core.PurposeLiked
 )
 
