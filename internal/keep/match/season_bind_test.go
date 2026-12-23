@@ -35,7 +35,7 @@ func (w *seasonShow) bind(hash string, episodes int) (map[int]keep.Filled, error
 	for ep := 1; ep <= episodes; ep++ {
 		ids = append(ids, w.of(ep).ID)
 	}
-	got, err := w.BindEpisodes(w.Context(), w.show.ID, hash, ids)
+	got, err := w.BindEpisodes(w.Context(), w.show.ID, keep.SeasonSeen{}, hash, ids)
 	out := map[int]keep.Filled{}
 	for i, id := range ids {
 		out[i+1] = got[id]

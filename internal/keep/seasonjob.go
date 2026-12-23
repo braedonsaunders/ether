@@ -188,7 +188,9 @@ func (s *Store) takeOver(ctx context.Context, tx *sql.Tx, j Job, batch string) e
 	if err := changed(tx.ExecContext(ctx, `UPDATE keep_jobs SET `+set+`revision=revision+1,updated_at=? WHERE id=? AND revision=?`, append(args, ms(at), j.ID, j.Revision)...)); err != nil {
 		return err
 	}
-	s.pressed(tx)
+	if err := s.pressed(ctx, tx, j.KeepID, j.TitleKey, at); err != nil {
+		return err
+	}
 	return s.refreshNeeds(ctx, oneBinding, j.KeepID, j.TitleKey)
 }
 

@@ -42,7 +42,7 @@ func (s *Store) lookAtSeason(ctx context.Context, season seasonKey, adds bool) (
 		if err := in.readMissing(ctx, &st, show, &f); err != nil {
 			return err
 		}
-		f.rests = st.rests
+		f.rests, f.misses = st.rests, st.misses
 		if len(f.missing) == 0 {
 			return nil
 		}

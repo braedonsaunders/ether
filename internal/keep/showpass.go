@@ -147,8 +147,8 @@ func (p showPlan) lists(sh showRow) bool {
 // renumbers reports whether some number is another episode's now.
 func (p showPlan) renumbers(sh showRow, stored map[core.RatingKey]memberRow) bool {
 	return sh.by != "" && p.by != sh.by || slices.ContainsFunc(p.rows, func(r memberRow) bool {
-		was := stored[r.key].id
-		return was != "" && r.id != was
+		was, there := stored[r.key]
+		return there && (was.id != "" && r.id != was.id || r.season != was.season || r.episode != was.episode)
 	})
 }
 

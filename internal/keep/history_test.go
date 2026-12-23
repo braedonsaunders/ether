@@ -412,7 +412,13 @@ func TestHistoryLosses(t *testing.T) {
 	readAccount(t, s, clock, 5)
 	readAccount(t, s, clock, 5)
 	wantSaid(t, s, 0, "account-frozen")
+	woken := 0
+	stop := s.OnChange(func(context.Context) { woken++ })
 	readAccount(t, s, clock, all[1:]...)
+	stop()
+	if woken == 0 {
+		t.Error("nobody is told that the account is not frozen any more")
+	}
 	wantSaid(t, s, 0, "account-frozen", "account-released seen-again")
 	readAccount(t, s, clock, 5)
 	readAccount(t, s, clock, 5)

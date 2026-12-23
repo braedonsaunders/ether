@@ -296,7 +296,8 @@ type readChanges struct {
 	turns                      map[string]copyTurn // of the items asked, after it
 	stale, missed              []string            // items whose turn goes; missed: only as this list lacks them
 	account                    accountReading
-	failures                   bool // Listing.failures
+	failures                   bool  // Listing.failures
+	thawed                     *bool // told when the account is not frozen any more
 
 	// The holds whose copies were read, as they were judged, and as they
 	// are once locked.
@@ -1001,7 +1002,7 @@ func (s *Store) CompleteRead(ctx context.Context, a ReadStart, l Listing) error 
 		exact = map[string]string{}
 		l.CanMiss = true
 	}
-	var notice bool
+	var notice, thawed bool
 	var plan []readRoute
 	var unread []*readHold
 	apply := func(st *Store) (int64, error) {
@@ -1071,6 +1072,7 @@ func (s *Store) CompleteRead(ctx context.Context, a ReadStart, l Listing) error 
 				return 0, err
 			}
 		}
+		thawed, c.thawed = false, &thawed
 		notice, err = st.applyRead(ctx, a, c, now, l.CanMiss)
 		if err == nil && !l.Current() {
 			return 0, ErrStale
@@ -1093,6 +1095,9 @@ func (s *Store) CompleteRead(ctx context.Context, a ReadStart, l Listing) error 
 	}
 	if err == nil && notice {
 		slog.Warn("keep: account losses frozen", "provider", a.provider)
+	}
+	if err == nil && thawed {
+		s.wake(ctx)
 	}
 	return err
 }
@@ -1283,6 +1288,14 @@ func (s *Store) applyRead(ctx context.Context, a ReadStart, c readChanges, now t
 		}
 	}
 	if step.thaw {
+		if c.thawed != nil {
+			*c.thawed = true
+		}
+		if tx, ok := s.db.(*sql.Tx); ok {
+			if err := s.notify(ctx, tx); err != nil { // the kept shows wait for an account
+				return false, err
+			}
+		}
 		if err := s.wipeEvidence(ctx, a.fp, c.failures); err != nil {
 			return false, err
 		}

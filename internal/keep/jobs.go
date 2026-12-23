@@ -332,7 +332,9 @@ VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,?,?,?,?,NULLIF(CAST(? AS BIGI
 		}
 		created = true
 		if j.Kind != JobSeason { // nobody pressed
-			s.pressed(tx)
+			if err := s.pressed(ctx, tx, k.ID, j.TitleKey, at); err != nil {
+				return err
+			}
 		}
 		if err := s.WithTx(tx).refreshNeeds(ctx, oneBinding, k.ID, j.TitleKey); err != nil {
 			return err

@@ -103,14 +103,18 @@ func (t seasonSend) bars(keep int64, now time.Time) bool {
 	return t.Refused || t.KeepsUntil > ms(now) && (len(t.Keeps) >= releaseLeads || slices.Contains(t.Keeps, keep))
 }
 
-// seasonRead is what the last reading of a torrent that is held said.
+// seasonRead is what the readings of a torrent that is held said.
 type seasonRead struct {
 	Content string  `json:"content"`
 	Useless bool    `json:"useless,omitempty"` // for anybody
 	Keeps   []int64 `json:"keeps,omitempty"`   // it has nothing for these
-	// Unclear is how many readings in a row could not tell what is in it.
-	Unclear int `json:"unclear,omitempty"`
-	// Until is how long that counts. After an unclear one it is not read before.
+	// Unsure are those of whom nobody could tell, the one asked for longest ago
+	// first, and Unclear how many readings said so of somebody since none did.
+	// They are not asked for again before Again.
+	Unsure  []int64 `json:"unsure,omitempty"`
+	Unclear int     `json:"unclear,omitempty"`
+	Again   int64   `json:"again,omitempty"`
+	// Until is how long all of that counts.
 	Until int64 `json:"until"`
 }
 
@@ -134,9 +138,9 @@ type seasonState struct {
 	searched time.Time
 	newest   time.Time
 
-	// Of the leads that are over just now: one says that no account takes
-	// anything, or one has its copy.
-	full, took bool
+	// Of the leads that are over just now: there are some, one says that no
+	// account takes anything, or one has its copy.
+	over, full, took bool
 }
 
 const seasonColumns = `show_key,season,COALESCE(look_at,0),marks,waits,leads,sends,reads,known,misses,rests_until,searched_at,newest_at`
@@ -223,18 +227,9 @@ func (s *Store) AskShow(ctx context.Context, keep int64) error {
 	if err != nil {
 		return err
 	}
-	reasons, err := s.Reasons(ctx, keep)
-	if err != nil {
+	shows, err := s.showsOf(ctx, keep)
+	if err != nil || len(shows) == 0 {
 		return err
-	}
-	var shows []any
-	for _, r := range reasons {
-		if id := ShowOf([]Reason{r}); id != 0 {
-			shows = append(shows, id)
-		}
-	}
-	if len(shows) == 0 {
-		return nil
 	}
 	return s.WithLeaderTx(ctx, func(tx *sql.Tx) error {
 		in := s.WithTx(tx)
@@ -244,6 +239,38 @@ func (s *Store) AskShow(ctx context.Context, keep int64) error {
 		}
 		return in.askWhere(ctx, at, `show_key IN (SELECT title_key FROM keep_titles WHERE scope='show' AND id IN (`+marks(len(shows))+`))`, shows...)
 	})
+}
+
+// showsOf are the shows, by their keeps, that keep a title.
+func (s *Store) showsOf(ctx context.Context, keep int64) (shows []any, err error) {
+	reasons, err := s.Reasons(ctx, keep)
+	for _, r := range reasons {
+		if id := ShowOf([]Reason{r}); id != 0 {
+			shows = append(shows, id)
+		}
+	}
+	return shows, err
+}
+
+// seasonTaken has the season looked at of an episode that a person has a job for
+// from now on.
+func (s *Store) seasonTaken(ctx context.Context, keep int64, title core.RatingKey, at time.Time) error {
+	if title.Kind() != core.KindEpisode {
+		return nil
+	}
+	if ok, err := s.applied(ctx, "keep", showReasonsStep, showPassStep, seasonStep, seasonTurnStep); err != nil || !ok {
+		return err
+	}
+	shows, err := s.showsOf(ctx, keep)
+	if err != nil || len(shows) == 0 {
+		return err
+	}
+	// A pick goes on to revoke the episode's choices, whose row comes before the
+	// season's (lockRows).
+	if err := s.lockSeasonEpisodes(ctx, `keep_id=?`, keep); err != nil {
+		return err
+	}
+	return s.askWhere(ctx, at, `(show_key,season) IN (SELECT sh.title_key,m.season FROM keep_members m JOIN keep_titles sh ON sh.id=m.show_id WHERE m.title_key=? AND m.show_id IN (`+marks(len(shows))+`))`, append([]any{title}, shows...)...)
 }
 
 // SeveralEpisodes reports whether a torrent of this name can have more than one
@@ -299,6 +326,21 @@ func (s *Store) askAccounts(ctx context.Context, at time.Time) error {
 				}
 			}
 		}, `(waits IN (?,?) OR sends LIKE '%"account"%')`, SeasonWaitsAddsOff, SeasonWaitsAccount)
+	})
+}
+
+// askNobody has every season searched again for which there was no source at all.
+// A term begins with it: a source can have come while no server was there.
+func (s *Store) askNobody(ctx context.Context, at time.Time) error {
+	return s.WithLeaderTx(ctx, func(tx *sql.Tx) error {
+		in := s.WithTx(tx)
+		if err := in.lockSearches(ctx, `unasked_until<0`); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE keep_season_searches SET unasked_until=0 WHERE unasked_until<0`); err != nil {
+			return err
+		}
+		return in.askWhere(ctx, at, `waits=? AND look_at IS NULL`, SeasonWaitsNoSource)
 	})
 }
 

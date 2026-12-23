@@ -16,8 +16,9 @@ import (
 // at most, to the torrent content, which another title holds. Each gets its own
 // file, by the proof the season's job goes by (namedOtherwise). It searches for
 // nothing and lists no account, reads each item once and binds all in one
-// transaction. After an error nothing is bound; it can be called again.
-func (s Sources) BindEpisodes(ctx context.Context, show int64, content string, keeps []int64) (map[int64]keep.Filled, error) {
+// transaction, while the season is as it was seen. After an error nothing is
+// bound; it can be called again.
+func (s Sources) BindEpisodes(ctx context.Context, show int64, seen keep.SeasonSeen, content string, keeps []int64) (map[int64]keep.Filled, error) {
 	keeps = slices.Compact(slices.Sorted(slices.Values(keeps)))
 	out := map[int64]keep.Filled{}
 	for _, id := range keeps {
@@ -177,7 +178,7 @@ func (s Sources) BindEpisodes(ctx context.Context, show int64, content string, k
 	if !keep.VerifyTorrent(ctx, p.Vault, key, files...) || !p.privacyHolds(ctx, record) {
 		return out, nil
 	}
-	bound, err := p.Store.BindHeld(ctx, show, content, fills, record.publicationCheck(p.accounts))
+	bound, err := p.Store.BindHeld(ctx, show, seen, content, fills, record.publicationCheck(p.accounts))
 	if err != nil {
 		return out, err
 	}

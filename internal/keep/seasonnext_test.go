@@ -120,11 +120,12 @@ func TestNextStep(t *testing.T) {
 		{"a week later", newSeasonCase().missing(1, 3, "").also(holds("h")).read(seasonRead{Content: "h", Useless: true, Keeps: []int64{1, 2, 3}, Until: in(0)}), "bind 1-3 to h"},
 		{"refused somewhere, and held now", newSeasonCase().missing(2, 24, "p:3*").also(holds("h")).sent(seasonSend{Content: "h", Refused: true}), "bind 2-24 to h"},
 		{"nothing for three leads, and held now", newSeasonCase().missing(1, 24, "").also(holds("h")).sent(seasonSend{Content: "h", Keeps: []int64{1, 2, 3}, KeepsUntil: in(day)}), "bind 1-24 to h"},
-		{"unreadable for now", newSeasonCase().missing(1, 3, "p:2*").also(holds("h")).read(seasonRead{Content: "h", Unclear: 1, Until: in(10 * time.Minute)}), "wait 10m0s for held"},
-		{"unreadable, but not for one", newSeasonCase().missing(1, 3, "p:2*").also(holds("h")).read(seasonRead{Content: "h", Keeps: []int64{2}, Unclear: 1, Until: in(10 * time.Minute)}), "get p by 2 for 2"},
-		{"unreadable, and in the list", newSeasonCase().missing(1, 3, "p:2* h:1*").also(holds("h")).read(seasonRead{Content: "h", Unclear: 1, Until: in(10 * time.Minute)}), "get h by 1 for 1-3"},
-		{"to be read again", newSeasonCase().missing(1, 3, "p:2*").also(holds("h")).read(seasonRead{Content: "h", Unclear: 1, Until: in(0)}), "bind 1-3 to h"},
-		{"unreadable too often", newSeasonCase().missing(1, 3, "p:2*").also(holds("h")).read(seasonRead{Content: "h", Unclear: 4, Until: in(nothingFor)}), "get p by 1 for 1-3"},
+		{"unreadable for now", newSeasonCase().missing(1, 3, "p:2*").also(holds("h")).read(seasonRead{Content: "h", Unsure: []int64{1, 2, 3}, Unclear: 1, Again: in(10 * time.Minute), Until: in(day)}), "wait 10m0s for held"},
+		{"unreadable, but not for one", newSeasonCase().missing(1, 3, "p:2*").also(holds("h")).read(seasonRead{Content: "h", Keeps: []int64{2}, Unsure: []int64{1, 3}, Unclear: 1, Again: in(10 * time.Minute), Until: in(day)}), "get p by 2 for 2"},
+		{"unreadable, and in the list", newSeasonCase().missing(1, 3, "p:2* h:1*").also(holds("h")).read(seasonRead{Content: "h", Unsure: []int64{1, 2, 3}, Unclear: 1, Again: in(10 * time.Minute), Until: in(day)}), "get h by 1 for 1-3"},
+		{"unreadable for one, and one was not asked for", newSeasonCase().missing(1, 65, "").also(holds("h")).read(seasonRead{Content: "h", Keeps: []int64{1, 2, 3}, Unsure: []int64{4}, Unclear: 1, Again: in(10 * time.Minute), Until: in(day)}), "bind 5-65 to h"},
+		{"to be read again", newSeasonCase().missing(1, 3, "p:2*").also(holds("h")).read(seasonRead{Content: "h", Keeps: []int64{1}, Unsure: []int64{2, 3}, Unclear: 1, Again: in(0), Until: in(day)}), "bind 2-3 to h"},
+		{"unreadable too often", newSeasonCase().missing(1, 3, "p:2*").also(holds("h")).read(seasonRead{Content: "h", Unsure: []int64{1, 2, 3}, Unclear: 4, Again: in(nothingFor), Until: in(day)}), "get p by 1 for 1-3"},
 		{"read, and in the list", newSeasonCase().missing(1, 3, "h:3* p:2*").also(holds("h")).read(seasonRead{Content: "h", Keeps: []int64{1, 2, 3}, Until: in(day)}), "get p by 1 for 1-3"},
 
 		// Which release.
@@ -154,6 +155,7 @@ func TestNextStep(t *testing.T) {
 		{"on an account, of lower quality than another pack", newSeasonCase().missing(1, 4, "low:1*!").missing(5, 6, "p:3*"), "get low by 1 for 1-4"},
 		{"one torrent from two sources", newSeasonCase().missing(1, 2, "a:1* a:2*"), "get a by 1 for 1-2"},
 		{"and a single between them", newSeasonCase().missing(1, 2, "a:1* e#:2 a:3*"), "get a by 1 for 1-2"},
+		{"a better pack that only one is in", newSeasonCase().missing(1, 1, "p:1*").missing(2, 2, "q:3* s:2 p:1*"), "get q by 2 for 2"},
 		{"a single on an account", newSeasonCase().missing(1, 2, "e#:3 there#:1!"), "get e1 by 1 for 1"},
 		{"none of the first has any", newSeasonCase().missing(1, 2, "").missing(3, 4, "e#:1").searched(1, time.Hour), "get e3 by 3 for 3"},
 
@@ -178,6 +180,8 @@ func TestNextStep(t *testing.T) {
 		{"a pack for some on its way", newSeasonCase().missing(2, 6, "").missing(7, 8, "e#:1").also(lead("p", 1, 2, 3, 4, 5, 6)), "get e7 by 7 for 7"},
 
 		// Nothing may be added, or not by the turn.
+		{"nine without a copy, and one at work", newSeasonCase().missing(2, 4, "e#:3").also(lead("e1", 1)).also(func(f *seasonFacts) { f.misses = 9 }), "rest add"},
+		{"eight, and one at work", newSeasonCase().missing(2, 4, "e#:3").also(lead("e1", 1)).also(func(f *seasonFacts) { f.misses = 8 }), "get e2 by 2 for 2"},
 		{"nothing to get, beside a lead", newSeasonCase().missing(2, 4, "").also(lead("e1", 1)), "rest add"},
 		{"adds are off", newSeasonCase().missing(1, 9, "").also(func(f *seasonFacts) { f.adds = false }), "rest adds-off"},
 		{"a person searched", newSeasonCase().missing(1, 9, "p:3*").also(func(f *seasonFacts) { f.person = f.now.Add(9 * time.Minute) }), "wait 9m0s for person"},
@@ -331,6 +335,7 @@ func TestSettleLeads(t *testing.T) {
 	}{
 		{"bound", &Job{Kind: JobSeason, Status: JobDone, Adds: 1}, nil, 0, false},
 		{"a person's", &Job{Kind: JobAdd, Status: JobParked, Adds: 1}, []seasonSend{{Until: week}}, 1, false},
+		{"a person's that sent nothing", &Job{Kind: JobAdd, Status: JobQueued}, nil, 1, false},
 		{"a person's, and over", &Job{Kind: JobAdd, Status: JobFailed, Adds: 1}, []seasonSend{{Until: week}}, 1, false},
 		{"refused", ended(EndRelease, time.Time{}, 1, "refused"), []seasonSend{{Refused: true}}, 1, false},
 		{"stalled", ended(EndAccount, later, 1, attemptStalled), []seasonSend{{Until: ms(later), Account: true}}, 1, false},
@@ -392,24 +397,50 @@ func TestCountLeads(t *testing.T) {
 func TestNoteRead(t *testing.T) {
 	st := seasonState{}
 	at := testEpoch
-	read := func(got map[int64]Filled, failed bool) seasonRead {
-		st.noteRead("h", []int64{1, 2, 3}, got, failed, []int64{3}, at)
+	read := func(keeps []int64, got map[int64]Filled, failed bool) seasonRead {
+		st.noteRead("h", keeps, got, failed, []int64{3}, at)
 		return st.reads[0]
 	}
-	for i, wait := range []time.Duration{10 * time.Minute, time.Hour, 6 * time.Hour, nothingFor, nothingFor} {
-		if got := read(map[int64]Filled{1: FilledUnclear, 2: FilledAbsent}, i == 2); got.Unclear != i+1 || got.Until != ms(at.Add(wait)) || i != 2 && !slices.Equal(got.Keeps, []int64{2}) {
+	read([]int64{1, 2, 3}, map[int64]Filled{1: FilledUnclear, 2: FilledAbsent, 3: FilledSkipped}, false)
+	for i, wait := range []time.Duration{10 * time.Minute, time.Hour, 6 * time.Hour, nothingFor} {
+		got := st.reads[0]
+		if i > 0 {
+			at = fromMS(got.Again)
+			got = read([]int64{1}, map[int64]Filled{1: FilledUnclear}, i == 2)
+		}
+		if got.Unclear != i+1 || got.Again != ms(at.Add(wait)) || got.Until != ms(testEpoch.Add(nothingFor)) || !slices.Equal(got.Keeps, []int64{2}) || !slices.Equal(got.Unsure, []int64{1}) {
 			t.Errorf("reading %d: %+v", i, got)
 		}
-		at = at.Add(wait)
 	}
-	if got := read(map[int64]Filled{1: FilledBound, 2: FilledSkipped, 3: FilledSkipped}, false); got.Unclear != 0 || got.Until != ms(at.Add(nothingFor)) || !slices.Equal(got.Keeps, []int64{2}) {
-		t.Errorf("then %+v", got)
+	// The one asked for last comes last, and a clear answer for another leaves it.
+	if got := read([]int64{4, 5}, map[int64]Filled{4: FilledUnclear, 5: FilledAbsent}, false); !slices.Equal(got.Unsure, []int64{1, 4}) || !slices.Equal(got.Keeps, []int64{2, 5}) {
+		t.Errorf("two more: %+v", got)
 	}
-	// Another episode's answer counts no longer than the first's.
-	first := at
-	at = at.Add(24 * time.Hour)
-	st.noteRead("h", []int64{4}, nil, false, nil, at)
-	if got := st.reads[0]; got.Until != ms(first.Add(nothingFor)) || !slices.Equal(got.Keeps, []int64{2, 4}) || len(st.reads) != 1 {
-		t.Errorf("one more: %+v", got)
+	if got := read([]int64{1}, map[int64]Filled{1: FilledUnclear}, false); !slices.Equal(got.Unsure, []int64{4, 1}) {
+		t.Errorf("once more: %+v", got)
+	}
+	if got := read([]int64{4}, nil, false); !slices.Equal(got.Unsure, []int64{1}) || got.Unclear == 0 {
+		t.Errorf("one is clear: %+v", got)
+	}
+	if got := read([]int64{1}, map[int64]Filled{1: FilledBound}, false); len(got.Unsure) != 0 || got.Unclear != 0 || got.Again != 0 {
+		t.Errorf("all are: %+v", got)
+	}
+	at = testEpoch.Add(nothingFor)
+	if got := read([]int64{7}, nil, false); !slices.Equal(got.Keeps, []int64{7}) || got.Until != ms(at.Add(nothingFor)) || len(st.reads) != 1 {
+		t.Errorf("a week later: %+v", got)
+	}
+}
+
+// Of what was refused the newest stay.
+func TestSettleRefused(t *testing.T) {
+	st := seasonState{}
+	for i := range maxRefused + 2 {
+		j := Job{Kind: JobSeason, ResumeRelease: offered.Encode()}
+		j.EndSeason(EndRelease, time.Time{})
+		st.leads = []seasonLead{{Job: 1, Content: fmt.Sprint(i % (maxRefused + 1))}} // the last one is the first again
+		st.settle(map[int64]*Job{1: &j}, testEpoch)
+	}
+	if n := len(st.sends); n != maxRefused || st.sends[0].Content != "2" || st.sends[n-1].Content != "0" {
+		t.Errorf("%d, from %+v to %+v", n, st.sends[0], st.sends[n-1])
 	}
 }

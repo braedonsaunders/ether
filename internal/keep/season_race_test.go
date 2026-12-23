@@ -91,7 +91,7 @@ func TestSeasonPageBesideAutoOff(t *testing.T) {
 		})
 		var bound []int64
 		page := w.start(func(ctx context.Context) (err error) {
-			bound, err = w.s.BindHeld(ctx, w.show.ID, hashOf(1), fills, fine)
+			bound, err = w.s.BindHeld(ctx, w.show.ID, SeasonSeen{}, hashOf(1), fills, fine)
 			return err
 		})
 		check(t, edit.Commit())
@@ -103,7 +103,7 @@ func TestSeasonPageBesideAutoOff(t *testing.T) {
 		w, fills, edit := setup(t)
 		// check runs under all locks of the page: the edit starts there and waits.
 		var edited chan error
-		bound, err := w.s.BindHeld(w.ctx, w.show.ID, hashOf(1), fills, func() error {
+		bound, err := w.s.BindHeld(w.ctx, w.show.ID, SeasonSeen{}, hashOf(1), fills, func() error {
 			edited = w.start(edit)
 			return nil
 		})
@@ -205,14 +205,14 @@ func TestSeasonTwoLeaders(t *testing.T) {
 		w.lead("a", 1)
 		next := w.begin(handOver)
 		page := w.start(func(ctx context.Context) error {
-			_, err := w.s.AsLeader("a", 1).BindHeld(ctx, w.show.ID, hashOf(1), fills, fine)
+			_, err := w.s.AsLeader("a", 1).BindHeld(ctx, w.show.ID, SeasonSeen{}, hashOf(1), fills, fine)
 			return err
 		})
 		check(t, next.Commit())
 		if err := <-page; !errors.Is(err, ErrNotLeader) {
 			t.Fatalf("the former leader's page: %v", err)
 		}
-		if bound := must(w.s.AsLeader("b", 2).BindHeld(w.ctx, w.show.ID, hashOf(1), fills, fine)); len(bound) != len(fills) {
+		if bound := must(w.s.AsLeader("b", 2).BindHeld(w.ctx, w.show.ID, SeasonSeen{}, hashOf(1), fills, fine)); len(bound) != len(fills) {
 			t.Errorf("the next leader bound %v", bound)
 		}
 	})
@@ -300,7 +300,9 @@ func seasonWriters() []seasonWriter {
 			show := w.read()
 			return w.s.WithLeaderTx(ctx, func(tx *sql.Tx) error { return w.s.WithTx(tx).askMissing(ctx, show, testEpoch) })
 		}},
-		{"other accounts", seasons, func(w *showWorld) { w.exec(`UPDATE keep_seasons SET waits='account'`) }, func(w *showWorld, ctx context.Context) error { return w.s.askAccounts(ctx, testEpoch) }},
+		{"other accounts", seasons, func(w *showWorld) {
+			w.exec(`UPDATE keep_seasons SET sends='[{"content":"a","until":9,"account":true}]'`)
+		}, func(w *showWorld, ctx context.Context) error { return w.s.askAccounts(ctx, testEpoch) }},
 		{"the daily walk", seasons, func(w *showWorld) { w.exec(`UPDATE keep_seasons SET show_key=show_key+1`) }, daily((*Store).pruneSeasonTurns)},
 	}
 }

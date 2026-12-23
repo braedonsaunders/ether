@@ -1,8 +1,12 @@
 package keep
 
 import (
+	"context"
 	"database/sql"
 	"sync"
+	"time"
+
+	"github.com/braedonsaunders/ether/internal/core"
 )
 
 // addStats are Keep's add measures on this node since it started: presses,
@@ -117,9 +121,12 @@ func (s *Store) measure(tx *sql.Tx, record func(*measures)) {
 	}
 }
 
-// pressed counts a job AddJob created in tx.
-func (s *Store) pressed(tx *sql.Tx) {
+// pressed sees to a job that is a person's from tx on, made or taken over from a
+// season (AddJob, takeOver): it is counted, and what the season of its episode
+// decided before is over.
+func (s *Store) pressed(ctx context.Context, tx *sql.Tx, keep int64, title core.RatingKey, at time.Time) error {
 	s.measure(tx, func(m *measures) { m.presses++ })
+	return s.WithTx(tx).seasonTaken(ctx, keep, title, at)
 }
 
 // settledIn counts a dispatch settled in tx: charged (an add) and closed

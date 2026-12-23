@@ -272,7 +272,7 @@ func (s Service) confirmLoss(ctx context.Context, p Principal, set string, accou
 		if err := s.Store.evidence(ctx, tx, ""); err != nil {
 			return err
 		}
-		// The owner is told now of titles that still wait for the account.
+		// The owner is told now of titles that still wait for the account, and the kept shows go on.
 		return s.Store.notify(ctx, tx)
 	})
 	if err == nil {

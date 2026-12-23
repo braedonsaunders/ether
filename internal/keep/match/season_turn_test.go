@@ -63,8 +63,8 @@ func newTurning(t *testing.T, episodes, files int) *turning {
 		return out, nil
 	}}
 	w.seasons = &keep.Seasons{Store: w.Store, Search: service.SearchSeasonAuto, AddsOn: func() bool { return true },
-		Bind: func(ctx context.Context, show int64, content string, keeps []int64) (map[int64]keep.Filled, error) {
-			return w.BindEpisodes(ctx, show, content, keeps)
+		Bind: func(ctx context.Context, show int64, seen keep.SeasonSeen, content string, keeps []int64) (map[int64]keep.Filled, error) {
+			return w.BindEpisodes(ctx, show, seen, content, keeps)
 		},
 		Searchable: func(context.Context, core.RatingKey) (bool, error) { return true, nil }}
 	return w

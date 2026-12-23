@@ -19,7 +19,7 @@ type Seasons struct {
 	// Search is Service.SearchSeasonAuto with that store, Bind
 	// match.Sources.BindEpisodes.
 	Search func(ctx context.Context, show core.RatingKey, season int, seen int64, missing []MissingEpisode) (SeasonSearch, error)
-	Bind   func(ctx context.Context, show int64, content string, keeps []int64) (map[int64]Filled, error)
+	Bind   func(ctx context.Context, show int64, seen SeasonSeen, content string, keeps []int64) (map[int64]Filled, error)
 	// Searchable reports whether the episode is one that a season search is made
 	// for (resolver.KeepSeason).
 	Searchable func(ctx context.Context, episode core.RatingKey) (bool, error)
@@ -100,6 +100,11 @@ func (t *Seasons) Next(ctx context.Context) (did bool, wait time.Duration, err e
 		t.changed, t.paused = false, time.Time{}
 	}
 	t.frozen = frozen
+	if !t.begun && (t.Sources == nil || t.Sources()) {
+		if err := s.askNobody(ctx, now); err != nil {
+			return false, 0, err
+		}
+	}
 	if adds := t.AddsOn != nil && t.AddsOn(); !t.begun || adds != t.adds {
 		// What waited for this goes on, or what waits for its turn has none.
 		waits := []any{SeasonWaitsAddsOff, SeasonWaitsAddsOff}
@@ -218,22 +223,30 @@ func (t *Seasons) inLine(ctx context.Context, lineSQL string, now time.Time) (*s
 // One that was put off is not, before its time. A lead that cannot be read counts
 // as both: the look at its season says why, and puts it off.
 func (s *Store) leading(ctx context.Context, now time.Time) (leads int, ended *seasonKey, err error) {
-	var of []seasonState
-	if err := s.each(ctx, `SELECT `+seasonColumns+` FROM keep_seasons WHERE leads<>'' ORDER BY show_key,season`, func(rows *sql.Rows) error {
-		st, err := scanSeason(rows)
+	type season struct {
+		seasonKey
+		leads []seasonLead
+		off   bool
+	}
+	var of []season
+	if err := s.each(ctx, `SELECT show_key,season,leads,COALESCE(look_at,0),waits FROM keep_seasons WHERE leads<>'' ORDER BY show_key,season`, func(rows *sql.Rows) error {
+		var st season
+		var raw, waits string
+		var look int64
+		err := rows.Scan(&st.show, &st.season, &raw, &look, &waits)
+		st.leads, st.off = listOf[seasonLead](raw), waits == SeasonWaitsRetry && look > ms(now)
 		of = append(of, st)
 		return err
 	}); err != nil {
 		return 0, nil, err
 	}
 	for _, st := range of {
-		off := st.waits == SeasonWaitsRetry && st.lookAt.After(now)
 		for _, l := range st.leads {
 			on, err := s.leadAtWork(ctx, l)
 			if on || err != nil {
 				leads++
 			}
-			if (!on || err != nil) && !off && ended == nil {
+			if (!on || err != nil) && !st.off && ended == nil {
 				ended = &st.seasonKey
 			}
 		}
@@ -264,13 +277,17 @@ func (t *Seasons) look(ctx context.Context, season seasonKey, may string) (done 
 		t.paused = time.Time{}
 	}
 	f.paused, f.sources = t.paused, t.Sources == nil || t.Sources()
-	// failed is told of beside what is written.
+	// failed is told of beside what is written, unless the season changed.
 	write := func(at time.Time, waits string, failed error) (bool, error) {
 		st.lookAt, st.waits = at, waits
-		err := s.WithLeaderTx(ctx, func(tx *sql.Tx) error {
-			_, err := s.WithTx(tx).writeSeason(ctx, st)
+		same := false
+		err := s.WithLeaderTx(ctx, func(tx *sql.Tx) (err error) {
+			same, err = s.WithTx(tx).writeSeason(ctx, st)
 			return err
 		})
+		if err == nil && !same {
+			failed = nil
+		}
 		return err == nil, errors.Join(failed, err)
 	}
 	step := nextStep(f)
@@ -291,7 +308,12 @@ func (t *Seasons) look(ctx context.Context, season seasonKey, may string) (done 
 	}
 	switch step.do {
 	case stepBind:
-		got, failed := t.Bind(ctx, show.id, step.content, step.keeps)
+		if st.over {
+			// First what the leads that are over said: the reading takes long, and
+			// what comes of it counts only if nothing changed meanwhile.
+			return write(f.now, "", nil)
+		}
+		got, failed := t.Bind(ctx, show.id, SeasonSeen{st.season, st.marks}, step.content, step.keeps)
 		if ctx.Err() != nil {
 			return false, ctx.Err()
 		}

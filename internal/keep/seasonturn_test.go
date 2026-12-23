@@ -175,3 +175,28 @@ func TestSeasonTurnPrune(t *testing.T) {
 		t.Error("still there")
 	}
 }
+
+// When a new list has the readings of the seasons start over: once a number is
+// another episode's, or an episode has another number, also in the order of the
+// same provider.
+func TestListRenumbers(t *testing.T) {
+	was := memberRow{key: sxe(1, 1), id: "tvdb:1", season: 1, episode: 1}
+	for _, tc := range []struct {
+		name string
+		by   core.MetadataSourceID
+		now  memberRow
+		want bool
+	}{
+		{"another date", core.MetadataTVDB, memberRow{key: was.key, id: was.id, season: 1, episode: 1, airsAt: 7}, false},
+		{"a new one", core.MetadataTVDB, memberRow{key: sxe(1, 2), id: "tvdb:2", season: 1, episode: 2}, false},
+		{"another provider", core.MetadataTMDB, was, true},
+		{"another episode", core.MetadataTVDB, memberRow{key: was.key, id: "tvdb:9", season: 1, episode: 1}, true},
+		{"another number", core.MetadataTVDB, memberRow{key: was.key, id: was.id, season: 1, episode: 4}, true},
+		{"another season", core.MetadataTVDB, memberRow{key: was.key, id: was.id, season: 2, episode: 1}, true},
+	} {
+		p := showPlan{by: tc.by, rows: []memberRow{tc.now}}
+		if got := p.renumbers(showRow{by: core.MetadataTVDB}, map[core.RatingKey]memberRow{was.key: was}); got != tc.want {
+			t.Errorf("%s: %t", tc.name, got)
+		}
+	}
+}

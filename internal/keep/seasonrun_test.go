@@ -159,7 +159,7 @@ func (h *household) tieIn(ctx context.Context, s *Store, keep int64, content str
 		s.Bind(ctx, Binding{KeepID: keep, KeepRevision: k.Revision, TitleKey: k.TitleKey, Revision: b.Revision, HoldID: hold.ID, BoundBy: BoundByAdd, FilePath: "f", BoundAt: h.clock.db}))
 }
 
-func (h *household) bind(ctx context.Context, _ int64, content string, keeps []int64) (map[int64]Filled, error) {
+func (h *household) bind(ctx context.Context, _ int64, _ SeasonSeen, content string, keeps []int64) (map[int64]Filled, error) {
 	h.reads = append(h.reads, h.names[content])
 	out := map[int64]Filled{}
 	return out, h.s.WithLeaderTx(ctx, func(tx *sql.Tx) error {
@@ -754,6 +754,69 @@ func TestSeasonsNoSource(t *testing.T) {
 	h.want("one", 1, []string{"p1.1"}, 1, 0)
 }
 
+// A new term asks again whether there is a source for what had none at all.
+func TestSeasonsSourceMeanwhile(t *testing.T) {
+	h := newHousehold(t)
+	h.answer = core.SourceUnused
+	k := h.keep(1, 3)
+	h.days(3, k)
+	if len(h.searches) != 1 || h.waits(1, 1) != SeasonWaitsNoSource {
+		t.Fatalf("%d searches, waits for %q", len(h.searches), h.waits(1, 1))
+	}
+	h.answer = core.SourceAnswered
+	h.term()
+	h.work()
+	h.want("then", 2, []string{"p1.1"}, 1, 0)
+}
+
+// Nine leads brought nothing: with five places free one more is made, not five.
+func TestSeasonsLastLead(t *testing.T) {
+	h := newHousehold(t)
+	h.offers = func(e core.ListedEpisode) string { return fmt.Sprintf("e%d:1", e.Episode) }
+	h.keep(1, 9)
+	for h.waits(1, 1) != SeasonWaitsLead {
+		if !turned(h.seasons.Next(t.Context())) {
+			t.Fatal("no turn")
+		}
+	}
+	must(h.db.ExecContext(t.Context(), `UPDATE keep_seasons SET misses=9`))
+	for turned(h.seasons.Next(t.Context())) {
+	}
+	if n := len(must(h.s.DueJobs(t.Context(), 9))); n != 1 {
+		t.Errorf("%d leads", n)
+	}
+}
+
+// A person's press, and what follows a press, has the season of the episode
+// looked at again, and no other.
+func TestSeasonsPressed(t *testing.T) {
+	for name, press := range map[string]func(*household, core.RatingKey){
+		"keep": func(h *household, key core.RatingKey) { must(wishes(h.s).Keep(h.t.Context(), owner2, key)) },
+		"search": func(h *household, key core.RatingKey) {
+			must(wishes(h.s).Act(h.t.Context(), owner2, key, ActionSearch))
+		},
+		"a lead taken over": func(h *household, key core.RatingKey) {
+			k := h.of(1, 1, 2)
+			check(h.t, h.s.WithLeaderTx(h.t.Context(), func(tx *sql.Tx) error {
+				_, err := h.s.WithTx(tx).startSeasonJob(h.t.Context(), tx, must(h.s.WithTx(tx).Find(h.t.Context(), core.ShowKey(1), ScopeShow, AutoSlot)).ID, must(h.s.WithTx(tx).Vacancies(h.t.Context(), []int64{k.ID}))[k.ID], offered)
+				return err
+			}))
+			must(wishes(h.s).Keep(h.t.Context(), owner2, key))
+		},
+	} {
+		h := newHousehold(t)
+		h.keep(1, 3, 3)
+		marks := func(season int) int64 {
+			return must(h.s.readSeason(t.Context(), seasonKey{core.ShowKey(1), season})).marks
+		}
+		one, two := marks(1), marks(2)
+		press(h, core.EpisodeKey(1, 1, 2))
+		if marks(1) == one || marks(2) != two {
+			t.Errorf("%s: %d, was %d; the other %d, was %d", name, marks(1), one, marks(2), two)
+		}
+	}
+}
+
 // A season is searched for the episodes for which that can be done.
 func TestSeasonsSearchable(t *testing.T) {
 	h := newHousehold(t)
@@ -893,7 +956,12 @@ func TestSeasonsThaw(t *testing.T) {
 	full = false
 	h.work()
 	h.want("frozen", 1, []string{"p1.1"}, 0, 3)
-	must(h.db.ExecContext(t.Context(), `DELETE FROM keep_account_freezes`))
+	woken := 0
+	defer h.s.OnChange(func(context.Context) { woken++ })()
+	check(t, Service{Store: h.s}.ConfirmAccountLoss(t.Context(), Principal{ID: 1, Owner: true}, "a", setOf(t, h.s, "a")))
+	if woken != 1 {
+		t.Errorf("woken %d times", woken)
+	}
 	h.work()
 	h.want("thawed", 1, []string{"p1.1", "p1.1"}, 1, 0)
 }
@@ -915,7 +983,7 @@ func TestSeasonsAddsOff(t *testing.T) {
 	}
 	h.adds = true
 	h.work()
-	h.want("on", 1, []string{"e4"}, 1, 0)
+	h.want("on", 1, []string{"p1.1"}, 1, 0)
 }
 
 // While an older server is there nothing is done, and what is due stays so.
@@ -946,6 +1014,7 @@ func TestSeasonsPersonBetween(t *testing.T) {
 			t.Fatal("no lead")
 		}
 	}
+	must(h.db.ExecContext(t.Context(), `UPDATE keep_jobs SET adds=1`)) // it has sent
 	for n := 1; n <= 2; n++ {
 		must(wishes(h.s).Keep(t.Context(), owner2, core.EpisodeKey(1, 1, n)))
 	}
@@ -959,9 +1028,9 @@ func TestSeasonsPersonBetween(t *testing.T) {
 			t.Errorf("episode %d has %+v", n, j)
 		}
 	}
-	// The first ends badly for the person. What the lead sent is not sent for the
+	// The first ends badly for the person, after a send. What the lead sent is not sent for the
 	// others for a week, for nobody can tell what became of it.
-	must(h.db.ExecContext(t.Context(), `UPDATE keep_jobs SET status='failed',outcome='no-release',adds=1`))
+	must(h.db.ExecContext(t.Context(), `UPDATE keep_jobs SET status='failed',outcome='no-release'`))
 	h.days(6, k)
 	if len(h.sent) != 0 {
 		t.Errorf("sent again: %v", h.sent)

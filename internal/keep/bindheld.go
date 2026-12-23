@@ -73,6 +73,13 @@ const (
 	FilledUseless Filled = "useless" // the torrent is dead, has one episode only, or numbers the show as it was before: for nobody, and for good
 )
 
+// SeasonSeen is a season of a show as a look saw it: what was decided by it holds
+// only while its marks (keep_seasons) are the same. The zero value asks nothing.
+type SeasonSeen struct {
+	Season int
+	Marks  int64
+}
+
 // BindMost is how many titles are bound at once.
 const BindMost = 64
 
@@ -81,13 +88,13 @@ const BindMost = 64
 // the show and one word to whoever listens. A title that is not as its vacancy
 // says any more, that is not wanted or not allowed, or that the show does nothing
 // for by itself (filledBy), is left out. ErrStale: the torrent is not held as it
-// was read. check is asked before anything is written.
-func (s *Store) BindHeld(ctx context.Context, show int64, content string, fills []Fill, check func() error) (bound []int64, err error) {
+// was read, or the season not as it was seen. check is asked before anything is written.
+func (s *Store) BindHeld(ctx context.Context, show int64, seen SeasonSeen, content string, fills []Fill, check func() error) (bound []int64, err error) {
 	if len(fills) > BindMost {
 		return nil, errTooMany
 	}
 	err = s.WithLeaderTx(ctx, func(tx *sql.Tx) (err error) {
-		bound, err = s.WithTx(tx).bindPage(ctx, show, content, fills, check)
+		bound, err = s.WithTx(tx).bindPage(ctx, show, seen, content, fills, check)
 		return err
 	})
 	if err != nil {
@@ -101,7 +108,7 @@ var errTooMany = fmt.Errorf("keep: more than %d titles to bind at once", BindMos
 // bindPage locks the show, so that no edit and no stop of it comes in between,
 // and then as Publish does. No title of the page has a job to lock: one that got
 // one since is no vacancy, and none can come while the titles are locked.
-func (s *Store) bindPage(ctx context.Context, show int64, content string, page []Fill, check func() error) ([]int64, error) {
+func (s *Store) bindPage(ctx context.Context, show int64, seen SeasonSeen, content string, page []Fill, check func() error) ([]int64, error) {
 	page = slices.Clone(page)
 	slices.SortFunc(page, func(a, b Fill) int { return cmp.Compare(a.KeepID, b.KeepID) })
 	var ids []int64
@@ -145,6 +152,11 @@ func (s *Store) bindPage(ctx context.Context, show int64, content string, page [
 	}
 	if err := s.lockHoldRoutes(ctx, h.ID); err != nil {
 		return nil, err
+	}
+	if seen.Season != 0 {
+		if same, err := s.sameSeason(ctx, seasonKey{sh.key, seen.Season}, seen.Marks); err != nil || !same {
+			return nil, cmp.Or(err, ErrStale)
+		}
 	}
 	// Whatever could be waited for is locked: what is asked now stays so.
 	its, err := s.filledBy(ctx, sh, ids)
