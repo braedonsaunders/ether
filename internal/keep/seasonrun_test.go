@@ -501,6 +501,70 @@ func TestSeasonsManyShows(t *testing.T) {
 	}
 }
 
+// A new source has the seasons searched again that found nothing often enough, or
+// could ask nobody.
+func TestSeasonsNewSource(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		answer core.SourceAnswer
+		waits  string
+	}{{"nothing found", core.SourceAnswered, SeasonWaitsRelease}, {"nobody to ask", core.SourceRefused, SeasonWaitsNoSource}} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHousehold(t)
+			found := h.offers
+			h.offers, h.answer = func(core.ListedEpisode) string { return "" }, tc.answer
+			k := h.keep(1, 3)
+			if tc.waits == SeasonWaitsRelease {
+				h.days(60, k)
+			} else {
+				h.work()
+			}
+			n := len(h.searches)
+			if h.waits(1, 1) != tc.waits || n == 0 {
+				t.Fatalf("waits for %q after %d searches", h.waits(1, 1), n)
+			}
+			h.clock.db = h.clock.db.Add(seasonPace)
+			h.clock.t = h.clock.db
+			h.work()
+			if len(h.searches) != n {
+				t.Fatalf("%d more searches without a new source", len(h.searches)-n)
+			}
+			h.offers, h.answer = found, core.SourceAnswered
+			h.seasons.SourceAdded()
+			h.work()
+			if len(h.searches) != n+1 || h.missing() != 0 {
+				t.Errorf("%d more searches, %d missing, waits for %q", len(h.searches)-n, h.missing(), h.waits(1, 1))
+			}
+		})
+	}
+}
+
+// With 250 shows that want something the job of a film that is pressed comes
+// before theirs.
+func TestSeasonsFilmFirst(t *testing.T) {
+	h := newHousehold(t)
+	h.offers = func(e core.ListedEpisode) string {
+		return fmt.Sprintf("e%d.%d:1", e.Key.Parent().Parent().TMDB(), e.Episode)
+	}
+	for n := int64(1); n <= 250; n++ {
+		h.keep(n, 6)
+	}
+	for did := true; did; {
+		var err error
+		did, _, err = h.seasons.Next(t.Context())
+		check(t, err)
+	}
+	if n := len(must(h.s.DueJobs(t.Context(), 100))); n != seasonLeads {
+		t.Fatalf("%d leads", n)
+	}
+	h.clock.db = h.clock.db.Add(time.Second)
+	h.clock.t = h.clock.db
+	must(wishes(h.s).Keep(t.Context(), owner2, core.MovieKey(7)))
+	if j := must(h.s.DueJobs(t.Context(), 1)); len(j) != 1 || j[0].TitleKey != core.MovieKey(7) {
+		t.Errorf("first %+v", j)
+	}
+}
+
 // Singles of one season do not take every lead while others wait.
 func TestSeasonsShareLeads(t *testing.T) {
 	h := newHousehold(t)
