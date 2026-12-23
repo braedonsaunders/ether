@@ -143,16 +143,55 @@ func severalEpisodes(name string) bool {
 	return info.FullSeason || max(len(info.Episodes), len(info.AbsoluteEpisodes)) != 1
 }
 
-// heldCopy is t's copy in the torrent r. Keep's records name the items. They
-// are asked for by their ids, one after the other, until one has the title's
-// file selected; an account that names an item's torrent only in its list is
-// not asked. The error says that an item could not be read and no other one
-// serves, so nobody can tell whether r does.
+// heldCopy is t's copy in the torrent r. The error says that an item could not
+// be read and no other one serves, so nobody can tell whether r does.
 func (p *pass) heldCopy(ctx context.Context, t *core.Title, r core.Release, now time.Time) (decision, bool, error) {
+	var d decision
+	var files []debrid.KeepFile
+	unread := p.heldItems(ctx, r, func(it heldItem) func() bool {
+		found, ok := it.fileFor(t, r, now, p.marked)
+		if !ok {
+			return nil
+		}
+		return func() bool {
+			d, files = found, it.files
+			return true
+		}
+	})
+	if len(d.routes) == 0 {
+		return decision{}, false, unread
+	}
+	err := p.describe(ctx, &d, r, files, now)
+	if errors.Is(err, vault.ErrDead) || errors.Is(err, vault.ErrPayloadMissing) {
+		return decision{}, false, nil
+	}
+	if err != nil {
+		return decision{}, false, err
+	}
+	d.uncached = true
+	d.result = runner.Result{Verdict: runner.Matched, Attempts: []keep.Attempt{{ReleaseID: r.ID, Outcome: "matched", Content: r.TorrentInfoHash()}}}
+	return d, true, nil
+}
+
+// heldItem is an item of a torrent Keep holds, with its files as its account
+// lists them now.
+type heldItem struct {
+	on    debrid.KeepInventory
+	id    string
+	files []debrid.KeepFile
+}
+
+// heldItems reads the items of the torrent r that Keep's records name, by their
+// ids, one after the other and each once, until enough is taken; an account that
+// names an item's torrent only in its list is not asked. try says what it would
+// take from an item, nil for nothing. That is taken if no removal of the item
+// has begun, and says whether it is enough. The error says that an item could
+// not be read.
+func (p *pass) heldItems(ctx context.Context, r core.Release, try func(heldItem) (take func() (enough bool))) error {
 	hash := r.TorrentInfoHash()
 	ids, err := p.Store.HeldItems(ctx, []string{hash})
 	if err != nil {
-		return decision{}, false, err
+		return err
 	}
 	var unread error
 	look := probes{prefix: sha256.New()}
@@ -164,7 +203,7 @@ func (p *pass) heldCopy(ctx context.Context, t *core.Title, r core.Release, now 
 		for _, id := range ids[a.Fingerprint][hash] {
 			files, err := p.files(ctx, a, hash, id, &look)
 			if look.exhausted {
-				return decision{}, false, debrid.ErrKeepRequestsSpent
+				return debrid.ErrKeepRequestsSpent
 			}
 			if errors.Is(err, debrid.ErrGone) || errors.Is(err, debrid.ErrFilesIncomplete) {
 				continue
@@ -173,31 +212,26 @@ func (p *pass) heldCopy(ctx context.Context, t *core.Title, r core.Release, now 
 				unread = errors.Join(unread, err)
 				continue
 			}
-			var d decision
-			if !d.addItem(t, r, a, id, files, now, p.marked) || !namesEpisode(d.binding.FilePath, r.Name, t.Season, t.Episode) {
+			take := try(heldItem{a, id, files})
+			if take == nil {
 				continue
 			}
 			started, err := p.RemovalStarted(ctx, a.CredentialFP, id, hash)
 			if err != nil {
 				unread = errors.Join(unread, err)
-				continue
+			} else if !started && take() {
+				return unread
 			}
-			if started {
-				continue
-			}
-			err = p.describe(ctx, &d, r, files, now)
-			if errors.Is(err, vault.ErrDead) || errors.Is(err, vault.ErrPayloadMissing) {
-				return decision{}, false, nil
-			}
-			if err != nil {
-				return decision{}, false, err
-			}
-			d.uncached = true
-			d.result = runner.Result{Verdict: runner.Matched, Attempts: []keep.Attempt{{ReleaseID: r.ID, Outcome: "matched", Content: hash}}}
-			return d, true, nil
 		}
 	}
-	return decision{}, false, unread
+	return unread
+}
+
+// fileFor is the file of the item for t, by the file choice for t's row r of the
+// torrent and only if the file's own name proves the episode.
+func (it heldItem) fileFor(t *core.Title, r core.Release, now time.Time, marked keep.Marked) (d decision, ok bool) {
+	ok = d.addItem(t, r, it.on, it.id, it.files, now, marked) && namesEpisode(d.binding.FilePath, r.Name, t.Season, t.Episode)
+	return d, ok
 }
 
 var (

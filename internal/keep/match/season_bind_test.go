@@ -1,0 +1,200 @@
+package match
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"slices"
+	"testing"
+
+	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/debrid"
+	"github.com/braedonsaunders/ether/internal/keep"
+)
+
+// holds has the second episode hold the pack, and forgets what that took.
+func (w *seasonShow) holds() {
+	w.Helper()
+	if j := w.run(w.NewPass(), w.give(2, fixtureHash)); j.Status != keep.JobDone {
+		w.Fatalf("lead %+v", j)
+	}
+	clear(w.asked)
+	w.lists = 0
+}
+
+func (w *seasonShow) bindAll(episodes int) (map[int]Filled, error) {
+	w.Helper()
+	var ids []int64
+	for ep := 1; ep <= episodes; ep++ {
+		ids = append(ids, w.of(ep).ID)
+	}
+	got, err := w.BindEpisodes(w.Context(), w.show.ID, fixtureHash, ids)
+	out := map[int]Filled{}
+	for i, id := range ids {
+		out[i+1] = got[id]
+	}
+	return out, err
+}
+
+func count(got map[int]Filled, want Filled) (n int) {
+	for _, f := range got {
+		if f == want {
+			n++
+		}
+	}
+	return n
+}
+
+// A pack fills every episode with its own file, and its files are read once.
+func TestBindEpisodes(t *testing.T) {
+	for _, episodes := range []int{24, 70} {
+		t.Run(fmt.Sprint(episodes), func(t *testing.T) {
+			w := newSeasonShow(t, episodes, episodes)
+			w.holds()
+			got, err := w.bindAll(episodes)
+			if err != nil || count(got, FilledBound) != episodes-1 || got[2] != FilledSkipped {
+				t.Fatal(got, err)
+			}
+			if w.asked["one"] != 1 || w.lists != 0 {
+				t.Errorf("%d requests, %d lists", w.asked["one"], w.lists)
+			}
+			for ep := 1; ep <= episodes; ep++ {
+				if b := must(w.Store.Bindings(t.Context(), w.of(ep).ID))[0]; b.FilePath != epFile(ep) || b.HoldID == 0 {
+					t.Fatalf("episode %d: %+v", ep, b)
+				}
+			}
+			if n := w.ready(); n != episodes {
+				t.Errorf("%d ready", n)
+			}
+		})
+	}
+}
+
+// What an episode is told when it does not get a file, and why the others do.
+func TestBindEpisodesEach(t *testing.T) {
+	unread := func(err error) func(*seasonShow) {
+		return func(w *seasonShow) {
+			w.account = w.has("one", func(context.Context) ([]debrid.KeepFile, error) { return nil, err })
+		}
+	}
+	for _, tc := range []struct {
+		name  string
+		setup func(w *seasonShow)
+		want  map[int]Filled // the rest is bound
+		all   Filled         // or nothing is, for this reason
+	}{
+		{name: "all"},
+		{name: "one is not in it", setup: func(w *seasonShow) { w.files = slices.Delete(w.files, 3, 4) }, want: map[int]Filled{4: FilledAbsent}},
+		{name: "one not selected", setup: func(w *seasonShow) { w.files[3].Selected = false }, want: map[int]Filled{4: FilledAbsent}},
+		{name: "another show's in its place", setup: func(w *seasonShow) { w.files[3] = file("Harbour.Lights.S01E04.mkv") }, want: map[int]Filled{4: FilledAbsent}},
+		{name: "two shows in it", setup: func(w *seasonShow) {
+			for ep := 1; ep <= 6; ep++ {
+				w.files = append(w.files, file(fmt.Sprintf("Harbour.Lights.S01E%02d.mkv", ep+6)))
+			}
+		}},
+		{name: "a name that does not say it", setup: func(w *seasonShow) { w.files[3] = file("04. Fourth.mkv") }, want: map[int]Filled{4: FilledAbsent}},
+		{name: "refused for one by its rules", setup: func(w *seasonShow) {
+			rank := w.RankHeld
+			w.RankHeld = func(ctx context.Context, title *core.Title, profile string, held []core.Release) ([]core.Release, error) {
+				if title.Episode == 4 {
+					return nil, nil
+				}
+				return rank(ctx, title, profile, held)
+			}
+		}, want: map[int]Filled{4: FilledSkipped}},
+		{name: "a fact not stored for one", setup: func(w *seasonShow) {
+			rank := w.RankHeld
+			w.RankHeld = func(ctx context.Context, title *core.Title, profile string, held []core.Release) ([]core.Release, error) {
+				if title.Episode == 4 {
+					return nil, core.ErrSourceUnavailable
+				}
+				return rank(ctx, title, profile, held)
+			}
+		}, want: map[int]Filled{4: FilledUnclear}},
+		{name: "one has a job", setup: func(w *seasonShow) { w.give(4, rankedHash(3)) }, want: map[int]Filled{4: FilledSkipped}},
+		{name: "one is picked while the files are read", setup: func(w *seasonShow) {
+			w.account = w.has("one", func(ctx context.Context) ([]debrid.KeepFile, error) {
+				must(w.Store.AddJob(ctx, keep.Job{KeepID: w.of(4).ID, Kind: keep.JobRetry, Reason: keep.ReasonPicked, ResumeRelease: pickOf(packFor(4, rankedHash(3))).encode()}))
+				return w.files, nil
+			})
+		}, want: map[int]Filled{4: FilledSkipped}},
+		{name: "the account does not answer", setup: unread(core.ErrWaitingForSlot), all: FilledUnclear},
+		{name: "gone from the account", setup: unread(debrid.ErrGone), all: FilledUnclear},
+		{name: "being removed", setup: func(w *seasonShow) {
+			w.RemovalStarted = func(context.Context, string, string, string) (bool, error) { return true, nil }
+		}, all: FilledUnclear},
+		{name: "not held any more", setup: func(w *seasonShow) {
+			must(dbOf(w.Store).ExecContext(w.Context(), `UPDATE keep_routes SET status='gone'`))
+		}, all: FilledUnclear},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newSeasonShow(t, 6, 6)
+			w.holds()
+			if tc.setup != nil {
+				tc.setup(w)
+			}
+			got, err := w.bindAll(6)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for ep := 1; ep <= 6; ep++ {
+				want := FilledBound
+				if f, ok := tc.want[ep]; ok {
+					want = f
+				}
+				if tc.all != "" {
+					want = tc.all
+				}
+				if ep == 2 {
+					want = FilledSkipped // it holds it
+				}
+				if got[ep] != want {
+					t.Errorf("episode %d: %q, want %q", ep, got[ep], want)
+				}
+				if bound := must(w.Store.Bindings(t.Context(), w.of(ep).ID))[0].HoldID != 0; bound != (want == FilledBound || ep == 2) {
+					t.Errorf("episode %d: bound %t", ep, bound)
+				}
+			}
+			if n := w.asked["one"]; n > 1 {
+				t.Errorf("%d requests", n)
+			}
+		})
+	}
+}
+
+// An episode the first account's item lacks is taken from the second's.
+func TestBindEpisodesOnTwoAccounts(t *testing.T) {
+	w := newSeasonShow(t, 6, 6)
+	second := w.has("two", func(context.Context) ([]debrid.KeepFile, error) { return w.files, nil })
+	second.Items = w.account.Items
+	w.more = []debrid.KeepInventory{second}
+	w.holds()
+	w.account = w.has("one", func(context.Context) ([]debrid.KeepFile, error) { return w.files[:4], nil })
+	got, err := w.bindAll(6)
+	if err != nil || count(got, FilledBound) != 5 || w.asked["one"] != 1 || w.asked["two"] != 1 {
+		t.Fatal(got, err, w.asked)
+	}
+	if n := w.ready(); n != 6 {
+		t.Errorf("%d ready", n)
+	}
+}
+
+// A failed commit binds nothing and says so; the next call binds all.
+func TestBindEpisodesCut(t *testing.T) {
+	w := newSeasonShow(t, 6, 6)
+	w.holds()
+	cut := errors.New("cut")
+	remove := w.Store.OnEvidenceTx(func(context.Context, *sql.Tx, []string) error { return cut })
+	got, err := w.bindAll(6)
+	remove()
+	if !errors.Is(err, cut) || count(got, FilledUnclear) != 5 {
+		t.Fatal(got, err)
+	}
+	if n := w.ready(); n != 1 {
+		t.Fatalf("%d ready", n)
+	}
+	if got, err = w.bindAll(6); err != nil || count(got, FilledBound) != 5 {
+		t.Fatal(got, err)
+	}
+}

@@ -387,7 +387,8 @@ func (s *Store) bindLocked(ctx context.Context, k Keep, b Binding, former int64,
 	return s.replaceChoice(ctx, b, former, parked)
 }
 
-func (s *Store) replaceChoice(ctx context.Context, b Binding, former int64, parked []int64) error {
+// setChoice writes the choice alone. With ErrStale it wrote nothing.
+func (s *Store) setChoice(ctx context.Context, b Binding, former int64) error {
 	var crc any
 	if b.proof != nil {
 		crc = b.proof.crc
@@ -436,7 +437,11 @@ func (s *Store) replaceChoice(ctx context.Context, b Binding, former int64, park
 			set += `ever_held=1,`
 		}
 	}
-	if err := changed(s.db.ExecContext(ctx, `UPDATE keep_bindings SET hold_id=NULLIF(?,0),release_id=?,payload_crc=?,file_path=?,file_size=?,bound_by=?,bound_at=?,`+set+`revision=revision+1 WHERE keep_id=? AND title_key=? AND revision=?`, append(args, b.KeepID, b.TitleKey, b.Revision)...)); err != nil {
+	return changed(s.db.ExecContext(ctx, `UPDATE keep_bindings SET hold_id=NULLIF(?,0),release_id=?,payload_crc=?,file_path=?,file_size=?,bound_by=?,bound_at=?,`+set+`revision=revision+1 WHERE keep_id=? AND title_key=? AND revision=?`, append(args, b.KeepID, b.TitleKey, b.Revision)...))
+}
+
+func (s *Store) replaceChoice(ctx context.Context, b Binding, former int64, parked []int64) error {
+	if err := s.setChoice(ctx, b, former); err != nil {
 		return err
 	}
 	if err := s.evidence(ctx, s.db, EvidenceKeep(b.KeepID)); err != nil {
