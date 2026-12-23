@@ -273,7 +273,12 @@ func (s *Store) Publish(ctx context.Context, j Job, h Hold, r Route, b Binding) 
 				refused = ErrStale
 			} else if err != nil {
 				return err
-			} else if err := st.record(ctx, at, HistoryEvent{Title: job.TitleKey, Event: EventTied, Detail: HistoryDetail{Reason: string(b.BoundBy)}, Name: h.Name, Size: h.Size, Account: r.ProviderID}); err != nil {
+			}
+			tied := HistoryEvent{Title: job.TitleKey, Event: EventTied, Detail: HistoryDetail{Reason: string(b.BoundBy)}, Name: h.Name, Size: h.Size, Account: r.ProviderID}
+			if r.ProviderID == UsenetProvider {
+				tied.Account, tied.Service = "", UsenetProtocol
+			}
+			if err := st.record(ctx, at, tied); err != nil {
 				return err
 			}
 		}
@@ -312,7 +317,7 @@ func (s *Store) publishLocked(ctx context.Context, former int64, h Hold, r Route
 
 // lockLive locks the live descriptor with key, if there is one, and
 // reports whether it exists and is private. ErrStale: it is not what one of bs
-// was proven by.
+// was proven by. It notes the checksum of each file of an NZB that is proven.
 func (s *Store) lockLive(ctx context.Context, h Hold, bs ...Binding) (live, private bool, err error) {
 	var crc int64
 	var kind string
@@ -324,8 +329,15 @@ func (s *Store) lockLive(ctx context.Context, h Hold, bs ...Binding) (live, priv
 		return false, false, err
 	}
 	for _, b := range bs {
-		if p := b.proof; p != nil && (kind != core.ProtocolTorrent || h.Protocol != kind || h.VaultKey != string(vault.TorrentKey(h.ContentKey)) || p.key != h.VaultKey || p.path != b.FilePath || p.size != b.FileSize || p.crc != crc) {
+		if p := b.proof; p != nil && (cmp.Or(h.Protocol, UsenetProtocol) != kind || h.VaultKey != h.vaultKey() || p.key != h.VaultKey || p.path != b.FilePath || p.size != b.FileSize || p.crc != crc) {
 			return false, false, ErrStale
+		}
+	}
+	for _, b := range bs {
+		if p := b.proof; p != nil && p.nzb {
+			if err := changed(s.db.ExecContext(ctx, `UPDATE vault_members SET file_sum=? WHERE key=? AND member=? AND size=?`, p.sum, h.VaultKey, p.member, p.size)); err != nil {
+				return false, false, err
+			}
 		}
 	}
 	return true, privacy == 1, nil
@@ -400,7 +412,7 @@ func (s *Store) bindLocked(ctx context.Context, k Keep, b Binding, former int64,
 func (s *Store) setChoice(ctx context.Context, b Binding, former int64) error {
 	var crc any
 	if b.proof != nil {
-		crc = b.proof.crc
+		crc = b.proof.stored()
 	}
 	stories, err := s.applied(ctx, "keep", renumberStep)
 	if err != nil {

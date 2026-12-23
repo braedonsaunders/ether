@@ -396,7 +396,15 @@ func (v *library) put(ctx context.Context, p PutRequest, enforceCap bool) (_ Key
 				for _, f := range r.Torrent.Files {
 					m = append(m, Member{Name: f.Path, Size: f.Size, Season: f.Season, Episode: f.Episode})
 				}
-				if e = members(ctx, tx, k, m); e != nil {
+				if e = members(ctx, tx, k, m, nil); e != nil {
+					return e
+				}
+			}
+			if r.NZB != nil && r.Layout == nil {
+				// What stands there describes the files of a record that is
+				// gone or could not be read. With a password added it is the
+				// old record, and stays.
+				if _, e = tx.ExecContext(ctx, `UPDATE vault_members SET file_sum=NULL WHERE key=? AND file_sum IS NOT NULL`, k); e != nil {
 					return e
 				}
 			}
@@ -892,7 +900,9 @@ func (v *library) retainedIDRows() string {
 	return pinRows
 }
 
-func members(ctx context.Context, tx *sql.Tx, k Key, m []Member) error {
+// members writes the files of a layout. sums are the checksums (FileSum) of
+// the needed ones, by position.
+func members(ctx context.Context, tx *sql.Tx, k Key, m []Member, sums map[int]int64) error {
 	if _, e := tx.ExecContext(ctx, "DELETE FROM vault_members WHERE key=?", k); e != nil {
 		return e
 	}
@@ -910,7 +920,11 @@ func members(ctx context.Context, tx *sql.Tx, k Key, m []Member) error {
 		if primary.Episode == 0 && len(episodes) > 0 {
 			primary = episodes[0]
 		}
-		_, e := tx.ExecContext(ctx, "INSERT INTO vault_members(key,member,season,episode,size) VALUES(?,?,?,?,?)", k, i, primary.Season, primary.Episode, f.Size)
+		var sum any
+		if s, ok := sums[i]; ok {
+			sum = s
+		}
+		_, e := tx.ExecContext(ctx, "INSERT INTO vault_members(key,member,season,episode,size,file_sum) VALUES(?,?,?,?,?,?)", k, i, primary.Season, primary.Episode, f.Size, sum)
 		if e != nil {
 			return e
 		}
@@ -949,7 +963,13 @@ func (v *library) SetLayout(ctx context.Context, k Key, l Layout) error {
 		}
 	}
 	l.FirstArticles = first
+	var needed []string
 	err := v.write(ctx, func(tx *sql.Tx) error {
+		// Whoever binds a file holds this row too: a title is either seen
+		// here, or finds the new record.
+		if _, e := tx.ExecContext(ctx, `SELECT 1 FROM vault_releases WHERE key=?`+store.ForUpdate(store.DialectOf(v.DB)), k); e != nil {
+			return e
+		}
 		loc, e := v.loc(ctx, tx, k)
 		if e != nil {
 			return e
@@ -962,7 +982,19 @@ func (v *library) SetLayout(ctx context.Context, k Key, l Layout) error {
 		if e != nil {
 			return e
 		}
+		if v.NeededFiles != nil && r.NZB != nil {
+			if needed, e = v.NeededFiles(ctx, tx, k); e != nil {
+				return e
+			}
+			l.keep(r.Layout, needed)
+		}
 		r.Layout = &l
+		sums := map[int]int64{}
+		for _, name := range needed {
+			if i, sum, ok := FileSum(r, name); ok {
+				sums[i] = sum
+			}
+		}
 		b, e = Encode(r)
 		if e != nil {
 			return e
@@ -975,7 +1007,7 @@ func (v *library) SetLayout(ctx context.Context, k Key, l Layout) error {
 		if e != nil {
 			return e
 		}
-		if e = members(ctx, tx, k, l.Members); e != nil {
+		if e = members(ctx, tx, k, l.Members, sums); e != nil {
 			return e
 		}
 		if err := publishVaultParts(ctx, tx, k, v.partsCatalogue); err != nil {
@@ -986,6 +1018,9 @@ func (v *library) SetLayout(ctx context.Context, k Key, l Layout) error {
 	})
 	if err == nil {
 		v.invalidateSearchProbeCache()
+		if len(needed) > 0 && v.HealthChanged != nil {
+			v.HealthChanged(k)
+		}
 	}
 	return err
 }

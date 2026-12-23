@@ -175,7 +175,7 @@ func (s Sources) BindEpisodes(ctx context.Context, show int64, seen keep.SeasonS
 	if err := ctx.Err(); err != nil || len(fills) == 0 {
 		return out, err
 	}
-	if !keep.VerifyTorrent(ctx, p.Vault, key, files...) || !p.privacyHolds(ctx, record) {
+	if !keep.Verify(ctx, p.Vault, key, files...) || !p.privacyHolds(ctx, record) {
 		return out, nil
 	}
 	bound, err := p.Store.BindHeld(ctx, show, seen, content, fills, record.publicationCheck(p.accounts))

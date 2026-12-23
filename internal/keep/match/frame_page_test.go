@@ -87,27 +87,38 @@ func TestBindingPinAndPayload(t *testing.T) {
 	}
 }
 
+// With Configured only what is stored counts, and a kept file, of a torrent or an
+// NZB, has to be proven. Without it the caller's word does.
 func TestPageEvidenceSources(t *testing.T) {
 	for _, tc := range []struct {
-		name                                 string
-		torrent, configured, remember, ready bool
-		pin                                  string
+		name                                         string
+		torrent, configured, remember, proven, ready bool
+		pin                                          string
 	}{
-		{"legacy torrent", true, false, false, true, ""},
-		{"stored torrent needs proof", true, true, true, false, ""},
-		{"verified rebind", true, true, true, true, "selected"},
-		{"supplied account", false, true, false, true, ""},
-		{"strict mismatch", false, true, true, false, "other"},
-		{"strict match", false, true, true, true, "selected"},
+		{"legacy torrent", true, false, false, false, true, ""},
+		{"stored torrent needs proof", true, true, true, false, false, ""},
+		{"verified rebind", true, true, true, true, true, "selected"},
+		{"the caller's word for an NZB", false, false, false, false, true, ""},
+		{"stored NZB needs proof", false, true, false, false, false, ""},
+		{"supplied account", false, true, false, true, true, ""},
+		{"strict mismatch", false, true, true, true, false, "other"},
+		{"strict match", false, true, true, true, true, "selected"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			db := store.OpenTest(t)
 			s := keep.NewStore(db, nil)
 			ctx := t.Context()
 			k := must(s.Add(ctx, keep.Keep{TitleKey: core.MovieKey(10)}, keep.Reason{Reason: "owner"}))
-			h := keep.Hold{ContentKey: "nzb:abc", VaultKey: "nzb:abc"}
+			v := must(vault.Open(ctx, vault.Options{Dir: t.TempDir(), DB: db}))
+			var key vault.Key
+			var h keep.Hold
 			if tc.torrent {
+				key = must(v.Put(ctx, vault.TorrentRecord(core.Release{InfoHash: fixtureHash, Protocol: core.ProtocolTorrent}, []vault.TorrentFile{{Path: "film", Size: 10}}, nil)))
 				h = keep.Hold{Protocol: core.ProtocolTorrent, ContentKey: fixtureHash, VaultKey: "bt:" + fixtureHash}
+			} else {
+				key = must(v.Put(ctx, vault.PutRequest{Release: core.Release{ID: "selected", IndexerID: "idx"}, NZB: []byte(packNZB)}))
+				check(t, v.SetLayout(ctx, key, vault.Layout{Container: "raw", Members: []vault.Member{{Name: "film", Size: 10, Stored: true, Extents: []vault.Extent{{Size: 10}}}}}))
+				h = keep.Hold{ContentKey: string(key), VaultKey: string(key)}
 			}
 			h = must(s.PutHold(ctx, h))
 			b := must(s.Bindings(ctx, k.ID))[0]
@@ -127,14 +138,12 @@ func TestPageEvidenceSources(t *testing.T) {
 			if tc.pin != "" {
 				must(db.ExecContext(ctx, `INSERT INTO resolver_pins(rating_key,release_id,release_json,pinned_at) VALUES(?,?,'{}',1)`, k.TitleKey, tc.pin))
 			}
-			if tc.name == "verified rebind" {
-				v := must(vault.Open(ctx, vault.Options{Dir: t.TempDir(), DB: db}))
-				key := must(v.Put(ctx, vault.TorrentRecord(core.Release{InfoHash: fixtureHash, Protocol: core.ProtocolTorrent}, []vault.TorrentFile{{Path: "film", Size: 10}}, nil)))
+			if tc.proven {
 				if must(s.Page(ctx, 0, 1, e)).Keeps[0].Rows[0].State.Kind == keep.Ready {
 					t.Fatal("frame alone supplied proof")
 				}
 				b = must(s.Bindings(ctx, k.ID))[0]
-				if !b.VerifyTorrent(ctx, v, key) {
+				if !b.Verify(ctx, v, key) {
 					t.Fatal("missing proof")
 				}
 				b.FileSize++

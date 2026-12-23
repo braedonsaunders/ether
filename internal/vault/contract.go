@@ -418,9 +418,14 @@ type Options struct {
 	// PinnedReleases reads the owner and playback pins for quota eviction.
 	PinnedReleases func(context.Context, *sql.Tx) ([]core.Release, error)
 	// HealthChanged, when set, is called on this node after a record's
-	// stored health changed, or a torrent's record was removed, stored anew or stored
-	// with another payload. It must not block.
+	// stored health changed, a torrent's record was removed, stored anew or stored
+	// with another payload, or an NZB with needed files got another layout. It
+	// must not block.
 	HealthChanged func(Key)
+	// NeededFiles names the files of a stored NZB that a kept title is bound
+	// to. It is asked in the transaction that writes another layout, with the
+	// record's row locked, and must lock nothing itself.
+	NeededFiles func(ctx context.Context, tx *sql.Tx, key Key) ([]string, error)
 }
 
 // Capper changes the payload cap at run time (0 = no limit).

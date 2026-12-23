@@ -1162,7 +1162,9 @@ func (a *App) applyConfig(c config.Config) {
 	a.tmdb.UpdateConfig(c.Catalog)
 	a.llmHealth.SetConfig(c.LLM)
 	a.llm.UpdateConfig(c.LLM)
+	providers := a.fetcher.ProviderSet()
 	a.fetcher.UpdateConfig(c.Usenet)
+	providersChanged := a.fetcher.ProviderSet() != providers
 	a.syncProviderScope()
 	a.sites.ApplyConfig(c)
 	// Plugin sources join the search manager and the resolver in the one
@@ -1177,7 +1179,9 @@ func (a *App) applyConfig(c config.Config) {
 	a.debrid.UpdateConfig(c.Debrid)
 	if accountsChanged {
 		a.keepRunner.AccountsChanged(context.Background())
-		a.keepMirror.MarkAll()
+	}
+	if accountsChanged || providersChanged {
+		a.keepMirror.MarkAll() // the kept list follows it
 	}
 	a.resolver.UpdateConfig(sources)
 	a.keptSources(sources)

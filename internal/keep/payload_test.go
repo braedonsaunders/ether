@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/nzb"
 	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/vault"
 )
@@ -25,6 +26,17 @@ func TestBindingFileProof(t *testing.T) {
 		rec := &vault.Record{Kind: vault.KindTorrent, Key: key, Torrent: &vault.Torrent{InfoHash: hashA, Files: tc.files}}
 		if b.CoveredBy(rec, key) != tc.ok || b.CoveredBy(rec, vault.TorrentKey(hashB)) {
 			t.Error(tc.name)
+		}
+		doc := &nzb.NZB{Files: []*nzb.File{{Segments: []nzb.Segment{{Number: 1, MessageID: "a@a"}}}}}
+		posting := &vault.Record{Kind: vault.KindUsenet, Key: vault.ContentKey(doc), NZB: doc, Layout: &vault.Layout{}}
+		for _, f := range tc.files {
+			posting.Layout.Members = append(posting.Layout.Members, vault.Member{Name: f.Path, Size: f.Size})
+		}
+		if b.CoveredBy(posting, posting.Key) != tc.ok || b.CoveredBy(posting, key) {
+			t.Error("NZB:", tc.name)
+		}
+		if posting.Layout = nil; b.CoveredBy(posting, posting.Key) {
+			t.Error("NZB without a layout:", tc.name)
 		}
 	}
 }

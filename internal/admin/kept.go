@@ -434,8 +434,8 @@ func (h *Handler) keptHistory(ctx context.Context, p keep.Principal, key core.Ra
 			service = e.Service
 			if info, ok := debrid.LookupKind(e.Service); ok {
 				service = info.Label
-			} else if service == "usenet" {
-				service = accounts["usenet"][1]
+			} else if service == keep.UsenetProtocol {
+				service = accounts[keep.UsenetProvider][1]
 			}
 		}
 		for name, v := range map[string]string{"account": e.Account, "accountName": accounts[e.Account][0], "service": service, "result": e.Result, "attempt": e.Attempt} {
@@ -496,7 +496,7 @@ func keptTime(m map[string]any, name string, at time.Time) {
 // keptAccounts are the name and the service of each account, as the Debrid
 // page names them.
 func (h *Handler) keptAccounts() map[string][2]string {
-	accounts := map[string][2]string{"usenet": {"", "Usenet"}}
+	accounts := map[string][2]string{keep.UsenetProvider: {"", "Usenet"}}
 	if h.deps.Config != nil {
 		for _, a := range h.deps.Config.Read().Debrid.Providers {
 			info, _ := debrid.LookupKind(a.Kind)
@@ -761,7 +761,10 @@ func keptRow(row keep.TitleRow, details bool, accounts map[string][2]string) map
 	copies := []any{}
 	for _, id := range slices.Sorted(maps.Keys(latest)) {
 		route, name := latest[id], accounts[id]
-		c := map[string]any{"account": id, "service": name[1], "origin": route.Origin, "status": route.Status}
+		c := map[string]any{"service": name[1], "origin": route.Origin, "status": route.Status}
+		if id != keep.UsenetProvider { // on no account
+			c["account"] = id
+		}
 		if name[0] != "" {
 			c["name"] = name[0]
 		}

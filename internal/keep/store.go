@@ -98,8 +98,8 @@ const (
 
 // Binding is a keep's current hold for its title. A show has none.
 type Binding struct {
-	ReleaseID       string        // the chosen release of this file, even when the content is shared
-	proof           *torrentProof // only supplied by a fresh file check
+	ReleaseID       string      // the chosen release of this file, even when the content is shared
+	proof           *frameProof // only supplied by a fresh file check
 	KeepID          int64
 	TitleKey        core.RatingKey
 	HoldID          int64 // zero while unbound

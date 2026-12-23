@@ -591,7 +591,7 @@ func (p *pass) title(ctx context.Context, key core.RatingKey) (*core.Title, runn
 func (p *pass) verified(ctx context.Context, d *decision) bool {
 	key := vault.Key(d.hold.VaultKey)
 	if d.hold.Protocol == core.ProtocolTorrent {
-		return d.binding.VerifyTorrent(ctx, p.Vault, key) && p.privacyHolds(ctx, *d)
+		return d.binding.Verify(ctx, p.Vault, key) && p.privacyHolds(ctx, *d)
 	}
 	rec, err := p.Vault.Get(ctx, key)
 	return err == nil && rec != nil && rec.Key == key

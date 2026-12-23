@@ -114,7 +114,7 @@ func TestNewCopyOfPack(t *testing.T) {
 				f := episodeFile(e)
 				b := must(w.s.Bindings(ctx, k.ID))[0]
 				check(t, w.s.Bind(ctx, Binding{KeepID: k.ID, KeepRevision: k.Revision, TitleKey: key, Revision: b.Revision, HoldID: h.ID, ReleaseID: "pack",
-					FilePath: f.Path, FileSize: f.Size, BoundBy: BoundByMatch, proof: &torrentProof{h.VaultKey, f.Path, f.Size, 101}}))
+					FilePath: f.Path, FileSize: f.Size, BoundBy: BoundByMatch, proof: &frameProof{key: h.VaultKey, path: f.Path, size: f.Size, crc: 101}}))
 				keeps = append(keeps, k)
 			}
 			m := w.mirror()
@@ -161,8 +161,8 @@ func (w *readyWorld) pack(files ...listedFile) (Hold, []Keep) {
 		k := must(w.s.Add(ctx, Keep{TitleKey: core.EpisodeKey(9, 1, i+1), Profile: "4K"}, owner))
 		b := must(w.s.Bindings(ctx, k.ID))[0]
 		b = Binding{KeepID: k.ID, KeepRevision: k.Revision, TitleKey: k.TitleKey, Revision: b.Revision, HoldID: h.ID, ReleaseID: "pack", FilePath: f.Path, FileSize: f.Size, BoundBy: BoundByMatch}
-		if f.Path != "" && f.Size > 0 { // as VerifyTorrent asks
-			b.proof = &torrentProof{h.VaultKey, f.Path, f.Size, 101}
+		if f.Path != "" && f.Size > 0 { // as Verify asks
+			b.proof = &frameProof{key: h.VaultKey, path: f.Path, size: f.Size, crc: 101}
 		}
 		check(w.t, w.s.Bind(ctx, b))
 		keeps = append(keeps, k)

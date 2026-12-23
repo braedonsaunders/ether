@@ -73,7 +73,7 @@ func TestRewriteKeepsProofs(t *testing.T) {
 						job = leaseJob(t, s, must(s.Store.AddJob(ctx, keep.Job{KeepID: k.ID, Kind: keep.JobAdd})))
 					}
 					b := keep.Binding{FilePath: name(ep), FileSize: 1 << 30, BoundBy: keep.BoundByMatch}
-					if !b.VerifyTorrent(ctx, s.Vault, key) {
+					if !b.Verify(ctx, s.Vault, key) {
 						t.Fatal("record does not cover", ep)
 					}
 					check(t, s.Store.Publish(ctx, job, keep.Hold{ReleaseID: rel.ID, Protocol: core.ProtocolTorrent, ContentKey: hash, VaultKey: string(key)},

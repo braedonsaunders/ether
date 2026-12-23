@@ -98,7 +98,7 @@ func fixture(t *testing.T) (Sources, keep.Job) {
 	db := store.OpenTest(t)
 	s := keep.NewStore(db, nil)
 	testDBs.Store(s, db)
-	v := must(vault.Open(ctx, vault.Options{Dir: t.TempDir(), DB: db}))
+	v := must(vault.Open(ctx, vault.Options{Dir: t.TempDir(), DB: db, Sealer: must(config.Open(t.TempDir())), NeededFiles: s.NZBFiles}))
 	k := must(s.Add(ctx, keep.Keep{TitleKey: episode.Key, Profile: "HD"}, keep.Reason{Reason: "owner", Source: "1"}))
 	j := must(s.AddJob(ctx, keep.Job{KeepID: k.ID, Kind: keep.JobAdd}))
 	return Sources{RemovalStarted: noRemoval, Store: s, Vault: v, Title: func(context.Context, core.RatingKey) (*core.Title, error) { return &episode, nil },

@@ -397,10 +397,20 @@ func (v *library) Holders(ctx context.Context, k Key) ([]string, error) {
 	return a, rows.Err()
 }
 
-// ReadTorrentFrame returns the torrent and the checksum of those very
-// bytes. Use the local frame reader so a missing pack check cannot itself
-// issue another missing-payload event or fetch from a peer.
+// ReadTorrentFrame is ReadRecordFrame of a torrent.
 func ReadTorrentFrame(ctx context.Context, s Store, key Key) (*Record, int64, error) {
+	rec, crc, err := ReadRecordFrame(ctx, s, key)
+	if err == nil && (rec.Kind != KindTorrent || rec.Torrent == nil) {
+		return nil, 0, ErrPayloadMissing
+	}
+	return rec, crc, err
+}
+
+// ReadRecordFrame returns the stored record and the checksum of those very
+// bytes. Use the local frame reader so a missing pack check cannot itself
+// issue another missing-payload event or fetch from a peer. Passwords stay
+// sealed.
+func ReadRecordFrame(ctx context.Context, s Store, key Key) (*Record, int64, error) {
 	r, ok := s.(ReplicaStore)
 	if !ok {
 		return nil, 0, ErrPayloadMissing
@@ -413,7 +423,7 @@ func ReadTorrentFrame(ctx context.Context, s Store, key Key) (*Record, int64, er
 		return nil, 0, ErrPayloadMissing
 	}
 	rec, err := Decode(frame[frameHeader:])
-	if err != nil || rec.Key != key || rec.Kind != KindTorrent || rec.Torrent == nil {
+	if err != nil || rec.Key != key {
 		return nil, 0, ErrPayloadMissing
 	}
 	return rec, int64(binary.LittleEndian.Uint32(frame[8:])), nil

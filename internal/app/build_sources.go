@@ -71,12 +71,7 @@ func (a *App) buildSources(ctx context.Context, cfg config.Config) error {
 	a.applyOutbound(cfg)
 	a.fetcher = usenet.New(cfg.Usenet.Providers, usenet.Options{Logger: log.With("component", "usenet"), MinIdle: cfg.Usenet.MinIdle, Balanced: cfg.Usenet.Balanced(), PrefetchFraction: cfg.Usenet.PrefetchFraction(), TraceProtocol: os.Getenv("ETHER_USENET_TRACE") == "1", DialContext: egress.Dial, OnStateChange: a.usenetStateChanged, Events: a.eventBus})
 	a.closers = append(a.closers, a.shutdownCloser("Usenet connections", "services", func() { _ = a.fetcher.Close() }))
-	a.keepMirror = &keep.Mirror{Log: log.With("component", "keep"), Paused: func() bool { return !a.keepOn() }, Configured: func() map[string]string {
-		if a.debrid == nil {
-			return nil
-		}
-		return a.debrid.KeepCredentials()
-	}}
+	a.keepMirror = &keep.Mirror{Log: log.With("component", "keep"), Paused: func() bool { return !a.keepOn() }, Configured: a.keepConfigured}
 	a.keepNotes = keep.NewPlayNotes(log.With("component", "keep"))
 	local, err := a.openStartupCache(ctx, cfg)
 	if err != nil {

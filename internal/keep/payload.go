@@ -10,48 +10,108 @@ import (
 	"github.com/braedonsaunders/ether/internal/vault"
 )
 
-// torrentProof lives only between reading the file and publishing the
-// binding. The transaction compares it with the locked descriptor.
-type torrentProof struct {
+// frameProof lives only between reading the file and publishing the
+// binding. The transaction compares it with the locked record.
+type frameProof struct {
 	key, path string
-	size, crc int64
+	size, crc int64 // crc: of the stored record that was read
+	// Of an NZB, the file's place in the layout and its checksum
+	// (vault.FileSum), which is what the binding is proven by from then on:
+	// a play may write the record anew without a change to the file.
+	nzb    bool
+	member int
+	sum    int64
 }
 
-// CoveredBy requires one unambiguous match for the bound file.
+// stored is what the binding keeps of the proof (payload_crc).
+func (p *frameProof) stored() int64 {
+	if p.nzb {
+		return p.sum
+	}
+	return p.crc
+}
+
+// CoveredBy requires one unambiguous match for the bound file: of a torrent
+// in its file list, of an NZB among the files its layout names.
 func (b Binding) CoveredBy(rec *vault.Record, key vault.Key) bool {
-	if rec == nil || rec.Key != key || rec.Kind != vault.KindTorrent || rec.Torrent == nil || !validHash(rec.Torrent.InfoHash) || vault.TorrentKey(rec.Torrent.InfoHash) != key || b.FilePath == "" || strings.Contains(b.FilePath, "://") || b.FileSize <= 0 {
+	if rec == nil || rec.Key != key || recordKey(rec) != key || b.FilePath == "" || strings.Contains(b.FilePath, "://") || b.FileSize <= 0 {
 		return false
 	}
-	found := false
-	for _, f := range rec.Torrent.Files {
-		if f.Path != b.FilePath {
-			continue
+	found := 0
+	file := func(name string, size int64) bool {
+		if name != b.FilePath {
+			return true
 		}
-		if found || f.Size != b.FileSize {
+		found++
+		return size == b.FileSize && found == 1
+	}
+	if rec.Torrent != nil {
+		for _, f := range rec.Torrent.Files {
+			if !file(f.Path, f.Size) {
+				return false
+			}
+		}
+	} else if rec.Layout != nil {
+		for _, m := range rec.Layout.Members {
+			if !file(m.Name, m.Size) {
+				return false
+			}
+		}
+	}
+	return found == 1
+}
+
+// recordKey is the vault key the content of rec has, "" for a record that
+// cannot be kept.
+func recordKey(rec *vault.Record) vault.Key {
+	switch {
+	case rec.Kind == vault.KindTorrent && rec.Torrent != nil && validHash(rec.Torrent.InfoHash):
+		return vault.TorrentKey(rec.Torrent.InfoHash)
+	case rec.Kind == vault.KindUsenet && rec.NZB != nil:
+		return vault.ContentKey(rec.NZB)
+	}
+	return ""
+}
+
+// vaultKey is the key of the vault record that describes h's content.
+func (h Hold) vaultKey() string {
+	if h.Protocol == core.ProtocolTorrent {
+		return string(vault.TorrentKey(h.ContentKey))
+	}
+	return h.ContentKey
+}
+
+// Verify reads outside the publishing transaction. A missing
+// frame leaves no evidence, even if the index row survived a restore.
+func (b *Binding) Verify(ctx context.Context, v vault.Store, key vault.Key) bool {
+	rec, crc, err := vault.ReadRecordFrame(ctx, v, key)
+	return b.Prove(rec, crc, key) && err == nil
+}
+
+// Prove is Verify with the record as it was read before, crc its checksum: the
+// binding is then only made while that very record is stored.
+func (b *Binding) Prove(rec *vault.Record, crc int64, key vault.Key) bool {
+	b.proof = nil
+	if !b.CoveredBy(rec, key) {
+		return false
+	}
+	p := &frameProof{key: string(key), path: b.FilePath, size: b.FileSize, crc: crc}
+	if rec.NZB != nil {
+		if p.member, p.sum, p.nzb = vault.FileSum(rec, b.FilePath); !p.nzb {
 			return false
 		}
-		found = true
 	}
-	return found
+	b.proof = p
+	return true
 }
 
-// VerifyTorrent reads outside the publishing transaction. A missing
-// frame leaves no evidence, even if the index row survived a restore.
-func (b *Binding) VerifyTorrent(ctx context.Context, v vault.Store, key vault.Key) bool {
-	return VerifyTorrent(ctx, v, key, b)
-}
-
-// VerifyTorrent is Binding.VerifyTorrent for files of one record, which it
-// reads once. All of them have to be in it.
-func VerifyTorrent(ctx context.Context, v vault.Store, key vault.Key, bs ...*Binding) bool {
-	rec, crc, err := vault.ReadTorrentFrame(ctx, v, key)
+// Verify is Binding.Verify for files of one record, which it reads once. All
+// of them have to be in it.
+func Verify(ctx context.Context, v vault.Store, key vault.Key, bs ...*Binding) bool {
+	rec, crc, err := vault.ReadRecordFrame(ctx, v, key)
 	all := err == nil
 	for _, b := range bs {
-		if b.proof = nil; all && b.CoveredBy(rec, key) {
-			b.proof = &torrentProof{string(key), b.FilePath, b.FileSize, crc}
-		} else {
-			all = false
-		}
+		all = b.Prove(rec, crc, key) && all
 	}
 	return all
 }
@@ -108,4 +168,17 @@ func (s *Store) CarryProofs(ctx context.Context, v vault.Store, key vault.Key, f
 		}
 		return nil
 	})
+}
+
+// NZBFiles is vault.Options.NeededFiles: the files of a stored NZB that kept
+// titles are bound to, read without a lock.
+func (s *Store) NZBFiles(ctx context.Context, tx *sql.Tx, key vault.Key) (files []string, err error) {
+	err = s.WithTx(tx).each(ctx, `SELECT DISTINCT b.file_path FROM keep_holds h JOIN keep_bindings b ON b.hold_id=h.id
+ WHERE h.protocol='usenet' AND h.content_key=? AND b.payload_crc IS NOT NULL ORDER BY b.file_path`, func(rows *sql.Rows) error {
+		var name string
+		err := rows.Scan(&name)
+		files = append(files, name)
+		return err
+	}, key)
+	return files, err
 }

@@ -90,7 +90,7 @@ func (w *readyWorld) bind(k Keep, h Hold, proven bool) {
 	if proven {
 		var crc int64
 		check(w.t, w.db.QueryRowContext(ctx, `SELECT crc FROM vault_releases WHERE key=?`, h.VaultKey).Scan(&crc))
-		next.proof = &torrentProof{h.VaultKey, "movie", 1024, crc}
+		next.proof = &frameProof{key: h.VaultKey, path: "movie", size: 1024, crc: crc}
 	}
 	check(w.t, w.s.Bind(ctx, next))
 }

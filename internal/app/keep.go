@@ -3,6 +3,7 @@ package app
 import (
 	"cmp"
 	"context"
+	"database/sql"
 	"errors"
 	"slices"
 	"sync/atomic"
@@ -290,6 +291,29 @@ func (a *App) keptNotes() func(context.Context) {
 	return func(ctx context.Context) { n.Run(ctx, s) }
 }
 
+// keepConfigured is what a kept copy has to be on to count: the credential of
+// each debrid account and the set of Usenet providers, as configured now. Nil
+// while the accounts are not known.
+func (a *App) keepConfigured() map[string]string {
+	if a.debrid == nil {
+		return nil
+	}
+	out := a.debrid.KeepCredentials()
+	if set := a.fetcher.ProviderSet(); set != "" {
+		out[keep.UsenetProvider] = set
+	}
+	return out
+}
+
+// keptNZBFiles are the files of a stored NZB that the vault has to go on
+// describing.
+func (a *App) keptNZBFiles(ctx context.Context, tx *sql.Tx, k vault.Key) ([]string, error) {
+	if a.keepRunner.Store == nil {
+		return nil, nil
+	}
+	return a.keepRunner.Store.NZBFiles(ctx, tx, k)
+}
+
 // keptAccounts is what the kept list's index reads of the configuration.
 // Without the debrid service no account is known, which is not the same as
 // having none.
@@ -298,7 +322,7 @@ func (a *App) keptAccounts() keep.ListAccounts {
 	if a.debrid == nil {
 		return out
 	}
-	out.Configured, out.Kinds = a.debrid.KeepCredentials(), map[string]string{"usenet": "usenet"}
+	out.Configured, out.Kinds = a.keepConfigured(), map[string]string{keep.UsenetProvider: keep.UsenetProtocol}
 	providers := slices.Clone(a.cfg.Read().Debrid.Providers)
 	slices.SortStableFunc(providers, func(a, b config.DebridProvider) int { return cmp.Compare(a.Priority, b.Priority) })
 	for _, p := range providers {
@@ -306,7 +330,7 @@ func (a *App) keptAccounts() keep.ListAccounts {
 		out.Services = append(out.Services, keep.ListService{ProviderID: p.ID, Label: info.Label})
 		out.Kinds[p.ID] = p.Kind
 	}
-	out.Services = append(out.Services, keep.ListService{ProviderID: "usenet", Label: "Usenet"})
+	out.Services = append(out.Services, keep.ListService{ProviderID: keep.UsenetProvider, Label: "Usenet"})
 	return out
 }
 
@@ -426,7 +450,7 @@ func (a *App) keptService() *keep.Service {
 		s.Tracks = ts.TracksMany
 	}
 	if a.debrid != nil {
-		s.Configured = a.debrid.KeepCredentials
+		s.Configured = a.keepConfigured
 		store := a.keepRunner.Store
 		s.HeldOn = func(ctx context.Context) (map[string][]keep.Place, bool) {
 			on, proven := a.debrid.KeepHeldOn(ctx, store.DatabaseTime)

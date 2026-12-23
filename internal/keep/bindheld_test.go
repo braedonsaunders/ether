@@ -38,7 +38,7 @@ func heldShow(t *testing.T, episodes int) (*showWorld, []Fill) {
 	var fills []Fill
 	for _, v := range vacant {
 		path := fmt.Sprint("e", v.TitleKey.Episode())
-		fills = append(fills, Fill{Vacancy: v, Route: route, Binding: Binding{ReleaseID: path, FilePath: path, FileSize: 5, Story: v.About, proof: &torrentProof{key, path, 5, 7}}})
+		fills = append(fills, Fill{Vacancy: v, Route: route, Binding: Binding{ReleaseID: path, FilePath: path, FileSize: 5, Story: v.About, proof: &frameProof{key: key, path: path, size: 5, crc: 7}}})
 	}
 	return w, fills
 }

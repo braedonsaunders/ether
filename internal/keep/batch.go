@@ -18,11 +18,22 @@ import (
 	"github.com/braedonsaunders/ether/internal/vault"
 )
 
-// Configured selects stored torrent evidence, including account identity
-// and strict pins. Other sources supply their own preloaded evidence
-// (for Usenet, the descriptor and fresh member health).
+// UsenetProvider stands for the Usenet providers together: the provider ID
+// of a route to a kept NZB, whose account is the set of them
+// (usenet.ProviderSet). No configured account can have this name: the settings
+// refuse one that begins with a space.
+const UsenetProvider = " usenet"
+
+// UsenetProtocol is the protocol of an NZB in what Keep stores and answers.
+const UsenetProtocol = "usenet"
+
+// Evidence selects what a title's state is read from. Configured selects
+// stored evidence, including account identity and strict pins. Without it
+// the caller supplies its own.
 type Evidence struct {
-	Configured map[string]string // provider to current credential fingerprint
+	// Configured is each provider's current credential fingerprint and, for
+	// UsenetProvider, the present set.
+	Configured map[string]string
 	Accounts   map[string]string
 	Pins       map[core.RatingKey]Pin
 	Payload    func(Hold, Binding) bool
@@ -446,6 +457,9 @@ func (s *Store) readReasons(ctx context.Context, p *Page, where string, args ...
 func (s *Store) accountsNow(ctx context.Context, e Evidence, where string, args ...any) (map[string]string, error) {
 	accounts := make(map[string]string, len(e.Accounts))
 	maps.Copy(accounts, e.Accounts)
+	if set := e.Configured[UsenetProvider]; set != "" {
+		accounts[UsenetProvider] = set // the set is its own identity
+	}
 	return accounts, s.each(ctx, `SELECT provider_id,credential_fp,account_fp FROM keep_identities`+where, func(rows *sql.Rows) error {
 		var provider, credential, fp string
 		if err := rows.Scan(&provider, &credential, &fp); err != nil {
@@ -520,7 +534,8 @@ func (s *Store) readRows(ctx context.Context, e Evidence, where string, args ...
 		e.Pins = make(map[core.RatingKey]Pin)
 		err = each(`SELECT b.keep_id,b.title_key,p.release_id,p.last_status,v.key,b.payload_crc
  FROM keep_bindings b LEFT JOIN keep_holds h ON h.id=b.hold_id
- LEFT JOIN vault_releases v ON v.key=h.vault_key AND v.kind=h.protocol AND v.crc=b.payload_crc AND v.dead=0 AND v.health<>?
+ LEFT JOIN vault_releases v ON v.key=h.vault_key AND v.kind=h.protocol AND v.dead=0 AND v.health<>?
+  AND (h.protocol<>'usenet' AND v.crc=b.payload_crc OR h.protocol='usenet' AND EXISTS(SELECT 1 FROM vault_members m WHERE m.key=v.key AND m.file_sum=b.payload_crc))
  LEFT JOIN resolver_pins p ON p.rating_key=b.title_key AND p.fallback=0`+where, func(rows *sql.Rows) error {
 			var k key
 			var pin, status, frame sql.NullString
@@ -616,8 +631,8 @@ func (s *Store) readRows(ctx context.Context, e Evidence, where string, args ...
 		switch {
 		case pinned && (b.ReleaseID == "" || b.ReleaseID != pin):
 			// A strict pin applies to every source.
-		case e.Configured != nil && row.Hold.Protocol == core.ProtocolTorrent:
-			in.Payload = payload[key{b.KeepID, b.TitleKey}] && row.Hold.VaultKey == string(vault.TorrentKey(row.Hold.ContentKey))
+		case e.Configured != nil:
+			in.Payload = payload[key{b.KeepID, b.TitleKey}] && row.Hold.VaultKey == row.Hold.vaultKey()
 		default:
 			in.Payload = row.Hold.VaultKey != "" && e.Payload != nil && e.Payload(row.Hold, b)
 		}
