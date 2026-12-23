@@ -85,8 +85,12 @@ func (s *blockSource) PrefetchPlaybackRange(ctx context.Context, window *core.Wa
 		at = min((at/reserveStep+1)*reserveStep, end)
 		next = at
 	}
-	if s.took != nil {
-		s.took(s.SourceDelivery().Busy - busy)
+	s.mu.Lock()
+	took := s.took
+	busy = s.delivery.Busy - busy
+	s.mu.Unlock()
+	if took != nil {
+		took(busy)
 	}
 	return start, next, ctx.Err()
 }
@@ -137,14 +141,14 @@ func newReserveRig(t *testing.T, opts ...harnessOpt) *harness {
 
 func newReserveViewer(h *harness, client string) *reserveViewer {
 	h.t.Helper()
-	s := h.m.lookup(prepareDirect(h, client).ID)
 	// The manager shares one open release between sessions. Here every
 	// viewer has a film of its own.
-	src := newBlockSource(s.current().src.(*blockSource).fakeSource)
-	src.took = h.clock.Advance
-	s.mu.Lock()
-	s.cur.src = src
-	s.mu.Unlock()
+	h.m.sharedMu.Lock()
+	clear(h.m.shared)
+	h.m.sharedMu.Unlock()
+	s := h.m.lookup(prepareDirect(h, client).ID)
+	src := s.current().src.(*blockSource)
+	src.set(func(s *blockSource) { s.took = h.clock.Advance })
 	return &reserveViewer{harness: h, client: client, s: s, src: src}
 }
 

@@ -226,7 +226,7 @@ func TestReserveKeepsWhatIsStored(t *testing.T) {
 		least time.Duration // stored after ten minutes
 		stop  func(v *reserveViewer)
 	}{
-		{"a reserve cut for a slow source", short, 35 * time.Second, func(v *reserveViewer) { v.src.rate = 3_000_000 }},
+		{"a reserve cut for a slow source", short, 35 * time.Second, func(v *reserveViewer) { v.src.set(func(s *blockSource) { s.rate = 3_000_000 }) }},
 		{"a failure", newFastReserveViewer, 4 * time.Minute, func(v *reserveViewer) {
 			v.src.set(func(s *blockSource) { s.errs = []error{core.ErrNotAvailable, core.ErrNotAvailable} })
 		}},
@@ -541,7 +541,7 @@ func TestReserveStaysOrdinaryForOthers(t *testing.T) {
 		{"a cache shared by nodes", func(h *harness) { h.cfg.Cache.Storage = "shared" }, nil},
 		{"redirected player", nil, func(v *reserveViewer) { v.s.redirect = redirectAttempt{host: "cdn.example", confirmed: true} }},
 		{"remux", nil, func(v *reserveViewer) { v.m.SetDecision(v.s.id, core.Decision{Kind: core.DecisionRemux}) }},
-		{"slow source", nil, func(v *reserveViewer) { v.src.rate = 1.2 * mbps64 }},
+		{"slow source", nil, func(v *reserveViewer) { v.src.set(func(s *blockSource) { s.rate = 1.2 * mbps64 }) }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			v := newReserveViewer(newReserveRig(t, func(h *harness, _ *Options) {
@@ -659,7 +659,7 @@ func TestReserveJudgesTheSourceByWhatItFetched(t *testing.T) {
 	}
 	t.Run("the client fetches as much again", func(t *testing.T) {
 		v := newReserveViewer(newWatchedRig(t, bigCache, 5), "tv")
-		v.src.rate = 1.05 * mbps64
+		v.src.set(func(s *blockSource) { s.rate = 1.05 * mbps64 })
 		for at := time.Duration(0); at < 10*time.Minute; {
 			v.src.set(func(s *blockSource) {
 				s.during = func() { s.set(func(s *blockSource) { s.delivery.Bytes += maxReserve }) }
