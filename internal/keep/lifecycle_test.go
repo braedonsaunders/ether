@@ -93,9 +93,9 @@ func TestChoiceLifetime(t *testing.T) {
 	ctx := t.Context()
 	k := must(s.Add(ctx, Keep{TitleKey: core.MovieKey(1)}, owner))
 	j := must(s.AddJob(ctx, Job{KeepID: k.ID, Kind: JobAdd}))
-	list := Reason{Reason: "list"}
-	must(s.Add(ctx, k, list))
-	must(s.RemoveReason(ctx, k.ID, list))
+	request := Reason{Reason: ReasonRequest}
+	must(s.Add(ctx, k, request))
+	must(s.RemoveReason(ctx, k.ID, request))
 	b := must(s.Bindings(ctx, k.ID))[0]
 	b.PutBacks = 2
 	check(t, s.UpdateHistory(ctx, b))

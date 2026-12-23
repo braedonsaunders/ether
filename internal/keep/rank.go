@@ -33,17 +33,9 @@ func NoReleaseWait(listOnly bool, since, now time.Time) time.Duration {
 	return wait
 }
 
-// wantedBySQL is whether a reason of the keep that an expression names, or of a
-// show that keeps it, is one of the kinds. Whether it is a live one does not matter:
-// nothing is done for a title that has none.
-func wantedBySQL(keep, kinds string) string {
-	return `EXISTS(SELECT 1 FROM keep_reasons w WHERE w.keep_id=` + keep + ` AND (w.reason IN (` + kinds + `)
- OR EXISTS(SELECT 1 FROM keep_reasons v WHERE v.keep_id=CASE WHEN w.reason='monitor' THEN CAST(w.source AS BIGINT) END AND v.reason IN (` + kinds + `))))`
-}
-
 // rankSQL is the rank of the keep that an expression names, from its reasons.
 func rankSQL(keep string) string {
-	return `CASE WHEN ` + wantedBySQL(keep, `'`+ReasonList+`'`) + ` AND NOT ` + wantedBySQL(keep, `'`+ReasonOwner+`','`+ReasonRequest+`'`) + ` THEN 1 ELSE 0 END`
+	return `CASE WHEN ` + reasonSQL(keep, listReasons) + ` AND NOT ` + reasonSQL(keep, peopleReasons) + ` THEN 1 ELSE 0 END`
 }
 
 // jobRankSQL is the rank of a job: that of its title, but one that puts a lost

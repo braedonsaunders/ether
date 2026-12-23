@@ -14,7 +14,9 @@ import (
 // by, and it is written wherever a wish is (changeShow).
 //
 // What lists want counts only while no person keeps the show: a list never adds to
-// what somebody keeps. An approved request is the wish of the person who asked.
+// what somebody keeps. An approved request is the wish of the person who asked. That
+// of a list which wants the show no more (ReasonLeft) is over, though it is still
+// written down.
 
 // wishes are what the reasons of a show want of it.
 func (s *Store) wishes(ctx context.Context, show int64) (map[Reason]Policy, error) {
@@ -77,11 +79,22 @@ func anyPerson(wishes map[Reason]Policy) bool {
 func together(wishes map[Reason]Policy) (sum Policy) {
 	people := anyPerson(wishes)
 	for r, wish := range wishes {
-		if r.person() == people {
+		if r.person() == people && r.Reason != ReasonLeft {
 			sum = sum.widened(wish)
 		}
 	}
 	return sum
+}
+
+// rests reports whether a show with these wishes wants nothing, and keeps what it
+// has for lists that it has left (showRow.left).
+func rests(wishes map[Reason]Policy) bool {
+	for r := range wishes {
+		if r.Reason != ReasonLeft {
+			return false
+		}
+	}
+	return len(wishes) > 0
 }
 
 // pressed is the wish of r after a press that asks for want, of a show with these

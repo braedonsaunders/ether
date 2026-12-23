@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
@@ -51,21 +52,50 @@ func (s Service) SwitchOnList(ctx context.Context, p Principal, c ListChoice) (l
 		if err != nil {
 			return err
 		}
-		// It is on already and no more of its titles are asked for.
-		const same = `CASE WHEN keep_lists.enabled=1 AND (keep_lists.most=0 OR excluded.most BETWEEN 1 AND keep_lists.most) THEN keep_lists.`
-		l, err = scanList(st.db.QueryRowContext(ctx, `INSERT INTO keep_lists(source,by_id,policy,most,look_at,created_at) VALUES(?,?,?,?,?,?)
- ON CONFLICT(source) DO UPDATE SET by_id=CASE WHEN keep_lists.enabled=1 THEN keep_lists.by_id ELSE excluded.by_id END,
- complete_at=`+same+`complete_at ELSE 0 END,had=`+same+`had ELSE 0 END,rest_until=0,trouble='',
- enabled=1,policy=excluded.policy,most=excluded.most,look_at=excluded.look_at,revision=keep_lists.revision+1 RETURNING `+listColumns,
-			c.Source, p.ID, string(policy), c.First, ms(at), ms(at)))
+		n, err := changedRows(st.db.ExecContext(ctx, `INSERT INTO keep_lists(source,by_id,policy,most,look_at,created_at) VALUES(?,?,?,?,?,?) ON CONFLICT(source) DO NOTHING`, c.Source, p.ID, string(policy), c.First, ms(at), ms(at)))
+		if err != nil {
+			return err
+		}
+		var id int64
+		if err := st.db.QueryRowContext(ctx, `SELECT id FROM keep_lists WHERE source=?`, c.Source).Scan(&id); err != nil {
+			return err
+		}
+		if l, err = st.lockList(ctx, id); err != nil || n > 0 {
+			return err
+		}
+		again := !l.On
+		if again {
+			// What was leaving and is not seen to yet has not left: the next whole
+			// reading says whether it does.
+			if _, err := st.db.ExecContext(ctx, `UPDATE keep_list_titles SET state=?,after_at=0 WHERE list_id=? AND state=?`, ListKept, id, ListLeaving); err != nil {
+				return err
+			}
+			l.By = p.ID
+		}
+		if again || l.First != c.First {
+			// Which of them count is another question now, for the next whole reading.
+			// They are known, and so no growth.
+			if _, err := st.db.ExecContext(ctx, `UPDATE keep_list_titles SET state=?,after_at=0 WHERE list_id=? AND state IN (?,?)`, ListBeyond, id, ListWaiting, ListAsking); err != nil {
+				return err
+			}
+		}
+		if again || l.First > 0 && (c.First == 0 || c.First > l.First) { // a yes to all that is on it
+			l.CompleteAt, l.Had = time.Time{}, 0
+		}
+		if err := changed(st.db.ExecContext(ctx, `UPDATE keep_lists SET enabled=1,by_id=?,policy=?,most=?,complete_at=?,had=?,look_at=?,rest_until=0,trouble='',revision=revision+1 WHERE id=?`,
+			l.By, string(policy), c.First, ms(l.CompleteAt), l.Had, ms(at), id)); err != nil {
+			return err
+		}
+		l, err = st.lockList(ctx, id)
 		return err
 	})
 	return l, err
 }
 
-// SwitchOffList ends a list: from here on it wants nothing. What it brought and
-// nothing holds is not kept any more, unless somebody else wants it; what is held
-// stays (LetGoOfLeft). A list that is off already changes nothing.
+// SwitchOffList ends a list. The leader sees to its titles one by one, before it
+// begins anything else for a list (listLeaves): what nothing holds is not kept any
+// more, unless somebody else wants it; what is held stays (LetGoOfLeft). A list that
+// is off already changes nothing.
 func (s Service) SwitchOffList(ctx context.Context, p Principal, id int64) error {
 	if !p.allows("sources.manage") {
 		return ErrForbidden
@@ -84,15 +114,12 @@ func (s Service) SwitchOffList(ctx context.Context, p Principal, id int64) error
 }
 
 // AnswerList answers for all titles of a list that wait for a yes because it grew
-// suddenly: with yes they get their turn, with no they are stopped. revision is
-// the list's as it was shown; if more have come to wait since, it is ErrStale.
+// suddenly: with yes they are as any other title of it, with no they are stopped.
+// revision is the list's as it was shown; if more have come to wait since, it is
+// ErrStale.
 func (s Service) AnswerList(ctx context.Context, p Principal, id, revision int64, yes bool) error {
 	if !p.allows("sources.manage") {
 		return ErrForbidden
-	}
-	next := ListStopped
-	if yes {
-		next = ListWaiting
 	}
 	return s.changeLists(ctx, p, func(st *Store) error {
 		l, err := st.lockList(ctx, id)
@@ -102,10 +129,21 @@ func (s Service) AnswerList(ctx context.Context, p Principal, id, revision int64
 		if l.Revision != revision {
 			return ErrStale
 		}
+		next := ListStopped
+		if yes {
+			// Of a list whose first titles count the next whole reading says which.
+			if next = ListWaiting; l.First > 0 {
+				next = ListBeyond
+			}
+		}
 		if _, err := st.db.ExecContext(ctx, `UPDATE keep_list_titles SET state=?,after_at=0 WHERE list_id=? AND state=?`, next, id, ListAsking); err != nil {
 			return err
 		}
-		return changed(st.db.ExecContext(ctx, `UPDATE keep_lists SET revision=revision+1 WHERE id=?`, id))
+		at, err := st.DatabaseTime(ctx)
+		if err != nil {
+			return err
+		}
+		return changed(st.db.ExecContext(ctx, `UPDATE keep_lists SET look_at=CASE WHEN enabled=1 THEN CAST(? AS BIGINT) END,revision=revision+1 WHERE id=?`, ms(at), id))
 	})
 }
 
@@ -142,7 +180,7 @@ func (s Service) LetGoOfLeft(ctx context.Context, p Principal, id int64) (n int,
 				return err
 			}
 			if k, err := st.Find(ctx, key, scopeOf(key), AutoSlot); err == nil {
-				if _, _, err := st.removeReason(ctx, k.ID, l.reason()); err != nil {
+				if _, _, err := st.removeReason(ctx, k.ID, l.left()); err != nil {
 					return err
 				}
 				n++
@@ -170,6 +208,17 @@ func (s Service) Stop(ctx context.Context, p Principal, key core.RatingKey) (sti
 	if !p.allows("sources.manage") {
 		return false, ErrForbidden
 	}
+	// Whoever writes what a list says of a title holds the list. One that came to
+	// have this one meanwhile is locked in another try.
+	for range 3 {
+		if stillKept, err = s.stop(ctx, p, key); !errors.Is(err, errListMoved) {
+			break
+		}
+	}
+	return stillKept, err
+}
+
+func (s Service) stop(ctx context.Context, p Principal, key core.RatingKey) (stillKept bool, err error) {
 	err = s.changeLists(ctx, p, func(st *Store) error {
 		// The lists before the title (locks.go).
 		lists, err := st.readIDs(ctx, `SELECT id FROM keep_lists WHERE id IN (SELECT list_id FROM keep_list_titles WHERE title_key=?) ORDER BY id`+store.ForUpdate(store.DialectOf(st.pool)), key)
@@ -187,7 +236,7 @@ func (s Service) Stop(ctx context.Context, p Principal, key core.RatingKey) (sti
 				return err
 			}
 			for _, r := range reasons {
-				if r != p.reason() && r.Reason != ReasonList && r.Reason != ReasonRequest {
+				if r != p.reason() && !r.ofList() && r.Reason != ReasonRequest {
 					stillKept = true
 					continue
 				}
@@ -206,7 +255,14 @@ func (s Service) Stop(ctx context.Context, p Principal, key core.RatingKey) (sti
 			}
 			ended = ended || n > 0
 		}
-		if !ended {
+		var more bool
+		if err := st.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM keep_list_titles WHERE title_key=? AND state<>?)`, key, ListStopped).Scan(&more); err != nil {
+			return err
+		}
+		switch {
+		case more:
+			return errListMoved
+		case !ended:
 			return ErrNotFound
 		}
 		return nil

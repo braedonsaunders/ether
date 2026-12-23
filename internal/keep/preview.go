@@ -141,7 +141,9 @@ func (s Service) Preview(ctx context.Context, who Principal, show core.RatingKey
 			delete(wishes, who.reason())
 			policy = together(wishes)
 		}
-		if out, err = st.previewShow(ctx, list, policy, sh, now); err != nil {
+		then := sh
+		then.left = rests(wishes)
+		if out, err = st.previewShow(ctx, list, policy, then, now); err != nil {
 			return err
 		}
 		if sh.kept {

@@ -58,8 +58,8 @@ type Entry struct {
 	Warnings int
 	Sum      *ShowSum // of a show on the searched list
 	seasons  map[int]SeasonProgress
-	// Left: only lists keep it that want it no more. What is held of it stays,
-	// nothing more is done for it, and it warns of nothing.
+	// Left: only lists keep it, or its show, that want it no more. What is held of
+	// it stays, nothing more is done for it, and it warns of nothing.
 	Left bool
 }
 
@@ -434,9 +434,6 @@ func (p *Page) attach(rows []TitleRow) error {
 		if !ok {
 			return ErrStale
 		}
-		if p.Keeps[i].Left {
-			row.Warning, row.WarningAt = "", time.Time{}
-		}
 		p.Keeps[i].Rows = append(p.Keeps[i].Rows, row)
 	}
 	return nil
@@ -446,7 +443,6 @@ func (p *Page) attach(rows []TitleRow) error {
 // (on keep_reasons keep_id, with args) selects.
 func (s *Store) readReasons(ctx context.Context, p *Page, where string, args ...any) error {
 	at := p.index()
-	var ofLists []int64
 	err := s.each(ctx, `SELECT keep_id,reason,source FROM keep_reasons WHERE keep_id`+where+` ORDER BY keep_id,reason,source`, func(rows *sql.Rows) error {
 		var id int64
 		var r Reason
@@ -458,15 +454,12 @@ func (s *Store) readReasons(ctx context.Context, p *Page, where string, args ...
 			return ErrStale
 		}
 		p.Keeps[i].Reasons = append(p.Keeps[i].Reasons, r)
-		if r.Reason == ReasonList {
-			ofLists = append(ofLists, id)
-		}
 		return nil
 	}, args...)
 	if err != nil {
 		return err
 	}
-	left, err := s.atRest(ctx, slices.Compact(ofLists))
+	left, err := s.readIDs(ctx, `SELECT DISTINCT keep_id FROM keep_reasons WHERE keep_id`+where+` AND `+restsSQL("keep_reasons.keep_id"), args...)
 	for _, id := range left {
 		p.Keeps[at[id]].Left = true
 	}
@@ -644,13 +637,25 @@ func (s *Store) readRows(ctx context.Context, e Evidence, where string, args ...
 	if err != nil {
 		return nil, nil, err
 	}
+	rests := map[int64]bool{}
+	if err := each(`SELECT b.keep_id FROM keep_bindings b`+where+` AND `+restsSQL("b.keep_id"), func(rows *sql.Rows) error {
+		var id int64
+		err := rows.Scan(&id)
+		rests[id] = true
+		return err
+	}); err != nil {
+		return nil, nil, err
+	}
 	var out []TitleRow
 	for _, b := range bindings {
 		row := TitleRow{Binding: b, Hold: holds[b.HoldID], Routes: routes[b.HoldID], ReviewedAt: reviewed[[2]int64{b.KeepID, int64(b.TitleKey)}], PayloadCRC: crcs[key{b.KeepID, b.TitleKey}]}
 		note := notes[[2]int64{b.KeepID, int64(b.TitleKey)}]
 		row.OpenFailed, row.OpenFailedAt = note.reason, note.at
-		in := Input{Bound: b.HoldID != 0, Pin: e.Pins[b.TitleKey]}
+		in := Input{Bound: b.HoldID != 0, Pin: e.Pins[b.TitleKey], Rests: rests[b.KeepID]}
 		loss := losses[b.KeepID]
+		if in.Rests {
+			loss = nil // nothing comes of it
+		}
 		if in.Repair = loss.repair(); loss != nil {
 			in.Losses = loss.Times
 		}
@@ -685,7 +690,9 @@ func (s *Store) readRows(ctx context.Context, e Evidence, where string, args ...
 		}
 		row.Active, in.Job = jobOutcome(latest[key{b.KeepID, b.TitleKey}], b.Revision)
 		row.Loss = loss
-		row.warn(latest[key{b.KeepID, b.TitleKey}], in.Job)
+		if !in.Rests {
+			row.warn(latest[key{b.KeepID, b.TitleKey}], in.Job)
+		}
 		row.Pick = pickSummary(latest[key{b.KeepID, b.TitleKey}], b.Revision)
 		if row.State = StateOf(in); row.State.Kind == Ready {
 			row.Loss = nil
@@ -773,7 +780,7 @@ func seedNeeds(d store.Dialect) func(context.Context, *sql.Tx, string) (string, 
 		} else if !done {
 			where, args = where+` AND (b.keep_id,b.title_key)<=(?,?)`, append(args, to[0], to[1])
 		}
-		_, err = fillNeeds(ctx, tx, d, nil, recorded(ctx, tx, 23), recorded(ctx, tx, renumberStep), recorded(ctx, tx, lossStep), recorded(ctx, tx, listStep), where, args...)
+		_, err = fillNeeds(ctx, tx, d, nil, recorded(ctx, tx, 23), recorded(ctx, tx, renumberStep), recorded(ctx, tx, lossStep), where, args...)
 		return fmt.Sprint(to[0], to[1]), done, err
 	}
 }
@@ -811,8 +818,7 @@ func (s *Store) needsMoved(ctx context.Context, where string, args ...any) (bool
 		s.touchKeep(id)
 	}
 	moved, err := fillNeeds(ctx, s.db, store.DialectOf(s.pool), func() (bool, error) { return s.applied(ctx, "keep", 18, 19) },
-		func() (bool, error) { return s.applied(ctx, "keep", 23) }, func() (bool, error) { return s.applied(ctx, "keep", renumberStep) },
-		func() (bool, error) { return s.lossesKnown(ctx) }, func() (bool, error) { return s.applied(ctx, "keep", listStep) }, where, args...)
+		func() (bool, error) { return s.applied(ctx, "keep", 23) }, func() (bool, error) { return s.applied(ctx, "keep", renumberStep) }, func() (bool, error) { return s.lossesKnown(ctx) }, where, args...)
 	if moved {
 		s.tellList() // also of a title that has no row there
 	}
@@ -869,10 +875,10 @@ const needColumns = `keep_id,title_key,binding_revision,kind,status,outcome,resu
 // marked says keep/30 is recorded, that it was renumbered (needRenumbered), else
 // once losses says keep/42 is, what its loss gives to see to (lossNeedSQL), also
 // with a job at work, else, once notes says keep/23 is recorded, a hand pick's
-// current kept-open note (needOpenFailed), else nothing. Once lists says keep/43
-// is recorded, a title that nothing wants any more (restsSQL) warns of nothing. It
-// is the one rule for job_need. moved: one of them changed.
-func fillNeeds(ctx context.Context, q querier, d store.Dialect, ready, notes, marked, losses, lists func() (bool, error), where string, args ...any) (moved bool, err error) {
+// current kept-open note (needOpenFailed), else nothing. A title that nothing wants
+// any more (restsSQL) warns of nothing. It is the one rule for job_need. moved: one
+// of them changed.
+func fillNeeds(ctx context.Context, q querier, d store.Dialect, ready, notes, marked, losses func() (bool, error), where string, args ...any) (moved bool, err error) {
 	if ready != nil {
 		if ok, err := ready(); err != nil || !ok {
 			return false, err
@@ -896,12 +902,6 @@ func fillNeeds(ctx context.Context, q querier, d store.Dialect, ready, notes, ma
 	} else if ok {
 		lost = lossNeedSQL
 	}
-	rests := `0`
-	if ok, err := lists(); err != nil {
-		return false, err
-	} else if ok {
-		rests = `CASE WHEN ` + restsSQL("b.keep_id") + ` THEN 1 ELSE 0 END`
-	}
 	st := &Store{db: q}
 	type binding struct {
 		revision int64
@@ -912,7 +912,7 @@ func fillNeeds(ctx context.Context, q querier, d store.Dialect, ready, notes, ma
 		rests    bool
 	}
 	bindings := map[[2]int64]binding{}
-	err = st.each(ctx, `SELECT keep_id,title_key,revision,job_need,`+noted+`,`+renumbered+`,`+lost+`,`+rests+` FROM keep_bindings b`+where+` ORDER BY keep_id,title_key`+store.ForUpdate(d), func(rows *sql.Rows) error {
+	err = st.each(ctx, `SELECT keep_id,title_key,revision,job_need,`+noted+`,`+renumbered+`,`+lost+`,CASE WHEN `+restsSQL("b.keep_id")+` THEN 1 ELSE 0 END FROM keep_bindings b`+where+` ORDER BY keep_id,title_key`+store.ForUpdate(d), func(rows *sql.Rows) error {
 		var k [2]int64
 		var b binding
 		var note, moved, rests int64

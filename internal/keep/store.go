@@ -77,6 +77,7 @@ type Keep struct {
 const (
 	ReasonOwner   = "owner"   // a person; the source is their ID
 	ReasonList    = "list"    // a list; the source is its ID (keep_lists)
+	ReasonLeft    = "left"    // a list that wants it no more, and keeps what is held of it
 	ReasonRequest = "request" // somebody asked and it was approved; the source is who asked
 )
 
@@ -609,8 +610,12 @@ func nonNil(s []string) []string {
 
 // Add takes the parent lock even on conflict. A concurrent last removal
 // either waits or finishes first, in which case this inserts a new keep.
-// ErrAlreadyKept is returned before adding a reason if the settings differ.
+// ErrAlreadyKept is returned before adding a reason if the settings differ. That
+// of a list is written with what the list says of the title, by the leader (Lists).
 func (s *Store) Add(ctx context.Context, k Keep, r Reason) (Keep, error) {
+	if r.ofList() {
+		return Keep{}, errListsOwn
+	}
 	return s.add(ctx, k, r, "")
 }
 
@@ -743,37 +748,27 @@ func (s *Store) keptAs(ctx context.Context, k Keep, now Story) error {
 	return err
 }
 
-// insertReason adds r, and has the work begin if nothing live kept the title
-// before (takeUp, with batch); a show's begins with its pass. taken: that is so, or
-// the title has a job that is a person's now, a change to notify of. The keep is
-// locked. A list's reason counts from here on: its title is kept.
+// insertReason adds r, and has the work begin if nobody wished for the title
+// itself before (takeUp, with batch); a show's begins with its pass. A list that
+// left it has its reason back. taken: work began, or the title has a job that is a
+// person's now, a change to notify of. The keep is locked.
 func (s *Store) insertReason(ctx context.Context, tx *sql.Tx, k Keep, r Reason, now int64, batch string) (taken bool, err error) {
 	st := s.WithTx(tx)
 	was, err := st.standing(ctx, k.ID)
 	if err != nil {
 		return false, err
 	}
-	n, err := changedRows(tx.ExecContext(ctx, `INSERT INTO keep_reasons(keep_id,reason,source,created_at) VALUES(?,?,?,?) ON CONFLICT DO NOTHING`, k.ID, r.Reason, r.Source, now))
-	if err != nil {
-		return false, err
-	}
-	again := false // a list has it again
-	is := standing{live: true}
+	var back int64
 	if r.Reason == ReasonList {
-		if ok, err := st.applied(ctx, "keep", listStep); err != nil {
-			return false, err
-		} else if ok {
-			if _, err := tx.ExecContext(ctx, `UPDATE keep_list_titles SET state=?,after_at=0 WHERE title_key=? AND CAST(list_id AS TEXT)=?`, ListKept, k.TitleKey, r.Source); err != nil {
-				return false, err
-			}
-		}
-		if is, err = st.standing(ctx, k.ID); err != nil {
+		if back, err = changedRows(tx.ExecContext(ctx, `UPDATE keep_reasons SET reason=? WHERE keep_id=? AND reason=? AND source=?`, ReasonList, k.ID, ReasonLeft, r.Source)); err != nil {
 			return false, err
 		}
-		again = n == 0 && is.live && !was.live
 	}
-	if n == 0 && !again {
-		return false, nil
+	if back == 0 {
+		n, err := changedRows(tx.ExecContext(ctx, `INSERT INTO keep_reasons(keep_id,reason,source,created_at) VALUES(?,?,?,?) ON CONFLICT DO NOTHING`, k.ID, r.Reason, r.Source, now))
+		if err != nil || n == 0 {
+			return false, err
+		}
 	}
 	st.tellList()
 	up, err := st.rerankKeep(ctx, k.ID, k.Scope)
@@ -787,7 +782,7 @@ func (s *Store) insertReason(ctx context.Context, tx *sql.Tx, k Keep, r Reason, 
 			return false, err
 		}
 	}
-	if again {
+	if back > 0 {
 		err = st.tellListed(ctx, r, EventListBack, k.TitleKey)
 	} else {
 		err = st.recordKept(ctx, k, r)
@@ -795,9 +790,9 @@ func (s *Store) insertReason(ctx context.Context, tx *sql.Tx, k Keep, r Reason, 
 	switch {
 	case err != nil || r.Reason == ReasonMonitor:
 		return false, err
-	case !is.live || k.Scope == ScopeShow:
+	case k.Scope == ScopeShow:
 		return up, nil
-	case !was.live:
+	case !was.own:
 		return true, s.takeUp(ctx, tx, k, batch, was)
 	case batch == "":
 		return up, nil
@@ -821,14 +816,22 @@ func (k Keep) covers(title core.RatingKey) bool {
 }
 
 func validReason(reason string) bool {
-	return reason == ReasonOwner || reason == ReasonList || reason == ReasonMonitor || reason == ReasonRequest
+	return reason == ReasonOwner || reason == ReasonList || reason == ReasonLeft || reason == ReasonMonitor || reason == ReasonRequest
 }
+
+// ofList reports whether r is the reason of a list, in either form.
+func (r Reason) ofList() bool { return r.Reason == ReasonList || r.Reason == ReasonLeft }
+
+var errListsOwn = errors.New("keep: the reason of a list changes with the list alone")
 
 // RemoveReason drops the keep with its last reason. Only its former
 // holds are candidates for cleanup. Provider items are never touched. A show
 // without a reason is not kept any more; it goes when a pass has let go of its
-// episodes.
+// episodes. A list's reason goes with what the list says of the title.
 func (s *Store) RemoveReason(ctx context.Context, id int64, r Reason) (bool, error) {
+	if r.ofList() {
+		return false, errListsOwn
+	}
 	removed, _, err := s.removeReason(ctx, id, r)
 	return removed, err
 }
@@ -883,15 +886,17 @@ func (s *Store) removeReason(ctx context.Context, id int64, r Reason) (removed, 
 				return err
 			}
 			is, err := st.standing(ctx, id)
-			if err == nil && k.Scope == ScopeShow && is.live {
+			if err == nil && k.Scope == ScopeShow && is.own {
 				left, err = st.wishesChanged(ctx, sh, r)
 				return err
 			}
-			if left = err == nil && was.live && !is.live; !left {
+			if left = err == nil && was.own && !is.own; !left {
 				return err
 			}
 			if is.show {
-				err = s.leaveToShow(ctx, tx, id)
+				if err = s.leaveToShow(ctx, tx, id); err == nil && is.rests {
+					err = st.lookAgain(ctx, id)
+				}
 			} else {
 				err = st.rest(ctx, k)
 			}

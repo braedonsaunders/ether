@@ -27,9 +27,10 @@ func TestNextListed(t *testing.T) {
 	on.on, on.counts = true, true
 	beyond := whole
 	beyond.on = true
-	grown, first := on, on
-	grown.asks = true
+	grown, first, beyondGrown, off, beyondLeft := on, on, beyond, whole, beyond
+	grown.asks, beyondGrown.asks = true, true
 	first.imports = true
+	off.left, beyondLeft.left = true, true
 	part := listFacts{on: true, counts: true}
 	partOfFirst := listFacts{on: true, counts: true, admits: true, imports: true}
 	for _, c := range []struct {
@@ -37,13 +38,16 @@ func TestNextListed(t *testing.T) {
 		f    listFacts
 		want map[ListState]ListState // of the states that change
 	}{
-		{"on it", on, map[ListState]ListState{"": ListWaiting, ListNew: ListWaiting, ListBeyond: ListWaiting, ListLeaving: ListWaiting, ListLeft: ListWaiting}},
-		{"on it, which grew suddenly", grown, map[ListState]ListState{"": ListAsking, ListNew: ListAsking, ListBeyond: ListWaiting, ListLeaving: ListWaiting, ListLeft: ListWaiting}},
-		{"on it, all of which was confirmed", first, map[ListState]ListState{"": ListWaiting, ListNew: ListWaiting, ListBeyond: ListWaiting, ListAsking: ListWaiting, ListLeaving: ListWaiting, ListLeft: ListWaiting}},
-		{"not among the first ones", beyond, map[ListState]ListState{"": ListBeyond, ListNew: ListBeyond, ListWaiting: ListBeyond, ListAsking: ListBeyond, ListKept: ListLeaving}},
+		{"on it", on, map[ListState]ListState{"": ListWaiting, ListNew: ListWaiting, ListBeyond: ListWaiting, ListLeaving: ListKept, ListLeft: ListWaiting}},
+		{"on it, which grew suddenly", grown, map[ListState]ListState{"": ListAsking, ListNew: ListAsking, ListBeyond: ListWaiting, ListLeaving: ListKept, ListLeft: ListWaiting}},
+		{"on it, all of which was confirmed", first, map[ListState]ListState{"": ListWaiting, ListNew: ListWaiting, ListBeyond: ListWaiting, ListAsking: ListWaiting, ListLeaving: ListKept, ListLeft: ListWaiting}},
+		{"not among the first ones", beyond, map[ListState]ListState{"": ListBeyond, ListNew: ListBeyond, ListWaiting: ListBeyond, ListKept: ListLeaving}},
+		{"not among the first ones of one that grew suddenly", beyondGrown, map[ListState]ListState{"": ListAsking, ListNew: ListAsking, ListWaiting: ListBeyond, ListKept: ListLeaving}},
+		{"not among the first ones, and had left before", beyondLeft, map[ListState]ListState{"": ListLeft, ListNew: ListLeft, ListBeyond: ListLeft, ListWaiting: ListLeft, ListKept: ListLeaving}},
 		{"gone", whole, map[ListState]ListState{ListNew: "", ListBeyond: "", ListWaiting: "", ListAsking: "", ListKept: ListLeaving}},
+		{"gone, and had left before", off, map[ListState]ListState{ListNew: ListLeft, ListBeyond: ListLeft, ListWaiting: ListLeft, ListAsking: ListLeft, ListKept: ListLeaving}},
 		{"in a part", part, map[ListState]ListState{"": ListNew}},
-		{"in a part of the first import", partOfFirst, map[ListState]ListState{"": ListWaiting, ListNew: ListWaiting, ListBeyond: ListWaiting, ListAsking: ListWaiting, ListLeaving: ListWaiting, ListLeft: ListWaiting}},
+		{"in a part of the first import", partOfFirst, map[ListState]ListState{"": ListWaiting, ListNew: ListWaiting, ListBeyond: ListWaiting, ListAsking: ListWaiting, ListLeaving: ListKept, ListLeft: ListWaiting}},
 		{"not in a part", listFacts{}, nil},
 	} {
 		for _, state := range listStates {
@@ -80,7 +84,7 @@ func TestNextListed(t *testing.T) {
 	for _, state := range listStates {
 		for n := range 1 << 10 {
 			bit := func(i int) bool { return n>>i&1 == 1 }
-			f := listFacts{state: state, on: bit(0), counts: bit(1), whole: bit(2), admits: bit(3), imports: bit(4), asks: bit(5), keeps: bit(6), locked: bit(7), others: bit(8), stays: bit(9)}
+			f := listFacts{state: state, on: bit(0), counts: bit(1), whole: bit(2), admits: bit(3), imports: bit(4), asks: bit(5), left: bit(6), locked: bit(7), others: bit(8), stays: bit(9)}
 			next, move := nextListed(f)
 			name := fmt.Sprintf("%+v: %q, %d", f, next, move)
 			switch {
@@ -92,8 +96,10 @@ func TestNextListed(t *testing.T) {
 				t.Error("a keep was changed without looking:", name)
 			case move == listRelease && f.stays && !f.others:
 				t.Error("something held went:", name)
-			case !f.locked && f.keeps && next == "" && state != "" && state != ListNew && state != ListBeyond && state != ListAsking:
+			case !f.locked && (state == ListKept || state == ListLeaving) && next != ListKept && next != ListLeaving:
 				t.Error("a keep was forgotten:", name)
+			case !f.locked && f.whole && !f.on && f.left && state != ListKept && state != ListLeaving && state != ListStopped && next != ListLeft:
+				t.Error("what is held of it was forgotten:", name)
 			}
 		}
 	}
@@ -122,6 +128,7 @@ type listsWorld struct {
 	addsOn bool
 	line   int // seasons in line
 	noName map[core.RatingKey]bool
+	second []core.RatingKey // what the source of a second list has, "b:1"
 }
 
 func newListsWorld(t *testing.T, c ListChoice, has ...core.RatingKey) *listsWorld {
@@ -140,8 +147,8 @@ func newListsWorld(t *testing.T, c ListChoice, has ...core.RatingKey) *listsWorl
 	}}
 	w.feeder = &Lists{Store: s, Profile: w.svc.ProfileFor, AddsOn: func() bool { return w.addsOn },
 		Read: func(_ context.Context, source string) (ListReading, error) {
-			if source != "a:1" {
-				return ListReading{}, errors.New("another source")
+			if source == "b:1" {
+				return ListReading{Titles: w.second, Complete: true}, nil
 			}
 			return ListReading{Titles: w.has, Complete: !w.part}, w.failed
 		},
@@ -190,7 +197,7 @@ func (w *listsWorld) finish() {
 func (w *listsWorld) states() map[core.RatingKey]ListState {
 	w.t.Helper()
 	out := map[core.RatingKey]ListState{}
-	check(w.t, w.s.each(w.t.Context(), `SELECT title_key,state FROM keep_list_titles`, func(r *sql.Rows) error {
+	check(w.t, w.s.each(w.t.Context(), `SELECT title_key,state FROM keep_list_titles WHERE list_id=1`, func(r *sql.Rows) error {
 		var key core.RatingKey
 		var state ListState
 		err := r.Scan(&key, &state)
@@ -792,19 +799,60 @@ func TestListFirst(t *testing.T) {
 	if _, ok := w.keep(all[1]); ok {
 		t.Error("one that nothing is held of, and that fell out, is still kept")
 	}
-	w.read(append(films(200, 25), turned...)...) // new ones, all among the first
-	if n := w.now().Titles; n[ListAsking] != 25 {
-		t.Error("25 new ones:", n)
+	// New ones, some of them among the first: the question is about all.
+	w.read(append(append(films(200, 10), turned...), films(210, 20)...)...)
+	if n := w.now().Titles; n[ListAsking] != 30 {
+		t.Error("30 new ones:", n)
+	}
+	check(t, w.svc.AnswerList(ctx, keeper, w.list.ID, w.now().Revision, true))
+	w.feed()
+	if n := w.now().Titles; n[ListAsking] != 0 || n[ListKept]+n[ListWaiting] != 30 || w.states()[core.MovieKey(210)] != ListBeyond {
+		t.Error("after a yes:", n)
 	}
 	must(w.svc.SwitchOnList(ctx, keeper, ListChoice{Source: "a:1"}))
 	w.feed()
-	if n := w.now().Titles; n[ListAsking]+n[ListBeyond]+n[ListLeft] != 0 || n[ListKept]+n[ListWaiting] != 125 {
+	if n := w.now().Titles; n[ListAsking]+n[ListBeyond]+n[ListLeft] != 0 || n[ListKept]+n[ListWaiting] != 130 {
 		t.Error("the whole list was asked for:", n)
 	}
 	must(w.svc.SwitchOnList(ctx, keeper, ListChoice{Source: "a:1", First: 200})) // fewer than all is no more
 	w.read(append(films(300, 50), w.has...)...)
 	if n := w.now().Titles; n[ListAsking] != 50 {
 		t.Error("growth after a choice that asks for no more:", n)
+	}
+}
+
+// The first ones of a list that turns over every day are followed for ten days: never
+// a question, never more than so many wanted, and what is held is not lost.
+func TestListFirstOfAnotherOrder(t *testing.T) {
+	all := films(1, 200)
+	w := newListsWorld(t, ListChoice{First: 20}, all...)
+	held := map[core.RatingKey]bool{}
+	for day := range 10 {
+		turned := append(slices.Clone(all[day*17:]), all[:day*17]...)
+		w.read(turned...)
+		for range 4 {
+			w.finish()
+			w.feed()
+		}
+		n := w.now().Titles
+		if n[ListAsking]+n[ListLeaving]+n[ListWaiting] != 0 || n[ListKept] != 20 || n[ListKept]+n[ListLeft]+n[ListBeyond] != 200 {
+			t.Fatalf("day %d: %v", day, n)
+		}
+		states := w.states()
+		for i, key := range turned[:20] {
+			if states[key] != ListKept {
+				t.Errorf("day %d: %v is %s", day, key, states[key])
+			}
+			if i%5 == 0 && !held[key] {
+				w.hold(key)
+				held[key] = true
+			}
+		}
+		for key := range held {
+			if _, ok := w.keep(key); !ok {
+				t.Errorf("day %d: %v was held and is gone", day, key)
+			}
+		}
 	}
 }
 
@@ -952,9 +1000,6 @@ func TestListOff(t *testing.T) {
 	for range 2 {
 		check(t, w.svc.SwitchOffList(ctx, keeper, w.list.ID))
 	}
-	if got := must(w.s.Get(ctx, must(w.s.Find(ctx, core.MovieKey(5), ScopeTitle, AutoSlot)).ID)); must(w.s.wanted(ctx, got.ID)) {
-		t.Error("a title of a list that is off is still wanted before anything was seen to")
-	}
 	w.read(films(1, 40)...) // of a list that is off nobody asks
 	w.is("off", map[core.RatingKey]ListState{core.MovieKey(1): ListLeft, core.MovieKey(2): ListLeft})
 	if got := w.keptInOrder(); len(got) != 2 {
@@ -1025,6 +1070,7 @@ func TestListsPlans(t *testing.T) {
 		{"jobs that wait for an account", "keep_jobs_wait_account", listJobsFullSQL(store.DialectOf(w.db)), []any{now, 20}},
 		{"shows due", "keep_titles_look", listShowsDueSQL, []any{now, 20}},
 		{"leaving", "keep_list_titles_leaving", leavingTitleSQL, []any{now}},
+		{"departures", "keep_list_titles_leaving", `SELECT EXISTS(` + leavingTitleSQL + `)`, []any{now}},
 		{"waiting", "keep_list_titles_waiting", waitingTitleSQL, []any{now, now}},
 		{"next", "keep_list_titles_after", nextAfterSQL, []any{now}},
 	} {
@@ -1086,12 +1132,73 @@ func TestListsAndPeopleAtOnce(t *testing.T) {
 		t.Fatal(errors.Join(failed...))
 	}
 	w.read(has...)
-	var wrong int
-	check(t, w.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM keep_list_titles l JOIN keep_titles k ON k.title_key=l.title_key JOIN keep_reasons r ON r.keep_id=k.id
- WHERE l.state='stopped' AND r.reason='list'`).Scan(&wrong))
-	if wrong != 0 {
-		t.Errorf("%d stopped titles are kept by the list", wrong)
+	if said := w.agree(); said != len(has) {
+		t.Errorf("the list says something of %d titles", said)
 	}
+}
+
+// agree checks that what a list says of each title and the reasons of its keep are
+// the same, and returns of how many titles something is said.
+func (w *listsWorld) agree() (said int) {
+	w.t.Helper()
+	type at struct {
+		list int64
+		key  core.RatingKey
+	}
+	says, reasons := map[at]ListState{}, map[at]string{}
+	check(w.t, w.s.each(w.t.Context(), `SELECT list_id,title_key,state FROM keep_list_titles`, func(r *sql.Rows) error {
+		var a at
+		var state ListState
+		err := r.Scan(&a.list, &a.key, &state)
+		says[a] = state
+		return err
+	}))
+	check(w.t, w.s.each(w.t.Context(), `SELECT CAST(r.source AS BIGINT),k.title_key,r.reason FROM keep_reasons r JOIN keep_titles k ON k.id=r.keep_id WHERE r.reason IN ('list','left')`, func(r *sql.Rows) error {
+		var a at
+		var reason string
+		err := r.Scan(&a.list, &a.key, &reason)
+		if reasons[a] != "" {
+			w.t.Errorf("%v has two reasons of one list", a)
+		}
+		reasons[a] = reason
+		return err
+	}))
+	for a, state := range says {
+		want := map[ListState]string{ListKept: ReasonList, ListLeaving: ReasonList, ListLeft: ReasonLeft}[state]
+		if got := reasons[a]; got != want && !(got == ReasonLeft && (state == ListWaiting || state == ListBeyond)) {
+			w.t.Errorf("%v is %s, its reason %q", a, state, got)
+		}
+		delete(reasons, a)
+	}
+	for a, reason := range reasons {
+		w.t.Errorf("%v has the reason %q, and the list does not say so", a, reason)
+	}
+	return len(says)
+}
+
+// A stop finds the title on a list that came to have it while it waited for another.
+func TestStopSeesNewList(t *testing.T) {
+	film := core.MovieKey(1)
+	l := newListsWorld(t, ListChoice{}, film)
+	l.feed()
+	w := newRaceWorld(t, l.showWorld)
+	must(l.svc.SwitchOnList(w.ctx, keeper, ListChoice{Source: "b:1"}))
+	l.second = []core.RatingKey{film}
+	hold := w.begin(func(ctx context.Context, tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `SELECT id FROM keep_lists WHERE id=? FOR UPDATE`, l.list.ID)
+		return err
+	})
+	done := w.start(func(ctx context.Context) error { _, err := l.svc.Stop(ctx, keeper, film); return err })
+	l.feed()
+	check(t, hold.Commit())
+	check(t, <-done)
+	l.feed()
+	var stopped int
+	check(t, w.db.QueryRowContext(w.ctx, `SELECT COUNT(*) FROM keep_list_titles WHERE state='stopped'`).Scan(&stopped))
+	if _, kept := l.keep(film); kept || stopped != 2 {
+		t.Errorf("kept %v, stopped on %d lists", kept, stopped)
+	}
+	l.agree()
 }
 
 // A stop waits for a list before it holds the title, as the leader takes them.
@@ -1163,40 +1270,128 @@ func TestLeftWarnsOfNothing(t *testing.T) {
 	}
 }
 
-// An episode that a person switched on by itself stays wanted when its show has
-// left its lists, whether something of the show is held or not: that is the person's
-// wish, not the list's. Its work goes on.
-func TestChosenEpisodeOfLeftShow(t *testing.T) {
+// An episode that a person switches on in a show only lists keep is theirs, as after a
+// press on it: with one list or two, whatever is held of the show, and when the lists
+// have left and let go. Switched off it is gone, whatever the lists want.
+func TestOwnEpisodeOfListShow(t *testing.T) {
+	ctx := t.Context()
+	show, two := core.ShowKey(showNumber), actor(2, "sources.manage")
 	for _, held := range []bool{true, false} {
-		t.Run(strconv.FormatBool(held), func(t *testing.T) {
-			ctx := t.Context()
-			show := core.ShowKey(showNumber)
-			w := newListsWorld(t, ListChoice{}, show)
-			w.feed()
-			w.show, _ = w.keep(show)
-			w.pass(20)
-			if held {
-				w.hold(sxe(1, 1))
-			}
-			w.choose(sxe(1, 2), choiceOn)
-			chosen, _ := w.keep(sxe(1, 2))
-			j := must(w.s.AddJob(ctx, Job{KeepID: chosen.ID, Kind: JobAdd}))
-			w.read()
-			w.pass(20)
-			w.is("left", map[core.RatingKey]ListState{show: ListLeft})
-			for n, want := range map[int]struct{ kept, wanted bool }{1: {held, false}, 2: {true, true}, 3: {}} {
-				k, kept := w.keep(sxe(1, n))
-				if kept != want.kept {
-					t.Errorf("episode %d is kept: %v", n, kept)
+		for _, lists := range []int{1, 2} {
+			t.Run(fmt.Sprint(held, lists), func(t *testing.T) {
+				w := newListsWorld(t, ListChoice{Shows: &Policy{Seasons: []int{1}}}, show)
+				l := &w.showWorld.list
+				l.Episodes = append(l.Episodes, core.ListedEpisode{Key: sxe(2, 1), Season: 2, Episode: 1, IDs: core.IDs{TMDB: 2001}, AirDate: day(9)})
+				l.Seasons = append(l.Seasons, core.ListedSeason{Season: 2, Count: 1, Whole: true})
+				if lists == 2 {
+					w.second = []core.RatingKey{show}
+					must(w.svc.SwitchOnList(ctx, keeper, ListChoice{Source: "b:1"}))
 				}
-				if kept && (must(w.s.wanted(ctx, k.ID)) != want.wanted || must(w.s.permitted(ctx, Job{KeepID: k.ID, Kind: JobSeason})) != want.wanted) {
-					t.Errorf("episode %d is wanted: %v", n, !want.wanted)
+				w.feed()
+				w.show, _ = w.keep(show)
+				w.pass(20)
+				if held {
+					w.hold(sxe(1, 1))
 				}
-			}
-			if j = must(w.s.Job(ctx, j.ID)); !j.active() {
-				t.Error("the job of the chosen one ended")
-			}
-		})
+				mine := []core.RatingKey{sxe(1, 2), sxe(2, 1)} // one the show keeps, and one it does not want
+				own := func(when string) {
+					t.Helper()
+					for _, key := range mine {
+						k, ok := w.keep(key)
+						if !ok || !slices.Contains(must(w.s.Reasons(ctx, k.ID)), two.reason()) || !must(w.s.wanted(ctx, k.ID)) {
+							t.Fatalf("%s: %v is kept: %v", when, key, ok)
+						}
+						jobs := activeJobs(t, w.s, k)
+						if len(jobs) != 1 {
+							t.Fatalf("%s: %v has %d jobs", when, key, len(jobs))
+						}
+						if rank, _ := w.s.rankNow(t, jobs[0]); rank != 0 {
+							t.Errorf("%s: %v has the rank of a list", when, key)
+						}
+					}
+				}
+				for range 2 {
+					for _, key := range mine {
+						must(w.svc.ChooseEpisode(ctx, two, show, key, "", true))
+					}
+					own("switched on")
+				}
+				w.pass(20)
+				own("after a pass")
+				w.read()
+				w.pass(20)
+				own("after the first list left")
+				w.second = []core.RatingKey{other}
+				check(t, w.s.LookAtList(ctx, "b:1"))
+				w.feed()
+				w.pass(20)
+				own("after all lists left")
+				must(w.svc.LetGoOfLeft(ctx, keeper, w.list.ID))
+				if lists == 2 {
+					must(w.svc.LetGoOfLeft(ctx, keeper, w.list.ID+1))
+				}
+				w.pass(20)
+				own("after what they left was let go")
+				if _, ok := w.keep(show); ok {
+					t.Error("the show stays")
+				}
+
+				w.read(show)
+				w.show, _ = w.keep(show)
+				w.pass(20)
+				for _, key := range mine {
+					must(w.svc.ChooseEpisode(ctx, two, show, key, "", false))
+				}
+				w.pass(20)
+				for _, key := range mine {
+					if _, ok := w.keep(key); ok {
+						t.Error("switched off, and still kept:", key)
+					}
+				}
+				must(w.svc.ChooseEpisode(ctx, two, show, sxe(1, 2), "", true))
+				w.pass(20)
+				k, _ := w.keep(sxe(1, 2))
+				if r := must(w.s.Reasons(ctx, k.ID)); len(r) != 2 {
+					t.Error("on again it is the person's and the show's:", r)
+				}
+			})
+		}
+	}
+}
+
+// What is chosen in a left show is a person's too, and a person who keeps the show
+// chooses for the show, as before.
+func TestChooseInLeftShow(t *testing.T) {
+	ctx := t.Context()
+	show, two := core.ShowKey(showNumber), actor(2, "sources.manage")
+	w := newListsWorld(t, ListChoice{}, show)
+	w.feed()
+	w.show, _ = w.keep(show)
+	w.pass(20)
+	w.hold(sxe(1, 1))
+	w.read()
+	w.pass(20)
+	must(w.svc.ChooseEpisode(ctx, two, show, sxe(1, 2), "", true))
+	w.pass(20)
+	k, ok := w.keep(sxe(1, 2))
+	if !ok || !slices.Equal(must(w.s.Reasons(ctx, k.ID)), []Reason{two.reason()}) {
+		t.Error("kept:", ok)
+	}
+	must(w.svc.KeepShow(ctx, two, show, &Policy{Seasons: []int{2}}))
+	must(w.svc.ChooseEpisode(ctx, two, show, sxe(1, 3), "", true))
+	w.pass(20)
+	k, _ = w.keep(sxe(1, 3))
+	if r := must(w.s.Reasons(ctx, k.ID)); !slices.Equal(r, []Reason{showReason(w.show.ID)}) {
+		t.Error("chosen in a person's show:", r)
+	}
+	// The person goes, the list's share stays left, and with it no choice.
+	must(w.svc.UnkeepShow(ctx, two, show))
+	w.pass(20)
+	if _, ok := w.keep(sxe(1, 3)); ok {
+		t.Error("what a person chose for a show they do not keep any more stays")
+	}
+	if _, ok := w.keep(sxe(1, 1)); !ok {
+		t.Error("what is held went")
 	}
 }
 
@@ -1276,24 +1471,74 @@ func TestLeftShowPolicy(t *testing.T) {
 	}
 }
 
-// Every way the last live reason of a title goes and one comes again, with every
-// kind of work under way for it.
+// work is every kind of work that can be under way for the film k.
+var workOfFilm = map[string]func(w *listsWorld, k Keep){
+	"no work": func(w *listsWorld, k Keep) { w.exec(`DELETE FROM keep_jobs WHERE keep_id=?`, k.ID) },
+	"queued":  func(*listsWorld, Keep) {},
+	"running": func(w *listsWorld, k Keep) {
+		w.exec(`UPDATE keep_jobs SET status='running',owner_node='n',lease_until=?,due_at=NULL WHERE id=(SELECT MAX(id) FROM keep_jobs WHERE keep_id=?)`, ms(testEpoch.Add(time.Hour)), k.ID)
+	},
+	"waiting for days": func(w *listsWorld, k Keep) {
+		w.exec(`UPDATE keep_jobs SET status='waiting',outcome='no-release',adds=3,tried=4,wait_until=?,due_at=?,waiting_since=1 WHERE id=(SELECT MAX(id) FROM keep_jobs WHERE keep_id=?)`, ms(testEpoch.Add(72*time.Hour)), ms(testEpoch.Add(72*time.Hour)), k.ID)
+	},
+	"failed": func(w *listsWorld, k Keep) {
+		w.exec(`UPDATE keep_jobs SET status='failed',outcome='exhausted',adds=10,due_at=NULL WHERE id=(SELECT MAX(id) FROM keep_jobs WHERE keep_id=?)`, k.ID)
+		check(w.t, w.s.refreshNeeds(w.t.Context(), oneBinding, k.ID, int64(k.TitleKey)))
+	},
+	"a pick that failed": func(w *listsWorld, k Keep) {
+		w.exec(`UPDATE keep_jobs SET status='failed',outcome='exhausted',reason='picked',due_at=NULL WHERE id=(SELECT MAX(id) FROM keep_jobs WHERE keep_id=?)`, k.ID)
+		check(w.t, w.s.refreshNeeds(w.t.Context(), oneBinding, k.ID, int64(k.TitleKey)))
+	},
+	"an add is open": func(w *listsWorld, k Keep) {
+		w.exec(`UPDATE keep_jobs SET status='waiting',outcome='downloading',wait_until=?,due_at=? WHERE id=(SELECT MAX(id) FROM keep_jobs WHERE keep_id=?)`, ms(testEpoch.Add(time.Hour)), ms(testEpoch.Add(time.Hour)), k.ID)
+		w.exec(`INSERT INTO keep_dispatches(dispatch_id,provider_id,provider_kind,account_fp,credential_fp,content_key,purpose,job_id,keep_id,title_key,claim_id,install_id,node,state,authorized_at,read_at,updated_at)
+ SELECT 'd','p','torbox','a','c',?,'keep-new',id,keep_id,title_key,'','','a','authorized',?,?,? FROM keep_jobs WHERE id=(SELECT MAX(id) FROM keep_jobs WHERE keep_id=?)`, hashA, ms(testEpoch), ms(testEpoch), ms(testEpoch), k.ID)
+	},
+}
+
+// filmAt is a film a list keeps, with a copy ("held"), one that was lost, or none.
+func (w *listsWorld) filmAt(film core.RatingKey, copies string) Keep {
+	w.t.Helper()
+	k, _ := w.keep(film)
+	if copies != "never" {
+		w.hold(film)
+		w.exec(`UPDATE keep_jobs SET binding_revision=2 WHERE keep_id=?`, k.ID)
+	}
+	if copies == "lost" {
+		w.exec(`UPDATE keep_bindings SET hold_id=NULL WHERE keep_id=?`, k.ID)
+	}
+	return k
+}
+
+// at is how many jobs are at work for a film, how many bindings of it warn, and how
+// many adds are open.
+func (w *listsWorld) at(film core.RatingKey) (active, warns, open int) {
+	w.t.Helper()
+	check(w.t, w.db.QueryRowContext(w.t.Context(), `SELECT (SELECT COUNT(*) FROM keep_jobs j JOIN keep_titles t ON t.id=j.keep_id WHERE j.status IN ('queued','running','waiting') AND t.title_key=?),
+ (SELECT COUNT(*) FROM keep_bindings WHERE title_key=? AND job_need<>''),(SELECT COUNT(*) FROM keep_dispatches)`, film, film).Scan(&active, &warns, &open))
+	return active, warns, open
+}
+
+// Every way the last wish for a title goes and one comes again, with every kind of
+// work under way for it.
 func TestWantedComesAndGoes(t *testing.T) {
 	ctx := t.Context()
 	film := core.MovieKey(1)
 	two := actor(2, "sources.manage")
-	goes := map[string]func(w *listsWorld){
-		"the list has it no more": func(w *listsWorld) { w.read() },
-		"the list goes off":       func(w *listsWorld) { check(t, w.svc.SwitchOffList(ctx, keeper, w.list.ID)); w.feed() },
-		"a person unkeeps it after the list": func(w *listsWorld) {
-			must(w.svc.Keep(ctx, two, film))
+	request := Reason{ReasonRequest, "8"}
+	type way struct{ before, leave func(w *listsWorld) }
+	none := func(*listsWorld) {}
+	goes := map[string]way{
+		"the list has it no more": {none, func(w *listsWorld) { w.read() }},
+		"the list goes off":       {none, func(w *listsWorld) { check(t, w.svc.SwitchOffList(ctx, keeper, w.list.ID)); w.feed() }},
+		"a person unkeeps it, after the list": {func(w *listsWorld) { w.read(); must(w.svc.Keep(ctx, two, film)) },
+			func(w *listsWorld) { must(w.svc.UnkeepTitle(ctx, two, film)) }},
+		"a request ends, after the list": {func(w *listsWorld) {
 			w.read()
-			w.exec(`UPDATE keep_list_titles SET state='left' WHERE title_key=?`, film)
+			must(w.s.Add(ctx, Keep{TitleKey: film, Profile: "HD"}, request))
 			k, _ := w.keep(film)
-			w.exec(`INSERT INTO keep_reasons(keep_id,reason,source,created_at) VALUES(?,'list',?,1) ON CONFLICT DO NOTHING`, k.ID, strconv.FormatInt(w.list.ID, 10))
-			w.exec(`INSERT INTO keep_list_titles(list_id,title_key,place,state) VALUES(?,?,0,'left') ON CONFLICT DO NOTHING`, w.list.ID, film)
-			must(w.svc.UnkeepTitle(ctx, two, film))
-		},
+			must(w.s.AddJob(ctx, Job{KeepID: k.ID, Kind: JobAdd}))
+		}, func(w *listsWorld) { k, _ := w.keep(film); must(w.s.RemoveReason(ctx, k.ID, request)) }},
 	}
 	comes := map[string]func(w *listsWorld){
 		"the list has it again": func(w *listsWorld) {
@@ -1301,70 +1546,34 @@ func TestWantedComesAndGoes(t *testing.T) {
 			w.read(film)
 		},
 		"a person presses": func(w *listsWorld) { must(w.svc.Keep(ctx, two, film)) },
-		"a request": func(w *listsWorld) {
-			must(w.s.add(ctx, Keep{TitleKey: film, Profile: "HD"}, Reason{ReasonRequest, "8"}, "b"))
-		},
 	}
-	work := map[string]func(w *listsWorld, k Keep){
-		"no work": func(w *listsWorld, k Keep) { w.exec(`DELETE FROM keep_jobs`) },
-		"queued":  func(*listsWorld, Keep) {},
-		"running": func(w *listsWorld, k Keep) {
-			w.exec(`UPDATE keep_jobs SET status='running',owner_node='n',lease_until=?,due_at=NULL`, ms(testEpoch.Add(time.Hour)))
-		},
-		"waiting for days": func(w *listsWorld, k Keep) {
-			w.exec(`UPDATE keep_jobs SET status='waiting',outcome='no-release',adds=3,tried=4,wait_until=?,due_at=?,waiting_since=1`, ms(testEpoch.Add(72*time.Hour)), ms(testEpoch.Add(72*time.Hour)))
-		},
-		"failed": func(w *listsWorld, k Keep) {
-			w.exec(`UPDATE keep_jobs SET status='failed',outcome='exhausted',adds=10,due_at=NULL`)
-			check(t, w.s.refreshNeeds(ctx, oneBinding, k.ID, int64(film)))
-		},
-		"a pick that failed": func(w *listsWorld, k Keep) {
-			w.exec(`UPDATE keep_jobs SET status='failed',outcome='exhausted',reason='picked',due_at=NULL`)
-			check(t, w.s.refreshNeeds(ctx, oneBinding, k.ID, int64(film)))
-		},
-		"an add is open": func(w *listsWorld, k Keep) {
-			w.exec(`UPDATE keep_jobs SET status='waiting',outcome='downloading',wait_until=?,due_at=?`, ms(testEpoch.Add(time.Hour)), ms(testEpoch.Add(time.Hour)))
-			w.exec(`INSERT INTO keep_dispatches(dispatch_id,provider_id,provider_kind,account_fp,credential_fp,content_key,purpose,job_id,keep_id,title_key,claim_id,install_id,node,state,authorized_at,read_at,updated_at)
- SELECT 'd','p','torbox','a','c',?,'keep-new',id,keep_id,title_key,'','','a','authorized',?,?,? FROM keep_jobs`, hashA, ms(testEpoch), ms(testEpoch), ms(testEpoch))
-		},
-	}
-	for way, leave := range goes {
-		for kind, busy := range work {
+	for way, go_ := range goes {
+		for kind, busy := range workOfFilm {
 			for _, copies := range []string{"held", "lost", "never"} {
-				if copies == "never" && way == "a person unkeeps it after the list" {
+				if copies == "never" && strings.HasSuffix(way, "after the list") {
 					continue // it had ended with the list
 				}
 				for back, come := range comes {
 					t.Run(way+"/"+kind+"/"+copies+"/"+back, func(t *testing.T) {
 						w := newListsWorld(t, ListChoice{}, film)
 						w.feed()
-						k, _ := w.keep(film)
-						if copies != "never" {
-							w.hold(film)
-							w.exec(`UPDATE keep_jobs SET binding_revision=2`)
-						}
-						if copies == "lost" {
-							w.exec(`UPDATE keep_bindings SET hold_id=NULL`)
-						}
+						k := w.filmAt(film, copies)
+						go_.before(w)
+						w.exec(`UPDATE keep_jobs SET binding_revision=(SELECT b.revision FROM keep_bindings b WHERE b.keep_id=keep_jobs.keep_id)`)
 						busy(w, k)
-						leave(w)
+						go_.leave(w)
 						now, kept := w.keep(film)
 						if kept != (copies != "never") {
 							t.Fatal("kept:", kept)
 						}
-						var active, warns, open int
-						state := func() {
-							t.Helper()
-							check(t, w.db.QueryRowContext(ctx, `SELECT (SELECT COUNT(*) FROM keep_jobs j JOIN keep_titles t ON t.id=j.keep_id WHERE j.status IN ('queued','running','waiting') AND t.title_key=?),
- (SELECT COUNT(*) FROM keep_bindings WHERE title_key=? AND job_need<>''),(SELECT COUNT(*) FROM keep_dispatches)`, film, film).Scan(&active, &warns, &open))
-						}
-						state()
-						if active != 0 || warns != 0 || kept && must(w.s.wanted(ctx, now.ID)) || (open == 1) != (kind == "an add is open") {
+						active, warns, open := w.at(film)
+						if active != 0 || warns != 0 || kept && must(w.s.wanted(ctx, now.ID)) || kind != "an add is open" && open != 0 {
 							t.Fatalf("at rest: %d jobs, %d warnings, %d adds", active, warns, open)
 						}
+						w.agree()
 						come(w)
 						now, _ = w.keep(film)
-						state()
+						_, warns, _ = w.at(film)
 						jobs := activeJobs(t, w.s, now)
 						switch {
 						case !must(w.s.wanted(ctx, now.ID)) || warns != 0:
@@ -1384,5 +1593,280 @@ func TestWantedComesAndGoes(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+// Between the moment a list wants a title no more and the one in which that is seen
+// to, the title and its work are as they were, whoever does something meanwhile.
+func TestWhileLeaving(t *testing.T) {
+	ctx := t.Context()
+	film := core.MovieKey(1)
+	two := actor(2, "sources.manage")
+	marks := map[string]func(w *listsWorld){
+		"off": func(w *listsWorld) { check(t, w.svc.SwitchOffList(ctx, keeper, w.list.ID)) },
+		"gone from it": func(w *listsWorld) {
+			must(w.s.ReadList(ctx, w.now(), ListReading{Titles: []core.RatingKey{other}, Complete: true}))
+		},
+	}
+	again := func(w *listsWorld) {
+		if !w.now().On {
+			must(w.svc.SwitchOnList(ctx, keeper, ListChoice{Source: "a:1"}))
+		}
+		must(w.s.ReadList(ctx, w.now(), ListReading{Titles: []core.RatingKey{film, other}, Complete: true}))
+	}
+	type end struct {
+		state  ListState // of the list; of one that is held, if another
+		held   ListState
+		same   bool // its work goes on as it was
+		people bool // it is a person's
+		gone   bool // unless it is held
+	}
+	for name, c := range map[string]struct {
+		do  func(w *listsWorld)
+		end end
+	}{
+		"nothing":   {func(*listsWorld) {}, end{state: "", held: ListLeft, gone: true}},
+		"a restart": {func(w *listsWorld) { l := *w.feeder; w.feeder = &l }, end{state: "", held: ListLeft, gone: true}},
+		"a press":   {func(w *listsWorld) { must(w.svc.Keep(ctx, two, film)) }, end{same: true, people: true}},
+		"a press and an unkeep": {func(w *listsWorld) {
+			must(w.svc.Keep(ctx, two, film))
+			must(w.svc.UnkeepTitle(ctx, two, film))
+		}, end{state: "", held: ListLeft, gone: true}},
+		"a stop":         {func(w *listsWorld) { must(w.svc.Stop(ctx, keeper, film)) }, end{state: ListStopped, held: ListStopped, gone: true}},
+		"it is on again": {again, end{state: ListKept, held: ListKept, same: true}},
+		"a second list": {func(w *listsWorld) {
+			w.second = []core.RatingKey{film}
+			must(w.svc.SwitchOnList(ctx, keeper, ListChoice{Source: "b:1"}))
+			l := must(w.svc.Lists(ctx, keeper))[1]
+			must(w.s.ReadList(ctx, l, ListReading{Titles: w.second, Complete: true}))
+			must(w.s.db.ExecContext(ctx, `UPDATE keep_list_titles SET after_at=? WHERE state='leaving'`, ms(testEpoch.Add(time.Minute))))
+			w.feed() // it keeps it first
+			must(w.s.db.ExecContext(ctx, `UPDATE keep_list_titles SET after_at=0 WHERE state='leaving'`))
+		}, end{same: true}},
+	} {
+		for how, mark := range marks {
+			for kind, busy := range workOfFilm {
+				for _, copies := range []string{"held", "never"} {
+					t.Run(name+"/"+how+"/"+kind+"/"+copies, func(t *testing.T) {
+						w := newListsWorld(t, ListChoice{}, film, other)
+						w.feed()
+						k := w.filmAt(film, copies)
+						busy(w, k)
+						look := func() string {
+							var out string
+							check(t, w.s.each(ctx, `SELECT status,outcome,adds,tried FROM keep_jobs WHERE keep_id=? ORDER BY id`, func(r *sql.Rows) error {
+								var status, outcome string
+								var adds, tried int
+								err := r.Scan(&status, &outcome, &adds, &tried)
+								out += fmt.Sprintln(status, outcome, adds, tried)
+								return err
+							}, k.ID))
+							return out
+						}
+						before := look()
+						mark(w)
+						w.agree()
+						if !must(w.s.Departures(ctx)) || look() != before {
+							t.Fatal("the title was seen to already")
+						}
+						if name == "a press" && kind == "waiting for days" {
+							before = "" // hurried, as by a press on any list's title
+						}
+						c.do(w)
+						w.feed()
+						w.agree()
+						want, held := c.end.state, copies == "held"
+						if held {
+							want = c.end.held
+						}
+						if got := w.states()[film]; got != want {
+							t.Errorf("it is %q, want %q", got, want)
+						}
+						now, kept := w.keep(film)
+						if want := !c.end.gone || held && want != ListStopped; kept != want {
+							t.Fatal("kept:", kept)
+						}
+						if active, warns, _ := w.at(film); !c.end.same && (active != 0 || warns != 0) {
+							t.Errorf("%d jobs, %d warnings", active, warns)
+						}
+						if c.end.same && before != "" && look() != before {
+							t.Errorf("its work was\n%sand is\n%s", before, look())
+						}
+						if kept && must(w.s.wanted(ctx, now.ID)) != c.end.same {
+							t.Error("wanted:", !c.end.same)
+						}
+						if kept && slices.Contains(must(w.s.Reasons(ctx, now.ID)), two.reason()) != c.end.people {
+							t.Error("whose it is")
+						}
+					})
+				}
+			}
+		}
+	}
+}
+
+// 5,000 films and 250 shows leave at once. Nothing begins for a list until all were
+// seen to, and what a person presses meanwhile does.
+func TestManyLeave(t *testing.T) {
+	ctx := t.Context()
+	const filmsLeft, showsLeft, episodes = 5000, 250, 12
+	w := newListsWorld(t, ListChoice{}, films(1, 1)...)
+	w.feed()
+	source := strconv.FormatInt(w.list.ID, 10)
+	id := int64(1000)
+	h := must(w.s.PutHold(ctx, Hold{Protocol: "torrent", ContentKey: hashA}))
+	insert := func(query string, columns int, rows [][]any) {
+		for part := range slices.Chunk(rows, 500) {
+			w.exec(query+values(len(part), columns), slices.Concat(part...)...)
+		}
+	}
+	var titles, reasons, bindings, jobs, listed [][]any
+	title := func(key core.RatingKey, scope Scope, reason Reason, held bool) int64 {
+		id++
+		titles = append(titles, []any{id, key, scope, "HD", 1, 1})
+		reasons = append(reasons, []any{id, reason.Reason, reason.Source, 1})
+		if scope == ScopeShow {
+			return id
+		}
+		var hold any
+		if held {
+			hold = h.ID
+		}
+		bindings = append(bindings, []any{id, key, hold, store.BoolInt(held), 1})
+		jobs = append(jobs, []any{id, key, 1, 1, "add", "waiting", "no-release", ms(testEpoch), 1, 1, 1})
+		return id
+	}
+	for i, key := range films(1000, filmsLeft) {
+		title(key, ScopeTitle, Reason{ReasonList, source}, i%2 == 0)
+		listed = append(listed, []any{w.list.ID, key, i, ListKept})
+	}
+	for i := range showsLeft {
+		key := core.ShowKey(int64(5000 + i))
+		show := title(key, ScopeShow, Reason{ReasonList, source}, false)
+		listed = append(listed, []any{w.list.ID, key, filmsLeft + i, ListKept})
+		for e := range episodes {
+			title(core.EpisodeKey(int64(5000+i), 1, e+1), ScopeTitle, showReason(show), e%2 == 0)
+		}
+	}
+	insert(`INSERT INTO keep_titles(id,title_key,scope,profile,created_at,updated_at) VALUES `, 6, titles)
+	insert(`INSERT INTO keep_reasons(keep_id,reason,source,created_at) VALUES `, 4, reasons)
+	insert(`INSERT INTO keep_bindings(keep_id,title_key,hold_id,ever_held,revision) VALUES `, 5, bindings)
+	insert(`INSERT INTO keep_jobs(keep_id,title_key,keep_revision,binding_revision,kind,status,outcome,due_at,rank,created_at,updated_at) VALUES `, 11, jobs)
+	insert(`INSERT INTO keep_list_titles(list_id,title_key,place,state) VALUES `, 4, listed)
+
+	begun := time.Now()
+	check(t, w.svc.SwitchOffList(ctx, keeper, w.list.ID))
+	marked := time.Since(begun)
+	visit := func() (got []int64) {
+		must(w.s.WalkDueJobs(ctx, 64, func(j Job) (bool, error) {
+			got = append(got, j.KeepID)
+			_, err := w.db.ExecContext(ctx, `UPDATE keep_jobs SET status='done',due_at=NULL WHERE id=?`, j.ID)
+			return true, err
+		}))
+		return got
+	}
+	var longest time.Duration
+	n := 0
+	for ; ; n++ {
+		if n%1000 == 500 {
+			if got := visit(); len(got) != 0 {
+				t.Fatalf("after %d: jobs of lists began: %v", n, got)
+			}
+			if n == 1500 {
+				k := must(w.svc.Keep(ctx, actor(2, "sources.manage"), core.MovieKey(900)))
+				if got := visit(); !slices.Equal(got, []int64{k.ID}) {
+					t.Fatal("after a press:", got)
+				}
+			}
+		}
+		at := time.Now()
+		did, _, err := w.feeder.Depart(ctx)
+		check(t, err)
+		if longest = max(longest, time.Since(at)); !did {
+			break
+		}
+	}
+	all := time.Since(begun)
+	t.Logf("%d films and %d shows of %d episodes: marked in %v, seen to in %v, the longest one %v", filmsLeft, showsLeft, episodes, marked.Round(time.Millisecond), all.Round(time.Millisecond), longest.Round(time.Millisecond))
+	var left, active, wrong int
+	check(t, w.db.QueryRowContext(ctx, `SELECT (SELECT COUNT(*) FROM keep_list_titles WHERE state='left'),(SELECT COUNT(*) FROM keep_jobs WHERE status IN ('queued','running','waiting')),
+ (SELECT COUNT(*) FROM keep_reasons WHERE reason='list')`).Scan(&left, &active, &wrong))
+	if n != filmsLeft+showsLeft+1 || left != filmsLeft/2+showsLeft || active != 0 || wrong != 0 {
+		t.Errorf("%d seen to, %d left, %d jobs at work, %d still wanted", n, left, active, wrong)
+	}
+	w.agree()
+}
+
+// The reasons of lists are the lists' own.
+func TestListReasonsHaveOneWriter(t *testing.T) {
+	ctx := t.Context()
+	film := core.MovieKey(1)
+	w := newListsWorld(t, ListChoice{}, film)
+	w.feed()
+	k, _ := w.keep(film)
+	for _, r := range []Reason{w.list.reason(), w.list.left()} {
+		if _, err := w.s.Add(ctx, k, r); !errors.Is(err, errListsOwn) {
+			t.Error("added:", err)
+		}
+		if _, err := w.s.RemoveReason(ctx, k.ID, r); !errors.Is(err, errListsOwn) {
+			t.Error("removed:", err)
+		}
+	}
+	w.agree()
+}
+
+// What a list let go of wants nothing: once its copy went it is not held, and that is
+// nobody's problem, for a film and in what a show adds up. A loss that was open before
+// is looked at when it begins to rest.
+func TestLeftAsksNothing(t *testing.T) {
+	ctx := t.Context()
+	film, show := core.MovieKey(1), core.ShowKey(showNumber)
+	use := map[string]string{"p": "a"}
+	for name, c := range map[string]struct {
+		times int
+		why   string
+	}{
+		"no loss is known": {}, "again and again": {RepeatedLosses, lossDaily}, "given up": {1, lossGivenUp},
+		"a pick waits": {1, lossPick}, "its turn": {1, ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			w := newListsWorld(t, ListChoice{}, film, show)
+			w.feed()
+			w.finish()
+			w.feed()
+			w.show, _ = w.keep(show)
+			w.exec(`UPDATE keep_titles SET look_at=0 WHERE id=?`, w.show.ID)
+			w.pass(20)
+			var keeps []Keep
+			for _, key := range []core.RatingKey{film, sxe(1, 1)} {
+				w.hold(key)
+				k, _ := w.keep(key)
+				check(t, w.s.PutRoute(ctx, Route{HoldID: must(w.s.Bindings(ctx, k.ID))[0].HoldID, ProviderID: "p", AccountFP: "a", ItemID: "T", Origin: OriginMatched, Status: RoutePresent, Selection: Selection{All: true}, SeenAt: testEpoch}))
+				w.exec(`UPDATE keep_routes SET status='gone'`)
+				if c.times > 0 {
+					w.exec(`INSERT INTO keep_losses(keep_id,hold_id,account_fp,cause,at,times,due,why) SELECT keep_id,hold_id,'a','gone',1,?,?,? FROM keep_bindings WHERE keep_id=?`, c.times, ms(w.clock.db.AddDate(1, 0, 0)), c.why, k.ID)
+				}
+				check(t, w.s.refreshNeeds(ctx, oneBinding, k.ID, int64(key)))
+				keeps = append(keeps, k)
+			}
+			w.read()
+			w.pass(20)
+			for _, k := range keeps {
+				rows, _, err := w.s.readRows(ctx, Evidence{Accounts: use}, ` WHERE b.keep_id=?`, k.ID)
+				check(t, err)
+				if r := rows[0]; r.State.String() != "not-held/left" || r.Status() != StatusWaiting || r.Warning != "" || r.Loss != nil {
+					t.Errorf("%s: %s, %s, warns %q, loss %+v", k.TitleKey, r.State, r.Status(), r.Warning, r.Loss)
+				}
+				var later int
+				check(t, w.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM keep_losses WHERE keep_id=? AND ended IS NULL AND due>?`, k.ID, ms(w.clock.db)).Scan(&later))
+				if later != 0 {
+					t.Errorf("the loss of %s is not looked at", k.TitleKey)
+				}
+			}
+			all := must(w.s.showProgress(ctx, w.show.ID, use))
+			if sum := all.sum(); sum.Status != StatusWaiting || all.warns != 0 {
+				t.Errorf("the show: %+v, %d warn", sum, all.warns)
+			}
+		})
 	}
 }

@@ -879,7 +879,7 @@ func (s *Store) searchFound(ctx context.Context, found []step) error {
 	for _, m := range found {
 		if st, err := in.standing(ctx, m.keep); err != nil {
 			return err
-		} else if !st.live {
+		} else if !st.own {
 			continue
 		}
 		if _, err := in.AddJob(ctx, Job{KeepID: m.keep, TitleKey: m.to, Kind: JobAdd, Batch: batch}); err != nil {

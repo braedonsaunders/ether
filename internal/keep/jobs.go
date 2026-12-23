@@ -1,6 +1,7 @@
 package keep
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"database/sql"
@@ -609,7 +610,7 @@ const (
 	rankPeople = `rank=0 AND `
 	rankLists  = `rank=1 AND `
 
-	duePeopleSQL = `SELECT id,due_at FROM keep_jobs WHERE rank=0 AND due_at IS NOT NULL ORDER BY due_at,id`
+	duePeopleSQL = `SELECT id,revision,due_at FROM keep_jobs WHERE rank=0 AND due_at IS NOT NULL ORDER BY due_at,id`
 )
 
 func dueFirstSQL(rank string) string {
@@ -678,13 +679,16 @@ func (s *Store) DueJobs(ctx context.Context, n int) ([]Job, error) {
 // failing job nor work that becomes due during the pass can monopolize it.
 // Each page closes its rows before visit runs.
 //
+// visit reports whether the job was claimed.
+//
 // The jobs of titles people want come first, all that are due, and then those of
-// titles only lists want. Before each of these but the first the pass asks whether a
-// job of a person is due that it has not visited, and ends if so: the next one
-// begins with that. So a press waits for one job of a list at most, and every pass
-// does one of these if one is due. Until the index for that is built all jobs are
-// of one rank.
-func (s *Store) WalkDueJobs(ctx context.Context, pageSize int, visit func(Job) error) (time.Time, error) {
+// titles only lists want. Before each of these the pass asks whether titles are to
+// be let go that have left their lists (Departures), and once one was claimed,
+// whether a job of a person is due that it has not visited as it is now. It ends if
+// so: the next one begins with that. So a press waits for one job of a list at
+// most, and every pass does one of these if it may. Until the index for that is
+// built all jobs are of one rank.
+func (s *Store) WalkDueJobs(ctx context.Context, pageSize int, visit func(Job) (claimed bool, err error)) (time.Time, error) {
 	if pageSize <= 0 {
 		return time.Time{}, nil
 	}
@@ -699,35 +703,40 @@ func (s *Store) WalkDueJobs(ctx context.Context, pageSize int, visit func(Job) e
 	if ok, err := s.applied(ctx, "keep", listStep, listRankStep); err != nil {
 		return now, err
 	} else if !ok {
-		return now, s.walkDue(ctx, "", now, last, pageSize, visit)
+		return now, s.walkDue(ctx, "", now, last, pageSize, func(j Job) error { _, err := visit(j); return err })
 	}
-	visited := map[int64]bool{} // of people; soon only those that are due still
+	visited := map[int64]int64{} // people's jobs, by their revision; soon only those that are due still
 	if err := s.walkDue(ctx, rankPeople, now, last, pageSize, func(j Job) error {
-		visited[j.ID] = true
-		return visit(j)
+		visited[j.ID] = j.Revision
+		_, err := visit(j)
+		return err
 	}); err != nil {
 		return now, err
 	}
-	errOver := errors.New("a person's job is due")
-	first := true
+	errOver := errors.New("something comes before the jobs of lists")
+	done := false
 	if err := s.walkDue(ctx, rankLists, now, last, pageSize, func(j Job) error {
-		if !first {
+		if leaving, err := s.Departures(ctx); err != nil || leaving {
+			return cmp.Or(err, errOver)
+		}
+		if done {
 			due, err := s.peopleDue(ctx)
 			if err != nil {
 				return err
 			}
-			if len(due) > stuckPeople || slices.ContainsFunc(due, func(id int64) bool { return !visited[id] }) {
-				return errOver
-			}
-			if len(due) < len(visited) {
-				visited = map[int64]bool{}
-				for _, id := range due {
-					visited[id] = true
+			for id, revision := range due {
+				if at, met := visited[id]; !met || at != revision {
+					return errOver
 				}
 			}
+			if len(due) > stuckPeople {
+				return errOver
+			}
+			visited = due
 		}
-		first = false
-		return visit(j)
+		claimed, err := visit(j)
+		done = done || claimed
+		return err
 	}); err != nil && !errors.Is(err, errOver) {
 		return now, err
 	}
@@ -739,18 +748,19 @@ func (s *Store) WalkDueJobs(ctx context.Context, pageSize int, visit func(Job) e
 // job of a list.
 const stuckPeople = 64
 
-// peopleDue are the first jobs of people that are due now, one more than
-// stuckPeople at most.
-func (s *Store) peopleDue(ctx context.Context) (due []int64, err error) {
+// peopleDue are the first jobs of people that are due now, with their revisions, one
+// more than stuckPeople at most.
+func (s *Store) peopleDue(ctx context.Context) (map[int64]int64, error) {
 	now, err := s.DatabaseTime(ctx)
 	if err != nil {
 		return nil, err
 	}
+	due := map[int64]int64{}
 	return due, s.each(ctx, duePeopleSQL+limit(stuckPeople+1), func(rows *sql.Rows) error {
-		var id, at int64
-		err := rows.Scan(&id, &at)
+		var id, revision, at int64
+		err := rows.Scan(&id, &revision, &at)
 		if at <= ms(now) {
-			due = append(due, id)
+			due[id] = revision
 		}
 		return err
 	})

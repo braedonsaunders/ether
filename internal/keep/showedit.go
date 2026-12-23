@@ -274,11 +274,17 @@ func (s *Store) editShow(ctx context.Context, r Reason, id, revision int64, e Sh
 	return out, err
 }
 
+// takesAway reports whether next takes something away from what the show wants. One
+// that rests wants nothing, and keeps what it holds.
+func (sh showRow) takesAway(next Policy) bool { return !sh.left && sh.policy.narrows(next) }
+
 // narrowedBy is what the show wanted before, with what a person takes away from it
 // by next: all that wanted since the last pass that saw to such an edit.
 func (sh showRow) narrowedBy(next Policy) *Policy {
 	switch {
-	case !sh.policy.narrows(next):
+	case sh.left:
+		return nil // nothing it holds is taken away
+	case !sh.takesAway(next):
 		return sh.narrowed
 	case sh.narrowed == nil:
 		return &sh.policy.Policy
@@ -390,14 +396,13 @@ func (s *Store) showChanged(ctx context.Context, id int64) error {
 	return s.notify(ctx, tx)
 }
 
+// chooseEpisode is ChooseEpisode. In a show that people keep the choice is one of the
+// show's. In one that only lists keep an episode that is switched on is that
+// person's own: it is theirs as after a press on it, whatever the lists do.
 func (s *Store) chooseEpisode(ctx context.Context, p Principal, show, episode core.RatingKey, id string, on bool, list *core.EpisodeList) (byItself bool, err error) {
 	about := parseStory(id, "")
 	if id != "" && !about.Known() {
 		return false, ErrNotFound
-	}
-	choice, event := choiceOff, EventSwitchedOff
-	if on {
-		choice, event = choiceOn, EventSwitchedOn
 	}
 	woken := false
 	err = s.tx(ctx, func(tx *sql.Tx) error {
@@ -406,22 +411,48 @@ func (s *Store) chooseEpisode(ctx context.Context, p Principal, show, episode co
 		if err != nil {
 			return err
 		}
-		at, keeps, spoken, besides, err := st.choose(ctx, sh, list, episode, about, choice)
+		e, now, r, keeps, err := st.episode(ctx, sh, list, episode, about)
 		if err != nil {
 			return err
 		}
-		byItself = besides
-		ends := !on && len(keeps) > 0
-		if !spoken && !ends {
-			return nil
+		var ofPeople bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM keep_reasons WHERE keep_id=? AND reason IN (`+peopleReasons+`))`, sh.id).Scan(&ofPeople); err != nil {
+			return err
+		}
+		choice, event, ends := choiceOff, EventSwitchedOff, !on && len(keeps) > 0
+		if on {
+			choice, event = choiceOn, EventSwitchedOn
+		}
+		var spoken bool
+		switch {
+		case ofPeople:
+			spoken, err = st.say(ctx, sh.id, r.who(), choice)
+		case on:
+			var did bool
+			if did, spoken, err = st.ownWish(ctx, tx, sh, r, keeps, p.reason()); err == nil && did && !spoken {
+				woken = true
+				return s.notify(ctx, tx)
+			}
+		default:
+			if spoken, err = st.say(ctx, sh.id, r.who(), choice); err == nil {
+				var did bool
+				did, err = st.dropWish(ctx, sh, r, p.reason())
+				ends = ends || did
+			}
+		}
+		if err == nil {
+			byItself, err = st.keptBesides(ctx, sh, e, now, r.id)
+		}
+		if err != nil || !spoken && !ends {
+			return err
 		}
 		if spoken {
-			if err := st.recordNow(ctx, HistoryEvent{Title: at, Event: event, Actor: p.ID}); err != nil {
+			if err := st.recordNow(ctx, HistoryEvent{Title: r.key, Event: event, Actor: p.ID}); err != nil {
 				return err
 			}
 		}
 		// Here and not in a pass: only now is it certain which one is meant.
-		if ends {
+		if len(keeps) > 0 && !on {
 			if err := st.letGo(ctx, sh, keeps, false); err != nil {
 				return err
 			}

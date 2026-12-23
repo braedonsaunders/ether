@@ -460,6 +460,31 @@ func TestPressOfAListsShow(t *testing.T) {
 	}
 }
 
+// A stop of the last person beside a list that wants the show no more takes nothing
+// away: what is held stays with that list.
+func TestStopBesideALeftList(t *testing.T) {
+	w := newShowWorld(t, Policy{All: true}, 2)
+	svc, ctx, key := w.pressed(), t.Context(), w.show.TitleKey
+	must(w.s.keepShow(ctx, w.show, ShowPolicy{Policy: Policy{All: true}}, Reason{ReasonList, "7"}, nil))
+	w.pass(20)
+	w.hold(sxe(1, 1))
+	w.exec(`UPDATE keep_reasons SET reason='left' WHERE keep_id=? AND reason='list'`, w.show.ID)
+	if v := must(svc.Preview(ctx, keeper, key, nil, nil, 1, 10)); v.LetGo == nil || v.LetGo.Episodes != 0 || v.Included != 0 || v.Kept == 0 {
+		t.Errorf("the preview: %+v", v)
+	}
+	if still := must(svc.UnkeepShow(ctx, keeper, key)); !still || !w.read().left {
+		t.Errorf("still kept: %t", still)
+	}
+	w.pass(20)
+	w.wants("after the stop", "s1e1")
+	less := Policy{Seasons: []int{2}}
+	if k := must(svc.PressShow(ctx, keeper, key, w.now(less))); k.Policy.All || k.Wish == nil {
+		t.Errorf("kept again: %+v", k)
+	}
+	w.pass(20)
+	w.wants("nothing that is held ends by that", "s1e1")
+}
+
 // What is said of a kept show: everybody's wishes, and how far each season is.
 func TestShowOfAll(t *testing.T) {
 	w := newShowWorld(t, Policy{Seasons: []int{1}}, 2, 1)

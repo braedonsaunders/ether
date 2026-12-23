@@ -142,6 +142,23 @@ func TestStateSweepInvariants(t *testing.T) {
 	}
 }
 
+// What nothing wants is ready, on its way or not held, and never asks for anybody.
+func TestStateOfWhatRests(t *testing.T) {
+	for _, v := range views() {
+		wanted := decide(v)
+		v.rests = true
+		want := State{Kind: NotHeld, Detail: LeftList}
+		if wanted.Kind == Ready {
+			want = wanted
+		} else if v.held == heldPending {
+			want.Detail = Downloading
+		}
+		if got := decide(v); got != want {
+			t.Errorf("%+v: %s, want %s", v, got, want)
+		}
+	}
+}
+
 var routeStatuses = []RouteStatus{RoutePresent, RouteCached, RoutePending, RouteFailed, RouteGone}
 
 func fileRoutes() []FileRoute {

@@ -31,7 +31,7 @@ func init() {
 	// hand and what is still held are told by its titles. source is who can read
 	// it, in the reader's own words; by_id who switched it on; policy how much of
 	// a show it keeps; most how many of its first titles count, 0 for all.
-	// complete_at is when it was last read whole and had how many titles counted
+	// complete_at is when it was last read whole and had how many titles it had
 	// then, both 0 while all that is on it is one import. revision is the version
 	// of the list: a person's choice raises it, and so do titles that begin to wait
 	// for a yes. Nothing that began at another one is written. trouble is why it does
@@ -98,7 +98,7 @@ type List struct {
 	By     int64  // who switched it on, whose profile its titles get
 	Shows  Policy // how much of a show it keeps; a show somebody wants already stays as it is
 	First  int    // only so many of its first titles; 0 for all
-	// CompleteAt is when it was last read whole, and Had how many titles counted
+	// CompleteAt is when it was last read whole, and Had how many titles it had
 	// then. Both are zero until that has happened since it was switched on, or since
 	// more of its titles were asked for.
 	CompleteAt time.Time
@@ -146,10 +146,13 @@ func scanList(row interface{ Scan(...any) error }) (List, error) {
 	return l, nil
 }
 
-// reason is why the list's titles are kept.
+// reason is why the list's titles are kept, and left why those are that it wants no
+// more.
 func (l List) reason() Reason {
 	return Reason{Reason: ReasonList, Source: strconv.FormatInt(l.ID, 10)}
 }
+
+func (l List) left() Reason { return Reason{Reason: ReasonLeft, Source: l.reason().Source} }
 
 // listsReady is nil once lists can keep titles.
 func (s *Store) listsReady(ctx context.Context) error {
@@ -189,10 +192,10 @@ type titleOnList struct {
 
 // ReadList makes what a reading of l says the list's, in one transaction of the
 // leader, and reports whether anything of it changed; errListMoved if a person
-// chose something else for the list since l was read. It writes only rows that differ,
-// and the place of a title only while that waits: it is the order they are kept
-// in. A title the list wants no more counts as that from here on (liveSQL); its
-// keep is seen to by itself, as is one that the list has again (Lists).
+// chose something else for the list since l was read. It writes only rows of the
+// list that differ, and the place of a title only while that waits: it is the order
+// they are kept in. Its keeps are not touched: one that the list wants no more is
+// seen to by itself, as is one that it has again (Lists).
 func (s *Store) ReadList(ctx context.Context, l List, in ListReading) (changes bool, err error) {
 	err = s.WithLeaderTx(ctx, func(tx *sql.Tx) error {
 		st := s.WithTx(tx)
@@ -213,7 +216,7 @@ func (s *Store) ReadList(ctx context.Context, l List, in ListReading) (changes b
 		}
 		set, args := `trouble=CASE WHEN trouble=? THEN trouble ELSE '' END,look_at=CASE WHEN look_at=? THEN CAST(? AS BIGINT) ELSE look_at END`, []any{ListNoProfile, l.lookAt, ms(at.Add(listLookEvery))}
 		if in.Complete {
-			set, args = set+`,complete_at=?,had=?`, append(args, ms(at), sorted.counted)
+			set, args = set+`,complete_at=?,had=?`, append(args, ms(at), sorted.titles)
 		}
 		if sorted.asks { // what a person is asked is another question now
 			set += `,revision=revision+1`
@@ -228,7 +231,7 @@ func (s *Store) ReadList(ctx context.Context, l List, in ListReading) (changes b
 
 // sortedList is what sortList did.
 type sortedList struct {
-	counted int  // titles of the reading that count
+	titles  int  // of the reading
 	changes bool // rows were written
 	asks    bool // titles began to wait for a yes
 }
@@ -238,12 +241,12 @@ type sortedList struct {
 // reading has nothing.
 func (s *Store) sortList(ctx context.Context, l List, in ListReading) (out sortedList, err error) {
 	rows := map[core.RatingKey]titleOnList{}
-	had := l.Had > 0
+	had := l.Had > 0 // some titles
 	if err := s.each(ctx, `SELECT title_key,place,state,on_list FROM keep_list_titles WHERE list_id=?`, func(r *sql.Rows) error {
 		var t titleOnList
 		err := r.Scan(&t.key, &t.place, &t.state, &t.on)
 		rows[t.key] = t
-		had = had || t.on
+		had = had || t.on || t.state == ListKept
 		return err
 	}, l.ID); err != nil {
 		return out, err
@@ -257,27 +260,24 @@ func (s *Store) sortList(ctx context.Context, l List, in ListReading) (out sorte
 	if l.On && in.Complete && had && len(places) == 0 {
 		return out, errListEmpty
 	}
+	out.titles = len(places)
 	counts := func(place int) bool { return l.First == 0 || place < l.First }
 	imports, anew := l.CompleteAt.IsZero(), 0
-	var unsure []core.RatingKey // that have waited and are not to be kept: they can have a keep
-	for key, place := range places {
-		t, known := rows[key]
-		if (!known || t.state == ListNew) && counts(place) {
-			anew++
-		}
-		if counts(place) {
-			out.counted++
-		}
-		if !known {
+	var unsure []core.RatingKey // that have waited and are not to be kept: they can have left it before
+	for key := range places {
+		if t, known := rows[key]; !known {
 			rows[key] = titleOnList{key: key}
+			anew++
+		} else if t.state == ListNew {
+			anew++
 		}
 	}
 	for key, t := range rows {
-		if place, on := places[key]; t.state == ListWaiting && !(on && counts(place)) {
+		if place, on := places[key]; (t.state == ListWaiting || t.state == ListBeyond) && !(on && counts(place)) {
 			unsure = append(unsure, key)
 		}
 	}
-	keeps, err := s.keptByList(ctx, l, unsure)
+	left, err := s.leftByList(ctx, l, unsure)
 	if err != nil {
 		return out, err
 	}
@@ -286,9 +286,12 @@ func (s *Store) sortList(ctx context.Context, l List, in ListReading) (out sorte
 	var gone []core.RatingKey
 	for _, key := range slices.Sorted(maps.Keys(rows)) {
 		t := rows[key]
+		if t.state == ListStopped {
+			continue
+		}
 		place, on := places[key]
 		state, _ := nextListed(listFacts{state: t.state, on: on, counts: on && counts(place), whole: in.Complete,
-			admits: in.Complete || imports && l.First == 0, imports: imports, asks: asks, keeps: keeps[key]})
+			admits: in.Complete || imports && l.First == 0, imports: imports, asks: asks, left: left[key]})
 		next := titleOnList{key: key, place: t.place, state: state, on: on || t.on && !in.Complete}
 		if on && (state == ListWaiting || state == ListAsking) {
 			next.place = place
@@ -305,10 +308,10 @@ func (s *Store) sortList(ctx context.Context, l List, in ListReading) (out sorte
 	return out, s.writeListed(ctx, l.ID, write, gone)
 }
 
-// keptByList are those of keys that are kept with the list as a reason.
-func (s *Store) keptByList(ctx context.Context, l List, keys []core.RatingKey) (map[core.RatingKey]bool, error) {
+// leftByList are those of keys that the list keeps and wants no more.
+func (s *Store) leftByList(ctx context.Context, l List, keys []core.RatingKey) (map[core.RatingKey]bool, error) {
 	out := map[core.RatingKey]bool{}
-	r := l.reason()
+	r := l.left()
 	for part := range slices.Chunk(keys, membersPage) {
 		if err := s.each(ctx, `SELECT k.title_key FROM keep_titles k JOIN keep_reasons r ON r.keep_id=k.id WHERE k.title_key IN (`+marks(len(part))+`) AND r.reason=? AND r.source=?`, func(rows *sql.Rows) error {
 			var key core.RatingKey
@@ -323,7 +326,7 @@ func (s *Store) keptByList(ctx context.Context, l List, keys []core.RatingKey) (
 }
 
 // writeListed writes rows of a list's titles and deletes others. A title in
-// another state is not put off any more.
+// another state is not put off any more. One that a person stopped stays as it is.
 func (s *Store) writeListed(ctx context.Context, list int64, rows []titleOnList, gone []core.RatingKey) error {
 	for part := range slices.Chunk(rows, membersPage) {
 		args := make([]any, 0, 5*len(part))
@@ -332,12 +335,12 @@ func (s *Store) writeListed(ctx context.Context, list int64, rows []titleOnList,
 		}
 		if _, err := s.db.ExecContext(ctx, `INSERT INTO keep_list_titles(list_id,title_key,place,state,on_list) VALUES `+values(len(part), 5)+`
  ON CONFLICT(list_id,title_key) DO UPDATE SET after_at=CASE WHEN keep_list_titles.state=excluded.state THEN keep_list_titles.after_at ELSE 0 END,
- place=excluded.place,state=excluded.state,on_list=excluded.on_list`, args...); err != nil {
+ place=excluded.place,state=excluded.state,on_list=excluded.on_list WHERE keep_list_titles.state<>'`+string(ListStopped)+`'`, args...); err != nil {
 			return err
 		}
 	}
 	for part := range slices.Chunk(gone, membersPage) {
-		if _, err := s.db.ExecContext(ctx, `DELETE FROM keep_list_titles WHERE list_id=? AND title_key IN (`+marks(len(part))+`)`, append([]any{list}, anys(part)...)...); err != nil {
+		if _, err := s.db.ExecContext(ctx, `DELETE FROM keep_list_titles WHERE list_id=? AND state<>'`+string(ListStopped)+`' AND title_key IN (`+marks(len(part))+`)`, append([]any{list}, anys(part)...)...); err != nil {
 			return err
 		}
 	}

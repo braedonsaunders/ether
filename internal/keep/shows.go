@@ -116,15 +116,20 @@ func (s *Store) leaveToShow(ctx context.Context, tx *sql.Tx, id int64) error {
 	return s.evidence(ctx, tx, EvidenceKeep(id))
 }
 
-// dropJobs ends, of the jobs where selects, those at work and those that failed
-// last, with what they warn of.
+// dropJobs ends jobs (endJobs) with what they warn of.
 func (s *Store) dropJobs(ctx context.Context, where string, args ...any) error {
-	jobs, err := s.lockIDs(ctx, `SELECT id FROM keep_jobs WHERE `+where+` AND (status IN ('queued','running','waiting') OR status='failed' AND id=(SELECT MAX(m.id) FROM keep_jobs m WHERE m.keep_id=keep_jobs.keep_id))`, args...)
+	jobs, err := s.endJobs(ctx, where, args...)
 	if err != nil {
 		return err
 	}
-	if _, err := s.byIDs(ctx, cancelActive+` WHERE id`, jobs); err != nil {
-		return err
-	}
 	return s.refreshJobs(ctx, jobs)
+}
+
+// endJobs ends, of the jobs where selects, those at work and those that failed last.
+func (s *Store) endJobs(ctx context.Context, where string, args ...any) ([]int64, error) {
+	jobs, err := s.lockIDs(ctx, `SELECT id FROM keep_jobs WHERE `+where+` AND (status IN ('queued','running','waiting') OR status='failed' AND id=(SELECT MAX(m.id) FROM keep_jobs m WHERE m.keep_id=keep_jobs.keep_id))`, args...)
+	if err == nil {
+		_, err = s.byIDs(ctx, cancelActive+` WHERE id`, jobs)
+	}
+	return jobs, err
 }

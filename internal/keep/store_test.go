@@ -160,7 +160,7 @@ func TestKeepRoundTrip(t *testing.T) {
 	} {
 		changed := k
 		change(&changed)
-		if _, err := s.Add(ctx, changed, Reason{Reason: "list"}); !errors.Is(err, ErrAlreadyKept) {
+		if _, err := s.Add(ctx, changed, Reason{Reason: ReasonRequest}); !errors.Is(err, ErrAlreadyKept) {
 			t.Fatalf("add with changed settings: %v", err)
 		}
 	}
@@ -314,7 +314,7 @@ func TestRemoveReason(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if a, err = s.Add(ctx, Keep{TitleKey: core.EpisodeKey(1, 1, 1)}, Reason{Reason: "list", Source: "top-250"}); err != nil {
+	if a, err = s.Add(ctx, Keep{TitleKey: core.EpisodeKey(1, 1, 1)}, Reason{Reason: ReasonRequest, Source: "250"}); err != nil {
 		t.Fatal(err)
 	}
 	b, err := s.Add(ctx, Keep{TitleKey: core.MovieKey(1), Slot: "hdr"}, owner)
@@ -349,7 +349,7 @@ func TestRemoveReason(t *testing.T) {
 	if removed, err := s.RemoveReason(ctx, a.ID, owner); err != nil || removed {
 		t.Fatalf("one reason of two: removed=%v %v", removed, err)
 	}
-	if removed, err := s.RemoveReason(ctx, a.ID, Reason{Reason: "list", Source: "top-250"}); err != nil || !removed {
+	if removed, err := s.RemoveReason(ctx, a.ID, Reason{Reason: ReasonRequest, Source: "250"}); err != nil || !removed {
 		t.Fatalf("last reason: removed=%v %v", removed, err)
 	}
 	if _, err := s.Get(ctx, a.ID); !errors.Is(err, ErrNotFound) {

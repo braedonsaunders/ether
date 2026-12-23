@@ -357,7 +357,7 @@ func (s *Store) tellReason(ctx context.Context, e *HistoryEvent, r Reason) error
 	switch r.Reason {
 	case ReasonRequest:
 		e.AskedBy = r.id()
-	case ReasonList:
+	case ReasonList, ReasonLeft:
 		e.List = r.id()
 		if ok, err := s.applied(ctx, "keep", listStep); err != nil || !ok {
 			return err

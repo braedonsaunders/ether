@@ -3,6 +3,7 @@ package keep
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"maps"
 	"slices"
 	"strings"
@@ -82,6 +83,8 @@ func (s *Store) showProgress(ctx context.Context, id int64, accounts map[string]
 	} else if known {
 		loss, another = lossTurnSQL, anotherSQL
 	}
+	// What nothing wants is simply not there once its copy went.
+	loss = fmt.Sprintf(`CASE WHEN %s THEN %d ELSE %s END`, restsSQL("k.id"), lossRests, loss)
 	// The season of each keep that has no copy, also for one that is lost for good:
 	// its season gets it another release.
 	without := map[int64]int{}

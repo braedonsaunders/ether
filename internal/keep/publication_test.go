@@ -204,7 +204,7 @@ func TestReasonIsolation(t *testing.T) {
 		t.Fatal("keep still exists")
 	}
 	check(t, tx.Rollback())
-	if must(s.RemoveReason(ctx, k.ID, Reason{Reason: "list"})) || must(s.Get(ctx, k.ID)).Revision != k.Revision {
+	if must(s.RemoveReason(ctx, k.ID, Reason{Reason: ReasonRequest})) || must(s.Get(ctx, k.ID)).Revision != k.Revision {
 		t.Fatal("missing reason changed keep")
 	}
 	if !must(s.RemoveReason(ctx, k.ID, owner)) {
@@ -227,7 +227,7 @@ func TestConcurrentReasons(t *testing.T) {
 		defer db.Close()
 	}
 	s := fixedStore(db)
-	list := Reason{Reason: "list", Source: "list"}
+	request := Reason{Reason: ReasonRequest, Source: "8"}
 	// A no-op reason change must still serialize on the parent. Probe the
 	// lock from a second connection before either transaction commits.
 	if store.DialectOf(db) == store.Postgres {
@@ -238,7 +238,7 @@ func TestConcurrentReasons(t *testing.T) {
 			if add {
 				must(s.WithTx(tx).Add(ctx, k, owner))
 			} else {
-				must(s.WithTx(tx).RemoveReason(ctx, k.ID, list))
+				must(s.WithTx(tx).RemoveReason(ctx, k.ID, request))
 			}
 			var one int
 			err := db.QueryRowContext(ctx, `SELECT 1 FROM keep_titles WHERE id=? FOR UPDATE NOWAIT`, k.ID).Scan(&one)
@@ -253,7 +253,7 @@ func TestConcurrentReasons(t *testing.T) {
 		for i := range 8 {
 			k := must(s.Add(ctx, Keep{TitleKey: core.MovieKey(int64(i + 1))}, owner))
 			if !add {
-				k = must(s.Add(ctx, k, list))
+				k = must(s.Add(ctx, k, request))
 			}
 			start := make(chan struct{})
 			done := make(chan error, 2)
@@ -262,9 +262,9 @@ func TestConcurrentReasons(t *testing.T) {
 				<-start
 				var err error
 				if add {
-					_, err = s.Add(ctx, k, list)
+					_, err = s.Add(ctx, k, request)
 				} else {
-					_, err = s.RemoveReason(ctx, k.ID, list)
+					_, err = s.RemoveReason(ctx, k.ID, request)
 				}
 				done <- err
 			}()
@@ -275,7 +275,7 @@ func TestConcurrentReasons(t *testing.T) {
 			got, err := s.Find(ctx, k.TitleKey, k.Scope, k.Slot)
 			if add {
 				check(t, err)
-				if rs := must(s.Reasons(ctx, got.ID)); !slices.Equal(rs, []Reason{list}) {
+				if rs := must(s.Reasons(ctx, got.ID)); !slices.Equal(rs, []Reason{request}) {
 					t.Fatalf("concurrent add lost: %+v", rs)
 				}
 			} else if !errors.Is(err, ErrNotFound) {

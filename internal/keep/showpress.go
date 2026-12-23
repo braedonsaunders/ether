@@ -160,7 +160,7 @@ func (s *Store) pressShow(ctx context.Context, r Reason, k Keep, lacking error, 
 	case goes == nil:
 		// What an earlier change lets go was agreed to then: only one that takes
 		// something away itself needs the episodes.
-		if sh.policy.narrows(together(wishes)) {
+		if sh.takesAway(together(wishes)) {
 			return Keep{}, ErrNotLoaded
 		}
 	case goes.Set != "" && goes.Set != in.Set:
@@ -188,7 +188,10 @@ func (s *Store) lettingGo(ctx context.Context, sh showRow, wishes map[Reason]Pol
 	}
 	next := together(wishes)
 	sh.narrowed = sh.narrowedBy(next)
-	sh.policy.Policy, sh.kept = next, len(wishes) > 0
+	sh.policy.Policy, sh.kept, sh.left = next, len(wishes) > 0, rests(wishes)
+	if sh.left {
+		sh.narrowed = nil
+	}
 	if list = sh.today(list); list == nil && sh.kept && (sh.anew || sh.narrowed != nil) {
 		return nil, nil
 	}

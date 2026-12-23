@@ -23,6 +23,7 @@ const (
 	NotReleased           // nothing to find yet
 	NoRelease
 	AddsOff
+	LeftList    // it left its list: nothing wants it, and nothing comes in place of a copy that went
 	Unconfirmed // a kept NZB that is still to be found on the present providers
 )
 
@@ -51,7 +52,7 @@ type State struct {
 
 var (
 	kindNames   = [...]string{"", "ready", "not-held", "needs-you"}
-	detailNames = [...]string{"", "looking", "looking-another", "downloading", "waiting", "not-released", "no-release", "adds-off", "unconfirmed"}
+	detailNames = [...]string{"", "looking", "looking-another", "downloading", "waiting", "not-released", "no-release", "adds-off", "left", "unconfirmed"}
 	needNames   = [...]string{"", "nothing-added", "gone-from-account", "account-full-or-paused", "pin-unavailable", "removed-repeatedly", "select-files", "failed-on-account", string(needRenumbered)}
 )
 
@@ -154,6 +155,8 @@ type Input struct {
 	// Renumbered: the title waits for the owner since its episode was
 	// renumbered (TitleRow.RenumberedAt).
 	Renumbered bool
+	// Rests: nothing wants the title, a list only keeps what is held of it (restsSQL).
+	Rests bool
 }
 
 // held is the routes taken together.
@@ -215,12 +218,13 @@ type view struct {
 	losses  int
 	repair  Repair
 	moved   bool
+	rests   bool
 	unsure  bool
 }
 
 // StateOf is a kept title's state. It is pure: no clock, no I/O.
 func StateOf(in Input) State {
-	return decide(view{bound: in.Bound, held: routesHeld(in.Routes), job: in.Job, pin: in.Pin, payload: in.Payload, losses: in.Losses, repair: in.Repair, moved: in.Renumbered, unsure: in.Unconfirmed})
+	return decide(view{bound: in.Bound, held: routesHeld(in.Routes), job: in.Job, pin: in.Pin, payload: in.Payload, losses: in.Losses, repair: in.Repair, moved: in.Renumbered, rests: in.Rests, unsure: in.Unconfirmed})
 }
 
 // decide applies the rules in order; the first that matches wins.
@@ -228,12 +232,20 @@ func decide(v view) State {
 	needs := func(n Need) State { return State{Kind: NeedsYou, Need: n} }
 	notHeld := func(d Detail) State { return State{Kind: NotHeld, Detail: d} }
 	gone, failed := v.bound && v.held == heldGone, v.bound && v.held == heldFailed
+	ready := v.bound && v.held == heldPresent && v.payload && !v.moved
 	switch {
+	// Nobody has anything to see to where nothing is wanted.
+	case v.rests && ready && v.pin != PinUnavailable:
+		return State{Kind: Ready}
+	case v.rests && v.held == heldPending:
+		return notHeld(Downloading)
+	case v.rests:
+		return notHeld(LeftList)
 	// A strict pin comes first: the keep cannot hold anything else.
 	case v.pin == PinUnavailable:
 		return needs(NeedPinUnavailable)
 	// Bound, on an account, payload stored: plays without a search.
-	case v.bound && v.held == heldPresent && v.payload && !v.moved:
+	case ready:
 		return State{Kind: Ready}
 	case v.job == JobSelectionStopped:
 		return needs(NeedSelectFiles)

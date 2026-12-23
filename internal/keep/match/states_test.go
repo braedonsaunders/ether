@@ -177,7 +177,7 @@ func TestAccountWaitIdentity(t *testing.T) {
 				check(t, s.Store.RememberAccount(ctx, tc.provider, "rotated", tc.user, current))
 			}
 			due := false
-			_, err := s.Store.WalkDueJobs(ctx, 1, func(keep.Job) error { due = true; return nil })
+			_, err := s.Store.WalkDueJobs(ctx, 1, func(keep.Job) (bool, error) { due = true; return true, nil })
 			check(t, err)
 			got := must(s.Store.Job(ctx, j.ID))
 			if due != tc.clear || got.Adds != 0 || got.ResumeRelease != j.ResumeRelease {

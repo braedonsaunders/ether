@@ -97,11 +97,59 @@ func TestListsTurnBesideWakes(t *testing.T) {
 	woken := make(chan struct{})
 	close(woken)
 	for turn, want := range []int{1, 1} {
-		if did, wait, err := w.listsTurn(t.Context(), woken); did != want || wait <= 0 || err != nil {
+		if did, wait, err := w.listsTurn(t.Context(), woken, w.lists.Next); did != want || wait <= 0 || err != nil {
 			t.Errorf("turn %d: %d pieces, again in %v, %v", turn, did, wait, err)
 		}
 	}
-	if did, wait, err := w.listsTurn(t.Context(), make(chan struct{})); did != 2 || wait != time.Hour || err != nil {
+	if did, wait, err := w.listsTurn(t.Context(), make(chan struct{}), w.lists.Next); did != 2 || wait != time.Hour || err != nil {
 		t.Errorf("without a wake: %d pieces, again in %v, %v", did, wait, err)
+	}
+}
+
+// Nothing begins for a list that was switched off, although its jobs are due: the
+// leader lets go of its titles first. What a person pressed is searched for.
+func TestListsOffBeginNothing(t *testing.T) {
+	h := newHarness(t)
+	in := keep.ListReading{Complete: true}
+	for n := int64(1); n <= 90; n++ { // more than one turn lets go of
+		in.Titles = append(in.Titles, core.MovieKey(n))
+	}
+	profile := func(context.Context, int64, core.RatingKey) (string, error) { return "HD", nil }
+	h.lists = func(s *keep.Store) *keep.Lists {
+		return &keep.Lists{Store: s, Profile: profile, Read: func(context.Context, string) (keep.ListReading, error) { return in, nil }}
+	}
+	svc := keep.Service{Store: h.s, ProfileFor: profile}
+	person := keep.Principal{ID: 2, Role: admins.Role{Permissions: []string{"sources.manage"}}}
+	var mu sync.Mutex
+	var order []int64
+	h.step = func(ctx context.Context, j keep.Job) Result {
+		mu.Lock()
+		defer mu.Unlock()
+		order = append(order, j.TitleKey.TMDB())
+		return Result{Verdict: NoRelease}
+	}
+	h.start()
+	h.idle()
+	l := must(svc.SwitchOnList(t.Context(), person, keep.ListChoice{Source: "a:1"}))
+	h.settle()
+	mu.Lock()
+	if len(order) != 90 {
+		t.Fatalf("%d were searched for at first", len(order))
+	}
+	order = nil
+	mu.Unlock()
+	must(h.db.ExecContext(t.Context(), `UPDATE keep_jobs SET wait_until=0,due_at=0`))
+	check(t, svc.SwitchOffList(t.Context(), person, l.ID))
+	must(svc.Keep(t.Context(), person, core.MovieKey(1000)))
+	h.settle()
+	mu.Lock()
+	defer mu.Unlock()
+	if !slices.Equal(order, []int64{1000}) {
+		t.Errorf("searched for %v", order)
+	}
+	var kept int
+	check(t, h.db.QueryRowContext(t.Context(), `SELECT COUNT(*) FROM keep_titles`).Scan(&kept))
+	if kept != 1 {
+		t.Errorf("%d titles are kept", kept)
 	}
 }

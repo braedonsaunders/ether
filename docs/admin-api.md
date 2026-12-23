@@ -232,8 +232,10 @@ reads, both GET forms answer that 503.
 Both GET forms return `keeps` and `batches`. A keep has `keepId`, `key`,
 `kind` (`movie`, `episode` or `show`), `createdAt`,
 `profile`, `mine` (the caller keeps it),
-`keptByOthers` (someone else keeps it too), `keptByShow` (the show it belongs
-to keeps it, which counts as no person), and its `titles`. An episode that
+`keptByOthers` (someone else keeps it too, or a list, also one that it has left),
+`keptByShow` (the show it belongs to keeps it, which counts as no person), `left`, true
+when only lists kept it, or its show, and want it no more (the copy it has stays, and
+nothing is done for it), and its `titles`. An episode that
 only its show keeps is on no list; its own GET answers it. When the
 catalogue knows the title it has `title` and `year`, and an episode
 `showTitle`, `season` and `episode`. Each title has `key`, `kind` and
@@ -281,6 +283,8 @@ the job waits after its add of a found release did not reach an account,
 for example because the account was full or adds were paced; that is not
 the same as `not-held/no-release` (a search found nothing).
 `not-held/adds-off` means this server does not add for the title.
+`not-held/left` means that a title that has `left` has no copy that plays, because it went
+or is not the right one: nothing comes in its place, and it is no problem.
 `not-held/not-released` means the title is not out yet, or, with
 `homeRelease`, that it is a film in cinemas: Keep does not search for it
 before it is out at home, unless films are available at once (the mode
@@ -684,7 +688,7 @@ count) and:
   it. An episode that has a copy and that the catalogue does not list any more is
   at the end of its season, `left-out` with `why` `not-listed`; it stays until it
   is switched off or nobody keeps the show. An episode kept already has `kept` with `keepId`,
-  `profile`, `mine`, `keptByOthers`, `keptByShow`, and `state` and `status` as
+  `profile`, `mine`, `keptByOthers`, `keptByShow`, `left`, and `state` and `status` as
   in the list.
 
 | `state` of a season | Meaning |

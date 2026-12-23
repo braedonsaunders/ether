@@ -479,6 +479,14 @@ func (w worker) turn(ctx context.Context, started *bool, newPass func() Step) ve
 	if observing {
 		reconErr = errors.Join(reconErr, w.observe(observeCtx))
 	}
+	var departed int
+	var departErr error
+	if w.lists != nil {
+		departed, _, departErr = w.listsTurn(observeCtx, wakes, w.lists.Depart)
+		if errors.Is(departErr, keep.ErrNotLeader) || ctx.Err() != nil {
+			return verdict{err: errors.Join(departErr, ctx.Err())}
+		}
+	}
 	repaired, repairErr := w.repairTurn(observeCtx, recovered, wakes)
 	if errors.Is(repairErr, keep.ErrNotLeader) || ctx.Err() != nil {
 		return verdict{err: repairErr}
@@ -488,18 +496,23 @@ func (w worker) turn(ctx context.Context, started *bool, newPass func() Step) ve
 	if errors.Is(showErr, keep.ErrNotLeader) || ctx.Err() != nil {
 		return verdict{err: showErr}
 	}
-	listed, listsWait, listErr := w.listsTurn(observeCtx, wakes)
-	if errors.Is(listErr, keep.ErrNotLeader) || ctx.Err() != nil {
-		return verdict{err: errors.Join(listErr, ctx.Err())}
+	var listed int
+	var listsWait time.Duration
+	var listErr error
+	if w.lists != nil {
+		listed, listsWait, listErr = w.listsTurn(observeCtx, wakes, w.lists.Next)
+		if errors.Is(listErr, keep.ErrNotLeader) || ctx.Err() != nil {
+			return verdict{err: errors.Join(listErr, ctx.Err())}
+		}
 	}
-	reconErr = errors.Join(reconErr, showErr, listErr)
+	reconErr = errors.Join(reconErr, departErr, showErr, listErr)
 	w.prune(ctx, recovered)
 	w.checkStories(ctx, recovered)
 	nextAlert, alertErr := w.alertTurn(ctx)
 	if errors.Is(alertErr, keep.ErrNotLeader) || ctx.Err() != nil {
 		return verdict{err: errors.Join(alertErr, ctx.Err())}
 	}
-	changed += handled + flags + looked + listed + repaired
+	changed += handled + flags + departed + looked + listed + repaired
 	if changed > 0 && w.ended != nil {
 		w.ended.poke()
 	}
@@ -930,9 +943,9 @@ func (w worker) pass(ctx context.Context, now func() time.Time, newPass func() S
 	var refresh time.Time
 	var storeErr error
 	handled, failed := 0, 0
-	walked, err := w.store.WalkDueJobs(ctx, pageSize, func(j keep.Job) error {
+	walked, err := w.store.WalkDueJobs(ctx, pageSize, func(j keep.Job) (claimed bool, err error) {
 		if w.off != nil && w.off() {
-			return errOff
+			return false, errOff
 		}
 		// Watch for invalidation from before the claim, so a change that
 		// lands between the claim and the step is still seen.
@@ -943,7 +956,7 @@ func (w worker) pass(ctx context.Context, now func() time.Time, newPass func() S
 		w.seams.note("claim")
 		leased, err := w.advance(ctx, j, claim, Result{})
 		if errors.Is(err, keep.ErrNotLeader) || ctx.Err() != nil {
-			return errors.Join(err, ctx.Err())
+			return false, errors.Join(err, ctx.Err())
 		}
 		if err != nil {
 			// The claim refused the job or failed: take it out of what is
@@ -957,7 +970,7 @@ func (w worker) pass(ctx context.Context, now func() time.Time, newPass func() S
 			w.seams.note("unblock")
 			found, err := w.store.Unblock(ctx, j.ID, j.Revision)
 			if errors.Is(err, keep.ErrNotLeader) {
-				return err
+				return false, err
 			}
 			// A job that left the due index since the page was read
 			// (Unkeep, supersession) is neither: its writer woke us.
@@ -969,11 +982,11 @@ func (w worker) pass(ctx context.Context, now func() time.Time, newPass func() S
 			case found == keep.StillDue && refused:
 				failed++
 			}
-			return nil
+			return false, nil
 		}
 		handled++
 		if leased.Status != keep.JobRunning {
-			return nil
+			return true, nil
 		}
 		// This monotonic clock measures local cache age only. All job and
 		// lease deadlines use database time.
@@ -985,10 +998,10 @@ func (w worker) pass(ctx context.Context, now func() time.Time, newPass func() S
 		defer heartbeat.Stop()
 		err = w.run(ctx, leased, step, invalid, heartbeat.C)
 		if errors.Is(err, keep.ErrNotLeader) {
-			return err
+			return true, err
 		}
 		report(ctx, err)
-		return ctx.Err()
+		return true, ctx.Err()
 	})
 	return walked, handled, failed, errors.Join(err, storeErr)
 }

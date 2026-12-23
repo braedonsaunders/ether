@@ -69,7 +69,7 @@ func TestListedRule(t *testing.T) {
 		k := keptEpisode(t, s, 1, i+1)
 		must(s.db.ExecContext(ctx, `DELETE FROM keep_reasons WHERE keep_id=?`, k.ID))
 		for _, r := range tc.reasons {
-			k = must(s.Add(ctx, Keep{TitleKey: core.EpisodeKey(1, 1, i+1)}, r))
+			k = must(s.add(ctx, Keep{TitleKey: core.EpisodeKey(1, 1, i+1)}, r, ""))
 		}
 		stored := must(s.Reasons(ctx, k.ID))
 		if len(stored) != len(tc.reasons) || Listed(stored) != tc.listed || ShowOf(stored) != tc.show || must(s.showOnly(ctx, k.ID)) != (tc.show != 0 && !tc.listed) {
@@ -261,7 +261,7 @@ func TestPressOnShowEpisode(t *testing.T) {
 // that goes on alone. When the last person leaves, whatever was started ends,
 // in any state, and its warning goes with it; whoever stays keeps it.
 func TestWhatWasStartedForPeople(t *testing.T) {
-	list := Reason{Reason: "list", Source: "top"}
+	request := Reason{Reason: ReasonRequest, Source: "8"}
 	hour := testEpoch.Add(time.Hour)
 	pick := Pick{Version: 1, Source: "ix", Release: "rel", Content: hashA}.Encode()
 	for _, tc := range []struct {
@@ -295,10 +295,10 @@ func TestWhatWasStartedForPeople(t *testing.T) {
 				s, db, show, k, j := start(t)
 				ctx := t.Context()
 				// Beside the show from here on, with the job as it is.
-				for i, r := range []Reason{owner, list} {
+				for i, r := range []Reason{owner, request} {
 					must(db.ExecContext(ctx, `INSERT INTO keep_reasons(keep_id,reason,source,created_at) VALUES(?,?,?,?)`, k.ID, r.Reason, r.Source, i))
 				}
-				must(s.RemoveReason(ctx, k.ID, list))
+				must(s.RemoveReason(ctx, k.ID, request))
 				if got := must(s.Job(ctx, j.ID)); got.Status != j.Status || got.Revision != j.Revision {
 					t.Fatalf("a person still keeps it: %+v", got)
 				}

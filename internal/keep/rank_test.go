@@ -10,7 +10,7 @@ import (
 )
 
 // byList is the reason of a list.
-var byList = Reason{Reason: "list", Source: "5"}
+var byList = Reason{Reason: ReasonList, Source: "5"}
 
 func (s *Store) rankNow(t *testing.T, j Job) (rank int, due bool) {
 	t.Helper()
@@ -88,7 +88,7 @@ func TestRankFollowsReasons(t *testing.T) {
 	must(s.Add(ctx, k, Reason{Reason: "request", Source: "7"}))
 	want("a request", j, 0, true)
 	must(s.RemoveReason(ctx, k.ID, Reason{Reason: "request", Source: "7"}))
-	must(s.Add(ctx, k, Reason{Reason: "list", Source: "6"}))
+	must(s.add(ctx, k, Reason{Reason: ReasonList, Source: "6"}, ""))
 	want("two lists", j, 1, true)
 	must(s.SupersedeJob(ctx, must(s.Job(ctx, j.ID)), JobRetry))
 	want("a new job", activeJobs(t, s, k)[0], 1, true)
@@ -113,7 +113,7 @@ func TestRankFollowsReasons(t *testing.T) {
 	}
 
 	// An episode is as urgent as the shows that keep it.
-	show := must(s.Add(ctx, Keep{TitleKey: core.ShowKey(9), Scope: ScopeShow, Profile: "4K"}, byList))
+	show := must(s.add(ctx, Keep{TitleKey: core.ShowKey(9), Scope: ScopeShow, Profile: "4K"}, byList, ""))
 	e := byShow(t, s, show, 1)
 	ej := must(s.AddJob(ctx, Job{KeepID: e.ID, Kind: JobAdd}))
 	want("an episode of a list's show", ej, 1, true)
@@ -167,13 +167,13 @@ func TestPeopleBeforeLists(t *testing.T) {
 	}
 	pass := func(during func(n int)) (got []int64) {
 		t.Helper()
-		must(s.WalkDueJobs(ctx, 8, func(j Job) error {
+		must(s.WalkDueJobs(ctx, 8, func(j Job) (bool, error) {
 			got = append(got, j.KeepID)
 			if j.KeepID != stuck.ID {
 				done(j)
 			}
 			during(len(got))
-			return nil
+			return true, nil
 		}))
 		return got
 	}
@@ -198,5 +198,39 @@ func TestPeopleBeforeLists(t *testing.T) {
 	pass(func(int) {})
 	if got = pass(func(int) {}); len(got) != 1 || got[0] != stuck.ID {
 		t.Errorf("not all was done: %v", got)
+	}
+}
+
+// A person's job that was visited and is another one now goes before the next job of
+// a list, and a job of a list that could not be claimed is not the one of its pass.
+func TestWalkVisitsWhatChanged(t *testing.T) {
+	s, _, _ := newTestStore(t)
+	ctx := t.Context()
+	svc := wishes(s)
+	one := actor(1, "sources.manage")
+	shared := must(s.add(ctx, Keep{TitleKey: core.MovieKey(1), Profile: "HD"}, byList, "b"))
+	must(svc.Keep(ctx, one, shared.TitleKey))
+	var lists []int64
+	for n := range int64(4) {
+		lists = append(lists, must(s.add(ctx, Keep{TitleKey: core.MovieKey(100 + n), Profile: "HD"}, byList, "b")).ID)
+	}
+	var got []int64
+	must(s.WalkDueJobs(ctx, 8, func(j Job) (bool, error) {
+		got = append(got, j.KeepID)
+		switch j.KeepID {
+		case shared.ID:
+			j = must(s.Job(ctx, j.ID))
+			j.Status, j.Outcome, j.WaitUntil, j.WaitingSince = JobParked, JobNoRelease, testEpoch.Add(24*time.Hour), testEpoch
+			must(s.UpdateJob(ctx, j))
+		case lists[0], lists[1]:
+			return false, nil // and it stays due
+		case lists[2]:
+			must(svc.Unkeep(ctx, one, shared.ID))
+			must(svc.Keep(ctx, one, shared.TitleKey))
+		}
+		return true, nil
+	}))
+	if want := []int64{shared.ID, lists[0], lists[1], lists[2]}; !slices.Equal(got, want) {
+		t.Errorf("visited %v, want %v", got, want)
 	}
 }

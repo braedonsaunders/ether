@@ -540,6 +540,9 @@ func (h *Handler) keptPage(r *http.Request, p keep.Principal, page keep.Page, de
 		mine, others := p.Mine(k.Reasons)
 		entry := map[string]any{"keepId": k.ID, "key": k.TitleKey.String(), "kind": keptKinds[k.TitleKey.Kind()], "profile": k.Profile,
 			"mine": mine, "keptByOthers": others, "keptByShow": keep.ShowOf(k.Reasons) != 0}
+		if k.Left {
+			entry["left"] = true
+		}
 		if k.Warnings > 0 {
 			entry["warnings"] = k.Warnings
 		}

@@ -113,19 +113,19 @@ type showRow struct {
 	narrowed *Policy // the policy before the first narrowing no pass has finished
 	anew     bool    // or it was kept again after its end
 	kept     bool    // somebody keeps it
-	// left: nothing wants it, only lists keep it that did (atRest). Its policy is
-	// over (wants): it keeps what is held, and nothing takes that away.
+	// left: nothing wants it, only lists keep it that did (ReasonLeft). It wants
+	// nothing (episodes): it keeps what is held, and nothing takes that away.
 	left bool
 	gone bool // there is no such show any more, only its episodes
 }
 
-// wants is the policy the show goes by now: that of one that has left its lists
-// takes nothing. What a person said of an episode by itself counts all the same.
-func (sh showRow) wants() Policy {
+// wants is the policy the show goes by now, and what people said of single
+// episodes: both are over for one that has left its lists.
+func (sh showRow) wants(choices map[string]string) (Policy, map[string]string) {
 	if sh.left {
-		return Policy{}
+		return Policy{}, nil
 	}
-	return sh.policy.Policy
+	return sh.policy.Policy, choices
 }
 
 // showKeep is an episode's keep that has the show as a reason.
@@ -203,6 +203,7 @@ func planShow(sh showRow, list *core.EpisodeList, stored map[core.RatingKey]memb
 			p.drops = append(p.drops, key)
 		}
 	}
+	policy, _ := sh.wants(nil)
 	// taken are the places of keeps that stay, kept those of the episodes the
 	// keeps are about.
 	taken, kept := map[core.RatingKey]bool{}, map[core.RatingKey]bool{}
@@ -214,7 +215,7 @@ func planShow(sh showRow, list *core.EpisodeList, stored map[core.RatingKey]memb
 		}
 		stays := true
 		switch {
-		case there && e.wants(sh.wants(), r):
+		case there && e.wants(policy, r):
 			if !k.listed && k.profile != sh.profile {
 				p.profile = append(p.profile, k.id)
 			}
@@ -229,7 +230,7 @@ func planShow(sh showRow, list *core.EpisodeList, stored map[core.RatingKey]memb
 	}
 	for _, key := range slices.Sorted(maps.Keys(e.members)) {
 		r := e.members[key]
-		if e.places[r.who()].key != key || !e.wants(sh.wants(), r) || kept[key] || taken[key] {
+		if e.places[r.who()].key != key || !e.wants(policy, r) || kept[key] || taken[key] {
 			continue
 		}
 		if (Member{AirsAt: fromMS(r.airsAt), Out: r.out}).Aired(now) {
@@ -263,6 +264,7 @@ func (sh showRow) with(list core.EpisodeList, stored map[core.RatingKey]memberRo
 			delete(choices, from)
 		}
 	}
+	_, choices = sh.wants(choices)
 	out.showEpisodes = newShowEpisodes(by, out.rows, choices)
 	return out
 }
@@ -349,14 +351,15 @@ func (s *Store) findShow(ctx context.Context, key core.RatingKey) (showRow, erro
 	return s.readShow(ctx, k.ID)
 }
 
-const showSQL = `SELECT id,title_key,slot,profile,revision,looks,order_by,monitor,narrowed,created_at,EXISTS(SELECT 1 FROM keep_reasons WHERE keep_id=keep_titles.id) FROM keep_titles WHERE scope='show' AND id=?`
+var showSQL = `SELECT id,title_key,slot,profile,revision,looks,order_by,monitor,narrowed,created_at,EXISTS(SELECT 1 FROM keep_reasons WHERE keep_id=keep_titles.id),EXISTS(SELECT 1 FROM keep_reasons WHERE keep_id=keep_titles.id AND reason<>'` + ReasonLeft + `') FROM keep_titles WHERE scope='show' AND id=?`
 
 // readShow reads a show; one that is not there is gone.
 func (s *Store) readShow(ctx context.Context, id int64) (showRow, error) {
 	sh := showRow{id: id}
 	var monitor, narrowed string
 	var created int64
-	err := s.db.QueryRowContext(ctx, showSQL, id).Scan(&sh.id, &sh.key, &sh.slot, &sh.profile, &sh.revision, &sh.looks, &sh.by, &monitor, &narrowed, &created, &sh.kept)
+	var wished bool
+	err := s.db.QueryRowContext(ctx, showSQL, id).Scan(&sh.id, &sh.key, &sh.slot, &sh.profile, &sh.revision, &sh.looks, &sh.by, &monitor, &narrowed, &created, &sh.kept, &wished)
 	if errors.Is(err, sql.ErrNoRows) {
 		sh.gone = true
 		return sh, nil
@@ -376,9 +379,8 @@ func (s *Store) readShow(ctx context.Context, id int64) (showRow, error) {
 	if sh.policy.Future && sh.policy.Since.IsZero() {
 		sh.policy.Since = fromMS(created)
 	}
-	left, err := s.atRest(ctx, []int64{id})
-	sh.left = len(left) > 0
-	return sh, err
+	sh.left = sh.kept && !wished
+	return sh, nil
 }
 
 // everHeldSQL is whether a binding b has or had a copy.

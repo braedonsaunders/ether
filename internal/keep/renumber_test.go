@@ -531,8 +531,7 @@ func TestMarkClearsAtRest(t *testing.T) {
 	w.season(1, 2, 10, 99, 30)
 	k := must(w.s.Add(ctx, Keep{TitleKey: ep(2), Profile: "4K"}, owner))
 	must(w.db.ExecContext(ctx, `UPDATE keep_bindings SET story='tmdb:20',renumbered_revision=revision,renumbered_at=1`))
-	must(w.db.ExecContext(ctx, `INSERT INTO keep_lists(id,source,by_id,policy,most,enabled,look_at,created_at) VALUES(7,'x',1,'{}',1,0,0,1)`))
-	must(w.db.ExecContext(ctx, `UPDATE keep_reasons SET reason=?,source='7'`, ReasonList))
+	must(w.db.ExecContext(ctx, `UPDATE keep_reasons SET reason=?,source='7'`, ReasonLeft))
 	w.season(1, 2, 10, 20, 30)
 	w.check()
 	if _, marked, err := w.s.About(ctx, k.ID, ep(2)); marked || err != nil || w.count(`SELECT COUNT(*) FROM keep_jobs`) != 0 {
@@ -1334,7 +1333,14 @@ func TestCheckOfManyEpisodes(t *testing.T) {
 	}
 	_, second := w.walk()
 	t.Logf("%d pages, %d statements to fill in, %d without a change", pages, first, second)
-	if pages != 20 || first > 25*pages || second > 3*pages || w.reads != 0 || w.stories != 2*pages {
+	// Two of a page's statements are about lost copies, and one asks whether a list
+	// wants its titles no more. PostgreSQL locks its rows first, which SQLite does not
+	// need: two more. A few are asked once: which upgrade steps the database has.
+	most, once := 26, 6
+	if store.DialectOf(w.db) == store.Postgres {
+		most = 28
+	}
+	if pages != 20 || first > most*pages+once || second > 3*pages || w.reads != 0 || w.stories != 2*pages {
 		t.Errorf("%d pages, %d and %d statements, %d shows read, %d catalogue reads", pages, first, second, w.reads, w.stories)
 	}
 }
