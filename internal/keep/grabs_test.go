@@ -293,3 +293,31 @@ func TestGrabIsForItsJob(t *testing.T) {
 		})
 	}
 }
+
+// A receipt found by one name learns the others, on every server, whatever
+// became of the download. A name that another receipt has stays with it.
+func TestGrabLearnsNames(t *testing.T) {
+	s, db, _ := newTestStore(t)
+	ctx := t.Context()
+	first, other := s.NewGrab(), s.NewGrab()
+	check(t, departGrab(t, db, first, "ix", "a", "x"))
+	check(t, departGrab(t, db, other, "ix", "z"))
+	check(t, s.SettleGrab(ctx, first.ID, GrabSaved, "content"))
+	was := must(s.KnownGrab(ctx, "ix", []string{"a", "y"}))
+	if was.ID != first.ID || was.Outcome != GrabSaved {
+		t.Fatal(was)
+	}
+	if got := must(s.LookupGrab(ctx, "ix", []string{"b", "y"})); got != was {
+		t.Fatalf("got %+v, want %+v", got, was)
+	}
+	if err := departGrab(t, db, s.NewGrab(), "ix", "b", "y"); !errors.Is(err, core.ErrKeepGrabbed) {
+		t.Fatal(err)
+	}
+	must(s.KnownGrab(ctx, "ix", []string{"a", "z"}))
+	if got := must(s.LookupGrab(ctx, "ix", []string{"z"})); got.ID != other.ID {
+		t.Fatal("it took another's name")
+	}
+	if _, err := s.KnownGrab(ctx, "ix", []string{"new"}); !errors.Is(err, ErrNotFound) {
+		t.Fatal(err)
+	}
+}

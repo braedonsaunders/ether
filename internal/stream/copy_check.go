@@ -122,7 +122,10 @@ func (e *Engine) CheckMember(ctx context.Context, rec *vault.Record, check Membe
 	}
 	if hole != nil && got.Verdict != core.CopyMissing {
 		res.Verdict, res.Missing = core.CopyUnclear, cmp.Or(res.Missing, hole)
-		res.Why = cmp.Or(res.Why, core.ErrCopyArticleUncertain)
+		// Whatever the providers say of the others, this stays open.
+		if res.Why == nil || ctx.Err() == nil && !errors.Is(res.Why, core.ErrPlaybackFirst) {
+			res.Why = core.ErrCopyPartUnlisted
+		}
 	}
 	return res, nil
 }
@@ -206,9 +209,22 @@ func memberArticles(rec *vault.Record, m vault.Member) ([]memberVolume, error) {
 		n := len(full.slots)
 		lo, hi := partStarts(f, v, counted && f.ExpectedSegments == n)
 		vol := memberVolume{postedFile: &postedFile{idx: idx, file: f, groups: f.Groups}}
+		// The bounds take the parts to be cut to one size. Where one could be
+		// off by a little, the member may reach into the part next to it.
+		near := make([]bool, n+1)
+		for k := range n {
+			for _, x := range extents[idx] {
+				if lo[k] < x.Offset+x.Size && hi[k+1] > x.Offset {
+					near[max(k-1, 0)], near[min(k+1, n-1)] = true, true
+				}
+			}
+		}
+		if evenParts(f) {
+			clear(near)
+		}
 		for k := range n + 1 {
 			p := memberPart{part: k + 1, sure: k == 0}
-			mine := k == 0
+			mine := k == 0 || near[k]
 			for _, x := range extents[idx] {
 				if k == n {
 					// What the listed parts cannot fill was posted in more. That
@@ -231,6 +247,23 @@ func memberArticles(rec *vault.Record, m vault.Member) ([]memberVolume, error) {
 		vols[i] = vol
 	}
 	return vols, nil
+}
+
+// evenParts reports that all parts of f but the last are listed with one size.
+// That of an encoded article depends on its bytes, so parts cut to one size
+// hardly ever are, and where each begins is then known only about.
+func evenParts(f *nzb.File) bool {
+	size := int64(0)
+	for _, s := range f.Segments {
+		if s.Number >= f.SegmentCount() {
+			continue
+		}
+		if s.Bytes <= 0 || size != 0 && s.Bytes != size {
+			return false
+		}
+		size = s.Bytes
+	}
+	return true
 }
 
 // partStarts bounds where each part of a volume begins, lo to hi, and at

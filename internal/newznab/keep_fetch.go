@@ -68,11 +68,18 @@ func (m *Manager) StoredNZB(ctx context.Context, r core.Release) (vault.Key, err
 // FetchForKeep downloads r's NZB into the vault. ctx carries the receipt
 // (core.WithKeepGrab) in a Keep lane.
 func (m *Manager) FetchForKeep(ctx context.Context, r core.Release) (vault.Key, error) {
-	if !m.KeepMayFetch(r) {
+	client, own, ok := m.indexerUsenetRelease(r)
+	if !ok || !client.keepGrabSource(own) {
 		return "", fmt.Errorf("newznab: Keep downloads nothing from this source: %w", core.ErrNotAvailable)
+	}
+	if until := client.keepPausedUntil(); !until.IsZero() {
+		return "", &keepPausedError{until}
 	}
 	body, err := m.FetchNZB(ctx, r)
 	if err != nil {
+		if authRefused(err) {
+			client.pauseKeep()
+		}
 		return "", err
 	}
 	key, err := m.StoredNZB(ctx, r)
@@ -93,6 +100,43 @@ func (m *Manager) FetchForKeep(ctx context.Context, r core.Release) (vault.Key, 
 	return key, err
 }
 
+// keepAuthPause is how long Keep downloads nothing from an indexer that turned
+// its key away: every other release would be turned away as well, and perhaps
+// be counted.
+const keepAuthPause = 30 * time.Minute
+
+// keepPause is such a pause, for the address and key it was met with.
+type keepPause struct {
+	until    time.Time
+	url, key string
+}
+
+type keepPausedError struct{ until time.Time }
+
+func (e *keepPausedError) Error() string {
+	return "newznab: the indexer refused Ether's key just now, and Keep waits"
+}
+
+func (c *Client) pauseKeep() {
+	cfg := c.Config()
+	c.keepPause.Store(&keepPause{c.now().Add(keepAuthPause), cfg.URL, cfg.APIKey})
+}
+
+// keepPausedUntil is zero when Keep may ask.
+func (c *Client) keepPausedUntil() time.Time {
+	p, cfg := c.keepPause.Load(), c.Config()
+	if p == nil || p.url != cfg.URL || p.key != cfg.APIKey || !c.now().Before(p.until) {
+		return time.Time{}
+	}
+	return p.until
+}
+
+// authRefused reports that the indexer turned Ether's key away.
+func authRefused(err error) bool {
+	var api *APIError
+	return errors.Is(err, core.ErrSourceAuth) || errors.As(err, &api) && (api.HTTPStatus == http.StatusUnauthorized || api.HTTPStatus == http.StatusForbidden)
+}
+
 // KeepFetchEnd is what err of FetchForKeep says of the release. sent: the
 // request left, by its own receipt. until is when it may be asked for again,
 // zero when that is not known.
@@ -105,10 +149,24 @@ func (m *Manager) KeepFetchEnd(err error, sent bool) (end core.KeepFetchEnd, unt
 	if errors.As(err, &refusal) {
 		until = refusal.RetryAt
 	}
-	auth := errors.Is(err, core.ErrSourceAuth) || errors.As(err, &api) && (api.HTTPStatus == http.StatusUnauthorized || api.HTTPStatus == http.StatusForbidden)
+	errors.As(err, &api)
+	status := 0
+	if api != nil {
+		status = api.HTTPStatus
+	}
+	if refusal != nil {
+		status = max(status, refusal.HTTPStatus)
+	}
+	var paused *keepPausedError
 	switch {
 	case err == nil:
 		return core.KeepFetchSaved, time.Time{}
+	case sent && status >= http.StatusInternalServerError:
+		// Whoever sent it, the indexer behind may have counted the download.
+		// What it says besides is no promise that it did not.
+		return core.KeepFetchUnclear, time.Time{}
+	case errors.As(err, &paused):
+		return core.KeepFetchDay, paused.until
 	case errors.Is(err, nzb.ErrTooManyMissingPieces):
 		return core.KeepFetchIncomplete, time.Time{}
 	case errors.Is(err, core.ErrNotMediaFile): // before the rejection it is stored as
@@ -119,7 +177,7 @@ func (m *Manager) KeepFetchEnd(err error, sent bool) (end core.KeepFetchEnd, unt
 		return core.KeepFetchDay, share.Until
 	case errors.As(err, &policy):
 		return core.KeepFetchNever, time.Time{}
-	case sent && (auth || refusal != nil):
+	case sent && (authRefused(err) || refusal != nil):
 		return core.KeepFetchOnceMore, until
 	case !sent:
 		// Not known, switched off, removed by the owner, or not for Keep.
@@ -129,10 +187,8 @@ func (m *Manager) KeepFetchEnd(err error, sent bool) (end core.KeepFetchEnd, unt
 		return core.KeepFetchLater, until
 	case !until.IsZero() || errors.Is(err, core.ErrBudgetExhausted):
 		return core.KeepFetchLater, until
-	case api != nil && api.HTTPStatus < http.StatusInternalServerError, errors.Is(err, errNotNZB):
+	case api != nil, errors.Is(err, errNotNZB):
 		return core.KeepFetchRefused, time.Time{}
 	}
-	// Also a server error: whoever sent it, the indexer behind may have
-	// counted the download.
 	return core.KeepFetchUnclear, time.Time{}
 }

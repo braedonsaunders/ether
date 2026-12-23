@@ -492,6 +492,18 @@ func TestNZBFlagKeepsReasons(t *testing.T) {
 	}
 }
 
+// An NZB is tried while an account cannot be read: the title goes on waiting
+// for the account since when it did.
+func TestUnreadAccountStaysWaitedFor(t *testing.T) {
+	now := time.Unix(2000000000, 0)
+	j := keep.Job{Reason: keep.ReasonAccountUnreadable, WaitingSince: now.Add(-2 * time.Hour)}
+	for _, v := range []Verdict{Refused, Retry} {
+		if got := resolve(j, event{now: now, result: Result{Verdict: v, Unread: true}}); got.Reason != j.Reason || !got.WaitingSince.Equal(j.WaitingSince) {
+			t.Errorf("%v: %+v", v, got)
+		}
+	}
+}
+
 // A job that tries what the feeds brought goes on with that only for a copy, for an
 // add of its own, and for the next release after a refusal. After anything else it
 // waits as it did before, whatever the step says.
@@ -508,28 +520,28 @@ func TestTransitionFed(t *testing.T) {
 		want string
 		said bool
 	}{
-		"a copy":                    {e: event{action: finish, result: Result{Verdict: Matched}}, want: done},
-		"no release":                {e: event{action: finish, result: Result{Verdict: NoRelease, ResumeRelease: "x"}}, want: over, said: true},
-		"exhausted":                 {e: event{action: finish, result: Result{Verdict: Exhausted}}, want: over, said: true},
-		"no account":                {e: event{action: finish, result: Result{Verdict: AddsOff}}, want: over},
-		"not out any more":          {e: event{action: finish, result: Result{Verdict: Unreleased}}, want: over},
-		"an unreadable account":     {e: event{action: finish, result: Result{Verdict: AccountUnreadable, WaitAccountFP: "a"}}, want: over},
-		"a selection that stopped":  {e: event{action: finish, result: Result{Verdict: Unverified, SelectionStop: keep.StopHeld, StopUntil: now.Add(time.Hour)}}, want: over},
-		"for good":                  {e: event{action: finish, result: Result{Err: Permanent(core.ErrNotFound)}}, want: over},
-		"cut off":                   {e: event{action: finish, result: Result{Err: context.DeadlineExceeded}}, want: over},
-		"somebody else's download":  {e: event{action: finish, result: Result{Verdict: Downloading}}, want: over},
-		"refused":                   {e: event{action: finish, result: Result{Verdict: Refused, Attempts: refused, Found: "r", ResumeRelease: "x"}}, want: on},
-		"a refusal without a note":  {e: event{action: finish, result: Result{Verdict: Refused, Found: "r"}}, want: over},
-		"its add is on its way":     {e: event{action: finish, adding: true, result: Result{Verdict: Downloading, ResumeRelease: "x"}}, want: on},
-		"its add cannot be read":    {e: event{action: finish, adding: true, result: Result{Verdict: AccountUnreadable}}, want: on},
-		"an add in vain":            {e: event{action: settle, result: Result{Verdict: Retry, Settle: settled}}, want: on},
-		"no room anywhere":          {e: event{action: settle, full: true, result: Result{Verdict: Retry, Settle: settled}}, want: over},
-		"an add put back":           {e: event{action: settle, unsent: true, result: Result{Verdict: AddsOff, Settle: settled}}, want: over},
-		"a reading saw its add end": {e: event{action: settle, result: Result{Verdict: Retry}}, want: over},
-		"the tenth, too":            {e: event{action: settle, result: Result{Verdict: Retry}}, adds: keep.MaxAdds, want: on},
-		"nothing after the tenth":   {e: event{action: finish, result: Result{Verdict: Retry}}, adds: keep.MaxAdds, want: ends},
+		"a copy":                     {e: event{action: finish, result: Result{Verdict: Matched}}, want: done},
+		"no release":                 {e: event{action: finish, result: Result{Verdict: NoRelease, ResumeRelease: "x"}}, want: over, said: true},
+		"exhausted":                  {e: event{action: finish, result: Result{Verdict: Exhausted}}, want: over, said: true},
+		"no account":                 {e: event{action: finish, result: Result{Verdict: AddsOff}}, want: over},
+		"not out any more":           {e: event{action: finish, result: Result{Verdict: Unreleased}}, want: over},
+		"an unreadable account":      {e: event{action: finish, result: Result{Verdict: AccountUnreadable, WaitAccountFP: "a"}}, want: over},
+		"a selection that stopped":   {e: event{action: finish, result: Result{Verdict: Unverified, SelectionStop: keep.StopHeld, StopUntil: now.Add(time.Hour)}}, want: over},
+		"for good":                   {e: event{action: finish, result: Result{Err: Permanent(core.ErrNotFound)}}, want: over},
+		"cut off":                    {e: event{action: finish, result: Result{Err: context.DeadlineExceeded}}, want: over},
+		"somebody else's download":   {e: event{action: finish, result: Result{Verdict: Downloading}}, want: over},
+		"refused":                    {e: event{action: finish, result: Result{Verdict: Refused, Attempts: refused, Found: "r", ResumeRelease: "x"}}, want: on},
+		"a refusal without a note":   {e: event{action: finish, result: Result{Verdict: Refused, Found: "r"}}, want: over},
+		"its add is on its way":      {e: event{action: finish, adding: true, result: Result{Verdict: Downloading, ResumeRelease: "x"}}, want: on},
+		"its add cannot be read":     {e: event{action: finish, adding: true, result: Result{Verdict: AccountUnreadable}}, want: on},
+		"an add in vain":             {e: event{action: settle, result: Result{Verdict: Retry, Settle: settled}}, want: on},
+		"no room anywhere":           {e: event{action: settle, full: true, result: Result{Verdict: Retry, Settle: settled}}, want: over},
+		"an add put back":            {e: event{action: settle, unsent: true, result: Result{Verdict: AddsOff, Settle: settled}}, want: over},
+		"a reading saw its add end":  {e: event{action: settle, result: Result{Verdict: Retry}}, want: over},
+		"the tenth, too":             {e: event{action: settle, result: Result{Verdict: Retry}}, adds: keep.MaxAdds, want: on},
+		"nothing after the tenth":    {e: event{action: finish, result: Result{Verdict: Retry}}, adds: keep.MaxAdds, want: ends},
 		"but its search can have it": {e: event{action: finish, result: Result{Verdict: Exhausted, Goes: true}}, adds: keep.MaxAdds, want: over},
-		"a restart":                 {e: event{action: restart}, want: on},
+		"a restart":                  {e: event{action: restart}, want: on},
 	} {
 		j := keep.Job{ID: 1, KeepID: 2, TitleKey: core.MovieKey(1), Kind: keep.JobAdd, Status: keep.JobRunning, Outcome: keep.JobNoRelease, OwnerNode: "a", LeaseUntil: now.Add(time.Minute), ResumeRelease: record}
 		j.Adds = tc.adds

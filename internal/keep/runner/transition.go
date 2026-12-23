@@ -78,6 +78,8 @@ type Result struct {
 	// Goes: the job does not end with its adds, there are NZBs. Full: it ends,
 	// its history cannot take what became of the release.
 	Goes, Full bool
+	// Unread: an account cannot be read, and the job went on with an NZB.
+	Unread bool
 	// Found names the eligible release execution selected whose add did
 	// not put it on an account, FoundContent its info hash. Settlement
 	// records it unless spent.
@@ -334,6 +336,9 @@ func resolve(j keep.Job, e event) keep.Job {
 		j.WaitUntil = e.now.Add(6 * time.Hour)
 	case Refused:
 		j.WaitUntil = e.now
+		if r.Unread {
+			j.Reason, j.WaitingSince = keep.ReasonAccountUnreadable, since // it still cannot be read
+		}
 		// A hold can have ended while the step ran: then it is tried at once.
 		if j.Found && keep.HeldUntil(j.Attempts, r.Found, r.FoundContent, time.Time{}).IsZero() {
 			// The refusal could not be recorded (attemptNotes), so the same
@@ -352,7 +357,7 @@ func resolve(j keep.Job, e event) keep.Job {
 		j.Outcome = keep.JobDownloading
 		j.WaitUntil = e.now.Add(keep.FollowDelay(e.now.Sub(since), e.jitter))
 	default:
-		if r.Verdict == AccountUnreadable {
+		if r.Verdict == AccountUnreadable || r.Unread {
 			j.Reason = keep.ReasonAccountUnreadable
 		} else if r.WaitAccountFP == "" && errors.Is(r.Err, core.ErrWaitingForSlot) {
 			j.Reason = keep.ReasonWaitingForSlot

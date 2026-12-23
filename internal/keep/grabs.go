@@ -238,6 +238,30 @@ func (s *Store) LookupGrab(ctx context.Context, indexerID string, releaseIDs []s
 	return r, nil
 }
 
+// KnownGrab is LookupGrab for a release that is about to be downloaded. The
+// receipt learns the names it did not have: the indexer may list the upload
+// under those alone later.
+func (s *Store) KnownGrab(ctx context.Context, indexerID string, releaseIDs []string) (GrabReceipt, error) {
+	r, err := s.LookupGrab(ctx, indexerID, releaseIDs)
+	if err != nil {
+		return r, err
+	}
+	names := grabNames(releaseIDs)
+	where, args, _ := grabWhere(indexerID, releaseIDs)
+	var known int
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM keep_grabs WHERE `+where, args...).Scan(&known); err != nil || known == len(names) {
+		return r, err
+	}
+	for _, name := range names { // each by itself: a name another receipt has stays with it
+		if _, err := s.db.ExecContext(ctx, `INSERT INTO keep_grabs(indexer_id,release_id,grab_id,outcome,content_key,sent_at,settled_at)
+ SELECT indexer_id,?,grab_id,outcome,content_key,sent_at,settled_at FROM keep_grabs WHERE grab_id=? ORDER BY release_id LIMIT 1
+ ON CONFLICT DO NOTHING`, name, r.ID); err != nil {
+			return r, err
+		}
+	}
+	return r, nil
+}
+
 // ForgetGrabs deletes the receipts of releases at an indexer, each under all
 // its identities, so Keep may download them again.
 func (s *Store) ForgetGrabs(ctx context.Context, indexerID string, releaseIDs []string) error {

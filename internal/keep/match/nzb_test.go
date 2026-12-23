@@ -225,9 +225,6 @@ func TestNZBWalk(t *testing.T) {
 	noAdds := func(context.Context, string, debrid.KeepAdd) (debrid.KeepReceipt, error) {
 		return debrid.KeepReceipt{}, debrid.ErrKeepAddsOff
 	}
-	arrives := func(ctx context.Context, id string, q debrid.KeepAdd) (debrid.KeepReceipt, error) {
-		return debrid.KeepReceipt{Sent: true, Outcome: debrid.KeepReady, ItemID: "item", ClaimID: "claim", Origin: "created", Proof: "strong"}, authorize(ctx, id, q)
-	}
 	for _, tc := range []struct {
 		name    string
 		rows    []core.Release
@@ -491,11 +488,8 @@ func rounds(t *testing.T, s Sources, j keep.Job, n int) (keep.Job, []time.Durati
 }
 
 // A release about which three rounds say nothing goes behind the others: it is
-// still tried, ever more rarely, and holds nothing up. Each kind of round.
+// still tried, once a day, and holds nothing up. Each kind of round.
 func TestNZBUndecidedHasAnEnd(t *testing.T) {
-	arrives := func(ctx context.Context, id string, q debrid.KeepAdd) (debrid.KeepReceipt, error) {
-		return debrid.KeepReceipt{Sent: true, Outcome: debrid.KeepReady, ItemID: "item", ClaimID: "claim", Origin: "created", Proof: "strong"}, authorize(ctx, id, q)
-	}
 	for _, tc := range []struct {
 		name string
 		up   upload
@@ -523,7 +517,7 @@ func TestNZBUndecidedHasAnEnd(t *testing.T) {
 			if j.Status != keep.JobDone || bound(t, s, j) != "r000" || fmt.Sprint(waited) != "[30m0s 1h0m0s]" {
 				t.Errorf("a lesser one waits %v: %+v", waited, j)
 			}
-			if _, waited, _ = run(nzbRow("a", 1080)); fmt.Sprint(waited) != "[30m0s 1h0m0s 2h0m0s 4h0m0s 8h0m0s 16h0m0s]" {
+			if _, waited, _ = run(nzbRow("a", 1080)); fmt.Sprint(waited) != "[30m0s 1h0m0s 24h0m0s 24h0m0s 24h0m0s 24h0m0s]" {
 				t.Errorf("alone it waits %v", waited)
 			}
 		})
@@ -867,6 +861,211 @@ func TestUnprovenIsTold(t *testing.T) {
 		e := must(keep.Service{Store: s.Store}.TitleHistory(t.Context(), keep.Principal{Owner: true}, j.TitleKey))[0]
 		if e.Event != keep.EventTied || e.Result != want || e.Service != keep.UsenetProtocol || e.Account != "" {
 			t.Errorf("%q: %+v", want, e)
+		}
+	}
+}
+
+// arrives is an account that takes every torrent at once.
+func arrives(ctx context.Context, id string, q debrid.KeepAdd) (debrid.KeepReceipt, error) {
+	return debrid.KeepReceipt{Sent: true, Outcome: debrid.KeepReady, ItemID: "item", ClaimID: "claim", Origin: "created", Proof: "strong"}, authorize(ctx, id, q)
+}
+
+// The third round itself puts a release behind for a day: it is not asked a
+// fourth time before a lesser quality goes. One whose provider contradicts
+// itself is had without proof at once.
+func TestBehindBeginsWithTheThirdRound(t *testing.T) {
+	for _, tc := range []struct {
+		why   error
+		asked int
+		want  string
+	}{
+		{errors.New("locked"), nzbRounds, "r000"},
+		{core.ErrCopyProviderContradicts, 2, "a"},
+	} {
+		s, j := execution(t)
+		n := usenet(t, &s, map[string]upload{"a": {why: tc.why}})
+		s.Add = arrives
+		s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
+			return []core.Release{nzbRow("a", 1080), torrentRow(0, 720)}, nil
+		}
+		if j, _ = rounds(t, s, j, 4); j.Status != keep.JobDone || bound(t, s, j) != tc.want || n.checked != tc.asked {
+			t.Errorf("%v: asked %d times, %+v", tc.why, n.checked, j)
+		}
+	}
+}
+
+// A release that is behind holds nothing up while no NZB can be tried, and one
+// that is not does.
+func TestBehindDoesNotWaitForUsenet(t *testing.T) {
+	for _, behind := range []bool{true, false} {
+		for _, playing := range []bool{true, false} {
+			s, j := execution(t)
+			n := usenet(t, &s, nil)
+			if n.playing = playing; !playing {
+				s.Usenet.Check = func(context.Context, *vault.Record, vault.Member) (core.CopyResult, error) {
+					return core.CopyResult{Why: errors.New("all locked"), Providers: "set"}, nil
+				}
+			}
+			s.Add = arrives
+			s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
+				return []core.Release{nzbRow("a", 1080), torrentRow(0, 720)}, nil
+			}
+			if behind {
+				j.Attempts = []keep.Attempt{{ReleaseID: "a", Outcome: keep.NZBUnproven}}
+				j = must(s.Store.UpdateJob(t.Context(), j))
+			}
+			if j = follow(t, s, j); (j.Status == keep.JobDone) != behind || behind && bound(t, s, j) != "r000" {
+				t.Errorf("behind %v, playing %v: %+v", behind, playing, j)
+			}
+		}
+	}
+}
+
+// What a title waits for is the torrents' when only a release that is behind
+// has a time, so that switching adds on wakes it.
+func TestBehindIsNotTheReason(t *testing.T) {
+	for _, tc := range []struct {
+		behind, unread bool
+		outcome        keep.JobOutcome
+		reason         string
+	}{
+		{true, false, keep.JobAddsOff, ""},
+		{true, true, keep.JobWaiting, keep.ReasonAccountUnreadable},
+		{false, false, keep.JobWaiting, ""},
+	} {
+		s, j := execution(t)
+		usenet(t, &s, nil)
+		s.Add = func(context.Context, string, debrid.KeepAdd) (debrid.KeepReceipt, error) {
+			return debrid.KeepReceipt{}, debrid.ErrKeepAddsOff
+		}
+		s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
+			return []core.Release{nzbRow("a", 1080), torrentRow(0, 720)}, nil
+		}
+		if tc.behind {
+			j.Attempts = []keep.Attempt{{ReleaseID: "a", Outcome: keep.NZBUnproven}}
+		}
+		j.Attempts = append(j.Attempts, keep.HeldNote("a", "", executionTime.Add(24*time.Hour)))
+		if tc.unread {
+			unreadable(&s)
+			j.Reason, j.WaitingSince = keep.ReasonAccountUnreadable, executionTime.Add(-unreadHolds)
+		}
+		if j = follow(t, s, must(s.Store.UpdateJob(t.Context(), j))); j.Outcome != tc.outcome || j.Reason != tc.reason {
+			t.Errorf("%+v: %+v", tc, j)
+		}
+	}
+}
+
+func unreadable(s *Sources) {
+	s.Inventories = func(context.Context) []debrid.KeepInventory {
+		return []debrid.KeepInventory{{ProviderID: "one", Kind: "realdebrid", Fingerprint: "account", CredentialFP: "cred", Err: debrid.ErrListIncomplete}}
+	}
+}
+
+// An account that cannot be read may have a finished copy, so NZBs wait for it,
+// but not for more than an hour. No torrent is sent meanwhile, and a refused
+// NZB does not start the hour again.
+func TestUnreadAccountHoldsNZBsAnHour(t *testing.T) {
+	s, j := execution(t)
+	n := usenet(t, &s, map[string]upload{"a": {verdict: core.CopyMissing}})
+	unreadable(&s)
+	s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
+		return []core.Release{torrentRow(0, 1080), nzbRow("a", 1080), nzbRow("b", 1080)}, nil
+	}
+	now := executionTime
+	s.Store.SetDatabaseClock(func(context.Context) (time.Time, error) { return now, nil })
+	for now.Sub(executionTime) < unreadHolds {
+		if j = follow(t, s, j); len(n.fetched) != 0 || j.Reason != keep.ReasonAccountUnreadable || !j.WaitUntil.After(now) {
+			t.Fatal(now, n.fetched, j)
+		}
+		now = j.WaitUntil
+	}
+	if j = follow(t, s, j); bound(t, s, j) != "b" || fmt.Sprint(n.fetched) != "[a b]" {
+		t.Fatal(n.fetched, j)
+	}
+}
+
+// An account without room is about torrents: the NZB goes at once, also when
+// the account said so to an add, and no second add is made meanwhile. Without
+// an NZB the title shows which account it waits for.
+func TestFullAccountHoldsNoNZB(t *testing.T) {
+	for _, sent := range []bool{true, false} {
+		for _, bad := range []bool{false, true} {
+			s, j := execution(t)
+			up := upload{}
+			if bad {
+				up.verdict = core.CopyMissing
+			}
+			usenet(t, &s, map[string]upload{"a": up})
+			adds := 0
+			s.Add = func(ctx context.Context, id string, q debrid.KeepAdd) (debrid.KeepReceipt, error) {
+				adds++
+				if !sent {
+					return debrid.KeepReceipt{}, core.ErrDownloadLimit
+				}
+				check(t, authorize(ctx, id, q))
+				return debrid.KeepReceipt{Sent: true, Outcome: debrid.KeepRejected}, core.ErrDownloadLimit
+			}
+			s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
+				return []core.Release{torrentRow(0, 1080), torrentRow(1, 1080), nzbRow("a", 720)}, nil
+			}
+			if j = follow(t, s, j); sent && adds != 1 {
+				t.Errorf("sent %v, bad %v: %d adds", sent, bad, adds)
+			}
+			if !bad && bound(t, s, j) != "a" || bad && (j.Status != keep.JobParked || j.WaitAccountFP != "account" || j.FlagAt.IsZero()) {
+				t.Errorf("sent %v, bad %v: %+v", sent, bad, j)
+			}
+		}
+	}
+}
+
+// A part the posting does not list is never accepted, unlike an article a
+// provider will not hand over: not as the last choice and not when picked.
+func TestUnlistedPartIsNeverAccepted(t *testing.T) {
+	for _, picked := range []bool{false, true} {
+		s, j := execution(t)
+		usenet(t, &s, map[string]upload{"a": {why: core.ErrCopyPartUnlisted}})
+		s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
+			return []core.Release{nzbRow("a", 1080)}, nil
+		}
+		j.Attempts = []keep.Attempt{{ReleaseID: "a", Outcome: keep.NZBUnproven}}
+		if picked {
+			j.Attempts, j.Reason, j.ResumeRelease = nil, keep.ReasonPicked, pickOf(nzbRow("a", 1080)).encode()
+		}
+		if j = follow(t, s, must(s.Store.UpdateJob(t.Context(), j))); j.Status == keep.JobDone || strings.Contains(tried(j), "matched") {
+			t.Errorf("picked %v: %+v", picked, j)
+		}
+	}
+}
+
+// Only what the account cannot do now lets a lesser NZB go: any other error of
+// an add is met again. An account that refuses the login is one that cannot be
+// read, and holds NZBs for an hour like the others.
+func TestAddErrorAndNZB(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		long bool // the title has waited for the account for an hour
+		goes bool
+	}{
+		{"any error", errors.New("connection reset"), false, false},
+		{"full", core.ErrDownloadLimit, false, true},
+		{"the login is refused", core.ErrDebridAuth, false, false},
+		{"the login is refused for long", core.ErrDebridAuth, true, true},
+	} {
+		s, j := execution(t)
+		n := usenet(t, &s, nil)
+		s.Add = func(context.Context, string, debrid.KeepAdd) (debrid.KeepReceipt, error) {
+			return debrid.KeepReceipt{}, tc.err
+		}
+		s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
+			return []core.Release{torrentRow(0, 1080), nzbRow("a", 720)}, nil
+		}
+		if tc.long {
+			j.Reason, j.WaitingSince = keep.ReasonAccountUnreadable, executionTime.Add(-unreadHolds)
+			j = must(s.Store.UpdateJob(t.Context(), j))
+		}
+		if j = follow(t, s, j); (len(n.fetched) == 1) != tc.goes || (j.Status == keep.JobDone) != tc.goes {
+			t.Errorf("%s: %v, %+v", tc.name, n.fetched, j)
 		}
 	}
 }

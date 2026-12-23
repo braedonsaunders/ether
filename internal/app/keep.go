@@ -300,8 +300,10 @@ func (a *App) keepConfigured() map[string]string {
 		return nil
 	}
 	out := a.debrid.KeepCredentials()
-	if set := a.fetcher.ProviderSet(); set != "" {
-		out[keep.UsenetProvider] = set
+	if a.resolver != nil && a.resolver.KeepsUsenet() {
+		if set := a.fetcher.ProviderSet(); set != "" {
+			out[keep.UsenetProvider] = set
+		}
 	}
 	return out
 }

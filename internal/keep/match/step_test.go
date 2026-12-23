@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -463,7 +464,9 @@ func TestProbeIdentityChange(t *testing.T) {
 	}
 }
 
-func TestKeepUnverifiedOrder(t *testing.T) {
+// While Usenet is held back an NZB among the results says nothing and changes
+// no verdict, also when Ether has it.
+func TestHeldBackNZBChangesNoVerdict(t *testing.T) {
 	s, j := fixture(t)
 	ctx := t.Context()
 	const raw = `<nzb><file subject="Signal.S01E02.mkv" poster="A"><groups><group>test</group></groups><segments><segment bytes="512" number="1">aa@a</segment></segments></file></nzb>`
@@ -475,7 +478,7 @@ func TestKeepUnverifiedOrder(t *testing.T) {
 		name string
 		want runner.Verdict
 	}{
-		{"slot", runner.Retry}, {"account", runner.AccountUnreadable}, {"budget", runner.Retry}, {"pending", runner.Downloading}, {"search", runner.Retry}, {"alone", runner.Unverified},
+		{"slot", runner.Retry}, {"account", runner.AccountUnreadable}, {"budget", runner.Retry}, {"pending", runner.Downloading}, {"search", runner.Retry}, {"alone", runner.AwaitingAdd},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			inv := debrid.KeepInventory{ProviderID: "p", Fingerprint: "f"}
@@ -500,15 +503,8 @@ func TestKeepUnverifiedOrder(t *testing.T) {
 			s.Inventories = func(context.Context) []debrid.KeepInventory { return []debrid.KeepInventory{inv} }
 			s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return rows, searchErr }
 			got := s.NewPass().Run(ctx, j)
-			if got.Verdict != tc.want || len(got.Attempts) == 0 || got.Attempts[0].Outcome != "health-unverified" {
-				t.Fatalf("got %v want %v first %v", got.Verdict, tc.want, got.Attempts[:min(1, len(got.Attempts))])
-			}
-			if tc.name == "budget" {
-				next := j
-				next.ResumeRelease = got.ResumeRelease
-				if res := s.NewPass().Run(ctx, next); res.Verdict != runner.Unverified {
-					t.Errorf("forgot earlier unverified member: %v", res.Verdict)
-				}
+			if got.Verdict != tc.want || slices.ContainsFunc(got.Attempts, func(a keep.Attempt) bool { return a.ReleaseID == nzb.ID }) {
+				t.Fatalf("got %v want %v: %v", got.Verdict, tc.want, got.Attempts)
 			}
 		})
 	}

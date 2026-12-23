@@ -46,7 +46,7 @@ func (p *pass) execute(ctx, long context.Context, j keep.Job, t *core.Title, pro
 	if err != nil {
 		return runner.Result{Err: err}
 	}
-	w := walk{stopped: stopped, open: open, rooms: rooms, released: t.Released, profile: profile, learned: map[int]time.Time{}}
+	w := walk{stopped: stopped, open: open, rooms: rooms, released: t.Released, profile: profile, learned: map[int]time.Time{}, left: d.unread, unread: d.unread != nil}
 	for {
 		r, on := p.try(ctx, long, j, t, d, &w, now)
 		if !on && r.Verdict == runner.AddsOff && w.off == nil && p.nzbs() {
@@ -54,7 +54,11 @@ func (p *pass) execute(ctx, long context.Context, j keep.Job, t *core.Title, pro
 			w.off, on = &r, true
 		}
 		if !on {
-			if !w.rooms.none.IsZero() && r.WaitAccountFP == "" { // it still waits for a full account
+			r.Unread = w.left != nil && p.nzbs()
+			if w.off != nil && r.WaitAccountFP == "" { // the torrents still wait for it
+				r.WaitProviderID, r.WaitAccountFP, r.ReleaseDate = w.off.WaitProviderID, w.off.WaitAccountFP, w.off.ReleaseDate
+			}
+			if !w.rooms.none.IsZero() && r.WaitAccountFP == "" { // or for a full one
 				p.nameFull(&r, &w)
 			}
 			return r
@@ -72,6 +76,15 @@ func (p *pass) execute(ctx, long context.Context, j keep.Job, t *core.Title, pro
 	}
 }
 
+// unreadHolds is how long an account that cannot be read keeps a title from an
+// NZB: a finished copy may be there.
+const unreadHolds = time.Hour
+
+// readLong reports that the job has waited that long for an account.
+func (p *pass) readLong() bool {
+	return p.nzbs() && p.job.Reason == keep.ReasonAccountUnreadable && !p.job.WaitingSince.IsZero() && p.now.Sub(p.job.WaitingSince) >= unreadHolds
+}
+
 var errPassedOver = errors.New("keep: every account that could take the release refused it or has its torrent")
 
 // walk is what one step learns on its way down the candidates.
@@ -85,7 +98,8 @@ type walk struct {
 	why      error             // what keeps it from being taken now
 	again    time.Time         // when one of them may be tried again
 	left     error             // an account that might take one cannot be read
-	off      *runner.Result    // no account takes adds: only NZBs are left
+	off      *runner.Result    // no account takes an add now, and why: only NZBs are left
+	unread   bool              // an account the title waits for cannot be read: only NZBs are left
 	nzbs     time.Time         // until when no NZB at all is tried
 	released time.Time         // the title
 }
@@ -111,40 +125,43 @@ func (p *pass) try(ctx, long context.Context, j keep.Job, t *core.Title, d decis
 	all, nzbs, eligible := p.choices(j, d.candidates, w, now)
 	i, again := next(all)
 	r.Goes = nzbs // the ten adds end what torrents can do
-	if len(d.candidates) == 0 && j.Reason == keep.ReasonPicked {
-		// Never reached (Resume.afterSearch): a pick without its row waits.
-		r.Verdict = runner.Retry
-		return r, false
-	}
 	unread := func(err error) runner.Result {
 		r.Verdict, r.Err, r.Found = runner.AccountUnreadable, err, ""
 		return r
 	}
 	var waiting *core.Release // the first torrent that may be taken later
+	var behind *core.Release  // an NZB nothing waits for, but the job itself if nothing else is left
 	if i < 0 {
 		for at, c := range all {
-			if c.until.IsZero() {
-				continue
-			} else if d.candidates[at].Protocol != core.ProtocolUsenet {
+			rel := &d.candidates[at]
+			switch _, known := w.learned[at]; {
+			case c.until.IsZero():
+			case rel.Protocol != core.ProtocolUsenet:
 				if waiting == nil {
-					waiting = &d.candidates[at]
+					waiting = rel
 				}
-				if _, known := w.learned[at]; !known {
+				if !known {
 					held = sooner(held, c.until)
 				}
-				continue
+			case c.state != waits:
+				if behind == nil {
+					behind = rel
+				}
+			default:
+				// It is waited for. What the accounts wait for has its own
+				// rhythm, and is not looked at later than by that.
+				if w.left != nil {
+					again = sooner(again, now.Add(time.Hour))
+				}
+				if w.off != nil {
+					wait := core.SourceRetryAt(w.off.Err)
+					if !wait.After(now) {
+						wait = now.Add(keep.HeldFor)
+					}
+					again = sooner(again, wait)
+				}
+				return p.waitFor(r, rel, again), false
 			}
-			// An NZB is waited for. What the accounts wait for has its own
-			// rhythm, and is not looked at later than by that.
-			if w.left != nil {
-				again = sooner(again, now.Add(time.Hour))
-			}
-			if w.off != nil {
-				again = sooner(again, now.Add(keep.HeldFor))
-			}
-			r.Verdict, r.Found, r.FoundContent, r.ResumeRelease = runner.Retry, d.candidates[at].ID, "", ""
-			r.Err = &core.SourceCooldownError{Until: again, Cause: core.ErrSourceUnavailable}
-			return r, false
 		}
 	}
 	if i < 0 && w.off != nil {
@@ -165,6 +182,9 @@ func (p *pass) try(ctx, long context.Context, j keep.Job, t *core.Title, d decis
 	}
 	if i < 0 && !held.IsZero() && j.Adds < keep.MaxAdds {
 		return stopHeld(), false
+	}
+	if behind != nil {
+		return p.waitFor(r, behind, again), false
 	}
 	if i < 0 {
 		r.Verdict, r.ResumeRelease = runner.NoRelease, ""
@@ -390,6 +410,12 @@ func (p *pass) try(ctx, long context.Context, j keep.Job, t *core.Title, d decis
 					break
 				}
 			}
+			if nzbs {
+				// The account is paused, and nothing was sent. The torrents wait
+				// for it as they do. NZBs need no account.
+				w.off = &r
+				return r, true
+			}
 		}
 		return r, false
 	}
@@ -451,7 +477,7 @@ func (p *pass) try(ctx, long context.Context, j keep.Job, t *core.Title, d decis
 		if full && j.Kind == keep.JobSeason {
 			return p.waitForRoom(j, r, w, &rel, time.Time{}), false // it ends, and not for its release
 		}
-		if w.left = left; (refused || barred) && j.Reason != keep.ReasonPicked {
+		if w.left = left; (refused || barred || nzbs && p.readLong()) && j.Reason != keep.ReasonPicked {
 			return r, true
 		}
 		return unread(left), false
@@ -470,6 +496,13 @@ func (p *pass) try(ctx, long context.Context, j keep.Job, t *core.Title, d decis
 		r.Verdict, r.Err, r.Found = runner.Exhausted, nil, "" // the pick failed wherever it could go
 	}
 	return r, false
+}
+
+// waitFor ends a step in which the job waits for the NZB rel until then.
+func (p *pass) waitFor(r runner.Result, rel *core.Release, until time.Time) runner.Result {
+	r.Verdict, r.Found, r.FoundContent, r.ResumeRelease = runner.Retry, rel.ID, "", ""
+	r.Err = &core.SourceCooldownError{Until: until, Cause: core.ErrSourceUnavailable}
+	return r
 }
 
 // note puts a among what a step says, in place of what that says of the same

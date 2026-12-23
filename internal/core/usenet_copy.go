@@ -18,6 +18,10 @@ var ErrCopyProviderContradicts = errors.New("a Usenet provider contradicts its o
 // does not deliver them, also when they are asked for again.
 var ErrCopyClaimsUnread = errors.New("a Usenet provider does not deliver articles it claims to have")
 
+// ErrCopyPartUnlisted leaves a check unclear: the posting does not list a part
+// that may belong to the copy, so nobody can be asked for it.
+var ErrCopyPartUnlisted = errors.New("the posting leaves out a part that may belong to this copy")
+
 // ErrPlaybackFirst ends background work on Usenet because somebody plays.
 var ErrPlaybackFirst = errors.New("playback goes first")
 

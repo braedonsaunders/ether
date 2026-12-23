@@ -187,6 +187,7 @@ type Client struct {
 	// direto ou via proxy do dono (see trustedCtx for the exception).
 	guarded       *http.Client
 	keepGrabs     *http.Client // guarded, a new connection for every request
+	keepPause     atomic.Pointer[keepPause]
 	customHTTP    bool
 	nzbTimeout    time.Duration
 	log           *slog.Logger

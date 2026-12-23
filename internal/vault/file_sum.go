@@ -16,8 +16,8 @@ func init() {
 }
 
 // FileSum is the position of the file with this name in rec's layout and the
-// checksum of its description: its name, its size, where its bytes are, and
-// the articles of the volumes they are in. Two records with one sum have the
+// checksum of its description: the kind of layout, its name, its size, where
+// its bytes are, and the articles of the volumes they are in. Two records with one sum have the
 // same bytes in it. What a later play may learn about the same bytes (an
 // episode number, the start of the file, a password, a volume seen whole) is
 // no part of it. ok is false unless exactly one file has the name.
@@ -50,7 +50,7 @@ func FileSum(rec *Record, name string) (member int, sum int64, ok bool) {
 		}
 		volumes[x.File] = list
 	}
-	b, err := json.Marshal([]any{m.Name, m.Size, m.Stored, m.Extents, volumes})
+	b, err := json.Marshal([]any{rec.Layout.Container, m.Name, m.Size, m.Stored, m.Extents, volumes})
 	if err != nil {
 		return 0, 0, false
 	}

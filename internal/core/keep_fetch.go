@@ -16,7 +16,8 @@ const (
 	// KeepFetchOnceMore: the indexer would not hand it over now, and may
 	// have counted that. It may be asked for once more.
 	KeepFetchOnceMore
-	// KeepFetchDay: the indexer has no download left for Keep today.
+	// KeepFetchDay: the indexer gives Keep nothing until a known time, mostly
+	// because no download is left for it today. It says nothing of the release.
 	KeepFetchDay
 	// KeepFetchNever: Keep may not download this release from this indexer.
 	KeepFetchNever

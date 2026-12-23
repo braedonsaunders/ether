@@ -49,7 +49,7 @@ var nzbTime = 5 * time.Minute
 
 const (
 	// nzbAgain is the first wait after a round that said nothing of a
-	// release, doubled up to a day.
+	// release. The next is twice as long, and after nzbRounds it is a day.
 	nzbAgain = 30 * time.Minute
 	// playAgain is the wait while somebody plays.
 	playAgain = 15 * time.Minute
@@ -116,10 +116,14 @@ func (p *pass) tryNZB(long context.Context, j keep.Job, t *core.Title, rel core.
 	case end.outcome != "":
 	case !end.undecided:
 		said = keep.HeldNote(rel.ID, "", end.until)
-	case rounds+1 == nzbRounds && !picked && !keep.Unproven(j.Attempts, rel.ID):
-		said.Outcome = keep.NZBUnproven
 	default:
-		until := p.now.Add(min(nzbAgain<<min(rounds, 6), 24*time.Hour))
+		wait := min(nzbAgain<<min(rounds, 6), 24*time.Hour)
+		if !picked && (rounds+1 >= nzbRounds || keep.Unproven(j.Attempts, rel.ID)) {
+			// Behind the others, and from now on once a day at most.
+			note(&r, keep.Attempt{ReleaseID: rel.ID, Outcome: keep.NZBUnproven})
+			wait = 24 * time.Hour
+		}
+		until := p.now.Add(wait)
 		if end.until.After(until) {
 			until = end.until
 		}
@@ -246,7 +250,7 @@ func (p *pass) getNZB(ctx context.Context, j keep.Job, t *core.Title, r core.Rel
 		return ended(keep.NZBNotMedia)
 	case err != nil:
 		return wait(err)
-	case got.Verdict == core.CopyMissing, errors.Is(got.Why, core.ErrCopyArticleUncertain):
+	case got.Verdict == core.CopyMissing, errors.Is(got.Why, core.ErrCopyArticleUncertain), errors.Is(got.Why, core.ErrCopyPartUnlisted):
 		return ended(keep.NZBIncomplete)
 	case got.Verdict == core.CopyOK:
 	case got.Asked == 0 && !u.Playing() && !errors.Is(got.Why, core.ErrPlaybackFirst):
@@ -305,7 +309,7 @@ func (p *pass) findNZB(ctx context.Context, j keep.Job, r core.Release) (vault.K
 	indexer, names := u.Names(r)
 	receipt, err := keep.GrabReceipt{}, error(keep.ErrNotFound)
 	if indexer != "" {
-		receipt, err = p.Store.LookupGrab(ctx, indexer, names)
+		receipt, err = p.Store.KnownGrab(ctx, indexer, names)
 	}
 	had := err == nil
 	if err != nil && !errors.Is(err, keep.ErrNotFound) {

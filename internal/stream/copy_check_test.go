@@ -318,7 +318,7 @@ func TestMemberArticlesSureAndDoubtful(t *testing.T) {
 						}
 					}
 				}
-				if tc.narrow && head != "wrong" && worst > count/10 {
+				if tc.narrow && head != "wrong" && worst > count/10+2 { // the two are the parts next to it
 					t.Errorf("%d of %d articles in doubt", worst, count)
 				}
 			})
@@ -349,6 +349,37 @@ func TestMemberArticlesLeavesOutWhatLiesBetween(t *testing.T) {
 	}
 	if n := len(vols[0].parts); n < 21 || n > 35 {
 		t.Errorf("%d articles", n)
+	}
+}
+
+// Parts that are not cut to one size: where they begin is known only about, and
+// every part that has a byte of the member is asked for.
+func TestMemberArticlesOfUnevenParts(t *testing.T) {
+	decoded := []int64{700_000, 710_000, 690_000}
+	f := &nzb.File{Name: "a.rar", ExpectedSegments: len(decoded)}
+	var total int64
+	for i, n := range decoded {
+		f.Segments = append(f.Segments, nzb.Segment{Number: i + 1, MessageID: fmt.Sprintf("%d@x", i), Bytes: n*103/100 + int64(i)})
+		total += n
+	}
+	rec := &vault.Record{NZB: &nzb.NZB{Files: []*nzb.File{f}}, Layout: &vault.Layout{Volumes: []vault.VolumeLayout{{Size: total, Verified: true, HeadSize: 700_000}}}}
+	for start := int64(0); start < total; start += 5000 {
+		const size = 1000
+		vols, err := memberArticles(rec, vault.Member{Name: "a.mkv", Stored: true, Size: size, Extents: []vault.Extent{{Offset: start, Size: size}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		asked := map[int]bool{}
+		for _, p := range vols[0].parts {
+			asked[p.part] = true
+		}
+		at := int64(0)
+		for i, n := range decoded {
+			if start < at+n && start+size > at && !asked[i+1] {
+				t.Errorf("a member at %d: part %d is not asked for", start, i+1)
+			}
+			at += n
+		}
 	}
 }
 
@@ -559,7 +590,11 @@ func TestCheckMemberInDoubt(t *testing.T) {
 			if got.Verdict != tc.want || got.Missing == nil || got.Missing.File != 0 || got.Missing.Part != tc.part {
 				t.Fatalf("got %+v (%+v), want %v, part %d", got, got.Missing, tc.want, tc.part)
 			}
-			if (got.Why != nil) != (tc.want == core.CopyUnclear) || got.Why != nil && !errors.Is(got.Why, core.ErrCopyArticleUncertain) {
+			why := core.ErrCopyArticleUncertain
+			if tc.cut > 0 {
+				why = core.ErrCopyPartUnlisted
+			}
+			if (got.Why != nil) != (tc.want == core.CopyUnclear) || got.Why != nil && !errors.Is(got.Why, why) {
 				t.Fatalf("why = %v", got.Why)
 			}
 			if asked := srv.Stats().Commands["STAT"] > stats; asked != tc.asked {
@@ -606,5 +641,35 @@ func TestCheckMemberEndsWithTheEngine(t *testing.T) {
 	}
 	if got := <-verdict; got.Verdict != core.CopyUnclear || !errors.Is(got.Why, context.Canceled) {
 		t.Fatalf("got %+v", got)
+	}
+}
+
+// contradicting is a fetcher that finds a provider to deny what it serves.
+type contradicting struct{ *fakeFetcher }
+
+func (contradicting) CheckCopy(context.Context, core.CopyCheck) core.CopyResult {
+	return core.CopyResult{Verdict: core.CopyUnclear, Asked: 1, Missing: -1, Why: core.ErrCopyProviderContradicts}
+}
+
+// A part that is not listed keeps its own reason, whatever the providers say of
+// the others: theirs can be accepted, and this never.
+func TestUnlistedPartKeepsItsReason(t *testing.T) {
+	for _, listed := range []bool{true, false} {
+		f := &nzb.File{Name: "a.mkv", ExpectedSegments: 3}
+		for i := range 3 {
+			if listed || i != 1 {
+				f.Segments = append(f.Segments, nzb.Segment{Number: i + 1, Bytes: 1000, MessageID: fmt.Sprintf("%d@x", i)})
+			}
+		}
+		m := vault.Member{Name: "a.mkv", Size: 100, Stored: true, Extents: []vault.Extent{{File: 0, Offset: 850, Size: 100}}}
+		rec := &vault.Record{NZB: &nzb.NZB{Files: []*nzb.File{f}}, Layout: &vault.Layout{Volumes: []vault.VolumeLayout{{Size: 2800}}}}
+		got, err := newTestEngine(t, contradicting{newFakeFetcher()}, nil, Options{}).CheckMember(t.Context(), rec, MemberCheck{Member: m, Whole: true})
+		want := core.ErrCopyProviderContradicts
+		if !listed {
+			want = core.ErrCopyPartUnlisted
+		}
+		if err != nil || got.Verdict != core.CopyUnclear || !errors.Is(got.Why, want) {
+			t.Errorf("listed %v: %+v, %v", listed, got, err)
+		}
 	}
 }

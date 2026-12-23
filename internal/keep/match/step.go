@@ -185,6 +185,7 @@ func (r Resume) encode() string {
 type decision struct {
 	result     runner.Result
 	candidates []core.Release // only for the current job, never cached
+	unread     error          // an account cannot be read for long: only the NZBs among them
 	hold       keep.Hold
 	binding    keep.Binding
 	routes     []keep.Route
@@ -881,6 +882,9 @@ func (p *pass) match(ctx context.Context, search searcher, t *core.Title, profil
 		result.Err = errors.Join(issue, searchErr)
 		if issue != nil && !errors.Is(result.Err, core.ErrWaitingForSlot) {
 			result.Verdict = runner.AccountUnreadable
+			if searchErr == nil && !pending && p.Add != nil && len(all) > len(rows) && p.readLong() {
+				return decision{candidates: all, unread: issue, result: runner.Result{Verdict: runner.AwaitingAdd, Attempts: attempts, ResumeRelease: best.encode()}}
+			}
 		}
 		if shareWait && issue == nil {
 			waited := prior

@@ -25,6 +25,12 @@ func TestKeepFetchEnd(t *testing.T) {
 			w.WriteHeader(code)
 		}
 	}
+	failing := func(doc string) http.HandlerFunc {
+		return func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusGatewayTimeout)
+			fmt.Fprint(w, doc)
+		}
+	}
 	body := func(s string) http.HandlerFunc {
 		return func(w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, s) }
 	}
@@ -52,7 +58,9 @@ func TestKeepFetchEnd(t *testing.T) {
 			}
 			w.WriteHeader(http.StatusBadGateway)
 		}, want: core.KeepFetchUnclear, sent: true},
-		{name: "server error that names a wait", answer: status(http.StatusServiceUnavailable, "Retry-After", "600"), want: core.KeepFetchLater, sent: true, until: true},
+		{name: "server error that names a wait", answer: status(http.StatusServiceUnavailable, "Retry-After", "600"), want: core.KeepFetchUnclear, sent: true},
+		{name: "server error that speaks of a limit", answer: failing(`<error code="504" description="Time limit exceeded"/>`), want: core.KeepFetchUnclear, sent: true},
+		{name: "server error with a refusal", answer: failing(`<error code="910" description="NZB already grabbed within 24 hours"/>`), want: core.KeepFetchUnclear, sent: true},
 		{name: "grabbed before", answer: body(`<error code="910" description="NZB already grabbed within 24 hours"/>`), want: core.KeepFetchOnceMore, sent: true, until: true},
 		{name: "wrong key", answer: status(http.StatusUnauthorized), want: core.KeepFetchOnceMore, sent: true},
 		{name: "forbidden", answer: status(http.StatusForbidden), want: core.KeepFetchOnceMore, sent: true},
@@ -136,5 +144,42 @@ func TestKeepFetchEndOfAStoppedJob(t *testing.T) {
 	}
 	if end, _ := m.KeepFetchEnd(vault.ErrDead, true); end != core.KeepFetchIncomplete {
 		t.Error("the posting is known to be gone:", end)
+	}
+}
+
+// An indexer that turned the key away is asked for no other release for half
+// an hour, unless it has a new key. Other callers are not held.
+func TestKeepWaitsAfterAWrongKey(t *testing.T) {
+	for _, code := range []int{http.StatusUnauthorized, http.StatusForbidden} {
+		h := newGrabHouse(t, "sqlite")
+		m := NewManager(h.db, []config.Indexer{h.cfg}, Options{Vault: h.vault(), Now: h.now})
+		t.Cleanup(m.Close)
+		fetch := func(name string) error {
+			_, err := m.FetchForKeep(core.WithKeepGrab(keptContext(t.Context()), h.receipts.NewGrab()), h.release(name))
+			return err
+		}
+		h.serve(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(code) })
+		if err := fetch("a"); err == nil || h.requests.Load() != 1 {
+			t.Fatal(err, h.requests.Load())
+		}
+		h.serve(func(w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, playableNZB) })
+		h.pass(keepAuthPause - time.Second)
+		err := fetch("b")
+		if end, until := m.KeepFetchEnd(err, false); end != core.KeepFetchDay || until.Sub(h.now()) != time.Second || h.requests.Load() != 1 || h.receipted(m.clients[0], h.release("b")) {
+			t.Fatal(code, end, until, h.requests.Load())
+		}
+		if _, err := m.FetchNZB(playContext(t.Context()), h.release("c")); err != nil {
+			t.Fatal("a play is held:", err)
+		}
+		h.pass(time.Second)
+		if err := fetch("b"); err != nil {
+			t.Fatal("after the pause:", err)
+		}
+		m.clients[0].pauseKeep()
+		cfg := h.cfg
+		cfg.APIKey = "another"
+		if m.clients[0].UpdateConfig(cfg); !m.clients[0].keepPausedUntil().IsZero() {
+			t.Fatal("a new key is held")
+		}
 	}
 }

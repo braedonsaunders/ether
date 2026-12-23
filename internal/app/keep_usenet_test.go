@@ -74,6 +74,10 @@ func TestKeepUsenet(t *testing.T) {
 			if on {
 				a.resolver.KeepUsenetForTests()
 			}
+			// Held back, the Usenet providers are none of Keep's business.
+			if _, got := a.keepConfigured()[keep.UsenetProvider]; got != on {
+				t.Fatal("configured:", got)
+			}
 			title := core.Title{Key: core.MovieKey(603), Type: core.TypeMovie, Title: "The Signal", Year: 1999, IDs: core.IDs{TMDB: 603}, Released: time.Date(1999, 3, 31, 0, 0, 0, 0, time.UTC)}
 			if err := a.catalog.UpsertTitle(ctx, title, true); err != nil {
 				t.Fatal(err)

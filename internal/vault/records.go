@@ -362,6 +362,17 @@ func (v *library) put(ctx context.Context, p PutRequest, enforceCap bool) (_ Key
 					}
 				}
 			}
+		} else if errors.Is(e, ErrPayloadMissing) && r.NZB != nil && v.NeededFiles != nil {
+			// Another server has the record, perhaps with a layout this one
+			// does not know. While a title is bound to a file of it, it stays.
+			if e := v.lockRecord(ctx, tx, k); e != nil {
+				return e
+			}
+			needed, e := v.NeededFiles(ctx, tx, k)
+			if e != nil {
+				return e
+			}
+			write = len(needed) == 0
 		} else if !errors.Is(e, ErrNotFound) && !errors.Is(e, ErrPayloadMissing) {
 			return e
 		}
@@ -954,6 +965,17 @@ func members(ctx context.Context, tx *sql.Tx, k Key, m []Member, sums map[int]in
 	return nil
 }
 
+// lockRecord locks k's row before the question which files are needed. Whoever
+// binds a file holds that row too: a title is either seen by the question, or
+// finds the new record.
+func (v *library) lockRecord(ctx context.Context, tx *sql.Tx, k Key) error {
+	if store.DialectOf(v.DB) != store.Postgres {
+		return nil // one writer at a time
+	}
+	_, e := tx.ExecContext(ctx, `SELECT 1 FROM vault_releases WHERE key=? FOR UPDATE`, k)
+	return e
+}
+
 func (v *library) SetLayout(ctx context.Context, k Key, l Layout) error {
 	first := map[int][]byte{}
 	remaining := 2 << 20
@@ -972,9 +994,7 @@ func (v *library) SetLayout(ctx context.Context, k Key, l Layout) error {
 	l.FirstArticles = first
 	var needed []string
 	err := v.write(ctx, func(tx *sql.Tx) error {
-		// Whoever binds a file holds this row too: a title is either seen
-		// here, or finds the new record.
-		if _, e := tx.ExecContext(ctx, `SELECT 1 FROM vault_releases WHERE key=?`+store.ForUpdate(store.DialectOf(v.DB)), k); e != nil {
+		if e := v.lockRecord(ctx, tx, k); e != nil {
 			return e
 		}
 		loc, e := v.loc(ctx, tx, k)

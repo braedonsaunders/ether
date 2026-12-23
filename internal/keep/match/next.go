@@ -108,13 +108,15 @@ func (p *pass) choices(j keep.Job, candidates []core.Release, w *walk, now time.
 			c.until = learned
 		case keep.Spent(j.Attempts, rel.ID, hash):
 			c.state = spent
-		case !usenet && w.off != nil:
+		case !usenet && (w.off != nil || w.unread):
 		case !usenet && j.Adds >= keep.MaxAdds:
 			if j.CountsAnew() {
 				c.until = w.rooms.soon // zero: never
 			}
 		case !usenet && !w.rooms.none.IsZero():
 			c.until = w.rooms.none
+		case behind && !w.nzbs.IsZero():
+			c.until = w.nzbs // nothing waits for it
 		case usenet && !w.nzbs.IsZero():
 			c.state, c.until = waits, w.nzbs
 		case behind:
