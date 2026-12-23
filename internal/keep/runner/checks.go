@@ -18,6 +18,9 @@ type Checks struct {
 	Set func() string
 	// Playing reports that somebody watches something here. Nothing is asked then.
 	Playing func() bool
+	// Known reports whether every live server knows these checks; nil for yes. An older
+	// one could bind or rewrite an NZB without them.
+	Known func(context.Context) (bool, error)
 	// Look looks at one file with the leader's store (match.Sources.CheckNZB).
 	Look func(ctx context.Context, leader *keep.Store, c keep.NZBCheck, set string) (r keep.NZBResult, counts bool, err error)
 }
@@ -85,6 +88,11 @@ func (r Runner) checkOne(ctx context.Context, store *keep.Store, broken *nzbFile
 	c, wait, ok, err := store.NextNZBCheck(ctx, set)
 	if err != nil || !ok {
 		return wait, true, err
+	}
+	if r.Checks.Known != nil {
+		if known, err := r.Checks.Known(ctx); err != nil || !known {
+			return repairsBlockedCheck, false, err
+		}
 	}
 	if r.Checks.Playing() {
 		return checkGaveWay, false, nil

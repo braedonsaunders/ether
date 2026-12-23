@@ -177,10 +177,11 @@ func (s *Store) CarryProofs(ctx context.Context, v vault.Store, key vault.Key, f
 }
 
 // NZBFiles is vault.Options.NeededFiles: the files of a stored NZB that kept
-// titles are bound to, read without a lock.
+// titles are bound to and have not lost, read without a lock.
 func (s *Store) NZBFiles(ctx context.Context, tx *sql.Tx, key vault.Key) (files []string, err error) {
 	err = s.WithTx(tx).each(ctx, `SELECT DISTINCT b.file_path FROM keep_holds h JOIN keep_bindings b ON b.hold_id=h.id
- WHERE h.protocol='usenet' AND h.content_key=? AND b.payload_crc IS NOT NULL ORDER BY b.file_path`, func(rows *sql.Rows) error {
+ WHERE h.protocol='usenet' AND h.content_key=? AND b.payload_crc IS NOT NULL
+ AND NOT EXISTS(SELECT 1 FROM keep_losses l WHERE l.keep_id=b.keep_id AND l.hold_id=h.id AND l.ended IS NULL AND l.why<>'back') ORDER BY b.file_path`, func(rows *sql.Rows) error {
 		var name string
 		err := rows.Scan(&name)
 		files = append(files, name)

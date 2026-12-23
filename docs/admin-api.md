@@ -289,7 +289,8 @@ date (the digital or disc one, or the one on television where no such date is
 known), left out while none is known, and `searchFrom`, when Keep searches for
 it at the latest. `search` looks for it at once.
 `loss` is there while the title's copy is gone or failed and nothing has
-replaced it: `cause` (`gone` or `failed`), `at` (left out for a loss from before
+replaced it: `cause` (`gone`, `failed` or, of a copy from Usenet, `articles`: articles of
+its file were missing at every provider twice, an hour or more apart, while other posts were there), `at` (left out for a loss from before
 the server wrote it down), `times` (which loss of the title it was in 30 days),
 and, unless the title's own repair is under way, `waits` with `nextAt`, when it
 goes on. A copy that is gone is put back by itself: the same torrent on the account
@@ -297,12 +298,16 @@ that lost it, without a search. The title is `not-held/waiting` while that is st
 to come. A copy that failed, or that cannot be put back, is replaced: the title gets
 another release by the same search, ranking and accounts as any kept title, except
 one whose copy a person picked or that has a strict pin. A pin that chooses another
-release than the lost one brings that, unless a person picked the lost one. It is then
+release than the lost one brings that, unless a person picked the lost one. So is a copy
+from Usenet whose articles are gone; it is asked for again once a week until then, and
+stays if it is there. It is then
 `not-held/looking-another`, or says what its own job waits for, and `waits` is
 `another`, with `nextAt` when that job goes on or the loss is looked at again. A job
 that made its ten adds in vain is followed by the next a week later; until then the
-title warns `nothing-added`. For the episodes of a show the season gets the release. `waits` says why nothing begins now. It has its time: `its-turn` (ten
-torrents in six hours for one account), `once-a-day` (it had its try for the day)
+title warns `nothing-added`. For the episodes of a show the season gets the release; with
+Usenet providers each has its own job first, and the season's turn comes while that
+job rests. `waits` says why nothing begins now. It has its time: `its-turn` (ten
+releases in six hours for one account, or for all Usenet providers together), `once-a-day` (it had its try for the day)
 or `account-wait` (the account has no room, cannot be read or named a time). `frozen`
 (the account, see `frozen` above) and `adds-off` (it takes no adds) have the time of
 the next look. For these three the title waits for its own account for a day after the
@@ -321,8 +326,9 @@ a strict pin of another release, is against the copy that a person picked, or a
 block against the pinned one), `auto-off` (only its show keeps it, and
 the show is set to begin nothing by itself), `not-wanted`, `renumbered`, `pick` (a
 release was picked and could not be had), `add-open` (an earlier add is not settled)
-or `failed` (the copy that a person picked, or that is pinned, has failed). With
-`blocked` and `failed` the title warns `gone-from-account` too.
+`failed` (the copy that a person picked, or that is pinned, has failed) or
+`articles-missing` (so are articles of one from Usenet). With
+`blocked`, `failed` and `articles-missing` the title warns `gone-from-account` too.
 `unverified` is true for a bound copy that is not proven yet; nothing is
 searching for it. A title with a bound release has `release` (`name`,
 `size`), `places` and `confirmedAt`. A release name that could carry a
@@ -412,7 +418,7 @@ torrent is put back), `repair-ended` (that cannot be had for now; `result` says
 why, as for an add, or `unfit`: the title's profile, pins or blocks do not take it
 any more, or `no-file`), `repair-another` (another release is looked for in place
 of the lost one `name`; `result` says why: `failed`, `given-up`, `unfit`,
-`sent-twice`, `no-account`, `blocked`, `adds-off`, `frozen` or `account-wait`, as `waits`
+`sent-twice`, `no-account`, `blocked`, `adds-off`, `frozen`, `account-wait` or `articles-missing`, as `waits`
 above; the events after it say which release the title gets) or `renumbered` (the
   show's episodes got other numbers; `result` below). A search gives `found`
   (the number of releases), the release it chose with `why` (`best`, `next`,

@@ -108,7 +108,7 @@ type TitleRow struct {
 
 // TitleLoss is a title's lost copy that nothing has replaced yet.
 type TitleLoss struct {
-	Cause string // gone or failed
+	Cause string // gone, failed, or of an NZB articles
 	At    time.Time
 	Times int    // which loss of the title it was within LossWindow
 	Waits string // why it is not put back now; empty while its own job does, or it is about to be

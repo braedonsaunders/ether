@@ -600,8 +600,12 @@ func (s *Store) titleCopies(ctx context.Context, titles []core.RatingKey, now ma
 			var r Route
 			var selection string
 			var gone sql.NullInt64
-			if err := rows.Scan(&r.HoldID, &r.ProviderID, &r.AccountFP, &selection, &r.Status, &gone); err != nil || !r.onAccount(now) {
+			if err := rows.Scan(&r.HoldID, &r.ProviderID, &r.AccountFP, &selection, &r.Status, &gone); err != nil {
 				return err
+			}
+			// A kept NZB is not lost because the providers are others now.
+			if posted := r.ProviderID == UsenetProvider; posted && now[r.ProviderID] == "" || !posted && !r.onAccount(now) {
+				return nil
 			}
 			if err := json.Unmarshal([]byte(selection), &r.Selection); err != nil {
 				return err

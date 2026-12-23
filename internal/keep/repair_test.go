@@ -44,6 +44,9 @@ func TestLossNext(t *testing.T) {
 	others := func(f *lossFacts) { f.others = true }
 	exact, off := func(f *lossFacts) { f.exact = true }, func(f *lossFacts) { f.takes = false }
 	goes := func(why string) lossNext { return lossNext{another: true, why: why} }
+	posting := func(times int, at time.Time) func(*lossFacts) {
+		return func(f *lossFacts) { f.posting, f.times, f.patience = true, times, at.Add(lossRest) }
+	}
 	for _, tc := range []struct {
 		name string
 		in   lossFacts
@@ -56,6 +59,10 @@ func TestLossNext(t *testing.T) {
 		{"its job at work", with(func(f *lossFacts) { f.working = true }), lossNext{wait: true}},
 		{"its torrent on its way, the account frozen", with(func(f *lossFacts) { f.working, f.cannot = true, lossFrozen }), lossNext{wait: true}},
 		{"failed", never(lossFailedCopy), goes("failed")},
+		{"its NZB is gone", never(lossNoArticles, posting(1, begun)), goes("articles-missing")},
+		{"so is that of a pick", never(lossNoArticles, posting(1, begun), exact), lossNext{until: day, why: "articles-missing"}},
+		{"its third NZB is gone", never(lossNoArticles, posting(3, begun)), lossNext{until: begun.Add(24 * time.Hour), why: "once-a-day"}},
+		{"its third NZB, a day later", never(lossNoArticles, posting(3, now.Add(-24*time.Hour))), goes("articles-missing")},
 		{"a pick failed", never(lossFailedCopy, exact), lossNext{until: day, why: "failed"}},
 		{"failed, its account frozen", never(lossFailedCopy, func(f *lossFacts) { f.cannot = lossFrozen }), lossNext{until: day, why: "frozen"}},
 		{"failed, no account takes adds", never(lossFailedCopy, off), lossNext{until: day, why: "adds-off"}},

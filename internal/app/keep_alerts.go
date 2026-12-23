@@ -115,9 +115,9 @@ func keptNeed(t keep.AlertTitle) string {
 	case "renumbered":
 		return "its episode has another number now, and the copy does not fit it. Pick a release for it."
 	case "removed-repeatedly":
-		return "its copy was gone from the debrid account several times this month. Ether puts it back once a day. Find out what removes it, or stop keeping it."
+		return "its copy was gone several times this month, from a debrid account or from Usenet. Ether gets it a copy again once a day at most. Find out why, or stop keeping it."
 	case "gone-from-account":
-		return "its copy is gone from the debrid account and cannot be put back. Search for another release or pick one."
+		return "its copy is gone and cannot be put back. Search for another release or pick one."
 	case "open-failed":
 		return "the release you picked did not open. Pick another one."
 	}

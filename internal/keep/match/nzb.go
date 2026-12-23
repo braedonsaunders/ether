@@ -245,6 +245,11 @@ func (p *pass) getNZB(ctx context.Context, j keep.Job, t *core.Title, r core.Rel
 	if !p.marked.Allows(string(key), member.Name) {
 		return ended(keep.NZBWrongFile) // the file the title was marked with
 	}
+	if lost, err := p.Store.LostNZB(ctx, key, member.Name, u.Set()); err != nil {
+		return fail(err)
+	} else if lost {
+		return ended(keep.NZBIncomplete)
+	}
 	over, err := u.Turn.choose(ctx)
 	if err != nil {
 		return fail(err)

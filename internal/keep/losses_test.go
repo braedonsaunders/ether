@@ -19,6 +19,7 @@ func TestLossOf(t *testing.T) {
 	}
 	gone := func(n int64) func(*lossRoute) { return func(r *lossRoute) { r.gone = at(n) } }
 	failed := func(n int64) func(*lossRoute) { return func(r *lossRoute) { r.firstFailed, r.failedAt = at(n), at(n) } }
+	posted := func(r *lossRoute) { r.provider = UsenetProvider }
 	other := func(r *lossRoute) { r.selection = Selection{Paths: []string{"e2"}} }
 	unused := func(r *lossRoute) { r.used = false }
 	for _, tc := range []struct {
@@ -29,6 +30,7 @@ func TestLossOf(t *testing.T) {
 		{"nothing recorded", nil, ""},
 		{"there", []lossRoute{copyOn("a", RoutePresent)}, "has"},
 		{"gone", []lossRoute{copyOn("a", RouteGone, gone(5))}, "gone a"},
+		{"its NZB gone", []lossRoute{copyOn("u", RouteGone, gone(5), posted)}, "articles u"},
 		{"failed", []lossRoute{copyOn("a", RouteFailed, failed(5))}, "failed a"},
 		{"failed, and removed since", []lossRoute{copyOn("a", RouteGone, failed(5), gone(9))}, "failed a"},
 		{"gone, another copy there", []lossRoute{copyOn("a", RouteGone, gone(5)), copyOn("b", RoutePresent)}, "has"},

@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"time"
 
@@ -25,6 +26,10 @@ import (
 // checked_set and checked_at are those it was last asked of, whatever they said: a
 // file that was never asked of the present set comes before what is merely due.
 const nzbCheckStep = 48
+
+// NZBCheckStep is the version of Keep's schema a server has to know before a kept
+// NZB is looked at.
+const NZBCheckStep = nzbCheckStep
 
 func init() {
 	// check_state is an NZBState. The routes of the accounts and those of NZBs have
@@ -416,6 +421,11 @@ func (s *Store) WriteNZBCheck(ctx context.Context, c NZBCheck, set string, r NZB
 		if err != nil {
 			return 0, err
 		}
+		if told {
+			if err := st.changeLosses(ctx, lossChange{holds: []int64{c.Hold}, at: now}); err != nil {
+				return 0, err
+			}
+		}
 		for _, o := range r.Missing { // each in its own turn
 			if _, err := st.db.ExecContext(ctx, `UPDATE keep_routes SET next_due=? WHERE hold_id=? AND provider_id=? AND item_id=? AND next_due>?`, ms(now), o.Hold, UsenetProvider, o.Item, ms(now)); err != nil {
 				return 0, err
@@ -456,33 +466,45 @@ func (s *Store) proveNZB(ctx context.Context, c NZBCheck, b Binding) error {
 	return err
 }
 
+// LostNZB reports that a file of the stored NZB key was found missing on set, not
+// longer ago than such a one is asked for again: no title has to ask for it.
+func (s *Store) LostNZB(ctx context.Context, key vault.Key, file, set string) (lost bool, err error) {
+	if ok, err := s.applied(ctx, "keep", nzbCheckStep); err != nil || !ok {
+		return false, err
+	}
+	now, err := s.DatabaseTime(ctx)
+	if err != nil {
+		return false, err
+	}
+	err = s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM keep_holds h JOIN keep_routes r ON r.hold_id=h.id AND r.provider_id=? AND r.account_fp=? AND r.item_id=?
+ WHERE h.protocol=? AND h.content_key=? AND r.status='gone' AND r.checked_set=r.account_fp AND r.checked_at>?)`, UsenetProvider, set, NZBItem(file), UsenetProtocol, key, ms(now.Add(-nzbLostAgain))).Scan(&lost)
+	return lost, err
+}
+
 // scheduleNZB takes the files of a kept NZB off the schedule that no title is bound
 // to any more, though others of it still are. The hold is locked.
 func (s *Store) scheduleNZB(ctx context.Context, hold int64) error {
 	if ok, err := s.applied(ctx, "keep", nzbCheckStep); err != nil || !ok {
 		return err
 	}
-	bound := map[string]bool{}
+	items := map[string]bool{}
+	if err := s.each(ctx, `SELECT item_id FROM keep_routes WHERE hold_id=? AND provider_id=? AND next_due IS NOT NULL`, func(rows *sql.Rows) error {
+		var item string
+		err := rows.Scan(&item)
+		items[item] = true
+		return err
+	}, hold, UsenetProvider); err != nil || len(items) == 0 {
+		return err
+	}
 	if err := s.each(ctx, `SELECT DISTINCT file_path FROM keep_bindings WHERE hold_id=?`, func(rows *sql.Rows) error {
 		var file string
 		err := rows.Scan(&file)
-		bound[NZBItem(file)] = true
+		delete(items, NZBItem(file))
 		return err
 	}, hold); err != nil {
 		return err
 	}
-	var left []string
-	if err := s.each(ctx, `SELECT item_id FROM keep_routes WHERE hold_id=? AND provider_id=? AND next_due IS NOT NULL ORDER BY item_id`, func(rows *sql.Rows) error {
-		var item string
-		err := rows.Scan(&item)
-		if !bound[item] {
-			left = append(left, item)
-		}
-		return err
-	}, hold, UsenetProvider); err != nil {
-		return err
-	}
-	for _, item := range left {
+	for _, item := range slices.Sorted(maps.Keys(items)) {
 		if _, err := s.db.ExecContext(ctx, `UPDATE keep_routes SET next_due=NULL WHERE hold_id=? AND provider_id=? AND item_id=?`, hold, UsenetProvider, item); err != nil {
 			return err
 		}

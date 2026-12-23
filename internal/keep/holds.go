@@ -490,10 +490,13 @@ func (s *Store) replaceChoice(ctx context.Context, b Binding, former int64, park
 	if err := s.refreshNeeds(ctx, oneBinding, b.KeepID, b.TitleKey); err != nil {
 		return err
 	}
-	if former != 0 && former != b.HoldID {
-		return s.removeUnused(ctx, former)
+	switch former {
+	case 0:
+		return nil
+	case b.HoldID: // of an NZB it can be another file
+		return s.scheduleNZB(ctx, former)
 	}
-	return nil
+	return s.removeUnused(ctx, former)
 }
 
 // rebound says of a title that got another binding, or lost its own, what that

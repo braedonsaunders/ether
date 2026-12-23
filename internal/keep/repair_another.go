@@ -240,7 +240,11 @@ func (s *Store) goOn(ctx context.Context, h Hold, account string, on goingOn, no
 				j.Attempts = append(j.Attempts, before...)
 			}
 		}
-		if id := g.release(h).ID; (g.why == lossUnfit || g.loss.why == lossUnfit || g.partly) && !Spent(j.Attempts, id, h.ContentKey) {
+		switch id := g.release(h).ID; {
+		case Spent(j.Attempts, id, h.ContentKey):
+		case g.loss.cause == lossArticles:
+			j.Attempts = append(j.Attempts, Attempt{ReleaseID: id, Outcome: NZBIncomplete})
+		case (g.why == lossUnfit || g.loss.why == lossUnfit || g.partly) && !Spent(j.Attempts, id, h.ContentKey):
 			j.Attempts = append(j.Attempts, Attempt{ReleaseID: id, Content: h.ContentKey, Outcome: attemptFailed}) // it has nothing for the title, wherever it is
 		}
 		if _, err := s.addJob(ctx, j); err != nil {

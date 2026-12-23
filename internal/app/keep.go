@@ -67,7 +67,7 @@ func (a *App) initKeep(installID string) {
 		}},
 		Repairs: &runner.Repairs{Known: a.keptLossesKnown},
 		Alerts:  &runner.Alerts{Configured: func() map[string]string { return a.keptAccounts().Configured }, Announce: a.announceKept},
-		Checks: &runner.Checks{Set: a.keepSet, Playing: a.somebodyPlays, Look: func(ctx context.Context, leader *keep.Store, c keep.NZBCheck, set string) (keep.NZBResult, bool, error) {
+		Checks: &runner.Checks{Set: a.keepSet, Playing: a.somebodyPlays, Known: func(ctx context.Context) (bool, error) { return a.keepKnown(ctx, keep.NZBCheckStep) }, Look: func(ctx context.Context, leader *keep.Store, c keep.NZBCheck, set string) (keep.NZBResult, bool, error) {
 			with := sources()
 			with.Store = leader
 			return with.CheckNZB(ctx, c, set)

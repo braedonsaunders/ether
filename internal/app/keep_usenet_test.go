@@ -38,6 +38,11 @@ func TestKeepUsenet(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			const next = "The.Signal.1999.720p.WEB-DL.DDP5.1.H.264-GRP"
+			second, err := srv.Post(map[string][]byte{next + ".mkv": append(film[:200_000:200_000], film[300_000:]...)}, 5000, nntptest.PostOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
 			var searches, downloads atomic.Int32
 			var indexer *httptest.Server
 			indexer = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -46,11 +51,20 @@ func TestKeepUsenet(t *testing.T) {
 					fmt.Fprint(w, `<caps><searching><search available="yes" supportedParams="q"/><movie-search available="yes" supportedParams="q"/></searching></caps>`)
 				case r.URL.Path == "/nzb" || q.Get("t") == "get":
 					downloads.Add(1)
-					_, _ = w.Write(posting.NZB)
+					if doc := posting.NZB; q.Get("id") == "g1" {
+						_, _ = w.Write(doc)
+					} else {
+						_, _ = w.Write(second.NZB)
+					}
 				default:
 					searches.Add(1)
-					fmt.Fprintf(w, `<rss xmlns:newznab="http://www.newznab.com/DTD/2010/feeds/attributes/"><channel><item><title>%s</title><guid>g1</guid><link>%s/nzb?id=g1</link>
-<pubDate>Mon, 01 Jan 2024 00:00:00 +0000</pubDate><enclosure url="%s/nzb?id=g1" length="8000000000" type="application/x-nzb"/><newznab:attr name="category" value="2040"/></item></channel></rss>`, name, indexer.URL, indexer.URL)
+					fmt.Fprint(w, `<rss xmlns:newznab="http://www.newznab.com/DTD/2010/feeds/attributes/"><channel>`)
+					for i, name := range []string{name, next} {
+						link := fmt.Sprintf("%s/nzb?id=g%d", indexer.URL, i+1)
+						fmt.Fprintf(w, `<item><title>%s</title><guid>g%d</guid><link>%s</link>
+<pubDate>Mon, 01 Jan 2024 00:00:00 +0000</pubDate><enclosure url="%s" length="%d" type="application/x-nzb"/><newznab:attr name="category" value="2040"/></item>`, name, i+1, link, link, 8_000_000_000>>i)
+					}
+					fmt.Fprint(w, `</channel></rss>`)
 				}
 			}))
 			t.Cleanup(indexer.Close)
@@ -106,6 +120,8 @@ func TestKeepUsenet(t *testing.T) {
 					}
 				}
 			}
+			var later atomic.Int64
+			a.keepRunner.Store.SetDatabaseClock(func(context.Context) (time.Time, error) { return time.Now().Add(time.Duration(later.Load())), nil })
 			run, stop := context.WithCancel(ctx)
 			done := make(chan struct{})
 			go func() { defer close(done); a.keepRunner.Run(run) }()
@@ -169,6 +185,13 @@ func TestKeepUsenet(t *testing.T) {
 				t.Fatalf("%+v", n)
 			}
 			if downloads.Load() != 1 {
+				t.Fatal(downloads.Load(), "downloads")
+			}
+			// An hour later it still is: the title gets another release at once.
+			later.Store(int64(time.Hour))
+			a.keepRunner.Store.Changed(ctx)
+			until("another release", func(r keep.TitleRow) bool { return ready(r) && r.FilePath == next+".mkv" })
+			if downloads.Load() != 2 {
 				t.Fatal(downloads.Load(), "downloads")
 			}
 		})

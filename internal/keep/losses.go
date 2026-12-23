@@ -13,8 +13,9 @@ import (
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
-// keep_losses has a row for each time a kept title lost its last usable copy on
-// a debrid account. One of a title is open at most, until the title has a copy
+// keep_losses has a row for each time a kept title lost its last usable copy: on
+// a debrid account, or at the Usenet providers (checks.go), whose account_fp is
+// UsenetProvider whichever they are. One of a title is open at most, until the title has a copy
 // again, is bound to another torrent or is let go.
 //
 // Whoever changes what a loss rests on (a reading, the owner's confirmation, a
@@ -70,11 +71,15 @@ CREATE INDEX keep_repairs_started ON keep_repairs(account_fp,started);
 const (
 	lossGone   = "gone"
 	lossFailed = "failed"
+	// lossArticles: articles of its NZB are at no provider. Only another release
+	// helps, and like a torrent that is gone it counts for a repeated loss.
+	lossArticles = "articles"
 )
 
 // What an open loss rests for (keep_losses.why), and how one ended.
 const (
 	lossFailedCopy = "failed"            // its copy failed: only another release would help
+	lossNoArticles = NZBIncomplete       // so did that of an NZB
 	lossNoAccount  = "no-account"        // the account it was lost on is not in use
 	lossFrozen     = "frozen"            // that account is not believed for now
 	lossRenumbered = "renumbered"        // the copy is another episode's
@@ -112,14 +117,14 @@ const (
 // to see to: that it is one of many, or that nothing puts the copy back. What has
 // failed or is blocked rests only if a person chose the release, and waits for one. A
 // title that waits for an account for long says so as any that waits does.
-var lossNeedSQL = `COALESCE((SELECT CASE WHEN l.cause='gone' AND l.times>=` + strconv.Itoa(RepeatedLosses) + ` THEN 'removed-repeatedly' WHEN l.why='` + lossWaitLong + `' THEN '` + string(JobWaitedTooLong) + `' WHEN l.why IN ('no-account','sent-twice','given-up','unfit','failed','blocked') THEN 'gone-from-account' END
+var lossNeedSQL = `COALESCE((SELECT CASE WHEN l.cause IN ('gone','articles') AND l.times>=` + strconv.Itoa(RepeatedLosses) + ` THEN 'removed-repeatedly' WHEN l.why='` + lossWaitLong + `' THEN '` + string(JobWaitedTooLong) + `' WHEN l.why IN ('no-account','sent-twice','given-up','unfit','failed','blocked','` + lossNoArticles + `') THEN 'gone-from-account' END
  FROM keep_losses l WHERE l.keep_id=b.keep_id AND l.ended IS NULL AND l.why<>'back'),'')`
 
 // anotherSQL is whether the title of a binding b has lost its copy for good and is
 // to get another release: for all that finds one it is a title without a copy.
 const anotherSQL = `EXISTS(SELECT 1 FROM keep_losses l WHERE l.keep_id=b.keep_id AND l.ended IS NULL AND l.why='` + lossAnother + `')`
 
-// lossRoute is a stored copy of a torrent. used: its account is in use now.
+// lossRoute is a stored copy. used: its account is in use now.
 type lossRoute struct {
 	readRoute
 	account   string
@@ -133,7 +138,7 @@ type lossRoute struct {
 // one that had it is gone or failed for certain. The loss is that of the copy
 // that went last. A copy that had failed and is gone since did not go again. A
 // copy on an account that is not in use neither covers a title nor is one of its
-// losses.
+// losses. That of an NZB is on whichever Usenet providers there are.
 func lossOf(file string, routes []lossRoute) (has bool, cause, account string) {
 	var last int64
 	for _, r := range routes {
@@ -149,7 +154,9 @@ func lossOf(file string, routes []lossRoute) (has bool, cause, account string) {
 		case r.known():
 			c, at = lossFailed, r.failedAt.Int64
 		case r.status == RouteGone:
-			c, at = lossGone, r.gone.Int64
+			if c, at = lossGone, r.gone.Int64; r.provider == UsenetProvider {
+				c = lossArticles
+			}
 		}
 		if c != "" && (cause == "" || at > last) {
 			cause, account, last = c, r.account, at
@@ -192,7 +199,7 @@ func (s *Store) frozenNow(ctx context.Context) (map[string]bool, error) {
 	return out, err
 }
 
-// lossRoutes reads the copies of torrents, by hold.
+// lossRoutes reads the stored copies of holds.
 func (s *Store) lossRoutes(ctx context.Context, holds []int64) (map[int64][]lossRoute, error) {
 	if len(holds) == 0 {
 		return nil, nil
@@ -210,7 +217,9 @@ func (s *Store) lossRoutes(ctx context.Context, holds []int64) (map[int64][]loss
 			if err == nil {
 				err = json.Unmarshal([]byte(selection), &r.selection)
 			}
-			r.used = now == nil || now[r.provider] == r.account
+			if r.used = now == nil || now[r.provider] == r.account; r.provider == UsenetProvider {
+				r.used, r.account = now == nil || now[r.provider] != "", UsenetProvider
+			}
 			out[r.hold] = append(out[r.hold], r)
 			return err
 		}, anys(part)...); err != nil {
@@ -255,7 +264,7 @@ type lossChange struct {
 	args  []any
 }
 
-// changeLosses opens a row for each title of the torrents that has lost its file
+// changeLosses opens a row for each title of the holds that has lost its file
 // by the routes as they are stored now, has the turn end that of a title that has
 // one again, and makes those due that where selects. A title that is bound to
 // another torrent, or that had its file again and lost it once more, gets a new
@@ -269,20 +278,20 @@ func (s *Store) changeLosses(ctx context.Context, c lossChange) error {
 	if ok, err := s.lossesKnown(ctx); err != nil || !ok || len(c.holds) == 0 && c.where == "" {
 		return err
 	}
-	torrents, err := s.torrentsOf(ctx, c.holds)
+	held, err := s.heldOf(ctx, c.holds)
 	if err != nil {
 		return err
 	}
-	files, err := s.boundFiles(ctx, torrents...)
+	files, err := s.boundFiles(ctx, held...)
 	if err != nil {
 		return err
 	}
-	routes, err := s.lossRoutes(ctx, torrents)
+	routes, err := s.lossRoutes(ctx, held)
 	if err != nil {
 		return err
 	}
 	var keeps []int64
-	for _, hold := range torrents {
+	for _, hold := range held {
 		for _, f := range files[hold] {
 			keeps = append(keeps, f.keep)
 		}
@@ -310,7 +319,7 @@ func (s *Store) changeLosses(ctx context.Context, c lossChange) error {
 			ids[id], wake[id] = true, true
 		}
 	}
-	if len(torrents) == 0 && len(ids) == 0 {
+	if len(held) == 0 && len(ids) == 0 {
 		return nil
 	}
 	open := map[int64]openLoss{}
@@ -332,7 +341,7 @@ func (s *Store) changeLosses(ctx context.Context, c lossChange) error {
 		return err
 	}
 	frozen := map[string]bool{}
-	if c.at.IsZero() && len(torrents) > 0 {
+	if c.at.IsZero() && len(held) > 0 {
 		if frozen, err = s.frozenNow(ctx); err != nil {
 			return err
 		}
@@ -341,7 +350,7 @@ func (s *Store) changeLosses(ctx context.Context, c lossChange) error {
 		_, err := s.db.ExecContext(ctx, `UPDATE keep_losses SET ended=?,due=NULL,why=? WHERE id=?`, ms(now), why, l.id)
 		return err
 	}
-	for _, hold := range torrents {
+	for _, hold := range held {
 		for _, f := range files[hold] {
 			has, cause, account := lossOf(f.Path, routes[hold])
 			l, is := open[f.keep]
@@ -392,8 +401,8 @@ const thawed = `account_fp=? AND why='` + lossFrozen + `'`
 
 // openLoss writes a new row, due now, with which loss of the title this is.
 func (s *Store) openLoss(ctx context.Context, l openLoss, now time.Time) error {
-	if l.cause == lossGone && l.at != 0 {
-		if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*)+1 FROM keep_losses WHERE keep_id=? AND cause='gone' AND at>? AND at<=?`, l.keep, ms(now.Add(-LossWindow)), ms(now)).Scan(&l.times); err != nil {
+	if l.cause != lossFailed && l.at != 0 {
+		if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*)+1 FROM keep_losses WHERE keep_id=? AND cause IN ('gone','articles') AND at>? AND at<=?`, l.keep, ms(now.Add(-LossWindow)), ms(now)).Scan(&l.times); err != nil {
 			return err
 		}
 	}
@@ -451,12 +460,12 @@ func (s *Store) thereAgain(ctx context.Context, account string, seen map[int64]b
 	return nil
 }
 
-// torrentsOf are the holds of torrents among ids, in order.
-func (s *Store) torrentsOf(ctx context.Context, ids []int64) (out []int64, err error) {
+// heldOf are the holds there are among ids, in order.
+func (s *Store) heldOf(ctx context.Context, ids []int64) (out []int64, err error) {
 	ids = slices.Clone(ids)
 	slices.Sort(ids)
 	for part := range slices.Chunk(slices.Compact(ids), 256) {
-		found, err := s.readIDs(ctx, `SELECT id FROM keep_holds WHERE protocol=? AND id IN (`+marks(len(part))+`) ORDER BY id`, append([]any{core.ProtocolTorrent}, anys(part)...)...)
+		found, err := s.readIDs(ctx, `SELECT id FROM keep_holds WHERE id IN (`+marks(len(part))+`) ORDER BY id`, anys(part)...)
 		if err != nil {
 			return nil, err
 		}
