@@ -293,6 +293,12 @@ func (w *keptWorld) resolver(record *keep.Held, inner core.Indexer, more ...func
 	if record != nil {
 		held := *record
 		opts.KeptCopy = func(k core.RatingKey) (keep.Held, bool) { return held, k == held.TitleKey }
+		opts.KeptContent = func(k core.RatingKey) string {
+			if k != held.TitleKey {
+				return ""
+			}
+			return held.InfoHash
+		}
 		opts.KeptCredentials = w.svc.KeepCredentials
 		opts.KeptOpen = func(h keep.Held) func(string) {
 			w.heard = append(w.heard, w.opens.Load())
@@ -467,6 +473,7 @@ func keptRows() []keptRow {
 	}
 	return []keptRow{
 		{name: "ready film", hit: true},
+		{name: "a film named by its festival's year", setup: func(s *keptSetup) { s.name = strings.Replace(s.name, "1999", "1997", 1) }, hit: true},
 		{name: "a film before its home release", setup: func(s *keptSetup) {
 			t := *s.title
 			t.HomeVideoReleased = time.Now().Add(10 * 24 * time.Hour)
@@ -1147,5 +1154,90 @@ func TestKeptNumberLeavesNoTrace(t *testing.T) {
 	bare.Season, bare.Episode = 0, 0
 	if _, _, renumbered := s.keptNumber(core.ResolveRequest{Title: &bare}, sreq, keep.Story{Season: 1, Episode: 4}); renumbered {
 		t.Error("a title without a number gets one")
+	}
+}
+
+// Before its home release the torrent that Keep has bound plays outside the kept
+// stage as well: below the cutoff, where Auto looks further, and as a chosen version.
+// Another torrent does not, nor this one while nobody keeps it.
+func TestKeptFilmBeforeHomeRelease(t *testing.T) {
+	setup := filmSetup()
+	belowCutoff(&setup)
+	early := newFilm(time.Now().Add(10 * 24 * time.Hour))
+	setup.title = &early
+	for name, tc := range map[string]struct {
+		setup  keptSetup
+		prefer bool
+		held   func(*keep.Held) // nil: nobody keeps it
+		plays  bool
+	}{
+		"below the cutoff":      {setup, false, func(*keep.Held) {}, true},
+		"chosen":                {setup, true, func(*keep.Held) {}, true},
+		"not kept":              {setup, false, nil, false},
+		"kept with another one": {setup, false, func(h *keep.Held) { h.InfoHash = strings.Repeat("c", 40) }, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			w := newKeptWorld(t, tc.setup)
+			var record *keep.Held
+			if tc.held != nil {
+				held := w.held
+				tc.held(&held)
+				record = &held
+			}
+			s := w.resolver(record, &fakeIndexer{})
+			req := core.ResolveRequest{Title: w.title, Client: webCaps()}
+			if tc.prefer {
+				req.Prefer = w.held.VaultKey
+			}
+			res, err := s.Resolve(core.WithExplicitPlay(w.ctx), req)
+			if plays := err == nil && res != nil && strings.EqualFold(res.Release.InfoHash, hashTop); plays != tc.plays {
+				t.Errorf("plays %t: %v", plays, keptSignature(s, res, err))
+			}
+			if served := s.KeptPlayStatus()["served"]; served != int64(0) {
+				t.Errorf("the kept stage played it: %v", served)
+			}
+		})
+	}
+}
+
+// The ranking of a kept film's versions is reused as any other's, but not as long as
+// its dates could refuse the copy.
+func TestKeptFilmReusesItsRanking(t *testing.T) {
+	day := 24 * time.Hour
+	for name, tc := range map[string]struct {
+		cinema, home time.Duration // from now; 0 for no date
+		kept         bool
+		want         int
+	}{
+		"not kept":                       {cinema: -300 * day, home: -20 * day, want: 1},
+		"kept, out at home":              {cinema: -300 * day, home: -20 * day, kept: true, want: 1},
+		"kept, no home date known":       {cinema: -300 * day, kept: true, want: 1},
+		"kept, before its home release":  {cinema: -60 * day, home: 10 * day, kept: true},
+		"kept, in its first weeks there": {cinema: -10 * day, kept: true},
+	} {
+		w := newKeptWorld(t, filmSetup())
+		film := newFilm(time.Time{})
+		film.Released = time.Now().Add(tc.cinema)
+		if tc.home != 0 {
+			film.HomeVideoReleased = time.Now().Add(tc.home)
+		}
+		var record *keep.Held
+		if tc.kept {
+			record = &w.held
+		}
+		s := w.resolver(record, &fakeIndexer{})
+		caps := webCaps()
+		caps.Protocol = "vela"
+		req := core.ResolveRequest{Title: &film, Client: caps}
+		profile, _ := core.FindProfile(s.qualityCfg().Profiles, "1080p")
+		row := core.Release{ID: "row", IndexerID: "ix", Name: keptFilmName, InfoHash: hashTop, Protocol: core.ProtocolTorrent, Size: keptFilmSize}
+		search, trace := searchRequestFor(&film), Trace{}
+		ranked, _, err := s.rankCandidatesLocal(core.WithExplicitPlay(w.ctx), req, search, profile, s.normalizeSearchResults(search, []core.Release{row}), &trace, "", false)
+		if err != nil || len(ranked) != 1 {
+			t.Errorf("%s: %d ranked, %v, %+v", name, len(ranked), err, trace.Candidates)
+		}
+		if got := len(s.versionRankings); got != tc.want {
+			t.Errorf("%s: %d rankings are stored, want %d", name, got, tc.want)
+		}
 	}
 }

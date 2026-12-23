@@ -385,6 +385,9 @@ func TestRankFedBeforeHomeRelease(t *testing.T) {
 func TestOfferIsJudgedByWhatTheFeedSaid(t *testing.T) {
 	film := *matrixTitle()
 	film.Language = "en"
+	since := time.Now().Add(-24 * time.Hour)
+	early := newFilm(time.Now().Add(10 * 24 * time.Hour))
+	early.Language = film.Language
 	episode := lanternEpisode(2, 1)
 	episode.Language = "en"
 	const quality = ".1080p.WEB-DL.H264-GRP"
@@ -430,19 +433,23 @@ func TestOfferIsJudgedByWhatTheFeedSaid(t *testing.T) {
 				row.PubDate = time.Time{}
 				bare := parsedRow(row)
 				c.says(&row, k.ids)
+				title, home := k.title, time.Time{}
+				if !row.PubDate.IsZero() && kind == "film" {
+					title, home = &early, since // a cinema's, but for when it was posted
+				}
 				s := services[also]
 				switch also {
 				case "library":
 					s.vault = &replayVault{entries: []vault.Entry{{Key: vault.TorrentKey(row.InfoHash), Kind: vault.KindTorrent, Name: row.Name, Size: row.Size, Health: vault.HealthOK}}}
 				case "pin":
-					if _, err := s.PinWithFallback(t.Context(), k.title.Key, "", bare, "", false); err != nil {
+					if _, err := s.PinWithFallback(t.Context(), title.Key, "", bare, "", false); err != nil {
 						t.Fatal(err)
 					}
 				}
-				read := s.RankFedForKeep(t.Context(), []core.KeepSeasonEpisode{{Title: k.title, Profile: "1080p"}}, []core.Release{row}, never)[0]
+				read := s.RankFedForKeep(t.Context(), []core.KeepSeasonEpisode{{Title: title, Profile: "1080p", HomeSince: home}}, []core.Release{row}, never)[0]
 				offer := row
 				offer.TitleIDs, offer.Target = core.IDs{}, &core.ReleaseTarget{ReportedIDs: row.TitleIDs} // as the job carries them
-				given, err := s.OfferedForKeep(t.Context(), k.title, "1080p", offer)
+				given, err := s.OfferedForKeep(core.WithHomeSince(t.Context(), home), title, "1080p", offer)
 				if read.Err != nil || err != nil || len(read.Eligible) > 0 != take || len(given) > 0 != take || len(idx.asked) != 0 {
 					t.Errorf("%s, %s, %q: the feed's %v %v, the job's %v %v", c.name, kind, also, names(read.Eligible), read.Err, names(given), err)
 				}

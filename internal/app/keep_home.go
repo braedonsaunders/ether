@@ -53,7 +53,7 @@ func (a *App) fedNow(ctx context.Context, t *core.Title) (since time.Time, takes
 			return since, nil, err
 		}
 	}
-	since, takes = match.SearchFrom(t, rules, time.Now()).Fed()
+	since, takes = match.SearchFrom(t, rules, time.Now()).Fed(t)
 	return since, takes, nil
 }
 

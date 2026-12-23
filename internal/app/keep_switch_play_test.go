@@ -57,8 +57,11 @@ func TestKeepSwitchPlay(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	if a.keptContent(film) != hash {
+		t.Errorf("the torrent of the kept copy: %q", a.keptContent(film))
+	}
 	set(false)
-	if kept() {
+	if kept() || a.keptContent(film) != "" {
 		t.Error("Play gets the kept copy while Keep is off")
 	}
 	held, err := false, context.DeadlineExceeded

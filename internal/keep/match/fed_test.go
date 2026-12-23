@@ -159,3 +159,39 @@ func TestFedAddEndsLater(t *testing.T) {
 		}
 	}
 }
+
+// So is a film whose file says that it is from a cinema, whatever its torrent says.
+// Its own add ends as one with a wrong file does, and the title waits on.
+func TestFedFilmWithACinemasFile(t *testing.T) {
+	for name, bad := range map[string]bool{"Paper.Harbour.2025.1080p.WEB-DL.mkv": false, "Paper.Harbour.2025.HDCAM.mkv": true, "paper harbour ts 1080p.mkv": true, "Paper.Harbour.2025.1080p.WEB-DL.ts": false} {
+		w := newFilmRun(t)
+		film := filmIn(executionTime.Add(-60*day), executionTime.Add(10*day))
+		w.Title = func(context.Context, core.RatingKey) (*core.Title, error) { return &film, nil }
+		row := filmRows()[1]
+		row.PubDate = executionTime
+		w.Offered = func(_ context.Context, _ *core.Title, _ string, r core.Release) ([]core.Release, error) {
+			return []core.Release{r}, nil
+		}
+		w.answer = func(debrid.KeepAdd) (debrid.KeepReceipt, error) {
+			return debrid.KeepReceipt{Outcome: debrid.KeepPending, Sent: true, ItemID: "item", ClaimID: "claim", Origin: "created", Proof: "strong"}, nil
+		}
+		read := w.Inventories
+		w.Inventories = func(ctx context.Context) []debrid.KeepInventory {
+			a := read(ctx)[0]
+			a.Files = func(context.Context, string, string) ([]debrid.KeepFile, error) {
+				return []debrid.KeepFile{file(name)}, nil
+			}
+			return []debrid.KeepInventory{a}
+		}
+		before := w.look(0)
+		w.offers(row)
+		w.look(time.Minute)
+		j := w.look(10 * time.Minute) // it is there by now
+		if len(w.sent) != 1 || (j.Status == keep.JobDone) == bad {
+			t.Errorf("%s: sent %v, %+v", name, w.sent, j)
+		}
+		if bad && (!keep.Spent(j.Attempts, row.ID, row.InfoHash) || j.Outcome != keep.JobUnreleased || !j.WaitUntil.Equal(before.WaitUntil)) {
+			t.Errorf("%s: then %+v", name, j)
+		}
+	}
+}

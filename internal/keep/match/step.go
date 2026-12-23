@@ -410,6 +410,9 @@ func (p *pass) Run(ctx context.Context, j keep.Job) (out runner.Result) {
 		if t == nil {
 			return untitled
 		}
+		if _, fed := j.Fed(); fed && sending {
+			return p.follow(ctx, j) // whatever its dates or the rules are by now
+		}
 		if t.IsFutureRelease(now) {
 			return runner.Result{Verdict: runner.Unreleased, ReleaseDate: t.Released}
 		}
@@ -420,7 +423,7 @@ func (p *pass) Run(ctx context.Context, j keep.Job) (out runner.Result) {
 		if err != nil {
 			return runner.Result{Err: err}
 		}
-		if _, takes := l.film.Fed(); l.fed && takes == nil {
+		if _, takes := l.film.Fed(t); l.fed && takes == nil {
 			return runner.Result{Verdict: runner.Unreleased} // its date is another now
 		}
 		found := false

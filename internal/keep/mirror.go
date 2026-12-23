@@ -363,6 +363,25 @@ func (m *Mirror) Lookup(title core.RatingKey, slot string) (Held, bool) {
 	return e.held, true
 }
 
+// Content is the content key of what a title is bound to in a slot, Ready or not, as
+// the last read saw it: also while a change of it is being read again, where Lookup
+// answers nothing. That is enough for what was judged about the release when it was
+// bound, and for nothing else. It costs what Lookup does.
+func (m *Mirror) Content(title core.RatingKey, slot string) string {
+	s := m.snap.Load()
+	if s == nil {
+		return ""
+	}
+	e := s.entries[heldKey{title, slot}]
+	if e == nil {
+		e = s.others[heldKey{title, slot}]
+	}
+	if e == nil {
+		return ""
+	}
+	return e.held.InfoHash
+}
+
 // Len is how many titles the record holds.
 func (m *Mirror) Len() int {
 	if s := m.snap.Load(); s != nil {

@@ -669,6 +669,33 @@ func TestMirrorChangeOnOldRecord(t *testing.T) {
 	w.agrees("after", m)
 }
 
+// What a title is bound to is known also while a change of it is read again.
+func TestMirrorContent(t *testing.T) {
+	w := newReadyWorld(t)
+	w.account("one", "cred", "fp")
+	k, h := w.readyFilm(1, "one", "fp")
+	m := w.mirror()
+	key := k.TitleKey
+	if got := m.Content(key, AutoSlot); got != "" {
+		t.Errorf("before the first read: %q", got)
+	}
+	w.rebuild(m)
+	if _, ok := m.Lookup(key, AutoSlot); !ok || m.Content(key, AutoSlot) != h.ContentKey {
+		t.Fatalf("read: %t, %q", ok, m.Content(key, AutoSlot))
+	}
+	m.MarkTitle(key)
+	if _, ok := m.Lookup(key, AutoSlot); ok || m.Content(key, AutoSlot) != h.ContentKey {
+		t.Errorf("while a change is read again: %t, %q", ok, m.Content(key, AutoSlot))
+	}
+	if got := m.Content(core.MovieKey(9), AutoSlot); got != "" {
+		t.Errorf("a title that nobody keeps: %q", got)
+	}
+	must(w.s.RemoveReason(t.Context(), k.ID, Reason{Reason: "owner"}))
+	if w.rebuild(m); m.Content(key, AutoSlot) != "" {
+		t.Error("still, once nobody keeps it")
+	}
+}
+
 // A node whose listener is down answers nothing; changes it missed meanwhile
 // are not answered from its old record after the resync either, until a
 // read that began after the resync.

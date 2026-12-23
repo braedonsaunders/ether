@@ -242,6 +242,14 @@ func (a *App) keptCopy(k core.RatingKey) (keep.Held, bool) {
 	return a.keepMirror.Lookup(k, keep.AutoSlot)
 }
 
+// keptContent is the torrent of the copy keptCopy has, for as long as that has one.
+func (a *App) keptContent(k core.RatingKey) string {
+	if !a.keepOn() {
+		return ""
+	}
+	return a.keepMirror.Content(k, keep.AutoSlot)
+}
+
 // keptRecord returns the Ready record's loop, which listens to the cluster
 // and the database and builds the record in the background; nil where no
 // store was built. The store's hooks were attached when it was built.

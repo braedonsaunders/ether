@@ -147,6 +147,9 @@ type Options struct {
 	// (keep.Mirror.Lookup in the Auto slot); nil: kept titles play the
 	// ordinary way.
 	KeptCopy func(core.RatingKey) (keep.Held, bool)
+	// KeptContent is the info hash of the torrent that a title is kept with
+	// (keep.Mirror.Content in the Auto slot), empty for none.
+	KeptContent func(core.RatingKey) string
 	// KeptCredentials is the live debrid provider to credential map the
 	// kept copy's routes are checked against.
 	KeptCredentials func() map[string]string
@@ -488,6 +491,7 @@ type Service struct {
 	pinsChanged          func()
 	pinChanged           func(core.RatingKey)
 	keptCopy             func(core.RatingKey) (keep.Held, bool)
+	keptContent          func(core.RatingKey) string
 	keptCredentials      func() map[string]string
 	fetchHeld            func(context.Context, core.Release, debrid.HeldItem) ([]byte, error)
 	keptOpen             func(keep.Held) func(string)
@@ -681,6 +685,7 @@ func New(indexer core.Indexer, health core.HealthChecker, db *sql.DB, cfg config
 		pinsChanged:          opts.PinsChanged,
 		pinChanged:           opts.PinChanged,
 		keptCopy:             opts.KeptCopy,
+		keptContent:          opts.KeptContent,
 		keptCredentials:      opts.KeptCredentials,
 		fetchHeld:            opts.FetchHeld,
 		keptOpen:             opts.KeptOpen,
@@ -2288,6 +2293,7 @@ func (s *Service) rankCandidatesWith(ctx context.Context, req core.ResolveReques
 		// Keep the viewer's plugin rules above, and use cached metadata for the final check.
 		ctx = core.WithLocalResponse(ctx)
 	}
+	env.bound = s.boundContent(req.Title)
 	env.seaDex = s.seaDexForRank(ctx, sreq, !core.LocalResponse(ctx) && seaDexFetchAllowed(ctx, req))
 	return s.rankWith(ctx, env, req, sreq, profile, results, trace, pinID)
 }
@@ -2320,7 +2326,7 @@ type rankEnv struct {
 	// no evidence one release lends another, and no reused ranking.
 	descriptorOnly bool
 	homeSince      time.Time // core.HomeSince, of Keep's rankings alone
-	bound          bool      // the kept copy, whose dates were judged when it was taken
+	bound          string    // the torrent that a film is kept with (boundContent)
 }
 
 // audio fills the request's wanted and accepted audio languages.
@@ -2464,6 +2470,7 @@ func (s *Service) rankPass(ctx context.Context, env rankEnv, req core.ResolveReq
 	if !env.descriptorOnly && !env.cacheFit && !req.Client.NoDeviceFit && env.animeIDOnly == nil && effectiveThreeD == core.ThreeDOff && len(results) > 0 && (menu || playbackSearch(ctx) && !channelAvailabilityCheck(ctx) && !core.DiscNavigation(ctx)) {
 		rankKey, reuseRanking = s.versionRankingKey(req, sreq, profile, pinID)
 	}
+	reuseRanking = reuseRanking && env.bound == "" && env.homeSince.IsZero() // that is for this title alone, and now
 	if menu && reuseRanking && ctx.Value(usenetRoutingKey{}) == nil {
 		if ranked, ok := s.readVersionRanking(rankKey, results); ok {
 			return rankDevicePlayback(ranked, env.rcfg.PreferDirectVersions, pinID, true, nil, mobileAuto(req.Client)), false, titleRej, nil
@@ -2568,14 +2575,12 @@ func (s *Service) rankPass(ctx context.Context, env rankEnv, req core.ResolveReq
 	inputs := make([]rankInput, len(results))
 	corroborated := false
 	publication := releasepolicy.MoviePublicationFor(t, now)
-	if env.bound {
-		publication = releasepolicy.MoviePublication{}
-	}
 	for i, rel := range results {
 		if sreq.Type == core.TypeMovie {
 			rel = withMovieSourceIdentity(rel)
 		}
-		if reason := publication.RejectSince(env.homeSince, rel); reason != "" {
+		bound := env.bound != "" && strings.EqualFold(rel.TorrentInfoHash(), env.bound) // judged when Keep took it
+		if reason := publication.RejectSince(env.homeSince, rel); reason != "" && !bound {
 			inputs[i] = rankInput{identityReason: reason}
 			continue
 		}

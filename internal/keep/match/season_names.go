@@ -21,17 +21,23 @@ import (
 // its number is good.
 // namesEpisode asks for more, of a torrent nobody chose for its title.
 
-// another reports whether the file choice for t takes a file from the torrent of
-// a season's job, or of one that tries what the feeds brought of an episode, that is
-// named as something else. Every other job goes by the choice alone.
+// another reports whether the file choice for t takes a file that the torrent's name
+// does not tell of: from the torrent of a season's job, or of one that tries what the
+// feeds brought of an episode, one named as something else, and for a film of the
+// feeds one named as a cinema's. Every other job goes by the choice alone.
 // A repair takes the file that was lost, which its record names, or none.
 func (p *pass) another(t *core.Title, r core.Release, files []debrid.KeepFile) bool {
-	if _, fed := p.job.Fed(); p.job.Kind != keep.JobSeason && !p.repairs && !(fed && t.Type == core.TypeEpisode) {
+	_, fed := p.job.Fed()
+	if p.job.Kind != keep.JobSeason && !p.repairs && !fed {
 		return false
 	}
 	f, _, ok := choose(t, r, files)
 	if p.repairs {
 		return ok && p.repair.FileSize > 0 && f.Size != p.repair.FileSize
+	}
+	if ok && t.Type == core.TypeMovie {
+		name := path.Base(f.Path)
+		return fromCinema(t, core.Release{Name: strings.TrimSuffix(name, path.Ext(name))})
 	}
 	return ok && namedOtherwise(f.Path, t, r, files)
 }

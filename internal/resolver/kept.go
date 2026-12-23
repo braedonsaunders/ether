@@ -11,6 +11,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/debrid"
 	"github.com/braedonsaunders/ether/internal/keep"
 	"github.com/braedonsaunders/ether/internal/releaseparse"
+	"github.com/braedonsaunders/ether/internal/releasepolicy"
 	"github.com/braedonsaunders/ether/internal/vault"
 )
 
@@ -156,6 +157,21 @@ func (s *Service) resolveKept(ctx context.Context, req core.ResolveRequest, sreq
 	return res
 }
 
+// boundContent is the info hash of the torrent that a film is kept with, as long as the
+// film's dates can refuse it: until its home release, or in its first weeks in cinemas
+// without one. It is ranked without those dates, however Play comes to it. What feeds
+// bring to the availability check is not (feedEvaluation): a film is not out for being
+// kept. Later the library's copy passes like any other.
+func (s *Service) boundContent(t *core.Title) string {
+	if s.keptContent == nil || t == nil || t.Type != core.TypeMovie {
+		return ""
+	}
+	if p := releasepolicy.MoviePublicationFor(t, s.now()); !p.HomeReleasePending && !p.AwaitingHomeDate {
+		return ""
+	}
+	return s.keptContent(t.Key)
+}
+
 func (s *Service) playKept(ctx context.Context, req core.ResolveRequest, sreq core.SearchRequest, profile core.QualityProfile, k keptRequest, held keep.Held, trace *Trace) (*core.Resolution, keptFall) {
 	if _, pinned := s.PinFor(req.Title.Key); pinned {
 		return nil, keptPinned
@@ -184,6 +200,11 @@ func (s *Service) playKept(ctx context.Context, req core.ResolveRequest, sreq co
 	if !ok {
 		return nil, keptProof
 	}
+	if req.Title.Type == core.TypeMovie && rel.TitleIDs == (core.IDs{}) && !releaseparse.YearMatches(rel.Info.Year, req.Title.Year) {
+		// Keep took it by an ID that its source gave, and the library does not store
+		// that: its name has the year of a festival.
+		rel.TitleIDs = req.Title.IDs
+	}
 	if renumbered && rel.Target != nil && rel.Target.CanonicalEpisode == 0 {
 		// As for any release numbered otherwise than the catalogue: the file's
 		// number, and the title's beside it.
@@ -204,7 +225,7 @@ func (s *Service) playKept(ctx context.Context, req core.ResolveRequest, sreq co
 	local := *trace
 	local.Candidates = slices.Clone(trace.Candidates)
 	local.Discovery = slices.Clone(trace.Discovery)
-	ranked, _, err := s.rankCandidatesWith(core.WithLocalResponse(ctx), req, sreq, profile, []core.Release{rel}, &local, "", rankEnv{bound: true})
+	ranked, _, err := s.rankCandidatesLocal(core.WithLocalResponse(ctx), req, sreq, profile, []core.Release{rel}, &local, "", false)
 	if err != nil || len(ranked) != 1 || ranked[0].rel.ID != rel.ID {
 		return nil, keptRank
 	}

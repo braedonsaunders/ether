@@ -36,10 +36,10 @@ type Film struct {
 	// known home release date. Without a Date, From is where Ether stops
 	// waiting for one.
 	From, Date time.Time
-	// believed: a home release that a feed brings, posted since, is taken though none
-	// should exist yet.
-	believed bool
-	since    time.Time
+	// early is since when a home release that a feed brings is believed though none
+	// should exist yet: from earlyDays before the digital or disc date, once that is
+	// so near. Zero: only the date counts.
+	early time.Time
 }
 
 // SearchFrom is the one rule for when Keep looks for a film by itself: once it
@@ -60,14 +60,11 @@ func SearchFrom(t *core.Title, r HomeRules, now time.Time) Film {
 	from, dated := catalog.MovieHomeReleaseFrom(t, home, r.OffsetDays)
 	f.Home = catalog.MovieHomeReleaseAdmitted(t, home, now, 0)
 	f.Out = f.Home || !t.Released.IsZero()
-	if dated {
-		f.since = home.AddDate(0, 0, -earlyDays)
-		f.believed = !now.Before(f.since)
+	// A film on television is no copy to be had.
+	if early := t.HomeVideoReleased.AddDate(0, 0, -earlyDays); t.HomeReleaseChecked && !t.HomeVideoReleased.IsZero() && !now.Before(early) {
+		f.early = early
 	}
 	if !t.Released.IsZero() && t.Released.Before(now.AddDate(-1, 0, 0)) {
-		if f.believed = true; home.After(t.Released.AddDate(1, 0, 0)) {
-			f.since = time.Time{} // not its first home release
-		}
 		return f
 	}
 	if catalog.MovieHomeReleaseAdmitted(t, home, now, r.OffsetDays) {
@@ -99,36 +96,57 @@ func homeTaken(t *core.Title, now time.Time) bool {
 	return releasepolicy.MoviePublicationFor(t, now).Reject(posted) == ""
 }
 
-// Fed says what of the film Keep takes from the feeds now, nil for nothing: what a
-// search would find once there is one, and before that a home release alone, if it
-// says when it was posted: from earlyDays before a known date, or without one, for
-// then it is itself what a source has listed. A search still waits. since is when a
-// home release was posted at the earliest that is believed (core.WithHomeSince), zero
-// if only the date counts.
-func (f Film) Fed() (since time.Time, takes func(core.Release) bool) {
-	if f.believed {
-		since = f.since
-	}
-	switch {
-	case f.Search:
-		return since, func(r core.Release) bool { return !f.tooEarly(r) }
-	case f.believed:
-		return since, func(r core.Release) bool {
-			return !f.tooEarly(r) && releasepolicy.IsHomeVideoSource(releaseparse.Parse(r.Name).Source) && !r.PubDate.IsZero() && !r.PubDate.Before(since)
+// Fed says what Keep takes of the feeds for t now, nil for nothing; the leader and
+// the job ask it alike. A film's row has to say whose it is, by the year in its name
+// or by an ID that its source gives: a name alone can be an older film's. Before the
+// home release no word in the name may say that it is from a cinema. Once there is a
+// search for the film that is all, for the rest is up to the ranking. Before that it
+// has to be a home release that says when it was posted: from earlyDays before a
+// known digital or disc date, or without one, for then it is itself what a source has
+// listed, and the ranking still refuses it in its first weeks in cinemas. A search
+// still waits. since is for core.WithHomeSince (Film.early).
+func (f Film) Fed(t *core.Title) (since time.Time, takes func(core.Release) bool) {
+	if t.Type != core.TypeMovie {
+		if !f.Search {
+			return since, nil
 		}
-	case f.Out && f.Date.IsZero():
-		return since, func(r core.Release) bool {
-			return releasepolicy.IsHomeVideoSource(releaseparse.Parse(r.Name).Source) && !r.PubDate.IsZero()
-		}
+		return since, func(core.Release) bool { return true }
 	}
-	return time.Time{}, nil
+	if !f.Search && f.early.IsZero() && !(f.Out && t.HomeVideoReleased.IsZero()) {
+		return since, nil
+	}
+	return f.early, func(r core.Release) bool {
+		switch {
+		case !names(t, r), f.tooEarly(t, r):
+			return false
+		case f.Search:
+			return true
+		}
+		return releasepolicy.IsHomeVideoSource(releaseparse.Parse(r.Name).Source) && !r.PubDate.IsZero() && !r.PubDate.Before(f.early)
+	}
 }
 
-// tooEarly reports a cinema recording or a screener before the home release.
-func (f Film) tooEarly(r core.Release) bool {
-	pre := func(s core.Source) bool { return s == core.SourceCam || s == core.SourceScreener }
-	return !f.Home && (pre(r.Info.Source) || pre(releaseparse.Parse(r.Name).Source))
+// names reports whether r says that it is film t, and not one that is called alike.
+func names(t *core.Title, r core.Release) bool {
+	ids := r.ReportedTitleIDs()
+	if r.Target != nil && ids == (core.IDs{}) {
+		ids = r.Target.ReportedIDs
+	}
+	same, _ := releaseparse.CompareTitleIDs(ids, t.IDs)
+	year := releaseparse.Parse(r.Name).Year
+	return same || year != 0 && t.Year != 0 && releaseparse.YearMatches(year, t.Year)
 }
+
+// fromCinema reports whether r, a release or a file of one, is from before the home
+// release of film t by any word of its name.
+func fromCinema(t *core.Title, r core.Release) bool {
+	return r.Info.Source == core.SourceCam || r.Info.Source == core.SourceScreener ||
+		releaseparse.NamesCinema(r.Name, append([]string{t.Title, t.OriginalTitle, t.EnglishTitle}, t.AlternativeTitles...)...)
+}
+
+// tooEarly reports a release from a cinema while the film t has no home release yet,
+// whoever found it, a search or a feed.
+func (f Film) tooEarly(t *core.Title, r core.Release) bool { return !f.Home && fromCinema(t, r) }
 
 type searcher = func(context.Context, *core.Title, string) ([]core.Release, error)
 
@@ -163,7 +181,7 @@ func (p *pass) look(ctx context.Context, j keep.Job, t *core.Title, exact, sendi
 	if l.fed {
 		search := l.search
 		l.search = func(ctx context.Context, t *core.Title, profile string) ([]core.Release, error) {
-			since, takes := l.film.Fed()
+			since, takes := l.film.Fed(t)
 			if takes == nil {
 				return nil, nil // its date is another now
 			}
@@ -186,7 +204,7 @@ func (p *pass) look(ctx context.Context, j keep.Job, t *core.Title, exact, sendi
 	if search := l.search; search != nil && !l.film.Home && !rules.Pinned {
 		l.search = func(ctx context.Context, t *core.Title, profile string) ([]core.Release, error) {
 			rows, err := search(ctx, t, profile)
-			return slices.DeleteFunc(slices.Clone(rows), l.film.tooEarly), err
+			return slices.DeleteFunc(slices.Clone(rows), func(r core.Release) bool { return l.film.tooEarly(t, r) }), err
 		}
 	} else if search == nil {
 		l.search = func(context.Context, *core.Title, string) ([]core.Release, error) { return nil, nil }
@@ -251,7 +269,8 @@ func (p *pass) again(found []keep.Pick) searcher {
 	}
 }
 
-// follow is a film's job with an open add, its own or another's: the reconciler
+// follow is a film's job, or one with an offer of the feeds, that has an open add,
+// its own or another's: the reconciler
 // reads what becomes of that.
 func (p *pass) follow(ctx context.Context, j keep.Job) runner.Result {
 	return p.gone(ctx, j, decision{result: runner.Result{Verdict: runner.Retry, Coverage: j.Coverage}})
