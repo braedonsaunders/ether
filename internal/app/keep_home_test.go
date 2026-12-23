@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"errors"
 	"slices"
 	"strings"
@@ -22,22 +23,25 @@ import (
 // and what the library has come from the same dates. No indexer is asked.
 func TestKeptFilmsInCinemas(t *testing.T) {
 	ctx, db := t.Context(), store.OpenTest(t)
-	day := func(n int) time.Time { return time.Now().UTC().Truncate(24*time.Hour).AddDate(0, 0, n) }
+	now := time.Now().UTC() // read once; the resolver has the real clock
+	day := func(n int) time.Time { return now.Truncate(24*time.Hour).AddDate(0, 0, n) }
 	exec := func(q string, args ...any) {
 		t.Helper()
 		if _, err := db.ExecContext(ctx, q, args...); err != nil {
 			t.Fatal(err)
 		}
 	}
+	unix := func(at time.Time) int64 {
+		if at.IsZero() {
+			return 0
+		}
+		return at.Unix()
+	}
 	film := func(id int, title string, released, home time.Time, adult int) core.RatingKey {
 		key := core.MovieKey(int64(id))
 		exec(`INSERT INTO catalog_titles(key,type,tmdb_id,title,sort_title,year,released_ts,runtime_sec,adult,browsable,detail) VALUES(?,'movie',?,?,?,?,?,6000,?,1,1)`,
-			int64(key), id, title, title, released.Year(), released.Unix(), adult)
-		var ts int64
-		if !home.IsZero() {
-			ts = home.Unix()
-		}
-		exec(`INSERT INTO catalog_home_release(key,checked,earliest_ts,theatrical) VALUES(?,1,?,1)`, int64(key), ts)
+			int64(key), id, title, title, now.Year(), unix(released), adult)
+		exec(`INSERT INTO catalog_home_release(key,checked,earliest_ts,theatrical) VALUES(?,1,?,1)`, int64(key), unix(home))
 		return key
 	}
 	dated := film(9001, "Paper Harbour", day(-40), day(30), 0)
@@ -45,6 +49,7 @@ func TestKeptFilmsInCinemas(t *testing.T) {
 	ahead := film(9003, "Winter Signal", day(20), time.Time{}, 0)
 	out := film(9004, "Quiet Lantern", day(-200), day(-5), 0)
 	shown := film(9006, "Morning Ferry", day(-40), day(-5), 0)
+	dateless, homeOnly := film(9007, "Silver Meridian", time.Time{}, time.Time{}, 0), film(9008, "Copper Tide", time.Time{}, day(30), 0)
 	adult := film(9005, "Hidden Meadow", day(-40), day(30), 1)
 
 	cfg := config.Defaults(t.TempDir())
@@ -54,7 +59,7 @@ func TestKeptFilmsInCinemas(t *testing.T) {
 	if a.cfg, err = config.Open(t.TempDir()); err != nil {
 		t.Fatal(err)
 	}
-	if a.catalog, err = catalog.New(db, nil, cfg.Catalog, quietLog()); err != nil {
+	if a.catalog, err = catalog.New(db, nil, cfg.Catalog, quietLog(), catalog.WithNow(func() time.Time { return now })); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(a.catalog.Close)
@@ -65,7 +70,7 @@ func TestKeptFilmsInCinemas(t *testing.T) {
 	a.resolver = resolver.New(index, nil, db, cfg, resolver.Options{Vault: a.vault})
 	t.Cleanup(func() { _ = a.resolver.Close() })
 
-	for _, key := range []core.RatingKey{dated, undated, ahead, out} {
+	for _, key := range []core.RatingKey{dated, undated, ahead, out, shown, dateless, homeOnly} {
 		if got, err := a.keptTitle(ctx, key); err != nil || got.Key != key {
 			t.Errorf("%s: %v, %v", key, got, err)
 		}
@@ -79,11 +84,11 @@ func TestKeptFilmsInCinemas(t *testing.T) {
 		t.Errorf("the catalogue shows it: %v", err)
 	}
 
-	names, err := a.catalog.TitleNames(ctx, []core.RatingKey{dated, undated, ahead, out})
+	names, err := a.catalog.TitleNames(ctx, []core.RatingKey{dated, undated, ahead, out, dateless})
 	if err != nil {
 		t.Fatal(err)
 	}
-	waits, err := a.homeWaits(ctx, names)
+	waits, err := a.homeWaitsAt(ctx, names, now)
 	if want := (keep.HomeWait{Date: day(30), From: day(30)}); err != nil || len(waits) != 2 || waits[dated] != want || waits[undated] != (keep.HomeWait{From: day(80)}) {
 		t.Errorf("waits %+v, %v", waits, err)
 	}
@@ -94,23 +99,23 @@ func TestKeptFilmsInCinemas(t *testing.T) {
 		t.Fatal(err)
 	}
 	rules, err := a.homeRules(ctx, title)
-	if f := match.SearchFrom(title, rules, time.Now()); err != nil || f.Search || !f.From.Equal(day(80)) {
+	if f := match.SearchFrom(title, rules, now); err != nil || f.Search || !f.From.Equal(day(80)) {
 		t.Errorf("%+v, %v", f, err)
 	}
 
-	for key, want := range map[core.RatingKey]match.Film{dated: {Out: true, From: day(30), Date: day(30)}, shown: {Out: true, Home: true, Search: true}} {
+	for key, want := range map[core.RatingKey]match.Film{dated: {Out: true, From: day(30), Date: day(30)}, shown: {Out: true, Home: true, Search: true}, dateless: {}, homeOnly: {From: day(30), Date: day(30)}} {
 		title, err := a.keptTitle(ctx, key)
 		if err != nil {
 			t.Fatal(err)
 		}
 		rules, err := a.homeRules(ctx, title)
-		if f := match.SearchFrom(title, rules, time.Now()); err != nil || f.Out != want.Out || f.Home != want.Home || f.Search != want.Search || !f.From.Equal(want.From) || !f.Date.Equal(want.Date) {
+		if f := match.SearchFrom(title, rules, now); err != nil || f.Out != want.Out || f.Home != want.Home || f.Search != want.Search || !f.From.Equal(want.From) || !f.Date.Equal(want.Date) {
 			t.Errorf("%s: %+v, %v", key, f, err)
 		}
 	}
 
 	hash := strings.Repeat("cd", 20)
-	if _, err := a.vault.Put(ctx, vault.PutRequest{Release: core.Release{ID: "own", IndexerID: "idx", Protocol: core.ProtocolTorrent, Name: "Glass.Orchard." + title.Released.Format("2006") + ".1080p.WEB-DL.H264-GRP", InfoHash: hash, Size: 5 << 30},
+	if _, err := a.vault.Put(ctx, vault.PutRequest{Release: core.Release{ID: "own", IndexerID: "idx", Protocol: core.ProtocolTorrent, Name: "Glass.Orchard." + now.Format("2006") + ".1080p.WEB-DL.H264-GRP", InfoHash: hash, Size: 5 << 30},
 		Torrent: &vault.Torrent{InfoHash: hash, Files: []vault.TorrentFile{{Path: "Glass.Orchard.mkv", Size: 5 << 30}}}}); err != nil {
 		t.Fatal(err)
 	}
@@ -120,5 +125,24 @@ func TestKeptFilmsInCinemas(t *testing.T) {
 	}
 	if len(index.searches) != 0 {
 		t.Errorf("searched %v", index.searches)
+	}
+}
+
+// A hidden film whose stored title cannot be read is tried again, not gone.
+func TestKeptTitleUnread(t *testing.T) {
+	unread := errors.New("database is locked")
+	film := &core.Title{Key: core.MovieKey(7), Type: core.TypeMovie}
+	for _, tc := range []struct {
+		name   string
+		stored *core.Title
+		err    error
+		want   error
+	}{{"stored", film, nil, nil}, {"unread", nil, unread, unread}, {"not there", nil, core.ErrNotFound, core.ErrNotFound}} {
+		got, err := keptTitle(t.Context(), film.Key,
+			func(context.Context, core.RatingKey) (*core.Title, error) { return nil, core.ErrNotFound },
+			func(context.Context, core.RatingKey) (*core.Title, error) { return tc.stored, tc.err })
+		if got != tc.stored || !errors.Is(err, tc.want) || errors.Is(err, core.ErrNotFound) != (tc.want == core.ErrNotFound) {
+			t.Errorf("%s: %v, %v", tc.name, got, err)
+		}
 	}
 }

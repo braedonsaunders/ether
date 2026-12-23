@@ -67,6 +67,10 @@ type Sources struct {
 	// library has for a film until then: resolver.StoredForKeep.
 	Home   func(context.Context, *core.Title) (HomeRules, error)
 	Stored func(context.Context, *core.Title, string) ([]core.Release, error)
+	// Review is Search for a film a person asked for before that, and says
+	// whether a source answered: resolver.ReviewForKeep. Nil: Search, if it
+	// had no error.
+	Review func(context.Context, *core.Title, string) (core.KeepReview, error)
 }
 
 // stepTime bounds a job's step.
@@ -370,7 +374,7 @@ func (p *pass) Run(ctx context.Context, j keep.Job) (out runner.Result) {
 		}
 	}
 	if selecting != nil {
-		d, ok = p.copyOf(ctx, j, k.Profile, prior, picked, now)
+		d, ok = p.copyOf(ctx, j, k.Profile, prior, exact, now)
 		sawPrivate = exact && d.result.PickPrivate
 		if !ok {
 			return p.resume(stepCtx, j, *selecting, k.Profile)
@@ -390,15 +394,17 @@ func (p *pass) Run(ctx context.Context, j keep.Job) (out runner.Result) {
 		if t.IsFutureRelease(now) {
 			return runner.Result{Verdict: runner.Unreleased, ReleaseDate: t.Released}
 		}
-		film, err := p.film(ctx, t, now)
+		l, err := p.look(ctx, j, t, exact, sending, now)
+		if l.waits && sending {
+			return p.follow(ctx, j)
+		}
 		if err != nil {
 			return runner.Result{Err: err}
 		}
-		itself := !exact && !pressed(j) // nobody asked for this look
 		found := false
-		if itself && !sending && !film.Search {
+		if l.waits {
 			var waits runner.Result
-			if d, waits, found = p.stored(ctx, t, k.Profile, prior, film, now); !found {
+			if d, waits, found = p.wait(ctx, stepCtx, j, t, k.Profile, prior, l, now); !found {
 				return waits
 			}
 		} else if !exact && !sending { // a season's job takes its own torrent alone
@@ -411,7 +417,7 @@ func (p *pass) Run(ctx context.Context, j keep.Job) (out runner.Result) {
 		}
 		mctx, coverage := core.WithSearchCoverage(ctx)
 		if !found {
-			d = p.match(mctx, t, k.Profile, prior, picked, now)
+			d = p.match(mctx, l.search, t, k.Profile, prior, picked, now)
 		}
 		sawPrivate = exact && d.result.PickPrivate
 		// Keep's own refusals the search met, recorded with the verdict.
@@ -433,9 +439,7 @@ func (p *pass) Run(ctx context.Context, j keep.Job) (out runner.Result) {
 		}
 		d.uncached = d.uncached || p.own != nil                  // its item can read as progress (owns)
 		d.uncached = d.uncached || picked && len(p.excluded) > 0 // it depends on the job's own attempts
-		if itself {
-			d.candidates = film.grabs(d.candidates)
-		}
+		d.uncached = d.uncached || !l.film.Home                  // it depends on who asked
 		if p.Add != nil && d.result.Verdict == runner.AwaitingAdd && j.Kind != keep.JobPutBack {
 			return p.execute(stepCtx, j, t, d, now)
 		}
@@ -505,7 +509,7 @@ func (p *pass) Run(ctx context.Context, j keep.Job) (out runner.Result) {
 // with its file selection, which may start a download. It leaves the
 // selection its share of the step's time; anything but a copy found is
 // false, and the selection goes on.
-func (p *pass) copyOf(ctx context.Context, j keep.Job, profile string, prior Resume, picked bool, now time.Time) (decision, bool) {
+func (p *pass) copyOf(ctx context.Context, j keep.Job, profile string, prior Resume, exact bool, now time.Time) (decision, bool) {
 	t, _ := p.title(ctx, j.TitleKey)
 	if t == nil || t.IsFutureRelease(now) {
 		return decision{}, false
@@ -515,8 +519,15 @@ func (p *pass) copyOf(ctx context.Context, j keep.Job, profile string, prior Res
 		ctx, stop = context.WithDeadline(ctx, at.Add(-core.DebridProviderTimeout))
 		defer stop()
 	}
+	l, err := p.look(ctx, j, t, exact, true, now)
+	if err != nil {
+		return decision{}, false
+	}
 	mctx, coverage := core.WithSearchCoverage(ctx)
-	d := p.match(mctx, t, profile, prior, picked, now)
+	d := p.match(mctx, l.search, t, profile, prior, j.Reason == keep.ReasonPicked, now)
+	if l.waits {
+		d.result.Search = nil
+	}
 	d.result.Coverage = strings.Join(coverage.KeepCoverage(), ",")
 	return d, len(d.routes) > 0 && ctx.Err() == nil && current(p.accounts)
 }
@@ -605,8 +616,10 @@ const (
 // After that many consecutive resets it settles on the sources it has.
 const maxShareWaits = 3
 
-func (p *pass) match(ctx context.Context, t *core.Title, profile string, prior Resume, picked bool, now time.Time) (d decision) {
-	search, season := p.Search, p.job.Kind == keep.JobSeason
+// match looks for t among what search finds; a season's job and a pick from a
+// season's list have searches of their own.
+func (p *pass) match(ctx context.Context, search searcher, t *core.Title, profile string, prior Resume, picked bool, now time.Time) (d decision) {
+	season := p.job.Kind == keep.JobSeason
 	switch {
 	case season && p.Offered == nil:
 		return decision{result: runner.Result{Err: runner.Permanent(errors.New("keep: incomplete matcher sources"))}}

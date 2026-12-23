@@ -2,6 +2,7 @@ package match
 
 import (
 	"context"
+	"encoding/json"
 	"slices"
 	"time"
 
@@ -31,8 +32,9 @@ type Film struct {
 	Out    bool // in cinemas or later
 	Home   bool // out at home, by its dates
 	Search bool // Keep looks for it by itself
-	// From is when it does if not now, Date the known home release date.
-	// Without a Date, From is where Ether stops waiting for one.
+	// From is when it does if not now, zero if no date is known; Date is the
+	// known home release date. Without a Date, From is where Ether stops
+	// waiting for one.
 	From, Date time.Time
 	// believed: a home release posted since is taken though none should exist yet.
 	believed bool
@@ -41,9 +43,10 @@ type Film struct {
 
 // SearchFrom is the one rule for when Keep looks for a film by itself: once it
 // is out at home, as the catalogue's digital mode judges that, or a source has
-// listed it so. A film without a date is searched, and so is one more than a
-// year after its cinema date, whose only known home date can be a new edition's.
-// Anything but a film goes by its air date.
+// listed it so while no home date is known or shortly before it. One without any
+// date waits for one. One more than a year after its cinema date is searched:
+// the only home date known can be a new edition's. Anything but a film goes by
+// its air date.
 func SearchFrom(t *core.Title, r HomeRules, now time.Time) Film {
 	if t.IsFutureRelease(now) {
 		return Film{From: t.Released}
@@ -56,27 +59,24 @@ func SearchFrom(t *core.Title, r HomeRules, now time.Time) Film {
 	if t.HomeReleaseChecked {
 		home = t.HomeReleased
 	}
-	if !t.Released.IsZero() && t.Released.Before(now.AddDate(-1, 0, 0)) {
-		f.believed = true
-		if !home.IsZero() && !home.After(t.Released.AddDate(1, 0, 0)) {
-			f.since = home.AddDate(0, 0, -earlyDays) // its first home release
-		}
-		return f
-	}
 	from, dated := catalog.MovieHomeReleaseFrom(t, home, r.OffsetDays)
-	if from.IsZero() {
-		return f
-	}
 	f.Home = catalog.MovieHomeReleaseAdmitted(t, home, now, 0)
+	f.Out = f.Home || !t.Released.IsZero()
 	if dated {
 		f.since = home.AddDate(0, 0, -earlyDays)
 		f.believed = !now.Before(f.since)
 	}
+	if !t.Released.IsZero() && t.Released.Before(now.AddDate(-1, 0, 0)) {
+		if f.believed = true; home.After(t.Released.AddDate(1, 0, 0)) {
+			f.since = time.Time{} // not its first home release
+		}
+		return f
+	}
 	if catalog.MovieHomeReleaseAdmitted(t, home, now, r.OffsetDays) {
 		return f
 	}
-	f.Search, f.From = r.Seen || r.Pinned || r.Mode == config.ModeImmediate, from
-	if dated {
+	f.Search = r.Pinned || r.Seen && (!dated || f.believed) || f.Out && r.Mode == config.ModeImmediate
+	if f.From = from; dated {
 		f.Date = home
 	}
 	return f
@@ -96,66 +96,163 @@ const (
 // release until that has come, whatever the profile allows. A home release is
 // believed from earlyDays before a known date, unless it was posted before that.
 func (f Film) Takes(r core.Release) Taking {
-	named := releaseparse.Parse(r.Name).Source
 	switch {
-	case !f.Out, !f.Home && (preRelease(r.Info.Source) || preRelease(named)):
+	case !f.Out && !f.believed, f.tooEarly(r):
 		return TakeNever
-	case f.believed && (r.PubDate.IsZero() || !r.PubDate.Before(f.since)) && !preRelease(r.Info.Source) && releasepolicy.IsHomeVideoSource(named):
+	case f.believed && (r.PubDate.IsZero() || !r.PubDate.Before(f.since)) && releasepolicy.IsHomeVideoSource(releaseparse.Parse(r.Name).Source):
 		return TakeEarly
 	}
 	return TakeRanked
 }
 
-func preRelease(s core.Source) bool { return s == core.SourceCam || s == core.SourceScreener }
-
-// grabs are the rows that Keep may add by itself.
-func (f Film) grabs(rows []core.Release) []core.Release {
-	return slices.DeleteFunc(slices.Clone(rows), func(r core.Release) bool { return f.Takes(r) == TakeNever })
+// tooEarly reports a cinema recording or a screener before the home release.
+func (f Film) tooEarly(r core.Release) bool {
+	pre := func(s core.Source) bool { return s == core.SourceCam || s == core.SourceScreener }
+	return !f.Home && (pre(r.Info.Source) || pre(releaseparse.Parse(r.Name).Source))
 }
 
-func (p *pass) film(ctx context.Context, t *core.Title, now time.Time) (Film, error) {
+type searcher = func(context.Context, *core.Title, string) ([]core.Release, error)
+
+// look is how one step looks for its title.
+type look struct {
+	film Film
+	// waits: the film is not searched for yet, and nobody asked for this look.
+	// search asks no indexer then.
+	waits  bool
+	search searcher
+	found  []keep.Pick // by the search a person asked for (keep.Job.Answer)
+}
+
+// look decides that. A pick and a season's job have their own release, and a
+// Search, Try again or cleared pick is a person's until a source has answered
+// it; a Keep press asks for no search. While an add is open nobody searches for
+// a film that waits. With an error only waits is to be relied on.
+func (p *pass) look(ctx context.Context, j keep.Job, t *core.Title, exact, sending bool, now time.Time) (look, error) {
+	l := look{film: Film{Out: true, Home: true, Search: true}, search: p.Search}
 	if p.Home == nil || t.Type != core.TypeMovie {
-		return Film{Out: true, Home: true, Search: true}, nil
+		return l, nil
 	}
 	rules, err := p.Home(ctx, t)
-	return SearchFrom(t, rules, now), err
+	if l.film = SearchFrom(t, rules, now); exact || l.film.Home && l.film.Search {
+		return l, nil
+	}
+	found, answered := j.Answer()
+	if l.waits = !l.film.Search; j.Kind == keep.JobRetry && !answered && !(l.waits && sending) {
+		l.waits, l.search = false, p.asked(j)
+		return l, nil
+	}
+	if l.waits {
+		l.found, l.search = found, p.Stored
+	}
+	if search := l.search; search != nil && !l.film.Home && !rules.Pinned {
+		l.search = func(ctx context.Context, t *core.Title, profile string) ([]core.Release, error) {
+			rows, err := search(ctx, t, profile)
+			return slices.DeleteFunc(slices.Clone(rows), l.film.tooEarly), err
+		}
+	} else if search == nil {
+		l.search = func(context.Context, *core.Title, string) ([]core.Release, error) { return nil, nil }
+	}
+	return l, err
 }
 
-// pressed reports whether a person asked for this look: a Search, Try again, or
-// a pick that was cleared. That lasts until a look has had its answer; what
-// follows starts by itself. A Keep press asks for no search.
-func pressed(j keep.Job) bool {
-	if j.Kind != keep.JobRetry {
-		return false
+// asked is the search a person asked for. What it finds is written down before
+// anything is done with it.
+func (p *pass) asked(j keep.Job) searcher {
+	return func(ctx context.Context, t *core.Title, profile string) ([]core.Release, error) {
+		var out core.KeepReview
+		var err error
+		if p.Review != nil {
+			out, err = p.Review(ctx, t, profile)
+		} else {
+			out.Eligible, err = p.Search(ctx, t, profile)
+		}
+		if v := out.Verdict(err); v != core.KeepReviewComplete && v != core.KeepReviewPartial {
+			return out.Eligible, err
+		}
+		var found []keep.Pick
+		for _, r := range out.Eligible {
+			if len(found) == keep.MaxAdds {
+				break
+			}
+			if r.Protocol != core.ProtocolTorrent || !torrentHash(r.TorrentInfoHash()) {
+				continue
+			}
+			f := keep.Pick{Version: 1, Source: r.IndexerID, Release: r.ID, Content: r.TorrentInfoHash(), Name: r.Name, Size: r.Size, Private: r.Private, Language: r.SourceLanguage}
+			if r.Target != nil { // what its source said; the rest is the title's
+				b, jerr := json.Marshal(core.ReleaseTarget{PackID: r.Target.PackID, FileName: r.Target.FileName, ReportedIDs: r.Target.ReportedIDs})
+				if jerr != nil {
+					return nil, jerr
+				}
+				f.Target = string(b)
+			}
+			found = append(found, f)
+		}
+		if nerr := p.Store.NoteAnswer(ctx, j, found); nerr != nil {
+			return nil, nerr
+		}
+		return out.Eligible, err
 	}
-	switch j.Outcome {
-	case keep.JobUnreleased, keep.JobNoRelease, keep.JobAddsOff, keep.JobExhausted:
-		return false
-	}
-	return j.Reason != keep.ReasonAwaitingAdd && j.Reason != keep.ReasonUnverified
 }
 
-// stored looks for a copy of a film that is not searched for yet in what Ether
-// has already, and asks no indexer. Without one, waits is what becomes of the
-// job: it follows a download on an account, or waits for the film.
-func (p *pass) stored(ctx context.Context, t *core.Title, profile string, prior Resume, film Film, now time.Time) (d decision, waits runner.Result, found bool) {
-	waits = runner.Result{Verdict: runner.Unreleased, ReleaseDate: film.From}
-	if p.Stored == nil {
-		return decision{}, waits, false
+// again ranks what an earlier search found, without asking a source.
+func (p *pass) again(found []keep.Pick) searcher {
+	return func(ctx context.Context, t *core.Title, profile string) (out []core.Release, _ error) {
+		if p.Offered == nil {
+			return nil, nil
+		}
+		for _, f := range found {
+			r := Resume{Source: f.Source, Release: f.Release, Content: f.Content, Target: f.Target, Name: f.Name, Size: f.Size, Private: f.Private, Language: f.Language}
+			rows, err := p.Offered(ctx, t, profile, r.release())
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, r.itself(rows)...)
+		}
+		return out, nil
 	}
-	search := p.Search
-	p.Search = p.Stored
-	d = p.match(ctx, t, profile, prior, false, now)
-	p.Search = search
-	d.result.Search = nil // nobody was asked
-	d.uncached = true
-	switch {
-	case ctx.Err() != nil:
-		return d, runner.Result{Err: ctx.Err()}, false
-	case len(d.routes) > 0:
-		return d, waits, true
-	case d.result.Err == nil && (d.result.Verdict == runner.AwaitingAdd || d.result.Verdict == runner.Unverified):
-		return d, waits, false
+}
+
+// follow is a film's job with an open add, its own or another's: the reconciler
+// reads what becomes of that.
+func (p *pass) follow(ctx context.Context, j keep.Job) runner.Result {
+	return p.gone(ctx, j, decision{result: runner.Result{Verdict: runner.Retry, Coverage: j.Coverage}})
+}
+
+// wait is a look that asks no indexer: it goes on with what the search of a
+// person found, then takes a copy that Ether's library knows and an account has.
+// Without either, r is what becomes of the job: it follows an add or a download,
+// or waits for the film.
+func (p *pass) wait(ctx, step context.Context, j keep.Job, t *core.Title, profile string, prior Resume, l look, now time.Time) (d decision, r runner.Result, found bool) {
+	try := func(search searcher, prior Resume) (over bool) {
+		d = p.match(ctx, search, t, profile, prior, false, now)
+		d.result.Search = nil // nobody was asked
+		switch {
+		case ctx.Err() != nil:
+			r = runner.Result{Err: ctx.Err()}
+		case !current(p.accounts):
+			r = runner.Result{Verdict: runner.AccountUnreadable}
+		case len(d.routes) > 0:
+			found = true
+		case d.result.Err == nil && (d.result.Verdict == runner.AwaitingAdd || d.result.Verdict == runner.Unverified):
+			return false
+		default:
+			r = d.result
+		}
+		return true
 	}
-	return d, d.result, false
+	if len(l.found) > 0 {
+		if try(p.again(l.found), Resume{}) {
+			return d, r, found
+		}
+		if p.Add != nil && len(d.candidates) > 0 {
+			r = p.execute(step, j, t, d, now)
+			if r.Settle != nil || r.Err != nil || r.Verdict != runner.NoRelease && r.Verdict != runner.Exhausted {
+				return d, r, false
+			}
+		}
+	}
+	if try(l.search, prior) {
+		return d, r, found
+	}
+	return d, runner.Result{Verdict: runner.Unreleased, ReleaseDate: l.film.From}, false
 }

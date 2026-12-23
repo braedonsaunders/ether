@@ -10,22 +10,26 @@ import (
 	"github.com/braedonsaunders/ether/internal/keep/match"
 )
 
-// keptTitle is the title a Keep job works for: as the catalogue shows it, or a
-// film it hides only because that is not out, or not out at home, yet. The job
-// waits for such a film; it is not gone.
+// keptTitle is the title a Keep job works for: as the catalogue shows it, or as
+// it has a film that it hides for its dates, none known among them. The job waits
+// for such a film; only one the catalogue does not have is gone.
 func (a *App) keptTitle(ctx context.Context, key core.RatingKey) (*core.Title, error) {
-	t, err := a.catalog.Get(ctx, key)
+	return keptTitle(ctx, key, a.catalog.Get, a.catalog.CachedTitle)
+}
+
+func keptTitle(ctx context.Context, key core.RatingKey, shown, cached func(context.Context, core.RatingKey) (*core.Title, error)) (*core.Title, error) {
+	t, err := shown(ctx, key)
 	if !errors.Is(err, core.ErrNotFound) || key.Kind() != core.KindMovie {
 		return t, err
 	}
-	stored, serr := a.catalog.CachedTitle(ctx, key)
-	if serr != nil || stored == nil || stored.Adult {
+	stored, serr := cached(ctx, key)
+	if serr != nil {
+		return nil, serr
+	}
+	if stored.Adult {
 		return t, err
 	}
-	if stored.IsFutureRelease(time.Now()) || a.catalog.MovieReleaseHold(ctx, *stored).Code == "release_gate_home" {
-		return stored, nil
-	}
-	return t, err
+	return stored, nil
 }
 
 // homeRules is what decides, besides its dates, when Keep searches for a film.
@@ -47,6 +51,10 @@ func (a *App) homeSettings() match.HomeRules {
 
 // homeWaits are the films in cinemas that wait for their home release.
 func (a *App) homeWaits(ctx context.Context, films []core.Title) (map[core.RatingKey]keep.HomeWait, error) {
+	return a.homeWaitsAt(ctx, films, time.Now())
+}
+
+func (a *App) homeWaitsAt(ctx context.Context, films []core.Title, now time.Time) (map[core.RatingKey]keep.HomeWait, error) {
 	keys := make([]core.RatingKey, len(films))
 	for i, t := range films {
 		keys[i] = t.Key
@@ -55,7 +63,7 @@ func (a *App) homeWaits(ctx context.Context, films []core.Title) (map[core.Ratin
 	if err != nil {
 		return nil, err
 	}
-	out, now, rules := map[core.RatingKey]keep.HomeWait{}, time.Now(), a.homeSettings()
+	out, rules := map[core.RatingKey]keep.HomeWait{}, a.homeSettings()
 	for _, t := range films {
 		t.HomeReleased, t.HomeReleaseChecked = home[t.Key], true
 		if f := match.SearchFrom(&t, rules, now); f.Out && !f.Search {

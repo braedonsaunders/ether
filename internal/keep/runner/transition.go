@@ -231,12 +231,14 @@ func resolve(j keep.Job, e event) keep.Job {
 	} else {
 		// A definitive search supersedes the previous automatic choice.
 		// A transient wait can resume where the last search stopped.
+		record := j.ResumeRelease
 		switch {
 		case r.Verdict == Unreleased || r.Verdict == NoRelease:
 			j.ResumeRelease = ""
 		case r.Verdict == AwaitingAdd || r.ResumeRelease != "":
 			j.ResumeRelease = r.ResumeRelease
 		}
+		j.ResumeRelease = keep.KeepAnswer(record, j.ResumeRelease)
 	}
 	wasDownloading := j.Outcome == keep.JobDownloading
 	prior := j.Reason

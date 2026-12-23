@@ -2,9 +2,11 @@ package match
 
 import (
 	"context"
+	"slices"
 	"testing"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/cluster"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/debrid"
@@ -47,13 +49,19 @@ func TestSearchFrom(t *testing.T) {
 		{"no home date", filmIn(at(-10), never), HomeRules{}, false, at(110), never, cam, web, odd},
 		{"no home date, never asked for", unchecked, HomeRules{}, false, at(110), never, cam, web, odd},
 		{"no home date, the window over", filmIn(at(-150), never), HomeRules{}, true, never, never, TakeRanked, web, odd},
-		{"1985, a new edition next March", filmIn(time.Date(1985, 6, 1, 0, 0, 0, 0, time.UTC), at(90)), HomeRules{}, true, never, never, TakeRanked, TakeEarly, odd},
-		{"13 months ago, a home date ahead", filmIn(now.AddDate(0, -13, 0), at(30)), HomeRules{}, true, never, never, TakeRanked, TakeEarly, odd},
-		{"no date at all", filmIn(never, never), HomeRules{}, true, never, never, TakeRanked, web, odd},
+		{"1985, a new edition next March", filmIn(time.Date(1985, 6, 1, 0, 0, 0, 0, time.UTC), at(90)), HomeRules{}, true, never, never, cam, TakeEarly, odd},
+		{"13 months ago, a home date ahead", filmIn(now.AddDate(0, -13, 0), at(30)), HomeRules{}, true, never, never, cam, TakeEarly, odd},
+		{"40 years ago, no home date", filmIn(now.AddDate(-40, 0, 0), never), HomeRules{}, true, never, never, TakeRanked, TakeEarly, odd},
+		{"no date at all", filmIn(never, never), HomeRules{Mode: config.ModeImmediate}, false, never, never, cam, TakeNever, TakeNever},
+		{"no date at all, seen", filmIn(never, never), HomeRules{Seen: true}, true, never, never, cam, TakeNever, TakeNever},
+		{"only a home date, ahead", filmIn(never, at(10)), HomeRules{}, false, at(10), at(10), cam, TakeEarly, odd},
+		{"only a home date, passed", filmIn(never, at(-10)), HomeRules{}, true, never, never, TakeRanked, TakeEarly, odd},
 		{"not in cinemas yet", filmIn(at(3), at(90)), HomeRules{Mode: config.ModeImmediate, Seen: true, Pinned: true}, false, at(3), never, cam, TakeNever, TakeNever},
 		{"mode immediate", filmIn(at(-10), at(30)), HomeRules{Mode: config.ModeImmediate}, true, at(30), at(30), cam, web, odd},
 		{"mode playable", filmIn(at(-10), at(30)), HomeRules{Mode: config.ModePlayable}, false, at(30), at(30), cam, web, odd},
-		{"seen", filmIn(at(-10), at(30)), HomeRules{Seen: true}, true, at(30), at(30), cam, web, odd},
+		{"seen, no home date", filmIn(at(-45), never), HomeRules{Seen: true}, true, at(75), never, cam, web, odd},
+		{"seen long before the home date", filmIn(at(-45), at(30)), HomeRules{Seen: true}, false, at(30), at(30), cam, web, odd},
+		{"seen shortly before it", filmIn(at(-45), at(10)), HomeRules{Seen: true}, true, at(10), at(10), cam, TakeEarly, odd},
 		{"pinned", filmIn(at(-10), never), HomeRules{Pinned: true}, true, at(110), never, cam, web, odd},
 		{"the owner's own title", manual, HomeRules{}, true, never, never, TakeRanked, web, odd},
 		{"a local film", local, HomeRules{}, true, never, never, TakeRanked, web, odd},
@@ -107,33 +115,6 @@ func TestTakesByPostingDate(t *testing.T) {
 	old = filmIn(now.AddDate(-5, -2, 0), now.AddDate(-5, 2, 0))
 	if SearchFrom(&old, HomeRules{}, now).Takes(r) != TakeRanked {
 		t.Error("one posted in cinema days is believed since the film is old")
-	}
-}
-
-// What a person asked for lasts until a look has had its answer.
-func TestPressed(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		job  keep.Job
-		want bool
-	}{
-		{"keep", keep.Job{Kind: keep.JobAdd}, false},
-		{"put back", keep.Job{Kind: keep.JobPutBack}, false},
-		{"asked", keep.Job{Kind: keep.JobRetry}, true},
-		{"a source did not answer", keep.Job{Kind: keep.JobRetry, Outcome: keep.JobWaiting}, true},
-		{"behind a Play", keep.Job{Kind: keep.JobRetry, Outcome: keep.JobWaiting, Reason: keep.ReasonWaitingForSlot}, true},
-		{"an account cannot be read", keep.Job{Kind: keep.JobRetry, Outcome: keep.JobWaiting, Reason: keep.ReasonAccountUnreadable}, true},
-		{"downloading", keep.Job{Kind: keep.JobRetry, Outcome: keep.JobDownloading}, true},
-		{"nothing found", keep.Job{Kind: keep.JobRetry, Outcome: keep.JobNoRelease}, false},
-		{"adds off", keep.Job{Kind: keep.JobRetry, Outcome: keep.JobAddsOff}, false},
-		{"all tried", keep.Job{Kind: keep.JobRetry, Outcome: keep.JobExhausted}, false},
-		{"waits for the film", keep.Job{Kind: keep.JobRetry, Outcome: keep.JobUnreleased}, false},
-		{"found, not added", keep.Job{Kind: keep.JobRetry, Outcome: keep.JobWaiting, Reason: keep.ReasonAwaitingAdd}, false},
-		{"unverified", keep.Job{Kind: keep.JobRetry, Outcome: keep.JobWaiting, Reason: keep.ReasonUnverified}, false},
-	} {
-		if got := pressed(tc.job); got != tc.want {
-			t.Errorf("%s: %v", tc.name, got)
-		}
 	}
 }
 
@@ -199,22 +180,15 @@ func TestFilmWaitsForItsHomeRelease(t *testing.T) {
 			}
 		}
 	})
-	t.Run("asked for", func(t *testing.T) {
-		s, j, searches := cinemaFilm(t, keep.JobRetry)
-		if r := s.NewPass().Run(ctx, j); r.Verdict != runner.AwaitingAdd || *searches != 1 {
-			t.Fatal(r, *searches)
-		}
-		j.Outcome = keep.JobNoRelease
-		waits(t, s.NewPass().Run(ctx, j))
-		if *searches != 1 {
-			t.Fatal("searched again by itself")
-		}
-	})
 	t.Run("rules unknown", func(t *testing.T) {
 		s, j, searches := cinemaFilm(t, keep.JobAdd)
 		s.Home = func(context.Context, *core.Title) (HomeRules, error) { return HomeRules{}, core.ErrSourceUnavailable }
 		if r := s.NewPass().Run(ctx, j); r.Verdict != runner.Retry || r.Err == nil || *searches != 0 {
 			t.Fatal(r)
+		}
+		j.Kind = keep.JobRetry // a person does not wait for them
+		if r := s.NewPass().Run(ctx, j); r.Verdict != runner.AwaitingAdd || *searches != 1 {
+			t.Fatal(r, *searches)
 		}
 	})
 }
@@ -239,17 +213,186 @@ func TestNoCinemaRecordingByItself(t *testing.T) {
 	}
 }
 
-// An add that is open goes on: the film does not wait for its home release.
+// A cinema recording that an account has is bound only for a person who asked.
+func TestHeldCinemaRecording(t *testing.T) {
+	for kind, want := range map[keep.JobKind]runner.Verdict{keep.JobAdd: runner.Unreleased, keep.JobRetry: runner.Matched} {
+		s, j, _ := cinemaFilm(t, kind)
+		s.Stored = func(context.Context, *core.Title, string) ([]core.Release, error) { return filmRows()[:1], nil }
+		a := s.Inventories(t.Context())[0]
+		a.Items = map[string][]debrid.KeepItem{rankedHash(0): {{ID: "item", State: debrid.ObservedFinished}}}
+		a.Files = func(context.Context, string, string) ([]debrid.KeepFile, error) {
+			return []debrid.KeepFile{file("Paper.Harbour.mkv")}, nil
+		}
+		s.Inventories = func(context.Context) []debrid.KeepInventory { return []debrid.KeepInventory{a} }
+		r := s.NewPass().Run(t.Context(), j)
+		if r.Release != nil {
+			r.Release()
+		}
+		if r.Verdict != want {
+			t.Errorf("%s: %+v", kind, r)
+		}
+	}
+}
+
+// filmRun is a cinemaFilm whose job the real runner takes and writes, with a
+// clock of its own. Every look is a runner of its own, as after a restart.
+type filmRun struct {
+	Sources
+	*testing.T
+	now      time.Time
+	key      core.RatingKey
+	searches *int
+	sent     []string
+	answer   func(debrid.KeepAdd) (debrid.KeepReceipt, error)
+}
+
+func newFilmRun(t *testing.T) *filmRun {
+	s, j, searches := cinemaFilm(t, keep.JobAdd)
+	w := &filmRun{Sources: s, T: t, now: executionTime, key: j.TitleKey, searches: searches}
+	w.Store.SetDatabaseClock(func(context.Context) (time.Time, error) { return w.now, nil })
+	j.Status, j.LeaseUntil = keep.JobQueued, time.Time{}
+	must(w.Store.UpdateJob(t.Context(), j))
+	must(dbOf(w.Store).ExecContext(t.Context(), `UPDATE keep_jobs SET status='cancelled',due_at=NULL WHERE title_key=?`, int64(episode.Key)))
+	w.Offered = func(_ context.Context, _ *core.Title, _ string, r core.Release) ([]core.Release, error) {
+		return []core.Release{r}, nil
+	}
+	w.Add = func(ctx context.Context, id string, q debrid.KeepAdd) (debrid.KeepReceipt, error) {
+		r, err := w.answer(q)
+		if r.Outcome != debrid.KeepUnsent {
+			check(t, authorize(ctx, id, q))
+		}
+		w.sent = append(w.sent, q.Release.ID)
+		return r, err
+	}
+	return w
+}
+
+func (w *filmRun) job() keep.Job {
+	w.Helper()
+	k := must(w.Store.Find(w.Context(), w.key, keep.ScopeTitle, keep.AutoSlot))
+	jobs := must(w.Store.Jobs(w.Context(), k.ID))
+	return jobs[len(jobs)-1]
+}
+
+func (w *filmRun) search() {
+	w.Helper()
+	must(keep.Service{Store: w.Store}.Act(w.Context(), keep.Principal{ID: 1, Owner: true}, w.key, keep.ActionSearch))
+}
+
+// look lets the time pass and the runner take the job until it waits.
+func (w *filmRun) look(after time.Duration) keep.Job {
+	w.Helper()
+	w.now = w.now.Add(after)
+	before := w.job()
+	ctx, stop := context.WithTimeout(w.Context(), time.Minute)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		c := cluster.NewSolo(cluster.Local{Roles: config.NodeRoles{config.RoleServer}, Identity: cluster.Identity{NodeID: "node"}}, nil)
+		runner.Runner{Store: w.Store, Enabled: func() bool { return true }, Cluster: c, NewPass: w.LeaderPass}.Run(ctx)
+	}()
+	defer func() { stop(); <-done }()
+	for ; ctx.Err() == nil; time.Sleep(5 * time.Millisecond) {
+		if j := w.job(); j.Revision > before.Revision && (j.Status == keep.JobParked && j.WaitUntil.After(w.now) || j.Status == keep.JobDone || j.Status == keep.JobFailed) {
+			return j
+		}
+	}
+	w.Fatalf("the job did not come to wait: %+v", w.job())
+	return keep.Job{}
+}
+
+// A person's Search is one search. A full account, a restart and a refusal go on
+// with what it found; then the film waits, until it is out at home.
+func TestSearchOfFilmIsOneSearch(t *testing.T) {
+	w := newFilmRun(t)
+	if j := w.look(0); j.Outcome != keep.JobUnreleased || *w.searches != 0 {
+		t.Fatalf("kept: %+v", j)
+	}
+	w.search()
+	w.answer = func(debrid.KeepAdd) (debrid.KeepReceipt, error) {
+		return debrid.KeepReceipt{Sent: true, Outcome: debrid.KeepRejected}, core.ErrDownloadLimit
+	}
+	full := func(j keep.Job, adds int) {
+		t.Helper()
+		found, ok := j.Answer()
+		if j.Status != keep.JobParked || j.Adds != adds || *w.searches != 1 || !ok || len(found) != 2 || found[0].Release != "r000" || found[1].Release != "r001" {
+			t.Fatalf("%+v, %d searches, sent %v", j, *w.searches, w.sent)
+		}
+	}
+	full(w.look(time.Minute), 1)
+	full(w.look(7*time.Hour), 2)
+	w.sent = nil
+	w.answer = func(debrid.KeepAdd) (debrid.KeepReceipt, error) {
+		return debrid.KeepReceipt{Outcome: debrid.KeepUnsent}, debrid.ErrBlockedHash
+	}
+	j := w.look(7 * time.Hour)
+	if _, ok := j.Answer(); !ok || j.Outcome != keep.JobUnreleased || !slices.Equal(w.sent, []string{"r000", "r001"}) || *w.searches != 1 {
+		t.Fatalf("refused: %+v, sent %v, %d searches", j, w.sent, *w.searches)
+	}
+	if j = w.look(8 * day); j.Outcome != keep.JobUnreleased || *w.searches != 1 {
+		t.Fatalf("a week later: %+v, %d searches", j, *w.searches)
+	}
+	if w.look(30 * day); *w.searches != 2 {
+		t.Fatalf("out at home: %d searches", *w.searches)
+	}
+}
+
+// A search that no source answered leaves the person's request as it is.
+func TestUnansweredSearchOfFilm(t *testing.T) {
+	w := newFilmRun(t)
+	w.look(0)
+	w.search()
+	w.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
+		*w.searches++
+		return nil, core.ErrSourceUnavailable
+	}
+	for i, after := range []time.Duration{time.Minute, day} {
+		j := w.look(after)
+		if _, ok := j.Answer(); ok || j.Outcome != keep.JobWaiting || *w.searches != i+1 {
+			t.Fatalf("%+v, %d searches", j, *w.searches)
+		}
+	}
+	w.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { *w.searches++; return nil, nil }
+	if j := w.look(day); j.Outcome != keep.JobNoRelease {
+		t.Fatalf("nothing found: %+v", j)
+	}
+	if j := w.look(7 * time.Hour); j.Outcome != keep.JobUnreleased || *w.searches != 3 {
+		t.Fatalf("after it: %+v, %d searches", j, *w.searches)
+	}
+}
+
+// An add begun while films were searched at once is followed without a search
+// when they are not any more.
 func TestOpenAddOfFilmGoesOn(t *testing.T) {
-	s, j, _ := cinemaFilm(t, keep.JobRetry)
-	s.Add = func(ctx context.Context, id string, q debrid.KeepAdd) (debrid.KeepReceipt, error) {
-		check(t, authorize(ctx, id, q))
+	w := newFilmRun(t)
+	mode := config.ModeImmediate
+	w.Home = func(context.Context, *core.Title) (HomeRules, error) { return HomeRules{Mode: mode}, nil }
+	w.answer = func(debrid.KeepAdd) (debrid.KeepReceipt, error) {
 		return debrid.KeepReceipt{Outcome: debrid.KeepPending, Sent: true, ItemID: "item", ClaimID: "claim", Origin: "created", Proof: "strong"}, nil
 	}
-	r := s.NewPass().Run(t.Context(), j)
-	j = settle(t, s, j, r)
-	j.Kind = keep.JobAdd // as after a Keep press that took the job
-	if r := s.NewPass().Run(t.Context(), leaseJob(t, s, j)); r.Verdict == runner.Unreleased {
-		t.Fatalf("got %+v", r)
+	if j := w.look(0); j.Outcome != keep.JobDownloading || !slices.Equal(w.sent, []string{"r001"}) || *w.searches != 1 {
+		t.Fatalf("%+v, sent %v", j, w.sent)
+	}
+	mode = config.ModeDigital
+	a := w.Inventories(t.Context())[0]
+	a.Files = func(context.Context, string, string) ([]debrid.KeepFile, error) {
+		return nil, debrid.ErrFilesIncomplete
+	}
+	w.Inventories = func(context.Context) []debrid.KeepInventory { return []debrid.KeepInventory{a} }
+	r := w.NewPass().Run(t.Context(), leaseJob(t, w.Sources, w.job()))
+	if r.Verdict != runner.Downloading || r.Err != nil || *w.searches != 1 || len(w.sent) != 1 {
+		t.Fatalf("%+v, %d searches", r, *w.searches)
+	}
+}
+
+// A film without any date is looked at every week, and searched for nobody.
+func TestFilmWithoutDates(t *testing.T) {
+	w := newFilmRun(t)
+	film := filmIn(time.Time{}, time.Time{})
+	w.Title = func(context.Context, core.RatingKey) (*core.Title, error) { return &film, nil }
+	for _, after := range []time.Duration{0, 8 * day} {
+		if j := w.look(after); j.Outcome != keep.JobUnreleased || j.Park != "" || !j.WaitUntil.Equal(w.now.Add(7*day)) || *w.searches != 0 {
+			t.Fatalf("%+v", j)
+		}
 	}
 }
