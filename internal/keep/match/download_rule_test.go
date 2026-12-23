@@ -152,12 +152,12 @@ func TestDownloadRuleOverAJob(t *testing.T) {
 				t.Fatalf("sent %d, bound %q, removed %v, stop %q; job %+v, open %+v", sends, bound, account.removed, o.j.SelectionStop, o.j, o.open(t))
 			}
 			if tc.stop == debrid.KeepStopTrial && tc.sends == 0 {
-				if len(account.sends) != 0 || !o.j.WaitUntil.After(o.now) {
+				if len(account.sends) != 0 || !o.j.WaitUntil.After(o.now()) {
 					t.Fatalf("sent %v, job %+v; want a wait with an end", account.sends, o.j)
 				}
 				// Either setting ends the wait.
 				o.s.Download = func() bool { return true }
-				o.now = o.j.WaitUntil
+				o.setNow(o.j.WaitUntil)
 				o.drive(t, time.Hour)
 				if o.j.Status != keep.JobDone || o.j.SelectionStop != "" {
 					t.Fatalf("job %+v", o.j)

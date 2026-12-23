@@ -55,7 +55,7 @@ func TestOneFileList(t *testing.T) {
 			t.Run(tc.name+", "+at, func(t *testing.T) {
 				account := &ownAccount{answer: "normal"}
 				var o *ownRun
-				torbox := &tbItems{now: func() time.Time { return o.now }}
+				torbox := &tbItems{now: func() time.Time { return o.now() }}
 				if at == "TorBox" {
 					o = newOwnRunOn(t, account, torbox, 2)
 					o.kind, torbox.files = config.DebridTorBox, account.files
@@ -220,9 +220,9 @@ func TestUnlistedItemEnds(t *testing.T) {
 					t.Parallel()
 					account := &ownAccount{answer: "normal"}
 					var o *ownRun
-					items := &tbItems{now: func() time.Time { return o.now }, readyAt: executionTime.Add(tc.ready)}
+					items := &tbItems{now: func() time.Time { return o.now() }, readyAt: executionTime.Add(tc.ready)}
 					items.failing = func() bool {
-						at := o.now.Sub(executionTime)
+						at := o.now().Sub(executionTime)
 						return at >= tc.failing[0] && at < tc.failing[1]
 					}
 					if rd {
@@ -258,7 +258,7 @@ func TestUnlistedItemEnds(t *testing.T) {
 								return false
 							}
 							if o.due(t).After(end) {
-								o.now = end
+								o.setNow(end)
 								return true
 							}
 						}
@@ -273,13 +273,13 @@ func TestUnlistedItemEnds(t *testing.T) {
 					}
 					if tc.ends > 0 {
 						if !run(tc.ends) {
-							t.Fatalf("over after %v: %+v", o.now.Sub(executionTime), o.j)
+							t.Fatalf("over after %v: %+v", o.now().Sub(executionTime), o.j)
 						}
 						if tc.listed > 0 {
 							items.nextAt = executionTime.Add(tc.listed + 10*time.Hour)
 						}
 						if run(tc.ends + time.Hour) {
-							t.Fatalf("still open after %v: %+v", o.now.Sub(executionTime), o.j)
+							t.Fatalf("still open after %v: %+v", o.now().Sub(executionTime), o.j)
 						}
 						if !keep.Spent(o.j.Attempts, "r000", rankedHash(0)) {
 							t.Fatalf("not spent: %+v", o.j)
@@ -288,7 +288,7 @@ func TestUnlistedItemEnds(t *testing.T) {
 						if tc.moving && !picked {
 							// Its files are not known to be missing: it holds the title.
 							items.moving = true
-							for end := o.now.Add(5 * time.Hour); !o.due(t).After(end); {
+							for end := o.now().Add(5 * time.Hour); !o.due(t).After(end); {
 								o.advance(t)
 							}
 							if len(sent()) != 1 {
@@ -302,7 +302,7 @@ func TestUnlistedItemEnds(t *testing.T) {
 							}
 						}
 					} else if !run(tc.listed) {
-						t.Fatalf("over after %v: %+v", o.now.Sub(executionTime), o.j)
+						t.Fatalf("over after %v: %+v", o.now().Sub(executionTime), o.j)
 					}
 					if tc.listed > 0 {
 						account.files[rankedHash(0)] = files
@@ -332,7 +332,7 @@ func unlistedRun(t *testing.T, releases int) (*ownRun, *tbItems) {
 	t.Helper()
 	account := &ownAccount{answer: "normal"}
 	var o *ownRun
-	items := &tbItems{now: func() time.Time { return o.now }}
+	items := &tbItems{now: func() time.Time { return o.now() }}
 	o = newOwnRunOn(t, account, items, releases)
 	o.kind, items.files = config.DebridTorBox, account.files
 	o.restart(t)
@@ -380,7 +380,7 @@ func TestUnlistedItemOfLostAnswer(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			account := &ownAccount{answer: "normal"}
 			var o *ownRun
-			items := &tbItems{now: func() time.Time { return o.now }}
+			items := &tbItems{now: func() time.Time { return o.now() }}
 			o = newOwnRunOn(t, account, items, 2)
 			o.kind, items.files = config.DebridTorBox, account.files
 			o.restart(t)
@@ -425,7 +425,7 @@ func TestUnlistedItemEndsStop(t *testing.T) {
 	for o.open(t)[0].State != keep.DispatchUnlisted {
 		o.advance(t)
 	}
-	if o.j.SelectionStop != "" || o.j.Park != "" || o.j.WaitUntil.Sub(o.now) > time.Hour {
+	if o.j.SelectionStop != "" || o.j.Park != "" || o.j.WaitUntil.Sub(o.now()) > time.Hour {
 		t.Fatalf("still stopped: %+v", o.j)
 	}
 }
@@ -453,7 +453,7 @@ func TestUnlistedItemFromBefore(t *testing.T) {
 		// start is a job whose first release is item 77, before its first run.
 		start := func(t *testing.T, releases, held int) (o *ownRun, items *tbItems, sent func() []string, list func()) {
 			account := &ownAccount{answer: "normal"}
-			items = &tbItems{now: func() time.Time { return o.now }}
+			items = &tbItems{now: func() time.Time { return o.now() }}
 			zipped := true
 			var transport http.RoundTripper = items
 			switch tc.kind {
@@ -531,8 +531,8 @@ func TestUnlistedItemFromBefore(t *testing.T) {
 			if !slices.Equal(sent(), []string{rankedHash(1)}) || items.removed != 0 {
 				t.Fatalf("sent %v, removed %d", sent(), items.removed)
 			}
-			if o.now.Sub(executionTime) > time.Hour {
-				t.Fatalf("only after %v", o.now.Sub(executionTime))
+			if o.now().Sub(executionTime) > time.Hour {
+				t.Fatalf("only after %v", o.now().Sub(executionTime))
 			}
 		})
 		t.Run(tc.name+", no other release, listed on the fourth day", func(t *testing.T) {
@@ -560,7 +560,7 @@ func TestUnlistedItemFromBefore(t *testing.T) {
 	t.Run("answers that failed", func(t *testing.T) {
 		account := &ownAccount{answer: "normal"}
 		var o *ownRun
-		items := &tbItems{now: func() time.Time { return o.now }, hashes: []string{rankedHash(0)}, failing: func() bool { return true }}
+		items := &tbItems{now: func() time.Time { return o.now() }, hashes: []string{rankedHash(0)}, failing: func() bool { return true }}
 		o = newOwnRunOn(t, account, items, 2)
 		o.kind, items.files = config.DebridTorBox, account.files
 		o.restart(t)

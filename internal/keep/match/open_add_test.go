@@ -346,7 +346,7 @@ func (o *ownRun) runFirst(t *testing.T, until time.Duration) bool {
 			return false
 		}
 		if o.due(t).After(end) {
-			o.now = end
+			o.setNow(end)
 			return true
 		}
 	}
@@ -435,18 +435,18 @@ func TestEveryOpenAddEnds(t *testing.T) {
 					}
 					if tc.at != nil {
 						if !o.runFirst(t, tc.after) {
-							t.Fatalf("over after %v: %+v", o.now.Sub(executionTime), o.j)
+							t.Fatalf("over after %v: %+v", o.now().Sub(executionTime), o.j)
 						}
 						tc.at(&a)
 					}
 					if tc.open > tc.after && !o.runFirst(t, tc.open) {
-						t.Fatalf("over after %v: %+v", o.now.Sub(executionTime), o.j)
+						t.Fatalf("over after %v: %+v", o.now().Sub(executionTime), o.j)
 					}
 					if open := o.open(t); a.lost && (len(open) != 1 || open[0].Downloading(o.j.ID)) {
 						t.Fatalf("nothing of the add is known: %+v", open)
 					}
 					if o.runFirst(t, tc.over) {
-						t.Fatalf("still open after %v, busy: %v; %d whole readings: %+v", o.now.Sub(executionTime), errors.Is(o.retry(t), keep.ErrBusy), a.readings, o.open(t))
+						t.Fatalf("still open after %v, busy: %v; %d whole readings: %+v", o.now().Sub(executionTime), errors.Is(o.retry(t), keep.ErrBusy), a.readings, o.open(t))
 					}
 					if a.readings > 16 {
 						t.Errorf("%d whole readings of the account", a.readings)
@@ -490,7 +490,7 @@ func TestOnlyALateReadingEndsAnAdd(t *testing.T) {
 				o := newOpenRun(t, a, 2, picked)
 				o.step(t, false)
 				claimed(t, o.svc, o.open(t)[0])
-				at := func(hour int) { o.now = executionTime.Add(time.Duration(hour) * time.Hour) }
+				at := func(hour int) { o.setNow(executionTime.Add(time.Duration(hour) * time.Hour)) }
 				if !o.runFirst(t, 17*time.Hour) {
 					t.Fatalf("over: %+v", o.j)
 				}
@@ -536,7 +536,7 @@ func TestARefusedListEndsNoAdd(t *testing.T) {
 				o := newOpenRun(t, a, 2, picked)
 				o.step(t, false)
 				if !o.runFirst(t, 60*time.Hour) || keep.Spent(o.j.Attempts, "r000", rankedHash(0)) {
-					t.Fatalf("given up after %v: %+v", o.now.Sub(executionTime), o.j)
+					t.Fatalf("given up after %v: %+v", o.now().Sub(executionTime), o.j)
 				}
 				a.unlisted = 0
 				o.drive(t, 12*time.Hour)
@@ -593,7 +593,7 @@ func TestDuplicateBindsTheItem(t *testing.T) {
 					}
 					a.hidden = false
 					if state == "moving" {
-						for end := o.now.Add(time.Hour); o.j.Outcome != keep.JobDownloading && !o.due(t).After(end); {
+						for end := o.now().Add(time.Hour); o.j.Outcome != keep.JobDownloading && !o.due(t).After(end); {
 							o.advance(t)
 						}
 						if o.j.Outcome != keep.JobDownloading || o.boundItem(t) != "" {
@@ -633,10 +633,10 @@ func TestRefusedLoginIsUnreadable(t *testing.T) {
 					for range 5 {
 						sent := len(a.asked)
 						o.step(t, false)
-						if n := len(a.asked) - sent; n > 1 || n > 0 && (!adds || !last.IsZero() && o.now.Sub(last) < 15*time.Minute) {
-							t.Fatalf("asked %v at %v, before that at %v", a.asked, o.now, last)
+						if n := len(a.asked) - sent; n > 1 || n > 0 && (!adds || !last.IsZero() && o.now().Sub(last) < 15*time.Minute) {
+							t.Fatalf("asked %v at %v, before that at %v", a.asked, o.now(), last)
 						} else if n > 0 {
-							last = o.now
+							last = o.now()
 						}
 						if adds && last.IsZero() {
 							t.Fatal("no add was asked for")
@@ -648,10 +648,10 @@ func TestRefusedLoginIsUnreadable(t *testing.T) {
 						if picked {
 							want = keep.ReasonPicked
 						}
-						if wait := o.j.WaitUntil.Sub(o.now); keep.Spent(o.j.Attempts, "r000", rankedHash(0)) || o.j.Status != keep.JobParked || o.j.Outcome != keep.JobWaiting || o.j.Reason != want || o.j.SelectionStop != "" || wait <= 0 || wait > 30*time.Minute {
+						if wait := o.j.WaitUntil.Sub(o.now()); keep.Spent(o.j.Attempts, "r000", rankedHash(0)) || o.j.Status != keep.JobParked || o.j.Outcome != keep.JobWaiting || o.j.Reason != want || o.j.SelectionStop != "" || wait <= 0 || wait > 30*time.Minute {
 							t.Fatalf("waits %v: %+v", wait, o.j)
 						}
-						o.now = o.j.WaitUntil.Add(time.Millisecond)
+						o.setNow(o.j.WaitUntil.Add(time.Millisecond))
 					}
 					if keep.Spent(o.j.Attempts, "r000", rankedHash(0)) || o.j.Adds != 0 {
 						t.Fatalf("counted: %+v", o.j)
@@ -679,9 +679,9 @@ func TestChangedAccountEndsTheLoginPause(t *testing.T) {
 					o := newOpenRun(t, a, 1, picked)
 					a.refused, a.addsOnly = http.StatusUnauthorized, true
 					o.step(t, false)
-					o.now = o.j.WaitUntil.Add(time.Millisecond)
+					o.setNow(o.j.WaitUntil.Add(time.Millisecond))
 					o.step(t, false)
-					if wait := o.j.WaitUntil.Sub(o.now); len(a.asked) != 1 || wait < 10*time.Minute {
+					if wait := o.j.WaitUntil.Sub(o.now()); len(a.asked) != 1 || wait < 10*time.Minute {
 						t.Fatalf("not paused: asked %v, waits %v", a.asked, wait)
 					}
 					a.refused, a.asked, a.hashes = 0, nil, nil
@@ -696,8 +696,8 @@ func TestChangedAccountEndsTheLoginPause(t *testing.T) {
 					o.svc.UpdateConfig(config.Debrid{Providers: []config.DebridProvider{account}})
 					must(o.s.Store.WakeAddsOff(t.Context())) // as the runner does then
 					o.j = must(o.s.Store.Job(t.Context(), o.j.ID))
-					if due := o.j.WaitUntil; due.After(o.now) || o.j.RetryAt.After(o.now) {
-						t.Errorf("the title waits until %v", due.Sub(o.now))
+					if due := o.j.WaitUntil; due.After(o.now()) || o.j.RetryAt.After(o.now()) {
+						t.Errorf("the title waits until %v", due.Sub(o.now()))
 					}
 					o.step(t, false)
 					if len(a.asked) != 1 {

@@ -10,6 +10,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -93,8 +94,8 @@ type ownRun struct {
 	db      func() *debrid.Service
 	sql     *sql.DB
 	svc     *debrid.Service
-	now     time.Time
-	removal bool // uncached items of cached-only adds are removed
+	clock   atomic.Pointer[time.Time] // the service reads it in the background
+	removal bool                      // uncached items of cached-only adds are removed
 	key     string
 	kind    string // the account's provider
 	install string // the service's installation; the matcher's by default
@@ -105,6 +106,10 @@ type ownRun struct {
 	stops    []string
 }
 
+func (o *ownRun) now() time.Time { return *o.clock.Load() }
+
+func (o *ownRun) setNow(at time.Time) { o.clock.Store(&at) }
+
 func newOwnRun(t *testing.T, account *ownAccount, releases int) *ownRun {
 	t.Helper()
 	return newOwnRunOn(t, account, account, releases)
@@ -114,21 +119,22 @@ func newOwnRun(t *testing.T, account *ownAccount, releases int) *ownRun {
 func newOwnRunOn(t *testing.T, account *ownAccount, transport http.RoundTripper, releases int) *ownRun {
 	t.Helper()
 	s, j := execution(t)
-	o := &ownRun{s: s, j: j, account: account, now: executionTime, key: "test-key-123", kind: config.DebridRealDebrid, install: s.InstallID}
+	o := &ownRun{s: s, j: j, account: account, key: "test-key-123", kind: config.DebridRealDebrid, install: s.InstallID}
+	o.setNow(executionTime)
 	account.files = map[string][]string{}
 	for i := range releases {
 		account.files[rankedHash(i)] = []string{member}
 	}
 	o.s.Download = func() bool { return true }
 	o.s.StoredPrivate = func(_ context.Context, hash, _ string) (bool, error) { return o.private && hash == rankedHash(0), nil }
-	o.s.Store.SetDatabaseClock(func(context.Context) (time.Time, error) { return o.now, nil })
+	o.s.Store.SetDatabaseClock(func(context.Context) (time.Time, error) { return o.now(), nil })
 	o.s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return rankedRows(releases), nil }
 	stored, _ := testDBs.Load(o.s.Store)
 	db := stored.(*sql.DB) // one database, as a server has
 	o.sql = db
 	o.db = func() *debrid.Service {
 		svc := debrid.NewService(config.Debrid{RemoveUncached: o.removal, Providers: []config.DebridProvider{{ID: "one", Kind: o.kind, Enabled: true, APIKey: o.key}}},
-			debrid.Options{DB: db, InstallID: o.install, Now: func() time.Time { return o.now },
+			debrid.Options{DB: db, InstallID: o.install, Now: func() time.Time { return o.now() },
 				ProviderOptions: debrid.ProviderOptions{BaseURL: "https://provider.invalid", HTTPClient: &http.Client{Transport: transport}, ReadyPolls: 1, PollInterval: time.Millisecond}})
 		if err := svc.SetKeepAdds(true, o.kind); !errors.Is(err, debrid.ErrKeepUnmeasured) { // such an account takes no Keep adds
 			check(t, err)
@@ -176,7 +182,7 @@ func (o *ownRun) step(t *testing.T, crash bool) {
 			r.Release()
 		}
 		o.restart(t)
-		o.now = o.now.Add(time.Second)
+		o.setNow(o.now().Add(time.Second))
 		must(o.s.Store.Requeue(ctx, o.j.OwnerNode))
 		o.j = must(o.s.Store.Job(ctx, o.j.ID))
 		return
@@ -190,7 +196,7 @@ func (o *ownRun) step(t *testing.T, crash bool) {
 		if r.Publish != nil {
 			check(t, r.Publish(ctx, o.s.Store, o.j))
 		}
-		got := must(runner.Continuation(r)(o.j, keep.Settled{Current: true, Decision: keep.DispatchDecision{Action: keep.DispatchRelease}}, o.now))
+		got := must(runner.Continuation(r)(o.j, keep.Settled{Current: true, Decision: keep.DispatchDecision{Action: keep.DispatchRelease}}, o.now()))
 		got.OwnerNode = o.j.OwnerNode
 		o.j = must(o.s.Store.UpdateJob(ctx, got))
 	}
@@ -220,7 +226,7 @@ func (o *ownRun) next(t *testing.T) (due time.Time, read []keep.Dispatch) {
 	if o.j.RetryAt.After(due) {
 		due = o.j.RetryAt
 	}
-	if len(rows) > 0 && (!rows[0].ReadAt.After(due) || !rows[0].ReadAt.After(o.now) || o.j.Park != "") {
+	if len(rows) > 0 && (!rows[0].ReadAt.After(due) || !rows[0].ReadAt.After(o.now()) || o.j.Park != "") {
 		return rows[0].ReadAt, rows[:1]
 	}
 	return due, nil
@@ -235,17 +241,17 @@ func (o *ownRun) due(t *testing.T) time.Time {
 func (o *ownRun) advance(t *testing.T) {
 	t.Helper()
 	due, read := o.next(t)
-	if due.After(o.now) {
-		o.now = due
+	if due.After(o.now()) {
+		o.setNow(due)
 	}
-	o.now = o.now.Add(time.Millisecond)
+	o.setNow(o.now().Add(time.Millisecond))
 	if read != nil {
 		o.reconcile(t, read[0])
 	} else {
 		o.step(t, false)
 	}
 	// A selection is handed back to its job only when the job may take it.
-	stopped := o.j.SelectionStop != "" && (o.j.Park != "" || o.j.WaitUntil.After(o.now))
+	stopped := o.j.SelectionStop != "" && (o.j.Park != "" || o.j.WaitUntil.After(o.now()))
 	if rows := o.open(t); stopped && len(rows) > 0 && rows[0].State == keep.DispatchResumeReady {
 		t.Fatalf("stopped for %q until %v, and its selection was handed back", o.j.SelectionStop, o.j.WaitUntil.Sub(executionTime))
 	}
@@ -254,7 +260,7 @@ func (o *ownRun) advance(t *testing.T) {
 // drive goes on until the job is done, failed or passive, or for a while.
 func (o *ownRun) drive(t *testing.T, for_ time.Duration) {
 	t.Helper()
-	end := o.now.Add(for_)
+	end := o.now().Add(for_)
 	for range 400 {
 		if o.open(t); o.j.Status == keep.JobDone || o.j.Status == keep.JobFailed || o.due(t).After(end) {
 			return
@@ -358,7 +364,7 @@ func TestOwnItem(t *testing.T) {
 							switch {
 							case stuck && stranger == waiting:
 								// It says what it waits for, and tries again in time.
-								if o.j.Status != keep.JobParked || o.j.SelectionStop != keep.StopHeld || o.j.Park != "" || !o.j.WaitUntil.After(o.now) || o.j.WaitUntil.After(o.now.Add(24*time.Hour)) {
+								if o.j.Status != keep.JobParked || o.j.SelectionStop != keep.StopHeld || o.j.Park != "" || !o.j.WaitUntil.After(o.now()) || o.j.WaitUntil.After(o.now().Add(24*time.Hour)) {
 									t.Errorf("job %+v, want a stop with a time to try again", o.j)
 								}
 							case stranger == finished && (held || answer != "normal" || crash == "after the send"):

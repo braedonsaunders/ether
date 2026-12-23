@@ -124,7 +124,7 @@ func TestCachedOnlyTrial(t *testing.T) {
 							return add(ctx, id, q)
 						}
 					}
-					start := o.now
+					start := o.now()
 					o.step(t, tc.refuse == "restart")
 					downloads = then == "downloads on"
 					if tc.refuse == "denied" {
@@ -132,18 +132,18 @@ func TestCachedOnlyTrial(t *testing.T) {
 						if len(account.sends) != 1 || o.j.SelectionStop != keep.StopPermission {
 							t.Fatalf("sent %v, job %+v", account.sends, o.j)
 						}
-						o.now = start.Add(5 * day)
+						o.setNow(start.Add(5 * day))
 						must(keep.Service{Store: o.s.Store}.Act(ctx, keep.Principal{ID: 1, Role: admins.Role{Permissions: []string{"sources.manage"}}}, o.j.TitleKey, keep.ActionRetry))
 						o.j = must(o.s.Store.Job(ctx, o.j.ID))
 					}
-					for len(account.sends) == 1 && o.j.Status != keep.JobDone && o.j.Status != keep.JobFailed && o.now.Before(start.Add(6*day)) {
+					for len(account.sends) == 1 && o.j.Status != keep.JobDone && o.j.Status != keep.JobFailed && o.now().Before(start.Add(6*day)) {
 						o.advance(t)
 					}
-					if tc.refuse == "throttled" && o.now.Before(start.Add(5*time.Minute)) {
-						t.Errorf("went on at %v, before the account allowed it", o.now.Sub(start))
+					if tc.refuse == "throttled" && o.now().Before(start.Add(5*time.Minute)) {
+						t.Errorf("went on at %v, before the account allowed it", o.now().Sub(start))
 					}
-					if tc.refuse != "denied" && o.now.After(start.Add(time.Hour)) {
-						t.Errorf("went on only at %v", o.now.Sub(start))
+					if tc.refuse != "denied" && o.now().After(start.Add(time.Hour)) {
+						t.Errorf("went on only at %v", o.now().Sub(start))
 					}
 					o.drive(t, 4*time.Hour)
 
@@ -229,7 +229,7 @@ func TestHeldAnswerOutlivesACrash(t *testing.T) {
 	account := &ownAccount{answer: "held", stranger: "waiting_files_selection"}
 	o := newOwnRun(t, account, 1)
 	o.step(t, false)
-	if until := keep.HeldUntil(o.j.Attempts, "r000", rankedHash(0), o.now); !until.Equal(executionTime.Add(keep.HeldFor)) {
+	if until := keep.HeldUntil(o.j.Attempts, "r000", rankedHash(0), o.now()); !until.Equal(executionTime.Add(keep.HeldFor)) {
 		t.Fatalf("passed over until %v: %+v", until, o.j)
 	}
 	must(o.sql.ExecContext(t.Context(), `DELETE FROM debrid_keep_admission`))
@@ -354,7 +354,7 @@ func TestSelectionWaitHasAnEnd(t *testing.T) {
 								return false
 							}
 							if o.due(t).After(end) {
-								o.now = end
+								o.setNow(end)
 								return true
 							}
 						}
@@ -362,11 +362,11 @@ func TestSelectionWaitHasAnEnd(t *testing.T) {
 					bound, on := "77", back != 0
 					if back != 0 && back < day {
 						if !run(back) {
-							t.Fatalf("over after %v: %+v", o.now.Sub(executionTime), o.j)
+							t.Fatalf("over after %v: %+v", o.now().Sub(executionTime), o.j)
 						}
 					} else {
 						if !run(day - time.Minute) {
-							t.Fatalf("over after %v: %+v", o.now.Sub(executionTime), o.j)
+							t.Fatalf("over after %v: %+v", o.now().Sub(executionTime), o.j)
 						}
 						if open := run(day + time.Hour); open != (tc.stop == "") {
 							t.Fatalf("a day after the send the add is open: %v, job %+v", open, o.j)
@@ -381,7 +381,7 @@ func TestSelectionWaitHasAnEnd(t *testing.T) {
 						t.Errorf("stopped for %q, want %q", stops, tc.stop)
 					}
 					if on {
-						o.now = executionTime.Add(max(back, o.now.Sub(executionTime)))
+						o.setNow(executionTime.Add(max(back, o.now().Sub(executionTime))))
 						tc.on(t, o, account)
 					}
 					if picked && bound == "78" {
@@ -444,13 +444,13 @@ func TestLateSelectionHasOneTurn(t *testing.T) {
 					o.j.Reason, o.j.ResumeRelease = keep.ReasonPicked, pickOf(rankedRows(1)[0]).encode()
 				}
 				o.step(t, false)
-				o.now = executionTime.Add(48 * time.Hour)
-				for end := o.now.Add(late); ; o.now = o.now.Add(time.Hour) {
+				o.setNow(executionTime.Add(48 * time.Hour))
+				for end := o.now().Add(late); ; o.setNow(o.now().Add(time.Hour)) {
 					if rows := o.open(t); len(rows) > 0 {
 						o.reconcile(t, rows[0])
 					}
 					o.restart(t)
-					if !o.now.Before(end) {
+					if !o.now().Before(end) {
 						break
 					}
 				}
@@ -493,8 +493,8 @@ func TestStopsNoReadingDisproves(t *testing.T) {
 			for o.due(t).Before(executionTime.Add(25*time.Hour)) && len(o.open(t)) > 0 {
 				o.advance(t)
 			}
-			if !keep.Spent(o.j.Attempts, "r000", rankedHash(0)) || o.now.Before(executionTime.Add(24*time.Hour)) || len(account.asked) != 1 {
-				t.Fatalf("at %v: asked %v, job %+v", o.now.Sub(executionTime), account.asked, o.j)
+			if !keep.Spent(o.j.Attempts, "r000", rankedHash(0)) || o.now().Before(executionTime.Add(24*time.Hour)) || len(account.asked) != 1 {
+				t.Fatalf("at %v: asked %v, job %+v", o.now().Sub(executionTime), account.asked, o.j)
 			}
 			o.drive(t, time.Hour)
 			if o.j.Status != keep.JobDone || len(account.sends) != 2 {

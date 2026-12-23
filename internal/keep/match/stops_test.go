@@ -167,7 +167,7 @@ func TestSelectionStopEnds(t *testing.T) {
 					ctx := t.Context()
 					account := &stopAccount{ownAccount: ownAccount{answer: "normal"}, answers: tc.answers}
 					o := newOwnRunOn(t, &account.ownAccount, account, 2)
-					account.now = func() time.Time { return o.now }
+					account.now = func() time.Time { return o.now() }
 					if tc.files != nil {
 						account.files[rankedHash(0)] = tc.files
 					}
@@ -180,7 +180,7 @@ func TestSelectionStopEnds(t *testing.T) {
 					if tc.valid != 0 {
 						resume := o.s.ResumeSelection
 						o.s.ResumeSelection = func(ctx context.Context, id string, q debrid.KeepResume) error {
-							if o.now.Before(executionTime.Add(tc.valid)) {
+							if o.now().Before(executionTime.Add(tc.valid)) {
 								return debrid.ErrKeepInvalid
 							}
 							return resume(ctx, id, q)
@@ -204,7 +204,7 @@ func TestSelectionStopEnds(t *testing.T) {
 					run := func(until time.Duration) {
 						for end := executionTime.Add(until); first(); sawStop() {
 							if next := o.due(t); next.After(end) {
-								o.now = end
+								o.setNow(end)
 								return
 							}
 							at, read := o.next(t)
@@ -215,8 +215,8 @@ func TestSelectionStopEnds(t *testing.T) {
 							}
 							if crash == "before the end is stored" && read == nil && account.asked == last && (len(open) == 0 || open[0].State == keep.DispatchResumeReady) {
 								crash, lost = "", true
-								if at.After(o.now) {
-									o.now = at
+								if at.After(o.now()) {
+									o.setNow(at)
 								}
 								o.step(t, true)
 								continue
@@ -231,10 +231,10 @@ func TestSelectionStopEnds(t *testing.T) {
 					}
 					run(tc.before)
 					if !first() && tc.before > 0 {
-						t.Fatalf("over at %v: job %s %s, attempts %+v", o.now.Sub(executionTime), o.j.Status, o.j.Outcome, o.j.Attempts)
+						t.Fatalf("over at %v: job %s %s, attempts %+v", o.now().Sub(executionTime), o.j.Status, o.j.Outcome, o.j.Attempts)
 					}
 					for n := 0; tc.act != "" && (n == 0 || n == 1 && tc.again); n++ {
-						o.now = executionTime.Add(tc.at + time.Duration(n)*day)
+						o.setNow(executionTime.Add(tc.at + time.Duration(n)*day))
 						switch tc.act {
 						case "credentials":
 							o.key = "other-key-456"
@@ -261,7 +261,7 @@ func TestSelectionStopEnds(t *testing.T) {
 						}
 						run(by)
 						if first() {
-							t.Fatalf("still waiting at %v: job %s %s %q until %v, open %+v", o.now.Sub(executionTime), o.j.Status, o.j.Outcome, o.j.SelectionStop, o.j.WaitUntil.Sub(executionTime), o.open(t))
+							t.Fatalf("still waiting at %v: job %s %s %q until %v, open %+v", o.now().Sub(executionTime), o.j.Status, o.j.Outcome, o.j.SelectionStop, o.j.WaitUntil.Sub(executionTime), o.open(t))
 						}
 					}
 					if tc.before > 0 && !slices.Contains(stops, tc.stop) || lost != want {
