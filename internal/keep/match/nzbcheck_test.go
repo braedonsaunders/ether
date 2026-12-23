@@ -116,9 +116,10 @@ func TestCheckNZB(t *testing.T) {
 	if got := run("the others are there", c, [2]core.CopyResult{missing, missing}, ok, keep.NZBGone, true, few...); len(got.Missing) != 0 {
 		t.Fatal(got.Missing)
 	}
-	if got := run("the others are missing too", c, [2]core.CopyResult{missing, missing}, missing, keep.NZBTroubled, true, few...); len(got.Missing) != 5 {
-		t.Fatal(got.Missing)
+	if got := run("the others are missing too", c, [2]core.CopyResult{missing, missing}, missing, keep.NZBTroubled, true, few...); len(got.Missing) != 0 {
+		t.Fatal(got.Missing, "are asked for sooner because of the providers")
 	}
+	run("the others cannot be proven", c, [2]core.CopyResult{missing, missing}, denied, keep.NZBGone, true, append(slices.Clone(few), "o1 few", "o0 few")...)
 	run("nobody answers for the others", c, [2]core.CopyResult{missing, missing}, silent, keep.NZBTroubled, true, few...)
 
 	// The second time it is asked for in full at once, and that makes the loss: the

@@ -16,7 +16,7 @@ import (
 // NZBAsk says how to look at a file of a kept NZB (stream.MemberCheck).
 type NZBAsk struct {
 	Member vault.Member
-	// Whole asks each provider for every article, Few asks for three. Without
+	// Whole asks each provider for every article, Few each for three. Without
 	// either it is the sample that a play begins with, moved on by Round.
 	Whole, Few bool
 	Round      int
@@ -168,15 +168,21 @@ func (s Sources) lookAtNZB(ctx context.Context, c keep.NZBCheck, set string) (r 
 }
 
 // control tells whether it is this post that lacks an article, or the providers
-// that have trouble: it asks for a few articles of other posts that were there the
-// last time. Without any the post is taken at its word.
+// that have trouble: it asks each of them for a few articles of other posts
+// (keep.Store.NZBControl). If no more than half of those are there, it is trouble, and
+// the post counts as missing only when that has lasted (keep.NZBTroubled). Where no
+// other post is kept it is taken at its word.
 func (s Sources) control(ctx context.Context, c keep.NZBCheck, set string, r *keep.NZBResult) error {
-	others, err := s.Store.NZBControl(ctx, c, set, controlPosts)
+	others, err := s.Store.NZBControl(ctx, c, set, 3*controlPosts) // some may be of no use
 	if err != nil {
 		return err
 	}
 	asked, there := 0, 0
+	var missing []keep.NZBCheck
 	for _, o := range others {
+		if asked == controlPosts {
+			break
+		}
 		rec, _, err := s.readNZB(ctx, o.Key)
 		if err != nil {
 			if ctx.Err() != nil {
@@ -195,15 +201,20 @@ func (s Sources) control(ctx context.Context, c keep.NZBCheck, set string, r *ke
 		if err != nil {
 			return err
 		}
-		switch asked++; answer {
+		switch answer {
+		case keep.NZBUnsure, keep.NZBUnread:
+			continue // so does this
 		case keep.NZBThere:
 			there++
 		case keep.NZBGone:
-			r.Missing = append(r.Missing, o)
+			missing = append(missing, o)
 		}
+		asked++
 	}
 	if asked > 0 && 2*there <= asked {
-		r.Answer = keep.NZBTroubled
+		r.Answer = keep.NZBTroubled // nobody is to be asked for sooner because of that
+	} else {
+		r.Missing = missing
 	}
 	return nil
 }

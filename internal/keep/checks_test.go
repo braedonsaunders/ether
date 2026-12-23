@@ -372,6 +372,9 @@ func TestNZBCheckPlans(t *testing.T) {
 		{"due", "keep_routes_nzb_due", nzbDue, []any{7}},
 		{"next", "keep_routes_nzb_due", nzbNextDue, nil},
 		{"control", "keep_routes_nzb_set", nzbGoodOnes, []any{"s", 1, 80}},
+		{"control, not found", "keep_routes_nzb_set", nzbBadOnes, []any{"s", 1, 80}},
+		{"control, below", "keep_routes_nzb_set", nzbOldBelow, []any{"s", 1, 80}},
+		{"control, above", "keep_routes_nzb_set", nzbOldAbove, []any{"s", 1, 80}},
 	} {
 		if plan := explain(t, p.db, q.query, q.args); !strings.Contains(plan, q.index) || strings.Contains(plan, "TEMP B-TREE FOR ORDER") {
 			t.Errorf("%s: %s", q.name, plan)

@@ -163,7 +163,8 @@ type NZBResult struct {
 	// written down; it is by the record that was checked (Binding.Prove).
 	Proof *Binding
 	// Missing are files of other posts that lacked an article when they were asked
-	// to tell the providers' trouble from the post's (NZBControl).
+	// to tell the providers' trouble from the post's (NZBControl), and it was the
+	// post's.
 	Missing []NZBCheck
 }
 
@@ -284,9 +285,18 @@ const (
 	nzbUnaskedAbove = nzbSelect + ` AND r.checked_set>? ORDER BY r.checked_set,r.checked_at LIMIT 1`
 	nzbDue          = nzbSelect + ` AND r.next_due<=? ORDER BY r.next_due,r.hold_id,r.item_id LIMIT 1`
 	nzbNextDue      = `SELECT MIN(next_due) FROM keep_routes WHERE next_due IS NOT NULL AND provider_id=' usenet'`
-	// Those that were found when they were last asked for, on the present set. No
-	// equality of the two times: PostgreSQL would expect next to none, and sort them.
-	nzbGoodOnes = nzbSelect + ` AND r.checked_set=? AND r.account_fp=r.checked_set AND r.seen_at>=r.checked_at AND r.status='present' AND r.first_miss_at IS NULL AND r.hold_id<>? ORDER BY r.checked_at DESC,r.hold_id DESC,r.item_id DESC LIMIT ?`
+	// Whom NZBControl takes, from the first of these that have any. Those that were
+	// found when they were last asked for, on the present set. No equality of the two
+	// times: PostgreSQL would expect next to none, and sort them.
+	nzbGoodOnes = nzbSelect + ` AND r.checked_set=? AND r.account_fp=r.checked_set AND r.seen_at>=r.checked_at AND r.first_miss_at IS NULL` + nzbControls + ` ORDER BY r.checked_at DESC,r.hold_id DESC,r.item_id DESC LIMIT ?`
+	// Those it did not find or that nobody answered for.
+	nzbBadOnes = nzbSelect + ` AND r.checked_set=? AND (r.account_fp<>r.checked_set OR r.seen_at<r.checked_at OR r.first_miss_at IS NOT NULL)` + nzbControls + ` ORDER BY r.checked_at DESC,r.hold_id DESC,r.item_id DESC LIMIT ?`
+	// And those it was never asked for.
+	nzbOldBelow = nzbSelect + ` AND r.checked_set<?` + nzbControls + ` ORDER BY r.checked_set DESC,r.checked_at DESC LIMIT ?`
+	nzbOldAbove = nzbSelect + ` AND r.checked_set>?` + nzbControls + ` ORDER BY r.checked_set,r.checked_at LIMIT ?`
+	// A lost copy says nothing of the providers, nor does one that no check can prove
+	// or whose NZB cannot be read (NZBState).
+	nzbControls = ` AND r.status='present' AND r.check_state NOT LIKE '%"why":"` + NZBWhyUnproven + `"%' AND r.check_state NOT LIKE '%"unread":%' AND r.hold_id<>?`
 )
 
 func (s *Store) nzbChecks(ctx context.Context, query string, args ...any) (out []NZBCheck, err error) {
@@ -360,17 +370,26 @@ func (s *Store) NextNZBCheck(ctx context.Context, set string) (c NZBCheck, wait 
 	}
 }
 
-// NZBControl are up to n files of other posts than c's, one of each, that were
-// found when the present set was last asked for them, the newest answers first.
-func (s *Store) NZBControl(ctx context.Context, c NZBCheck, set string, n int) ([]NZBCheck, error) {
-	found, err := s.nzbChecks(ctx, nzbGoodOnes, set, c.Hold, 16*n)
-	var out []NZBCheck
-	for _, f := range found {
-		if len(out) < n && !slices.ContainsFunc(out, func(o NZBCheck) bool { return o.Hold == f.Hold }) {
-			out = append(out, f)
+// NZBControl are up to n files of other posts than c's, one of each, that can tell
+// whether c's post lacks an article or the providers have trouble: first those that the
+// present set had when it was last asked for them, then the others that are kept. So
+// a post is alone only where no other is kept, however long an outage lasts.
+func (s *Store) NZBControl(ctx context.Context, c NZBCheck, set string, n int) (out []NZBCheck, err error) {
+	for _, query := range []string{nzbGoodOnes, nzbBadOnes, nzbOldBelow, nzbOldAbove} {
+		if len(out) == n {
+			break
+		}
+		found, err := s.nzbChecks(ctx, query, set, c.Hold, 16*n)
+		if err != nil {
+			return nil, err
+		}
+		for _, f := range found {
+			if len(out) < n && !slices.ContainsFunc(out, func(o NZBCheck) bool { return o.Hold == f.Hold }) {
+				out = append(out, f)
+			}
 		}
 	}
-	return out, err
+	return out, nil
 }
 
 // WriteNZBCheck writes down what a look at c on set found. ErrStale: the route, or

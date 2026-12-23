@@ -3,6 +3,7 @@ package runner
 import (
 	"context"
 	"testing"
+	"time"
 )
 
 // RecordWarnings returns the warnings since the last call.
@@ -22,4 +23,16 @@ func Term(r Runner, node string) func(context.Context) error {
 	return func(ctx context.Context) error {
 		return w.turn(ctx, &started, func() Step { return r.NewPass(w.store) }).err
 	}
+}
+
+// LoopChecks runs the loop that looks at kept NZBs until ctx ends. sleep has the time
+// go by that it would wait.
+func LoopChecks(ctx context.Context, r Runner, now func() time.Time, sleep func(time.Duration)) {
+	r.seams = &seams{now: now, armChecks: func(wait time.Duration) (<-chan time.Time, func() bool) {
+		sleep(wait)
+		over := make(chan time.Time, 1)
+		over <- now()
+		return over, func() bool { return true }
+	}}
+	r.checkLoop(ctx, r.Store, newSignal())
 }

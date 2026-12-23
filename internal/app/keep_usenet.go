@@ -54,7 +54,7 @@ func (a *App) keepCheck(ctx context.Context, rec *vault.Record, m vault.Member) 
 // keepLook asks for a file that is kept already. Where that can end with the copy
 // lost, every provider is asked for what one of them lacks.
 func (a *App) keepLook(ctx context.Context, rec *vault.Record, ask match.NZBAsk) (out match.NZBAnswer, err error) {
-	check := stream.MemberCheck{Member: ask.Member, Whole: ask.Whole, Few: ask.Few, Round: ask.Round, EveryProvider: ask.Whole, Playing: ask.Yield}
+	check := stream.MemberCheck{Member: ask.Member, Whole: ask.Whole, Few: ask.Few, Round: ask.Round, EveryProvider: ask.Whole || ask.Few, Playing: ask.Yield}
 	if f := ask.First; f != nil {
 		check.First = &stream.MissingArticle{File: f.File, Part: f.Part, ID: f.ID}
 	}
