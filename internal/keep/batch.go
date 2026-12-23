@@ -651,6 +651,7 @@ func (s *Store) readRows(ctx context.Context, e Evidence, where string, args ...
 		}
 		if c, ok := nzbs[b.HoldID][NZBItem(b.FilePath)]; ok {
 			// Its description in the vault counts as the article that is missing.
+			c.Moved = c.Moved && in.Payload
 			row.NZB, in.Unconfirmed = &c, c.unconfirmed || !in.Payload
 		}
 		for _, r := range row.Routes {

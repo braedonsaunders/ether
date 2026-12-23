@@ -1,9 +1,11 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"math/rand/v2"
 	"net/http"
 	"net/http/httptest"
@@ -33,13 +35,14 @@ func TestKeepUsenet(t *testing.T) {
 			for i := 4; i < len(film); i++ {
 				film[i] = byte(rand.Uint32())
 			}
-			const name = "The.Signal.1999.1080p.WEB-DL.DDP5.1.H.264-GRP"
+			const name = "The.Signal.1999.2160p.WEB-DL.DDP5.1.H.264-GRP"
 			posting, err := srv.Post(map[string][]byte{name + ".mkv": film}, 5000, nntptest.PostOptions{})
 			if err != nil {
 				t.Fatal(err)
 			}
-			const next = "The.Signal.1999.720p.WEB-DL.DDP5.1.H.264-GRP"
-			second, err := srv.Post(map[string][]byte{next + ".mkv": append(film[:200_000:200_000], film[300_000:]...)}, 5000, nntptest.PostOptions{})
+			const next = "The.Signal.1999.2160p.WEBRip.DDP5.1.H.264-GRP"
+			film2 := append(film[:200_000:200_000], film[300_000:]...)
+			second, err := srv.Post(map[string][]byte{next + ".mkv": film2}, 5000, nntptest.PostOptions{})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -193,6 +196,42 @@ func TestKeepUsenet(t *testing.T) {
 			until("another release", func(r keep.TitleRow) bool { return ready(r) && r.FilePath == next+".mkv" })
 			if downloads.Load() != 2 {
 				t.Fatal(downloads.Load(), "downloads")
+			}
+			// Play takes it from what is stored, also on providers that nobody has asked
+			// for it yet.
+			var record sync.WaitGroup
+			record.Go(func() { a.keptRecord()(notes) })
+			defer record.Wait()
+			defer end()
+			asked := searches.Load()
+			for i := range int64(2) {
+				if i > 0 {
+					a.fetcher.Update([]config.UsenetProvider{srv.Provider("r", 4)})
+				}
+				a.keepMirror.MarkAll()
+				for limit := time.Now().Add(20 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+					if h, ok := a.keptCopy(title.Key); ok && h.FilePath == next+".mkv" && len(h.Routes) == 1 && h.Routes[0].CredentialFP == a.fetcher.ProviderSet() {
+						break
+					} else if time.Now().After(limit) {
+						t.Fatalf("play %d: not in the record: %+v, %+v", i+1, h, row())
+					}
+				}
+				res, err := a.resolver.Resolve(core.WithExplicitPlay(ctx), core.ResolveRequest{Title: &title, Client: core.ClientCaps{Product: "Plex Web", VideoCodecs: []string{"h264"}, AudioCodecs: []string{"aac", "eac3", "ac3"}, Containers: []string{"mkv", "mp4"}, MaxHeight: 2160}})
+				if status := a.resolver.KeptPlayStatus(); err != nil || status["served"] != i+1 {
+					t.Fatalf("play %d: %v, %v", i+1, err, status)
+				}
+				src, err := a.openVaultResolution(ctx, res)
+				if err != nil {
+					t.Fatal(err)
+				}
+				got, err := io.ReadAll(io.NewSectionReader(src, 0, src.Size()))
+				src.Close()
+				if err != nil || !bytes.Equal(got, film2) {
+					t.Fatalf("play %d: %d bytes, %v", i+1, len(got), err)
+				}
+			}
+			if searches.Load() != asked || downloads.Load() != 2 {
+				t.Fatalf("%d searches and %d downloads to play", searches.Load()-asked, downloads.Load())
 			}
 		})
 	}

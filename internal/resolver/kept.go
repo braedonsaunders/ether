@@ -2,6 +2,7 @@ package resolver
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -157,7 +158,7 @@ func (s *Service) resolveKept(ctx context.Context, req core.ResolveRequest, sreq
 	return res
 }
 
-// boundContent is the info hash of the torrent that a film is kept with, as long as the
+// boundContent is the info hash of the torrent, or the key of the NZB, that a film is kept with, as long as the
 // film's dates can refuse it: until its home release, or in its first weeks in cinemas
 // without one. It is ranked without those dates, however Play comes to it. What feeds
 // bring to the availability check is not (feedEvaluation): a film is not out for being
@@ -237,7 +238,12 @@ func (s *Service) playKept(ctx context.Context, req core.ResolveRequest, sreq co
 		held.BoundBy != keep.BoundByPick && !vaultCutoffQuality(c, profile) {
 		return nil, keptCutoff
 	}
-	payload, ok := s.openKept(ctx, req, c.rel, held, routes)
+	var payload []byte
+	if held.Protocol == keep.UsenetProtocol {
+		payload, ok = s.openKeptNZB(ctx, ranked, held, &local)
+	} else {
+		payload, ok = s.openKept(ctx, req, c.rel, held, routes)
+	}
 	if !ok {
 		return nil, keptOpen
 	}
@@ -296,6 +302,9 @@ func (s *Service) liveKeptRoutes(routes []keep.HeldRoute) []keep.HeldRoute {
 // proves the record on the way: the entry is a live torrent, its frame is
 // the one the binding was verified with and holds the file exactly once.
 func (s *Service) keptRelease(ctx context.Context, sreq core.SearchRequest, held keep.Held) (core.Release, bool) {
+	if held.Protocol == keep.UsenetProtocol {
+		return s.keptNZB(ctx, sreq, held)
+	}
 	hash := strings.ToLower(strings.TrimSpace(held.InfoHash))
 	key := vault.Key(held.VaultKey)
 	if s.vault == nil || hash == "" || key != vault.TorrentKey(hash) || held.PayloadCRC == 0 {
@@ -316,6 +325,30 @@ func (s *Service) keptRelease(ctx context.Context, sreq core.SearchRequest, held
 	// The release keeps this title's own target: the open checks the
 	// recorded file against it with Keep's chooser on the item's complete
 	// list, and names the file outright in its payload.
+	return rels[0], true
+}
+
+// keptNZB is keptRelease for an NZB: its record is stored here and still describes
+// the file as it did when Keep last checked it. That somebody marked the posting as
+// dead is no reason against it: that says nothing of this file, and Keep asks again.
+func (s *Service) keptNZB(ctx context.Context, sreq core.SearchRequest, held keep.Held) (core.Release, bool) {
+	key := vault.Key(held.VaultKey)
+	if s.vault == nil || key == "" || held.PayloadCRC == 0 {
+		return core.Release{}, false
+	}
+	entry, err := s.vault.Entry(ctx, key)
+	if err != nil || entry.Kind != vault.KindUsenet {
+		return core.Release{}, false
+	}
+	rec, crc, err := vault.ReadRecordFrame(ctx, s.vault, key)
+	b := keep.Binding{FilePath: held.FilePath, FileSize: held.FileSize}
+	if err != nil || !b.Prove(rec, crc, key) || !b.DescribedBy(held.PayloadCRC) {
+		return core.Release{}, false
+	}
+	rels := s.normalizeSearchResults(sreq, []core.Release{vaultSearchRelease(entry)})
+	if len(rels) != 1 || vault.KeyOf(rels[0]) != key {
+		return core.Release{}, false
+	}
 	return rels[0], true
 }
 
@@ -364,6 +397,48 @@ func keptOpenBudget(ctx context.Context, now time.Time) time.Duration {
 		remaining = deadline.Sub(now)
 	}
 	return max(0, min(remaining/2, keptOpenCap))
+}
+
+// keptNZBCap is keptOpenCap for an NZB, whose sample the providers are asked for.
+const keptNZBCap = 5 * time.Second
+
+// keptNZBKey has the check of one release (validateOne) take the file that Keep is
+// bound to, from the stored NZB alone and whatever its mark says.
+type keptNZBKey struct{}
+
+type keptNZBFile struct {
+	key  vault.Key
+	file string
+}
+
+func keptNZBFrom(ctx context.Context, rel core.Release) (file string, ok bool) {
+	k, _ := ctx.Value(keptNZBKey{}).(keptNZBFile)
+	return k.file, k.key != "" && k.key == vault.KeyOf(rel)
+}
+
+// openKeptNZB is the document to play the bound file from, once the sample that any
+// play begins with is there. Nothing is searched or downloaded for it.
+func (s *Service) openKeptNZB(ctx context.Context, ranked []candidate, held keep.Held, trace *Trace) (payload []byte, ok bool) {
+	remaining := playStartDeadline
+	if deadline, ok := core.DebridPlaybackDeadline(ctx); ok {
+		remaining = time.Until(deadline)
+	}
+	octx, cancel := context.WithTimeout(context.WithValue(ctx, keptNZBKey{}, keptNZBFile{vault.Key(held.VaultKey), held.FilePath}), max(0, min(remaining/2, keptNZBCap)))
+	defer cancel()
+	s.kept.opens.Add(1)
+	i, payload, err := s.validateCandidates(octx, ranked[:1], trace, 1)
+	if i == 0 && err == nil {
+		return payload, true
+	}
+	reason := "unavailable"
+	at := trace.Candidates[ranked[0].trace]
+	if errors.Is(at.err, core.ErrArticleMissing) || err == nil && at.err == nil && at.HealthChecked && !at.Healthy {
+		if reason = "gone"; s.keptMissing != nil {
+			s.keptMissing(held)
+		}
+	}
+	s.kept.openFailed[reason].Add(1)
+	return nil, false
 }
 
 // openKept opens the recorded item through the existing-item-only open,

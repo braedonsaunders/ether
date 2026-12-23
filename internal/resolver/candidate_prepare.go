@@ -407,9 +407,15 @@ func (s *Service) fetchPlaybackCandidate(ctx context.Context, rel core.Release) 
 				if ctx.Value(cachedFitReadKey{}) == nil {
 					s.persistWrite(ctx, func(ctx context.Context) error { return s.vault.Touch(ctx, key, true) })
 				}
+				if file, kept := keptNZBFrom(ctx, r); kept {
+					if data, ok := rec.MemberNZB(file); ok {
+						return data, nil
+					}
+					return nil, core.ErrSourceUnavailable
+				}
 				return rec.XML, nil
 			}
-			if s.indexer == nil {
+			if _, kept := keptNZBFrom(ctx, r); kept || s.indexer == nil {
 				if err != nil {
 					return nil, err
 				}
@@ -481,7 +487,8 @@ func (s *Service) validateOne(ctx context.Context, rel core.Release) (result val
 	if !reserveSpeculativeCheck(ctx) {
 		return validation{err: errHealthBudget, budgetExhausted: true}
 	}
-	if key := vault.KeyOf(rel); !pinned && key != "" && s.vault != nil {
+	_, kept := keptNZBFrom(ctx, rel)
+	if key := vault.KeyOf(rel); !pinned && key != "" && s.vault != nil && !kept {
 		if err := s.verifyVault(ctx, key); err != nil {
 			return validation{err: err}
 		}

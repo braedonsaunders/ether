@@ -227,7 +227,7 @@ func TestNZBChecksOfAPack(t *testing.T) {
 	p.clock.db = p.clock.db.Add(30 * time.Minute)
 	c, _, _ := p.next("o")
 	check(t, p.s.WriteNZBCheck(ctx, c, "o", NZBResult{Answer: NZBThere}, 1))
-	some, err := p.s.MissedArticle(ctx, key, NZBArticle{File: 3, Part: 4, ID: "m"}, []string{"a.mkv"})
+	some, err := p.s.MissedArticle(ctx, key, &NZBArticle{File: 3, Part: 4, ID: "m"}, []string{"a.mkv"})
 	if check(t, err); !some {
 		t.Fatal("not noted")
 	}

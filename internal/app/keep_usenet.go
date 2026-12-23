@@ -75,23 +75,29 @@ func (a *App) keepSet() string {
 func (a *App) somebodyPlays() bool { return a.activeSessionCount() > 0 || a.resolver.PlayStarts() }
 
 // nzbNotes are the stored NZBs of which this server learned something that may
-// matter to a kept title: by key, the article a play missed, or "" when the record
-// itself changed. Whoever learns it does not wait; a note lost with the server is
+// matter to a kept title. Whoever learns it does not wait; a note lost with the server is
 // made good by the next look.
 type nzbNotes struct {
 	mu   sync.Mutex
-	of   map[vault.Key]string
+	of   map[vault.Key]nzbNote
 	more chan struct{}
+}
+
+// nzbNote is what a play missed: an article, or something of files. Empty when the
+// record itself changed.
+type nzbNote struct {
+	article string
+	files   []string
 }
 
 // nzbNotesMost bounds the notes that wait.
 const nzbNotesMost = 1000
 
 func newNZBNotes() *nzbNotes {
-	return &nzbNotes{of: map[vault.Key]string{}, more: make(chan struct{}, 1)}
+	return &nzbNotes{of: map[vault.Key]nzbNote{}, more: make(chan struct{}, 1)}
 }
 
-func (n *nzbNotes) add(key vault.Key, article string) {
+func (n *nzbNotes) add(key vault.Key, note nzbNote) {
 	if n == nil {
 		return
 	}
@@ -101,28 +107,39 @@ func (n *nzbNotes) add(key vault.Key, article string) {
 	if !noted && len(n.of) >= nzbNotesMost {
 		return
 	}
-	n.of[key] = cmp.Or(article, was)
+	was.article = cmp.Or(note.article, was.article)
+	for _, file := range note.files {
+		if !slices.Contains(was.files, file) {
+			was.files = append(was.files, file)
+		}
+	}
+	n.of[key] = was
 	select {
 	case n.more <- struct{}{}:
 	default:
 	}
 }
 
-func (n *nzbNotes) take() (key vault.Key, article string, ok bool) {
+func (n *nzbNotes) take() (key vault.Key, note nzbNote, ok bool) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	for key, article = range n.of {
+	for key, note = range n.of {
 		delete(n.of, key)
-		return key, article, true
+		return key, note, true
 	}
-	return "", "", false
+	return "", nzbNote{}, false
 }
 
 // noteNZB is told of a stored NZB on this server.
-func (a *App) noteNZB(key vault.Key, article string) {
+func (a *App) noteNZB(key vault.Key, note nzbNote) {
 	if a.resolver != nil && a.resolver.KeepsUsenet() {
-		a.keepNZBNotes.add(key, article)
+		a.keepNZBNotes.add(key, note)
 	}
+}
+
+// keptMissing is told of a kept file whose check before a play missed an article.
+func (a *App) keptMissing(h keep.Held) {
+	a.noteNZB(vault.Key(h.VaultKey), nzbNote{files: []string{h.FilePath}})
 }
 
 // keptNZBNotes returns the loop that has the kept files looked at that the notes
@@ -139,8 +156,8 @@ func (a *App) keptNZBNotes() func(context.Context) {
 				return
 			case <-n.more:
 			}
-			for key, article, ok := n.take(); ok && ctx.Err() == nil; key, article, ok = n.take() {
-				if err := a.lookAtNZB(ctx, s, key, article); err != nil && ctx.Err() == nil {
+			for key, note, ok := n.take(); ok && ctx.Err() == nil; key, note, ok = n.take() {
+				if err := a.lookAtNZB(ctx, s, key, note); err != nil && ctx.Err() == nil {
 					a.log.Warn("Could not note what happened to a kept NZB", "err", err)
 				}
 			}
@@ -148,19 +165,24 @@ func (a *App) keptNZBNotes() func(context.Context) {
 	}
 }
 
-func (a *App) lookAtNZB(ctx context.Context, s *keep.Store, key vault.Key, article string) error {
+func (a *App) lookAtNZB(ctx context.Context, s *keep.Store, key vault.Key, note nzbNote) error {
 	ctx, cancel := context.WithTimeout(ctx, time.Minute)
 	defer cancel()
 	files, err := s.KeptNZB(ctx, key)
 	if err != nil || len(files) == 0 {
 		return err
 	}
-	if article != "" {
+	if len(note.files) > 0 {
+		if _, err := s.MissedArticle(ctx, key, nil, note.files); err != nil {
+			return err
+		}
+	}
+	if note.article != "" {
 		rec, _, err := vault.ReadRecordFrame(ctx, a.vault, key)
 		if err != nil {
 			return err
 		}
-		missing := stream.MissingArticle{ID: article}
+		missing := stream.MissingArticle{ID: note.article}
 		files = slices.DeleteFunc(files, func(file string) bool {
 			if rec.Layout == nil {
 				return true
@@ -172,7 +194,7 @@ func (a *App) lookAtNZB(ctx context.Context, s *keep.Store, key vault.Key, artic
 			needs, err := stream.MemberNeeds(rec, rec.Layout.Members[i], missing)
 			return err != nil || !needs
 		})
-		if _, err := s.MissedArticle(ctx, key, keep.NZBArticle{ID: article}, files); err != nil {
+		if _, err := s.MissedArticle(ctx, key, &keep.NZBArticle{ID: note.article}, files); err != nil {
 			return err
 		}
 	}

@@ -147,9 +147,13 @@ type Options struct {
 	// (keep.Mirror.Lookup in the Auto slot); nil: kept titles play the
 	// ordinary way.
 	KeptCopy func(core.RatingKey) (keep.Held, bool)
-	// KeptContent is the info hash of the torrent that a title is kept with
-	// (keep.Mirror.Content in the Auto slot), empty for none.
+	// KeptContent is the info hash of the torrent, or the content key of the NZB,
+	// that a title is kept with (keep.Mirror.Content in the Auto slot), empty for
+	// none.
 	KeptContent func(core.RatingKey) string
+	// KeptMissing is told of a kept NZB that did not play because an article was
+	// missing from the file. It must not block.
+	KeptMissing func(keep.Held)
 	// KeptCredentials is the live debrid provider to credential map the
 	// kept copy's routes are checked against.
 	KeptCredentials func() map[string]string
@@ -499,6 +503,7 @@ type Service struct {
 	pinChanged           func(core.RatingKey)
 	keptCopy             func(core.RatingKey) (keep.Held, bool)
 	keptContent          func(core.RatingKey) string
+	keptMissing          func(keep.Held)
 	keptCredentials      func() map[string]string
 	fetchHeld            func(context.Context, core.Release, debrid.HeldItem) ([]byte, error)
 	keptOpen             func(keep.Held) func(string)
@@ -693,6 +698,7 @@ func New(indexer core.Indexer, health core.HealthChecker, db *sql.DB, cfg config
 		pinChanged:           opts.PinChanged,
 		keptCopy:             opts.KeptCopy,
 		keptContent:          opts.KeptContent,
+		keptMissing:          opts.KeptMissing,
 		keptCredentials:      opts.KeptCredentials,
 		keepMayFetch:         opts.KeepMayFetch,
 		keepPrivate:          opts.KeepPrivate,
@@ -2338,7 +2344,7 @@ type rankEnv struct {
 	// no evidence one release lends another, and no reused ranking.
 	descriptorOnly bool
 	homeSince      time.Time // core.HomeSince, of Keep's rankings alone
-	bound          string    // the torrent that a film is kept with (boundContent)
+	bound          string    // the torrent or NZB that a film is kept with (boundContent)
 }
 
 // audio fills the request's wanted and accepted audio languages.
@@ -2591,7 +2597,7 @@ func (s *Service) rankPass(ctx context.Context, env rankEnv, req core.ResolveReq
 		if sreq.Type == core.TypeMovie {
 			rel = withMovieSourceIdentity(rel)
 		}
-		bound := env.bound != "" && strings.EqualFold(rel.TorrentInfoHash(), env.bound) // judged when Keep took it
+		bound := env.bound != "" && (strings.EqualFold(rel.TorrentInfoHash(), env.bound) || rel.ContentID == env.bound || string(vault.KeyOf(rel)) == env.bound) // judged when Keep took it
 		if reason := publication.RejectSince(env.homeSince, rel); reason != "" && !bound {
 			inputs[i] = rankInput{identityReason: reason}
 			continue

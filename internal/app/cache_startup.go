@@ -88,7 +88,7 @@ func (a *App) tryCacheBackend(ctx context.Context, policy config.Cache, sharedPo
 		PinnedReleases: a.vaultPinnedReleases(shared),
 		HealthChanged: func(k vault.Key) {
 			a.keepMirror.MarkVault(string(k))
-			a.noteNZB(k, "")
+			a.noteNZB(k, nzbNote{})
 		},
 		NeededFiles: a.keptNZBFiles,
 	})

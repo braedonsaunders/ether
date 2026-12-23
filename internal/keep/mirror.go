@@ -20,7 +20,8 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
-// Held is a kept film or episode the Kept page calls Ready, as Play will
+// Held is a kept film or episode the Kept page calls Ready, or would but for a change
+// of the Usenet providers (NZBCopy.Moved), as Play will
 // read it: the keep, the bound release and file, the CRC its descriptor
 // was verified with, and the copies that cover the file on the accounts
 // the page counted. It holds no credentials and no links.
@@ -38,7 +39,8 @@ type Held struct {
 	// vault record can carry another name of the same torrent.
 	ReleaseName string
 	VaultKey    string
-	InfoHash    string
+	Protocol    string // core.ProtocolTorrent or UsenetProtocol
+	InfoHash    string // of an NZB its content key
 	FilePath    string
 	FileSize    int64
 	PayloadCRC  int64
@@ -187,17 +189,20 @@ func (b *snapBuilder) add(k Entry, configured map[string]string, seq uint64) {
 	}
 	for _, row := range k.Rows {
 		to := b.next.entries
-		if row.State.Kind != Ready {
+		if row.State.Kind != Ready && (row.NZB == nil || !row.NZB.Moved || row.State != (State{Kind: NotHeld, Detail: Unconfirmed})) {
 			to = b.next.others
 		}
 		h := Held{KeepID: k.ID, KeepRevision: k.Revision, BindingRevision: row.Revision, TitleKey: row.TitleKey, Slot: k.Slot, Profile: k.Profile,
-			HoldID: row.HoldID, ReleaseID: row.ReleaseID, ReleaseName: row.Hold.Name, VaultKey: row.Hold.VaultKey, InfoHash: row.Hold.ContentKey,
+			HoldID: row.HoldID, ReleaseID: row.ReleaseID, ReleaseName: row.Hold.Name, VaultKey: row.Hold.VaultKey, Protocol: row.Hold.Protocol, InfoHash: row.Hold.ContentKey,
 			FilePath: row.FilePath, FileSize: row.FileSize, PayloadCRC: row.PayloadCRC, BoundBy: row.BoundBy, OpenFailed: row.OpenFailed, Story: row.Story, Show: ShowOf(k.Reasons)}
 		for _, r := range row.Routes {
 			if (r.Status == RoutePresent || r.Status == RouteCached) && r.Selection.Covers(row.FilePath) {
 				h.Routes = append(h.Routes, HeldRoute{ProviderID: r.ProviderID, AccountFP: r.AccountFP, CredentialFP: configured[r.ProviderID],
 					ItemID: r.ItemID, Status: r.Status})
 			}
+		}
+		if row.NZB != nil && row.NZB.Moved { // the row counts no copy on other providers
+			h.Routes = append(h.Routes, HeldRoute{ProviderID: UsenetProvider, CredentialFP: configured[UsenetProvider], ItemID: NZBItem(row.FilePath), Status: RoutePresent})
 		}
 		e := &mirrorEntry{held: h, readSeq: seq}
 		e.cells[0] = cellOf(b, b.next.keepCells, func(s *mirrorSnap) map[int64]*markCell { return s.keepCells }, h.KeepID)
@@ -999,11 +1004,11 @@ func (m *Mirror) readKeyed(ctx context.Context, s *Store, old *mirrorSnap, keys 
 					q = `SELECT keep_id FROM keep_bindings WHERE hold_id=?`
 				}
 			case "v":
-				hash, ok := strings.CutPrefix(arg, "bt:")
-				if !ok {
-					continue // only torrents are Ready
+				protocol, content := UsenetProtocol, arg
+				if hash, ok := strings.CutPrefix(arg, "bt:"); ok {
+					protocol, content = core.ProtocolTorrent, hash
 				}
-				q, a = `SELECT b.keep_id FROM keep_holds h JOIN keep_bindings b ON b.hold_id=h.id WHERE h.protocol='torrent' AND h.content_key=?`, hash
+				q, a = `SELECT b.keep_id FROM keep_holds h JOIN keep_bindings b ON b.hold_id=h.id WHERE h.protocol='`+protocol+`' AND h.content_key=?`, content
 			default:
 				return fmt.Errorf("keep: unknown Ready record key %q", k)
 			}

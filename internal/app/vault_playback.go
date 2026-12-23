@@ -92,7 +92,7 @@ func (a *App) vaultStreamOptions(cfg config.Config) stream.Options {
 			opened, known := a.streamScopes.get(vault.Key(k))
 			_ = vault.MarkPlaybackMissing(ctx, a.vault, vault.Key(k), scope, locked || !known || opened != scope)
 			if known && opened == scope {
-				a.noteNZB(vault.Key(k), article)
+				a.noteNZB(vault.Key(k), nzbNote{article: article})
 			}
 		}
 	}

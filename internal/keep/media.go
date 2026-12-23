@@ -52,13 +52,15 @@ func (s Service) Media(ctx context.Context, keeps []Entry, names map[core.Rating
 			if m := namedMedia(row.Hold.Name); m.Height != 0 || m.Source != "" || m.VideoCodec != "" || m.AudioCodec != "" {
 				out[file] = m
 			}
-			if row.Hold.Protocol != core.ProtocolTorrent {
-				continue
-			}
 			// A probe is stored under the episode its release names, or,
 			// where that is not one episode, under the release.
 			t := names[row.TitleKey]
-			key := vault.TorrentKey(row.Hold.ContentKey)
+			key := vault.Key(row.Hold.VaultKey)
+			if row.Hold.Protocol == core.ProtocolTorrent {
+				key = vault.TorrentKey(row.Hold.ContentKey)
+			} else if key == "" {
+				continue
+			}
 			targets := []vault.TrackTarget{{Key: key, Season: t.Season, Episode: t.Episode}}
 			if t.Episode != 0 {
 				targets = append(targets, vault.TrackTarget{Key: key})

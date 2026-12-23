@@ -545,9 +545,9 @@ func (s *Store) KeptNZB(ctx context.Context, key vault.Key) (files []string, err
 }
 
 // MissedArticle has files of the stored NZB key looked at now, every article of them
-// and that one first: a play did not get it, and they need it. The rest of a pack is
-// left alone. It reports whether there were any.
-func (s *Store) MissedArticle(ctx context.Context, key vault.Key, article NZBArticle, files []string) (bool, error) {
+// and that one first: a play did not get it, and they need it; nil if it is not known.
+// The rest of a pack is left alone. It reports whether there were any.
+func (s *Store) MissedArticle(ctx context.Context, key vault.Key, article *NZBArticle, files []string) (bool, error) {
 	if len(files) == 0 {
 		return false, nil
 	}
@@ -555,7 +555,9 @@ func (s *Store) MissedArticle(ctx context.Context, key vault.Key, article NZBArt
 		if !slices.Contains(files, c.File) {
 			return NZBState{}, false
 		}
-		c.State.Whole, c.State.Article = true, &article
+		if c.State.Whole = true; article != nil {
+			c.State.Article = article
+		}
 		return c.State, true
 	})
 }
