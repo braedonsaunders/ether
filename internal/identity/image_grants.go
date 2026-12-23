@@ -583,6 +583,9 @@ func (s *ImageGrantService) writeAuthorizedImage(w http.ResponseWriter, r *http.
 			// Preserve the source for logos and secondary thumbnails.
 		default:
 			width = 500
+			if item.IsLocalFileKey() {
+				width = 1920 // viewers open a picture without naming a size
+			}
 		}
 	}
 	format := r.URL.Query().Get("format")

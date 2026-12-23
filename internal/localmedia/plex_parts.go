@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"slices"
 	"strconv"
 
@@ -12,9 +13,9 @@ import (
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
-const localPartCandidates = `(f.match_state='personal' OR
+var localPartCandidates = fmt.Sprintf(`(f.match_state='personal' OR
 	(f.match_state='matched' AND f.extra_type='' AND f.match_kind IN ('movie','episode')))
-	AND f.kind IN (?, ?, ?)`
+	AND (f.kind IN (?, ?, ?) OR f.kind=%d AND f.match_state='personal')`, KindImage)
 
 func init() {
 	const component = "localmedia_plex_parts"

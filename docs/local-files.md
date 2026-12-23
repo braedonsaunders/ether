@@ -2,8 +2,9 @@
 
 Ether can play videos from folders it can read, including a drive in your
 server, a USB drive, or a NAS share. **Sonarr and Radarr are optional.** Ether
-can match movies and episodes from their names and metadata, or show personal
-recordings in a **Home videos** library. Your files stay where they are.
+can match movies and episodes from their names and metadata, show personal
+recordings in a **Home videos** library, or show pictures in a **Photos**
+library. Your files stay where they are.
 
 ## Add a folder
 
@@ -13,9 +14,11 @@ recordings in a **Home videos** library. Your files stay where they are.
    **Add folder**. You can add more folders before selecting **Continue**.
 3. Choose **Everything from this source**, or choose **Add rules** to narrow
    what the library shows.
-4. Choose **Movies**, **TV shows**, **Movies & TV shows**, or **Home videos**.
+4. Choose **Movies**, **TV shows**, **Movies & TV shows**, **Home videos**, or
+   **Photos**.
    Choose **Movies & TV shows** for a folder with both. Choose **Home videos**
-   for things like family recordings. Give the library a name and select
+   for things like family recordings, or **Photos** for
+   [pictures](#show-your-photos). Give the library a name and select
    **Create library**.
 
 Use the path **as Ether sees it**. That might differ from the path on your
@@ -40,6 +43,23 @@ laptop or the one another app uses.
   then use its mounted path, such as `/mnt/nas/movies`. If Ether runs in
   Docker, also mount that directory into its container as shown above. Give
   Ether permission to list folders and read the files.
+
+## Show your photos
+
+A **Photos** library shows the pictures in its folders, arranged the way your
+folders are. It appears in Plex, Jellyfin, and Emby apps that show photos.
+Other apps leave it out.
+
+- Ether lists JPEG, PNG, and WebP files. It does not list HEIC, the iPhone's
+  own format. To get JPEG from an iPhone, choose **Settings → Camera →
+  Formats → Most Compatible**, or convert the files.
+- Videos in a Photos library's folders are not listed. Add the same folder to
+  a **Home videos** library to see them.
+- Ether turns pictures the right way up and keeps smaller copies in its cache.
+  It never changes your files.
+
+Ether does not copy photos from your phone. Use an app that syncs them to a
+folder on your server, then add that folder.
 
 ## If you use Sonarr or Radarr
 

@@ -36,14 +36,20 @@ func (l localPersonalAdapter) withApp(ctx context.Context) context.Context {
 	return core.WithLiveApp(ctx, string(l.protocol))
 }
 
-func personalQueryKinds(q frontend.ItemQuery) (includeFolders, includeVideos bool) {
+// personalQueryKinds reports whether q asks for folders and for the library's
+// own items, which are photos in a Photos library and videos elsewhere.
+func personalQueryKinds(q frontend.ItemQuery, library core.MediaType) (includeFolders, includeItems bool) {
+	item := "video"
+	if library == core.TypePhoto {
+		item = "photo"
+	}
 	folderExcluded := false
 	videoExcluded := false
 	for _, ex := range q.ExcludedTypes {
 		switch strings.ToLower(string(ex)) {
 		case "folder":
 			folderExcluded = true
-		case "video":
+		case item:
 			videoExcluded = true
 		case string(core.TypeShow):
 			if !q.MediaBrowserTypes {
@@ -55,7 +61,7 @@ func personalQueryKinds(q frontend.ItemQuery) (includeFolders, includeVideos boo
 			}
 		}
 	}
-	if strings.EqualFold(q.Level, "video") {
+	if strings.EqualFold(q.Level, item) {
 		return false, !videoExcluded
 	}
 	if strings.EqualFold(q.Level, "folder") {
@@ -70,7 +76,7 @@ func personalQueryKinds(q frontend.ItemQuery) (includeFolders, includeVideos boo
 		switch strings.ToLower(kind) {
 		case "folder":
 			wantFolder = true
-		case "video":
+		case item:
 			wantVideo = true
 		}
 	}
@@ -80,7 +86,9 @@ func personalQueryKinds(q frontend.ItemQuery) (includeFolders, includeVideos boo
 			case core.TypeShow:
 				wantFolder = true
 			case core.TypeMovie:
-				wantVideo = true
+				wantVideo = wantVideo || item == "video"
+			case core.TypePhoto:
+				wantVideo = wantVideo || item == "photo"
 			}
 		}
 	}
@@ -115,7 +123,7 @@ func (l localPersonalAdapter) BrowseFolder(ctx context.Context, viewer *core.Use
 		parentPath = folder.Path
 	}
 
-	incFolders, incVideos := personalQueryKinds(q)
+	incFolders, incVideos := personalQueryKinds(q, lib.MediaType)
 	// Personal titles carry no rating, genre or label. The share policy
 	// applies uniformly to the items of each kind, so a denied kind can
 	// be excluded before its index is read.
@@ -125,7 +133,7 @@ func (l localPersonalAdapter) BrowseFolder(ctx context.Context, viewer *core.Use
 		incFolders = experience.TitleAllowedContext(ctx, surfaceViewerPolicy{app: l.app}, active, &t)
 	}
 	if !exact && incVideos {
-		t := personalItemTitle(localmedia.PersonalItem{FileID: 1, LibraryID: lib.ID})
+		t := personalSampleTitle(lib)
 		incVideos = experience.TitleAllowedContext(ctx, surfaceViewerPolicy{app: l.app}, active, &t)
 	}
 	if !incFolders && !incVideos {
@@ -217,9 +225,7 @@ func (l localPersonalAdapter) BrowseFolder(ctx context.Context, viewer *core.Use
 		return core.Page{}, err
 	}
 	out := make([]core.Title, 0, len(dirPage.Folders)+len(dirPage.Items))
-	for _, folder := range dirPage.Folders {
-		out = append(out, personalFolderTitle(folder))
-	}
+	out = append(out, l.app.personalFolderTitles(vctx, lib.ID, dirPage.Folders)...)
 	for _, item := range dirPage.Items {
 		out = append(out, personalItemTitle(item))
 	}
@@ -273,7 +279,7 @@ func (l localPersonalAdapter) Item(ctx context.Context, viewer *core.User, key c
 		if _, _, err := l.app.authorizePersonalLibrary(ctx, active, folder.LibraryID, false, false); err != nil {
 			return experience.LocalPersonalItem{}, core.ErrNotFound
 		}
-		t := personalFolderTitle(folder)
+		t := l.app.personalFolderTitles(vctx, folder.LibraryID, []localmedia.PersonalFolder{folder})[0]
 		return experience.LocalPersonalItem{
 			Title:    t,
 			Images:   l.app.personalTitleImages(active, &t),
@@ -371,7 +377,7 @@ func (l localPersonalAdapter) Ancestors(ctx context.Context, viewer *core.User, 
 		if ferr != nil || folder.LibraryID != item.Title.LibraryID {
 			return nil, core.ErrNotFound
 		}
-		ft := personalFolderTitle(folder)
+		ft := l.app.personalFolderTitles(vctx, folder.LibraryID, []localmedia.PersonalFolder{folder})[0]
 		reversed = append(reversed, ft)
 		curParent = ft.ParentKey
 	}
@@ -679,7 +685,7 @@ func (l localPersonalAdapter) ExportVideos(ctx context.Context, viewer *core.Use
 	if err != nil {
 		return nil, err
 	}
-	sample := personalItemTitle(localmedia.PersonalItem{FileID: 1, LibraryID: lib.ID})
+	sample := personalSampleTitle(lib)
 	if !experience.TitleAllowedContext(ctx, surfaceViewerPolicy{app: l.app}, active, &sample) {
 		return nil, nil
 	}

@@ -1324,6 +1324,12 @@ func (r *Runner) identifyChanged(ctx context.Context, root Root, changedDirs, nf
 			return err
 		}
 	}
+	if photos, err := r.svc.photoRoot(ctx, root.ID); err != nil || photos {
+		if err != nil {
+			return err
+		}
+		return r.listPhotos(ctx, root, changedDirs, run)
+	}
 	dirs := make([]string, 0, len(changedDirs))
 	for d := range changedDirs {
 		dirs = append(dirs, d)

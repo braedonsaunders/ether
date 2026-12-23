@@ -16,7 +16,7 @@ import { isRuleComplete } from "../../lib/rules";
 import { editCollectionHref, newCollectionHref } from "../collections/links";
 import { ArtworkActionsMenu, useCanChangeArtwork } from "../metadata/studio/TitleArtworkDrawer";
 import { asObj } from "../settings/SchemaForm";
-import { librariesApi, type Library, type LibrarySyncRequest } from "./api";
+import { librariesApi, listsOwnFiles, type Library, type LibrarySyncRequest } from "./api";
 import { LibrarySourceIcon } from "./CatalogueSources";
 import { CatalogBrowser } from "./browser/Catalog";
 import { CatalogToolbarTooltip } from "./browser/CatalogToolbarTooltip";
@@ -190,12 +190,12 @@ export function LibraryPage() {
   );
   const collectionArtwork =
     collectionId && collection.data?.id === collectionId ? collection.data : null;
-  const homeVideos = lib?.mediaType === "home-video";
+  const photos = lib?.mediaType === "photo";
+  const ownFiles = listsOwnFiles(lib?.mediaType);
   const hasFolderSources = Boolean(lib?.sources?.some((source) => source.startsWith("folder:")));
   const folderOnly = Boolean(
     lib &&
-    (hasFolderSources ||
-      (lib.source === "catalogue" && (!lib.mediaType || lib.mediaType === "home-video"))) &&
+    (hasFolderSources || (lib.source === "catalogue" && (!lib.mediaType || ownFiles))) &&
     !(lib.sources ?? []).some((s) => !s.startsWith("folder:") && !s.startsWith("local:")),
   );
   const localLibraryId = hasFolderSources || folderOnly ? lib?.id : undefined;
@@ -234,7 +234,7 @@ export function LibraryPage() {
   useInterval(localRoots.reloadIfIdle, viewingFolderStatus ? 1500 : null);
   const hasSourcesTab = !!lib && canEditLibrarySources(lib);
   const activeTabLabel =
-    rawTab === "home-videos" && !homeVideos && hasFolderSources
+    rawTab === "home-videos" && !ownFiles && hasFolderSources
       ? t("Home videos")
       : rawTab === "sources" && hasSourcesTab
         ? t("Sources")
@@ -319,7 +319,7 @@ export function LibraryPage() {
 
   const tabs = [
     { key: "browse", label: t("Browse") },
-    ...(!homeVideos && hasFolderSources ? [{ key: "home-videos", label: t("Home videos") }] : []),
+    ...(!ownFiles && hasFolderSources ? [{ key: "home-videos", label: t("Home videos") }] : []),
     ...(hasSourcesTab ? [{ key: "sources", label: t("Sources") }] : []),
     { key: "rules", label: t("Rules") },
     ...(!lib.presentations.adapterOnly ? [{ key: "tabs", label: t("Tabs") }] : []),
@@ -331,7 +331,7 @@ export function LibraryPage() {
   const syncGuard =
     lib.source === "plugin" && !lib.sync?.running ? resolveDeleteGuard(lib.sync) : null;
   const canSaveAsCollection =
-    tab === "browse" && !homeVideos && lib.source !== "plugin" && hasActiveBrowseFilter(params);
+    tab === "browse" && !ownFiles && lib.source !== "plugin" && hasActiveBrowseFilter(params);
 
   return (
     <>
@@ -395,8 +395,8 @@ export function LibraryPage() {
       >
         <div className="workspace-scroll-pane flex min-w-0 flex-1 flex-col lg:min-h-0">
           <PageContainer key={tab} className="space-y-6">
-            {tab === "home-videos" || (tab === "browse" && homeVideos) ? (
-              <LocalHomeVideosTab libraryId={lib.id} />
+            {tab === "home-videos" || (tab === "browse" && ownFiles) ? (
+              <LocalHomeVideosTab libraryId={lib.id} photos={photos} />
             ) : tab === "browse" ? (
               lib.pluginId && lib.kindKey ? (
                 <PluginBrowse

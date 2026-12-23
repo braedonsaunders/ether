@@ -837,7 +837,7 @@ func (s *Service) validateRelease(ctx context.Context, f File, stack stackManife
 // Use OpenSTRM at prepare time to resolve .strm links.
 func (s *Service) OpenFile(ctx context.Context, fileID int64) (*os.File, error) {
 	return s.openRootRegularFile(ctx, fileID, "", func(k Kind) bool {
-		return k == KindVideo || k == KindDisc
+		return k == KindVideo || k == KindDisc || k == KindImage
 	})
 }
 
@@ -892,7 +892,7 @@ func (s *Service) OpenGUID(ctx context.Context, guid string) (*os.File, error) {
 		return s.OpenFile(ctx, id)
 	}
 	return s.openRootRegularFile(ctx, id, guid, func(k Kind) bool {
-		return k == KindVideo || k == KindDisc
+		return k == KindVideo || k == KindDisc || k == KindImage
 	})
 }
 

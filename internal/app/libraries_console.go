@@ -475,7 +475,7 @@ func (c *librariesConsole) decorateLocalized(ctx context.Context, lib core.Libra
 				if count, err := local.LibraryFileCount(ctx, lib.ID); err == nil {
 					dto.FileCount = &count
 				}
-				if lib.MediaType == core.TypeHomeVideo {
+				if lib.MediaType.PersonalFiles() {
 					if emptyByPolicy {
 						dto.setVisibleCount(0, false)
 					} else if count, err := local.CountPersonalItems(ctx, lib.ID); err == nil {
@@ -492,7 +492,7 @@ func (c *librariesConsole) decorateLocalized(ctx context.Context, lib core.Libra
 				}
 			}
 		}
-		if lib.MediaType == core.TypeHomeVideo {
+		if lib.MediaType.PersonalFiles() {
 			break
 		}
 		if emptyByPolicy {
@@ -545,10 +545,10 @@ func libraryScopeFilter(lib core.Library, req core.Filter) core.Filter {
 	if lib.Source == core.LibraryCatalog && !lib.ArrBacked() && !lib.FolderOnly() {
 		f.ManualLibraryID = lib.ID
 	}
-	if lib.MediaType == core.TypeHomeVideo {
+	if lib.MediaType.PersonalFiles() {
 		// A folder can contain catalogue-matched movies and shows. Keep
 		// their native types and scope the lookup to this library's files.
-		if f.Type == core.TypeHomeVideo {
+		if f.Type.PersonalFiles() {
 			f.Type = ""
 		}
 		if lib.Source == core.LibraryCatalog && len(f.CatalogueSources) == 0 {
@@ -973,7 +973,7 @@ func (c *librariesConsole) handler() http.Handler {
 			if len(body.Sources) == 0 {
 				options = append(options, libraries.WithCatalogueSources([]string{}))
 			}
-		} else if media == core.TypeHomeVideo {
+		} else if media.PersonalFiles() {
 			libError(w, 400, "Choose a folder")
 			return
 		}

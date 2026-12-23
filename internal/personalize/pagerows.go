@@ -252,7 +252,7 @@ func (e *Engine) homeRecentWindows(ctx context.Context, pl *pagePlan, r *rule, u
 			continue
 		}
 		window := homeRecentWindow{library: lib}
-		if lib.MediaType == core.TypeHomeVideo && lib.Plugin == "" {
+		if lib.MediaType.PersonalFiles() && lib.Plugin == "" {
 			// Decide from the row's configuration. A shared row can appear
 			// to have one library left after applying the viewer's grants.
 			if !dedicated || e.opts.PersonalRecent == nil {

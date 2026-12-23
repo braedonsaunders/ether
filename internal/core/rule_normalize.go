@@ -14,6 +14,8 @@ func NormalizeRuleMediaType(s string) string {
 		return "movie"
 	case "show", "shows", "tv", "tv shows", "series":
 		return "show"
+	case "photo", "photos":
+		return "photo"
 	case "mixed":
 		return "mixed"
 	case "season", "seasons":

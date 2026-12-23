@@ -214,7 +214,7 @@ func (s *Service) localPersonalAncestors(ctx context.Context, v *core.User, key 
 func wantsPersonalUnservedType(unserved []string) bool {
 	for _, kind := range unserved {
 		switch strings.ToLower(kind) {
-		case "folder", "video":
+		case "folder", "video", "photo":
 			return true
 		}
 	}
@@ -270,9 +270,13 @@ func (s *Service) pageAndFilterPersonal(ctx context.Context, v *core.User, lib c
 		check.Level = ""
 		check.Filter.Query, check.Filter.TitleFilters, check.Filter.ExcludeKeys = "", nil, nil
 		check.Filter.MinRuntime, check.Filter.MaxRuntime, check.Filter.ExcludeRuntimes = 0, 0, nil
+		class, level, itemType := core.MediaClassVideo, "video", "Video"
+		if lib.MediaType == core.TypePhoto {
+			class, level, itemType = core.MediaClassPhoto, "photo", "Photo"
+		}
 		for _, title := range []core.Title{
-			{Type: core.TypeShow, KindLevel: "folder", MBItemType: "Folder", MediaRole: core.MediaRoleCollection, MediaClass: core.MediaClassVideo},
-			{Type: core.TypeMovie, KindLevel: "video", MBItemType: "Video", MediaRole: core.MediaRoleItem, MediaClass: core.MediaClassVideo},
+			{Type: core.TypeShow, KindLevel: "folder", MBItemType: "Folder", MediaRole: core.MediaRoleCollection, MediaClass: class},
+			{Type: core.TypeMovie, KindLevel: level, MBItemType: itemType, MediaRole: core.MediaRoleItem, MediaClass: class},
 		} {
 			if !matchesStaticItemQuery(title, check) {
 				q.ExcludedTypes = append(slices.Clone(q.ExcludedTypes), core.MediaType(title.KindLevel))
@@ -396,7 +400,7 @@ func (s *Service) localPersonalLibraryItems(ctx context.Context, v *core.User, d
 	if q.CollectionKey != 0 || wantsCataloguePerson(q.Filter) {
 		return core.Page{}, false, nil
 	}
-	if lib.MediaType == core.TypeHomeVideo {
+	if lib.MediaType.PersonalFiles() {
 		if q.CatalogueOnly {
 			return core.Page{}, false, nil
 		}

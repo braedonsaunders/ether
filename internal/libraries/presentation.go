@@ -434,8 +434,12 @@ func ResolveCataloguePresentations(mediaType core.MediaType, stored core.Present
 	if isShow {
 		velaType, plexBase, mbType, stremioType, xtreamCat, siloType = "shows", "show", "tvshows", "series", "series", "tvshows"
 	}
+	mediaClass := core.MediaClassVideo
 	if mediaType == core.TypeHomeVideo {
 		mbType = "homevideos"
+	}
+	if mediaType == core.TypePhoto {
+		plexBase, mbType, mediaClass = "photo", "photos", core.MediaClassPhoto
 	}
 	avail := core.Presentations{
 		Vela:         &core.VelaPresentation{Type: velaType},
@@ -444,6 +448,11 @@ func ResolveCataloguePresentations(mediaType core.MediaType, stored core.Present
 		Stremio:      &core.StremioPresentation{Type: stremioType},
 		Xtream:       &core.XtreamPresentation{Category: xtreamCat},
 		Silo:         &core.SiloPresentation{Type: siloType},
+	}
+
+	if mediaClass == core.MediaClassPhoto {
+		// These apps have no photo viewer.
+		avail.Vela, avail.Stremio, avail.Xtream, avail.Silo = nil, nil, nil, nil
 	}
 
 	type spec struct {
@@ -471,6 +480,10 @@ func ResolveCataloguePresentations(mediaType core.MediaType, stored core.Present
 	}
 	apps := make([]core.ResolvedAppPresentation, 0, len(specs))
 	for _, sp := range specs {
+		if mediaClass == core.MediaClassPhoto && sp.app != "plex" && sp.app != "mediaBrowser" {
+			apps = append(apps, core.ResolvedAppPresentation{App: sp.app, Reason: "This app does not show photos."})
+			continue
+		}
 		ov := overrides.Get(sp.app)
 		enabled := sp.hasOn
 		if isBuiltin {
@@ -494,7 +507,7 @@ func ResolveCataloguePresentations(mediaType core.MediaType, stored core.Present
 		})
 	}
 	return core.ResolvedPresentations{
-		MediaClass:  core.MediaClassVideo,
+		MediaClass:  mediaClass,
 		AdapterOnly: adapterOnly && !isBuiltin,
 		Effective:   eff,
 		Available:   avail,

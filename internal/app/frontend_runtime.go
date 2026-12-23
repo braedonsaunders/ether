@@ -438,7 +438,7 @@ func newFrontendRuntime(a *App, cfg config.Config) (*frontendRuntime, error) {
 		}
 		var kindStreams frontend.KindStreams
 		if a.pluginsRT != nil && a.pluginsRT.kindResolver != nil {
-			kindStreams = surfaceKindStreams{inner: a.pluginsRT.kindResolver, surface: string(id)}
+			kindStreams = surfaceKindStreams{app: a, inner: a.pluginsRT.kindResolver, surface: string(id)}
 		}
 		var viewerAdmin frontend.ViewerAdmin
 		if id == "jellyfin" || id == "emby" {

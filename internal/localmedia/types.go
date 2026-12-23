@@ -9,6 +9,7 @@ package localmedia
 import (
 	"context"
 	"errors"
+	"path"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -358,6 +359,9 @@ type PersonalItem struct {
 	identityVersion scan.FileVersion
 }
 
+// Photo reports whether the item is a picture rather than a video.
+func (it PersonalItem) Photo() bool { return scan.ListedFileKind(path.Base(it.RelPath)) == scan.Image }
+
 // Version returns the scanner's evidence for this stored file.
 func (f File) Version() scan.FileVersion {
 	return scan.FileVersion{Size: f.Size, ModTime: f.ModTime, Key: scan.FileKey(f.Key)}
@@ -421,6 +425,7 @@ type PreviewCounts struct {
 	Shows      int  `json:"shows"`
 	NeedsLook  int  `json:"needsLook"`
 	Personal   int  `json:"personal"`
+	Photos     int  `json:"photos"`
 	Unreadable int  `json:"unreadable"`
 	Sampled    int  `json:"sampled"`
 	Capped     bool `json:"capped"`

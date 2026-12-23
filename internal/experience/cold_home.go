@@ -35,7 +35,7 @@ func ColdHomeRows(ctx context.Context, viewer *core.User, libraries []Library, v
 		var more bool
 		var err error
 		switch library.Type {
-		case core.TypeHomeVideo:
+		case core.TypeHomeVideo, core.TypePhoto:
 			if personalRecent == nil {
 				continue
 			}

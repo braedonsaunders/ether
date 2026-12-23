@@ -240,6 +240,18 @@ func TestResolveKindPresentations_PureInferenceShapes(t *testing.T) {
 	})
 }
 
+func TestPhotoLibraryPresentsToPlexAndMediaBrowserOnly(t *testing.T) {
+	got := ResolveCataloguePresentations(core.TypePhoto, core.Presentations{}, core.PresentationOverrides{}, true)
+	if p := got.Effective; p.Plex == nil || p.Plex.Base != "photo" || p.MediaBrowser == nil || p.MediaBrowser.CollectionType != "photos" ||
+		p.Vela != nil || p.Stremio != nil || p.Xtream != nil || p.Silo != nil {
+		t.Errorf("a photo library presents as %+v", p)
+	}
+	on := true
+	if _, _, err := ApplyAppSwitches(got, core.PresentationOverrides{}, AppSwitchPatch{Stremio: &on}); err == nil {
+		t.Error("an app without photos accepted the library")
+	}
+}
+
 func TestResolveKindPresentations_PrecedenceAndPartialItemTypes(t *testing.T) {
 	// Explicit kind.media + level.role beats present.mediaBrowser and level key names.
 	r := ResolveKindPresentations(KindPresentationInput{

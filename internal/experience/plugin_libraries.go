@@ -299,7 +299,7 @@ func (c *pluginCursorCache) dropOffset(key pluginCursorKey) {
 }
 
 func filterMediaType(lib core.Library) core.MediaType {
-	if lib.MediaType == core.TypeHomeVideo {
+	if lib.MediaType.PersonalFiles() {
 		return ""
 	}
 	if lib.FolderOnly() || lib.Source == core.LibraryCatalog {

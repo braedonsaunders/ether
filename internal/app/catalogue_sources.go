@@ -126,7 +126,7 @@ func (c *librariesConsole) handleCatalogueSources(w http.ResponseWriter, r *http
 		if roots, err := local.ListRoots(r.Context(), 0); err == nil {
 			for _, root := range roots {
 				out = append(out, catalogueSource{ID: core.FolderSource(root.ID), Name: root.Path, Group: "folder",
-					MediaTypes: []string{"movie", "show", string(core.TypeHomeVideo)}, Enabled: true, Health: "ok", Libraries: []catalogueLibrary{}})
+					MediaTypes: []string{"movie", "show", string(core.TypeHomeVideo), string(core.TypePhoto)}, Enabled: true, Health: "ok", Libraries: []catalogueLibrary{}})
 			}
 		}
 	}

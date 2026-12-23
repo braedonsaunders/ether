@@ -69,6 +69,13 @@ const (
 const FolderSourcePrefix = "folder:"
 const TypeHomeVideo MediaType = "home-video"
 
+// TypePhoto is a library of the pictures in its folders.
+const TypePhoto MediaType = "photo"
+
+// PersonalFiles reports whether a library of this type lists its folders'
+// files themselves instead of catalogue titles.
+func (t MediaType) PersonalFiles() bool { return t == TypeHomeVideo || t == TypePhoto }
+
 func FolderSource(id int64) string { return FolderSourcePrefix + strconv.FormatInt(id, 10) }
 
 func IsFolderSource(id string) bool { return strings.HasPrefix(id, FolderSourcePrefix) }
@@ -79,7 +86,7 @@ func (l Library) HasFolderSources() bool {
 
 // FolderOnly enables the dedicated indexed catalogue read for owned titles.
 func (l Library) FolderOnly() bool {
-	return (l.HasFolderSources() || l.Source == LibraryCatalog && (l.MediaType == "" || l.MediaType == TypeHomeVideo)) && !slices.ContainsFunc(l.Sources, func(id string) bool {
+	return (l.HasFolderSources() || l.Source == LibraryCatalog && (l.MediaType == "" || l.MediaType.PersonalFiles())) && !slices.ContainsFunc(l.Sources, func(id string) bool {
 		return !IsFolderSource(id) && !IsLocalCatalogueSource(id)
 	})
 }

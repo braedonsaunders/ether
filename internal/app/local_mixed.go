@@ -108,7 +108,7 @@ func (l localPersonalAdapter) BrowseMixedTitleRank(ctx context.Context, viewer *
 	personalQ.Types = nil
 	var folders, videos bool
 	if !q.CatalogueOnly {
-		folders, videos = personalQueryKinds(personalQ)
+		folders, videos = personalQueryKinds(personalQ, lib.MediaType)
 	}
 	vctx := core.WithLibraryVisibilityScope(core.WithCatalogViewer(ctx, active), q.Filter)
 	keys, total, err := svc.BrowseMixedTitleKeys(vctx, lib.ID, localmedia.PersonalBrowse{

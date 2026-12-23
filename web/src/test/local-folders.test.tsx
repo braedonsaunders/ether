@@ -184,6 +184,39 @@ describe("Local folders console UI", () => {
     });
   });
 
+  it("creates a Photos library from a folder of pictures", async () => {
+    const { fake } = renderApp("/libraries", { latencyMs: 15 });
+    fireEvent.click(await screen.findByRole("button", { name: "New library" }, wait));
+    const picker = within(await screen.findByRole("dialog", { name: "New library" }));
+    fireEvent.click(await picker.findByRole("button", { name: "Folder on this server" }));
+    await picker.findByRole("list", { name: "Subfolders" }, wait);
+    fireEvent.change(picker.getByRole("textbox", { name: "Go to folder path" }), {
+      target: { value: "/srv/media/Photos" },
+    });
+    fireEvent.click(picker.getByRole("button", { name: "Preview" }));
+    expect(await picker.findByRole("status", { name: "Folder preview" }, wait)).toHaveTextContent(
+      "1,280 photos",
+    );
+
+    fireEvent.click(picker.getByRole("button", { name: "Add folder" }));
+    fireEvent.click(await picker.findByRole("button", { name: "Continue" }, wait));
+    fireEvent.click(picker.getByRole("button", { name: /Everything from this source/ }));
+    expect(await screen.findByRole("radio", { name: "Photos" })).toBeChecked();
+    expect(screen.queryByText("Details from")).not.toBeInTheDocument();
+
+    fireEvent.change(await screen.findByLabelText("Library name"), {
+      target: { value: "Family Photos" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Create library" }));
+    expect(
+      await screen.findByRole("heading", { name: "Family Photos", level: 1 }, wait),
+    ).toBeVisible();
+    expect(await screen.findByText("No photos yet", {}, wait)).toBeVisible();
+    expect(
+      calls(fake, "POST", "/libraries").find((call) => call.path === "/libraries")?.body,
+    ).toMatchObject({ mediaType: "photo", folderPaths: ["/srv/media/Photos"] });
+  });
+
   it("renders online and offline folders in one list and handles rescan, change, and safe remove confirmation", async () => {
     const { fake } = renderApp("/libraries/1/sources");
 

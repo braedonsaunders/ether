@@ -173,8 +173,20 @@ const missingEpisodeCoordinates = `match_state='matched' AND match_kind='episode
 const identifyEligible = ` FROM local_files
 		WHERE root_id=? AND missing_since=0 AND unreadable=0 AND kind IN (?,?,?)`
 
+// identifyArgs binds identifyEligible to the kinds a root's library lists.
+func (s *Service) identifyArgs(ctx context.Context, rootID int64) ([]any, error) {
+	photos, err := s.photoRoot(ctx, rootID)
+	if photos {
+		return []any{rootID, int(KindImage), int(KindImage), int(KindImage)}, err
+	}
+	return []any{rootID, int(KindVideo), int(KindDisc), int(KindStrm)}, err
+}
+
 func (s *Service) selectIdentifyDirs(ctx context.Context, rootID int64, refreshLegacy bool, selectDir func(string) error) error {
-	args := []any{rootID, int(KindVideo), int(KindDisc), int(KindStrm)}
+	args, err := s.identifyArgs(ctx, rootID)
+	if err != nil {
+		return err
+	}
 	rows, err := s.db.QueryContext(ctx, "SELECT DISTINCT dir"+identifyEligible+` AND match_state<>'ignored'
 			AND ((?=1 AND match_evidence='') OR (manual=0 AND match_source NOT IN ('arr','owner','manual')
 			AND (match_state='unmatched' OR (match_state='needs_look' AND match_evidence NOT LIKE 'review:%')
@@ -207,7 +219,10 @@ func (s *Service) selectIdentifyDirs(ctx context.Context, rootID int64, refreshL
 // dirsNeedingIdentify finds files that need another pass even if the scanner
 // skipped their directory because its contents have not changed.
 func (s *Service) dirsNeedingIdentify(ctx context.Context, rootID int64, arr map[string]identify.ArrInfo, selected map[string]bool, full, refreshLegacy bool, subtree string) error {
-	args := []any{rootID, int(KindVideo), int(KindDisc), int(KindStrm)}
+	args, err := s.identifyArgs(ctx, rootID)
+	if err != nil {
+		return err
+	}
 	if full {
 		if err := s.selectIdentifyDirs(ctx, rootID, refreshLegacy, func(dir string) error {
 			selected[dir] = true

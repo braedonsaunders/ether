@@ -6,6 +6,7 @@ import {
   ChevronRight,
   Film,
   Folder,
+  Image as ImageIcon,
   Search,
   Video,
 } from "lucide-react";
@@ -501,8 +502,16 @@ export function LocalNeedsLookDrawer({
   );
 }
 
-/** Sub-tab: Home videos (personal items), browsable by folder in a full-width list. */
-export function LocalHomeVideosTab({ libraryId }: { libraryId: number }) {
+/** Home videos or photos, browsable by folder in a full-width list. */
+export function LocalHomeVideosTab({
+  libraryId,
+  photos = false,
+}: {
+  libraryId: number;
+  photos?: boolean;
+}) {
+  const title = photos ? t("Photos") : t("Home videos");
+  const ItemIcon = photos ? ImageIcon : Film;
   const personal = useAsync(
     (signal) => localFoldersApi.personal(libraryId, { limit: 500 }, signal),
     [libraryId],
@@ -548,7 +557,10 @@ export function LocalHomeVideosTab({ libraryId }: { libraryId: number }) {
       ) : null}
       {personal.loading && !personal.data ? <LoadingRows rows={3} /> : null}
       {!personal.loading && !personal.error && items.length === 0 ? (
-        <EmptyState icon={<Film size={22} aria-hidden />} title={t("No home videos yet")} />
+        <EmptyState
+          icon={<ItemIcon size={22} aria-hidden />}
+          title={photos ? t("No photos yet") : t("No home videos yet")}
+        />
       ) : null}
 
       {items.length > 0 && folderPath.length > 0 ? (
@@ -563,7 +575,7 @@ export function LocalHomeVideosTab({ libraryId }: { libraryId: number }) {
             <ArrowUp size={15} />
           </Button>
           <nav
-            aria-label={t("Home video folders")}
+            aria-label={photos ? t("Photo folders") : t("Home video folders")}
             className="flex min-w-0 flex-wrap items-center gap-1.5 text-sm"
           >
             <button
@@ -571,7 +583,7 @@ export function LocalHomeVideosTab({ libraryId }: { libraryId: number }) {
               onClick={() => setFolderPath([])}
               className="text-fg-muted hover:text-fg hover:underline max-md:inline-flex max-md:min-h-10 max-md:items-center"
             >
-              {t("Home videos")}
+              {title}
             </button>
             {folderPath.map((segment, index) => (
               <Fragment key={`${segment}-${index}`}>
@@ -596,7 +608,7 @@ export function LocalHomeVideosTab({ libraryId }: { libraryId: number }) {
       ) : null}
 
       {items.length > 0 ? (
-        <ul aria-label={t("Home videos")} className="divide-y divide-border">
+        <ul aria-label={title} className="divide-y divide-border">
           {subfolders.map((sub) => (
             <li key={`folder:${sub.name}`}>
               <button
@@ -607,9 +619,13 @@ export function LocalHomeVideosTab({ libraryId }: { libraryId: number }) {
                 <Folder size={18} className="shrink-0 text-fg-muted" aria-hidden />
                 <span className="min-w-0 flex-1 truncate font-medium text-fg">{sub.name}</span>
                 <span className="text-xs text-fg-muted">
-                  {tn(sub.count, "{count} video", "{count} videos", {
-                    count: formatNumber(sub.count, 0),
-                  })}
+                  {photos
+                    ? tn(sub.count, "{count} photo", "{count} photos", {
+                        count: formatNumber(sub.count, 0),
+                      })
+                    : tn(sub.count, "{count} video", "{count} videos", {
+                        count: formatNumber(sub.count, 0),
+                      })}
                 </span>
                 <ChevronRight size={16} className="shrink-0 text-fg-subtle" aria-hidden />
               </button>
@@ -627,7 +643,7 @@ export function LocalHomeVideosTab({ libraryId }: { libraryId: number }) {
               .join(" · ");
             return (
               <li key={`file:${video.fileId}`} className="flex items-center gap-3 py-3.5 text-sm">
-                <Film size={18} className="shrink-0 text-fg-muted" aria-hidden />
+                <ItemIcon size={18} className="shrink-0 text-fg-muted" aria-hidden />
                 <div className="min-w-0 flex-1">
                   <p className="truncate font-medium text-fg">{video.title}</p>
                   {meta ? <p className="truncate text-xs text-fg-muted">{meta}</p> : null}

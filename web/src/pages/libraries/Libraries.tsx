@@ -86,6 +86,7 @@ function LibrariesIndex() {
 function sourceBadge(lib: Library): string {
   if (lib.source === "builtin") return lib.mediaType === "show" ? t("TV shows") : t("Movies");
   if (lib.mediaType === "home-video") return t("Home videos");
+  if (lib.mediaType === "photo") return t("Photos");
   if (lib.source === "catalogue") return t("Catalogue sources");
   if (lib.source === "collection") return t("Collection");
   return lib.pluginName || lib.pluginId || t("Plugin");

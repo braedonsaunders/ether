@@ -267,6 +267,16 @@ export function FolderSourceBrowserBody({ browser }: { browser: FolderSourceBrow
               count: formatNumber(browser.counts.personal, 0),
             })
           : null,
+        browser.counts.photos > 0 &&
+        browser.counts.movies +
+          browser.counts.shows +
+          browser.counts.needsLook +
+          browser.counts.personal ===
+          0
+          ? tn(browser.counts.photos, "{count} photo", "{count} photos", {
+              count: formatNumber(browser.counts.photos, 0),
+            })
+          : null,
         browser.counts.unreadable > 0
           ? tn(browser.counts.unreadable, "{count} unreadable file", "{count} unreadable files", {
               count: formatNumber(browser.counts.unreadable, 0),

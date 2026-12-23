@@ -693,7 +693,7 @@ func (e *Engine) recentlyAddedForSection(ctx context.Context, user *core.User, t
 		fetchLimit = prefix
 	}
 	var page core.Page
-	if t != core.TypeHomeVideo {
+	if !t.PersonalFiles() {
 		q := core.BrowseQuery{Filter: core.Filter{Type: t, KnownAddedDate: true, MaxContentRating: user.MaxContentRating}, Sort: core.SortAdded, Desc: true, Limit: fetchLimit, NoTotal: true}
 		var err error
 		if sectionID > 0 && e.opts.BrowsePageLibrary != nil {

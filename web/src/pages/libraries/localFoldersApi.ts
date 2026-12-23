@@ -45,6 +45,7 @@ export interface LocalPreviewCounts {
   shows: number;
   needsLook: number;
   personal: number;
+  photos: number;
   unreadable: number;
   sampled: number;
   capped: boolean;

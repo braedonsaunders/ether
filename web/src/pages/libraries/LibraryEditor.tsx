@@ -11,6 +11,7 @@ import { getLocale, t } from "../../i18n";
 import { errorMessage } from "../../lib/api";
 import { useAsync } from "../../lib/hooks";
 import {
+  listsOwnFiles,
   librariesApi,
   libraryKindLabel,
   type CatalogueSource,
@@ -39,6 +40,8 @@ function inferFolderMediaType(
   let movies = 0;
   let shows = 0;
   let personal = 0;
+  let photos = 0;
+  let unmatched = 0;
   let hasAny = false;
   for (const path of folderPaths) {
     const counts = previews[path];
@@ -47,9 +50,13 @@ function inferFolderMediaType(
     movies += counts.movies;
     shows += counts.shows;
     personal += counts.personal;
+    photos += counts.photos;
+    unmatched += counts.needsLook;
   }
   if (!hasAny) return "";
   if (movies === 0 && shows === 0 && personal > 0) return "home-video";
+  // Films keep posters beside them, so only a folder without videos is photos.
+  if (movies + shows + personal + unmatched === 0 && photos > 0) return "photo";
   if (movies > 0 && shows === 0 && personal === 0) return "movie";
   if (shows > 0 && movies === 0 && personal === 0) return "show";
   return "";
@@ -162,6 +169,9 @@ export function NewLibraryDrawer({
       }
       if (kinds.every((kind) => kind.key !== "home-video")) {
         kinds.push({ key: "home-video", label: "Home videos" });
+      }
+      if (kinds.every((kind) => kind.key !== "photo")) {
+        kinds.push({ key: "photo", label: "Photos" });
       }
     } else if (canMix) {
       const hasMovie = picked.some((source) => source.mediaTypes.includes("movie"));
@@ -465,13 +475,13 @@ export function LibraryEditor({
       const lib = await librariesApi.create(
         name.trim(),
         type,
-        type === "home-video" ? [] : rules,
-        type === "home-video" ? "show" : fallback,
+        listsOwnFiles(type) ? [] : rules,
+        listsOwnFiles(type) ? "show" : fallback,
         undefined,
         lists.length
           ? [...(sources ?? []), ...lists.map((list) => libraryListSourceID(type, list))]
           : sources,
-        type === "home-video" ? undefined : metadataSource || undefined,
+        listsOwnFiles(type) ? undefined : metadataSource || undefined,
         folderPaths,
       );
       toast.success(t("Library created"));
@@ -544,7 +554,7 @@ export function LibraryEditor({
             aria-label={t("Library name")}
           />
         </label>
-        {type !== "home-video" ? (
+        {!listsOwnFiles(type) ? (
           <label className="library-field">
             <span>{t("Details from")}</span>
             <LibraryMetadataSource
@@ -560,7 +570,7 @@ export function LibraryEditor({
             {t("Titles from: {sources}", { sources: sourceNames.join(", ") })}
           </p>
         ) : null}
-        {!allTitles && type !== "home-video" ? (
+        {!allTitles && !listsOwnFiles(type) ? (
           <>
             <RulesPanel
               sources={
@@ -651,7 +661,7 @@ export function CollectionLibraryEditor({
         effectiveType,
         undefined,
         sourceIds,
-        effectiveType === "home-video" ? undefined : metadataSource || undefined,
+        listsOwnFiles(effectiveType) ? undefined : metadataSource || undefined,
       );
       toast.success(t("Library created"));
       onCreated(lib);
@@ -731,7 +741,7 @@ export function CollectionLibraryEditor({
             aria-label={t("Library name")}
           />
         </label>
-        {effectiveType && effectiveType !== "home-video" && !effectiveType.startsWith("plugin:") ? (
+        {effectiveType && !listsOwnFiles(effectiveType) && !effectiveType.startsWith("plugin:") ? (
           <label className="library-field">
             <span>{t("Details from")}</span>
             <LibraryMetadataSource

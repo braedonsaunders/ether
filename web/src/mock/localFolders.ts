@@ -28,7 +28,7 @@ const FOLDER_TREE: Record<string, { parent: string; sub: string[] }> = {
   "/srv/backups": { parent: "/srv", sub: [] },
   "/srv/media": {
     parent: "/srv",
-    sub: ["4K Archive", "Home Videos", "Movies", "TV Shows"],
+    sub: ["4K Archive", "Home Videos", "Movies", "Photos", "TV Shows"],
   },
   "/srv/media/Movies": {
     parent: "/srv/media",
@@ -56,6 +56,7 @@ const FOLDER_TREE: Record<string, { parent: string; sub: string[] }> = {
     sub: [],
   },
   "/srv/media/Home Videos/Birthdays": { parent: "/srv/media/Home Videos", sub: [] },
+  "/srv/media/Photos": { parent: "/srv/media", sub: [] },
   "/srv/media/4K Archive": { parent: "/srv/media", sub: ["Remuxes"] },
   "/srv/media/4K Archive/Remuxes": { parent: "/srv/media/4K Archive", sub: [] },
   "/mnt": { parent: "/", sub: ["nas", "restricted", "usb-drive"] },
@@ -72,6 +73,7 @@ const PREVIEW_FIXTURES: Record<string, LocalPreviewCounts> = {
     shows: 310,
     needsLook: 14,
     personal: 3,
+    photos: 0,
     unreadable: 2,
     sampled: 1572,
     capped: false,
@@ -81,6 +83,7 @@ const PREVIEW_FIXTURES: Record<string, LocalPreviewCounts> = {
     shows: 0,
     needsLook: 9,
     personal: 0,
+    photos: 0,
     unreadable: 1,
     sampled: 1253,
     capped: false,
@@ -90,6 +93,7 @@ const PREVIEW_FIXTURES: Record<string, LocalPreviewCounts> = {
     shows: 310,
     needsLook: 5,
     personal: 0,
+    photos: 0,
     unreadable: 1,
     sampled: 1840,
     capped: false,
@@ -99,8 +103,19 @@ const PREVIEW_FIXTURES: Record<string, LocalPreviewCounts> = {
     shows: 0,
     needsLook: 0,
     personal: 42,
+    photos: 0,
     unreadable: 0,
     sampled: 42,
+    capped: false,
+  },
+  "/srv/media/Photos": {
+    movies: 0,
+    shows: 0,
+    needsLook: 0,
+    personal: 0,
+    photos: 1280,
+    unreadable: 0,
+    sampled: 0,
     capped: false,
   },
   "/srv/media/4K Archive": {
@@ -108,6 +123,7 @@ const PREVIEW_FIXTURES: Record<string, LocalPreviewCounts> = {
     shows: 14,
     needsLook: 2,
     personal: 0,
+    photos: 0,
     unreadable: 0,
     sampled: 296,
     capped: false,
@@ -324,6 +340,7 @@ export function createLocalFoldersMock(deps: LocalFoldersMockDeps) {
         shows: 26,
         needsLook: 3,
         personal: 4,
+        photos: 0,
         unreadable: 0,
         sampled: 412,
         capped: false,
@@ -407,7 +424,11 @@ export function createLocalFoldersMock(deps: LocalFoldersMockDeps) {
             lastScanStarted: ts,
             lastScanFinished: ts,
             fileCount: preview
-              ? preview.movies + preview.shows + preview.needsLook + preview.personal
+              ? preview.movies +
+                preview.shows +
+                preview.needsLook +
+                preview.personal +
+                preview.photos
               : 0,
             needsLookCount: preview ? preview.needsLook : 0,
             unreadableCount: preview ? preview.unreadable : 0,

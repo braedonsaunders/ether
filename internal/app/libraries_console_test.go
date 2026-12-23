@@ -1096,7 +1096,7 @@ func TestLibrariesConsoleDefaultsMixedAndArrGuard(t *testing.T) {
 		}
 	}
 	if _, err := a.libraries.CreateWithSources(ctx, "Bad Kind", "bogus", nil, "show", core.Presentations{}, nil); err == nil ||
-		!strings.Contains(err.Error(), "movie, show, home-video, or empty for mixed") {
+		!strings.Contains(err.Error(), "movie, show, home-video, photo, or empty for mixed") {
 		t.Fatalf("invalid mediaType error = %v, want updated kinds list", err)
 	}
 

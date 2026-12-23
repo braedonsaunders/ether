@@ -564,8 +564,8 @@ stay where they are, and you don't need Sonarr or Radarr.
 
 1. Open **Libraries › New library** and choose **Folder on this server**. Add one
    or more folders Ether can read.
-2. Choose **Movies**, **TV shows**, **Movies & TV shows** or **Home videos**, and
-   name the library.
+2. Choose **Movies**, **TV shows**, **Movies & TV shows**, **Home videos** or
+   **Photos**, and name the library.
 
 To add a folder to a library you already have, open the library's **Sources**
 tab and choose **Add source**. When you have a matching file, Ether plays it
@@ -575,6 +575,8 @@ listed under **Unmatched files** in the **Sources** tab.
 **Home videos** is for family recordings and anything else that isn't in a film
 catalogue. A folder library for movies or shows also has a **Home videos** tab:
 choose **It's a home video** on an unmatched file to move it there.
+
+**Photos** shows the pictures in your folders in Plex, Jellyfin and Emby apps.
 
 File names, Docker and network paths, discs and shared drives are covered in
 [Add local files](local-files.md).

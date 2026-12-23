@@ -702,6 +702,12 @@ func (a Source) personalEntries(ctx context.Context, req frontend.ArtworkRequest
 	}
 	fileID, isFile := req.Item.LocalFileID()
 	stamp := strings.TrimSpace(title.PosterPath)
+	if cover, ok := strings.CutPrefix(stamp, frontend.PersonalPosterPrefix); ok && !isFile {
+		// A photo folder borrows one of its pictures.
+		id, _, _ := strings.Cut(cover, "/")
+		fileID, _ = strconv.ParseInt(id, 10, 64)
+		isFile = fileID > 0
+	}
 	if isFile && stamp == "" {
 		stamp = fmt.Sprintf("%s%d", frontend.PersonalPosterPrefix, fileID)
 	}

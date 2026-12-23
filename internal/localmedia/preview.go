@@ -8,10 +8,15 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+
+	"github.com/braedonsaunders/ether/internal/localmedia/scan"
 )
 
 // PreviewSampleCap bounds a folder preview walk.
 const PreviewSampleCap = 500
+
+// photoPreviewCap ends the preview of a folder that has shown only pictures.
+const photoPreviewCap = 5000
 
 var videoExts = map[string]bool{
 	".mkv": true, ".mp4": true, ".avi": true, ".mov": true, ".m4v": true,
@@ -85,6 +90,13 @@ func Preview(ctx context.Context, idf Identifier, rootPath string, cap int) (Pre
 			kind = KindNFO
 		case ext == ".strm":
 			kind = KindStrm
+		case scan.ListedFileKind(d.Name()) == scan.Image:
+			counts.Photos++
+			if counts.Sampled == 0 && counts.Photos >= photoPreviewCap {
+				counts.Capped = true
+				return filepath.SkipAll
+			}
+			return nil
 		default:
 			return nil
 		}

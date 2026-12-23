@@ -249,7 +249,7 @@ func (s *Service) CreateWithSources(ctx context.Context, name string, mediaType 
 		return core.Library{}, fmt.Errorf("%w: library needs a name with letters or digits", ErrInvalid)
 	}
 	if mediaType != "" && !SupportsCatalogueKind(mediaType) {
-		return core.Library{}, fmt.Errorf("%w: library type must be movie, show, home-video, or empty for mixed", ErrInvalid)
+		return core.Library{}, fmt.Errorf("%w: library type must be movie, show, home-video, photo, or empty for mixed", ErrInvalid)
 	}
 	if err := validatePresentations(p); err != nil {
 		return core.Library{}, err

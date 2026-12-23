@@ -10,10 +10,12 @@ import (
 	"image/color"
 	"image/draw"
 	"image/jpeg"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -27,6 +29,15 @@ import (
 	"github.com/braedonsaunders/ether/internal/localmedia"
 	"github.com/braedonsaunders/ether/internal/localmedia/scan"
 )
+
+const (
+	// photoPreviewEdge fills a TV screen; clients scale thumbnails from it.
+	photoPreviewEdge = 1920
+	maxPhotoBytes    = 100 << 20
+)
+
+// photoPreviewSlots bounds the memory used to decode full-size pictures.
+var photoPreviewSlots = make(chan struct{}, min(4, max(1, runtime.NumCPU()/2)))
 
 var (
 	personalPosterInFlight        sync.Map
@@ -77,6 +88,42 @@ func personalFolderTitle(folder localmedia.PersonalFolder) core.Title {
 	return t
 }
 
+// personalFolderTitles projects folders of one library. A photo folder shows
+// its first picture as its cover.
+func (a *App) personalFolderTitles(ctx context.Context, libID core.LibraryID, folders []localmedia.PersonalFolder) []core.Title {
+	out := make([]core.Title, len(folders))
+	paths := make([]string, len(folders))
+	for i, folder := range folders {
+		out[i], paths[i] = personalFolderTitle(folder), folder.Path
+	}
+	if a.libraries == nil || len(folders) == 0 {
+		return out
+	}
+	if lib, err := a.libraries.Get(ctx, libID); err != nil || lib.MediaType != core.TypePhoto {
+		return out
+	}
+	covers, err := a.localMediaService().FolderCovers(ctx, libID, paths)
+	if err != nil {
+		slog.WarnContext(ctx, "photo folder covers", "library", libID, "err", err)
+	}
+	for i := range out {
+		out[i].MediaClass = core.MediaClassPhoto
+		if cover, ok := covers[paths[i]]; ok {
+			out[i].PosterPath = personalItemTitle(cover).PosterPath
+		}
+	}
+	return out
+}
+
+// personalSampleTitle stands for any item of a library in access checks.
+func personalSampleTitle(lib core.Library) core.Title {
+	item := localmedia.PersonalItem{FileID: 1, LibraryID: lib.ID}
+	if lib.MediaType == core.TypePhoto {
+		item.RelPath = "photo.jpg"
+	}
+	return personalItemTitle(item)
+}
+
 func personalPosterRevision(version scan.FileVersion) string {
 	key := version.Key
 	if key.IsZero() {
@@ -101,6 +148,9 @@ func personalItemTitle(item localmedia.PersonalItem) core.Title {
 		Runtime:    item.Duration,
 		AddedAt:    item.ModTime,
 		PosterPath: stamp,
+	}
+	if item.Photo() {
+		t.KindLevel, t.MBItemType, t.MediaClass = "photo", "Photo", core.MediaClassPhoto
 	}
 	if !item.ModTime.IsZero() {
 		t.PluginAddedAt = item.ModTime.Unix()
@@ -130,7 +180,7 @@ func (a *App) personalStoredTitle(ctx context.Context, key core.RatingKey) (*cor
 			}
 			return nil, err
 		}
-		t := personalFolderTitle(folder)
+		t := a.personalFolderTitles(ctx, folder.LibraryID, []localmedia.PersonalFolder{folder})[0]
 		return &t, nil
 	}
 	if fileID, ok := key.LocalFileID(); ok {
@@ -234,7 +284,7 @@ func (a *App) sharedPersonalArtworkItem(ctx context.Context, viewer *core.User, 
 			}
 			return nil, err
 		}
-		title = personalFolderTitle(folder)
+		title = a.personalFolderTitles(vctx, folder.LibraryID, []localmedia.PersonalFolder{folder})[0]
 	} else if fileID, ok := key.LocalFileID(); ok {
 		item, _, err := svc.GetPersonalItem(vctx, fileID)
 		if err != nil {
@@ -333,8 +383,21 @@ func (a *App) readPersonalPoster(ctx context.Context, viewer *core.User, fileID 
 		return nil, "", core.ErrNotAvailable
 	}
 
+	if cachePath != "" && item.Photo() {
+		select {
+		case photoPreviewSlots <- struct{}{}:
+		case <-ctx.Done():
+			return nil, "", ctx.Err()
+		}
+		a.extractPersonalPoster(ctx, active, item, cacheDir, cachePath)
+		<-photoPreviewSlots
+		if data, err := artwork.ReadCachedJPEG(cachePath); err == nil && len(data) > 0 {
+			return data, "image/jpeg", nil
+		}
+	}
+
 	kitimages.MarkNoStore(ctx)
-	if cachePath != "" {
+	if cachePath != "" && !item.Photo() {
 		a.kickPersonalPosterExtract(active, item, cacheDir, cachePath)
 	}
 	return personalPosterPlaceholderJPEG(), "image/jpeg", nil
@@ -373,7 +436,7 @@ func (a *App) extractPersonalPoster(ctx context.Context, viewer *core.User, item
 		return
 	}
 	ffmpegPath := a.personalPosterFFmpegPath()
-	if ffmpegPath == "" {
+	if ffmpegPath == "" && !item.Photo() {
 		return
 	}
 	svc := a.localMediaService()
@@ -409,7 +472,12 @@ func (a *App) extractPersonalPoster(ctx context.Context, viewer *core.User, item
 	if item.Duration > 0 {
 		seek = min(item.Duration/10, 5*time.Second)
 	}
-	if !runPersonalPosterFFmpeg(ctx, ffmpegPath, fullPath, tmpPath, seek) && seek > 0 {
+	if item.Photo() {
+		if err := writePhotoPreview(fullPath, tmpPath); err != nil {
+			slog.DebugContext(ctx, "photo preview", "file", item.FileID, "err", err)
+			return
+		}
+	} else if !runPersonalPosterFFmpeg(ctx, ffmpegPath, fullPath, tmpPath, seek) && seek > 0 {
 		if !runPersonalPosterFFmpeg(ctx, ffmpegPath, fullPath, tmpPath, 0) {
 			return
 		}
@@ -427,6 +495,25 @@ func (a *App) extractPersonalPoster(ctx context.Context, viewer *core.User, item
 		return
 	}
 	_ = artwork.PublishCachedJPEG(tmpPath, cachePath)
+}
+
+func writePhotoPreview(inputPath, outputPath string) error {
+	st, err := os.Stat(inputPath)
+	if err != nil {
+		return err
+	}
+	if st.Size() > maxPhotoBytes {
+		return kitimages.ErrDimensions
+	}
+	data, err := os.ReadFile(inputPath)
+	if err != nil {
+		return err
+	}
+	out, err := kitimages.PhotoPreview(data, photoPreviewEdge)
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(outputPath, out, 0o600)
 }
 
 func runPersonalPosterFFmpeg(ctx context.Context, ffmpegPath, inputPath, outputPath string, seek time.Duration) bool {

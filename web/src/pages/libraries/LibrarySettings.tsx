@@ -33,6 +33,7 @@ import {
 } from "../releases/qualitySummaryUi";
 import { useQuality } from "../releases/useQuality";
 import {
+  listsOwnFiles,
   librariesApi,
   appTitle,
   publishedTo,
@@ -92,6 +93,7 @@ function presentationHint(value: string): string {
 function unavailableReason(reason?: string): string {
   if (!reason) return t("Not available for this library type.");
   const localized: Record<string, string> = {
+    "This app does not show photos.": t("This app does not show photos."),
     "Plex does not have a book library type.": t("Plex does not have a book library type."),
     "Plex does not have an audiobook library type.": t(
       "Plex does not have an audiobook library type.",
@@ -145,6 +147,7 @@ function previewPresent(resolved: ResolvedPresentations, switches: AppSwitchPatc
 
 function libraryKindValue(lib: Library): string {
   if (lib.mediaType === "home-video") return t("Home videos");
+  if (lib.mediaType === "photo") return t("Photos");
   if (lib.pluginId && lib.kindKey) {
     const kind = lib.kind?.label?.trim() || lib.kindKey || lib.name;
     const plugin = lib.pluginName?.trim() || lib.pluginId?.trim() || "";
@@ -639,7 +642,7 @@ export function LibrarySettings({
   const folderOnly =
     (hasFolderSources ||
       (library.source === "catalogue" &&
-        (!library.mediaType || library.mediaType === "home-video"))) &&
+        (!library.mediaType || listsOwnFiles(library.mediaType)))) &&
     !(library.sources ?? []).some((id) => !id.startsWith("folder:") && !id.startsWith("local:"));
   const hierarchy = formatCatalogueHierarchy(library);
   const loadInProgress = attachedSources.some(
@@ -734,7 +737,7 @@ export function LibrarySettings({
       <div className="grid items-start gap-6 xl:grid-cols-[minmax(0,1fr)_300px]">
         <div className="min-w-0 space-y-6">
           <SettingsSection title={t("Basics")}>
-            {library.source !== "plugin" && library.mediaType !== "home-video" ? (
+            {library.source !== "plugin" && !listsOwnFiles(library.mediaType) ? (
               <SettingsRow
                 setting="library-details-from"
                 title={t("Details from")}
@@ -799,7 +802,7 @@ export function LibrarySettings({
           ) : null}
           {!resolvedPresentations.adapterOnly &&
           library.hasVideo &&
-          library.mediaType !== "home-video" ? (
+          !listsOwnFiles(library.mediaType) ? (
             <LibraryReleasesSection library={library} />
           ) : null}
           {library.source === "plugin" && library.kind?.sync?.mode !== "push" ? (

@@ -101,7 +101,9 @@ func (s *Server) sectionKindList(w http.ResponseWriter, r *http.Request, sec Sec
 		return
 	}
 
-	isPlugin := sec.PluginID != ""
+	// Folders of pictures have none of the catalogue's fields, so a photo
+	// section browses as a plugin's does.
+	isPlugin := sec.PluginID != "" || sec.Type == plexBasePhoto
 	t := sec.Type
 	var pluginRequestedType frontend.MediaType
 	var mixedExplicitType bool
@@ -400,6 +402,9 @@ func pluginSectionRequestedType(sec Section, sub, rawType string) frontend.Media
 		return plexTypeClip
 	}
 	t := typeFromParam(rawType)
+	if t == "" && sec.Type == plexBasePhoto && sec.PluginID == "" && sub != "all" {
+		return sec.Type // recently added pictures, not the folders holding them
+	}
 	if t == "" && sub == "allLeaves" {
 		switch sec.Type {
 		case frontend.MediaType(plexBaseArtist):
@@ -430,7 +435,8 @@ func sanitizePluginSectionQuery(sec Section, q url.Values, iq frontend.ItemQuery
 			iq.Desc = dir == "desc"
 		}
 	}
-	if iq.Sort == frontend.SortKey || iq.Sort != "" && slices.Contains(sec.PluginSorts, string(iq.Sort)) {
+	localSort := sec.PluginID == "" && (iq.Sort == frontend.SortTitle || iq.Sort == frontend.SortAdded)
+	if localSort || iq.Sort == frontend.SortKey || iq.Sort != "" && slices.Contains(sec.PluginSorts, string(iq.Sort)) {
 		out.Sort = iq.Sort
 		out.Desc = iq.Desc
 	}
@@ -510,7 +516,7 @@ func sanitizePluginSectionQuery(sec Section, q url.Values, iq frontend.ItemQuery
 }
 
 func (s *Server) renderKindSectionItems(ctx context.Context, pr *Request, sec Section, t frontend.MediaType, sub string, q url.Values, items []frontend.Title, membershipChecked bool) []model.Metadata {
-	if sec.PluginID != "" {
+	if sec.PluginID != "" || sec.Type == plexBasePhoto {
 		rendered := s.renderTitles(ctx, pr, items, renderOpts{media: true, inSection: true, storedOnly: true})
 		byKey := make(map[string]*frontend.Title, len(items))
 		for i := range items {
@@ -679,6 +685,16 @@ func filterKindChildren(parent *frontend.Title, base string, kids []frontend.Tit
 	return kids
 }
 
+// sectionTyped reports whether a title takes its Plex type from its section:
+// a plugin item, or a picture or folder of a Photos library.
+func sectionTyped(t *frontend.Title) bool {
+	return t.Key.IsPluginKey() || localPhoto(t)
+}
+
+func localPhoto(t *frontend.Title) bool {
+	return t.Key.IsLocalPersonalKey() && t.MediaClass == frontend.MediaClassPhoto
+}
+
 // plexTypeFor is the Plex wire type of a title: the protocol-native base for a
 // plugin item in a music/photo section, the projected type otherwise. It is
 // the single mapping used by detail, children and listings.
@@ -686,7 +702,7 @@ func (s *Server) plexTypeFor(ctx context.Context, t *frontend.Title) string {
 	if t == nil {
 		return ""
 	}
-	if !t.Key.IsPluginKey() {
+	if !sectionTyped(t) {
 		return string(t.Type)
 	}
 	if base, ok := s.kindSectionBaseForTitle(ctx, t); ok {
@@ -700,7 +716,7 @@ func (s *Server) plexTypeFor(ctx context.Context, t *frontend.Title) string {
 // value is false when the title is not a plugin item or its library is not
 // Plex-published.
 func (s *Server) kindSectionBaseForTitle(ctx context.Context, t *frontend.Title) (string, bool) {
-	if t == nil || !t.Key.IsPluginKey() {
+	if t == nil || !sectionTyped(t) {
 		return "", false
 	}
 	if t.LibraryID != 0 {

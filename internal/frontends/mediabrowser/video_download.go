@@ -17,6 +17,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend/kit/caps"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/mediasafety"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/photos"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/rangefile"
 )
 
@@ -41,6 +42,8 @@ func downloadableVideo(title frontend.Title) bool {
 	switch mbItemType(title) {
 	case "Movie", "Episode", "Video":
 		return !mbIsBookItem(title)
+	case "Photo":
+		return photos.Is(title)
 	default:
 		return false
 	}
@@ -111,6 +114,10 @@ func (i *instance) serveItemFile(w http.ResponseWriter, r *http.Request, attachm
 		}
 		return
 	}
+	if photos.Is(detail.Title) {
+		i.servePhotoFile(w, r, viewer, key, attachment)
+		return
+	}
 	runtime, ok := i.host.Sessions.(frontend.SessionRuntime)
 	if !ok || runtime.Playback() == nil {
 		http.NotFound(w, r)
@@ -121,6 +128,32 @@ func (i *instance) serveItemFile(w http.ResponseWriter, r *http.Request, attachm
 		return
 	}
 	i.serveVideoDownload(w, r, ctx, viewer, detail, release, runtime)
+}
+
+func (i *instance) servePhotoFile(w http.ResponseWriter, r *http.Request, viewer *frontend.Viewer, key frontend.RatingKey, attachment bool) {
+	if i.host.KindStreams == nil {
+		http.NotFound(w, r)
+		return
+	}
+	if p, ok := i.host.ViewerPolicy.(frontend.PlaybackAccessPolicy); ok && !p.CanPlay(viewer, true, time.Now()) {
+		http.Error(w, "Forbidden", http.StatusForbidden)
+		return
+	}
+	media, err := i.host.KindStreams.OpenKind(r.Context(), viewer, key, nil)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	if policy, ok := i.host.ViewerPolicy.(frontend.DownloadLimitPolicy); ok && attachment && r.Method != http.MethodHead {
+		decision := policy.AdmitDownload(r.Context(), viewer, key, media.Size)
+		if !decision.Allowed {
+			_ = media.Close()
+			writeDownloadLimit(w, decision)
+			return
+		}
+		policy.RecordDownloadBytes(context.WithoutCancel(r.Context()), viewer, key, decision.Booking, media.Size)
+	}
+	photos.Serve(w, r, media, attachment)
 }
 
 func (i *instance) serveVideoDownload(w http.ResponseWriter, r *http.Request, ctx context.Context, viewer *frontend.Viewer, detail frontend.ItemDetail, release string, runtime frontend.SessionRuntime) {

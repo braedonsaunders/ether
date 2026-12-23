@@ -1,6 +1,6 @@
 import { Film, Folder, ListFilter, Tv, Plug, Layers, ListVideo } from "lucide-react";
 import { textOf } from "../../lib/extend";
-import type { CatalogueSource, Library } from "./api";
+import { listsOwnFiles, type CatalogueSource, type Library } from "./api";
 import { PluginIcon } from "../../components/PluginIcon";
 import { getLocale, t, tn } from "../../i18n";
 
@@ -29,7 +29,7 @@ export function SourceIcon({ source, size = 18 }: { source: CatalogueSource; siz
 
 export function LibrarySourceIcon({ library, size = 18 }: { library: Library; size?: number }) {
   const Icon =
-    library.mediaType === "home-video" || library.sources?.some((id) => id.startsWith("folder:"))
+    listsOwnFiles(library.mediaType) || library.sources?.some((id) => id.startsWith("folder:"))
       ? Folder
       : library.source === "plugin"
         ? Plug

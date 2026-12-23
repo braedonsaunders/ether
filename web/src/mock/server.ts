@@ -4635,6 +4635,7 @@ export function createFakeServer(opts: FakeOptions = {}) {
           { key: "movie", label: "Movies" },
           { key: "show", label: "TV shows" },
           { key: "home-video", label: "Home videos" },
+          { key: "photo", label: "Photos" },
         ],
         sources: [
           ...localFolders.roots().map((root) => ({
@@ -4642,7 +4643,7 @@ export function createFakeServer(opts: FakeOptions = {}) {
             name: root.path,
             owner: "",
             group: "folder",
-            mediaTypes: ["movie", "show", "home-video"],
+            mediaTypes: ["movie", "show", "home-video", "photo"],
             enabled: true,
             health: "ok",
             libraries: [],

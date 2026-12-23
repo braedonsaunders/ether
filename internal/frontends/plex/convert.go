@@ -1166,7 +1166,8 @@ func (s *Server) mediaForWithInfo(ctx context.Context, pr *Request, t *frontend.
 		stamp = 1
 	}
 	source, hasSlots := s.svc().variants.(frontend.VersionSlots)
-	if hasSlots && !sessionMedia {
+	// A picture is the one file it shows, with no versions to offer.
+	if hasSlots && !sessionMedia && !localPhoto(t) {
 		caps := s.clientCapsForKey(pr, t.Key)
 		req := frontend.ResolveRequest{Title: t, Client: caps, User: pr.User}
 		if ps != nil && ps.Resolution != nil {

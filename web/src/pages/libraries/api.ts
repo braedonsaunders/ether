@@ -543,6 +543,11 @@ export interface LibraryKind {
   label: string;
 }
 
+/** Library types that list their folders' files instead of catalogue titles. */
+export function listsOwnFiles(mediaType?: string): boolean {
+  return mediaType === "home-video" || mediaType === "photo";
+}
+
 export function libraryKindLabel(kind: LibraryKind): string {
   switch (kind.label) {
     case "Movies & TV shows":
@@ -553,6 +558,8 @@ export function libraryKindLabel(kind: LibraryKind): string {
       return t("TV shows");
     case "Home videos":
       return t("Home videos");
+    case "Photos":
+      return t("Photos");
     default:
       return kind.label;
   }

@@ -754,6 +754,10 @@ func pluginMetadataImagePath(path string) bool {
 
 var playlistImageRe = regexp.MustCompile(`^/playlists/(\d+)/(composite|thumb|art|background|poster|squareArt)(?:/([A-Za-z0-9_-]+))?$`)
 var discoveryImageRe = regexp.MustCompile(`^/library/metadata/(\d+)/discoveryPoster/[^/]+$`)
+
+// photoPartRe is a Part's file, as opposed to its index frames.
+var photoPartRe = regexp.MustCompile(`^/library/parts/(\d+)/\d+/[^/]+$`)
+
 var partIndexFrameRe = regexp.MustCompile(`^/library/parts/(\d+)/indexes/([^/]+)/(\d+)$`)
 
 // handlePhotoTranscode serves /photo/:/transcode. The url parameter may be
@@ -904,6 +908,19 @@ func (s *Server) handlePhotoTranscode(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			s.serveItemImage(w, r, key, m[2], m[3])
+			return
+		}
+		if m := photoPartRe.FindStringSubmatch(path); m != nil {
+			// Clients size a picture on screen from its original file.
+			partID, _ := strconv.ParseInt(m[1], 10, 64)
+			key, _, ok := s.partTitle(partID)
+			if ok && key.IsLocalFileKey() {
+				if title, err := s.kindItem(r.Context(), FromContext(r.Context()), key); err == nil && localPhoto(title) {
+					s.serveItemImage(w, r, key, "thumb", imageStamp(title))
+					return
+				}
+			}
+			writeHTTPError(w, http.StatusNotFound)
 			return
 		}
 		if m := partIndexFrameRe.FindStringSubmatch(path); m != nil {

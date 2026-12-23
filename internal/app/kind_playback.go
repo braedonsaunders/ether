@@ -4,11 +4,13 @@ import (
 	"context"
 	"errors"
 	"os"
+	"path"
 	"slices"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/photos"
 	"github.com/braedonsaunders/ether/internal/kindstream"
 	"github.com/braedonsaunders/ether/internal/newznab"
 	"github.com/braedonsaunders/ether/internal/plugins/adapters"
@@ -18,6 +20,7 @@ import (
 // surfaceKindStreams stamps the frontend's live-app surface onto every
 // KindResolver call so per-app library presentation is enforced consistently.
 type surfaceKindStreams struct {
+	app     *App
 	inner   *adapters.KindResolver
 	surface string
 }
@@ -36,7 +39,33 @@ func (s surfaceKindStreams) withSurface(ctx context.Context) context.Context {
 }
 
 func (s surfaceKindStreams) OpenKind(ctx context.Context, viewer *core.Viewer, key core.RatingKey, accept []string) (*frontend.KindMedia, error) {
+	if key.IsLocalFileKey() && s.app != nil {
+		return s.app.openLocalPhoto(s.withSurface(ctx), viewer, key)
+	}
 	return s.inner.OpenKind(s.withSurface(ctx), viewer, key, accept)
+}
+
+// openLocalPhoto opens a picture's file. Reading one needs no playback
+// session, so it takes no stream slot and records no play.
+func (a *App) openLocalPhoto(ctx context.Context, viewer *core.Viewer, key core.RatingKey) (*frontend.KindMedia, error) {
+	_, item, _, err := a.personalPlayableTitle(ctx, viewer, key, false)
+	if err != nil {
+		return nil, err
+	}
+	if !item.Photo() {
+		return nil, core.ErrNotAvailable
+	}
+	f, err := a.localMediaService().OpenFile(core.WithCatalogViewer(ctx, viewer), item.FileID)
+	if err != nil {
+		return nil, err
+	}
+	st, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, core.ErrNotAvailable
+	}
+	name := path.Base(item.RelPath)
+	return &frontend.KindMedia{ReaderAt: f, Closer: f, Size: st.Size(), MIME: photos.MIME(name), Name: name}, nil
 }
 
 func (s surfaceKindStreams) KindLeaves(ctx context.Context, viewer *core.Viewer, parent core.RatingKey) ([]frontend.KindLeaf, error) {

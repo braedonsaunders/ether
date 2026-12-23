@@ -23,6 +23,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/frontend"
 	clientcaps "github.com/braedonsaunders/ether/internal/frontend/kit/caps"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/photos"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/reqmemo"
 	"github.com/braedonsaunders/ether/internal/frontends/plex/model"
 )
@@ -4661,6 +4662,24 @@ func (s *Server) handlePart(w http.ResponseWriter, r *http.Request) {
 				}()
 			}
 		}
+	}
+	if photos.Is(*title) {
+		streams := s.getHost().KindStreams
+		if streams == nil {
+			writeHTTPError(w, http.StatusNotFound)
+			return
+		}
+		media, err := streams.OpenKind(ctx, pr.User, key, nil)
+		if err != nil {
+			writeHTTPError(w, http.StatusNotFound)
+			return
+		}
+		if dlPolicy != nil {
+			dlPolicy.RecordDownloadBytes(context.WithoutCancel(ctx), pr.User, key, downloadBooking, media.Size)
+			downloadServed = true
+		}
+		photos.Serve(w, r, media, download)
+		return
 	}
 	// A session that ended on a permanent source failure (download-range
 	// read, no failover) is gone. A ranged retry would prepare another
