@@ -94,15 +94,15 @@ func newShowEpisodes(by core.MetadataSourceID, rows map[core.RatingKey]memberRow
 	return e
 }
 
-// find is the episode of the list a keep is about, and whether that is certain:
-// by its id, if the list has it once, or by its key if neither side has an id.
+// find is the episode of the list a keep is about, by its id, or by its key if
+// it has none. That is certain only by an id the list has once.
 func (e *showEpisodes) find(k showKeep) (r memberRow, there, certain bool) {
 	if k.about.Known() {
 		at := e.places[k.about.id()]
 		return e.members[at.key], at.times > 0, at.times == 1
 	}
 	r, there = e.members[k.key]
-	return r, there, there && r.id == ""
+	return r, there, false
 }
 
 func (e *showEpisodes) wants(p Policy, r memberRow) bool {
@@ -116,19 +116,20 @@ func (e *showEpisodes) wants(p Policy, r memberRow) bool {
 }
 
 // works reports whether there is work for a keep: for a marked one the episode
-// at its key now (About), unless another title is kept for that one, for any
-// other its own. One with a copy that nobody can tell the episode of gets none.
+// at its key now (About), if that is its first place and no other title is kept
+// for it, for any other its own. One with a copy that nobody can tell the
+// episode of gets none; where nobody has ids the key tells it.
 func (e *showEpisodes) works(p Policy, k showKeep, elsewhere func(Story) (bool, error)) (bool, error) {
 	if k.marked {
 		r, there := e.members[k.key]
-		if !there || !e.wants(p, r) {
+		if !there || e.places[r.who()].key != r.key || !e.wants(p, r) {
 			return false, nil
 		}
 		kept, err := elsewhere(r.about())
 		return err == nil && !kept, err
 	}
 	r, there, certain := e.find(k)
-	return there && (certain || !k.held) && e.wants(p, r), nil
+	return there && (certain || r.id == "" || !k.held) && e.wants(p, r), nil
 }
 
 // renamed is who an episode is from now on that was somebody else before: one
@@ -168,11 +169,12 @@ func (s *Store) readChoices(ctx context.Context, into map[string]string, show in
 	}, append([]any{show}, args...)...)
 }
 
-// readAbout reads of a show's episodes only what decides about keeps.
+// readAbout reads of a show's episodes only what decides about keeps: every
+// place of each episode one is about or has the key of.
 func (s *Store) readAbout(ctx context.Context, sh showRow, keeps []showKeep) (*showEpisodes, error) {
 	var keys, ids, who []any
 	for _, k := range keeps {
-		if who = append(who, k.who()); k.about.Known() && !k.marked {
+		if k.about.Known() && !k.marked {
 			ids = append(ids, k.about.id())
 		} else {
 			keys = append(keys, k.key)
@@ -188,7 +190,15 @@ func (s *Store) readAbout(ctx context.Context, sh showRow, keeps []showKeep) (*s
 		return nil
 	}
 	members := func(where string, args []any) error { return s.readMembers(ctx, rows, sh.id, where, args...) }
-	if err := errors.Join(in(`title_key`, keys, members), in(`external_id`, ids, members)); err != nil {
+	if err := in(`title_key`, keys, members); err != nil {
+		return nil, err
+	}
+	for _, r := range rows {
+		if r.id != "" {
+			ids = append(ids, r.id)
+		}
+	}
+	if err := in(`external_id`, ids, members); err != nil {
 		return nil, err
 	}
 	for _, r := range rows {
@@ -199,16 +209,11 @@ func (s *Store) readAbout(ctx context.Context, sh showRow, keeps []showKeep) (*s
 }
 
 // writeList makes today's list, and whose it is, the show's, with every id it
-// changes: those of the choices, and of whatever is kept for one of its
-// episodes, by whomever. Only the id changes; the number a file was chosen by
+// changes: those of the choices, and of whatever is kept of the show
+// (keptFrom), by whomever. Only the id changes; the number a file was chosen by
 // stays. It is one page, however long the list is, and it raises looks: whoever
 // reads the show's rows one after the other sees that they are not of one list.
 func (s *Store) writeList(ctx context.Context, sh showRow, p showPlan) error {
-	for part := range slices.Chunk(p.drops, membersPage) {
-		if _, err := s.db.ExecContext(ctx, `DELETE FROM keep_members WHERE show_id=? AND title_key IN (`+marks(len(part))+`)`, append([]any{sh.id}, anys(part)...)...); err != nil {
-			return err
-		}
-	}
 	for part := range slices.Chunk(p.rows, membersPage) {
 		args := make([]any, 0, 8*len(part))
 		for _, r := range part {
@@ -228,8 +233,13 @@ func (s *Store) writeList(ctx context.Context, sh showRow, p showPlan) error {
 			return err
 		}
 	}
-	if err := s.renameKept(ctx, p.renamed); err != nil {
+	if err := s.renameKept(ctx, sh, p.renamed); err != nil {
 		return err
+	}
+	for part := range slices.Chunk(p.drops, membersPage) { // until here their keys are the show's
+		if _, err := s.db.ExecContext(ctx, `DELETE FROM keep_members WHERE show_id=? AND title_key IN (`+marks(len(part))+`)`, append([]any{sh.id}, anys(part)...)...); err != nil {
+			return err
+		}
 	}
 	return changed(s.db.ExecContext(ctx, `UPDATE keep_titles SET order_by=?,looks=looks+1 WHERE id=?`, p.by, sh.id))
 }
@@ -241,18 +251,40 @@ func (s *Store) say(ctx context.Context, show int64, who, choice string) (bool, 
 	return n > 0, err
 }
 
-// renameKept gives kept titles the new ids of their episodes, in the order of
-// locks.go.
-func (s *Store) renameKept(ctx context.Context, renamed map[string]string) error {
-	var keeps []int64
-	for part := range slices.Chunk(slices.Sorted(maps.Keys(renamed)), membersPage) {
-		ids, err := s.readIDs(ctx, `SELECT keep_id FROM keep_bindings WHERE story<>'' AND story IN (`+marks(len(part))+`)`, anys(part)...)
-		if err != nil {
+// keptFrom reads what of a show is kept, in its slot, for the episodes with ids:
+// what the show keeps, and what a person does under a key of its list or as a
+// part of a pack of it. Another show may have an episode with the same id; what
+// is kept of that one is not this one's to judge or to change.
+func (s *Store) keptFrom(ctx context.Context, sh showRow, ids []string, do func(keep int64, key core.RatingKey, story string)) error {
+	for part := range slices.Chunk(ids, membersPage) {
+		if err := s.each(ctx, `SELECT k.id,b.title_key,b.story,EXISTS(SELECT 1 FROM keep_members m WHERE m.show_id=? AND m.title_key=b.title_key)
+ OR EXISTS(SELECT 1 FROM keep_reasons r WHERE r.keep_id=k.id AND r.reason='monitor' AND r.source=?)
+ FROM keep_bindings b JOIN keep_titles k ON k.id=b.keep_id WHERE k.scope='title' AND k.slot=? AND b.story<>'' AND b.story IN (`+marks(len(part))+`)`, func(rows *sql.Rows) error {
+			var id int64
+			var key core.RatingKey
+			var story string
+			var own bool
+			err := rows.Scan(&id, &key, &story, &own)
+			if own || !key.Allocated() && key.Parent().Parent() == sh.key {
+				do(id, key, story)
+			}
+			return err
+		}, append([]any{sh.id, showReason(sh.id).Source, sh.slot}, anys(part)...)...); err != nil {
 			return err
 		}
-		keeps = append(keeps, ids...)
+	}
+	return nil
+}
+
+// renameKept gives what is kept of a show the new ids of its episodes, in the
+// order of locks.go.
+func (s *Store) renameKept(ctx context.Context, sh showRow, renamed map[string]string) error {
+	var keeps []int64
+	if err := s.keptFrom(ctx, sh, slices.Sorted(maps.Keys(renamed)), func(id int64, _ core.RatingKey, _ string) { keeps = append(keeps, id) }); err != nil {
+		return err
 	}
 	slices.Sort(keeps)
+	keeps = slices.Compact(keeps)
 	for part := range slices.Chunk(keeps, membersPage) {
 		if err := s.lockKeeps(ctx, part); err != nil {
 			return err
@@ -300,31 +332,20 @@ func (s *Store) shownBy(ctx context.Context, keep int64, by core.MetadataSourceI
 	}, keep)
 }
 
-// keptUnder reads, for episodes of a show, the keys in it under which titles in
-// the slot are kept for them. What another show or slot keeps is not asked.
+// keptUnder reads, for episodes of a show, the keys under which titles of it are
+// kept for them (keptFrom).
 func (s *Store) keptUnder(ctx context.Context, sh showRow, episodes []Story) (map[Story][]core.RatingKey, error) {
-	out := map[Story][]core.RatingKey{}
-	for part := range slices.Chunk(slices.DeleteFunc(slices.Clone(episodes), func(e Story) bool { return !e.Known() }), membersPage) {
-		args := []any{sh.id, sh.slot}
-		for _, e := range part {
-			args = append(args, e.id())
-		}
-		if err := s.each(ctx, `SELECT b.title_key,b.story,EXISTS(SELECT 1 FROM keep_members m WHERE m.show_id=? AND m.title_key=b.title_key)
- FROM keep_bindings b JOIN keep_titles k ON k.id=b.keep_id WHERE k.scope='title' AND k.slot=? AND b.story<>'' AND b.story IN (`+marks(len(part))+`)`, func(rows *sql.Rows) error {
-			var key core.RatingKey
-			var id string
-			var own bool
-			err := rows.Scan(&key, &id, &own)
-			if own || !key.Allocated() && key.Parent().Parent() == sh.key {
-				who := parseStory(id, "")
-				out[who] = append(out[who], key)
-			}
-			return err
-		}, args...); err != nil {
-			return nil, err
+	var ids []string
+	for _, e := range episodes {
+		if e.Known() {
+			ids = append(ids, e.id())
 		}
 	}
-	return out, nil
+	out := map[Story][]core.RatingKey{}
+	return out, s.keptFrom(ctx, sh, ids, func(_ int64, key core.RatingKey, story string) {
+		who := parseStory(story, "")
+		out[who] = append(out[who], key)
+	})
 }
 
 // errShowChanges is what a question about a show ends with whose rows changed
@@ -433,27 +454,48 @@ func (s *Store) eligible(ctx context.Context, id int64) error {
 
 // choose writes down what a person says of an episode: the one at key, or with
 // about that one, wherever it is, also one that is not in the list any more and
-// that the show still keeps. It reports the key and whether that is new;
-// ErrNotFound for one the show does not know.
-func (s *Store) choose(ctx context.Context, sh showRow, key core.RatingKey, about Story, choice string) (core.RatingKey, bool, error) {
+// that the show still keeps. It reports the key, what the show keeps for that
+// episode, locked, and whether the choice is new; ErrNotFound for one the show
+// does not know. A keep is for it by the episode's id, or by the key if neither
+// has one.
+func (s *Store) choose(ctx context.Context, sh showRow, key core.RatingKey, about Story, choice string) (core.RatingKey, []int64, bool, error) {
 	k := showKeep{key: key, about: about}
 	e, err := s.readAbout(ctx, sh, []showKeep{k})
 	if err != nil {
-		return 0, false, err
+		return 0, nil, false, err
 	}
 	r, there, _ := e.find(k)
-	if there {
-		k.key = r.key
-	} else {
-		err := s.db.QueryRowContext(ctx, `SELECT title_key FROM keep_bindings WHERE story=? AND story<>'' AND keep_id IN (`+showEpisodesSQL+`) LIMIT 1`, about.id(), showReason(sh.id).Source).Scan(&k.key)
-		if errors.Is(err, sql.ErrNoRows) {
-			err = ErrNotFound
+	if !there {
+		r = memberRow{key: key, id: about.id()}
+	}
+	where, who := `b.story=? AND b.story<>''`, any(r.id)
+	if r.id == "" {
+		where, who = `b.title_key=? AND b.story=''`, r.key
+	}
+	var keeps []int64
+	for range 2 { // once more when they are locked: a bind may have changed whom one is for
+		keeps = nil
+		if err := s.each(ctx, `SELECT b.keep_id,b.title_key FROM keep_bindings b WHERE `+where+` AND b.keep_id IN (`+showEpisodesSQL+`) ORDER BY b.keep_id`, func(rows *sql.Rows) error {
+			var id int64
+			var at core.RatingKey
+			err := rows.Scan(&id, &at)
+			if keeps = append(keeps, id); !there {
+				r.key = at
+			}
+			return err
+		}, who, showReason(sh.id).Source); err != nil {
+			return 0, nil, false, err
 		}
-		if err != nil {
-			return 0, false, err
+		if len(keeps) == 0 {
+			break
 		}
-		r.id = about.id()
+		if err := s.lockKeeps(ctx, keeps); err != nil {
+			return 0, nil, false, err
+		}
+	}
+	if !there && len(keeps) == 0 {
+		return 0, nil, false, ErrNotFound
 	}
 	anew, err := s.say(ctx, sh.id, r.who(), choice)
-	return k.key, anew, err
+	return r.key, keeps, anew, err
 }

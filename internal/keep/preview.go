@@ -198,8 +198,8 @@ func previewOf(list core.EpisodeList, p Policy, now time.Time, kept map[core.Rat
 	return out
 }
 
-// keptEpisodes are the show's episodes that are kept by themselves, with
-// their keeps.
+// keptEpisodes are the show's episodes that are kept, by a person or for the
+// show, with their keeps.
 func (s *Store) keptEpisodes(ctx context.Context, show core.RatingKey) (map[core.RatingKey]int64, error) {
 	kept := map[core.RatingKey]int64{}
 	err := s.each(ctx, `SELECT id,title_key FROM keep_titles WHERE scope='title' AND slot=? AND title_key IN (SELECT key FROM catalog_titles WHERE show_key=? AND type='episode')`, func(rows *sql.Rows) error {

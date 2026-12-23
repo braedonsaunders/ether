@@ -52,7 +52,7 @@ func (c *Catalog) StoredLayout(ctx context.Context, show core.RatingKey) (l Epis
 	if err != nil {
 		return l, nil, false, err
 	}
-	counts, _, err := c.seasonCounts(ctx, t, l.Order)
+	counts, _, err := c.seasonCounts(ctx, c.metadataReader(ctx), t, l.Order)
 	if err != nil {
 		return l, nil, false, err
 	}

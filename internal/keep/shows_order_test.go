@@ -141,8 +141,123 @@ func TestOffDoesNotMeetUnknownCopy(t *testing.T) {
 	w.exec(`UPDATE keep_bindings SET story='',story_number='' WHERE keep_id=?`, held)
 	w.number(1, 1002, 1001)
 	w.pass(20)
+	w.follow() // takes it for the one at its key
+	w.pass(20)
 	if !w.has(held) {
 		t.Fatal("the copy went with another episode's off")
+	}
+	if must(w.s.wanted(t.Context(), held)) {
+		t.Error("work for one that is off")
+	}
+	w.choose(sxe(1, 1), choiceOff) // once more, now that it is there to see
+	if w.has(held) {
+		t.Error("its own off did nothing")
+	}
+}
+
+// In an order without ids an off is for the episode at a key, and a copy that
+// was behind when the order was chosen stays beside it.
+func TestOffBeforeOrderWithoutIDs(t *testing.T) {
+	w := newShowWorld(t, Policy{All: true}, 2)
+	w.firstOff(sxe(1, 2))
+	w.hold(sxe(1, 1))
+	held := w.find(sxe(1, 1)).ID
+	w.number(1, 1002, 1001)
+	w.pass(20) // before the keep has followed
+	w.list.Order.Source = "plugin"
+	w.pass(20)
+	w.follow()
+	w.pass(20)
+	if !w.has(held) {
+		t.Error("the copy went with another episode's off")
+	}
+}
+
+// Where nobody has an id the key tells what there is work for, but not what a
+// narrowing takes away. The copy goes by its own off, also when it is gone from
+// the list.
+func TestNarrowingWithoutIDs(t *testing.T) {
+	for _, gone := range []bool{false, true} {
+		w := newShowWorld(t, Policy{All: true}, 1, 1)
+		w.number(1, 0)
+		w.pass(20)
+		w.hold(sxe(1, 1))
+		held := w.find(sxe(1, 1)).ID
+		if !must(w.s.wanted(t.Context(), held)) {
+			t.Fatal("no work for it")
+		}
+		w.edit(Policy{Seasons: []int{2}}, `{"seasons":"all","future":false}`)
+		w.pass(20)
+		if !w.has(held) {
+			t.Fatal("the copy went by its key")
+		}
+		if gone {
+			w.number(1)
+			w.pass(20)
+		}
+		w.choose(sxe(1, 1), choiceOff)
+		if w.has(held) {
+			t.Errorf("gone %t: its own off did nothing", gone)
+		}
+	}
+}
+
+// Another show may have an episode with the same id: what is kept of that one
+// keeps it when this show gets another order.
+func TestSwitchLeavesOtherShows(t *testing.T) {
+	w := newShowWorld(t, Policy{All: true}, 1)
+	ctx := t.Context()
+	w.pass(20)
+	other := must(w.s.add(ctx, Keep{TitleKey: core.EpisodeKey(77, 1, 1), Profile: "SD", story: Story{By: core.MetadataTMDB, ID: 1001}}, owner, ""))
+	w.tvdb(numbered(1), true)
+	w.pass(20)
+	if about, _, err := w.s.About(ctx, other.ID, other.TitleKey); err != nil || about.id() != "tmdb:1001" {
+		t.Errorf("the other show's is %q, %v", about.id(), err)
+	}
+	if w.keptFor("tvdb:9001") != 1 {
+		t.Error("its own was not renamed")
+	}
+}
+
+// A place that is not the episode's first is no reason for work, in a pass as
+// for whoever asks.
+func TestMarkedWorkAtSecondPlace(t *testing.T) {
+	w := newShowWorld(t, Policy{Seasons: []int{2}}, 1, 1)
+	w.pass(20)
+	w.hold(sxe(2, 1))
+	k := w.find(sxe(2, 1))
+	w.number(1, 1001, 5555)
+	w.number(2, 5555)
+	w.late()
+	w.pass(20)
+	if _, marked, err := w.s.About(t.Context(), k.ID, k.TitleKey); err != nil || !marked {
+		t.Fatalf("marked %t, %v", marked, err)
+	}
+	if must(w.s.wanted(t.Context(), k.ID)) {
+		t.Error("work for an episode that is in a season nobody wants")
+	}
+}
+
+// What the show keeps is the show's, also under a key the list has no more and
+// that says nothing of a show.
+func TestMarkedWorkBesideAllocatedKey(t *testing.T) {
+	w := newShowWorld(t, Policy{All: true}, 1)
+	other := core.RatingKey(core.AllocatedEpisodeBase + 7)
+	w.list.Episodes = append(w.list.Episodes, core.ListedEpisode{Key: other, Season: 1, Episode: 2, IDs: core.IDs{TMDB: 1002}, AirDate: day(1)})
+	w.pass(20)
+	w.hold(sxe(1, 1), other)
+	k := w.find(sxe(1, 1))
+	w.number(1, 1002)
+	w.pass(20)
+	w.late()
+	if _, marked, err := w.s.About(t.Context(), k.ID, k.TitleKey); err != nil || !marked {
+		t.Fatalf("marked %t, %v", marked, err)
+	}
+	if must(w.s.wanted(t.Context(), k.ID)) {
+		t.Error("a search for an episode that is kept already")
+	}
+	if w.find(other); w.keptFor("tmdb:1002") != 1 {
+		t.Error("kept twice")
 	}
 }
 
@@ -252,7 +367,7 @@ func TestWantedReadsOneState(t *testing.T) {
 	ctx := t.Context()
 	w.pass(20)
 	k := w.find(sxe(1, 1))
-	w.choose(sxe(1, 1), choiceOff)
+	w.exec(`INSERT INTO keep_show_choices(show_id,episode,choice) VALUES(?,'tmdb:1001','off')`, w.show.ID)
 	pressed := false
 	st := w.reads("keep_show_", func() {
 		pressed = true
@@ -309,27 +424,6 @@ func TestBindBesideSwitch(t *testing.T) {
 			t.Errorf("%s: in the end %s, told of %v", tc.name, got, told)
 		}
 	}
-}
-
-// Once a copy's episode is known its show is looked at: only then it can be
-// judged.
-func TestLearnedCopyIsJudged(t *testing.T) {
-	w := newShowWorld(t, Policy{All: true}, 2)
-	w.firstOff(sxe(1, 2))
-	w.hold(sxe(1, 1))
-	w.exec(`UPDATE keep_bindings SET story='',story_number=''`)
-	w.choose(sxe(1, 1), choiceOff)
-	w.pass(20)
-	w.wants("not known", "s1e1")
-	if must(w.s.wanted(t.Context(), w.find(sxe(1, 1)).ID)) || len(must(w.s.DueShows(t.Context(), 1))) != 0 {
-		t.Fatal("work, or another look")
-	}
-	w.follow()
-	if len(must(w.s.DueShows(t.Context(), 1))) != 1 {
-		t.Fatal("nobody looks at it")
-	}
-	w.pass(20)
-	w.wants("known", "")
 }
 
 // A list written between two reads is seen too, and a show that changes every
