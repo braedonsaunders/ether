@@ -373,6 +373,7 @@ func TestMirrorEveryWriterOnTwoNodes(t *testing.T) {
 		{"copy lost (first miss, then gone)", func() {
 			n.clock.db = n.clock.db.Add(time.Hour)
 			l := observed(nil)
+			l.Items["other"] = ListedCopy{Hash: hashB, Status: RoutePresent}
 			check(t, n.sa.CompleteRead(ctx, must(n.sa.StartRead(ctx, "q", "b")), l))
 			n.clock.db = n.clock.db.Add(accountInterval)
 			check(t, n.sa.CompleteRead(ctx, must(n.sa.StartRead(ctx, "q", "b")), l))
@@ -444,7 +445,7 @@ func TestMirrorOwnerConfirmedLoss(t *testing.T) {
 	if len(n.pageReady()) != 4 {
 		t.Fatal("three of four missing should freeze, not lose")
 	}
-	check(t, (Service{Store: n.sb}).ConfirmAccountLoss(ctx, Principal{Owner: true}, "a", n.clock.db))
+	check(t, (Service{Store: n.sb}).ConfirmAccountLoss(ctx, Principal{Owner: true}, "a", n.clock.db.Add(-accountInterval)))
 	if len(n.pageReady()) != 1 {
 		t.Fatal("the confirmation lost nothing")
 	}

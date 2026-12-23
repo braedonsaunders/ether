@@ -20,6 +20,7 @@ func TestObservationAbsenceFlagReplacesExact(t *testing.T) {
 		asked := 0
 		read := func() {
 			l := observed(nil) // the walk omitted the item
+			l.Items["other"] = ListedCopy{Hash: hashB, Status: RoutePresent}
 			l.CanMiss = canMiss
 			l.CheckMissing = func(id, hash string) RouteStatus {
 				asked++
