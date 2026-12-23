@@ -24,12 +24,13 @@ type ListChoice struct {
 }
 
 // SwitchOnList has a list keep what is on it now and what is added later, or
-// changes what was chosen for one that does. Whoever switches it on confirms all
-// of it: its titles are not asked for one by one. One that was off before begins
-// anew, except that what was stopped by hand stays so.
+// changes what was chosen for one that does. Whoever switches it on, or asks for
+// more of its titles, confirms all that is on it: its titles are not asked for one
+// by one. What was stopped by hand stays so.
 //
 // Before anything calls this, Lists.SeasonsInLine has to be connected: without it
 // the shows of a long list are all taken in as soon as each was looked at once.
+// And it is to be refused while an older server is there (Lists.Known).
 func (s Service) SwitchOnList(ctx context.Context, p Principal, c ListChoice) (l List, err error) {
 	if !p.allows("sources.manage") {
 		return List{}, ErrForbidden
@@ -50,9 +51,11 @@ func (s Service) SwitchOnList(ctx context.Context, p Principal, c ListChoice) (l
 		if err != nil {
 			return err
 		}
+		// It is on already and no more of its titles are asked for.
+		const same = `CASE WHEN keep_lists.enabled=1 AND (keep_lists.most=0 OR excluded.most BETWEEN 1 AND keep_lists.most) THEN keep_lists.`
 		l, err = scanList(st.db.QueryRowContext(ctx, `INSERT INTO keep_lists(source,by_id,policy,most,look_at,created_at) VALUES(?,?,?,?,?,?)
  ON CONFLICT(source) DO UPDATE SET by_id=CASE WHEN keep_lists.enabled=1 THEN keep_lists.by_id ELSE excluded.by_id END,
- complete_at=CASE WHEN keep_lists.enabled=1 THEN keep_lists.complete_at ELSE 0 END,had=CASE WHEN keep_lists.enabled=1 THEN keep_lists.had ELSE 0 END,
+ complete_at=`+same+`complete_at ELSE 0 END,had=`+same+`had ELSE 0 END,rest_until=0,trouble='',
  enabled=1,policy=excluded.policy,most=excluded.most,look_at=excluded.look_at,revision=keep_lists.revision+1 RETURNING `+listColumns,
 			c.Source, p.ID, string(policy), c.First, ms(at), ms(at)))
 		return err
@@ -60,33 +63,23 @@ func (s Service) SwitchOnList(ctx context.Context, p Principal, c ListChoice) (l
 	return l, err
 }
 
-// SwitchOffList ends a list. What it brought and nothing holds yet is not kept any
-// more, unless somebody else does; what is held stays (LetGoOfLeft). A list that
-// is off already changes nothing.
+// SwitchOffList ends a list: from here on it wants nothing. What it brought and
+// nothing holds is not kept any more, unless somebody else wants it; what is held
+// stays (LetGoOfLeft). A list that is off already changes nothing.
 func (s Service) SwitchOffList(ctx context.Context, p Principal, id int64) error {
 	if !p.allows("sources.manage") {
 		return ErrForbidden
 	}
 	return s.changeLists(ctx, p, func(st *Store) error {
-		if l, err := st.lockList(ctx, id); err != nil || !l.On {
+		l, err := st.lockList(ctx, id)
+		if err != nil || !l.On {
 			return err
 		}
-		off := func(state ListState) ListState {
-			next, _ := nextListed(listFacts{state: state, whole: true})
-			return next
+		l.On = false
+		if _, err := st.sortList(ctx, l, ListReading{Complete: true}); err != nil {
+			return err
 		}
-		for _, state := range []ListState{ListWaiting, ListAsking, ListKept} {
-			var err error
-			if next := off(state); next == "" {
-				_, err = st.db.ExecContext(ctx, `DELETE FROM keep_list_titles WHERE list_id=? AND state=?`, id, state)
-			} else {
-				_, err = st.db.ExecContext(ctx, `UPDATE keep_list_titles SET state=?,after_at=0 WHERE list_id=? AND state=?`, next, id, state)
-			}
-			if err != nil {
-				return err
-			}
-		}
-		return changed(st.db.ExecContext(ctx, `UPDATE keep_lists SET enabled=0,look_at=NULL,revision=revision+1 WHERE id=?`, id))
+		return changed(st.db.ExecContext(ctx, `UPDATE keep_lists SET enabled=0,look_at=NULL,rest_until=0,trouble='',complete_at=0,had=0,revision=revision+1 WHERE id=?`, id))
 	})
 }
 
@@ -109,12 +102,14 @@ func (s Service) AnswerList(ctx context.Context, p Principal, id, revision int64
 		if l.Revision != revision {
 			return ErrStale
 		}
-		_, err = st.db.ExecContext(ctx, `UPDATE keep_list_titles SET state=?,after_at=0,fresh=0 WHERE list_id=? AND state=?`, next, id, ListAsking)
-		return err
+		if _, err := st.db.ExecContext(ctx, `UPDATE keep_list_titles SET state=?,after_at=0 WHERE list_id=? AND state=?`, next, id, ListAsking); err != nil {
+			return err
+		}
+		return changed(st.db.ExecContext(ctx, `UPDATE keep_lists SET revision=revision+1 WHERE id=?`, id))
 	})
 }
 
-// LetGoOfLeft ends the list's part in the titles it does not have any more and that
+// LetGoOfLeft ends the list's part in the titles it wants no more and that
 // stayed because something of them is held, and returns how many. Nothing is
 // deleted from an account. It goes through them one by one: called again after a
 // failure it goes on.
@@ -140,9 +135,11 @@ func (s Service) LetGoOfLeft(ctx context.Context, p Principal, id int64) (n int,
 			if err != nil {
 				return err
 			}
-			var left bool
-			if err := st.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM keep_list_titles WHERE list_id=? AND title_key=? AND state=?)`, id, key, ListLeft).Scan(&left); err != nil || !left {
-				return err // the list has it again
+			t := titleOnList{key: key}
+			if err := st.db.QueryRowContext(ctx, `SELECT place,on_list FROM keep_list_titles WHERE list_id=? AND title_key=? AND state=?`, id, key, ListLeft).Scan(&t.place, &t.on); errors.Is(err, sql.ErrNoRows) {
+				return nil // the list wants it again
+			} else if err != nil {
+				return err
 			}
 			if k, err := st.Find(ctx, key, scopeOf(key), AutoSlot); err == nil {
 				if _, _, err := st.removeReason(ctx, k.ID, l.reason()); err != nil {
@@ -152,7 +149,10 @@ func (s Service) LetGoOfLeft(ctx context.Context, p Principal, id int64) (n int,
 			} else if !errors.Is(err, ErrNotFound) {
 				return err
 			}
-			return st.writeListed(ctx, id, nil, []core.RatingKey{key})
+			if t.state = ListBeyond; !t.on {
+				return st.writeListed(ctx, id, nil, []core.RatingKey{key})
+			}
+			return st.writeListed(ctx, id, []titleOnList{t}, nil)
 		})
 		if err != nil {
 			return n, err
@@ -172,7 +172,8 @@ func (s Service) Stop(ctx context.Context, p Principal, key core.RatingKey) (sti
 	}
 	err = s.changeLists(ctx, p, func(st *Store) error {
 		// The lists before the title (locks.go).
-		if _, err := st.readIDs(ctx, `SELECT id FROM keep_lists ORDER BY id`+store.ForUpdate(store.DialectOf(st.pool))); err != nil {
+		lists, err := st.readIDs(ctx, `SELECT id FROM keep_lists WHERE id IN (SELECT list_id FROM keep_list_titles WHERE title_key=?) ORDER BY id`+store.ForUpdate(store.DialectOf(st.pool)), key)
+		if err != nil {
 			return err
 		}
 		k, err := st.Find(ctx, key, scopeOf(key), AutoSlot)
@@ -198,11 +199,17 @@ func (s Service) Stop(ctx context.Context, p Principal, key core.RatingKey) (sti
 		} else if !errors.Is(err, ErrNotFound) {
 			return err
 		}
-		n, err := changedRows(st.db.ExecContext(ctx, `UPDATE keep_list_titles SET state=?,after_at=0 WHERE title_key=? AND state<>?`, ListStopped, key, ListStopped))
-		if err == nil && n == 0 && !ended {
-			err = ErrNotFound
+		for _, id := range lists {
+			n, err := changedRows(st.db.ExecContext(ctx, `UPDATE keep_list_titles SET state=?,after_at=0 WHERE list_id=? AND title_key=? AND state<>?`, ListStopped, id, key, ListStopped))
+			if err != nil {
+				return err
+			}
+			ended = ended || n > 0
 		}
-		return err
+		if !ended {
+			return ErrNotFound
+		}
+		return nil
 	})
 	return stillKept && err == nil, err
 }
@@ -222,7 +229,9 @@ func (s *Store) LookAtList(ctx context.Context, source string) error {
 		if err != nil {
 			return err
 		}
-		n, err := changedRows(tx.ExecContext(ctx, `UPDATE keep_lists SET look_at=? WHERE source=? AND enabled=1`, ms(at), source))
+		// Another time than before in any case: a reading that is under way began
+		// before this and puts off only the time it began by.
+		n, err := changedRows(tx.ExecContext(ctx, `UPDATE keep_lists SET look_at=CASE WHEN look_at<=? THEN look_at-1 ELSE CAST(? AS BIGINT) END WHERE source=? AND enabled=1`, ms(at), ms(at), source))
 		if asked = err == nil && n > 0; !asked {
 			return err
 		}

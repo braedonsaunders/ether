@@ -19,6 +19,9 @@ import (
 
 var ErrForbidden = errors.New("keep: permission denied")
 
+// errNoHomeProfile: nothing can be kept, for there is no profile to choose by.
+var errNoHomeProfile = errors.New("keep: missing home profile")
+
 // Principal comes from console authentication. The zero role grants nothing.
 type Principal struct {
 	ID    int64
@@ -150,7 +153,7 @@ func (s Service) profile(ctx context.Context, p Principal, key core.RatingKey) (
 		profile, err = s.ProfileFor(ctx, 0, key)
 	}
 	if err == nil && profile == "" {
-		err = errors.New("keep: missing home profile")
+		err = errNoHomeProfile
 	}
 	return profile, err
 }

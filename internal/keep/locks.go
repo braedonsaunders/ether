@@ -23,10 +23,10 @@ import (
 //
 // A list (keep_lists) is locked before every title, by whoever changes what became
 // of its titles: by a reading, by the leader for one title at a time, by a person
-// for all lists in ID order (Service.Stop). The rows of keep_list_titles are
-// written under that lock alone, after those of the titles. Whoever has a title
-// locked and asks whether a list still has it reads them without a lock
-// (leftByLists).
+// for the lists that have a title in ID order (Service.Stop). The rows of
+// keep_list_titles are written under that lock alone, after those of the titles.
+// Whoever has a title locked and asks whether a list still wants it reads them
+// without a lock (liveSQL).
 //
 // A show is locked before the films and episodes, whatever its ID: an episode
 // kept before its show has the lower one. A show has no binding and no job of

@@ -652,7 +652,6 @@ func (s *Store) add(ctx context.Context, k Keep, r Reason, batch string) (Keep, 
 	now := ms(s.now())
 	var out Keep
 	err = s.tx(ctx, func(tx *sql.Tx) error {
-		first := false // it gets its first job
 		got, err := scanKeep(tx.QueryRowContext(ctx, `INSERT INTO keep_titles(title_key,scope,slot,profile,monitor,target_providers,revision,created_at,updated_at)
 VALUES(?,?,?,?,?,?,1,?,?) ON CONFLICT(title_key,scope,slot) DO UPDATE SET slot=excluded.slot RETURNING `+keepColumns,
 			int64(k.TitleKey), k.Scope, k.Slot, k.Profile, monitor, targets, now, now))
@@ -684,19 +683,10 @@ VALUES(?,?,?,?,?,?,1,?,?) ON CONFLICT(title_key,scope,slot) DO UPDATE SET slot=e
 					return err
 				}
 			}
-			first = n > 0 && batch != ""
 		}
 		out = got
 		if _, err := s.insertReason(ctx, tx, got, r, now, batch); err != nil {
 			return err
-		}
-		if first {
-			// The press is one change: its notification is sent once, below.
-			in := s.WithTx(tx)
-			in.quiet = true
-			if _, err := in.AddJob(ctx, Job{KeepID: got.ID, Kind: JobAdd, Batch: batch}); err != nil {
-				return err
-			}
 		}
 		if err := s.evidence(ctx, tx, EvidenceKeep(got.ID)); err != nil {
 			return err
@@ -753,19 +743,37 @@ func (s *Store) keptAs(ctx context.Context, k Keep, now Story) error {
 	return err
 }
 
-// insertReason adds r. taken: r is a person's and only the show kept the title
-// before, or the season has a job for it (takeUp, with batch), or only lists did
-// and it has a job (rerank), which is a change to notify of.
+// insertReason adds r, and has the work begin if nothing live kept the title
+// before (takeUp, with batch); a show's begins with its pass. taken: that is so, or
+// the title has a job that is a person's now, a change to notify of. The keep is
+// locked. A list's reason counts from here on: its title is kept.
 func (s *Store) insertReason(ctx context.Context, tx *sql.Tx, k Keep, r Reason, now int64, batch string) (taken bool, err error) {
 	st := s.WithTx(tx)
-	if r.Reason != ReasonMonitor {
-		if taken, err = st.showOnly(ctx, k.ID); err != nil {
-			return false, err
-		}
+	was, err := st.standing(ctx, k.ID)
+	if err != nil {
+		return false, err
 	}
 	n, err := changedRows(tx.ExecContext(ctx, `INSERT INTO keep_reasons(keep_id,reason,source,created_at) VALUES(?,?,?,?) ON CONFLICT DO NOTHING`, k.ID, r.Reason, r.Source, now))
-	if err != nil || n == 0 {
+	if err != nil {
 		return false, err
+	}
+	again := false // a list has it again
+	is := standing{live: true}
+	if r.Reason == ReasonList {
+		if ok, err := st.applied(ctx, "keep", listStep); err != nil {
+			return false, err
+		} else if ok {
+			if _, err := tx.ExecContext(ctx, `UPDATE keep_list_titles SET state=?,after_at=0 WHERE title_key=? AND CAST(list_id AS TEXT)=?`, ListKept, k.TitleKey, r.Source); err != nil {
+				return false, err
+			}
+		}
+		if is, err = st.standing(ctx, k.ID); err != nil {
+			return false, err
+		}
+		again = n == 0 && is.live && !was.live
+	}
+	if n == 0 && !again {
+		return false, nil
 	}
 	st.tellList()
 	up, err := st.rerankKeep(ctx, k.ID, k.Scope)
@@ -773,29 +781,37 @@ func (s *Store) insertReason(ctx context.Context, tx *sql.Tx, k Keep, r Reason, 
 		return false, err
 	}
 	if r.Reason != ReasonMonitor {
-		// Of what its show does not repair by itself a person has it repaired.
+		// Of what its show does not repair by itself a person has it repaired, and
+		// so is a title that a list has again. A show's episodes: changeShow.
 		if err := st.lookAgain(ctx, k.ID); err != nil {
 			return false, err
 		}
 	}
-	if err := st.recordKept(ctx, k, r); err != nil || r.Reason == ReasonMonitor {
+	if again {
+		err = st.tellListed(ctx, r, EventListBack, k.TitleKey)
+	} else {
+		err = st.recordKept(ctx, k, r)
+	}
+	switch {
+	case err != nil || r.Reason == ReasonMonitor:
+		return false, err
+	case !is.live || k.Scope == ScopeShow:
+		return up, nil
+	case !was.live:
+		return true, s.takeUp(ctx, tx, k, batch, was)
+	case batch == "":
+		return up, nil
+	}
+	// Somebody else keeps it already, so nothing more is started for this
+	// person, but what the season does for it is not the season's any more.
+	j, err := activeJob(ctx, tx, k.ID, k.TitleKey)
+	if errors.Is(err, ErrNotFound) || err == nil && j.Kind != JobSeason {
+		return up, nil
+	}
+	if err != nil {
 		return false, err
 	}
-	if !taken {
-		// Somebody else keeps it already, so nothing more is started for this
-		// person, but what the season does for it is not the season's any more.
-		if batch == "" {
-			return up, nil
-		}
-		j, err := activeJob(ctx, tx, k.ID, k.TitleKey)
-		if errors.Is(err, ErrNotFound) || err == nil && j.Kind != JobSeason {
-			return up, nil
-		}
-		if err != nil {
-			return false, err
-		}
-	}
-	return true, s.takeUp(ctx, tx, k, batch)
+	return true, s.takeUp(ctx, tx, k, batch, was)
 }
 
 // covers reports whether the keep can have a copy of title and a job for it.
@@ -819,19 +835,23 @@ func (s *Store) RemoveReason(ctx context.Context, id int64, r Reason) (bool, err
 
 // removeReason also reports whether r was one of the keep's reasons.
 func (s *Store) removeReason(ctx context.Context, id int64, r Reason) (removed, deleted bool, err error) {
-	left := false // to its show, or a show to those who still keep it
+	left := false // nothing wants it for itself any more, or a show is wanted as others want it
 	if !validReason(r.Reason) {
 		return false, false, fmt.Errorf("keep: unknown reason")
 	}
 	err = s.tx(ctx, func(tx *sql.Tx) error {
-		var scope Scope
-		if err := tx.QueryRowContext(ctx, `UPDATE keep_titles SET revision=revision WHERE id=? RETURNING scope`, id).Scan(&scope); errors.Is(err, sql.ErrNoRows) {
+		k, err := lockKeep(ctx, tx, id)
+		if errors.Is(err, ErrNotFound) {
 			return nil
 		} else if err != nil {
 			return err
 		}
+		was, err := s.WithTx(tx).standing(ctx, id)
+		if err != nil {
+			return err
+		}
 		var sh showRow // as it was
-		if scope == ScopeShow {
+		if k.Scope == ScopeShow {
 			st := s.WithTx(tx)
 			err := st.showReady(ctx)
 			if err == nil {
@@ -856,25 +876,31 @@ func (s *Store) removeReason(ctx context.Context, id int64, r Reason) (removed, 
 		if reasons > 0 {
 			st := s.WithTx(tx)
 			st.tellList()
-			if _, err := st.rerankKeep(ctx, id, scope); err != nil {
+			if _, err := st.rerankKeep(ctx, id, k.Scope); err != nil {
 				return err
 			}
 			if err := st.recordStopped(ctx, []int64{id}, r, false); err != nil || r.Reason == ReasonMonitor {
 				return err
 			}
-			if scope == ScopeShow {
+			is, err := st.standing(ctx, id)
+			if err == nil && k.Scope == ScopeShow && is.live {
 				left, err = st.wishesChanged(ctx, sh, r)
 				return err
 			}
-			if left, err = st.showOnly(ctx, id); err != nil || !left {
+			if left = err == nil && was.live && !is.live; !left {
 				return err
 			}
-			if err := s.leaveToShow(ctx, tx, id); err != nil {
+			if is.show {
+				err = s.leaveToShow(ctx, tx, id)
+			} else {
+				err = st.rest(ctx, k)
+			}
+			if err != nil {
 				return err
 			}
 			return s.notify(ctx, tx)
 		}
-		if scope == ScopeShow {
+		if k.Scope == ScopeShow {
 			st := s.WithTx(tx)
 			removed = true
 			st.touchKeep(id) // its row goes at once

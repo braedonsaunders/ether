@@ -871,14 +871,15 @@ func (s *Store) settleWork(ctx context.Context, moved, marked []step) error {
 }
 
 // searchFound has titles searched for whose mark is gone and that have no copy:
-// the mark ended their work. One only a show keeps never had any of its own.
+// the mark ended their work. One only a show keeps never had any of its own, and
+// one that rests has none until something wants it again (takeUp).
 func (s *Store) searchFound(ctx context.Context, found []step) error {
 	in, batch := *s, rand.Text()
 	in.quiet = true // the comparison is one change
 	for _, m := range found {
-		if only, err := in.showOnly(ctx, m.keep); err != nil {
+		if st, err := in.standing(ctx, m.keep); err != nil {
 			return err
-		} else if only {
+		} else if !st.live {
 			continue
 		}
 		if _, err := in.AddJob(ctx, Job{KeepID: m.keep, TitleKey: m.to, Kind: JobAdd, Batch: batch}); err != nil {

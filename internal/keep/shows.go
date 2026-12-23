@@ -3,7 +3,6 @@ package keep
 import (
 	"context"
 	"database/sql"
-	"errors"
 	"slices"
 	"strconv"
 
@@ -71,12 +70,6 @@ const showEpisodesSQL = `SELECT keep_id FROM keep_reasons WHERE reason='monitor'
 // anyShowEpisodeSQL is whether any show keeps an episode.
 const anyShowEpisodeSQL = `SELECT EXISTS(SELECT 1 FROM keep_reasons WHERE reason='monitor')`
 
-// showOnly reports whether keep id has a show's reason and no other.
-func (s *Store) showOnly(ctx context.Context, id int64) (yes bool, err error) {
-	err = s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM keep_reasons r WHERE r.keep_id=? AND `+showOnlySQL+`)`, id).Scan(&yes)
-	return yes, err
-}
-
 // listedPageSQL reads the listed keeps after one, from the reasons that list
 // them: a show's episodes in between cost nothing once their index is built.
 // SQLite keeps the order of a CROSS JOIN, and would take the primary key.
@@ -108,45 +101,6 @@ func (s *Store) readListed(ctx context.Context, p *Page, after int64, n int, e E
 		return err
 	}
 	return s.readKeeps(ctx, p, ids, e)
-}
-
-// takeUp follows a person's press on a title only its show kept, in its
-// transaction: the title is listed now, and searched for if it never had a
-// copy and nothing is at work on it; a season's job for it becomes the
-// person's (takeOver). As a Search it never replaces a pick, waiting or failed:
-// ClearPick does. One that has a copy, or lost it, gets no job from a press, as
-// any other title.
-func (s *Store) takeUp(ctx context.Context, tx *sql.Tx, k Keep, batch string) error {
-	in := s.WithTx(tx)
-	in.quiet = true // the press is one change
-	once, err := in.applied(ctx, "keep", everHeldStep)
-	if err != nil {
-		return err
-	}
-	never := `hold_id IS NULL`
-	if once {
-		never += ` AND ever_held=0`
-	}
-	var held bool
-	if err := tx.QueryRowContext(ctx, `SELECT NOT EXISTS(SELECT 1 FROM keep_bindings WHERE keep_id=? AND title_key=? AND `+never+`)`, k.ID, k.TitleKey).Scan(&held); err != nil {
-		return err
-	}
-	if !held && batch != "" {
-		if _, picked, err := in.latestPick(ctx, k.ID, k.TitleKey); err != nil || picked {
-			return errors.Join(err, s.evidence(ctx, tx, EvidenceKeep(k.ID)))
-		}
-		j, err := activeJob(ctx, tx, k.ID, k.TitleKey)
-		switch {
-		case err == nil && j.Kind == JobSeason:
-			err = in.takeOver(ctx, tx, j, batch)
-		case err == nil || errors.Is(err, ErrNotFound):
-			_, err = in.AddJob(ctx, Job{KeepID: k.ID, Kind: JobAdd, Batch: batch})
-		}
-		if err != nil {
-			return err
-		}
-	}
-	return s.evidence(ctx, tx, EvidenceKeep(k.ID))
 }
 
 // leaveToShow follows the last person's Unkeep of a title its show still

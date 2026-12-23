@@ -150,7 +150,7 @@ func (s *Store) pressShow(ctx context.Context, r Reason, k Keep, lacking error, 
 		want := e.Policy.since(mine, at)
 		e.Policy, wishes[r] = &want, want
 	} else if !there && in.Profile == nil {
-		want := sh.pressed(wishes, r, whole.Policy)
+		want := sh.pressed(wishes, r, whole.Policy, at)
 		e.Policy, wishes[r] = &want, want
 	}
 	goes, err := s.lettingGo(ctx, sh, wishes, list)

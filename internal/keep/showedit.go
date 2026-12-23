@@ -100,8 +100,9 @@ func (s *Store) showReady(ctx context.Context) error {
 // with what is asked for now, its episodes' own choices forgotten. What a person
 // asks for comes beside what they want of it, or what it wants for lists alone. A
 // list's wish is as the list says, and counts only while no person keeps the show
-// (together). lacking is why k has no profile, if it has none: the error of a show
-// that needs one.
+// (together). One that rests is as new for whoever wants it next, but for the
+// choices, and nothing that is held ends by that. lacking is why k has no profile,
+// if it has none: the error of a show that needs one.
 func (s *Store) keepShow(ctx context.Context, k Keep, want ShowPolicy, r Reason, lacking error) (Keep, error) {
 	return s.keepShowAs(ctx, k, want, r, lacking, false)
 }
@@ -122,9 +123,8 @@ func (s *Store) keepShowAs(ctx context.Context, k Keep, want ShowPolicy, r Reaso
 		if err != nil {
 			return err
 		}
-		if want.Future && want.Since.IsZero() {
-			want.Since = at
-		}
+		asked := want.Policy
+		want.Policy = asked.since(Policy{}, at)
 		monitor, err := json.Marshal(want)
 		if err != nil {
 			return err
@@ -149,13 +149,13 @@ func (s *Store) keepShowAs(ctx context.Context, k Keep, want ShowPolicy, r Reaso
 		if err != nil {
 			return err
 		}
-		want.Policy = sh.pressed(wishes, r, want.Policy)
+		want.Policy = sh.pressed(wishes, r, asked, at)
 		wished, err := st.wish(ctx, out.ID, r, want.Policy)
 		if err != nil {
 			return err
 		}
 		next, profile := want, k.Profile
-		if sh.kept {
+		if sh.kept && !sh.left {
 			wishes[r] = want.Policy
 			next, profile = sh.policy, sh.profile
 			next.Policy = together(wishes)
@@ -163,8 +163,16 @@ func (s *Store) keepShowAs(ctx context.Context, k Keep, want ShowPolicy, r Reaso
 			if lacking != nil {
 				return lacking
 			}
-			if _, err := tx.ExecContext(ctx, `DELETE FROM keep_show_choices WHERE show_id=?`, sh.id); err != nil {
+			if !sh.kept {
+				if _, err := tx.ExecContext(ctx, `DELETE FROM keep_show_choices WHERE show_id=?`, sh.id); err != nil {
+					return err
+				}
+			} else if ok, err := st.applied(ctx, "keep", seasonAutoStep); err != nil {
 				return err
+			} else if ok { // what was searched for it while it was wanted before does not count
+				if _, err := tx.ExecContext(ctx, `UPDATE keep_season_candidates SET searches=0,searched_at=0,tries=0,tried_at=0 WHERE show_key=?`, sh.key); err != nil {
+					return err
+				}
 			}
 			if err := s.evidence(ctx, tx, EvidenceKeep(out.ID)); err != nil {
 				return err
@@ -173,17 +181,11 @@ func (s *Store) keepShowAs(ctx context.Context, k Keep, want ShowPolicy, r Reaso
 		if woken, err = st.changeShow(ctx, sh, next, profile, r, wished && r.person()); err != nil {
 			return err
 		}
-		switch {
-		case woken:
-		case sh.left: // what it wanted counts again
-			woken, err = true, st.showChanged(ctx, sh.id)
-		case moved:
-			woken, err = true, s.notify(ctx, tx)
-		default:
+		if !woken {
+			if woken = moved; moved {
+				return s.notify(ctx, tx)
+			}
 			return nil
-		}
-		if err != nil {
-			return err
 		}
 		out, err = st.Get(ctx, out.ID)
 		return err
@@ -294,7 +296,7 @@ func (s *Store) wishesChanged(ctx context.Context, sh showRow, by Reason) (bool,
 	}
 	next := sh.policy
 	next.Policy = together(wishes)
-	return s.changeShow(ctx, sh, next, sh.profile, by, true)
+	return s.changeShow(ctx, sh, next, sh.profile, by, by.person())
 }
 
 // changeShow is the one way what a show wants is changed, for a press, an edit
@@ -306,7 +308,7 @@ func (s *Store) wishesChanged(ctx context.Context, sh showRow, by Reason) (bool,
 // also when the show wants the same, so that nobody edits what they have not seen.
 // That stops a pass that is under way. It reports false if there is nothing to
 // change. A show nobody kept changes in any case: it is a new one that has the old
-// one's place (anew).
+// one's place (anew). So does one that rests, and nothing it held is taken away.
 func (s *Store) changeShow(ctx context.Context, sh showRow, next ShowPolicy, profile string, by Reason, wished bool) (bool, error) {
 	was, err := json.Marshal(sh.policy)
 	if err != nil {
@@ -317,7 +319,7 @@ func (s *Store) changeShow(ctx context.Context, sh showRow, next ShowPolicy, pro
 		return false, err
 	}
 	same := string(was) == string(now) && sh.profile == profile
-	if same && sh.kept {
+	if same && sh.kept && !sh.left {
 		if !wished {
 			return false, nil
 		}
@@ -326,6 +328,10 @@ func (s *Store) changeShow(ctx context.Context, sh showRow, next ShowPolicy, pro
 	before, result, write := "", "changed", false
 	if !sh.kept && sh.looks > 0 { // it was kept before
 		before, write = anew, true
+	} else if sh.left {
+		if write = true; sh.anew { // the end before is still to be seen to
+			before = anew
+		}
 	} else if (by.person() || s.by != 0) && sh.policy.narrows(next.Policy) {
 		result = "narrowed"
 		if !sh.anew {

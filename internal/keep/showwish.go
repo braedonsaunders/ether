@@ -86,15 +86,15 @@ func together(wishes map[Reason]Policy) (sum Policy) {
 
 // pressed is the wish of r after a press that asks for want, of a show with these
 // wishes. A press adds: to what r wanted already, and for the first person to what
-// the show wants for lists. A list's is what the list says.
-func (sh showRow) pressed(wishes map[Reason]Policy, r Reason, want Policy) Policy {
+// the show wants for lists. A list's is what the list says. What is new counts from
+// at, or as before.
+func (sh showRow) pressed(wishes map[Reason]Policy, r Reason, want Policy, at time.Time) Policy {
 	mine, there := wishes[r]
+	want = want.since(mine, at)
 	switch {
-	case !r.person():
-		return want.since(mine, want.Since)
-	case there:
+	case there && r.person():
 		return mine.widened(want)
-	case sh.kept && !sh.left && !anyPerson(wishes):
+	case r.person() && sh.kept && !sh.left && !anyPerson(wishes):
 		return sh.policy.widened(want)
 	}
 	return want

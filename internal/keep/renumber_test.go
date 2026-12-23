@@ -524,6 +524,22 @@ func TestMarkWithoutACopy(t *testing.T) {
 	}
 }
 
+// One that only a list keeps that wants it no more is right again without a search.
+func TestMarkClearsAtRest(t *testing.T) {
+	ctx := t.Context()
+	w := newTellWorld(t)
+	w.season(1, 2, 10, 99, 30)
+	k := must(w.s.Add(ctx, Keep{TitleKey: ep(2), Profile: "4K"}, owner))
+	must(w.db.ExecContext(ctx, `UPDATE keep_bindings SET story='tmdb:20',renumbered_revision=revision,renumbered_at=1`))
+	must(w.db.ExecContext(ctx, `INSERT INTO keep_lists(id,source,by_id,policy,most,enabled,look_at,created_at) VALUES(7,'x',1,'{}',1,0,0,1)`))
+	must(w.db.ExecContext(ctx, `UPDATE keep_reasons SET reason=?,source='7'`, ReasonList))
+	w.season(1, 2, 10, 20, 30)
+	w.check()
+	if _, marked, err := w.s.About(ctx, k.ID, ep(2)); marked || err != nil || w.count(`SELECT COUNT(*) FROM keep_jobs`) != 0 {
+		t.Errorf("marked %t, %d jobs, %v", marked, w.count(`SELECT COUNT(*) FROM keep_jobs`), err)
+	}
+}
+
 // A marked title that loses its copy by being unbound stays marked.
 func TestMarkedTitleUnbound(t *testing.T) {
 	w := newTellWorld(t)

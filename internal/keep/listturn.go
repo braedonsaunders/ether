@@ -45,14 +45,12 @@ const (
 	listAhead      = 20
 	listMostlyDone = 5
 	listShowWork   = 5
-	// listTitleRetry is when a title is tried again that could not be kept,
-	// because it has no profile or the catalogue does not know it, and
-	// listErrorRetry one that could not be read or written.
-	listTitleRetry = 24 * time.Hour
-	listErrorRetry = 10 * time.Minute
-	// listAddRetry is when it is looked at again whether an add of a title that is
-	// leaving is over.
-	listAddRetry = time.Hour
+	// listTitleRetry is when a title is tried again that the catalogue does not
+	// know, listProfileRetry when a list goes on for which there is no profile, and
+	// listErrorRetry when one, or a title, that could not be read or written.
+	listTitleRetry   = 24 * time.Hour
+	listProfileRetry = time.Hour
+	listErrorRetry   = 10 * time.Minute
 )
 
 // Next does one piece of work, if there is any: it reads a list whose time has
@@ -95,47 +93,45 @@ func (l *Lists) Next(ctx context.Context) (did bool, wait time.Duration, err err
 	case piece.title == 0:
 		var in ListReading
 		if in, err = l.Read(ctx, piece.list.Source); err == nil {
-			_, err = s.ReadList(ctx, piece.list.ID, in)
+			_, err = s.ReadList(ctx, piece.list, in)
 		}
 	case piece.state == ListLeaving:
-		err = s.listLeaves(ctx, piece.list.ID, piece.title)
+		err = s.listLeaves(ctx, *piece)
 	default:
 		var profile string
-		profile, err = Service{ProfileFor: l.Profile}.profile(ctx, Principal{ID: piece.list.By}, piece.title)
-		if err != nil && ctx.Err() == nil {
-			err = errNoProfile{err}
-		} else if err == nil {
-			err = s.keepListed(ctx, piece.list.ID, piece.title, profile)
+		if profile, err = (Service{ProfileFor: l.Profile}).profile(ctx, Principal{ID: piece.list.By}, piece.title); err == nil {
+			err = s.keepListed(ctx, *piece, profile)
 		}
 	}
-	if err == nil {
+	switch {
+	case err == nil, errors.Is(err, errListMoved):
 		return true, 0, nil
-	}
-	if ctx.Err() != nil || errors.Is(err, ErrNotLeader) {
+	case ctx.Err() != nil || errors.Is(err, ErrNotLeader):
 		return false, 0, err
 	}
 	later := s.putOffListed(ctx, *piece, err)
 	return later == nil, 0, errors.Join(err, later)
 }
 
-// errNoProfile is a title that has no profile now, or that the catalogue does not
-// know.
-type errNoProfile struct{ error }
-
-func (e errNoProfile) Unwrap() error { return e.error }
-
-// listPiece is what is done next: a list to be read, or one title of it.
+// listPiece is what is done next: a list to be read, or one title of it. list is as
+// it was when the piece was chosen, and nothing of the piece is written once a
+// person has chosen something else (lockListAt).
 type listPiece struct {
 	list  List
 	title core.RatingKey
 	state ListState
 }
 
+// A title that is leaving waits for the first whole reading of a list that was
+// switched on again, which can have it; one that waits, for the time its list rests.
 const (
 	dueListSQL      = `SELECT id FROM keep_lists WHERE look_at IS NOT NULL AND look_at<=? ORDER BY look_at,id LIMIT 1`
-	leavingTitleSQL = `SELECT list_id,title_key FROM keep_list_titles WHERE state='leaving' AND after_at<=? ORDER BY list_id,title_key LIMIT 1`
-	waitingTitleSQL = `SELECT list_id,title_key FROM keep_list_titles WHERE state='waiting' AND after_at<=? ORDER BY place,list_id LIMIT 1`
-	nextListSQL     = `SELECT MIN(at) FROM (SELECT MIN(look_at) AS at FROM keep_lists UNION ALL SELECT MIN(after_at) FROM keep_list_titles WHERE after_at>?) AS next`
+	leavingTitleSQL = `SELECT t.list_id,t.title_key FROM keep_list_titles t WHERE t.state='leaving' AND t.after_at<=?
+ AND NOT EXISTS(SELECT 1 FROM keep_lists x WHERE x.id=t.list_id AND x.enabled=1 AND x.complete_at=0) ORDER BY t.list_id,t.title_key LIMIT 1`
+	waitingTitleSQL = `SELECT t.list_id,t.title_key FROM keep_list_titles t WHERE t.state='waiting' AND t.after_at<=?
+ AND NOT EXISTS(SELECT 1 FROM keep_lists x WHERE x.id=t.list_id AND x.rest_until>?) ORDER BY t.place,t.list_id LIMIT 1`
+	nextListSQL  = `SELECT look_at,rest_until FROM keep_lists WHERE look_at IS NOT NULL OR rest_until>0`
+	nextAfterSQL = `SELECT after_at FROM keep_list_titles WHERE after_at>0 AND after_at>? ORDER BY after_at LIMIT 1`
 )
 
 // nextListPiece is the next piece of work, or when there is one again. room is
@@ -157,7 +153,7 @@ func (s *Store) nextListPiece(ctx context.Context, now time.Time, room func(cont
 		}
 	}
 	if errors.Is(err, sql.ErrNoRows) {
-		if err = s.db.QueryRowContext(ctx, waitingTitleSQL, ms(now)).Scan(&id, &title); err == nil {
+		if err = s.db.QueryRowContext(ctx, waitingTitleSQL, ms(now), ms(now)).Scan(&id, &title); err == nil {
 			if ok, err := room(ctx, now); err != nil {
 				return nil, time.Time{}, err
 			} else if ok {
@@ -168,9 +164,25 @@ func (s *Store) nextListPiece(ctx context.Context, now time.Time, room func(cont
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return nil, time.Time{}, err
 	}
-	var next sql.NullInt64
-	err = s.db.QueryRowContext(ctx, nextListSQL, ms(now)).Scan(&next)
-	return nil, fromMS(next.Int64), err
+	var next time.Time
+	if err := s.each(ctx, nextListSQL, func(rows *sql.Rows) error {
+		var look sql.NullInt64
+		var rest int64
+		err := rows.Scan(&look, &rest)
+		for _, at := range []int64{look.Int64, rest} {
+			if at > ms(now) {
+				next = earliest(next, fromMS(at))
+			}
+		}
+		return err
+	}); err != nil {
+		return nil, time.Time{}, err
+	}
+	var after int64
+	if err := s.db.QueryRowContext(ctx, nextAfterSQL, ms(now)).Scan(&after); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return nil, time.Time{}, err
+	}
+	return nil, earliest(next, fromMS(after)), nil
 }
 
 // room reports whether another title may be kept now.
@@ -203,7 +215,7 @@ func (l *Lists) room(ctx context.Context, now time.Time) (bool, error) {
 // those that wait for room on an account, and shows that are to be looked at. A
 // title that is not out, has no release or is downloading is not work.
 const (
-	listJobsDueSQL  = `SELECT COUNT(*) FROM (SELECT 1 AS n FROM keep_jobs WHERE rank=1 AND due_at IS NOT NULL AND due_at<=? AND (due_at<=? OR outcome='waiting') LIMIT ?) AS due`
+	listJobsDueSQL  = `SELECT COUNT(*) FROM (SELECT 1 AS n FROM keep_jobs WHERE rank=1 AND due_at IS NOT NULL AND due_at<=? AND (due_at<=? OR outcome IN ('waiting','waited-too-long')) LIMIT ?) AS due`
 	listShowsDueSQL = `SELECT COUNT(*) FROM (SELECT 1 AS n FROM keep_titles WHERE look_at IS NOT NULL AND look_at<=? LIMIT ?) AS shows`
 )
 
@@ -227,42 +239,48 @@ func (s *Store) listWork(ctx context.Context, now time.Time) (work int, err erro
 	return due + full + listShowWork*shows, err
 }
 
-// listTitle locks a list and has do work on one of its titles, if that has the
-// state still, in a transaction of the leader that tells nobody to start: the
-// leader itself goes on.
-func (s *Store) listTitle(ctx context.Context, id int64, key core.RatingKey, state ListState, do func(*Store, List) (ListState, error)) error {
+// listTitle has do work on the title of a piece, with its list locked, in a
+// transaction of the leader that tells nobody to start: the leader itself goes on.
+// errListMoved if the title or the list is not as it was when the piece was chosen.
+func (s *Store) listTitle(ctx context.Context, p listPiece, do func(st *Store, l List, on bool) (ListState, error)) error {
 	return s.WithLeaderTx(ctx, func(tx *sql.Tx) error {
 		st := s.WithTx(tx)
 		st.quiet = true
-		l, err := st.lockList(ctx, id)
+		l, err := st.lockListAt(ctx, p.list)
 		if err != nil {
 			return err
 		}
-		var is ListState
-		err = tx.QueryRowContext(ctx, `SELECT state FROM keep_list_titles WHERE list_id=? AND title_key=?`, id, key).Scan(&is)
-		if errors.Is(err, sql.ErrNoRows) || err == nil && is != state {
-			return nil // a person was quicker
+		t := titleOnList{key: p.title}
+		err = tx.QueryRowContext(ctx, `SELECT place,state,on_list FROM keep_list_titles WHERE list_id=? AND title_key=?`, l.ID, p.title).Scan(&t.place, &t.state, &t.on)
+		if errors.Is(err, sql.ErrNoRows) || err == nil && t.state != p.state {
+			return errListMoved
 		}
 		if err != nil {
 			return err
 		}
-		next, err := do(st, l)
-		if err != nil {
+		if t.state, err = do(st, l, t.on); err != nil {
 			return err
 		}
 		st.tellList()
-		if next == "" {
-			return st.writeListed(ctx, id, nil, []core.RatingKey{key})
+		if t.state == "" {
+			return st.writeListed(ctx, l.ID, nil, []core.RatingKey{t.key})
 		}
-		return changed(tx.ExecContext(ctx, `UPDATE keep_list_titles SET state=?,after_at=0 WHERE list_id=? AND title_key=?`, next, id, key))
+		return st.writeListed(ctx, l.ID, []titleOnList{t}, nil)
 	})
 }
 
-// keepListed keeps a title that waits. One that is kept already only gets the list
-// as another reason: neither its profile nor how much of a show is kept changes.
-func (s *Store) keepListed(ctx context.Context, id int64, key core.RatingKey, profile string) error {
-	return s.listTitle(ctx, id, key, ListWaiting, func(st *Store, l List) (ListState, error) {
-		k := Keep{TitleKey: key, Scope: scopeOf(key), Slot: AutoSlot, Profile: profile}
+// keepListed keeps a title that waits. One that somebody wants already gets the list
+// as another reason and keeps its profile. Of a show that a person wants no more is
+// kept for it, and one that only lists want has what any of them does (together). One
+// that rested goes on as if it were new.
+func (s *Store) keepListed(ctx context.Context, p listPiece, profile string) error {
+	return s.listTitle(ctx, p, func(st *Store, l List, _ bool) (ListState, error) {
+		if l.Trouble == ListNoProfile {
+			if _, err := st.db.ExecContext(ctx, `UPDATE keep_lists SET trouble='' WHERE id=?`, l.ID); err != nil {
+				return "", err
+			}
+		}
+		k := Keep{TitleKey: p.title, Scope: scopeOf(p.title), Slot: AutoSlot, Profile: profile}
 		if k.Scope == ScopeShow {
 			_, err := st.keepShow(ctx, k, ShowPolicy{Policy: l.Shows, Feeds: true, Auto: true}, l.reason(), nil)
 			return ListKept, err
@@ -272,99 +290,86 @@ func (s *Store) keepListed(ctx context.Context, id int64, key core.RatingKey, pr
 	})
 }
 
-// listLeaves sees to a title that its list does not have any more (nextListed),
-// with the title locked.
-func (s *Store) listLeaves(ctx context.Context, id int64, key core.RatingKey) error {
-	again := false
-	err := s.listTitle(ctx, id, key, ListLeaving, func(st *Store, l List) (ListState, error) {
-		k, err := scanKeep(st.db.QueryRowContext(ctx, `UPDATE keep_titles SET revision=revision WHERE title_key=? AND scope=? AND slot=? RETURNING `+keepColumns, key, scopeOf(key), AutoSlot))
+// listLeaves sees to a title that its list wants no more (nextListed), with the
+// title locked. An open add of it ends as one of a title that nobody keeps.
+func (s *Store) listLeaves(ctx context.Context, p listPiece) error {
+	return s.listTitle(ctx, p, func(st *Store, l List, on bool) (ListState, error) {
+		f := listFacts{state: ListLeaving, on: on, locked: true}
+		k, err := scanKeep(st.db.QueryRowContext(ctx, `UPDATE keep_titles SET revision=revision WHERE title_key=? AND scope=? AND slot=? RETURNING `+keepColumns, p.title, scopeOf(p.title), AutoSlot))
 		if errors.Is(err, ErrNotFound) {
-			return "", nil
+			next, _ := nextListed(f)
+			return next, nil
 		}
 		if err != nil {
 			return "", err
 		}
-		f, err := st.leavingFacts(ctx, l, k)
+		is, err := st.standing(ctx, k.ID)
 		if err != nil {
+			return "", err
+		}
+		f.others = is.live || is.show
+		if f.stays, err = st.holdsOn(ctx, k); err != nil {
 			return "", err
 		}
 		next, move := nextListed(f)
-		switch move {
-		case listRelease:
+		if move == listRelease {
 			_, _, err = st.removeReason(ctx, k.ID, l.reason())
-		case listRest:
-			if err = st.rest(ctx, k); err == nil {
-				err = st.tellListed(ctx, l, EventListLeft, key)
-			}
-		default:
-			again = true
+			return next, err
 		}
-		return next, err
+		if err := st.rest(ctx, k); err != nil {
+			return "", err
+		}
+		return next, st.tellListed(ctx, l.reason(), EventListLeft, p.title)
 	})
-	if err == nil && again {
-		err = s.putOffListed(ctx, listPiece{list: List{ID: id}, title: key}, nil)
-	}
-	return err
 }
 
-// leavingFacts asks of a keep, which is locked, what decides when its list l does
-// not have the title any more.
-func (s *Store) leavingFacts(ctx context.Context, l List, k Keep) (listFacts, error) {
-	f := listFacts{state: ListLeaving, whole: true, locked: true}
-	r := l.reason()
-	of, args := `=?`, []any{any(k.ID)}
-	if k.Scope == ScopeShow {
-		// Of its episodes those that nobody else keeps.
-		of, args = ` IN (SELECT r.keep_id FROM keep_reasons r WHERE `+showOnlySQL+` AND r.source=?)`, []any{showReason(k.ID).Source}
+// holdsOn reports whether a keep stays although nothing wants it: it has or had a
+// copy, or it is a show of which nobody else keeps an episode that does, or in
+// which a person switched one on by itself. What a show had before somebody stopped
+// it is about to end and does not count.
+func (s *Store) holdsOn(ctx context.Context, k Keep) (yes bool, err error) {
+	if k.Scope != ScopeShow {
+		return yes, s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM keep_bindings b WHERE b.keep_id=? AND `+everHeldSQL+`)`, k.ID).Scan(&yes)
 	}
-	if err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM keep_titles t JOIN keep_reasons w ON w.keep_id=t.id WHERE t.id=? AND NOT (w.reason=? AND w.source=?) AND `+liveSQL+`)`,
-		k.ID, r.Reason, r.Source).Scan(&f.others); err != nil {
-		return f, err
-	}
-	if err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM keep_bindings b WHERE `+everHeldSQL+` AND b.keep_id`+of+`)`, args...).Scan(&f.held); err != nil {
-		return f, err
-	}
-	err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM keep_dispatches WHERE keep_id`+of+`)`, args...).Scan(&f.adding)
-	return f, err
+	return yes, s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM keep_show_choices WHERE show_id=? AND choice=?)
+ OR EXISTS(SELECT 1 FROM keep_bindings b WHERE `+everHeldSQL+` AND b.keep_id IN (SELECT r.keep_id FROM keep_reasons r WHERE `+showOnlySQL+` AND r.source=?)
+ AND NOT EXISTS(SELECT 1 FROM keep_titles WHERE id=? AND narrowed=?))`, k.ID, choiceOn, showReason(k.ID).Source, k.ID, anew).Scan(&yes)
 }
 
-// rest ends whatever is under way for a keep that wants nothing from now on, with
-// what it warns of. The next pass of a show ends the episodes it does not hold.
-func (s *Store) rest(ctx context.Context, k Keep) error {
-	if k.Scope == ScopeShow {
-		if err := s.dropJobs(ctx, `keep_id IN (`+showEpisodesSQL+`) AND NOT `+listedSQL("keep_jobs.keep_id"), showReason(k.ID).Source); err != nil {
-			return err
-		}
-		if err := s.evidence(ctx, s.db, EvidenceShow(k.ID)); err != nil {
-			return err
-		}
-		return s.showChanged(ctx, k.ID)
-	}
-	if err := s.dropJobs(ctx, `keep_id=?`, k.ID); err != nil {
-		return err
-	}
-	return s.evidence(ctx, s.db, EvidenceKeep(k.ID))
-}
-
-// putOffListed has a piece of work done later: that failed with why, or that waits
-// for an open add (nil).
+// putOffListed has a piece of work that failed with why done later, and says of the
+// list what is the matter. Without a profile the list waits, not each title of it.
 func (s *Store) putOffListed(ctx context.Context, p listPiece, why error) error {
-	return s.WithLeaderTx(ctx, func(tx *sql.Tx) error {
-		at, err := s.WithTx(tx).DatabaseTime(ctx)
+	err := s.WithLeaderTx(ctx, func(tx *sql.Tx) error {
+		st := s.WithTx(tx)
+		if _, err := st.lockListAt(ctx, p.list); err != nil {
+			return err
+		}
+		at, err := st.DatabaseTime(ctx)
 		if err != nil {
 			return err
 		}
-		if p.title == 0 {
-			_, err = tx.ExecContext(ctx, `UPDATE keep_lists SET look_at=? WHERE id=? AND enabled=1`, ms(at.Add(listErrorRetry)), p.list.ID)
-			return err
+		switch {
+		case p.title == 0:
+			trouble, wait := ListUnread, listErrorRetry
+			if errors.Is(why, errListEmpty) {
+				trouble, wait = ListEmpty, listLookEvery
+			}
+			_, err = tx.ExecContext(ctx, `UPDATE keep_lists SET trouble=?,look_at=CASE WHEN look_at=? THEN CAST(? AS BIGINT) ELSE look_at END WHERE id=? AND enabled=1`,
+				trouble, p.list.lookAt, ms(at.Add(wait)), p.list.ID)
+		case errors.Is(why, errNoHomeProfile):
+			_, err = tx.ExecContext(ctx, `UPDATE keep_lists SET trouble=?,rest_until=? WHERE id=?`, ListNoProfile, ms(at.Add(listProfileRetry)), p.list.ID)
+		default:
+			wait := listErrorRetry
+			if errors.Is(why, core.ErrNotFound) {
+				wait = listTitleRetry
+			}
+			_, err = tx.ExecContext(ctx, `UPDATE keep_list_titles SET after_at=? WHERE list_id=? AND title_key=? AND state=?`, ms(at.Add(wait)), p.list.ID, p.title, p.state)
 		}
-		wait := listErrorRetry
-		if none := (errNoProfile{}); why == nil {
-			wait = listAddRetry
-		} else if errors.As(why, &none) {
-			wait = listTitleRetry
-		}
-		_, err = tx.ExecContext(ctx, `UPDATE keep_list_titles SET after_at=? WHERE list_id=? AND title_key=?`, ms(at.Add(wait)), p.list.ID, p.title)
+		st.tellList()
 		return err
 	})
+	if errors.Is(err, errListMoved) {
+		return nil
+	}
+	return err
 }

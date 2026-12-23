@@ -18,6 +18,12 @@ func monitorOf(show Keep) Reason {
 	return Reason{Reason: ReasonMonitor, Source: strconv.FormatInt(show.ID, 10)}
 }
 
+// showOnly reports whether keep id has a show's reason and no other.
+func (s *Store) showOnly(ctx context.Context, id int64) (yes bool, err error) {
+	err = s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM keep_reasons r WHERE r.keep_id=? AND `+showOnlySQL+`)`, id).Scan(&yes)
+	return yes, err
+}
+
 func keptShow(t *testing.T, s *Store, n int64) Keep {
 	t.Helper()
 	return must(s.Add(t.Context(), Keep{TitleKey: core.ShowKey(n), Scope: ScopeShow, Profile: "4K"}, owner))

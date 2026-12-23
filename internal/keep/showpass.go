@@ -113,8 +113,8 @@ type showRow struct {
 	narrowed *Policy // the policy before the first narrowing no pass has finished
 	anew     bool    // or it was kept again after its end
 	kept     bool    // somebody keeps it
-	// left: only lists keep it that do not have it any more. It keeps what is
-	// held and wants nothing of what its policy says (wants).
+	// left: nothing wants it, only lists keep it that did (atRest). Its policy is
+	// over (wants): it keeps what is held, and nothing takes that away.
 	left bool
 	gone bool // there is no such show any more, only its episodes
 }
@@ -218,7 +218,7 @@ func planShow(sh showRow, list *core.EpisodeList, stored map[core.RatingKey]memb
 			if !k.listed && k.profile != sh.profile {
 				p.profile = append(p.profile, k.id)
 			}
-		case sh.anew, certain && sh.narrowed != nil && e.wants(*sh.narrowed, r):
+		case sh.anew, !sh.left && certain && sh.narrowed != nil && e.wants(*sh.narrowed, r):
 			p.end = append(p.end, k.id)
 			stays = false
 		case !k.held && (there || e.all || k.about.By == p.by):
@@ -376,7 +376,7 @@ func (s *Store) readShow(ctx context.Context, id int64) (showRow, error) {
 	if sh.policy.Future && sh.policy.Since.IsZero() {
 		sh.policy.Since = fromMS(created)
 	}
-	left, err := s.leftByLists(ctx, []int64{id})
+	left, err := s.atRest(ctx, []int64{id})
 	sh.left = len(left) > 0
 	return sh, err
 }
@@ -551,6 +551,11 @@ func (s *Store) reconcileShow(ctx context.Context, id int64, read *showRow, epis
 			at = p.next
 		}
 		st.touchShow(sh.id)
+		// A rank follows a press on the show, but not one that comes beside the start
+		// of an episode's job.
+		if _, err := st.rerank(ctx, `keep_id IN (`+showEpisodesSQL+`)`, showReason(sh.id).Source); err != nil {
+			return err
+		}
 		over := `narrowed='',`
 		if list == nil {
 			over = `` // what an edit takes away is still to be seen to
