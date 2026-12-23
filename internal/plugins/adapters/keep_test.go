@@ -61,10 +61,11 @@ func TestKeepSearchAllowance(t *testing.T) {
 	}
 }
 
-// A search with few requests has a quarter of a plugin's day, at least one, as
-// far as the rest of Keep has not used it, and is told when there is room again.
+// A search with few requests has a quarter of a plugin's day, as far as the rest
+// of Keep has not used it, and is told when there is room again. Where a quarter
+// is nothing, it never asks.
 func TestKeepFewSearchesShare(t *testing.T) {
-	for _, tc := range []struct{ daily, few, keep int }{{12, 3, 3}, {3, 1, 0}} {
+	for _, tc := range []struct{ daily, few, keep int }{{12, 3, 3}, {3, 0, 1}} {
 		s := NewStreamSources(nil)
 		clock := &fakeClock{t: time.Unix(1_800_000_000, 0)}
 		s.now = clock.now
@@ -87,6 +88,13 @@ func TestKeepFewSearchesShare(t *testing.T) {
 				clock.add(time.Minute)
 			}
 			var share *core.KeepShareError
+			var never *core.KeepPolicyError
+			if turn.want == 0 {
+				if n != 0 || !errors.As(err, &never) || never.Kind != core.KeepCoverageSourceLimit {
+					t.Errorf("%d a day: %d searches, %v", tc.daily, n, err)
+				}
+				continue
+			}
 			if n != turn.want || !errors.As(err, &share) || !share.Until.Equal(first.Add(24*time.Hour+time.Second)) {
 				t.Errorf("%d a day: %d searches, want %d: %v", tc.daily, n, turn.want, err)
 			}

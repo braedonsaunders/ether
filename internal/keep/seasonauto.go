@@ -6,7 +6,6 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"errors"
-	"fmt"
 	"slices"
 	"time"
 
@@ -15,12 +14,12 @@ import (
 )
 
 // The season search nobody asked for: SearchSeason's search, store and ranking
-// (seasons.go), for the episodes of a season that are missing, with few
+// (seasons.go), for the episodes of a season that are missing and due, with few
 // requests (core.WithFewRequests) and never at a person's cost. It does not
 // start while a person's search runs or rests, nor while a list a person's
 // search made can be picked from, because a search that finds something
-// replaces the lists of the whole season. A person's press is not held back by
-// its rest, and waits for it only while it runs.
+// replaces the lists of the whole season. A person's press takes its place at
+// any time: it then finds itself replaced when it ends, and stores nothing.
 
 const (
 	// seasonAutoStep is the keep version that adds what is said of searches in
@@ -36,8 +35,6 @@ const (
 	// asked, and unaskedHeld when one can be later and does not say when.
 	unaskedFor  = 24 * time.Hour
 	unaskedHeld = time.Hour
-	// automaticPoll is how often a press looks whether one has ended.
-	automaticPoll = 250 * time.Millisecond
 )
 
 func init() {
@@ -47,17 +44,16 @@ func init() {
 	// tried_at when the last did. tries is raised with the start, so a search
 	// that a server did not finish counts.
 	//
-	// Of a season: auto_search_id is the last one in the background, the same as
-	// search_id while it is the last of all; unasked_until is until when it is not
-	// searched because no source could be asked by the last one. When that one
-	// began, and when a person's search made the season's lists, is there since
-	// keep/31.
+	// Of a season: automatic says that its last search was one in the background;
+	// unasked_until is until when it is not searched because no source could be
+	// asked by the last one. When the last of those began, and when a person's
+	// search made the season's lists, is there since keep/31.
 	store.Register("keep", seasonAutoStep, `
 ALTER TABLE keep_season_candidates ADD COLUMN searches INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE keep_season_candidates ADD COLUMN searched_at BIGINT NOT NULL DEFAULT 0;
 ALTER TABLE keep_season_candidates ADD COLUMN tries INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE keep_season_candidates ADD COLUMN tried_at BIGINT NOT NULL DEFAULT 0;
-ALTER TABLE keep_season_searches ADD COLUMN auto_search_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE keep_season_searches ADD COLUMN automatic INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE keep_season_searches ADD COLUMN unasked_until BIGINT NOT NULL DEFAULT 0;
 `)
 }
@@ -85,8 +81,8 @@ func (w SeasonWait) settled() SeasonWait {
 	return w
 }
 
-// Next is when a search in the background is due for the episode: when it was
-// kept if it was out by then, else a day after it is out; then 3 and 4 days
+// Next is when a search in the background is due for the episode, the latest of
+// these: when it was kept if it was out by then, else a day after it is out; then 3 and 4 days
 // after the search before. One that no source answered is repeated after an
 // hour, then six, then daily, and one that could ask nobody when the first
 // source can be asked again (Unasked). False when there is none any more.
@@ -99,26 +95,27 @@ func (w SeasonWait) Next() (time.Time, bool) {
 	if w.Out.After(w.Kept) {
 		at = w.Out.Add(day)
 	}
-	var after time.Time
-	switch w.Searches {
-	case 0:
-	case 1:
-		after = w.Searched.Add(3 * day)
-	case 2:
-		after = w.Searched.Add(4 * day)
-	default:
-		return time.Time{}, false
-	}
+	var retry time.Time
 	switch w.Tries {
 	case 0:
 	case 1:
-		after = w.Tried.Add(time.Hour)
+		retry = w.Tried.Add(time.Hour)
 	case 2:
-		after = w.Tried.Add(6 * time.Hour)
+		retry = w.Tried.Add(6 * time.Hour)
 	default:
-		after = w.Tried.Add(day)
+		retry = w.Tried.Add(day)
 	}
-	for _, t := range []time.Time{after, w.Unasked} {
+	var again time.Time
+	switch w.Searches {
+	case 0:
+	case 1:
+		again = w.Searched.Add(3 * day)
+	case 2:
+		again = w.Searched.Add(4 * day)
+	default:
+		return time.Time{}, false
+	}
+	for _, t := range []time.Time{again, retry, w.Unasked} {
 		if t.After(at) {
 			at = t
 		}
@@ -137,10 +134,17 @@ const (
 // none that is switched on, takes what Keep can add and knows the title.
 const UnaskedNoSource = "no-source"
 
+// MissingEpisode is an episode a season is searched for: out since Out, or known
+// to be (zero while it is not), and kept since Kept.
+type MissingEpisode struct {
+	Key       core.RatingKey
+	Out, Kept time.Time
+}
+
 // SeasonSearch is what a season search in the background did.
 type SeasonSearch struct {
 	// Started is false when it was not its time. NotBefore is when to ask
-	// again, then and when no source could be asked.
+	// again, then and when no source could be asked; zero then is never.
 	Started   bool
 	NotBefore time.Time
 	Outcome   string
@@ -148,16 +152,16 @@ type SeasonSearch struct {
 	// UnaskedNoSource when none could be asked and none refused.
 	Why []string
 	// Ranked are the missing episodes the search was ranked for, with a list or
-	// with nothing found; NotRanked are the others.
+	// with nothing found, whether a source answered (Outcome) or not; NotRanked
+	// are the others.
 	Ranked, NotRanked []core.RatingKey
 }
 
-// SearchSeasonAuto searches a season in the background for its missing
-// episodes, those that waited longest first, maxSeasonEpisodes at most; of
-// equals the first named. The caller leads (Store.AsLeader), asks for one
-// season at a time and only when one of the episodes is due
-// (SeasonWait.Next). What a search did not find is no error.
-func (s Service) SearchSeasonAuto(ctx context.Context, show core.RatingKey, number int, missing []core.RatingKey) (SeasonSearch, error) {
+// SearchSeasonAuto searches a season in the background for those of its missing
+// episodes that are due (SeasonWait.Next), maxSeasonEpisodes at most, those due
+// longest first. The caller leads (Store.AsLeader) and asks for one season at a
+// time. What a search did not find is no error.
+func (s Service) SearchSeasonAuto(ctx context.Context, show core.RatingKey, number int, missing []MissingEpisode) (SeasonSearch, error) {
 	if s.ReviewSeason == nil || s.Season == nil || s.CatalogTitle == nil {
 		return SeasonSearch{}, ErrSearchFailed
 	}
@@ -180,7 +184,11 @@ func (s Service) SearchSeasonAuto(ctx context.Context, show core.RatingKey, numb
 	id := rand.Text()
 	_, reserved, err := s.Store.startSeason(ctx, season, id, nil, numbers, auto)
 	if err != nil || !reserved {
-		return SeasonSearch{NotBefore: auto.notBefore, NotRanked: missing}, err
+		out := SeasonSearch{NotBefore: auto.notBefore}
+		for _, m := range missing {
+			out.NotRanked = append(out.NotRanked, m.Key)
+		}
+		return out, err
 	}
 	out := SeasonSearch{Started: true, Outcome: SeasonUnanswered}
 	episodes := s.rankedEpisodes(ctx, season, nil, auto.chosen)
@@ -188,31 +196,31 @@ func (s Service) SearchSeasonAuto(ctx context.Context, show core.RatingKey, numb
 		err = s.Store.endSeason(ctx, season, id, nil)
 	} else {
 		var answers *core.SourceAnswers
-		var ranked bool
-		answers, ranked, err = s.runSeason(ctx, season, id, episodes, true)
+		answers, _, err = s.runSeason(ctx, season, id, episodes, true)
 		out.Why = answers.Refusals()
-		if unasked, held, until := answers.Unasked(); unasked && ranked {
+		reached := slices.ContainsFunc(episodes, func(e seasonEpisode) bool { return e.reached })
+		if unasked, held, until := answers.Unasked(); unasked && reached {
 			out.Outcome = SeasonUnasked
 			if len(out.Why) == 0 && !held {
 				out.Why = []string{UnaskedNoSource}
 			}
 			var end error
-			if out.NotBefore, end = s.Store.endUnasked(ctx, season, id, auto, held, until); end != nil {
-				err = end
-			}
+			out.NotBefore, end = s.Store.endUnasked(ctx, season, id, auto, held, until)
+			err = errors.Join(err, end)
 		} else if answers.Answered() {
 			out.Outcome = SeasonAnswered
 		}
 	}
-	for _, key := range missing {
-		if slices.ContainsFunc(episodes, func(e seasonEpisode) bool { return e.counted && e.keep.TitleKey == key }) {
-			out.Ranked = append(out.Ranked, key)
-		} else {
-			out.NotRanked = append(out.NotRanked, key)
-		}
+	reached := map[core.RatingKey]bool{}
+	for _, e := range episodes {
+		reached[e.keep.TitleKey] = e.reached
 	}
-	if errors.Is(err, ErrSearchFailed) || errors.Is(err, ErrPinned) {
-		err = nil // the outcome says it
+	for _, m := range missing {
+		if reached[m.Key] {
+			out.Ranked = append(out.Ranked, m.Key)
+		} else {
+			out.NotRanked = append(out.NotRanked, m.Key)
+		}
 	}
 	return out, err
 }
@@ -220,7 +228,7 @@ func (s Service) SearchSeasonAuto(ctx context.Context, show core.RatingKey, numb
 // automaticStart is what startSeason needs and says of a search in the
 // background.
 type automaticStart struct {
-	missing   []core.RatingKey
+	missing   []MissingEpisode
 	chosen    []seasonEpisode               // to be ranked
 	before    map[core.RatingKey]SeasonWait // theirs, before this start
 	notBefore time.Time                     // of a start that was refused
@@ -228,12 +236,10 @@ type automaticStart struct {
 
 // seasonStarts is when a season was last searched, and for whom.
 type seasonStarts struct {
-	state, id, automatic string
-	started, forPerson   int64
+	state              string
+	automatic          bool // the last search was one in the background
+	started, forPerson int64
 }
-
-// isAutomatic reports whether the last search was one in the background.
-func (q seasonStarts) isAutomatic() bool { return q.id != "" && q.automatic == q.id }
 
 // runs reports whether the last search still does. One of a server that
 // stopped has ended with its deadline.
@@ -253,7 +259,7 @@ func (q seasonStarts) free(now time.Time) (until time.Time) {
 	if q.runs(now) {
 		hold(q.started, seasonDeadline)
 	}
-	if !q.isAutomatic() {
+	if !q.automatic {
 		hold(q.started, seasonRest)
 	}
 	hold(q.forPerson, candidateWindow)
@@ -266,39 +272,12 @@ func (s *Store) seasonStarts(ctx context.Context, season seasonKey) (q seasonSta
 	if ok, err := s.applied(ctx, "keep", seasonAutoStep); err != nil || !ok {
 		return q, err
 	}
-	err = s.db.QueryRowContext(ctx, `SELECT state,search_id,auto_search_id,started_at,person_listed_at FROM keep_season_searches WHERE show_key=? AND season=?`,
-		season.show, season.season).Scan(&q.state, &q.id, &q.automatic, &q.started, &q.forPerson)
+	err = s.db.QueryRowContext(ctx, `SELECT state,automatic,started_at,person_listed_at FROM keep_season_searches WHERE show_key=? AND season=?`,
+		season.show, season.season).Scan(&q.state, &q.automatic, &q.started, &q.forPerson)
 	if errors.Is(err, sql.ErrNoRows) {
 		err = nil
 	}
 	return q, err
-}
-
-// automaticRuns reports whether a search in the background runs for the season.
-func (s *Store) automaticRuns(ctx context.Context, season seasonKey) (bool, error) {
-	q, err := s.seasonStarts(ctx, season)
-	if err != nil || !q.isAutomatic() {
-		return false, err
-	}
-	now, err := s.DatabaseTime(ctx)
-	return err == nil && q.runs(now), err
-}
-
-// afterAutomatic returns when no search in the background runs for the season,
-// on any node, or after the time one can take.
-func (s *Store) afterAutomatic(ctx context.Context, season seasonKey) error {
-	ctx, stop := context.WithTimeout(ctx, seasonDeadline)
-	defer stop()
-	for {
-		if runs, err := s.automaticRuns(ctx, season); err != nil || !runs {
-			return err
-		}
-		select {
-		case <-ctx.Done():
-			return fmt.Errorf("%w: another search of the season did not end", ErrSearchFailed)
-		case <-time.After(automaticPoll):
-		}
-	}
 }
 
 const lastAutomaticSQL = `SELECT COALESCE(MAX(auto_started_at),0) FROM keep_season_searches WHERE auto_started_at>0 AND auto_started_at<=?`
@@ -333,31 +312,57 @@ func (s *Store) SeasonWaits(ctx context.Context, show core.RatingKey, number int
 	return out, err
 }
 
-// chooseWaiting chooses those of the missing episodes that a search in the
-// background is ranked for, and counts its start for them.
-func (s *Store) chooseWaiting(ctx context.Context, season seasonKey, auto *automaticStart, kept []seasonEpisode, start time.Time) error {
+// chooseDue chooses those of the missing episodes that a search that starts now
+// is ranked for. Without one it says when the first is due.
+func (s *Store) chooseDue(ctx context.Context, season seasonKey, auto *automaticStart, kept []seasonEpisode, now time.Time) (bool, error) {
 	waits, err := s.SeasonWaits(ctx, season.show, season.season)
 	if err != nil {
-		return err
+		return false, err
 	}
-	for _, key := range auto.missing {
-		if i := slices.IndexFunc(kept, func(e seasonEpisode) bool { return e.keep.TitleKey == key }); i >= 0 {
-			auto.chosen = append(auto.chosen, kept[i])
-		}
+	at := make(map[core.RatingKey]seasonEpisode, len(kept))
+	for _, e := range kept {
+		at[e.keep.TitleKey] = e
 	}
-	last := func(e seasonEpisode) time.Time {
-		w := waits[e.keep.TitleKey]
-		if w.Tried.After(w.Searched) {
-			return w.Tried
-		}
-		return w.Searched
-	}
-	slices.SortStableFunc(auto.chosen, func(a, b seasonEpisode) int { return last(a).Compare(last(b)) })
-	auto.chosen = auto.chosen[:min(len(auto.chosen), maxSeasonEpisodes)]
+	due := map[core.RatingKey]time.Time{}
 	auto.before = map[core.RatingKey]SeasonWait{}
+	known := false
+	for _, m := range auto.missing {
+		e, ok := at[m.Key]
+		if !ok || auto.before[m.Key] != (SeasonWait{}) {
+			continue
+		}
+		known = true
+		w := waits[m.Key].settled()
+		w.Out, w.Kept = m.Out, m.Kept
+		next, ok := w.Next()
+		if !ok {
+			continue
+		}
+		if next.After(now) {
+			if auto.notBefore.IsZero() || next.Before(auto.notBefore) {
+				auto.notBefore = next
+			}
+			continue
+		}
+		auto.before[m.Key], due[m.Key] = w, next
+		auto.chosen = append(auto.chosen, e)
+	}
+	if !known {
+		return false, ErrNotFound
+	}
+	if len(auto.chosen) == 0 {
+		return false, nil
+	}
+	auto.notBefore = time.Time{}
+	slices.SortStableFunc(auto.chosen, func(a, b seasonEpisode) int { return due[a.keep.TitleKey].Compare(due[b.keep.TitleKey]) })
+	auto.chosen = auto.chosen[:min(len(auto.chosen), maxSeasonEpisodes)]
+	return true, nil
+}
+
+// countStart counts the start for the chosen episodes.
+func (s *Store) countStart(ctx context.Context, auto *automaticStart, start time.Time) error {
 	for _, e := range auto.chosen {
-		w := waits[e.keep.TitleKey].settled()
-		auto.before[e.keep.TitleKey] = w
+		w := auto.before[e.keep.TitleKey]
 		if _, err := s.db.ExecContext(ctx, `UPDATE keep_season_candidates SET searches=?,searched_at=?,tries=?,tried_at=? WHERE keep_id=? AND title_key=?`,
 			w.Searches, ms(w.Searched), w.Tries+1, ms(start), e.keep.ID, e.keep.TitleKey); err != nil {
 			return err
@@ -365,6 +370,17 @@ func (s *Store) chooseWaiting(ctx context.Context, season seasonKey, auto *autom
 	}
 	return nil
 }
+
+// takeOver takes back the try of a search in the background that a person's
+// takes the place of.
+func (s *Store) takeOver(ctx context.Context, season seasonKey, last seasonStarts) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE keep_season_candidates SET tries=tries-1 WHERE show_key=? AND season=? AND tries>0 AND tried_at=?`, season.show, season.season, last.started)
+	return err
+}
+
+// countSQL counts an answered search, after the tries before it, if they count
+// as one (SeasonWait.settled).
+const countSQL = `searches=searches+1+CASE WHEN tries>=? THEN 1 ELSE 0 END,searched_at=?,tries=0,tried_at=0`
 
 // endUnasked takes back what the start of search id counted, because it could
 // ask no source, and says until when none can be asked: until, a time of a
@@ -395,21 +411,4 @@ func (s *Store) endUnasked(ctx context.Context, season seasonKey, id string, aut
 		return nil
 	})
 	return until, err
-}
-
-// countSearch counts an answered search for the episodes it ranked.
-func (s *Store) countSearch(ctx context.Context, season seasonKey, episodes []seasonEpisode, at time.Time) error {
-	if ok, err := s.applied(ctx, "keep", seasonAutoStep); err != nil || !ok {
-		return err
-	}
-	for _, e := range episodes {
-		if !e.counted {
-			continue
-		}
-		if _, err := s.db.ExecContext(ctx, `UPDATE keep_season_candidates SET searches=searches+1,searched_at=?,tries=0,tried_at=0 WHERE keep_id=? AND title_key=? AND show_key=? AND season=?`,
-			ms(at), e.keep.ID, e.keep.TitleKey, season.show, season.season); err != nil {
-			return err
-		}
-	}
-	return nil
 }

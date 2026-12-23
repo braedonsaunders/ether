@@ -10,8 +10,8 @@ import (
 type fewRequestsKey struct{}
 
 // WithFewRequests holds a Keep search to at most two charged requests at each
-// source, one at an add-on or a source plugin, and to a quarter of a source's
-// day. What it leaves out is not missing: its answer counts as complete, but it
+// source, one at an add-on or a source plugin, and to what is left of a quarter of
+// a source's day after all that Keep asked it. What it leaves out is not missing: its answer counts as complete, but it
 // is never stored as what a full search of that source would find.
 func WithFewRequests(ctx context.Context) context.Context {
 	return context.WithValue(ctx, fewRequestsKey{}, true)
@@ -37,6 +37,7 @@ const (
 // SourceAnswers records what became of a Keep search at each of its sources.
 type SourceAnswers struct {
 	mu               sync.Mutex
+	noted            bool
 	answered, failed int
 	held             bool
 	until            time.Time // the first time a held one can be asked
@@ -62,6 +63,7 @@ func NoteSourceAnswer(ctx context.Context, how SourceAnswer, until time.Time, ki
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	a.noted = true
 	switch how {
 	case SourceAnswered:
 		a.answered++
@@ -74,6 +76,33 @@ func NoteSourceAnswer(ctx context.Context, how SourceAnswer, until time.Time, ki
 		}
 	}
 	a.kinds = append(a.kinds, kinds...)
+}
+
+// NoteSourceAnswers adds to ctx's record what from has: of a request that
+// several searches share.
+func NoteSourceAnswers(ctx context.Context, from *SourceAnswers) {
+	a, _ := ctx.Value(sourceAnswersKey{}).(*SourceAnswers)
+	if a == nil || from == nil {
+		return
+	}
+	from.mu.Lock()
+	noted, answered, failed, held, until, kinds := from.noted, from.answered, from.failed, from.held, from.until, slices.Clone(from.kinds)
+	from.mu.Unlock()
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.noted, a.held = a.noted || noted, a.held || held
+	a.answered, a.failed = a.answered+answered, a.failed+failed
+	if !until.IsZero() && (a.until.IsZero() || until.Before(a.until)) {
+		a.until = until
+	}
+	a.kinds = append(a.kinds, kinds...)
+}
+
+// Noted reports whether any source's part was recorded.
+func (a *SourceAnswers) Noted() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.noted
 }
 
 // Answered reports whether at least one source answered.

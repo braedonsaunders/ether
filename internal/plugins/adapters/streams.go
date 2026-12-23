@@ -1081,7 +1081,11 @@ func (s *StreamSources) spendSearch(ctx context.Context, rec plugins.Record, res
 	}
 	day := lim.DailySearches / 2
 	if core.FewRequests(ctx) {
-		day = min(day, max(1, lim.DailySearches/4)) // of all Keep has used
+		if day = lim.DailySearches / 4; day == 0 && lim.DailySearches > 0 {
+			// Its share is nothing on any day.
+			s.mu.Unlock()
+			return &core.KeepPolicyError{Kind: core.KeepCoverageSourceLimit, Err: core.ErrBudgetExhausted}
+		}
 	}
 	if keep && full(u.keepSearchTimes, u.pendingKeep, 2, day) {
 		// Only Keep's share is spent; playback is still answered.

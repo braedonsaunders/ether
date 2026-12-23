@@ -70,17 +70,33 @@ func (r *sourceRequests) part(rows []core.Release, err error, missed *core.Searc
 	switch {
 	case err == nil && (len(rows) > 0 || !missed.Incomplete() && (charged || r.known.Load())):
 		return core.SourceAnswered, time.Time{}, kinds
-	case charged || missed.Incomplete() && !held && !missed.KeepPolicyOnly():
+	case charged:
 		return core.SourceFailed, time.Time{}, kinds
-	case held:
-		return core.SourceHeld, until, kinds
 	case missed.KeepPolicyOnly():
 		return core.SourceRefused, time.Time{}, kinds
+	case held:
+		return core.SourceHeld, until, kinds
+	case missed.Incomplete():
+		return core.SourceFailed, time.Time{}, kinds
 	}
 	return core.SourceUnused, time.Time{}, nil
 }
 
-// noteKnown records that the search was answered without a request.
+// withSourcePart has the search of one source record its part apart, until done
+// adds it to ctx's record. One that ended with an error before it came to the
+// source, as when its time ran out, is a source that did not answer.
+func withSourcePart(ctx context.Context) (source context.Context, done func(error)) {
+	source, part := core.WithSourceAnswers(ctx)
+	return source, func(err error) {
+		if err != nil && !part.Noted() {
+			core.NoteSourceAnswer(ctx, core.SourceFailed, time.Time{})
+			return
+		}
+		core.NoteSourceAnswers(ctx, part)
+	}
+}
+
+// noteKnown records that the search was answered without a request of its own.
 func noteKnown(ctx context.Context) {
 	if r := requestsOf(ctx); r != nil {
 		r.known.Store(true)

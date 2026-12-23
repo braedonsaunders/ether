@@ -119,6 +119,7 @@ livetv.virtualGuideFlight.done outside No live stream, guide or VOD work in torr
 mediux.Client.reading outside Keep searches do not fetch MediUX artwork or look up shows on MediUX.
 newznab.Client.identityDone quota Account identity usage writer lifecycle.
 newznab.fetchLog.idle outside The NZB download record is written after the grab, outside Keep search.
+newznab.hostGate.few lane Only a Keep search waits, for a Keep search with few requests at the same source, and leaves on its own context; Play never does.
 newznab.nzbFlight.done outside NZB grabs are outside Keep search.
 newznab.paceWaiter.ready quota Required site spacing and rate limits.
 newznab.rejectedKeeper.idle outside Unplayable NZB retention is written after the grab, outside Keep search.

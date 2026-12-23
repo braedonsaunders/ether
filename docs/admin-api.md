@@ -645,8 +645,8 @@ The response is a candidate review's, with these fields besides:
   `failed`. The list can be of the one before it.
 - `nextSearchAt`: when the season can be searched again. It is missing for an
   episode that changed since the last search began, and after a search that Keep
-  made by itself: it can be at once. A press while such a search runs answers
-  `searching` at once, and its own search follows.
+  made by itself: it can be at once. A press while such a search runs takes its
+  place.
 - `withheld`: true when the search answered but too little is known of this
   episode to rank what it found.
 - `unranked`: true when the search answered but made no list for this episode:

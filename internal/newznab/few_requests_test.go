@@ -9,7 +9,9 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/config"
@@ -114,9 +116,10 @@ func TestKeepFewRequests(t *testing.T) {
 }
 
 // Of an indexer's day a search with few requests leaves all that Keep has not
-// used beyond a quarter to the rest of Keep, and never uses up less than one.
+// used beyond a quarter to the rest of Keep. Where a quarter is nothing, it never
+// asks.
 func TestKeepFewRequestsShare(t *testing.T) {
-	for _, tc := range []struct{ daily, few, keep int }{{20, 5, 5}, {3, 1, 0}, {4, 1, 1}} {
+	for _, tc := range []struct{ daily, few, keep int }{{20, 5, 5}, {4, 1, 1}, {3, 0, 1}} {
 		for _, mode := range []string{"memory", "database"} {
 			t.Run(fmt.Sprint(tc.daily, mode), func(t *testing.T) {
 				cfg := testConfig("https://index.invalid")
@@ -136,6 +139,13 @@ func TestKeepFewRequestsShare(t *testing.T) {
 						}
 					}
 					var share *core.KeepShareError
+					var never *core.KeepPolicyError
+					if tc.daily < 4 && core.FewRequests(ctx) {
+						if n != 0 || !errors.As(err, &never) || never.Kind != core.KeepCoverageSourceLimit {
+							t.Errorf("%d requests, %v", n, err)
+						}
+						return
+					}
 					if n != want || !errors.As(err, &share) || !share.Until.After(clock.now()) {
 						t.Errorf("%d requests, want %d: %v", n, want, err)
 					}
@@ -206,6 +216,97 @@ func TestKeepSourceAnswers(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Searches that share one request share its answer: each knows that the source
+// answered.
+func TestKeepSourceAnswersShared(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cfg := testConfig("https://site.invalid")
+		cfg.Kind, cfg.Definition, cfg.Protocol = "cardigann", "x", "torrent"
+		gate, asked := make(chan struct{}), 0
+		b := fewBackend(func(ctx context.Context, reserve func(context.Context, string) error) error {
+			asked++
+			<-gate
+			return reserve(ctx, "hit")
+		})
+		m := NewManager(nil, []config.Indexer{cfg}, Options{Backend: func(config.Indexer) (Backend, error) { return b, nil }})
+		defer m.Close()
+		var answers [2]*core.SourceAnswers
+		var wg sync.WaitGroup
+		for i := range answers {
+			var ctx context.Context
+			ctx, answers[i] = core.WithSourceAnswers(keepCtx(t.Context()))
+			wg.Go(func() {
+				if _, err := m.Search(ctx, core.SearchRequest{Type: core.TypeEpisode, Title: "Paper Lanterns", Season: 2}); err != nil {
+					t.Error(err)
+				}
+			})
+			synctest.Wait()
+		}
+		close(gate)
+		wg.Wait()
+		if asked != 1 || !answers[0].Answered() || !answers[1].Answered() {
+			t.Errorf("asked %d times, answered %v and %v", asked, answers[0].Answered(), answers[1].Answered())
+		}
+	})
+}
+
+// A source whose turn did not come in the search's time did not answer; it is
+// not one that could not be asked.
+func TestKeepSourceAnswersOutOfTime(t *testing.T) {
+	ctx, answers := core.WithSourceAnswers(keepCtx(t.Context()))
+	_, done := withSourcePart(ctx)
+	done(context.DeadlineExceeded)
+	if unasked, _, _ := answers.Unasked(); unasked || answers.Answered() {
+		t.Errorf("unasked %v, answered %v", unasked, answers.Answered())
+	}
+}
+
+// Another Keep search waits for the request of one with few requests at the
+// same indexer, holding nothing meanwhile. One with few requests does not wait.
+func TestKeepWaitsForFewRequests(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cfg := testConfig("https://index.invalid")
+		c := New(cfg, nil, Options{})
+		keep := keepCtx(t.Context())
+		few := core.WithFewRequests(keep)
+		release, err := c.hosts.Acquire(few, cfg.URL, c.indexerID())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := c.keepAdmission(few, cfg.URL, "hit"); !errors.Is(err, core.ErrIndexerHostBusy) {
+			t.Errorf("another with few requests: %v", err)
+		}
+		var got error
+		done := false
+		go func() {
+			_, free, err := c.keepAdmission(keep, cfg.URL, "hit")
+			if err == nil {
+				free()
+			}
+			got, done = err, true
+		}()
+		synctest.Wait()
+		if done || c.mem.pendingHits != 0 {
+			t.Errorf("it did not wait: %v, %d requests held", got, c.mem.pendingHits)
+		}
+		release()
+		synctest.Wait()
+		if !done || got != nil {
+			t.Errorf("then %v, %v", done, got)
+		}
+		gone, cancel := context.WithCancel(keep)
+		cancel()
+		release, err = c.hosts.Acquire(few, cfg.URL, c.indexerID())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer release()
+		if waited, err := c.hosts.AfterFew(gone, cfg.URL, c.indexerID()); !waited || !errors.Is(err, context.Canceled) {
+			t.Errorf("out of time: %v, %v", waited, err)
+		}
+	})
 }
 
 type fewBackend func(context.Context, func(context.Context, string) error) error
