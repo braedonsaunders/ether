@@ -45,10 +45,13 @@ func TestLocalLibraryRecentlyAddedNotCurated(t *testing.T) {
 func TestHomeLocalLibraryRecentlyAddedNotCurated(t *testing.T) {
 	ts, libs, row := recentlyAddedFixture()
 	pl := compilePage(core.RowPage{Key: core.PageHome}, false, 1, libs)
-	rows := []core.HomeRow{row("movie.recentlyadded.5", 0), row("movie.recentlyadded.5@5", 0)}
+	rows := []core.HomeRow{row("movie.recentlyadded.5", 0), row("movie.recentlyadded.5@5", 0), row("library.recent.5", 0), row("vela.hero.recently-added.5", 0)}
+	libRow := row("custom.row", 0)
+	libRow.Library = 5
+	rows = append(rows, libRow)
 	got := curateRecentlyAddedRows(rows, pl, 1, core.HubContext{HomeScoped: true}, ts)
-	if len(got) != 2 {
-		t.Fatalf("Home kept %d local Recently Added rows, want 2", len(got))
+	if len(got) != 5 {
+		t.Fatalf("Home kept %d local Recently Added rows, want 5", len(got))
 	}
 	for _, r := range got {
 		if r.Hidden || len(r.Items) != 12 {
