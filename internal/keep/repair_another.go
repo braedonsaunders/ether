@@ -64,7 +64,8 @@ func (s *Store) seasonsOf(ctx context.Context, keeps []int64) (map[int64]seasonK
 // job of their own. A season gets torrents alone, by one search for all it misses. So
 // where some account takes them it goes first, and the title's own job, which may
 // take an NZB, follows once the season has searched for it since the loss and has
-// nothing more to do for now. Without Usenet there is only the season, and where
+// nothing more to do for now, or cannot search because there is no source of torrents
+// to ask. Without Usenet there is only the season, and where
 // there is nothing but Usenet only the title's own job.
 func (s *Store) seasonFirst(ctx context.Context, seasons map[int64]seasonKey, titles map[int64]*lostTitle, takes, usenet bool) (map[int64]bool, error) {
 	out := map[int64]bool{}
@@ -73,6 +74,17 @@ func (s *Store) seasonFirst(ctx context.Context, seasons map[int64]seasonKey, ti
 	}
 	if !takes || !usenet || len(seasons) == 0 {
 		return out, nil
+	}
+	noSource := map[seasonKey]bool{}
+	for id, season := range seasons {
+		none, known := noSource[season]
+		if !known {
+			if err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM keep_seasons WHERE show_key=? AND season=? AND waits=?)`, season.show, season.season, SeasonWaitsNoSource).Scan(&none); err != nil {
+				return nil, err
+			}
+			noSource[season] = none
+		}
+		out[id] = !none
 	}
 	return out, inChunks(slices.Sorted(maps.Keys(seasons)), func(in string, args []any) error {
 		// goOn has the counts begin anew when a title goes on.

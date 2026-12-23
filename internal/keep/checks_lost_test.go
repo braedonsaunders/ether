@@ -281,3 +281,31 @@ func TestSeasonAfterItsOwnJob(t *testing.T) {
 		t.Fatalf("%+v", got)
 	}
 }
+
+// A season that no source can be asked for does not hold up the episode's own job,
+// though an account takes adds.
+func TestSeasonWithoutASource(t *testing.T) {
+	for _, off := range []bool{true, false} { // none is on, or none that is can be asked
+		h := newHousehold(t)
+		nameTables(t, h.db)
+		h.packLost(3, 0)
+		h.s.IndexList(func() ListAccounts {
+			return ListAccounts{Configured: map[string]string{"rd": "cred", UsenetProvider: "set"}}
+		})
+		if h.answer = core.SourceUnused; off {
+			h.seasons.Sources = func() bool { return false }
+		}
+		sent := len(h.sent)
+		repairs(t, h.s, h.db)
+		h.work()
+		if h.waits(1, 1) != SeasonWaitsNoSource {
+			t.Fatalf("the season waits for %q", h.waits(1, 1))
+		}
+		h.clock.db = h.clock.db.Add(time.Hour)
+		h.clock.t = h.clock.db
+		repairs(t, h.s, h.db)
+		if got := losses(t, h.s); strings.Count(got, "work") != 3 || len(h.sent) != sent {
+			t.Errorf("no source is on %v: %s, sent %v", off, got, h.sent[sent:])
+		}
+	}
+}
