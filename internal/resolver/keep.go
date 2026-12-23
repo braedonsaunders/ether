@@ -11,9 +11,11 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/releaseparse"
 	"github.com/braedonsaunders/ether/internal/releasepolicy"
+	"github.com/braedonsaunders/ether/internal/vault"
 )
 
-// SearchForKeep returns ranked torrents under the stored profile.
+// SearchForKeep returns the releases Keep can get, torrents and, once that is
+// switched on, NZBs (keepTakes), ranked together under the stored profile.
 // An incomplete result can prove a match, never a definitive miss. Run only
 // the primary search, without Play's live search, rescue or health checks.
 // Private torrents are ranked as Play ranks them: privacy is recorded
@@ -83,7 +85,16 @@ func (s *Service) askForKeep(ctx context.Context, search core.SearchRequest) ([]
 	if core.OnlyOneIndexer(ctx) && core.SearchCoverageFrom(ctx).KeepPolicyOnly() {
 		core.NoteSearchIncomplete(ctx)
 	}
-	return s.stripNativeLocalFiles(rows), err
+	rows = s.stripNativeLocalFiles(rows)
+	if s.keepUsenet {
+		// A pick and its candidate say so before anything is downloaded.
+		rows = slices.Clone(rows)
+		for i := range rows {
+			r := &rows[i]
+			r.Private = r.Private || r.Protocol == core.ProtocolUsenet && (s.keepPrivate == nil || s.keepPrivate(ctx, *r))
+		}
+	}
+	return rows, err
 }
 
 // keepVerdict is why the sources' answer is not complete, nil when it is.
@@ -192,7 +203,9 @@ func (s *Service) rankForKeep(ctx context.Context, t *core.Title, profile string
 			}
 			continue
 		}
-		r.InfoHash = r.TorrentInfoHash()
+		if r.Protocol == core.ProtocolTorrent {
+			r.InfoHash = r.TorrentInfoHash()
+		}
 		out = append(out, r)
 		if review != nil {
 			review.Steps = append(review.Steps, ranked[i].keys.position)
@@ -203,7 +216,9 @@ func (s *Service) rankForKeep(ctx context.Context, t *core.Title, profile string
 	}
 	if review != nil {
 		review.IndexerRows, review.Ranked = indexerRows, !strict
-		review.NonTorrents = all - len(rows)
+		if !s.keepUsenet { // else NZBs are listed, and the rest is nothing Keep could get
+			review.NonTorrents = all - len(rows)
+		}
 		s.ruledOutForKeep(review, t, p, rows, ranked, gated, trace)
 	}
 	return out, incomplete
@@ -235,6 +250,28 @@ func withSaid(r core.Release, said map[string]core.Release) core.Release {
 // keepTakes reports whether Keep ranks releases of this protocol.
 func (s *Service) keepTakes(protocol string) bool {
 	return protocol == core.ProtocolTorrent || s.keepUsenet && protocol == core.ProtocolUsenet
+}
+
+// KeepsUsenet reports whether Keep gets Usenet copies on this server.
+func (s *Service) KeepsUsenet() bool { return s.keepUsenet }
+
+// KeepUsenetForTests lets Keep get Usenet copies. Call it before the server
+// or the matcher runs.
+func (s *Service) KeepUsenetForTests() { s.keepUsenet = true }
+
+// KeepSameQuality reports whether the stored profile holds a and b for the
+// same quality: one group of its order or, without an order, one source and
+// resolution.
+func (s *Service) KeepSameQuality(profile string, a, b core.Release) bool {
+	p, ok := core.FindProfile(s.qualityCfg().Profiles, profile)
+	if !ok {
+		return false
+	}
+	at := func(r core.Release) int { return core.QualityPosition(p.QualityOrder, r.Info, r.Info.Height) }
+	if x := at(a); x != 0 || at(b) != 0 {
+		return x == at(b)
+	}
+	return a.Info.Source == b.Info.Source && a.Info.ResolutionTier() == b.Info.ResolutionTier()
 }
 
 // KeepWithinLimits reports whether a release an add recorded still meets the
@@ -362,10 +399,13 @@ func (s *Service) keepGate(key core.RatingKey, c *candidate) core.KeepReason {
 		return core.KeepTitleBlocked
 	case r.Target != nil && r.Target.PackID != "" && s.titleReleaseBlocked(key, r.Target.PackID):
 		return core.KeepTitleBlocked
-	case r.Protocol != core.ProtocolUsenet && r.TorrentInfoHash() == "":
+	case r.Protocol == core.ProtocolTorrent && r.TorrentInfoHash() == "":
 		// Keep never fetches a .torrent from a tracker, so a hashless row
 		// cannot be matched against account inventory.
 		return core.KeepNoInfoHash
+	case r.Protocol == core.ProtocolUsenet && vault.KeyOf(r) == "" && (s.keepMayFetch == nil || !s.keepMayFetch(r)):
+		// Neither stored nor from an indexer that Keep may download from.
+		return core.KeepNotEligible
 	}
 	return ""
 }

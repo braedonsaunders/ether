@@ -17,12 +17,13 @@ type KeepReview struct {
 	RuledOut []KeepRuledOut
 	// Unlisted counts ruled-out torrents the search could not explain.
 	Unlisted int
-	// NonTorrents counts the other protocols, removed before ranking.
+	// NonTorrents counts the other protocols, removed before ranking, while
+	// Keep takes torrents only.
 	NonTorrents int
 	// Strict reports a strict pin: it was the only candidate and no source
 	// was asked. It is set even when the pin itself was refused.
 	Strict bool
-	// IndexerRows counts the torrents the indexer search itself returned,
+	// IndexerRows counts the releases of Keep's protocols the indexer search itself returned,
 	// taken before library, vault, attached or local rows are added, and
 	// reported only when the search reached a verdict: a search withheld
 	// for missing evidence, or one with a strict pin, reports zero.

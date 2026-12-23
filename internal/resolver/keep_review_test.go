@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/releaseparse"
 	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/vault"
 )
@@ -363,5 +364,97 @@ func TestKeepReviewVerdicts(t *testing.T) {
 				t.Fatalf("verdict %d, review %+v, err %v", review.Verdict(err), review, err)
 			}
 		})
+	}
+}
+
+// Once Keep takes Usenet, NZBs are asked for and ranked with the torrents by
+// the same rules, each only from where Keep may download it or when it is
+// stored. Until then no Usenet source is asked and none is listed.
+func TestKeepSearchUsenet(t *testing.T) {
+	nzb := func(id, name, indexer string) core.Release {
+		r := rel(id, name, 8000)
+		r.IndexerID = indexer
+		return r
+	}
+	rows := func() []core.Release {
+		hd := torrent(rel("hd", "The.Signal.1999.1080p.WEB-DL.DDP5.1.H.264-GRP", 8000))
+		hd.InfoHash, hd.IndexerID = fmt.Sprintf("%040x", 1), "idx-t"
+		stored := nzb("vault-nzb:x", "The.Signal.1999.1080p.WEB-DL.DDP5.1.H.264-SAVED", vault.IndexerID)
+		stored.GUID = "vault:nzb:x"
+		return []core.Release{
+			nzb("small", "The.Signal.1999.720p.WEB-DL.H.264-GRP", "news"), hd,
+			nzb("best", "The.Signal.1999.1080p.BluRay.x264-GRP", "news"), stored,
+			nzb("addon", "The.Signal.1999.1080p.BluRay.x264-ADDON", "addon"), nzb("other", "Another.Film.1999.1080p.BluRay.x264-GRP", "news"),
+		}
+	}
+	for _, on := range []bool{false, true} {
+		idx := &keepIndex{t: t, fakeIndexer: &fakeIndexer{releases: rows()}}
+		s := New(idx, nil, store.OpenTest(t), testCfg(), Options{KeepMayFetch: func(r core.Release) bool { return r.IndexerID == "news" },
+			KeepPrivate: func(_ context.Context, r core.Release) bool { return r.IndexerID == "news" }})
+		t.Cleanup(func() { _ = s.Close() })
+		if on {
+			s.KeepUsenetForTests()
+		}
+		review, err := s.ReviewForKeep(t.Context(), matrixTitle(), "1080p")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got []string
+		reasons := map[string]core.KeepReason{}
+		for _, r := range review.Eligible {
+			got = append(got, r.ID)
+			// Private as its indexer is, before anything is downloaded.
+			if r.Protocol == core.ProtocolUsenet && (r.Private != (r.IndexerID == "news") || r.InfoHash != "") {
+				t.Errorf("%+v", r)
+			}
+		}
+		for _, r := range review.RuledOut {
+			reasons[r.Release.ID] = r.Reason
+		}
+		want, others := "hd", 5
+		if on {
+			want, others = "vault-nzb:x hd best small", 0 // as Play ranks them
+		}
+		if strings.Join(got, " ") != want || review.NonTorrents != others || s.KeepsUsenet() != on {
+			t.Errorf("usenet %v: %q, %d others", on, got, review.NonTorrents)
+		}
+		if on && (reasons["addon"] != core.KeepNotEligible || reasons["other"] != core.KeepTitleMismatch) {
+			t.Errorf("reasons %v", reasons)
+		}
+		if idx.torrentOnly == on {
+			t.Errorf("usenet %v: only torrent indexers asked: %v", on, idx.torrentOnly)
+		}
+	}
+}
+
+// What the profile holds for one quality is one: a group of its order, or
+// source and resolution without an order.
+func TestKeepSameQuality(t *testing.T) {
+	cfg := testCfg()
+	row := func(name string) core.Release {
+		r := rel("x", "The.Signal.1999."+name+"-GRP", 8000)
+		r.Info = releaseparse.Parse(r.Name) // as a search row has it
+		return r
+	}
+	quality := func(name string) string { i := row(name).Info; return core.ReleaseQualityName(i, i.Height) }
+	cfg.Quality.Profiles[0].QualityOrder = []core.QualityItem{{Qualities: []string{quality("1080p.BluRay.x264")}},
+		{Name: "WEB 1080p", Qualities: []string{quality("1080p.WEB-DL.H.264"), quality("1080p.WEBRip.x264")}}}
+	cfg.Quality.Profiles[1].QualityOrder = nil
+	s := New(nil, nil, store.OpenTest(t), cfg, Options{})
+	t.Cleanup(func() { _ = s.Close() })
+	for _, tc := range []struct {
+		profile, a, b string
+		want          bool
+	}{
+		{cfg.Quality.Profiles[0].Name, "1080p.WEB-DL.H.264", "1080p.WEBRip.x264", true},
+		{cfg.Quality.Profiles[0].Name, "1080p.WEB-DL.H.264", "1080p.BluRay.x264", false},
+		{cfg.Quality.Profiles[1].Name, "1080p.WEB-DL.H.264", "1080p.WEB-DL.H.265", true},
+		{cfg.Quality.Profiles[1].Name, "1080p.WEB-DL.H.264", "1080p.BluRay.x264", false},
+		{cfg.Quality.Profiles[1].Name, "1080p.WEB-DL.H.264", "720p.WEB-DL.H.264", false},
+		{"deleted", "1080p.WEB-DL.H.264", "1080p.WEB-DL.H.264", false},
+	} {
+		if got := s.KeepSameQuality(tc.profile, row(tc.a), row(tc.b)); got != tc.want || got != s.KeepSameQuality(tc.profile, row(tc.b), row(tc.a)) {
+			t.Errorf("%s: %s and %s: %v", tc.profile, tc.a, tc.b, got)
+		}
 	}
 }

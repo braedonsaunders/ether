@@ -153,6 +153,11 @@ type Options struct {
 	// KeptCredentials is the live debrid provider to credential map the
 	// kept copy's routes are checked against.
 	KeptCredentials func() map[string]string
+	// KeepMayFetch reports whether Keep may download a release's NZB from
+	// where it was found; nil: from nowhere.
+	KeepMayFetch func(core.Release) bool
+	// KeepPrivate reports whether an NZB counts as private; nil: each does.
+	KeepPrivate func(context.Context, core.Release) bool
 	// FetchHeld opens a recorded debrid item, never acquiring.
 	FetchHeld func(context.Context, core.Release, debrid.HeldItem) ([]byte, error)
 	// KeptOpen is told that the kept copy is opened now, before any request
@@ -437,10 +442,11 @@ type inflight struct {
 
 // Service implements core.Resolver.
 type Service struct {
-	// keepUsenet says whether Keep asks for Usenet releases and ranks them.
-	// Keep cannot add an NZB yet, so nobody could take one: nothing sets it
-	// but the tests of the shared rules. The change that adds NZBs turns it on.
+	// keepUsenet says whether Keep asks for Usenet releases and gets them. It
+	// is off, and only tests turn it on, until that has been proven.
 	keepUsenet                bool
+	keepMayFetch              func(core.Release) bool                  // Options.KeepMayFetch
+	keepPrivate               func(context.Context, core.Release) bool // Options.KeepPrivate
 	forgetRejected            func(context.Context, string) (int, error)
 	dailyShows                dailyShowCache
 	vault                     vault.Store
@@ -687,6 +693,8 @@ func New(indexer core.Indexer, health core.HealthChecker, db *sql.DB, cfg config
 		keptCopy:             opts.KeptCopy,
 		keptContent:          opts.KeptContent,
 		keptCredentials:      opts.KeptCredentials,
+		keepMayFetch:         opts.KeepMayFetch,
+		keepPrivate:          opts.KeepPrivate,
 		fetchHeld:            opts.FetchHeld,
 		keptOpen:             opts.KeptOpen,
 		keptRenumbered:       opts.KeptRenumbered,
