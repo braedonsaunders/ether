@@ -1,13 +1,16 @@
 package match
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/keep"
+	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/vault"
 )
 
@@ -99,6 +102,147 @@ func TestReadyOnAnNZB(t *testing.T) {
 		rec, _, err := vault.ReadRecordFrame(ctx, s.Vault, key)
 		if tc.want && (err != nil || !b.CoveredBy(rec, key)) {
 			t.Errorf("%s: Ready with a file the record does not name", tc.name)
+		}
+	}
+}
+
+// PostgreSQL: a title is bound to a file of an NZB while the record is written
+// anew, by a layout or by a server that does not have it. Each holds the
+// record's row while the other waits for it. A title bound first keeps its file;
+// one that comes second is bound to what is stored now or not at all.
+func TestBindBesideANewRecord(t *testing.T) {
+	const other = "Signal.S01E03.mkv"
+	layout := func(names ...string) vault.Layout {
+		l := vault.Layout{Container: "raw"}
+		for _, name := range names {
+			l.Members = append(l.Members, vault.Member{Name: name, Size: 1 << 30, Stored: true, Extents: []vault.Extent{{Size: 1 << 30}}})
+		}
+		return l
+	}
+	posting := vault.PutRequest{Release: core.Release{ID: "parent", IndexerID: "idx"}, NZB: []byte(packNZB)}
+	for _, tc := range []struct {
+		name  string
+		write func(ctx context.Context, has, hasNot vault.Store, key vault.Key) error
+		stays bool // the new record names the file by itself
+	}{
+		{"a layout without the file", func(ctx context.Context, has, _ vault.Store, key vault.Key) error {
+			return has.SetLayout(ctx, key, layout(other))
+		}, false},
+		{"a layout with the file", func(ctx context.Context, has, _ vault.Store, key vault.Key) error {
+			return has.SetLayout(ctx, key, layout(other, member))
+		}, true},
+		{"a server without the record", func(ctx context.Context, _, hasNot vault.Store, _ vault.Key) error {
+			_, err := hasNot.Put(ctx, posting)
+			return err
+		}, false},
+	} {
+		for _, first := range []string{"the title", "the record"} {
+			t.Run(tc.name+", first "+first, func(t *testing.T) {
+				ctx := t.Context()
+				s, j := fixture(t)
+				loaded, _ := testDBs.Load(s.Store)
+				db := loaded.(*sql.DB)
+				if store.DialectOf(db) != store.Postgres {
+					t.Skip("SQLite has one writer at a time")
+				}
+				var asked chan int // with the writer's backend, which has the row then
+				var goOn chan struct{}
+				open := func(node string) vault.Store {
+					return must(vault.Open(ctx, vault.Options{Dir: t.TempDir(), DB: db, NodeID: node, NeededFiles: func(ctx context.Context, tx *sql.Tx, key vault.Key) ([]string, error) {
+						if asked != nil {
+							var pid int
+							if err := tx.QueryRowContext(ctx, `SELECT pg_backend_pid()`).Scan(&pid); err != nil {
+								return nil, err
+							}
+							asked <- pid
+							<-goOn
+						}
+						return s.Store.NZBFiles(ctx, tx, key)
+					}}))
+				}
+				has, hasNot := open("a"), open("b")
+				key := must(has.Put(ctx, posting))
+				check(t, has.SetLayout(ctx, key, layout(member)))
+				hold := keep.Hold{ReleaseID: "parent", Protocol: core.ProtocolUsenet, ContentKey: string(key), VaultKey: string(key)}
+				route := keep.Route{ProviderID: keep.UsenetProvider, ItemID: "member:1", AccountFP: "set", Origin: keep.OriginServed, Status: keep.RoutePresent, Selection: keep.Selection{Paths: []string{member}}}
+				b := keep.Binding{FilePath: member, FileSize: 1 << 30, BoundBy: keep.BoundByMatch}
+				if !b.Verify(ctx, has, key) {
+					t.Fatal("not covered")
+				}
+				asked, goOn = make(chan int, 1), make(chan struct{})
+				written, published := make(chan error, 1), make(chan error, 1)
+				write := func() { written <- tc.write(ctx, has, hasNot, key) }
+				// waits returns once pid keeps the second one waiting. free lets
+				// both end when it does not, for they must not outlive the database.
+				waits := func(pid int, second <-chan error, free func()) {
+					t.Helper()
+					deadline := time.Now().Add(30 * time.Second)
+					for waiting := 0; waiting == 0; time.Sleep(time.Millisecond) {
+						select {
+						case err := <-second:
+							free()
+							t.Fatal("the second did not wait:", err)
+						default:
+						}
+						err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM pg_stat_activity WHERE ?=ANY(pg_blocking_pids(pid))`, pid).Scan(&waiting)
+						if err != nil || time.Now().After(deadline) {
+							free()
+							t.Fatal("the second never waited:", err, <-second)
+						}
+					}
+				}
+				bound := first == "the title"
+				if bound {
+					tx := must(db.BeginTx(ctx, nil))
+					defer tx.Rollback()
+					var pid int
+					check(t, tx.QueryRowContext(ctx, `SELECT pg_backend_pid()`).Scan(&pid))
+					check(t, s.Store.WithTx(tx).Publish(ctx, j, hold, route, b))
+					go write()
+					waits(pid, written, func() { close(goOn); _ = tx.Rollback() })
+					if len(asked) != 0 {
+						t.Error("it asked which files are needed before it had the row")
+					}
+					close(goOn)
+					check(t, tx.Commit())
+					check(t, <-written)
+				} else {
+					go write()
+					var pid int
+					select {
+					case pid = <-asked:
+					case err := <-written:
+						t.Fatal("the record was written without asking:", err)
+					}
+					go func() { published <- s.Store.Publish(ctx, j, hold, route, b) }()
+					waits(pid, published, func() { close(goOn); <-written })
+					close(goOn)
+					check(t, <-written)
+					if err := <-published; !errors.Is(err, keep.ErrStale) {
+						t.Fatal("bound by a record that is no longer there:", err)
+					}
+					if got := must(s.Store.Bindings(ctx, j.KeepID))[0]; got.HoldID != 0 {
+						t.Fatalf("%+v", got)
+					}
+					// The job looks at the record again.
+					asked = nil
+					if bound = b.Verify(ctx, has, key) || b.Verify(ctx, hasNot, key); bound != tc.stays {
+						t.Fatal("covered:", bound)
+					}
+					if bound {
+						check(t, s.Store.Publish(ctx, j, hold, route, b))
+					}
+				}
+				rec, _, err := vault.ReadRecordFrame(ctx, has, key)
+				if err != nil {
+					rec, _, err = vault.ReadRecordFrame(ctx, hasNot, key)
+				}
+				check(t, err)
+				p := must(s.Store.Page(ctx, 0, 1, keep.Evidence{Configured: map[string]string{keep.UsenetProvider: "set"}}))
+				if ready := p.Keeps[0].Rows[0].State.Kind == keep.Ready; ready != bound || b.CoveredBy(rec, key) != bound {
+					t.Errorf("bound %v, Ready %v, covered %v", bound, ready, b.CoveredBy(rec, key))
+				}
+			})
 		}
 	}
 }
