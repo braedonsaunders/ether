@@ -74,12 +74,53 @@ func TestPlaysTheNamedMember(t *testing.T) {
 			srv.SetFault(nil)
 		}
 	}
-	// Alone in its posting it is the document as it is stored.
-	srv := nntptest.Start(t, nntptest.Options{})
-	rec, posting := savedPosting(t, srv, 2000, []string{"Film.mkv"}, map[string][]byte{"Film.mkv": one})
-	rec.XML = posting.NZB
-	if payload, ok := rec.MemberNZB("Film.mkv"); !ok || !bytes.Equal(payload, posting.NZB) {
-		t.Error("written anew")
+}
+
+// The named file is played when it is the only one too, though its name says nothing
+// or something else than the title that asks.
+func TestPlaysTheOnlyMember(t *testing.T) {
+	data := mkvBytes(1, 300_000)
+	inArchive, order := map[string][]byte{}, []string(nil)
+	for i, v := range buildRAR(t, []archivetest.RARFile{{Name: "a8f3.mkv", Data: data}}, archivetest.RAROptions{Version: 5, VolumeSize: 50_000}) {
+		name := fmt.Sprintf("Show.S01.part%02d.rar", i+1)
+		inArchive[name], order = v, append(order, name)
+	}
+	hints := map[string]string{
+		nzb.MetaEpisode: nzb.EpisodeHint{Season: 1, Episode: 2}.String(),
+		nzb.MetaMovie:   nzb.MovieHint{Titles: []string{"Another"}, Year: 1999, WantedLanguages: []string{"en"}}.String(),
+	}
+	for _, tc := range []struct {
+		file  string
+		files map[string][]byte
+		order []string
+	}{{"Show.S01E07.mkv", map[string][]byte{"Show.S01E07.mkv": data}, []string{"Show.S01E07.mkv"}}, {"a8f3.mkv", inArchive, order}, {"a8f3.mkv", map[string][]byte{"a8f3.mkv": data}, []string{"a8f3.mkv"}}} {
+		for meta, hint := range hints {
+			srv := nntptest.Start(t, nntptest.Options{})
+			rec, _ := savedPosting(t, srv, 2000, tc.order, tc.files)
+			payload, ok := rec.MemberNZB(tc.file)
+			if !ok {
+				t.Fatal("no document")
+			}
+			hinted := *rec.NZB
+			if hinted.Meta = maps.Clone(hinted.Meta); hinted.Meta == nil {
+				hinted.Meta = map[string][]string{}
+			}
+			hinted.Meta[meta] = []string{hint}
+			for _, layout := range []*vault.Layout{rec.Layout, nil} {
+				src, err := newTestEngine(t, checkFetcher(t, srv), nil, Options{}).OpenRecordAlias(t.Context(), "play", "vault:x", &vault.Record{NZB: &hinted, Layout: layout}, payload)
+				if err != nil {
+					t.Errorf("%s of %d, %s, layout %v: %v", tc.file, len(tc.files), meta, layout != nil, err)
+					continue
+				}
+				if got, err := io.ReadAll(io.NewSectionReader(src, 0, src.Size())); err != nil || !bytes.Equal(got, data) {
+					t.Errorf("%s, %s: %d bytes, %v", tc.file, meta, len(got), err)
+				}
+				src.Close()
+			}
+			if hinted.Meta[meta] == nil {
+				t.Error("the record's own document was changed")
+			}
+		}
 	}
 }
 

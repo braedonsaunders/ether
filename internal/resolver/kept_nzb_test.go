@@ -107,7 +107,7 @@ func TestKeptNZBPlays(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if h, named := doc.MemberHint(); named != tc.pack || tc.pack && (h.Name != keptFilmPath || len(h.Files) != 1 || doc.Files[h.Files[0]].Segments[0].MessageID != "one@x") {
+			if h, named := doc.MemberHint(); !named || h.Name != keptFilmPath || len(h.Files) != 1 || doc.Files[h.Files[0]].Segments[0].MessageID != "one@x" {
 				t.Errorf("names %+v", h)
 			}
 		})

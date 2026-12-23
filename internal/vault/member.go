@@ -22,9 +22,8 @@ func (r *Record) NamedNZB(file string) (data []byte, ok bool) {
 }
 
 // MemberNZB is the NZB of the record for playing the file its layout names file, and
-// no other: it names the file and what that is posted in (nzb.MemberHint).
-// Where the posting has nothing else to play it is the document as it is stored. ok is
-// false when the layout does not have the file.
+// no other: it names the file and what that is posted in (nzb.MemberHint). ok is false
+// when the layout does not have the file.
 func (r *Record) MemberNZB(file string) (data []byte, ok bool) {
 	if r == nil || r.NZB == nil || r.Layout == nil {
 		return nil, false
@@ -58,15 +57,6 @@ func (r *Record) MemberNZB(file string) (data []byte, ok bool) {
 				break
 			}
 		}
-	}
-	alone := len(r.Layout.Members) == 1
-	for _, f := range files {
-		if f != nil && !used[f] && (f.Info.Kind == nzb.KindVideo || f.Info.Kind == nzb.KindISO || f.Info.Kind == nzb.KindUnknown || f.Info.Kind.IsArchive()) {
-			alone = false
-		}
-	}
-	if alone {
-		return r.XML, len(r.XML) > 0
 	}
 	hint := nzb.MemberHint{Name: file}
 	for i, f := range files {

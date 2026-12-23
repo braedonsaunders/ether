@@ -104,6 +104,12 @@ func (e *Engine) recordRelease(rec *vault.Record, doc *nzb.NZB, id, feedbackID s
 				rel.doc.Meta[typ] = []string{value}
 			}
 		}
+		if _, named := rel.doc.MemberHint(); named {
+			// The choice is made. The hints for one say what the title is called now,
+			// which the file need not be.
+			delete(rel.doc.Meta, nzb.MetaEpisode)
+			delete(rel.doc.Meta, nzb.MetaMovie)
+		}
 		err = rel.useTargetSlots(view)
 		e.release(view)
 		if err != nil {
