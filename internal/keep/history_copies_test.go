@@ -87,7 +87,7 @@ func (w *copyWorld) read(provider string, times int) {
 	w.t.Helper()
 	ctx := w.t.Context()
 	for range times {
-		items := map[string]ListedCopy{}
+		items := map[string]ListedCopy{"other": {Hash: hashB, Status: RoutePresent}} // an empty account loses nothing
 		for id, hash := range w.listed[provider] {
 			items[id] = ListedCopy{Hash: hash, Status: RoutePresent}
 		}

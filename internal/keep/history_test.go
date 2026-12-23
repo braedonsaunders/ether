@@ -421,7 +421,7 @@ func TestHistoryLossIsTheTitles(t *testing.T) {
 	route("q", "fp-b", "61", "e2.mkv") // the second episode has two copies
 	read := func(provider, fp string, times int, packs ...int) {
 		t.Helper()
-		items := map[string]ListedCopy{}
+		items := map[string]ListedCopy{"other": {Hash: hashB, Status: RoutePresent}} // an empty account loses nothing
 		if fp == "fp-a" {
 			for i := 1; i <= 9; i++ {
 				items[fmt.Sprint(i)] = ListedCopy{Hash: hash(i), Status: RoutePresent}
