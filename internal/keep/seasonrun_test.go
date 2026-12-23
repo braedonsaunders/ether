@@ -35,6 +35,7 @@ type household struct {
 	files func(release string, e core.ListedEpisode) bool
 	adds  bool
 	known bool
+	feeds func() *Feeds // of every term
 
 	searches []string // the seasons, as "1/2"
 	at       []time.Time
@@ -89,7 +90,7 @@ func (h *household) term() {
 		}
 		return out, nil
 	}
-	h.seasons = &Seasons{Store: h.s, Search: svc.SearchSeasonAuto, Bind: h.bind, AddsOn: func() bool { return h.adds }, Takers: func() []string { return []string{"cred"} },
+	h.seasons = &Seasons{Store: h.s, Search: svc.SearchSeasonAuto, Bind: h.bind, AddsOn: func() bool { return h.adds }, Takers: func() []string { return []string{"cred"} }, Feeds: h.feeds,
 		Known:      func(context.Context) (bool, error) { return h.known, nil },
 		Searchable: func(context.Context, core.RatingKey) (bool, error) { return true, nil }}
 }

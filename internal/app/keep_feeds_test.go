@@ -8,10 +8,12 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/availability"
+	"github.com/braedonsaunders/ether/internal/cluster"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/debrid"
 	"github.com/braedonsaunders/ether/internal/keep"
+	"github.com/braedonsaunders/ether/internal/keep/runner"
 )
 
 // pageFeed is an indexer's feed with one page.
@@ -45,7 +47,20 @@ func TestFeedPageAnswersForASeason(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(av.Close)
-	feeds := &keep.Feeds{Rows: av.FedRows, Titles: a.catalog.FeedTitles, Anime: a.resolver.KeepAnimeNames, Rank: a.resolver.RankFedForKeep}
+	a.availability = av
+	if a.cfg, err = config.Open(t.TempDir()); err != nil {
+		t.Fatal(err)
+	}
+	monitor := func(on bool) {
+		if err := a.cfg.Update(func(c *config.Config) error { c.Availability.Monitor = on; return nil }); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if monitor(false); a.keptFeeds() != nil {
+		t.Error("feeds that nobody watches")
+	}
+	monitor(true)
+	feeds := a.keptFeeds()
 	var asks []core.KeepSeasonEpisode
 	for _, key := range keys {
 		title, err := a.catalog.CachedTitle(ctx, key)
@@ -99,7 +114,31 @@ func TestFeedPageAnswersForASeason(t *testing.T) {
 			}
 		}
 	}
+	news, err := feeds.Since(ctx, core.FeedMark{First: time.Now().Add(-time.Hour)}, 10)
+	if err != nil || len(news) != 4 {
+		t.Errorf("%d new rows, %v", len(news), err)
+	}
 	if len(index.searches) != 0 {
 		t.Errorf("searched for %v", index.searches)
+	}
+}
+
+// Keep's leader is told that feeds brought rows, and nobody in a household without
+// Keep.
+func TestFeedsBroughtTellsTheLeader(t *testing.T) {
+	solo := cluster.NewSolo(cluster.Local{Identity: cluster.Identity{NodeID: "a", Name: "a"}}, nil)
+	told := make(chan struct{}, 9)
+	defer solo.Subscribe(runner.FeedTopic, func([]byte) { told <- struct{}{} })()
+	a := &App{cluster: solo, log: quietLog()}
+	a.feedsBrought(t.Context())
+	a.keepRunner.Store = &keep.Store{}
+	a.feedsBrought(t.Context())
+	select {
+	case <-told:
+	case <-time.After(10 * time.Second):
+		t.Fatal("nobody was told")
+	}
+	if len(told) != 0 {
+		t.Error("told without Keep, too")
 	}
 }

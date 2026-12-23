@@ -20,6 +20,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/debrid"
 	"github.com/braedonsaunders/ether/internal/keep"
 	"github.com/braedonsaunders/ether/internal/keep/runner"
+	"github.com/braedonsaunders/ether/internal/releaseparse"
 	"github.com/braedonsaunders/ether/internal/vault"
 )
 
@@ -125,6 +126,9 @@ type pass struct {
 	// unlisted is what an account holds only as a finished item whose files
 	// are not known: an add there could only name that item; per run.
 	unlisted map[keep.OpenContent]bool
+	// wrong are the torrents whose file for the title is not one to bind (another),
+	// as an account has them: they are sent to no account; per run.
+	wrong map[string]bool
 	// job is the one of this run, excluded what its accounts did not get done
 	// of its releases (Store.Exclusions), now the database's time at its start.
 	job      keep.Job
@@ -141,17 +145,20 @@ type pass struct {
 // (content, target, name, size, private, season) under the same JSON names;
 // automatic records leave them empty.
 type Resume struct {
-	Version  int    `json:"v"`
-	Source   string `json:"source"`
-	Release  string `json:"release"`
-	Content  string `json:"content,omitempty"`
-	Target   string `json:"target,omitempty"`
-	Name     string `json:"name,omitempty"`
-	Size     int64  `json:"size,omitempty"`
-	Private  bool   `json:"private,omitempty"`
-	Episode  string `json:"episode,omitempty"` // of a pick (keep.Pick)
-	Season   bool   `json:"season,omitempty"`
-	Language string `json:"language,omitempty"` // of a season's job (keep.Pick)
+	Version int    `json:"v"`
+	Source  string `json:"source"`
+	Release string `json:"release"`
+	Content string `json:"content,omitempty"`
+	Target  string `json:"target,omitempty"`
+	Name    string `json:"name,omitempty"`
+	Size    int64  `json:"size,omitempty"`
+	Private bool   `json:"private,omitempty"`
+	Episode string `json:"episode,omitempty"` // of a pick (keep.Pick)
+	Season  bool   `json:"season,omitempty"`
+	// What the source of an offered release says beside its name (keep.Pick).
+	Language string `json:"language,omitempty"`
+	Audio    string `json:"audio,omitempty"`
+	Posted   int64  `json:"posted,omitempty"`
 	// Of a release that is put back (keep.Pick).
 	By         keep.BoundBy `json:"by,omitempty"`
 	FileSize   int64        `json:"file_size,omitempty"`
@@ -363,7 +370,7 @@ func (p *pass) Run(ctx context.Context, j keep.Job) (out runner.Result) {
 		key.choice = j.ResumeRelease
 	}
 	p.marked = key.marked
-	p.own, p.unlisted = own, map[keep.OpenContent]bool{}
+	p.own, p.unlisted, p.wrong = own, map[keep.OpenContent]bool{}, map[string]bool{}
 	p.job, p.excluded = j, map[keep.OpenContent]keep.Exclusion{}
 	// Picking the copy the title is bound to republishes that hold as it
 	// is (descriptor), on every path of this run.
@@ -1258,7 +1265,14 @@ func (p *pass) torrent(ctx context.Context, t *core.Title, r core.Release, b *pr
 				waits(err)
 				continue
 			}
-			if !p.another(t, r, files) && d.addItem(t, r, a, it.ID, files, now, p.marked) && len(d.routes) == 1 {
+			if p.another(t, r, files) {
+				if len(d.routes) == 0 && !p.repairs {
+					p.wrong[hash] = true // it has the same files everywhere
+					return decision{}, keep.WrongFile, nil
+				}
+				continue
+			}
+			if d.addItem(t, r, a, it.ID, files, now, p.marked) && len(d.routes) == 1 {
 				payload = files
 			}
 		}
@@ -1351,7 +1365,7 @@ func (p *pass) describe(ctx context.Context, d *decision, r core.Release, files 
 
 // pick is r's pick identity without its probe cursor or share waits.
 func (r Resume) pick() Resume {
-	return Resume{Version: r.Version, Source: r.Source, Release: r.Release, Content: r.Content, Target: r.Target, Name: r.Name, Size: r.Size, Private: r.Private, Episode: r.Episode, Season: r.Season, Language: r.Language, By: r.By, FileSize: r.FileSize, Account: r.Account}
+	return Resume{Version: r.Version, Source: r.Source, Release: r.Release, Content: r.Content, Target: r.Target, Name: r.Name, Size: r.Size, Private: r.Private, Episode: r.Episode, Season: r.Season, Language: r.Language, Audio: r.Audio, Posted: r.Posted, By: r.By, FileSize: r.FileSize, Account: r.Account}
 }
 
 // exact keeps the rows of the picked release (picks) and makes each one the
@@ -1394,9 +1408,24 @@ func (r Resume) itself(rows []core.Release) []core.Release {
 	return out
 }
 
-// release is what a season's job carries, as its source listed it.
+// offered is an offered release as the record of a job.
+func offered(p keep.Pick) (r Resume) {
+	_ = json.Unmarshal([]byte(p.Encode()), &r) // the same names
+	return r
+}
+
+// release is what a season's job carries, or one that is offered it, as its source
+// listed it.
 func (r Resume) release() core.Release {
-	return core.Release{Protocol: core.ProtocolTorrent, IndexerID: r.Source, ID: r.Release, InfoHash: r.Content, Name: r.Name, Size: r.Size, Private: r.Private, SourceLanguage: r.Language, Target: r.target()}
+	rel := core.Release{Protocol: core.ProtocolTorrent, IndexerID: r.Source, ID: r.Release, InfoHash: r.Content, Name: r.Name, Size: r.Size, Private: r.Private, SourceLanguage: r.Language, Target: r.target()}
+	if r.Posted != 0 {
+		rel.PubDate = time.UnixMilli(r.Posted)
+	}
+	if r.Audio != "" {
+		rel.Info = releaseparse.Parse(r.Name)
+		rel.Info.Languages = releaseparse.MergeStatedAudio(rel.Info, strings.Split(r.Audio, ","))
+	}
+	return rel
 }
 
 // target is a fresh copy of the pick's stored file target; nil when it is

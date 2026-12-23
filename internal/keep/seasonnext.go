@@ -71,7 +71,16 @@ type missingEpisode struct {
 	// its own.
 	off    time.Time
 	offers []seasonOffered // of the stored list, best first
-	find   findable
+	// lacking are the packs that are known not to have it.
+	lacking map[string]bool
+	find    findable
+}
+
+func (e *missingEpisode) lack(content string) {
+	if e.lacking == nil {
+		e.lacking = map[string]bool{}
+	}
+	e.lacking[content] = true
 }
 
 // findable is whether a season search can be made for an episode. It is asked
@@ -99,9 +108,11 @@ type seasonFacts struct {
 	sources bool // some source is switched on
 	missing []missingEpisode
 	held    []string // the show's torrents that can have several episodes, by their hash
-	leads   []seasonLead
-	sends   []seasonSend
-	reads   []seasonRead
+	// What the last search said of a torrent, by its hash.
+	private, onAccount map[string]bool
+	leads              []seasonLead
+	sends              []seasonSend
+	reads              []seasonRead
 	// Until when there is no lead: rests because too many in a row brought
 	// nothing, paused because every account that takes adds is full (NoRoom), and
 	// person because the season is left to a person who searched it.
@@ -129,6 +140,8 @@ type seasonMove struct {
 	pick    Pick
 	waits   string
 	at      time.Time
+	// open are the episodes that a lead could be for now, if there was a release.
+	open []int64
 }
 
 // sent and read are what is known of a release; the zero value for nothing.
@@ -268,14 +281,18 @@ func nextStep(f seasonFacts) seasonMove {
 	if f.misses+len(f.leads) >= seasonMisses {
 		return rest(SeasonWaitsAdd)
 	}
+	for _, e := range open {
+		wait.open = append(wait.open, e.KeepID)
+	}
 	if step, ok := chooseLead(open); ok {
+		step.open = wait.open
 		return step
 	}
 	if len(f.leads) > 0 {
 		return rest(SeasonWaitsAdd) // no search beside it: it would replace the lists
 	}
 
-	search := seasonMove{do: stepSearch, waits: SeasonWaitsSearch}
+	search := seasonMove{do: stepSearch, waits: SeasonWaitsSearch, open: wait.open}
 	why := ""
 	for _, e := range without {
 		at, ok := e.wait.Next()

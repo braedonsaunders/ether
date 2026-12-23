@@ -31,8 +31,12 @@ type Seasons struct {
 	// Known reports whether every live server knows ShowStep. While one does not,
 	// nothing is done.
 	Known func(context.Context) (bool, error)
+	// Feeds, when set, are the household's feeds now, nil if it has none
+	// (seasonfed.go).
+	Feeds func() *Feeds
 
 	source bool // SourceAdded
+	hints  seasonHints
 
 	// What only this term knows. Without it a lead or a search is tried once more
 	// than needed.
@@ -117,28 +121,39 @@ func (t *Seasons) Next(ctx context.Context) (did bool, wait time.Duration, err e
 		}
 		t.source, t.noSearch = false, time.Time{}
 	}
+	more, unheard := t.readHints(ctx, now)
+	if ctx.Err() != nil {
+		return false, 0, ctx.Err()
+	}
 	season, may, next, err := t.choose(ctx, now)
 	if err != nil {
-		return false, 0, err
+		return false, 0, errors.Join(err, unheard)
 	}
 	if season == nil {
+		if again := t.hints.again; again.After(now) {
+			next = earliest(next, again)
+		}
 		if !next.IsZero() {
 			wait = max(next.Sub(now), time.Millisecond)
 		}
-		return false, wait, nil
+		return more, wait, unheard
 	}
 	if t.Known != nil {
 		if known, err := t.Known(ctx); err != nil || !known {
 			return false, knownRetry, err
 		}
 	}
+	if may == mayHint {
+		t.hints.due[*season] = now.Add(seasonRetry) // unless it can be looked at
+	}
 	did, err = t.look(ctx, *season, may)
-	return did, 0, err
+	return did, 0, errors.Join(err, unheard)
 }
 
 // choose is the season whose turn it is, and what it may do: get a release, be
 // searched, or neither. One with a lead that is over comes first, then those whose
-// time has come, then those in line. Without one next is when to ask again.
+// time has come, then those in line for a lead, then in turn one that a feed hinted
+// at (mayHint) and one in line for a search. Without one next is when to ask again.
 func (t *Seasons) choose(ctx context.Context, now time.Time) (season *seasonKey, may string, next time.Time, err error) {
 	s := t.Store
 	leads, ended, err := s.leading(ctx, now)
@@ -163,16 +178,44 @@ func (t *Seasons) choose(ctx context.Context, now time.Time) (season *seasonKey,
 			return season, SeasonWaitsLead, next, err
 		}
 	}
-	if season, err = t.inLine(ctx, searchLineSQL, now); err != nil || season == nil {
+	if season, err = t.inLine(ctx, searchLineSQL, now); err != nil {
 		return nil, "", next, err
 	}
-	until, err := s.paced(ctx, now)
-	if t.noSearch.After(until) {
-		until = t.noSearch
+	if season != nil {
+		until, err := s.paced(ctx, now)
+		if t.noSearch.After(until) {
+			until = t.noSearch
+		}
+		if err != nil {
+			return nil, "", next, err
+		}
+		if until.After(now) {
+			season, next = nil, earliest(next, until)
+		}
 	}
-	if err != nil || until.After(now) {
-		return nil, "", earliest(next, until), err
+	if t.feeds() != nil {
+		hinted, at := t.hints.hinted(now)
+		if hinted != nil {
+			// It can only put a season in line for a lead. While there is no room
+			// it stays, and is taken once there is, whatever makes it.
+			full, err := s.FullAccounts(ctx, t.takers(), now)
+			if err != nil {
+				return nil, "", next, err
+			}
+			if until := NoRoom(t.takers(), full); !until.IsZero() {
+				hinted, at = nil, until
+			}
+		}
+		if hinted != nil && (season == nil || !t.hints.turn) {
+			t.hints.turn = true
+			return hinted, mayHint, next, nil
+		}
+		next = earliest(next, at)
 	}
+	if season == nil {
+		return nil, "", next, nil
+	}
+	t.hints.turn = false
 	return season, SeasonWaitsSearch, next, nil
 }
 
@@ -245,22 +288,29 @@ func (s *Store) leading(ctx context.Context, now time.Time) (leads int, ended *s
 	return leads, ended, nil
 }
 
+func (t *Seasons) takers() []string {
+	if t.Takers == nil {
+		return nil
+	}
+	return t.Takers()
+}
+
 // look looks at a season and does what comes next: a lead or a search only when
-// it is the season's turn (may). done says that it is written, or that the season
-// is not as it was any more and is looked at again; a look that is cut off before
-// leaves the season as it was.
+// it is the season's turn (may). For a hint it only puts the season in line for a
+// lead, if there is a release now, and leaves it as it is otherwise. done says that
+// it is written, or that the season is not as it was any more and is looked at
+// again; a look that is cut off before leaves the season as it was.
 func (t *Seasons) look(ctx context.Context, season seasonKey, may string) (done bool, err error) {
 	s := t.Store
-	var takers []string
-	if t.Takers != nil {
-		takers = t.Takers()
-	}
-	st, f, show, err := s.lookAtSeason(ctx, season, t.adds, takers)
+	st, f, show, err := s.lookAtSeason(ctx, season, t.adds, t.takers())
 	switch {
 	case ctx.Err() != nil:
 		return false, ctx.Err()
 	case errors.Is(err, ErrNotFound):
+		delete(t.hints.due, season)
 		return true, nil // its row went meanwhile
+	case err != nil && may == mayHint:
+		return true, err // the hint stays (Next)
 	case err != nil:
 		later := t.putOff(ctx, season)
 		return later == nil, errors.Join(err, later)
@@ -279,10 +329,30 @@ func (t *Seasons) look(ctx context.Context, season seasonKey, may string) (done 
 		}
 		return err == nil, errors.Join(failed, err)
 	}
-	step := nextStep(f)
-	var unread error
+	step, asked, unread := t.withFed(ctx, st, show, &f, nextStep(f))
+	if ctx.Err() != nil {
+		return false, ctx.Err()
+	}
+	if may == mayHint {
+		if !asked {
+			// While there is no room (choose), or the season rests or is left to a
+			// person, the hint stays. Else it is for nothing.
+			switch delete(t.hints.due, season); {
+			case f.paused.After(f.now):
+				t.hints.due[season] = f.now
+			case len(st.leads) == 0 && step.do == stepWait && step.at.After(f.now):
+				t.hints.due[season] = step.at
+			}
+		} else if unread != nil {
+			t.hints.hint(season, f.now.Add(seasonRetry)) // the rows were not read
+		}
+		if step.do == stepLead {
+			return write(time.Time{}, SeasonWaitsLead, unread)
+		}
+		return true, unread
+	}
 	if step.do == stepSearch {
-		unread = t.finds(ctx, &f)
+		unread = errors.Join(unread, t.finds(ctx, &f))
 		step = nextStep(f)
 	}
 	if ctx.Err() != nil {

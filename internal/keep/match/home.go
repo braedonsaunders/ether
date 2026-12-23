@@ -180,7 +180,7 @@ func (p *pass) again(found []keep.Pick) searcher {
 			return nil, nil
 		}
 		for _, f := range found {
-			r := Resume{Source: f.Source, Release: f.Release, Content: f.Content, Target: f.Target, Name: f.Name, Size: f.Size, Private: f.Private, Language: f.Language}
+			r := offered(f)
 			rows, err := p.Offered(ctx, t, profile, r.release())
 			if err != nil {
 				return nil, err

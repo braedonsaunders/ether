@@ -291,12 +291,20 @@ func (s *Store) readOffers(ctx context.Context, season seasonKey, f *seasonFacts
 	case err != nil:
 		return err
 	}
-	if age := f.now.Sub(fromMS(listed)); raw == "" || age < 0 || age >= listFor {
+	age := f.now.Sub(fromMS(listed))
+	fresh := age >= 0 && age < listFor
+	if raw == "" {
 		return nil
 	}
 	var found seasonReleases
 	if json.Unmarshal([]byte(raw), &found) != nil {
 		return nil // as good as none: the next search makes another
+	}
+	// What it says of a torrent counts for the same one of the feeds as well.
+	f.private, f.onAccount = map[string]bool{}, map[string]bool{}
+	for _, r := range found.Releases {
+		f.private[r.Content] = f.private[r.Content] || r.Private
+		f.onAccount[r.Content] = f.onAccount[r.Content] || fresh && r.Held == HeldYes
 	}
 	at := map[int64]*missingEpisode{}
 	for i := range f.missing {
@@ -324,6 +332,10 @@ func (s *Store) readOffers(ctx context.Context, season seasonKey, f *seasonFacts
 			row := list.Eligible[c.Row]
 			r := found.Releases[row.Row]
 			if r.Pack.lacks(e.number) {
+				e.lack(r.Content)
+				continue
+			}
+			if !fresh {
 				continue
 			}
 			o := seasonOffered{step: row.Step, pack: r.Pack != nil, onAccount: r.Held == HeldYes, pick: Pick{Version: 1, Source: r.Indexer, Release: row.Release,

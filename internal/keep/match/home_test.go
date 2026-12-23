@@ -424,3 +424,21 @@ func TestFilmWithoutDates(t *testing.T) {
 		}
 	}
 }
+
+// The job judges an offer by what the feed said of it, all the time that it carries it.
+func TestOfferCarriesWhatTheFeedSaid(t *testing.T) {
+	p := keep.Pick{Version: 1, Source: "s", Release: "r", Content: fixtureHash, Name: "Paper.Harbour.2025.FRENCH.1080p.WEB.H264-GRP", Size: 5, Private: true, Target: `{"reportedIds":{"tmdb":7}}`,
+		Language: "fr", Audio: "german,english", Posted: executionTime.UnixMilli()}
+	r := offered(p)
+	if r.pick() != r {
+		t.Errorf("%+v", r.pick())
+	}
+	if rel := r.release(); !slices.Equal(rel.Info.Languages, []string{"french", "german", "english"}) || !rel.PubDate.Equal(executionTime) || rel.SourceLanguage != "fr" ||
+		!rel.Private || rel.Target.ReportedIDs.TMDB != 7 || rel.Info.Height != 1080 || rel.InfoHash != fixtureHash || rel.ID != "r" || rel.IndexerID != "s" || rel.Size != 5 {
+		t.Errorf("%+v", rel)
+	}
+	p.Audio, p.Posted = "", 0
+	if rel := offered(p).release(); !rel.PubDate.IsZero() {
+		t.Errorf("%+v", rel)
+	}
+}

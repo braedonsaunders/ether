@@ -253,3 +253,43 @@ func TestShowUpdatesBesideSeasons(t *testing.T) {
 		t.Error("asked again")
 	}
 }
+
+// The word that feeds brought rows wakes the seasons of the leader alone, and a
+// term that begins asks by itself.
+func TestFeedsWakeTheSeasons(t *testing.T) {
+	h := newHarness(t)
+	h.season(0)
+	asked := make(chan core.FeedMark, 9)
+	term := h.seasons.Term
+	h.seasons.Term = func(leader *keep.Store) *keep.Seasons {
+		s := term(leader)
+		feeds := &keep.Feeds{
+			Titles: func(context.Context, []core.RatingKey) ([]core.Title, error) { return nil, nil },
+			Title:  func(context.Context, core.RatingKey) (*core.Title, error) { return nil, core.ErrNotFound },
+			Since: func(_ context.Context, after core.FeedMark, _ int) ([]core.FeedNews, error) {
+				asked <- after
+				return nil, nil
+			}}
+		s.Feeds = func() *keep.Feeds { return feeds }
+		return s
+	}
+	hears := func(what string) {
+		t.Helper()
+		select {
+		case <-asked:
+		case <-time.After(hang):
+			t.Fatalf("%s: nobody asks for the rows", what)
+		}
+	}
+	h.start()
+	hears("a new term")
+	check(t, h.c.Publish(t.Context(), FeedTopic, nil))
+	hears("after a page")
+	h.s.Changed(t.Context())
+	h.settle()
+	select {
+	case <-asked:
+		t.Error("asked again without a page")
+	default:
+	}
+}

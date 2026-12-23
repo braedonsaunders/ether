@@ -27,6 +27,16 @@ type Seasons struct {
 
 	mu      sync.Mutex
 	sources []string // that are switched on; nil until they are known
+	feeds   *signal  // poked when feeds brought rows (news)
+}
+
+func (s *Seasons) news() *signal {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.feeds == nil {
+		s.feeds = newSignal()
+	}
+	return s.feeds
 }
 
 // SourcesChanged says which sources are switched on. When there is one that was
@@ -69,6 +79,8 @@ func (r Runner) seasonLoop(ctx context.Context, store *keep.Store, wake, ended *
 		updates = r.Seasons.Updates(store)
 	}
 	failed := 0
+	news := r.Seasons.news()
+	_, heard := news.take() // a term begins with what feeds brought lately
 	for ctx.Err() == nil {
 		// Taken before the work: what changes during it is met by another turn.
 		woken, over := wake.next(), ended.next()
@@ -79,6 +91,11 @@ func (r Runner) seasonLoop(ctx context.Context, store *keep.Store, wake, ended *
 			case <-woken:
 			}
 			continue
+		}
+		fed, gen := news.take()
+		if gen != heard {
+			heard = gen
+			term.FeedsRead()
 		}
 		if r.Seasons.source.Swap(false) {
 			term.SourceAdded()
@@ -117,6 +134,7 @@ func (r Runner) seasonLoop(ctx context.Context, store *keep.Store, wake, ended *
 		case <-woken:
 			failed = 0
 		case <-over:
+		case <-fed:
 		case <-due:
 		}
 		stop()

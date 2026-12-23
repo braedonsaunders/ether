@@ -51,10 +51,15 @@ type Pick struct {
 	Private bool   `json:"private,omitempty"`
 	Episode string `json:"episode,omitempty"` // the release was offered for (Story.id)
 	Season  bool   `json:"season,omitempty"`
-	// Language is what the source says of its releases' language
-	// (core.Release.SourceLanguage). Only a season's job has it: it is ranked
-	// without its source.
+	// Language, Audio and Posted are what the source says of a release beside its
+	// name, for a job that ranks it without its source: a season's, and one that is
+	// offered it (Job.Fed). Language is that of the source's releases
+	// (core.Release.SourceLanguage). Audio has the languages of this one that its name
+	// does not have, with commas between them, and Posted is when it was posted, in
+	// milliseconds; only feeds say those.
 	Language string `json:"language,omitempty"`
+	Audio    string `json:"audio,omitempty"`
+	Posted   int64  `json:"posted,omitempty"`
 	// By, FileSize and Account are of a release that is put back (Job.Repairs):
 	// what had made it the title's choice, which it is again, the size of its
 	// file, and the account that lost it.

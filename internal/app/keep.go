@@ -61,7 +61,7 @@ func (a *App) initKeep(installID string) {
 		Seasons: &runner.Seasons{Term: func(leader *keep.Store) *keep.Seasons {
 			service, held := *a.keptService(), sources()
 			service.Store, held.Store = leader, leader
-			return &keep.Seasons{Store: leader, Search: service.SearchSeasonAuto, Bind: held.BindEpisodes, Searchable: a.seasonSearchable, AddsOn: addsOn, Takers: a.debrid.KeepTakers, Known: a.keptShowsKnown}
+			return &keep.Seasons{Store: leader, Search: service.SearchSeasonAuto, Bind: held.BindEpisodes, Searchable: a.seasonSearchable, AddsOn: addsOn, Takers: a.debrid.KeepTakers, Known: a.keptShowsKnown, Feeds: a.keptFeeds}
 		}, Updates: a.showUpdates},
 	}
 }
@@ -160,6 +160,35 @@ func (a *App) keepKnown(ctx context.Context, step int) (bool, error) {
 
 func nodesKnow(nodes []cluster.Node, step int) bool {
 	return !slices.ContainsFunc(nodes, func(n cluster.Node) bool { return n.Live && n.Migrations["keep"] < step })
+}
+
+// keptFeeds is what the household's feeds brought, for kept titles; nil while it
+// watches none. Nothing of it asks an indexer.
+func (a *App) keptFeeds() *keep.Feeds {
+	if a.availability == nil || !a.cfg.Read().Availability.Monitor {
+		return nil
+	}
+	feeds := &keep.Feeds{
+		Rows: a.availability.FedRows, Since: a.availability.FedSince, Title: a.catalog.CachedTitle, Titles: a.catalog.FeedTitles,
+		Anime: a.resolver.KeepAnimeNames, Load: a.resolver.LoadAnimeNames, Rank: a.resolver.RankFedForKeep,
+	}
+	if a.vault != nil {
+		feeds.PackEpisodes = match.PackEpisodes(a.vault)
+	}
+	return feeds
+}
+
+// feedsBrought tells Keep's leader that feeds brought rows. A word that is lost is
+// made up for by the next one, or by the seasons' daily look.
+func (a *App) feedsBrought(ctx context.Context) {
+	if a.keepRunner.Store == nil {
+		return
+	}
+	ctx, stop := context.WithTimeout(ctx, 10*time.Second)
+	defer stop()
+	if err := a.cluster.Publish(ctx, runner.FeedTopic, nil); err != nil {
+		a.log.Debug("keep: the leader was not told of the feeds", "error", err)
+	}
 }
 
 // showEpisodes are the stored show's aired episodes, without a request.

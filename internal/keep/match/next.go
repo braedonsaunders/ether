@@ -49,7 +49,7 @@ func (p *pass) choices(j keep.Job, candidates []core.Release, w *walk, now time.
 		}
 		eligible = true
 		hash := rel.TorrentInfoHash()
-		if !p.marked.Allows(hash, "") {
+		if !p.marked.Allows(hash, "") || p.wrong[hash] {
 			c.state = spent // never added and never waited for: match has noted it (keep.WrongFile)
 			continue
 		}

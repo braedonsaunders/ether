@@ -323,6 +323,20 @@ func TestSeasonLeadWithoutItsFile(t *testing.T) {
 	}
 }
 
+// Nothing is sent for a torrent that an account has with another show's file in the
+// episode's place.
+func TestSeasonTorrentWithAnothersFile(t *testing.T) {
+	w, hash := newSeasonShow(t, 6, 6), rankedHash(3)
+	w.files[3] = file("Harbour.Lights.S01E04.mkv")
+	w.account.Items = map[string][]debrid.KeepItem{hash: {{ID: "item", State: debrid.ObservedFinished}}}
+	w.answers("", errors.New("sent"))
+	j := w.run(w.NewPass(), w.give(4, hash))
+	last, _ := j.LastAttempt()
+	if end, _ := j.SeasonEnd(); end != keep.EndEpisode || last.Outcome != keep.WrongFile || j.Adds != 0 {
+		t.Errorf("%+v", j)
+	}
+}
+
 // Both read a finished item by one proof: the file choice, and no name of
 // another episode or show.
 func TestSeasonFileNames(t *testing.T) {

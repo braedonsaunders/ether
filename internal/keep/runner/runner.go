@@ -67,6 +67,9 @@ type Runner struct {
 // A payload is the key of a kept title to compare (Compare).
 const Topic = "keep:wake"
 
+// FeedTopic tells the leader's runner that feeds brought rows.
+const FeedTopic = "keep:feeds"
+
 const (
 	pageSize = 64
 	// Refresh before starting a job once a download recheck interval has elapsed.
@@ -155,6 +158,9 @@ func (r Runner) Run(ctx context.Context) {
 			shows.members.Store(true)
 			wake.poke()
 		})()
+	}
+	if r.Seasons != nil {
+		defer r.Cluster.Subscribe(FeedTopic, func([]byte) { r.Seasons.news().poke() })()
 	}
 	if r.Reconcile != nil && r.Reconcile.Removals != nil {
 		defer r.Cluster.Subscribe(debrid.TopicKeepRemoval, func([]byte) { pokeRemoval() })()

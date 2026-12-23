@@ -164,3 +164,56 @@ func TestSeasonTurnPackLacksOne(t *testing.T) {
 		t.Errorf("holds %v after %d searches, sent %v", got, w.searches, w.sent)
 	}
 }
+
+// withFeeds gives the household feeds that list the pack for each episode, as a
+// search would find it.
+func (w *turning) withFeeds(hash string) {
+	w.found = func(int) ([]core.Release, []int) { return nil, nil }
+	row := packFor(1, hash)
+	feeds := &keep.Feeds{
+		Rows: func(context.Context, []string, *core.FeedPlace, int) ([]core.FedRelease, *core.FeedPlace, error) {
+			return []core.FedRelease{{Release: row, First: executionTime}}, nil, nil
+		},
+		Since: func(context.Context, core.FeedMark, int) ([]core.FeedNews, error) { return nil, nil },
+		Titles: func(_ context.Context, keys []core.RatingKey) ([]core.Title, error) {
+			return []core.Title{{Key: keys[0], Type: core.TypeShow, Title: "Signal"}}, nil
+		},
+		Title: func(_ context.Context, key core.RatingKey) (*core.Title, error) {
+			t := epTitle(key)
+			t.ShowKey = key.Parent().Parent()
+			return t, nil
+		},
+		Rank: func(_ context.Context, of []core.KeepSeasonEpisode, _ []core.Release, _ func() bool) (out []core.KeepSeasonReview) {
+			for _, e := range of {
+				r := packFor(e.Title.Episode, hash)
+				r.ID = fmt.Sprint(r.ID, "/", e.Title.Episode)
+				out = append(out, core.KeepSeasonReview{KeepReview: core.KeepReview{Eligible: []core.Release{r}, Steps: []int{1}, Ranked: true}})
+			}
+			return out
+		},
+	}
+	w.seasons.Feeds = func() *keep.Feeds { return feeds }
+}
+
+// A pack that only a feed listed goes through the job as one that a search found:
+// one add, its selection, and every episode has its file, without a search. Its
+// job ends as it would also when the show takes nothing from feeds any more.
+func TestSeasonTurnFromAFeed(t *testing.T) {
+	for _, off := range []bool{false, true} {
+		w := newTurning(t, 24, 24)
+		w.withFeeds(rankedHash(1))
+		if off {
+			for len(must(w.Store.DueJobs(t.Context(), 10))) == 0 {
+				if did, _, err := w.seasons.Next(t.Context()); err != nil || !did {
+					t.Fatal("no job", err)
+				}
+			}
+			no := false
+			must(keep.Service{Store: w.Store}.EditShow(t.Context(), keep.Principal{ID: 9, Owner: true}, w.show.ID, must(w.Store.Get(t.Context(), w.show.ID)).Revision, keep.ShowEdit{Feeds: &no}))
+		}
+		w.turns()
+		if got := w.holding(); len(got) != 24 || w.searches != 0 || !slices.Equal(w.sent, []string{rankedHash(1)}) {
+			t.Errorf("switched off meanwhile %t: holds %v after %d searches, sent %v", off, got, w.searches, w.sent)
+		}
+	}
+}

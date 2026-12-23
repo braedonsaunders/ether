@@ -110,6 +110,8 @@ func TestPackEpisodes(t *testing.T) {
 	put(rankedHash(21), name, false, "Signal.S01/Signal.S01E01.mkv", "Signal.S01/Signal.S01E02.mkv", "Signal.S01/Harbour.S01E03.mkv", "Signal.S01/04 - Tide.mkv")
 	put(rankedHash(22), name, false)
 	put(rankedHash(24), name, false, "Signal.S01/Signal.S01E11.mkv", "Signal.S01/Signal.S01E12.mkv")
+	put(rankedHash(25), name, false, "Signal.S01/E01.mkv", "Signal.S01/E02.mkv")
+	put(rankedHash(26), name, false, "Signal.S01/Signal.1x01.mkv", "Signal.S01/Signal.1x02.mkv")
 	const missing = 0
 	for _, tc := range []struct {
 		name, hash string
@@ -117,8 +119,14 @@ func TestPackEpisodes(t *testing.T) {
 		want       []bool
 		known      bool
 	}{
-		// Another show's file and one without a season prove nothing.
-		{"stored", rankedHash(21), []int{1, 2, 3, 4, 5}, []bool{true, true, false, false, false}, true},
+		// Another show's file proves nothing.
+		{"stored", rankedHash(21), []int{1, 2, 3, 5}, []bool{true, true, false, false}, true},
+		// One without a season can be the episode's, and what has no season in any
+		// name can be anything.
+		{"one of them without a season", rankedHash(21), []int{1, 4}, nil, false},
+		{"without seasons", rankedHash(25), []int{1, 2}, nil, false},
+		{"without seasons, for one it has not", rankedHash(25), []int{3}, nil, false},
+		{"another form", rankedHash(26), []int{1, 2, 3}, nil, false},
 		{"the pack's own numbers", rankedHash(24), []int{11, 12, 13}, []bool{true, true, false}, true},
 		{"not the catalogue's", rankedHash(21), []int{11, 12}, []bool{false, false}, true},
 		{"without a target", rankedHash(21), []int{missing, 2}, []bool{false, true}, true},
