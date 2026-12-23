@@ -1502,11 +1502,11 @@ func (t fixtureTrickplay) RequestTrickplay(ctx context.Context, src core.Trickpl
 		d.RequestTrickplay(ctx, src)
 	}
 }
-func (t fixtureTrickplay) StoredTrickplayBIF(src core.TrickplaySource) ([]byte, bool) {
+func (t fixtureTrickplay) StoredTrickplayIndex(src core.TrickplaySource) string {
 	if p, ok := t.provider().(core.StoredTrickplay); ok {
-		return p.StoredTrickplayBIF(src)
+		return p.StoredTrickplayIndex(src)
 	}
-	return nil, false
+	return ""
 }
 func (t fixtureTrickplay) CancelTrickplay(id string) {
 	if p := t.provider(); p != nil {

@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"os"
 	"sync"
 	"time"
 
@@ -602,11 +603,11 @@ func (s scorecardSessionWrapper) SourceTrickplay(ctx context.Context, ps *core.P
 	return ok && provider.SourceTrickplay(ctx, ps, request, frame)
 }
 
-func (s scorecardSessionWrapper) SourceStoredTrickplayBIF(ps *core.PlaySession) ([]byte, bool) {
+func (s scorecardSessionWrapper) SourceStoredTrickplay(ps *core.PlaySession) (*os.File, error) {
 	if provider, ok := s.embeddedScorecardSessions.(frontend.SourceStoredTrickplay); ok {
-		return provider.SourceStoredTrickplayBIF(ps)
+		return provider.SourceStoredTrickplay(ps)
 	}
-	return nil, false
+	return nil, nil
 }
 
 func (s scorecardSessionWrapper) ItemTrickplayBIF(ctx context.Context, a frontend.SessionAccess, item core.RatingKey) ([]byte, error) {

@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"slices"
 	"strings"
 	"time"
@@ -2298,10 +2299,11 @@ type SourceTrickplay interface {
 	SourceTrickplay(context.Context, *PlaySession, bool, *time.Duration) bool
 }
 
-// SourceStoredTrickplay returns the complete preview index already stored for a
-// part's authorized local source.
+// SourceStoredTrickplay opens the complete preview index already stored for a
+// part's authorized local source. Without a file or an error, the part has none
+// and keeps Ether's own index until playback ends.
 type SourceStoredTrickplay interface {
-	SourceStoredTrickplayBIF(*PlaySession) ([]byte, bool)
+	SourceStoredTrickplay(*PlaySession) (*os.File, error)
 }
 
 // ItemTrickplayBIF serves the provider’s coarse index for the authorized playing

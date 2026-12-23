@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"os"
 	"sync"
 	"time"
 
@@ -1016,11 +1017,11 @@ func (s surface) SourceTrickplay(ctx context.Context, ps *core.PlaySession, requ
 	return ok && provider.SourceTrickplay(ctx, ps, request, frame)
 }
 
-func (s surface) SourceStoredTrickplayBIF(ps *core.PlaySession) ([]byte, bool) {
+func (s surface) SourceStoredTrickplay(ps *core.PlaySession) (*os.File, error) {
 	if provider, ok := s.broker.(frontend.SourceStoredTrickplay); ok {
-		return provider.SourceStoredTrickplayBIF(ps)
+		return provider.SourceStoredTrickplay(ps)
 	}
-	return nil, false
+	return nil, nil
 }
 
 func (s surface) ItemTrickplayBIF(ctx context.Context, a frontend.SessionAccess, item core.RatingKey) ([]byte, error) {

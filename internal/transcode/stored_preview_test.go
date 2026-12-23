@@ -54,9 +54,8 @@ func TestStoredPreviewReplacesExtraction(t *testing.T) {
 			if tc.remote {
 				src.LocalLifetime = nil
 			}
-			data, ok := store.StoredTrickplayBIF(src)
-			if ok != tc.stored || ok && !bytes.Equal(data, full) {
-				t.Fatalf("stored index = %d bytes, %t", len(data), ok)
+			if got := store.StoredTrickplayIndex(src); (got == path) != tc.stored || !tc.stored && got != "" {
+				t.Fatalf("stored index = %q", got)
 			}
 			src.Request = &core.TrickplayRequest{Coarse: true}
 			store.RequestTrickplay(context.Background(), src)
@@ -76,6 +75,54 @@ func TestStoredPreviewReplacesExtraction(t *testing.T) {
 			// The original file stays the only copy.
 			if saved, _ := os.ReadDir(cache); len(saved) != 0 {
 				t.Fatalf("stored preview was copied to the cache: %v", saved)
+			}
+		})
+	}
+}
+
+// Other programs choose their own interval. Every slot of Ether's gets the
+// frame shown there, and frames between slots take no memory.
+func TestStoredPreviewIntervals(t *testing.T) {
+	const duration = 2 * time.Minute
+	for _, interval := range []time.Duration{time.Second, 2 * time.Second, 3 * time.Second, 4 * time.Second, 7 * time.Second, 10 * time.Second} {
+		t.Run(interval.String(), func(t *testing.T) {
+			var frames []BIFFrame
+			for at := time.Duration(0); at < duration; at += interval {
+				var frame bytes.Buffer
+				img := image.NewRGBA(image.Rect(0, 0, 16, 16+int(at/time.Second))) // the height tells the time
+				if err := jpeg.Encode(&frame, img, nil); err != nil {
+					t.Fatal(err)
+				}
+				frames = append(frames, BIFFrame{Time: at, JPEG: frame.Bytes()})
+			}
+			raw, err := MarshalBIF(frames)
+			if err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(t.TempDir(), "index-sd.bif")
+			if err := os.WriteFile(path, raw, 0600); err != nil {
+				t.Fatal(err)
+			}
+			runner := &previewBatchRunner{}
+			store := NewThumbnails(ThumbOptions{Runner: runner, FFmpeg: "ffmpeg", OnDemand: true,
+				PreviewInput:  func(_ context.Context, input string) (string, func(), error) { return input, func() {}, nil },
+				StoredPreview: func(string) string { return path }})
+			t.Cleanup(func() { _ = store.Close() })
+			store.RequestTrickplay(t.Context(), core.TrickplaySource{ReleaseID: "key", InputURL: "http://example.test/video",
+				Info: core.MediaInfo{Duration: duration}, LocalLifetime: t.Context(), Request: &core.TrickplayRequest{Coarse: true}})
+			store.wg.Wait()
+			if len(runner.commands) != 0 || store.frameCount("key") != 12 {
+				t.Fatalf("%d extractions, %d frames kept, want 0 and 12", len(runner.commands), store.frameCount("key"))
+			}
+			for slot := time.Duration(0); slot < duration; slot += 10 * time.Second {
+				frame, _ := store.TrickplayFrame("key", slot)
+				cfg, err := jpeg.DecodeConfig(bytes.NewReader(frame))
+				if err != nil {
+					t.Fatalf("slot %s: %v", slot, err)
+				}
+				if shown := time.Duration(cfg.Height-16) * time.Second; shown > slot || slot-shown >= interval {
+					t.Fatalf("slot %s shows %s", slot, shown)
+				}
 			}
 		})
 	}
