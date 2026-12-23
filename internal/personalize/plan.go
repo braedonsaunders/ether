@@ -266,6 +266,10 @@ func compilePage(p core.RowPage, saved bool, viewer int64, libs map[core.Library
 		_, param := sourceParam(row.Source)
 		skey := sourceKey(row.Source.Kind, param)
 		plain := plainParams(row.Source) && len(row.Scope.Libraries) == 0 && !row.Scope.PerLibrary
+		if row.Source.Kind == core.UpcomingEvents {
+			// Events belong to no library, and the app reads the options (HomeRowOptions).
+			plain = true
+		}
 		if strings.HasPrefix(row.Source.Kind, "plugin:") {
 			// A plugin list row comes back from LayoutRow under its full row
 			// id, options included ("plugin:x/y?genre=Action").
@@ -449,7 +453,7 @@ func (pl *pagePlan) needsRecommendationModel(viewer int64, hc core.HubContext, d
 		}
 		switch row.Source {
 		case SourceCollection, SourceShelf, core.RowSourceSeasonal, KindContinue,
-			KindRecentlyAdded, KindWatchlist, KindLibraryPlaylists, KindLive, KindCountry,
+			KindRecentlyAdded, KindWatchlist, KindLibraryPlaylists, KindLive, core.UpcomingEvents, KindCountry,
 			KindNewlyAvailMovies, KindNewlyAvailEpisodes:
 			continue
 		case KindUpNext:

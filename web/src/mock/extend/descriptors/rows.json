@@ -1093,6 +1093,24 @@
   },
   {
     "kind": "rowSource",
+    "id": "upcoming-events",
+    "owner": "builtin",
+    "label": {
+      "source": "Upcoming events"
+    },
+    "hint": {
+      "source": "Sports, fights and other events that start soon, soonest first. Shown in Plex apps. Needs a plugin that lists live events, such as Sports."
+    },
+    "group": "live",
+    "order": 630,
+    "meta": {
+      "hubId": "upcoming-events",
+      "rowKind": "upcoming-events",
+      "source": "engine"
+    }
+  },
+  {
+    "kind": "rowSource",
     "id": "watchlist",
     "owner": "builtin",
     "label": {
@@ -1102,7 +1120,7 @@
       "source": "Titles on the viewer’s watchlist."
     },
     "group": "keep",
-    "order": 630,
+    "order": 640,
     "meta": {
       "hubId": "watchlist",
       "rowKind": "watchlist",
@@ -1120,7 +1138,7 @@
       "source": "Movies that became playable on this server in the time you choose, newest first, if any are still available."
     },
     "group": "new",
-    "order": 640,
+    "order": 650,
     "meta": {
       "hubId": "newly-available-movies",
       "rowKind": "newly-available-movies",
@@ -1138,7 +1156,7 @@
       "source": "Episodes that became playable on this server in the time you choose, newest first, if any are still available."
     },
     "group": "new",
-    "order": 650,
+    "order": 660,
     "meta": {
       "hubId": "newly-available-episodes",
       "rowKind": "newly-available-episodes",
@@ -1156,7 +1174,7 @@
       "source": "Favourites the viewer hasn't returned to in a long while."
     },
     "group": "foryou",
-    "order": 660,
+    "order": 670,
     "meta": {
       "hubId": "rediscover",
       "rowKind": "rediscover",
@@ -1174,7 +1192,7 @@
       "source": "The viewer's year in titles."
     },
     "group": "foryou",
-    "order": 670,
+    "order": 680,
     "meta": {
       "hubId": "year-in-review",
       "rowKind": "year-in-review",
@@ -1192,7 +1210,7 @@
       "source": "A collection on this server."
     },
     "group": "collections",
-    "order": 680,
+    "order": 690,
     "meta": {
       "hubId": "collection",
       "rowKind": "collection",
@@ -1208,7 +1226,7 @@
     },
     "hint": {},
     "group": "collections",
-    "order": 690,
+    "order": 700,
     "meta": {
       "hubId": "networks",
       "rowKind": "networks",
@@ -1226,7 +1244,7 @@
       "source": "Show collections as clickable cards."
     },
     "group": "collections",
-    "order": 700,
+    "order": 710,
     "meta": {
       "hubId": "collection-cards",
       "rowKind": "collection-cards",
@@ -1244,7 +1262,7 @@
       "source": "A row a plugin draws in Vela (Sports Tonight). Only in Vela."
     },
     "group": "plugins",
-    "order": 710,
+    "order": 720,
     "meta": {
       "hubId": "surface",
       "rowKind": "surface",
@@ -1262,7 +1280,7 @@
       "source": "A shelf this library's plugin declares."
     },
     "group": "plugins",
-    "order": 720,
+    "order": 730,
     "meta": {
       "hubId": "shelf",
       "rowKind": "shelf",
@@ -1280,7 +1298,7 @@
       "source": "The library's playlists."
     },
     "group": "keep",
-    "order": 730,
+    "order": 740,
     "meta": {
       "hubId": "library-playlists",
       "rowKind": "library-playlists",
@@ -1298,7 +1316,7 @@
       "source": "Movies and shows for the current holiday."
     },
     "group": "collections",
-    "order": 740,
+    "order": 750,
     "meta": {
       "hubId": "seasonal",
       "rowKind": "seasonal",

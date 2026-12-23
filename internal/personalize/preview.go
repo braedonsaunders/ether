@@ -13,6 +13,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/contentrating"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/extend"
 	"github.com/braedonsaunders/ether/internal/reqmemo"
 )
 
@@ -204,6 +205,10 @@ func (e *Engine) PreviewPage(ctx context.Context, viewer *core.User, key core.Pa
 				r.EmptyReason = "not-now"
 			case (rr.Source == KindContinue || rr.Source == KindUpNext || rr.Source == KindBecause) && !hasHistory():
 				r.EmptyReason = "no-history"
+			case rr.Source == core.UpcomingEvents:
+				// The Plex server fills this row, so the preview has no cards.
+				r.EmptyReason = "no-titles"
+				r.HiddenCode, r.HiddenReason = "plex_only", extend.T("Fills in Plex apps when events are coming up").Source
 			default:
 				r.EmptyReason = "no-titles"
 			}
