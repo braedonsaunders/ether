@@ -100,6 +100,7 @@ const (
 type Binding struct {
 	ReleaseID       string      // the chosen release of this file, even when the content is shared
 	proof           *frameProof // only supplied by a fresh file check
+	Unproven        bool        // told once, not stored: articles are denied that may be there
 	KeepID          int64
 	TitleKey        core.RatingKey
 	HoldID          int64 // zero while unbound

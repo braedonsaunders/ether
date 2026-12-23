@@ -278,6 +278,9 @@ func (s *Store) Publish(ctx context.Context, j Job, h Hold, r Route, b Binding) 
 			if r.ProviderID == UsenetProvider {
 				tied.Account, tied.Service = "", UsenetProtocol
 			}
+			if b.Unproven {
+				tied.Result = NZBUnproven
+			}
 			if err := st.record(ctx, at, tied); err != nil {
 				return err
 			}

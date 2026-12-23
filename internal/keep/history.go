@@ -463,10 +463,13 @@ func (s *Store) RecordStep(ctx context.Context, j, next Job, search *HistorySear
 	}
 	added, _ := attemptsAfter(j.Attempts, next.Attempts, at)
 	for _, a := range added {
-		if a.Outcome != "refused" && a.Outcome != attemptGone && (a.Outcome != WrongFile || !picked) {
+		if a.Outcome != "refused" && a.Outcome != attemptGone && !a.nzb() && (a.Outcome != WrongFile || !picked) {
 			continue
 		}
 		e := HistoryEvent{Title: j.TitleKey, Event: EventAddEnded, Result: a.Outcome}
+		if a.nzb() {
+			e.Service = UsenetProtocol
+		}
 		switch {
 		case named:
 			e.Name, e.Size = pick.Name, pick.Size

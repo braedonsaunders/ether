@@ -296,7 +296,7 @@ func TestHistorySearches(t *testing.T) {
 	// not: what it names is the release it chose.
 	pick := Job{TitleKey: film, Reason: ReasonPicked, ResumeRelease: Pick{Version: 1, Source: "i", Release: "r", Content: hashA, Target: "{}", Name: "B", Size: 7}.Encode()}
 	ended := pick
-	ended.Status, ended.Outcome, ended.Attempts = JobFailed, JobExhausted, []Attempt{{ReleaseID: "r", Outcome: WrongFile}}
+	ended.Status, ended.Outcome, ended.Attempts = JobFailed, JobExhausted, []Attempt{{ReleaseID: "r", Outcome: WrongFile, Content: hashA}}
 	check(t, s.tx(t.Context(), func(tx *sql.Tx) error {
 		return s.WithTx(tx).RecordStep(t.Context(), pick, ended, &HistorySearch{Found: 1, Name: "B"}, clock.db)
 	}))
@@ -304,7 +304,7 @@ func TestHistorySearches(t *testing.T) {
 		t.Fatalf("%+v", a)
 	}
 	before := len(HistoryAttempts(historyOf(t, s, film)))
-	step(JobAddsOff, HistorySearch{Found: 2, Name: "C"}, Attempt{ReleaseID: "r", Outcome: WrongFile})
+	step(JobAddsOff, HistorySearch{Found: 2, Name: "C"}, Attempt{ReleaseID: "r", Outcome: WrongFile, Content: hashA})
 	if a := HistoryAttempts(historyOf(t, s, film)); len(a) != before {
 		t.Fatalf("%+v", a)
 	}

@@ -804,15 +804,15 @@ func oneItem(d Dispatch, in Settlement) bool {
 // send was refused, failed, never arrived or found no account, or
 // UnconfirmedMisses of its sends were never seen on the account before a
 // clean reading missed them, or their file selection did not get through
-// (unselectedMiss). Every release of a spent content is spent
+// (unselectedMiss). So does an NZB that was tried (nzbResults). Every release of a spent content is spent
 // (Attempt). Matching skips a spent release and found never names one.
 // A send that one account did not get done (Attempt.Account) spends nothing:
 // that account is asked about on its own (excluded).
 func Spent(attempts []Attempt, id, hash string) bool {
-	switch last, _ := lastAttempt(attempts, id, hash); last.Outcome {
-	case "refused", "not-arrived", "no-account":
+	switch last, _ := lastAttempt(attempts, id, hash); {
+	case last.Outcome == "refused", last.Outcome == "not-arrived", last.Outcome == "no-account", last.nzb():
 		return true
-	case attemptFailed:
+	case last.Outcome == attemptFailed:
 		return last.Account == ""
 	}
 	misses := 0

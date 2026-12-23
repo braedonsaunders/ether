@@ -53,9 +53,10 @@ const (
 	maxLanguages      = 8
 )
 
-// Held states of a candidate from the review's one account reading.
+// Held states of a candidate from the review's one account reading; of an NZB
+// from the vault, where it is stored or not.
 const (
-	HeldYes     = "held"    // finished on an account
+	HeldYes     = "held"    // finished on an account, or stored
 	HeldPending = "pending" // on an account, not finished (transfer or file selection)
 	HeldNone    = "none"    // every active account proved absence and none has it
 	HeldUnknown = "unknown" // an account could not prove absence, or no hash
@@ -90,6 +91,7 @@ type Quality struct {
 type Candidate struct {
 	Token       string          `json:"token,omitempty"`
 	Rank        int             `json:"rank"`
+	Protocol    string          `json:"protocol,omitempty"` // UsenetProtocol for an NZB, empty for a torrent
 	Name        string          `json:"name"`
 	NameHidden  bool            `json:"nameHidden,omitempty"` // Name is HiddenName (ShownName)
 	Source      string          `json:"source,omitempty"`
@@ -123,11 +125,12 @@ type Candidates struct {
 // it again: its source, release ID, normalized info hash and file target
 // (encoded as a dispatch stores it). It never leaves the server.
 type Choice struct {
-	Version int    `json:"v"`
-	Source  string `json:"source"`
-	Release string `json:"release"`
-	Content string `json:"content"`
-	Target  string `json:"target,omitempty"`
+	Version  int    `json:"v"`
+	Protocol string `json:"protocol,omitempty"` // as Candidate.Protocol
+	Source   string `json:"source"`
+	Release  string `json:"release"`
+	Content  string `json:"content"`
+	Target   string `json:"target,omitempty"`
 	// Private is the search's private flag for the release; a pick keeps
 	// it (keep.Pick.Private).
 	Private bool `json:"private,omitempty"`
@@ -168,10 +171,12 @@ func (c candidateChoice) row() int { return c.Row }
 
 // holdings is one reading of every active account (Service.HeldOn): the
 // accounts that have each listed info hash. complete says that a hash missing
-// from it is proven to be on no account.
+// from it is proven to be on no account. saved is which of a review's NZBs are
+// stored (savedNZBs).
 type holdings struct {
 	on       map[string][]Place
 	complete bool
+	saved    map[string]bool
 }
 
 // reviews joins concurrent reviews of one title on this node.
@@ -344,6 +349,9 @@ func (s Service) review(work context.Context, k Keep, revision int64, key core.R
 	if err != nil {
 		return err
 	}
+	rctx, done := beforeSave(ctx)
+	defer done()
+	held.saved = s.savedNZBs(rctx, found)
 	rows, choices := candidateList(found, held)
 	rows.Episode = episode.id()
 	rows.Partial, rows.Coverage = partial, coverage
@@ -423,6 +431,29 @@ func (s Service) catalogued(ctx context.Context, key core.RatingKey) (*core.Titl
 		return nil, fmt.Errorf("%w: catalogue: %v", ErrSearchFailed, err)
 	}
 	return t, nil
+}
+
+// savedNZBs is which of the review's NZBs are stored, by release ID; nil when
+// that is not known.
+func (s Service) savedNZBs(ctx context.Context, found core.KeepReview) map[string]bool {
+	var rows []core.Release
+	rows = append(rows, found.Eligible...)
+	for _, r := range found.RuledOut {
+		rows = append(rows, r.Release)
+	}
+	rows = slices.DeleteFunc(rows, func(r core.Release) bool { return r.Protocol != core.ProtocolUsenet })
+	if len(rows) == 0 || s.SavedNZBs == nil {
+		return nil
+	}
+	saved, err := s.SavedNZBs(ctx, rows)
+	if err != nil || len(saved) != len(rows) {
+		return nil
+	}
+	out := make(map[string]bool, len(rows))
+	for i, r := range rows {
+		out[r.ID] = saved[i]
+	}
+	return out
 }
 
 // reviewOutcome maps the search's verdict (core.KeepReview.Verdict, the
@@ -512,7 +543,7 @@ func candidateList(found core.KeepReview, held holdings) (candidateRows, []candi
 		var choice *candidateChoice
 		// The matcher refuses a pick without a source for good.
 		if r.IndexerID != "" {
-			choice = &candidateChoice{Token: rand.Text(), Row: len(rows.Eligible), Choice: Choice{Version: 1, Source: r.IndexerID, Release: r.ID, Content: r.InfoHash, Private: r.Private}}
+			choice = &candidateChoice{Token: rand.Text(), Row: len(rows.Eligible), Choice: Choice{Version: 1, Protocol: c.Protocol, Source: r.IndexerID, Release: r.ID, Content: r.InfoHash, Private: r.Private}}
 			if r.Target != nil {
 				b, _ := json.Marshal(r.Target)
 				choice.Choice.Target = string(b)
@@ -560,7 +591,15 @@ func describe(r core.Release, held holdings) storedCandidate {
 		c.Origin = SafeName(r.Origin.Label)
 	}
 	c.Held = HeldUnknown
+	stored, looked := held.saved[r.ID]
 	switch on := held.on[c.Content]; {
+	case r.Protocol == core.ProtocolUsenet:
+		c.Protocol = UsenetProtocol
+		if stored {
+			c.Held = HeldYes
+		} else if looked {
+			c.Held = HeldNone
+		}
 	case c.Content == "":
 	case slices.ContainsFunc(on, func(p Place) bool { return p.Finished }):
 		c.Held = HeldYes
@@ -697,7 +736,11 @@ func (l storedList) view(now time.Time) Candidates {
 		list := make([]Candidate, 0, len(stored))
 		for i, sc := range stored {
 			c := safeCandidate(sc.Candidate)
-			c.Token, c.Current = "", l.content != "" && sc.Release == l.release && sc.Content == l.content
+			same := sc.Content == l.content
+			if c.Protocol == UsenetProtocol {
+				same = hasID(l.content, "nzb:") // its key is only known once it is stored
+			}
+			c.Token, c.Current = "", l.content != "" && sc.Release == l.release && same
 			if eligible {
 				c.Token, c.Reason = tokens[i], ""
 			} else {

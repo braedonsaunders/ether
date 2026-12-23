@@ -63,7 +63,7 @@ const attemptGone = "gone"
 func (a Attempt) seen() bool {
 	switch a.Outcome {
 	case "not-held", "no-hash", "missing", "unreadable", "pending", WrongFile, "health-unverified":
-		return a.Account == ""
+		return a.Account == "" && !a.nzb()
 	}
 	return false
 }
@@ -71,7 +71,8 @@ func (a Attempt) seen() bool {
 // Holds reports a hold (HeldNote) that has not ended at now.
 func (a Attempt) Holds(now time.Time) bool { return a.Outcome == attemptHeld && a.Until > ms(now) }
 
-// attemptNotes bounds a job's search notes, and by itself its refusals.
+// attemptNotes bounds a job's search notes, and by itself its refusals and
+// the NZBs it tried.
 // Sends are bounded by MaxAdds.
 const attemptNotes = 256
 
@@ -86,7 +87,7 @@ const attemptNotes = 256
 func NoteAttempts(j Job, notes []Attempt, now time.Time) Job {
 	refusals := 0
 	for _, a := range j.Attempts {
-		if a.Outcome == "refused" || a.Outcome == AttemptUnfit {
+		if a.Outcome == "refused" || a.Outcome == AttemptUnfit || a.nzb() || a.Outcome == NZBUnproven {
 			refusals++
 		}
 	}
@@ -100,7 +101,7 @@ func NoteAttempts(j Job, notes []Attempt, now time.Time) Job {
 		case a.Outcome == attemptGone:
 		case Spent(j.Attempts, a.ReleaseID, a.Content):
 			continue
-		case a.Outcome == "refused", a.Outcome == AttemptUnfit:
+		case a.Outcome == "refused", a.Outcome == AttemptUnfit, a.nzb(), a.Outcome == NZBUnproven:
 			if refusals >= attemptNotes {
 				continue
 			}

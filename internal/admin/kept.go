@@ -664,6 +664,9 @@ func keptRow(row keep.TitleRow, details bool, accounts map[string][2]string) map
 		if pk.NameHidden {
 			pick["nameHidden"] = true
 		}
+		if pk.Protocol != "" {
+			pick["protocol"] = pk.Protocol
+		}
 		if pk.Outcome != "" {
 			pick["outcome"] = pk.Outcome
 		}

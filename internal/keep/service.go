@@ -64,6 +64,8 @@ type Service struct {
 	StoredTitle func(context.Context, core.RatingKey) (*core.Title, error)
 	Review      func(context.Context, *core.Title, string) (core.KeepReview, error)
 	HeldOn      func(context.Context) (on map[string][]Place, proven bool)
+	// SavedNZBs says of each release whether its NZB is stored; nil: unknown.
+	SavedNZBs func(context.Context, []core.Release) ([]bool, error)
 	// Compare has the leader compare the show of a kept title with the
 	// catalogue at once, and does not wait for it. Nil: when it next does.
 	Compare func(core.RatingKey)

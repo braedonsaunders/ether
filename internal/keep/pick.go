@@ -31,7 +31,7 @@ var (
 )
 
 // Pick is a picked job's exact release: source, release ID, normalized
-// info hash and file target (as a dispatch stores it), plus the safe name
+// info hash (none for an NZB) and file target (as a dispatch stores it), plus the safe name
 // and size the pick summary shows. Its fields share their JSON names with
 // the matcher's resume record, which carries them on. The stored target is
 // the one every file selection for the pick uses. Private is not part of
@@ -41,16 +41,17 @@ var (
 // named the release, so the pick is looked for by a season search again. A
 // search for the one episode may never list it.
 type Pick struct {
-	Version int    `json:"v"`
-	Source  string `json:"source"`
-	Release string `json:"release"`
-	Content string `json:"content,omitempty"`
-	Target  string `json:"target,omitempty"`
-	Name    string `json:"name,omitempty"`
-	Size    int64  `json:"size,omitempty"`
-	Private bool   `json:"private,omitempty"`
-	Episode string `json:"episode,omitempty"` // the release was offered for (Story.id)
-	Season  bool   `json:"season,omitempty"`
+	Version  int    `json:"v"`
+	Protocol string `json:"protocol,omitempty"` // UsenetProtocol for an NZB, empty for a torrent
+	Source   string `json:"source"`
+	Release  string `json:"release"`
+	Content  string `json:"content,omitempty"`
+	Target   string `json:"target,omitempty"`
+	Name     string `json:"name,omitempty"`
+	Size     int64  `json:"size,omitempty"`
+	Private  bool   `json:"private,omitempty"`
+	Episode  string `json:"episode,omitempty"` // the release was offered for (Story.id)
+	Season   bool   `json:"season,omitempty"`
 	// Language, Audio and Posted are what the source says of a release beside its
 	// name, for a job that ranks it without its source: a season's, and one that is
 	// offered it (Job.Fed). Language is that of the source's releases
@@ -92,15 +93,16 @@ func (p Pick) usable() bool {
 // key is the pick's target key; false when the identity is incomplete.
 func (p Pick) key() (string, bool) {
 	k, ok := TargetKey(p.Target)
-	return k, ok && p.Version == 1 && p.Source != "" && p.Release != "" && validHash(p.Content)
+	content := p.Protocol == "" && validHash(p.Content) || p.Protocol == UsenetProtocol && p.Content == ""
+	return k, ok && p.Version == 1 && p.Source != "" && p.Release != "" && content
 }
 
 // Same reports whether two picks name the same release: both usable, the
-// same source, release ID and content, and the same file target key.
+// same protocol, source, release ID and content, and the same file target key.
 func (p Pick) Same(o Pick) bool {
 	a, okA := p.key()
 	b, okB := o.key()
-	return okA && okB && p.Source == o.Source && p.Release == o.Release && p.Content == o.Content && a == b
+	return okA && okB && p.Protocol == o.Protocol && p.Source == o.Source && p.Release == o.Release && p.Content == o.Content && a == b
 }
 
 // SamePick is Same on two encoded resume records.
@@ -223,7 +225,8 @@ type PickSummary struct {
 	Outcome    string
 	Name       string
 	Size       int64
-	NameHidden bool // Name is HiddenName (ShownName)
+	NameHidden bool   // Name is HiddenName (ShownName)
+	Protocol   string // UsenetProtocol for an NZB, empty for a torrent
 	// SelectionStop is why the file selection of a failed pick's add
 	// stopped; empty for any other end.
 	SelectionStop string
@@ -237,7 +240,7 @@ func pickSummary(j *Job, revision int64) *PickSummary {
 		return nil
 	}
 	p, _ := ParsePick(j.ResumeRelease)
-	out := &PickSummary{Size: p.Size, Outcome: string(j.Outcome)}
+	out := &PickSummary{Protocol: p.Protocol, Size: p.Size, Outcome: string(j.Outcome)}
 	if p.Name == "" {
 		p.Name = HiddenName
 	}
@@ -260,10 +263,11 @@ func pickSummary(j *Job, revision int64) *PickSummary {
 // outcome (pickFailure). A job that failed with any other note ran out of
 // sends (its adds, the send cap or the spent-send rule).
 var pickFailures = map[string]string{
-	"refused": "refused", "failed": "failed", "not-arrived": "not-arrived", "no-account": "no-account", attemptGone: attemptGone, WrongFile: WrongFile,
+	"refused": "refused", "failed": "failed", "not-arrived": "not-arrived", "no-account": "no-account", attemptGone: attemptGone,
 	// Repeated misses, once they spend.
 	unconfirmedMiss: "not-arrived", unselectedMiss: attemptFailed,
 	attemptStalled: attemptStalled,
+	NZBRefused:     NZBRefused, NZBIncomplete: NZBIncomplete, NZBWrongFile: NZBWrongFile, NZBNotMedia: NZBNotMedia, NZBUnclear: NZBUnclear,
 }
 
 // pickFailure is why the failed pick p of job j ended: one of pickFailures'
@@ -340,7 +344,7 @@ func (s Service) Pick(ctx context.Context, p Principal, key core.RatingKey, toke
 		if EpisodeOf(episode).Other(now) {
 			return ErrChoiceStale
 		}
-		pick := Pick{Version: 1, Source: choice.Source, Release: choice.Release, Content: choice.Content, Target: choice.Target, Name: row.Name, Size: row.Size, Private: choice.Private, Episode: episode, Season: choice.Season}
+		pick := Pick{Version: 1, Protocol: choice.Protocol, Source: choice.Source, Release: choice.Release, Content: choice.Content, Target: choice.Target, Name: row.Name, Size: row.Size, Private: choice.Private, Episode: episode, Season: choice.Season}
 		if !pick.usable() {
 			return ErrChoiceStale
 		}

@@ -326,18 +326,25 @@ link, a credential, a hash or control characters reads `Release name
 hidden`, and then `release` also has `nameHidden: true` (so a client need
 not match the text). `places` is a list of objects such as `{"service":"Real-Debrid"}`,
 one for each service with a present copy covering the file, and
-`confirmedAt` is the latest time an account read saw such a copy. A title
+`confirmedAt` is the latest time an account read saw such a copy. The place
+of a Usenet copy is `Usenet`: nothing is on an account, the server has the
+NZB, and `confirmedAt` is when all articles of the file were last found. It
+counts for the Usenet providers it was checked on: when they change, the
+title is no longer `ready`. A title
 whose job is active has `batch`; `batches` gives the `total`, `finished`
 and `adds` of each batch on the page, on both lists. `nextAt` is when a
 timed wait runs again; a wait that only new evidence or a Search ends has
 none, and neither has "no release found" or "adds off". A title whose
 latest job for its current release is a pick (see Picking a release) has
-`pick` with `status` (`queued`, `waiting`, `pending` or `failed`), `name`
+`pick` with `status` (`queued`, `waiting`, `pending` or `failed`), `protocol`
+(`usenet` for an NZB, absent for a torrent), `name`
 (passed through the same rule as `release`, with `nameHidden: true` when
 it is hidden), `size` when known, and
 `outcome`: for a failed pick why it failed (`refused`, `failed`,
-`not-arrived`, `no-account`, `gone`, `stalled`, `wrong-file` (the release has
-the file the title was marked `renumbered` with) or `sends-spent`), otherwise
+`not-arrived`, `no-account`, `gone`, `stalled`, `sends-spent`, `no-nzb`,
+`articles-missing`, `wrong-file` (the release has the file the title was marked
+`renumbered` with, or a Usenet release does not have the title's file),
+`not-media` or `unclear`), otherwise
 the job's outcome, for example `adds-off`. A title can be `ready` and have
 a `pick` while a replacement is being added. A title whose kept copy did
 not open at Play has
@@ -356,7 +363,7 @@ covers the file, once, never a copy marked gone: one that is there before one
 that is `pending`, and that before a failed one, with `account` (the
 configured provider ID), `name` when the owner named the account, `service`,
 `origin` (`matched`, `added` or `served`), `status` (`present`, `cached`,
-`pending` or `failed`) and `seenAt`. A title
+`pending` or `failed`) and `seenAt`. A Usenet copy is on no account and has no `account`. A title
 whose job is active also gets `job` with `status`, `outcome`, `reason`,
 `tried`, `adds`, `coverage`, `selectionStop`, `waitingSince` and
 `updatedAt`, where known. A job whose title's number is another episode's now,
@@ -382,8 +389,9 @@ is nothing to tell:
   `kept` (`reason` says why, `owner` for a person), `stopped`
   (`result: "still-kept"` while something else keeps the title),
   `searched`, `add-started`, `add-ended`, `tied` (bound to a copy that was
-  already there; `reason` says by what, `match` or
-  `pick`), `picked`, `pick-cleared`, `switched-on` and `switched-off` (the
+  already there, or to an NZB; `reason` says by what, `match` or
+  `pick`; `result: "unproven"` when a Usenet provider denies articles of it that it
+  may well have, so that not all of them could be proven), `picked`, `pick-cleared`, `switched-on` and `switched-off` (the
   episode by itself, in a kept show), `show-changed` (of a show: what of it is
   kept, or how; `result: "narrowed"` when a part was taken away),
   `season-searched` (of a show: Ether searched the `season` by itself; `result`
@@ -434,7 +442,15 @@ The `result` of an add, in both lists:
 | `no-account` | cannot be looked up: its account is no longer configured |
 | `left-on-account` | was still open, or arrived, when nothing waited for it any more: what came of it stays on the account |
 | `gone` | was not made: the picked release is no longer found |
-| `wrong-file` | was not made: the title is marked `renumbered`, and the picked release has the file it was marked with, or is on no account with another one |
+| `no-nzb` | of a Usenet release: the indexer would not hand over the NZB |
+| `articles-missing` | of a Usenet release: articles of the title's file are gone |
+| `wrong-file` | was not made: the title is marked `renumbered`, and the picked release has the file it was marked with, or is on no account with another one. Of a Usenet release: the NZB does not have the title's file |
+| `not-media` | of a Usenet release: it is encrypted, a disc, or has no video |
+| `unclear` | of a Usenet release: its download was cut short. The indexer may have counted it, so it is not made again |
+
+A Usenet release is added to no account, so it has no `add-started`: one that
+could be used is `tied`, one that could not ends with one of the last five
+results, `service` `Usenet` and no `account`.
 
 The `result` of a search:
 
@@ -445,7 +461,7 @@ The `result` of a search:
 | `not-sent` | chose a release, and its add never left the server |
 | `no-release` | found nothing that fits |
 | `exhausted` | found releases, and none could be added |
-| `adds-off`, `awaiting-add`, `downloading`, `waiting`, `waited-too-long`, `account-unreadable`, `health-unverified` | left the title's job waiting: this is its `reason`, or else its `outcome` |
+| `adds-off`, `awaiting-add`, `downloading`, `waiting`, `waited-too-long`, `account-unreadable`, `selection-stopped` | left the title's job waiting: this is its `reason`, or else its `outcome` |
 
 `search` is there once a search was recorded: the last one's `at`, `found`
 and `result`.
@@ -734,19 +750,20 @@ Keep's own source refusals the search met, as on a job. `heldIncomplete`
 is true unless every active debrid account was read completely by a
 listing that can prove a release is not there; accounts without a listing
 (Premiumize, Debridge) and presence-only or rolling listings (TorBox,
-Torrin, Debrid-Link, Offcloud) leave it true. `nonTorrents` counts other protocols left out, which Keep cannot
-keep yet. `omitted` counts releases left off the list: at most 128
+Torrin, Debrid-Link, Offcloud) leave it true. `nonTorrents` counts the releases of other protocols left out while Keep
+takes torrents only, and is 0 once Usenet releases are listed. `omitted` counts releases left off the list: at most 128
 eligible and 64 ruled-out releases are kept, within a size limit.
 
 `eligible` lists the releases Keep would take, best first, and `ruledOut`
-the rest, in the order the release console uses. Each has `rank`, `name`,
-`source`, `origin` when known, `size`, `publishedAt` when known,
+the rest, in the order the release console uses. Each has `rank`, `protocol`
+(`usenet` for an NZB, absent for a torrent), `name`, `source`, `origin` when known, `size`, `publishedAt` when known,
 `quality` (`height`, `source`, `videoCodec`, `hdr10`, `dolbyVision`,
 `audioCodec`, `atmos`, `channels`, `edition`, `group`, `languages`) and
 `held`: `held` (finished on an account), `pending` (on an account, not
 finished, including waiting for a file selection), `none` (`heldIncomplete`
 is false and no account has it) or `unknown` (`heldIncomplete` is true
-and no account shows it, or the release has no info hash).
+and no account shows it, or the release has no info hash). A Usenet release
+is `held` when the server has its NZB and `none` when it has not.
 `current` is true for the release the title is bound to. Names, sources
 and origins that could carry a link, a credential, a hash or control
 characters read `Release name hidden`; a row whose `name` is hidden has

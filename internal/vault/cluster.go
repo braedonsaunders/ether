@@ -31,6 +31,7 @@ var (
 	_ PageLister     = (*clusteredStore)(nil)
 	_ RejectedForget = (*clusteredStore)(nil)
 	_ HealthReset    = (*clusteredStore)(nil)
+	_ Membership     = (*clusteredStore)(nil)
 )
 
 func WithCluster(ctx context.Context, local ReplicaStore, node clusterbus.Node, peer FramePeer, log *slog.Logger) (Store, func()) {
@@ -375,6 +376,13 @@ func (s *clusteredStore) SetTracks(ctx context.Context, key Key, season, episode
 func (s *clusteredStore) KeysFor(ctx context.Context, releases []core.Release) (map[string]Key, error) {
 	if ar, ok := s.ReplicaStore.(AliasResolver); ok {
 		return ar.KeysFor(ctx, releases)
+	}
+	return nil, ErrNotImplemented
+}
+
+func (s *clusteredStore) Kept(ctx context.Context, releases []core.Release) ([]bool, error) {
+	if m, ok := s.ReplicaStore.(Membership); ok {
+		return m.Kept(ctx, releases)
 	}
 	return nil, ErrNotImplemented
 }

@@ -452,6 +452,9 @@ func (a *App) keptService() *keep.Service {
 	if a.debrid != nil {
 		s.Configured = a.keepConfigured
 		store := a.keepRunner.Store
+		if m, ok := a.vault.(vault.Membership); ok {
+			s.SavedNZBs = m.Kept
+		}
 		s.HeldOn = func(ctx context.Context) (map[string][]keep.Place, bool) {
 			on, proven := a.debrid.KeepHeldOn(ctx, store.DatabaseTime)
 			out := make(map[string][]keep.Place, len(on))
