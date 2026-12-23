@@ -543,7 +543,8 @@ type Service struct {
 
 	cfgMu                sync.RWMutex
 	rcfg                 config.Resolver
-	quality              config.Quality
+	quality              config.Quality // without what matters for kept titles only (withoutUpgrades)
+	keepUpgrades         map[string]*core.ProfileUpgrade
 	catalogLang          string // catalogue metadata language ("en-US"): the server's language
 	debridCachedOnly     bool
 	debridOrder          map[string]int // provider id to its place in the debrid config
@@ -852,7 +853,7 @@ func (s *Service) UpdateConfig(cfg config.Config) {
 	key := sourcesKey(cfg)
 	s.cfgMu.Lock()
 	s.rcfg = cfg.Resolver
-	s.quality = cfg.Quality
+	s.quality, s.keepUpgrades = withoutUpgrades(cfg.Quality)
 	s.catalogLang = cfg.Catalog.Language
 	s.debridCachedOnly = cfg.Debrid.CachedOnly
 	s.debridOrder = make(map[string]int, len(cfg.Debrid.Providers))

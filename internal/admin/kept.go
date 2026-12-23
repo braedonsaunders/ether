@@ -622,6 +622,15 @@ func (h *Handler) keptPage(r *http.Request, p keep.Principal, page keep.Page, de
 			if m, ok := media[keep.MediaKey{KeepID: k.ID, TitleKey: row.TitleKey}]; ok {
 				title["media"] = keptMedia(m, one)
 			}
+			if one {
+				if target, ok := h.deps.Kept.UpgradeTarget(r.Context(), k.Keep, row); ok {
+					upgrade := map[string]any{"state": target.State}
+					if target.Why != "" {
+						upgrade["why"] = target.Why
+					}
+					title["upgrade"] = upgrade
+				}
+			}
 			titles = append(titles, title)
 		}
 		entry["titles"] = titles

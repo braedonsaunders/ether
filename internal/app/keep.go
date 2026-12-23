@@ -453,7 +453,7 @@ func (a *App) keptService() *keep.Service {
 	}
 	s := &keep.Service{Store: a.keepRunner.Store, Enabled: a.keepOn, Titles: a.catalog.TitleNames, HomeWaits: a.homeWaits, ProfileFor: a.keepProfile,
 		Compare: a.compareKept, CatalogTitle: a.catalog.Get, StoredTitle: a.catalog.CachedTitle, Review: a.resolver.ReviewForKeep, Work: a.workers.Enter,
-		Season: a.resolver.KeepSeason, EpisodeNumbers: a.episodeNumbers, ReviewSeason: a.resolver.ReviewSeasonForKeep}
+		Season: a.resolver.KeepSeason, EpisodeNumbers: a.episodeNumbers, ReviewSeason: a.resolver.ReviewSeasonForKeep, Target: a.resolver.KeepTargetFor}
 	s.Episodes, s.ListNeeds, s.ReadSource, s.ViewerOf = a.catalog.StoredEpisodeList, a.keptListNeeds, a.readStoredList, keptListViewer
 	roles := a.administrators()
 	s.MayTarget = func(ctx context.Context, viewer int64, change bool) bool {

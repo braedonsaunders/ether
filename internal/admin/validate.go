@@ -698,6 +698,20 @@ func (v *validator) checkQuality(cfg config.Config) {
 				v.add(f+".pluginScores", "%s is not a plugin ranking step", id)
 			}
 		}
+		if u := p.Upgrade; u != nil {
+			// A target that is none of the profile's qualities is reported where
+			// it matters (core.KeepWhyUnknownTarget), so that the quality order
+			// can be changed first.
+			if len(u.UntilQuality) > 200 {
+				v.add(f+".upgrade.untilQuality", "must be at most 200 characters")
+			}
+			if u.UntilScore != nil && (*u.UntilScore < -1e9 || *u.UntilScore > 1e9) {
+				v.add(f+".upgrade.untilScore", "must be between -1000000000 and 1000000000")
+			}
+			if u.MinScoreGain != nil && (*u.MinScoreGain < 0 || *u.MinScoreGain > 1e9) {
+				v.add(f+".upgrade.minScoreGain", "must be between 0 and 1000000000")
+			}
+		}
 		if p.MinHeight < 0 || p.MaxHeight < 0 || (p.MaxHeight > 0 && p.MinHeight > p.MaxHeight) {
 			v.add(f+".minHeight", "must be <= maxHeight")
 		}

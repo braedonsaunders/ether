@@ -730,3 +730,40 @@ func TestKeptFailedPickReason(t *testing.T) {
 		}
 	}
 }
+
+// The read of one title says where its copy is with its profile's target; a
+// list does not, and a title without a copy has nothing to say it of.
+func TestKeptUpgradeTarget(t *testing.T) {
+	f := newKeptFixture(t)
+	upgrade := func(path string) any {
+		t.Helper()
+		keeps := f.call(f.read, "GET", path, 200)["keeps"].([]any)
+		return keeps[0].(map[string]any)["titles"].([]any)[0].(map[string]any)["upgrade"]
+	}
+	if got := upgrade("/" + f.film.String()); got != nil {
+		t.Fatalf("without a judge %v", got)
+	}
+	var asked core.KeepCopy
+	answer := core.KeepTarget{State: core.KeepTargetBelow, Why: core.KeepWhyQuality}
+	f.svc.StoredTitle = func(_ context.Context, k core.RatingKey) (*core.Title, error) { return &core.Title{Key: k}, nil }
+	f.svc.Target = func(title *core.Title, _ string, c core.KeepCopy) (core.KeepTarget, error) {
+		if title.Key != f.film {
+			t.Errorf("asked about %s", title.Key)
+		}
+		asked = c
+		return answer, nil
+	}
+	if got := upgrade("/" + f.film.String()); fmt.Sprint(got) != "map[state:below why:quality]" || asked.Name != "Film.2021.1080p" {
+		t.Fatalf("%v, asked %+v", got, asked)
+	}
+	answer = core.KeepTarget{State: core.KeepTargetReached}
+	if got := upgrade("/" + f.film.String()); fmt.Sprint(got) != "map[state:reached]" {
+		t.Fatal(got)
+	}
+	if got := upgrade("/" + f.waiting.String()); got != nil {
+		t.Fatalf("a title without a copy %v", got)
+	}
+	if got := upgrade(""); got != nil {
+		t.Fatalf("the list has %v", got)
+	}
+}

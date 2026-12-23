@@ -56,8 +56,9 @@ type QualityImport struct {
 }
 
 // ImportQualityProfile translates native TRaSH quality groups into exact
-// source/resolution gates. Download upgrade/cutoff fields have no streaming
-// equivalent; source ordering and minimum format score do. An enabled quality
+// source/resolution gates. Its upgrade and cutoff settings are for the titles
+// that are kept; a cutoff that is none of its qualities is reported. An enabled
+// quality
 // Ether cannot match (Raw-HD, SDTV) is skipped and reported, unless nothing
 // playable would remain.
 func ImportQualityProfile(data []byte) (QualityImport, error) {
@@ -65,11 +66,11 @@ func ImportQualityProfile(data []byte) (QualityImport, error) {
 		Name                   string            `json:"name"`
 		TrashID                string            `json:"trash_id"`
 		ScoreSet               string            `json:"trash_score_set"`
-		UpgradeAllowed         bool              `json:"upgradeAllowed"`
+		UpgradeAllowed         *bool             `json:"upgradeAllowed"`
 		Cutoff                 json.RawMessage   `json:"cutoff"`
 		MinFormatScore         int               `json:"minFormatScore"`
-		CutoffFormatScore      int               `json:"cutoffFormatScore"`
-		MinUpgradeFormatScore  int               `json:"minUpgradeFormatScore"`
+		CutoffFormatScore      *int              `json:"cutoffFormatScore"`
+		MinUpgradeFormatScore  *int              `json:"minUpgradeFormatScore"`
 		Language               json.RawMessage   `json:"language"`
 		TrashQualityDefinition json.RawMessage   `json:"trash_quality_definition"`
 		Items                  []json.RawMessage `json:"items"`
@@ -120,6 +121,7 @@ func ImportQualityProfile(data []byte) (QualityImport, error) {
 		MinCustomFormatScore: &native.MinFormatScore,
 		CustomFormatScores:   core.StreamingFormatScores(),
 	}
+	cutoff, until := importedCutoff(native.Cutoff), ""
 	seenQuality := map[string]bool{}
 	skipped := map[string]bool{}
 	add := func(name string) string {
@@ -194,6 +196,9 @@ func ImportQualityProfile(data []byte) (QualityImport, error) {
 			}
 		}
 		if len(order) > 0 {
+			if until == "" && cutoff != "" && (strings.TrimSpace(item.Name) == cutoff || slices.Contains(names, cutoff)) {
+				until = order[0]
+			}
 			p.QualityOrder = append(p.QualityOrder, core.QualityItem{Name: strings.TrimSpace(item.Name), Qualities: order})
 		}
 	}
@@ -211,8 +216,16 @@ func ImportQualityProfile(data []byte) (QualityImport, error) {
 	if len(imp.Skipped) > 0 {
 		imp.Warnings = append(imp.Warnings, skippedQualitiesWarning(imp.Skipped))
 	}
-	if native.UpgradeAllowed || len(bytes.TrimSpace(native.Cutoff)) > 0 || native.CutoffFormatScore != 0 || native.MinUpgradeFormatScore != 0 {
-		imp.Warnings = append(imp.Warnings, "Upgrade and cutoff settings are left out: Ether picks the best release each time a title plays, so there is nothing to upgrade.")
+	upgrade := core.ProfileUpgrade{Allowed: native.UpgradeAllowed, UntilQuality: until, UntilScore: native.CutoffFormatScore, MinScoreGain: native.MinUpgradeFormatScore}
+	if cutoff != "" && until == "" {
+		// Kept as it came: without it the best quality would be the target.
+		upgrade.UntilQuality = cutoff
+		if upgrade.On() {
+			imp.Warnings = append(imp.Warnings, fmt.Sprintf("Upgrades stop at %s, which is none of the qualities this profile takes in Ether. Titles kept with this profile are not upgraded.", cutoff))
+		}
+	}
+	if upgrade != (core.ProfileUpgrade{}) {
+		p.Upgrade = upgrade.Clone()
 	}
 	var language string
 	if json.Unmarshal(native.Language, &language) == nil {
@@ -232,6 +245,16 @@ func ImportQualityProfile(data []byte) (QualityImport, error) {
 	}
 	imp.Profile = p
 	return imp, nil
+}
+
+// importedCutoff is the name of the quality or group a profile's cutoff names,
+// or whatever else is there, as it is written.
+func importedCutoff(raw json.RawMessage) string {
+	var name string
+	if raw = bytes.TrimSpace(raw); len(raw) == 0 || json.Unmarshal(raw, &name) == nil {
+		return strings.TrimSpace(name) // null is no name
+	}
+	return string(raw)
 }
 
 // qualityEntryError identifies the bad entry using the order in the guide.

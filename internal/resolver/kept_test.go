@@ -486,6 +486,14 @@ func keptRows() []keptRow {
 		{name: "hand pick below cutoff", setup: func(s *keptSetup) { belowCutoff(s); s.boundBy = keep.BoundByPick }, hit: true},
 
 		{name: "automatic below cutoff", setup: belowCutoff, fell: "cutoff"},
+		{name: "automatic below cutoff, upgrades off", setup: func(s *keptSetup) {
+			belowCutoff(s)
+			s.cfg = func(c *config.Config) {
+				for i := range c.Quality.Profiles {
+					c.Quality.Profiles[i].Upgrade = upgradeSettings()
+				}
+			}
+		}, fell: "cutoff"},
 		{name: "hand pick the device cannot play", setup: func(s *keptSetup) {
 			s.name = "The.Signal.1999.1080p.WEB-DL.DDP5.1.x265-TOP"
 			s.path = s.name + ".mkv"

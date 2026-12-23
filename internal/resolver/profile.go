@@ -566,6 +566,7 @@ func decideProfile(q config.Quality, caps core.ClientCaps, user *core.User, targ
 	}
 	caps, eff := applyClientRules(q, caps, user, target)
 	prof := eff.choice.profile
+	prof.Upgrade = nil // for kept titles only (withoutUpgrades)
 	// Deep-copy slices so callers cannot mutate config.
 	prof.PreferredLanguages = append([]string(nil), prof.PreferredLanguages...)
 	prof.AllowedQualities = append([]string(nil), prof.AllowedQualities...)

@@ -1121,8 +1121,9 @@ add before saving:
   TRaSH score set: **Added** formats join the profile's **Custom formats**,
   **Already saved** ones are reused unchanged, and any Ether can't evaluate
   (indexer flags, for example) are listed but left out;
-- what doesn't carry over. Upgrade and cutoff settings don't apply, because
-  Ether picks the best release each time something plays. Qualities with no
+- what doesn't carry over. Upgrade and cutoff settings are imported, but only
+  count for titles you keep, because Ether picks the best release each time
+  something plays. Qualities with no
   streaming equivalent, such as Raw-HD or SDTV, are skipped. Radarr's
   "Original" language rule isn't a hard filter in Ether.
 

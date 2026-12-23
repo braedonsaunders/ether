@@ -277,7 +277,21 @@ kept file; then `measured` is true, though `source` is still the name's. The
 read of one title also has `videoCodec`, `audioCodec`, `channels` (such as
 `5.1`), `atmos` (the name's word), `bitrate` in bits a second,
 `audioLanguages` and `subtitleLanguages` as codes (`en`, `pt-br`), where
-known. A hidden release name says nothing here. `pinned` is
+known. A hidden release name says nothing here. The read of one title also has
+`upgrade` for a title with a copy: `state` says where the copy is with what the
+title's quality profile upgrades to, judged by the release name as `release`
+shows it. `reached`: nothing better is wanted, except a repair of the same
+release by its own group. `below`: something better is, with `why` `quality` or
+`score`. `none`: the profile has neither a quality order nor a maximum height,
+so a higher resolution is always better. `off`: the profile upgrades nothing.
+`unknown`: it cannot be said, with `why` `unknown-copy` (the name does not say
+the quality, or is hidden), `unknown-target` (the profile names a quality to
+stop at that is none of its own, or none its maximum height lets in) or
+`unknown-profile` (the profile is gone). Show `below` as "better wanted", and
+`unknown-target` as something to correct in the profile. `upgrade` says nothing
+about whether anything looks for a better release, and a pin or a hand pick does
+not change it. It is left out when the title is not stored. The lists do not have
+it. `pinned` is
 true when the title has a strict pin; a fallback pin does not count.
 `working` is true while its job is queued or running. `found` is true while
 the job waits after its add of a found release did not reach an account,

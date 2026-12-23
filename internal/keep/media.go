@@ -94,6 +94,23 @@ func (s Service) Media(ctx context.Context, keeps []Entry, names map[core.Rating
 	return out
 }
 
+// UpgradeTarget is where a title's bound copy is with what its profile upgrades
+// to; false when that cannot be said now. It asks no provider.
+func (s Service) UpgradeTarget(ctx context.Context, k Keep, row TitleRow) (core.KeepTarget, bool) {
+	if s.Target == nil || s.StoredTitle == nil || row.HoldID == 0 {
+		return core.KeepTarget{}, false
+	}
+	if _, hidden := ShownName(row.Hold.Name); hidden {
+		return core.KeepTarget{State: core.KeepTargetUnknown, Why: core.KeepWhyUnknownCopy}, true
+	}
+	t, err := s.StoredTitle(ctx, row.TitleKey)
+	if err != nil || t == nil {
+		return core.KeepTarget{}, false
+	}
+	target, err := s.Target(t, k.Profile, core.KeepCopy{Name: row.Hold.Name, Size: row.FileSize})
+	return target, err == nil
+}
+
 func namedMedia(name string) Media {
 	name, hidden := ShownName(name)
 	if hidden {

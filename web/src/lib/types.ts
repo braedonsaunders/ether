@@ -918,6 +918,17 @@ export interface QualityProfile {
   customFormatScores?: Record<string, number> | null;
   /** Releases whose custom formats score lower aren't played; null sets none. */
   minCustomFormatScore?: number | null;
+  /** When a kept title's copy is replaced by a better one; playing ignores it. */
+  upgrade?: ProfileUpgrade | null;
+}
+
+/** What is absent has a default; false and 0 count as they are. */
+export interface ProfileUpgrade {
+  allowed?: boolean;
+  /** One of qualityOrder's qualities, for its whole item. */
+  untilQuality?: string;
+  untilScore?: number;
+  minScoreGain?: number;
 }
 
 /** One entry of a quality order: a quality, or a named group ranking equally. */
