@@ -13,17 +13,20 @@ import (
 const listsATurn = 64
 
 // listsTurn does what is to be done for the lists that keep titles, piece by piece.
-// woken is closed by a wake since the turn began: what a person did comes first.
+// woken is closed by a wake since the turn began: what a person did comes first, but
+// for one piece, so that lists have their turn however often somebody does something.
 // A piece that failed is put off and only told of. It returns how much it did and
 // how long until there is more, zero for a change.
 func (w worker) listsTurn(ctx context.Context, woken <-chan struct{}) (progress int, wait time.Duration, err error) {
 	if w.lists == nil {
 		return 0, 0, nil
 	}
-	for range listsATurn {
+	for i := range listsATurn {
 		select {
 		case <-woken:
-			return progress, time.Millisecond, nil
+			if i > 0 {
+				return progress, time.Millisecond, nil
+			}
 		default:
 		}
 		w.seams.note("lists")

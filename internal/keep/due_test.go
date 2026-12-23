@@ -624,10 +624,17 @@ func testDuePlans(t *testing.T, backlog bool) {
 	must(db.ExecContext(ctx, "ANALYZE keep_bindings"))
 	must(db.ExecContext(ctx, "ANALYZE keep_dispatches"))
 	order := " ORDER BY id" + store.ForUpdate(store.DialectOf(db))
+	// Both indexes of the jobs that are due at some time have the same few rows
+	// while hardly any is: then either one serves.
+	byRank, timed := "keep_jobs_rank", "keep_jobs_due_at"
+	if pg && !backlog {
+		byRank, timed = byRank+"|"+timed, timed+"|"+byRank
+	}
 	plans := []planRow{
 		{"due page, first", "keep_jobs_due_at", dueFirstSQL("") + limit(64), []any{1 << 40}},
 		{"due jobs", "keep_jobs_due_at", dueJobsSQL + limit(64), nil},
-		{"due page of a rank, first", "keep_jobs_rank", dueFirstSQL(rankPeople) + limit(64), []any{1 << 40}},
+		{"due for people", byRank, duePeopleSQL + limit(65), nil},
+		{"due page of a rank, first", byRank, dueFirstSQL(rankPeople) + limit(64), []any{1 << 40}},
 		{"wait providers", "keep_jobs_wait_account", nextWaitingProvider, []any{""}},
 		{"reset account", "keep_jobs_wait_account", resetWaitsSQL, []any{nowMS, "p", "user"}},
 		{"who waits for an account", "keep_jobs_wait_account", waitForAccountSQL + order, nil},
@@ -660,12 +667,12 @@ func testDuePlans(t *testing.T, backlog bool) {
 		{"requeue locked", "PRIMARY KEY|keep_jobs_pkey", requeueSQL + " IN (?,?)", []any{nowMS, parked[1].ID, parked[2].ID}},
 		// The adds-off parks come from the due index (the timed waits),
 		// never from the history; the wake changes the locked IDs only.
-		{"lock adds-off parks", "keep_jobs_due_at", addsOffSQL(store.DialectOf(db)) + order, []any{nowMS}},
+		{"lock adds-off parks", timed, addsOffSQL(store.DialectOf(db)) + order, []any{nowMS}},
 		{"wake locked", "PRIMARY KEY|keep_jobs_pkey", wakeAddsOffSQL + " IN (?,?)", []any{nowMS, parked[1].ID, parked[2].ID}},
 	}
 	if pg {
 		plans = append(plans, planRow{"due page, next", "keep_jobs_due_at", dueNextSQL("") + limit(64), []any{0, 5, 1 << 40}},
-			planRow{"due page of a rank, next", "keep_jobs_rank", dueNextSQL(rankLists) + limit(64), []any{0, 5, 1 << 40}})
+			planRow{"due page of a rank, next", byRank, dueNextSQL(rankLists) + limit(64), []any{0, 5, 1 << 40}})
 	} else {
 		plans = append(plans, planRow{"due page, same deadline", "keep_jobs_due_at", dueSameSQL("") + limit(64), []any{0, 5, 1 << 40}},
 			planRow{"due page, later deadlines", "keep_jobs_due_at", dueLaterSQL("") + limit(64), []any{0, 1 << 40}},

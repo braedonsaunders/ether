@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math"
 	"slices"
 	"strconv"
 	"strings"
@@ -359,22 +358,31 @@ func (s *Store) addJob(ctx context.Context, j Job) (Job, error) {
 		if err != nil {
 			return err
 		}
-		out, err = scanJob(tx.QueryRowContext(ctx, `INSERT INTO keep_jobs(keep_id,title_key,keep_revision,binding_revision,batch,kind,status,outcome,reason,adds,tried,attempts,retry_at,owner_node,lease_until,resume_release,wait_until,waiting_since,park,coverage,due_at,revision,created_at,updated_at,wait_provider_id,wait_account_fp,flag_at,selection_stop)
-VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,?,?,?,?,NULLIF(CAST(? AS BIGINT),0),?) RETURNING `+jobColumns,
+		lists, err := s.WithTx(tx).ListOnly(ctx, k.ID)
+		if err != nil {
+			return err
+		}
+		rank, value := ``, ``
+		behind := lists // else it has the column's default, if that is there yet
+		if j.Kind == JobPutBack {
+			if behind, err = s.WithTx(tx).applied(ctx, "keep", listStep); err != nil {
+				return err
+			}
+		}
+		if behind {
+			rank, value = `,rank`, `,1`
+		}
+		out, err = scanJob(tx.QueryRowContext(ctx, `INSERT INTO keep_jobs(keep_id,title_key,keep_revision,binding_revision,batch,kind,status,outcome,reason,adds,tried,attempts,retry_at,owner_node,lease_until,resume_release,wait_until,waiting_since,park,coverage,due_at,revision,created_at,updated_at,wait_provider_id,wait_account_fp,flag_at,selection_stop`+rank+`)
+VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,?,?,?,?,NULLIF(CAST(? AS BIGINT),0),?`+value+`) RETURNING `+jobColumns,
 			j.KeepID, j.TitleKey, k.Revision, revision, j.Batch, j.Kind, j.Status, j.Outcome, j.Reason, j.Adds, j.Tried, string(data), ms(j.RetryAt), j.OwnerNode, ms(j.LeaseUntil), j.ResumeRelease, ms(j.WaitUntil), ms(j.WaitingSince), j.Park, j.Coverage, dueAt(j), now, now, j.WaitProviderID, j.WaitAccountFP, ms(j.FlagAt), j.SelectionStop))
 		if err != nil {
 			return err
 		}
 		created = true
-		st := s.WithTx(tx)
-		if _, err := st.rerank(ctx, `id=?`, out.ID); err != nil {
-			return err
-		}
-		lists, err := st.ListOnly(ctx, k.ID)
 		switch {
-		case err != nil || j.Kind == JobSeason || j.Kind == JobPutBack: // nobody pressed
+		case j.Kind == JobSeason || j.Kind == JobPutBack: // nobody pressed
 		case lists: // nor here, but the episode has a job of its own
-			err = st.seasonTaken(ctx, k.ID, j.TitleKey, at)
+			err = s.WithTx(tx).seasonTaken(ctx, k.ID, j.TitleKey, at)
 		default:
 			err = s.pressed(ctx, tx, k.ID, j.TitleKey, at)
 		}
@@ -600,6 +608,8 @@ func limit(n int) string { return ` LIMIT ` + strconv.Itoa(n) }
 const (
 	rankPeople = `rank=0 AND `
 	rankLists  = `rank=1 AND `
+
+	duePeopleSQL = `SELECT id,due_at FROM keep_jobs WHERE rank=0 AND due_at IS NOT NULL ORDER BY due_at,id`
 )
 
 func dueFirstSQL(rank string) string {
@@ -668,11 +678,12 @@ func (s *Store) DueJobs(ctx context.Context, n int) ([]Job, error) {
 // failing job nor work that becomes due during the pass can monopolize it.
 // Each page closes its rows before visit runs.
 //
-// The jobs of titles people want come first, all of them. Before each job that
-// only lists want those of people that have become due since are visited, each
-// once in a pass: what somebody presses is searched for next, however many
-// titles lists have brought. Until the index for that is built all jobs are of
-// one rank.
+// The jobs of titles people want come first, all that are due, and then those of
+// titles only lists want. Before each of these but the first the pass asks whether a
+// job of a person is due that it has not visited, and ends if so: the next one
+// begins with that. So a press waits for one job of a list at most, and every pass
+// does one of these if one is due. Until the index for that is built all jobs are
+// of one rank.
 func (s *Store) WalkDueJobs(ctx context.Context, pageSize int, visit func(Job) error) (time.Time, error) {
 	if pageSize <= 0 {
 		return time.Time{}, nil
@@ -690,31 +701,58 @@ func (s *Store) WalkDueJobs(ctx context.Context, pageSize int, visit func(Job) e
 	} else if !ok {
 		return now, s.walkDue(ctx, "", now, last, pageSize, visit)
 	}
-	met := map[int64]bool{}
-	people := func(j Job) error {
-		met[j.ID] = true
+	visited := map[int64]bool{} // of people; soon only those that are due still
+	if err := s.walkDue(ctx, rankPeople, now, last, pageSize, func(j Job) error {
+		visited[j.ID] = true
 		return visit(j)
-	}
-	if err := s.walkDue(ctx, rankPeople, now, last, pageSize, people); err != nil {
+	}); err != nil {
 		return now, err
 	}
-	return now, s.walkDue(ctx, rankLists, now, last, pageSize, func(j Job) error {
-		at, err := s.DatabaseTime(ctx)
-		if err != nil {
-			return err
-		}
-		if err := s.walkDue(ctx, rankPeople, at, math.MaxInt64, pageSize, func(j Job) error {
-			if met[j.ID] {
-				return nil
+	errOver := errors.New("a person's job is due")
+	first := true
+	if err := s.walkDue(ctx, rankLists, now, last, pageSize, func(j Job) error {
+		if !first {
+			due, err := s.peopleDue(ctx)
+			if err != nil {
+				return err
 			}
-			return people(j)
-		}); err != nil {
-			return err
+			if len(due) > stuckPeople || slices.ContainsFunc(due, func(id int64) bool { return !visited[id] }) {
+				return errOver
+			}
+			if len(due) < len(visited) {
+				visited = map[int64]bool{}
+				for _, id := range due {
+					visited[id] = true
+				}
+			}
 		}
-		if met[j.ID] { // it became a person's after its page was read
-			return nil
-		}
+		first = false
 		return visit(j)
+	}); err != nil && !errors.Is(err, errOver) {
+		return now, err
+	}
+	return now, nil
+}
+
+// stuckPeople is the most jobs of people that a pass goes past to those of lists
+// although they are due still: such that no claim could take. With more it does one
+// job of a list.
+const stuckPeople = 64
+
+// peopleDue are the first jobs of people that are due now, one more than
+// stuckPeople at most.
+func (s *Store) peopleDue(ctx context.Context) (due []int64, err error) {
+	now, err := s.DatabaseTime(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return due, s.each(ctx, duePeopleSQL+limit(stuckPeople+1), func(rows *sql.Rows) error {
+		var id, at int64
+		err := rows.Scan(&id, &at)
+		if at <= ms(now) {
+			due = append(due, id)
+		}
+		return err
 	})
 }
 

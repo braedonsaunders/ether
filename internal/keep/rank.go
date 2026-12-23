@@ -34,7 +34,8 @@ func NoReleaseWait(listOnly bool, since, now time.Time) time.Duration {
 }
 
 // wantedBySQL is whether a reason of the keep that an expression names, or of a
-// show that keeps it, is one of the kinds.
+// show that keeps it, is one of the kinds. Whether it is a live one does not matter:
+// nothing is done for a title that has none.
 func wantedBySQL(keep, kinds string) string {
 	return `EXISTS(SELECT 1 FROM keep_reasons w WHERE w.keep_id=` + keep + ` AND (w.reason IN (` + kinds + `)
  OR EXISTS(SELECT 1 FROM keep_reasons v WHERE v.keep_id=CASE WHEN w.reason='monitor' THEN CAST(w.source AS BIGINT) END AND v.reason IN (` + kinds + `))))`
@@ -49,7 +50,8 @@ func rankSQL(keep string) string {
 // copy back, which nobody pressed for, is never before what people wait for.
 var jobRankSQL = `CASE WHEN keep_jobs.kind='` + string(JobPutBack) + `' THEN 1 ELSE ` + rankSQL("keep_jobs.keep_id") + ` END`
 
-// ListOnly reports whether only lists want the title of keep id.
+// ListOnly reports whether only lists want the title of keep id. Its rank then is
+// 1, that of every other 0.
 func (s *Store) ListOnly(ctx context.Context, id int64) (bool, error) {
 	if ok, err := s.applied(ctx, "keep", listStep); err != nil || !ok {
 		return false, err
@@ -103,7 +105,7 @@ func (s *Store) rerank(ctx context.Context, where string, args ...any) (up bool,
 // hurrySQL ends the wait for the next search, and with it the count of those
 // before (NoReleaseWait).
 const hurrySQL = `UPDATE keep_jobs SET wait_until=0,waiting_since=0,due_at=retry_at,revision=revision+1,updated_at=?
- WHERE status='waiting' AND park='' AND outcome IN ('no-release','unreleased')`
+ WHERE status='waiting' AND park='' AND outcome='no-release'`
 
 // rerankKeep is rerank after a reason of a keep came or went: for a show, of the
 // episodes it keeps.

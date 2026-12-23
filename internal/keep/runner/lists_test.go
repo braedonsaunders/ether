@@ -84,3 +84,24 @@ func TestListsTurn(t *testing.T) {
 		t.Errorf("sleeps %+v", s)
 	}
 }
+
+// Lists have their turn however often somebody does something: one piece of it when
+// a wake has come already, and more when none has.
+func TestListsTurnBesideWakes(t *testing.T) {
+	h := newHarness(t)
+	profile := func(context.Context, int64, core.RatingKey) (string, error) { return "HD", nil }
+	in := keep.ListReading{Titles: []core.RatingKey{core.MovieKey(1), core.MovieKey(2), core.MovieKey(3)}, Complete: true}
+	svc := keep.Service{Store: h.s, ProfileFor: profile}
+	must(svc.SwitchOnList(t.Context(), keep.Principal{ID: 1, Owner: true}, keep.ListChoice{Source: "a:1"}))
+	w := worker{store: h.s, lists: &keep.Lists{Store: h.s, Profile: profile, Read: func(context.Context, string) (keep.ListReading, error) { return in, nil }}}
+	woken := make(chan struct{})
+	close(woken)
+	for turn, want := range []int{1, 1} {
+		if did, wait, err := w.listsTurn(t.Context(), woken); did != want || wait <= 0 || err != nil {
+			t.Errorf("turn %d: %d pieces, again in %v, %v", turn, did, wait, err)
+		}
+	}
+	if did, wait, err := w.listsTurn(t.Context(), make(chan struct{})); did != 2 || wait != time.Hour || err != nil {
+		t.Errorf("without a wake: %d pieces, again in %v, %v", did, wait, err)
+	}
+}

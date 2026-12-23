@@ -145,42 +145,58 @@ func TestRankFollowsReasons(t *testing.T) {
 	}
 }
 
-// All jobs of people come before those of lists, and one that a person adds in
-// the middle of these is next.
+// All jobs of people come before those of lists. One that becomes due in the middle
+// of these ends the pass, after one job of a list at most, and the next begins with
+// it. A job of a person that no claim can take holds up no list.
 func TestPeopleBeforeLists(t *testing.T) {
 	s, _, clock := newTestStore(t)
 	ctx := t.Context()
 	svc := wishes(s)
 	one := actor(1, "sources.manage")
-	list := func(n int64) int64 {
-		k := must(s.add(ctx, Keep{TitleKey: core.MovieKey(n), Profile: "HD"}, byList, "b"))
-		return k.ID
-	}
 	var lists []int64
 	for n := range int64(70) { // more than a page
-		lists = append(lists, list(100+n))
+		lists = append(lists, must(s.add(ctx, Keep{TitleKey: core.MovieKey(100 + n), Profile: "HD"}, byList, "b")).ID)
 	}
-	first := must(svc.Keep(ctx, one, core.MovieKey(1)))
+	stuck := must(svc.Keep(ctx, one, core.MovieKey(1)))
 	later := must(svc.Keep(ctx, one, core.MovieKey(2)))
 	lj := must(s.Jobs(ctx, later.ID))[0]
 	lj.Status, lj.Outcome, lj.WaitUntil = JobParked, JobWaiting, testEpoch.Add(time.Minute)
 	must(s.UpdateJob(ctx, lj))
-	var got []int64
+	done := func(j Job) {
+		must(s.db.ExecContext(ctx, `UPDATE keep_jobs SET status='done',due_at=NULL WHERE id=?`, j.ID))
+	}
+	pass := func(during func(n int)) (got []int64) {
+		t.Helper()
+		must(s.WalkDueJobs(ctx, 8, func(j Job) error {
+			got = append(got, j.KeepID)
+			if j.KeepID != stuck.ID {
+				done(j)
+			}
+			during(len(got))
+			return nil
+		}))
+		return got
+	}
 	var pressed Keep
-	must(s.WalkDueJobs(ctx, 8, func(j Job) error {
-		got = append(got, j.KeepID)
-		switch len(got) {
-		case 3: // while the second film of the lists is searched for
+	got := pass(func(n int) {
+		if n == 3 { // while the second film of the lists is searched for
 			pressed = must(svc.Keep(ctx, one, core.MovieKey(3)))
 			must(svc.Keep(ctx, one, core.MovieKey(169))) // the last one of the list
 			must(svc.Keep(ctx, one, core.MovieKey(104))) // one of the page that is under way
 			clock.db = clock.db.Add(2 * time.Minute)
 		}
-		return nil // everything stays due
-	}))
-	want := []int64{first.ID, lists[0], lists[1], lists[4], lists[69], pressed.ID, later.ID}
-	want = append(append(want, lists[2:4]...), lists[5:69]...)
-	if !slices.Equal(got, want) {
-		t.Errorf("visited %v\nwant    %v", got, want)
+	})
+	if want := []int64{stuck.ID, lists[0], lists[1]}; !slices.Equal(got, want) {
+		t.Errorf("the first pass %v, want %v", got, want)
+	}
+	// People go on pressing: each pass does one job of a list all the same.
+	n := int64(10)
+	got = pass(func(int) { n++; must(svc.Keep(ctx, one, core.MovieKey(n))) })
+	if want := []int64{lists[4], lists[69], stuck.ID, pressed.ID, later.ID, lists[2]}; !slices.Equal(got, want) {
+		t.Errorf("the second pass %v, want %v", got, want)
+	}
+	pass(func(int) {})
+	if got = pass(func(int) {}); len(got) != 1 || got[0] != stuck.ID {
+		t.Errorf("not all was done: %v", got)
 	}
 }
