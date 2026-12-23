@@ -52,8 +52,7 @@ func (s *Store) seasonProgress(ctx context.Context, show core.RatingKey) (map[in
 	out := map[int]SeasonProgress{}
 	without := map[int64]int{} // the season of each keep that has no copy
 	by := showReason(sh.id)
-	if err := s.each(ctx, `SELECT m.season,k.id,CASE WHEN b.hold_id IS NULL THEN 0 ELSE 1 END,m.airs_at,m.out FROM keep_members m JOIN keep_titles k ON k.title_key=m.title_key AND k.scope='title' AND k.slot=?
- JOIN keep_reasons r ON r.keep_id=k.id AND r.reason=? AND r.source=? JOIN keep_bindings b ON b.keep_id=k.id AND b.title_key=k.title_key WHERE m.show_id=?`, func(rows *sql.Rows) error {
+	if err := s.each(ctx, `SELECT m.season,k.id,CASE WHEN b.hold_id IS NULL THEN 0 ELSE 1 END,m.airs_at,m.out`+ofShowSQL+inShowWhere, func(rows *sql.Rows) error {
 		var n, held, aired int
 		var id, airs int64
 		err := rows.Scan(&n, &id, &held, &airs, &aired)

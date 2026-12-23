@@ -411,9 +411,7 @@ func (s *Store) askMissing(ctx context.Context, sh showRow, at time.Time) error 
 	}
 	by := showReason(sh.id)
 	if _, err := s.db.ExecContext(ctx, `INSERT INTO keep_seasons(show_key,season,look_at,marks)
-SELECT CAST(? AS BIGINT),m.season,CAST(? AS BIGINT),1 FROM keep_members m JOIN keep_titles k ON k.title_key=m.title_key AND k.scope='title' AND k.slot=?
- JOIN keep_reasons r ON r.keep_id=k.id AND r.reason=? AND r.source=? JOIN keep_bindings b ON b.keep_id=k.id AND b.title_key=k.title_key
- WHERE m.show_id=? AND m.season>0 AND NOT `+everHeldSQL+` GROUP BY m.season ORDER BY m.season
+SELECT CAST(? AS BIGINT),m.season,CAST(? AS BIGINT),1`+ofShowSQL+inShowWhere+` AND m.season>0 AND NOT `+everHeldSQL+` GROUP BY m.season ORDER BY m.season
  ON CONFLICT(show_key,season) DO UPDATE SET look_at=excluded.look_at,marks=keep_seasons.marks+1,waits=''`, sh.key, ms(at), sh.slot, by.Reason, by.Source, sh.id); err != nil {
 		return err
 	}

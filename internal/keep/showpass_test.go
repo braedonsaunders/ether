@@ -790,19 +790,21 @@ func TestShowLookPlans(t *testing.T) {
 	}
 }
 
-// The keep of a binding is looked up by its id, also with statistics that were made
-// before anything was kept for a show.
+// What a show keeps is found from its list, and the keep of a binding by its id, also
+// with statistics that were made before anything was kept for a show.
 func TestShowKeepsPlanWithOldStatistics(t *testing.T) {
 	s, db, _ := newTestStore(t)
 	if store.DialectOf(db) != store.SQLite {
 		t.Skip("PostgreSQL keeps its statistics itself")
 	}
 	keptShow(t, s, 1)
+	must(db.ExecContext(t.Context(), `INSERT INTO keep_members(show_id,title_key,season,episode) SELECT id,1,1,1 FROM keep_titles`))
 	must(db.ExecContext(t.Context(), `ANALYZE`))
 	for _, q := range []struct {
 		tables, query string
 		args          []any
 	}{
+		{"m k r b", `SELECT k.id` + ofShowSQL + inShowWhere, []any{AutoSlot, ReasonMonitor, "1", 1}},
 		{"b k", `SELECT b.keep_id` + ofBindingsSQL + ` AND b.title_key IN (?,?)`, []any{AutoSlot, 1, 2}},
 		{"b k", `SELECT b.keep_id` + ofBindingsSQL + ` AND b.story<>'' AND b.story IN (?,?)`, []any{AutoSlot, "tmdb:1", "tmdb:2"}},
 	} {

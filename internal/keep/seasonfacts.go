@@ -118,9 +118,7 @@ func (s *Store) readMissing(ctx context.Context, st *seasonState, show showRow, 
 	}
 	of := map[int64]member{}
 	var ids []int64
-	if err := s.each(ctx, `SELECT k.id,r.created_at,CASE WHEN b.hold_id IS NULL THEN 0 ELSE 1 END,m.title_key,m.external_id,m.episode,m.airs_at,m.dated,m.out FROM keep_members m
- JOIN keep_titles k ON k.title_key=m.title_key AND k.scope='title' AND k.slot=? JOIN keep_reasons r ON r.keep_id=k.id AND r.reason=? AND r.source=?
- JOIN keep_bindings b ON b.keep_id=k.id AND b.title_key=k.title_key WHERE m.show_id=? AND m.season=? ORDER BY m.episode,m.title_key`, func(rows *sql.Rows) error {
+	if err := s.each(ctx, `SELECT k.id,r.created_at,CASE WHEN b.hold_id IS NULL THEN 0 ELSE 1 END,m.title_key,m.external_id,m.episode,m.airs_at,m.dated,m.out`+ofShowSQL+inShowWhere+` AND m.season=? ORDER BY m.episode,m.title_key`, func(rows *sql.Rows) error {
 		var id int64
 		var bound, dated, out int
 		m := member{memberRow: memberRow{season: st.season}}

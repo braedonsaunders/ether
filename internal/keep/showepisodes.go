@@ -152,6 +152,16 @@ func renamed(by core.MetadataSourceID, stored, today map[core.RatingKey]memberRo
 // table it looks up by its id.
 const ofBindingsSQL = ` FROM keep_bindings b WHERE (SELECT CASE WHEN k.scope='title' AND k.slot=? THEN 1 ELSE 0 END FROM keep_titles k WHERE k.id=b.keep_id)=1`
 
+// ofShowSQL goes from a show's list, m, to what the show keeps of it: the keep k, its
+// reason r and its binding b. Its arguments are the slot, the reason and its source,
+// and the show's id. SQLite keeps the order of a CROSS JOIN: by itself it went through
+// the whole list for each episode, while its statistics were of a time when less was
+// kept.
+const (
+	ofShowSQL   = ` FROM keep_members m CROSS JOIN keep_titles k CROSS JOIN keep_reasons r CROSS JOIN keep_bindings b`
+	inShowWhere = ` WHERE k.title_key=m.title_key AND k.scope='title' AND k.slot=? AND r.keep_id=k.id AND r.reason=? AND r.source=? AND b.keep_id=k.id AND b.title_key=k.title_key AND m.show_id=?`
+)
+
 const memberColumns = `title_key,external_id,season,episode,airs_at,dated,out`
 
 // readMembers reads those of a show's rows that where selects.
