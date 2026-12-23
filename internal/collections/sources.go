@@ -32,6 +32,7 @@ type sourceResult struct {
 	warnings    []string
 	incomplete  bool
 	partialList string
+	keepWhy     string // see buildResult.keepWhy
 	// assured lists, per title, the rules TMDB guaranteed when the rules
 	// were pushed into this source's discover query.
 	assured map[core.RatingKey][]*rule

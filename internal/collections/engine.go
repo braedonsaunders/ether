@@ -34,6 +34,7 @@ type buildResult struct {
 	total      int              // matches (may exceed len(keys) when capped)
 	warnings   []string
 	incomplete bool
+	keepWhy    string // why an incomplete build does not replace a stored one
 	// A partial add-on list keeps the previous build on refresh.
 	partialList string
 	// A failed rule lookup leaves membership unknown, even on a first build.
@@ -165,6 +166,7 @@ func (s *Service) evaluate(ctx context.Context, spIn core.CollectionSpec, opt ev
 	}
 	for i, r := range results {
 		res.incomplete = res.incomplete || r.incomplete || r.err != nil
+		res.keepWhy = firstNonEmpty(res.keepWhy, r.keepWhy)
 		if res.partialList == "" {
 			res.partialList = r.partialList
 		}

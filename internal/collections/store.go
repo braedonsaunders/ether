@@ -716,6 +716,23 @@ func (s *Service) deleteMatchingRowTx(ctx context.Context, id int64, prunePages 
 
 var errIncompleteBuild = upstreamError{core.ErrSourceUnavailable}
 
+// keptBuildError is errIncompleteBuild with the reason for the owner.
+type keptBuildError struct{ why string }
+
+func (e *keptBuildError) Error() string { return "the collection keeps its titles: " + e.why }
+func (e *keptBuildError) Unwrap() error { return errIncompleteBuild }
+
+// saveWarnings shows on a collection why a refresh did not replace its build.
+func (s *Service) saveWarnings(ctx context.Context, row *specRow, warnings []string) {
+	raw := jsonStrings(warnings)
+	if _, err := s.db.ExecContext(ctx, `UPDATE collections_specs SET warnings_json=? WHERE id=? AND spec_json=? AND last_built_at=? AND warnings_json<>?`,
+		raw, row.id, row.rawSpec, row.lastBuilt.Unix(), raw); err != nil {
+		s.log.Debug("collections: save warnings", "id", row.publicID(), "err", err)
+		return
+	}
+	s.forgetRowMemo(ctx)
+}
+
 // saveBuild persists a build's members and report.
 func (s *Service) saveBuild(ctx context.Context, id int64, expected, resolved string, keys []core.RatingKey, unshared map[core.RatingKey]bool, itemCount int, warnings []string, hash string, at time.Time) (time.Time, error) {
 	changedAt, _, err := s.saveBuildWithRefs(ctx, id, expected, resolved, keys, unshared, itemCount, warnings, hash, at, false, false, memberSave{})
