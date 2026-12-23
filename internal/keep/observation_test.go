@@ -481,8 +481,8 @@ func TestObservationPlans(t *testing.T) {
 	_, err = db.ExecContext(ctx, "ANALYZE keep_routes")
 	check(t, err)
 	for _, q := range []planRow{
-		{"earliest", "keep_routes_due", earliestAccountSQL, nil},
-		{"replaced accounts", "keep_routes_due", `UPDATE keep_routes SET next_due=0 WHERE next_due=-1`, nil},
+		{"earliest", "keep_routes_read", earliestAccountSQL, nil},
+		{"replaced accounts", "keep_routes_read", `UPDATE keep_routes SET next_due=0 WHERE ` + leftAccounts, nil},
 		{"selective", "keep_routes_account", trackedRoutesSQL(true), []any{"other1"}},
 		{"common", "keep_routes_account", trackedRoutesSQL(true), []any{"a"}},
 		{"frozen", "keep_routes_account", frozenSetSQL(true), []any{"other1"}},
@@ -490,7 +490,7 @@ func TestObservationPlans(t *testing.T) {
 		plan := explain(t, db, q.query, q.args)
 		// For the fingerprint that dominates history PostgreSQL can
 		// use the other partial index with both conditions in the index.
-		if q.name == "common" && strings.Contains(plan, "keep_routes_due") && strings.Contains(plan, "Index Cond:") && strings.Contains(plan, "account_fp =") {
+		if q.name == "common" && strings.Contains(plan, "keep_routes_read") && strings.Contains(plan, "Index Cond:") && strings.Contains(plan, "account_fp =") {
 			continue
 		}
 		if !strings.Contains(plan, q.index) {

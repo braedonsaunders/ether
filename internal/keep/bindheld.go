@@ -228,7 +228,7 @@ func (s *Store) bindPage(ctx context.Context, show int64, seen SeasonSeen, conte
 		}
 		for _, id := range holds {
 			if id != h.ID {
-				if err := removeUnused(ctx, s.db, id); err != nil {
+				if err := s.removeUnused(ctx, id); err != nil {
 					return nil, err
 				}
 			}

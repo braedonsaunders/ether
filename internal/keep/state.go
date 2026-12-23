@@ -23,6 +23,7 @@ const (
 	NotReleased           // nothing to find yet
 	NoRelease
 	AddsOff
+	Unconfirmed // a kept NZB that is still to be found on the present providers
 )
 
 // Need is the one reason a title needs the owner.
@@ -50,7 +51,7 @@ type State struct {
 
 var (
 	kindNames   = [...]string{"", "ready", "not-held", "needs-you"}
-	detailNames = [...]string{"", "looking", "looking-another", "downloading", "waiting", "not-released", "no-release", "adds-off"}
+	detailNames = [...]string{"", "looking", "looking-another", "downloading", "waiting", "not-released", "no-release", "adds-off", "unconfirmed"}
 	needNames   = [...]string{"", "nothing-added", "gone-from-account", "account-full-or-paused", "pin-unavailable", "removed-repeatedly", "select-files", "failed-on-account", string(needRenumbered)}
 )
 
@@ -146,6 +147,10 @@ type Input struct {
 	Payload bool // the release's payload (torrent descriptor or NZB) is stored
 	Losses  int
 	Repair  Repair
+	// Unconfirmed: the bound file of an NZB is not known to be whole on the present
+	// Usenet providers (TitleRow.NZB): they are others now, an article was missing
+	// once, or the stored NZB describes the file otherwise.
+	Unconfirmed bool
 	// Renumbered: the title waits for the owner since its episode was
 	// renumbered (TitleRow.RenumberedAt).
 	Renumbered bool
@@ -210,11 +215,12 @@ type view struct {
 	losses  int
 	repair  Repair
 	moved   bool
+	unsure  bool
 }
 
 // StateOf is a kept title's state. It is pure: no clock, no I/O.
 func StateOf(in Input) State {
-	return decide(view{bound: in.Bound, held: routesHeld(in.Routes), job: in.Job, pin: in.Pin, payload: in.Payload, losses: in.Losses, repair: in.Repair, moved: in.Renumbered})
+	return decide(view{bound: in.Bound, held: routesHeld(in.Routes), job: in.Job, pin: in.Pin, payload: in.Payload, losses: in.Losses, repair: in.Repair, moved: in.Renumbered, unsure: in.Unconfirmed})
 }
 
 // decide applies the rules in order; the first that matches wins.
@@ -244,6 +250,8 @@ func decide(v view) State {
 		return needs(NeedGoneFromAccount)
 	case v.bound && v.held != heldPending && v.job == JobNone && v.repair == RepairAnother:
 		return notHeld(LookingAnother)
+	case v.bound && v.job == JobNone && v.unsure:
+		return notHeld(Unconfirmed)
 	case (gone || failed) && v.job == JobNone && v.repair == RepairQueued:
 		return notHeld(Waiting)
 	case (gone || v.bound && v.held == heldNone) && v.job == JobNone && v.repair == RepairAddsOff:

@@ -37,8 +37,9 @@ func (s *Store) trackHold(ctx context.Context, id int64, now time.Time) error {
 	return err
 }
 
+// Files of kept NZBs have dates of their own (NextNZBCheck).
 const earliestAccountSQL = `SELECT next_due,provider_id,account_fp,hold_id FROM keep_routes
- WHERE next_due>=0 ORDER BY next_due,provider_id,account_fp,hold_id LIMIT 1`
+ WHERE next_due>=0 AND provider_id<>' usenet' ORDER BY next_due,provider_id,account_fp,hold_id LIMIT 1`
 
 // NextAccountRead returns the one deadline for the runner to merge.
 // A zero stored millisecond is upgrade work, distinct from no deadline.
@@ -80,6 +81,9 @@ func (s *Store) resetWaits(ctx context.Context, provider, current string, ids *[
 const unscheduledFailures = `next_due IS NULL AND status='failed' AND item_id<>''
  AND hold_id IN (SELECT b.hold_id FROM keep_bindings b JOIN keep_holds h ON h.id=b.hold_id WHERE h.protocol='torrent')`
 
+// leftAccounts are the copies on accounts that another one had taken the place of.
+const leftAccounts = `next_due=-1 AND provider_id<>' usenet'`
+
 // PrepareAccountReads revisits replaced accounts on leadership or settings
 // change. No application request needs to walk the library.
 func (s *Store) PrepareAccountReads(ctx context.Context, configured map[string]string) error {
@@ -110,7 +114,7 @@ func (s *Store) PrepareAccountReads(ctx context.Context, configured map[string]s
 	// An older server that led did not know a failed copy and took it off the
 	// schedule, where no reading could find it finished again. Each set has a
 	// transaction of its own, which takes its routes in key order.
-	for _, due := range []string{`next_due=-1`, unscheduledFailures} {
+	for _, due := range []string{leftAccounts, unscheduledFailures} {
 		if err == nil {
 			_, err = s.fenced(ctx, func(st *Store) (int64, error) {
 				if err := st.lockRoutes(ctx, due); err != nil {

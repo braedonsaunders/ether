@@ -141,6 +141,9 @@ type Route struct {
 	SeenGeneration int64
 	SeenAt         time.Time
 	UpdatedAt      time.Time
+	// Of a file of an NZB that is being bound (PutRoute, Publish): when it was
+	// checked, and when it is to be again (NextNZBLook).
+	CheckedAt, CheckAgain time.Time
 }
 
 // AccountRead is the last complete reads of one account's list.
@@ -918,7 +921,7 @@ func (s *Store) endKeeps(ctx context.Context, ids []int64, r Reason) error {
 		return err
 	}
 	for _, h := range holds {
-		if err := removeUnused(ctx, s.db, h); err != nil {
+		if err := s.removeUnused(ctx, h); err != nil {
 			return err
 		}
 	}

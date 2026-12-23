@@ -31,6 +31,12 @@ func (p *frameProof) stored() int64 {
 	return p.crc
 }
 
+// DescribedBy reports whether the file of an NZB was proven to be the one with this
+// description (vault.FileSum).
+func (b Binding) DescribedBy(sum int64) bool {
+	return b.proof != nil && b.proof.nzb && b.proof.sum == sum
+}
+
 // CoveredBy requires one unambiguous match for the bound file: of a torrent
 // in its file list, of an NZB among the files its layout names.
 func (b Binding) CoveredBy(rec *vault.Record, key vault.Key) bool {

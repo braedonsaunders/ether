@@ -99,6 +99,9 @@ type TitleRow struct {
 	Story        Story
 	RenumberedAt time.Time
 	BlockedBy    core.RatingKey
+	// NZB is the title's file in a kept NZB, as it was last looked at; nil for a
+	// torrent, and without any Usenet provider.
+	NZB *NZBCopy
 	// Loss is the title's open loss, nil for none or while it is Ready.
 	Loss *TitleLoss
 }
@@ -517,6 +520,16 @@ func (s *Store) readRows(ctx context.Context, e Evidence, where string, args ...
 	if err != nil {
 		return nil, nil, err
 	}
+	var posts []int64
+	for id, h := range holds {
+		if h.Protocol == UsenetProtocol {
+			posts = append(posts, id)
+		}
+	}
+	nzbs, err := s.nzbCopies(ctx, posts, e.Accounts[UsenetProvider])
+	if err != nil {
+		return nil, nil, err
+	}
 	jobs, err := s.jobs(ctx, latestJobsSQL(store.DialectOf(s.pool), jobColumns, where), args...)
 	if err != nil {
 		return nil, nil, err
@@ -534,7 +547,7 @@ func (s *Store) readRows(ctx context.Context, e Evidence, where string, args ...
 		e.Pins = make(map[core.RatingKey]Pin)
 		err = each(`SELECT b.keep_id,b.title_key,p.release_id,p.last_status,v.key,b.payload_crc
  FROM keep_bindings b LEFT JOIN keep_holds h ON h.id=b.hold_id
- LEFT JOIN vault_releases v ON v.key=h.vault_key AND v.kind=h.protocol AND v.dead=0 AND v.health<>?
+ LEFT JOIN vault_releases v ON v.key=h.vault_key AND v.kind=h.protocol AND v.dead=0 AND (h.protocol='usenet' OR v.health<>?)
   AND (h.protocol<>'usenet' AND v.crc=b.payload_crc OR h.protocol='usenet' AND EXISTS(SELECT 1 FROM vault_members m WHERE m.key=v.key AND m.file_sum=b.payload_crc))
  LEFT JOIN resolver_pins p ON p.rating_key=b.title_key AND p.fallback=0`+where, func(rows *sql.Rows) error {
 			var k key
@@ -636,7 +649,14 @@ func (s *Store) readRows(ctx context.Context, e Evidence, where string, args ...
 		default:
 			in.Payload = row.Hold.VaultKey != "" && e.Payload != nil && e.Payload(row.Hold, b)
 		}
+		if c, ok := nzbs[b.HoldID][NZBItem(b.FilePath)]; ok {
+			// Its description in the vault counts as the article that is missing.
+			row.NZB, in.Unconfirmed = &c, c.unconfirmed || !in.Payload
+		}
 		for _, r := range row.Routes {
+			if row.NZB != nil && row.NZB.missed && r.Status != RouteGone && r.ItemID == NZBItem(b.FilePath) {
+				continue // it was found, and the last look says otherwise
+			}
 			in.Routes = append(in.Routes, FileRoute{Status: r.Status, Covers: r.Selection.Covers(b.FilePath)})
 		}
 		row.Active, in.Job = jobOutcome(latest[key{b.KeepID, b.TitleKey}], b.Revision)
