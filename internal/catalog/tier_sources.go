@@ -93,6 +93,8 @@ var tierTouchSources = []touchSource{
 	{table: "keep_members", column: "title_key", tierA: true},
 	// Kept for a while after the title is no longer kept, and shown with it.
 	{table: "keep_history", column: "title_key", tierA: true},
+	// What the lists that keep titles have on them, kept yet or not.
+	{table: "keep_list_titles", column: "title_key", tierA: true},
 	{table: "arr_titles", column: "key", tierA: true},
 	{table: "local_files", column: "title_key", tierA: true, where: "match_state='matched'"},
 	// Imported folder overrides store a bare TMDB id.
@@ -228,7 +230,7 @@ var tierUntouchedTables = []string{
 	// Jobs reference a permanent keep_bindings row, already a touch
 	// source. Other keep metadata carries no title keys; an open dispatch
 	// names its job's title only to find it, and is removed when settled.
-	"keep_reasons", "keep_holds", "keep_routes", "keep_account_reads", "keep_account_freezes", "keep_identities", "keep_jobs", "keep_dispatches", "keep_candidates", "keep_list", "keep_list_reads", "keep_copy_turns", "keep_exclusions", "keep_season_searches", "keep_season_candidates", "keep_seasons", "keep_show_choices", "keep_alerts", "keep_account_full",
+	"keep_reasons", "keep_holds", "keep_routes", "keep_account_reads", "keep_account_freezes", "keep_identities", "keep_jobs", "keep_dispatches", "keep_candidates", "keep_list", "keep_list_reads", "keep_copy_turns", "keep_exclusions", "keep_season_searches", "keep_season_candidates", "keep_seasons", "keep_show_choices", "keep_alerts", "keep_lists", "keep_account_full",
 	"keep_losses", "keep_repairs", // A loss names a keep, a repair its torrent.
 	"keep_grabs", // Download receipts name releases, not titles.
 	// Per-viewer Home generations hold no title references.

@@ -51,6 +51,13 @@ CREATE INDEX keep_history_title ON keep_history(title_key,id);
 `)
 }
 
+// historyListColumns is the history's part of keep/50.
+const historyListColumns = `
+ALTER TABLE keep_history ADD COLUMN list_id INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE keep_history ADD COLUMN asked_by INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE keep_history ADD COLUMN approved_by INTEGER NOT NULL DEFAULT 0;
+`
+
 const (
 	// historyRows is how many events of a title are shown and kept, the
 	// newest.
