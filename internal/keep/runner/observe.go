@@ -14,9 +14,7 @@ import (
 func (r Runner) AccountsChanged(ctx context.Context) {
 	if r.Reconcile != nil && r.Reconcile.Observe != nil {
 		r.Reconcile.changed.Store(true)
-		if r.Seasons != nil {
-			r.Seasons.accounts.Store(true)
-		}
+		r.Reconcile.edited.Store(true)
 		r.Store.Changed(ctx)
 	}
 }

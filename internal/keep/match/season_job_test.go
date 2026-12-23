@@ -166,7 +166,7 @@ func TestSeasonJob(t *testing.T) {
 			}
 		}, want: "waiting waiting"},
 		{name: "adds off", err: debrid.ErrKeepAddsOff, want: "waiting adds-off", note: "not-held"},
-		{name: "the account full", outcome: debrid.KeepRejected, err: core.ErrDownloadLimit, want: "failed no-release", sent: 1, note: "account-full", end: keep.EndAccount, until: executionTime.Add(keep.HeldFor)},
+		{name: "the account full", outcome: debrid.KeepRejected, err: core.ErrDownloadLimit, want: "failed no-release", sent: 1, end: keep.EndNoRoom, until: executionTime.Add(keep.HeldFor)},
 		{name: "the account cannot be read", setup: func(w *seasonShow) {
 			w.account.Err = core.ErrWaitingForSlot
 		}, want: "waiting waiting", note: "unreadable"},

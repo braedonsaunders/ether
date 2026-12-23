@@ -29,7 +29,7 @@ type Seasons struct {
 	// nothing is done.
 	Known func(context.Context) (bool, error)
 
-	changed, source bool // AccountsChanged, SourceAdded
+	source bool // SourceAdded
 
 	// What only this term knows. Without it a lead or a search is tried once more
 	// than needed.
@@ -59,9 +59,6 @@ const (
 	// knownRetry is how soon it is asked again whether the older server is gone.
 	knownRetry = 5 * time.Minute
 )
-
-// AccountsChanged has the next turn try again what no account took.
-func (t *Seasons) AccountsChanged() { t.changed = true }
 
 // SourceAdded has the next turn search again for what was searched for often
 // enough, or could not be asked for.
@@ -93,11 +90,11 @@ func (t *Seasons) Next(ctx context.Context) (did bool, wait time.Duration, err e
 	}); err != nil {
 		return false, 0, err
 	}
-	if t.changed || slices.ContainsFunc(t.frozen, func(fp string) bool { return !slices.Contains(frozen, fp) }) {
-		if err := s.askAccounts(ctx, now); err != nil {
+	if slices.ContainsFunc(t.frozen, func(fp string) bool { return !slices.Contains(frozen, fp) }) {
+		if err := s.askAccounts(ctx); err != nil {
 			return false, 0, err
 		}
-		t.changed, t.paused = false, time.Time{}
+		t.paused = time.Time{}
 	}
 	t.frozen = frozen
 	if !t.begun && (t.Sources == nil || t.Sources()) {

@@ -23,8 +23,7 @@ type Seasons struct {
 	// has nothing else to do.
 	Updates func(*keep.Store) *keep.ShowUpdates
 
-	accounts atomic.Bool // they changed, and no loop has been told yet
-	source   atomic.Bool // there is a new one, and no loop has been told yet
+	source atomic.Bool // there is a new one, and no loop has been told yet
 
 	mu      sync.Mutex
 	sources []string // that are switched on; nil until they are known
@@ -80,9 +79,6 @@ func (r Runner) seasonLoop(ctx context.Context, store *keep.Store, wake, ended *
 			case <-woken:
 			}
 			continue
-		}
-		if r.Seasons.accounts.Swap(false) {
-			term.AccountsChanged()
 		}
 		if r.Seasons.source.Swap(false) {
 			term.SourceAdded()

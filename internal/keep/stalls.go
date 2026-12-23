@@ -1,6 +1,7 @@
 package keep
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"errors"
@@ -18,7 +19,9 @@ import (
 //   - keep_exclusions: a torrent of one of Keep's adds that the account
 //     declared failed, or that stalled there. It is not sent to that account
 //     again until the time is over. Every other account is free, and a
-//     finished copy is used all the same.
+//     finished copy is used all the same. What the account did not take
+//     while a full one was not asked is there too, for a shorter time
+//     (Settlement.No).
 //
 // An item that somebody else added is not watched.
 const stallStep = 28
@@ -114,11 +117,13 @@ func (t transfer) stalled(at int64) bool {
 const (
 	motionSQL = `SELECT COALESCE(motion,''),motion_progress,COALESCE(motion_since,0),COALESCE(motion_readings,0),COALESCE(motion_read_at,0) FROM keep_dispatches WHERE dispatch_id=?`
 	watchSQL  = `UPDATE keep_dispatches SET motion=?,motion_progress=?,motion_since=?,motion_readings=?,motion_read_at=? WHERE dispatch_id=?`
-	// A new failure starts the time again. When the torrent stalled there
+	// A new failure starts the time again, and none ends it sooner. When the torrent stalled there
 	// stays: that is counted (stallsSQL), whatever becomes of it later.
 	excludeSQL = `INSERT INTO keep_exclusions(account_fp,content_key,reason,stalled_at,until) VALUES(?,?,?,?,?)
-ON CONFLICT(account_fp,content_key) DO UPDATE SET reason=excluded.reason,stalled_at=COALESCE(excluded.stalled_at,keep_exclusions.stalled_at),until=excluded.until`
-	excludedSQL   = `SELECT until FROM keep_exclusions WHERE account_fp=? AND content_key=? AND until>?`
+ON CONFLICT(account_fp,content_key) DO UPDATE SET stalled_at=COALESCE(excluded.stalled_at,keep_exclusions.stalled_at),
+ reason=CASE WHEN keep_exclusions.until>excluded.until OR keep_exclusions.reason='stalled' AND excluded.reason IN ('declined','not-cached') THEN keep_exclusions.reason ELSE excluded.reason END,
+ until=CASE WHEN keep_exclusions.until>excluded.until THEN keep_exclusions.until ELSE excluded.until END`
+	excludedSQL   = `SELECT until,reason FROM keep_exclusions WHERE account_fp=? AND content_key=? AND until>?`
 	stallsSQL     = `SELECT COUNT(*) FROM keep_exclusions WHERE account_fp=? AND stalled_at>?`
 	endSQL        = `UPDATE keep_exclusions SET reason='',until=? WHERE reason<>'' AND content_key=? AND account_fp IN (`
 	pruneExcluded = `DELETE FROM keep_exclusions WHERE (account_fp,content_key) IN (SELECT account_fp,content_key FROM keep_exclusions WHERE until<=? ORDER BY until LIMIT ?)`
@@ -156,10 +161,22 @@ func (s *Store) stalledAdd(ctx context.Context, d Dispatch, r Reading, at time.T
 	return attemptStalled, nil
 }
 
+// What an account said to an add that was sent, while a full one was not asked
+// for the torrent (Settlement.No). Either counts for HeldFor.
+const (
+	NoDeclined = "declined"
+	NoUncached = "not-cached" // it says nothing to an add that may download
+	NoBlocked  = attemptFailed
+)
+
 // exclude leaves account out for the torrent content. The caller holds the
 // leadership and has checked the step (locks.go).
 func (s *Store) exclude(ctx context.Context, account, content, why string, at time.Time) error {
-	_, err := s.db.ExecContext(ctx, excludeSQL, account, content, why, sql.NullInt64{Int64: ms(at), Valid: why == attemptStalled}, ms(at.Add(ExcludedFor)))
+	until := at.Add(ExcludedFor)
+	if why == NoDeclined || why == NoUncached {
+		until = at.Add(HeldFor)
+	}
+	_, err := s.db.ExecContext(ctx, excludeSQL, account, content, why, sql.NullInt64{Int64: ms(at), Valid: why == attemptStalled}, ms(until))
 	return err
 }
 
@@ -200,10 +217,11 @@ func (dec DispatchDecision) made(in Settlement) bool {
 		!before(in.Receipt.Origin) && !before(in.Claim.Origin)
 }
 
-// Exclusion is a torrent that failed or stalled on an account.
+// Exclusion is a torrent that failed or stalled on an account, or that it said no
+// to.
 type Exclusion struct {
 	Until  time.Time // zero: not again for this job
-	Reason string    // the outcome of an attempt that met it
+	Reason string    // the outcome of an attempt that met it, or NoDeclined, NoUncached
 	// Over: that time has ended, but the torrent stalled there and has neither
 	// arrived nor got a new item since. It may be sent. The item that stood still
 	// can be there still, so nobody waits for an unfinished one.
@@ -213,6 +231,10 @@ type Exclusion struct {
 	Passed bool
 }
 
+// SendOnly reports that x is a no to an add and says nothing of an item: one that
+// is there, finished or under way, counts as any other.
+func (x Exclusion) SendOnly() bool { return x.Reason == NoDeclined || x.Reason == NoUncached }
+
 func exclusionsSQL(contents int) string {
 	return `SELECT content_key,until,reason FROM keep_exclusions WHERE account_fp=? AND content_key IN (` + marks(contents) + `)`
 }
@@ -221,6 +243,7 @@ func exclusionsSQL(contents int) string {
 // meets them at now (excluded).
 func (s *Store) Exclusions(ctx context.Context, j Job, accounts, contents []string, now time.Time) (map[OpenContent]Exclusion, error) {
 	out := map[OpenContent]Exclusion{}
+	said := map[OpenContent]string{} // an attempt has no word for it (settlement)
 	ok, err := s.applied(ctx, "keep", stallStep)
 	if err != nil {
 		return nil, err
@@ -237,6 +260,9 @@ func (s *Store) Exclusions(ctx context.Context, j Job, accounts, contents []stri
 					if !x.Over || x.Reason == attemptStalled {
 						out[on] = x
 					}
+					if x.SendOnly() {
+						said[on] = x.Reason
+					}
 					return err
 				}, append([]any{account}, anys(part)...)...); err != nil {
 					return nil, err
@@ -247,7 +273,8 @@ func (s *Store) Exclusions(ctx context.Context, j Job, accounts, contents []stri
 	if j.Reason == ReasonPicked {
 		for _, a := range j.Attempts {
 			if a.Account != "" {
-				out[OpenContent{ContentKey: a.Content, AccountFP: a.Account}] = Exclusion{Reason: a.Outcome}
+				on := OpenContent{ContentKey: a.Content, AccountFP: a.Account}
+				out[on] = Exclusion{Reason: cmp.Or(said[on], a.Outcome)}
 			}
 		}
 	}
@@ -267,10 +294,11 @@ func (e *ExcludedError) Error() string {
 	return fmt.Sprintf("keep: the account did not get this torrent done, not sent there again before %s", e.Until.UTC().Format(time.RFC3339))
 }
 
-// excluded is the one question before an add leaves: may job j send content
-// to account. A pick by hand passes what other jobs met, and is refused only
+// excluded is the one question before an add leaves: may job j send d's content
+// to its account. A pick by hand passes what other jobs met, and is refused only
 // by an attempt of its own.
-func (s *Store) excluded(ctx context.Context, j Job, account, release, content string, at time.Time) error {
+func (s *Store) excluded(ctx context.Context, j Job, d Dispatch, at time.Time) error {
+	account, release, content := d.AccountFP, d.ReleaseID, d.ContentKey
 	if j.Reason == ReasonPicked {
 		if failedOn(j.Attempts, release, content, account) {
 			return &ExcludedError{}
@@ -281,8 +309,9 @@ func (s *Store) excluded(ctx context.Context, j Job, account, release, content s
 		return err
 	}
 	var until int64
-	switch err := s.db.QueryRowContext(ctx, excludedSQL, account, content, ms(at)).Scan(&until); {
-	case errors.Is(err, sql.ErrNoRows):
+	var why string
+	switch err := s.db.QueryRowContext(ctx, excludedSQL, account, content, ms(at)).Scan(&until, &why); {
+	case errors.Is(err, sql.ErrNoRows), err == nil && why == NoUncached && !d.CachedOnly:
 		return nil
 	case err != nil:
 		return err

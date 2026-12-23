@@ -72,7 +72,11 @@ func TestExecuteProviders(t *testing.T) {
 				}
 				got := settle(t, s, j, r)
 				rows := must(s.Store.TitleDispatches(ctx, j.KeepID, j.TitleKey))
-				if adds != 1 || got.Adds != 1 {
+				counted := 1
+				if state == "account-full" {
+					counted = 0 // it is none
+				}
+				if adds != 1 || got.Adds != counted {
 					t.Fatal(adds, got, r.Settle, r.Err)
 				}
 				if state == "selection-denied" || state == "permission" {
@@ -90,7 +94,7 @@ func TestExecuteProviders(t *testing.T) {
 						t.Fatal(got, r.Err, rows)
 					}
 				} else if state == "account-full" {
-					if keep.Spent(got.Attempts, "r000", rankedHash(0)) || got.Attempts[len(got.Attempts)-1].Outcome != "account-full" || !got.WaitUntil.After(executionTime) || len(rows) != 0 {
+					if keep.Spent(got.Attempts, "r000", rankedHash(0)) || !got.WaitUntil.After(executionTime) || len(rows) != 0 {
 						t.Fatal(got, r.Err, rows)
 					}
 				} else if state == "pending" {

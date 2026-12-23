@@ -39,6 +39,7 @@ func TestLossNext(t *testing.T) {
 		{"failed", bar(lossFailedCopy), lossNext{until: day, why: "failed"}},
 		{"due as the account freezes", bar(lossFrozen), lossNext{until: day, why: "frozen"}},
 		{"frozen, no repair left", with(func(f *lossFacts) { f.bar, f.free = lossFrozen, day }), lossNext{until: day, why: "frozen"}},
+		{"its account is full", with(func(f *lossFacts) { f.room = now.Add(2 * time.Hour) }), lossNext{until: now.Add(2 * time.Hour), why: "account-wait"}},
 		{"thawed, no repair left", with(func(f *lossFacts) { f.free = now.Add(time.Hour) }), lossNext{turn: true, why: "its-turn"}},
 		{"another account now", bar(lossNoAccount), lossNext{until: day, why: "no-account"}},
 		{"automatic is off", bar(lossAutoOff), lossNext{until: day, why: "auto-off"}},
@@ -49,6 +50,9 @@ func TestLossNext(t *testing.T) {
 		{"refused today", with(func(f *lossFacts) { f.record.until, f.record.outcome = now.Add(2*time.Hour), lossGivenUp }), lossNext{until: now.Add(2 * time.Hour), why: "given-up"}},
 		{"the account named a week", with(func(f *lossFacts) { f.record.until, f.record.outcome = now.Add(7*24*time.Hour), lossWait }), lossNext{until: now.Add(7 * 24 * time.Hour), why: "account-wait"}},
 		{"it had nothing for this title", with(func(f *lossFacts) { f.record.until, f.record.outcome, f.unfit = day, lossDaily, true }), lossNext{until: day, why: "unfit"}},
+		{"the account has the torrent already", with(func(f *lossFacts) {
+			f.record.started, f.record.until, f.record.outcome = begun, day, repairHeld
+		}), lossNext{until: day, why: "account-wait"}},
 		{"it had nothing for another title", with(func(f *lossFacts) { f.record.until, f.record.outcome = day, lossDaily }), lossNext{until: day, why: "once-a-day"}},
 		{"refused before", with(func(f *lossFacts) { f.record.until, f.record.outcome = now, lossGivenUp }), lossNext{}},
 		{"the third loss, never repaired", with(func(f *lossFacts) { f.times = 3 }), lossNext{}},
@@ -481,6 +485,9 @@ func TestRepairRests(t *testing.T) {
 		{"adds are off", noAdds, nil, lossAddsOff, "not-held/adds-off", "", func(w *readyWorld, _ Keep) { ground(w) }},
 		{"a block", RepairEnv{Bars: func(key core.RatingKey, r core.Release) bool { return key != 0 && r.InfoHash != "" }}, nil, lossBlocked, "needs-you/gone-from-account", "",
 			func(w *readyWorld, k Keep) { w.clock.db = w.clock.db.Add(lossRest) }},
+		{"the account is full", RepairEnv{}, func(w *readyWorld, _ Keep) {
+			check(t, w.s.noteFull(t.Context(), w.creds["p"], w.clock.db.Add(HeldFor), w.clock.db))
+		}, lossWait, "not-held/waiting", "", func(w *readyWorld, _ Keep) { must(w.s.AccountsEdited(t.Context())) }},
 		{"an older server", RepairEnv{}, func(w *readyWorld, k Keep) { check(t, w.s.HoldLosses(t.Context())) }, lossOlder, "needs-you/gone-from-account", "", func(w *readyWorld, _ Keep) { ground(w) }},
 		{"a pick could not be had", RepairEnv{}, func(w *readyWorld, k Keep) {
 			p := Pick{Version: 1, Source: "s", Release: "r", Content: hashOf(77), Name: "Other"}
@@ -543,6 +550,39 @@ func TestRepairRests(t *testing.T) {
 func (w *readyWorld) shown(keep int64) TitleRow {
 	w.t.Helper()
 	return must(w.s.Page(w.t.Context(), keep-1, 1, Evidence{Configured: w.configured()})).Keeps[0].Rows[0]
+}
+
+// After an edit of the accounts a lost copy whose try the account could not take is
+// tried again at once. An answer that the torrent is there already stays good.
+func TestEditAfterATry(t *testing.T) {
+	for _, tc := range []struct {
+		last Attempt
+		want []int64
+	}{{Attempt{Outcome: "no-account"}, []int64{1}}, {Attempt{Outcome: attemptFull}, []int64{1}}, {Attempt{Outcome: attemptHeld, Until: ms(testEpoch.Add(30 * 24 * time.Hour))}, nil}, {Attempt{Outcome: "refused"}, nil}} {
+		w, hashes := lossWorld(t, 5)
+		for range 2 {
+			w.outageReading("1- 4+", hashes)
+		}
+		pick := func(j *Job) {
+			p, _ := ParsePick(j.ResumeRelease)
+			tc.last.ReleaseID, tc.last.Content = p.Release, p.Content
+			j.Status, j.Outcome, j.Attempts = JobFailed, JobExhausted, []Attempt{tc.last}
+		}
+		must(w.db.ExecContext(t.Context(), `UPDATE keep_bindings SET bound_by='pick' WHERE keep_id=1`))
+		if got := w.repairs(RepairEnv{}); len(got) != 1 {
+			t.Fatalf("%s: began %v", tc.last.Outcome, got)
+		}
+		j := atWork(t, w.s, 1)
+		pick(&j)
+		must(w.s.UpdateJob(t.Context(), j))
+		if got := w.repairs(RepairEnv{}); len(got) != 0 {
+			t.Fatalf("%s: tried again at once: %v", tc.last.Outcome, got)
+		}
+		must(w.s.AccountsEdited(t.Context()))
+		if got := w.repairs(RepairEnv{}); !slices.Equal(got, tc.want) {
+			t.Errorf("%s: after the edit %v, want %v: %s", tc.last.Outcome, got, tc.want, losses(t, w.s))
+		}
+	}
 }
 
 // The third loss in 30 days is told once, stays told while the title is put back,
@@ -1361,8 +1401,8 @@ func TestRestAfter(t *testing.T) {
 		{"refused", Attempt{Outcome: "refused"}, day, lossGivenUp},
 		{"failed", Attempt{Outcome: "failed"}, day, lossGivenUp},
 		{"did not arrive", Attempt{Outcome: "not-arrived"}, day, lossGivenUp},
-		{"held for two hours", Attempt{Outcome: "held", Until: ms(now.Add(2 * time.Hour))}, 2 * time.Hour, lossWait},
-		{"held for a week", Attempt{Outcome: "held", Until: ms(now.Add(7 * day))}, 7 * day, lossWait},
+		{"held for two hours", Attempt{Outcome: "held", Until: ms(now.Add(2 * time.Hour))}, 2 * time.Hour, repairHeld},
+		{"held for a week", Attempt{Outcome: "held", Until: ms(now.Add(7 * day))}, 7 * day, repairHeld},
 		{"stalled there", Attempt{Outcome: "stalled", Account: "a"}, ExcludedFor, lossWait},
 		{"the account full", Attempt{Outcome: "account-full"}, HeldFor, lossWait},
 		{"no file for the title", Attempt{Outcome: AttemptNoFile}, day, lossDaily},

@@ -958,7 +958,8 @@ func TestSeasonsNoAccount(t *testing.T) {
 				}
 			}
 			if full = false; edited {
-				h.seasons.AccountsChanged()
+				h.term()
+				must(h.s.AccountsEdited(t.Context()))
 				h.work()
 			} else {
 				h.days(1, shows...)

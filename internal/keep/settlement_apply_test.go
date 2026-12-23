@@ -775,6 +775,7 @@ func TestSettleAttempts(t *testing.T) {
 		if tc.name == "failed on the account" {
 			want.Account = d.AccountFP // the release stays open on every other one
 		}
+		want.Spends = want.Account == "" && tc.want != "sent" && tc.want != "arrived"
 		switch {
 		case tc.want == "" && len(got) != 0, tc.want != "" && (len(got) != 1 || got[0] != want):
 			t.Errorf("%s: %+v", tc.name, got)

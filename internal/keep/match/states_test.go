@@ -36,19 +36,24 @@ func TestAccountFullRetry(t *testing.T) {
 			}
 			s.Title = func(context.Context, core.RatingKey) (*core.Title, error) { return &title, nil }
 			s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return rankedRows(1), nil }
+			sent, last := 0, time.Time{}
 			s.Add = func(ctx context.Context, id string, q debrid.KeepAdd) (debrid.KeepReceipt, error) {
 				check(t, authorize(ctx, id, q))
+				if sent > 0 && now.Before(last.Add(6*time.Hour)) {
+					t.Errorf("sent again after %s", now.Sub(last))
+				}
+				sent, last = sent+1, now
 				return debrid.KeepReceipt{Sent: true, Outcome: debrid.KeepRejected}, tc.err
 			}
-			for send, elapsed := range []time.Duration{0, tc.threshold - time.Millisecond, tc.threshold} {
+			// It is looked at early too: nothing is sent then.
+			for _, elapsed := range []time.Duration{0, time.Hour, tc.threshold - time.Millisecond, tc.threshold} {
 				now = executionTime.Add(elapsed)
-				j = leaseJob(t, s, j)
-				j = settle(t, s, j, s.NewPass().Run(ctx, j))
+				j, _ = turn(t, s, j)
 				want := keep.JobWaiting
 				if elapsed >= tc.threshold {
 					want = keep.JobWaitedTooLong
 				}
-				if j.Adds != send+1 || keep.Spent(j.Attempts, "r000", rankedHash(0)) || j.Outcome != want || j.Status != keep.JobParked || !j.WaitUntil.Equal(now.Add(6*time.Hour)) || len(must(s.Store.TitleDispatches(ctx, j.KeepID, j.TitleKey))) != 0 {
+				if j.Adds != 0 || keep.Spent(j.Attempts, "r000", rankedHash(0)) || j.Outcome != want || j.Status != keep.JobParked || !j.WaitUntil.Equal(last.Add(6*time.Hour)) || len(must(s.Store.TitleDispatches(ctx, j.KeepID, j.TitleKey))) != 0 {
 					t.Fatalf("after %v: %+v", elapsed, j)
 				}
 			}
@@ -121,7 +126,8 @@ func TestAccountFullCap(t *testing.T) {
 		return debrid.KeepReceipt{Sent: true, Outcome: debrid.KeepRejected}, core.ErrDownloadLimit
 	}
 	j = settle(t, s, j, s.NewPass().Run(ctx, j))
-	if j.Adds != keep.MaxAdds || j.Status != keep.JobFailed || j.Outcome != keep.JobExhausted || !j.FlagAt.IsZero() || keep.Spent(j.Attempts, "r000", rankedHash(0)) {
+	// It is none of the ten.
+	if j.Adds != keep.MaxAdds-1 || j.Status != keep.JobParked || j.Outcome != keep.JobWaiting || j.FlagAt.IsZero() || keep.Spent(j.Attempts, "r000", rankedHash(0)) {
 		t.Fatal(j)
 	}
 }
@@ -175,7 +181,7 @@ func TestAccountWaitIdentity(t *testing.T) {
 			_, err := s.Store.WalkDueJobs(ctx, 1, func(keep.Job) error { due = true; return nil })
 			check(t, err)
 			got := must(s.Store.Job(ctx, j.ID))
-			if due != tc.clear || got.Adds != 1 || got.ResumeRelease != j.ResumeRelease {
+			if due != tc.clear || got.Adds != 0 || got.ResumeRelease != j.ResumeRelease {
 				t.Fatal("unexpected retry or charge", got)
 			}
 			if !tc.clear {

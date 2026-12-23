@@ -154,6 +154,60 @@ func TestRepairJob(t *testing.T) {
 	}
 }
 
+// A repair whose account has no room is none: no send, no place, no day, and it goes
+// to no other account. Its loss waits for the room, and what makes room wakes it.
+func TestRepairWithoutRoom(t *testing.T) {
+	for _, known := range []bool{false, true} { // the account says so, or the job finds it known
+		t.Run(fmt.Sprintf("known %t", known), func(t *testing.T) {
+			w, two, _ := lost(t, nil)
+			ctx, db := t.Context(), dbOf(w.Store)
+			now := executionTime
+			w.Store.SetDatabaseClock(func(context.Context) (time.Time, error) { return now, nil })
+			other := w.has("two", nil)
+			w.Inventories = func(context.Context) []debrid.KeepInventory { return []debrid.KeepInventory{w.account, other} }
+			sent := w.answers(debrid.KeepRejected, core.ErrDownloadLimit)
+			start, ok := w.repair()
+			if !ok {
+				t.Fatal("no repair")
+			}
+			if known {
+				must(db.ExecContext(ctx, `INSERT INTO keep_account_full(credential_fp,until) VALUES('one cred',?)`, now.Add(fullFor).UnixMilli()))
+			}
+			j := w.run(w.NewPass(), start)
+			if want := map[bool]int{false: 1, true: 0}[known]; len(*sent) != want || j.Status != keep.JobFailed || j.Adds != 0 {
+				t.Fatalf("sent %v, %+v", *sent, j)
+			}
+			rests := func(what string, at time.Time) {
+				t.Helper()
+				if again, more := w.repair(); more {
+					t.Fatalf("%s: began %+v", what, again)
+				}
+				var sends, started int64
+				var why string
+				check(t, db.QueryRowContext(ctx, `SELECT sends,started,(SELECT why FROM keep_losses WHERE keep_id=?) FROM keep_repairs`, two.KeepID).Scan(&sends, &started, &why))
+				if sends != 0 || started != 0 || why != "account-wait" || !must(w.Store.NextLoss(ctx)).Equal(at) {
+					t.Errorf("%s: %d sends, begun at %d, waits for %q until %v", what, sends, started, why, must(w.Store.NextLoss(ctx)))
+				}
+			}
+			rests("full", now.Add(fullFor))
+			must(w.Store.AccountsEdited(ctx))
+			if start, ok = w.repair(); !ok {
+				t.Fatal("no repair once there may be room")
+			}
+			w.run(w.NewPass(), start)
+			rests("full again", now.Add(fullFor))
+			now = now.Add(fullFor)
+			sent = w.answers(debrid.KeepReady, nil)
+			if start, ok = w.repair(); !ok {
+				t.Fatal("no repair after the time")
+			}
+			if j := w.run(w.NewPass(), start); j.Status != keep.JobDone || len(*sent) != 1 {
+				t.Errorf("sent %v, %+v", *sent, j)
+			}
+		})
+	}
+}
+
 // The torrent is back, but its file is another one now: the title does not take
 // it, and nothing else in its place.
 func TestRepairOtherFile(t *testing.T) {

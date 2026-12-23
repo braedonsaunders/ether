@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"hash"
+	"maps"
 	"math/rand/v2"
 	"slices"
 	"strings"
@@ -1021,6 +1022,10 @@ func (p *pass) exclude(ctx context.Context, torrents []string) (err error) {
 		}
 	}
 	p.excluded, err = p.Store.Exclusions(ctx, p.job, accounts, torrents, p.now)
+	maps.DeleteFunc(p.excluded, func(on keep.OpenContent, x keep.Exclusion) bool {
+		// One that is private is never downloaded, and a pick's own holds.
+		return x.Reason == keep.NoUncached && !x.Until.IsZero() && p.downloads() && !core.PrivateHashSeen(on.ContentKey)
+	})
 	return err
 }
 
@@ -1222,7 +1227,8 @@ func (p *pass) torrent(ctx context.Context, t *core.Title, r core.Release, b *pr
 				// ended since it was listed. Nobody waits for a torrent the
 				// account does not get done.
 				own := p.owns(a, hash, it.ID)
-				_, out := p.excluded[keep.OpenContent{ContentKey: hash, AccountFP: a.Fingerprint}]
+				x, out := p.excluded[keep.OpenContent{ContentKey: hash, AccountFP: a.Fingerprint}]
+				out = out && !x.SendOnly()
 				pending = pending || wanted && (it.State == debrid.ObservedTransfer && (own || !out) || it.State == debrid.ObservedAwaitSelection && own)
 				if it.State != debrid.ObservedFinished {
 					b.note(itemKey{a.ProviderID, a.Fingerprint, hash, it.ID}) // one step of the cursor, as a file read is

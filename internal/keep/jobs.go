@@ -35,6 +35,9 @@ type Attempt struct {
 	// "failed" attempt without it says that the release is of no use anywhere.
 	// The word is the same because an older server knows it.
 	Account string `json:"account,omitempty"`
+	// Spends says that an add was used up for good: its end leaves the release open
+	// for no other account (CountAnew).
+	Spends bool `json:"spends,omitempty"`
 }
 
 // about reports whether a is an attempt on the release id of content hash:
@@ -196,6 +199,36 @@ func (j *Job) SetAccountWait(provider, fp string, now, released time.Time) {
 	}
 	if !now.Before(j.FlagAt) {
 		j.Outcome = JobWaitedTooLong
+	}
+}
+
+// CountsAnew reports whether the count of the job's adds may begin anew. That is only
+// for one that has used them all when it begins to wait for a full account to have
+// room: that one was not asked for what the others said no to. The other ends count on
+// (Attempt.Spends), and there can be MaxAdds of those. The history keeps each no of an
+// account, so there is an end to it too: attemptNotes of them.
+func (j Job) CountsAnew() bool {
+	_, ok := j.countAnew()
+	return ok
+}
+
+func (j Job) countAnew() (adds int, ok bool) {
+	noes := 0
+	for _, a := range j.Attempts {
+		if a.Account != "" {
+			noes++
+		}
+		if a.Spends {
+			adds++
+		}
+	}
+	return adds, j.Adds >= MaxAdds && adds < MaxAdds && noes < attemptNotes
+}
+
+// CountAnew does so. Every other update refuses a smaller number.
+func (j *Job) CountAnew() {
+	if adds, ok := j.countAnew(); ok {
+		j.Adds, j.anew = adds, true
 	}
 }
 
@@ -452,6 +485,10 @@ func (s *Store) UpdateJob(ctx context.Context, j Job) (Job, error) {
 }
 
 func (s *Store) updateJob(ctx context.Context, j Job) (Job, error) {
+	adds := `adds<=?` // it only grows
+	if j.anew {
+		adds = `adds>=?` // but in CountAnew
+	}
 	// The revision predicate below fences this prefix check against both
 	// other workers and a spent add published after a lease change.
 	current, err := s.Job(ctx, j.ID)
@@ -492,7 +529,7 @@ func (s *Store) updateJob(ctx context.Context, j Job) (Job, error) {
 	}
 	out, err := scanJob(s.db.QueryRowContext(ctx, `UPDATE keep_jobs SET adopting_hash=CASE WHEN status='running' THEN adopting_hash ELSE '' END,
  status=?,outcome=?,reason=?,adds=?,tried=?,attempts=?,retry_at=?,owner_node=?,lease_until=?,resume_release=?,wait_until=?,waiting_since=?,park=?,coverage=?,wait_provider_id=?,wait_account_fp=?,flag_at=NULLIF(CAST(? AS BIGINT),0),selection_stop=?,found=?,due_at=?,revision=revision+1,updated_at=?
-WHERE id=? AND revision=? AND adds<=? AND tried<=? AND status IN ('queued','running','waiting') AND (status<>'running' OR (owner_node=? AND lease_until>?)) RETURNING `+jobColumns,
+WHERE id=? AND revision=? AND `+adds+` AND tried<=? AND status IN ('queued','running','waiting') AND (status<>'running' OR (owner_node=? AND lease_until>?)) RETURNING `+jobColumns,
 		j.Status, j.Outcome, j.Reason, j.Adds, j.Tried, string(data), ms(j.RetryAt), j.OwnerNode, ms(j.LeaseUntil), j.ResumeRelease, ms(j.WaitUntil), ms(j.WaitingSince), j.Park, j.Coverage, j.WaitProviderID, j.WaitAccountFP, ms(j.FlagAt), j.SelectionStop, store.BoolInt(j.Found), dueAt(j), now, j.ID, j.Revision, j.Adds, j.Tried, owner, now))
 	if errors.Is(err, ErrNotFound) {
 		return Job{}, ErrStale

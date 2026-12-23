@@ -328,18 +328,22 @@ func (s *Store) changeSeasons(ctx context.Context, at time.Time, change func(*se
 	return nil
 }
 
-// askAccounts has every season looked at that waits for an account, or that has a
-// release none took: the accounts are not what they were.
-func (s *Store) askAccounts(ctx context.Context, at time.Time) error {
-	return s.WithLeaderTx(ctx, func(tx *sql.Tx) error {
-		return s.WithTx(tx).changeSeasons(ctx, at, func(st *seasonState) {
-			for i := range st.sends {
-				if t := &st.sends[i]; t.Account {
-					t.Until, t.Account = 0, false
-				}
-			}
-		}, `(waits IN (?,?) OR sends LIKE '%"account"%')`, SeasonWaitsAddsOff, SeasonWaitsAccount)
-	})
+// waitsOnAccounts are the seasons that wait for an account, or that have a release
+// none took, and openToAccounts opens those releases again.
+const waitsOnAccounts = `(waits IN (?,?) OR sends LIKE '%"account"%')`
+
+func openToAccounts(st *seasonState) {
+	for i := range st.sends {
+		if t := &st.sends[i]; t.Account {
+			t.Until, t.Account = 0, false
+		}
+	}
+}
+
+// askAccounts has every one of them looked at: the accounts are not what they
+// were.
+func (s *Store) askAccounts(ctx context.Context) error {
+	return s.WithLeaderTx(ctx, func(tx *sql.Tx) error { return s.WithTx(tx).askForAccounts(ctx) })
 }
 
 // askNobody has every season searched again for which there was no source at all.

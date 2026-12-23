@@ -34,6 +34,10 @@ const (
 	EndNothing SeasonEnd = ""        // of no release and no account: cancelled, taken over, its title not out or gone
 	EndRelease SeasonEnd = "release" // it is refused, dead or did not arrive: not again for the season
 	EndAccount SeasonEnd = "account" // no account took it, or one did not get it done: not again before a time
+	// EndNoRoom: a full account was not asked for it, and no other took it. That
+	// says nothing of the release before that has room, and is no try of the
+	// season's.
+	EndNoRoom SeasonEnd = "no-room"
 	// EndEpisode: it is nothing for this episode, whose rules do not take it, or
 	// which has no file in it. Another one may have it. If the torrent is on an
 	// account by now, a job for that one finds it there and sends nothing.
@@ -212,6 +216,15 @@ func (j Job) Sent() bool {
 	return j.Adds > 0 || p.Sent
 }
 
+// takeBack undoes noteSent, in the transaction that settles an add that an
+// account had no room for: that is none.
+func (j *Job) takeBack() {
+	if p, ok := ParsePick(j.ResumeRelease); ok && j.Kind == JobSeason {
+		p.Sent = false
+		j.ResumeRelease = p.Encode()
+	}
+}
+
 // noteSent writes into the record of the season's job j that its add is begun,
 // in the transaction that begins it.
 func (s *Store) noteSent(ctx context.Context, j Job) error {
@@ -251,8 +264,8 @@ func EndOf(a Attempt, by string, now time.Time) (SeasonEnd, time.Time) {
 	case AttemptUnfit, AttemptNoFile, WrongFile:
 		return EndEpisode, time.Time{}
 	}
-	// A full account, none at all, a login that was refused, a request that
-	// perhaps never left, or nothing that says more.
+	// A full account on a server without keep/46, none at all, a login that was
+	// refused, a request that perhaps never left, or nothing that says more.
 	return EndAccount, now.Add(HeldFor)
 }
 
@@ -267,8 +280,18 @@ func (j *Job) EndSeason(what SeasonEnd, until time.Time) {
 	j.WaitProviderID, j.WaitAccountFP, j.FlagAt = "", "", time.Time{}
 }
 
-// SeasonEnd is what the end of a season's job is about, and with EndAccount until
-// when. A job that is at work, is bound, was cancelled or was closed by a server
+// RepairWithoutRoom ends the repair j whose account is full until then. That was
+// none: its torrent rests until there is room (notBegun).
+func (j *Job) RepairWithoutRoom(until time.Time) {
+	p, _ := ParsePick(j.ResumeRelease)
+	p.End, p.EndUntil = EndNoRoom, ms(until)
+	j.ResumeRelease = p.Encode()
+	j.Status, j.Outcome, j.Reason, j.Park = JobFailed, JobExhausted, "", ""
+	j.RetryAt, j.WaitUntil, j.WaitingSince = time.Time{}, time.Time{}, time.Time{}
+}
+
+// SeasonEnd is what the end of a season's job is about, and with EndAccount and
+// EndNoRoom until when. A job that is at work, is bound, was cancelled or was closed by a server
 // that does not know the kind has none, and neither has one a person took over.
 func (j Job) SeasonEnd() (SeasonEnd, time.Time) {
 	p, ok := ParsePick(j.ResumeRelease)

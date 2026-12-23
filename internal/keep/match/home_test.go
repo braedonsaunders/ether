@@ -347,8 +347,8 @@ func TestSearchOfFilmIsOneSearch(t *testing.T) {
 			t.Fatalf("%+v, %d searches, sent %v", j, *w.searches, w.sent)
 		}
 	}
-	full(w.look(time.Minute), 1)
-	full(w.look(7*time.Hour), 2)
+	full(w.look(time.Minute), 0)
+	full(w.look(7*time.Hour), 0)
 	w.sent = nil
 	w.answer = func(debrid.KeepAdd) (debrid.KeepReceipt, error) {
 		return debrid.KeepReceipt{Outcome: debrid.KeepUnsent}, debrid.ErrBlockedHash

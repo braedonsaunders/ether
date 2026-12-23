@@ -20,14 +20,14 @@ import (
 )
 
 func (p *pass) execute(ctx context.Context, j keep.Job, t *core.Title, d decision, now time.Time) runner.Result {
-	open, err := p.Store.TitleDispatches(ctx, j.KeepID, j.TitleKey)
+	own, err := p.Store.TitleDispatches(ctx, j.KeepID, j.TitleKey)
 	if err != nil {
 		return runner.Result{Err: err}
 	}
-	if len(open) != 0 {
+	if len(own) != 0 {
 		// BeginDispatch admits at most one open add per title of a keep. A
 		// finished one of this job was decided before the search (ownAdd).
-		if open[0].Downloading(j.ID) {
+		if own[0].Downloading(j.ID) {
 			r := d.result
 			r.Verdict = runner.Downloading
 			return r
@@ -38,16 +38,30 @@ func (p *pass) execute(ctx context.Context, j keep.Job, t *core.Title, d decisio
 	if err != nil {
 		return runner.Result{Err: err}
 	}
-	w := walk{stopped: stopped}
+	rooms, err := p.rooms(ctx, now)
+	if err != nil {
+		return runner.Result{Err: err}
+	}
+	open, err := p.Store.OpenAdds(ctx, hashes(d.candidates))
+	if err != nil {
+		return runner.Result{Err: err}
+	}
+	w := walk{stopped: stopped, open: open, rooms: rooms, released: t.Released, learned: map[int]time.Time{}}
 	for {
 		r, on := p.try(ctx, j, t, d, &w, now)
 		if !on {
+			if !w.rooms.none.IsZero() && r.WaitAccountFP == "" { // it still waits for a full account
+				p.nameFull(&r, &w)
+			}
 			return r
 		}
-		if (j.Kind == keep.JobSeason || p.repairs) && w.open != nil {
+		if (j.Kind == keep.JobSeason || p.repairs) && w.passed != nil {
 			// Nobody waits for the time it may be tried again: the season has
 			// other releases, and a repair is begun anew then.
-			note(&r, keep.HeldNote(w.open.ID, w.open.TorrentInfoHash(), w.again))
+			if !w.rooms.soon.IsZero() {
+				return p.waitForRoom(j, r, &w, w.passed, w.again)
+			}
+			note(&r, keep.HeldNote(w.passed.ID, w.passed.TorrentInfoHash(), w.again))
 			r.Verdict, r.Err, r.Found = runner.Exhausted, nil, ""
 			return r
 		}
@@ -56,14 +70,17 @@ func (p *pass) execute(ctx context.Context, j keep.Job, t *core.Title, d decisio
 
 var errPassedOver = errors.New("keep: every account that could take the release refused it or has its torrent")
 
-// walk is one step's way down the candidates.
+// walk is what one step learns on its way down the candidates.
 type walk struct {
-	stopped map[keep.OpenContent]bool // other titles' adds stopped at their file selection
-	next    int                       // the first candidate not gone past
-	open    *core.Release             // the first one gone past, though an account may take it later
-	why     error                     // what keeps it from being taken now
-	again   time.Time                 // when one of them may be tried again
-	left    error                     // an account that might take one cannot be read
+	stopped  map[keep.OpenContent]bool // other titles' adds stopped at their file selection
+	open     map[string][]string       // torrents with an open add and its accounts, stopped ones aside
+	rooms    rooms
+	learned  map[int]time.Time // the candidates that cannot be taken now, and when again if that is known
+	passed   *core.Release     // the first among them that an account may take later
+	why      error             // what keeps it from being taken now
+	again    time.Time         // when one of them may be tried again
+	left     error             // an account that might take one cannot be read
+	released time.Time         // the title
 }
 
 // try takes the first candidate the job may still send to the accounts.
@@ -76,56 +93,48 @@ type walk struct {
 func (p *pass) try(ctx context.Context, j keep.Job, t *core.Title, d decision, w *walk, now time.Time) (r runner.Result, on bool) {
 	r = d.result
 	r.Attempts = slices.Clone(r.Attempts)
-	eligible := false
 	var held time.Time // the earliest a release passed over may be tried again
 	stopHeld := func() runner.Result {
 		r.Verdict, r.Err, r.Found, r.SelectionStop, r.StopUntil = runner.Unverified, nil, "", keep.StopHeld, held
 		return r
 	}
-	i := -1
-	for at, rel := range d.candidates {
-		if rel.Protocol != core.ProtocolTorrent || !torrentHash(rel.TorrentInfoHash()) {
-			continue
-		}
-		eligible = true
-		if !p.marked.Allows(rel.TorrentInfoHash(), "") {
-			continue // never added and never waited for: match has noted it (keep.WrongFile)
-		}
-		if until := keep.HeldUntil(j.Attempts, rel.ID, rel.TorrentInfoHash(), now); !until.IsZero() {
-			held = sooner(held, until)
-			continue
-		}
-		if at >= w.next && !keep.Spent(j.Attempts, rel.ID, rel.TorrentInfoHash()) {
-			i = at
-			break
-		}
-	}
-	if len(d.candidates) == 0 && j.Reason == keep.ReasonPicked {
-		// Never reached (Resume.afterSearch): a pick without its row waits.
-		r.Verdict = runner.Retry
-		return r, false
-	}
+	all, eligible := p.choices(j, d.candidates, w, now)
+	i, again := next(all)
 	unread := func(err error) runner.Result {
 		r.Verdict, r.Err, r.Found = runner.AccountUnreadable, err, ""
 		return r
 	}
+	var waiting *core.Release // the first that may be taken later
+	if i < 0 {
+		for at, c := range all {
+			if c.until.IsZero() {
+				continue
+			}
+			if waiting == nil {
+				waiting = &d.candidates[at]
+			}
+			if _, known := w.learned[at]; !known {
+				held = sooner(held, c.until)
+			}
+		}
+	}
 	if i < 0 && w.left != nil && j.Adds < keep.MaxAdds {
 		return unread(w.left), false
 	}
-	if i < 0 && w.open != nil && j.Adds < keep.MaxAdds {
+	if i < 0 && waiting != nil && !w.rooms.soon.IsZero() && (j.Adds < keep.MaxAdds || j.CountsAnew()) {
+		return p.waitForRoom(j, r, w, waiting, again), false
+	}
+	if i < 0 && w.passed != nil && j.Adds < keep.MaxAdds {
 		// The other title may stay stopped for long: try again as rarely as
 		// for a release passed over.
-		r.Verdict, r.Found, r.FoundContent = runner.Retry, w.open.ID, w.open.TorrentInfoHash()
-		if !held.IsZero() {
-			w.again = sooner(w.again, held)
-		}
-		r.Err = &core.SourceCooldownError{Until: w.again, Cause: w.why}
+		r.Verdict, r.Found, r.FoundContent = runner.Retry, w.passed.ID, w.passed.TorrentInfoHash()
+		r.Err = &core.SourceCooldownError{Until: again, Cause: w.why}
 		return r, false
 	}
 	if i < 0 && !held.IsZero() && j.Adds < keep.MaxAdds {
 		return stopHeld(), false
 	}
-	if i < 0 || j.Adds >= keep.MaxAdds {
+	if i < 0 {
 		r.Verdict, r.ResumeRelease = runner.NoRelease, ""
 		if eligible || j.Adds >= keep.MaxAdds {
 			r.Verdict = runner.Exhausted
@@ -133,7 +142,7 @@ func (p *pass) try(ctx context.Context, j keep.Job, t *core.Title, d decision, w
 		return r, false
 	}
 	rel := d.candidates[i]
-	w.next = i + 1
+	w.learned[i] = time.Time{} // unless this ends the step
 	rel.InfoHash = rel.TorrentInfoHash()
 	if r.Search != nil {
 		chosen := *r.Search
@@ -148,7 +157,7 @@ func (p *pass) try(ctx context.Context, j keep.Job, t *core.Title, d decision, w
 		r.ResumeRelease = Resume{Version: 1, Source: rel.IndexerID, Release: rel.ID}.encode()
 	}
 	r.Verdict, r.FoundContent = runner.AddsOff, rel.InfoHash
-	// Only a disabled or missing provider, or a refusal of this release on
+	// A disabled, missing or full provider, or a refusal of this release on
 	// that account before anything was sent, lets the next account try. A
 	// release every account refused or had off is excluded for the job.
 	refused, accounts := false, p.accounts
@@ -157,9 +166,10 @@ func (p *pass) try(ctx context.Context, j keep.Job, t *core.Title, d decision, w
 	elsewhere := false // an account has its add open for another title, stopped
 	barred := false    // an account did not get this torrent done (keep.Exclusion)
 	off := false       // an account that takes adds takes none now
-	var again time.Time
+	full := false      // an account is full and passed over
+	var free time.Time // when that ends
 	bar := func(until time.Time) {
-		barred, again = true, sooner(again, until)
+		barred, free = true, sooner(free, until)
 	}
 	if !keep.ValidRelease(rel.InfoHash, rel.Size) {
 		// Its own fields cannot be recorded on a dispatch (a negative
@@ -180,12 +190,35 @@ func (p *pass) try(ctx context.Context, j keep.Job, t *core.Title, d decision, w
 		}
 		r.Verdict, r.Err, r.Found = runner.AddsOff, nil, ""
 	}
+	pass := func(until time.Time, why error) {
+		if w.passed == nil {
+			w.passed, w.why = &rel, why
+		}
+		w.learned[i], w.again = until, sooner(w.again, until)
+	}
+	if on := w.open[rel.InfoHash]; len(on) > 0 {
+		// Another title's add of it is on its way, or nobody knows yet whether it
+		// is. It goes to no other account before that is settled, and the title
+		// waits for that. Of an account that cannot be read nobody learns it: then
+		// another release goes, unless the job has only this one.
+		if j.Reason != keep.ReasonPicked && j.Kind != keep.JobSeason && !p.repairs && !slices.ContainsFunc(p.accounts, func(a debrid.KeepInventory) bool {
+			return !a.Left && slices.Contains(on, a.Fingerprint)
+		}) {
+			pass(now.Add(time.Hour), keep.ErrDispatchOpen)
+			return r, true
+		}
+		r.Verdict, r.Err, r.Found = runner.Retry, keep.ErrDispatchOpen, rel.ID
+		return r, false
+	}
 	var left error // accounts nobody waits for, which did not get to say
 	for _, a := range accounts {
 		if p.repairs && a.Fingerprint != p.repair.Account {
 			continue
 		}
 		x, out := p.excluded[keep.OpenContent{ContentKey: rel.InfoHash, AccountFP: a.Fingerprint}]
+		if x.SendOnly() && (x.Passed || p.stands(a, rel.InfoHash)) {
+			out = false // what is there is followed, and nothing is sent (keep.BeginDispatch)
+		}
 		if out && !x.Passed && !x.Over && !a.NoAdds {
 			bar(x.Until)
 			continue
@@ -202,6 +235,15 @@ func (p *pass) try(ctx context.Context, j keep.Job, t *core.Title, d decision, w
 			met(a, x)
 			continue
 		}
+		if until := w.rooms.full[a.CredentialFP]; takes(a) && !until.IsZero() {
+			if until.After(now.Add(waitedFor)) {
+				full = true
+				continue
+			}
+			r.Verdict, r.Err, r.Found = runner.Retry, &core.SourceCooldownError{Until: until, Cause: core.ErrDownloadLimit}, rel.ID
+			p.nameFull(&r, w)
+			return r, false
+		}
 		if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) < core.DebridProviderTimeout {
 			r.Verdict, r.Err, r.Found = runner.Retry, context.DeadlineExceeded, rel.ID
 			return r, false
@@ -217,18 +259,32 @@ func (p *pass) try(ctx context.Context, j keep.Job, t *core.Title, d decision, w
 		if err != nil && (!receipt.Sent || receipt.Outcome == debrid.KeepRejected || receipt.Outcome == debrid.KeepFailed) {
 			r.Found = rel.ID
 		}
-		full := receipt.Sent && receipt.Outcome == debrid.KeepRejected && errors.Is(err, core.ErrDownloadLimit)
-		if full || !receipt.Sent && receipt.Outcome != debrid.KeepPending && debrid.KeepAccountWait(err) {
+		waits := !receipt.Sent && receipt.Outcome != debrid.KeepPending && debrid.KeepAccountWait(err)
+		if waits {
 			r.WaitProviderID, r.WaitAccountFP, r.ReleaseDate = a.ProviderID, a.Fingerprint, t.Released
 		}
 		if row.ID != "" {
 			r.Search = nil // recorded with the add's start
 			r.Attempts = slices.DeleteFunc(r.Attempts, refusal.Same)
 			p.answer(ctx, j, t, a, rel, row, receipt, now, &r)
-			if full {
-				r.Settle.AccountFull = true
+			if receipt.Sent && receipt.Outcome == debrid.KeepRejected && errors.Is(err, core.ErrDownloadLimit) {
+				// Every job knows it once this is settled, and then goes on to
+				// the next account (runner.Continuation).
+				until := now.Add(fullFor)
+				if at := core.SourceRetryAt(err); at.After(until) {
+					until = at
+				}
+				r.Settle.FullUntil = until
+				w.rooms = w.rooms.with(p.takers(), a.CredentialFP, until)
+				r.NoRoom = w.rooms.none
+				p.nameFull(&r, w)
+			} else if receipt.Sent && (receipt.Outcome == debrid.KeepRejected || receipt.Outcome == debrid.KeepFailed) && w.rooms.besides(a.CredentialFP) {
+				p.nameFull(&r, w)
+				if r.Settle.No = saidNo(err); r.Settle.No != "" || j.Kind != keep.JobSeason {
+					r.NoRoom = w.rooms.soon // it was no try of the season's then: the release is as good for the full one
+				}
 			}
-			if receipt.Sent && receipt.Outcome == debrid.KeepRejected && debrid.KeepHeld(err) {
+			if r.Settle.No == "" && receipt.Sent && receipt.Outcome == debrid.KeepRejected && debrid.KeepHeld(err) {
 				r.Settle.Held = true
 			}
 			if r.Settle != nil && r.Settle.Receipt.Outcome == keep.ReceiptUnsent && errors.Is(err, core.ErrDebridAuth) {
@@ -283,24 +339,51 @@ func (p *pass) try(ctx context.Context, j keep.Job, t *core.Title, d decision, w
 			r.Verdict, r.Err, r.Found = runner.AddsOff, nil, ""
 			continue
 		}
+		if waits {
+			for _, o := range p.accounts { // one before it that is full is named, as ever
+				if o.CredentialFP == a.CredentialFP {
+					break
+				} else if takes(o) && !w.rooms.full[o.CredentialFP].IsZero() {
+					p.nameFull(&r, w)
+					break
+				}
+			}
+		}
 		return r, false
 	}
-	pass := func(until time.Time, why error) {
-		if w.open == nil {
-			w.open, w.why = &rel, why
-		}
-		w.again = sooner(w.again, until)
-	}
 	if barred && j.Reason != keep.ReasonPicked {
-		if latest := now.Add(keep.HeldFor); again.After(latest) && j.Kind != keep.JobSeason {
-			again = latest
+		if latest := now.Add(keep.HeldFor); free.After(latest) && j.Kind != keep.JobSeason {
+			free = latest
 		}
 		if refused || !here.IsZero() {
 			// Another account said no. A refusal is noted as one that ends:
 			// it must not be asked for again before, on any way back to this
 			// release, nor spend it for the account it is barred from now.
-			here = sooner(here, again)
+			here = sooner(here, free)
 		}
+	}
+	if full && left == nil {
+		// A full account was not asked, so whatever the others said the release is
+		// neither spent nor held. It is not noted either: to ask them again sends
+		// nothing, and there may be another account by then.
+		var again time.Time // when one of the others may take it
+		if barred {
+			again = sooner(again, free)
+		}
+		if !here.IsZero() {
+			again = sooner(again, here)
+		}
+		if elsewhere {
+			again = sooner(again, now.Add(keep.HeldFor))
+		}
+		if j.Reason == keep.ReasonPicked {
+			return p.waitForRoom(j, r, w, &rel, again), false // a pick never moves to another release
+		}
+		if again.IsZero() {
+			again = w.rooms.soon
+		}
+		pass(sooner(again, w.rooms.soon), core.ErrDownloadLimit)
+		return r, true
 	}
 	if elsewhere && !(barred && refused) {
 		pass(now.Add(keep.HeldFor), keep.ErrDispatchOpen)
@@ -323,13 +406,16 @@ func (p *pass) try(ctx context.Context, j keep.Job, t *core.Title, d decision, w
 	if left != nil {
 		// Another release may go to an account that can be read. This one is
 		// not refused: not every account was asked.
+		if full && j.Kind == keep.JobSeason {
+			return p.waitForRoom(j, r, w, &rel, time.Time{}), false // it ends, and not for its release
+		}
 		if w.left = left; (refused || barred) && j.Reason != keep.ReasonPicked {
 			return r, true
 		}
 		return unread(left), false
 	}
 	if barred && j.Reason != keep.ReasonPicked {
-		pass(again.Add(rand.N(5*time.Minute)), &keep.ExcludedError{Until: again})
+		pass(free.Add(rand.N(5*time.Minute)), &keep.ExcludedError{Until: free})
 		return r, true
 	}
 	if refused {

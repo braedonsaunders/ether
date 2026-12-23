@@ -437,7 +437,7 @@ func (st *seasonState) settle(over map[int64]*Job, now time.Time) {
 		switch what, until := j.SeasonEnd(); {
 		case what == EndRelease:
 			st.send(l.Content).Refused = true
-		case what == EndAccount:
+		case what == EndAccount, what == EndNoRoom:
 			t := st.send(l.Content)
 			t.Until, t.Account = ms(until), true
 		case what == EndEpisode:
@@ -526,6 +526,9 @@ func (st *seasonState) noteRead(content string, keeps []int64, got map[int64]Fil
 // noAccount reports that a season's job ended because no account took an add of
 // anything, not only of its release.
 func (j Job) noAccount() bool {
+	if what, _ := j.SeasonEnd(); what == EndNoRoom {
+		return true
+	}
 	a, _ := j.LastAttempt()
 	return a.Outcome == "account-full" || a.Outcome == "no-account"
 }

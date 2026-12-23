@@ -629,6 +629,7 @@ func testDuePlans(t *testing.T, backlog bool) {
 		{"due jobs", "keep_jobs_due_at", dueJobsSQL + limit(64), nil},
 		{"wait providers", "keep_jobs_wait_account", nextWaitingProvider, []any{""}},
 		{"reset account", "keep_jobs_wait_account", resetWaitsSQL, []any{nowMS, "p", "user"}},
+		{"who waits for an account", "keep_jobs_wait_account", waitForAccountSQL + order, nil},
 		{"earliest flag", "keep_jobs_flag", earliestFlagSQL, nil},
 		{"due flags", "keep_jobs_flag", dueFlagsSQL, []any{nowMS}},
 		{"earliest due", "keep_jobs_due_at", earliestDueSQL, nil},

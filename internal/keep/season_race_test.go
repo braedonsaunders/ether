@@ -302,7 +302,7 @@ func seasonWriters() []seasonWriter {
 		}},
 		{"other accounts", seasons, func(w *showWorld) {
 			w.exec(`UPDATE keep_seasons SET sends='[{"content":"a","until":9,"account":true}]'`)
-		}, func(w *showWorld, ctx context.Context) error { return w.s.askAccounts(ctx, testEpoch) }},
+		}, func(w *showWorld, ctx context.Context) error { return w.s.askAccounts(ctx) }},
 		{"the daily walk", seasons, func(w *showWorld) { w.exec(`UPDATE keep_seasons SET show_key=show_key+1`) }, daily((*Store).pruneSeasonTurns)},
 	}
 }

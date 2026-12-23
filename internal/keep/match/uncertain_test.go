@@ -264,7 +264,7 @@ func TestUncertainAddRekept(t *testing.T) {
 		first int // the new job's first candidate
 		sends []string
 	}{
-		{"same release, same account: refused until the old add closes", 0, []string{"r000", "r000"}},
+		{"same release, same account: not asked for until the old add closes", 0, []string{"r000", "r000"}},
 		{"another release: sent at once", 1, []string{"r000", "r001"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -299,7 +299,7 @@ func TestUncertainAddRekept(t *testing.T) {
 				}
 				return
 			}
-			if r.Settle != nil || refused != 1 || len(sends) != 1 || r.Verdict != runner.Retry || r.Found != "r000" {
+			if r.Settle != nil || refused != 0 || len(sends) != 1 || r.Verdict != runner.Retry || !errors.Is(r.Err, keep.ErrDispatchOpen) || r.Found != "r000" {
 				t.Fatalf("while the old add is open: sends %v, refused %d, result %+v", sends, refused, r)
 			}
 			// The old add's clean miss closes it (its job is gone), once a
@@ -313,7 +313,7 @@ func TestUncertainAddRekept(t *testing.T) {
 				t.Fatalf("still open %v", open)
 			}
 			r = s.NewPass().Run(ctx, leaseJob(t, s, must(s.Store.Job(ctx, j2.ID))))
-			if r.Settle == nil || !slices.Equal(sends, tc.sends) || refused != 1 {
+			if r.Settle == nil || !slices.Equal(sends, tc.sends) || refused != 0 {
 				t.Fatalf("after the close: sends %v, refused %d, result %+v", sends, refused, r)
 			}
 		})

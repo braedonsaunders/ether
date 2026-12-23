@@ -83,6 +83,14 @@ type Result struct {
 	// private (the review or any sighting): resolve stores the pick as
 	// private whatever else the result carries.
 	PickPrivate bool
+	// NoRoom: every account that takes adds is full, and until when. With a
+	// Settle of an add that was refused for that, the account it went to counts.
+	// Of an add that another account did not take also, and of a season's job: a
+	// full one was not asked, and until when.
+	NoRoom time.Time
+	// Anew: the job begins to wait for room, and its adds are counted anew
+	// (keep.Job.CountAnew).
+	Anew bool
 	// Settle settles the step's open dispatch, in place of Publish: the
 	// runner applies it and the job's continuation (Continuation) in one
 	// transaction, keep.SettleDispatch, under the job's latest lease.
@@ -172,7 +180,7 @@ func transition(j keep.Job, e event) (keep.Job, bool) {
 // (the step's result; empty for reconciliation) with the verdict the
 // settlement implies. A bind ends the job; a row still open keeps it
 // waiting until exactly the row's next reading; a closed row lets it go on
-// at once unless the account is full; a release keeps r's verdict. The
+// at once unless every account is full; a release keeps r's verdict. The
 // owner's inline settlement and reconciliation both use it. SettleDispatch
 // preserves selection waits and makes the job due for adoption or a
 // newly actionable selection after reconciliation.
@@ -190,11 +198,25 @@ func Continuation(r Result) func(keep.Job, keep.Settled, time.Time) (keep.Job, e
 		case keep.DispatchFollow, keep.DispatchResume:
 			r.Verdict = Downloading
 		case keep.DispatchWait, keep.DispatchClose:
-			if a == keep.DispatchClose && r.Settle != nil && r.Settle.AccountFull {
-				// The attempt was charged. Leave this release eligible.
-				if j.Adds >= keep.MaxAdds {
-					r.Verdict = Exhausted
+			if a == keep.DispatchClose && r.Settle != nil && !r.Settle.FullUntil.IsZero() {
+				at := r.NoRoom
+				if !s.Full || at.IsZero() {
+					at, r.NoRoom = r.Settle.FullUntil, time.Time{}
 				}
+				r.Err = &core.SourceCooldownError{Until: at, Cause: core.ErrDownloadLimit}
+				switch {
+				case s.Full && r.NoRoom.IsZero():
+					until = now // another account may take it now
+				case !s.Full && j.Adds >= keep.MaxAdds:
+					r.Verdict = Exhausted // it was charged, before keep/46
+				}
+				break
+			}
+			if a == keep.DispatchClose && r.Settle != nil && !r.NoRoom.IsZero() && j.Kind != keep.JobSeason && j.CountsAnew() {
+				// The last of its adds, and a full account was not asked. The title
+				// waits for that from here on: there may be room before the next step.
+				until, r.Anew = r.NoRoom, true
+				r.Verdict, r.Err = Retry, &core.SourceCooldownError{Until: until, Cause: core.ErrDownloadLimit}
 				break
 			}
 			r.Verdict, r.Err = Retry, nil
@@ -336,6 +358,9 @@ func resolve(j keep.Job, e event) keep.Job {
 		j.Status, j.Outcome = keep.JobFailed, keep.JobExhausted
 		j.RetryAt, j.WaitUntil, j.WaitingSince, j.Park = time.Time{}, time.Time{}, time.Time{}, ""
 	}
+	if repairs && !e.adding && j.Status == keep.JobParked && !r.NoRoom.IsZero() {
+		j.RepairWithoutRoom(r.NoRoom)
+	}
 	if repairs && !e.adding && j.Status == keep.JobParked && (j.Sent() || j.Park != "" || !e.now.Before(j.CreatedAt.Add(keep.SeasonJobWait))) {
 		// A repair sends once, whatever became of that, and waits a day at most
 		// where nothing says until when. Else the other titles of its torrent
@@ -350,12 +375,10 @@ func resolve(j keep.Job, e event) keep.Job {
 		}
 	}
 	j.StopSelection(r.SelectionStop, r.StopUntil)
-	j.SetAccountWait(r.WaitProviderID, r.WaitAccountFP, e.now, r.ReleaseDate)
-	// A paid retry on a full account uses the normal rematch interval.
-	// A short backoff would exhaust the job before it can show the wait.
-	if j.Status == keep.JobParked && r.Settle != nil && r.Settle.AccountFull && j.WaitUntil.Before(e.now.Add(6*time.Hour)) {
-		j.WaitUntil = e.now.Add(6 * time.Hour)
+	if r.Anew && j.Status == keep.JobParked {
+		j.CountAnew()
 	}
+	j.SetAccountWait(r.WaitProviderID, r.WaitAccountFP, e.now, r.ReleaseDate)
 	if picked && (j.Status == keep.JobParked || j.Status == keep.JobFailed) {
 		j.Reason = keep.ReasonPicked
 	}
@@ -372,7 +395,8 @@ func resolve(j keep.Job, e event) keep.Job {
 // seasonEnd is the one rule for how a season's job ends, what that is about and
 // until when. It goes on while an add of it is open. Without one it is over once
 // it has sent its release, whatever became of that, once the release cannot be
-// had or its title cannot use it, and SeasonJobWait after it was made.
+// had or its title cannot use it, and SeasonJobWait after it was made. With a full
+// account that was not asked (NoRoom) that is about the room.
 func seasonEnd(j keep.Job, e event) (what keep.SeasonEnd, until time.Time, over bool) {
 	r := e.result
 	if r.Verdict == Matched || e.adding {
@@ -380,6 +404,8 @@ func seasonEnd(j keep.Job, e event) (what keep.SeasonEnd, until time.Time, over 
 	}
 	last, _ := j.LastAttempt()
 	switch {
+	case !r.NoRoom.IsZero():
+		return keep.EndNoRoom, r.NoRoom, true
 	case j.Sent():
 	case r.Verdict == Unreleased, r.Verdict == Renumbered, IsPermanent(r.Err) && r.SelectionStop == "":
 		return keep.EndNothing, time.Time{}, true

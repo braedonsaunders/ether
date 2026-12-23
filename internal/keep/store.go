@@ -188,8 +188,9 @@ type Job struct {
 	Status          JobStatus
 	Outcome         JobOutcome
 	Reason          string
-	Adds            int // adds sent, against the per-job cap
-	Tried           int // releases tried
+	Adds            int  // adds sent, against the per-job cap
+	anew            bool // CountAnew
+	Tried           int  // releases tried
 	Attempts        []Attempt
 	RetryAt         time.Time
 	OwnerNode       string

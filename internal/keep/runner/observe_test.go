@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/debrid"
 	"github.com/braedonsaunders/ether/internal/keep"
 )
@@ -218,12 +219,18 @@ func TestAccountWaitReload(t *testing.T) {
 				t.Fatal(first)
 			}
 			credential = replacement
+			if replacement != "" {
+				h.step = func(context.Context, keep.Job) Result {
+					return Result{WaitProviderID: "p", WaitAccountFP: "a", Err: &core.SourceCooldownError{Until: start.Add(48 * time.Hour), Cause: core.ErrDownloadLimit}}
+				}
+			}
 			r := Runner{Store: h.s, Reconcile: h.rec}
 			r.AccountsChanged(ctx)
 			next := h.settle()
 			got := must(h.view.Job(ctx, j.ID))
 			if replacement != "" {
-				if next.wait != first.wait || got.FlagAt.IsZero() {
+				// It looks again, for another account may be there, and goes on waiting.
+				if next.wait != first.wait || !got.FlagAt.Equal(start.Add(6*time.Hour)) || h.visited(j.ID) != 1 {
 					t.Fatal("lost wait", got)
 				}
 			} else if next.armed || !got.FlagAt.IsZero() || got.WaitAccountFP != "" || got.Status != keep.JobDone {

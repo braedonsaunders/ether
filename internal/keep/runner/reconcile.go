@@ -27,6 +27,7 @@ type Reconcile struct {
 	// it finds under a new id.
 	RemovalStarted func(ctx context.Context, credential, item, hash string) (bool, error)
 	changed        atomic.Bool
+	edited         atomic.Bool // AccountsChanged, not yet seen to (keep.Store.AccountsEdited)
 	// Removals works one page of removing records after a cursor with the
 	// database clock: debrid.Service.RecoverKeepRemovals. Nil: none.
 	Removals func(ctx context.Context, clock func(context.Context) (time.Time, error), after string, limit int, fence debrid.KeepRemovalFence) (debrid.KeepRemovalPage, error)

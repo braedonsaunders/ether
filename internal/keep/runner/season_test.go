@@ -49,7 +49,9 @@ func TestSeasonJobVerdicts(t *testing.T) {
 		{name: "failed on one account, sent", adds: 1, had: note("failed", "acct"), want: "failed no-release", end: keep.EndAccount},
 		{name: "stood still, sent", adds: 1, had: note("stalled", "acct"), want: "failed no-release", end: keep.EndAccount},
 		{name: "answer lost, sent", adds: 1, had: note("unconfirmed-miss", ""), want: "failed no-release", end: keep.EndAccount},
-		{name: "account full, sent", adds: 1, had: note("account-full", ""), want: "failed no-release", end: keep.EndAccount},
+		{name: "every account full", result: Result{NoRoom: now.Add(time.Hour)}, want: "failed no-release", end: keep.EndNoRoom},
+		{name: "another said no beside a full one, sent", adds: 1, had: note("failed", "acct"), result: Result{NoRoom: now.Add(time.Hour)}, want: "failed no-release", end: keep.EndNoRoom},
+		{name: "account full, sent, without keep/46", adds: 1, had: note("account-full", ""), want: "failed no-release", end: keep.EndAccount},
 		{name: "without its file", adds: 1, had: note(keep.AttemptNoFile, ""), want: "failed no-release", end: keep.EndEpisode},
 	} {
 		for _, at := range []struct {

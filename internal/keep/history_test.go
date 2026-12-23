@@ -164,7 +164,7 @@ func TestHistoryAdds(t *testing.T) {
 		}, "arrived"},
 		{"refused", false, false, receipt(Receipt{Outcome: ReceiptRejected}), "refused"},
 		{"account full", false, false, func(Dispatch) Settlement {
-			return Settlement{Receipt: Receipt{Outcome: ReceiptRejected}, AccountFull: true}
+			return Settlement{Receipt: Receipt{Outcome: ReceiptRejected}, FullUntil: time.Now().Add(HeldFor)}
 		}, "account-full"},
 		{"failed", false, false, receipt(Receipt{Outcome: ReceiptFailed}), "failed"},
 		{"missed", false, false, reading(missed), "not-arrived"},

@@ -166,6 +166,34 @@ func KeepContentRefused(err error) bool {
 	return errors.Is(err, errKeepNotChosen) || errors.Is(err, errKeepDead)
 }
 
+// KeepNo is what a provider's no to an add that was sent is about.
+type KeepNo uint8
+
+const (
+	KeepNoUse      KeepNo = iota // the content, on any account; or it is no such answer
+	KeepNoBlocked                // the account blocks the torrent, or says that its item failed
+	KeepNoDeclined               // the account does not take the torrent now: declined, too large, there already, gone again
+	KeepNoUncached               // the account does not have it, and nothing may be downloaded
+)
+
+// KeepNoOf classifies the error of an add that was rejected or failed.
+func KeepNoOf(err error) KeepNo {
+	is := func(of ...error) bool {
+		return slices.ContainsFunc(of, func(e error) bool { return errors.Is(err, e) })
+	}
+	switch {
+	case is(errKeepDead, core.ErrWrongContent, errNoVideo, core.ErrReleaseRejected, core.ErrNoUsableFile, core.ErrNoMatchingReleaseFile, core.ErrNotMediaFile):
+		return KeepNoUse
+	case is(ErrBlocked, errKeepItemFailed):
+		return KeepNoBlocked
+	case is(ErrAddRefused, ErrTooLarge, ErrGone, errKeepHeld, core.ErrDownloadRefused):
+		return KeepNoDeclined
+	case is(core.ErrNotCached): // the ones above say so too, and it wraps ErrPrivateUncached
+		return KeepNoUncached
+	}
+	return KeepNoUse
+}
+
 // KeepFileMissing reports that an add or a selection ended because the torrent
 // has no file for the title, or none to tell from others: that says nothing of
 // the torrent for another title.

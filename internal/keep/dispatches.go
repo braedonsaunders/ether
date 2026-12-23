@@ -309,7 +309,7 @@ VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'[]',0,?,?,?) ON CO
 		}
 		// Asked once the row is this add's own: another add of the torrent
 		// on this account has ended by now, and said how.
-		if err := st.excluded(ctx, j, d.AccountFP, d.ReleaseID, d.ContentKey, at); err != nil {
+		if err := st.excluded(ctx, j, d, at); err != nil {
 			return err
 		}
 		out, err = scanDispatch(tx.QueryRowContext(ctx, `UPDATE keep_dispatches SET authorized_at=?,read_at=?,updated_at=? WHERE id=? RETURNING `+dispatchColumns,
@@ -718,6 +718,24 @@ func (s *Store) StoppedAdds(ctx context.Context) (map[OpenContent]bool, error) {
 		out[o] = true
 	}
 	return out, rows.Err()
+}
+
+// OpenAdds are the accounts on which each of the torrents has an open add, but for
+// one that is stopped at its file selection. That one was answered: a title that
+// is stopped can have sent another add since, and what became of that is not known.
+func (s *Store) OpenAdds(ctx context.Context, contents []string) (map[string][]string, error) {
+	out := map[string][]string{}
+	for part := range slices.Chunk(contents, 100) {
+		if err := s.each(ctx, `SELECT d.content_key,d.account_fp FROM keep_dispatches d LEFT JOIN keep_jobs j ON j.id=d.job_id WHERE (COALESCE(j.selection_stop,'')='' OR d.state='`+DispatchAuthorized+`') AND d.content_key IN (`+marks(len(part))+`)`, func(rows *sql.Rows) error {
+			var o OpenContent
+			err := rows.Scan(&o.ContentKey, &o.AccountFP)
+			out[o.ContentKey] = append(out[o.ContentKey], o.AccountFP)
+			return err
+		}, anys(part)...); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
 }
 
 // dueRow scans the row ID and deadline in front of a dispatch's columns.

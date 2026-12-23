@@ -53,6 +53,10 @@ type RepairEnv struct {
 // SetRepairs is called once, before the store is used.
 func (s *Store) SetRepairs(env RepairEnv) { s.changes.repairs = env }
 
+// repairHeld is the outcome of a repair whose account has the torrent under an item
+// that Keep may not use, until a time: an edit of the accounts changes nothing there.
+const repairHeld = "held"
+
 // repairRecord is a row of keep_repairs. outcome is what the losses rest for
 // until then.
 type repairRecord struct {
@@ -70,6 +74,7 @@ type lossFacts struct {
 	record  repairRecord
 	proves  bool      // the account can prove that it does not have an item
 	free    time.Time // when the account has a repair left
+	room    time.Time // until when the account is full (keep_account_full)
 	unfit   bool      // the torrent had nothing for this title
 }
 
@@ -99,8 +104,12 @@ func (f lossFacts) next(now time.Time) lossNext {
 		return rest(lossSent)
 	case f.record.until.After(now) && f.unfit:
 		return lossNext{until: f.record.until, why: lossUnfit}
+	case f.record.until.After(now) && f.record.outcome == repairHeld:
+		return lossNext{until: f.record.until, why: lossWait}
 	case f.record.until.After(now):
 		return lossNext{until: f.record.until, why: f.record.outcome}
+	case f.room.After(now):
+		return lossNext{until: f.room, why: lossWait}
 	case f.times >= RepeatedLosses && !f.record.started.IsZero() && daily.After(now):
 		return lossNext{until: daily, why: lossDaily}
 	case f.free.After(now):
@@ -183,6 +192,9 @@ func restAfter(last Attempt, now time.Time) (until time.Time, why string) {
 	case EndEpisode:
 		return day, lossDaily
 	case EndAccount:
+		if last.Outcome == attemptHeld && at.After(now) {
+			return at, repairHeld
+		}
 		if at.After(now) {
 			return at, lossWait
 		}
@@ -229,6 +241,12 @@ func (s *Store) repairEnded(ctx context.Context, j Job) error {
 	}
 	if p.Content == "" {
 		return nil
+	}
+	if ok && p.End == EndNoRoom {
+		if err := s.lockLeader(ctx); err != nil {
+			return err
+		}
+		return s.notBegun(ctx, p)
 	}
 	now, err := s.DatabaseTime(ctx)
 	if err != nil {
@@ -300,6 +318,26 @@ func (s *Store) repairSent(ctx context.Context, content, account string, n int) 
 	if n < 0 && errors.Is(err, ErrStale) {
 		return nil
 	}
+	return err
+}
+
+// notBegun gives back the place and the day of a repair that its account had no
+// room for, and has the torrent rest until there is some. That started is 0 beside a
+// time says that it is for this (repairsHaveRoom). The caller holds the leadership.
+func (s *Store) notBegun(ctx context.Context, p Pick) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE keep_repairs SET started=0,until=?,outcome=? WHERE content_key=? AND account_fp=?`, p.EndUntil, lossWait, p.Content, p.Account)
+	return err
+}
+
+// repairsHaveRoom ends that torrents rest because their account could take nothing
+// (lossWait): those of one that has room now, which were not begun, or after an edit of
+// the accounts all, also those whose try was in vain. When their losses are looked at is
+// another matter (changeLosses). The caller holds the leadership.
+func (s *Store) repairsHaveRoom(ctx context.Context, where string, args ...any) error {
+	if ok, err := s.lossesKnown(ctx); err != nil || !ok {
+		return err
+	}
+	_, err := s.db.ExecContext(ctx, `UPDATE keep_repairs SET until=0 WHERE until>0 AND outcome='`+lossWait+`' AND `+where, args...)
 	return err
 }
 
@@ -840,6 +878,11 @@ func (s *Store) repairTorrent(ctx context.Context, lost LostTorrent) (bool, erro
 	if err != nil {
 		return false, err
 	}
+	accounts, _ := s.listAccounts()
+	full, err := s.FullAccounts(ctx, slices.Collect(maps.Values(accounts.Configured)), now)
+	if err != nil {
+		return false, err
+	}
 	free := places[lost.Account]
 	if record.started.After(now.Add(-repairsWithin)) {
 		free = time.Time{} // it has its place
@@ -873,7 +916,7 @@ func (s *Store) repairTorrent(ctx context.Context, lost LostTorrent) (bool, erro
 	var ready []lossLead
 	for _, id := range slices.Sorted(maps.Keys(titles)) {
 		t := titles[id]
-		f := lossFacts{bar: t.bar, working: working[id] || puttingBack, addOpen: adding || open[id], times: t.loss.times, record: record, free: free, unfit: t.loss.why == lossUnfit,
+		f := lossFacts{bar: t.bar, working: working[id] || puttingBack, addOpen: adding || open[id], times: t.loss.times, record: record, free: free, room: full[accounts.Configured[t.provider]], unfit: t.loss.why == lossUnfit,
 			proves: s.changes.repairs.Proves == nil || s.changes.repairs.Proves(t.provider)}
 		next[id] = f.next(now)
 		if next[id] == (lossNext{}) {

@@ -444,7 +444,7 @@ func TestNewItemEndsExclusion(t *testing.T) {
 		{"not sent", &Settlement{Receipt: Receipt{Outcome: ReceiptUnsent}}, false},
 		{"no answer", &Settlement{Receipt: Receipt{Outcome: ReceiptUncertain}}, false},
 		{"the account has it", &Settlement{Receipt: Receipt{Outcome: ReceiptRejected}, Held: true}, false},
-		{"the account is full", &Settlement{Receipt: Receipt{Outcome: ReceiptRejected}, AccountFull: true}, false},
+		{"the account is full", &Settlement{Receipt: Receipt{Outcome: ReceiptRejected}, FullUntil: time.Now().Add(HeldFor)}, false},
 		{"refused", &Settlement{Receipt: Receipt{Outcome: ReceiptRejected}}, false},
 		{"an item that was there", new(made("T1", "", ClaimOriginReused)), false},
 		{"a new item", new(made("T1", "", ClaimOriginCreated)), true},
@@ -477,7 +477,9 @@ func TestPickPassesExclusion(t *testing.T) {
 	ctx := t.Context()
 	check(t, w.s.exclude(ctx, "a", hashA, attemptFailed, w.clock.db))
 	j := Job{Reason: ReasonPicked}
-	ask := func(account string) error { return w.s.excluded(ctx, j, account, "rel", hashA, w.clock.db) }
+	ask := func(account string) error {
+		return w.s.excluded(ctx, j, Dispatch{AccountFP: account, ReleaseID: "rel", ContentKey: hashA}, w.clock.db)
+	}
 	check(t, ask("a"))
 	j.Attempts = []Attempt{{ReleaseID: "rel", Outcome: attemptFailed, Content: hashA, Account: "a"}, {ReleaseID: "rel", Outcome: "refused", Content: hashA}}
 	var no *ExcludedError
@@ -613,7 +615,7 @@ func TestExclusions(t *testing.T) {
 				if want := tc.want[on]; !x.Until.Equal(want.Until) || x.Passed != want.Passed || x.Reason != want.Reason || x.Over != want.Over {
 					t.Errorf("%v: %v, want %v", on, x, want)
 				}
-				if gate := w.s.excluded(ctx, tc.job, on.AccountFP, "rel", on.ContentKey, tc.now); (gate != nil) != (ok && !x.Passed && !x.Over) {
+				if gate := w.s.excluded(ctx, tc.job, Dispatch{AccountFP: on.AccountFP, ReleaseID: "rel", ContentKey: on.ContentKey}, tc.now); (gate != nil) != (ok && !x.Passed && !x.Over) {
 					t.Errorf("%v: read as %v %v, the add gets %v", on, ok, x, gate)
 				}
 			}

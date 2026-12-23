@@ -56,8 +56,15 @@ type Settlement struct {
 	// It is also why a selection that has none left ended the add.
 	// StopUntil, with a SelectionStop, is when that refusal ends; zero when
 	// it has no such time (Dispatch.Stopped).
-	StopUntil   time.Time
-	AccountFull bool // a confirmed refusal that does not spend the release
+	StopUntil time.Time
+	// FullUntil, with a rejected add: the account has no room, and takes no add
+	// before then (noteFull). Once that is kept the add is none: it is not
+	// counted, and says nothing of the release.
+	FullUntil time.Time
+	// No, with a rejected or failed add, is what its account said (NoDeclined,
+	// NoUncached, NoBlocked) while a full one was not asked. The torrent is left
+	// out on that account alone, and the release is not spent.
+	No string
 	// Held: the account answered that it has the torrent already, under an
 	// item that is not the add's. Nothing was added; the release is passed
 	// over there (HeldUntil), not spent.
@@ -113,6 +120,9 @@ type Settled struct {
 	// for an evidence park.
 	StopUntil time.Time
 	Decision  DispatchDecision
+	// Full: it is kept that the account has no room (Settlement.FullUntil). Room:
+	// one that had none has one download less.
+	Full, Room bool
 	// Charged: this settlement counted the send in the job's adds.
 	Charged bool
 	// Bound: the item became the job's choice.
@@ -203,6 +213,7 @@ func (s *Store) SettleDispatch(ctx context.Context, by Settler, in Settlement, n
 		return Settled{}, errInlineLookup
 	}
 	var out Settled
+	freed := "" // the account that has room again (Settled.Room)
 	err := s.tx(ctx, func(tx *sql.Tx) error {
 		st := s.WithTx(tx)
 		st.quiet = s.quiet || inline
@@ -340,9 +351,20 @@ func (s *Store) SettleDispatch(ctx context.Context, by Settler, in Settlement, n
 			outcome = in.Unusable
 		}
 		closed := dec.Action == DispatchClose
+		noRoom := closed && outcome == attemptFull
+		if noRoom {
+			if noRoom, err = st.applied(ctx, "keep", roomStep); err != nil {
+				return err
+			}
+			if noRoom {
+				dec.Charge = false
+				j.takeBack()
+			}
+		}
 		// there: the account did not get the torrent done, by its own word or
 		// as it stood still. Any other end says nothing about the account.
-		there := closed && (ended == attemptStalled || ended == "" && outcome == attemptFailed && failedThere(in))
+		no := closed && ended == "" && in.No != "" && (in.Receipt.Outcome == ReceiptRejected || in.Receipt.Outcome == ReceiptFailed)
+		there := no || closed && (ended == attemptStalled || ended == "" && outcome == attemptFailed && failedThere(in))
 		if there {
 			// Without the step nothing keeps the torrent off that account, so
 			// the release is spent.
@@ -419,11 +441,17 @@ func (s *Store) SettleDispatch(ctx context.Context, by Settler, in Settlement, n
 		if there {
 			a.Account = d.AccountFP
 		}
-		if outcome == attemptHeld {
+		if no = no && there; no {
+			// The word is one that an older server does not take for the end of
+			// the release either (Attempt.Account).
+			a.Outcome = attemptFailed
+		}
+		if a.Outcome == attemptHeld {
 			a.Until = ms(at.Add(HeldFor))
 		}
+		a.Spends = closed && a.Account == "" && (d.Charged || out.Charged)
 		known, _ := lastAttempt(j.Attempts, id, d.ContentKey)
-		appended := j.ID != 0 && !invalid && (out.Charged || closes && (outcome != known.Outcome || a.Account != known.Account))
+		appended := j.ID != 0 && !invalid && !noRoom && (out.Charged || closes && (a.Outcome != known.Outcome || a.Account != known.Account))
 		if out.Charged {
 			j.Adds++
 		}
@@ -469,13 +497,30 @@ func (s *Store) SettleDispatch(ctx context.Context, by Settler, in Settlement, n
 		case DispatchRelease:
 			err = st.releaseRow(ctx, d.ID)
 		case DispatchBind, DispatchClose:
+			over, err := st.freesRoom(ctx, d, in)
+			if err != nil {
+				return err
+			}
 			if err = changed(tx.ExecContext(ctx, settleDeleteSQL, d.ID)); err == nil {
 				switch {
+				case no:
+					err = st.exclude(ctx, d.AccountFP, d.ContentKey, in.No, at)
 				case there:
 					err = st.exclude(ctx, d.AccountFP, d.ContentKey, outcome, at)
 				case out.Bound:
 					err = st.endExclusions(ctx, d.ContentKey, []string{d.AccountFP}, at)
 				}
+			}
+			switch {
+			case err != nil:
+			case noRoom:
+				out.Full, err = true, st.noteFull(ctx, d.CredentialFP, in.FullUntil, at)
+			case over && ended == "":
+				freed = d.AccountFP
+				out.Room, err = st.hasRoom(ctx, d.CredentialFP, d.AccountFP)
+			}
+			if err != nil {
+				return err
 			}
 		default:
 			out.ReadAt = dec.ReadAt
@@ -593,7 +638,11 @@ func (s *Store) SettleDispatch(ctx context.Context, by Settler, in Settlement, n
 				err = st.repairSent(ctx, d.ContentKey, d.AccountFP, -1)
 			}
 		case DispatchBind, DispatchClose:
-			if closed && d.Purpose == purposeRestore && !strange(d, in) {
+			if noRoom && d.Purpose == purposeRestore {
+				if err := st.repairSent(ctx, d.ContentKey, d.AccountFP, -1); err != nil {
+					return err
+				}
+			} else if closed && d.Purpose == purposeRestore && !strange(d, in) {
 				// Also without the job: the others of the torrent go by it. Where
 				// the account has it as another item there is nothing to rest for.
 				if err := st.torrentRests(ctx, d.TitleKey, Pick{Content: d.ContentKey, Account: d.AccountFP, Name: d.ReleaseName, Size: d.ReleaseSize}, a, at); err != nil {
@@ -617,6 +666,9 @@ func (s *Store) SettleDispatch(ctx context.Context, by Settler, in Settlement, n
 	}
 	if !inline {
 		s.wake(ctx)
+	}
+	if out.Room {
+		s.wakeForRoom(ctx, freed)
 	}
 	return out, nil
 }
@@ -837,6 +889,9 @@ func lastAttempt(attempts []Attempt, id, hash string) (Attempt, bool) {
 	return Attempt{}, false
 }
 
+// attemptFull is an add that the account had no room for.
+const attemptFull = "account-full"
+
 // attemptOutcome is what the job's attempt record says of the send.
 func attemptOutcome(dec DispatchDecision, in Settlement, d Dispatch) string {
 	// Nothing read is the add's own.
@@ -847,8 +902,8 @@ func attemptOutcome(dec DispatchDecision, in Settlement, d Dispatch) string {
 	case dec.Action != DispatchClose:
 		return "sent"
 	case in.Receipt.Outcome == ReceiptRejected:
-		if in.AccountFull {
-			return "account-full"
+		if !in.FullUntil.IsZero() {
+			return attemptFull
 		}
 		if in.Held {
 			return attemptHeld

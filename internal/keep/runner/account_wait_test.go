@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/debrid"
 	"github.com/braedonsaunders/ether/internal/keep"
 )
 
@@ -158,5 +159,41 @@ func TestAccountWaitPriority(t *testing.T) {
 				t.Fatal("first sleep with flags left", got)
 			}
 		})
+	}
+}
+
+// An edit of the accounts has the full ones asked anew and wakes who waits, once.
+// One that a server heard of before it led was seen to by the leader of then.
+func TestAccountsEditedOnce(t *testing.T) {
+	h := newHarness(t)
+	ctx := t.Context()
+	start := h.now()
+	h.rec = &Reconcile{Credentials: func() map[string]string { return map[string]string{"p": "cred"} }, Observe: func(context.Context, string, func(context.Context) (time.Time, error)) debrid.Observation {
+		panic("unexpected account read")
+	}}
+	wait := core.SourceCooldownError{Until: start.Add(6 * time.Hour), Cause: core.ErrDownloadLimit}
+	h.step = func(context.Context, keep.Job) Result {
+		return Result{WaitProviderID: "p", WaitAccountFP: "a", Err: &wait}
+	}
+	full := func() (n int) {
+		check(t, h.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM keep_account_full`).Scan(&n))
+		return n
+	}
+	if _, err := h.db.ExecContext(ctx, `INSERT INTO keep_account_full(credential_fp,until) VALUES('cred',?)`, wait.Until.UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	j := h.job(1, keep.Job{Status: keep.JobParked, Outcome: keep.JobWaiting, WaitProviderID: "p", WaitAccountFP: "a", FlagAt: start.Add(24 * time.Hour), WaitUntil: wait.Until})
+	r := Runner{Store: h.s, Reconcile: h.rec}
+	r.AccountsChanged(ctx)
+	h.start()
+	if h.settle(); full() != 1 || h.visited(j.ID) != 0 {
+		t.Fatalf("an old edit: %d full, looked at %d times", full(), h.visited(j.ID))
+	}
+	r.AccountsChanged(ctx)
+	if h.settle(); full() != 0 || h.visited(j.ID) != 1 {
+		t.Fatalf("an edit: %d full, looked at %d times", full(), h.visited(j.ID))
+	}
+	if got := must(h.view.Job(ctx, j.ID)); !got.FlagAt.Equal(start.Add(24*time.Hour)) || !got.WaitUntil.Equal(wait.Until) {
+		t.Errorf("%+v", got)
 	}
 }

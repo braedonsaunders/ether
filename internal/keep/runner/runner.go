@@ -382,6 +382,7 @@ func (w worker) turn(ctx context.Context, started *bool, newPass func() Step) ve
 		*started, changed, recovered = true, n+m, at
 		if observing {
 			w.rec.changed.Store(true) // owed until it succeeds, whatever fails first
+			w.rec.edited.Store(false) // of a time when another server led
 		}
 	} else {
 		// A lease ran out: its worker stopped renewing it.
@@ -408,6 +409,16 @@ func (w worker) turn(ctx context.Context, started *bool, newPass func() Step) ve
 			return verdict{err: err}
 		}
 		w.wakeLater()
+	}
+	if observing && w.rec.edited.Swap(false) {
+		n, err := w.store.AccountsEdited(ctx)
+		if err != nil {
+			w.rec.edited.Store(true)
+			return verdict{err: err}
+		}
+		if changed += n; w.ended != nil {
+			w.ended.poke() // the seasons were asked too
+		}
 	}
 	// A failed wake stays owed with its own retry (wakeAddsOff). A lost
 	// leadership or an ended context ends the turn here as at every step.

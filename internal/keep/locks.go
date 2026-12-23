@@ -53,7 +53,10 @@ import (
 // keep_alerts alone, then those of the notification, then cluster_leader.
 //
 // The rows of keep_exclusions are written after cluster_leader, and only by a
-// writer that holds it. BeginDispatch reads them and locks none.
+// writer that holds it. BeginDispatch reads them and locks none. So is
+// keep_account_full, after them, and nobody locks it to read it. Whom an account
+// with room wakes is told in a transaction after that one (wakeForRoom): jobs come
+// before the leadership.
 //
 // A season search (seasons.go) locks titles and then its own rows, the season's
 // before its episodes'; a pick writes its episode's row under the title's lock.
