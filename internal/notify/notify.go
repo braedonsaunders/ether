@@ -501,15 +501,6 @@ func (s *Service) EmitTx(ctx context.Context, e Event) (queue func(context.Conte
 	return queue, func() { s.emitted(ctx, selected, e, published) }, nil
 }
 
-// Wanted reports whether anything here takes events of kind: an enabled channel
-// that has it, or a subscriber.
-func (s *Service) Wanted(ctx context.Context, kind string) (bool, error) {
-	_, selected, err := s.prepare(ctx, Event{Kind: kind})
-	s.subscriberMu.RLock()
-	defer s.subscriberMu.RUnlock()
-	return len(selected)+len(s.subscribers) > 0, err
-}
-
 // enqueue writes e's delivery to each selected channel on tx, and the wake for
 // the other nodes where the bus can carry it there (wakeTx).
 func (s *Service) enqueue(ctx context.Context, tx *sql.Tx, selected []Channel, e Event) (published bool, err error) {

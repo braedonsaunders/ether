@@ -53,12 +53,6 @@ func TestEmitTx(t *testing.T) {
 			t.Fatalf("%s: queued for %q, heard %d times", what, got, heard)
 		}
 	}
-	wanted := func(want bool) {
-		t.Helper()
-		if got, err := s.Wanted(ctx, "kept.attention"); err != nil || got != want {
-			t.Fatalf("wanted %v, %v", got, err)
-		}
-	}
 	save := func(id, kind string) {
 		t.Helper()
 		if err := s.Save(ctx, Channel{ID: id, Kind: "webhook", Enabled: true, Events: []string{kind}, Secrets: map[string]string{"endpoint": "https://fixture.example/hook"}}); err != nil {
@@ -67,7 +61,6 @@ func TestEmitTx(t *testing.T) {
 	}
 	save("other", "cache.full")
 	<-s.wake
-	wanted(false)
 	if err := emit(nil); err != nil {
 		t.Fatal(err)
 	}
@@ -75,7 +68,6 @@ func TestEmitTx(t *testing.T) {
 	save("wants", "kept.attention")
 	save("all", "*")
 	<-s.wake
-	wanted(true)
 	check("a channel switched on later", 0)
 	defer s.Subscribe(func(Event) { heard++ })()
 	if err := emit(errors.New("no")); err == nil {

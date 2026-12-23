@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/events"
 	"github.com/braedonsaunders/ether/internal/keep"
 	"github.com/braedonsaunders/ether/internal/notify"
 	"github.com/braedonsaunders/ether/internal/textclip"
@@ -28,9 +29,7 @@ func (a *App) announceKept(ctx context.Context, alert keep.Alert) (func(context.
 		}
 	}
 	names := map[core.RatingKey]core.Title{}
-	if wanted, err := a.notifications.Wanted(ctx, keptAttention); err != nil {
-		return nil, nil, err
-	} else if wanted && len(alert.First) > 0 {
+	if len(alert.First) > 0 {
 		var keys []core.RatingKey
 		for _, t := range alert.First {
 			keys = append(keys, t.Key)
@@ -46,7 +45,17 @@ func (a *App) announceKept(ctx context.Context, alert keep.Alert) (func(context.
 			names[t.Key] = t
 		}
 	}
-	return a.notifications.EmitTx(ctx, keptEvent(alert, service, names))
+	e := keptEvent(alert, service, names)
+	queue, sent, err := a.notifications.EmitTx(ctx, e)
+	if err != nil {
+		return nil, nil, err
+	}
+	return queue, func() {
+		sent()
+		a.publishEvent(events.EventSystemKeptAttention, events.SystemKeptAttentionPayload{
+			Title: e.Title, Message: e.Message, Count: alert.Count, Service: service,
+		}, events.WithSource("keep"))
+	}, nil
 }
 
 // keptEvent is the notification of alert, with the names the catalogue has.

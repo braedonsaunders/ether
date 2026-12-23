@@ -5,11 +5,14 @@ import (
 	"database/sql"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/cluster"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/events"
 	"github.com/braedonsaunders/ether/internal/keep"
 	"github.com/braedonsaunders/ether/internal/keep/runner"
+	"github.com/braedonsaunders/ether/internal/notify"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -55,6 +58,35 @@ func TestKeptEvent(t *testing.T) {
 	long := core.Title{Key: film.Key, Title: strings.Repeat("\u4e16", 9000)}
 	if e := keptEvent(titles(1, exhausted), "", map[core.RatingKey]core.Title{film.Key: long}); len(e.Message) > 1000 {
 		t.Errorf("a message of %d bytes", len(e.Message))
+	}
+}
+
+// Flows hear what the owner is told, once it is committed, in the same words.
+func TestKeptAttentionForFlows(t *testing.T) {
+	bus := events.NewBus(events.BusOptions{Registry: events.NewBuiltinRegistry()})
+	defer bus.Close()
+	db := store.OpenTest(t)
+	a := &App{eventBus: bus, notifications: notify.New(db, notify.Options{Logger: quietLog()})}
+	sub := bus.Subscribe(events.SubscriptionOptions{Patterns: []string{events.EventSystemKeptAttention}})
+	alert := keep.Alert{Kind: keep.AlertAccount, Count: 2}
+	_, sent, err := a.announceKept(t.Context(), alert)
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-sub.C():
+		t.Fatal("published before the commit")
+	default:
+	}
+	sent()
+	select {
+	case env := <-sub.C():
+		got, ok := notify.MapEnvelopeToLegacyEvent(env)
+		if want := keptEvent(alert, "", nil); !ok || got.Kind != want.Kind || got.Title != want.Title || got.Message != want.Message {
+			t.Fatalf("%+v, want %+v", got, want)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("not published")
 	}
 }
 
