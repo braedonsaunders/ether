@@ -453,7 +453,7 @@ func TestListLeaves(t *testing.T) {
 	if must(w.s.wanted(ctx, e.ID)) {
 		t.Error("something may be done for an episode of it")
 	}
-	if its := must(w.s.filledBy(ctx, must(w.s.readShow(ctx, w.show.ID)), []int64{e.ID})); len(its) != 0 {
+	if must(w.s.permitted(ctx, Job{KeepID: e.ID, Kind: JobSeason})) {
 		t.Error("a season's job may be made")
 	}
 	// Back on the list it goes on.
@@ -957,5 +957,30 @@ func TestLeftWarnsOfNothing(t *testing.T) {
 	}
 	if len(w.keptInOrder()) != 4 {
 		t.Error("kept:", w.keptInOrder())
+	}
+}
+
+// An episode that a person switched on by itself stays wanted when its show has
+// left its lists: that is the person's wish, not the list's.
+func TestChosenEpisodeOfLeftShow(t *testing.T) {
+	ctx := t.Context()
+	show := core.ShowKey(showNumber)
+	w := newListsWorld(t, ListChoice{}, show)
+	w.feed()
+	w.show, _ = w.keep(show)
+	w.pass(20)
+	w.hold(sxe(1, 1))
+	w.choose(sxe(1, 2), choiceOn)
+	w.read()
+	w.pass(20)
+	w.is("left", map[core.RatingKey]ListState{show: ListLeft})
+	for n, want := range map[int]struct{ kept, wanted bool }{1: {true, false}, 2: {true, true}, 3: {}} {
+		k, kept := w.keep(sxe(1, n))
+		if kept != want.kept {
+			t.Errorf("episode %d is kept: %v", n, kept)
+		}
+		if kept && (must(w.s.wanted(ctx, k.ID)) != want.wanted || must(w.s.permitted(ctx, Job{KeepID: k.ID, Kind: JobSeason})) != want.wanted) {
+			t.Errorf("episode %d is wanted: %v", n, !want.wanted)
+		}
 	}
 }

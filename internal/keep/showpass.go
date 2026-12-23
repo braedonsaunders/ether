@@ -114,13 +114,19 @@ type showRow struct {
 	anew     bool    // or it was kept again after its end
 	kept     bool    // somebody keeps it
 	// left: only lists keep it that do not have it any more. It keeps what is
-	// held and wants nothing, whatever its policy says (does).
+	// held and wants nothing of what its policy says (wants).
 	left bool
 	gone bool // there is no such show any more, only its episodes
 }
 
-// does reports whether the show wants what its policy says.
-func (sh showRow) does() bool { return sh.kept && !sh.left }
+// wants is the policy the show goes by now: that of one that has left its lists
+// takes nothing. What a person said of an episode by itself counts all the same.
+func (sh showRow) wants() Policy {
+	if sh.left {
+		return Policy{}
+	}
+	return sh.policy.Policy
+}
 
 // showKeep is an episode's keep that has the show as a reason.
 type showKeep struct {
@@ -208,7 +214,7 @@ func planShow(sh showRow, list *core.EpisodeList, stored map[core.RatingKey]memb
 		}
 		stays := true
 		switch {
-		case there && sh.does() && e.wants(sh.policy.Policy, r):
+		case there && e.wants(sh.wants(), r):
 			if !k.listed && k.profile != sh.profile {
 				p.profile = append(p.profile, k.id)
 			}
@@ -222,11 +228,8 @@ func planShow(sh showRow, list *core.EpisodeList, stored map[core.RatingKey]memb
 		taken[k.key] = taken[k.key] || stays || k.listed
 	}
 	for _, key := range slices.Sorted(maps.Keys(e.members)) {
-		if !sh.does() {
-			break
-		}
 		r := e.members[key]
-		if e.places[r.who()].key != key || !e.wants(sh.policy.Policy, r) || kept[key] || taken[key] {
+		if e.places[r.who()].key != key || !e.wants(sh.wants(), r) || kept[key] || taken[key] {
 			continue
 		}
 		if (Member{AirsAt: fromMS(r.airsAt), Out: r.out}).Aired(now) {

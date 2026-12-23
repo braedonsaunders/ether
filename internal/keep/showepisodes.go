@@ -441,7 +441,7 @@ func (s *Store) unwantedNow(ctx context.Context, ids []int64) (not []int64, same
 			return nil, false, err
 		}
 		var e *showEpisodes
-		if sh.does() && !sh.anew {
+		if sh.kept && !sh.anew {
 			if e, err = s.readAbout(ctx, sh, of); err != nil {
 				return nil, false, err
 			}
@@ -449,7 +449,7 @@ func (s *Store) unwantedNow(ctx context.Context, ids []int64) (not []int64, same
 		for _, k := range of {
 			yes := false
 			if e != nil {
-				if yes, err = e.works(sh.policy.Policy, k, func(who Story) (bool, error) {
+				if yes, err = e.works(sh.wants(), k, func(who Story) (bool, error) {
 					under, err := s.keptUnder(ctx, sh, []Story{who})
 					return slices.ContainsFunc(under[who], func(key core.RatingKey) bool { return key != k.key }), err
 				}); err != nil {

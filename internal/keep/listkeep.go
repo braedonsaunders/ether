@@ -27,6 +27,9 @@ type ListChoice struct {
 // changes what was chosen for one that does. Whoever switches it on confirms all
 // of it: its titles are not asked for one by one. One that was off before begins
 // anew, except that what was stopped by hand stays so.
+//
+// Before anything calls this, Lists.SeasonsInLine has to be connected: without it
+// the shows of a long list are all taken in as soon as each was looked at once.
 func (s Service) SwitchOnList(ctx context.Context, p Principal, c ListChoice) (l List, err error) {
 	if !p.allows("sources.manage") {
 		return List{}, ErrForbidden
