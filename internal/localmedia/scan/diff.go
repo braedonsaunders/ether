@@ -40,17 +40,25 @@ func readDirOS(abs string) ([]os.DirEntry, error) {
 func (run *scanRun) listAndDiff(ctx context.Context, rel, diskRel, abs string, dirInfo os.FileInfo, priorFP DirFingerprint, haveFP, canSkip bool, knownSubs []string, childAncestors []FileKey) ([]subDir, error) {
 	s := run.s
 	run.pendingInDir = 0
-	release := s.acquire(run.device, run.class)
 	readFn := readDirOS
 	if s.readDirFn != nil {
 		readFn = s.readDirFn
 	}
-	// The device slot is released when the listing really returns, so an
-	// abandoned call still counts against the device's I/O limit.
-	raw, err := boundCall(ctx, run.callTimeout(), func() ([]os.DirEntry, error) {
-		defer release()
-		return readFn(abs)
-	})
+	var raw []os.DirEntry
+	var err error
+	if release, ok := run.acquireCall(ctx); !ok {
+		err = errCallTimedOut
+	} else {
+		// The device slot is released when the listing really returns, so
+		// an abandoned call still counts against the device's I/O limit.
+		raw, err = boundCall(ctx, run.callTimeout(), func() ([]os.DirEntry, error) {
+			defer release()
+			return readFn(abs)
+		})
+		if errors.Is(err, errCallTimedOut) {
+			run.stuck.Add(1)
+		}
+	}
 	if err != nil {
 		if errors.Is(err, errCallTimedOut) {
 			run.sum.TimedOut++
@@ -361,6 +369,37 @@ func (run *scanRun) noteSeen(e Entry, priorByKey map[string]Entry, seen map[stri
 // sampleEntry gathers optional evidence for a move. An unreadable sample
 // leaves reconciliation free to use the listing and file key.
 func (run *scanRun) sampleEntry(e *Entry, plausibleMove bool) {
+	if run.callTimeout() > 0 {
+		// Network root: only a plausible move is worth reading for (a
+		// non-move sample is kept for local volumes only). The read is
+		// bounded and works on a copy, so an abandoned read touches
+		// nothing the walk still uses.
+		if !plausibleMove {
+			return
+		}
+		release, ok := run.acquireCall(context.Background())
+		if !ok {
+			return
+		}
+		cp := *e
+		got, err := boundCall(context.Background(), run.callTimeout(), func() (string, error) {
+			defer release()
+			abs := filepath.Join(run.root.Path, filepath.FromSlash(entryDiskPath(cp)))
+			f, err := run.links.Open(abs)
+			if err != nil {
+				return "", err
+			}
+			defer f.Close()
+			return sampleContent(f, abs, cp)
+		})
+		if errors.Is(err, errCallTimedOut) {
+			run.stuck.Add(1)
+		}
+		if err == nil {
+			e.ContentSample = got
+		}
+		return
+	}
 	abs := filepath.Join(run.root.Path, filepath.FromSlash(entryDiskPath(*e)))
 	release := run.s.acquire(run.device, run.class)
 	defer release()
@@ -487,14 +526,21 @@ func (run *scanRun) settled(e Entry) bool {
 }
 
 func (run *scanRun) entryFor(rel, diskRel, abs string, kind Kind) (Entry, error) {
-	release := run.s.acquire(run.device, run.class)
-	st, err := os.Stat(abs)
+	release, ok := run.acquireCall(context.Background())
+	if !ok {
+		return Entry{}, errCallTimedOut
+	}
+	st, err := boundCall(context.Background(), run.callTimeout(), func() (os.FileInfo, error) {
+		defer release()
+		return os.Stat(abs)
+	})
 	if err != nil {
-		release()
+		if errors.Is(err, errCallTimedOut) {
+			run.stuck.Add(1)
+		}
 		return Entry{}, err
 	}
 	key := fileKeyOf(abs, st)
-	release()
 	size := st.Size()
 	mod := st.ModTime()
 	if st.IsDir() {
@@ -585,7 +631,10 @@ func (run *scanRun) probeChildDir(ctx context.Context, abs string) childDirProbe
 		}
 		return p
 	}
-	release := run.s.acquire(run.device, run.class)
+	release, ok := run.acquireCall(ctx)
+	if !ok {
+		return childDirProbe{timedOut: ctx.Err() == nil, stErr: errCallTimedOut}
+	}
 	p, err := boundCall(ctx, run.callTimeout(), func() (childDirProbe, error) {
 		defer release()
 		var p childDirProbe
@@ -596,9 +645,27 @@ func (run *scanRun) probeChildDir(ctx context.Context, abs string) childDirProbe
 		return p, nil
 	})
 	if err != nil {
+		if errors.Is(err, errCallTimedOut) {
+			run.stuck.Add(1)
+		}
 		return childDirProbe{timedOut: errors.Is(err, errCallTimedOut), stErr: err}
 	}
 	return p
+}
+
+// acquireCall takes a device slot for one bounded call. It fails at once
+// when the run has given up on the mount, and after the call bound when
+// abandoned calls hold every slot.
+func (run *scanRun) acquireCall(ctx context.Context) (func(), bool) {
+	if run.mountGivenUp() {
+		return nil, false
+	}
+	release, ok := run.s.acquireWithin(ctx, run.device, run.class, run.callTimeout())
+	if !ok && ctx.Err() == nil {
+		// No slot came free: calls that never returned hold them all.
+		run.stuck.Add(1)
+	}
+	return release, ok
 }
 
 // prefetchChildDirs probes a network directory's plain subdirectories in

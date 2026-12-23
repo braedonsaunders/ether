@@ -206,3 +206,54 @@ func TestNetworkChildFolderCheckThatNeverReturnsIsSkipped(t *testing.T) {
 		t.Fatalf("changes = %+v, want only Good/g.mkv", changes)
 	}
 }
+
+// A mount where more folders are stuck than the device has I/O slots must
+// not wedge: this scan and the next one on the same Scanner both finish.
+func TestNetworkStuckMountDoesNotWedgeLaterScans(t *testing.T) {
+	root := t.TempDir()
+	for i := range 6 {
+		writeOld(t, filepath.Join(root, "Stuck "+string(rune('A'+i)), "s.mkv"), "s")
+	}
+	writeOld(t, filepath.Join(root, "top.mkv"), "t")
+	stuck := make(chan struct{})
+	t.Cleanup(func() { close(stuck) })
+	st := newMemState()
+	s := newScanner(st, root)
+	s.classOverride = ClassNetwork
+	s.NetworkCallTimeout = 50 * time.Millisecond
+	s.statDirFn = func(abs string) (os.FileInfo, error) {
+		if strings.HasPrefix(filepath.Base(filepath.Dir(abs)), "Stuck ") || strings.HasPrefix(filepath.Base(abs), "Stuck ") {
+			<-stuck
+		}
+		return os.Stat(abs)
+	}
+	type result struct {
+		sum Summary
+		err error
+	}
+	for scan := 1; scan <= 3; scan++ {
+		limit := 10 * time.Second
+		if scan == 3 {
+			// Every slot is now held by an abandoned call. A long timeout
+			// must not make each later scan wait it out for a slot.
+			s.NetworkCallTimeout = time.Minute
+			limit = 2 * time.Second
+		}
+		done := make(chan result, 1)
+		go func() {
+			sum, err := s.ScanRoot(context.Background(), "r1")
+			done <- result{sum, err}
+		}()
+		select {
+		case r := <-done:
+			if r.err != nil {
+				t.Fatalf("scan %d: %v", scan, r.err)
+			}
+			if !r.sum.Incomplete || r.sum.TimedOut == 0 {
+				t.Fatalf("scan %d: Incomplete %v TimedOut %d, want true and > 0", scan, r.sum.Incomplete, r.sum.TimedOut)
+			}
+		case <-time.After(limit):
+			t.Fatalf("scan %d hung: abandoned calls wedged the device's I/O slots", scan)
+		}
+	}
+}

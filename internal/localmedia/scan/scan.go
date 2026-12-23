@@ -34,6 +34,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -449,7 +450,10 @@ type cachedIgnore struct {
 }
 
 type scanRun struct {
-	s             *Scanner
+	s *Scanner
+	// stuck counts network calls abandoned in this run; after
+	// stuckGiveUp of them the run stops calling into the mount.
+	stuck         atomic.Int32
 	root          Root
 	rec           RootRecord
 	haveRec       bool
@@ -633,7 +637,25 @@ func (run *scanRun) checkOffline() (bool, error) {
 		rec.Network = run.sum.Status.Network
 		haveRec = true
 	}
-	st, online := run.s.rootOnline(run.root, rec, haveRec)
+	type probe struct {
+		st     RootStatus
+		online bool
+	}
+	if run.mountGivenUp() {
+		// A stuck mount is not proof the root went away: keep everything.
+		return false, nil
+	}
+	pr, err := boundCall(context.Background(), run.callTimeout(), func() (probe, error) {
+		st, online := run.s.rootOnline(run.root, rec, haveRec)
+		return probe{st, online}, nil
+	})
+	if errors.Is(err, errCallTimedOut) {
+		// The check itself did not answer. Report not offline so the walk
+		// goes on; the caller has already marked its folder incomplete.
+		run.stuck.Add(1)
+		return false, nil
+	}
+	st, online := pr.st, pr.online
 	if online && run.device != "" && st.Device != run.device {
 		// A successful legacy upgrade is only safe at the start of a walk.
 		st.Online = false
@@ -747,7 +769,15 @@ func (run *scanRun) visitDir(ctx context.Context, rel, diskRel, abs string, ance
 	if s.statDirFn != nil {
 		statFn = s.statDirFn
 	}
-	info, err := boundCall(ctx, run.callTimeout(), func() (os.FileInfo, error) { return statFn(abs) })
+	var info os.FileInfo
+	if run.mountGivenUp() {
+		err = errCallTimedOut
+	} else {
+		info, err = boundCall(ctx, run.callTimeout(), func() (os.FileInfo, error) { return statFn(abs) })
+		if errors.Is(err, errCallTimedOut) {
+			run.stuck.Add(1)
+		}
+	}
 	if err != nil {
 		if errors.Is(err, errCallTimedOut) {
 			run.sum.TimedOut++
@@ -926,6 +956,14 @@ func slashClean(p string) string {
 
 // errCallTimedOut reports a filesystem call abandoned after its bound.
 var errCallTimedOut = errors.New("scan: filesystem call timed out")
+
+// stuckGiveUp is how many abandoned calls make a run treat the network
+// mount as stuck: the rest of its folders are skipped without a call.
+const stuckGiveUp = 3
+
+func (run *scanRun) mountGivenUp() bool {
+	return run.callTimeout() > 0 && run.stuck.Load() >= stuckGiveUp
+}
 
 // callTimeout is the bound for one directory call on this run's device.
 func (run *scanRun) callTimeout() time.Duration {
