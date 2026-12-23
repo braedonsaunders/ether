@@ -58,6 +58,9 @@ type Entry struct {
 	Warnings int
 	Sum      *ShowSum // of a show on the searched list
 	seasons  map[int]SeasonProgress
+	// Left: it is not on the lists any more that kept it, and nobody else keeps
+	// it. What is held of it stays, and nothing more is done for it.
+	Left bool
 }
 
 type TitleRow struct {
@@ -440,7 +443,8 @@ func (p *Page) attach(rows []TitleRow) error {
 // (on keep_reasons keep_id, with args) selects.
 func (s *Store) readReasons(ctx context.Context, p *Page, where string, args ...any) error {
 	at := p.index()
-	return s.each(ctx, `SELECT keep_id,reason,source FROM keep_reasons WHERE keep_id`+where+` ORDER BY keep_id,reason,source`, func(rows *sql.Rows) error {
+	var ofLists []int64
+	err := s.each(ctx, `SELECT keep_id,reason,source FROM keep_reasons WHERE keep_id`+where+` ORDER BY keep_id,reason,source`, func(rows *sql.Rows) error {
 		var id int64
 		var r Reason
 		if err := rows.Scan(&id, &r.Reason, &r.Source); err != nil {
@@ -451,8 +455,19 @@ func (s *Store) readReasons(ctx context.Context, p *Page, where string, args ...
 			return ErrStale
 		}
 		p.Keeps[i].Reasons = append(p.Keeps[i].Reasons, r)
+		if r.Reason == ReasonList {
+			ofLists = append(ofLists, id)
+		}
 		return nil
 	}, args...)
+	if err != nil {
+		return err
+	}
+	left, err := s.leftByLists(ctx, slices.Compact(ofLists))
+	for _, id := range left {
+		p.Keeps[at[id]].Left = true
+	}
+	return err
 }
 
 // accountsNow is e.Accounts with the account each configured credential is

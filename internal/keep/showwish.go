@@ -12,6 +12,9 @@ import (
 // show it is for, and since when. The show keeps what any of them wants. That sum
 // is its policy (keep_titles.monitor), the only thing the passes and the jobs go
 // by, and it is written wherever a wish is (changeShow).
+//
+// What lists want counts only while no person keeps the show: a list never adds to
+// what somebody keeps. An approved request is the wish of the person who asked.
 
 // wishes are what the reasons of a show want of it.
 func (s *Store) wishes(ctx context.Context, show int64) (map[Reason]Policy, error) {
@@ -58,10 +61,41 @@ func (p Policy) since(last Policy, now time.Time) Policy {
 	return p
 }
 
-// together is what any of the wishes wants.
+// person reports whether the reason is a person's.
+func (r Reason) person() bool { return r.Reason == ReasonOwner || r.Reason == ReasonRequest }
+
+func anyPerson(wishes map[Reason]Policy) bool {
+	for r := range wishes {
+		if r.person() {
+			return true
+		}
+	}
+	return false
+}
+
+// together is what any of the people wants, or without any what any of the lists does.
 func together(wishes map[Reason]Policy) (sum Policy) {
-	for _, wish := range wishes {
-		sum = sum.widened(wish)
+	people := anyPerson(wishes)
+	for r, wish := range wishes {
+		if r.person() == people {
+			sum = sum.widened(wish)
+		}
 	}
 	return sum
+}
+
+// pressed is the wish of r after a press that asks for want, of a show with these
+// wishes. A press adds: to what r wanted already, and for the first person to what
+// the show wants for lists. A list's is what the list says.
+func (sh showRow) pressed(wishes map[Reason]Policy, r Reason, want Policy) Policy {
+	mine, there := wishes[r]
+	switch {
+	case !r.person():
+		return want.since(mine, want.Since)
+	case there:
+		return mine.widened(want)
+	case sh.kept && !sh.left && !anyPerson(wishes):
+		return sh.policy.widened(want)
+	}
+	return want
 }

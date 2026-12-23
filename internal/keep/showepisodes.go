@@ -387,7 +387,7 @@ var errShowChanges = errors.New("keep: the show changed while it was read")
 // wanted is the one question before anything is done for a title that costs
 // something or lasts: when a job is claimed, renewed or finished, before a
 // search, an add and a file selection, and at every bind. A title a person
-// keeps is. One only shows keep is as long as one of them is kept and has work
+// keeps is, and one of a list as long as that has it (leftByLists). One only shows keep is as long as one of them is kept and has work
 // for it (showEpisodes.works), by its policy as it is now, not as the last pass
 // left it: a stop and an edit take effect at once. A show that was kept again
 // after its end has none before the pass that sees to that end, so nothing
@@ -441,7 +441,7 @@ func (s *Store) unwantedNow(ctx context.Context, ids []int64) (not []int64, same
 			return nil, false, err
 		}
 		var e *showEpisodes
-		if sh.kept && !sh.anew {
+		if sh.does() && !sh.anew {
 			if e, err = s.readAbout(ctx, sh, of); err != nil {
 				return nil, false, err
 			}
@@ -471,6 +471,11 @@ func (s *Store) unwantedNow(ctx context.Context, ids []int64) (not []int64, same
 			not = append(not, id)
 		}
 	}
+	left, err := s.leftByLists(ctx, ids)
+	if err != nil {
+		return nil, false, err
+	}
+	not = append(not, left...)
 	slices.Sort(not)
 	return not, true, nil
 }

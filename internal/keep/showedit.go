@@ -97,8 +97,11 @@ func (s *Store) showReady(ctx context.Context) error {
 
 // keepShow adds r to the show's reasons, making its keep if there is none. A
 // show nobody keeps any more, whose episodes are still to go, is kept anew
-// with what is asked for now, its episodes' own choices forgotten. lacking is
-// why k has no profile, if it has none: the error of a show that needs one.
+// with what is asked for now, its episodes' own choices forgotten. What a person
+// asks for comes beside what they want of it, or what it wants for lists alone. A
+// list's wish is as the list says, and counts only while no person keeps the show
+// (together). lacking is why k has no profile, if it has none: the error of a show
+// that needs one.
 func (s *Store) keepShow(ctx context.Context, k Keep, want ShowPolicy, r Reason, lacking error) (Keep, error) {
 	return s.keepShowAs(ctx, k, want, r, lacking, false)
 }
@@ -107,7 +110,7 @@ func (s *Store) keepShow(ctx context.Context, k Keep, want ShowPolicy, r Reason,
 // somebody kept meanwhile is ErrStale.
 func (s *Store) keepShowAs(ctx context.Context, k Keep, want ShowPolicy, r Reason, lacking error, fresh bool) (out Keep, err error) {
 	if k.TitleKey.Kind() != core.KindShow || !validReason(r.Reason) || r.Reason == ReasonMonitor {
-		return Keep{}, errors.New("keep: expected a show and a person's reason")
+		return Keep{}, errors.New("keep: expected a show and a reason of its own")
 	}
 	woken := false
 	err = s.tx(ctx, func(tx *sql.Tx) error {
@@ -146,9 +149,7 @@ func (s *Store) keepShowAs(ctx context.Context, k Keep, want ShowPolicy, r Reaso
 		if err != nil {
 			return err
 		}
-		if mine, there := wishes[r]; there {
-			want.Policy = mine.widened(want.Policy)
-		}
+		want.Policy = sh.pressed(wishes, r, want.Policy)
 		wished, err := st.wish(ctx, out.ID, r, want.Policy)
 		if err != nil {
 			return err
@@ -169,11 +170,13 @@ func (s *Store) keepShowAs(ctx context.Context, k Keep, want ShowPolicy, r Reaso
 				return err
 			}
 		}
-		if woken, err = st.changeShow(ctx, sh, next, profile, r, wished); err != nil {
+		if woken, err = st.changeShow(ctx, sh, next, profile, r, wished && r.person()); err != nil {
 			return err
 		}
 		switch {
 		case woken:
+		case sh.left: // what it wanted counts again
+			woken, err = true, st.showChanged(ctx, sh.id)
 		case moved:
 			woken, err = true, s.notify(ctx, tx)
 		default:
@@ -323,7 +326,7 @@ func (s *Store) changeShow(ctx context.Context, sh showRow, next ShowPolicy, pro
 	before, result, write := "", "changed", false
 	if !sh.kept && sh.looks > 0 { // it was kept before
 		before, write = anew, true
-	} else if by.Reason == "owner" && sh.policy.narrows(next.Policy) {
+	} else if (by.person() || s.by != 0) && sh.policy.narrows(next.Policy) {
 		result = "narrowed"
 		if !sh.anew {
 			raw, err := json.Marshal(ShowPolicy{Policy: *sh.narrowedBy(next.Policy)})

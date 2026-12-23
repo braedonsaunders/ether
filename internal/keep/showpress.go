@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"time"
 
@@ -149,7 +150,8 @@ func (s *Store) pressShow(ctx context.Context, r Reason, k Keep, lacking error, 
 		want := e.Policy.since(mine, at)
 		e.Policy, wishes[r] = &want, want
 	} else if !there && in.Profile == nil {
-		e.Policy, wishes[r] = &whole.Policy, whole.Policy
+		want := sh.pressed(wishes, r, whole.Policy)
+		e.Policy, wishes[r] = &want, want
 	}
 	goes, err := s.lettingGo(ctx, sh, wishes, list)
 	switch {
@@ -216,15 +218,18 @@ func (sh showRow) today(list *core.EpisodeList) *core.EpisodeList {
 func (s *Store) readWishes(ctx context.Context, out *KeptShow, sh showRow, p Principal) error {
 	wishes, err := s.wishes(ctx, sh.id)
 	out.Policy = sh.policy.Policy
+	by := map[int64]Policy{} // somebody can have asked for it and keep it
 	for r, wish := range wishes {
-		if id := r.actor(); id != 0 {
-			out.By = append(out.By, ShowWish{id, wish})
+		if r.person() {
+			by[r.id()] = by[r.id()].widened(wish)
 		}
 		if r == p.reason() {
 			out.Wish = &wish
 		}
 	}
-	slices.SortFunc(out.By, func(a, b ShowWish) int { return cmp.Compare(a.Person, b.Person) })
+	for _, id := range slices.Sorted(maps.Keys(by)) {
+		out.By = append(out.By, ShowWish{id, by[id]})
+	}
 	return err
 }
 

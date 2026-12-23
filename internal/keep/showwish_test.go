@@ -161,24 +161,38 @@ func TestWishesTogether(t *testing.T) {
 		sum := Policy{}
 		for i := range some {
 			p := some[(i+turn)%len(some)]
-			by[Reason{Reason: "owner", Source: fmt.Sprint(i)}] = p
+			by[Reason{Reason: [...]string{ReasonOwner, ReasonRequest}[i%2], Source: fmt.Sprint(i)}] = p
 			sum = sum.widened(p)
 		}
+		if lists := map[Reason]Policy{{ReasonList, "1"}: some[0], {ReasonList, "2"}: some[3]}; !slices.Equal(together(lists).Seasons, []int{1, 2, 3}) {
+			t.Errorf("two lists: %+v", together(lists))
+		}
+		by[Reason{ReasonList, "1"}] = Policy{All: true} // beside people it counts nothing
 		if fmt.Sprint(sum) != fmt.Sprint(want) || fmt.Sprint(together(by)) != fmt.Sprint(want) {
 			t.Errorf("from %d: %+v, %+v", turn, sum, together(by))
 		}
 	}
 }
 
-// A reason that goes and is no person's takes nothing away: what is held stays,
-// though the show wants less from then on.
+// Lists count from when the last person stops. One that goes takes nothing away:
+// what is held stays, though the show wants less from then on.
 func TestReasonOfNobodyLeavesShow(t *testing.T) {
 	w := newShowWorld(t, Policy{Seasons: []int{1}}, 1, 1)
-	list := Reason{Reason: "list", Source: "7"}
+	list := Reason{ReasonList, "7"}
+	was := w.read().revision
 	must(w.s.keepShow(t.Context(), w.show, ShowPolicy{Policy: Policy{All: true}}, list, nil))
+	must(w.s.keepShow(t.Context(), w.show, ShowPolicy{Policy: Policy{Seasons: []int{1}}}, Reason{ReasonList, "8"}, nil))
+	if sh := w.read(); sh.policy.All || sh.revision != was {
+		t.Errorf("beside a person: %+v", sh)
+	}
+	if still := must(wishes(w.s).UnkeepShow(t.Context(), keeper, w.show.TitleKey)); !still || !w.read().policy.All {
+		t.Errorf("without one: still kept %t, %+v", still, w.read())
+	}
 	w.pass(20)
 	w.hold(sxe(2, 1))
-	must(w.s.RemoveReason(t.Context(), w.show.ID, list))
+	if _, _, err := w.s.removeReason(t.Context(), w.show.ID, list); err != nil {
+		t.Fatal(err)
+	}
 	if sh := w.read(); sh.policy.All || sh.narrowed != nil {
 		t.Errorf("%+v", sh)
 	}

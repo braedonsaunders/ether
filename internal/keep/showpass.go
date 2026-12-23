@@ -39,9 +39,10 @@ const showPassStep = 34
 // are looked at beside it: one that does not lists their episodes one by one,
 // and ends a show without them. One that does not know a season's job closes it,
 // what a season has tried is lost on it. One that does not know how a season's job
-// ends without room (EndNoRoom) counts that as a try, and one that does not know what a
-// title is offered from the feeds (titleFedStep) searches for it.
-const ShowStep = titleFedStep
+// ends without room (EndNoRoom) counts that as a try, one that does not know what a
+// title is offered from the feeds (titleFedStep) searches for it, and one that does not
+// know lists goes on with a show that has left them.
+const ShowStep = listStep
 
 func init() {
 	// keep_members is the catalogue's list as the last pass saw it, kept or not.
@@ -112,8 +113,14 @@ type showRow struct {
 	narrowed *Policy // the policy before the first narrowing no pass has finished
 	anew     bool    // or it was kept again after its end
 	kept     bool    // somebody keeps it
-	gone     bool    // there is no such show any more, only its episodes
+	// left: only lists keep it that do not have it any more. It keeps what is
+	// held and wants nothing, whatever its policy says (does).
+	left bool
+	gone bool // there is no such show any more, only its episodes
 }
+
+// does reports whether the show wants what its policy says.
+func (sh showRow) does() bool { return sh.kept && !sh.left }
 
 // showKeep is an episode's keep that has the show as a reason.
 type showKeep struct {
@@ -201,7 +208,7 @@ func planShow(sh showRow, list *core.EpisodeList, stored map[core.RatingKey]memb
 		}
 		stays := true
 		switch {
-		case there && e.wants(sh.policy.Policy, r):
+		case there && sh.does() && e.wants(sh.policy.Policy, r):
 			if !k.listed && k.profile != sh.profile {
 				p.profile = append(p.profile, k.id)
 			}
@@ -215,6 +222,9 @@ func planShow(sh showRow, list *core.EpisodeList, stored map[core.RatingKey]memb
 		taken[k.key] = taken[k.key] || stays || k.listed
 	}
 	for _, key := range slices.Sorted(maps.Keys(e.members)) {
+		if !sh.does() {
+			break
+		}
 		r := e.members[key]
 		if e.places[r.who()].key != key || !e.wants(sh.policy.Policy, r) || kept[key] || taken[key] {
 			continue
@@ -363,7 +373,9 @@ func (s *Store) readShow(ctx context.Context, id int64) (showRow, error) {
 	if sh.policy.Future && sh.policy.Since.IsZero() {
 		sh.policy.Since = fromMS(created)
 	}
-	return sh, nil
+	left, err := s.leftByLists(ctx, []int64{id})
+	sh.left = len(left) > 0
+	return sh, err
 }
 
 // everHeldSQL is whether a binding b has or had a copy.

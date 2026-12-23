@@ -51,7 +51,7 @@ CREATE INDEX keep_history_title ON keep_history(title_key,id);
 `)
 }
 
-// historyListColumns is the history's part of keep/50.
+// historyListColumns is the history's part of keep/50 (HistoryEvent.List).
 const historyListColumns = `
 ALTER TABLE keep_history ADD COLUMN list_id INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE keep_history ADD COLUMN asked_by INTEGER NOT NULL DEFAULT 0;
@@ -96,6 +96,8 @@ const (
 	EventRepairAnother   = "repair-another" // it is given up, and another release is looked for; result says why
 	EventAccountFrozen   = "account-frozen"
 	EventAccountReleased = "account-released"
+	EventListLeft        = "list-left" // the list does not have it any more; what is held stays
+	EventListBack        = "list-back" // it has it again
 )
 
 // Why a search chose its release (HistoryDetail.Why).
@@ -132,7 +134,10 @@ type HistoryEvent struct {
 	Account     string // the configured provider ID
 	Service     string // the provider kind
 	Actor       int64  // the person, if one acted
-	Detail      HistoryDetail
+	// List is the list that keeps the title or did (keep_lists), AskedBy who asked
+	// for it, ApprovedBy who approved that or switched the list on.
+	List, AskedBy, ApprovedBy int64
+	Detail                    HistoryDetail
 
 	// Only read: when an add ended (HistoryAttempts), and what a later
 	// version says in the detail, as far as it is codes.
@@ -220,6 +225,14 @@ func (s *Store) record(ctx context.Context, at time.Time, events ...HistoryEvent
 	if ok, err := s.applied(ctx, "keep", 26); err != nil || !ok {
 		return err
 	}
+	why, err := s.applied(ctx, "keep", listStep)
+	if err != nil {
+		return err
+	}
+	columns := `title_key,event,at,first_at,result,attempt,name,name_hidden,size,account,service,actor,detail`
+	if why {
+		columns += `,list_id,asked_by,approved_by`
+	}
 	var kinds map[string]string
 	if m := s.listMarks(); m != nil {
 		kinds = m.accounts.Kinds // read before the transaction
@@ -230,7 +243,7 @@ func (s *Store) record(ctx context.Context, at time.Time, events ...HistoryEvent
 		}
 	}
 	for part := range slices.Chunk(events, historyChunk) {
-		var values strings.Builder
+		rows := 0
 		var args []any
 		for _, e := range part {
 			e.Service = cmp.Or(e.Service, kinds[e.Account])
@@ -246,17 +259,17 @@ func (s *Store) record(ctx context.Context, at time.Time, events ...HistoryEvent
 			if err != nil {
 				return err
 			}
-			if len(args) > 0 {
-				values.WriteString(",")
-			}
-			values.WriteString("(?,?,?,?,?,?,?,?,?,?,?,?,?)")
+			rows++
 			args = append(args, int64(e.Title), e.Event, ms(at), ms(at), e.Result, e.Attempt, e.Name, store.BoolInt(e.NameHidden),
 				e.Size, e.Account, e.Service, e.Actor, string(detail))
+			if why {
+				args = append(args, e.List, e.AskedBy, e.ApprovedBy)
+			}
 		}
 		if len(args) == 0 {
 			continue
 		}
-		if _, err := s.db.ExecContext(ctx, `INSERT INTO keep_history(title_key,event,at,first_at,result,attempt,name,name_hidden,size,account,service,actor,detail) VALUES`+values.String(), args...); err != nil {
+		if _, err := s.db.ExecContext(ctx, `INSERT INTO keep_history(`+columns+`) VALUES `+values(rows, len(args)/rows), args...); err != nil {
 			return err
 		}
 	}
@@ -323,14 +336,38 @@ func (s *Store) unsent(ctx context.Context, d Dispatch) error {
 
 // actor is the person behind a reason, 0 for none.
 func (r Reason) actor() int64 {
-	if r.Reason != "owner" {
+	if r.Reason != ReasonOwner {
 		return 0
 	}
+	return r.id()
+}
+
+// id is the source as a number, 0 if it is none.
+func (r Reason) id() int64 {
 	id, err := strconv.ParseInt(r.Source, 10, 64)
 	if err != nil {
 		return 0
 	}
 	return id
+}
+
+// tellReason adds to an event who or what reason r is.
+func (s *Store) tellReason(ctx context.Context, e *HistoryEvent, r Reason) error {
+	e.Actor = cmp.Or(r.actor(), s.by)
+	switch r.Reason {
+	case ReasonRequest:
+		e.AskedBy = r.id()
+	case ReasonList:
+		e.List = r.id()
+		if ok, err := s.applied(ctx, "keep", listStep); err != nil || !ok {
+			return err
+		}
+		err := s.db.QueryRowContext(ctx, `SELECT by_id FROM keep_lists WHERE id=?`, e.List).Scan(&e.ApprovedBy)
+		if !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+	}
+	return nil
 }
 
 // moveHistory gives the events of titles that move their new keys. It sets all
@@ -367,7 +404,11 @@ func historySQL(steps []step) (string, []any) {
 
 // recordKept tells of reason r keeping k.
 func (s *Store) recordKept(ctx context.Context, k Keep, r Reason) error {
-	return s.recordNow(ctx, HistoryEvent{Title: k.TitleKey, Event: EventKept, Actor: r.actor(), Detail: HistoryDetail{Reason: r.Reason}})
+	e := HistoryEvent{Title: k.TitleKey, Event: EventKept, Detail: HistoryDetail{Reason: r.Reason}}
+	if err := s.tellReason(ctx, &e, r); err != nil {
+		return err
+	}
+	return s.recordNow(ctx, e)
 }
 
 // recordStopped tells of reason r leaving keeps, before their rows go; last
@@ -378,10 +419,14 @@ func (s *Store) recordStopped(ctx context.Context, ids []int64, r Reason, last b
 	if ok, err := s.applied(ctx, "keep", 26); err != nil || !ok {
 		return err
 	}
+	stopped := HistoryEvent{Event: EventStopped}
+	if err := s.tellReason(ctx, &stopped, r); err != nil {
+		return err
+	}
 	var events []HistoryEvent
 	if err := s.each(ctx, `SELECT title_key,EXISTS(SELECT 1 FROM keep_titles o WHERE o.title_key=k.title_key AND o.id<>k.id)
  OR EXISTS(SELECT 1 FROM keep_bindings b WHERE b.title_key=k.title_key AND b.keep_id<>k.id) FROM keep_titles k WHERE k.id IN (`+marks(len(ids))+`) ORDER BY k.id`, func(rows *sql.Rows) error {
-		e := HistoryEvent{Event: EventStopped, Actor: r.actor()}
+		e := stopped
 		var others bool
 		err := rows.Scan(&e.Title, &others)
 		if !last || others {
@@ -778,15 +823,21 @@ func (s *Store) readTitleEvents(ctx context.Context, key core.RatingKey, owner b
 	if ok, err := s.applied(ctx, "keep", 26); err != nil || !ok {
 		return nil, err
 	}
+	why := `0,0,0`
+	if ok, err := s.applied(ctx, "keep", listStep); err != nil {
+		return nil, err
+	} else if ok {
+		why = `list_id,asked_by,approved_by`
+	}
 	var out []HistoryEvent
-	err := s.each(ctx, `SELECT title_key,event,at,first_at,times,result,attempt,name,name_hidden,size,account,service,actor,detail,
+	err := s.each(ctx, `SELECT title_key,event,at,first_at,times,result,attempt,name,name_hidden,size,account,service,actor,detail,`+why+`,
  EXISTS(SELECT 1 FROM keep_dispatches d WHERE d.dispatch_id=keep_history.attempt)
  FROM keep_history WHERE title_key=? ORDER BY id DESC`+limit(historyRows), func(rows *sql.Rows) error {
 		var e HistoryEvent
 		var title, at, first int64
 		var hidden int
 		var detail string
-		if err := rows.Scan(&title, &e.Event, &at, &first, &e.Times, &e.Result, &e.Attempt, &e.Name, &hidden, &e.Size, &e.Account, &e.Service, &e.Actor, &detail, &e.open); err != nil {
+		if err := rows.Scan(&title, &e.Event, &at, &first, &e.Times, &e.Result, &e.Attempt, &e.Name, &hidden, &e.Size, &e.Account, &e.Service, &e.Actor, &detail, &e.List, &e.AskedBy, &e.ApprovedBy, &e.open); err != nil {
 			return err
 		}
 		// A detail this version cannot read leaves the event without one.
@@ -800,7 +851,7 @@ func (s *Store) readTitleEvents(ctx context.Context, key core.RatingKey, owner b
 			e.Name = HiddenName
 		}
 		if !owner {
-			e.Actor = 0
+			e.Actor, e.AskedBy, e.ApprovedBy = 0, 0, 0
 		}
 		out = append(out, e)
 		return nil

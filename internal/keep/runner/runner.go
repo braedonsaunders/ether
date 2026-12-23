@@ -61,6 +61,9 @@ type Runner struct {
 	Seasons *Seasons
 	// Checks, when set, has the leader look again at kept NZBs. Nil: never.
 	Checks *Checks
+	// Lists makes, for each term, what has the lists keep their titles, with the
+	// leader's store. Nil: they keep nothing.
+	Lists func(*keep.Store) *keep.Lists
 
 	seams *seams // tests only
 }
@@ -250,6 +253,9 @@ func (r Runner) lead(ctx context.Context, wake *signal, asked *looks, removalGen
 	w.ended = newSignal()
 	defer r.leadSeasons(ctx, w.store, wake, w.ended)()
 	defer r.leadChecks(ctx, w.store, wake)()
+	if r.Lists != nil {
+		w.lists = r.Lists(w.store)
+	}
 	// known is the earliest deadline ahead at the last successful read
 	// (database clock), how far ahead it was, and the local time of that
 	// read. It is forgotten once reached, or when a read finds no deadline
@@ -482,14 +488,18 @@ func (w worker) turn(ctx context.Context, started *bool, newPass func() Step) ve
 	if errors.Is(showErr, keep.ErrNotLeader) || ctx.Err() != nil {
 		return verdict{err: showErr}
 	}
-	reconErr = errors.Join(reconErr, showErr)
+	listed, listsWait, listErr := w.listsTurn(observeCtx, wakes)
+	if errors.Is(listErr, keep.ErrNotLeader) || ctx.Err() != nil {
+		return verdict{err: errors.Join(listErr, ctx.Err())}
+	}
+	reconErr = errors.Join(reconErr, showErr, listErr)
 	w.prune(ctx, recovered)
 	w.checkStories(ctx, recovered)
 	nextAlert, alertErr := w.alertTurn(ctx)
 	if errors.Is(alertErr, keep.ErrNotLeader) || ctx.Err() != nil {
 		return verdict{err: errors.Join(alertErr, ctx.Err())}
 	}
-	changed += handled + flags + looked + repaired
+	changed += handled + flags + looked + listed + repaired
 	if changed > 0 && w.ended != nil {
 		w.ended.poke()
 	}
@@ -548,6 +558,9 @@ func (w worker) turn(ctx context.Context, started *bool, newPass func() Step) ve
 		at, readErr = w.nextShow(ctx, d.Now)
 		dueRecon = due(&d, at) || dueRecon
 		dueRecon = due(&d, nextAlert) || dueRecon
+		if listsWait > 0 {
+			due(&d, d.Now.Add(listsWait))
+		}
 	}
 	if readErr == nil {
 		var at time.Time
@@ -850,7 +863,8 @@ type worker struct {
 	alerts     *Alerts
 	alertState *alertState
 
-	ended *signal // told when a turn did something; nil: nobody listens
+	ended *signal     // told when a turn did something; nil: nobody listens
+	lists *keep.Lists // the term's; nil: none
 }
 
 // needsCheck is how far a term's one check of the stored warnings

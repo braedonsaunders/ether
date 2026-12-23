@@ -410,6 +410,56 @@ func TestShowAndPreviewAgree(t *testing.T) {
 	}
 }
 
+// A show that only lists keep is theirs until a person says what they want of it:
+// then that counts, and what they leave out goes if they agree. A press that says
+// nothing takes nothing away. When the last person stops, the lists count again.
+func TestPressOfAListsShow(t *testing.T) {
+	ctx, list, two := t.Context(), Reason{ReasonList, "7"}, actor(2, "sources.manage")
+	for _, tc := range []struct {
+		name  string
+		press *ShowPress // its keep and revision are filled in; nil for a plain press
+		want  Policy
+		goes  int
+	}{
+		{"plain", nil, Policy{All: true, Future: true, Specials: true}, 0},
+		{"with a body that says nothing", &ShowPress{}, Policy{All: true, Future: true, Specials: true}, 0},
+		{"less", &ShowPress{Wish: &Policy{Seasons: []int{1}}}, Policy{Seasons: []int{1}}, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newShowWorld(t, Policy{Seasons: []int{1}}, 1, 1)
+			svc, key, lists := w.pressed(), w.show.TitleKey, Policy{All: true, Specials: true}
+			must(w.s.keepShow(ctx, w.show, ShowPolicy{Policy: lists, Auto: true}, list, nil))
+			must(svc.UnkeepShow(ctx, keeper, key))
+			w.pass(20)
+			w.hold(sxe(1, 1), sxe(2, 1))
+			in := tc.press
+			if in != nil {
+				in.KeepID, in.Revision = w.show.ID, w.read().revision
+			}
+			_, err := svc.PressShow(ctx, two, key, in)
+			var goes *LetGo
+			if tc.goes > 0 {
+				if !errors.As(err, &goes) || goes.Episodes != tc.goes {
+					t.Fatalf("not agreed: %v", err)
+				}
+				in.Set = goes.Set
+				_, err = svc.PressShow(ctx, two, key, in)
+			}
+			check(t, err)
+			w.pass(20)
+			if sh := w.read(); sh.policy.All != tc.want.All || sh.policy.Specials != tc.want.Specials || sh.policy.Future != tc.want.Future || len(w.copies()) != 2-tc.goes {
+				t.Errorf("%+v, %v stay", sh.policy, w.copies())
+			}
+			if v := must(svc.Preview(ctx, two, key, nil, nil, 1, 10)); v.LetGo == nil || v.LetGo.Episodes != 0 || !v.Policy.All || v.Policy.Future {
+				t.Errorf("the preview of a stop: %+v", v)
+			}
+			if still := must(svc.UnkeepShow(ctx, two, key)); !still || !w.read().policy.All || w.read().policy.Future {
+				t.Errorf("after the stop: still %t, %+v", still, w.read().policy)
+			}
+		})
+	}
+}
+
 // What is said of a kept show: everybody's wishes, and how far each season is.
 func TestShowOfAll(t *testing.T) {
 	w := newShowWorld(t, Policy{Seasons: []int{1}}, 2, 1)

@@ -101,7 +101,7 @@ func (s *Store) permitted(ctx context.Context, j Job) (bool, error) {
 // far as the show and its reason say (permitted); none if it does nothing by
 // itself at all.
 func (s *Store) filledBy(ctx context.Context, sh showRow, keeps []int64) ([]int64, error) {
-	if !sh.kept || sh.anew || !sh.policy.Auto {
+	if !sh.does() || sh.anew || !sh.policy.Auto {
 		return nil, nil
 	}
 	q := `SELECT k.id FROM keep_titles k JOIN keep_reasons r ON r.keep_id=k.id AND r.reason=? AND r.source=? WHERE k.profile=? AND k.id IN (` + marks(len(keeps)) + `)`

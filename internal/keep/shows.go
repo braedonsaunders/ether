@@ -156,16 +156,21 @@ func (s *Store) takeUp(ctx context.Context, tx *sql.Tx, k Keep, batch string) er
 // puts a lost copy back, which nobody pressed for. What an open add of a
 // person's brings stays on the account, tied to nothing, as after an Unkeep.
 func (s *Store) leaveToShow(ctx context.Context, tx *sql.Tx, id int64) error {
-	st := s.WithTx(tx)
-	jobs, err := st.lockIDs(ctx, `SELECT id FROM keep_jobs WHERE keep_id=? AND kind NOT IN ('`+string(JobSeason)+`','`+string(JobPutBack)+`') AND (status IN ('queued','running','waiting') OR status='failed' AND id=(SELECT MAX(id) FROM keep_jobs WHERE keep_id=?))`, id, id)
-	if err != nil {
-		return err
-	}
-	if _, err := st.byIDs(ctx, cancelActive+` WHERE id`, jobs); err != nil {
-		return err
-	}
-	if err := st.refreshJobs(ctx, jobs); err != nil {
+	if err := s.WithTx(tx).dropJobs(ctx, `keep_id=? AND kind NOT IN ('`+string(JobSeason)+`','`+string(JobPutBack)+`')`, id); err != nil {
 		return err
 	}
 	return s.evidence(ctx, tx, EvidenceKeep(id))
+}
+
+// dropJobs ends, of the jobs where selects, those at work and those that failed
+// last, with what they warn of.
+func (s *Store) dropJobs(ctx context.Context, where string, args ...any) error {
+	jobs, err := s.lockIDs(ctx, `SELECT id FROM keep_jobs WHERE `+where+` AND (status IN ('queued','running','waiting') OR status='failed' AND id=(SELECT MAX(m.id) FROM keep_jobs m WHERE m.keep_id=keep_jobs.keep_id))`, args...)
+	if err != nil {
+		return err
+	}
+	if _, err := s.byIDs(ctx, cancelActive+` WHERE id`, jobs); err != nil {
+		return err
+	}
+	return s.refreshJobs(ctx, jobs)
 }

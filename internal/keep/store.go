@@ -47,6 +47,14 @@ const (
 	ScopeShow  Scope = "show"  // a whole show
 )
 
+// scopeOf is what a keep of key covers.
+func scopeOf(key core.RatingKey) Scope {
+	if key.Kind() == core.KindShow {
+		return ScopeShow
+	}
+	return ScopeTitle
+}
+
 // AutoSlot is the version slot a Keep press keeps: the automatic version.
 const AutoSlot = "auto"
 
@@ -259,6 +267,8 @@ type Store struct {
 	commit func(*sql.Tx) error
 	// adds holds the add measures, shared by every view (addstats.go).
 	adds *addStats
+	// by is the person who ends what is not only theirs (Service.Stop).
+	by int64
 }
 
 // changeHook is shared by a store and its transaction views.
