@@ -190,6 +190,9 @@ func (s *Service) rankForKeep(ctx context.Context, t *core.Title, profile string
 		}
 		r.InfoHash = r.TorrentInfoHash()
 		out = append(out, r)
+		if review != nil {
+			review.Steps = append(review.Steps, ranked[i].keys.position)
+		}
 	}
 	if strict && len(out) == 0 {
 		return nil, core.ErrSourceUnavailable

@@ -475,3 +475,23 @@ func TestSeasonAddonSizes(t *testing.T) {
 		}
 	}
 }
+
+// A review says of each release it lists where its quality stands for the
+// profile: packs and singles alike, and equal for two the profile holds equal.
+func TestReviewSteps(t *testing.T) {
+	s, _ := seasonService(t,
+		lanternRow("low", "Paper.Lanterns.S02.720p.WEB-DL.H264-GRP", 9000),
+		lanternRow("pack", "Paper.Lanterns.S02.1080p.WEB-DL.H264-GRP", 20000),
+		lanternRow("one", "Paper.Lanterns.S02E01.1080p.BluRay.H264-GRP", 4000))
+	got, err := s.ReviewSeasonForKeep(t.Context(), []core.KeepSeasonEpisode{{Title: lanternEpisode(2, 1), Profile: "1080p"}})
+	if err != nil || len(got) != 1 || len(got[0].Steps) != len(got[0].Eligible) {
+		t.Fatalf("%+v, %v", got, err)
+	}
+	steps := map[string]int{}
+	for i, r := range got[0].Eligible {
+		steps[r.Name[len("Paper.Lanterns."):]] = got[0].Steps[i]
+	}
+	if len(steps) != 3 || steps["S02.1080p.WEB-DL.H264-GRP"] != steps["S02E01.1080p.BluRay.H264-GRP"] || steps["S02.720p.WEB-DL.H264-GRP"] >= steps["S02.1080p.WEB-DL.H264-GRP"] {
+		t.Errorf("%v", steps)
+	}
+}

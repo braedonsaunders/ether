@@ -8,6 +8,9 @@ type KeepReview struct {
 	// Eligible is exactly what the same search gives the matcher, in its
 	// order.
 	Eligible []Release
+	// Steps has the place of each eligible release in the profile's quality
+	// order: higher is better, and equal means the profile sees no difference.
+	Steps []int
 	// RuledOut are the other torrents in the order the release console
 	// lists them: those ranking accepted but Keep would not take, then
 	// ranking's rejections by score.

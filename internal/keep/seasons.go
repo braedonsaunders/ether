@@ -114,6 +114,11 @@ type seasonRelease struct {
 	storedCandidate        // Release is the release's own ID, before any episode's
 	Indexer         string `json:"indexer,omitempty"`
 	Private         bool   `json:"private,omitempty"`
+	// Raw is the name as its source gave it, if Name is not that, and Language
+	// what the source says of its releases' language. A season's job is ranked by
+	// both; nobody is shown them.
+	Raw      string `json:"raw,omitempty"`
+	Language string `json:"language,omitempty"`
 }
 
 // seasonReleases is the releases column.
@@ -129,6 +134,7 @@ type seasonRow struct {
 	Row     int             `json:"row"`
 	Release string          `json:"release,omitempty"`
 	Reason  core.KeepReason `json:"reason,omitempty"`
+	Step    int             `json:"step,omitempty"` // of its quality for the profile (core.KeepReview.Steps)
 }
 
 // seasonRanked is the ranked column. An empty column is no list. Its keep,
@@ -480,7 +486,10 @@ func (s Service) seasonLists(ctx context.Context, episodes []seasonEpisode, foun
 			return 0, false
 		}
 		r.ID = packID(r)
-		c := seasonRelease{storedCandidate: describe(r, held), Indexer: r.IndexerID, Private: private[key]}
+		c := seasonRelease{storedCandidate: describe(r, held), Indexer: r.IndexerID, Private: private[key], Language: r.SourceLanguage}
+		if c.Name != r.Name {
+			c.Raw = r.Name
+		}
 		c.Pack = s.packOf(reads, r, held.on[c.Content], offers[key])
 		if !room.fits(c) {
 			return 0, false
@@ -504,6 +513,9 @@ func (s Service) seasonLists(ctx context.Context, episodes []seasonEpisode, foun
 		l, r := lists[i], found[i].Eligible[n]
 		at, ok := store(r)
 		row, choice := seasonRow{Row: at, Release: r.ID}, seasonChoice{Token: rand.Text(), Row: len(l.Eligible)}
+		if steps := found[i].Steps; n < len(steps) {
+			row.Step = steps[n]
+		}
 		if r.Target != nil {
 			b, _ := json.Marshal(r.Target)
 			choice.Target = string(b)
