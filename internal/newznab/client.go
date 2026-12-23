@@ -2089,7 +2089,8 @@ func (c *Client) requestSearch(ctx context.Context, params url.Values, id config
 			if err != nil {
 				return nil, err
 			}
-			return parseFeed(body, c.Name())
+			// Each item counts as it is read, also when the response then fails.
+			return parseFeedWith(body, c.Name(), func(rs []core.Release) { core.NotePrivate(ctx, rs) })
 		})
 	}
 	results, err := attempt(u)

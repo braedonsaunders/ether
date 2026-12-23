@@ -114,6 +114,7 @@ type Service struct {
 	runMu                sync.Mutex
 	wake                 chan struct{}
 	cacheSeeded          bool
+	rowLimit             int // retainedRows, smaller in tests
 	discoveryDemand      atomic.Bool
 	discoveryReport      atomic.Int64
 	hasGateTable         bool
@@ -166,6 +167,7 @@ func New(d Deps) (*Service, error) {
 		now:          d.Now,
 		log:          d.Logger,
 		verdictQueue: verdictQueue{behind: true},
+		rowLimit:     retainedRows,
 		wake:         make(chan struct{}, 1),
 		revisitWake:  make(chan struct{}, 1),
 	}
@@ -587,6 +589,15 @@ func (s *Service) cycle(ctx context.Context, seedDiscovery bool) error {
 	verify := seedDiscovery || s.settled()
 	seedDiscovery = s.discoveryDemand.Swap(false) || seedDiscovery
 	_, cfg := s.discoverySnap()
+	// Before anything can take the place of an old row.
+	ready, err := s.keyRows(ctx)
+	if err != nil && !benign(err) {
+		s.log.Warn("retained releases were not indexed", "error", err)
+	}
+	if seedDiscovery && !ready {
+		s.discoveryDemand.Store(true) // in the next cycle
+		seedDiscovery = false
+	}
 	if seedDiscovery && !s.cacheSeeded {
 		s.backfillConsoleEvidence(ctx)
 		if err := s.seedCached(ctx); err != nil {
@@ -594,7 +605,7 @@ func (s *Service) cycle(ctx context.Context, seedDiscovery bool) error {
 		}
 		s.cacheSeeded = true
 	}
-	if cfg.Monitor {
+	if cfg.Monitor && ready {
 		live := s.budgets()
 		feeds := s.feedSources()
 		type due struct {
