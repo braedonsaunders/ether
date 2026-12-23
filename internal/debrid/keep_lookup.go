@@ -35,6 +35,7 @@ type KeepLookup struct {
 	// converting: Real-Debrid still reads the magnet of a KeepPresent item,
 	// so no files can be chosen yet.
 	converting bool
+	files      []File // Real-Debrid, KeepPresent: its files, nil when they cannot be read
 }
 
 var (
@@ -127,6 +128,7 @@ func keepLookup(ctx context.Context, p Provider, kind ItemKind, id string) KeepL
 	var hash string
 	var state ObservedState
 	converting := false
+	var files []File
 	gone, err := false, errKeepLookupAnswer // until an answer names the item
 	switch p := p.(type) {
 	case *realDebrid:
@@ -136,6 +138,9 @@ func keepLookup(ctx context.Context, p Provider, kind ItemKind, id string) KeepL
 		} else {
 			hash, state, err = r.Row.Hash, r.State, nil
 			converting = r.Row.Status == "magnet_conversion"
+			if rows, ferr := keepRDFileRows(r.Row.Files); ferr == nil {
+				files = rdFiles(&rdInfo{Files: rows})
+			}
 		}
 	case *torBox:
 		if kind == ObservedQueue {
@@ -210,7 +215,7 @@ func keepLookup(ctx context.Context, p Provider, kind ItemKind, id string) KeepL
 	case gone && err != nil: // and no row named the item
 		return KeepLookup{Answer: KeepGone}
 	case err == nil && reInfoHash.MatchString(hash):
-		return KeepLookup{Answer: KeepPresent, Hash: hash, State: state, converting: converting}
+		return KeepLookup{Answer: KeepPresent, Hash: hash, State: state, converting: converting, files: files}
 	}
 	return KeepLookup{Err: cmp.Or(err, errKeepLookupAnswer)}
 }

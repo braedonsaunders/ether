@@ -59,6 +59,7 @@ type restoreRig struct {
 	onFiles               func()
 	listing               *RestoreListing                // the next run goes on with it
 	blocked               bool                           // every file selection is refused
+	blockedFile           string                         // a file selection with this one is refused
 	noSelect              bool                           // no file selection gets an answer
 	converting            bool                           // Real-Debrid still reads what waits for its files
 	itemAnswer            func(row string) (int, string) // of an item's own reading, when set
@@ -84,10 +85,12 @@ func (r *restoreRig) row(it *restoredItem) string {
 	switch r.kind {
 	case config.DebridRealDebrid:
 		var files, links []string
+		size := 0
 		for i, name := range r.files {
 			sel := 0
 			if slices.Contains(strings.Split(it.selected, ","), fmt.Sprint(i+1)) {
 				sel = 1
+				size += 2000000000 - i
 				links = append(links, fmt.Sprintf(`"https://rd.invalid/%d"`, i))
 			}
 			files = append(files, fmt.Sprintf(`{"id":%d,"path":"/%s","bytes":%d,"selected":%d}`, i+1, name, 2000000000-i, sel))
@@ -99,7 +102,7 @@ func (r *restoreRig) row(it *restoredItem) string {
 		if r.converting && state == "waiting_files_selection" {
 			state = "magnet_conversion"
 		}
-		return fmt.Sprintf(`{"id":"%s","hash":"%s","status":"%s","files":[%s],"links":[%s]}`, it.id, it.hash, state, strings.Join(files, ","), strings.Join(links, ","))
+		return fmt.Sprintf(`{"id":"%s","hash":"%s","status":"%s","bytes":%d,"files":[%s],"links":[%s]}`, it.id, it.hash, state, size, strings.Join(files, ","), strings.Join(links, ","))
 	case config.DebridAllDebrid:
 		return fmt.Sprintf(`{"id":%s,"hash":"%s","statusCode":%s}`, it.id, it.hash, it.state)
 	}
@@ -206,7 +209,11 @@ func (r *restoreRig) serve(q *http.Request) (int, string) {
 			return 403, `{"error":"infringing_file","error_code":35}`
 		}
 		it := find(path[strings.LastIndex(path, "/")+1:])
-		it.selected = strings.ReplaceAll(strings.TrimPrefix(form, "files="), "%2C", ",")
+		chosen := strings.ReplaceAll(strings.TrimPrefix(form, "files="), "%2C", ",")
+		if slices.Contains(strings.Split(chosen, ","), r.blockedFile) {
+			return 403, `{"error":"infringing_file","error_code":35}`
+		}
+		it.selected = chosen
 		it.state = r.word(!r.uncached)
 		return 204, ""
 	case path == "/queued/getqueued" && r.otherQueue != "":
@@ -1135,19 +1142,99 @@ func TestRestoreTakenByPlay(t *testing.T) {
 	})
 }
 
-// A folder wanted whole and refused is not replaced by one of its files, at
-// the first selection and at a later one.
+// A torrent whose files were refused together is not replaced by one of
+// them, at the first selection and at a later one.
 func TestRestoreBlockedFolder(t *testing.T) {
-	r := newRestoreRig(t, store.OpenTest(t), config.DebridRealDebrid)
-	r.files, r.blocked = []string{"a.iso", "readme.txt"}, true
-	for i, later := range []bool{false, true} {
-		run := r.mustBegin()
-		got, reason, stop := run.Restore(restoreHash, "name")
-		if got != RestoreUnfinished || !errors.Is(reason, ErrBlockedFile) || stop != nil || r.selections != i+1 || r.adds != 1 || r.items[0].selected != "" {
-			t.Errorf("later %t: %s %v %v, %d selections, %d adds", later, got, reason, stop, r.selections, r.adds)
+	for name, files := range map[string][]string{
+		"no main video": {"a.iso", "readme.txt"},
+		"a pack":        {"Show.S01E01.mkv", "Show.S01E02.mkv", "Show.S01E03.mkv"},
+	} {
+		for _, other := range []bool{false, true} { // one of the others alone is refused
+			t.Run(fmt.Sprintf("%s/one of the others %t", name, other), func(t *testing.T) {
+				r := newRestoreRig(t, store.OpenTest(t), config.DebridRealDebrid)
+				r.files, r.blocked = files, !other
+				if other {
+					r.blockedFile = "2"
+				}
+				for i, later := range []bool{false, true} {
+					run := r.mustBegin()
+					got, reason, stop := run.Restore(restoreHash, "name")
+					if got != RestoreUnfinished || !errors.Is(reason, ErrBlockedFile) || stop != nil || r.selections != i+1 || r.adds != 1 || r.items[0].selected != "" {
+						t.Errorf("later %t: %s %v %v, %d selections of %q, %d adds", later, got, reason, stop, r.selections, r.items[0].selected, r.adds)
+					}
+					run.Close()
+					flushClaims(t, r.claims)
+				}
+			})
 		}
-		run.Close()
-		flushClaims(t, r.claims)
+	}
+}
+
+// An item is there in part when a file is not selected that a restore would
+// have asked for. Files nobody asks for do not count, and what cannot be
+// told stays present.
+func TestRestoreInPart(t *testing.T) {
+	pack := []string{"Show.S01E01.mkv", "Show.S01E02.mkv", "Show.S01E03.mkv", "Show.nfo", "Sample/show-sample.mkv"}
+	folder := []string{"a.iso", "readme.txt"}
+	unread := func(row string) (int, string) {
+		return 200, strings.Replace(row, `"files":[`, `"files":[null,`, 1)
+	}
+	for _, tc := range []struct {
+		name     string
+		files    []string
+		selected []string // of each copy
+		answer   func(string) (int, string)
+		want     RestoreOutcome
+	}{
+		{"the pack", pack, []string{"1,2,3"}, nil, RestorePresent},
+		{"every file", pack, []string{"1,2,3,4,5"}, nil, RestorePresent},
+		{"one episode", pack, []string{"1"}, nil, RestorePartial},
+		{"one episode less", pack, []string{"1,3,4,5"}, nil, RestorePartial},
+		{"no main video, whole", folder, []string{"1,2"}, nil, RestorePresent},
+		{"no main video, one file", folder, []string{"1"}, nil, RestorePartial},
+		{"no selection said", pack, []string{""}, nil, RestorePresent},
+		{"files not readable", pack, []string{"1"}, unread, RestorePresent},
+		{"another copy has more", pack, []string{"1", "1,2,3"}, nil, RestorePresent},
+	} {
+		for _, own := range []bool{false, true} { // a restore's own item, whose files somebody else chose
+			t.Run(fmt.Sprintf("%s/own %t", tc.name, own), func(t *testing.T) {
+				r := newRestoreRig(t, store.OpenTest(t), config.DebridRealDebrid)
+				r.files = tc.files
+				var listing *RestoreListing
+				if own {
+					if len(tc.selected) > 1 {
+						t.Skip("one item")
+					}
+					r.converting = true
+					run := r.mustBegin()
+					if got, _, stop := run.Restore(restoreHash, "name"); got != RestoreChoosing || stop != nil {
+						t.Fatal(got, stop)
+					}
+					run.Close()
+					flushClaims(t, r.claims)
+					listing, r.converting = run.Listing(), false
+					r.items[0].state, r.items[0].selected = r.word(true), tc.selected[0]
+				} else {
+					for i, selected := range tc.selected {
+						r.items = append(r.items, &restoredItem{id: fmt.Sprint(900 + i), hash: restoreHash, state: r.word(true), selected: selected})
+					}
+				}
+				adds := r.adds
+				r.itemAnswer = tc.answer
+				run := r.goOn(listing)
+				got, reason, stop := run.Restore(restoreHash, "name")
+				want := tc.want
+				if own && want == RestorePresent {
+					want = RestoreAdded
+				}
+				if got != want || errors.Is(reason, ErrRestorePartial) != (want == RestorePartial) || (reason == nil) != (want != RestorePartial) || stop != nil || got.OpenAfter(stop) {
+					t.Errorf("%s %v %v, want %s", got, reason, stop, want)
+				}
+				if r.adds != adds || r.selections+r.deletes != 0 {
+					t.Errorf("%d adds, %d selections, %d deletes", r.adds-adds, r.selections, r.deletes)
+				}
+			})
+		}
 	}
 }
 
@@ -1543,7 +1630,7 @@ func TestRestoreUnsent(t *testing.T) {
 	elsewhere := strings.Fields(`
 		ErrAccountsChanged 
 		ErrHeldUnavailable ErrPlayCacheDeferred ErrProviderMediaRefused ErrRestoreCluster
-		ErrRestoreListing ErrRestoreUnavailable ErrTorrentDescriptorDeferred errBodyStalled errClaimAbandoned
+		ErrRestoreListing ErrRestorePartial ErrRestoreUnavailable ErrTorrentDescriptorDeferred errBodyStalled errClaimAbandoned
 		errClaimDropped errDeadHostCandidate errDebridgeNoUpstream errDebridgeQuota
 		errDuplicateTorrent errFileMissing errFirstByteStalled errHeldAmbiguous errHeldLinkSize errHeldLinkStale
 		errHeldNotChosen errHeldNotReady errHeldNotSelected errHeldOtherItem errKeepClaimOther errKeepLinkRefused

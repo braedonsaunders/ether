@@ -106,11 +106,15 @@ func (b *AccountBackups) Plan(ctx context.Context, id, provider string) (Account
 	o, listed, err := b.restoreAccount(ctx, provider)
 	var private map[string]bool
 	marked := map[string]bool{} // by the backup, on any row of the torrent
+	sizes := map[string]int64{} // the largest of the torrent's rows that are from this kind of account
 	if err == nil {
 		hashes := make([]string, len(rows))
 		for i, r := range rows {
 			hashes[i] = r.Hash
 			marked[r.Hash] = marked[r.Hash] || r.Private
+			if r.Provider == o.Kind {
+				sizes[r.Hash] = max(sizes[r.Hash], r.Size)
+			}
 		}
 		private, err = b.private(ctx, hashes)
 	}
@@ -121,7 +125,7 @@ func (b *AccountBackups) Plan(ctx context.Context, id, provider string) (Account
 		return plan, err
 	}
 	plan.ProviderID, plan.MayDownload = provider, b.mayDownload(provider)
-	open := false
+	open, inPart := false, o.InPart()
 	seen := make(map[string]bool, len(rows))
 	for _, r := range rows {
 		if seen[r.Hash] {
@@ -137,6 +141,8 @@ func (b *AccountBackups) Plan(ctx context.Context, id, provider string) (Account
 			row.Action, row.Reason = string(debrid.RestoreActWaiting), debrid.ErrRestorePrivate.Error()
 		} else if row.Action == "" {
 			row.Action = "add"
+		} else if row.Action == string(debrid.RestoreActPresent) && inPart(r.Hash, sizes[r.Hash]) {
+			row.Action, row.Reason = string(debrid.RestoreActPartial), debrid.ErrRestorePartial.Error()
 		}
 		open = open || row.canChoose()
 		plan.Rows = append(plan.Rows, row)

@@ -120,6 +120,66 @@ func TestAccountRestorePlan(t *testing.T) {
 	}
 }
 
+// Real-Debrid counts the chosen files only, so an item that is smaller than
+// the backup says is there with fewer of them. The plan shows it, and it
+// cannot be chosen. Sizes that say something else, or nothing, decide
+// nothing.
+func TestAccountRestorePlanInPart(t *testing.T) {
+	const pack = int64(24 * 1000)
+	rd := func(size int64) accountRow {
+		return accountRow{Filename: "name", Hash: backupHash, Provider: "realdebrid", Size: size}
+	}
+	row := func(id string, state debrid.ObservedState) debrid.ObservedItem {
+		return debrid.ObservedItem{Hash: backupHash, Kind: debrid.ObservedTorrent, ID: id, State: state}
+	}
+	for _, tc := range []struct {
+		name   string
+		kind   string
+		backup []accountRow
+		state  debrid.ObservedState
+		sizes  []int64 // of each copy
+		want   string
+	}{
+		{"the same", "realdebrid", []accountRow{rd(pack)}, debrid.ObservedFinished, []int64{pack}, "present"},
+		{"larger", "realdebrid", []accountRow{rd(pack)}, debrid.ObservedFinished, []int64{2 * pack}, "present"},
+		{"without the nfo and the samples", "realdebrid", []accountRow{rd(pack)}, debrid.ObservedFinished, []int64{pack - pack/50}, "present"},
+		{"an episode less", "realdebrid", []accountRow{rd(pack)}, debrid.ObservedFinished, []int64{pack - pack/24}, "partial"},
+		{"one episode", "realdebrid", []accountRow{rd(pack)}, debrid.ObservedFinished, []int64{pack / 24}, "partial"},
+		{"another copy has all", "realdebrid", []accountRow{rd(pack)}, debrid.ObservedFinished, []int64{pack / 24, pack}, "present"},
+		{"the backup had two", "realdebrid", []accountRow{rd(pack / 24), rd(pack)}, debrid.ObservedFinished, []int64{pack / 24}, "partial"},
+		{"not finished", "realdebrid", []accountRow{rd(pack)}, debrid.ObservedTransfer, []int64{pack / 24}, "downloading"},
+		{"no size in the backup", "realdebrid", []accountRow{rd(0)}, debrid.ObservedFinished, []int64{pack / 24}, "present"},
+		{"no size on the account", "realdebrid", []accountRow{rd(pack)}, debrid.ObservedFinished, []int64{0}, "present"},
+		{"a backup of another provider", "realdebrid", []accountRow{{Filename: "name", Hash: backupHash, Provider: "torbox", Size: pack}}, debrid.ObservedFinished, []int64{pack / 24}, "present"},
+		{"no provider in the backup", "realdebrid", []accountRow{{Filename: "name", Hash: backupHash, Size: pack}}, debrid.ObservedFinished, []int64{pack / 24}, "present"},
+		{"a provider that holds whole torrents", "torbox", []accountRow{{Filename: "name", Hash: backupHash, Provider: "torbox", Size: pack}}, debrid.ObservedFinished, []int64{pack / 24}, "present"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b, ctx, o, _ := backupFixture(t)
+			data, err := json.Marshal(tc.backup)
+			if err != nil {
+				t.Fatal(err)
+			}
+			id, err := b.Import(ctx, data)
+			if err != nil {
+				t.Fatal(err)
+			}
+			o.Kind, o.Display = tc.kind, map[debrid.ObservedItem]debrid.ObservedDisplay{}
+			for i, size := range tc.sizes {
+				item := row(fmt.Sprint(i+1), tc.state)
+				o.Rows, o.Display[item] = append(o.Rows, item), debrid.ObservedDisplay{Size: size}
+			}
+			plan, err := b.Plan(ctx, id, "account")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := plan.Rows[0]; got.Action != tc.want || (got.Reason != "") != (tc.want == "partial") || got.canChoose() || plan.Token != "" {
+				t.Errorf("%+v, want %s", got, tc.want)
+			}
+		})
+	}
+}
+
 // A row's own outcome never ends the run; an error of the account does, and
 // says which rows were not reached.
 func TestAccountRestoreRows(t *testing.T) {

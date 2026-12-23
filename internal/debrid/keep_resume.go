@@ -160,6 +160,10 @@ func (s *Service) ResumeKeepSelection(ctx context.Context, providerID string, q 
 	if t.wantsEveryFile() {
 		return e.withCooldown(send(rdEveryFile(files)))
 	}
+	if q.run != nil {
+		// A restore puts the item back, which one file of it is not.
+		return e.withCooldown(send(rdSelection(files, chosen)))
+	}
 	// A recorded pack attempt leaves only the chosen file to try.
 	if ids := rdSelection(files, chosen); q.SelectCount == 0 && ids != chosen.ID {
 		if err := send(ids); !errors.Is(err, ErrBlockedFile) {

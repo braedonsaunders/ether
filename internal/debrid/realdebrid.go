@@ -932,10 +932,10 @@ func (p *realDebrid) acquire(ctx context.Context, req AcquireRequest) (_ *Acquir
 			return err
 		}
 		err = selectFiles(selection)
-		if errors.Is(err, ErrBlockedFile) && selection != chosen.ID && !keepTicketOf(ctx).wantsEveryFile() {
+		if errors.Is(err, ErrBlockedFile) && selection != chosen.ID && !restoresAccount(ctx, nil) {
 			// A denied pack selection cannot identify which sibling was
 			// denied. Try only the requested file on the same account item.
-			// Where every file is wanted, one of them is not the item.
+			// A restore puts the item back, which one file of it is not.
 			err = selectFiles(chosen.ID)
 		}
 		if err != nil {

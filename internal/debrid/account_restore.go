@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -35,6 +36,13 @@ const (
 	RestoreRefused RestoreOutcome = "refused"
 	// RestorePresent: the account already holds the hash, finished.
 	RestorePresent RestoreOutcome = "present"
+	// RestorePartial: the item is there and finished, and a file is not
+	// selected that a restore would have asked for. The restore reads the
+	// item's files to say so, where the plan goes by its size
+	// (RestoreActPartial). Nothing is sent: Real-Debrid takes no second
+	// choice of files, and a restore adds no second copy. Files that cannot
+	// be read say nothing, and the item is present.
+	RestorePartial RestoreOutcome = "partial"
 	// RestoreWaiting: the item waits for its files to be chosen, and a
 	// restore may not choose them: somebody else added it, or it is private.
 	RestoreWaiting RestoreOutcome = "waiting for its files"
@@ -74,6 +82,9 @@ type RestoreAction string
 
 const (
 	RestoreActPresent RestoreAction = "present" // finished
+	// RestoreActPartial: finished, and smaller than the backup says
+	// (Observation.InPart). It is only shown.
+	RestoreActPartial RestoreAction = "partial"
 	// RestoreActSelect: an earlier restore of this server added the item
 	// and its files were not chosen; a restore goes on there.
 	RestoreActSelect RestoreAction = "choose its files"
@@ -85,22 +96,45 @@ const (
 	RestoreActUnknown     RestoreAction = "state unknown"
 )
 
-// listedRows is one row per hash of a listing: the copy that is furthest.
-func listedRows(rows []ObservedItem) map[string]ObservedItem {
+// listedRows is one row per hash of a listing: the copy that is furthest,
+// and of several the largest, which has the most files.
+func listedRows(o Observation) map[string]ObservedItem {
 	rank := map[ObservedState]int{ObservedFailed: 1, ObservedUnknown: 2, ObservedTransfer: 3, ObservedAwaitSelection: 4, ObservedFinished: 5}
-	out := make(map[string]ObservedItem, len(rows))
-	for _, row := range rows {
-		if have, ok := out[row.Hash]; !ok || rank[row.State] > rank[have.State] {
+	out := make(map[string]ObservedItem, len(o.Rows))
+	for _, row := range o.Rows {
+		if have, ok := out[row.Hash]; !ok || cmp.Or(cmp.Compare(rank[row.State], rank[have.State]), cmp.Compare(o.Display[row].Size, o.Display[have].Size)) > 0 {
 			out[row.Hash] = row
 		}
 	}
 	return out
 }
 
+// restoreSizeSlack is how much smaller than in the backup, in percent, an
+// item may be and still count as the same: one chosen with its nfo and its
+// samples is a little larger than the same pack without them. A pack of 24
+// that lacks an episode is smaller by four.
+const restoreSizeSlack = 2
+
+// InPart says for a finished item of the listing whether it holds less than
+// a backup of the same kind of account says (size). Only Real-Debrid can: the
+// size it lists is that of the selected files. The files themselves are not in
+// a listing, and reading them is a request for each item.
+func (o Observation) InPart() func(hash string, size int64) bool {
+	if o.Kind != config.DebridRealDebrid {
+		return func(string, int64) bool { return false }
+	}
+	rows := listedRows(o)
+	return func(hash string, size int64) bool {
+		row, ok := rows[hash]
+		has := o.Display[row].Size
+		return ok && row.State == ObservedFinished && has > 0 && size-has > size/100*restoreSizeSlack
+	}
+}
+
 // RestoreActions says for every hash of a listing what a restore would do.
 func (s *Service) RestoreActions(ctx context.Context, o Observation) (map[string]RestoreAction, error) {
 	out := map[string]RestoreAction{}
-	for hash, row := range listedRows(o.Rows) {
+	for hash, row := range listedRows(o) {
 		converting := o.Display[row].converting
 		switch {
 		case row.State == ObservedFinished:
@@ -185,6 +219,8 @@ var (
 	// ErrRestoreDownloads is a restore that may start downloads while the
 	// server's downloads are off and nobody agreed. Nothing was sent.
 	ErrRestoreDownloads = errors.New("debrid: this account downloads what is no longer cached; downloads are off, so the restore needs an agreement")
+	// ErrRestorePartial is why an item that is there is not present.
+	ErrRestorePartial = errors.New("debrid: the account holds the item with only part of its files")
 	// ErrRestorePrivate is why a private torrent is not sent.
 	ErrRestorePrivate    = errors.New("debrid: the torrent is private: its hash alone does not bring it back")
 	errRestoreUnfinished = errors.New("debrid: the account holds the item and has not finished it")
@@ -377,7 +413,7 @@ func (r *AccountRestore) list() error {
 	if o.AccountFP != r.account {
 		return ErrRestoreAccount
 	}
-	r.listing = &RestoreListing{e: r.e, items: listedRows(o.Rows), unread: map[string]bool{}, read: at.Add(-keepSendWindow), at: began, deletes: deletes}
+	r.listing = &RestoreListing{e: r.e, items: listedRows(o), unread: map[string]bool{}, read: at.Add(-keepSendWindow), at: began, deletes: deletes}
 	return nil
 }
 
@@ -493,7 +529,7 @@ func (r *AccountRestore) Restore(hash, name string) (outcome RestoreOutcome, rea
 	if rcpt.Sent {
 		r.sent++
 	}
-	outcome, reason, stop = r.result(r.outcome(hash, rcpt, selected, err))
+	outcome, reason, stop = r.result(r.outcome(hash, name, rcpt, selected, err))
 	if (rcpt.Sent || rcpt.ItemID != "") && !outcome.OpenAfter(stop) {
 		r.done[hash] = restoredRow{outcome, reason}
 	}
@@ -547,7 +583,7 @@ func (r *AccountRestore) onAccount(row ObservedItem, name string) (RestoreOutcom
 		}
 		return RestoreUnfinished, errRestoreUnfinished, nil
 	}
-	outcome, err := r.judge(row.Hash, row.ID, true, false, nil)
+	outcome, err := r.judge(row.Hash, name, row.ID, true, false, nil)
 	if claim == "" || outcome != RestoreChoosing || r.listing.items[row.Hash].State != ObservedAwaitSelection {
 		return r.result(outcome, err)
 	}
@@ -566,7 +602,7 @@ func (r *AccountRestore) onAccount(row ObservedItem, name string) (RestoreOutcom
 		AllowDownload:   func() bool { return r.mayDownload() == nil },
 		AuthorizeSelect: r.maySelect(row.Hash, &selected),
 	})
-	outcome, reason, stop := r.result(r.judge(row.Hash, row.ID, true, selected, err))
+	outcome, reason, stop := r.result(r.judge(row.Hash, name, row.ID, true, selected, err))
 	if !outcome.OpenAfter(stop) {
 		r.done[row.Hash] = restoredRow{outcome, reason}
 	}
@@ -583,6 +619,9 @@ func (r *AccountRestore) present(row ObservedItem, name string) (RestoreOutcome,
 	got := r.s.LookupKeepItem(r.ctx, r.e.config().ID, r.e.accountFP(), ObservedTorrent, row.ID)
 	switch {
 	case got.Answer == KeepPresent && got.Hash == row.Hash && got.State == ObservedFinished:
+		if inPart(got.files, row.Hash, name) {
+			return RestorePartial, ErrRestorePartial, nil
+		}
 		return RestorePresent, nil, nil
 	case got.Answer == KeepUnknown && (passing(got.Err) || restoreStops(got.Err) || r.stopped() != nil):
 		return RestoreSkipped, got.Err, cmp.Or(r.stopped(), got.Err)
@@ -640,13 +679,14 @@ func (r *AccountRestore) result(outcome RestoreOutcome, err error) (RestoreOutco
 
 // judge says what became of a restore's item, by the item itself, whatever
 // the add's own steps (err) made of it: a finished item that answers to the
-// hash is restored. selected: a file selection may have left. The error is
-// err, or why the item could not be read.
+// hash is restored, unless somebody chose only part of its files. selected:
+// a file selection may have left. The error is err, or why the item could not
+// be read.
 //
 // Where files have to be chosen, nothing is final as long as no choice was
 // sent: a reading that failed, a provider that still reads the torrent and
 // a selection that something held back all leave the row open.
-func (r *AccountRestore) judge(hash, id string, sent, selected bool, err error) (RestoreOutcome, error) {
+func (r *AccountRestore) judge(hash, name, id string, sent, selected bool, err error) (RestoreOutcome, error) {
 	got := r.s.LookupKeepItem(r.ctx, r.e.config().ID, r.e.accountFP(), ObservedTorrent, id)
 	known := got.Answer == KeepPresent && got.Hash == hash
 	state := ObservedUnknown
@@ -660,6 +700,12 @@ func (r *AccountRestore) judge(hash, id string, sent, selected bool, err error) 
 	unsent := r.selects() && !selected
 	switch {
 	case known && state == ObservedFinished:
+		if inPart(got.files, hash, name) {
+			if !restoreStops(err) {
+				err = ErrRestorePartial
+			}
+			return RestorePartial, err
+		}
 		if sent {
 			return RestoreAdded, err
 		}
@@ -681,10 +727,10 @@ func (r *AccountRestore) judge(hash, id string, sent, selected bool, err error) 
 	return RestoreUnclear, err
 }
 
-func (r *AccountRestore) outcome(hash string, rcpt KeepReceipt, selected bool, err error) (RestoreOutcome, error) {
+func (r *AccountRestore) outcome(hash, name string, rcpt KeepReceipt, selected bool, err error) (RestoreOutcome, error) {
 	switch {
 	case rcpt.ItemID != "":
-		return r.judge(hash, rcpt.ItemID, rcpt.Sent, selected, err)
+		return r.judge(hash, name, rcpt.ItemID, rcpt.Sent, selected, err)
 	case rcpt.QueueID != "":
 		return RestoreUnfinished, err
 	case !rcpt.Sent:
@@ -810,6 +856,21 @@ func (t *keepTicket) wantsEveryFile() bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	return t.everyFile
+}
+
+// inPart reports a finished Real-Debrid item of which a file is not selected
+// that a restore under this name would ask for. No files, or none selected,
+// are files that could not be read, which says nothing.
+func inPart(files []File, hash, name string) bool {
+	if !slices.ContainsFunc(files, func(f File) bool { return f.selected }) {
+		return false
+	}
+	wanted := rdEveryFile(files)
+	if chosen, err := chooseKeepReleaseFile(files, core.Release{Protocol: core.ProtocolTorrent, InfoHash: hash, Name: name}); err == nil {
+		wanted = rdSelection(files, chosen)
+	}
+	ids := strings.Split(wanted, ",")
+	return slices.ContainsFunc(files, func(f File) bool { return !f.selected && slices.Contains(ids, f.ID) })
 }
 
 func rdEveryFile(files []File) string {
