@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -743,18 +745,31 @@ func (e *Engine) runLeases(self string) {
 	}
 }
 
-// openTorrents is the set of torrents this node's open files stream from.
-func (e *Engine) openTorrents() map[leaseKey]bool {
+// openFileSnapshot is every file being read, replaced ones included.
+func (e *Engine) openFileSnapshot() []*remoteFile {
 	e.mu.Lock()
-	files := make([]*remoteFile, 0, len(e.files))
-	for _, f := range e.files {
-		if f.refs > 0 {
+	defer e.mu.Unlock()
+	return slices.Collect(maps.Keys(e.reading))
+}
+
+// knownFiles adds the files read a moment ago: a paused player closes its
+// connection and comes back.
+func (e *Engine) knownFiles() []*remoteFile {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	files := slices.Collect(maps.Values(e.files))
+	for f := range e.reading {
+		if e.files[f.key] != f {
 			files = append(files, f)
 		}
 	}
-	e.mu.Unlock()
+	return files
+}
+
+// openTorrents is the set of torrents this node's open files stream from.
+func (e *Engine) openTorrents() map[leaseKey]bool {
 	out := map[leaseKey]bool{}
-	for _, f := range files {
+	for _, f := range e.openFileSnapshot() {
 		p, _ := f.payload()
 		if p.TorrentID != "" {
 			out[leaseKey{p.Provider, p.TorrentID}] = true
@@ -868,7 +883,7 @@ func (s *Service) claimReuse(ctx context.Context, e *entry, hash string) (func()
 	return release, err
 }
 
-func guardDispatch(ctx context.Context) error {
+func guardDispatch(ctx context.Context) (err error) {
 	// An admitted Keep add takes its ticket's one add slot before any claim
 	// write: a second add, or a context that is no longer the admitted
 	// add's, is refused and the first send's evidence stays as it is.
@@ -904,6 +919,22 @@ func guardDispatch(ctx context.Context) error {
 		}
 		if err := t.authorizeAdd(ctx, t.dispatch(ctx)); err != nil {
 			return err
+		}
+		if t.purpose == purposeAccountRestore {
+			// Its claim is stored before the add leaves; one that then does
+			// not leave says so.
+			a := claimFrom(ctx)
+			defer func() {
+				if err != nil {
+					a.notAdded("")
+				}
+			}()
+			if err := a.sendStored(ctx, t.waiting); err != nil {
+				return t.deny(err)
+			}
+			if err := t.lastLook(ctx, a.id); err != nil {
+				return t.deny(err)
+			}
 		}
 	}
 	if err := guardClaim(ctx, g); err != nil {
@@ -993,7 +1024,7 @@ func guardClaim(ctx context.Context, g *keepGuard) error {
 func settleDeleted(ctx context.Context) {
 	if o, _ := ctx.Value(hashOwnerKey{}).(*hashOwner); o != nil {
 		o.p.mu.Lock()
-		if at, ok := o.p.keepSends[o.hash]; ok && o.sent && at.Equal(o.sentAt) {
+		if sent, ok := o.p.keepSends[o.hash]; ok && o.sent && sent.at.Equal(o.sentAt) {
 			delete(o.p.keepSends, o.hash)
 		}
 		o.p.mu.Unlock()

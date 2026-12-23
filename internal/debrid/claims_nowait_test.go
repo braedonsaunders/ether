@@ -204,6 +204,13 @@ func TestClaimHooksNeverWait(t *testing.T) {
 		// Patient only off a caller's path (a deferred or start decision);
 		// on it, one TryLock (TestRemovalSharingSampleWaitsOnlyOffCaller).
 		"lockSoon": true,
+		// The account restore, never Play: its add waits for its own row and
+		// gives up when a Play waits (TestRestoreClaimWait). The rest of its
+		// reads run before an add, with no slot or hash held.
+		"(*claimAttempt).sendStored":   true,
+		"(*AccountRestore).list":       true,
+		"(*Service).restoreClaim":      true,
+		"(*AccountRestore).sentLately": true,
 	}
 	blocking := []string{"Wait", "Sleep", "Exec", "ExecContext", "Query", "QueryContext", "QueryRow", "QueryRowContext", "Begin", "BeginTx", "Prepare", "PrepareContext"}
 	fset := token.NewFileSet()
@@ -212,7 +219,7 @@ func TestClaimHooksNeverWait(t *testing.T) {
 		t.Fatal(err)
 	}
 	checked := 0
-	for _, name := range files {
+	for _, name := range append(files, "account_restore.go") {
 		if strings.HasSuffix(name, "_test.go") {
 			continue
 		}
