@@ -82,6 +82,9 @@ const (
 	NZBWhyUnproven = NZBUnproven
 	NZBWhyUnread   = "unreadable"
 	NZBWhySilent   = "no-answer"
+	// Of a row only (NZBCopy.Why): it was not asked for since then.
+	NZBWhyProviders = "providers-changed"
+	NZBWhyChanged   = "file-changed"
 )
 
 // NZBArticle names an article by its place in the NZB (stream.MissingArticle).
@@ -670,6 +673,9 @@ func (s *Store) nzbCopies(ctx context.Context, holds []int64, set string) (map[i
 				c.SeenAt = fromMS(seen)
 			}
 			c.unconfirmed = c.missed && status == RoutePresent || on != set
+			if on != set && asked != set {
+				c.Why, c.Next = NZBWhyProviders, time.Time{} // in its turn, which comes before any other
+			}
 			if out[hold] == nil {
 				out[hold] = map[string]NZBCopy{}
 			}

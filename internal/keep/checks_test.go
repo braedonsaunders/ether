@@ -199,7 +199,7 @@ func TestNZBChecksOfAPack(t *testing.T) {
 
 	// Another set of providers: nobody has asked it, and nothing was written for that.
 	p.state(films[0], "o", "not-held/unconfirmed")
-	if n := p.row(films[0], "o").NZB; !n.Moved || !n.SeenAt.IsZero() {
+	if n := p.row(films[0], "o").NZB; !n.Moved || !n.SeenAt.IsZero() || n.Why != NZBWhyProviders || !n.Next.IsZero() {
 		t.Fatalf("%+v", n)
 	}
 	for i := range 3 {
@@ -326,6 +326,9 @@ func TestNZBRecordChanged(t *testing.T) {
 
 	check(t, p.v.SetLayout(ctx, key, vault.Layout{Container: "raw", Members: []vault.Member{postedFile("a.mkv", 7), postedFile("b.mkv", 1<<20)}}))
 	p.state(films[0], "s", "not-held/unconfirmed")
+	if n := p.row(films[0], "s").NZB; n.Why != NZBWhyChanged {
+		t.Errorf("%+v", n)
+	}
 	p.state(films[1], "s", "ready")
 	changed(true)
 	c, _, ok := p.next("s")

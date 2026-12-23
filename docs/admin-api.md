@@ -247,7 +247,11 @@ or finds another copy with the title's file. `not-held/unconfirmed` is a
 copy from Usenet that is not known to be whole on the present providers: they
 are others than before and have not been asked yet, an article was missing and
 is asked for once more after an hour, or the stored NZB describes the file
-otherwise now. The stored NZB can still play. `status` is the
+otherwise now. The stored NZB can still play. It has `check` with `reason`
+(`providers-changed`, `articles-missing`, `file-changed`, or why the last
+look came to nothing: `provider-trouble`, `unproven`, `unreadable`, `no-answer`) and `at`, when it was last
+asked for, and `nextAt`, when it is asked for again (not known after a change of the
+providers: all copies are asked for one after another). It has no `places`. `status` is the
 state in one word: `ready`; `problem` for every `needs-you` state, and for
 `not-held/looking` when no job is working on it; `downloading`; `looking` for
 `not-held/looking` and `not-held/looking-another`; and `waiting` for the

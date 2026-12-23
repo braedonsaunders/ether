@@ -657,6 +657,14 @@ func keptRow(row keep.TitleRow, details bool, accounts map[string][2]string) map
 	} else if j != nil && j.Status == keep.JobParked {
 		keptTime(out, "nextAt", keep.StopEndsBy(*j, row.AddSentAt))
 	}
+	// A copy from Usenet that has to be asked for again: why, and when.
+	unconfirmed := row.State == keep.State{Kind: keep.NotHeld, Detail: keep.Unconfirmed} && row.NZB != nil
+	if unconfirmed {
+		check := map[string]any{"reason": row.NZB.Why}
+		keptTime(check, "at", row.NZB.CheckedAt)
+		out["check"] = check
+		keptTime(out, "nextAt", row.NZB.Next)
+	}
 	if details {
 		keptTime(out, "interactiveSearchAt", row.ReviewedAt)
 	}
@@ -742,7 +750,7 @@ func keptRow(row keep.TitleRow, details bool, accounts map[string][2]string) map
 			if route.SeenAt.After(confirmed) {
 				confirmed = route.SeenAt
 			}
-			if service := accounts[route.ProviderID][1]; service != "" && !seen[service] {
+			if service := accounts[route.ProviderID][1]; service != "" && !seen[service] && !unconfirmed {
 				seen[service] = true
 				places = append(places, map[string]any{"service": service})
 			}
