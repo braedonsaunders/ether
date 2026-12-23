@@ -273,12 +273,12 @@ func (s Sources) learnAgain(ctx context.Context, c keep.NZBCheck) (keep.NZBAnswe
 	if c.Story.Episode > 0 {
 		rel.Target = &core.ReleaseTarget{Season: c.Story.Season, Episode: c.Story.Episode, AbsoluteEpisode: c.Story.Absolute, PackID: string(c.Key)}
 	}
-	yield := s.Usenet.Playing
+	yield := func() bool { return s.Usenet.Playing() || s.Usenet.Turn.wanted() }
 	l, outcome, err := s.Usenet.Layout(ctx, full, rel, c.File, yield)
 	switch {
 	case ctx.Err() != nil:
 		return 0, ctx.Err()
-	case yield() || s.Usenet.Turn.wanted() || errors.Is(err, core.ErrPlaybackFirst):
+	case yield() || errors.Is(err, core.ErrPlaybackFirst):
 		return 0, errGaveWay
 	case outcome != "":
 		return keep.NZBUnread, nil

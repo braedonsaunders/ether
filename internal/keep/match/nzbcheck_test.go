@@ -189,6 +189,21 @@ func TestCheckNZB(t *testing.T) {
 	if n.learned != 1 || n.named != member {
 		t.Fatal(n.learned, n.named)
 	}
+	// Reading it hears of a job that comes to choose a copy, and gives way to it.
+	forget()
+	layout := s.Usenet.Layout
+	heard := false
+	s.Usenet.Layout = func(_ context.Context, _ *vault.Record, _ core.Release, _ string, yield func() bool) (*vault.Layout, string, error) {
+		s.Usenet.Turn.wants.Add(1)
+		heard = yield()
+		return nil, "", core.ErrPlaybackFirst
+	}
+	run("a job waits", c, [2]core.CopyResult{ok, ok}, ok, 0, false)
+	s.Usenet.Turn.wants.Add(-1)
+	s.Usenet.Layout = layout
+	if !heard {
+		t.Error("the reading does not hear of a waiting job")
+	}
 	// What does not name the file is not stored, and is no word against the post.
 	for name, up := range map[string]upload{"cannot be learned": {layout: keep.NZBIncomplete}, "learned without it": {files: "another.mkv"}} {
 		forget()
