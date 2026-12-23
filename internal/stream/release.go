@@ -207,6 +207,9 @@ func (r *release) ensurePlanWithCandidate(ctx context.Context, prio core.Priorit
 	if err == nil && (p == nil || p.layout() == nil) {
 		err = fmt.Errorf("stream: planner returned no layout: %w", ErrCorrupt)
 	}
+	if want := r.doc.MetaValue(nzb.MetaMember); err == nil && want != "" && p.memberName() != want {
+		err = fmt.Errorf("stream: another file than the one asked for: %w", ErrNoPlayableFile)
+	}
 	if err != nil {
 		if IsRejection(err) && ctx.Err() == nil && !probeOnly {
 			r.planErr = err

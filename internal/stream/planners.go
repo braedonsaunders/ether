@@ -1530,6 +1530,14 @@ func (b *builder) planZIP(ctx context.Context, vols []*postedFile) (*plan, error
 // (nzb.MetaEpisode), when it names one. A member that is not that episode is
 // never played in its place.
 func (b *builder) chooseMember(members []archive.Member) *archive.Member {
+	if want := b.rel.doc.MetaValue(nzb.MetaMember); want != "" {
+		for _, m := range members {
+			if m.Name == want {
+				return &m
+			}
+		}
+		return nil
+	}
 	if movie, ok := b.rel.doc.MovieHint(); ok {
 		var features []archive.Member
 		var maxSize int64

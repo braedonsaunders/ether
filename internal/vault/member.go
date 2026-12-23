@@ -1,0 +1,54 @@
+package vault
+
+import "github.com/braedonsaunders/ether/internal/nzb"
+
+// MemberNZB is the NZB of the record for playing the file its layout names file, and
+// no other: narrowed to what the file is posted in, with its name (nzb.MetaMember).
+// Where the posting has nothing else to play it is the document as it is stored. ok is
+// false when the layout does not have the file.
+func (r *Record) MemberNZB(file string) (data []byte, ok bool) {
+	if r == nil || r.NZB == nil || r.Layout == nil {
+		return nil, false
+	}
+	files := r.NZB.Files
+	used := map[*nzb.File]bool{}
+	for _, m := range r.Layout.Members {
+		if m.Name != file {
+			continue
+		}
+		if len(used) > 0 {
+			return nil, false // which one?
+		}
+		for _, x := range m.Extents {
+			if x.File < 0 || x.File >= len(files) || files[x.File] == nil {
+				return nil, false
+			}
+			used[files[x.File]] = true
+		}
+	}
+	if len(used) == 0 {
+		return nil, false
+	}
+	// An archive set stays whole: without its first volume it is a broken one.
+	for _, set := range nzb.GroupSets(files) {
+		for _, v := range set.Volumes {
+			if used[v] {
+				for _, w := range set.Volumes {
+					used[w] = true
+				}
+				break
+			}
+		}
+	}
+	alone := len(r.Layout.Members) == 1
+	for _, f := range files {
+		if f != nil && !used[f] && (f.Info.Kind == nzb.KindVideo || f.Info.Kind == nzb.KindISO || f.Info.Kind == nzb.KindUnknown || f.Info.Kind.IsArchive()) {
+			alone = false
+		}
+	}
+	if alone {
+		return r.XML, len(r.XML) > 0
+	}
+	index := nzb.Par2Index(files)
+	return r.NZB.SubsetMeta(func(f *nzb.File) bool { return used[f] || f != nil && f == index }, map[string]string{nzb.MetaMember: file})
+}

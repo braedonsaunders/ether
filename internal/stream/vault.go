@@ -2,6 +2,7 @@ package stream
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -95,7 +96,7 @@ func (e *Engine) recordRelease(rec *vault.Record, doc *nzb.NZB, id, feedbackID s
 			return nil, err
 		}
 		rel.doc.Meta = maps.Clone(rel.doc.Meta)
-		for _, typ := range []string{nzb.MetaRuntimeExcluded, nzb.MetaNonVideo} {
+		for _, typ := range []string{nzb.MetaRuntimeExcluded, nzb.MetaNonVideo, nzb.MetaMember} {
 			if value := view.doc.MetaValue(typ); value != "" {
 				if rel.doc.Meta == nil {
 					rel.doc.Meta = make(map[string][]string)
@@ -222,7 +223,7 @@ func (r *release) useTargetSlots(view *release) error {
 	}
 	_, episode := r.doc.EpisodeHint()
 	hint, _ := r.doc.NonVideoHint()
-	if episode || hint.ExplicitFile {
+	if episode || hint.ExplicitFile || r.doc.MetaValue(nzb.MetaMember) != "" {
 		r.targetFiles = selected
 	}
 	base = max(base, initialSegmentBase(r.doc))
@@ -285,10 +286,7 @@ func (p *plan) vaultLayout(ctx context.Context, cacheID string) (*vault.Layout, 
 			l.Volumes = append(l.Volumes, v)
 		}
 
-		name := q.name
-		if q.member != "" {
-			name = q.member
-		}
+		name := q.memberName()
 		m := vault.Member{Name: name, Size: q.size, Stored: true}
 		var prefix [256]byte
 		want := int(min(q.size, int64(len(prefix))))
@@ -311,6 +309,9 @@ func (p *plan) vaultLayout(ctx context.Context, cacheID string) (*vault.Layout, 
 	return l, nil
 }
 
+// memberName is the name of p in a layout.
+func (p *plan) memberName() string { return cmp.Or(p.member, p.name) }
+
 // restore checks the selected member against real bytes before installing cached
 // heads. A truncated header can confirm a prefix but cannot fill an article slot.
 func (b *builder) restore(ctx context.Context, l *vault.Layout) (*plan, error) {
@@ -326,6 +327,13 @@ func (b *builder) restore(ctx context.Context, l *vault.Layout) (*plan, error) {
 	}
 	if _, ok := b.rel.doc.MovieHint(); ok {
 		m = nil
+	}
+	if want := b.rel.doc.MetaValue(nzb.MetaMember); want != "" {
+		i := slices.IndexFunc(l.Members, func(v vault.Member) bool { return v.Name == want })
+		if i < 0 {
+			return nil, nil
+		}
+		m = &l.Members[i]
 	}
 	if m == nil {
 		var candidates []archive.Member

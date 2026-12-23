@@ -63,6 +63,10 @@ func (n *NZB) EpisodeHint() (EpisodeHint, bool) {
 // tried and ruled out by the playback runtime gate.
 const MetaRuntimeExcluded = "ether-runtime-excluded"
 
+// MetaMember names the one file inside a posting that is to be played, as the stored
+// layout names it. No other is played in its place, whatever the other hints say.
+const MetaMember = "ether-member"
+
 // MetaMovie carries the requested movie identity and audio language preferences
 // into multi-file NZB and archive member selection.
 const MetaMovie = "ether-movie"
