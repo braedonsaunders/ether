@@ -1,0 +1,367 @@
+package keep
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/braedonsaunders/ether/internal/core"
+)
+
+// numbered are the keys of season 1 in the other provider's order, each with
+// its number there.
+func numbered(numbers ...int) map[core.RatingKey]int {
+	out := map[core.RatingKey]int{}
+	for i, n := range numbers {
+		out[sxe(1, i+1)] = n
+	}
+	return out
+}
+
+// has reports whether a keep is there and has a copy.
+func (w *showWorld) has(id int64) bool {
+	w.t.Helper()
+	b := must(w.s.Bindings(w.t.Context(), id))
+	return len(b) == 1 && b[0].HoldID != 0
+}
+
+// keptFor counts the keeps of an episode, by any of its ids.
+func (w *showWorld) keptFor(ids ...string) (n int) {
+	w.t.Helper()
+	for _, id := range ids {
+		var one int
+		check(w.t, w.db.QueryRowContext(w.t.Context(), `SELECT COUNT(*) FROM keep_bindings WHERE story=?`, id).Scan(&one))
+		n += one
+	}
+	return n
+}
+
+// late is the comparison with its second look: what is not right is marked.
+func (w *showWorld) late() {
+	w.t.Helper()
+	w.follow()
+	w.clock.db = w.clock.db.Add(SecondLook + time.Minute)
+	w.follow()
+}
+
+// firstOff lets a first pass keep everything and switches one episode off.
+func (w *showWorld) firstOff(off core.RatingKey) {
+	w.t.Helper()
+	w.pass(20)
+	w.choose(off, choiceOff)
+	w.pass(20)
+}
+
+// between is a store in which something happens before the first query that
+// names what.
+type between struct {
+	querier
+	what string
+	do   func()
+}
+
+func (b *between) before(query string) {
+	if do := b.do; do != nil && strings.Contains(query, b.what) {
+		b.do = nil
+		do()
+	}
+}
+
+func (b *between) QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
+	b.before(query)
+	return b.querier.QueryContext(ctx, query, args...)
+}
+
+func (b *between) QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row {
+	b.before(query)
+	return b.querier.QueryRowContext(ctx, query, args...)
+}
+
+// reads is the show's store with do between two of its reads.
+func (w *showWorld) reads(what string, do func()) *Store {
+	st := *w.s
+	st.db = &between{querier: w.s.db, what: what, do: do}
+	return &st
+}
+
+// Another order is chosen while the numbers are on the move: the copy stays, for
+// what is off is another episode.
+func TestSwitchWhileNumbersMove(t *testing.T) {
+	w := newShowWorld(t, Policy{All: true}, 2)
+	w.firstOff(sxe(1, 2))
+	w.hold(sxe(1, 1))
+	held := w.find(sxe(1, 1)).ID
+	w.number(1, 1002, 1001)
+	w.pass(20) // before the keep has followed
+	w.tvdb(numbered(1, 2), true)
+	w.pass(20)
+	if !w.has(held) {
+		t.Fatal("the copy went with another episode's off")
+	}
+	w.follow()
+	w.pass(20)
+	if !w.has(held) || w.byTheShow() != "s1e2" {
+		t.Errorf("in the end %s", w.byTheShow())
+	}
+}
+
+// An episode that is in two seasons for a while is judged by the first, and its
+// copy goes with neither.
+func TestNarrowingWhileListedTwice(t *testing.T) {
+	w := newShowWorld(t, Policy{All: true}, 2, 2)
+	w.pass(20)
+	w.hold(sxe(2, 1))
+	held := w.find(sxe(2, 1)).ID
+	w.number(1, 1001, 1002, 2001)
+	w.edit(Policy{Seasons: []int{1}}, `{"seasons":"all","future":false}`)
+	w.pass(20)
+	if !w.has(held) {
+		t.Fatal("the copy went while its episode was in both seasons")
+	}
+	w.number(2, 2002)
+	w.pass(20)
+	w.follow()
+	w.pass(20)
+	if !w.has(held) || w.keptFor("tmdb:2001") != 1 {
+		t.Errorf("in the end %s", w.byTheShow())
+	}
+}
+
+// A copy that nobody knows the episode of is not taken for the one at its key
+// now, when that one is off.
+func TestOffDoesNotMeetUnknownCopy(t *testing.T) {
+	w := newShowWorld(t, Policy{All: true}, 2)
+	w.firstOff(sxe(1, 2))
+	w.hold(sxe(1, 1))
+	held := w.find(sxe(1, 1)).ID
+	w.exec(`UPDATE keep_bindings SET story='',story_number='' WHERE keep_id=?`, held)
+	w.number(1, 1002, 1001)
+	w.pass(20)
+	if !w.has(held) {
+		t.Fatal("the copy went with another episode's off")
+	}
+}
+
+// An episode that is gone is switched off by its id, also after the order was
+// changed, and then its copy goes.
+func TestGoneEpisodeOffAfterSwitch(t *testing.T) {
+	w := newShowWorld(t, Policy{All: true}, 2)
+	w.pass(20)
+	w.hold(sxe(1, 1))
+	gone := w.find(sxe(1, 1)).ID
+	w.number(1, 5555, 1002)
+	w.late()
+	w.pass(20)
+	w.tvdb(numbered(1, 2), true)
+	w.pass(20)
+	if !w.has(gone) {
+		t.Fatal("the copy went by itself")
+	}
+	check(t, Service{Store: w.s}.ChooseEpisode(t.Context(), actor(2, "sources.manage"), w.show.TitleKey, sxe(1, 1), "tmdb:1001", false))
+	w.pass(20)
+	if w.has(gone) {
+		t.Error("its own off did nothing")
+	}
+}
+
+// What a person keeps as well stays one keep when the show lets go of it and
+// takes it up again under another order.
+func TestOneKeepAfterSwitch(t *testing.T) {
+	for _, offFirst := range []bool{false, true} {
+		w := newShowWorld(t, Policy{All: true}, 1)
+		w.tvdb(numbered(1), true)
+		w.pass(20)
+		must(w.s.Add(t.Context(), Keep{TitleKey: sxe(1, 1), Profile: "HD"}, owner))
+		if offFirst {
+			w.choose(sxe(1, 1), choiceOff)
+			w.pass(20)
+		}
+		w.tmdb([]int64{1001}, nil)
+		w.pass(20)
+		w.number(1, 7777, 1001)
+		w.pass(20)
+		for _, choice := range []string{choiceOff, choiceOn} {
+			w.choose(sxe(1, 2), choice)
+			w.pass(20)
+		}
+		w.follow()
+		w.pass(20)
+		if n := w.keptFor("tmdb:1001", "tvdb:9001"); n != 1 {
+			t.Errorf("off before the switch %t: kept %d times", offFirst, n)
+		}
+	}
+}
+
+// The pass and whoever asks for work agree on what is kept already, also when it
+// was kept under another order.
+func TestMarkedWorkAfterSwitch(t *testing.T) {
+	w := newShowWorld(t, Policy{All: true}, 2)
+	ctx := t.Context()
+	w.tvdb(numbered(1, 2), true)
+	w.pass(20)
+	w.tmdb([]int64{1001, 1002}, nil)
+	w.pass(20)
+	w.hold(sxe(1, 1), sxe(1, 2))
+	gone := w.find(sxe(1, 1))
+	w.exec(`UPDATE keep_bindings SET story='tmdb:1001' WHERE keep_id=?`, gone.ID) // bound under this order
+	w.number(1, 1002)
+	w.pass(20)
+	w.late()
+	if _, marked, err := w.s.About(ctx, gone.ID, gone.TitleKey); err != nil || !marked {
+		t.Fatalf("marked %t, %v", marked, err)
+	}
+	if _, err := (Service{Store: w.s}).Act(ctx, actor(2, "sources.manage"), gone.TitleKey, ActionSearch); !errors.Is(err, ErrNotEligible) {
+		t.Errorf("a search for an episode that is kept already: %v", err)
+	}
+}
+
+// Wherever a pass over a switched order stops, what is wanted stays wanted.
+func TestSwitchCutAnywhere(t *testing.T) {
+	const n = 300
+	w := newShowWorld(t, Policy{All: true}, n)
+	ctx := t.Context()
+	numbers, ids := make([]int, n), make([]int64, n)
+	for i := range n {
+		numbers[i], ids[i] = i+1, 1001+int64(i)
+	}
+	w.tvdb(numbered(numbers...), true)
+	w.pass(50)
+	first, last := w.find(sxe(1, 1)).ID, w.find(sxe(1, n)).ID
+	w.tmdb(ids, nil)
+	for done := false; !done; {
+		var err error
+		if _, done, err = w.s.ReconcileShow(ctx, w.show.ID, w.episodes, 1); err != nil {
+			t.Fatal(err)
+		}
+		for range 20 {
+			if !must(w.s.wanted(ctx, first)) || !must(w.s.wanted(ctx, last)) {
+				t.Fatal("not wanted in the middle of the pass")
+			}
+		}
+	}
+}
+
+// A show that is stopped and kept again between two reads allows nothing that
+// neither of its states does.
+func TestWantedReadsOneState(t *testing.T) {
+	w := newShowWorld(t, Policy{All: true}, 1)
+	ctx := t.Context()
+	w.pass(20)
+	k := w.find(sxe(1, 1))
+	w.choose(sxe(1, 1), choiceOff)
+	pressed := false
+	st := w.reads("keep_show_", func() {
+		pressed = true
+		svc := wishes(w.s)
+		must(svc.UnkeepShow(ctx, keeper, w.show.TitleKey))
+		must(svc.KeepShow(ctx, keeper, w.show.TitleKey, nil))
+	})
+	if got, err := st.wanted(ctx, k.ID); got || err != nil || !pressed {
+		t.Errorf("wanted %t, pressed again %t, %v", got, pressed, err)
+	}
+}
+
+// A job that read the catalogue before the order changed, or after it and before
+// the show's pass, binds its file and leaves the id alone. A title no show keeps
+// takes the id of the order its file was chosen by.
+func TestBindBesideSwitch(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		chosen  string // the episode as the job read it
+		passed  bool   // the show's pass came first
+		alone   bool   // only a person keeps it
+		at, end string
+	}{
+		{"read before, the pass first", "tmdb:1001", true, false, "tvdb:9001", "tvdb:9001"},
+		{"read after, the pass later", "tvdb:9001", false, false, "tmdb:1001", "tvdb:9001"},
+		{"a person's alone", "tvdb:9001", false, true, "tvdb:9001", "tvdb:9001"},
+	} {
+		w := newShowWorld(t, Policy{All: true}, 1)
+		ctx := t.Context()
+		w.pass(20)
+		k := w.find(sxe(1, 1))
+		if tc.alone {
+			w.exec(`UPDATE keep_reasons SET reason=?,source=? WHERE keep_id=?`, owner.Reason, owner.Source, k.ID)
+		}
+		w.tvdb(numbered(1), true)
+		if tc.passed {
+			w.pass(20)
+		}
+		h := must(w.s.PutHold(ctx, Hold{Protocol: "torrent", ContentKey: hashB}))
+		check(t, w.s.Bind(ctx, Binding{KeepID: k.ID, KeepRevision: k.Revision, TitleKey: k.TitleKey, Revision: 1, HoldID: h.ID, BoundBy: BoundByMatch, FilePath: "f", Story: parseStory(tc.chosen, "s1e1")}))
+		story := func() string {
+			about, _, err := w.s.About(ctx, k.ID, k.TitleKey)
+			check(t, err)
+			return about.id() + " " + about.number()
+		}
+		if got := story(); got != tc.at+" s1e1" {
+			t.Errorf("%s: bound as %s", tc.name, got)
+		}
+		var told []string
+		stop := w.s.OnEvidence(func(_ context.Context, keys []string) { told = append(told, keys...) })
+		w.pass(20)
+		stop()
+		if got := story(); got != tc.end+" s1e1" || !tc.alone && slices.Contains(told, EvidenceKeep(k.ID)) != (tc.at != tc.end) {
+			t.Errorf("%s: in the end %s, told of %v", tc.name, got, told)
+		}
+	}
+}
+
+// Once a copy's episode is known its show is looked at: only then it can be
+// judged.
+func TestLearnedCopyIsJudged(t *testing.T) {
+	w := newShowWorld(t, Policy{All: true}, 2)
+	w.firstOff(sxe(1, 2))
+	w.hold(sxe(1, 1))
+	w.exec(`UPDATE keep_bindings SET story='',story_number=''`)
+	w.choose(sxe(1, 1), choiceOff)
+	w.pass(20)
+	w.wants("not known", "s1e1")
+	if must(w.s.wanted(t.Context(), w.find(sxe(1, 1)).ID)) || len(must(w.s.DueShows(t.Context(), 1))) != 0 {
+		t.Fatal("work, or another look")
+	}
+	w.follow()
+	if len(must(w.s.DueShows(t.Context(), 1))) != 1 {
+		t.Fatal("nobody looks at it")
+	}
+	w.pass(20)
+	w.wants("known", "")
+}
+
+// A list written between two reads is seen too, and a show that changes every
+// time it is read is neither wanted nor unwanted.
+func TestWantedReadsOneList(t *testing.T) {
+	w := newShowWorld(t, Policy{All: true}, 2)
+	ctx := t.Context()
+	w.pass(20)
+	k := w.find(sxe(1, 1))
+	w.tvdb(numbered(1, 2), true)
+	for _, between := range []string{"FROM keep_titles WHERE scope='show'", "FROM keep_members", "FROM keep_show_choices"} {
+		if got, err := w.reads(between, func() { w.pass(20) }).wanted(ctx, k.ID); !got || err != nil {
+			t.Errorf("before %s: wanted %t, %v", between, got, err)
+		}
+		if w.list.Order.Source == core.MetadataTVDB {
+			w.tmdb([]int64{1001, 1002}, nil)
+		} else {
+			w.tvdb(numbered(1, 2), true)
+		}
+	}
+	w.pass(20)
+	st := *w.s
+	reads := 0
+	var always func()
+	in := &between{querier: w.s.db, what: "FROM keep_members"}
+	always = func() {
+		reads++
+		check(t, w.s.LookAt(ctx, w.show.TitleKey))
+		in.do = always
+	}
+	in.do, st.db = always, in
+	if got, err := st.wanted(ctx, k.ID); got || !errors.Is(err, errShowChanges) || errors.Is(err, ErrStale) || reads != 3 {
+		t.Errorf("wanted %t after %d reads, %v", got, reads, err)
+	}
+}

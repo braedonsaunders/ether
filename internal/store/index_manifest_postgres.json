@@ -339,6 +339,7 @@
 {"name":"keep_jobs_owner","table":"keep_jobs","def":"ON keep_jobs USING btree (owner_node, id) WHERE (status = 'running'::text)"},
 {"name":"keep_jobs_parked","table":"keep_jobs","def":"ON keep_jobs USING btree (keep_id, title_key) WHERE (park = 'permanent'::text)"},
 {"name":"keep_jobs_wait_account","table":"keep_jobs","def":"ON keep_jobs USING btree (wait_provider_id, wait_account_fp) WHERE ((wait_account_fp \u003c\u003e ''::text) AND (status = 'waiting'::text))"},
+{"name":"keep_members_id","table":"keep_members","def":"ON keep_members USING btree (show_id, external_id)"},
 {"name":"keep_reasons_listed","table":"keep_reasons","def":"ON keep_reasons USING btree (keep_id) WHERE (reason \u003c\u003e 'monitor'::text)"},
 {"name":"keep_reasons_show","table":"keep_reasons","def":"ON keep_reasons USING btree (source, keep_id) WHERE (reason = 'monitor'::text)"},
 {"name":"keep_routes_account","table":"keep_routes","def":"ON keep_routes USING btree (account_fp, provider_id, hold_id, item_id) WHERE (next_due IS NOT NULL)"},

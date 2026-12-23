@@ -25,7 +25,7 @@ import (
 // kept before its show has the lower one. A show has no binding and no job of
 // its own, so no writer comes to it from a hold or a job (Keep.covers). Whoever
 // has an episode locked and asks what its show wants reads the show without a
-// lock (wanted). keep_members and keep_show_episodes are written under their
+// lock (wanted). keep_members and keep_show_choices are written under their
 // show's lock alone.
 //
 // A complete reading and the confirmation of a loss take the rows of

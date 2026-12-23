@@ -403,6 +403,15 @@ func (s *Store) replaceChoice(ctx context.Context, b Binding, former int64, park
 				return ErrStale // the file it was marked with
 			}
 		}
+		if _, told := about.Same(b.Story); !told && !marked && about.Known() && b.Story.Known() {
+			// The order of the show was changed since one of them was read.
+			// Which one, its pass knows (writeList): the id stays.
+			if ok, err := s.shownBy(ctx, b.KeepID, about.By); err != nil {
+				return err
+			} else if ok {
+				b.Story.By, b.Story.ID = about.By, about.ID
+			}
+		}
 		story, ok := about.bound(b.Story, marked)
 		if !ok {
 			return ErrStale // the file was chosen for another episode

@@ -317,13 +317,16 @@ func (f Follower) Look(ctx context.Context, keys []core.RatingKey) (wait time.Du
 // that differs from the catalogue.
 func (f Follower) compare(ctx context.Context, rows []keptRow, stories map[core.RatingKey]CatalogueStory) (wait time.Duration, err error) {
 	var learned []step
-	var differ []core.RatingKey
+	var differ, learners []core.RatingKey
 	for _, r := range rows {
 		at, there := stories[r.key]
 		switch same, told := at.Same(r.story); {
 		case !r.story.Known():
 			if m := r.learns(at.Story); m.changes() {
 				learned = append(learned, m)
+				if r.hold != 0 { // its show could not judge it before
+					learners = append(learners, at.Show)
+				}
 			}
 		case there && at.By != r.story.By, told && same && r.seen == 0:
 		case showOf(r.key, at, there) != 0:
@@ -334,6 +337,12 @@ func (f Follower) compare(ctx context.Context, rows []keptRow, stories map[core.
 		clock, e := f.Store.DatabaseTime(ctx)
 		if err = e; err == nil {
 			err = f.Store.apply(ctx, learned, clock)
+		}
+		slices.Sort(learners)
+		for _, show := range slices.Compact(learners) {
+			if err == nil {
+				err = f.Store.LookAt(ctx, show)
+			}
 		}
 		if err != nil {
 			wait = RetrySoon
