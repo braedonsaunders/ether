@@ -234,7 +234,7 @@ func (i *instance) sectionCards(r *http.Request, v *frontend.Viewer, credential 
 			// Without either time the card carries none: the current time
 			// would restamp an old resume point on every refresh.
 			at := st.UpdatedAt
-			if at.IsZero() {
+			if at.Before(st.LastViewedAt) {
 				at = st.LastViewedAt
 			}
 			if !at.IsZero() {

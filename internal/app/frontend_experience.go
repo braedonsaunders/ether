@@ -782,17 +782,13 @@ func (a *App) newSurfaceExperience(protocol core.Protocol, artwork ...frontend.A
 		if err := a.state.HideContinue(ctx, u.ID, k); err != nil {
 			return err
 		}
-		if a.discoveryPersonal != nil && !k.IsPluginKey() && !a.isPersonalLocalKey(k) {
-			if err := a.discoveryPersonal.RemoveContinue(ctx, u.ID, k); err != nil && !errors.Is(err, core.ErrNotFound) {
-				return err
-			}
+		return a.continueRemoved(ctx, u, k, protocol)
+	}, DismissContinue: func(ctx context.Context, u *core.User, k core.RatingKey, card core.ContinueCard) (bool, error) {
+		removed, err := a.state.DismissContinue(ctx, u.ID, k, card)
+		if err != nil || !removed {
+			return false, err
 		}
-		if a.sessionEvents != nil {
-			if e := a.sessionEvents.Publish(ctx, frontend.Event{Type: "UserDataChanged", ViewerID: u.ID, Item: k, OriginProtocol: protocol}); e != nil && a.log != nil {
-				a.log.Warn("remove continue event publication failed", "err", e)
-			}
-		}
-		return nil
+		return true, a.continueRemoved(ctx, u, k, protocol)
 	}, CanFavoriteEntity: func(ctx context.Context, u *core.User, r frontend.FavoriteRef) bool {
 		return a.favoriteAllowed(titleContext(ctx), u, favorites.Subject{Kind: favorites.Kind(r.Kind), ID: r.ID}, vis)
 	}, SetEntityFavoriteSource: func(ctx context.Context, u *core.User, r frontend.FavoriteRef, on bool) error {
@@ -2427,4 +2423,20 @@ func (a *App) browseTitleUnion(ctx context.Context, q core.BrowseQuery, filters 
 		return a.catalog.BrowseTitleUnion(ctx, q, filters, ranks...)
 	}
 	return a.catalog.BrowseCachedTitleUnion(ctx, q, filters, ranks...)
+}
+
+// continueRemoved follows a Continue Watching removal already stored in the
+// watch state: discovery forgets the title and the viewer's apps are told.
+func (a *App) continueRemoved(ctx context.Context, u *core.User, k core.RatingKey, protocol core.Protocol) error {
+	if a.discoveryPersonal != nil && !k.IsPluginKey() && !a.isPersonalLocalKey(k) {
+		if err := a.discoveryPersonal.RemoveContinue(ctx, u.ID, k); err != nil && !errors.Is(err, core.ErrNotFound) {
+			return err
+		}
+	}
+	if a.sessionEvents != nil {
+		if e := a.sessionEvents.Publish(ctx, frontend.Event{Type: "UserDataChanged", ViewerID: u.ID, Item: k, OriginProtocol: protocol}); e != nil && a.log != nil {
+			a.log.Warn("remove continue event publication failed", "err", e)
+		}
+	}
+	return nil
 }
