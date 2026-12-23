@@ -146,6 +146,12 @@ func renamed(by core.MetadataSourceID, stored, today map[core.RatingKey]memberRo
 	return out
 }
 
+// ofBindingsSQL are the bindings b of a slot, its first argument, that a condition
+// after it selects. With the keeps joined, SQLite went through all of them for each
+// binding while its statistics were of a time when less was kept; one row of one
+// table it looks up by its id.
+const ofBindingsSQL = ` FROM keep_bindings b WHERE (SELECT CASE WHEN k.scope='title' AND k.slot=? THEN 1 ELSE 0 END FROM keep_titles k WHERE k.id=b.keep_id)=1`
+
 const memberColumns = `title_key,external_id,season,episode,airs_at,dated,out`
 
 // readMembers reads those of a show's rows that where selects.
@@ -257,9 +263,8 @@ func (s *Store) say(ctx context.Context, show int64, who, choice string) (bool, 
 // is kept of that one is not this one's to judge or to change.
 func (s *Store) keptFrom(ctx context.Context, sh showRow, ids []string, do func(keep int64, key core.RatingKey, story string)) error {
 	for part := range slices.Chunk(ids, membersPage) {
-		if err := s.each(ctx, `SELECT k.id,b.title_key,b.story,EXISTS(SELECT 1 FROM keep_members m WHERE m.show_id=? AND m.title_key=b.title_key)
- OR EXISTS(SELECT 1 FROM keep_reasons r WHERE r.keep_id=k.id AND r.reason='monitor' AND r.source=?)
- FROM keep_bindings b JOIN keep_titles k ON k.id=b.keep_id WHERE k.scope='title' AND k.slot=? AND b.story<>'' AND b.story IN (`+marks(len(part))+`)`, func(rows *sql.Rows) error {
+		if err := s.each(ctx, `SELECT b.keep_id,b.title_key,b.story,EXISTS(SELECT 1 FROM keep_members m WHERE m.show_id=? AND m.title_key=b.title_key)
+ OR EXISTS(SELECT 1 FROM keep_reasons r WHERE r.keep_id=b.keep_id AND r.reason='monitor' AND r.source=?)`+ofBindingsSQL+` AND b.story<>'' AND b.story IN (`+marks(len(part))+`)`, func(rows *sql.Rows) error {
 			var id int64
 			var key core.RatingKey
 			var story string

@@ -789,3 +789,30 @@ func TestShowLookPlans(t *testing.T) {
 		}
 	}
 }
+
+// The keep of a binding is looked up by its id, also with statistics that were made
+// before anything was kept for a show.
+func TestShowKeepsPlanWithOldStatistics(t *testing.T) {
+	s, db, _ := newTestStore(t)
+	if store.DialectOf(db) != store.SQLite {
+		t.Skip("PostgreSQL keeps its statistics itself")
+	}
+	keptShow(t, s, 1)
+	must(db.ExecContext(t.Context(), `ANALYZE`))
+	for _, q := range []struct {
+		tables, query string
+		args          []any
+	}{
+		{"b k", `SELECT b.keep_id` + ofBindingsSQL + ` AND b.title_key IN (?,?)`, []any{AutoSlot, 1, 2}},
+		{"b k", `SELECT b.keep_id` + ofBindingsSQL + ` AND b.story<>'' AND b.story IN (?,?)`, []any{AutoSlot, "tmdb:1", "tmdb:2"}},
+	} {
+		plan, at := explain(t, db, q.query, q.args), 0
+		for table := range strings.FieldsSeq(q.tables) {
+			next := strings.Index(plan, "SEARCH "+table+" ")
+			if next < at {
+				t.Fatalf("%q is not looked up in its turn:\n%s", table, plan)
+			}
+			at = next
+		}
+	}
+}

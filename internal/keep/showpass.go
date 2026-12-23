@@ -563,7 +563,7 @@ func (s *Store) keepForShow(ctx context.Context, sh showRow, episodes []memberRo
 		return false, err
 	}
 	away := map[core.RatingKey]bool{}
-	if err := s.each(ctx, `SELECT b.title_key,b.story FROM keep_bindings b JOIN keep_titles k ON k.id=b.keep_id WHERE k.scope='title' AND k.slot=? AND b.title_key IN (`+marks(len(keys))+`)`, func(rows *sql.Rows) error {
+	if err := s.each(ctx, `SELECT b.title_key,b.story`+ofBindingsSQL+` AND b.title_key IN (`+marks(len(keys))+`)`, func(rows *sql.Rows) error {
 		var key core.RatingKey
 		var id string
 		err := rows.Scan(&key, &id)
