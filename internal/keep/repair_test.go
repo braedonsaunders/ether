@@ -494,6 +494,23 @@ func TestRepairRests(t *testing.T) {
 		}, "work", "not-held/looking-another", "", func(w *readyWorld, k Keep) { w.ended(k.ID, JobCancelled, "") }},
 		{"the account is not in use", RepairEnv{}, func(w *readyWorld, _ Keep) { w.account("p", "cred", "c") }, lossNoAccount, "needs-you/gone-from-account", "gone-from-account",
 			func(w *readyWorld, _ Keep) { w.account("p", "cred", "a"); ground(w) }},
+		{"the account is frozen, and another one is used then", RepairEnv{}, func(w *readyWorld, _ Keep) {
+			must(w.db.ExecContext(t.Context(), `INSERT INTO keep_account_freezes(account_fp,frozen_at) VALUES('a',1)`))
+			if got := w.repairs(RepairEnv{}); len(got) != 0 {
+				t.Fatalf("began %v", got)
+			}
+			wantLosses(t, w.s, "frozen", "1 gone "+lossFrozen)
+			before := must(w.s.RepairGround(t.Context()))
+			w.account("p", "cred", "c")
+			if must(w.s.RepairGround(t.Context())) == before {
+				t.Error("another account does not make the loss due")
+			}
+			ground(w)
+		}, lossNoAccount, "needs-you/gone-from-account", "gone-from-account", func(w *readyWorld, _ Keep) {
+			must(w.db.ExecContext(t.Context(), `DELETE FROM keep_account_freezes`))
+			w.account("p", "cred", "a")
+			ground(w)
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			w, hashes := lossWorld(t, 5)
@@ -610,10 +627,34 @@ func (w *readyWorld) elsewhere(k Keep) {
 	w.t.Helper()
 	ctx := w.t.Context()
 	h := must(w.s.PutHold(ctx, Hold{ReleaseID: "other", Protocol: core.ProtocolTorrent, ContentKey: hashOf(2), Name: "Other", Size: 1}))
-	check(w.t, w.s.PutRoute(ctx, Route{HoldID: h.ID, ProviderID: "p", AccountFP: "a", ItemID: "other", Origin: OriginMatched, Status: RoutePresent, Selection: Selection{All: true}, SeenAt: w.clock.db}))
+	check(w.t, w.s.PutRoute(ctx, Route{HoldID: h.ID, ProviderID: "p", AccountFP: "a", ItemID: "another", Origin: OriginMatched, Status: RoutePresent, Selection: Selection{All: true}, SeenAt: w.clock.db}))
 	b := must(w.s.Bindings(ctx, k.ID))[0]
 	k = must(w.s.Get(ctx, k.ID))
 	check(w.t, w.s.Bind(ctx, Binding{KeepID: k.ID, KeepRevision: k.Revision, TitleKey: k.TitleKey, Revision: b.Revision, HoldID: h.ID, ReleaseID: "other", BoundBy: BoundByPick, FilePath: "f", FileSize: 1}))
+}
+
+// A row follows its title: one that is bound to another torrent and loses that
+// too has a new row, and so has one whose copy came back and went again before the
+// leader looked.
+func TestLossFollowsTitle(t *testing.T) {
+	w, _, _ := packWorld(t, 1)
+	ctx := t.Context()
+	k := must(w.s.Get(ctx, 1))
+	w.elsewhere(k)
+	for range 2 {
+		w.next(whole(nil))
+	}
+	wantLosses(t, w.s, "the other went", "1 gone ended:replaced, 1 gone due")
+	other := map[string]ListedCopy{"another": {Hash: hashOf(2), Status: RoutePresent}}
+	w.next(whole(other))
+	wantLosses(t, w.s, "it is back", "1 gone ended:replaced, 1 gone due")
+	for range 2 {
+		w.next(whole(nil))
+	}
+	wantLosses(t, w.s, "it went again", "1 gone ended:replaced, 1 gone ended:back, 1 gone due")
+	if l := w.shown(1).Loss; l.Times != 3 {
+		t.Errorf("the %d. loss", l.Times)
+	}
 }
 
 // A person goes first: Search takes a repair's place, and no repair takes that of
@@ -916,8 +957,9 @@ func TestLossPlans(t *testing.T) {
 		if store.DialectOf(db) == store.SQLite && (!strings.Contains(plan, q.index) || strings.Contains(plan, "SCAN b") || strings.Contains(plan, "SCAN r")) {
 			t.Errorf("%s\n%s", q.query, plan)
 		}
-		// PostgreSQL reads a table that is empty whole, whatever its indexes are.
-		if store.DialectOf(db) == store.Postgres && (strings.Contains(plan, "Seq Scan on keep_bindings") || strings.Contains(plan, "Seq Scan on keep_routes")) {
+		// PostgreSQL reads a table that is empty whole, whatever its indexes are, and
+		// for a page of the walk the routes: that is cheaper than a thousand lookups.
+		if store.DialectOf(db) == store.Postgres && (strings.Contains(plan, "Seq Scan on keep_bindings") || q.query != lossPageSQL && strings.Contains(plan, "Seq Scan on keep_routes")) {
 			t.Errorf("%s\n%s", q.query, plan)
 		}
 	}

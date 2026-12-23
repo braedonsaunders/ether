@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -36,7 +37,7 @@ func TestKeptShowsKnown(t *testing.T) {
 		{"one that says nothing", []cluster.Node{node(keep.ShowStep, true), {Live: true}}, false},
 		{"an older one that is gone", []cluster.Node{node(keep.ShowStep, true), node(3, false)}, true},
 	} {
-		if got := showsKnown(tc.nodes); got != tc.want {
+		if got := nodesKnow(tc.nodes, keep.ShowStep); got != tc.want {
 			t.Errorf("%s: %t", tc.name, got)
 		}
 	}
@@ -241,6 +242,60 @@ func TestKeptAccounts(t *testing.T) {
 	}
 	if got := (&App{}).keptAccounts(); got.Configured != nil {
 		t.Fatalf("%+v", got)
+	}
+}
+
+// Keep is built before the resolver and the debrid service are. A lost copy comes
+// to its turn on a server built as production is, which asks both of them.
+func TestLostCopyOnABuiltServer(t *testing.T) {
+	ctx := t.Context()
+	a, err := New(ctx, Options{DataDir: t.TempDir(), plextvHTTP: &http.Client{Transport: fakePlexTVTransport{}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	a.debrid.UpdateConfig(config.Debrid{Providers: []config.DebridProvider{{ID: "rd", Kind: config.DebridRealDebrid, Enabled: true, APIKey: "test-key-123"}}})
+	st, credential := a.keepRunner.Store, a.debrid.KeepCredentials()["rd"]
+	if credential == "" {
+		t.Fatal("no account")
+	}
+	must(st.RememberAccount(ctx, "rd", credential, "account", func() bool { return true }))
+	key, content := core.MovieKey(424244), strings.Repeat("ab", 20)
+	k, err := st.Add(ctx, keep.Keep{TitleKey: key}, keep.Reason{Reason: "owner", Source: "1"})
+	must(err)
+	h, err := st.PutHold(ctx, keep.Hold{ReleaseID: "r", Protocol: core.ProtocolTorrent, ContentKey: content, Name: "Film.2160p", Size: 9})
+	must(err)
+	must(st.PutRoute(ctx, keep.Route{HoldID: h.ID, ProviderID: "rd", AccountFP: "account", ItemID: "i", Origin: keep.OriginMatched, Status: keep.RoutePresent, Selection: keep.Selection{All: true}}))
+	must(st.Bind(ctx, keep.Binding{KeepID: k.ID, KeepRevision: k.Revision, TitleKey: key, Revision: 1, HoldID: h.ID, ReleaseID: "r", BoundBy: keep.BoundByMatch, FilePath: "Film.mkv", FileSize: 9}))
+	_, err = a.db.ExecContext(ctx, `UPDATE keep_routes SET status='gone',gone_at=1`)
+	must(err)
+	_, _, err = st.FindLosses(ctx, 0)
+	must(err)
+	due, err := st.DueLosses(ctx, 9)
+	must(err)
+	if len(due) != 1 {
+		t.Fatalf("%d losses are due", len(due))
+	}
+	begun, err := st.RepairTorrent(ctx, due[0])
+	must(err)
+	jobs, err := st.Jobs(ctx, k.ID)
+	must(err)
+	if !begun || len(jobs) != 1 {
+		t.Fatalf("began %t: %+v", begun, jobs)
+	}
+	if ok, err := st.RepairClaimed(ctx, jobs[0], false); err != nil || !ok {
+		t.Errorf("claimed %t, %v", ok, err)
+	}
+	// The debrid service is asked: the account is switched off.
+	a.debrid.UpdateConfig(config.Debrid{Providers: []config.DebridProvider{{ID: "rd", Kind: config.DebridRealDebrid, APIKey: "test-key-123"}}})
+	if ok, err := st.RepairClaimed(ctx, jobs[0], false); err != nil || ok {
+		t.Errorf("switched off: claimed %t, %v", ok, err)
 	}
 }
 

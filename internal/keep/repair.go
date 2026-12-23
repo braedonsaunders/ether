@@ -398,7 +398,7 @@ func (s *Store) lostTitles(ctx context.Context, keeps []int64) (map[int64]*lostT
 			t.Binding = b
 		}
 	}
-	marked, picked, frozen := map[int64]bool{}, map[int64]bool{}, map[string]bool{}
+	marked, picked := map[int64]bool{}, map[int64]bool{}
 	for _, q := range []struct {
 		query string
 		on    func(*lostTitle)
@@ -426,12 +426,8 @@ func (s *Store) lostTitles(ctx context.Context, keeps []int64) (map[int64]*lostT
 			picked[j.KeepID] = pickSummary(&latest[i], t.Revision) != nil
 		}
 	}
-	if err := s.each(ctx, `SELECT account_fp FROM keep_account_freezes`, func(rows *sql.Rows) error {
-		var fp string
-		err := rows.Scan(&fp)
-		frozen[fp] = true
-		return err
-	}); err != nil {
+	frozen, err := s.frozenNow(ctx)
+	if err != nil {
 		return nil, err
 	}
 	barred, err := s.startable(ctx, keeps)
@@ -710,9 +706,9 @@ func (s *Store) FindLosses(ctx context.Context, after int64) (next int64, more b
 const RepairStep = lossStep
 
 // RepairGround is what the losses rest on that no transaction tells of: which
-// accounts are in use and take adds, and which are frozen. When it changes, the
-// losses that waited for that are due (RepairGroundChanged), and the walk for
-// those without a row starts again.
+// accounts are in use and take adds, and which of them are frozen. When it
+// changes, the losses that waited for that are due (RepairGroundChanged), and the
+// walk for those without a row starts again.
 func (s *Store) RepairGround(ctx context.Context) (string, error) {
 	if ok, err := s.lossesKnown(ctx); err != nil || !ok {
 		return "", err
@@ -729,12 +725,10 @@ func (s *Store) RepairGround(ctx context.Context) (string, error) {
 			out = append(out, fmt.Sprintf("%q %q %t", provider, now[provider], takes))
 		}
 	}
-	err := s.each(ctx, `SELECT account_fp FROM keep_account_freezes ORDER BY account_fp`, func(rows *sql.Rows) error {
-		var fp string
-		err := rows.Scan(&fp)
+	frozen, err := s.frozenNow(ctx)
+	for _, fp := range slices.Sorted(maps.Keys(frozen)) {
 		out = append(out, fmt.Sprintf("frozen %q", fp))
-		return err
-	})
+	}
 	return strings.Join(out, "\n"), err
 }
 
@@ -742,7 +736,7 @@ func (s *Store) RepairGround(ctx context.Context) (string, error) {
 // because of an older server.
 func (s *Store) RepairGroundChanged(ctx context.Context) error {
 	_, err := s.fenced(ctx, func(st *Store) (int64, error) {
-		return 0, st.changeLosses(ctx, lossChange{where: `why IN (?,?,?)`, args: []any{lossNoAccount, lossAddsOff, lossOlder}})
+		return 0, st.changeLosses(ctx, lossChange{where: `why IN (?,?,?,?)`, args: []any{lossNoAccount, lossAddsOff, lossOlder, lossFrozen}})
 	})
 	return err
 }

@@ -435,7 +435,8 @@ func TestPickedSource(t *testing.T) {
 }
 
 func TestDetailCeiling(t *testing.T) {
-	p := Sources{}.NewPass().(*pass)
+	s, _ := fixture(t)
+	p := Sources{Store: s.Store}.NewPass().(*pass)
 	a := debrid.KeepInventory{CredentialFP: "cred", Fingerprint: "account", ProviderID: "p", Files: func(context.Context, string, string) ([]debrid.KeepFile, error) {
 		return []debrid.KeepFile{file(member)}, nil
 	}}

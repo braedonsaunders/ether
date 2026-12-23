@@ -39,6 +39,25 @@ type countedAccount struct {
 	// counted from 1, die ends the process.
 	lose int
 	die  context.CancelFunc
+	// broken answers every reading of the list with something else; user is who
+	// the login belongs to, "owner" if empty.
+	broken bool
+	user   string
+	// vague has nothing definite said of an item that was removed. slow is the
+	// first item that is still being downloaded (Real-Debrid), 0 for none.
+	vague bool
+	slow  int
+}
+
+// remove takes the item of a torrent away, as its owner can.
+func (a *countedAccount) remove(hash string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for i, h := range a.rows {
+		if h == hash {
+			a.rows[i] = ""
+		}
+	}
 }
 
 // files are the names in every torrent, as a JSON list of what each makes of
@@ -65,6 +84,10 @@ func (a *countedAccount) add(hash string) int {
 
 func (a *countedAccount) row(id int) string {
 	hash := a.rows[id-1000]
+	if a.slow != 0 && id >= a.slow {
+		return fmt.Sprintf(`{"id":"%d","hash":%q,"status":"downloading","progress":5,"filename":"x","bytes":2000000000,"files":%s,"links":[]}`, id, hash,
+			a.files(`{"id":%[2]d,"path":"/%[1]s","bytes":2000000000,"selected":1}`))
+	}
 	switch a.kind {
 	case config.DebridRealDebrid:
 		return fmt.Sprintf(`{"id":"%d","hash":%q,"status":"downloaded","filename":"x","bytes":2000000000,"files":%s,"links":%s}`, id, hash,
@@ -81,6 +104,9 @@ func (a *countedAccount) row(id int) string {
 func (a *countedAccount) page(offset, limit int) string {
 	var out []string
 	for i := len(a.rows) - 1 - offset; i >= 0 && len(out) < limit; i-- {
+		if a.rows[i] == "" {
+			continue
+		}
 		out = append(out, a.row(1000+i))
 	}
 	a.seen["rows"] += len(out)
@@ -117,9 +143,29 @@ func (a *countedAccount) RoundTrip(r *http.Request) (*http.Response, error) {
 		"/user/me":      `{"success":true,"data":{"email":"owner","plan":1}}`,
 		"/account/info": `{"user_id":"owner","is_premium":true}`,
 	}
+	id := number("id", 0)
+	if n, err := strconv.Atoi(strings.TrimPrefix(path, "/torrents/info/")); err == nil {
+		id = n
+	}
+	lists := path == "/torrents" || path == "/cloud/history" || path == "/v4.1/magnet/status" && id == 0 || path == "/torrents/mylist" && id == 0
 	switch {
 	case account[path] != "":
 		class, body = "account", account[path]
+		if a.user != "" {
+			body = strings.ReplaceAll(body, "owner", a.user)
+		}
+	case a.broken && lists:
+		class, body = "list", `{"message":"we will be right back"}`
+	case id >= 1000 && id-1000 < len(a.rows) && a.rows[id-1000] == "": // removed
+		code, class, body = 404, "item", map[string]string{config.DebridRealDebrid: `{"error":"unknown_ressource","error_code":7}`,
+			config.DebridAllDebrid: `{"status":"error","error":{"code":"MAGNET_INVALID_ID","message":"Magnet ID is invalid"}}`,
+			config.DebridTorBox:    `{"success":false,"error":"ITEM_NOT_FOUND","data":null}`}[a.kind]
+		if a.kind == config.DebridAllDebrid {
+			code = 200
+		}
+		if a.vague {
+			code, body = 404, "{}"
+		}
 	case path == "/torrents/addMagnet":
 		code, class, body = 201, "add", fmt.Sprintf(`{"id":"%d"}`, a.add(hash))
 	case path == "/v4/magnet/upload":
@@ -129,7 +175,13 @@ func (a *countedAccount) RoundTrip(r *http.Request) (*http.Response, error) {
 	case path == "/cloud":
 		class, body = "add", fmt.Sprintf(`{"requestId":"%d"}`, a.add(hash))
 	case path == "/torrents":
-		h.Set("X-Total-Count", strconv.Itoa(len(a.rows)))
+		there := 0
+		for _, hash := range a.rows {
+			if hash != "" {
+				there++
+			}
+		}
+		h.Set("X-Total-Count", strconv.Itoa(there))
 		class, body = "list", a.page(number("offset", 0), number("limit", 100))
 	case path == "/cloud/history":
 		class, body = "list", a.page(0, len(a.rows))

@@ -44,9 +44,9 @@ func (p *pass) execute(ctx context.Context, j keep.Job, t *core.Title, d decisio
 		if !on {
 			return r
 		}
-		if j.Kind == keep.JobSeason && w.open != nil {
+		if (j.Kind == keep.JobSeason || p.repairs) && w.open != nil {
 			// Nobody waits for the time it may be tried again: the season has
-			// other releases.
+			// other releases, and a repair is begun anew then.
 			note(&r, keep.HeldNote(w.open.ID, w.open.TorrentInfoHash(), w.again))
 			r.Verdict, r.Err, r.Found = runner.Exhausted, nil, ""
 			return r
@@ -182,6 +182,9 @@ func (p *pass) try(ctx context.Context, j keep.Job, t *core.Title, d decision, w
 	}
 	var left error // accounts nobody waits for, which did not get to say
 	for _, a := range accounts {
+		if p.repairs && a.Fingerprint != p.repair.Account {
+			continue
+		}
 		x, out := p.excluded[keep.OpenContent{ContentKey: rel.InfoHash, AccountFP: a.Fingerprint}]
 		if out && !x.Passed && !x.Over && !a.NoAdds {
 			bar(x.Until)
@@ -398,7 +401,8 @@ func (p *pass) ownAdd(ctx context.Context, j keep.Job, o keep.Dispatch, prior Re
 	}
 	d := decision{uncached: true}
 	dead, another := false, p.another(t, rel, files)
-	barred := j.Kind == keep.JobSeason && p.barred(j.TitleKey, j.ResumeRelease)
+	season := j.Kind == keep.JobSeason || p.repairs
+	barred := season && p.barred(j.TitleKey, j.ResumeRelease)
 	if !another && !barred && d.addItem(t, rel, a, o.ItemID, files, now, p.marked) {
 		d.binding.Story = chosenBy(d.binding.Story, rel.Target)
 		err := p.describe(ctx, &d, rel, files, now)
@@ -410,9 +414,7 @@ func (p *pass) ownAdd(ctx context.Context, j keep.Job, o keep.Dispatch, prior Re
 		}
 	}
 	if len(d.routes) != 0 {
-		if exact && j.Kind != keep.JobSeason {
-			d.binding.BoundBy = keep.BoundByPick
-		}
+		p.boundAs(&d, rel, exact && j.Kind != keep.JobSeason)
 		d.result = runner.Result{Verdict: runner.Matched, Coverage: j.Coverage, PickPrivate: exact && rel.Private,
 			Attempts: []keep.Attempt{{ReleaseID: rel.ID, Outcome: "matched", Content: o.ContentKey}}}
 		return d, true
@@ -421,7 +423,7 @@ func (p *pass) ownAdd(ctx context.Context, j keep.Job, o keep.Dispatch, prior Re
 		return decision{}, false
 	}
 	d.result = p.failOwn(ctx, j, o)
-	if in := d.result.Settle; in != nil && j.Kind == keep.JobSeason && !dead {
+	if in := d.result.Settle; in != nil && season && !dead {
 		if in.Unusable = keep.AttemptNoFile; barred {
 			in.Unusable = keep.AttemptUnfit
 		}
@@ -511,7 +513,7 @@ func (p *pass) elsewhere(ctx context.Context, j keep.Job) runner.Result {
 		rel := core.Release{Protocol: core.ProtocolTorrent, ID: o.ReleaseID, InfoHash: o.ContentKey}
 		if _, _, ok := p.ownFiles(ctx, o, rel, now); ok {
 			r := p.failOwn(ctx, j, o)
-			if r.Settle != nil && j.Kind == keep.JobSeason {
+			if r.Settle != nil && (j.Kind == keep.JobSeason || p.repairs) {
 				r.Settle.Unusable = keep.AttemptUnfit
 			}
 			return r
@@ -535,7 +537,11 @@ func (p *pass) send(ctx context.Context, j keep.Job, t *core.Title, a debrid.Kee
 		_, c, err := p.known(ctx, rel.InfoHash, rel.ID)
 		return c, err
 	}
-	q := debrid.KeepAdd{Purpose: debrid.KeepPurposeNew, Release: rel, Title: t, Download: !private && p.downloads(), AllowDownload: p.downloads, Content: content, Sends: j.Adds}
+	purpose := debrid.KeepPurposeNew
+	if p.repairs {
+		purpose = debrid.KeepPurposeRestore
+	}
+	q := debrid.KeepAdd{Purpose: purpose, Release: rel, Title: t, Download: !private && p.downloads(), AllowDownload: p.downloads, Content: content, Sends: j.Adds}
 	q.Authorize = func(ctx context.Context, req debrid.KeepDispatch) error {
 		if !req.CachedOnly && !p.downloads() {
 			return keep.ErrStale
@@ -574,7 +580,7 @@ func (p *pass) bindSelection(ctx context.Context, j keep.Job, id string, sel deb
 	if err != nil {
 		return err
 	}
-	if live.OwnerNode != j.OwnerNode || !current(p.accounts) || j.Kind == keep.JobSeason && p.barred(j.TitleKey, j.ResumeRelease) {
+	if live.OwnerNode != j.OwnerNode || !current(p.accounts) || (j.Kind == keep.JobSeason || p.repairs) && p.barred(j.TitleKey, j.ResumeRelease) {
 		return keep.ErrStale
 	}
 	if err = p.Store.CheckLease(ctx, live); err != nil {
@@ -598,9 +604,9 @@ func (p *pass) resume(ctx context.Context, j keep.Job, d keep.Dispatch, profile 
 		r.Err, r.Settle = nil, &keep.Settlement{DispatchID: d.ID, Reading: keep.Reading{State: keep.ReadAdoption, At: at, Item: keep.ItemUnusable, ItemID: d.ItemID}}
 		return r
 	}
-	season := j.Kind == keep.JobSeason
+	season := j.Kind == keep.JobSeason || p.repairs
 	// unfit closes it so for a rule of the title, which says nothing of the
-	// release to a season.
+	// release to a season, or to the other titles of a torrent that is put back.
 	unfit := func() runner.Result {
 		if r = ended(); season && r.Settle != nil {
 			r.Settle.Unusable = keep.AttemptUnfit
@@ -661,16 +667,15 @@ func (p *pass) resume(ctx context.Context, j keep.Job, d keep.Dispatch, profile 
 	} else if c.Dead {
 		return ended() // whatever its account says
 	}
-	if p.WithinLimits != nil {
-		// The profile may have changed since the release was ranked.
-		if ok, err := p.WithinLimits(t, profile, rel); err != nil {
-			return runner.Result{Err: err}
-		} else if !ok {
-			return unfit()
-		}
+	// The profile may have changed since the release was ranked.
+	if ok, err := p.withinLimits(t, profile, rel); err != nil {
+		return runner.Result{Err: err}
+	} else if !ok {
+		return unfit()
 	}
 	var sent bool
 	r.Err = p.ResumeSelection(ctx, d.ProviderID, debrid.KeepResume{Sent: &sent,
+		Restore: d.Purpose == debrid.KeepPurposeRestore,
 		ClaimID: d.ClaimID, CredentialFP: d.CredentialFP, ItemID: d.ItemID, SelectCount: d.SelectCount, Release: rel, Title: t,
 		AllowDownload: p.Download, Content: content,
 		AuthorizeSelect: func(ctx context.Context, sel debrid.KeepSelection) error {
@@ -717,7 +722,7 @@ func (p *pass) answer(ctx context.Context, j keep.Job, t *core.Title, a debrid.K
 		},
 	}
 	in.CachedOnly = !p.downloads()
-	if j.Kind == keep.JobSeason && rc.Outcome == debrid.KeepFailed && debrid.KeepFileMissing(r.Err) {
+	if (j.Kind == keep.JobSeason || p.repairs) && rc.Outcome == debrid.KeepFailed && debrid.KeepFileMissing(r.Err) {
 		in.Unusable = keep.AttemptNoFile
 	}
 	r.Settle = in
@@ -747,6 +752,9 @@ func (p *pass) answer(ctx context.Context, j keep.Job, t *core.Title, a debrid.K
 		}
 		ctx = core.WithIndexerPurpose(core.WithKeptBackground(ctx), core.IndexerPurposeKeep)
 		files, err := a.Files(ctx, rel.InfoHash, rc.ItemID)
+		if err == nil {
+			files, err = p.asBound(ctx, rel.InfoHash, files)
+		}
 		var d decision
 		if err != nil || p.another(t, rel, files) || !d.addItem(t, rel, a, rc.ItemID, files, now, p.marked) {
 			r.Err = err
@@ -756,9 +764,7 @@ func (p *pass) answer(ctx context.Context, j keep.Job, t *core.Title, a debrid.K
 			r.Err = err
 			return
 		}
-		if j.Reason == keep.ReasonPicked {
-			d.binding.BoundBy = keep.BoundByPick
-		}
+		p.boundAs(&d, rel, j.Reason == keep.ReasonPicked)
 		r.Release = vault.Hold(p.Vault, d.hold.VaultKey)
 		if !p.verified(ctx, &d) {
 			r.Err = keep.ErrStale

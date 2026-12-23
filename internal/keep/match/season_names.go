@@ -23,11 +23,15 @@ import (
 
 // another reports whether the file choice for t takes a file from the torrent of
 // a season's job that is named as something else. Every other job goes by the choice alone.
+// A repair takes the file that was lost, which its record names, or none.
 func (p *pass) another(t *core.Title, r core.Release, files []debrid.KeepFile) bool {
-	if p.job.Kind != keep.JobSeason {
+	if p.job.Kind != keep.JobSeason && !p.repairs {
 		return false
 	}
 	f, _, ok := choose(t, r, files)
+	if p.repairs {
+		return ok && p.repair.FileSize > 0 && f.Size != p.repair.FileSize
+	}
 	return ok && namedOtherwise(f.Path, t, r, files)
 }
 

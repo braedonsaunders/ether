@@ -51,6 +51,8 @@ type Runner struct {
 	Catalogue *keep.Catalogue
 	// Shows, when set, has the leader look at the kept shows. Nil: never.
 	Shows *Shows
+	// Repairs, when set, has the leader put lost copies back. Nil: never.
+	Repairs *Repairs
 	// Alerts, when set, has the leader tell the owner of what needs them.
 	// Nil: never.
 	Alerts *Alerts
@@ -225,7 +227,7 @@ type verdict struct {
 // once the scheduled row retries or store retries are used up.
 func (r Runner) lead(ctx context.Context, wake *signal, asked *looks, removalGeneration func() uint64, shows *showState) {
 	shows.members.Store(true) // another leader's term may have left something
-	w := worker{store: r.Store, node: r.Cluster.Self().ID, wake: wake, seams: r.seams, rec: r.Reconcile, rs: &reconState{}, needs: &needsCheck{}, addsOn: r.AddsOn, owed: &owedWake{}, catalogue: r.Catalogue, looks: asked, shows: r.Shows, showState: shows, alerts: r.Alerts, alertState: &alertState{},
+	w := worker{store: r.Store, node: r.Cluster.Self().ID, wake: wake, seams: r.seams, rec: r.Reconcile, rs: &reconState{}, needs: &needsCheck{}, addsOn: r.AddsOn, owed: &owedWake{}, catalogue: r.Catalogue, looks: asked, shows: r.Shows, showState: shows, repairs: r.Repairs, repairState: &repairState{}, alerts: r.Alerts, alertState: &alertState{},
 		off: r.off}
 	if r.Cluster.Mode() == cluster.ModePostgres {
 		w.epoch = r.Cluster.Epoch()
@@ -449,6 +451,11 @@ func (w worker) turn(ctx context.Context, started *bool, newPass func() Step) ve
 	if observing {
 		reconErr = errors.Join(reconErr, w.observe(observeCtx))
 	}
+	repaired, repairErr := w.repairTurn(observeCtx, recovered, wakes)
+	if errors.Is(repairErr, keep.ErrNotLeader) || ctx.Err() != nil {
+		return verdict{err: repairErr}
+	}
+	reconErr = errors.Join(reconErr, repairErr)
 	looked, showErr := w.showsTurn(observeCtx, recovered, wakes)
 	if errors.Is(showErr, keep.ErrNotLeader) || ctx.Err() != nil {
 		return verdict{err: showErr}
@@ -460,7 +467,7 @@ func (w worker) turn(ctx context.Context, started *bool, newPass func() Step) ve
 	if errors.Is(alertErr, keep.ErrNotLeader) || ctx.Err() != nil {
 		return verdict{err: errors.Join(alertErr, ctx.Err())}
 	}
-	changed += handled + flags + looked
+	changed += handled + flags + looked + repaired
 	if changed > 0 && w.ended != nil {
 		w.ended.poke()
 	}
@@ -519,6 +526,11 @@ func (w worker) turn(ctx context.Context, started *bool, newPass func() Step) ve
 		at, readErr = w.nextShow(ctx, d.Now)
 		dueRecon = due(&d, at) || dueRecon
 		dueRecon = due(&d, nextAlert) || dueRecon
+	}
+	if readErr == nil {
+		var at time.Time
+		at, readErr = w.nextRepair(ctx, d.Now)
+		dueRecon = due(&d, at) || dueRecon
 	}
 	if readErr == nil && w.needs != nil && w.needs.pending {
 		due(&d, d.Now.Add(needsRetry))
@@ -808,6 +820,10 @@ type worker struct {
 	shows     *Shows
 	showState *showState
 
+	// repairs is Runner.Repairs; repairState the term's, with it.
+	repairs     *Repairs
+	repairState *repairState
+
 	// alerts is Runner.Alerts; alertState the term's, with it.
 	alerts     *Alerts
 	alertState *alertState
@@ -977,12 +993,21 @@ func (s *signal) take() (<-chan struct{}, uint64) {
 func (w worker) advance(ctx context.Context, j keep.Job, a action, r Result) (keep.Job, error) {
 	return w.store.Advance(ctx, j, w.node, w.epoch, func(tx *keep.Store, current keep.Job, now time.Time, valid bool) (keep.Job, error) {
 		adding := false
-		if current.Kind == keep.JobSeason && (a == claim || a == finish) {
+		_, repairs := current.Repairs()
+		if (current.Kind == keep.JobSeason || repairs) && (a == claim || a == finish) {
 			open, err := tx.TitleDispatches(ctx, current.KeepID, current.TitleKey)
 			if err != nil {
 				return keep.Job{}, err
 			}
 			adding = slices.ContainsFunc(open, func(d keep.Dispatch) bool { return d.JobID == current.ID })
+		}
+		if valid && a == claim {
+			// A repair whose loss is over, or whose account is not believed any
+			// more, ends here: nothing of it is sent.
+			var err error
+			if valid, err = tx.RepairClaimed(ctx, current, adding); err != nil {
+				return keep.Job{}, err
+			}
 		}
 		next, ok := transition(current, event{action: a, node: w.node, now: now, current: valid, result: r, jitter: rand.Float64(), adding: adding})
 		if !ok {

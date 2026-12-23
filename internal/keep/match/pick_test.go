@@ -64,7 +64,7 @@ func finish(t *testing.T, s Sources, j keep.Job, r runner.Result) keep.Job {
 		check(t, r.Publish(t.Context(), s.Store, j))
 	}
 	settled := keep.DispatchRelease // nothing is open: r's verdict stands
-	if j.Kind == keep.JobSeason && len(must(s.Store.TitleDispatches(t.Context(), j.KeepID, j.TitleKey))) > 0 {
+	if _, repairs := j.Repairs(); (j.Kind == keep.JobSeason || repairs) && len(must(s.Store.TitleDispatches(t.Context(), j.KeepID, j.TitleKey))) > 0 {
 		settled = keep.DispatchFollow
 	}
 	got := must(runner.Continuation(r)(j, keep.Settled{Current: true, Decision: keep.DispatchDecision{Action: settled}}, must(s.Store.DatabaseTime(t.Context()))))

@@ -245,10 +245,15 @@ func TestSeasonJobTakesItsOwn(t *testing.T) {
 // account then and handed to the job by the leader's reading.
 func (w *seasonShow) sendTo(ep int, hash string) keep.Job {
 	w.Helper()
-	ctx := w.Context()
 	w.account.Items = nil
 	w.answers(debrid.KeepPending, nil)
-	j := w.run(w.NewPass(), w.give(ep, hash))
+	return w.arrives(w.run(w.NewPass(), w.give(ep, hash)), hash)
+}
+
+// arrives has what j has sent finished, by the leader's reading.
+func (w *seasonShow) arrives(j keep.Job, hash string) keep.Job {
+	w.Helper()
+	ctx := w.Context()
 	w.account.Items = map[string][]debrid.KeepItem{hash: {{ID: "item", State: debrid.ObservedFinished}}}
 	at := executionTime.Add(time.Hour)
 	w.Store.SetDatabaseClock(func(context.Context) (time.Time, error) { return at, nil })

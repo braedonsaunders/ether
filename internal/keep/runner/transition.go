@@ -224,7 +224,8 @@ func resolve(j keep.Job, e event) keep.Job {
 	}
 	j.Found = r.Found != "" && !keep.Spent(j.Attempts, r.Found, r.FoundContent)
 	picked, season := j.Reason == keep.ReasonPicked, j.Kind == keep.JobSeason
-	if picked || season {
+	_, repairs := j.Repairs()
+	if picked || season || repairs {
 		// A retry may move an exact pick's probe cursor, never its identity;
 		// private is sticky (keep.NextPick).
 		j.ResumeRelease = keep.NextPick(j.ResumeRelease, r.ResumeRelease, r.PickPrivate)
@@ -326,12 +327,20 @@ func resolve(j keep.Job, e event) keep.Job {
 			j.WaitUntil = e.now.Add(keep.Backoff(e.now.Sub(since), e.jitter))
 		}
 	}
-	if picked && (r.Verdict == Refused || r.Verdict == Exhausted || r.Verdict == NoRelease || r.Verdict != Matched && pickSpent(j)) {
+	if (picked || repairs) && (r.Verdict == Refused || r.Verdict == Exhausted || r.Verdict == NoRelease || r.Verdict != Matched && pickSpent(j)) {
 		// A pick that cannot be had ends: refused, spent (a charged
 		// refusal, a failed send or a definite miss settled for it), out of
 		// sends, or gone from a complete search. It never moves to another
-		// release and is not searched again on a timer.
+		// release and is not searched again on a timer. Nor does a release that is
+		// put back: when it is tried again its loss says (keep.RepairTorrent).
 		j.Status, j.Outcome = keep.JobFailed, keep.JobExhausted
+		j.RetryAt, j.WaitUntil, j.WaitingSince, j.Park = time.Time{}, time.Time{}, time.Time{}, ""
+	}
+	if repairs && !e.adding && j.Status == keep.JobParked && (j.Sent() || j.Park != "" || !e.now.Before(j.CreatedAt.Add(keep.SeasonJobWait))) {
+		// A repair sends once, whatever became of that, and waits a day at most
+		// where nothing says until when. Else the other titles of its torrent
+		// would wait with it for good: its loss is looked at again by the clock.
+		j.Status, j.Outcome, j.Reason = keep.JobFailed, keep.JobExhausted, ""
 		j.RetryAt, j.WaitUntil, j.WaitingSince, j.Park = time.Time{}, time.Time{}, time.Time{}, ""
 	}
 	if season {

@@ -150,17 +150,35 @@ func lossOf(file string, routes []lossRoute) (has bool, cause, account string) {
 // usedNow has the account of each provider in use; nil if the configuration is
 // not known, and then every account counts as one.
 func (s *Store) usedNow(ctx context.Context) (map[string]string, error) {
-	var a ListAccounts
-	var ok bool
-	if m := s.listMarks(); m != nil {
-		a, ok = m.accounts, m.on // read before the transaction
-	} else {
-		a, ok = s.listAccounts()
-	}
+	configured, ok := s.configuredNow()
 	if !ok {
 		return nil, nil
 	}
-	return s.accountsNow(ctx, Evidence{Configured: a.Configured}, "")
+	return s.accountsNow(ctx, Evidence{Configured: configured}, "")
+}
+
+// configuredNow has the credential of each provider in use, if they are known.
+func (s *Store) configuredNow() (map[string]string, bool) {
+	if m := s.listMarks(); m != nil {
+		return m.accounts.Configured, m.on // read before the transaction
+	}
+	a, ok := s.listAccounts()
+	return a.Configured, ok
+}
+
+// frozenNow are the frozen accounts in use (freezes). One that is not in use
+// rests no loss: nothing would end that.
+func (s *Store) frozenNow(ctx context.Context) (map[string]bool, error) {
+	configured, ok := s.configuredNow()
+	if !ok {
+		configured = nil
+	}
+	found, err := s.freezes(ctx, configured)
+	out := map[string]bool{}
+	for _, f := range found {
+		out[f.account] = true
+	}
+	return out, err
 }
 
 // lossRoutes reads the copies of torrents, by hold.
@@ -303,12 +321,7 @@ func (s *Store) changeLosses(ctx context.Context, c lossChange) error {
 	}
 	frozen := map[string]bool{}
 	if c.at.IsZero() && len(torrents) > 0 {
-		if err := s.each(ctx, `SELECT account_fp FROM keep_account_freezes`, func(rows *sql.Rows) error {
-			var fp string
-			err := rows.Scan(&fp)
-			frozen[fp] = true
-			return err
-		}); err != nil {
+		if frozen, err = s.frozenNow(ctx); err != nil {
 			return err
 		}
 	}

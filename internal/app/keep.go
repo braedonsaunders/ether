@@ -27,6 +27,11 @@ import (
 func (a *App) initKeep(installID string) {
 	store := keep.NewStore(a.db, nil)
 	store.IndexList(a.keptAccounts)
+	store.SetRepairs(keep.RepairEnv{
+		TakesAdds: func(provider string) bool { return a.debrid != nil && a.debrid.KeepTakesAdds(provider) },
+		Proves:    func(provider string) bool { return a.debrid != nil && a.debrid.KeepProvesAbsence(provider) },
+		Bars:      func(key core.RatingKey, r core.Release) bool { return a.resolver.KeepBars(key, r) }, // made later
+	})
 	if a.keepMirror != nil {
 		// Before any writer can commit: no change goes unheard.
 		bus, tp, _ := a.keepBus()
@@ -51,7 +56,8 @@ func (a *App) initKeep(installID string) {
 		Shows: &runner.Shows{Known: a.keptShowsKnown, Episodes: func(ctx context.Context, show core.RatingKey) (core.EpisodeList, error) {
 			return a.catalog.StoredEpisodeList(ctx, show)
 		}},
-		Alerts: &runner.Alerts{Configured: func() map[string]string { return a.keptAccounts().Configured }, Announce: a.announceKept},
+		Repairs: &runner.Repairs{Known: a.keptLossesKnown},
+		Alerts:  &runner.Alerts{Configured: func() map[string]string { return a.keptAccounts().Configured }, Announce: a.announceKept},
 		Seasons: &runner.Seasons{Term: func(leader *keep.Store) *keep.Seasons {
 			service, held := *a.keptService(), sources()
 			service.Store, held.Store = leader, leader
@@ -116,12 +122,21 @@ func (a *App) keptSources(c config.Config) {
 // keptShowsKnown reports whether every live server of the household knows kept
 // shows, by the schema versions each one's binary reports.
 func (a *App) keptShowsKnown(ctx context.Context) (bool, error) {
-	nodes, err := a.cluster.Nodes(ctx)
-	return err == nil && showsKnown(nodes), err
+	return a.keepKnown(ctx, keep.ShowStep)
 }
 
-func showsKnown(nodes []cluster.Node) bool {
-	return !slices.ContainsFunc(nodes, func(n cluster.Node) bool { return n.Live && n.Migrations["keep"] < keep.ShowStep })
+// keptLossesKnown is that for lost copies.
+func (a *App) keptLossesKnown(ctx context.Context) (bool, error) {
+	return a.keepKnown(ctx, keep.RepairStep)
+}
+
+func (a *App) keepKnown(ctx context.Context, step int) (bool, error) {
+	nodes, err := a.cluster.Nodes(ctx)
+	return err == nil && nodesKnow(nodes, step), err
+}
+
+func nodesKnow(nodes []cluster.Node, step int) bool {
+	return !slices.ContainsFunc(nodes, func(n cluster.Node) bool { return n.Live && n.Migrations["keep"] < step })
 }
 
 // showEpisodes are the stored show's aired episodes, without a request.
