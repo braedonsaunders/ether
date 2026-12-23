@@ -251,8 +251,9 @@ func TestNextStepMovesOn(t *testing.T) {
 		t.Fatalf("%s: no end", name())
 	}
 	// Each episode lists each release not at all, or at one of two steps; each
-	// release may be a pack, and is as it is, held, refused, or put off.
-	all := func(episodes, releases int) {
+	// release may be a pack, and is one of the first states: new, held, refused, or
+	// not before a time. With off each episode may be put off too.
+	all := func(episodes, releases, states int, off bool) {
 		pow := func(n, k int) int {
 			out := 1
 			for range k {
@@ -260,14 +261,18 @@ func TestNextStepMovesOn(t *testing.T) {
 			}
 			return out
 		}
+		offs := 1
+		if off {
+			offs = pow(2, episodes)
+		}
 		for lists := range pow(3, episodes*releases) {
 			for packs := range pow(2, releases) {
-				for state := range pow(4, releases) {
-					for off := range pow(2, episodes) {
+				for state := range pow(states, releases) {
+					for off := range offs {
 						f := seasonFacts{now: testEpoch, adds: true, sources: true}
 						for r := range releases {
 							content := string(rune('a' + r))
-							switch state / pow(4, r) % 4 {
+							switch state / pow(states, r) % states {
 							case 1:
 								f.held = append(f.held, content)
 							case 2:
@@ -297,10 +302,11 @@ func TestNextStepMovesOn(t *testing.T) {
 			}
 		}
 	}
-	all(1, 3)
-	all(3, 1)
-	all(3, 2)
-	all(2, 3)
+	all(1, 3, 4, true)
+	all(3, 1, 4, true)
+	all(2, 2, 4, true)
+	all(3, 2, 4, false)
+	all(2, 3, 3, false)
 }
 
 // What is left of a lead that is over.

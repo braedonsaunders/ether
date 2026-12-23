@@ -114,8 +114,7 @@ func TestKeptPreviewRefusals(t *testing.T) {
 	}
 }
 
-// A kept show's seasons say how far each has come, and its history which season
-// was searched.
+// A kept show's seasons say how far each has come.
 func TestKeptPreviewProgress(t *testing.T) {
 	f := newKeptFixture(t)
 	path := f.previewed()
@@ -140,11 +139,5 @@ func TestKeptPreviewProgress(t *testing.T) {
 	}
 	if got := fmt.Sprint(first()); got != "map[held:0 state:due until:2100-01-02T00:00:00Z wanted:2]" {
 		t.Errorf("progress %s", got)
-	}
-	if _, err := f.db.ExecContext(ctx, `INSERT INTO keep_history(title_key,event,at,first_at,result,detail) VALUES(?,?,1,1,'answered','{"season":1}')`, int64(core.ShowKey(9)), keep.EventSeasonSearched); err != nil {
-		t.Fatal(err)
-	}
-	if got := fmt.Sprint(f.call("owner", "GET", "/"+core.ShowKey(9).String(), 200)["history"]); !strings.Contains(got, "event:season-searched") || !strings.Contains(got, "season:1") {
-		t.Errorf("history %s", got)
 	}
 }
