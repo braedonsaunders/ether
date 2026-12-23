@@ -11,66 +11,117 @@ import (
 type state int
 
 const (
-	canGo  state = iota
-	notNow       // not taken now
-	spent        // never by this job
+	canGo    state = iota
+	waits          // until a known time, and its quality is worth the wait
+	unproven       // only without a proof that it is whole
+	notNow         // not taken now, and nothing lesser waits for it
+	spent          // never by this job
 )
 
 // choice is a candidate as next sees it.
 type choice struct {
-	state state
-	until time.Time // when one that is not taken now may be; zero: not known
+	state   state
+	quality int       // equal for releases the profile holds for one quality
+	until   time.Time // when a candidate that waits or is not taken now may be; zero: not known
 }
 
-// next is the candidate to take now, the best that can go, -1 for none. again is
-// the earliest time one of the others may be taken.
+// next is the candidate to take now, -1 for none. all is ranked, and qualities
+// come in the order of their best candidate, though they may be mixed. Of a
+// quality, the best that can go is taken; if none can and one is waited for,
+// nothing lesser is taken either; else the best without proof. again is the
+// earliest time one of the others may be taken.
 func next(all []choice) (take int, again time.Time) {
-	take = -1
-	for i, c := range all {
-		if c.state == canGo && take < 0 {
-			take = i
-		}
-		if c.state == notNow && !c.until.IsZero() {
+	for _, c := range all {
+		if (c.state == waits || c.state == notNow) && !c.until.IsZero() {
 			again = sooner(again, c.until)
 		}
 	}
-	return take, again
+	best := func(quality int, s state) int {
+		for i, c := range all {
+			if c.quality == quality && c.state == s {
+				return i
+			}
+		}
+		return -1
+	}
+	seen := map[int]bool{}
+	for _, c := range all {
+		if seen[c.quality] {
+			continue
+		}
+		seen[c.quality] = true
+		if take = best(c.quality, canGo); take >= 0 {
+			return take, again
+		}
+		if best(c.quality, waits) >= 0 {
+			return -1, again
+		}
+		if take = best(c.quality, unproven); take >= 0 {
+			return take, again
+		}
+	}
+	return -1, again
 }
 
 // choices is what j may do with each candidate, after what this step has
-// learned (w). eligible: it has any release at all that Keep could take.
-func (p *pass) choices(j keep.Job, candidates []core.Release, w *walk, now time.Time) (all []choice, eligible bool) {
+// learned (w). nzbs: the list has one Keep could take, eligible: it has any
+// release at all that Keep could take.
+func (p *pass) choices(j keep.Job, candidates []core.Release, w *walk, now time.Time) (all []choice, nzbs, eligible bool) {
 	all = make([]choice, len(candidates))
+	var kinds []int // the best candidate of each quality
 	for i, rel := range candidates {
 		c := &all[i]
+		c.quality = i
+		if p.Usenet != nil {
+			for _, k := range kinds {
+				if p.Usenet.SameQuality(w.profile, candidates[k], rel) {
+					c.quality = k
+					break
+				}
+			}
+		}
+		if c.quality == i {
+			kinds = append(kinds, i)
+		}
+		usenet := rel.Protocol == core.ProtocolUsenet
 		c.state = notNow
-		if rel.Protocol != core.ProtocolTorrent || !torrentHash(rel.TorrentInfoHash()) {
+		if usenet && !p.nzbs() || !usenet && (rel.Protocol != core.ProtocolTorrent || !torrentHash(rel.TorrentInfoHash())) {
 			continue
 		}
-		eligible = true
-		hash := rel.TorrentInfoHash()
-		if !p.marked.Allows(hash, "") || p.wrong[hash] {
-			c.state = spent // never added and never waited for: match has noted it (keep.WrongFile)
-			continue
+		eligible, nzbs = true, nzbs || usenet
+		hash := ""
+		if !usenet {
+			if hash = rel.TorrentInfoHash(); !p.marked.Allows(hash, "") || p.wrong[hash] {
+				c.state = spent // never added and never waited for: match has noted it (keep.WrongFile)
+				continue
+			}
 		}
 		held := keep.HeldUntil(j.Attempts, rel.ID, hash, now)
 		learned, known := w.learned[i]
+		behind := usenet && keep.Unproven(j.Attempts, rel.ID) && j.Reason != keep.ReasonPicked
 		switch {
+		case !held.IsZero() && usenet && !behind:
+			c.state, c.until = waits, held
 		case !held.IsZero():
 			c.until = held
 		case known:
 			c.until = learned
 		case keep.Spent(j.Attempts, rel.ID, hash):
 			c.state = spent
-		case j.Adds >= keep.MaxAdds:
+		case !usenet && w.off != nil:
+		case !usenet && j.Adds >= keep.MaxAdds:
 			if j.CountsAnew() {
 				c.until = w.rooms.soon // zero: never
 			}
-		case !w.rooms.none.IsZero():
+		case !usenet && !w.rooms.none.IsZero():
 			c.until = w.rooms.none
+		case usenet && !w.nzbs.IsZero():
+			c.state, c.until = waits, w.nzbs
+		case behind:
+			c.state = unproven
 		default:
 			c.state = canGo
 		}
 	}
-	return all, eligible
+	return all, nzbs, eligible
 }

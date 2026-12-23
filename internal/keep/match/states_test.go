@@ -3,7 +3,6 @@ package match
 import (
 	"context"
 	"fmt"
-	"github.com/braedonsaunders/ether/internal/vault"
 	"strings"
 	"testing"
 	"time"
@@ -261,15 +260,6 @@ func TestFoundAfterSettlement(t *testing.T) {
 			a.Err = debrid.ErrListIncomplete
 			s.Inventories = func(context.Context) []debrid.KeepInventory { return []debrid.KeepInventory{a} }
 		}, false, "waiting waiting account-unreadable"},
-		{"unverified", func(t *testing.T, s *Sources, j *keep.Job) {
-			k := must(s.Vault.Put(t.Context(), vault.PutRequest{Release: core.Release{ID: "parent", IndexerID: "idx"}, NZB: []byte(packNZB)}))
-			check(t, s.Vault.SetLayout(t.Context(), k, vault.Layout{Members: []vault.Member{{Name: member, Size: 1 << 30}}}))
-			check(t, s.Vault.MarkHealth(t.Context(), k, vault.HealthOK))
-			s.UsenetFingerprint = "server"
-			s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
-				return []core.Release{{ID: "parent", IndexerID: "idx"}}, nil
-			}
-		}, false, "waiting waiting health-unverified evidence"},
 		{"permanent park", func(t *testing.T, s *Sources, j *keep.Job) {
 			s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
 				return nil, runner.Permanent(core.ErrSourceUnavailable)

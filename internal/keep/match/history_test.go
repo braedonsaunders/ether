@@ -19,7 +19,6 @@ import (
 	"github.com/braedonsaunders/ether/internal/debrid"
 	"github.com/braedonsaunders/ether/internal/keep"
 	"github.com/braedonsaunders/ether/internal/keep/runner"
-	"github.com/braedonsaunders/ether/internal/vault"
 )
 
 // Every search that answered says what it found and which release it chose
@@ -164,15 +163,10 @@ func TestSearchResultsAreExplained(t *testing.T) {
 			j.Outcome, j.WaitProviderID, j.WaitAccountFP, j.FlagAt = keep.JobWaiting, "one", "account", executionTime.Add(-time.Hour)
 		},
 		"account-unreadable": item(debrid.KeepItem{ID: "item", State: debrid.ObservedFinished}, errors.New("detail unavailable")),
-		"health-unverified": func(t *testing.T, s *Sources, _ *keep.Job) {
-			ctx := t.Context()
-			k := must(s.Vault.Put(ctx, vault.PutRequest{Release: core.Release{ID: "parent", IndexerID: "idx"}, NZB: []byte(packNZB)}))
-			check(t, s.Vault.SetLayout(ctx, k, vault.Layout{Members: []vault.Member{{Name: member, Size: 1 << 30}}}))
-			check(t, s.Vault.MarkHealth(ctx, k, vault.HealthOK))
-			s.UsenetFingerprint = "server"
-			s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
-				return []core.Release{{ID: "parent", IndexerID: "idx"}}, nil
-			}
+		// The one release is passed over for now.
+		"selection-stopped": func(_ *testing.T, s *Sources, j *keep.Job) {
+			s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return rankedRows(1), nil }
+			j.Attempts = []keep.Attempt{keep.HeldNote("r000", rankedHash(0), executionTime.Add(time.Hour))}
 		},
 	}
 	if want, got := slices.Sorted(maps.Keys(explained)), slices.Sorted(maps.Keys(cases)); !slices.Equal(got, want) {

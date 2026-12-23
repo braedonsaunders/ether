@@ -849,6 +849,39 @@ func KeepChoose(files []File, rel core.Release, t *core.Title) (File, error) {
 	return keepChoose(files, rel, t, nil)
 }
 
+// KeepChooseNZB is KeepChoose on the files of an NZB. A post often hides its
+// file's name, so of a release that is one episode it also takes the only
+// video there is, when neither its name nor a folder says a season or an
+// episode, and playback takes it too (ChooseFile).
+func KeepChooseNZB(files []File, rel core.Release, t *core.Title) (File, error) {
+	f, err := KeepChoose(files, rel, t)
+	if err == nil || t == nil || t.Type != core.TypeEpisode || rel.UsenetEpisodePack() || rel.Target != nil && rel.Target.PackID != "" {
+		return f, err
+	}
+	list, ok := keepList(files)
+	only := slices.IndexFunc(list, func(f File) bool { return isVideo(f.Path) })
+	if !ok || only < 0 || slices.ContainsFunc(list[only+1:], func(f File) bool { return isVideo(f.Path) }) || list[only].Size <= 0 {
+		return f, err
+	}
+	video := list[only].Path
+	for _, name := range []string{path.Base(video), strings.ReplaceAll(video, "/", " ")} {
+		if info := releaseparse.Parse(name); len(info.Seasons)+len(info.Episodes)+len(info.AbsoluteEpisodes) > 0 || info.AirDate != "" {
+			return f, err
+		}
+	}
+	target := core.ReleaseTarget{}
+	if rel.Target != nil {
+		target = *rel.Target
+	}
+	if target.Episode == 0 {
+		target.Season, target.Episode, target.AbsoluteEpisode = t.Season, t.Episode, t.AbsoluteEpisode
+	}
+	if chosen, alone := ChooseFile(list, &target); alone != nil || chosen.Path != video || len(releaseparse.FolderSeasons(video)) > 0 {
+		return f, err
+	}
+	return files[only], nil
+}
+
 // keepChoose is KeepChoose. seasons, when set, count before the seasons of
 // the release name (HeldChoice.Seasons).
 func keepChoose(files []File, rel core.Release, t *core.Title, seasons []int) (File, error) {

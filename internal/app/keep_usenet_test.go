@@ -1,0 +1,193 @@
+package app
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"math/rand/v2"
+	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/braedonsaunders/ether/internal/archive"
+	"github.com/braedonsaunders/ether/internal/config"
+	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/keep"
+	"github.com/braedonsaunders/ether/internal/stream"
+	"github.com/braedonsaunders/ether/internal/usenet/nntptest"
+	"github.com/braedonsaunders/ether/internal/vault"
+)
+
+// The whole way on this server's own wiring, from the press to Ready: a film
+// that only Usenet has. While it is held back, neither the indexer nor the
+// provider hears anything of it.
+func TestKeepUsenet(t *testing.T) {
+	for _, on := range []bool{true, false} {
+		t.Run(fmt.Sprint(on), func(t *testing.T) {
+			ctx := t.Context()
+			srv := nntptest.Start(t, nntptest.Options{})
+			film := append([]byte{0x1a, 0x45, 0xdf, 0xa3}, make([]byte, 400_000)...)
+			for i := 4; i < len(film); i++ {
+				film[i] = byte(rand.Uint32())
+			}
+			const name = "The.Signal.1999.1080p.WEB-DL.DDP5.1.H.264-GRP"
+			posting, err := srv.Post(map[string][]byte{name + ".mkv": film}, 5000, nntptest.PostOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var searches, downloads atomic.Int32
+			var indexer *httptest.Server
+			indexer = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch q := r.URL.Query(); {
+				case q.Get("t") == "caps":
+					fmt.Fprint(w, `<caps><searching><search available="yes" supportedParams="q"/><movie-search available="yes" supportedParams="q"/></searching></caps>`)
+				case r.URL.Path == "/nzb" || q.Get("t") == "get":
+					downloads.Add(1)
+					_, _ = w.Write(posting.NZB)
+				default:
+					searches.Add(1)
+					fmt.Fprintf(w, `<rss xmlns:newznab="http://www.newznab.com/DTD/2010/feeds/attributes/"><channel><item><title>%s</title><guid>g1</guid><link>%s/nzb?id=g1</link>
+<pubDate>Mon, 01 Jan 2024 00:00:00 +0000</pubDate><enclosure url="%s/nzb?id=g1" length="8000000000" type="application/x-nzb"/><newznab:attr name="category" value="2040"/></item></channel></rss>`, name, indexer.URL, indexer.URL)
+				}
+			}))
+			t.Cleanup(indexer.Close)
+
+			a, err := New(ctx, Options{DataDir: t.TempDir(), plextvHTTP: &http.Client{Transport: fakePlexTVTransport{}}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { a.Close() })
+			if err := a.cfg.Update(func(c *config.Config) error {
+				c.Keep.Enabled = true
+				c.Usenet.Providers = []config.UsenetProvider{srv.Provider("p", 4)}
+				c.Indexers = []config.Indexer{{ID: "news", Name: "News", URL: indexer.URL, APIKey: "test-key", Enabled: true}}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if a.fetcher.ProviderSet() == "" {
+				a.fetcher.Update([]config.UsenetProvider{srv.Provider("p", 4)})
+				a.indexers.ApplyConfig(*a.cfg.Get())
+			}
+			if on {
+				a.resolver.KeepUsenetForTests()
+			}
+			title := core.Title{Key: core.MovieKey(603), Type: core.TypeMovie, Title: "The Signal", Year: 1999, IDs: core.IDs{TMDB: 603}, Released: time.Date(1999, 3, 31, 0, 0, 0, 0, time.UTC)}
+			if err := a.catalog.UpsertTitle(ctx, title, true); err != nil {
+				t.Fatal(err)
+			}
+			kept := a.keptService()
+			owner := keep.Principal{Owner: true, ID: 1}
+			k, err := kept.Keep(ctx, owner, title.Key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			row := func() keep.TitleRow {
+				t.Helper()
+				page, err := kept.List(ctx, owner, 0, 1, keep.Evidence{Configured: kept.Configured()})
+				if err != nil || len(page.Keeps) != 1 {
+					t.Fatal(page, err)
+				}
+				return page.Keeps[0].Rows[0]
+			}
+			until := func(what string, ok func(keep.TitleRow) bool) {
+				t.Helper()
+				for end := time.Now().Add(time.Minute); !ok(row()); time.Sleep(50 * time.Millisecond) {
+					if time.Now().After(end) {
+						job, _ := kept.Store.TitleDispatches(ctx, k.ID, title.Key)
+						t.Fatalf("%s: %+v, %+v, %d downloads, %v", what, row(), job, downloads.Load(), srv.Stats().Commands)
+					}
+				}
+			}
+			run, stop := context.WithCancel(ctx)
+			done := make(chan struct{})
+			go func() { defer close(done); a.keepRunner.Run(run) }()
+			defer func() { stop(); <-done }()
+
+			if !on {
+				until("the search", func(r keep.TitleRow) bool { return r.Active != nil && r.Active.Status == keep.JobParked })
+				if got := srv.Stats().Commands; searches.Load()+downloads.Load() != 0 || len(got) != 0 {
+					t.Fatalf("held back: %d searches, %d downloads, %v", searches.Load(), downloads.Load(), got)
+				}
+				return
+			}
+			ready := func(r keep.TitleRow) bool { return r.State.Kind == keep.Ready }
+			until("Ready", ready)
+			got := row()
+			if downloads.Load() != 1 || len(got.Routes) != 1 || got.Routes[0].ProviderID != keep.UsenetProvider || got.FileSize != int64(len(film)) || got.FilePath != name+".mkv" {
+				t.Fatalf("%d downloads, %+v", downloads.Load(), got)
+			}
+			if stat := srv.Stats().Commands["STAT"]; int(stat) < len(posting.Files[0].Segments) {
+				t.Fatalf("%d of %d articles asked for", stat, len(posting.Files[0].Segments))
+			}
+			// Playback writes the layout anew: the same file, still proven.
+			key := vault.Key(got.Hold.VaultKey)
+			rec, err := a.vault.Get(ctx, key)
+			if err != nil || !vaultEntry(t, a.vault, key).Private {
+				t.Fatal("not stored as private:", err)
+			}
+			layout := *rec.Layout
+			layout.Members[0].PrefixHash, layout.Members[0].Season = "learned", 1
+			if err := a.vault.SetLayout(ctx, key, layout); err != nil {
+				t.Fatal(err)
+			}
+			until("Ready after a new layout", ready)
+			// Other providers have not been asked.
+			other := srv.Provider("q", 4)
+			other.Backbone = "elsewhere"
+			a.fetcher.Update([]config.UsenetProvider{other})
+			if state := row().State; state.Kind == keep.Ready {
+				t.Fatal("Ready on providers nobody asked")
+			}
+		})
+	}
+}
+
+func vaultEntry(t *testing.T, v vault.Store, key vault.Key) vault.Entry {
+	t.Helper()
+	e, err := v.Entry(t.Context(), key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return e
+}
+
+// What a posting that has no layout is to a title.
+func TestLayoutSays(t *testing.T) {
+	for _, tc := range []struct {
+		err  error
+		pack bool
+		want string
+	}{
+		{core.ErrArticleMissing, false, keep.NZBIncomplete},
+		{archive.ErrMissingVolume, false, keep.NZBIncomplete},
+		{stream.ErrIncomplete, false, keep.NZBIncomplete},
+		{stream.ErrEncrypted, false, keep.NZBNotMedia},
+		{stream.ErrCompressed, false, keep.NZBNotMedia},
+		{stream.ErrNoSavedLayout, false, keep.NZBNotMedia},
+		{stream.ErrNoPlayableFile, false, keep.NZBNotMedia},
+		{stream.ErrNoPlayableFile, true, keep.NZBWrongFile},
+		{core.ErrNotAvailable, true, keep.NZBWrongFile},
+		{core.ErrWrongContent, false, keep.NZBWrongFile},
+		{errors.New("connection reset"), false, ""},
+		{context.DeadlineExceeded, true, ""},
+		{stream.ErrClosed, false, ""},
+	} {
+		if got := layoutSays(fmt.Errorf("x: %w", tc.err), tc.pack); got != tc.want {
+			t.Errorf("%v, pack %v: %q, want %q", tc.err, tc.pack, got, tc.want)
+		}
+	}
+}
+
+// No debrid account can take the place of the Usenet providers in what Keep
+// compares: the settings refuse the name.
+func TestUsenetIsNoAccount(t *testing.T) {
+	if config.SourceIDProblem(keep.UsenetProvider, false) == "" {
+		t.Fatal("an account can have this name")
+	}
+	if config.SourceIDProblem(keep.UsenetProtocol, false) != "" {
+		t.Fatal("this name was free for an account before")
+	}
+}

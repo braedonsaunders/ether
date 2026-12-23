@@ -1,0 +1,426 @@
+package match
+
+import (
+	"context"
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"slices"
+	"time"
+
+	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/debrid"
+	"github.com/braedonsaunders/ether/internal/keep"
+	"github.com/braedonsaunders/ether/internal/keep/runner"
+	"github.com/braedonsaunders/ether/internal/vault"
+)
+
+// Usenet is how the matcher gets a copy from Usenet: the NZB saved, its file
+// chosen and every article of it found. All of it runs behind whoever plays.
+type Usenet struct {
+	// Set is the fingerprint of the providers now, "" without any.
+	Set func() string
+	// Playing reports that somebody plays on this server.
+	Playing func() bool
+	// SameQuality reports whether the profile holds two releases for the same
+	// quality.
+	SameQuality func(profile string, a, b core.Release) bool
+	// Names is the indexer of a release and its names there, as a receipt has
+	// them; "" when Keep may not download it.
+	Names func(core.Release) (indexer string, names []string)
+	// Stored is the vault key of the release's NZB, "" when it has none.
+	Stored func(context.Context, core.Release) (vault.Key, error)
+	// Fetch downloads the NZB into the vault, under the receipt in its
+	// context. End is what its error says; sent: the request left.
+	Fetch func(context.Context, core.Release) (vault.Key, error)
+	End   func(err error, sent bool) (core.KeepFetchEnd, time.Time)
+	// Layout reads which files the posting has, the one that would play for
+	// the release first. outcome is what it says of a posting without one
+	// (keep.NZBNotMedia and the like), "" with an error that says nothing.
+	Layout func(context.Context, *vault.Record, core.Release) (l *vault.Layout, outcome string, err error)
+	// Check asks for every article of a file. An error that is
+	// core.ErrNotMediaFile says that the file cannot be checked at all.
+	Check func(context.Context, *vault.Record, vault.Member) (core.CopyResult, error)
+}
+
+// nzbTime bounds the work on one NZB: a whole check of a very large file
+// takes minutes. The job's lease is renewed meanwhile.
+var nzbTime = 5 * time.Minute
+
+const (
+	// nzbAgain is the first wait after a round that said nothing of a
+	// release, doubled up to a day.
+	nzbAgain = 30 * time.Minute
+	// playAgain is the wait while somebody plays.
+	playAgain = 15 * time.Minute
+	// grabSettles is when a download that was cut short has certainly ended:
+	// the indexer client gives one 90 s, and it may still save the NZB.
+	grabSettles = 2 * time.Minute
+)
+
+// nzbEnd is how the work on one NZB ended without a copy.
+type nzbEnd struct {
+	outcome string    // what became of it (keep.NZBRefused and the others)
+	until   time.Time // without an outcome: when it may be tried again
+	// undecided: this round said nothing of the release. nzbRounds of them
+	// put it behind the others of its quality.
+	undecided bool
+	all       bool  // the wait is for every NZB, and no round
+	err       error // the step failed, and nothing is said
+}
+
+// nzbRounds is how often a release may leave open whether it can be had
+// before the others of its quality, and then all others, go first.
+const nzbRounds = 3
+
+// nzbs reports whether Keep takes Usenet copies here now.
+func (p *pass) nzbs() bool { return p.Usenet != nil && p.Usenet.Set() != "" }
+
+// tryNZB is the step's work on the NZB of rel, the one thing the step does. A
+// release that cannot be used ends it as refused, and the job goes on at once
+// with the next. long is the claim's context: the work may outlast a step. It
+// goes on (true) only when no NZB can be tried now.
+func (p *pass) tryNZB(long context.Context, j keep.Job, t *core.Title, rel core.Release, r runner.Result, w *walk, accept bool) (runner.Result, bool) {
+	ctx, stop := context.WithTimeout(long, nzbTime)
+	defer stop()
+	picked := j.Reason == keep.ReasonPicked
+	d, release, end := p.getNZB(ctx, j, t, rel, accept || picked)
+	if len(d.routes) > 0 {
+		if picked {
+			d.binding.BoundBy = keep.BoundByPick
+		}
+		note(&r, keep.Attempt{ReleaseID: rel.ID, Outcome: "matched"})
+		r.Verdict, r.Err, r.Found, r.FoundContent = runner.Matched, nil, "", ""
+		r.Release = release
+		r.Publish = func(ctx context.Context, tx *keep.Store, j keep.Job) error {
+			if p.Usenet.Set() != d.routes[0].AccountFP {
+				return keep.ErrStale // it was checked on other providers
+			}
+			return d.publish(ctx, tx, j)
+		}
+		return r, false
+	}
+	if end.err != nil && ctx.Err() != nil && long.Err() == nil {
+		end = nzbEnd{undecided: true} // out of time: too slow now, and no verdict
+	}
+	if end.all {
+		w.nzbs = end.until
+		return r, true
+	}
+	r.Verdict, r.Err, r.Found, r.FoundContent = runner.Retry, end.err, rel.ID, ""
+	if end.err != nil {
+		return r, false
+	}
+	said := keep.Attempt{ReleaseID: rel.ID, Outcome: end.outcome}
+	switch rounds := undecided(j, rel); {
+	case end.outcome != "":
+	case !end.undecided:
+		said = keep.HeldNote(rel.ID, "", end.until)
+	case rounds+1 == nzbRounds && !picked && !keep.Unproven(j.Attempts, rel.ID):
+		said.Outcome = keep.NZBUnproven
+	default:
+		until := p.now.Add(min(nzbAgain<<min(rounds, 6), 24*time.Hour))
+		if end.until.After(until) {
+			until = end.until
+		}
+		said = keep.HeldNote(rel.ID, "", until)
+		said.Account = keep.UsenetProvider
+	}
+	note(&r, said)
+	if after := keep.NoteAttempts(j, r.Attempts, p.now).Attempts; len(after) == 0 || after[len(after)-1] != said {
+		// The history has no room for it, and what it does not say would be
+		// tried again.
+		r.Verdict, r.Full = runner.Exhausted, true
+		return r, false
+	}
+	if picked && said.Until != 0 {
+		// A pick waits for its own release.
+		r.Err = &core.SourceCooldownError{Until: time.UnixMilli(said.Until), Cause: core.ErrSourceUnavailable}
+		return r, false
+	}
+	r.Verdict = runner.Refused
+	if said.Outcome == keep.NZBUnproven {
+		r.Found = "" // it is not refused, only put behind the others
+	}
+	return r, false
+}
+
+// undecided is how many rounds on rel said nothing of it.
+func undecided(j keep.Job, rel core.Release) (rounds int) {
+	for _, a := range j.Attempts {
+		if a.ReleaseID == rel.ID && a.Account == keep.UsenetProvider {
+			rounds++
+		}
+	}
+	return rounds
+}
+
+// getNZB brings the NZB of r into the vault, unless it is there, and finds the
+// title's file in it with every article. accept takes one that no check can
+// prove (keep.NZBUnproven). With a copy, release drops the hold on the record.
+func (p *pass) getNZB(ctx context.Context, j keep.Job, t *core.Title, r core.Release, accept bool) (d decision, release func(), end nzbEnd) {
+	fail := func(err error) (decision, func(), nzbEnd) { return decision{}, nil, nzbEnd{err: err} }
+	ended := func(outcome string) (decision, func(), nzbEnd) {
+		return decision{}, nil, nzbEnd{outcome: outcome}
+	}
+	// wait: nothing is known of the release, unless somebody plays, when
+	// nothing was asked of it.
+	wait := func(err error) (decision, func(), nzbEnd) {
+		if p.Usenet.Playing() || errors.Is(err, core.ErrPlaybackFirst) {
+			return decision{}, nil, nzbEnd{until: p.now.Add(playAgain), all: true}
+		}
+		return decision{}, nil, nzbEnd{undecided: true}
+	}
+	u := p.Usenet
+	if u.Playing() {
+		return wait(nil)
+	}
+	key, end := p.findNZB(ctx, j, r)
+	if key == "" {
+		return decision{}, nil, end
+	}
+	if u.Playing() {
+		return wait(nil) // the download is kept, and that is all for now
+	}
+	drop := vault.Hold(p.Vault, string(key))
+	defer func() {
+		if len(d.routes) == 0 {
+			drop()
+		}
+	}()
+	entry, err := p.Vault.Entry(ctx, key)
+	if err == nil && entry.Health == vault.HealthDead {
+		return ended(keep.NZBIncomplete)
+	}
+	var full, rec *vault.Record // full has the passwords
+	var crc int64
+	if err == nil {
+		full, err = p.Vault.Get(ctx, key) // from another server, if it is there
+	}
+	if err == nil {
+		rec, crc, err = vault.ReadRecordFrame(ctx, p.Vault, key)
+	}
+	switch {
+	case errors.Is(err, vault.ErrNotFound):
+		return ended(keep.NZBUnclear) // it was there, and is not downloaded twice
+	case errors.Is(err, vault.ErrPayloadMissing):
+		return wait(err) // it is on a server that is away
+	case err != nil:
+		return fail(err)
+	case rec.NZB == nil || vault.ContentKey(rec.NZB) != key:
+		return ended(keep.NZBNotMedia) // a source's own document, not a posting
+	}
+	member, ok := chooseNZB(t, r, rec.Layout)
+	if !ok {
+		// Never opened, or opened for another episode.
+		l, outcome, err := u.Layout(ctx, full, r)
+		switch {
+		case ctx.Err() != nil:
+			return fail(ctx.Err())
+		case outcome != "":
+			return ended(outcome)
+		case err != nil:
+			return wait(err)
+		}
+		if member, ok = chooseNZB(t, r, l); !ok {
+			return ended(keep.NZBWrongFile)
+		}
+		if err := p.Vault.SetLayout(ctx, key, *l); err != nil {
+			return fail(err)
+		}
+		if rec, crc, err = vault.ReadRecordFrame(ctx, p.Vault, key); err != nil {
+			return fail(err)
+		}
+		if member, ok = chooseNZB(t, r, rec.Layout); !ok {
+			return fail(keep.ErrStale) // it was written anew just now
+		}
+	}
+	if !p.marked.Allows(string(key), member.Name) {
+		return ended(keep.NZBWrongFile) // the file the title was marked with
+	}
+	got, err := u.Check(ctx, rec, member)
+	switch {
+	case ctx.Err() != nil:
+		return fail(ctx.Err())
+	case errors.Is(err, core.ErrNotMediaFile):
+		return ended(keep.NZBNotMedia)
+	case err != nil:
+		return wait(err)
+	case got.Verdict == core.CopyMissing, errors.Is(got.Why, core.ErrCopyArticleUncertain):
+		return ended(keep.NZBIncomplete)
+	case got.Verdict == core.CopyOK:
+	case got.Asked == 0 && !u.Playing() && !errors.Is(got.Why, core.ErrPlaybackFirst):
+		return decision{}, nil, nzbEnd{until: p.now.Add(nzbAgain), all: true} // no provider answers
+	case !errors.Is(got.Why, core.ErrCopyProviderContradicts):
+		return wait(got.Why) // a provider is locked, slow or full, or somebody plays
+	case !accept:
+		return ended(keep.NZBUnproven)
+	}
+	at, err := p.Store.DatabaseTime(ctx)
+	if err != nil {
+		return fail(err)
+	}
+	set := u.Set()
+	if set == "" || got.Providers != set {
+		return wait(nil) // the providers changed during the check
+	}
+	b := keep.Binding{FilePath: member.Name, FileSize: member.Size, BoundBy: keep.BoundByMatch, Story: keep.StoryOf(t), Unproven: got.Verdict != core.CopyOK}
+	// The record that was checked, and no other: Publish compares it.
+	if !b.Prove(rec, crc, key) {
+		return ended(keep.NZBNotMedia)
+	}
+	d = decision{
+		hold:    keep.Hold{ReleaseID: r.ID, Protocol: core.ProtocolUsenet, ContentKey: string(key), VaultKey: string(key), Name: r.Name, Size: r.Size, VerifiedAt: at},
+		binding: b,
+		routes: []keep.Route{{ProviderID: keep.UsenetProvider,
+			// A posting has no item. Each of its files has an identity of its
+			// own, so that no episode's evidence takes another's place.
+			ItemID:    fmt.Sprintf("member:%x", sha256.Sum256([]byte(member.Name))),
+			AccountFP: set, Origin: keep.OriginServed, Status: keep.RoutePresent, Selection: keep.Selection{Paths: []string{member.Name}}, SeenAt: at}},
+	}
+	return d, drop, nzbEnd{}
+}
+
+// chooseNZB is the file of the title among those l names.
+func chooseNZB(t *core.Title, r core.Release, l *vault.Layout) (vault.Member, bool) {
+	if l == nil {
+		return vault.Member{}, false
+	}
+	files := make([]debrid.File, len(l.Members))
+	for i, m := range l.Members {
+		files[i] = debrid.File{Path: m.Name, Size: m.Size}
+	}
+	f, err := debrid.KeepChooseNZB(files, r, t)
+	if err != nil {
+		return vault.Member{}, false
+	}
+	i := slices.IndexFunc(l.Members, func(m vault.Member) bool { return m.Name == f.Path })
+	return l.Members[i], true
+}
+
+// findNZB is the vault key of r's NZB, downloaded when neither its receipt nor
+// the vault has it; "" with how that ended.
+func (p *pass) findNZB(ctx context.Context, j keep.Job, r core.Release) (vault.Key, nzbEnd) {
+	u := p.Usenet
+	indexer, names := u.Names(r)
+	receipt, err := keep.GrabReceipt{}, error(keep.ErrNotFound)
+	if indexer != "" {
+		receipt, err = p.Store.LookupGrab(ctx, indexer, names)
+	}
+	had := err == nil
+	if err != nil && !errors.Is(err, keep.ErrNotFound) {
+		return "", nzbEnd{err: err}
+	}
+	// What was downloaded is known by its content. The indexer may have given
+	// the release other names since.
+	if key := vault.Key(receipt.ContentKey); key != "" {
+		if _, err := p.Vault.Entry(ctx, key); err == nil {
+			return key, nzbEnd{}
+		} else if !errors.Is(err, vault.ErrNotFound) {
+			return "", nzbEnd{err: err}
+		}
+	}
+	key, err := u.Stored(ctx, r)
+	if err != nil {
+		return "", nzbEnd{err: err}
+	}
+	if key != "" {
+		if had && receipt.Outcome == keep.GrabUnclear { // it was cut short here, and arrived
+			if err := p.Store.SettleGrab(ctx, receipt.ID, keep.GrabSaved, string(key)); err != nil && !errors.Is(err, keep.ErrStale) {
+				return "", nzbEnd{err: err}
+			}
+		}
+		return key, nzbEnd{}
+	}
+	switch {
+	case indexer == "":
+		return "", nzbEnd{outcome: "refused"}
+	case !had:
+	case receipt.Outcome == keep.GrabUnclear && p.now.Before(receipt.SentAt.Add(grabSettles)):
+		return "", nzbEnd{until: receipt.SentAt.Add(grabSettles)}
+	case receipt.Outcome != keep.GrabWaits:
+		return "", nzbEnd{outcome: receiptSays[receipt.Outcome]}
+	case p.now.Before(receipt.SettledAt):
+		return "", nzbEnd{until: receipt.SettledAt}
+	}
+	return p.fetchNZB(ctx, j, r)
+}
+
+// fetchNZB downloads the NZB of r once: its receipt is written with the charge
+// right before the request leaves, and stays whatever became of it. Only an
+// answer that asks to wait lets it leave again.
+func (p *pass) fetchNZB(ctx context.Context, j keep.Job, r core.Release) (vault.Key, nzbEnd) {
+	g := p.Store.NewGrabFor(j)
+	key, err := p.Usenet.Fetch(core.WithKeepGrab(ctx, g), r)
+	// What follows is about a download that was made: it is written even when
+	// the job was stopped meanwhile.
+	after, stop := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer stop()
+	settle := func(outcome keep.GrabOutcome, key vault.Key) error {
+		err := p.Store.SettleGrab(after, g.ID, outcome, string(key))
+		if errors.Is(err, keep.ErrStale) {
+			return nil // it came from the vault, or with somebody else's download
+		}
+		return err
+	}
+	if err == nil {
+		if err = settle(keep.GrabSaved, key); err != nil {
+			return "", nzbEnd{err: err}
+		}
+		return key, nzbEnd{}
+	}
+	switch {
+	case errors.Is(err, keep.ErrStale), errors.Is(err, keep.ErrNotLeader):
+		return "", nzbEnd{err: err} // nobody wants it any more, or not from here
+	case errors.Is(err, core.ErrKeepGrabbed):
+		return "", nzbEnd{until: p.now.Add(grabSettles)} // its receipt says how it ended
+	}
+	sent, lookup := g.Sent(after)
+	if lookup != nil {
+		return "", nzbEnd{err: lookup}
+	}
+	end, until := p.Usenet.End(err, sent)
+	if !until.After(p.now) {
+		until = p.now.Add(nzbAgain)
+	}
+	spent := func(grab keep.GrabOutcome, outcome string) (vault.Key, nzbEnd) {
+		if err := settle(grab, ""); err != nil {
+			return "", nzbEnd{err: err}
+		}
+		return "", nzbEnd{outcome: outcome}
+	}
+	switch end {
+	case core.KeepFetchRefused:
+		return spent(keep.GrabRefused, keep.NZBRefused)
+	case core.KeepFetchUnusable:
+		return spent(keep.GrabRejected, keep.NZBNotMedia)
+	case core.KeepFetchIncomplete:
+		return spent(keep.GrabIncomplete, keep.NZBIncomplete)
+	case core.KeepFetchNever:
+		return "", nzbEnd{outcome: "refused"} // as an account that may not take a torrent
+	case core.KeepFetchOnceMore:
+		more, err := g.Wait(after, until)
+		if err != nil {
+			return "", nzbEnd{err: err}
+		} else if !more {
+			return "", nzbEnd{outcome: keep.NZBRefused}
+		}
+		return "", nzbEnd{until: until}
+	case core.KeepFetchDay, core.KeepFetchLater:
+		if err := g.Forget(after); err != nil {
+			return "", nzbEnd{err: err}
+		}
+		return "", nzbEnd{until: until, undecided: end == core.KeepFetchLater}
+	}
+	if ctx.Err() != nil {
+		return "", nzbEnd{err: ctx.Err()} // the receipt stays, and says it for good
+	}
+	return "", nzbEnd{outcome: keep.NZBUnclear}
+}
+
+// receiptSays is what an earlier download of the same NZB tells a title whose
+// NZB is not in the vault.
+var receiptSays = map[keep.GrabOutcome]string{
+	keep.GrabUnclear: keep.NZBUnclear, keep.GrabSaved: keep.NZBUnclear,
+	keep.GrabRefused: keep.NZBRefused, keep.GrabRejected: keep.NZBNotMedia, keep.GrabIncomplete: keep.NZBIncomplete,
+}

@@ -126,6 +126,30 @@ func (a *App) checkReleaseResolution(ctx context.Context, res *core.Resolution) 
 	return a.releaseHealth.CheckBlocklist(r, res.NZB)
 }
 
+// wantedRecord is rec with what t wants of the posting written to its NZB, for
+// the stream engine. single: an unnumbered file may be the episode.
+func wantedRecord(rec *vault.Record, t *core.ReleaseTarget, single bool) *vault.Record {
+	out, doc := *rec, *rec.NZB
+	if t != nil {
+		doc.Meta = maps.Clone(doc.Meta)
+		if doc.Meta == nil {
+			doc.Meta = map[string][]string{}
+		}
+		if t.Episode > 0 {
+			h := nzb.EpisodeHint{Season: t.Season, Episode: t.Episode, Absolute: t.AbsoluteEpisode, SingleOK: single}
+			for _, v := range t.Aliases {
+				h.Aliases = append(h.Aliases, [2]int{v.Season, v.Episode})
+			}
+			doc.Meta[nzb.MetaEpisode] = []string{h.String()}
+		} else if len(t.MovieTitles)+len(t.WantedLanguages) > 0 {
+			h := nzb.MovieHint{Titles: t.MovieTitles, Year: t.MovieYear, WantedLanguages: t.WantedLanguages, OriginalLanguage: t.OriginalLanguage}
+			doc.Meta[nzb.MetaMovie] = []string{h.String()}
+		}
+	}
+	out.NZB = &doc
+	return &out
+}
+
 func (a *App) openVaultResolution(ctx context.Context, res *core.Resolution) (src core.MediaSource, resultErr error) {
 	r := res.Release
 	observationData := res.NZB
@@ -192,25 +216,7 @@ func (a *App) openVaultResolution(ctx context.Context, res *core.Resolution) (sr
 			}
 		}
 	}
-	copyRec := *rec
-	doc := *rec.NZB
-	if t := r.Target; t != nil {
-		doc.Meta = maps.Clone(doc.Meta)
-		if doc.Meta == nil {
-			doc.Meta = map[string][]string{}
-		}
-		if t.Episode > 0 {
-			h := nzb.EpisodeHint{Season: t.Season, Episode: t.Episode, Absolute: t.AbsoluteEpisode, SingleOK: !r.Info.FullSeason}
-			for _, v := range t.Aliases {
-				h.Aliases = append(h.Aliases, [2]int{v.Season, v.Episode})
-			}
-			doc.Meta[nzb.MetaEpisode] = []string{h.String()}
-		} else if len(t.MovieTitles)+len(t.WantedLanguages) > 0 {
-			h := nzb.MovieHint{Titles: t.MovieTitles, Year: t.MovieYear, WantedLanguages: t.WantedLanguages, OriginalLanguage: t.OriginalLanguage}
-			doc.Meta[nzb.MetaMovie] = []string{h.String()}
-		}
-	}
-	copyRec.NZB = &doc
+	copyRec := wantedRecord(rec, r.Target, !r.Info.FullSeason)
 	var target []byte
 	if len(res.NZB) == 0 && r.UsenetEpisodePack() && r.Target != nil && r.Target.Episode > 0 {
 		// A record-only resume has no resolver payload. Recreate the same
@@ -235,7 +241,7 @@ func (a *App) openVaultResolution(ctx context.Context, res *core.Resolution) (sr
 		observationData = target
 	}
 	a.streamScopes.note(key, a.fetcher)
-	src, err = a.engine.OpenRecordAlias(ctx, r.ID, vaultStreamPrefix+string(key), &copyRec, target)
+	src, err = a.engine.OpenRecordAlias(ctx, r.ID, vaultStreamPrefix+string(key), copyRec, target)
 	if errors.Is(err, stream.ErrInvalidNZB) && len(target) > 0 {
 		return fallback()
 	}

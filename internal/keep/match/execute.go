@@ -19,7 +19,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/vault"
 )
 
-func (p *pass) execute(ctx context.Context, j keep.Job, t *core.Title, d decision, now time.Time) runner.Result {
+func (p *pass) execute(ctx, long context.Context, j keep.Job, t *core.Title, profile string, d decision, now time.Time) runner.Result {
 	own, err := p.Store.TitleDispatches(ctx, j.KeepID, j.TitleKey)
 	if err != nil {
 		return runner.Result{Err: err}
@@ -46,9 +46,13 @@ func (p *pass) execute(ctx context.Context, j keep.Job, t *core.Title, d decisio
 	if err != nil {
 		return runner.Result{Err: err}
 	}
-	w := walk{stopped: stopped, open: open, rooms: rooms, released: t.Released, learned: map[int]time.Time{}}
+	w := walk{stopped: stopped, open: open, rooms: rooms, released: t.Released, profile: profile, learned: map[int]time.Time{}}
 	for {
-		r, on := p.try(ctx, j, t, d, &w, now)
+		r, on := p.try(ctx, long, j, t, d, &w, now)
+		if !on && r.Verdict == runner.AddsOff && w.off == nil && p.nzbs() {
+			// No account takes a torrent. An NZB needs none.
+			w.off, on = &r, true
+		}
 		if !on {
 			if !w.rooms.none.IsZero() && r.WaitAccountFP == "" { // it still waits for a full account
 				p.nameFull(&r, &w)
@@ -72,14 +76,17 @@ var errPassedOver = errors.New("keep: every account that could take the release 
 
 // walk is what one step learns on its way down the candidates.
 type walk struct {
+	profile  string
 	stopped  map[keep.OpenContent]bool // other titles' adds stopped at their file selection
 	open     map[string][]string       // torrents with an open add and its accounts, stopped ones aside
 	rooms    rooms
 	learned  map[int]time.Time // the candidates that cannot be taken now, and when again if that is known
-	passed   *core.Release     // the first among them that an account may take later
+	passed   *core.Release     // the first torrent among them that an account may take later
 	why      error             // what keeps it from being taken now
 	again    time.Time         // when one of them may be tried again
 	left     error             // an account that might take one cannot be read
+	off      *runner.Result    // no account takes adds: only NZBs are left
+	nzbs     time.Time         // until when no NZB at all is tried
 	released time.Time         // the title
 }
 
@@ -90,7 +97,7 @@ type walk struct {
 // (nothing is noted, the title may take it once that has ended), and one
 // whose refusal the job's history has no room for, which would be asked for
 // again every time.
-func (p *pass) try(ctx context.Context, j keep.Job, t *core.Title, d decision, w *walk, now time.Time) (r runner.Result, on bool) {
+func (p *pass) try(ctx, long context.Context, j keep.Job, t *core.Title, d decision, w *walk, now time.Time) (r runner.Result, on bool) {
 	r = d.result
 	r.Attempts = slices.Clone(r.Attempts)
 	var held time.Time // the earliest a release passed over may be tried again
@@ -98,25 +105,50 @@ func (p *pass) try(ctx context.Context, j keep.Job, t *core.Title, d decision, w
 		r.Verdict, r.Err, r.Found, r.SelectionStop, r.StopUntil = runner.Unverified, nil, "", keep.StopHeld, held
 		return r
 	}
-	all, eligible := p.choices(j, d.candidates, w, now)
+	if w.nzbs.IsZero() && p.nzbs() && p.Usenet.Playing() {
+		w.nzbs = now.Add(playAgain)
+	}
+	all, nzbs, eligible := p.choices(j, d.candidates, w, now)
 	i, again := next(all)
+	r.Goes = nzbs // the ten adds end what torrents can do
+	if len(d.candidates) == 0 && j.Reason == keep.ReasonPicked {
+		// Never reached (Resume.afterSearch): a pick without its row waits.
+		r.Verdict = runner.Retry
+		return r, false
+	}
 	unread := func(err error) runner.Result {
 		r.Verdict, r.Err, r.Found = runner.AccountUnreadable, err, ""
 		return r
 	}
-	var waiting *core.Release // the first that may be taken later
+	var waiting *core.Release // the first torrent that may be taken later
 	if i < 0 {
 		for at, c := range all {
 			if c.until.IsZero() {
 				continue
+			} else if d.candidates[at].Protocol != core.ProtocolUsenet {
+				if waiting == nil {
+					waiting = &d.candidates[at]
+				}
+				if _, known := w.learned[at]; !known {
+					held = sooner(held, c.until)
+				}
+				continue
 			}
-			if waiting == nil {
-				waiting = &d.candidates[at]
+			// An NZB is waited for. What the accounts wait for has its own
+			// rhythm, and is not looked at later than by that.
+			if w.left != nil {
+				again = sooner(again, now.Add(time.Hour))
 			}
-			if _, known := w.learned[at]; !known {
-				held = sooner(held, c.until)
+			if w.off != nil {
+				again = sooner(again, now.Add(keep.HeldFor))
 			}
+			r.Verdict, r.Found, r.FoundContent, r.ResumeRelease = runner.Retry, d.candidates[at].ID, "", ""
+			r.Err = &core.SourceCooldownError{Until: again, Cause: core.ErrSourceUnavailable}
+			return r, false
 		}
+	}
+	if i < 0 && w.off != nil {
+		return *w.off, false
 	}
 	if i < 0 && w.left != nil && j.Adds < keep.MaxAdds {
 		return unread(w.left), false
@@ -143,7 +175,10 @@ func (p *pass) try(ctx context.Context, j keep.Job, t *core.Title, d decision, w
 	}
 	rel := d.candidates[i]
 	w.learned[i] = time.Time{} // unless this ends the step
-	rel.InfoHash = rel.TorrentInfoHash()
+	usenet := rel.Protocol == core.ProtocolUsenet
+	if !usenet {
+		rel.InfoHash = rel.TorrentInfoHash()
+	}
 	if r.Search != nil {
 		chosen := *r.Search
 		chosen.Name, chosen.Size = rel.Name, rel.Size
@@ -155,6 +190,10 @@ func (p *pass) try(ctx context.Context, j keep.Job, t *core.Title, d decision, w
 	refusal := keep.Attempt{ReleaseID: rel.ID, Outcome: "refused", Content: rel.InfoHash}
 	if i != 0 {
 		r.ResumeRelease = Resume{Version: 1, Source: rel.IndexerID, Release: rel.ID}.encode()
+	}
+	if usenet {
+		delete(w.learned, i)
+		return p.tryNZB(long, j, t, rel, r, w, all[i].state == unproven)
 	}
 	r.Verdict, r.FoundContent = runner.AddsOff, rel.InfoHash
 	// A disabled, missing or full provider, or a refusal of this release on
@@ -241,7 +280,10 @@ func (p *pass) try(ctx context.Context, j keep.Job, t *core.Title, d decision, w
 				continue
 			}
 			r.Verdict, r.Err, r.Found = runner.Retry, &core.SourceCooldownError{Until: until, Cause: core.ErrDownloadLimit}, rel.ID
-			p.nameFull(&r, w)
+			if p.nameFull(&r, w); nzbs {
+				w.off = &r
+				return r, true
+			}
 			return r, false
 		}
 		if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) < core.DebridProviderTimeout {

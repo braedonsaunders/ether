@@ -75,6 +75,9 @@ type Result struct {
 	Coverage string
 	// Release drops temporary local resources after commit, rollback or cancellation.
 	Release func()
+	// Goes: the job does not end with its adds, there are NZBs. Full: it ends,
+	// its history cannot take what became of the release.
+	Goes, Full bool
 	// Found names the eligible release execution selected whose add did
 	// not put it on an account, FoundContent its info hash. Settlement
 	// records it unless spent.
@@ -209,14 +212,14 @@ func Continuation(r Result) func(keep.Job, keep.Settled, time.Time) (keep.Job, e
 				}
 				r.Err = &core.SourceCooldownError{Until: at, Cause: core.ErrDownloadLimit}
 				switch {
-				case s.Full && r.NoRoom.IsZero():
-					until = now // another account may take it now
-				case !s.Full && j.Adds >= keep.MaxAdds:
+				case s.Full && (r.Goes || r.NoRoom.IsZero()):
+					until = now // another account may take it now, or an NZB
+				case !s.Full && !r.Goes && j.Adds >= keep.MaxAdds:
 					r.Verdict = Exhausted // it was charged, before keep/46
 				}
 				break
 			}
-			if a == keep.DispatchClose && r.Settle != nil && !r.NoRoom.IsZero() && j.Kind != keep.JobSeason && j.CountsAnew() {
+			if a == keep.DispatchClose && r.Settle != nil && !r.NoRoom.IsZero() && j.Kind != keep.JobSeason && !r.Goes && j.CountsAnew() {
 				// The last of its adds, and a full account was not asked. The title
 				// waits for that from here on: there may be room before the next step.
 				until, r.Anew = r.NoRoom, true
@@ -259,7 +262,7 @@ func resolve(j keep.Job, e event) keep.Job {
 		if e.action == finish && (r.Verdict == NoRelease || r.Verdict == Exhausted && j.Adds < keep.MaxAdds) {
 			j.RefuseFed(e.now) // the step went through all of the offer
 		}
-		if j.Adds < keep.MaxAdds || e.full {
+		if j.Adds < keep.MaxAdds || r.Goes || e.full {
 			if j.WaitOn(); r.Anew {
 				j.CountAnew()
 			}
@@ -312,7 +315,7 @@ func resolve(j keep.Job, e event) keep.Job {
 		j.WaitUntil, j.Park = keep.Passive, keep.ParkEvidence
 	case Exhausted:
 		j.Outcome = keep.JobExhausted
-		if j.Adds >= keep.MaxAdds {
+		if r.Full || j.Adds >= keep.MaxAdds && !r.Goes {
 			j.Status = keep.JobFailed
 		} else {
 			j.WaitUntil = e.now.Add(24 * time.Hour)
@@ -370,6 +373,10 @@ func resolve(j keep.Job, e event) keep.Job {
 			j.RetryAt = time.Time{}
 			j.WaitUntil = e.now.Add(keep.Backoff(e.now.Sub(since), e.jitter))
 		}
+	}
+	if !picked && j.Status == keep.JobParked && j.Outcome == keep.JobWaiting && j.Reason == "" && r.WaitAccountFP == "" && keep.NZBsTried(j.Attempts) >= keep.NZBFlag {
+		// The title asks for its owner, and the job goes on as it would.
+		j.Outcome = keep.JobExhausted
 	}
 	if (picked || repairs) && (r.Verdict == Refused || r.Verdict == Exhausted || r.Verdict == NoRelease || r.Verdict != Matched && pickSpent(j)) {
 		// A pick that cannot be had ends: refused, spent (a charged

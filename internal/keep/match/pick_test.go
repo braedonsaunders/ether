@@ -18,6 +18,9 @@ import (
 // identity (source, release, normalized hash, file target as stored).
 func pickOf(r core.Release) Resume {
 	p := Resume{Version: 1, Source: r.IndexerID, Release: r.ID, Content: r.TorrentInfoHash(), Name: r.Name, Size: r.Size}
+	if r.Protocol == core.ProtocolUsenet {
+		p.Protocol = keep.UsenetProtocol
+	}
 	if r.Target != nil {
 		b, _ := json.Marshal(r.Target)
 		p.Target = string(b)

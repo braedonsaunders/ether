@@ -450,6 +450,11 @@ func TestExhausted(t *testing.T) {
 		if j.Outcome != keep.JobExhausted || adds == keep.MaxAdds && j.Status != keep.JobFailed || adds < keep.MaxAdds && (j.Status != keep.JobParked || !j.WaitUntil.Equal(now.Add(24*time.Hour))) {
 			t.Error(adds, j)
 		}
+		// NZBs take no add: with them the job goes on after its last.
+		j = resolve(keep.Job{Adds: adds}, event{now: now, result: Result{Verdict: Exhausted, Goes: true}})
+		if j.Outcome != keep.JobExhausted || j.Status != keep.JobParked || !j.WaitUntil.Equal(now.Add(24*time.Hour)) {
+			t.Error(adds, j)
+		}
 	}
 }
 
@@ -460,6 +465,29 @@ func TestDownloadStreak(t *testing.T) {
 		got := resolve(j, event{now: now, result: Result{Verdict: Downloading}})
 		if got.WaitingSince != j.WaitingSince || got.WaitUntil.Sub(now) != max(keep.DownloadRecheck, keep.Backoff(elapsed, 0)) {
 			t.Fatal(elapsed, got)
+		}
+	}
+}
+
+// After ten NZBs in vain the title asks for its owner, unless the job waits for
+// a reason of its own: a stored reason and outcome always belong together.
+func TestNZBFlagKeepsReasons(t *testing.T) {
+	now := time.Unix(2000000000, 0)
+	var tried []keep.Attempt
+	for i := range keep.NZBFlag {
+		tried = append(tried, keep.Attempt{ReleaseID: fmt.Sprint(i), Outcome: keep.NZBIncomplete})
+	}
+	for _, tc := range []struct {
+		result  Result
+		outcome keep.JobOutcome
+		reason  string
+	}{
+		{Result{Verdict: Refused}, keep.JobExhausted, ""},
+		{Result{Verdict: Retry, Err: core.ErrWaitingForSlot}, keep.JobWaiting, keep.ReasonWaitingForSlot},
+		{Result{Verdict: AccountUnreadable}, keep.JobWaiting, keep.ReasonAccountUnreadable},
+	} {
+		if j := resolve(keep.Job{Attempts: tried}, event{now: now, result: tc.result}); j.Outcome != tc.outcome || j.Reason != tc.reason || j.Status != keep.JobParked {
+			t.Errorf("%v: %+v", tc.result.Verdict, j)
 		}
 	}
 }
@@ -500,6 +528,7 @@ func TestTransitionFed(t *testing.T) {
 		"a reading saw its add end": {e: event{action: settle, result: Result{Verdict: Retry}}, want: over},
 		"the tenth, too":            {e: event{action: settle, result: Result{Verdict: Retry}}, adds: keep.MaxAdds, want: on},
 		"nothing after the tenth":   {e: event{action: finish, result: Result{Verdict: Retry}}, adds: keep.MaxAdds, want: ends},
+		"but its search can have it": {e: event{action: finish, result: Result{Verdict: Exhausted, Goes: true}}, adds: keep.MaxAdds, want: over},
 		"a restart":                 {e: event{action: restart}, want: on},
 	} {
 		j := keep.Job{ID: 1, KeepID: 2, TitleKey: core.MovieKey(1), Kind: keep.JobAdd, Status: keep.JobRunning, Outcome: keep.JobNoRelease, OwnerNode: "a", LeaseUntil: now.Add(time.Minute), ResumeRelease: record}

@@ -12,7 +12,6 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/debrid"
 	"github.com/braedonsaunders/ether/internal/keep"
-	"github.com/braedonsaunders/ether/internal/keep/runner"
 )
 
 // household has several accounts, each of which answers an add as it is said to.
@@ -683,44 +682,6 @@ func TestFullAccountIsForgotten(t *testing.T) {
 
 func dbErr(_ sql.Result, err error) error { return err }
 
-// turn runs one step of j and stores it as the runner does.
-func turn(t *testing.T, s Sources, j keep.Job) (keep.Job, runner.Result) {
-	t.Helper()
-	ctx := t.Context()
-	j = leaseJob(t, s, j)
-	r := s.NewPass().Run(ctx, j)
-	if r.Release != nil {
-		defer r.Release()
-	}
-	if r.Settle != nil {
-		must(s.Store.SettleDispatch(ctx, keep.Settler{Node: j.OwnerNode, Owner: j}, *r.Settle, runner.Continuation(r)))
-		return must(s.Store.Job(ctx, j.ID)), r
-	}
-	return must(s.Store.Advance(ctx, j, j.OwnerNode, 0, func(tx *keep.Store, j keep.Job, now time.Time, _ bool) (keep.Job, error) {
-		next, err := runner.Continuation(r)(j, keep.Settled{Current: true, Decision: keep.DispatchDecision{Action: keep.DispatchRelease}}, now)
-		if err == nil {
-			err = tx.RecordStep(ctx, j, next, r.Search, now)
-		}
-		if err == nil && r.Publish != nil {
-			err = r.Publish(ctx, tx, j)
-		}
-		return next, err
-	})), r
-}
-
-// follow takes turns until j ends or waits.
-func follow(t *testing.T, s Sources, j keep.Job) keep.Job {
-	t.Helper()
-	for range 40 {
-		j, _ = turn(t, s, j)
-		if now := must(s.Store.DatabaseTime(t.Context())); j.Status != keep.JobParked || j.WaitUntil.After(now) || j.RetryAt.After(now) {
-			return j
-		}
-	}
-	t.Fatalf("no end: %+v", j)
-	return j
-}
-
 // The season's turn with real jobs: the pack goes to the second account when the
 // first is full, with one search. When both are, one job finds it out for the
 // household, and no other is made until the first of them has room.
@@ -749,10 +710,4 @@ func TestSeasonTurnFullAccounts(t *testing.T) {
 			t.Errorf("then sent %v, %d searches", h.sent, w.searches)
 		}
 	}
-}
-
-// bound is the release the title of j is bound to.
-func bound(t *testing.T, s Sources, j keep.Job) string {
-	t.Helper()
-	return must(s.Store.Bindings(t.Context(), j.KeepID))[0].ReleaseID
 }

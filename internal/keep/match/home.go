@@ -280,7 +280,7 @@ func (p *pass) follow(ctx context.Context, j keep.Job) runner.Result {
 // person found, then takes a copy that Ether's library knows and an account has.
 // Without either, r is what becomes of the job: it follows an add or a download,
 // or waits for the film.
-func (p *pass) wait(ctx, step context.Context, j keep.Job, t *core.Title, profile string, prior Resume, l look, now time.Time) (d decision, r runner.Result, found bool) {
+func (p *pass) wait(ctx, step, long context.Context, j keep.Job, t *core.Title, profile string, prior Resume, l look, now time.Time) (d decision, r runner.Result, found bool) {
 	try := func(search searcher, prior Resume) (over bool) {
 		d = p.match(ctx, search, t, profile, prior, false, now)
 		d.result.Search = nil // nobody was asked
@@ -303,7 +303,7 @@ func (p *pass) wait(ctx, step context.Context, j keep.Job, t *core.Title, profil
 			return d, r, found
 		}
 		if p.Add != nil && len(d.candidates) > 0 {
-			r = p.execute(step, j, t, d, now)
+			r = p.execute(step, long, j, t, profile, d, now)
 			if r.Settle != nil || r.Err != nil || r.Verdict != runner.NoRelease && r.Verdict != runner.Exhausted {
 				return d, r, false
 			}

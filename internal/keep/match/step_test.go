@@ -253,52 +253,6 @@ func TestIdentityAndBudget(t *testing.T) {
 	}
 }
 
-func TestUsenetMember(t *testing.T) {
-	s, j := fixture(t)
-	ctx := t.Context()
-	const raw = `<nzb><file subject="Signal.S01E02.mkv" poster="A"><groups><group>test</group></groups><segments><segment bytes="512" number="1">aa@a</segment></segments></file></nzb>`
-	k := must(s.Vault.Put(ctx, vault.PutRequest{Release: core.Release{ID: "parent", IndexerID: "idx"}, NZB: []byte(raw)}))
-	check(t, s.Vault.SetLayout(ctx, k, vault.Layout{Members: []vault.Member{{Name: member, Size: 1 << 30, Season: 1, Episode: 2}}}))
-	check(t, s.Vault.MarkHealth(ctx, k, vault.HealthOK))
-	s.UsenetFingerprint = "server"
-	s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
-		r := pack
-		r.Protocol = ""
-		r.InfoHash = ""
-		return []core.Release{r}, nil
-	}
-	now := must(s.Store.DatabaseTime(ctx))
-	for _, tc := range []struct {
-		health vault.Health
-		age    time.Duration
-		want   runner.Verdict
-	}{
-		{vault.HealthUnknown, time.Minute, runner.Unverified}, {vault.HealthOK, time.Hour, runner.Unverified}, {vault.HealthDead, time.Minute, runner.Unverified}, {vault.HealthOK, time.Minute, runner.Matched},
-		// The same result must park after an earlier successful binding.
-		{vault.HealthOK, time.Hour, runner.Unverified},
-	} {
-		s.MemberHealth = func(_ context.Context, key vault.Key, m vault.Member) (vault.Health, time.Time) {
-			if key != k || m.Name != member {
-				t.Fatal("wrong member")
-			}
-			return tc.health, now.Add(-tc.age)
-		}
-		r := s.NewPass().Run(ctx, j)
-		if r.Verdict != tc.want {
-			t.Fatal(tc, r)
-		}
-		if r.Verdict == runner.Matched {
-			defer r.Release()
-			check(t, r.Publish(ctx, s.Store, j))
-			b := must(s.Store.Bindings(ctx, j.KeepID))[0]
-			h := must(s.Store.Hold(ctx, b.HoldID))
-			if h.ContentKey != string(k) || !strings.HasPrefix(h.ContentKey, "nzb:") || h.Protocol != "usenet" {
-				t.Fatal(h)
-			}
-		}
-	}
-}
-
 func TestVaultEvictionAndRecovery(t *testing.T) {
 	ctx := t.Context()
 	s, j := fixture(t)

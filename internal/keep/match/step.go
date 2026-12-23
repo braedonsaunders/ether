@@ -26,9 +26,10 @@ import (
 
 // Sources supplies the catalogue, resolver.SearchForKeep and debrid.KeepInventories.
 // Always supply RemovalStarted. With Add, supply the installation ID, Claim
-// and Download from the inverse of the server's cached-only setting.
-// MemberHealth reads existing evidence for one exact member, never samples articles.
+// and Download from the inverse of the server's cached-only setting. Without
+// Usenet nothing of an NZB is looked at, downloaded or checked.
 type Sources struct {
+	Usenet          *Usenet
 	ResumeSelection func(context.Context, string, debrid.KeepResume) error
 	Add             func(context.Context, string, debrid.KeepAdd) (debrid.KeepReceipt, error)
 	Claim           func(context.Context, string, string, string, string, string) (debrid.KeepClaim, bool, error)
@@ -50,11 +51,9 @@ type Sources struct {
 	Offered func(ctx context.Context, t *core.Title, profile string, rel core.Release) ([]core.Release, error)
 	// Bars reports whether a block or a pin of the title keeps a torrent from it
 	// now: resolver.KeepBars. It must not wait: it is asked under Keep's locks.
-	Bars              func(title core.RatingKey, rel core.Release) bool
-	WithinLimits      func(t *core.Title, profile string, rel core.Release) (bool, error) // resolver.KeepWithinLimits; nil allows every release
-	Inventories       func(context.Context) []debrid.KeepInventory
-	UsenetFingerprint string
-	MemberHealth      func(context.Context, vault.Key, vault.Member) (vault.Health, time.Time)
+	Bars         func(title core.RatingKey, rel core.Release) bool
+	WithinLimits func(t *core.Title, profile string, rel core.Release) (bool, error) // resolver.KeepWithinLimits; nil allows every release
+	Inventories  func(context.Context) []debrid.KeepInventory
 	// An episode's job looks at the torrents its show's kept episodes hold
 	// before it searches (fromHeld): RankHeld is resolver.RankHeldForKeep, and
 	// Episodes reads a show's episode keys from the catalogue alone. Without
@@ -143,33 +142,33 @@ type pass struct {
 // Resume carries source identity across a wait. Next advances through the
 // ordered detail probes when a large account needs multiple bounded reads.
 // A picked job's record, a season's and a repair's also carries the rest of its keep.Pick
-// (content, target, name, size, private, season) under the same JSON names;
-// automatic records leave them empty.
+// (protocol, content, target, name, size, private, season) under the same JSON
+// names; automatic records leave them empty.
 type Resume struct {
-	Version int    `json:"v"`
-	Source  string `json:"source"`
-	Release string `json:"release"`
-	Content string `json:"content,omitempty"`
-	Target  string `json:"target,omitempty"`
-	Name    string `json:"name,omitempty"`
-	Size    int64  `json:"size,omitempty"`
-	Private bool   `json:"private,omitempty"`
-	Episode string `json:"episode,omitempty"` // of a pick (keep.Pick)
-	Season  bool   `json:"season,omitempty"`
+	Version  int    `json:"v"`
+	Protocol string `json:"protocol,omitempty"`
+	Source   string `json:"source"`
+	Release  string `json:"release"`
+	Content  string `json:"content,omitempty"`
+	Target   string `json:"target,omitempty"`
+	Name     string `json:"name,omitempty"`
+	Size     int64  `json:"size,omitempty"`
+	Private  bool   `json:"private,omitempty"`
+	Episode  string `json:"episode,omitempty"` // of a pick (keep.Pick)
+	Season   bool   `json:"season,omitempty"`
 	// What the source of an offered release says beside its name (keep.Pick).
 	Language string `json:"language,omitempty"`
 	Audio    string `json:"audio,omitempty"`
 	Posted   int64  `json:"posted,omitempty"`
 	// Of a release that is put back (keep.Pick).
-	By         keep.BoundBy `json:"by,omitempty"`
-	FileSize   int64        `json:"file_size,omitempty"`
-	Account    string       `json:"account,omitempty"`
-	Next       int          `json:"next,omitempty"`
-	Offset     int          `json:"offset,omitempty"`
-	Prefix     string       `json:"prefix,omitempty"`
-	Pending    bool         `json:"pending,omitempty"`
-	Uncertain  bool         `json:"uncertain,omitempty"`
-	Unverified bool         `json:"unverified,omitempty"`
+	By        keep.BoundBy `json:"by,omitempty"`
+	FileSize  int64        `json:"file_size,omitempty"`
+	Account   string       `json:"account,omitempty"`
+	Next      int          `json:"next,omitempty"`
+	Offset    int          `json:"offset,omitempty"`
+	Prefix    string       `json:"prefix,omitempty"`
+	Pending   bool         `json:"pending,omitempty"`
+	Uncertain bool         `json:"uncertain,omitempty"`
 	// ShareWaits counts consecutive passes that waited for a spent Keep
 	// share; a complete search resets it.
 	ShareWaits int `json:"share_waits,omitempty"`
@@ -252,12 +251,15 @@ func (p *pass) Run(ctx context.Context, j keep.Job) (out runner.Result) {
 		if sawPrivate {
 			out.PickPrivate = true
 		}
+		if _, fed := j.Fed(); fed && p.nzbs() {
+			out.Goes = true // what the feeds brought has none, but its search can
+		}
 	}()
 	// Reads carry the read-only mark. AcquireForKeep supplies its own lane.
 	reads := func(ctx context.Context) context.Context {
 		return core.WithIndexerPurpose(core.WithKeptBackground(ctx), core.IndexerPurposeKeep)
 	}
-	parent := ctx
+	parent, long := ctx, reads(ctx)
 	stepCtx, stop := context.WithTimeout(parent, stepTime)
 	defer func() { stop() }() // after the check of stepCtx below
 	ctx = reads(stepCtx)
@@ -408,9 +410,6 @@ func (p *pass) Run(ctx context.Context, j keep.Job) (out runner.Result) {
 	if _, fed := j.Fed(); !ok && p.own == nil && !fed {
 		d, ok = p.results[key]
 	}
-	if ok && d.hold.Protocol == core.ProtocolUsenet && len(d.routes) > 0 && now.Sub(d.hold.VerifiedAt) >= memberFreshness {
-		ok = false
-	}
 	if !ok {
 		t, untitled := p.title(ctx, j.TitleKey)
 		if t == nil {
@@ -435,7 +434,7 @@ func (p *pass) Run(ctx context.Context, j keep.Job) (out runner.Result) {
 		found := false
 		if l.waits {
 			var waits runner.Result
-			if d, waits, found = p.wait(ctx, stepCtx, j, t, k.Profile, prior, l, now); !found {
+			if d, waits, found = p.wait(ctx, stepCtx, long, j, t, k.Profile, prior, l, now); !found {
 				return waits
 			}
 		} else if !exact && !sending { // a season's job takes its own torrent alone
@@ -475,18 +474,12 @@ func (p *pass) Run(ctx context.Context, j keep.Job) (out runner.Result) {
 		d.uncached = d.uncached || !l.film.Home                  // it depends on who asked
 		d.uncached = d.uncached || p.lost != (Resume{})          // it depends on the title's loss
 		if p.Add != nil && d.result.Verdict == runner.AwaitingAdd {
-			return p.execute(stepCtx, j, t, d, now)
+			return p.execute(stepCtx, long, j, t, k.Profile, d, now)
 		}
 		// Cache decisions, never raw search responses, account links or payloads.
-		// A torrent is confirmed for each job: its item may be gone by the next.
-		held := len(d.routes) > 0 && d.hold.Protocol == core.ProtocolTorrent
-		if !held && d.candidates == nil && len(p.results) < 512 && d.result.Err == nil && !d.capped && !d.uncached {
-			cost := len(key.profile) + len(key.choice) + len(d.result.ResumeRelease) + len(d.hold.Name) + len(d.hold.ReleaseID)
-			for _, r := range d.routes {
-				for _, path := range r.Selection.Paths {
-					cost += len(path) + 16
-				}
-			}
+		// A copy is confirmed for each job: its item may be gone by the next.
+		if len(d.routes) == 0 && d.candidates == nil && len(p.results) < 512 && d.result.Err == nil && !d.capped && !d.uncached {
+			cost := len(key.profile) + len(key.choice) + len(d.result.ResumeRelease)
 			for _, a := range d.result.Attempts {
 				cost += len(a.ReleaseID) + len(a.Content) + 64
 			}
@@ -514,19 +507,17 @@ func (p *pass) Run(ctx context.Context, j keep.Job) (out runner.Result) {
 			}
 			return runner.Result{Err: vault.ErrPayloadMissing, ResumeRelease: resume}
 		}
-		if d.hold.Protocol == core.ProtocolTorrent {
-			r.Settle, r.Err = p.adopt(ctx, j, &d)
-			if selecting != nil && errors.Is(r.Err, keep.ErrTitleAddOpen) {
-				r.Release()
-				return p.resume(stepCtx, j, *selecting, k.Profile) // it found only the add's own item
-			}
-			if r.Err != nil {
-				r.Verdict = runner.Retry
-				return r
-			}
-			if r.Settle != nil {
-				return r
-			}
+		r.Settle, r.Err = p.adopt(ctx, j, &d)
+		if selecting != nil && errors.Is(r.Err, keep.ErrTitleAddOpen) {
+			r.Release()
+			return p.resume(stepCtx, j, *selecting, k.Profile) // it found only the add's own item
+		}
+		if r.Err != nil {
+			r.Verdict = runner.Retry
+			return r
+		}
+		if r.Settle != nil {
+			return r
 		}
 		check := p.publicationCheck(d)
 		r.Publish = func(ctx context.Context, tx *keep.Store, j keep.Job) error {
@@ -589,12 +580,7 @@ func (p *pass) title(ctx context.Context, key core.RatingKey) (*core.Title, runn
 }
 
 func (p *pass) verified(ctx context.Context, d *decision) bool {
-	key := vault.Key(d.hold.VaultKey)
-	if d.hold.Protocol == core.ProtocolTorrent {
-		return d.binding.Verify(ctx, p.Vault, key) && p.privacyHolds(ctx, *d)
-	}
-	rec, err := p.Vault.Get(ctx, key)
-	return err == nil && rec != nil && rec.Key == key
+	return d.binding.Verify(ctx, p.Vault, vault.Key(d.hold.VaultKey)) && p.privacyHolds(ctx, *d)
 }
 
 // publicationCheck is the decision's, and for a season's job and a repair also
@@ -622,7 +608,7 @@ func (p *pass) barred(key core.RatingKey, record string) bool {
 
 func (d decision) publicationCheck(accounts []debrid.KeepInventory) func() error {
 	return func() error {
-		if !current(accounts) || d.hold.Protocol == core.ProtocolTorrent && !d.private && core.PrivateHashSeen(d.hold.ContentKey) {
+		if !current(accounts) || !d.private && core.PrivateHashSeen(d.hold.ContentKey) {
 			return keep.ErrStale
 		}
 		return nil
@@ -747,9 +733,10 @@ func (p *pass) match(ctx context.Context, search searcher, t *core.Title, profil
 		// Every exit says whether the release is private now (Run, resolve).
 		defer func() { d.result.PickPrivate = prior.Private }()
 	}
+	usenet := p.nzbs()
 	rows = slices.DeleteFunc(slices.Clone(rows), func(r core.Release) bool {
-		// Private torrents match as Play would use them; Usenet is unchanged.
-		return r.ID == "" || r.Protocol == core.ProtocolUsenet && r.Private || r.Protocol != core.ProtocolTorrent && r.Protocol != core.ProtocolUsenet
+		// Private releases match as Play would use them.
+		return r.ID == "" || r.Protocol != core.ProtocolTorrent && !(usenet && r.Protocol == core.ProtocolUsenet)
 	})
 	if one {
 		if d, decided := prior.afterSearch(len(rows) != 0, searchErr, shareWait, capped); decided {
@@ -771,9 +758,12 @@ func (p *pass) match(ctx context.Context, search searcher, t *core.Title, profil
 	}
 	var attempts []keep.Attempt
 	var issue error
-	var pending, missing, unverified bool
+	var pending, missing bool
 	ctx = debrid.WithKeepRequests(ctx, maxDetails)
 	budget := probes{prefix: sha256.New()}
+	// No account holds an NZB: those have their turn in the walk (try).
+	all := rows
+	rows = slices.DeleteFunc(slices.Clone(rows), func(r core.Release) bool { return r.Protocol != core.ProtocolTorrent })
 	// A cursor is a performance hint, never authority to reuse a match.
 	// Reject it if the ordered candidates or account items have changed.
 	start := 0
@@ -783,7 +773,6 @@ func (p *pass) match(ctx context.Context, search searcher, t *core.Title, profil
 		budget.want = prior.Prefix
 		pending = prior.Pending
 		missing = prior.Uncertain
-		unverified = prior.Unverified
 	}
 	reset := func() decision {
 		// Only a complete search can invalidate a previous cursor.
@@ -807,7 +796,7 @@ func (p *pass) match(ctx context.Context, search searcher, t *core.Title, profil
 	}
 	ready := false
 	for i, r := range rows {
-		if r.Protocol == core.ProtocolTorrent && !ready {
+		if !ready {
 			err := p.load(ctx, now)
 			torrents := hashes(rows)
 			if err == nil {
@@ -856,29 +845,15 @@ func (p *pass) match(ctx context.Context, search searcher, t *core.Title, profil
 		if ctx.Err() != nil {
 			return decision{result: runner.Result{Err: ctx.Err()}}
 		}
-		var d decision
-		var outcome string
-		var err error
-		content := ""
-		switch r.Protocol {
-		case core.ProtocolTorrent:
-			content = r.TorrentInfoHash()
-			d, outcome, err = p.torrent(ctx, t, r, &budget, now)
-		case core.ProtocolUsenet:
-			d, outcome, err = p.usenet(ctx, t, r, now)
-		default:
-			continue
-		}
+		d, outcome, err := p.torrent(ctx, t, r, &budget, now)
 		if outcome == "matched" {
 			return matched(d, r)
 		}
-		attempts = append(attempts, keep.Attempt{ReleaseID: r.ID, Outcome: outcome, Content: content})
+		attempts = append(attempts, keep.Attempt{ReleaseID: r.ID, Outcome: outcome, Content: r.TorrentInfoHash()})
 		if outcome == "pending" {
 			pending = true
 		}
-		if outcome == "health-unverified" || r.Protocol == core.ProtocolUsenet && outcome == "missing" {
-			unverified = true
-		} else if outcome == "missing" {
+		if outcome == "missing" {
 			missing = true
 		}
 		if err != nil {
@@ -916,7 +891,6 @@ func (p *pass) match(ctx context.Context, search searcher, t *core.Title, profil
 	}
 	if budget.exhausted {
 		best.Pending = pending
-		best.Unverified = unverified
 		best.Uncertain = missing
 	}
 	if budget.exhausted || prior.Prefix != "" {
@@ -929,13 +903,10 @@ func (p *pass) match(ctx context.Context, search searcher, t *core.Title, profil
 		result.Verdict = runner.Downloading
 	case missing:
 		result.Verdict = runner.Retry
-	case unverified:
-		result.Verdict = runner.Unverified
-		result.ResumeRelease = best.encode()
 	default:
 		result.Verdict = runner.AwaitingAdd
 		if p.Add != nil {
-			d.candidates = rows
+			d.candidates = all
 		}
 		result.ResumeRelease = best.encode()
 	}
@@ -1387,7 +1358,7 @@ func (p *pass) describe(ctx context.Context, d *decision, r core.Release, files 
 
 // pick is r's pick identity without its probe cursor or share waits.
 func (r Resume) pick() Resume {
-	return Resume{Version: r.Version, Source: r.Source, Release: r.Release, Content: r.Content, Target: r.Target, Name: r.Name, Size: r.Size, Private: r.Private, Episode: r.Episode, Season: r.Season, Language: r.Language, Audio: r.Audio, Posted: r.Posted, By: r.By, FileSize: r.FileSize, Account: r.Account}
+	return Resume{Version: r.Version, Protocol: r.Protocol, Source: r.Source, Release: r.Release, Content: r.Content, Target: r.Target, Name: r.Name, Size: r.Size, Private: r.Private, Episode: r.Episode, Season: r.Season, Language: r.Language, Audio: r.Audio, Posted: r.Posted, By: r.By, FileSize: r.FileSize, Account: r.Account}
 }
 
 // exact keeps the rows of the picked release (picks) and makes each one the
@@ -1514,9 +1485,10 @@ func (p *pass) boundKey(ctx context.Context, j keep.Job) (string, error) {
 }
 
 // picks reports whether rel is the picked release: version 1, the same
-// source, release ID and normalized hash, and file target key want.
+// protocol, source, release ID and normalized hash, and file target key want.
 func (r Resume) picks(rel core.Release, want string) bool {
-	return r.Version == 1 && rel.ID == r.Release && rel.IndexerID == r.Source && rel.TorrentInfoHash() == r.Content && keep.TargetKeyOf(rel.Target) == want
+	usenet := rel.Protocol == core.ProtocolUsenet
+	return r.Version == 1 && usenet == (r.Protocol == keep.UsenetProtocol) && rel.ID == r.Release && rel.IndexerID == r.Source && rel.TorrentInfoHash() == r.Content && keep.TargetKeyOf(rel.Target) == want
 }
 
 // gone ends a pick that a complete search no longer lists (d, NoRelease

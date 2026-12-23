@@ -2,12 +2,9 @@ package match
 
 import (
 	"context"
-	"crypto/sha256"
 	"errors"
-	"fmt"
 	"log/slog"
 	"slices"
-	"strings"
 	"sync"
 	"time"
 
@@ -217,73 +214,4 @@ func (p *pass) rewrite(ctx context.Context, key vault.Key, req vault.PutRequest)
 		slog.Warn("keep: titles on a rewritten record are no longer proven", "error", err)
 	}
 	return stored, err
-}
-
-// Match the resolver vault freshness window, but require member evidence.
-const memberFreshness = time.Hour
-
-func (p *pass) usenet(ctx context.Context, t *core.Title, r core.Release, now time.Time) (decision, string, error) {
-	key := vault.KeyOf(r)
-	if key == "" && strings.HasPrefix(r.ContentID, "nzb:") {
-		key = vault.Key(r.ContentID)
-	}
-	if key == "" {
-		id := r.ID
-		if r.Target != nil && r.Target.PackID != "" {
-			id = r.Target.PackID
-		}
-		source := r.IndexerID
-		if source == "" {
-			source = vault.LegacyAliasIndexer
-		}
-		k, ok, err := p.Vault.ByAlias(ctx, source, id)
-		if err != nil {
-			return decision{}, "missing", err
-		}
-		if !ok {
-			return decision{}, "not-held", nil
-		}
-		key = k
-	}
-	entry, err := p.Vault.Entry(ctx, key)
-	if errors.Is(err, vault.ErrNotFound) {
-		return decision{}, "not-held", nil
-	}
-	if err == nil && (entry.Private || entry.Health == vault.HealthDead) {
-		return decision{}, "not-held", nil
-	}
-	if err != nil || entry.Kind != vault.KindUsenet {
-		return decision{}, "missing", err
-	}
-	rec, err := p.Vault.Get(ctx, key)
-	if err != nil || rec == nil || rec.NZB == nil || vault.ContentKey(rec.NZB) != key || rec.Layout == nil {
-		return decision{}, "missing", err
-	}
-	var files []debrid.KeepFile
-	for _, m := range rec.Layout.Members {
-		files = append(files, debrid.KeepFile{Path: m.Name, Size: m.Size, Selected: true})
-	}
-	f, _, ok := choose(t, r, files)
-	if !ok || !p.marked.Allows(string(key), f.Path) {
-		return decision{}, keep.WrongFile, nil
-	}
-	idx := slices.IndexFunc(rec.Layout.Members, func(m vault.Member) bool { return m.Name == f.Path })
-	// The layout records the first number parsed from the filename. The
-	// chooser has already resolved the catalogue numbering and aliases.
-	member := rec.Layout.Members[idx]
-	if p.MemberHealth == nil || p.UsenetFingerprint == "" {
-		return decision{}, "health-unverified", nil
-	}
-	health, at := p.MemberHealth(ctx, key, member)
-	if health != vault.HealthOK || at.After(now) || now.Sub(at) >= memberFreshness {
-		return decision{}, "health-unverified", nil
-	}
-	// A served pack has no provider item ID. Use a stable per-member
-	// identity so another episode cannot overwrite this route's coverage.
-	itemID := fmt.Sprintf("member:%x", sha256.Sum256([]byte(member.Name)))
-	return decision{
-		hold:    keep.Hold{ReleaseID: r.ID, Protocol: core.ProtocolUsenet, ContentKey: string(key), VaultKey: string(key), Name: r.Name, Size: r.Size, VerifiedAt: at},
-		binding: keep.Binding{FilePath: f.Path, FileSize: f.Size, BoundBy: keep.BoundByMatch, Story: keep.StoryOf(t)},
-		routes:  []keep.Route{{ProviderID: "usenet", ItemID: itemID, AccountFP: p.UsenetFingerprint, Origin: keep.OriginServed, Status: keep.RoutePresent, Selection: keep.Selection{Paths: []string{f.Path}}, SeenAt: at}},
-	}, "matched", nil
 }
