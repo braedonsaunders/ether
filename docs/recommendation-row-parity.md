@@ -48,6 +48,12 @@ title and ordered contents. The test is unit-level and performs no network I/O.
   library (Plex Web does this), so at least one Ether library must stay
   pinned there. When a client requests Continue Watching separately, it owns
   where that row is displayed.
+- **Other apps have no pins.** Vela, Jellyfin, Emby, Silo and Stremio list
+  Continue Watching from every library the viewer can open, including one a
+  Jellyfin or Emby viewer hid from their home screen. Third-party apps that use
+  the Plex API get the same when they name no library. When they do name
+  some, that is the viewer choosing libraries in the app, so Ether keeps to
+  them.
 - **Landscape cards in Plex Web and desktop.** Their shared web client
   removes the `coverArt` image during normalization. Ether supplies the
   landscape artwork in `thumb` on those clients and leaves card proportions

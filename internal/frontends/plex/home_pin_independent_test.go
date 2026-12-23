@@ -127,4 +127,28 @@ func TestHomeDoesNotRequirePins(t *testing.T) {
 			}
 		})
 	}
+	// Other apps that speak Plex have no pins. Naming no library asks for all
+	// of them; naming some is the viewer choosing those in the app.
+	for _, product := range []string{"Plezy", "Plex for Kodi", "Strimr", "Rivulet"} {
+		t.Run(product, func(t *testing.T) {
+			deck := read(t, product, "/hubs/continueWatching?count=20")
+			if len(deck) != 1 || !slices.Equal(keys(deck[0].Metadata), resume) {
+				t.Errorf("Continue Watching = %+v, want %v", deck, resume)
+			}
+			var trendingKeys []string
+			for _, hub := range read(t, product, "/hubs/promoted?count=12") {
+				if hub.Title == "Trending Today" {
+					trendingKeys = keys(hub.Metadata)
+				}
+			}
+			if !slices.Equal(trendingKeys, mixed) {
+				t.Errorf("Trending = %v, want %v", trendingKeys, mixed)
+			}
+			deck = read(t, product, "/hubs/continueWatching?contentDirectoryID=1&count=20")
+			if len(deck) != 1 || !slices.Equal(keys(deck[0].Metadata), []string{fightClub.Key.String()}) {
+				t.Errorf("chosen library: Continue Watching = %+v, want only the film", deck)
+			}
+			pageOnly(product, "/hubs/promoted?contentDirectoryID=2,99&excludeContinueWatching=1&count=12")
+		})
+	}
 }
