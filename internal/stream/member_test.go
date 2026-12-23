@@ -82,3 +82,34 @@ func TestPlaysTheNamedMember(t *testing.T) {
 		t.Error("written anew")
 	}
 }
+
+// A layout is read anew for the file that is known already, wherever in the posting
+// it is, and for no other.
+func TestLearnsTheLayoutOfAFile(t *testing.T) {
+	one, two := mkvBytes(1, 300_000), mkvBytes(2, 200_000)
+	files, order := map[string][]byte{"Show.S01E01.mkv": one, "Show.S01E02.mkv": two}, []string{"Show.S01E01.mkv", "Show.S01E02.mkv"}
+	inArchive, volumes := map[string][]byte{}, []string(nil)
+	for i, v := range buildRAR(t, []archivetest.RARFile{{Name: order[0], Data: one}, {Name: order[1], Data: two}}, archivetest.RAROptions{Version: 5, VolumeSize: 50_000}) {
+		name := fmt.Sprintf("Show.S01.part%02d.rar", i+1)
+		inArchive[name], volumes = v, append(volumes, name)
+	}
+	for _, tc := range []struct {
+		name  string
+		files map[string][]byte
+		order []string
+	}{{"files", files, order}, {"archive", inArchive, volumes}} {
+		srv := nntptest.Start(t, nntptest.Options{})
+		rec, _ := savedPosting(t, srv, 2000, tc.order, tc.files)
+		rec.Layout = nil
+		for i, file := range append(order, "Show.S01E03.mkv") {
+			target, ok := rec.NamedNZB(file)
+			if !ok {
+				t.Fatal("no document")
+			}
+			l, err := newTestEngine(t, checkFetcher(t, srv), nil, Options{}).LearnLayout(t.Context(), rec, target, nil)
+			if there := i < 2; there != (err == nil) || there && l.Members[0].Name != file {
+				t.Errorf("%s, %s: %+v, %v", tc.name, file, l, err)
+			}
+		}
+	}
+}

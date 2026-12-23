@@ -2,6 +2,25 @@ package vault
 
 import "github.com/braedonsaunders/ether/internal/nzb"
 
+// NamedNZB is the NZB of the record for reading its layout anew, with file as the one
+// to be played, though the record's layout does not name it.
+func (r *Record) NamedNZB(file string) (data []byte, ok bool) {
+	if r == nil || r.NZB == nil {
+		return nil, false
+	}
+	hint, all := nzb.MemberHint{Name: file}, []int(nil)
+	for i, f := range r.NZB.Files {
+		if f != nil && f.Name == file { // posted as it is
+			hint.Files = append(hint.Files, i)
+		}
+		all = append(all, i)
+	}
+	if len(hint.Files) != 1 {
+		hint.Files = all
+	}
+	return r.NZB.SubsetMeta(func(*nzb.File) bool { return true }, map[string]string{nzb.MetaMember: hint.String()})
+}
+
 // MemberNZB is the NZB of the record for playing the file its layout names file, and
 // no other: it names the file and what that is posted in (nzb.MemberHint).
 // Where the posting has nothing else to play it is the document as it is stored. ok is

@@ -42,8 +42,10 @@ type Usenet struct {
 	End   func(err error, sent bool) (core.KeepFetchEnd, time.Time)
 	// Layout reads which files the posting has, the one that would play for
 	// the release first. outcome is what it says of a posting without one
-	// (keep.NZBNotMedia and the like), "" with an error that says nothing.
-	Layout func(context.Context, *vault.Record, core.Release) (l *vault.Layout, outcome string, err error)
+	// (keep.NZBNotMedia and the like), "" with an error that says nothing. With file
+	// it is that one that comes first, or none. Once yield reports true it asks for
+	// nothing more.
+	Layout func(ctx context.Context, rec *vault.Record, r core.Release, file string, yield func() bool) (l *vault.Layout, outcome string, err error)
 	// Check asks for every article of a file. An error that is
 	// core.ErrNotMediaFile says that the file cannot be checked at all.
 	Check func(context.Context, *vault.Record, vault.Member) (core.CopyResult, error)
@@ -227,7 +229,7 @@ func (p *pass) getNZB(ctx context.Context, j keep.Job, t *core.Title, r core.Rel
 	member, ok := chooseNZB(t, r, rec.Layout)
 	if !ok {
 		// Never opened, or opened for another episode.
-		l, outcome, err := u.Layout(ctx, full, r)
+		l, outcome, err := u.Layout(ctx, full, r, "", u.Playing)
 		switch {
 		case ctx.Err() != nil:
 			return fail(ctx.Err())

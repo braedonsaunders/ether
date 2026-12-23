@@ -204,12 +204,15 @@ func (a *App) lookAtNZB(ctx context.Context, s *keep.Store, key vault.Key, note 
 	return err
 }
 
-// keepLayout learns which files a stored posting has, the one that would play
-// for r first.
-func (a *App) keepLayout(ctx context.Context, rec *vault.Record, r core.Release) (*vault.Layout, string, error) {
+// keepLayout learns which files a stored posting has, first the one that would play
+// for r, or file where that is known already.
+func (a *App) keepLayout(ctx context.Context, rec *vault.Record, r core.Release, file string, yield func() bool) (*vault.Layout, string, error) {
 	pack := r.UsenetEpisodePack() && r.Target != nil && r.Target.Episode > 0
 	var target []byte
-	if pack {
+	if file != "" {
+		pack = false
+		target, _ = rec.NamedNZB(file)
+	} else if pack {
 		var err error
 		if target, err = debrid.PackEpisodeNZB(rec.XML, r); err != nil {
 			return nil, layoutSays(err, pack), err
@@ -218,7 +221,7 @@ func (a *App) keepLayout(ctx context.Context, rec *vault.Record, r core.Release)
 			target = nil // one playable unit stays whole
 		}
 	}
-	l, err := a.engine.LearnLayout(ctx, wantedRecord(rec, r.Target, !r.Info.FullSeason), target, a.somebodyPlays)
+	l, err := a.engine.LearnLayout(ctx, wantedRecord(rec, r.Target, !r.Info.FullSeason), target, yield)
 	said := ""
 	if err != nil && ctx.Err() == nil {
 		// Reading takes the "no" of the providers that answer.

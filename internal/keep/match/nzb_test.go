@@ -45,6 +45,7 @@ type news struct {
 	fetched []string
 	checked int
 	learned int
+	named   string // the file the last layout was read for
 	playing bool
 	set     string
 	during  func(id string) // while an NZB is downloaded
@@ -98,9 +99,10 @@ func usenet(t *testing.T, s *Sources, uploads map[string]upload) *news {
 			}
 			return failed.end, failed.until
 		},
-		Layout: func(ctx context.Context, rec *vault.Record, r core.Release) (*vault.Layout, string, error) {
+		Layout: func(ctx context.Context, rec *vault.Record, r core.Release, file string, _ func() bool) (*vault.Layout, string, error) {
 			kept(ctx)
 			n.learned++
+			n.named = file
 			up := n.uploads[r.ID]
 			if up.layout != "" {
 				return nil, up.layout, errors.New(up.layout)
@@ -419,8 +421,8 @@ func TestPlayBeginsMeanwhile(t *testing.T) {
 		{"with the download", func(n *news) { n.during = func(string) { n.playing = true } }, 0, 0},
 		{"with the layout", func(n *news) {
 			layout := n.s.Usenet.Layout
-			n.s.Usenet.Layout = func(ctx context.Context, rec *vault.Record, r core.Release) (*vault.Layout, string, error) {
-				_, _, _ = layout(ctx, rec, r)
+			n.s.Usenet.Layout = func(ctx context.Context, rec *vault.Record, r core.Release, file string, yield func() bool) (*vault.Layout, string, error) {
+				_, _, _ = layout(ctx, rec, r, file, yield)
 				n.playing = true
 				return nil, "", core.ErrPlaybackFirst
 			}

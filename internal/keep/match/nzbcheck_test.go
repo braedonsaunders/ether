@@ -186,13 +186,18 @@ func TestCheckNZB(t *testing.T) {
 	forget()
 	n.uploads = map[string]upload{string(key): {}}
 	run("learned again", c, [2]core.CopyResult{ok, ok}, ok, keep.NZBThere, true, "a whole")
-	if n.learned != 1 {
-		t.Fatal(n.learned)
+	if n.learned != 1 || n.named != member {
+		t.Fatal(n.learned, n.named)
 	}
-	forget()
-	n.uploads = map[string]upload{string(key): {layout: keep.NZBIncomplete}}
-	run("cannot be learned", c, [2]core.CopyResult{ok, ok}, ok, keep.NZBGone, true, few[2:]...)
-	run("nobody's can", c, [2]core.CopyResult{ok, ok}, missing, keep.NZBTroubled, true, few[2:]...)
+	// What does not name the file is not stored, and is no word against the post.
+	for name, up := range map[string]upload{"cannot be learned": {layout: keep.NZBIncomplete}, "learned without it": {files: "another.mkv"}} {
+		forget()
+		n.uploads = map[string]upload{string(key): up}
+		run(name, c, [2]core.CopyResult{ok, ok}, missing, keep.NZBUnread, true)
+		if rec := must(s.Vault.Get(ctx, key)); rec.Layout.Members[0].Name != "gone.mkv" {
+			t.Errorf("%s: stored %+v", name, rec.Layout.Members)
+		}
+	}
 
 	must(db.(*sql.DB).ExecContext(ctx, `UPDATE vault_releases SET crc=crc+1 WHERE key=?`, key))
 	run("the record cannot be read", c, [2]core.CopyResult{ok, ok}, ok, keep.NZBUnread, true)

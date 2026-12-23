@@ -124,19 +124,14 @@ func (s Sources) lookAtNZB(ctx context.Context, c keep.NZBCheck, set string) (r 
 	lost := c.Status == keep.RouteGone // already: nothing more follows
 	b := keep.Binding{FilePath: c.File, FileSize: c.Size}
 	if !b.Prove(rec, crc, c.Key) {
-		r.Answer, err = s.learnAgain(ctx, c)
-		if err == nil && r.Answer == keep.NZBGone && !lost {
-			err = s.control(ctx, c, set, &r)
-		}
-		if err != nil || r.Answer != keep.NZBThere {
-			r.Whole = true
+		if r.Answer, err = s.learnAgain(ctx, c); err != nil || r.Answer != keep.NZBThere {
 			return r, err
 		}
 		if rec, crc, err = s.readNZB(ctx, c.Key); err != nil {
 			return r, err
 		}
 		if !b.Prove(rec, crc, c.Key) {
-			return keep.NZBResult{Answer: keep.NZBGone, Whole: true}, nil // the post does not have it
+			return keep.NZBResult{Answer: keep.NZBUnread}, nil
 		}
 	}
 	r.Posted = posted(rec)
@@ -266,7 +261,9 @@ func (s Sources) readNZB(ctx context.Context, key vault.Key) (*vault.Record, int
 }
 
 // learnAgain reads which files the stored post of c has, for the title that is
-// bound to one that the record does not name any more. NZBThere: that is stored.
+// bound to one that the record does not name any more. NZBThere: it is there, and
+// stored. What does not name it is not stored, and says nothing of the post: the file
+// was proven in this very one, so the NZB counts as one that cannot be read.
 func (s Sources) learnAgain(ctx context.Context, c keep.NZBCheck) (keep.NZBAnswer, error) {
 	full, err := s.Vault.Get(ctx, c.Key)
 	if err != nil {
@@ -276,16 +273,19 @@ func (s Sources) learnAgain(ctx context.Context, c keep.NZBCheck) (keep.NZBAnswe
 	if c.Story.Episode > 0 {
 		rel.Target = &core.ReleaseTarget{Season: c.Story.Season, Episode: c.Story.Episode, AbsoluteEpisode: c.Story.Absolute, PackID: string(c.Key)}
 	}
-	l, outcome, err := s.Usenet.Layout(ctx, full, rel)
+	yield := s.Usenet.Playing
+	l, outcome, err := s.Usenet.Layout(ctx, full, rel, c.File, yield)
 	switch {
 	case ctx.Err() != nil:
 		return 0, ctx.Err()
-	case s.Usenet.Playing() || s.Usenet.Turn.wanted() || errors.Is(err, core.ErrPlaybackFirst):
+	case yield() || s.Usenet.Turn.wanted() || errors.Is(err, core.ErrPlaybackFirst):
 		return 0, errGaveWay
 	case outcome != "":
-		return keep.NZBGone, nil
+		return keep.NZBUnread, nil
 	case err != nil:
 		return keep.NZBSilent, nil
+	case !slices.ContainsFunc(l.Members, func(m vault.Member) bool { return m.Name == c.File }):
+		return keep.NZBUnread, nil
 	}
 	return keep.NZBThere, s.Vault.SetLayout(ctx, c.Key, *l)
 }
