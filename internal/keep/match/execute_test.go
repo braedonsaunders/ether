@@ -223,7 +223,7 @@ func TestExecuteChoice(t *testing.T) {
 				}
 				if name == "pick" {
 					j.Reason = keep.ReasonPicked
-					j.ResumeRelease = Resume{Version: 1, Source: "idx", Release: rows[0].ID}.encode()
+					j.ResumeRelease = pickOf(rows[0]).encode()
 				}
 				if name != "third" {
 					want, verdict = 0, runner.Exhausted
@@ -368,7 +368,8 @@ func TestExecuteInterruption(t *testing.T) {
 			must(s.Store.RequeueExpired(ctx))
 			read := keep.Reading{State: keep.ReadLookup, At: now, Item: keep.ItemUsable, ItemID: "item"}
 			if cut == "before request" {
-				read.Item, read.ItemID = keep.ItemAbsent, ""
+				// A clean miss with the provider's authority, after the send window.
+				read.Item, read.ItemID, read.Proven = keep.ItemAbsent, "", true
 			}
 			in := keep.Settlement{DispatchID: rows[0].ID, Reading: read}
 			out := must(s.Store.SettleDispatch(ctx, keep.Settler{Node: "next"}, in, runner.Continuation(runner.Result{})))
@@ -376,8 +377,9 @@ func TestExecuteInterruption(t *testing.T) {
 			j.Status, j.OwnerNode, j.LeaseUntil, j.WaitUntil = keep.JobRunning, "next", now.Add(time.Hour), time.Time{}
 			j = must(s.Store.UpdateJob(ctx, j))
 			if cut == "before request" {
+				// Nothing showed the add on the account: the same release again.
 				settle(t, s, j, s.NewPass().Run(ctx, j))
-				if len(sent) != 1 || sent[0] != "r001" {
+				if len(sent) != 1 || sent[0] != "r000" {
 					t.Fatal(sent)
 				}
 				return
@@ -671,7 +673,7 @@ func TestExecuteFreshChoice(t *testing.T) {
 	}
 	step := s.NewPass()
 	for range 2 {
-		if r := step.Run(ctx, j); r.Verdict != runner.AwaitingAdd {
+		if r := step.Run(ctx, j); r.Verdict != runner.AddsOff {
 			t.Fatal(r)
 		}
 	}
@@ -741,7 +743,7 @@ func TestExecuteAdmission(t *testing.T) {
 					t.Fatalf("calls %d, adds %d, spent %v, wait %v", calls, got.Adds, terminal(got), got.WaitUntil)
 				}
 			case "no hash":
-				if r.Verdict != runner.AwaitingAdd || calls != 0 {
+				if r.Verdict != runner.NoRelease || calls != 0 {
 					t.Fatal(r, calls)
 				}
 			case "expiry unsent", "expiry rejected", "expiry failed":
@@ -874,7 +876,7 @@ func TestExecuteResume(t *testing.T) {
 }
 
 func TestResumeWait(t *testing.T) {
-	for _, name := range []string{"unsupported", "off", "malformed", "cooldown", "transport", "sent", "refused after send"} {
+	for _, name := range []string{"unsupported", "off", "malformed", "cooldown", "transport", "sent", "refused after send", "permission", "auth on read"} {
 		t.Run(name, func(t *testing.T) {
 			s, j := execution(t)
 			p := s.newPass()
@@ -893,7 +895,7 @@ func TestResumeWait(t *testing.T) {
 			}
 			until := executionTime.Add(time.Hour)
 			p.ResumeSelection = func(_ context.Context, _ string, q debrid.KeepResume) error {
-				*q.Sent = name == "sent" || name == "refused after send"
+				*q.Sent = name == "sent" || name == "refused after send" || name == "permission"
 				switch name {
 				case "off":
 					return debrid.ErrKeepAddsOff
@@ -905,12 +907,14 @@ func TestResumeWait(t *testing.T) {
 					return nil
 				case "refused after send":
 					return debrid.ErrBlockedFile
+				case "permission", "auth on read":
+					return debrid.ErrAuth
 				}
 				t.Fatal("unexpected selection")
 				return nil
 			}
 			r := p.resume(t.Context(), j, d)
-			if !p.loaded || p.reload["other"] || p.reload[a.Fingerprint] != (name == "sent" || name == "refused after send") {
+			if !p.loaded || p.reload["other"] || p.reload[a.Fingerprint] != (name == "sent" || name == "refused after send" || name == "permission") {
 				t.Errorf("inventory reset: %v %v", p.loaded, p.reload)
 			}
 			switch name {
@@ -922,7 +926,11 @@ func TestResumeWait(t *testing.T) {
 				if !runner.IsPermanent(r.Err) {
 					t.Fatal(r)
 				}
-			case "transport", "cooldown":
+			case "permission":
+				if r.SelectionStop != "permission denied" || r.Verdict != runner.Unverified {
+					t.Fatal(r)
+				}
+			case "transport", "cooldown", "auth on read":
 				if r.Verdict != runner.Retry || r.Err == nil || name == "cooldown" && !core.SourceRetryAt(r.Err).Equal(until) {
 					t.Fatal(r)
 				}

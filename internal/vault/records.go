@@ -199,12 +199,31 @@ func first(a []int) int {
 	return 0
 }
 func (v *library) Put(ctx context.Context, p PutRequest) (Key, error) {
-	return v.put(ctx, p, true)
+	k, _, err := v.put(ctx, p, true)
+	return k, err
 }
 
-func (v *library) put(ctx context.Context, p PutRequest, enforceCap bool) (Key, error) {
+// torrentState is what a kept title's state reads of its torrent record.
+type torrentState struct {
+	crc    int64
+	dead   int
+	health Health
+}
+
+func readTorrentState(ctx context.Context, tx *sql.Tx, k Key) (*torrentState, error) {
+	var s torrentState
+	err := tx.QueryRowContext(ctx, `SELECT crc,dead,health FROM vault_releases WHERE key=?`, k).Scan(&s.crc, &s.dead, &s.health)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	return &s, err
+}
+
+// put is Put. changed says that a torrent's record is new, was dead or has
+// another payload now, which HealthChanged was told.
+func (v *library) put(ctx context.Context, p PutRequest, enforceCap bool) (_ Key, changed bool, _ error) {
 	if p.PluginNZBID != "" && p.Release.IndexerID == "" {
-		return "", invalid
+		return "", false, invalid
 	}
 	r := Record{Name: p.Release.Name, Kind: KindUsenet}
 	var size int64
@@ -213,7 +232,7 @@ func (v *library) put(ctx context.Context, p PutRequest, enforceCap bool) (Key, 
 		t := *p.Torrent
 		t.InfoHash = strings.ToLower(t.InfoHash)
 		if t.InfoHash == "" {
-			return "", invalid
+			return "", false, invalid
 		}
 		r.Kind = KindTorrent
 		r.Torrent = &t
@@ -224,9 +243,10 @@ func (v *library) put(ctx context.Context, p PutRequest, enforceCap bool) (Key, 
 		d, e := nzb.ParseMedia(p.NZB)
 		if e != nil {
 			if p.KeepRejected {
-				return v.putRejected(ctx, p, e)
+				k, err := v.putRejected(ctx, p, e)
+				return k, false, err
 			}
-			return "", e
+			return "", false, e
 		}
 		r.NZB = d
 		size = d.TotalBytes()
@@ -255,7 +275,7 @@ func (v *library) put(ctx context.Context, p PutRequest, enforceCap bool) (Key, 
 		size = p.Release.Size
 	}
 	if e := v.passwords(&r, true); e != nil {
-		return "", e
+		return "", false, e
 	}
 	info := releaseparse.Parse(r.Name)
 	ranking := p.Release.Info
@@ -264,7 +284,7 @@ func (v *library) put(ctx context.Context, p PutRequest, enforceCap bool) (Key, 
 	}
 	metadata, err := json.Marshal(ranking)
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	source := p.Source
 	if source == "" {
@@ -298,6 +318,13 @@ func (v *library) put(ctx context.Context, p PutRequest, enforceCap bool) (Key, 
 		season, episode = p.Season, p.Episode
 	}
 	e := v.write(ctx, func(tx *sql.Tx) error {
+		var before *torrentState
+		if r.Torrent != nil {
+			var e error
+			if before, e = readTorrentState(ctx, tx, k); e != nil {
+				return e
+			}
+		}
 		l, e := v.loc(ctx, tx, k)
 		write := true
 		var pendingPluginFrame []byte
@@ -407,6 +434,13 @@ func (v *library) put(ctx context.Context, p PutRequest, enforceCap bool) (Key, 
 				return ErrDead
 			}
 		}
+		if r.Torrent != nil {
+			after, e := readTorrentState(ctx, tx, k)
+			if e != nil {
+				return e
+			}
+			changed = before == nil || after == nil || *before != *after
+		}
 		if p.OwnerMatch {
 			now := v.Now().Unix()
 			_, e = tx.ExecContext(ctx, `UPDATE vault_releases SET owner_match=1,catalog_key=?,title_type=?,tmdb=?,tvdb=?,imdb=?,title_key=?,year=?,season=?,episode=?,name=CASE WHEN ?<>'' THEN ? ELSE name END,name_sort=CASE WHEN ?<>'' THEN ? ELSE name_sort END,info=?,last_used=? WHERE key=?`,
@@ -496,6 +530,10 @@ func (v *library) put(ctx context.Context, p PutRequest, enforceCap bool) (Key, 
 	if e == nil {
 		v.invalidateSearchProbeCache()
 	}
+	changed = changed && e == nil
+	if changed && v.HealthChanged != nil {
+		v.HealthChanged(k)
+	}
 	if e == nil && checkedCap != nil {
 		checkedCap.checked.Store(true)
 	}
@@ -513,7 +551,7 @@ func (v *library) put(ctx context.Context, p PutRequest, enforceCap bool) (Key, 
 	if e == nil && !pluginDocument && (written || checkedCap != nil) && v.Events != nil {
 		v.checkQuotaWarning(quotaUsed, v.capBytes(), quotaCount)
 	}
-	return k, e
+	return k, changed, e
 }
 
 // rejectedDead marks a rejected record in the dead column: every reader
