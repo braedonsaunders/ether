@@ -59,6 +59,8 @@ type Runner struct {
 	// Seasons, when set, has the leader get kept shows the episodes they miss.
 	// Nil: never.
 	Seasons *Seasons
+	// Checks, when set, has the leader look again at kept NZBs. Nil: never.
+	Checks *Checks
 
 	seams *seams // tests only
 }
@@ -91,6 +93,8 @@ type seams struct {
 	arm func(deadline time.Time, wait time.Duration) (<-chan time.Time, func() bool)
 	// armSeasons is arm for the loop of the seasons.
 	armSeasons func(wait time.Duration) (<-chan time.Time, func() bool)
+	// armChecks is arm for the loop that looks at kept NZBs.
+	armChecks func(wait time.Duration) (<-chan time.Time, func() bool)
 	// read names each store call the loop or a running job makes.
 	read func(string)
 	// asleep is called just before the loop blocks; pending reports a wake
@@ -245,6 +249,7 @@ func (r Runner) lead(ctx context.Context, wake *signal, asked *looks, removalGen
 	w.store = r.Store.AsLeader(w.node, w.epoch)
 	w.ended = newSignal()
 	defer r.leadSeasons(ctx, w.store, wake, w.ended)()
+	defer r.leadChecks(ctx, w.store, wake)()
 	// known is the earliest deadline ahead at the last successful read
 	// (database clock), how far ahead it was, and the local time of that
 	// read. It is forgotten once reached, or when a read finds no deadline
