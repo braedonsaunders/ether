@@ -278,7 +278,7 @@ type readChanges struct {
 	tied                       []Route             // copies to record
 	before, turns              map[string]copyTurn // of the items asked, before and after
 	stale                      []string            // items whose turn goes
-	outage, unresolved         bool
+	account                    accountReading
 	failures                   bool // Listing.failures
 
 	// The holds whose copies were read, as they were judged, and as they
@@ -639,7 +639,7 @@ func (a ReadStart) fails(r readRoute, h *readHold) bool {
 // it present again. No other answer counts, and neither does a reading taken
 // in an outage (applyRead).
 func (a ReadStart) changes(routes []readRoute, l Listing, now time.Time, exact map[string]string, holds map[int64]*readHold) readChanges {
-	c := readChanges{failures: l.failures, turns: map[string]copyTurn{}}
+	c := readChanges{failures: l.failures, turns: map[string]copyTurn{}, account: accountReading{proves: l.CanMiss}}
 	held, missing := map[int64]bool{}, map[int64]bool{}
 	listed := map[string]bool{}
 	for _, item := range l.Items {
@@ -657,7 +657,7 @@ func (a ReadStart) changes(routes []readRoute, l Listing, now time.Time, exact m
 		item, found := l.Items[r.id]
 		here := found && item.Hash == r.hash
 		cleaned := r.known() && !found
-		recent := r.gone.Valid && r.gone.Int64 >= ms(now.Add(-24*time.Hour))
+		recent := r.gone.Valid && r.gone.Int64 >= ms(now.Add(-lossWindow))
 		if h.seen || !cleaned && (r.status != RouteGone || recent) {
 			held[r.hold] = true
 		}
@@ -677,7 +677,7 @@ func (a ReadStart) changes(routes []readRoute, l Listing, now time.Time, exact m
 			continue
 		case r.status == RouteGone:
 			if recent && here && item.Status != RouteFailed && l.CanMiss && !covered {
-				c.unresolved = true
+				c.account.unresolved = true
 			}
 			continue
 		case here && item.Status == RouteFailed:
@@ -722,7 +722,7 @@ func (a ReadStart) changes(routes []readRoute, l Listing, now time.Time, exact m
 			if !here {
 				missing[r.hold] = true
 			}
-			c.unresolved = true
+			c.account.unresolved = true
 		}
 	}
 	// A known copy of the same pack can select a different episode.
@@ -731,23 +731,10 @@ func (a ReadStart) changes(routes []readRoute, l Listing, now time.Time, exact m
 			delete(missing, hold)
 		}
 	}
-	empty := l.CanMiss && len(l.Items) == 0 && len(l.Uncertain) == 0
-	c.outage = outage(len(held), len(missing), empty)
+	c.account.tracked, c.account.affected = len(held), len(missing)
+	c.account.empty = l.CanMiss && len(l.Items) == 0 && len(l.Uncertain) == 0
+	c.account.accuses = len(c.first)+len(c.second) > 0
 	return c
-}
-
-// outage reports that a reading misses too much of what is kept on the
-// account to be believed: a quarter, and of fewer than ten copies at least
-// three and half of them. An account that lists nothing at all is not
-// believed about even one.
-func outage(held, missing int, empty bool) bool {
-	switch {
-	case empty:
-		return missing > 0
-	case held < 10:
-		return missing >= 3 && 2*missing >= held
-	}
-	return 4*missing >= held
 }
 
 func (s *Store) readRoutes(ctx context.Context, a ReadStart, l *Listing) ([]readRoute, error) {
@@ -1156,38 +1143,35 @@ func readWriteSQL(d store.Dialect, set string, n int) string {
 }
 
 func (s *Store) applyRead(ctx context.Context, a ReadStart, c readChanges, now time.Time, complete bool) (bool, error) {
-	// An outage blocks every second miss. Record it once, on the first
-	// reading that misses a copy in it: the provider can come back in
-	// parts, and what it then still leaves out may be too little to look
-	// like an outage. Recovery discards the whole account's negative run,
-	// including misses on this reading.
-	var notice, thawed bool
-	if len(c.failing)+len(c.failed)+len(c.open)+len(c.turns)+len(c.stale) > 0 {
+	var notice bool
+	if err := s.db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM keep_account_freezes WHERE account_fp=?)", a.fp).Scan(&c.account.frozen); err != nil {
+		return false, err
+	}
+	step := c.account.step()
+	if c.account.outage() || c.account.frozen {
 		// An account in trouble is not believed about single copies either:
 		// such a reading neither begins nor completes a failure, and leaves
 		// nothing open, and no turn goes. The items are listed all the same,
 		// which ends a run of misses, and the copies it asked go to the end of
 		// the line.
-		suspect := c.outage
-		if !suspect {
-			if err := s.db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM keep_account_freezes WHERE account_fp=?)", a.fp).Scan(&suspect); err != nil {
-				return false, err
+		for _, r := range slices.Concat(c.failing, c.failed) {
+			if r.first.Valid {
+				c.reset = append(c.reset, r)
 			}
 		}
-		if suspect {
-			for _, r := range slices.Concat(c.failing, c.failed) {
-				if r.first.Valid {
-					c.reset = append(c.reset, r)
-				}
-			}
-			c.failing, c.failed, c.open = nil, nil, nil
-			for id := range c.turns {
-				c.turns[id] = c.before[id].uncounted(now)
-			}
-			c.stale = nil
+		c.failing, c.failed, c.open = nil, nil, nil
+		for id := range c.turns {
+			c.turns[id] = c.before[id].uncounted(now)
 		}
+		c.stale = nil
 	}
-	if c.outage && len(c.first)+len(c.second) > 0 {
+	if !step.first {
+		c.first = nil
+	}
+	if !step.second {
+		c.second = nil
+	}
+	if step.freeze {
 		err := changed(s.db.ExecContext(ctx, `INSERT INTO keep_account_freezes(account_fp,frozen_at) VALUES(?,?) ON CONFLICT DO NOTHING`, a.fp, ms(now)))
 		if err != nil && err != ErrStale {
 			return false, err
@@ -1198,25 +1182,13 @@ func (s *Store) applyRead(ctx context.Context, a ReadStart, c readChanges, now t
 				return false, err
 			}
 		}
-		c.second = nil
-	} else if c.unresolved {
-		// A low share cannot release a freeze until every hold resolves.
-		if len(c.second) > 0 {
-			var frozen bool
-			if err := s.db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM keep_account_freezes WHERE account_fp=?)", a.fp).Scan(&frozen); err != nil {
-				return false, err
-			}
-			if frozen {
-				c.second = nil
-			}
-		}
-	} else if complete && !c.outage {
+	}
+	if step.thaw {
 		err := changed(s.db.ExecContext(ctx, `DELETE FROM keep_account_freezes WHERE account_fp=?`, a.fp))
 		if err != nil && err != ErrStale {
 			return false, err
 		}
-		if thawed = err == nil; thawed {
-			c.first, c.second = nil, nil
+		if step.thaw = err == nil; step.thaw {
 			s.tellList()
 			if err := s.record(ctx, now, HistoryEvent{Event: EventAccountReleased, Result: "seen-again", Account: a.provider}); err != nil {
 				return false, err
@@ -1300,7 +1272,7 @@ func (s *Store) applyRead(ctx context.Context, a ReadStart, c readChanges, now t
 			return false, err
 		}
 	}
-	if thawed {
+	if step.thaw {
 		if _, err := s.db.ExecContext(ctx, `UPDATE keep_routes SET misses=0,first_miss_at=NULL WHERE `+missingRoutes, a.fp); err != nil {
 			return false, err
 		}
