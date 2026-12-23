@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"maps"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -29,8 +30,9 @@ type SeasonProgress struct {
 }
 
 // seasonProgress is that of each season of which a kept show has an episode; none
-// for a show nobody keeps. It is read from what is there, so it is never behind.
-func (s *Store) seasonProgress(ctx context.Context, show core.RatingKey) (map[int]SeasonProgress, error) {
+// for a show nobody keeps, with the accounts in use by provider. It is read from what
+// is there, so it is never behind.
+func (s *Store) seasonProgress(ctx context.Context, show core.RatingKey, accounts map[string]string) (map[int]SeasonProgress, error) {
 	if ok, err := s.applied(ctx, "keep", showPassStep, seasonTurnStep); err != nil || !ok {
 		return nil, err
 	}
@@ -41,7 +43,29 @@ func (s *Store) seasonProgress(ctx context.Context, show core.RatingKey) (map[in
 		}
 		return nil, err
 	}
-	sh, err := s.readShow(ctx, k.ID)
+	p, err := s.showProgress(ctx, k.ID, accounts)
+	if err != nil || p == nil {
+		return nil, err
+	}
+	return p.seasons, nil
+}
+
+// showProgress is how far a kept show has come, nil for one nobody keeps.
+type showProgress struct {
+	show    showRow
+	seasons map[int]SeasonProgress
+	// warns are its episodes that warn and that nobody else keeps: any other has a
+	// place of its own on the list.
+	warns int
+	// Of any episode: a copy is on no account in use and nobody is at work on that;
+	// one is on its way; a job is at work.
+	lost, downloading, looking bool
+}
+
+// showProgress reads it. A copy counts that is on one of the accounts, which are the
+// ones in use by provider.
+func (s *Store) showProgress(ctx context.Context, id int64, accounts map[string]string) (*showProgress, error) {
+	sh, err := s.readShow(ctx, id)
 	if err != nil || !sh.kept {
 		return nil, err
 	}
@@ -49,25 +73,39 @@ func (s *Store) seasonProgress(ctx context.Context, show core.RatingKey) (map[in
 	if err != nil {
 		return nil, err
 	}
-	out := map[int]SeasonProgress{}
+	all, out := &showProgress{show: sh}, map[int]SeasonProgress{}
+	all.seasons = out
+	there, args := copySQL(accounts)
 	without := map[int64]int{} // the season of each keep that has no copy
 	by := showReason(sh.id)
-	if err := s.each(ctx, `SELECT m.season,k.id,CASE WHEN b.hold_id IS NULL THEN 0 ELSE 1 END,m.airs_at,m.out`+ofShowSQL+inShowWhere, func(rows *sql.Rows) error {
-		var n, held, aired int
+	if err := s.each(ctx, `SELECT m.season,k.id,CASE WHEN b.hold_id IS NULL THEN 0 ELSE 1 END,CASE WHEN b.hold_id IS NULL THEN 0 ELSE `+there+` END,m.airs_at,m.out,
+ CASE WHEN b.job_need<>'' AND NOT `+listedSQL("k.id")+` THEN 1 ELSE 0 END,COALESCE(j.kind,''),COALESCE(j.outcome,''),CASE WHEN j.id IS NULL THEN 0 ELSE 1 END`+ofShowSQL+`
+ LEFT JOIN keep_jobs j ON j.keep_id=b.keep_id AND j.title_key=b.title_key AND j.status IN ('queued','running','waiting') AND j.binding_revision=b.revision`+inShowWhere, func(rows *sql.Rows) error {
+		var n, held, copied, aired, warns, active int
 		var id, airs int64
-		err := rows.Scan(&n, &id, &held, &airs, &aired)
+		var j Job
+		err := rows.Scan(&n, &id, &held, &copied, &airs, &aired, &warns, &j.Kind, &j.Outcome, &active)
+		all.warns += warns
+		at := JobNone
+		if j.Status = JobQueued; active != 0 {
+			_, at = jobOutcome(&j, 0)
+		}
+		all.downloading = all.downloading || at == JobDownloading || copied == 1
+		all.looking = all.looking || at == JobLooking || at == JobLookingAnother
+		all.lost = all.lost || held != 0 && copied == 0 && at == JobNone
 		if held == 0 && !(Member{AirsAt: fromMS(airs), Out: aired != 0}).Aired(now) {
 			return err
 		}
 		p := out[n]
-		if p.Wanted++; held != 0 {
+		if p.Wanted++; copied == 2 {
 			p.Held++
-		} else {
+		}
+		if held == 0 {
 			without[id] = n
 		}
 		out[n] = p
 		return err
-	}, sh.slot, by.Reason, by.Source, sh.id); err != nil {
+	}, append(args, sh.slot, by.Reason, by.Source, sh.id)...); err != nil {
 		return nil, err
 	}
 	mine, err := s.Vacancies(ctx, slices.Collect(maps.Keys(without)))
@@ -97,7 +135,7 @@ func (s *Store) seasonProgress(ctx context.Context, show core.RatingKey) (map[in
 		st, err := scanSeason(r)
 		rows = append(rows, st)
 		return err
-	}, show); err != nil {
+	}, sh.key); err != nil {
 		return nil, err
 	}
 	for _, st := range rows {
@@ -121,5 +159,46 @@ func (s *Store) seasonProgress(ctx context.Context, show core.RatingKey) (map[in
 		}
 		out[st.season] = p
 	}
-	return out, nil
+	return all, nil
+}
+
+// copySQL is what there is of the hold of a binding b on the accounts in use: 2 for
+// a copy, 1 for one on its way, else 0.
+func copySQL(accounts map[string]string) (query string, args []any) {
+	on := []string{`1=0`}
+	for _, provider := range slices.Sorted(maps.Keys(accounts)) {
+		on, args = append(on, `t.provider_id=? AND t.account_fp=?`), append(args, provider, accounts[provider])
+	}
+	return `COALESCE((SELECT MAX(CASE WHEN t.status IN ('` + string(RoutePresent) + `','` + string(RouteCached) + `') THEN 2 WHEN t.status='` + string(RoutePending) + `' THEN 1 ELSE 0 END)
+ FROM keep_routes t WHERE t.hold_id=b.hold_id AND t.account_fp<>'' AND (` + strings.Join(on, " OR ") + `)),0)`, args
+}
+
+// ShowSum is what a kept show comes to on the list.
+type ShowSum struct {
+	Held, Wanted int // of its kept episodes, which are out
+	Status       ListStatus
+}
+
+// sum is the one rule for it. An episode that misses a copy without a job is no
+// problem: its season has its turn. One that warns is, or whose copy went.
+func (p *showProgress) sum() ShowSum {
+	var out ShowSum
+	looking := p.looking
+	for _, season := range p.seasons {
+		out.Held, out.Wanted = out.Held+season.Held, out.Wanted+season.Wanted
+		looking = looking || season.State == SeasonAdding || season.State == SeasonQueued
+	}
+	switch {
+	case p.warns > 0 || p.lost:
+		out.Status = StatusProblem
+	case p.downloading:
+		out.Status = StatusDownloading
+	case looking:
+		out.Status = StatusLooking
+	case out.Held < out.Wanted || out.Wanted == 0:
+		out.Status = StatusWaiting
+	default:
+		out.Status = StatusReady
+	}
+	return out
 }

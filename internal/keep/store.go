@@ -272,6 +272,7 @@ type changeHook struct {
 	// that left their rows of keep_list to a full read.
 	listLocal []*func()
 	listLeft  []*func()
+	listShows []*func([]int64)
 	told      atomic.Uint64 // Store.Told
 }
 
@@ -839,6 +840,7 @@ func (s *Store) removeReason(ctx context.Context, id int64, r Reason) (removed, 
 		if scope == ScopeShow {
 			st := s.WithTx(tx)
 			removed = true
+			st.touchKeep(id) // its row goes at once
 			if err := st.recordStopped(ctx, []int64{id}, r, true); err != nil {
 				return err
 			}
@@ -1163,7 +1165,7 @@ func (s *Store) tx(ctx context.Context, fn func(*sql.Tx) error) error {
 		return fn(tx)
 	}
 	// Read before the transaction holds a lock of the database.
-	list := listMarks{keeps: map[int64]bool{}, holds: map[int64]bool{}, tied: map[core.RatingKey]bool{}}
+	list := listMarks{keeps: map[int64]bool{}, holds: map[int64]bool{}, shows: map[int64]bool{}, seasons: map[core.RatingKey]bool{}, tied: map[core.RatingKey]bool{}}
 	list.accounts, list.on = s.listAccounts()
 	tx, err := s.pool.BeginTx(ctx, nil)
 	if err != nil {

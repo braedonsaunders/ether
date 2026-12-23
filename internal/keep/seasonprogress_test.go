@@ -13,7 +13,7 @@ func TestSeasonProgress(t *testing.T) {
 	h := newHousehold(t)
 	told := func(show int64) string {
 		var out []string
-		of := must(h.s.seasonProgress(t.Context(), core.ShowKey(show)))
+		of := must(h.s.seasonProgress(t.Context(), core.ShowKey(show), h.inUse()))
 		for n := range 4 {
 			if p, ok := of[n]; ok {
 				line := fmt.Sprintf("%d: %d of %d %s", n, p.Held, p.Wanted, p.State)

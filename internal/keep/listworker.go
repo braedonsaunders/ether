@@ -212,6 +212,27 @@ func (l *listWorker) readOnce(ctx context.Context, s *Store, accounts ListAccoun
 			return err
 		}
 	}
+	shows, err := s.keptShowIDs(ctx)
+	if err != nil {
+		return err
+	}
+	for part := range slices.Chunk(shows, mirrorPage) {
+		var stale []int64
+		if err := s.snapshot(ctx, func(st *Store) (err error) {
+			var page Page
+			if err = st.readKeeps(ctx, &page, part, Evidence{Configured: accounts.Configured}); err == nil {
+				stale, err = st.staleList(ctx, part, page.Keeps, accounts)
+			}
+			return err
+		}); err != nil {
+			return err
+		}
+		if len(stale) > 0 {
+			if err := l.write(ctx, s, stale); err != nil {
+				return err
+			}
+		}
+	}
 	gone, err := s.listOrphans(ctx)
 	if err == nil && len(gone) > 0 {
 		err = l.write(ctx, s, gone)
@@ -251,10 +272,22 @@ func (s *Store) staleList(ctx context.Context, ids []int64, keeps []Entry, a Lis
 	return stale, nil
 }
 
+// keptShowIDs are the shows somebody keeps, once they can be.
+func (s *Store) keptShowIDs(ctx context.Context) (ids []int64, err error) {
+	if ok, err := s.applied(ctx, "keep", showPassStep, seasonTurnStep); err != nil || !ok {
+		return nil, err
+	}
+	shows, err := s.keptShows(ctx)
+	for _, show := range shows {
+		ids = append(ids, show.id)
+	}
+	return ids, err
+}
+
 // listOrphans are the rows of keeps that are gone or not listed: a server of
 // an older version ended them, or lists what only a show keeps.
 func (s *Store) listOrphans(ctx context.Context) (ids []int64, err error) {
-	err = s.each(ctx, `SELECT keep_id FROM keep_list l WHERE NOT EXISTS(SELECT 1 FROM keep_titles k WHERE k.id=l.keep_id AND k.scope='title' AND `+listedSQL("k.id")+`)`, func(rows *sql.Rows) error {
+	err = s.each(ctx, `SELECT keep_id FROM keep_list l WHERE NOT EXISTS(SELECT 1 FROM keep_titles k WHERE k.id=l.keep_id AND `+listedSQL("k.id")+`)`, func(rows *sql.Rows) error {
 		var id int64
 		err := rows.Scan(&id)
 		ids = append(ids, id)

@@ -182,14 +182,27 @@ func (s *Store) writeSeason(ctx context.Context, st seasonState) (same bool, err
 		raw, err = json.Marshal(of)
 		return string(raw)
 	}
-	args := []any{ms(st.lookAt), st.waits, list(len(st.leads), st.leads), list(len(st.sends), st.sends), list(len(st.reads), st.reads), list(len(st.known), st.known),
+	args := []any{ms(st.lookAt), list(len(st.leads), st.leads), list(len(st.sends), st.sends), list(len(st.reads), st.reads), list(len(st.known), st.known),
 		st.misses, ms(st.rests), ms(st.searched), ms(st.newest), st.show, st.season, st.marks}
 	if err != nil {
 		return false, err
 	}
-	n, err := changedRows(s.db.ExecContext(ctx, `UPDATE keep_seasons SET look_at=NULLIF(CAST(? AS BIGINT),0),waits=?,leads=?,sends=?,reads=?,known=?,misses=?,rests_until=?,searched_at=?,newest_at=?
- WHERE show_key=? AND season=? AND marks=?`, args...))
+	n, err := s.setSeasons(ctx, st.waits, `look_at=NULLIF(CAST(? AS BIGINT),0),leads=?,sends=?,reads=?,known=?,misses=?,rests_until=?,searched_at=?,newest_at=?`, `show_key=? AND season=? AND marks=?`, args...)
 	return n > 0, err
+}
+
+// setSeasons changes the rows of the seasons that where selects and returns how many
+// there were. What a season waits for is written here and nowhere else (but when it
+// begins, askMissing), so that the show's row on the list hears of it.
+func (s *Store) setSeasons(ctx context.Context, waits, set, where string, args ...any) (n int, err error) {
+	err = s.each(ctx, `UPDATE keep_seasons SET waits=?,`+set+` WHERE `+where+` RETURNING show_key`, func(rows *sql.Rows) error {
+		var show core.RatingKey
+		err := rows.Scan(&show)
+		n++
+		s.touchSeason(show)
+		return err
+	}, append([]any{waits}, args...)...)
+	return n, err
 }
 
 // sameSeason locks a season's row and reports whether it is as a look read it.
@@ -207,7 +220,7 @@ func (s *Store) askSeason(ctx context.Context, season seasonKey, at time.Time) (
 	if ok, err := s.applied(ctx, "keep", seasonTurnStep); err != nil || !ok {
 		return false, err
 	}
-	n, err := changedRows(s.db.ExecContext(ctx, `UPDATE keep_seasons SET look_at=?,marks=marks+1,waits='' WHERE show_key=? AND season=?`, ms(at), season.show, season.season))
+	n, err := s.setSeasons(ctx, ``, `look_at=?,marks=marks+1`, `show_key=? AND season=?`, ms(at), season.show, season.season)
 	return n > 0, err
 }
 
@@ -285,7 +298,7 @@ func (s *Store) askWhere(ctx context.Context, at time.Time, where string, args .
 	if err := s.lockSeasons(ctx, where, args...); err != nil {
 		return err
 	}
-	_, err := s.db.ExecContext(ctx, `UPDATE keep_seasons SET look_at=?,marks=marks+1,waits='' WHERE `+where, append([]any{ms(at)}, args...)...)
+	_, err := s.setSeasons(ctx, ``, `look_at=?,marks=marks+1`, where, append([]any{ms(at)}, args...)...)
 	return err
 }
 
@@ -409,6 +422,7 @@ func (s *Store) askMissing(ctx context.Context, sh showRow, at time.Time) error 
 	if err := s.lockSeasons(ctx, `show_key=?`, sh.key); err != nil {
 		return err
 	}
+	s.touchSeason(sh.key)
 	by := showReason(sh.id)
 	if _, err := s.db.ExecContext(ctx, `INSERT INTO keep_seasons(show_key,season,look_at,marks)
 SELECT CAST(? AS BIGINT),m.season,CAST(? AS BIGINT),1`+ofShowSQL+inShowWhere+` AND m.season>0 AND NOT `+everHeldSQL+` GROUP BY m.season ORDER BY m.season

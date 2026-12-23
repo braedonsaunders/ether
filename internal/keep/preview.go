@@ -116,7 +116,11 @@ func (s Service) Preview(ctx context.Context, who Principal, show core.RatingKey
 			return err
 		}
 		out = previewOf(list, p, now, kept)
-		progress, err := st.seasonProgress(ctx, list.Show)
+		accounts, err := st.accountsNow(ctx, s.configured(), ``)
+		if err != nil {
+			return err
+		}
+		progress, err := st.seasonProgress(ctx, list.Show, accounts)
 		if err != nil {
 			return err
 		}
@@ -133,12 +137,21 @@ func (s Service) Preview(ctx context.Context, who Principal, show core.RatingKey
 		out.Total = last - first
 		first = min(first+(page-1)*limit, last)
 		out.Episodes = out.Episodes[first:min(first+limit, last)]
-		return st.readKeptEpisodes(ctx, out.Episodes, kept, s.Configured)
+		return st.readKeptEpisodes(ctx, out.Episodes, kept, s.configured())
 	})
 	if err != nil {
 		return Preview{}, err
 	}
 	return out, nil
+}
+
+// configured is the evidence of the accounts that are set up, none if that is not known.
+func (s Service) configured() Evidence {
+	e := Evidence{Configured: map[string]string{}}
+	if s.Configured != nil {
+		maps.Copy(e.Configured, s.Configured())
+	}
+	return e
 }
 
 // wantsUnlisted reports whether p would keep episodes of a season that the
@@ -225,7 +238,7 @@ func (s *Store) keptEpisodes(ctx context.Context, show core.RatingKey) (map[core
 }
 
 // readKeptEpisodes reads the keeps of the kept episodes of a page.
-func (s *Store) readKeptEpisodes(ctx context.Context, episodes []PreviewEpisode, kept map[core.RatingKey]int64, configured func() map[string]string) error {
+func (s *Store) readKeptEpisodes(ctx context.Context, episodes []PreviewEpisode, kept map[core.RatingKey]int64, e Evidence) error {
 	var ids []int64
 	at := map[core.RatingKey]int{}
 	for i, e := range episodes {
@@ -238,10 +251,6 @@ func (s *Store) readKeptEpisodes(ctx context.Context, episodes []PreviewEpisode,
 	}
 	if ready, err := s.applied(ctx, "keep", 18, jobColumnsStep); err != nil || !ready {
 		return cmp.Or(err, ErrPending)
-	}
-	e := Evidence{Configured: map[string]string{}}
-	if configured != nil {
-		maps.Copy(e.Configured, configured())
 	}
 	var page Page
 	if err := s.readKeeps(ctx, &page, ids, e); err != nil {

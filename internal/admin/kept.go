@@ -524,6 +524,9 @@ func (h *Handler) keptPage(r *http.Request, p keep.Principal, page keep.Page, de
 		if k.Warnings > 0 {
 			entry["warnings"] = k.Warnings
 		}
+		if sum := k.Sum; sum != nil {
+			entry["show"] = map[string]any{"status": sum.Status.String(), "held": sum.Held, "wanted": sum.Wanted}
+		}
 		if t, ok := names[k.TitleKey]; ok {
 			entry["title"] = t.Title
 			if t.Year != 0 {

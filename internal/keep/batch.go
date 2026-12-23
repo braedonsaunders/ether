@@ -41,9 +41,11 @@ type Entry struct {
 	Keep
 	Reasons []Reason
 	Rows    []TitleRow
-	// Warnings is set for a show on the attention list: how many of the
-	// episodes it alone keeps warn. Rows then has the one of them kept first.
+	// Warnings is set for a show: how many of the episodes it alone keeps warn.
+	// On the attention list Rows then has the one of them kept first, on the
+	// searched list it has none.
 	Warnings int
+	Sum      *ShowSum // of a show on the searched list
 }
 
 type TitleRow struct {

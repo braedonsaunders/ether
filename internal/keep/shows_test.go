@@ -91,13 +91,15 @@ func TestShowEpisodeNotListed(t *testing.T) {
 				w.follow(m)
 				w.exact(first)
 				walked := must(svc.List(ctx, Principal{Owner: true}, 0, 10, w.evidence()))
-				if got := listed(w.query("", "", "", "", 1, 10)); !slices.Equal(got, want) || !slices.Equal(listed(KeptList{Page: walked}), want) {
+				// The show has the place of its own, which only the searched list has.
+				both := slices.Sorted(slices.Values(append([]int64{show.ID}, want...)))
+				if got := listed(w.query("", "", "", "", 1, 10)); !slices.Equal(slices.Sorted(slices.Values(got)), both) || !slices.Equal(listed(KeptList{Page: walked}), want) {
 					t.Fatalf("list %v, walk %v, want %v", got, listed(KeptList{Page: walked}), want)
 				}
 				var rows int
 				check(t, w.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM keep_list`).Scan(&rows))
-				if rows != len(want) {
-					t.Fatalf("%d rows, want %d", rows, len(want))
+				if rows != len(both) {
+					t.Fatalf("%d rows, want %d", rows, len(both))
 				}
 			}
 			// Ready by the show alone.
@@ -621,8 +623,8 @@ func TestMirrorShow(t *testing.T) {
 			t.Errorf("episode %d: %+v %t", n, h, ok)
 		}
 	}
-	// Of all these only the two a person keeps are the list's.
-	if m.list.full || len(m.list.ids) != 2 {
+	// Of all these only the two a person keeps and the show itself are the list's.
+	if m.list.full || len(m.list.ids) != 3 || !m.list.ids[show.ID] {
 		t.Errorf("the list is to read %v (full %t)", m.list.ids, m.list.full)
 	}
 }

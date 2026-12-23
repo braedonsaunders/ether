@@ -404,11 +404,12 @@ func (t *Seasons) search(ctx context.Context, st seasonState, f seasonFacts, kee
 // putOff has a season looked at later that could not be looked at.
 func (t *Seasons) putOff(ctx context.Context, season seasonKey) error {
 	return t.Store.WithLeaderTx(ctx, func(tx *sql.Tx) error {
-		now, err := t.Store.WithTx(tx).DatabaseTime(ctx)
+		s := t.Store.WithTx(tx)
+		now, err := s.DatabaseTime(ctx)
 		if err != nil {
 			return err
 		}
-		_, err = tx.ExecContext(ctx, `UPDATE keep_seasons SET look_at=?,waits=? WHERE show_key=? AND season=?`, ms(now.Add(seasonRetry)), SeasonWaitsRetry, season.show, season.season)
+		_, err = s.setSeasons(ctx, SeasonWaitsRetry, `look_at=?`, `show_key=? AND season=?`, ms(now.Add(seasonRetry)), season.show, season.season)
 		return err
 	})
 }

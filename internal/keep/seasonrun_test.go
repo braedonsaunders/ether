@@ -107,6 +107,9 @@ func (h *household) keep(show int64, seasons ...int) Keep {
 	return k
 }
 
+// inUse is the one account, by its provider.
+func (h *household) inUse() map[string]string { return map[string]string{"rd": "a"} }
+
 func (h *household) airs(show int64, season, n int, at time.Time) {
 	key := core.EpisodeKey(show, season, n)
 	h.episode[key] = core.ListedEpisode{Key: key, Season: season, Episode: n, IDs: core.IDs{TMDB: show*10000 + int64(season*100+n)}, AirDate: at}

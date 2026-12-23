@@ -482,6 +482,7 @@ func (s *Store) reconcileShow(ctx context.Context, id int64, read *showRow, epis
 		if !p.next.IsZero() && p.next.Before(at) {
 			at = p.next
 		}
+		st.touchShow(sh.id)
 		over := `narrowed='',`
 		if list == nil {
 			over = `` // what an edit takes away is still to be seen to

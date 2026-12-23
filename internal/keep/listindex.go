@@ -16,8 +16,8 @@ import (
 	"github.com/braedonsaunders/ether/internal/textclip"
 )
 
-// keep_list has one row for each listed film or episode keep (Listed): what
-// the kept list searches, filters, sorts and counts by. It is an index and
+// keep_list has one row for each listed film or episode keep (Listed) and for
+// each kept show: what the kept list searches, filters, sorts and counts by. It is an index and
 // nothing else reads it. What a row of the page says is read again from its sources
 // (readRows), so a row here that is behind can misplace a title for a
 // moment and never says anything wrong of it.
@@ -27,7 +27,9 @@ import (
 // vault records, credentials, a catalogue name, an older server) is found
 // by the list's worker (listWorker), which reads again what the Ready
 // record heard of and has the rows that differ written (RefreshList): so are
-// all rows after an upgrade or a restore. keep_list_reads counts the full
+// all rows after an upgrade or a restore. A show's row says what its episodes come
+// to, so a write to one of those has it read again by the worker as well, once for
+// many of them, and not in the transaction. keep_list_reads counts the full
 // reads asked for and the last of them that finished; until the first has,
 // the list answers ErrPending.
 //
@@ -158,9 +160,11 @@ type listMarks struct {
 	on       bool // rows are kept (listAccounts)
 	keeps    map[int64]bool
 	holds    map[int64]bool
-	changed  bool // what the list says changed (OnListChange)
-	wrote    bool // rows were written from accounts
-	left     bool // a full read must follow
+	shows    map[int64]bool          // whose row the worker is to read again
+	seasons  map[core.RatingKey]bool // shows, by key, of which a season's row was written
+	changed  bool                    // what the list says changed (OnListChange)
+	wrote    bool                    // rows were written from accounts
+	left     bool                    // a full read must follow
 
 	// For the history (noteCopies): the accounts in use, the titles whose
 	// copies are written, and those an add or a tie is told of.
@@ -173,6 +177,12 @@ type listMarks struct {
 // transaction writes the row before it commits. Evidence keys are notes too.
 func (s *Store) touchKeep(id int64) { s.touch(func(m *listMarks) { m.keeps[id] = true }) }
 func (s *Store) touchHold(id int64) { s.touch(func(m *listMarks) { m.holds[id] = true }) }
+
+// touchShow and touchSeason note a write that can change what a show comes to.
+func (s *Store) touchShow(id int64) { s.touch(func(m *listMarks) { m.shows[id] = true }) }
+func (s *Store) touchSeason(show core.RatingKey) {
+	s.touch(func(m *listMarks) { m.seasons[show] = true })
+}
 
 // tellList notes a write that changes what the list says and no row of it.
 func (s *Store) tellList() {
@@ -219,9 +229,15 @@ func (s *Store) onListLeft(fn func()) (remove func()) {
 	return subscribe(&s.changes.mu, &s.changes.listLeft, fn)
 }
 
+// onListShows adds fn to the functions called after a commit with the shows whose
+// row is to be read again.
+func (s *Store) onListShows(fn func(shows []int64)) (remove func()) {
+	return subscribe(&s.changes.mu, &s.changes.listShows, fn)
+}
+
 func (h *changeHook) applyList(m *listMarks) {
 	h.mu.Lock()
-	changed, left := h.listLocal, h.listLeft
+	changed, left, shows := h.listLocal, h.listLeft, h.listShows
 	h.mu.Unlock()
 	if m.wrote {
 		// A full read for changed accounts can have passed these rows
@@ -238,6 +254,11 @@ func (h *changeHook) applyList(m *listMarks) {
 	if m.left {
 		for _, fn := range left {
 			(*fn)()
+		}
+	}
+	if len(m.shows) > 0 {
+		for _, fn := range shows {
+			(*fn)(slices.Sorted(maps.Keys(m.shows)))
 		}
 	}
 }
@@ -261,13 +282,25 @@ func (s *Store) listFlush(ctx context.Context, m *listMarks, evidence []string) 
 			m.keeps[id] = true
 		case kind == "h":
 			m.holds[id] = true
+		case kind == "s":
+			m.shows[id] = true
 		}
 	}
-	if len(m.keeps)+len(m.holds) == 0 && !everything {
+	if len(m.keeps)+len(m.holds)+len(m.seasons) == 0 && !everything {
 		return nil
 	}
 	if ok, err := s.applied(ctx, "keep", 18, 25); err != nil || !ok {
 		return err
+	}
+	for part := range slices.Chunk(slices.Sorted(maps.Keys(m.seasons)), 256) {
+		if err := s.each(ctx, `SELECT id FROM keep_titles WHERE scope='show' AND title_key IN (`+marks(len(part))+`)`, func(rows *sql.Rows) error {
+			var id int64
+			err := rows.Scan(&id)
+			m.shows[id] = true
+			return err
+		}, anys(part)...); err != nil {
+			return err
+		}
 	}
 	for part := range slices.Chunk(slices.Sorted(maps.Keys(m.holds)), 256) {
 		err := s.each(ctx, `SELECT DISTINCT keep_id FROM keep_bindings WHERE hold_id IN (`+marks(len(part))+`)`, func(rows *sql.Rows) error {
@@ -285,11 +318,18 @@ func (s *Store) listFlush(ctx context.Context, m *listMarks, evidence []string) 
 	// row without this change: the press is heard by the list's worker, which
 	// reads the title again.
 	for part := range slices.Chunk(slices.Sorted(maps.Keys(m.keeps)), 256) {
-		err := s.each(ctx, `SELECT r.keep_id FROM keep_reasons r WHERE r.keep_id IN (`+marks(len(part))+`) AND `+showOnlySQL+`
- AND NOT EXISTS(SELECT 1 FROM keep_list l WHERE l.keep_id=r.keep_id)`, func(rows *sql.Rows) error {
+		err := s.each(ctx, `SELECT r.keep_id,r.source,CASE WHEN `+showOnlySQL+` AND NOT EXISTS(SELECT 1 FROM keep_list l WHERE l.keep_id=r.keep_id) THEN 1 ELSE 0 END
+ FROM keep_reasons r WHERE r.keep_id IN (`+marks(len(part))+`) AND r.reason='monitor'`, func(rows *sql.Rows) error {
 			var id int64
-			err := rows.Scan(&id)
-			delete(m.keeps, id)
+			var show string
+			var without int
+			err := rows.Scan(&id, &show, &without)
+			if without != 0 {
+				delete(m.keeps, id)
+			}
+			if id := ShowOf([]Reason{{ReasonMonitor, show}}); id != 0 {
+				m.shows[id] = true
+			}
 			return err
 		}, anys(part)...)
 		if err != nil {
@@ -417,12 +457,29 @@ func (s *Store) listRows(ctx context.Context, keeps []Entry, a ListAccounts) (ma
 	}
 	out := map[int64]listRow{}
 	for _, k := range keeps {
+		if k.Sum != nil {
+			out[k.ID] = k.showRow(names[k.TitleKey])
+			continue
+		}
 		if len(k.Rows) != 1 || !Listed(k.Reasons) {
 			continue // not listed, or no binding yet: the write that adds it writes this row
 		}
 		out[k.ID] = k.listRow(names[k.TitleKey], a.Services)
 	}
 	return out, nil
+}
+
+// showRow is the row of a show. Its state has the numbers the page shows: when they
+// change the list did (OnListChange). Its episodes' files have no one quality, size
+// or service.
+func (k Entry) showRow(t core.Title) listRow {
+	r := listRow{state: fmt.Sprintf("show %d/%d %d", k.Sum.Held, k.Sum.Wanted, k.Warnings), status: k.Sum.Status, warning: store.BoolInt(k.Warnings > 0), keptAt: ms(k.CreatedAt), title: sortTitle(t)}
+	words := searchWords(t.Title)
+	if t.Year != 0 {
+		words = append(words, strconv.Itoa(t.Year))
+	}
+	r.search = strings.Join(words, " ")
+	return r
 }
 
 func (k Entry) listRow(t core.Title, services []ListService) listRow {

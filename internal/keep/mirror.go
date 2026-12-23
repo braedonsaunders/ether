@@ -1111,7 +1111,7 @@ func (m *Mirror) Attach(s *Store, bus clusterbus.Bus, tp TxPublisher) (detach fu
 		return clusterbus.Tag(m.origin, []byte(joined))
 	}
 	// A write of the kept list that a full read of it must follow.
-	stops := []func(){s.onListLeft(func() { m.list.hear(true) })}
+	stops := []func(){s.onListLeft(func() { m.list.hear(true) }), s.onListShows(func(shows []int64) { m.list.hear(false, shows...) })}
 	switch {
 	case tp != nil:
 		stops = append(stops, s.OnEvidenceTx(func(ctx context.Context, tx *sql.Tx, keys []string) error {

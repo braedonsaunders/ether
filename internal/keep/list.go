@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -126,9 +127,10 @@ type FrozenAccount struct {
 	Set             string // names just these copies, for ConfirmLoss
 }
 
-// Query returns the given page (from 1) of up to limit film and episode
-// keeps that q selects, with its totals, in one snapshot. The index chooses
-// and orders the titles; what is said of each is read as Page reads it.
+// Query returns the given page (from 1) of up to limit keeps that q selects, films,
+// episodes that somebody keeps by themselves and shows, with its totals, in one
+// snapshot. The index chooses and orders them; what is said of a title is read as
+// Page reads it, and a show has its Sum in the place of rows.
 func (s Service) Query(ctx context.Context, p Principal, q ListQuery, page, limit int, e Evidence) (out KeptList, err error) {
 	if !p.allows("sources.view") {
 		return out, ErrForbidden
@@ -224,15 +226,16 @@ func (s *Store) frozenAccounts(ctx context.Context, configured map[string]string
 	return out, nil
 }
 
-// readKeeps reads the film and episode keeps of ids, in that order, as
-// readPage reads its page. One that is gone is left out.
+// readKeeps reads the keeps of ids, in that order, the films and the episodes as
+// readPage reads its page. One that is gone is left out, and so is a show nobody
+// keeps any more.
 func (s *Store) readKeeps(ctx context.Context, p *Page, ids []int64, e Evidence) error {
 	if len(ids) == 0 {
 		return nil
 	}
 	in, args := ` IN (`+marks(len(ids))+`)`, anys(ids)
 	keeps := map[int64]Keep{}
-	err := s.each(ctx, `SELECT `+keepColumns+` FROM keep_titles WHERE id`+in+` AND scope='title'`, func(rows *sql.Rows) error {
+	err := s.each(ctx, `SELECT `+keepColumns+` FROM keep_titles WHERE id`+in, func(rows *sql.Rows) error {
 		k, err := scanKeep(rows)
 		keeps[k.ID] = k
 		return err
@@ -240,16 +243,42 @@ func (s *Store) readKeeps(ctx context.Context, p *Page, ids []int64, e Evidence)
 	if err != nil || len(keeps) == 0 {
 		return err
 	}
+	var accounts map[string]string
+	if slices.ContainsFunc(slices.Collect(maps.Values(keeps)), func(k Keep) bool { return k.Scope == ScopeShow }) {
+		if accounts, err = s.accountsNow(ctx, e, ``); err != nil {
+			return err
+		}
+		if ok, err := s.applied(ctx, "keep", showPassStep, seasonTurnStep); err != nil || !ok {
+			return cmp.Or(err, ErrPending)
+		}
+	}
 	found := make([]int64, 0, len(keeps))
 	for _, id := range ids {
-		if k, ok := keeps[id]; ok {
-			p.Keeps = append(p.Keeps, Entry{Keep: k})
-			found = append(found, id)
+		k, ok := keeps[id]
+		if !ok {
+			continue
 		}
+		entry := Entry{Keep: k}
+		if k.Scope == ScopeShow {
+			progress, err := s.showProgress(ctx, id, accounts)
+			if err != nil {
+				return err
+			}
+			if progress == nil {
+				continue
+			}
+			sum := progress.sum()
+			entry.Sum, entry.Warnings = &sum, progress.warns
+		}
+		p.Keeps = append(p.Keeps, entry)
+		found = append(found, id)
+	}
+	if len(found) == 0 {
+		return nil // PostgreSQL takes no empty list
 	}
 	in, args = ` IN (`+marks(len(found))+`)`, anys(found)
 	if err = s.readReasons(ctx, p, in, args...); err != nil {
 		return err
 	}
-	return s.readPageRows(ctx, p, e, ` WHERE b.keep_id`+in, args...)
+	return s.readPageRows(ctx, p, e, ` WHERE b.keep_id`+in, args...) // a show has none
 }

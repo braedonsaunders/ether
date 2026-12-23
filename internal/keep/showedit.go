@@ -330,6 +330,7 @@ func (s *Store) changeShow(ctx context.Context, sh showRow, next ShowPolicy, pro
 
 // showChanged raises a show's revision and has it and its seasons looked at.
 func (s *Store) showChanged(ctx context.Context, id int64) error {
+	s.touchShow(id)
 	at, err := s.DatabaseTime(ctx)
 	if err != nil {
 		return err
