@@ -110,6 +110,18 @@ query parameters; either gets HTTP 400 with code `invalid_request`.
 | `DELETE /ether/api/kept/{key}` | Removes the caller's own reason |
 | `POST /ether/api/kept/{key}/retry` | Runs a timed wait again now |
 | `POST /ether/api/kept/{key}/search` | Searches again |
+| `POST /ether/api/kept/confirm-loss` | The owner accepts what a frozen account has lost |
+
+When too much of what is kept on an account is missing at once, or the
+account lists nothing at all, the account is frozen: none of its copies is
+marked gone until a later reading finds enough of them again or the owner
+confirms the loss. `POST /ether/api/kept/confirm-loss` does that with
+`{"account":"...","set":"..."}`: the configured provider ID, and the name of
+the missing copies as they were shown. It returns `{"confirmed":true}`; those
+copies are gone. When a copy came back, another is missing, the freeze is
+over, or the provider was switched off or uses another key or account,
+nothing is changed and the answer is HTTP 409 with code `changed`. Only the
+owner can do this; anyone else gets HTTP 403.
 
 The list accepts `limit` from 1 to 100 (default 50) and returns `next` when
 another page may follow; pass it back as `after`. With `attention=1` the

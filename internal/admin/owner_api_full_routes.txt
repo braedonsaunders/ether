@@ -329,6 +329,7 @@ PUT /api/kept/{key}
 DELETE /api/kept/{key}
 POST /api/kept/{key}/retry
 POST /api/kept/{key}/search
+POST /api/kept/confirm-loss
 GET /api/releases/pins
 POST /api/releases/pins
 POST /api/releases/pins/batch

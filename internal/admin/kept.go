@@ -19,7 +19,9 @@ import (
 var (
 	errKeptInput = errors.New("invalid kept request")
 	// errKeptKind: these routes keep films and episodes only.
-	errKeptKind = errors.New("only films and episodes can be kept")
+	errKeptKind  = errors.New("only films and episodes can be kept")
+	errKeptOwner = errors.New("only the owner can confirm a loss")
+	errKeptSet   = errors.New("the frozen set changed")
 )
 
 var keptErrors = []struct {
@@ -29,6 +31,8 @@ var keptErrors = []struct {
 }{
 	{[]error{errKeptInput}, http.StatusBadRequest, "invalid_request", "Invalid title or parameters."},
 	{[]error{errKeptKind}, http.StatusBadRequest, "kind_not_supported", "Only films and episodes can be kept for now."},
+	{[]error{errKeptOwner}, http.StatusForbidden, "owner_required", "Only the owner can confirm what an account has lost."},
+	{[]error{errKeptSet}, http.StatusConflict, "changed", "What this account reports has changed since the list was loaded. Load it again."},
 	{[]error{keep.ErrForbidden}, http.StatusForbidden, "forbidden", "This action requires Sources permission."},
 	{[]error{keep.ErrNotFound, core.ErrNotFound, sql.ErrNoRows}, http.StatusNotFound, "not_found", "That title is not kept, or not by you."},
 	{[]error{keep.ErrBusy}, http.StatusConflict, "busy", "This title is still being worked on. Try again when it stops."},
@@ -50,7 +54,9 @@ func (h *Handler) handleKept(w http.ResponseWriter, r *http.Request) {
 	}
 	var out any
 	var err error
-	if r.Method == http.MethodGet || r.Method == http.MethodHead {
+	if _, path, _ := strings.Cut(r.Pattern, " "); path == "/api/kept/confirm-loss" {
+		out, err = h.keptConfirmLoss(r, p)
+	} else if r.Method == http.MethodGet || r.Method == http.MethodHead {
 		out, err = h.keptRead(r, p)
 	} else {
 		out, err = h.keptWrite(r, p)
@@ -98,6 +104,26 @@ func (h *Handler) keptWrite(r *http.Request, p keep.Principal) (any, error) {
 	}
 	batch, err := s.Act(ctx, p, key, keep.Action(r.URL.Path[strings.LastIndexByte(r.URL.Path, '/')+1:]))
 	return map[string]any{"batch": batch}, err
+}
+
+// keptConfirmLoss ends an account's freeze: the owner accepts the missing
+// copies that set names.
+func (h *Handler) keptConfirmLoss(r *http.Request, p keep.Principal) (any, error) {
+	if !p.Owner {
+		return nil, errKeptOwner
+	}
+	var body struct {
+		Account string `json:"account"`
+		Set     string `json:"set"`
+	}
+	if len(r.URL.Query()) != 0 || decodeJSON(r, &body) != nil || body.Account == "" || body.Set == "" || len(body.Set) > 64 {
+		return nil, errKeptInput
+	}
+	err := h.deps.Kept.ConfirmLoss(r.Context(), p, body.Account, body.Set)
+	if errors.Is(err, keep.ErrStale) {
+		err = errKeptSet
+	}
+	return map[string]any{"confirmed": true}, err
 }
 
 // keptRead lists after the cursor "keepId:titleKey" (next), or reads one

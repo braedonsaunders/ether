@@ -1,12 +1,13 @@
 package keep
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"database/sql"
 	"errors"
+	"maps"
 	"strconv"
-	"time"
 
 	"github.com/braedonsaunders/ether/internal/admins"
 	"github.com/braedonsaunders/ether/internal/core"
@@ -86,20 +87,56 @@ func (s Service) Unkeep(ctx context.Context, p Principal, id int64) (bool, error
 	return s.Store.RemoveReason(ctx, id, p.reason())
 }
 
-// ConfirmAccountLoss accepts the current missing set for this freeze.
-// A positive sighting clears the outstanding negative before confirmation.
-func (s Service) ConfirmAccountLoss(ctx context.Context, p Principal, fp string, at time.Time) error {
+// ConfirmLoss ends the freeze of the account a configured provider uses and
+// accepts the missing copies as they were shown (frozenSet): they are gone.
+// When the set has changed since, or the provider no longer uses a frozen
+// account, it changes nothing and returns ErrStale.
+func (s Service) ConfirmLoss(ctx context.Context, p Principal, provider, set string) error {
+	configured := map[string]string{}
+	if s.Configured != nil {
+		// Asked before the transaction holds a lock of the database.
+		maps.Copy(configured, s.Configured())
+	}
+	return s.confirmLoss(ctx, p, set, func(st *Store) (freeze, error) {
+		frozen, err := st.freezes(ctx, configured)
+		for _, f := range frozen {
+			if f.provider == provider {
+				return f, err
+			}
+		}
+		return freeze{}, cmp.Or(err, ErrStale)
+	})
+}
+
+// confirmLoss confirms the set of the freeze that frozen finds inside the
+// transaction.
+func (s Service) confirmLoss(ctx context.Context, p Principal, set string, frozen func(*Store) (freeze, error)) error {
 	if !p.Owner {
 		return ErrForbidden
 	}
-	if fp == "" || at.IsZero() {
-		return ErrStale
-	}
 	return s.Store.tx(ctx, func(tx *sql.Tx) error {
-		if err := changed(tx.ExecContext(ctx, `DELETE FROM keep_account_freezes WHERE account_fp=? AND frozen_at=?`, fp, ms(at))); err != nil {
+		st := s.Store.WithTx(tx)
+		if err := st.lockReadings(ctx); err != nil {
 			return err
 		}
-		now, err := s.Store.WithTx(tx).DatabaseTime(ctx)
+		f, err := frozen(st)
+		if err != nil {
+			return err
+		}
+		// No reading can add a miss now. A copy seen meanwhile only leaves
+		// the set, and the update below then leaves it alone.
+		shown, err := st.frozenSet(ctx, f)
+		if err != nil {
+			return err
+		}
+		if shown != set {
+			return ErrStale
+		}
+		fp := f.account
+		if err := changed(tx.ExecContext(ctx, `DELETE FROM keep_account_freezes WHERE account_fp=? AND frozen_at=?`, fp, f.at)); err != nil {
+			return err
+		}
+		now, err := st.DatabaseTime(ctx)
 		if err != nil {
 			return err
 		}

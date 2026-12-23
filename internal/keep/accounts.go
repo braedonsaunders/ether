@@ -2,8 +2,11 @@ package keep
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/store"
@@ -140,6 +143,31 @@ func (s *Store) freezes(ctx context.Context, configured map[string]string) (out 
 		return err
 	})
 	return out, err
+}
+
+// lockReadings waits for complete readings and confirmations under way, and
+// has later ones wait. It comes before every other lock of a confirmation.
+func (s *Store) lockReadings(ctx context.Context) error {
+	if store.DialectOf(s.pool) != store.Postgres {
+		return nil
+	}
+	_, err := s.db.ExecContext(ctx, `SELECT 1 FROM keep_account_reads ORDER BY provider_id,account_fp FOR UPDATE`)
+	return err
+}
+
+// frozenSet names the missing copies that a frozen account waits with. The
+// name changes with the freeze, the copies and since when each is missing.
+func (s *Store) frozenSet(ctx context.Context, f freeze) (string, error) {
+	sum := sha256.New()
+	fmt.Fprintln(sum, f.at)
+	err := s.each(ctx, `SELECT hold_id,provider_id,item_id,first_miss_at FROM keep_routes WHERE `+missingRoutes+` ORDER BY hold_id,provider_id,item_id`, func(rows *sql.Rows) error {
+		var hold, since int64
+		var provider, item string
+		err := rows.Scan(&hold, &provider, &item, &since)
+		fmt.Fprintf(sum, "%d %q %q %d\n", hold, provider, item, since)
+		return err
+	}, f.account)
+	return hex.EncodeToString(sum.Sum(nil)[:8]), err
 }
 
 // RememberAccount records a resolved user even if the listing fails.
