@@ -454,6 +454,7 @@ func (m *Manager) runHWDetect(w *hwDetectWorker) {
 			if confirmed != keys {
 				m.mu.Lock()
 				if !m.closed && epoch == w.epoch && faultEpoch == w.faultEpoch {
+					m.log.Warn("graphics detection discarded: the device, driver or tools changed while it ran")
 					m.invalidateHardwareFactsLocked()
 				}
 				m.mu.Unlock()

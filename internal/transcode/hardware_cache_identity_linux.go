@@ -11,6 +11,24 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+var procNVIDIA = "/proc/driver/nvidia"
+
+// nvidiaCardIdentity keeps the facts that name a card and its place. Without
+// persistence mode the driver releases an idle card and reports its video BIOS
+// (and, before first use, its UUID) as question marks, so the whole file reads
+// differently before and after a probe wakes the card.
+func nvidiaCardIdentity(information string) string {
+	var facts []string
+	for line := range strings.Lines(information) {
+		name, value, _ := strings.Cut(line, ":")
+		switch name = strings.TrimSpace(name); name {
+		case "Model", "Bus Type", "Bus Location", "Device Minor", "GPU Excluded":
+			facts = append(facts, name+"="+strings.TrimSpace(value))
+		}
+	}
+	return strings.Join(facts, ";")
+}
+
 func hardwareHostIdentity() ([]string, error) {
 	var uname unix.Utsname
 	if err := unix.Uname(&uname); err != nil {
@@ -49,7 +67,7 @@ func hardwareHostIdentity() ([]string, error) {
 	}
 	for _, pattern := range []string{
 		"/etc/os-release",
-		"/proc/driver/nvidia/version", "/proc/driver/nvidia/gpus/*/information",
+		filepath.Join(procNVIDIA, "version"),
 		"/sys/module/amdgpu/srcversion", "/sys/module/i915/srcversion", "/sys/module/xe/srcversion",
 		"/sys/module/nouveau/srcversion", "/sys/module/nvidia/srcversion",
 	} {
@@ -58,6 +76,12 @@ func hardwareHostIdentity() ([]string, error) {
 			if data, err := os.ReadFile(path); err == nil {
 				facts = append(facts, path+":"+strings.TrimSpace(string(data)))
 			}
+		}
+	}
+	cards, _ := filepath.Glob(filepath.Join(procNVIDIA, "gpus", "*", "information"))
+	for _, path := range cards {
+		if data, err := os.ReadFile(path); err == nil {
+			facts = append(facts, path+":"+nvidiaCardIdentity(string(data)))
 		}
 	}
 	return facts, nil
