@@ -128,6 +128,7 @@
   "m_005122fd02243f": "Move a quality rule",
   "m_005176dac18cfa": "Golden light, velvet shadows and a premiere every evening.",
   "m_0053d8fbb06e14": "Gives this block its own break settings (how often, how long, and what plays in them). The channel's style, ident, up next, upcoming shows, off-air screen and corner logo still apply. Switching it on starts from a copy of the channel's current settings.",
+  "m_005488182a8a1c": "More titles have left the list since.",
   "m_0054cda29f9aff": "Leave empty when the server does not ask for one.",
   "m_0056fb1883bf95": "These files will be permanently removed from the Library.",
   "m_0057331f632363": "Found another copy to try if playback needs it.",
@@ -577,6 +578,7 @@
   "m_012aaa90ee9321": "Sci-Fi & Fantasy Series",
   "m_012af5157d87be": "Update not finished",
   "m_012b425631d7d4": "Downloading {progress}%",
+  "m_012c6f81646b26": "These titles have changed since they were read.",
   "m_012c7df016f785": "{node} weight",
   "m_012d2c04fc1eb7": "Automatic limits",
   "m_012df4d37dd0ed": "Profile: {profile} · Resolution: {resolution} · Bitrate: {bitrate}",
@@ -1877,6 +1879,10 @@
   "m_03b7e679ece0cf": "Held connections count against the account's limit even when idle.",
   "m_03b8657ad2fc3d": "The default limit for every viewer except you. A viewer's own limit, set on their Limits page, replaces it.",
   "m_03b88cafd4424f": "Latest season",
+  "m_03b9441badf33c": {
+    "one": "Let go of {count} title",
+    "other": "Let go of {count} titles"
+  },
   "m_03bae56efecd5b": "Built in: off.",
   "m_03bafccf82e325": "Query",
   "m_03bb22d26984ec": "Profile removed",
@@ -1919,6 +1925,10 @@
   "m_03cc6fbd1b82bb": "Why this match",
   "m_03ccfc5d2387ae": "tmdb language region obscure new releases episodes",
   "m_03cd9f733687ae": "Essential settings",
+  "m_03ceca3f027c73": {
+    "one": "This list no longer keeps this title. Nothing is deleted from your accounts.",
+    "other": "This list no longer keeps these {count} titles. Nothing is deleted from your accounts."
+  },
   "m_03cf3a97d03fef": "Style",
   "m_03d0604dda7dc8": "Plex apps, Jellyfin web and Android TV, and Emby apps show pre-rolls. Infuse, Swiftfin, Silo and Stremio don't.",
   "m_03d0e39c427a87": "The download has too many missing pieces",
@@ -3234,6 +3244,10 @@
   "m_068009796a9e4d": "Live events",
   "m_0680c710504ccf": "How Ether picks which titles to keep preloaded on the local shelf.",
   "m_0682629500df7e": "What happened",
+  "m_0682d9830f74a8": {
+    "one": "{count} stopped by hand",
+    "other": "{count} stopped by hand"
+  },
   "m_0682e0d5a78209": "HBO and Max original films and series, curated by the Kometa team on MDBList.",
   "m_06833aab41a35d": "Open the Simkl approval page and enter code {code}.",
   "m_0683db72864373": "Suggested, not applied yet",
@@ -4726,6 +4740,10 @@
   "m_0984cd36524fa6": "Releases chosen by {plugin}; only limits apply",
   "m_0984e05d5d435f": "Method",
   "m_0985beb1e62856": "ffmpeg path",
+  "m_0985e681edda23": {
+    "one": "{count} leaving",
+    "other": "{count} leaving"
+  },
   "m_0986e9a7f96c3e": "Credentials need attention",
   "m_09878a43a4682e": {
     "one": "{count} day old",
@@ -5094,6 +5112,7 @@
   "m_0a39cb2ab8c3e6": "Scores releases while a quality profile picks one.",
   "m_0a3a10de97aa86": "Ether checks your Plex account when playback starts.",
   "m_0a3a5439294342": "Synced {name}",
+  "m_0a3abc910d9949": "Kept lists ({count})",
   "m_0a3ade6027cd64": "Ether restarts by itself when the last stream ends.",
   "m_0a3be5d97afb57": "Age rating",
   "m_0a3ca1526b5bf2": "Moonlit hills, drifting fog and a station that stays up with you.",
@@ -6506,6 +6525,7 @@
   "m_0d32b14d47f526": "{count}h ago",
   "m_0d32e6733bf800": "{used} stored (storage limit {limit})",
   "m_0d330670eab0fb": "this guide",
+  "m_0d33981e385abb": "Allow {title} again",
   "m_0d33bb368e8c90": "Set schedule…",
   "m_0d33f377c07fb0": "Its own profile and limits",
   "m_0d34ea97ef7683": "The time of day when new playback stops for this viewer. What is already playing is allowed to finish.",
@@ -6694,6 +6714,10 @@
   "m_0d8993c8d3ecc5": "Import from Kometa",
   "m_0d89fbcfee5ac6": "New series every",
   "m_0d8b08f99d44ea": "Crew includes {name}",
+  "m_0d8b28e05775a5": {
+    "one": "Let go of {count} title?",
+    "other": "Let go of {count} titles?"
+  },
   "m_0d8b31a09fb2a5": "Fit",
   "m_0d8b347fddae4c": "Mar",
   "m_0d8bf5de2ae1d1": "Releases",
@@ -7304,6 +7328,7 @@
   "m_0ece1036899793": "Custom policy",
   "m_0ece3ddfaaf3a9": "Search {facet}",
   "m_0ece6ca457422c": "{used} of {limit} in use",
+  "m_0ece72285b9149": "Kept lists",
   "m_0ececbfc6886c1": "Create token",
   "m_0ecf2a286fd779": "How long a part-watched title nobody has watched keeps its protection from clearing. Zero uses the default.",
   "m_0ecf4e2249df58": "20 seconds.",
@@ -7709,6 +7734,10 @@
   "m_0f92d4015d732b": "Trakt check failed.",
   "m_0f9362ba9da793": "Christmas season",
   "m_0f93bd54c38e46": "These collections will be deleted for everyone. This can’t be undone.",
+  "m_0f93e3be071958": {
+    "one": "{count} list asks",
+    "other": "{count} lists ask"
+  },
   "m_0f93e881f03a27": "New proxy URL…",
   "m_0f93e9a06cb45a": "Most cached files kept for this library; zero uses the plugin's default or the media budget.",
   "m_0f948591bf3e26": "The key Ether sends to the chosen provider with every score lookup. It is stored encrypted and the page only ever shows a placeholder once it is saved. Ratings cannot be turned on without a key.",
@@ -8339,6 +8368,7 @@
   "m_10cad12b9fc18d": "Passed",
   "m_10caebf41959ff": "All media",
   "m_10cbe051fb5e05": "Created",
+  "m_10cd8c582a3ffe": "Let go",
   "m_10ce2ff577b3d5": "Expose as control…",
   "m_10ce3e7cb6dc0c": "Ether couldn't turn on {name}.",
   "m_10ce56b5aed28e": "Leave unset unless you know exactly which containers the device plays.",
@@ -8768,6 +8798,10 @@
   "m_1191339c081fc0": "{row}: Waiting for a stream",
   "m_1191529f3122f5": "Open explorer",
   "m_11921c9e6f9a34": "Fade during breaks",
+  "m_11923bf5583b8c": {
+    "one": "{count} title let go",
+    "other": "{count} titles let go"
+  },
   "m_11924228918261": "The restored database has problems. Restore an earlier backup.",
   "m_11939ba09f5cca": "List the languages people actually watch in, most wanted first (for example English, then Japanese).",
   "m_1193fd9727038c": "Start from",
@@ -9767,6 +9801,10 @@
   "m_13a4ffa0e767c8": "When next-episode preparation is on, Ether automatically gets the next episode ready at this point in the current one.",
   "m_13a604633a12c3": "Next poster",
   "m_13a644ebdcdae6": "Original languages this viewer's recommendations lean towards.",
+  "m_13a6e98bc2ce28": {
+    "one": "{count} left the list",
+    "other": "{count} left the list"
+  },
   "m_13a6fdeffbaadb": "Pick {rank}",
   "m_13a713e8a5a0eb": "Plans total {amount} {currency} a month · {perPlay} per play this month",
   "m_13a80127f04ee1": "Cluster policy",
@@ -12302,6 +12340,7 @@
   "m_18b52d56def997": "MP4, MOV, MKV, WebM · up to 3 min and 500 MB each",
   "m_18b55f5ee0ca4f": "Folder",
   "m_18b5eee523b250": "Create group",
+  "m_18b6762e6b98af": "No lists are kept",
   "m_18b828ab582532": "All set. Next time, choose Sign in with Plex.",
   "m_18b95b50d0430b": {
     "one": "{bad} of {count} provider degraded",
@@ -12884,6 +12923,7 @@
   "m_19d8d9ad5543db": "Checking the title",
   "m_19d959f01f6516": "Applies once you import a profile from TRaSH Guides or Profilarr.",
   "m_19d9c9ef613653": "Fix the problems first",
+  "m_19da0bfd66982f": "Allow again",
   "m_19db1b21f4a0a1": "Custom override",
   "m_19db3cf014e0d2": "Comfort Sitcoms",
   "m_19db63cdf44fd3": "All styles",

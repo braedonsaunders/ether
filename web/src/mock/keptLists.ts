@@ -101,7 +101,27 @@ export function createKeptListsMock(scene?: KeptListScene) {
     const byID = [...rows.values()].find(({ id }) => id === Number(path.split("/")[2]));
     if (method === "GET" && path === "/kept-lists") {
       const source = query.get("source");
+      if (!source) {
+        start(`collection:${KEPT_LIST_COLLECTION}`);
+        if (rows.size && !rows.has("collection:7")) {
+          if (!rows.has("watchlist:2")) rows.set("watchlist:2", begin("watchlist:2", {}));
+          rows.set(
+            "collection:7",
+            begin("collection:7", { name: undefined, on: false, titles: { left: 6, stopped: 3 } }),
+          );
+        }
+      }
       if (source) start(source);
+      // What a list that is off had leaves it bit by bit.
+      for (const [key, list] of rows) {
+        const { leaving = 0, left = 0, ...titles } = list.titles;
+        const now = Math.min(leaving, 50);
+        if (now)
+          rows.set(key, {
+            ...list,
+            titles: { ...titles, leaving: leaving - now, left: left + now },
+          });
+      }
       const row = source ? rows.get(source) : undefined;
       const answer: KeptListsAnswer = {
         ready: missing.length === 0,
@@ -109,15 +129,18 @@ export function createKeptListsMock(scene?: KeptListScene) {
         lists: source ? (row ? [row] : []) : [...rows.values()],
       };
       if (source)
-        answer.source = !built
-          ? { source, name: nameOf(source), keepable: false, why: "not-built" }
-          : {
-              source,
-              name: nameOf(source),
-              keepable: true,
-              titles: TITLES,
-              ...(scene === "unread" ? { neverRead: true } : {}),
-            };
+        answer.source =
+          source === "collection:7"
+            ? { source, keepable: false, why: "gone" }
+            : !built
+              ? { source, name: nameOf(source), keepable: false, why: "not-built" }
+              : {
+                  source,
+                  name: nameOf(source),
+                  keepable: true,
+                  titles: TITLES,
+                  ...(scene === "unread" ? { neverRead: true } : {}),
+                };
       return ok(answer);
     }
     const choice = body as Partial<KeptList> & { seen?: number };
@@ -170,8 +193,25 @@ export function createKeptListsMock(scene?: KeptListScene) {
       return ok({ list });
     }
     if (!byID) return refuse(404, "not_found");
+    const less = (state: "left" | "stopped", by: number) =>
+      rows.set(byID.source, {
+        ...byID,
+        titles: { ...byID.titles, [state]: (byID.titles[state] ?? 0) - by },
+      });
+    if (method === "DELETE" && path.startsWith(`/kept-lists/${byID.id}/stopped/`)) {
+      less("stopped", 1);
+      return ok({ allowed: true });
+    }
+    if (method === "POST" && path.endsWith("/let-go")) {
+      const letGo = byID.titles.left ?? 0;
+      if (letGo > (body as { seen: number }).seen) return refuse(409, "list_changed");
+      less("left", letGo);
+      return ok({ letGo });
+    }
     if (method === "DELETE" && path === `/kept-lists/${byID.id}`) {
-      rows.set(byID.source, { ...byID, on: false, revision: byID.revision + 1 });
+      const { kept = 0, left = 0, stopped = 0 } = byID.titles;
+      const titles = { leaving: kept, left, stopped };
+      rows.set(byID.source, { ...byID, on: false, revision: byID.revision + 1, titles });
       return ok({ off: true });
     }
     if (method === "POST" && path.endsWith("/answer")) {

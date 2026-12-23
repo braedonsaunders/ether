@@ -1,5 +1,5 @@
 import { Button, Spinner } from "@braedonsaunders/appkit-ui";
-import { useRef, useState } from "react";
+import { useRef, useState, type ReactNode } from "react";
 import { t } from "../../i18n";
 import { useAsync } from "../../lib/hooks";
 import {
@@ -59,16 +59,34 @@ export function useListTitles(id: number | undefined, state: KeptListTitleState,
   };
 }
 
-export function KeepListTitles({ of }: { of: ReturnType<typeof useListTitles> }) {
+export function KeepListTitles({
+  of,
+  gone,
+  action,
+}: {
+  of: ReturnType<typeof useListTitles>;
+  /** Titles that were taken out since they were read. */
+  gone?: ReadonlySet<string>;
+  /** What can be done with one title. */
+  action?: (title: KeptListTitle) => ReactNode;
+}) {
   if (of.error) return <ListError error={of.error} onRetry={() => void of.reload()} />;
+  const titles = gone ? of.titles.filter(({ key }) => !gone.has(key)) : of.titles;
   if (!of.ready) return <Spinner size={16} label={t("Loading titles")} />;
   return (
     <div className="space-y-2">
       <ul className="space-y-1 text-fg">
-        {of.titles.map(({ key, title, year }) => (
-          <li key={key} className="break-words">
-            {title ?? t("Unknown title")}
-            {year ? <span className="text-fg-muted"> ({year})</span> : null}
+        {titles.map((item) => (
+          <li
+            key={item.key}
+            data-title={item.key}
+            className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1"
+          >
+            <span className="min-w-0 flex-1 basis-40 break-words">
+              {item.title ?? t("Unknown title")}
+              {item.year ? <span className="text-fg-muted"> ({item.year})</span> : null}
+            </span>
+            {action?.(item)}
           </li>
         ))}
       </ul>

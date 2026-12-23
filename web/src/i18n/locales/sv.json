@@ -128,6 +128,7 @@
   "m_005122fd02243f": "Flytta en kvalitetsregel",
   "m_005176dac18cfa": "Gyllene ljus, sammetslena skuggor och en premiär varje kväll.",
   "m_0053d8fbb06e14": "Ger blocket egna inställningar för hur ofta pauser kommer, hur länge de varar och vad som visas i dem. Kanalens stil, kanalvinjett, kort för nästa och kommande program, skärmbild vid sändningsuppehåll och hörnlogotyp används fortfarande. När du slår på det här kopieras kanalens aktuella inställningar.",
+  "m_005488182a8a1c": "Fler titlar har lämnat listan sedan dess.",
   "m_0054cda29f9aff": "Lämna tomt om servern inte ber om en.",
   "m_0056fb1883bf95": "Filerna tas bort permanent från biblioteket.",
   "m_0057331f632363": "En annan kopia hittades och kan provas vid behov under uppspelningen.",
@@ -577,6 +578,7 @@
   "m_012aaa90ee9321": "Sci-fi- och fantasyserier",
   "m_012af5157d87be": "Uppdateringen är inte klar",
   "m_012b425631d7d4": "Laddar ner {progress} %",
+  "m_012c6f81646b26": "De här titlarna har ändrats sedan de lästes.",
   "m_012c7df016f785": "Vikt för {node}",
   "m_012d2c04fc1eb7": "Automatiska gränser",
   "m_012df4d37dd0ed": "Profil: {profile} · Upplösning: {resolution} · Bithastighet: {bitrate}",
@@ -1877,6 +1879,10 @@
   "m_03b7e679ece0cf": "Öppna anslutningar räknas mot kontots gräns även när de inte används.",
   "m_03b8657ad2fc3d": "Standardgränsen för alla tittare utom dig. En tittares egen gräns på sidan Begränsningar ersätter den.",
   "m_03b88cafd4424f": "Senaste säsongen",
+  "m_03b9441badf33c": {
+    "one": "Släpp {count} titel",
+    "other": "Släpp {count} titlar"
+  },
   "m_03bae56efecd5b": "Inbyggt: av.",
   "m_03bafccf82e325": "Fråga",
   "m_03bb22d26984ec": "Profilen togs bort",
@@ -1919,6 +1925,10 @@
   "m_03cc6fbd1b82bb": "Varför denna matchning",
   "m_03ccfc5d2387ae": "tmdb språk region okända nya släpp avsnitt",
   "m_03cd9f733687ae": "Viktiga inställningar",
+  "m_03ceca3f027c73": {
+    "one": "Den här listan sparar inte längre den här titeln. Inget tas bort från dina konton.",
+    "other": "Den här listan sparar inte längre de här {count} titlarna. Inget tas bort från dina konton."
+  },
   "m_03cf3a97d03fef": "Utseende",
   "m_03d0604dda7dc8": "Plex-appar, Jellyfin på webben och Android TV samt Emby-appar visar pre-rolls. Infuse, Swiftfin, Silo och Stremio gör det inte.",
   "m_03d0e39c427a87": "Det saknas för många delar i nedladdningen",
@@ -3231,6 +3241,10 @@
   "m_068009796a9e4d": "Livehändelser",
   "m_0680c710504ccf": "Hur Ether väljer vilka titlar som ska hämtas i förväg till den lokala hyllan.",
   "m_0682629500df7e": "Vad som hände",
+  "m_0682d9830f74a8": {
+    "one": "{count} stoppad för hand",
+    "other": "{count} stoppade för hand"
+  },
   "m_0682e0d5a78209": "HBO och Max originalfilmer och serier, kurerade av Kometa-teamet på MDBList.",
   "m_06833aab41a35d": "Öppna Simkls godkännandesida och ange koden {code}.",
   "m_0683db72864373": "Förslag, ännu inte tillämpade",
@@ -4724,6 +4738,10 @@
   "m_0984cd36524fa6": "Utgåvor valda av {plugin}; endast gränser gäller",
   "m_0984e05d5d435f": "Metod",
   "m_0985beb1e62856": "ffmpeg-sökväg",
+  "m_0985e681edda23": {
+    "one": "{count} lämnar listan",
+    "other": "{count} lämnar listan"
+  },
   "m_0986e9a7f96c3e": "Kontrollera inloggningsuppgifterna",
   "m_09878a43a4682e": {
     "one": "{count} dag gammal",
@@ -5092,6 +5110,7 @@
   "m_0a39cb2ab8c3e6": "Poängsätter utgåvor medan en kvalitetsprofil väljer en.",
   "m_0a3a10de97aa86": "Ether kontrollerar ditt Plex-konto när uppspelningen startar.",
   "m_0a3a5439294342": "Synkade {name}",
+  "m_0a3abc910d9949": "Sparade listor ({count})",
   "m_0a3ade6027cd64": "Ether startar om av sig själv när den sista strömmen slutar.",
   "m_0a3be5d97afb57": "Åldersgräns",
   "m_0a3ca1526b5bf2": "Månbelysta kullar, svepande dimma och en kanal som håller dig sällskap i natten.",
@@ -6499,6 +6518,7 @@
   "m_0d32b14d47f526": "{count} tim sedan",
   "m_0d32e6733bf800": "{used} lagrade (lagringsgräns {limit})",
   "m_0d330670eab0fb": "den här guiden",
+  "m_0d33981e385abb": "Tillåt {title} igen",
   "m_0d33bb368e8c90": "Ange schema …",
   "m_0d33f377c07fb0": "Egen profil och gränser",
   "m_0d34ea97ef7683": "Tiden på dagen när tittaren inte får börja spela upp något nytt. Det som redan spelas får spelas klart.",
@@ -6687,6 +6707,10 @@
   "m_0d8993c8d3ecc5": "Importera från Kometa",
   "m_0d89fbcfee5ac6": "Nya serier var",
   "m_0d8b08f99d44ea": "{name} ingår i produktionsteamet",
+  "m_0d8b28e05775a5": {
+    "one": "Släppa {count} titel?",
+    "other": "Släppa {count} titlar?"
+  },
   "m_0d8b31a09fb2a5": "Anpassning",
   "m_0d8b347fddae4c": "mars",
   "m_0d8bf5de2ae1d1": "Releaser",
@@ -7297,6 +7321,7 @@
   "m_0ece1036899793": "Egen policy",
   "m_0ece3ddfaaf3a9": "Sök i {facet}",
   "m_0ece6ca457422c": "{used} av {limit} används",
+  "m_0ece72285b9149": "Sparade listor",
   "m_0ececbfc6886c1": "Skapa token",
   "m_0ecf2a286fd779": "Hur länge en påbörjad titel som ingen längre tittar på skyddas från rensning. Noll använder standardvärdet.",
   "m_0ecf4e2249df58": "20 sekunder.",
@@ -7702,6 +7727,10 @@
   "m_0f92d4015d732b": "Det gick inte att kontrollera Trakt.",
   "m_0f9362ba9da793": "Jultiden",
   "m_0f93bd54c38e46": "De här samlingarna raderas för alla. Det går inte att ångra.",
+  "m_0f93e3be071958": {
+    "one": "{count} lista frågar",
+    "other": "{count} listor frågar"
+  },
   "m_0f93e881f03a27": "Ny proxy-URL…",
   "m_0f93e9a06cb45a": "Hur mycket plats bibliotekets cachade filer får ta. Noll använder insticksprogrammets standardvärde eller mediegränsen.",
   "m_0f948591bf3e26": "Nyckeln som Ether skickar till den valda leverantören vid varje uppslag. Den lagras krypterad. När den har sparats visar sidan bara en maskerad nyckel. Betyg kan bara slås på om en nyckel har angetts.",
@@ -8332,6 +8361,7 @@
   "m_10cad12b9fc18d": "Godkänd",
   "m_10caebf41959ff": "Alla medier",
   "m_10cbe051fb5e05": "Skapad",
+  "m_10cd8c582a3ffe": "Släpp",
   "m_10ce2ff577b3d5": "Gör tillgänglig som reglage…",
   "m_10ce3e7cb6dc0c": "Ether kunde inte slå på {name}.",
   "m_10ce56b5aed28e": "Lämna utan inställning om du inte vet exakt vilka behållare enheten kan spela upp.",
@@ -8761,6 +8791,10 @@
   "m_1191339c081fc0": "{row}: Väntar på en ström",
   "m_1191529f3122f5": "Öppna utforskaren",
   "m_11921c9e6f9a34": "Tona ut under pauser",
+  "m_11923bf5583b8c": {
+    "one": "{count} titel släppt",
+    "other": "{count} titlar släppta"
+  },
   "m_11924228918261": "Den återställda databasen har problem. Återställ en tidigare säkerhetskopia.",
   "m_11939ba09f5cca": "Lista språken som tittarna använder, med det mest önskade först, till exempel engelska och sedan japanska.",
   "m_1193fd9727038c": "Börja från",
@@ -9760,6 +9794,10 @@
   "m_13a4ffa0e767c8": "När förberedelse är på gör Ether automatiskt nästa avsnitt redo vid den här punkten i det aktuella avsnittet.",
   "m_13a604633a12c3": "Nästa affisch",
   "m_13a644ebdcdae6": "Originalspråk som tittarens rekommendationer föredrar.",
+  "m_13a6e98bc2ce28": {
+    "one": "{count} borta från listan",
+    "other": "{count} borta från listan"
+  },
   "m_13a6fdeffbaadb": "Val {rank}",
   "m_13a713e8a5a0eb": "Abonnemang totalt {amount} {currency} i månaden · {perPlay} per uppspelning den här månaden",
   "m_13a80127f04ee1": "Klusterpolicy",
@@ -12292,6 +12330,7 @@
   "m_18b52d56def997": "MP4, MOV, MKV, WebM · högst 3 min och 500 MB vardera",
   "m_18b55f5ee0ca4f": "Mapp",
   "m_18b5eee523b250": "Skapa grupp",
+  "m_18b6762e6b98af": "Inga listor sparas",
   "m_18b828ab582532": "Klart. Välj Logga in med Plex nästa gång.",
   "m_18b95b50d0430b": {
     "one": "{bad} av {count} leverantör nedsatt",
@@ -12869,6 +12908,7 @@
   "m_19d8d9ad5543db": "Kontrollerar titeln",
   "m_19d959f01f6516": "Gäller när du importerar en profil från TRaSH Guides eller Profilarr.",
   "m_19d9c9ef613653": "Åtgärda problemen först",
+  "m_19da0bfd66982f": "Tillåt igen",
   "m_19db1b21f4a0a1": "Anpassat åsidosättande",
   "m_19db3cf014e0d2": "Mysiga sitcomserier",
   "m_19db63cdf44fd3": "Alla stilar",

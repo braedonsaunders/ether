@@ -128,6 +128,7 @@
   "m_005122fd02243f": "Siirrä laatusääntöä",
   "m_005176dac18cfa": "Kultaista valoa, samettisia varjoja ja ensi-ilta joka ilta.",
   "m_0053d8fbb06e14": "Antaa tälle ohjelmalohkolle omat taukoasetukset: tiheyden, pituuden ja sisällön. Kanavan tyyli, kanavatunnus, Seuraavaksi-kortti, tulevat ohjelmat, lähetyskatkon ruutu ja kulmalogo pysyvät käytössä. Käyttöönotto kopioi kanavan nykyiset asetukset.",
+  "m_005488182a8a1c": "Lisää nimikkeitä on sittemmin poistunut listalta.",
   "m_0054cda29f9aff": "Jätä tyhjäksi, jos palvelin ei pyydä avainta.",
   "m_0056fb1883bf95": "Nämä tiedostot poistetaan kirjastosta pysyvästi.",
   "m_0057331f632363": "Toinen kopio löytyi kokeiltavaksi, jos sitä tarvitaan toiston aikana.",
@@ -577,6 +578,7 @@
   "m_012aaa90ee9321": "Scifi- ja fantasiasarjat",
   "m_012af5157d87be": "Päivitys on kesken",
   "m_012b425631d7d4": "Ladataan {progress} %",
+  "m_012c6f81646b26": "Nämä nimikkeet ovat muuttuneet lukemisen jälkeen.",
   "m_012c7df016f785": "Paino: {node}",
   "m_012d2c04fc1eb7": "Automaattiset rajat",
   "m_012df4d37dd0ed": "Profiili: {profile} · Tarkkuus: {resolution} · Bittinopeus: {bitrate}",
@@ -1877,6 +1879,10 @@
   "m_03b7e679ece0cf": "Auki pidetyt yhteydet lasketaan tilin rajaan myös käyttämättöminä.",
   "m_03b8657ad2fc3d": "Oletusraja kaikille muille katsojille paitsi sinulle. Katsojan oma Rajoitukset-sivulla asetettu raja korvaa sen.",
   "m_03b88cafd4424f": "Uusin kausi",
+  "m_03b9441badf33c": {
+    "one": "Vapauta {count} nimike",
+    "other": "Vapauta {count} nimikettä"
+  },
   "m_03bae56efecd5b": "Oletus: pois.",
   "m_03bafccf82e325": "Kysely",
   "m_03bb22d26984ec": "Profiili poistettu",
@@ -1919,6 +1925,10 @@
   "m_03cc6fbd1b82bb": "Miksi tämä yhdistäminen",
   "m_03ccfc5d2387ae": "tmdb kieli alue harvinaiset uutuudet jaksot",
   "m_03cd9f733687ae": "Tärkeimmät asetukset",
+  "m_03ceca3f027c73": {
+    "one": "Tämä lista ei enää säilytä tätä nimikettä. Tileiltäsi ei poisteta mitään.",
+    "other": "Tämä lista ei enää säilytä näitä {count} nimikettä. Tileiltäsi ei poisteta mitään."
+  },
   "m_03cf3a97d03fef": "Ulkoasu",
   "m_03d0604dda7dc8": "Plex-sovellukset, Jellyfin verkossa ja Android TV:ssä sekä Emby-sovellukset näyttävät pre-rollit. Infuse, Swiftfin, Silo ja Stremio eivät näytä.",
   "m_03d0e39c427a87": "Latauksesta puuttuu liian monta osaa",
@@ -3231,6 +3241,10 @@
   "m_068009796a9e4d": "Livetapahtumat",
   "m_0680c710504ccf": "Miten Ether valitsee nimikkeet, jotka pidetään esiladattuina paikallisella hyllyllä.",
   "m_0682629500df7e": "Mitä tapahtui",
+  "m_0682d9830f74a8": {
+    "one": "Käsin lopetettuja: {count}",
+    "other": "Käsin lopetettuja: {count}"
+  },
   "m_0682e0d5a78209": "HBO:n ja Maxin alkuperäisiä elokuvia ja sarjoja, jotka Kometa-tiimi kuratoi MDBListissä.",
   "m_06833aab41a35d": "Avaa Simklin hyväksymissivu ja anna koodi {code}.",
   "m_0683db72864373": "Ehdotuksia ei ole vielä otettu käyttöön",
@@ -4724,6 +4738,10 @@
   "m_0984cd36524fa6": "Julkaisut valitsee {plugin}; vain rajat pätevät",
   "m_0984e05d5d435f": "Menetelmä",
   "m_0985beb1e62856": "ffmpegin polku",
+  "m_0985e681edda23": {
+    "one": "Poistumassa listalta: {count}",
+    "other": "Poistumassa listalta: {count}"
+  },
   "m_0986e9a7f96c3e": "Tarkista tunnistetiedot",
   "m_09878a43a4682e": {
     "one": "{count} päivän ikäinen",
@@ -5092,6 +5110,7 @@
   "m_0a39cb2ab8c3e6": "Pisteyttää julkaisut, kun laatuprofiili valitsee yhden.",
   "m_0a3a10de97aa86": "Ether tarkistaa Plex-tilisi toiston alkaessa.",
   "m_0a3a5439294342": "{name} synkronoitu",
+  "m_0a3abc910d9949": "Säilytettävät listat ({count})",
   "m_0a3ade6027cd64": "Ether käynnistyy itse uudelleen, kun viimeinen toisto päättyy.",
   "m_0a3be5d97afb57": "Ikäraja",
   "m_0a3ca1526b5bf2": "Kuun valaisemat kukkulat, leijuva sumu ja kanava, joka valvoo kanssasi.",
@@ -6499,6 +6518,7 @@
   "m_0d32b14d47f526": "{count} t sitten",
   "m_0d32e6733bf800": "{used} tallennettu (tallennusraja {limit})",
   "m_0d330670eab0fb": "tämä opas",
+  "m_0d33981e385abb": "Salli {title} uudelleen",
   "m_0d33bb368e8c90": "Aseta aikataulu…",
   "m_0d33f377c07fb0": "Oma profiili ja rajoitukset",
   "m_0d34ea97ef7683": "Kellonaika, jolloin tämä katselija ei voi aloittaa uutta toistoa. Meneillään oleva toisto saa jatkua loppuun.",
@@ -6687,6 +6707,10 @@
   "m_0d8993c8d3ecc5": "Tuo Kometasta",
   "m_0d89fbcfee5ac6": "Uudet sarjat joka",
   "m_0d8b08f99d44ea": "Työryhmässä {name}",
+  "m_0d8b28e05775a5": {
+    "one": "Vapautetaanko {count} nimike?",
+    "other": "Vapautetaanko {count} nimikettä?"
+  },
   "m_0d8b31a09fb2a5": "Sovitus",
   "m_0d8b347fddae4c": "maalis",
   "m_0d8bf5de2ae1d1": "Julkaisut",
@@ -7297,6 +7321,7 @@
   "m_0ece1036899793": "Oma käytäntö",
   "m_0ece3ddfaaf3a9": "Hae: {facet}",
   "m_0ece6ca457422c": "Käytössä {used} / {limit}",
+  "m_0ece72285b9149": "Säilytettävät listat",
   "m_0ececbfc6886c1": "Luo tunnus",
   "m_0ecf2a286fd779": "Kuinka kauan kesken jäänyt nimike pysyy suojassa tyhjennykseltä, kun kukaan ei jatka katselua. Nolla käyttää oletusta.",
   "m_0ecf4e2249df58": "20 sekuntia.",
@@ -7702,6 +7727,10 @@
   "m_0f92d4015d732b": "Traktin tarkistus epäonnistui.",
   "m_0f9362ba9da793": "joulun aikaa",
   "m_0f93bd54c38e46": "Nämä kokoelmat poistetaan kaikilta. Toimintoa ei voi perua.",
+  "m_0f93e3be071958": {
+    "one": "{count} lista kysyy",
+    "other": "{count} listaa kysyy"
+  },
   "m_0f93e881f03a27": "Uusi välityspalvelimen URL…",
   "m_0f93e9a06cb45a": "Tämän kirjaston välimuistiin jätettävien tiedostojen enimmäismäärä. Nolla käyttää lisäosan oletusta tai mediabudjettia.",
   "m_0f948591bf3e26": "Avain, jonka Ether lähettää valitulle palveluntarjoajalle jokaisessa arvosanahaussa. Avain tallennetaan salattuna, ja sivu näyttää sen jälkeen vain peitetyn arvon. Arvosanat vaativat avaimen.",
@@ -8332,6 +8361,7 @@
   "m_10cad12b9fc18d": "Hyväksytty",
   "m_10caebf41959ff": "Kaikki media",
   "m_10cbe051fb5e05": "Luotu",
+  "m_10cd8c582a3ffe": "Vapauta",
   "m_10ce2ff577b3d5": "Näytä säätimenä…",
   "m_10ce3e7cb6dc0c": "Ether ei voinut ottaa pre-rollia {name} käyttöön.",
   "m_10ce56b5aed28e": "Jätä asettamatta, ellet tiedä tarkasti, mitä säiliömuotoja laite voi toistaa.",
@@ -8761,6 +8791,10 @@
   "m_1191339c081fc0": "{row}: Odottaa suoratoistolähdettä",
   "m_1191529f3122f5": "Avaa selain",
   "m_11921c9e6f9a34": "Häivytä tauoilla",
+  "m_11923bf5583b8c": {
+    "one": "Vapautettuja nimikkeitä: {count}",
+    "other": "Vapautettuja nimikkeitä: {count}"
+  },
   "m_11924228918261": "Palautetussa tietokannassa on ongelmia. Palauta aiempi varmuuskopio.",
   "m_11939ba09f5cca": "Listaa kielet, joilla käyttäjät oikeasti katsovat, mieluisin ensin, esimerkiksi englanti ja sitten japani.",
   "m_1193fd9727038c": "Aloita kohteesta",
@@ -9760,6 +9794,10 @@
   "m_13a4ffa0e767c8": "Kun valmistelu on käytössä, Ether valmistelee seuraavan jakson automaattisesti tässä kohdassa nykyistä jaksoa.",
   "m_13a604633a12c3": "Seuraava juliste",
   "m_13a644ebdcdae6": "Alkuperäiset kielet, joita suositaan tämän katselijan suosituksissa.",
+  "m_13a6e98bc2ce28": {
+    "one": "Poissa listalta: {count}",
+    "other": "Poissa listalta: {count}"
+  },
   "m_13a6fdeffbaadb": "Valinta {rank}",
   "m_13a713e8a5a0eb": "Tilaukset yhteensä {amount} {currency} kuukaudessa · {perPlay} toistoa kohden tässä kuussa",
   "m_13a80127f04ee1": "Klusterin käytäntö",
@@ -12292,6 +12330,7 @@
   "m_18b52d56def997": "MP4, MOV, MKV, WebM · enintään 3 min ja 500 MB kukin",
   "m_18b55f5ee0ca4f": "Kansio",
   "m_18b5eee523b250": "Luo ryhmä",
+  "m_18b6762e6b98af": "Listoja ei säilytetä",
   "m_18b828ab582532": "Valmista. Valitse ensi kerralla Kirjaudu Plexillä.",
   "m_18b95b50d0430b": {
     "one": "{bad} / {count} palveluntarjoajasta heikentynyt",
@@ -12869,6 +12908,7 @@
   "m_19d8d9ad5543db": "Tarkistetaan nimikettä",
   "m_19d959f01f6516": "Koskee profiileja, jotka on tuotu TRaSH Guidesista tai Profilarrista.",
   "m_19d9c9ef613653": "Korjaa ongelmat ensin",
+  "m_19da0bfd66982f": "Salli uudelleen",
   "m_19db1b21f4a0a1": "Mukautettu ohitus",
   "m_19db3cf014e0d2": "Hyvän mielen tilannekomediat",
   "m_19db63cdf44fd3": "Kaikki tyylit",

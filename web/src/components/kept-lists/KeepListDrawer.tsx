@@ -14,6 +14,7 @@ import { ApiError, api } from "../../lib/api";
 import { useInterval } from "../../lib/hooks";
 import {
   KEEP_EVERYTHING,
+  OFF_STATES,
   TITLE_STATES,
   choiceLine,
   gatheringLine,
@@ -22,6 +23,7 @@ import {
   keptListName,
   keptListWords,
   keptListsApi,
+  offersKeeping,
   sameChoice,
   troubleLine,
   whyNotLine,
@@ -38,6 +40,7 @@ import {
   type ChoiceDraft,
 } from "./KeepListChoice";
 import { KeepListPreview, useListPreview, type PreviewedChoice } from "./KeepListPreview";
+import { KeepListStates } from "./KeepListStates";
 import { KeepListTitles, useListTitles } from "./KeepListTitles";
 import { ListError } from "./ListError";
 import type { KeptListView } from "./useKeptList";
@@ -102,12 +105,14 @@ export function KeepListDrawer({
   const asking = list?.on ? (list.titles.asking ?? 0) : 0;
   // A new choice would take what is asked about with it: the answer comes first.
   const choosing = there && manage && (!list?.on || (changing && keepable && !asking));
+  const leaving = !!list && !list.on && !!list.titles.leaving;
   const saved = list ? choiceOf(list) : KEEP_EVERYTHING;
   const draft = touched?.draft ?? draftOf(saved);
   const choice = choiceOfDraft(draft);
   const preview = useListPreview(
     source,
-    choosing && keepable && choice && !loading && !error
+    // While titles leave a list that is off it is read again and again: that voids nothing.
+    choosing && keepable && choice && (!loading || leaving) && !error
       ? { choice, revision: list?.revision, beside: view.beside }
       : null,
     !!draft.typing,
@@ -117,7 +122,7 @@ export function KeepListDrawer({
     "asking",
     `${list?.revision} ${asking}`,
   );
-  useInterval(view.poll, choosing || view.writing ? null : POLL_MS);
+  useInterval(view.poll, (choosing && !leaving) || view.writing ? null : POLL_MS);
 
   const settle = (failed: Failed, now: KeptListsAnswer) => {
     setFailed(null);
@@ -143,12 +148,16 @@ export function KeepListDrawer({
     if (failed && data && data !== failed.known && !loading && !error) settle(failed, data);
   });
 
-  /** One write, and what is there after it. After the drawer is closed only that is read. */
-  const act = (
+  /**
+   * One write, and what is there after it, which is returned once the write was made. After
+   * the drawer is closed only that is read.
+   */
+  const act = async (
     send: () => Promise<unknown>,
     { done, chosen = false }: Pick<Failed, "done"> & { chosen?: boolean } = {},
-  ) =>
-    view.write(async () => {
+  ) => {
+    let then: KeptListsAnswer | undefined;
+    await view.write(async () => {
       setNote(null);
       let error: unknown;
       let ok = false;
@@ -160,11 +169,14 @@ export function KeepListDrawer({
       }
       if (ok && chosen && alive.current) finish();
       const now = await refresh();
+      if (ok) then = now;
       if (ok || !alive.current) return;
       const failed = { error, done, chosen, revision: list?.revision, known: data };
       if (now) settle(failed, now);
       else setFailed(failed);
     });
+    return then;
+  };
   const keep = ({ choice, revision, preview }: PreviewedChoice) => {
     setTouched({ draft: draftOf(choice), revision });
     void act(
@@ -258,13 +270,24 @@ export function KeepListDrawer({
       ))
     ) : null;
   const again = () => void refresh();
+  const states = TITLE_STATES.filter(
+    ({ state }) => list?.titles[state] && (list.on || OFF_STATES.has(state)),
+  );
+  const rows =
+    list && states.length ? (
+      <KeepListStates list={list} states={states} manage={manage} busy={busy} act={act} />
+    ) : null;
   // Another choice came from elsewhere while this one was being made.
   const overtaken = choosing && !!touched && touched.revision !== list?.revision && !view.writing;
 
   return (
     <Drawer
       open
-      title={list?.on ? t("Kept titles") : t("Keep titles")}
+      title={
+        data && manage && !list?.on && offersKeeping(data) && data.source?.why !== "gone"
+          ? t("Keep titles")
+          : t("Kept titles")
+      }
       description={keptListName({ source, name: view.name })}
       onClose={onClose}
       footer={
@@ -322,6 +345,7 @@ export function KeepListDrawer({
                 list={list}
                 off={data.missing.includes("keep")}
                 asked={asking ? <KeepListTitles of={asked} /> : null}
+                rows={rows}
                 manage={manage}
                 keepable={keepable}
                 busy={busy}
@@ -335,6 +359,7 @@ export function KeepListDrawer({
             ) : (
               <p className="text-fg-muted">{t("Off")}</p>
             )}
+            {list?.on ? null : rows}
           </>
         )}
       </div>
@@ -369,6 +394,7 @@ function On({
   list,
   off,
   asked,
+  rows,
   manage,
   keepable,
   busy,
@@ -380,6 +406,8 @@ function On({
   off: boolean;
   /** The titles it asks about. */
   asked: ReactNode;
+  /** Its numbers, null without any. */
+  rows: ReactNode;
   manage: boolean;
   keepable: boolean;
   busy: boolean;
@@ -387,7 +415,6 @@ function On({
   onStop: () => void;
 }) {
   const asking = list.titles.asking ?? 0;
-  const states = TITLE_STATES.filter(({ state }) => list.titles[state]);
   const lines = [off ? keepOffLine() : null, gatheringLine(list), troubleLine(list)].filter(
     Boolean,
   );
@@ -413,17 +440,8 @@ function On({
         <p className="font-medium text-fg">{choiceLine(list)}</p>
         <p className="mt-0.5 text-fg-muted">{choiceDetails(list)}</p>
       </div>
-      {states.length ? (
-        <dl className="divide-y divide-border">
-          {states.map(({ state, label }) => (
-            <div key={state} className="flex min-h-10 items-center justify-between gap-4 py-1.5">
-              <dt className="min-w-0 break-words text-fg-muted">{label}</dt>
-              <dd className="shrink-0 tabular-nums text-fg">
-                {tn(list.titles[state] ?? 0, "{count} title", "{count} titles")}
-              </dd>
-            </div>
-          ))}
-        </dl>
+      {rows ? (
+        rows
       ) : !asking && !list.gathering && !list.has ? (
         <p className="text-fg-muted">{t("No titles yet")}</p>
       ) : null}

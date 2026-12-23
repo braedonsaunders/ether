@@ -128,6 +128,7 @@
   "m_005122fd02243f": "Mover regra de qualidade",
   "m_005176dac18cfa": "Luz dourada, sombras aveludadas e uma estreia toda noite.",
   "m_0053d8fbb06e14": "Dá ao bloco seu próprio esquema de frequência, duração e conteúdo dos intervalos. O estilo, a identificação, os próximos programas, a tela fora do ar e o logotipo continuam sendo os do canal. Ao ativar, o Ether começa com uma cópia dos ajustes atuais.",
+  "m_005488182a8a1c": "Desde então, mais títulos saíram da lista.",
   "m_0054cda29f9aff": "Deixe em branco se o servidor não pedir uma.",
   "m_0056fb1883bf95": "Estes arquivos serão removidos permanentemente da biblioteca.",
   "m_0057331f632363": "Foi encontrada outra cópia para testar se for preciso durante a reprodução.",
@@ -586,6 +587,7 @@
   "m_012aaa90ee9321": "Séries de ficção científica e fantasia",
   "m_012af5157d87be": "Atualização não concluída",
   "m_012b425631d7d4": "Baixando {progress}%",
+  "m_012c6f81646b26": "Estes títulos mudaram desde que foram lidos.",
   "m_012c7df016f785": "Peso de {node}",
   "m_012d2c04fc1eb7": "Limites automáticos",
   "m_012df4d37dd0ed": "Perfil: {profile} · Resolução: {resolution} · Taxa de bits: {bitrate}",
@@ -1921,6 +1923,11 @@
   "m_03b7e679ece0cf": "Conexões reservadas contam para o limite mesmo se não estiverem em uso.",
   "m_03b8657ad2fc3d": "O limite padrão para todos os espectadores, exceto você. O limite próprio de um espectador, definido na página Limites dele, o substitui.",
   "m_03b88cafd4424f": "Temporada mais recente",
+  "m_03b9441badf33c": {
+    "one": "Soltar {count} título",
+    "many": "Soltar {count} de títulos",
+    "other": "Soltar {count} títulos"
+  },
   "m_03bae56efecd5b": "Padrão: desligado.",
   "m_03bafccf82e325": "Consulta",
   "m_03bb22d26984ec": "Perfil removido",
@@ -1963,6 +1970,11 @@
   "m_03cc6fbd1b82bb": "Por que esta associação",
   "m_03ccfc5d2387ae": "tmdb idioma região pouco conhecidos lançamentos episódios",
   "m_03cd9f733687ae": "Configurações essenciais",
+  "m_03ceca3f027c73": {
+    "one": "Esta lista deixa de guardar este título. Nada é excluído das suas contas.",
+    "many": "Esta lista deixa de guardar estes {count} de títulos. Nada é excluído das suas contas.",
+    "other": "Esta lista deixa de guardar estes {count} títulos. Nada é excluído das suas contas."
+  },
   "m_03cf3a97d03fef": "Visual",
   "m_03d0604dda7dc8": "Os apps do Plex, o Jellyfin na web e no Android TV e os apps do Emby mostram pre-rolls. Infuse, Swiftfin, Silo e Stremio, não.",
   "m_03d0e39c427a87": "Faltam partes demais no download",
@@ -3297,6 +3309,11 @@
   "m_068009796a9e4d": "Eventos ao vivo",
   "m_0680c710504ccf": "Como o Ether escolhe quais títulos baixar por inteiro com antecedência.",
   "m_0682629500df7e": "O que aconteceu",
+  "m_0682d9830f74a8": {
+    "one": "Parados manualmente: {count}",
+    "many": "Parados manualmente: {count}",
+    "other": "Parados manualmente: {count}"
+  },
   "m_0682e0d5a78209": "Filmes e séries originais da HBO e Max, com curadoria da equipe Kometa no MDBList.",
   "m_06833aab41a35d": "Abra a página de aprovação do Simkl e digite o código {code}.",
   "m_0683db72864373": "Sugestões ainda não aplicadas",
@@ -4826,6 +4843,11 @@
   "m_0984cd36524fa6": "Lançamentos escolhidos por {plugin}; apenas os limites se aplicam",
   "m_0984e05d5d435f": "Método",
   "m_0985beb1e62856": "Caminho do ffmpeg",
+  "m_0985e681edda23": {
+    "one": "Saindo da lista: {count}",
+    "many": "Saindo da lista: {count}",
+    "other": "Saindo da lista: {count}"
+  },
   "m_0986e9a7f96c3e": "Verifique as credenciais",
   "m_09878a43a4682e": {
     "many": "{count} dias de idade",
@@ -5204,6 +5226,7 @@
   "m_0a39cb2ab8c3e6": "Pontua os lançamentos enquanto um perfil de qualidade escolhe um.",
   "m_0a3a10de97aa86": "O Ether verifica sua conta Plex quando a reprodução começa.",
   "m_0a3a5439294342": "{name} sincronizado",
+  "m_0a3abc910d9949": "Listas guardadas ({count})",
   "m_0a3ade6027cd64": "O Ether reinicia sozinho quando o último stream terminar.",
   "m_0a3be5d97afb57": "Classificação indicativa",
   "m_0a3ca1526b5bf2": "Colinas ao luar, névoa suave e um canal que fica acordado com você.",
@@ -6634,6 +6657,7 @@
   "m_0d32b14d47f526": "há {count} h",
   "m_0d32e6733bf800": "{used} armazenados (limite de armazenamento: {limit})",
   "m_0d330670eab0fb": "selecionado",
+  "m_0d33981e385abb": "Permitir {title} de novo",
   "m_0d33bb368e8c90": "Definir agendamento…",
   "m_0d33f377c07fb0": "Seu próprio perfil e limites",
   "m_0d34ea97ef7683": "Hora em que o espectador deixa de conseguir iniciar uma reprodução nova. O que já está rodando pode terminar.",
@@ -6828,6 +6852,11 @@
   "m_0d8993c8d3ecc5": "Importar do Kometa",
   "m_0d89fbcfee5ac6": "Novas séries a cada",
   "m_0d8b08f99d44ea": "{name} faz parte da equipe",
+  "m_0d8b28e05775a5": {
+    "one": "Soltar {count} título?",
+    "many": "Soltar {count} de títulos?",
+    "other": "Soltar {count} títulos?"
+  },
   "m_0d8b31a09fb2a5": "Ajuste",
   "m_0d8b347fddae4c": "mar.",
   "m_0d8bf5de2ae1d1": "Lançamentos",
@@ -7449,6 +7478,7 @@
   "m_0ece1036899793": "Política personalizada",
   "m_0ece3ddfaaf3a9": "Buscar em {facet}",
   "m_0ece6ca457422c": "{used} de {limit} em uso",
+  "m_0ece72285b9149": "Listas guardadas",
   "m_0ececbfc6886c1": "Criar token",
   "m_0ecf2a286fd779": "Tempo em que um título iniciado que ninguém voltou a assistir fica protegido da limpeza. Zero usa o padrão.",
   "m_0ecf4e2249df58": "20 s.",
@@ -7864,6 +7894,11 @@
   "m_0f92d4015d732b": "Não foi possível verificar o Trakt.",
   "m_0f9362ba9da793": "Temporada de Natal",
   "m_0f93bd54c38e46": "Essas coleções serão excluídas para todos. Essa ação não pode ser desfeita.",
+  "m_0f93e3be071958": {
+    "one": "{count} lista pergunta",
+    "many": "{count} de listas perguntam",
+    "other": "{count} listas perguntam"
+  },
   "m_0f93e881f03a27": "Nova URL de proxy…",
   "m_0f93e9a06cb45a": "Maior espaço para os arquivos em cache da biblioteca. Zero usa o padrão da extensão ou o limite do cache de mídia.",
   "m_0f948591bf3e26": "Chave que o Ether envia ao provedor escolhido em cada consulta de nota. Fica armazenada de forma criptografada e, depois de salvar, o console exibe apenas um marcador. O Ether precisa da chave para ativar as avaliações.",
@@ -8512,6 +8547,7 @@
   "m_10cad12b9fc18d": "Aprovado",
   "m_10caebf41959ff": "Todas as mídias",
   "m_10cbe051fb5e05": "Criado",
+  "m_10cd8c582a3ffe": "Soltar",
   "m_10ce2ff577b3d5": "Disponibilizar como controle…",
   "m_10ce3e7cb6dc0c": "O Ether não conseguiu ativar {name}.",
   "m_10ce56b5aed28e": "Deixe sem configurar se não souber exatamente quais contêineres o aparelho aceita.",
@@ -8948,6 +8984,11 @@
   "m_1191339c081fc0": "{row}: Aguardando uma fonte",
   "m_1191529f3122f5": "Abrir explorador",
   "m_11921c9e6f9a34": "Esmaecer nos intervalos",
+  "m_11923bf5583b8c": {
+    "one": "Títulos soltos: {count}",
+    "many": "Títulos soltos: {count}",
+    "other": "Títulos soltos: {count}"
+  },
   "m_11924228918261": "O banco de dados restaurado tem problemas. Restaure um backup anterior.",
   "m_11939ba09f5cca": "Liste os idiomas que as pessoas realmente usam em ordem de preferência, como inglês antes de japonês.",
   "m_1193fd9727038c": "Começar de",
@@ -9969,6 +10010,11 @@
   "m_13a4ffa0e767c8": "Quando a preparação está ativada, o Ether prepara automaticamente o próximo episódio ao chegar a este ponto do episódio atual.",
   "m_13a604633a12c3": "Próximo pôster",
   "m_13a644ebdcdae6": "Idiomas originais que têm preferência nas recomendações deste espectador.",
+  "m_13a6e98bc2ce28": {
+    "one": "Fora da lista: {count}",
+    "many": "Fora da lista: {count}",
+    "other": "Fora da lista: {count}"
+  },
   "m_13a6fdeffbaadb": "Escolha {rank}",
   "m_13a713e8a5a0eb": "Planos somam {amount} {currency} por mês · {perPlay} por reprodução neste mês",
   "m_13a80127f04ee1": "Política do cluster",
@@ -12554,6 +12600,7 @@
   "m_18b52d56def997": "MP4, MOV, MKV, WebM · até 3 min e 500 MB cada",
   "m_18b55f5ee0ca4f": "Pasta",
   "m_18b5eee523b250": "Criar grupo",
+  "m_18b6762e6b98af": "Nenhuma lista é guardada",
   "m_18b828ab582532": "Tudo pronto. Da próxima vez, escolha Entrar com Plex.",
   "m_18b95b50d0430b": {
     "many": "{bad} de {count} provedores com desempenho reduzido",
@@ -13145,6 +13192,7 @@
   "m_19d8d9ad5543db": "Verificando o título",
   "m_19d959f01f6516": "Aplica-se quando você importa um perfil do TRaSH Guides ou Profilarr.",
   "m_19d9c9ef613653": "Corrija os problemas primeiro",
+  "m_19da0bfd66982f": "Permitir de novo",
   "m_19db1b21f4a0a1": "Substituição personalizada",
   "m_19db3cf014e0d2": "Sitcoms reconfortantes",
   "m_19db63cdf44fd3": "Todos os estilos",

@@ -122,9 +122,15 @@ export const keptListsApi = {
       seen,
       ...(revision === undefined ? {} : { revision }),
     }),
+  all: (signal?: AbortSignal) => apiFetch<KeptListsAnswer>("/kept-lists", { signal }),
   stop: (id: number) => send<{ off: boolean }>("DELETE", `/kept-lists/${id}`),
   answer: (id: number, revision: number, yes: boolean) =>
     send<{ answered: boolean }>("POST", `/kept-lists/${id}/answer`, { revision, yes }),
+  allow: (id: number, key: string) =>
+    send<{ allowed: boolean }>("DELETE", `/kept-lists/${id}/stopped/${encodeURIComponent(key)}`),
+  /** `seen` is how many titles had left as it was shown: with more the server lets none go. */
+  letGo: (id: number, seen: number) =>
+    send<{ letGo: number }>("POST", `/kept-lists/${id}/let-go`, { seen }),
   /** The first few titles in a state, and after those a page of more. */
   titles: (id: number, state: KeptListTitleState, after?: string, signal?: AbortSignal) =>
     apiFetch<{ titles: KeptListTitle[]; next?: string }>(
@@ -228,10 +234,33 @@ export function keptListLine(list: KeptList | undefined): string {
   return gatheringLine(list) ?? (list.has ? t("On") : t("No titles yet"));
 }
 
+/** What a list that is off still has, empty for nothing. */
+export function offListLine({ titles: { leaving = 0, left = 0, stopped = 0 } }: KeptList): string {
+  return [
+    leaving ? tn(leaving, "{count} leaving", "{count} leaving") : "",
+    left ? tn(left, "{count} left the list", "{count} left the list") : "",
+    stopped ? tn(stopped, "{count} stopped by hand", "{count} stopped by hand") : "",
+  ]
+    .filter(Boolean)
+    .join(" · ");
+}
+
 export function choiceLine({ first, now }: KeptListChoice): string {
   if (now) return t("Only what is added from now on");
   return first ? tn(first, "The first {count} title", "The first {count} titles") : t("Everything");
 }
+
+/** States whose titles the server can name. */
+export const NAMED_STATES = new Set<KeptListTitleState>([
+  "kept",
+  "waiting",
+  "before",
+  "left",
+  "stopped",
+]);
+
+/** What a list that is off still has: what leaves it does so one by one. */
+export const OFF_STATES = new Set<KeptListTitleState>(["leaving", "left", "stopped"]);
 
 /** The numbers of a list's titles, the ones that say something. */
 export const TITLE_STATES = localized<{ state: KeptListTitleState; label: string }[]>(() => [

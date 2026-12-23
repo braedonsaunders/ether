@@ -128,6 +128,7 @@
   "m_005122fd02243f": "Kwaliteitsregel verplaatsen",
   "m_005176dac18cfa": "Gouden licht, fluwelen schaduwen en elke avond een première.",
   "m_0053d8fbb06e14": "Geeft dit blok eigen pauze-instellingen voor frequentie, duur en inhoud. De stijl, zenderidentificatie, kaarten voor Hierna en komende programma’s, het scherm voor buiten zendtijd en het hoeklogo van de zender blijven gelden. Aan begint met een kopie van de huidige zenderinstellingen.",
+  "m_005488182a8a1c": "Sindsdien hebben meer titels de lijst verlaten.",
   "m_0054cda29f9aff": "Laat leeg als de server er geen vraagt.",
   "m_0056fb1883bf95": "Deze bestanden worden definitief uit de bibliotheek verwijderd.",
   "m_0057331f632363": "Er is een andere kopie gevonden om zo nodig tijdens het afspelen te proberen.",
@@ -577,6 +578,7 @@
   "m_012aaa90ee9321": "Sci-fi- en fantasyseries",
   "m_012af5157d87be": "Update niet afgerond",
   "m_012b425631d7d4": "Downloaden {progress}%",
+  "m_012c6f81646b26": "Deze titels zijn veranderd sinds ze zijn gelezen.",
   "m_012c7df016f785": "Gewicht van {node}",
   "m_012d2c04fc1eb7": "Automatische limieten",
   "m_012df4d37dd0ed": "Profiel: {profile} · Resolutie: {resolution} · Bitrate: {bitrate}",
@@ -1877,6 +1879,10 @@
   "m_03b7e679ece0cf": "Opengehouden verbindingen tellen ook mee voor de accountlimiet als ze niets doen.",
   "m_03b8657ad2fc3d": "De standaardlimiet voor elke kijker behalve jij. Een eigen limiet op de pagina Limieten van een kijker vervangt deze.",
   "m_03b88cafd4424f": "Nieuwste seizoen",
+  "m_03b9441badf33c": {
+    "one": "{count} titel loslaten",
+    "other": "{count} titels loslaten"
+  },
   "m_03bae56efecd5b": "Ingebouwd: uit.",
   "m_03bafccf82e325": "Query",
   "m_03bb22d26984ec": "Profiel verwijderd",
@@ -1919,6 +1925,10 @@
   "m_03cc6fbd1b82bb": "Waarom deze koppeling",
   "m_03ccfc5d2387ae": "tmdb taal regio onbekende nieuwe releases afleveringen",
   "m_03cd9f733687ae": "Essentiële instellingen",
+  "m_03ceca3f027c73": {
+    "one": "Deze lijst bewaart deze titel niet meer. Er wordt niets van je accounts verwijderd.",
+    "other": "Deze lijst bewaart deze {count} titels niet meer. Er wordt niets van je accounts verwijderd."
+  },
   "m_03cf3a97d03fef": "Vormgeving",
   "m_03d0604dda7dc8": "Plex-apps, Jellyfin op het web en Android TV, en Emby-apps tonen pre-rolls. Infuse, Swiftfin, Silo en Stremio niet.",
   "m_03d0e39c427a87": "Er ontbreken te veel delen van de download",
@@ -3231,6 +3241,10 @@
   "m_068009796a9e4d": "Live-evenementen",
   "m_0680c710504ccf": "Hoe Ether kiest welke titels vooraf geladen op de lokale rij blijven.",
   "m_0682629500df7e": "Wat er gebeurde",
+  "m_0682d9830f74a8": {
+    "one": "{count} handmatig gestopt",
+    "other": "{count} handmatig gestopt"
+  },
   "m_0682e0d5a78209": "Originele films en series van HBO en Max, samengesteld door het Kometa-team op MDBList.",
   "m_06833aab41a35d": "Open de Simkl-goedkeuringspagina en voer code {code} in.",
   "m_0683db72864373": "Voorgesteld, nog niet toegepast",
@@ -4724,6 +4738,10 @@
   "m_0984cd36524fa6": "Releases gekozen door {plugin}; alleen limieten gelden",
   "m_0984e05d5d435f": "Methode",
   "m_0985beb1e62856": "ffmpeg-pad",
+  "m_0985e681edda23": {
+    "one": "{count} verlaat de lijst",
+    "other": "{count} verlaten de lijst"
+  },
   "m_0986e9a7f96c3e": "Controleer de inloggegevens",
   "m_09878a43a4682e": {
     "one": "{count} dag oud",
@@ -5092,6 +5110,7 @@
   "m_0a39cb2ab8c3e6": "Geeft releases een score terwijl een kwaliteitsprofiel er één kiest.",
   "m_0a3a10de97aa86": "Ether controleert je Plex-account zodra het afspelen begint.",
   "m_0a3a5439294342": "{name} gesynchroniseerd",
+  "m_0a3abc910d9949": "Bewaarde lijsten ({count})",
   "m_0a3ade6027cd64": "Ether herstart vanzelf als de laatste stream eindigt.",
   "m_0a3be5d97afb57": "Leeftijdsgrens",
   "m_0a3ca1526b5bf2": "Maanverlichte heuvels, drijvende mist en een zender die met je opblijft.",
@@ -6499,6 +6518,7 @@
   "m_0d32b14d47f526": "{count} u geleden",
   "m_0d32e6733bf800": "{used} opgeslagen (opslaglimiet {limit})",
   "m_0d330670eab0fb": "deze gids",
+  "m_0d33981e385abb": "{title} weer toestaan",
   "m_0d33bb368e8c90": "Stel schema in…",
   "m_0d33f377c07fb0": "Eigen profiel en limieten",
   "m_0d34ea97ef7683": "Het tijdstip waarop deze kijker niets nieuws meer kan afspelen. Wat al speelt, mag worden afgemaakt.",
@@ -6687,6 +6707,10 @@
   "m_0d8993c8d3ecc5": "Importeren uit Kometa",
   "m_0d89fbcfee5ac6": "Nieuwe series elke",
   "m_0d8b08f99d44ea": "{name} maakt deel uit van de crew",
+  "m_0d8b28e05775a5": {
+    "one": "{count} titel loslaten?",
+    "other": "{count} titels loslaten?"
+  },
   "m_0d8b31a09fb2a5": "Passend maken",
   "m_0d8b347fddae4c": "mrt.",
   "m_0d8bf5de2ae1d1": "Releases",
@@ -7297,6 +7321,7 @@
   "m_0ece1036899793": "Eigen beleid",
   "m_0ece3ddfaaf3a9": "Zoek in {facet}",
   "m_0ece6ca457422c": "{used} van {limit} in gebruik",
+  "m_0ece72285b9149": "Bewaarde lijsten",
   "m_0ececbfc6886c1": "Token maken",
   "m_0ecf2a286fd779": "Hoelang een deels bekeken titel waar niemand verder naar kijkt beschermd blijft tegen opruimen. Nul gebruikt de standaard.",
   "m_0ecf4e2249df58": "20 seconden.",
@@ -7702,6 +7727,10 @@
   "m_0f92d4015d732b": "Controle van Trakt mislukt.",
   "m_0f9362ba9da793": "Kerstseizoen",
   "m_0f93bd54c38e46": "Deze collecties worden voor iedereen verwijderd. Dit kan niet ongedaan worden gemaakt.",
+  "m_0f93e3be071958": {
+    "one": "{count} lijst vraagt iets",
+    "other": "{count} lijsten vragen iets"
+  },
   "m_0f93e881f03a27": "Nieuwe proxy-URL…",
   "m_0f93e9a06cb45a": "Het maximumaantal cachebestanden dat deze bibliotheek bewaart. Nul gebruikt de standaard van de plug-in of het mediabudget.",
   "m_0f948591bf3e26": "De sleutel die Ether bij elke opvraging naar de gekozen aanbieder stuurt. Wordt versleuteld opgeslagen en daarna toont de pagina alleen een plaatshouder. Zonder sleutel kunnen beoordelingen niet worden aangezet.",
@@ -8332,6 +8361,7 @@
   "m_10cad12b9fc18d": "Geslaagd",
   "m_10caebf41959ff": "Alle media",
   "m_10cbe051fb5e05": "Aangemaakt",
+  "m_10cd8c582a3ffe": "Loslaten",
   "m_10ce2ff577b3d5": "Als regelaar beschikbaar maken…",
   "m_10ce3e7cb6dc0c": "Ether kon {name} niet aanzetten.",
   "m_10ce56b5aed28e": "Laat leeg tenzij je precies weet welke containers het apparaat kan afspelen.",
@@ -8761,6 +8791,10 @@
   "m_1191339c081fc0": "{row}: Wachten op een stream",
   "m_1191529f3122f5": "Verkenner openen",
   "m_11921c9e6f9a34": "Vervagen tijdens pauzes",
+  "m_11923bf5583b8c": {
+    "one": "{count} titel losgelaten",
+    "other": "{count} titels losgelaten"
+  },
   "m_11924228918261": "De herstelde database heeft problemen. Herstel een oudere back-up.",
   "m_11939ba09f5cca": "Vermeld de talen waarin mensen echt kijken, met de meest gewenste eerst, bijvoorbeeld Engels en daarna Japans.",
   "m_1193fd9727038c": "Begin met",
@@ -9760,6 +9794,10 @@
   "m_13a4ffa0e767c8": "Als deze optie aanstaat, zet Ether de volgende aflevering automatisch klaar zodra je dit punt in de huidige aflevering bereikt.",
   "m_13a604633a12c3": "Volgende poster",
   "m_13a644ebdcdae6": "Originele talen die voorrang krijgen in aanbevelingen voor deze kijker.",
+  "m_13a6e98bc2ce28": {
+    "one": "{count} van de lijst af",
+    "other": "{count} van de lijst af"
+  },
   "m_13a6fdeffbaadb": "Keuze {rank}",
   "m_13a713e8a5a0eb": "Abonnementen totaal {amount} {currency} per maand · {perPlay} per weergave deze maand",
   "m_13a80127f04ee1": "Clusterbeleid",
@@ -12292,6 +12330,7 @@
   "m_18b52d56def997": "MP4, MOV, MKV, WebM · elk maximaal 3 min en 500 MB",
   "m_18b55f5ee0ca4f": "Map",
   "m_18b5eee523b250": "Groep maken",
+  "m_18b6762e6b98af": "Er worden geen lijsten bewaard",
   "m_18b828ab582532": "Klaar. Kies de volgende keer Aanmelden met Plex.",
   "m_18b95b50d0430b": {
     "one": "{bad} van {count} provider verslechterd",
@@ -12869,6 +12908,7 @@
   "m_19d8d9ad5543db": "Titel wordt gecontroleerd",
   "m_19d959f01f6516": "Geldt zodra je een profiel uit TRaSH Guides of Profilarr importeert.",
   "m_19d9c9ef613653": "Los eerst de problemen op",
+  "m_19da0bfd66982f": "Weer toestaan",
   "m_19db1b21f4a0a1": "Aangepaste overschrijving",
   "m_19db3cf014e0d2": "Vertrouwde sitcoms",
   "m_19db63cdf44fd3": "Alle stijlen",

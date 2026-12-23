@@ -128,6 +128,7 @@
   "m_005122fd02243f": "Kalite kuralını taşı",
   "m_005176dac18cfa": "Altın ışık, kadife gölgeler ve her akşam bir prömiyer.",
   "m_0053d8fbb06e14": "Bu bloğa araların sıklığını, süresini ve aralarda nelerin oynatılacağını belirleyen kendi ayarlarını verir. Kanalın stili, kanal tanıtımı, sıradaki ve yaklaşan program kartları, yayın yok ekranı ve köşe logosu geçerliliğini korur. Açıldığında kanalın mevcut ayarları kopyalanır.",
+  "m_005488182a8a1c": "O zamandan beri listeden başka başlıklar da çıktı.",
   "m_0054cda29f9aff": "Sunucu istemiyorsa boş bırakın.",
   "m_0056fb1883bf95": "Bu dosyalar kitaplıktan kalıcı olarak kaldırılacak.",
   "m_0057331f632363": "Oynatma sırasında gerekirse denenebilecek başka bir kopya bulundu.",
@@ -577,6 +578,7 @@
   "m_012aaa90ee9321": "Bilim Kurgu ve Fantastik Diziler",
   "m_012af5157d87be": "Güncelleme tamamlanmadı",
   "m_012b425631d7d4": "İndiriliyor %{progress}",
+  "m_012c6f81646b26": "Bu başlıklar okunduklarından beri değişti.",
   "m_012c7df016f785": "{node} ağırlığı",
   "m_012d2c04fc1eb7": "Otomatik sınırlar",
   "m_012df4d37dd0ed": "Profil: {profile} · Çözünürlük: {resolution} · Bit hızı: {bitrate}",
@@ -1877,6 +1879,10 @@
   "m_03b7e679ece0cf": "Açık tutulan bağlantılar boşta olsalar bile hesap sınırına dahildir.",
   "m_03b8657ad2fc3d": "Sizin dışınızdaki tüm izleyiciler için varsayılan sınır. Bir izleyicinin Sınırlar sayfasında ayarlanan kendi sınırı bunun yerine geçer.",
   "m_03b88cafd4424f": "Son sezon",
+  "m_03b9441badf33c": {
+    "one": "{count} başlığı bırak",
+    "other": "{count} başlığı bırak"
+  },
   "m_03bae56efecd5b": "Yerleşik: kapalı.",
   "m_03bafccf82e325": "Sorgu",
   "m_03bb22d26984ec": "Profil kaldırıldı",
@@ -1919,6 +1925,10 @@
   "m_03cc6fbd1b82bb": "Neden bu eşleştirme",
   "m_03ccfc5d2387ae": "tmdb dil bölge az bilinen yeni çıkanlar bölümler",
   "m_03cd9f733687ae": "Temel ayarlar",
+  "m_03ceca3f027c73": {
+    "one": "Bu liste artık bu başlığı saklamaz. Hesaplarından hiçbir şey silinmez.",
+    "other": "Bu liste artık bu {count} başlığı saklamaz. Hesaplarından hiçbir şey silinmez."
+  },
   "m_03cf3a97d03fef": "Görünüm",
   "m_03d0604dda7dc8": "Plex uygulamaları, Jellyfin web ve Android TV ile Emby uygulamaları pre-roll gösterir. Infuse, Swiftfin, Silo ve Stremio göstermez.",
   "m_03d0e39c427a87": "İndirmenin çok fazla parçası eksik",
@@ -3231,6 +3241,10 @@
   "m_068009796a9e4d": "Canlı etkinlikler",
   "m_0680c710504ccf": "Ether’in yerel rafta hangi içerikleri önceden yükleyeceğini nasıl seçtiği.",
   "m_0682629500df7e": "Ne oldu",
+  "m_0682d9830f74a8": {
+    "one": "{count} elle durduruldu",
+    "other": "{count} elle durduruldu"
+  },
   "m_0682e0d5a78209": "MDBList'te Kometa ekibinin küratörlüğünü yaptığı HBO ve Max orijinal filmleri ve dizileri.",
   "m_06833aab41a35d": "Simkl onay sayfasını açın ve {code} kodunu girin.",
   "m_0683db72864373": "Öneriler henüz uygulanmadı",
@@ -4724,6 +4738,10 @@
   "m_0984cd36524fa6": "Sürümler {plugin} tarafından seçilir; yalnızca sınırlar uygulanır",
   "m_0984e05d5d435f": "Yöntem",
   "m_0985beb1e62856": "ffmpeg yolu",
+  "m_0985e681edda23": {
+    "one": "{count} listeden çıkıyor",
+    "other": "{count} listeden çıkıyor"
+  },
   "m_0986e9a7f96c3e": "Kimlik bilgilerini kontrol edin",
   "m_09878a43a4682e": {
     "one": "{count} günlük",
@@ -5092,6 +5110,7 @@
   "m_0a39cb2ab8c3e6": "Bir kalite profili birini seçerken sürümleri puanlar.",
   "m_0a3a10de97aa86": "Oynatma başladığında Ether, Plex hesabınızı kontrol eder.",
   "m_0a3a5439294342": "{name} eşitlendi",
+  "m_0a3abc910d9949": "Saklanan listeler ({count})",
   "m_0a3ade6027cd64": "Ether, son akış bittiğinde kendiliğinden yeniden başlar.",
   "m_0a3be5d97afb57": "Yaş sınırı",
   "m_0a3ca1526b5bf2": "Ay ışığında tepeler, süzülen sis ve sizinle geceyi paylaşan bir kanal.",
@@ -6493,6 +6512,7 @@
   "m_0d32b14d47f526": "{count} sa önce",
   "m_0d32e6733bf800": "{used} saklanıyor (depolama sınırı {limit})",
   "m_0d330670eab0fb": "bu rehber",
+  "m_0d33981e385abb": "Yeniden izin ver: {title}",
   "m_0d33bb368e8c90": "Zamanlama ayarla…",
   "m_0d33f377c07fb0": "Kendi profili ve sınırları",
   "m_0d34ea97ef7683": "İzleyicinin yeni içerik başlatamayacağı saat. O anda oynayan içerik bitebilir.",
@@ -6678,6 +6698,10 @@
   "m_0d8993c8d3ecc5": "Kometa’dan içe aktar",
   "m_0d89fbcfee5ac6": "Yeni diziler her",
   "m_0d8b08f99d44ea": "Ekipte {name} var",
+  "m_0d8b28e05775a5": {
+    "one": "{count} başlık bırakılsın mı?",
+    "other": "{count} başlık bırakılsın mı?"
+  },
   "m_0d8b31a09fb2a5": "Sığdırma",
   "m_0d8b347fddae4c": "Mar",
   "m_0d8bf5de2ae1d1": "Sürümler",
@@ -7288,6 +7312,7 @@
   "m_0ece1036899793": "Özel ilke",
   "m_0ece3ddfaaf3a9": "{facet} ara",
   "m_0ece6ca457422c": "{limit} sınırının {used} kadarı kullanılıyor",
+  "m_0ece72285b9149": "Saklanan listeler",
   "m_0ececbfc6886c1": "Belirteç oluştur",
   "m_0ecf2a286fd779": "Başlanmış ancak artık izlenmeyen içeriğin temizlenmeye karşı ne kadar süre korunduğu. Sıfır, varsayılan süreyi kullanır.",
   "m_0ecf4e2249df58": "20 saniye.",
@@ -7693,6 +7718,10 @@
   "m_0f92d4015d732b": "Trakt kontrol edilemedi.",
   "m_0f9362ba9da793": "Noel dönemi",
   "m_0f93bd54c38e46": "Bu koleksiyonlar herkes için silinecek. Bu işlem geri alınamaz.",
+  "m_0f93e3be071958": {
+    "one": "{count} liste soruyor",
+    "other": "{count} liste soruyor"
+  },
   "m_0f93e881f03a27": "Yeni proxy URL'si…",
   "m_0f93e9a06cb45a": "Bu kitaplığın önbellekteki dosyaları için en fazla alan. Sıfır eklentinin varsayılanını veya medya bütçesini kullanır.",
   "m_0f948591bf3e26": "Ether’in her puan sorgusunda seçili sağlayıcıya gönderdiği anahtar. Anahtar şifreli saklanır ve kaydedildikten sonra sayfada yalnızca maskelenmiş biçimi görünür. Anahtar olmadan puan sorguları açılamaz.",
@@ -8323,6 +8352,7 @@
   "m_10cad12b9fc18d": "Geçti",
   "m_10caebf41959ff": "Tüm medya",
   "m_10cbe051fb5e05": "Oluşturulma",
+  "m_10cd8c582a3ffe": "Bırak",
   "m_10ce2ff577b3d5": "Kontrol olarak sun…",
   "m_10ce3e7cb6dc0c": "Ether, {name} öğesini açamadı.",
   "m_10ce56b5aed28e": "Cihazın tam olarak hangi kapsayıcıları oynatabildiğini bilmiyorsanız ayar yapmayın.",
@@ -8752,6 +8782,10 @@
   "m_1191339c081fc0": "{row}: Yayın bekleniyor",
   "m_1191529f3122f5": "Gezgini aç",
   "m_11921c9e6f9a34": "Aralarda soldur",
+  "m_11923bf5583b8c": {
+    "one": "{count} başlık bırakıldı",
+    "other": "{count} başlık bırakıldı"
+  },
   "m_11924228918261": "Geri yüklenen veritabanında sorunlar var. Daha eski bir yedeği geri yükleyin.",
   "m_11939ba09f5cca": "İnsanların gerçekten izlediği dilleri en çok tercih edilenden başlayarak sıralayın. Örneğin önce İngilizce, sonra Japonca.",
   "m_1193fd9727038c": "Şununla başla",
@@ -9751,6 +9785,10 @@
   "m_13a4ffa0e767c8": "Hazırlama açıkken Ether, izlenen bölüm bu noktaya geldiğinde sonraki bölümü otomatik olarak hazırlar.",
   "m_13a604633a12c3": "Sonraki afiş",
   "m_13a644ebdcdae6": "Bu izleyiciye önerilerde öncelik verilen özgün diller.",
+  "m_13a6e98bc2ce28": {
+    "one": "{count} listeden çıktı",
+    "other": "{count} listeden çıktı"
+  },
   "m_13a6fdeffbaadb": "Seçim {rank}",
   "m_13a713e8a5a0eb": "Planların toplamı ayda {amount} {currency} · bu ay oynatma başına {perPlay}",
   "m_13a80127f04ee1": "Küme ilkesi",
@@ -12280,6 +12318,7 @@
   "m_18b52d56def997": "MP4, MOV, MKV, WebM · her biri en fazla 3 dk ve 500 MB",
   "m_18b55f5ee0ca4f": "Klasör",
   "m_18b5eee523b250": "Grup oluştur",
+  "m_18b6762e6b98af": "Hiçbir liste saklanmıyor",
   "m_18b828ab582532": "Hazır. Bir dahaki sefere Plex ile oturum aç'ı seçin.",
   "m_18b95b50d0430b": {
     "one": "{count} sağlayıcıdan {bad} tanesi bozuk",
@@ -12857,6 +12896,7 @@
   "m_19d8d9ad5543db": "Başlık kontrol ediliyor",
   "m_19d959f01f6516": "TRaSH Guides veya Profilarr'dan bir profil içe aktardığınızda geçerli olur.",
   "m_19d9c9ef613653": "Önce sorunları düzeltin",
+  "m_19da0bfd66982f": "Yeniden izin ver",
   "m_19db1b21f4a0a1": "Özel geçersiz kılma",
   "m_19db3cf014e0d2": "İçinizi ısıtan sitcomlar",
   "m_19db63cdf44fd3": "Tüm stiller",

@@ -128,6 +128,7 @@
   "m_005122fd02243f": "Sposta una regola di qualità",
   "m_005176dac18cfa": "Luce dorata, ombre vellutate e una prima ogni sera.",
   "m_0053d8fbb06e14": "Definisce durata, frequenza e contenuto delle pause del blocco. Restano quelli del canale lo stile, l’identificazione, le schede dei prossimi programmi, la schermata fuori onda e il logo. Quando attivi l’opzione, Ether copia le impostazioni di pausa attuali del canale.",
+  "m_005488182a8a1c": "Nel frattempo altri titoli hanno lasciato la lista.",
   "m_0054cda29f9aff": "Lascia vuoto se il server non ne chiede una.",
   "m_0056fb1883bf95": "Questi file verranno eliminati definitivamente dalla libreria.",
   "m_0057331f632363": "È stata trovata un’altra copia da provare se serve durante la riproduzione.",
@@ -586,6 +587,7 @@
   "m_012aaa90ee9321": "Serie sci-fi e fantasy",
   "m_012af5157d87be": "Aggiornamento non completato",
   "m_012b425631d7d4": "Download {progress}%",
+  "m_012c6f81646b26": "Questi titoli sono cambiati da quando sono stati letti.",
   "m_012c7df016f785": "Peso di {node}",
   "m_012d2c04fc1eb7": "Limiti automatici",
   "m_012df4d37dd0ed": "Profilo: {profile} · Risoluzione: {resolution} · Bitrate: {bitrate}",
@@ -1921,6 +1923,11 @@
   "m_03b7e679ece0cf": "Le connessioni tenute aperte contano nel limite anche quando sono inutilizzate.",
   "m_03b8657ad2fc3d": "Il limite predefinito per ogni spettatore tranne te. Il limite personale di uno spettatore, impostato nella sua pagina Limiti, lo sostituisce.",
   "m_03b88cafd4424f": "Ultima stagione",
+  "m_03b9441badf33c": {
+    "one": "Lascia andare {count} titolo",
+    "many": "Lascia andare {count} di titoli",
+    "other": "Lascia andare {count} titoli"
+  },
   "m_03bae56efecd5b": "Predefinito: no.",
   "m_03bafccf82e325": "Query",
   "m_03bb22d26984ec": "Profilo rimosso",
@@ -1963,6 +1970,11 @@
   "m_03cc6fbd1b82bb": "Perché questo abbinamento",
   "m_03ccfc5d2387ae": "tmdb lingua regione poco noti nuove uscite episodi",
   "m_03cd9f733687ae": "Impostazioni essenziali",
+  "m_03ceca3f027c73": {
+    "one": "Questa lista non conserva più questo titolo. Dai tuoi account non viene eliminato nulla.",
+    "many": "Questa lista non conserva più questi {count} di titoli. Dai tuoi account non viene eliminato nulla.",
+    "other": "Questa lista non conserva più questi {count} titoli. Dai tuoi account non viene eliminato nulla."
+  },
   "m_03cf3a97d03fef": "Stile",
   "m_03d0604dda7dc8": "Le app Plex, Jellyfin web e Android TV e le app Emby mostrano i pre-roll. Infuse, Swiftfin, Silo e Stremio no.",
   "m_03d0e39c427a87": "Mancano troppe parti del download",
@@ -3297,6 +3309,11 @@
   "m_068009796a9e4d": "Eventi dal vivo",
   "m_0680c710504ccf": "Indica come Ether sceglie i titoli da precaricare interamente.",
   "m_0682629500df7e": "Cosa è successo",
+  "m_0682d9830f74a8": {
+    "one": "Fermati a mano: {count}",
+    "many": "Fermati a mano: {count}",
+    "other": "Fermati a mano: {count}"
+  },
   "m_0682e0d5a78209": "Film e serie originali HBO e Max, a cura del team Kometa su MDBList.",
   "m_06833aab41a35d": "Apri la pagina di approvazione di Simkl e inserisci il codice {code}.",
   "m_0683db72864373": "Suggerimenti non ancora applicati",
@@ -4826,6 +4843,11 @@
   "m_0984cd36524fa6": "Release scelte da {plugin}; si applicano solo i limiti",
   "m_0984e05d5d435f": "Metodo",
   "m_0985beb1e62856": "Percorso di ffmpeg",
+  "m_0985e681edda23": {
+    "one": "In uscita dalla lista: {count}",
+    "many": "In uscita dalla lista: {count}",
+    "other": "In uscita dalla lista: {count}"
+  },
   "m_0986e9a7f96c3e": "Controllare le credenziali",
   "m_09878a43a4682e": {
     "many": "{count} giorni",
@@ -5204,6 +5226,7 @@
   "m_0a39cb2ab8c3e6": "Assegna un punteggio alle release mentre un profilo di qualità ne sceglie una.",
   "m_0a3a10de97aa86": "Ether controlla il tuo account Plex all’avvio della riproduzione.",
   "m_0a3a5439294342": "{name} sincronizzato",
+  "m_0a3abc910d9949": "Liste conservate ({count})",
   "m_0a3ade6027cd64": "Ether si riavvia da solo quando termina l'ultimo stream.",
   "m_0a3be5d97afb57": "Classificazione età",
   "m_0a3ca1526b5bf2": "Colline al chiaro di luna, nebbia leggera e un canale che resta sveglio con te.",
@@ -6634,6 +6657,7 @@
   "m_0d32b14d47f526": "{count} h fa",
   "m_0d32e6733bf800": "{used} archiviati (limite archiviazione {limit})",
   "m_0d330670eab0fb": "questa guida",
+  "m_0d33981e385abb": "Consenti di nuovo {title}",
   "m_0d33bb368e8c90": "Imposta pianificazione…",
   "m_0d33f377c07fb0": "Profilo e limiti dedicati",
   "m_0d34ea97ef7683": "Ora in cui Ether impedisce a questa persona di iniziare un altro titolo. La riproduzione già in corso può finire.",
@@ -6828,6 +6852,11 @@
   "m_0d8993c8d3ecc5": "Importa da Kometa",
   "m_0d89fbcfee5ac6": "Nuove serie ogni",
   "m_0d8b08f99d44ea": "{name} fa parte della troupe",
+  "m_0d8b28e05775a5": {
+    "one": "Lasciare andare {count} titolo?",
+    "many": "Lasciare andare {count} di titoli?",
+    "other": "Lasciare andare {count} titoli?"
+  },
   "m_0d8b31a09fb2a5": "Adattamento",
   "m_0d8b347fddae4c": "mar",
   "m_0d8bf5de2ae1d1": "Release",
@@ -7449,6 +7478,7 @@
   "m_0ece1036899793": "Criteri personalizzati",
   "m_0ece3ddfaaf3a9": "Cerca {facet}",
   "m_0ece6ca457422c": "{used} di {limit} in uso",
+  "m_0ece72285b9149": "Liste conservate",
   "m_0ececbfc6886c1": "Crea token",
   "m_0ecf2a286fd779": "Tempo durante il quale Ether protegge dalla pulizia un titolo iniziato che nessuno ha ripreso a guardare. Zero usa il valore predefinito.",
   "m_0ecf4e2249df58": "20 s.",
@@ -7864,6 +7894,11 @@
   "m_0f92d4015d732b": "Verifica di Trakt non riuscita.",
   "m_0f9362ba9da793": "Periodo natalizio",
   "m_0f93bd54c38e46": "Queste raccolte saranno eliminate per tutti. L’azione è irreversibile.",
+  "m_0f93e3be071958": {
+    "one": "{count} lista chiede",
+    "many": "{count} di liste chiedono",
+    "other": "{count} liste chiedono"
+  },
   "m_0f93e881f03a27": "Nuovo URL proxy…",
   "m_0f93e9a06cb45a": "Spazio massimo per la cache di questa libreria. Zero usa il valore predefinito dell’estensione o il limite della cache multimediale.",
   "m_0f948591bf3e26": "Chiave che Ether invia al fornitore con ogni richiesta di punteggio. È conservata cifrata. Dopo il salvataggio, la pagina mostra solo un segnaposto. Per attivare i punteggi serve una chiave.",
@@ -8512,6 +8547,7 @@
   "m_10cad12b9fc18d": "Superato",
   "m_10caebf41959ff": "Tutti i media",
   "m_10cbe051fb5e05": "Creato",
+  "m_10cd8c582a3ffe": "Lascia andare",
   "m_10ce2ff577b3d5": "Esponi come controllo…",
   "m_10ce3e7cb6dc0c": "Ether non è riuscito ad attivare {name}.",
   "m_10ce56b5aed28e": "Lascia vuoto se non conosci esattamente i contenitori che il dispositivo legge.",
@@ -8948,6 +8984,11 @@
   "m_1191339c081fc0": "{row}: In attesa di uno stream",
   "m_1191529f3122f5": "Apri esplora cache",
   "m_11921c9e6f9a34": "Dissolvenza durante le pause",
+  "m_11923bf5583b8c": {
+    "one": "Titoli lasciati andare: {count}",
+    "many": "Titoli lasciati andare: {count}",
+    "other": "Titoli lasciati andare: {count}"
+  },
   "m_11924228918261": "Il database ripristinato presenta problemi. Ripristina un backup precedente.",
   "m_11939ba09f5cca": "Elenca le lingue che usate in ordine di preferenza, ad esempio inglese e poi giapponese.",
   "m_1193fd9727038c": "Parti da",
@@ -9969,6 +10010,11 @@
   "m_13a4ffa0e767c8": "Se la preparazione è attiva, Ether prepara automaticamente l’episodio successivo quando arrivi a questo punto di quello in corso.",
   "m_13a604633a12c3": "Prossima locandina",
   "m_13a644ebdcdae6": "Lingue originali a cui dare più peso nei consigli dello spettatore.",
+  "m_13a6e98bc2ce28": {
+    "one": "Fuori dalla lista: {count}",
+    "many": "Fuori dalla lista: {count}",
+    "other": "Fuori dalla lista: {count}"
+  },
   "m_13a6fdeffbaadb": "Scelta {rank}",
   "m_13a713e8a5a0eb": "Piani: {amount} {currency} al mese in totale · {perPlay} per riproduzione questo mese",
   "m_13a80127f04ee1": "Criteri del cluster",
@@ -12554,6 +12600,7 @@
   "m_18b52d56def997": "MP4, MOV, MKV, WebM · fino a 3 min e 500 MB ciascuno",
   "m_18b55f5ee0ca4f": "Cartella",
   "m_18b5eee523b250": "Crea gruppo",
+  "m_18b6762e6b98af": "Nessuna lista viene conservata",
   "m_18b828ab582532": "Fatto. La prossima volta scegli Accedi con Plex.",
   "m_18b95b50d0430b": {
     "many": "{bad} provider su {count} degradati",
@@ -13145,6 +13192,7 @@
   "m_19d8d9ad5543db": "Controllo del titolo",
   "m_19d959f01f6516": "Si applica quando importi un profilo da TRaSH Guides o Profilarr.",
   "m_19d9c9ef613653": "Correggi prima i problemi",
+  "m_19da0bfd66982f": "Consenti di nuovo",
   "m_19db1b21f4a0a1": "Sostituzione personalizzata",
   "m_19db3cf014e0d2": "Sitcom di conforto",
   "m_19db63cdf44fd3": "Tutti gli stili",
