@@ -480,7 +480,7 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 		}
 	}
 	for _, row := range liveRanks {
-		page.Named = page.Named || row.nameRank > 0 || row.score >= 0.83
+		page.Named = page.Named || row.named || row.score >= 0.83
 		if existing, ok := members[row.key]; !ok {
 			page.Total++
 			if row.nameRank == core.ExactTitleName {
@@ -730,6 +730,7 @@ type rootSearchRank struct {
 	sortTitleSecondary string
 	score              float64
 	leadPosition       int
+	named              bool // a live title's name answers the query
 	live               *core.Title
 }
 
@@ -754,8 +755,15 @@ func (c *Catalog) rankLiveSearchRoots(ctx context.Context, query string, live []
 	ranks := make([]rootSearchRank, 0, len(live))
 	match := TitleNameMatcher(query)
 	for i := range live {
-		rank := rootSearchRank{key: keys[i], nameRank: match(live[i]), score: live[i].SearchScore,
-			popularity: live[i].Popularity, live: &live[i]}
+		nameRank := match(live[i])
+		rank := rootSearchRank{key: keys[i], nameRank: nameRank, score: live[i].SearchScore,
+			popularity: live[i].Popularity, live: &live[i], named: nameRank > UnmatchedTitleName}
+		if live[i].SearchOutside {
+			// The name rank leads the order, so it would put every long-tail
+			// namesake ("Button", "The Button", "Buttons") above the library's
+			// titles. Its score places it (searchOutsideMargin).
+			rank.nameRank = UnmatchedTitleName
+		}
 		if i < leadingCount {
 			rank.leadPosition = i + 1
 		}
@@ -802,7 +810,9 @@ func (c *Catalog) StoredRootSearchPage(ctx context.Context, query string, types 
 				return core.CanonicalSearchPage{}, true, err
 			}
 			if handled {
-				page, err := c.readSearchRootPage(ctx, query, joined, append(tail, pluginLive...), filters, pluginRanks, order, offset, limit, nil)
+				page, err := c.viewerSearchPage(ctx, query, order, offset, limit, func(offset, limit int) (core.CanonicalSearchPage, error) {
+					return c.readSearchRootPage(ctx, query, joined, append(tail, pluginLive...), filters, pluginRanks, order, offset, limit, nil)
+				})
 				return page, true, err
 			}
 			rankSource, err := c.storedPostingArms(ctx, parseSearchQuery(query), types, core.ScopedSearch(ctx), false)
@@ -830,7 +840,14 @@ func (c *Catalog) StoredRootSearchPage(ctx context.Context, query string, types 
 	if personID {
 		limit = min(limit, max(0, PersonSearchLimit-offset))
 	}
-	page, err := c.readSearchRootPage(ctx, query, nil, live, filters, pluginRanks, order, offset, limit, leading)
+	var page core.CanonicalSearchPage
+	if personID {
+		page, err = c.readSearchRootPage(ctx, query, nil, live, filters, pluginRanks, order, offset, limit, leading)
+	} else {
+		page, err = c.viewerSearchPage(ctx, query, order, offset, limit, func(offset, limit int) (core.CanonicalSearchPage, error) {
+			return c.readSearchRootPage(ctx, query, nil, live, filters, pluginRanks, order, offset, limit, leading)
+		})
+	}
 	if personID {
 		page.Total = min(page.Total, PersonSearchLimit)
 		page.ExactTitlePrefix = min(page.ExactTitlePrefix, page.Total)
