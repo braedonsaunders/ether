@@ -40,6 +40,22 @@ func (s *Service) OfferedForKeep(ctx context.Context, t *core.Title, profile str
 	return rows, err
 }
 
+// StoredForKeep ranks what the library has for t by the stored profile, as
+// SearchForKeep ranks it among what it finds. No indexer is asked.
+func (s *Service) StoredForKeep(ctx context.Context, t *core.Title, profile string) ([]core.Release, error) {
+	if t == nil || core.ExplicitPlay(ctx) {
+		return nil, core.ErrNotFound
+	}
+	ctx, stop := context.WithTimeout(keepLane(ctx), keepSearchTime)
+	defer stop()
+	ctx, _ = core.WithSearchCoverage(ctx)
+	ctx, _, _ = core.WithSearchGather(ctx)
+	ctx, _ = core.WithPrivateHashes(ctx)
+	return s.rankForKeep(ctx, t, profile, nil, s.normalizeSearchResults, func(context.Context, core.SearchRequest) ([]core.Release, func() error) {
+		return nil, func() error { return nil }
+	})
+}
+
 // KeepBars reports whether a rule somebody set for title key keeps rel from it
 // now: a block, or a strict pin of another torrent. It reads memory only.
 func (s *Service) KeepBars(key core.RatingKey, rel core.Release) bool {

@@ -267,6 +267,11 @@ the job waits after its add of a found release did not reach an account,
 for example because the account was full or adds were paced; that is not
 the same as `not-held/no-release` (a search found nothing).
 `not-held/adds-off` means this server does not add for the title.
+`not-held/not-released` means the title is not out yet, or, with
+`homeRelease`, that it is a film in cinemas: Keep does not search for it
+before it is out at home. `homeRelease` has `date`, the known home release
+date, left out while none is known, and `searchFrom`, when Keep searches for
+it at the latest. `search` looks for it at once.
 `unverified` is true for a bound copy that is not proven yet; nothing is
 searching for it. A title with a bound release has `release` (`name`,
 `size`), `places` and `confirmedAt`. A release name that could carry a

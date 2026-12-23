@@ -48,6 +48,19 @@ func MovieHomeReleaseAdmitted(t *core.Title, home, now time.Time, offsetDays int
 	return HomeReleaseAgeAdmitted(t, now)
 }
 
+// MovieHomeReleaseFrom is the day MovieHomeReleaseAdmitted admits a movie from,
+// and whether a known home release date says so rather than its cinema date.
+// Zero: the movie has neither date.
+func MovieHomeReleaseFrom(t *core.Title, home time.Time, offsetDays int) (from time.Time, dated bool) {
+	switch {
+	case !home.IsZero():
+		return HomeReleaseAdmission(home, offsetDays), true
+	case t.Released.IsZero():
+		return time.Time{}, false
+	}
+	return t.Released.Add(homeReleaseAge), false
+}
+
 func homeReleaseCutoff(now time.Time) int64 {
 	cutoff := now.Add(-homeReleaseAge)
 	if cutoff.Nanosecond() != 0 {

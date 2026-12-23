@@ -35,7 +35,7 @@ func TestTitleNames(t *testing.T) {
 	}
 	one, q1 := read(keys[:1])
 	all, q100 := read(keys)
-	if len(one) != 1 || len(all) != 100 || q1 != q100 || one[0].Title != "Film" || one[0].Year != 2031 || one[0].Type != core.TypeMovie {
+	if len(one) != 1 || len(all) != 100 || q1 != q100 || one[0].Title != "Film" || one[0].Year != 2031 || !one[0].Released.After(time.Now()) || one[0].Type != core.TypeMovie {
 		t.Fatalf("one %+v (%d queries), %d names (%d queries)", one, q1, len(all), q100)
 	}
 	if got, _ := read([]core.RatingKey{episode}); len(got) != 1 || got[0].ShowTitle != "Show" || got[0].Season != 2 || got[0].Episode != 3 {

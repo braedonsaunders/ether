@@ -9,6 +9,7 @@ import (
 	"maps"
 	"slices"
 	"strconv"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/admins"
 	"github.com/braedonsaunders/ether/internal/core"
@@ -47,6 +48,9 @@ type Service struct {
 	Configured func() map[string]string
 	// Titles names catalogued titles from the local mirror; optional.
 	Titles func(context.Context, []core.RatingKey) ([]core.Title, error)
+	// HomeWaits are those of the films, as Titles names them, that are in
+	// cinemas and not searched for before they are out at home; optional.
+	HomeWaits func(context.Context, []core.Title) (map[core.RatingKey]HomeWait, error)
 	// Tracks reads the stored probes of files (Media); optional.
 	Tracks func(context.Context, []vault.TrackTarget) (map[vault.TrackTarget]core.MediaInfo, error)
 	// CatalogTitle, Review and HeldOn serve a candidate review (candidates.go):
@@ -85,6 +89,10 @@ type Service struct {
 
 // On reports whether Keep is switched on. The API asks before every change.
 func (s Service) On() bool { return s.Enabled != nil && s.Enabled() }
+
+// HomeWait is what a film in cinemas waits for: Date is its known home release
+// date, zero if none is, and From when it is searched for at the latest.
+type HomeWait struct{ Date, From time.Time }
 
 // Keep records the wish and, for a film or episode, its first job atomically.
 // A show is kept with the default policy (KeepShow).

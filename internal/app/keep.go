@@ -35,7 +35,7 @@ func (a *App) initKeep(installID string) {
 	kept := a.keptCatalogue()
 	sources := func() match.Sources {
 		return match.Sources{
-			Title: a.catalog.Get, Search: a.resolver.SearchForKeep, WithinLimits: a.resolver.KeepWithinLimits, Vault: a.vault,
+			Title: a.keptTitle, Search: a.resolver.SearchForKeep, Home: a.homeRules, Stored: a.resolver.StoredForKeep, WithinLimits: a.resolver.KeepWithinLimits, Vault: a.vault,
 			Inventories: a.debrid.KeepInventories, Add: a.debrid.AcquireForKeep,
 			ResumeSelection: a.debrid.ResumeKeepSelection, StoredPrivate: a.debrid.StoredPrivate, StoredPrivates: storedPrivates,
 			Claim: a.debrid.ReadKeepClaim, RemovalStarted: a.debrid.KeepAdoptionRemovalStarted,
@@ -310,7 +310,7 @@ func (a *App) keptService() *keep.Service {
 	if a.keepRunner.Store == nil || a.catalog == nil || a.resolver == nil {
 		return nil
 	}
-	s := &keep.Service{Store: a.keepRunner.Store, Enabled: a.keepOn, Titles: a.catalog.TitleNames, ProfileFor: a.keepProfile,
+	s := &keep.Service{Store: a.keepRunner.Store, Enabled: a.keepOn, Titles: a.catalog.TitleNames, HomeWaits: a.homeWaits, ProfileFor: a.keepProfile,
 		Compare: a.compareKept, CatalogTitle: a.catalog.Get, StoredTitle: a.catalog.CachedTitle, Review: a.resolver.ReviewForKeep, Work: a.workers.Enter,
 		Season: a.resolver.KeepSeason, EpisodeNumbers: a.episodeNumbers, ReviewSeason: a.resolver.ReviewSeasonForKeep}
 	s.Episodes = a.catalog.StoredEpisodeList

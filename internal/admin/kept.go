@@ -515,6 +515,7 @@ func (h *Handler) keptPage(r *http.Request, p keep.Principal, page keep.Page, de
 	accounts := h.keptAccounts()
 	// So are the facts of the files; an episode's file is found by its number.
 	media := h.deps.Kept.Media(r.Context(), page.Keeps, names)
+	waits := h.keptHomeWaits(r.Context(), page.Keeps, names)
 	entries := []any{}
 	for _, k := range page.Keeps {
 		mine, others := p.Mine(k.Reasons)
@@ -539,6 +540,11 @@ func (h *Handler) keptPage(r *http.Request, p keep.Principal, page keep.Page, de
 			if t, ok := names[row.TitleKey]; ok && row.TitleKey != k.TitleKey { // an episode under its show
 				title["title"], title["season"], title["episode"] = t.Title, t.Season, t.Episode
 			}
+			if w, ok := waits[row.TitleKey]; ok && row.State.Detail == keep.NotReleased {
+				wait := map[string]any{"searchFrom": w.From}
+				keptTime(wait, "date", w.Date)
+				title["homeRelease"] = wait
+			}
 			if m, ok := media[keep.MediaKey{KeepID: k.ID, TitleKey: row.TitleKey}]; ok {
 				title["media"] = keptMedia(m, one)
 			}
@@ -548,6 +554,24 @@ func (h *Handler) keptPage(r *http.Request, p keep.Principal, page keep.Page, de
 		entries = append(entries, entry)
 	}
 	return map[string]any{"keeps": entries, "batches": batches}
+}
+
+// keptHomeWaits are the page's films that wait for their home release. What is
+// not known now is left out, as a name is.
+func (h *Handler) keptHomeWaits(ctx context.Context, keeps []keep.Entry, names map[core.RatingKey]core.Title) map[core.RatingKey]keep.HomeWait {
+	var films []core.Title
+	for _, k := range keeps {
+		for _, row := range k.Rows {
+			if t, ok := names[row.TitleKey]; ok && row.State.Detail == keep.NotReleased && row.TitleKey.Kind() == core.KindMovie {
+				films = append(films, t)
+			}
+		}
+	}
+	if h.deps.Kept.HomeWaits == nil || len(films) == 0 {
+		return nil
+	}
+	waits, _ := h.deps.Kept.HomeWaits(ctx, films)
+	return waits
 }
 
 // keptMedia is what is known of the file: for a row of the list what it

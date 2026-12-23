@@ -62,6 +62,11 @@ type Sources struct {
 	// Stories, for the same, are the stored episodes at these keys now
 	// (keep.Catalogue).
 	Stories func(context.Context, []core.RatingKey) (map[core.RatingKey]keep.CatalogueStory, error)
+	// Home is what decides when a film is searched for by itself (SearchFrom);
+	// nil searches from its cinema date on. Stored ranks what Ether's own
+	// library has for a film until then: resolver.StoredForKeep.
+	Home   func(context.Context, *core.Title) (HomeRules, error)
+	Stored func(context.Context, *core.Title, string) ([]core.Release, error)
 }
 
 // stepTime bounds a job's step.
@@ -385,8 +390,18 @@ func (p *pass) Run(ctx context.Context, j keep.Job) (out runner.Result) {
 		if t.IsFutureRelease(now) {
 			return runner.Result{Verdict: runner.Unreleased, ReleaseDate: t.Released}
 		}
+		film, err := p.film(ctx, t, now)
+		if err != nil {
+			return runner.Result{Err: err}
+		}
+		itself := !exact && !pressed(j) // nobody asked for this look
 		found := false
-		if !exact && !sending { // a season's job takes its own torrent alone
+		if itself && !sending && !film.Search {
+			var waits runner.Result
+			if d, waits, found = p.stored(ctx, t, k.Profile, prior, film, now); !found {
+				return waits
+			}
+		} else if !exact && !sending { // a season's job takes its own torrent alone
 			if d, found = p.fromHeld(ctx, j, t, k.Profile, now); !found {
 				// The search has all of its time, however long the look took.
 				again, stopAgain := context.WithTimeout(parent, stepTime)
@@ -418,6 +433,9 @@ func (p *pass) Run(ctx context.Context, j keep.Job) (out runner.Result) {
 		}
 		d.uncached = d.uncached || p.own != nil                  // its item can read as progress (owns)
 		d.uncached = d.uncached || picked && len(p.excluded) > 0 // it depends on the job's own attempts
+		if itself {
+			d.candidates = film.grabs(d.candidates)
+		}
 		if p.Add != nil && d.result.Verdict == runner.AwaitingAdd && j.Kind != keep.JobPutBack {
 			return p.execute(stepCtx, j, t, d, now)
 		}
