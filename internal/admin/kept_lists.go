@@ -16,6 +16,7 @@ var (
 	errListID       = errors.New("no such list")
 	errListRevision = errors.New("more titles wait")
 	errListStopped  = errors.New("the title is not stopped")
+	errListLeft     = errors.New("more titles left the list")
 )
 
 // maxListFirst bounds how many first titles a choice counts: a collection has no more.
@@ -55,6 +56,18 @@ func (h *Handler) keptLists(r *http.Request, p keep.Principal, path string) (any
 			return nil, errKeptInput
 		}
 		out, err = map[string]any{"answered": true}, s.AnswerList(ctx, p, id, *body.Revision, *body.Yes)
+	} else if path == "/api/kept-lists/{id}/let-go" {
+		var body struct {
+			Seen *int `json:"seen"`
+		}
+		if decodeJSON(r, &body) != nil || body.Seen == nil || *body.Seen < 0 {
+			return nil, errKeptInput
+		}
+		var n int
+		if n, err = s.LetGoOfLeft(ctx, p, id, *body.Seen); errors.Is(err, keep.ErrListChanged) {
+			err = errListLeft
+		}
+		out = map[string]any{"letGo": n}
 	} else if !EmptyRequestBody(r) {
 		return nil, errKeptInput
 	} else if path == "/api/kept-lists/{id}/stopped/{key}" {
@@ -66,12 +79,8 @@ func (h *Handler) keptLists(r *http.Request, p keep.Principal, path string) (any
 			err = errListStopped
 		}
 		return map[string]any{"allowed": true}, err
-	} else if r.Method == http.MethodDelete {
-		out, err = map[string]any{"off": true}, s.SwitchOffList(ctx, p, id)
 	} else {
-		var n int
-		n, err = s.LetGoOfLeft(ctx, p, id)
-		out = map[string]any{"letGo": n}
+		out, err = map[string]any{"off": true}, s.SwitchOffList(ctx, p, id)
 	}
 	switch {
 	case errors.Is(err, keep.ErrNotFound):

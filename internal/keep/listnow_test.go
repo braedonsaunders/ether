@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"sync"
 	"testing"
 	"time"
 
@@ -130,14 +132,80 @@ func TestWaitingLeftFromNowOn(t *testing.T) {
 	w.is("on again, no room", map[core.RatingKey]ListState{held: ListWaiting})
 	must(w.svc.SwitchOnList(ctx, keeper, ListChoice{Source: "a:1", Now: true}))
 	w.is("from now on", map[core.RatingKey]ListState{held: ListLeft})
-	if n := must(w.svc.LetGoOfLeft(ctx, keeper, w.list.ID)); n != 1 {
+	if n := must(w.svc.LetGoOfLeft(ctx, keeper, w.list.ID, 1)); n != 1 {
 		t.Errorf("let go of %d", n)
 	}
 	w.addsOn = true
 	w.read(held)
 	w.is("let go of", map[core.RatingKey]ListState{held: ListBefore})
-	if _, err := w.svc.LetGoOfLeft(ctx, keeper, 99); !errors.Is(err, ErrNotFound) {
+	if _, err := w.svc.LetGoOfLeft(ctx, keeper, 99, 1); !errors.Is(err, ErrNotFound) {
 		t.Errorf("a list that does not exist: %v", err)
+	}
+}
+
+// What is let go of is what was seen: with more it is nothing, and what leaves the list
+// while it goes on stays.
+func TestLetGoOfWhatWasSeen(t *testing.T) {
+	first, second, third := core.MovieKey(1), core.MovieKey(2), core.MovieKey(3)
+	for _, c := range []struct {
+		name   string
+		seen   int
+		breaks bool // after the first title, and another title leaves then
+		n      int
+		want   error
+		stay   []core.RatingKey
+	}{
+		{"as many", 2, false, 2, nil, nil},
+		{"fewer than were seen", 5, false, 2, nil, nil},
+		{"more than were seen", 1, false, 0, ErrListChanged, []core.RatingKey{first, second}},
+		{"none were seen", 0, false, 0, ErrListChanged, []core.RatingKey{first, second}},
+		{"a failure half way", 2, true, 1, context.Canceled, []core.RatingKey{second, third}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			w := newListsWorld(t, ListChoice{}, first, second, third)
+			w.feed()
+			for _, key := range []core.RatingKey{first, second, third} {
+				w.hold(key)
+			}
+			check(t, w.svc.SwitchOffList(t.Context(), keeper, w.list.ID))
+			w.feed()
+			is := func(what string, left ...core.RatingKey) {
+				t.Helper()
+				want := map[core.RatingKey]ListState{}
+				for _, key := range left {
+					want[key] = ListLeft
+				}
+				got := w.states()
+				maps.DeleteFunc(got, func(_ core.RatingKey, s ListState) bool { return s == ListLeaving })
+				if !maps.Equal(got, want) {
+					t.Errorf("%s: %v, want %v", what, got, want)
+				}
+			}
+			is("off", first, second, third)
+			w.exec(`UPDATE keep_list_titles SET state=? WHERE title_key=?`, ListLeaving, third)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			if c.breaks {
+				once := sync.OnceFunc(func() {
+					w.exec(`UPDATE keep_list_titles SET state=? WHERE title_key=?`, ListLeft, third)
+					cancel()
+				})
+				w.s.OnChange(func(context.Context) { once() })
+			}
+			n, err := w.svc.LetGoOfLeft(ctx, keeper, w.list.ID, c.seen)
+			if n != c.n || !errors.Is(err, c.want) {
+				t.Errorf("let go of %d, %v", n, err)
+			}
+			is("then", c.stay...)
+			if !c.breaks {
+				return
+			}
+			// Two are left again, one of them another one: as many as were seen.
+			if n := must(w.svc.LetGoOfLeft(t.Context(), keeper, w.list.ID, c.seen)); n != 2 {
+				t.Errorf("the second time %d", n)
+			}
+			is("the second time")
+		})
 	}
 }
 
@@ -341,7 +409,7 @@ func TestOtherViewersList(t *testing.T) {
 		}
 		for what, do := range map[string]func() error{
 			"answers":    func() error { return w.svc.AnswerList(t.Context(), c.who, l.ID, l.Revision, true) },
-			"lets go of": func() error { _, err := w.svc.LetGoOfLeft(t.Context(), c.who, l.ID); return err },
+			"lets go of": func() error { _, err := w.svc.LetGoOfLeft(t.Context(), c.who, l.ID, 1); return err },
 			"allows again": func() error {
 				check(t, w.s.writeListed(t.Context(), l.ID, []titleOnList{{key: other, state: ListStopped}}, nil))
 				return w.svc.AllowAgain(t.Context(), c.who, l.ID, other)
@@ -439,7 +507,7 @@ func TestLetGoOfWhatIsMissing(t *testing.T) {
 	must(w.svc.SwitchOnList(ctx, keeper, ListChoice{Source: "a:1", Now: true}))
 	w.reading(ListStamp{"x": "1"}, held)
 	w.reading(ListStamp{"x": "2"})
-	if n := must(w.svc.LetGoOfLeft(ctx, keeper, w.list.ID)); n != 1 {
+	if n := must(w.svc.LetGoOfLeft(ctx, keeper, w.list.ID, 1)); n != 1 {
 		t.Errorf("let go of %d", n)
 	}
 	w.is("missing, and let go of", map[core.RatingKey]ListState{held: ListBefore})

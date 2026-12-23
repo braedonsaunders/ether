@@ -69,6 +69,7 @@ var keptErrors = []struct {
 	{[]error{keep.ErrOtherViewer}, http.StatusForbidden, "forbidden", "Another viewer's watchlist also requires Viewers and Library permission. Only the owner can open the owner's watchlist or change an administrator's."},
 	{[]error{keep.ErrListsNotReady}, http.StatusConflict, "lists_not_ready", "Something is missing before lists can be switched on."},
 	{[]error{keep.ErrListNeverRead}, http.StatusConflict, "never_read", "Not all of this list has been read yet. Until then only everything on it can be kept."},
+	{[]error{errListLeft}, http.StatusConflict, "list_changed", "More titles have left the list than were shown. Look at them again."},
 	{[]error{keep.ErrListChanged}, http.StatusConflict, "list_changed", "The list has many more titles than in the preview. Look at the preview again."},
 	{[]error{keep.ErrPicked}, http.StatusConflict, "picked", "A release was picked for this title. Let Ether choose again first."},
 }

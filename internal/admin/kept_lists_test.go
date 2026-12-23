@@ -118,10 +118,14 @@ func TestKeptListsAPI(t *testing.T) {
 	are(map[string]any{"asking": 2.0, "left": 1.0})
 	f.lists("owner", "POST", id+"/answer", fmt.Sprintf(`{"revision":%.0f,"yes":false}`, list["revision"]), 200)
 	are(map[string]any{"stopped": 2.0, "left": 1.0})
-	if got := f.lists("owner", "POST", id+"/let-go", "", 200); got["letGo"] != 1.0 {
+	if got := f.lists("owner", "POST", id+"/let-go", `{"seen":0}`, 409); keptCode(got) != "list_changed" {
+		t.Fatalf("let go of more than was seen: %v", got)
+	}
+	are(map[string]any{"stopped": 2.0, "left": 1.0})
+	if got := f.lists("owner", "POST", id+"/let-go", `{"seen":1}`, 200); got["letGo"] != 1.0 {
 		t.Fatalf("let go: %v", got)
 	}
-	if got := f.lists("owner", "POST", id+"/let-go", "", 200); got["letGo"] != 0.0 {
+	if got := f.lists("owner", "POST", id+"/let-go", `{"seen":1}`, 200); got["letGo"] != 0.0 {
 		t.Fatalf("let go again: %v", got)
 	}
 	f.lists("owner", "DELETE", id, "", 200)
@@ -142,21 +146,22 @@ func TestKeptListsAPI(t *testing.T) {
 		{"POST", "/preview", ``}, {"POST", "/preview", `{}`}, {"POST", "/preview", seen}, {"POST", "/preview", `{"source":"collection:1","first":-1}`},
 		{"POST", "/preview", `{"source":"collection:1","shows":{"seasons":[1]}}`}, {"POST", "/preview", `{"source":"collection:1","more":1}`},
 		{"POST", "/preview", `{"source":"collection:1","revision":1}`}, {"PUT", "", choice}, {"PUT", "?a=1", seen}, {"DELETE", "/x", ""}, {"DELETE", id, `{}`}, {"POST", id + "/answer", `{"yes":true}`}, {"POST", id + "/answer", `{"revision":1}`},
+		{"POST", id + "/let-go", ``}, {"POST", id + "/let-go", `{}`}, {"POST", id + "/let-go", `{"seen":-1}`}, {"POST", id + "/let-go", `{"seen":1,"more":1}`},
 	} {
 		if got := f.lists("owner", c.method, c.path, c.body, 400); keptCode(got) != "invalid_request" {
 			t.Errorf("%s %s %s: %v", c.method, c.path, c.body, got)
 		}
 	}
 	for _, path := range []string{"/99", "/99/let-go"} {
-		method := http.MethodDelete
+		method, body := http.MethodDelete, ""
 		if strings.HasSuffix(path, "go") {
-			method = http.MethodPost
+			method, body = http.MethodPost, `{"seen":1}`
 		}
-		if got := f.lists("owner", method, path, "", 404); keptCode(got) != "not_found" {
+		if got := f.lists("owner", method, path, body, 404); keptCode(got) != "not_found" {
 			t.Errorf("%s: %v", path, got)
 		}
 	}
-	for _, c := range []struct{ method, path, body string }{{"PUT", "", seen}, {"POST", "/preview", choice}, {"DELETE", id, ""}, {"POST", id + "/answer", `{"revision":1,"yes":true}`}, {"POST", id + "/let-go", ""}} {
+	for _, c := range []struct{ method, path, body string }{{"PUT", "", seen}, {"POST", "/preview", choice}, {"DELETE", id, ""}, {"POST", id + "/answer", `{"revision":1,"yes":true}`}, {"POST", id + "/let-go", `{"seen":1}`}} {
 		f.lists(f.read, c.method, c.path, c.body, 403)
 	}
 	f.lists(f.viewer, "GET", "", "", 401)
@@ -184,7 +189,7 @@ func TestKeptListsOff(t *testing.T) {
 	}
 	f.lists(f.read, "GET", "", "", 200)
 	f.lists("owner", "POST", "/preview", `{"source":"collection:1"}`, 200)
-	f.lists("owner", "POST", id+"/let-go", "", 200)
+	f.lists("owner", "POST", id+"/let-go", `{"seen":0}`, 200)
 	f.lists("owner", "DELETE", id, "", 200)
 	if got := f.lists("owner", "GET", "", "", 200)["lists"].([]any)[0].(map[string]any); got["on"] != false {
 		t.Errorf("still on: %v", got)

@@ -325,9 +325,10 @@ func (s Service) AnswerList(ctx context.Context, p Principal, id, revision int64
 
 // LetGoOfLeft ends the list's part in the titles it wants no more and that
 // stayed because something of them is held, and returns how many. Nothing is
-// deleted from an account. It goes through them one by one: called again after a
-// failure it goes on.
-func (s Service) LetGoOfLeft(ctx context.Context, p Principal, id int64) (n int, err error) {
+// deleted from an account. seen is how many of them the person saw: with more it is
+// ErrListChanged, and those that leave the list from then on are not among them. It goes
+// through them one by one: called again after a failure it goes on.
+func (s Service) LetGoOfLeft(ctx context.Context, p Principal, id int64, seen int) (n int, err error) {
 	if !p.allows("sources.manage") {
 		return 0, ErrForbidden
 	}
@@ -335,13 +336,22 @@ func (s Service) LetGoOfLeft(ctx context.Context, p Principal, id int64) (n int,
 	if err := s.mayChange(ctx, p, id); err != nil {
 		return 0, err
 	}
-	if err := s.Store.each(ctx, `SELECT title_key FROM keep_list_titles WHERE list_id=? AND state=? ORDER BY title_key`, func(rows *sql.Rows) error {
-		var key core.RatingKey
-		err := rows.Scan(&key)
-		keys = append(keys, key)
-		return err
-	}, id, ListLeft); err != nil {
+	if err := s.Store.tx(ctx, func(tx *sql.Tx) error {
+		st := s.Store.WithTx(tx)
+		if _, err := st.lockList(ctx, id); err != nil {
+			return err
+		}
+		return st.each(ctx, `SELECT title_key FROM keep_list_titles WHERE list_id=? AND state=? ORDER BY title_key`, func(rows *sql.Rows) error {
+			var key core.RatingKey
+			err := rows.Scan(&key)
+			keys = append(keys, key)
+			return err
+		}, id, ListLeft)
+	}); err != nil {
 		return 0, err
+	}
+	if len(keys) > seen {
+		return 0, ErrListChanged
 	}
 	for _, key := range keys {
 		err := s.changeLists(ctx, p, func(st *Store) error {

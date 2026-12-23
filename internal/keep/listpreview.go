@@ -26,8 +26,9 @@ const (
 // ErrListsNotReady is returned while something is missing for lists (ListNeeds).
 var ErrListsNotReady = errors.New("keep: something is missing before a list can be switched on")
 
-// ErrListChanged is returned when a list grew suddenly since its preview.
-var ErrListChanged = errors.New("keep: the list has many more titles than when it was previewed")
+// ErrListChanged is returned when a list has more than a person saw: it grew suddenly
+// since its preview, or more titles have left it.
+var ErrListChanged = errors.New("keep: the list has more titles than when it was shown")
 
 // ErrListUnread is for ReadSource to return, with why, for a source that is no list
 // or not one yet.

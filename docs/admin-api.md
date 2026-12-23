@@ -980,7 +980,7 @@ and have its titles let go; the rest answers HTTP 409 with code `keep_off`.
 | `PUT /ether/api/kept-lists` | Switches a list on, or changes what was chosen for it |
 | `DELETE /ether/api/kept-lists/{id}` | Switches it off. What has a copy stays |
 | `POST /ether/api/kept-lists/{id}/answer` | Answers for the titles of a list that grew suddenly |
-| `POST /ether/api/kept-lists/{id}/let-go` | Ends the list's part in titles that it wants no more and that stayed because of a copy |
+| `POST /ether/api/kept-lists/{id}/let-go` | Ends the list's part in the titles that it wants no more and that stayed (`left`) |
 
 A choice is `{"source":"collection:42"}` with, optionally, one of `"first":25`
 (only its first titles, 1 to 5000) and `"now":true` (only what is added from now
@@ -1034,8 +1034,8 @@ an add); `ready` is true without any. Of a list:
 - `has` is how many titles the list had when it was last read anew, and `titles` how
   many are in which state, without those of none: `waiting`, `kept`, `asking` (for an
   answer), `beyond` (not among the first ones, or missing just now), `before` (there
-  before "from now on"), `leaving`, `left` (wanted no more, but with a copy) and
-  `stopped`.
+  before "from now on"), `leaving`, `left` (wanted no more, but stayed: with a copy now or before, or a show of
+  which an episode was switched off) and `stopped`.
 - `readAt` is when it was last read, and `newAt` when all its accounts and lists had
   last been read anew by then. Each is left out if that never was.
 - `by` is who switched it on; `name` is left out for one who is gone.
@@ -1100,12 +1100,18 @@ then takes the title as one that was added to it; a list that is off begins noth
 
 An answer is `{"revision":7,"yes":true}` with the `revision` that was shown.
 
+`let-go` takes `{"seen":3}`, how many titles in `left` were shown, and answers
+`{"letGo":3}`. With more of them now it lets go of none (`list_changed`); as many but
+other ones it cannot tell. Titles that leave the list meanwhile stay, and called again
+after a failure it goes on with the rest. The list keeps those titles no longer; nothing
+is deleted from an account.
+
 | Status | Code | When |
 | --- | --- | --- |
 | 409 | `lists_not_ready` | Something is `missing` |
 | 409 | `list_not_built` | The collection has to be built first, also after an edit |
 | 409 | `list_unread` | The source is no such list, or cannot be read now (`why`, with `?source=`) |
-| 409 | `list_changed` | The list grew suddenly since the preview |
+| 409 | `list_changed` | The list grew suddenly since the preview, or more titles are `left` than were `seen` |
 | 409 | `never_read` | `now` or `first` while some of the list was never read |
 | 404 | `not_found` | There is no such list, or the title is not stopped for it |
 | 409 | `changed` | The list is another since `revision`, or there is one and none was sent |

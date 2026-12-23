@@ -1327,7 +1327,7 @@ func TestListOff(t *testing.T) {
 		t.Error(got)
 	}
 	must(w.svc.Keep(ctx, actor(2, "sources.manage"), core.MovieKey(2)))
-	if n := must(w.svc.LetGoOfLeft(ctx, keeper, w.list.ID)); n != 2 {
+	if n := must(w.svc.LetGoOfLeft(ctx, keeper, w.list.ID, 2)); n != 2 {
 		t.Errorf("let go of %d", n)
 	}
 	w.is("let go of", map[core.RatingKey]ListState{})
@@ -1665,9 +1665,9 @@ func TestOwnEpisodeOfListShow(t *testing.T) {
 				w.feed()
 				w.pass(20)
 				own("after all lists left")
-				must(w.svc.LetGoOfLeft(ctx, keeper, w.list.ID))
+				must(w.svc.LetGoOfLeft(ctx, keeper, w.list.ID, 1))
 				if lists == 2 {
-					must(w.svc.LetGoOfLeft(ctx, keeper, w.list.ID+1))
+					must(w.svc.LetGoOfLeft(ctx, keeper, w.list.ID+1, 1))
 				}
 				w.pass(20)
 				own("after what they left was let go")
