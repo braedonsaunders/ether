@@ -105,14 +105,31 @@ func (e *showEpisodes) find(k showKeep) (r memberRow, there, certain bool) {
 	return r, there, false
 }
 
-func (e *showEpisodes) wants(p Policy, r memberRow) bool {
-	m := Member{Season: r.season, AirsAt: fromMS(r.airsAt), Out: r.out}
-	if choice := e.choices[r.who()]; choice != "" {
-		on := choice == choiceOn
-		m.Choice = &on
+// place is the episode of the list that a keep, by whomever, is shown at: the one it
+// is about, or the one at its key if its id is another provider's than the list's.
+func (e *showEpisodes) place(k showKeep) (r memberRow, there bool) {
+	if r, there, _ = e.find(k); !there && k.about.By != e.by {
+		r, there = e.members[k.key]
 	}
-	yes, _ := Monitored(p, m)
+	if there {
+		r = e.members[e.places[r.who()].key]
+	}
+	return r, there
+}
+
+func (e *showEpisodes) wants(p Policy, r memberRow) bool {
+	yes, _ := Monitored(p, Member{Season: r.season, AirsAt: fromMS(r.airsAt), Out: r.out, Choice: e.choice(r)})
 	return yes
+}
+
+// choice is what a person said of the episode by itself; nil for nothing.
+func (e *showEpisodes) choice(r memberRow) *bool {
+	choice := e.choices[r.who()]
+	if choice == "" {
+		return nil
+	}
+	on := choice == choiceOn
+	return &on
 }
 
 // works reports whether there is work for a keep: for a marked one the episode
@@ -473,11 +490,11 @@ func (s *Store) eligible(ctx context.Context, id int64) error {
 // episode, locked, and whether the choice is new; ErrNotFound for one the show
 // does not know. A keep is for it by the episode's id, or by the key if neither
 // has one.
-func (s *Store) choose(ctx context.Context, sh showRow, key core.RatingKey, about Story, choice string) (core.RatingKey, []int64, bool, error) {
+func (s *Store) choose(ctx context.Context, sh showRow, key core.RatingKey, about Story, choice string) (at core.RatingKey, keeps []int64, spoken, besides bool, err error) {
 	k := showKeep{key: key, about: about}
 	e, err := s.readAbout(ctx, sh, []showKeep{k})
 	if err != nil {
-		return 0, nil, false, err
+		return 0, nil, false, false, err
 	}
 	r, there, _ := e.find(k)
 	if !there {
@@ -487,7 +504,6 @@ func (s *Store) choose(ctx context.Context, sh showRow, key core.RatingKey, abou
 	if r.id == "" {
 		where, who = `b.title_key=? AND b.story=''`, r.key
 	}
-	var keeps []int64
 	for range 2 { // once more when they are locked: a bind may have changed whom one is for
 		keeps = nil
 		if err := s.each(ctx, `SELECT b.keep_id,b.title_key FROM keep_bindings b WHERE `+where+` AND b.keep_id IN (`+showEpisodesSQL+`) ORDER BY b.keep_id`, func(rows *sql.Rows) error {
@@ -499,18 +515,42 @@ func (s *Store) choose(ctx context.Context, sh showRow, key core.RatingKey, abou
 			}
 			return err
 		}, who, showReason(sh.id).Source); err != nil {
-			return 0, nil, false, err
+			return 0, nil, false, false, err
 		}
 		if len(keeps) == 0 {
 			break
 		}
 		if err := s.lockKeeps(ctx, keeps); err != nil {
-			return 0, nil, false, err
+			return 0, nil, false, false, err
 		}
 	}
 	if !there && len(keeps) == 0 {
-		return 0, nil, false, ErrNotFound
+		return 0, nil, false, false, ErrNotFound
 	}
-	anew, err := s.say(ctx, sh.id, r.who(), choice)
-	return r.key, keeps, anew, err
+	if besides, err = s.keptBesides(ctx, sh, e, r); err != nil {
+		return 0, nil, false, false, err
+	}
+	spoken, err = s.say(ctx, sh.id, r.who(), choice)
+	return r.key, keeps, spoken, besides, err
+}
+
+// keptBesides reports whether somebody keeps the episode r of a show besides the
+// show, under whatever number.
+func (s *Store) keptBesides(ctx context.Context, sh showRow, e *showEpisodes, r memberRow) (bool, error) {
+	ids := []int64{0}
+	if r.id != "" {
+		if err := s.keptFrom(ctx, sh, []string{r.id}, func(id int64, _ core.RatingKey, _ string) { ids = append(ids, id) }); err != nil {
+			return false, err
+		}
+	}
+	about, err := s.showKeeps(ctx, keepsSQL+`k.id IN (`+marks(len(ids))+`)`, anys(ids)...)
+	if err != nil {
+		return false, err
+	}
+	at, err := s.showKeeps(ctx, keepsSQL+`k.title_key=? AND k.scope='title' AND k.slot=?`, r.key, sh.slot)
+	at = slices.DeleteFunc(at, func(k showKeep) bool {
+		o, there := e.place(k)
+		return !there || o.who() != r.who()
+	})
+	return slices.ContainsFunc(append(about, at...), func(k showKeep) bool { return k.listed }), err
 }

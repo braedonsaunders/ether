@@ -33,17 +33,48 @@ func (h *Handler) keptPreview(r *http.Request, p keep.Principal) (any, error) {
 	if key.Kind() != core.KindShow {
 		return nil, errKeptShow
 	}
-	policy, season, page, limit, err := keptPreviewQuery(r)
+	policy, mine, season, page, limit, err := keptPreviewQuery(r)
 	if err != nil {
 		return nil, err
 	}
-	v, err := h.deps.Kept.Preview(r.Context(), p, key, policy, season, page, limit)
+	of := &policy
+	if !mine {
+		of = nil
+	}
+	v, err := h.deps.Kept.Preview(r.Context(), p, key, of, season, page, limit)
 	if err != nil {
 		return nil, err
 	}
-	out := keptCounts(v.PreviewCounts)
-	seasons, episodes := []any{}, []any{}
-	for _, s := range v.Seasons {
+	episodes := []any{}
+	for _, e := range v.Episodes {
+		episodes = append(episodes, keptPreviewEpisode(e, p))
+	}
+	body := map[string]any{"key": v.Show.Show.String(), "title": v.Show.Title, "at": v.At.UTC(), "ended": v.Show.Ended, "complete": v.Complete,
+		"policy": keptPolicy(v.Policy), "order": v.Show.Order, "counts": keptCounts(v.PreviewCounts), "seasons": keptSeasons(v.Seasons),
+		"page": page, "limit": limit, "total": v.Total, "episodes": episodes}
+	if v.Show.Year != 0 {
+		body["year"] = v.Show.Year
+	}
+	if v.KeepID != 0 {
+		body["keepId"], body["revision"] = v.KeepID, v.Revision
+	}
+	if goes := v.LetGo; goes != nil {
+		body["letsGo"] = goes.Episodes
+		if goes.Set != "" {
+			body["set"] = goes.Set
+		}
+	}
+	if v.Next != nil {
+		next := keptPreviewEpisode(*v.Next, p)
+		delete(next, "kept")
+		body["next"] = next
+	}
+	return body, nil
+}
+
+func keptSeasons(of []keep.PreviewSeason) []any {
+	seasons := []any{}
+	for _, s := range of {
 		m := keptCounts(s.PreviewCounts)
 		m["season"], m["chosen"], m["complete"], m["episodes"] = s.Season, s.Chosen, s.Complete, s.Episodes
 		if p := s.Progress; p != nil {
@@ -58,27 +89,13 @@ func (h *Handler) keptPreview(r *http.Request, p keep.Principal) (any, error) {
 		}
 		seasons = append(seasons, m)
 	}
-	for _, e := range v.Episodes {
-		episodes = append(episodes, keptPreviewEpisode(e, p))
-	}
-	body := map[string]any{"key": v.Show.Show.String(), "title": v.Show.Title, "at": v.At.UTC(), "ended": v.Show.Ended, "complete": v.Complete,
-		"policy": keptPolicy(policy, v.Since), "order": v.Show.Order, "counts": out, "seasons": seasons,
-		"page": page, "limit": limit, "total": v.Total, "episodes": episodes}
-	if v.Show.Year != 0 {
-		body["year"] = v.Show.Year
-	}
-	if v.Next != nil {
-		next := keptPreviewEpisode(*v.Next, p)
-		delete(next, "kept")
-		body["next"] = next
-	}
-	return body, nil
+	return seasons
 }
 
 // keptPreviewQuery reads the policy and the page. What is left out is what
 // keeping a show starts with: all seasons and what is still to come, no
-// specials.
-func keptPreviewQuery(r *http.Request) (p keep.Policy, season *int, page, limit int, err error) {
+// specials. mine is false for without=me: what the others want, no policy.
+func keptPreviewQuery(r *http.Request) (p keep.Policy, mine bool, season *int, page, limit int, err error) {
 	q, err := url.ParseQuery(r.URL.RawQuery)
 	bad := err != nil
 	number := func(name string, low, high, unset int) int {
@@ -90,9 +107,12 @@ func keptPreviewQuery(r *http.Request) (p keep.Policy, season *int, page, limit 
 		return n
 	}
 	for name, v := range q {
-		if len(v) != 1 || v[0] == "" || !slices.Contains([]string{"seasons", "future", "since", "specials", "season", "page", "limit"}, name) {
-			return p, nil, 0, 0, errKeptInput
+		if len(v) != 1 || v[0] == "" || !slices.Contains([]string{"seasons", "future", "since", "specials", "season", "page", "limit", "without"}, name) {
+			return p, true, nil, 0, 0, errKeptInput
 		}
+	}
+	if mine = !q.Has("without"); !mine {
+		bad = bad || q.Get("without") != "me" || slices.ContainsFunc([]string{"seasons", "future", "since", "specials"}, q.Has)
 	}
 	p.Future, p.Specials = number("future", 0, 1, 1) == 1, number("specials", 0, 1, 0) == 1
 	page, limit = number("page", 1, maxKeptPage, 1), number("limit", 1, 100, 50)
@@ -105,37 +125,43 @@ func keptPreviewQuery(r *http.Request) (p keep.Policy, season *int, page, limit 
 		p.All = true
 	case "none":
 	default:
-		parts := strings.Split(seasons, ",")
-		if len(parts) > maxKeptSeasons {
-			return p, nil, 0, 0, errKeptInput
-		}
-		for _, part := range parts {
+		var chosen []int
+		for _, part := range strings.Split(seasons, ",") {
 			n, err := strconv.Atoi(part)
-			bad = bad || err != nil || n < 1 || n > maxKeptSeason
-			if !slices.Contains(p.Seasons, n) {
-				p.Seasons = append(p.Seasons, n)
-			}
+			bad = bad || err != nil
+			chosen = append(chosen, n)
 		}
-		slices.Sort(p.Seasons)
+		bad = !keptChosen(&p, chosen) || bad
 	}
 	if q.Has("since") {
-		p.Since, err = time.Parse(time.RFC3339, q.Get("since"))
-		year := p.Since.UTC().Year()
-		bad = bad || err != nil || year < 1 || year > 9999 || p.Since.IsZero()
+		bad = !keptSince(&p, q.Get("since")) || bad
 	}
 	if bad {
 		err = errKeptInput
 	}
-	return p, season, page, limit, err
+	return p, mine, season, page, limit, err
 }
 
-func keptPolicy(p keep.Policy, since time.Time) map[string]any {
+// keptChosen has a policy choose seasons, and reports whether it can.
+func keptChosen(p *keep.Policy, seasons []int) bool {
+	p.Seasons = slices.Compact(slices.Sorted(slices.Values(seasons)))
+	return len(seasons) > 0 && len(seasons) <= maxKeptSeasons && p.Seasons[0] >= 1 && p.Seasons[len(p.Seasons)-1] <= maxKeptSeason
+}
+
+func keptSince(p *keep.Policy, since string) (ok bool) {
+	at, err := time.Parse(time.RFC3339, since)
+	year := at.UTC().Year()
+	p.Since = at
+	return err == nil && year >= 1 && year <= 9999 && !at.IsZero()
+}
+
+func keptPolicy(p keep.Policy) map[string]any {
 	out := map[string]any{"seasons": append([]int{}, p.Seasons...), "future": p.Future, "specials": p.Specials}
 	if p.All {
 		out["seasons"] = "all"
 	}
 	if p.Future {
-		out["since"] = since.UTC()
+		out["since"] = p.Since.UTC()
 	}
 	return out
 }
@@ -149,6 +175,12 @@ func keptPreviewEpisode(e keep.PreviewEpisode, p keep.Principal) map[string]any 
 		"state": string(e.State), "why": string(e.By), "aired": e.Aired}
 	if e.Absolute > 0 {
 		out["absolute"] = e.Absolute
+	}
+	if e.ID != "" {
+		out["id"] = e.ID
+	}
+	if e.Goes {
+		out["goes"] = true
 	}
 	keptTime(out, "airsAt", e.At())
 	if k := e.Kept; k != nil {

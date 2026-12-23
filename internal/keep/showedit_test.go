@@ -249,13 +249,13 @@ func TestChooseEpisode(t *testing.T) {
 	w := newShowWorld(t, Policy{Seasons: []int{1}}, 2, 1)
 	ctx := t.Context()
 	svc, p := Service{Store: w.s}, actor(2, "sources.manage")
-	if err := svc.ChooseEpisode(ctx, p, w.show.TitleKey, sxe(1, 1), "", false); !errors.Is(err, ErrNotFound) {
+	if _, err := svc.ChooseEpisode(ctx, p, w.show.TitleKey, sxe(1, 1), "", false); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("before the first pass: %v", err)
 	}
 	w.pass(20)
 	choose := func(key core.RatingKey, on bool, n int) {
 		t.Helper()
-		if woken, revision, _ := w.changes(func() { check(t, svc.ChooseEpisode(ctx, p, w.show.TitleKey, key, "", on)) }); woken != n || revision != int64(n) {
+		if woken, revision, _ := w.changes(func() { must(svc.ChooseEpisode(ctx, p, w.show.TitleKey, key, "", on)) }); woken != n || revision != int64(n) {
 			t.Fatalf("%d wakes, revision +%d, want %d", woken, revision, n)
 		}
 	}
@@ -270,7 +270,7 @@ func TestChooseEpisode(t *testing.T) {
 	w.wants("chosen", "s1e2 s2e1")
 	wantSaid(t, w.s, sxe(1, 1), "kept monitor", "switched-off", "stopped")
 	wantSaid(t, w.s, sxe(2, 1), "switched-on", "kept monitor")
-	if err := svc.ChooseEpisode(ctx, actor(3, "sources.view"), w.show.TitleKey, sxe(1, 1), "", true); !errors.Is(err, ErrForbidden) {
+	if _, err := svc.ChooseEpisode(ctx, actor(3, "sources.view"), w.show.TitleKey, sxe(1, 1), "", true); !errors.Is(err, ErrForbidden) {
 		t.Error(err)
 	}
 }
@@ -297,7 +297,7 @@ func TestShowEpisodeWanted(t *testing.T) {
 			w.exec(`INSERT INTO keep_show_choices(show_id,episode,choice) VALUES(?,'tmdb:1001','off')`, w.show.ID)
 		}, false},
 		{"its own off", func(w *showWorld) { // its keep is gone at once
-			check(w.t, Service{Store: w.s}.ChooseEpisode(w.t.Context(), manager, w.show.TitleKey, sxe(1, 1), "", false))
+			must(Service{Store: w.s}.ChooseEpisode(w.t.Context(), manager, w.show.TitleKey, sxe(1, 1), "", false))
 		}, false},
 		{"left the catalogue", func(w *showWorld) { w.exec(`DELETE FROM keep_members WHERE title_key=?`, sxe(1, 1)) }, false},
 		{"the show gone", func(w *showWorld) { w.exec(`DELETE FROM keep_titles WHERE id=?`, w.show.ID) }, false},

@@ -16,7 +16,7 @@ import (
 func (f *keptFixture) previewed() string {
 	show := core.ShowKey(9)
 	ep := func(season, episode int, at time.Time) core.ListedEpisode {
-		return core.ListedEpisode{Key: core.EpisodeKey(9, season, episode), Season: season, Episode: episode, Title: "The Ferry", AirDate: at}
+		return core.ListedEpisode{Key: core.EpisodeKey(9, season, episode), Season: season, Episode: episode, Title: "The Ferry", AirDate: at, IDs: core.IDs{TMDB: int64(100*season + episode)}}
 	}
 	past := time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)
 	f.svc.Episodes = func(_ context.Context, key core.RatingKey) (core.EpisodeList, error) {

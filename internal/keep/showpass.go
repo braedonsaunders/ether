@@ -176,35 +176,23 @@ func planShow(sh showRow, list *core.EpisodeList, stored map[core.RatingKey]memb
 	if list == nil {
 		return p
 	}
-	p.by = list.Order.Normalized().Source
-	members, all := today(stored, sh.by, *list)
-	p.renamed, p.said = renamed(p.by, stored, members), map[string]string{}
-	choices = maps.Clone(choices)
-	for from, to := range p.renamed {
-		if choice := choices[from]; choice != "" {
-			p.said[from], choices[to] = choice, choice
-			delete(choices, from)
-		}
-	}
-	for _, key := range slices.Sorted(maps.Keys(members)) {
-		if r := members[key]; r != stored[key] {
+	e := sh.with(*list, stored, choices)
+	p.by, p.renamed, p.said = e.by, e.renamed, e.said
+	for _, key := range slices.Sorted(maps.Keys(e.rows)) {
+		if r := e.rows[key]; r != stored[key] {
 			p.rows = append(p.rows, r)
 		}
 	}
 	for _, key := range slices.Sorted(maps.Keys(stored)) {
-		if _, there := members[key]; !there {
+		if _, there := e.rows[key]; !there {
 			p.drops = append(p.drops, key)
 		}
 	}
-
-	e := newShowEpisodes(p.by, members, choices)
 	// taken are the places of keeps that stay, kept those of the episodes the
 	// keeps are about.
 	taken, kept := map[core.RatingKey]bool{}, map[core.RatingKey]bool{}
 	for _, k := range keeps {
-		if to := p.renamed[k.about.id()]; to != "" {
-			k.about = parseStory(to, "")
-		}
+		k = e.told(k)
 		r, there, certain := e.find(k)
 		if there {
 			kept[e.places[r.who()].key] = true
@@ -218,7 +206,7 @@ func planShow(sh showRow, list *core.EpisodeList, stored map[core.RatingKey]memb
 		case sh.anew, certain && sh.narrowed != nil && e.wants(*sh.narrowed, r):
 			p.end = append(p.end, k.id)
 			stays = false
-		case !k.held && (there || all || k.about.By == p.by):
+		case !k.held && (there || e.all || k.about.By == p.by):
 			p.endUnheld = append(p.endUnheld, k.id)
 			stays = false
 		}
@@ -238,6 +226,40 @@ func planShow(sh showRow, list *core.EpisodeList, stored map[core.RatingKey]memb
 	return p
 }
 
+// showToday is a show with today's list. What was said and is kept of it is told by
+// the ids that its episodes have in that list, whether a pass wrote them down or not.
+type showToday struct {
+	*showEpisodes
+	rows    map[core.RatingKey]memberRow // also those of the order the show had before
+	all     bool                         // the list is all there
+	renamed map[string]string            // who an episode is from now on, by who it was
+	said    map[string]string            // what was said of these, by who they were
+}
+
+func (sh showRow) with(list core.EpisodeList, stored map[core.RatingKey]memberRow, choices map[string]string) showToday {
+	by := list.Order.Normalized().Source
+	out := showToday{said: map[string]string{}}
+	out.rows, out.all = today(stored, sh.by, list)
+	out.renamed = renamed(by, stored, out.rows)
+	choices = maps.Clone(choices)
+	for from, to := range out.renamed {
+		if choice := choices[from]; choice != "" {
+			out.said[from], choices[to] = choice, choice
+			delete(choices, from)
+		}
+	}
+	out.showEpisodes = newShowEpisodes(by, out.rows, choices)
+	return out
+}
+
+// told is a keep of the show with the id that its episode has today.
+func (t showToday) told(k showKeep) showKeep {
+	if to := t.renamed[k.about.id()]; to != "" {
+		k.about = parseStory(to, "")
+	}
+	return k
+}
+
 // today is the list as members, of a show whose rows were numbered by was, and
 // whether it is all there, so that what it does not have is nowhere.
 //
@@ -252,7 +274,7 @@ func today(stored map[core.RatingKey]memberRow, was core.MetadataSourceID, list 
 	for i, m := range airs {
 		e := list.Episodes[i]
 		own := earliest(e.AirDate, e.PlayableAt)
-		r := memberRow{key: e.Key, id: StoryOf(&core.Title{Type: core.TypeEpisode, IDs: e.IDs, EpisodeOrder: list.Order}).id(),
+		r := memberRow{key: e.Key, id: listedID(e, list.Order),
 			season: e.Season, episode: e.Episode, airsAt: ms(m.AirsAt), dated: !own.IsZero() && own.Equal(m.AirsAt), out: m.Out}
 		if before := stored[e.Key]; r.id == "" && !before.former(by) {
 			r.id = before.id // the provider's id is missing for now
@@ -292,6 +314,26 @@ func today(stored map[core.RatingKey]memberRow, was core.MetadataSourceID, list 
 	return out, all
 }
 
+// listedID is who a listed episode is at the provider that numbers the show.
+func listedID(e core.ListedEpisode, order core.EpisodeOrder) string {
+	return StoryOf(&core.Title{Type: core.TypeEpisode, IDs: e.IDs, EpisodeOrder: order}).id()
+}
+
+// findShow is readShow for the show with a key, the zero value if there is none.
+func (s *Store) findShow(ctx context.Context, key core.RatingKey) (showRow, error) {
+	if ok, err := s.applied(ctx, "keep", showPassStep); err != nil || !ok {
+		return showRow{}, err
+	}
+	k, err := s.Find(ctx, key, ScopeShow, AutoSlot)
+	if errors.Is(err, ErrNotFound) {
+		return showRow{}, nil
+	}
+	if err != nil {
+		return showRow{}, err
+	}
+	return s.readShow(ctx, k.ID)
+}
+
 const showSQL = `SELECT id,title_key,slot,profile,revision,looks,order_by,monitor,narrowed,created_at,EXISTS(SELECT 1 FROM keep_reasons WHERE keep_id=keep_titles.id) FROM keep_titles WHERE scope='show' AND id=?`
 
 // readShow reads a show; one that is not there is gone.
@@ -325,21 +367,27 @@ func (s *Store) readShow(ctx context.Context, id int64) (showRow, error) {
 // everHeldSQL is whether a binding b has or had a copy.
 const everHeldSQL = `(b.hold_id IS NOT NULL OR b.ever_held=1)`
 
-var showKeepsSQL = `SELECT k.id,k.title_key,k.profile,` + listedSQL("k.id") + `,EXISTS(SELECT 1 FROM keep_bindings b WHERE b.keep_id=k.id AND ` + everHeldSQL + `),
+var keepsSQL = `SELECT k.id,k.title_key,k.profile,` + listedSQL("k.id") + `,EXISTS(SELECT 1 FROM keep_bindings b WHERE b.keep_id=k.id AND ` + everHeldSQL + `),
  COALESCE((SELECT b.story FROM keep_bindings b WHERE b.keep_id=k.id AND b.title_key=k.title_key),''),
  EXISTS(SELECT 1 FROM keep_bindings b WHERE b.keep_id=k.id AND b.title_key=k.title_key AND ` + currentRenumbered + `),
  EXISTS(SELECT 1 FROM keep_jobs j WHERE j.keep_id=k.id AND j.status IN ('queued','running','waiting'))
- FROM keep_titles k WHERE k.id IN (` + showEpisodesSQL + `) ORDER BY k.id`
+ FROM keep_titles k WHERE `
+
+var showKeepsSQL = keepsSQL + `k.id IN (` + showEpisodesSQL + `) ORDER BY k.id`
 
 func (s *Store) readShowKeeps(ctx context.Context, show int64) (out []showKeep, err error) {
-	err = s.each(ctx, showKeepsSQL, func(rows *sql.Rows) error {
+	return s.showKeeps(ctx, showKeepsSQL, showReason(show).Source)
+}
+
+func (s *Store) showKeeps(ctx context.Context, query string, args ...any) (out []showKeep, err error) {
+	err = s.each(ctx, query, func(rows *sql.Rows) error {
 		var k showKeep
 		var story string
 		err := rows.Scan(&k.id, &k.key, &k.profile, &k.listed, &k.held, &story, &k.marked, &k.working)
 		k.about = parseStory(story, "")
 		out = append(out, k)
 		return err
-	}, showReason(show).Source)
+	}, args...)
 	return out, err
 }
 
@@ -399,10 +447,8 @@ func (s *Store) reconcileShow(ctx context.Context, id int64, read *showRow, epis
 		case errors.Is(err, core.ErrNotFound):
 		case err != nil:
 			return 0, false, err
-		case l.Show == sh.key && len(l.Seasons)+len(l.Episodes) > 0:
-			// Else a link was followed to another show, or nothing was ever
-			// loaded of this one in the order it is in now.
-			list = &l
+		default:
+			list = sh.today(&l)
 		}
 	}
 	p := planShow(sh, list, stored, choices, keeps, now)

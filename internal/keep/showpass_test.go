@@ -100,7 +100,7 @@ func (w *showWorld) edit(p Policy, narrowed string) {
 // choose says for the episode at key now that it is on or off, as a person does.
 func (w *showWorld) choose(key core.RatingKey, choice string) {
 	w.t.Helper()
-	check(w.t, Service{Store: w.s}.ChooseEpisode(w.t.Context(), actor(2, "sources.manage"), w.show.TitleKey, key, "", choice == choiceOn))
+	must(Service{Store: w.s}.ChooseEpisode(w.t.Context(), actor(2, "sources.manage"), w.show.TitleKey, key, "", choice == choiceOn))
 }
 
 // stop takes the last person's reason off the show.

@@ -370,10 +370,10 @@ func TestShowEpisodeInTheWay(t *testing.T) {
 	if _, err := svc.Act(ctx, p, gone.TitleKey, ActionSearch); !errors.Is(err, ErrNotEligible) {
 		t.Errorf("a search for one that is kept already: %v", err)
 	}
-	if err := svc.ChooseEpisode(ctx, p, w.show.TitleKey, gone.TitleKey, "tmdb:5555", false); !errors.Is(err, ErrNotFound) {
+	if _, err := svc.ChooseEpisode(ctx, p, w.show.TitleKey, gone.TitleKey, "tmdb:5555", false); !errors.Is(err, ErrNotFound) {
 		t.Errorf("one the show does not know: %v", err)
 	}
-	check(t, svc.ChooseEpisode(ctx, p, w.show.TitleKey, gone.TitleKey, "tmdb:1003", false))
+	must(svc.ChooseEpisode(ctx, p, w.show.TitleKey, gone.TitleKey, "tmdb:1003", false))
 	w.pass(20)
 	w.follow()
 	w.pass(20)

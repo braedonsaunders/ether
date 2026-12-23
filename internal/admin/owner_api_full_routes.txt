@@ -327,6 +327,7 @@ GET /api/kept
 GET /api/kept/{key}
 PUT /api/kept/{key}
 DELETE /api/kept/{key}
+PUT /api/kept/{key}/episodes/{episode}
 POST /api/kept/{key}/retry
 POST /api/kept/{key}/search
 GET /api/kept/{key}/preview

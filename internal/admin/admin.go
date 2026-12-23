@@ -671,6 +671,7 @@ func (h *Handler) routes() *route.Mux {
 	api("GET /api/kept/{key}", h.handleKept)
 	api("PUT /api/kept/{key}", h.handleKept)
 	api("DELETE /api/kept/{key}", h.handleKept)
+	api("PUT /api/kept/{key}/episodes/{episode}", h.handleKept)
 	api("POST /api/kept/{key}/retry", h.handleKept)
 	api("POST /api/kept/{key}/search", h.handleKept)
 	api("GET /api/kept/{key}/preview", h.handleKept)

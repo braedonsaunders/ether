@@ -210,12 +210,15 @@ func TestKeptPermissions(t *testing.T) {
 	}
 }
 
-// The routes keep films and episodes: a show or season is refused with a
-// stable code on every route, and nothing is written.
+// A season is refused with a stable code on every route, a show where a title is
+// searched, and nothing is written.
 func TestKeptRejectsShowsAndSeasons(t *testing.T) {
 	f := newKeptFixture(t)
 	for _, key := range []core.RatingKey{core.ShowKey(9), core.SeasonKey(9, 1)} {
-		for _, rt := range [][2]string{{"PUT", ""}, {"GET", ""}, {"DELETE", ""}, {"POST", "/search"}, {"POST", "/retry"}} {
+		for _, rt := range [][2]string{{"POST", "/search"}, {"POST", "/retry"}, {"PUT", ""}, {"GET", ""}, {"DELETE", ""}} {
+			if rt[1] == "" && key.Kind() == core.KindShow {
+				continue
+			}
 			if got := f.call("owner", rt[0], "/"+key.String()+rt[1], 400); keptCode(got) != "kind_not_supported" {
 				t.Fatalf("%s %v: %v", rt[0], key, got)
 			}

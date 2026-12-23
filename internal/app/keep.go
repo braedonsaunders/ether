@@ -328,6 +328,9 @@ func (a *App) keptService() *keep.Service {
 		Compare: a.compareKept, CatalogTitle: a.catalog.Get, StoredTitle: a.catalog.CachedTitle, Review: a.resolver.ReviewForKeep, Work: a.workers.Enter,
 		Season: a.resolver.KeepSeason, EpisodeNumbers: a.episodeNumbers, ReviewSeason: a.resolver.ReviewSeasonForKeep}
 	s.Episodes = a.catalog.StoredEpisodeList
+	s.KnownProfile = func(name string) bool {
+		return slices.ContainsFunc(a.cfg.Read().Quality.Profiles, func(p core.QualityProfile) bool { return p.Name == name })
+	}
 	if a.vault != nil {
 		s.PackEpisodes = match.PackEpisodes(a.vault)
 	}

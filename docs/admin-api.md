@@ -97,10 +97,12 @@ authenticates.
 
 The owner and full-scope owner API tokens can use these routes. Console
 administrators need `sources.view` for GET and HEAD and `sources.manage` for
-the other methods. `{key}` is the catalogue rating key of a film or an
-episode, and of a show in a preview. Any other key gets HTTP 400 with code
+the other methods. `{key}` is the catalogue rating key of a film, an
+episode or a show ([Keep a show](#keep-a-show)). A season, or a show where a
+single title is searched or picked for, gets HTTP 400 with code
 `kind_not_supported`.
-Send the write headers described above. The writes take no body and no
+Send the write headers described above. The writes for a film or an episode take
+no body and no
 query parameters; either gets HTTP 400 with code `invalid_request`.
 
 Keep is off until the owner switches it on: `PUT /ether/api/config/keep` with
@@ -117,9 +119,10 @@ Keep is on.
 | Request | Result |
 | --- | --- |
 | `GET /ether/api/kept` | Lists kept titles, a page at a time, with search, filters and sorts |
-| `GET /ether/api/kept/{key}` | Returns the keep of one film or episode |
+| `GET /ether/api/kept/{key}` | Returns the keep of one film, episode or show |
 | `PUT /ether/api/kept/{key}` | Adds the caller's reason; the first keep fixes the profile and queues the first job |
 | `DELETE /ether/api/kept/{key}` | Removes the caller's own reason |
+| `PUT /ether/api/kept/{key}/episodes/{episode}` | Switches one episode of a kept show on or off |
 | `POST /ether/api/kept/{key}/retry` | Runs a timed wait again now |
 | `POST /ether/api/kept/{key}/search` | Searches again |
 | `GET /ether/api/kept/{key}/preview` | Tells what a policy would keep of a show |
@@ -218,8 +221,8 @@ wants a file selection), a release picked by hand did not open when it
 was last played (`openFailed`), or its episode was renumbered; `after` must be the whole `next` it
 returned. The episodes that only a kept show keeps are one entry there, the
 show's: its `kind` is `show`, `warnings` says how many of them need the owner,
-and `titles` has one of them with its `title`, `season` and `episode`. No
-request keeps a show yet. The list also has `attention`, true when such a title needs the
+and `titles` has one of them with its `title`, `season` and `episode`. This
+older list has no other shows. The list also has `attention`, true when such a title needs the
 owner or an account is frozen. While an upgrade is
 still building that view, `attention` is left out and `attentionPending` is
 true; the rest of the list is unchanged and `attention=1` answers HTTP 503
@@ -227,7 +230,7 @@ with code `keep_upgrading`. Until the upgrade has built the index the list
 reads, both GET forms answer that 503.
 
 Both GET forms return `keeps` and `batches`. A keep has `keepId`, `key`,
-`kind` (`movie` or `episode`, on the attention list also `show`), `createdAt`,
+`kind` (`movie`, `episode` or `show`), `createdAt`,
 `profile`, `mine` (the caller keeps it),
 `keptByOthers` (someone else keeps it too), `keptByShow` (the show it belongs
 to keeps it, which counts as no person), and its `titles`. An episode that
@@ -440,11 +443,85 @@ its number. The file that the title was marked with is not taken again, and
 its release is not added again: Search goes on to the next one, and a pick of it
 fails.
 
+### Keep a show
+
+A show is kept by the household, with what any of its people wants of it. Each of
+them has a wish of their own; the show's `policy` is all of them together, and what
+nobody wants any more goes. Its profile, and what is said of a single episode, are
+for everybody. A wish and a policy have the same form:
+
+| Part | Meaning | Left out |
+| --- | --- | --- |
+| `seasons` | `"all"`, new ones too, a list as `[1,2]`, or `"none"`; at most 200, each 1 to 9999 | `"all"` |
+| `future` | `true`: also whatever comes out from the day of `since` on, in any season | `true` |
+| `since` | RFC 3339 time that `future` counts from | As in the caller's last wish, or now |
+| `specials` | `true`: season 0 | `false` |
+
+The whole show is `{"seasons":"all"}`; some seasons and whatever is still to come,
+`{"seasons":[1,2]}`; only what is new, `{"seasons":"none"}`.
+
+`PUT /ether/api/kept/{key}` for a show without a body adds the whole show to what
+the caller wants. It takes nothing away, neither from them nor from anybody else.
+With a body it says all that the caller wants from then on. Besides a wish the body
+can have:
+
+- `profile`: the library profile, for everybody. Without it the first one to keep
+  the show settles it. Beside `keepId` and `revision` the body can have it alone:
+  then nobody's wish changes, and a caller who does not keep the show does not
+  keep it by that.
+- `keepId` and `revision`, as the show was read. They are needed when somebody
+  keeps it already. When it was changed since, or nobody or somebody else keeps
+  it by now, the answer is HTTP 409 with code `changed`: read it again.
+- `set`: see below.
+
+It returns `keepId`, `key`, `profile`, `revision`, `wish` and `policy`. The
+episodes follow in the background. A season that the catalogue never loaded is
+loaded first, and a kept show has its newest season refreshed about once a day.
+
+A body that would let go of episodes that have a copy changes nothing at first. The
+answer is HTTP 409 with code `lets_go`; its `error` has `letsGo`, how many they are,
+and `set`, a name for exactly these. The same request with that `set` does it. If
+others would go by then the answer is `lets_go` again, with their name. An episode
+counts also while its lost copy is being replaced, and when an earlier change is
+still to let go of it. One that somebody keeps by itself, or that another person's
+wish has, does not. Nothing is deleted on any account. While the catalogue does not
+have the show's episodes, less cannot be asked for: that is HTTP 409 with code
+`not_loaded`.
+
+`DELETE /ether/api/kept/{key}` for a show ends the caller's part in it, without
+asking, and returns `removed` and `stillKept`. A preview with `without=me` says
+before what goes.
+
+`PUT /ether/api/kept/{key}/episodes/{episode}` with `{"kept":false}` switches one
+episode off, or on with `true`, whatever the policy says, for everybody. Off lets go
+of its copy at once. `id`, from the preview, says which episode is meant if its
+number changes meanwhile. It returns `kept` and `stillKept`, which stays true when
+somebody keeps the episode by itself. An episode that the show does not have gets
+HTTP 404.
+
+`GET /ether/api/kept/{key}` for a show returns it as the one entry of `keeps`, with
+`kind` `show`, no `titles`, its `revision`, `warnings` when some of its episodes
+need the owner, and `show`:
+
+- `status`, `held` and `wanted`: as on the list.
+- `policy`, and `wish` when the caller has one.
+- `complete`, `counts` and `seasons`, as a preview of the policy gives them; each
+  season has its `progress`.
+- With `details=1`, for the owner and Sources managers, `by`: each person's
+  `userId` and `wish`. `history` and `attempts` are the show's own.
+
+On the list a show is one title with `show`: `held` of its `wanted` episodes, those
+that are out, have a copy, and `status` is `problem` when an episode needs the owner
+or its copy is gone, `downloading` or `looking` while something is at work or has
+its turn, `waiting` while an episode is missing or none is wanted yet, and `ready`
+otherwise. It has no quality, size or account to sort by. An episode that only the
+show keeps is not on the list by itself.
+
 ### Preview of a show
 
 `GET /ether/api/kept/{key}/preview` tells which episodes of a show a policy
-would keep. `{key}` is the show's; for one season, name it in `seasons`. A show
-cannot be kept yet: the route changes nothing. It reads the episodes the
+would keep. `{key}` is the show's; for one season, name it in `seasons`. The
+route changes nothing. It reads the episodes the
 catalogue has stored and what is kept already, and asks no metadata provider,
 no indexer and no account. Only the owner and administrators with Sources
 manage can use it; a Sources viewer gets HTTP 403 with code `forbidden`.
@@ -455,8 +532,11 @@ These parameters are the policy, each at most once and never empty:
 | --- | --- | --- |
 | `seasons` | `all`, seasons as `1,2,5`, or `none`; at most 200, each 1 to 9999. A chosen season is kept as a whole, with the episodes it is still to get; `all` includes new seasons | `all` |
 | `future` | `1`: also every episode of any other season that is out on the UTC day of `since` or later, or whose time is not known | `1` |
-| `since` | The moment `future` counts from, as RFC 3339 time | Now |
+| `since` | The moment `future` counts from, as RFC 3339 time | As in the caller's wish, or now |
 | `specials` | `1`: season 0. Nothing else brings in specials | `0` |
+
+`without=me` stands in place of these: the policy is then what everybody else
+wants of the show, so the answer is that of the caller's `DELETE`.
 
 `season` lists the episodes of one season only (0 to 9999, 0 the specials); `page` (from 1)
 and `limit` (1 to 100, 50 without it) page through the episodes. None of the
@@ -494,6 +574,10 @@ count) and:
   was not loaded, counts only if the policy would keep episodes of it: with
   `seasons=all`, with `future`, or if the policy names that season. For
   `specials` it counts while the list was not loaded and has no season 0.
+- `letsGo`, for a show that is kept: how many episodes with a copy go if the
+  caller wants this of it, and `set`, their name for `PUT`, unless it is 0. They
+  are missing when the show's episodes are not known now. `keepId` and `revision`
+  are the show's as this was worked out.
 - `next`: the next episode to come that would be kept and has a date.
 - `seasons`: each known or chosen season with `season`, `chosen`, `complete`,
   `episodes` (how many it has as far as is known) and the same counts. A season
@@ -508,8 +592,12 @@ count) and:
 - `page`, `limit`, `total` and `episodes`: each stored episode with `key`,
   `season`, `episode`, `absolute` when the order has it, `title`, `airsAt`
   when it has a time of its own, `aired`, `state` (`included`, `upcoming` or
-  `left-out`) and `why`, the part of the policy that decided: `season`,
-  `specials` or `future`. An episode kept already has `kept` with `keepId`,
+  `left-out`) and `why`, what decided: `season`, `specials` or `future` of the
+  policy, or `choice` when it was switched on or off by itself. `id` is who it is
+  at the provider that numbers the show, and `goes` is true when `letsGo` counts
+  it. An episode that has a copy and that the catalogue does not list any more is
+  at the end of its season, `left-out` with `why` `not-listed`; it stays until it
+  is switched off or nobody keeps the show. An episode kept already has `kept` with `keepId`,
   `profile`, `mine`, `keptByOthers`, `keptByShow`, and `state` and `status` as
   in the list.
 

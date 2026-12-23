@@ -3,7 +3,6 @@ package keep
 import (
 	"cmp"
 	"context"
-	"database/sql"
 	"errors"
 	"maps"
 	"slices"
@@ -56,10 +55,13 @@ type PreviewSeason struct {
 // PreviewEpisode is a stored episode and what the policy would do with it.
 type PreviewEpisode struct {
 	core.ListedEpisode
+	ID    string // who it is ("tvdb:22"), for ChooseEpisode; empty if that is not known
 	State PreviewState
 	By    Clause
 	Aired bool
 	Kept  *Entry // its own keep, if it is kept now
+	Goes  bool   // LetGo has it
+	keep  int64  // the ID of its keep, or 0
 }
 
 // At is when the episode is out, if that is known.
@@ -78,14 +80,22 @@ type Preview struct {
 	Seasons  []PreviewSeason
 	Total    int // the episodes listed, on all pages
 	Episodes []PreviewEpisode
+
+	// Policy is what was asked for, with its Since. Of a show that somebody keeps
+	// KeepID and Revision name what LetGo was worked out for: what goes if the one who
+	// asks wants this of it. That is nil if it is not known.
+	Policy           Policy
+	KeepID, Revision int64
+	LetGo            *LetGo
 }
 
 // Preview tells what p would keep of a show, and lists the given page (from 1)
 // of its stored episodes, or of those of one season. It writes nothing and
 // asks no provider and no indexer: a season that was not loaded is not
 // complete, and a copy on an account that no kept title uses is not known
-// here. A policy without Since counts from now.
-func (s Service) Preview(ctx context.Context, who Principal, show core.RatingKey, p Policy, season *int, page, limit int) (Preview, error) {
+// here. A policy without Since counts from now, or as who has it now. Without a
+// policy it is of what everybody else wants: of a stop.
+func (s Service) Preview(ctx context.Context, who Principal, show core.RatingKey, p *Policy, season *int, page, limit int) (Preview, error) {
 	if !who.allows("sources.manage") {
 		return Preview{}, ErrForbidden
 	}
@@ -106,16 +116,44 @@ func (s Service) Preview(ctx context.Context, who Principal, show core.RatingKey
 	if err != nil {
 		return Preview{}, err
 	}
-	if p.Since.IsZero() {
-		p.Since = now
-	}
 	var out Preview
 	err = s.Store.snapshot(ctx, func(st *Store) error {
-		kept, err := st.keptEpisodes(ctx, list.Show)
+		if err := st.showReady(ctx); err != nil {
+			return err
+		}
+		sh, err := st.findShow(ctx, list.Show)
 		if err != nil {
 			return err
 		}
-		out = previewOf(list, p, now, kept)
+		wishes := map[Reason]Policy{}
+		if sh.kept {
+			if wishes, err = st.wishes(ctx, sh.id); err != nil {
+				return err
+			}
+		}
+		var policy Policy
+		if mine := wishes[who.reason()]; p != nil {
+			if policy = p.since(mine, now); policy.Since.IsZero() {
+				policy.Since = now
+			}
+			wishes[who.reason()] = policy
+		} else {
+			delete(wishes, who.reason())
+			policy = together(wishes)
+		}
+		if out, err = st.previewShow(ctx, list, policy, sh, now); err != nil {
+			return err
+		}
+		if sh.kept {
+			out.KeepID, out.Revision = sh.id, sh.revision
+			if out.LetGo, err = st.lettingGo(ctx, sh, wishes, &list); err != nil {
+				return err
+			}
+			for i, e := range out.Episodes {
+				out.Episodes[i].Goes = out.LetGo != nil && out.LetGo.keeps[e.keep]
+			}
+		}
+		out.Policy = policy
 		accounts, err := st.accountsNow(ctx, s.configured(), ``)
 		if err != nil {
 			return err
@@ -137,7 +175,7 @@ func (s Service) Preview(ctx context.Context, who Principal, show core.RatingKey
 		out.Total = last - first
 		first = min(first+(page-1)*limit, last)
 		out.Episodes = out.Episodes[first:min(first+limit, last)]
-		return st.readKeptEpisodes(ctx, out.Episodes, kept, s.configured())
+		return st.readKeptEpisodes(ctx, out.Episodes, s.configured())
 	})
 	if err != nil {
 		return Preview{}, err
@@ -162,8 +200,9 @@ func (p Policy) wantsUnlisted(l core.EpisodeList) bool {
 		p.Specials && !slices.ContainsFunc(l.Seasons, func(s core.ListedSeason) bool { return s.Season == 0 })
 }
 
-// previewOf applies p to every episode of a list, and to those missing from it.
-func previewOf(list core.EpisodeList, p Policy, now time.Time, kept map[core.RatingKey]int64) Preview {
+// previewOf applies p to every episode of a list, and to those missing from it. choice
+// is what people said of single episodes.
+func previewOf(list core.EpisodeList, p Policy, now time.Time, kept map[core.RatingKey]int64, choice func(core.RatingKey) *bool) Preview {
 	episodes, missing := members(list)
 	out := Preview{At: now, Since: p.Since, Complete: list.Listed || !p.wantsUnlisted(list), Episodes: make([]PreviewEpisode, len(episodes))}
 	counts, stored := map[int]*PreviewCounts{}, map[int]int{}
@@ -175,6 +214,7 @@ func previewOf(list core.EpisodeList, p Policy, now time.Time, kept map[core.Rat
 	}
 	for i, m := range episodes {
 		e, n := PreviewEpisode{ListedEpisode: list.Episodes[i], State: PreviewLeftOut, Aired: m.Aired(now)}, of(m.Season)
+		e.ID, m.Choice = listedID(e.ListedEpisode, list.Order), choice(e.Key)
 		var monitored bool
 		switch monitored, e.By = Monitored(p, m); {
 		case !monitored:
@@ -186,7 +226,7 @@ func previewOf(list core.EpisodeList, p Policy, now time.Time, kept map[core.Rat
 			e.State = PreviewUpcoming
 			n.Upcoming++
 		}
-		if kept[e.Key] != 0 {
+		if e.keep = kept[e.Key]; e.keep != 0 {
 			n.Kept++
 		}
 		stored[m.Season]++
@@ -223,27 +263,13 @@ func previewOf(list core.EpisodeList, p Policy, now time.Time, kept map[core.Rat
 	return out
 }
 
-// keptEpisodes are the show's episodes that are kept, by a person or for the
-// show, with their keeps.
-func (s *Store) keptEpisodes(ctx context.Context, show core.RatingKey) (map[core.RatingKey]int64, error) {
-	kept := map[core.RatingKey]int64{}
-	err := s.each(ctx, `SELECT id,title_key FROM keep_titles WHERE scope='title' AND slot=? AND title_key IN (SELECT key FROM catalog_titles WHERE show_key=? AND type='episode')`, func(rows *sql.Rows) error {
-		var id int64
-		var key core.RatingKey
-		err := rows.Scan(&id, &key)
-		kept[key] = id
-		return err
-	}, AutoSlot, int64(show))
-	return kept, err
-}
-
 // readKeptEpisodes reads the keeps of the kept episodes of a page.
-func (s *Store) readKeptEpisodes(ctx context.Context, episodes []PreviewEpisode, kept map[core.RatingKey]int64, e Evidence) error {
+func (s *Store) readKeptEpisodes(ctx context.Context, episodes []PreviewEpisode, e Evidence) error {
 	var ids []int64
-	at := map[core.RatingKey]int{}
+	at := map[int64]int{}
 	for i, e := range episodes {
-		if id := kept[e.Key]; id != 0 {
-			ids, at[e.Key] = append(ids, id), i
+		if e.keep != 0 {
+			ids, at[e.keep] = append(ids, e.keep), i
 		}
 	}
 	if len(ids) == 0 {
@@ -257,7 +283,7 @@ func (s *Store) readKeptEpisodes(ctx context.Context, episodes []PreviewEpisode,
 		return err
 	}
 	for i, k := range page.Keeps {
-		episodes[at[k.TitleKey]].Kept = &page.Keeps[i]
+		episodes[at[k.ID]].Kept = &page.Keeps[i]
 	}
 	return nil
 }

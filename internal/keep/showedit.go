@@ -55,7 +55,7 @@ func (s Service) EditShow(ctx context.Context, p Principal, id, revision int64, 
 	if !p.allows("sources.manage") {
 		return Keep{}, ErrForbidden
 	}
-	return s.Store.editShow(ctx, p, id, revision, e)
+	return s.Store.editShow(ctx, p.reason(), id, revision, e)
 }
 
 // ChooseEpisode says for an episode of a kept show, by itself, that it is kept
@@ -63,10 +63,11 @@ func (s Service) EditShow(ctx context.Context, p Principal, id, revision int64, 
 // copy, also if it was off before and has got one or is known only now. id is who the
 // episode at that key was when it was shown ("tvdb:22"): that one is meant,
 // also if the numbers changed since, and one that the catalogue does not have
-// any more as long as it is kept. Without an id it is the one at the key.
-func (s Service) ChooseEpisode(ctx context.Context, p Principal, show, episode core.RatingKey, id string, on bool) error {
+// any more as long as it is kept. Without an id it is the one at the key. byItself
+// reports whether somebody keeps the episode besides the show: then it stays kept.
+func (s Service) ChooseEpisode(ctx context.Context, p Principal, show, episode core.RatingKey, id string, on bool) (byItself bool, err error) {
 	if !p.allows("sources.manage") {
-		return ErrForbidden
+		return false, ErrForbidden
 	}
 	return s.Store.chooseEpisode(ctx, p, show, episode, id, on)
 }
@@ -90,7 +91,13 @@ func (s *Store) showReady(ctx context.Context) error {
 // show nobody keeps any more, whose episodes are still to go, is kept anew
 // with what is asked for now, its episodes' own choices forgotten. lacking is
 // why k has no profile, if it has none: the error of a show that needs one.
-func (s *Store) keepShow(ctx context.Context, k Keep, want ShowPolicy, r Reason, lacking error) (out Keep, err error) {
+func (s *Store) keepShow(ctx context.Context, k Keep, want ShowPolicy, r Reason, lacking error) (Keep, error) {
+	return s.keepShowAs(ctx, k, want, r, lacking, false)
+}
+
+// keepShowAs is keepShow, or with fresh for a show that nobody keeps: one that
+// somebody kept meanwhile is ErrStale.
+func (s *Store) keepShowAs(ctx context.Context, k Keep, want ShowPolicy, r Reason, lacking error, fresh bool) (out Keep, err error) {
 	if k.TitleKey.Kind() != core.KindShow || !validReason(r.Reason) || r.Reason == ReasonMonitor {
 		return Keep{}, errors.New("keep: expected a show and a person's reason")
 	}
@@ -119,6 +126,9 @@ func (s *Store) keepShow(ctx context.Context, k Keep, want ShowPolicy, r Reason,
 		sh, err := st.readShow(ctx, out.ID)
 		if err != nil {
 			return err
+		}
+		if fresh && sh.kept {
+			return ErrStale
 		}
 		wishes, err := st.wishes(ctx, out.ID)
 		if err != nil {
@@ -183,7 +193,7 @@ func (s *Store) lockShow(ctx context.Context, where string, args ...any) (showRo
 	return sh, err
 }
 
-func (s *Store) editShow(ctx context.Context, p Principal, id, revision int64, e ShowEdit) (out Keep, err error) {
+func (s *Store) editShow(ctx context.Context, r Reason, id, revision int64, e ShowEdit) (out Keep, err error) {
 	woken := false
 	err = s.tx(ctx, func(tx *sql.Tx) error {
 		st := s.WithTx(tx)
@@ -200,15 +210,12 @@ func (s *Store) editShow(ctx context.Context, p Principal, id, revision int64, e
 			if err != nil {
 				return err
 			}
-			want, r := *e.Policy, p.reason()
-			mine, there := wishes[r]
-			if want.Future && want.Since.IsZero() {
-				if want.Since = mine.Since; !mine.Future {
-					if want.Since, err = st.DatabaseTime(ctx); err != nil {
-						return err
-					}
-				}
+			at, err := st.DatabaseTime(ctx)
+			if err != nil {
+				return err
 			}
+			mine, there := wishes[r]
+			want := e.Policy.since(mine, at)
 			if !there {
 				if _, err := s.insertReason(ctx, tx, Keep{ID: sh.id, TitleKey: sh.key, Scope: ScopeShow}, r, ms(s.now()), ""); err != nil {
 					return err
@@ -231,7 +238,7 @@ func (s *Store) editShow(ctx context.Context, p Principal, id, revision int64, e
 				return errors.New("keep: a show needs a profile")
 			}
 		}
-		if woken, err = st.changeShow(ctx, sh, next, profile, p.reason(), wished); err != nil {
+		if woken, err = st.changeShow(ctx, sh, next, profile, r, wished); err != nil {
 			return err
 		}
 		out, err = st.Get(ctx, sh.id)
@@ -352,26 +359,30 @@ func (s *Store) showChanged(ctx context.Context, id int64) error {
 	return s.notify(ctx, tx)
 }
 
-func (s *Store) chooseEpisode(ctx context.Context, p Principal, show, episode core.RatingKey, id string, on bool) error {
+func (s *Store) chooseEpisode(ctx context.Context, p Principal, show, episode core.RatingKey, id string, on bool) (byItself bool, err error) {
 	about := parseStory(id, "")
 	if id != "" && !about.Known() {
-		return ErrNotFound
+		return false, ErrNotFound
 	}
 	choice, event := choiceOff, EventSwitchedOff
 	if on {
 		choice, event = choiceOn, EventSwitchedOn
 	}
 	woken := false
-	err := s.tx(ctx, func(tx *sql.Tx) error {
+	err = s.tx(ctx, func(tx *sql.Tx) error {
 		st := s.WithTx(tx)
 		sh, err := st.lockShow(ctx, `title_key=? AND slot=?`, show, AutoSlot)
 		if err != nil {
 			return err
 		}
-		at, keeps, spoken, err := st.choose(ctx, sh, episode, about, choice)
-		ends := !on && len(keeps) > 0
-		if err != nil || !spoken && !ends {
+		at, keeps, spoken, besides, err := st.choose(ctx, sh, episode, about, choice)
+		if err != nil {
 			return err
+		}
+		byItself = besides
+		ends := !on && len(keeps) > 0
+		if !spoken && !ends {
+			return nil
 		}
 		if spoken {
 			if err := st.recordNow(ctx, HistoryEvent{Title: at, Event: event, Actor: p.ID}); err != nil {
@@ -399,5 +410,5 @@ func (s *Store) chooseEpisode(ctx context.Context, p Principal, show, episode co
 	if woken && err == nil {
 		s.wake(ctx)
 	}
-	return err
+	return byItself, err
 }

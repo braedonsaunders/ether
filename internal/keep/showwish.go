@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"time"
 )
 
 // Each reason of a show has a wish of its own (keep_reasons.policy): what of the
@@ -44,6 +45,17 @@ func (s *Store) wish(ctx context.Context, show int64, r Reason, want Policy) (bo
 	}
 	n, err := changedRows(s.db.ExecContext(ctx, `UPDATE keep_reasons SET policy=? WHERE keep_id=? AND reason=? AND source=? AND policy<>?`, string(stored), show, r.Reason, r.Source, string(stored)))
 	return n > 0, err
+}
+
+// since is a wish with the time that what is new counts from: as in the last one of
+// the same person, or now if that is new to them.
+func (p Policy) since(last Policy, now time.Time) Policy {
+	if p.Future && p.Since.IsZero() {
+		if p.Since = now; last.Future {
+			p.Since = last.Since
+		}
+	}
+	return p
 }
 
 // together is what any of the wishes wants.

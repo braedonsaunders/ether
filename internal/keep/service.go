@@ -85,6 +85,8 @@ type Service struct {
 	// Episodes is what the catalogue has stored of a show's episodes, for a
 	// preview. It asks no provider.
 	Episodes func(context.Context, core.RatingKey) (core.EpisodeList, error)
+	// KnownProfile reports whether there is a library profile of that name; nil: any.
+	KnownProfile func(string) bool
 }
 
 // On reports whether Keep is switched on. The API asks before every change.

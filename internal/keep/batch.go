@@ -46,6 +46,7 @@ type Entry struct {
 	// searched list it has none.
 	Warnings int
 	Sum      *ShowSum // of a show on the searched list
+	seasons  map[int]SeasonProgress
 }
 
 type TitleRow struct {

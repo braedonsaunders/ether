@@ -62,7 +62,7 @@ func TestPreviewOf(t *testing.T) {
 		{"specials without a count", empty, Policy{Seasons: []int{1}, Specials: true}, PreviewCounts{2, 0, 0, 0, 0}, false, 0, 3},
 		{"a show nothing is stored of", core.EpisodeList{}, Policy{All: true}, PreviewCounts{}, false, 0, 0},
 	} {
-		got := previewOf(tc.list, tc.p, now, kept)
+		got := previewOf(tc.list, tc.p, now, kept, func(core.RatingKey) *bool { return nil })
 		var next core.RatingKey
 		if got.Next != nil {
 			next = got.Next.Key

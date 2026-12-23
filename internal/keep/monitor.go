@@ -34,6 +34,8 @@ const (
 	BySpecials Clause = "specials"
 	BySeason   Clause = "season"
 	ByFuture   Clause = "future"
+	// ByAbsence: the catalogue does not list the episode, so no policy wants it.
+	ByAbsence Clause = "not-listed"
 )
 
 // Monitored is the one rule for whether a policy keeps an episode, aired or

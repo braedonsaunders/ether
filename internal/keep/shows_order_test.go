@@ -276,7 +276,7 @@ func TestGoneEpisodeOffAfterSwitch(t *testing.T) {
 	if !w.has(gone) {
 		t.Fatal("the copy went by itself")
 	}
-	check(t, Service{Store: w.s}.ChooseEpisode(t.Context(), actor(2, "sources.manage"), w.show.TitleKey, sxe(1, 1), "tmdb:1001", false))
+	must(Service{Store: w.s}.ChooseEpisode(t.Context(), actor(2, "sources.manage"), w.show.TitleKey, sxe(1, 1), "tmdb:1001", false))
 	w.pass(20)
 	if w.has(gone) {
 		t.Error("its own off did nothing")

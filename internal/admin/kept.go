@@ -19,13 +19,15 @@ import (
 
 var (
 	errKeptInput = errors.New("invalid kept request")
-	// errKeptKind: these routes keep films and episodes only.
-	errKeptKind  = errors.New("only films and episodes can be kept")
+	// errKeptKind: a season is not kept, and a show has no search or release.
+	errKeptKind  = errors.New("not a kind of title for this route")
 	errKeptOwner = errors.New("only the owner can confirm a loss")
 	errKeptSet   = errors.New("the frozen set changed")
 	errKeptOff   = errors.New("keep is switched off")
-	// errKeptShow: a preview is of a whole show.
-	errKeptShow = errors.New("only a show can be previewed")
+	// errKeptShow: a preview is of a whole show, and so are episodes switched.
+	errKeptShow = errors.New("only for a show")
+	// errKeptEdited: the show is not as it was shown.
+	errKeptEdited = errors.New("the show changed")
 )
 
 var keptErrors = []struct {
@@ -34,11 +36,14 @@ var keptErrors = []struct {
 	code, text string
 }{
 	{[]error{errKeptInput, keep.ErrListQuery}, http.StatusBadRequest, "invalid_request", "Invalid title or parameters."},
-	{[]error{errKeptKind}, http.StatusBadRequest, "kind_not_supported", "Only films and episodes can be kept for now."},
+	{[]error{errKeptKind}, http.StatusBadRequest, "kind_not_supported", "This is not possible for this kind of title."},
 	{[]error{errKeptOff}, http.StatusConflict, "keep_off", "Keep is switched off on this server."},
 	{[]error{errKeptOwner}, http.StatusForbidden, "owner_required", "Only the owner can confirm what an account has lost."},
 	{[]error{errKeptSet}, http.StatusConflict, "changed", "What this account reports has changed since the list was loaded. Load it again."},
-	{[]error{errKeptShow}, http.StatusBadRequest, "kind_not_supported", "Only a show can be previewed."},
+	{[]error{errKeptShow}, http.StatusBadRequest, "kind_not_supported", "This is only possible for a show."},
+	{[]error{errKeptEdited}, http.StatusConflict, "changed", "This show was changed since it was loaded. Load it again."},
+	{[]error{keep.ErrNoProfile}, http.StatusBadRequest, "invalid_request", "There is no library profile of that name."},
+	{[]error{keep.ErrNotLoaded}, http.StatusConflict, "not_loaded", "The episodes of this show are not known just now, so nothing can be taken away. Try again later."},
 	{[]error{keep.ErrNotCatalogued}, http.StatusNotFound, "not_found", "That show is not in the catalogue."},
 	{[]error{keep.ErrForbidden}, http.StatusForbidden, "forbidden", "This action requires Sources permission."},
 	{[]error{keep.ErrNotFound, core.ErrNotFound, sql.ErrNoRows}, http.StatusNotFound, "not_found", "That title is not kept, or not by you."},
@@ -79,6 +84,8 @@ func (h *Handler) handleKept(w http.ResponseWriter, r *http.Request) {
 		err = errKeptOff // what is kept can be read and let go, and starts nothing
 	case path == "/api/kept/{key}/preview":
 		out, err = h.keptPreview(r, p)
+	case path == "/api/kept/{key}/episodes/{episode}":
+		out, err = h.keptSwitch(r, p)
 	case path == "/api/kept/{key}/candidates":
 		out, err = h.keptCandidates(r, p)
 	case path == "/api/kept/{key}/season-candidates":
@@ -94,6 +101,11 @@ func (h *Handler) handleKept(w http.ResponseWriter, r *http.Request) {
 	}
 	if err == nil {
 		writeJSON(w, http.StatusOK, out)
+		return
+	}
+	if goes := (*keep.LetGo)(nil); errors.As(err, &goes) {
+		writeJSON(w, http.StatusConflict, map[string]any{"error": map[string]any{"code": "lets_go",
+			"message": "Episodes that have a copy would not be kept any more. Send set to agree to that.", "letsGo": goes.Episodes, "set": goes.Set}})
 		return
 	}
 	for _, e := range keptErrors {
@@ -120,6 +132,9 @@ func keptKey(raw string) (core.RatingKey, error) {
 }
 
 func (h *Handler) keptWrite(r *http.Request, p keep.Principal) (any, error) {
+	if show, ok := keptShowKey(r); ok && r.Method != http.MethodPost {
+		return h.keptShowWrite(r, p, show)
+	}
 	key, err := keptKey(r.PathValue("key"))
 	if err != nil || len(r.URL.Query()) != 0 || !EmptyRequestBody(r) {
 		return nil, cmp.Or(err, errKeptInput)
@@ -283,6 +298,9 @@ func (h *Handler) keptRead(r *http.Request, p keep.Principal) (any, error) {
 	}
 	var page keep.Page
 	var err error
+	if show, ok := keptShowKey(r); ok {
+		return h.keptShow(r, p, show, details, e)
+	}
 	if raw != "" {
 		key, err := keptKey(raw)
 		if err == nil {

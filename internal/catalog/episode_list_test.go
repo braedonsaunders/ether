@@ -489,7 +489,7 @@ func TestStoredEpisodeListFollowsTheOrder(t *testing.T) {
 	if _, err := st.Add(ctx, keep.Keep{TitleKey: l.Episodes[1].Key}, keep.Reason{Reason: "owner", Source: "1"}); err != nil {
 		t.Fatal(err)
 	}
-	got, err := keep.Service{Store: st, Episodes: c.StoredEpisodeList}.Preview(ctx, keep.Principal{Owner: true}, show, keep.Policy{All: true}, nil, 1, 50)
+	got, err := keep.Service{Store: st, Episodes: c.StoredEpisodeList}.Preview(ctx, keep.Principal{Owner: true}, show, &keep.Policy{All: true}, nil, 1, 50)
 	if err != nil || got.Kept != 1 || got.Episodes[1].Kept == nil || got.Episodes[0].Kept != nil {
 		t.Fatalf("%+v %v", got, err)
 	}
@@ -647,7 +647,7 @@ func TestPreviewCostsTheSameForALongShow(t *testing.T) {
 		var queries int64
 		for range 2 { // the first read of a database also learns its version
 			ctx, stats := store.WithQueryStats(t.Context())
-			got, err := s.Preview(ctx, manager, show, keep.Policy{All: true}, nil, 1, 100)
+			got, err := s.Preview(ctx, manager, show, &keep.Policy{All: true}, nil, 1, 100)
 			if err != nil || got.Included != episodes || got.Total != episodes || got.Kept != (episodes+2)/3 || !got.Complete || got.Episodes[0].Kept == nil || got.Episodes[0].Title != "Part" {
 				t.Fatalf("%d episodes: %+v %v", episodes, got.PreviewCounts, err)
 			}
