@@ -45,7 +45,7 @@ type listFacts struct {
 	// Of one that is leaving, asked with its title locked.
 	locked bool
 	others bool // somebody or something else wants it
-	stays  bool // something of it is held
+	stays  bool // something of it is held, or a person switched an episode of it off
 }
 
 // listMove is what is done with the keep of a title that is leaving.

@@ -1359,6 +1359,120 @@ func TestOwnEpisodeOfListShow(t *testing.T) {
 	}
 }
 
+// Off takes a person's own reason away whoever keeps the show by then, and also from
+// an episode that nobody had an id for when it was switched on.
+func TestOwnEpisodeOff(t *testing.T) {
+	ctx := t.Context()
+	show, two := core.ShowKey(showNumber), actor(2, "sources.manage")
+	mine := sxe(1, 2)
+	for name, between := range map[string]func(w *listsWorld){
+		"a list's show":         func(*listsWorld) {},
+		"the person keeps it":   func(w *listsWorld) { must(w.svc.KeepShow(ctx, two, show, nil)) },
+		"another person does":   func(w *listsWorld) { must(w.svc.KeepShow(ctx, actor(3, "sources.manage"), show, nil)) },
+		"it has left its lists": func(w *listsWorld) { w.hold(sxe(1, 1)); w.read() },
+	} {
+		for _, known := range []bool{true, false} {
+			for _, wanted := range []int{1, 2} { // the season the list wants
+				t.Run(fmt.Sprintf("%s, id known %v, season %d", name, known, wanted), func(t *testing.T) {
+					w := newListsWorld(t, ListChoice{Shows: &Policy{Seasons: []int{1}}}, show)
+					e := &w.showWorld.list.Episodes[1]
+					id := e.IDs
+					if !known {
+						e.IDs = core.IDs{}
+					}
+					w.feed()
+					w.show, _ = w.keep(show)
+					w.pass(20)
+					if wanted == 2 {
+						w.exec(`UPDATE keep_titles SET monitor=? WHERE id=?`, `{"seasons":[2],"future":false}`, w.show.ID)
+						w.exec(`UPDATE keep_titles SET look_at=0 WHERE id=?`, w.show.ID)
+						w.pass(20)
+						if _, ok := w.keep(sxe(1, 3)); ok {
+							t.Fatal("the season is wanted still")
+						}
+						if name == "it has left its lists" {
+							must(w.svc.ChooseEpisode(ctx, two, show, sxe(1, 1), "", true))
+						}
+					}
+					must(w.svc.ChooseEpisode(ctx, two, show, mine, "", true))
+					between(w)
+					e.IDs = id
+					w.exec(`UPDATE keep_titles SET look_at=0 WHERE id=?`, w.show.ID)
+					w.pass(20)
+					if _, ok := w.keep(show); !ok { // nothing of it is held but what is the person's
+						return
+					}
+					must(w.svc.ChooseEpisode(ctx, two, show, mine, "", false))
+					w.pass(20)
+					if k, ok := w.keep(mine); ok {
+						t.Error("it is still kept:", must(w.s.Reasons(ctx, k.ID)))
+					}
+				})
+			}
+		}
+	}
+}
+
+// What a person switched off stays off when the show leaves its list and comes back,
+// although nothing of it is held.
+func TestOffStaysWhenShowComesBack(t *testing.T) {
+	ctx := t.Context()
+	show, two := core.ShowKey(showNumber), actor(2, "sources.manage")
+	w := newListsWorld(t, ListChoice{}, show)
+	w.feed()
+	w.show, _ = w.keep(show)
+	w.pass(20)
+	must(w.svc.ChooseEpisode(ctx, two, show, sxe(1, 2), "", false))
+	w.read()
+	w.pass(20)
+	w.is("left", map[core.RatingKey]ListState{show: ListLeft})
+	if got := w.keptInOrder(); !slices.Equal(got, []core.RatingKey{show}) {
+		t.Error("kept while it has left:", got)
+	}
+	w.read(show)
+	w.pass(20)
+	if got := w.keptInOrder(); !slices.Equal(got, []core.RatingKey{show, sxe(1, 1), sxe(1, 3)}) {
+		t.Error("kept when it is back:", got)
+	}
+	w.agree()
+}
+
+// A show that is kept anew takes the rows of its season searches as a search does.
+func TestForgetSearchesLockOrder(t *testing.T) {
+	ctx := t.Context()
+	show := core.ShowKey(showNumber)
+	w := newListsWorld(t, ListChoice{}, show)
+	w.feed()
+	w.show, _ = w.keep(show)
+	w.pass(20)
+	w.hold(sxe(1, 1))
+	w.read()
+	first, second := must(w.s.add(ctx, Keep{TitleKey: sxe(2, 1), Profile: "HD"}, owner, "")), must(w.s.add(ctx, Keep{TitleKey: sxe(1, 9), Profile: "HD"}, owner, ""))
+	for _, k := range []Keep{second, first} { // the other way round in the table and in its index
+		w.exec(`INSERT INTO keep_season_candidates(keep_id,title_key,show_key,season,keep_revision,binding_revision,profile,searches) VALUES(?,?,?,?,1,1,'HD',3)`, k.ID, k.TitleKey, show, k.TitleKey.Season())
+	}
+	press := func(ctx context.Context, s *Store) error {
+		_, err := (Service{Store: s, ProfileFor: w.svc.ProfileFor}).KeepShow(ctx, actor(2, "sources.manage"), show, nil)
+		return err
+	}
+	if store.DialectOf(w.db) == store.Postgres {
+		blocker, done := blockedWriter(t, w.db, `SELECT keep_id FROM keep_season_candidates WHERE keep_id=? FOR UPDATE`, first.ID, func(ctx context.Context, tx *sql.Tx) error { return press(ctx, w.s.WithTx(tx)) })
+		var got int64
+		if err := blocker.QueryRowContext(ctx, `SELECT keep_id FROM keep_season_candidates WHERE keep_id=? FOR UPDATE SKIP LOCKED`, second.ID).Scan(&got); err != nil {
+			t.Error("the second was locked before the first:", err)
+		}
+		check(t, blocker.Rollback())
+		check(t, <-done)
+	} else {
+		check(t, press(ctx, w.s))
+	}
+	var searches int
+	check(t, w.db.QueryRowContext(ctx, `SELECT SUM(searches) FROM keep_season_candidates`).Scan(&searches))
+	if searches != 0 {
+		t.Errorf("%d searches count still", searches)
+	}
+}
+
 // What is chosen in a left show is a person's too, and a person who keeps the show
 // chooses for the show, as before.
 func TestChooseInLeftShow(t *testing.T) {

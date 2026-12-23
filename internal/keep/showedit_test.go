@@ -388,6 +388,59 @@ func TestChooseEpisodeBeforeAPass(t *testing.T) {
 	w.wants("the one that was meant is off", "s1e1")
 }
 
+// In a show that only lists keep an episode switched on before a pass has seen it is
+// that person's own, and switched off it is theirs no more, by whatever id it is kept.
+func TestChooseEpisodeOfAListsShowBeforeAPass(t *testing.T) {
+	two, three := actor(2, "sources.manage"), actor(3, "sources.manage")
+	start := func(t *testing.T) (*showWorld, func(Principal, core.RatingKey, string, bool) bool) {
+		w := newShowWorld(t, Policy{Seasons: []int{1}}, 2, 1)
+		svc := w.pressed()
+		must(w.s.keepShow(t.Context(), w.show, ShowPolicy{Policy: Policy{Seasons: []int{1}}}, Reason{ReasonList, "7"}, nil))
+		must(svc.UnkeepShow(t.Context(), keeper, w.show.TitleKey))
+		return w, func(p Principal, key core.RatingKey, id string, on bool) bool {
+			t.Helper()
+			by, err := svc.ChooseEpisode(t.Context(), p, w.show.TitleKey, key, id, on)
+			check(t, err)
+			return by
+		}
+	}
+	t.Run("just kept", func(t *testing.T) {
+		w, choose := start(t)
+		choose(two, sxe(2, 1), "tmdb:2001", true)
+		choose(three, sxe(2, 1), "tmdb:2001", true)
+		choose(two, sxe(1, 1), "tmdb:1001", false)
+		if own := must(w.s.Reasons(t.Context(), w.find(sxe(2, 1)).ID)); !slices.Contains(own, two.reason()) || w.keptFor("tmdb:2001") != 1 {
+			t.Errorf("kept by %v", own)
+		}
+		if !choose(two, sxe(2, 1), "tmdb:2001", false) {
+			t.Error("another one keeps it by itself")
+		}
+		if choose(three, sxe(2, 1), "tmdb:2001", false) || w.keptFor("tmdb:2001") != 0 {
+			t.Error("nobody keeps it by itself any more")
+		}
+		w.pass(20)
+		w.wants("after a pass", "s1e2")
+	})
+	t.Run("another order since", func(t *testing.T) {
+		w, choose := start(t)
+		w.pass(20)
+		w.tvdb(numbered(1, 2, 3), true)
+		must(w.s.add(t.Context(), Keep{TitleKey: sxe(1, 3), Scope: ScopeTitle, Profile: "HD", story: Story{By: core.MetadataTVDB, ID: 9003}}, two.reason(), "b"))
+		choose(two, sxe(1, 3), "tvdb:9003", false)
+		if n := w.keptFor("tvdb:9003"); n != 0 {
+			t.Errorf("%d kept for it", n)
+		}
+		w.hold(sxe(1, 1))
+		must(w.s.Add(t.Context(), w.find(sxe(1, 1)), three.reason()))
+		w.exec(`UPDATE keep_bindings SET story='tvdb:9001' WHERE title_key=?`, sxe(1, 1))
+		if !choose(two, sxe(1, 1), "tvdb:9001", false) {
+			t.Error("another one keeps it by itself")
+		}
+		w.pass(20)
+		w.wants("after a pass", "s1e2")
+	})
+}
+
 // Nothing is done for an episode only a show keeps from the moment the show
 // does not want it, before any pass: no job is begun or goes on, no add, no
 // file selection, no copy bound, whoever brings it, and no search, retry, list

@@ -485,6 +485,39 @@ func TestStopBesideALeftList(t *testing.T) {
 	w.wants("nothing that is held ends by that", "s1e1")
 }
 
+// While the episodes of a show that only lists keep are not known, a person's wish for
+// less is refused: it would count instead of theirs. One that its lists have left
+// wants nothing, so no wish takes anything away.
+func TestPressOfAListsShowWithoutEpisodes(t *testing.T) {
+	ctx, less := t.Context(), Policy{Seasons: []int{1}}
+	for _, tc := range []struct {
+		name string
+		wish *Policy
+		left bool
+		want error
+	}{
+		{"nothing said", nil, false, nil},
+		{"less", &less, false, ErrNotLoaded},
+		{"less, when the lists have left it", &less, true, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newShowWorld(t, Policy{All: true}, 1, 1)
+			svc, key := w.pressed(), w.show.TitleKey
+			w.pass(20)
+			w.hold(sxe(2, 1))
+			must(svc.UnkeepShow(ctx, keeper, key)) // no pass sees to this end before it is kept again
+			must(w.s.keepShow(ctx, w.show, ShowPolicy{Policy: Policy{All: true}}, Reason{ReasonList, "7"}, nil))
+			if tc.left {
+				w.exec(`UPDATE keep_reasons SET reason='left' WHERE keep_id=? AND reason='list'`, w.show.ID)
+			}
+			w.list = core.EpisodeList{Show: key}
+			if _, err := svc.PressShow(ctx, keeper, key, &ShowPress{KeepID: w.show.ID, Revision: w.read().revision, Wish: tc.wish}); !errors.Is(err, tc.want) {
+				t.Errorf("%v, want %v", err, tc.want)
+			}
+		})
+	}
+}
+
 // What is said of a kept show: everybody's wishes, and how far each season is.
 func TestShowOfAll(t *testing.T) {
 	w := newShowWorld(t, Policy{Seasons: []int{1}}, 2, 1)

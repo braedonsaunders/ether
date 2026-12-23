@@ -58,8 +58,9 @@ func (s *Store) ListOnly(ctx context.Context, id int64) (bool, error) {
 // its transaction, which has the titles, or the show, locked. A title that a
 // person wants from now on is due at once if it waits for its next search; one
 // that waits for an add, an account, a file selection or a source's own time
-// goes on as it was. A job at work keeps its lease. up reports whether some job
-// is a person's now that was not before, which is a change to notify of.
+// goes on as it was. The revision goes up, so that nobody claims the job by what it
+// was; one at work keeps it, and its lease. up reports whether some job is a
+// person's now that was not before, which is a change to notify of.
 func (s *Store) rerank(ctx context.Context, where string, args ...any) (up bool, err error) {
 	if ok, err := s.applied(ctx, "keep", listStep); err != nil || !ok {
 		return false, err
@@ -76,7 +77,7 @@ func (s *Store) rerank(ctx context.Context, where string, args ...any) (up bool,
 	}
 	for toPerson, ids := range moved {
 		for part := range slices.Chunk(ids, 256) {
-			if _, err := s.db.ExecContext(ctx, fmt.Sprintf(`UPDATE keep_jobs SET rank=%d WHERE id IN (`, store.BoolInt(!toPerson))+marks(len(part))+`)`, anys(part)...); err != nil {
+			if _, err := s.db.ExecContext(ctx, fmt.Sprintf(`UPDATE keep_jobs SET rank=%d,revision=revision+CASE WHEN status='running' THEN 0 ELSE 1 END WHERE id IN (`, store.BoolInt(!toPerson))+marks(len(part))+`)`, anys(part)...); err != nil {
 				return false, err
 			}
 			if !toPerson {

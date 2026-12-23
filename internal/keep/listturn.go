@@ -349,14 +349,16 @@ func (s *Store) listLeaves(ctx context.Context, p listPiece) error {
 }
 
 // holdsOn reports whether a keep stays although nothing wants it: it has or had a
-// copy, or it is a show of which nobody else keeps an episode that does. What a
+// copy, or it is a show of which nobody else keeps an episode that does, or in which
+// a person switched one off: that is to be known when the show comes back. What a
 // show had before somebody stopped it is about to end and does not count.
 func (s *Store) holdsOn(ctx context.Context, k Keep) (yes bool, err error) {
 	if k.Scope != ScopeShow {
 		return yes, s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM keep_bindings b WHERE b.keep_id=? AND `+everHeldSQL+`)`, k.ID).Scan(&yes)
 	}
-	return yes, s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM keep_bindings b WHERE `+everHeldSQL+` AND b.keep_id IN (SELECT r.keep_id FROM keep_reasons r WHERE `+showOnlySQL+` AND r.source=?))
- AND NOT EXISTS(SELECT 1 FROM keep_titles WHERE id=? AND narrowed=?)`, showReason(k.ID).Source, k.ID, anew).Scan(&yes)
+	return yes, s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM keep_show_choices WHERE show_id=? AND choice=?)
+ OR EXISTS(SELECT 1 FROM keep_bindings b WHERE `+everHeldSQL+` AND b.keep_id IN (SELECT r.keep_id FROM keep_reasons r WHERE `+showOnlySQL+` AND r.source=?))
+ AND NOT EXISTS(SELECT 1 FROM keep_titles WHERE id=? AND narrowed=?)`, k.ID, choiceOff, showReason(k.ID).Source, k.ID, anew).Scan(&yes)
 }
 
 // putOffListed has a piece of work that failed with why done later, and says of the

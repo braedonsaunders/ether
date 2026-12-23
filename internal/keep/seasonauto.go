@@ -473,3 +473,18 @@ func (e seasonEnd) outcome() string {
 	}
 	return SeasonUnanswered
 }
+
+// forgetSearches begins the count of what was searched for a show's episodes anew.
+// The rows are locked in the order in which a season's search takes them.
+func (s *Store) forgetSearches(ctx context.Context, show core.RatingKey) error {
+	ids, err := s.readIDs(ctx, `SELECT keep_id FROM keep_season_candidates WHERE show_key=? AND (searches>0 OR searched_at>0 OR tries>0 OR tried_at>0) ORDER BY keep_id,title_key`+store.ForUpdate(store.DialectOf(s.pool)), show)
+	if err != nil {
+		return err
+	}
+	for part := range slices.Chunk(ids, membersPage) {
+		if _, err := s.db.ExecContext(ctx, `UPDATE keep_season_candidates SET searches=0,searched_at=0,tries=0,tried_at=0 WHERE keep_id IN (`+marks(len(part))+`)`, anys(part)...); err != nil {
+			return err
+		}
+	}
+	return nil
+}

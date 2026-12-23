@@ -2,6 +2,7 @@ package keep
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"testing"
 	"time"
@@ -108,8 +109,8 @@ func TestRankFollowsReasons(t *testing.T) {
 	full = must(s.UpdateJob(ctx, full))
 	must(svc.Keep(ctx, one, other.TitleKey))
 	want("a wait for an account", full, 0, false)
-	if must(s.Job(ctx, full.ID)).Revision != full.Revision {
-		t.Error("its job is another one now")
+	if got := must(s.Job(ctx, full.ID)); !got.WaitUntil.Equal(full.WaitUntil) || got.Outcome != full.Outcome {
+		t.Errorf("its job is another one now: %+v", got)
 	}
 
 	// An episode is as urgent as the shows that keep it.
@@ -232,5 +233,32 @@ func TestWalkVisitsWhatChanged(t *testing.T) {
 	}))
 	if want := []int64{shared.ID, lists[0], lists[1], lists[2]}; !slices.Equal(got, want) {
 		t.Errorf("visited %v, want %v", got, want)
+	}
+}
+
+// A page of jobs that was read before their rank changed does not claim them any
+// more, whichever way it changed. A job at work goes on.
+func TestRankChangeIsAnotherJob(t *testing.T) {
+	s, _, _ := newTestStore(t)
+	ctx := t.Context()
+	svc := wishes(s)
+	one := actor(1, "sources.manage")
+	k := must(s.add(ctx, Keep{TitleKey: core.MovieKey(1), Profile: "HD"}, byList, "b"))
+	id := must(s.Jobs(ctx, k.ID))[0].ID
+	press := func() { must(svc.Keep(ctx, one, k.TitleKey)) }
+	unkeep := func() { must(svc.Unkeep(ctx, one, k.ID)) }
+	for i, change := range []func(){press, unkeep} {
+		before := must(s.Job(ctx, id))
+		change()
+		if _, err := s.UpdateJob(ctx, before); !errors.Is(err, ErrStale) {
+			t.Errorf("change %d: the job as it was before: %v", i, err)
+		}
+	}
+	j := must(s.Job(ctx, id))
+	j.Status, j.OwnerNode, j.LeaseUntil = JobRunning, "a", testEpoch.Add(time.Hour)
+	j = must(s.UpdateJob(ctx, j))
+	press()
+	if now := must(s.Job(ctx, id)); now.Revision != j.Revision || now.Status != JobRunning {
+		t.Errorf("at work: %+v", now)
 	}
 }

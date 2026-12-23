@@ -65,7 +65,7 @@ func (s Service) EditShow(ctx context.Context, p Principal, id, revision int64, 
 // also if the numbers changed since, and one that the catalogue does not have
 // any more as long as it is kept. Without an id it is the one at the key. Whatever
 // a preview lists can be switched, whether a pass has seen it or not. byItself
-// reports whether somebody keeps the episode besides the show: then it stays kept.
+// reports whether somebody else keeps an episode that is off now: then it stays kept.
 func (s Service) ChooseEpisode(ctx context.Context, p Principal, show, episode core.RatingKey, id string, on bool) (byItself bool, err error) {
 	if !p.allows("sources.manage") {
 		return false, ErrForbidden
@@ -170,7 +170,7 @@ func (s *Store) keepShowAs(ctx context.Context, k Keep, want ShowPolicy, r Reaso
 			} else if ok, err := st.applied(ctx, "keep", seasonAutoStep); err != nil {
 				return err
 			} else if ok { // what was searched for it while it was wanted before does not count
-				if _, err := tx.ExecContext(ctx, `UPDATE keep_season_candidates SET searches=0,searched_at=0,tries=0,tried_at=0 WHERE show_key=?`, sh.key); err != nil {
+				if err := st.forgetSearches(ctx, sh.key); err != nil {
 					return err
 				}
 			}
@@ -398,7 +398,8 @@ func (s *Store) showChanged(ctx context.Context, id int64) error {
 
 // chooseEpisode is ChooseEpisode. In a show that people keep the choice is one of the
 // show's. In one that only lists keep an episode that is switched on is that
-// person's own: it is theirs as after a press on it, whatever the lists do.
+// person's own: it is theirs as after a press on it, whatever the lists do. Switched
+// off it is not theirs any more either, whoever keeps the show by then.
 func (s *Store) chooseEpisode(ctx context.Context, p Principal, show, episode core.RatingKey, id string, on bool, list *core.EpisodeList) (byItself bool, err error) {
 	about := parseStory(id, "")
 	if id != "" && !about.Known() {
@@ -411,7 +412,7 @@ func (s *Store) chooseEpisode(ctx context.Context, p Principal, show, episode co
 		if err != nil {
 			return err
 		}
-		e, now, r, keeps, err := st.episode(ctx, sh, list, episode, about)
+		r, keeps, err := st.episode(ctx, sh, list, episode, about)
 		if err != nil {
 			return err
 		}
@@ -419,32 +420,47 @@ func (s *Store) chooseEpisode(ctx context.Context, p Principal, show, episode co
 		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM keep_reasons WHERE keep_id=? AND reason IN (`+peopleReasons+`))`, sh.id).Scan(&ofPeople); err != nil {
 			return err
 		}
-		choice, event, ends := choiceOff, EventSwitchedOff, !on && len(keeps) > 0
+		choice, event := choiceOff, EventSwitchedOff
 		if on {
 			choice, event = choiceOn, EventSwitchedOn
 		}
-		var spoken bool
-		switch {
-		case ofPeople:
-			spoken, err = st.say(ctx, sh.id, r.who(), choice)
-		case on:
+		var spoken, ends bool
+		if on && !ofPeople {
 			var did bool
 			if did, spoken, err = st.ownWish(ctx, tx, sh, r, keeps, p.reason()); err == nil && did && !spoken {
 				woken = true
 				return s.notify(ctx, tx)
 			}
-		default:
-			if spoken, err = st.say(ctx, sh.id, r.who(), choice); err == nil {
-				var did bool
-				did, err = st.dropWish(ctx, sh, r, p.reason())
-				ends = ends || did
+		} else {
+			spoken, err = st.say(ctx, sh.id, r.who(), choice)
+		}
+		if err != nil {
+			return err
+		}
+		var ofShow []int64
+		for _, k := range keeps {
+			if on {
+				break
+			}
+			_, own, err := st.removeReason(ctx, k.id, p.reason())
+			if err != nil {
+				return err
+			}
+			if ends = ends || own || k.byShow; k.byShow {
+				ofShow = append(ofShow, k.id)
 			}
 		}
-		if err == nil {
-			byItself, err = st.keptBesides(ctx, sh, e, now, r.id)
+		if len(keeps) > 0 && !on {
+			ids := make([]int64, len(keeps))
+			for i, k := range keeps {
+				ids[i] = k.id
+			}
+			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM keep_reasons WHERE reason<>'monitor' AND keep_id IN (`+marks(len(ids))+`))`, anys(ids)...).Scan(&byItself); err != nil {
+				return err
+			}
 		}
-		if err != nil || !spoken && !ends {
-			return err
+		if !spoken && !ends {
+			return nil
 		}
 		if spoken {
 			if err := st.recordNow(ctx, HistoryEvent{Title: r.key, Event: event, Actor: p.ID}); err != nil {
@@ -452,8 +468,8 @@ func (s *Store) chooseEpisode(ctx context.Context, p Principal, show, episode co
 			}
 		}
 		// Here and not in a pass: only now is it certain which one is meant.
-		if len(keeps) > 0 && !on {
-			if err := st.letGo(ctx, sh, keeps, false); err != nil {
+		if len(ofShow) > 0 {
+			if err := st.letGo(ctx, sh, ofShow, false); err != nil {
 				return err
 			}
 		}
