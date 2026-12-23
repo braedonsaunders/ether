@@ -318,7 +318,7 @@ func (h *Handler) keptList(r *http.Request, p keep.Principal, limit int, details
 		account := map[string]any{"service": accounts[a.ProviderID][1]}
 		keptTime(account, "at", a.At)
 		if p.Owner || p.Role.Has("sources.manage") {
-			account["account"] = a.ProviderID
+			account["account"], account["set"] = a.ProviderID, a.Set
 			if name := accounts[a.ProviderID][0]; name != "" {
 				account["name"] = name
 			}

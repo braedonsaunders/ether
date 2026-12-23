@@ -160,8 +160,8 @@ With any of them except `limit` the response has `keeps`, `batches`, and:
 - `frozen`: the accounts whose missing copies are not acted on until the
   owner confirms the loss or the copies are seen again. Each has `service`
   and `at` (since when); the owner and administrators with Sources manage
-  also get `account` (the configured provider ID) and `name`, when the owner
-  named it.
+  also get `account` (the configured provider ID), `set` (the name of its
+  missing copies, for `confirm-loss`) and `name`, when the owner named it.
 
 A page past the last one has no `keeps`. A title without the value sorted by
 (no stored name, no release, no known size or copy) is last in both

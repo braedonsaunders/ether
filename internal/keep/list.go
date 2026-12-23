@@ -122,6 +122,7 @@ type KeptList struct {
 type FrozenAccount struct {
 	ProviderID string
 	At         time.Time
+	Set        string // what ConfirmLoss is told: the missing copies as they are now
 }
 
 // Query returns the given page (from 1) of up to limit film and episode
@@ -196,7 +197,11 @@ func (s *Store) frozenAccounts(ctx context.Context, configured map[string]string
 	}
 	frozen, err := s.freezes(ctx, configured)
 	for _, f := range frozen {
-		out = append(out, FrozenAccount{ProviderID: f.provider, At: fromMS(f.at)})
+		set, err := s.frozenSet(ctx, f)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, FrozenAccount{ProviderID: f.provider, At: fromMS(f.at), Set: set})
 	}
 	return out, err
 }
