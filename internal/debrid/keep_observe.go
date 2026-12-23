@@ -262,6 +262,21 @@ func keepPolicyOf(p Provider) keepPolicy {
 	return keepPolicies[p.Kind()]
 }
 
+// KeepTakesAdds reports whether a configured account takes Keep's adds now.
+func (s *Service) KeepTakesAdds(providerID string) bool {
+	return slices.ContainsFunc(s.active(), func(e *entry) bool {
+		cfg := e.config()
+		return cfg.ID == providerID && s.keepAdds.enabled(keepClass(cfg.Kind))
+	})
+}
+
+// KeepProvesAbsence reports whether the whole list of a configured account proves
+// that an item it does not name is not there.
+func (s *Service) KeepProvesAbsence(providerID string) bool {
+	e := s.entryByID(providerID)
+	return e != nil && keepPolicies[e.config().Kind].absence
+}
+
 func keepFinds(p Provider) bool { return keepPolicyOf(p).adds }
 
 // KeepConfirmsByID reports whether KeepInventory.Files confirms an item, its

@@ -242,12 +242,14 @@ func TestKeepResumeStop(t *testing.T) {
 	s.keepAdds.set(false, "realdebrid")
 	got = append(got, can(KeepContent{}, true))
 	s.keepAdds.set(true, "realdebrid")
+	c.Lane = "kept-put-back"
+	got = append(got, can(KeepContent{}, true))
 	c.InstallID = "another"
 	got = append(got, can(KeepContent{}, true))
 	c.InstallID, c.Proof = claimTestInstall, proofWeak
 	got = append(got, can(KeepContent{}, true))
 	const private = "a private item on the account waits for a file selection"
-	if want := []string{"", private, "selection unavailable on this installation", "download permission unavailable", private, "adds disabled", "another installation", "creation or item identity not confirmed"}; !slices.Equal(got, want) {
+	if want := []string{"", private, "selection unavailable on this installation", "download permission unavailable", private, "adds disabled", "", "another installation", "creation or item identity not confirmed"}; !slices.Equal(got, want) {
 		t.Fatalf("got  %q\nwant %q", got, want)
 	}
 }

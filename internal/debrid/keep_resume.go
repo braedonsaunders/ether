@@ -13,6 +13,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/lane"
 )
 
 // KeepResume describes a selection left open by a Keep add.
@@ -22,6 +23,7 @@ type KeepResume struct {
 	Release                       core.Release
 	Title                         *core.Title // as KeepAdd.Title
 	SelectCount                   int
+	Restore                       bool // the item is of an add that put a lost one back (KeepPurposeRestore)
 	AllowDownload                 func() bool
 	Content                       func(context.Context) (KeepContent, error) // as KeepAdd.Content
 	AuthorizeSelect               func(context.Context, KeepSelection) error
@@ -35,7 +37,7 @@ func (s *Service) KeepResumeStop(c KeepClaim, item, hash string, known KeepConte
 	switch {
 	case c.InstallID != "" && c.InstallID != s.opts.InstallID:
 		return "another installation"
-	case !s.keepSelectable(c, item):
+	case !s.keepSelectable(c, item, lane.KeepAdd) && !s.keepSelectable(c, item, lane.KeptPutBack):
 		return KeepSelectionStop(errKeepSelectOwner, false)
 	}
 	var off error
@@ -49,9 +51,11 @@ func (s *Service) KeepResumeStop(c KeepClaim, item, hash string, known KeepConte
 	return cmp.Or(KeepSelectionStop(err, false), "selection unavailable on this installation")
 }
 
-func (s *Service) keepSelectable(c KeepClaim, item string) bool {
+// keepSelectable reports that this installation's add in lane l made the item c
+// names.
+func (s *Service) keepSelectable(c KeepClaim, item string, l lane.Lane) bool {
 	return s.opts.InstallID != "" && c.InstallID == s.opts.InstallID &&
-		c.Lane == "keep-add" && c.State == claimAcked && c.Origin == originCreated && c.Proof == proofStrong && c.ItemKind == itemTorrent && item != "" && c.ItemID == item
+		c.Lane == l.String() && c.State == claimAcked && c.Origin == originCreated && c.Proof == proofStrong && c.ItemKind == itemTorrent && item != "" && c.ItemID == item
 }
 
 var (
@@ -204,7 +208,11 @@ func (s *Service) ResumeKeepSelection(ctx context.Context, providerID string, q 
 	if err != nil {
 		return err
 	}
-	if !found || !s.keepSelectable(c, q.ItemID) {
+	made := lane.KeepAdd
+	if q.Restore {
+		made = lane.KeptPutBack
+	}
+	if !found || !s.keepSelectable(c, q.ItemID, made) {
 		return errKeepSelectOwner
 	}
 	t := newKeepTicket(providerID, q.CredentialFP, hash, e.api, false)

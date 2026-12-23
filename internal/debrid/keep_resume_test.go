@@ -16,7 +16,7 @@ func TestResumeKeepSelection(t *testing.T) {
 		name string
 		want []string
 	}{
-		{"own", []string{"77:2,1"}}, {"denied pack", []string{"77:2,1", "77:2"}}, {"one left", []string{"77:2"}},
+		{"own", []string{"77:2,1"}}, {"denied pack", []string{"77:2,1", "77:2"}}, {"one left", []string{"77:2"}}, {"put back", []string{"77:2,1"}}, {"put back, not said", nil},
 		{"play", nil}, {"finished", nil}, {"downloading", nil}, {"missing", nil}, {"off", nil}, {"closed", nil}, {"foreign", nil}, {"other account", nil}, {"other hash", nil},
 		{"other item", nil}, {"other lane", nil}, {"partial", nil}, {"reconciled", nil},
 		{"spent", nil}, {"veto", nil}, {"changed hash", nil},
@@ -50,6 +50,8 @@ func TestResumeKeepSelection(t *testing.T) {
 				row.item = "78"
 			case "other lane":
 				lane = "play"
+			case "put back", "put back, not said":
+				lane = "kept-put-back"
 			case "partial":
 				proof = "partial"
 			case "reconciled":
@@ -86,7 +88,7 @@ func TestResumeKeepSelection(t *testing.T) {
 					}
 					return nil
 				}}
-			q.Release.Private = tc.name == "private"
+			q.Release.Private, q.Restore = tc.name == "private", tc.name == "put back"
 			if tc.name == "closed" {
 				s.endLife()
 			}
