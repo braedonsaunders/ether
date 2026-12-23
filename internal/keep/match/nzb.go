@@ -2,9 +2,8 @@ package match
 
 import (
 	"context"
-	"crypto/sha256"
 	"errors"
-	"fmt"
+	"math/rand/v2"
 	"slices"
 	"time"
 
@@ -41,6 +40,10 @@ type Usenet struct {
 	// Check asks for every article of a file. An error that is
 	// core.ErrNotMediaFile says that the file cannot be checked at all.
 	Check func(context.Context, *vault.Record, vault.Member) (core.CopyResult, error)
+	// Look is Check for a file that is kept already (CheckNZB), and Turn has one of
+	// the two run at a time; nil for no order.
+	Look func(context.Context, *vault.Record, NZBAsk) (NZBAnswer, error)
+	Turn *NZBTurn
 }
 
 // nzbTime bounds the work on one NZB: a whole check of a very large file
@@ -242,7 +245,12 @@ func (p *pass) getNZB(ctx context.Context, j keep.Job, t *core.Title, r core.Rel
 	if !p.marked.Allows(string(key), member.Name) {
 		return ended(keep.NZBWrongFile) // the file the title was marked with
 	}
+	over, err := u.Turn.choose(ctx)
+	if err != nil {
+		return fail(err)
+	}
 	got, err := u.Check(ctx, rec, member)
+	over()
 	switch {
 	case ctx.Err() != nil:
 		return fail(ctx.Err())
@@ -277,10 +285,11 @@ func (p *pass) getNZB(ctx context.Context, j keep.Job, t *core.Title, r core.Rel
 		hold:    keep.Hold{ReleaseID: r.ID, Protocol: core.ProtocolUsenet, ContentKey: string(key), VaultKey: string(key), Name: r.Name, Size: r.Size, VerifiedAt: at},
 		binding: b,
 		routes: []keep.Route{{ProviderID: keep.UsenetProvider,
-			// A posting has no item. Each of its files has an identity of its
-			// own, so that no episode's evidence takes another's place.
-			ItemID:    fmt.Sprintf("member:%x", sha256.Sum256([]byte(member.Name))),
-			AccountFP: set, Origin: keep.OriginServed, Status: keep.RoutePresent, Selection: keep.Selection{Paths: []string{member.Name}}, SeenAt: at}},
+			ItemID: keep.NZBItem(member.Name), AccountFP: set, Origin: keep.OriginServed, Status: keep.RoutePresent, Selection: keep.Selection{Paths: []string{member.Name}},
+			CheckedAt: at, CheckAgain: keep.NextNZBLook(at, posted(rec), 0.9+0.2*rand.Float64())}},
+	}
+	if !b.Unproven {
+		d.routes[0].SeenAt = at
 	}
 	return d, drop, nzbEnd{}
 }

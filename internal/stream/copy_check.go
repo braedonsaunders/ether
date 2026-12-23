@@ -24,6 +24,8 @@ type MemberCheck struct {
 	// Whole asks for every article of the member, the sample first. Otherwise
 	// only the sample is asked for: the one playback checks before it starts.
 	Whole bool
+	// Few asks for the first, the middle and the last article alone.
+	Few bool
 	// Round moves the evenly spread part of the sample, so that repeated
 	// checks come to ask for every article. Round 0 is playback's sample.
 	Round int
@@ -121,6 +123,10 @@ func (e *Engine) CheckMember(ctx context.Context, rec *vault.Record, check Membe
 	refs, body := e.memberSample(vols, check.Round)
 	if check.Whole {
 		refs = withHead(refs, postedFiles(vols), math.MaxInt)
+	}
+	if check.Few {
+		all := withHead(nil, postedFiles(vols), math.MaxInt)
+		refs, body = slices.Compact([]slotRef{all[0], all[len(all)/2], all[len(all)-1]}), nil
 	}
 	first := -1
 	if want := check.First; want != nil {
