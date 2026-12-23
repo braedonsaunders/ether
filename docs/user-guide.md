@@ -973,6 +973,12 @@ file under these names:
 Preview thumbnails appear while a title plays and fill in as playback
 progresses.
 
+If a Plex Media Server that uses the same local files has already made
+thumbnails, Ether can show those instead. Give Ether read-only access to the
+server's **Media** folder, then enter its path under **Playback › Streams &
+transcoding › More options › Plex thumbnail folder**. Files without a match and
+streamed titles keep using Ether's own thumbnails.
+
 ## Pre-rolls
 
 A pre-roll is a short video of your own, such as a cinema sting or a seasonal

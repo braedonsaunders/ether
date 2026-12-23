@@ -485,6 +485,7 @@
   "transcode.hwAccel",
   "transcode.maxTranscodes",
   "transcode.pauseReleaseMinutes",
+  "transcode.plexMediaDir",
   "transcode.remoteMaxBitrateKbps",
   "transcode.remoteUploadBudgetKbps",
   "transcode.rtxVideo",

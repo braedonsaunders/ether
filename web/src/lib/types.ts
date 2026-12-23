@@ -690,6 +690,7 @@ export interface EtherConfig {
     hwAccel: string;
     vaapiDevice: string;
     tempDir: string;
+    plexMediaDir?: string;
     maxTranscodes: number;
     throttleSeconds?: number;
     remoteMaxBitrateKbps: number;

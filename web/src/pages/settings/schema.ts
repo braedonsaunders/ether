@@ -672,6 +672,15 @@ export const TRANSCODE: FieldGroup[] = localized(() => {
       fields: [SEEK_PREVIEWS, VIDEO_TRANSCODING, HW_ACCEL],
       more: [
         {
+          key: "plexMediaDir",
+          label: t("Plex thumbnail folder"),
+          kind: "text",
+          wide: true,
+          help: t(
+            "Use thumbnails a Plex server already made for the same local files. Enter the path to its Media folder as Ether sees it. Empty turns this off.",
+          ),
+        },
+        {
           key: "vaapiDevice",
           label: t("VA-API device"),
           kind: "text",
