@@ -72,7 +72,7 @@ func (o *ownerOf) due() []Alert {
 }
 
 func line(a Alert) string {
-	out := fmt.Sprintf("%s%s %d", a.Kind, a.Provider, a.Count)
+	out := fmt.Sprintf("%s%s%s %d", a.Kind, a.Provider, a.List, a.Count)
 	if a.Refused > 0 {
 		out += fmt.Sprintf(" refused %d", a.Refused)
 	}
@@ -492,5 +492,48 @@ func TestAlertPages(t *testing.T) {
 	}
 	if plan := explain(t, o.s.pool, `SELECT MIN(due_at) FROM keep_alerts WHERE due_at IS NOT NULL`, nil); store.DialectOf(o.s.pool) == store.SQLite && !strings.Contains(plan, "keep_alerts_due") {
 		t.Errorf("deadline:\n%s", plan)
+	}
+}
+
+// A list that grew suddenly asks once. More titles that come to wait are of the same
+// question; one after an answer is another, however soon.
+func TestAlertList(t *testing.T) {
+	w := newListsWorld(t, ListChoice{}, films(1, 10)...)
+	w.clock.db = w.clock.db.Truncate(alertEvery).Add(alertEvery + time.Minute)
+	w.feed()
+	o := &ownerOf{t, w.s, w.clock, map[string]string{"p": "key"}}
+	o.hears("nothing new", time.Hour)
+	w.read(films(1, 40)...)
+	o.hears("just now", 0)
+	o.hears("it grew", 30*time.Minute, "lista:1 30")
+	w.read(films(1, 80)...)
+	o.hears("and grew again", time.Hour)
+	answer := func(yes bool) {
+		t.Helper()
+		check(t, w.svc.AnswerList(t.Context(), keeper, w.list.ID, w.now().Revision, yes))
+		w.feed()
+	}
+	answer(false)
+	o.hears("answered", time.Hour)
+	w.read(films(1, 120)...)
+	o.hears("just now", 0)
+	o.hears("the next question", 30*time.Minute, "lista:1 40")
+	// One that is answered before it is told is not told.
+	answer(true)
+	w.read(films(1, 220)...)
+	o.hears("just now", 0)
+	answer(true)
+	o.hears("answered in time", 30*time.Minute)
+	// One that is answered while the message is made is not told either.
+	w.read(films(1, 420)...)
+	o.hears("just now", 0)
+	o.clock.db = o.clock.db.Add(30 * time.Minute)
+	due := o.due()
+	if len(due) != 1 {
+		t.Fatalf("due: %v", due)
+	}
+	answer(true)
+	if err := w.s.TellAlert(t.Context(), due[0], func(context.Context, *sql.Tx) error { return nil }); !errors.Is(err, ErrStale) {
+		t.Errorf("told of a question that is answered: %v", err)
 	}
 }

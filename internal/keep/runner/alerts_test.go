@@ -174,3 +174,30 @@ func TestAlertFromPostgresSpecialist(t *testing.T) {
 	}
 	h.until("noted elsewhere", s, time.Second, 20*time.Minute)
 }
+
+// The leader tells of a list that grew suddenly at its time, once, and goes back to
+// sleep.
+func TestAlertListAsks(t *testing.T) {
+	h := newHarness(t)
+	o := h.owner()
+	h.step = func(context.Context, keep.Job) Result { return Result{Verdict: NoRelease} }
+	profile := func(context.Context, int64, core.RatingKey) (string, error) { return "HD", nil }
+	in := keep.ListReading{Titles: []core.RatingKey{core.MovieKey(1)}, Stamp: keep.ListStamp{"a": "1"}, Settled: true}
+	h.lists = func(s *keep.Store) *keep.Lists {
+		return &keep.Lists{Store: s, Profile: profile, Read: func(context.Context, string) (keep.ListReading, error) { return in, nil }}
+	}
+	svc := keep.Service{Store: h.s, ProfileFor: profile, ListNeeds: nothingMissing}
+	must(svc.SwitchOnList(t.Context(), keep.Principal{ID: 1, Owner: true}, keep.ListChoice{Source: "a:1"}))
+	h.start()
+	s := h.until("one title", h.settle(), 50*time.Minute, time.Hour)
+	for n := int64(2); n <= 41; n++ {
+		in.Titles = append(in.Titles, core.MovieKey(n))
+	}
+	in.Stamp = keep.ListStamp{"a": "2"}
+	h.elapse(s)
+	s = h.until("it grew", h.settle(), 10*time.Minute, 20*time.Minute)
+	o.is(t, "before its time")
+	h.elapse(s)
+	h.until("told", h.settle(), 30*time.Minute, time.Hour)
+	o.is(t, "at its time", 40)
+}

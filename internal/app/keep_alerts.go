@@ -17,7 +17,7 @@ import (
 const keptAttention = "kept.attention"
 
 // announceKept makes the notification of what Keep has to tell the owner. It
-// names titles and the debrid service, never a release or an account.
+// names titles, lists and the debrid service, never a release or an account.
 func (a *App) announceKept(ctx context.Context, alert keep.Alert) (func(context.Context, *sql.Tx) error, func(), error) {
 	if a.notifications == nil {
 		return nil, nil, errors.New("notification service unavailable")
@@ -45,6 +45,12 @@ func (a *App) announceKept(ctx context.Context, alert keep.Alert) (func(context.
 			names[t.Key] = t
 		}
 	}
+	if alert.Kind == keep.AlertList {
+		var err error
+		if alert.List, err = a.keptListName(ctx, alert.List); err != nil {
+			return nil, nil, err
+		}
+	}
 	e := keptEvent(alert, service, names)
 	queue, sent, err := a.notifications.EmitTx(ctx, e)
 	if err != nil {
@@ -58,7 +64,8 @@ func (a *App) announceKept(ctx context.Context, alert keep.Alert) (func(context.
 	}, nil
 }
 
-// keptEvent is the notification of alert, with the names the catalogue has.
+// keptEvent is the notification of alert, with the names the catalogue has and the
+// list by its name.
 func keptEvent(alert keep.Alert, service string, names map[core.RatingKey]core.Title) notify.Event {
 	e := notify.Event{Kind: keptAttention}
 	if service == "" {
@@ -77,6 +84,13 @@ func keptEvent(alert keep.Alert, service string, names map[core.RatingKey]core.T
 		if alert.Refused > 0 {
 			lines = append(lines, "The account does not let Ether choose the files of "+keptCount(alert.Refused, "kept title", "kept titles")+". Check what its API key is allowed to do.")
 		}
+	case keep.AlertList:
+		e.Title = "A kept list asks about " + keptCount(alert.Count, "new title", "new titles")
+		name := textclip.Runes(alert.List, 120)
+		if name == "" {
+			name = "One of your kept lists"
+		}
+		lines = append(lines, name+" grew suddenly. Ether keeps none of the new titles until you say yes or no in Ether.")
 	default:
 		e.Title = keptCount(alert.Count, "kept title needs you", "kept titles need you")
 		for _, t := range alert.First {

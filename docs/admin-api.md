@@ -1009,7 +1009,7 @@ there before) and `has`, how many titles it had when it was last read anew, and
 `titles`, how many are in which state: `waiting`, `kept`, `asking` (for an answer),
 `beyond` (not among the first ones, or missing just now), `before` (there before
 "from now on"), `leaving`, `left` (wanted no more, but with a copy) and `stopped`.
-`trouble` is `unread`, `never-read` (one of its accounts or lists was never read, or
+`trouble` is `unread`, `old` (one of its accounts or lists was not read anew for 14 days), `never-read` (one of its accounts or lists was never read, or
 not to its end) or `no-profile`; `now` and `first` cannot be chosen meanwhile. `missing` has `servers`, `monitor` (feeds are not watched), `feed` (no
 source gives one) and `accounts` (none takes an add).
 

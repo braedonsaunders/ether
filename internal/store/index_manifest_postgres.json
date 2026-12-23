@@ -346,6 +346,7 @@
 {"name":"keep_jobs_rank","table":"keep_jobs","def":"ON keep_jobs USING btree (rank, due_at, id) WHERE (due_at IS NOT NULL)"},
 {"name":"keep_jobs_wait_account","table":"keep_jobs","def":"ON keep_jobs USING btree (wait_provider_id, wait_account_fp) WHERE ((wait_account_fp \u003c\u003e ''::text) AND (status = 'waiting'::text))"},
 {"name":"keep_list_titles_after","table":"keep_list_titles","def":"ON keep_list_titles USING btree (after_at) WHERE (after_at \u003e 0)"},
+{"name":"keep_list_titles_asking","table":"keep_list_titles","def":"ON keep_list_titles USING btree (list_id) WHERE (state = 'asking'::text)"},
 {"name":"keep_list_titles_key","table":"keep_list_titles","def":"ON keep_list_titles USING btree (title_key)"},
 {"name":"keep_list_titles_leaving","table":"keep_list_titles","def":"ON keep_list_titles USING btree (list_id, title_key) WHERE (state = 'leaving'::text)"},
 {"name":"keep_list_titles_state","table":"keep_list_titles","def":"ON keep_list_titles USING btree (list_id, state, title_key)"},

@@ -4,6 +4,8 @@ import (
 	"cmp"
 	"context"
 	"database/sql"
+	"errors"
+	"fmt"
 	"maps"
 	"slices"
 	"time"
@@ -36,7 +38,8 @@ const (
 func init() {
 	// told 0: due_at is when to tell. told 1: due_at is when to forget a thing
 	// that went, null while it is there. ref is the title (titleRef), whose
-	// keep can end and come again meanwhile, or the account.
+	// keep can end and come again meanwhile, the account, or the question of a list
+	// (listAsks).
 	store.Register("keep", alertStep, `
 CREATE TABLE keep_alerts(
  kind TEXT NOT NULL,
@@ -75,6 +78,7 @@ const (
 	alertShow    AlertKind = "show"    // told with the titles
 	AlertAccount AlertKind = "account" // it is full, paused or refuses, and titles wait for it
 	AlertFrozen  AlertKind = "frozen"
+	AlertList    AlertKind = "list" // it grew suddenly, and its new titles wait for a yes
 )
 
 // alertThing is one thing the owner is told of; zero is none.
@@ -131,6 +135,7 @@ type Alert struct {
 	// wait for the account; Refused those of them it refuses to choose files for.
 	Count, Refused int
 	First          []AlertTitle
+	List           string // the source of the list that asks, for Count titles
 
 	things  map[alertThing]int64 // when each was due
 	members []int64              // keeps that warn for them
@@ -269,6 +274,7 @@ type alertNow struct {
 	count, refused int
 	members        []int64
 	held           bool // not to be told yet
+	list           string
 }
 
 // alertsNow reads all there is to tell, a page of the attention index at a time,
@@ -325,7 +331,32 @@ func (s *Store) alertsNow(ctx context.Context, configured map[string]string) (no
 		}
 		return err
 	})
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := s.listsReady(ctx); errors.Is(err, ErrPending) {
+		return now, order, nil
+	} else if err != nil {
+		return nil, nil, err
+	}
+	asks, err := s.listsAsk(ctx)
+	for _, t := range slices.SortedFunc(maps.Keys(asks), alertThing.compare) {
+		now[t], order = asks[t], append(order, t)
+	}
 	return now, order, err
+}
+
+// listsAsk are the questions of lists that stand now. One that was answered is over,
+// and the next one of the same list is another thing.
+func (s *Store) listsAsk(ctx context.Context) (map[alertThing]*alertNow, error) {
+	out := map[alertThing]*alertNow{}
+	return out, s.each(ctx, `SELECT l.id,l.asked,l.source,COUNT(*) FROM keep_list_titles t JOIN keep_lists l ON l.id=t.list_id WHERE t.state='asking' GROUP BY l.id,l.asked,l.source`, func(rows *sql.Rows) error {
+		var id, asked int64
+		var n alertNow
+		err := rows.Scan(&id, &asked, &n.list, &n.count)
+		out[alertThing{AlertList, fmt.Sprintf("%d/%d", id, asked)}] = &n
+		return err
+	})
 }
 
 // NextAlert is when DueAlerts has something to do; zero for never. ErrPending
@@ -341,7 +372,7 @@ func (s *Store) NextAlert(ctx context.Context) (time.Time, error) {
 
 // DueAlerts compares what warns at now with what was there, stores the
 // difference and returns what is due: one message for all titles and shows, and
-// one for each account. configured has the credential of each provider in use.
+// one for each account and each list that asks. configured has the credential of each provider in use.
 func (s *Store) DueAlerts(ctx context.Context, now time.Time, configured map[string]string) ([]Alert, error) {
 	if _, err := s.NextAlert(ctx); err != nil {
 		return nil, err
@@ -386,7 +417,7 @@ func (s *Store) DueAlerts(ctx context.Context, now time.Time, configured map[str
 					titles.First = append(titles.First, AlertTitle{Key: n.first.key, Show: n.first.show, Need: string(n.first.need), More: n.count - 1})
 				}
 			default:
-				accounts = append(accounts, Alert{Kind: t.kind, Provider: n.first.provider, Count: n.count, Refused: n.refused, things: map[alertThing]int64{t: next.due}, members: n.members})
+				accounts = append(accounts, Alert{Kind: t.kind, Provider: n.first.provider, Count: n.count, Refused: n.refused, List: n.list, things: map[alertThing]int64{t: next.due}, members: n.members})
 			}
 		}
 		return s.alertActions(ctx, titles.First)
@@ -445,6 +476,7 @@ func (s *Store) alertActions(ctx context.Context, titles []AlertTitle) error {
 func (s *Store) TellAlert(ctx context.Context, a Alert, queue func(context.Context, *sql.Tx) error) error {
 	return s.WithLeaderTx(ctx, func(tx *sql.Tx) error {
 		st := s.WithTx(tx)
+		var err error
 		for _, t := range slices.SortedFunc(maps.Keys(a.things), alertThing.compare) {
 			if err := changed(tx.ExecContext(ctx, `UPDATE keep_alerts SET told=1,due_at=NULL WHERE kind=? AND ref=? AND told=0 AND due_at=?`, t.kind, t.ref, a.things[t])); err != nil {
 				return err
@@ -460,7 +492,19 @@ func (s *Store) TellAlert(ctx context.Context, a Alert, queue func(context.Conte
 				delete(left, w.thing)
 			}
 		}
+		var asks map[alertThing]*alertNow
 		for t := range left {
+			if t.kind == AlertList {
+				if asks == nil {
+					if asks, err = st.listsAsk(ctx); err != nil {
+						return err
+					}
+				}
+				if asks[t] == nil {
+					return ErrStale
+				}
+				continue
+			}
 			var frozen bool
 			if t.kind == AlertFrozen {
 				if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM keep_account_freezes WHERE account_fp=?)`, t.ref).Scan(&frozen); err != nil {

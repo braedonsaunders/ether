@@ -341,6 +341,7 @@
 {"name":"keep_jobs_rank","table":"keep_jobs","def":"ON keep_jobs(rank,due_at,id) WHERE due_at IS NOT NULL"},
 {"name":"keep_jobs_wait_account","table":"keep_jobs","def":"ON keep_jobs(wait_provider_id,wait_account_fp) WHERE wait_account_fp\u003c\u003e'' AND status='waiting'"},
 {"name":"keep_list_titles_after","table":"keep_list_titles","def":"ON keep_list_titles(after_at) WHERE after_at\u003e0"},
+{"name":"keep_list_titles_asking","table":"keep_list_titles","def":"ON keep_list_titles(list_id) WHERE state='asking'"},
 {"name":"keep_list_titles_key","table":"keep_list_titles","def":"ON keep_list_titles(title_key)"},
 {"name":"keep_list_titles_leaving","table":"keep_list_titles","def":"ON keep_list_titles(list_id,title_key) WHERE state='leaving'"},
 {"name":"keep_list_titles_state","table":"keep_list_titles","def":"ON keep_list_titles(list_id,state,title_key)"},

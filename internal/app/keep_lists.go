@@ -1,6 +1,7 @@
 package app
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -13,6 +14,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/admin"
 	"github.com/braedonsaunders/ether/internal/cluster"
 	"github.com/braedonsaunders/ether/internal/collections"
+	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/keep"
 	"github.com/braedonsaunders/ether/internal/watchlist"
 )
@@ -92,7 +94,7 @@ func (a *App) storedCollection(ctx context.Context, id int64) (keep.ListReading,
 	case l.ByHand && len(l.Titles) == 0: // a build that finds it empty again keeps its time
 		mark = markOfNow()
 	}
-	return keep.ListReading{Titles: l.Titles, Stamp: keep.ListStamp{l.Origin: mark}, Settled: !l.Partial}, nil
+	return keep.ListReading{Titles: l.Titles, Stamp: keep.ListStamp{l.Origin: mark}, Settled: !l.Partial, Here: l.ByHand}, nil
 }
 
 // markOfNow is the mark of what is each time as it is now.
@@ -184,6 +186,41 @@ func (a *App) keptListAllows(ctx context.Context, id int64, access admin.Access)
 		err = errKeptList{}
 	}
 	return err
+}
+
+// keptListName is what the owner is told a list is called, or keep.ErrListGone if its
+// source is not there any more: then the list goes off soon, and nobody has to answer.
+func (a *App) keptListName(ctx context.Context, source string) (string, error) {
+	kind, id, err := keptListID(source)
+	if err != nil {
+		return "", err
+	}
+	var name string
+	if kind == keptCollection {
+		var sp *core.CollectionSpec
+		if sp, err = a.collections.GetSpec(ctx, strconv.FormatInt(id, 10)); err == nil {
+			name = sp.Name
+		}
+	} else {
+		var u *core.User
+		if u, err = a.users.User(ctx, id); err == nil {
+			name = keptWatchlistName(u)
+		}
+	}
+	if errors.Is(err, core.ErrNotFound) {
+		err = keep.ErrListGone
+	}
+	return name, err
+}
+
+// keptWatchlistName names a viewer's watchlist for a message, which leaves the house.
+// Whoever has no name can have their email address for one.
+func keptWatchlistName(u *core.User) string {
+	name := cmp.Or(u.Title, u.Username)
+	if name == "" || strings.Contains(name, "@") {
+		return "A viewer's watchlist"
+	}
+	return "The watchlist of " + name
 }
 
 // keptListOf is the list of a collection, empty if there is none.

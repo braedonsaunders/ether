@@ -22,6 +22,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/keep"
 	"github.com/braedonsaunders/ether/internal/newznab"
+	"github.com/braedonsaunders/ether/internal/notify"
 	"github.com/braedonsaunders/ether/internal/plextv"
 	"github.com/braedonsaunders/ether/internal/resolver"
 	"github.com/braedonsaunders/ether/internal/store"
@@ -244,6 +245,10 @@ func TestKeptLists(t *testing.T) {
 		t.Fatalf("back: %q", got)
 	}
 
+	if name, err := a.keptListName(ctx, picked); name != "Picked" || err != nil {
+		t.Fatalf("the name of a collection: %q, %v", name, err)
+	}
+
 	// Whoever may change collections does not thereby say what is kept.
 	role := func(permissions ...string) admin.Access {
 		return admin.Access{Admins: true, AdministratorID: 3, AdminsRole: admins.Role{Permissions: permissions}}
@@ -303,6 +308,11 @@ func TestKeptLists(t *testing.T) {
 		t.Fatal(err)
 	}
 	goes(picked, false)
+	// Nobody is asked about it any more, also before the list is off.
+	a.notifications = notify.New(db, notify.Options{Logger: quietLog()})
+	if _, _, err := a.announceKept(ctx, keep.Alert{Kind: keep.AlertList, Count: 30, List: picked}); !errors.Is(err, keep.ErrListGone) {
+		t.Fatalf("a question about a collection that is gone: %v", err)
+	}
 	goes(watched, true)
 	due(watched, func() {
 		if _, err := db.ExecContext(ctx, `UPDATE auth_users SET active=0 WHERE id=7`); err != nil {
@@ -519,5 +529,19 @@ func TestKeptListRefusesPicks(t *testing.T) {
 	}
 	if got := keptListText(core.ErrNotFound, "Could not"); got != "Could not" {
 		t.Error(got)
+	}
+}
+
+// No address goes into a message.
+func TestKeptWatchlistName(t *testing.T) {
+	for want, users := range map[string][]core.User{
+		"The watchlist of Somebody": {{Title: "Somebody", Username: "some"}, {Username: "Somebody"}},
+		"A viewer's watchlist":      {{}, {Title: "somebody@mail.example"}, {Username: "somebody@mail.example"}},
+	} {
+		for _, u := range users {
+			if got := keptWatchlistName(&u); got != want {
+				t.Errorf("%+v: %q", u, got)
+			}
+		}
 	}
 }

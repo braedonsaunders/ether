@@ -48,6 +48,10 @@ func TestKeptEvent(t *testing.T) {
 			"The account has been full or paused for too long. 1 kept title waits for it. Make room there or resume it."},
 		{"refusing account", keep.Alert{Kind: keep.AlertAccount, Count: 5, Refused: 3}, "", "Your debrid account holds up kept titles",
 			"The account has been full or paused for too long. 2 kept titles wait for it. Make room there or resume it.\nThe account does not let Ether choose the files of 3 kept titles. Check what its API key is allowed to do."},
+		{"a list", keep.Alert{Kind: keep.AlertList, Count: 30, List: "The watchlist of Somebody"}, "", "A kept list asks about 30 new titles",
+			"The watchlist of Somebody grew suddenly. Ether keeps none of the new titles until you say yes or no in Ether."},
+		{"a list without a name", keep.Alert{Kind: keep.AlertList, Count: 21}, "", "A kept list asks about 21 new titles",
+			"One of your kept lists grew suddenly. Ether keeps none of the new titles until you say yes or no in Ether."},
 		{"frozen account", keep.Alert{Kind: keep.AlertFrozen}, "", "Your debrid account needs you",
 			"The account does not list what Ether keeps there, or lists it as failed, in a way that looks like a problem of the account. So Ether replaces nothing yet. Check the account. Ether goes on by itself once the titles are back, or when you confirm in Ether that they are lost."},
 	} {

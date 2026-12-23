@@ -458,3 +458,37 @@ func TestLaterForgetsTheStamp(t *testing.T) {
 	w.reading(ListStamp{"x": "4"}, was, late, added)
 	w.is("then", map[core.RatingKey]ListState{was: ListKept, late: ListBefore, added: ListKept})
 }
+
+// A source that gives nothing new for two weeks is told as the list's trouble, but not
+// what is only here. It is over with the next new reading.
+func TestListOld(t *testing.T) {
+	w := newListsWorld(t, ListChoice{}, core.MovieKey(1))
+	read, here := w.feeder.Read, false
+	w.feeder.Read = func(ctx context.Context, source string) (ListReading, error) {
+		in, err := read(ctx, source)
+		in.Here = here
+		return in, err
+	}
+	for _, c := range []struct {
+		name  string
+		after time.Duration
+		at    ListStamp
+		here  bool
+		want  ListTrouble
+	}{
+		{"first", 0, ListStamp{"x": "1", "y": "1"}, false, ListFine},
+		{"13 days", 13 * 24 * time.Hour, ListStamp{"x": "1", "y": "1"}, false, ListFine},
+		{"14 days, of one of them", 24 * time.Hour, ListStamp{"x": "2", "y": "1"}, false, ListOld},
+		{"only here", 0, ListStamp{"x": "2", "y": "1"}, true, ListFine},
+		{"still", time.Hour, ListStamp{"x": "2", "y": "1"}, false, ListOld},
+		{"never read", 0, ListStamp{"x": "2", "y": ""}, false, ListNeverRead},
+		{"both", time.Hour, ListStamp{"x": "3", "y": "2"}, false, ListFine},
+	} {
+		here = c.here
+		w.clock.db = w.clock.db.Add(c.after)
+		w.reading(c.at, core.MovieKey(1))
+		if got := w.now().Trouble; got != c.want {
+			t.Errorf("%s: %q, want %q", c.name, got, c.want)
+		}
+	}
+}

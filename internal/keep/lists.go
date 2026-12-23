@@ -24,6 +24,9 @@ const (
 	// listLookEvery is how often a list is read when nothing tells of a change
 	// (LookAtList). It is a reading of what Ether has stored.
 	listLookEvery = time.Hour
+	// listOldAfter is how long the sources of a list can give nothing new before that
+	// is told as its trouble: a collection is built once a week at the least.
+	listOldAfter = 14 * 24 * time.Hour
 )
 
 func init() {
@@ -32,12 +35,13 @@ func init() {
 	// it, in the reader's own words; by_id who switched it on; policy how much of
 	// a show it keeps; most how many of its first titles count, 0 for all;
 	// now_on that only those count that are added from now on.
-	// stamp is that of its last new reading (ListStamp) and had how many titles it
-	// had then; settled_at when its beginning was over (List.SettledAt), 0 until then.
-	// revision is the version
-	// of the list: a person's choice raises it, and so do titles that begin to wait
-	// for a yes. Nothing that began at another one is written. trouble is why it does
-	// not go on (ListTrouble), rest_until until when none of its titles is kept.
+	// stamp is that of its last new reading (ListStamp), stamped_at when that was and
+	// had how many titles it had then; settled_at when its beginning was over (List.SettledAt), 0 until then.
+	// revision is the version of the list: a person's choice raises it, and so do
+	// titles that begin to wait for a yes. Nothing that began at another one is
+	// written. asked is the one at which they began to wait while none did, so that
+	// the owner is told once of a question. trouble is why it does not go on
+	// (ListTrouble), rest_until until when none of its titles is kept.
 	//
 	// Of a title: place is where it was on the list while it waited; on_list that
 	// the last reading had it; missed_at and missed since when and how often it is
@@ -56,12 +60,14 @@ CREATE TABLE keep_lists(
  most INTEGER NOT NULL DEFAULT 0,
  now_on INTEGER NOT NULL DEFAULT 0,
  stamp TEXT NOT NULL DEFAULT '',
+ stamped_at BIGINT NOT NULL DEFAULT 0,
  settled_at BIGINT NOT NULL DEFAULT 0,
  had INTEGER NOT NULL DEFAULT 0,
  look_at BIGINT,
  rest_until BIGINT NOT NULL DEFAULT 0,
  trouble TEXT NOT NULL DEFAULT '',
  revision INTEGER NOT NULL DEFAULT 1,
+ asked INTEGER NOT NULL DEFAULT 0,
  created_at BIGINT NOT NULL
 );
 CREATE TABLE keep_list_titles(
@@ -78,6 +84,7 @@ CREATE TABLE keep_list_titles(
 CREATE INDEX keep_list_titles_key ON keep_list_titles(title_key);
 CREATE INDEX keep_list_titles_state ON keep_list_titles(list_id,state,title_key);
 CREATE INDEX keep_list_titles_waiting ON keep_list_titles(place,list_id) WHERE state='waiting';
+CREATE INDEX keep_list_titles_asking ON keep_list_titles(list_id) WHERE state='asking';
 CREATE INDEX keep_list_titles_leaving ON keep_list_titles(list_id,title_key) WHERE state='leaving';
 CREATE INDEX keep_list_titles_after ON keep_list_titles(after_at) WHERE after_at>0;
 ALTER TABLE keep_jobs ADD COLUMN rank INTEGER NOT NULL DEFAULT 0;
@@ -94,6 +101,7 @@ const (
 	ListFine      ListTrouble = ""
 	ListUnread    ListTrouble = "unread"     // its source could not be read
 	ListNeverRead ListTrouble = "never-read" // one of its sources was never read, or not to its end: nothing goes
+	ListOld       ListTrouble = "old"        // one of its sources was not read anew for long
 	ListNoProfile ListTrouble = "no-profile" // there is no profile to keep its titles with
 )
 
@@ -120,6 +128,7 @@ type List struct {
 
 	lookAt int64     // when it was to be read, as it was stored
 	stamp  ListStamp // of its last new reading; none since it was switched on: empty
+	newAt  time.Time // when that was
 }
 
 // ListReading is what a list has: its films and shows in its order. Nobody has to
@@ -133,15 +142,17 @@ type ListReading struct {
 	// other: also of a list that only a person changes nobody can say why a title is
 	// missing.
 	Settled bool
+	// Here: nothing of it comes from outside, so that it can be old and right.
+	Here bool
 }
 
-const listColumns = `id,source,enabled,by_id,policy,most,now_on,stamp,settled_at,had,trouble,COALESCE(look_at,0),revision,created_at`
+const listColumns = `id,source,enabled,by_id,policy,most,now_on,stamp,stamped_at,settled_at,had,trouble,COALESCE(look_at,0),revision,created_at`
 
 func scanList(row interface{ Scan(...any) error }) (List, error) {
 	var l List
-	var on, now, settled, created int64
+	var on, now, stamped, settled, created int64
 	var policy, stamp string
-	err := row.Scan(&l.ID, &l.Source, &on, &l.By, &policy, &l.First, &now, &stamp, &settled, &l.Had, &l.Trouble, &l.lookAt, &l.Revision, &created)
+	err := row.Scan(&l.ID, &l.Source, &on, &l.By, &policy, &l.First, &now, &stamp, &stamped, &settled, &l.Had, &l.Trouble, &l.lookAt, &l.Revision, &created)
 	if errors.Is(err, sql.ErrNoRows) {
 		return List{}, ErrNotFound
 	}
@@ -157,7 +168,7 @@ func scanList(row interface{ Scan(...any) error }) (List, error) {
 			return List{}, fmt.Errorf("keep: list %d: %w", l.ID, err)
 		}
 	}
-	l.Now = now != 0
+	l.Now, l.newAt = now != 0, fromMS(stamped)
 	l.On, l.Shows, l.SettledAt, l.CreatedAt = on != 0, shows.Policy, fromMS(settled), fromMS(created)
 	return l, nil
 }
@@ -241,13 +252,15 @@ func (s *Store) takeIn(ctx context.Context, l List, in ListReading, lookAt int64
 	if err != nil {
 		return false, err
 	}
-	trouble := ListFine
-	if in.Stamp.unread() {
+	news, trouble := in.Stamp.beside(l.stamp), ListFine
+	switch {
+	case in.Stamp.unread():
 		trouble = ListNeverRead
+	case news == listSame && !in.Here && at.Sub(l.newAt) >= listOldAfter:
+		trouble = ListOld
 	}
 	// Without a profile the titles that wait go on waiting for one (keepListed).
 	set, args := `trouble=CASE WHEN trouble=? AND EXISTS(SELECT 1 FROM keep_list_titles t WHERE t.list_id=keep_lists.id AND t.state='waiting') THEN trouble ELSE ? END,look_at=CASE WHEN look_at=? THEN CAST(? AS BIGINT) ELSE look_at END`, []any{ListNoProfile, trouble, lookAt, ms(at.Add(listLookEvery))}
-	news := in.Stamp.beside(l.stamp)
 	if _, settled := l.begins(in, confirmed, at); !settled.Equal(l.SettledAt) {
 		set, args = set+`,settled_at=?`, append(args, ms(settled))
 	}
@@ -256,13 +269,16 @@ func (s *Store) takeIn(ctx context.Context, l List, in ListReading, lookAt int64
 		if err != nil {
 			return false, err
 		}
-		set, args = set+`,stamp=?`, append(args, string(stamp))
+		set, args = set+`,stamp=?,stamped_at=?`, append(args, string(stamp), ms(at))
 	}
 	if news != listSame || confirmed {
 		set, args = set+`,had=?`, append(args, sorted.titles)
 	}
 	if sorted.asks { // what a person is asked is another question now
 		set += `,revision=revision+1`
+		if !sorted.asked {
+			set += `,asked=revision+1`
+		}
 	}
 	if sorted.changes || l.Trouble != trouble {
 		s.tellList()
@@ -275,6 +291,7 @@ type sortedList struct {
 	titles  int  // of the reading
 	changes bool // titles have another state
 	asks    bool // titles began to wait for a yes
+	asked   bool // some did before
 }
 
 // sortList gives every title of the list l, which is locked, and of a reading its
@@ -322,6 +339,7 @@ func (s *Store) sortList(ctx context.Context, l List, in ListReading, at time.Ti
 	var gone []core.RatingKey
 	for _, key := range slices.Sorted(maps.Keys(rows)) {
 		t := rows[key]
+		out.asked = out.asked || t.state == ListAsking
 		if t.state == ListStopped {
 			continue
 		}
