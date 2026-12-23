@@ -200,9 +200,11 @@ func keepLookup(ctx context.Context, p Provider, kind ItemKind, id string) KeepL
 // keepNoSuchItem reports that err, from p's read of an item by id answered
 // with reply, is the provider's own no-such-item answer (keepGone):
 // Real-Debrid 404 {"error":"unknown_ressource","error_code":7} and TorBox
-// 404 ITEM_NOT_FOUND, measured after a delete; as documented and not
-// measured, AllDebrid's HTTP 200 MAGNET_INVALID_ID error (it answers errors
-// with 200), and Torrin 404 "job not found"; for Offcloud's status request,
+// 404 ITEM_NOT_FOUND, measured after a delete; AllDebrid's HTTP 200
+// MAGNET_INVALID_ID error (it answers errors with 200), measured on
+// 2026-12-23 for a magnet deleted ten days before and for an id that never
+// was, "This magnet ID does not exist or is invalid"; as documented and not
+// measured, Torrin 404 "job not found"; for Offcloud's status request,
 // 404 {"error":"Transfer not found"}. That one is second-hand: Offcloud does
 // not document it and it is not measured. An add of a magnet Offcloud still
 // holds returns the same item. Debrid-Link has no confirmed item-specific

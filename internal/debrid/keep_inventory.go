@@ -238,6 +238,9 @@ func (o *Observation) walk(ctx context.Context, p Provider) error {
 		if err != nil || one {
 			return ErrListIncomplete
 		}
+		if len(rows) > adListAlone {
+			o.Absence, o.byID = false, true
+		}
 	case *torBox:
 		// The queue is read before the list, so an item promoted from one to
 		// the other between the reads is in at least one. Its rows are

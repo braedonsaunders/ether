@@ -317,6 +317,13 @@ func (p *allDebrid) loadList(ctx context.Context) (map[string]string, error) {
 	return m, nil
 }
 
+// adListAlone is up to how many rows AllDebrid's list alone says that
+// something is not on the account. The list has no pages and names no total,
+// and nobody knows whether it ends somewhere. Real accounts hold more, so a
+// longer one is no error: it shows what is there, and Keep asks for a missing
+// item by its id (Observation.MissingLookup).
+const adListAlone = 1000
+
 type adHeld struct {
 	live        string
 	ready       bool
@@ -352,7 +359,7 @@ func (p *allDebrid) readHeld(ctx context.Context, hash string, read func(context
 	// An absent/null field or a single object can be understood by old
 	// clients but cannot attest to the whole account.
 	listed := adMagnetArray(data)
-	held.complete = reply.status == http.StatusOK && listed && !unread && len(ms) <= 1000
+	held.complete = reply.status == http.StatusOK && listed && !unread && len(ms) <= adListAlone
 	held.ids = make(map[string]bool, len(ms))
 	for _, magnet := range ms {
 		id := magnet.ID.String()

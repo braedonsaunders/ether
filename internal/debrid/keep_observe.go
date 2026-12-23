@@ -91,7 +91,10 @@ type Observation struct {
 	// QueueRead: TorBox's queue was read cleanly and every queue row was
 	// identified and admitted. Only then may a queue entry's absence suggest
 	// a promotion. Always false when Coverage is Failed.
-	QueueRead     bool
+	QueueRead bool
+	// byID: the listing was read whole and is too long to prove an absence
+	// alone, so a missing item is asked for by its id (AllDebrid).
+	byID          bool
 	lookupMissing func(context.Context, string) KeepLookup
 	whole         *keepWhole
 }
@@ -114,10 +117,10 @@ func (o Observation) CanProveAbsence() bool {
 }
 
 // MissingLookup returns an exact torrent check only for a scheduled
-// reading with a complete queue and torrent walk. An omission from
-// those lists alone cannot prove loss.
+// reading with a complete walk that cannot prove loss alone: TorBox's queue
+// and torrents, and an AllDebrid list above adListAlone rows.
 func (o Observation) MissingLookup() func(context.Context, string) KeepLookup {
-	if !o.QueueRead || o.Coverage != CoverageComplete || o.Err != nil || !o.identified() || !o.whole.complete() {
+	if !o.QueueRead && !o.byID || o.Coverage != CoverageComplete || o.Err != nil || !o.identified() || !o.whole.complete() {
 		return nil
 	}
 	return o.lookupMissing
@@ -420,7 +423,7 @@ func (s *Service) ObserveKeepAccount(ctx context.Context, providerID string, clo
 	}
 	deadline := time.Now().Add(keepReadTimeout)
 	o := s.observeKeepAccount(ctx, e, e.config(), clock)
-	if o.QueueRead {
+	if o.QueueRead || o.byID {
 		whole := o.whole
 		current, credential := o.Current, o.CredentialFP
 		o.lookupMissing = func(ctx context.Context, id string) KeepLookup {

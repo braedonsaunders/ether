@@ -87,8 +87,8 @@ func lookupService(t *testing.T, kind string, answers map[string]lookupAnswer) (
 // answer comes with, is exactly that answer, and the provider's own
 // classifier reads it as gone and as nothing else. Real-Debrid's 404
 // unknown_ressource and TorBox's 404 ITEM_NOT_FOUND were measured after a
-// delete; AllDebrid's 200 MAGNET_INVALID_ID and Torrin's 404 "job not found"
-// are documented. Offcloud has no confirmed absence response. Every neighbour (the same
+// delete, and so was AllDebrid's 200 MAGNET_INVALID_ID; Torrin's 404 "job not
+// found" is documented. Offcloud has no confirmed absence response. Every neighbour (the same
 // status with another code, the same code with another status, an empty,
 // HTML or cut body, an auth error, a throttle) and every answer naming
 // another id is Unknown, whatever Play makes of it.

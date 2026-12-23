@@ -875,6 +875,42 @@ func TestObservationExact(t *testing.T) {
 	}
 }
 
+// More missing copies than one reading may ask for are all reached over several
+// readings. Those not asked yet stay as they are.
+func TestObservationExactReachesAll(t *testing.T) {
+	const total, missing = 100, 20
+	s, db, clock := newTestStore(t)
+	ctx := t.Context()
+	l := observed(nil)
+	l.CanMiss = false
+	for i := 1; i <= total; i++ {
+		_, h := trackedCopy(t, s, i, "p", "a", fmt.Sprint(i))
+		if i > missing {
+			l.Items[fmt.Sprint(i)] = ListedCopy{Hash: h.ContentKey, Status: RoutePresent}
+		}
+	}
+	asked := map[string]int{}
+	l.CheckMissing = func(id, _ string) RouteStatus { asked[id]++; return RouteGone }
+	for reading := 1; reading <= 3; reading++ {
+		clock.db = clock.db.Add(accountInterval)
+		check(t, s.CompleteRead(ctx, must(s.StartRead(ctx, "p", "a")), l))
+		for i := 1; i <= missing; i++ {
+			id := fmt.Sprint(i)
+			var misses int
+			var status RouteStatus
+			check(t, db.QueryRowContext(ctx, `SELECT misses,status FROM keep_routes WHERE item_id=?`, id).Scan(&misses, &status))
+			if misses != min(asked[id], 2) || (status == RouteGone) != (asked[id] >= 2) {
+				t.Errorf("reading %d: item %s asked %d times, %d misses, %s", reading, id, asked[id], misses, status)
+			}
+		}
+	}
+	var gone, frozen int
+	check(t, db.QueryRowContext(ctx, `SELECT (SELECT COUNT(*) FROM keep_routes WHERE status='gone'),(SELECT COUNT(*) FROM keep_account_freezes)`).Scan(&gone, &frozen))
+	if len(asked) != missing || gone != missing || frozen != 0 {
+		t.Fatalf("%d items asked for, %d gone, %d frozen", len(asked), gone, frozen)
+	}
+}
+
 // A partial proof set cannot clear a freeze. After recovery, a missing
 // item needs two fresh checks even when it was missing before the freeze.
 func TestObservationExactRecovery(t *testing.T) {
