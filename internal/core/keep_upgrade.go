@@ -51,9 +51,10 @@ func (u *ProfileUpgrade) Clone() *ProfileUpgrade {
 }
 
 // KeepCopy is what a comparison for a kept title knows of a release: the name
-// it was chosen by and the size of the title's own file, 0 when not known.
+// it was chosen by, and the title's own file with its size, where known.
 type KeepCopy struct {
 	Name string
+	File string // its path; says how many episodes it has, where Name says those of a pack
 	Size int64
 }
 
@@ -73,6 +74,7 @@ const (
 	KeepWhyUnknownCandidate KeepWhy = "unknown-candidate"
 	KeepWhyReleaseRule      KeepWhy = "release-rule" // more of a fallback by the owner's rules
 	KeepWhyLowerQuality     KeepWhy = "lower-quality"
+	KeepWhyUnlisted         KeepWhy = "unlisted" // of no quality the profile lists
 	KeepWhyLowerScore       KeepWhy = "lower-score"
 	KeepWhySmallGain        KeepWhy = "small-gain"
 	KeepWhyAtTarget         KeepWhy = "at-target"

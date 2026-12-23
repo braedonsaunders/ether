@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -46,9 +47,27 @@ type compiledFormat struct {
 }
 type FormatScorer struct {
 	formats []compiledFormat
+	strict  bool // a check that did not finish is an error (forKeep)
 	// The compiled formats are immutable. Config reload replaces the scorer
 	// and its memo together.
 	memo formatMemo
+}
+
+// forKeep is s for judging a kept copy, whose answer has to be the same each
+// time: a format whose revision check does not finish is an error, not a guess.
+// Without sizes it leaves out every format that asks for one, since "not known"
+// would count as "not in the range", and negated as "in it".
+func (s *FormatScorer) forKeep(sizes bool) *FormatScorer {
+	if s == nil {
+		return nil
+	}
+	out := &FormatScorer{strict: true}
+	for _, f := range s.formats {
+		if sizes || !slices.ContainsFunc(f.specs, func(c compiledSpec) bool { return c.implementation == "SizeSpecification" }) {
+			out.formats = append(out.formats, f)
+		}
+	}
+	return out
 }
 
 // maxFormatSpecs bounds one format's specifications.
@@ -335,6 +354,9 @@ func (s *FormatScorer) scoreFormats(r core.Release, scores map[string]int, origi
 		matched, cacheable, err = s.matchFormats(r, original)
 		if err != nil {
 			return 0, nil, err
+		}
+		if !cacheable && s.strict {
+			return 0, nil, errFormatTimeout
 		}
 		if cacheable {
 			s.memo.put(key, matched)

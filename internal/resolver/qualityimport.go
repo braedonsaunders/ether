@@ -53,14 +53,16 @@ type QualityImport struct {
 	Skipped []string `json:"skipped,omitempty"`
 	// Warnings explain profile settings that do not carry over.
 	Warnings []string `json:"warnings,omitempty"`
+	// CutoffWarning is the one of them about upgrades that stop at no quality
+	// of the profile; a sync reports it too.
+	CutoffWarning string `json:"-"`
 }
 
 // ImportQualityProfile translates native TRaSH quality groups into exact
 // source/resolution gates. Its upgrade and cutoff settings are for the titles
 // that are kept; a cutoff that is none of its qualities is reported. An enabled
-// quality
-// Ether cannot match (Raw-HD, SDTV) is skipped and reported, unless nothing
-// playable would remain.
+// quality Ether cannot match (Raw-HD, SDTV) is skipped and reported, unless
+// nothing playable would remain.
 func ImportQualityProfile(data []byte) (QualityImport, error) {
 	var native struct {
 		Name                   string            `json:"name"`
@@ -193,11 +195,14 @@ func ImportQualityProfile(data []byte) (QualityImport, error) {
 		for _, name := range names {
 			if q := add(name); q != "" {
 				order = append(order, q)
+				if until == "" && name == cutoff {
+					until = q
+				}
 			}
 		}
 		if len(order) > 0 {
-			if until == "" && cutoff != "" && (strings.TrimSpace(item.Name) == cutoff || slices.Contains(names, cutoff)) {
-				until = order[0]
+			if len(item.Items) > 0 && cutoff != "" && strings.TrimSpace(item.Name) == cutoff {
+				until = order[0] // the group: any of it stands for all
 			}
 			p.QualityOrder = append(p.QualityOrder, core.QualityItem{Name: strings.TrimSpace(item.Name), Qualities: order})
 		}
@@ -220,9 +225,8 @@ func ImportQualityProfile(data []byte) (QualityImport, error) {
 	if cutoff != "" && until == "" {
 		// Kept as it came: without it the best quality would be the target.
 		upgrade.UntilQuality = cutoff
-		if upgrade.On() {
-			imp.Warnings = append(imp.Warnings, fmt.Sprintf("Upgrades stop at %s, which is none of the qualities this profile takes in Ether. Titles kept with this profile are not upgraded.", cutoff))
-		}
+		imp.CutoffWarning = fmt.Sprintf("Upgrades stop at %s, which is none of the qualities this profile takes in Ether. Titles kept with this profile are not upgraded.", cutoff)
+		imp.Warnings = append(imp.Warnings, imp.CutoffWarning)
 	}
 	if upgrade != (core.ProfileUpgrade{}) {
 		p.Upgrade = upgrade.Clone()
@@ -413,6 +417,7 @@ type QualityImportPlan struct {
 	// refuses it.
 	Unusable       string   `json:"unusable,omitempty"`
 	MinimumWarning string   `json:"-"`
+	CutoffWarning  string   `json:"-"`
 	Warnings       []string `json:"warnings"`
 	// Definitions holds the source's current definition of every format
 	// the profile scores, including ones already saved. The guide sync
@@ -455,7 +460,7 @@ func formatScore(f core.CustomFormat, set string) int {
 func PlanQualityImport(imp QualityImport, app string, found map[string]core.CustomFormat, cfg config.Config) QualityImportPlan {
 	plan := QualityImportPlan{Source: imp.Source, App: app, ProfileID: imp.ProfileID, TrashID: imp.TrashID,
 		Profile: cloneImportedProfile(imp.Profile), ScoreSet: imp.ScoreSet, Skipped: imp.Skipped,
-		Formats: []ImportFormat{}, Warnings: append([]string{}, imp.Warnings...)}
+		Formats: []ImportFormat{}, CutoffWarning: imp.CutoffWarning, Warnings: append([]string{}, imp.Warnings...)}
 	if plan.Skipped == nil {
 		plan.Skipped = []string{}
 	}

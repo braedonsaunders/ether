@@ -2,6 +2,7 @@ package resolver
 
 import (
 	"errors"
+	"path"
 	"slices"
 	"strconv"
 	"strings"
@@ -32,62 +33,129 @@ func withoutUpgrades(q config.Quality) (config.Quality, map[string]*core.Profile
 func (s *Service) keepProfile(name string) (core.QualityProfile, bool) {
 	s.cfgMu.RLock()
 	defer s.cfgMu.RUnlock()
+	return s.keepProfileLocked(name)
+}
+
+func (s *Service) keepProfileLocked(name string) (core.QualityProfile, bool) {
 	p, ok := core.FindProfile(s.quality.Profiles, name)
 	p.Upgrade = s.keepUpgrades[p.Name]
 	return p, ok
 }
 
 // keepScale judges releases for one kept title: the rules of its profile and
-// nothing that differs by viewer, device, source or moment.
+// nothing that differs by viewer, device, source or moment. A rule or a format
+// that asks for something not known here is not part of it, so that it speaks
+// for neither release.
 type keepScale struct {
 	title    *core.Title
 	profile  core.QualityProfile
-	scorer   *FormatScorer
-	policy   *releasepolicy.Policy
-	wanted   []string
-	hardSubs bool // hardcoded subtitles are not simply allowed
+	wanted   []string // the profile's own languages
+	hardSubs bool     // hardcoded subtitles are not simply allowed
+	byName   keepRules
+	bySize   keepRules
+	step     int // upgradeUntil
+	none, ok bool
 }
 
-func (s *Service) keepScale(t *core.Title, profile string) (keepScale, error) {
-	p, ok := s.keepProfile(profile)
-	if !ok {
+type keepRules struct {
+	scorer *FormatScorer
+	policy *releasepolicy.Policy
+}
+
+// keepScale reads the settings once, so that one comparison never mixes two
+// states of them.
+func (s *Service) keepScale(t *core.Title, profile string) (k keepScale, err error) {
+	s.cfgMu.RLock()
+	p, known := s.keepProfileLocked(profile)
+	k = keepScale{title: t, profile: p, hardSubs: s.rcfg.HardSubtitles != "allow",
+		byName: keepRules{scorer: s.keepByName}, bySize: keepRules{scorer: s.keepBySize}}
+	err = s.scorerErr
+	s.cfgMu.RUnlock()
+	if !known {
 		return keepScale{}, ErrUnknownProfile
 	}
-	policy, err := s.compileRules(p.ReleaseRules)
 	if err != nil {
 		return keepScale{}, err
 	}
-	s.cfgMu.RLock()
-	defer s.cfgMu.RUnlock()
-	return keepScale{title: t, profile: p, scorer: s.scorer, policy: policy,
-		wanted: wantedAudio(p, nil, s.catalogLang), hardSubs: s.rcfg.HardSubtitles != "allow"}, s.scorerErr
+	k.wanted = wantedAudio(p, nil, "")
+	k.step, k.none, k.ok = upgradeUntil(p)
+	if k.byName.policy, err = releasepolicy.Compile(keepReleaseRules(p.ReleaseRules, false)); err == nil {
+		k.bySize.policy, err = releasepolicy.Compile(keepReleaseRules(p.ReleaseRules, true))
+	}
+	return k, err
+}
+
+// keepReleaseRules are the rules a release's name can answer, with sizes those
+// its size can answer too.
+func keepReleaseRules(rules []core.ReleaseRule, sizes bool) []core.ReleaseRule {
+	unknown := func(c core.ReleaseCondition) bool {
+		return c.Field == "protocol" || c.Field == "indexer" || c.Field == "size_gib" && !sizes || releasepolicy.IsExternalFieldID(c.Field)
+	}
+	return slices.DeleteFunc(slices.Clone(rules), func(r core.ReleaseRule) bool {
+		return slices.ContainsFunc(r.Conditions, unknown) || slices.ContainsFunc(r.Unless, unknown) || slices.ContainsFunc(r.Fallback, unknown)
+	})
 }
 
 // keepStanding is a release's place on a keepScale. Of two with nothing
 // unknown, the order is step, then score, then revision.
 type keepStanding struct {
 	known    bool
-	step     int // place in the quality order, or the height without one
+	step     int // place in the quality order, or the resolution without one
 	score    int
 	counted  int // of score, what the profile's target counts
 	revision int
 	group    string
-	fallback int
+	rules    []releasepolicy.Explanation // one for each rule of the scale
+	hardSubs bool
 }
 
-// stand reads c's name as every ranking does. The file's size counts only when
-// sized; without it nothing that depends on a size does.
-func (k keepScale) stand(c core.KeepCopy, sized bool) (keepStanding, error) {
-	rel := core.Release{Name: c.Name, Info: releaseparse.Parse(c.Name)}
-	// The size is the title's own file, not that of what it comes in.
+// fallsBackMore reports whether c is more of a fallback by the owner's rules
+// than held. A requirement that cannot be judged for one of them counts for
+// neither, also not what it falls back to.
+func (c keepStanding) fallsBackMore(held keepStanding) bool {
+	n := 0
+	for i, r := range c.rules {
+		h := held.rules[i]
+		if r.State == releasepolicy.Unknown || h.State == releasepolicy.Unknown {
+			continue
+		}
+		if r.Outcome == "fallback" {
+			n++
+		}
+		if h.Outcome == "fallback" {
+			n--
+		}
+	}
+	return c.hardSubs && !held.hardSubs || c.hardSubs == held.hardSubs && n > 0
+}
+
+// keepRelease reads a copy's name as every ranking does. Its size is that of
+// one episode: the title's own file, divided if it has several.
+func keepRelease(c core.KeepCopy) core.Release {
+	rel := core.Release{Name: c.Name, Size: c.Size, Info: releaseparse.Parse(c.Name)}
+	episodes := len(rel.Info.Episodes)
+	if c.File != "" {
+		if n := len(releaseparse.Parse(path.Base(strings.ReplaceAll(c.File, "\\", "/"))).Episodes); n > 0 {
+			episodes = n
+		}
+	}
+	rel.Size /= int64(max(1, episodes))
 	rel.Info.FullSeason, rel.Info.Episodes = false, nil
-	low := false
+	return rel
+}
+
+// stand is a release's place. Its size counts only when sized; without it
+// nothing that depends on a size does.
+func (k keepScale) stand(rel core.Release, sized bool) (keepStanding, error) {
+	rules, low := k.byName, false
 	if sized {
-		rel.Size = c.Size
-		low = belowBitrateFloor(rel, k.title)
+		rules, low = k.bySize, belowBitrateFloor(rel, k.title)
+	} else {
+		rel.Size = 0
 	}
 	st := keepStanding{group: rel.Info.Group, revision: keepRevision(rel)}
-	height := gradedHeight(rel.Info.Height, low)
+	upscaled := upscaleEvidence{}.isUpscale(rel, false) // by its own name alone
+	height := gradedHeight(rel.Info.Height, low || upscaled)
 	if order := k.profile.QualityOrder; len(order) > 0 {
 		st.step = core.QualityPosition(order, rel.Info, height)
 		// A name that says no source can be of a quality that is listed.
@@ -100,12 +168,9 @@ func (k keepScale) stand(c core.KeepCopy, sized bool) (keepStanding, error) {
 		st.known = height > 0
 	}
 	original := titleOriginalLanguage(k.title)
-	policy := k.policy.Evaluate(rel, releasepolicy.Context{OriginalLanguage: original})
-	st.fallback = policy.Fallback
-	if k.hardSubs && releaseparse.HardSubbed(rel.Name) {
-		st.fallback += 100
-	}
-	score, err := scoreReleaseWith(k.scorer, rel, k.profile, core.ClientCaps{}, k.title, policy, formatFacts{lowBitrate: low, originalLanguage: original,
+	policy := rules.policy.Evaluate(rel, releasepolicy.Context{OriginalLanguage: original})
+	st.rules, st.hardSubs = policy.Explanations, k.hardSubs && releaseparse.HardSubbed(rel.Name)
+	score, err := scoreReleaseWith(rules.scorer, rel, k.profile, core.ClientCaps{}, k.title, policy, formatFacts{upscaled: upscaled, lowBitrate: low, originalLanguage: original,
 		viewerLanguage: matchViewerLanguageFor(rel.Info, "", k.wanted, k.profile, k.title)})
 	st.score, st.counted = score.total, score.counted
 	return st, err
@@ -123,21 +188,22 @@ func keepRevision(rel core.Release) int {
 
 // upgradeUntil is the lowest step at which the profile wants no higher quality.
 // none: there is no such step, as without an order and a maximum height. ok is
-// false when the profile names a target that none of its qualities is.
+// false when nothing the profile takes can be its target: it names one that none
+// of its qualities is, or lists none under its maximum height.
 func upgradeUntil(p core.QualityProfile) (step int, none, ok bool) {
 	until := ""
 	if p.Upgrade != nil {
 		until = p.Upgrade.UntilQuality
 	}
 	if len(p.QualityOrder) == 0 {
-		return p.MaxHeight, p.MaxHeight <= 0, until == ""
+		return core.ResolutionTier(0, p.MaxHeight), p.MaxHeight <= 0, until == ""
 	}
 	for i, item := range p.QualityOrder {
 		if (until == "" || slices.Contains(item.Qualities, until)) && withinHeight(item, p.MaxHeight) {
 			return len(p.QualityOrder) - i, false, true
 		}
 	}
-	return 0, until == "", until == ""
+	return 0, false, false
 }
 
 // withinHeight reports whether a release of the item can be under the
@@ -152,18 +218,17 @@ func withinHeight(item core.QualityItem, maxHeight int) bool {
 
 // target is where a kept copy is with the profile's target.
 func (k keepScale) target(held keepStanding) core.KeepTarget {
-	step, none, ok := upgradeUntil(k.profile)
 	u := k.profile.Upgrade
 	switch {
 	case !u.On():
 		return core.KeepTarget{State: core.KeepTargetOff}
-	case !ok:
+	case !k.ok:
 		return core.KeepTarget{State: core.KeepTargetUnknown, Why: core.KeepWhyUnknownTarget}
 	case !held.known:
 		return core.KeepTarget{State: core.KeepTargetUnknown, Why: core.KeepWhyUnknownCopy}
-	case none:
+	case k.none:
 		return core.KeepTarget{State: core.KeepTargetNone}
-	case held.step < step:
+	case held.step < k.step:
 		return core.KeepTarget{State: core.KeepTargetBelow, Why: core.KeepWhyQuality}
 	case u != nil && u.UntilScore != nil && held.counted < *u.UntilScore:
 		return core.KeepTarget{State: core.KeepTargetBelow, Why: core.KeepWhyScore}
@@ -175,23 +240,24 @@ func (k keepScale) target(held keepStanding) core.KeepTarget {
 // is higher in step, score and revision, in that order, so no row of
 // replacements comes back to a release it left.
 func (k keepScale) better(held, c keepStanding) (bool, core.KeepWhy) {
-	step, none, ok := upgradeUntil(k.profile)
 	u := k.profile.Upgrade
 	switch {
 	case !u.On():
 		return false, core.KeepWhyOff
-	case !ok:
+	case !k.ok:
 		return false, core.KeepWhyUnknownTarget
 	case !held.known:
 		return false, core.KeepWhyUnknownCopy
 	case !c.known:
 		return false, core.KeepWhyUnknownCandidate
-	case c.fallback > held.fallback:
+	case c.fallsBackMore(held):
 		return false, core.KeepWhyReleaseRule
 	case c.step < held.step:
 		return false, core.KeepWhyLowerQuality
+	case c.step == 0 && len(k.profile.QualityOrder) > 0:
+		return false, core.KeepWhyUnlisted
 	}
-	belowQuality := none || held.step < step
+	belowQuality := k.none || held.step < k.step
 	if c.step > held.step {
 		if !belowQuality {
 			return false, core.KeepWhyAtTarget
@@ -204,7 +270,8 @@ func (k keepScale) better(held, c keepStanding) (bool, core.KeepWhy) {
 	if u != nil && u.UntilScore != nil {
 		scoreWanted = held.counted < *u.UntilScore
 	}
-	gained := c.score-held.score >= u.Gain()
+	// Unsigned, so that no two scores are too far apart.
+	gained := c.score > held.score && uint(c.score)-uint(held.score) >= uint(u.Gain())
 	switch {
 	case gained && scoreWanted:
 		return true, core.KeepWhyScore
@@ -237,7 +304,8 @@ func (s *Service) CompareForKeep(t *core.Title, profile string, held, candidate 
 }
 
 func (k keepScale) compare(held, candidate core.KeepCopy) (core.KeepComparison, error) {
-	h, c, err := k.both(held, candidate, false)
+	heldRel, rel := keepRelease(held), keepRelease(candidate)
+	h, c, err := k.both(heldRel, rel, false)
 	if err != nil {
 		return core.KeepComparison{}, err
 	}
@@ -246,7 +314,7 @@ func (k keepScale) compare(held, candidate core.KeepCopy) (core.KeepComparison, 
 	if !out.Better || held.Size <= 0 || candidate.Size <= 0 {
 		return out, nil
 	}
-	if h, c, err = k.both(held, candidate, true); err != nil {
+	if h, c, err = k.both(heldRel, rel, true); err != nil {
 		return core.KeepComparison{}, err
 	}
 	if better, _ := k.better(h, c); !better {
@@ -255,7 +323,7 @@ func (k keepScale) compare(held, candidate core.KeepCopy) (core.KeepComparison, 
 	return out, nil
 }
 
-func (k keepScale) both(held, candidate core.KeepCopy, sized bool) (h, c keepStanding, err error) {
+func (k keepScale) both(held, candidate core.Release, sized bool) (h, c keepStanding, err error) {
 	if h, err = k.stand(held, sized); err == nil {
 		c, err = k.stand(candidate, sized)
 	}
@@ -263,7 +331,7 @@ func (k keepScale) both(held, candidate core.KeepCopy, sized bool) (h, c keepSta
 }
 
 // KeepTargetFor is where a kept copy is with its profile's target.
-func (s *Service) KeepTargetFor(t *core.Title, profile string, held core.KeepCopy) (core.KeepTarget, error) {
+func (s *Service) KeepTargetFor(t *core.Title, profile, release string) (core.KeepTarget, error) {
 	k, err := s.keepScale(t, profile)
 	if errors.Is(err, ErrUnknownProfile) {
 		return core.KeepTarget{State: core.KeepTargetUnknown, Why: core.KeepWhyUnknownProfile}, nil
@@ -271,7 +339,7 @@ func (s *Service) KeepTargetFor(t *core.Title, profile string, held core.KeepCop
 	if err != nil {
 		return core.KeepTarget{}, err
 	}
-	st, err := k.stand(held, false)
+	st, err := k.stand(keepRelease(core.KeepCopy{Name: release}), false)
 	if err != nil {
 		return core.KeepTarget{}, err
 	}
@@ -291,7 +359,7 @@ func keptCutoffQuality(c candidate, p core.QualityProfile) bool {
 		return vaultCutoffQuality(c, p)
 	}
 	if len(p.QualityOrder) == 0 {
-		return c.keys.height >= step
+		return core.ResolutionTier(0, c.keys.height) >= step
 	}
 	return c.keys.position >= step
 }

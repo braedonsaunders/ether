@@ -107,7 +107,7 @@ func (s Service) UpgradeTarget(ctx context.Context, k Keep, row TitleRow) (core.
 	if err != nil || t == nil {
 		return core.KeepTarget{}, false
 	}
-	target, err := s.Target(t, k.Profile, core.KeepCopy{Name: row.Hold.Name, Size: row.FileSize})
+	target, err := s.Target(t, k.Profile, row.Hold.Name)
 	return target, err == nil
 }
 

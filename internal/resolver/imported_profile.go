@@ -47,9 +47,7 @@ func mergeRefreshedProfile(saved core.QualityProfile, guide core.QualityProfile)
 	next.AllowedQualities = guide.AllowedQualities
 	next.QualityOrder = guide.QualityOrder
 	next.MinCustomFormatScore = guide.MinCustomFormatScore
-	if guide.Upgrade != nil {
-		next.Upgrade = guide.Upgrade
-	}
+	next.Upgrade = guide.Upgrade
 	next.MinHeight, next.MaxHeight = guide.MinHeight, guide.MaxHeight
 	next.AllowHDR, next.AllowDolbyVision = guide.AllowHDR, guide.AllowDolbyVision
 	next.ConfiguredMinHeight, next.ConfiguredMaxHeight, next.CeilingSource, next.SelectionKey = 0, 0, "", ""

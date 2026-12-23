@@ -545,7 +545,9 @@ type Service struct {
 	rcfg                 config.Resolver
 	quality              config.Quality // without what matters for kept titles only (withoutUpgrades)
 	keepUpgrades         map[string]*core.ProfileUpgrade
-	catalogLang          string // catalogue metadata language ("en-US"): the server's language
+	keepByName           *FormatScorer // scorer for a kept copy whose size does not count (keepScale)
+	keepBySize           *FormatScorer // and for one whose size does
+	catalogLang          string        // catalogue metadata language ("en-US"): the server's language
 	debridCachedOnly     bool
 	debridOrder          map[string]int // provider id to its place in the debrid config
 	slowPlaybackPaths    playbackSourcePaths
@@ -868,6 +870,7 @@ func (s *Service) UpdateConfig(cfg config.Config) {
 	s.videoTranscodingOff = cfg.Transcode.VideoTranscodingOff() || cfg.Transcode.VideoEncodeBlocked()
 	s.remoteMaxBitrateKbps = cfg.Transcode.RemoteMaxBitrateKbps
 	s.scorer, s.scorerErr = NewFormatScorer(cfg.Resolver.CustomFormats)
+	s.keepByName, s.keepBySize = s.scorer.forKeep(false), s.scorer.forKeep(true)
 	s.indexerPriority = make(map[string]int, len(cfg.Indexers))
 	for _, ix := range cfg.Indexers {
 		s.indexerPriority[ix.ID] = ix.Priority

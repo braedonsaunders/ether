@@ -87,13 +87,14 @@ imports carry them (`upgrade` in the profile):
 |---|---|
 | `allowed`: whether a kept copy is upgraded | yes |
 | `untilQuality`: one of the profile's qualities; at it, or at one ranked equal to it, no higher quality is wanted | the best quality the profile takes, or its maximum height if it has no quality order |
-| `untilScore`: at this score no higher one is wanted; counted as the minimum score is | a higher score is wanted until the quality is reached |
+| `untilScore`: at this score no higher one is wanted, whatever the quality; counted as the minimum score is | a higher score is wanted until the quality is reached |
 | `minScoreGain`: by how much a score has to be higher | 1, and never less |
 
 A release is better than the kept copy if it is of a higher quality; or of an
 equal quality with a higher score; or of an equal quality from the same release
 group, with a higher revision and a score that is not lower. The last also counts
-once the target is reached. Whatever a name does not say makes no upgrade. Viewer,
+once the target is reached. A quality the profile does not list is never better.
+Whatever a name does not say makes no upgrade. Viewer,
 device, plugin scores, SeaDex, age and indexer do not count, and a size only speaks
 against a release.
 

@@ -743,18 +743,18 @@ func TestKeptUpgradeTarget(t *testing.T) {
 	if got := upgrade("/" + f.film.String()); got != nil {
 		t.Fatalf("without a judge %v", got)
 	}
-	var asked core.KeepCopy
+	asked := ""
 	answer := core.KeepTarget{State: core.KeepTargetBelow, Why: core.KeepWhyQuality}
 	f.svc.StoredTitle = func(_ context.Context, k core.RatingKey) (*core.Title, error) { return &core.Title{Key: k}, nil }
-	f.svc.Target = func(title *core.Title, _ string, c core.KeepCopy) (core.KeepTarget, error) {
+	f.svc.Target = func(title *core.Title, _, name string) (core.KeepTarget, error) {
 		if title.Key != f.film {
 			t.Errorf("asked about %s", title.Key)
 		}
-		asked = c
+		asked = name
 		return answer, nil
 	}
-	if got := upgrade("/" + f.film.String()); fmt.Sprint(got) != "map[state:below why:quality]" || asked.Name != "Film.2021.1080p" {
-		t.Fatalf("%v, asked %+v", got, asked)
+	if got := upgrade("/" + f.film.String()); fmt.Sprint(got) != "map[state:below why:quality]" || asked != "Film.2021.1080p" {
+		t.Fatalf("%v, asked %q", got, asked)
 	}
 	answer = core.KeepTarget{State: core.KeepTargetReached}
 	if got := upgrade("/" + f.film.String()); fmt.Sprint(got) != "map[state:reached]" {
