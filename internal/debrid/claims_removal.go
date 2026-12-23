@@ -586,8 +586,14 @@ func (a *claimAttempt) lastCheck(ctx context.Context, reason claimReason, id str
 		if a.ownsIntent() && (ctx.Err() != nil || a.closing()) {
 			return false // interrupted: nothing leaves, the record stays
 		}
-		return snapshotRemoval(ctx, a, reason, id).key.Would() && !a.isTaken() &&
-			!a.scope.svc.followsQueued(a.scope.providerID, a.scope.accountFP, a.scope.hash, id)
+		s := a.scope.svc
+		if !snapshotRemoval(ctx, a, reason, id).key.Would() || a.isTaken() || s.followsQueued(a.scope.providerID, a.scope.accountFP, a.scope.hash, id) {
+			return false
+		}
+		if s != nil {
+			s.deletes.Add(1) // it leaves
+		}
+		return true
 	})
 	if a.scope.kind == config.DebridAllDebrid {
 		wire = context.WithValue(wire, adRemovalHashKey{}, a.scope.hash)

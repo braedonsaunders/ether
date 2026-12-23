@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -21,9 +22,17 @@ func TestAdoptionMigration(t *testing.T) {
 			}
 			db := must(store.OpenMemory(open))
 			defer db.Close()
-			clock := &testClock{t: testEpoch, db: testEpoch}
-			j := runningJob(t, clock.store(db), clock, 1)
+			// Seed a running job using only columns available at keep/6.
+			s := fixedStore(db)
+			k := must(s.Add(ctx, Keep{TitleKey: core.MovieKey(1)}, owner))
+			var id int64
+			check(t, db.QueryRowContext(ctx, `INSERT INTO keep_jobs(keep_id,title_key,keep_revision,binding_revision,kind,status,owner_node,lease_until,created_at,updated_at)
+ VALUES(?,?,1,1,'add','running','a',?,?,?) RETURNING id`, k.ID, k.TitleKey, ms(testEpoch.Add(90*time.Second)), ms(testEpoch), ms(testEpoch)).Scan(&id))
 			check(t, store.Migrate(ctx, db))
+			j := must(s.Job(ctx, id))
+			if j.Status != JobRunning || !j.FlagAt.IsZero() || j.WaitAccountFP != "" || j.SelectionStop != "" {
+				t.Fatal(j)
+			}
 			var hash string
 			check(t, db.QueryRowContext(ctx, "SELECT adopting_hash FROM keep_jobs WHERE id=?", j.ID).Scan(&hash))
 			if hash != "" {

@@ -868,7 +868,7 @@ func (s *Service) claimReuse(ctx context.Context, e *entry, hash string) (func()
 	return release, err
 }
 
-func guardDispatch(ctx context.Context) error {
+func guardDispatch(ctx context.Context) (err error) {
 	// An admitted Keep add takes its ticket's one add slot before any claim
 	// write: a second add, or a context that is no longer the admitted
 	// add's, is refused and the first send's evidence stays as it is.
@@ -904,6 +904,22 @@ func guardDispatch(ctx context.Context) error {
 		}
 		if err := t.authorizeAdd(ctx, t.dispatch(ctx)); err != nil {
 			return err
+		}
+		if t.purpose == purposeAccountRestore {
+			// Its claim is stored before the add leaves; one that then does
+			// not leave says so.
+			a := claimFrom(ctx)
+			defer func() {
+				if err != nil {
+					a.notAdded("")
+				}
+			}()
+			if err := a.sendStored(ctx, t.waiting); err != nil {
+				return t.deny(err)
+			}
+			if err := t.lastLook(ctx, a.id); err != nil {
+				return t.deny(err)
+			}
 		}
 	}
 	if err := guardClaim(ctx, g); err != nil {
@@ -993,7 +1009,7 @@ func guardClaim(ctx context.Context, g *keepGuard) error {
 func settleDeleted(ctx context.Context) {
 	if o, _ := ctx.Value(hashOwnerKey{}).(*hashOwner); o != nil {
 		o.p.mu.Lock()
-		if at, ok := o.p.keepSends[o.hash]; ok && o.sent && at.Equal(o.sentAt) {
+		if sent, ok := o.p.keepSends[o.hash]; ok && o.sent && sent.at.Equal(o.sentAt) {
 			delete(o.p.keepSends, o.hash)
 		}
 		o.p.mu.Unlock()

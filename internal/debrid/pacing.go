@@ -102,7 +102,7 @@ type accountPacer struct {
 	answers                                         *answerStore
 	learned                                         *lru.Cache[answerKey, learnedAnswer]
 	acquiring                                       map[string]*hashOwner
-	keepSends                                       map[string]time.Time
+	keepSends                                       map[string]keepSend
 	api                                             APICallStats
 	onPause                                         func(*accountPacer, time.Time, bool)
 	onAddPause                                      func()

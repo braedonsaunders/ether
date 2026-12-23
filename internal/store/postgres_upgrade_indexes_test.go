@@ -22,3 +22,10 @@ CREATE INDEX debrid_claims_queued ON debrid_claims(account_fp, alt_id, item_kind
 		}
 	}
 }
+
+func TestDeferredPostgresRestoreIndex(t *testing.T) {
+	got := deferredPostgresIndexes(migration{component: "debrid", version: 14, sql: `CREATE INDEX debrid_claims_kind ON debrid_claims(provider_kind, account_fp);`, registered: true})
+	if len(got) != 1 || got[0].name != "debrid_claims_kind" {
+		t.Errorf("debrid 14 deferred as %v", got)
+	}
+}

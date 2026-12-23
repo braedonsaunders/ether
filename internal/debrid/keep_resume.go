@@ -10,6 +10,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/lane"
 )
 
 // KeepResume describes a selection left open by a Keep add.
@@ -20,13 +21,19 @@ type KeepResume struct {
 	SelectCount                   int
 	AllowDownload                 func() bool
 	AuthorizeSelect               func(context.Context, KeepSelection) error
+	run                           *AccountRestore // set by the account restore only
 }
 
 // CanResumeKeepSelection checks the local gate and the claim read by
 // reconciliation. ResumeKeepSelection reads it again before any request.
 func (s *Service) CanResumeKeepSelection(c KeepClaim, item string) bool {
+	return s.canResumeSelection(c, item, lane.KeepAdd)
+}
+
+// canResumeSelection is CanResumeKeepSelection for a claim made in lane l.
+func (s *Service) canResumeSelection(c KeepClaim, item string, l lane.Lane) bool {
 	return s.keepAdds.enabled(config.DebridRealDebrid) && s.opts.InstallID != "" && c.InstallID == s.opts.InstallID &&
-		c.Lane == "keep-add" && c.State == claimAcked && c.Origin == originCreated && c.Proof == proofStrong && c.ItemKind == itemTorrent && item != "" && c.ItemID == item
+		c.Lane == l.String() && c.State == claimAcked && c.Origin == originCreated && c.Proof == proofStrong && c.ItemKind == itemTorrent && item != "" && c.ItemID == item
 }
 
 var (
@@ -36,8 +43,10 @@ var (
 
 // KeepSelectionStop returns a safe reason for a passive wait. Other
 // errors can be retried, respecting the provider's deadline.
-func KeepSelectionStop(err error) string {
+func KeepSelectionStop(err error, sent bool) string {
 	switch {
+	case sent && errors.Is(err, ErrAuth):
+		return "permission denied"
 	case errors.Is(err, ErrKeepAddsOff):
 		return "adds disabled"
 	case errors.Is(err, errKeepSelectionDownloadOff):
@@ -89,7 +98,11 @@ func (s *Service) ResumeKeepSelection(ctx context.Context, providerID string, q 
 	if err != nil {
 		return err
 	}
-	if !found || !s.CanResumeKeepSelection(c, q.ItemID) {
+	made := lane.KeepAdd
+	if q.run != nil {
+		made = lane.KeptPutBack
+	}
+	if !found || !s.canResumeSelection(c, q.ItemID, made) {
 		return errKeepSelectOwner
 	}
 	t := newKeepTicket(providerID, q.CredentialFP, hash, e.api, true)
@@ -113,15 +126,26 @@ func (s *Service) ResumeKeepSelection(ctx context.Context, providerID string, q 
 		return err
 	}
 	defer e.release()
-	info, err := p.readInfo(ctx, c.ItemID, nil)
+	info, err := p.addedInfo(ctx, c.ItemID, hash)
 	if err != nil {
 		return e.withCooldown(err)
 	}
-	if info.ID != c.ItemID || !strings.EqualFold(info.Hash, hash) || info.Status != "waiting_files_selection" {
+	switch classifyKeepRow(rdListItem{Status: info.Status}) {
+	case ObservedTransfer, ObservedFinished:
+		return nil // the owner already selected files
+	case ObservedAwaitSelection:
+	default:
 		return errKeepSelectOwner
 	}
 	files := rdFiles(info)
-	chosen, err := chooseKeepReleaseFile(files, q.Release)
+	if len(files) == 0 {
+		return ErrListIncomplete
+	}
+	choose := func(files []File) (File, error) { return chooseKeepReleaseFile(files, q.Release) }
+	if q.run != nil {
+		choose = t.chooseRestored(choose)
+	}
+	chosen, err := choose(files)
 	if err != nil {
 		return fmt.Errorf("%w: %w", errKeepNoSelection, err)
 	}
@@ -132,6 +156,13 @@ func (s *Service) ResumeKeepSelection(ctx context.Context, providerID string, q 
 			*q.Sent = true
 		}
 		return err
+	}
+	if t.wantsEveryFile() {
+		return e.withCooldown(send(rdEveryFile(files)))
+	}
+	if q.run != nil {
+		// A restore puts the item back, which one file of it is not.
+		return e.withCooldown(send(rdSelection(files, chosen)))
 	}
 	// A recorded pack attempt leaves only the chosen file to try.
 	if ids := rdSelection(files, chosen); q.SelectCount == 0 && ids != chosen.ID {

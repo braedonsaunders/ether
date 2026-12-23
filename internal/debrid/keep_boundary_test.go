@@ -1001,8 +1001,8 @@ func TestKeepOneAddPerTicket(t *testing.T) {
 			}
 		}
 	})
-	// A plugin may add even when handed an item id, and the re-add after a
-	// gone item adds again: the second add is refused at the guard.
+	// A plugin may add even when handed an item id. Its gone is no proof, so
+	// nothing is added again.
 	t.Run("plugin readd", func(t *testing.T) {
 		f := newLifecycle(t, "plugin", "ready")
 		s := f.service(nil, nil)
@@ -1012,7 +1012,7 @@ func TestKeepOneAddPerTicket(t *testing.T) {
 		var auth keepAuth
 		r, err := s.AcquireForKeep(t.Context(), s.active()[0].config().ID, auth.req(KeepAdd{Purpose: KeepPurposeNew, Release: keepFilm(), Download: true}))
 		adds, _ := auth.counts()
-		if p.adds.Load() != 1 || adds != 1 || !r.Sent || !errors.Is(err, ErrKeepDenied) || !errors.Is(err, errKeepSecondAdd) {
+		if p.adds.Load() != 1 || adds != 1 || !r.Sent || r.Outcome != KeepUncertain || !errors.Is(err, errKeepLookupAnswer) {
 			t.Fatalf("plugin re-add: %d adds, Authorize %d, receipt %+v, %v", p.adds.Load(), adds, r, err)
 		}
 	})

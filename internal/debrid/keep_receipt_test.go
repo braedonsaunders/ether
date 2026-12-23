@@ -116,6 +116,7 @@ func (a *rdSelectAccount) serve(w http.ResponseWriter, r *http.Request) bool {
 	switch {
 	case r.URL.Path == "/torrents" && a.listed:
 		a.f.requests.Add(1)
+		w.Header().Set("X-Total-Count", "1")
 		fmt.Fprintf(w, `[{"id":"77","hash":"%s","status":"waiting_files_selection"}]`, a.f.cur())
 	case r.URL.Path == "/torrents/info/77":
 		a.f.requests.Add(1)
@@ -238,7 +239,7 @@ func TestKeepEpisodeChooser(t *testing.T) {
 	a := newRDSelect(t, false, false, files[0].Path)
 	s := keepAll(a.f.service(nil, nil))
 	r, err := s.AcquireForKeep(t.Context(), s.active()[0].config().ID, keepAuthorized(KeepAdd{Purpose: KeepPurposeNew, Release: keepEpisode(), Download: true}))
-	if len(a.selects()) != 0 || !errors.Is(err, core.ErrWrongContent) || !r.Sent || r.Outcome != KeepFailed || r.ItemID != "77" || a.f.removes.Load() != 0 {
+	if len(a.selects()) != 0 || !errors.Is(err, core.ErrWrongContent) || !r.Sent || r.Outcome != KeepFailed || r.SelectionStop != "no selectable file" || r.ItemID != "77" || a.f.removes.Load() != 0 {
 		t.Fatalf("Keep episode add: selects %v, %d removes, receipt %+v, %v", a.selects(), a.f.removes.Load(), r, err)
 	}
 }
@@ -531,8 +532,8 @@ func (p *cancellingPlugin) Acquire(ctx context.Context, r AcquireRequest) (*Acqu
 // An add that succeeds and whose item is then gone: one add, and the
 // receipt names the item the add made.
 func TestKeepGoneAfterAdd(t *testing.T) {
-	// The provider says the item is gone (failed); TorBox reads a missing
-	// item right after its add as not listed yet (pending).
+	// The provider's own answer says that the item is gone (failed); TorBox
+	// reads a missing item right after its add as not listed yet (pending).
 	goneOutcome := map[string]KeepOutcome{"realdebrid": KeepFailed, "alldebrid": KeepFailed, "torbox": KeepPending, "offcloud": KeepFailed}
 	for _, kind := range keepAdding {
 		t.Run(kind, func(t *testing.T) {
@@ -811,8 +812,8 @@ func TestKeepCachedOnlyTrialRemoved(t *testing.T) {
 	}
 }
 
-// A recent TorBox item that did not become ready may belong to another
-// app. Keep the item and report it as pending.
+// A recent TorBox item that failed may belong to another app. It is kept, and
+// the add has failed.
 func TestKeepTorBoxFailedTrialRetained(t *testing.T) {
 	keepWaitForClaims(t)
 	f := newLifecycle(t, "torbox", "cleanup")
@@ -834,7 +835,7 @@ func TestKeepTorBoxFailedTrialRetained(t *testing.T) {
 	r, err := s.AcquireForKeep(t.Context(), s.active()[0].config().ID, keepAuthorized(KeepAdd{Purpose: KeepPurposeNew, Release: keepFilm()}))
 	flushClaims(t, s.claims)
 	s.Close()
-	if f.adds.Load() != 1 || f.removes.Load() != 0 || !r.Sent || r.Outcome != KeepPending || r.ItemID != "77" || r.Proof != proofPartial || !errors.Is(err, core.ErrNotCached) {
+	if f.adds.Load() != 1 || f.removes.Load() != 0 || !r.Sent || r.Outcome != KeepFailed || r.ItemID != "77" || r.Proof != proofPartial || !errors.Is(err, errKeepItemFailed) {
 		t.Fatalf("failed cached-only trial: %d adds, %d removes, receipt %+v, %v", f.adds.Load(), f.removes.Load(), r, err)
 	}
 }
@@ -946,7 +947,7 @@ func TestKeepReceiptOffBeforeSelection(t *testing.T) {
 	s := keepAll(a.f.service(nil, nil))
 	a.onAdd = func() { s.keepAdds.set(false, keepClass("realdebrid")) }
 	r, err := s.AcquireForKeep(t.Context(), s.active()[0].config().ID, keepAuthorized(KeepAdd{Purpose: KeepPurposeNew, Release: keepFilm(), Download: true}))
-	if a.f.adds.Load() != 1 || len(a.selects()) != 0 || !errors.Is(err, errBackgroundUndecided) || !r.Sent || r.ItemID != "77" || r.Outcome != KeepInterrupted {
+	if a.f.adds.Load() != 1 || len(a.selects()) != 0 || !errors.Is(err, errBackgroundUndecided) || !r.Sent || r.ItemID != "77" || r.Outcome != KeepInterrupted || r.SelectionStop != "adds disabled" {
 		t.Fatalf("off before the selection: %d adds, selects %v, receipt %+v, %v", a.f.adds.Load(), a.selects(), r, err)
 	}
 }

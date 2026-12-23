@@ -5,7 +5,6 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
-	"path"
 	"slices"
 	"strings"
 	"time"
@@ -13,7 +12,6 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/debrid"
 	"github.com/braedonsaunders/ether/internal/keep"
-	"github.com/braedonsaunders/ether/internal/releaseparse"
 	"github.com/braedonsaunders/ether/internal/vault"
 )
 
@@ -26,10 +24,6 @@ func choose(t *core.Title, r core.Release, files []debrid.KeepFile) (debrid.File
 	if r.Target != nil {
 		target = *r.Target
 	}
-	if t.Type == core.TypeEpisode && target.Episode == 0 {
-		target.Season, target.Episode = t.Season, t.Episode
-		target.AbsoluteEpisode = t.AbsoluteEpisode
-	}
 	seen := map[string]bool{}
 	for _, f := range files {
 		if f.Path == "" || strings.Contains(f.Path, "://") || seen[f.Path] {
@@ -41,41 +35,12 @@ func choose(t *core.Title, r core.Release, files []debrid.KeepFile) (debrid.File
 			selection.Paths = append(selection.Paths, f.Path)
 		}
 	}
-	chosen, err := debrid.ChooseKeepFile(list, &target)
-	if err != nil || chosen.Size <= 0 || !selection.Covers(chosen.Path) {
+	// Keep's one file rule, the one a kept Play checks the binding by.
+	chosen, err := debrid.KeepChoose(list, target, r, t)
+	if err != nil || !selection.Covers(chosen.Path) {
 		return chosen, selection, false
 	}
-	// A ranked target identifies the requested season, not the season
-	// of an unqualified E02 inside a multi-season pack.
-	if t.Type == core.TypeEpisode && t.Season > 0 {
-		normalized := strings.ReplaceAll(chosen.Path, "\\", "/")
-		info := releaseparse.Parse(path.Base(normalized))
-		if len(info.Episodes) > 0 && len(info.Seasons) == 0 {
-			seasons := releaseparse.FolderSeasons(normalized)
-			if len(seasons) == 0 {
-				seasons = r.Info.Seasons
-			}
-			if len(seasons) == 0 {
-				seasons = releaseparse.Parse(r.Name).Seasons
-			}
-			if len(seasons) != 1 || seasons[0] != target.Season {
-				return chosen, selection, false
-			}
-		}
-	}
-	// A second independently resolvable copy is ambiguous. Keep all the
-	// other files together so the chooser retains pack context.
-	if t.Type == core.TypeEpisode && target.ExactFile == "" && target.FileIndex == nil && target.FileSelector == nil {
-		rest := slices.DeleteFunc(list, func(f debrid.File) bool { return f.Path == chosen.Path })
-		if _, err := debrid.ChooseKeepFile(rest, &target); err == nil {
-			return chosen, selection, false
-		}
-	}
 	return chosen, selection, true
-}
-
-func covers(rec *vault.Record, key vault.Key, b keep.Binding) bool {
-	return rec != nil && rec.Kind == vault.KindTorrent && rec.Torrent != nil && vault.TorrentKey(rec.Torrent.InfoHash) == key && slices.ContainsFunc(rec.Torrent.Files, func(f vault.TorrentFile) bool { return f.Path == b.FilePath && f.Size == b.FileSize })
 }
 
 // A missing payload is recoverable from the item itself. Preserve richer
@@ -97,7 +62,11 @@ func (p *pass) descriptor(ctx context.Context, r core.Release, files []debrid.Ke
 	}
 	private := r.Private || err == nil && entry.Private || core.PrivateHashSeen(r.InfoHash)
 	old, err := p.Vault.Get(ctx, key)
-	if err == nil && covers(old, key, b) && (!private || entry.Private) {
+	// A pick of the copy the title is bound to (pass.bound) keeps the
+	// record as it is when it covers the file: a privacy-only rewrite
+	// would change the record under the published binding before the pick
+	// publishes. The pick itself stays private.
+	if err == nil && b.CoveredBy(old, key) && (!private || entry.Private || p.bound != "" && string(key) == p.bound) {
 		return key, private, nil
 	}
 	if err != nil && !errors.Is(err, vault.ErrNotFound) && !errors.Is(err, vault.ErrPayloadMissing) {
@@ -136,7 +105,7 @@ func (p *pass) descriptor(ctx context.Context, r core.Release, files []debrid.Ke
 		return "", false, err
 	}
 	rec, err := p.Vault.Get(ctx, key)
-	if err != nil || stored != key || !covers(rec, key, b) {
+	if err != nil || stored != key || !b.CoveredBy(rec, key) {
 		return "", false, vault.ErrPayloadMissing
 	}
 	return key, private, nil

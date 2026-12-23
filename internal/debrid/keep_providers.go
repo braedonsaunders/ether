@@ -9,48 +9,29 @@ import (
 	"math/big"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 )
 
 // keepDLRow is one Debrid-Link seedbox row as Keep reads it (Play's
-// dlTorrent is unchanged), decoded one row at a time: a row that does not
-// decode keeps no identity, and its siblings and the page are kept. Status
-// and progress are kept as written and judged by keepDLState, so an odd
-// value there leaves the row Unknown with its identity. Fields Keep does
-// not use (the name, a file's progress) are not decoded.
+// dlTorrent is unchanged). Status and progress are kept as written and
+// judged by keepDLState, so an odd value there leaves the row Unknown with
+// its identity. Display fields are optional.
 type keepDLRow struct {
+	displayFields
 	ID              string          `json:"id"`
 	HashString      string          `json:"hashString"`
 	Status          json.RawMessage `json:"status"`
 	DownloadPercent json.RawMessage `json:"downloadPercent"`
 	SrvMaint        bool            `json:"srvMaint"`
 	IsZip           bool            `json:"isZip"`
-	Files           []keepDLFile    `json:"files"`
+	Files           json.RawMessage `json:"files"` // read by keepRows as keepDLFile
 }
 
-type keepDLFile struct {
-	ID          string `json:"id"`
-	Name        string `json:"name"`
-	Size        int64  `json:"size"`
-	DownloadURL string `json:"downloadUrl"`
-}
+func keepCloudNamed(r *keepCloudRow) bool { return r.RequestID != "" && r.OriginalLink != "" }
 
-// keepDLRows decodes a Debrid-Link list answer row by row; false when the
-// answer is not a list.
-func keepDLRows(data []byte) ([]keepDLRow, bool) {
-	var raw []json.RawMessage
-	if json.Unmarshal(data, &raw) != nil || raw == nil {
-		return nil, false
-	}
-	rows := make([]keepDLRow, len(raw))
-	for i, r := range raw {
-		if json.Unmarshal(r, &rows[i]) != nil {
-			rows[i] = keepDLRow{} // no identity: the walk counts it unreadable
-		}
-	}
-	return rows, true
-}
+func keepDLNamed(r *keepDLRow) bool { return r.ID != "" && r.HashString != "" }
 
 // keepDLState is Debrid-Link's state rule. A server in maintenance, or a
 // status that is negative or not an integer, is Unknown (no failure is
@@ -127,36 +108,141 @@ func keepJSONAbsent(raw json.RawMessage) bool {
 }
 
 // keepTorrent is Debrid-Link's detail read for Keep: Play's torrent (the
-// same request, errors and gone answer), decoded row by row as the listing
-// is, so a row the listing can call finished is not lost to a progress
-// written as 100.0 or a field Keep does not read.
-func (p *debridLink) keepTorrent(ctx context.Context, id string) (*keepDLRow, error) {
-	data, err := p.do(ctx, apiRequest{method: http.MethodGet, path: "/seedbox/list", query: url.Values{"ids": {id}}})
+// same request, errors and gone answer), read as the listing is, so a row
+// the listing can call finished is not lost to a progress written as 100.0
+// or a field Keep does not read.
+func (p *debridLink) keepTorrent(ctx context.Context, id string) (*keepListed[keepDLRow], error) {
+	data, err := p.do(ctx, apiRequest{method: http.MethodGet, path: "/seedbox/list", query: url.Values{"ids": {id}}, strict: true})
 	if err != nil {
 		return nil, err
 	}
-	var raw []json.RawMessage
-	unread := json.Unmarshal(data, &raw) != nil
-	for _, r := range raw {
-		var row keepDLRow
-		if json.Unmarshal(r, &row) != nil {
-			unread = true // perhaps the row asked for
-			continue
-		}
-		if row.ID == id {
-			return &row, nil
+	// Every row is read before one is taken: a row that cannot be read may
+	// be the one asked for, and two rows for its id do not agree on it.
+	rows, err := keepListedRows(data, keepDLNamed)
+	twice := false
+	var found *keepListed[keepDLRow]
+	for i := range rows {
+		if rows[i].Row.ID == id {
+			twice = twice || found != nil
+			found = &rows[i]
 		}
 	}
-	if unread {
+	switch {
+	case err != nil || twice:
 		return nil, errors.New("debrid-link: unexpected torrent list")
+	case found == nil:
+		return nil, fmt.Errorf("debrid-link: torrent %s not listed: %w", id, ErrGone)
 	}
-	return nil, fmt.Errorf("debrid-link: torrent %s not listed: %w", id, ErrGone)
+	return found, nil
+}
+
+// keepRDInfo is a Real-Debrid torrent as Keep reads it.
+type keepRDInfo struct {
+	rdListItem
+	Files json.RawMessage `json:"files"`
+	Links json.RawMessage `json:"links"`
+}
+
+// keepInfo reads torrent id for Keep: Play's readInfo asks the same.
+func (p *realDebrid) keepInfo(ctx context.Context, id string, reply *apiReply) (*keepListed[keepRDInfo], error) {
+	var body json.RawMessage
+	if err := p.send(ctx, apiRequest{method: http.MethodGet, path: "/torrents/info/" + url.PathEscape(id), reply: reply, strict: true}, &body); err != nil {
+		return nil, err
+	}
+	return keepOne(body, func(r *keepRDInfo) bool { return r.ID != "" && r.ID == id && r.Hash != "" })
+}
+
+// keepJob reads job id for Keep: Play's readJob asks the same.
+func (p *torrin) keepJob(ctx context.Context, id string, reply *apiReply) (*keepListed[torrinJob], error) {
+	path := torrinJobPath(id)
+	if path == "" {
+		return nil, errKeepLookupID
+	}
+	var body json.RawMessage
+	if _, err := p.do(ctx, apiRequest{method: http.MethodGet, path: path, reply: reply, strict: true}, &body); err != nil {
+		return nil, err
+	}
+	return keepOne(body, func(j *torrinJob) bool { return j.ID == id })
+}
+
+// keepADUpload reads the magnets of an upload's answer: the whole array, each
+// with its id or AllDebrid's refusal.
+func keepADUpload(data json.RawMessage) ([]adMagnet, error) {
+	var wrap struct {
+		Magnets json.RawMessage `json:"magnets"`
+		Files   json.RawMessage `json:"files"` // of a torrent file
+	}
+	if json.Unmarshal(data, &wrap) != nil {
+		return nil, ErrListIncomplete
+	}
+	raw := wrap.Magnets
+	if keepJSONAbsent(raw) {
+		raw = wrap.Files
+	}
+	if bytes.HasPrefix(raw, []byte("{")) {
+		raw = slices.Concat([]byte("["), raw, []byte("]"))
+	}
+	return keepRows(raw, func(m *adMagnet) bool { return m.Error != nil || reKeepNumericID.MatchString(m.ID.String()) })
+}
+
+// keepMagnet reads magnet id for Keep: exactly one row, and that magnet's.
+// Play's status takes the first row of any answer.
+func (p *allDebrid) keepMagnet(ctx context.Context, id string, reply *apiReply) (*keepListed[adListed], error) {
+	data, err := p.do(ctx, apiRequest{method: http.MethodGet, path: "/v4.1/magnet/status", query: url.Values{"id": {id}}, reply: reply, strict: true})
+	if err != nil {
+		return nil, err
+	}
+	rows, _, err := keepADRows(data)
+	if err != nil || len(rows) != 1 || rows[0].Row.ID.String() != id {
+		return nil, errKeepLookupAnswer
+	}
+	return &rows[0], nil
+}
+
+// keepMagnetFiles is magnetFiles (the same request and item check) for
+// Keep: every file node, one without a link too (its id and link empty). A
+// node it cannot read, or one nested past magnetFiles' depth, refuses the
+// list.
+func (p *allDebrid) keepMagnetFiles(ctx context.Context, id, expectedHash string, reply *apiReply) ([]File, error) {
+	data, err := p.do(ctx, apiRequest{method: http.MethodPost, path: "/v4/magnet/files", form: url.Values{"id[]": {id}}, reply: reply, strict: true})
+	if err != nil {
+		return nil, err
+	}
+	var wrap struct {
+		Magnets json.RawMessage `json:"magnets"`
+	}
+	type item struct {
+		ID    json.Number     `json:"id"`
+		Hash  json.RawMessage `json:"hash"`
+		Files json.RawMessage `json:"files"`
+	}
+	if json.Unmarshal(data, &wrap) != nil {
+		return nil, ErrListIncomplete
+	}
+	items, err := keepRows(wrap.Magnets, func(m *item) bool { return m.ID != "" })
+	if err != nil || len(items) != 1 {
+		return nil, ErrListIncomplete
+	}
+	m := items[0]
+	var hash string
+	if m.ID.String() != id || !keepJSONAbsent(m.Hash) && (json.Unmarshal(m.Hash, &hash) != nil || !strings.EqualFold(hash, expectedHash)) {
+		return nil, ErrListIncomplete
+	}
+	return keepADFiles(nil, "", m.Files, 0)
 }
 
 // keepStatus accepts flat and nested status responses for the requested Offcloud item.
-func (p *offcloud) keepStatus(ctx context.Context, id string) (string, error) {
-	data, err := p.do(ctx, apiRequest{method: http.MethodPost, path: "/cloud/status"}, map[string]string{"requestId": id})
+func (p *offcloud) keepStatus(ctx context.Context, id string, reply *apiReply) (string, error) {
+	data, err := p.do(ctx, apiRequest{method: http.MethodPost, path: "/cloud/status", reply: reply, strict: true}, map[string]string{"requestId": id})
 	if err != nil {
+		var named struct {
+			RequestID json.RawMessage `json:"requestId"`
+		}
+		var of string
+		if reply != nil && json.Unmarshal(reply.body, &named) == nil && !keepJSONAbsent(named.RequestID) &&
+			(json.Unmarshal(named.RequestID, &of) != nil || of != id) {
+			return "", fmt.Errorf("%w (%v)", errKeepLookupAnswer, err) // about another request
+		}
 		return "", err
 	}
 	var wrap struct {
