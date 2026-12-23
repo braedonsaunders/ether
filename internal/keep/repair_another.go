@@ -60,6 +60,33 @@ func (s *Store) seasonsOf(ctx context.Context, keeps []int64) (map[int64]seasonK
 	return out, nil
 }
 
+// seasonFirst are the titles among those of seasons that their season sees to, and no
+// job of their own. A season gets torrents alone, by one search for all it misses. So
+// where some account takes them it goes first, and the title's own job, which may
+// take an NZB, follows once the season has searched for it since the loss and has
+// nothing more to do for now. Without Usenet there is only the season, and where
+// there is nothing but Usenet only the title's own job.
+func (s *Store) seasonFirst(ctx context.Context, seasons map[int64]seasonKey, titles map[int64]*lostTitle, takes, usenet bool) (map[int64]bool, error) {
+	out := map[int64]bool{}
+	for id := range seasons {
+		out[id] = takes || !usenet
+	}
+	if !takes || !usenet || len(seasons) == 0 {
+		return out, nil
+	}
+	return out, inChunks(slices.Sorted(maps.Keys(seasons)), func(in string, args []any) error {
+		// goOn has the counts begin anew when a title goes on.
+		searched, err := s.readIDs(ctx, `SELECT c.keep_id FROM keep_season_candidates c JOIN keep_seasons q ON q.show_key=c.show_key AND q.season=c.season WHERE c.searches>0
+ AND q.waits IN ('`+SeasonWaitsDue+`','`+SeasonWaitsRelease+`','`+SeasonWaitsNoSource+`','`+SeasonWaitsSends+`','`+SeasonWaitsAccount+`','`+SeasonWaitsPin+`') AND c.keep_id`+in, args...)
+		for _, id := range searched {
+			if t := titles[id]; t != nil && t.loss.why == lossAnother {
+				out[id] = false
+			}
+		}
+		return err
+	})
+}
+
 // lockSeasonsOf locks the rows of seasons in keep_seasons, one after the other in the
 // order of their key, and makes those that are missing: a season that had all its
 // copies when its show was kept can have none.

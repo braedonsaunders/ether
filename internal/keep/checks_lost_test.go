@@ -203,8 +203,50 @@ func TestNZBLostOften(t *testing.T) {
 	}
 }
 
-// Where there is Usenet, a lost episode has a job of its own first. While that
-// rests its season's turn may get it a torrent, and never both at a time.
+// With debrid and Usenet one search is made for all that a season lost. What it does
+// not bring has a job of its own then, which may take an NZB.
+func TestSeasonThenItsOwnJob(t *testing.T) {
+	h := newHousehold(t)
+	nameTables(t, h.db)
+	h.packLost(6, 1)
+	h.files = func(release string, e core.ListedEpisode) bool {
+		return release == "q" && e.Episode < 6 || e.Episode == 1
+	}
+	h.offers = func(core.ListedEpisode) string { return "q:2*" }
+	h.s.IndexList(func() ListAccounts {
+		return ListAccounts{Configured: map[string]string{"rd": "cred", UsenetProvider: "set"}}
+	})
+	searches, sent := len(h.searches), len(h.sent)
+	repairs(t, h.s, h.db)
+	if got := losses(t, h.s); strings.Count(got, "gone another") != 5 {
+		t.Fatal(got)
+	}
+	h.clock.db = h.clock.db.Add(time.Hour)
+	h.clock.t = h.clock.db
+	repairs(t, h.s, h.db)
+	if got := losses(t, h.s); strings.Count(got, "gone another") != 5 {
+		t.Fatal("before the season has searched:", got)
+	}
+	h.work()
+	if got := h.sent[sent:]; len(h.searches) != searches+1 || !slices.Equal(got, []string{"q"}) {
+		t.Fatalf("%d searches, sent %v, waits for %q", len(h.searches)-searches, got, h.waits(1, 1))
+	}
+	h.clock.db = h.clock.db.Add(time.Hour)
+	h.clock.t = h.clock.db
+	repairs(t, h.s, h.db)
+	if got := losses(t, h.s); strings.Count(got, "ended:") != 4 || strings.Count(got, "work") != 1 {
+		t.Fatalf("%s, the season waits for %q", got, h.waits(1, 1))
+	}
+	if j := atWork(t, h.s, h.of(1, 1, 6).ID); j.Kind != JobPutBack || j.ResumeRelease != "" {
+		t.Fatalf("%+v", j)
+	}
+	if h.work(); len(h.sent) != sent+1 || len(h.searches) != searches+1 {
+		t.Fatal("the season works beside it")
+	}
+}
+
+// Where there is nothing but Usenet, a lost episode has a job of its own at once.
+// While that rests its season's turn may get it a torrent, and never both at a time.
 func TestSeasonAfterItsOwnJob(t *testing.T) {
 	h := newHousehold(t)
 	ctx := t.Context()

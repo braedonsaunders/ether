@@ -304,9 +304,9 @@ stays if it is there. It is then
 `not-held/looking-another`, or says what its own job waits for, and `waits` is
 `another`, with `nextAt` when that job goes on or the loss is looked at again. A job
 that made its ten adds in vain is followed by the next a week later; until then the
-title warns `nothing-added`. For the episodes of a show the season gets the release; with
-Usenet providers each has its own job first, and the season's turn comes while that
-job rests. `waits` says why nothing begins now. It has its time: `its-turn` (ten
+title warns `nothing-added`. For the episodes of a show the season gets the release. Where
+there are Usenet providers too, an episode that the season's search did not bring has a
+job of its own then, and at once where no account takes adds. `waits` says why nothing begins now. It has its time: `its-turn` (ten
 releases in six hours for one account, or for all Usenet providers together), `once-a-day` (it had its try for the day)
 or `account-wait` (the account has no room, cannot be read or named a time). `frozen`
 (the account, see `frozen` above) and `adds-off` (it takes no adds) have the time of

@@ -90,9 +90,10 @@ type lossFacts struct {
 	takes  bool // some account in use takes adds, or Usenet can have it
 	others bool // one besides that which lost it, and it has room
 	// another: it has gone on already. season: the season gets it a release, not a
-	// job of its own; tried is when the last of those since the loss used up its adds.
-	another, season bool
-	tried           time.Time
+	// job of its own (seasonFirst), which follows if ownNext; tried is when the last of
+	// those since the loss used up its adds.
+	another, season, ownNext bool
+	tried                    time.Time
 }
 
 // lossNext is what follows for an open loss: it ends, waits for work under way,
@@ -103,6 +104,14 @@ type lossNext struct {
 	end, wait, turn, another bool
 	until                    time.Time
 	why                      string
+}
+
+// seasonRest is when a loss is looked at again that the season sees to.
+func (f lossFacts) seasonRest() time.Duration {
+	if f.ownNext {
+		return time.Hour
+	}
+	return lossRest
 }
 
 // next is the one rule for that.
@@ -163,7 +172,7 @@ func (f lossFacts) next(now time.Time) lossNext {
 	case cannot == lossFrozen && stays: // what it says of its copies is not believed either
 		return waits(again, lossFrozen)
 	case f.another && !f.exact && f.season:
-		return rest(lossAnother)
+		return lossNext{until: now.Add(f.seasonRest()), why: lossAnother}
 	case f.another && !f.exact:
 		return goesOn(lossAnother, tomorrow)
 	case f.posting && f.times >= RepeatedLosses && f.patience.After(now):
@@ -1138,26 +1147,28 @@ func (s *Store) repairTorrent(ctx context.Context, lost LostTorrent) (bool, erro
 	if err != nil {
 		return false, err
 	}
-	// A season gets torrents alone. Where there is Usenet, an episode has a job of its
-	// own first, and its season's turn takes it while that one rests.
 	usenet := accounts.Configured[UsenetProvider] != ""
+	for id, t := range titles {
+		if t.repinned {
+			delete(seasons, id) // a season's search is not for that release
+		}
+	}
+	first, err := s.seasonFirst(ctx, seasons, titles, takes, usenet)
+	if err != nil {
+		return false, err
+	}
 	dead, err := s.deadUntil(ctx, lost.Account, h.ContentKey, now)
 	if err != nil {
 		return false, err
 	}
-	next := map[int64]lossNext{}
+	next, facts := map[int64]lossNext{}, map[int64]lossFacts{}
 	var ready []lossLead
 	for _, id := range slices.Sorted(maps.Keys(titles)) {
 		t := titles[id]
-		if t.repinned {
-			delete(seasons, id) // a season's search is not for that release
-		}
-		_, ofSeason := seasons[id]
-		ofSeason = ofSeason && !usenet
 		f := lossFacts{posting: t.loss.cause == lossArticles, bar: t.bar, never: t.never, cannot: t.cannot, working: working[id] || puttingBack, addOpen: adding || open[id], patience: t.patience(), times: t.loss.times, record: record, free: free, room: full[accounts.Configured[t.provider]], unfit: t.loss.why == lossUnfit,
 			proves: s.changes.repairs.Proves == nil || s.changes.repairs.Proves(t.provider), partly: t.partly, dead: dead,
-			exact: t.exact(), takes: takes || usenet, others: others || usenet, another: t.loss.why == lossAnother, season: ofSeason, tried: t.tried}
-		next[id] = f.next(now)
+			exact: t.exact(), takes: takes || usenet, others: others || usenet, another: t.loss.why == lossAnother, season: first[id], ownNext: usenet, tried: t.tried}
+		next[id], facts[id] = f.next(now), f
 		if next[id] == (lossNext{}) {
 			ready = append(ready, lossLead{keep: id, unfit: f.unfit, exact: t.exact(), listed: t.listed, at: t.loss.at, id: t.loss.id})
 		}
@@ -1185,7 +1196,7 @@ func (s *Store) repairTorrent(ctx context.Context, lost LostTorrent) (bool, erro
 			n = lossNext{wait: true} // one way at a time: its torrent is put back first
 		}
 		_, inSeason := seasons[id]
-		ofSeason := inSeason && !usenet
+		ofSeason := first[id]
 		var due, ended any
 		switch {
 		case n.end:
@@ -1196,7 +1207,7 @@ func (s *Store) repairTorrent(ctx context.Context, lost LostTorrent) (bool, erro
 			}
 			switch {
 			case ofSeason:
-				due = ms(now.Add(lossRest))
+				due = ms(now.Add(facts[id].seasonRest()))
 			case !n.until.IsZero():
 				due = ms(n.until)
 			default:
@@ -1212,7 +1223,7 @@ func (s *Store) repairTorrent(ctx context.Context, lost LostTorrent) (bool, erro
 		default:
 			n.why = l.why // what it said goes on while it is tried
 		}
-		if ofSeason && (n.another || n.why == lossAnother && due != nil && l.due == -1) || inSeason && usenet && n.another && due != nil {
+		if ofSeason && (n.another || n.why == lossAnother && due != nil && l.due == -1) || inSeason && !ofSeason && n.another && due != nil {
 			asks = append(asks, id)
 		}
 		why := n.why
