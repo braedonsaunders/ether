@@ -196,7 +196,7 @@ func TestDueAtBackfill(t *testing.T) {
 		episodeJob(t, s, 7, i+1, j)
 	}
 	for _, q := range []string{
-		`DROP INDEX keep_jobs_due_at`, `DROP INDEX keep_jobs_lease`, `DROP INDEX keep_jobs_owner`, `DROP INDEX keep_jobs_parked`,
+		`DROP INDEX keep_jobs_due_at`, `DROP INDEX keep_jobs_rank`, `DROP INDEX keep_jobs_lease`, `DROP INDEX keep_jobs_owner`, `DROP INDEX keep_jobs_parked`,
 		`ALTER TABLE keep_jobs DROP COLUMN due_at`, `ALTER TABLE keep_jobs DROP COLUMN park`,
 		`CREATE INDEX keep_jobs_due ON keep_jobs(status,retry_at,wait_until,id) WHERE status IN ('queued','waiting')`,
 		`DELETE FROM schema_migrations WHERE component='keep' AND version=3`,
@@ -625,8 +625,9 @@ func testDuePlans(t *testing.T, backlog bool) {
 	must(db.ExecContext(ctx, "ANALYZE keep_dispatches"))
 	order := " ORDER BY id" + store.ForUpdate(store.DialectOf(db))
 	plans := []planRow{
-		{"due page, first", "keep_jobs_due_at", dueFirstSQL + limit(64), []any{1 << 40}},
+		{"due page, first", "keep_jobs_due_at", dueFirstSQL("") + limit(64), []any{1 << 40}},
 		{"due jobs", "keep_jobs_due_at", dueJobsSQL + limit(64), nil},
+		{"due page of a rank, first", "keep_jobs_rank", dueFirstSQL(rankPeople) + limit(64), []any{1 << 40}},
 		{"wait providers", "keep_jobs_wait_account", nextWaitingProvider, []any{""}},
 		{"reset account", "keep_jobs_wait_account", resetWaitsSQL, []any{nowMS, "p", "user"}},
 		{"who waits for an account", "keep_jobs_wait_account", waitForAccountSQL + order, nil},
@@ -663,10 +664,13 @@ func testDuePlans(t *testing.T, backlog bool) {
 		{"wake locked", "PRIMARY KEY|keep_jobs_pkey", wakeAddsOffSQL + " IN (?,?)", []any{nowMS, parked[1].ID, parked[2].ID}},
 	}
 	if pg {
-		plans = append(plans, planRow{"due page, next", "keep_jobs_due_at", dueNextSQL + limit(64), []any{0, 5, 1 << 40}})
+		plans = append(plans, planRow{"due page, next", "keep_jobs_due_at", dueNextSQL("") + limit(64), []any{0, 5, 1 << 40}},
+			planRow{"due page of a rank, next", "keep_jobs_rank", dueNextSQL(rankLists) + limit(64), []any{0, 5, 1 << 40}})
 	} else {
-		plans = append(plans, planRow{"due page, same deadline", "keep_jobs_due_at", dueSameSQL + limit(64), []any{0, 5, 1 << 40}},
-			planRow{"due page, later deadlines", "keep_jobs_due_at", dueLaterSQL + limit(64), []any{0, 1 << 40}})
+		plans = append(plans, planRow{"due page, same deadline", "keep_jobs_due_at", dueSameSQL("") + limit(64), []any{0, 5, 1 << 40}},
+			planRow{"due page, later deadlines", "keep_jobs_due_at", dueLaterSQL("") + limit(64), []any{0, 1 << 40}},
+			planRow{"due page of a rank, same deadline", "keep_jobs_rank", dueSameSQL(rankLists) + limit(64), []any{0, 5, 1 << 40}},
+			planRow{"due page of a rank, later deadlines", "keep_jobs_rank", dueLaterSQL(rankLists) + limit(64), []any{0, 1 << 40}})
 	}
 	for _, q := range plans {
 		plans := map[string]string{"custom": explain(t, db, q.query, q.args)}

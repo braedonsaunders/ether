@@ -66,6 +66,12 @@ type Keep struct {
 	story Story // the episode a Keep press is for
 }
 
+const (
+	ReasonOwner   = "owner"   // a person; the source is their ID
+	ReasonList    = "list"    // a list; the source is its ID (keep_lists)
+	ReasonRequest = "request" // somebody asked and it was approved; the source is who asked
+)
+
 // Reason is why a title is kept.
 type Reason struct {
 	Reason string // e.g. "owner"
@@ -636,6 +642,7 @@ func (s *Store) add(ctx context.Context, k Keep, r Reason, batch string) (Keep, 
 	now := ms(s.now())
 	var out Keep
 	err = s.tx(ctx, func(tx *sql.Tx) error {
+		first := false // it gets its first job
 		got, err := scanKeep(tx.QueryRowContext(ctx, `INSERT INTO keep_titles(title_key,scope,slot,profile,monitor,target_providers,revision,created_at,updated_at)
 VALUES(?,?,?,?,?,?,1,?,?) ON CONFLICT(title_key,scope,slot) DO UPDATE SET slot=excluded.slot RETURNING `+keepColumns,
 			int64(k.TitleKey), k.Scope, k.Slot, k.Profile, monitor, targets, now, now))
@@ -667,18 +674,19 @@ VALUES(?,?,?,?,?,?,1,?,?) ON CONFLICT(title_key,scope,slot) DO UPDATE SET slot=e
 					return err
 				}
 			}
-			if n > 0 && batch != "" {
-				// The press is one change: its notification is sent once, below.
-				in := s.WithTx(tx)
-				in.quiet = true
-				if _, err := in.AddJob(ctx, Job{KeepID: got.ID, Kind: JobAdd, Batch: batch}); err != nil {
-					return err
-				}
-			}
+			first = n > 0 && batch != ""
 		}
 		out = got
 		if _, err := s.insertReason(ctx, tx, got, r, now, batch); err != nil {
 			return err
+		}
+		if first {
+			// The press is one change: its notification is sent once, below.
+			in := s.WithTx(tx)
+			in.quiet = true
+			if _, err := in.AddJob(ctx, Job{KeepID: got.ID, Kind: JobAdd, Batch: batch}); err != nil {
+				return err
+			}
 		}
 		if err := s.evidence(ctx, tx, EvidenceKeep(got.ID)); err != nil {
 			return err
@@ -736,8 +744,8 @@ func (s *Store) keptAs(ctx context.Context, k Keep, now Story) error {
 }
 
 // insertReason adds r. taken: r is a person's and only the show kept the title
-// before, or the season has a job for it (takeUp, with batch), which is a change
-// to notify of.
+// before, or the season has a job for it (takeUp, with batch), or only lists did
+// and it has a job (rerank), which is a change to notify of.
 func (s *Store) insertReason(ctx context.Context, tx *sql.Tx, k Keep, r Reason, now int64, batch string) (taken bool, err error) {
 	st := s.WithTx(tx)
 	if r.Reason != ReasonMonitor {
@@ -750,6 +758,10 @@ func (s *Store) insertReason(ctx context.Context, tx *sql.Tx, k Keep, r Reason, 
 		return false, err
 	}
 	st.tellList()
+	up, err := st.rerankKeep(ctx, k.ID, k.Scope)
+	if err != nil {
+		return false, err
+	}
 	if r.Reason != ReasonMonitor {
 		// Of what its show does not repair by itself a person has it repaired.
 		if err := st.lookAgain(ctx, k.ID); err != nil {
@@ -763,11 +775,11 @@ func (s *Store) insertReason(ctx context.Context, tx *sql.Tx, k Keep, r Reason, 
 		// Somebody else keeps it already, so nothing more is started for this
 		// person, but what the season does for it is not the season's any more.
 		if batch == "" {
-			return false, nil
+			return up, nil
 		}
 		j, err := activeJob(ctx, tx, k.ID, k.TitleKey)
 		if errors.Is(err, ErrNotFound) || err == nil && j.Kind != JobSeason {
-			return false, nil
+			return up, nil
 		}
 		if err != nil {
 			return false, err
@@ -783,7 +795,7 @@ func (k Keep) covers(title core.RatingKey) bool {
 }
 
 func validReason(reason string) bool {
-	return reason == "owner" || reason == "list" || reason == ReasonMonitor || reason == "request"
+	return reason == ReasonOwner || reason == ReasonList || reason == ReasonMonitor || reason == ReasonRequest
 }
 
 // RemoveReason drops the keep with its last reason. Only its former
@@ -834,6 +846,9 @@ func (s *Store) removeReason(ctx context.Context, id int64, r Reason) (removed, 
 		if reasons > 0 {
 			st := s.WithTx(tx)
 			st.tellList()
+			if _, err := st.rerankKeep(ctx, id, scope); err != nil {
+				return err
+			}
 			if err := st.recordStopped(ctx, []int64{id}, r, false); err != nil || r.Reason == ReasonMonitor {
 				return err
 			}

@@ -129,8 +129,10 @@ type event struct {
 	// settlement closed ended for (keep.Settled.EndedBy).
 	adding  bool
 	endedBy string
-	unsent  bool // a settlement of an add of which nothing was sent
-	full    bool // a settlement after which the title waits for an account with room
+	// Only lists want the title: finding no release makes it wait longer.
+	listOnly bool
+	unsent   bool // a settlement of an add of which nothing was sent
+	full     bool // a settlement after which the title waits for an account with room
 }
 
 // transition returns the replacement for this same job, or false if the
@@ -236,7 +238,7 @@ func Continuation(r Result) func(keep.Job, keep.Settled, time.Time) (keep.Job, e
 				until = now
 			}
 		}
-		next, ok := transition(j, event{action: settle, node: j.OwnerNode, now: now, current: s.Current, result: r, endedBy: s.EndedBy,
+		next, ok := transition(j, event{action: settle, node: j.OwnerNode, now: now, current: s.Current, result: r, endedBy: s.EndedBy, listOnly: s.ListOnly,
 			unsent: s.Decision.Action == keep.DispatchRelease, full: full || r.Anew, adding: s.Decision.Action != keep.DispatchBind && s.Decision.Action != keep.DispatchClose && s.Decision.Action != keep.DispatchRelease})
 		if !ok {
 			return keep.Job{}, keep.ErrStale
@@ -290,11 +292,14 @@ func resolve(j keep.Job, e event) keep.Job {
 		}
 		j.ResumeRelease = keep.KeepAnswer(record, j.ResumeRelease)
 	}
-	wasDownloading := j.Outcome == keep.JobDownloading
+	wasDownloading, foundNone := j.Outcome == keep.JobDownloading, j.Outcome == keep.JobNoRelease
 	prior := j.Reason
 	j.Status, j.Outcome, j.Reason = keep.JobParked, keep.JobWaiting, ""
 	j.RetryAt, j.WaitUntil = time.Time{}, time.Time{}
 	since := j.WaitingSince
+	if foundNone != (r.Verdict == NoRelease) {
+		since = time.Time{} // it was counted from another kind of wait
+	}
 	j.WaitingSince = time.Time{}
 	switch r.Verdict {
 	case Matched, Unreleased, Unverified, AwaitingAdd, NoRelease, AddsOff, Picked, Downloading, Exhausted:
@@ -327,7 +332,15 @@ func resolve(j keep.Job, e event) keep.Job {
 		if r.Verdict == AddsOff {
 			j.Outcome = keep.JobAddsOff
 		}
-		j.WaitUntil = e.now.Add(6 * time.Hour)
+		wait := 6 * time.Hour
+		if r.Verdict == NoRelease && e.listOnly {
+			if since.IsZero() {
+				since = e.now
+			}
+			j.WaitingSince = since
+			wait = keep.NoReleaseWait(true, since, e.now)
+		}
+		j.WaitUntil = e.now.Add(wait)
 	case AwaitingAdd, Picked:
 		j.Reason = keep.ReasonAwaitingAdd
 		if r.Verdict == Picked {

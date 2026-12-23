@@ -142,7 +142,8 @@ func (s *Store) keepShowAs(ctx context.Context, k Keep, want ShowPolicy, r Reaso
 		if err != nil {
 			return err
 		}
-		if _, err := s.insertReason(ctx, tx, out, r, now, ""); err != nil {
+		moved, err := s.insertReason(ctx, tx, out, r, now, "")
+		if err != nil {
 			return err
 		}
 		if mine, there := wishes[r]; there {
@@ -168,7 +169,17 @@ func (s *Store) keepShowAs(ctx context.Context, k Keep, want ShowPolicy, r Reaso
 				return err
 			}
 		}
-		if woken, err = st.changeShow(ctx, sh, next, profile, r, wished); err != nil || !woken {
+		if woken, err = st.changeShow(ctx, sh, next, profile, r, wished); err != nil {
+			return err
+		}
+		switch {
+		case woken:
+		case moved:
+			woken, err = true, s.notify(ctx, tx)
+		default:
+			return nil
+		}
+		if err != nil {
 			return err
 		}
 		out, err = st.Get(ctx, out.ID)

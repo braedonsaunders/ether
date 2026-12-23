@@ -701,6 +701,15 @@ func (s *Store) keepForShow(ctx context.Context, sh showRow, episodes []memberRo
 	if err := s.recordNow(ctx, events...); err != nil {
 		return false, err
 	}
+	if len(there) > 0 { // those made now have no job
+		ids := make([]int64, len(all))
+		for i, k := range all {
+			ids[i] = k.id
+		}
+		if _, err := s.rerank(ctx, `keep_id IN (`+marks(len(ids))+`)`, anys(ids)...); err != nil {
+			return false, err
+		}
+	}
 	if len(evidence) == 0 {
 		return true, nil // an empty keep makes nothing Ready
 	}
@@ -736,6 +745,13 @@ func (s *Store) letGo(ctx context.Context, sh showRow, ids []int64, unheld bool)
 	}
 	s.tellList() // also of one that ends: its warning goes with it
 	if len(stay) > 0 {
+		// Of all of them at once, in ID order, before the two parts change theirs.
+		if _, err := s.lockIDs(ctx, `SELECT id FROM keep_jobs WHERE keep_id`+in, anys(ids)...); err != nil {
+			return err
+		}
+		if _, err := s.rerank(ctx, `keep_id IN (`+marks(len(stay))+`)`, anys(stay)...); err != nil {
+			return err
+		}
 		if err := s.recordStopped(ctx, stay, r, false); err != nil {
 			return err
 		}

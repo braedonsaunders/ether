@@ -1031,7 +1031,14 @@ func (w worker) advance(ctx context.Context, j keep.Job, a action, r Result) (ke
 				return keep.Job{}, err
 			}
 		}
-		next, ok := transition(current, event{action: a, node: w.node, now: now, current: valid, result: r, jitter: rand.Float64(), adding: adding})
+		lists := false
+		if a == finish && r.Verdict == NoRelease {
+			var err error
+			if lists, err = tx.ListOnly(ctx, current.KeepID); err != nil {
+				return keep.Job{}, err
+			}
+		}
+		next, ok := transition(current, event{action: a, node: w.node, now: now, current: valid, result: r, jitter: rand.Float64(), adding: adding, listOnly: lists})
 		if !ok {
 			return keep.Job{}, keep.ErrStale
 		}

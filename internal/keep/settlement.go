@@ -132,6 +132,8 @@ type Settled struct {
 	EndedBy string
 	// Current: the job's settings and binding revisions are current.
 	Current bool
+	// ListOnly: only lists want the title (NoReleaseWait).
+	ListOnly bool
 	// ReadAt is the open row's next reading; zero once the row is closed.
 	ReadAt time.Time
 	// Unreadable: the settlement's account reading failed or was partial.
@@ -405,6 +407,9 @@ func (s *Store) SettleDispatch(ctx context.Context, by Settler, in Settlement, n
 		}
 		unreadable := in.Reading.State == ReadFailed || in.Reading.State == ReadPartial
 		out = Settled{Decision: dec, Unreadable: unreadable, Current: current, Adopt: adopt, Malformed: !stamped(ms(d.AuthorizedAt))}
+		if out.ListOnly, err = st.ListOnly(ctx, d.KeepID); err != nil {
+			return err
+		}
 		if dec.Action == DispatchFollow {
 			out.SelectionStopped, out.StopUntil = stop, until
 		}

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"strconv"
 	"strings"
@@ -365,10 +366,20 @@ VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,?,?,?,?,NULLIF(CAST(? AS BIGI
 			return err
 		}
 		created = true
-		if j.Kind != JobSeason && j.Kind != JobPutBack { // nobody pressed
-			if err := s.pressed(ctx, tx, k.ID, j.TitleKey, at); err != nil {
-				return err
-			}
+		st := s.WithTx(tx)
+		if _, err := st.rerank(ctx, `id=?`, out.ID); err != nil {
+			return err
+		}
+		lists, err := st.ListOnly(ctx, k.ID)
+		switch {
+		case err != nil || j.Kind == JobSeason || j.Kind == JobPutBack: // nobody pressed
+		case lists: // nor here, but the episode has a job of its own
+			err = st.seasonTaken(ctx, k.ID, j.TitleKey, at)
+		default:
+			err = s.pressed(ctx, tx, k.ID, j.TitleKey, at)
+		}
+		if err != nil {
+			return err
 		}
 		if err := s.WithTx(tx).refreshNeeds(ctx, oneBinding, k.ID, j.TitleKey); err != nil {
 			return err
@@ -583,26 +594,47 @@ func limit(n int) string { return ` LIMIT ` + strconv.Itoa(n) }
 // the first deadline after its own, in Go, so no statement bounds due_at
 // from above: a generic PostgreSQL plan then reads the index in order
 // instead of sorting a range.
+//
+// Each takes the condition of a rank, whose index is keep_jobs_rank, or "" for
+// every job.
 const (
-	dueFirstSQL = `SELECT id,keep_id,revision,due_at FROM keep_jobs
-WHERE due_at IS NOT NULL AND id<=?
-ORDER BY due_at,id`
-	// PostgreSQL seeks the row-value comparison on the index.
-	dueNextSQL = `SELECT id,keep_id,revision,due_at FROM keep_jobs
-WHERE due_at IS NOT NULL AND (due_at,id)>(?,?) AND id<=?
-ORDER BY due_at,id`
-	// SQLite cannot seek a row-value comparison past its first column, so
-	// it continues in two reads: the rest of the last deadline by id, then
-	// later deadlines. When many jobs share one deadline its statistics
-	// favour the table's id range, which walks finished history, so the
-	// first names the index.
-	dueSameSQL = `SELECT id,keep_id,revision,due_at FROM keep_jobs INDEXED BY keep_jobs_due_at
-WHERE due_at IS NOT NULL AND due_at=? AND id>? AND id<=?
-ORDER BY id`
-	dueLaterSQL = `SELECT id,keep_id,revision,due_at FROM keep_jobs
-WHERE due_at IS NOT NULL AND due_at>? AND id<=?
-ORDER BY due_at,id`
+	rankPeople = `rank=0 AND `
+	rankLists  = `rank=1 AND `
 )
+
+func dueFirstSQL(rank string) string {
+	return `SELECT id,keep_id,revision,due_at FROM keep_jobs
+WHERE ` + rank + `due_at IS NOT NULL AND id<=?
+ORDER BY due_at,id`
+}
+
+// PostgreSQL seeks the row-value comparison on the index.
+func dueNextSQL(rank string) string {
+	return `SELECT id,keep_id,revision,due_at FROM keep_jobs
+WHERE ` + rank + `due_at IS NOT NULL AND (due_at,id)>(?,?) AND id<=?
+ORDER BY due_at,id`
+}
+
+// SQLite cannot seek a row-value comparison past its first column, so
+// it continues in two reads: the rest of the last deadline by id, then
+// later deadlines. When many jobs share one deadline its statistics
+// favour the table's id range, which walks finished history, so the
+// first names the index.
+func dueSameSQL(rank string) string {
+	index := `keep_jobs_due_at`
+	if rank != "" {
+		index = `keep_jobs_rank`
+	}
+	return `SELECT id,keep_id,revision,due_at FROM keep_jobs INDEXED BY ` + index + `
+WHERE ` + rank + `due_at IS NOT NULL AND due_at=? AND id>? AND id<=?
+ORDER BY id`
+}
+
+func dueLaterSQL(rank string) string {
+	return `SELECT id,keep_id,revision,due_at FROM keep_jobs
+WHERE ` + rank + `due_at IS NOT NULL AND due_at>? AND id<=?
+ORDER BY due_at,id`
+}
 
 // DueJobs returns runnable jobs, earliest deadline first, using the same
 // database clock as lease recovery. Both the retry and wait deadlines must
@@ -635,6 +667,12 @@ func (s *Store) DueJobs(ctx context.Context, n int) ([]Job, error) {
 // under lock. The cursor advances even on a failed claim, so neither a
 // failing job nor work that becomes due during the pass can monopolize it.
 // Each page closes its rows before visit runs.
+//
+// The jobs of titles people want come first, all of them. Before each job that
+// only lists want those of people that have become due since are visited, each
+// once in a pass: what somebody presses is searched for next, however many
+// titles lists have brought. Until the index for that is built all jobs are of
+// one rank.
 func (s *Store) WalkDueJobs(ctx context.Context, pageSize int, visit func(Job) error) (time.Time, error) {
 	if pageSize <= 0 {
 		return time.Time{}, nil
@@ -647,8 +685,44 @@ func (s *Store) WalkDueJobs(ctx context.Context, pageSize int, visit func(Job) e
 	if err := s.db.QueryRowContext(ctx, `SELECT COALESCE(MAX(id),0) FROM keep_jobs`).Scan(&last); err != nil {
 		return now, err
 	}
+	if ok, err := s.applied(ctx, "keep", listStep, listRankStep); err != nil {
+		return now, err
+	} else if !ok {
+		return now, s.walkDue(ctx, "", now, last, pageSize, visit)
+	}
+	met := map[int64]bool{}
+	people := func(j Job) error {
+		met[j.ID] = true
+		return visit(j)
+	}
+	if err := s.walkDue(ctx, rankPeople, now, last, pageSize, people); err != nil {
+		return now, err
+	}
+	return now, s.walkDue(ctx, rankLists, now, last, pageSize, func(j Job) error {
+		at, err := s.DatabaseTime(ctx)
+		if err != nil {
+			return err
+		}
+		if err := s.walkDue(ctx, rankPeople, at, math.MaxInt64, pageSize, func(j Job) error {
+			if met[j.ID] {
+				return nil
+			}
+			return people(j)
+		}); err != nil {
+			return err
+		}
+		if met[j.ID] { // it became a person's after its page was read
+			return nil
+		}
+		return visit(j)
+	})
+}
+
+// walkDue visits the jobs that were due at now, of the rank that rank selects.
+func (s *Store) walkDue(ctx context.Context, rank string, now time.Time, last int64, pageSize int, visit func(Job) error) error {
 	after, afterID, started := int64(0), int64(0), false
 	for {
+		var err error
 		var jobs []Job
 		var due []int64
 		read := func(query string, args ...any) error {
@@ -669,32 +743,32 @@ func (s *Store) WalkDueJobs(ctx context.Context, pageSize int, visit func(Job) e
 		}
 		switch {
 		case !started:
-			err = read(dueFirstSQL+limit(pageSize), last)
+			err = read(dueFirstSQL(rank)+limit(pageSize), last)
 		case store.DialectOf(s.pool) == store.Postgres:
-			err = read(dueNextSQL+limit(pageSize), after, afterID, last)
+			err = read(dueNextSQL(rank)+limit(pageSize), after, afterID, last)
 		default:
-			err = read(dueSameSQL+limit(pageSize), after, afterID, last)
+			err = read(dueSameSQL(rank)+limit(pageSize), after, afterID, last)
 			if err == nil && len(jobs) < pageSize {
-				err = read(dueLaterSQL+limit(pageSize-len(jobs)), after, last)
+				err = read(dueLaterSQL(rank)+limit(pageSize-len(jobs)), after, last)
 			}
 		}
 		if err != nil {
-			return now, err
+			return err
 		}
 		for i, j := range jobs {
 			if due[i] > ms(now) {
-				return now, nil
+				return nil
 			}
 			if ctx.Err() != nil {
-				return now, ctx.Err()
+				return ctx.Err()
 			}
 			if err := visit(j); err != nil {
-				return now, err
+				return err
 			}
 			after, afterID, started = due[i], j.ID, true
 		}
 		if len(jobs) < pageSize {
-			return now, nil
+			return nil
 		}
 	}
 }

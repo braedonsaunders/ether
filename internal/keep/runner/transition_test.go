@@ -504,6 +504,44 @@ func TestUnreadAccountStaysWaitedFor(t *testing.T) {
 	}
 }
 
+// A title that only lists want waits longer after every search in a row that
+// finds no release; any other six hours, and nothing else is changed by it.
+func TestNoReleaseOfAList(t *testing.T) {
+	now := time.Unix(1_900_000_000, 0)
+	run := func(j keep.Job, v Verdict, lists bool, at time.Time) keep.Job {
+		t.Helper()
+		j.Status, j.OwnerNode, j.LeaseUntil = keep.JobRunning, "n", at.Add(time.Minute)
+		next, ok := transition(j, event{action: finish, node: "n", now: at, current: true, listOnly: lists, result: Result{Verdict: v}})
+		if !ok {
+			t.Fatal("not taken")
+		}
+		return next
+	}
+	at, listed, person := now, keep.Job{Kind: keep.JobAdd}, keep.Job{Kind: keep.JobAdd}
+	for i, want := range []int{6, 12, 24, 48, 72, 72} {
+		listed = run(listed, NoRelease, true, at)
+		person = run(person, NoRelease, false, at)
+		if got := listed.WaitUntil.Sub(at); got != time.Duration(want)*time.Hour {
+			t.Errorf("search %d waits %v, want %d hours", i+1, got, want)
+		}
+		if person.WaitUntil.Sub(at) != 6*time.Hour || !person.WaitingSince.IsZero() {
+			t.Errorf("a person's: %+v", person)
+		}
+		at = listed.WaitUntil.Add(time.Second)
+	}
+	// Another end begins anew, with its own count.
+	failed := run(listed, Retry, true, at)
+	if fresh := run(keep.Job{Kind: keep.JobAdd}, Retry, true, at); !failed.WaitUntil.Equal(fresh.WaitUntil) || !failed.WaitingSince.Equal(at) {
+		t.Errorf("a failure after it: %+v", failed)
+	}
+	if again := run(failed, NoRelease, true, at); again.WaitUntil.Sub(at) != 6*time.Hour {
+		t.Errorf("and a search after that: %+v", again)
+	}
+	if off := run(listed, AddsOff, true, at); off.WaitUntil.Sub(at) != 6*time.Hour {
+		t.Errorf("adds off: %+v", off)
+	}
+}
+
 // A job that tries what the feeds brought goes on with that only for a copy, for an
 // add of its own, and for the next release after a refusal. After anything else it
 // waits as it did before, whatever the step says.
@@ -522,6 +560,7 @@ func TestTransitionFed(t *testing.T) {
 	}{
 		"a copy":                     {e: event{action: finish, result: Result{Verdict: Matched}}, want: done},
 		"no release":                 {e: event{action: finish, result: Result{Verdict: NoRelease, ResumeRelease: "x"}}, want: over, said: true},
+		"no release, of a list":      {e: event{action: finish, listOnly: true, result: Result{Verdict: NoRelease}}, want: over, said: true},
 		"exhausted":                  {e: event{action: finish, result: Result{Verdict: Exhausted}}, want: over, said: true},
 		"no account":                 {e: event{action: finish, result: Result{Verdict: AddsOff}}, want: over},
 		"not out any more":           {e: event{action: finish, result: Result{Verdict: Unreleased}}, want: over},
