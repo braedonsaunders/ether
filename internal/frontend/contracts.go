@@ -1106,7 +1106,10 @@ type ItemDetail struct {
 	// example embedded audiobook chapters or part-derived chapters).
 	Chapters []core.Chapter
 	Markers  []Marker
-	Extras   []Extra
+	// MarkerMedia is the source whose timeline Markers was read for. An
+	// estimate means that no source is known yet.
+	MarkerMedia core.MediaInfo
+	Extras      []Extra
 }
 
 // ResolvedEventSubject is viewer-authorized current data for an event entity.
