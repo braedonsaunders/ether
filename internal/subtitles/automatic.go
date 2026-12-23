@@ -15,6 +15,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/langtag"
+	"github.com/braedonsaunders/ether/internal/logredact"
 	"github.com/braedonsaunders/ether/internal/trackprefs"
 )
 
@@ -228,6 +229,10 @@ func (s *Service) runAutomaticLanguage(ctx context.Context, budget *AutomaticBud
 		_ = budget.finish(finishCtx, attempt, status, lookupKey)
 		s.log.Info("automatic subtitle", "viewer", p.Viewer, "key", p.Title.Key, "language", lang, "status", status)
 	}
+	fail := func(c *Candidate, err error) {
+		s.warnAutomaticFailure(p.Viewer, p.Title.Key, lang, c, err)
+		finish("error")
+	}
 	if s.preparedTrackMiss(p, target.PreparedSource, lang) {
 		finish("no_match")
 		if target.NoMatch != nil {
@@ -243,7 +248,7 @@ func (s *Service) runAutomaticLanguage(ctx context.Context, budget *AutomaticBud
 		return nil
 	}
 	if err != nil {
-		finish("error")
+		fail(nil, err)
 		return err
 	}
 	chosen, fallback := automaticCandidate(p.Release, lang, p.Preferences, candidates)
@@ -281,14 +286,14 @@ func (s *Service) runAutomaticLanguage(ctx context.Context, budget *AutomaticBud
 			if errors.Is(err, ErrQuota) {
 				finish("quota")
 			} else {
-				finish("error")
+				fail(chosen, err)
 			}
 			return err
 		}
 	}
 	sel, err = s.recordAutomaticSelection(p.Title, lang, cacheRelease, p.Preferences, *chosen, id)
 	if err != nil {
-		finish("error")
+		fail(chosen, err)
 		return err
 	}
 	if err = attach(sidecarStream(0, sel.languageOr(lang), sel)); err != nil {
@@ -297,6 +302,17 @@ func (s *Service) runAutomaticLanguage(ctx context.Context, budget *AutomaticBud
 	}
 	finish("attached")
 	return nil
+}
+
+// warnAutomaticFailure logs why an automatic subtitle ended in an error. c is
+// nil when the search itself failed. A failed request quotes its URL, and a
+// download link is a credential, so URLs are removed.
+func (s *Service) warnAutomaticFailure(viewer int64, key core.RatingKey, lang string, c *Candidate, err error) {
+	attrs := []any{"viewer", viewer, "key", key, "language", lang}
+	if c != nil {
+		attrs = append(attrs, "provider", c.ProviderID, "file", c.FileID)
+	}
+	s.log.Warn("automatic subtitle failed", append(attrs, "error", logredact.SourceError(err))...)
 }
 
 // recordAutomaticSelection indexes a cached automatic match for the release it

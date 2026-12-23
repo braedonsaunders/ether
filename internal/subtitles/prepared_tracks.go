@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -547,11 +548,15 @@ func (s *Service) fetchPreparedTrack(ctx context.Context, budget *AutomaticBudge
 	}
 	status := "error"
 	if spent, err := budget.Spend(spendCtx, a, s.now(), entry.match.ProviderID == "opensubtitles"); err == nil && spent {
-		if work, err := s.pickPluginSubtitle(ctx, &entry.title, entry.match); err == nil {
-			if _, err = s.fetchAndCache(work, fileID, entry.match, entry.key.title); err == nil {
-				s.recordPreparedSelection(entry, fileID)
-				status = "attached"
-			}
+		work, err := s.pickPluginSubtitle(ctx, &entry.title, entry.match)
+		if err == nil {
+			_, err = s.fetchAndCache(work, fileID, entry.match, entry.key.title)
+		}
+		if err == nil {
+			s.recordPreparedSelection(entry, fileID)
+			status = "attached"
+		} else if !errors.Is(err, ErrQuota) {
+			s.warnAutomaticFailure(entry.viewer, entry.key.title, entry.key.lang, &entry.match, err)
 		}
 	}
 	_ = budget.Finish(ctx, a, status)
