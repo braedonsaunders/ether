@@ -229,8 +229,17 @@ type rdListItem struct {
 	Status string `json:"status"`
 
 	// Keep's reading only (keepListRows): a row that could not be read, which
-	// keeps its place in the page, and one whose status could not.
-	unread, odd bool
+	// keeps its place in the page, and one whose status could not. again is an
+	// unread one whose item the page has named before.
+	unread, odd, again bool
+}
+
+// once is the row, or one that names nothing if its page has named it before.
+func (it rdListItem) once() rdListItem {
+	if it.again {
+		return rdListItem{}
+	}
+	return it
 }
 
 // ErrListIncomplete reports that an account's torrent list could not be
@@ -238,12 +247,22 @@ type rdListItem struct {
 // torrent as absent from an account it could not read.
 var ErrListIncomplete = errors.New("debrid: torrent list could not be read in full")
 
+// errListOpen is ErrListIncomplete for a listing whose every answer arrived
+// whole and in its proper form, but which leaves something open: a row that
+// cannot be read, a list longer than one reading takes, or one that moved
+// between its pages. What it does show can be relied on.
+var errListOpen error = listOpen{ErrListIncomplete}
+
+type listOpen struct{ error }
+
+func (e listOpen) Unwrap() error { return e.error }
+
 // errListUnsettled is a read whose pages did not add up to one list.
 var errListUnsettled = errors.New("real-debrid: torrent list changed or could not be counted while it was read")
 
 // errRDRowUnread is a read of Keep's in which a row that joins two pages
 // cannot be read.
-var errRDRowUnread = fmt.Errorf("real-debrid: a row between two pages cannot be read: %w", ErrListIncomplete)
+var errRDRowUnread = fmt.Errorf("real-debrid: a row between two pages cannot be read: %w", errListOpen)
 
 // rdListPage is the largest page Real-Debrid documents for GET /torrents.
 const rdListPage = 5000

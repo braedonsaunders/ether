@@ -175,7 +175,11 @@ func (s Service) confirmLoss(ctx context.Context, p Principal, set string, froze
 		if err := st.lockRoutes(ctx, missingRoutes, fp); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE keep_routes SET `+markGone+`,updated_at=? WHERE `+missingRoutes, ms(now), ms(now), fp); err != nil {
+		failures, err := st.applied(ctx, "keep", failedCopyStep)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE keep_routes SET `+markGone(failures)+`,updated_at=? WHERE `+missingRoutes, ms(now), ms(now), fp); err != nil {
 			return err
 		}
 		if err := st.record(ctx, now, released); err != nil {

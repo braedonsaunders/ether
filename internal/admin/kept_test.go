@@ -485,8 +485,26 @@ func TestKeptPlacesAndCopies(t *testing.T) {
 	confirmed, _ := time.Parse(time.RFC3339Nano, row["confirmedAt"].(string))
 	copies := row["copies"].([]any)
 	if places := row["places"].([]any); len(places) != 1 || !confirmed.Equal(time.UnixMilli(1_800_000_000_000)) ||
-		len(copies) != 1 || copies[0].(map[string]any)["status"] != "pending" {
+		len(copies) != 1 || copies[0].(map[string]any)["status"] != "present" {
 		t.Fatalf("places %v confirmed %v copies %v", places, confirmed, copies)
+	}
+	if _, err = f.db.ExecContext(ctx, `UPDATE keep_routes SET status='failed'`); err != nil {
+		t.Fatal(err)
+	}
+	row = f.call("owner", "GET", "/"+f.film.String()+"?details=1", 200)["keeps"].([]any)[0].(map[string]any)["titles"].([]any)[0].(map[string]any)
+	copies = row["copies"].([]any)
+	if places := row["places"].([]any); len(places) != 0 || row["confirmedAt"] != nil || len(copies) != 1 || copies[0].(map[string]any)["status"] != "failed" {
+		t.Fatalf("failed: %v", row)
+	}
+	// A second copy on the same account that can be used is the one shown,
+	// though the failed one was seen later.
+	if _, err = f.db.ExecContext(ctx, `INSERT INTO keep_routes(hold_id,provider_id,account_fp,selection,item_id,origin,status,seen_at,updated_at)
+ SELECT hold_id,provider_id,account_fp,selection,'usable',origin,'present',seen_at-1000,updated_at FROM keep_routes WHERE item_id='item-secret-2'`); err != nil {
+		t.Fatal(err)
+	}
+	row = f.call("owner", "GET", "/"+f.film.String()+"?details=1", 200)["keeps"].([]any)[0].(map[string]any)["titles"].([]any)[0].(map[string]any)
+	if copies = row["copies"].([]any); len(row["places"].([]any)) != 1 || len(copies) != 1 || copies[0].(map[string]any)["status"] != "present" {
+		t.Fatalf("beside a usable copy: %v", row)
 	}
 }
 

@@ -132,6 +132,8 @@ func TestKeepTargetHTTP(t *testing.T) {
 	}
 }
 
+// A bad answer about one item says nothing of it, and the other missing items
+// are looked up all the same. A refusal ends that.
 func TestKeepTargetLookupHTTP(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
@@ -140,10 +142,11 @@ func TestKeepTargetLookupHTTP(t *testing.T) {
 		want     KeepAnswer
 		complete bool
 	}{
-		{"partial positive", 206, `{"success":true,"data":` + tbRow("1", testHash, "cached") + `}`, KeepUnknown, false},
-		{"truncated success", 200, `{"success":true,"data":`, KeepUnknown, false},
-		{"cut 404", 404, cutBody + `{"success":false,"error":"ITEM_NOT_FOUND","data":null}`, KeepUnknown, false},
+		{"partial positive", 206, `{"success":true,"data":` + tbRow("1", testHash, "cached") + `}`, KeepUnknown, true},
+		{"truncated success", 200, `{"success":true,"data":`, KeepUnknown, true},
+		{"cut 404", 404, cutBody + `{"success":false,"error":"ITEM_NOT_FOUND","data":null}`, KeepUnknown, true},
 		{"unknown ID", 422, `{"error":"VALIDATION_ERROR"}`, KeepUnknown, true},
+		{"refused", 403, `{"success":false,"error":"PLAN_RESTRICTED_FEATURE","data":null}`, KeepUnknown, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			answers := map[string]lookupAnswer{

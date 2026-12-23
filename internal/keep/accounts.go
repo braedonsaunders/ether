@@ -21,7 +21,7 @@ const accountInterval = 6 * time.Hour
 // SettleDispatch: it holds the leader row by then, too late for more routes.
 func (s *Store) trackHold(ctx context.Context, id int64, now time.Time) error {
 	_, err := s.db.ExecContext(ctx, `UPDATE keep_routes SET next_due=?,updated_at=?
- WHERE hold_id=? AND (next_due IS NULL OR next_due=0) AND item_id<>'' AND status IN ('present','gone')
+ WHERE hold_id=? AND (next_due IS NULL OR next_due=0) AND item_id<>'' AND status IN ('present','failed','gone')
  AND EXISTS(SELECT 1 FROM keep_bindings WHERE hold_id=?)
  AND EXISTS(SELECT 1 FROM keep_holds WHERE id=? AND protocol='torrent')`, ms(now.Add(accountInterval)), ms(now), id, id, id)
 	return err
@@ -65,6 +65,11 @@ func (s *Store) resetWaits(ctx context.Context, provider, current string, ids *[
 	}, ms(now), provider, current)
 }
 
+// unscheduledFailures finds them through the torrents that are kept, never
+// by a walk of all routes.
+const unscheduledFailures = `next_due IS NULL AND status='failed' AND item_id<>''
+ AND hold_id IN (SELECT b.hold_id FROM keep_bindings b JOIN keep_holds h ON h.id=b.hold_id WHERE h.protocol='torrent')`
+
 // PrepareAccountReads revisits replaced accounts on leadership or settings
 // change. No application request needs to walk the library.
 func (s *Store) PrepareAccountReads(ctx context.Context, configured map[string]string) error {
@@ -90,12 +95,22 @@ func (s *Store) PrepareAccountReads(ctx context.Context, configured map[string]s
 		if err := st.refreshJobs(ctx, ids); err != nil {
 			return 0, err
 		}
-		if err := st.lockRoutes(ctx, `next_due=-1`); err != nil {
-			return 0, err
-		}
-		_, err := st.db.ExecContext(ctx, `UPDATE keep_routes SET next_due=0 WHERE next_due=-1`)
-		return 0, err
+		return 0, nil
 	})
+	// An older server that led did not know a failed copy and took it off the
+	// schedule, where no reading could find it finished again. Each set has a
+	// transaction of its own, which takes its routes in key order.
+	for _, due := range []string{`next_due=-1`, unscheduledFailures} {
+		if err == nil {
+			_, err = s.fenced(ctx, func(st *Store) (int64, error) {
+				if err := st.lockRoutes(ctx, due); err != nil {
+					return 0, err
+				}
+				_, err := st.db.ExecContext(ctx, `UPDATE keep_routes SET next_due=0 WHERE `+due)
+				return 0, err
+			})
+		}
+	}
 	return err
 }
 

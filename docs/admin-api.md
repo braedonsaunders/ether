@@ -210,7 +210,13 @@ Both GET forms return `keeps` and `batches`. A keep has `keepId`, `key`,
 `keptByOthers` (someone else keeps it too), and its `titles`. When the
 catalogue knows the title it has `title` and `year`, and an episode
 `showTitle`, `season` and `episode`. Each title has `key`, `kind` and
-`state`: `ready`, `not-held/<detail>` or `needs-you/<need>`. `status` is the
+`state`: `ready`, `not-held/<detail>` or `needs-you/<need>`.
+`needs-you/failed-on-account` means the provider lists the title's release
+as failed or expired in two account reads at least six hours apart, no
+other item of the release is known to have the title's file, and nothing is
+replacing it. While reads leave open whether another item has it, the title
+stays `ready`, until one a day after the first such read leaves it open too. It ends when a read shows the copy finished again
+or finds another copy with the title's file. `status` is the
 state in one word: `ready`; `problem` for every `needs-you` state, and for
 `not-held/looking` when no job is working on it; `downloading`; `looking` for
 `not-held/looking` and `not-held/looking-another`; and `waiting` for the
@@ -263,9 +269,11 @@ title's release changes. The title's state does not change.
 With `details=1` (given once, only as `1`) the owner and administrators with
 Sources manage also get on a bound title `boundAt`, `boundBy`, `releaseId`, `matchesPin` (a strict pin names that
 release), `infoHash` for a torrent, and `copies`: each account whose copy
-covers the file, once, never a copy marked gone, with `account` (the
+covers the file, once, never a copy marked gone: one that is there before one
+that is `pending`, and that before a failed one, with `account` (the
 configured provider ID), `name` when the owner named the account, `service`,
-`origin` (`matched`, `added` or `served`), `status` and `seenAt`. A title
+`origin` (`matched`, `added` or `served`), `status` (`present`, `cached`,
+`pending` or `failed`) and `seenAt`. A title
 whose job is active also gets `job` with `status`, `outcome`, `reason`,
 `tried`, `adds`, `coverage`, `selectionStop`, `waitingSince` and
 `updatedAt`, where known. A title that has had a candidate review gets
@@ -289,8 +297,10 @@ is nothing to tell:
   (`result: "still-kept"` while something else keeps the title),
   `searched`, `add-started`, `add-ended`, `tied` (bound to a copy that was
   already there; `reason` says by what, `match` or
-  `pick`), `picked`, `pick-cleared`, `lost` (no copy on an
-  account in use has the title's file any more) or `found-again` (a lost copy is there again). A
+  `pick`), `picked`, `pick-cleared`, `lost` (no usable copy on an
+  account in use has the title's file any more; `result: "failed"` when the
+  provider still lists one and marks it failed) or `found-again` (a lost or
+  failed copy is there again, or another one is found). A
   search gives `found`
   (the number of releases), the release it chose with `why` (`best`, `next`,
   `picked` or `held`), and `coverage`. Repeated searches with the same end

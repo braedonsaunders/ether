@@ -21,8 +21,10 @@ const keepTBPage = 1000
 // The pages stop where the earlier cut of the rows at the bound stopped them
 // (17 pages, 16,200 rows), so no account costs more list requests than it
 // did; the caller applies the bound to distinct ids after resolving repeats.
-// ended: the pages came to an end.
-func (p *torBox) keepTorrents(ctx context.Context) (rows []keepListed[keepTBTorrent], ended bool, err error) {
+//
+// shown is every row of every page as it was read, also of a try that was
+// started over. ended: the pages came to an end.
+func (p *torBox) keepTorrents(ctx context.Context) (rows, shown []keepListed[keepTBTorrent], ended bool, err error) {
 	const size, overlap = keepTBPage, 50
 	const pages = rdListMaxRows/(size-overlap) + 1
 	q := url.Values{"bypass_cache": {"true"}, "files": {"false"}, "limit": {strconv.Itoa(size)}}
@@ -31,31 +33,46 @@ func (p *torBox) keepTorrents(ctx context.Context) (rows []keepListed[keepTBTorr
 		var unread error // a row it could not read, on any page
 		for offset, page := 0, 0; ; offset, page = offset+size-overlap, page+1 {
 			if page == pages {
-				return rows, true, ErrListIncomplete
+				return rows, shown, true, errListOpen
 			}
 			q.Set("offset", strconv.Itoa(offset))
 			data, err := p.do(ctx, apiRequest{method: http.MethodGet, path: "/torrents/mylist", query: q, strict: true})
 			if err != nil {
-				return rows, false, err
+				return rows, shown, false, err
 			}
-			read, err := keepListedRows(data, func(t *keepTBTorrent) bool { return t.Hash != "" })
+			read, err := keepListedRows(data, func(t *keepTBTorrent) bool { return t.ID.String()+t.Hash != "" })
+			shown = append(shown, read...)
 			if read == nil || len(read) > size {
-				return rows, false, ErrListIncomplete
+				return rows, shown, false, ErrListIncomplete
 			}
 			unread = cmp.Or(unread, err)
 			if offset != 0 {
 				if len(read) < overlap || !sameKeepPage(rows[offset:], read[:overlap]) {
 					break
 				}
+				for i, r := range read[:overlap] {
+					rows[offset+i] = laterTBRow(rows[offset+i], r)
+				}
 				read = read[overlap:]
 			}
 			rows = append(rows, read...)
 			if len(rows) < offset+size {
-				return rows, true, unread
+				return rows, shown, true, unread
 			}
 		}
 	}
-	return rows, false, errKeepListChanged
+	return rows, shown, false, errKeepListChanged
+}
+
+// laterTBRow is a row two pages both show, as the matcher takes it: the later
+// reading of it. One that was finished and now reads failed counts as still
+// moving. A reading that judges a kept copy takes neither
+// (Observation.Contradicted).
+func laterTBRow(earlier, later keepListed[keepTBTorrent]) keepListed[keepTBTorrent] {
+	if earlier.State == ObservedFinished && later.State == ObservedFailed {
+		later.State = ObservedTransfer
+	}
+	return later
 }
 
 func sameKeepPage(a, b []keepListed[keepTBTorrent]) bool {
@@ -155,7 +172,7 @@ func keepTorBoxQueue(data []byte) (rows []keepListed[tbQueued], list bool, err e
 	}
 	rows, err = keepListedRows(data, named)
 	if len(rows) >= keepQueueLimit {
-		err = ErrListIncomplete
+		err = errListOpen
 	}
 	return rows, rows != nil, err
 }

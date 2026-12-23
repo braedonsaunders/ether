@@ -265,7 +265,7 @@ func (k *keepKnown) showed(rows []ObservedItem, err error, began, now time.Time)
 }
 
 // errKeepListChanged: the pages of a list did not belong together.
-var errKeepListChanged = fmt.Errorf("debrid: the list changed while it was read: %w", ErrListIncomplete)
+var errKeepListChanged = fmt.Errorf("debrid: the list changed while it was read: %w", errListOpen)
 
 // missed asks for a reading, since the account has the torrent and the last
 // one does not show it.

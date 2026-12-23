@@ -76,8 +76,8 @@ const (
 	EventTied            = "tied" // bound to a copy that was already there
 	EventPicked          = "picked"
 	EventPickCleared     = "pick-cleared"
-	EventLost            = "lost"        // no present copy has the title's file any more
-	EventFoundAgain      = "found-again" // one that was gone is there again
+	EventLost            = "lost"        // no usable copy has the title's file any more; result failed when one is there and failed
+	EventFoundAgain      = "found-again" // one that was gone or had failed is there again
 	EventAccountFrozen   = "account-frozen"
 	EventAccountReleased = "account-released"
 )
@@ -421,8 +421,9 @@ func (s *Store) RecordStep(ctx context.Context, j, next Job, search *HistorySear
 
 // titleCopy is whether a title has a copy, by the list's rule (routesHeld):
 // a route that is present or cached, on an account in use now, with the
-// title's file. lost is whether such a route was ever gone.
-type titleCopy struct{ has, lost bool }
+// title's file. failed is whether one is marked failed there, lost whether
+// one is or was ever gone.
+type titleCopy struct{ has, failed, lost bool }
 
 // copyNote is a title before a write to its routes, and the event to tell of
 // it: the hold's name and size, and the account written.
@@ -538,7 +539,8 @@ func (s *Store) titleCopies(ctx context.Context, titles []core.RatingKey, now ma
 			for _, b := range files[r.HoldID] {
 				covers, c := r.Selection.Covers(b.path), out[b.title]
 				c.has = c.has || routesHeld([]FileRoute{{Status: r.Status, Covers: covers}}) == heldPresent
-				c.lost = c.lost || covers && (gone.Valid || r.Status == RouteGone)
+				c.failed = c.failed || covers && r.Status == RouteFailed
+				c.lost = c.lost || c.failed || covers && (gone.Valid || r.Status == RouteGone)
 				out[b.title] = c
 			}
 			return nil
@@ -568,6 +570,9 @@ func (s *Store) tellCopies(ctx context.Context, m *listMarks) error {
 		switch has := now[title].has; {
 		case n.has && !has:
 			n.event.Event = EventLost
+			if now[title].failed {
+				n.event.Result = "failed"
+			}
 		case !n.has && n.lost && has && !m.tied[title]:
 			n.event.Event = EventFoundAgain
 		default:

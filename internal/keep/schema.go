@@ -306,4 +306,19 @@ CREATE TABLE keep_grabs(
 );
 CREATE INDEX keep_grabs_download ON keep_grabs(grab_id);
 `)
+	// A copy its provider marks failed (reads.go): when the first of the
+	// readings that said so ended, and since when one that says so leaves
+	// open whether another copy has the title's file. A finished sighting
+	// erases both. keep_copy_turns: when a listed copy was last asked for the
+	// files bound to its torrent, and since when its answers leave something
+	// open, 0 when the last one did not.
+	store.Register("keep", failedCopyStep, `ALTER TABLE keep_routes ADD COLUMN first_failed_at BIGINT;
+ALTER TABLE keep_routes ADD COLUMN failed_open_at BIGINT;
+CREATE TABLE keep_copy_turns(
+ account_fp TEXT NOT NULL,
+ item_id TEXT NOT NULL,
+ asked_at BIGINT NOT NULL,
+ open_at BIGINT NOT NULL,
+ PRIMARY KEY(account_fp,item_id)
+);`)
 }

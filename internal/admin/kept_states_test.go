@@ -75,9 +75,9 @@ func seedKeptStates(t testing.TB, ctx context.Context, f *keptFixture) []keptSee
 			_, err = f.db.ExecContext(ctx, `UPDATE keep_bindings SET payload_crc=0 WHERE keep_id=?`, k.ID)
 			must(err)
 		}
-		// Only complete account reads mark a route gone; the fixture writes it.
+		// Only whole account reads mark a route gone or failed; the fixture writes it.
 		put := status
-		if status == keep.RouteGone {
+		if status == keep.RouteGone || status == keep.RouteFailed {
 			put = keep.RoutePresent
 		}
 		for i, p := range providers {
@@ -85,8 +85,8 @@ func seedKeptStates(t testing.TB, ctx context.Context, f *keptFixture) []keptSee
 			must(f.st.PutRoute(ctx, keep.Route{HoldID: hold.ID, ProviderID: p, AccountFP: fp, ItemID: fmt.Sprintf("item-%d-%d", k.ID, i),
 				Origin: keep.OriginAdded, Status: put, SeenAt: now.Add(-2 * time.Hour), Selection: keep.Selection{Paths: []string{"f.mkv"}}}))
 		}
-		if status == keep.RouteGone {
-			_, err = f.db.ExecContext(ctx, `UPDATE keep_routes SET status='gone' WHERE hold_id=?`, hold.ID)
+		if put != status {
+			_, err = f.db.ExecContext(ctx, `UPDATE keep_routes SET status=? WHERE hold_id=?`, status, hold.ID)
 			must(err)
 		}
 	}
@@ -187,6 +187,9 @@ func seedKeptStates(t testing.TB, ctx context.Context, f *keptFixture) []keptSee
 	k = add("Vanished Reel", mine)
 	bind(k, "Vanished.Reel.1080p", true, keep.RouteGone, "deb-1")
 	seed(k, keptSeed{state: "needs-you/gone-from-account"})
+	k = add("Broken Projector", mine)
+	bind(k, "Broken.Projector.1080p", true, keep.RouteFailed, "deb-1")
+	seed(k, keptSeed{state: "needs-you/failed-on-account"})
 	k = add("Crowded Locker", mine)
 	job(k, "", parked(keep.JobWaitedTooLong, time.Hour))
 	seed(k, keptSeed{state: "needs-you/account-full-or-paused", nextAt: true})
@@ -251,7 +254,7 @@ func TestKeptFixtureStates(t *testing.T) {
 		states[s.state] = true
 	}
 	for _, want := range []string{"ready", "not-held/looking", "not-held/looking-another", "not-held/downloading", "not-held/waiting",
-		"not-held/not-released", "not-held/no-release", "not-held/adds-off", "needs-you/nothing-added", "needs-you/gone-from-account",
+		"not-held/not-released", "not-held/no-release", "not-held/adds-off", "needs-you/nothing-added", "needs-you/gone-from-account", "needs-you/failed-on-account",
 		"needs-you/account-full-or-paused", "needs-you/pin-unavailable", "needs-you/removed-repeatedly", "needs-you/select-files"} {
 		if !states[want] {
 			t.Errorf("no title seeded in %s", want)

@@ -190,7 +190,7 @@ func (p *allDebrid) keepMagnet(ctx context.Context, id string, reply *apiReply) 
 		return nil, err
 	}
 	rows, _, err := keepADRows(data)
-	if err != nil || len(rows) != 1 || rows[0].Row.ID.String() != id {
+	if err != nil || len(rows) != 1 || rows[0].Row.ID.String() != id || rows[0].Row.Hash == "" {
 		return nil, errKeepLookupAnswer
 	}
 	return &rows[0], nil

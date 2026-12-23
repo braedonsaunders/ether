@@ -23,7 +23,8 @@ import (
 //
 // A complete reading and the confirmation of a loss take the rows of
 // keep_account_reads (lockReadings), then keep_account_freezes, before their
-// holds and routes, and no title, job or binding.
+// holds and routes, and no title, job or binding. keep_copy_turns is written
+// after the routes of its account, by a reading alone.
 //
 // After all of them comes keep_list, whose rows a transaction locks once,
 // near its end (listFlush). keep_history is never waited for, so an event can

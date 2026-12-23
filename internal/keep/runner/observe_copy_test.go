@@ -22,6 +22,9 @@ import (
 // counts, and one not read whole changes nothing. Real adapters, the
 // scheduled reader, a fake clock; item 1 is the recorded copy, 9 has the
 // kept file, 5 does not. Nothing is ever written to the provider.
+//
+// A recorded item that failed ("1!") is as good as a missing one, also where
+// a list never proves an item gone.
 func TestObserveNewCopy(t *testing.T) {
 	const (
 		hash    = "0123456789012345678901234567890123456789"
@@ -56,6 +59,17 @@ func TestObserveNewCopy(t *testing.T) {
 		{"a list in part", []reading{{"9 partial", ready + present}, {"9 partial", ready + present}, {"9", ready + first + copy9}}},
 		{"another account", []reading{{"9 swapped", "not-held/looking" + present}}},
 	}
+	const (
+		failed  = "needs-you/failed-on-account"
+		failed1 = " 1:failed/0"
+	)
+	failedRows := []row{
+		{"failed, a new one beside it", []reading{{"1! 9", ready + present + copy9}, {"1! 9", ready + failed1 + copy9}, {"1! 9", ready + failed1 + copy9}}},
+		{"failed, then removed and added again", []reading{{"1!", ready + present}, {"1!", failed + failed1}, {"9", ready + " 1:failed/1" + copy9}}},
+		{"failed, beside one whose size is not said", []reading{{"1! 9 unsized", ready + present}, {"1! 9 unsized", ready + present}, {"1! 9", ready + failed1 + copy9}}},
+		{"failed, and our claims cannot be read", []reading{{"1! 9 noclaims", ready + present}, {"1! 9 noclaims", ready + present}, {"1! 9 noclaims", ready + present}, {"1! 9 noclaims", ready + present}, {"1! 9 noclaims", ready + present}, {"1! 9 noclaims", ready + present}}},
+		{"failed, beside other files", []reading{{"1! 5", ready + present}, {"1! 5", failed + failed1}, {"1! 5 9", ready + failed1 + copy9}}},
+	}
 	// Every request of the first row's readings: the new copy's files are read
 	// once, and never again when it is recorded.
 	requests := map[string][]string{
@@ -68,8 +82,13 @@ func TestObserveNewCopy(t *testing.T) {
 			"GET /v4/user, GET /v4.1/magnet/status, GET /v4.1/magnet/status 9, POST /v4/magnet/files 9",
 			"GET /v4/user, GET /v4.1/magnet/status", "GET /v4/user, GET /v4.1/magnet/status"},
 	}
-	for _, kind := range []string{config.DebridRealDebrid, config.DebridTorBox, config.DebridAllDebrid} {
-		for n, tc := range rows {
+	for _, kind := range []string{config.DebridRealDebrid, config.DebridTorBox, config.DebridAllDebrid, config.DebridOffcloud, config.DebridTorrin} {
+		table := append(slices.Clone(rows), failedRows...)
+		proves := kind != config.DebridOffcloud && kind != config.DebridTorrin
+		if !proves {
+			table = failedRows
+		}
+		for n, tc := range table {
 			t.Run(kind+"/"+tc.name, func(t *testing.T) {
 				h := newHarness(t)
 				ctx := t.Context()
@@ -84,8 +103,10 @@ func TestObserveNewCopy(t *testing.T) {
 				tr := observationTransport(func(r *http.Request) (*http.Response, error) {
 					_ = r.ParseForm()
 					id := r.Form.Get("id") + r.Form.Get("id[]")
-					if s, ok := strings.CutPrefix(r.URL.Path, "/torrents/info/"); ok {
-						id = s
+					for _, prefix := range []string{"/torrents/info/", "/cloud/explore/", "/api/jobs/"} {
+						if s, ok := strings.CutPrefix(r.URL.Path, prefix); ok {
+							id = s
+						}
 					}
 					sent = append(sent, strings.TrimSpace(r.Method+" "+r.URL.Path+" "+strings.TrimSuffix(id, path.Base(r.URL.Path))))
 					status, body, header := http.StatusOK, "", http.Header{}
@@ -99,7 +120,7 @@ func TestObserveNewCopy(t *testing.T) {
 						}
 					}
 					name := map[string]string{"1": "Signal.S01E02.mkv", "9": "Signal.S01E02.mkv", "5": "Signal.S01E05.mkv"}[id]
-					size := map[string]string{config.DebridRealDebrid: `,"bytes":1024`, config.DebridTorBox: `,"size":1024`, config.DebridAllDebrid: `,"s":1024`}[kind]
+					size := map[string]string{config.DebridRealDebrid: `,"bytes":1024`, config.DebridTorBox: `,"size":1024`, config.DebridAllDebrid: `,"s":1024`, config.DebridOffcloud: `,"size":1024`, config.DebridTorrin: `,"size":1024`}[kind]
 					if has("unsized") && id == "9" {
 						size = ""
 					}
@@ -116,7 +137,18 @@ func TestObserveNewCopy(t *testing.T) {
 						user = "other"
 					}
 					item := func(id string) string {
+						if id, ok := strings.CutSuffix(id, "!"); ok {
+							return map[string]string{
+								config.DebridRealDebrid: `{"id":"` + id + `","hash":"` + hash + `","status":"dead"}`,
+								config.DebridTorBox:     `{"id":` + id + `,"hash":"` + hash + `","download_state":"expired","download_finished":true}`,
+								config.DebridAllDebrid:  `{"id":` + id + `,"hash":"` + hash + `","statusCode":11}`,
+								config.DebridOffcloud:   `{"requestId":"` + id + `","originalLink":"magnet:?xt=urn:btih:` + hash + `","status":"error"}`,
+								config.DebridTorrin:     `{"id":"` + id + `","info_hash":"` + hash + `","status":"failed","created_at":"2026-01-02T03:04:05Z"}`,
+							}[kind]
+						}
 						return map[string]string{
+							config.DebridOffcloud:   `{"requestId":"` + id + `","originalLink":"magnet:?xt=urn:btih:` + hash + `","status":"downloaded"}`,
+							config.DebridTorrin:     `{"id":"` + id + `","info_hash":"` + hash + `","status":"complete","created_at":"2026-01-02T03:04:05Z","stream_urls":[{"file_name":"` + name + `","signed_url":"https://torrin.example/x"` + size + `}]}`,
 							config.DebridRealDebrid: `{"id":"` + id + `","hash":"` + hash + `","status":"downloaded","bytes":1024,"progress":100}`,
 							config.DebridTorBox:     `{"id":` + id + `,"hash":"` + hash + `","download_state":"cached","download_present":true,"download_finished":true,"files":[{"id":1,"name":"` + name + `"` + size + `}` + more[kind] + `]}`,
 							config.DebridAllDebrid:  `{"id":` + id + `,"hash":"` + hash + `","statusCode":4}`,
@@ -125,7 +157,7 @@ func TestObserveNewCopy(t *testing.T) {
 					// Always one more: an empty account loses nothing.
 					listed := []string{strings.ReplaceAll(item("2"), hash, strings.Repeat("b", 40))}
 					for _, s := range lists {
-						if len(s) == 1 {
+						if len(strings.TrimSuffix(s, "!")) == 1 {
 							listed = append(listed, item(s))
 						}
 					}
@@ -140,6 +172,18 @@ func TestObserveNewCopy(t *testing.T) {
 						body = `{"success":true,"data":{"email":"` + user + `","plan":1}}`
 					case r.URL.Path == "/v4/user":
 						body = `{"status":"success","data":{"user":{"username":"` + user + `","isPremium":true}}}`
+					case r.URL.Path == "/account/info":
+						body = `{"user_id":"` + user + `","is_premium":true}`
+					case r.URL.Path == "/api/me":
+						body = `{"email":"` + user + `"}`
+					case r.URL.Path == "/cloud/history", r.URL.Path == "/api/jobs":
+						body = "[" + all + "]"
+					case r.URL.Path == "/cloud/status":
+						body = `{"status":"downloaded"}`
+					case r.URL.Path == "/cloud/explore/"+id && exists:
+						body = `[{"id":"1","path":"` + name + `","url":"https://offcloud.example/x"` + size + `}]`
+					case r.URL.Path == "/api/jobs/"+id && exists:
+						body = item(id)
 					case r.URL.Path == "/queued/getqueued":
 						body = `{"success":true,"data":[]}`
 					case r.URL.Path == "/torrents":
@@ -179,6 +223,9 @@ func TestObserveNewCopy(t *testing.T) {
 					if credential != o.CredentialFP || of != hash || id == "1" {
 						t.Errorf("removal check of %q %q", id, of)
 					}
+					if has("noclaims") {
+						return false, fmt.Errorf("database is locked")
+					}
 					return has("removing"), nil
 				}}
 				h.step = func(context.Context, keep.Job) Result {
@@ -197,7 +244,7 @@ func TestObserveNewCopy(t *testing.T) {
 					before := reads["9"]
 					h.elapse(sleep)
 					sleep = h.settle()
-					if got := strings.Join(sent, ", "); n == 0 && got != requests[kind][i] {
+					if got := strings.Join(sent, ", "); proves && n == 0 && got != requests[kind][i] {
 						t.Errorf("reading %d sent %s, want %s", i+1, got, requests[kind][i])
 					}
 					if has("removing") && reads["9"] != before {
@@ -211,8 +258,12 @@ func TestObserveNewCopy(t *testing.T) {
 							t.Errorf("reading %d: new copy recorded as %+v", i+1, r)
 						}
 					}
-					if got != next.want {
-						t.Errorf("reading %d lists %q: %s, want %s", i+1, next.lists, got, next.want)
+					want := next.want
+					if !proves {
+						want = strings.ReplaceAll(want, " 1:failed/1", failed1)
+					}
+					if got != want {
+						t.Errorf("reading %d lists %q: %s, want %s", i+1, next.lists, got, want)
 					}
 				}
 				if n := h.visited(j.ID); n != 1 {

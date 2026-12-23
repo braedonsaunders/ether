@@ -16,8 +16,8 @@ import (
 // keepRows is the one decoder of the arrays Keep reads: items, files, folder
 // nodes and links. It returns one row for each element, in its place. An
 // element that is null, does not decode, or lacks what identifies it (named)
-// is a zero row, and the error is then ErrListIncomplete; so it is for
-// anything but an array. A caller that counts rows, such as a pager, still
+// is a zero row, and the error is then errListOpen. Anything but an array is
+// ErrListIncomplete. A caller that counts rows, such as a pager, still
 // counts it.
 //
 // The rows beside an unreadable one are sightings: a listing shows them and
@@ -28,7 +28,7 @@ func keepRows[T any](raw json.RawMessage, named func(*T) bool) ([]T, error) {
 	for i := range odd {
 		if odd[i] {
 			var none T
-			rows[i], err = none, ErrListIncomplete
+			rows[i], err = none, errListOpen
 		}
 	}
 	return rows, err
@@ -73,7 +73,7 @@ func keepElements[T any](raw json.RawMessage, named func(*T) bool) (rows []T, od
 		uerr := json.Unmarshal(item, &row)
 		var other *json.UnmarshalTypeError
 		if bytes.Equal(item, []byte("null")) || uerr != nil && !errors.As(uerr, &other) || !named(&row) {
-			err = ErrListIncomplete
+			err = errListOpen
 			continue
 		}
 		rows[i], odd[i] = row, uerr != nil

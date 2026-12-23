@@ -50,7 +50,7 @@ type keptRD struct {
 	// gone answers the item read as missing; dead fails every link renewal.
 	// again: an add gets the torrent back at once, as item "added".
 	gone, dead, auth, again bool
-	status                  string
+	status                  string // of the item "kept"; empty is finished
 	hash, path              string
 	size                    int64
 	others                  []vault.TorrentFile // the item's other files, listed after the bound one
@@ -82,8 +82,11 @@ func (r *keptRD) handler(t *testing.T) http.Handler {
 		r.mu.Lock()
 		gone, dead, auth, again, another, status, hash, path := r.gone, r.dead, r.auth, r.again, r.another, r.status, r.hash, r.path
 		r.mu.Unlock()
-		if status == "" {
-			status = "downloaded"
+		state := func(id string) string {
+			if id != "kept" || status == "" {
+				return "downloaded"
+			}
+			return status
 		}
 		if auth {
 			w.WriteHeader(http.StatusUnauthorized)
@@ -95,7 +98,7 @@ func (r *keptRD) handler(t *testing.T) http.Handler {
 			var items []string
 			for id, held := range map[string]bool{"kept": !gone, "other": another} {
 				if held {
-					items = append(items, fmt.Sprintf(`{"id":"%s","hash":"%s","status":"%s","bytes":%d}`, id, hash, status, r.size))
+					items = append(items, fmt.Sprintf(`{"id":"%s","hash":"%s","status":"%s","bytes":%d}`, id, hash, state(id), r.size))
 				}
 			}
 			fmt.Fprintf(w, "[%s]", strings.Join(items, ","))
@@ -113,7 +116,7 @@ func (r *keptRD) handler(t *testing.T) http.Handler {
 				links += fmt.Sprintf(`,"https://rd.example/d/%d"`, i+2)
 			}
 			fmt.Fprintf(w, `{"id":"%s","hash":"%s","status":"%s","progress":100,"bytes":%d,"files":[%s],"links":[%s]}`,
-				id, hash, status, r.size, files, links)
+				id, hash, state(id), r.size, files, links)
 		case req.URL.Path == "/unrestrict/link":
 			if dead {
 				w.WriteHeader(http.StatusServiceUnavailable)
@@ -720,24 +723,28 @@ func TestKeptPlay(t *testing.T) {
 	}
 }
 
-// TestKeptPlayOtherItem: the recorded item is gone and its account holds
-// another finished item of the torrent. Before Keep has recorded it, Play
+// TestKeptPlayOtherItem: the recorded item is gone, or failed there, and its
+// account holds another finished item of the torrent. Before Keep has recorded it, Play
 // plays the torrent just as without Keep; once it is recorded, the kept Play
 // opens it, with no add, whether or not the lost one is still recorded.
 func TestKeptPlayOtherItem(t *testing.T) {
 	for _, tc := range []struct {
-		name  string
-		items []string // recorded, in order
-		held  bool
+		name   string
+		items  []string // recorded, in order
+		held   bool
+		status string // of the lost one, still listed; empty when it is gone
 	}{
-		{"not recorded yet", []string{"kept"}, false},
-		{"recorded beside the lost one", []string{"kept", "other"}, true},
-		{"recorded, the lost one settled", []string{"other"}, true},
+		{"not recorded yet", []string{"kept"}, false, ""},
+		{"recorded beside the lost one", []string{"kept", "other"}, true, ""},
+		{"recorded, the lost one settled", []string{"other"}, true, ""},
+		{"not recorded yet, the kept one failed", []string{"kept"}, false, "dead"},
+		{"recorded beside the failed one", []string{"kept", "other"}, true, "dead"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			run := func(kept bool) (*keptWorld, *core.Resolution, string) {
 				w := newKeptWorld(t, filmSetup())
-				w.rd.gone, w.rd.another, w.rd.again = true, true, true
+				w.rd.gone, w.rd.another, w.rd.again = tc.status == "", true, true
+				w.rd.status = tc.status
 				var record *keep.Held
 				if kept {
 					held := w.held

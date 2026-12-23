@@ -62,11 +62,14 @@ func (w worker) observe(ctx context.Context) error {
 		swapped = o.AccountFP != fp
 		if !swapped && o.CanShowPresence() {
 			l := listing(o)
-			l.CanMiss = o.CanProveAbsence()
+			l.CanMiss, l.Answered, l.Whole = o.CanProveAbsence(), o.Answered(), o.Whole()
+			stopped := false // a question did not leave: no other one will
+			l.StillAnswered = o.Answered
+			l.Over = func() bool { return stopped || o.Over() }
 			if lookup := o.MissingLookup(); lookup != nil {
-				l.StillComplete = func() bool { return o.MissingLookup() != nil }
 				l.CheckMissing = func(id, hash string) keep.RouteStatus {
 					answer := lookup(ctx, id)
+					stopped = stopped || debrid.KeepUnasked(answer.Err)
 					if at := observationRetry(now, answer.Err); at.After(retry) {
 						retry = at
 					}
@@ -78,7 +81,10 @@ func (w worker) observe(ctx context.Context) error {
 					// The torrent is bound, so no removal can begin after this
 					// check: one that is not there now is not there when the
 					// copy is recorded either (Store.readCopies).
-					if started, err := w.rec.RemovalStarted(ctx, o.CredentialFP, id, hash); started || err != nil {
+					if started, err := w.rec.RemovalStarted(ctx, o.CredentialFP, id, hash); err != nil {
+						stopped = true
+						return keep.NotAsked
+					} else if started {
 						return nil
 					}
 					files := make([]debrid.KeepFile, len(bound))
@@ -89,7 +95,10 @@ func (w worker) observe(ctx context.Context) error {
 					if at := observationRetry(now, err); at.After(retry) {
 						retry = at
 					}
-					if err != nil {
+					if debrid.KeepUnasked(err) {
+						stopped = true
+						return keep.NotAsked
+					} else if err != nil {
 						return nil
 					}
 					out := make([]keep.CopyFact, len(got))
@@ -127,8 +136,11 @@ func exactStatus(answer debrid.KeepLookup, hash string) keep.RouteStatus {
 	case answer.Answer == debrid.KeepGone:
 		return keep.RouteGone
 	case answer.Answer == debrid.KeepPresent && answer.Hash == hash:
-		if answer.State == debrid.ObservedFinished {
+		switch answer.State {
+		case debrid.ObservedFinished:
 			return keep.RoutePresent
+		case debrid.ObservedFailed:
+			return keep.RouteFailed
 		}
 		return keep.RoutePending
 	default:
@@ -136,19 +148,27 @@ func exactStatus(answer debrid.KeepLookup, hash string) keep.RouteStatus {
 	}
 }
 
-// A queue, transfer, failure or unknown row makes its hash uncertain.
-// Only a finished torrent can refresh a bound copy's confirmation date.
+// A queue, transfer or unknown row makes its hash uncertain, and so does a
+// failed one that does not count (ShowsFailed): one that does says that this
+// item is no copy. Only a finished torrent can refresh a bound copy's
+// confirmation date. Rows that contradict each other (Contradicted) say only
+// that their item is there.
 func listing(o debrid.Observation) keep.Listing {
-	l := keep.Listing{Items: make(map[string]keep.ListedCopy), Uncertain: make(map[string]bool), Current: o.Current}
-	for _, row := range o.Rows {
+	l := keep.Listing{Items: make(map[string]keep.ListedCopy), Place: make(map[string]int), Uncertain: make(map[string]bool), Current: o.Current}
+	for i, row := range o.Rows {
 		item := keep.ListedCopy{Hash: row.Hash}
-		if row.Kind == debrid.ObservedTorrent && row.State == debrid.ObservedFinished {
+		switch {
+		case o.Contradicted(row):
+			l.Uncertain[row.Hash] = true
+		case row.Kind == debrid.ObservedTorrent && row.State == debrid.ObservedFinished:
 			item.Status = keep.RoutePresent
-		} else {
+		case o.ShowsFailed(row):
+			item.Status = keep.RouteFailed
+		default:
 			l.Uncertain[row.Hash] = true
 		}
 		if row.Kind == debrid.ObservedTorrent {
-			l.Items[row.ID] = item
+			l.Items[row.ID], l.Place[row.ID] = item, i
 		}
 	}
 	return l

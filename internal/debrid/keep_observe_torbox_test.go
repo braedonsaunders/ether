@@ -579,6 +579,57 @@ func TestKeepObservationTorBoxRowCases(t *testing.T) {
 	}
 }
 
+// Two pages show the rows of their overlap twice. The matcher takes the later
+// row, or one still moving for one that was finished a moment ago and now
+// reads failed. Of a kept copy two rows that differ say nothing, as on one
+// page, and the same row twice is one row in a whole list.
+func TestKeepObservationTorBoxOverlapState(t *testing.T) {
+	const done, failed, moving = `"cached","download_present":true,"download_finished":true`, `"expired","download_finished":true`, `"downloading"`
+	for _, c := range []struct {
+		name, first, second string
+		want                ObservedState
+	}{
+		{"finished, then failed", done, failed, ObservedTransfer},
+		{"failed, then finished", failed, done, ObservedFinished},
+		{"failed twice", failed, failed, ObservedFailed},
+		{"moving, then failed", moving, failed, ObservedFailed},
+		{"finished, then moving", done, moving, ObservedTransfer},
+		{"moving, then finished", moving, done, ObservedFinished},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			s, _ := obsService(t, []string{config.DebridTorBox}, func(_ string, r *http.Request) (int, string) {
+				if r.URL.Path == tbQueuePath {
+					return 200, "[]"
+				}
+				start, end, state := 1, 1000, c.first
+				if r.URL.Query().Get("offset") == "950" {
+					start, end, state = 951, 1010, c.second
+				}
+				var rows []string
+				for i := start; i <= end; i++ {
+					row := done
+					if i == 960 {
+						row = state
+					}
+					rows = append(rows, fmt.Sprintf(`{"id":%d,"hash":"%040x","download_state":%s}`, i, i, row))
+				}
+				return 200, tbList(rows...)
+			})
+			o := s.ObserveKeepAccounts(keepReadContext(t.Context()), obsClock)[0]
+			if o.Err != nil || o.Coverage != CoverageComplete || len(o.Rows) != 1010 {
+				t.Fatalf("coverage %v, %d rows, %v", o.Coverage, len(o.Rows), o.Err)
+			}
+			r := o.Rows[959]
+			if r.ID != "960" || r.State != c.want {
+				t.Errorf("row %s reads %v, want %v", r.ID, r.State, c.want)
+			}
+			if o.Contradicted(r) != (c.first != c.second) || len(o.contradicted) > 1 || o.ShowsFailed(r) != (c.first == failed && c.second == failed) {
+				t.Errorf("contradicted %v, shows failed %v", o.contradicted, o.ShowsFailed(r))
+			}
+		})
+	}
+}
+
 // tbBaseListRequests is how many list requests the earlier reading made on
 // a stable account of n torrents: pages of 1,000 overlapping by 50, ending on
 // a short page or once the rows read passed the bound.
@@ -654,5 +705,47 @@ func TestKeepFilesTorBoxArchive(t *testing.T) {
 		if files, err := keepFiles(keepReadContext(t.Context()), p, testHash, "1"); err != nil || !slices.Equal(files, c.want) {
 			t.Errorf("%s: files %v, err %v", c.files, files, err)
 		}
+	}
+}
+
+// A list that moved is read again from its start. What the first try showed of
+// an item belongs to the same reading.
+func TestKeepObservationTorBoxStartedOver(t *testing.T) {
+	for _, before := range []string{"downloading", "expired"} {
+		t.Run(before, func(t *testing.T) {
+			pages := 0
+			s, _ := obsService(t, []string{config.DebridTorBox}, func(_ string, r *http.Request) (int, string) {
+				if r.URL.Path == tbQueuePath {
+					return 200, "[]"
+				}
+				pages++
+				start, end, state := 1, 1000, before
+				if r.URL.Query().Get("offset") == "950" {
+					start, end = 951, 1010
+					if pages == 2 {
+						start = 961 // the pages do not join
+					}
+				}
+				if pages > 2 {
+					state = "expired"
+				}
+				var rows []string
+				for i := start; i <= end; i++ {
+					row := "cached"
+					if i == 7 {
+						row = state
+					}
+					rows = append(rows, tbRow(fmt.Sprint(i), fmt.Sprintf("%040x", i), row))
+				}
+				return 200, tbList(rows...)
+			})
+			o := s.ObserveKeepAccounts(keepReadContext(t.Context()), obsClock)[0]
+			if pages != 4 || o.Err != nil || o.Coverage != CoverageComplete || len(o.Rows) != 1010 {
+				t.Fatalf("%d pages, coverage %v, %d rows, %v", pages, o.Coverage, len(o.Rows), o.Err)
+			}
+			if r := o.Rows[6]; r.State != ObservedFailed || o.Contradicted(r) != (before != "expired") {
+				t.Errorf("%+v, contradicted %v", r, o.contradicted)
+			}
+		})
 	}
 }

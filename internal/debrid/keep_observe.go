@@ -102,7 +102,9 @@ type Observation struct {
 	// held: Ether itself kept the reading from being made (the caller left, a
 	// Play goes first, a pause or a full slot), or the entry it was made for is
 	// not there any more, so it says nothing about the account.
-	held bool
+	held         bool
+	contradicted map[keepRowKey]bool // ids with rows that differ
+	deadline     time.Time           // of every request of a scheduled reading
 }
 
 // keepReach is how far a walk of the list got, told by the code that reads the
@@ -148,11 +150,46 @@ func (o Observation) CanProveAbsence() bool {
 	return o.Identified() && o.Coverage == CoverageComplete && o.Absence && o.Err == nil
 }
 
+// Answered reports a reading whose every list request got a whole, proper
+// answer: none was refused, failed or cut. What a row of it says about its own
+// item can be relied on, whatever other rows, the queue or the end of the walk
+// leave open. An exact question ends that only when the account refuses it
+// (exactRefused); any other bad answer is about its one item. Ask again after
+// one.
+func (o Observation) Answered() bool {
+	return o.CanShowPresence() && o.whole.complete() && (o.whole == nil || !o.whole.failed.Load()) &&
+		(o.Err == nil || errors.Is(o.Err, errListOpen) || errors.Is(o.Err, errListUnsettled) || IsListBudgetStop(o.Err))
+}
+
+// Whole reports an answered reading walked to its end with nothing left out:
+// an item without a row is not listed. Whether it is gone then is
+// CanProveAbsence's question.
+func (o Observation) Whole() bool {
+	return o.Answered() && o.Coverage == CoverageComplete && o.Err == nil
+}
+
+// ShowsFailed reports that row says its item failed.
+func (o Observation) ShowsFailed(row ObservedItem) bool {
+	return row.Kind == ObservedTorrent && row.State == ObservedFailed && o.Answered() && !o.Contradicted(row)
+}
+
+// Contradicted reports that the walk showed the row's id again, on the same
+// page or another, with another hash or state, or with one it could not read.
+// Then no row of it says anything but that the item is there. The same row
+// twice is one row: a list can move while its pages are read.
+func (o Observation) Contradicted(row ObservedItem) bool {
+	return o.contradicted[keepRowKey{row.Kind, row.ID}]
+}
+
+// Over reports that the time for the reading's requests is up: what was not
+// asked yet will not be.
+func (o Observation) Over() bool { return !o.deadline.IsZero() && !time.Now().Before(o.deadline) }
+
 // MissingLookup returns an exact torrent check only for a scheduled
 // reading with a complete walk that cannot prove loss alone: TorBox's queue
 // and torrents, and an AllDebrid list above adListAlone rows.
 func (o Observation) MissingLookup() func(context.Context, string) KeepLookup {
-	if !o.QueueRead && !o.byID || o.Coverage != CoverageComplete || o.Err != nil || !o.Identified() || !o.whole.complete() {
+	if !o.QueueRead && !o.byID || !o.Whole() {
 		return nil
 	}
 	return o.lookupMissing
@@ -160,10 +197,10 @@ func (o Observation) MissingLookup() func(context.Context, string) KeepLookup {
 
 // CopyFacts asks a finished item (hash, then id) that the reading listed
 // for the bound files of a kept torrent (keepCopyFacts), whose recorded item
-// is missing. Only for a reading that can prove that item gone, by its whole
-// list or by an exact lookup: no other one needs a new copy.
+// cannot be used: it failed, or it is missing from a reading that can prove
+// it gone. The reader decides which (keep.Listing).
 func (o Observation) CopyFacts() func(context.Context, string, string, []KeepFile) ([]KeepCopyFact, error) {
-	if !o.CanProveAbsence() && o.MissingLookup() == nil || o.Coverage != CoverageComplete || o.Err != nil || !o.Identified() || !o.whole.complete() {
+	if !o.Answered() {
 		return nil
 	}
 	return o.copyFacts
@@ -395,18 +432,46 @@ var errKeepReadSlow = errors.New("debrid: the account did not answer in time")
 // background lane, within 20 s.
 func (s *Service) readForKeep(ctx context.Context, e *entry, current func() bool, fn func(context.Context) error) error {
 	if !current() || core.ExplicitPlay(ctx) {
-		return ErrListIncomplete
+		return keepUnsent{ErrListIncomplete}
 	}
 	ctx, cancel := context.WithTimeoutCause(core.WithIndexerPurpose(core.WithKeptBackground(ctx), core.IndexerPurposeKeep), keepReadTimeout, errKeepReadSlow)
 	defer cancel()
 	if err := e.blocked(s.now()); err != nil {
-		return err
+		return keepUnsent{err}
 	}
 	if err := e.acquire(ctx); err != nil {
-		return err
+		return keepUnsent{err}
 	}
 	defer e.release()
 	return e.withCooldown(fn(ctx))
+}
+
+// keepUnsent is why a Keep reading sent nothing.
+type keepUnsent struct{ error }
+
+func (e keepUnsent) Unwrap() error { return e.error }
+
+// exactRefused reports that the service refused the account and not the one
+// item it was asked about: its key, its plan, its rate limit, also as the
+// pause that follows one. Then nothing of the reading counts.
+func exactRefused(err error) bool {
+	return errors.Is(err, ErrAuth) || errors.Is(err, ErrRateLimited) || errors.Is(err, core.ErrDebridThrottled) ||
+		!exactHeld(err) && !core.SourceRetryAt(err).IsZero()
+}
+
+// exactHeld reports that Ether itself sent nothing: Play goes first, there is
+// no free slot, its own budget is used up, or it pauses a service that fails.
+// That is no answer, so what was answered before it stands.
+func exactHeld(err error) bool {
+	return errors.As(err, &keepUnsent{}) || slices.ContainsFunc([]error{core.ErrBudgetExhausted, core.ErrForegroundOnly, errKeepLookupAccount},
+		func(own error) bool { return errors.Is(err, own) })
+}
+
+// KeepUnasked reports that an exact question was never put to its item: it was
+// refused or held back, or the time was up before it could leave. The next one
+// would get no further.
+func KeepUnasked(err error) bool {
+	return exactRefused(err) || exactHeld(err) || errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, ErrTransport)
 }
 
 const keepQueuedPrefix = "queued:"
@@ -460,7 +525,7 @@ func keepADRows(data json.RawMessage) (rows []keepListed[adListed], one bool, er
 	if one = bytes.HasPrefix(raw, []byte("{")); one {
 		raw = slices.Concat([]byte("["), raw, []byte("]"))
 	}
-	rows, err = keepListedRows(raw, func(m *adListed) bool { return m.ID != "" && m.Hash != "" })
+	rows, err = keepListedRows(raw, func(m *adListed) bool { return m.ID != "" })
 	return rows, one, err
 }
 
@@ -501,7 +566,8 @@ type keepWhole struct {
 	// whole answer: each provider says itself when its 204 is one
 	// (apiRequest.statesEmpty).
 	part atomic.Bool
-	// failed: a request got no answer, or the provider's server failed.
+	// failed: a request got no answer, or the provider's server failed, or
+	// the account refused an exact question.
 	failed atomic.Bool
 	asked  atomic.Bool // the last request was answered or failed, not held back here
 	outer  *keepWhole
@@ -583,12 +649,17 @@ func (s *Service) ObserveKeepAccount(ctx context.Context, providerID string, clo
 	}
 	deadline := time.Now().Add(keepReadTimeout)
 	o := s.observeKeepAccount(ctx, e, e.config(), clock)
+	o.deadline = deadline
 	if facts := o.copyFacts; facts != nil {
 		o.copyFacts = func(ctx context.Context, hash, id string, bound []KeepFile) ([]KeepCopyFact, error) {
 			// Share the walk's timeout, as the exact lookups do.
 			ctx, cancel := context.WithDeadline(ctx, deadline)
 			defer cancel()
-			return facts(ctx, hash, id, bound)
+			got, err := facts(ctx, hash, id, bound)
+			if exactRefused(err) {
+				o.whole.fail()
+			}
+			return got, err
 		}
 	}
 	if o.QueueRead || o.byID {
@@ -601,7 +672,11 @@ func (s *Service) ObserveKeepAccount(ctx context.Context, providerID string, clo
 			// Release the slot between requests and share the walk's timeout.
 			ctx, cancel := context.WithDeadline(ctx, deadline)
 			defer cancel()
-			return s.LookupKeepItem(context.WithValue(ctx, keepWholeKey{}, whole), providerID, credential, ObservedTorrent, id)
+			k := s.LookupKeepItem(ctx, providerID, credential, ObservedTorrent, id)
+			if exactRefused(k.Err) {
+				whole.fail()
+			}
+			return k
 		}
 	}
 	return o

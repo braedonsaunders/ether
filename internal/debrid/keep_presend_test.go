@@ -145,6 +145,7 @@ var keepPreSendSentinels = []struct {
 	{"errLinkExpired", errLinkExpired, KeepPreSendAbort},
 	{"errLinkMoved", errLinkMoved, KeepPreSendAbort},
 	{"errListNotCounted", errListNotCounted, KeepPreSendAbort},
+	{"errListOpen", errListOpen, KeepPreSendAbort},
 	{"errListUnsettled", errListUnsettled, KeepPreSendAbort},
 	{"errMalformedProviderLink", errMalformedProviderLink, KeepPreSendAbort},
 	{"errMissingContentRange", errMissingContentRange, KeepPreSendAbort},

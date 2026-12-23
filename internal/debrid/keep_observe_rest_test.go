@@ -220,7 +220,7 @@ func TestKeepObservationDebridLinkOneRequest(t *testing.T) {
 		if len(calls) != 1 || calls[0] != (call{"", "100"}) || len(o.Rows) != c.rows || o.Coverage != c.coverage {
 			t.Errorf("%d items: requests %+v (earlier 1), %d rows, coverage %d", c.items, calls, len(o.Rows), o.Coverage)
 		}
-		if c.items >= 100 && o.Err != ErrListIncomplete {
+		if c.items >= 100 && o.Err != errListOpen {
 			t.Errorf("%d items: err %v", c.items, o.Err)
 		}
 	}
@@ -244,7 +244,7 @@ func TestKeepObservationDebridLinkOneRequest(t *testing.T) {
 			return inner.RoundTrip(r)
 		})}
 		o := s.ObserveKeepAccounts(keepReadContext(t.Context()), obsClock)[0]
-		if lists != 1 || len(o.Rows) != 100 || o.Coverage != CoveragePartial || o.Err != ErrListIncomplete {
+		if lists != 1 || len(o.Rows) != 100 || o.Coverage != CoveragePartial || o.Err != errListOpen {
 			t.Errorf("%d list requests, %d rows, coverage %d, err %v", lists, len(o.Rows), o.Coverage, o.Err)
 		}
 	})
@@ -259,7 +259,7 @@ func TestKeepObservationDebridLinkOneRequest(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			o, calls := read(t, func() (int, string) { return 200, c.answer })
-			if len(calls) != 1 || len(o.Rows) != c.rows || o.Coverage != CoveragePartial || o.Err != ErrListIncomplete {
+			if len(calls) != 1 || len(o.Rows) != c.rows || o.Coverage != CoveragePartial || o.Err != map[bool]error{true: errListOpen, false: ErrListIncomplete}[c.rows > 0] {
 				t.Errorf("%d requests, %d rows, coverage %d, err %v", len(calls), len(o.Rows), o.Coverage, o.Err)
 			}
 		})
@@ -350,7 +350,7 @@ func TestKeepObservationDebridLinkWindow(t *testing.T) {
 			used := func(n int) int { return n - left }
 			s, _ := dlWindowService(t, listing, used)
 			o := s.ObserveKeepAccounts(keepReadContext(t.Context()), obsClock)[0]
-			if left > 1 && (len(o.Rows) != 100 || o.Err != ErrListIncomplete) {
+			if left > 1 && (len(o.Rows) != 100 || o.Err != errListOpen) {
 				t.Fatalf("%d rows, err %v", len(o.Rows), o.Err)
 			}
 			files, err := o.Files(keepReadContext(t.Context()), testHash, "1")
@@ -1024,9 +1024,9 @@ func TestKeepCopyFacts(t *testing.T) {
 	}
 }
 
-// TestObservationCopyFacts: a possible copy is read only after a whole walk
-// of an account on which a recorded item can be proven gone, by the listing
-// itself or by an exact lookup.
+// TestObservationCopyFacts: a possible copy can be read after a reading whose
+// every answer came whole, on every account: whether the recorded item is
+// unusable is for the reader to say.
 func TestObservationCopyFacts(t *testing.T) {
 	_, whole := withKeepWhole(t.Context())
 	read := func(context.Context, string, string, []KeepFile) ([]KeepCopyFact, error) { return nil, nil }
@@ -1039,9 +1039,15 @@ func TestObservationCopyFacts(t *testing.T) {
 		{"a lookup by id proves it", func(o *Observation) {
 			o.QueueRead, o.lookupMissing = true, func(context.Context, string) KeepLookup { return KeepLookup{} }
 		}, true},
-		{"nothing proves it", func(*Observation) {}, false},
-		{"a listing in part", func(o *Observation) { o.Absence, o.Coverage = true, CoveragePartial }, false},
-		{"a failed walk", func(o *Observation) { o.Absence, o.Err = true, ErrListIncomplete }, false},
+		{"nothing proves it", func(*Observation) {}, true},
+		{"a row that cannot be read", func(o *Observation) { o.Coverage, o.Err = CoveragePartial, errListOpen }, true},
+		{"a list that moved while it was read", func(o *Observation) { o.Coverage, o.Err = CoveragePartial, errKeepListChanged }, true},
+		{"a row between two pages that cannot be read", func(o *Observation) { o.Coverage, o.Err = CoveragePartial, errRDRowUnread }, true},
+		{"a listing of another form", func(o *Observation) { o.Coverage, o.Err = CoveragePartial, ErrListIncomplete }, false},
+		{"a later page refused", func(o *Observation) { o.Coverage, o.Err = CoveragePartial, ErrRateLimited }, false},
+		{"an answer in part", func(o *Observation) { _, o.whole = withKeepWhole(t.Context()); o.whole.part.Store(true) }, false},
+		{"a request without an answer", func(o *Observation) { _, o.whole = withKeepWhole(t.Context()); o.whole.failed.Store(true) }, false},
+		{"a failed walk", func(o *Observation) { o.Absence, o.Coverage, o.Err = true, CoverageFailed, ErrListIncomplete }, false},
 		{"another account now", func(o *Observation) { o.Absence, o.Current = true, func() bool { return false } }, false},
 	} {
 		o := Observation{ProviderID: "p", Kind: "k", AccountFP: "a", CredentialFP: "c", At: obsTime, Coverage: CoverageComplete,

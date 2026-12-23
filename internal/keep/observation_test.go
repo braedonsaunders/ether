@@ -481,8 +481,9 @@ func TestObservationPlans(t *testing.T) {
 	check(t, err)
 	for _, q := range []planRow{
 		{"earliest", "keep_routes_due", earliestAccountSQL, nil},
-		{"selective", "keep_routes_account", trackedRoutesSQL(store.DialectOf(db)), []any{1, "other1"}},
-		{"common", "keep_routes_account", trackedRoutesSQL(store.DialectOf(db)), []any{1, "a"}},
+		{"replaced accounts", "keep_routes_due", `UPDATE keep_routes SET next_due=0 WHERE next_due=-1`, nil},
+		{"selective", "keep_routes_account", trackedRoutesSQL(true), []any{"other1"}},
+		{"common", "keep_routes_account", trackedRoutesSQL(true), []any{"a"}},
 	} {
 		plan := explain(t, db, q.query, q.args)
 		// For the fingerprint that dominates history PostgreSQL can
@@ -515,10 +516,10 @@ func TestObservationWritePlan(t *testing.T) {
 	const n = 300
 	args := []any{2}
 	for i := range n {
-		args = append(args, "p", 102+i, fmt.Sprint("item", 102+i))
+		args = append(args, "p", 102+i, fmt.Sprint("item", 102+i), 1)
 	}
 	query := readWriteSQL(store.DialectOf(db), "misses=0,first_miss_at=NULL", n)
-	args = append(args, "a", 2)
+	args = append(args, "a")
 	plans := map[string]string{"custom": explain(t, db, query, args)}
 	if pg {
 		plans["generic"] = genericPlan(t, db, query)
@@ -530,6 +531,34 @@ func TestObservationWritePlan(t *testing.T) {
 	}
 	if got := must(changedRows(db.ExecContext(ctx, query, args...))); got != n {
 		t.Errorf("%d copies written, want %d", got, n)
+	}
+}
+
+// Failed copies off the schedule are found through the torrents that are
+// kept, and what a reading says of a torrent is written through its hold: a
+// large history of other routes is not walked.
+func TestUnscheduledFailuresPlan(t *testing.T) {
+	ctx := t.Context()
+	s, db, _ := newTestStore(t)
+	trackedCopy(t, s, 1, "p", "a", "1")
+	must(db.ExecContext(ctx, `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<4000)
+ INSERT INTO keep_holds(protocol,content_key,created_at) SELECT 'torrent','old'||CAST(i AS TEXT),1 FROM n`))
+	must(db.ExecContext(ctx, `INSERT INTO keep_routes(hold_id,provider_id,account_fp,item_id,status,origin,updated_at)
+ SELECT id,'p','a','old'||CAST(id AS TEXT),'present','matched',1 FROM keep_holds WHERE content_key LIKE 'old%'`))
+	for _, table := range []string{"keep_holds", "keep_routes", "keep_bindings"} {
+		must(db.ExecContext(ctx, "ANALYZE "+table))
+	}
+	for _, q := range []struct {
+		query string
+		args  []any
+	}{
+		{`UPDATE keep_routes SET next_due=0 WHERE ` + unscheduledFailures, nil},
+		{markOpenSQL(2), []any{1, 1, "a", 1, 2}},
+	} {
+		plan := explain(t, db, q.query, q.args)
+		if strings.Contains(plan, "SCAN keep_routes") || strings.Contains(plan, "Seq Scan on keep_routes") {
+			t.Errorf("%s: %s", q.query, plan)
+		}
 	}
 }
 
@@ -1050,7 +1079,7 @@ func TestObservationMixedAnswers(t *testing.T) {
 					l.Items["7"] = ListedCopy{Hash: hash}
 					l.Uncertain = map[string]bool{hash: true}
 				}
-				l.StillComplete = func() bool { return !partial }
+				l.StillAnswered = func() bool { return !partial }
 				l.CheckMissing = func(id, hash string) RouteStatus {
 					if !seed && id == fmt.Sprint(tc.special) {
 						return tc.answer

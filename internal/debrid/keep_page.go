@@ -173,6 +173,7 @@ func keepNewest(ctx context.Context, p Provider) ([]ObservedItem, error) {
 			return nil, err
 		}
 		for _, r := range page {
+			r = r.once()
 			form.add(ObservedTorrent, r.ID, r.Hash, classifyKeepRow(r))
 		}
 	case *offcloud:
@@ -199,13 +200,13 @@ func (p *offcloud) keepHistory(ctx context.Context, get apiRequest) ([]keepListe
 	if err != nil {
 		return nil, err
 	}
-	return keepListedRows(data, func(r *keepCloudRow) bool { return r.OriginalLink != "" })
+	return keepListedRows(data, func(r *keepCloudRow) bool { return r.RequestID+r.OriginalLink != "" })
 }
 
 // keepRDForm reports that the rows of a page of Real-Debrid's list, the answer
 // to r, are as many as its count and Ether's request allow, and that no id is
 // there with two hashes. Without a count no rows are no answer. A row that is
-// there twice is one: the second is left out in its place.
+// there twice is one: the second counts as one that cannot be read.
 func keepRDForm(r apiRequest, page []rdListItem) bool {
 	hashes := map[string]string{}
 	for i, it := range page {
@@ -217,7 +218,7 @@ func keepRDForm(r apiRequest, page []rdListItem) bool {
 			if known != hash {
 				return false
 			}
-			page[i] = rdListItem{unread: true}
+			page[i].unread, page[i].again = true, true
 		}
 		hashes[id] = hash
 	}

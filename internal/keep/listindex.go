@@ -331,7 +331,7 @@ func (s *Store) listFlush(ctx context.Context, m *listMarks, evidence []string) 
 
 func marks(n int) string { return strings.TrimSuffix(strings.Repeat("?,", n), ",") }
 
-func anys(ids []int64) []any {
+func anys[T any](ids []T) []any {
 	out := make([]any, len(ids))
 	for i, id := range ids {
 		out[i] = id

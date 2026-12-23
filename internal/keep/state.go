@@ -36,6 +36,7 @@ const (
 	NeedPinUnavailable         // the title's pinned release cannot be had
 	NeedRemovedRepeatedly      // lost again and again: automatic put-back stopped
 	NeedSelectFiles
+	NeedFailedOnAccount // the provider marks the chosen release's copy failed and nothing is replacing it
 )
 
 // State is a kept title's state: Detail is set for NotHeld, Need for
@@ -49,7 +50,7 @@ type State struct {
 var (
 	kindNames   = [...]string{"", "ready", "not-held", "needs-you"}
 	detailNames = [...]string{"", "looking", "looking-another", "downloading", "waiting", "not-released", "no-release", "adds-off"}
-	needNames   = [...]string{"", "nothing-added", "gone-from-account", "account-full-or-paused", "pin-unavailable", "removed-repeatedly", "select-files"}
+	needNames   = [...]string{"", "nothing-added", "gone-from-account", "account-full-or-paused", "pin-unavailable", "removed-repeatedly", "select-files", "failed-on-account"}
 )
 
 // String is the stored and logged form: "ready", "not-held/looking",
@@ -77,6 +78,7 @@ const (
 	RoutePresent RouteStatus = "present" // listed on the account, or served at once
 	RouteCached  RouteStatus = "cached"  // a service without items says it can serve it
 	RoutePending RouteStatus = "pending" // added, still downloading
+	RouteFailed  RouteStatus = "failed"  // listed, marked failed by two whole reads
 	RouteGone    RouteStatus = "gone"    // absent from two complete reads: lost
 )
 
@@ -142,9 +144,10 @@ const (
 	heldPending               // only downloading
 	heldGone                  // every route lost, or every one that had this file
 	heldUncovered             // no known selection, lost ones included, has this file
+	heldFailed                // the covering copies left are failed on the provider
 )
 
-var heldNames = [...]string{"none", "present", "pending", "gone", "uncovered"}
+var heldNames = [...]string{"none", "present", "pending", "gone", "uncovered", "failed"}
 
 func (h held) String() string { return heldNames[h] }
 
@@ -154,7 +157,7 @@ func routesHeld(routes []FileRoute) held {
 	if len(routes) == 0 {
 		return heldNone
 	}
-	left, lost, pending := false, false, false
+	left, lost, pending, failed := false, false, false, false
 	for _, r := range routes {
 		left = left || r.Status != RouteGone
 		switch {
@@ -163,6 +166,8 @@ func routesHeld(routes []FileRoute) held {
 			return heldPresent
 		case r.Status == RoutePending:
 			pending = true
+		case r.Status == RouteFailed:
+			failed = true
 		case r.Status == RouteGone:
 			lost = true
 		}
@@ -170,6 +175,8 @@ func routesHeld(routes []FileRoute) held {
 	switch {
 	case pending:
 		return heldPending
+	case failed:
+		return heldFailed
 	case left && !lost:
 		return heldUncovered
 	}
@@ -196,7 +203,7 @@ func StateOf(in Input) State {
 func decide(v view) State {
 	needs := func(n Need) State { return State{Kind: NeedsYou, Need: n} }
 	notHeld := func(d Detail) State { return State{Kind: NotHeld, Detail: d} }
-	lost := v.bound && v.held == heldGone
+	gone, failed := v.bound && v.held == heldGone, v.bound && v.held == heldFailed
 	switch {
 	// A strict pin comes first: the keep cannot hold anything else.
 	case v.pin == PinUnavailable:
@@ -210,10 +217,12 @@ func decide(v view) State {
 		return needs(NeedNothingAdded)
 	case v.job == JobWaitedTooLong:
 		return needs(NeedAccountFullPaused)
-	case v.job == JobNone && (lost || !v.bound) && v.losses >= RepeatedLosses:
+	case v.job == JobNone && (gone || !v.bound) && v.losses >= RepeatedLosses:
 		return needs(NeedRemovedRepeatedly)
-	case lost && v.job == JobNone:
+	case gone && v.job == JobNone:
 		return needs(NeedGoneFromAccount)
+	case failed && v.job == JobNone:
+		return needs(NeedFailedOnAccount)
 	case v.job == JobUnreleased && !v.bound:
 		return notHeld(NotReleased)
 	case v.job == JobDownloading, v.held == heldPending:
@@ -224,7 +233,7 @@ func decide(v view) State {
 		return notHeld(AddsOff)
 	case v.job == JobWaiting:
 		return notHeld(Waiting)
-	case v.job == JobLookingAnother, lost:
+	case v.job == JobLookingAnother, gone, failed:
 		return notHeld(LookingAnother)
 	}
 	return notHeld(Looking)

@@ -541,8 +541,8 @@ func TestNewCopyBudget(t *testing.T) {
 
 // TestNewCopyBudgetByHold: the copies of one torrent are read together or
 // not at all, since only together they say that a title is lost, and each
-// torrent has its turn. One with more copies than a reading's budget is
-// never decided by them.
+// torrent has its turn. One with more copies than a reading's budget has the
+// newest of them read, and is not lost while others are left.
 func TestNewCopyBudgetByHold(t *testing.T) {
 	w, _ := newListWorld(t)
 	const n = 12
@@ -577,13 +577,13 @@ func TestNewCopyBudgetByHold(t *testing.T) {
 			t.Errorf("reading %d asked for %d copies", reading, len(asked))
 		}
 		for hold, got := range per {
-			if hold == 0 || got != 2 {
+			if hold == 0 && got != maxMissingChecks || hold != 0 && got != 2 {
 				t.Errorf("reading %d asked for %d copies of torrent %d", reading, got, hold)
 			}
 		}
 	}
-	if len(seen) != n {
-		t.Errorf("%d of %d torrents were read", len(seen), n)
+	if len(seen) != n+1 {
+		t.Errorf("%d of %d torrents were read", len(seen), n+1)
 	}
 	for i, h := range holds {
 		want := RouteGone
@@ -621,32 +621,37 @@ func TestBudgetedStart(t *testing.T) {
 	}
 }
 
-// TestNewCopyUnkeptMeanwhile: a torrent nothing is bound to any more is not
-// read.
+// TestNewCopyUnkeptMeanwhile: a copy read for a torrent nothing is bound to
+// any more is not recorded.
 func TestNewCopyUnkeptMeanwhile(t *testing.T) {
 	ctx := t.Context()
 	w := newReadyWorld(t)
-	keeps := map[string]Keep{}
+	keeps, holds := map[string]Keep{}, map[string]Hold{}
 	l := observed(nil)
 	for i := 1; i <= 2; i++ {
 		k, h := trackedCopy(t, w.s, i, "p", "a", fmt.Sprint(i))
 		id := fmt.Sprint("new", i)
-		keeps[id], l.Items[id] = k, ListedCopy{Hash: h.ContentKey, Status: RoutePresent}
+		keeps[id], holds[id], l.Items[id] = k, h, ListedCopy{Hash: h.ContentKey, Status: RoutePresent}
 	}
-	var asked []string
+	first := ""
 	l.CopyFacts = func(id, _ string, _ []BoundFile) []CopyFact {
-		asked = append(asked, id)
-		for other, k := range keeps {
-			if other != id {
-				must(w.s.RemoveReason(ctx, k.ID, owner))
+		if first == "" {
+			first = id
+			for other, k := range keeps {
+				if other != id {
+					must(w.s.RemoveReason(ctx, k.ID, owner))
+				}
 			}
 		}
-		return nil
+		return []CopyFact{CopyHas}
 	}
 	w.clock.db = w.clock.db.Add(accountInterval)
 	check(t, w.s.CompleteRead(ctx, must(w.s.StartRead(ctx, "p", "a")), l))
-	if len(asked) != 1 {
-		t.Errorf("asked %v", asked)
+	for id, h := range holds {
+		recorded := slices.ContainsFunc(must(w.s.AllRoutes(ctx, h.ID)), func(r Route) bool { return r.ItemID == id })
+		if recorded != (id == first) {
+			t.Errorf("%s recorded %v, the first was %s", id, recorded, first)
+		}
 	}
 }
 
@@ -928,6 +933,9 @@ func TestReadRoutesAscend(t *testing.T) {
 		{"replaced accounts again", func(ctx context.Context, _ *readyWorld, s *Store, _ ReadStart, _ Listing) error {
 			return s.PrepareAccountReads(ctx, nil)
 		}},
+		{"replaced accounts again, beside a failed copy off the schedule", func(ctx context.Context, _ *readyWorld, s *Store, _ ReadStart, _ Listing) error {
+			return s.PrepareAccountReads(ctx, nil)
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
@@ -954,8 +962,11 @@ func TestReadRoutesAscend(t *testing.T) {
 			}
 			w.clock.db = w.clock.db.Add(accountInterval)
 			a := must(w.s.StartRead(ctx, "p", "a"))
-			if tc.name == "replaced accounts again" {
+			if strings.HasPrefix(tc.name, "replaced accounts again") {
 				must(w.db.ExecContext(ctx, `UPDATE keep_routes SET next_due=-1`))
+			}
+			if strings.HasSuffix(tc.name, "off the schedule") {
+				must(w.db.ExecContext(ctx, `UPDATE keep_routes SET next_due=NULL,status='failed' WHERE hold_id=?`, first.ID))
 			}
 			if store.DialectOf(w.db) != store.Postgres {
 				check(t, tc.run(ctx, w, w.s, a, l)) // SQLite serializes writers

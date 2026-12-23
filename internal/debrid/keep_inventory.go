@@ -133,6 +133,8 @@ func classifyKeepRow(row any) ObservedState {
 		case "error", "failed", "canceled", "cancelled":
 			return ObservedFailed
 		}
+	case keepTorrinRow:
+		return classifyKeepRow(r.torrinJob)
 	case torrinJob:
 		if r.ready() {
 			return ObservedFinished
@@ -176,14 +178,14 @@ func (p *realDebrid) keepListRows(ctx context.Context, r apiRequest) ([]rdListIt
 	if err := p.do(ctx, r, &body); err != nil {
 		return nil, err
 	}
-	rows, _ := keepListedRows(body, func(r *rdListItem) bool { return r.Hash != "" })
+	rows, _ := keepListedRows(body, func(r *rdListItem) bool { return r.ID+r.Hash != "" })
 	if rows == nil && len(body) != 0 { // a 204 has no body
 		return nil, ErrListIncomplete
 	}
 	page := make([]rdListItem, len(rows))
 	for i, l := range rows {
 		page[i] = l.Row
-		page[i].unread = strings.TrimSpace(l.Row.ID) == ""
+		page[i].unread = strings.TrimSpace(l.Row.ID) == "" || l.Row.Hash == ""
 		page[i].odd = l.State == ObservedUnknown
 	}
 	if slices.ContainsFunc(page, func(it rdListItem) bool {
@@ -201,12 +203,39 @@ func (o *Observation) walk(ctx context.Context, p Provider, form *keepForm) erro
 	seen := map[keepRowKey]int{} // index+1 in o.Rows
 	var partial error
 	_, isOffcloud := p.(*offcloud)
+	// saw is given every row of every page as it was read, before a pager drops
+	// or replaces one. Every id is remembered with what its first row says,
+	// whatever is wrong with the rest of the row or whether it is a torrent of
+	// ours.
+	said := map[keepRowKey]ObservedItem{}
+	saw := func(kind ItemKind, hash, id string, state ObservedState) {
+		key, row := keepRowKey{kind, id}, ObservedItem{kind, id, strings.ToLower(hash), state}
+		if first, again := said[key]; !again {
+			said[key] = row
+		} else if first != row {
+			if o.contradicted == nil {
+				o.contradicted = map[keepRowKey]bool{}
+			}
+			o.contradicted[key] = true
+		}
+	}
+	// takes is given the rows the pages add up to: no id comes twice in them.
+	taken := map[keepRowKey]bool{}
+	takes := func(kind ItemKind, hash, id string, state ObservedState) {
+		saw(kind, hash, id, state)
+		key := keepRowKey{kind, id}
+		if taken[key] {
+			partial = worseListErr(partial, errListOpen)
+		}
+		taken[key] = true
+	}
 	add := func(kind ItemKind, hash, id string, state ObservedState) {
+		takes(kind, hash, id, state)
 		form.add(kind, id, hash, state)
 		it, ok := keepRowOf(p, kind, id, hash, state)
 		switch {
 		case !ok:
-			partial = ErrListIncomplete
+			partial = worseListErr(partial, errListOpen)
 			return
 		case it.Kind == 0:
 			return
@@ -218,7 +247,7 @@ func (o *Observation) walk(ctx context.Context, p Provider, form *keepForm) erro
 		if i == 0 && len(seen) >= rdListMaxRows {
 			// The row bound counts distinct ids: an id already read never
 			// meets it.
-			partial = ErrListIncomplete
+			partial = worseListErr(partial, errListOpen)
 			o.reach.limits(kind)
 			return
 		}
@@ -226,7 +255,6 @@ func (o *Observation) walk(ctx context.Context, p Provider, form *keepForm) erro
 			// An id seen twice leaves the reading incomplete. A failed or
 			// unknown row never took an id from the matcher before, so a
 			// usable row after one replaces it, in its own place.
-			partial = ErrListIncomplete
 			prev := &o.Rows[i-1]
 			if prev.Kind == 0 {
 				return // this id already named conflicting hashes
@@ -251,12 +279,16 @@ func (o *Observation) walk(ctx context.Context, p Provider, form *keepForm) erro
 			ctx, whole := withKeepWhole(ctx)
 			page, err := p.keepListRows(ctx, r)
 			part = part || err == nil && !whole.complete() // not one that is read again in smaller pages
+			for _, r := range page {
+				saw(ObservedTorrent, r.Hash, r.ID, classifyKeepRow(r))
+			}
 			return page, err
 		})
 		for i, r := range rows {
 			if i == keepPageRows { // the newest page, as an add reads it
 				o.reach.page, _ = form.done()
 			}
+			r = r.once()
 			add(ObservedTorrent, r.Hash, r.ID, classifyKeepRow(r)) // one it could not read has neither
 		}
 		// Ether's own limit ends a reading too, once a page was read.
@@ -266,7 +298,7 @@ func (o *Observation) walk(ctx context.Context, p Provider, form *keepForm) erro
 		}
 		if IsListBudgetStop(err) && (partial != nil || len(rows) == 0) {
 			// A skipped row, or no validated page: not a clean newest-first prefix.
-			return ErrListIncomplete
+			return errListOpen
 		}
 		if err != nil {
 			return err
@@ -286,8 +318,11 @@ func (o *Observation) walk(ctx context.Context, p Provider, form *keepForm) erro
 			add(ObservedTorrent, r.Row.Hash, id, r.State)
 		}
 		o.reach.ended = rows != nil && !one
-		if err != nil || one {
-			return ErrListIncomplete
+		if one {
+			return ErrListIncomplete // one magnet, not the list
+		}
+		if err != nil {
+			return err
 		}
 		if len(rows) > adListAlone {
 			o.Absence, o.byID = false, true
@@ -304,7 +339,10 @@ func (o *Observation) walk(ctx context.Context, p Provider, form *keepForm) erro
 		if queueErr != nil && !errors.Is(queueErr, ErrListIncomplete) {
 			return queueErr
 		}
-		rows, ended, err := p.keepTorrents(ctx)
+		rows, shown, ended, err := p.keepTorrents(ctx)
+		for _, r := range shown {
+			saw(ObservedTorrent, r.Row.Hash, keepTBID(r.Row.ID), r.State)
+		}
 		for _, r := range rows {
 			add(ObservedTorrent, r.Row.Hash, keepTBID(r.Row.ID), r.State)
 		}
@@ -313,7 +351,7 @@ func (o *Observation) walk(ctx context.Context, p Provider, form *keepForm) erro
 			o.reach.limits(ObservedQueue)
 		}
 		listed := partial
-		partial = queueErr
+		partial = queueErr // alone for a moment, for QueueRead
 		for _, q := range queued {
 			if !keepQueuedTorrent(&q.Row) {
 				continue
@@ -321,15 +359,10 @@ func (o *Observation) walk(ctx context.Context, p Provider, form *keepForm) erro
 			add(ObservedQueue, q.Row.Hash, keepTBID(q.Row.ID), q.State)
 		}
 		o.QueueRead = partial == nil
-		if partial == nil {
-			partial = listed
+		if err != nil && !errors.Is(err, ErrListIncomplete) {
+			return err
 		}
-		if err != nil {
-			if !errors.Is(err, ErrListIncomplete) {
-				return err
-			}
-			partial = err
-		}
+		partial = worseListErr(worseListErr(partial, listed), err)
 	case *debridLink:
 		get.path = "/seedbox/list"
 		get.query = url.Values{"perPage": {"100"}}
@@ -337,17 +370,17 @@ func (o *Observation) walk(ctx context.Context, p Provider, form *keepForm) erro
 		if err != nil {
 			return err
 		}
-		rows, err := keepListedRows(data, keepDLNamed)
+		rows, err := keepListedRows(data, func(r *keepDLRow) bool { return r.ID != "" })
 		for _, r := range rows {
 			add(ObservedTorrent, r.Row.HashString, r.Row.ID, r.State)
 		}
 		o.reach.ended = rows != nil
 		if len(rows) >= 100 {
 			o.reach.limits(ObservedTorrent)
-			return ErrListIncomplete
+			return errListOpen
 		}
 		if err != nil {
-			return ErrListIncomplete
+			return err
 		}
 	case *offcloud:
 		rows, err := p.keepHistory(ctx, get)
@@ -355,6 +388,7 @@ func (o *Observation) walk(ctx context.Context, p Provider, form *keepForm) erro
 		for _, r := range rows {
 			hash, skip := keepCloudHash(r.Row.OriginalLink)
 			if skip {
+				takes(ObservedTorrent, r.Row.OriginalLink, r.Row.RequestID, r.State)
 				continue
 			}
 			add(ObservedTorrent, hash, r.Row.RequestID, r.State)
@@ -377,15 +411,15 @@ func (o *Observation) walk(ctx context.Context, p Provider, form *keepForm) erro
 			if _, err := p.do(ctx, get, &raw); err != nil {
 				return err
 			}
-			rows, err := keepListedRows(raw, func(j *torrinJob) bool { return j.ID != "" && j.InfoHash != "" })
+			rows, err := keepListedRows(raw, func(j *keepTorrinRow) bool { return j.ID != "" })
 			if rows == nil {
 				return err
 			}
 			kept := true
 			for _, l := range rows {
-				r := l.Row
+				r, created := l.Row, l.Row.created()
 				add(ObservedTorrent, r.InfoHash, r.ID, l.State)
-				if page > 0 && (r.CreatedAt.IsZero() || r.CreatedAt.After(before) || r.ID == get.query.Get("before_id")) {
+				if page > 0 && (created.IsZero() || created.After(before) || r.ID == get.query.Get("before_id")) {
 					kept = false
 				}
 			}
@@ -397,20 +431,43 @@ func (o *Observation) walk(ctx context.Context, p Provider, form *keepForm) erro
 				return partial
 			}
 			last := rows[len(rows)-1].Row
-			if last.CreatedAt.IsZero() || last.ID == "" { // no page can follow a row it cannot read
-				return ErrListIncomplete
+			if before = last.created(); before.IsZero() || last.ID == "" { // no page can follow a row it cannot read
+				return errListOpen
 			}
-			before = last.CreatedAt
-			get.query.Set("before", last.CreatedAt.Format(time.RFC3339Nano))
+			get.query.Set("before", before.Format(time.RFC3339Nano))
 			get.query.Set("before_id", last.ID)
 		}
 		o.reach.ended = true
 		o.reach.limits(ObservedTorrent)
-		return ErrListIncomplete
+		return errListOpen
 	default:
 		return ErrUnsupported
 	}
 	return partial
+}
+
+// keepTorrinRow is a Torrin job in a listing. A time that cannot be read ends
+// the paging and hides nothing else of the row.
+type keepTorrinRow struct {
+	torrinJob
+	CreatedAt json.RawMessage `json:"created_at"`
+}
+
+func (r keepTorrinRow) created() (at time.Time) {
+	if json.Unmarshal(r.CreatedAt, &at) != nil {
+		return time.Time{}
+	}
+	return at
+}
+
+// worseListErr joins what the parts of a listing leave wrong: nothing that
+// comes later makes a bad answer better. Something open is less than an
+// answer that is not in its proper form.
+func worseListErr(a, b error) error {
+	if a == nil || errors.Is(a, errListOpen) && b != nil {
+		return b
+	}
+	return a
 }
 
 // keepAddressable reports an id the provider's own detail read can

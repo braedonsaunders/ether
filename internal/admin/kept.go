@@ -511,6 +511,18 @@ func keptMedia(m keep.Media, one bool) map[string]any {
 	return out
 }
 
+// copyRank orders the copies of a title: one that makes it ready, one on its
+// way, one that failed.
+func copyRank(r keep.Route) int {
+	switch r.Status {
+	case keep.RoutePresent, keep.RouteCached:
+		return 2
+	case keep.RoutePending:
+		return 1
+	}
+	return 0
+}
+
 // keptRow is one title's state from what Keep stored; it asks no provider.
 func keptRow(row keep.TitleRow, details bool, accounts map[string][2]string) map[string]any {
 	j := row.Active
@@ -584,7 +596,8 @@ func keptRow(row keep.TitleRow, details bool, accounts map[string][2]string) map
 		return out
 	}
 	// Places and confirmedAt count every present or cached covering copy;
-	// copies (details) are each account's latest covering route not gone.
+	// copies (details) are each account's covering route not gone that can best
+	// be used (copyRank), the latest of those alike.
 	latest := map[string]keep.Route{}
 	places, seen := []any{}, map[string]bool{}
 	var confirmed time.Time
@@ -601,7 +614,8 @@ func keptRow(row keep.TitleRow, details bool, accounts map[string][2]string) map
 				places = append(places, map[string]any{"service": service})
 			}
 		}
-		if prev, ok := latest[route.ProviderID]; details && (!ok || route.SeenAt.After(prev.SeenAt)) {
+		prev, ok := latest[route.ProviderID]
+		if better := cmp.Compare(copyRank(route), copyRank(prev)); details && (!ok || better > 0 || better == 0 && route.SeenAt.After(prev.SeenAt)) {
 			latest[route.ProviderID] = route
 		}
 	}
