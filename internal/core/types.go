@@ -281,6 +281,9 @@ type Title struct {
 	SearchScore float64 `json:"-"`
 	// SearchExactName is the folded name that matched the query exactly.
 	SearchExactName string `json:"-"`
+	// SearchOutside marks a search result the library does not hold: a
+	// long-tail title or a provider's hit. Never persisted.
+	SearchOutside bool `json:"-"`
 
 	PosterPath   string `json:"posterPath,omitempty"`
 	BackdropPath string `json:"backdropPath,omitempty"`

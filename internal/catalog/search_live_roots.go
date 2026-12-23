@@ -25,7 +25,7 @@ func (c *Catalog) liveSearchRoots(ctx context.Context, query string, types []cor
 		if !entry.DateUnknown && !row.IsReleased(c.now()) {
 			continue
 		}
-		row.SearchScore = outsideScore(tailScores[row.Key])
+		row.SearchScore, row.SearchOutside = outsideScore(tailScores[row.Key]), true
 		out = append(out, row)
 	}
 	var rows []core.Title
@@ -96,7 +96,7 @@ func (c *Catalog) liveSearchRoots(ctx context.Context, query string, types []cor
 			row.SearchScore = searchRemoteOnly + popularityPrior(row.Popularity, row.VoteCount)
 		}
 		if !local[row.Key] {
-			row.SearchScore = outsideScore(row.SearchScore)
+			row.SearchScore, row.SearchOutside = outsideScore(row.SearchScore), true
 		}
 		if at, fromTail := tailAt[row.Key]; fromTail {
 			row.SearchScore = max(row.SearchScore, out[at].SearchScore)
