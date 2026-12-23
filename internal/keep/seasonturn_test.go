@@ -107,7 +107,6 @@ func TestSeasonsStartOver(t *testing.T) {
 			w.clock.db = w.clock.db.Add(time.Hour)
 			tc.change(w)
 			st := must(w.s.readSeason(t.Context(), seasonKey{w.show.TitleKey, 1}))
-			wait := must(w.s.SeasonWaits(t.Context(), w.show.TitleKey, 1))
 			if anew := len(st.reads) == 0; anew != tc.anew || (st.misses == 0) != anew || st.rests.IsZero() != anew || (len(st.sends[0].Keeps) == 0) != anew || st.searched.IsZero() != tc.count {
 				t.Errorf("%+v", st)
 			}
@@ -115,7 +114,7 @@ func TestSeasonsStartOver(t *testing.T) {
 				t.Errorf("not looked at again, or too much forgotten: %+v", st)
 			}
 			w.exec(`INSERT INTO keep_season_searches(show_key,season,search_id,started_at,state) VALUES(?,1,'a',1,?)`, w.show.TitleKey, SeasonDone)
-			wait = must(w.s.SeasonWaits(t.Context(), w.show.TitleKey, 1))
+			wait := must(w.s.SeasonWaits(t.Context(), w.show.TitleKey, 1))
 			if got := wait[k.TitleKey]; (got == SeasonWait{}) != tc.count {
 				t.Errorf("counts %+v", got)
 			}
