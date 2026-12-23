@@ -893,6 +893,13 @@ func (s *Store) endKeeps(ctx context.Context, ids []int64, r Reason) error {
 	if err := s.lockHoldRoutes(ctx, holds...); err != nil {
 		return err
 	}
+	if ok, err := s.applied(ctx, "keep", seasonStep); err != nil {
+		return err
+	} else if ok {
+		if err := s.lockSeasonEpisodes(ctx, `keep_id`+in, args...); err != nil {
+			return err
+		}
+	}
 	if _, err := s.db.ExecContext(ctx, `DELETE FROM keep_titles WHERE id`+in, args...); err != nil {
 		return err
 	}

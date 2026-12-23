@@ -221,10 +221,8 @@ func severalEpisodes(name string) bool {
 
 // askWhere has the seasons looked at that a condition selects.
 func (s *Store) askWhere(ctx context.Context, at time.Time, where string, args ...any) error {
-	if store.DialectOf(s.pool) == store.Postgres {
-		if _, err := s.db.ExecContext(ctx, `SELECT 1 FROM keep_seasons WHERE `+where+` ORDER BY show_key,season FOR UPDATE`, args...); err != nil {
-			return err
-		}
+	if err := s.lockSeasons(ctx, where, args...); err != nil {
+		return err
 	}
 	_, err := s.db.ExecContext(ctx, `UPDATE keep_seasons SET look_at=?,marks=marks+1,waits='' WHERE `+where, append([]any{ms(at)}, args...)...)
 	return err
@@ -235,12 +233,14 @@ func (s *Store) askWhere(ctx context.Context, at time.Time, where string, args .
 func (s *Store) askSources(ctx context.Context, at time.Time) error {
 	return s.WithLeaderTx(ctx, func(tx *sql.Tx) error {
 		in := s.WithTx(tx)
-		if store.DialectOf(s.pool) == store.Postgres {
-			if _, err := tx.ExecContext(ctx, `SELECT 1 FROM keep_season_searches ORDER BY show_key,season FOR UPDATE`); err != nil {
-				return err
-			}
+		// All seasons, so that no search ends and counts in between.
+		if err := in.lockSearches(ctx, `TRUE`); err != nil {
+			return err
 		}
 		if _, err := tx.ExecContext(ctx, `UPDATE keep_season_searches SET unasked_until=0 WHERE unasked_until>0`); err != nil {
+			return err
+		}
+		if err := in.lockSeasonEpisodes(ctx, `searches>=?`, maxSeasonSearches); err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `UPDATE keep_season_candidates SET searches=0,searched_at=0,tries=0,tried_at=0 WHERE searches>=?`, maxSeasonSearches); err != nil {
@@ -257,22 +257,16 @@ func (s *Store) startOver(ctx context.Context, show core.RatingKey, at time.Time
 	if ok, err := s.applied(ctx, "keep", seasonStep, seasonAutoStep, seasonTurnStep); err != nil || !ok {
 		return err
 	}
-	lock := func(table string) error {
-		if store.DialectOf(s.pool) != store.Postgres {
-			return nil
-		}
-		_, err := s.db.ExecContext(ctx, `SELECT 1 FROM `+table+` WHERE show_key=? ORDER BY season FOR UPDATE`, show)
-		return err
-	}
+	const ofShow = `show_key=?`
 	if counts {
-		if err := lock(`keep_season_searches`); err != nil {
+		if err := errors.Join(s.lockSearches(ctx, ofShow, show), s.lockSeasonEpisodes(ctx, ofShow, show)); err != nil {
 			return err
 		}
 		if _, err := s.db.ExecContext(ctx, `UPDATE keep_season_candidates SET searches=0,searched_at=0,tries=0,tried_at=0 WHERE show_key=?`, show); err != nil {
 			return err
 		}
 	}
-	if err := lock(`keep_seasons`); err != nil {
+	if err := s.lockSeasons(ctx, ofShow, show); err != nil {
 		return err
 	}
 	set := `edited_at=?,marks=marks+1`
@@ -308,6 +302,11 @@ func (s *Store) pruneSeasonTurns(ctx context.Context, now time.Time) error {
 	if ok, err := s.applied(ctx, "keep", seasonTurnStep); err != nil || !ok {
 		return err
 	}
-	_, err := s.db.ExecContext(ctx, `DELETE FROM keep_seasons WHERE seen_at<? AND NOT EXISTS(SELECT 1 FROM keep_titles k WHERE k.scope='show' AND k.title_key=keep_seasons.show_key)`, ms(now.Add(-seasonAfter)))
+	const unused = `seen_at<? AND NOT EXISTS(SELECT 1 FROM keep_titles k WHERE k.scope='show' AND k.title_key=keep_seasons.show_key)`
+	before := ms(now.Add(-seasonAfter))
+	if err := s.lockSeasons(ctx, unused, before); err != nil {
+		return err
+	}
+	_, err := s.db.ExecContext(ctx, `DELETE FROM keep_seasons WHERE `+unused, before)
 	return err
 }

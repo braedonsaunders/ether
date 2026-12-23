@@ -45,8 +45,12 @@ import (
 // before its episodes'; a pick writes its episode's row under the title's lock.
 // The daily walk deletes unused seasons before it takes the leadership, so a
 // writer that needs both takes the leadership last. A season's turn
-// (keep_seasons) comes after those rows and before the leadership. A new source
-// (askSources) locks the rows of all seasons in that order, and no title.
+// (keep_seasons) comes after those rows and before the leadership.
+//
+// Whoever changes or deletes several rows of keep_season_searches,
+// keep_season_candidates or keep_seasons, by a cascade too, locks them first in
+// the order of their primary key (lockRows): a new source and an edit of a show
+// change them without a lock on the titles.
 //
 // After all of them comes keep_list, whose rows a transaction locks once,
 // near its end (listFlush). keep_history is never waited for, so an event can
@@ -162,4 +166,26 @@ func (s *Store) lockRekey(ctx context.Context, tx *sql.Tx, id int64, key string)
 		return nil, ErrStale
 	}
 	return parked, nil
+}
+
+// lockRows locks the rows of a table that a condition selects, in the order of
+// its primary key.
+func (s *Store) lockRows(ctx context.Context, table, key, where string, args ...any) error {
+	if store.DialectOf(s.pool) != store.Postgres {
+		return nil
+	}
+	_, err := s.db.ExecContext(ctx, `SELECT 1 FROM `+table+` WHERE `+where+` ORDER BY `+key+` FOR UPDATE`, args...)
+	return err
+}
+
+func (s *Store) lockSearches(ctx context.Context, where string, args ...any) error {
+	return s.lockRows(ctx, `keep_season_searches`, `show_key,season`, where, args...)
+}
+
+func (s *Store) lockSeasonEpisodes(ctx context.Context, where string, args ...any) error {
+	return s.lockRows(ctx, `keep_season_candidates`, `keep_id,title_key`, where, args...)
+}
+
+func (s *Store) lockSeasons(ctx context.Context, where string, args ...any) error {
+	return s.lockRows(ctx, `keep_seasons`, `show_key,season`, where, args...)
 }

@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
+	"slices"
 	"testing"
 	"time"
 
@@ -36,18 +38,22 @@ func (w raceWorld) begin(do func(ctx context.Context, tx *sql.Tx) error) *sql.Tx
 	return tx
 }
 
-// start runs do on another connection and returns once it waits for a lock.
+// start runs do on another connection and returns once it waits for a lock, beside
+// those that wait already.
 func (w raceWorld) start(do func(ctx context.Context) error) chan error {
 	w.t.Helper()
+	const waits = `SELECT COUNT(*) FROM pg_stat_activity WHERE datname=current_database() AND cardinality(pg_blocking_pids(pid))>0`
+	before := 0
+	check(w.t, w.db.QueryRowContext(w.ctx, waits).Scan(&before))
 	done := make(chan error, 1)
 	go func() { done <- do(w.ctx) }()
-	for waiting := 0; waiting == 0; time.Sleep(time.Millisecond) {
+	for waiting := before; waiting <= before; time.Sleep(time.Millisecond) {
 		select {
 		case err := <-done:
 			w.t.Fatalf("it did not wait: %v", err)
 		default:
 		}
-		check(w.t, w.db.QueryRowContext(w.ctx, `SELECT COUNT(*) FROM pg_stat_activity WHERE datname=current_database() AND cardinality(pg_blocking_pids(pid))>0`).Scan(&waiting))
+		check(w.t, w.db.QueryRowContext(w.ctx, waits).Scan(&waiting))
 	}
 	return done
 }
@@ -231,5 +237,166 @@ func TestSeasonAddWaitsForTheLeader(t *testing.T) {
 	check(t, busy.Rollback())
 	if err := <-send; !errors.Is(err, ErrStale) || len(w.dispatches(w.find(j.TitleKey))) != 0 {
 		t.Errorf("sent: %v", err)
+	}
+}
+
+// seasonWriter changes or deletes several rows of one of the seasons' tables.
+type seasonWriter struct {
+	name, table string
+	prepare     func(*showWorld) // nil: nothing
+	do          func(*showWorld, context.Context) error
+}
+
+// seasonTables says for each table which rows a writer has not reached yet, and
+// the first and the last by its primary key.
+var seasonTables = map[string]struct{ untouched, first, last string }{
+	"keep_season_candidates": {`searches=3 AND ranked='x'`, `keep_id=(SELECT MIN(keep_id) FROM keep_season_candidates)`, `keep_id=(SELECT MAX(keep_id) FROM keep_season_candidates)`},
+	"keep_season_searches":   {`unasked_until=5`, `season=1`, `season=2`},
+	"keep_seasons":           {`marks=77`, `season=1`, `season=2`},
+}
+
+func seasonWriters() []seasonWriter {
+	source := func(w *showWorld, ctx context.Context) error { return w.s.askSources(ctx, testEpoch) }
+	edit := func(w *showWorld, ctx context.Context) error {
+		return w.s.tx(ctx, func(tx *sql.Tx) error { return w.s.WithTx(tx).startOver(ctx, w.show.TitleKey, testEpoch, true) })
+	}
+	daily := func(prune func(*Store, context.Context, time.Time) error) func(*showWorld, context.Context) error {
+		return func(w *showWorld, ctx context.Context) error {
+			return w.s.WithLeaderTx(ctx, func(tx *sql.Tx) error { return prune(w.s.WithTx(tx), ctx, testEpoch) })
+		}
+	}
+	const episodes, searches, seasons = "keep_season_candidates", "keep_season_searches", "keep_seasons"
+	return []seasonWriter{
+		{"a new source", episodes, nil, source},
+		{"an edit", episodes, nil, edit},
+		{"a search that ends", episodes, nil, func(w *showWorld, ctx context.Context) error {
+			return w.s.finishSeason(ctx, seasonKey{w.show.TitleKey, 1}, "a", seasonEnd{releases: "[]"})
+		}},
+		{"a stop", episodes, nil, func(w *showWorld, ctx context.Context) error {
+			return w.s.tx(ctx, func(tx *sql.Tx) error {
+				ids, err := w.s.WithTx(tx).lockIDs(ctx, `SELECT id FROM keep_titles WHERE title_key IN (?,?)`, sxe(1, 1), sxe(1, 2))
+				if err != nil {
+					return err
+				}
+				return w.s.WithTx(tx).endKeeps(ctx, ids, showReason(w.show.ID))
+			})
+		}},
+		{"other numbers", episodes, func(w *showWorld) {
+			a, b := w.at(sxe(1, 1)), w.at(sxe(1, 2))
+			a.IDs, b.IDs = b.IDs, a.IDs
+			check(w.t, w.s.LookAt(w.t.Context(), w.show.TitleKey))
+		}, func(w *showWorld, ctx context.Context) error {
+			_, _, err := w.s.ReconcileShow(ctx, w.show.ID, w.episodes, 50)
+			return err
+		}},
+		{"a new source", searches, nil, source},
+		{"the daily walk", searches, func(w *showWorld) { w.exec(`DELETE FROM keep_season_candidates`) }, daily((*Store).pruneSeasons)},
+		{"a new source", seasons, nil, source},
+		{"an edit", seasons, nil, edit},
+		{"the daily walk", seasons, func(w *showWorld) { w.exec(`UPDATE keep_seasons SET show_key=show_key+1,seen_at=0`) }, daily((*Store).pruneSeasonTurns)},
+	}
+}
+
+// seasonRows is a show with rows in all three tables, of which the first by its
+// key was written last, so that an update meets it last if nobody sorts.
+func seasonRows(t *testing.T, writers ...seasonWriter) *showWorld {
+	t.Helper()
+	w := newShowWorld(t, Policy{All: true}, 2, 2)
+	w.pass(50)
+	for season := 1; season <= 2; season++ {
+		w.exec(`INSERT INTO keep_season_searches(show_key,season,search_id,started_at,state,unasked_until) VALUES(?,?,'a',1,?,5)`, w.show.TitleKey, season, SeasonSearching)
+		k := w.find(sxe(1, season))
+		w.exec(`INSERT INTO keep_season_candidates(keep_id,title_key,show_key,season,keep_revision,binding_revision,profile,ranked,searches) VALUES(?,?,?,1,1,1,'HD','x',3)`, k.ID, k.TitleKey, w.show.TitleKey)
+	}
+	w.exec(`UPDATE keep_seasons SET look_at=NULL,waits='release',marks=77`)
+	for _, by := range writers {
+		if by.prepare != nil {
+			by.prepare(w)
+		}
+	}
+	for table, rows := range seasonTables {
+		w.exec(`UPDATE ` + table + ` SET season=season+100 WHERE ` + rows.first)
+		w.exec(`UPDATE ` + table + ` SET season=season-100 WHERE season>100`)
+	}
+	return w
+}
+
+func (w *showWorld) untouched(table string) (n int) {
+	w.t.Helper()
+	check(w.t, w.db.QueryRowContext(w.t.Context(), `SELECT COUNT(*) FROM `+table+` WHERE `+seasonTables[table].untouched).Scan(&n))
+	return n
+}
+
+// Each of the writers below reaches both rows of its table.
+func TestSeasonWriters(t *testing.T) {
+	for _, by := range seasonWriters() {
+		t.Run(by.name+", "+by.table, func(t *testing.T) {
+			w := seasonRows(t, by)
+			if n := w.untouched(by.table); n != 2 {
+				t.Fatalf("%d rows to begin with", n)
+			}
+			check(t, by.do(w, t.Context()))
+			if n := w.untouched(by.table); n != 0 {
+				t.Errorf("%d rows left as they were", n)
+			}
+		})
+	}
+}
+
+// A writer of several rows of a season's table takes them in the order of their
+// key: while it waits for the first it has not locked the last.
+func TestSeasonRowsAreLockedInOrder(t *testing.T) {
+	for _, by := range seasonWriters() {
+		t.Run(by.name+", "+by.table, func(t *testing.T) {
+			w, rows := newRaceWorld(t, seasonRows(t, by)), seasonTables[by.table]
+			lock := func(where, or string) *sql.Tx {
+				return w.begin(func(ctx context.Context, tx *sql.Tx) error {
+					_, err := tx.ExecContext(ctx, `SELECT 1 FROM `+by.table+` WHERE `+where+` FOR UPDATE`+or)
+					return err
+				})
+			}
+			first := lock(rows.first, "")
+			done := w.start(func(ctx context.Context) error { return by.do(w.showWorld, ctx) })
+			check(t, lock(rows.last, " NOWAIT").Rollback())
+			check(t, first.Commit())
+			check(t, <-done)
+			if n := w.untouched(by.table); n != 0 {
+				t.Errorf("%d rows left as they were", n)
+			}
+		})
+	}
+}
+
+// A new source beside every other writer of the same rows, whichever is first:
+// both end.
+func TestNewSourceBesideSeasonWriters(t *testing.T) {
+	for _, by := range seasonWriters() {
+		if by.name == "a new source" {
+			continue
+		}
+		source := seasonWriter{do: func(w *showWorld, ctx context.Context) error { return w.s.askSources(ctx, testEpoch) }}
+		for _, sourceFirst := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s, %s, source first %t", by.name, by.table, sourceFirst), func(t *testing.T) {
+				w := newRaceWorld(t, seasonRows(t, by))
+				held := w.begin(func(ctx context.Context, tx *sql.Tx) error {
+					_, err := tx.ExecContext(ctx, `SELECT 1 FROM `+by.table+` WHERE `+seasonTables[by.table].first+` FOR UPDATE`)
+					return err
+				})
+				order := []seasonWriter{by, source}
+				if sourceFirst {
+					slices.Reverse(order)
+				}
+				var ends []chan error
+				for _, one := range order {
+					ends = append(ends, w.start(func(ctx context.Context) error { return one.do(w.showWorld, ctx) }))
+				}
+				check(t, held.Commit())
+				for i, end := range ends {
+					if err := <-end; err != nil {
+						t.Errorf("writer %d: %v", i, err)
+					}
+				}
+			})
+		}
 	}
 }

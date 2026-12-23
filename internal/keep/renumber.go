@@ -814,9 +814,15 @@ func (s *Store) lockSteps(ctx context.Context, steps []step) error {
 	if found != len(keeps) {
 		return ErrStale
 	}
-	return inChunks(moved, func(in string, args []any) error {
+	if err := inChunks(moved, func(in string, args []any) error {
 		return s.each(ctx, `SELECT id FROM keep_dispatches WHERE keep_id`+in+` ORDER BY id`+lock, func(*sql.Rows) error { return nil }, args...)
-	})
+	}); err != nil {
+		return err
+	}
+	if ok, err := s.applied(ctx, "keep", seasonStep); err != nil || !ok {
+		return err
+	}
+	return inChunks(keeps, func(in string, args []any) error { return s.lockSeasonEpisodes(ctx, `keep_id`+in, args...) })
 }
 
 // settleWork makes the jobs due that waited because their title's key was

@@ -808,11 +808,15 @@ func (s *Store) pruneSeasons(ctx context.Context, now time.Time) error {
 	if ok, err := s.applied(ctx, "keep", seasonStep); err != nil || !ok {
 		return err
 	}
-	_, err := s.db.ExecContext(ctx, pruneSeasonsSQL, ms(now.Add(-candidateWindow)))
+	before := ms(now.Add(-candidateWindow))
+	if err := s.lockSearches(ctx, unusedSeasonsSQL, before); err != nil {
+		return err
+	}
+	_, err := s.db.ExecContext(ctx, `DELETE FROM keep_season_searches WHERE `+unusedSeasonsSQL, before)
 	return err
 }
 
-const pruneSeasonsSQL = `DELETE FROM keep_season_searches WHERE started_at<? AND NOT EXISTS(
+const unusedSeasonsSQL = `started_at<? AND NOT EXISTS(
  SELECT 1 FROM keep_season_candidates c WHERE c.show_key=keep_season_searches.show_key AND c.season=keep_season_searches.season)`
 
 // lockEpisode locks e's keep and reads it and its binding as they are now;
@@ -899,6 +903,9 @@ func (s *Store) finishSeason(ctx context.Context, season seasonKey, id string, e
 		}
 		if end.releases != "" {
 			// Every list names the releases just replaced.
+			if err := st.lockSeasonEpisodes(ctx, `show_key=? AND season=?`, season.show, season.season); err != nil {
+				return err
+			}
 			if _, err := tx.ExecContext(ctx, `UPDATE keep_season_candidates SET ranked='',choices='[]' WHERE show_key=? AND season=?`, season.show, season.season); err != nil {
 				return err
 			}
