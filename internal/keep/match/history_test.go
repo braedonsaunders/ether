@@ -190,7 +190,7 @@ func TestSearchResultsAreExplained(t *testing.T) {
 			go func() {
 				defer close(done)
 				c := cluster.NewSolo(cluster.Local{Roles: config.NodeRoles{config.RoleServer}, Identity: cluster.Identity{NodeID: "node"}}, nil)
-				runner.Runner{Store: s.Store, Cluster: c, NewPass: s.LeaderPass}.Run(ctx)
+				runner.Runner{Store: s.Store, Cluster: c, Enabled: func() bool { return true }, NewPass: s.LeaderPass}.Run(ctx)
 			}()
 			defer func() { stop(); <-done }()
 			for {
