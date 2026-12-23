@@ -474,6 +474,16 @@ func (s Service) seasonLists(ctx context.Context, episodes []seasonEpisode, foun
 	}
 	reads, stop := beforeSave(ctx)
 	defer stop()
+	var nzbs []core.Release // each once, as the list names it
+	asked := map[string]bool{}
+	for _, r := range found {
+		for _, row := range reviewRows(r.KeepReview) {
+			if row.ID = packID(row); row.Protocol == core.ProtocolUsenet && !asked[id(row)] {
+				asked[id(row)], nzbs = true, append(nzbs, row)
+			}
+		}
+	}
+	held.saved = s.savedNZBs(reads, nzbs)
 	out := seasonReleases{Coverage: coverage, HeldIncomplete: !held.complete, Releases: []seasonRelease{}}
 	room := byteRoom(maxSeasonBytes)
 	room.fits(out)
@@ -526,7 +536,7 @@ func (s Service) seasonLists(ctx context.Context, episodes []seasonEpisode, foun
 		}
 		l.Eligible = append(l.Eligible, row)
 		// A release nobody could add has no token: no source, or no hash.
-		if (Pick{Version: 1, Source: r.IndexerID, Release: r.ID, Content: r.InfoHash, Target: choice.Target}).usable() {
+		if (Pick{Version: 1, Protocol: out.Releases[at].Protocol, Source: r.IndexerID, Release: r.ID, Content: r.InfoHash, Target: choice.Target}).usable() {
 			choices[i] = append(choices[i], choice)
 		}
 		return true
@@ -1073,7 +1083,7 @@ func (r *seasonRecord) list() (l storedList, withheld, ok bool, err error) {
 		e := ranked.Eligible[c.Row]
 		stored, _ := at(e)
 		l.choices = append(l.choices, candidateChoice{Token: c.Token, Row: c.Row,
-			Choice: Choice{Version: 1, Source: stored.Indexer, Release: e.Release, Content: stored.Content, Target: c.Target, Private: stored.Private, Season: true}})
+			Choice: Choice{Version: 1, Protocol: stored.Protocol, Source: stored.Indexer, Release: e.Release, Content: stored.Content, Target: c.Target, Private: stored.Private, Season: true}})
 	}
 	return l, ranked.Withheld, true, nil
 }

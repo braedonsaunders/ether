@@ -710,16 +710,15 @@ func TestSeasonVerdicts(t *testing.T) {
 	}
 }
 
-// A row nobody could add has no token, and one Keep cannot take yet is
-// stored and ranked like any other.
+// A row nobody could add has no token, and is stored and ranked like any other.
 func TestSeasonTokens(t *testing.T) {
 	f := newSeasonFixture(t)
 	f.review = func(e []core.KeepSeasonEpisode) ([]core.KeepSeasonReview, error) {
 		out := make([]core.KeepSeasonReview, len(e))
-		nzb, noSource := singleRow(1, 1), singleRow(2, 1)
-		nzb.Protocol, nzb.InfoHash = core.ProtocolUsenet, ""
+		noHash, noSource := singleRow(1, 1), singleRow(2, 1)
+		noHash.InfoHash = ""
 		noSource.IndexerID = ""
-		out[0].Eligible = []core.Release{nzb, noSource, singleRow(3, 1)}
+		out[0].Eligible = []core.Release{noHash, noSource, singleRow(3, 1)}
 		return out, nil
 	}
 	rows := f.press(1).Eligible
@@ -1054,5 +1053,84 @@ func TestSeasonUpgradeAndRestore(t *testing.T) {
 	jobs := must(f.clock.store(again).Jobs(ctx, f.kept[1].ID))
 	if p, ok := ParsePick(jobs[len(jobs)-1].ResumeRelease); !ok || !p.Season {
 		t.Errorf("restored pick %+v", p)
+	}
+}
+
+// NZBs stand in a season's list beside its torrents: with whether they are stored,
+// and with a token. The season's own turn passes them by.
+func TestSeasonNZBs(t *testing.T) {
+	nzb := func(r core.Release) core.Release {
+		r.Protocol, r.InfoHash, r.IndexerID = core.ProtocolUsenet, "", "news"
+		return r
+	}
+	f := newSeasonFixture(t)
+	f.review = func(e []core.KeepSeasonEpisode) (out []core.KeepSeasonReview, _ error) {
+		for _, e := range e {
+			n := e.Title.Episode
+			out = append(out, core.KeepSeasonReview{KeepReview: core.KeepReview{Eligible: []core.Release{
+				nzb(packRow(20, n, "Harbour.S01.1080p.WEB.H264-NZB")), singleRow(10+n, n), nzb(singleRow(30+n, n))}}})
+		}
+		return out, nil
+	}
+	pack := packRow(20, 1, "").Target.PackID
+	asked := 0
+	f.svc.SavedNZBs = func(_ context.Context, rows []core.Release) ([]bool, error) {
+		out := make([]bool, len(rows))
+		for i, r := range rows {
+			asked++
+			if r.Protocol != core.ProtocolUsenet {
+				t.Errorf("asked for %s", r.ID)
+			}
+			out[i] = r.ID == pack
+		}
+		return out, nil
+	}
+	known := false
+	f.svc.NZBsKnown = func(context.Context) (bool, error) { return known, nil }
+	f.waits(2)
+	list := f.press(2)
+	if len(list.Eligible) != 3 || asked != 4 { // the pack once, and a single for each episode
+		t.Fatalf("%+v, asked for %d", list.Eligible, asked)
+	}
+	for i, want := range []Candidate{{Protocol: UsenetProtocol, Held: HeldYes}, {Held: HeldNone}, {Protocol: UsenetProtocol, Held: HeldNone}} {
+		if c := list.Eligible[i]; c.Protocol != want.Protocol || c.Held != want.Held || c.Token == "" || c.Current {
+			t.Errorf("row %d: %+v", i, c)
+		}
+	}
+	if _, err := f.svc.Pick(t.Context(), f.manager, seasonEp(2), list.Eligible[0].Token); !errors.Is(err, ErrOlderServer) {
+		t.Errorf("beside an older server: %v", err)
+	}
+	known = true
+	must(f.svc.Pick(t.Context(), f.manager, seasonEp(2), list.Eligible[0].Token))
+	jobs := must(f.s.Jobs(t.Context(), f.kept[2].ID))
+	want := nzb(packRow(20, 2, "Harbour.S01.1080p.WEB.H264-NZB"))
+	p, ok := ParsePick(jobs[len(jobs)-1].ResumeRelease)
+	if key, _ := TargetKey(p.Target); !ok || !p.Season || p.Protocol != UsenetProtocol || p.Content != "" || p.Release != want.ID || p.Source != "news" || key != TargetKeyOf(want.Target) {
+		t.Errorf("pick %+v", p)
+	}
+}
+
+func TestSeasonTurnPassesNZBsBy(t *testing.T) {
+	w := newTurnWorld(t, 4)
+	nzb := packRow(20, 1, "Harbour.S01.1080p.WEB.H264-NZB")
+	w.offers = func(_, n int) core.KeepReview {
+		first, last := packRow(20, n, nzb.Name), singleRow(30+n, n)
+		for _, r := range []*core.Release{&first, &last} {
+			r.Protocol, r.InfoHash, r.IndexerID, r.Private = core.ProtocolUsenet, "", "news", true
+		}
+		return core.KeepReview{Eligible: []core.Release{first, singleRow(10+n, n), last}, Steps: []int{2, 2, 2}}
+	}
+	w.svc.SavedNZBs = func(_ context.Context, rows []core.Release) ([]bool, error) {
+		return slices.Repeat([]bool{true}, len(rows)), nil
+	}
+	w.search(1)
+	_, f := w.look(1)
+	if len(f.missing) != 4 {
+		t.Fatalf("%d missing", len(f.missing))
+	}
+	for _, e := range f.missing {
+		if len(e.offers) != 1 || e.offers[0].pick.Content != hash(10+e.number) || e.offers[0].pick.Protocol != "" || e.offers[0].onAccount || e.offers[0].pick.Private {
+			t.Errorf("episode %d: %+v", e.number, e.offers)
+		}
 	}
 }

@@ -351,7 +351,7 @@ func (s Service) review(work context.Context, k Keep, revision int64, key core.R
 	}
 	rctx, done := beforeSave(ctx)
 	defer done()
-	held.saved = s.savedNZBs(rctx, found)
+	held.saved = s.savedNZBs(rctx, reviewRows(found))
 	rows, choices := candidateList(found, held)
 	rows.Episode = episode.id()
 	rows.Partial, rows.Coverage = partial, coverage
@@ -433,14 +433,18 @@ func (s Service) catalogued(ctx context.Context, key core.RatingKey) (*core.Titl
 	return t, nil
 }
 
-// savedNZBs is which of the review's NZBs are stored, by release ID; nil when
-// that is not known.
-func (s Service) savedNZBs(ctx context.Context, found core.KeepReview) map[string]bool {
-	var rows []core.Release
-	rows = append(rows, found.Eligible...)
+// reviewRows are all releases of a review.
+func reviewRows(found core.KeepReview) []core.Release {
+	rows := slices.Clone(found.Eligible)
 	for _, r := range found.RuledOut {
 		rows = append(rows, r.Release)
 	}
+	return rows
+}
+
+// savedNZBs is which NZBs among rows, which it may change, are stored, by release
+// ID; nil when that is not known.
+func (s Service) savedNZBs(ctx context.Context, rows []core.Release) map[string]bool {
 	rows = slices.DeleteFunc(rows, func(r core.Release) bool { return r.Protocol != core.ProtocolUsenet })
 	if len(rows) == 0 || s.SavedNZBs == nil {
 		return nil

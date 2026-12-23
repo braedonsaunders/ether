@@ -303,6 +303,9 @@ func (s *Store) readOffers(ctx context.Context, season seasonKey, f *seasonFacts
 	// What it says of a torrent counts for the same one of the feeds as well.
 	f.private, f.onAccount = map[string]bool{}, map[string]bool{}
 	for _, r := range found.Releases {
+		if r.Protocol == UsenetProtocol {
+			continue
+		}
 		f.private[r.Content] = f.private[r.Content] || r.Private
 		f.onAccount[r.Content] = f.onAccount[r.Content] || fresh && r.Held == HeldYes
 	}
@@ -331,6 +334,9 @@ func (s *Store) readOffers(ctx context.Context, season seasonKey, f *seasonFacts
 			}
 			row := list.Eligible[c.Row]
 			r := found.Releases[row.Row]
+			if r.Protocol == UsenetProtocol {
+				continue // the season's turn adds torrents; an episode's own job takes NZBs
+			}
 			if r.Pack.lacks(e.number) {
 				e.lack(r.Content)
 				continue

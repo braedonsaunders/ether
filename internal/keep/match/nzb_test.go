@@ -770,15 +770,17 @@ func TestPickedNZB(t *testing.T) {
 		upload upload
 		status keep.JobStatus
 		pick   string // status and outcome of the summary
+		season bool   // from a season's list
 	}{
-		{"good", upload{}, keep.JobDone, ""},
-		{"cannot be proven", upload{why: core.ErrCopyProviderContradicts}, keep.JobDone, ""},
-		{"day used", upload{refuse: fetchError{end: core.KeepFetchDay, until: executionTime.Add(time.Hour)}}, keep.JobParked, "waiting waiting"},
-		{"provider locked", upload{why: errors.New("locked")}, keep.JobParked, "waiting waiting"},
-		{"claims are not delivered", upload{why: core.ErrCopyClaimsUnread}, keep.JobParked, "waiting waiting"},
-		{"gone", upload{verdict: core.CopyMissing}, keep.JobFailed, "failed articles-missing"},
-		{"refused", upload{refuse: fetchError{sent: true, end: core.KeepFetchRefused}}, keep.JobFailed, "failed no-nzb"},
-		{"wrong", upload{files: "Signal.S01E09.mkv"}, keep.JobFailed, "failed wrong-file"},
+		{"good", upload{}, keep.JobDone, "", false},
+		{"good of a season", upload{}, keep.JobDone, "", true},
+		{"cannot be proven", upload{why: core.ErrCopyProviderContradicts}, keep.JobDone, "", false},
+		{"day used", upload{refuse: fetchError{end: core.KeepFetchDay, until: executionTime.Add(time.Hour)}}, keep.JobParked, "waiting waiting", false},
+		{"provider locked", upload{why: errors.New("locked")}, keep.JobParked, "waiting waiting", false},
+		{"claims are not delivered", upload{why: core.ErrCopyClaimsUnread}, keep.JobParked, "waiting waiting", false},
+		{"gone", upload{verdict: core.CopyMissing}, keep.JobFailed, "failed articles-missing", false},
+		{"refused", upload{refuse: fetchError{sent: true, end: core.KeepFetchRefused}}, keep.JobFailed, "failed no-nzb", false},
+		{"wrong", upload{files: "Signal.S01E09.mkv"}, keep.JobFailed, "failed wrong-file", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
@@ -788,7 +790,20 @@ func TestPickedNZB(t *testing.T) {
 			s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
 				return []core.Release{nzbRow("b", 1080), row, torrentRow(0, 1080)}, nil
 			}
-			j.Reason, j.ResumeRelease = keep.ReasonPicked, pickOf(row).encode()
+			pick := pickOf(row)
+			if pick.Season = tc.season; tc.season { // found again as it was found
+				s.SearchSeason = func(_ context.Context, _ *core.Title, _, source string) ([]core.Release, error) {
+					if source != row.IndexerID {
+						t.Errorf("asked %q", source)
+					}
+					return []core.Release{nzbRow("b", 1080), row}, nil
+				}
+				s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
+					t.Error("searched for the title alone")
+					return nil, nil
+				}
+			}
+			j.Reason, j.ResumeRelease = keep.ReasonPicked, pick.encode()
 			j = follow(t, s, must(s.Store.UpdateJob(ctx, j)))
 			got := ""
 			if p := must(s.Store.Page(ctx, 0, 1, keep.Evidence{})).Keeps[0].Rows[0].Pick; p != nil {
