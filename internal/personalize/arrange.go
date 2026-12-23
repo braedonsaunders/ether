@@ -1514,19 +1514,20 @@ func curateRecentlyAddedRows(rows []core.HomeRow, pl *pagePlan, viewer int64, hc
 // localFeed reports whether a Recently Added row belongs to a local folders
 // library. Matched files carry TMDB rating keys, not KindLocal ones, so
 // curateFeed's per-title exemption misses them; the library tells instead.
-// PMS-style rows name their library in the hub id ("movie.recentlyadded.5",
-// maybe with "@5"), and a section id is its library id.
+// Rows name their library in the hub id ("movie.recentlyadded.5",
+// "library.recent.5", "vela.hero.recently-added.5", maybe with "@5"), and a
+// section id is its library id.
 func (pl *pagePlan) localFeed(r core.HomeRow) bool {
 	if pl == nil {
 		return false
 	}
 	lib := r.Library
 	if lib == 0 {
-		_, rest, ok := strings.Cut(r.HubID, ".recentlyadded.")
+		hub, _, _ := strings.Cut(r.HubID, "@")
+		rest, ok := strings.CutPrefix(core.RowPlacementHub(hub), "library.recent.")
 		if !ok {
 			return false
 		}
-		rest, _, _ = strings.Cut(rest, "@")
 		id, err := strconv.Atoi(rest)
 		if err != nil {
 			return false
