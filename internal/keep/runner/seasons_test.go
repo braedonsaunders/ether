@@ -24,7 +24,15 @@ type seasonSource struct {
 
 func (h *harness) season(releases int) *seasonSource {
 	h.t.Helper()
-	l := h.library()
+	l, src := h.library(), h.sources(releases)
+	show := h.show(l, 1, longAgo)
+	must(h.db.ExecContext(h.t.Context(), `UPDATE keep_titles SET monitor='{"seasons":"all"}',look_at=0 WHERE id=?`, show.ID))
+	return src
+}
+
+// sources is season without a show.
+func (h *harness) sources(releases int) *seasonSource {
+	h.t.Helper()
 	src := &seasonSource{harness: h, releases: releases, begun: make(chan struct{}, 9)}
 	src.known.Store(true)
 	must(h.db.ExecContext(h.t.Context(), `CREATE TABLE IF NOT EXISTS resolver_pins(rating_key BIGINT PRIMARY KEY, release_id TEXT NOT NULL, release_json TEXT NOT NULL,
@@ -39,8 +47,6 @@ func (h *harness) season(releases int) *seasonSource {
 			Known:      func(context.Context) (bool, error) { return src.known.Load(), nil },
 			Searchable: func(context.Context, core.RatingKey) (bool, error) { return true, nil }}
 	}}
-	show := h.show(l, 1, longAgo)
-	must(h.db.ExecContext(h.t.Context(), `UPDATE keep_titles SET monitor='{"seasons":"all"}',look_at=0 WHERE id=?`, show.ID))
 	return src
 }
 

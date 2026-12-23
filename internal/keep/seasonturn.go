@@ -415,7 +415,7 @@ func (s *Store) startOver(ctx context.Context, show core.RatingKey, at time.Time
 
 // askMissing has every season looked at of which the show keeps an episode that
 // misses its copy (missesSQL), at the end of its pass with the show locked. Specials have
-// no season's job.
+// no season's job, and a show that has left its lists misses nothing.
 func (s *Store) askMissing(ctx context.Context, sh showRow, at time.Time) error {
 	if ok, err := s.applied(ctx, "keep", seasonTurnStep, lossStep); err != nil || !ok {
 		return err
@@ -425,11 +425,13 @@ func (s *Store) askMissing(ctx context.Context, sh showRow, at time.Time) error 
 		return err
 	}
 	s.touchSeason(sh.key)
-	by := showReason(sh.id)
-	if _, err := s.db.ExecContext(ctx, `INSERT INTO keep_seasons(show_key,season,look_at,marks)
+	if !sh.left {
+		by := showReason(sh.id)
+		if _, err := s.db.ExecContext(ctx, `INSERT INTO keep_seasons(show_key,season,look_at,marks)
 SELECT CAST(? AS BIGINT),m.season,CAST(? AS BIGINT),1`+ofShowSQL+inShowWhere+` AND m.season>0 AND `+missesSQL+` GROUP BY m.season ORDER BY m.season
  ON CONFLICT(show_key,season) DO UPDATE SET look_at=excluded.look_at,marks=keep_seasons.marks+1,waits=''`, sh.key, ms(at), sh.slot, by.Reason, by.Source, sh.id); err != nil {
-		return err
+			return err
+		}
 	}
 	_, err := s.db.ExecContext(ctx, `UPDATE keep_seasons SET seen_at=? WHERE show_key=?`, ms(at), sh.key)
 	return err

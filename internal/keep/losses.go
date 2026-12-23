@@ -497,6 +497,20 @@ func (s *Store) lockLosses(ctx context.Context, content string, keeps ...int64) 
 	return err
 }
 
+// lockLossesOf locks the open losses of what is kept of an episode, for a writer
+// that changes one keep after another, with the season's row in between (locks.go).
+func (s *Store) lockLossesOf(ctx context.Context, keeps []episodeKeep) error {
+	if ok, err := s.lossesKnown(ctx); err != nil || !ok || len(keeps) == 0 {
+		return err
+	}
+	ids := make([]any, len(keeps))
+	for i, k := range keeps {
+		ids[i] = k.id
+	}
+	_, err := s.lockIDs(ctx, `SELECT id FROM keep_losses WHERE ended IS NULL AND keep_id IN (`+marks(len(ids))+`)`, ids...)
+	return err
+}
+
 // endLosses ends the open losses of keeps that end.
 func (s *Store) endLosses(ctx context.Context, keeps []int64) error {
 	if ok, err := s.lossesKnown(ctx); err != nil || !ok {

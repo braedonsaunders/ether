@@ -27,10 +27,6 @@ type Lists struct {
 	// AddsOn reports whether some account takes an add. While none does, nothing
 	// new is kept: it would only be searched for.
 	AddsOn func() bool
-	// SeasonsInLine is how many seasons of kept shows wait for their turn to be
-	// searched or to get a release, counted up to limit. Nil: not known, and then
-	// only the first look at a show holds back the next one.
-	SeasonsInLine func(ctx context.Context, limit int) (int, error)
 	// Known reports whether every live server knows ShowStep. While one does not,
 	// nothing is done.
 	Known func(context.Context) (bool, error)
@@ -104,7 +100,10 @@ func (l *Lists) next(ctx context.Context, all bool) (did bool, wait time.Duratio
 	case piece.title == 0:
 		var in ListReading
 		if in, err = l.Read(ctx, piece.list.Source); err == nil {
-			_, err = s.ReadList(ctx, piece.list, in)
+			var changes bool
+			if changes, err = s.ReadList(ctx, piece.list, in); err == nil && !changes {
+				return l.next(ctx, all) // nobody has to hear of a reading with nothing new
+			}
 		}
 	case piece.state == ListLeaving:
 		err = s.listLeaves(ctx, *piece)
@@ -222,13 +221,6 @@ func (l *Lists) room(ctx context.Context, now time.Time) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	if work < listAhead && l.SeasonsInLine != nil {
-		seasons, err := l.SeasonsInLine(ctx, listAhead)
-		if err != nil {
-			return false, err
-		}
-		work += seasons
-	}
 	switch {
 	case work >= listAhead:
 		l.filling = false
@@ -240,12 +232,24 @@ func (l *Lists) room(ctx context.Context, now time.Time) (bool, error) {
 
 // The work that is under way for lists, each count up to a limit: jobs that are
 // due, or tried again within the hour because something failed or was in the way,
-// those that wait for room on an account, and shows that are to be looked at. A
-// title that is not out, has no release or is downloading is not work.
+// those that wait for room on an account, shows that are to be looked at, and seasons
+// of shows only lists want that wait for their turn to be searched or to get a
+// release (inLine), or are to be looked at: that is what a show's pass leaves them
+// with. A title that is not out, has no release or is downloading is not work, nor is
+// a season that waits for anything else or that could not be looked at (putOff).
 const (
 	listJobsDueSQL  = `SELECT COUNT(*) FROM (SELECT 1 AS n FROM keep_jobs WHERE rank=1 AND due_at IS NOT NULL AND due_at<=? AND (due_at<=? OR outcome IN ('waiting','waited-too-long')) LIMIT ?) AS due`
 	listShowsDueSQL = `SELECT COUNT(*) FROM (SELECT 1 AS n FROM keep_titles WHERE look_at IS NOT NULL AND look_at<=? LIMIT ?) AS shows`
 )
+
+// listSeasonsSQL are the counts of seasons, each of its own index. One that is in
+// line has no time.
+var listSeasonsSQL = func() (counts [3]string) {
+	for i, which := range []string{`look_at IS NOT NULL AND look_at<=?`, `waits='` + SeasonWaitsLead + `'`, `waits='` + SeasonWaitsSearch + `'`} {
+		counts[i] = `SELECT COUNT(*) FROM (SELECT 1 AS n FROM keep_seasons WHERE ` + which + ` AND ` + seasonRankSQL + `=1 LIMIT ?) AS seasons`
+	}
+	return counts
+}()
 
 func listJobsFullSQL(d store.Dialect) string {
 	from := `keep_jobs`
@@ -263,8 +267,22 @@ func (s *Store) listWork(ctx context.Context, now time.Time) (work int, err erro
 	if err := s.db.QueryRowContext(ctx, listJobsFullSQL(store.DialectOf(s.pool)), ms(now.Add(time.Hour)), listAhead).Scan(&full); err != nil {
 		return 0, err
 	}
-	err = s.db.QueryRowContext(ctx, listShowsDueSQL, ms(now), listAhead).Scan(&shows)
-	return due + full + listShowWork*shows, err
+	if err := s.db.QueryRowContext(ctx, listShowsDueSQL, ms(now), listAhead).Scan(&shows); err != nil {
+		return 0, err
+	}
+	work = due + full + listShowWork*shows
+	for i, count := range listSeasonsSQL {
+		args := []any{listAhead}
+		if i == 0 {
+			args = []any{ms(now), listAhead}
+		}
+		var seasons int
+		if err := s.db.QueryRowContext(ctx, count, args...).Scan(&seasons); err != nil {
+			return 0, err
+		}
+		work += seasons
+	}
+	return work, nil
 }
 
 // listTitle has do work on the title of a piece, with its list locked, in a

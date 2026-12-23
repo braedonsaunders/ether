@@ -47,6 +47,9 @@ func (s *Store) seasonsOf(ctx context.Context, keeps []int64) (map[int64]seasonK
 		if err != nil {
 			return nil, err
 		}
+		if sh.left {
+			continue
+		}
 		for part := range slices.Chunk(slices.Sorted(maps.Keys(shows[show])), 256) {
 			fills, err := s.filledBy(ctx, sh, part)
 			if err != nil {

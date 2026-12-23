@@ -105,8 +105,8 @@ func TestFullAccountsThatAreOver(t *testing.T) {
 	}
 }
 
-// One title is told of room: one before a season, then the one that has waited
-// longest. The lost copies of the account are told with
+// One title is told of room: people's before those of lists, one before a season,
+// then the one that has waited longest. The lost copies of the account are told with
 // the first already. An edit tells all.
 func TestWhoIsToldOfRoom(t *testing.T) {
 	s, db, clock := newTestStore(t)
@@ -116,11 +116,12 @@ func TestWhoIsToldOfRoom(t *testing.T) {
 		kind   JobKind
 		waited time.Duration
 		fp     string
-	}{{JobSeason, 9 * time.Hour, "a"}, {JobAdd, time.Hour, "a"}, {JobRetry, 5 * time.Hour, "a"}, {JobAdd, 8 * time.Hour, ""}} {
+		rank   int
+	}{{JobSeason, 9 * time.Hour, "a", 0}, {JobAdd, time.Hour, "a", 0}, {JobRetry, 5 * time.Hour, "a", 0}, {JobAdd, 8 * time.Hour, "", 0}, {JobAdd, 20 * time.Hour, "a", 1}} {
 		k := must(s.Add(ctx, Keep{TitleKey: core.MovieKey(int64(i + 1))}, owner))
 		j := must(s.AddJob(ctx, Job{KeepID: k.ID, Kind: JobAdd}))
-		must(db.ExecContext(ctx, `UPDATE keep_jobs SET kind=?,status='waiting',outcome='waiting',wait_account_fp=?,waiting_since=?,wait_until=?,due_at=? WHERE id=?`,
-			tc.kind, tc.fp, ms(clock.db.Add(-tc.waited)), ms(clock.db.Add(HeldFor)), ms(clock.db.Add(HeldFor)), j.ID))
+		must(db.ExecContext(ctx, `UPDATE keep_jobs SET kind=?,status='waiting',outcome='waiting',wait_account_fp=?,waiting_since=?,wait_until=?,due_at=?,rank=? WHERE id=?`,
+			tc.kind, tc.fp, ms(clock.db.Add(-tc.waited)), ms(clock.db.Add(HeldFor)), ms(clock.db.Add(HeldFor)), tc.rank, j.ID))
 		jobs = append(jobs, j)
 	}
 	for keep, account := range map[int]string{101: "a", 102: "b"} {
@@ -144,7 +145,7 @@ func TestWhoIsToldOfRoom(t *testing.T) {
 			t.Errorf("told the lost copies of %v", lost)
 		}
 	}
-	if n := must(s.AccountsEdited(ctx)); n != 3 || !slices.Equal(due(), []int64{jobs[0].ID, jobs[1].ID, jobs[2].ID}) {
+	if n := must(s.AccountsEdited(ctx)); n != 4 || !slices.Equal(due(), []int64{jobs[0].ID, jobs[1].ID, jobs[2].ID, jobs[4].ID}) {
 		t.Errorf("an edit told %d: %v", n, due())
 	}
 }

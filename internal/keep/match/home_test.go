@@ -343,6 +343,42 @@ func (w *filmRun) look(after time.Duration) keep.Job {
 	return keep.Job{}
 }
 
+// A film in cinemas that a list brings waits as any other: no indexer is asked for
+// it, nor when a person presses it too, until it is out at home.
+func TestFilmOfAListWaitsForItsHomeRelease(t *testing.T) {
+	ctx, w := t.Context(), newFilmRun(t)
+	svc := keep.Service{Store: w.Store, ProfileFor: func(context.Context, int64, core.RatingKey) (string, error) { return "HD", nil }}
+	must(svc.Unkeep(ctx, keep.Principal{ID: 1, Owner: true}, must(w.Store.Find(ctx, w.key, keep.ScopeTitle, keep.AutoSlot)).ID))
+	must(svc.SwitchOnList(ctx, keep.Principal{ID: 1, Owner: true}, keep.ListChoice{Source: "a:1"}))
+	lists := &keep.Lists{Store: w.Store, Profile: svc.ProfileFor, Read: func(context.Context, string) (keep.ListReading, error) {
+		return keep.ListReading{Titles: []core.RatingKey{w.key}, Complete: true}, nil
+	}}
+	for did := true; did; {
+		var err error
+		did, _, err = lists.Next(ctx)
+		check(t, err)
+	}
+	waits := func(what string, j keep.Job) {
+		t.Helper()
+		if j.Outcome != keep.JobUnreleased || j.Status != keep.JobParked || !j.WaitUntil.After(w.now.Add(day)) || *w.searches != 0 {
+			t.Errorf("%s: %+v, %d searches", what, j, *w.searches)
+		}
+	}
+	k := must(w.Store.Find(ctx, w.key, keep.ScopeTitle, keep.AutoSlot))
+	if only := must(w.Store.ListOnly(ctx, k.ID)); !only {
+		t.Fatal("somebody else wants it")
+	}
+	waits("from the list", w.look(0))
+	must(svc.Keep(ctx, keep.Principal{ID: 2, Owner: true}, w.key))
+	waits("pressed too", w.job())
+	w.answer = func(debrid.KeepAdd) (debrid.KeepReceipt, error) {
+		return debrid.KeepReceipt{Outcome: debrid.KeepUnsent}, core.ErrWaitingForSlot
+	}
+	if j := w.look(31 * day); *w.searches != 1 {
+		t.Errorf("out at home: %+v, %d searches", j, *w.searches)
+	}
+}
+
 // A person's Search is one search. A full account, a restart and a refusal go on
 // with what it found; then the film waits, until it is out at home.
 func TestSearchOfFilmIsOneSearch(t *testing.T) {

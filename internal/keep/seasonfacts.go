@@ -14,8 +14,8 @@ import (
 
 // lookAtSeason reads all that decides about a season, in one state of the
 // database and without a request. The row comes as it is once the leads that are
-// over are settled; writeSeason keeps that. A show that is not kept, or gets
-// nothing by itself, misses nothing.
+// over are settled; writeSeason keeps that. A show that is not kept, that has left
+// its lists, or that gets nothing by itself, misses nothing.
 func (s *Store) lookAtSeason(ctx context.Context, season seasonKey, adds bool, takers []string) (st seasonState, f seasonFacts, show showRow, err error) {
 	err = s.snapshot(ctx, func(in *Store) error {
 		if st, err = in.readSeason(ctx, season); err != nil {
@@ -41,7 +41,7 @@ func (s *Store) lookAtSeason(ctx context.Context, season seasonKey, adds bool, t
 		case err != nil:
 			return err
 		}
-		if show, err = in.readShow(ctx, id); err != nil || !show.kept || show.anew || !show.policy.Auto {
+		if show, err = in.readShow(ctx, id); err != nil || !show.kept || show.left || show.anew || !show.policy.Auto {
 			return err
 		}
 		if err := in.readMissing(ctx, &st, show, &f); err != nil {

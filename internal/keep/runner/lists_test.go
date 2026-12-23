@@ -28,6 +28,9 @@ func TestListsTurn(t *testing.T) {
 			in.Titles = append(in.Titles, core.ShowKey(n))
 		}
 	}
+	// Their seasons rest as soon as they were looked at.
+	h.sources(0)
+	h.seasons.sources = []string{}
 	profile := func(context.Context, int64, core.RatingKey) (string, error) { return "HD", nil }
 	h.lists = func(s *keep.Store) *keep.Lists {
 		return &keep.Lists{Store: s, Profile: profile, Known: h.shows.Known, Read: func(context.Context, string) (keep.ListReading, error) { return in, nil }}
@@ -61,6 +64,9 @@ func TestListsTurn(t *testing.T) {
 		h.elapse(s)
 	}
 	s := h.settle()
+	for h.keptOfScope("show") < films/10 || h.keptOfScope("title") < films+films/10+1 { // a turn for each time the seasons were looked at
+		s = h.settle()
+	}
 	mu.Lock()
 	defer mu.Unlock()
 	want := make([]int64, 0, films+1)
@@ -151,5 +157,140 @@ func TestListsOffBeginNothing(t *testing.T) {
 	check(t, h.db.QueryRowContext(t.Context(), `SELECT COUNT(*) FROM keep_titles`).Scan(&kept))
 	if kept != 1 {
 		t.Errorf("%d titles are kept", kept)
+	}
+}
+
+// keptOfScope is how many shows, or films and episodes, are kept.
+func (h *harness) keptOfScope(scope string) (n int) {
+	h.t.Helper()
+	check(h.t, h.db.QueryRowContext(h.t.Context(), `SELECT COUNT(*) FROM keep_titles WHERE scope=?`, scope).Scan(&n))
+	return n
+}
+
+// listOfShows has a list with so many shows, each with an episode that is out. calm
+// waits until both loops of the leader sleep and nobody wakes them.
+func (h *harness) listOfShows(shows int64) (src *seasonSource, calm func() sleep) {
+	l := h.library()
+	src = h.sources(0)
+	in := keep.ListReading{Complete: true}
+	for n := int64(1); n <= shows; n++ {
+		l.episodes[core.ShowKey(n)] = []time.Time{longAgo}
+		in.Titles = append(in.Titles, core.ShowKey(n))
+	}
+	profile := func(context.Context, int64, core.RatingKey) (string, error) { return "HD", nil }
+	h.lists = func(s *keep.Store) *keep.Lists {
+		return &keep.Lists{Store: s, Profile: profile, Read: func(context.Context, string) (keep.ListReading, error) { return in, nil }}
+	}
+	must(keep.Service{Store: h.s, ProfileFor: profile}.SwitchOnList(h.t.Context(), keep.Principal{ID: 1, Owner: true}, keep.ListChoice{Source: "a:1"}))
+	return src, func() (s sleep) {
+		h.t.Helper()
+		s = h.settle()
+		end := time.Now().Add(hang)
+		for quiet, n := 0, h.turns(); quiet < 20; { // real time only for goroutines that are not done yet
+			select {
+			case s = <-h.slept:
+			case <-h.waits:
+			case <-src.begun:
+			case <-time.After(5 * time.Millisecond):
+				quiet++
+			}
+			if now := h.turns(); now != n {
+				quiet, n = 0, now
+			}
+			if time.Now().After(end) {
+				h.t.Fatalf("the loops do not sleep, after %d rounds", h.turns())
+			}
+		}
+		return s
+	}
+}
+
+// turns is how often the two loops went round.
+func (h *harness) turns() (n int) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for _, name := range h.reads {
+		if name == "walk" || name == "seasons" {
+			n++
+		}
+	}
+	return n
+}
+
+// The loop of the seasons tells that of the lists that the seasons of the shows
+// before were looked at, so the next shows come without a timer.
+func TestListsGoOnAfterSeasons(t *testing.T) {
+	h := newHarness(t)
+	_, calm := h.listOfShows(40)
+	h.seasons.sources = []string{} // the seasons rest once they are looked at
+	h.start()
+	calm()
+	if n := h.keptOfScope("show"); n != 40 {
+		t.Errorf("%d of 40 shows are kept", n)
+	}
+}
+
+// The two loops do not keep each other awake, neither with nothing to do nor with a
+// list whose seasons wait in line: in an hour the list is read once, and one season is
+// searched if there is one.
+func TestListsAndSeasonsSleep(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		shows int64
+		line  bool
+		most  int // rounds of both loops in an hour
+	}{{"nothing to do", 3, false, 1}, {"seasons in line", 100, true, 9}} {
+		t.Run(c.name, func(t *testing.T) {
+			h := newHarness(t)
+			h.due = make(chan time.Time)
+			src, calm := h.listOfShows(c.shows)
+			if !c.line {
+				h.seasons.sources = []string{}
+			}
+			h.start()
+			s := calm()
+			for hour := range 6 {
+				before, kept, searches := h.turns(), h.keptOfScope("show"), src.searches.Load()
+				if !s.armed || s.wait <= 0 || s.wait > time.Hour {
+					t.Fatalf("hour %d: sleeps %+v", hour, s)
+				}
+				h.elapse(s)
+				if c.line {
+					h.due <- time.Time{}
+				}
+				s = calm()
+				// New shows are taken in, looked at, and their seasons too.
+				if n, anew := h.turns()-before, h.keptOfScope("show")-kept; n > c.most+4*anew {
+					t.Errorf("hour %d: the loops went round %d times, with %d more shows", hour, n, anew)
+				}
+				if n := src.searches.Load() - searches; n > 1 || (n == 1) != c.line {
+					t.Errorf("hour %d: %d searches", hour, n)
+				}
+			}
+			if n := h.keptOfScope("show"); n < min(5, int(c.shows)) || n > 20 {
+				t.Errorf("%d shows are kept", n)
+			}
+		})
+	}
+}
+
+// Seasons that cannot be looked at, beside an older server, hold the next shows back,
+// but only until it is gone.
+func TestListsAfterSeasonsStoodStill(t *testing.T) {
+	h := newHarness(t)
+	h.due = make(chan time.Time)
+	src, calm := h.listOfShows(40)
+	h.seasons.sources = []string{}
+	src.known.Store(false)
+	h.start()
+	calm()
+	if n := h.keptOfScope("show"); n == 0 || n > 20 {
+		t.Fatalf("%d shows are kept meanwhile", n)
+	}
+	src.known.Store(true)
+	h.due <- time.Time{}
+	calm()
+	if n := h.keptOfScope("show"); n != 40 {
+		t.Errorf("%d of 40 shows are kept", n)
 	}
 }

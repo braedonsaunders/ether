@@ -710,6 +710,58 @@ func TestFedHintsBesideSearches(t *testing.T) {
 	}
 }
 
+// What feeds hint at of a show only lists want comes after people's hints and their
+// searches, and not while titles leave their lists: then it waits, without a time.
+func TestFedHintsOfLists(t *testing.T) {
+	const listed, person, searched = 1, 2, 3
+	w := newFedHousehold(t)
+	w.listed(listed, 1)
+	w.keep(person, 1)
+	w.keep(searched, 1)
+	w.settles()
+	must(w.db.ExecContext(t.Context(), `UPDATE keep_titles SET monitor=REPLACE(monitor,'"auto":true','"auto":true,"feeds":true') WHERE scope='show'`))
+	w.brings("list", "one", "Series.Number1.S01E01.1080p.WEB.H264-GRP", 2)
+	w.later(time.Second)
+	w.brings("person", "one", "Series.Number2.S01E01.1080p.WEB.H264-GRP", 2)
+	must(w.db.ExecContext(t.Context(), `UPDATE keep_seasons SET look_at=NULL,waits=? WHERE show_key=?`, SeasonWaitsSearch, core.ShowKey(searched)))
+	w.departs(0)
+	w.seasons.FeedsRead()
+	next := func() (string, time.Time) {
+		t.Helper()
+		season, may, at, err := w.seasons.choose(t.Context(), w.clock.db)
+		check(t, err)
+		if season == nil {
+			return "", at
+		}
+		return fmt.Sprint(may, " ", season.show.TMDB()), at
+	}
+	for { // the rows are read
+		more, err := w.seasons.readHints(t.Context(), w.clock.db)
+		if check(t, err); !more {
+			break
+		}
+	}
+	is := func(what, want string) {
+		t.Helper()
+		if got, _ := next(); got != want {
+			t.Fatalf("%s: %q, want %q", what, got, want)
+		}
+	}
+	is("a person's hint", "hint 2")
+	delete(w.seasons.hints.due, seasonKey{core.ShowKey(person), 1})
+	is("a person's search", "search 3")
+	must(w.db.ExecContext(t.Context(), `UPDATE keep_seasons SET waits=? WHERE show_key=?`, SeasonWaitsRelease, core.ShowKey(searched)))
+	if got, at := next(); got != "" || !at.IsZero() && !at.After(w.clock.db) {
+		t.Fatalf("while titles leave: %q, waits until %v", got, at)
+	}
+	w.departs(ms(w.clock.db.Add(time.Hour)))
+	must(w.db.ExecContext(t.Context(), `UPDATE keep_seasons SET waits=? WHERE show_key=?`, SeasonWaitsSearch, core.ShowKey(searched)))
+	w.seasons.hints.turn = false
+	is("a person's search first", "search 3")
+	must(w.db.ExecContext(t.Context(), `UPDATE keep_seasons SET waits=? WHERE show_key=?`, SeasonWaitsRelease, core.ShowKey(searched)))
+	is("then the list's hint", "hint 1")
+}
+
 // A show that takes nothing from feeds, one that gets nothing by itself, a
 // household whose accounts take nothing, and one that watches no feeds get nothing
 // from them, and their names are not even read.

@@ -138,6 +138,9 @@ var (
 	offerFedSQL    = `UPDATE keep_jobs AS j SET resume_release=?,wait_until=0,retry_at=0,due_at=0,revision=revision+1,updated_at=? WHERE id=? AND revision=? AND ` + waitsSQL
 )
 
+// titleRankSQL is the rank of titles that are kept by themselves (rankSQL).
+var titleRankSQL = `SELECT title_key,` + rankSQL("keep_titles.id") + ` FROM keep_titles WHERE scope='title' AND slot='` + AutoSlot + `' AND title_key`
+
 // mayWait are the titles by their keeps that such a job may wait for.
 func (s *Store) mayWait(ctx context.Context, now time.Time) (map[int64]core.RatingKey, error) {
 	out := map[int64]core.RatingKey{}
@@ -241,6 +244,30 @@ func (s *Store) offerFed(ctx context.Context, j Job, picks []Pick) (bool, error)
 		s.wake(ctx)
 	}
 	return n > 0, err
+}
+
+// hurryOffers is hurrySQL for those of the jobs that try what the feeds brought: the
+// wait it ends is the one that the offer has put aside. The try goes on.
+func (s *Store) hurryOffers(ctx context.Context, ids []int64) error {
+	jobs, err := s.jobs(ctx, `SELECT `+jobColumns+` FROM keep_jobs WHERE resume_release LIKE '{"fed":%' AND id IN (`+marks(len(ids))+`) ORDER BY id`, anys(ids)...)
+	if err != nil {
+		return err
+	}
+	for _, j := range jobs {
+		o := j.fedOffer()
+		if o == nil || o.Outcome != JobNoRelease {
+			continue
+		}
+		o.Wait, o.Since = 0, 0
+		record, err := o.encode()
+		if err != nil {
+			return err
+		}
+		if _, err := s.db.ExecContext(ctx, `UPDATE keep_jobs SET resume_release=? WHERE id=?`, record, j.ID); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // lookAtTitle looks for a title that waits at what the feeds brought. Without a

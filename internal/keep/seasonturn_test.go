@@ -90,6 +90,12 @@ func TestSeasonsStartOver(t *testing.T) {
 		{"no feeds", nil, func(w *showWorld) { w.change(ShowEdit{Feeds: &off}) }, false, false},
 		{"nothing by itself", nil, func(w *showWorld) { w.change(ShowEdit{Auto: &off}) }, false, false},
 		{"by itself again", func(w *showWorld) { w.change(ShowEdit{Auto: &off}) }, func(w *showWorld) { w.change(ShowEdit{Auto: &on}) }, true, true},
+		{"left, and back as it was", func(w *showWorld) {
+			w.exec(`UPDATE keep_reasons SET reason=?,source='1' WHERE keep_id=?`, ReasonLeft, w.show.ID)
+		}, func(w *showWorld) {
+			svc := Service{Store: w.s, ProfileFor: func(context.Context, int64, core.RatingKey) (string, error) { return "HD", nil }}
+			must(svc.KeepShow(w.t.Context(), keeper, w.show.TitleKey, &Policy{Seasons: []int{1}}))
+		}, true, true},
 		{"an episode on", nil, func(w *showWorld) { w.choose(sxe(2, 1), choiceOn) }, true, false},
 		{"an episode off", nil, func(w *showWorld) { w.choose(sxe(1, 1), choiceOff) }, false, false},
 	} {

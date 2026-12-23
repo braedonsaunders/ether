@@ -18,7 +18,7 @@ const (
 	SeasonAdding    = "adding"    // a release is being got
 	SeasonQueued    = "queued"    // it is about to be looked at
 	SeasonElsewhere = "elsewhere" // what has no copy is not for this: a person's job or pick, a copy that was lost, another number
-	SeasonOff       = "off"       // the show gets nothing by itself
+	SeasonOff       = "off"       // the show gets nothing by itself, or has left its lists
 )
 
 // SeasonProgress is how far a kept show has come with a season.
@@ -159,7 +159,7 @@ func (s *Store) showProgress(ctx context.Context, id int64, accounts map[string]
 	for n, p := range out {
 		switch {
 		case p.Held == p.Wanted:
-		case !sh.policy.Auto:
+		case sh.left || !sh.policy.Auto:
 			p.State = SeasonOff
 		case !turn[n]:
 			p.State = SeasonElsewhere

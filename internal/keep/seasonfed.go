@@ -354,16 +354,18 @@ func (h *seasonHints) loads(season seasonKey, now time.Time) {
 }
 
 // hinted is the season, or the title, whose hint is due longest, or when the next one
-// is. Seasons come before titles; without titles it is of seasons alone.
-func (h *seasonHints) hinted(now time.Time, titles bool) (due *seasonKey, next time.Time) {
+// is. Those that people want come before those only lists want (ofLists), and then
+// seasons before titles; without titles it is of seasons alone. While titles leave
+// their lists what only lists want is passed over, and nobody waits for a time of it.
+func (h *seasonHints) hinted(now time.Time, ofLists map[core.RatingKey]bool, leaving, titles bool) (due *seasonKey, next time.Time) {
 	var at time.Time
 	before := func(a, b seasonKey, at, bt time.Time) bool {
-		return cmp.Or(cmp.Compare(store.BoolInt(a.season == aTitle), store.BoolInt(b.season == aTitle)),
+		return cmp.Or(cmp.Compare(store.BoolInt(ofLists[a.show]), store.BoolInt(ofLists[b.show])), cmp.Compare(store.BoolInt(a.season == aTitle), store.BoolInt(b.season == aTitle)),
 			at.Compare(bt), cmp.Compare(a.show, b.show), cmp.Compare(a.season, b.season)) < 0
 	}
 	for key, when := range h.due {
 		switch {
-		case key.season == aTitle && !titles:
+		case key.season == aTitle && !titles || leaving && ofLists[key.show]:
 		case when.After(now):
 			next = earliest(next, when)
 		case due == nil || before(key, *due, when, at):
@@ -371,6 +373,45 @@ func (h *seasonHints) hinted(now time.Time, titles bool) (due *seasonKey, next t
 		}
 	}
 	return due, next
+}
+
+// ofLists says of the shows and titles with a hint, and of the show of a season, if
+// there is one, which only lists want.
+func (t *Seasons) ofLists(ctx context.Context, season *seasonKey) (map[core.RatingKey]bool, error) {
+	shows, titles, out := map[core.RatingKey]bool{}, map[core.RatingKey]bool{}, map[core.RatingKey]bool{}
+	for key := range t.hints.due {
+		if key.season == aTitle {
+			titles[key.show] = true
+		} else {
+			shows[key.show] = true
+		}
+	}
+	if season != nil && len(t.hints.due) > 0 {
+		shows[season.show] = true
+	}
+	for _, of := range []struct {
+		keys  map[core.RatingKey]bool
+		query string
+	}{
+		{shows, `SELECT DISTINCT show_key,` + seasonRankSQL + ` FROM keep_seasons WHERE show_key`},
+		{titles, titleRankSQL},
+	} {
+		if len(of.keys) == 0 {
+			continue
+		}
+		if err := inChunks(slices.Sorted(maps.Keys(of.keys)), func(in string, args []any) error {
+			return t.Store.each(ctx, of.query+in, func(rows *sql.Rows) error {
+				var key core.RatingKey
+				var rank int
+				err := rows.Scan(&key, &rank)
+				out[key] = rank > 0
+				return err
+			}, args...)
+		}); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
 }
 
 // readHints reads one page of the rows that feeds listed for the first time since

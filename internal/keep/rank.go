@@ -90,6 +90,9 @@ func (s *Store) rerank(ctx context.Context, where string, args ...any) (up bool,
 			if _, err := s.db.ExecContext(ctx, hurrySQL+` AND id IN (`+marks(len(part))+`)`, append([]any{ms(at)}, anys(part)...)...); err != nil {
 				return false, err
 			}
+			if err := s.hurryOffers(ctx, part); err != nil {
+				return false, err
+			}
 		}
 	}
 	return len(moved[true]) > 0, nil

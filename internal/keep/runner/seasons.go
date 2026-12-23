@@ -68,8 +68,11 @@ func (s *Seasons) anySource() bool {
 // catalogue knows of their shows (Updates): while there is something to do at
 // once, then when the next one is due, a wake comes or a turn of the jobs did
 // something (ended). While Keep is off it starts nothing and sleeps until a
-// wake, which switching Keep on is. A failure that could be written down holds up its season
-// alone, any other is tried again as a turn is.
+// wake, which switching Keep on is. A failure that could be written down holds up its
+// season alone, any other is tried again as a turn is. Before it sleeps after some
+// work it wakes the turn of the jobs once if there can be lists: how many of their
+// titles are kept goes by the seasons in line. A turn that then does nothing wakes
+// nobody here.
 func (r Runner) seasonLoop(ctx context.Context, store *keep.Store, wake, ended *signal) {
 	term := r.Seasons.Term(store)
 	term.Sources = r.Seasons.anySource
@@ -78,7 +81,7 @@ func (r Runner) seasonLoop(ctx context.Context, store *keep.Store, wake, ended *
 	if r.Seasons.Updates != nil {
 		updates = r.Seasons.Updates(store)
 	}
-	failed := 0
+	failed, worked := 0, false
 	news := r.Seasons.news()
 	_, heard := news.take() // a term begins with what feeds brought lately
 	for ctx.Err() == nil {
@@ -115,9 +118,13 @@ func (r Runner) seasonLoop(ctx context.Context, store *keep.Store, wake, ended *
 		}
 		report(ctx, err)
 		if did {
-			failed = 0
+			failed, worked = 0, true
 			continue
 		}
+		if worked && r.Lists != nil {
+			wake.poke()
+		}
+		worked = false
 		if err == nil {
 			failed = 0
 		} else if failed < retryTries {

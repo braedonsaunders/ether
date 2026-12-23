@@ -139,6 +139,7 @@ type harness struct {
 	alerts  *Alerts
 	seasons *Seasons
 	waits   chan time.Duration // how long the loop of the seasons sleeps, when set
+	due     chan time.Time     // ends that sleep; nil: only a wake does
 	lists   func(*keep.Store) *keep.Lists
 	visits  map[int64]int
 	onIdle  func()
@@ -376,7 +377,7 @@ func (h *harness) start() {
 		now: h.clock.now,
 		armSeasons: func(wait time.Duration) (<-chan time.Time, func() bool) {
 			h.waits <- wait
-			return nil, func() bool { return true }
+			return h.due, func() bool { return true }
 		},
 		read: func(name string) {
 			h.mu.Lock()

@@ -104,12 +104,12 @@ const (
 	waitForAccountSQL = `SELECT id FROM keep_jobs WHERE ` + waitsForAccount
 	// The warning's own time (flag_at) stays: nobody knows yet that there is room.
 	wakeForAccount = `UPDATE keep_jobs SET wait_until=0,retry_at=0,due_at=0,revision=revision+1,updated_at=? WHERE ` + waitsForAccount + ` AND id`
-	firstForRoom   = waitForAccountSQL + ` AND due_at>? ORDER BY CASE WHEN kind='season' THEN 1 ELSE 0 END,waiting_since,id LIMIT 1`
+	firstForRoom   = waitForAccountSQL + ` AND due_at>? ORDER BY rank,CASE WHEN kind='season' THEN 1 ELSE 0 END,waiting_since,id LIMIT 1`
 )
 
 // wakeForRoom has the first title in line look again now that an account has
-// room: a season's job after the others, then the one that has waited longest, and
-// none that is due already.
+// room, by the rank of the jobs: people's before those of lists, a season's after
+// the others, then the one that has waited longest, and none that is due already.
 // The lost copies that wait for this account have their look in any case, the seasons
 // if there is no such title. It has a transaction of its own (locks.go). Without it they come
 // at their time.

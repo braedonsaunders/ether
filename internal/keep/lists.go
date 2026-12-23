@@ -156,7 +156,7 @@ func (l List) left() Reason { return Reason{Reason: ReasonLeft, Source: l.reason
 
 // listsReady is nil once lists can keep titles.
 func (s *Store) listsReady(ctx context.Context) error {
-	ok, err := s.applied(ctx, "keep", renumberStep, everHeldStep, showReasonsStep, showPassStep, listStep, listRankStep)
+	ok, err := s.applied(ctx, "keep", renumberStep, everHeldStep, showReasonsStep, showPassStep, seasonTurnStep, listStep, listRankStep)
 	if err == nil && !ok {
 		err = ErrPending
 	}

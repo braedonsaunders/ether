@@ -707,7 +707,7 @@ count) and:
 | `retry` | It could not be read just now |
 | `elsewhere` | The episodes without a copy are not looked for as a season: somebody searches or picked for them, their copy was lost, or they got another number |
 | `adds-off` | Nothing may be added to an account |
-| `off` | The show adds nothing by itself |
+| `off` | The show adds nothing by itself, or it is on none of its lists any more and only what it holds stays |
 
 A copy on an account that belongs to no kept title is not told: only reading
 the accounts would show it. Neither is an episode in a pack that is held for

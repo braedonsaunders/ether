@@ -51,6 +51,9 @@ type Seasons struct {
 const (
 	// seasonLeads is how many leads are at work in the household at once.
 	seasonLeads = 5
+	// seasonListLeads is how many of them shows can have that only lists want, so
+	// that people do not wait for the downloads of lists.
+	seasonListLeads = 4
 	// searchRest is how long none is searched once a search could ask nobody.
 	searchRest = 10 * time.Minute
 	// freshFor is how long a season with a new episode comes before the others.
@@ -161,16 +164,29 @@ func (t *Seasons) Next(ctx context.Context) (did bool, wait time.Duration, err e
 // searched, or neither. One with a lead that is over comes first, then those whose
 // time has come, then those in line for a lead, then in turn one that a feed hinted
 // at (mayHint), or a title that is kept by itself (aTitle), and one in line for a
-// search. Without one next is when to ask again.
+// search, what people want before what only lists want. Without one next is when to ask
+// again.
+//
+// While titles are to be let go that have left their lists (Departures) the shows and
+// titles that only lists want are passed over, for they can be among them. The turn of
+// the jobs sees to those titles, and has the seasons asked again.
 func (t *Seasons) choose(ctx context.Context, now time.Time) (season *seasonKey, may string, next time.Time, err error) {
 	s := t.Store
-	leads, ended, err := s.leading(ctx, now)
+	leaving, err := s.Departures(ctx)
+	if err != nil {
+		return nil, "", next, err
+	}
+	leads, ofLists, ended, err := s.leading(ctx, now, leaving)
 	if err != nil || ended != nil {
 		return ended, "", next, err
 	}
 	var at sql.NullInt64
 	var first seasonKey
-	err = s.db.QueryRowContext(ctx, `SELECT look_at,show_key,season FROM keep_seasons WHERE look_at IS NOT NULL ORDER BY look_at,show_key,season LIMIT 1`).Scan(&at, &first.show, &first.season)
+	due := `SELECT look_at,show_key,season FROM keep_seasons WHERE look_at IS NOT NULL`
+	if leaving {
+		due += ` AND ` + seasonRankSQL + `=0`
+	}
+	err = s.db.QueryRowContext(ctx, due+` ORDER BY look_at,show_key,season LIMIT 1`).Scan(&at, &first.show, &first.season)
 	switch next = fromMS(at.Int64); {
 	case errors.Is(err, sql.ErrNoRows):
 	case err != nil:
@@ -182,11 +198,11 @@ func (t *Seasons) choose(ctx context.Context, now time.Time) (season *seasonKey,
 		return nil, "", next, nil
 	}
 	if leads < seasonLeads {
-		if season, err := t.inLine(ctx, leadLineSQL, now); err != nil || season != nil {
+		if season, err := t.inLine(ctx, leadLineSQL, now, leaving || ofLists >= seasonListLeads); err != nil || season != nil {
 			return season, SeasonWaitsLead, next, err
 		}
 	}
-	if season, err = t.inLine(ctx, searchLineSQL, now); err != nil {
+	if season, err = t.inLine(ctx, searchLineSQL, now, leaving); err != nil {
 		return nil, "", next, err
 	}
 	if season != nil {
@@ -214,11 +230,15 @@ func (t *Seasons) choose(ctx context.Context, now time.Time) (season *seasonKey,
 		if err != nil {
 			return nil, "", next, err
 		}
-		hinted, at := t.hints.hinted(now, !tries)
+		ofLists, err := t.ofLists(ctx, season)
+		if err != nil {
+			return nil, "", next, err
+		}
+		hinted, at := t.hints.hinted(now, ofLists, leaving, !tries)
 		if at = earliest(at, again); !until.IsZero() {
 			hinted, at = nil, until
 		}
-		if hinted != nil && (season == nil || !t.hints.turn) {
+		if hinted != nil && (season == nil || ofLists[season.show] && !ofLists[hinted.show] || ofLists[season.show] == ofLists[hinted.show] && !t.hints.turn) {
 			t.hints.turn = true
 			return hinted, mayHint, next, nil
 		}
@@ -231,73 +251,84 @@ func (t *Seasons) choose(ctx context.Context, now time.Time) (season *seasonKey,
 	return season, SeasonWaitsSearch, next, nil
 }
 
+// seasonRankSQL is the rank of a season's show (rankSQL): 1 if only lists want it.
+// It is 0 for one that nobody wants, whose seasons have only to be told.
+var seasonRankSQL = rankSQL(`(SELECT s.id FROM keep_titles s WHERE s.scope='show' AND s.slot='` + AutoSlot + `' AND s.title_key=keep_seasons.show_key)`)
+
 // The two lines, each of its own index.
-const (
-	leadLineSQL   = `SELECT newest_at,show_key,season FROM keep_seasons WHERE waits='` + SeasonWaitsLead + `'`
-	searchLineSQL = `SELECT newest_at,show_key,season FROM keep_seasons WHERE waits='` + SeasonWaitsSearch + `'`
+var (
+	leadLineSQL   = `SELECT newest_at,show_key,season,` + seasonRankSQL + ` FROM keep_seasons WHERE waits='` + SeasonWaitsLead + `'`
+	searchLineSQL = `SELECT newest_at,show_key,season,` + seasonRankSQL + ` FROM keep_seasons WHERE waits='` + SeasonWaitsSearch + `'`
 )
 
 // inLine is the first of the seasons that wait for their turn to get a release,
-// or to be searched: those with an episode that came out not long ago come first,
-// then one season of each show in turn, the newest first. They have no time of
-// their own.
-func (t *Seasons) inLine(ctx context.Context, lineSQL string, now time.Time) (*seasonKey, error) {
+// or to be searched: those of shows that people want come before those only lists
+// want, then those with an episode that came out not long ago, then one season of
+// each show in turn, the newest first. They have no time of their own. people leaves
+// out the shows only lists want.
+func (t *Seasons) inLine(ctx context.Context, lineSQL string, now time.Time, people bool) (*seasonKey, error) {
 	type turn struct {
 		seasonKey
 		newest time.Time
+		rank   int
 	}
 	var line []turn
 	if err := t.Store.each(ctx, lineSQL, func(rows *sql.Rows) error {
 		var w turn
 		var newest int64
-		err := rows.Scan(&newest, &w.show, &w.season)
+		err := rows.Scan(&newest, &w.show, &w.season, &w.rank)
 		w.newest = fromMS(newest)
-		line = append(line, w)
+		if w.rank == 0 || !people {
+			line = append(line, w)
+		}
 		return err
 	}); err != nil || len(line) == 0 {
 		return nil, err
 	}
 	old := func(w turn) int { return store.BoolInt(now.Sub(w.newest) >= freshFor) }
 	first := slices.MinFunc(line, func(a, b turn) int {
-		return cmp.Or(cmp.Compare(old(a), old(b)), cmp.Compare(t.served[a.show], t.served[b.show]), b.newest.Compare(a.newest),
+		return cmp.Or(cmp.Compare(a.rank, b.rank), cmp.Compare(old(a), old(b)), cmp.Compare(t.served[a.show], t.served[b.show]), b.newest.Compare(a.newest),
 			cmp.Compare(b.season, a.season), cmp.Compare(a.show, b.show))
 	})
 	return &first.seasonKey, nil
 }
 
-// leading is how many leads are at work, and a season that has one that is over.
+// leading is how many leads are at work, how many of them are of shows that only
+// lists want, and a season that has one that is over.
 // One that was put off is not, before its time. A lead that cannot be read counts
-// as both: the look at its season says why, and puts it off.
-func (s *Store) leading(ctx context.Context, now time.Time) (leads int, ended *seasonKey, err error) {
+// as both: the look at its season says why, and puts it off. While leaving none is
+// told of a show that only lists want.
+func (s *Store) leading(ctx context.Context, now time.Time, leaving bool) (leads, ofLists int, ended *seasonKey, err error) {
 	type season struct {
 		seasonKey
 		leads []seasonLead
-		off   bool
+		off   bool // it is not its time
+		rank  int
 	}
 	var of []season
-	if err := s.each(ctx, `SELECT show_key,season,leads,COALESCE(look_at,0),waits FROM keep_seasons WHERE leads<>'' ORDER BY show_key,season`, func(rows *sql.Rows) error {
+	if err := s.each(ctx, `SELECT show_key,season,leads,COALESCE(look_at,0),waits,`+seasonRankSQL+` FROM keep_seasons WHERE leads<>'' ORDER BY show_key,season`, func(rows *sql.Rows) error {
 		var st season
 		var raw, waits string
 		var look int64
-		err := rows.Scan(&st.show, &st.season, &raw, &look, &waits)
-		st.leads, st.off = listOf[seasonLead](raw), waits == SeasonWaitsRetry && look > ms(now)
+		err := rows.Scan(&st.show, &st.season, &raw, &look, &waits, &st.rank)
+		st.leads, st.off = listOf[seasonLead](raw), waits == SeasonWaitsRetry && look > ms(now) || leaving && st.rank > 0
 		of = append(of, st)
 		return err
 	}); err != nil {
-		return 0, nil, err
+		return 0, 0, nil, err
 	}
 	for _, st := range of {
 		for _, l := range st.leads {
 			on, err := s.leadAtWork(ctx, l)
 			if on || err != nil {
-				leads++
+				leads, ofLists = leads+1, ofLists+st.rank
 			}
 			if (!on || err != nil) && !st.off && ended == nil {
 				ended = &st.seasonKey
 			}
 		}
 	}
-	return leads, ended, nil
+	return leads, ofLists, ended, nil
 }
 
 func (t *Seasons) takers() []string {

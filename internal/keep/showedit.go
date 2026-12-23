@@ -167,12 +167,6 @@ func (s *Store) keepShowAs(ctx context.Context, k Keep, want ShowPolicy, r Reaso
 				if _, err := tx.ExecContext(ctx, `DELETE FROM keep_show_choices WHERE show_id=?`, sh.id); err != nil {
 					return err
 				}
-			} else if ok, err := st.applied(ctx, "keep", seasonAutoStep); err != nil {
-				return err
-			} else if ok { // what was searched for it while it was wanted before does not count
-				if err := st.forgetSearches(ctx, sh.key); err != nil {
-					return err
-				}
 			}
 			if err := s.evidence(ctx, tx, EvidenceKeep(out.ID)); err != nil {
 				return err
@@ -314,7 +308,8 @@ func (s *Store) wishesChanged(ctx context.Context, sh showRow, by Reason) (bool,
 // also when the show wants the same, so that nobody edits what they have not seen.
 // That stops a pass that is under way. It reports false if there is nothing to
 // change. A show nobody kept changes in any case: it is a new one that has the old
-// one's place (anew). So does one that rests, and nothing it held is taken away.
+// one's place (anew). So does one that rests: nothing it held is taken away, and what
+// its seasons went by before does not count (startOver).
 func (s *Store) changeShow(ctx context.Context, sh showRow, next ShowPolicy, profile string, by Reason, wished bool) (bool, error) {
 	was, err := json.Marshal(sh.policy)
 	if err != nil {
@@ -360,7 +355,7 @@ func (s *Store) changeShow(ctx context.Context, sh showRow, next ShowPolicy, pro
 			return false, err
 		}
 	}
-	if sh.profile != profile || sh.kept && (next.Auto && !sh.policy.Auto || next.narrows(sh.policy.Policy)) {
+	if sh.left || sh.profile != profile || sh.kept && (next.Auto && !sh.policy.Auto || next.narrows(sh.policy.Policy)) {
 		at, err := s.DatabaseTime(ctx)
 		if err != nil {
 			return false, err
@@ -414,6 +409,9 @@ func (s *Store) chooseEpisode(ctx context.Context, p Principal, show, episode co
 		}
 		r, keeps, err := st.episode(ctx, sh, list, episode, about)
 		if err != nil {
+			return err
+		}
+		if err := st.lockLossesOf(ctx, keeps); err != nil {
 			return err
 		}
 		var ofPeople bool

@@ -498,6 +498,124 @@ func TestFedSeasonsFirst(t *testing.T) {
 	}
 }
 
+// What only lists want is offered something after all that people want, also after
+// their searches of seasons, and not while titles leave their lists: then its hint
+// stays, without a time.
+func TestFedTitlesOfLists(t *testing.T) {
+	const searched = 9
+	w := newFedHousehold(t)
+	w.keep(searched, 1)
+	w.listed(8, 1)
+	w.settles()
+	must(w.db.ExecContext(t.Context(), `UPDATE keep_titles SET monitor=REPLACE(monitor,'"auto":true','"auto":true,"feeds":true') WHERE scope='show'`))
+	list := w.waitingFor(byList, core.MovieKey(21), nil)
+	w.brings("list", "one", filmName(21), 2)
+	w.brings("season", "one", "Series.Number8.S01E01.1080p.WEB.H264-GRP", 2)
+	w.later(time.Second)
+	person, episode := w.waiting(core.MovieKey(22), nil), w.waiting(core.EpisodeKey(23, 1, 1), nil)
+	w.brings("person", "one", filmName(22), 2)
+	w.brings("episode", "one", "Series.Number23.S01E01.1080p.WEB.H264-GRP", 2)
+	waits := func(what string) {
+		t.Helper()
+		must(w.db.ExecContext(t.Context(), `UPDATE keep_seasons SET look_at=NULL,waits=? WHERE show_key=?`, what, core.ShowKey(searched)))
+	}
+	waits(SeasonWaitsSearch)
+	w.departs(0)
+	w.seasons.FeedsRead()
+	for more := true; more; {
+		var err error
+		more, err = w.seasons.readHints(t.Context(), w.clock.db)
+		check(t, err)
+	}
+	next := func() (key core.RatingKey, may string) {
+		t.Helper()
+		season, may, at, err := w.seasons.choose(t.Context(), w.clock.db)
+		if check(t, err); season == nil {
+			if !at.IsZero() && !at.After(w.clock.db) {
+				t.Fatalf("waits until %v, which is over", at)
+			}
+			return 0, ""
+		}
+		if may == mayHint {
+			delete(w.seasons.hints.due, *season)
+		}
+		return season.show, may
+	}
+	is := func(what string, key core.RatingKey, want string) {
+		t.Helper()
+		if got, may := next(); got != key || may != want {
+			t.Fatalf("%s: %v (%s), want %v", what, got, may, key)
+		}
+	}
+	of := map[core.RatingKey]bool{}
+	first, _ := next()
+	of[first] = true
+	is("a person's search in turn", core.ShowKey(searched), SeasonWaitsSearch)
+	second, _ := next()
+	of[second] = true
+	if !of[person.TitleKey] || !of[episode.TitleKey] {
+		t.Fatalf("people's first: %v and %v", first, second)
+	}
+	waits(SeasonWaitsRelease)
+	is("while titles leave", 0, "")
+	check(t, w.seasons.sweep(t.Context(), w.clock.db))
+	w.departs(ms(w.clock.db.Add(time.Hour)))
+	waits(SeasonWaitsSearch)
+	w.seasons.hints.turn = false
+	is("a person's search first", core.ShowKey(searched), SeasonWaitsSearch)
+	waits(SeasonWaitsRelease)
+	is("the list's season", core.ShowKey(8), mayHint)
+	is("then its film", list.TitleKey, mayHint)
+}
+
+// Whoever wants a title now does not wait as the list did, also if it was just trying
+// what the feeds brought. Else a try changes nothing of how a list's title waits, nor
+// a press of a wait that is not for a search.
+func TestPressDuringTry(t *testing.T) {
+	for _, now := range []struct {
+		name string
+		set  func(*Job, time.Time)
+	}{
+		{"offered", func(*Job, time.Time) {}},
+		{"at work", func(j *Job, at time.Time) { j.Status, j.OwnerNode, j.LeaseUntil = JobRunning, "n", at.Add(time.Hour) }},
+		{"its add is open", func(j *Job, at time.Time) {
+			j.Outcome, j.WaitUntil, j.WaitingSince = JobDownloading, at.Add(time.Minute), at
+		}},
+	} {
+		for _, tc := range []struct {
+			outcome        JobOutcome
+			press, hurried bool
+		}{{JobNoRelease, true, true}, {JobNoRelease, false, false}, {JobWaiting, true, false}} {
+			w := newFedHousehold(t)
+			film := w.waitingFor(byList, core.MovieKey(1), func(j *Job) {
+				j.Outcome, j.WaitUntil, j.WaitingSince = tc.outcome, w.clock.db.Add(48*time.Hour), w.clock.db.Add(-42*time.Hour)
+			})
+			w.brings("film", "one", filmName(1), 2)
+			if w.told(); w.offered(film) == nil {
+				t.Fatal("nothing was offered")
+			}
+			j := must(w.s.Job(t.Context(), film.ID))
+			now.set(&j, w.clock.db)
+			must(w.s.UpdateJob(t.Context(), j))
+			if tc.press {
+				must(wishes(w.s).Keep(t.Context(), actor(2, "sources.manage"), film.TitleKey))
+			}
+			if picks, _ := must(w.s.Job(t.Context(), film.ID)).Fed(); len(picks) != 1 {
+				t.Errorf("%s, %+v: the try is over", now.name, tc)
+			}
+			w.comesToNothing(film)
+			got := must(w.s.Job(t.Context(), film.ID))
+			want := film
+			if tc.hurried {
+				want.WaitUntil, want.WaitingSince = time.Time{}, time.Time{}
+			}
+			if _, due := w.s.rankNow(t, got); due != tc.hurried || got.Outcome != tc.outcome || !got.WaitUntil.Equal(want.WaitUntil) || !got.WaitingSince.Equal(want.WaitingSince) {
+				t.Errorf("%s, %+v: due %t, %+v", now.name, tc, due, got)
+			}
+		}
+	}
+}
+
 // Among 20,000 films that wait, as many that do not, and their jobs of before, a
 // part of them, those of one title and the job that is offered something are found
 // by an index. All of them are read as the database likes.
@@ -544,6 +662,7 @@ func TestWaitingPlans(t *testing.T) {
 	pg := store.DialectOf(db) == store.Postgres
 	// Not even by all deadlines, which are as many.
 	whole := regexp.MustCompile(`(?m)^SCAN (keep_\w+|[a-z])\b.*|^.*Seq Scan on keep_\w+.*|^.*keep_jobs_due.*`)
+	reasons := regexp.MustCompile(`(?m)^.*\bkeep_reasons\b.*$`)
 	sends := regexp.MustCompile(`(?m)^.*Seq Scan on keep_dispatches\b.*$`)
 	for _, analyzed := range []bool{false, true} {
 		if analyzed {
@@ -556,6 +675,7 @@ func TestWaitingPlans(t *testing.T) {
 		for _, q := range []planRow{
 			{"a part of the titles", "keep_jobs_active", waitingTitlesSQL + limit(sweepPart), []any{now, film}},
 			{"the jobs of a title", "keep_jobs_active", waitingJobsSQL, []any{now, int64(core.MovieKey(film)), int64(core.MovieKey(film))}},
+			{"the ranks of titles", "keep_titles_title_key|sqlite_autoindex_keep_titles", titleRankSQL + ` IN (?,?)`, []any{int64(core.MovieKey(film)), int64(core.MovieKey(film + 2))}},
 			{"those of a batch that wait", "keep_jobs_active|keep_jobs_latest", theyWaitSQL + ` IN (?,?)`, []any{now, film, film + 2}},
 			{"an offer", "keep_jobs_pkey|INTEGER PRIMARY KEY", offerFedSQL, []any{"", now, job[0].ID, 1, now}},
 		} {
@@ -564,6 +684,9 @@ func TestWaitingPlans(t *testing.T) {
 				plans = append(plans, genericPlan(t, db, q.query))
 			}
 			for _, plan := range plans {
+				if strings.HasPrefix(q.query, titleRankSQL) { // the few reasons are read as the database likes
+					plan = reasons.ReplaceAllString(plan, "")
+				}
 				if q.name == "a part of the titles" && strings.Contains(plan, "Hash Anti Join") { // PostgreSQL reads all sends once for the part
 					plan = sends.ReplaceAllString(plan, "")
 				}

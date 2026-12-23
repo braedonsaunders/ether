@@ -131,8 +131,9 @@ func (s *Store) permittedAdd(ctx context.Context, d Dispatch, kind JobKind) (boo
 // the transaction of a leader who writes it down with the season. ErrStale: v is
 // not as it was read any more, or the show does nothing for it by itself. The
 // show is locked first, as for a page (bindPage), so no edit and no stop of it
-// comes in between. The job is due now, and so comes after those that people
-// started.
+// comes in between. A show that only lists want gets none while titles are to be let
+// go that have left their lists: it can be one of them. The job is due now, and so
+// comes after those that people started.
 func (s *Store) startSeasonJob(ctx context.Context, tx *sql.Tx, show int64, v Vacancy, p Pick) (Job, error) {
 	p.Sent, p.End, p.EndUntil = false, "", 0
 	sh, err := s.lockShow(ctx, `id=?`, show)
@@ -140,6 +141,13 @@ func (s *Store) startSeasonJob(ctx context.Context, tx *sql.Tx, show int64, v Va
 		return Job{}, ErrStale
 	} else if err != nil {
 		return Job{}, err
+	}
+	if lists, err := s.ListOnly(ctx, show); err != nil {
+		return Job{}, err
+	} else if lists {
+		if leaving, err := s.Departures(ctx); err != nil || leaving {
+			return Job{}, cmp.Or(err, ErrStale)
+		}
 	}
 	if _, err := lockKeep(ctx, tx, v.KeepID); errors.Is(err, ErrNotFound) {
 		return Job{}, ErrStale

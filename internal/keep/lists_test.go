@@ -126,7 +126,6 @@ type listsWorld struct {
 	part   bool // the source answers in part
 	failed error
 	addsOn bool
-	line   int // seasons in line
 	noName map[core.RatingKey]bool
 	second []core.RatingKey // what the source of a second list has, "b:1"
 }
@@ -151,8 +150,7 @@ func newListsWorld(t *testing.T, c ListChoice, has ...core.RatingKey) *listsWorl
 				return ListReading{Titles: w.second, Complete: true}, nil
 			}
 			return ListReading{Titles: w.has, Complete: !w.part}, w.failed
-		},
-		SeasonsInLine: func(_ context.Context, limit int) (int, error) { return min(w.line, limit), nil }}
+		}}
 	c.Source = "a:1"
 	w.list = must(w.svc.SwitchOnList(t.Context(), keeper, c))
 	return w
@@ -359,6 +357,20 @@ func TestListImportCut(t *testing.T) {
 	}
 }
 
+// seasons gives a show that is kept for the reason so many seasons that wait like this.
+func (w *listsWorld) seasons(r Reason, n int, waits string, lookAt any) {
+	w.t.Helper()
+	show := core.ShowKey(7000)
+	check(w.t, w.s.tx(w.t.Context(), func(tx *sql.Tx) error {
+		_, err := w.s.WithTx(tx).keepShow(w.t.Context(), Keep{TitleKey: show, Scope: ScopeShow, Slot: AutoSlot, Profile: "HD"}, ShowPolicy{Policy: Policy{All: true}, Auto: true}, r, nil)
+		return err
+	}))
+	w.exec(`UPDATE keep_titles SET look_at=NULL WHERE title_key=?`, show)
+	for i := range n {
+		w.exec(`INSERT INTO keep_seasons(show_key,season,waits,look_at) VALUES(?,?,?,?)`, show, i+1, waits, lookAt)
+	}
+}
+
 // What holds back the next titles, and what does not.
 func TestListRoom(t *testing.T) {
 	for _, c := range []struct {
@@ -380,8 +392,23 @@ func TestListRoom(t *testing.T) {
 		{"downloading", func(w *listsWorld) {
 			w.exec(`UPDATE keep_jobs SET outcome='downloading',due_at=? WHERE rank=1`, ms(w.clock.db.Add(20*time.Minute)))
 		}, listAhead},
-		{"many seasons in line", func(w *listsWorld) { w.line = 1000 }, 0},
-		{"a few seasons in line", func(w *listsWorld) { w.line = listMostlyDone - 1 }, listAhead - listMostlyDone + 1},
+		{"in cinemas", func(w *listsWorld) {
+			w.exec(`UPDATE keep_jobs SET outcome='unreleased',due_at=? WHERE rank=1`, ms(w.clock.db.Add(20*time.Minute)))
+		}, listAhead},
+		{"many seasons to be searched", func(w *listsWorld) { w.seasons(w.list.reason(), 30, SeasonWaitsSearch, nil) }, 0},
+		{"many with a release to be got", func(w *listsWorld) { w.seasons(w.list.reason(), 30, SeasonWaitsLead, nil) }, 0},
+		{"many to be looked at, as a pass leaves them", func(w *listsWorld) { w.seasons(w.list.reason(), 30, "", ms(w.clock.db)) }, 0},
+		{"a few seasons in line", func(w *listsWorld) {
+			w.seasons(w.list.reason(), listMostlyDone-1, SeasonWaitsSearch, nil)
+		}, listAhead - listMostlyDone + 1},
+		{"many that wait for a time", func(w *listsWorld) {
+			w.seasons(w.list.reason(), 30, SeasonWaitsDue, ms(w.clock.db.Add(time.Hour)))
+		}, listAhead},
+		{"many that could not be looked at", func(w *listsWorld) {
+			w.seasons(w.list.reason(), 30, SeasonWaitsRetry, ms(w.clock.db.Add(seasonRetry)))
+		}, listAhead},
+		{"many that rest", func(w *listsWorld) { w.seasons(w.list.reason(), 30, SeasonWaitsRelease, nil) }, listAhead},
+		{"many of a person's show", func(w *listsWorld) { w.seasons(owner, 30, SeasonWaitsSearch, nil) }, listAhead},
 		{"half is still to be done", func(w *listsWorld) {
 			w.exec(`UPDATE keep_jobs SET status='queued',due_at=0 WHERE id<=10`)
 		}, 0},
@@ -394,8 +421,9 @@ func TestListRoom(t *testing.T) {
 			}
 			w.finish()
 			c.set(w)
+			before := len(w.keptInOrder())
 			w.feed()
-			if n := len(w.keptInOrder()) - listAhead; n != c.want {
+			if n := len(w.keptInOrder()) - before; n != c.want {
 				t.Errorf("%d more, want %d", n, c.want)
 			}
 		})
@@ -1061,7 +1089,19 @@ func TestListsPlans(t *testing.T) {
 		w.exec(`INSERT INTO keep_jobs(keep_id,title_key,keep_revision,binding_revision,kind,status,outcome,due_at,rank,created_at,updated_at) VALUES `+values(len(part), 11), jobs...)
 		w.exec(`INSERT INTO keep_list_titles(list_id,title_key,place,state,after_at) VALUES `+values(len(part), 5), rows...)
 	}
-	for _, table := range []string{"keep_jobs", "keep_list_titles", "keep_titles"} {
+	for part := range slices.Chunk(films(1, 5000), 500) {
+		var rows []any
+		for _, key := range part {
+			n := key.TMDB()
+			waits, look := []string{SeasonWaitsRelease, SeasonWaitsDue}[n%2], []any{nil, ms(testEpoch.Add(time.Duration(n) * time.Minute))}[n%2]
+			if n%1000 < 2 {
+				waits, look = []string{SeasonWaitsLead, SeasonWaitsSearch}[n%2], nil
+			}
+			rows = append(rows, core.ShowKey(n), 1, waits, look)
+		}
+		w.exec(`INSERT INTO keep_seasons(show_key,season,waits,look_at) VALUES `+values(len(part), 4), rows...)
+	}
+	for _, table := range []string{"keep_jobs", "keep_list_titles", "keep_titles", "keep_seasons"} {
 		w.exec(`ANALYZE ` + table)
 	}
 	now := ms(testEpoch)
@@ -1073,6 +1113,9 @@ func TestListsPlans(t *testing.T) {
 		{"departures", "keep_list_titles_leaving", `SELECT EXISTS(` + leavingTitleSQL + `)`, []any{now}},
 		{"waiting", "keep_list_titles_waiting", waitingTitleSQL, []any{now, now}},
 		{"next", "keep_list_titles_after", nextAfterSQL, []any{now}},
+		{"seasons to be looked at", "keep_seasons_look", listSeasonsSQL[0], []any{now, 20}},
+		{"seasons with a release", "keep_seasons_lead_line", listSeasonsSQL[1], []any{20}},
+		{"seasons to be searched", "keep_seasons_search_line", listSeasonsSQL[2], []any{20}},
 	} {
 		plan := explain(t, w.db, q.query, q.args)
 		if !strings.Contains(plan, q.index) || strings.Contains(plan, "SCAN keep_jobs\n") || strings.Contains(plan, "SCAN keep_list_titles\n") || strings.Contains(plan, "TEMP B-TREE") || strings.Contains(plan, "Seq Scan on keep_jobs") || strings.Contains(plan, "Seq Scan on keep_list_titles") {
@@ -1437,8 +1480,8 @@ func TestOffStaysWhenShowComesBack(t *testing.T) {
 	w.agree()
 }
 
-// A show that is kept anew takes the rows of its season searches as a search does.
-func TestForgetSearchesLockOrder(t *testing.T) {
+// A show that comes back takes the rows of its season searches as a search does.
+func TestShowComesBackLockOrder(t *testing.T) {
 	ctx := t.Context()
 	show := core.ShowKey(showNumber)
 	w := newListsWorld(t, ListChoice{}, show)
