@@ -69,8 +69,13 @@ func TestCommunityFriendsPagedSnapshots(t *testing.T) {
 	if err := s.SaveSettings(ctx, Settings{Enabled: true, Plex: true, CheckHours: 6}); err != nil {
 		t.Fatal(err)
 	}
+	var changed []int64
+	s.o.OnChanged = func(viewer int64) { changed = append(changed, viewer) }
 	if err := s.syncCommunityFriends(ctx, us, nil); err != nil {
 		t.Fatal(err)
+	}
+	if len(changed) != 1 || changed[0] != 1 {
+		t.Fatalf("told of the lists of %v", changed)
 	}
 	if calls != 4 {
 		t.Fatalf("watchlist pages=%d", calls)
