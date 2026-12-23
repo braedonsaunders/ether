@@ -6,7 +6,6 @@ import (
 	"errors"
 	"os"
 	"slices"
-	"strings"
 	"testing"
 	"time"
 
@@ -272,17 +271,6 @@ func TestMediaLanguages(t *testing.T) {
 	}
 	if m := namedMedia("Film.2001.MULTi.German.1080p.BluRay.H264-GRP"); !slices.Equal(m.AudioLanguages, []string{"de"}) {
 		t.Errorf("%v", m.AudioLanguages)
-	}
-}
-
-// The usual order is read from its index, both ways, at any size.
-func listKeptPlans(t *testing.T, db *sql.DB) {
-	t.Helper()
-	for _, dir := range []string{"asc", "desc"} {
-		q, args := must(NewListQuery("", "", "", dir, false)).pageSQL(store.DialectOf(db), 3, 50)
-		if plan := explain(t, db, q, args); !strings.Contains(plan, "keep_list_kept") || strings.Contains(plan, "TEMP B-TREE") || strings.Contains(plan, "Sort") {
-			t.Errorf("%s is sorted:\n%s", dir, plan)
-		}
 	}
 }
 

@@ -47,7 +47,6 @@ CREATE TABLE keep_list(
  service TEXT,
  search TEXT NOT NULL DEFAULT ''
 );
-CREATE INDEX keep_list_kept ON keep_list(kept_at,keep_id);
 CREATE TABLE keep_list_reads(
  id INTEGER NOT NULL PRIMARY KEY,
  asked INTEGER NOT NULL,

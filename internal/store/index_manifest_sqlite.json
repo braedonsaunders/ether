@@ -329,7 +329,6 @@
 {"name":"keep_jobs_owner","table":"keep_jobs","def":"ON keep_jobs(owner_node,id) WHERE status='running'"},
 {"name":"keep_jobs_parked","table":"keep_jobs","def":"ON keep_jobs(keep_id,title_key) WHERE park='permanent'"},
 {"name":"keep_jobs_wait_account","table":"keep_jobs","def":"ON keep_jobs(wait_provider_id,wait_account_fp) WHERE wait_account_fp\u003c\u003e'' AND status='waiting'"},
-{"name":"keep_list_kept","table":"keep_list","def":"ON keep_list(kept_at,keep_id)"},
 {"name":"keep_routes_account","table":"keep_routes","def":"ON keep_routes(account_fp,provider_id,hold_id,item_id) WHERE next_due IS NOT NULL"},
 {"name":"keep_routes_by_item","table":"keep_routes","def":"ON keep_routes(item_id,hold_id) WHERE item_id\u003c\u003e''"},
 {"name":"keep_routes_due","table":"keep_routes","def":"ON keep_routes(next_due,provider_id,account_fp,hold_id) WHERE next_due IS NOT NULL"},

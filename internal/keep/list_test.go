@@ -718,7 +718,6 @@ func TestListPlans(t *testing.T) {
 		{"list holds", "keep_holds_pkey|INTEGER PRIMARY KEY", `SELECT ` + holdColumns + ` FROM keep_holds WHERE id` + held, args},
 		{"stored rows", "keep_list_pkey|INTEGER PRIMARY KEY", `SELECT keep_id,state FROM keep_list WHERE keep_id` + in, args},
 	})
-	listKeptPlans(t, db)
 	plan := explain(t, db, `SELECT key,title FROM catalog_titles WHERE key`+in, names)
 	if strings.Contains(plan, "SCAN catalog_titles") || strings.Contains(plan, "Seq Scan on catalog_titles") {
 		t.Errorf("names scan the catalogue:\n%s", plan)
