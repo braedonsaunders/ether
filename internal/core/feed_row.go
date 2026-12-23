@@ -18,6 +18,18 @@ type FedRelease struct {
 // ID and the indexer's, and so how far such rows have been read.
 type FeedPlace struct{ ID, Source string }
 
+// FeedMark is a place in the order in which such rows were listed first.
+type FeedMark struct {
+	First time.Time
+	FeedPlace
+}
+
+// FeedNews is a row that was listed first at a time, and the keys it is found by.
+type FeedNews struct {
+	FeedMark
+	Keys []string
+}
+
 // FeedIDKeys are the keys that a stored row is looked up by for each ID, such as
 // "tvdb:123". No key of a name has a colon.
 func FeedIDKeys(ids IDs) (names []string) {

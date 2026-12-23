@@ -543,3 +543,56 @@ func (s *Service) deleteFeedRows(ctx context.Context, from, to int, query string
 	}
 	return len(gone) > 0, nil
 }
+
+// broughtSQL is whether a feed listed a row first since a time. fedSinceSQL is a
+// page of those after a mark, with a line for each key.
+const (
+	broughtSQL  = `SELECT EXISTS(SELECT 1 FROM availability_feed_items WHERE feed_searched=0 AND feed_first_at>=?)`
+	fedSinceSQL = `WITH page AS MATERIALIZED (SELECT id,source_id,feed_first_at FROM availability_feed_items
+ WHERE feed_searched=0 AND feed_first_at>=? AND (feed_first_at,id,source_id)>(?,?,?) ORDER BY feed_first_at,id,source_id LIMIT ?)
+ SELECT page.id,page.source_id,page.feed_first_at,COALESCE(k.key,'') FROM page LEFT JOIN availability_feed_keys k ON k.id=page.id AND k.source_id=page.source_id
+ ORDER BY page.feed_first_at,page.id,page.source_id`
+)
+
+// FedSince are up to n rows that feeds listed for the first time after a mark, in
+// that order, with their keys. It is by the clock of the server that stored them,
+// and a transaction with an earlier time can commit later: who goes on from the
+// last one has to go back a little.
+func (s *Service) FedSince(ctx context.Context, after core.FeedMark, n int) (out []core.FeedNews, err error) {
+	if ok, err := s.fedReady(ctx); err != nil || !ok {
+		return nil, cmp.Or(err, core.ErrSourceUnavailable)
+	}
+	first := after.First.Unix()
+	rows, err := s.db.QueryContext(ctx, fedSinceSQL, first, first, after.ID, after.Source, n)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var p core.FeedPlace
+		var key string
+		if err := rows.Scan(&p.ID, &p.Source, &first, &key); err != nil {
+			return nil, err
+		}
+		if len(out) == 0 || out[len(out)-1].FeedPlace != p {
+			out = append(out, core.FeedNews{FeedMark: core.FeedMark{First: time.Unix(first, 0), FeedPlace: p}})
+		}
+		if row := &out[len(out)-1]; key != "" {
+			row.Keys = append(row.Keys, key)
+		}
+	}
+	return out, rows.Err()
+}
+
+// tellBrought tells that feeds listed something new since a time, if they did.
+func (s *Service) tellBrought(ctx context.Context, since int64) error {
+	if s.d.FeedsBrought == nil {
+		return nil
+	}
+	var brought bool
+	if err := s.db.QueryRowContext(ctx, broughtSQL, since).Scan(&brought); err != nil || !brought {
+		return err
+	}
+	s.d.FeedsBrought(ctx)
+	return nil
+}

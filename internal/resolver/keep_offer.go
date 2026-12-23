@@ -154,6 +154,23 @@ func (s *Service) rankFed(ctx context.Context, e core.KeepSeasonEpisode, rows []
 	return ranked, err
 }
 
+// LoadAnimeNames has what the ranking of t, an anime show or an episode of one,
+// needs of the anime databases loaded in the background, as a search of Keep does
+// that misses it. It asks no indexer.
+func (s *Service) LoadAnimeNames(t *core.Title) {
+	if s.animeIDs == nil || s.bgCtx == nil || t == nil {
+		return
+	}
+	req := searchRequestFor(t)
+	if t.Type == core.TypeShow {
+		order := t.EpisodeOrder.Normalized()
+		req = core.SearchRequest{Type: core.TypeEpisode, IDs: t.IDs, Anime: true, Season: 1, Episode: 1, EpisodeSource: order.Source, EpisodeOrder: order}
+	}
+	if req.AnimeEpisode() {
+		s.enqueueSeaDexMapping(true, seaDexLookupKey(req), req)
+	}
+}
+
 // KeepAnimeNames are the names an anime database has for show t and its parts, in
 // the order by air date, from memory. known is false while they are not loaded.
 func (s *Service) KeepAnimeNames(t *core.Title) (names []string, known bool) {

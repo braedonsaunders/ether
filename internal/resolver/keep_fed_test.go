@@ -3,9 +3,12 @@ package resolver
 import (
 	"context"
 	"errors"
+	"io"
+	"net/http"
 	"reflect"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -297,5 +300,34 @@ func TestFedRowOfAnUnknownYear(t *testing.T) {
 	}
 	if got := fed(); got.Err != nil || len(got.Eligible) != 2 || questions != 1 {
 		t.Errorf("after it: %v, %v, %d questions", names(got.Eligible), got.Err, questions)
+	}
+}
+
+// Whoever misses the names of an anime can have them loaded, for the show or for an
+// episode. The ranking does not do it by itself.
+func TestLoadAnimeNames(t *testing.T) {
+	episode := testAnimeEpisode()
+	show := &core.Title{Key: episode.ShowKey, Type: core.TypeShow, IDs: episode.ShowIDs, Language: "ja", Genres: episode.Genres, Keywords: episode.Keywords}
+	for name, title := range map[string]*core.Title{"the show": show, "an episode": episode} {
+		var hits atomic.Int64
+		s := New(&fakeIndexer{}, fakeHealth{}, store.OpenTest(t), testCfg(), Options{AnimeIDs: testAnimeMap(t, &hits), SeaDexClient: &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"items":[]}`))}, nil
+		})}})
+		s.RankFedForKeep(t.Context(), asked("1080p", episode), []core.Release{lanternRow("a", "Cowboy Bebop - 01 [1080p]", 900)}, never)
+		if _, known := s.KeepAnimeNames(show); known || hits.Load() != 0 {
+			t.Errorf("%s: known %t after %d requests", name, known, hits.Load())
+		}
+		s.LoadAnimeNames(title)
+		s.LoadAnimeNames(title)
+		for range 500 {
+			if _, known := s.KeepAnimeNames(show); known {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if _, known := s.KeepAnimeNames(show); !known {
+			t.Errorf("%s: its names are not loaded", name)
+		}
+		_ = s.Close()
 	}
 }

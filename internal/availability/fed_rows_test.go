@@ -581,7 +581,7 @@ func TestFedRowPlans(t *testing.T) {
 	many := func(n int) string {
 		return `WITH RECURSIVE n(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM n WHERE n<` + fmt.Sprint(n) + `) `
 	}
-	x.exec(t, many(60000)+`INSERT INTO availability_feed_items(id,source_id,generation,match_title,payload,seen_at,feed_searched,feed_keys) SELECT 'n'||n,'f','one','x',CAST(? AS TEXT),n,n%2,1-n%2 FROM n`, raw)
+	x.exec(t, many(60000)+`INSERT INTO availability_feed_items(id,source_id,generation,match_title,payload,seen_at,feed_searched,feed_keys,feed_first_at) SELECT 'n'||n,'f','one','x',CAST(? AS TEXT),n,n%2,1-n%2,n*(1-n%2) FROM n`, raw)
 	x.exec(t, many(250000)+`INSERT INTO availability_feed_keys(key,id,source_id) SELECT 'k'||(n/3),'n'||(n%60000+1),'f' FROM n`)
 	x.exec(t, many(20000)+`INSERT INTO availability_private_hashes(hash,seen_at) SELECT 'h'||n,n FROM n`)
 	give := func(n, each int) (args []any) {
@@ -618,6 +618,9 @@ func TestFedRowPlans(t *testing.T) {
 		{"a look", fedRowsSQL(5), keys(5, ""), true},
 		{"a look with many names", fedRowsSQL(40), keys(40, ""), true},
 		{"its next page", fedRowsSQL(40), keys(40, "n3"), true},
+		{"new rows", fedSinceSQL, []any{100, 100, "n1", "f", 256}, false},
+		// With something newer the first row ends it, however it is read.
+		{"whether there are any, and none is", broughtSQL, []any{int64(1) << 40}, false},
 	}
 	// What is given, and what keys led to, is read as a whole. A search for all
 	// that is older, or has no keys, is as bad for a few rows as reading them all.
@@ -679,5 +682,76 @@ func TestPruneLooksAgain(t *testing.T) {
 	x.exec(t, deleteRowsSQL(3), append(placeArgs(rows), old.Unix(), 1, 1)...)
 	if n := x.count(t, `SELECT COUNT(*) FROM availability_feed_items WHERE id IN ('again','fed')`); n != 2 || x.count(t, `SELECT COUNT(*) FROM availability_feed_items`) != 2 {
 		t.Errorf("%d of the two that stay are left", n)
+	}
+}
+
+// Rows are told in the order in which feeds listed them first, also many of one
+// second, with their keys. Listing one again makes no news of it, and what a
+// cached search has is none.
+func TestFedSince(t *testing.T) {
+	x := setup(t)
+	start := x.now
+	var all []core.Release
+	for n := range 3 {
+		var page []core.Release
+		for e := 1; e <= 5; e++ {
+			page = append(page, lantern(fmt.Sprintf("r%d-%d", n, e), fmt.Sprintf("Paper.Lanterns.S0%dE%02d.1080p.WEB-DL-GRP", n+1, e)))
+		}
+		x.brings(t, true, page...)
+		x.now, all = x.now.Add(time.Minute), append(all, page...)
+	}
+	x.brings(t, true, all...)
+	x.brings(t, false, lantern("searched", "Paper.Lanterns.S09E01.1080p.WEB-DL-GRP"))
+	nameless := core.Release{ID: "zz", TitleIDs: core.IDs{TVDB: 5}, Name: ""}
+	x.brings(t, true, nameless)
+	x.exec(t, `DELETE FROM availability_feed_keys WHERE id='zz'`)
+	read := func(from time.Time, n int) (ids []string) {
+		t.Helper()
+		for after := (core.FeedMark{First: from}); ; {
+			rows, err := x.s.FedSince(t.Context(), after, n)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, r := range rows {
+				after, ids = r.FeedMark, append(ids, r.ID)
+				if want := fedKeys("Paper Lanterns"); r.ID != "zz" && !slices.Equal(r.Keys, want) || r.ID == "zz" && len(r.Keys) != 0 || r.Source != "f" {
+					t.Errorf("%+v", r)
+				}
+			}
+			if len(rows) < n {
+				return ids
+			}
+		}
+	}
+	for _, n := range []int{2, 5, 100} {
+		if ids := read(start.Add(-time.Hour), n); len(ids) != 16 || !slices.IsSorted(ids) {
+			t.Errorf("by pages of %d: %v", n, ids)
+		}
+	}
+	if ids := read(start.Add(time.Minute), 100); len(ids) != 11 || ids[0] != "r1-1" {
+		t.Errorf("from the second page on: %v", ids)
+	}
+}
+
+// A cycle in which feeds list something new is told of once, whatever they list
+// again.
+func TestFeedsBroughtIsTold(t *testing.T) {
+	x := setup(t)
+	told := 0
+	x.s.d.FeedsBrought = func(context.Context) { told++ }
+	page := []core.Release{lantern("a", "Paper.Lanterns.S01E01-GRP"), lantern("b", "Paper.Lanterns.S01E02-GRP")}
+	for _, c := range []struct {
+		name string
+		page []core.Release
+		want int
+	}{{"a first page", page, 1}, {"the same page", page, 0}, {"nothing", nil, 0}, {"one more", append(page, lantern("c", "Paper.Lanterns.S01E03-GRP")), 1}} {
+		told, x.f.pages = 0, [][]core.Release{c.page}
+		if err := x.s.Cycle(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if told != c.want {
+			t.Errorf("%s: told %d times, want %d", c.name, told, c.want)
+		}
+		x.now = x.now.Add(2 * time.Hour)
 	}
 }

@@ -84,6 +84,8 @@ type Deps struct {
 	// ReportSeasonRevisit tells the leader that a followed season's next
 	// look was scheduled on this node (WakeSeasonRevisits there).
 	ReportSeasonRevisit func(context.Context)
+	// FeedsBrought is told once in a cycle in which feeds listed new rows.
+	FeedsBrought func(context.Context)
 	// Pace is the least time between two background requests to one
 	// indexer (zero: no spacing), keeping feed and verification traffic paced.
 	Pace time.Duration
@@ -636,6 +638,7 @@ func (s *Service) cycle(ctx context.Context, seedDiscovery bool) error {
 				work = append(work, due{f, st.checked, scheduled})
 			}
 		}
+		began := s.now().Unix()
 		sort.SliceStable(work, func(i, j int) bool { return work[i].at < work[j].at })
 		for _, w := range work {
 			if ctx.Err() != nil {
@@ -655,6 +658,11 @@ func (s *Service) cycle(ctx context.Context, seedDiscovery bool) error {
 					continue // A paused indexer must not starve other feeds.
 				}
 				s.log.Warn("release feed sync failed", "source", w.f.Name, "error", err)
+			}
+		}
+		if len(work) > 0 {
+			if err := s.tellBrought(ctx, began); err != nil && !benign(err) {
+				s.log.Warn("what feeds brought was not told of", "error", err)
 			}
 		}
 	}
