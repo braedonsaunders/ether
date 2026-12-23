@@ -99,7 +99,7 @@ type broadcastFakeRunner struct {
 func (r *broadcastFakeRunner) StartEncoder(_ context.Context, req transcode.EncoderRequest) (transcode.ContinuousEncoder, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	e := &broadcastFakeEncoder{}
+	e := &broadcastFakeEncoder{updated: make(chan struct{}, 1)}
 	r.encoders = append(r.encoders, e)
 	r.requests = append(r.requests, req)
 	return e, nil
@@ -656,19 +656,19 @@ func TestSteadySlowVideoRequiresSustainedDecodeDeficit(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			h := UpstreamHealth{Kind: "ts", LiveSocket: true, ReserveDepth: tc.reserve, PaceAhead: 2 * time.Second}
 			d := &providerBroadcastDecoder{frame: time.Second / 100, inputHealth: func() UpstreamHealth { return h }}
-			for elapsed := time.Duration(0); elapsed <= slowDecodeWindow; elapsed += time.Second {
-				d.decodedPairs.Store(int64(elapsed/time.Second) * int64(tc.decode))
-				h.EdgePTS = int64(elapsed/time.Second) * int64(tc.upstream) * tsClockHz / 100
+			for elapsed := time.Duration(0); elapsed <= slowDecodeWindow; elapsed += 500 * time.Millisecond {
+				d.decodedPairs.Store(int64(elapsed) * int64(tc.decode) / int64(time.Second))
+				h.EdgePTS = int64(elapsed) * int64(tc.upstream) * tsClockHz / (100 * int64(time.Second))
 				var decodedAhead time.Duration
 				if tc.refill && elapsed == slowDecodeWindow/2 {
 					decodedAhead = 250 * time.Millisecond
 				}
 				d.observeDecodeRate(start.Add(elapsed), decodedAhead)
-				if elapsed < slowDecodeWindow && d.slowVideo.Load() {
+				if elapsed < slowDecodeWindow && d.slowVideo.Load() != 0 {
 					t.Fatal("requested CPU recovery before the measurement window elapsed")
 				}
 			}
-			if got := d.slowVideo.Load(); got != tc.slow {
+			if got := d.slowVideo.Load() != 0; got != tc.slow {
 				t.Fatalf("slow decoder signal = %v, want %v", got, tc.slow)
 			}
 		})

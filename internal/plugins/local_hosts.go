@@ -243,7 +243,7 @@ func (h *host) allowNetworkURL(ctx context.Context, u *url.URL) error {
 		return ErrPermissionDenied
 	}
 	if g.revoked("network") {
-		h.noteDenied("network")
+		h.noteDenied(ctx, "network")
 		return fmt.Errorf("%w: network", ErrPermissionDenied)
 	}
 	if networkAllowedURL(r.Manifest.Ether.Permissions.Network, u) ||
@@ -261,7 +261,7 @@ func (h *host) allowNetworkURL(ctx context.Context, u *url.URL) error {
 		h.m.noteBlockedLocalHost(ctx, h.plugin, blocked)
 		return &BlockedLocalHostError{Host: blocked}
 	}
-	h.noteDenied("network")
+	h.noteDenied(ctx, "network")
 	return fmt.Errorf("%w: network", ErrPermissionDenied)
 }
 

@@ -125,7 +125,7 @@ func TestUnchangedGuideReimportWritesNothing(t *testing.T) {
 	epoch := func() int64 {
 		t.Helper()
 		var g int64
-		if err := db.QueryRowContext(ctx, `SELECT generation FROM viewer_policy_epoch WHERE id=1`).Scan(&g); err != nil {
+		if err := db.QueryRowContext(ctx, `SELECT generation FROM viewer_policy_generation WHERE id=1`).Scan(&g); err != nil {
 			t.Fatal(err)
 		}
 		return g
@@ -184,7 +184,7 @@ func TestUnchangedGuideReimportWritesNothing(t *testing.T) {
 	}
 	var data string
 	start := base.Add(42 * 30 * time.Minute).UnixMilli()
-	if err := db.QueryRowContext(ctx, `SELECT data FROM livetv_programmes WHERE source_id=? AND channel_id=? AND start_ms=?`, "big", "ch7", start).Scan(&data); err != nil || !strings.Contains(data, `"R"`) {
+	if err := db.QueryRowContext(ctx, `SELECT data FROM livetv_programmes WHERE source_id=`+guideStorageParam()+` AND channel_id=? AND start_ms=?`, "big", "ch7", start).Scan(&data); err != nil || !strings.Contains(data, `"R"`) {
 		t.Fatalf("stored rating: %v %s", err, data)
 	}
 }
@@ -217,7 +217,7 @@ https://example.invalid/plain.ts
 			t.Fatalf("guide import failed: %T", err)
 		}
 		var count int
-		err := s.o.DB.QueryRowContext(t.Context(), `SELECT COUNT(*) FROM livetv_programmes WHERE source_id=?`, src.ID).Scan(&count)
+		err := s.o.DB.QueryRowContext(t.Context(), `SELECT COUNT(*) FROM livetv_programmes WHERE source_id=`+guideStorageParam()+``, src.ID).Scan(&count)
 		if err != nil || count != want {
 			t.Fatalf("programme count = %d, want %d (query error: %v)", count, want, err)
 		}
@@ -229,4 +229,101 @@ https://example.invalid/plain.ts
 	refresh(1)
 	clock.Store(now.Add(13*time.Hour + time.Millisecond).UnixNano())
 	refresh(0)
+}
+func TestGuideImportPaceAdaptsToWriterHold(t *testing.T) {
+	var pace guideImportPace
+	if rows := pace.rows(); rows != 8 {
+		t.Fatalf("initial writer turn: %d rows, want 8", rows)
+	}
+	pace.observe(8, 600*time.Millisecond)
+	if rows := pace.rows(); rows != 2 {
+		t.Fatalf("writer turn after a slow batch: %d rows, want 2", rows)
+	}
+	pace.observe(2, 2*time.Second)
+	if rows := pace.rows(); rows != 1 {
+		t.Fatalf("writer turn after a slower batch: %d rows, want 1", rows)
+	}
+	pace.observe(1, 10*time.Millisecond)
+	if rows := pace.rows(); rows != 2 {
+		t.Fatalf("writer turn after one fast row: %d rows, want 2", rows)
+	}
+	pace.observe(guideImportBatch, 10*time.Millisecond)
+	if rows := pace.rows(); rows != guideImportBatch {
+		t.Fatalf("writer turn above ceiling: %d rows, want %d", rows, guideImportBatch)
+	}
+}
+
+func TestSQLiteStagedGuideRemainsPrivateUntilPublication(t *testing.T) {
+	ctx := t.Context()
+	db := store.OpenTest(t)
+	if store.DialectOf(db) != store.SQLite {
+		t.Skip("SQLite guide generation")
+	}
+	s := testService(t, Options{DB: db})
+	now := time.Now().UTC().Truncate(time.Hour)
+	src := Source{ID: "guide-atomic", UpdatedAt: now}
+	if _, err := db.ExecContext(ctx, `INSERT INTO livetv_programmes(source_id,channel_id,start_ms,end_ms,data)
+		VALUES(?,?,?,?,?)`, src.ID, "old", now.UnixMilli(), now.Add(time.Hour).UnixMilli(), "{}"); err != nil {
+		t.Fatal(err)
+	}
+	g := XMLGuide{}
+	for i := 0; i < 2*guideImportBatch+1; i++ {
+		start := now.Add(time.Duration(i) * time.Minute)
+		g.Programmes = append(g.Programmes, Programme{ChannelID: "new", Start: start, End: start.Add(time.Minute)})
+	}
+	plan, err := planProgrammes(g.Programmes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertGuide := func(wantChannel string, wantCount int) {
+		t.Helper()
+		var channel string
+		var count int
+		err := db.QueryRowContext(ctx, `SELECT MIN(channel_id), COUNT(*) FROM livetv_active_programmes WHERE source_id=?`, src.ID).Scan(&channel, &count)
+		if err != nil || channel != wantChannel || count != wantCount {
+			t.Fatalf("guide = %q, %d rows, %v; want %q, %d rows", channel, count, err, wantChannel, wantCount)
+		}
+	}
+	canceled, cancel := context.WithCancel(ctx)
+	defer cancel()
+	if _, err := s.prepareGuideGeneration(canceled, src, plan, g, nil, func(int) {
+		assertGuide("old", 1)
+		cancel()
+	}); err == nil {
+		t.Fatal("expected staging to stop when the import was canceled")
+	}
+	assertGuide("old", 1)
+	gen, err := s.prepareGuideGeneration(ctx, src, plan, g, nil, func(int) {
+		assertGuide("old", 1)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gen.staged == "" {
+		t.Fatal("expected the guide to be staged")
+	}
+	publish := func(commit bool) {
+		t.Helper()
+		tx, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback()
+		if err := gen.publish(ctx, tx); err != nil {
+			t.Fatal(err)
+		}
+		if commit {
+			if err := tx.Commit(); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	publish(false)
+	assertGuide("old", 1)
+	publish(true)
+	assertGuide("new", len(g.Programmes))
+	if err := s.cleanGuideGenerations(ctx, src.ID); err != nil {
+		t.Fatal(err)
+	}
+	assertGuide("new", len(g.Programmes))
 }

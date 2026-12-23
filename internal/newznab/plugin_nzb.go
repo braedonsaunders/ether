@@ -13,8 +13,11 @@ import (
 	"strings"
 	"time"
 
+	"golang.org/x/sync/semaphore"
+
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/nzb"
+	"github.com/braedonsaunders/ether/internal/releaseparse"
 	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/vault"
 )
@@ -143,8 +146,8 @@ func (m *Manager) savePluginRefs(ctx context.Context, descriptors []pluginRefDes
 			if err != nil {
 				continue
 			}
-			ref := fmt.Sprintf("%s%x", pluginRefVersion, sha256.Sum256([]byte(
-				d.purpose+"\x00"+string(d.release.Key)+"\x00"+d.release.IndexerID+"\x00"+d.release.ID)))
+			identity := d.purpose + "\x00" + string(d.release.Key) + "\x00" + d.release.IndexerID + "\x00" + d.release.ID
+			ref := fmt.Sprintf("%s%x", pluginRefVersion, sha256.Sum256([]byte(identity)))
 			if !seen[ref] {
 				sealed, err := m.opts.PluginReferences.Seal(d.purpose+"/"+ref, data)
 				if err != nil {
@@ -293,7 +296,7 @@ func (m *Manager) PluginReleaseIndexer(ctx context.Context, rel core.Release) (i
 			return "", ""
 		}
 		id = stored.IndexerID
-		if stored.Key != "" && m.opts.Vault != nil {
+		if id == "" && stored.Key != "" && m.opts.Vault != nil {
 			entry, err := m.opts.Vault.Entry(ctx, stored.Key)
 			if err == nil {
 				id = entry.Source
@@ -318,6 +321,9 @@ func (m *Manager) PluginReleaseIndexer(ctx context.Context, rel core.Release) (i
 // RequestPluginNZB resolves a search reference, a native indexer/GUID
 // identity, or a legacy download link through the ordinary grab client.
 func (m *Manager) RequestPluginNZB(ctx context.Context, ref string, hint core.Release) ([]byte, string, error) {
+	if hint.ExecutablePayload || releaseparse.HasExecutableName(hint) {
+		return nil, "", core.ErrNotMediaFile
+	}
 	if m.opts.Vault == nil || m.opts.PluginReferences == nil {
 		return nil, "", errPluginNZB
 	}
@@ -344,6 +350,9 @@ func (m *Manager) RequestPluginNZB(ctx context.Context, ref string, hint core.Re
 		key = stored.Key
 		storedAlready = key != ""
 		hint = stored.release()
+		if releaseparse.HasExecutableName(hint) {
+			return nil, "", core.ErrNotMediaFile
+		}
 		fallbacks = stored.Fallbacks
 	case hint.NZBURL != "":
 		hint, err = m.legacyPluginDownload(hint)
@@ -365,6 +374,10 @@ func (m *Manager) RequestPluginNZB(ctx context.Context, ref string, hint core.Re
 	if err == nil {
 		defer vault.Hold(m.opts.Vault, string(key), hint.ID, nzbFlightKey(hint), hint.ContentID, linkAlias)()
 	}
+	if key == "" && err == nil && isPluginSearchNZB(hint) {
+		defer vault.Hold(m.opts.Vault, hint.GUID)()
+		key, _, err = m.opts.Vault.ByAlias(ctx, hint.IndexerID, hint.GUID)
+	}
 	if key == "" && err == nil && hint.IndexerID != "" && hint.ID != "" {
 		key, _, err = m.opts.Vault.ByAlias(ctx, hint.IndexerID, hint.ID)
 		if key == "" && err == nil && linkAlias != "" {
@@ -372,6 +385,9 @@ func (m *Manager) RequestPluginNZB(ctx context.Context, ref string, hint core.Re
 			// keyless link alias even if the original indexer is disabled.
 			key, _, err = m.opts.Vault.ByAlias(ctx, hint.IndexerID, linkAlias)
 		}
+	}
+	if key == "" && err == nil && isPluginSearchNZB(hint) {
+		key, _, err = m.opts.Vault.ByAlias(ctx, vault.PluginNZBAliasIndexer, hint.GUID)
 	}
 	if key == "" && err == nil && vaultedOnly {
 		// Older grabs did not record the link alias. Use the same unique
@@ -396,8 +412,9 @@ func (m *Manager) RequestPluginNZB(ctx context.Context, ref string, hint core.Re
 	}
 	if err == nil && key != "" {
 		defer vault.Hold(m.opts.Vault, string(key))()
-		data, err = m.FetchNZB(ctx, core.Release{IndexerID: vault.IndexerID, GUID: "vault:" + string(key)})
-	} else if err == nil {
+		data, err = m.readPluginNZBReference(ctx, key)
+	}
+	if key == "" && err == nil {
 		grabCtx := context.WithValue(ctx, pluginNZBContextKey{}, true)
 		data, err = m.FetchNZB(grabCtx, hint)
 		if errors.Is(err, core.ErrBudgetExhausted) {
@@ -407,9 +424,13 @@ func (m *Manager) RequestPluginNZB(ctx context.Context, ref string, hint core.Re
 				}
 				alternate := fallback.release()
 				defer vault.Hold(m.opts.Vault, alternate.ID, nzbFlightKey(alternate), alternate.ContentID)()
+				if isPluginSearchNZB(alternate) {
+					defer vault.Hold(m.opts.Vault, alternate.GUID)()
+				}
 				var nextErr error
 				data, nextErr = m.FetchNZB(grabCtx, alternate)
 				if nextErr == nil {
+					hint = alternate
 					err = nil
 					break
 				}
@@ -427,7 +448,7 @@ func (m *Manager) RequestPluginNZB(ctx context.Context, ref string, hint core.Re
 		}
 		// Keep classifications used for scheduling and fallback, without
 		// returning indexer errors, identifiers, or URLs to a plugin.
-		for _, public := range []error{context.Canceled, context.DeadlineExceeded, core.ErrForegroundOnly, core.ErrReleaseRejected} {
+		for _, public := range []error{context.Canceled, context.DeadlineExceeded, core.ErrForegroundOnly, core.ErrNotMediaFile, core.ErrReleaseRejected} {
 			if errors.Is(err, public) {
 				return nil, "", public
 			}
@@ -443,19 +464,72 @@ func (m *Manager) RequestPluginNZB(ctx context.Context, ref string, hint core.Re
 			return nil, "", errPluginNZB
 		}
 		key = vault.ContentKey(doc)
+		if isPluginSearchNZB(hint) {
+			key, err = m.grabbedPluginSearchNZBKey(ctx, hint, key)
+			if err != nil {
+				return nil, "", errPluginNZB
+			}
+		}
 		// A successful central grab must have reached durable storage.
-		if _, err := m.opts.Vault.Entry(ctx, key); err != nil {
+		_, entryErr := m.opts.Vault.Entry(ctx, key)
+		if errors.Is(entryErr, vault.ErrNotFound) && !isPluginSearchNZB(hint) {
+			// SQLite playback can return bytes while its vault write is
+			// queued. The plugin needs a durable reference, so commit those
+			// same bytes here with the originating indexer's policy.
+			client, bound, err := m.boundClient(hint)
+			if err != nil || client.cacheWriter == nil || store.DialectOf(client.db) != store.SQLite {
+				return nil, "", errPluginNZB
+			}
+			entryErr = client.persistPlaybackNZB(ctx, bound, data)
+			if entryErr == nil {
+				_, entryErr = m.opts.Vault.Entry(ctx, key)
+			}
+		}
+		if ctx.Err() != nil {
+			return nil, "", ctx.Err()
+		}
+		if entryErr != nil {
 			return nil, "", errPluginNZB
 		}
 	}
 	storeRef := ref
 	if !storedAlready {
-		storeRef = m.savePluginRef(ctx, pluginNZBSeal, pluginNZBReference{Key: key})
+		descriptor := pluginNZBReference{Key: key}
+		if isPluginSearchNZB(hint) {
+			descriptor.IndexerID = hint.IndexerID
+		}
+		storeRef = m.savePluginRef(ctx, pluginNZBSeal, descriptor)
 	}
 	if storeRef == "" {
 		return nil, "", errPluginNZB
 	}
 	return data, storeRef, nil
+}
+
+func (m *Manager) grabbedPluginSearchNZBKey(ctx context.Context, hint core.Release, content vault.Key) (vault.Key, error) {
+	key := vault.PluginNZBKey(hint.IndexerID, hint.GUID, content)
+	// A fallback grab can replay a v0.4.1 document without writing a new
+	// record. Only its own aliases can establish a legacy content key.
+	ids := append([]string{hint.GUID}, nzbReleaseIDs(hint)...)
+	ids = append(ids, releaseID(hint.IndexerID, hint.GUID, ""))
+	for _, id := range ids {
+		if id == "" {
+			continue
+		}
+		found, _, err := m.opts.Vault.ByAlias(ctx, hint.IndexerID, id)
+		if err != nil || found == content || found == key {
+			return found, err
+		}
+	}
+	found, _, err := m.opts.Vault.ByAlias(ctx, vault.PluginNZBAliasIndexer, hint.GUID)
+	if found == content || err != nil {
+		return found, err
+	}
+	return key, nil
+}
+
+func (m *Manager) readPluginNZBReference(ctx context.Context, key vault.Key) ([]byte, error) {
+	return m.FetchNZB(ctx, core.Release{IndexerID: vault.IndexerID, GUID: "vault:" + string(key)})
 }
 
 func (m *Manager) legacyPluginDownload(hint core.Release) (core.Release, error) {
@@ -607,7 +681,7 @@ func (c *Client) nzbRefusal(ctx context.Context, r core.Release) error {
 		if id == "" {
 			continue
 		}
-		if until := c.nzbStoreFailures[id]; now.Before(until) {
+		if f := c.nzbStoreFailures[id]; now.Before(f.until) {
 			return vault.ErrPayloadMissing
 		}
 		if until := c.nzbRefusals[id]; now.Before(until) {
@@ -652,25 +726,23 @@ func (c *Client) rememberNZBRefusal(ctx context.Context, r core.Release, until t
 
 // Leave most of the PostgreSQL pool available for vault writes and budget
 // accounting while a session connection is reserved during the network call.
-var nzbSessionSlots = make(chan struct{}, 4)
+var nzbSessionSlots = semaphore.NewWeighted(4)
 
 func (c *Client) lockNZBGrab(ctx context.Context, id string) (func(), error) {
 	if c.db == nil || c.vault == nil || store.DialectOf(c.db) != store.Postgres {
 		return nil, nil
 	}
-	select {
-	case nzbSessionSlots <- struct{}{}:
-	case <-ctx.Done():
-		return nil, ctx.Err()
+	if err := acquireSlot(ctx, nzbSessionSlots, 1); err != nil {
+		return nil, err
 	}
 	unlock, err := store.SessionLock(ctx, c.db, "nzb-grab:"+c.indexerID()+":"+id)
 	if err != nil {
-		<-nzbSessionSlots
+		nzbSessionSlots.Release(1)
 		return nil, err
 	}
 	return func() {
 		unlock()
-		<-nzbSessionSlots
+		nzbSessionSlots.Release(1)
 	}, nil
 }
 

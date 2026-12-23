@@ -35,6 +35,10 @@ var analyzeCopyRows int64 = 20_000
 // table); it is analysed in place.
 var errNotCopyable = errors.New("store: table cannot be analysed in a copy")
 
+// ErrPlannerStatisticsSchemaChanged indicates that statistics from a copy
+// could not be installed because the live schema changed during analysis.
+var ErrPlannerStatisticsSchemaChanged = errors.New("schema changed while copying planner statistics")
+
 // analyzeScratchMaxAge is how old a scratch database left by a crashed pass
 // must be before a later pass removes it.
 const analyzeScratchMaxAge = time.Hour
@@ -107,6 +111,9 @@ func analyzeCopy(ctx context.Context, conn *sql.Conn, path, table string) (time.
 		return 0, err
 	}
 	stats, err := scratchAnalyze(ctx, path, table, schema)
+	// The copy read the source on a connection of its own, which closes
+	// without a word: a WAL it held may be truncated now (see wal_hold.go).
+	connGate(conn).kickReclaim()
 	if err != nil {
 		return 0, err
 	}
@@ -322,7 +329,7 @@ func installStats(ctx context.Context, conn *sql.Conn, table string, stats statR
 		return 0, err
 	}
 	if current != schemaVersion {
-		return 0, fmt.Errorf("schema changed while copying planner statistics for %s", table)
+		return 0, fmt.Errorf("%w for %s", ErrPlannerStatisticsSchemaChanged, table)
 	}
 	var has1, has4 int
 	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FILTER (WHERE name='sqlite_stat1'), COUNT(*) FILTER (WHERE name='sqlite_stat4') FROM sqlite_schema WHERE name IN ('sqlite_stat1','sqlite_stat4')`).Scan(&has1, &has4); err != nil {

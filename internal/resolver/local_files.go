@@ -61,6 +61,19 @@ func (s *Service) mayHaveLocalFileFor(ctx context.Context, search core.SearchReq
 	return hasFolders || hasNativeFiles
 }
 
+// WithNativeLocalFilePage builds the same search identities used by
+// nativeLocalFilesFor, including cached alternate episode numbering.
+func (s *Service) WithNativeLocalFilePage(ctx context.Context, titles []core.Title, load func(context.Context, []core.SearchRequest) context.Context) context.Context {
+	var requests []core.SearchRequest
+	for i := range titles {
+		key := titles[i].Key
+		if key.Kind() == core.KindMovie || key.Kind() == core.KindEpisode {
+			requests = append(requests, s.cachedSearchRequest(&titles[i]))
+		}
+	}
+	return load(ctx, requests)
+}
+
 // nativeLocalFilesFor reads viewer-scoped native local-file releases from the
 // database without running indexers or filesystem I/O, and records them in the
 // title release lookup table for subsequent explicit play/choice lookups.
@@ -108,11 +121,22 @@ func (s *Service) filterCachedLocalVariants(ctx context.Context, req core.Resolv
 	})
 }
 
+// localFirstPreparation includes the request paths that prepare an Auto
+// source for later delivery, even when their indexer searches are cache-only.
+func localFirstPreparation(ctx context.Context) bool {
+	return playbackSearch(ctx) || core.PrerollPreparation(ctx) || core.IsPlaybackProbe(ctx) ||
+		core.IsPlaybackDelivery(ctx) || core.IndexerPurpose(ctx) == core.IndexerPurposeWarmup
+}
+
 // resolveLocalFileFirst checks local sources before Auto can reuse a fetched
 // release or return early from discovery. Admission honors the caller deadline and allows
 // foreground playback time to wake a sleeping disk.
 func (s *Service) resolveLocalFileFirst(ctx context.Context, req core.ResolveRequest, search core.SearchRequest, profile core.QualityProfile, arr []core.Release, trace *Trace) (*core.Resolution, bool, []string) {
-	localCtx, cancel := context.WithTimeout(ctx, core.LocalFileProbeTimeout(ctx))
+	budget := core.LocalFileProbeTimeout(ctx)
+	if !playbackSearch(ctx) && !core.PrerollPreparation(ctx) && !core.IsPlaybackDelivery(ctx) {
+		budget = min(budget, core.BackgroundFileProbeTimeout)
+	}
+	localCtx, cancel := core.WithLocalStartupTimeout(ctx, budget, nil)
 	defer cancel()
 
 	files := slices.Clone(arr)
@@ -136,7 +160,7 @@ func (s *Service) resolveLocalFileFirst(ctx context.Context, req core.ResolveReq
 	if ctx.Err() != nil || localCtx.Err() != nil {
 		return nil, true, failed
 	}
-	if folders, ok := s.indexer.(core.LocalFileIndexer); ok {
+	if folders, ok := s.indexer.(core.LocalFileIndexer); ok && (!core.CachedIndexerSearch(ctx) || playbackSearch(ctx) || core.PrerollPreparation(ctx)) {
 		releases, complete := folders.LocalFileReleases(localCtx, search)
 		if res, tried := s.admitLocalFiles(localCtx, req, search, profile, releases, trace); res != nil {
 			return res, true, append(failed, tried...)

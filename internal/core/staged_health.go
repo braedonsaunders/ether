@@ -7,7 +7,7 @@ import (
 )
 
 // StagedHealth opts one pre-play Usenet health check into a staged verdict
-// (the owner setting usenet.stagedHealth). The checker STATs and BODY-probes
+// for overlapping source preparation with verification. The checker STATs and BODY-probes
 // a first stage of its usual sample (the opening articles, a stratified share
 // of the spread, the BODY probes and the last article) and answers healthy
 // when all of it is present; the rest of the same sample is checked in the
@@ -21,6 +21,10 @@ type StagedHealth struct {
 	// articles, the last article, a small stratified share and one BODY
 	// probe); the background stage still checks everything else.
 	Quick bool
+
+	// RequireBeforePlayback lets opening overlap the full sample while keeping
+	// the owner’s requirement to finish checking before playback starts.
+	RequireBeforePlayback bool
 	// Done receives the background stage's outcome, once, from the
 	// checker's goroutine. It is not called when the first stage did not
 	// pass (the check's own return value is the verdict then).
@@ -32,6 +36,7 @@ type StagedHealth struct {
 
 	started  atomic.Bool
 	finished chan struct{}
+	cancel   context.CancelFunc
 	err      error
 }
 
@@ -40,9 +45,23 @@ type StagedHealth struct {
 // run the whole sample before answering (for example while STAT replies are
 // untrusted), and then never marks it.
 func (s *StagedHealth) MarkStarted() {
+	s.MarkStartedWithCancel(nil)
+}
+
+// MarkStartedWithCancel lets the selector retire a background check whose
+// release lost the race.
+func (s *StagedHealth) MarkStartedWithCancel(cancel context.CancelFunc) {
 	if s != nil {
+		s.cancel = cancel
 		s.finished = make(chan struct{})
 		s.started.Store(true)
+	}
+}
+
+// Cancel retires a background stage when its release is no longer needed.
+func (s *StagedHealth) Cancel() {
+	if s.Started() && s.cancel != nil {
+		s.cancel()
 	}
 }
 

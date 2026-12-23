@@ -216,8 +216,9 @@ type SeasonSummary struct {
 	VoteAverage  float64 `json:"vote_average"`
 }
 type Network struct {
-	ID   int    `json:"id"`
-	Name string `json:"name"`
+	ID       int    `json:"id"`
+	Name     string `json:"name"`
+	LogoPath string `json:"logo_path"`
 }
 type ContentRatings struct {
 	Results []struct {

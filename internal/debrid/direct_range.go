@@ -2,6 +2,7 @@ package debrid
 
 import (
 	"context"
+	"errors"
 	"math"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -104,33 +105,48 @@ func (r *directRange) fill(f *remoteFile, ctx context.Context, first, maxRun int
 
 // PrefetchPlaybackRange warms only the open representation at the playhead.
 // It shares the file's background admission and never acquires a new link.
-func (s *httpSource) PrefetchPlaybackRange(ctx context.Context, offset, length int64) error {
+func (s *httpSource) PrefetchPlaybackRange(ctx context.Context, window *core.WarmReadWindow, offset, length int64) (int64, error) {
 	f := s.f
 	if f.e.passThrough() || offset < 0 || length <= 0 || offset >= f.size {
-		return core.ErrNotAvailable
+		return offset, core.ErrNotAvailable
 	}
 	end := offset + min(length, f.size-offset)
 	maxRun, _, _ := f.e.tuning()
-	maxRun = min(maxRun, max(1, int64(defaultMaxRunBytes)/f.e.block))
-	for idx := offset / f.e.block; idx*f.e.block < end; idx++ {
+	maxRun = f.backgroundRun(maxRun)
+	ctx = core.WithWarmReadWindow(core.WithReadOrigin(ctx, "playback.reserve", "resume"), window)
+	// A Range often starts well ahead of the last reported viewer position.
+	// Obsolete runs may be retired while we wait for them.
+	for next := offset; next < end; {
 		if err := ctx.Err(); err != nil {
-			return err
+			return next, err
 		}
-		if f.diskHas(ctx, idx) {
-			continue
+		next = min(end, max(next, window.Offset()))
+		if next == end {
+			break
 		}
-		blocks := (end-1)/f.e.block - idx + 1
-		data, err := f.block(ctx, idx, fetchPrefetch, min(maxRun, blocks), ctx, nil)
-		if err != nil {
-			return err
-		}
+		idx := next / f.e.block
 		if !f.diskHas(ctx, idx) {
-			// A previously cached foreground block may exist only in memory.
-			f.diskPut(idx, data)
+			blocks := (end-1)/f.e.block - idx + 1
+			data, err := f.prefetchBlock(ctx, idx, min(maxRun, blocks))
+			if errors.Is(err, errRunCancelled) && ctx.Err() == nil {
+				if window.Offset()/f.e.block > idx {
+					continue
+				}
+				// A seek or foreground request took this flight. Join the
+				// replacement at the same block before abandoning the fill.
+				data, err = f.prefetchBlock(ctx, idx, min(maxRun, blocks))
+			}
+			if err != nil {
+				return next, err
+			}
 			if !f.diskHas(ctx, idx) {
-				return core.ErrNotAvailable
+				f.diskPut(idx, data)
+				if !f.diskHas(ctx, idx) {
+					return next, core.ErrNotAvailable
+				}
 			}
 		}
+		next = min(end, (idx+1)*f.e.block)
 	}
-	return ctx.Err()
+	return end, ctx.Err()
 }

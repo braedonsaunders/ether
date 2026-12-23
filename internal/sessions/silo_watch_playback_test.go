@@ -71,6 +71,7 @@ func TestSiloWatchPlaybackResume(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer broker.Close(ctx)
+	setupSiloVersionHandles(t, db, broker)
 	offers, err := NewSourceOffers(db, broker, "silo")
 	if err != nil {
 		t.Fatal(err)
@@ -92,7 +93,7 @@ func TestSiloWatchPlaybackResume(t *testing.T) {
 		},
 	}
 	inst, err := (silo.Frontend{MachineID: "silo-play"}).Mount(ctx, frontend.Host{
-		Identity:     offerAdmissionIdentity{frontendtest.Identity{ResolveFunc: func(context.Context, string) (*core.Viewer, error) { return viewer, nil }}},
+		Identity:     offerAdmissionIdentity{Identity: frontendtest.Identity{ResolveFunc: func(context.Context, string) (*core.Viewer, error) { return viewer, nil }}, expires: time.Now().Add(time.Hour)},
 		Experience:   exp,
 		Sessions:     broker,
 		Capabilities: frontendtest.Capabilities{},
@@ -298,13 +299,14 @@ func TestSiloTranscodePlanURL(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer broker.Close(ctx)
+	setupSiloVersionHandles(t, db, broker)
 	offers, err := NewSourceOffers(db, broker, "silo")
 	if err != nil {
 		t.Fatal(err)
 	}
 	viewer := &core.Viewer{ID: 1}
 	inst, err := (silo.Frontend{MachineID: "silo-transcode"}).Mount(ctx, frontend.Host{
-		Identity: offerAdmissionIdentity{frontendtest.Identity{ResolveFunc: func(context.Context, string) (*core.Viewer, error) { return viewer, nil }}},
+		Identity: offerAdmissionIdentity{Identity: frontendtest.Identity{ResolveFunc: func(context.Context, string) (*core.Viewer, error) { return viewer, nil }}, expires: time.Now().Add(time.Hour)},
 		Experience: frontendtest.Experience{ItemFunc: func(context.Context, frontend.ItemRequest) (frontend.ItemDetail, error) {
 			return frontend.ItemDetail{Title: frontend.Title{Key: key, Type: core.TypeMovie, Title: "Abzurdah"}}, nil
 		}},

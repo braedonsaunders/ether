@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/agent/tools"
+	"github.com/braedonsaunders/ether/internal/collections"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/llm"
 )
@@ -20,11 +21,21 @@ func (s *Service) DescribeCollectionAvailable() bool {
 // one headless turn. Its isolated catalogue enforces the route's read-only tool
 // boundary even if a model calls a tool that was never offered. The temporary
 // transcript is removed after the loop unwinds, including on cancellation.
-func (s *Service) DescribeCollection(ctx context.Context, query string) (spec *core.CollectionSpec, err error) {
+func (s *Service) DescribeCollection(ctx context.Context, query string) (*core.CollectionSpec, error) {
+	return s.DescribeCollectionForMedia(ctx, query, "")
+}
+
+// DescribeCollectionForMedia gives a Home screen draft the same media
+// selection as the collection editor's picker.
+func (s *Service) DescribeCollectionForMedia(ctx context.Context, query, mediaType string) (spec *core.CollectionSpec, err error) {
 	if !s.DescribeCollectionAvailable() {
 		return nil, fmt.Errorf("collection agent is not available")
 	}
 	ctx = core.WithoutCatalogViewer(ctx)
+	switch mediaType {
+	case collections.MediaMovie, collections.MediaShow, collections.MediaMixed:
+		ctx = collections.WithDescribeScope(ctx, mediaType, nil)
+	}
 	ctx, cancel := context.WithTimeout(ctx, s.timeout)
 	defer cancel()
 	p := tools.Principal{IsOwner: true, Surface: "console"}

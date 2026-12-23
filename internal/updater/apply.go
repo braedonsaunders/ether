@@ -34,11 +34,25 @@ func (c *Client) Download(ctx context.Context, upd *Update, dir string, progress
 }
 
 // DownloadArtifact is Download for a bare Artifact.
-func (c *Client) DownloadArtifact(ctx context.Context, art *Artifact, dir string, progress ProgressFunc) (string, error) {
+func (c *Client) DownloadArtifact(ctx context.Context, art *Artifact, dir string, progress ProgressFunc) (_ string, err error) {
 	if dir == "" {
-		dir = tempDir()
-	}
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+		// The shared temp dir is open to every user on the machine. Give each
+		// download its own private directory there.
+		base := tempDir()
+		if err := os.MkdirAll(base, 0o755); err != nil {
+			return "", err
+		}
+		private, mkErr := os.MkdirTemp(base, "ether-update-*")
+		if mkErr != nil {
+			return "", mkErr
+		}
+		dir = private
+		defer func() {
+			if err != nil {
+				_ = os.Remove(private) // empty: the partial file is already gone
+			}
+		}()
+	} else if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", err
 	}
 	name := art.Filename
@@ -52,7 +66,6 @@ func (c *Client) DownloadArtifact(ctx context.Context, art *Artifact, dir string
 		name = "ether-update"
 	}
 	dest := filepath.Join(dir, name)
-	part := dest + ".part"
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, art.URL, nil)
 	if err != nil {
@@ -75,10 +88,12 @@ func (c *Client) DownloadArtifact(ctx context.Context, art *Artifact, dir string
 	if art.Size > 0 {
 		limit = art.Size + (art.Size / 10) + 4096
 	}
-	f, err := os.OpenFile(part, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	// A new file only this user can write, never one that was already there.
+	f, err := os.CreateTemp(dir, name+".*.part")
 	if err != nil {
 		return "", err
 	}
+	part := f.Name()
 	h := sha256.New()
 	var w io.Writer = io.MultiWriter(f, h)
 	if progress != nil {
@@ -172,6 +187,16 @@ func (c *Client) Apply(ctx context.Context, upd *Update, opts ApplyOptions) (str
 	path, err := c.Download(ctx, upd, opts.DownloadDir, opts.Progress)
 	if err != nil {
 		return "", err
+	}
+	if upd.Artifact.Kind == KindBinary || upd.Artifact.Kind == KindInstaller {
+		// Check the file under its final name just before it is used.
+		if err := VerifyFile(path, upd.Artifact); err != nil {
+			_ = os.Remove(path)
+			if opts.DownloadDir == "" {
+				_ = os.Remove(filepath.Dir(path))
+			}
+			return "", err
+		}
 	}
 	switch upd.Artifact.Kind {
 	case KindBinary:

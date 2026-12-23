@@ -536,15 +536,18 @@ func (b *Broker) findroidSheet(ctx context.Context, a frontend.SessionAccess, it
 		}
 		snapshot, ok = waitForFindroidSheet(ctx, ins, release, info.Duration, start, slots)
 	}
-	current, _, _, _, err := b.trickplayReady(ctx, a, item, nil)
-	if err != nil || current != release {
-		return nil, core.ErrNotFound
-	}
 	if !ok || !snapshot.Drawn {
-		if b.trickplayFailed(release, &window) {
+		if ctx.Err() == nil && b.trickplayFailed(release, &window) {
 			return nil, frontend.ErrSeekPreviewFailed
 		}
 		return nil, core.ErrNotAvailable
+	}
+	current, _, _, _, err := b.trickplayReady(ctx, a, item, nil)
+	if ctx.Err() != nil {
+		return nil, core.ErrNotAvailable
+	}
+	if err != nil || current != release {
+		return nil, core.ErrNotFound
 	}
 	// Findroid uses the geometry advertised before playback when it crops
 	// each bitmap, including every padding cell on the last sheet.

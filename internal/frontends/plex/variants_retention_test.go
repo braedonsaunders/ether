@@ -10,8 +10,8 @@ import (
 )
 
 // Prune keeps every id a live session holds, a play queue renders, or a
-// listing used within 90 days; it removes the rest from the table and from
-// memory; and a title re-listed afterwards gets an id that names it alone.
+// publication refreshed within 90 days. It retires inactive rows and
+// preserves their bindings so replay and republication keep the same ID.
 func TestVariantPruneKeepsHeldIDsAndNeverReusesOne(t *testing.T) {
 	ctx := context.Background()
 	db := store.OpenTest(t)
@@ -37,11 +37,11 @@ func TestVariantPruneKeepsHeldIDsAndNeverReusesOne(t *testing.T) {
 		t.Fatal("old was not probed past the squatter")
 	}
 
-	// 95 days on, a listing shows recent and the squatter; at 100 days a
-	// play queue renders queued; the live session has not re-listed since.
+	// Explicit publication refreshes recent and the squatter at 95 days
+	// and queued at 100 days. The live session still holds its original ID.
 	clock = clock.Add(95 * day)
 	r.idFor(recent.key, recent.releaseID)
-	r.lookup(slot)
+	r.idFor(squatter.key, squatter.releaseID)
 	clock = clock.Add(5 * day)
 	r.idFor(queued.key, queued.releaseID)
 	if err := r.flush(ctx); err != nil {
@@ -60,16 +60,19 @@ func TestVariantPruneKeepsHeldIDsAndNeverReusesOne(t *testing.T) {
 			t.Fatalf("held id %d for %v lost: %v %v", ids[ref], ref, got, ok)
 		}
 	}
-	if _, ok := r.lookup(ids[old]); ok {
-		t.Fatal("pruned id still in memory")
+	if got, ok := r.lookup(ids[old]); !ok || got != old {
+		t.Fatal("pruned Part ID lost its binding")
 	}
 	var rows int
-	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM variants_ids`).Scan(&rows); err != nil || rows != 4 {
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM variants_ids WHERE retired=0`).Scan(&rows); err != nil || rows != 4 {
 		t.Fatalf("rows = %d (%v), want 4", rows, err)
 	}
 
 	// Re-listed after the prune: never a live id, and only old's.
 	again := r.idFor(old.key, old.releaseID)
+	if again != ids[old] {
+		t.Fatalf("republished ID = %d, want %d", again, ids[old])
+	}
 	for ref, id := range ids {
 		if ref != old && id == again {
 			t.Fatalf("re-listed id %d collides with %v", again, ref)

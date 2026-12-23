@@ -146,6 +146,7 @@ func TestCapabilityShapesAreRedacted(t *testing.T) {
 		"/stremio/image/" + secret, "/m3u/image/" + secret, "/silo/api/v2/images/" + secret,
 		"/ether/api/addon-relay/" + secret + "/configure", "/src/session/" + secret,
 		"/sessions/lazy/" + secret + "/file", "/sessions/media/session/" + secret + "/file",
+		"https://adapter.example/prefix/kodi/.ether-art/" + secret,
 		"X-Ether-Plugin-Credential: " + secret, "X-Ether-Resolve-Token: " + secret, "map[X-Ether-Resolve-Token:[" + secret + "]]",
 		"X-Ether-Viewer-Token: " + secret, "map[X-Ether-Viewer-Token:[" + secret + "]]",
 		"X-Ether-Backup-Password: " + secret, "X-Ether-Pick: " + secret,
@@ -153,7 +154,7 @@ func TestCapabilityShapesAreRedacted(t *testing.T) {
 		"Authorization: MediaBrowser Client=TV, Token=\"" + secret + "\"",
 		"Sec-WebSocket-Protocol: ether-credential." + secret,
 		"Sec-WebSocket-Protocol: silo.ticket." + secret,
-		"credential=eg1_" + secret, "refresh_token=er1_" + secret,
+		"credential=eg1_" + secret, "refresh_token=er1_" + secret, "ea1_" + secret,
 		"?tag=" + secret, `{"ImageTags":{"Primary":"` + secret + `"}}`, `{"BackdropImageTags":["` + secret + `"]}`, `{"device_code":"` + secret + `"}`, "?OpenToken=" + secret, "?code=" + secret, "?code_verifier=" + secret,
 		"#invite=" + secret, `{"join_token":"` + secret + `","room_access_token":"` + secret + `","ticket":"` + secret + `"}`,
 	}

@@ -310,11 +310,8 @@ func (s *Service) grantInputForContext(ctx context.Context, ss *session, src Str
 	if err != nil {
 		return err
 	}
-	// Health sweeps retain the plugin's normal permissions. Only a tune
-	// can use the owner's source-specific CDN grant.
-	if ss.sweepEvidence != nil {
-		policy.allowCDN = nil
-	}
+	// Health sweeps use the same source grant a tune does, so a sweep
+	// judges the channel the way playback will reach it.
 	if _, _, err := policy.authorizeURL(ctx, u); err != nil {
 		return err
 	}
@@ -464,7 +461,7 @@ func (s *Service) paceNewSessionInput(ctx context.Context, g *inputGrant) (time.
 	headers := g.headers.Clone()
 	mediaHeaders := g.mediaHeaders.Clone()
 	g.mu.Unlock()
-	source, limit := s.tapSource(g)
+	source, limit := s.tapSource(ctx, g)
 	tapLimit := limit
 	if g.releaseSlot != nil {
 		tapLimit = 0
@@ -1236,7 +1233,7 @@ func (s *Service) serveAlignedDemuxedPlaylist(w http.ResponseWriter, r *http.Req
 	defer cancel()
 	defer context.AfterFunc(g.ctx, cancel)()
 
-	sequential := g.source != "" && s.sourceConnectionLimit(g.source) == 1
+	sequential := g.source != "" && s.sourceConnectionLimit(ctx, g.source) == 1
 	var vRes, aRes relayPlaylistFetch
 	if sequential {
 		vRes = s.fetchRelayPlaylist(ctx, g, pairVideo)
@@ -1592,7 +1589,7 @@ func (s *Service) fetchRelayUpstream(ctx context.Context, cancel context.CancelF
 	var account string
 	var limit int
 	if !segment && !g.finite {
-		account, limit = s.tapSource(g)
+		account, limit = s.tapSource(ctx, g)
 	}
 	cached, _ := ctx.Value(tapRedirectAttemptKey{}).(bool)
 	// A provider that sells connections counts every attempt; it gets one,
@@ -1602,7 +1599,7 @@ func (s *Service) fetchRelayUpstream(ctx context.Context, cancel context.CancelF
 		attempts = 1
 	} else if segment {
 		attempts = 2
-	} else if g.source != "" && s.sourceConnectionLimit(g.source) > 0 {
+	} else if g.source != "" && s.sourceConnectionLimit(ctx, g.source) > 0 {
 		attempts = 1
 	}
 	// Headers wait at most relayIOTimeout, and never past the opener's

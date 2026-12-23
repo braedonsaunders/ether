@@ -112,8 +112,9 @@ func (s *Service) matchImportedProgrammes(ctx context.Context, channels map[guid
 	if err != nil {
 		return err
 	}
-	rows, err := s.o.DB.QueryContext(ctx, `SELECT source_id, channel_id, start_ms FROM livetv_programmes
-		WHERE (source_id, channel_id) IN (`+guideKeySet(s.o.DB)+`) AND end_ms>? AND start_ms<?`,
+	rows, err := s.o.DB.QueryContext(ctx, `WITH ch(source_id, channel_id) AS (`+guideKeySet(s.o.DB)+`)
+		SELECT ch.source_id, ch.channel_id, p.start_ms FROM ch CROSS JOIN livetv_programmes p
+		WHERE p.source_id=`+guideStorageFor("ch.source_id")+` AND p.channel_id=ch.channel_id AND p.end_ms>? AND p.start_ms<?`,
 		string(keySet), from.UnixMilli(), until.UnixMilli())
 	if err != nil {
 		return err
@@ -149,7 +150,7 @@ func (s *Service) matchImportedProgrammes(ctx context.Context, channels map[guid
 		var p Programme
 		var raw []byte
 		err := s.o.DB.QueryRowContext(ctx, `SELECT data FROM livetv_programmes
-			WHERE source_id=? AND channel_id=? AND start_ms=? AND end_ms>?`,
+			WHERE source_id=`+guideStorageParam()+` AND channel_id=? AND start_ms=? AND end_ms>?`,
 			m.key.source, m.key.guide, m.start, from.UnixMilli()).Scan(&raw)
 		if errors.Is(err, sql.ErrNoRows) {
 			continue // The guide refreshed between the identity read and detail read.

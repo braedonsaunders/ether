@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"net/url"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -794,15 +795,19 @@ func (t *upstreamTap) joinOffsetLocked() int64 {
 }
 
 // joinLocked picks a new reader's start for the relay URL's join query:
-// "live" is the live edge; "format" is the first keyframe of the current
-// program format (after the latest PMT change), so a decoder reopened for a
-// codec change reads the new format's backlog at once.
+// "live" is the live edge; "keyframe" is a recent keyframe behind the head so
+// HTTP live readers start cleanly without skipping forward; "format" is the
+// first keyframe of the current program format (after the latest PMT change),
+// so a decoder reopened for a codec change reads the new format's backlog at once.
 func (t *upstreamTap) joinLocked(g *inputGrant, join string) int64 {
 	if join == "format" && t.ts != nil {
 		if off, ok := t.formatEntryLocked(); ok {
 			return off
 		}
 		join = "live"
+	}
+	if join == "keyframe" && t.ts != nil && len(t.marks) > 0 {
+		return t.keyBeforeLocked(t.written, 2*time.Second)
 	}
 	live := join == "live"
 	if t.ts == nil || len(t.marks) == 0 {
@@ -1052,19 +1057,27 @@ func (s *Service) refillSteadyInput(ss *session) {
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	p := t.paces[g]
-	if p == nil || !p.anchored || t.ts == nil || len(t.marks) == 0 {
+	if t.ts == nil || len(t.marks) == 0 {
 		return
 	}
-	// Only a reader the pace is actually holding back, with media waiting
-	// in the ring, is released; otherwise the reserve stays where it is.
-	due := p.dueClock(time.Now()) + int64(tapPaceLead/time.Millisecond)*tsClockHz/1000
+	// Only readers the pace is holding back, with media waiting in the
+	// ring, are released. Each may have its own schedule.
+	now := time.Now()
+	lead := int64(tapPaceLead/time.Millisecond) * tsClockHz / 1000
+	woke := false
 	for rd := range t.active {
-		if rd.g == g && rd.pace == p && rd.off < t.written && t.clockAtLocked(rd.off) >= due-tsClockHz/5 {
-			p.anchored = false
-			t.cond.Broadcast()
-			return
+		p := rd.pace
+		if rd.g != g || p == nil || !p.anchored || rd.off >= t.written {
+			continue
 		}
+		due := p.dueClock(now) + lead
+		if t.clockAtLocked(rd.off) >= due-tsClockHz/5 {
+			p.anchored = false
+			woke = true
+		}
+	}
+	if woke {
+		t.cond.Broadcast()
 	}
 }
 
@@ -1096,9 +1109,18 @@ func (s *Service) setSteadyInputRate(ss *session, rate float64) {
 			t.paces[g] = p
 		}
 		prev := p.effectiveRate()
-		p.setRate(rate, time.Now())
+		now := time.Now()
+		p.setRate(rate, now)
+		increased := p.effectiveRate() > prev
+		for rd := range t.active {
+			if rd.g == g && rd.pace != nil && rd.pace != p {
+				prev := rd.pace.effectiveRate()
+				rd.pace.setRate(rate, now)
+				increased = increased || rd.pace.effectiveRate() > prev
+			}
+		}
 		t.publishLocked()
-		if p.effectiveRate() > prev {
+		if increased {
 			t.cond.Broadcast()
 		}
 	}
@@ -1139,7 +1161,21 @@ func (t *upstreamTap) addReaderLocked(g *inputGrant, off int64) *tapReader {
 		if t.paces[g] == nil {
 			t.paces[g] = &tapPace{}
 		}
-		rd.pace = t.paces[g]
+		sharedInUse := false
+		for existing := range t.active {
+			if existing.pace == t.paces[g] {
+				sharedInUse = true
+				break
+			}
+		}
+		if sharedInUse {
+			// Concurrent readers on the same grant (for example an HTTP remux
+			// reader alongside an HLS relay, or a copy/re-encode hedge) sit at
+			// different byte offsets and must not share mutable anchor state.
+			rd.pace = &tapPace{rate: t.paces[g].rate}
+		} else {
+			rd.pace = t.paces[g]
+		}
 	}
 	defer t.publishLocked()
 	if t.active == nil {
@@ -1171,14 +1207,14 @@ func (t *upstreamTap) dropReader(rd *tapReader) {
 
 // tapSource names the provider account behind a grant and its connection
 // limit; "" when the input does not belong to a capped source.
-func (s *Service) tapSource(g *inputGrant) (string, int) {
+func (s *Service) tapSource(ctx context.Context, g *inputGrant) (string, int) {
 	if g.login != nil {
 		return g.source + "/login/" + g.login.login, g.login.limit
 	}
 	if g.source == "" {
 		return "", 0
 	}
-	return g.source, s.sourceConnectionLimit(g.source)
+	return g.source, s.sourceConnectionLimit(ctx, g.source)
 }
 
 func (g *inputGrant) setTap(t *upstreamTap) {
@@ -1334,7 +1370,7 @@ func (s *Service) serveTapped(w http.ResponseWriter, r *http.Request, g *inputGr
 		if rng := r.Header.Get("Range"); rng != "" && rng != "bytes=0-" && !steadyTS && !g.finite {
 			return false
 		}
-		source, limit := s.tapSource(g)
+		source, limit := s.tapSource(r.Context(), g)
 		_, headers, mediaHeaders := g.requestScope()
 		var cm *cachedManifest
 		var created bool
@@ -1422,7 +1458,21 @@ func (s *Service) serveTapped(w http.ResponseWriter, r *http.Request, g *inputGr
 	t.attach()
 	defer t.detach()
 	t.mu.Lock()
-	off := t.joinLocked(g, r.URL.Query().Get(relayJoinQuery))
+	query := r.URL.Query()
+	join := query.Get(relayJoinQuery)
+	off := t.joinLocked(g, join)
+	if join == "decoder-splice" && t.ts != nil && t.ts.maxPTS >= 0 {
+		if ns, err := strconv.ParseInt(query.Get("pts_ns"), 10, 64); err == nil && ns >= 0 {
+			wrap := time.Duration(tsWrap) * time.Second / tsClockHz
+			target := int64(time.Duration(ns)%wrap) * tsClockHz / int64(time.Second)
+			behind := (t.ts.maxPTS - target + tsWrap) % tsWrap
+			if behind < tsWrap/2 {
+				// Start before the outgoing picture so FFmpeg can warm up
+				// and pair sound with the same source timeline.
+				off = t.keyAtDepthLocked(time.Duration(behind)*time.Second/tsClockHz + time.Second)
+			}
+		}
+	}
 	if g.finite && off > 0 {
 		t.mu.Unlock()
 		return true
@@ -2318,7 +2368,7 @@ func (s *Service) startTapRace(t *upstreamTap, decision tapStallDecision) bool {
 		return false
 	}
 
-	source, limit := s.tapSource(g)
+	source, limit := s.tapSource(g.ctx, g)
 	release, err := s.reserveParallelTapSlot(source, limit)
 	if err != nil {
 		return false
@@ -2788,7 +2838,7 @@ func (s *Service) sniffInputAttempt(ctx context.Context, ss *session, n int, ref
 		}
 		return []byte("<?xml"), "application/dash+xml", nil
 	}
-	source, limit := s.tapSource(g)
+	source, limit := s.tapSource(ctx, g)
 	_, headers, mediaHeaders := g.requestScope()
 	t, cm, created, err := r.taps.acquireOrManifest(g.rootTapKey(raw, headers, mediaHeaders), source, limit, g, func() *cachedManifest {
 		return g.peekManifest(raw)

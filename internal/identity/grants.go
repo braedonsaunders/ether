@@ -9,6 +9,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -58,6 +59,7 @@ type Grants struct {
 	external       *SignInProviders
 	sealer         config.FieldSealer
 	db             *sql.DB
+	authReader     *sql.DB
 	viewers        ActiveViewer
 	times          *ViewerTimes
 	ttl            time.Duration
@@ -72,6 +74,17 @@ type Grants struct {
 	background     *backgroundWrites
 	onRevoked      atomic.Pointer[func(viewerID int64, grantKind, reason string)]
 	onDeviceIssued atomic.Pointer[func(viewerID int64, surface string, device core.Device, isFirstSeen bool)]
+}
+
+// SetAuthenticationReader installs a separate read pool before serving requests.
+// Writes and revocation continue to use the primary pool.
+func (g *Grants) SetAuthenticationReader(db *sql.DB) { g.authReader = db }
+
+func (g *Grants) authenticationReader() *sql.DB {
+	if g.authReader != nil {
+		return g.authReader
+	}
+	return g.db
 }
 
 // SetOnRevoked installs an optional non-blocking observer for grant revocations.
@@ -336,33 +349,31 @@ func (g *Grants) viewerMatchesUsername(ctx context.Context, viewer *core.Viewer,
 
 // Resolve rejects malformed, expired, revoked, inactive and cross-surface grants.
 // Owner API tokens resolve only through ResolveOwnerAPI, which checks scope.
+// The plain owner resolver grants full console authority. An explicitly
+// scoped owner credential must grant full access to use it.
 func (g *Grants) Resolve(ctx context.Context, surface, credential string) (*core.Viewer, error) {
 	if surface == SurfaceOwnerAPI {
 		return nil, core.ErrUnauthorized
 	}
-	return g.resolve(ctx, surface, credential)
+	return g.resolve(ctx, surface, credential, true)
 }
 
-func (g *Grants) resolve(ctx context.Context, surface, credential string) (*core.Viewer, error) {
+func (g *Grants) resolve(ctx context.Context, surface, credential string, requireFullOwner bool) (*core.Viewer, error) {
 	hash, ok := grantHash(credential)
 	if !ok || surface == "" || surface == SurfaceOwnerAPI {
 		return nil, core.ErrUnauthorized
 	}
 	now := g.now().UnixMilli()
-	var stored string
-	var id, lastUsed, expires int64
-	var owner int
-	// Expiry is checked in Go, not SQL: a queued sliding refresh that
-	// has not reached the writer already extends this grant (#648). Read
-	// the queue before the row: the drainer drops a touch only after its
-	// write commits, so a touch missing from the queue is in the row.
+	// Read queued bookkeeping first. A touch removed from the queue has
+	// already committed, so a fresh grant row will include it.
 	touch, pending := g.pendingTouch(grantTouchKey{hash: hash, surface: surface})
-	err := g.db.QueryRowContext(ctx, `SELECT g.hash,g.viewer_id,u.is_owner,g.last_used,g.expires FROM identity_grants g JOIN auth_users u ON u.id=g.viewer_id WHERE g.hash=? AND g.surface=? AND g.revoked=0 AND u.active=1 AND (u.origin<>'dlna_guest' OR g.surface='dlna')`, hash, surface).Scan(&stored, &id, &owner, &lastUsed, &expires)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, core.ErrUnauthorized
-	}
+	row, err := g.readGrant(ctx, surface, hash)
 	if err != nil {
 		return nil, err
+	}
+	id, lastUsed, expires := row.viewerID, row.lastUsed, row.expires
+	if requireFullOwner && surface == "owner" && row.scopes != "" && !slices.Contains(ParseScopes(row.scopes), ScopeFull) {
+		return nil, core.ErrUnauthorized
 	}
 	if pending {
 		if touch.now > lastUsed {
@@ -375,7 +386,7 @@ func (g *Grants) resolve(ctx context.Context, surface, credential string) (*core
 	if expires <= now {
 		return nil, core.ErrUnauthorized
 	}
-	if subtle.ConstantTimeCompare([]byte(stored), []byte(hash)) != 1 {
+	if subtle.ConstantTimeCompare([]byte(row.hash), []byte(hash)) != 1 {
 		return nil, core.ErrUnauthorized
 	}
 	viewer, err := g.viewers.ActiveUser(ctx, id)
@@ -385,7 +396,7 @@ func (g *Grants) resolve(ctx context.Context, surface, credential string) (*core
 	// Owner privileges follow the shared database even if a node's viewer
 	// cache has not yet received a role-change invalidation.
 	copyViewer := *viewer
-	copyViewer.IsOwner = owner == 1
+	copyViewer.IsOwner = row.owner == 1
 	viewer = &copyViewer
 	window := int64((30 * time.Second).Milliseconds())
 	if now-lastUsed >= window || expires < now+g.ttl.Milliseconds()-window {

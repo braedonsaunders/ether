@@ -11,6 +11,11 @@ import (
 	"time"
 )
 
+// DebridProviderTimeout bounds one call to a debrid provider, an add or a
+// file selection included. Keep reads it as the longest an add can take to
+// leave (keep.DispatchSendBound).
+const DebridProviderTimeout = 45 * time.Second
+
 // Release protocols (Release.Protocol).
 const (
 	ProtocolUsenet  = ""        // the zero value: an NZB from a Newznab indexer
@@ -30,6 +35,11 @@ const (
 // ReleaseTarget is the episode or movie wanted from a multi-file release such
 // as a season pack or dual-language movie pack.
 type ReleaseTarget struct {
+	// BroadcastDate is the exact catalogue date matched by a dated release.
+	BroadcastDate string `json:"broadcastDate,omitempty"`
+	// CrosswalkPack requires positive file evidence when a pack's season can
+	// refer to different episodes in the two metadata orders.
+	CrosswalkPack *EpisodeCrosswalkMatch `json:"crosswalkPack,omitempty"`
 	// CanonicalSeason/CanonicalEpisode retain TMDB identity when Season/Episode
 	// select a file using the owner's alternate release numbering.
 	CanonicalSeason  int `json:"canonicalSeason,omitempty"`
@@ -275,6 +285,11 @@ const (
 func (e *UncachedError) Error() string { return e.Err.Error() }
 func (e *UncachedError) Unwrap() error { return e.Err }
 
+// LocalRootOfflineMessage is the owner-facing reason for a local mount outage.
+const LocalRootOfflineMessage = "The folder or drive holding this file is offline"
+
+var ErrLocalRootOffline = fmt.Errorf("%s: %w", LocalRootOfflineMessage, ErrNotAvailable)
+
 // ErrNoSources reports that there is nothing to search: no enabled indexer
 // at all. A configuration problem, not proof a title has no release, so
 // callers must not record the title as unavailable.
@@ -294,7 +309,11 @@ var ErrDebridAuth = errors.New("debrid: authentication failed")
 // multi-file release, so health, pins, cache and bad marks apply to the
 // episode file rather than the whole pack.
 func TargetReleaseID(releaseID string, t ReleaseTarget) string {
-	h := sha1.Sum([]byte(fmt.Sprintf("%s|s%de%d", releaseID, t.Season, t.Episode)))
+	key := fmt.Sprintf("%s|s%de%d", releaseID, t.Season, t.Episode)
+	if t.CrosswalkPack != nil {
+		key += fmt.Sprintf("|%s:%s:s%de%d", t.EpisodeOrder.Source, t.EpisodeOrder.Kind, t.CanonicalSeason, t.CanonicalEpisode)
+	}
+	h := sha1.Sum([]byte(key))
 	return hex.EncodeToString(h[:])
 }
 

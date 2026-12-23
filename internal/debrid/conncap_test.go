@@ -8,6 +8,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -84,6 +85,33 @@ func TestConnCapDialHonorsContext(t *testing.T) {
 	if err := limit.acquire(context.Background(), "h:443"); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// Idle connections are given back for a slot, not for a dial that has one and
+// only waits for its spacing.
+func TestConnCapKeepsIdleConnectionsWhileSpacing(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const addr = "h:443"
+		limit := newConnCap(2)
+		limit.dialGap = 250 * time.Millisecond
+		var swept atomic.Int32
+		limit.closeIdle = func() { swept.Add(1); limit.release(addr) }
+		background := context.WithValue(t.Context(), fetchModeKey{}, fetchReadAhead)
+		for range 2 { // the second waits out the gap
+			if err := limit.acquire(background, addr); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if n := swept.Load(); n != 0 {
+			t.Fatalf("a spaced dial closed idle connections %d times", n)
+		}
+		if err := limit.acquire(background, addr); err != nil {
+			t.Fatal(err)
+		}
+		if n := swept.Load(); n != 1 {
+			t.Fatalf("a dial at the cap asked for idle connections %d times, want 1", n)
+		}
+	})
 }
 
 // A playback read queued behind read-ahead gets the next free host slot,
@@ -208,5 +236,30 @@ func TestConnCapPriorityOrdering(t *testing.T) {
 	defer c.mu.Unlock()
 	if len(c.waiters) != 0 || len(c.open) != 0 {
 		t.Fatalf("admission leaked: waiters=%v open=%v", c.waiters, c.open)
+	}
+}
+
+func TestTorBoxCDNConnectionCap(t *testing.T) {
+	const general = torBoxCDNConnections + 1
+	for host, want := range map[string]int{
+		"nexus-001.wnam.tb-cdn.io":   torBoxCDNConnections,
+		"nexus-001.neur.tb-cdn.st":   torBoxCDNConnections,
+		"nexus-001.latm.tb-cdn.cx":   torBoxCDNConnections,
+		"nexus-001.japn.tb-cdn.pw":   torBoxCDNConnections,
+		"nexus.erth.tb-cdn.earth":    torBoxCDNConnections,
+		"nexus-001.tb-cdn.io":        torBoxCDNConnections,
+		"NEXUS-001.wnam.TB-CDN.io.":  torBoxCDNConnections,
+		"tb-cdn.io":                  general,
+		"tb-cdn.io.example.com":      general,
+		"nexus-001.xtb-cdn.io":       general,
+		".wnam.tb-cdn.io":            general,
+		"a..tb-cdn.io":               general,
+		"nexus-001.tb-cdn":           general,
+		"1.download.real-debrid.com": general,
+		"203.0.113.1":                general,
+	} {
+		if got, _ := newConnCap(general).limitLocked(net.JoinHostPort(host, "443")); got != want {
+			t.Errorf("%s: %d connections, want %d", host, got, want)
+		}
 	}
 }

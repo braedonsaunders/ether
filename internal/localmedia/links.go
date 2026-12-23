@@ -9,11 +9,16 @@ import (
 	"github.com/braedonsaunders/ether/internal/localmedia/scan"
 )
 
-func (s *Service) mountLinkPaths(ctx context.Context, folder string) scan.LinkPaths {
-	if s.linkPaths == nil {
-		return scan.LinkPaths{}
+// RootLinkPaths combines connection mounts with the folder’s approved link mount.
+func (s *Service) RootLinkPaths(ctx context.Context, root Root) scan.LinkPaths {
+	var paths scan.LinkPaths
+	if s.linkPaths != nil {
+		paths = s.linkPaths(ctx, root.Path)
 	}
-	return s.linkPaths(ctx, folder)
+	if root.LinkMount != "" && s.linkMountAllowed(root.LinkMount) {
+		paths.Mounts = append(append([]string(nil), paths.Mounts...), root.LinkMount)
+	}
+	return paths
 }
 
 func (s *Service) linkResolver(ctx context.Context, root Root) scan.LinkResolver {
@@ -23,7 +28,7 @@ func (s *Service) linkResolver(ctx context.Context, root Root) scan.LinkResolver
 			folders = append(folders, other.Path)
 		}
 	}
-	return scan.NewLinkResolver(folders, s.mountLinkPaths(ctx, root.Path))
+	return scan.NewLinkResolver(folders, s.RootLinkPaths(ctx, root))
 }
 
 // fileOpener keeps ordinary reads rooted in their library and loads mount

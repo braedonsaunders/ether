@@ -18,11 +18,12 @@ func WaitForIdleAnalysis(ctx context.Context) (run context.Context, finish func(
 }
 
 type calibrationGate struct {
-	mu      sync.Mutex
-	changed chan struct{}
-	active  int
-	cancel  context.CancelFunc
-	drained chan struct{}
+	mu           sync.Mutex
+	changed      chan struct{}
+	active       int
+	cancel       context.CancelFunc
+	drained      chan struct{}
+	waitForDrain bool
 }
 
 func (g *calibrationGate) notifyLocked() {
@@ -36,13 +37,14 @@ func (g *calibrationGate) beginEncode() func() {
 	g.mu.Lock()
 	g.active++
 	drained := g.drained
+	waitForDrain := g.waitForDrain
 	if g.cancel != nil {
 		g.cancel()
 	}
 	g.mu.Unlock()
-	// Runner.Run returns only after its canceled subprocess has been reaped.
-	// Do not launch a viewer encoder while that subprocess can still run.
-	if drained != nil {
+	// Existing exclusive analysis can require the subprocess to finish
+	// draining. Capability checks always let the viewer go first.
+	if drained != nil && waitForDrain {
 		<-drained
 	}
 	return func() {
@@ -54,11 +56,19 @@ func (g *calibrationGate) beginEncode() func() {
 }
 
 func (g *calibrationGate) waitIdle(ctx context.Context) (context.Context, func() bool) {
+	return g.waitIdleFor(ctx, true)
+}
+
+// A playback admission cancels capability checks immediately and can start
+// its own work while the canceled child is being reaped. Such a check cannot
+// publish a measurement after preemption.
+func (g *calibrationGate) waitIdleFor(ctx context.Context, waitForDrain bool) (context.Context, func() bool) {
 	g.mu.Lock()
 	for ctx.Err() == nil {
 		if g.active == 0 && g.drained == nil {
 			run, cancel := context.WithCancel(ctx)
 			g.cancel, g.drained = cancel, make(chan struct{})
+			g.waitForDrain = waitForDrain
 			g.mu.Unlock()
 			return run, func() bool {
 				g.mu.Lock()

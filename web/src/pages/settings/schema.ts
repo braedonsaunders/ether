@@ -49,7 +49,9 @@ export const SERVER: FieldGroup[] = localized(() => [
         key: "startupAnimation",
         label: t("Startup animation"),
         kind: "bool",
-        help: t("Show the animated splash when opening the console."),
+        help: t(
+          "Show the animated splash when opening the console. Ether always skips it if your device is set to reduce motion.",
+        ),
       },
     ],
   },
@@ -71,7 +73,18 @@ export const SERVER: FieldGroup[] = localized(() => [
         key: "bindAddress",
         label: t("Listen address"),
         kind: "text",
-        help: t("0.0.0.0 listens on every network interface."),
+        help: t(
+          "0.0.0.0 means every network. This covers Ether’s main port and the Console port if you set one. Apps such as Jellyfin and Emby use their own ports.",
+        ),
+      },
+      {
+        key: "privatePort",
+        label: t("Cluster transcode port"),
+        kind: "number",
+        min: 0,
+        max: 65535,
+        step: 1,
+        help: t("Fixed port for cluster transcode offload. 0 picks a port automatically."),
       },
       {
         key: "machineIdentifier",
@@ -123,7 +136,7 @@ export const STREAM_LIMITS: FieldGroup[] = localized(() => [
         kind: "select",
         defaultValue: "auto",
         help: t(
-          "This setting applies to all playback apps. In Auto, an app can play straight from the source to save upload bandwidth or start sooner. Ether does not count this traffic in its bandwidth stats.",
+          "This setting applies to all playback apps. In Auto, an app can play straight from the source to save upload bandwidth or start sooner. Ether does not count this traffic in its bandwidth stats. TorBox files always play through Ether.",
         ),
         options: [
           { value: "relay", label: t("Relay through Ether") },
@@ -164,6 +177,7 @@ export const STREAM_LIMITS: FieldGroup[] = localized(() => [
 const ON_THIS_COMPUTER = new Set([
   "port",
   "bindAddress",
+  "privatePort",
   "machineIdentifier",
   "trustedProxyCIDRs",
   "homeNetworks",
@@ -197,23 +211,6 @@ export function clusterServerGroups(): FieldGroup[] {
     },
   ];
 }
-
-export const CLUSTER_WEIGHT: FieldGroup[] = localized(() => [
-  {
-    title: "",
-    fields: [
-      {
-        key: "clusterWeight",
-        label: t("Node weight"),
-        kind: "number",
-        min: 0,
-        max: 100,
-        step: 1,
-        help: t("Share of provider connections, relative to other nodes."),
-      },
-    ],
-  },
-]);
 
 export const PLEX: FieldGroup[] = localized(() => [
   {
@@ -688,8 +685,9 @@ export const TRANSCODE: FieldGroup[] = localized(() => {
           kind: "number",
           min: 0,
           step: 1,
+          automaticValue: -1,
           help: t(
-            "How many videos can be converted at once. Leave the default unless several people watch together and the computer struggles.",
+            "Choose how many videos Ether can convert at once. Automatic uses the hardware test.",
           ),
         },
         {
@@ -833,6 +831,22 @@ export const SUBSOURCE: FieldGroup[] = localized(() => [
   },
 ]);
 
+export const NAPISY24: FieldGroup[] = localized(() => [
+  {
+    title: "Napisy24",
+    description: t("Find Polish subtitles on Napisy24 by title."),
+    fields: [],
+  },
+]);
+
+export const NAPIPROJEKT: FieldGroup[] = localized(() => [
+  {
+    title: "NapiProjekt",
+    description: t("Find Polish subtitles on NapiProjekt that match the playing file exactly."),
+    fields: [],
+  },
+]);
+
 export const REMUXDB: FieldGroup[] = localized(() => [
   {
     title: "RemuxDB",
@@ -923,7 +937,8 @@ export const UPDATES: FieldGroup[] = localized(() => [
 
 export const CLUSTER_UPDATES: FieldGroup[] = localized(() => [
   {
-    title: t("Cluster updates"),
+    id: "rollingUpdates",
+    title: t("Rolling updates"),
     fields: [
       {
         key: "maxDrain",
@@ -931,6 +946,23 @@ export const CLUSTER_UPDATES: FieldGroup[] = localized(() => [
         kind: "duration",
         help: t(
           "Leave this blank to let each node wait up to 30 minutes for playback to finish before updating.",
+        ),
+      },
+    ],
+  },
+]);
+
+export const CLUSTER_DATABASE_UPDATES: FieldGroup[] = localized(() => [
+  {
+    id: "databaseMigrations",
+    title: t("Database migrations"),
+    fields: [
+      {
+        key: "deferMigrations",
+        label: t("Wait for older nodes before migrating"),
+        kind: "bool",
+        help: t(
+          "Hold database schema updates until every online node is running the same release. Useful during rolling updates.",
         ),
       },
     ],
@@ -966,30 +998,18 @@ export const SPIKE: FieldGroup[] = localized(() => [
     title: t("Test playback with a local file"),
     description: t("Play a local file in Plex to see if the problem is the app or the stream."),
     fields: [
-      { key: "enabled", label: t("Serve test files"), kind: "bool" },
       {
         key: "localFiles",
         label: t("Test files"),
         kind: "list",
         placeholder: "/path/to/movie.mkv",
-        help: t("Full paths to video files on this computer."),
+        help: t(
+          "Add full paths to video files on this computer. Restart Ether after changing the list.",
+        ),
       },
     ],
   },
 ]);
-
-export const QUALITY_SOURCES = [
-  "remux",
-  "bluray",
-  "webdl",
-  "webrip",
-  "hdtv",
-  "dvd",
-  "screener",
-  "cam",
-];
-export const QUALITY_CODECS = ["av1", "hevc", "h264", "vp9", "mpeg2"];
-export const QUALITY_AUDIO = ["truehd", "dtshd", "eac3", "ac3", "dts", "aac", "flac", "opus"];
 
 export const MARKERS: FieldGroup[] = localized(() => [
   {
@@ -1030,7 +1050,7 @@ export const DEBRID: FieldGroup[] = localized(() => [
         kind: "bytes",
         unit: "MiB",
         help: t(
-          "Requests start at 512 KiB for a fast first byte and grow up to this size; at most 64 MiB. At 0, requests are up to 8 MiB, except that on a host that is slow to start, read-ahead and a seek may ask for up to 64 MiB in one request.",
+          "Leave at 0 to let Ether choose. When playback is smooth, Ether can ask for 8, 16, 32, then 64 MiB at a time. Downloads and background work can use up to 128 MiB at a time. Ether spaces out TorBox requests to the same server. Set a value above 0, up to 64 MiB, to limit how much Ether asks for in each request.",
         ),
       },
       {
@@ -1233,6 +1253,12 @@ export const HOME_BROWSING: FieldGroup[] = localized(() => [
     id: "homeBrowsing",
     title: t("Home"),
     fields: [
+      {
+        key: "homeNetworkCollections",
+        label: t("Networks"),
+        kind: "list",
+        help: t("Enter network names in the order they should appear."),
+      },
       {
         key: "sessionIntent",
         label: t("Adapt Home to tonight's browsing"),

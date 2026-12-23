@@ -53,7 +53,7 @@ import {
   stripXtreamServerUrl,
   type XtreamCredentials,
 } from "./sourceOnboarding";
-import { sourceImportError } from "./sourceErrors";
+import { keptChannelsNote, sourceImportError } from "./sourceErrors";
 import { UnratedChannelRating } from "./UnratedChannelRating";
 import { SourceLimits } from "./SourceLimits";
 import { PlaybackModeField } from "./PlaybackModeField";
@@ -860,6 +860,16 @@ export function SourceEditor({
         </div>
       ) : null}
 
+      {source && keptChannelsNote(source) ? (
+        <div className="flex items-start gap-2 rounded-xl border border-warning/40 bg-warning/10 p-3 text-sm">
+          <AlertTriangle size={15} className="mt-0.5 shrink-0 text-warning" />
+          <div>
+            <p className="font-medium text-fg">{t("Some channels weren't updated")}</p>
+            <p className="text-fg-muted">{keptChannelsNote(source)}</p>
+          </div>
+        </div>
+      ) : null}
+
       {xtream && source?.account ? <ProviderAccountCard account={source.account} /> : null}
 
       {showTabs ? (
@@ -1538,7 +1548,7 @@ function PlaybackDomains({ sourceId }: { sourceId: string }) {
       label={t("Playback CDN domains")}
       htmlFor="src-playback-cdn"
       hint={t(
-        "For HTTPS playback on this source. Use domain names or *. for subdomains. Separate entries with commas.",
+        "For playback on this source, over HTTP or HTTPS. Use domain names or *. for subdomains. Separate entries with commas.",
       )}
     >
       <div className="flex items-center gap-2">

@@ -200,6 +200,8 @@ type exportLog struct {
 	RangeOffset   string `json:"rangeOffset,omitempty"`
 	RangeLength   string `json:"rangeLength,omitempty"`
 	FirstWriteMS  string `json:"firstWriteMs,omitempty"`
+
+	LiveStartup map[string]string `json:"liveStartup,omitempty"`
 }
 
 type logIdentity struct {
@@ -275,6 +277,9 @@ func projectLogs(records []LogRecord, q LogQuery, flags [3]bool, uses []secretUs
 			row.RangeLength = digitsOnly(attrFold(rec.Attrs, "length"))
 			row.FirstWriteMS = digitsOnly(attrFold(rec.Attrs, "first_write_ms"))
 		}
+		if timing := liveStartupMeasurements(rec); len(timing) > 0 {
+			row.LiveStartup = timing
+		}
 		if flags[0] {
 			if e := firstPresent(rec.Attrs, "err", "error", "reason"); e != "" {
 				row.Err = clipNetwork(e, 400, uses)
@@ -325,6 +330,38 @@ func projectLogs(records []LogRecord, q LogQuery, flags [3]bool, uses []secretUs
 		gaps = append(gaps, Gap{Collector: "logs", Status: "truncated", Detail: "The log extract was shortened to the line limit. No line was cut in the middle."})
 	}
 	return []byte(b.String()), ident, truncated, gaps
+}
+
+// Export only numeric measurements from correlated Live TV records. Decoder
+// stderr and source or client identifiers can contain credentials.
+func liveStartupMeasurements(rec LogRecord) map[string]string {
+	var durations, counts []string
+	switch rec.Message {
+	case "live playback path selected":
+		durations = []string{"source_open_elapsed", "probe_elapsed", "first_picture_elapsed"}
+	case "live broadcast playlist ready":
+		durations = []string{"elapsed", "segment_duration"}
+		counts = []string{"segment_count"}
+	case "live first media byte delivered":
+		durations = []string{"sinceTune", "requestElapsed"}
+	case "live first media response delivered":
+		durations = []string{"elapsed"}
+		counts = []string{"bytes"}
+	default:
+		return nil
+	}
+	measurements := make(map[string]string, len(durations)+len(counts))
+	for _, key := range durations {
+		if value, err := time.ParseDuration(attrFold(rec.Attrs, key)); err == nil && value >= 0 {
+			measurements[key] = value.String()
+		}
+	}
+	for _, key := range counts {
+		if value := digitsOnly(attrFold(rec.Attrs, key)); value != "" {
+			measurements[key] = value
+		}
+	}
+	return measurements
 }
 
 func serverLogSignal(message string) bool {
@@ -496,7 +533,7 @@ func logQuery(snap finishSnap) LogQuery {
 		Until:           snap.finished,
 		DeviceKey:       snap.deviceKey,
 		MaxLines:        maxLogLines,
-		IncludeWarnings: true,
+		IncludeWarnings: len(snap.clientJSON) == 0,
 		WarningFrom:     snap.started,
 	}
 	seenS := map[string]struct{}{}

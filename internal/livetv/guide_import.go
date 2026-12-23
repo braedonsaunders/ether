@@ -6,9 +6,11 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -58,73 +60,151 @@ func planProgrammes(ps []Programme) (programmePlan, error) {
 	return p, nil
 }
 
-// writeProgrammes applies the source's planned guide and retains omitted
-// ended programmes inside their archive windows. It streams stored rows
-// once and compares them with the incoming guide already encoded in memory.
-// Identical rows stay untouched. Deletions and upserts run in bounded batches.
+// guideImportWriter writes one batch in either the SQLite import transaction
+// or a short PostgreSQL transaction.
+type guideImportWriter func(func(*sql.Tx) error) error
+
+func inGuideImportTx(tx *sql.Tx) guideImportWriter {
+	return func(write func(*sql.Tx) error) error { return write(tx) }
+}
+
+func (s *Service) postgresGuideWriter(ctx context.Context, sourceID string) guideImportWriter {
+	return func(write func(*sql.Tx) error) error {
+		for {
+			if err := yieldGuideImport(ctx); err != nil {
+				return err
+			}
+			retry, err := s.postgresGuideBatch(ctx, sourceID, write)
+			if !retry {
+				return err
+			}
+		}
+	}
+}
+
+func yieldGuideImport(ctx context.Context) error {
+	timer := time.NewTimer(5 * time.Millisecond)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+func (s *Service) postgresGuideBatch(ctx context.Context, sourceID string, write func(*sql.Tx) error) (retry bool, err error) {
+	tx, err := s.o.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	if locked, err := tryImportChannelWriter(ctx, tx); err != nil || !locked {
+		return err == nil, err
+	}
+	if _, err := tx.ExecContext(ctx, `SET LOCAL lock_timeout = '250ms'`); err != nil {
+		return false, err
+	}
+	// Source deletion shares the channel writer lock. Stop cleanly if the
+	// source was removed between commits. The refresh lease excludes another
+	// import of the same source while these batches are in progress.
+	var exists bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM livetv_sources WHERE id=?)`, sourceID).Scan(&exists); err != nil {
+		return false, err
+	}
+	if !exists {
+		return false, core.ErrNotFound
+	}
+	if err := write(tx); err != nil {
+		var state interface{ SQLState() string }
+		if errors.As(err, &state) && (state.SQLState() == "55P03" || state.SQLState() == "40P01") {
+			return true, nil
+		}
+		return false, err
+	}
+	return false, tx.Commit()
+}
+
 func writeProgrammes(ctx context.Context, tx *sql.Tx, batch int, sourceID string, plan programmePlan, now time.Time, archiveSince map[string]int64, saved func(int)) (importWrites, error) {
+	return applyProgrammes(ctx, tx, inGuideImportTx(tx), batch, 0, sourceID, plan, now, archiveSince, saved)
+}
+
+// applyProgrammes compares exact stored bytes and retains omitted, ended
+// programmes inside their archive windows. PostgreSQL reads by primary-key
+// pages, releasing its connection between pages and before all writes.
+func applyProgrammes(ctx context.Context, read queryer, writeBatch guideImportWriter, batch, pageSize int, sourceID string, plan programmePlan, now time.Time, archiveSince map[string]int64, saved func(int)) (importWrites, error) {
 	var w importWrites
 	in, order := plan.in, plan.order
-	rows, err := tx.QueryContext(ctx, `SELECT channel_id, start_ms, end_ms, data, title_key FROM livetv_programmes WHERE source_id=?`, sourceID)
-	if err != nil {
-		return w, err
-	}
 	nowMS := now.UnixMilli()
 	var gone []programmeKey
-	var rekey []titleKeyRow // kept rows stored without a title key
-	for rows.Next() {
-		var k programmeKey
-		var end int64
-		var data []byte
-		var key sql.NullString
-		if err := rows.Scan(&k.channel, &k.start, &end, &data, &key); err != nil {
-			rows.Close()
+	var rekey []titleKeyRow
+	var after programmeKey
+	haveAfter := false
+	for {
+		q := `SELECT channel_id, start_ms, end_ms, data, title_key FROM livetv_programmes WHERE source_id=?`
+		args := []any{sourceID}
+		if pageSize > 0 {
+			if haveAfter {
+				q += ` AND (channel_id,start_ms) > (?,?)`
+				args = append(args, after.channel, after.start)
+			}
+			q += ` ORDER BY channel_id,start_ms LIMIT ?`
+			args = append(args, pageSize)
+		}
+		rows, err := read.QueryContext(ctx, q, args...)
+		if err != nil {
 			return w, err
 		}
-		// Byte-exact against json.Marshal(Programme) by design: a later change
-		// to Programme's encoding costs one full rewrite, never correctness.
-		cur, ok := in[k]
-		switch {
-		case !ok:
-			if since, archived := archiveSince[k.channel]; archived && end <= nowMS && end >= since {
-				w.ProgrammesKept++
-				if !key.Valid { // decode only a row stored without its key
-					if stored, readable := storedTitleKey(data); readable {
-						rekey = append(rekey, titleKeyRow{source: sourceID, channel: k.channel, start: k.start, key: stored})
-					}
-				}
-				continue
+		count := 0
+		for rows.Next() {
+			var k programmeKey
+			var end int64
+			var data []byte
+			var key sql.NullString
+			if err := rows.Scan(&k.channel, &k.start, &end, &data, &key); err != nil {
+				rows.Close()
+				return w, err
 			}
-			gone = append(gone, k)
-		case cur.end == end && bytes.Equal(cur.data, data) && key.String == cur.key:
-			cur.seen = true // identical: nothing to write
-			w.ProgrammesKept++
+			after, haveAfter = k, true
+			count++
+			cur, ok := in[k]
+			switch {
+			case !ok:
+				if since, archived := archiveSince[k.channel]; archived && end <= nowMS && end >= since {
+					w.ProgrammesKept++
+					if !key.Valid {
+						if stored, readable := storedTitleKey(data); readable {
+							rekey = append(rekey, titleKeyRow{source: sourceID, channel: k.channel, start: k.start, key: stored})
+						}
+					}
+					continue
+				}
+				gone = append(gone, k)
+			case cur.end == end && bytes.Equal(cur.data, data) && key.String == cur.key:
+				cur.seen = true
+				w.ProgrammesKept++
+			}
 		}
-	}
-	if err := rows.Close(); err != nil {
-		return w, err
-	}
-	if err := rows.Err(); err != nil {
-		return w, err
+		if err := rows.Close(); err != nil {
+			return w, err
+		}
+		if err := rows.Err(); err != nil {
+			return w, err
+		}
+		if pageSize == 0 || count < pageSize {
+			break
+		}
+		if err := yieldGuideImport(ctx); err != nil {
+			return w, err
+		}
 	}
 	// A kept row written without its key (a restore, or an older node during
 	// an upgrade) is keyed here; an incoming row whose stored key differs is
 	// rewritten below.
-	if err := updateTitleKeys(ctx, tx, rekey); err != nil {
-		return w, err
-	}
-	for start := 0; start < len(gone); start += batch {
-		end := min(start+batch, len(gone))
-		marks := make([]string, 0, end-start)
-		args := []any{sourceID}
-		for _, k := range gone[start:end] {
-			marks = append(marks, "(?,?)")
-			args = append(args, k.channel, k.start)
-		}
-		if _, err := tx.ExecContext(ctx, `DELETE FROM livetv_programmes WHERE source_id=? AND (channel_id,start_ms) IN (`+strings.Join(marks, ",")+`)`, args...); err != nil {
+	for keys := range slices.Chunk(rekey, batch) {
+		if err := writeBatch(func(tx *sql.Tx) error { return updateTitleKeys(ctx, tx, keys) }); err != nil {
 			return w, err
 		}
-		w.ProgrammesDeleted += end - start
 	}
 	var write []programmeKey
 	for _, k := range order {
@@ -141,8 +221,11 @@ func writeProgrammes(ctx context.Context, tx *sql.Tx, batch int, sourceID string
 			marks = append(marks, "(?,?,?,?,?,?)")
 			args = append(args, sourceID, k.channel, k.start, p.end, p.data, p.key)
 		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO livetv_programmes(source_id,channel_id,start_ms,end_ms,data,title_key) VALUES `+strings.Join(marks, ",")+`
-			ON CONFLICT(source_id,channel_id,start_ms) DO UPDATE SET end_ms=excluded.end_ms, data=excluded.data, title_key=excluded.title_key`, args...); err != nil {
+		if err := writeBatch(func(tx *sql.Tx) error {
+			_, err := tx.ExecContext(ctx, `INSERT INTO livetv_programmes(source_id,channel_id,start_ms,end_ms,data,title_key) VALUES `+strings.Join(marks, ",")+`
+			ON CONFLICT(source_id,channel_id,start_ms) DO UPDATE SET end_ms=excluded.end_ms, data=excluded.data, title_key=excluded.title_key`, args...)
+			return err
+		}); err != nil {
 			return w, err
 		}
 		w.ProgrammesWritten += end - start
@@ -150,6 +233,25 @@ func writeProgrammes(ctx context.Context, tx *sql.Tx, batch int, sourceID string
 			saved(w.ProgrammesKept + w.ProgrammesWritten)
 		}
 	}
+	// Publish replacements before removing omitted airings so an
+	// interrupted PostgreSQL import retains the old coverage where possible.
+	for start := 0; start < len(gone); start += batch {
+		end := min(start+batch, len(gone))
+		marks := make([]string, 0, end-start)
+		args := []any{sourceID}
+		for _, k := range gone[start:end] {
+			marks = append(marks, "(?,?)")
+			args = append(args, k.channel, k.start)
+		}
+		if err := writeBatch(func(tx *sql.Tx) error {
+			_, err := tx.ExecContext(ctx, `DELETE FROM livetv_programmes WHERE source_id=? AND (channel_id,start_ms) IN (`+strings.Join(marks, ",")+`)`, args...)
+			return err
+		}); err != nil {
+			return w, err
+		}
+		w.ProgrammesDeleted += end - start
+	}
+
 	return w, nil
 }
 
@@ -231,33 +333,13 @@ type guideChannelRow struct{ name, logo, names string }
 // writeGuideChannels makes the source's guide channel rows match g: named
 // guide channels, plus programme-only channel IDs (named after themselves).
 // Unchanged rows stay untouched.
-func writeGuideChannels(ctx context.Context, tx *sql.Tx, sourceID string, g XMLGuide) (importWrites, error) {
+func writeGuideChannels(ctx context.Context, read queryer, writeBatch guideImportWriter, batch int, sourceID string, g XMLGuide) (importWrites, error) {
 	var w importWrites
-	want := map[string]guideChannelRow{}
-	for id, c := range g.Channels {
-		if id == "" {
-			continue
-		}
-		names := g.Names[id]
-		if names == nil {
-			names = []string{}
-		}
-		b, err := json.Marshal(names)
-		if err != nil {
-			return w, err
-		}
-		name := strings.TrimSpace(c.Name)
-		if name == "" {
-			name = id
-		}
-		want[id] = guideChannelRow{name, c.Logo, string(b)}
+	want, err := planGuideChannels(g)
+	if err != nil {
+		return w, err
 	}
-	for _, p := range g.Programmes {
-		if _, ok := want[p.ChannelID]; !ok && p.ChannelID != "" {
-			want[p.ChannelID] = guideChannelRow{p.ChannelID, "", "[]"}
-		}
-	}
-	rows, err := tx.QueryContext(ctx, `SELECT guide_id, name, logo, names FROM livetv_guide_channels WHERE source_id=?`, sourceID)
+	rows, err := read.QueryContext(ctx, `SELECT guide_id, name, logo, names FROM livetv_guide_channels WHERE source_id=?`, sourceID)
 	if err != nil {
 		return w, err
 	}
@@ -282,23 +364,72 @@ func writeGuideChannels(ctx context.Context, tx *sql.Tx, sourceID string, g XMLG
 	if err := rows.Err(); err != nil {
 		return w, err
 	}
-	for _, id := range gone {
-		if _, err := tx.ExecContext(ctx, `DELETE FROM livetv_guide_channels WHERE source_id=? AND guide_id=?`, sourceID, id); err != nil {
+	var changed []string
+	for id := range want {
+		if !same[id] {
+			changed = append(changed, id)
+		}
+	}
+	for ids := range slices.Chunk(changed, batch) {
+		args := make([]any, 0, len(ids)*5)
+		for _, id := range ids {
+			r := want[id]
+			args = append(args, sourceID, id, r.name, r.logo, r.names)
+		}
+		marks := strings.TrimSuffix(strings.Repeat("(?,?,?,?,?),", len(ids)), ",")
+		if err := writeBatch(func(tx *sql.Tx) error {
+			_, err := tx.ExecContext(ctx, `INSERT INTO livetv_guide_channels(source_id,guide_id,name,logo,names) VALUES `+marks+`
+				ON CONFLICT(source_id,guide_id) DO UPDATE SET name=excluded.name, logo=excluded.logo, names=excluded.names`, args...)
+			return err
+		}); err != nil {
 			return w, err
 		}
-		w.GuideChannelsDeleted++
+		w.GuideChannelsWritten += len(ids)
 	}
-	for id, r := range want {
-		if same[id] {
+	for ids := range slices.Chunk(gone, batch) {
+		args := []any{sourceID}
+		for _, id := range ids {
+			args = append(args, id)
+		}
+		marks := strings.TrimSuffix(strings.Repeat("?,", len(ids)), ",")
+		if err := writeBatch(func(tx *sql.Tx) error {
+			_, err := tx.ExecContext(ctx, `DELETE FROM livetv_guide_channels WHERE source_id=? AND guide_id IN (`+marks+`)`, args...)
+			return err
+		}); err != nil {
+			return w, err
+		}
+		w.GuideChannelsDeleted += len(ids)
+	}
+
+	return w, nil
+}
+
+func planGuideChannels(g XMLGuide) (map[string]guideChannelRow, error) {
+	want := map[string]guideChannelRow{}
+	for id, c := range g.Channels {
+		if id == "" {
 			continue
 		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO livetv_guide_channels(source_id,guide_id,name,logo,names) VALUES(?,?,?,?,?)
-			ON CONFLICT(source_id,guide_id) DO UPDATE SET name=excluded.name, logo=excluded.logo, names=excluded.names`, sourceID, id, r.name, r.logo, r.names); err != nil {
-			return w, err
+		names := g.Names[id]
+		if names == nil {
+			names = []string{}
 		}
-		w.GuideChannelsWritten++
+		b, err := json.Marshal(names)
+		if err != nil {
+			return nil, err
+		}
+		name := strings.TrimSpace(c.Name)
+		if name == "" {
+			name = id
+		}
+		want[id] = guideChannelRow{name, c.Logo, string(b)}
 	}
-	return w, nil
+	for _, p := range g.Programmes {
+		if _, ok := want[p.ChannelID]; !ok && p.ChannelID != "" {
+			want[p.ChannelID] = guideChannelRow{p.ChannelID, "", "[]"}
+		}
+	}
+	return want, nil
 }
 
 func init() {
@@ -313,6 +444,14 @@ func init() {
 // cleared, and it reports whether it was; every import records its time in
 // livetv_source_refresh. Callers hold lockSourceEdits for the source.
 func (s *Service) writeImportedSource(ctx context.Context, tx *sql.Tx, src *Source) (bool, error) {
+	written, err := s.writeImportedSourceConfig(ctx, tx, src)
+	if err != nil {
+		return false, err
+	}
+	return written, stampImportedSource(ctx, tx, *src)
+}
+
+func (s *Service) writeImportedSourceConfig(ctx context.Context, tx *sql.Tx, src *Source) (bool, error) {
 	var raw []byte
 	err := tx.QueryRowContext(ctx, `SELECT data FROM livetv_sources WHERE id=?`, src.ID).Scan(&raw)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
@@ -353,8 +492,12 @@ func (s *Service) writeImportedSource(ctx context.Context, tx *sql.Tx, src *Sour
 			}
 		}
 	}
-	_, err = tx.ExecContext(ctx, `INSERT INTO livetv_source_refresh(id,updated_ms) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET updated_ms=excluded.updated_ms`, src.ID, src.UpdatedAt.UnixMilli())
-	return write, err
+	return write, nil
+}
+
+func stampImportedSource(ctx context.Context, tx *sql.Tx, src Source) error {
+	_, err := tx.ExecContext(ctx, `INSERT INTO livetv_source_refresh(id,updated_ms) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET updated_ms=excluded.updated_ms`, src.ID, src.UpdatedAt.UnixMilli())
+	return err
 }
 
 // sameStoredSource compares what a source row holds apart from its refresh
@@ -396,4 +539,119 @@ func (s *Service) overlayRefreshStamps(ctx context.Context, srcs []Source) error
 		}
 	}
 	return nil
+}
+
+// finishImportedGuide plans against the newly committed guide without
+// holding a writer. If another lineup edit wins the race, plan again from
+// that revision instead of writing stale channel or owner settings.
+func (s *Service) finishImportedGuide(ctx context.Context, write guideImportWriter, src Source, stored []Channel, batch int, guideChanged, stamp bool) (bool, []string, error) {
+	for {
+		var generation int64
+		if err := s.o.DB.QueryRowContext(ctx, `SELECT generation FROM livetv_channel_epoch WHERE id=1`).Scan(&generation); err != nil {
+			return false, nil, err
+		}
+		rows, err := s.o.DB.QueryContext(ctx, `SELECT id,data FROM livetv_channels WHERE `+store.JSONText(store.DialectOf(s.o.DB), "data", "kind")+`='iptv' ORDER BY id`)
+		if err != nil {
+			return false, nil, err
+		}
+		all, err := decodeChannelRows(rows)
+		if err != nil {
+			return false, nil, err
+		}
+		sortChannels(all)
+		updates, invalidated, err := s.planAutoBackups(ctx, s.o.DB, all)
+		if err != nil {
+			return false, nil, err
+		}
+		if len(updates) == 0 && !guideChanged && !stamp {
+			return false, nil, nil
+		}
+		var current int64
+		err = write(func(tx *sql.Tx) error {
+			if err := tx.QueryRowContext(ctx, `SELECT generation FROM livetv_channel_epoch WHERE id=1`).Scan(&current); err != nil || current != generation {
+				return err
+			}
+			if err := writeAutoBackupUpdates(ctx, tx, batch, updates); err != nil {
+				return err
+			}
+			if guideChanged || len(updates) > 0 {
+				if err := bumpImportedGuideEpoch(ctx, tx); err != nil {
+					return err
+				}
+			}
+			if stamp {
+				return stampImportedSource(ctx, tx, src)
+			}
+			return nil
+		})
+		if err != nil {
+			return false, nil, err
+		}
+		if current == generation {
+			applyAutoBackupUpdates(stored, updates)
+			return len(updates) > 0, invalidated, nil
+		}
+	}
+}
+
+func (s *Service) publishPartialGuideImport(ctx context.Context, sourceID string) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+	defer cancel()
+	err := s.postgresGuideWriter(ctx, sourceID)(func(tx *sql.Tx) error {
+		return bumpImportedGuideEpoch(ctx, tx)
+	})
+	if err != nil && !errors.Is(err, core.ErrNotFound) {
+		s.logger().Warn("Could not refresh the Live TV guide after an interrupted import", "source", sourceID, "error", err)
+	}
+}
+
+func bumpImportedGuideEpoch(ctx context.Context, tx *sql.Tx) error {
+	_, err := tx.ExecContext(ctx, `UPDATE livetv_channel_epoch SET generation=generation+1 WHERE id=1`)
+	return err
+}
+
+// beginImportLineup checks the snapshot under the channel writer lock. On
+// PostgreSQL a busy writer or a stale snapshot is retried after releasing
+// the connection, so decoding a fresh lineup never holds the writer.
+func (s *Service) beginImportLineup(ctx context.Context, d store.Dialect, sourceID string, snapshot *importSnapshot) (*sql.Tx, *importSnapshot, error) {
+	for {
+		tx, err := s.o.DB.BeginTx(ctx, nil)
+		if err != nil {
+			return nil, nil, err
+		}
+		if d != store.Postgres {
+			return tx, snapshot, nil
+		}
+		locked, err := tryImportChannelWriter(ctx, tx)
+		if err != nil {
+			tx.Rollback()
+			return nil, nil, err
+		}
+		if locked {
+			var generation int64
+			err := tx.QueryRowContext(ctx, `SELECT generation FROM livetv_channel_epoch WHERE id=1`).Scan(&generation)
+			if err == nil && generation == snapshot.gen {
+				return tx, snapshot, nil
+			}
+			tx.Rollback()
+			if err != nil {
+				return nil, nil, err
+			}
+			snapshot, err = readImportSnapshot(ctx, s.o.DB, sourceID)
+			if err != nil {
+				return nil, nil, err
+			}
+		} else {
+			tx.Rollback()
+		}
+		if err := yieldGuideImport(ctx); err != nil {
+			return nil, nil, err
+		}
+	}
+}
+
+func tryImportChannelWriter(ctx context.Context, tx *sql.Tx) (bool, error) {
+	var locked bool
+	err := tx.QueryRowContext(ctx, `SELECT pg_try_advisory_xact_lock(CAST(? AS BIGINT))`, store.LockHash(channelWriterLockKey)).Scan(&locked)
+	return locked, err
 }

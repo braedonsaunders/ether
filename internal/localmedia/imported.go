@@ -86,7 +86,7 @@ func (s *Service) ApplyImportedMatches(ctx context.Context, rootID int64) (int, 
 		// both SQLite and PostgreSQL count Unicode characters in substr()
 		// and length(), so non-ASCII folder names match accurately.
 		rows, err := s.db.QueryContext(ctx, `SELECT id FROM local_files
-			WHERE root_id=? AND manual=0 AND missing_since=0 AND kind IN (?,?,?)
+			WHERE root_id=? AND manual=0 AND match_source NOT IN ('owner','manual') AND missing_since=0 AND kind IN (?,?,?)
 			AND (relpath=? OR substr(relpath,1,length(?))=?) ORDER BY relpath`,
 			rootID, int(KindVideo), int(KindDisc), int(KindStrm), m.Dir, prefix, prefix)
 		if err != nil {
@@ -139,7 +139,7 @@ func (s *Service) applyImportedMatch(ctx context.Context, m ImportedMatch, fileI
 		}
 		manual.Season, manual.Episodes = season, episodes
 	}
-	if err := s.ResolveNeedsLook(ctx, fileID, manual); err != nil {
+	if err := s.resolveNeedsLook(ctx, fileID, manual, true); err != nil {
 		return false, err
 	}
 	return true, nil
@@ -182,6 +182,12 @@ func (s *Service) reviewImportedEpisode(ctx context.Context, f File) error {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+	if err := s.fenceScan(ctx, tx, f.RootID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE local_files SET updated_at=updated_at WHERE id=?`, f.ID); err != nil {
+		return err
+	}
 	current, found, err := s.getFileByIDTx(ctx, tx, f.ID)
 	if err != nil || !found {
 		return err

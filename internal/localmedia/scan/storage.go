@@ -3,6 +3,7 @@ package scan
 import (
 	"crypto/sha256"
 	"fmt"
+	"os"
 	"strings"
 )
 
@@ -12,6 +13,16 @@ type storage struct {
 	id       string
 	network  bool
 	volatile bool
+}
+
+// DeferMediaProbe reports whether the mounted root should probe media on use.
+func DeferMediaProbe(path string) (bool, error) {
+	dir, err := os.Open(path)
+	if err != nil {
+		return false, err
+	}
+	defer dir.Close()
+	return storageFor(dir).volatile, nil
 }
 
 // Only persist the digest. SMB mount sources can include account names.
