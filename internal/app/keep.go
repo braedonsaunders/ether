@@ -462,6 +462,10 @@ func (a *App) keptService() *keep.Service {
 	s.KnownProfile = func(name string) bool {
 		return slices.ContainsFunc(a.cfg.Read().Quality.Profiles, func(p core.QualityProfile) bool { return p.Name == name })
 	}
+	s.Person = func(ctx context.Context, id int64) (string, error) {
+		name, _, err := a.viewerName(ctx, id)
+		return name, err
+	}
 	if a.vault != nil {
 		s.PackEpisodes = match.PackEpisodes(a.vault)
 	}

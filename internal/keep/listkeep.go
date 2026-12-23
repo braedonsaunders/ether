@@ -1,6 +1,7 @@
 package keep
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -509,6 +510,127 @@ func (s Service) Lists(ctx context.Context, p Principal) (out []List, err error)
 		return nil
 	})
 	return slices.DeleteFunc(out, func(l List) bool { return s.sees(ctx, p, l.Source) != nil }), err
+}
+
+// ListSource is what a source is now, for the page of a collection or of a viewer.
+type ListSource struct {
+	Source, Name string
+	Titles       int
+	NeverRead    bool    // some of it was never read: only all of it can be chosen
+	Why          ListWhy // it cannot be kept now; empty if it can
+	List         *List   // nil if it was never switched on
+}
+
+// SourceNow is what a source is now. ErrListSource if it is written in no known way.
+func (s Service) SourceNow(ctx context.Context, p Principal, source string) (ListSource, error) {
+	if !p.allows("sources.view") {
+		return ListSource{}, ErrForbidden
+	}
+	if err := s.sees(ctx, p, source); err != nil {
+		return ListSource{}, err
+	}
+	if s.ReadSource == nil {
+		return ListSource{}, ErrListUnread
+	}
+	out := ListSource{Source: source}
+	l, err := s.Store.ListAt(ctx, source)
+	if err == nil {
+		out.List, out.Name = &l, l.Name
+		err = s.Store.countTitles(ctx, map[int64]*List{l.ID: &l}, ` WHERE list_id=?`, l.ID)
+	}
+	if err != nil && !errors.Is(err, ErrNotFound) {
+		return ListSource{}, err
+	}
+	in, err := s.ReadSource(ctx, source)
+	out.Name = cmp.Or(in.Name, out.Name)
+	var unread *UnreadError
+	switch {
+	case err == nil:
+		out.Titles, out.NeverRead = len(distinct(in.Titles)), in.Stamp.unread()
+	case errors.Is(err, ErrListSource):
+		return ListSource{}, err
+	case errors.Is(err, ErrListGone):
+		out.Why = ListGone
+	case errors.As(err, &unread):
+		out.Why = unread.Why
+	case errors.Is(err, ErrListUnread):
+		out.Why = ListNotRead
+	default:
+		return ListSource{}, err
+	}
+	return out, nil
+}
+
+// ListTitles are up to n titles of a list in one state, after a key and in the order of
+// their keys, which does not change with the list. ErrNotFound for a list that p may not
+// see.
+func (s Service) ListTitles(ctx context.Context, p Principal, id int64, state ListState, after core.RatingKey, n int) (out []core.RatingKey, err error) {
+	if !p.allows("sources.view") {
+		return nil, ErrForbidden
+	}
+	if _, err := s.seen(ctx, p, id); err != nil {
+		return nil, err
+	}
+	err = s.Store.each(ctx, `SELECT title_key FROM keep_list_titles WHERE list_id=? AND state=? AND title_key>? ORDER BY title_key`+limit(n), func(rows *sql.Rows) error {
+		var key core.RatingKey
+		err := rows.Scan(&key)
+		out = append(out, key)
+		return err
+	}, id, state, after)
+	return out, err
+}
+
+// AllowAgain takes back that a title was stopped, for one list. The person asks for the
+// title, so the list has it as one that was said yes to: the next reading, which comes
+// at once, says whether it counts. A list that is off forgets it. ErrNotFound if the
+// title is not stopped for the list.
+func (s Service) AllowAgain(ctx context.Context, p Principal, id int64, key core.RatingKey) error {
+	if !p.allows("sources.manage") {
+		return ErrForbidden
+	}
+	return s.changeList(ctx, p, id, func(st *Store, l List) error {
+		change, args := `DELETE FROM keep_list_titles`, []any{}
+		if l.On {
+			change, args = `UPDATE keep_list_titles SET state=?,after_at=0,missed_at=0,missed=0`, []any{ListBeyond}
+		}
+		n, err := changedRows(st.db.ExecContext(ctx, change+` WHERE list_id=? AND title_key=? AND state=?`, append(args, id, key, ListStopped)...))
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return ErrNotFound
+		}
+		if !l.On {
+			return nil
+		}
+		at, err := st.DatabaseTime(ctx)
+		if err != nil {
+			return err
+		}
+		return changed(st.db.ExecContext(ctx, `UPDATE keep_lists SET look_at=? WHERE id=?`, ms(at), id))
+	})
+}
+
+// ListsAsk is how many lists that p may see have titles that wait for a yes.
+func (s Service) ListsAsk(ctx context.Context, p Principal) (n int, err error) {
+	if err := s.Store.listsReady(ctx); errors.Is(err, ErrPending) {
+		return 0, nil
+	} else if err != nil {
+		return 0, err
+	}
+	var sources []string
+	err = s.Store.each(ctx, `SELECT source FROM keep_lists l WHERE EXISTS(SELECT 1 FROM keep_list_titles t WHERE t.list_id=l.id AND t.state='asking')`, func(rows *sql.Rows) error {
+		var source string
+		err := rows.Scan(&source)
+		sources = append(sources, source)
+		return err
+	})
+	for _, source := range sources {
+		if s.sees(ctx, p, source) == nil {
+			n++
+		}
+	}
+	return n, err
 }
 
 // changeLists runs a person's change of lists in one transaction, tells of it

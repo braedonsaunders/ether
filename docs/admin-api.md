@@ -223,7 +223,8 @@ returned. The episodes that only a kept show keeps are one entry there, the
 show's: its `kind` is `show`, `warnings` says how many of them need the owner,
 and `titles` has one of them with its `title`, `season` and `episode`. This
 older list has no other shows. The list also has `attention`, true when such a title needs the
-owner or an account is frozen. While an upgrade is
+owner, an account is frozen or a kept list asks, and `attentionLists`, how many lists
+ask. The paged list has `attentionLists` too. While an upgrade is
 still building that view, `attention` is left out and `attentionPending` is
 true; the rest of the list is unchanged and `attention=1` answers HTTP 503
 with code `keep_upgrading`. Until the upgrade has built the index the list
@@ -963,7 +964,8 @@ bound title keeps its release and gets no job.
 A viewer's watchlist or a collection can keep what is on it. Its `source` is
 `watchlist:` with the viewer's ID or `collection:` with the collection's. A
 collection has to be made of lists (Trakt, MDBList, Letterboxd, AniList, StevenLu,
-TMDB lists) or of titles picked by hand, and show everybody the same titles.
+TMDB lists) or of titles picked by hand, and show everybody the same titles. Of a
+watchlist, titles that are known only from an RSS feed are not kept.
 Reading needs Sources view, everything else Sources manage; the errors have the
 form of those above. While Keep is off a list can be read, previewed, switched off
 and have its titles let go; the rest answers HTTP 409 with code `keep_off`.
@@ -972,6 +974,9 @@ and have its titles let go; the rest answers HTTP 409 with code `keep_off`.
 | --- | --- |
 | `GET /ether/api/kept-lists` | The lists that are or were switched on, and what is missing before one can be |
 | `POST /ether/api/kept-lists/preview` | Tells what a choice would begin; changes nothing |
+| `GET /ether/api/kept-lists?source=collection:42` | The same for one source, and whether it can be kept |
+| `GET /ether/api/kept-lists/{id}/titles?state=asking` | The titles of a list in one state |
+| `DELETE /ether/api/kept-lists/{id}/stopped/{key}` | Takes back that a title was stopped, for this list |
 | `PUT /ether/api/kept-lists` | Switches a list on, or changes what was chosen for it |
 | `DELETE /ether/api/kept-lists/{id}` | Switches it off. What has a copy stays |
 | `POST /ether/api/kept-lists/{id}/answer` | Answers for the titles of a list that grew suddenly |
@@ -1002,25 +1007,107 @@ first 300. `days` is how long the searches for the seasons take at the least; wh
 bring of one is taken without waiting for its search. Nothing is searched for here,
 so nothing tells what will be found.
 
-The list has for each `id`, `source`, `on`, `first`, `now`, `shows`, `revision`,
-`gathering` (until all of the list was read once: a collection whose titles are still
-being matched, or an account that was never read. With `now`, what comes until then was
-there before) and `has`, how many titles it had when it was last read anew, and
-`titles`, how many are in which state: `waiting`, `kept`, `asking` (for an answer),
-`beyond` (not among the first ones, or missing just now), `before` (there before
-"from now on"), `leaving`, `left` (wanted no more, but with a copy) and `stopped`.
-`trouble` is `unread`, `old` (one of its accounts or lists was not read anew for 14 days), `never-read` (one of its accounts or lists was never read, or
-not to its end) or `no-profile`; `now` and `first` cannot be chosen meanwhile. `missing` has `servers`, `monitor` (feeds are not watched), `feed` (no
-source gives one) and `accounts` (none takes an add).
+`GET /ether/api/kept-lists` answers
+
+```json
+{
+  "ready": false,
+  "missing": ["feed"],
+  "lists": [{
+    "id": 4, "source": "collection:42", "name": "Westerns", "on": true,
+    "first": 0, "now": true, "shows": {"seasons": "all", "future": true, "specials": false},
+    "revision": 7, "has": 350,
+    "titles": {"kept": 214, "waiting": 36, "asking": 30},
+    "readAt": "2026-12-23T10:00:00Z", "newAt": "2026-12-23T06:00:00Z",
+    "by": {"id": 1, "name": "Alex"},
+    "gathering": true, "trouble": "old"
+  }]
+}
+```
+
+`missing` has `keep` (Keep is off: a list that is on keeps nothing more either), `servers`,
+`monitor` (feeds are not watched), `feed` (no source gives one) and `accounts` (none takes
+an add); `ready` is true without any. Of a list:
+
+- `name` is that of the collection or the viewer when the list was last read, also once
+  that is gone. It is left out if it is not known.
+- `has` is how many titles the list had when it was last read anew, and `titles` how
+  many are in which state, without those of none: `waiting`, `kept`, `asking` (for an
+  answer), `beyond` (not among the first ones, or missing just now), `before` (there
+  before "from now on"), `leaving`, `left` (wanted no more, but with a copy) and
+  `stopped`.
+- `readAt` is when it was last read, and `newAt` when all its accounts and lists had
+  last been read anew by then. Each is left out if that never was.
+- `by` is who switched it on; `name` is left out for one who is gone.
+- `gathering` is there, and true, until all of the list was read once: a collection whose
+  titles are still being matched, or an account that was never read. With `now`, what comes
+  until then was there before.
+- `trouble` is there only with one: `unread` (it could not be read), `old` (one of its
+  accounts or lists was not read anew for 14 days, see `newAt`), `never-read` (one of
+  them was never read, or not to its end; `now` and `first` cannot be chosen meanwhile) or
+  `no-profile` (there is no profile to keep its titles with). For `unread`, `readAt` is
+  when it could be read last, and for `old`, `newAt` is since when nothing new came.
+
+With `source` the same answer has only that list, or none if it was never switched on,
+and says what the source is now:
+
+```json
+{
+  "ready": true, "missing": [], "lists": [],
+  "source": {"source": "collection:42", "name": "Westerns", "titles": 350, "keepable": true}
+}
+```
+
+`neverRead` is there, and true, while some of the list was never read, as after the first build
+of a collection whose titles are still being matched. `titles` is what is known by then, the
+rest is kept too once it is read, and `now` and `first` cannot be chosen. With `"keepable":false`
+there is `why` and no `titles`. A list that is on stays on meanwhile, except when its
+source is `gone`:
+
+| `why` | Meaning |
+| --- | --- |
+| `not-built` | The collection has to be built first, also after an edit |
+| `private` | It is a viewer's own collection |
+| `other-sources` | It has a chart, the catalogue or an add-on among its sources, or none |
+| `per-viewer` | It is not the same for each viewer: by taste, or by what they watched |
+| `changing` | It changes by itself: rotating, random or titles that are not out yet |
+| `watchlists-off` | Watchlists are switched off |
+| `gone` | There is no such collection or viewer |
+| `unread` | It could not be read now, for another reason |
+
+The answer is HTTP 200 for each of these. A `source` that is written in another way is
+400, and another viewer's watchlist without the permission to see it 403.
+
+`GET /ether/api/kept-lists/{id}/titles` takes `state` (`kept`, `asking`, `waiting`, `left`,
+`before` or `stopped`), `limit` (1 to 100, 50 without) and `after`, and answers
+
+```json
+{
+  "titles": [{"key": "1000000000000603", "kind": "movie", "title": "The Signal", "year": 1999}],
+  "next": "1000000000000603"
+}
+```
+
+in the order of the keys, so that what stays in the state is not skipped while the list
+changes; what comes into it before the cursor meanwhile is there the next time the
+titles are read from the start. `kind` is
+`movie` or `show`; `title` and `year` are left out for one the catalogue does not know.
+`next` is there when another page may follow; pass it back as `after`.
+
+`DELETE /ether/api/kept-lists/{id}/stopped/{key}` has no body and answers
+`{"allowed":true}`. Other lists that the title was stopped for are not changed. The list
+then takes the title as one that was added to it; a list that is off begins nothing.
 
 An answer is `{"revision":7,"yes":true}` with the `revision` that was shown.
 
 | Status | Code | When |
 | --- | --- | --- |
 | 409 | `lists_not_ready` | Something is `missing` |
-| 409 | `list_unread` | The source is no such list, or its collection has to be built first |
+| 409 | `list_not_built` | The collection has to be built first, also after an edit |
+| 409 | `list_unread` | The source is no such list, or cannot be read now (`why`, with `?source=`) |
 | 409 | `list_changed` | The list grew suddenly since the preview |
 | 409 | `never_read` | `now` or `first` while some of the list was never read |
+| 404 | `not_found` | There is no such list, or the title is not stopped for it |
 | 409 | `changed` | The list is another since `revision`, or there is one and none was sent |
 
 ## Manage viewers

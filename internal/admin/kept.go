@@ -35,7 +35,10 @@ var keptErrors = []struct {
 	status     int
 	code, text string
 }{
-	{[]error{keep.ErrListUnread}, http.StatusConflict, "list_unread", "This list cannot be read now. A collection has to be built first, and has to be made of lists or of titles picked by hand."},
+	{[]error{keep.ErrListSource}, http.StatusBadRequest, "invalid_request", "Invalid title or parameters."},
+	{[]error{keep.ErrListNotBuilt}, http.StatusConflict, "list_not_built", "This collection has to be built first."},
+	{[]error{errListStopped}, http.StatusNotFound, "not_found", "This title is not stopped for this list."},
+	{[]error{keep.ErrListUnread}, http.StatusConflict, "list_unread", "This list cannot be read now. A collection has to be made of lists or of titles picked by hand."},
 	{[]error{errKeptInput, keep.ErrListQuery}, http.StatusBadRequest, "invalid_request", "Invalid title or parameters."},
 	{[]error{errKeptKind}, http.StatusBadRequest, "kind_not_supported", "This is not possible for this kind of title."},
 	{[]error{errKeptOff}, http.StatusConflict, "keep_off", "Keep is switched off on this server."},
@@ -391,6 +394,13 @@ func (h *Handler) keptRead(r *http.Request, p keep.Principal) (any, error) {
 	} else {
 		out["attention"] = jobs || frozen
 	}
+	asks, err := s.ListsAsk(ctx, p)
+	if err != nil {
+		return nil, err
+	}
+	if out["attentionLists"] = asks; asks > 0 && out["attention"] != nil {
+		out["attention"] = true
+	}
 	return out, nil
 }
 
@@ -416,6 +426,11 @@ func (h *Handler) keptList(r *http.Request, p keep.Principal, limit int, details
 	for s := keep.StatusProblem; s <= keep.StatusReady; s++ {
 		counts[s.String()] = list.Statuses[s]
 	}
+	asks, err := h.deps.Kept.ListsAsk(r.Context(), p)
+	if err != nil {
+		return nil, err
+	}
+	out["attentionLists"] = asks
 	accounts, frozen := h.keptAccounts(), []any{}
 	for _, a := range list.Frozen {
 		account := map[string]any{"service": accounts[a.ProviderID][1], "missing": a.Missing, "failed": a.Failed}

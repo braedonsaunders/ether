@@ -1,6 +1,7 @@
 package keep
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -36,7 +37,8 @@ func init() {
 	// a show it keeps; most how many of its first titles count, 0 for all;
 	// now_on that only those count that are added from now on.
 	// stamp is that of its last new reading (ListStamp), stamped_at when that was and
-	// had how many titles it had then; settled_at when its beginning was over (List.SettledAt), 0 until then.
+	// had how many titles it had then; read_at when it was last read, new or not, and
+	// name what a person called it by then; settled_at when its beginning was over (List.SettledAt), 0 until then.
 	// revision is the version of the list: a person's choice raises it, and so do
 	// titles that begin to wait for a yes. Nothing that began at another one is
 	// written. asked is the one at which they began to wait while none did, so that
@@ -63,6 +65,8 @@ CREATE TABLE keep_lists(
  stamped_at BIGINT NOT NULL DEFAULT 0,
  settled_at BIGINT NOT NULL DEFAULT 0,
  had INTEGER NOT NULL DEFAULT 0,
+ name TEXT NOT NULL DEFAULT '',
+ read_at BIGINT NOT NULL DEFAULT 0,
  look_at BIGINT,
  rest_until BIGINT NOT NULL DEFAULT 0,
  trouble TEXT NOT NULL DEFAULT '',
@@ -119,22 +123,26 @@ type List struct {
 	// beginning, and was only not told yet. Where nothing is gathered, its first reading
 	// is that (ListReading.Settled).
 	SettledAt time.Time
-	Had       int // how many titles it had at its last new reading
-	Trouble   ListTrouble
-	Revision  int64
-	CreatedAt time.Time
+	// Name is what a person calls the collection or the viewer, as of ReadAt: also of
+	// one that is gone. NewAt is when all its sources had last been read anew.
+	Name          string
+	ReadAt, NewAt time.Time
+	Had           int // how many titles it had at its last new reading
+	Trouble       ListTrouble
+	Revision      int64
+	CreatedAt     time.Time
 	// Titles counts its titles by what became of them.
 	Titles map[ListState]int
 
 	lookAt int64     // when it was to be read, as it was stored
 	stamp  ListStamp // of its last new reading; none since it was switched on: empty
-	newAt  time.Time // when that was
 }
 
 // ListReading is what a list has: its films and shows in its order. Nobody has to
 // know whether that is all: what it has counts at once, and what it does not have only
 // after several new ones (missing).
 type ListReading struct {
+	Name   string // of the collection or the viewer
 	Titles []core.RatingKey
 	Stamp  ListStamp
 	// Settled: nothing of this list is still being gathered, so that the reading a
@@ -146,13 +154,13 @@ type ListReading struct {
 	Here bool
 }
 
-const listColumns = `id,source,enabled,by_id,policy,most,now_on,stamp,stamped_at,settled_at,had,trouble,COALESCE(look_at,0),revision,created_at`
+const listColumns = `id,source,enabled,by_id,policy,most,now_on,stamp,stamped_at,settled_at,had,name,read_at,trouble,COALESCE(look_at,0),revision,created_at`
 
 func scanList(row interface{ Scan(...any) error }) (List, error) {
 	var l List
-	var on, now, stamped, settled, created int64
+	var on, now, stamped, settled, read, created int64
 	var policy, stamp string
-	err := row.Scan(&l.ID, &l.Source, &on, &l.By, &policy, &l.First, &now, &stamp, &stamped, &settled, &l.Had, &l.Trouble, &l.lookAt, &l.Revision, &created)
+	err := row.Scan(&l.ID, &l.Source, &on, &l.By, &policy, &l.First, &now, &stamp, &stamped, &settled, &l.Had, &l.Name, &read, &l.Trouble, &l.lookAt, &l.Revision, &created)
 	if errors.Is(err, sql.ErrNoRows) {
 		return List{}, ErrNotFound
 	}
@@ -168,7 +176,7 @@ func scanList(row interface{ Scan(...any) error }) (List, error) {
 			return List{}, fmt.Errorf("keep: list %d: %w", l.ID, err)
 		}
 	}
-	l.Now, l.newAt = now != 0, fromMS(stamped)
+	l.Now, l.NewAt, l.ReadAt = now != 0, fromMS(stamped), fromMS(read)
 	l.On, l.Shows, l.SettledAt, l.CreatedAt = on != 0, shows.Policy, fromMS(settled), fromMS(created)
 	return l, nil
 }
@@ -256,11 +264,11 @@ func (s *Store) takeIn(ctx context.Context, l List, in ListReading, lookAt int64
 	switch {
 	case in.Stamp.unread():
 		trouble = ListNeverRead
-	case news == listSame && !in.Here && at.Sub(l.newAt) >= listOldAfter:
+	case news == listSame && !in.Here && at.Sub(l.NewAt) >= listOldAfter:
 		trouble = ListOld
 	}
 	// Without a profile the titles that wait go on waiting for one (keepListed).
-	set, args := `trouble=CASE WHEN trouble=? AND EXISTS(SELECT 1 FROM keep_list_titles t WHERE t.list_id=keep_lists.id AND t.state='waiting') THEN trouble ELSE ? END,look_at=CASE WHEN look_at=? THEN CAST(? AS BIGINT) ELSE look_at END`, []any{ListNoProfile, trouble, lookAt, ms(at.Add(listLookEvery))}
+	set, args := `read_at=?,name=?,trouble=CASE WHEN trouble=? AND EXISTS(SELECT 1 FROM keep_list_titles t WHERE t.list_id=keep_lists.id AND t.state='waiting') THEN trouble ELSE ? END,look_at=CASE WHEN look_at=? THEN CAST(? AS BIGINT) ELSE look_at END`, []any{ms(at), cmp.Or(in.Name, l.Name), ListNoProfile, trouble, lookAt, ms(at.Add(listLookEvery))}
 	if _, settled := l.begins(in, confirmed, at); !settled.Equal(l.SettledAt) {
 		set, args = set+`,settled_at=?`, append(args, ms(settled))
 	}

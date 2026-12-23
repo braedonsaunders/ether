@@ -180,11 +180,34 @@ func TestKeptLists(t *testing.T) {
 		t.Fatalf("after it: %+v, %v", got, err)
 	}
 
-	for source, want := range map[string]error{"": errListSource, "collection": errListSource, "collection:x": errListSource, "collection:0": errListSource,
-		"friends:1": errListSource, "collection:0" + strconv.FormatInt(id, 10): errListSource, "watchlist:+7": errListSource, "watchlist:7 ": errListSource,
+	for source, want := range map[string]error{"": keep.ErrListSource, "collection": keep.ErrListSource, "collection:x": keep.ErrListSource, "collection:0": keep.ErrListSource,
+		"friends:1": keep.ErrListSource, "collection:0" + strconv.FormatInt(id, 10): keep.ErrListSource, "watchlist:+7": keep.ErrListSource, "watchlist:7 ": keep.ErrListSource,
 		"collection:999999": keep.ErrListGone, "watchlist:99": keep.ErrListGone} {
 		if got, err := a.readStoredList(ctx, source); !errors.Is(err, want) || !errors.Is(err, keep.ErrListUnread) {
 			t.Errorf("%q: %+v, %v", source, got, err)
+		}
+	}
+	for change, want := range map[string]keep.ListWhy{
+		`SET build_hash=''`:   keep.ListNotBuilt,
+		`SET owner_user_id=7`: keep.ListPrivate,
+		`SET spec_json=REPLACE(spec_json,'"titles"','"tmdbList"')`:               keep.ListOtherSources,
+		`SET spec_json=REPLACE(spec_json,'"sort":"source"','"sort":"personal"')`: keep.ListPerViewer,
+		`SET spec_json=REPLACE(spec_json,'"sort":"source"','"sort":"random"')`:   keep.ListChanging,
+	} {
+		var spec, hash string
+		var owner int64
+		if err := db.QueryRowContext(ctx, `SELECT spec_json,build_hash,owner_user_id FROM collections_specs WHERE id=?`, id).Scan(&spec, &hash, &owner); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.ExecContext(ctx, `UPDATE collections_specs `+change+` WHERE id=?`, id); err != nil {
+			t.Fatal(err)
+		}
+		var why *keep.UnreadError
+		if _, err := a.readStoredList(ctx, picked); !errors.As(err, &why) || why.Why != want || errors.Is(err, keep.ErrListNotBuilt) != (want == keep.ListNotBuilt) {
+			t.Errorf("%s: %v", want, err)
+		}
+		if _, err := db.ExecContext(ctx, `UPDATE collections_specs SET spec_json=?,build_hash=?,owner_user_id=? WHERE id=?`, spec, hash, owner, id); err != nil {
+			t.Fatal(err)
 		}
 	}
 
@@ -245,8 +268,10 @@ func TestKeptLists(t *testing.T) {
 		t.Fatalf("back: %q", got)
 	}
 
-	if name, err := a.keptListName(ctx, picked); name != "Picked" || err != nil {
-		t.Fatalf("the name of a collection: %q, %v", name, err)
+	for source, want := range map[string]string{picked: "Picked", watched: "viewer"} {
+		if got, err := a.readStoredList(ctx, source); err != nil || got.Name != want {
+			t.Fatalf("the name of %s: %q, %v", source, got.Name, err)
+		}
 	}
 
 	// Whoever may change collections does not thereby say what is kept.
@@ -313,6 +338,9 @@ func TestKeptLists(t *testing.T) {
 	if _, _, err := a.announceKept(ctx, keep.Alert{Kind: keep.AlertList, Count: 30, List: picked}); !errors.Is(err, keep.ErrListGone) {
 		t.Fatalf("a question about a collection that is gone: %v", err)
 	}
+	if l, err := kept.ListAt(ctx, picked); err != nil || l.Name != "Picked" || l.ReadAt.IsZero() {
+		t.Fatalf("a collection that is gone: %+v, %v", l, err)
+	}
 	goes(watched, true)
 	due(watched, func() {
 		if _, err := db.ExecContext(ctx, `UPDATE auth_users SET active=0 WHERE id=7`); err != nil {
@@ -341,20 +369,22 @@ func TestListNeeds(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
 		nodes   []cluster.Node
+		on      bool
 		monitor bool
 		feeds   int
 		adds    bool
 		want    []keep.ListNeed
 	}{
-		{"nothing", ready, true, 1, true, nil},
-		{"an older server", append(slices.Clone(ready), node(true, keep.ShowStep-1)), true, 1, true, []keep.ListNeed{keep.ListNeedServers}},
-		{"no server", nil, true, 1, true, []keep.ListNeed{keep.ListNeedServers}},
-		{"feeds not watched", ready, false, 1, true, []keep.ListNeed{keep.ListNeedMonitor}},
-		{"no feed", ready, true, 0, true, []keep.ListNeed{keep.ListNeedFeed}},
-		{"no account", ready, true, 1, false, []keep.ListNeed{keep.ListNeedAccount}},
-		{"all", []cluster.Node{node(true, 1)}, false, 0, false, []keep.ListNeed{keep.ListNeedServers, keep.ListNeedMonitor, keep.ListNeedFeed, keep.ListNeedAccount}},
+		{"nothing", ready, true, true, 1, true, nil},
+		{"an older server", append(slices.Clone(ready), node(true, keep.ShowStep-1)), true, true, 1, true, []keep.ListNeed{keep.ListNeedServers}},
+		{"no server", nil, true, true, 1, true, []keep.ListNeed{keep.ListNeedServers}},
+		{"feeds not watched", ready, true, false, 1, true, []keep.ListNeed{keep.ListNeedMonitor}},
+		{"no feed", ready, true, true, 0, true, []keep.ListNeed{keep.ListNeedFeed}},
+		{"no account", ready, true, true, 1, false, []keep.ListNeed{keep.ListNeedAccount}},
+		{"Keep is off", ready, false, true, 1, true, []keep.ListNeed{keep.ListNeedKeep}},
+		{"all", []cluster.Node{node(true, 1)}, false, false, 0, false, []keep.ListNeed{keep.ListNeedKeep, keep.ListNeedServers, keep.ListNeedMonitor, keep.ListNeedFeed, keep.ListNeedAccount}},
 	} {
-		if got := listNeeds(tc.nodes, tc.monitor, tc.feeds, tc.adds); !slices.Equal(got, tc.want) {
+		if got := listNeeds(tc.nodes, tc.on, tc.monitor, tc.feeds, tc.adds); !slices.Equal(got, tc.want) {
 			t.Errorf("%s: %v", tc.name, got)
 		}
 	}

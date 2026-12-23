@@ -193,21 +193,21 @@ func TestKeepableList(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		sp   core.CollectionSpec
-		want bool
+		want error
 	}{
-		{"lists", core.CollectionSpec{Sources: list, Sort: "source", Limit: 5}, true},
-		{"a rule for everybody", core.CollectionSpec{Sources: list, Rules: []core.CollectionRule{{Field: "year"}}}, true},
-		{"nothing", core.CollectionSpec{}, false},
-		{"a viewer's own", core.CollectionSpec{Sources: list, OwnerUserID: 7}, false},
-		{"a chart beside a list", core.CollectionSpec{Sources: append(slices.Clone(list), core.CollectionSource{Kind: "tmdbList"})}, false},
-		{"rotating", core.CollectionSpec{Sources: list, Rotate: &core.CollectionRotate{Size: 3, Every: "daily"}}, false},
-		{"random", core.CollectionSpec{Sources: list, Sort: "random"}, false},
-		{"by taste", core.CollectionSpec{Sources: list, Sort: "personal"}, false},
-		{"not out yet", core.CollectionSpec{Sources: list, ReleaseMode: "upcoming"}, false},
-		{"a rule for each viewer", core.CollectionSpec{Sources: list, Rules: []core.CollectionRule{{Field: "watched"}}}, false},
-		{"without what a viewer began", core.CollectionSpec{Sources: list, Exclude: []core.CollectionRule{{Field: "inProgress"}}}, false},
+		{"lists", core.CollectionSpec{Sources: list, Sort: "source", Limit: 5}, nil},
+		{"a rule for everybody", core.CollectionSpec{Sources: list, Rules: []core.CollectionRule{{Field: "year"}}}, nil},
+		{"nothing", core.CollectionSpec{}, ErrOtherSources},
+		{"a viewer's own", core.CollectionSpec{Sources: list, OwnerUserID: 7}, ErrPrivateList},
+		{"a chart beside a list", core.CollectionSpec{Sources: append(slices.Clone(list), core.CollectionSource{Kind: "tmdbList"})}, ErrOtherSources},
+		{"rotating", core.CollectionSpec{Sources: list, Rotate: &core.CollectionRotate{Size: 3, Every: "daily"}}, ErrChangingList},
+		{"random", core.CollectionSpec{Sources: list, Sort: "random"}, ErrChangingList},
+		{"by taste", core.CollectionSpec{Sources: list, Sort: "personal"}, ErrPerViewer},
+		{"not out yet", core.CollectionSpec{Sources: list, ReleaseMode: "upcoming"}, ErrChangingList},
+		{"a rule for each viewer", core.CollectionSpec{Sources: list, Rules: []core.CollectionRule{{Field: "watched"}}}, ErrPerViewer},
+		{"without what a viewer began", core.CollectionSpec{Sources: list, Exclude: []core.CollectionRule{{Field: "inProgress"}}}, ErrPerViewer},
 	} {
-		if got := KeepableList(tc.sp); got != tc.want {
+		if got := KeepableList(tc.sp); got != tc.want || got != nil && !errors.Is(got, ErrNoList) {
 			t.Errorf("%s: %v", tc.name, got)
 		}
 	}

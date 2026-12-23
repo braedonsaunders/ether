@@ -342,6 +342,10 @@ func TestOtherViewersList(t *testing.T) {
 		for what, do := range map[string]func() error{
 			"answers":    func() error { return w.svc.AnswerList(t.Context(), c.who, l.ID, l.Revision, true) },
 			"lets go of": func() error { _, err := w.svc.LetGoOfLeft(t.Context(), c.who, l.ID); return err },
+			"allows again": func() error {
+				check(t, w.s.writeListed(t.Context(), l.ID, []titleOnList{{key: other, state: ListStopped}}, nil))
+				return w.svc.AllowAgain(t.Context(), c.who, l.ID, other)
+			},
 		} {
 			if err := do(); !errors.Is(err, c.byID) {
 				t.Errorf("%+v %s %s: %v", c.who, what, c.source, err)
@@ -489,6 +493,92 @@ func TestListOld(t *testing.T) {
 		w.reading(c.at, core.MovieKey(1))
 		if got := w.now().Trouble; got != c.want {
 			t.Errorf("%s: %q, want %q", c.name, got, c.want)
+		}
+	}
+}
+
+// Nobody reads of another viewer's list who may not see it.
+func TestSeesOtherViewersList(t *testing.T) {
+	ctx := t.Context()
+	w := newListsWorld(t, ListChoice{}, films(1, 5)...)
+	w.svc.ReadSource = w.feeder.Read
+	w.feed()
+	w.read(films(1, 40)...)
+	w.svc.ViewerOf = func(source string) int64 { return map[string]int64{"a:1": 5}[source] }
+	w.svc.MayTarget = func(context.Context, int64, bool) bool { return true }
+	for _, c := range []struct {
+		who  Principal
+		sees bool
+	}{
+		{actor(5, "sources.view"), true},
+		{actor(6, "sources.view"), false},
+		{actor(6, "sources.manage", "viewers.view"), false},
+		{actor(6, "sources.manage", "library.manage"), false},
+		{actor(6, "sources.view", "viewers.view", "library.view"), true},
+		{Principal{ID: 1, Owner: true}, true},
+	} {
+		n, want, byID := 0, ErrOtherViewer, ErrNotFound
+		if c.sees {
+			n, want, byID = 1, nil, nil
+		}
+		if lists := must(w.svc.Lists(ctx, c.who)); len(lists) != n {
+			t.Errorf("%+v sees %v", c.who, lists)
+		}
+		if asks := must(w.svc.ListsAsk(ctx, c.who)); asks != n {
+			t.Errorf("%+v: %d ask", c.who, asks)
+		}
+		if _, err := w.svc.SourceNow(ctx, c.who, "a:1"); !errors.Is(err, want) {
+			t.Errorf("%+v reads the source: %v", c.who, err)
+		}
+		if titles, err := w.svc.ListTitles(ctx, c.who, w.list.ID, ListAsking, 0, 10); !errors.Is(err, byID) || len(titles) != 10*n {
+			t.Errorf("%+v reads the titles: %v, %v", c.who, titles, err)
+		}
+	}
+	if _, err := w.svc.SourceNow(ctx, actor(5), "b:1"); !errors.Is(err, ErrForbidden) {
+		t.Errorf("without the right for sources: %v", err)
+	}
+}
+
+// Allowed again, a title is one that somebody asked for: for this list, on "from now
+// on" too, and only if the list is on and has it.
+func TestAllowAgain(t *testing.T) {
+	ctx := t.Context()
+	film, there := core.MovieKey(1), core.MovieKey(2)
+	for _, now := range []bool{false, true} {
+		w := newListsWorld(t, ListChoice{Now: now}, there)
+		w.svc.ReadSource = w.feeder.Read
+		w.second = []core.RatingKey{film}
+		must(w.svc.SwitchOnList(ctx, keeper, ListChoice{Source: "b:1"}))
+		w.feed()
+		w.read(there, film)
+		must(w.svc.Stop(ctx, keeper, film))
+		if err := w.svc.AllowAgain(ctx, keeper, w.list.ID, there); !errors.Is(err, ErrNotFound) {
+			t.Errorf("one that is not stopped: %v", err)
+		}
+		if _, kept := w.keep(film); kept {
+			t.Fatal("kept though it was stopped")
+		}
+		before := w.now().Revision
+		check(t, w.svc.AllowAgain(ctx, keeper, w.list.ID, film))
+		w.feed()
+		if state := w.states()[film]; state != ListKept || w.now().Revision != before {
+			t.Errorf("now %v: %q", now, state)
+		}
+		var other ListState
+		check(t, w.db.QueryRowContext(ctx, `SELECT state FROM keep_list_titles WHERE list_id<>? AND title_key=?`, w.list.ID, film).Scan(&other))
+		if other != ListStopped {
+			t.Errorf("for the other list: %q", other)
+		}
+
+		must(w.svc.Stop(ctx, keeper, film))
+		check(t, w.svc.SwitchOffList(ctx, keeper, w.list.ID))
+		check(t, w.svc.AllowAgain(ctx, keeper, w.list.ID, film))
+		w.feed()
+		if state, there := w.states()[film]; there || w.now().On {
+			t.Errorf("of a list that is off: %q", state)
+		}
+		if err := w.svc.AllowAgain(ctx, actor(3, "sources.view"), w.list.ID, film); !errors.Is(err, ErrForbidden) {
+			t.Errorf("for a reader: %v", err)
 		}
 	}
 }

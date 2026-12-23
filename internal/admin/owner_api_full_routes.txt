@@ -340,6 +340,8 @@ DELETE /api/kept/{key}/pick
 POST /api/kept/confirm-loss
 GET /api/kept-lists
 PUT /api/kept-lists
+GET /api/kept-lists/{id}/titles
+DELETE /api/kept-lists/{id}/stopped/{key}
 POST /api/kept-lists/preview
 DELETE /api/kept-lists/{id}
 POST /api/kept-lists/{id}/answer

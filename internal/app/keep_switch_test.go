@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 
@@ -72,6 +73,9 @@ func TestKeepSwitch(t *testing.T) {
 		t.Helper()
 		if a.keepRunner.Enabled() != on || a.keptService().On() != on || request(http.MethodGet, "/kept", "", 200)["enabled"] != on {
 			t.Fatalf("%s: the leader %t, the API %t, want %t", when, a.keepRunner.Enabled(), a.keptService().On(), on)
+		}
+		if missing := request(http.MethodGet, "/kept-lists", "", 200)["missing"].([]any); slices.Contains(missing, any("keep")) == on {
+			t.Fatalf("%s: missing for lists: %v", when, missing)
 		}
 		if woken != wakes {
 			t.Fatalf("%s: the leader was woken %d times, want %d", when, woken, wakes)

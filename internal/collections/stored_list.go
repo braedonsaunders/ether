@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -17,6 +18,12 @@ var (
 	// ErrNoList is returned for a collection that does not show everybody the
 	// same titles of a list (KeepableList).
 	ErrNoList = errors.New("the collection is not a list of titles")
+	// Why it is not: it is a viewer's own; it has a chart, the catalogue or an add-on
+	// among its sources, or none; it differs by viewer; or it changes by itself.
+	ErrPrivateList  = fmt.Errorf("%w: it is private", ErrNoList)
+	ErrOtherSources = fmt.Errorf("%w: it is not made of lists", ErrNoList)
+	ErrPerViewer    = fmt.Errorf("%w: it differs by viewer", ErrNoList)
+	ErrChangingList = fmt.Errorf("%w: it changes by itself", ErrNoList)
 	// ErrListNotBuilt is returned while the stored members are not those of the
 	// collection as it stands: it was never built, or edited since.
 	ErrListNotBuilt = errors.New("the collection is not built yet")
@@ -24,6 +31,7 @@ var (
 
 // StoredList is what a collection shows by its last build.
 type StoredList struct {
+	Name   string
 	Titles []core.RatingKey // films and shows, in the collection's order
 	// Built is when the build was stored, in seconds. A build that failed or
 	// was refused does not move it, one that changed nothing does, and so does one
@@ -44,16 +52,22 @@ var listKinds = map[string]bool{
 	"anilistList": true, "stevenlu": true, "tmdbUserList": true,
 }
 
-// KeepableList reports whether a collection is made of lists only and shows
-// every viewer the same titles until it is built again. A viewer's own collection
-// is nobody else's.
-func KeepableList(sp core.CollectionSpec) bool {
-	if sp.OwnerUserID != 0 || len(sp.Sources) == 0 || rotatingCollection(sp) || includesFuture(sp) || sp.Sort == "random" || sp.Sort == "personal" {
-		return false
-	}
+// KeepableList is nil for a collection that is made of lists only and shows every
+// viewer the same titles until it is built again, else why it is not that (ErrNoList).
+// A viewer's own collection is nobody else's.
+func KeepableList(sp core.CollectionSpec) error {
 	perViewer := func(r core.CollectionRule) bool { return ruleFields[r.Field] == classBool }
-	return !slices.ContainsFunc(sp.Rules, perViewer) && !slices.ContainsFunc(sp.Exclude, perViewer) &&
-		!slices.ContainsFunc(sp.Sources, func(src core.CollectionSource) bool { return !listKinds[src.Kind] })
+	switch {
+	case sp.OwnerUserID != 0:
+		return ErrPrivateList
+	case len(sp.Sources) == 0 || slices.ContainsFunc(sp.Sources, func(src core.CollectionSource) bool { return !listKinds[src.Kind] }):
+		return ErrOtherSources
+	case sp.Sort == "personal" || slices.ContainsFunc(sp.Rules, perViewer) || slices.ContainsFunc(sp.Exclude, perViewer):
+		return ErrPerViewer
+	case rotatingCollection(sp) || includesFuture(sp) || sp.Sort == "random":
+		return ErrChangingList
+	}
+	return nil
 }
 
 // WithReader names who reads collections as lists. mayChange is asked before a
@@ -95,8 +109,9 @@ func (s *Service) ReadStoredList(ctx context.Context, id int64) (StoredList, err
 	if err := json.Unmarshal([]byte(raw), &sp); err != nil {
 		return StoredList{}, err
 	}
-	if sp.OwnerUserID = owner; !KeepableList(sp) {
-		return StoredList{}, ErrNoList
+	out.Name, sp.OwnerUserID = sp.Name, owner
+	if err := KeepableList(sp); err != nil {
+		return StoredList{}, err
 	}
 	if out.Built == 0 || hash == "" {
 		return StoredList{}, ErrListNotBuilt

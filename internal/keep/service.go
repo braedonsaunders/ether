@@ -98,11 +98,14 @@ type Service struct {
 	// ReadSource is what a list has (Lists.Read), for its preview.
 	ReadSource func(ctx context.Context, source string) (ListReading, error)
 	// ViewerOf is the viewer whose own list a source is, 0 for none: what another
-	// viewer wants is not for everybody (sees, mayChoose). Optional.
+	// viewer wants is not for everybody (sees, mayRead). Optional.
 	ViewerOf func(source string) int64
 	// MayTarget is whether somebody who is not the owner may see what is another
 	// viewer's, or change it, whatever their permissions. Without it nobody may.
 	MayTarget func(ctx context.Context, viewer int64, change bool) bool
+	// Person is what somebody is called who switched a list on, empty for one who is
+	// gone. Optional.
+	Person func(ctx context.Context, id int64) (string, error)
 	// ListNeeds is what is missing before a list can be switched on. Without it
 	// none can.
 	ListNeeds func(context.Context) ([]ListNeed, error)

@@ -16,6 +16,7 @@ import (
 type ListNeed string
 
 const (
+	ListNeedKeep    ListNeed = "keep"     // Keep is switched off on this server
 	ListNeedServers ListNeed = "servers"  // a live server does not know lists, or does not use feeds for them
 	ListNeedMonitor ListNeed = "monitor"  // the household does not watch its feeds
 	ListNeedFeed    ListNeed = "feed"     // no source gives a feed
@@ -31,6 +32,38 @@ var ErrListChanged = errors.New("keep: the list has many more titles than when i
 // ErrListUnread is for ReadSource to return, with why, for a source that is no list
 // or not one yet.
 var ErrListUnread = errors.New("keep: the list cannot be read")
+
+// ErrListSource is ErrListUnread for a source that is written in no known way.
+var ErrListSource = fmt.Errorf("%w: no such kind of source", ErrListUnread)
+
+// ErrListNotBuilt is an UnreadError of a collection that has to be built first.
+var ErrListNotBuilt = errors.New("keep: the collection is not built")
+
+// UnreadError is ErrListUnread for a source that is there, with why for a page.
+type UnreadError struct {
+	Why ListWhy
+	Err error
+}
+
+func (e *UnreadError) Error() string   { return "keep: the list cannot be read: " + e.Err.Error() }
+func (e *UnreadError) Unwrap() []error { return []error{ErrListUnread, e.Err} }
+func (e *UnreadError) Is(target error) bool {
+	return target == ErrListNotBuilt && e.Why == ListNotBuilt
+}
+
+// ListWhy is why a source is no list that can be kept now, as the API says it.
+type ListWhy string
+
+const (
+	ListNotBuilt      ListWhy = "not-built"
+	ListPrivate       ListWhy = "private"
+	ListOtherSources  ListWhy = "other-sources"
+	ListPerViewer     ListWhy = "per-viewer"
+	ListChanging      ListWhy = "changing"
+	ListWatchlistsOff ListWhy = "watchlists-off"
+	ListGone          ListWhy = "gone"
+	ListNotRead       ListWhy = "unread" // for another reason
+)
 
 // ErrListNeverRead is returned for the first titles of a list, and for what is added to
 // it from now on, while some source of it was never read to its end: nobody can tell yet
