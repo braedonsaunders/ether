@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -21,9 +22,17 @@ func TestAdoptionMigration(t *testing.T) {
 			}
 			db := must(store.OpenMemory(open))
 			defer db.Close()
-			clock := &testClock{t: testEpoch, db: testEpoch}
-			j := runningJob(t, clock.store(db), clock, 1)
+			// Seed a running job using only columns available at keep/6.
+			s := fixedStore(db)
+			k := must(s.Add(ctx, Keep{TitleKey: core.MovieKey(1)}, owner))
+			var id int64
+			check(t, db.QueryRowContext(ctx, `INSERT INTO keep_jobs(keep_id,title_key,keep_revision,binding_revision,kind,status,owner_node,lease_until,created_at,updated_at)
+ VALUES(?,?,1,1,'add','running','a',?,?,?) RETURNING id`, k.ID, k.TitleKey, ms(testEpoch.Add(90*time.Second)), ms(testEpoch), ms(testEpoch)).Scan(&id))
 			check(t, store.Migrate(ctx, db))
+			j := must(s.Job(ctx, id))
+			if j.Status != JobRunning || !j.FlagAt.IsZero() || j.WaitAccountFP != "" || j.SelectionStop != "" {
+				t.Fatal(j)
+			}
 			var hash string
 			check(t, db.QueryRowContext(ctx, "SELECT adopting_hash FROM keep_jobs WHERE id=?", j.ID).Scan(&hash))
 			if hash != "" {
@@ -65,7 +74,9 @@ func TestAdoptionSettlement(t *testing.T) {
 			if tc.row == "" {
 				read.Item, read.QueueID = ItemTransfer, "Q1"
 			}
-			out := must(s.SettleDispatch(ctx, leader, Settlement{DispatchID: d.ID, Reading: read}, park))
+			claim := ownClaim(d, tc.row)
+			claim.QueueID = read.QueueID
+			out := must(s.SettleDispatch(ctx, leader, Settlement{DispatchID: d.ID, Reading: read, Claim: claim}, park))
 			if out.Adopt != (tc.row != "") {
 				t.Fatalf("handoff: %+v", out)
 			}
@@ -109,7 +120,7 @@ func TestAdoptionRejectsPublicDescriptorForPersistedPrivateDispatch(t *testing.T
 	d := must(s.BeginDispatch(ctx, req))
 	asJob(t, s, j, JobQueued, time.Time{})
 	clock.db = d.ReadAt
-	out := must(s.SettleDispatch(ctx, leader, Settlement{DispatchID: d.ID, Reading: complete(clock.db, ItemUsable, "T1")}, park))
+	out := must(s.SettleDispatch(ctx, leader, Settlement{DispatchID: d.ID, Reading: complete(clock.db, ItemUsable, "T1"), Claim: ownClaim(d, "T1")}, park))
 	if !out.Adopt {
 		t.Fatalf("expected adoption handoff: %+v", out)
 	}
@@ -127,6 +138,63 @@ func TestAdoptionRejectsPublicDescriptorForPersistedPrivateDispatch(t *testing.T
 	must(db.ExecContext(ctx, `UPDATE vault_releases SET private=1 WHERE key=?`, pub.Hold.VaultKey))
 	if got := must(s.SettleDispatch(ctx, inline(j), in, park)); !got.Bound {
 		t.Fatalf("private descriptor could not bind: %+v", got)
+	}
+}
+
+// An adoption reading that proves the job's own finished item unusable
+// closes the add as failed: charged once, its release spent, nothing
+// bound. Only the job's own inline settlement may record it, and only for
+// the dispatch's item.
+func TestAdoptionUnusable(t *testing.T) {
+	for _, tc := range []struct {
+		name, item string
+		inline     bool
+		closes     bool
+		noClaim    bool
+	}{
+		{"own item", "T1", true, true, false},
+		{"own item, no claim found", "T1", true, true, true},
+		{"another item", "T2", true, false, false},
+		{"not the job's own settlement", "T1", false, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, db, clock := newTestStore(t)
+			ctx := t.Context()
+			j, d := openAdd(t, s, clock, 1)
+			asJob(t, s, j, JobQueued, time.Time{})
+			clock.db = d.ReadAt
+			must(s.SettleDispatch(ctx, leader, Settlement{DispatchID: d.ID, Reading: complete(clock.db, ItemUsable, "T1"), Claim: ownClaim(d, "T1")}, park))
+			j = rerun(t, s, clock, j.ID)
+			adds := j.Adds
+			in := Settlement{DispatchID: d.ID, Reading: Reading{State: ReadAdoption, At: clock.db, Item: ItemUnusable, ItemID: tc.item}, Claim: strongClaim(d, "T1")}
+			if tc.noClaim {
+				in.Claim = Claim{}
+			}
+			by := leader
+			if tc.inline {
+				by = inline(j)
+			}
+			before := snapshot(t, db)
+			got, err := s.SettleDispatch(ctx, by, in, park)
+			if !tc.closes {
+				if err == nil || snapshot(t, db) != before {
+					t.Fatalf("recorded: %+v, %v", got, err)
+				}
+				return
+			}
+			check(t, err)
+			j = must(s.Job(ctx, j.ID))
+			last, _ := lastAttempt(j.Attempts, d.ReleaseID, "")
+			if got.Bound || got.Decision.Action != DispatchClose || last.Outcome != "failed" || !Spent(j.Attempts, d.ReleaseID, "") || j.Adds != adds {
+				t.Fatalf("unusable: %+v, outcome %q, job %+v", got, last.Outcome, j)
+			}
+			if last := j.Attempts[len(j.Attempts)-1]; last.Content != d.ContentKey {
+				t.Errorf("the attempt names content %q, want %q", last.Content, d.ContentKey)
+			}
+			if _, open := openRow(t, db, d.ID); open {
+				t.Error("dispatch still open")
+			}
+		})
 	}
 }
 
