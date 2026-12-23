@@ -854,7 +854,8 @@ func (e seasonEnd) unasked() bool {
 // was kept, bound or pinned otherwise meanwhile gets no list, and a search that
 // another one has replaced stores and counts nothing.
 func (s *Store) finishSeason(ctx context.Context, season seasonKey, id string, end seasonEnd) error {
-	return s.tx(ctx, func(tx *sql.Tx) error {
+	asked := false
+	err := s.tx(ctx, func(tx *sql.Tx) error {
 		st := s.WithTx(tx)
 		all := end.all()
 		same, err := st.unchanged(ctx, tx, all)
@@ -914,8 +915,16 @@ func (s *Store) finishSeason(ctx context.Context, season seasonKey, id string, e
 				return err
 			}
 		}
-		return nil
+		// The season has a list to go by, or knows when to search again.
+		if asked, err = st.askSeason(ctx, season, at); err != nil || !asked {
+			return err
+		}
+		return s.notify(ctx, tx)
 	})
+	if asked && err == nil {
+		s.wake(ctx)
+	}
+	return err
 }
 
 // unchanged locks the episodes and returns those that are kept, bound and

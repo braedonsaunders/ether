@@ -316,6 +316,15 @@ func (s *Store) changeShow(ctx context.Context, sh showRow, next ShowPolicy, pro
 			return false, err
 		}
 	}
+	if !sh.kept || sh.profile != profile || next.Auto && !sh.policy.Auto || next.narrows(sh.policy.Policy) {
+		at, err := s.DatabaseTime(ctx)
+		if err != nil {
+			return false, err
+		}
+		if err := s.startOver(ctx, sh.key, at, sh.kept); err != nil {
+			return false, err
+		}
+	}
 	return true, s.showChanged(ctx, sh.id)
 }
 
@@ -368,6 +377,15 @@ func (s *Store) chooseEpisode(ctx context.Context, p Principal, show, episode co
 			}
 		}
 		woken = true
+		if on {
+			now, err := st.DatabaseTime(ctx)
+			if err != nil {
+				return err
+			}
+			if err := st.startOver(ctx, sh.key, now, false); err != nil {
+				return err
+			}
+		}
 		return st.showChanged(ctx, sh.id)
 	})
 	if woken && err == nil {

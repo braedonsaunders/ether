@@ -37,8 +37,9 @@ const showPassStep = 34
 
 // ShowStep is the version of Keep's schema a server has to know before shows
 // are looked at beside it: one that does not lists their episodes one by one,
-// and ends a show without them. One that does not know a season's job closes it.
-const ShowStep = seasonJobStep
+// and ends a show without them. One that does not know a season's job closes it,
+// and what a season has tried is lost on it.
+const ShowStep = seasonTurnStep
 
 func init() {
 	// keep_members is the catalogue's list as the last pass saw it, kept or not.
@@ -472,7 +473,10 @@ func (s *Store) reconcileShow(ctx context.Context, id int64, read *showRow, epis
 		if list == nil {
 			over = `` // what an edit takes away is still to be seen to
 		}
-		return changed(st.db.ExecContext(ctx, `UPDATE keep_titles SET `+over+`look_at=? WHERE id=? AND looks=?`, ms(at), sh.id, sh.looks))
+		if err := changed(st.db.ExecContext(ctx, `UPDATE keep_titles SET `+over+`look_at=? WHERE id=? AND looks=?`, ms(at), sh.id, sh.looks)); err != nil {
+			return err
+		}
+		return st.askMissing(ctx, sh, now)
 	}); err != nil {
 		return used, false, err
 	}

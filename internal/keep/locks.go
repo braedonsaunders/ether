@@ -44,7 +44,8 @@ import (
 // A season search (seasons.go) locks titles and then its own rows, the season's
 // before its episodes'; a pick writes its episode's row under the title's lock.
 // The daily walk deletes unused seasons before it takes the leadership, so a
-// writer that needs both takes the leadership last.
+// writer that needs both takes the leadership last. A season's turn
+// (keep_seasons) comes after those rows and before the leadership.
 //
 // After all of them comes keep_list, whose rows a transaction locks once,
 // near its end (listFlush). keep_history is never waited for, so an event can
