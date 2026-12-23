@@ -169,6 +169,10 @@ func (i *instance) itemDTO(r *http.Request, t frontend.Title, state frontend.Wat
 		}
 		responseexpiry.Note(ctx, boundary)
 	}
+	if t.Key.IsEventKey() && i.protocol == "jellyfin" {
+		// Jellyfin reads an overview as Markdown, which joins single lines.
+		summary = strings.ReplaceAll(summary, "\n", "\n\n")
+	}
 	kind := mbItemType(t)
 	if state.Duration <= 0 && state.ViewOffset > 0 && t.Runtime > 0 {
 		// A resume point saved without the media's duration (older watch

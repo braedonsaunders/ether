@@ -152,6 +152,7 @@ func TestUpcomingEventsAcrossClients(t *testing.T) {
 		ID, Name, Type, Overview, PlayAccess, LocationType string
 		IsPlaceHolder                                      bool
 		ImageTags                                          map[string]string
+		PrimaryImageAspectRatio                            float64
 	}
 	mediaBrowserRow := func(app string) string {
 		var views struct{ Items []mediaBrowserItem }
@@ -170,8 +171,12 @@ func TestUpcomingEventsAcrossClients(t *testing.T) {
 		}
 		var latest []mediaBrowserItem
 		get(app, "/"+app+"/Users/"+user+"/Items/Latest?ParentId="+row, &latest)
-		var page struct{ Items []mediaBrowserItem }
+		var page, resume struct{ Items []mediaBrowserItem }
 		get(app, "/"+app+"/Users/"+user+"/Items?ParentId="+row, &page)
+		get(app, "/"+app+"/Users/"+user+"/Items/Resume?ParentId="+row, &resume)
+		if len(resume.Items) != 0 {
+			t.Errorf("%s offers to resume events: %+v", app, resume.Items)
+		}
 		for from, items := range map[string][]mediaBrowserItem{"home": latest, "view all": page.Items} {
 			var got []string
 			for _, it := range items {
@@ -187,6 +192,12 @@ func TestUpcomingEventsAcrossClients(t *testing.T) {
 			t.Errorf("%s details = %+v", app, detail)
 		}
 		summary(app, detail.Overview)
+		if ratio := detail.PrimaryImageAspectRatio; ratio < 0.6 || ratio > 0.7 {
+			t.Errorf("%s crops the poster to %v", app, ratio)
+		}
+		if app == "jellyfin" && !strings.Contains(detail.Overview, "\n\nVenue: Grand Arena\n\nOn NET1") {
+			t.Errorf("jellyfin joins the lines of %q", detail.Overview)
+		}
 		poster(app, "/"+app+"/Items/"+item+"/Images/Primary?maxHeight=300&tag="+detail.ImageTags["Primary"])
 		if w := fetch(app, "/"+app+"/Items/"+item+"/PlaybackInfo?UserId="+user); strings.Contains(w.Body.String(), "TranscodingUrl") || strings.Contains(w.Body.String(), "DirectStreamUrl") {
 			t.Errorf("%s offers playback: %.500s", app, w.Body)

@@ -677,6 +677,10 @@ func detailPrimaryAspectRatio(metadata, tags map[string]any, key frontend.Rating
 	if tags["Primary"] == nil {
 		return
 	}
+	if key.IsEventKey() {
+		setMissing(metadata, "PrimaryImageAspectRatio", float64(2)/3)
+		return
+	}
 	switch key.Kind() {
 	case frontend.KindMovie, frontend.KindShow, frontend.KindSeason, frontend.KindCollection, frontend.KindSmart:
 		setMissing(metadata, "PrimaryImageAspectRatio", float64(2)/3)

@@ -1706,6 +1706,11 @@ func (i *instance) writePersonalActivity(w http.ResponseWriter, r *http.Request,
 		}
 		return
 	}
+	if !latest && shelf.row.Purpose == frontend.RowEvents {
+		// Nothing can be under way in events that have not started.
+		i.replyItems(w, r, i.queryResult([]any{}, 0, offset))
+		return
+	}
 	q := frontend.ItemQuery{Offset: offset, Limit: limit}
 	if !latest {
 		for _, value := range route.Query(r.URL.Query(), "MediaTypes") {
