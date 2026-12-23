@@ -219,8 +219,9 @@ type cleanupRig struct {
 type cleanupCopy struct {
 	id, state string
 	added     time.Time
-	gone      bool // after the listing
-	unread    bool // its own answer is an error
+	files     string // its file list, as the kind writes it; "" for the usual one
+	gone      bool   // after the listing
+	unread    bool   // its own answer is an error
 }
 
 var cleanupKinds = []string{config.DebridRealDebrid, config.DebridAllDebrid, config.DebridTorBox}
@@ -278,7 +279,8 @@ func newCleanupRig(t *testing.T, db *sql.DB, kind string, serial int) *cleanupRi
 			case q.Method == http.MethodGet && c.gone:
 				return map[string]int{config.DebridAllDebrid: 200}[kind], "", true
 			case q.Method == http.MethodGet:
-				one := strings.TrimSuffix(rowOf(c.id, c.state, c.added), "}") + `,"files":[{"id":1,"path":"/a.mkv","name":"a.mkv","bytes":5,"size":5,"selected":1}],"links":["https://p.invalid/1"]}`
+				files := cmp.Or(c.files, `"files":[{"id":1,"path":"/a.mkv","name":"a.mkv","bytes":5,"size":5,"selected":1}],"links":["https://p.invalid/1"]`)
+				one := strings.TrimSuffix(rowOf(c.id, c.state, c.added), "}") + "," + files + "}"
 				switch kind {
 				case config.DebridTorBox:
 					one = `{"success":true,"data":` + one + `}`
@@ -349,19 +351,16 @@ func newCleanupRig(t *testing.T, db *sql.DB, kind string, serial int) *cleanupRi
 			case "/torrents/info/" + r.id:
 				return 200, detail()
 			case "/v4/magnet/files":
-				files := `[{"n":"a.mkv","s":5,"l":"https://p.invalid/1"}]`
-				if r.files != "" {
-					files = r.files
-				}
-				id := r.id
+				id, files := r.id, r.files
 				if q.Body != nil {
 					form, _ := io.ReadAll(q.Body)
 					for _, c := range r.copies {
 						if strings.Contains(string(form), c.id) {
-							id = c.id
+							id, files = c.id, c.files
 						}
 					}
 				}
+				files = cmp.Or(files, `[{"n":"a.mkv","s":5,"l":"https://p.invalid/1"}]`)
 				return 200, `{"status":"success","data":{"magnets":[{"id":` + id + `,"files":` + files + `}]}}`
 			case "/torrents/mylist":
 				if q.URL.Query().Get("id") != "" {
@@ -1441,6 +1440,136 @@ func TestCleanupDuplicates(t *testing.T) {
 				t.Fatalf("%+v %v", res, err)
 			}
 		})
+	}
+}
+
+// cleanupFileList is a file list as the kind writes it: a letter is a file,
+// a capital one the same file with another size. "?" cannot be read, and "-"
+// says of no file that it is selected.
+// Real-Debrid lists what is not selected too.
+func cleanupFileList(kind, held string) string {
+	var files, links []string
+	for i, name := range "abc" {
+		size := 5
+		at := strings.IndexRune(held, name)
+		if at < 0 {
+			if at = strings.IndexRune(held, name-'a'+'A'); at >= 0 {
+				size = 6
+			}
+		}
+		switch kind {
+		case config.DebridRealDebrid:
+			files = append(files, fmt.Sprintf(`{"id":%d,"path":"/%c.mkv","bytes":%d,"selected":%d}`, i+1, name, size, boolInt(at >= 0)))
+		case config.DebridAllDebrid:
+			if at >= 0 {
+				files = append(files, fmt.Sprintf(`{"n":"%c.mkv","s":%d,"l":"https://p.invalid/%d"}`, name, size, i+1))
+			} else if held == "-" {
+				files = append(files, fmt.Sprintf(`{"n":"%c.mkv","s":%d}`, name, size))
+			}
+		default:
+			if at >= 0 {
+				files = append(files, fmt.Sprintf(`{"id":%d,"name":"%c.mkv","size":%d}`, i+1, name, size))
+			}
+		}
+		if at >= 0 {
+			links = append(links, fmt.Sprintf(`"https://p.invalid/%d"`, i+1))
+		}
+	}
+	list := "[" + strings.Join(files, ",") + "]"
+	if held == "?" {
+		list = "[null]"
+	}
+	if kind == config.DebridAllDebrid {
+		return list
+	}
+	return `"files":` + list + `,"links":[` + strings.Join(links, ",") + `]`
+}
+
+// A copy goes as a spare, or without the owner's word, only when another one
+// has every file of it. Of equal ones the order decides, and it is the first
+// row's here: the others were added at the same time and come after it.
+func TestCleanupCopiesByFiles(t *testing.T) {
+	db := store.OpenTest(t)
+	serial := 20000
+	for _, kind := range cleanupKinds {
+		for _, tc := range []struct {
+			held  []string // of each row
+			spare []int    // rows that go when all are asked for as spares, in order
+			last  []int    // rows that need the word when asked for alone
+		}{
+			{[]string{"abc", "abc"}, []int{1}, nil},
+			{[]string{"abc", "a"}, []int{1}, []int{0}},
+			{[]string{"a", "abc"}, []int{0}, []int{1}},
+			{[]string{"ab", "bc"}, nil, []int{0, 1}},
+			{[]string{"ab", "bc", "abc"}, []int{0, 1}, []int{2}},
+			{[]string{"a", "ab", "abc"}, []int{0, 1}, []int{2}},
+			{[]string{"ab", "ab", "c"}, []int{1}, []int{2}},
+			{[]string{"a", "A"}, nil, []int{0, 1}},
+			{[]string{"ab", "Ab"}, nil, []int{0, 1}},
+			{[]string{"a", "?"}, nil, []int{0}},
+			{[]string{"?", "a"}, nil, []int{1}},
+			{[]string{"a", "?", "a"}, []int{2}, nil},
+			{[]string{"a", "-"}, nil, []int{0}},
+			{[]string{"-", "a"}, nil, []int{1}},
+		} {
+			rig := func(t *testing.T) (*cleanupRig, *CleanupPreview, []string) {
+				serial += 10
+				r := newCleanupRig(t, db, kind, serial)
+				r.files = cleanupFileList(kind, tc.held[0])
+				ids := []string{r.id}
+				for i, held := range tc.held[1:] {
+					c := &cleanupCopy{id: fmt.Sprint(1000 + serial + i + 1), state: r.state, added: r.added, files: cleanupFileList(kind, held)}
+					r.copies, ids = append(r.copies, c), append(ids, c.id)
+				}
+				p, _, _, err := r.PreviewCleanup(t.Context(), "account", r.sources())
+				if err != nil {
+					t.Fatal(err)
+				}
+				return r, p, ids
+			}
+			name := kind + "/" + strings.Join(tc.held, " ")
+			t.Run(name+"/spares", func(t *testing.T) {
+				r, p, ids := rig(t)
+				var want []string
+				for i, held := range tc.held {
+					goes := slices.Contains(tc.spare, i)
+					if goes {
+						want = append(want, ids[i])
+					}
+					why := []CleanupReason{CleanupStays}
+					if held == "?" || held == "-" {
+						why = []CleanupReason{CleanupFiles}
+					}
+					res, err := p.RemoveDuplicate(t.Context(), i)
+					if err != nil || (res.Outcome == CleanupRemoved) != goes || !goes && (res.Outcome != CleanupSkipped || !slices.Equal(res.Reasons, why)) {
+						t.Errorf("row %d: %+v %v", i, res, err)
+					}
+				}
+				if !slices.Equal(r.removed, want) {
+					t.Errorf("removed %v, want %v", r.removed, want)
+				}
+			})
+			for i, held := range tc.held {
+				t.Run(fmt.Sprintf("%s/row %d alone", name, i), func(t *testing.T) {
+					r, p, _ := rig(t)
+					want := CleanupRemoved
+					if held == "?" || held == "-" {
+						want = CleanupSkipped
+					} else if slices.Contains(tc.last, i) {
+						want = CleanupLastCopy
+					}
+					if res, err := p.RemoveConfirmed(t.Context(), i, false); err != nil || res.Outcome != want || (len(r.removed) != 0) != (want == CleanupRemoved) {
+						t.Fatalf("%+v %v, removed %v, want %s", res, err, r.removed, want)
+					}
+					if want != CleanupLastCopy {
+						return
+					}
+					if res, err := p.RemoveConfirmed(t.Context(), i, true); err != nil || res.Outcome != CleanupRemoved {
+						t.Fatalf("with the word: %+v %v", res, err)
+					}
+				})
+			}
+		}
 	}
 }
 

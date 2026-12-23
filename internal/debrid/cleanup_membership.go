@@ -39,7 +39,8 @@ const (
 	// the listing. A previewed row without it has not been checked for it
 	// yet, and a page that shows the row should say so.
 	CleanupFiles CleanupReason = "files cannot be read"
-	// CleanupStays: found by RemoveDuplicate only.
+	// CleanupStays: found by RemoveDuplicate only: no other copy makes up
+	// for this one.
 	CleanupStays CleanupReason = "the copy that stays"
 	// CleanupKeptCopy: Keep holds this hash as another item.
 	CleanupKeptCopy CleanupReason = "copy of a kept item"

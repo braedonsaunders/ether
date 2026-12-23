@@ -3,6 +3,7 @@ package debrid
 import (
 	"cmp"
 	"context"
+	"errors"
 	"slices"
 )
 
@@ -13,12 +14,18 @@ import (
 //     (LastCopies).
 //   - RemoveDuplicate, for spare copies: one copy always stays. The server
 //     decides which, again for every removal.
+//
+// Copies can have different files: Real-Debrid holds one torrent twice, once
+// with a season selected and once with one episode. A copy only makes up for
+// another when it has every file of it (covers). A listing has no files, so
+// what the preview says about copies goes by the torrent and its state, and
+// the removal, which reads them, may keep more.
 
 // CleanupCopies is a torrent the account holds more than once.
 type CleanupCopies struct {
 	Hash  string
 	Rows  []int // of the preview, in its order
-	Stays int   // the row that stays; RemoveDuplicate refuses it
+	Stays int   // the row that stays, unless another has more files
 }
 
 // Duplicates lists the torrents the account still holds more than once, as
@@ -46,7 +53,8 @@ func (p *CleanupPreview) Duplicates() []CleanupCopies {
 
 // LastCopies says which of the chosen rows need the owner's word that the
 // last copy may go (RemoveConfirmed), when they are removed in this order:
-// those after which no copy is left that standsIn for them.
+// those after which no copy is left that standsIn for them. RemoveConfirmed
+// asks for it too where the copies left lack a file.
 func (p *CleanupPreview) LastCopies(chosen []int) []int {
 	type copies struct{ all, finished int }
 	left := map[string]copies{}
@@ -114,6 +122,44 @@ func (p *CleanupPreview) byStaying(rows []int, kept func(row int) bool) []int {
 	return rows
 }
 
+// covers reports that theirs has every one of files, by path and size.
+func covers(theirs, files []KeepFile) bool {
+	has := make(map[KeepFile]int, len(theirs))
+	for _, f := range theirs {
+		has[f]++
+	}
+	for _, f := range files {
+		if has[f]--; has[f] < 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// makesUp reports that copy other is on the account now, as it was shown, and
+// has every file of row, which has files. more: it has others as well. A copy
+// whose files cannot be read makes up for none. A row that is not finished
+// has no files to lose. An error says that nothing is known.
+func (p *CleanupPreview) makesUp(ctx context.Context, e *entry, other, row int, files []KeepFile) (ok, more bool, err error) {
+	if !p.standsIn(other, row) {
+		return false, false, nil
+	}
+	if there, err := p.there(ctx, e, other); !there || err != nil {
+		return false, false, err
+	}
+	if p.reading.Rows[row].State != ObservedFinished {
+		return true, false, nil
+	}
+	theirs, err := cleanupFiles(ctx, e.p, p.reading.Rows[other])
+	if errors.Is(err, ErrListIncomplete) || errors.Is(err, ErrGone) {
+		return false, false, nil
+	}
+	if err != nil {
+		return false, false, err
+	}
+	return covers(theirs, files), !covers(files, theirs), nil
+}
+
 // copies lists the rows of row's torrent that are still on the account as
 // far as this preview knows, itself included.
 func (p *CleanupPreview) copies(row int) (rows []int) {
@@ -125,11 +171,12 @@ func (p *CleanupPreview) copies(row int) (rows []int) {
 	return rows
 }
 
-// spare reports that row is not the copy that stays, and that the one that
-// stays is on the account now, as it was shown. Keep and the provider are
-// asked again: a copy that has gone, or is another item by now, is passed
-// over for the next. An error says that nothing is known.
-func (p *CleanupPreview) spare(ctx context.Context, e *entry, row int) (bool, error) {
+// spare reports that another copy on the account makes up for row, which has
+// files: one with more files, or one with the same that comes first by
+// byStaying. Keep and the provider are asked again: a copy that has gone, or
+// is another item by now, is passed over for the next. An error says that
+// nothing is known.
+func (p *CleanupPreview) spare(ctx context.Context, e *entry, row int, files []KeepFile) (bool, error) {
 	rows := p.copies(row)
 	items := make([]ObservedItem, len(rows))
 	for i, at := range rows {
@@ -139,21 +186,23 @@ func (p *CleanupPreview) spare(ctx context.Context, e *entry, row int) (bool, er
 	if err != nil {
 		return false, err
 	}
+	first := true
 	for _, i := range p.byStaying(rows, func(row int) bool { return held[slices.Index(rows, row)] == CleanupKept }) {
 		if i == row {
-			return false, nil
+			first = false
+			continue
 		}
-		if there, err := p.there(ctx, e, i); there || err != nil {
-			return there, err
+		if ok, more, err := p.makesUp(ctx, e, i, row, files); err != nil || ok && (first || more) {
+			return err == nil, err
 		}
 	}
 	return false, nil
 }
 
 // lastCopy reports that this preview showed more than one copy of row's
-// torrent and none is left that standsIn for row. The other copies are read now: another
-// preview may have removed them.
-func (p *CleanupPreview) lastCopy(ctx context.Context, e *entry, row int) (bool, error) {
+// torrent and none is left that makesUp for row, which has files. The other
+// copies are read now: another preview may have removed them.
+func (p *CleanupPreview) lastCopy(ctx context.Context, e *entry, row int, files []KeepFile) (bool, error) {
 	shown := 0
 	for _, item := range p.reading.Rows {
 		if item.Kind == ObservedTorrent && item.Hash == p.reading.Rows[row].Hash {
@@ -164,10 +213,7 @@ func (p *CleanupPreview) lastCopy(ctx context.Context, e *entry, row int) (bool,
 		return false, nil
 	}
 	for _, i := range p.copies(row) {
-		if !p.standsIn(i, row) {
-			continue
-		}
-		if there, err := p.there(ctx, e, i); there || err != nil {
+		if ok, _, err := p.makesUp(ctx, e, i, row, files); ok || err != nil {
 			return false, err
 		}
 	}

@@ -63,9 +63,9 @@ const (
 	// pace, a Play, a lock) and nothing was sent. The row can be asked again
 	// from After on; the preview goes on.
 	CleanupLater CleanupOutcome = "try later"
-	// CleanupLastCopy: the preview showed more copies of the torrent, this
-	// is the last one now, and nothing was sent. It can be asked again with
-	// the owner's word that the last copy may go.
+	// CleanupLastCopy: the preview showed more copies of the torrent, none
+	// of them has all files of this one now, and nothing was sent. It can be
+	// asked again with the owner's word that the last copy may go.
 	CleanupLastCopy CleanupOutcome = "the last copy"
 	// CleanupNotSent: an error ended the preview before a delete was sent.
 	CleanupNotSent CleanupOutcome = "not sent"
@@ -115,15 +115,21 @@ func (s *Service) previewCleanup(ctx context.Context, o Observation, src Cleanup
 // cleanupFilesMax is how many rows one ReadFiles takes.
 const cleanupFilesMax = 50
 
-// cleanupFiles reads the files of a finished item. ErrListIncomplete is a
-// list that hides something: one that cannot be read whole, or TorBox's with
-// an archive in it, which keepFiles names and does not select.
-func cleanupFiles(ctx context.Context, p Provider, item ObservedItem) error {
+// cleanupFiles reads the selected files of a finished item. ErrListIncomplete
+// is a list that hides something: one that cannot be read whole, one with no
+// file selected, or TorBox's with an archive in it, which keepFiles names and
+// does not select.
+func cleanupFiles(ctx context.Context, p Provider, item ObservedItem) ([]KeepFile, error) {
 	files, err := keepFiles(ctx, p, item.Hash, item.ID)
-	if _, tb := p.(*torBox); err == nil && tb && slices.ContainsFunc(files, func(f KeepFile) bool { return !f.Selected }) {
-		return ErrListIncomplete
+	if err != nil {
+		return nil, err
 	}
-	return err
+	all := len(files)
+	files = slices.DeleteFunc(files, func(f KeepFile) bool { return !f.Selected })
+	if _, tb := p.(*torBox); len(files) == 0 || tb && len(files) < all {
+		return nil, ErrListIncomplete
+	}
+	return files, nil
 }
 
 // ReadFiles reads the files of the chosen finished rows, one or two
@@ -151,7 +157,8 @@ func (p *CleanupPreview) ReadFiles(ctx context.Context, indexes []int) ([]Cleanu
 		item, use := o.Rows[index], &p.uses[index]
 		if item.State == ObservedFinished && !use.Protected() {
 			err := s.readForKeep(ctx, e, current, func(ctx context.Context) error {
-				return cleanupFiles(ctx, e.p, item)
+				_, err := cleanupFiles(ctx, e.p, item)
+				return err
 			})
 			if errors.Is(err, ErrGone) || errors.Is(err, ErrListIncomplete) && current() && !core.ExplicitPlay(ctx) {
 				use.add(CleanupFiles)
@@ -171,13 +178,14 @@ func (p *CleanupPreview) ReadFiles(ctx context.Context, indexes []int) ([]Cleanu
 // the request (CleanupUnclear).
 //
 // last is the owner's word that the last copy of the torrent may go. It is
-// needed only where the preview showed more than one.
+// needed only where the preview showed more than one, and no other copy has
+// all files of this one.
 func (p *CleanupPreview) RemoveConfirmed(ctx context.Context, index int, last bool) (CleanupResult, error) {
-	return p.remove(ctx, index, func(ctx context.Context, e *entry) (CleanupResult, error) {
+	return p.remove(ctx, index, func(ctx context.Context, e *entry, files []KeepFile) (CleanupResult, error) {
 		if last {
 			return CleanupResult{}, nil
 		}
-		is, err := p.lastCopy(ctx, e, index)
+		is, err := p.lastCopy(ctx, e, index, files)
 		if is {
 			return CleanupResult{Outcome: CleanupLastCopy}, nil
 		}
@@ -185,12 +193,12 @@ func (p *CleanupPreview) RemoveConfirmed(ctx context.Context, index int, last bo
 	})
 }
 
-// RemoveDuplicate is RemoveConfirmed for a spare copy: the copy that stays
-// is refused (CleanupStays), and no other goes unless that one is on the
-// account at that time.
+// RemoveDuplicate is RemoveConfirmed for a spare copy: one goes only while
+// another on the account has every file of it, and is refused otherwise
+// (CleanupStays). So copies that each have a file of their own all stay.
 func (p *CleanupPreview) RemoveDuplicate(ctx context.Context, index int) (CleanupResult, error) {
-	return p.remove(ctx, index, func(ctx context.Context, e *entry) (CleanupResult, error) {
-		spare, err := p.spare(ctx, e, index)
+	return p.remove(ctx, index, func(ctx context.Context, e *entry, files []KeepFile) (CleanupResult, error) {
+		spare, err := p.spare(ctx, e, index, files)
 		if err != nil || spare {
 			return CleanupResult{}, err
 		}
@@ -198,9 +206,10 @@ func (p *CleanupPreview) RemoveDuplicate(ctx context.Context, index int) (Cleanu
 	})
 }
 
-// remove is one removal. refuse asks about the other copies of the torrent
-// and says why the row stays; an empty result lets it go.
-func (p *CleanupPreview) remove(ctx context.Context, index int, refuse func(context.Context, *entry) (CleanupResult, error)) (res CleanupResult, err error) {
+// remove is one removal. refuse asks about the other copies of the torrent,
+// given the row's own files (none when it is not finished), and says why the
+// row stays; an empty result lets it go.
+func (p *CleanupPreview) remove(ctx context.Context, index int, refuse func(context.Context, *entry, []KeepFile) (CleanupResult, error)) (res CleanupResult, err error) {
 	if p == nil || p.service == nil || index < 0 || index >= len(p.uses) {
 		return CleanupResult{Outcome: CleanupNotSent}, ErrCleanupUnavailable
 	}
@@ -303,16 +312,18 @@ func (p *CleanupPreview) remove(ctx context.Context, index int, refuse func(cont
 			res.Outcome = CleanupChanged
 			return nil
 		}
+		var files []KeepFile
 		if item.State == ObservedFinished {
 			// What cannot be read may be anything: the item stays.
-			if err := cleanupFiles(ctx, e.p, item); errors.Is(err, ErrListIncomplete) {
+			var err error
+			if files, err = cleanupFiles(ctx, e.p, item); errors.Is(err, ErrListIncomplete) {
 				skip(CleanupUse{Reasons: []CleanupReason{CleanupFiles}})
 				return nil
 			} else if err != nil {
 				return err
 			}
 		}
-		if why, err := refuse(ctx, e); err != nil || why.Outcome != "" {
+		if why, err := refuse(ctx, e, files); err != nil || why.Outcome != "" {
 			res = why
 			return err
 		}
