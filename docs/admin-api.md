@@ -333,7 +333,11 @@ is nothing to tell:
   already there; `reason` says by what, `match` or
   `pick`), `picked`, `pick-cleared`, `switched-on` and `switched-off` (the
   episode by itself, in a kept show), `show-changed` (of a show: what of it is
-  kept, or how; `result: "narrowed"` when a part was taken away), `lost` (no usable copy on an
+  kept, or how; `result: "narrowed"` when a part was taken away),
+  `season-searched` (of a show: Ether searched the `season` by itself; `result`
+  is `answered`, `unanswered` when no source answered, or `unasked` when none
+  could be asked), `season-add` (of a show: Ether began to add the release
+  `name` for the `season`), `lost` (no usable copy on an
   account in use has the title's file any more; `result: "failed"` when the
   provider still lists one and marks it failed), `found-again` (a lost or
   failed copy is there again, or another one is found) or `renumbered` (the
@@ -492,7 +496,10 @@ count) and:
   TMDB has is seen in a TVDB order, TMDB's specials are added to that order's
   and nobody counts them all: season 0 is listed and never `complete`, so with
   `specials` the whole answer never is. An order that was never loaded lists no
-  season at all, season 0 neither.
+  season at all, season 0 neither. A season of a show that is kept as a whole
+  has `progress`, whatever the policy asked about: `held` of the `wanted`
+  episodes that are out have a copy, and while some do not, `state` says why and
+  `until` when Ether looks again, if that is known.
 - `page`, `limit`, `total` and `episodes`: each stored episode with `key`,
   `season`, `episode`, `absolute` when the order has it, `title`, `airsAt`
   when it has a time of its own, `aired`, `state` (`included`, `upcoming` or
@@ -500,6 +507,22 @@ count) and:
   `specials` or `future`. An episode kept already has `kept` with `keepId`,
   `profile`, `mine`, `keptByOthers`, `keptByShow`, and `state` and `status` as
   in the list.
+
+| `state` of a season | Meaning |
+| --- | --- |
+| `adding` | A release is being added |
+| `queued` | It is its turn soon |
+| `due` | It is searched again at `until` |
+| `person` | Somebody searched the season just now and may pick a release first |
+| `held` | A torrent that is held may have the episodes and could not be read |
+| `account` | No account takes what was found |
+| `source` | No source can be asked |
+| `release` | It was searched often enough and nothing was found. A new episode, an edit of the show or a new source starts it again |
+| `sends` | Ten releases were added in a row and none brought a copy. A new episode, a copy or an edit of the show starts it again |
+| `pin` | Pins choose the releases of the episodes that are missing |
+| `no-search` | It cannot be searched as a season: specials, or a show that goes by date |
+| `adds-off` | Nothing may be added to an account |
+| `off` | The show adds nothing by itself |
 
 A copy on an account that belongs to no kept title is not told: only reading
 the accounts would show it. Neither is an episode in a pack that is held for

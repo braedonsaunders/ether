@@ -46,6 +46,16 @@ func (h *Handler) keptPreview(r *http.Request, p keep.Principal) (any, error) {
 	for _, s := range v.Seasons {
 		m := keptCounts(s.PreviewCounts)
 		m["season"], m["chosen"], m["complete"], m["episodes"] = s.Season, s.Chosen, s.Complete, s.Episodes
+		if p := s.Progress; p != nil {
+			of := map[string]any{"held": p.Held, "wanted": p.Wanted}
+			if p.State != "" {
+				of["state"] = p.State
+			}
+			if !p.Until.IsZero() {
+				of["until"] = p.Until.UTC()
+			}
+			m["progress"] = of
+		}
 		seasons = append(seasons, m)
 	}
 	for _, e := range v.Episodes {

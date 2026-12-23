@@ -48,6 +48,9 @@ type PreviewSeason struct {
 	Complete bool // every episode its provider counts is stored
 	Episodes int  // the provider's count, or the stored episodes if more
 	PreviewCounts
+	// Progress is how far the show has come with it as it is kept now, whatever
+	// the policy says; nil if it keeps nothing of it.
+	Progress *SeasonProgress
 }
 
 // PreviewEpisode is a stored episode and what the policy would do with it.
@@ -113,6 +116,15 @@ func (s Service) Preview(ctx context.Context, who Principal, show core.RatingKey
 			return err
 		}
 		out = previewOf(list, p, now, kept)
+		progress, err := st.seasonProgress(ctx, list.Show)
+		if err != nil {
+			return err
+		}
+		for i := range out.Seasons {
+			if p, ok := progress[out.Seasons[i].Season]; ok {
+				out.Seasons[i].Progress = &p
+			}
+		}
 		first, last := 0, len(out.Episodes)
 		if season != nil {
 			first, _ = slices.BinarySearchFunc(out.Episodes, *season, func(e PreviewEpisode, n int) int { return cmp.Compare(e.Season, n) })

@@ -2,11 +2,13 @@ package admin_test
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/keep"
 )
 
 // previewed has the fixture's kept episode, S1E2 of show 9, among the four
@@ -109,5 +111,40 @@ func TestKeptPreviewRefusals(t *testing.T) {
 	spec := f.callAt("owner", "GET", "/ether/api/openapi.json", 200)
 	if ops, _ := spec["paths"].(map[string]any)["/ether/api/kept/{key}/preview"].(map[string]any); ops["get"] == nil {
 		t.Fatalf("reference misses the preview: %v", ops)
+	}
+}
+
+// A kept show's seasons say how far each has come, and its history which season
+// was searched.
+func TestKeptPreviewProgress(t *testing.T) {
+	f := newKeptFixture(t)
+	path := f.previewed()
+	ctx := t.Context()
+	show, err := f.svc.KeepShow(ctx, keep.Principal{ID: 44, Owner: true}, core.ShowKey(9), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for done := false; !done; {
+		if _, done, err = f.st.ReconcileShow(ctx, show.ID, f.svc.Episodes, 9); err != nil {
+			t.Fatal(err)
+		}
+	}
+	first := func() any {
+		return f.call("owner", "GET", path, 200)["seasons"].([]any)[1].(map[string]any)["progress"]
+	}
+	if got := fmt.Sprint(first()); got != "map[held:0 state:queued wanted:2]" {
+		t.Errorf("progress %s", got)
+	}
+	if _, err := f.db.ExecContext(ctx, `UPDATE keep_seasons SET waits='due',look_at=? WHERE show_key=?`, time.Date(2100, 1, 2, 0, 0, 0, 0, time.UTC).UnixMilli(), int64(core.ShowKey(9))); err != nil {
+		t.Fatal(err)
+	}
+	if got := fmt.Sprint(first()); got != "map[held:0 state:due until:2100-01-02T00:00:00Z wanted:2]" {
+		t.Errorf("progress %s", got)
+	}
+	if _, err := f.db.ExecContext(ctx, `INSERT INTO keep_history(title_key,event,at,first_at,result,detail) VALUES(?,?,1,1,'answered','{"season":1}')`, int64(core.ShowKey(9)), keep.EventSeasonSearched); err != nil {
+		t.Fatal(err)
+	}
+	if got := fmt.Sprint(f.call("owner", "GET", "/"+core.ShowKey(9).String(), 200)["history"]); !strings.Contains(got, "event:season-searched") || !strings.Contains(got, "season:1") {
+		t.Errorf("history %s", got)
 	}
 }
