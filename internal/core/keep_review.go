@@ -24,6 +24,9 @@ type KeepReview struct {
 	// reported only when the search reached a verdict: a search withheld
 	// for missing evidence, or one with a strict pin, reports zero.
 	IndexerRows int
+	// Ranked reports that what the search found was ranked, be it nothing:
+	// no strict pin chose, and nothing the ranking needs was missing.
+	Ranked bool
 }
 
 // KeepReviewVerdict is what a review's search lets it store.

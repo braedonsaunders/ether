@@ -184,6 +184,9 @@ func TestReviewSeasonVerdicts(t *testing.T) {
 		}
 		for _, r := range got {
 			out = append(out, r.Verdict(r.Err))
+			if r.Ranked == r.Strict {
+				t.Errorf("ranked %v with a pin %v", r.Ranked, r.Strict)
+			}
 		}
 		return out
 	}

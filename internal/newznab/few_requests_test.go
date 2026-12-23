@@ -1,0 +1,208 @@
+package newznab
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/braedonsaunders/ether/internal/config"
+	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/store"
+)
+
+func keepCtx(ctx context.Context) context.Context {
+	return core.WithIndexerPurpose(core.WithKeptBackground(ctx), core.IndexerPurposeKeep)
+}
+
+// A search with few requests asks a source by ID if it can and then by the main
+// title, and nothing else: no second title, no categories. A full search after
+// it still asks everything, and what that found answers both.
+func TestKeepFewRequests(t *testing.T) {
+	const caps = `<caps><limits max="100" default="100"/><searching><search available="yes" supportedParams="q"/><tv-search available="yes" supportedParams="%s"/></searching><categories><category id="5000" name="TV"><subcat id="5040" name="HD"/></category></categories></caps>`
+	const item = `<item><title>Paper.Lanterns.S02.1080p.WEB-DL.H264-GRP</title><guid>g1</guid><link>https://index.invalid/1</link><enclosure url="https://index.invalid/1" length="1000000000" type="application/x-bittorrent"/><torznab:attr name="infohash" value="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"/></item>`
+	const all, title = "q,season,ep,tvdbid,tmdbid,imdbid", "Paper Lanterns S02"
+	byID := func(q url.Values) bool { return q.Get("tvdbid") != "" }
+	byName := func(q url.Values) bool { return q.Get("q") == title }
+	for _, tc := range []struct {
+		name, protocol, params string
+		path                   string // the one that answers, other than /api
+		finds                  func(url.Values) bool
+		down                   bool
+		asks                   []string // "id" or the text of each query
+		full                   bool     // a full search asks more
+		answer                 core.SourceAnswer
+	}{
+		{name: "by id", protocol: "torrent", params: all, finds: byID, asks: []string{"id"}},
+		{name: "by name", protocol: "torrent", params: all, finds: byName, asks: []string{"id", title}},
+		{name: "nothing", protocol: "torrent", params: all, asks: []string{"id", title}, full: true},
+		{name: "nothing, no ids", protocol: "torrent", params: "q,season,ep", asks: []string{title}, full: true},
+		{name: "nothing, usenet", params: all, asks: []string{"id", title}, full: true},
+		{name: "another path", protocol: "torrent", params: all, path: "/api/newznab", asks: []string{"id", "id"}, full: true},
+		{name: "down", protocol: "torrent", params: all, down: true, asks: []string{"id"}, answer: core.SourceFailed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var asked []string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/xml")
+				q := r.URL.Query()
+				if q.Get("t") == "caps" {
+					fmt.Fprintf(w, caps, tc.params)
+					return
+				}
+				what := q.Get("q")
+				if what == "" {
+					what = "id"
+				}
+				asked = append(asked, what)
+				if tc.down {
+					w.WriteHeader(http.StatusInternalServerError)
+					return
+				}
+				if tc.path != "" && r.URL.Path != tc.path {
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				rows := ""
+				if tc.finds != nil && tc.finds(q) {
+					rows = item
+				}
+				fmt.Fprint(w, `<rss xmlns:torznab="http://torznab.com/schemas/2015/feed"><channel>`+rows+`</channel></rss>`)
+			}))
+			defer srv.Close()
+			cfg := testConfig(srv.URL)
+			cfg.Protocol = tc.protocol
+			c := New(cfg, nil, Options{HTTPClient: srv.Client()})
+			season := core.SearchRequest{Type: core.TypeEpisode, IDs: core.IDs{TVDB: 7, TMDB: 8, IMDB: "tt0000009"}, Title: "Paper Lanterns", OriginalTitle: "Papierlaternen", Season: 2}
+			few := core.WithFewRequests(keepCtx(t.Context()))
+			for round, want := range [][]string{tc.asks, nil} {
+				if tc.down && round > 0 {
+					break
+				}
+				asked = nil
+				ctx, answers := core.WithSourceAnswers(few)
+				rows, err := c.Search(ctx, season)
+				if (err != nil) != tc.down || (len(rows) > 0) != (tc.finds != nil) {
+					t.Fatal(rows, err)
+				}
+				if !slices.Equal(asked, want) {
+					t.Errorf("round %d asked %q, want %q", round, asked, want)
+				}
+				if _, unasked := answers.Unasked(); unasked || answers.Answered() != (tc.answer == core.SourceAnswered) {
+					t.Errorf("round %d: answered %v, unasked %v", round, answers.Answered(), unasked)
+				}
+			}
+			if tc.down {
+				return
+			}
+			asked = nil
+			if _, err := c.Search(keepCtx(t.Context()), season); err != nil || tc.full && len(asked) < 4 {
+				t.Errorf("a full search after it asked %q, %v", asked, err)
+			}
+			asked = nil
+			if _, err := c.Search(few, season); err != nil || len(asked) != 0 {
+				t.Errorf("after the full search it asked %q, %v", asked, err)
+			}
+		})
+	}
+}
+
+// Of an indexer's day a search with few requests leaves all that Keep has not
+// used beyond a quarter to the rest of Keep, and never uses up less than one.
+func TestKeepFewRequestsShare(t *testing.T) {
+	for _, tc := range []struct{ daily, few, keep int }{{20, 5, 5}, {3, 1, 0}, {4, 1, 1}} {
+		for _, mode := range []string{"memory", "database"} {
+			t.Run(fmt.Sprint(tc.daily, mode), func(t *testing.T) {
+				cfg := testConfig("https://index.invalid")
+				cfg.DailyLimit = tc.daily
+				clock := &fakeClock{t: time.Unix(1800000000, 0)}
+				c := New(cfg, nil, Options{Now: clock.now})
+				if mode == "database" {
+					c = New(cfg, store.OpenTest(t), Options{Now: clock.now})
+				}
+				spend := func(ctx context.Context, want int) {
+					t.Helper()
+					n := 0
+					var err error
+					for ; n <= tc.daily; n++ {
+						if err = c.reserve(ctx, "hit"); err != nil {
+							break
+						}
+					}
+					var share *core.KeepShareError
+					if n != want || !errors.As(err, &share) || !share.Until.After(clock.now()) {
+						t.Errorf("%d requests, want %d: %v", n, want, err)
+					}
+				}
+				spend(core.WithFewRequests(keepCtx(t.Context())), tc.few)
+				spend(keepCtx(t.Context()), tc.keep)
+			})
+		}
+	}
+}
+
+// What a fleet says of a search: who answered, and why nobody could be asked.
+func TestKeepSourceAnswers(t *testing.T) {
+	refused := func(ctx context.Context) error {
+		core.NoteKeepPolicy(ctx, core.KeepCoverageSignedOut)
+		return nil
+	}
+	for _, tc := range []struct {
+		name     string
+		search   func(context.Context) error
+		charge   bool
+		answered bool
+		unasked  bool
+		why      string
+	}{
+		{name: "nothing found", charge: true, answered: true},
+		{name: "nothing it could be asked", unasked: true},
+		{name: "signed out", search: refused, unasked: true, why: core.KeepCoverageSignedOut},
+		{name: "signed out, found out by a request", search: refused, charge: true, unasked: true, why: core.KeepCoverageSignedOut},
+		{name: "failed", search: func(context.Context) error { return core.ErrSourceUnavailable }, charge: true},
+		{name: "in part, with nothing", search: func(ctx context.Context) error { core.NoteSearchIncomplete(ctx); return nil }, charge: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := testConfig("https://site.invalid")
+			cfg.Kind, cfg.Definition, cfg.Protocol = "cardigann", "x", "torrent"
+			b := fewBackend(func(ctx context.Context, reserve func(context.Context, string) error) error {
+				if tc.charge {
+					if err := reserve(ctx, "hit"); err != nil {
+						return err
+					}
+				}
+				if tc.search != nil {
+					return tc.search(ctx)
+				}
+				return nil
+			})
+			c := New(cfg, nil, Options{Backend: func(config.Indexer) (Backend, error) { return b, nil }})
+			ctx, answers := core.WithSourceAnswers(keepCtx(t.Context()))
+			_, _ = c.Search(ctx, core.SearchRequest{Type: core.TypeEpisode, Title: "Paper Lanterns", Season: 2})
+			kinds, unasked := answers.Unasked()
+			if answers.Answered() != tc.answered || unasked != tc.unasked || strings.Join(kinds, ",") != tc.why {
+				t.Errorf("answered %v, unasked %v %q", answers.Answered(), unasked, kinds)
+			}
+		})
+	}
+}
+
+type fewBackend func(context.Context, func(context.Context, string) error) error
+
+func (b fewBackend) Search(ctx context.Context, _ core.SearchRequest, reserve func(context.Context, string) error) ([]core.Release, error) {
+	return nil, b(ctx, reserve)
+}
+
+func (b fewBackend) ResolveTorrent(_ context.Context, r core.Release, _ func(context.Context, string) error) (core.Release, error) {
+	return r, nil
+}
+
+func (b fewBackend) FetchNZB(context.Context, core.Release, func(context.Context, string) error) ([]byte, error) {
+	return nil, errors.New("not here")
+}

@@ -195,7 +195,7 @@ func (s *Service) rankForKeep(ctx context.Context, t *core.Title, profile string
 		return nil, core.ErrSourceUnavailable
 	}
 	if review != nil {
-		review.IndexerRows = indexerRows
+		review.IndexerRows, review.Ranked = indexerRows, !strict
 		review.NonTorrents = all - len(rows)
 		s.ruledOutForKeep(review, t, p, rows, ranked, gated, trace)
 	}

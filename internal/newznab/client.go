@@ -2091,7 +2091,7 @@ func (c *Client) requestSearch(ctx context.Context, params url.Values, id config
 	}
 	results, err := attempt(u)
 	// Each Keep fallback must release the prior guard before pacing again.
-	if err != nil && keepFlight(ctx) && c.canFallbackNewznabPath(err, usedNewznab) {
+	if err != nil && keepFlight(ctx) && !RequestsSpent(ctx) && c.canFallbackNewznabPath(err, usedNewznab) {
 		alt, aerr := c.apiURLForPath(params, id, true)
 		if aerr != nil {
 			return nil, aerr
@@ -2162,12 +2162,11 @@ func (c *Client) requestSearch(ctx context.Context, params url.Values, id config
 	return out, err
 }
 
-// Search implements core.Indexer.
 // primaryMissKey suffixes the cache key of a primary query that found
 // nothing for speculative work, which never asks the fallbacks.
 const primaryMissKey = "|primary-miss"
 
-func (c *Client) Search(ctx context.Context, req core.SearchRequest) ([]core.Release, error) {
+func (c *Client) search(ctx context.Context, req core.SearchRequest) ([]core.Release, error) {
 	// Its own record of private copies, stored with its cached results.
 	ctx, _ = core.WithPrivateHashes(ctx)
 	ctx, cancelBudget := c.withSearchBudget(ctx)
@@ -2221,7 +2220,12 @@ func (c *Client) Search(ctx context.Context, req core.SearchRequest) ([]core.Rel
 	if req.Fresh && !cacheOnly {
 		ctx = context.WithValue(ctx, freshSearchKey{}, true)
 	} else {
-		if cached, ok := c.cacheGet(ctx, key); ok {
+		cached, ok := c.cacheGet(ctx, key)
+		if !ok && core.FewRequests(ctx) {
+			cached, ok = c.cacheGet(ctx, key+fewKey)
+		}
+		if ok {
+			noteKnown(ctx)
 			if debuggate.Enabled(ctx, c.logger()) {
 				c.logger().Debug("newznab search cache hit", append([]any{"purpose", usagePurpose(ctx), "results", len(cached)}, safeRequestLogAttrs(req)...)...)
 			}
@@ -2253,10 +2257,17 @@ func (c *Client) Search(ctx context.Context, req core.SearchRequest) ([]core.Rel
 	if keepFlight(ctx) && !req.Fresh {
 		c.cacheMu.RLock()
 		until := c.keepEmpty[key]
+		if few := c.keepEmpty[key+fewKey]; core.FewRequests(ctx) && few.After(until) {
+			until = few
+		}
 		c.cacheMu.RUnlock()
 		if c.now().Before(until) {
+			noteKnown(ctx)
 			return nil, nil
 		}
+	}
+	if core.FewRequests(ctx) {
+		key += fewKey
 	}
 	unattendedAddon := cfg.IsAddon() && core.UnattendedIndexerSearch(ctx)
 	backgroundCategory := cacheOnly && unattendedAddon && req.Category != "" &&
@@ -2348,6 +2359,9 @@ func (c *Client) Search(ctx context.Context, req core.SearchRequest) ([]core.Rel
 	usesDefaultCat = usesDefaultCat && !animeOnly(cfg, caps)
 	routeSearchAttempts(attempts, cats, usesDefaultCat, catState.mode)
 	attempts = c.uniqueSearchAttempts(attempts, id)
+	if core.FewRequests(ctx) {
+		attempts, primaryCount = fewAttempts(attempts), 1
+	}
 	if len(attempts) == 0 {
 		return nil, fmt.Errorf("newznab: search request has no usable identifiers")
 	}
@@ -2462,7 +2476,10 @@ func (c *Client) Search(ctx context.Context, req core.SearchRequest) ([]core.Rel
 		return nil, firstErr
 	}
 	rest := attempts[primaryCount:]
-	canProbeCats := usesDefaultCat && !catState.verified && catState.mode == searchCatDefault &&
+	if RequestsSpent(ctx) {
+		rest = nil
+	}
+	canProbeCats := !core.FewRequests(ctx) && usesDefaultCat && !catState.verified && catState.mode == searchCatDefault &&
 		len(capsSubcategories(caps, isTVRequest(req))) > 0
 	fallbacks, _ := ctx.Value(searchFallbackKey{}).(searchFallbacks)
 	if (len(rest) > 0 || canProbeCats) && fallbacks.appliesTo(c) {

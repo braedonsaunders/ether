@@ -713,6 +713,9 @@ func (m *Manager) searchClientCoalescedWith(ctx context.Context, cl *Client, req
 		return cl.SearchWith(ctx, req, arrived)
 	}
 	key := cl.indexerID() + "|" + cacheKey(cl, req)
+	if core.FewRequests(ctx) {
+		key += fewKey // a full search must not take its answer
+	}
 	if req.Fresh {
 		key += "|fresh"
 	}

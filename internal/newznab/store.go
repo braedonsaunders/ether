@@ -559,10 +559,19 @@ func reserveBudget(c *Client, ctx context.Context, kind string, timeout time.Dur
 	var refusedBound budgetCeiling
 	var refusedUsed int
 	check := func(snap budgetSnapshot) error {
+		if daily := lowerLimit(cfg.DailyLimit, snap.apiMax); core.FewRequests(ctx) && kind == "hit" && !cfg.UnlimitedDailyLimit && daily > 0 && daily/4 == 0 {
+			// Its share is nothing on any day.
+			return &core.KeepPolicyError{Kind: core.KeepCoverageSourceLimit, Err: budgetError()}
+		}
 		refused := func(b budgetSnapshot) (budgetCeiling, int, bool) {
 			if keepGrab != nil || kind == "hit" && keepFlight(ctx) {
-				if used, half, limited := keepHalf(cfg, b, kind); limited && used >= half {
-					return budgetCeiling{metric: ceilings[0].metric, limit: half}, used, true
+				if used, share, limited := keepHalf(cfg, b, kind); limited {
+					if kind == "hit" && core.FewRequests(ctx) {
+						share /= 2 // a quarter, of all Keep has used
+					}
+					if used >= share {
+						return budgetCeiling{metric: ceilings[0].metric, limit: share}, used, true
+					}
 				}
 			}
 			if bound, exhausted := ceilings.exhausted(b.local); exhausted {
@@ -640,7 +649,7 @@ func reserveBudget(c *Client, ctx context.Context, kind string, timeout time.Dur
 		return nil, err
 	}
 	reserved = true
-	return func(sent bool) error {
+	return countRequest(ctx, kind, func(sent bool) error {
 		billed, err := finish(sent)
 		if !sent {
 			settle(0)
@@ -673,7 +682,7 @@ func reserveBudget(c *Client, ctx context.Context, kind string, timeout time.Dur
 			}
 		}
 		return nil
-	}, nil
+	}), nil
 }
 
 func (c *Client) reserveMemoryBudget(ep quotaEndpoint, day, kind string, feed, pending, keep bool, check func(budgetSnapshot) error) (func(bool) (bool, error), error) {

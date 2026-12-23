@@ -1,0 +1,473 @@
+package keep
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"reflect"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/store"
+)
+
+// autoFixture is a seasonFixture whose search also says what its sources did.
+type autoFixture struct {
+	*seasonFixture
+	few []bool // whether each search was held to few requests
+	// part is how the one source took part, and why.
+	part core.SourceAnswer
+	why  string
+	// unranked: the episodes could not be ranked.
+	unranked bool
+}
+
+func newAutoFixture(t *testing.T) *autoFixture {
+	f := &autoFixture{seasonFixture: newSeasonFixture(t)}
+	f.sources(f.seasonFixture)
+	return f
+}
+
+// sources has the searches of n say what the sources of f did.
+func (f *autoFixture) sources(n *seasonFixture) {
+	review := n.svc.ReviewSeason
+	n.svc.ReviewSeason = func(ctx context.Context, episodes []core.KeepSeasonEpisode) ([]core.KeepSeasonReview, error) {
+		f.few = append(f.few, core.FewRequests(core.WithKeptBackground(ctx)))
+		if f.why != "" {
+			core.NoteSourceAnswer(ctx, f.part, f.why)
+		} else {
+			core.NoteSourceAnswer(ctx, f.part)
+		}
+		found, err := review(ctx, episodes)
+		for i := range found {
+			found[i].Ranked = !found[i].Strict && !f.unranked
+		}
+		return found, err
+	}
+}
+
+func (f *autoFixture) auto(numbers ...int) SeasonSearch {
+	f.Helper()
+	return must(f.svc.SearchSeasonAuto(f.Context(), core.ShowKey(5), 1, seasonEps(numbers...)))
+}
+
+func seasonEps(numbers ...int) (keys []core.RatingKey) {
+	for _, n := range numbers {
+		keys = append(keys, seasonEp(n))
+	}
+	return keys
+}
+
+func (f *autoFixture) wait(n int) SeasonWait {
+	f.Helper()
+	return must(f.s.SeasonWaits(f.Context(), core.ShowKey(5), 1))[seasonEp(n)]
+}
+
+func nothing(e []core.KeepSeasonEpisode) ([]core.KeepSeasonReview, error) {
+	return make([]core.KeepSeasonReview, len(e)), nil
+}
+
+func silent(e []core.KeepSeasonEpisode) ([]core.KeepSeasonReview, error) {
+	return slices.Repeat([]core.KeepSeasonReview{{Err: core.ErrSourceUnavailable}}, len(e)), nil
+}
+
+func TestSeasonWaitNext(t *testing.T) {
+	const day = 24 * time.Hour
+	at := func(d time.Duration) time.Time { return testEpoch.Add(d) }
+	for _, tc := range []struct {
+		name string
+		wait SeasonWait
+		next time.Time // zero for none
+	}{
+		{"out when it was kept", SeasonWait{Out: at(-day), Kept: at(0)}, at(0)},
+		{"out since", SeasonWait{Out: at(day), Kept: at(0)}, at(2 * day)},
+		{"not out", SeasonWait{Kept: at(0)}, time.Time{}},
+		{"ranked once", SeasonWait{Out: at(-day), Kept: at(0), Searches: 1, Searched: at(day)}, at(4 * day)},
+		{"ranked twice", SeasonWait{Out: at(-day), Kept: at(0), Searches: 2, Searched: at(day)}, at(5 * day)},
+		{"ranked three times", SeasonWait{Out: at(-day), Kept: at(0), Searches: 3, Searched: at(day)}, time.Time{}},
+		{"ranked for a person before it was due", SeasonWait{Out: at(10 * day), Kept: at(0), Searches: 1, Searched: at(day)}, at(11 * day)},
+		{"no answer", SeasonWait{Out: at(-day), Kept: at(0), Tries: 1, Tried: at(day)}, at(day + time.Hour)},
+		{"no answer twice", SeasonWait{Out: at(-day), Kept: at(0), Tries: 2, Tried: at(day)}, at(day + 6*time.Hour)},
+		{"no answer six times", SeasonWait{Out: at(-day), Kept: at(0), Tries: 6, Tried: at(day)}, at(2 * day)},
+		{"no answer seven times", SeasonWait{Out: at(-day), Kept: at(0), Tries: 7, Tried: at(day)}, at(4 * day)},
+		{"no answer after a search", SeasonWait{Out: at(-day), Kept: at(0), Searches: 1, Searched: at(day), Tries: 1, Tried: at(4 * day)}, at(4*day + time.Hour)},
+		{"no answer seven times after two searches", SeasonWait{Out: at(-day), Kept: at(0), Searches: 2, Searched: at(day), Tries: 7, Tried: at(9 * day)}, time.Time{}},
+	} {
+		if next, ok := tc.wait.Next(); !next.Equal(tc.next) || ok == tc.next.IsZero() {
+			t.Errorf("%s: %s, %v; want %s", tc.name, next, ok, tc.next)
+		}
+	}
+}
+
+// Whatever the searches bring, each is due later than the one before, and
+// there are none after three times seven.
+func TestSeasonWaitsEnd(t *testing.T) {
+	type state struct{ searches, tries int }
+	seen := map[state]bool{}
+	var most int
+	var follow func(w SeasonWait, before time.Time, n int)
+	follow = func(w SeasonWait, before time.Time, n int) {
+		most = max(most, n)
+		next, ok := w.Next()
+		if !ok || seen[state{w.Searches, w.Tries}] {
+			return
+		}
+		seen[state{w.Searches, w.Tries}] = true
+		if n > 0 && !next.After(before) || n > 3*maxSeasonTries {
+			t.Fatalf("search %d is due at %s, after one at %s: %+v", n+1, next, before, w)
+		}
+		began := w.settled()
+		began.Tries, began.Tried = began.Tries+1, next
+		follow(began, next, n+1) // no answer, or the server stopped
+		began.Searches, began.Searched, began.Tries, began.Tried = began.Searches+1, next, 0, time.Time{}
+		follow(began, next, n+1)
+	}
+	follow(SeasonWait{Out: testEpoch, Kept: testEpoch}, time.Time{}, 0)
+	if most != 3*maxSeasonTries {
+		t.Errorf("%d searches at most, want %d", most, 3*maxSeasonTries)
+	}
+}
+
+// Only the missing episodes named are ranked, with few requests, and each is
+// told apart. A person's search counts for all it ranked.
+func TestSeasonAuto(t *testing.T) {
+	f := newAutoFixture(t)
+	f.titles[seasonEp(3)].Released = testEpoch.Add(time.Hour)
+	got := f.auto(3, 2, 4)
+	if !got.Started || got.Outcome != SeasonAnswered || !slices.Equal(got.Ranked, seasonEps(2)) || !slices.Equal(got.NotRanked, seasonEps(3, 4)) {
+		t.Fatalf("%+v", got)
+	}
+	if !reflect.DeepEqual(f.asked, [][]int{{2}}) || !f.few[0] {
+		t.Errorf("ranked for %v, few %v", f.asked, f.few)
+	}
+	if l := f.read(2); l.State != CandidatesReady || len(l.Eligible) != 3 || l.Eligible[0].Token == "" || !l.NextSearchAt.IsZero() {
+		t.Errorf("the list %+v", l)
+	}
+	if l := f.read(1); l.State != CandidatesNone || !l.Unranked {
+		t.Errorf("another's %+v", l)
+	}
+	want := SeasonWait{Searches: 1, Searched: f.clock.db}
+	if w := f.wait(2); w.Searches != 1 || !w.Searched.Equal(want.Searched) || w.Tries != 0 || !w.Tried.IsZero() {
+		t.Errorf("ranked: %+v", w)
+	}
+	if w := f.wait(3); w.Searches != 0 || w.Tries != 1 || !w.Tried.Equal(f.clock.db) {
+		t.Errorf("not out: %+v", w)
+	}
+	if w := f.wait(1); w != (SeasonWait{}) {
+		t.Errorf("not named: %+v", w)
+	}
+	f.clock.db = f.clock.db.Add(time.Minute)
+	f.press(1) // it does not rest for a person
+	if f.few[1] || f.searched.Load() != 2 {
+		t.Errorf("a press: few %v, %d searches", f.few, f.searched.Load())
+	}
+	for n, searches := range map[int]int{1: 1, 2: 2, 3: 0} {
+		if w := f.wait(n); w.Searches != searches {
+			t.Errorf("after the press, episode %d: %+v", n, w)
+		}
+	}
+}
+
+// A press in the same millisecond as one in the background is a person's search
+// all the same: it rests, and its list is let be.
+func TestSeasonPressAtOnceAfterAuto(t *testing.T) {
+	f := newAutoFixture(t)
+	f.auto(1)
+	if l := f.press(1); !l.NextSearchAt.Equal(testEpoch.Add(seasonRest)) {
+		t.Errorf("the next is at %s", l.NextSearchAt)
+	}
+	f.press(1)
+	if f.searched.Load() != 2 {
+		t.Errorf("%d searches", f.searched.Load())
+	}
+	f.clock.db = testEpoch.Add(candidateWindow - time.Millisecond)
+	if got := f.auto(1); got.Started || !got.NotBefore.Equal(testEpoch.Add(candidateWindow)) {
+		t.Errorf("%+v", got)
+	}
+}
+
+// What came of a search, for the caller and in the rows.
+func TestSeasonAutoOutcomes(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		set      func(*autoFixture)
+		outcome  string
+		why      []string
+		searches int
+		state    string
+	}{
+		{"nothing found", func(f *autoFixture) { f.review = nothing }, SeasonAnswered, nil, 1, SeasonDone},
+		{"nothing found, another source down", func(f *autoFixture) { f.review = silent }, SeasonAnswered, nil, 1, SeasonFailed},
+		{"no answer", func(f *autoFixture) { f.review, f.part = silent, core.SourceFailed }, SeasonUnanswered, nil, 0, SeasonFailed},
+		{"broken", func(f *autoFixture) {
+			f.part = core.SourceFailed
+			f.review = func([]core.KeepSeasonEpisode) ([]core.KeepSeasonReview, error) { return nil, errors.New("down") }
+		}, SeasonUnanswered, nil, 0, SeasonFailed},
+		{"refused", func(f *autoFixture) {
+			f.review, f.part, f.why = nothing, core.SourceRefused, core.KeepCoverageSignedOut
+		}, SeasonUnasked, []string{core.KeepCoverageSignedOut}, 0, SeasonFailed},
+		{"no source", func(f *autoFixture) { f.review, f.part = nothing, core.SourceUnused }, SeasonUnasked, []string{UnaskedNoSource}, 0, SeasonFailed},
+		{"numbers not known", func(f *autoFixture) {
+			f.review, f.part, f.unranked = silent, core.SourceUnused, true
+		}, SeasonUnanswered, nil, 0, SeasonFailed},
+		{"pinned", func(f *autoFixture) {
+			must(f.db.ExecContext(f.Context(), `INSERT INTO resolver_pins(rating_key,release_id,release_json,pinned_at) VALUES(?,'p','{}',1)`, seasonEp(1)))
+		}, SeasonUnanswered, nil, 0, SeasonFailed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newAutoFixture(t)
+			tc.set(f)
+			got := f.auto(1)
+			if !got.Started || got.Outcome != tc.outcome || !slices.Equal(got.Why, tc.why) || (len(got.Ranked) == 1) != (tc.searches == 1) || len(got.Ranked)+len(got.NotRanked) != 1 {
+				t.Errorf("%+v", got)
+			}
+			if w := f.wait(1); w.Searches != tc.searches || w.Tries != 1-tc.searches {
+				t.Errorf("counted %+v", w)
+			}
+			if l := f.read(1); l.Search != tc.state {
+				t.Errorf("state %s, want %s", l.Search, tc.state)
+			}
+		})
+	}
+}
+
+// Seven tries without an answer are one search with the next start.
+func TestSeasonAutoTries(t *testing.T) {
+	f := newAutoFixture(t)
+	f.review, f.part = silent, core.SourceFailed
+	for range maxSeasonTries {
+		f.auto(1)
+		f.clock.db = f.clock.db.Add(seasonPace)
+	}
+	last := f.clock.db.Add(-seasonPace)
+	if w := f.wait(1); w.Searches != 0 || w.Tries != maxSeasonTries {
+		t.Fatalf("%+v", w)
+	}
+	f.auto(1)
+	if w := f.wait(1); w.Searches != 1 || !w.Searched.Equal(last) || w.Tries != 1 {
+		t.Errorf("the next start: %+v", w)
+	}
+}
+
+// More than a search ranks: the others come first the next time.
+func TestSeasonAutoMany(t *testing.T) {
+	f := newAutoFixture(t)
+	var all []int
+	for n := 1; n <= 120; n++ {
+		if f.titles[seasonEp(n)] == nil {
+			f.titles[seasonEp(n)] = &core.Title{Key: seasonEp(n), Type: core.TypeEpisode, Season: 1, Episode: n, Released: testEpoch.AddDate(-1, 0, 0)}
+		}
+		if n > 3 {
+			f.keep(n)
+		}
+		all = append(all, n)
+	}
+	f.review = nothing
+	first := f.auto(all...)
+	if len(first.Ranked) != maxSeasonEpisodes || !slices.Equal(first.NotRanked, seasonEps(all[maxSeasonEpisodes:]...)) {
+		t.Fatalf("%d ranked, not %v", len(first.Ranked), first.NotRanked)
+	}
+	f.clock.db = f.clock.db.Add(seasonPace)
+	second := f.auto(all...)
+	if len(second.Ranked) != maxSeasonEpisodes || !slices.Equal(second.NotRanked, seasonEps(all[80:100]...)) {
+		t.Errorf("then %d ranked, not %v", len(second.Ranked), second.NotRanked)
+	}
+}
+
+// When a search in the background does not start, until when, and that it then
+// leaves everything as it was.
+func TestSeasonAutoHeldBack(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		first func(*autoFixture)
+		until time.Duration // from the epoch
+	}{
+		{"a list of a person's", func(f *autoFixture) { f.press(1) }, candidateWindow},
+		{"an empty list of a person's", func(f *autoFixture) { f.review = nothing; f.press(1) }, candidateWindow},
+		{"a press that failed", func(f *autoFixture) {
+			f.review = silent
+			_, _ = f.svc.SearchSeason(f.Context(), f.manager, seasonEp(1))
+		}, seasonRest},
+		{"a press on a server that stopped", func(f *autoFixture) { f.crash() }, seasonRest},
+		{"another in the background", func(f *autoFixture) { f.auto(1) }, seasonPace},
+		{"one on a server that stopped", func(f *autoFixture) { f.crashAuto() }, seasonPace},
+		{"one for another season", func(f *autoFixture) {
+			next := core.EpisodeKey(5, 2, 1)
+			must(f.svc.Keep(f.Context(), Principal{Owner: true, ID: 1}, next))
+			must(f.svc.SearchSeasonAuto(f.Context(), core.ShowKey(5), 2, []core.RatingKey{next}))
+		}, seasonPace},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newAutoFixture(t)
+			tc.first(f)
+			before, list, wait := f.searched.Load(), f.readAny(1), f.wait(1)
+			f.clock.db = testEpoch.Add(tc.until - time.Millisecond)
+			got := f.auto(1)
+			if got.Started || !got.NotBefore.Equal(testEpoch.Add(tc.until)) || !slices.Equal(got.NotRanked, seasonEps(1)) || f.searched.Load() != before {
+				t.Errorf("%+v, %d searches", got, f.searched.Load()-before)
+			}
+			if after := f.readAny(1); !reflect.DeepEqual(after.Eligible, list.Eligible) || f.wait(1) != wait {
+				t.Errorf("it changed the list %+v or %+v", after, f.wait(1))
+			}
+			f.clock.db = testEpoch.Add(tc.until)
+			f.review = nothing
+			if got := f.auto(1); !got.Started || got.Outcome != SeasonAnswered {
+				t.Errorf("then %+v", got)
+			}
+		})
+	}
+}
+
+func (f *autoFixture) readAny(n int) SeasonCandidates {
+	f.Helper()
+	return must(f.svc.SeasonCandidates(f.Context(), f.manager, seasonEp(n)))
+}
+
+// crashAuto leaves a search in the background as a server does that stops in it.
+func (f *autoFixture) crashAuto() {
+	f.Helper()
+	if _, reserved, err := f.s.startSeason(f.Context(), seasonKey{core.ShowKey(5), 1}, "gone in the background", nil, nil, &automaticStart{missing: seasonEps(1)}); err != nil || !reserved {
+		f.Fatal(reserved, err)
+	}
+}
+
+// A search a server did not finish has counted as one without an answer, and
+// holds a press back only as long as it could have run.
+func TestSeasonAutoCrash(t *testing.T) {
+	f := newAutoFixture(t)
+	f.crashAuto()
+	if w := f.wait(1); w.Tries != 1 || w.Searches != 0 {
+		t.Errorf("%+v", w)
+	}
+	if l := f.read(1); l.Search != SeasonSearching {
+		t.Errorf("state %s", l.Search)
+	}
+	f.clock.db = f.clock.db.Add(seasonDeadline)
+	if l := f.read(1); l.Search != SeasonFailed || !l.NextSearchAt.IsZero() {
+		t.Errorf("later %+v", l)
+	}
+	if l := f.press(1); l.State != CandidatesReady || f.searched.Load() != 1 {
+		t.Errorf("a press %+v, %d searches", l, f.searched.Load())
+	}
+}
+
+// A press while one runs in the background, here or on another server, says at
+// once that the season is searched, and its own search follows. Neither runs
+// beside the other.
+func TestSeasonPressDuringAuto(t *testing.T) {
+	for _, where := range []string{"same server", "another"} {
+		t.Run(where, func(t *testing.T) {
+			f := newAutoFixture(t)
+			presser := f.seasonFixture
+			if where == "another" {
+				presser = f.node()
+				f.sources(presser)
+			}
+			f.keep(4)
+			f.before = func() {
+				f.before = nil
+				own := presser.searched.Load()
+				for _, n := range []int{4, 1} {
+					got := must(presser.svc.SearchSeason(t.Context(), f.manager, seasonEp(n)))
+					if got.Search != SeasonSearching || got.Season != 1 || got.Unranked {
+						t.Errorf("episode %d: %+v", n, got)
+					}
+				}
+				time.Sleep(2 * automaticPoll)
+				if n := presser.searched.Load(); n != own {
+					t.Errorf("%d searches beside it", n-own)
+				}
+			}
+			if got := f.auto(2); got.Outcome != SeasonAnswered {
+				t.Errorf("%+v", got)
+			}
+			deadline := time.Now().Add(30 * time.Second)
+			for presser.read(4).State != CandidatesReady && time.Now().Before(deadline) {
+				time.Sleep(20 * time.Millisecond)
+			}
+			// Joins the search that is about to end, or asks nobody.
+			presser.press(1)
+			total := f.searched.Load()
+			if where == "another" {
+				total += presser.searched.Load()
+			}
+			if l := presser.read(4); l.State != CandidatesReady || total != 2 || !reflect.DeepEqual(f.few, []bool{true, false}) {
+				t.Errorf("%+v, %d searches, few %v", l, total, f.few)
+			}
+		})
+	}
+}
+
+// None starts while a person's search runs, on this server or another.
+func TestSeasonAutoDuringPress(t *testing.T) {
+	f := newAutoFixture(t)
+	other := f.node()
+	f.before = func() {
+		for name, svc := range map[string]Service{"same": f.svc, "another": other.svc} {
+			got, err := svc.SearchSeasonAuto(t.Context(), core.ShowKey(5), 1, seasonEps(1))
+			if err != nil || got.Started || !got.NotBefore.Equal(testEpoch.Add(seasonRest)) {
+				t.Errorf("%s server: %+v, %v", name, got, err)
+			}
+		}
+	}
+	f.press(1)
+	if f.searched.Load() != 1 || other.searched.Load() != 0 {
+		t.Errorf("%d and %d searches", f.searched.Load(), other.searched.Load())
+	}
+}
+
+// A server that does not lead any more starts none and leaves no trace; before
+// the step there are none, and a press works.
+func TestSeasonAutoRefused(t *testing.T) {
+	f := newAutoFixture(t)
+	led := f.svc
+	led.Store = f.s.AsLeader("gone", 7)
+	_, err := led.SearchSeasonAuto(t.Context(), core.ShowKey(5), 1, seasonEps(1))
+	var rows int
+	check(t, f.db.QueryRowContext(t.Context(), `SELECT COUNT(*) FROM keep_season_searches`).Scan(&rows))
+	if !errors.Is(err, ErrNotLeader) || f.searched.Load() != 0 || rows != 0 {
+		t.Errorf("%v, %d searches, %d rows", err, f.searched.Load(), rows)
+	}
+
+	ctx := t.Context()
+	db := must(store.OpenMemory(store.WithMigrationCeiling(ctx, map[string]int{"keep": seasonAutoStep - 1})))
+	defer db.Close()
+	must(db.ExecContext(ctx, pinsTable))
+	old := &seasonFixture{T: t, db: db, clock: &testClock{t: testEpoch, db: testEpoch}, manager: f.manager, kept: map[int]Keep{}, titles: f.titles}
+	old.s = old.clock.store(db)
+	old.service(old.s)
+	old.review = old.packAndSingles
+	old.keep(1)
+	if _, err := old.svc.SearchSeasonAuto(ctx, core.ShowKey(5), 1, seasonEps(1)); !errors.Is(err, ErrPending) {
+		t.Errorf("before the step: %v", err)
+	}
+	if l := old.press(1); l.State != CandidatesReady || l.NextSearchAt.IsZero() {
+		t.Errorf("a press before the step: %+v", l)
+	}
+}
+
+// The household's last start is read from its index.
+func TestSeasonPacePlan(t *testing.T) {
+	f := newAutoFixture(t)
+	if store.DialectOf(f.db) == store.Postgres {
+		t.Skip("a table this small is read whole on PostgreSQL")
+	}
+	for n := range 50 {
+		must(f.db.ExecContext(t.Context(), `INSERT INTO keep_season_searches(show_key,season,search_id,started_at,state,auto_started_at) VALUES(?,1,'',1,'done',?)`, n+100, n))
+	}
+	rows := must(f.db.QueryContext(t.Context(), `EXPLAIN QUERY PLAN `+lastAutomaticSQL, 40))
+	defer rows.Close()
+	var plan string
+	for rows.Next() {
+		var id, parent, unused int
+		var detail string
+		check(t, rows.Scan(&id, &parent, &unused, &detail))
+		plan += fmt.Sprintln(detail)
+	}
+	if want := "keep_season_searches_auto"; !strings.Contains(plan, want) {
+		t.Errorf("plan without %s:\n%s", want, plan)
+	}
+}

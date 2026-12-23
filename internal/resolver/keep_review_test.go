@@ -310,6 +310,9 @@ func TestKeepReviewVerdicts(t *testing.T) {
 			t.Cleanup(func() { _ = s.Close() })
 			review, err := s.ReviewForKeep(t.Context(), movie.title(), movie.profile)
 			listed := len(review.Eligible)+len(review.RuledOut) > 0
+			if !review.Ranked {
+				t.Error("what the sources gave was not ranked")
+			}
 			if review.IndexerRows != tc.rows || review.Verdict(err) != tc.verdict || listed != tc.listed {
 				t.Fatalf("indexer rows %d, verdict %d, listed %v, err %v", review.IndexerRows, review.Verdict(err), listed, err)
 			}
@@ -353,6 +356,9 @@ func TestKeepReviewVerdicts(t *testing.T) {
 				profile = "deleted"
 			}
 			review, err := tc.service(t).ReviewForKeep(t.Context(), movie.title(), profile)
+			if review.Ranked != (tc.name == "no indexer") {
+				t.Errorf("ranked %v", review.Ranked)
+			}
 			if review.Verdict(err) != tc.verdict {
 				t.Fatalf("verdict %d, review %+v, err %v", review.Verdict(err), review, err)
 			}

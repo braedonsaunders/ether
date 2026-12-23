@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -57,5 +58,38 @@ func TestKeepSearchAllowance(t *testing.T) {
 				t.Fatal("combined limit", err)
 			}
 		})
+	}
+}
+
+// A search with few requests has a quarter of a plugin's day, at least one, as
+// far as the rest of Keep has not used it, and is told when there is room again.
+func TestKeepFewSearchesShare(t *testing.T) {
+	for _, tc := range []struct{ daily, few, keep int }{{12, 3, 3}, {3, 1, 0}} {
+		s := NewStreamSources(nil)
+		clock := &fakeClock{t: time.Unix(1_800_000_000, 0)}
+		s.now = clock.now
+		r := plugins.Record{ID: "plugin"}
+		if err := json.Unmarshal(fmt.Appendf(nil, `{"ether":{"contributes":{"source":{"limits":{"dailySearches":%d}}}}}`, tc.daily), &r.Manifest); err != nil {
+			t.Fatal(err)
+		}
+		keep := core.WithKeptBackground(core.WithIndexerPurpose(t.Context(), core.IndexerPurposeKeep))
+		first := clock.now()
+		for _, turn := range []struct {
+			ctx  context.Context
+			want int
+		}{{core.WithFewRequests(keep), tc.few}, {keep, tc.keep}} {
+			n := 0
+			var err error
+			for ; n <= tc.daily; n++ {
+				if err = s.spendSearch(turn.ctx, r, func(context.Context, string) error { return nil }); err != nil {
+					break
+				}
+				clock.add(time.Minute)
+			}
+			var share *core.KeepShareError
+			if n != turn.want || !errors.As(err, &share) || !share.Until.Equal(first.Add(24*time.Hour+time.Second)) {
+				t.Errorf("%d a day: %d searches, want %d: %v", tc.daily, n, turn.want, err)
+			}
+		}
 	}
 }

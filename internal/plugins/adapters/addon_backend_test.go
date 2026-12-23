@@ -813,3 +813,19 @@ func TestRefusedSearchKeepsIndexerBudget(t *testing.T) {
 		})
 	}
 }
+
+// A plugin is asked once by a search with few requests, and its answer is whole.
+func TestKeepFewRequestsPlugin(t *testing.T) {
+	env := newStreamTestEnv(t)
+	fake := &streamAddon{streams: map[string]string{"/stream/series/tt0903747:1:1.json": abSeasonPacks}}
+	rec := env.installAddon("https://addon.example/manifest.json", abManifest, fake)
+	b := env.addonBackend(rec, "ix1")
+	c := newznab.New(config.Indexer{ID: "ix1", Name: "addon", Kind: config.IndexerKindAddon, Plugin: rec.ID, Enabled: true, UnlimitedDailyLimit: true}, nil,
+		newznab.Options{Backend: func(config.Indexer) (newznab.Backend, error) { return b, nil }})
+	ctx := core.WithFewRequests(core.WithKeptBackground(core.WithIndexerPurpose(t.Context(), core.IndexerPurposeKeep)))
+	ctx, answers := core.WithSourceAnswers(ctx)
+	rows, err := c.Search(ctx, core.SearchRequest{Type: core.TypeEpisode, IDs: core.IDs{IMDB: "0903747"}, Title: "Show", Season: 1})
+	if got := fake.asked(); err != nil || len(rows) != 2 || len(got) != 1 || !answers.Answered() {
+		t.Errorf("asked %q, %d rows, %v", got, len(rows), err)
+	}
+}
