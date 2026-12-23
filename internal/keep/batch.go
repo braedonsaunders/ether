@@ -108,12 +108,14 @@ func (l *TitleLoss) repair() Repair {
 	switch {
 	case l == nil:
 		return RepairNone
+	case l.Waits == lossAnother:
+		return RepairAnother
 	case l.Waits == lossNoAccount:
 		return RepairLost
-	case l.Cause != lossGone:
-		return RepairNone
-	case l.Waits == lossAddsOff:
+	case l.Waits == lossAddsOff && l.Cause == lossGone:
 		return RepairAddsOff
+	case l.Waits == "" && l.Cause != lossGone: // nothing is decided for it yet
+		return RepairNone
 	case slices.Contains([]string{"", lossAllowance, lossDaily, lossWait, lossWithPack, lossSearch}, l.Waits):
 		return RepairQueued
 	}
@@ -132,10 +134,14 @@ func (s *Store) titleLosses(ctx context.Context, where string, now time.Time, ar
 		var account string
 		l := &TitleLoss{}
 		err := rows.Scan(&keep, &l.Cause, &at, &l.Times, &due, &l.Waits, &account, &hold, &l.need)
-		l.At = fromMS(at)
+		if l.At = fromMS(at); l.Waits == lossWaitLong {
+			l.Waits = lossWait
+		}
 		switch {
 		case due == -1:
-			l.Waits, working[keep] = "", LostTorrent{hold, account}
+			if working[keep] = (LostTorrent{hold, account}); l.Waits != lossAnother {
+				l.Waits = ""
+			}
 		case due > ms(now):
 			l.Next = fromMS(due)
 		case l.Waits == "" || l.Waits == lossAllowance:
@@ -159,7 +165,8 @@ func (s *Store) titleLosses(ctx context.Context, where string, now time.Time, ar
 }
 
 // lossJobsSQL selects the jobs at work for titles whose loss waits for one.
-const lossJobsSQL = `SELECT l.keep_id,l.hold_id,l.account_fp,j.kind='put-back',COALESCE(j.due_at,0) FROM keep_losses l JOIN keep_jobs j ON j.keep_id=l.keep_id AND j.status IN ` + activeStatus + ` WHERE l.ended IS NULL AND l.due IS NULL`
+// repairs: it puts the torrent back.
+const lossJobsSQL = `SELECT l.keep_id,l.hold_id,l.account_fp,j.kind='put-back' AND l.why<>'another' AS repairs,COALESCE(j.due_at,0) FROM keep_losses l JOIN keep_jobs j ON j.keep_id=l.keep_id AND j.status IN ` + activeStatus + ` WHERE l.ended IS NULL AND l.due IS NULL`
 
 // waitingLosses says of the losses whose torrents are in working what job they
 // wait for, and when that goes on, if it waits itself: the repair that another
@@ -197,7 +204,9 @@ func (s *Store) waitingLosses(ctx context.Context, losses map[int64]*TitleLoss, 
 				losses[keep].Waits, losses[keep].Next = lossWithPack, j.at
 			}
 		} else if j, ok := own[keep]; ok {
-			losses[keep].Waits, losses[keep].Next = lossSearch, j.at
+			if losses[keep].Next = j.at; losses[keep].Waits != lossAnother {
+				losses[keep].Waits = lossSearch
+			}
 		}
 	}
 	return nil
@@ -286,7 +295,8 @@ func (s *Store) applied(ctx context.Context, component string, versions ...int) 
 // for an active job without an outcome; a failed job's outcome. A season's job
 // gives nobody anything to see to, whatever it waits for and whoever closed it:
 // the season goes on with another release. The end of one that puts a lost copy
-// back says nothing either: its loss does.
+// back says nothing either: its loss does. One that got it another release says that
+// none could be added, until the next one begins.
 func jobOutcome(j *Job, revision int64) (active *Job, out JobOutcome) {
 	switch {
 	case j == nil || j.BindingRevision != revision:
@@ -298,7 +308,10 @@ func jobOutcome(j *Job, revision int64) (active *Job, out JobOutcome) {
 	case j.Status == JobFailed && j.Kind == JobSeason:
 		return nil, JobNoRelease
 	case j.Status == JobFailed && j.Kind == JobPutBack:
-		return nil, JobNone
+		if _, repairs := j.Repairs(); repairs || j.Outcome != JobExhausted {
+			return nil, JobNone
+		}
+		return nil, JobExhausted
 	case j.Status == JobFailed:
 		return nil, j.Outcome
 	}
@@ -643,6 +656,8 @@ func (r *TitleRow) warn(j *Job, out JobOutcome) {
 		switch {
 		case out == JobNone && !r.RenumberedAt.IsZero():
 			r.Warning, r.WarningAt = needNames[NeedRenumbered], r.RenumberedAt
+		case r.Loss != nil && r.Loss.need == string(JobWaitedTooLong):
+			r.Warning, r.WarningAt = needNames[NeedAccountFullPaused], r.Loss.At
 		case r.Loss != nil && r.Loss.need != "":
 			r.Warning, r.WarningAt = r.Loss.need, r.Loss.At
 		case r.OpenFailed != "" && r.BoundBy == BoundByPick:
@@ -786,7 +801,7 @@ func (s *Store) refreshJobs(ctx context.Context, ids []int64) error {
 // needColumns is what jobOutcome reads of a job, all from keep/1. A column
 // a later step adds must not come in here: it would stop the seed, and with
 // it the upgrade, of a database that has not reached that step.
-const needColumns = `keep_id,title_key,binding_revision,kind,status,outcome`
+const needColumns = `keep_id,title_key,binding_revision,kind,status,outcome,resume_release`
 
 // fillNeeds locks the bindings in key order and, once ready says the job
 // index and the column exist, stores what each one warns, wherever that
@@ -844,7 +859,7 @@ func fillNeeds(ctx context.Context, q querier, d store.Dialect, ready, notes, ma
 	latest := map[[2]int64]*Job{}
 	err = st.each(ctx, latestJobsSQL(d, needColumns, where), func(rows *sql.Rows) error {
 		var j Job
-		err := rows.Scan(&j.KeepID, &j.TitleKey, &j.BindingRevision, &j.Kind, &j.Status, &j.Outcome)
+		err := rows.Scan(&j.KeepID, &j.TitleKey, &j.BindingRevision, &j.Kind, &j.Status, &j.Outcome, &j.ResumeRelease)
 		latest[[2]int64{j.KeepID, int64(j.TitleKey)}] = &j
 		return err
 	}, args...)

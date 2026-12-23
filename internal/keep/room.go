@@ -133,7 +133,7 @@ func (s *Store) wakeForRoom(ctx context.Context, account string) {
 				return 0, err
 			}
 		}
-		if err := st.changeLosses(ctx, lossChange{where: `account_fp=? AND why='` + lossWait + `'`, args: []any{account}}); err != nil || len(first) > 0 {
+		if err := st.changeLosses(ctx, lossChange{where: `account_fp=? AND ` + waitsForRoomSQL, args: []any{account}}); err != nil || len(first) > 0 {
 			return told, err
 		}
 		return 0, st.askForAccounts(ctx)
@@ -170,7 +170,7 @@ func (s *Store) AccountsEdited(ctx context.Context) (int, error) {
 		if err != nil {
 			return 0, err
 		}
-		if err := st.changeLosses(ctx, lossChange{where: `why='` + lossWait + `'`}); err != nil {
+		if err := st.changeLosses(ctx, lossChange{where: waitsForRoomSQL}); err != nil {
 			return 0, err
 		}
 		if err := st.askForAccounts(ctx); err != nil {

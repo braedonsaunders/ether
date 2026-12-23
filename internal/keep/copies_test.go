@@ -359,7 +359,7 @@ func TestNewCopyOfOwnAdd(t *testing.T) {
 	w.readCopy(nil, nil)
 	b := must(w.s.Bindings(ctx, k.ID))[0]
 	w.clock.db = w.clock.db.Add(accountInterval)
-	j := must(w.s.AddJob(ctx, Job{KeepID: k.ID, Kind: JobPutBack, Status: JobRunning, OwnerNode: "a", LeaseUntil: w.clock.db.Add(90 * time.Second)}))
+	j := must(w.s.AddJob(ctx, Job{KeepID: k.ID, Kind: JobRetry, Status: JobRunning, OwnerNode: "a", LeaseUntil: w.clock.db.Add(90 * time.Second)}))
 	d := dispatchFor(j, "a", h.ContentKey)
 	d.ProviderID = "p"
 	d = must(w.s.BeginDispatch(ctx, d))

@@ -797,7 +797,7 @@ func TestFedManyShows(t *testing.T) {
 
 // The offer says what the feed says of a release beside its name.
 func TestFedPickSays(t *testing.T) {
-	r := core.Release{Protocol: core.ProtocolTorrent, IndexerID: "s", ID: "r", InfoHash: hashOf(77), Name: "Series.Number1.S01.FRENCH.1080p.WEB.H264-GRP", SourceLanguage: "fr", PubDate: testEpoch}
+	r := core.Release{Protocol: core.ProtocolTorrent, IndexerID: "s", ID: "r", InfoHash: fedHash("r"), Name: "Series.Number1.S01.FRENCH.1080p.WEB.H264-GRP", SourceLanguage: "fr", PubDate: testEpoch}
 	r.Info = releaseparse.Parse(r.Name)
 	r.Info.Languages = releaseparse.MergeStatedAudio(r.Info, []string{"fr", "de", "en"})
 	if p := fedPick(r, Story{}); p.Language != "fr" || p.Audio != "german,english" || p.Posted != testEpoch.UnixMilli() {

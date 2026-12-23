@@ -29,8 +29,14 @@ func (a *App) initKeep(installID string) {
 	store.IndexList(a.keptAccounts)
 	store.SetRepairs(keep.RepairEnv{
 		TakesAdds: func(provider string) bool { return a.debrid != nil && a.debrid.KeepTakesAdds(provider) },
-		Proves:    func(provider string) bool { return a.debrid != nil && a.debrid.KeepProvesAbsence(provider) },
-		Bars:      func(key core.RatingKey, r core.Release) bool { return a.resolver.KeepBars(key, r) }, // made later
+		Takers: func() []string {
+			if a.debrid == nil {
+				return nil
+			}
+			return a.debrid.KeepTakers()
+		},
+		Proves: func(provider string) bool { return a.debrid != nil && a.debrid.KeepProvesAbsence(provider) },
+		Bars:   func(key core.RatingKey, r core.Release) bool { return a.resolver.KeepBars(key, r) }, // made later
 	})
 	if a.keepMirror != nil {
 		// Before any writer can commit: no change goes unheard.

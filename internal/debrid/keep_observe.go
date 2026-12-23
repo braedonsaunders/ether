@@ -262,11 +262,17 @@ func keepPolicyOf(p Provider) keepPolicy {
 	return keepPolicies[p.Kind()]
 }
 
-// KeepTakesAdds reports whether a configured account takes Keep's adds now.
+// keepTakes is the one rule for whether accounts of a kind take Keep's adds now.
+func (s *Service) keepTakes(kind string) bool {
+	return keepPolicies[kind].lists && s.keepAdds.enabled(keepClass(kind))
+}
+
+// KeepTakesAdds reports whether a configured account takes Keep's adds now, one that
+// cannot be read too (KeepTakers).
 func (s *Service) KeepTakesAdds(providerID string) bool {
 	return slices.ContainsFunc(s.active(), func(e *entry) bool {
 		cfg := e.config()
-		return cfg.ID == providerID && s.keepAdds.enabled(keepClass(cfg.Kind))
+		return cfg.ID == providerID && s.keepTakes(cfg.Kind)
 	})
 }
 

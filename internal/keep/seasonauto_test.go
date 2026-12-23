@@ -432,6 +432,18 @@ func TestSeasonAutoBeside(t *testing.T) {
 	}
 }
 
+// One that gets another release for a copy that it lost for good is ranked too.
+func TestSeasonAutoBesideLost(t *testing.T) {
+	ctx := t.Context()
+	f := newAutoFixture(t)
+	trackedCopy(t, f.s, 99, "p", "a", "item")
+	must(f.db.ExecContext(ctx, `UPDATE keep_bindings SET hold_id=(SELECT MAX(id) FROM keep_holds) WHERE title_key IN (?,?)`, seasonEp(1), seasonEp(3)))
+	must(f.db.ExecContext(ctx, `INSERT INTO keep_losses(keep_id,hold_id,account_fp,cause,at,why) SELECT keep_id,hold_id,'a','gone',1,? FROM keep_bindings WHERE title_key=?`, lossAnother, seasonEp(3)))
+	if got := f.auto(2); !slices.Equal(got.Ranked, seasonEps(2)) || !slices.Equal(f.asked[0], []int{2, 3}) {
+		t.Errorf("%+v, ranked for %v", got, f.asked)
+	}
+}
+
 // Seven tries without an answer are one search with the next start.
 func TestSeasonAutoTries(t *testing.T) {
 	f := newAutoFixture(t)

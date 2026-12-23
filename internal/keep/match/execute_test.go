@@ -243,8 +243,7 @@ func TestExecuteChoice(t *testing.T) {
 				}
 				want = 0
 			case "put back":
-				j.Kind = keep.JobPutBack
-				want, verdict = 0, runner.AwaitingAdd
+				j.Kind = keep.JobPutBack // without a release: it gets another one, as any job
 			}
 			s.Inventories = func(context.Context) []debrid.KeepInventory { return []debrid.KeepInventory{a, b} }
 			if name == "cap without accounts" {

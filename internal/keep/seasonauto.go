@@ -384,8 +384,9 @@ func (s *Store) chooseDue(ctx context.Context, season seasonKey, auto *automatic
 	return true, err
 }
 
-// hasCopySQL is whether the title of a binding b has a copy.
-const hasCopySQL = `b.hold_id IS NOT NULL`
+// hasCopySQL is whether the title of a binding b has a copy, and is not to get
+// another release for one that it lost.
+const hasCopySQL = `b.hold_id IS NOT NULL AND NOT ` + anotherSQL
 
 // withoutCopy are those of the kept episodes that have none.
 func (s *Store) withoutCopy(ctx context.Context, kept []seasonEpisode) ([]seasonEpisode, error) {

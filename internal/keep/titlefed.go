@@ -114,15 +114,18 @@ func (j *Job) WaitOn() {
 // with the time now: a title's own job that waits for its next search or its next
 // try, or for its title to be out (Feeds.When says what of that may be offered
 // already), not for a person, an account or an add, and may send one. Its title has no
-// copy, and is as the job was made for it. The three states are those of the index keep_jobs_active, by which a part of
+// copy or has lost it, and is as the job was made for it. One that puts a lost copy
+// back (Job.Repairs) is none: its loss does not say another. The three states are
+// those of the index keep_jobs_active, by which a part of
 // the waiting jobs or those of a title are found; the plus keeps SQLite from walking
 // through all deadlines instead (TestWaitingPlans).
-var waitsSQL = jobWaitsSQL + ` AND EXISTS(SELECT 1 FROM keep_bindings b JOIN keep_titles k ON k.id=b.keep_id WHERE b.keep_id=j.keep_id AND b.title_key=j.title_key AND b.hold_id IS NULL AND k.scope='title'
+var waitsSQL = jobWaitsSQL + ` AND EXISTS(SELECT 1 FROM keep_bindings b JOIN keep_titles k ON k.id=b.keep_id WHERE b.keep_id=j.keep_id AND b.title_key=j.title_key AND k.scope='title'
+  AND (j.kind<>'put-back' AND (b.hold_id IS NULL OR EXISTS(SELECT 1 FROM keep_losses l WHERE l.keep_id=b.keep_id AND l.ended IS NULL AND l.why<>'back')) OR j.kind='put-back' AND ` + anotherSQL + `)
   AND k.revision=j.keep_revision AND b.revision=j.binding_revision)
  AND NOT EXISTS(SELECT 1 FROM keep_dispatches d WHERE d.keep_id=j.keep_id)`
 
 // jobWaitsSQL is what the job's own row says of that.
-var jobWaitsSQL = `j.status='waiting' AND j.status IN ('queued','running','waiting') AND +j.due_at>? AND j.kind IN ('add','retry') AND j.reason='' AND j.outcome IN ('no-release','exhausted','waiting','unreleased')
+var jobWaitsSQL = `j.status='waiting' AND j.status IN ('queued','running','waiting') AND +j.due_at>? AND j.kind IN ('add','retry','put-back') AND j.reason='' AND j.outcome IN ('no-release','exhausted','waiting','unreleased')
  AND j.park='' AND j.selection_stop='' AND j.wait_account_fp='' AND j.adds<` + strconv.Itoa(MaxAdds)
 
 var (

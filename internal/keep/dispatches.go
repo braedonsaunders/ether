@@ -306,6 +306,14 @@ VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'[]',0,?,?,?) ON CO
 			if err := st.repairSent(ctx, d.ContentKey, d.AccountFP, 1); err != nil {
 				return err
 			}
+		} else if j.Kind == JobPutBack || j.Kind == JobSeason {
+			may, not, err := st.anotherMay(ctx, j)
+			if err != nil || !may {
+				return cmp.Or(err, ErrStale)
+			}
+			if not == d.AccountFP {
+				return &ExcludedError{Until: at.Add(HeldFor)}
+			}
 		}
 		// Asked once the row is this add's own: another add of the torrent
 		// on this account has ended by now, and said how.

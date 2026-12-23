@@ -76,15 +76,17 @@ func (s *Store) showProgress(ctx context.Context, id int64, accounts map[string]
 	all, out := &showProgress{show: sh}, map[int]SeasonProgress{}
 	all.seasons = out
 	there, args := copySQL(accounts)
-	loss := `0`
+	loss, another := `0`, `1=0`
 	if known, err := s.lossesKnown(ctx); err != nil {
 		return nil, err
 	} else if known {
-		loss = lossTurnSQL
+		loss, another = lossTurnSQL, anotherSQL
 	}
-	without := map[int64]int{} // the season of each keep that has no copy
+	// The season of each keep that has no copy, also for one that is lost for good:
+	// its season gets it another release.
+	without := map[int64]int{}
 	by := showReason(sh.id)
-	if err := s.each(ctx, `SELECT m.season,k.id,CASE WHEN b.hold_id IS NULL THEN 0 ELSE 1 END,CASE WHEN b.hold_id IS NULL THEN 0 ELSE `+there+` END,m.airs_at,m.out,
+	if err := s.each(ctx, `SELECT m.season,k.id,CASE WHEN b.hold_id IS NULL OR `+another+` THEN 0 ELSE 1 END,CASE WHEN b.hold_id IS NULL THEN 0 ELSE `+there+` END,m.airs_at,m.out,
  `+loss+`,CASE WHEN b.job_need<>'' AND NOT `+listedSQL("k.id")+` THEN 1 ELSE 0 END,COALESCE(j.kind,''),COALESCE(j.outcome,''),CASE WHEN j.id IS NULL THEN 0 ELSE 1 END`+ofShowSQL+`
  LEFT JOIN keep_jobs j ON j.keep_id=b.keep_id AND j.title_key=b.title_key AND j.status IN ('queued','running','waiting') AND j.binding_revision=b.revision`+inShowWhere, func(rows *sql.Rows) error {
 		var n, held, copied, aired, loss, warns, active int
@@ -176,8 +178,8 @@ const (
 )
 
 // lossTurnSQL is that of the title of a binding b: 0 for none, and 1 for one that
-// waits for a person.
-var lossTurnSQL = `CASE WHEN ` + lossNeedSQL + `<>'' THEN 1 ELSE COALESCE((SELECT CASE WHEN l.why='` + lossPick + `' THEN 1 WHEN COALESCE(l.due,0)=0 THEN 2 ELSE 3 END
+// waits for a person. One that has waited long for an account goes on by itself.
+var lossTurnSQL = `CASE WHEN ` + lossNeedSQL + ` NOT IN ('','` + string(JobWaitedTooLong) + `') THEN 1 ELSE COALESCE((SELECT CASE WHEN l.why='` + lossPick + `' THEN 1 WHEN COALESCE(l.due,0)=0 THEN 2 ELSE 3 END
  FROM keep_losses l WHERE l.keep_id=b.keep_id AND l.ended IS NULL AND l.why<>'` + lossBack + `'),0) END`
 
 // copySQL is what there is of the hold of a binding b on the accounts in use: 2 for

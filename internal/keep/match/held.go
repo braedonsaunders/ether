@@ -28,7 +28,7 @@ var lookContext = func(ctx context.Context) (context.Context, context.CancelFunc
 
 const lookRequests = 4
 
-// fromHeld matches an episode without a copy to a torrent that another kept
+// fromHeld matches an episode without a copy, or that has lost it, to a torrent that another kept
 // episode of its show holds, before anything is searched for it: the best of
 // them by its own profile, pin and blocks. A better release may exist
 // elsewhere; nothing looks for it here. No account is listed. Whatever is not

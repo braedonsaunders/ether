@@ -1,6 +1,7 @@
 package keep
 
 import (
+	"cmp"
 	"flag"
 	"fmt"
 	"os"
@@ -268,13 +269,14 @@ func TestActiveJobOrder(t *testing.T) {
 
 // What a title without a job shows of the repair that is to come, or is not.
 func TestStateOfRepair(t *testing.T) {
-	for repair, want := range map[Repair]string{RepairNone: "needs-you/gone-from-account", RepairQueued: "not-held/waiting", RepairAddsOff: "not-held/adds-off", RepairLost: "needs-you/gone-from-account"} {
+	for repair, want := range map[Repair]string{RepairNone: "needs-you/gone-from-account", RepairQueued: "not-held/waiting", RepairAddsOff: "not-held/adds-off", RepairLost: "needs-you/gone-from-account", RepairAnother: "not-held/looking-another"} {
 		in := Input{Bound: true, Routes: []FileRoute{{Status: RouteGone, Covers: true}}, Repair: repair}
 		if got := StateOf(in).String(); got != want {
 			t.Errorf("%d: %s, want %s", repair, got, want)
 		}
 		in.Routes[0].Status = RouteFailed
-		if got := StateOf(in).String(); got != "needs-you/failed-on-account" {
+		failed := map[Repair]string{RepairQueued: want, RepairAnother: want}
+		if got := StateOf(in).String(); got != cmp.Or(failed[repair], "needs-you/failed-on-account") {
 			t.Errorf("%d, failed: %s", repair, got)
 		}
 		// The account is not in use: its copies are not read.

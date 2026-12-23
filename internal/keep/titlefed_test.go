@@ -518,6 +518,8 @@ func TestWaitingPlans(t *testing.T) {
 	exec(`INSERT INTO keep_dispatches(dispatch_id,provider_id,provider_kind,account_fp,credential_fp,content_key,purpose,job_id,keep_id,title_key,claim_id,install_id,node,state,authorized_at,read_at,updated_at)
  SELECT 'd'||n,'p','k','a','c','h'||n,'keep',n,` + fmt.Sprint(2*films) + `+n,n,'','','','sent',0,n,0 FROM n`)
 
+	exec(`INSERT INTO keep_losses(keep_id,hold_id,account_fp,cause,at,due,why) SELECT ` + fmt.Sprint(3*films) + `+n,n,'a','gone',1,` + at + `,'another' FROM n WHERE n<=2000`)
+
 	const film = 2*5000 + 2
 	job := must(s.waitingJobs(ctx, core.MovieKey(film), testEpoch))
 	if len(job) != 1 || job[0].KeepID != film || job[0].profile != "film" {
@@ -545,7 +547,7 @@ func TestWaitingPlans(t *testing.T) {
 	sends := regexp.MustCompile(`(?m)^.*Seq Scan on keep_dispatches\b.*$`)
 	for _, analyzed := range []bool{false, true} {
 		if analyzed {
-			for _, table := range []string{"keep_titles", "keep_bindings", "keep_jobs", "keep_dispatches"} {
+			for _, table := range []string{"keep_titles", "keep_bindings", "keep_jobs", "keep_dispatches", "keep_losses"} {
 				must(db.ExecContext(ctx, `ANALYZE `+table))
 			}
 		} else if pg {

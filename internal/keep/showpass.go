@@ -369,6 +369,11 @@ func (s *Store) readShow(ctx context.Context, id int64) (showRow, error) {
 // everHeldSQL is whether a binding b has or had a copy.
 const everHeldSQL = `(b.hold_id IS NOT NULL OR b.ever_held=1)`
 
+// missesSQL is whether the title of a binding b misses a copy that its show gets by
+// itself: it never had one, or has lost it and is to get another release, with
+// nothing under way for it (keep_losses.due).
+const missesSQL = `(NOT ` + everHeldSQL + ` OR EXISTS(SELECT 1 FROM keep_losses l WHERE l.keep_id=b.keep_id AND l.ended IS NULL AND l.due IS NOT NULL AND l.why='` + lossAnother + `'))`
+
 var keepsSQL = `SELECT k.id,k.title_key,k.profile,` + listedSQL("k.id") + `,EXISTS(SELECT 1 FROM keep_bindings b WHERE b.keep_id=k.id AND ` + everHeldSQL + `),
  COALESCE((SELECT b.story FROM keep_bindings b WHERE b.keep_id=k.id AND b.title_key=k.title_key),''),
  EXISTS(SELECT 1 FROM keep_bindings b WHERE b.keep_id=k.id AND b.title_key=k.title_key AND ` + currentRenumbered + `),

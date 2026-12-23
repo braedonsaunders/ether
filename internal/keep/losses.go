@@ -74,27 +74,32 @@ const (
 
 // What an open loss rests for (keep_losses.why), and how one ended.
 const (
-	lossFailedCopy = "failed"       // its copy failed: only another release would help
-	lossNoAccount  = "no-account"   // the account it was lost on is not in use
-	lossFrozen     = "frozen"       // that account is not believed for now
-	lossRenumbered = "renumbered"   // the copy is another episode's
-	lossPick       = "pick"         // a release was picked, and it waits for a person
-	lossNotWanted  = "not-wanted"   // nobody wants it any more
-	lossAutoOff    = "auto-off"     // its show does nothing by itself
-	lossAddsOff    = "adds-off"     // that account takes no adds
-	lossBlocked    = "blocked"      // a block or a pin of the title is against the release
-	lossOlder      = "older-server" // a live server does not know losses yet
-	lossAddOpen    = "add-open"     // an earlier add of the title is not settled
-	lossSent       = "sent-twice"   // the account cannot prove that it did not arrive
-	lossGivenUp    = "given-up"     // the torrent cannot be had, for now
-	lossUnfit      = "unfit"        // the torrent has nothing for the title
-	lossWait       = "account-wait" // the account named a time
-	lossDaily      = "once-a-day"   // it has had its try for the day
-	lossAllowance  = "its-turn"     // the account had its repairs for now
-	lossBack       = "back"         // the title has a copy
-	lossReplaced   = "replaced"     // it is bound to another torrent
-	lossLetGo      = "let-go"       // nobody keeps it any more
+	lossFailedCopy = "failed"            // its copy failed: only another release would help
+	lossNoAccount  = "no-account"        // the account it was lost on is not in use
+	lossFrozen     = "frozen"            // that account is not believed for now
+	lossRenumbered = "renumbered"        // the copy is another episode's
+	lossPick       = "pick"              // a release was picked, and it waits for a person
+	lossNotWanted  = "not-wanted"        // nobody wants it any more
+	lossAutoOff    = "auto-off"          // its show does nothing by itself
+	lossAddsOff    = "adds-off"          // that account takes no adds
+	lossBlocked    = "blocked"           // a block or a pin of the title is against the release
+	lossOlder      = "older-server"      // a live server does not know losses yet
+	lossAddOpen    = "add-open"          // an earlier add of the title is not settled
+	lossSent       = "sent-twice"        // the account cannot prove that it did not arrive
+	lossGivenUp    = "given-up"          // the torrent cannot be had, for now
+	lossUnfit      = "unfit"             // the torrent has nothing for the title
+	lossWait       = "account-wait"      // the account can take nothing for now, or named a time
+	lossWaitLong   = "account-wait-long" // so for more than a day after the loss; shown as the other
+	lossDaily      = "once-a-day"        // it has had its try for the day
+	lossAllowance  = "its-turn"          // the account had its repairs for now
+	lossAnother    = "another"           // it goes on with another release (anotherSQL)
+	lossBack       = "back"              // the title has a copy
+	lossReplaced   = "replaced"          // it is bound to another torrent
+	lossLetGo      = "let-go"            // nobody keeps it any more
 )
+
+// waitsForRoomSQL is whether a loss waits for its account.
+const waitsForRoomSQL = `why IN ('` + lossWait + `','` + lossWaitLong + `')`
 
 // What a loss waits for whose turn comes when a job has ended. No row says so:
 // it is read from the jobs (titleLosses).
@@ -104,9 +109,15 @@ const (
 )
 
 // lossNeedSQL is what the open loss of the title of a binding b gives the owner
-// to see to: that it is one of many, or that nothing puts the copy back.
-var lossNeedSQL = `COALESCE((SELECT CASE WHEN l.cause='gone' AND l.times>=` + strconv.Itoa(RepeatedLosses) + ` THEN 'removed-repeatedly' WHEN l.why IN ('no-account','sent-twice','given-up','unfit') THEN 'gone-from-account' END
+// to see to: that it is one of many, or that nothing puts the copy back. What has
+// failed or is blocked rests only if a person chose the release, and waits for one. A
+// title that waits for an account for long says so as any that waits does.
+var lossNeedSQL = `COALESCE((SELECT CASE WHEN l.cause='gone' AND l.times>=` + strconv.Itoa(RepeatedLosses) + ` THEN 'removed-repeatedly' WHEN l.why='` + lossWaitLong + `' THEN '` + string(JobWaitedTooLong) + `' WHEN l.why IN ('no-account','sent-twice','given-up','unfit','failed','blocked') THEN 'gone-from-account' END
  FROM keep_losses l WHERE l.keep_id=b.keep_id AND l.ended IS NULL AND l.why<>'back'),'')`
+
+// anotherSQL is whether the title of a binding b has lost its copy for good and is
+// to get another release: for all that finds one it is a title without a copy.
+const anotherSQL = `EXISTS(SELECT 1 FROM keep_losses l WHERE l.keep_id=b.keep_id AND l.ended IS NULL AND l.why='` + lossAnother + `')`
 
 // lossRoute is a stored copy of a torrent. used: its account is in use now.
 type lossRoute struct {
@@ -213,11 +224,12 @@ func (s *Store) lossesKnown(ctx context.Context) (bool, error) {
 	return s.applied(ctx, "keep", failedAtStep, lossStep)
 }
 
-// openLoss is an open row of keep_losses. due is -1 while it waits for work.
+// openLoss is an open row of keep_losses. at is zero for one from before, found is
+// not. due is -1 while it waits for work.
 type openLoss struct {
 	id, keep, hold int64
 	account, cause string
-	at             int64
+	at, found      int64
 	times          int
 	due            int64
 	why            string
@@ -225,9 +237,9 @@ type openLoss struct {
 
 // openLosses reads the open rows where selects, by ID.
 func (s *Store) openLosses(ctx context.Context, where string, args ...any) (out []openLoss, err error) {
-	return out, s.each(ctx, `SELECT id,keep_id,hold_id,account_fp,cause,at,times,COALESCE(due,-1),why FROM keep_losses WHERE ended IS NULL AND `+where+` ORDER BY id`, func(rows *sql.Rows) error {
+	return out, s.each(ctx, `SELECT id,keep_id,hold_id,account_fp,cause,at,found_at,times,COALESCE(due,-1),why FROM keep_losses WHERE ended IS NULL AND `+where+` ORDER BY id`, func(rows *sql.Rows) error {
 		var l openLoss
-		err := rows.Scan(&l.id, &l.keep, &l.hold, &l.account, &l.cause, &l.at, &l.times, &l.due, &l.why)
+		err := rows.Scan(&l.id, &l.keep, &l.hold, &l.account, &l.cause, &l.at, &l.found, &l.times, &l.due, &l.why)
 		out = append(out, l)
 		return err
 	}, args...)
@@ -368,7 +380,7 @@ func (s *Store) changeLosses(ctx context.Context, c lossChange) error {
 		}
 	}
 	for part := range slices.Chunk(slices.Sorted(maps.Keys(wake)), 256) {
-		if _, err := s.db.ExecContext(ctx, `UPDATE keep_losses SET due=0,why=CASE WHEN why='back' THEN why ELSE '' END WHERE ended IS NULL AND id IN (`+marks(len(part))+`)`, anys(part)...); err != nil {
+		if _, err := s.db.ExecContext(ctx, `UPDATE keep_losses SET due=0,why=CASE WHEN why IN ('back','another') THEN why ELSE '' END WHERE ended IS NULL AND id IN (`+marks(len(part))+`)`, anys(part)...); err != nil {
 			return err
 		}
 	}
@@ -461,18 +473,18 @@ func (s *Store) lookAgain(ctx context.Context, keeps ...int64) error {
 	return s.changeLosses(ctx, lossChange{where: `keep_id IN (` + marks(len(keeps)) + `)`, args: anys(keeps)})
 }
 
-// lockLosses locks the open losses a publication can make due: that of its
-// title, those of the torrent, and those of the titles bound to it, which can be
+// lockLosses locks the open losses a publication can make due: those of its
+// titles, those of the torrent, and those of the titles bound to it, which can be
 // of the torrent they had before.
-func (s *Store) lockLosses(ctx context.Context, keep int64, content string) error {
+func (s *Store) lockLosses(ctx context.Context, content string, keeps ...int64) error {
 	if store.DialectOf(s.pool) != store.Postgres {
 		return nil
 	}
 	if ok, err := s.lossesKnown(ctx); err != nil || !ok {
 		return err
 	}
-	_, err := s.lockIDs(ctx, `SELECT id FROM keep_losses WHERE ended IS NULL AND (keep_id=? OR hold_id IN (SELECT id FROM keep_holds WHERE protocol=? AND content_key=?)
- OR keep_id IN (SELECT b.keep_id FROM keep_bindings b JOIN keep_holds h ON h.id=b.hold_id WHERE h.protocol=? AND h.content_key=?))`, keep, core.ProtocolTorrent, content, core.ProtocolTorrent, content)
+	_, err := s.lockIDs(ctx, `SELECT id FROM keep_losses WHERE ended IS NULL AND (keep_id IN (`+marks(len(keeps))+`) OR hold_id IN (SELECT id FROM keep_holds WHERE protocol=? AND content_key=?)
+ OR keep_id IN (SELECT b.keep_id FROM keep_bindings b JOIN keep_holds h ON h.id=b.hold_id WHERE h.protocol=? AND h.content_key=?))`, append(anys(keeps), core.ProtocolTorrent, content, core.ProtocolTorrent, content)...)
 	return err
 }
 

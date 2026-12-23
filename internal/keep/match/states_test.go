@@ -275,7 +275,7 @@ func TestFoundAfterSettlement(t *testing.T) {
 				return nil, runner.Permanent(core.ErrSourceUnavailable)
 			}
 		}, false, "waiting waiting permanent"},
-		{"put back", func(t *testing.T, s *Sources, j *keep.Job) { j.Kind = keep.JobPutBack }, false, "waiting waiting awaiting-add"},
+		{"put back", func(t *testing.T, s *Sources, j *keep.Job) { j.Kind = keep.JobPutBack }, false, "waiting adds-off"},
 		{"unusable pick", func(t *testing.T, s *Sources, j *keep.Job) { j.Reason, j.ResumeRelease = keep.ReasonPicked, "" }, false, "waiting waiting picked permanent"},
 		{"pick finds nothing", func(t *testing.T, s *Sources, j *keep.Job) {
 			gone := pack

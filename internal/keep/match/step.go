@@ -134,7 +134,8 @@ type pass struct {
 	job      keep.Job
 	repairs  bool   // it puts a lost copy back (keep.Job.Repairs),
 	repair   Resume // this one
-	anyLost  *bool  // whether any title has a loss, once the job has asked (asBound)
+	anyLost  *bool  // whether any title has a loss, once the job has asked (somethingLost)
+	lost     Resume // what the title has lost, for a search of its own beside that (lostFirst)
 	excluded map[keep.OpenContent]keep.Exclusion
 	now      time.Time
 }
@@ -297,8 +298,13 @@ func (p *pass) Run(ctx context.Context, j keep.Job) (out runner.Result) {
 	}
 	clear(p.states)
 	p.titled, p.own = nil, nil
-	if p.repairs, p.repair, p.anyLost = repairs, (Resume{}), nil; repairs {
+	if p.repairs, p.repair, p.anyLost, p.lost = repairs, (Resume{}), nil, (Resume{}); repairs {
 		p.repair = prior
+	}
+	if _, fed := j.Fed(); !exact && !fed {
+		if err := p.readLost(ctx, j); err != nil {
+			return runner.Result{Err: err}
+		}
 	}
 	// The key can have become another episode's since the title was kept or its
 	// release was picked. Nothing is looked for, chosen or bound then, a
@@ -358,7 +364,7 @@ func (p *pass) Run(ctx context.Context, j keep.Job) (out runner.Result) {
 			if d.Private {
 				core.NotePrivateHashes(ctx, []string{d.ContentKey})
 			}
-			if p.ResumeSelection != nil && (j.Kind != keep.JobPutBack || repairs) && j.Adds > 0 && d.JobID == j.ID && d.State == keep.DispatchResumeReady && d.Charged {
+			if p.ResumeSelection != nil && j.Adds > 0 && d.JobID == j.ID && d.State == keep.DispatchResumeReady && d.Charged {
 				if !exact || prior.dispatched(d) {
 					selecting = &open[i]
 				}
@@ -467,7 +473,8 @@ func (p *pass) Run(ctx context.Context, j keep.Job) (out runner.Result) {
 		d.uncached = d.uncached || p.own != nil || repairs       // its item can read as progress (owns)
 		d.uncached = d.uncached || picked && len(p.excluded) > 0 // it depends on the job's own attempts
 		d.uncached = d.uncached || !l.film.Home                  // it depends on who asked
-		if p.Add != nil && d.result.Verdict == runner.AwaitingAdd && (j.Kind != keep.JobPutBack || repairs) {
+		d.uncached = d.uncached || p.lost != (Resume{})          // it depends on the title's loss
+		if p.Add != nil && d.result.Verdict == runner.AwaitingAdd {
 			return p.execute(stepCtx, j, t, d, now)
 		}
 		// Cache decisions, never raw search responses, account links or payloads.
@@ -724,6 +731,13 @@ func (p *pass) match(ctx context.Context, search searcher, t *core.Title, profil
 		chose = func(r core.Release, why string) {
 			search.Name, search.Size, search.Why = r.Name, r.Size, why
 		}
+	}
+	if !one && p.lost != (Resume{}) {
+		first, err := p.lostFirst(ctx, t, profile, rows)
+		if err != nil {
+			return decision{result: runner.Result{Err: err}}
+		}
+		rows = first
 	}
 	if one {
 		if season {

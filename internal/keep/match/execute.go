@@ -754,7 +754,11 @@ func (p *pass) resume(ctx context.Context, j keep.Job, d keep.Dispatch, profile 
 		return ended() // whatever its account says
 	}
 	// The profile may have changed since the release was ranked.
-	if ok, err := p.withinLimits(t, profile, rel); err != nil {
+	file := pick.FileSize
+	if d.ContentKey == p.lost.Content {
+		file = p.lost.FileSize
+	}
+	if ok, err := p.withinLimits(t, profile, rel, file); err != nil {
 		return runner.Result{Err: err}
 	} else if !ok {
 		return unfit()

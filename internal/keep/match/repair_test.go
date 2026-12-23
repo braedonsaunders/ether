@@ -2,13 +2,16 @@ package match
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"slices"
 	"testing"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/debrid"
 	"github.com/braedonsaunders/ether/internal/keep"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 // lost is a show of six episodes of which the second and the third are bound to
@@ -39,25 +42,30 @@ func lost(t *testing.T, before func(w *seasonShow, two keep.Binding)) (w *season
 	return w, two, three
 }
 
-// repair looks at the torrent as the leader does, and returns the job it began.
+// repair looks at the torrent as the leader does, and returns the job that puts it
+// back, if one began.
 func (w *seasonShow) repair() (keep.Job, bool) {
+	w.Helper()
+	j, ok := w.goesOn()
+	_, repairs := j.Repairs()
+	return j, ok && repairs
+}
+
+// goesOn is repair for any job that began for a lost copy.
+func (w *seasonShow) goesOn() (keep.Job, bool) {
 	w.Helper()
 	ctx := w.Context()
 	begun := false
 	for _, lost := range must(w.Store.DueLosses(ctx, 20)) {
 		begun = must(w.Store.RepairTorrent(ctx, lost)) || begun
 	}
-	if !begun {
-		return keep.Job{}, false
-	}
 	for _, ep := range []int{2, 3} {
 		for _, j := range must(w.Store.Jobs(ctx, w.of(ep).ID)) {
-			if j.Kind == keep.JobPutBack && j.Status == keep.JobQueued {
+			if begun && j.Kind == keep.JobPutBack && j.Status == keep.JobQueued {
 				return j, true
 			}
 		}
 	}
-	w.Fatal("a repair began without a job")
 	return keep.Job{}, false
 }
 
@@ -144,9 +152,9 @@ func TestRepairJob(t *testing.T) {
 			if day := executionTime.Add(24 * time.Hour); tc.want == keep.JobDone && !at.IsZero() || tc.want == keep.JobFailed && !at.Equal(day) {
 				t.Errorf("looked at again at %v", at)
 			}
-			if tc.want == keep.JobFailed { // the other one leads then, unless the torrent was refused
+			if tc.want == keep.JobFailed { // the other one leads then, unless the torrent was refused: that goes on
 				w.Store.SetDatabaseClock(func(context.Context) (time.Time, error) { return at, nil })
-				if follows, more := w.repair(); !more || (follows.KeepID == three.KeepID) != (tc.note == keep.AttemptUnfit) {
+				if follows, more := w.repair(); more != (tc.note == keep.AttemptUnfit) || more && follows.KeepID != three.KeepID {
 					t.Errorf("a day later %v %+v", more, follows)
 				}
 			}
@@ -315,5 +323,104 @@ func TestSendsBesideAnother(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// A title that goes on with another release: what is held is taken first, without a
+// search. Else its lost torrent is the first of what its search finds, and is not
+// sent again where it was refused. A person's Search beside a loss goes the same way.
+func TestAnotherRelease(t *testing.T) {
+	const other = 7
+	for _, tc := range []struct {
+		name     string
+		setup    func(w *seasonShow)
+		person   bool // presses Search in place of the repair
+		pinned   bool // a strict pin chooses the other one
+		searches int
+		sent     []string // the account and the torrent
+	}{
+		{name: "one account", searches: 1, sent: []string{"one " + rankedHash(other)}},
+		{name: "another account takes the lost one", setup: func(w *seasonShow) {
+			second := w.has("two", func(context.Context) ([]debrid.KeepFile, error) { return w.files, nil })
+			w.Inventories = func(context.Context) []debrid.KeepInventory { return []debrid.KeepInventory{w.account, second} }
+		}, searches: 1, sent: []string{"two " + fixtureHash}},
+		{name: "the profile does not take the lost one", setup: func(w *seasonShow) {
+			second := w.has("two", nil)
+			w.Inventories = func(context.Context) []debrid.KeepInventory { return []debrid.KeepInventory{w.account, second} }
+			w.WithinLimits = func(_ *core.Title, _ string, rel core.Release) (bool, error) {
+				return rel.InfoHash != fixtureHash, nil
+			}
+		}, searches: 1, sent: []string{"one " + rankedHash(other)}},
+		{name: "another pack is held", setup: func(w *seasonShow) {
+			w.account.Items = map[string][]debrid.KeepItem{rankedHash(5): {{ID: "five", State: debrid.ObservedFinished}}}
+			w.account.State = nil
+			if j := w.run(w.NewPass(), w.give(5, rankedHash(5))); j.Status != keep.JobDone {
+				w.Fatalf("no other pack: %+v", j)
+			}
+		}},
+		{name: "a pin chooses the other one", pinned: true, searches: 1, sent: []string{"one " + rankedHash(other)}},
+		{name: "a person searches", person: true, searches: 1, sent: []string{"one " + fixtureHash}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w, two, _ := lost(t, func(w *seasonShow, two keep.Binding) { // the title is no show's any more
+				must(dbOf(w.Store).ExecContext(w.Context(), `DELETE FROM keep_reasons WHERE reason='monitor' AND (keep_id=? OR ?=1)`, two.KeepID, store.BoolInt(tc.pinned)))
+			})
+			var j keep.Job
+			if tc.pinned {
+				raw := must(json.Marshal(core.Release{ID: "other", Protocol: core.ProtocolTorrent, InfoHash: rankedHash(other)}))
+				must(dbOf(w.Store).ExecContext(t.Context(), `INSERT INTO resolver_pins(rating_key,release_id,release_json,pinned_at) VALUES(?,'other',?,1)`, core.EpisodeKey(2, 1, 2), string(raw)))
+				w.Bars = func(key core.RatingKey, r core.Release) bool {
+					return key == core.EpisodeKey(2, 1, 2) && r.InfoHash != rankedHash(other)
+				}
+				w.Store.SetRepairs(keep.RepairEnv{Bars: w.Bars})
+			}
+			if tc.person {
+				j = must(w.Store.AddJob(t.Context(), keep.Job{KeepID: two.KeepID, Kind: keep.JobRetry}))
+			} else if tc.pinned {
+				w.goesOn()
+				for _, own := range must(w.Store.Jobs(t.Context(), two.KeepID)) {
+					if own.Kind == keep.JobPutBack && own.Status == keep.JobQueued {
+						j = own
+					}
+				}
+				if _, repairs := j.Repairs(); j.ID == 0 || repairs {
+					t.Fatalf("it has no job of its own: %+v", j)
+				}
+			} else {
+				w.answers(debrid.KeepRejected, nil)
+				start, ok := w.repair()
+				if !ok {
+					t.Fatal("no repair")
+				}
+				w.run(w.NewPass(), start)
+				if j, ok = w.goesOn(); !ok || j.KeepID != two.KeepID {
+					t.Fatalf("it does not go on: %+v", j)
+				}
+			}
+			if tc.setup != nil {
+				tc.setup(w)
+			}
+			searches := 0
+			w.Search = func(_ context.Context, title *core.Title, _ string) ([]core.Release, error) {
+				searches++
+				return []core.Release{packFor(title.Episode, rankedHash(other))}, nil
+			}
+			w.answers(debrid.KeepReady, nil)
+			add, sent := w.Add, []string(nil)
+			w.Add = func(ctx context.Context, id string, q debrid.KeepAdd) (debrid.KeepReceipt, error) {
+				if q.Purpose != debrid.KeepPurposeNew {
+					t.Errorf("sent as %s", q.Purpose)
+				}
+				sent = append(sent, id+" "+q.Release.InfoHash)
+				return add(ctx, id, q)
+			}
+			j = w.run(w.NewPass(), j)
+			if j.Status != keep.JobDone || searches != tc.searches || !slices.Equal(sent, tc.sent) {
+				t.Fatalf("%d searches, sent %v, job %+v", searches, sent, j)
+			}
+			if w.goesOn(); must(w.Store.LostRelease(t.Context(), two.KeepID)).Content != "" {
+				t.Error("its loss is still open")
+			}
+		})
 	}
 }

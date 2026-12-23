@@ -196,7 +196,7 @@ func (s *Service) KeepAddsAvailable() bool {
 // (KeepInventory.NoAdds, Left).
 func (s *Service) KeepTakers() (out []string) {
 	for _, e := range s.active() {
-		if cfg := e.config(); keepPolicies[cfg.Kind].lists && s.keepAdds.enabled(keepClass(cfg.Kind)) && !e.keepKnown().leftNow(e.p, s.now()) {
+		if s.keepTakes(e.config().Kind) && !e.keepKnown().leftNow(e.p, s.now()) {
 			out = append(out, e.accountFP())
 		}
 	}

@@ -86,6 +86,7 @@ const (
 	EventRenumbered      = "renumbered"     // its episode has another number now
 	EventRepairStarted   = "repair-started" // the torrent of a lost copy is put back
 	EventRepairEnded     = "repair-ended"   // it cannot be had for now; result says why
+	EventRepairAnother   = "repair-another" // it is given up, and another release is looked for; result says why
 	EventAccountFrozen   = "account-frozen"
 	EventAccountReleased = "account-released"
 )

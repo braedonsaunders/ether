@@ -31,7 +31,8 @@ type repairWorld struct {
 	turn     func(context.Context) error // of the term
 	start    func()
 	known    bool
-	key      string // of the account in the settings
+	key      string   // of the account in the settings
+	others   []string // the other releases that every search finds, after the first
 	searches int
 }
 
@@ -68,7 +69,7 @@ func newRepairWorld(t *testing.T, kind string, shows int) *repairWorld {
 				ProviderOptions: debrid.ProviderOptions{BaseURL: "https://provider.invalid", HTTPClient: &http.Client{Transport: w.a}, ReadyPolls: 1, PollInterval: time.Millisecond}})
 		t.Cleanup(svc.Close)
 		check(t, svc.SetKeepAdds(true, kind))
-		w.st.SetRepairs(keep.RepairEnv{TakesAdds: svc.KeepTakesAdds, Proves: svc.KeepProvesAbsence})
+		w.st.SetRepairs(keep.RepairEnv{TakesAdds: svc.KeepTakesAdds, Takers: svc.KeepTakers, Proves: svc.KeepProvesAbsence})
 		w.st.IndexList(func() keep.ListAccounts { return keep.ListAccounts{Configured: svc.KeepCredentials()} })
 		yes := func() bool { return true }
 		w.r = runner.Runner{Store: w.st, Enabled: yes, AddsOn: yes,
@@ -79,7 +80,11 @@ func newRepairWorld(t *testing.T, kind string, shows int) *repairWorld {
 				},
 				Search: func(_ context.Context, title *core.Title, _ string) ([]core.Release, error) {
 					w.searches++
-					return []core.Release{{ID: "r", IndexerID: "idx", Name: "Show.S01.1080p", Size: 4_000_000_000, Protocol: core.ProtocolTorrent, InfoHash: showHash(title.Key)}}, nil
+					found := []core.Release{{ID: "r", IndexerID: "idx", Name: "Show.S01.1080p", Size: 4_000_000_000, Protocol: core.ProtocolTorrent, InfoHash: showHash(title.Key)}}
+					for i, hash := range w.others {
+						found = append(found, core.Release{ID: fmt.Sprint("o", i), IndexerID: "idx", Name: "Show.S01.1080p.OTHER", Size: 4_000_000_000, Protocol: core.ProtocolTorrent, InfoHash: hash})
+					}
+					return found, nil
 				},
 				Inventories: svc.KeepInventories, Add: svc.AcquireForKeep, ResumeSelection: svc.ResumeKeepSelection,
 				Claim: svc.ReadKeepClaim, RemovalStarted: svc.KeepAdoptionRemovalStarted,
@@ -149,6 +154,76 @@ func TestLostCopyComesBack(t *testing.T) {
 				t.Errorf("%d of 12 titles have a copy", n)
 			}
 		})
+	}
+}
+
+// The torrent that was deleted is refused when it is put back: its episodes get
+// another release, with one add, and the dead one is not sent again, over restarts
+// and days. Without another release nothing is sent, and they are searched for at
+// their ordinary times.
+func TestLostCopyGetsAnother(t *testing.T) {
+	for _, found := range []bool{true, false} {
+		t.Run(fmt.Sprintf("found %t", found), func(t *testing.T) {
+			w := newRepairWorld(t, config.DebridRealDebrid, 6)
+			hash, other := showHash(core.EpisodeKey(3, 1, 1)), fmt.Sprintf("%040x", 1<<20)
+			w.a.remove(hash)
+			if w.a.dead = map[string]bool{hash: true}; found {
+				w.others = []string{other}
+			}
+			for range 8 {
+				w.turns(9 * time.Hour)
+				w.start()
+			}
+			back, sent, most := 0, 0, 2*3*4 // two titles, a search every six hours for three days
+			if found {
+				back, sent, most = 2, 1, 2
+			}
+			if w.a.sent[hash] != 1 || w.a.sent[other] != sent || w.a.seen["add"] != 1+sent || w.searches == 0 || w.searches > most {
+				t.Errorf("%d searches, sent %v; %s", w.searches, w.a.sent, w.left())
+			}
+			if n := w.count(`SELECT COUNT(*) FROM keep_losses WHERE ended IS NOT NULL`); n != back {
+				t.Errorf("%d of %d losses ended; %s", n, back, w.left())
+			}
+			if n := w.count(`SELECT COUNT(*) FROM keep_bindings b JOIN keep_holds h ON h.id=b.hold_id WHERE h.content_key='` + other + `'`); n != back {
+				t.Errorf("%d titles have the other release", n)
+			}
+			if n := w.count(`SELECT COUNT(*) FROM keep_history WHERE event='repair-another' AND result='given-up'`); n != 2 {
+				t.Errorf("the history tells of %d that went on", n)
+			}
+		})
+	}
+}
+
+// The lost torrent is refused, and so are the twelve best releases beside it. A title
+// tries ten of them, then the others a week later, each once, and has the thirteenth
+// then. The lost one is asked for again after its seven days.
+func TestManyRefused(t *testing.T) {
+	w := newRepairWorld(t, config.DebridRealDebrid, 6)
+	hash := showHash(core.EpisodeKey(3, 1, 1))
+	w.a.remove(hash)
+	w.a.dead = map[string]bool{hash: true}
+	for i := range 13 {
+		w.others = append(w.others, fmt.Sprintf("%040x", 1<<20+i))
+		w.a.dead[w.others[i]] = i < 12
+	}
+	adds, searches := 0, 0
+	for day := 1; day <= 10; day++ {
+		w.turns(24 * time.Hour)
+		w.start()
+		t.Logf("day %d: %d adds, %d searches", day, w.a.seen["add"]-adds, w.searches-searches)
+		adds, searches = w.a.seen["add"], w.searches
+	}
+	good := w.others[12]
+	for hash, n := range w.a.sent {
+		if most := map[bool]int{true: 1, false: 2}[hash == good]; n > most {
+			t.Errorf("%s was sent %d times", hash, n)
+		}
+	}
+	if n := w.count(`SELECT COUNT(*) FROM keep_bindings b JOIN keep_holds h ON h.id=b.hold_id WHERE h.content_key='` + good + `'`); n != 2 || w.a.sent[good] != 1 {
+		t.Errorf("%d of 2 titles have the good one; sent %v; %s", n, w.a.sent, w.left())
+	}
+	if n := w.count(`SELECT COUNT(*) FROM keep_losses WHERE ended IS NULL`); n != 0 {
+		t.Errorf("%d losses are open", n)
 	}
 }
 

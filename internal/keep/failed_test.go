@@ -844,8 +844,8 @@ func TestNewCopyBesideFailed(t *testing.T) {
 		{"a second recorded copy is gone", "list", "second", false, []reading{
 			{"old! second", "", "old:present/0 second:present/0 ready"},
 			{"old!", "", "old:failed/0 second:present/1 ready"},
-			{"old!", "", "old:failed/0 second:gone/2 " + failed},
-			{"", "", "old:failed/1 second:gone/2 " + failed},
+			{"old!", "", "old:failed/0 second:gone/2 " + gone},
+			{"", "", "old:failed/1 second:gone/2 " + gone},
 			{"", "", "old:gone/2 second:gone/2 " + gone},
 		}, "lost failed"},
 		{"a second recorded copy is gone, and a new one is there", "id", "second", false, []reading{

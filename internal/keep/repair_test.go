@@ -21,10 +21,29 @@ import (
 // looked at twice for the same thing.
 func TestLossNext(t *testing.T) {
 	now := testEpoch
-	lost := lossFacts{proves: true, times: 1}
+	day, begun := now.Add(24*time.Hour), now.Add(-time.Hour)
+	lost := lossFacts{proves: true, times: 1, takes: true, patience: day}
 	with := func(set func(*lossFacts)) lossFacts { f := lost; set(&f); return f }
 	bar := func(why string) lossFacts { return with(func(f *lossFacts) { f.bar = why }) }
-	day, begun := now.Add(24*time.Hour), now.Add(-time.Hour)
+	never := func(why string, more ...func(*lossFacts)) lossFacts {
+		return with(func(f *lossFacts) {
+			f.never = why
+			for _, set := range more {
+				set(f)
+			}
+		})
+	}
+	cannot := func(why string, more ...func(*lossFacts)) lossFacts {
+		return with(func(f *lossFacts) {
+			f.cannot, f.patience = why, now
+			for _, set := range more {
+				set(f)
+			}
+		})
+	}
+	others := func(f *lossFacts) { f.others = true }
+	exact, off := func(f *lossFacts) { f.exact = true }, func(f *lossFacts) { f.takes = false }
+	goes := func(why string) lossNext { return lossNext{another: true, why: why} }
 	for _, tc := range []struct {
 		name string
 		in   lossFacts
@@ -35,24 +54,71 @@ func TestLossNext(t *testing.T) {
 		{"has a copy again, its job at work", with(func(f *lossFacts) { f.bar, f.working = lossBack, true }), lossNext{end: true, why: "back"}},
 		{"bound to another torrent", bar(lossReplaced), lossNext{end: true, why: "replaced"}},
 		{"its job at work", with(func(f *lossFacts) { f.working = true }), lossNext{wait: true}},
-		{"its torrent on its way, the account frozen", with(func(f *lossFacts) { f.working, f.bar = true, lossFrozen }), lossNext{wait: true}},
-		{"failed", bar(lossFailedCopy), lossNext{until: day, why: "failed"}},
-		{"due as the account freezes", bar(lossFrozen), lossNext{until: day, why: "frozen"}},
-		{"frozen, no repair left", with(func(f *lossFacts) { f.bar, f.free = lossFrozen, day }), lossNext{until: day, why: "frozen"}},
+		{"its torrent on its way, the account frozen", with(func(f *lossFacts) { f.working, f.cannot = true, lossFrozen }), lossNext{wait: true}},
+		{"failed", never(lossFailedCopy), goes("failed")},
+		{"a pick failed", never(lossFailedCopy, exact), lossNext{until: day, why: "failed"}},
+		{"failed, its account frozen", never(lossFailedCopy, func(f *lossFacts) { f.cannot = lossFrozen }), lossNext{until: day, why: "frozen"}},
+		{"failed, no account takes adds", never(lossFailedCopy, off), lossNext{until: day, why: "adds-off"}},
+		{"failed, no repair left", never(lossFailedCopy, func(f *lossFacts) { f.free = day }), lossNext{turn: true, why: "its-turn"}},
+		{"failed, a job of its own used up its adds", never(lossFailedCopy, func(f *lossFacts) { f.tried = begun }), lossNext{another: true, until: begun.Add(missesRest), why: "failed"}},
+		{"failed, its season has it", never(lossFailedCopy, func(f *lossFacts) { f.tried, f.season = begun, true }), goes("failed")},
+		{"blocked", never(lossBlocked), goes("blocked")},
+		{"pinned to another", never(lossBlocked, exact), lossNext{until: day, why: "blocked"}},
+		{"its account takes no adds, another does", cannot(lossAddsOff, others), goes("adds-off")},
+		{"its account takes no adds since an hour, another does", cannot(lossAddsOff, others, func(f *lossFacts) { f.patience = now.Add(23 * time.Hour) }), lossNext{until: now.Add(23 * time.Hour), why: "adds-off"}},
+		{"a pick, its account takes no adds", cannot(lossAddsOff, others, exact), lossNext{until: day, why: "adds-off"}},
+		{"no account takes adds", cannot(lossAddsOff, off), lossNext{until: day, why: "adds-off"}},
+		{"failed, its account takes no adds since an hour", cannot(lossAddsOff, others, func(f *lossFacts) { f.never, f.patience = lossFailedCopy, day }), goes("failed")},
+		{"gone on, by its season", with(func(f *lossFacts) { f.another, f.season = true, true }), lossNext{until: day, why: "another"}},
+		{"gone on, by itself", with(func(f *lossFacts) { f.another = true }), goes("another")},
+		{"gone on, no repair left", with(func(f *lossFacts) { f.another, f.free = true, day }), lossNext{another: true, until: day, why: "another"}},
+		{"gone on, no account takes adds any more", with(func(f *lossFacts) { f.another, f.takes = true, false }), lossNext{until: day, why: "adds-off"}},
+		{"gone on, tried an hour ago", with(func(f *lossFacts) { f.another, f.tried = true, begun }), lossNext{another: true, until: begun.Add(missesRest), why: "another"}},
+		{"gone on, tried a week ago", with(func(f *lossFacts) { f.another, f.tried = true, now.Add(-missesRest) }), goes("another")},
+		{"gone on, then picked", with(func(f *lossFacts) { f.another, f.exact = true, true }), lossNext{}},
+		{"gone on, then frozen", with(func(f *lossFacts) { f.another, f.cannot = true, lossFrozen }), lossNext{until: day, why: "frozen"}},
+		{"gone on, frozen since a day, another account can", cannot(lossFrozen, others, func(f *lossFacts) { f.another = true }), goes("another")},
+		{"frozen since a day, another account can", cannot(lossFrozen, others), goes("frozen")},
+		{"a pick, frozen since a day", cannot(lossFrozen, others, exact), lossNext{until: day, why: "frozen"}},
+		{"due as the account freezes", cannot(lossFrozen), lossNext{until: day, why: "frozen"}},
+		{"frozen, no repair left", with(func(f *lossFacts) { f.cannot, f.free = lossFrozen, day }), lossNext{until: day, why: "frozen"}},
 		{"its account is full", with(func(f *lossFacts) { f.room = now.Add(2 * time.Hour) }), lossNext{until: now.Add(2 * time.Hour), why: "account-wait"}},
 		{"thawed, no repair left", with(func(f *lossFacts) { f.free = now.Add(time.Hour) }), lossNext{turn: true, why: "its-turn"}},
-		{"another account now", bar(lossNoAccount), lossNext{until: day, why: "no-account"}},
+		{"full, another has room", with(func(f *lossFacts) {
+			f.room, f.others, f.patience = now.Add(48*time.Hour), true, begun.Add(24*time.Hour)
+		}), lossNext{until: begun.Add(24 * time.Hour), why: "account-wait"}},
+		{"full for a day, another has room", with(func(f *lossFacts) { f.room, f.others, f.patience = day, true, now }), goes("account-wait")},
+		{"refused for room, another has some", with(func(f *lossFacts) { f.record.until, f.record.outcome, f.others, f.patience = day, lossWait, true, now }), goes("account-wait")},
+		{"full for a day, no other has room", with(func(f *lossFacts) { f.room, f.patience = day, now }), lossNext{until: day, why: "account-wait-long"}},
+		{"a pick, full for a day", with(func(f *lossFacts) { f.room, f.others, f.exact, f.patience = day, true, true, now }), lossNext{until: day, why: "account-wait-long"}},
+		{"cannot be read for a day", cannot(lossWait), lossNext{until: day, why: "account-wait-long"}},
+		{"another account now", never(lossNoAccount), goes("no-account")},
+		{"a pick, another account now", never(lossNoAccount, exact), lossNext{until: day, why: "no-account"}},
 		{"automatic is off", bar(lossAutoOff), lossNext{until: day, why: "auto-off"}},
 		{"an earlier add is open", with(func(f *lossFacts) { f.addOpen = true }), lossNext{until: now.Add(time.Hour), why: "add-open"}},
 		{"sent twice", with(func(f *lossFacts) { f.record.sends = 2 }), lossNext{}},
-		{"sent twice, no proof", with(func(f *lossFacts) { f.record.sends, f.proves = 2, false }), lossNext{until: day, why: "sent-twice"}},
+		{"sent twice, no proof", with(func(f *lossFacts) { f.record.sends, f.proves = 2, false }), goes("sent-twice")},
+		{"a pick sent twice, no proof", with(func(f *lossFacts) { f.record.sends, f.proves, f.exact = 2, false, true }), lossNext{until: day, why: "sent-twice"}},
 		{"sent once, no proof", with(func(f *lossFacts) { f.record.sends, f.proves = 1, false }), lossNext{}},
-		{"refused today", with(func(f *lossFacts) { f.record.until, f.record.outcome = now.Add(2*time.Hour), lossGivenUp }), lossNext{until: now.Add(2 * time.Hour), why: "given-up"}},
-		{"the account named a week", with(func(f *lossFacts) { f.record.until, f.record.outcome = now.Add(7*24*time.Hour), lossWait }), lossNext{until: now.Add(7 * 24 * time.Hour), why: "account-wait"}},
-		{"it had nothing for this title", with(func(f *lossFacts) { f.record.until, f.record.outcome, f.unfit = day, lossDaily, true }), lossNext{until: day, why: "unfit"}},
+		{"refused today", with(func(f *lossFacts) { f.record.until, f.record.outcome = now.Add(2*time.Hour), lossGivenUp }), goes("given-up")},
+		{"a pick refused today", with(func(f *lossFacts) {
+			f.record.until, f.record.outcome, f.exact = now.Add(2*time.Hour), lossGivenUp, true
+		}), lossNext{until: now.Add(2 * time.Hour), why: "given-up"}},
+		{"left out there", with(func(f *lossFacts) { f.dead = now.Add(time.Hour) }), goes("given-up")},
+		{"there without its file", with(func(f *lossFacts) { f.partly = true }), goes("unfit")},
+		{"a pick, there without its file", with(func(f *lossFacts) { f.partly, f.exact = true, true }), lossNext{}},
+		{"the account named a week, on the day of the loss", with(func(f *lossFacts) {
+			f.record.started, f.record.until, f.record.outcome = begun, now.Add(7*24*time.Hour), lossWait
+		}), lossNext{until: day, why: "account-wait"}},
+		{"the account named a week, a day later", with(func(f *lossFacts) {
+			f.record.started, f.patience = begun, now
+			f.record.until, f.record.outcome = now.Add(7*24*time.Hour), lossWait
+		}), lossNext{until: now.Add(7 * 24 * time.Hour), why: "account-wait-long"}},
 		{"the account has the torrent already", with(func(f *lossFacts) {
 			f.record.started, f.record.until, f.record.outcome = begun, day, repairHeld
 		}), lossNext{until: day, why: "account-wait"}},
+		{"it had nothing for this title", with(func(f *lossFacts) { f.record.until, f.record.outcome, f.unfit = day, lossDaily, true }), goes("unfit")},
+		{"it had nothing for a pick", with(func(f *lossFacts) { f.record.until, f.record.outcome, f.unfit, f.exact = day, lossDaily, true, true }), lossNext{until: day, why: "unfit"}},
 		{"it had nothing for another title", with(func(f *lossFacts) { f.record.until, f.record.outcome = day, lossDaily }), lossNext{until: day, why: "once-a-day"}},
 		{"refused before", with(func(f *lossFacts) { f.record.until, f.record.outcome = now, lossGivenUp }), lossNext{}},
 		{"the third loss, never repaired", with(func(f *lossFacts) { f.times = 3 }), lossNext{}},
@@ -64,10 +130,15 @@ func TestLossNext(t *testing.T) {
 			t.Errorf("%s: %+v, want %+v", tc.name, got, tc.want)
 		}
 	}
-	bars := []string{"", lossBack, lossReplaced, lossFrozen}
-	for bits := range len(bars) << 8 {
+	bars := []string{"", lossBack, lossReplaced, lossFrozen, lossAddsOff}
+	for bits := range len(bars) << 12 {
 		on := func(n int) bool { return bits>>n&1 == 1 }
-		f := lossFacts{bar: bars[bits>>8], working: on(0), addOpen: on(1), proves: on(2), unfit: on(3)}
+		f := lossFacts{working: on(0), addOpen: on(1), proves: on(2), unfit: on(3), exact: on(8), another: on(9), takes: on(10), others: on(11)}
+		if why := bars[bits>>12]; why == lossFrozen || why == lossAddsOff {
+			f.cannot = why
+		} else {
+			f.bar = why
+		}
 		if on(4) {
 			f.record.sends = 2
 		}
@@ -81,7 +152,7 @@ func TestLossNext(t *testing.T) {
 			f.free = now.Add(time.Minute)
 		}
 		n, kinds := f.next(now), 0
-		for _, is := range []bool{n.end, n.wait, n.turn, n.until.After(now), n == (lossNext{})} {
+		for _, is := range []bool{n.end, n.wait, n.turn, n.another, !n.another && n.until.After(now), n == (lossNext{})} {
 			if is {
 				kinds++
 			}
@@ -172,7 +243,8 @@ func wantLosses(t *testing.T, s *Store, step, want string) {
 }
 
 // repairs looks at what is due as the leader does, until nothing is, and returns
-// the titles whose repair began.
+// the titles that lead the repairs that began. Those that go on with another
+// release are not among them (goesOn).
 func (w *readyWorld) repairs(env RepairEnv) (begun []int64) {
 	w.t.Helper()
 	w.s.SetRepairs(env)
@@ -192,9 +264,9 @@ func repairs(t *testing.T, s *Store, db *sql.DB) (begun []int64) {
 			return begun
 		}
 		for _, lost := range due {
-			if must(s.RepairTorrent(ctx, lost)) {
-				begun = append(begun, must(s.readIDs(ctx, `SELECT keep_id FROM keep_jobs WHERE kind='put-back' AND status IN ('queued','running','waiting') ORDER BY id DESC LIMIT 1`))...)
-			}
+			before := must(s.readIDs(ctx, `SELECT COALESCE(MAX(id),0) FROM keep_jobs`))[0]
+			must(s.RepairTorrent(ctx, lost))
+			begun = append(begun, must(s.readIDs(ctx, `SELECT keep_id FROM keep_jobs WHERE kind='put-back' AND resume_release<>'' AND id>?`, before))...)
 		}
 	}
 	t.Fatal("the losses are looked at for ever")
@@ -256,13 +328,13 @@ func TestLossRows(t *testing.T) {
 	if !frozenAccount(t, w.s) {
 		t.Fatal("not frozen")
 	}
-	if got := w.repairs(RepairEnv{}); len(got) != 0 {
+	if got := w.repairs(RepairEnv{TakesAdds: func(p string) bool { return p == "p" }}); len(got) != 0 {
 		t.Fatalf("a frozen account began %v", got)
 	}
-	wantLosses(t, w.s, "frozen", "1 gone frozen, 3 failed failed")
+	wantLosses(t, w.s, "frozen", "1 gone frozen, 3 failed frozen")
 	w.outageReading("20+", hashes)
 	wantLosses(t, w.s, "thawed", "1 gone due, 3 failed due")
-	if got := w.repairs(RepairEnv{}); len(got) != 0 {
+	if got := w.repairs(RepairEnv{}); len(got) != 0 || w.said(EventRepairAnother) != 0 {
 		t.Fatalf("copies that are back began %v", got)
 	}
 	wantLosses(t, w.s, "all back", "1 gone ended:back, 3 failed ended:back")
@@ -415,13 +487,14 @@ func TestRepairPack(t *testing.T) {
 		}
 	}
 	w.exact("while one leads")
-	// Each day one title leads, although the torrent has nothing for any of them.
+	// Each day one title leads, although the torrent has nothing for any of them, and
+	// goes on with another release.
 	for day := 1; day <= 3; day++ {
 		w.ended(ids[day], JobFailed, AttemptNoFile)
 		if got := w.repairs(RepairEnv{}); len(got) != 0 {
 			t.Fatalf("day %d: then for %v", day, got)
 		}
-		if got := losses(t, w.s); strings.Count(got, "unfit") != day || strings.Count(got, "once-a-day") != 24-day {
+		if got := losses(t, w.s); strings.Count(got, "gone work") != day || strings.Count(got, "once-a-day") != 24-day {
 			t.Fatalf("day %d: %s", day, got)
 		}
 		w.clock.db = w.clock.db.Add(lossRest)
@@ -429,16 +502,23 @@ func TestRepairPack(t *testing.T) {
 			t.Fatalf("day %d: next for %v", day, got)
 		}
 	}
-	// It is refused: nobody asks for it again before a day has passed, and all say
-	// that nothing puts them back.
+	// It is refused: nobody asks for it again before a day has passed. All go on with
+	// another release but the pick, which says that nothing puts it back.
 	w.ended(ids[4], JobFailed, "refused")
 	if got := w.repairs(RepairEnv{}); len(got) != 0 {
 		t.Fatalf("after a refusal for %v", got)
 	}
-	for _, id := range ids {
-		if row := w.shown(id); row.State.String() != "needs-you/gone-from-account" || row.Warning != "gone-from-account" || row.Loss.Next.IsZero() {
+	for i, id := range ids {
+		state, warns, waits := "not-held/looking-another", "", lossAnother
+		if i == 0 {
+			state, warns, waits = "needs-you/gone-from-account", "gone-from-account", lossGivenUp
+		}
+		if row := w.shown(id); row.State.String() != state || row.Warning != warns || row.Loss.Waits != waits {
 			t.Errorf("title %d: %s, warns of %q, %+v", id, row.State, row.Warning, row.Loss)
 		}
+	}
+	if n := w.said(EventRepairAnother); n != 23 {
+		t.Errorf("the history tells of %d that went on", n)
 	}
 	// The history tells when the reason changes, for the title that led.
 	if started, ended := w.said(EventRepairStarted), w.said(EventRepairEnded); started != 1 || ended != 2 {
@@ -446,17 +526,27 @@ func TestRepairPack(t *testing.T) {
 	}
 	w.exact("refused")
 	w.clock.db = w.clock.db.Add(lossRest)
+	if got := w.repairs(RepairEnv{}); len(got) != 0 {
+		t.Fatalf("a day later for %v, although the torrent is left out there", got)
+	}
+	w.clock.db = w.clock.db.Add(ExcludedFor)
 	begun := w.repairs(RepairEnv{})
-	if len(begun) != 1 {
-		t.Fatalf("a day later for %v", begun)
+	if !slices.Equal(begun, ids[:1]) {
+		t.Fatalf("a week later for %v", begun)
 	}
-	if warns := must(w.s.readIDs(ctx, `SELECT keep_id FROM keep_bindings WHERE job_need='gone-from-account'`)); len(warns) != 24 {
-		t.Errorf("%d warn while it is tried again", len(warns))
+	if warns := must(w.s.readIDs(ctx, `SELECT keep_id FROM keep_bindings WHERE job_need='gone-from-account'`)); !slices.Equal(warns, ids[:1]) {
+		t.Errorf("%v warn while it is tried again", warns)
 	}
-	// It is there again, for all of them.
+	// It is there again, for all of them: what they have under way ends unsent.
 	check(t, w.s.PutRoute(ctx, route))
 	w.ended(begun[0], JobDone, "matched")
 	w.repairs(RepairEnv{})
+	for _, id := range ids[1:] {
+		j := must(w.s.jobs(ctx, `SELECT `+jobColumns+` FROM keep_jobs WHERE keep_id=? AND status='queued'`, id))[0]
+		if must(w.s.RepairClaimed(ctx, j, false)) {
+			t.Errorf("title %d goes on although it has its copy", id)
+		}
+	}
 	if got := losses(t, w.s); strings.Count(got, "ended:back") != 24 || len(must(w.s.DueLosses(ctx, 9))) != 0 {
 		t.Fatal(got)
 	}
@@ -473,6 +563,9 @@ func TestRepairRests(t *testing.T) {
 		w.s.SetRepairs(RepairEnv{})
 		check(t, w.s.RepairGroundChanged(t.Context()))
 	}
+	picked := func(w *readyWorld, k Keep) {
+		must(w.db.ExecContext(t.Context(), `UPDATE keep_bindings SET bound_by='pick' WHERE keep_id=?`, k.ID))
+	}
 	for _, tc := range []struct {
 		name  string
 		env   RepairEnv
@@ -483,7 +576,7 @@ func TestRepairRests(t *testing.T) {
 		end   func(w *readyWorld, k Keep)
 	}{
 		{"adds are off", noAdds, nil, lossAddsOff, "not-held/adds-off", "", func(w *readyWorld, _ Keep) { ground(w) }},
-		{"a block", RepairEnv{Bars: func(key core.RatingKey, r core.Release) bool { return key != 0 && r.InfoHash != "" }}, nil, lossBlocked, "needs-you/gone-from-account", "",
+		{"a pin to another", RepairEnv{Bars: func(key core.RatingKey, r core.Release) bool { return key != 0 && r.InfoHash != "" }}, picked, lossBlocked, "needs-you/gone-from-account", "gone-from-account",
 			func(w *readyWorld, k Keep) { w.clock.db = w.clock.db.Add(lossRest) }},
 		{"the account is full", RepairEnv{}, func(w *readyWorld, _ Keep) {
 			check(t, w.s.noteFull(t.Context(), w.creds["p"], w.clock.db.Add(HeldFor), w.clock.db))
@@ -499,9 +592,10 @@ func TestRepairRests(t *testing.T) {
 		{"a job of a person's", RepairEnv{}, func(w *readyWorld, k Keep) {
 			must(w.s.AddJob(t.Context(), Job{KeepID: k.ID, Kind: JobRetry}))
 		}, "work", "not-held/looking-another", "", func(w *readyWorld, k Keep) { w.ended(k.ID, JobCancelled, "") }},
-		{"the account is not in use", RepairEnv{}, func(w *readyWorld, _ Keep) { w.account("p", "cred", "c") }, lossNoAccount, "needs-you/gone-from-account", "gone-from-account",
+		{"the account is not in use", RepairEnv{}, func(w *readyWorld, k Keep) { picked(w, k); w.account("p", "cred", "c") }, lossNoAccount, "needs-you/gone-from-account", "gone-from-account",
 			func(w *readyWorld, _ Keep) { w.account("p", "cred", "a"); ground(w) }},
-		{"the account is frozen, and another one is used then", RepairEnv{}, func(w *readyWorld, _ Keep) {
+		{"the account is frozen, and another one is used then", RepairEnv{}, func(w *readyWorld, k Keep) {
+			picked(w, k)
 			must(w.db.ExecContext(t.Context(), `INSERT INTO keep_account_freezes(account_fp,frozen_at) VALUES('a',1)`))
 			if got := w.repairs(RepairEnv{}); len(got) != 0 {
 				t.Fatalf("began %v", got)
@@ -552,6 +646,53 @@ func (w *readyWorld) shown(keep int64) TitleRow {
 	return must(w.s.Page(w.t.Context(), keep-1, 1, Evidence{Configured: w.configured()})).Keeps[0].Rows[0]
 }
 
+// A title that has waited a day for the account to take back its copy says so as one
+// does that waits with a job of its own, and it is told of the account.
+func TestLostWaitsTooLong(t *testing.T) {
+	w, hashes := lossWorld(t, 5)
+	ctx := t.Context()
+	alone := RepairEnv{TakesAdds: func(provider string) bool { return provider == "p" }}
+	for range 2 {
+		w.outageReading("1- 4+", hashes)
+	}
+	full := func() {
+		check(t, w.s.WithLeaderTx(ctx, func(tx *sql.Tx) error {
+			return w.s.WithTx(tx).noteFull(ctx, w.creds["p"], w.clock.db.Add(HeldFor), w.clock.db)
+		}))
+		if got := w.repairs(alone); len(got) != 0 {
+			t.Fatalf("began %v", got)
+		}
+	}
+	for hours := 0; hours <= 24; hours += 6 {
+		full()
+		warns := ""
+		if hours == 24 {
+			warns = "account-full-or-paused"
+		}
+		row := w.shown(1)
+		if row.State.String() != "not-held/waiting" || row.Loss.Waits != "account-wait" || row.Warning != warns {
+			t.Fatalf("after %d hours: %s, %+v, warns of %q", hours, row.State, row.Loss, row.Warning)
+		}
+		w.exact("full")
+		// A show with it has no problem: it goes on by itself.
+		var turn int
+		if check(t, w.db.QueryRowContext(ctx, `SELECT `+lossTurnSQL+` FROM keep_bindings b WHERE keep_id=1`).Scan(&turn)); turn != lossRests {
+			t.Errorf("after %d hours it goes on as %d", hours, turn)
+		}
+		w.clock.db = w.clock.db.Add(HeldFor)
+	}
+	told := must(w.s.warnings(ctx, ``))
+	if len(told) != 1 || told[0].thing != (alertThing{AlertAccount, "a"}) || told[0].provider != "p" {
+		t.Errorf("tells of %+v", told)
+	}
+	if got := w.repairs(alone); !slices.Equal(got, []int64{1}) {
+		t.Fatalf("with room began %v", got)
+	}
+	if row := w.shown(1); row.Warning != "" {
+		t.Errorf("still warns of %q", row.Warning)
+	}
+}
+
 // After an edit of the accounts a lost copy whose try the account could not take is
 // tried again at once. An answer that the torrent is there already stays good.
 func TestEditAfterATry(t *testing.T) {
@@ -583,6 +724,21 @@ func TestEditAfterATry(t *testing.T) {
 			t.Errorf("%s: after the edit %v, want %v: %s", tc.last.Outcome, got, tc.want, losses(t, w.s))
 		}
 	}
+}
+
+// A picked copy that failed is told of: only a person can end that.
+func TestPickFailedIsTold(t *testing.T) {
+	w, hashes := lossWorld(t, 5)
+	must(w.db.ExecContext(t.Context(), `UPDATE keep_bindings SET bound_by='pick' WHERE keep_id=1`))
+	for range 2 {
+		w.outageReading("1! 4+", hashes)
+	}
+	w.repairs(RepairEnv{})
+	wantLosses(t, w.s, "a pick", "1 failed failed")
+	if row := w.shown(1); row.State.String() != "needs-you/failed-on-account" || row.Warning != "gone-from-account" {
+		t.Errorf("shows %s and warns of %q", row.State, row.Warning)
+	}
+	w.exact("told")
 }
 
 // The third loss in 30 days is told once, stays told while the title is put back,
@@ -627,7 +783,7 @@ func TestRepeatedLoss(t *testing.T) {
 }
 
 // On an account whose list proves nothing a torrent is sent twice, whichever title
-// leads and whatever becomes of the one that did.
+// leads and whatever becomes of the one that did. Then the titles go on.
 func TestSentTwice(t *testing.T) {
 	for name, leaves := range map[string]func(w *readyWorld, k Keep){
 		"the leader stays":       func(*readyWorld, Keep) {},
@@ -644,7 +800,7 @@ func TestSentTwice(t *testing.T) {
 				}
 				if try < 3 {
 					check(t, w.s.repairSent(ctx, hashOf(1), "a", 1))
-					w.ended(begun[0], JobFailed, "not-arrived")
+					w.ended(begun[0], JobFailed, unconfirmedMiss)
 				}
 				if try == 2 {
 					leaves(w, must(w.s.Get(ctx, begun[0])))
@@ -652,10 +808,10 @@ func TestSentTwice(t *testing.T) {
 				w.repairs(unproven)
 				w.clock.db = w.clock.db.Add(lossRest)
 			}
-			if got := losses(t, w.s); strings.Count(got, "sent-twice") < 4 {
+			if got := losses(t, w.s); strings.Count(got, "sent-twice") != 1 || strings.Count(got, "gone work") < 3 {
 				t.Error(got)
 			}
-			if row := w.shown(ids[4]); row.Warning != "gone-from-account" {
+			if row := w.shown(ids[0]); row.Warning != "gone-from-account" {
 				t.Errorf("warns of %q", row.Warning)
 			}
 		})
@@ -841,9 +997,9 @@ func settledWithoutTitle(t *testing.T, there bool) {
 	if got := w.repairs(RepairEnv{}); len(got) != 0 {
 		t.Fatalf("after the refusal began %v", got)
 	}
-	w.clock.db = w.clock.db.Add(lossRest)
-	if got := w.repairs(RepairEnv{}); len(got) != 1 {
-		t.Fatalf("a day later began %v", got)
+	w.clock.db = w.clock.db.Add(ExcludedFor)
+	if got := w.repairs(RepairEnv{}); !slices.Equal(got, ids[:1]) { // the pick; the others go on
+		t.Fatalf("a week later began %v", got)
 	}
 }
 
@@ -901,10 +1057,10 @@ func TestRepairLeavesSearch(t *testing.T) {
 	}
 }
 
-// A lost copy is put back from its own torrent. What the feeds bring is offered neither
-// to the job that does that, whatever it waits for, nor to a search beside the loss,
-// for that title has its copy still. One that never had a copy is offered it.
-func TestLostTitleIsOfferedNothing(t *testing.T) {
+// A lost copy is put back from its own torrent: what the feeds bring is not offered to
+// the job that does that, whatever it waits for. It is offered to one that never had
+// a copy, to a person's search beside a loss, and to one that has gone on.
+func TestLostTitleIsOffered(t *testing.T) {
 	w, ids, _ := packWorld(t, 3)
 	ctx := t.Context()
 	waits := func(j Job, outcome JobOutcome) {
@@ -919,9 +1075,15 @@ func TestLostTitleIsOfferedNothing(t *testing.T) {
 	waits(must(w.s.AddJob(ctx, Job{KeepID: never.ID, Kind: JobAdd})), JobNoRelease)
 	for _, outcome := range []JobOutcome{JobWaiting, JobNoRelease, JobExhausted} {
 		waits(must(w.s.jobs(ctx, `SELECT `+jobColumns+` FROM keep_jobs WHERE keep_id=? AND kind='put-back'`, ids[1]))[0], outcome)
-		if keys, _, err := w.s.waitingTitles(ctx, 0, 0, w.clock.db); err != nil || !slices.Equal(keys, []core.RatingKey{never.TitleKey}) {
+		if keys, _, err := w.s.waitingTitles(ctx, 0, 0, w.clock.db); err != nil || !slices.Equal(keys, []core.RatingKey{core.EpisodeKey(9, 1, 3), never.TitleKey}) {
 			t.Errorf("%s: %v wait for what the feeds bring, %v", outcome, keys, err)
 		}
+	}
+	w.ended(ids[1], JobFailed, "refused")
+	w.repairs(RepairEnv{})
+	waits(must(w.s.jobs(ctx, `SELECT `+jobColumns+` FROM keep_jobs WHERE keep_id=? AND status='queued'`, ids[1]))[0], JobNoRelease)
+	if keys, _, err := w.s.waitingTitles(ctx, 0, 0, w.clock.db); err != nil || len(keys) != 3 {
+		t.Errorf("then %v wait for what the feeds bring, %v", keys, err)
 	}
 }
 
@@ -1170,6 +1332,45 @@ func TestOldLossesGo(t *testing.T) {
 	}
 	if left := must(s.readIDs(ctx, `SELECT keep_id FROM keep_losses`)); !slices.Equal(left, []int64{1}) {
 		t.Errorf("%d are left", len(left))
+	}
+}
+
+// A job that no claim accepts is closed. The torrent rests for that if the job was to
+// put it back, or if nobody can read what it was for and the title does not go on with
+// another release.
+func TestInvalidRepair(t *testing.T) {
+	for _, tc := range []struct {
+		name, reading, record string // the record it is given, if any
+		rests                 bool
+	}{
+		{"a repair", "1- 4+", "", true},
+		{"a repair, its record is broken", "1- 4+", "{", true},
+		{"another release", "1! 4+", "", false},
+		{"another release, its record is broken", "1! 4+", "{", false},
+		{"what the feeds brought", "1! 4+", `{"fed":{"picks":[]}}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w, hashes := lossWorld(t, 5)
+			ctx := t.Context()
+			for range 2 {
+				w.outageReading(tc.reading, hashes)
+			}
+			w.repairs(RepairEnv{})
+			j := atWork(t, w.s, 1)
+			must(w.db.ExecContext(ctx, `UPDATE keep_jobs SET attempts='{' WHERE id=?`, j.ID))
+			if tc.record != "" {
+				must(w.db.ExecContext(ctx, `UPDATE keep_jobs SET resume_release=? WHERE id=?`, tc.record, j.ID))
+			}
+			if !must(w.s.CloseInvalid(ctx, j.ID, j.Revision)) {
+				t.Fatal("not closed")
+			}
+			if r := must(w.s.repairRecord(ctx, hashes[0], "a")); r.until.IsZero() == tc.rests {
+				t.Errorf("the record %+v", r)
+			}
+			if n := w.said(EventRepairEnded); (n == 1) != tc.rests {
+				t.Errorf("told %d times", n)
+			}
+		})
 	}
 }
 
@@ -1427,7 +1628,8 @@ func TestRestAfter(t *testing.T) {
 		{"did not arrive", Attempt{Outcome: "not-arrived"}, day, lossGivenUp},
 		{"held for two hours", Attempt{Outcome: "held", Until: ms(now.Add(2 * time.Hour))}, 2 * time.Hour, repairHeld},
 		{"held for a week", Attempt{Outcome: "held", Until: ms(now.Add(7 * day))}, 7 * day, repairHeld},
-		{"stalled there", Attempt{Outcome: "stalled", Account: "a"}, ExcludedFor, lossWait},
+		{"stalled there", Attempt{Outcome: "stalled", Account: "a"}, ExcludedFor, lossGivenUp},
+		{"failed there", Attempt{Outcome: "failed", Account: "a"}, ExcludedFor, lossGivenUp},
 		{"the account full", Attempt{Outcome: "account-full"}, HeldFor, lossWait},
 		{"no file for the title", Attempt{Outcome: AttemptNoFile}, day, lossDaily},
 		{"not fit for the title", Attempt{Outcome: AttemptUnfit}, day, lossDaily},

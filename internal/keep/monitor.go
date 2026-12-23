@@ -120,6 +120,13 @@ func members(l core.EpisodeList) (episodes []Member, missing map[int]Member) {
 }
 
 // earliest is the earlier of two times; zero is not known.
+func latest(a, b time.Time) time.Time {
+	if b.After(a) {
+		return b
+	}
+	return a
+}
+
 func earliest(a, b time.Time) time.Time {
 	if a.IsZero() || !b.IsZero() && b.Before(a) {
 		return b

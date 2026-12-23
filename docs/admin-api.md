@@ -249,8 +249,9 @@ state in one word: `ready`; `problem` for every `needs-you` state, and for
 `not-held/looking` and `not-held/looking-another`; and `waiting` for the
 other `not-held` states. `warning` is there when the title gives the owner
 something to see to, whatever its state, with `code` (`nothing-added`,
-`account-full-or-paused`, `select-files`, `open-failed`, `removed-repeatedly`
-(its copy was gone three times in 30 days; it is still put back, once a day at
+`account-full-or-paused` (it has waited for long for an account, with a job of its
+own or as a lost copy), `select-files`, `open-failed`, `removed-repeatedly` (its
+copy was gone three times in 30 days; it is still put back, once a day at
 most), `gone-from-account` (its copy cannot be put back, see `loss`) or `renumbered`: its
 number is another episode's now, or no episode's, so nothing is searched for it
 by itself, and a copy it has is not the right one there; the copy stays, and Play
@@ -289,22 +290,35 @@ the server wrote it down), `times` (which loss of the title it was in 30 days),
 and, unless the title's own repair is under way, `waits` with `nextAt`, when it
 goes on. A copy that is gone is put back by itself: the same torrent on the account
 that lost it, without a search. The title is `not-held/waiting` while that is still
-to come. `waits` says why it does not begin now. It has its time: `its-turn` (ten
+to come. A copy that failed, or that cannot be put back, is replaced: the title gets
+another release by the same search, ranking and accounts as any kept title, except
+one whose copy a person picked or that has a strict pin. A pin that chooses another
+release than the lost one brings that, unless a person picked the lost one. It is then
+`not-held/looking-another`, or says what its own job waits for, and `waits` is
+`another`, with `nextAt` when that job goes on or the loss is looked at again. A job
+that made its ten adds in vain is followed by the next a week later; until then the
+title warns `nothing-added`. For the episodes of a show the season gets the release. `waits` says why nothing begins now. It has its time: `its-turn` (ten
 torrents in six hours for one account), `once-a-day` (it had its try for the day)
-or `account-wait` (the account named a time). Another job goes on, `nextAt` being
+or `account-wait` (the account has no room, cannot be read or named a time). `frozen`
+(the account, see `frozen` above) and `adds-off` (it takes no adds) have the time of
+the next look. For these three the title waits for its own account for a day after the
+loss. Then it gets another release if another account can take one, except a picked or
+pinned one. Whatever still waits with `account-wait` after that day warns
+`account-full-or-paused`. Another job goes on, `nextAt` being
 the time that job waits for, if it does: `with-pack` (another title of the same
 torrent leads its repair) or `search` (the title's own search or pick, which a
-repair does not take the place of). It cannot be had, and the title warns
-`gone-from-account`: `given-up` (refused, dead or not to be had; tried again each
-day), `unfit` (the torrent has nothing for the title), `sent-twice` (it was sent
+repair does not take the place of). A picked or pinned release cannot be had, and the
+title warns `gone-from-account`: `given-up` (refused, dead or not to be had; tried
+again each day, or after a week where the account did not get it done), `unfit` (the torrent has nothing for the title), `sent-twice` (it was sent
 twice to an account that does not prove that it did not arrive) or `no-account`
 (the account it was lost on is not in use any more). Something else has to end
-first: `frozen` (the account, see `frozen` above), `adds-off` (the account takes no
-adds), `older-server` (a live server does not know this yet), `blocked` (a block or
-a pin of the title is against the release), `auto-off` (only its show keeps it, and
+first: `older-server` (a live server does not know this yet), `blocked` (a block, or
+a strict pin of another release, is against the copy that a person picked, or a
+block against the pinned one), `auto-off` (only its show keeps it, and
 the show is set to begin nothing by itself), `not-wanted`, `renumbered`, `pick` (a
 release was picked and could not be had), `add-open` (an earlier add is not settled)
-or `failed` (a failed copy is not replaced yet).
+or `failed` (the copy that a person picked, or that is pinned, has failed). With
+`blocked` and `failed` the title warns `gone-from-account` too.
 `unverified` is true for a bound copy that is not proven yet; nothing is
 searching for it. A title with a bound release has `release` (`name`,
 `size`), `places` and `confirmedAt`. A release name that could carry a
@@ -381,7 +395,10 @@ is nothing to tell:
   failed copy is there again, or another one is found), `repair-started` (its
 torrent is put back), `repair-ended` (that cannot be had for now; `result` says
 why, as for an add, or `unfit`: the title's profile, pins or blocks do not take it
-any more, or `no-file`) or `renumbered` (the
+any more, or `no-file`), `repair-another` (another release is looked for in place
+of the lost one `name`; `result` says why: `failed`, `given-up`, `unfit`,
+`sent-twice`, `no-account`, `blocked`, `adds-off`, `frozen` or `account-wait`, as `waits`
+above; the events after it say which release the title gets) or `renumbered` (the
   show's episodes got other numbers; `result` below). A search gives `found`
   (the number of releases), the release it chose with `why` (`best`, `next`,
   `picked` or `held`), and `coverage`. Repeated searches with the same end

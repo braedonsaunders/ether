@@ -414,10 +414,10 @@ func (s *Store) startOver(ctx context.Context, show core.RatingKey, at time.Time
 }
 
 // askMissing has every season looked at of which the show keeps an episode that
-// never had a copy, at the end of its pass with the show locked. Specials have
+// misses its copy (missesSQL), at the end of its pass with the show locked. Specials have
 // no season's job.
 func (s *Store) askMissing(ctx context.Context, sh showRow, at time.Time) error {
-	if ok, err := s.applied(ctx, "keep", seasonTurnStep); err != nil || !ok {
+	if ok, err := s.applied(ctx, "keep", seasonTurnStep, lossStep); err != nil || !ok {
 		return err
 	}
 	// All of them, for the last statement here has the others too.
@@ -427,7 +427,7 @@ func (s *Store) askMissing(ctx context.Context, sh showRow, at time.Time) error 
 	s.touchSeason(sh.key)
 	by := showReason(sh.id)
 	if _, err := s.db.ExecContext(ctx, `INSERT INTO keep_seasons(show_key,season,look_at,marks)
-SELECT CAST(? AS BIGINT),m.season,CAST(? AS BIGINT),1`+ofShowSQL+inShowWhere+` AND m.season>0 AND NOT `+everHeldSQL+` GROUP BY m.season ORDER BY m.season
+SELECT CAST(? AS BIGINT),m.season,CAST(? AS BIGINT),1`+ofShowSQL+inShowWhere+` AND m.season>0 AND `+missesSQL+` GROUP BY m.season ORDER BY m.season
  ON CONFLICT(show_key,season) DO UPDATE SET look_at=excluded.look_at,marks=keep_seasons.marks+1,waits=''`, sh.key, ms(at), sh.slot, by.Reason, by.Source, sh.id); err != nil {
 		return err
 	}

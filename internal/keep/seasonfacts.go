@@ -123,7 +123,7 @@ func (s *Store) readMissing(ctx context.Context, st *seasonState, show showRow, 
 	}
 	of := map[int64]member{}
 	var ids []int64
-	if err := s.each(ctx, `SELECT k.id,r.created_at,CASE WHEN b.hold_id IS NULL THEN 0 ELSE 1 END,m.title_key,m.external_id,m.episode,m.airs_at,m.dated,m.out`+ofShowSQL+inShowWhere+` AND m.season=? ORDER BY m.episode,m.title_key`, func(rows *sql.Rows) error {
+	if err := s.each(ctx, `SELECT k.id,r.created_at,CASE WHEN b.hold_id IS NULL OR `+anotherSQL+` THEN 0 ELSE 1 END,m.title_key,m.external_id,m.episode,m.airs_at,m.dated,m.out`+ofShowSQL+inShowWhere+` AND m.season=? ORDER BY m.episode,m.title_key`, func(rows *sql.Rows) error {
 		var id int64
 		var bound, dated, out int
 		m := member{memberRow: memberRow{season: st.season}}

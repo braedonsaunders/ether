@@ -204,6 +204,22 @@ func (s *Store) warnings(ctx context.Context, where string, args ...any) (out []
 	}, anys(ids)...); err != nil {
 		return nil, err
 	}
+	// A lost copy waits for the account that lost it, without a job.
+	if ok, err := s.lossesKnown(ctx); err != nil {
+		return nil, err
+	} else if ok {
+		if err := s.each(ctx, `SELECT l.keep_id,l.account_fp,COALESCE((SELECT MIN(i.provider_id) FROM keep_identities i WHERE i.account_fp=l.account_fp),'') FROM keep_losses l WHERE l.ended IS NULL AND l.why='`+lossWaitLong+`' AND l.keep_id IN `+in, func(rows *sql.Rows) error {
+			var id int64
+			var a account
+			err := rows.Scan(&id, &a.fp, &a.provider)
+			if accounts[id].fp == "" {
+				accounts[id] = a
+			}
+			return err
+		}, anys(ids)...); err != nil {
+			return nil, err
+		}
+	}
 	var unwanted []int64
 	type kept struct {
 		key  core.RatingKey

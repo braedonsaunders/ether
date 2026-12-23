@@ -1010,9 +1010,8 @@ func (s *signal) take() (<-chan struct{}, uint64) {
 func (w worker) advance(ctx context.Context, j keep.Job, a action, r Result) (keep.Job, error) {
 	return w.store.Advance(ctx, j, w.node, w.epoch, func(tx *keep.Store, current keep.Job, now time.Time, valid bool) (keep.Job, error) {
 		adding := false
-		_, repairs := current.Repairs()
 		_, fed := current.Fed()
-		if (current.Kind == keep.JobSeason || repairs) && (a == claim || a == finish) || fed && a == finish {
+		if (current.Kind == keep.JobSeason || current.Kind == keep.JobPutBack) && (a == claim || a == finish) || fed && a == finish {
 			open, err := tx.TitleDispatches(ctx, current.KeepID, current.TitleKey)
 			if err != nil {
 				return keep.Job{}, err
@@ -1020,8 +1019,8 @@ func (w worker) advance(ctx context.Context, j keep.Job, a action, r Result) (ke
 			adding = slices.ContainsFunc(open, func(d keep.Dispatch) bool { return d.JobID == current.ID })
 		}
 		if valid && a == claim {
-			// A repair whose loss is over, or whose account is not believed any
-			// more, ends here: nothing of it is sent.
+			// A job for a lost copy ends here if the loss is over, or the account
+			// is not believed any more: nothing of it is sent.
 			var err error
 			if valid, err = tx.RepairClaimed(ctx, current, adding); err != nil {
 				return keep.Job{}, err

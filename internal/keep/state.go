@@ -133,6 +133,7 @@ const (
 	RepairQueued                // it has its turn later
 	RepairAddsOff               // the account takes no adds
 	RepairLost                  // the account it was lost on is not in use any more
+	RepairAnother               // it gets another release
 )
 
 // Input is everything State reads. Routes are the bound hold's routes
@@ -241,9 +242,11 @@ func decide(v view) State {
 		return needs(NeedRemovedRepeatedly)
 	case v.bound && v.held == heldNone && v.job == JobNone && v.repair == RepairLost:
 		return needs(NeedGoneFromAccount)
-	case gone && v.job == JobNone && v.repair == RepairQueued:
+	case v.bound && v.held != heldPending && v.job == JobNone && v.repair == RepairAnother:
+		return notHeld(LookingAnother)
+	case (gone || failed) && v.job == JobNone && v.repair == RepairQueued:
 		return notHeld(Waiting)
-	case gone && v.job == JobNone && v.repair == RepairAddsOff:
+	case (gone || v.bound && v.held == heldNone) && v.job == JobNone && v.repair == RepairAddsOff:
 		return notHeld(AddsOff)
 	case gone && v.job == JobNone:
 		return needs(NeedGoneFromAccount)

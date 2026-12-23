@@ -2,6 +2,7 @@ package match
 
 import (
 	"context"
+	"encoding/json"
 	"slices"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -18,11 +19,17 @@ import (
 // limit of the title's profile keeps it from the title now. Dead content is
 // refused before an add (try).
 func (p *pass) lostRelease(ctx context.Context, t *core.Title, profile string) ([]core.Release, error) {
-	rel := p.repair.release()
+	return p.stillFits(ctx, t, profile, p.repair)
+}
+
+// stillFits is what the title has lost, as a release: none if a rule of the title's
+// keeps it from the title now.
+func (p *pass) stillFits(ctx context.Context, t *core.Title, profile string, lost Resume) ([]core.Release, error) {
+	rel := lost.release()
 	if p.Bars != nil && p.Bars(t.Key, rel) {
 		return nil, nil
 	}
-	if ok, err := p.withinLimits(t, profile, rel); err != nil || !ok {
+	if ok, err := p.withinLimits(t, profile, rel, lost.FileSize); err != nil || !ok {
 		return nil, err
 	}
 	_, c, err := p.known(ctx, rel.InfoHash, rel.ID)
@@ -35,15 +42,51 @@ func (p *pass) lostRelease(ctx context.Context, t *core.Title, profile string) (
 
 // withinLimits asks whether the title's profile still takes rel. The record of a
 // repair does not say that a torrent is a pack, so an episode goes by the size of
-// its own file.
-func (p *pass) withinLimits(t *core.Title, profile string, rel core.Release) (bool, error) {
+// its own file, if that is known.
+func (p *pass) withinLimits(t *core.Title, profile string, rel core.Release, file int64) (bool, error) {
 	if p.WithinLimits == nil {
 		return true, nil
 	}
-	if p.repairs && t.Type == core.TypeEpisode {
-		rel.Size = p.repair.FileSize
+	if file > 0 && t.Type == core.TypeEpisode {
+		rel.Size = file
 	}
 	return p.WithinLimits(t, profile, rel)
+}
+
+// somethingLost asks once in a run whether any title has a loss.
+func (p *pass) somethingLost(ctx context.Context) (bool, error) {
+	if p.anyLost == nil {
+		any, err := p.Store.AnyLost(ctx)
+		if err != nil {
+			return false, err
+		}
+		p.anyLost = &any
+	}
+	return *p.anyLost, nil
+}
+
+// readLost reads what the title of j has lost, if there is something to try again.
+func (p *pass) readLost(ctx context.Context, j keep.Job) error {
+	if any, err := p.somethingLost(ctx); err != nil || !any {
+		return err
+	}
+	pick, err := p.Store.LostRelease(ctx, j.KeepID)
+	if err != nil || !torrentHash(pick.Content) {
+		return err
+	}
+	return json.Unmarshal([]byte(pick.Encode()), &p.lost)
+}
+
+// lostFirst puts the torrent that the title has lost before what its search found.
+// Where it died it is not sent again (exclude); another account may have it or take
+// it. As its source lists it now, if one does.
+func (p *pass) lostFirst(ctx context.Context, t *core.Title, profile string, rows []core.Release) ([]core.Release, error) {
+	lost := func(r core.Release) bool { return r.TorrentInfoHash() == p.lost.Content }
+	if i := slices.IndexFunc(rows, lost); i >= 0 {
+		return slices.Concat(rows[i:i+1], rows[:i], rows[i+1:]), nil
+	}
+	first, err := p.stillFits(ctx, t, profile, p.lost)
+	return append(first, rows...), err
 }
 
 // recallLost has the lost item asked for once more, by its id. Keep's records
@@ -80,15 +123,8 @@ func (p *pass) boundAs(d *decision, rel core.Release, picked bool) {
 // asBound is an item's files for the title of the job, without those that others
 // of the torrent have lost and that are of another size now: they stay lost.
 func (p *pass) asBound(ctx context.Context, hash string, files []debrid.KeepFile) ([]debrid.KeepFile, error) {
-	if p.anyLost == nil {
-		any, err := p.Store.AnyLost(ctx)
-		if err != nil {
-			return files, err
-		}
-		p.anyLost = &any
-	}
-	if !*p.anyLost {
-		return files, nil
+	if any, err := p.somethingLost(ctx); err != nil || !any {
+		return files, err
 	}
 	lost, err := p.Store.LostFiles(ctx, hash, p.job.KeepID)
 	if err != nil || len(lost) == 0 {

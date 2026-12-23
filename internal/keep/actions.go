@@ -116,7 +116,7 @@ func (s Service) Act(ctx context.Context, p Principal, key core.RatingKey, a Act
 			}
 			return ErrBusy
 		}
-		_, repairs := cur.Repairs()
+		repairs := cur.Kind == JobPutBack // nobody pressed for it
 		if err == nil && cur.Status != JobParked && !repairs && (a != ActionSearch || cur.Kind != JobSeason) {
 			return ErrBusy
 		}

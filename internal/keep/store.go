@@ -160,8 +160,8 @@ type JobKind string
 const (
 	JobAdd     JobKind = "add"
 	JobRetry   JobKind = "retry"
-	JobPutBack JobKind = "put-back"
-	JobSeason  JobKind = "season" // one release for a season of a kept show (seasonjob.go)
+	JobPutBack JobKind = "put-back" // for a lost copy: its torrent (Job.Repairs), or else another release
+	JobSeason  JobKind = "season"   // one release for a season of a kept show (seasonjob.go)
 )
 
 // JobStatus is where a job is in its run.
@@ -1089,10 +1089,19 @@ func (s *Store) TorrentHold(ctx context.Context, content string) (h Hold, picked
 	return h, picked, err
 }
 
-// HasNoCopy reports whether the keep has the title and no copy for it.
+// HasNoCopy reports whether the keep has the title and no copy for it, or has lost
+// that.
 func (s *Store) HasNoCopy(ctx context.Context, keepID int64, title core.RatingKey) (bool, error) {
+	lost, err := s.lossesKnown(ctx)
+	if err != nil {
+		return false, err
+	}
+	q := `SELECT EXISTS(SELECT 1 FROM keep_bindings b WHERE b.keep_id=? AND b.title_key=? AND (b.hold_id IS NULL`
+	if lost {
+		q += ` OR EXISTS(SELECT 1 FROM keep_losses l WHERE l.keep_id=b.keep_id AND l.ended IS NULL AND l.why<>'back')`
+	}
 	var yes bool
-	err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM keep_bindings WHERE keep_id=? AND title_key=? AND hold_id IS NULL)`, keepID, title).Scan(&yes)
+	err = s.db.QueryRowContext(ctx, q+`))`, keepID, title).Scan(&yes)
 	return yes, err
 }
 

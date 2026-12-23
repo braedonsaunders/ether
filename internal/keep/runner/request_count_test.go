@@ -47,6 +47,7 @@ type countedAccount struct {
 	// first item that is still being downloaded (Real-Debrid), 0 for none.
 	vague bool
 	slow  int
+	dead  map[string]bool // torrents that it refuses (Real-Debrid)
 }
 
 // remove takes the item of a torrent away, as its owner can.
@@ -166,6 +167,8 @@ func (a *countedAccount) RoundTrip(r *http.Request) (*http.Response, error) {
 		if a.vague {
 			code, body = 404, "{}"
 		}
+	case path == "/torrents/addMagnet" && a.dead[hash]:
+		code, class, body = 451, "add", `{"error":"infringing_file","error_code":35}`
 	case path == "/torrents/addMagnet":
 		code, class, body = 201, "add", fmt.Sprintf(`{"id":"%d"}`, a.add(hash))
 	case path == "/v4/magnet/upload":
