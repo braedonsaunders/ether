@@ -82,6 +82,7 @@ func (s *Store) RecordOpen(ctx context.Context, keepID int64, title core.RatingK
 	if ok, err := s.applied(ctx, "keep", 23, 24); err != nil || !ok {
 		return false, err
 	}
+	warned := false
 	err = s.tx(ctx, func(tx *sql.Tx) error {
 		st := s.WithTx(tx)
 		// Locked before anything is decided: an outcome another server is
@@ -125,11 +126,18 @@ func (s *Store) RecordOpen(ctx context.Context, keepID int64, title core.RatingK
 			_, err = update(``, nil, ``)
 			return err
 		}
-		if err := st.refreshNeeds(ctx, oneBinding, keepID, title); err != nil {
+		// The leader tells the owner of a warning, and sleeps until it hears.
+		if warned, err = st.needsMoved(ctx, oneBinding, keepID, title); err == nil && warned {
+			err = s.notify(ctx, tx)
+		}
+		if err != nil {
 			return err
 		}
 		return s.evidence(ctx, tx, EvidenceKeep(keepID))
 	})
+	if err == nil && warned {
+		s.wake(ctx)
+	}
 	return changed && err == nil, err
 }
 

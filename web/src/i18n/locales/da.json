@@ -139,6 +139,7 @@
   "m_005a10bd19778c": "Frigør {title}",
   "m_005a4cbef9ef73": "videoformatet",
   "m_005abfb90283c0": "Behold 30 dage.",
+  "m_005ae67135c635": "En gemt titel har brug for din hjælp, eller en debrid-konto holder gemte titler tilbage; flere titler deler én besked.",
   "m_005d0b56c4fe21": "Tilpas plakater til smag",
   "m_005da0cdacdcc3": "Nøgle afvist",
   "m_005df5f2331dc5": "Afspilningsmarkør",
@@ -7264,6 +7265,7 @@
     "one": "{count} pre-roll er importeret",
     "other": "{count} pre-rolls er importeret"
   },
+  "m_0ee2a4b8b6c82f": "Gemte titler har brug for dig",
   "m_0ee3587115a1dc": "Tilføj en Foretræk-regel",
   "m_0ee3a8783a308d": "Synkroniserer… · Side {pages}",
   "m_0ee3addde9b8bb": "Gendan en backup, du har downloadet fra Ether, eller vælg et snapshot ovenfor. Ether kontrollerer den først, beholder dine nuværende data, så du kan fortryde, og genstarter af sig selv.",

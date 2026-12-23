@@ -175,7 +175,15 @@ func (s *Store) touchKeep(id int64) { s.touch(func(m *listMarks) { m.keeps[id] =
 func (s *Store) touchHold(id int64) { s.touch(func(m *listMarks) { m.holds[id] = true }) }
 
 // tellList notes a write that changes what the list says and no row of it.
-func (s *Store) tellList() { s.touch(func(m *listMarks) { m.changed = true }) }
+func (s *Store) tellList() {
+	s.changes.told.Add(1)
+	s.touch(func(m *listMarks) { m.changed = true })
+}
+
+// Told counts the writes on this node that tellList noted: only when it moved
+// can what warns, who keeps a title, or which accounts are frozen or known have
+// changed here.
+func (s *Store) Told() uint64 { return s.changes.told.Load() }
 
 func (s *Store) touch(note func(*listMarks)) {
 	if m := s.listMarks(); m != nil && m.on {

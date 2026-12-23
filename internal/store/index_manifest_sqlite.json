@@ -312,6 +312,7 @@
 {"name":"identity_refresh_tokens_access_hash","table":"identity_refresh_tokens","def":"ON identity_refresh_tokens(access_hash)"},
 {"name":"identity_refresh_tokens_family_id","table":"identity_refresh_tokens","def":"ON identity_refresh_tokens(family_id)"},
 {"name":"identity_web_codes_expiry","table":"identity_web_codes","def":"ON identity_web_codes(expires)"},
+{"name":"keep_alerts_due","table":"keep_alerts","def":"ON keep_alerts(due_at) WHERE due_at IS NOT NULL"},
 {"name":"keep_bindings_attention","table":"keep_bindings","def":"ON keep_bindings(keep_id,title_key) WHERE job_need\u003c\u003e''"},
 {"name":"keep_bindings_hold","table":"keep_bindings","def":"ON keep_bindings(hold_id)"},
 {"name":"keep_bindings_story","table":"keep_bindings","def":"ON keep_bindings(story) WHERE story\u003c\u003e''"},

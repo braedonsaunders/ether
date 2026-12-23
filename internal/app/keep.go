@@ -48,6 +48,7 @@ func (a *App) initKeep(installID string) {
 		Shows: &runner.Shows{Known: a.keptShowsKnown, Episodes: func(ctx context.Context, show core.RatingKey) (core.EpisodeList, error) {
 			return a.catalog.StoredEpisodeList(ctx, show)
 		}},
+		Alerts: &runner.Alerts{Configured: func() map[string]string { return a.keptAccounts().Configured }, Announce: a.announceKept},
 	}
 }
 
@@ -218,6 +219,14 @@ func announceChanges(ctx context.Context, subscribe func(func()) (remove func())
 	}
 }
 
+// wakeKeepLeader has the leader hear, until ctx ends, of what this node's store
+// changes: a node that does not run the Keep runner would tell nobody.
+func (a *App) wakeKeepLeader(ctx context.Context) {
+	if a.keepRunner.Store != nil {
+		context.AfterFunc(ctx, a.keepRunner.WakeLeader())
+	}
+}
+
 // startKeptReaders starts, on a specialist node that serves Play, its own
 // Ready record (read-only) and the writer of the kept-open notes its Play
 // hands over. Every specialist run path calls it, explicit or
@@ -227,6 +236,7 @@ func (a *App) startKeptReaders(ctx context.Context, background *backgroundGroup)
 	if a.cfg.Get().Server.NodeRoles.Has(config.RoleLiveTV) {
 		return
 	}
+	a.wakeKeepLeader(ctx) // a note can warn
 	for _, run := range []func(context.Context){a.keptRecord(), a.keptNotes(), a.keptEvents()} {
 		if run != nil {
 			background.start(func() { run(ctx) })

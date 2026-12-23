@@ -513,6 +513,20 @@ func TestAttentionGroupsShow(t *testing.T) {
 	if jobs, _ := must3(s.Attention(ctx)); !jobs {
 		t.Fatal("no signal")
 	}
+	// The owner is told of the same things.
+	now, _ := must3(s.alertsNow(ctx, nil))
+	for _, w := range want {
+		kind := AlertTitles
+		if w.warnings > 0 {
+			kind = alertShow
+		}
+		if n := now[alertThing{kind, titleRef(must(s.Get(ctx, w.keep)).TitleKey, AutoSlot)}]; n == nil || n.first.keep != w.row || n.count != max(w.warnings, 1) {
+			t.Errorf("told of %d: %+v", w.keep, n)
+		}
+	}
+	if len(now) != len(want) {
+		t.Errorf("told of %d things, want %d", len(now), len(want))
+	}
 	svc := Service{Store: s}
 	for size := 1; size <= len(want)+1; size++ {
 		var got []entry

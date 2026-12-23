@@ -139,6 +139,7 @@
   "m_005a10bd19778c": "Dejar de fijar {title}",
   "m_005a4cbef9ef73": "el formato de vídeo",
   "m_005abfb90283c0": "Mantén 30 días.",
+  "m_005ae67135c635": "Un título guardado necesita tu ayuda o una cuenta debrid está frenando títulos guardados; varios títulos comparten un aviso.",
   "m_005d0b56c4fe21": "Adaptar los pósters al gusto",
   "m_005da0cdacdcc3": "Clave rechazada",
   "m_005df5f2331dc5": "Cabezal de reproducción",
@@ -7409,6 +7410,7 @@
     "one": "{count} pre-roll importado",
     "other": "{count} pre-rolls importados"
   },
+  "m_0ee2a4b8b6c82f": "Los títulos guardados te necesitan",
   "m_0ee3587115a1dc": "Añadir una regla Preferir",
   "m_0ee3a8783a308d": "Sincronizando… · Página {pages}",
   "m_0ee3addde9b8bb": "Restaura una copia de seguridad que hayas descargado de Ether o elige una instantánea de arriba. Ether la comprueba primero, conserva tus datos actuales para que puedas deshacerlo y se reinicia solo.",

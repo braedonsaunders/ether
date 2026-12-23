@@ -139,6 +139,7 @@
   "m_005a10bd19778c": "Desafixar {title}",
   "m_005a4cbef9ef73": "o formato de vídeo",
   "m_005abfb90283c0": "Mantenha 30 dias.",
+  "m_005ae67135c635": "Um título guardado precisa da sua ajuda ou uma conta debrid está segurando títulos guardados; vários títulos dividem um só alerta.",
   "m_005d0b56c4fe21": "Combinar pôsteres com o gosto",
   "m_005da0cdacdcc3": "Chave rejeitada",
   "m_005df5f2331dc5": "Indicador de reprodução",
@@ -7409,6 +7410,7 @@
     "one": "{count} pre-roll importado",
     "other": "{count} pre-rolls importados"
   },
+  "m_0ee2a4b8b6c82f": "Títulos guardados precisam de você",
   "m_0ee3587115a1dc": "Adicionar uma regra de Preferir",
   "m_0ee3a8783a308d": "Sincronizando… · Página {pages}",
   "m_0ee3addde9b8bb": "Restaure um backup que você baixou do Ether ou escolha um instantâneo acima. O Ether o verifica primeiro, mantém seus dados atuais para que você possa desfazer e reinicia sozinho.",

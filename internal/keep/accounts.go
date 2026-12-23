@@ -232,6 +232,7 @@ func (s *Store) RememberAccount(ctx context.Context, provider, credential, fp st
 		if _, err = st.db.ExecContext(ctx, `INSERT INTO keep_identities(provider_id,credential_fp,account_fp) VALUES(?,?,?) ON CONFLICT(provider_id) DO UPDATE SET credential_fp=excluded.credential_fp,account_fp=excluded.account_fp`, provider, credential, fp); err != nil {
 			return 0, err
 		}
+		st.tellList() // which frozen accounts are in use
 		// Which routes Ready counts follows the identity: every title.
 		return 0, st.evidence(ctx, st.db, "")
 	})

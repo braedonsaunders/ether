@@ -194,7 +194,7 @@ func (s Service) ConfirmLoss(ctx context.Context, p Principal, provider, set str
 // confirmLoss confirms the set of the account that account names inside the
 // transaction.
 func (s Service) confirmLoss(ctx context.Context, p Principal, set string, account func(*Store) (string, error)) error {
-	return s.Store.tx(ctx, func(tx *sql.Tx) error {
+	err := s.Store.tx(ctx, func(tx *sql.Tx) error {
 		st := s.Store.WithTx(tx)
 		if err := st.lockReadings(ctx); err != nil {
 			return err
@@ -269,6 +269,14 @@ func (s Service) confirmLoss(ctx context.Context, p Principal, set string, accou
 		if err := st.record(ctx, now, released); err != nil {
 			return err
 		}
-		return s.Store.evidence(ctx, tx, "")
+		if err := s.Store.evidence(ctx, tx, ""); err != nil {
+			return err
+		}
+		// The owner is told now of titles that still wait for the account.
+		return s.Store.notify(ctx, tx)
 	})
+	if err == nil {
+		s.Store.wake(ctx)
+	}
+	return err
 }

@@ -588,6 +588,12 @@ func (s *Store) CheckNeeds(ctx context.Context, cursor string) (next string, don
 // transaction of the last write that can change it: after the jobs, before
 // the leadership row.
 func (s *Store) refreshNeeds(ctx context.Context, where string, args ...any) error {
+	_, err := s.needsMoved(ctx, where, args...)
+	return err
+}
+
+// needsMoved is refreshNeeds, and reports whether a warning changed.
+func (s *Store) needsMoved(ctx context.Context, where string, args ...any) (bool, error) {
 	if id, ok := args[0].(int64); ok && where == oneBinding {
 		s.touchKeep(id)
 	}
@@ -596,7 +602,7 @@ func (s *Store) refreshNeeds(ctx context.Context, where string, args ...any) err
 	if moved {
 		s.tellList() // also of a title that has no row there
 	}
-	return err
+	return moved, err
 }
 
 // recorded reads in q whether a step of Keep's is recorded (keep/23, the

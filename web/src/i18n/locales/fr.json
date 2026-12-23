@@ -139,6 +139,7 @@
   "m_005a10bd19778c": "Désépingler {title}",
   "m_005a4cbef9ef73": "le format vidéo",
   "m_005abfb90283c0": "Gardez 30 jours.",
+  "m_005ae67135c635": "Un titre conservé a besoin de votre aide, ou un compte debrid bloque des titres conservés ; plusieurs titres partagent une même alerte.",
   "m_005d0b56c4fe21": "Adapter les affiches aux goûts",
   "m_005da0cdacdcc3": "Clé rejetée",
   "m_005df5f2331dc5": "Tête de lecture",
@@ -7409,6 +7410,7 @@
     "one": "{count} pré-roll importé",
     "other": "{count} pré-rolls importés"
   },
+  "m_0ee2a4b8b6c82f": "Des titres conservés requièrent votre attention",
   "m_0ee3587115a1dc": "Ajouter une règle Préférer",
   "m_0ee3a8783a308d": "Synchronisation… · Page {pages}",
   "m_0ee3addde9b8bb": "Restaurez une sauvegarde téléchargée depuis Ether, ou choisissez un instantané ci-dessus. Ether la vérifie d’abord, conserve vos données actuelles pour que vous puissiez annuler, et redémarre tout seul.",

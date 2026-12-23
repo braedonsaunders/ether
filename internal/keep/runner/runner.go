@@ -51,6 +51,9 @@ type Runner struct {
 	Catalogue *keep.Catalogue
 	// Shows, when set, has the leader look at the kept shows. Nil: never.
 	Shows *Shows
+	// Alerts, when set, has the leader tell the owner of what needs them.
+	// Nil: never.
+	Alerts *Alerts
 
 	seams *seams // tests only
 }
@@ -149,22 +152,31 @@ func (r Runner) Run(ctx context.Context) {
 			defer subscribe(pokeRemoval)()
 		}
 	}
-	if tp, ok := r.Cluster.(cluster.TxPublisher); ok {
-		// Other nodes hear of a change through its own transaction: the
-		// notification commits with the change, and one that cannot be
-		// queued fails the write. This node is poked after the commit.
-		defer r.Store.OnChangeTx(func(ctx context.Context, tx *sql.Tx) error {
-			return tp.PublishTx(ctx, tx, Topic, nil)
-		})()
+	defer r.WakeLeader()()
+	if _, ok := r.Cluster.(cluster.TxPublisher); ok {
+		// WakeLeader reaches the others; this node is poked after the commit.
 		defer r.Store.OnChange(func(context.Context) { wake.poke() })()
-	} else {
-		// A single node's bus is in-process: publication cannot be lost.
-		defer r.Store.OnChange(r.publish)()
 	}
 	if r.seams != nil && r.seams.ready != nil {
 		r.seams.ready()
 	}
 	r.Cluster.RunAsLeader(ctx, "keep", func(ctx context.Context) { r.lead(ctx, wake, asked, removalGen.Load, shows) })
+}
+
+// WakeLeader has the leader's runner hear of what this node's store changes,
+// until stop. Run does it for its own node; a server that writes and does not
+// run it needs it too.
+func (r Runner) WakeLeader() (stop func()) {
+	if tp, ok := r.Cluster.(cluster.TxPublisher); ok {
+		// Other nodes hear of a change through its own transaction: the
+		// notification commits with the change, and one that cannot be
+		// queued fails the write.
+		return r.Store.OnChangeTx(func(ctx context.Context, tx *sql.Tx) error {
+			return tp.PublishTx(ctx, tx, Topic, nil)
+		})
+	}
+	// A single node's bus is in-process: publication cannot be lost.
+	return r.Store.OnChange(r.publish)
 }
 
 // publish tells this node's runner about a change on a single node.
@@ -205,7 +217,7 @@ type verdict struct {
 // once the scheduled row retries or store retries are used up.
 func (r Runner) lead(ctx context.Context, wake *signal, asked *looks, removalGeneration func() uint64, shows *showState) {
 	shows.members.Store(true) // another leader's term may have left something
-	w := worker{store: r.Store, node: r.Cluster.Self().ID, wake: wake, seams: r.seams, rec: r.Reconcile, rs: &reconState{}, needs: &needsCheck{}, addsOn: r.AddsOn, owed: &owedWake{}, catalogue: r.Catalogue, looks: asked, shows: r.Shows, showState: shows,
+	w := worker{store: r.Store, node: r.Cluster.Self().ID, wake: wake, seams: r.seams, rec: r.Reconcile, rs: &reconState{}, needs: &needsCheck{}, addsOn: r.AddsOn, owed: &owedWake{}, catalogue: r.Catalogue, looks: asked, shows: r.Shows, showState: shows, alerts: r.Alerts, alertState: &alertState{},
 		off: func() bool { return r.Enabled == nil || !r.Enabled() }}
 	if r.Cluster.Mode() == cluster.ModePostgres {
 		w.epoch = r.Cluster.Epoch()
@@ -434,8 +446,12 @@ func (w worker) turn(ctx context.Context, started *bool, newPass func() Step) ve
 	reconErr = errors.Join(reconErr, showErr)
 	w.prune(ctx, recovered)
 	w.checkStories(ctx, recovered)
+	nextAlert, alertErr := w.alertTurn(ctx)
+	if errors.Is(alertErr, keep.ErrNotLeader) || ctx.Err() != nil {
+		return verdict{err: errors.Join(alertErr, ctx.Err())}
+	}
 	changed += handled + flags + looked
-	reconErr = errors.Join(reconErr, evidenceErr)
+	reconErr = errors.Join(reconErr, evidenceErr, alertErr)
 	left := err == nil && reconErr == nil && failed > 0
 	err = errors.Join(err, reconErr)
 	if left {
@@ -489,6 +505,7 @@ func (w worker) turn(ctx context.Context, started *bool, newPass func() Step) ve
 		var at time.Time
 		at, readErr = w.nextShow(ctx, d.Now)
 		dueRecon = due(&d, at) || dueRecon
+		dueRecon = due(&d, nextAlert) || dueRecon
 	}
 	if readErr == nil && w.needs != nil && w.needs.pending {
 		due(&d, d.Now.Add(needsRetry))
@@ -777,6 +794,10 @@ type worker struct {
 	// shows is Runner.Shows; showState the term's, with it.
 	shows     *Shows
 	showState *showState
+
+	// alerts is Runner.Alerts; alertState the term's, with it.
+	alerts     *Alerts
+	alertState *alertState
 }
 
 // needsCheck is how far a term's one check of the stored warnings

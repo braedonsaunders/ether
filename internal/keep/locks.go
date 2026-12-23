@@ -35,6 +35,9 @@ import (
 // routes, and no title, job or binding. keep_copy_turns is written after
 // the routes of its account, by a reading alone.
 //
+// The leader's transactions about the owner's alerts (alerts.go) lock rows of
+// keep_alerts alone, then those of the notification, then cluster_leader.
+//
 // The rows of keep_exclusions are written after cluster_leader, and only by a
 // writer that holds it. BeginDispatch reads them and locks none.
 //

@@ -2,11 +2,14 @@ package keep
 
 import (
 	"bytes"
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
@@ -65,6 +68,17 @@ func TestUpgradeFromEveryStep(t *testing.T) {
 		if rows := must(s.AttentionPage(t.Context(), 0, 0, 1000, Evidence{})); len(rows) != 6 {
 			t.Fatalf("%d warnings, want 6", len(rows))
 		}
+		// They are told once, in one message, though nobody told of them before.
+		var told []int
+		for _, after := range []time.Duration{0, 2 * alertEvery, time.Hour} {
+			for _, a := range must(s.DueAlerts(t.Context(), testEpoch.Add(after), nil)) {
+				told = append(told, a.Count)
+				check(t, s.TellAlert(t.Context(), a, func(context.Context, *sql.Tx) error { return nil }))
+			}
+		}
+		if !slices.Equal(told, []int{6}) {
+			t.Fatalf("told %v, want one message of 6", told)
+		}
 	}
 	// The titles are there before the seed (after keep/20) looks for them.
 	open := func(t *testing.T, version int) *sql.DB {
@@ -87,6 +101,9 @@ func TestUpgradeFromEveryStep(t *testing.T) {
 			}
 			if _, err := s.AttentionPage(t.Context(), 0, 0, 1000, Evidence{}); err != nil && !errors.Is(err, ErrPending) {
 				t.Errorf("attention page: %v", err)
+			}
+			if _, err := s.DueAlerts(t.Context(), testEpoch, nil); err != nil && !errors.Is(err, ErrPending) {
+				t.Errorf("alerts: %v", err)
 			}
 			if err := s.refreshNeeds(t.Context(), oneBinding, 100, core.MovieKey(100)); err != nil {
 				t.Errorf("refresh: %v", err)

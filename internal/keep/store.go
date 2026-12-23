@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -270,6 +271,7 @@ type changeHook struct {
 	// that left their rows of keep_list to a full read.
 	listLocal []*func()
 	listLeft  []*func()
+	told      atomic.Uint64 // Store.Told
 }
 
 type txEvidence struct {

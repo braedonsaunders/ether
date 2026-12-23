@@ -139,6 +139,7 @@
   "m_005a10bd19778c": "Poista kiinnitys: {title}",
   "m_005a4cbef9ef73": "videoformaatti",
   "m_005abfb90283c0": "Jätä arvoksi 30 päivää.",
+  "m_005ae67135c635": "Säilytetty nimike tarvitsee apuasi, tai debrid-tili pidättelee säilytettyjä nimikkeitä; useat nimikkeet tulevat yhdessä ilmoituksessa.",
   "m_005d0b56c4fe21": "Sovita julisteet makuun",
   "m_005da0cdacdcc3": "Avain hylätty",
   "m_005df5f2331dc5": "Toistokohdistin",
@@ -7264,6 +7265,7 @@
     "one": "{count} pre-roll tuotu",
     "other": "{count} pre-rollia tuotu"
   },
+  "m_0ee2a4b8b6c82f": "Säilytetyt nimikkeet tarvitsevat sinua",
   "m_0ee3587115a1dc": "Lisää Suosi-sääntö",
   "m_0ee3a8783a308d": "Synkronoidaan… · Sivu {pages}",
   "m_0ee3addde9b8bb": "Palauta Etheristä lataamasi varmuuskopio tai valitse tilannekuva yltä. Ether tarkistaa sen ensin, säilyttää nykyiset tietosi, jotta voit kumota palautuksen, ja käynnistyy itse uudelleen.",

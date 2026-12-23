@@ -139,6 +139,7 @@
   "m_005a10bd19778c": "Lossa {title}",
   "m_005a4cbef9ef73": "videoformatet",
   "m_005abfb90283c0": "Behåll 30 dagar.",
+  "m_005ae67135c635": "En sparad titel behöver din hjälp, eller så håller ett debrid-konto upp sparade titlar; flera titlar delar en avisering.",
   "m_005d0b56c4fe21": "Anpassa affischer efter smak",
   "m_005da0cdacdcc3": "Nyckeln avvisades",
   "m_005df5f2331dc5": "Spelhuvud",
@@ -7264,6 +7265,7 @@
     "one": "{count} pre-roll har importerats",
     "other": "{count} pre-rolls har importerats"
   },
+  "m_0ee2a4b8b6c82f": "Sparade titlar behöver dig",
   "m_0ee3587115a1dc": "Lägg till en Föredra-regel",
   "m_0ee3a8783a308d": "Synkroniserar… · Sida {pages}",
   "m_0ee3addde9b8bb": "Återställ en säkerhetskopia som du har laddat ned från Ether, eller välj en ögonblicksbild ovan. Ether kontrollerar den först, behåller dina nuvarande data så att du kan ångra och startar om av sig själv.",
