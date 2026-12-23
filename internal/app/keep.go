@@ -98,6 +98,7 @@ func (a *App) keptRecord() func(context.Context) {
 	}
 	bus, _, connected := a.keepBus()
 	m.AfterRead = func(ctx context.Context) { a.keepNotes.Clocked(ctx, s) }
+	m.Settled = a.settled
 	return func(ctx context.Context) {
 		if a.dbAvail != nil {
 			// Notifications can be missed while the database is away.

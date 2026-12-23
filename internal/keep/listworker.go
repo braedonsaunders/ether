@@ -20,6 +20,12 @@ type listWorker struct {
 	full bool
 	ids  map[int64]bool
 	kick chan struct{}
+	// settled is closed once the server's start has settled; nil: nothing to
+	// wait for. A full read asked for before that waits (late), unless rows
+	// are still to be built, after an upgrade or a restore: the list
+	// answers nobody until then. late belongs to whoever reads.
+	settled <-chan struct{}
+	late    bool
 	// Tests replace these: the write of rows, and the backoff's timer.
 	write func(context.Context, *Store, []int64) error
 	timer func(time.Duration) <-chan time.Time
@@ -29,14 +35,16 @@ func newListWorker() *listWorker {
 	return &listWorker{ids: map[int64]bool{}, kick: make(chan struct{}, 1), write: func(ctx context.Context, s *Store, ids []int64) error { return s.RefreshList(ctx, ids) }, timer: time.After}
 }
 
-// hear queues keeps to be read again, or with full every one. It never
-// blocks on a read.
+// hear queues keeps to be read again, or with full every one. The named ones
+// stay queued beside a full read, which may have to wait. It never blocks on
+// a read.
 func (l *listWorker) hear(full bool, ids ...int64) {
 	l.mu.Lock()
 	for _, id := range ids {
 		l.ids[id] = true
 	}
-	if l.full = l.full || full || len(l.ids) > listInline; l.full {
+	if l.full = l.full || full; len(l.ids) > listInline {
+		l.full = true
 		clear(l.ids)
 	}
 	l.mu.Unlock()
@@ -54,10 +62,18 @@ const (
 // run works off what is heard until ctx ends. A read that failed is made
 // again after a backoff.
 func (l *listWorker) run(ctx context.Context, s *Store, log *slog.Logger) {
+	settled := l.settled
 	for failed := 0; ; {
 		select {
 		case <-ctx.Done():
 			return
+		case <-settled:
+			if settled = nil; !l.late {
+				continue
+			}
+			l.late = false
+			l.hear(true)
+			continue
 		case <-l.kick:
 		}
 		err := l.read(ctx, s)
@@ -103,6 +119,19 @@ func (l *listWorker) read(ctx context.Context, s *Store) error {
 	return err
 }
 
+// starting reports a server whose start has not settled.
+func (l *listWorker) starting() bool {
+	if l.settled == nil {
+		return false
+	}
+	select {
+	case <-l.settled:
+		return false
+	default:
+		return true
+	}
+}
+
 func (l *listWorker) refresh(ctx context.Context, s *Store, accounts ListAccounts, full bool, ids []int64) error {
 	if ok, err := s.applied(ctx, "keep", 18, 25); err != nil || !ok {
 		if err == nil {
@@ -113,6 +142,9 @@ func (l *listWorker) refresh(ctx context.Context, s *Store, accounts ListAccount
 	asked, done, err := s.listReads(ctx)
 	if err != nil {
 		return err
+	}
+	if full && asked <= done && l.starting() {
+		l.late, full = true, false
 	}
 	if full || asked > done {
 		return l.readAll(ctx, s, accounts, asked)

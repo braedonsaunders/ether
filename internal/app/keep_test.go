@@ -51,8 +51,11 @@ func TestKeepStartup(t *testing.T) {
 	if a.keepMirror.Status().Pending <= before {
 		t.Fatal("a write before the record ran was not heard")
 	}
+	// A start that has not settled holds up neither the record nor the
+	// first build of the kept list.
+	a.settled = make(chan struct{})
 	run := a.keptRecord()
-	if run == nil {
+	if run == nil || a.keepMirror.Settled == nil {
 		t.Fatal("no Ready record loop")
 	}
 	runCtx, stop := context.WithCancel(ctx)

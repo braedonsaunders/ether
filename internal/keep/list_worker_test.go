@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"os"
 	"slices"
 	"testing"
@@ -259,6 +260,86 @@ func TestHiddenNameGivesNothingAway(t *testing.T) {
 	if m := s.Media(t.Context(), []Entry{entry}, nil)[MediaKey{1, film}]; !m.Measured || m.Height != 1080 || m.Source != "" || m.Atmos {
 		t.Errorf("%+v", m)
 	}
+}
+
+// The full read of the list at a start waits until the start has settled.
+// The Ready record does not, nor do the titles a change names, nor rows that
+// are still to be built after an upgrade or a restore.
+func TestListFullReadWaitsForStart(t *testing.T) {
+	old := func(w *readyWorld, k Keep) bool {
+		w.t.Helper()
+		var n int
+		check(w.t, w.db.QueryRowContext(w.t.Context(), `SELECT COUNT(*) FROM keep_list WHERE keep_id=? AND search='old'`, k.ID).Scan(&n))
+		return n == 1
+	}
+	start := func(t *testing.T) (*readyWorld, *Mirror, chan struct{}, []Keep) {
+		w, _ := newListWorld(t)
+		var films []Keep
+		for i := range 2 {
+			film, _ := w.readyFilm(i+1, "p", "a")
+			films = append(films, film)
+		}
+		m, settled := &Mirror{Configured: w.configured, now: func() time.Time { return testEpoch }}, make(chan struct{})
+		m.Settled = settled
+		t.Cleanup(m.Attach(w.s, nil, nil))
+		must(w.db.ExecContext(t.Context(), `UPDATE keep_list SET search='old'`))
+		return w, m, settled, films
+	}
+	t.Run("running", func(t *testing.T) {
+		w, m, settled, films := start(t)
+		ctx, stop := context.WithCancel(t.Context())
+		done := make(chan struct{})
+		go func() { defer close(done); m.Run(ctx, w.s, nil, nil) }()
+		defer func() { stop(); <-done }()
+		until := func(what string, ok func() bool) {
+			t.Helper()
+			for deadline := time.Now().Add(20 * time.Second); !ok(); time.Sleep(time.Millisecond) {
+				if time.Now().After(deadline) {
+					t.Fatalf("%s: %+v", what, m.Status())
+				}
+			}
+		}
+		until("the record waits", func() bool { _, ok := m.Lookup(films[0].TitleKey, AutoSlot); return ok })
+		m.list.hear(false, films[0].ID)
+		until("a change waits", func() bool { return !old(w, films[0]) })
+		if !old(w, films[1]) {
+			t.Fatal("the full read did not wait")
+		}
+		close(settled)
+		until("nothing after the start", func() bool { return !old(w, films[1]) })
+	})
+	// A change that is named while the first full read is still queued, before
+	// it or after it.
+	for _, order := range [][]bool{{true, false}, {false, true}} {
+		t.Run(fmt.Sprintf("full first %t", order[0]), func(t *testing.T) {
+			w, m, settled, films := start(t)
+			m.list.settled = settled
+			for _, full := range order {
+				if full {
+					m.list.hear(true)
+				} else {
+					m.list.hear(false, films[0].ID)
+				}
+			}
+			check(t, m.list.read(t.Context(), w.s))
+			if old(w, films[0]) || !old(w, films[1]) || !m.list.late {
+				t.Fatalf("the change waits %t, the full read %t", old(w, films[0]), old(w, films[1]))
+			}
+		})
+	}
+	t.Run("rows to be built", func(t *testing.T) {
+		w, m, settled, films := start(t)
+		m.list.settled = settled
+		m.list.hear(true)
+		check(t, m.list.read(t.Context(), w.s))
+		if !old(w, films[0]) || !m.list.late {
+			t.Fatal("the full read did not wait")
+		}
+		must(w.db.ExecContext(t.Context(), `UPDATE keep_list_reads SET asked=asked+1`))
+		m.list.hear(true)
+		check(t, m.list.read(t.Context(), w.s))
+		w.exact("built during the start")
+	})
 }
 
 func TestMediaLanguages(t *testing.T) {

@@ -242,8 +242,12 @@ type Mirror struct {
 	Paused func() bool
 	// AfterRead, if set, runs on the worker after each successful read.
 	AfterRead func(context.Context)
-	Log       *slog.Logger
-	now       func() time.Time
+	// Settled is closed once the server's start has settled; nil: nothing
+	// to wait for. The kept list's full read waits for it (listWorker), the
+	// record never does.
+	Settled <-chan struct{}
+	Log     *slog.Logger
+	now     func() time.Time
 
 	snap         atomic.Pointer[mirrorSnap]
 	seq          atomic.Uint64 // the number of the last change heard
@@ -555,6 +559,7 @@ func (m *Mirror) Run(ctx context.Context, s *Store, bus clusterbus.Bus, connecte
 	defer list.Wait()
 	ctx, stop := context.WithCancel(ctx)
 	defer stop()
+	m.list.settled = m.Settled
 	list.Go(func() { m.list.run(ctx, s, m.Log) })
 	m.needFull.Store(true)
 	var retry <-chan time.Time
