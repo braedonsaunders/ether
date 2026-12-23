@@ -146,13 +146,13 @@ export const entries: Record<string, Explain> = {
     config: "cache.playbackReadAheadMinutes",
     get summary() {
       return t(
-        "Keeps the next minutes of whatever is playing downloaded to this cache, so a slow Usenet provider does not make viewers buffer.",
+        "Keeps the next minutes of whatever is playing downloaded to this cache, so a slow Usenet or debrid provider does not make viewers buffer.",
       );
     },
     tier: "more",
     get what() {
       return t(
-        "While a Usenet title plays, Ether keeps the next minutes downloaded into the cache ahead of the viewer. This smooths over a slow or uneven provider. Zero turns it off; the highest value is 30 minutes.",
+        "While a Usenet or debrid title plays, Ether keeps the next minutes downloaded into the cache ahead of the viewer. This smooths over a slow or uneven provider. Zero turns it off; the highest value is 30 minutes.",
       );
     },
     get impact() {
@@ -167,7 +167,7 @@ export const entries: Record<string, Explain> = {
       return t("Provider connections are scarce and several people stream at once.");
     },
     get suggestion() {
-      return t("Leave at 5 minutes; raise it only if viewers buffer on Usenet titles.");
+      return t("Leave at 5 minutes; raise it only if viewers buffer on Usenet or debrid titles.");
     },
     get default() {
       return t("5 minutes.");

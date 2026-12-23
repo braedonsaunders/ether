@@ -1105,7 +1105,7 @@ export default function Cache() {
                       </label>
                     }
                     description={t(
-                      "Keeps the next minutes of whatever is playing downloaded to this cache, so a slow Usenet provider does not make viewers buffer. Uses spare connections; playback always comes first.",
+                      "Keeps the next minutes of whatever is playing downloaded to this cache, so a slow Usenet or debrid provider does not make viewers buffer. Uses spare connections; playback always comes first.",
                     )}
                     control={
                       <ToolbarPicker
