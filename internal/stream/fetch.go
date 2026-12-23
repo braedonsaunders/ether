@@ -221,7 +221,7 @@ func (e *Engine) segmentOnce(ctx context.Context, rel *release, pf *postedFile, 
 			}
 		}
 
-		e.noteMissing(pf, fo)
+		e.noteMissing(pf, id, fo)
 		return nil, false, fmt.Errorf("stream: %s part %d not in nzb: %w", pf.Name(), i+1, core.ErrArticleMissing)
 	}
 	e.mu.Lock()
@@ -1039,7 +1039,7 @@ func (e *Engine) loadFlight(ctx context.Context, fl *flight, pf *postedFile, i i
 				return seg, false, aerr
 			}
 			if errors.Is(err, core.ErrArticleMissing) {
-				e.noteMissing(pf, fo)
+				e.noteMissing(pf, id, fo)
 			}
 			return nil, false, fmt.Errorf("stream: %s part %d <%s>: %w", pf.Name(), i+1, id, err)
 		}
@@ -1646,7 +1646,7 @@ func (e *Engine) readFile(ctx context.Context, rel *release, pf *postedFile, p [
 	return n, nil
 }
 
-func (e *Engine) noteMissing(pf *postedFile, fo fetchOpts) {
+func (e *Engine) noteMissing(pf *postedFile, article string, fo fetchOpts) {
 	e.missing.Add(1)
 	if cb := e.opts.OnMissing; cb != nil && fo.cacheID != "" && !fo.layoutProbe {
 		id := fo.cacheID
@@ -1656,6 +1656,6 @@ func (e *Engine) noteMissing(pf *postedFile, fo fetchOpts) {
 			defer r.feedbackMu.Unlock()
 			id = r.feedbackID
 		}
-		cb(id)
+		cb(id, article)
 	}
 }

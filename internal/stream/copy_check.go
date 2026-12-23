@@ -27,6 +27,10 @@ type MemberCheck struct {
 	// Round moves the evenly spread part of the sample, so that repeated
 	// checks come to ask for every article. Round 0 is playback's sample.
 	Round int
+	// First is an article to ask for before all others, by body. It is taken
+	// to belong to the member for certain: a read of the member needed it. One
+	// the member does not use is left out.
+	First *MissingArticle
 	// EveryProvider and Playing are those of core.CopyCheck.
 	EveryProvider bool
 	Playing       func() bool
@@ -52,6 +56,15 @@ type MissingArticle struct {
 	File int    // index in NZB.Files
 	Part int    // 1-based
 	ID   string // "" when the NZB does not list the part
+}
+
+// is reports whether a is this part of a file: by its ID where it has one, which
+// is all that a read says of it.
+func (a MissingArticle) is(file, part int, id string) bool {
+	if a.ID != "" {
+		return a.ID == id
+	}
+	return a.File == file && a.Part == part
 }
 
 // CheckMember asks whether one member of a saved posting is still there. It
@@ -109,10 +122,25 @@ func (e *Engine) CheckMember(ctx context.Context, rec *vault.Record, check Membe
 	if check.Whole {
 		refs = withHead(refs, postedFiles(vols), math.MaxInt)
 	}
+	first := -1
+	if want := check.First; want != nil {
+		if refs, first = askFirst(refs, at, *want); first >= 0 {
+			moved := map[int]bool{0: true}
+			for i := range body {
+				switch { // those before it are one place further now
+				case i < first:
+					moved[i+1] = true
+				case i > first:
+					moved[i] = true
+				}
+			}
+			body = moved
+		}
+	}
 	articles := make([]core.CopyArticle, len(refs))
 	for i, ref := range refs {
 		s := ref.pf.slots[ref.slot]
-		articles[i] = core.CopyArticle{IDs: append([]string{s.msgID}, s.alts...), Groups: ref.pf.groups, Doubtful: !at[ref].sure, Body: body[i]}
+		articles[i] = core.CopyArticle{IDs: append([]string{s.msgID}, s.alts...), Groups: ref.pf.groups, Doubtful: !at[ref].sure && !(first >= 0 && i == 0), Body: body[i]}
 	}
 	got := checker.CheckCopy(ctx, core.CopyCheck{Articles: articles, EveryProvider: check.EveryProvider, Playing: check.Playing})
 	res := MemberResult{Verdict: got.Verdict, Asked: got.Asked, Why: got.Why, Providers: got.Providers}
@@ -128,6 +156,47 @@ func (e *Engine) CheckMember(ctx context.Context, rec *vault.Record, check Membe
 		}
 	}
 	return res, nil
+}
+
+// askFirst puts the article want before the others and says where it was, -1
+// when the member does not use it. at has every article the member uses, also
+// those that are not in refs.
+func askFirst(refs []slotRef, at map[slotRef]memberPart, want MissingArticle) ([]slotRef, int) {
+	for ref, p := range at {
+		if !want.is(ref.pf.idx, p.part, ref.pf.slots[ref.slot].msgID) {
+			continue
+		}
+		i := slices.Index(refs, ref)
+		if i < 0 { // the sample does not have it
+			i = len(refs)
+			refs = append(slices.Clip(refs), ref)
+		}
+		return slices.Concat([]slotRef{ref}, refs[:i], refs[i+1:]), i
+	}
+	return refs, -1
+}
+
+// MemberNeeds reports whether member m of rec is read from article a, or may
+// be. An error means that the record does not say.
+func MemberNeeds(rec *vault.Record, m vault.Member, a MissingArticle) (bool, error) {
+	if rec == nil || rec.NZB == nil || rec.Layout == nil {
+		return false, ErrNoSavedLayout
+	}
+	vols, err := memberArticles(rec, m)
+	if err != nil {
+		return false, err
+	}
+	for _, v := range vols {
+		for i, p := range v.parts {
+			if a.is(v.idx, p.part, v.slots[i].msgID) {
+				return true, nil
+			}
+		}
+		if slices.ContainsFunc(v.unlisted, func(p memberPart) bool { return a.is(v.idx, p.part, "") }) {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // memberVolume is the part of one posted file a member uses. Its slots are
