@@ -454,24 +454,22 @@ func TestNewCopyBindingsChanged(t *testing.T) {
 	}
 }
 
-// TestNewCopyAccountFreeze: a copy under a new id settles its title either
-// way, so it does not hold an account freeze open. One that is never read
-// whole does: its title may be lost.
+// TestNewCopyAccountFreeze: one missing copy, whatever is found of its torrent
+// under a new id and also when nothing is, holds no account freeze open.
 func TestNewCopyAccountFreeze(t *testing.T) {
 	kept := []listedFile{{Path: "movie", Size: 1024, Selected: true}}
 	for _, tc := range []struct {
-		name   string
-		id     string
-		files  []listedFile
-		frozen bool
+		name  string
+		id    string
+		files []listedFile
 	}{
-		{"the recorded id is back", "1", nil, false},
-		{"a covering copy", "9", kept, false},
-		{"a copy of other files", "9", []listedFile{episodeFile(1)}, false},
-		{"a copy that cannot be read", "9", nil, true},
-		{"a copy that does not say its size", "9", []listedFile{{Path: "movie", Selected: true}}, false},
-		{"no recorded file to look for", "9", []listedFile{}, false},
-		{"Keep's own open add", "9", kept, true},
+		{"the recorded id is back", "1", nil},
+		{"a covering copy", "9", kept},
+		{"a copy of other files", "9", []listedFile{episodeFile(1)}},
+		{"a copy that cannot be read", "9", nil},
+		{"a copy that does not say its size", "9", []listedFile{{Path: "movie", Selected: true}}},
+		{"no recorded file to look for", "9", []listedFile{}},
+		{"Keep's own open add", "9", kept},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
@@ -494,8 +492,8 @@ func TestNewCopyAccountFreeze(t *testing.T) {
 			w.readCopy(items, map[string][]listedFile{"9": tc.files})
 			var frozen bool
 			check(t, w.db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM keep_account_freezes WHERE account_fp='a')").Scan(&frozen))
-			if frozen != tc.frozen {
-				t.Errorf("frozen=%v", frozen)
+			if frozen {
+				t.Error("still frozen")
 			}
 		})
 	}

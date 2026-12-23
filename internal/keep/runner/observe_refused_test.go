@@ -165,7 +165,7 @@ func (h *harness) account(t *testing.T, kind string, tr http.RoundTripper) *debr
 // up, and Ether sends no question about the tenth. That is no answer of the
 // account: a missing copy is confirmed all the same, and the items take turns.
 func TestObserveOwnBudget(t *testing.T) {
-	const n = 10
+	const n, all = 10, 50 // titles 12 to 50 are well, so that the others are no outage
 	p := failingAccounts[1]
 	h := newHarness(t)
 	lists, asked := 0, map[string]bool{}
@@ -177,6 +177,9 @@ func TestObserveOwnBudget(t *testing.T) {
 			var rows []string
 			for i := 1; i <= n; i++ {
 				rows = append(rows, fmt.Sprintf(p.row, fmt.Sprint(i), fmt.Sprintf("%040x", i), p.states["failed"]), fmt.Sprintf(p.row, fmt.Sprint(100+i), fmt.Sprintf("%040x", i), p.states["good"]))
+			}
+			for i := n + 2; i <= all; i++ {
+				rows = append(rows, fmt.Sprintf(p.row, fmt.Sprint(i), fmt.Sprintf("%040x", i), p.states["good"]))
 			}
 			body = fmt.Sprintf(p.list, strings.Join(rows, ","))
 		case r.URL.Path == p.path:
@@ -191,7 +194,7 @@ func TestObserveOwnBudget(t *testing.T) {
 		return &http.Response{Request: r, StatusCode: code, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(body))}, nil
 	}))
 	svc.SetConcurrencyShare(func(configured int) int { return configured / 2 })
-	for i := 1; i <= n+1; i++ {
+	for i := 1; i <= all; i++ {
 		h.job(int64(i), keep.Job{})
 	}
 	h.start()

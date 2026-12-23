@@ -282,13 +282,14 @@ func (r readRoute) proven(exact map[string]string) bool {
 
 type readChanges struct {
 	seen, reset, first, second []readRoute
+	listed                     []readRoute // listed unfinished after a miss
 	failing, failed            []readRoute // first reading that says failed, and the one that decides
 	open                       []int64     // holds of a failing copy that this reading leaves open
 	unchecked                  []readRoute
 	unread                     []*readHold         // holds with copies to read
 	tied                       []Route             // copies to record
 	turns                      map[string]copyTurn // of the items asked, after it
-	stale                      []string            // items whose turn goes
+	stale, missed              []string            // items whose turn goes; missed: only as this list lacks them
 	account                    accountReading
 	failures                   bool // Listing.failures
 
@@ -312,15 +313,30 @@ const (
 )
 
 // copyTurn is what is stored of the questions to one listed copy: when it was
-// last asked, and since when its answers leave something open, or 0.
+// last asked, and since when its answers leave something open: 0 when the last
+// one did not, and unsince when it did but the time counts no more.
 type copyTurn struct{ asked, open int64 }
+
+const unsince = -1
+
+// said reports that its last answer left nothing open. What it has is
+// recorded by then.
+func (t copyTurn) said() bool { return t.asked > 0 && t.open == 0 }
+
+// forget is t without the time.
+func (t copyTurn) forget() copyTurn {
+	if t.open > 0 {
+		t.open = unsince
+	}
+	return t
+}
 
 func (t copyTurn) next(said bool, now time.Time) copyTurn {
 	t.asked = ms(now)
 	switch {
 	case said:
 		t.open = 0
-	case t.open == 0:
+	case t.open <= 0:
 		t.open = t.asked
 	}
 	return t
@@ -331,6 +347,8 @@ func (t copyTurn) next(said bool, now time.Time) copyTurn {
 func (t copyTurn) uncounted(now time.Time) copyTurn {
 	if t.open > 0 {
 		t.open += ms(now) - t.asked
+	} else if t.asked == 0 {
+		t.open = unsince
 	}
 	t.asked = ms(now)
 	return t
@@ -352,8 +370,8 @@ type readHold struct {
 	busy, odd     bool                // it lists one still on its way; one that says nothing
 	seen          bool                // a recorded copy is listed as finished
 	covered       bool                // one of those has every title's file on its own
-	there         bool                // so has a recorded copy listed in any state but failed
 	verdict       verdict
+	uncompared    bool // one of finished can still have a file that no other has
 	loose         bool // the reading itself leaves open what the account has of it
 	pending       bool // so does the answer of a copy that is not spent
 }
@@ -402,10 +420,7 @@ func (a ReadStart) holds(ctx context.Context, s *Store, routes []readRoute, l Li
 		if h == nil {
 			continue
 		}
-		if l.Items[r.id].Hash == r.hash && h.covers(r.id) {
-			h.there = h.there || l.Items[r.id].Status != RouteFailed || !l.Answered
-			h.covered = h.covered || r.listed(l)
-		}
+		h.covered = h.covered || r.listed(l) && h.covers(r.id)
 		h.seen = h.seen || r.listed(l)
 		if _, found := l.Items[r.id]; !found && r.status == RoutePresent && exact != nil && !r.proven(exact) {
 			h.unsure = true
@@ -445,9 +460,9 @@ const turnsKept = 30 * 24 * time.Hour
 // item is gone from a whole list or for turnsKept, or no copy of its torrent
 // is lost any more, or the turn is from before the clock went back. An open
 // time counts only within the present failure of the recorded copy.
-func (s *Store) copyTurns(ctx context.Context, fp string, routes []readRoute, l *Listing, now time.Time) (turns map[string]copyTurn, stale []string, err error) {
+func (s *Store) copyTurns(ctx context.Context, fp string, routes []readRoute, l *Listing, now time.Time) (turns map[string]copyTurn, stale, missed []string, err error) {
 	if l.CopyFacts == nil || !l.failures {
-		return nil, nil, nil
+		return nil, nil, nil, nil
 	}
 	since := map[string]int64{} // by torrent with a lost copy: when that failed, or 0
 	for _, r := range routes {
@@ -471,7 +486,7 @@ func (s *Store) copyTurns(ctx context.Context, fp string, routes []readRoute, l 
 			stored[id] = t
 			return err
 		}, fp); err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		l.stored = stored
 	}
@@ -479,16 +494,20 @@ func (s *Store) copyTurns(ctx context.Context, fp string, routes []readRoute, l 
 	for id, t := range l.stored {
 		item, found := l.Items[id]
 		first, lost := since[item.Hash]
-		if t.asked > ms(now) || found && !lost || !found && (l.Whole || t.asked < ms(now.Add(-turnsKept))) {
+		if t.asked > ms(now) || found && !lost || !found && t.asked < ms(now.Add(-turnsKept)) {
 			stale = append(stale, id)
 			continue
 		}
+		if !found && l.Whole {
+			missed = append(missed, id)
+			continue
+		}
 		if t.open < first {
-			t.open = 0
+			t = t.forget()
 		}
 		turns[id] = t
 	}
-	return turns, stale, nil
+	return turns, stale, missed, nil
 }
 
 // newer reports a route written since the reading began, which it says
@@ -517,6 +536,7 @@ func (a ReadStart) judge(c *readChanges, h *readHold, l Listing, now time.Time) 
 		}
 		wanted = wanted || !has[i]
 	}
+	h.uncompared = false
 	h.loose, h.pending = h.odd || h.adding || h.unsure || !l.Whole && !l.CanMiss, false
 	open, waits := h.odd || h.adding || !l.Whole && !l.CanMiss, false
 	for i, id := range h.finished {
@@ -527,7 +547,7 @@ func (a ReadStart) judge(c *readChanges, h *readHold, l Listing, now time.Time) 
 		// it lacks from one that its answer left open.
 		recorded := h.recorded[id]
 		if h.unsettled(id) {
-			open = true // it may be that add's: its settlement records it
+			open, h.uncompared = true, true // it may be that add's: its settlement records it
 			continue
 		}
 		if i >= h.asks() {
@@ -544,6 +564,7 @@ func (a ReadStart) judge(c *readChanges, h *readHold, l Listing, now time.Time) 
 		facts, asked := l.copies[id]
 		if !asked {
 			open, waits = true, waits || !turn.spent()
+			h.uncompared = h.uncompared || !turn.said() && !turn.spent()
 			continue
 		}
 		// No answer, or the bindings are not the ones it was read under.
@@ -558,6 +579,7 @@ func (a ReadStart) judge(c *readChanges, h *readHold, l Listing, now time.Time) 
 		}
 		turn = turn.next(said, now)
 		c.turns[id] = turn
+		h.uncompared = h.uncompared || !turn.said() && !turn.spent()
 		if !read {
 			open, h.pending = true, h.pending || !turn.spent()
 			continue
@@ -636,19 +658,14 @@ func (a ReadStart) fails(r readRoute, h *readHold) bool {
 }
 
 // changes is what a reading says of the stored routes: the evidence on each
-// copy, and what the account's rule (accountReading.step) goes by. An item
-// listed in an unfinished state says nothing: it cannot end a freeze.
-//
-// One reading looks up only so many missing items by id (maxMissingChecks).
-// One it did not come to is answered by an earlier reading that found it gone,
-// as long as none has listed it since: that is what a first miss says.
+// copy, and what the account's rule (accountReading.step) goes by.
 //
 // A copy is failed after two answered scheduled readings that both say so
 // (fails), with no finished sighting between them. A finished sighting makes
 // it present again. No other answer counts. In an outage or a freeze the first
 // is written and the second is not (accountReading.step).
-func (a ReadStart) changes(routes []readRoute, l Listing, now time.Time, exact map[string]string, holds map[int64]*readHold) readChanges {
-	c := readChanges{failures: l.failures, turns: map[string]copyTurn{}, account: accountReading{answers: l.CanMiss || l.Answered}}
+func (a ReadStart) changes(routes []readRoute, l Listing, now time.Time, exact map[string]string, holds map[int64]*readHold, state accountState) readChanges {
+	c := readChanges{failures: l.failures, turns: map[string]copyTurn{}, account: accountReading{answers: l.CanMiss || l.Answered, frozen: state.frozen}}
 	listed := map[string]bool{}
 	for _, item := range l.Items {
 		listed[item.Hash] = true
@@ -664,23 +681,15 @@ func (a ReadStart) changes(routes []readRoute, l Listing, now time.Time, exact m
 		}
 		item, found := l.Items[r.id]
 		here := found && item.Hash == r.hash
-		cleaned := r.known() && !found
 		if a.newer(r, now) {
 			continue
 		}
-		lost, recent := r.lost(now)
-		covered := h.verdict == copyHeld
 		// Only a finished sighting or a proven absence resolves a copy.
-		// An unresolved hold can contribute to an outage but never a loss.
 		switch {
 		case here && item.Status == RoutePresent:
 			c.seen = append(c.seen, r)
 			continue
 		case r.status == RouteGone:
-			if recent && here && item.Status != RouteFailed && !covered {
-				c.account.unresolved = true
-			}
-			continue
 		case here && item.Status == RouteFailed:
 			if l.Answered && r.status == RoutePresent && h.open() {
 				c.open = append(c.open, r.hold)
@@ -690,40 +699,31 @@ func (a ReadStart) changes(routes []readRoute, l Listing, now time.Time, exact m
 				c.failing = append(c.failing, r)
 			case l.Answered && r.status == RoutePresent && a.fails(r, h):
 				c.failed = append(c.failed, r)
-			case r.first.Valid:
+			case r.first.Valid && l.Answered:
 				c.reset = append(c.reset, r)
+			case r.first.Valid:
+				c.listed = append(c.listed, r)
 			}
-			continue
 		case found || l.Uncertain[r.hash] || !l.CanMiss && listed[r.hash] && !h.seen,
 			!h.seen && (h.busy || h.odd || l.CopyFacts == nil && len(h.finished) > 0):
 			if r.first.Valid {
-				c.reset = append(c.reset, r)
+				c.listed = append(c.listed, r)
 			}
 		case !r.proven(exact):
 			c.unchecked = append(c.unchecked, r)
 		case h.verdict == copyOpen || h.verdict == copyWaits:
 			// The first miss stands and none is added: a later reading decides.
 		case h.verdict == copyUnsaid:
-			// Nor here, and no later reading decides. A finished copy is
-			// listed, so the hold does not keep a freeze open.
-			continue
+			// Nor here, and no later reading decides.
 		case l.CanMiss:
 			if !r.first.Valid {
 				c.first = append(c.first, r)
 			} else if r.first.Int64 <= ms(a.at.Add(-accountInterval)) {
 				c.second = append(c.second, r)
 			}
-			continue
-		}
-		if !covered && !cleaned && (!lost || recent) {
-			// One lookup by id was made in an earlier reading, and none in
-			// this one: that it was gone then still stands.
-			_, asked := exact[r.id]
-			answered := exact != nil && !asked && r.first.Valid && h.verdict == copyLost && len(h.finished) == 0
-			c.account.unresolved = c.account.unresolved || !answered
 		}
 	}
-	c.account.tracked, c.account.affected = a.weigh(routes, l, now, holds)
+	c.account.tracked, c.account.affected = a.weigh(routes, l, now, state.since, holds)
 	c.account.empty = l.CanMiss && len(l.Items) == 0 && len(l.Uncertain) == 0
 	c.account.accuses = len(c.first)+len(c.failing)+len(c.second)+len(c.failed) > 0
 	return c
@@ -923,8 +923,6 @@ func (s *Store) readCopies(ctx context.Context, l *Listing, turn []holdTurn) err
 	return nil
 }
 
-// checkMissing looks missing items up by id, and notes in gone the hash of
-// each that is, and an empty one for each that got no answer.
 func (l *Listing) checkMissing(ctx context.Context, generation int64, routes []readRoute, gone map[string]string) error {
 	hashes := map[string]string{}
 	var ids []string
@@ -955,8 +953,6 @@ func (l *Listing) checkMissing(ctx context.Context, generation int64, routes []r
 		switch status := l.CheckMissing(id, hash); status {
 		case RouteGone:
 			gone[id] = hash
-		default:
-			gone[id] = "" // asked, and no answer
 		case RoutePresent, RoutePending, RouteFailed:
 			if l.Items == nil {
 				l.Items = map[string]ListedCopy{}
@@ -998,6 +994,12 @@ func (s *Store) CompleteRead(ctx context.Context, a ReadStart, l Listing) error 
 		if l.StillAnswered != nil && !l.StillAnswered() {
 			l.CanMiss, l.Answered, l.Whole, l.refused = false, false, false, true
 		}
+		if l.CanMiss || l.Answered {
+			// What it reads stays as it is until it commits (locks.go).
+			if err := st.lockReading(ctx, a); err != nil {
+				return 0, err
+			}
+		}
 		routes, err := st.readRoutes(ctx, a, &l)
 		if err != nil {
 			return 0, err
@@ -1006,19 +1008,23 @@ func (s *Store) CompleteRead(ctx context.Context, a ReadStart, l Listing) error 
 		if err != nil {
 			return 0, err
 		}
+		state, err := st.accountState(ctx, a.fp, now, l.failures)
+		if err != nil {
+			return 0, err
+		}
 		holds, err := a.holds(ctx, st, routes, l, now, exact)
 		if err != nil {
 			return 0, err
 		}
-		turns, stale, err := st.copyTurns(ctx, a.fp, routes, &l, now)
+		turns, stale, missed, err := st.copyTurns(ctx, a.fp, routes, &l, now)
 		if err != nil {
 			return 0, err
 		}
 		for _, h := range holds {
 			h.turns = turns
 		}
-		c := a.changes(routes, l, now, exact, holds)
-		if c.stale = stale; l.refused {
+		c := a.changes(routes, l, now, exact, holds, state)
+		if c.stale, c.missed = stale, missed; l.refused {
 			for id := range l.copies {
 				c.turns[id] = turns[id].uncounted(now)
 			}
@@ -1047,14 +1053,7 @@ func (s *Store) CompleteRead(ctx context.Context, a ReadStart, l Listing) error 
 			}
 		}
 		if l.CanMiss {
-			if _, err = st.db.ExecContext(ctx, `INSERT INTO keep_account_reads(provider_id,account_fp,updated_at) VALUES(?,?,?) ON CONFLICT DO NOTHING`, a.provider, a.fp, ms(now)); err != nil {
-				return 0, err
-			}
 			if err = changed(st.db.ExecContext(ctx, `UPDATE keep_account_reads SET generation=generation+1,previous_complete_at=complete_at,complete_at=?,attempted_at=?,items=?,updated_at=? WHERE provider_id=? AND account_fp=? AND generation=?`, ms(now), ms(a.at), len(l.Items), ms(now), a.provider, a.fp, a.generation)); err != nil {
-				return 0, err
-			}
-		} else if l.Answered {
-			if err = st.lockReadings(ctx); err != nil {
 				return 0, err
 			}
 		}
@@ -1083,8 +1082,6 @@ func (s *Store) CompleteRead(ctx context.Context, a ReadStart, l Listing) error 
 	}
 	return err
 }
-
-const missingRoutes = "account_fp=? AND next_due>0 AND status IN ('present','failed') AND first_miss_at IS NOT NULL"
 
 // markGone is what a proven loss writes. The first failure of a copy that
 // was confirmed as failed stays: it says so of one that is gone.
@@ -1163,9 +1160,6 @@ func readWriteSQL(d store.Dialect, set string, n int) string {
 
 func (s *Store) applyRead(ctx context.Context, a ReadStart, c readChanges, now time.Time, complete bool) (bool, error) {
 	var notice bool
-	if err := s.db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM keep_account_freezes WHERE account_fp=?)", a.fp).Scan(&c.account.frozen); err != nil {
-		return false, err
-	}
 	step := c.account.step()
 	if !step.second {
 		for _, r := range c.failed {
@@ -1174,8 +1168,11 @@ func (s *Store) applyRead(ctx context.Context, a ReadStart, c readChanges, now t
 			}
 		}
 		c.second, c.failed = nil, nil
-		// Nor does a turn go: what the list lacks can be back in the next.
-		c.stale = nil
+	} else {
+		// In an outage or a freeze a listing of an unfinished item takes no
+		// evidence back, or it would end the freeze by itself. Nor does a turn
+		// go then: what the list lacks can be back in the next.
+		c.reset, c.stale = append(c.reset, c.listed...), append(c.stale, c.missed...)
 	}
 	if !step.first {
 		c.first, c.failing, c.open = nil, nil, nil
@@ -1272,20 +1269,15 @@ func (s *Store) applyRead(ctx context.Context, a ReadStart, c readChanges, now t
 		}
 	}
 	if step.thaw {
-		if _, err := s.db.ExecContext(ctx, `UPDATE keep_routes SET misses=0,first_miss_at=NULL WHERE `+missingRoutes, a.fp); err != nil {
+		if err := s.wipeEvidence(ctx, a.fp, c.failures); err != nil {
 			return false, err
 		}
-		// Nor does a first failure from before the thaw count. One already
-		// confirmed, also of a copy that is gone since, stays.
 		if c.failures {
-			if _, err := s.db.ExecContext(ctx, `UPDATE keep_routes SET first_failed_at=NULL,failed_open_at=NULL WHERE account_fp=? AND next_due>0 AND status='present' AND first_failed_at IS NOT NULL`, a.fp); err != nil {
-				return false, err
-			}
-			if _, err := s.db.ExecContext(ctx, `UPDATE keep_copy_turns SET open_at=0 WHERE account_fp=? AND open_at>0`, a.fp); err != nil {
+			if _, err := s.db.ExecContext(ctx, `UPDATE keep_copy_turns SET open_at=? WHERE account_fp=? AND open_at>0`, unsince, a.fp); err != nil {
 				return false, err
 			}
 			for id, t := range c.turns {
-				c.turns[id] = copyTurn{asked: t.asked}
+				c.turns[id] = t.forget()
 			}
 		}
 	}

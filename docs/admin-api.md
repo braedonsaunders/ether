@@ -162,12 +162,15 @@ With any of them except `limit` the response has `keeps`, `batches`, and:
 - `counts`: how many titles the search alone selects, for each of the five
   statuses (0 included), and `warning`, how many of them have a warning.
 - `frozen`: the accounts that reported so many copies missing or failed at
-  once that nothing is done about them until the owner confirms it or the
-  copies are seen again. Each has `service`, `at` (since when), `missing` and
-  `failed` (how many torrents wait, by what the account says of them); the
-  owner and administrators with Sources manage also get `account` (the
-  configured provider ID), `name`, when the owner named it, and `set`, which
-  names exactly these copies and changes when they do.
+  once that nothing is done about them until enough copies are seen again or
+  the owner confirms it. Each has `service`, `at` (since when), `missing` and
+  `failed`; the owner and administrators with Sources manage also get
+  `account` (the configured provider ID), `name`, when the owner named it, and
+  `set`. `missing` and `failed` are how many torrents would be written as gone
+  and as failed. One with a copy of each is in both numbers, and one that
+  another copy on the account covers is in neither. Both can be 0: then copies
+  that were lost in the day before the freeze still keep it. `set` names
+  exactly these copies and changes when they do.
 
 A page past the last one has no `keeps`. A title without the value sorted by
 (no stored name, no release, no known size or copy) is last in both
@@ -187,6 +190,14 @@ is said of each title is always read from the sources. A name the catalogue
 has changed is searched and sorted by at the latest an hour later. After an
 upgrade or a restore the index is built in the background; until it is
 built these requests answer HTTP 503 with code `keep_upgrading`.
+
+`POST /ether/api/kept/confirm-loss` with `{"account":"...","set":"..."}`, both
+from an entry of `frozen`, ends that freeze: what was missing is gone, what
+had failed is failed, and neither counts towards another freeze. Only the
+owner can do this. It returns `{"confirmed":true}`. When a copy came back,
+another joined or the freeze is over, nothing is changed and the answer is
+HTTP 409 with code `changed`: load the list again and show the new numbers. A
+confirmed copy that the account lists as finished later counts as there again.
 
 The console stream sends `kept.changed`, without data, when a title was
 kept or unkept, by a second person too, when its state, warning, name, place

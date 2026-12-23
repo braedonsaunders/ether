@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -52,9 +54,7 @@ func TestAccountStep(t *testing.T) {
 		{"lists nothing at all, nothing is missed", accountReading{tracked: 40, answers: true, empty: true, frozen: true}, thaw},
 		{"frozen, still an outage", accountReading{tracked: 40, affected: 10, answers: true, accuses: true, frozen: true}, first},
 		{"frozen, below it", accountReading{tracked: 40, affected: 9, answers: true, accuses: true, frozen: true}, thaw},
-		{"frozen, below it with one open", accountReading{tracked: 40, affected: 1, answers: true, accuses: true, unresolved: true, frozen: true}, first},
 		{"frozen, a reading that was cut", accountReading{tracked: 40, frozen: true}, first},
-		{"one open", accountReading{tracked: 40, affected: 2, answers: true, accuses: true, unresolved: true}, first | second},
 	} {
 		got := tc.in.step()
 		bits := 0
@@ -81,40 +81,53 @@ func TestCopyWeight(t *testing.T) {
 	cleaned := with(goneAt(failedAt(failed, 74), 99), func(r *readRoute) { r.status = RouteGone })
 	const none = RouteGone // not listed
 	tracked, missing, broken := copyWeight{tracked: true}, copyWeight{tracked: true, missing: true}, copyWeight{tracked: true, failed: true}
+	missed := with(good, func(r *readRoute) { r.first = at(90) })
+	failing := with(good, func(r *readRoute) { r.firstFailed = at(90) })
+	both, nothing := copyWeight{true, true, true}, copyWeight{}
 	for _, tc := range []struct {
-		name   string
-		r      readRoute
-		listed RouteStatus
-		newer  bool
-		want   copyWeight
+		name    string
+		r       readRoute
+		listed  RouteStatus
+		newer   bool // the copy is newer than the reading
+		noProof bool // the list proves no absence
+		want    copyWeight
 	}{
-		{"finished", good, RoutePresent, false, tracked},
-		{"on its way", good, RoutePending, false, tracked},
-		{"unknown", good, "", false, tracked},
-		{"missing", good, none, false, missing},
-		{"failed", good, RouteFailed, false, broken},
-		{"missing, bound since", good, none, true, tracked},
-		{"failed, bound since", good, RouteFailed, true, tracked},
-		{"lost today", goneAt(gone, 76), none, false, missing},
-		{"lost before", goneAt(gone, 75), none, false, copyWeight{}},
-		{"lost today, back", goneAt(gone, 76), RoutePresent, false, tracked},
-		{"lost today, back and failed", goneAt(gone, 76), RouteFailed, false, broken},
-		{"lost before, back and failed", goneAt(gone, 75), RouteFailed, false, copyWeight{}},
-		{"failed today", failedAt(failed, 76), RouteFailed, false, broken},
-		{"failed today, removed", failedAt(failed, 76), none, false, broken},
-		{"failed today, on its way", failedAt(failed, 76), RoutePending, false, tracked},
-		{"failed before", failedAt(failed, 75), RouteFailed, false, copyWeight{}},
-		{"failed before, removed", failedAt(failed, 75), none, false, copyWeight{}},
-		{"failed before, gone today", cleaned, none, false, copyWeight{}},
-		{"failed, nobody knows when", failed, RouteFailed, false, copyWeight{}},
-		{"failed again on an older server", with(failedAt(failed, 80), func(r *readRoute) { r.seenAt = 90 * h; r.firstFailed = at(91) }), RouteFailed, false, copyWeight{}},
+		{"finished", good, RoutePresent, false, false, tracked},
+		{"on its way", good, RoutePending, false, false, tracked},
+		{"unknown", good, "", false, false, tracked},
+		{"missing", good, none, false, false, missing},
+		{"missing from a list that proves nothing", good, none, false, true, nothing},
+		{"failed", good, RouteFailed, false, false, broken},
+		{"missing, bound since", good, none, true, false, nothing},
+		{"failed, bound since", good, RouteFailed, true, false, nothing},
+		{"missed before, finished", missed, RoutePresent, false, false, tracked},
+		{"missed before, on its way", missed, RoutePending, false, false, missing},
+		{"missed before, not in a list that proves nothing", missed, none, false, true, missing},
+		{"failing before, unknown", failing, "", false, false, broken},
+		{"failing before, not in a list that proves nothing", failing, none, false, true, broken},
+		{"lost today", goneAt(gone, 76), none, false, false, missing},
+		{"lost before", goneAt(gone, 75), none, false, false, nothing},
+		{"lost today, back", goneAt(gone, 76), RoutePresent, false, false, tracked},
+		{"lost before, back", goneAt(gone, 75), RoutePresent, false, false, tracked},
+		{"lost today, on its way", goneAt(gone, 76), RoutePending, false, false, missing},
+		{"lost today, back and failed", goneAt(gone, 76), RouteFailed, false, false, both},
+		{"lost before, back and failed", goneAt(gone, 75), RouteFailed, false, false, nothing},
+		{"failed today", failedAt(failed, 76), RouteFailed, false, false, broken},
+		{"failed today, removed", failedAt(failed, 76), none, false, false, broken},
+		{"failed today, on its way", failedAt(failed, 76), RoutePending, false, false, broken},
+		{"failed before", failedAt(failed, 75), RouteFailed, false, false, nothing},
+		{"failed before, removed", failedAt(failed, 75), none, false, false, nothing},
+		{"failed before, gone today", cleaned, none, false, false, nothing},
+		{"failed, nobody knows when", failed, RouteFailed, false, false, nothing},
+		{"failed again on an older server", with(failedAt(failed, 80), func(r *readRoute) { r.seenAt = 90 * h; r.firstFailed = at(91) }), RouteFailed, false, false, nothing},
 	} {
 		tc.r.id, tc.r.hash = "1", "abc"
 		l := whole(map[string]ListedCopy{"1": {"abc", tc.listed}})
+		l.CanMiss = !tc.noProof
 		if tc.listed == none {
 			delete(l.Items, "1")
 		}
-		if got := tc.r.weight(l, fromMS(100*h), tc.newer); got != tc.want {
+		if got := tc.r.weight(l, fromMS(100*h), 76*h, tc.newer); got != tc.want {
 			t.Errorf("%s: %+v, want %+v", tc.name, got, tc.want)
 		}
 	}
@@ -123,13 +136,17 @@ func TestCopyWeight(t *testing.T) {
 // outageStep is one reading of an account or one answer of its owner.
 type outageStep struct {
 	// do is a reading: the copies in order, as in "3! 9+". + finished,
-	// ! failed, - gone, ~ gone and no answer by id, ? unknown. A word before
+	// ! failed, - gone, ~ gone and no answer by id, ? unknown, > on its way.
+	// h and l are failed and m is gone, each beside a finished item under
+	// another id, which has the file (h) or lacks it (l, m). A word before
 	// it says which kind: "cut" was refused, "id" proves absence by id only,
 	// "list" proves none, "part" neither and leaves something out. "later" is
 	// 30 hours after the last instead of 6. "confirm" confirms the set shown
 	// now, "stale" the one before the last reading, which is refused.
-	do   string
-	want string // the account and its copies after it: "frozen", present, failed, gone
+	do string
+	// want is the account and its torrents after it, in order: present, failed
+	// and gone, with more letters where its copies differ.
+	want string
 }
 
 // Whole accounts through a provider's bad day.
@@ -141,46 +158,58 @@ func TestOutages(t *testing.T) {
 		steps  []outageStep
 	}{
 		{"everything failed at once", 12, "", []outageStep{
-			{"12!", "frozen 12 0 0"}, {"12!", "frozen 12 0 0"}, {"12!", "frozen 12 0 0"}, {"12+", "12 0 0"}, {"1! 11+", "12 0 0"}, {"1! 11+", "11 1 0"}}},
-		{"everything failed, small account", 3, "", []outageStep{{"3!", "frozen 3 0 0"}, {"3!", "frozen 3 0 0"}, {"3+", "3 0 0"}}},
-		{"two failures in a small account", 3, "", []outageStep{{"2! 1+", "3 0 0"}, {"2! 1+", "1 2 0"}}},
-		{"below a quarter", 13, "", []outageStep{{"3! 10+", "13 0 0"}, {"3! 10+", "10 3 0"}}},
+			{"12!", "frozen 12p"}, {"12!", "frozen 12p"}, {"12!", "frozen 12p"}, {"12+", "12p"}, {"1! 11+", "12p"}, {"1! 11+", "1f 11p"}}},
+		{"everything failed, small account", 3, "", []outageStep{{"3!", "frozen 3p"}, {"3!", "frozen 3p"}, {"3+", "3p"}}},
+		{"two failures in a small account", 3, "", []outageStep{{"2! 1+", "3p"}, {"2! 1+", "2f 1p"}}},
+		{"below a quarter", 13, "", []outageStep{{"3! 10+", "13p"}, {"3! 10+", "3f 10p"}}},
 		{"missing and failed mixed", 12, "", []outageStep{
-			{"1- 2! 9+", "frozen 12 0 0"}, {"1- 2! 9+", "frozen 12 0 0"}, {"confirm", "9 2 1"}}},
+			{"1- 2! 9+", "frozen 12p"}, {"1- 2! 9+", "frozen 12p"}, {"confirm", "1g 2f 9p"}}},
 		{"one after the other within a day", 12, "", []outageStep{
-			{"1! 11+", "12 0 0"}, {"1! 11+", "11 1 0"}, {"1! 1- 10+", "11 1 0"}, {"1! 1- 10+", "10 1 1"}, {"1! 1- 1! 9+", "frozen 10 1 1"}, {"1! 1- 1! 9+", "frozen 10 1 1"}}},
+			{"1! 11+", "12p"}, {"1! 11+", "1f 11p"}, {"1! 1- 10+", "1f 11p"}, {"1! 1- 10+", "1f 1g 10p"}, {"1! 1- 1! 9+", "frozen 1f 1g 10p"}, {"1! 1- 1! 9+", "frozen 1f 1g 10p"}}},
 		{"one after the other over days", 12, "", []outageStep{
-			{"1! 11+", "12 0 0"}, {"1! 11+", "11 1 0"}, {"later 1! 1- 10+", "11 1 0"}, {"1! 1- 10+", "10 1 1"}, {"later 1! 1- 1! 9+", "10 1 1"}, {"1! 1- 1! 9+", "9 2 1"}}},
+			{"1! 11+", "12p"}, {"1! 11+", "1f 11p"}, {"later 1! 1- 10+", "1f 11p"}, {"1! 1- 10+", "1f 1g 10p"}, {"later 1! 1- 1! 9+", "1f 1g 10p"}, {"1! 1- 1! 9+", "1f 1g 1f 9p"}}},
+		{"failed today and on its way again", 12, "", []outageStep{
+			{"2! 10+", "12p"}, {"2! 10+", "2f 10p"}, {"1> 1? 1! 9+", "frozen 2f 10p"}, {"1> 1? 1! 9+", "frozen 2f 10p"}}},
 		{"ninety old failures and ten good copies that go", 100, "", []outageStep{
-			{"90! 10+", "frozen 100 0 0"}, {"90! 10+", "frozen 100 0 0"}, {"confirm", "10 90 0"},
-			{"later 90! 10+", "10 90 0"}, {"90! 10-", "frozen 10 90 0"}, {"90! 10-", "frozen 10 90 0"}, {"90- 10-", "frozen 10 90 0"}, {"90- 10+", "10 90 0"}, {"90- 10+", "10 90 0"}, {"90- 10+", "10 0 90"}}},
+			{"90! 10+", "frozen 100p"}, {"90! 10+", "frozen 100p"}, {"confirm", "90f 10p"},
+			{"90! 10+", "90f 10p"}, {"90! 10-", "frozen 90f 10p"}, {"90! 10-", "frozen 90f 10p"}, {"90- 10-", "frozen 90f 10p"}, {"90- 10+", "90f 10p"}, {"90- 10+", "90f 10p"}, {"90- 10+", "90g 10p"}}},
 		{"ninety old failures and ten good copies that fail", 100, "", []outageStep{
-			{"90! 10+", "frozen 100 0 0"}, {"90! 10+", "frozen 100 0 0"}, {"confirm", "10 90 0"},
-			{"later 100!", "frozen 10 90 0"}, {"100!", "frozen 10 90 0"}}},
+			{"90! 10+", "frozen 100p"}, {"90! 10+", "frozen 100p"}, {"confirm", "90f 10p"}, {"100!", "frozen 90f 10p"}, {"100!", "frozen 90f 10p"}}},
 		{"failed ones removed on the day", 40, "", []outageStep{
-			{"9! 31+", "40 0 0"}, {"9! 31+", "31 9 0"}, {"9- 31+", "31 9 0"}, {"9- 31+", "31 0 9"}}},
-		{"first reading only", 12, "", []outageStep{{"12!", "frozen 12 0 0"}, {"12+", "12 0 0"}, {"12!", "frozen 12 0 0"}, {"12!", "frozen 12 0 0"}}},
+			{"9! 31+", "40p"}, {"9! 31+", "9f 31p"}, {"9- 31+", "9f 31p"}, {"9- 31+", "9g 31p"}}},
+		{"first reading only", 12, "", []outageStep{{"12!", "frozen 12p"}, {"12+", "12p"}, {"12!", "frozen 12p"}, {"12!", "frozen 12p"}}},
 		{"a cut reading", 12, "", []outageStep{
-			{"cut 12!", "12 0 0"}, {"12!", "frozen 12 0 0"}, {"cut 12!", "frozen 12 0 0"}, {"12!", "frozen 12 0 0"}, {"cut 12-", "frozen 12 0 0"}, {"cut 3! 9+", "frozen 12 0 0"}}},
+			{"cut 12!", "12p"}, {"12!", "frozen 12p"}, {"cut 12!", "frozen 12p"}, {"12!", "frozen 12p"}, {"cut 12-", "frozen 12p"}, {"cut 3! 9+", "frozen 12p"}}},
 		{"partial recovery", 12, "", []outageStep{
-			{"12!", "frozen 12 0 0"}, {"12!", "frozen 12 0 0"}, {"3! 9+", "frozen 12 0 0"}, {"2! 1? 9+", "frozen 12 0 0"}, {"2! 10+", "12 0 0"}, {"2! 10+", "12 0 0"}, {"2! 10+", "10 2 0"}}},
+			{"12!", "frozen 12p"}, {"12!", "frozen 12p"}, {"3! 9+", "frozen 12p"}, {"2! 1? 9+", "frozen 12p"}, {"2> 1? 9+", "frozen 12p"}, {"3? 9+", "frozen 12p"}, {"2! 10+", "12p"}, {"2! 10+", "12p"}, {"2! 10+", "2f 10p"}}},
+		{"three days and nothing comes back", 40, "", []outageStep{
+			{"9! 31+", "40p"}, {"9! 31+", "9f 31p"}, {"14! 26+", "frozen 9f 31p"}, {"14! 26+", "frozen 9f 31p"}, {"14! 26+", "frozen 9f 31p"}, {"14! 26+", "frozen 9f 31p"}, {"14! 26+", "frozen 9f 31p"}, {"14! 26+", "frozen 9f 31p"}, {"14! 26+", "frozen 9f 31p"}, {"14! 26+", "frozen 9f 31p"}, {"14! 26+", "frozen 9f 31p"}, {"14! 26+", "frozen 9f 31p"}, {"14! 26+", "frozen 9f 31p"}, {"14! 26+", "frozen 9f 31p"}, {"14! 26+", "frozen 9f 31p"}, {"14! 26+", "frozen 9f 31p"},
+			{"confirm", "14f 26p"}, {"15! 25+", "14f 26p"}, {"15! 25+", "15f 25p"}}},
 		{"the set changed: one is back", 12, "", []outageStep{
-			{"6! 6+", "frozen 12 0 0"}, {"6! 6+", "frozen 12 0 0"}, {"1+ 5! 6+", "frozen 12 0 0"}, {"stale", "frozen 12 0 0"}, {"confirm", "7 5 0"}}},
+			{"6! 6+", "frozen 12p"}, {"6! 6+", "frozen 12p"}, {"1+ 5! 6+", "frozen 12p"}, {"stale", "frozen 12p"}, {"confirm", "1p 5f 6p"}}},
 		{"the set changed: one more", 12, "", []outageStep{
-			{"6! 6+", "frozen 12 0 0"}, {"6! 6+", "frozen 12 0 0"}, {"6! 1- 5+", "frozen 12 0 0"}, {"stale", "frozen 12 0 0"}, {"confirm", "5 6 1"}}},
+			{"6! 6+", "frozen 12p"}, {"6! 6+", "frozen 12p"}, {"6! 1- 5+", "frozen 12p"}, {"stale", "frozen 12p"}, {"confirm", "6f 1g 5p"}}},
 		{"the set changed: one is gone instead", 12, "", []outageStep{
-			{"6! 6+", "frozen 12 0 0"}, {"6! 6+", "frozen 12 0 0"}, {"5! 1- 6+", "frozen 12 0 0"}, {"stale", "frozen 12 0 0"}, {"confirm", "6 5 1"}}},
-		{"two names, the good ones on both", 12, "4-12", []outageStep{{"3! 9+", "frozen 12 0 0"}, {"3! 9+", "frozen 12 0 0"}, {"confirm", "9 3 0"}}},
-		{"two names, the failed ones on both", 9, "1-2", []outageStep{{"2! 7+", "9 0 0"}, {"2! 7+", "7 2 0"}}},
+			{"6! 6+", "frozen 12p"}, {"6! 6+", "frozen 12p"}, {"5! 1- 6+", "frozen 12p"}, {"stale", "frozen 12p"}, {"confirm", "5f 1g 6p"}}},
+		{"two names, the good ones on both", 12, "4-12", []outageStep{{"3! 9+", "frozen 12p"}, {"3! 9+", "frozen 12p"}, {"confirm", "3f 9p"}}},
+		{"two names, the failed ones on both", 9, "1-2", []outageStep{{"2! 7+", "9p"}, {"2! 7+", "2f 7p"}}},
 		{"no list of it proves absence", 12, "", []outageStep{
-			{"list 12!", "frozen 12 0 0"}, {"list 12!", "frozen 12 0 0"}, {"list 1- 11+", "frozen 12 0 0"}, {"list 12+", "12 0 0"}}},
+			{"list 12!", "frozen 12p"}, {"list 12!", "frozen 12p"}, {"list 12-", "frozen 12p"}, {"list 3- 9+", "frozen 12p"}, {"list 1- 11+", "12p"}}},
+		{"one it never lists again", 12, "", []outageStep{
+			{"list 1- 11+", "12p"}, {"list 1- 11!", "frozen 12p"}, {"list 1- 11!", "frozen 12p"}, {"list 1- 11+", "12p"}}},
 		{"no list of it is whole", 12, "", []outageStep{
-			{"part 12!", "frozen 12 0 0"}, {"part 12!", "frozen 12 0 0"}, {"part 12!", "frozen 12 0 0"}, {"part 12!", "frozen 12 0 0"}, {"part 12!", "frozen 12 0 0"}, {"part 1- 11+", "frozen 12 0 0"}, {"part 12+", "12 0 0"}}},
+			{"part 12!", "frozen 12p"}, {"part 12!", "frozen 12p"}, {"part 12!", "frozen 12p"}, {"part 12!", "frozen 12p"}, {"part 12!", "frozen 12p"}, {"part 12+", "12p"}}},
+		{"a list that ends early, all of it failed", 100, "", []outageStep{
+			{"part 20! 80-", "frozen 100p"}, {"part 20! 80-", "frozen 100p"}, {"part 20! 80-", "frozen 100p"}, {"part 20! 80-", "frozen 100p"}, {"part 20! 80-", "frozen 100p"}}},
 		{"seventeen without an answer in one reading", 100, "", []outageStep{
-			{"id 30- 70+", "frozen 100 0 0"}, {"id 30- 70+", "frozen 100 0 0"}, {"id 17- 83+", "100 0 0"},
-			{"id 17- 83+", "100 0 0"}, {"id 17- 83+", "85 0 15"}, {"id 17- 83+", "83 0 17"}}},
-		{"seventeen, one without an answer for long", 100, "", []outageStep{
-			{"id 1~ 29- 70+", "frozen 100 0 0"}, {"id 1~ 29- 70+", "frozen 100 0 0"}, {"id 1~ 16- 83+", "frozen 100 0 0"}, {"id 1~ 16- 83+", "frozen 100 0 0"}, {"id 17- 83+", "100 0 0"}}},
+			{"id 30- 70+", "frozen 100p"}, {"id 30- 70+", "frozen 100p"}, {"id 17- 83+", "100p"}}},
+		{"thirty that never have an answer", 100, "", []outageStep{
+			{"id 4- 26~ 70+", "frozen 100p"}, {"id 4- 26~ 70+", "frozen 100p"}, {"id 4- 26~ 70+", "frozen 100p"}, {"id 1- 20~ 79+", "100p"}}},
+		{"duplicates that have the files", 40, "", []outageStep{
+			{"40h", "40p"}, {"40h", "32fp 8p"}, {"40h", "40fp"}, {"40h", "40fp"}}},
+		{"duplicates that lack them", 40, "", []outageStep{{"40l", "frozen 40p"}, {"40l", "frozen 40p"}, {"40l", "frozen 40p"}, {"9l 31+", "40p"}}},
+		{"seventeen missing beside duplicates that lack them", 100, "", []outageStep{
+			{"id 30m 70+", "frozen 100p"}, {"id 30m 70+", "frozen 100p"}, {"id 17m 83+", "100p"}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			w, _ := newListWorld(t)
@@ -224,7 +253,14 @@ func TestOutages(t *testing.T) {
 
 func (w *readyWorld) outageReading(do string, hashes []string) {
 	w.t.Helper()
-	l, silent := whole(nil), map[string]bool{}
+	l, silent, has := whole(nil), map[string]bool{}, map[string]bool{}
+	l.CopyFacts = func(id, _ string, bound []BoundFile) []CopyFact {
+		fact := CopyLacks
+		if has[id] {
+			fact = CopyHas
+		}
+		return slices.Repeat([]CopyFact{fact}, len(bound))
+	}
 	i := 0
 	for _, word := range strings.Fields(do) {
 		var n int
@@ -255,10 +291,14 @@ func (w *readyWorld) outageReading(do string, hashes []string) {
 		for range n {
 			id := fmt.Sprint("item", i+1)
 			switch state {
-			case '+', '!', '?':
-				l.Items[id] = ListedCopy{hashes[i], map[rune]RouteStatus{'+': RoutePresent, '!': RouteFailed}[state]}
+			case '+', '!', '?', '>', 'h', 'l':
+				l.Items[id] = ListedCopy{hashes[i], map[rune]RouteStatus{'+': RoutePresent, '!': RouteFailed, 'h': RouteFailed, 'l': RouteFailed, '>': RoutePending}[state]}
 			case '~':
 				silent[id] = true
+			}
+			if strings.ContainsRune("hlm", state) {
+				dup := fmt.Sprint("dup", i+1)
+				l.Items[dup], has[dup] = ListedCopy{hashes[i], RoutePresent}, state == 'h'
 			}
 			i++
 		}
@@ -269,22 +309,36 @@ func (w *readyWorld) outageReading(do string, hashes []string) {
 	w.next(l)
 }
 
-// copies is the account and its torrents: present, failed and gone. Both
-// entries of a copy must say the same.
+// copies is the account and its torrents, as outageStep.want says them.
 func (w *readyWorld) copies() string {
 	w.t.Helper()
-	var n [3]int
-	check(w.t, w.db.QueryRowContext(w.t.Context(), `SELECT COUNT(DISTINCT CASE WHEN status='present' THEN hold_id END),COUNT(DISTINCT CASE WHEN status='failed' THEN hold_id END),COUNT(DISTINCT CASE WHEN status='gone' THEN hold_id END) FROM keep_routes`).Scan(&n[0], &n[1], &n[2]))
-	out := fmt.Sprintf("%d %d %d", n[0], n[1], n[2])
+	of := map[int64]string{}
+	check(w.t, w.s.each(w.t.Context(), `SELECT DISTINCT hold_id,status FROM keep_routes ORDER BY hold_id,status`, func(rows *sql.Rows) error {
+		var hold int64
+		var status string
+		err := rows.Scan(&hold, &status)
+		of[hold] += status[:1]
+		return err
+	}))
+	var out []string
 	if frozenAccount(w.t, w.s) {
-		out = "frozen " + out
+		out = append(out, "frozen")
 	}
-	return out
+	last, n := "", 0
+	for _, hold := range slices.Sorted(maps.Keys(of)) {
+		if of[hold] != last && n > 0 {
+			out, n = append(out, fmt.Sprint(n, last)), 0
+		}
+		last = of[hold]
+		n++
+	}
+	return strings.Join(append(out, fmt.Sprint(n, last)), " ")
 }
 
 // The list says of a frozen account how many torrents are missing and how
-// many failed, and names the set. A copy seen by other work changes it; so
-// does nothing else. A loss told by the owner says which it was.
+// many failed, one with both in both, and names the set. One that another copy
+// covers is not in it. A copy seen by other work changes it; so does nothing
+// else. A loss told by the owner says which it was.
 func TestFrozenSet(t *testing.T) {
 	ctx := t.Context()
 	w, _ := newListWorld(t)
@@ -293,9 +347,19 @@ func TestFrozenSet(t *testing.T) {
 	for i := 1; i <= 6; i++ {
 		_, h := w.readyFilm(i, "p", "a")
 		hashes = append(hashes, h.ContentKey)
+		if i == 1 || i == 5 {
+			check(t, w.s.PutRoute(ctx, Route{HoldID: h.ID, ProviderID: "p", AccountFP: "a", ItemID: fmt.Sprint("other", i), Origin: OriginMatched, Status: RoutePresent, Selection: Selection{All: true}, SeenAt: testEpoch}))
+		}
 	}
-	w.outageReading("1- 3! 2+", hashes)
-	w.outageReading("1- 3! 2+", hashes)
+	list := func() Listing {
+		l := whole(map[string]ListedCopy{"other1": {hashes[0], RouteFailed}, "other5": {hashes[4], RoutePresent}})
+		for i, status := range map[int]RouteStatus{2: RouteFailed, 3: RouteFailed, 4: RoutePresent, 5: RouteFailed, 6: RoutePresent} {
+			l.Items[fmt.Sprint("item", i)] = ListedCopy{hashes[i-1], status}
+		}
+		return l
+	}
+	w.next(list())
+	w.next(list())
 	shown := func() FrozenAccount {
 		t.Helper()
 		all := must(w.s.frozenAccounts(ctx, map[string]string{"p": "cred"}))
@@ -308,7 +372,7 @@ func TestFrozenSet(t *testing.T) {
 	if was.Missing != 1 || was.Failed != 3 || was.Set == "" {
 		t.Fatalf("%+v", was)
 	}
-	w.outageReading("1- 3! 2+", hashes)
+	w.next(list())
 	if now := shown(); now != was {
 		t.Errorf("the same reading again: %+v, was %+v", now, was)
 	}
@@ -318,22 +382,75 @@ func TestFrozenSet(t *testing.T) {
 	if now.Missing != 1 || now.Failed != 2 || now.Set == was.Set {
 		t.Errorf("one was seen: %+v, was %+v", now, was)
 	}
-	if err := (Service{Store: w.s}).ConfirmAccountLoss(ctx, Principal{Owner: true}, "a", was.Set); !errors.Is(err, ErrStale) {
-		t.Error(err)
+	owner, svc := Principal{ID: 1, Owner: true}, Service{Store: w.s, Configured: func() map[string]string { return map[string]string{"p": "cred"} }}
+	for _, err := range []error{
+		svc.ConfirmLoss(ctx, owner, "p", was.Set),
+		svc.ConfirmLoss(ctx, owner, "unknown", now.Set),
+	} {
+		if !errors.Is(err, ErrStale) {
+			t.Error(err)
+		}
 	}
-	if got := w.copies(); got != "frozen 6 0 0" {
+	if got := w.copies(); got != "frozen 6p" {
 		t.Error("after a stale confirmation:", got)
 	}
-	check(t, (Service{Store: w.s}).ConfirmAccountLoss(ctx, Principal{Owner: true}, "a", now.Set))
-	if got := w.copies(); got != "3 2 1" {
+	check(t, svc.ConfirmLoss(ctx, owner, "p", now.Set))
+	if got := w.copies(); got != "1fg 1p 1f 3p" {
 		t.Error("after the confirmation:", got)
 	}
-	for i, want := range []string{"lost", "", "lost failed", "lost failed", "", ""} {
+	for i, want := range []string{"lost failed", "", "lost failed", "", "", ""} {
 		told := []string{"kept owner"}
 		if want != "" {
 			told = append(told, want)
 		}
 		wantSaid(t, w.s, core.MovieKey(int64(i+1)), told...)
+	}
+}
+
+// A copy that was let go during a freeze and is bound again after it starts
+// anew: what was said against it before does not count.
+func TestFreezeForgetsUnbound(t *testing.T) {
+	for _, status := range []RouteStatus{RouteFailed, RouteGone} {
+		ctx := t.Context()
+		s, _, clock := newTestStore(t)
+		var keeps []Keep
+		var holds []Hold
+		for i := 1; i <= 4; i++ {
+			k, h := trackedCopy(t, s, i, "p", "a", fmt.Sprint(i))
+			keeps, holds = append(keeps, k), append(holds, h)
+		}
+		read := func(bad int) {
+			clock.db = clock.db.Add(accountInterval)
+			l := whole(nil)
+			for i, h := range holds {
+				if i >= bad {
+					l.Items[fmt.Sprint(i+1)] = ListedCopy{h.ContentKey, RoutePresent}
+				} else if status == RouteFailed {
+					l.Items[fmt.Sprint(i+1)] = ListedCopy{h.ContentKey, RouteFailed}
+				}
+			}
+			check(t, s.CompleteRead(ctx, must(s.StartRead(ctx, "p", "a")), l))
+		}
+		read(3)
+		read(3)
+		if !frozenAccount(t, s) {
+			t.Fatal("not frozen")
+		}
+		b := must(s.Bindings(ctx, keeps[0].ID))[0]
+		b.KeepRevision = keeps[0].Revision
+		check(t, s.Unbind(ctx, b))
+		read(0)
+		if frozenAccount(t, s) {
+			t.Fatal("still frozen")
+		}
+		b.Revision++
+		check(t, s.Bind(ctx, b))
+		for reading, want := range []RouteStatus{RoutePresent, status} {
+			read(1)
+			if r := must(s.AllRoutes(ctx, holds[0].ID))[0]; r.Status != want {
+				t.Errorf("%s, reading %d after it was bound again: %s, want %s", status, reading+1, r.Status, want)
+			}
+		}
 	}
 }
 
@@ -367,55 +484,76 @@ func TestSightingsLeaveFreeze(t *testing.T) {
 	}
 }
 
-// A reading that may end a freeze and the owner's confirmation wait for each
-// other at keep_account_reads, before either has the freeze or a copy, also
-// where the reading proves no absence.
+// A scheduled reading and the owner's confirmation run one after the other,
+// also on an install where no reading ever proved an absence: the second sees
+// what the first wrote.
 func TestReadingBesideConfirmation(t *testing.T) {
-	ctx := t.Context()
-	w := newLockWorld(t)
-	w.account("p", "cred", "a")
-	var hashes []string
-	for i := 1; i <= 4; i++ {
-		_, h := w.readyFilm(i, "p", "a")
-		hashes = append(hashes, h.ContentKey)
-	}
-	w.outageReading("4!", hashes)
-	w.outageReading("4!", hashes)
-	set := setOf(t, w.s, "a")
-	good := whole(nil)
-	good.CanMiss = false
-	for i, hash := range hashes {
-		good.Items[fmt.Sprint("item", i+1)] = ListedCopy{hash, RoutePresent}
-	}
-	w.clock.db = w.clock.db.Add(accountInterval)
-	a := must(w.s.StartRead(ctx, "p", "a"))
-	read := func(ctx context.Context, s *Store) error { return s.CompleteRead(ctx, a, good) }
-	confirm := func(ctx context.Context, s *Store) error {
-		return Service{Store: s}.ConfirmAccountLoss(ctx, Principal{Owner: true}, "a", set)
-	}
-	if store.DialectOf(w.db) != store.Postgres {
-		check(t, read(ctx, w.s)) // SQLite serializes writers
-		if err := confirm(ctx, w.s); !errors.Is(err, ErrStale) {
-			t.Fatal(err)
+	for _, proves := range []bool{true, false} {
+		for _, readsFirst := range []bool{true, false} {
+			t.Run(fmt.Sprintf("absence proved=%v, reading first=%v", proves, readsFirst), func(t *testing.T) {
+				ctx := t.Context()
+				w := newLockWorld(t)
+				w.account("p", "cred", "a")
+				var hashes []string
+				for i := 1; i <= 4; i++ {
+					_, h := w.readyFilm(i, "p", "a")
+					hashes = append(hashes, h.ContentKey)
+				}
+				bad := "list 4!"
+				if proves {
+					bad = "4!"
+				}
+				w.outageReading(bad, hashes)
+				w.outageReading(bad, hashes)
+				set := setOf(t, w.s, "a")
+				good := whole(nil)
+				good.CanMiss = proves
+				for i, hash := range hashes {
+					good.Items[fmt.Sprint("item", i+1)] = ListedCopy{hash, RoutePresent}
+				}
+				read := func(ctx context.Context, s *Store) error {
+					return s.CompleteRead(ctx, must(s.StartRead(ctx, "p", "a")), good)
+				}
+				confirm := func(ctx context.Context, s *Store) error {
+					return Service{Store: s}.ConfirmAccountLoss(ctx, Principal{Owner: true}, "a", set)
+				}
+				first, second := confirm, read
+				if readsFirst {
+					first, second = read, confirm
+				}
+				w.clock.db = w.clock.db.Add(accountInterval)
+				var err1, err2 error
+				if store.DialectOf(w.db) != store.Postgres {
+					err1 = first(ctx, w.s) // SQLite serializes writers
+					w.clock.db = w.clock.db.Add(time.Second)
+					err2 = second(ctx, w.s)
+				} else {
+					s := *w.s
+					ready, release, done := make(chan struct{}), make(chan struct{}), make(chan error, 1)
+					s.commit = func(tx *sql.Tx) error {
+						close(ready)
+						<-release
+						return tx.Commit()
+					}
+					go func() { done <- first(ctx, &s) }()
+					select {
+					case <-ready:
+					case err := <-done:
+						t.Fatal("the first ended before its commit", err)
+					}
+					w.clock.db = w.clock.db.Add(time.Second)
+					next := w.waits(1, second)
+					close(release)
+					err1, err2 = <-done, <-next
+				}
+				check(t, err1)
+				if readsFirst != errors.Is(err2, ErrStale) || !readsFirst && err2 != nil {
+					t.Fatal(err2)
+				}
+				if got := w.copies(); got != "4p" {
+					t.Error(got)
+				}
+			})
 		}
-		return
-	}
-	blocker := must(w.db.BeginTx(ctx, nil))
-	defer blocker.Rollback()
-	must(blocker.ExecContext(ctx, `SELECT 1 FROM keep_account_reads FOR UPDATE`))
-	first := w.waits(1, read)
-	second := w.waits(2, confirm)
-	for _, table := range []string{"keep_account_freezes", "keep_holds", "keep_routes"} {
-		if _, err := blocker.ExecContext(ctx, `SELECT 1 FROM `+table+` FOR UPDATE NOWAIT`); err != nil {
-			t.Fatalf("a row of %s is taken: %v", table, err)
-		}
-	}
-	check(t, blocker.Rollback())
-	check(t, <-first)
-	if err := <-second; !errors.Is(err, ErrStale) {
-		t.Fatal(err)
-	}
-	if got := w.copies(); got != "4 0 0" {
-		t.Error(got)
 	}
 }

@@ -199,16 +199,20 @@ func TestKeptListFrozen(t *testing.T) {
 	if _, err := f.db.ExecContext(t.Context(), `INSERT INTO keep_account_freezes(account_fp,frozen_at) VALUES('acct-fp-1',?),('acct-fp-2',?)`, 1_800_000_000_000, 1_800_000_060_000); err != nil {
 		t.Fatal(err)
 	}
+	hold := func() int64 {
+		var id int64
+		if err := f.db.QueryRowContext(t.Context(), `SELECT hold_id FROM keep_routes WHERE account_fp='acct-fp-1'`).Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	if err := f.st.PutRoute(t.Context(), keep.Route{HoldID: hold(), ProviderID: "deb-2", AccountFP: "acct-fp-2", ItemID: "item-secret-3", Origin: keep.OriginMatched, Status: keep.RoutePresent, Selection: keep.Selection{All: true}}); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := f.db.ExecContext(t.Context(), `UPDATE keep_routes SET next_due=1,first_miss_at=CASE WHEN account_fp='acct-fp-1' THEN 2 END,first_failed_at=CASE WHEN account_fp='acct-fp-2' THEN seen_at+1 END`); err != nil {
 		t.Fatal(err)
 	}
-	torrents := func(account string) (n float64) {
-		if err := f.db.QueryRowContext(t.Context(), `SELECT COUNT(DISTINCT hold_id) FROM keep_routes WHERE account_fp=?`, account).Scan(&n); err != nil || n == 0 {
-			t.Fatal(account, n, err)
-		}
-		return n
-	}
-	missing, failed := torrents("acct-fp-1"), torrents("acct-fp-2")
+	missing, failed := 1.0, 1.0
 	at1, at2 := time.UnixMilli(1_800_000_000_000).UTC().Format(time.RFC3339), time.UnixMilli(1_800_000_060_000).UTC().Format(time.RFC3339)
 	for token, want := range map[string][]any{
 		f.read:   {map[string]any{"service": "Real-Debrid", "at": at1, "missing": missing, "failed": 0.0}, map[string]any{"service": "TorBox", "at": at2, "missing": 0.0, "failed": failed}},
@@ -238,32 +242,57 @@ func TestKeptListFrozen(t *testing.T) {
 	}
 }
 
-// The owner confirms what a frozen account has lost by the set that the list
-// showed, once.
+// The owner alone confirms what a frozen account has lost, by the set that the
+// list showed. A set that is no longer the present one changes nothing.
 func TestKeptConfirmLoss(t *testing.T) {
 	f := newKeptFixture(t)
 	f.indexed()
 	for _, q := range []string{
 		`INSERT INTO keep_account_freezes(account_fp,frozen_at) VALUES('acct-fp-1',7)`,
-		`UPDATE keep_routes SET next_due=1,first_miss_at=2 WHERE account_fp='acct-fp-1'`,
+		`UPDATE keep_routes SET next_due=1,seen_at=1,first_failed_at=2 WHERE account_fp='acct-fp-1'`,
 	} {
 		if _, err := f.db.ExecContext(t.Context(), q); err != nil {
 			t.Fatal(err)
 		}
 	}
-	shown := f.call("owner", "GET", "?page=1", 200)["frozen"].([]any)[0].(map[string]any)
-	body := fmt.Sprintf(`{"account":%q,"set":%q}`, shown["account"], shown["set"])
-	if got := f.callBody("owner", "POST", "/confirm-loss", body, 200); got["confirmed"] != true {
+	set := f.call("owner", "GET", "?page=1", 200)["frozen"].([]any)[0].(map[string]any)["set"].(string)
+	body := func(account, set string) string {
+		return fmt.Sprintf(`{"account":%q,"set":%q}`, account, set)
+	}
+	const path = "/confirm-loss"
+	for _, tc := range []struct {
+		token, body string
+		status      int
+		code        string
+	}{
+		{f.manage, body("deb-1", set), 403, "owner_required"},
+		{f.read, `{`, 403, "admins_forbidden"},
+		{"owner", `{`, 400, "invalid_request"},
+		{"owner", body("deb-1", ""), 400, "invalid_request"},
+		{"owner", body("deb-1", "another"), 409, "changed"},
+		{"owner", body("deb-2", set), 409, "changed"},
+		{"owner", body("deb-9", set), 409, "changed"},
+	} {
+		if got := f.callBody(tc.token, "POST", path, tc.body, tc.status); keptCode(got) != tc.code {
+			t.Errorf("%s: %v", tc.body, got)
+		}
+	}
+	state := func() (failed, frozen int) {
+		if err := f.db.QueryRowContext(t.Context(), `SELECT (SELECT COUNT(*) FROM keep_routes WHERE status='failed'),(SELECT COUNT(*) FROM keep_account_freezes)`).Scan(&failed, &frozen); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	if failed, frozen := state(); failed != 0 || frozen != 1 {
+		t.Fatalf("refused, and %d are failed, %d frozen", failed, frozen)
+	}
+	if got := f.callBody("owner", "POST", path, body("deb-1", set), 200); got["confirmed"] != true {
 		t.Fatal(got)
 	}
-	var gone, frozen int
-	if err := f.db.QueryRowContext(t.Context(), `SELECT (SELECT COUNT(*) FROM keep_routes WHERE status='gone'),(SELECT COUNT(*) FROM keep_account_freezes)`).Scan(&gone, &frozen); err != nil || gone != 1 || frozen != 0 {
-		t.Fatalf("%d gone, %d frozen, %v", gone, frozen, err)
+	if failed, frozen := state(); failed != 1 || frozen != 0 {
+		t.Fatalf("confirmed, and %d are failed, %d frozen", failed, frozen)
 	}
-	if got := f.callBody("owner", "POST", "/confirm-loss", body, 409); keptCode(got) != "changed" {
-		t.Fatal(got)
-	}
-	if got := f.call("owner", "GET", "?page=1", 200)["frozen"].([]any); len(got) != 0 {
+	if got := f.callBody("owner", "POST", path, body("deb-1", set), 409); keptCode(got) != "changed" {
 		t.Fatal(got)
 	}
 }

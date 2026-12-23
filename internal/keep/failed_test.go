@@ -116,8 +116,8 @@ func TestFailedCopyOlderServerSighting(t *testing.T) {
 // What a copy counts as in the outage rule. Of six copies three are in the
 // given state, one is really gone and two are there. Three more missing
 // make that loss an outage and freeze the account; otherwise the loss
-// stands. An account already frozen thaws only when every copy has an
-// answer and few are missing.
+// stands. An account already frozen thaws when few are
+// missing or failed, whatever the others say.
 func TestOutageCountsCopies(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
@@ -126,16 +126,15 @@ func TestOutageCountsCopies(t *testing.T) {
 		exact   bool        // a presence-only account is asked by id for what its list omits
 		answer  RouteStatus // to that question
 		missing bool        // counts as missing or failed
-		says    bool        // counts as an answer
 		status  RouteStatus // after two readings
 	}{
-		{name: "listed finished", listed: true, state: RoutePresent, says: true, status: RoutePresent},
-		{name: "listed failed", listed: true, state: RouteFailed, missing: true, says: true, status: RoutePresent},
+		{name: "listed finished", listed: true, state: RoutePresent, status: RoutePresent},
+		{name: "listed failed", listed: true, state: RouteFailed, missing: true, status: RoutePresent},
 		{name: "listed downloading or unreadable", listed: true, status: RoutePresent},
-		{name: "not listed", missing: true, says: true, status: RoutePresent},
-		{name: "not listed, gone by id", exact: true, answer: RouteGone, missing: true, says: true, status: RoutePresent},
+		{name: "not listed", missing: true, status: RoutePresent},
+		{name: "not listed, gone by id", exact: true, answer: RouteGone, missing: true, status: RoutePresent},
 		{name: "not listed, no answer by id", exact: true, missing: true, status: RoutePresent},
-		{name: "not listed, failed by id", exact: true, answer: RouteFailed, missing: true, says: true, status: RoutePresent},
+		{name: "not listed, failed by id", exact: true, answer: RouteFailed, missing: true, status: RoutePresent},
 		{name: "not listed, downloading by id", exact: true, answer: RoutePending, status: RoutePresent},
 	} {
 		for _, frozen := range []bool{false, true} {
@@ -171,12 +170,8 @@ func TestOutageCountsCopies(t *testing.T) {
 					}
 					check(t, s.CompleteRead(ctx, must(s.StartRead(ctx, "p", "a")), l))
 				}
-				want := tc.missing
-				if frozen {
-					want = tc.missing || !tc.says
-				}
-				if got := frozenAccount(t, s); got != want {
-					t.Errorf("frozen=%v, want %v", got, want)
+				if got := frozenAccount(t, s); got != tc.missing {
+					t.Errorf("frozen=%v, want %v", got, tc.missing)
 				}
 				for i, h := range holds[:3] {
 					if r := must(s.AllRoutes(ctx, h.ID))[0]; r.Status != tc.status {
@@ -540,15 +535,14 @@ func TestFailedCopiesDuringOutage(t *testing.T) {
 	}
 }
 
-// Copies lost in the last day that the account lists as failed still count,
-// and with one more they are an outage. One listed in a state that says
-// nothing does not count, and keeps a freeze.
+// Copies lost in the last day that the account lists again, but not as
+// finished, still count, and with one more they are an outage. While they are
+// too few for one they hold no freeze open.
 func TestOutageListedAgain(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
 		again RouteStatus
-		ends  bool
-	}{{"failed", RouteFailed, true}, {"unreadable or downloading", "", false}} {
+	}{{"failed", RouteFailed}, {"unreadable", ""}, {"downloading", RoutePending}} {
 		for _, frozen := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s, frozen=%v", tc.name, frozen), func(t *testing.T) {
 				ctx := t.Context()
@@ -582,15 +576,14 @@ func TestOutageListedAgain(t *testing.T) {
 				}
 				read()
 				if frozen {
-					if got := frozenAccount(t, s); got == tc.ends {
-						t.Errorf("frozen=%v after the copies were listed again", got)
+					if frozenAccount(t, s) {
+						t.Error("frozen after the copies were listed again")
 					}
 					return
 				}
 				read()
-				outage := tc.again == RouteFailed
-				if r := must(s.AllRoutes(ctx, holds[3].ID))[0]; (r.Status == RouteGone) == outage || frozenAccount(t, s) != outage {
-					t.Errorf("the fourth copy is %s, frozen=%v: want an outage: %v", r.Status, frozenAccount(t, s), outage)
+				if r := must(s.AllRoutes(ctx, holds[3].ID))[0]; r.Status == RouteGone || !frozenAccount(t, s) {
+					t.Errorf("the fourth copy is %s, frozen=%v: want an outage", r.Status, frozenAccount(t, s))
 				}
 			})
 		}

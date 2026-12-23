@@ -169,9 +169,9 @@ func (s Service) Unkeep(ctx context.Context, p Principal, id int64) (bool, error
 
 // ConfirmLoss ends the freeze of the account a configured provider uses and
 // accepts the frozen set as it was shown (FrozenAccount.Set): what is missing
-// is gone, what is listed as failed is failed. When anything of it has changed
-// since, or the provider no longer uses a frozen account, it changes nothing
-// and returns ErrStale.
+// is gone, what is listed as failed is failed, and neither counts towards
+// another freeze. When anything of the set has changed since, or the provider
+// no longer uses a frozen account, it changes nothing and returns ErrStale.
 func (s Service) ConfirmLoss(ctx context.Context, p Principal, provider, set string) error {
 	configured := map[string]string{}
 	if s.Configured != nil {
@@ -228,9 +228,13 @@ func (s Service) confirmLoss(ctx context.Context, p Principal, set string, accou
 			return ErrStale
 		}
 		released := HistoryEvent{Event: EventAccountReleased, Result: "confirmed", Actor: p.ID}
+		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MIN(provider_id),'') FROM keep_identities WHERE account_fp=?`, fp).Scan(&released.Account); err != nil {
+			return err
+		}
 		holds := map[int64]string{}
 		for _, r := range slices.Concat(shown.missing, shown.failed) {
-			holds[r.hold], released.Account = r.provider, r.provider
+			holds[r.hold] = r.provider
+			released.Account = cmp.Or(released.Account, r.provider)
 		}
 		if err := st.lockHolds(ctx, slices.Collect(maps.Keys(holds))...); err != nil {
 			return err
@@ -252,6 +256,15 @@ func (s Service) confirmLoss(ctx context.Context, p Principal, set string, accou
 		}
 		if err := st.writeRoutes(ctx, fp, now, shown.failed, markFailed, ms(now)); err != nil {
 			return err
+		}
+		// The rest is of copies that nobody was shown.
+		if err := st.wipeEvidence(ctx, fp, failures); err != nil {
+			return err
+		}
+		if failures {
+			if _, err := tx.ExecContext(ctx, `UPDATE keep_account_reads SET confirmed_at=? WHERE account_fp=?`, ms(now), fp); err != nil {
+				return err
+			}
 		}
 		st.tellList()
 		if err := st.record(ctx, now, released); err != nil {

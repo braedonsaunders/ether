@@ -16,8 +16,21 @@ const accountInterval = 6 * time.Hour
 // also keeps unbound history out of both the deadline and the read.
 // The caller has locked the hold's routes (lockHoldRoutes), except
 // SettleDispatch: it holds the leader row by then, too late for more routes.
+//
+// First evidence on a copy that was on no schedule is from before, and a
+// freeze of its account can have ended since: it counts no more (wipeEvidence).
 func (s *Store) trackHold(ctx context.Context, id int64, now time.Time) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE keep_routes SET next_due=?,updated_at=?
+	failures, err := s.applied(ctx, "keep", failedAtStep)
+	if err != nil {
+		return err
+	}
+	wipe := `,misses=CASE WHEN next_due IS NULL AND status<>'gone' THEN 0 ELSE misses END,first_miss_at=CASE WHEN next_due IS NULL AND status<>'gone' THEN NULL ELSE first_miss_at END`
+	if failures {
+		for _, column := range []string{"first_failed_at", "failed_open_at"} {
+			wipe += `,` + column + `=CASE WHEN next_due IS NULL AND status='present' THEN NULL ELSE ` + column + ` END`
+		}
+	}
+	_, err = s.db.ExecContext(ctx, `UPDATE keep_routes SET next_due=?,updated_at=?`+wipe+`
  WHERE hold_id=? AND (next_due IS NULL OR next_due=0) AND item_id<>'' AND status IN ('present','failed','gone')
  AND EXISTS(SELECT 1 FROM keep_bindings WHERE hold_id=?)
  AND EXISTS(SELECT 1 FROM keep_holds WHERE id=? AND protocol='torrent')`, ms(now.Add(accountInterval)), ms(now), id, id, id)
@@ -165,7 +178,7 @@ func (s *Store) freezes(ctx context.Context, configured map[string]string) (out 
 	return out, err
 }
 
-// lockReadings waits for complete readings and confirmations under way, and
+// lockReadings waits for scheduled readings and confirmations under way, and
 // has later ones wait. It comes before every other lock of a confirmation.
 func (s *Store) lockReadings(ctx context.Context) error {
 	if store.DialectOf(s.pool) != store.Postgres {

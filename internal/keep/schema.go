@@ -311,7 +311,7 @@ CREATE INDEX keep_grabs_download ON keep_grabs(grab_id);
 	// open whether another copy has the title's file. A finished sighting
 	// erases both. keep_copy_turns: when a listed copy was last asked for the
 	// files bound to its torrent, and since when its answers leave something
-	// open, 0 when the last one did not.
+	// open: 0 when the last one did not, below it when the time counts no more.
 	store.Register("keep", failedCopyStep, `ALTER TABLE keep_routes ADD COLUMN first_failed_at BIGINT;
 ALTER TABLE keep_routes ADD COLUMN failed_open_at BIGINT;
 CREATE TABLE keep_copy_turns(

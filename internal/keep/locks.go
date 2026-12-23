@@ -28,11 +28,11 @@ import (
 // lock (wanted). keep_members and keep_show_choices are written under their
 // show's lock alone.
 //
-// A scheduled reading that can freeze an account or end a freeze and the
-// confirmation of a loss take the rows of keep_account_reads (lockReadings),
-// then keep_account_freezes, before their holds and routes, and no title, job
-// or binding. keep_copy_turns is written after the routes of its account, by a
-// reading alone.
+// A scheduled reading takes its account's row of keep_account_reads
+// (lockReading) and the confirmation of a loss all of them (lockReadings),
+// before they read anything else; then keep_account_freezes, their holds and
+// their routes, and no title, job or binding. keep_copy_turns is written after
+// the routes of its account, by a reading alone.
 //
 // The rows of keep_exclusions are written after cluster_leader, and only by a
 // writer that holds it. BeginDispatch reads them and locks none.
@@ -94,7 +94,7 @@ func (s *Store) lockHoldRoutes(ctx context.Context, holds ...int64) error {
 // lockRead locks every route an account's reading may change: those it
 // follows, and all of a hold it records a copy of (trackHold).
 func (s *Store) lockRead(ctx context.Context, account string, tied []Route) error {
-	where, args := `account_fp=? AND next_due>0`, []any{account}
+	where, args := `account_fp=? AND next_due IS NOT NULL`, []any{account}
 	for _, r := range tied {
 		args = append(args, r.HoldID)
 	}

@@ -491,7 +491,7 @@ type copyNote struct {
 //
 // The rows are read under these locks:
 //   - the hold, taken here in ID order, by any two of the three on one hold;
-//   - keep_account_reads (lockReadings), by a confirmation and a complete
+//   - keep_account_reads (lockReadings), by a confirmation and a scheduled
 //     reading or another confirmation, whatever their holds.
 //
 // PutRoute beside either of them on another hold of the title is not
@@ -639,6 +639,20 @@ func (s *Store) tellCopies(ctx context.Context, m *listMarks) error {
 		return err
 	}
 	return s.record(ctx, at, events...)
+}
+
+// lockReading makes sure of the row of a scheduled reading's account and locks
+// it before the reading looks at anything the owner's confirmation writes.
+func (s *Store) lockReading(ctx context.Context, a ReadStart) error {
+	now, err := s.DatabaseTime(ctx)
+	if err != nil {
+		return err
+	}
+	if _, err = s.db.ExecContext(ctx, `INSERT INTO keep_account_reads(provider_id,account_fp,updated_at) VALUES(?,?,?) ON CONFLICT DO NOTHING`, a.provider, a.fp, ms(now)); err != nil || store.DialectOf(s.pool) != store.Postgres {
+		return err
+	}
+	_, err = s.db.ExecContext(ctx, `SELECT 1 FROM keep_account_reads WHERE provider_id=? AND account_fp=? FOR UPDATE`, a.provider, a.fp)
+	return err
 }
 
 // pruneSQL removes, among the titles in a range, the history of a title that

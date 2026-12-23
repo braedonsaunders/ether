@@ -208,10 +208,14 @@ func (s *Store) frozenAccounts(ctx context.Context, configured map[string]string
 	if err != nil {
 		return nil, err
 	}
+	sets := map[string]frozenSet{}
 	for _, f := range frozen {
-		set, err := s.frozenSet(ctx, f.account, f.at, now, failures)
-		if err != nil {
-			return nil, err
+		set, done := sets[f.account]
+		if !done {
+			if set, err = s.frozenSet(ctx, f.account, f.at, now, failures); err != nil {
+				return nil, err
+			}
+			sets[f.account] = set
 		}
 		a := FrozenAccount{ProviderID: f.provider, At: fromMS(f.at), Set: set.id}
 		a.Missing, a.Failed = set.torrents()

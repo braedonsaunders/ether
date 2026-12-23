@@ -224,8 +224,8 @@ func (h *Handler) keptPick(r *http.Request, p keep.Principal) (any, error) {
 	return map[string]any{"batch": batch}, err
 }
 
-// keptConfirmLoss ends an account's freeze: the owner accepts the missing
-// copies that set names.
+// keptConfirmLoss ends an account's freeze: the owner accepts the copies that
+// the list showed as missing or failed, which set names.
 func (h *Handler) keptConfirmLoss(r *http.Request, p keep.Principal) (any, error) {
 	if !p.Owner {
 		return nil, errKeptOwner

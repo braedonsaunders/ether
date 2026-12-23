@@ -315,7 +315,8 @@ func TestObservationWindow(t *testing.T) {
 		{"same pack different episode", 12 * time.Hour, false, true},
 		{"exact same pack different episode", 12 * time.Hour, false, true},
 		{"returned within window", 12 * time.Hour, true, false},
-		{"expired", 25 * time.Hour, false, false},
+		{"expired before the second torrent", 31 * time.Hour, false, false},
+		{"expired in the freeze", 25 * time.Hour, true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
@@ -838,8 +839,8 @@ func TestObservationAccountRecovery(t *testing.T) {
 	}
 }
 
-// A definite answer counts independently. Unresolved holds can increase
-// the outage count but cannot be marked gone or clear a freeze.
+// A definite answer counts independently. Omissions without one increase the
+// outage count but cannot be marked gone.
 func TestObservationExact(t *testing.T) {
 	for _, tc := range []struct {
 		name                    string
@@ -978,15 +979,16 @@ func TestObservationExactReachesAll(t *testing.T) {
 	}
 }
 
-// A partial proof set cannot clear a freeze. After recovery, a missing
-// item needs two fresh checks even when it was missing before the freeze.
+// A freeze ends below the threshold, whether or not the missing item has an
+// answer. After it, that item needs two fresh checks even when it was missing
+// before the freeze.
 func TestObservationExactRecovery(t *testing.T) {
 	for _, tc := range []struct {
-		name    string
-		recover bool
+		name   string
+		answer RouteStatus
 	}{
-		{"uncertain", false},
-		{"complete", true},
+		{"uncertain", ""},
+		{"complete", RouteGone},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, db, clock := newTestStore(t)
@@ -1011,18 +1013,11 @@ func TestObservationExactRecovery(t *testing.T) {
 			}
 			read(3, RouteGone)
 			read(3, RouteGone)
-			answer := RouteGone
-			if !tc.recover {
-				answer = ""
-			}
-			read(1, answer)
+			read(1, tc.answer)
 			var frozen bool
 			check(t, db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM keep_account_freezes WHERE account_fp='a')").Scan(&frozen))
-			if frozen == tc.recover {
-				t.Fatalf("frozen=%v", frozen)
-			}
-			if !tc.recover {
-				return
+			if frozen {
+				t.Fatal("still frozen")
 			}
 			read(1, RouteGone)
 			if r := must(s.AllRoutes(ctx, holds[0].ID))[0]; r.Misses != 1 || r.Status != RoutePresent {
@@ -1037,7 +1032,7 @@ func TestObservationExactRecovery(t *testing.T) {
 }
 
 // A surviving or unverified omission cannot hide another item's definite
-// answer. An unresolved hold can still keep the account frozen.
+// answer. It counts in an outage, and ends no freeze and holds none by itself.
 func TestObservationMixedAnswers(t *testing.T) {
 	for _, tc := range []struct {
 		name               string
@@ -1053,7 +1048,7 @@ func TestObservationMixedAnswers(t *testing.T) {
 		{"unknown last", 2, "", 2, false, false},
 		{"expired first", 1, RoutePending, 3, true, true},
 		{"expired last", 3, RoutePending, 3, true, true},
-		{"unknown below threshold", 1, "", 2, true, true},
+		{"unknown below threshold", 1, "", 2, true, false},
 		{"unknown at threshold", 3, "", 3, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1102,7 +1097,7 @@ func TestObservationMixedAnswers(t *testing.T) {
 			}
 			for i, h := range holds[:tc.missing] {
 				r := must(s.AllRoutes(ctx, h.ID))[0]
-				wantGone := i+1 != tc.special && !tc.wantFreeze && !partial
+				wantGone := i+1 != tc.special && !tc.frozen && !tc.wantFreeze && !partial // after a freeze both begin again
 				if (r.Status == RouteGone) != wantGone || i+1 == tc.special && tc.answer == RoutePresent && !r.SeenAt.Equal(clock.db) {
 					t.Errorf("item %d: %s, seen %v, want gone=%v", i+1, r.Status, r.SeenAt, wantGone)
 				}
