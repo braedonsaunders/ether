@@ -200,6 +200,7 @@ func (a *App) buildSources(ctx context.Context, cfg config.Config) error {
 	a.closers = append(a.closers, a.shutdownCloser("debrid workers", "services", a.debrid.Close))
 	a.debrid.SetVault(a.vault)
 	a.keepRunner.Reconcile = a.keepReconcile()
+	a.watchKeep()
 	innerIndexer := core.Indexer(a.indexers)
 	if a.opts.FixtureMedia != nil {
 		innerIndexer = a.opts.FixtureMedia

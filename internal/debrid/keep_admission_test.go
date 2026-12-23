@@ -626,15 +626,13 @@ func TestKeepSwitchReadAtGate(t *testing.T) {
 		for _, purpose := range []string{KeepPurposeNew, KeepPurposeRestore} {
 			for _, refusal := range []string{"veto", "switch-off"} {
 				for _, account := range []string{"uncached", "cached", "stale"} {
-					if account == "stale" && (kind == "debridge" || kind == "premiumize") {
-						continue // no remembered torrent: they keep no torrent id
+					if _, says := noSuchItem[kind]; account == "stale" && !says {
+						continue // it cannot tell Keep that a remembered torrent is gone, so there is no re-add
 					}
 					t.Run(fmt.Sprintf("%s/%s/%s/%s", kind, purpose, refusal, account), func(t *testing.T) {
 						state := "pending"
 						switch { // the remembered torrent is gone (RD: its id 88)
 						case account != "stale" || kind == "realdebrid":
-						case kind == "plugin":
-							state = "terminal"
 						default:
 							state = "invisible"
 						}
@@ -1044,6 +1042,22 @@ func TestKeepAddsAndProviderHealth(t *testing.T) {
 					t.Fatalf("a Keep success left Play's health at %s", got)
 				}
 			})
+		}
+	}
+}
+
+func TestKeepAccountWait(t *testing.T) {
+	for _, tc := range []struct {
+		err  error
+		wait bool
+	}{
+		{ErrStoredLimit, true}, {ErrDownloadLimit, true}, {keepWaitError("kind", time.Unix(123, 0)), true},
+		{errRDAddPaused, true}, {errAddsPaused, true}, {errKeepPaced, false}, {errKeepMarked, false},
+		{ErrAddRefused, false}, {ErrTooLarge, false}, {ErrRateLimited, false}, {core.ErrWaitingForSlot, false},
+		{ErrAuth, false}, {ErrTransport, false}, {ErrKeepAddsOff, false}, {errKeepPlayWaiting, false},
+	} {
+		if KeepAccountWait(errors.Join(ErrKeepDenied, tc.err)) != tc.wait {
+			t.Errorf("%v: want %t", tc.err, tc.wait)
 		}
 	}
 }

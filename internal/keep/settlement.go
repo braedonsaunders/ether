@@ -51,6 +51,8 @@ type Publication struct {
 // are the owner's, from the request it sent: a reconciliation caller passes
 // none it did not receive itself, and never a reused one.
 type Settlement struct {
+	SelectionStop string // the initial selection could not finish on a created item
+	AccountFull   bool   // a confirmed refusal that does not spend the release
 	// CanResume is the local eligibility check for the observed selection.
 	CanResume  bool
 	DispatchID string
@@ -204,8 +206,8 @@ func (s *Store) SettleDispatch(ctx context.Context, by Settler, in Settlement, n
 			r.ProviderID, r.AccountFP = d.ProviderID, d.AccountFP
 			// Whatever origin the decision gives the route later, its live
 			// descriptor is locked now, in order.
-			if p.Hold.VaultKey != "" {
-				if described, descriptorPrivate, err = st.lockLive(ctx, p.Hold.VaultKey); err != nil {
+			if p.Binding.proof != nil || p.Hold.VaultKey != "" {
+				if described, descriptorPrivate, err = st.lockLive(ctx, p.Hold, p.Binding); err != nil {
 					return err
 				}
 			}
@@ -254,6 +256,9 @@ func (s *Store) SettleDispatch(ctx context.Context, by Settler, in Settlement, n
 		}
 		unreadable := in.Reading.State == ReadFailed || in.Reading.State == ReadPartial
 		out = Settled{Decision: dec, Unreadable: unreadable, Current: current, Adopt: adopt, Malformed: ms(d.AuthorizedAt) == 0}
+		if inline && dec.Action == DispatchFollow && dec.Created && in.Receipt.Outcome == ReceiptPending {
+			out.SelectionStopped = in.SelectionStop
+		}
 		live := j.Status == JobRunning && ms(j.LeaseUntil) > ms(at)
 		if inline && (j.ID != by.Owner.ID || j.Revision != by.Owner.Revision || !live || j.OwnerNode != by.Node || !out.Current) || !inline && j.Status == JobRunning {
 			return ErrStale
@@ -293,6 +298,9 @@ func (s *Store) SettleDispatch(ctx context.Context, by Settler, in Settlement, n
 			}
 			var claimID *string
 			r.Origin = OriginMatched
+			if in.Publication.Binding.proof != nil && !described {
+				return ErrStale
+			}
 			if dec.Created {
 				r.Origin = OriginAdded
 				claimID = &d.ClaimID
@@ -304,6 +312,7 @@ func (s *Store) SettleDispatch(ctx context.Context, by Settler, in Settlement, n
 				return err
 			}
 			b := in.Publication.Binding
+			b.ReleaseID = h.ReleaseID
 			b.KeepID, b.TitleKey, b.HoldID, b.KeepRevision, b.Revision = k.ID, j.TitleKey, h.ID, j.KeepRevision, binding
 			if err := st.bindLocked(ctx, k, b, former, nil); err != nil {
 				return err
@@ -327,7 +336,9 @@ func (s *Store) SettleDispatch(ctx context.Context, by Settler, in Settlement, n
 				// the row records what is followed.
 				item, queue = "", dec.QueueID
 			}
-			if dec.Action == DispatchFollow {
+			if out.SelectionStopped != "" && out.SelectionStopped != "adds disabled" {
+				state = DispatchSelecting
+			} else if dec.Action == DispatchFollow {
 				state = DispatchPending
 			} else if dec.Action == DispatchResume {
 				state = DispatchSelecting
@@ -369,17 +380,21 @@ func (s *Store) SettleDispatch(ctx context.Context, by Settler, in Settlement, n
 				waiting := j.Park != "" || retry && selectionState
 				switch {
 				case out.Adopt || dec.Action == DispatchClose || resume && !(same && waiting):
+					n.SetSelectionStop("")
 					n.Park, n.RetryAt = "", time.Time{}
 					if n.Status == JobParked {
 						n.WaitUntil = at
 					}
+				case j.SelectionStop != "" && dec.Action == DispatchFollow && in.Reading.Item == ItemTransfer:
+					// The owner may have selected the files at the provider.
+					n.SetSelectionStop("")
+					n.Park, n.WaitUntil = "", out.ReadAt
 				case j.Park != "" || waiting && (resume || dec.Action == DispatchWait):
 					if selection && j.Status == JobParked && !out.Charged && !appended {
 						return st.notify(ctx, tx)
 					}
 					n = j
 				case selection:
-					n.Status, n.Outcome, n.Park, n.WaitUntil, n.RetryAt = JobParked, JobWaiting, ParkEvidence, Passive, time.Time{}
 					out.SelectionStopped = "selection unavailable on this installation"
 					if d.SelectCount >= MaxSelections {
 						out.SelectionStopped = "selections spent"
@@ -387,6 +402,9 @@ func (s *Store) SettleDispatch(ctx context.Context, by Settler, in Settlement, n
 						out.SelectionStopped = "creation not confirmed"
 					}
 				}
+			}
+			if out.SelectionStopped != "" {
+				n.SetSelectionStop(out.SelectionStopped)
 			}
 			if _, err := st.updateJob(ctx, n); err != nil {
 				return err
@@ -533,6 +551,17 @@ func oneItem(d Dispatch, in Settlement) bool {
 	return one(d.ItemID, in.Receipt.ItemID, item) && one(d.QueueID, in.Receipt.QueueID, queue)
 }
 
+// Spent reports whether the attempts spend release id for this job: its
+// last recorded send was refused, failed, never arrived or found no
+// account. Matching skips a spent release and found never names one.
+func Spent(attempts []Attempt, id string) bool {
+	switch lastOutcome(attempts, id) {
+	case "refused", "failed", "not-arrived", "no-account":
+		return true
+	}
+	return false
+}
+
 // lastOutcome is the outcome last recorded for release id, if any.
 func lastOutcome(attempts []Attempt, id string) string {
 	for i := len(attempts) - 1; i >= 0; i-- {
@@ -551,6 +580,9 @@ func attemptOutcome(dec DispatchDecision, in Settlement, d Dispatch) string {
 	case dec.Action != DispatchClose:
 		return "sent"
 	case in.Receipt.Outcome == ReceiptRejected:
+		if in.AccountFull {
+			return "account-full"
+		}
 		return "refused"
 	case in.Reading.State == ReadLookup && in.Reading.Item == ItemNoAccount:
 		return "no-account"

@@ -1175,7 +1175,11 @@ func (a *App) applyConfig(c config.Config) {
 	a.engine.UpdateRepair(c.Usenet.Repair)
 	a.engine.UpdateParallelism(c.Usenet.StreamParallelism())
 	a.engine.UpdateArticlePrefix(c.Usenet.ServeArticlePrefix)
+	accountsChanged := !reflect.DeepEqual(a.debrid.Config(), c.Debrid)
 	a.debrid.UpdateConfig(c.Debrid)
+	if accountsChanged {
+		a.keepRunner.AccountsChanged(context.Background())
+	}
 	a.resolver.UpdateConfig(sources)
 	previousShelfPolicy := a.catalog.PluginTitleCataloguePolicy(nil)
 	a.catalog.UpdateConfig(c.Catalog)

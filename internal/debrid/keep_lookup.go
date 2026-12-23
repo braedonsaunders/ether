@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"net/url"
 	"strings"
 )
 
@@ -48,6 +47,19 @@ var (
 // lookup that failed.
 func IsKeepNotQueued(err error) bool {
 	return errors.Is(err, errKeepNotQueued)
+}
+
+// KeepCredentials snapshots enabled entries without reading any accounts.
+func (s *Service) KeepCredentials() map[string]string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make(map[string]string, len(s.entries))
+	for _, e := range s.entries {
+		if cfg := e.config(); cfg.Enabled {
+			out[cfg.ID] = e.accountFP()
+		}
+	}
+	return out
 }
 
 // KeepAccountConfigured checks the dispatch against configuration alone.
@@ -91,7 +103,11 @@ func (s *Service) LookupKeepItem(ctx context.Context, providerID, credentialFP s
 	var out KeepLookup
 	current := func() bool { return s.entryByID(providerID) == e }
 	if err := s.readForKeep(ctx, e, current, func(ctx context.Context) error {
+		ctx, whole := withKeepWhole(ctx)
 		out = keepLookup(ctx, e.p, kind, id)
+		if !whole.complete() && (out.Err == nil || IsKeepNotQueued(out.Err)) {
+			out = KeepLookup{Err: ErrListIncomplete} // an answer in part decides nothing about one item
+		}
 		return out.Err
 	}); err != nil {
 		return KeepLookup{Err: err}
@@ -99,14 +115,9 @@ func (s *Service) LookupKeepItem(ctx context.Context, providerID, credentialFP s
 	return out
 }
 
-// keepLookup reads item id once (see LookupKeepItem). Gone is keepGone's
-// rule, with each provider's no-such-item answer: Real-Debrid 404
-// {"error":"unknown_ressource","error_code":7} and TorBox 404
-// ITEM_NOT_FOUND, measured after a delete; as documented and not measured,
-// AllDebrid's HTTP 200 MAGNET_INVALID_ID error (it answers errors with
-// 200), and Torrin 404 "job not found". Offcloud has no confirmed
-// item-specific absence response. A queue entry missing from TorBox's
-// queue may have become a torrent: Unknown.
+// keepLookup reads item id once (see LookupKeepItem). Gone is
+// keepNoSuchItem's rule. A queue entry missing from TorBox's queue may have
+// become a torrent: Unknown.
 func keepLookup(ctx context.Context, p Provider, kind ItemKind, id string) KeepLookup {
 	var reply apiReply
 	get := apiRequest{method: http.MethodGet, reply: &reply}
@@ -115,14 +126,11 @@ func keepLookup(ctx context.Context, p Provider, kind ItemKind, id string) KeepL
 	gone, err := false, errKeepLookupAnswer // until an answer names the item
 	switch p := p.(type) {
 	case *realDebrid:
-		info, rerr := p.readInfo(ctx, id, &reply)
+		r, rerr := p.keepInfo(ctx, id, &reply)
 		if rerr != nil {
-			gone, err = keepGone(&reply, rerr, http.StatusNotFound, func(b []byte) bool {
-				var e rdError
-				return json.Unmarshal(b, &e) == nil && e.ErrorCode == 7 && e.Error == "unknown_ressource"
-			}), rerr
-		} else if info.ID == id {
-			hash, state, err = info.Hash, classifyKeepRow(rdListItem{Status: info.Status}), nil
+			gone, err = keepNoSuchItem(p, &reply, rerr), rerr
+		} else {
+			hash, state, err = r.Row.Hash, r.State, nil
 		}
 	case *torBox:
 		if kind == ObservedQueue {
@@ -132,15 +140,15 @@ func keepLookup(ctx context.Context, p Provider, kind ItemKind, id string) KeepL
 			rows, qerr := p.keepQueue(ctx, get)
 			err = cmp.Or(qerr, errKeepNotQueued) // until a row names it
 			for _, q := range rows {
-				if q.Type != "" && q.Type != "torrent" {
+				if !keepQueuedTorrent(&q.Row) {
 					continue
 				}
-				switch keepTBID(q.ID) {
+				switch keepTBID(q.Row.ID) {
 				case id:
-					if !reInfoHash.MatchString(strings.ToLower(q.Hash)) || hash != "" && !strings.EqualFold(hash, q.Hash) {
+					if !reInfoHash.MatchString(strings.ToLower(q.Row.Hash)) || hash != "" && !strings.EqualFold(hash, q.Row.Hash) {
 						return KeepLookup{Err: errKeepLookupAnswer}
 					}
-					hash, state, err = q.Hash, ObservedTransfer, nil
+					hash, state, err = q.Row.Hash, q.State, nil
 				case "":
 					if errors.Is(err, errKeepNotQueued) {
 						err = ErrListIncomplete
@@ -149,41 +157,32 @@ func keepLookup(ctx context.Context, p Provider, kind ItemKind, id string) KeepL
 			}
 			break
 		}
-		get.path, get.query = "/torrents/mylist", url.Values{"id": {id}, "bypass_cache": {"true"}}
-		data, derr := p.do(ctx, get)
-		var t tbTorrent
+		t, derr := p.keepTorrent(ctx, id, &reply)
 		if derr != nil {
-			gone, err = keepGone(&reply, derr, http.StatusNotFound, func(b []byte) bool {
-				var env tbEnvelope
-				return json.Unmarshal(b, &env) == nil && env.Error == "ITEM_NOT_FOUND"
-			}), derr
-		} else if json.Unmarshal(data, &t) == nil && keepTBID(t.ID) == id {
-			hash, state, err = t.Hash, classifyKeepRow(t), nil
+			gone, err = keepNoSuchItem(p, &reply, derr), derr
+		} else {
+			hash, state, err = t.Row.Hash, t.State, nil
 		}
 	case *allDebrid:
-		get.path, get.query = "/v4.1/magnet/status", url.Values{"id": {id}}
-		data, derr := p.do(ctx, get)
+		row, derr := p.keepMagnet(ctx, id, &reply)
 		if derr != nil {
-			gone, err = keepGone(&reply, derr, http.StatusOK, func(b []byte) bool {
-				var env adEnvelope
-				return json.Unmarshal(b, &env) == nil && env.Status == "error" && env.Error.Code == "MAGNET_INVALID_ID"
-			}), derr
-		} else if rows, _ := decodeADMagnetList(data, true); len(rows) == 1 && rows[0].ID.String() == id {
-			hash, state, err = rows[0].Hash, classifyKeepRow(rows[0]), nil
+			gone, err = keepNoSuchItem(p, &reply, derr), derr
+		} else {
+			hash, state, err = row.Row.Hash, row.State, nil
 		}
 	case *offcloud:
-		status, statusErr := p.keepStatus(ctx, id)
+		status, statusErr := p.keepStatus(ctx, id, &reply)
 		if statusErr != nil {
-			err = statusErr
+			gone, err = keepNoSuchItem(p, &reply, statusErr), statusErr
 			break
 		}
 		// The hash is in the history only.
 		history, herr := p.do(ctx, apiRequest{method: http.MethodGet, path: "/cloud/history"}, nil)
-		var rows []keepCloudRow
-		if herr != nil || json.Unmarshal(history, &rows) != nil {
-			err = cmp.Or(herr, errKeepLookupAnswer)
+		if herr != nil {
+			err = herr
 			break
 		}
+		rows, _ := keepRows(history, keepCloudNamed) // no row, or none for id, is no answer
 		for _, r := range rows {
 			if r.RequestID != id {
 				continue
@@ -195,11 +194,11 @@ func keepLookup(ctx context.Context, p Provider, kind ItemKind, id string) KeepL
 			hash, state, err = h, classifyKeepRow(keepCloudRow{Status: status}), nil
 		}
 	case *torrin:
-		job, jerr := p.readJob(ctx, id, &reply) // refuses an answer for another id
+		job, jerr := p.keepJob(ctx, id, &reply)
 		if jerr != nil {
-			gone, err = keepGone(&reply, jerr, http.StatusNotFound, func(b []byte) bool { return torrinErrorMessage(b) == "job not found" }), jerr
+			gone, err = keepNoSuchItem(p, &reply, jerr), jerr
 		} else {
-			hash, state, err = job.InfoHash, classifyKeepRow(job), nil
+			hash, state, err = job.Row.InfoHash, job.State, nil
 		}
 	}
 	switch hash = strings.ToLower(hash); {
@@ -209,6 +208,46 @@ func keepLookup(ctx context.Context, p Provider, kind ItemKind, id string) KeepL
 		return KeepLookup{Answer: KeepPresent, Hash: hash, State: state}
 	}
 	return KeepLookup{Err: cmp.Or(err, errKeepLookupAnswer)}
+}
+
+// keepNoSuchItem reports that err, from p's read of an item by id answered
+// with reply, is the provider's own no-such-item answer (keepGone):
+// Real-Debrid 404 {"error":"unknown_ressource","error_code":7} and TorBox
+// 404 ITEM_NOT_FOUND, measured after a delete; AllDebrid's HTTP 200
+// MAGNET_INVALID_ID error (it answers errors with 200), measured on
+// 2026-12-23 for a magnet deleted ten days before and for an id that never
+// was, "This magnet ID does not exist or is invalid"; as documented and not
+// measured, Torrin 404 "job not found"; for Offcloud's status request,
+// 404 {"error":"Transfer not found"}. That one is second-hand: Offcloud does
+// not document it and it is not measured. An add of a magnet Offcloud still
+// holds returns the same item. Debrid-Link has no confirmed item-specific
+// absence response.
+func keepNoSuchItem(p Provider, reply *apiReply, err error) bool {
+	switch p.(type) {
+	case *realDebrid:
+		return keepGone(reply, err, http.StatusNotFound, func(b []byte) bool {
+			var e rdError
+			return json.Unmarshal(b, &e) == nil && e.ErrorCode == 7 && e.Error == "unknown_ressource"
+		})
+	case *torBox:
+		return keepGone(reply, err, http.StatusNotFound, func(b []byte) bool {
+			var env tbEnvelope
+			return json.Unmarshal(b, &env) == nil && env.Error == "ITEM_NOT_FOUND"
+		})
+	case *allDebrid:
+		return keepGone(reply, err, http.StatusOK, func(b []byte) bool {
+			var env adEnvelope
+			return json.Unmarshal(b, &env) == nil && env.Status == "error" && env.Error.Code == "MAGNET_INVALID_ID"
+		})
+	case *offcloud:
+		return keepGone(reply, err, http.StatusNotFound, func(b []byte) bool {
+			var e ocError
+			return json.Unmarshal(b, &e) == nil && e.Error == "Transfer not found"
+		})
+	case *torrin:
+		return keepGone(reply, err, http.StatusNotFound, func(b []byte) bool { return torrinErrorMessage(b) == "job not found" })
+	}
+	return false
 }
 
 // keepGone is the one rule for a gone answer, on every provider: the

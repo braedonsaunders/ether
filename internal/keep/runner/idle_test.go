@@ -131,7 +131,8 @@ type harness struct {
 	timer   chan time.Time
 	armed   *sleep
 	step    func(context.Context, keep.Job) Result
-	rec     *Reconcile // the runner's reconciliation, when set
+	off     atomic.Bool // Keep is switched off
+	rec     *Reconcile  // the runner's reconciliation, when set
 	visits  map[int64]int
 	onIdle  func()
 	onRead  func(n int)   // called with the count after each named call
@@ -355,7 +356,7 @@ func (h *harness) start() {
 	if h.cl != nil {
 		c = h.cl
 	}
-	r := Runner{Store: h.s, Cluster: c, Reconcile: h.rec, NewPass: func(*keep.Store) Step {
+	r := Runner{Store: h.s, Cluster: c, Enabled: func() bool { return !h.off.Load() }, Reconcile: h.rec, NewPass: func(*keep.Store) Step {
 		return stepFunc(func(ctx context.Context, j keep.Job) Result {
 			h.mu.Lock()
 			h.visits[j.ID]++
@@ -831,6 +832,7 @@ func leadershipChange(t *testing.T) {
 	<-started
 	h.c.set(false)
 	<-stopped
+	synctest.Wait() // the term's loop has ended too
 	if got := must(h.view.Job(ctx, running.ID)); got.Status != keep.JobRunning || got.OwnerNode != "a" {
 		t.Fatal("lost leadership but the lease changed", got)
 	}
@@ -1625,7 +1627,7 @@ func TestIdleOverVirtualHours(t *testing.T) {
 		h.job(1, keep.Job{Status: keep.JobDone})
 		h.job(2, keep.Job{Status: keep.JobParked, WaitUntil: keep.Passive, Park: keep.ParkEvidence, Reason: keep.ReasonUnverified})
 		var ran, armed, sleeps atomic.Int32
-		r := Runner{Store: h.s, Cluster: h.c, NewPass: func(*keep.Store) Step {
+		r := Runner{Store: h.s, Cluster: h.c, Enabled: func() bool { return true }, NewPass: func(*keep.Store) Step {
 			return stepFunc(func(context.Context, keep.Job) Result { ran.Add(1); return Result{Verdict: Matched} })
 		}, seams: &seams{arm: func(_ time.Time, wait time.Duration) (<-chan time.Time, func() bool) {
 			armed.Add(1)

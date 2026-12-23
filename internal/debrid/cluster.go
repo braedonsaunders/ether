@@ -993,7 +993,7 @@ func guardClaim(ctx context.Context, g *keepGuard) error {
 func settleDeleted(ctx context.Context) {
 	if o, _ := ctx.Value(hashOwnerKey{}).(*hashOwner); o != nil {
 		o.p.mu.Lock()
-		if at, ok := o.p.keepSends[o.hash]; ok && o.sent && at.Equal(o.sentAt) {
+		if sent, ok := o.p.keepSends[o.hash]; ok && o.sent && sent.at.Equal(o.sentAt) {
 			delete(o.p.keepSends, o.hash)
 		}
 		o.p.mu.Unlock()

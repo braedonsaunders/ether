@@ -195,11 +195,12 @@ type keepTicket struct {
 	denied          error        // why the boundary refused a mutation (the first cause)
 
 	// The receipt (keep_receipt.go), under mu.
-	sent   bool            // an add request left, in whatever lane
-	adds   []*claimAttempt // the claim attempts of the add requests that left, in order
-	mark   int             // adds before the attempt under way
-	noItem bool            // the provider answered the add and made nothing
-	result keepResult      // the last acquisition attempt's result
+	sent                       bool            // an add request left, in whatever lane
+	adds                       []*claimAttempt // the claim attempts of the add requests that left, in order
+	mark                       int             // adds before the attempt under way
+	noItem                     bool            // the provider answered the add and made nothing
+	result                     keepResult      // the last acquisition attempt's result
+	stoppedItem, selectionStop string          // before a selection succeeded
 }
 
 // errKeepPlayWaiting is a Keep add held back at its last check because a
@@ -531,6 +532,13 @@ func keepWaitError(kind string, until time.Time) error {
 }
 
 var errKeepRefusalWait = fmt.Errorf("debrid: Keep waits after refused adds: %w", core.ErrWaitingForSlot)
+
+// KeepAccountWait distinguishes an account that is full or refusing adds
+// from ordinary pacing, local contention and individual release marks.
+func KeepAccountWait(err error) bool {
+	return errors.Is(err, core.ErrDownloadLimit) || errors.Is(err, core.ErrDownloadPaused) ||
+		errors.Is(err, errKeepRefusalWait) || errors.Is(err, errRDAddPaused)
+}
 
 // errKeepRDDeclined is Real-Debrid's add decline (451 or code 35) of a
 // Keep add. It is a refusal of the add, not evidence about the torrent.

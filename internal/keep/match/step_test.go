@@ -61,6 +61,8 @@ func TestFileFit(t *testing.T) {
 		{"two versions", episode, []debrid.KeepFile{file("A/" + member), file("B/" + member)}, ""},
 		{"single season", episode, []debrid.KeepFile{file("Signal.E02.mkv")}, "Signal.E02.mkv"},
 		{"duplicate", episode, []debrid.KeepFile{file(member), file(member)}, ""},
+		{"unknown size", episode, []debrid.KeepFile{{Path: member, Selected: true}}, ""},
+		{"unknown size beside it", episode, []debrid.KeepFile{{Path: "Signal.S01E01.mkv", Selected: true}, file(member)}, member},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			release := core.Release{}
@@ -142,7 +144,7 @@ func TestOverlap(t *testing.T) {
 			}}}
 	}
 	c := cluster.NewSolo(cluster.Local{Roles: config.NodeRoles{config.RoleServer}, Identity: cluster.Identity{NodeID: "node"}}, nil)
-	runner.Runner{Store: s.Store, Cluster: c, NewPass: s.LeaderPass}.Run(ctx)
+	runner.Runner{Store: s.Store, Cluster: c, Enabled: func() bool { return true }, NewPass: s.LeaderPass}.Run(ctx)
 	ctx = t.Context()
 	if searches != 1 || lists != 1 || reads != 2 {
 		t.Fatal(searches, lists, reads)

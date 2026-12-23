@@ -37,6 +37,12 @@ func TestExecuteProviders(t *testing.T) {
 		cases := []string{"disabled"}
 		if on {
 			cases = append(cases, "ready", "pending", "refused", "failed")
+			if kind == config.DebridRealDebrid {
+				cases = append(cases, "selection-denied", "permission", "link-denied")
+			}
+			if kind != config.DebridOffcloud {
+				cases = append(cases, "account-full")
+			}
 		}
 		for _, state := range cases {
 			t.Run(kind+"/"+state, func(t *testing.T) {
@@ -57,7 +63,7 @@ func TestExecuteProviders(t *testing.T) {
 				s.Inventories, s.Add = svc.KeepInventories, svc.AcquireForKeep
 				r := s.NewPass().Run(ctx, j)
 				if state == "disabled" {
-					if adds != 0 || r.Settle != nil || r.Verdict != runner.AwaitingAdd {
+					if adds != 0 || r.Settle != nil || r.Verdict != runner.AddsOff {
 						t.Fatal(adds, r)
 					}
 					return
@@ -67,7 +73,23 @@ func TestExecuteProviders(t *testing.T) {
 				if adds != 1 || got.Adds != 1 {
 					t.Fatal(adds, got, r.Settle, r.Err)
 				}
-				if state == "pending" {
+				if state == "selection-denied" || state == "permission" {
+					reason := "no selectable file"
+					if state == "permission" {
+						reason = "permission denied"
+					}
+					if len(rows) != 1 || rows[0].ItemID != "77" || rows[0].SelectCount != 1 || terminal(got)[rankedRows(1)[0].ID] || got.SelectionStop != reason || got.Outcome != keep.JobSelectionStopped || got.Park != keep.ParkEvidence {
+						t.Fatal(got, r.Settle, r.Err, rows)
+					}
+				} else if state == "link-denied" {
+					if got.SelectionStop != "" || len(rows) != 0 || !terminal(got)[rankedRows(1)[0].ID] {
+						t.Fatal(got, r.Err, rows)
+					}
+				} else if state == "account-full" {
+					if terminal(got)[rankedRows(1)[0].ID] || got.Attempts[0].Outcome != "account-full" || !got.WaitUntil.After(executionTime) || len(rows) != 0 {
+						t.Fatal(got, r.Err, rows)
+					}
+				} else if state == "pending" {
 					if len(rows) != 1 || got.Outcome != keep.JobDownloading || kind == config.DebridTorBox && (rows[0].ItemID != "" || rows[0].QueueID != "555") {
 						t.Fatal(got, rows)
 					}
@@ -85,6 +107,46 @@ func TestExecuteProviders(t *testing.T) {
 					}
 				} else if len(rows) != 0 || got.Attempts[0].Outcome != state {
 					t.Fatal(got, rows)
+				}
+			})
+		}
+	}
+}
+
+// A row in a state Ether does not know leaves its own hash undecided, on every
+// provider with a listing: the title of that release waits, and any other
+// title is decided as on an account without the row.
+func TestUnknownStateIsAboutItsOwnHash(t *testing.T) {
+	const other = "ffffffffffffffffffffffffffffffffffffffff"
+	list := map[string]string{
+		config.DebridRealDebrid: `[{"id":"77","hash":"%s","status":"new_state"}]`,
+		config.DebridAllDebrid:  `{"status":"success","data":{"magnets":[{"id":77,"hash":"%s","statusCode":"new"}]}}`,
+		config.DebridTorBox:     `{"success":true,"data":[{"id":77,"hash":"%s","download_state":"new_state"}]}`,
+		config.DebridDebridLink: `{"success":true,"value":[{"id":"77","hashString":"%s","status":-1}]}`,
+		config.DebridOffcloud:   `[{"requestId":"77","originalLink":"magnet:?xt=urn:btih:%s","status":"new_state"}]`,
+		config.DebridTorrin:     `[{"id":"77","info_hash":"%s","status":"new_state"}]`,
+	}
+	listPath := map[string]string{config.DebridRealDebrid: "/torrents", config.DebridAllDebrid: "/v4.1/magnet/status", config.DebridTorBox: "/torrents/mylist",
+		config.DebridDebridLink: "/seedbox/list", config.DebridOffcloud: "/cloud/history", config.DebridTorrin: "/api/jobs"}
+	for kind, body := range list {
+		for _, tc := range []struct {
+			name, hash string
+			want       runner.Verdict
+		}{{"its own title", fixtureHash, runner.AccountUnreadable}, {"another title", other, runner.AwaitingAdd}} {
+			t.Run(kind+"/"+tc.name, func(t *testing.T) {
+				s, j := fixture(t)
+				rest := scriptedProvider(t, s, j, kind, "", new(int))
+				svc := debrid.NewService(config.Debrid{Providers: []config.DebridProvider{{ID: "one", Kind: kind, Enabled: true, APIKey: "test-key-123"}}},
+					debrid.Options{ProviderOptions: debrid.ProviderOptions{BaseURL: "https://provider.invalid", HTTPClient: &http.Client{Transport: providerTransport(func(r *http.Request) (*http.Response, error) {
+						if r.URL.Path != listPath[kind] {
+							return rest(r)
+						}
+						return &http.Response{StatusCode: 200, Header: http.Header{"X-Total-Count": {"1"}}, Body: io.NopCloser(strings.NewReader(fmt.Sprintf(body, tc.hash))), Request: r}, nil
+					})}}})
+				t.Cleanup(svc.Close)
+				s.Inventories = svc.KeepInventories
+				if r := s.NewPass().Run(t.Context(), j); r.Verdict != tc.want || r.Publish != nil {
+					t.Fatal(r.Verdict, r.Err, r.Attempts)
 				}
 			})
 		}
@@ -126,16 +188,25 @@ func scriptedProvider(t *testing.T, s Sources, j keep.Job, kind, state string, a
 			switch kind {
 			case config.DebridRealDebrid:
 				code, body = 201, `{"id":"77"}`
+				if state == "account-full" {
+					code, body = 403, `{"error":"too_many_active_downloads","error_code":21}`
+				}
 				if state == "refused" {
 					code, body = 451, `{"error":"infringing_file","error_code":35}`
 				}
 			case config.DebridAllDebrid:
 				body = `{"status":"success","data":{"magnets":[{"id":77,"ready":false}]}}`
+				if state == "account-full" {
+					body = `{"status":"error","error":{"code":"MAGNET_TOO_MANY","message":"full"}}`
+				}
 				if state == "refused" {
 					body = `{"status":"error","error":{"code":"MAGNET_INFRINGING_FILE","message":"blocked"}}`
 				}
 			case config.DebridTorBox:
 				body = `{"success":true,"data":{"torrent_id":77}}`
+				if state == "account-full" {
+					body = `{"success":false,"error":"ACTIVE_LIMIT","detail":"full"}`
+				}
 				if state == "pending" {
 					body = fmt.Sprintf(`{"success":true,"data":{"queued_id":555,"hash":"%s"}}`, hash)
 				}
@@ -148,9 +219,21 @@ func scriptedProvider(t *testing.T, s Sources, j keep.Job, kind, state string, a
 					body = `{"error":"blocked (dmca)"}`
 				}
 			}
+		case "/torrents/selectFiles/77":
+			code, body = 451, `{"error":"infringing_file","error_code":35}`
+			if state == "permission" {
+				code, body = 403, `{"error":"permission_denied","error_code":9}`
+			}
+		case "/unrestrict/link":
+			if state == "link-denied" {
+				code, body = 451, `{"error":"infringing_file","error_code":35}`
+			}
 		case "/torrents/info/77":
 			status := "downloading"
-			if state == "ready" {
+			if state == "selection-denied" || state == "permission" {
+				status = "waiting_files_selection"
+			}
+			if state == "ready" || state == "link-denied" {
 				status = "downloaded"
 			}
 			if state == "failed" {
@@ -170,7 +253,7 @@ func scriptedProvider(t *testing.T, s Sources, j keep.Job, kind, state string, a
 			}
 		case "/torrents/mylist":
 			if r.URL.Query().Get("id") != "" {
-				body = fmt.Sprintf(`{"success":true,"data":{"id":77,"hash":"%s","download_present":true,"files":[]}}`, hash)
+				body = fmt.Sprintf(`{"success":true,"data":{"id":77,"hash":"%s","download_state":"failed (no seeds)","files":null}}`, hash)
 				if state == "ready" {
 					body = fmt.Sprintf(`{"success":true,"data":{"id":77,"hash":"%s","download_present":true,"download_finished":true,"download_state":"completed","files":[{"id":1,"name":"Signal.S01E02.mkv","size":1000000000}]}}`, hash)
 				}

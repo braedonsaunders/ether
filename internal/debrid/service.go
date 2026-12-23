@@ -2731,8 +2731,19 @@ func (s *Service) acquireOn(ctx context.Context, e *entry, base Payload, choose 
 			return Payload{}, core.ErrNotCached
 		}
 	}
+	var search keepAddSearch
+	remembers := torrentID != "" // an item Ether remembers, not read yet
 	if torrentID == "" && !remembered.needsReconciliation() {
-		if fast, ok := e.p.(knownTorrentFinder); ok {
+		if keepSent(ctx) && keepFinds(e.p) {
+			if torrentID = keepHint(e.p, hash); torrentID != "" {
+				remembers = true
+			} else if id, err := search.find(ctx, e.p, hash, "", s.now()); err != nil {
+				observe(err)
+				return Payload{}, err
+			} else {
+				torrentID = id
+			}
+		} else if fast, ok := e.p.(knownTorrentFinder); ok {
 			// Atomic cached-only providers need no account listing before
 			// foreground creation. Background discovery reads only local
 			// hints or a fresh snapshot, warming a cold list alongside A.
@@ -2803,6 +2814,11 @@ func (s *Service) acquireOn(ctx context.Context, e *entry, base Payload, choose 
 		if err := guardProviderFiles(account.APIKey, files); err != nil {
 			return File{}, err
 		}
+		if keepSent(ctx) && (len(files) == 0 || slices.ContainsFunc(files, func(f File) bool { return f.Path == "" })) {
+			// A finished item has files, and each a name: what is missing
+			// could be the wanted one, so the add stays open.
+			return File{}, ErrListIncomplete
+		}
 		return choose(files)
 	}
 	cachedOnly := !download
@@ -2813,7 +2829,7 @@ func (s *Service) acquireOn(ctx context.Context, e *entry, base Payload, choose 
 	s.mediaPausedMu.RLock()
 	mediaEngine := s.mediaEngine
 	s.mediaPausedMu.RUnlock()
-	req := AcquireRequest{mediaEngine: mediaEngine, mediaAccount: e.config().ID, provider: e.p, InfoHash: hash, Magnet: base.Magnet, torrentData: base.torrentData, TorrentID: torrentID, Choose: timedChoose, CachedOnly: cachedOnly,
+	req := AcquireRequest{mediaEngine: mediaEngine, mediaAccount: e.config().ID, provider: e.p, InfoHash: hash, Magnet: base.Magnet, torrentData: base.torrentData, TorrentID: torrentID, search: search, Choose: timedChoose, CachedOnly: cachedOnly,
 		RemoveUncached: cfg.RemoveUncached, Private: base.Private, AllowCompressedZip: base.Target != nil && base.Target.AllowNonVideo, MayRemove: s.mayRemove(e.config().ID)}
 	track := !download && !core.KeepWork(ctx) && (!yieldsToPlay(ctx) || forPlaybackTrial(ctx))
 	if trial, _ := ctx.Value(playTrialsKey{}).(*PlayTrials); track && trial != nil && trial.protect != nil {
@@ -2876,7 +2892,7 @@ func (s *Service) acquireOn(ctx context.Context, e *entry, base Payload, choose 
 			return Payload{}, err
 		}
 		defer release()
-		torrentID = id
+		torrentID, remembers = id, id != ""
 		req.TorrentID = id
 	} else if !linkOnly && !cacheOnlyBackground {
 		release, err := s.claimReuse(ctx, e, hash)
@@ -2950,6 +2966,7 @@ func (s *Service) acquireOn(ctx context.Context, e *entry, base Payload, choose 
 			provider := acquireProvider
 			acquireProvider = func(ctx context.Context, r AcquireRequest) (*Acquired, error) {
 				acq, err := provider(ctx, r)
+				err = keepGoneProved(err)
 				keepNoteAnswer(ctx, err)
 				return acq, err
 			}
@@ -3015,6 +3032,12 @@ func (s *Service) acquireOn(ctx context.Context, e *entry, base Payload, choose 
 	_, isQueuedPending := pendingQueue(err)
 	readd := !linkOnly && err != nil && !skipReadd && torrentID != "" && pendingTorrent(err) == "" && !isQueuedPending &&
 		(errors.Is(err, ErrGone) || e.api == nil && errors.Is(err, core.ErrNotCached)) && !refusal(err)
+	if keepSent(ctx) && keepFinds(e.p) {
+		// Only a remembered item is given up, on the provider's own word that
+		// it is gone or has failed; one the account just listed is not.
+		// A refusal of the release holds for a new item as well.
+		readd = !skipReadd && remembers && !refusal(err) && (errors.Is(err, errKeepItemGone) || errors.Is(err, errKeepItemFailed))
+	}
 	if readd && !addAllowed(ctx, lane.SiteAcquireReadd, e.laneClass()) {
 		readd = false
 		if keepSent(ctx) {
@@ -3028,10 +3051,15 @@ func (s *Service) acquireOn(ctx context.Context, e *entry, base Payload, choose 
 		req.TorrentID = ""
 		req.privateChecked = false
 		req.claims.setSite("readd")
-		id, release, cerr := s.reclaimOrFind(ctx, e, hash, torrentID, err)
+		reclaim := func() (string, func(), error) { return s.reclaimOrFind(ctx, e, hash, torrentID, err) }
+		if keepSent(ctx) && keepFinds(e.p) {
+			reclaim = func() (string, func(), error) { return s.keepReclaim(ctx, e, hash, torrentID, &search) }
+		}
+		id, release, cerr := reclaim()
 		if cerr == nil {
 			defer release()
 			req.TorrentID = id
+			req.search = search
 			s.takeUp(e.accountFP(), id)
 			acq, err = acquire()
 		} else {
@@ -3110,6 +3138,7 @@ func (s *Service) acquireOn(ctx context.Context, e *entry, base Payload, choose 
 		dl = *acq.direct
 	} else {
 		dl, err = e.link(ctx, p.handle())
+		err = keepLinked(ctx, err)
 	}
 	linkDuration = time.Since(linkWallStarted)
 	keepNoteAnswer(ctx, err)
@@ -3139,6 +3168,9 @@ func (s *Service) acquireOn(ctx context.Context, e *entry, base Payload, choose 
 	s.attestProviderLink(e.p, &p)
 	if dl.Size > 0 && p.Size <= 0 {
 		p.Size = dl.Size
+	}
+	if p.Size <= 0 && keepSent(ctx) {
+		return Payload{}, fmt.Errorf("debrid: %s reported no size for the file: %w", displayName(e.config()), ErrListIncomplete)
 	}
 	if p.Size <= 0 {
 		return Payload{}, fmt.Errorf("debrid: %s reported no size for %s: %w", displayName(e.config()), p.Name(), errNoVideo)

@@ -565,8 +565,12 @@ const earliestDispatchSQL = `SELECT d.read_at FROM keep_dispatches d WHERE NOT E
 // before the database time; zero for none. A stored time that does not
 // convert is read as the due walk reads it (dueOf): never an error.
 func (s *Store) EarliestDispatchRead(ctx context.Context) (time.Time, error) {
+	return s.earliestRead(ctx, earliestDispatchSQL)
+}
+
+func (s *Store) earliestRead(ctx context.Context, query string) (time.Time, error) {
 	var raw any
-	err := s.db.QueryRowContext(ctx, earliestDispatchSQL).Scan(&raw)
+	err := s.db.QueryRowContext(ctx, query).Scan(&raw)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return time.Time{}, err
 	}
@@ -574,6 +578,26 @@ func (s *Store) EarliestDispatchRead(ctx context.Context) (time.Time, error) {
 		return fromMS(at), nil
 	}
 	return time.Time{}, nil
+}
+
+// waitsForJob is the condition of an open add whose item is known to be on the
+// account while an active job has it: only that job finishes it. One whose job
+// is gone or ended (Unkeep) is closed by its next reading.
+const waitsForJob = `d.state<>'authorized' AND EXISTS(SELECT 1 FROM keep_jobs j WHERE j.id=d.job_id AND j.status IN ('queued','running','waiting'))`
+
+var earliestUnansweredSQL = strings.Replace(earliestDispatchSQL, ` ORDER BY`, ` AND NOT (`+waitsForJob+`) ORDER BY`, 1)
+
+// WaitsForJob reports whether only its job can finish the open add d
+// (waitsForJob): a leader that starts no job has nothing to read for it.
+func (s *Store) WaitsForJob(ctx context.Context, d Dispatch) (waits bool, err error) {
+	err = s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM keep_dispatches d WHERE d.dispatch_id=? AND `+waitsForJob+`)`, d.ID).Scan(&waits)
+	return waits, err
+}
+
+// EarliestUnansweredRead is EarliestDispatchRead without the adds that wait
+// for their job.
+func (s *Store) EarliestUnansweredRead(ctx context.Context) (time.Time, error) {
+	return s.earliestRead(ctx, earliestUnansweredSQL)
 }
 
 // titleDispatchesSQL reads the open adds of every job of a title by the

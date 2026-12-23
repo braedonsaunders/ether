@@ -240,6 +240,8 @@ type AcquireRequest struct {
 	// claims records each add this request sends (claims.go); nil records
 	// nothing.
 	claims *claimScope
+	// search is what a Keep add read of the account before it.
+	search keepAddSearch
 }
 
 // mayRemove reports whether a torrent added by this request may be removed.
@@ -449,15 +451,20 @@ func kindLabel(kind string) (string, bool) {
 // ---------------------------------------------------------------------------
 // HTTP plumbing shared by providers.
 
+// maxAPIResponse is how much of an answer is read when its request sets no
+// limit of its own.
+const maxAPIResponse = 32 << 20
+
 var errAPIResponseTooLarge = errors.New("debrid: provider response exceeded its byte budget")
 
 // apiRequest is one provider API call.
 type apiRequest struct {
 	slot             admission
 	dispatched       *bool
-	wroteRequest     func()             // optional observation of a successful request write
-	maxResponseBytes int64              // optional endpoint-specific response limit
-	classify429      func([]byte) error // optional account quota errors that share HTTP 429 with API throttling
+	wroteRequest     func()                 // optional observation of a successful request write
+	maxResponseBytes int64                  // optional endpoint-specific response limit
+	classify429      func([]byte) error     // optional account quota errors that share HTTP 429 with API throttling
+	statesEmpty      func(http.Header) bool // optional: the headers of a 204 state an empty list
 	retryDelay       *time.Duration
 	reply            *apiReply // when set, receives the response status, headers and body
 	pace             *accountPacer
@@ -470,6 +477,7 @@ type apiRequest struct {
 	body             io.Reader  // raw body (with contentType)
 	ctype            string
 	hash             string // the add's info hash, for Real-Debrid decline tracking
+	strict           bool   // the answer is read by one of Keep's readers (keepReading)
 }
 
 // writeTorrentFile attaches the original metainfo using a fixed filename.
@@ -926,6 +934,7 @@ func call(ctx context.Context, hc *http.Client, base string, r apiRequest, auth 
 	if err := lastCheck(ctx, r, class); err != nil {
 		return 0, nil, err
 	}
+	keepReading(ctx, r, class)
 	client := *hc
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	resource := "debrid"
@@ -955,15 +964,27 @@ func call(ctx context.Context, hc *http.Client, base string, r apiRequest, auth 
 	if r.retryDelay != nil {
 		*r.retryDelay = delay
 	}
-	if resp.StatusCode == http.StatusTooManyRequests && r.classify429 != nil {
-		if body, err := io.ReadAll(io.LimitReader(resp.Body, 4096)); err == nil {
-			if quota := r.classify429(body); quota != nil {
-				return resp.StatusCode, nil, quota
-			}
+	// Keep readings need a whole JSON body on every status, including a
+	// provider's definitive answer that an item is gone.
+	whole := keepWholeOf(ctx)
+	readBody := func(limit int64) ([]byte, error) {
+		data, err := io.ReadAll(io.LimitReader(resp.Body, limit))
+		stated := resp.StatusCode == http.StatusNoContent && r.statesEmpty != nil && r.statesEmpty(resp.Header)
+		if whole != nil && !stated {
+			whole.grade(resp.StatusCode, data, err != nil || int64(len(data)) == limit)
 		}
+		return data, err
 	}
 	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable && delay > 0 &&
 		(pace == nil || pace.kind != config.DebridDebridge) {
+		classify := resp.StatusCode == http.StatusTooManyRequests && r.classify429 != nil
+		if classify || whole != nil {
+			if body, err := readBody(4096); err == nil && classify {
+				if quota := r.classify429(body); quota != nil {
+					return resp.StatusCode, nil, quota
+				}
+			}
+		}
 		limited := &rateLimitError{retryAfter: delay}
 		if pace != nil {
 			pace.noteLimit(true)
@@ -979,11 +1000,14 @@ func call(ctx context.Context, hc *http.Client, base string, r apiRequest, auth 
 	if r.reply != nil {
 		*r.reply = apiReply{status: resp.StatusCode, header: resp.Header}
 	}
-	limit := int64(32 << 20)
+	limit := int64(maxAPIResponse)
+	keep := keepSent(ctx) || whole != nil // Keep takes no answer that was cut
 	if r.maxResponseBytes > 0 {
 		limit = r.maxResponseBytes + 1
+	} else if keep {
+		limit++
 	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, limit))
+	data, err := readBody(limit)
 	if err != nil {
 		return resp.StatusCode, nil, fmt.Errorf("%w: %w", ErrTransport, sanitize(err))
 	}
@@ -992,6 +1016,16 @@ func call(ctx context.Context, hc *http.Client, base string, r apiRequest, auth 
 	}
 	if r.reply != nil {
 		r.reply.size, r.reply.body = int64(len(data)), data
+	}
+	cut := keep && r.maxResponseBytes == 0 && int64(len(data)) == limit
+	if cut || resp.StatusCode == http.StatusPartialContent && keepUnread(ctx, r, class) {
+		if r.reply != nil {
+			r.reply.body = nil // proves nothing
+		}
+		if claimed {
+			return resp.StatusCode, nil, fmt.Errorf("debrid: the add's answer came in part: %w", ErrTransport)
+		}
+		return resp.StatusCode, nil, fmt.Errorf("debrid: the answer came in part: %w", ErrListIncomplete)
 	}
 	return resp.StatusCode, data, nil
 }

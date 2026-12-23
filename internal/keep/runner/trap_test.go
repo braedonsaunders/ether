@@ -176,7 +176,7 @@ func reconcileTransport(t *testing.T, partial bool) {
 	mu.Unlock()
 
 	src := match.ReconcileSources{Configured: svc.KeepAccountConfigured, Observe: svc.ObserveKeepAccounts, Lookup: svc.LookupKeepItem, Claim: svc.ReadKeepClaim, Clock: st.DatabaseTime}
-	r := runner.Runner{Store: st, NewPass: func(*keep.Store) runner.Step { return idleStep{} },
+	r := runner.Runner{Store: st, Enabled: func() bool { return true }, NewPass: func(*keep.Store) runner.Step { return idleStep{} },
 		Reconcile: &runner.Reconcile{Removals: svc.RecoverKeepRemovals, Evidence: src.Pass}}
 	if partial {
 		_, err = db.ExecContext(ctx, `CREATE TRIGGER refuse_lookup BEFORE UPDATE OF remove_lookup_at ON debrid_claims BEGIN SELECT RAISE(ABORT, 'refused'); END`)

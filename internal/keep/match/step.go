@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"hash"
 	"math/rand/v2"
 	"slices"
@@ -270,7 +271,7 @@ func (p *pass) Run(ctx context.Context, j keep.Job) (out runner.Result) {
 		// Bridge the gap between verification and the durable binding. A cached
 		// decision can outlive its first binding, for example after Unkeep.
 		r.Release = vault.Hold(p.Vault, d.hold.VaultKey)
-		if !p.verified(ctx, d) {
+		if !p.verified(ctx, &d) {
 			r.Release()
 			delete(p.results, key)
 			resume := d.result.ResumeRelease
@@ -300,10 +301,13 @@ func (p *pass) Run(ctx context.Context, j keep.Job) (out runner.Result) {
 	return r
 }
 
-func (p *pass) verified(ctx context.Context, d decision) bool {
+func (p *pass) verified(ctx context.Context, d *decision) bool {
 	key := vault.Key(d.hold.VaultKey)
+	if d.hold.Protocol == core.ProtocolTorrent {
+		return d.binding.VerifyTorrent(ctx, p.Vault, key) && p.privacyHolds(ctx, *d)
+	}
 	rec, err := p.Vault.Get(ctx, key)
-	return err == nil && rec != nil && rec.Key == key && (d.hold.Protocol != core.ProtocolTorrent || covers(rec, key, d.binding) && p.privacyHolds(ctx, d))
+	return err == nil && rec != nil && rec.Key == key
 }
 
 func (d decision) publicationCheck(accounts []debrid.KeepInventory) func() error {
@@ -600,7 +604,7 @@ func (b *probes) candidate(r core.Release, accounts []debrid.KeepInventory) {
 	if r.Protocol == core.ProtocolTorrent {
 		for _, a := range accounts {
 			_ = enc.Encode([]string{a.ProviderID, a.Fingerprint})
-			_ = enc.Encode(a.Err != nil)
+			_ = enc.Encode(a.Err != nil || a.Uncertain[hash])
 			_ = enc.Encode(a.Items[hash])
 		}
 	}
@@ -677,6 +681,8 @@ func (p *pass) torrent(ctx context.Context, t *core.Title, r core.Release, b *pr
 	for _, a := range p.accounts {
 		if a.Err != nil {
 			issue = errors.Join(issue, a.Err)
+		} else if a.Uncertain[hash] {
+			issue = errors.Join(issue, fmt.Errorf("keep: an account shows this release in an unknown state: %w", debrid.ErrListIncomplete))
 		}
 		if a.Fingerprint == "" || a.ProviderID == "" {
 			if issue == nil {

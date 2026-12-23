@@ -24,6 +24,8 @@ const (
 	Downloading
 	Unreleased
 	AwaitingAdd
+	NoRelease
+	AddsOff
 	AccountUnreadable
 	Picked
 	Unverified
@@ -57,17 +59,23 @@ func IsPermanent(err error) bool {
 // Result carries only new verdicts. ResumeRelease is opaque to the runner.
 // Publish receives the latest leased revision after any renewals.
 type Result struct {
-	Verdict       Verdict
-	Attempts      []keep.Attempt
-	ResumeRelease string
-	ReleaseDate   time.Time
-	Err           error
-	Publish       Publication
+	Verdict        Verdict
+	Attempts       []keep.Attempt
+	ResumeRelease  string
+	ReleaseDate    time.Time
+	WaitProviderID string
+	WaitAccountFP  string
+	SelectionStop  string
+	Err            error
+	Publish        Publication
 	// Coverage lists, sorted and comma-joined, the Keep refusals the
 	// search met (core.KeepCoverage kinds). A verdict records it.
 	Coverage string
 	// Release drops temporary local resources after commit, rollback or cancellation.
 	Release func()
+	// Found names the eligible release execution selected whose add did
+	// not put it on an account. Settlement records it unless spent.
+	Found string
 	// Settle settles the step's open dispatch, in place of Publish: the
 	// runner applies it and the job's continuation (Continuation) in one
 	// transaction, keep.SettleDispatch, under the job's latest lease.
@@ -117,13 +125,15 @@ func transition(j keep.Job, e event) (keep.Job, bool) {
 		return j, false
 	} else if !e.current || e.action == cancel {
 		j.Status = keep.JobCancelled
+		j.SetAccountWait("", "", e.now, time.Time{})
+		j.SetSelectionStop("")
 	} else {
 		switch e.action {
 		case claim:
 			if running || e.node == "" || j.RetryAt.After(e.now) || j.Status == keep.JobParked && j.WaitUntil.After(e.now) {
 				return j, false
 			}
-			j.Status, j.OwnerNode = keep.JobRunning, e.node
+			j.Status, j.OwnerNode, j.Found = keep.JobRunning, e.node, false
 			j.LeaseUntil = e.now.Add(lease)
 			return j, true
 		case renew:
@@ -143,7 +153,7 @@ func transition(j keep.Job, e event) (keep.Job, bool) {
 // (the step's result; empty for reconciliation) with the verdict the
 // settlement implies. A bind ends the job; a row still open keeps it
 // waiting until exactly the row's next reading; a closed row lets it go on
-// at once (the charge is its progress); a release keeps r's verdict. The
+// at once unless the account is full; a release keeps r's verdict. The
 // owner's inline settlement and reconciliation both use it. SettleDispatch
 // preserves selection waits and makes the job due for adoption or a
 // newly actionable selection after reconciliation.
@@ -161,6 +171,13 @@ func Continuation(r Result) func(keep.Job, keep.Settled, time.Time) (keep.Job, e
 		case keep.DispatchFollow, keep.DispatchResume:
 			r.Verdict = Downloading
 		case keep.DispatchWait, keep.DispatchClose:
+			if a == keep.DispatchClose && r.Settle != nil && r.Settle.AccountFull {
+				// The attempt was charged. Leave this release eligible.
+				if j.Adds >= keep.MaxAdds {
+					r.Verdict = Exhausted
+				}
+				break
+			}
 			r.Verdict, r.Err = Retry, nil
 			if a == keep.DispatchWait && s.Unreadable {
 				r.Verdict = AccountUnreadable
@@ -216,6 +233,7 @@ func resolve(j keep.Job, e event) keep.Job {
 			j.Attempts = append(j.Attempts, a)
 		}
 	}
+	j.Found = r.Found != "" && !keep.Spent(j.Attempts, r.Found)
 	picked := j.Reason == keep.ReasonPicked
 	if picked && r.ResumeRelease != "" && samePick(j.ResumeRelease, r.ResumeRelease) {
 		j.ResumeRelease = r.ResumeRelease
@@ -224,7 +242,7 @@ func resolve(j keep.Job, e event) keep.Job {
 		// A definitive search supersedes the previous automatic choice.
 		// A transient wait can resume where the last search stopped.
 		switch {
-		case r.Verdict == Unreleased:
+		case r.Verdict == Unreleased || r.Verdict == NoRelease:
 			j.ResumeRelease = ""
 		case r.Verdict == AwaitingAdd || r.ResumeRelease != "":
 			j.ResumeRelease = r.ResumeRelease
@@ -237,7 +255,7 @@ func resolve(j keep.Job, e event) keep.Job {
 	since := j.WaitingSince
 	j.WaitingSince = time.Time{}
 	switch r.Verdict {
-	case Matched, Unreleased, Unverified, AwaitingAdd, Picked, Downloading, Exhausted:
+	case Matched, Unreleased, Unverified, AwaitingAdd, NoRelease, AddsOff, Picked, Downloading, Exhausted:
 		// A verdict states what its search covered; a retry keeps the last.
 		j.Coverage = r.Coverage
 	}
@@ -262,6 +280,12 @@ func resolve(j keep.Job, e event) keep.Job {
 		} else {
 			j.WaitUntil = e.now.Add(24 * time.Hour)
 		}
+	case NoRelease, AddsOff:
+		j.Outcome = keep.JobNoRelease
+		if r.Verdict == AddsOff {
+			j.Outcome = keep.JobAddsOff
+		}
+		j.WaitUntil = e.now.Add(6 * time.Hour)
 	case AwaitingAdd, Picked:
 		j.Reason = keep.ReasonAwaitingAdd
 		if r.Verdict == Picked {
@@ -280,7 +304,7 @@ func resolve(j keep.Job, e event) keep.Job {
 	default:
 		if r.Verdict == AccountUnreadable {
 			j.Reason = keep.ReasonAccountUnreadable
-		} else if errors.Is(r.Err, core.ErrWaitingForSlot) {
+		} else if r.WaitAccountFP == "" && errors.Is(r.Err, core.ErrWaitingForSlot) {
 			j.Reason = keep.ReasonWaitingForSlot
 		}
 		if since.IsZero() || !picked && prior != j.Reason {
@@ -299,6 +323,13 @@ func resolve(j keep.Job, e event) keep.Job {
 			j.RetryAt = time.Time{}
 			j.WaitUntil = e.now.Add(keep.Backoff(e.now.Sub(since), e.jitter))
 		}
+	}
+	j.SetSelectionStop(r.SelectionStop)
+	j.SetAccountWait(r.WaitProviderID, r.WaitAccountFP, e.now, r.ReleaseDate)
+	// A paid retry on a full account uses the normal rematch interval.
+	// A short backoff would exhaust the job before it can show the wait.
+	if j.Status == keep.JobParked && r.Settle != nil && r.Settle.AccountFull && j.WaitUntil.Before(e.now.Add(6*time.Hour)) {
+		j.WaitUntil = e.now.Add(6 * time.Hour)
 	}
 	if picked && j.Status == keep.JobParked {
 		j.Reason = keep.ReasonPicked
