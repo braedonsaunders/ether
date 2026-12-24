@@ -269,6 +269,7 @@ func (s *Store) readKeeps(ctx context.Context, p *Page, ids []int64, e Evidence)
 			}
 			sum := progress.sum()
 			entry.Sum, entry.Warnings, entry.seasons = &sum, progress.warns, progress.seasons
+			entry.here = sum.Held == 0 && progress.here
 		}
 		p.Keeps = append(p.Keeps, entry)
 		found = append(found, id)

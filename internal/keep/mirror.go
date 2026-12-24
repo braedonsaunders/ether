@@ -180,6 +180,13 @@ func cellOf[K comparable](b *snapBuilder, next map[K]*markCell, old func(*mirror
 	return c
 }
 
+// Plays is the one rule for a copy that counts for Play and for what is here in a library:
+// the page calls the row Ready, or would but for a change of the Usenet providers, on
+// which the copy is still to be looked for (NZBCopy.Moved).
+func (r TitleRow) Plays() bool {
+	return r.State.Kind == Ready || r.NZB != nil && r.NZB.Moved && r.State == (State{Kind: NotHeld, Detail: Unconfirmed})
+}
+
 // add adds the keep's Auto-slot rows, those the page calls Ready to be
 // answered, read at seq;
 // configured is the credential map the page read them with.
@@ -192,7 +199,7 @@ func (b *snapBuilder) add(k Entry, configured map[string]string, seq uint64) {
 			continue
 		}
 		to := b.next.entries
-		if row.State.Kind != Ready && (row.NZB == nil || !row.NZB.Moved || row.State != (State{Kind: NotHeld, Detail: Unconfirmed})) {
+		if !row.Plays() {
 			to = b.next.others
 		}
 		h := Held{KeepID: k.ID, KeepRevision: k.Revision, BindingRevision: row.Revision, TitleKey: row.TitleKey, Slot: k.Slot, Profile: k.Profile,

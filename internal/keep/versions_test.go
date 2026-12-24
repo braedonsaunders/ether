@@ -1081,21 +1081,24 @@ func TestSeasonProgressOfVersions(t *testing.T) {
 		check(t, w.s.PutRoute(t.Context(), Route{HoldID: h.ID, ProviderID: "p", AccountFP: "a", ItemID: fmt.Sprint(k.ID), Origin: OriginMatched, Status: RoutePresent, Selection: Selection{All: true}, SeenAt: testEpoch}))
 		check(t, w.s.Bind(t.Context(), Binding{KeepID: k.ID, KeepRevision: k.Revision, TitleKey: k.TitleKey, Revision: 1, HoldID: h.ID, BoundBy: BoundByMatch, FilePath: "f"}))
 	}
-	is := func(name string, held int) {
+	is := func(name string, held int, here bool) {
 		t.Helper()
+		if p := must(w.s.showProgress(t.Context(), w.show.ID, map[string]string{"p": "a"})); p.here != here {
+			t.Errorf("%s: a copy of an episode is here %t, want %t", name, p.here, here)
+		}
 		if p := must(w.s.seasonProgress(t.Context(), w.show.TitleKey, map[string]string{"p": "a"}))[1]; p.Wanted != 3 || p.Held != held {
 			t.Errorf("%s: %d of %d, want %d of 3", name, p.Held, p.Wanted, held)
 		}
 	}
-	is("nothing", 0)
+	is("nothing", 0, false)
 	at(1, AutoSlot)
-	is("one of two versions", 0)
+	is("one of two versions", 0, true)
 	at(1, "uhd")
-	is("both", 1)
+	is("both", 1, true)
 	at(2, "uhd")
 	keptIn(t, w.s, w.show.TitleKey, notFirst)
 	w.pass(20)
-	is("only the second", 2)
+	is("only the second", 2, true)
 }
 
 // What gained the rows of a title finds them by its keys, also with statistics from a
