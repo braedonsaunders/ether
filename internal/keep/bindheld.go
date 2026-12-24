@@ -62,10 +62,14 @@ func (s *Store) Vacancies(ctx context.Context, keeps []int64) (map[int64]Vacancy
 // the item it was read from.
 type Fill struct {
 	Vacancy
+	// Over is the copy that it takes the place of, nil for a title that misses one. It is
+	// the better one by Binding.Better, and has all to pass that an upgrade has.
+	Over    *HeldCopy
 	Binding Binding
 	Route   Route
 	// Allowed says whether the title's own rules, its blocks and its pin, still
-	// take the torrent; nil for yes. It is asked under the locks.
+	// take the torrent, and whether it is still better than Over; nil for yes. It is
+	// asked under the locks.
 	Allowed func() bool
 }
 
@@ -97,6 +101,7 @@ const BindMost = 64
 // says any more, that is not wanted or not allowed, or that the show does nothing
 // for by itself (filledBy), is left out. ErrStale: the torrent is not held as it
 // was read, or the season not as it was seen. check is asked before anything is written.
+// A title with a copy (Fill.Over) is told of as an upgrade's is (noteReplaced).
 func (s *Store) BindHeld(ctx context.Context, show int64, seen SeasonSeen, content string, fills []Fill, check func() error) (bound []int64, err error) {
 	if len(fills) > BindMost {
 		return nil, errTooMany
@@ -155,7 +160,7 @@ func (s *Store) bindPage(ctx context.Context, show int64, seen SeasonSeen, conte
 	if live, _, err := s.lockLive(ctx, h, files...); err != nil || !live {
 		return nil, cmp.Or(err, ErrStale)
 	}
-	// What those had that lost their copy.
+	// What those had that lost their copy, or get a better one.
 	former := map[int64]int64{}
 	if err := s.each(ctx, `SELECT keep_id,hold_id FROM keep_bindings WHERE hold_id IS NOT NULL AND keep_id IN (`+marks(len(ids))+`)`, func(rows *sql.Rows) error {
 		var keep, hold int64
@@ -193,8 +198,12 @@ func (s *Store) bindPage(ctx context.Context, show int64, seen SeasonSeen, conte
 	if err != nil {
 		return nil, err
 	}
+	over, err := s.replacedBy(ctx, content, page)
+	if err != nil {
+		return nil, err
+	}
 	page = slices.DeleteFunc(page, func(f Fill) bool {
-		return vacant[f.KeepID] != f.Vacancy || !slices.Contains(its, f.KeepID) || slices.Contains(not, f.KeepID) || f.Allowed != nil && !f.Allowed()
+		return f.Over == nil && vacant[f.KeepID] != f.Vacancy || f.Over != nil && !over[f.KeepID] || !slices.Contains(its, f.KeepID) || slices.Contains(not, f.KeepID) || f.Allowed != nil && !f.Allowed()
 	})
 	if len(page) == 0 {
 		return nil, nil
@@ -215,7 +224,12 @@ func (s *Store) bindPage(ctx context.Context, show int64, seen SeasonSeen, conte
 		b := f.Binding
 		b.KeepID, b.TitleKey, b.HoldID, b.BoundBy, b.BoundAt = f.KeepID, f.TitleKey, h.ID, BoundByMatch, s.now()
 		b.KeepRevision, b.Revision = f.KeepRevision, f.revision
-		if err := s.setChoice(ctx, b, former[f.KeepID]); errors.Is(err, ErrStale) {
+		if f.Over != nil {
+			if err := s.noteReplaced(ctx, b); err != nil {
+				return nil, err
+			}
+		}
+		if err := s.setChoice(ctx, b, former[f.KeepID]); errors.Is(err, ErrStale) && f.Over == nil {
 			continue // the file was chosen for another episode
 		} else if err != nil {
 			return nil, err
@@ -247,6 +261,42 @@ func (s *Store) bindPage(ctx context.Context, show int64, seen SeasonSeen, conte
 		return nil, err
 	}
 	return ids, s.record(ctx, at, events...)
+}
+
+// replacedBy are the titles of the page whose copy the torrent content may take the
+// place of: it is as it was read, the title may have a better one, and did not let this
+// one go before. The titles are locked.
+func (s *Store) replacedBy(ctx context.Context, content string, page []Fill) (map[int64]bool, error) {
+	was := map[int64]HeldCopy{}
+	for _, f := range page {
+		if f.Over != nil {
+			was[f.KeepID] = *f.Over
+		}
+	}
+	out := map[int64]bool{}
+	if len(was) == 0 {
+		return out, nil
+	}
+	is, err := s.HeldCopies(ctx, slices.Collect(maps.Keys(was)))
+	if err != nil {
+		return nil, err
+	}
+	for _, c := range is {
+		if c != was[c.KeepID] || c.Content == content {
+			continue
+		}
+		if no, err := s.refused(ctx, c); err != nil {
+			return nil, err
+		} else if no != "" {
+			continue
+		}
+		left, err := s.Replaced(ctx, c.KeepID)
+		if err != nil {
+			return nil, err
+		}
+		out[c.KeepID] = !left[content]
+	}
+	return out, nil
 }
 
 // seenAgain stores the readings the page goes by, each item once, on the route

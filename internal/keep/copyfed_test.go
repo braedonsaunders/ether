@@ -25,6 +25,7 @@ type copyHousehold struct {
 	fails    error // of a comparison
 	older    bool  // a server does not know upgrades
 	compared int
+	binds    func(ctx context.Context, show int64, content string, keeps []int64) (map[int64]Filled, error)
 }
 
 func newCopyHousehold(t *testing.T) *copyHousehold {
@@ -60,6 +61,7 @@ func (w *copyHousehold) term() {
 		}
 		return core.KeepComparison{Why: core.KeepWhySame}, nil
 	}
+	w.seasons.BindBetter = w.binds
 	w.seasons.UpgradesKnown = func(context.Context) (bool, error) { return !w.older, nil }
 }
 
@@ -909,6 +911,10 @@ func TestCopyPlans(t *testing.T) {
 		{"the last jobs of all", "keep_jobs_pkey|INTEGER PRIMARY KEY", jobsBackSQL, []any{films}},
 		{"those at work", "keep_jobs_active", atWorkSQL, nil},
 		{"those due", "keep_jobs_rank", dueUpgradesSQL, []any{ms(testEpoch) + 5000}},
+		{"the newest holds", "keep_holds_pkey|INTEGER PRIMARY KEY", packNewestSQL + limit(packPage), nil},
+		{"the newest torrents", "keep_holds_pkey|INTEGER PRIMARY KEY", packHoldsSQL + `>? ORDER BY id` + limit(packPage), []any{films - 5}},
+		{"those before", "keep_holds_pkey|INTEGER PRIMARY KEY", packHoldsSQL + `<? ORDER BY id DESC` + limit(packPage), []any{films - 5}},
+		{"the shows of a page", "keep_bindings_hold", packShowsSQL + ` (?,?)`, []any{5, 7}},
 	} {
 		plans := []string{explain(t, w.db, q.query, q.args)}
 		if pg && q.args != nil {

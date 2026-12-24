@@ -417,3 +417,30 @@ func TestFeedPageBettersACopy(t *testing.T) {
 		t.Errorf("they have %q, want %q; sent %q, %d searches", got, want, sent, len(index.searches))
 	}
 }
+
+// Releases of an anime, and of a show that is set to another episode order, can have
+// other numbers than its keys.
+func TestShowsOfOtherNumbers(t *testing.T) {
+	for _, tc := range []struct {
+		name, set string
+		want      bool
+	}{
+		{"as its keys say", "", false},
+		{"an anime", `INSERT INTO catalog_keywords(key,keyword) VALUES(?,'anime')`, true},
+		{"another order", `INSERT INTO catalog_episode_order(show_key,provider,order_kind) VALUES(?,'tvdb','dvd')`, true},
+		{"unknown to the catalogue", `DELETE FROM catalog_titles WHERE key=?`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, episodes := heldShow(t, 1, &packIndex{})
+			show := episodes[0].Parent().Parent()
+			if tc.set != "" {
+				if _, err := a.db.ExecContext(t.Context(), tc.set, int64(show)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if others, err := a.otherNumbers(t.Context(), show); err != nil || others != tc.want {
+				t.Errorf("%v, %v", others, err)
+			}
+		})
+	}
+}

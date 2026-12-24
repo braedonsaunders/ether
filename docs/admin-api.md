@@ -591,6 +591,10 @@ open, Search and a pick for the title answer HTTP 409 with code `busy`, and no o
 upgrade begins. A row whose name has no season, and any row of an anime, is tried for the
 newest 50 episodes alone.
 
+When an episode gets a season pack, the other episodes of the show that have a copy get
+their own files of it where these are better, if the policy has `auto`. Nothing is added
+for that, and it is not one of the 20.
+
 ### Keep a show
 
 A show is kept by the household, with what any of its people wants of it. Each of

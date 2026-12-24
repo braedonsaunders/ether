@@ -79,7 +79,7 @@ func (a *App) initKeep(installID string) {
 			service, held := *a.keptService(), sources()
 			service.Store, held.Store = leader, leader
 			return &keep.Seasons{Store: leader, Search: service.SearchSeasonAuto, Bind: held.BindEpisodes, Searchable: a.seasonSearchable, AddsOn: addsOn, Takers: a.debrid.KeepTakers, Known: a.keptShowsKnown, Feeds: a.keptFeeds,
-				Better: a.betterForKeep, UpgradesKnown: a.keptUpgradesKnown}
+				Better: a.betterForKeep, UpgradesKnown: a.keptUpgradesKnown, BindBetter: held.BetterEpisodes, OtherNumbers: a.otherNumbers}
 		}, Updates: a.showUpdates},
 	}
 }
@@ -239,6 +239,17 @@ func (a *App) feedsBrought(ctx context.Context) {
 func (a *App) showEpisodes(ctx context.Context, show core.RatingKey) ([]core.RatingKey, error) {
 	aired, err := a.catalog.AiredShowEpisodes(ctx, []core.RatingKey{show})
 	return aired[show], err
+}
+
+// otherNumbers reports whether releases can number the episodes of the show in another
+// way than their keys do: it is an anime, or set to another episode order.
+func (a *App) otherNumbers(ctx context.Context, show core.RatingKey) (bool, error) {
+	titles, err := a.catalog.FeedTitles(ctx, []core.RatingKey{show})
+	if err != nil || len(titles) != 1 || titles[0].IsAnime() {
+		return true, err
+	}
+	is, err := a.catalog.EffectiveEpisodeOrder(ctx, show)
+	return is.Order.Normalized() != core.EpisodeOrder{}.Normalized(), err
 }
 
 // episodeNumbers has the number of each stored episode of the show in the

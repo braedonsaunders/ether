@@ -39,6 +39,12 @@ type Seasons struct {
 	// server knows UpgradeStep (copyfed.go).
 	Better        func(t *core.Title, profile string, held, candidate core.KeepCopy) (core.KeepComparison, error)
 	UpgradesKnown func(context.Context) (bool, error)
+	// BindBetter, when set, is match.Sources.BetterEpisodes with that store
+	// (copypack.go).
+	BindBetter func(ctx context.Context, show int64, content string, keeps []int64) (map[int64]Filled, error)
+	// OtherNumbers, when set, reports whether releases can number the episodes of a show
+	// otherwise than their keys do. The numbers in a pack's name leave none out then.
+	OtherNumbers func(ctx context.Context, show core.RatingKey) (bool, error)
 
 	source bool // SourceAdded
 	hints  seasonHints
@@ -52,6 +58,8 @@ type Seasons struct {
 	served   map[core.RatingKey]int
 	turns    int
 	upgrades upgradeTurn
+	packs    packTurns
+	leaving  bool // titles are to be let go that have left their lists, as choose saw it
 }
 
 const (
@@ -86,7 +94,11 @@ func (t *Seasons) Next(ctx context.Context) (did bool, wait time.Duration, err e
 		return false, 0, err
 	}
 	var some bool
-	if err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM keep_seasons)`).Scan(&some); err != nil || !some && t.feeds() == nil {
+	q := `SELECT EXISTS(SELECT 1 FROM keep_seasons)`
+	if t.BindBetter != nil {
+		q += ` OR EXISTS(` + copyShowsSQL + `)`
+	}
+	if err := s.db.QueryRowContext(ctx, q, copyShowsArgs[:3*store.BoolInt(t.BindBetter != nil)]...).Scan(&some); err != nil || !some && t.feeds() == nil {
 		return false, 0, err
 	}
 	now, err := s.DatabaseTime(ctx)
@@ -139,6 +151,13 @@ func (t *Seasons) Next(ctx context.Context) (did bool, wait time.Duration, err e
 	if err != nil {
 		return false, 0, errors.Join(err, unheard)
 	}
+	if !t.leaving && (season == nil || season.season == aCopy) {
+		did, at, err := t.betterByPacks(ctx, now)
+		if did || err != nil {
+			return did, 0, errors.Join(err, unheard)
+		}
+		next = earliest(next, at)
+	}
 	if season == nil {
 		if again := t.hints.again; again.After(now) {
 			next = earliest(next, again)
@@ -189,6 +208,7 @@ func (t *Seasons) choose(ctx context.Context, now time.Time) (season *seasonKey,
 	if err != nil {
 		return nil, "", next, err
 	}
+	t.leaving = leaving
 	leads, ofLists, ended, err := s.leading(ctx, now, leaving)
 	if err != nil || ended != nil {
 		return ended, "", next, err

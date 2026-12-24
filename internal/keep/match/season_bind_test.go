@@ -11,6 +11,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/debrid"
 	"github.com/braedonsaunders/ether/internal/keep"
+	"github.com/braedonsaunders/ether/internal/releaseparse"
 	"github.com/braedonsaunders/ether/internal/vault"
 )
 
@@ -262,5 +263,204 @@ func TestBindEpisodesCut(t *testing.T) {
 	}
 	if got, err = w.bindAll(6); err != nil || count(got, keep.FilledBound) != 5 {
 		t.Fatal(got, err)
+	}
+}
+
+// betterShow is a show whose episodes all have a copy at 720p from one torrent, but for
+// the second, which has the pack at 1080p since.
+func betterShow(t *testing.T, episodes int) *seasonShow {
+	const old = "00000000000000000000000000000000000000ff"
+	w := newSeasonShow(t, episodes, episodes)
+	ctx := t.Context()
+	w.account.Items[old] = []debrid.KeepItem{{ID: "old", State: debrid.ObservedFinished}}
+	exec := func(q string) { must(dbOf(w.Store).ExecContext(ctx, q)) }
+	if j := w.run(w.NewPass(), w.give(1, old)); j.Status != keep.JobDone {
+		t.Fatalf("the first %+v", j)
+	}
+	if got, err := w.bind(old, episodes); err != nil || count(got, keep.FilledBound) != episodes-1 {
+		t.Fatal(got, err)
+	}
+	exec(`UPDATE keep_holds SET name='Signal.S01.720p.WEB-DL.H264-OLD'`)
+	exec(`UPDATE keep_bindings SET release_name=''`)
+	exec(`UPDATE keep_bindings SET hold_id=NULL,ever_held=0,revision=revision+1 WHERE title_key=` + fmt.Sprint(int64(core.EpisodeKey(2, 1, 2))))
+	w.holds()
+	exec(`UPDATE keep_holds SET name='Signal.S01.1080p.WEB-DL.H264-NEW' WHERE content_key='` + fixtureHash + `'`)
+	exec(`UPDATE keep_bindings SET release_name='' WHERE title_key=` + fmt.Sprint(int64(core.EpisodeKey(2, 1, 2))))
+	w.Store.IndexList(func() keep.ListAccounts { return keep.ListAccounts{Configured: map[string]string{"one": "one cred"}} })
+	check(t, w.Store.RememberAccount(ctx, "one", "one cred", "one user", func() bool { return true }))
+	w.Better = func(_ *core.Title, profile string, held, c core.KeepCopy) (core.KeepComparison, error) {
+		if profile != "HD" || held.File == "" || held.Size == 0 {
+			t.Errorf("compared with %+v for %q", held, profile)
+		}
+		if releaseparse.Parse(c.Name).Height <= releaseparse.Parse(held.Name).Height {
+			return core.KeepComparison{Why: core.KeepWhySame}, nil
+		}
+		return core.KeepComparison{Better: true, Why: core.KeepWhyQuality}, nil
+	}
+	return w
+}
+
+func (w *seasonShow) improve(episodes int) (map[int]keep.Filled, error) {
+	w.Helper()
+	var ids []int64
+	for ep := 1; ep <= episodes; ep++ {
+		ids = append(ids, w.of(ep).ID)
+	}
+	got, err := w.BetterEpisodes(w.Context(), w.show.ID, fixtureHash, ids)
+	out := map[int]keep.Filled{}
+	for i, id := range ids {
+		out[i+1] = got[id]
+	}
+	return out, err
+}
+
+// The episodes that have a copy get their own file of a pack that one of them was bound
+// to, each if it is better for it by its name and by the file, and may take the place of
+// what it has. Nothing is added, and the files are read once, or not at all if the name
+// says that it is no better.
+func TestBetterEpisodes(t *testing.T) {
+	four := core.EpisodeKey(2, 1, 4)
+	exec := func(q string, args ...any) func(*seasonShow) {
+		return func(w *seasonShow) { must(dbOf(w.Store).ExecContext(w.Context(), q, args...)) }
+	}
+	// during has something happen while the files are read.
+	during := func(do func(*seasonShow)) func(*seasonShow) {
+		return func(w *seasonShow) {
+			old := w.account.Items
+			w.account = w.has("one", func(context.Context) ([]debrid.KeepFile, error) { do(w); return w.files, nil })
+			w.account.Items = old
+		}
+	}
+	compare := func(says func(t *core.Title, c core.KeepCopy) (core.KeepComparison, error)) func(*seasonShow) {
+		return func(w *seasonShow) {
+			better := w.Better
+			w.Better = func(t *core.Title, profile string, held, c core.KeepCopy) (core.KeepComparison, error) {
+				if is, err := says(t, c); err != nil || is.Why != "" {
+					return is, err
+				}
+				return better(t, profile, held, c)
+			}
+		}
+	}
+	skipped := map[int]keep.Filled{4: keep.FilledSkipped}
+	pinned := exec(`INSERT INTO resolver_pins(rating_key,release_id,release_json,pinned_at) VALUES(?,'p','{}',1) ON CONFLICT DO NOTHING`, int64(four))
+	broken := errors.New("no such profile")
+	for _, tc := range []struct {
+		name  string
+		setup func(*seasonShow)
+		want  map[int]keep.Filled // the rest is bound
+		all   keep.Filled         // or nothing is, for this reason
+		asks  int                 // of the account
+		err   error
+	}{
+		{name: "all", asks: 1},
+		{name: "no better by its name", setup: exec(`UPDATE keep_holds SET name='Signal.S01.720p.WEB-DL.H264-NEW'`), all: keep.FilledSkipped},
+		{name: "one has a better copy", setup: exec(`UPDATE keep_bindings SET release_name='Signal.S01E04.2160p.WEB-DL.H264-GRP',named_hold=hold_id WHERE title_key=?`, int64(four)), want: skipped, asks: 1},
+		{name: "no better by the file of one", setup: compare(func(t *core.Title, c core.KeepCopy) (core.KeepComparison, error) {
+			if t.Episode == 4 && c.Size > 0 {
+				return core.KeepComparison{Why: core.KeepWhySize}, nil
+			}
+			return core.KeepComparison{}, nil
+		}), want: skipped, asks: 1},
+		{name: "the profile replaces nothing", setup: compare(func(*core.Title, core.KeepCopy) (core.KeepComparison, error) {
+			return core.KeepComparison{Why: core.KeepWhyOff}, nil
+		}), all: keep.FilledSkipped},
+		{name: "nothing can be compared", setup: compare(func(*core.Title, core.KeepCopy) (core.KeepComparison, error) {
+			return core.KeepComparison{}, broken
+		}), all: keep.FilledSkipped, err: broken},
+		{name: "one cannot be compared", setup: compare(func(t *core.Title, _ core.KeepCopy) (is core.KeepComparison, err error) {
+			if t.Episode == 4 {
+				err = broken
+			}
+			return is, err
+		}), want: skipped, asks: 1, err: broken},
+		{name: "one cannot be compared by its file", setup: compare(func(t *core.Title, c core.KeepCopy) (is core.KeepComparison, err error) {
+			if t.Episode == 4 && c.Size > 0 {
+				err = broken
+			}
+			return is, err
+		}), want: skipped, asks: 1, err: broken},
+		{name: "Keep is switched off", setup: compare(func(*core.Title, core.KeepCopy) (core.KeepComparison, error) {
+			return core.KeepComparison{}, keep.ErrOff
+		}), all: keep.FilledWaits},
+		{name: "Keep is switched off while the files are read", setup: compare(func(_ *core.Title, c core.KeepCopy) (is core.KeepComparison, err error) {
+			if c.Size > 0 {
+				err = keep.ErrOff
+			}
+			return is, err
+		}), all: keep.FilledWaits, asks: 1},
+		{name: "one is not in it", setup: func(w *seasonShow) { w.files = slices.Delete(w.files, 3, 4) }, want: map[int]keep.Filled{4: keep.FilledAbsent}, asks: 1},
+		{name: "another show's in its place", setup: func(w *seasonShow) { w.files[3] = file("Harbour.Lights.S01E04.mkv") }, want: map[int]keep.Filled{4: keep.FilledAbsent}, asks: 1},
+		{name: "one let it go before", setup: func(w *seasonShow) {
+			exec(`INSERT INTO keep_replaced(keep_id,protocol,content_key,name,why,at) VALUES(?,'torrent',?,'before','quality',0)`, w.of(4).ID, fixtureHash)(w)
+		}, want: skipped, asks: 1},
+		{name: "one is chosen by a person", setup: exec(`UPDATE keep_bindings SET bound_by='pick' WHERE title_key=?`, int64(four)), want: skipped, asks: 1},
+		{name: "one is chosen while the files are read", setup: during(exec(`UPDATE keep_bindings SET bound_by='pick' WHERE title_key=?`, int64(four))), want: skipped, asks: 1},
+		{name: "one is pinned while the files are read", setup: during(pinned), want: skipped, asks: 1},
+		{name: "a person looks for one while the files are read", setup: during(func(w *seasonShow) {
+			must(w.Store.AddJob(w.Context(), keep.Job{KeepID: w.of(4).ID, Kind: keep.JobAdd}))
+		}), want: map[int]keep.Filled{4: keep.FilledWaits}, asks: 1},
+		{name: "a job of one is at work", setup: func(w *seasonShow) {
+			must(w.Store.AddJob(w.Context(), keep.Job{KeepID: w.of(4).ID, Kind: keep.JobAdd}))
+		}, want: map[int]keep.Filled{4: keep.FilledWaits}, asks: 1},
+		{name: "blocked for one", setup: func(w *seasonShow) {
+			w.Bars = func(key core.RatingKey, _ core.Release) bool { return key == four }
+		}, want: skipped, asks: 1},
+		{name: "the show does nothing by itself", setup: exec(`UPDATE keep_titles SET monitor='{"seasons":"all","auto":false}' WHERE scope='show'`), all: keep.FilledSkipped, asks: 1},
+		{name: "the show takes nothing from feeds", setup: exec(`UPDATE keep_titles SET monitor='{"seasons":"all","feeds":false}' WHERE scope='show'`), asks: 1},
+		{name: "their account is not believed", setup: exec(`INSERT INTO keep_account_freezes(account_fp,frozen_at) VALUES('one user',1)`), all: keep.FilledWaits},
+		{name: "their account is not believed since the files were read", setup: during(exec(`INSERT INTO keep_account_freezes(account_fp,frozen_at) VALUES('one user',1)`)), all: keep.FilledWaits, asks: 1},
+		{name: "the account does not answer", setup: func(w *seasonShow) {
+			old := w.account.Items
+			w.account = w.has("one", func(context.Context) ([]debrid.KeepFile, error) { return nil, core.ErrWaitingForSlot })
+			w.account.Items = old
+		}, all: keep.FilledUnclear, asks: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := betterShow(t, 6)
+			sent := w.answers("", nil)
+			if tc.setup != nil {
+				tc.setup(w)
+			}
+			was := map[int]keep.Binding{}
+			for ep := 1; ep <= 6; ep++ {
+				was[ep] = must(w.Store.Bindings(t.Context(), w.of(ep).ID))[0]
+			}
+			got, err := w.improve(6)
+			if !errors.Is(err, tc.err) {
+				t.Fatal(err)
+			}
+			for ep := 1; ep <= 6; ep++ {
+				want := keep.FilledBound
+				if f, ok := tc.want[ep]; ok {
+					want = f
+				}
+				if tc.all != "" {
+					want = tc.all
+				}
+				if ep == 2 {
+					want = keep.FilledSkipped // it has it
+				}
+				if got[ep] != want {
+					t.Errorf("episode %d: %q, want %q", ep, got[ep], want)
+				}
+				b := must(w.Store.Bindings(t.Context(), w.of(ep).ID))[0]
+				var name, why string
+				err := dbOf(w.Store).QueryRowContext(t.Context(), `SELECT name,why FROM keep_replaced WHERE keep_id=? AND at>0`, b.KeepID).Scan(&name, &why)
+				if want == keep.FilledBound {
+					if b.HoldID != was[2].HoldID || b.FilePath != epFile(ep) || b.BoundBy != keep.BoundByMatch || err != nil || name != "Signal.S01.720p.WEB-DL.H264-OLD" || why != string(core.KeepWhyQuality) {
+						t.Errorf("episode %d is bound to %+v and let go %q for %q, %v", ep, b, name, why, err)
+					}
+				} else if b.HoldID != was[ep].HoldID || !errors.Is(err, sql.ErrNoRows) {
+					t.Errorf("episode %d is bound to %+v and let go %q, %v", ep, b, name, err)
+				}
+			}
+			if w.asked["one"] != tc.asks || len(*sent) != 0 || len(w.searched) != 0 {
+				t.Errorf("%d requests, want %d; sent %v, searched %v", w.asked["one"], tc.asks, *sent, w.searched)
+			}
+			if again, err := w.improve(6); tc.setup == nil && (err != nil || count(again, keep.FilledSkipped) != 6 || w.asked["one"] != 1) {
+				t.Errorf("then %v, %v", again, err)
+			}
+		})
 	}
 }
