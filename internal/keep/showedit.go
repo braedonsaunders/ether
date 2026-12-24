@@ -1,0 +1,377 @@
+package keep
+
+import (
+	"cmp"
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+
+	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/store"
+)
+
+// A show is kept by the household, with what any of its people wants of it
+// (showwish.go): each says and stops only what they want themselves. How its
+// episodes are got, its profile and what is said of a single episode are for all
+// of them. What is written here takes effect at once for work that is under way
+// (wanted); the episodes follow in the next pass (ReconcileShow), but for one that
+// is switched off by itself.
+
+// ShowEdit is what an edit changes of a kept show; nil leaves a part as it is.
+type ShowEdit struct {
+	// Policy is the editor's own wish, who keeps the show from then on. Without
+	// Since: as in their last one, or from now if Future is new to them.
+	Policy  *Policy
+	Feeds   *bool
+	Auto    *bool
+	Profile *string // for the episodes the show alone keeps
+}
+
+// KeepShow keeps a show for p, with what want asks for beside what p wants of it
+// already: a press adds and never takes away. A nil want is the default
+// (DefaultShowPolicy). The first press settles the profile. A show nobody
+// keeps any more starts anew, whether its episodes have gone already or not.
+func (s Service) KeepShow(ctx context.Context, p Principal, key core.RatingKey, want *Policy) (Keep, error) {
+	if !p.allows("sources.manage") {
+		return Keep{}, ErrForbidden
+	}
+	k := Keep{TitleKey: key, Scope: ScopeShow, Slot: AutoSlot}
+	// Whether it is needed is known only in the transaction, and so is
+	// whether it matters that there is none.
+	var lacking error
+	k.Profile, lacking = s.profile(ctx, p, key)
+	policy := ShowPolicy{Policy: Policy{All: true, Future: true}, Feeds: true, Auto: true}
+	if want != nil {
+		policy.Policy = *want
+	}
+	return s.Store.keepShow(ctx, k, policy, p.reason(), lacking)
+}
+
+// EditShow changes a kept show. id and revision are the keep's as it was shown:
+// another edit since then is ErrStale. The id is never given again, so an edit
+// cannot meet a show that was ended and kept anew.
+func (s Service) EditShow(ctx context.Context, p Principal, id, revision int64, e ShowEdit) (Keep, error) {
+	if !p.allows("sources.manage") {
+		return Keep{}, ErrForbidden
+	}
+	return s.Store.editShow(ctx, p, id, revision, e)
+}
+
+// ChooseEpisode says for an episode of a kept show, by itself, that it is kept
+// or that it is not, whatever the policy says of its season. Off lets go of its
+// copy, also if it was off before and has got one or is known only now. id is who the
+// episode at that key was when it was shown ("tvdb:22"): that one is meant,
+// also if the numbers changed since, and one that the catalogue does not have
+// any more as long as it is kept. Without an id it is the one at the key.
+func (s Service) ChooseEpisode(ctx context.Context, p Principal, show, episode core.RatingKey, id string, on bool) error {
+	if !p.allows("sources.manage") {
+		return ErrForbidden
+	}
+	return s.Store.chooseEpisode(ctx, p, show, episode, id, on)
+}
+
+// UnkeepShow stops keeping a show for p and reports whether another person
+// still keeps it. ErrNotFound when p had no part in it.
+func (s Service) UnkeepShow(ctx context.Context, p Principal, key core.RatingKey) (stillKept bool, err error) {
+	return s.unkeep(ctx, p, key, ScopeShow)
+}
+
+// showReady is nil once shows can be kept.
+func (s *Store) showReady(ctx context.Context) error {
+	ok, err := s.applied(ctx, "keep", renumberStep, everHeldStep, showReasonsStep, showPassStep)
+	if err == nil && !ok {
+		err = ErrPending
+	}
+	return err
+}
+
+// keepShow adds r to the show's reasons, making its keep if there is none. A
+// show nobody keeps any more, whose episodes are still to go, is kept anew
+// with what is asked for now, its episodes' own choices forgotten. lacking is
+// why k has no profile, if it has none: the error of a show that needs one.
+func (s *Store) keepShow(ctx context.Context, k Keep, want ShowPolicy, r Reason, lacking error) (out Keep, err error) {
+	if k.TitleKey.Kind() != core.KindShow || !validReason(r.Reason) || r.Reason == ReasonMonitor {
+		return Keep{}, errors.New("keep: expected a show and a person's reason")
+	}
+	woken := false
+	err = s.tx(ctx, func(tx *sql.Tx) error {
+		st := s.WithTx(tx)
+		if err := st.showReady(ctx); err != nil {
+			return err
+		}
+		at, err := st.DatabaseTime(ctx)
+		if err != nil {
+			return err
+		}
+		if want.Future && want.Since.IsZero() {
+			want.Since = at
+		}
+		monitor, err := json.Marshal(want)
+		if err != nil {
+			return err
+		}
+		now := ms(s.now())
+		if out, err = scanKeep(tx.QueryRowContext(ctx, `INSERT INTO keep_titles(title_key,scope,slot,profile,monitor,created_at,updated_at) VALUES(?,?,?,?,?,?,?)
+ ON CONFLICT(title_key,scope,slot) DO UPDATE SET slot=excluded.slot RETURNING `+keepColumns, k.TitleKey, ScopeShow, cmp.Or(k.Slot, AutoSlot), k.Profile, string(monitor), now, now)); err != nil {
+			return err
+		}
+		sh, err := st.readShow(ctx, out.ID)
+		if err != nil {
+			return err
+		}
+		wishes, err := st.wishes(ctx, out.ID)
+		if err != nil {
+			return err
+		}
+		if _, err := s.insertReason(ctx, tx, out, r, now, ""); err != nil {
+			return err
+		}
+		if mine, there := wishes[r]; there {
+			want.Policy = mine.widened(want.Policy)
+		}
+		wished, err := st.wish(ctx, out.ID, r, want.Policy)
+		if err != nil {
+			return err
+		}
+		next, profile := want, k.Profile
+		if sh.kept {
+			wishes[r] = want.Policy
+			next, profile = sh.policy, sh.profile
+			next.Policy = together(wishes)
+		} else {
+			if lacking != nil {
+				return lacking
+			}
+			if _, err := tx.ExecContext(ctx, `DELETE FROM keep_show_choices WHERE show_id=?`, sh.id); err != nil {
+				return err
+			}
+			if err := s.evidence(ctx, tx, EvidenceKeep(out.ID)); err != nil {
+				return err
+			}
+		}
+		if woken, err = st.changeShow(ctx, sh, next, profile, r, wished); err != nil || !woken {
+			return err
+		}
+		out, err = st.Get(ctx, out.ID)
+		return err
+	})
+	if woken && err == nil {
+		s.wake(ctx)
+	}
+	return out, err
+}
+
+// lockShow locks the kept show where selects and reads it. One nobody keeps is
+// ErrNotFound.
+func (s *Store) lockShow(ctx context.Context, where string, args ...any) (showRow, error) {
+	if err := s.showReady(ctx); err != nil {
+		return showRow{}, err
+	}
+	var id int64
+	err := s.db.QueryRowContext(ctx, `SELECT id FROM keep_titles WHERE scope='show' AND `+where+store.ForUpdate(store.DialectOf(s.pool)), args...).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return showRow{}, ErrNotFound
+	}
+	if err != nil {
+		return showRow{}, err
+	}
+	sh, err := s.readShow(ctx, id)
+	if err == nil && !sh.kept {
+		err = ErrNotFound
+	}
+	return sh, err
+}
+
+func (s *Store) editShow(ctx context.Context, p Principal, id, revision int64, e ShowEdit) (out Keep, err error) {
+	woken := false
+	err = s.tx(ctx, func(tx *sql.Tx) error {
+		st := s.WithTx(tx)
+		sh, err := st.lockShow(ctx, `id=?`, id)
+		if err != nil {
+			return err
+		}
+		if sh.revision != revision {
+			return ErrStale
+		}
+		next, profile, wished := sh.policy, sh.profile, false
+		if e.Policy != nil {
+			wishes, err := st.wishes(ctx, sh.id)
+			if err != nil {
+				return err
+			}
+			want, r := *e.Policy, p.reason()
+			mine, there := wishes[r]
+			if want.Future && want.Since.IsZero() {
+				if want.Since = mine.Since; !mine.Future {
+					if want.Since, err = st.DatabaseTime(ctx); err != nil {
+						return err
+					}
+				}
+			}
+			if !there {
+				if _, err := s.insertReason(ctx, tx, Keep{ID: sh.id, TitleKey: sh.key, Scope: ScopeShow}, r, ms(s.now()), ""); err != nil {
+					return err
+				}
+			}
+			if wished, err = st.wish(ctx, sh.id, r, want); err != nil {
+				return err
+			}
+			wishes[r] = want
+			next.Policy = together(wishes)
+		}
+		if e.Feeds != nil {
+			next.Feeds = *e.Feeds
+		}
+		if e.Auto != nil {
+			next.Auto = *e.Auto
+		}
+		if e.Profile != nil {
+			if profile = *e.Profile; profile == "" {
+				return errors.New("keep: a show needs a profile")
+			}
+		}
+		if woken, err = st.changeShow(ctx, sh, next, profile, p.reason(), wished); err != nil {
+			return err
+		}
+		out, err = st.Get(ctx, sh.id)
+		return err
+	})
+	if woken && err == nil {
+		s.wake(ctx)
+	}
+	return out, err
+}
+
+// narrowedBy is what the show wanted before, with what a person takes away from it
+// by next: all that wanted since the last pass that saw to such an edit.
+func (sh showRow) narrowedBy(next Policy) *Policy {
+	switch {
+	case !sh.policy.narrows(next):
+		return sh.narrowed
+	case sh.narrowed == nil:
+		return &sh.policy.Policy
+	}
+	before := sh.narrowed.widened(sh.policy.Policy)
+	return &before
+}
+
+// wishesChanged has a show that was read as sh follow what those who still keep it
+// want, after a reason of it was taken off.
+func (s *Store) wishesChanged(ctx context.Context, sh showRow, by Reason) (bool, error) {
+	wishes, err := s.wishes(ctx, sh.id)
+	if err != nil {
+		return false, err
+	}
+	next := sh.policy
+	next.Policy = together(wishes)
+	return s.changeShow(ctx, sh, next, sh.profile, by, true)
+}
+
+// changeShow is the one way what a show wants is changed, for a press, an edit
+// and a stop, with the show locked and read as sh. If a person takes away something
+// of what it wanted, the policy it had is kept until a pass has seen to it, with those
+// of all such edits before the pass (narrowedBy): only so can the pass tell what a
+// person took away from what a corrected date did, or a reason that went and is no
+// person's. wished says that some wish is another one now: then the revision is raised
+// also when the show wants the same, so that nobody edits what they have not seen.
+// That stops a pass that is under way. It reports false if there is nothing to
+// change. A show nobody kept changes in any case: it is a new one that has the old
+// one's place (anew).
+func (s *Store) changeShow(ctx context.Context, sh showRow, next ShowPolicy, profile string, by Reason, wished bool) (bool, error) {
+	was, err := json.Marshal(sh.policy)
+	if err != nil {
+		return false, err
+	}
+	now, err := json.Marshal(next)
+	if err != nil {
+		return false, err
+	}
+	same := string(was) == string(now) && sh.profile == profile
+	if same && sh.kept {
+		if !wished {
+			return false, nil
+		}
+		return true, s.showChanged(ctx, sh.id)
+	}
+	before, result, write := "", "changed", false
+	if !sh.kept && sh.looks > 0 { // it was kept before
+		before, write = anew, true
+	} else if by.Reason == "owner" && sh.policy.narrows(next.Policy) {
+		result = "narrowed"
+		if !sh.anew {
+			raw, err := json.Marshal(ShowPolicy{Policy: *sh.narrowedBy(next.Policy)})
+			if err != nil {
+				return false, err
+			}
+			before, write = string(raw), true
+		}
+	}
+	if _, err := s.db.ExecContext(ctx, `UPDATE keep_titles SET monitor=?,profile=?,narrowed=CASE WHEN ?=1 THEN ? ELSE narrowed END,updated_at=? WHERE id=?`,
+		string(now), profile, store.BoolInt(write), before, ms(s.now()), sh.id); err != nil {
+		return false, err
+	}
+	if sh.kept {
+		if err := s.recordNow(ctx, HistoryEvent{Title: sh.key, Event: EventShowChanged, Result: result, Actor: by.actor()}); err != nil {
+			return false, err
+		}
+	}
+	return true, s.showChanged(ctx, sh.id)
+}
+
+// showChanged raises a show's revision and has it looked at.
+func (s *Store) showChanged(ctx context.Context, id int64) error {
+	at, err := s.DatabaseTime(ctx)
+	if err != nil {
+		return err
+	}
+	if err := changed(s.db.ExecContext(ctx, `UPDATE keep_titles SET revision=revision+1,looks=looks+1,look_at=? WHERE id=?`, ms(at), id)); err != nil {
+		return err
+	}
+	tx, ok := s.db.(*sql.Tx)
+	if !ok {
+		return errors.New("keep: a show is changed in a transaction")
+	}
+	return s.notify(ctx, tx)
+}
+
+func (s *Store) chooseEpisode(ctx context.Context, p Principal, show, episode core.RatingKey, id string, on bool) error {
+	about := parseStory(id, "")
+	if id != "" && !about.Known() {
+		return ErrNotFound
+	}
+	choice, event := choiceOff, EventSwitchedOff
+	if on {
+		choice, event = choiceOn, EventSwitchedOn
+	}
+	woken := false
+	err := s.tx(ctx, func(tx *sql.Tx) error {
+		st := s.WithTx(tx)
+		sh, err := st.lockShow(ctx, `title_key=? AND slot=?`, show, AutoSlot)
+		if err != nil {
+			return err
+		}
+		at, keeps, spoken, err := st.choose(ctx, sh, episode, about, choice)
+		ends := !on && len(keeps) > 0
+		if err != nil || !spoken && !ends {
+			return err
+		}
+		if spoken {
+			if err := st.recordNow(ctx, HistoryEvent{Title: at, Event: event, Actor: p.ID}); err != nil {
+				return err
+			}
+		}
+		// Here and not in a pass: only now is it certain which one is meant.
+		if ends {
+			if err := st.letGo(ctx, sh, keeps, false); err != nil {
+				return err
+			}
+		}
+		woken = true
+		return st.showChanged(ctx, sh.id)
+	})
+	if woken && err == nil {
+		s.wake(ctx)
+	}
+	return err
+}

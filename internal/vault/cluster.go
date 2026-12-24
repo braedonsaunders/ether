@@ -2,6 +2,7 @@ package vault
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"log/slog"
 	"sync"
@@ -93,9 +94,19 @@ func (s *clusteredStore) push(ctx context.Context, k Key) {
 }
 
 func (s *clusteredStore) Put(ctx context.Context, r PutRequest) (Key, error) {
-	k, err := s.ReplicaStore.Put(ctx, r)
+	var k Key
+	var changed bool
+	var err error
+	if l, ok := s.ReplicaStore.(*library); ok {
+		k, changed, err = l.put(ctx, r, true)
+	} else {
+		k, err = s.ReplicaStore.Put(ctx, r)
+	}
 	if err == nil {
 		s.queuePush(k)
+		if changed { // an ordinary store of a known record changes nothing to announce
+			s.iv.Notify(string(k))
+		}
 	}
 	return k, err
 }
@@ -396,12 +407,12 @@ func (s *clusteredStore) ReleaseRecheck(ctx context.Context, node string) error 
 	return nil
 }
 
-func (s *clusteredStore) ForgetRejected(ctx context.Context, releaseID string) ([]ForgottenRecord, error) {
+func (s *clusteredStore) ForgetRejected(ctx context.Context, releaseID string, also func(*sql.Tx, []ForgottenRecord) error) ([]ForgottenRecord, error) {
 	f, ok := s.ReplicaStore.(RejectedForget)
 	if !ok {
 		return nil, nil
 	}
-	out, err := f.ForgetRejected(ctx, releaseID)
+	out, err := f.ForgetRejected(ctx, releaseID, also)
 	for _, r := range out {
 		s.iv.Notify(string(r.Key))
 	}

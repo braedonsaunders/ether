@@ -93,6 +93,648 @@ includes `id`, `name`, `scope`, `createdAt`, `expiresAt`, and `lastUsed`.
 Use the record ID for revocation. `lastUsed` is zero until the token first
 authenticates.
 
+## Kept titles
+
+The owner and full-scope owner API tokens can use these routes. Console
+administrators need `sources.view` for GET and HEAD and `sources.manage` for
+the other methods. `{key}` is the catalogue rating key of a film or an
+episode, and of a show in a preview. Any other key gets HTTP 400 with code
+`kind_not_supported`.
+Send the write headers described above. The writes take no body and no
+query parameters; either gets HTTP 400 with code `invalid_request`.
+
+Keep is off until the owner switches it on: `PUT /ether/api/config/keep` with
+`{"enabled":true}`, without a restart. While it is off every request here but
+GET, HEAD and `DELETE /ether/api/kept/{key}` answers HTTP 409 with code
+`keep_off`, nothing is searched, added or read for kept titles, and Play does
+not use their copies. Adds and
+removals that are already open are still settled, except that a download which
+has reached an account waits for Keep to be switched on. What is kept stays
+listed, and its
+items stay protected from automatic removal. A list has `enabled`, true while
+Keep is on.
+
+| Request | Result |
+| --- | --- |
+| `GET /ether/api/kept` | Lists kept titles, a page at a time, with search, filters and sorts |
+| `GET /ether/api/kept/{key}` | Returns the keep of one film or episode |
+| `PUT /ether/api/kept/{key}` | Adds the caller's reason; the first keep fixes the profile and queues the first job |
+| `DELETE /ether/api/kept/{key}` | Removes the caller's own reason |
+| `POST /ether/api/kept/{key}/retry` | Runs a timed wait again now |
+| `POST /ether/api/kept/{key}/search` | Searches again |
+| `GET /ether/api/kept/{key}/preview` | Tells what a policy would keep of a show |
+| `GET /ether/api/kept/{key}/candidates` | Returns the title's last candidate review |
+| `POST /ether/api/kept/{key}/candidates` | Runs a candidate review and returns it |
+| `GET /ether/api/kept/{key}/season-candidates` | Returns an episode's list from its season's last search |
+| `POST /ether/api/kept/{key}/season-candidates` | Searches the season of a kept episode and returns the episode's list |
+| `POST /ether/api/kept/{key}/pick` | Picks a release from the title's candidate review |
+| `DELETE /ether/api/kept/{key}/pick` | Drops the title's pick |
+| `POST /ether/api/kept/confirm-loss` | The owner accepts what a frozen account has lost |
+
+When too much of what is kept on an account is missing at once, or the
+account lists nothing at all, the account is frozen: none of its copies is
+marked gone until a later reading finds enough of them again or the owner
+confirms the loss. `POST /ether/api/kept/confirm-loss` does that with
+`{"account":"...","set":"..."}`: the configured provider ID, and the name of
+the missing copies as they were shown. It returns `{"confirmed":true}`; those
+copies are gone. When a copy came back, another is missing, the freeze is
+over, or the provider was switched off or uses another key or account,
+nothing is changed and the answer is HTTP 409 with code `changed`. Only the
+owner can do this; anyone else gets HTTP 403.
+
+The list takes these parameters, each at most once. An unknown or empty
+value gets HTTP 400 with code `invalid_request`; only `q` may be empty.
+
+| Parameter | Meaning |
+| --- | --- |
+| `page` | The page, from 1 (default) to 100000 |
+| `limit` | Titles on a page, 1 to 100 (default 50) |
+| `q` | Up to 100 characters. Every word must be part of the title's name, its show's name, its year or its shown release name; case, accents and punctuation do not matter, and an apostrophe is left out (`oceans` finds "Ocean's") |
+| `status` | Only titles that are `ready`, `downloading`, `looking`, `waiting` or `problem` |
+| `warning` | `1`: only titles with a `warning` |
+| `sort` | `kept` (when it was kept, the default), `title`, `status`, `quality`, `size` or `account` |
+| `dir` | `asc` (default) or `desc` |
+
+With any of them except `limit` the response has `keeps`, `batches`, and:
+
+- `page` and `limit`, as used.
+- `total`: how many titles the search and the filters select.
+- `counts`: how many titles the search alone selects, for each of the five
+  statuses (0 included), and `warning`, how many of them have a warning.
+- `frozen`: the accounts that reported so many copies missing or failed at
+  once that nothing is done about them until enough copies are seen again or
+  the owner confirms it. Each has `service`, `at` (since when), `missing` and
+  `failed`; the owner and administrators with Sources manage also get
+  `account` (the configured provider ID), `name`, when the owner named it, and
+  `set`. `missing` and `failed` are how many torrents would be written as gone
+  and as failed. One with a copy of each is in both numbers, and one that
+  another copy on the account covers is in neither. Both can be 0: then copies
+  that were lost in the day before the freeze still keep it. `set` names
+  exactly these copies and changes when they do.
+
+A page past the last one has no `keeps`. A title without the value sorted by
+(no stored name, no release, no known size or copy) is last in both
+directions, and equal titles stay in the order they were kept (`sort=kept`
+with `dir=desc` is exactly the reverse of `asc`). Episodes sort
+by title under their show, by season and number. `status` sorts problems
+first, then downloading, looking, waiting and ready. `quality` goes by the
+release name: height, then source, then HDR. `account` goes by the first
+service, in the order Ether uses the accounts, that has a copy. A hidden
+release name is not searched and has no quality to sort by, so it changes
+neither the total, the counts nor the title's place.
+
+The search, the filters, the sorts and the counts read an index that is
+written with each change to a title, so a title whose pin, stored file or
+account has just changed can be listed in its old place for a moment. What
+is said of each title is always read from the sources. A name the catalogue
+has changed is searched and sorted by at the latest an hour later. After an
+upgrade or a restore the index is built in the background; until it is
+built these requests answer HTTP 503 with code `keep_upgrading`.
+
+`POST /ether/api/kept/confirm-loss` with `{"account":"...","set":"..."}`, both
+from an entry of `frozen`, ends that freeze: what was missing is gone, what
+had failed is failed, and neither counts towards another freeze. Only the
+owner can do this. It returns `{"confirmed":true}`. When a copy came back,
+another joined, the freeze is over, or the account was switched off or got
+another key, nothing is changed and the answer is HTTP 409 with code
+`changed`: load the list again and show the new numbers. A
+confirmed copy that the account lists as finished later counts as there again.
+
+The console stream sends `kept.changed`, without data, when a title was
+kept or unkept, by a second person too, when its state, warning, name, place
+in a sort or search text changed, and when an account was frozen or freed. All
+changes within a second are one event; fetch the page again. What moves no
+title sends none: a further copy on another account, the progress of a batch,
+the time of a next try, a probe that measures a file. So the page also needs a
+slow poll. The stream is for the owner only: other administrators poll.
+
+Without `page`, `q`, `status`, `warning`, `sort` and `dir` the list is the
+older one, oldest keep first. It returns `next` when another page may follow;
+pass it back as `after`. `after` and `attention` cannot be used together with
+the parameters above. With `attention=1` the
+list holds only the kept films and episodes that need the owner: their job
+does (nothing could be added, a wait outlasted its bound, or the provider
+wants a file selection), a release picked by hand did not open when it
+was last played (`openFailed`), or its episode was renumbered; `after` must be the whole `next` it
+returned. The episodes that only a kept show keeps are one entry there, the
+show's: its `kind` is `show`, `warnings` says how many of them need the owner,
+and `titles` has one of them with its `title`, `season` and `episode`. No
+request keeps a show yet. The list also has `attention`, true when such a title needs the
+owner or an account is frozen. While an upgrade is
+still building that view, `attention` is left out and `attentionPending` is
+true; the rest of the list is unchanged and `attention=1` answers HTTP 503
+with code `keep_upgrading`. Until the upgrade has built the index the list
+reads, both GET forms answer that 503.
+
+Both GET forms return `keeps` and `batches`. A keep has `keepId`, `key`,
+`kind` (`movie` or `episode`, on the attention list also `show`), `createdAt`,
+`profile`, `mine` (the caller keeps it),
+`keptByOthers` (someone else keeps it too), `keptByShow` (the show it belongs
+to keeps it, which counts as no person), and its `titles`. An episode that
+only its show keeps is on no list; its own GET answers it. When the
+catalogue knows the title it has `title` and `year`, and an episode
+`showTitle`, `season` and `episode`. Each title has `key`, `kind` and
+`state`: `ready`, `not-held/<detail>` or `needs-you/<need>`.
+`needs-you/failed-on-account` means the provider lists the title's release
+as failed or expired in two account reads at least six hours apart, no
+other item of the release is known to have the title's file, and nothing is
+replacing it. While reads leave open whether another item has it, the title
+stays `ready`, until one a day after the first such read leaves it open too. It ends when a read shows the copy finished again
+or finds another copy with the title's file. `status` is the
+state in one word: `ready`; `problem` for every `needs-you` state, and for
+`not-held/looking` when no job is working on it; `downloading`; `looking` for
+`not-held/looking` and `not-held/looking-another`; and `waiting` for the
+other `not-held` states. `warning` is there when the title gives the owner
+something to see to, whatever its state, with `code` (`nothing-added`,
+`account-full-or-paused`, `select-files`, `open-failed` or `renumbered`: its
+number is another episode's now, or no episode's, so nothing is searched for it
+by itself, and a copy it has is not the right one there; the copy stays, and Play
+does not take it. The warning ends when the title is right again, when `search`
+binds another copy, or at once with `search` when the title has none) and `at`, since when. A
+`renumbered` one has `blockedBy` when the title has a place to go to and
+another kept title has it: `key` of the first one in the way, and `season` and
+`episode` when the key says them. `media` says what the file is, as far as it is known: `height`,
+`source` (`cam`, `screener`, `dvd`, `hdtv`, `webrip`, `webdl`, `bluray` or
+`remux`), `hdr10` and `dolbyVision`. It comes from the release name until a probe has measured the
+kept file; then `measured` is true, though `source` is still the name's. The
+read of one title also has `videoCodec`, `audioCodec`, `channels` (such as
+`5.1`), `atmos` (the name's word), `bitrate` in bits a second,
+`audioLanguages` and `subtitleLanguages` as codes (`en`, `pt-br`), where
+known. A hidden release name says nothing here. `pinned` is
+true when the title has a strict pin; a fallback pin does not count.
+`working` is true while its job is queued or running. `found` is true while
+the job waits after its add of a found release did not reach an account,
+for example because the account was full or adds were paced; that is not
+the same as `not-held/no-release` (a search found nothing).
+`not-held/adds-off` means this server does not add for the title.
+`unverified` is true for a bound copy that is not proven yet; nothing is
+searching for it. A title with a bound release has `release` (`name`,
+`size`), `places` and `confirmedAt`. A release name that could carry a
+link, a credential, a hash or control characters reads `Release name
+hidden`, and then `release` also has `nameHidden: true` (so a client need
+not match the text). `places` is a list of objects such as `{"service":"Real-Debrid"}`,
+one for each service with a present copy covering the file, and
+`confirmedAt` is the latest time an account read saw such a copy. A title
+whose job is active has `batch`; `batches` gives the `total`, `finished`
+and `adds` of each batch on the page, on both lists. `nextAt` is when a
+timed wait runs again; a wait that only new evidence or a Search ends has
+none, and neither has "no release found" or "adds off". A title whose
+latest job for its current release is a pick (see Picking a release) has
+`pick` with `status` (`queued`, `waiting`, `pending` or `failed`), `name`
+(passed through the same rule as `release`, with `nameHidden: true` when
+it is hidden), `size` when known, and
+`outcome`: for a failed pick why it failed (`refused`, `failed`,
+`not-arrived`, `no-account`, `gone`, `stalled`, `wrong-file` (the release has
+the file the title was marked `renumbered` with) or `sends-spent`), otherwise
+the job's outcome, for example `adds-off`. A title can be `ready` and have
+a `pick` while a replacement is being added. A title whose kept copy did
+not open at Play has
+`openFailed` with `reason` (why the open failed: `gone`, `file-missing`,
+`other-item`, `not-ready`, `not-selected`, `ambiguous`, `not-chosen`,
+`wrong-file`, `refused`, `link` or `identity`), `at` (when that reason was first
+seen for the title's current release), and `picked: true`
+when the release was picked by hand; such a title is also on the attention
+list. It goes when a kept play of the same release opens, or when the
+title's release changes. The title's state does not change.
+
+With `details=1` (given once, only as `1`) the owner and administrators with
+Sources manage also get on a bound title `boundAt`, `boundBy`, `releaseId`, `matchesPin` (a strict pin names that
+release), `infoHash` for a torrent, and `copies`: each account whose copy
+covers the file, once, never a copy marked gone: one that is there before one
+that is `pending`, and that before a failed one, with `account` (the
+configured provider ID), `name` when the owner named the account, `service`,
+`origin` (`matched`, `added` or `served`), `status` (`present`, `cached`,
+`pending` or `failed`) and `seenAt`. A title
+whose job is active also gets `job` with `status`, `outcome`, `reason`,
+`tried`, `adds`, `coverage`, `selectionStop`, `waitingSince` and
+`updatedAt`, where known. A job whose title's number is another episode's now,
+or in the catalogue no more, has the outcome `waiting` and no reason; it looks
+again some hours later, and at once when the title has moved to its episode.
+A title that has had a candidate review gets
+`interactiveSearchAt`, the time of its last one. Anyone else asking gets the plain response. These
+come from what Keep stored; a read asks no provider and writes nothing. A
+time that is not known is left out.
+
+For one title (`GET /api/kept/{key}?details=1`) the same people also get its
+history, on two lists beside `keeps`, both newest first and empty when there
+is nothing to tell:
+
+- `attempts`: each add, once, with the title's `key`, `attempt` (its ID, for a
+  release ruled out without an add none), `at` (when it started, or when it
+  ended if the start was not recorded), `endAt` once it ended, `name`
+  (`nameHidden: true` when it is hidden), `size`, `account`, `accountName`
+  when the owner named the account, `service` and `result` (below). A release
+  that was ruled out without an add is listed with no account. An add that
+  never left the server is not listed.
+- `history`: every event, with the same fields but `endAt`, and `event`:
+  `kept` (`reason` says why, `owner` for a person), `stopped`
+  (`result: "still-kept"` while something else keeps the title),
+  `searched`, `add-started`, `add-ended`, `tied` (bound to a copy that was
+  already there; `reason` says by what, `match` or
+  `pick`), `picked`, `pick-cleared`, `switched-on` and `switched-off` (the
+  episode by itself, in a kept show), `show-changed` (of a show: what of it is
+  kept, or how; `result: "narrowed"` when a part was taken away), `lost` (no usable copy on an
+  account in use has the title's file any more; `result: "failed"` when the
+  provider still lists one and marks it failed), `found-again` (a lost or
+  failed copy is there again, or another one is found) or `renumbered` (the
+  show's episodes got other numbers; `result` below). A search gives `found`
+  (the number of releases), the release it chose with `why` (`best`, `next`,
+  `picked` or `held`), and `coverage`. Repeated searches with the same end
+  and the same choice are one event with `times` and `firstAt`; `at` is the
+  latest. The owner alone gets `userId`, who acted.
+
+The `result` of `renumbered`:
+
+| `result` | The kept title |
+|---|---|
+| `followed` | is at its episode, with its copy or still looked for |
+| `needs-you` | is kept for an episode that is no longer at its number and cannot be followed; it waits for the owner, with its copy if it has one |
+| `searched-anew` | was kept for an episode that is no longer at this number; from here on another one is looked for, because the owner searched or picked. `was` and `now` are the two episodes' ids at the provider that numbers the show, such as `tvdb:4211` |
+
+A kept episode follows when the show's provider gives it another number: its
+copy, its work and the events above go with it. What belongs to the number
+stays there and does not follow: the watch state, pins and blocked releases.
+Events from a title that was at the number before can be among those of the one
+that is there now. Fix match does not move what is kept.
+
+The `result` of an add, in both lists:
+
+| `result` | The add |
+|---|---|
+| `pending` | is open: sent, or about to be (`attempts` only) |
+| `unknown` | ended, and its end was not recorded (`attempts` only) |
+| `arrived` | is on the account and the title has it |
+| `refused` | was refused by the provider, now or earlier |
+| `account-full` | was refused because the account has no room |
+| `failed` | was accepted, and the provider then failed to get it |
+| `stalled` | was accepted, and its download did not move for a day (two, where it waits for its turn or the provider does not say that it transfers and how far it is); the item stays on the account |
+| `not-arrived` | was sent and is not on the account |
+| `no-account` | cannot be looked up: its account is no longer configured |
+| `left-on-account` | was still open, or arrived, when nothing waited for it any more: what came of it stays on the account |
+| `gone` | was not made: the picked release is no longer found |
+| `wrong-file` | was not made: the title is marked `renumbered`, and the picked release has the file it was marked with, or is on no account with another one |
+
+The `result` of a search:
+
+| `result` | The search |
+|---|---|
+| `matched` | found a copy that is on an account |
+| `adding` | chose a release, and its add was started |
+| `not-sent` | chose a release, and its add never left the server |
+| `no-release` | found nothing that fits |
+| `exhausted` | found releases, and none could be added |
+| `adds-off`, `awaiting-add`, `downloading`, `waiting`, `waited-too-long`, `account-unreadable`, `health-unverified` | left the title's job waiting: this is its `reason`, or else its `outcome` |
+
+`search` is there once a search was recorded: the last one's `at`, `found`
+and `result`.
+
+Later versions add kinds and results: show one you do not know as it is. The
+lists show a title's newest 100 events. They stay while the title is kept;
+once nobody keeps it they are not shown, and they go when its newest event is
+180 days old. A title kept again before that has them back. What is not on the lists can still
+have happened: they start empty for titles kept before this version, a server
+of an older version records nothing, and a restored backup brings the history
+up to that backup. No event has a link, a hash or a
+provider's message, and nothing Keep or Play decides comes from the history.
+
+`PUT` returns `keepId`, `key` and `profile`. Keeping a title that is
+already kept adds the caller's reason and keeps the first keeper's profile.
+When a provider gives a show's episodes other numbers, a kept title is at its
+former number for a short while. Until it has moved, `PUT` for the episode that
+is at that number now, or for the kept one at its new number, answers HTTP 409
+with code `changed` and keeps nothing, rather than reporting one episode as
+kept for the other. A title that is `needs-you/renumbered` answers the same
+until Search has bound another copy, or has begun when the title has none.
+A title the catalogue does not know gets HTTP 404. `DELETE` returns
+`removed` and `stillKept`, true when another person, or its show, still keeps
+the title. It deletes nothing on any account; the keep goes when its last
+reason goes.
+A caller with no reason on the title gets HTTP 404.
+
+Retry and Search each replace the title's current job with a new job in a
+batch of their own and return `batch`. They answer HTTP 409 with code `busy`
+while the title's job is queued or running, or an add for the title is
+still being confirmed. Retry needs a timed wait, which includes "no release
+found" and "adds off", and otherwise answers 409 with code `not_eligible`.
+Retry, Search and `pick` answer that too for an episode that only its show
+keeps and the show does not want: keep the episode first.
+Search also replaces a wait that only new evidence ends and starts again
+after a job has finished. Each new job has its own limit on adds. Retry of
+a waiting pick keeps the picked release. Search answers 409 with code
+`picked` while the title's latest job is a pick, waiting or failed; drop the
+pick first. It answers 409 with code `changed` while the title is kept for
+another episode than its number has now. If the kept one still has no place in
+its show an hour after Keep first noticed (it is nowhere, it is there twice, or
+another kept title is in its place), Search, a candidate review and a pick are
+for the episode that is there now. While such a job goes on, the title stays at
+its number. The file that the title was marked with is not taken again, and
+its release is not added again: Search goes on to the next one, and a pick of it
+fails.
+
+### Preview of a show
+
+`GET /ether/api/kept/{key}/preview` tells which episodes of a show a policy
+would keep. `{key}` is the show's; for one season, name it in `seasons`. A show
+cannot be kept yet: the route changes nothing. It reads the episodes the
+catalogue has stored and what is kept already, and asks no metadata provider,
+no indexer and no account. Only the owner and administrators with Sources
+manage can use it; a Sources viewer gets HTTP 403 with code `forbidden`.
+
+These parameters are the policy, each at most once and never empty:
+
+| Parameter | Keeps | Without it |
+| --- | --- | --- |
+| `seasons` | `all`, seasons as `1,2,5`, or `none`; at most 200, each 1 to 9999. A chosen season is kept as a whole, with the episodes it is still to get; `all` includes new seasons | `all` |
+| `future` | `1`: also every episode of any other season that is out on the UTC day of `since` or later, or whose time is not known | `1` |
+| `since` | The moment `future` counts from, as RFC 3339 time | Now |
+| `specials` | `1`: season 0. Nothing else brings in specials | `0` |
+
+`season` lists the episodes of one season only (0 to 9999, 0 the specials); `page` (from 1)
+and `limit` (1 to 100, 50 without it) page through the episodes. None of the
+three changes the counts.
+
+An episode has the date the title page shows. If the owner locked the date, it is
+the locked one, even where a recorded release has changed what the title page
+shows. The episode is out on that date, or when a playable release of it was recorded, if that was
+earlier. One without a date is out at the latest when a playable release of it
+is recorded or when a later episode of its season or of a later season is out,
+whichever was first, and in any case once the show has ended or if it was
+entered by hand. Other episodes tell nothing about a special. An episode
+whose stored date cannot be read is dated by its release and by later episodes in the
+same way, but the end of the show or an entry by hand does not make it out.
+
+`future` compares `since` with the latest time an episode can have come out. A
+release that is found later therefore never brings an old episode back. A date
+that is filled in or corrected later can change the answer, and so can a wrong
+one, also for the undated episodes before it.
+
+A response has `key`, `title`, `year`, `at` (the time it holds for), `policy`
+as it was understood, `ended`, `order` (the `source` and `kind` of the episode
+order the household sees the show in; a person's own choice of order does not
+count) and:
+
+- `counts`: `included` (kept, and out), `upcoming` (kept once out), `leftOut`,
+  `unknown` and `kept` (kept now by themselves, whatever the policy says).
+  Episodes that the show's provider counts and the catalogue has not stored are
+  `unknown` if the policy would or could keep them, and `leftOut` if not.
+- `complete`: whether it is certain that every episode the policy would keep
+  is stored. It is false when a season the policy would keep was not loaded to
+  the end or is short, also when nobody knows how many episodes are missing and
+  `unknown` is 0. With `future` alone, what is missing from a season does not
+  count if a later season shows that it is older than `since`. A season that is missing altogether, or a list of seasons that
+  was not loaded, counts only if the policy would keep episodes of it: with
+  `seasons=all`, with `future`, or if the policy names that season. For
+  `specials` it counts while the list was not loaded and has no season 0.
+- `next`: the next episode to come that would be kept and has a date.
+- `seasons`: each known or chosen season with `season`, `chosen`, `complete`,
+  `episodes` (how many it has as far as is known) and the same counts. A season
+  that was only announced, without a count, is not `complete`. When a show that
+  TMDB has is seen in a TVDB order, TMDB's specials are added to that order's
+  and nobody counts them all: season 0 is listed and never `complete`, so with
+  `specials` the whole answer never is. An order that was never loaded lists no
+  season at all, season 0 neither.
+- `page`, `limit`, `total` and `episodes`: each stored episode with `key`,
+  `season`, `episode`, `absolute` when the order has it, `title`, `airsAt`
+  when it has a time of its own, `aired`, `state` (`included`, `upcoming` or
+  `left-out`) and `why`, the part of the policy that decided: `season`,
+  `specials` or `future`. An episode kept already has `kept` with `keepId`,
+  `profile`, `mine`, `keptByOthers`, `keptByShow`, and `state` and `status` as
+  in the list.
+
+A copy on an account that belongs to no kept title is not told: only reading
+the accounts would show it. Neither is an episode in a pack that is held for
+another kept episode.
+
+| Status | Code | When |
+| --- | --- | --- |
+| 400 | `invalid_request` | A body, an unknown, repeated or wrong parameter, or a key that is not a rating key |
+| 400 | `kind_not_supported` | The key is not a show's |
+| 403 | `forbidden` | An administrator without Sources manage |
+| 404 | `not_found` | The show is not in the catalogue, or is an adult title |
+| 503 | `keep_unavailable` | Keep is not available on this server |
+| 503 | `keep_upgrading` | An upgrade of Keep has not finished, and an episode on the page is kept |
+| 500 | `keep_failed` | Any other failure |
+
+### Candidate reviews
+
+A candidate review shows the releases Keep's own search finds for a kept
+film or episode and why each one it would not take was ruled out. Only the
+owner and administrators with Sources manage can use the two routes. A
+Sources viewer is refused with HTTP 403 on both: `admins_forbidden` on
+`POST`, as on every Kept change, and `forbidden` on `GET`. Both take no body
+and no query.
+
+`POST` runs one review: one Keep torrent search for the title under its
+stored profile, using the same sources, share, pacing and rules as Keep's
+automatic search, and at the same time one listing read of each debrid
+account that has a library listing (at most 16). It reads no file details,
+checks no cache, adds nothing and changes no job. The search keeps its own
+30-second limit, and one 45-second limit covers the whole review: search,
+account reading and saving. A press can therefore take longer than other
+Kept requests. The stored list is a snapshot of what Keep currently
+considers available: the review trusts the search's own completeness, as
+Keep's automatic search does. A complete search replaces the list, even
+with an empty one; an incomplete search that found torrents from indexer
+sources is stored with `partial` true. An incomplete search that found no
+torrent from an indexer source (library rows do not count), including one
+withheld for missing title evidence, stores nothing: the earlier snapshot
+and its tokens stay, and the press answers 503 `search_failed`. A known
+limit: a source that returns nothing without searching (an anime-only
+indexer asked for a film, a source plugin the tunnel rule refuses, a
+Stremio source with no usable lookup id) counts as a complete answer,
+for the automatic search too, so a review whose only sources are such
+saves an empty list; so does a review with every torrent source disabled.
+Presses for the same title on the
+same server while a review runs share that review; presses on different
+servers of a cluster each run their own. Shutting the server down cancels
+a running review and starts no new one. `GET` returns the
+stored review and asks no indexer or account. Neither the list nor any
+read of keeps loads a stored review, apart from `GET` on this route.
+
+Each review replaces the last, including with an empty list, and is
+removed with the keep, or by a daily clean-up once it is 14 days old: the
+title then has none, as if never reviewed. A response has `state`: `none`
+(never reviewed), `ready`, `expired` (six hours after `searchedAt`, by the
+database clock) or `stale` (the keep's profile or settings, or the bound
+release, changed since). An expired or stale list is still returned, without tokens.
+`searchedAt`, `pickableUntil` and `profile` describe it. `pinned` is true
+while a strict pin chooses the release. `coverage` lists the kinds of
+Keep's own source refusals the search met, as on a job. `heldIncomplete`
+is true unless every active debrid account was read completely by a
+listing that can prove a release is not there; accounts without a listing
+(Premiumize, Debridge) and presence-only or rolling listings (TorBox,
+Torrin, Debrid-Link, Offcloud) leave it true. `nonTorrents` counts other protocols left out, which Keep cannot
+keep yet. `omitted` counts releases left off the list: at most 128
+eligible and 64 ruled-out releases are kept, within a size limit.
+
+`eligible` lists the releases Keep would take, best first, and `ruledOut`
+the rest, in the order the release console uses. Each has `rank`, `name`,
+`source`, `origin` when known, `size`, `publishedAt` when known,
+`quality` (`height`, `source`, `videoCodec`, `hdr10`, `dolbyVision`,
+`audioCodec`, `atmos`, `channels`, `edition`, `group`, `languages`) and
+`held`: `held` (finished on an account), `pending` (on an account, not
+finished, including waiting for a file selection), `none` (`heldIncomplete`
+is false and no account has it) or `unknown` (`heldIncomplete` is true
+and no account shows it, or the release has no info hash).
+`current` is true for the release the title is bound to. Names, sources
+and origins that could carry a link, a credential, a hash or control
+characters read `Release name hidden`; a row whose `name` is hidden has
+`nameHidden: true`, and a hidden name also hides the `edition` and `group`
+read from it. On a `ready` list an eligible
+release with a known source has an opaque `token`. A ruled-out release has
+`reason`, one of `resolution_below`, `resolution_above`,
+`quality_excluded`, `size`, `cam_screener`, `hardcoded_subs`,
+`blocked_format`, `release_preference`, `blocked_term_group`,
+`audio_language`, `audio_unverified`, `language`, `fallback_only`,
+`below_minimum_score`, `title_mismatch`, `episode_mismatch`,
+`year_mismatch`, `air_date`, `runtime`, `posted_early`,
+`identity_uncertain`, `not_media`, `passworded`, `sample`, `marked_bad`,
+`title_blocked`, `no_info_hash` or `not_eligible` (any other reason). No
+response carries links, magnets, info hashes, release or item IDs,
+credentials or cache claims.
+
+| Status | Code | When |
+| --- | --- | --- |
+| 400 | `invalid_request` | A body, a query or a key that is not a rating key |
+| 400 | `kind_not_supported` | A show or season key |
+| 403 | `admins_forbidden` | `POST` by an administrator without Sources manage |
+| 403 | `forbidden` | `GET` by an administrator without Sources manage |
+| 404 | `not_found` | The title is not kept as a film or episode |
+| 409 | `pinned` | `POST` while a strict pin chooses the release |
+| 409 | `not_released` | `POST` for a title that is not out yet |
+| 409 | `changed` | The keep, its profile or the bound release changed during the review; or another episode is still kept under this number, because the show's numbers changed. Nothing was stored |
+| 503 | `search_failed` | The search failed, or was incomplete and found no torrent from an indexer source, or the title could not be read from the catalogue; nothing was stored and the earlier list stays |
+| 503 | `keep_unavailable` | Keep is not available on this server, or the server is shutting down |
+| 503 | `keep_upgrading` | The upgrade that adds candidate reviews has not finished |
+| 500 | `keep_failed` | Any other failure |
+
+### Season searches
+
+A season search asks the sources once for the whole season of a kept
+episode and makes a list like a candidate review's, packs and single
+episodes, for every kept episode of that season, each by its own keep's
+profile. It starts only when someone asks for it. The two routes take the key
+of a kept episode, have the same access and the same rules for body and query
+as a candidate review, and leave the title's own review as it is.
+
+`POST` returns the pressed episode's list. The other kept episodes of the
+season have theirs from the same search under `GET`. It looks at the 100
+nearest to the pressed one and ranks those that are out; any other kept episode
+answers with `unranked`. A season is searched at most once in ten minutes, from
+whichever of its episodes, on every server of a cluster, and whatever came of
+the search: a `POST` within that time asks nobody and returns what is stored.
+Only an episode that was kept or got another number, or whose profile or bound
+release changed, since that search began can start another, one press more also when that happened
+while it ran. An indexer is first asked one query by ID. If that finds nothing,
+the other queries follow in groups of up to four, or one by one when the
+indexer has a daily limit or is behind Prowlarr, and the first group that finds
+something ends the search. One that has nothing for the season is asked every
+query it supports: up to three by ID, four for each title the show is searched
+by, and up to four more to find out which of its categories to use. Answers are
+kept like those of Keep's other searches, up to six hours, so a later search
+can bring the same list without a request. The whole press takes at most 55
+seconds. A complete search that finds nothing is a result too: its empty lists
+replace the earlier ones. A search that fails, or that is incomplete and has a
+result for no episode, stores nothing: the earlier lists and their tokens stay,
+and the press answers 503 `search_failed`.
+
+The response is a candidate review's, with these fields besides:
+
+- `season`: the season that was searched, once there was a search.
+- `search`: how the season's last search stands: `searching`, `done` or
+  `failed`. The list can be of the one before it.
+- `nextSearchAt`: when the season can be searched again. It is missing for an
+  episode that changed since the last search began: it can be at once.
+- `withheld`: true when the search answered but too little is known of this
+  episode to rank what it found.
+- `unranked`: true when the search answered but made no list for this episode:
+  it was beyond the 100 ranked, not out, not readable in the catalogue in
+  time, still kept for another episode than its number has now, or it changed
+  while the search ran.
+- `pack`, on a row that can hold several episodes: `seasons`, the seasons its
+  name gives; `contents`; `keptEpisodes`, the numbers of the kept episodes of
+  this season it has; and `accounts`, each configured account that has the
+  torrent, with `account` (its ID), `name`, `service` and `finished`. The
+  row's `size` is 0 when the source gave only that of one file.
+  `contents` is `named` when the release name lists the episodes, `known` when
+  a file list Ether already stored has been read for them, and `unknown` in
+  every other case: when the name says only the season, when releases may
+  number an episode in more than one way, and for a pack that no episode may
+  have. `keptEpisodes` is then empty, because nobody knows yet what the pack
+  has.
+
+A row of another single episode is left out. Everything else a rule refused is
+under `ruledOut` with its reason, a pack of the wrong season included.
+A token is used with `POST /ether/api/kept/{key}/pick` like any other, and a
+pick ends the tokens of both lists of its title. It takes the release for
+this one episode. The others do not take a pack from the pick alone: they use
+it only once one of them is bound to it by an ordinary match. The job of such a pick looks for its release by a season
+search at the source it came from, and asks no other. The pick ends as no
+longer listed when that source answers without the release, or is removed or
+switched off. While the source cannot be reached or refuses Keep, as a site
+that is signed out does, the pick waits. In a cluster where one
+server still runs an older version, that server searches for the episode
+alone, and can end the pick as no longer listed; it adds nothing else in its
+place. A pick made on that server does not end the tokens of the season's
+list.
+
+There is no season search for a film, a special, a show whose releases go
+by date, or an episode whose type the owner set by hand or that has an attached
+source. An anime is searched by its season in the catalogue, not by
+absolute numbers.
+
+| Status | Code | When |
+| --- | --- | --- |
+| 409 | `season_not_supported` | `POST` for a title that has no season to search |
+
+The other answers are those of a candidate review. `changed` says that another
+episode is still kept under the pressed number, because the show's numbers
+changed. When an episode changes during the search, only its own list is left
+out. A list goes when its episode gets another number.
+
+### Picking a release
+
+`POST /ether/api/kept/{key}/pick` takes exactly `{"token": "..."}`, a token
+of an eligible release on the title's `ready` candidate list or its list from a
+season search, and returns
+`batch`. Only the owner and administrators with Sources manage can pick or
+drop a pick. The server takes the exact release (its source, release, info
+hash and file) from what the review stored; the request names nothing else.
+A pick replaces a waiting job or follows a finished one, in a batch of its
+own, and revokes every token of both lists: another manager's older list can
+no longer pick. The rows stay readable. The job then looks only for that
+release. If the release is already on an account it is bound without an
+add. Otherwise it is added (one job, at most ten sends) where adds are on;
+where they are off the pick waits, kept, with outcome `adds-off`. Temporary
+errors wait on the same release. The pick fails, and never moves to another
+release, when the provider refuses the release, the add fails or does not
+arrive, the job's sends run out, or a complete search no longer lists the
+release. On a title marked `renumbered` it also fails, with `wrong-file`, when
+the release is the torrent the title was marked with, unless an account has that
+with another file for the title. A search that misses some sources keeps
+waiting. On a title that is already `ready` the bound release stays bound until the picked one
+is verified and bound in its place; nothing is deleted from any account.
+
+`DELETE /ether/api/kept/{key}/pick` takes no body and returns `cleared`. It
+drops the title's pick, waiting or failed, and revokes the list's tokens. A
+title with nothing bound goes back to automatic matching with a new job; a
+bound title keeps its release and gets no job.
+
+| Status | Code | When |
+| --- | --- | --- |
+| 400 | `invalid_request` | A query, a key that is not a rating key, a `POST` body other than one non-empty `token`, or a `DELETE` body |
+| 400 | `kind_not_supported` | A show or season key |
+| 403 | `admins_forbidden` | An administrator without Sources manage |
+| 404 | `not_found` | The title is not kept as a film or episode |
+| 409 | `busy` | The title's job is queued or running, or an add of the title is still being confirmed |
+| 409 | `pinned` | A strict pin chooses the release |
+| 409 | `choice_stale` | The token is unknown or revoked, or the list is older than six hours or no longer matches the keep, its profile, its episode or the bound release |
+| 409 | `changed` | Another episode is still kept under this number, because the show's numbers changed |
+| 409 | `no_pick` | `DELETE` when the title has no pick |
+| 503 | `keep_unavailable` | Keep is not available on this server, or the server is shutting down |
+| 503 | `keep_upgrading` | The upgrade that adds candidate reviews has not finished |
+| 500 | `keep_failed` | Any other failure |
+
 ## Manage viewers
 
 These writes use a full owner API token. Paired MCP clients with full access
