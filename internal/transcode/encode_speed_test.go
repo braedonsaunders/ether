@@ -1,9 +1,12 @@
 package transcode
 
 import (
+	"context"
+	"errors"
 	"testing"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
@@ -182,4 +185,44 @@ func TestEncodeSpeedWindowLimits(t *testing.T) {
 			t.Fatalf("stale progress left sampler state: %+v", sample)
 		}
 	})
+}
+
+func TestEncodeBehind(t *testing.T) {
+	const second = time.Second
+	f := newEncodeSpeedFixture(core.ProtocolHLS)
+	behind := func(at time.Duration, want bool) {
+		t.Helper()
+		f.now = f.r.started.Add(at)
+		if got := f.s.m.EncodeBehind(); got != want {
+			t.Errorf("behind after %s: %v", at, got)
+		}
+	}
+	behind(second, false)
+	f.sample(2*second, 4*second)
+	f.sample(4*second, 8*second)
+	behind(4*second, false)
+	f.sample(6*second, 9*second)
+	behind(6*second, true) // at the first slow sample
+	f.sample(8*second, 13*second)
+	behind(35*second, true)
+	behind(36*second, false)
+}
+
+func TestTryBackgroundSlotDoesNotWait(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	m := &Manager{cfg: config.Transcode{MaxTranscodes: 1}}
+	_, release, err := m.TryBackgroundSlot(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := m.TryBackgroundSlot(ctx); !errors.Is(err, ErrTooManyTranscodes) {
+		t.Errorf("second place: %v", err)
+	}
+	release()
+	if _, release, err := m.TryBackgroundSlot(ctx); err != nil {
+		t.Error(err)
+	} else {
+		release()
+	}
 }

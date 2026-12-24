@@ -103,6 +103,14 @@ func (p *previewSpans) isOdd() bool {
 // at (title time). It reads the source once, or twice when the frame turns
 // out to be longer than expected.
 func (m *Manager) previewClip(ctx context.Context, g *generation, at time.Duration) ([]byte, error) {
+	return m.previewClipFrom(ctx, g, at, m.readPreviewSpan)
+}
+
+// previewSpanReader reads one range of a title. With an error it returns what
+// came before it.
+type previewSpanReader func(ctx context.Context, g *generation, off, length int64) ([]byte, error)
+
+func (m *Manager) previewClipFrom(ctx context.Context, g *generation, at time.Duration, read previewSpanReader) ([]byte, error) {
 	info := g.infoSnapshot()
 	mp4 := info.KeyframesSource == core.KeyframeIndexMP4SIDX
 	if !mp4 && info.KeyframesSource != core.KeyframeIndexMKVCues || g.preview.isOdd() {
@@ -123,7 +131,7 @@ func (m *Manager) previewClip(ctx context.Context, g *generation, at time.Durati
 	if end <= point.Offset {
 		return nil, core.ErrNotAvailable // a stored index that does not fit the file
 	}
-	clip, err := m.readPreviewClip(ctx, g, point, end, tm.Points[0].Offset, mp4)
+	clip, err := m.readPreviewClip(ctx, g, point, end, tm.Points[0].Offset, mp4, read)
 	if errors.Is(err, errPreviewLayout) {
 		g.preview.noteOdd()
 		m.log.Debug("seek preview frame left to a container seek", "session", g.sess.id, "at", at, "offset", point.Offset)
@@ -131,7 +139,7 @@ func (m *Manager) previewClip(ctx context.Context, g *generation, at time.Durati
 	return clip, err
 }
 
-func (m *Manager) readPreviewClip(ctx context.Context, g *generation, point IndexPoint, end, first int64, mp4 bool) (clip []byte, err error) {
+func (m *Manager) readPreviewClip(ctx context.Context, g *generation, point IndexPoint, end, first int64, mp4 bool, read previewSpanReader) (clip []byte, err error) {
 	started := time.Now()
 	// The bytes come from strangers. A layout nobody has thought of costs a
 	// picture, not the server.
@@ -141,7 +149,7 @@ func (m *Manager) readPreviewClip(ctx context.Context, g *generation, point Inde
 			clip, err = nil, errPreviewLayout
 		}
 	}()
-	head, err := m.readPreviewHead(ctx, g, first, mp4)
+	head, err := m.readPreviewHead(ctx, g, first, mp4, read)
 	if err != nil {
 		return nil, err
 	}
@@ -157,7 +165,7 @@ func (m *Manager) readPreviewClip(ctx context.Context, g *generation, point Inde
 			// one costs nothing and often holds the end of a longer frame.
 			stop += (firstReadAlign - stop%firstReadAlign) % firstReadAlign
 		}
-		more, readErr := m.readPreviewSpan(ctx, g, point.Offset+int64(len(data)), min(stop-point.Offset, limit)-int64(len(data)))
+		more, readErr := read(ctx, g, point.Offset+int64(len(data)), min(stop-point.Offset, limit)-int64(len(data)))
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
@@ -208,9 +216,13 @@ func (m *Manager) readPreviewSpan(ctx context.Context, g *generation, off, lengt
 	return out.Bytes(), errors.Join(rerr, werr)
 }
 
-func (m *Manager) readPreviewHead(ctx context.Context, g *generation, first int64, mp4 bool) (*previewHead, error) {
+func (m *Manager) readPreviewHead(ctx context.Context, g *generation, first int64, mp4 bool, read previewSpanReader) (*previewHead, error) {
 	g.preview.headMu.Lock()
 	defer g.preview.headMu.Unlock()
+	return g.previewHeadLocked(ctx, first, mp4, read)
+}
+
+func (g *generation) previewHeadLocked(ctx context.Context, first int64, mp4 bool, read previewSpanReader) (*previewHead, error) {
 	if g.preview.head != nil {
 		return g.preview.head, nil
 	}
@@ -247,7 +259,7 @@ func (m *Manager) readPreviewHead(ctx context.Context, g *generation, first int6
 			want = min(limit, previewSpanFirst)
 		}
 		var more []byte
-		more, readErr = m.readPreviewSpan(ctx, g, have, want-have)
+		more, readErr = read(ctx, g, have, want-have)
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}

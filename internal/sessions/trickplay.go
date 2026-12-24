@@ -152,6 +152,17 @@ func (b *Broker) ensureTrickplay(ctx context.Context, s *brokerSession, until ti
 	}
 }
 
+// followTrickplay tells a provider that makes previews ahead of time where the
+// viewer is. A local file needs none: it answers each seek at once.
+func (b *Broker) followTrickplay(ctx context.Context, s *brokerSession, position time.Duration) {
+	ahead, ok := b.deps.Trickplay.(core.TrickplayAhead)
+	if !ok || !ahead.TrickplayAhead() || s.live || s.playID == "" ||
+		b.localPreviewLifetime(b.deps.Playback.InputURL(s.playID)) != nil {
+		return
+	}
+	b.ensureTrickplay(ctx, s, position)
+}
+
 func (b *Broker) trickplayBindingCurrent(s *brokerSession, ps *core.PlaySession) bool {
 	if s.versionHandle != "" && s.exactRelease == "" {
 		return false

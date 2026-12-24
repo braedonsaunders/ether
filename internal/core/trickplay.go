@@ -180,6 +180,11 @@ type TrickplayDemand interface {
 	RequestTrickplay(context.Context, TrickplaySource)
 }
 
+// TrickplayAhead reports whether the provider makes frames before anybody asks
+// for one. It then wants an Ensure without a request for each playback report,
+// with the position in AvailableUntil.
+type TrickplayAhead interface{ TrickplayAhead() bool }
+
 // TrickplayFailures reports terminal failure for a release or requested window.
 // A nil request checks release-wide failure only.
 type TrickplayFailures interface {

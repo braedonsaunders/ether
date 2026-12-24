@@ -25,6 +25,7 @@ type previewInput struct {
 	ctx               context.Context
 	path              string
 	clip              []byte // a whole file in memory instead of a view of the source
+	clipAt            int64  // when set, clip is only the part of the title's file from here on
 	subtitle          bool
 	local             bool
 	transportSubtitle bool
@@ -36,7 +37,7 @@ type previewInput struct {
 // PreviewInput issues a bounded, expiring reader for a current loopback URL.
 func (m *Manager) PreviewInput(ctx context.Context, input string) (string, func(), error) {
 	if m.LocalPreviewLifetime(input) != nil {
-		url, _, release, err := m.scopedBackgroundInput(ctx, input, nil, localPreviewReadBudget, true, false, false)
+		url, _, release, err := m.scopedBackgroundInput(ctx, input, nil, 0, localPreviewReadBudget, true, false, false)
 		return url, release, err
 	}
 	return m.newPreviewInput(ctx, input, nil)
@@ -89,7 +90,7 @@ func (m *Manager) ImageSubtitleInput(ctx context.Context, input string) (string,
 		// Blu-ray transport stream can spend most of a GiB on that span.
 		budget = 1152 << 20
 	}
-	url, job, release, err := m.scopedBackgroundInput(ctx, input, nil, budget, false, true, transport)
+	url, job, release, err := m.scopedBackgroundInput(ctx, input, nil, 0, budget, false, true, transport)
 	if err != nil {
 		return "", nil, err
 	}
@@ -100,18 +101,18 @@ func (m *Manager) ImageSubtitleInput(ctx context.Context, input string) (string,
 }
 
 func (m *Manager) newPreviewInput(ctx context.Context, input string, clip []byte) (string, func(), error) {
-	url, _, release, err := m.scopedBackgroundInput(ctx, input, clip, previewReadBudget, false, false, false)
+	url, _, release, err := m.scopedBackgroundInput(ctx, input, clip, 0, previewReadBudget, false, false, false)
 	return url, release, err
 }
 
-func (m *Manager) scopedBackgroundInput(ctx context.Context, input string, clip []byte, budget int64, local, subtitle, transportSubtitle bool) (string, *previewInput, func(), error) {
+func (m *Manager) scopedBackgroundInput(ctx context.Context, input string, clip []byte, clipAt, budget int64, local, subtitle, transportSubtitle bool) (string, *previewInput, func(), error) {
 	path, ok := strings.CutPrefix(input, m.baseURL)
 	if !ok || !strings.HasPrefix(path, "/src/") || strings.ContainsAny(path, "?#") {
 		return "", nil, nil, core.ErrNotAvailable
 	}
 	token := rand.Text()
 	ctx, cancel := context.WithCancel(ctx)
-	job := &previewInput{ctx: ctx, path: path, clip: clip, local: local, subtitle: subtitle, transportSubtitle: transportSubtitle}
+	job := &previewInput{ctx: ctx, path: path, clip: clip, clipAt: clipAt, local: local, subtitle: subtitle, transportSubtitle: transportSubtitle}
 	job.remaining.Store(budget)
 	m.previewInputs.Store(token, job)
 	return input + "?background=1&preview=" + token, job, func() {

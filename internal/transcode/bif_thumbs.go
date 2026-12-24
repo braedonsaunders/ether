@@ -46,6 +46,7 @@ type Thumbnails struct {
 	sem    chan struct{}
 	wg     sync.WaitGroup
 	diskMu sync.Mutex // serializes cache replacement and trimming
+	saveMu sync.Mutex // held from the snapshot of a title to its file, before mu
 
 	mu                  sync.Mutex
 	entries             map[string]*thumbEntry
@@ -60,6 +61,7 @@ type Thumbnails struct {
 	previewInput        func(context.Context, string) (string, func(), error)
 	indexedPreviewInput func(context.Context, string, time.Duration) (string, func(), error)
 	hardware            func(*core.StreamInfo) previewDecoder
+	ahead               previewAhead
 }
 
 var (
@@ -79,6 +81,7 @@ type ThumbOptions struct {
 	PreviewInput        func(context.Context, string) (string, func(), error)
 	IndexedPreviewInput func(context.Context, string, time.Duration) (string, func(), error)
 	Hardware            func(*core.StreamInfo) previewDecoder
+	Ahead               PreviewAhead
 
 	Runner Runner
 	FFmpeg string
@@ -186,6 +189,7 @@ func NewThumbnails(o ThumbOptions) *Thumbnails {
 		ctx: ctx, cancel: cancel, sem: make(chan struct{}, o.MaxConcurrent),
 		entries: map[string]*thumbEntry{}, running: map[string]*thumbJob{},
 		seekSheetTimeout: o.SeekSheetTimeout,
+		ahead:            newPreviewAhead(o.Ahead),
 	}
 }
 
@@ -249,6 +253,7 @@ func (t *Thumbnails) EnsureTrickplay(_ context.Context, src core.TrickplaySource
 		return
 	}
 	if t.demand && src.Request == nil {
+		t.followPlay(src)
 		return
 	}
 	if src.Request != nil {
@@ -263,6 +268,7 @@ func (t *Thumbnails) EnsureTrickplay(_ context.Context, src core.TrickplaySource
 		t.mu.Unlock()
 		return
 	}
+	t.ahead.yieldLocked()
 	e := t.entryLocked(src.ReleaseID)
 	if src.LocalLifetime != nil && t.demand {
 		e.local = true
@@ -363,6 +369,7 @@ func (t *Thumbnails) CancelTrickplay(releaseID string) {
 		job.pending = nil
 		job.cancel()
 	}
+	t.ahead.leaveLocked(releaseID)
 	t.mu.Unlock()
 }
 
@@ -771,7 +778,7 @@ func (t *Thumbnails) evictForBytesLocked(keep string, extra int64) bool {
 	for total > t.maxBytes || len(t.entries) > t.maxReleases {
 		victim, victimSeq := "", uint64(0)
 		for id, e := range t.entries {
-			if id == keep || t.running[id] != nil {
+			if id == keep || t.running[id] != nil || id == t.ahead.key {
 				continue
 			}
 			if victim == "" || e.seq < victimSeq {

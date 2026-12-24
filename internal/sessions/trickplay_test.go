@@ -325,6 +325,80 @@ func TestTrickplayBlockedRevisionDoesNotBlockStop(t *testing.T) {
 	}
 }
 
+type aheadTrickplay struct {
+	memTrickplay
+	on bool
+}
+
+func (m *aheadTrickplay) TrickplayAhead() bool { return m.on }
+
+type localPreviewPlayback struct {
+	*fakePlayback
+	local context.Context
+}
+
+func (p localPreviewPlayback) LocalPreviewLifetime(string) context.Context { return p.local }
+
+// A provider that makes previews ahead of time hears where each viewer is and
+// when the last one leaves, for every protocol. With that off it hears nothing.
+func TestTimelineFollowsPlayForPreviewsAhead(t *testing.T) {
+	for _, protocol := range []frontend.Protocol{"plex", "jellyfin", "vela"} {
+		t.Run(string(protocol), func(t *testing.T) {
+			ctx := t.Context()
+			raw := &aheadTrickplay{}
+			owner := trickplay.New(raw)
+			defer owner.Close()
+			source := &core.PlaySession{ID: "play", Resolution: &core.Resolution{Release: core.Release{ID: "rel-1"}}}
+			play := localPreviewPlayback{fakePlayback: &fakePlayback{sessions: map[string]*core.PlaySession{"play": source}}}
+			active := func(context.Context, int64) (*core.Viewer, error) { return &core.Viewer{ID: 7}, nil }
+			events := NewEventBus(nil, active)
+			defer events.Close()
+			s := &brokerSession{public: frontend.Session{ID: "s", ViewerID: 7, Protocol: protocol}, playID: "play"}
+			b := &Broker{deps: BrokerDeps{SurfacePolicy: testSessionPolicy, Trickplay: owner.Borrow(), Playback: play, Now: time.Now, Events: events}, sessions: map[string]*brokerSession{"s": s},
+				retired: make(map[string]retiredSession), owners: NewPlaybackOwners(), bindings: NewBindingTable[frontend.PlayIntent]()}
+			report := func(state string, at time.Duration) {
+				b.applyTimelineEffects(ctx, s, &core.Viewer{ID: 7}, frontend.Timeline{State: state, Position: at})
+			}
+			report("playing", 10*time.Second)
+			if len(raw.ensured) != 0 || s.trickplay != nil {
+				t.Fatal("followed a play with previews ahead of time off")
+			}
+			raw.on = true
+			report("playing", 20*time.Second)
+			report("paused", 30*time.Second)
+			if len(raw.ensured) != 2 || raw.ensured[1].AvailableUntil != 30*time.Second || raw.ensured[1].Request != nil ||
+				raw.ensured[1].ReleaseID != logicalPreviewKey("rel-1") || !raw.ensured[1].Current() {
+				t.Fatalf("reports: %+v", raw.ensured)
+			}
+			report("stopped", 40*time.Second)
+			if len(raw.ensured) != 2 {
+				t.Error("followed a play that has stopped")
+			}
+			if err := b.stopLocked(ctx, s); err != nil {
+				t.Fatal(err)
+			}
+			if raw.ensured[1].Current() {
+				t.Error("the source still counts as playing")
+			}
+			if protocol != "plex" && len(raw.canceled) != 1 { // Plex applies its own idle rule
+				t.Errorf("left %d times", len(raw.canceled))
+			}
+			s.trickplay = nil
+			play.sessions["play"], b.sessions["s"] = source, s
+			report("playing", 45*time.Second)
+			if len(raw.ensured) != 3 {
+				t.Fatal("a new play is not followed")
+			}
+			play.local = ctx
+			b.deps.Playback = play
+			report("playing", 50*time.Second)
+			if len(raw.ensured) != 3 {
+				t.Error("followed a local file")
+			}
+		})
+	}
+}
+
 func logicalPreviewKey(id string) string {
 	return core.TrickplayCacheKey(&core.PlaySession{Resolution: &core.Resolution{Release: core.Release{ID: id}}})
 }

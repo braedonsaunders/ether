@@ -1269,7 +1269,7 @@ func (m *Manager) serveLoopback(w http.ResponseWriter, r *http.Request) {
 		etag:        `"` + g.releaseID() + "-" + g.token[:8] + `"`,
 		contentType: contentTypeForInfo(g.infoSnapshot(), g.src.Name(), sourceMIME(g.src)),
 	}
-	if preview != nil && preview.clip != nil {
+	if preview != nil && preview.clip != nil && preview.clipAt == 0 {
 		rep.size = int64(len(preview.clip))
 	}
 	readCtx := context.WithValue(withViewPolicy(r.Context(), r), encoderRangeKey{}, true)
@@ -1319,6 +1319,10 @@ func (m *Manager) serveLoopback(w http.ResponseWriter, r *http.Request) {
 	}
 	rep.body = func(w io.Writer, start, length int64) error {
 		if preview != nil && preview.clip != nil {
+			start -= preview.clipAt
+			if start < 0 || start > int64(len(preview.clip)) || length > int64(len(preview.clip))-start {
+				return core.ErrNotAvailable // nothing else is here, and nobody asks the source for it
+			}
 			_, err := w.Write(preview.clip[start : start+length])
 			return err
 		}

@@ -103,6 +103,17 @@ func (m *Manager) measuredEncodeSpeed(spec runSpec, cmd Command) float64 {
 	return sample.speed
 }
 
+// encodeBehindHold is how long after its last slow sample a conversion still
+// counts as behind.
+const encodeBehindHold = 30 * time.Second
+
+// EncodeBehind reports whether a video conversion that somebody watches ran
+// slower than its video just now. Work that can wait leaves it the processor.
+func (m *Manager) EncodeBehind() bool {
+	at := m.encodeBehindAt.Load()
+	return at != 0 && m.now().Sub(time.Unix(0, at)) < encodeBehindHold
+}
+
 type encodeSpeedSample struct {
 	at    time.Time
 	speed float64
@@ -205,6 +216,7 @@ func (s *Session) observeEncodeSpeedLocked(r *run) {
 		m.encodeSpeeds = lru.New(lru.Options[encodeSpeedKey, encodeSpeedSample]{MaxEntries: 512})
 	}
 	if speed < slowEncodeSpeed {
+		m.encodeBehindAt.Store(now.UnixNano())
 		sample.slow++
 	} else {
 		sample.slow = 0

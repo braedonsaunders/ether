@@ -42,6 +42,7 @@ func (t *Thumbnails) SetPreviewEnabled(enabled bool) {
 			job.canceled, job.pending = true, nil
 			job.cancel()
 		}
+		t.ahead.leaveAllLocked()
 	}
 }
 
@@ -891,6 +892,9 @@ func (t *Thumbnails) persistPreview(key string, toneMapped bool) {
 	if t.cacheDir == "" {
 		return
 	}
+	// The last one to write has the latest frames.
+	t.saveMu.Lock()
+	defer t.saveMu.Unlock()
 	t.mu.Lock()
 	entry := t.entries[key]
 	frames := make([]BIFFrame, 0, len(entry.frames))

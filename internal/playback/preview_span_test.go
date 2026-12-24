@@ -82,7 +82,7 @@ func (s *previewReadSource) take(first int64) (frames, headers []mp4Range) {
 	return frames, headers
 }
 
-type previewReadEngine struct{ src *previewReadSource }
+type previewReadEngine struct{ src core.MediaSource }
 
 func (e previewReadEngine) Open(context.Context, string, []byte) (core.MediaSource, error) {
 	return e.src, nil
@@ -202,7 +202,7 @@ const previewTestSlots = 5
 
 // playPreviewFixture starts a play of file from a remote source. start is
 // what FFprobe finds and the native probe leaves open.
-func playPreviewFixture(t *testing.T, ffmpeg string, file []byte, start time.Duration) (h *harness, src *previewReadSource, info core.MediaInfo, input string) {
+func playPreviewFixture(t *testing.T, ffmpeg string, file []byte, start time.Duration, wrap ...func(*previewReadSource) core.MediaSource) (h *harness, src *previewReadSource, info core.MediaInfo, input string) {
 	t.Helper()
 	ffprobe, err := exec.LookPath("ffprobe")
 	if err != nil {
@@ -214,8 +214,12 @@ func playPreviewFixture(t *testing.T, ffmpeg string, file []byte, start time.Dur
 	}
 	t.Cleanup(func() { _ = tc.Close() })
 	src = &previewReadSource{Reader: bytes.NewReader(file)}
+	var opened core.MediaSource = src
+	for _, w := range wrap {
+		opened = w(src)
+	}
 	h = newHarness(t, nil, []string{"track-source"}, func(h *harness, o *Options) {
-		h.testEngine, h.testTranscode = previewReadEngine{src}, tc
+		h.testEngine, h.testTranscode = previewReadEngine{opened}, tc
 		h.nativeProbe = func(ctx context.Context, src core.MediaSource) (*core.MediaInfo, error) {
 			info, err := transcode.ProbeSource(ctx, src, src.Size())
 			if err == nil && start != 0 {
@@ -589,7 +593,7 @@ func TestSeekPreviewPacketsLeaveSeeksTheirLimit(t *testing.T) {
 		}
 		thumbs := transcode.NewThumbnails(transcode.ThumbOptions{FFmpeg: ffmpeg, OnDemand: true, Interval: 2 * time.Second, SeekSheetTimeout: 25 * time.Second,
 			Logger: slog.New(slog.DiscardHandler), PreviewInput: func(ctx context.Context, input string) (string, func(), error) {
-				url, job, release, err := h.m.scopedBackgroundInput(ctx, input, nil, previewReadBudget, false, false, false)
+				url, job, release, err := h.m.scopedBackgroundInput(ctx, input, nil, 0, previewReadBudget, false, false, false)
 				return url, func() {
 					mu.Lock()
 					used[url] = previewReadBudget - job.remaining.Load()

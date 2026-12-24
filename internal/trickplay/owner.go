@@ -99,6 +99,11 @@ func (p *borrowed) TrickplayEnabled() bool {
 	return ok && demand.TrickplayEnabled()
 }
 
+func (p *borrowed) TrickplayAhead() bool {
+	ahead, ok := p.TrickplayProvider.(core.TrickplayAhead)
+	return ok && ahead.TrickplayAhead()
+}
+
 func (p *borrowed) TrickplayFailed(id string, request *core.TrickplayRequest) bool {
 	failures, ok := p.TrickplayProvider.(core.TrickplayFailures)
 	return ok && failures.TrickplayFailed(id, request)
