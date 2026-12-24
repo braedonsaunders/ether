@@ -67,7 +67,9 @@ func TestNZBCheckNext(t *testing.T) {
 		"not to be proven after a missing article": {first, {after: time.Hour, result: unsure, on: "s", status: present, due: 30 * day, why: NZBWhyUnproven}},
 		"cannot be read": {{after: day, result: unread, on: "s", status: present, due: 30 * time.Minute, why: NZBWhyUnread}, {after: 7*day - 20*time.Minute, result: unread, on: "s", status: present, due: 20 * time.Minute, why: NZBWhyUnread},
 			{after: 20 * time.Minute, result: unread, on: "s", status: present, missed: true, due: time.Hour, whole: true, why: NZBWhyUnread}, {after: time.Hour, result: unread, on: "s", status: lost, missed: true, due: 7 * day, whole: true, why: NZBWhyUnread}},
-		"can be read again": {{after: day, result: unread, on: "s", status: present, due: 30 * time.Minute, why: NZBWhyUnread}, silent(day, time.Hour), {after: 6 * day, result: unread, on: "s", status: present, due: 2 * time.Hour, why: NZBWhyUnread}},
+		"can be read again": {{after: day, result: unread, on: "s", status: present, due: 30 * time.Minute, why: NZBWhyUnread}, good, {after: 7 * day, result: unread, on: "s", status: present, due: 30 * time.Minute, why: NZBWhyUnread}},
+		"no answer while it cannot be read": {{after: day, result: unread, on: "s", status: present, due: 30 * time.Minute, why: NZBWhyUnread}, {after: day, on: "s", status: present, due: time.Hour, why: NZBWhyUnread},
+			{after: 6 * day, result: unread, on: "s", status: present, missed: true, due: time.Hour, whole: true, why: NZBWhyUnread}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			now := testEpoch

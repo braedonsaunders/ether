@@ -195,13 +195,10 @@ func (c NZBCheck) next(set string, r NZBResult, now time.Time, spread float64) n
 	if c.Asked != set { // what another set lacked says nothing of this one
 		n.missed, n.state.Trouble, n.state.Waits = time.Time{}, 0, 0
 	}
-	if r.Answer != NZBUnread {
-		if n.state.Unread = 0; n.state.Why == NZBWhyUnread {
+	if r.Answer == NZBThere || r.Answer == NZBUnsure || r.Answer == NZBGone {
+		if n.state.Trouble, n.state.Unread = 0, 0; n.state.Why == NZBWhyUnread {
 			n.state.Why = ""
 		}
-	}
-	if r.Answer == NZBThere || r.Answer == NZBUnsure || r.Answer == NZBGone {
-		n.state.Trouble = 0
 	}
 	past := func(since int64, d time.Duration) bool { return since != 0 && !now.Before(fromMS(since).Add(d)) }
 	wait := func(why string) nzbNext {
