@@ -921,10 +921,11 @@ func (m *Manager) copyRange(ctx context.Context, w io.Writer, g *generation, off
 	}
 	pool := &m.bufs
 	depth := m.opts.ReadAhead
-	if indexedPreview || core.IsSubtitleRead(ctx) {
+	singleRead, _ := ctx.Value(singleReadKey{}).(bool)
+	if indexedPreview || singleRead || core.IsSubtitleRead(ctx) {
 		depth = 0
 	}
-	if core.IsSubtitleWindowRead(ctx) {
+	if core.IsSubtitleWindowRead(ctx) || singleRead && length > int64(m.opts.ChunkSize) {
 		// One bounded HTTP range becomes one source read. Usenet can
 		// fetch its articles together while this response is waiting.
 		pool = &m.analysisBufs
@@ -1268,8 +1269,8 @@ func (m *Manager) serveLoopback(w http.ResponseWriter, r *http.Request) {
 		etag:        `"` + g.releaseID() + "-" + g.token[:8] + `"`,
 		contentType: contentTypeForInfo(g.infoSnapshot(), g.src.Name(), sourceMIME(g.src)),
 	}
-	if preview != nil && len(preview.header) != 0 {
-		rep.size = min(previewReadBudget, rep.size+int64(len(preview.header))-preview.cluster)
+	if preview != nil && preview.clip != nil {
+		rep.size = int64(len(preview.clip))
 	}
 	readCtx := context.WithValue(withViewPolicy(r.Context(), r), encoderRangeKey{}, true)
 	if r.URL.Query().Get("probe") == "1" {
@@ -1317,6 +1318,10 @@ func (m *Manager) serveLoopback(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	rep.body = func(w io.Writer, start, length int64) error {
+		if preview != nil && preview.clip != nil {
+			_, err := w.Write(preview.clip[start : start+length])
+			return err
+		}
 		if preview != nil {
 			ctx, cancel := context.WithCancel(readCtx)
 			defer cancel()
@@ -1340,38 +1345,19 @@ func (m *Manager) serveLoopback(w http.ResponseWriter, r *http.Request) {
 				}
 				return err
 			}
+			if length <= previewSpanLimit {
+				// A frame whose size the index tells, asked for as one range.
+				ctx = context.WithValue(ctx, singleReadKey{}, true)
+			}
 			var release func()
 			length, release = preview.reserve(length)
 			defer release()
 			if length == 0 {
 				return io.EOF
 			}
-			if headerSize := int64(len(preview.header)); headerSize != 0 {
-				if start < headerSize {
-					n, err := w.Write(preview.header[start:min(start+length, headerSize)])
-					preview.remaining.Add(-int64(n))
-					if err != nil {
-						return err
-					}
-					if n != int(min(length, headerSize-start)) {
-						return io.ErrShortWrite
-					}
-					if int64(n) == length {
-						return nil
-					}
-					start += int64(n)
-					length -= int64(n)
-				}
-				start += preview.cluster - headerSize
-				ctx = context.WithValue(ctx, indexedPreviewReadKey{}, true)
-			}
 			// Quantities reserved for this read are refunded for bytes not sent.
-			started := time.Now()
 			n, rerr, werr := m.copyFrom(ctx, w, g, start, length, count, true)
 			preview.remaining.Add(-n)
-			if len(preview.header) != 0 {
-				m.log.Debug("indexed seek preview range", "session", g.sess.id, "offset", start, "bytes", n, "elapsed", time.Since(started), "err", errors.Join(rerr, werr))
-			}
 			return errors.Join(rerr, werr)
 		}
 		bodyCtx := readCtx

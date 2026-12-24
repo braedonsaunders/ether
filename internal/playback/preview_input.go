@@ -24,8 +24,7 @@ type indexedPreviewReadKey struct{}
 type previewInput struct {
 	ctx               context.Context
 	path              string
-	header            []byte
-	cluster           int64
+	clip              []byte // a whole file in memory instead of a view of the source
 	subtitle          bool
 	local             bool
 	transportSubtitle bool
@@ -37,10 +36,10 @@ type previewInput struct {
 // PreviewInput issues a bounded, expiring reader for a current loopback URL.
 func (m *Manager) PreviewInput(ctx context.Context, input string) (string, func(), error) {
 	if m.LocalPreviewLifetime(input) != nil {
-		url, _, release, err := m.scopedBackgroundInput(ctx, input, nil, 0, localPreviewReadBudget, true, false, false)
+		url, _, release, err := m.scopedBackgroundInput(ctx, input, nil, localPreviewReadBudget, true, false, false)
 		return url, release, err
 	}
-	return m.newPreviewInput(ctx, input, nil, 0)
+	return m.newPreviewInput(ctx, input, nil)
 }
 
 // LocalPreviewLifetime ties independent file seeks to the open generation.
@@ -54,30 +53,29 @@ func (m *Manager) LocalPreviewLifetime(input string) context.Context {
 	return nil
 }
 
-// IndexedPreviewInput skips container discovery and tail reads for Matroska
-// cues while preserving preview priority and the scoped byte budget.
+// IndexedPreviewInput reads the indexed keyframe at or before at (title time)
+// and offers it as a file of its own, so FFmpeg needs neither the container's
+// headers nor a seek in the source. Titles without such an index, and frames
+// this cannot take out, return core.ErrNotAvailable or a layout error; the
+// caller then uses PreviewInput. context.Canceled with a live ctx means that
+// the source is gone.
 func (m *Manager) IndexedPreviewInput(ctx context.Context, input string, at time.Duration) (string, func(), error) {
 	g := m.generationFor(input)
 	if g == nil || !g.acquire() {
 		return "", nil, core.ErrNotAvailable
 	}
 	defer g.release()
-	if g.infoSnapshot().KeyframesSource != core.KeyframeIndexMKVCues {
-		return "", nil, core.ErrNotAvailable
+	// The read ends with the source, not only with the request.
+	reading, cancel := context.WithCancel(ctx)
+	defer cancel()
+	if g.ctx != nil {
+		defer context.AfterFunc(g.ctx, cancel)()
 	}
-	started := time.Now()
-	tm := g.timeMapSnapshot()
-	point, ok := indexedClusterAt(tm, at)
-	if !ok {
-		return "", nil, core.ErrNotAvailable
+	clip, err := m.previewClip(reading, g, at)
+	if err != nil {
+		return "", nil, err
 	}
-	lookup := time.Since(started)
-	header := g.matroskaProjectionHeader(ctx, tm.Points[0].Offset)
-	m.log.Debug("indexed seek preview prepared", "session", g.sess.id, "at", at, "offset", point.Offset, "cueLookup", lookup, "headerReady", time.Since(started)-lookup, "headerBytes", len(header))
-	if len(header) == 0 || int64(len(header)) > point.Offset {
-		return "", nil, core.ErrNotAvailable
-	}
-	return m.newPreviewInput(ctx, input, header, point.Offset)
+	return m.newPreviewInput(ctx, input, clip)
 }
 
 // ImageSubtitleInput grants FFmpeg a bounded, low-priority read of the exact
@@ -91,7 +89,7 @@ func (m *Manager) ImageSubtitleInput(ctx context.Context, input string) (string,
 		// Blu-ray transport stream can spend most of a GiB on that span.
 		budget = 1152 << 20
 	}
-	url, job, release, err := m.scopedBackgroundInput(ctx, input, nil, 0, budget, false, true, transport)
+	url, job, release, err := m.scopedBackgroundInput(ctx, input, nil, budget, false, true, transport)
 	if err != nil {
 		return "", nil, err
 	}
@@ -101,19 +99,19 @@ func (m *Manager) ImageSubtitleInput(ctx context.Context, input string) (string,
 	}, nil
 }
 
-func (m *Manager) newPreviewInput(ctx context.Context, input string, header []byte, cluster int64) (string, func(), error) {
-	url, _, release, err := m.scopedBackgroundInput(ctx, input, header, cluster, previewReadBudget, false, false, false)
+func (m *Manager) newPreviewInput(ctx context.Context, input string, clip []byte) (string, func(), error) {
+	url, _, release, err := m.scopedBackgroundInput(ctx, input, clip, previewReadBudget, false, false, false)
 	return url, release, err
 }
 
-func (m *Manager) scopedBackgroundInput(ctx context.Context, input string, header []byte, cluster, budget int64, local, subtitle, transportSubtitle bool) (string, *previewInput, func(), error) {
+func (m *Manager) scopedBackgroundInput(ctx context.Context, input string, clip []byte, budget int64, local, subtitle, transportSubtitle bool) (string, *previewInput, func(), error) {
 	path, ok := strings.CutPrefix(input, m.baseURL)
 	if !ok || !strings.HasPrefix(path, "/src/") || strings.ContainsAny(path, "?#") {
 		return "", nil, nil, core.ErrNotAvailable
 	}
 	token := rand.Text()
 	ctx, cancel := context.WithCancel(ctx)
-	job := &previewInput{ctx: ctx, path: path, header: header, cluster: cluster, local: local, subtitle: subtitle, transportSubtitle: transportSubtitle}
+	job := &previewInput{ctx: ctx, path: path, clip: clip, local: local, subtitle: subtitle, transportSubtitle: transportSubtitle}
 	job.remaining.Store(budget)
 	m.previewInputs.Store(token, job)
 	return input + "?background=1&preview=" + token, job, func() {
