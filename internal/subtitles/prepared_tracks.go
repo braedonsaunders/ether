@@ -143,6 +143,23 @@ func (s *Service) PrepareTracks(ctx context.Context, start func(func(context.Con
 	return tracks
 }
 
+// PreparedSearchOutcome says why PrepareTracks has no offer in lang.
+func (s *Service) PreparedSearchOutcome(p AutomaticPlayback, src PreparedTrackSource, lang string) string {
+	key := s.preparedLookupKey(p, src, lang)
+	t := &s.prepared
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	switch lookup := t.lookups[key]; {
+	case lookup == nil:
+		return "search_slots_full"
+	case lookup.until.IsZero():
+		return "search_still_running"
+	case !lookup.settled:
+		return "search_failed"
+	}
+	return "no_match_at_start"
+}
+
 // responseDeadline keeps a slow search from delaying one Play twice, once in
 // its queue request and again in its decision.
 func (t *preparedTracks) responseDeadline(lookup *preparedTrackLookup, deadline time.Time) time.Time {
