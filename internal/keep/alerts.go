@@ -50,14 +50,15 @@ ALTER TABLE keep_account_freezes ADD COLUMN again_at BIGINT;
 `)
 }
 
-// frozenAgain notes that a reading at least one interval after the freeze did
-// not end it (again_at, the first such time). The owner is told only then: a
-// provider that is away for an hour is no news.
-func (s *Store) frozenAgain(ctx context.Context, a ReadStart, now time.Time) error {
+// frozenAgain notes, once a reading was tried, that nothing has ended a freeze of
+// its account that began at least one interval ago (again_at, the first such time),
+// whether the provider answered or not. The owner is told only then: a provider
+// that is away for an hour is no news.
+func (s *Store) frozenAgain(ctx context.Context, account string, now time.Time) error {
 	if ok, err := s.applied(ctx, "keep", alertStep); err != nil || !ok {
 		return err
 	}
-	err := changed(s.db.ExecContext(ctx, `UPDATE keep_account_freezes SET again_at=? WHERE account_fp=? AND again_at IS NULL AND frozen_at<=?`, ms(now), a.fp, ms(a.at.Add(-accountInterval))))
+	err := changed(s.db.ExecContext(ctx, `UPDATE keep_account_freezes SET again_at=? WHERE account_fp=? AND again_at IS NULL AND frozen_at<=?`, ms(now), account, ms(now.Add(-accountInterval))))
 	if err == nil {
 		s.changes.told.Add(1) // the leader compares; the list says nothing new
 	} else if err == ErrStale {
@@ -285,7 +286,7 @@ func (s *Store) alertsNow(ctx context.Context, configured map[string]string) (no
 		}
 		after = page[len(page)-1]
 	}
-	// A frozen account is told of once a second reading left it so (frozenAgain)
+	// A frozen account is told of once it was so for an interval (frozenAgain)
 	// and a provider in use is known to be it (RememberAccount), as the kept list
 	// shows it at once. The titles that wait for it are told of only if they still
 	// do when it is not frozen any more.

@@ -1210,11 +1210,6 @@ func (s *Store) applyRead(ctx context.Context, a ReadStart, c readChanges, now t
 			}
 		}
 	}
-	if c.account.frozen && c.account.answers && !step.thaw {
-		if err := s.frozenAgain(ctx, a, now); err != nil {
-			return false, err
-		}
-	}
 	write := func(group []readRoute, set string, args ...any) error {
 		return s.writeRoutes(ctx, a.fp, now, group, set, args...)
 	}

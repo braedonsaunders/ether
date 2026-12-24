@@ -239,7 +239,8 @@ func (s *Store) RememberAccount(ctx context.Context, provider, credential, fp st
 	return err
 }
 
-// FinishAccountRead moves the deadline even when no evidence was obtained.
+// FinishAccountRead moves the deadline even when no evidence was obtained, and
+// notes a freeze that lasts (frozenAgain).
 // Only a replaced account sleeps until configuration or leadership changes.
 func (s *Store) FinishAccountRead(ctx context.Context, a ReadStart, retry time.Time, swapped bool) error {
 	_, err := s.fenced(ctx, func(st *Store) (int64, error) {
@@ -250,6 +251,8 @@ func (s *Store) FinishAccountRead(ctx context.Context, a ReadStart, retry time.T
 		due := max(ms(now.Add(accountInterval)), ms(retry))
 		if swapped {
 			due = -1
+		} else if err = st.frozenAgain(ctx, a.fp, now); err != nil {
+			return 0, err
 		}
 		if err = st.lockRoutes(ctx, `account_fp=? AND provider_id=? AND next_due>0`, a.fp, a.provider); err != nil {
 			return 0, err

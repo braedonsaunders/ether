@@ -321,22 +321,26 @@ func TestAlertFrozen(t *testing.T) {
 	o.hears("they still wait", 2*alertEvery, "accountp 2")
 }
 
-// A freeze is on the page at once. The owner is sent word of it when a second
-// reading has not ended it, once, however long it then lasts.
+// A freeze is on the page at once. The owner is sent word of it when nothing has
+// ended it for six hours, whether the readings meanwhile answer or not, once,
+// however long it then lasts.
 func TestAlertFrozenAgain(t *testing.T) {
-	const cut = -1
+	// A reading that lists nothing for sure, and one that the provider refuses.
+	const cut, away = -1, -2
 	for _, tc := range []struct {
 		name     string
 		missing  []int // of six copies, at each reading
-		told     int
-		minutely bool // another provider on the account is read right after the first
+		told     int   // at the second reading, if at all
+		minutely bool  // another provider on the account is read right after the first
 	}{
 		{"an outage and a good reading", []int{3, 0}, 0, false},
 		{"an outage twice", []int{3, 3}, 1, false},
 		{"nothing listed twice", []int{6, 6}, 1, false},
 		{"an outage for a day", []int{3, 4, 4, 3, 3}, 1, false},
 		{"two outages, each over at the next reading", []int{3, 0, 3, 0}, 0, false},
-		{"a second reading without an answer", []int{3, cut, 0}, 0, false},
+		{"a second reading without an answer", []int{3, cut, 0}, 1, false},
+		{"away from then on", []int{3, away, away, away, away, away}, 1, false},
+		{"away once, and then a good reading", []int{3, away, 0}, 1, false},
 		{"a third after one without an answer", []int{3, cut, 3}, 1, false},
 		{"read again at once for another provider", []int{3, 0}, 0, true},
 	} {
@@ -344,8 +348,13 @@ func TestAlertFrozenAgain(t *testing.T) {
 			w := newFrozenWorld(t, 6)
 			o := &ownerOf{t, w.s, w.clock, w.configured}
 			told := 0
+			finish := func(provider string) {
+				check(t, w.s.FinishAccountRead(t.Context(), must(w.s.StartRead(t.Context(), provider, "a")), time.Time{}, false))
+			}
 			for i, missing := range tc.missing {
-				if missing == cut {
+				if missing == away {
+					w.clock.db = w.clock.db.Add(accountInterval)
+				} else if missing == cut {
 					w.clock.db = w.clock.db.Add(accountInterval)
 					l := observed(nil)
 					l.CanMiss = false
@@ -353,6 +362,7 @@ func TestAlertFrozenAgain(t *testing.T) {
 				} else {
 					w.read(missing)
 				}
+				finish("p")
 				if _, frozen, err := w.s.AttentionFor(t.Context(), w.configured); err != nil || frozen != (missing != 0) {
 					t.Errorf("reading %d: frozen %t, %v", i+1, frozen, err)
 				}
@@ -360,6 +370,7 @@ func TestAlertFrozenAgain(t *testing.T) {
 					w.use("q", "other", "a")
 					w.clock.db = w.clock.db.Add(time.Minute - accountInterval)
 					w.read(missing)
+					finish("q")
 				}
 				for _, after := range []time.Duration{0, 2 * alertEvery} {
 					w.clock.db = w.clock.db.Add(after)
@@ -367,7 +378,9 @@ func TestAlertFrozenAgain(t *testing.T) {
 						if a.Kind != AlertFrozen || a.Provider != "p" {
 							t.Errorf("reading %d: told %+v", i+1, a)
 						}
-						told++
+						if told++; i != 1 {
+							t.Errorf("told at reading %d", i+1)
+						}
 						check(t, w.s.TellAlert(t.Context(), a, func(context.Context, *sql.Tx) error { return nil }))
 					}
 				}
