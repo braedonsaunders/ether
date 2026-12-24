@@ -64,7 +64,7 @@ func SearchFrom(t *core.Title, r HomeRules, now time.Time) Film {
 	if early := t.HomeVideoReleased.AddDate(0, 0, -earlyDays); t.HomeReleaseChecked && !t.HomeVideoReleased.IsZero() && !now.Before(early) {
 		f.early = early
 	}
-	if !t.Released.IsZero() && t.Released.Before(now.AddDate(-1, 0, 0)) {
+	if longAfterCinema(t, now) {
 		return f
 	}
 	if catalog.MovieHomeReleaseAdmitted(t, home, now, r.OffsetDays) {
@@ -75,6 +75,21 @@ func SearchFrom(t *core.Title, r HomeRules, now time.Time) Film {
 		f.Date = home
 	}
 	return f
+}
+
+// longAfterCinema is whether at is more than a year after the cinema date of film t: a
+// home date as late as that can be a new edition's.
+func longAfterCinema(t *core.Title, at time.Time) bool {
+	return !t.Released.IsZero() && t.Released.Before(at.AddDate(-1, 0, 0))
+}
+
+// HomeDay is the home release date that film t is waited for, zero if none is known or
+// none counts any more: then it goes by its cinema date.
+func HomeDay(t *core.Title) time.Time {
+	if home := homeDate(t); !longAfterCinema(t, home) {
+		return home
+	}
+	return time.Time{}
 }
 
 // homeDate is when film t is or was out at home, zero if that is not known: its
