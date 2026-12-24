@@ -127,15 +127,38 @@ func TestPressBesideSeasonSearch(t *testing.T) {
 	h.stop()
 }
 
+// seasonsOff switches Keep off. What it returns waits until the loop of the seasons
+// has found it off once more, and so does nothing until the next wake.
+func (h *harness) seasonsOff() func() {
+	h.off.Store(true)
+	found := make(chan struct{}, 256)
+	h.onRead = func(n int) {
+		h.mu.Lock()
+		name := h.reads[n-1]
+		h.mu.Unlock()
+		if name == "seasons-off" {
+			found <- struct{}{}
+		}
+	}
+	return func() {
+		h.t.Helper()
+		select {
+		case <-found:
+		case <-time.After(hang):
+			h.t.Fatal("the loop of the seasons did not find Keep off")
+		}
+	}
+}
+
 // With Keep off no season is searched. Switching it on wakes the loop.
 func TestSeasonsOff(t *testing.T) {
 	h := newHarness(t)
 	src := h.season(0)
-	h.off.Store(true)
+	off := h.seasonsOff()
 	h.start()
-	h.idle()
+	off()
 	h.s.Changed(t.Context()) // a wake is not enough
-	h.idle()
+	off()
 	if n := src.searches.Load(); n != 0 {
 		t.Fatalf("%d searches", n)
 	}
@@ -199,11 +222,11 @@ func TestShowUpdatesBesideSeasons(t *testing.T) {
 				return time.Time{}, nil
 			}}
 	}
-	h.off.Store(true)
+	off := h.seasonsOff()
 	h.start()
-	h.idle()
+	off()
 	h.s.Changed(t.Context())
-	h.idle()
+	off()
 	if len(asked) != 0 {
 		t.Fatal("asked with Keep off")
 	}

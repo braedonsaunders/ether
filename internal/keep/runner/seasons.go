@@ -74,6 +74,7 @@ func (r Runner) seasonLoop(ctx context.Context, store *keep.Store, wake, ended *
 		// Taken before the work: what changes during it is met by another turn.
 		woken, over := wake.next(), ended.next()
 		if r.off() {
+			r.seams.note("seasons-off")
 			select {
 			case <-ctx.Done():
 			case <-woken:
