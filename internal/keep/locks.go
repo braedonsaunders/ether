@@ -154,10 +154,14 @@ func (s *Store) lockContent(ctx context.Context, tx *sql.Tx, former int64, proto
 	if d != store.Postgres {
 		return nil, nil
 	}
-	if err := store.LockKey(ctx, d, tx, "keep/hold/"+protocol+"/"+key); err != nil {
+	if err := s.lockContentKey(ctx, tx, protocol, key); err != nil {
 		return nil, err
 	}
 	return s.WithTx(tx).readIDs(ctx, `SELECT id FROM keep_holds WHERE id=? OR (protocol=? AND content_key=?) ORDER BY id FOR UPDATE`, former, protocol, key)
+}
+
+func (s *Store) lockContentKey(ctx context.Context, tx *sql.Tx, protocol, key string) error {
+	return store.LockKey(ctx, store.DialectOf(s.pool), tx, "keep/hold/"+protocol+"/"+key)
 }
 
 // lockRekey locks the titles bound to hold id, their permanent parks (whose

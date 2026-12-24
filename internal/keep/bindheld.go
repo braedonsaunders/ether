@@ -122,7 +122,9 @@ var errTooMany = fmt.Errorf("keep: more than %d titles to bind at once", BindMos
 // and then as Publish does. No title of the page has a job to lock: one that got
 // one since is no vacancy, and none can come while the titles are locked. With
 // routes the torrent w was found there, and Keep may not hold it yet: it does from
-// then on. Without a show the page is a film that is kept by itself.
+// then on, and nobody else can make its hold meanwhile. Then it is errBindsNobody if there
+// is nothing to bind, and the caller's transaction must not be committed. Without a show
+// the page is a film that is kept by itself.
 func (s *Store) bindPage(ctx context.Context, show int64, seen SeasonSeen, w Hold, routes []Route, page []Fill, check func() error) ([]int64, error) {
 	page = slices.Clone(page)
 	slices.SortFunc(page, func(a, b Fill) int { return cmp.Compare(a.KeepID, b.KeepID) })
@@ -150,16 +152,13 @@ func (s *Store) bindPage(ctx context.Context, show int64, seen SeasonSeen, w Hol
 			return nil, err
 		}
 	}
-	h, err := scanHold(s.db.QueryRowContext(ctx, `SELECT `+holdColumns+` FROM keep_holds WHERE protocol=? AND content_key=?`, core.ProtocolTorrent, w.ContentKey))
-	if len(routes) > 0 && (err == nil || errors.Is(err, ErrNotFound)) {
-		w.ID, h, err = h.ID, w, nil
-		h.ID = w.ID
-	}
-	if errors.Is(err, ErrNotFound) {
-		return nil, ErrStale
-	}
-	if err != nil {
-		return nil, err
+	h, err := w, error(nil)
+	if len(routes) == 0 {
+		if h, err = s.torrentHold(ctx, w.ContentKey); errors.Is(err, ErrNotFound) {
+			return nil, ErrStale
+		} else if err != nil {
+			return nil, err
+		}
 	}
 	var files []Binding
 	for _, f := range page {
@@ -170,6 +169,18 @@ func (s *Store) bindPage(ctx context.Context, show int64, seen SeasonSeen, w Hol
 	}
 	if live, _, err := s.lockLive(ctx, h, files...); err != nil || !live {
 		return nil, cmp.Or(err, ErrStale)
+	}
+	if len(routes) > 0 { // the content after its descriptor, and before any hold, as Publish does
+		if err := s.tx(ctx, func(tx *sql.Tx) error {
+			return s.lockContentKey(ctx, tx, core.ProtocolTorrent, w.ContentKey)
+		}); err != nil {
+			return nil, err
+		}
+		if there, err := s.torrentHold(ctx, w.ContentKey); err == nil {
+			h.ID = there.ID
+		} else if !errors.Is(err, ErrNotFound) {
+			return nil, err
+		}
 	}
 	// What those had that lost their copy, or get a better one.
 	former := map[int64]int64{}
@@ -256,8 +267,21 @@ func (s *Store) bindPage(ctx context.Context, show int64, seen SeasonSeen, w Hol
 		ids = append(ids, f.KeepID)
 		events = append(events, HistoryEvent{Title: f.TitleKey, Event: EventTied, Detail: HistoryDetail{Reason: string(BoundByMatch)}, Name: h.Name, Size: h.Size, Account: f.Route.ProviderID})
 	}
-	if len(ids) == 0 {
+	if len(ids) == 0 && len(routes) > 0 {
+		return nil, errBindsNobody
+	} else if len(ids) == 0 {
 		return nil, nil
+	}
+	if len(routes) > 0 {
+		// Only now is there a title that the routes are followed for.
+		if err := s.trackHold(ctx, h.ID, at); err != nil {
+			return nil, err
+		}
+		if len(holds) == 0 {
+			if err := s.sighted(ctx, Route{HoldID: h.ID, Status: RoutePresent}); err != nil {
+				return nil, err
+			}
+		}
 	}
 	told := EvidenceShow(show)
 	if show == 0 {
@@ -321,14 +345,19 @@ func (s *Store) replacedBy(ctx context.Context, content string, page []Fill) (ma
 	return out, nil
 }
 
+// errBindsNobody is a torrent that was found and that no title takes.
+var errBindsNobody = errors.New("keep: no title takes what was found")
+
+func (s *Store) torrentHold(ctx context.Context, key string) (Hold, error) {
+	return scanHold(s.db.QueryRowContext(ctx, `SELECT `+holdColumns+` FROM keep_holds WHERE protocol=? AND content_key=?`, core.ProtocolTorrent, key))
+}
+
 // found has Keep hold the torrent h, which is on these accounts and was added by
-// somebody else. Its descriptor is locked.
+// somebody else. Its descriptor, its content, and its hold with the routes, if there are
+// any, are locked.
 func (s *Store) found(ctx context.Context, h Hold, routes []Route) (Hold, error) {
 	h, err := s.putHold(ctx, h, 0)
 	if err != nil {
-		return Hold{}, err
-	}
-	if err := s.lockHoldRoutes(ctx, h.ID); err != nil {
 		return Hold{}, err
 	}
 	for _, r := range routes {

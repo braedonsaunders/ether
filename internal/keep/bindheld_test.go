@@ -7,8 +7,10 @@ import (
 	"fmt"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/vault"
 )
 
@@ -75,6 +77,132 @@ func TestBindHeld(t *testing.T) {
 		t.Errorf("too many: %v", err)
 	}
 }
+
+// foundTorrent is torrent n as an import finds it: on account a, and nobody holds it.
+func (w *readyWorld) foundTorrent(n int, titles ...core.RatingKey) ImportBinding {
+	w.t.Helper()
+	key := w.descriptor(n, int64(100+n))
+	route := Route{ProviderID: "p", AccountFP: "a", ItemID: fmt.Sprint("item", n), Selection: Selection{All: true}, SeenAt: w.clock.db}
+	b := ImportBinding{Hold: Hold{Protocol: core.ProtocolTorrent, ContentKey: hashOf(n), VaultKey: key, Name: "n"}, Routes: []Route{route}, Check: fine}
+	for _, title := range titles {
+		b.Fills = append(b.Fills, Fill{Vacancy: Vacancy{TitleKey: title}, Route: route, Binding: Binding{FilePath: "movie", FileSize: 1024, proof: &frameProof{key: key, path: "movie", size: 1024, crc: int64(100 + n)}}})
+	}
+	return b
+}
+
+func (w *readyWorld) bindFound(b ImportBinding, keep int64) (bound []int64, err error) {
+	w.t.Helper()
+	ctx := w.t.Context()
+	return bound, w.s.tx(ctx, func(tx *sql.Tx) (err error) {
+		st := w.s.WithTx(tx)
+		bound, err = st.bindFound(ctx, 0, b, must(st.Vacancies(ctx, []int64{keep})))
+		return err
+	})
+}
+
+// A copy that was found is watched like any other: its account has its reading, and if the
+// copy is not there any more it is lost and put back.
+func TestBindFoundIsWatched(t *testing.T) {
+	w, _ := newListWorld(t)
+	ctx := t.Context()
+	w.account("p", "cred", "a")
+	k := must(w.s.Add(ctx, Keep{TitleKey: core.MovieKey(1), Profile: "4K"}, owner))
+	if bound := must(w.bindFound(w.foundTorrent(1, k.TitleKey), k.ID)); !slices.Equal(bound, []int64{k.ID}) {
+		t.Fatalf("bound %v", bound)
+	}
+	if at, provider, fp, _, err := w.s.NextAccountRead(ctx); err != nil || at.IsZero() || provider != "p" || fp != "a" {
+		t.Errorf("the next reading is of %s %s at %v, %v", provider, fp, at, err)
+	}
+	for range 2 {
+		w.clock.db = w.clock.db.Add(accountInterval)
+		check(t, w.s.CompleteRead(ctx, must(w.s.StartRead(ctx, "p", "a")), whole(nil)))
+	}
+	wantLosses(t, w.s, "removed there", "1 gone due")
+	if got := w.repairs(RepairEnv{TakesAdds: func(string) bool { return true }}); !slices.Equal(got, []int64{k.ID}) {
+		t.Errorf("repairs %v", got)
+	}
+}
+
+// A torrent that another title lost is there again where it was found.
+func TestBindFoundEndsTheLossOfOthers(t *testing.T) {
+	w, _ := lossWorld(t, 1)
+	k := must(w.s.Add(t.Context(), Keep{TitleKey: core.MovieKey(2), Profile: "4K"}, owner))
+	w.lose(1)
+	wantLosses(t, w.s, "removed there", "1 gone due")
+	w.exec(`UPDATE keep_losses SET due=?`, ms(w.clock.db.Add(24*time.Hour))) // it is not its turn
+	must(w.bindFound(w.foundTorrent(1, k.TitleKey), k.ID))
+	if got := w.repairs(RepairEnv{}); len(got) != 0 {
+		t.Errorf("repairs %v", got)
+	}
+	wantLosses(t, w.s, "found", "1 gone ended:back")
+}
+
+// What binds nobody leaves nothing behind.
+func TestBindFoundBindsNobody(t *testing.T) {
+	w, _ := newListWorld(t)
+	k := must(w.s.Add(t.Context(), Keep{TitleKey: core.MovieKey(1), Profile: "4K"}, owner))
+	b, ctx := w.foundTorrent(1, k.TitleKey), t.Context()
+	err := w.s.tx(ctx, func(tx *sql.Tx) error {
+		st := w.s.WithTx(tx)
+		b.Check = func() error { // what it is written over is not as it was read
+			_, err := tx.ExecContext(ctx, `UPDATE keep_bindings SET revision=revision+1`)
+			return err
+		}
+		_, err := st.bindFound(ctx, 0, b, must(st.Vacancies(ctx, []int64{k.ID})))
+		return err
+	})
+	if !errors.Is(err, errBindsNobody) {
+		t.Error(err)
+	}
+	if n := must(w.s.readIDs(ctx, `SELECT id FROM keep_holds UNION ALL SELECT hold_id FROM keep_routes`)); len(n) != 0 {
+		t.Errorf("left %v", n)
+	}
+}
+
+// It takes the content before any hold and any hold before a route, as Publish does, and
+// each once: two that find the same torrent wait for each other at the content.
+func TestBindFoundLocksTheContentFirst(t *testing.T) {
+	w, _ := lossWorld(t, 1)
+	if store.DialectOf(w.db) != store.Postgres {
+		t.Skip("row lock probe")
+	}
+	ctx := t.Context()
+	w.exec(`INSERT INTO keep_losses(keep_id,hold_id,account_fp,cause,at,times,why) VALUES(1,1,'a','gone',1,1,'')`)
+	k := must(w.s.Add(ctx, Keep{TitleKey: core.MovieKey(2), Profile: "4K"}, owner))
+	b := w.foundTorrent(1, k.TitleKey)
+	for _, tc := range []struct {
+		name, block string
+		id          int64
+		free        []string
+	}{
+		{"content", `SELECT pg_advisory_xact_lock(CAST(? AS BIGINT))`, store.LockHash("keep/hold/torrent/" + hashOf(1)), []string{"keep_holds", "keep_routes", "keep_losses"}},
+		{"hold", `SELECT 1 FROM keep_holds WHERE id=? FOR UPDATE`, 1, []string{"keep_routes", "keep_losses"}},
+		{"routes", `SELECT 1 FROM keep_routes WHERE hold_id=? FOR UPDATE`, 1, []string{"keep_losses"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			blocker, done := blockedWriter(t, w.db, tc.block, tc.id, func(ctx context.Context, tx *sql.Tx) error {
+				st := w.s.WithTx(tx)
+				if _, err := st.bindFound(ctx, 0, b, must(st.Vacancies(ctx, []int64{k.ID}))); err != nil {
+					return err
+				}
+				return errStop
+			})
+			for _, table := range tc.free {
+				rows := 0
+				check(t, w.s.WithTx(blocker).each(ctx, `SELECT 1 FROM `+table+` FOR UPDATE SKIP LOCKED`, func(*sql.Rows) error { rows++; return nil }))
+				if rows != 1 {
+					t.Errorf("%d rows of %s are free, want 1", rows, table)
+				}
+			}
+			check(t, blocker.Rollback())
+			if err := <-done; !errors.Is(err, errStop) {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+var errStop = errors.New("enough")
 
 // Of a title the show does not keep, and that is bound to the same torrent, is
 // told by itself.
