@@ -224,6 +224,12 @@ func ExportSelectedLogical(ctx context.Context, db *sql.DB, w io.Writer, keep ma
 	return writeLogicalSnapshot(ctx, tx, d, tables, w, nil)
 }
 
+// BeginSnapshot starts a transaction whose reads all see the database as it was
+// at the first of them.
+func BeginSnapshot(ctx context.Context, db *sql.DB) (*sql.Tx, error) {
+	return beginLogicalSnapshot(ctx, db, DialectOf(db))
+}
+
 func beginLogicalSnapshot(ctx context.Context, db *sql.DB, d Dialect) (*sql.Tx, error) {
 	opts := &sql.TxOptions{ReadOnly: true}
 	if d == Postgres {

@@ -813,3 +813,33 @@ func TestRefusedSearchKeepsIndexerBudget(t *testing.T) {
 		})
 	}
 }
+
+// A plugin is asked once by a search with few requests, whatever else it could
+// be asked for, and that is a whole answer. A full search after it asks all.
+func TestKeepFewRequestsPlugin(t *testing.T) {
+	env := newStreamTestEnv(t)
+	const none = `{"streams":[]}`
+	fake := &streamAddon{streams: map[string]string{"/stream/series/tt0903747:1:1.json": abSeasonPacks, "/stream/series/tt0903747:2:3.json": none, "/stream/series/tt0903747:1:15.json": none}}
+	rec := env.installAddon("https://addon.example/manifest.json", abManifest, fake)
+	b := env.addonBackend(rec, "ix1")
+	c := newznab.New(config.Indexer{ID: "ix1", Name: "addon", Kind: config.IndexerKindAddon, Plugin: rec.ID, Enabled: true, UnlimitedDailyLimit: true}, nil,
+		newznab.Options{Backend: func(config.Indexer) (newznab.Backend, error) { return b, nil }})
+	keep := core.WithKeptBackground(core.WithIndexerPurpose(t.Context(), core.IndexerPurposeKeep))
+	season := core.SearchRequest{Type: core.TypeEpisode, IDs: core.IDs{IMDB: "0903747"}, Title: "Show", Season: 1}
+	numbered := season
+	numbered.Season, numbered.Episode, numbered.ReleaseAliases = 2, 3, []core.EpisodeNumber{{Season: 1, Episode: 15}}
+	for _, tc := range []struct {
+		name        string
+		ctx         context.Context
+		req         core.SearchRequest
+		rows, calls int
+	}{{"season", core.WithFewRequests(keep), season, 2, 1}, {"two numbers", core.WithFewRequests(keep), numbered, 0, 1}, {"two numbers, full", keep, numbered, 0, 2}} {
+		before := len(fake.asked())
+		ctx, coverage := core.WithSearchCoverage(tc.ctx)
+		ctx, answers := core.WithSourceAnswers(ctx)
+		rows, err := c.Search(ctx, tc.req)
+		if n := len(fake.asked()) - before; err != nil || len(rows) != tc.rows || n != tc.calls || !answers.Answered() || coverage.Incomplete() {
+			t.Errorf("%s: %d calls, %d rows, %v, answered %v, incomplete %v", tc.name, n, len(rows), err, answers.Answered(), coverage.Incomplete())
+		}
+	}
+}

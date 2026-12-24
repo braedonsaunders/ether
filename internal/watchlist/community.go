@@ -214,6 +214,9 @@ func (s *Service) syncCommunityFriends(ctx context.Context, us []core.User, only
 			st.LastRead = s.o.Now().Unix()
 		}
 		s.recordFriend(ctx, st)
+		if e == nil && u != nil && s.o.OnChanged != nil {
+			s.o.OnChanged(u.ID)
+		}
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}

@@ -137,6 +137,9 @@ func (s *Service) Mutate(ctx context.Context, u *core.User, key core.RatingKey, 
 	if add && s.o.OnAdded != nil {
 		s.o.OnAdded()
 	}
+	if s.o.OnChanged != nil {
+		s.o.OnChanged(u.ID)
+	}
 
 	result.Saved = add
 	if push {

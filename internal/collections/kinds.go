@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -97,11 +98,19 @@ func (g *Gather) PartialList(message string, offset int, reason string, err erro
 // SourceError preserves the previous snapshot on catalogue sync failures
 // while collection builds report the same failure as a warning.
 func (g *Gather) SourceError(format string, args ...any) {
-	g.Incomplete()
 	if g.Strict {
 		g.Fail(fmt.Errorf(format, args...))
 	}
+	g.keepFor(format, args...)
+}
+
+// keepFor warns of what makes a collection keep the titles it has.
+func (g *Gather) keepFor(format string, args ...any) {
+	g.Incomplete()
 	g.Warn(format, args...)
+	if g.Res.keepWhy == "" {
+		g.Res.keepWhy = fmt.Sprintf(format, args...)
+	}
 }
 
 func (g *Gather) Warn(format string, args ...any) {
@@ -119,7 +128,21 @@ func evaluationBudget(sp core.CollectionSpec) time.Duration {
 	if pluginAddonID(sp) != "" {
 		return AddonListReadTimeout + 30*time.Second
 	}
+	if longListSource(sp) {
+		return longListBudget
+	}
 	return 2 * time.Minute
+}
+
+// longListBudget is enough for the longest read of a Trakt or Letterboxd list
+// at the pace those are asked, and for one round of matching. It is shorter
+// than what the refresh pass and the console wait for a build.
+const longListBudget = 4 * time.Minute
+
+func longListSource(sp core.CollectionSpec) bool {
+	return slices.ContainsFunc(sp.Sources, func(src core.CollectionSource) bool {
+		return src.Kind == "traktList" || src.Kind == "letterboxdList"
+	})
 }
 
 type previewContextKey struct{}
@@ -169,7 +192,7 @@ func (g *Gather) ResolveExternal(sourceLabel string, refs []ExternalRef, unident
 				Year:  r.Year,
 			}
 		}
-		titles, unresolved, pending, details = g.Svc.resolveExternalDetailed(g.Ctx, g.Src.Kind, ext)
+		titles, unresolved, pending, details = g.resolveExternalDetailed(ext)
 		g.Res.titles = append(g.Res.titles, titles...)
 	}
 	if unmatched := unresolved + unidentified; unmatched > 0 {
@@ -179,8 +202,7 @@ func (g *Gather) ResolveExternal(sourceLabel string, refs []ExternalRef, unident
 		g.Warn("%s: %s", sourceLabel, detail)
 	}
 	if pending > 0 {
-		g.Incomplete()
-		g.Warn("%d items in %s are still being matched; they will appear after the next refresh", pending, sourceLabel)
+		g.keepFor("%d items in %s are still being matched; they will appear after the next refresh", pending, sourceLabel)
 	}
 	return titles, unresolved + unidentified + pending
 }
@@ -377,22 +399,22 @@ func builtinSourceKinds() []SourceKind {
 		discoverKind{},
 		externalKind{id: "traktList", order: 110, label: extend.T("Trakt list"), hint: extend.T("A public Trakt list URL"), icon: "list-video", placeholder: "https://trakt.tv/users/…/lists/…",
 			validateURL: func(u string) error { _, err := parseTraktURL(u); return err },
-			fetch: func(s *Service, ctx context.Context, src core.CollectionSource) ([]extRef, error) {
-				return s.fetchTrakt(ctx, src.URL)
+			fetch: func(s *Service, ctx context.Context, src core.CollectionSource, want listWant) ([]extRef, error) {
+				return s.fetchTrakt(ctx, src.URL, want)
 			}},
 		externalKind{id: "letterboxdList", order: 120, label: extend.T("Letterboxd list"), hint: extend.T("A public Letterboxd list URL"), icon: "list-video", placeholder: "https://letterboxd.com/…/list/…",
 			validateURL: func(u string) error { _, err := parseLetterboxdURL(u); return err },
-			fetch: func(s *Service, ctx context.Context, src core.CollectionSource) ([]extRef, error) {
-				return s.fetchLetterboxd(ctx, src.URL)
+			fetch: func(s *Service, ctx context.Context, src core.CollectionSource, want listWant) ([]extRef, error) {
+				return s.fetchLetterboxd(ctx, src.URL, want)
 			}},
 		externalKind{id: "mdblist", order: 130, label: extend.T("MDBList"), hint: extend.T("A public or shared MDBList link"), icon: "list-video", placeholder: "https://mdblist.com/lists/…",
 			validateURL: func(u string) error { _, _, err := parseMDBListURL(u); return err },
-			fetch: func(s *Service, ctx context.Context, src core.CollectionSource) ([]extRef, error) {
+			fetch: func(s *Service, ctx context.Context, src core.CollectionSource, _ listWant) ([]extRef, error) {
 				return s.fetchMDBList(ctx, src.URL)
 			}},
 		externalKind{id: "anilistList", order: 140, label: extend.T("AniList list"), hint: extend.T("A public AniList anime list URL"), icon: "list-video", placeholder: "https://anilist.co/user/…/animelist/Completed",
 			validateURL: func(u string) error { _, _, err := parseAniListURL(u); return err },
-			fetch: func(s *Service, ctx context.Context, src core.CollectionSource) ([]extRef, error) {
+			fetch: func(s *Service, ctx context.Context, src core.CollectionSource, _ listWant) ([]extRef, error) {
 				return s.fetchAniList(ctx, src.URL)
 			}},
 		stevenLuKind{},
@@ -782,7 +804,7 @@ type externalKind struct {
 	icon        string
 	placeholder string
 	validateURL func(string) error
-	fetch       func(*Service, context.Context, core.CollectionSource) ([]extRef, error)
+	fetch       func(s *Service, ctx context.Context, src core.CollectionSource, want listWant) ([]extRef, error)
 }
 
 func (k externalKind) ID() string { return k.id }
@@ -796,15 +818,38 @@ func (k externalKind) Validate(ve *ValidationError, path string, src core.Collec
 	}
 }
 func (k externalKind) Gather(g *Gather) {
-	refs, err := k.fetch(g.Svc, g.Ctx, g.Src)
+	want := listWant{sample: g.Strict || IsPreview(g.Ctx)}
+	if scopes := g.Svc.effectiveScopes(*g.Spec); len(scopes) == 1 && (scopes[0] == MediaMovie || scopes[0] == MediaShow) {
+		want.only = scopes[0]
+	}
+	for _, src := range g.Spec.Sources {
+		if src.Kind == k.id {
+			want.share++
+		}
+	}
+	refs, err := k.fetch(g.Svc, g.Ctx, g.Src, want)
+	var note *listNote
+	if errors.As(err, &note) {
+		err = nil
+		switch {
+		case g.Strict:
+		case want.sample:
+			g.Incomplete()
+			g.Warn("This preview reads only the first %d titles of %s; the collection reads on", len(refs), sourceName(g.Src))
+		default:
+			g.Warn("%s", note.msg)
+		}
+		if len(refs) == 0 {
+			return
+		}
+	}
 	if err != nil && k.id == "mdblist" && freshLists(g.Ctx) {
 		g.Fail(err)
 		return
 	}
 	var partial *partialListError
 	if !g.Strict && errors.As(err, &partial) && len(refs) > 0 {
-		g.Incomplete()
-		g.Warn("%v", err)
+		g.keepFor("%v", err)
 	} else if err != nil {
 		g.SourceError("%v", err)
 		return
@@ -817,14 +862,13 @@ func (k externalKind) Gather(g *Gather) {
 		g.Warn("%s is empty", sourceName(g.Src))
 		return
 	}
-	titles, unresolved, pending := g.Svc.resolveExternal(g.Ctx, g.Src.Kind, refs)
+	titles, unresolved, pending := g.resolveExternal(refs)
 	g.Res.titles = titles
 	if unresolved > 0 {
 		g.Warn("%d of %d items in %s could not be matched to TMDB", unresolved, len(refs), sourceName(g.Src))
 	}
 	if pending > 0 {
-		g.Incomplete()
-		g.Warn("%d items in %s are still being matched; they will appear after the next refresh", pending, sourceName(g.Src))
+		g.keepFor("%d items in %s are still being matched; they will appear after the next refresh", pending, sourceName(g.Src))
 	}
 }
 
@@ -866,13 +910,12 @@ func (stevenLuKind) Gather(g *Gather) {
 		g.Warn("%s is empty", sourceName(g.Src))
 		return
 	}
-	titles, unresolved, pending := g.Svc.resolveExternal(g.Ctx, g.Src.Kind, refs)
+	titles, unresolved, pending := g.resolveExternal(refs)
 	g.Res.titles = titles
 	if unresolved > 0 {
 		g.Warn("%d of %d items in %s could not be matched to TMDB", unresolved, len(refs), sourceName(g.Src))
 	}
 	if pending > 0 {
-		g.Incomplete()
-		g.Warn("%d items in %s are still being matched; they will appear after the next refresh", pending, sourceName(g.Src))
+		g.keepFor("%d items in %s are still being matched; they will appear after the next refresh", pending, sourceName(g.Src))
 	}
 }

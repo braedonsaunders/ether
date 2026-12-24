@@ -69,7 +69,7 @@ func (s *Service) replaceWithLateCached(ctx context.Context, req core.ResolveReq
 			return nil, true
 		}
 		if v.healthChecked && !v.healthCached && v.stagedHealth == nil {
-			s.markVerifiedKeys(ctx, s.allVerificationKeys(c.rel, v.extraContentKeys...))
+			s.markVerifiedKeys(ctx, s.checkKeys(c.rel, v.nzb, v.extraContentKeys...))
 			s.noteStartup(c.rel, max(v.fetchDuration+v.healthDuration, time.Microsecond))
 		}
 		s.recordReputation(ctx, c.rel.Indexer, true)

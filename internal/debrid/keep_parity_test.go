@@ -432,15 +432,21 @@ func runParity(t *testing.T, row parityRow, before bool, keepAdd func(context.Co
 			// The item is listed once, then gone from the listing.
 			if !listedOnce {
 				listedOnce = true
+				w.Header().Set("X-Total-Count", "1")
 				fmt.Fprintf(w, `[{"id":"77","hash":"%s","status":"waiting_files_selection"}]`, f.cur())
 			} else {
+				w.Header().Set("X-Total-Count", "0")
 				fmt.Fprint(w, "[]")
 			}
 		case row.special != "" && r.URL.Path == "/torrents/selectFiles/77":
-			http.NotFound(w, r)
+			w.WriteHeader(noSuchItem["realdebrid"].status)
+			fmt.Fprint(w, noSuchItem["realdebrid"].body)
 			item = "78"
 		case row.special != "" && r.URL.Path == "/torrents/addMagnet":
 			f.adds.Add(1)
+			if row.special == "regone" {
+				item = "78" // an item of its own beside the listed 77
+			}
 			w.WriteHeader(http.StatusCreated)
 			fmt.Fprintf(w, `{"id":"%s"}`, item)
 		case r.URL.Path == "/torrents/info/"+item:
@@ -559,6 +565,12 @@ func runParity(t *testing.T, row parityRow, before bool, keepAdd func(context.Co
 			t.Fatalf("%d of %d scripted states served after %d adds", reads, len(row.states), parityAdds)
 		}
 		f.clock.add(parityGap)
+		// Each add is compared by itself. That the next one of a release
+		// follows the item this one made is TestKeepAddAsksWhatIsNotKnown's.
+		known := s.active()[0].keepKnown()
+		known.mu.Lock()
+		known.last, known.changes, known.page = nil, nil, keepPage{}
+		known.mu.Unlock()
 	}
 	s.Close()
 	// The mock server may still be finishing a request after the service closes.
@@ -637,8 +649,17 @@ func TestKeepAddMatchesBase(t *testing.T) {
 			}
 			w = parityCleanupTrace(t, row, w, want)
 			got := runParity(t, row, false, parityKeepAdd)
-			if refused := parityDeviations[row.name()]; refused != "" {
-				checkDeviation(t, got, w, refused)
+			parityOneSearch(t, row, got)
+			if row.kind == "alldebrid" && row.listed {
+				w, got = parityListedState(w), parityListedState(got)
+			}
+			w, got = parityWithoutLists(w), parityWithoutLists(got)
+			if skipped := parityDeviations[row.name()]; skipped != "" {
+				checkDeviation(t, got, w, skipped)
+				return
+			}
+			if end, strict := parityStrict[row.kind+"/"+strings.Join(row.states, ">")]; strict && row.special == "" && !row.refused {
+				checkStrict(t, got, w, end)
 				return
 			}
 			for i := range max(len(got.Steps), len(w.Steps)) {
@@ -658,11 +679,65 @@ func TestKeepAddMatchesBase(t *testing.T) {
 					}
 					g.Err, e.Err = "", ""
 				}
+				if silent, all := parityTellsNothing(row); silent && g.Request == "add returned" {
+					if learned := g.Answers + g.Torrents + g.Learned + g.Known; all && learned != "" {
+						t.Fatalf("step %d: Play learned %s", i, learned)
+					}
+					g.Answers, g.Torrents, g.Learned, g.Known = e.Answers, e.Torrents, e.Learned, e.Known
+				}
 				if g != e {
 					t.Fatalf("step %d differs from the base:\n got  %+v\n want %+v", i, g, e)
 				}
 			}
 		})
+	}
+}
+
+// parityList reports a read of the account's listing. Keep searches it once
+// and with its own readers (keepFind), where the base asked Play's lists, so
+// these reads are checked on their own (parityOneSearch).
+func parityList(st parityStep) bool {
+	return strings.HasPrefix(st.Request, "GET /torrents?") || strings.HasPrefix(st.Request, "GET /cloud/history?") ||
+		st.Request == "GET /v4.1/magnet/status?"
+}
+
+func parityWithoutLists(tr parityTrace) parityTrace {
+	tr.Steps = slices.DeleteFunc(slices.Clone(tr.Steps), parityList)
+	return tr
+}
+
+// parityListedState is the first add of a trace, without the read of the state
+// of an AllDebrid item that the upload's listing already gave.
+func parityListedState(tr parityTrace) parityTrace {
+	if i := slices.IndexFunc(tr.Steps, func(st parityStep) bool { return st.Request == "add returned" }); i >= 0 {
+		tr.Steps = tr.Steps[:i+1]
+	}
+	tr.Steps = slices.DeleteFunc(slices.Clone(tr.Steps), func(st parityStep) bool { return st.Request == "GET /v4.1/magnet/status?id=77" })
+	return tr
+}
+
+// parityOneSearch: the account is listed at most once before an add.
+func parityOneSearch(t *testing.T, row parityRow, got parityTrace) {
+	t.Helper()
+	lists := 0
+	if row.budget {
+		lists-- // the test's own read
+	}
+	for _, st := range got.Steps {
+		switch {
+		case parityList(st):
+			lists++
+		case strings.Contains(st.Request, "/addMagnet"), strings.Contains(st.Request, "/addTorrent"),
+			strings.Contains(st.Request, "/magnet/upload"), strings.HasPrefix(st.Request, "POST /cloud?"):
+			if lists > 1 {
+				t.Errorf("the account was listed %d times before one add", lists)
+			}
+			lists = 0
+		case st.Request == "add returned":
+			if lists = 0; row.budget {
+				lists--
+			}
+		}
 	}
 }
 
@@ -700,36 +775,95 @@ func parityCleanupTrace(t *testing.T, row parityRow, base parityTrace, goldens m
 	return base
 }
 
-// parityDeviations are the conversations where a Keep add here stops at a
+// parityTellsNothing reports a conversation after which the base told Play
+// that the torrent is not cached, and a Keep add here does not: its item
+// ended, or the release is private and nobody said whether it is cached. all
+// is false when an earlier state of the item did say something true.
+func parityTellsNothing(row parityRow) (silent, all bool) {
+	if len(row.states) == 0 {
+		return row.private, true
+	}
+	ended := map[string][]string{
+		"realdebrid": {"magnet_error", "error", "virus", "dead"},
+		"alldebrid":  {"7", "10", "15"},
+		"offcloud":   {"error", "canceled"},
+	}[row.kind]
+	last := row.states[len(row.states)-1]
+	return slices.Contains(ended, last), len(row.states) == 1
+}
+
+// parityDeviations are the conversations where a Keep add here leaves out a
 // request the base sent, by the one-add boundary's rules: the row's name
-// and the request refused.
+// and the request left out.
 var parityDeviations = func() map[string]string {
 	m := map[string]string{}
 	for _, mode := range []string{"download", "cached-only"} {
 		for _, v := range []string{"", "+budget", "+remove", "+budget+remove"} {
-			// A selection on an item the add did not create (found listed).
+			// A selection on an item the add did not create (found listed):
+			// the add makes an item of its own instead.
 			m["realdebrid/"+mode+v+"/regone/waiting_files_selection>downloading"] = "POST /torrents/selectFiles/77"
 		}
 	}
 	return m
 }()
 
-// checkDeviation checks a conversation the boundary stops: the same as the
-// base up to the refused request, which does not leave; the add then
-// returns with nothing more sent, written or removed.
-func checkDeviation(t *testing.T, got, want parityTrace, refused string) {
+const parityPending = "not-cached,not-available,source-unavailable,pending,item=77"
+
+// parityStrict are the item states Keep reads by its own rule where the base
+// took Play's reading, by kind and states, with the class of the error the
+// conversation ends on. A state the provider calls failed ends the add as
+// failed ("other": errKeepItemFailed); a TorBox torrent that is moving is not
+// ready, whatever one of its flags says; a cached one without its files is in
+// a state Keep does not know.
+var parityStrict = map[string]string{
+	"alldebrid/5": "other", "alldebrid/6": "other", "alldebrid/9": "other", "alldebrid/11": "other", "alldebrid/1>11": "other",
+	"torbox/downloading:1:0": parityPending, "torbox/downloading:0:1": parityPending, "torbox/uploading:0:1": parityPending,
+	"torbox/error:0:0": "other", "torbox/failed:0:0": "other", "torbox/cached:0:0": "other",
+	"torbox/downloading:1:0>cached:1:1": "nil", "torbox/downloading:1:0>downloading:0:0": parityPending, "torbox/error:0:0>cached:1:1": "nil",
+	"offcloud/failed": "not-cached,not-available",
+}
+
+// checkStrict checks a conversation parityStrict names: the same as the base
+// up to an answer about the item, no removal the base did not make, one add
+// request at most in each add, and the end it states.
+func checkStrict(t *testing.T, got, want parityTrace, end string) {
 	t.Helper()
-	k := slices.IndexFunc(want.Steps, func(st parityStep) bool { return strings.HasPrefix(st.Request, refused) })
+	k := 0
+	for k < min(len(got.Steps), len(want.Steps)) && got.Steps[k] == want.Steps[k] {
+		k++
+	}
+	last := got.Steps[len(got.Steps)-1]
+	if k == 0 || last.Request != "add returned" {
+		t.Fatalf("steps %+v", got.Steps)
+	}
+	if read := got.Steps[k-1].Request; !strings.Contains(read, "id=77") && !strings.HasPrefix(read, "POST /cloud/status") {
+		t.Fatalf("differs from the base after %q:\n got  %+v\n want %+v", read, got.Steps[k:], want.Steps[k:])
+	}
+	sent, returned := 0, 0
+	for _, st := range got.Steps {
+		if st.Request == "add returned" {
+			returned++
+		} else if p, _, _ := strings.Cut(strings.TrimPrefix(st.Request, "POST "), "?"); keepAddPath(p) {
+			sent++
+		}
+	}
+	if sent > returned || last.Removes > want.Steps[len(want.Steps)-1].Removes || last.Err != end {
+		t.Fatalf("%d requests in %d adds, ends on %+v, want %s; the base: %+v", sent, returned, last, end, want.Steps[len(want.Steps)-1])
+	}
+}
+
+// checkDeviation checks a conversation that leaves out the request skipped:
+// the same as the base without it, because nothing was sent on that item.
+// Neither shows its list reads (parityOneSearch).
+func checkDeviation(t *testing.T, got, want parityTrace, skipped string) {
+	t.Helper()
+	k := slices.IndexFunc(want.Steps, func(st parityStep) bool { return strings.HasPrefix(st.Request, skipped) })
 	if k < 0 {
-		t.Fatalf("the base never sent %q", refused)
+		t.Fatalf("the base never sent %q", skipped)
 	}
-	if len(got.Steps) != k+1 || !slices.Equal(got.Steps[:k], want.Steps[:k]) {
-		t.Fatalf("steps differ from the base before the refused request:\n got  %+v\n want %+v", got.Steps, want.Steps[:k])
-	}
-	end, before := got.Steps[k], want.Steps[k]
-	if end.Request != "add returned" || end.Answers != before.Answers || end.Torrents != before.Torrents ||
-		end.Learned != before.Learned || end.Known != before.Known || end.Removes != before.Removes {
-		t.Fatalf("after the refused request:\n got  %+v\n want the state before it %+v", end, before)
+	steps := slices.Delete(slices.Clone(want.Steps), k, k+1)
+	if !slices.Equal(got.Steps, steps) {
+		t.Fatalf("steps differ from the base without %q:\n got  %+v\n want %+v", skipped, got.Steps, steps)
 	}
 }
 

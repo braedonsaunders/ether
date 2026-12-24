@@ -35,7 +35,7 @@ func shareRun(t *testing.T, s *Sources, j keep.Job) (keep.Job, int) {
 		return &episode, nil
 	}
 	c := cluster.NewSolo(cluster.Local{Roles: config.NodeRoles{config.RoleServer}, Identity: cluster.Identity{NodeID: "node"}}, nil)
-	runner.Runner{Store: s.Store, Cluster: c, NewPass: s.LeaderPass}.Run(walk)
+	runner.Runner{Store: s.Store, Cluster: c, Enabled: func() bool { return true }, NewPass: s.LeaderPass}.Run(walk)
 	got = must(s.Store.Job(ctx, j.ID))
 	var r Resume
 	if got.ResumeRelease != "" {
@@ -124,14 +124,14 @@ func TestShareWaitsCount(t *testing.T) {
 			must(s.Store.AddJob(t.Context(), keep.Job{KeepID: must(s.Store.Add(t.Context(), keep.Keep{TitleKey: core.EpisodeKey(2, 1, 3), Profile: "HD"}, keep.Reason{Reason: "owner"})).ID, Kind: keep.JobAdd}))
 			if tc.held {
 				s.Inventories = func(context.Context) []debrid.KeepInventory {
-					return []debrid.KeepInventory{{ProviderID: "p", CredentialFP: "cred", Fingerprint: "fp", Items: map[string][]debrid.KeepItem{fixtureHash: {{ID: "a"}}}, Files: func(context.Context, string, string) ([]debrid.KeepFile, error) {
+					return []debrid.KeepInventory{{ProviderID: "p", CredentialFP: "cred", Fingerprint: "fp", Items: map[string][]debrid.KeepItem{fixtureHash: {{ID: "a", State: debrid.ObservedFinished}}}, Files: func(context.Context, string, string) ([]debrid.KeepFile, error) {
 						return []debrid.KeepFile{file(member)}, nil
 					}}}
 				}
 			}
 			if tc.failing {
 				s.Inventories = func(context.Context) []debrid.KeepInventory {
-					return []debrid.KeepInventory{{ProviderID: "p", CredentialFP: "cred", Fingerprint: "fp", Items: map[string][]debrid.KeepItem{many[maxCandidates].InfoHash: {{ID: "a"}}}, Files: func(context.Context, string, string) ([]debrid.KeepFile, error) {
+					return []debrid.KeepInventory{{ProviderID: "p", CredentialFP: "cred", Fingerprint: "fp", Items: map[string][]debrid.KeepItem{many[maxCandidates].InfoHash: {{ID: "a", State: debrid.ObservedFinished}}}, Files: func(context.Context, string, string) ([]debrid.KeepFile, error) {
 						return nil, core.ErrSourceUnavailable
 					}}}
 				}
@@ -145,15 +145,18 @@ func TestShareWaitsCount(t *testing.T) {
 				s.Vault = missingPayload{s.Vault}
 			}
 			if tc.reread {
-				s.Vault = readbackMissing{s.Vault}
+				s.Vault = readbackMissing{s.Vault.(vault.ReplicaStore)}
 			}
 			if tc.details {
 				items := map[string][]debrid.KeepItem{}
 				for i, r := range many[:maxDetails+4] {
-					items[r.InfoHash] = []debrid.KeepItem{{ID: fmt.Sprint("x", i)}}
+					items[r.InfoHash] = []debrid.KeepItem{{ID: fmt.Sprint("x", i), State: debrid.ObservedFinished}}
 				}
 				s.Inventories = func(context.Context) []debrid.KeepInventory {
-					return []debrid.KeepInventory{{ProviderID: "p", CredentialFP: "cred", Fingerprint: "fp", Items: items, Files: func(context.Context, string, string) ([]debrid.KeepFile, error) {
+					return []debrid.KeepInventory{{ProviderID: "p", CredentialFP: "cred", Fingerprint: "fp", Items: items, Files: func(ctx context.Context, _, _ string) ([]debrid.KeepFile, error) {
+						if err := debrid.SpendKeepRequest(ctx); err != nil {
+							return nil, err
+						}
 						return []debrid.KeepFile{file("Other.S05E05.mkv")}, nil
 					}}}
 				}
@@ -163,7 +166,8 @@ func TestShareWaitsCount(t *testing.T) {
 				r := Resume{Version: 1, ShareWaits: tc.waited}
 				if tc.picked {
 					got.Reason, got.Status = keep.ReasonPicked, keep.JobParked
-					r.Source, r.Release = pack.IndexerID, pack.ID
+					r = pickOf(pack)
+					r.ShareWaits = tc.waited
 				}
 				got.ResumeRelease = r.encode()
 				j = must(s.Store.UpdateJob(t.Context(), got))
@@ -205,11 +209,8 @@ func TestCappedDecisionNotShared(t *testing.T) {
 
 // readbackMissing serves the vault inside the match and loses the copy
 // when the decision is read back for publication.
-type readbackMissing struct{ vault.Store }
+type readbackMissing struct{ vault.ReplicaStore }
 
-func (v readbackMissing) Get(ctx context.Context, k vault.Key) (*vault.Record, error) {
-	if core.SearchCoverageFrom(ctx) == nil {
-		return nil, vault.ErrPayloadMissing
-	}
-	return v.Store.Get(ctx, k)
+func (readbackMissing) ReadFrame(context.Context, vault.Key) ([]byte, error) {
+	return nil, vault.ErrPayloadMissing
 }

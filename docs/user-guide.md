@@ -1121,8 +1121,9 @@ add before saving:
   TRaSH score set: **Added** formats join the profile's **Custom formats**,
   **Already saved** ones are reused unchanged, and any Ether can't evaluate
   (indexer flags, for example) are listed but left out;
-- what doesn't carry over. Upgrade and cutoff settings don't apply, because
-  Ether picks the best release each time something plays. Qualities with no
+- what doesn't carry over. Upgrade and cutoff settings are imported, but only
+  count for titles you keep, because Ether picks the best release each time
+  something plays. Qualities with no
   streaming equivalent, such as Raw-HD or SDTV, are skipped. Radarr's
   "Original" language rule isn't a hard filter in Ether.
 
@@ -1138,6 +1139,31 @@ marked **Not found**; paste them under **Custom format definitions** and
 import the profile again. The preview refuses a profile whose minimum format score is
 higher than the formats it could import, because no release could ever satisfy
 it.
+
+### Import from Sonarr or Radarr
+
+If Sonarr or Radarr is connected under **Integrations**, choose **Add profile ›
+From Sonarr or Radarr**. Pick the connection and one or more of its quality
+profiles, choose **Preview**, and check each one before you choose **Add
+profile**. One that can't be added says why and is left out.
+
+Ether reads the qualities with their order, groups and cutoff, the upgrade
+settings, the scores, the custom formats that score something in the profile
+and Radarr's profile language. It changes nothing in Sonarr or Radarr.
+
+A custom format is only taken over if Ether can match every condition in it.
+Otherwise it is listed with the reason and left out, because it would match
+other releases than it does there. That applies to indexer flags, Sonarr's
+release type, Radarr's release year, Radarr's quality modifiers other than
+remux, and languages Ether doesn't recognise. The profile is added without
+those formats. Only a profile with no quality Ether can play can't be added.
+
+These profiles aren't kept in sync. If you import one again, you get a second
+profile under another name, and the first stays as you left it. Only the server
+owner can import from a connection.
+
+A profile copied out of Sonarr's or Radarr's API can't be pasted: it names its
+custom formats only by a number of that server.
 
 ### Keep imported profiles in sync
 

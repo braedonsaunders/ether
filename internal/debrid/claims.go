@@ -585,6 +585,9 @@ func (a *claimAttempt) cleanupDueLocked() int64 {
 // claims and unresolved duplicates carry no such evidence.
 const claimNoAdd = `{"answer":"rejected"}`
 
+// claimHeld: the provider answered that it has the torrent already.
+const claimHeld = `{"answer":"held"}`
+
 // fail completes the row from a failed add request: refused when the
 // provider answered, unclear when no answer arrived.
 func (a *claimAttempt) fail(err error) {
@@ -604,6 +607,8 @@ func (a *claimAttempt) fail(err error) {
 	} else if (a.status/100 == 2 || a.status/100 == 4 && a.status != 408 && a.status != 429) &&
 		!errors.Is(err, errDuplicateTorrent) && (keepRefused(err) || errors.Is(err, core.ErrReleaseRejected)) {
 		evidence = claimNoAdd
+	} else if errors.Is(err, errDuplicateTorrent) {
+		evidence = claimHeld
 	}
 	state := a.state
 	a.mu.Unlock()

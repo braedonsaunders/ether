@@ -91,6 +91,7 @@ func (s *Service) AddNZB(ctx context.Context, t *core.Title, filename, customNam
 	if len(data) > maxConsoleNZBUploadBytes {
 		return AddedNZB{}, ErrNZBTooLarge
 	}
+	data = nzb.WithoutHints(data)
 	doc, err := nzb.Parse(data)
 	if err != nil {
 		return AddedNZB{}, ErrInvalidNZB

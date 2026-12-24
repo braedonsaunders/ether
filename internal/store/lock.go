@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"hash/fnv"
+	"strings"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/perftrace"
@@ -46,9 +47,13 @@ func lockHash(key string) int64 {
 // fails, that connection is discarded, which drops the lock with the
 // session. Waiting honours ctx. On SQLite it returns nil, nil: there is
 // one node, so callers keep their in-process lock.
-func SessionLock(ctx context.Context, db *sql.DB, key string) (unlock func(), err error) {
+//
+// shown are other names of the work, for SessionLocked to find. They are taken
+// shared in the same statement, so nobody waits for them; nobody may use them
+// as key.
+func SessionLock(ctx context.Context, db *sql.DB, key string, shown ...string) (unlock func(), err error) {
 	for {
-		unlock, acquired, err := sessionLock(ctx, db, key, false)
+		unlock, acquired, err := sessionLock(ctx, db, key, false, shown...)
 		if acquired || err != nil {
 			return unlock, err
 		}
@@ -72,6 +77,25 @@ func TrySharedSessionLock(ctx context.Context, db *sql.DB, key string) (func(), 
 	return sessionLock(ctx, db, key, true)
 }
 
+// SessionLocked reports whether anybody holds the lock for one of keys. It
+// takes none, not even for a moment, so no holder-to-be finds it taken. On
+// SQLite it is false: callers look at their in-process lock.
+func SessionLocked(ctx context.Context, db *sql.DB, keys []string) (held bool, err error) {
+	if len(keys) == 0 || DialectOf(db) != Postgres {
+		return false, nil
+	}
+	ids := make([]any, len(keys))
+	for i, key := range keys {
+		ids[i] = lockHash(key)
+	}
+	// A 64-bit key is shown in two halves, with objsubid 1.
+	err = db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM pg_locks
+		WHERE locktype='advisory' AND granted AND objsubid=1
+			AND database=(SELECT oid FROM pg_database WHERE datname=current_database())
+			AND ((CAST(classid AS BIGINT) << 32) | CAST(objid AS BIGINT)) IN (CAST(? AS BIGINT)`+strings.Repeat(",CAST(? AS BIGINT)", len(ids)-1)+`))`, ids...).Scan(&held)
+	return held, err
+}
+
 // TryWorkerSessionLock reserves the node's long-lived worker lease without
 // using a slot reserved for short-lived session locks. It uses the same
 // PostgreSQL advisory lock namespace as the other session lock methods.
@@ -82,7 +106,7 @@ func TryWorkerSessionLock(ctx context.Context, db *sql.DB, key string, shared bo
 	return sessionLock(ctx, db, key, shared)
 }
 
-func sessionLock(ctx context.Context, db *sql.DB, key string, shared bool) (unlock func(), acquired bool, err error) {
+func sessionLock(ctx context.Context, db *sql.DB, key string, shared bool, shown ...string) (unlock func(), acquired bool, err error) {
 	if db == nil || DialectOf(db) != Postgres {
 		return nil, true, nil
 	}
@@ -93,13 +117,21 @@ func sessionLock(ctx context.Context, db *sql.DB, key string, shared bool) (unlo
 	if err != nil {
 		return nil, false, err
 	}
-	id := lockHash(key)
-	acquired = true
+	ids := []any{lockHash(key)}
+	try, release := `pg_try_advisory_lock(CAST(? AS BIGINT))`, `pg_advisory_unlock(CAST(? AS BIGINT))`
 	if shared {
-		err = conn.QueryRowContext(ctx, `SELECT pg_try_advisory_lock_shared(CAST(? AS BIGINT))`, id).Scan(&acquired)
-	} else {
-		err = conn.QueryRowContext(ctx, `SELECT pg_try_advisory_lock(CAST(? AS BIGINT))`, id).Scan(&acquired)
+		try, release = `pg_try_advisory_lock_shared(CAST(? AS BIGINT))`, `pg_advisory_unlock_shared(CAST(? AS BIGINT))`
 	}
+	if len(shown) > 0 {
+		for _, name := range shown {
+			ids = append(ids, lockHash(name))
+		}
+		// CASE takes the names only once the key is held.
+		try = `CASE WHEN ` + try + ` THEN pg_try_advisory_lock_shared(CAST(? AS BIGINT)) IS NOT NULL` +
+			strings.Repeat(` AND pg_try_advisory_lock_shared(CAST(? AS BIGINT)) IS NOT NULL`, len(shown)-1) + ` ELSE false END`
+		release += strings.Repeat(`, pg_advisory_unlock_shared(CAST(? AS BIGINT))`, len(shown))
+	}
+	err = conn.QueryRowContext(ctx, `SELECT `+try, ids...).Scan(&acquired)
 	if err != nil || !acquired {
 		if err != nil {
 			// A canceled acquire may have reached the server.
@@ -114,11 +146,7 @@ func sessionLock(ctx context.Context, db *sql.DB, key string, shared bool) (unlo
 	return func() {
 		uctx, cancel := context.WithTimeout(releaseCtx, 5*time.Second)
 		defer cancel()
-		query := `SELECT pg_advisory_unlock(CAST(? AS BIGINT))`
-		if shared {
-			query = `SELECT pg_advisory_unlock_shared(CAST(? AS BIGINT))`
-		}
-		if _, err := conn.ExecContext(uctx, query, id); err != nil {
+		if _, err := conn.ExecContext(uctx, `SELECT `+release, ids...); err != nil {
 			_ = conn.Raw(func(any) error { return driver.ErrBadConn })
 		}
 		conn.Close()
