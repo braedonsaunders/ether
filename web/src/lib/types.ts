@@ -666,6 +666,11 @@ export interface EtherConfig {
   };
   quality: {
     profiles: QualityProfile[] | null;
+    /**
+     * What the profiles that were renamed or removed lead to. A save adds the ones it takes
+     * away; the server gives kept titles the other name and says itself what was a rename.
+     */
+    formerProfiles?: { from: string; to: string; renamed?: boolean }[] | null;
     /** The ordered rule list: the only place that decides who gets which profile. */
     rules: QualityRule[] | null;
     /** The profile when no rule picks one. */

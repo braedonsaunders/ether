@@ -22,6 +22,7 @@ import { localized, t, tn } from "../../i18n";
 import { searchSelectLabels } from "../../i18n/appkit-labels";
 import { ApiError, api } from "../../lib/api";
 import { relativeTime } from "../../lib/format";
+import { keptUseCount, keptUseLabel, profileInUse, useKeptProfiles } from "../../lib/keptProfiles";
 import { itemName } from "../../lib/qualityRanking";
 import { profileUses, tidyLimits, withProfileRenamed, type RuleRef } from "../../lib/qualityRules";
 import { releaseConsole, type QualitySyncReport } from "../../lib/releases";
@@ -48,6 +49,7 @@ import {
   sameFormats,
   type ResolverPolicy,
 } from "./resolverDraft";
+import { GoneProfile } from "./GoneProfiles";
 import { TrashImport } from "./TrashImport";
 import { RuleEditor, localizedRule, ruleTarget, useRuleNames, type RuleTarget } from "./RuleDrawer";
 import { useQuality, type Quality } from "./useQuality";
@@ -314,10 +316,13 @@ function ProfileList({
   /** Where a profile is used, with device kinds in the owner's language. */
   const usesOf = (name: string) =>
     profileUses({ ...quality, rules: (quality.rules ?? []).map(localizedRule) }, name, names);
+  const kept = useKeptProfiles(quality);
   const [importing, setImporting] = useState(false);
   const [editing, setEditing] = useState<{ index: number; draft: QualityProfile } | null>(null);
   /** Set while removing a profile that is in use: the profile its rules switch to. */
   const [replacement, setReplacement] = useState<string | null>(null);
+  /** How many kept titles have it, as the server said when it refused; 0 when it did not. */
+  const [refusedUse, setRefusedUse] = useState(0);
   /** The shared custom format definitions editor (JSON). */
   const [formatsText, setFormatsText] = useState("[]");
   /** The definitions editor text when the drawer opened; unchanged means no PUT. */
@@ -330,6 +335,7 @@ function ProfileList({
   const [drawerTab, setDrawerTab] = useState<ProfileDrawerTab>("tiers");
   /** A rule opened from "Used by": over the profile drawer when one is open. */
   const [rule, setRule] = useState<RuleTarget | null>(null);
+  const keptWith = (name: string) => keptUseCount(kept.find((use) => use.name === name));
   const openRule = (ref: RuleRef) => setRule(ruleTarget(quality, ref));
   const ruleEditor = (
     <RuleEditor
@@ -348,6 +354,7 @@ function ProfileList({
     setErrors({});
     setError(null);
     setReplacement(null);
+    setRefusedUse(0);
     setDrawerTab("tiers");
     setEditing({ index, draft: structuredClone(draft) });
     const text = formatsJSON(resolver);
@@ -432,7 +439,7 @@ function ProfileList({
   }
 
   /**
-   * Remove the profile being edited. One that rules or defaults use asks
+   * Remove the profile being edited. One that rules, defaults or kept titles use asks
    * which profile they switch to first, so nothing changes silently.
    */
   async function remove(switchTo?: string) {
@@ -440,7 +447,7 @@ function ProfileList({
     const { index } = editing;
     const name = profiles[index]?.name ?? editing.draft.name;
     const rest = profiles.filter((_, j) => j !== index);
-    if (usesOf(name).length && !switchTo) {
+    if ((usesOf(name).length || keptWith(name)) && !switchTo) {
       setReplacement(rest[0]?.name ?? "");
       return;
     }
@@ -472,7 +479,12 @@ function ProfileList({
       await commit(next, t("Profile removed"));
       setEditing(null);
     } catch (e) {
-      setError(withProfileNames(e, rest));
+      const used = profileInUse(e).find((use) => use.name === name);
+      if (used && !switchTo) {
+        // Kept meanwhile, or by somebody whose Sources are not shown here.
+        setRefusedUse(keptUseCount(used));
+        setReplacement(rest[0]?.name ?? "");
+      } else setError(withProfileNames(e, rest));
     } finally {
       setSaving(false);
     }
@@ -484,9 +496,15 @@ function ProfileList({
     setEditing((e) => (e ? { ...e, draft: { ...e.draft, ...p } } : e));
   const editedName = editing ? (profiles[editing.index]?.name ?? "") : "";
   const draftUses = editedName ? usesOf(editedName) : [];
+  const draftKept = editedName ? keptWith(editedName) || refusedUse : 0;
 
   return (
     <>
+      {kept
+        .filter((use) => use.gone)
+        .map((use) => (
+          <GoneProfile key={use.name} use={use} quality={quality} commit={commit} />
+        ))}
       <Section
         title={t("Profiles")}
         actions={
@@ -579,9 +597,19 @@ function ProfileList({
               <AlertDescription>
                 <p>
                   {t("Used by: {uses}. Choose the profile they use instead.", {
-                    uses: draftUses.map((u) => u.label).join(", "),
+                    uses: [
+                      ...draftUses.map((u) => u.label),
+                      ...(draftKept ? [keptUseLabel(draftKept)] : []),
+                    ].join(", "),
                   })}
                 </p>
+                {draftKept ? (
+                  <p className="mt-2">
+                    {t(
+                      "Kept titles keep their copies. That starts no search: from then on the other profile says what is better.",
+                    )}
+                  </p>
+                ) : null}
                 <div className="mt-3 flex flex-wrap items-center gap-2">
                   <div className="w-full max-w-full sm:w-64">
                     <SearchSelect
