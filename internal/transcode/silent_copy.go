@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/logredact"
 )
 
 var errSilentCopy = errors.New("transcode: copy read its source without publishing a segment")
@@ -48,6 +49,11 @@ func (s *Session) reportSilentCopy() {
 		return
 	}
 	s.failErr = errSilentCopy
-	s.log.Warn("copy published no segment; changing source", "run", r.seq, "segment", r.startSeg)
+	// The run is replaced, not failed, so nothing else would log what ffmpeg said.
+	stderr := ""
+	if r.stderr != nil {
+		stderr = tail(logredact.Source(r.stderr.String()), 1500)
+	}
+	s.log.Warn("copy published no segment; changing source", "run", r.seq, "segment", r.startSeg, "stderr", stderr)
 	s.notifyInputFailureLocked(r)
 }
