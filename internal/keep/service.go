@@ -75,6 +75,9 @@ type Service struct {
 	// UpgradesKnown reports that for upgrades (UpgradeStep); nil for yes. Until then
 	// none is started.
 	UpgradesKnown func(context.Context) (bool, error)
+	// ImportKnown reports that for imports (ImportStep); nil for yes. Until then none
+	// begins.
+	ImportKnown func(context.Context) (bool, error)
 	// Compare has the leader compare the show of a kept title with the
 	// catalogue at once, and does not wait for it. Nil: when it next does.
 	Compare func(core.RatingKey)

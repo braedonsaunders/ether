@@ -95,6 +95,8 @@ var tierTouchSources = []touchSource{
 	{table: "keep_history", column: "title_key", tierA: true},
 	// What the lists that keep titles have on them, kept yet or not.
 	{table: "keep_list_titles", column: "title_key", tierA: true},
+	// What an import from a Sonarr or Radarr is still to bring in.
+	{table: "keep_imports", column: "title_key", tierA: true},
 	{table: "arr_titles", column: "key", tierA: true},
 	{table: "local_files", column: "title_key", tierA: true, where: "match_state='matched'"},
 	// Imported folder overrides store a bare TMDB id.

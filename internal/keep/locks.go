@@ -26,6 +26,10 @@ import (
 // for the lists that have a title in ID order (Service.Stop). The rows of
 // keep_list_titles are written under that lock alone, after those of the titles.
 //
+// An import (keep_imports) is locked before every title too, all rows of a server by
+// one key (lockImport): by a person's change of it, and by the leader for what becomes
+// of a row.
+//
 // A show is locked before the films and episodes, whatever its ID: an episode
 // kept before its show has the lower one. A show has no binding and no job of
 // its own, so no writer comes to it from a hold or a job (Keep.covers). Whoever
