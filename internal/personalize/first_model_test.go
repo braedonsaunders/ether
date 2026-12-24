@@ -748,7 +748,7 @@ func TestQuickRowsTakeNoRowAway(t *testing.T) {
 	if want := []string{"trending 12", "action 3", "horror 3", "nineties 12", "eighties 3", "studio 3", "because 12"}; !slices.Equal(got, want) {
 		t.Errorf("rows %q, want %q", got, want)
 	}
-	if own.with(shared) != own.with(shared) {
+	if first, second := own.with(shared), own.with(shared); first != second {
 		t.Error("two questions of one page have different rows")
 	}
 	if len(own.with(nil).rows) != 4 {
