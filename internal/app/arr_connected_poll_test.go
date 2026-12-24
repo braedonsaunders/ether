@@ -88,9 +88,12 @@ func TestConnectedRadarrIsReadEveryHour(t *testing.T) {
 		}
 		return n
 	}
+	synced := func() bool {
+		return count(fmt.Sprintf(`SELECT COALESCE(MAX(refreshed),0) FROM libraries_catalogue_state WHERE source_id='%s'`, source)) > 0
+	}
 	// Saving the connection asks for the sync. A slow machine may need more than
 	// the time that one sync has; the reads count from the end of it.
-	for has(kept) != "missing" || has(removed) != "missing" {
+	for !synced() || has(kept) != "missing" || has(removed) != "missing" {
 		if err := a.queueCatalogueSync(ctx, core.ArrCatalogueSourcePrefix+"on"); err != nil {
 			t.Fatal(err)
 		}
@@ -154,7 +157,7 @@ func TestConnectedRadarrIsReadEveryHour(t *testing.T) {
 	if w.Code != http.StatusCreated {
 		t.Fatalf("create library: %d %s", w.Code, w.Body)
 	}
-	for has(added) != "downloaded" {
+	for !synced() || has(added) != "downloaded" {
 		a.refreshDueCatalogueSources(ctx)
 	}
 	if deadReads.Load() != 1 || offReads.Load() != 0 {
