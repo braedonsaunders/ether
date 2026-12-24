@@ -596,6 +596,32 @@ func TestSeasonEpisodes(t *testing.T) {
 	}
 }
 
+// The transaction that reserves a season goes by the numbers read before it: what
+// the catalogue says of an episode with an allocated key is not read there.
+func TestSeasonReservedByTheNumbersReadBefore(t *testing.T) {
+	f := newSeasonFixture(t)
+	ctx := t.Context()
+	allocated, other := core.RatingKey(core.AllocatedEpisodeBase+7), core.RatingKey(core.AllocatedEpisodeBase+8)
+	for key, season := range map[core.RatingKey]int{allocated: 1, other: 2} {
+		must(f.svc.Keep(ctx, Principal{Owner: true, ID: 1}, key))
+		must(f.db.ExecContext(ctx, `INSERT INTO catalog_allocated_child(key,show_key,parent_key,kind,season,episode) VALUES(?,?,?,?,?,9)`, key, core.ShowKey(5), core.SeasonKey(5, season), core.KindEpisode, season))
+	}
+	order := map[core.RatingKey]core.EpisodeNumber{other: {Season: 1, Episode: 10}}
+	numbers := must(f.s.numbered(ctx, core.ShowKey(5), order))
+	if want := map[core.RatingKey]core.EpisodeNumber{allocated: {Season: 1, Episode: 9}, other: {Season: 1, Episode: 10}}; !reflect.DeepEqual(numbers, want) || len(order) != 1 {
+		t.Errorf("numbers %v", numbers)
+	}
+	must(f.db.ExecContext(ctx, `DELETE FROM catalog_allocated_child`))
+	kept, _, err := f.s.reserveSeason(ctx, seasonKey{core.ShowKey(5), 1}, "s", f.titles[seasonEp(1)], numbers)
+	got := map[int]core.RatingKey{}
+	for _, e := range kept {
+		got[e.number] = e.keep.TitleKey
+	}
+	if err != nil || got[9] != allocated || got[10] != other {
+		t.Errorf("reserved for %v, %v", got, err)
+	}
+}
+
 // Of a season with more kept episodes than one search ranks, those nearest to
 // the one asked for have a list. The others were part of it all the same.
 func TestSeasonNearestEpisodes(t *testing.T) {

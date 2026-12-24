@@ -8,11 +8,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
-	"github.com/braedonsaunders/ether/internal/store"
 )
 
 // A season search asks the sources once for a whole season and makes a
@@ -264,8 +264,12 @@ func (s Service) searchSeason(work context.Context, season seasonKey, pressed *c
 			return fmt.Errorf("%w: catalogue: %v", ErrSearchFailed, err)
 		}
 	}
+	numbers, err := s.Store.numbered(ctx, season.show, order)
+	if err != nil {
+		return err
+	}
 	id := rand.Text()
-	members, reserved, err := s.Store.reserveSeason(ctx, season, id, pressed, order)
+	members, reserved, err := s.Store.reserveSeason(ctx, season, id, pressed, numbers)
 	if err != nil || !reserved {
 		return err
 	}
@@ -514,36 +518,58 @@ func (s Service) seasonLists(ctx context.Context, episodes []seasonEpisode, foun
 	return string(raw), err
 }
 
-// seasonKeeps are the kept episodes of the season, pressed always among them,
-// by the ID of their keep and with their number in the season. order has the
-// numbers of the show's order; an episode it does not have, as one that is not
-// in the catalogue any more, has those its key was made for.
-func (s *Store) seasonKeeps(ctx context.Context, season seasonKey, pressed *core.Title, order map[core.RatingKey]core.EpisodeNumber) ([]seasonEpisode, error) {
-	var first, last core.RatingKey
-	if id := season.show.TMDB(); id > 0 {
-		first, last = core.EpisodeKey(id, 0, 0), core.EpisodeKey(id+1, 0, 0)-1
-	}
-	const own = ` FROM keep_titles WHERE scope='title' AND slot=? AND title_key`
-	var show []Keep
-	if err := s.each(ctx, `SELECT `+keepColumns+own+` BETWEEN ? AND ? UNION SELECT `+keepColumns+own+`=? UNION SELECT `+keepColumns+own+` IN (
- SELECT key FROM catalog_allocated_child WHERE show_key=? AND kind=?) ORDER BY id`, func(rows *sql.Rows) error {
-		k, err := scanKeep(rows)
-		show = append(show, k)
+// numbered is order, the numbers of a show's stored episodes, with those of the
+// episodes the catalogue allocated a key for that order does not have, as one
+// that is not in the catalogue any more: theirs are the ones the key was made for.
+func (s *Store) numbered(ctx context.Context, show core.RatingKey, order map[core.RatingKey]core.EpisodeNumber) (map[core.RatingKey]core.EpisodeNumber, error) {
+	out := map[core.RatingKey]core.EpisodeNumber{}
+	err := s.each(ctx, `SELECT key,season,episode FROM catalog_allocated_child WHERE show_key=? AND kind=?`, func(rows *sql.Rows) error {
+		var key core.RatingKey
+		var n core.EpisodeNumber
+		err := rows.Scan(&key, &n.Season, &n.Episode)
+		out[key] = n
 		return err
-	}, AutoSlot, first, last, AutoSlot, pressed.Key, AutoSlot, season.show, core.KindEpisode); err != nil {
+	}, show, core.KindEpisode)
+	maps.Copy(out, order)
+	return out, err
+}
+
+// seasonKeeps are the kept episodes of the season, pressed always among them,
+// by the ID of their keep and with their number in the season. numbers are the
+// show's (numbered); an episode that is not there has those in its key. Nothing
+// is read of the catalogue here, in the transaction that reserves the season.
+func (s *Store) seasonKeeps(ctx context.Context, season seasonKey, pressed *core.Title, numbers map[core.RatingKey]core.EpisodeNumber) ([]seasonEpisode, error) {
+	keys := []core.RatingKey{pressed.Key}
+	for key, n := range numbers {
+		if key.Allocated() && n.Season == season.season {
+			keys = append(keys, key)
+		}
+	}
+	var show []Keep
+	read := func(where string, args ...any) error {
+		return s.each(ctx, `SELECT `+keepColumns+` FROM keep_titles WHERE scope='title' AND slot=? AND title_key`+where, func(rows *sql.Rows) error {
+			k, err := scanKeep(rows)
+			show = append(show, k)
+			return err
+		}, append([]any{AutoSlot}, args...)...)
+	}
+	if id := season.show.TMDB(); id > 0 {
+		if err := read(` BETWEEN ? AND ?`, core.EpisodeKey(id, 0, 0), core.EpisodeKey(id+1, 0, 0)-1); err != nil {
+			return nil, err
+		}
+	}
+	if err := inChunks(keys, func(in string, args []any) error { return read(in, args...) }); err != nil {
 		return nil, err
 	}
+	slices.SortFunc(show, func(a, b Keep) int { return cmp.Compare(a.ID, b.ID) })
 	var out []seasonEpisode
-	for _, k := range show {
-		n, ok := order[k.TitleKey]
+	for _, k := range slices.CompactFunc(show, func(a, b Keep) bool { return a.ID == b.ID }) {
+		n, ok := numbers[k.TitleKey]
 		switch {
 		case k.TitleKey == pressed.Key:
 			n = core.EpisodeNumber{Season: season.season, Episode: pressed.Episode}
 		case !ok:
-			var err error
-			if _, _, n.Season, n.Episode, err = store.ChildCoordinates(ctx, s.db, k.TitleKey); err != nil {
-				return nil, err
-			}
+			n = core.EpisodeNumber{Season: k.TitleKey.Season(), Episode: k.TitleKey.Episode()}
 		}
 		if n.Season == season.season {
 			out = append(out, seasonEpisode{keep: k, number: n.Episode})
@@ -593,7 +619,7 @@ func (s *Store) resting(ctx context.Context, season seasonKey, k Keep, revision 
 // anything is sent, and that every kept episode of the season is part of it as
 // it is kept at that moment. It returns them. reserved is false while the
 // season rests for pressed.
-func (s *Store) reserveSeason(ctx context.Context, season seasonKey, id string, pressed *core.Title, order map[core.RatingKey]core.EpisodeNumber) (kept []seasonEpisode, reserved bool, err error) {
+func (s *Store) reserveSeason(ctx context.Context, season seasonKey, id string, pressed *core.Title, numbers map[core.RatingKey]core.EpisodeNumber) (kept []seasonEpisode, reserved bool, err error) {
 	err = s.tx(ctx, func(tx *sql.Tx) error {
 		st := s.WithTx(tx)
 		// The start comes before the keeps are read, so an episode that is
@@ -602,7 +628,7 @@ func (s *Store) reserveSeason(ctx context.Context, season seasonKey, id string, 
 		if err != nil {
 			return err
 		}
-		episodes, err := st.seasonKeeps(ctx, season, pressed, order)
+		episodes, err := st.seasonKeeps(ctx, season, pressed, numbers)
 		if err != nil {
 			return err
 		}
