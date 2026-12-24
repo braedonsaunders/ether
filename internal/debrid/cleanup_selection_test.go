@@ -40,6 +40,60 @@ func TestCleanupCopyWithFewerFiles(t *testing.T) {
 	}
 }
 
+// The files of an item that Keep cannot record are unknown, and two such items are not the
+// same for that: here only one has all of them.
+func TestCleanupCopyWithUnrecordedFiles(t *testing.T) {
+	db := store.OpenTest(t)
+	list := func(files, selected int, path string) string {
+		var out, links []string
+		for i := range files {
+			at := 0
+			if i < selected {
+				at = 1
+				links = append(links, fmt.Sprintf(`"https://p.invalid/%d"`, i+1))
+			}
+			out = append(out, fmt.Sprintf(`{"id":%d,"path":"/%s%d.mkv","bytes":5,"selected":%d}`, i+1, path, i, at))
+		}
+		return `"files":[` + strings.Join(out, ",") + `],"links":[` + strings.Join(links, ",") + `]`
+	}
+	for i, tc := range []struct {
+		name  string
+		files int
+		path  string
+	}{{"too many", keepListMax + 1, "a"}, {"a link as a path", 3, "a://"}} {
+		for j, how := range []string{"RemoveDuplicate", "RemoveConfirmed", "ReadFiles"} {
+			t.Run(tc.name+", "+how, func(t *testing.T) {
+				r := newCleanupRig(t, db, config.DebridRealDebrid, 8900+10*i+j)
+				r.files = list(tc.files, tc.files, tc.path)
+				r.copies = []*cleanupCopy{{id: fmt.Sprint(8900 + 10*i + j + 2001), state: r.state, added: r.added.Add(-time.Hour), files: list(tc.files, 1, tc.path)}}
+				p, _, _, err := r.PreviewCleanup(t.Context(), "account", r.sources())
+				if err != nil {
+					t.Fatal(err)
+				}
+				var why []CleanupReason
+				switch how {
+				case "RemoveDuplicate":
+					var res CleanupResult
+					res, err = p.RemoveDuplicate(t.Context(), 0)
+					why = res.Reasons
+				case "RemoveConfirmed":
+					var res CleanupResult
+					res, err = p.RemoveConfirmed(t.Context(), 0, false)
+					why = res.Reasons
+				default:
+					var uses []CleanupUse
+					if uses, err = p.ReadFiles(t.Context(), []int{0}); err == nil {
+						why = uses[0].Reasons
+					}
+				}
+				if err != nil || !slices.Contains(why, CleanupFiles) || len(r.removed) != 0 {
+					t.Errorf("%q %v, removed %v", why, err, r.removed)
+				}
+			})
+		}
+	}
+}
+
 // What stored records say a pinned release is.
 func TestReleaseTorrents(t *testing.T) {
 	r := newCleanupRig(t, store.OpenTest(t), config.DebridTorBox, 69020)

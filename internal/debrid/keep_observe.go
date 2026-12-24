@@ -453,7 +453,9 @@ func (s *Service) keepView(e *entry, cfg config.DebridProvider) Observation {
 		k := e.keepKnown()
 		err = read(ctx, func(ctx context.Context) error {
 			var err error
-			files, err = keepFiles(ctx, e.p, hash, id)
+			if files, err = keepFiles(ctx, e.p, hash, id); errors.Is(err, errKeepNoFile) {
+				files, err = keepNoFile(), nil
+			}
 			if _, oc := e.p.(*offcloud); oc && err == nil { // whose files say no hash
 				named, nerr := s.keepNamed(ctx, e, k, id)
 				switch err = nerr; {

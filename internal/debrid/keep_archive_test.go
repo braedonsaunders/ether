@@ -37,6 +37,12 @@ func TestKeepFilesUnusable(t *testing.T) {
 			t.Run(p.Kind()+", "+tc.name, func(t *testing.T) {
 				name, whole = tc.path, tc.whole
 				files, err := keepFiles(core.WithKeptBackground(t.Context()), p, testHash, "7")
+				if tc.name == "a link" {
+					if files != nil || !errors.Is(err, errKeepNoFile) || !errors.Is(err, ErrListIncomplete) {
+						t.Fatal(files, err)
+					}
+					files, err = keepNoFile(), nil // as Keep's view of the account says it
+				}
 				if err != nil || len(files) != 1 {
 					t.Fatal(files, err)
 				}

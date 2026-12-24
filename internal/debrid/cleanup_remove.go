@@ -116,9 +116,9 @@ func (s *Service) previewCleanup(ctx context.Context, o Observation, src Cleanup
 const cleanupFilesMax = 50
 
 // cleanupFiles reads the selected files of a finished item. ErrListIncomplete
-// is a list that hides something: one that cannot be read whole, one with no
-// file selected, or TorBox's with an archive in it, which keepFiles names and
-// does not select.
+// is a list that hides something: one that cannot be read whole, one that Keep
+// cannot record (errKeepNoFile), one with no file selected, or TorBox's with an
+// archive in it, which keepFiles names and does not select.
 func cleanupFiles(ctx context.Context, p Provider, item ObservedItem) ([]KeepFile, error) {
 	files, err := keepFiles(ctx, p, item.Hash, item.ID)
 	if err != nil {

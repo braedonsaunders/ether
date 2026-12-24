@@ -587,7 +587,8 @@ func keepAddressable(p Provider, id string) bool {
 // keepFiles is the one read of an item's files for Keep: the whole list, or
 // an error. A caller picks a file by its place among the others, so a list
 // with a part missing could name the wrong one, or say a file is not there
-// that is. A file the item lists without a link is in it, not selected.
+// that is. A file the item lists without a link is in it, not selected. An item
+// whose files Keep can never use is errKeepNoFile.
 func keepFiles(ctx context.Context, p Provider, hash, id string) ([]KeepFile, error) {
 	ctx, whole := withKeepWhole(ctx)
 	files, err := keepFileList(ctx, p, hash, id)
@@ -604,14 +605,14 @@ func keepFiles(ctx context.Context, p Provider, hash, id string) ([]KeepFile, er
 		return nil, ErrFilesIncomplete
 	}
 	if len(files) > keepListMax {
-		return keepNoFile(), nil
+		return nil, errKeepNoFile
 	}
 	_, torbox := p.(*torBox)
 	out := make([]KeepFile, 0, len(files))
 	for _, f := range files {
 		path, ok := keepListPath(f.Path)
 		if !ok {
-			return keepNoFile(), nil // as keepList says at the add
+			return nil, errKeepNoFile // as keepList says at the add
 		}
 		if torbox && !f.selected {
 			// An archive. Keep binds no file out of one, and its chooser takes
@@ -829,8 +830,13 @@ func keepUnlisted(files []File) bool {
 // keepNoFile stands for the files of a finished item that Keep can never use:
 // the provider serves them as one archive, or their list cannot be recorded.
 // KeepChoose takes no file without a size, whatever the target names, so the
-// item is unusable and not merely unread.
+// item is unusable and not merely unread. It says nothing of what the item has: only
+// who chooses a file for a title may be given it, never who compares two items.
 func keepNoFile() []KeepFile { return []KeepFile{{Path: "archive.zip", Selected: true}} }
+
+// errKeepNoFile is what keepFiles says of such an item. For anyone who does not ask
+// for it, it is a list that could not be read whole.
+var errKeepNoFile = fmt.Errorf("debrid: the files of the item cannot be recorded: %w", ErrListIncomplete)
 
 // keepPath is a file path as Keep's inventory normalizes it.
 func keepPath(p string) string {
