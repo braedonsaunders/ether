@@ -1846,12 +1846,15 @@ func chooseFile(files []File, target *core.ReleaseTarget, allowUnnumbered bool) 
 			// Absolute anime numbers are authoritative file identities. Never let
 			// a parent pack's episode range or the single-file fallback override one.
 			if len(baseInfo.AbsoluteEpisodes) > 0 {
-				if (len(fileSeasons) == 0 || len(fileSeasons) == 1 && fileSeasons[0] == cand.Season) && releaseparse.EpisodeMatchesAbsolute(baseInfo, target.AbsoluteEpisode) {
+				if (len(fileSeasons) == 0 || slices.Contains(fileSeasons, cand.Season)) && releaseparse.EpisodeMatchesAbsolute(baseInfo, target.AbsoluteEpisode) {
 					return f, nil
 				}
 				// In an explicitly numbered season folder, a bare file number is
-				// local to that season (the folder supplies the missing Sxx).
-				if len(fileSeasons) == 1 && fileSeasons[0] == cand.Season && releaseparse.EpisodeMatchesAbsolute(baseInfo, cand.Episode) {
+				// local to that season (the folder supplies the missing Sxx). In a
+				// pack of several it is season 1's: from the start of the show the
+				// number is the same.
+				local := len(fileSeasons) == 1 || cand.Season == 1 && target.AbsoluteEpisode == 0
+				if local && slices.Contains(fileSeasons, cand.Season) && releaseparse.EpisodeMatchesAbsolute(baseInfo, cand.Episode) {
 					return f, nil
 				}
 				continue
