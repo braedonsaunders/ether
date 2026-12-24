@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
@@ -88,14 +89,14 @@ func ReadArrTitles(ctx context.Context, a config.ArrIntegration) ([]ArrTitle, er
 }
 
 // ResolveArrTitle is the title with these ids, each asked for by itself, the surest
-// first: for a show that is the one Sonarr goes by. ErrNotFound only if every one of them
-// was answered; one that was not is an error of another kind.
+// first: for a show that is the one Sonarr goes by. The next is asked only if there is no
+// title by one. One that nobody answers ends it with an error: it could name another title
+// than the next.
 func (s *Service) ResolveArrTitle(ctx context.Context, show bool, ids core.IDs) (core.RatingKey, error) {
 	refs := []ExternalRef{{TMDB: ids.TMDB}, {IMDB: strings.TrimSpace(ids.IMDB)}}
 	if show {
 		refs = append([]ExternalRef{{TVDB: ids.TVDB}}, refs...)
 	}
-	none := core.ErrNotFound
 	for _, ref := range refs {
 		if ref == (ExternalRef{}) {
 			continue
@@ -108,10 +109,10 @@ func (s *Service) ResolveArrTitle(ctx context.Context, show bool, ids core.IDs) 
 			return titles[0].Key, nil
 		}
 		if g.Res.matched < 3 { // see matchedSteps
-			none = core.ErrSourceUnavailable
+			return 0, cmp.Or(ctx.Err(), core.ErrSourceUnavailable)
 		}
 	}
-	return 0, cmp.Or(ctx.Err(), none)
+	return 0, cmp.Or(ctx.Err(), core.ErrNotFound)
 }
 
 // ReadArrProfileNames are the connection's quality profiles by their ids.
@@ -193,39 +194,46 @@ func (c *ArrCopy) Came(from ArrImport) {
 	}
 }
 
+// arrHistoryPause is how long after a first failure a page is asked for again, and twice
+// that after a second.
+var arrHistoryPause = 2 * time.Second
+
 // ReadArrImports reads how each of files, by the server's ids of them, came in. It
 // reads the history of the whole server from its newest record on, and stops with the
-// last of files. One that is missing in the answer has no record.
-func ReadArrImports(ctx context.Context, a config.ArrIntegration, files map[int]bool) (map[int]ArrImport, error) {
+// last of files. One that is missing in the answer has no record, or is in a part that was
+// not read: whole says that there is no such part. The only error is ctx's.
+func ReadArrImports(ctx context.Context, a config.ArrIntegration, files map[int]bool) (_ map[int]ArrImport, whole bool, _ error) {
 	out := map[int]ArrImport{}
-	for page, read := 1, 0; page <= arrHistoryPages && len(out) < len(files); page++ {
-		var answer struct {
-			Total   int             `json:"totalRecords"`
-			Records json.RawMessage `json:"records"`
+	for page, read := 1, 0; len(out) < len(files); page++ {
+		if page > arrHistoryPages {
+			return out, false, nil
 		}
-		invalid := fmt.Errorf("%s returned an invalid history", a.Brand())
-		// 3 is an import of a download, with both servers.
-		data, err := arrRequest(ctx, a, http.MethodGet, fmt.Sprintf("%s/api/v3/history?page=%d&pageSize=%d&sortKey=date&sortDirection=descending&eventType=3", a.URL, page, arrHistoryPage), nil, arrHistoryLimit)
+		total, records, err := readArrHistory(ctx, a, page)
+		for try := 1; err != nil && try < 3; try++ {
+			select {
+			case <-ctx.Done():
+				return nil, false, ctx.Err()
+			case <-time.After(arrHistoryPause * time.Duration(try)):
+			}
+			total, records, err = readArrHistory(ctx, a, page)
+		}
 		if err != nil {
-			return nil, err
+			return out, false, ctx.Err()
 		}
-		if json.Unmarshal(data, &answer) != nil {
-			return nil, invalid
-		}
-		records, err := decodeArrList[struct {
-			EventType   string `json:"eventType"`
-			SourceTitle string `json:"sourceTitle"`
-			DownloadID  string `json:"downloadId"`
-			Data        struct {
-				FileID      string `json:"fileId"`
-				DroppedPath string `json:"droppedPath"`
-			} `json:"data"`
-		}](answer.Records, invalid)
-		if err != nil {
-			return nil, err
-		}
-		for _, r := range records {
-			id, err := strconv.Atoi(r.Data.FileID)
+		for _, raw := range records {
+			var r struct {
+				EventType   string `json:"eventType"`
+				SourceTitle string `json:"sourceTitle"`
+				DownloadID  string `json:"downloadId"`
+				Data        struct {
+					FileID      json.RawMessage `json:"fileId"` // a string, or a number
+					DroppedPath string          `json:"droppedPath"`
+				} `json:"data"`
+			}
+			if json.Unmarshal(raw, &r) != nil {
+				continue // one that cannot be read says nothing of the others
+			}
+			id, err := strconv.Atoi(strings.Trim(string(r.Data.FileID), `"`))
 			if err != nil || !files[id] || !strings.EqualFold(r.EventType, "downloadFolderImported") {
 				continue
 			}
@@ -233,11 +241,27 @@ func ReadArrImports(ctx context.Context, a config.ArrIntegration, files map[int]
 				out[id] = ArrImport{DownloadID: r.DownloadID, SourceTitle: r.SourceTitle, DroppedPath: r.Data.DroppedPath}
 			}
 		}
-		if read += len(records); len(records) == 0 || read >= answer.Total {
+		if read += len(records); len(records) == 0 || read >= total {
 			break
 		}
 	}
-	return out, nil
+	return out, true, nil
+}
+
+func readArrHistory(ctx context.Context, a config.ArrIntegration, page int) (total int, records []json.RawMessage, _ error) {
+	// 3 is an import of a download, with both servers.
+	data, err := arrRequest(ctx, a, http.MethodGet, fmt.Sprintf("%s/api/v3/history?page=%d&pageSize=%d&sortKey=date&sortDirection=descending&eventType=3", a.URL, page, arrHistoryPage), nil, arrHistoryLimit)
+	if err != nil {
+		return 0, nil, err
+	}
+	var answer struct {
+		Total   int               `json:"totalRecords"`
+		Records []json.RawMessage `json:"records"`
+	}
+	if json.Unmarshal(data, &answer) != nil || answer.Records == nil {
+		return 0, nil, fmt.Errorf("%s returned an invalid history", a.Brand())
+	}
+	return answer.Total, answer.Records, nil
 }
 
 // readArrLibrary reads all films or shows of the connection.

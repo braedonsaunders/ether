@@ -205,7 +205,8 @@ func (t *Seasons) Next(ctx context.Context) (did bool, wait time.Duration, err e
 // While titles are to be let go that have left their lists (Departures) the shows and
 // titles that only lists want are passed over, for they can be among them. The turn of
 // the jobs sees to those titles, and has the seasons asked again. So is a show that an
-// import has just kept, until its copies are looked up (importing).
+// import has just kept, until its copies are looked up (importing): nothing but its import
+// does anything for it, and nothing else waits for it.
 func (t *Seasons) choose(ctx context.Context, now time.Time) (season *seasonKey, may string, next time.Time, err error) {
 	s := t.Store
 	leaving, err := s.Departures(ctx)
@@ -227,10 +228,12 @@ func (t *Seasons) choose(ctx context.Context, now time.Time) (season *seasonKey,
 	if leaving {
 		due += ` AND ` + seasonRankSQL + `=0`
 	}
+	var others string // than the shows of an import
 	var not []any
 	if len(t.importing) > 0 {
 		not = anys(slices.Sorted(maps.Keys(t.importing)))
-		due += ` AND show_key NOT IN (` + marks(len(not)) + `)`
+		others = ` AND show_key NOT IN (` + marks(len(not)) + `)`
+		due += others
 	}
 	err = s.db.QueryRowContext(ctx, due+` ORDER BY look_at,show_key,season LIMIT 1`, not...).Scan(&at, &first.show, &first.season)
 	switch next = fromMS(at.Int64); {
@@ -282,12 +285,9 @@ func (t *Seasons) choose(ctx context.Context, now time.Time) (season *seasonKey,
 		if err != nil {
 			return nil, "", next, err
 		}
-		hinted, at := t.hints.hinted(now, ofLists, leaving, !tries)
+		hinted, at := t.hints.hinted(now, ofLists, t.importing, leaving, !tries)
 		if at = earliest(at, again); !room.IsZero() {
 			hinted, at = nil, room
-		}
-		if hinted != nil && t.importing[hinted.show] {
-			hinted = nil
 		}
 		if hinted != nil && (season == nil || ofLists[season.show] && !ofLists[hinted.show] || ofLists[season.show] == ofLists[hinted.show] && !t.hints.turn) {
 			t.hints.turn = true
@@ -304,7 +304,7 @@ func (t *Seasons) choose(ctx context.Context, now time.Time) (season *seasonKey,
 		season, at, err := t.copyHint(ctx, room, now)
 		if season != nil {
 			var line bool
-			if err := s.db.QueryRowContext(ctx, `SELECT EXISTS(`+leadLineSQL+`)`).Scan(&line); err != nil || line {
+			if err := s.db.QueryRowContext(ctx, `SELECT EXISTS(`+leadLineSQL+others+`)`, not...).Scan(&line); err != nil || line {
 				return nil, "", next, err
 			}
 		}

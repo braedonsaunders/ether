@@ -5,7 +5,9 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
+	"fmt"
 	"maps"
+	"path"
 	"slices"
 	"strings"
 	"time"
@@ -14,6 +16,8 @@ import (
 	"github.com/braedonsaunders/ether/internal/debrid"
 	"github.com/braedonsaunders/ether/internal/keep"
 	"github.com/braedonsaunders/ether/internal/newznab"
+	"github.com/braedonsaunders/ether/internal/nzb"
+	"github.com/braedonsaunders/ether/internal/releaseparse"
 	"github.com/braedonsaunders/ether/internal/vault"
 )
 
@@ -22,7 +26,7 @@ import (
 type Finder struct {
 	Sources
 	// Known gives a torrent the target of a title: resolver.KnownForKeep.
-	Known func(context.Context, *core.Title, core.Release) (core.Release, bool)
+	Known func(context.Context, *core.Title, core.Release) (core.Release, bool, error)
 	// Names lists what the accounts call their torrents: debrid.Service.KeepAccountNames.
 	Names func(context.Context) []debrid.KeepNames
 
@@ -36,7 +40,7 @@ const (
 	namesLife = time.Hour
 	// namesRetry is how soon another is made after one that failed.
 	namesRetry = 10 * time.Minute
-	// maxNamed is how many torrents are looked into for one file by its names.
+	// maxNamed is how many torrents of one name are looked into.
 	maxNamed = 8
 )
 
@@ -65,9 +69,34 @@ func (f *Finder) readNames(ctx context.Context) {
 	}
 }
 
-// Find looks for the copy of each title. A nil error says that every one that is not
-// among the found ones is on no account, as far as those can say: an account that cannot
-// be read now is an error, until nobody waits for it any more (debrid.KeepInventory.Left).
+// untold is what keeps a title that was not found from counting as not there. There is no
+// third thing: whatever else was asked was answered.
+type untold struct {
+	accounts []string // the providers of those that cannot be read, or gave no answer,
+	why      error    // and why
+	torrent  error    // what is not clear of one torrent alone
+}
+
+// note takes down what an account did not tell.
+func (u *untold) note(a debrid.KeepInventory, err error) {
+	switch {
+	case a.Err != nil || a.Fingerprint == "" || a.ProviderID == "" || debrid.KeepUnasked(err):
+		u.account(a.ProviderID, cmp.Or(a.Err, err, error(debrid.ErrListIncomplete)))
+	case err != nil:
+		u.torrent = errors.Join(u.torrent, err)
+	}
+}
+
+func (u *untold) account(provider string, err error) {
+	if !slices.Contains(u.accounts, provider) {
+		u.accounts, u.why = append(u.accounts, provider), errors.Join(u.why, err)
+	}
+}
+
+// Find looks for the copy of each title. A title that is not among the found ones is on no
+// account, if the error is nil and there is nothing unclear of it (foundCopies.Unclear).
+// An account that cannot be read is an error (keep.AccountsUnread), also one that takes no
+// adds and one that no job waits for any more: what it has would be added elsewhere.
 func (f *Finder) Find(ctx context.Context, wants []keep.ImportWant) (keep.ImportFound, error) {
 	out := &foundCopies{pass: f.newPass(), copies: map[core.RatingKey]decision{}}
 	p := out.pass
@@ -88,51 +117,60 @@ func (f *Finder) Find(ctx context.Context, wants []keep.ImportWant) (keep.Import
 	}
 	p.read(ctx, func() (decision, bool) { return decision{}, false })
 	f.readNames(ctx)
+	var unread untold
 	for _, w := range wants {
 		t, untitled := p.title(ctx, w.Title)
 		if err := cmp.Or(ctx.Err(), untitled.Err); err != nil {
 			out.Close()
 			return nil, err
 		}
-		if t == nil || t.IsFutureRelease(now) {
-			continue
+		if t == nil {
+			continue // whether it is out yet does not matter: a copy that is there is there
 		}
+		p.untold = untold{}
 		if err := f.findCopy(ctx, out, t, w.Copy, now); err != nil {
 			out.Close()
-			if len(p.unread) > 0 {
-				slices.Sort(p.unread)
-				err = &keep.AccountsUnread{Providers: slices.Compact(p.unread), Err: err}
-			}
 			return nil, err
 		}
+		if !out.Has(t.Key) {
+			for _, id := range p.untold.accounts {
+				unread.account(id, p.untold.why)
+			}
+			out.unclear = cmp.Or(out.unclear, p.untold.torrent)
+		}
+	}
+	if len(unread.accounts) > 0 {
+		out.Close()
+		slices.Sort(unread.accounts)
+		return nil, &keep.AccountsUnread{Providers: unread.accounts, Err: unread.why}
 	}
 	return out, ctx.Err()
 }
 
 // findCopy goes the ways there are to a file, the surest first: its torrent's hash, the
 // paths that name it in its torrent's folder, and the name of its release. A name only
-// says where to look, so the file has to have the very size. If two torrents fit, neither
-// is taken.
+// says where to look, so the file has to have the very size. If two torrents fit, or one
+// does and of another nobody can tell, neither is taken.
 func (f *Finder) findCopy(ctx context.Context, out *foundCopies, t *core.Title, c keep.ImportCopy, now time.Time) error {
-	var names []string
-	for _, p := range c.From {
-		names = append(names, pathNames(p)...)
+	p := out.pass
+	var ways [][]string
+	hashed := torrentHash(c.Hash)
+	if hashed {
+		ways = append(ways, []string{c.Hash})
 	}
-	ways := [][]string{nil, f.named(names...), f.named(c.Name)}
-	if torrentHash(c.Hash) {
-		ways[0] = []string{c.Hash}
+	byName := c.Size > 0 && (c.Name != "" || len(c.From) > 0)
+	if byName {
+		for _, from := range c.From {
+			ways = append(ways, f.nearest(from))
+		}
+		ways = append(ways, f.named(c.Name))
 	}
 	for i, hashes := range ways {
-		size := int64(0)
-		if i > 0 {
-			size = c.Size
-			if size <= 0 {
-				continue
-			}
-		}
+		p.size, p.named = c.Size, i > 0 || !hashed
+		before := p.untold.torrent
 		var fits []decision
 		for _, hash := range hashes {
-			d, ok, err := f.fits(ctx, out, t, hash, c.Name, size, now)
+			d, ok, err := f.fits(ctx, out, t, hash, c.Name, now)
 			if err != nil {
 				return err
 			}
@@ -140,42 +178,44 @@ func (f *Finder) findCopy(ctx context.Context, out *foundCopies, t *core.Title, 
 				fits = append(fits, d)
 			}
 		}
+		if len(fits) == 1 && (!p.named || p.untold.torrent == before) {
+			out.copies[t.Key] = fits[0]
+		}
 		if len(fits) > 0 {
-			if len(fits) == 1 {
-				out.copies[t.Key] = fits[0]
-			}
 			return nil
 		}
 	}
-	if c.Size > 0 && (c.Name != "" || len(names) > 0) {
-		return f.unread(out.pass) // it can be there under such a name
+	for _, a := range p.accounts {
+		if a.Err != nil && (hashed || byName) {
+			p.untold.note(a, nil)
+		}
+	}
+	for _, n := range f.names {
+		if n.Err != nil && byName {
+			p.untold.account(n.ProviderID, n.Err) // it can be there under such a name
+		}
 	}
 	return nil
 }
 
-// unread is why the names of an account are not known that somebody waits for.
-func (f *Finder) unread(p *pass) (err error) {
-	for _, n := range f.names {
-		if n.Err == nil {
-			continue
-		}
-		if slices.ContainsFunc(p.accounts, func(a debrid.KeepInventory) bool { return a.ProviderID == n.ProviderID && !a.Left && !a.NoAdds }) {
-			err = errors.Join(err, n.Err)
-			p.unread = append(p.unread, n.ProviderID)
+// nearest are the torrents under the first name of a path, from the file up, that an
+// account lists.
+func (f *Finder) nearest(from string) []string {
+	for _, name := range pathNames(from) {
+		if out := f.named(name); len(out) > 0 {
+			return out
 		}
 	}
-	return err
+	return nil
 }
 
-// named are the torrents that an account lists under one of these names; none if they
-// are too many to be told apart.
-func (f *Finder) named(names ...string) (out []string) {
-	for _, name := range names {
-		for _, n := range f.names {
-			for _, hash := range n.Hashes[debrid.KeepNameKey(name)] {
-				if !slices.Contains(out, hash) {
-					out = append(out, hash)
-				}
+// named are the torrents that an account lists under a name; none if they are too many to
+// be told apart.
+func (f *Finder) named(name string) (out []string) {
+	for _, n := range f.names {
+		for _, hash := range n.Hashes[debrid.KeepNameKey(name)] {
+			if !slices.Contains(out, hash) {
+				out = append(out, hash)
 			}
 		}
 	}
@@ -197,11 +237,11 @@ func pathNames(p string) (out []string) {
 	return out
 }
 
-// fits looks whether the torrent hash has t's file on an account, with size of that very
-// size, by the proof a season's torrent is bound by.
-func (f *Finder) fits(ctx context.Context, out *foundCopies, t *core.Title, hash, name string, size int64, now time.Time) (decision, bool, error) {
+// fits looks whether the torrent hash has t's file on an account, by the proof a season's
+// torrent is bound by.
+func (f *Finder) fits(ctx context.Context, out *foundCopies, t *core.Title, hash, name string, now time.Time) (decision, bool, error) {
 	p := out.pass
-	r := core.Release{ID: "arr-torrent-" + hash, Protocol: core.ProtocolTorrent, InfoHash: hash, MagnetURL: newznab.BareMagnet(hash), Name: cmp.Or(f.called[hash], name, hash)}
+	r := core.Release{ID: "arr-torrent-" + hash, Protocol: core.ProtocolTorrent, InfoHash: hash, MagnetURL: newznab.BareMagnet(hash)}
 	switch e, err := p.Vault.Entry(ctx, vault.TorrentKey(hash)); {
 	case err == nil && e.Health == vault.HealthDead:
 		return decision{}, false, nil
@@ -211,20 +251,98 @@ func (f *Finder) fits(ctx context.Context, out *foundCopies, t *core.Title, hash
 	case !errors.Is(err, vault.ErrNotFound):
 		return decision{}, false, err
 	}
-	r, ok := f.Known(ctx, t, r)
-	if !ok {
-		return decision{}, false, nil
+	p.renamed = nil
+	if r.Name == "" { // else it is known here by that one
+		row := r
+		p.renamed = func(r core.Release, files []debrid.KeepFile) (core.Release, bool, error) {
+			row.Name = cmp.Or(foundName(name, f.called[hash], files), hash)
+			if row.Name == r.Name {
+				return r, true, nil
+			}
+			return f.Known(ctx, t, row)
+		}
+		r.Name = cmp.Or(foundName(name, f.called[hash], nil), hash)
 	}
-	p.size, p.unread = size, nil
+	r, ok, err := f.Known(ctx, t, r)
+	if err != nil {
+		p.untold.torrent = errors.Join(p.untold.torrent, err)
+	}
+	if err != nil || !ok {
+		return decision{}, false, ctx.Err()
+	}
 	b := probes{prefix: sha256.New()}
 	b.candidate(r, p)
 	out.hold(p.Vault, hash)
 	d, why, err := p.torrent(ctx, t, r, &b, now)
+	if err == nil && (b.exhausted || b.invalid) {
+		err = core.ErrSourceUnavailable // it did not get to an answer
+	}
 	if err != nil {
 		return decision{}, false, err
 	}
-	d.binding.ReleaseID = r.ID
+	d.binding.ReleaseID = d.hold.ReleaseID
 	return d, why == "matched", nil
+}
+
+// renamer gives a release the name that its files bear out (foundName). It says whether the
+// title still takes it.
+type renamer = func(core.Release, []debrid.KeepFile) (core.Release, bool, error)
+
+// foundName is what a torrent that was found is called: by server, which is what the server
+// knows its release by, if that says a quality, else by its own name, that its account lists
+// or that its files have. If the other one alone says a quality that is taken. The name of a
+// single episode is never one of a torrent with more. "" if there is none.
+func foundName(server, own string, files []debrid.KeepFile) string {
+	own = cmp.Or(own, filesName(files))
+	single := func(name string) bool { return !keep.SeveralEpisodes(name) }
+	says := func(name string) bool {
+		in := releaseparse.Parse(name)
+		return in.Source != core.SourceUnknown && core.ReleaseQualityName(in, in.Height) != ""
+	}
+	in := releaseparse.Parse(own)
+	numbered := len(in.Seasons)+len(in.Episodes)+len(in.AbsoluteEpisodes) > 0
+	switch {
+	case server == "" || single(server) && !single(own) && (numbered || episodesOf(files) > 1):
+		return own
+	case own == "", says(server) && (!says(own) || single(server) || !single(own)):
+		return server
+	}
+	return own
+}
+
+// filesName is the name that the files of a torrent give it: the folder that all are in, or
+// the only video. Of two the one that says more is taken.
+func filesName(files []debrid.KeepFile) string {
+	folder, video, videos := "", "", 0
+	for i, f := range files {
+		dir, _, ok := strings.Cut(strings.Trim(f.Path, "/"), "/")
+		if !ok || i > 0 && dir != folder {
+			dir = ""
+		}
+		if folder = dir; isVideo(f) {
+			video, videos = strings.TrimSuffix(path.Base(f.Path), path.Ext(f.Path)), videos+1
+		}
+	}
+	if in := releaseparse.Parse(folder); videos == 1 && (folder == "" || in.Height == 0 || in.Source == core.SourceUnknown) {
+		return video
+	}
+	return folder
+}
+
+func isVideo(f debrid.KeepFile) bool {
+	return nzb.IsVideoExt(strings.TrimPrefix(path.Ext(f.Path), "."))
+}
+
+// episodesOf is how many episodes the names of the files tell of.
+func episodesOf(files []debrid.KeepFile) int {
+	said := map[string]bool{}
+	for _, f := range files {
+		in := releaseparse.Parse(path.Base(f.Path))
+		if n := append(in.Episodes, in.AbsoluteEpisodes...); len(n) > 0 && isVideo(f) {
+			said[fmt.Sprint(in.Seasons, n)] = true
+		}
+	}
+	return len(said)
 }
 
 // foundCopies is what a Finder found, for as long as it is not closed.
@@ -233,7 +351,12 @@ type foundCopies struct {
 	copies map[core.RatingKey]decision
 	held   map[string]bool
 	leave  []func()
+	// unclear is what could not be told of single torrents that titles which were not
+	// found may have.
+	unclear error
 }
+
+func (f *foundCopies) Unclear() error { return f.unclear }
 
 // hold keeps the record of a torrent from being cleaned up before a title is bound to it.
 func (f *foundCopies) hold(v vault.Store, hash string) {

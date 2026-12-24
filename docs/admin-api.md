@@ -1190,6 +1190,10 @@ server owner can do this. It changes nothing in Sonarr or Radarr.
 | `POST /ether/api/arr-integrations/{connection}/keep/confirm` | Brings in what was read |
 | `DELETE /ether/api/arr-integrations/{connection}/keep` | Ends it. What is kept by then stays |
 
+Only a reading needs the connection to be switched on, and only that asks the server
+anything. An import that was read goes on while its connection is off, can be confirmed and
+ended then, and ends when the connection is deleted.
+
 `state` is `none`, `reading`, `ready` or `running`; `off` is there, and true, while Keep is
 off. `titles` is how many are still to do, `read` how many of them are read and `waits` how
 many were put off because something did not answer; `waitsFor` names the accounts that
@@ -1197,27 +1201,59 @@ cannot be read among that. `noAdds` is there, and true, while no account takes a
 that are not on the accounts wait then. What was read and not confirmed is forgotten after a
 week.
 
-A `ready` one has `films`, `shows` and `episodes` that are monitored there, `files` of those
-that can be looked for, `disk` (nothing tells where the file came from), `unwanted` (files of
-what is not monitored), `kept` (kept already, and left as they are), `profiles` with the
-number of titles and the profile of the same name here, `choices` (the profiles here),
-`unknown` with up to 200 of them in `leftOut`, and `cut` (accounts whose list Ether cannot read
-to its end). The confirmation takes `{"profiles":{"4":"4K"},"disk":false}`: the profile here
-for each there, where one that is left out gets the profile of the title's library, and
-whether what is only on a disk is searched for too.
+A `ready` one has each title in one of six numbers: `films` and `shows` that are monitored
+there, `unmonitored` ones with a file to look for, `idle` ones that are not monitored and
+have none, `kept` ones (kept already, and left as they are) and `unrecognized` ones. Of the
+first three it has `episodes` that are monitored, `files` of what is monitored that can be
+looked for, `disk` (nothing tells where the file came from) and `unwanted` (files of what is
+not monitored); an episode that is not recognized is in none of these. `historyCut` is there,
+and true, if the server did not answer for all of its history and files may have no copy to
+look for by that. `profiles` has the number of titles and the profile of the same name here,
+but none if there is also one called `name (2)` or the like; its `name` is empty if the
+server does not say it now. `choices` are the profiles here. `unknown` is how many titles are
+not recognized or not all of them, with up to 200 in `leftOut`: each names up to 50
+`episodes`, and `of` is how many there are. `cut` names accounts of which Ether does not see
+all, by their kind or because their list goes on after what Ether reads of one. In a cluster
+only the server that reads the accounts knows the latter; another names them once it has read
+the account itself. The confirmation takes `{"profiles":{"4":"4K"},"disk":false}`: the
+profile here for each there, where one that is left out gets the profile of the title's
+library, and whether what is only on a disk is searched for too. A title is played by the
+profile of its library in any case, with a search where its copy is not good enough for that
+one.
 
 - A copy is looked for by its torrent's hash, then by the folder it came from, then by its
   release's name. By a name only a file of exactly the same size counts, and if two torrents
   have one, neither does. Nothing is added or searched for by that. A copy that is found is
   kept whatever the profile says, unless its release is blocked or a pin excludes it.
-- What is not found is missing like any other title. Films, and shows that lack something,
-  are kept a few at a time while little else is searched for. The seasons of a show then take
-  their turn like those of any show.
-- An episode is recognized by its TVDB ID, or without one by its number and air date together.
-- An account that cannot be read is waited for, until Ether no longer waits for it anywhere.
-  Anything else that fails ten times in a row ends the look for a title's copies: it is then
-  missing like any other, or, if it cannot be kept at all, left out and named in the log.
-- Of what is not monitored only the files that are found are kept.
+- A copy is called by the server's name of its release if that says a quality, else by the
+  name of the torrent, and never by that of one episode if it has more. What Ether knows
+  already keeps its name.
+- What is not found is missing like any other title. Films, and shows of which nothing is
+  found, are kept a few at a time while little else is searched for. A show of which something
+  is found is kept at once, and the seasons of a show then take their turn like those of any
+  show.
+- If a torrent has a file of exactly the size the server has, only that one is bound, also
+  when its hash led to it.
+- A link in the server's folders names a file too, where Ether maps those folders for the
+  connection.
+- An episode is recognized by its TVDB ID. Where one side has none it is recognized by its
+  number and air date together; the date can be a day off if no other episode is of that day.
+- While an episode of a show there is not recognized, episodes here that are out and have no
+  counterpart there are switched off, as any of them can be that one.
+- An account that is switched on and cannot be read is waited for until it can be, or until it
+  is removed or the import is stopped. This holds for one that takes no adds, too. Titles that
+  are found on another account go on.
+- Anything else that fails ten times in a row ends the look for a title's copies: it is then
+  missing like any other, or, if it cannot be kept at all, left out and named in the log. What
+  stays unclear of single torrents does not keep the other copies of a show from being bound.
+- The server's history is asked for three times where it does not answer, and then the import
+  goes on with what it has.
+- Of what is not monitored only the files that are found are kept, and exactly these: like a
+  copy that a person picked, nothing better replaces one. If such a copy goes away
+  before it is bound, its episode is switched off again, or its title not kept.
+- A stopped import adds and searches nothing more. A show that is kept by then and not bound
+  yet has its copies bound first; while Keep is off that waits, and the import is `running`
+  until then.
 - An episode that is only on a disk is switched off by itself in its show, unless `disk` is
   given. A later import does not change that, as the show is kept by then.
 - Sonarr sets monitoring for each season, Keep for the show: with "monitor new seasons" on,

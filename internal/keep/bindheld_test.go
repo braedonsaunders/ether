@@ -95,7 +95,7 @@ func (w *readyWorld) bindFound(b ImportBinding, keep int64) (bound []int64, err 
 	ctx := w.t.Context()
 	return bound, w.s.tx(ctx, func(tx *sql.Tx) (err error) {
 		st := w.s.WithTx(tx)
-		bound, err = st.bindFound(ctx, 0, b, must(st.Vacancies(ctx, []int64{keep})))
+		bound, err = st.bindFound(ctx, 0, b, must(st.Vacancies(ctx, []int64{keep})), nil)
 		return err
 	})
 }
@@ -148,7 +148,7 @@ func TestBindFoundBindsNobody(t *testing.T) {
 			_, err := tx.ExecContext(ctx, `UPDATE keep_bindings SET revision=revision+1`)
 			return err
 		}
-		_, err := st.bindFound(ctx, 0, b, must(st.Vacancies(ctx, []int64{k.ID})))
+		_, err := st.bindFound(ctx, 0, b, must(st.Vacancies(ctx, []int64{k.ID})), nil)
 		return err
 	})
 	if !errors.Is(err, errBindsNobody) {
@@ -182,7 +182,7 @@ func TestBindFoundLocksTheContentFirst(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			blocker, done := blockedWriter(t, w.db, tc.block, tc.id, func(ctx context.Context, tx *sql.Tx) error {
 				st := w.s.WithTx(tx)
-				if _, err := st.bindFound(ctx, 0, b, must(st.Vacancies(ctx, []int64{k.ID}))); err != nil {
+				if _, err := st.bindFound(ctx, 0, b, must(st.Vacancies(ctx, []int64{k.ID})), nil); err != nil {
 					return err
 				}
 				return errStop

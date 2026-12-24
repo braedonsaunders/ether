@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"maps"
 	"slices"
 	"time"
@@ -60,7 +61,7 @@ const (
 	ImportHistory          // how its files came in is to be read, with those of all others
 	ImportReady            // it waits for the confirmation
 	ImportConfirmed        // it is to be looked for on the accounts
-	ImportMissing          // some of it is not there, and is kept once there is room for it
+	ImportMissing          // nothing of it is there, and it is kept once there is room for it
 	ImportKept             // the show is kept, and its copies are to be bound
 )
 
@@ -90,6 +91,7 @@ type ImportEpisode struct {
 	Aired   string `json:"aired,omitempty"` // 2006-01-02
 	Wanted  bool   `json:"on,omitempty"`
 	File    int    `json:"file,omitempty"`
+	Lost    bool   `json:"lost,omitempty"` // nobody here can tell which one it is
 }
 
 // ImportTitle is what an import knows of a title.
@@ -103,13 +105,27 @@ type ImportTitle struct {
 	Shows    Policy
 	Copies   []ImportCopy    `json:"copies,omitempty"` // the film's one, or those of a show
 	Episodes []ImportEpisode `json:"episodes,omitempty"`
-	// Unknown are the episodes nobody here can tell, and Problem why the title is not
-	// brought in at all.
-	Unknown []string      `json:"unknown,omitempty"`
+	// Problem is why the title is not brought in at all.
 	Problem ImportProblem `json:"problem,omitempty"`
 	Folder  string        `json:"folder,omitempty"` // the server's, until its files are read
+	// Lost is how many of its episodes there nobody here can tell. Of those at most
+	// importLost are in Episodes.
+	Lost int `json:"lost,omitempty"`
+	// Unsaid: the server's history was not read to its end, and what was says nothing of one
+	// of the files.
+	Unsaid bool `json:"unsaid,omitempty"`
+	// Only are the episodes of a show that is kept already (ImportKept) that are on for
+	// nothing but their copy: without it they are switched off again (endShowImport).
+	// Stopped is one that a person ended by then: it is looked at once more.
+	Only    []importOnly `json:"only,omitempty"`
+	Stopped bool         `json:"stopped,omitempty"`
 	// Waits are the accounts it is put off for, by their provider ids (AccountsUnread).
 	Waits []string `json:"waits,omitempty"`
+}
+
+type importOnly struct {
+	Key core.RatingKey `json:"key"`
+	Who string         `json:"who"` // as its choice names it (memberRow.who)
 }
 
 // ImportProblem is why a title is not brought in.
@@ -118,15 +134,37 @@ type ImportProblem string
 const (
 	ImportUnknown ImportProblem = "unknown" // the catalogue does not know it by its ids
 	ImportUnread  ImportProblem = "unread"  // the server or the catalogue did not say what it has
+	ImportIdle    ImportProblem = "idle"    // it is not wanted there and has no file: there is nothing to do
 )
 
-func (t ImportTitle) copyAt(file int) *ImportCopy {
+// importLost is how many episodes that nobody can tell are named for a title.
+const importLost = 50
+
+// cutLost lets go of those there are more of, with their files.
+func (t *ImportTitle) cutLost() {
+	n, files := 0, map[int]bool{}
+	t.Episodes = slices.DeleteFunc(t.Episodes, func(e ImportEpisode) bool {
+		if e.Lost {
+			n++
+		}
+		if e.Lost && n > importLost {
+			return true
+		}
+		files[e.File] = true
+		return false
+	})
+	t.Copies = slices.DeleteFunc(t.Copies, func(c ImportCopy) bool { return !files[c.File] })
+}
+
+// copies are the files of a title by the server's ids.
+func (t *ImportTitle) copies() map[int]*ImportCopy {
+	out := make(map[int]*ImportCopy, len(t.Copies))
 	for i := range t.Copies {
-		if t.Copies[i].File == file && file != 0 {
-			return &t.Copies[i]
+		if c := &t.Copies[i]; c.File != 0 {
+			out[c.File] = c
 		}
 	}
-	return nil
+	return out
 }
 
 // ImportItem is a title of the server when an import begins.
@@ -222,9 +260,13 @@ func (s Service) BeginImport(ctx context.Context, p Principal, source string, it
 				if err != nil {
 					return err
 				}
-				args = append(args, source, i.Item, p.ID, i.ArrProfile, string(detail), ms(now))
+				step := ImportRead
+				if i.Problem != "" {
+					step = ImportReady
+				}
+				args = append(args, source, i.Item, p.ID, step, i.ArrProfile, string(detail), ms(now))
 			}
-			if _, err := st.db.ExecContext(ctx, `INSERT INTO keep_imports(source,item,by_id,arr_profile,detail,created_at) VALUES `+values(len(part), 6)+` ON CONFLICT DO NOTHING`, args...); err != nil {
+			if _, err := st.db.ExecContext(ctx, `INSERT INTO keep_imports(source,item,by_id,step,arr_profile,detail,created_at) VALUES `+values(len(part), 7)+` ON CONFLICT DO NOTHING`, args...); err != nil {
 				return err
 			}
 		}
@@ -272,17 +314,46 @@ func (s Service) ConfirmImport(ctx context.Context, p Principal, source string, 
 	})
 }
 
-// StopImport ends an import. What it kept by then stays kept.
+// StopImport ends an import. What it kept by then stays kept. A show that is kept and not
+// bound yet the leader finishes: without what it was kept for it would be searched for.
+// It waits for nothing then (importRow.after).
 func (s Service) StopImport(ctx context.Context, p Principal, source string) error {
 	return s.changeImport(ctx, p, source, func(st *Store, _ time.Time) error {
-		_, err := st.db.ExecContext(ctx, `DELETE FROM keep_imports WHERE source=?`, source)
-		return err
+		if _, err := st.db.ExecContext(ctx, `DELETE FROM keep_imports WHERE source=? AND step<>?`, source, ImportKept); err != nil {
+			return err
+		}
+		rest := map[int64]ImportTitle{}
+		if err := st.each(ctx, `SELECT id,detail FROM keep_imports WHERE source=?`, func(rows *sql.Rows) error {
+			var id int64
+			var detail string
+			var t ImportTitle
+			if err := rows.Scan(&id, &detail); err != nil {
+				return err
+			}
+			err := json.Unmarshal([]byte(detail), &t)
+			rest[id] = t
+			return err
+		}, source); err != nil {
+			return err
+		}
+		for _, id := range slices.Sorted(maps.Keys(rest)) {
+			t := rest[id]
+			t.Stopped, t.Waits = true, nil
+			detail, err := json.Marshal(t)
+			if err != nil {
+				return err
+			}
+			if _, err := st.db.ExecContext(ctx, `UPDATE keep_imports SET detail=?,after_at=0 WHERE id=?`, string(detail), id); err != nil {
+				return err
+			}
+		}
+		return nil
 	})
 }
 
-// ImportSummary is how far an import is, and once all is read what it would do. Films,
-// Shows and Episodes are what is wanted there, and Files how many of those have one
-// that can be looked for; of the rest it says what does not come, and why.
+// ImportSummary is how far an import is, and once all is read what it would do. Each title
+// is in one of Films, Shows, Loose, Idle, Kept and LeftOut. The numbers below those are of
+// films, shows and loose titles, and of recognized episodes alone.
 type ImportSummary struct {
 	Titles  int  // that are still to do
 	Read    int  // that are read
@@ -291,15 +362,21 @@ type ImportSummary struct {
 	Waits   int  // titles that were put off
 	// WaitsFor are the providers whose accounts cannot be read that titles were put off for.
 	WaitsFor []string
-	Until    time.Time
 
-	Films, Shows, Episodes int
-	Files                  int
-	Disk                   int // films and episodes that are only on a disk
-	Unwanted               int // files of what is not wanted: it comes if its copy is found
-	Kept                   int // titles that are kept already
-	Unknown                []ImportLeftOut
-	Profiles               map[int]int // titles by their profile there
+	Films, Shows int // that are wanted there
+	Loose        int // titles that are not, with a file to look for: they come if it is found
+	Idle         int // titles that are not, without one
+	Kept         int // titles that are kept already
+	LeftOut      int // titles that nobody here can tell, or that were not read
+
+	Episodes int  // that are wanted there
+	Files    int  // of what is wanted, that can be looked for
+	Disk     int  // films and episodes that are wanted, and only on a disk
+	Unwanted int  // files to look for of what is not wanted
+	Unsaid   bool // the server's history was not read to its end, and files may be missing by that
+
+	Unknown  []ImportLeftOut // the titles left out, and those of which episodes are
+	Profiles map[int]int     // the films, shows and loose titles by their profile there
 }
 
 // ImportLeftOut is a title that is not brought in, or of which Episodes are not.
@@ -307,7 +384,8 @@ type ImportLeftOut struct {
 	Name     string
 	Year     int
 	Why      ImportProblem
-	Episodes []string
+	Episodes []string // the first of them
+	Of       int      // how many they are
 }
 
 // Import is the import from source; ErrNotFound without one.
@@ -323,21 +401,18 @@ func (s Service) Import(ctx context.Context, p Principal, source string) (out Im
 		if err != nil {
 			return err
 		}
-		if err := st.each(ctx, `SELECT step,COUNT(*),SUM(CASE WHEN after_at>? THEN 1 ELSE 0 END),MIN(CASE WHEN after_at>? THEN after_at END) FROM keep_imports WHERE source=? GROUP BY step`, func(rows *sql.Rows) error {
+		if err := st.each(ctx, `SELECT step,COUNT(*),SUM(CASE WHEN after_at>? THEN 1 ELSE 0 END) FROM keep_imports WHERE source=? GROUP BY step`, func(rows *sql.Rows) error {
 			var step, n, waits int
-			var until sql.NullInt64
-			err := rows.Scan(&step, &n, &waits, &until)
+			err := rows.Scan(&step, &n, &waits)
 			out.Titles += n
-			if out.Waits += waits; until.Valid {
-				out.Until = earliest(out.Until, fromMS(until.Int64))
-			}
+			out.Waits += waits
 			if step > ImportRead {
 				out.Read += n
 			}
 			out.Running = out.Running || step > ImportReady
 			out.Ready = step == ImportReady && out.Titles == n
 			return err
-		}, ms(now), ms(now), source); err != nil {
+		}, ms(now), source); err != nil {
 			return err
 		}
 		if out.Titles == 0 {
@@ -390,18 +465,29 @@ func (s *Store) sumImport(ctx context.Context, source string, out *ImportSummary
 		if err := json.Unmarshal([]byte(detail), &t); err != nil {
 			return err
 		}
+		out.Unsaid = out.Unsaid || t.Unsaid
 		switch {
+		case t.Problem == ImportIdle:
+			out.Idle++
+			return nil
 		case key == 0 || t.Problem != "":
+			out.LeftOut++
 			out.Unknown = append(out.Unknown, ImportLeftOut{Name: t.Name, Year: t.Year, Why: t.Problem})
 			return nil
 		case kept:
 			out.Kept++
 			return nil
 		}
-		out.Profiles[profile]++
-		if len(t.Unknown) > 0 {
-			out.Unknown = append(out.Unknown, ImportLeftOut{Name: t.Name, Year: t.Year, Why: ImportUnknown, Episodes: t.Unknown})
+		var lost []string
+		for _, e := range t.Episodes {
+			if e.Lost {
+				lost = append(lost, fmt.Sprintf("S%02dE%02d", e.Season, e.Episode))
+			}
 		}
+		if len(lost) > 0 {
+			out.Unknown = append(out.Unknown, ImportLeftOut{Name: t.Name, Year: t.Year, Why: ImportUnknown, Episodes: lost, Of: t.Lost})
+		}
+		loose, copies := out.Unwanted, t.copies()
 		count := func(wanted bool, c *ImportCopy) {
 			switch {
 			case c != nil && !c.Known() && wanted:
@@ -412,24 +498,30 @@ func (s *Store) sumImport(ctx context.Context, source string, out *ImportSummary
 				out.Unwanted++
 			}
 		}
-		if key.Kind() == core.KindMovie {
-			if t.Wanted {
-				out.Films++
-			}
-			if len(t.Copies) > 0 {
-				count(t.Wanted, &t.Copies[0])
-			}
-			return nil
-		}
-		if t.Wanted {
-			out.Shows++
+		if key.Kind() == core.KindMovie && len(t.Copies) > 0 {
+			count(t.Wanted, &t.Copies[0])
 		}
 		for _, e := range t.Episodes {
+			if e.Lost {
+				continue
+			}
 			if e.Wanted {
 				out.Episodes++
 			}
-			count(e.Wanted, t.copyAt(e.File))
+			count(e.Wanted, copies[e.File])
 		}
+		switch {
+		case t.Wanted && key.Kind() == core.KindMovie:
+			out.Films++
+		case t.Wanted:
+			out.Shows++
+		case out.Unwanted > loose:
+			out.Loose++
+		default:
+			out.Idle++
+			return nil
+		}
+		out.Profiles[profile]++
 		return nil
 	}, source)
 }

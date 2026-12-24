@@ -140,8 +140,10 @@ type pass struct {
 	repair   Resume     // this one
 	up       *upgrading // of an upgrade, nil for any other job
 	imports  bool       // it has no job: an import looks for the copy a server knows (Finder),
-	size     int64      // of this size, if only a name leads to it
-	unread   []string   // and it waits for the accounts of these providers
+	size     int64      // of this size, if the server says one,
+	named    bool       // which it has to have where only a name leads to it;
+	untold   untold     // what it could not tell of that title,
+	renamed  renamer    // and what the torrent is called by its files, nil if it has a name
 	anyLost  *bool      // whether any title has a loss, once the job has asked (somethingLost)
 	lost     Resume     // what the title has lost, for a search of its own beside that (lostFirst)
 	excluded map[keep.OpenContent]keep.Exclusion
@@ -1238,11 +1240,10 @@ func (p *pass) torrent(ctx context.Context, t *core.Title, r core.Release, b *pr
 		// unless another account can take it and nobody waits for this one.
 		held := !(a.Left || a.NoAdds) || !slices.ContainsFunc(p.accounts, func(o debrid.KeepInventory) bool { return !o.Left && !o.NoAdds })
 		waits := func(err error) {
-			if held {
+			if p.imports {
+				p.untold.note(a, err)
+			} else if held {
 				issue = errors.Join(issue, err)
-			}
-			if held && p.imports && (a.Err != nil || a.Fingerprint == "" || a.ProviderID == "" || debrid.KeepUnasked(err)) {
-				p.unread = append(p.unread, a.ProviderID)
 			}
 		}
 		if a.Err != nil {
@@ -1295,6 +1296,9 @@ func (p *pass) torrent(ctx context.Context, t *core.Title, r core.Release, b *pr
 				// Here such an item does not hold the title, and it matches
 				// once its files are known.
 				p.unlisted[keep.OpenContent{ContentKey: hash, AccountFP: a.Fingerprint}] = true
+				if p.imports {
+					waits(err)
+				}
 				continue
 			}
 			if err != nil && !wanted {
@@ -1304,6 +1308,16 @@ func (p *pass) torrent(ctx context.Context, t *core.Title, r core.Release, b *pr
 				b.detailFailed = b.detailFailed || held
 				waits(err)
 				continue
+			}
+			if p.renamed != nil {
+				named, ok, err := p.renamed(r, files)
+				if err != nil {
+					p.untold.torrent = errors.Join(p.untold.torrent, err)
+				}
+				if err != nil || !ok {
+					return decision{}, "not-held", ctx.Err()
+				}
+				r = named
 			}
 			why, err := p.unfit(t, r, files)
 			if err != nil {

@@ -37,6 +37,7 @@ func TestImportPolicy(t *testing.T) {
 		"some, and what is new":   {"all", []collections.ArrSeason{season(1, false), season(2, true)}, keep.Policy{Seasons: []int{2}, Future: true}},
 		"an older Sonarr":         {"", []collections.ArrSeason{season(1, false), season(2, true)}, keep.Policy{Seasons: []int{2}, Future: true}},
 		"specials alone":          {"none", []collections.ArrSeason{season(0, true), season(1, false)}, keep.Policy{Specials: true}},
+		"no seasons, and doubles": {"none", []collections.ArrSeason{season(-1, true), season(1, false), season(1, true), season(2, true), season(2, true), season(0, false), season(0, true)}, keep.Policy{Seasons: []int{2}}},
 		"single episodes at most": {"none", []collections.ArrSeason{season(1, false)}, keep.Policy{}},
 	} {
 		if got := importPolicy(collections.ArrTitle{MonitorNew: tc.monitorNew, Seasons: tc.seasons}); !reflect.DeepEqual(got, tc.want) {
@@ -88,7 +89,7 @@ func TestArrImportOfShows(t *testing.T) {
 		t.Fatal(err)
 	}
 	items := importItems(row.Kind, titles)
-	if len(items) != 2 || items[0].ArrProfile != 4 || items[0].IDs != (core.IDs{TVDB: 5, TMDB: 6, IMDB: "tt7"}) || !items[0].Wanted || !reflect.DeepEqual(items[0].Shows, keep.Policy{Seasons: []int{1}}) || items[1].Name != "Not Wanted" || items[1].Wanted {
+	if len(items) != 3 || items[2].Problem != keep.ImportIdle || items[1].Problem != "" || items[0].ArrProfile != 4 || items[0].IDs != (core.IDs{TVDB: 5, TMDB: 6, IMDB: "tt7"}) || !items[0].Wanted || !reflect.DeepEqual(items[0].Shows, keep.Policy{Seasons: []int{1}}) || items[1].Name != "Not Wanted" || items[1].Wanted {
 		t.Fatalf("%+v", items)
 	}
 	i := &arrImporter{app: a}
@@ -101,8 +102,8 @@ func TestArrImportOfShows(t *testing.T) {
 			t.Errorf("%s: %+v, %v", items[n].Name, got, err)
 		}
 	}
-	came, err := i.came(t.Context(), row.ID, map[int]bool{31: true, 32: true})
-	if err != nil || came[31].Hash != strings.ToLower(pack) || !slices.Equal(came[31].From, []string{"/downloads/Signal.S01-GRP/a.mkv"}) || came[32].Hash != "" || !came[32].Other || came[32].Name != "Not.Wanted.S01E01-GRP" {
+	came, whole, err := i.came(t.Context(), row.ID, map[int]bool{31: true, 32: true})
+	if err != nil || !whole || came[31].Hash != strings.ToLower(pack) || !slices.Equal(came[31].From, []string{"/downloads/Signal.S01-GRP/a.mkv"}) || came[32].Hash != "" || !came[32].Other || came[32].Name != "Not.Wanted.S01E01-GRP" {
 		t.Errorf("came %+v, %v", came, err)
 	}
 	if _, err := i.read(t.Context(), "gone", 1, items[0].ImportTitle); !errors.Is(err, errNoArr) {
@@ -141,6 +142,89 @@ func TestArrImportSaysWhatItWaitsFor(t *testing.T) {
 		}
 		if want := (arrImportDTO{State: "running", Off: true, Titles: 3, Read: 3, Waits: 3, WaitsFor: []string{"Real-Debrid"}, NoAdds: !on}); !reflect.DeepEqual(got, want) {
 			t.Errorf("%+v, want %+v", got, want)
+		}
+	}
+}
+
+// Once a server was read it is not needed any more: with the connection switched off, or
+// the server gone, there is still the summary, by the numbers of its profiles, and the
+// import can be confirmed and ended. Without its connection it ends.
+func TestArrImportWithoutItsServer(t *testing.T) {
+	a := setupTestAppOwnerWith(t, Options{})
+	row := config.ArrIntegration{ID: "films", Kind: "radarr", URL: "http://127.0.0.1:1", APIKey: "key"}
+	connection := func(off bool) {
+		t.Helper()
+		row.Disabled = off
+		if err := a.cfg.Update(func(c *config.Config) error {
+			c.Keep.Enabled, c.ArrIntegrations = true, []config.ArrIntegration{row}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	read := func() {
+		t.Helper()
+		if _, err := a.db.ExecContext(t.Context(), `INSERT INTO keep_imports(source,item,title_key,by_id,step,arr_profile,detail,created_at) VALUES('films',7,?,1,?,4,'{"name":"A","on":true,"unsaid":true}',?)`, core.MovieKey(70), keep.ImportReady, time.Now().UnixMilli()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ask := func(method, path, body string, code int) (got arrImportDTO) {
+		t.Helper()
+		w := doAdminAPI(t, a, method, "/api/arr-integrations/films"+path, body)
+		if w.Code != code {
+			t.Fatalf("%s %s: %d %s", method, path, w.Code, w.Body)
+		}
+		_ = json.Unmarshal(w.Body.Bytes(), &got)
+		return got
+	}
+	for _, off := range []bool{false, true} {
+		connection(off)
+		read()
+		got := ask("GET", "/keep", "", 200)
+		got.Choices = nil
+		if want := (arrImportDTO{State: "ready", NoAdds: true, Titles: 1, Read: 1, Films: 1, HistoryCut: true, Profiles: []arrImportProfile{{ID: 4, Titles: 1}}}); !reflect.DeepEqual(got, want) {
+			t.Errorf("off %t: %+v, want %+v", off, got, want)
+		}
+		ask("POST", "/keep", "", map[bool]int{false: 502, true: 404}[off])
+		if got := ask("POST", "/keep/confirm", `{}`, 200); got.State != "running" {
+			t.Errorf("off %t: confirmed %+v", off, got)
+		}
+		if got := ask("DELETE", "/keep", "", 200); got.State != "none" {
+			t.Errorf("off %t: ended %+v", off, got)
+		}
+	}
+	read()
+	ask("DELETE", "", "", 200)
+	var left int
+	if err := a.db.QueryRowContext(t.Context(), `SELECT COUNT(*) FROM keep_imports`).Scan(&left); err != nil || left != 0 {
+		t.Errorf("%d left without its connection, %v", left, err)
+	}
+	ask("GET", "/keep", "", 404)
+}
+
+// A profile is proposed by its name only if that is the only one it can be.
+func TestImportProfileByItsName(t *testing.T) {
+	for _, tc := range []struct {
+		here []string
+		name string
+		want string
+	}{
+		{[]string{"Any", "HD-1080p"}, "HD-1080p", "HD-1080p"},
+		{[]string{"Any"}, "HD-1080p", ""},
+		{[]string{"HD-1080p", "HD-1080p (2)"}, "HD-1080p", ""},
+		{[]string{"HD-1080p (3)", "HD-1080p"}, "HD-1080p", ""},
+		{[]string{"HD-1080p (2)"}, "HD-1080p", ""},
+		{[]string{"HD-1080p", "HD-1080p (2)"}, "HD-1080p (2)", "HD-1080p (2)"},
+		{[]string{"HD-1080p", "HD-1080p (old)", "HD-1080p x (2)"}, "HD-1080p", "HD-1080p"},
+		{[]string{"", " (2)"}, "", ""},
+		{[]string{"Any", ""}, "", ""},
+	} {
+		var profiles []core.QualityProfile
+		for _, name := range tc.here {
+			profiles = append(profiles, core.QualityProfile{Name: name})
+		}
+		if got := profileCalled(profiles, tc.name); got != tc.want {
+			t.Errorf("%q of %q: %q, want %q", tc.name, tc.here, got, tc.want)
 		}
 	}
 }
@@ -225,7 +309,9 @@ func TestArrImport(t *testing.T) {
 	if found < 4 {
 		t.Errorf("%d routes", found)
 	}
-	ask("GET", "off/keep", "", 404)
+	if got := ask("GET", "off/keep", "", 200); got.State != "none" { // an import from it can go on
+		t.Errorf("%+v", got)
+	}
 	ask("GET", "none/keep", "", 404)
 	if err := a.cfg.Update(func(c *config.Config) error { c.Keep.Enabled = false; return nil }); err != nil {
 		t.Fatal(err)
@@ -237,8 +323,9 @@ func TestArrImport(t *testing.T) {
 	if err := a.cfg.Update(func(c *config.Config) error { c.Keep.Enabled = true; return nil }); err != nil {
 		t.Fatal(err)
 	}
+	ask("POST", "off/keep", "", 404)
 	ask("POST", "films/keep/confirm", `{}`, 404)
-	if got := ask("POST", "films/keep", "", 200); got.State != "reading" || got.Titles != 2 || got.Read != 0 {
+	if got := ask("POST", "films/keep", "", 200); got.State != "reading" || got.Titles != 3 || got.Read != 1 {
 		t.Fatalf("%+v", got)
 	}
 	ask("POST", "films/keep/confirm", `{}`, 409)
@@ -259,7 +346,7 @@ func TestArrImport(t *testing.T) {
 		return got
 	}
 	got := until("ready")
-	want := arrImportDTO{State: "ready", Titles: 2, Read: 2, Films: 1, Files: 1, Profiles: []arrImportProfile{{ID: 4, Name: "4K", Titles: 1, Profile: "4K"}}, Unknown: 1, LeftOut: []arrImportLeftOut{{Name: "Nobody Knows", Year: 2020, Why: "unknown"}}}
+	want := arrImportDTO{State: "ready", Titles: 3, Read: 3, Films: 1, Idle: 1, Unrecognized: 1, Files: 1, Profiles: []arrImportProfile{{ID: 4, Name: "4K", Titles: 1, Profile: "4K"}}, Unknown: 1, LeftOut: []arrImportLeftOut{{Name: "Nobody Knows", Year: 2020, Why: "unknown"}}}
 	if !slices.Contains(got.Choices, "4K") || got.Off {
 		t.Errorf("choices %v, off %t", got.Choices, got.Off)
 	}

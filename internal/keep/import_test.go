@@ -5,11 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/admins"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 // Which episode here one there is: by its TVDB id, else by its number and the day it came
@@ -22,6 +24,7 @@ func TestImportedEpisodes(t *testing.T) {
 		{Season: 1, Episode: 3, AirDate: out("2020-01-15")},
 		{Season: 0, Episode: 1, IDs: core.IDs{TVDB: 11}, AirDate: out("2019-12-01")},
 		{Season: 2, Episode: 1},
+		{Season: 2, Episode: 2, AirDate: out("2020-01-16")},
 	}
 	for _, tc := range []struct {
 		name string
@@ -34,7 +37,11 @@ func TestImportedEpisodes(t *testing.T) {
 		{"another id at the number", []ImportEpisode{{TVDB: 999, Season: 1, Episode: 1, Aired: "2020-01-01"}}, []int{-1}},
 		{"no id there", []ImportEpisode{{Season: 1, Episode: 2, Aired: "2020-01-08"}}, []int{1}},
 		{"no id here", []ImportEpisode{{TVDB: 103, Season: 1, Episode: 3, Aired: "2020-01-15"}}, []int{2}},
-		{"no id, another day", []ImportEpisode{{Season: 1, Episode: 2, Aired: "2020-01-09"}}, []int{-1}},
+		{"no id, a day later", []ImportEpisode{{Season: 1, Episode: 2, Aired: "2020-01-09"}}, []int{1}},
+		{"no id, a day earlier", []ImportEpisode{{TVDB: 103, Season: 1, Episode: 3, Aired: "2020-01-14"}}, []int{2}},
+		{"no id, two days off", []ImportEpisode{{Season: 1, Episode: 2, Aired: "2020-01-10"}}, []int{-1}},
+		{"no id, a day off, and another is of that day", []ImportEpisode{{Season: 2, Episode: 2, Aired: "2020-01-15"}}, []int{-1}},
+		{"no id, not a day", []ImportEpisode{{Season: 1, Episode: 2, Aired: "soon"}}, []int{-1}},
 		{"no id, another number", []ImportEpisode{{Season: 1, Episode: 4, Aired: "2020-01-08"}}, []int{-1}},
 		{"no id, no day there", []ImportEpisode{{Season: 1, Episode: 2}}, []int{-1}},
 		{"no id, no day here", []ImportEpisode{{Season: 2, Episode: 1, Aired: "2021-01-01"}}, []int{-1}},
@@ -42,6 +49,10 @@ func TestImportedEpisodes(t *testing.T) {
 	} {
 		if got := importedEpisodes(tc.from, list); !slices.Equal(got, tc.want) {
 			t.Errorf("%s: %v, want %v", tc.name, got, tc.want)
+		}
+		// Of a show that is not loaded yet there is no list.
+		if got := importedEpisodes(tc.from, nil); slices.ContainsFunc(got, func(at int) bool { return at != -1 }) {
+			t.Errorf("%s, and nothing is loaded: %v", tc.name, got)
 		}
 	}
 }
@@ -202,8 +213,13 @@ func TestImportGivesMissingTitlesTime(t *testing.T) {
 	check(t, svc.BeginImport(ctx, keeper, "one", items))
 	turnImports(t, turn)
 	check(t, svc.ConfirmImport(ctx, keeper, "one", ImportConfirm{}))
+	told := 0
+	defer s.OnChange(func(context.Context) { told++ })()
 	if wait := turnImports(t, turn); wait <= 0 {
 		t.Error("it does not come back by itself")
+	}
+	if told < listAhead { // each job is due at once
+		t.Errorf("the jobs were woken %d times", told)
 	}
 	if n := len(must(s.List(ctx))); n != listAhead {
 		t.Fatalf("%d kept at once", n)
@@ -253,6 +269,110 @@ func TestSeasonsPassOverAnImport(t *testing.T) {
 	}
 }
 
+// importing has an import bring in a show, until end.
+func (w *copyHousehold) importing(show int64) (end func()) {
+	w.exec(`INSERT INTO keep_imports(source,item,title_key,by_id,step,detail,created_at) VALUES('one',1,?,1,?,'{}',0)`, int64(core.ShowKey(show)), ImportKept)
+	return func() { w.exec(`DELETE FROM keep_imports`) }
+}
+
+// The hint of a show that an import brings in holds up no other, however old it is: a
+// season and a film that miss their copies have their turns, and until then no copy is
+// bettered. The show has its own after that.
+func TestImportHoldsUpNoHint(t *testing.T) {
+	w := newCopyHousehold(t)
+	w.keep(4, 1)
+	w.keep(2, 1)
+	w.settles()
+	waits := w.waiting(core.MovieKey(3), nil)
+	w.has(core.MovieKey(1), filmIn(1080))
+	end := w.importing(4)
+	w.brings("e4", "one", "Series.Number4.S01E01.1080p.WEB.H264-GRP", 1)
+	w.later(time.Second)
+	w.brings("x", "one", filmIn(2160), 1)
+	w.brings("e2", "one", "Series.Number2.S01E01.1080p.WEB.H264-GRP", 1)
+	w.brings("f", "one", filmName(3), 1)
+	w.seasons.FeedsRead()
+	var order []string
+	for range 200 {
+		did, _, err := w.seasons.Next(t.Context())
+		check(t, err)
+		if _, ok := must(w.s.Job(t.Context(), waits.ID)).Fed(); ok && !slices.Contains(order, "film") {
+			order = append(order, "film")
+			w.exec(`UPDATE keep_jobs SET status='done',due_at=NULL WHERE id=?`, waits.ID)
+		}
+		if w.waits(2, 1) == SeasonWaitsLead && !slices.Contains(order, "episode") {
+			order = append(order, "episode")
+		}
+		if jobs, _ := w.upgrades(); len(jobs) > 0 && !slices.Contains(order, "copy") {
+			order = append(order, "copy")
+		}
+		if w.later(time.Second); !did && len(order) == 3 {
+			break
+		}
+	}
+	if !slices.Equal(order, []string{"episode", "film", "copy"}) || w.waits(4, 1) == SeasonWaitsLead {
+		t.Errorf("begun in the order %v, and the show %q", order, w.waits(4, 1))
+	}
+	end()
+	if w.work(); !slices.Contains(w.sent, "e4") && w.waits(4, 1) != SeasonWaitsLead {
+		t.Errorf("after the import: %q, sent %v", w.waits(4, 1), w.sent)
+	}
+}
+
+// Nor is anything better taken for its first copies, from a feed or from a pack that is
+// new, before the rest is bound. Meanwhile nothing asks again and again.
+func TestImportBeforeBetterCopies(t *testing.T) {
+	w := newCopyHousehold(t)
+	w.keep(1, 3)
+	for e := 1; e <= 3; e++ {
+		w.has(core.EpisodeKey(1, 1, e), fmt.Sprintf(seriesIn, e, 1080))
+	}
+	asked := w.packs(nil)
+	w.settles()
+	w.later(packsFrom)
+	end := w.importing(1)
+	w.ties(core.EpisodeKey(1, 1, 2), "p", fourK)
+	w.brings("e", "one", fmt.Sprintf(seriesIn, 1, 2160), 1)
+	if wait := w.told(); wait != 0 && wait < time.Second {
+		t.Errorf("asked again after %s", wait)
+	}
+	if w.wants("meanwhile"); len(*asked) != 0 {
+		t.Errorf("meanwhile asked %q", *asked)
+	}
+	end()
+	if w.work(); !slices.Equal(*asked, []string{"p: 1 3"}) {
+		t.Errorf("then asked %q", *asked)
+	}
+	w.wants("then", "e")
+}
+
+// Where many titles wait, for an account or for room, the next one is found by the index
+// of the steps.
+func TestImportPlans(t *testing.T) {
+	s, db, _ := newTestStore(t)
+	must(db.ExecContext(t.Context(), `WITH RECURSIVE n(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM n WHERE n<5000)
+ INSERT INTO keep_imports(source,item,by_id,step,after_at,detail,created_at) SELECT 'one',n,1,n%6,n%7,'{}',0 FROM n`))
+	must(db.ExecContext(t.Context(), `ANALYZE keep_imports`))
+	args := []any{ImportMissing, 3}
+	plans := []string{explain(t, db, importNextSQL, args)}
+	if store.DialectOf(db) == store.Postgres {
+		plans = append(plans, genericPlan(t, db, importNextSQL))
+	}
+	for _, plan := range plans {
+		if !strings.Contains(plan, "keep_imports_step") || strings.Contains(plan, "SCAN keep_imports") || strings.Contains(plan, "Seq Scan") {
+			t.Errorf("the next one of a step:\n%s", plan)
+		}
+	}
+	for _, room := range []bool{true, false} {
+		must(db.ExecContext(t.Context(), `UPDATE keep_imports SET after_at=100000+id`))
+		must(db.ExecContext(t.Context(), `UPDATE keep_imports SET after_at=50 WHERE step=?`, ImportReady))
+		must(db.ExecContext(t.Context(), `UPDATE keep_imports SET after_at=200 WHERE item=4`))
+		if r, next, err := s.nextImport(t.Context(), fromMS(10), room); r != nil || err != nil || ms(next) != 200 {
+			t.Errorf("room %v: %+v at %d, %v", room, r, ms(next), err)
+		}
+	}
+}
+
 // What comes after a failure of a title that was confirmed.
 func TestImportAfterAFailure(t *testing.T) {
 	account := fmt.Errorf("a show: %w", &AccountsUnread{Providers: []string{"one"}, Err: errors.New("down")})
@@ -278,5 +398,27 @@ func TestImportAfterAFailure(t *testing.T) {
 		if got := (importRow{step: tc.step, tries: tc.tries}).after(tc.why); got != tc.want {
 			t.Errorf("%v at step %d after %d: %d, want %d", tc.why, tc.step, tc.tries, got, tc.want)
 		}
+	}
+}
+
+// A row that a person stopped has one look and no more.
+func TestImportStoppedWaitsForNothing(t *testing.T) {
+	r := importRow{step: ImportKept, ImportTitle: ImportTitle{Stopped: true}}
+	if got := r.after(&AccountsUnread{Providers: []string{"one"}, Err: errors.New("down")}); got != letGo {
+		t.Error(got)
+	}
+}
+
+// Of the episodes that nobody can tell a title names the first and counts them all, and it
+// loses none of the others.
+func TestImportNamesTheFirstLost(t *testing.T) {
+	var title ImportTitle
+	for n := 1; n <= 2*importLost+10; n++ {
+		title.Episodes = append(title.Episodes, ImportEpisode{Season: 1, Episode: n, File: n, Lost: n > 10})
+		title.Copies = append(title.Copies, ImportCopy{File: n})
+	}
+	title.cutLost()
+	if len(title.Episodes) != importLost+10 || len(title.Copies) != importLost+10 || title.Episodes[importLost+9].Episode != importLost+10 {
+		t.Errorf("%d episodes, %d files", len(title.Episodes), len(title.Copies))
 	}
 }

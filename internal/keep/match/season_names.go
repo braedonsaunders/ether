@@ -26,7 +26,8 @@ import (
 // feeds brought of an episode, one named as something else, and for a film of the
 // feeds one named as a cinema's. Every other job goes by the choice alone.
 // A repair takes the file that was lost, which its record names, or none. An import takes
-// the one that a server knows, by its size if only a name leads to it (Finder).
+// the one that a server knows: that of its size, if there is one, and if only a name leads
+// to it no other (Finder).
 func (p *pass) another(t *core.Title, r core.Release, files []debrid.KeepFile) bool {
 	_, fed := p.job.Fed()
 	if p.job.Kind != keep.JobSeason && !p.repairs && !fed && !p.imports && !p.job.Automatic() {
@@ -36,7 +37,7 @@ func (p *pass) another(t *core.Title, r core.Release, files []debrid.KeepFile) b
 	if p.repairs {
 		return ok && p.repair.FileSize > 0 && f.Size != p.repair.FileSize
 	}
-	if ok && p.size > 0 && f.Size != p.size {
+	if ok && p.size > 0 && f.Size != p.size && (p.named || slices.ContainsFunc(files, func(f debrid.KeepFile) bool { return f.Size == p.size })) {
 		return true
 	}
 	if ok && t.Type == core.TypeMovie {

@@ -204,19 +204,29 @@ func TestKnownForKeep(t *testing.T) {
 			if tc.setup != nil {
 				tc.setup(t, s, title)
 			}
-			r, ok := s.KnownForKeep(t.Context(), title, low)
-			if ok == tc.out || ok && (r.InfoHash != low.InfoHash || r.Target == nil || r.Target.Season != 1 || r.Target.Episode != 4) {
+			r, ok, err := s.KnownForKeep(t.Context(), title, low)
+			if err != nil || ok == tc.out || ok && (r.InfoHash != low.InfoHash || r.Target == nil || r.Target.Season != 1 || r.Target.Episode != 4) {
 				t.Errorf("%t, %+v", ok, r)
 			}
 		})
 	}
 	// One that is named as another season has no target: its file's own name decides.
 	odd := heldPack("odd", "Boundary.Bay.S09.480p.DVDRip-GRP", "ef")
-	if r, ok := heldService(t, nil, nil).KnownForKeep(t.Context(), heldEpisode(4), odd); !ok || r.Target != nil {
+	if r, ok, _ := heldService(t, nil, nil).KnownForKeep(t.Context(), heldEpisode(4), odd); !ok || r.Target != nil {
 		t.Errorf("another season's name: %t, %+v", ok, r.Target)
 	}
+	// Numbers that are not loaded are no answer; a film has none.
+	unloaded := heldService(t, nil, nil)
+	unloaded.episodeNumbering = func(context.Context, core.SearchRequest, bool) (core.ReleaseNumbering, error) {
+		return core.ReleaseNumbering{}, errors.New("not loaded")
+	}
+	numbered := heldEpisode(4)
+	numbered.IDs.TMDB, numbered.ShowIDs.TMDB = 5, 5
+	if _, ok, err := unloaded.KnownForKeep(t.Context(), numbered, low); ok || !errors.Is(err, core.ErrSourceUnavailable) {
+		t.Errorf("without its numbers: %t, %v", ok, err)
+	}
 	film, s := &core.Title{Key: core.MovieKey(7), Type: core.TypeMovie, Title: "A Film", Year: 2020}, heldService(t, nil, nil)
-	if r, ok := s.KnownForKeep(t.Context(), film, low); !ok || r.InfoHash != low.InfoHash || r.Target != nil && r.Target.Episode != 0 {
+	if r, ok, _ := s.KnownForKeep(t.Context(), film, low); !ok || r.InfoHash != low.InfoHash || r.Target != nil && r.Target.Episode != 0 {
 		t.Errorf("a film: %t, %+v", ok, r)
 	}
 }

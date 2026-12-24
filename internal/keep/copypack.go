@@ -70,7 +70,11 @@ func (t *Seasons) betterByPacks(ctx context.Context, now time.Time) (did bool, n
 		return false, next, err
 	}
 	p := &t.packs
-	at := slices.IndexFunc(p.due, func(d packTurn) bool { return !d.next.After(now) })
+	importing, err := t.Store.showIDs(ctx, t.importing) // their turns come after that
+	if err != nil {
+		return false, next, err
+	}
+	at := slices.IndexFunc(p.due, func(d packTurn) bool { return !d.next.After(now) && !slices.Contains(importing, d.show) })
 	if at < 0 && len(p.due) < packsWait {
 		if did, next, err = p.read(ctx, t.Store, now); did || err != nil {
 			return did, next, err
@@ -78,7 +82,9 @@ func (t *Seasons) betterByPacks(ctx context.Context, now time.Time) (did bool, n
 	}
 	if at < 0 {
 		for _, d := range p.due {
-			next = earliest(next, d.next)
+			if !slices.Contains(importing, d.show) {
+				next = earliest(next, d.next)
+			}
 		}
 		return false, next, nil
 	}

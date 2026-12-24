@@ -3,6 +3,7 @@ package collections
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -122,13 +123,15 @@ func TestArrCameIn(t *testing.T) {
 		{"no download id", "", []string{historyRecord("3", "", "A.Film-GRP")}, ArrCopy{Name: "A.Film-GRP", From: "/downloads/A.Film-GRP/film.mkv"}},
 		{"40 letters that are no hash", "", []string{historyRecord("3", strings.Repeat("z", 40), "post")}, ArrCopy{Name: "post", Other: true, From: "/downloads/post/film.mkv"}},
 		{"another event", "", []string{strings.Replace(historyRecord("3", arrHash, "A.Film-GRP"), "downloadFolderImported", "grabbed", 1)}, ArrCopy{}},
+		{"beside one that cannot be read", "", []string{`{"eventType":7}`, `"no"`, historyRecord("3", arrHash, "A.Film-GRP")}, ArrCopy{Name: "A.Film-GRP", Hash: strings.ToLower(arrHash), From: "/downloads/A.Film-GRP/film.mkv"}},
+		{"its file's id is a number", "", []string{strings.Replace(historyRecord("3", arrHash, "A.Film-GRP"), `"fileId":"3"`, `"fileId":3`, 1)}, ArrCopy{Name: "A.Film-GRP", Hash: strings.ToLower(arrHash), From: "/downloads/A.Film-GRP/film.mkv"}},
 		{"no record", "", []string{historyRecord("4", arrHash, "other")}, ArrCopy{}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			row, _ := arrServer(t, "radarr", map[string]string{historyPath(1): historyPage(1, len(tc.records), tc.records...)})
-			came, err := ReadArrImports(t.Context(), row, map[int]bool{3: true})
-			if err != nil {
-				t.Fatal(err)
+			came, whole, err := ReadArrImports(t.Context(), row, map[int]bool{3: true})
+			if err != nil || !whole {
+				t.Fatal(whole, err)
 			}
 			got := ArrCopy{Name: tc.scene}
 			if from, ok := came[3]; ok {
@@ -159,14 +162,25 @@ func TestArrHistoryPages(t *testing.T) {
 		{map[int]bool{1: true, 9: true}, 3}, // 9 has no record: to the end, and no further
 	} {
 		row, asked := arrServer(t, "sonarr", answers)
-		got, err := ReadArrImports(t.Context(), row, tc.files)
-		if err != nil || len(*asked) != tc.pages {
-			t.Errorf("%v: %d pages, %v, %v", tc.files, len(*asked), got, err)
+		got, whole, err := ReadArrImports(t.Context(), row, tc.files)
+		if err != nil || !whole || len(*asked) != tc.pages {
+			t.Errorf("%v: %d pages, %v, %t, %v", tc.files, len(*asked), got, whole, err)
 		}
+	}
+	// A page that fails is asked for three times, and what was read before it stays.
+	pause := arrHistoryPause
+	arrHistoryPause = time.Millisecond
+	t.Cleanup(func() { arrHistoryPause = pause })
+	without := maps.Clone(answers)
+	delete(without, historyPath(2))
+	row, asked := arrServer(t, "sonarr", without)
+	got, whole, err := ReadArrImports(t.Context(), row, map[int]bool{1: true, 3: true})
+	if err != nil || whole || len(got) != 1 || got[1].SourceTitle != "one" || len(*asked) != 4 {
+		t.Errorf("without the second page: %v, %t, %v, asked for %v", got, whole, err, *asked)
 	}
 	for _, bad := range []string{`{}`, `{"records":null}`, `[]`, `no`} {
 		row, _ := arrServer(t, "sonarr", map[string]string{historyPath(1): bad})
-		if _, err := ReadArrImports(t.Context(), row, map[int]bool{1: true}); err == nil {
+		if _, whole, err := ReadArrImports(t.Context(), row, map[int]bool{1: true}); err != nil || whole {
 			t.Errorf("%s was taken for a history", bad)
 		}
 	}
@@ -213,5 +227,14 @@ func TestResolveArrTitle(t *testing.T) {
 				t.Errorf("%s, TMDB down %v: %d, %v", tc.name, f.tmdb.down, got, err)
 			}
 		}
+	}
+	// By the next id it can be another title: it is asked if there is none by the first,
+	// and not if nobody says so.
+	ids := core.IDs{TVDB: 7700006, TMDB: 502}
+	if got, err := known.svc.ResolveArrTitle(t.Context(), true, ids); got != core.ShowKey(502) || err != nil {
+		t.Errorf("none by its first id: %d, %v", got, err)
+	}
+	if got, err := down.svc.ResolveArrTitle(t.Context(), true, ids); got != 0 || !errors.Is(err, core.ErrSourceUnavailable) {
+		t.Errorf("no answer by its first id: %d, %v", got, err)
 	}
 }

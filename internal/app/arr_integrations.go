@@ -14,6 +14,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/route"
+	"github.com/braedonsaunders/ether/internal/keep"
 	"github.com/braedonsaunders/ether/internal/resolver"
 	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/google/uuid"
@@ -304,6 +305,11 @@ func (c *librariesConsole) changeArrIntegration(w http.ResponseWriter, r *http.R
 		}
 		a.publishLibrarySections()
 		a.wakeCatalogueSync()
+		if s := a.keptService(); s != nil { // not in the transaction, whose locks come after the import's
+			if err := s.StopImport(ctx, keep.Principal{Owner: true}, id); err != nil && !errors.Is(err, keep.ErrPending) {
+				a.log.Warn("could not end the import of a deleted connection", "err", err)
+			}
+		}
 		libJSON(w, http.StatusOK, a.cleanDeletedArr(ctx, deleted, registrations))
 	default:
 		if a.arrDownloads != nil {

@@ -416,11 +416,11 @@ func (t *Seasons) upgradeRests(ctx context.Context, room, now time.Time) (until 
 }
 
 // copyHint is the film or show with copies whose hint is due longest, once an upgrade
-// may be begun, and when to ask again without one.
+// may be begun, and when to ask again without one. One that an import brings in has none.
 func (t *Seasons) copyHint(ctx context.Context, room, now time.Time) (due *seasonKey, next time.Time, err error) {
 	var at time.Time
 	for key, when := range t.hints.due {
-		if key.season == aCopy && (due == nil || cmp.Or(when.Compare(at), cmp.Compare(key.show, due.show)) < 0) {
+		if key.season == aCopy && !t.importing[key.show] && (due == nil || cmp.Or(when.Compare(at), cmp.Compare(key.show, due.show)) < 0) {
 			due, at = &key, when
 		}
 	}

@@ -58,7 +58,7 @@ func (s *Store) Vacancies(ctx context.Context, keeps []int64) (map[int64]Vacancy
 }
 
 // Fill is a file of a torrent Keep holds for a vacancy, proven as for any other
-// binding: Binding has the file, its proof and the episode's release ID, Route
+// binding: Binding has the file, its proof, the episode's release ID and what bound it, Route
 // the item it was read from.
 type Fill struct {
 	Vacancy
@@ -177,7 +177,9 @@ func (s *Store) bindPage(ctx context.Context, show int64, seen SeasonSeen, w Hol
 			return nil, err
 		}
 		if there, err := s.torrentHold(ctx, w.ContentKey); err == nil {
-			h.ID = there.ID
+			if h.ID = there.ID; there.Name != "" {
+				w.Name = "" // it keeps the one it has, by which it was chosen
+			}
 		} else if !errors.Is(err, ErrNotFound) {
 			return nil, err
 		}
@@ -251,7 +253,7 @@ func (s *Store) bindPage(ctx context.Context, show int64, seen SeasonSeen, w Hol
 	var events []HistoryEvent
 	for _, f := range page {
 		b := f.Binding
-		b.KeepID, b.TitleKey, b.HoldID, b.BoundBy, b.BoundAt = f.KeepID, f.TitleKey, h.ID, BoundByMatch, s.now()
+		b.KeepID, b.TitleKey, b.HoldID, b.BoundBy, b.BoundAt = f.KeepID, f.TitleKey, h.ID, cmp.Or(f.Binding.BoundBy, BoundByMatch), s.now()
 		b.KeepRevision, b.Revision = f.KeepRevision, f.revision
 		if f.Over != nil {
 			if err := s.noteReplaced(ctx, b); err != nil {
@@ -265,7 +267,7 @@ func (s *Store) bindPage(ctx context.Context, show int64, seen SeasonSeen, w Hol
 		}
 		s.touchKeep(f.KeepID)
 		ids = append(ids, f.KeepID)
-		events = append(events, HistoryEvent{Title: f.TitleKey, Event: EventTied, Detail: HistoryDetail{Reason: string(BoundByMatch)}, Name: h.Name, Size: h.Size, Account: f.Route.ProviderID})
+		events = append(events, HistoryEvent{Title: f.TitleKey, Event: EventTied, Detail: HistoryDetail{Reason: string(b.BoundBy)}, Name: h.Name, Size: h.Size, Account: f.Route.ProviderID})
 	}
 	if len(ids) == 0 && len(routes) > 0 {
 		return nil, errBindsNobody

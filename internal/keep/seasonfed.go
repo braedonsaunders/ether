@@ -368,8 +368,9 @@ func (h *seasonHints) loads(season seasonKey, now time.Time) {
 // hinted is the season, or the title, whose hint is due longest, or when the next one
 // is. Those that people want come before those only lists want (ofLists), and then
 // seasons before titles; without titles it is of seasons alone. While titles leave
-// their lists what only lists want is passed over, and nobody waits for a time of it.
-func (h *seasonHints) hinted(now time.Time, ofLists map[core.RatingKey]bool, leaving, titles bool) (due *seasonKey, next time.Time) {
+// their lists what only lists want is passed over, as a show is that an import brings in,
+// and nobody waits for a time of it.
+func (h *seasonHints) hinted(now time.Time, ofLists, importing map[core.RatingKey]bool, leaving, titles bool) (due *seasonKey, next time.Time) {
 	var at time.Time
 	before := func(a, b seasonKey, at, bt time.Time) bool {
 		return cmp.Or(cmp.Compare(store.BoolInt(ofLists[a.show]), store.BoolInt(ofLists[b.show])), cmp.Compare(store.BoolInt(a.season == aTitle), store.BoolInt(b.season == aTitle)),
@@ -377,7 +378,7 @@ func (h *seasonHints) hinted(now time.Time, ofLists map[core.RatingKey]bool, lea
 	}
 	for key, when := range h.due {
 		switch {
-		case key.season == aCopy || key.season == aTitle && !titles || leaving && ofLists[key.show]:
+		case key.season == aCopy || key.season == aTitle && !titles || leaving && ofLists[key.show] || importing[key.show]:
 		case when.After(now):
 			next = earliest(next, when)
 		case due == nil || before(key, *due, when, at):
