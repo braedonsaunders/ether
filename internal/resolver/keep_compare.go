@@ -154,19 +154,9 @@ func (k keepScale) stand(rel core.Release, sized bool) (keepStanding, error) {
 		rel.Size = 0
 	}
 	st := keepStanding{group: rel.Info.Group, revision: keepRevision(rel)}
-	upscaled := upscaleEvidence{}.isUpscale(rel, false) // by its own name alone
-	height := gradedHeight(rel.Info.Height, low || upscaled)
-	if height == 0 && rel.Info.Source == core.SourceDVD {
-		height = 480
-	}
-	if order := k.profile.QualityOrder; len(order) > 0 {
-		st.step = core.QualityPosition(order, rel.Info, height)
-		st.unlisted = st.step == 0
-		// A name that says no source can be of a quality that is listed.
-		st.known = core.ReleaseQualityName(rel.Info, height) != "" && (st.step > 0 || rel.Info.Source != core.SourceUnknown)
-	} else {
-		st.step, st.known = core.ResolutionTier(0, height), height > 0
-	}
+	step, height, upscaled := keepStep(k.profile, rel, low)
+	st.step, st.known = step.at, step.known
+	st.unlisted = step.at == 0 && len(k.profile.QualityOrder) > 0
 	if src := rel.Info.Source; src != core.SourceCam && src != core.SourceScreener {
 		st.height = core.ResolutionTier(0, height)
 	}
@@ -177,6 +167,32 @@ func (k keepScale) stand(rel core.Release, sized bool) (keepStanding, error) {
 		viewerLanguage: matchViewerLanguageFor(rel.Info, "", k.wanted, k.profile, k.title)})
 	st.score, st.counted = score.total, score.counted
 	return st, err
+}
+
+// qualityStep is a release's place among the qualities of a profile: in its order,
+// or by the resolution alone where it has none. known is false for one whose name
+// does not say it.
+type qualityStep struct {
+	at    int
+	known bool
+}
+
+// keepStep is the one rule for that step, for a comparison with a kept copy and
+// for which releases are as good as each other. low is a bitrate too low for the
+// resolution, and height is what that is graded to.
+func keepStep(p core.QualityProfile, rel core.Release, low bool) (step qualityStep, height int, upscaled bool) {
+	upscaled = upscaleEvidence{}.isUpscale(rel, false) // by its own name alone
+	height = gradedHeight(rel.Info.Height, low || upscaled)
+	if height == 0 && rel.Info.Source == core.SourceDVD {
+		height = 480
+	}
+	if order := p.QualityOrder; len(order) > 0 {
+		step.at = core.QualityPosition(order, rel.Info, height)
+		// A name that says no source can be of a quality that is listed.
+		step.known = core.ReleaseQualityName(rel.Info, height) != "" && (step.at > 0 || rel.Info.Source != core.SourceUnknown)
+		return step, height, upscaled
+	}
+	return qualityStep{core.ResolutionTier(0, height), height > 0}, height, upscaled
 }
 
 // keepRevision counts how often a release was repaired: 1 as it first came, 2

@@ -282,18 +282,26 @@ func (s *Service) PlayStarts() bool {
 }
 
 // KeepSameQuality reports whether the stored profile holds a and b for the
-// same quality: one group of its order or, without an order, one source and
-// resolution.
+// same quality, by the step a kept copy is compared by (keepStep). Two that its
+// order does not list are at none, and are the same by their resolution. Two whose
+// names do not say it are the same if they say as much: the one does not wait for the
+// other (match.next). A kept copy is compared with neither.
 func (s *Service) KeepSameQuality(profile string, a, b core.Release) bool {
 	p, ok := core.FindProfile(s.qualityCfg().Profiles, profile)
 	if !ok {
 		return false
 	}
-	at := func(r core.Release) int { return core.QualityPosition(p.QualityOrder, r.Info, r.Info.Height) }
-	if x := at(a); x != 0 || at(b) != 0 {
-		return x == at(b)
+	x, _, _ := keepStep(p, a, false)
+	y, _, _ := keepStep(p, b, false)
+	if !x.known && !y.known { // no better is known of either
+		return a.Info.Source == b.Info.Source && a.Info.ResolutionTier() == b.Info.ResolutionTier()
 	}
-	return a.Info.Source == b.Info.Source && a.Info.ResolutionTier() == b.Info.ResolutionTier()
+	if x == y && x.known && x.at == 0 {
+		p.QualityOrder = nil
+		x, _, _ = keepStep(p, a, false)
+		y, _, _ = keepStep(p, b, false)
+	}
+	return x.known && x == y
 }
 
 // KeepWithinLimits reports whether a release an add recorded still meets the

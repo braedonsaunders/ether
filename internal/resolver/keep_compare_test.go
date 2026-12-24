@@ -290,6 +290,40 @@ func TestCompareForKeepUnlistedCopy(t *testing.T) {
 	}
 }
 
+// Two releases are of one quality exactly where a comparison with a kept copy does
+// not go by their quality, whatever the profile.
+func TestSameQualityIsWhatIsCompared(t *testing.T) {
+	order, height, any := guideProfile(nil), core.QualityProfile{Name: "height", MaxHeight: 2160}, core.QualityProfile{Name: "any"}
+	s := compareService(t, order, height, any)
+	names := []string{"2160p.UHD.BluRay.REMUX.HEVC-GRP", "2160p.WEB-DL.x265-GRP", "1080p.WEB-DL.x264-GRP", "1080p.BluRay.x264-GRP", "1080p.HDTV.x264-GRP", "1080p.x264-GRP",
+		"AI.Upscaled.1080p.WEB-DL.x264-GRP", "720p.HDTV.x264-GRP", "720p.WEB-DL.x264-GRP", "DVDRip.x264-GRP", "480p.WEB-DL.x264-GRP", "WEB-DL.x264-GRP"}
+	seen := map[bool]int{}
+	for _, p := range []core.QualityProfile{order, height, any} {
+		for _, a := range names {
+			for _, b := range names {
+				got := s.KeepSameQuality(p.Name, keepRelease(core.KeepCopy{Name: signal + a}), keepRelease(core.KeepCopy{Name: signal + b}))
+				there, err := s.CompareForKeep(matrixTitle(), p.Name, core.KeepCopy{Name: signal + a}, core.KeepCopy{Name: signal + b})
+				back, berr := s.CompareForKeep(matrixTitle(), p.Name, core.KeepCopy{Name: signal + b}, core.KeepCopy{Name: signal + a})
+				if err != nil || berr != nil {
+					t.Fatal(err, berr)
+				}
+				want := !slices.ContainsFunc([]core.KeepWhy{there.Why, back.Why}, func(w core.KeepWhy) bool {
+					return slices.Contains([]core.KeepWhy{core.KeepWhyQuality, core.KeepWhyLowerQuality, core.KeepWhyUnknownCopy, core.KeepWhyUnknownCandidate}, w)
+				})
+				if there.Why == core.KeepWhyUnlisted || there.Why == core.KeepWhyUnknownCopy && back.Why == there.Why {
+					continue // nothing is compared with it: by what their names do say (TestKeepSameQuality)
+				}
+				if seen[got]++; got != want {
+					t.Errorf("%s: %s and %s are of one quality: %v, compared: %s, %s", p.Name, a, b, got, there.Why, back.Why)
+				}
+			}
+		}
+	}
+	if seen[true] < 20 || seen[false] < 20 {
+		t.Errorf("compared %v", seen)
+	}
+}
+
 // Whatever replaces whatever, no row of replacements of any length comes back
 // to a release it left, for every mix of known and unknown sizes.
 func TestCompareForKeepNeverReturns(t *testing.T) {

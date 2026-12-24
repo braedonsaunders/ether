@@ -425,7 +425,7 @@ func TestKeepSearchUsenet(t *testing.T) {
 }
 
 // What the profile holds for one quality is one: a group of its order, or
-// source and resolution without an order.
+// the resolution without an order.
 func TestKeepSameQuality(t *testing.T) {
 	cfg := testCfg()
 	row := func(name string) core.Release {
@@ -446,8 +446,17 @@ func TestKeepSameQuality(t *testing.T) {
 		{cfg.Quality.Profiles[0].Name, "1080p.WEB-DL.H.264", "1080p.WEBRip.x264", true},
 		{cfg.Quality.Profiles[0].Name, "1080p.WEB-DL.H.264", "1080p.BluRay.x264", false},
 		{cfg.Quality.Profiles[1].Name, "1080p.WEB-DL.H.264", "1080p.WEB-DL.H.265", true},
-		{cfg.Quality.Profiles[1].Name, "1080p.WEB-DL.H.264", "1080p.BluRay.x264", false},
+		{cfg.Quality.Profiles[1].Name, "1080p.WEB-DL.H.264", "1080p.BluRay.x264", true},
 		{cfg.Quality.Profiles[1].Name, "1080p.WEB-DL.H.264", "720p.WEB-DL.H.264", false},
+		{cfg.Quality.Profiles[1].Name, "DVDRip.x264", "480p.WEB-DL.H.264", true},
+		{cfg.Quality.Profiles[1].Name, "WEB-DL.H.264", "WEB-DL.H.265", true}, // of no quality that is known, and equally so
+		{cfg.Quality.Profiles[1].Name, "WEB-DL.H.264", "BluRay.x264", false},
+		{cfg.Quality.Profiles[1].Name, "WEB-DL.H.264", "1080p.WEB-DL.H.264", false},
+		{cfg.Quality.Profiles[0].Name, "WEB-DL.H.264", "WEB-DL.H.265", true},
+		{cfg.Quality.Profiles[0].Name, "1080p.H.264", "1080p.H.265", true},            // it says no source
+		{cfg.Quality.Profiles[0].Name, "720p.WEB-DL.H.264", "720p.BluRay.x264", true}, // neither is listed
+		{cfg.Quality.Profiles[0].Name, "720p.WEB-DL.H.264", "480p.WEB-DL.H.264", false},
+		{cfg.Quality.Profiles[0].Name, "720p.WEB-DL.H.264", "1080p.WEB-DL.H.264", false},
 		{"deleted", "1080p.WEB-DL.H.264", "1080p.WEB-DL.H.264", false},
 	} {
 		if got := s.KeepSameQuality(tc.profile, row(tc.a), row(tc.b)); got != tc.want || got != s.KeepSameQuality(tc.profile, row(tc.b), row(tc.a)) {
