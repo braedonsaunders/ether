@@ -486,17 +486,25 @@ func (s *Store) eligible(ctx context.Context, id int64) error {
 
 // choose writes down what a person says of an episode: the one at key, or with
 // about that one, wherever it is, also one that is not in the list any more and
-// that the show still keeps. It reports the key, what the show keeps for that
-// episode, locked, and whether the choice is new; ErrNotFound for one the show
-// does not know. A keep is for it by the episode's id, or by the key if neither
-// has one.
-func (s *Store) choose(ctx context.Context, sh showRow, key core.RatingKey, about Story, choice string) (at core.RatingKey, keeps []int64, spoken, besides bool, err error) {
+// that the show still keeps. One that the show's rows do not have, because no pass
+// has seen it, is looked for in list, today's stored one (nil for none). It reports
+// the key, what the show keeps for that episode, locked, and whether the choice is
+// new; ErrNotFound for one that neither knows. A keep is for it by the episode's id,
+// or by the key if neither has one.
+func (s *Store) choose(ctx context.Context, sh showRow, list *core.EpisodeList, key core.RatingKey, about Story, choice string) (at core.RatingKey, keeps []int64, spoken, besides bool, err error) {
 	k := showKeep{key: key, about: about}
 	e, err := s.readAbout(ctx, sh, []showKeep{k})
 	if err != nil {
 		return 0, nil, false, false, err
 	}
+	// r is the episode as the show's rows have it, now as today's list does.
 	r, there, _ := e.find(k)
+	now := r
+	if list = sh.today(list); !there && list != nil {
+		if e, now, r, there, err = s.unseen(ctx, sh, *list, k); err != nil {
+			return 0, nil, false, false, err
+		}
+	}
 	if !there {
 		r = memberRow{key: key, id: about.id()}
 	}
@@ -527,19 +535,39 @@ func (s *Store) choose(ctx context.Context, sh showRow, key core.RatingKey, abou
 	if !there && len(keeps) == 0 {
 		return 0, nil, false, false, ErrNotFound
 	}
-	if besides, err = s.keptBesides(ctx, sh, e, r); err != nil {
+	if !there {
+		now = r
+	}
+	if besides, err = s.keptBesides(ctx, sh, e, now, r.id); err != nil {
 		return 0, nil, false, false, err
 	}
 	spoken, err = s.say(ctx, sh.id, r.who(), choice)
 	return r.key, keeps, spoken, besides, err
 }
 
+// unseen finds the episode that k is about in today's list as the next pass will
+// have it. was is the same one as the show's rows have it, by whose name the pass
+// goes on with what was said and kept of it (renamed); it is r if they do not.
+func (s *Store) unseen(ctx context.Context, sh showRow, list core.EpisodeList, k showKeep) (e *showEpisodes, r, was memberRow, there bool, err error) {
+	stored, choices := map[core.RatingKey]memberRow{}, map[string]string{}
+	if err := errors.Join(s.readMembers(ctx, stored, sh.id, ``), s.readChoices(ctx, choices, sh.id, ``)); err != nil {
+		return nil, r, was, false, err
+	}
+	t := sh.with(list, stored, choices)
+	r, there, _ = t.find(k)
+	was = r
+	if before, ok := stored[r.key]; there && ok && t.renamed[before.who()] == r.who() {
+		was = before
+	}
+	return t.showEpisodes, r, was, there, nil
+}
+
 // keptBesides reports whether somebody keeps the episode r of a show besides the
-// show, under whatever number.
-func (s *Store) keptBesides(ctx context.Context, sh showRow, e *showEpisodes, r memberRow) (bool, error) {
+// show, under whatever number, by its id or by was, the one it had before.
+func (s *Store) keptBesides(ctx context.Context, sh showRow, e *showEpisodes, r memberRow, was string) (bool, error) {
 	ids := []int64{0}
-	if r.id != "" {
-		if err := s.keptFrom(ctx, sh, []string{r.id}, func(id int64, _ core.RatingKey, _ string) { ids = append(ids, id) }); err != nil {
+	if names := slices.DeleteFunc([]string{r.id, was}, func(id string) bool { return id == "" }); len(names) > 0 {
+		if err := s.keptFrom(ctx, sh, slices.Compact(names), func(id int64, _ core.RatingKey, _ string) { ids = append(ids, id) }); err != nil {
 			return false, err
 		}
 	}

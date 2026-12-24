@@ -496,7 +496,8 @@ before what goes.
 episode off, or on with `true`, whatever the policy says, for everybody. Off lets go
 of its copy at once. `id`, from the preview, says which episode is meant if its
 number changes meanwhile. It returns `kept` and `stillKept`, which stays true when
-somebody keeps the episode by itself. An episode that the show does not have gets
+somebody keeps the episode by itself. Every episode that the preview lists can be
+switched, also right after the show was kept. One that the show does not have gets
 HTTP 404.
 
 `GET /ether/api/kept/{key}` for a show returns it as the one entry of `keeps`, with

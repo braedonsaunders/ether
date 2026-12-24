@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -273,6 +275,117 @@ func TestChooseEpisode(t *testing.T) {
 	if _, err := svc.ChooseEpisode(ctx, actor(3, "sources.view"), w.show.TitleKey, sxe(1, 1), "", true); !errors.Is(err, ErrForbidden) {
 		t.Error(err)
 	}
+}
+
+// Whatever a preview lists can be switched, by the id and the key it is listed
+// with, before a pass has seen it: the preview says so at once, and the pass does it.
+func TestChooseEpisodeOfPreview(t *testing.T) {
+	learned := func(w *showWorld) {
+		w.pass(20)
+		w.hold(sxe(1, 1))
+		w.list.Episodes = append(w.list.Episodes, core.ListedEpisode{Key: sxe(3, 1), Season: 3, Episode: 1, IDs: core.IDs{TMDB: 3001}, AirDate: day(1)})
+		w.list.Seasons = append(w.list.Seasons, core.ListedSeason{Season: 3, Count: 1, Whole: true})
+	}
+	for _, tc := range []struct {
+		name   string
+		before func(*showWorld)
+	}{
+		{"just kept", func(*showWorld) {}},
+		{"without ids", func(w *showWorld) {
+			for i := range w.list.Episodes {
+				w.list.Episodes[i].IDs = core.IDs{}
+			}
+		}},
+		{"a season learned since", learned},
+		{"another order since, with something said before", func(w *showWorld) {
+			w.pass(20)
+			w.hold(sxe(1, 1))
+			w.choose(sxe(1, 2), choiceOff)
+			w.pass(20)
+			w.tvdb(numbered(2, 1, 3), true)
+		}},
+		{"ids since", func(w *showWorld) {
+			ids := make([]core.IDs, len(w.list.Episodes))
+			for i := range w.list.Episodes {
+				ids[i], w.list.Episodes[i].IDs = w.list.Episodes[i].IDs, core.IDs{}
+			}
+			w.pass(20)
+			w.hold(sxe(1, 1))
+			for i := range w.list.Episodes {
+				w.list.Episodes[i].IDs = ids[i]
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newShowWorld(t, Policy{Seasons: []int{1}}, 2, 1)
+			svc, ctx, key := w.pressed(), t.Context(), w.show.TitleKey
+			tc.before(w)
+			w.pressed() // the catalogue has what is new
+			preview := func() []PreviewEpisode {
+				return must(svc.Preview(ctx, keeper, key, &Policy{Seasons: []int{1}}, nil, 1, 100)).Episodes
+			}
+			listed := preview()
+			var want []string
+			for _, e := range listed {
+				on := e.State == PreviewLeftOut
+				if by, err := svc.ChooseEpisode(ctx, keeper, key, e.Key, e.ID, on); err != nil || by {
+					t.Fatalf("%d as %q: kept by itself %t, %v", e.Key, e.ID, by, err)
+				}
+				if on {
+					want = append(want, fmt.Sprintf("s%de%d", e.Key.Season(), e.Key.Episode()))
+				}
+			}
+			if held := w.copies(); len(held) != 0 {
+				t.Errorf("%v has its copy yet", held)
+			}
+			agree := func(when string) {
+				t.Helper()
+				for i, e := range preview() {
+					if e.By != ByChoice || (e.State == PreviewLeftOut) == (listed[i].State == PreviewLeftOut) {
+						t.Errorf("%s: %d is %s by %s", when, e.Key, e.State, e.By)
+					}
+				}
+			}
+			agree("at once")
+			w.pass(20)
+			agree("after a pass")
+			slices.Sort(want)
+			w.wants("after a pass", strings.Join(want, " "))
+		})
+	}
+}
+
+// Which episode is meant is told by its id, as of one the show knows; without one
+// by its key. One in neither the show's list nor the catalogue's is not found.
+func TestChooseEpisodeBeforeAPass(t *testing.T) {
+	w := newShowWorld(t, Policy{Seasons: []int{1}}, 3)
+	svc, ctx, key := w.pressed(), t.Context(), w.show.TitleKey
+	refused := func(name string, at core.RatingKey, id string) {
+		t.Helper()
+		before := w.all()
+		if _, err := svc.ChooseEpisode(ctx, keeper, key, at, id, false); !errors.Is(err, ErrNotFound) || w.all() != before {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	refused("no such key", sxe(4, 1), "")
+	refused("an id nobody has", sxe(1, 1), "tmdb:5555")
+	refused("another provider's id", sxe(1, 1), "tvdb:1001")
+	list := w.list
+	w.list = core.EpisodeList{Show: key}
+	refused("nothing stored", sxe(1, 1), "tmdb:1001")
+	w.list = list
+	// Somebody keeps the third by itself: it stays, off or not.
+	must(w.s.Add(ctx, Keep{TitleKey: sxe(1, 3), Profile: "HD"}, owner))
+	if by, err := svc.ChooseEpisode(ctx, keeper, key, sxe(1, 3), "tmdb:1003", false); err != nil || !by {
+		t.Errorf("somebody keeps it by itself: %t, %v", by, err)
+	}
+	// The first two get each other's number after they were shown.
+	w.number(1, 1002, 1001, 1003)
+	if by, err := svc.ChooseEpisode(ctx, keeper, key, sxe(1, 1), "tmdb:1001", false); err != nil || by {
+		t.Errorf("nobody keeps it by itself: %t, %v", by, err)
+	}
+	w.pass(20)
+	w.wants("the one that was meant is off", "s1e1")
 }
 
 // Nothing is done for an episode only a show keeps from the moment the show

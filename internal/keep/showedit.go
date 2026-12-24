@@ -63,13 +63,21 @@ func (s Service) EditShow(ctx context.Context, p Principal, id, revision int64, 
 // copy, also if it was off before and has got one or is known only now. id is who the
 // episode at that key was when it was shown ("tvdb:22"): that one is meant,
 // also if the numbers changed since, and one that the catalogue does not have
-// any more as long as it is kept. Without an id it is the one at the key. byItself
+// any more as long as it is kept. Without an id it is the one at the key. Whatever
+// a preview lists can be switched, whether a pass has seen it or not. byItself
 // reports whether somebody keeps the episode besides the show: then it stays kept.
 func (s Service) ChooseEpisode(ctx context.Context, p Principal, show, episode core.RatingKey, id string, on bool) (byItself bool, err error) {
 	if !p.allows("sources.manage") {
 		return false, ErrForbidden
 	}
-	return s.Store.chooseEpisode(ctx, p, show, episode, id, on)
+	// All that asks the catalogue comes before the transaction holds a lock.
+	var list *core.EpisodeList
+	if s.Episodes != nil {
+		if list, err = s.storedEpisodes(ctx, show); err != nil {
+			return false, err
+		}
+	}
+	return s.Store.chooseEpisode(ctx, p, show, episode, id, on, list)
 }
 
 // UnkeepShow stops keeping a show for p and reports whether another person
@@ -359,7 +367,7 @@ func (s *Store) showChanged(ctx context.Context, id int64) error {
 	return s.notify(ctx, tx)
 }
 
-func (s *Store) chooseEpisode(ctx context.Context, p Principal, show, episode core.RatingKey, id string, on bool) (byItself bool, err error) {
+func (s *Store) chooseEpisode(ctx context.Context, p Principal, show, episode core.RatingKey, id string, on bool, list *core.EpisodeList) (byItself bool, err error) {
 	about := parseStory(id, "")
 	if id != "" && !about.Known() {
 		return false, ErrNotFound
@@ -375,7 +383,7 @@ func (s *Store) chooseEpisode(ctx context.Context, p Principal, show, episode co
 		if err != nil {
 			return err
 		}
-		at, keeps, spoken, besides, err := st.choose(ctx, sh, episode, about, choice)
+		at, keeps, spoken, besides, err := st.choose(ctx, sh, list, episode, about, choice)
 		if err != nil {
 			return err
 		}

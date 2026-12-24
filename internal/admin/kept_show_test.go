@@ -132,6 +132,28 @@ func TestKeptShowRoutes(t *testing.T) {
 	f.call("owner", "GET", show, 404)
 }
 
+// An episode that the preview lists can be switched as soon as the show is kept.
+func TestKeptShowSwitchAtOnce(t *testing.T) {
+	f := newKeptFixture(t)
+	f.previewed()
+	show := "/" + core.ShowKey(9).String()
+	f.call("owner", "PUT", show, 200)
+	listed := f.call("owner", "GET", show+"/preview", 200)["episodes"].([]any)
+	if len(listed) == 0 {
+		t.Fatal("nothing listed")
+	}
+	for _, e := range listed {
+		e := e.(map[string]any)
+		id, _ := e["id"].(string)
+		f.send(f.manage, "PUT", fmt.Sprintf("%s/episodes/%v", show, e["key"]), fmt.Sprintf(`{"kept":false,"id":%q}`, id), 200)
+	}
+	for _, e := range f.call("owner", "GET", show+"/preview", 200)["episodes"].([]any) {
+		if e := e.(map[string]any); e["state"] != "left-out" || e["why"] != "choice" {
+			t.Errorf("%v", e)
+		}
+	}
+}
+
 func TestKeptShowRefusals(t *testing.T) {
 	f := newKeptFixture(t)
 	f.previewed()
