@@ -1343,7 +1343,7 @@ func (s *Service) Resolve(ctx context.Context, req core.ResolveRequest) (*core.R
 		ctx = context.WithValue(ctx, nzbOpeningBudgetKey{}, &atomic.Bool{})
 	}
 	if core.ExplicitPlay(ctx) && playbackSearch(ctx) {
-		defer s.plays.begin()()
+		defer s.plays.begin(s.now)()
 	}
 	resolved, err := s.resolveRequest(ctx, req)
 	if resolved != nil || s.offlineLocalFile == nil || req.Title == nil || ctx.Err() != nil ||

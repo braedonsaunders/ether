@@ -264,10 +264,10 @@ type playStarts struct {
 	last atomic.Int64 // when the last search ended, in nanoseconds
 }
 
-func (p *playStarts) begin() (end func()) {
+func (p *playStarts) begin(now func() time.Time) (end func()) {
 	p.now.Add(1)
 	return func() {
-		p.last.Store(time.Now().UnixNano())
+		p.last.Store(now().UnixNano())
 		p.now.Add(-1)
 	}
 }
@@ -278,7 +278,7 @@ const playOpens = 10 * time.Second
 
 // PlayStarts reports whether somebody pressed Play here and does not watch yet.
 func (s *Service) PlayStarts() bool {
-	return s.plays.now.Load() > 0 || time.Since(time.Unix(0, s.plays.last.Load())) < playOpens
+	return s.plays.now.Load() > 0 || s.now().Sub(time.Unix(0, s.plays.last.Load())) < playOpens
 }
 
 // KeepSameQuality reports whether the stored profile holds a and b for the
