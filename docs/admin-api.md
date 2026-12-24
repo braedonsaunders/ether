@@ -491,7 +491,8 @@ to let go of episodes.
 
 `DELETE /ether/api/kept/{key}` for a show ends the caller's part in it, without
 asking, and returns `removed` and `stillKept`. A preview with `without=me` says
-before what goes.
+before what goes. A show that is stopped while Keep is off keeps its episodes until
+Keep is on again.
 
 `PUT /ether/api/kept/{key}/episodes/{episode}` with `{"kept":false}` switches one
 episode off, or on with `true`, whatever the policy says, for everybody. Off lets go
