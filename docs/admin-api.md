@@ -467,7 +467,8 @@ configured provider ID), `name` when the owner named the account, `service`,
 `pending` or `failed`) and `seenAt`. A Usenet copy is on no account and has no `account`. A title
 whose job is active also gets `job` with `status`, `outcome`, `reason`,
 `tried`, `adds`, `coverage`, `selectionStop`, `waitingSince` and
-`updatedAt`, where known. A job whose title's number is another episode's now,
+`updatedAt`, where known, and `sourceMissing: true` while it waits to look once
+more, at `nextAt`, for a source that its last search went without. A job whose title's number is another episode's now,
 or in the catalogue no more, has the outcome `waiting` and no reason; it looks
 again some hours later, and at once when the title has moved to its episode.
 A title that has had a candidate review gets
@@ -515,7 +516,8 @@ not have it any more; what it has stays), `list-back` (the list has it again), `
 version, or not any more; what is held of it stays) or `renumbered` (the
   show's episodes got other numbers; `result` below). A search gives `found`
   (the number of releases), the release it chose with `why` (`best`, `next`,
-  `picked` or `held`), and `coverage`. Repeated searches with the same end
+  `picked` or `held`), `coverage`, and `sourceMissing: true` when a source did
+  not answer or was not asked. Repeated searches with the same end
   and the same choice are one event with `times` and `firstAt`; `at` is the
   latest. `listId` is the list that keeps the title or did, for whoever may see that
   list. The owner alone gets `userId`, who acted, `askedBy`, whose request it was, and
@@ -834,7 +836,7 @@ count) and:
 | `held` | A torrent that is held may have the episodes and could not be read |
 | `account` | No account takes what was found |
 | `source` | No source can be asked. Without `until` there is none for it, and one that is added while the server runs starts it again |
-| `release` | It was searched often enough and nothing was found. A new episode, an edit of the show or a source that is added while the server runs starts it again |
+| `release` | It was searched often enough and nothing was found. A search that went without a source and found nothing is repeated once. A new episode, an edit of the show or a source that is added while the server runs starts it again |
 | `sends` | Ten jobs in a row ended without a copy, also those that added nothing. It goes on at `until`, or once there is a new episode, a copy or an edit of the show |
 | `pin` | Pins choose the releases of the episodes that are missing |
 | `no-search` | It cannot be searched as a season: specials, or a show that goes by date |

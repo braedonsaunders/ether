@@ -40,7 +40,9 @@ type SourceAnswers struct {
 	noted            bool
 	answered, failed int
 	held             bool
-	until            time.Time // the first time a held one can be asked
+	until            time.Time // the first known time one that is missing can be asked
+	near             bool      // one that is missing only waits for its turn, and that is near
+	missing          []IndexerSource
 	kinds            []string
 }
 
@@ -54,8 +56,8 @@ func WithSourceAnswers(ctx context.Context) (context.Context, *SourceAnswers) {
 }
 
 // NoteSourceAnswer records one source's part, with the kinds of its refusal
-// (KeepCoverage). until is when one that was held can be asked, zero when that
-// is not known.
+// (KeepCoverage). until is when it can be asked for what is missing of its answer, zero
+// when nothing is or when that is not known.
 func NoteSourceAnswer(ctx context.Context, how SourceAnswer, until time.Time, kinds ...string) {
 	a, _ := ctx.Value(sourceAnswersKey{}).(*SourceAnswers)
 	if a == nil {
@@ -71,11 +73,44 @@ func NoteSourceAnswer(ctx context.Context, how SourceAnswer, until time.Time, ki
 		a.failed++
 	case SourceHeld:
 		a.held = true
-		if !until.IsZero() && (a.until.IsZero() || until.Before(a.until)) {
-			a.until = until
-		}
 	}
+	a.until = earlier(a.until, until)
 	a.kinds = append(a.kinds, kinds...)
+}
+
+// NoteSourceNear records that a source is missing only because Ether keeps its pace,
+// and that its turn is near.
+func NoteSourceNear(ctx context.Context) {
+	if a, _ := ctx.Value(sourceAnswersKey{}).(*SourceAnswers); a != nil {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		a.near = true
+	}
+}
+
+// NoteSourceMissing records that s is missing, or a part of its answer.
+func NoteSourceMissing(ctx context.Context, s IndexerSource) {
+	if a, _ := ctx.Value(sourceAnswersKey{}).(*SourceAnswers); a != nil {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		a.missing = append(a.missing, s)
+	}
+}
+
+// MissingFor reports whether one that is missing may be asked under p: a search made for
+// several asks more than one of them may use. Where nobody is named it can be anyone.
+func (a *SourceAnswers) MissingFor(p *SourcePolicy) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return len(a.missing) == 0 || slices.ContainsFunc(a.missing, p.MayAsk)
+}
+
+// earlier is the first of two times, of which zero is none.
+func earlier(a, b time.Time) time.Time {
+	if a.IsZero() || !b.IsZero() && b.Before(a) {
+		return b
+	}
+	return a
 }
 
 // NoteSourceAnswers adds to ctx's record what from has: of a request that
@@ -86,16 +121,14 @@ func NoteSourceAnswers(ctx context.Context, from *SourceAnswers) {
 		return
 	}
 	from.mu.Lock()
-	noted, answered, failed, held, until, kinds := from.noted, from.answered, from.failed, from.held, from.until, slices.Clone(from.kinds)
+	noted, answered, failed, held, until, near, kinds, missing := from.noted, from.answered, from.failed, from.held, from.until, from.near, slices.Clone(from.kinds), slices.Clone(from.missing)
 	from.mu.Unlock()
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	a.noted, a.held = a.noted || noted, a.held || held
+	a.noted, a.held, a.near = a.noted || noted, a.held || held, a.near || near
 	a.answered, a.failed = a.answered+answered, a.failed+failed
-	if !until.IsZero() && (a.until.IsZero() || until.Before(a.until)) {
-		a.until = until
-	}
-	a.kinds = append(a.kinds, kinds...)
+	a.until = earlier(a.until, until)
+	a.kinds, a.missing = append(a.kinds, kinds...), append(a.missing, missing...)
 }
 
 // Noted reports whether any source's part was recorded.
@@ -110,6 +143,14 @@ func (a *SourceAnswers) Answered() bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return a.answered > 0
+}
+
+// Again is the first known time one of the sources that are missing can be asked, whatever
+// else is missing, and zero if none is known. near is NoteSourceNear's.
+func (a *SourceAnswers) Again() (at time.Time, near bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.until, a.near
 }
 
 // Refusals are the kinds of the refusals (KeepCoverage), sorted.

@@ -35,6 +35,7 @@ type household struct {
 	files func(release string, e core.ListedEpisode) bool
 	adds  bool
 	known bool
+	lacks bool          // a source is missing from every search
 	feeds func() *Feeds // of every term
 
 	searches []string // the seasons, as "1/2"
@@ -86,7 +87,11 @@ func (h *household) term() {
 				}
 				r.Eligible, r.Steps = append(r.Eligible, rel), append(r.Steps, n)
 			}
-			out = append(out, core.KeepSeasonReview{KeepReview: r})
+			review := core.KeepSeasonReview{KeepReview: r}
+			if review.IndexerRows = len(r.Eligible); h.lacks {
+				review.Err = core.ErrSourceUnavailable
+			}
+			out = append(out, review)
 		}
 		return out, nil
 	}
@@ -761,6 +766,47 @@ func TestSeasonsNewSource(t *testing.T) {
 			h.work()
 			if len(h.searches) != n+1 || h.missing() != 0 {
 				t.Errorf("%d more searches, %d missing, waits for %q", len(h.searches)-n, h.missing(), h.waits(1, 1))
+			}
+		})
+	}
+}
+
+// A search that found nothing for an episode while a source was missing is repeated once,
+// and what the others have is taken at once.
+func TestSeasonsWithASourceMissing(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		back  int // the day from which the source answers, 0 for never
+		found bool
+	}{{"always", 0, false}, {"until the next search", 1, false}, {"the others have it", 0, true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHousehold(t)
+			found := h.offers
+			if h.lacks = true; !tc.found {
+				h.offers = func(core.ListedEpisode) string { return "" }
+			}
+			k := h.keep(1, 3)
+			switch h.work(); {
+			case tc.found:
+				h.want("at once", 1, []string{"p1.1"}, 1, 0)
+				return
+			case tc.back != 0:
+				h.days(tc.back, k)
+				h.offers, h.lacks = found, false
+				h.days(3, k)
+				if h.missing() != 0 {
+					t.Errorf("%d missing after the next search", h.missing())
+				}
+				return
+			}
+			h.days(90, k)
+			n := len(h.searches)
+			t.Logf("%d searches", n)
+			if n != 2*maxSeasonSearches || h.waits(1, 1) != SeasonWaitsRelease {
+				t.Errorf("%d searches, waits for %q", n, h.waits(1, 1))
+			}
+			if h.days(30, k); len(h.searches) != n {
+				t.Errorf("%d more searches", len(h.searches)-n)
 			}
 		})
 	}

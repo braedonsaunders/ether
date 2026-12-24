@@ -243,7 +243,7 @@ const askedNZBs = 10
 
 // asked is the search a person asked for. What it finds is written down before
 // anything is done with it. An upgrade writes down what is better than its copy, and
-// goes on with that at once: nobody waits for the sources that did not answer.
+// goes on with that. With a look more to come (gaps.go) nothing is written down.
 func (p *pass) asked(j keep.Job) searcher {
 	return func(ctx context.Context, t *core.Title, profile string) ([]core.Release, error) {
 		var out core.KeepReview
@@ -262,9 +262,6 @@ func (p *pass) asked(j keep.Job) searcher {
 		}
 		if v != core.KeepReviewComplete && v != core.KeepReviewPartial {
 			return out.Eligible, err
-		}
-		if p.up != nil {
-			err = nil // of the sources that did not answer
 		}
 		var found []keep.Pick
 		torrents, nzbs := 0, 0
@@ -294,6 +291,12 @@ func (p *pass) asked(j keep.Job) searcher {
 				f.Target = string(b)
 			}
 			found = append(found, f)
+		}
+		if len(found) == 0 && looksMore(j, err, p.now) || holdsOff(j, err, p.now) {
+			return out.Eligible, err
+		}
+		if missed(err) {
+			err = core.ErrSourceUnavailable // the job goes by the answer now, and asks nobody again
 		}
 		if nerr := p.Store.NoteAnswer(ctx, j, found); nerr != nil {
 			return nil, nerr

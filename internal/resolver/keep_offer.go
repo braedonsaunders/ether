@@ -38,7 +38,7 @@ func (s *Service) OfferedForKeep(ctx context.Context, t *core.Title, profile str
 	rows, err := s.rankForKeep(ctx, t, profile, nil, normalizedRows, said, func(_ context.Context, search core.SearchRequest) ([]core.Release, func() error) {
 		return normalizedRows(search, []core.Release{rel}), func() error { return nil }
 	})
-	if pinned && err == core.ErrSourceUnavailable && !core.SearchCoverageFrom(ctx).MissingEvidence() {
+	if pinned && err == core.ErrKeepUnranked && !core.SearchCoverageFrom(ctx).MissingEvidence() {
 		return nil, nil // the pinned one is this release, and does not fit
 	}
 	return rows, err
@@ -150,7 +150,7 @@ func (s *Service) rankFed(ctx context.Context, e core.KeepSeasonEpisode, rows []
 	defer stop()
 	ctx, coverage := core.WithSearchCoverage(core.WithHomeSince(ctx, e.HomeSince))
 	ranked, err := s.rankSeasonRows(ctx, t, e.Profile, review, nil, brought, func() ([]core.Release, error) { return rows, nil })
-	if review.Strict && err == core.ErrSourceUnavailable && !coverage.MissingEvidence() {
+	if review.Strict && err == core.ErrKeepUnranked && !coverage.MissingEvidence() {
 		return nil, nil // the pinned one is among them, and does not fit
 	}
 	// The pin can be another by now.

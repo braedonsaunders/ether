@@ -260,7 +260,7 @@ func transientFailure(err error) bool {
 	return errors.As(err, &ne)
 }
 
-var errSearchCeiling = fmt.Errorf("indexer search ceiling exceeded: %w", context.DeadlineExceeded)
+var errSearchCeiling = core.ErrSearchCeiling
 
 // callerLeft distinguishes the caller's cancellation from an indexer search
 // deadline, including a deadline imposed by the manager on detached work.

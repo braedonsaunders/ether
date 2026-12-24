@@ -180,6 +180,7 @@ type seasonEpisode struct {
 	// ranked and choices are its list as it is stored, empty without one.
 	ranked, choices string
 	reached         bool // the search was ranked for it, be it with nothing found
+	lacked          bool // nothing was found for it, and a source was missing
 }
 
 // SeasonCandidates reads the episode's list from its season's last search. It
@@ -313,6 +314,7 @@ func (s Service) runSeason(ctx context.Context, season seasonKey, id string, epi
 	if failed == nil {
 		for i, r := range found {
 			episodes[i].reached = r.Ranked
+			episodes[i].lacked = len(r.Eligible) == 0 && errors.Is(r.Err, core.ErrSourceUnavailable)
 		}
 		if auto != nil && end.unasked() {
 			// It says nothing of what there is, so the last lists stay.

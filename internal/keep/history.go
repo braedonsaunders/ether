@@ -121,13 +121,14 @@ const NoneBetter = "none-better"
 
 // HistoryDetail is the detail column.
 type HistoryDetail struct {
-	Found    int    `json:"found,omitempty"`    // releases the search returned
-	Why      string `json:"why,omitempty"`      // why this release
-	Coverage string `json:"coverage,omitempty"` // core.KeepCoverage kinds, as a job records them
-	Reason   string `json:"reason,omitempty"`   // why it is kept (Reason.Reason), or was tied (BoundBy)
-	Was      string `json:"was,omitempty"`      // the episode a renumbered title was kept for (Story.id), when
-	Now      string `json:"now,omitempty"`      // a person has this one looked for in its place
-	Season   int    `json:"season,omitempty"`   // of a show's event that is about one
+	Found    int    `json:"found,omitempty"`         // releases the search returned
+	Why      string `json:"why,omitempty"`           // why this release
+	Coverage string `json:"coverage,omitempty"`      // core.KeepCoverage kinds, as a job records them
+	Reason   string `json:"reason,omitempty"`        // why it is kept (Reason.Reason), or was tied (BoundBy)
+	Was      string `json:"was,omitempty"`           // the episode a renumbered title was kept for (Story.id), when
+	Now      string `json:"now,omitempty"`           // a person has this one looked for in its place
+	Season   int    `json:"season,omitempty"`        // of a show's event that is about one
+	Missing  bool   `json:"sourceMissing,omitempty"` // the search went without a source that did not answer
 }
 
 // HistoryEvent is one event. A writer sets what it knows; record cleans
@@ -168,8 +169,10 @@ type HistorySearch struct {
 	Name  string // the chosen release; empty for none
 	Size  int64
 	Why   string
-	// Coverage is what the search could not ask, as a job records it.
+	// Coverage is what the search could not ask, as a job records it. Missing: a source
+	// did not answer.
 	Coverage string
+	Missing  bool
 	// Ended is why an upgrade got none of those it found; its job does not say it
 	// (Job.EndUpgrade).
 	Ended string
@@ -335,7 +338,7 @@ func (s *Store) repeatSearch(ctx context.Context, at time.Time, e HistoryEvent) 
 	}
 	var d HistoryDetail
 	if kind != e.Event || result != e.Result || name != e.Name || hidden != 0 || size != e.Size ||
-		json.Unmarshal([]byte(detail), &d) != nil || d.Why != e.Detail.Why || d.Coverage != e.Detail.Coverage {
+		json.Unmarshal([]byte(detail), &d) != nil || d.Why != e.Detail.Why || d.Coverage != e.Detail.Coverage || d.Missing != e.Detail.Missing {
 		return false, nil
 	}
 	now, err := json.Marshal(e.Detail)
@@ -513,7 +516,7 @@ func (d Dispatch) event(kind string) HistoryEvent {
 
 func (h HistorySearch) event(title core.RatingKey, keep int64, result string) HistoryEvent {
 	return HistoryEvent{Title: title, Keep: keep, Event: EventSearched, Result: result, Name: h.Name, Size: h.Size,
-		Detail: HistoryDetail{Found: h.Found, Why: h.Why, Coverage: h.Coverage}}
+		Detail: HistoryDetail{Found: h.Found, Why: h.Why, Coverage: h.Coverage, Missing: h.Missing}}
 }
 
 // recordEnded tells how dispatch d ended: outcome is what the job's attempt

@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"fmt"
 	"sync/atomic"
 	"time"
 )
@@ -55,6 +56,11 @@ func CarrySearchCoverage(dst, src context.Context) context.Context {
 	}
 	return dst
 }
+
+// ErrSearchCeiling is the cause of a deadline that ends a search because the indexers have
+// had their time. An indexer that has not answered by then has failed. With any other
+// cause the caller has left, which says nothing of it.
+var ErrSearchCeiling = fmt.Errorf("indexer search ceiling exceeded: %w", context.DeadlineExceeded)
 
 // NoteSearchIncomplete marks ctx's search as missing an indexer's answer.
 func NoteSearchIncomplete(ctx context.Context) {

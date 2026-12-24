@@ -413,7 +413,8 @@ func (s *Store) withoutCopy(ctx context.Context, kept []seasonEpisode) ([]season
 // One with an answer counts for those it was ranked for, a person's too. One in
 // the background counts only for those that were due: it is a try for each that it
 // was not ranked for or had no answer for, and when it could ask nobody, nothing
-// for anyone.
+// for anyone. With nothing found and a source missing it is a try too, unless there was
+// one before: such a search is repeated once.
 func (s *Store) countSeason(ctx context.Context, season seasonKey, end seasonEnd, same []seasonEpisode, at time.Time) (map[core.RatingKey]SeasonWait, error) {
 	out := map[core.RatingKey]SeasonWait{}
 	if end.auto != nil && end.unasked() {
@@ -430,7 +431,8 @@ func (s *Store) countSeason(ctx context.Context, season seasonKey, end seasonEnd
 	}
 	for _, e := range same {
 		if e.reached && end.answered() && (end.auto == nil || end.auto.due(e)) {
-			out[e.keep.TitleKey] = waits[e.keep.TitleKey].after(true, at)
+			w := waits[e.keep.TitleKey].settled()
+			out[e.keep.TitleKey] = w.after(!e.lacked || w.Tries > 0, at)
 		}
 	}
 	return out, nil

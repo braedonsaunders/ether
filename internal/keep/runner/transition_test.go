@@ -2,6 +2,7 @@ package runner
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -540,6 +541,222 @@ func TestNoReleaseOfAList(t *testing.T) {
 	if off := run(listed, AddsOff, true, at); off.WaitUntil.Sub(at) != 6*time.Hour {
 		t.Errorf("adds off: %+v", off)
 	}
+}
+
+// A title that found nothing to go on with looks once more when a source can be asked that
+// its search went without, if that is before its own time. The next wait is its own.
+func TestLooksAgain(t *testing.T) {
+	const h = time.Hour
+	now := time.Unix(1_900_000_000, 0)
+	run := func(j keep.Job, r Result, at time.Time) keep.Job {
+		t.Helper()
+		j.Status, j.OwnerNode, j.LeaseUntil = keep.JobRunning, "n", at.Add(time.Minute)
+		next, ok := transition(j, event{action: finish, node: "n", now: at, current: true, result: r})
+		if !ok {
+			t.Fatal("not taken")
+		}
+		return next
+	}
+	due := func(j keep.Job) time.Time { return later(j.RetryAt, j.WaitUntil) }
+	add, record := keep.Job{Kind: keep.JobAdd}, `{"v":1,"source":"s","release":"r"}`
+	upgrade := keep.Job{Kind: keep.JobUpgrade, CreatedAt: now}
+	cooldown := &core.SourceCooldownError{Until: now.Add(5 * h), Cause: core.ErrDownloadLimit}
+	for _, tc := range []struct {
+		name   string
+		job    keep.Job
+		result Result
+		source time.Duration
+		again  bool
+	}{
+		{"no release", add, Result{Verdict: NoRelease}, h, true},
+		{"no release, the source is later", add, Result{Verdict: NoRelease}, 7 * h, false},
+		{"all of it spent", add, Result{Verdict: Exhausted}, 20 * h, true},
+		{"adds are off", add, Result{Verdict: AddsOff}, h, true},
+		{"held", add, Result{Verdict: Unverified, SelectionStop: keep.StopHeld, StopUntil: now.Add(5 * h)}, h, true},
+		{"held until a change", add, Result{Verdict: Unverified}, h, false},
+		{"no room", add, Result{Err: cooldown, WaitAccountFP: "a", WaitProviderID: "p", ResumeRelease: record}, h, true},
+		{"no room, for less", add, Result{Err: cooldown, WaitAccountFP: "a", WaitProviderID: "p"}, 6 * h, false},
+		{"not out yet", add, Result{Verdict: Unreleased}, h, true},
+		{"its adds are spent", keep.Job{Kind: keep.JobAdd, Adds: keep.MaxAdds}, Result{Verdict: Exhausted}, h, false},
+		{"a download", add, Result{Verdict: Downloading}, time.Second, false},
+		{"a pick", keep.Job{Kind: keep.JobRetry, Reason: keep.ReasonPicked, ResumeRelease: record}, Result{Verdict: AddsOff}, h, false},
+		{"nothing better", upgrade, Result{Verdict: NoRelease}, 20 * h, true},
+		{"nothing better, too late", upgrade, Result{Verdict: NoRelease}, 25 * h, false},
+	} {
+		whole := run(tc.job, tc.result, now)
+		tc.result.Source = now.Add(tc.source)
+		j := run(tc.job, tc.result, now)
+		if j.LooksAgain() != tc.again || tc.again && (!due(j).Equal(now.Add(tc.source)) || j.Status != keep.JobParked) || !tc.again && !due(j).Equal(due(whole)) {
+			t.Errorf("%s: again %v at %v, else %v, %+v", tc.name, tc.again, due(j).Sub(now), due(whole).Sub(now), j)
+		}
+		if !tc.again {
+			continue
+		}
+		if tc.job.Kind != keep.JobUpgrade && (j.Outcome != whole.Outcome || j.Reason != whole.Reason || j.SelectionStop != whole.SelectionStop || j.WaitAccountFP != whole.WaitAccountFP) {
+			t.Errorf("%s: %+v, after a whole search %+v", tc.name, j, whole)
+		}
+		at := due(j)
+		tc.result.Source = at.Add(time.Minute)
+		if next := run(j, tc.result, at); keep.AgainAt(next.ResumeRelease).After(at) || next.Status == keep.JobParked && due(next).Equal(tc.result.Source) || tc.job.Kind == keep.JobUpgrade && next.Status != keep.JobFailed {
+			t.Errorf("%s: a second look, %+v", tc.name, next)
+		}
+	}
+}
+
+// The look belongs to a round: it is remembered while the job goes on, which does not wait
+// for it any more, with nothing else of its record changed, and forgotten with the next wait.
+func TestLookedAgainEndsWithTheRound(t *testing.T) {
+	now := time.Unix(1_900_000_000, 0)
+	cooldown := &core.SourceCooldownError{Until: now.Add(time.Hour), Cause: core.ErrDownloadLimit}
+	for _, tc := range []struct {
+		name   string
+		result Result
+		stays  bool
+	}{
+		{"refused, and on to the next", Result{Verdict: Refused, Found: "r"}, true},
+		{"a download", Result{Verdict: Downloading}, true},
+		{"it goes on where it stopped", Result{ResumeRelease: `{"v":1,"offset":2}`}, true},
+		{"a failure", Result{Err: core.ErrSourceUnavailable}, true},
+		{"no release", Result{Verdict: NoRelease}, false},
+		{"all of it spent", Result{Verdict: Exhausted}, false},
+		{"adds are off", Result{Verdict: AddsOff}, true}, // it can be woken before its time
+		{"adds are off, with a choice", Result{Verdict: AwaitingAdd, ResumeRelease: `{"v":1}`}, false},
+		{"held", Result{Verdict: Unverified, SelectionStop: keep.StopHeld, StopUntil: now.Add(time.Hour)}, false},
+		{"no room", Result{Err: cooldown, WaitAccountFP: "a", WaitProviderID: "p"}, true},
+		{"not out yet", Result{Verdict: Unreleased}, false},
+	} {
+		j := keep.Job{Kind: keep.JobAdd, Status: keep.JobRunning, OwnerNode: "n", LeaseUntil: now.Add(time.Minute), ResumeRelease: keep.WithAgainAt(`{"v":1,"release":"r"}`, now)}
+		without := j
+		without.ResumeRelease = `{"v":1,"release":"r"}`
+		e := event{action: finish, node: "n", now: now, current: true, result: tc.result}
+		got, _ := transition(j, e)
+		plain, _ := transition(without, e)
+		if keep.AgainAt(got.ResumeRelease).IsZero() == tc.stays || got.LooksAgain() || !sameRecord(keep.WithAgainAt(got.ResumeRelease, time.Time{}), plain.ResumeRelease) {
+			t.Errorf("%s: %s, without the look %s", tc.name, got.ResumeRelease, plain.ResumeRelease)
+		}
+	}
+}
+
+// A source that asks for a new pause at every look is waited for once in a round: the next
+// search is at the title's own time, whatever wakes the job before that. A person who
+// presses begins a new round.
+func TestOneLookInARound(t *testing.T) {
+	const h = time.Hour
+	start := time.Unix(1_900_000_000, 0)
+	room := func(at time.Time) Result {
+		return Result{Err: &core.SourceCooldownError{Until: at.Add(5 * h), Cause: core.ErrDownloadLimit}, WaitAccountFP: "a", WaitProviderID: "p"}
+	}
+	verdict := func(v Verdict) func(time.Time) Result { return func(time.Time) Result { return Result{Verdict: v} } }
+	for _, tc := range []struct {
+		name  string
+		ends  func(time.Time) Result
+		woken bool // by a restart or an account
+	}{
+		{"no release", verdict(NoRelease), false},
+		{"all of it spent", verdict(Exhausted), false},
+		{"not out yet", verdict(Unreleased), false},
+		{"nothing to add", verdict(AwaitingAdd), false},
+		{"adds are off", verdict(AddsOff), true},
+		{"no room", room, true},
+	} {
+		for _, trouble := range []bool{false, true} { // an account that cannot be read, in between
+			j, at := keep.Job{Kind: keep.JobAdd}, start
+			step := func(r Result, away time.Duration) {
+				if away != 0 {
+					r.Source = at.Add(away) // it asks for another pause
+				}
+				j.Status, j.OwnerNode, j.LeaseUntil = keep.JobRunning, "n", at.Add(time.Minute)
+				j, _ = transition(j, event{action: finish, node: "n", now: at, current: true, result: r, jitter: 0.5})
+			}
+			looks := func(want bool, when string) {
+				t.Helper()
+				if j.LooksAgain() != want || j.Status != keep.JobParked {
+					t.Fatalf("%s, trouble %v, %s: looks again %v, %+v", tc.name, trouble, when, !want, j)
+				}
+			}
+			unread := func() {
+				for range 3 {
+					if !trouble {
+						return
+					}
+					step(Result{Verdict: AccountUnreadable, Err: core.ErrSourceUnavailable}, time.Minute)
+					looks(false, "an account that cannot be read")
+					at = j.WaitUntil
+				}
+			}
+			for round := range 3 {
+				unread() // that neither has the look nor uses it
+				step(tc.ends(at), 2*time.Minute)
+				if tc.woken && round > 0 { // the round goes on until the title has another end
+					looks(false, "still the same round")
+				} else {
+					looks(true, "the search")
+					if d := j.WaitUntil.Sub(at); d < 2*time.Minute || d > 3*time.Minute {
+						t.Fatalf("%s: the look is after %v", tc.name, d)
+					}
+				}
+				at = j.WaitUntil
+				unread()
+				step(tc.ends(at), 2*time.Minute)
+				looks(false, "the look")
+				// A try of what the feeds bring comes to nothing.
+				was, offer := j, map[string]any{"was": j.ResumeRelease, "wait": j.WaitUntil.UnixMilli(), "outcome": j.Outcome,
+					"picks": []map[string]any{{"v": 1, "source": "f", "release": "r", "content": "0000000000000000000000000000000000000001"}}}
+				b, _ := json.Marshal(map[string]any{"fed": offer})
+				if j.ResumeRelease = string(b); !tc.woken {
+					step(Result{Verdict: NoRelease}, 0)
+					if j.WaitUntil.UnixMilli() != was.WaitUntil.UnixMilli() || keep.AgainAt(j.ResumeRelease) != keep.AgainAt(was.ResumeRelease) {
+						t.Fatalf("%s: after a try %+v, before %+v", tc.name, j, was)
+					}
+				}
+				j = was
+				for range 3 * map[bool]int{true: 1}[tc.woken] {
+					at, j.WaitUntil, j.RetryAt = at.Add(10*time.Minute), time.Time{}, time.Time{}
+					step(tc.ends(at), 2*time.Minute)
+					looks(false, "woken")
+				}
+				if at = later(j.RetryAt, j.WaitUntil); at.Sub(start) < 5*h {
+					t.Fatalf("%s: its own time is after %v", tc.name, at.Sub(start))
+				}
+			}
+			if tc.name == "no release" { // as keep.hurrySQL does it
+				step(tc.ends(at), 2*time.Minute)
+				at, j.WaitUntil, j.WaitingSince = at.Add(time.Minute), time.Time{}, time.Time{}
+				step(tc.ends(at), 30*time.Minute)
+				looks(true, "pressed before the look")
+				at = j.WaitUntil
+				step(tc.ends(at), 2*time.Minute)
+				looks(false, "the look after that")
+				at, j.WaitUntil, j.WaitingSince = at.Add(time.Minute), time.Time{}, time.Time{}
+				step(tc.ends(at), 2*time.Minute)
+				looks(true, "pressed after the look")
+			}
+		}
+	}
+}
+
+// A search that holds off waits for the turn of the source, once, and what else can go
+// wrong with it does not count as that.
+func TestHoldsOffOnce(t *testing.T) {
+	now := time.Unix(1_900_000_000, 0)
+	turn := &core.KeepGapError{Until: now.Add(30 * time.Second), Near: true, Err: core.ErrSourceUnavailable}
+	for _, holds := range []bool{true, false} {
+		j := keep.Job{Kind: keep.JobAdd, Status: keep.JobRunning, OwnerNode: "n", LeaseUntil: now.Add(time.Minute)}
+		r := Result{Source: turn.Until, Holds: holds, Err: core.ErrSourceUnavailable}
+		if holds {
+			r.Err = turn
+		}
+		next, _ := transition(j, event{action: finish, node: "n", now: now, current: true, result: r, jitter: 0.5})
+		if d := next.WaitUntil.Sub(now); next.LooksAgain() != holds || next.Outcome != keep.JobWaiting || holds && (d < 30*time.Second || d > 32*time.Second) {
+			t.Errorf("holds off %v: %+v", holds, next)
+		}
+	}
+}
+
+func sameRecord(a, b string) bool {
+	var x, y map[string]any
+	_, _ = json.Unmarshal([]byte(a), &x), json.Unmarshal([]byte(b), &y)
+	return len(x) == len(y) && (len(x) == 0 || reflect.DeepEqual(x, y))
 }
 
 // A job that tries what the feeds brought goes on with that only for a copy, for an

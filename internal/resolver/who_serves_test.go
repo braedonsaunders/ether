@@ -33,6 +33,7 @@ type sourceHouse struct {
 	// titles are what each indexer lists: a release name by indexer id. One that lists
 	// what another lists has that one's id in sameAs.
 	titles, sameAs map[string]string
+	down           string // an indexer that fails
 }
 
 type houseTransport func(*http.Request) (*http.Response, error)
@@ -98,6 +99,9 @@ func newSourceHouse(t *testing.T, change func(*config.Config)) *sourceHouse {
 				body = houseCaps
 			} else {
 				h.note(id)
+				if h.down == id {
+					return &http.Response{StatusCode: 500, Header: http.Header{}, Request: r, Body: http.NoBody}, nil
+				}
 				h.mu.Lock()
 				like := cmp.Or(h.sameAs[id], id)
 				name := h.titles[like]
@@ -703,6 +707,40 @@ func TestKeepNobodyServes(t *testing.T) {
 		}
 		if h.KeepNobodyServes("a profile that is gone") {
 			t.Errorf("%s: an unknown profile is nobody's fault", tc.name)
+		}
+	}
+}
+
+// A season's search asks for all of its episodes together. One of its sources that fails is
+// missing for those that may have releases from it, and for no other.
+func TestSeasonWithoutASourceThatIsNotAllowed(t *testing.T) {
+	for _, down := range []string{"", "tor", "vip"} {
+		h := newSourceHouse(t, func(c *config.Config) {
+			c.Keep.Enabled = true
+			other := c.Quality.Profiles[0]
+			other.Name = "nobody's"
+			c.Quality.Profiles = append(slices.Clone(c.Quality.Profiles), other)
+		})
+		h.down = down
+		h.profile(func(p *core.QualityProfile) {
+			switch p.Name {
+			case "1080p":
+				p.Sources = sources("", "tor")
+			case "4K":
+				p.Sources = sources("", "tor", "vip")
+			case "nobody's":
+				p.Sources = sources("", "gone")
+			}
+		})
+		out, err := h.ReviewSeasonForKeep(t.Context(), []core.KeepSeasonEpisode{{Title: lanternEpisode(2, 1), Profile: "1080p"},
+			{Title: lanternEpisode(2, 2), Profile: "4K"}, {Title: lanternEpisode(2, 3), Profile: "nobody's"}})
+		if err != nil || len(out) != 3 || h.whom() != "tor vip" {
+			t.Fatal(out, err)
+		}
+		for i, missing := range []bool{down == "tor", down != "", false} {
+			if !out[i].Ranked || errors.Is(out[i].Err, core.ErrSourceUnavailable) != missing {
+				t.Errorf("%q fails, episode %d: %v", down, i+1, out[i].Err)
+			}
 		}
 	}
 }

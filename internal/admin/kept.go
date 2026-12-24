@@ -534,8 +534,15 @@ func (h *Handler) keptHistory(ctx context.Context, p keep.Principal, key core.Ra
 		}
 		if e.Event == keep.EventSearched {
 			m["found"] = e.Detail.Found
+			if e.Detail.Missing {
+				m["sourceMissing"] = true
+			}
 			if out["search"] == nil {
-				out["search"] = map[string]any{"at": m["at"], "found": e.Detail.Found, "result": e.Result}
+				search := map[string]any{"at": m["at"], "found": e.Detail.Found, "result": e.Result}
+				if e.Detail.Missing {
+					search["sourceMissing"] = true
+				}
+				out["search"] = search
 			}
 		}
 		if e.Event == keep.EventSeasonSearched || e.Event == keep.EventSeasonLead {
@@ -753,8 +760,10 @@ func keptRow(row keep.TitleRow, details bool, accounts map[string][2]string) map
 	}
 	// A timed wait has a next run. A title stopped at the file selection of
 	// its add goes on when the add ends at the latest. Any other passive
-	// wait and "no release found" have no time.
-	if j != nil && j.Status == keep.JobParked && j.Park == "" && j.Outcome != keep.JobNoRelease && j.Outcome != keep.JobAddsOff {
+	// wait and "no release found" have no time, unless a source was missing and the
+	// title is looked at once more for that.
+	again := j != nil && j.LooksAgain()
+	if j != nil && j.Status == keep.JobParked && j.Park == "" && (again || j.Outcome != keep.JobNoRelease && j.Outcome != keep.JobAddsOff) {
 		due := j.WaitUntil
 		if j.RetryAt.After(due) {
 			due = j.RetryAt
@@ -832,6 +841,9 @@ func keptRow(row keep.TitleRow, details bool, accounts map[string][2]string) map
 			if v != "" {
 				job[name] = v
 			}
+		}
+		if again {
+			job["sourceMissing"] = true
 		}
 		keptTime(job, "waitingSince", j.WaitingSince)
 		keptTime(job, "updatedAt", j.UpdatedAt)

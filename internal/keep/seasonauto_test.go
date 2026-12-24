@@ -226,7 +226,7 @@ func TestSeasonAutoOutcomes(t *testing.T) {
 		missed   bool // it was not ranked
 	}{
 		{"nothing found", func(f *autoFixture) { f.review = nothing }, SeasonAnswered, nil, 1, SeasonDone, false},
-		{"nothing found, another source down", func(f *autoFixture) { f.review = silent }, SeasonAnswered, nil, 1, SeasonFailed, false},
+		{"nothing found, another source down", func(f *autoFixture) { f.review = silent }, SeasonAnswered, nil, 0, SeasonFailed, false},
 		{"no answer", func(f *autoFixture) { f.review, f.part = silent, core.SourceFailed }, SeasonUnanswered, nil, 0, SeasonFailed, false},
 		{"broken", func(f *autoFixture) {
 			f.part = core.SourceFailed

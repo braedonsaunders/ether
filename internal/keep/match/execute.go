@@ -47,7 +47,7 @@ func (p *pass) execute(ctx, long context.Context, j keep.Job, t *core.Title, pro
 	if err != nil {
 		return runner.Result{Err: err}
 	}
-	w := walk{stopped: stopped, open: open, rooms: rooms, released: t.Released, profile: profile, learned: map[int]time.Time{}, left: d.unread, unread: d.unread != nil}
+	w := walk{stopped: stopped, open: open, rooms: rooms, released: t.Released, profile: profile, put: d.put, learned: map[int]time.Time{}, left: d.unread, unread: d.unread != nil}
 	for {
 		r, on := p.try(ctx, long, j, t, d, &w, now)
 		if !on && r.Verdict == runner.AddsOff && w.off == nil && p.nzbs() {
@@ -103,6 +103,7 @@ type walk struct {
 	unread   bool              // an account the title waits for cannot be read: only NZBs are left
 	nzbs     time.Time         // until when no NZB at all is tried
 	released time.Time         // the title
+	put      string            // decision.put: it can go to an account, but nothing was found with it
 }
 
 // try takes the first candidate the job may still send to the accounts.
@@ -191,6 +192,9 @@ func (p *pass) try(ctx, long context.Context, j keep.Job, t *core.Title, d decis
 		r.Verdict, r.ResumeRelease = runner.NoRelease, ""
 		if eligible || j.AddsSpent() {
 			r.Verdict = runner.Exhausted
+		}
+		if r.Search != nil { // it chose nothing
+			r.Search = &keep.HistorySearch{Found: r.Search.Found, Coverage: r.Search.Coverage, Missing: r.Search.Missing}
 		}
 		return r, false
 	}
@@ -484,7 +488,11 @@ func (p *pass) try(ctx, long context.Context, j keep.Job, t *core.Title, d decis
 		return unread(left), false
 	}
 	if barred && j.Reason != keep.ReasonPicked {
-		pass(free.Add(rand.N(5*time.Minute)), &keep.ExcludedError{Until: free})
+		if until := free.Add(rand.N(5 * time.Minute)); w.put != "" && rel.TorrentInfoHash() == w.put {
+			w.learned[i] = until // the title does not wait for the one that it has lost there
+		} else {
+			pass(until, &keep.ExcludedError{Until: free})
+		}
 		return r, true
 	}
 	if refused {

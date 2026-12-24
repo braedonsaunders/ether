@@ -604,7 +604,7 @@ func (m *Manager) SearchWith(ctx context.Context, req core.SearchRequest, arrive
 			defer wg.Done()
 			ctx, part := ctx, func(error) {}
 			if keepFlight(ctx) {
-				ctx, part = withSourcePart(ctx)
+				ctx, part = withSourcePart(ctx, sourceOf(cfg, id))
 			}
 			defer func() { part(slots[i].err) }()
 			select {

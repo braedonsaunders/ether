@@ -80,7 +80,8 @@ type seasonRank func(context.Context, *core.Title, string, *core.KeepReview) ([]
 // function that ranks its rows. The search has keepSearchTime; ranking has
 // the caller's time, so a slow source does not cost the last episodes theirs. One
 // answer serves episodes of several profiles, so it asks all that one of these may
-// use, and each episode takes what its own may.
+// use, and each episode takes what its own may. One that its own may not is not missing
+// for it.
 func (s *Service) seasonForKeep(ctx context.Context, t *core.Title, profiles []string, use func(context.Context, seasonRank)) error {
 	if core.ExplicitPlay(ctx) {
 		return core.ErrNotFound
@@ -94,6 +95,7 @@ func (s *Service) seasonForKeep(ctx context.Context, t *core.Title, profiles []s
 	ctx, gather, _ := core.WithSearchGather(ctx)
 	ctx, _ = core.WithPrivateHashes(ctx)
 	var rows []core.Release
+	var answers *core.SourceAnswers
 	var incomplete error
 	asked := false
 	// The sources are asked once, by the first episode whose own release has
@@ -104,17 +106,12 @@ func (s *Service) seasonForKeep(ctx context.Context, t *core.Title, profiles []s
 		}
 		asked = true
 		search, coverage := core.WithSearchCoverage(ctx)
-		search, stop := context.WithTimeout(search, keepSearchTime)
-		defer stop()
 		if s.indexer != nil {
 			req := seasonRequest(t)
 			req.Sources = s.keepSourcesOf(profiles)
-			rows, incomplete = s.askForKeep(search, req)
+			rows, answers, incomplete = s.askInTime(search, req)
 		}
-		if search.Err() != nil {
-			incomplete = errors.Join(incomplete, core.ErrSourceUnavailable)
-		}
-		incomplete = s.keepVerdict(coverage, gather, incomplete)
+		incomplete = s.keepVerdict(coverage, gather, answers, incomplete)
 		rows = seasonRows(rows)
 	}
 	use(ctx, func(ctx context.Context, e *core.Title, profile string, review *core.KeepReview) ([]core.Release, error) {
@@ -122,7 +119,9 @@ func (s *Service) seasonForKeep(ctx context.Context, t *core.Title, profiles []s
 			return nil, core.ErrNotFound
 		}
 		return s.rankSeasonRows(ctx, e, profile, review, normalizedRows, nil, func() ([]core.Release, error) {
-			ask()
+			if ask(); answers != nil && !answers.MissingFor(s.keepSourcesOf([]string{profile})) {
+				return rows, nil
+			}
 			return rows, incomplete
 		})
 	})
@@ -154,7 +153,7 @@ func (s *Service) rankSeasonRows(ctx context.Context, e *core.Title, profile str
 	return s.rankForKeep(ctx, e, profile, review, normalize, said, func(_ context.Context, search core.SearchRequest) ([]core.Release, func() error) {
 		rows, incomplete := found()
 		return normalizedRows(search, rows), func() error {
-			return errors.Join(incomplete, s.keepVerdict(own, core.SearchGatherFrom(ctx), nil))
+			return errors.Join(incomplete, s.keepVerdict(own, core.SearchGatherFrom(ctx), nil, nil))
 		}
 	})
 }

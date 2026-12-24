@@ -610,15 +610,75 @@ func TestUpgradeEndsWithoutAComparison(t *testing.T) {
 	}
 }
 
-// Of a search that was not answered in full, too, an upgrade looks at nothing but what
-// is better.
+// Of a search that went without a source, too, an upgrade takes nothing but what is
+// better, and that at once. With nothing better it looks once more, within its day, when
+// the source can be asked. Then it is over, and the history says that one was missing.
 func TestUpgradeOfAnUnansweredSearch(t *testing.T) {
-	w := newUpWorld(t, upTorrent(1, 720), upNZB("a", 480))
-	w.account.Items[rankedHash(1)] = []debrid.KeepItem{{ID: "item", State: debrid.ObservedFinished}}
-	w.partial = core.ErrSourceUnavailable
-	j := w.run(w.press())
-	if j.Status != keep.JobParked || len(j.Attempts) != 0 || len(w.fetched) != 0 || w.searches != 1 || w.binding().HoldID != w.was.HoldID {
-		t.Errorf("%d searches, %+v", w.searches, j)
+	gap := func(d time.Duration, spaced bool) func(time.Time) error {
+		return func(now time.Time) error {
+			return &core.KeepGapError{Until: now.Add(d), Near: spaced, Err: core.ErrSourceUnavailable}
+		}
+	}
+	unknown := func(time.Time) error { return core.ErrSourceUnavailable }
+	for _, tc := range []struct {
+		name     string
+		gap      func(time.Time) error
+		better   bool
+		held     bool // an account has it already
+		searches int
+		after    time.Duration // when it is over, at least
+	}{
+		{"nobody knows when", unknown, false, false, 1, 0},
+		{"paused", gap(time.Hour, false), false, false, 2, time.Hour},
+		{"for most of the day", gap(20*time.Hour, false), false, false, 2, 20 * time.Hour},
+		{"for longer than its day", gap(48*time.Hour, false), false, false, 1, 0},
+		{"spaced", gap(30*time.Second, true), false, false, 2, 30 * time.Second},
+		{"something better, nobody knows when", unknown, true, false, 1, 0},
+		{"something better, paused", gap(time.Hour, false), true, false, 1, 0},
+		{"something better, spaced", gap(30*time.Second, true), true, false, 2, 30 * time.Second},
+		{"something better at hand, spaced", gap(30*time.Second, true), true, true, 1, 0},
+	} {
+		for _, rows := range []bool{false, true} { // some source had rows, whatever they are
+			t.Run(fmt.Sprintf("%s, rows %v", tc.name, rows), func(t *testing.T) {
+				w := newUpWorld(t, upTorrent(1, map[bool]int{false: 720, true: 1080}[tc.better]), upNZB("a", 480))
+				if tc.held {
+					w.account.Items[rankedHash(1)] = []debrid.KeepItem{{ID: "item", State: debrid.ObservedFinished}}
+				}
+				review, began := w.Review, w.clock
+				w.Review = func(ctx context.Context, t *core.Title, profile string) (core.KeepReview, error) {
+					w.partial = tc.gap(w.clock)
+					out, err := review(ctx, t, profile)
+					if out.IndexerRows = 0; rows {
+						out.IndexerRows = len(out.Eligible)
+					}
+					return out, err
+				}
+				j := w.run(w.press())
+				for n := 0; j.Status == keep.JobParked && n < 5; n++ {
+					if j.Outcome != keep.JobWaiting || !j.LooksAgain() {
+						t.Fatalf("it waits as %+v", j)
+					}
+					w.clock = j.WaitUntil
+					j = w.run(j)
+				}
+				if after := w.clock.Sub(began); w.searches != tc.searches || after < tc.after || after > tc.after+time.Hour || len(w.fetched) != 0 ||
+					j.Status != map[bool]keep.JobStatus{false: keep.JobFailed, true: keep.JobDone}[tc.better] || (w.binding().HoldID != w.was.HoldID) != tc.better {
+					t.Errorf("%d searches, over after %v: %+v", w.searches, after, j)
+				}
+				told := false
+				for _, e := range must(w.service().TitleHistory(t.Context(), keep.Principal{Owner: true}, w.title.Key)) {
+					if e.Event == keep.EventSearched && !told {
+						told = true
+						if !e.Detail.Missing || !tc.better && e.Result != keep.NoneBetter {
+							t.Errorf("the history says %+v", e)
+						}
+					}
+				}
+				if !told {
+					t.Error("the history says nothing")
+				}
+			})
+		}
 	}
 }
 
