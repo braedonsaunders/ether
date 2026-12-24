@@ -56,14 +56,21 @@ func (s Service) mayChoose(ctx context.Context, p Principal, source string) erro
 	return s.sees(ctx, p, source)
 }
 
-// sees refuses the list of another viewer to whoever does not see it in the console:
-// the viewer's page needs one permission, and the watchlist on it the other, and some
-// viewers are not for everybody who has both (MayTarget).
+// sees refuses the list of another viewer to whoever does not see it in the console
+// (seesWatchlist).
 func (s Service) sees(ctx context.Context, p Principal, source string) error {
-	if v := s.ofAnother(p, source); v != 0 && !p.Owner && (!p.allows("viewers.view") || !p.allows("library.view") || s.MayTarget == nil || !s.MayTarget(ctx, v, false)) {
+	if v := s.ofAnother(p, source); v != 0 && !s.seesWatchlist(ctx, p, v) {
 		return ErrOtherViewer
 	}
 	return nil
+}
+
+// seesWatchlist reports whether p sees in the console what a viewer has on their
+// watchlist, and so what they ask for: the viewer's page needs one permission, and the
+// watchlist on it the other, and some viewers are not for everybody who has both
+// (MayTarget).
+func (s Service) seesWatchlist(ctx context.Context, p Principal, viewer int64) bool {
+	return p.Owner || viewer == p.ID || p.allows("viewers.view") && p.allows("library.view") && s.MayTarget != nil && s.MayTarget(ctx, viewer, false)
 }
 
 // ofAnother is the viewer whose own list a source is, 0 for p's and for one that is
@@ -649,18 +656,32 @@ func (s Service) changeLists(ctx context.Context, p Principal, change func(*Stor
 	if err := s.Store.listsReady(ctx); err != nil {
 		return err
 	}
-	err := s.Store.tx(ctx, func(tx *sql.Tx) error {
-		st := s.Store.WithTx(tx)
-		st.by, st.quiet = p.ID, true // one change, told of below
+	if err := s.asOne(ctx, func(st *Store) error {
+		st.by = p.ID
 		if err := change(st); err != nil {
 			return err
 		}
 		st.tellList()
-		return s.Store.notify(ctx, tx)
-	})
-	if err != nil {
+		return nil
+	}); err != nil {
 		return fmt.Errorf("keep: change lists: %w", err)
 	}
-	s.Store.wake(ctx)
 	return nil
+}
+
+// asOne runs a change of a person's in one transaction, tells of it once, and wakes the
+// leader.
+func (s Service) asOne(ctx context.Context, change func(*Store) error) error {
+	err := s.Store.tx(ctx, func(tx *sql.Tx) error {
+		st := s.Store.WithTx(tx)
+		st.quiet = true
+		if err := change(st); err != nil {
+			return err
+		}
+		return s.Store.notify(ctx, tx)
+	})
+	if err == nil {
+		s.Store.wake(ctx)
+	}
+	return err
 }

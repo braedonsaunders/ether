@@ -91,6 +91,17 @@ func keptEvent(alert keep.Alert, service string, names map[core.RatingKey]core.T
 			name = "One of your kept lists"
 		}
 		lines = append(lines, name+" grew suddenly. Ether keeps none of the new titles until you say yes or no in Ether.")
+	case keep.AlertRequests:
+		e.Title = "People ask for " + keptCount(alert.Count, "title", "titles")
+		for _, t := range alert.First {
+			if name := keptName(t, names); name != "" {
+				lines = append(lines, name)
+			}
+		}
+		if more := alert.Count - len(lines); len(lines) > 0 && more > 0 {
+			lines = append(lines, fmt.Sprintf("And %d more.", more))
+		}
+		lines = append(lines, "Ether gets nothing until you say yes.")
 	default:
 		e.Title = keptCount(alert.Count, "kept title needs you", "kept titles need you")
 		for _, t := range alert.First {

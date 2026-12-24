@@ -97,6 +97,9 @@ var tierTouchSources = []touchSource{
 	{table: "keep_list_titles", column: "title_key", tierA: true},
 	// What an import from a Sonarr or Radarr is still to bring in.
 	{table: "keep_imports", column: "title_key", tierA: true},
+	// What people ask for, and what the watchlists that ask have on them.
+	{table: "keep_requests", column: "title_key", tierA: true},
+	{table: "keep_ask_titles", column: "title_key", tierA: true},
 	{table: "arr_titles", column: "key", tierA: true},
 	{table: "local_files", column: "title_key", tierA: true, where: "match_state='matched'"},
 	// Imported folder overrides store a bare TMDB id.
@@ -233,6 +236,7 @@ var tierUntouchedTables = []string{
 	// source. Other keep metadata carries no title keys; an open dispatch
 	// names its job's title only to find it, and is removed when settled.
 	"keep_reasons", "keep_holds", "keep_routes", "keep_account_reads", "keep_account_freezes", "keep_identities", "keep_jobs", "keep_dispatches", "keep_candidates", "keep_list", "keep_list_reads", "keep_copy_turns", "keep_exclusions", "keep_season_searches", "keep_season_candidates", "keep_seasons", "keep_show_choices", "keep_alerts", "keep_lists", "keep_account_full",
+	"keep_request_people", "keep_ask_lists", // Whoever asks for a title of keep_requests, and whose watchlist asks.
 	"keep_losses", "keep_repairs", "keep_replaced", // A loss names a keep, a repair its torrent, a replaced copy both.
 	"keep_grabs", // Download receipts name releases, not titles.
 	// Per-viewer Home generations hold no title references.

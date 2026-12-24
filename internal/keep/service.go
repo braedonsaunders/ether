@@ -81,6 +81,12 @@ type Service struct {
 	// ImportKnown reports that for imports (ImportStep); nil for yes. Until then none
 	// begins.
 	ImportKnown func(context.Context) (bool, error)
+	// RequestsKnown reports that for requests (RequestStep); nil for yes. Until then none
+	// is answered with yes.
+	RequestsKnown func(context.Context) (bool, error)
+	// MaySee is whether a viewer may see a title, whether it can be played yet or not.
+	// Without it nobody can ask for one.
+	MaySee func(ctx context.Context, viewer int64, key core.RatingKey) (bool, error)
 	// Compare has the leader compare the show of a kept title with the
 	// catalogue at once, and does not wait for it. Nil: when it next does.
 	Compare func(core.RatingKey)

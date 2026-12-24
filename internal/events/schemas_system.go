@@ -269,7 +269,7 @@ func RegisterSystemSchemas(r *Registry) {
 	mustRegisterBuiltin[SystemKeptAttentionPayload](r, EventSchema{
 		Type:        EventSystemKeptAttention,
 		Label:       "Kept Titles Need You",
-		Description: "Kept titles need your help, or a debrid account is holding kept titles up.",
+		Description: "Kept titles need your help, a debrid account is holding kept titles up, or people ask for titles.",
 		LegacyNames: []string{"kept.attention"},
 		Sample: SystemKeptAttentionPayload{
 			Title:   "2 kept titles need you",

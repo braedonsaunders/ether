@@ -364,7 +364,7 @@ func (s *Store) tellReason(ctx context.Context, e *HistoryEvent, r Reason) error
 	e.Actor = cmp.Or(r.actor(), s.by)
 	switch r.Reason {
 	case ReasonRequest:
-		e.AskedBy = r.id()
+		e.AskedBy, e.ApprovedBy = r.id(), s.approves
 	case ReasonList, ReasonLeft:
 		e.List = r.id()
 		if ok, err := s.applied(ctx, "keep", listStep); err != nil || !ok {
@@ -778,7 +778,7 @@ const (
 // titles after a key; -1 starts it. It returns the key to go on after, and
 // more false at the end, where the losses that count no more, the seasons nobody keeps
 // and the records of repairs go as well (pruneLosses, pruneSeasons, pruneSeasonTurns,
-// pruneRepairs). A step commits only under the leader's epoch.
+// pruneRepairs), and the old answers to requests (pruneRequests). A step commits only under the leader's epoch.
 func (s *Store) PruneHistory(ctx context.Context, after core.RatingKey) (next core.RatingKey, more bool, err error) {
 	if ok, err := s.applied(ctx, "keep", 22, 26); err != nil || !ok {
 		return after, false, err
@@ -795,6 +795,11 @@ func (s *Store) PruneHistory(ctx context.Context, after core.RatingKey) (next co
 		now, err := st.DatabaseTime(ctx)
 		if err != nil {
 			return 0, err
+		}
+		if !more { // before anything a title has (locks.go)
+			if err := st.pruneRequests(ctx, now); err != nil {
+				return 0, err
+			}
 		}
 		if reviews, err = changedRows(st.db.ExecContext(ctx, pruneReviewsSQL, int64(after), end, ms(now.Add(-reviewAfter)), reviewPrune)); err != nil {
 			return 0, err

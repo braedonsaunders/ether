@@ -276,6 +276,9 @@ type Store struct {
 	adds *addStats
 	// by is the person who ends what is not only theirs (Service.Stop).
 	by int64
+	// approves is who said yes to the requests that titles are kept for
+	// (Service.AnswerRequest).
+	approves int64
 }
 
 // changeHook is shared by a store and its transaction views.

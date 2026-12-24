@@ -504,7 +504,8 @@ func (a *App) keptService() *keep.Service {
 	if ts, ok := a.vault.(vault.BatchTrackStore); ok {
 		s.Tracks = ts.TracksMany
 	}
-	s.UpgradesKnown, s.ImportKnown = a.keptUpgradesKnown, a.keptImportsKnown
+	s.UpgradesKnown, s.ImportKnown, s.RequestsKnown = a.keptUpgradesKnown, a.keptImportsKnown, a.keptRequestsKnown
+	s.MaySee = a.maySeeStored
 	if a.debrid != nil {
 		s.Configured = a.keepConfigured
 		store := a.keepRunner.Store

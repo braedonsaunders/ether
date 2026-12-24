@@ -39,7 +39,7 @@ func init() {
 	// told 0: due_at is when to tell. told 1: due_at is when to forget a thing
 	// that went, null while it is there. ref is the title (titleRef), whose
 	// keep can end and come again meanwhile, the account, or the question of a list
-	// (listAsks).
+	// (listAsks) or of people (requestsAsk).
 	store.Register("keep", alertStep, `
 CREATE TABLE keep_alerts(
  kind TEXT NOT NULL,
@@ -79,6 +79,8 @@ const (
 	AlertAccount AlertKind = "account" // it is full, paused or refuses, and titles wait for it
 	AlertFrozen  AlertKind = "frozen"
 	AlertList    AlertKind = "list" // it grew suddenly, and its new titles wait for a yes
+	// AlertRequests: people ask for titles, and nobody who can answer has seen it.
+	AlertRequests AlertKind = "requests"
 )
 
 // alertThing is one thing the owner is told of; zero is none.
@@ -131,7 +133,7 @@ func (r *alertRow) after(there, held bool, now time.Time) *alertRow {
 type Alert struct {
 	Kind     AlertKind
 	Provider string // the account's
-	// Count is the titles and shows that need the owner, or the titles that
+	// Count is the titles and shows that need the owner, that people ask for, or that
 	// wait for the account; Refused those of them it refuses to choose files for.
 	Count, Refused int
 	First          []AlertTitle
@@ -339,11 +341,27 @@ func (s *Store) alertsNow(ctx context.Context, configured map[string]string) (no
 	} else if err != nil {
 		return nil, nil, err
 	}
-	asks, err := s.listsAsk(ctx)
+	asks, err := s.asking(ctx)
 	for _, t := range slices.SortedFunc(maps.Keys(asks), alertThing.compare) {
 		now[t], order = asks[t], append(order, t)
 	}
 	return now, order, err
+}
+
+// asking are the questions that wait for an answer: of lists, and of people.
+func (s *Store) asking(ctx context.Context) (map[alertThing]*alertNow, error) {
+	out, err := s.listsAsk(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.requestsReady(ctx); errors.Is(err, ErrPending) {
+		return out, nil
+	} else if err != nil {
+		return nil, err
+	}
+	asks, err := s.requestsAsk(ctx)
+	maps.Copy(out, asks)
+	return out, err
 }
 
 // listsAsk are the questions of lists that stand now. One that was answered is over,
@@ -372,13 +390,14 @@ func (s *Store) NextAlert(ctx context.Context) (time.Time, error) {
 
 // DueAlerts compares what warns at now with what was there, stores the
 // difference and returns what is due: one message for all titles and shows, and
-// one for each account and each list that asks. configured has the credential of each provider in use.
+// one for what people ask for, each account and each list that asks. configured has the credential of each provider in use.
 func (s *Store) DueAlerts(ctx context.Context, now time.Time, configured map[string]string) ([]Alert, error) {
 	if _, err := s.NextAlert(ctx); err != nil {
 		return nil, err
 	}
 	writes := map[alertThing]*alertRow{}
 	titles := Alert{Kind: AlertTitles, things: map[alertThing]int64{}}
+	requests := Alert{Kind: AlertRequests, things: map[alertThing]int64{}}
 	var accounts []Alert
 	err := s.attention(ctx, func(s *Store) error {
 		there, order, err := s.alertsNow(ctx, configured)
@@ -416,6 +435,11 @@ func (s *Store) DueAlerts(ctx context.Context, now time.Time, configured map[str
 				if len(titles.First) < alertNames {
 					titles.First = append(titles.First, AlertTitle{Key: n.first.key, Show: n.first.show, Need: string(n.first.need), More: n.count - 1})
 				}
+			case AlertRequests:
+				requests.things[t], requests.Count = next.due, requests.Count+1
+				if len(requests.First) < alertNames {
+					requests.First = append(requests.First, AlertTitle{Key: n.first.key})
+				}
 			default:
 				accounts = append(accounts, Alert{Kind: t.kind, Provider: n.first.provider, Count: n.count, Refused: n.refused, List: n.list, things: map[alertThing]int64{t: next.due}, members: n.members})
 			}
@@ -428,8 +452,10 @@ func (s *Store) DueAlerts(ctx context.Context, now time.Time, configured map[str
 	if err != nil {
 		return nil, err
 	}
-	if titles.Count > 0 {
-		accounts = append(accounts, titles)
+	for _, all := range []Alert{requests, titles} {
+		if all.Count > 0 {
+			accounts = append(accounts, all)
+		}
 	}
 	return accounts, nil
 }
@@ -494,9 +520,9 @@ func (s *Store) TellAlert(ctx context.Context, a Alert, queue func(context.Conte
 		}
 		var asks map[alertThing]*alertNow
 		for t := range left {
-			if t.kind == AlertList {
+			if t.kind == AlertList || t.kind == AlertRequests {
 				if asks == nil {
-					if asks, err = st.listsAsk(ctx); err != nil {
+					if asks, err = st.asking(ctx); err != nil {
 						return err
 					}
 				}
