@@ -449,6 +449,8 @@ plugins/remote/host.go NewHostHandler GET /ether/plugin-host/viewers/granted | p
 plugins/remote/host.go NewHostHandler GET /ether/plugin-host/viewers/{viewerId}/history | protocol
 ratings/http.go Router GET /settings | read
 resolver/console_http.go ConsoleHandler * / | shell
+resolver/console_http.go ConsoleHandler GET /arr | read
+resolver/console_http.go ConsoleHandler GET /arr/{connection}/profiles | read
 resolver/console_http.go ConsoleHandler GET /blocklist | read
 resolver/console_http.go ConsoleHandler GET /dictionarry/{app}/profiles | derived
 resolver/console_http.go ConsoleHandler GET /history | read

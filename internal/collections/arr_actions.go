@@ -201,6 +201,25 @@ func ReadArrOptions(ctx context.Context, a config.ArrIntegration) (ArrOptions, e
 	return out, nil
 }
 
+// ReadArrQuality reads the connection's quality profiles and custom formats,
+// each entry as the server sent it.
+func ReadArrQuality(ctx context.Context, a config.ArrIntegration) (profiles, formats []json.RawMessage, err error) {
+	for _, resource := range []struct {
+		name string
+		dst  *[]json.RawMessage
+	}{{"qualityprofile", &profiles}, {"customformat", &formats}} {
+		*resource.dst, err = readArrList[json.RawMessage](ctx, a, resource.name, arrDetailLimit)
+		var status ArrHTTPError
+		if errors.As(err, &status) && (status.Status == http.StatusUnauthorized || status.Status == http.StatusForbidden) {
+			err = fmt.Errorf("%s didn't accept that API key", a.Brand())
+		}
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	return profiles, formats, nil
+}
+
 func arrEtherTag(ctx context.Context, a config.ArrIntegration) (int, error) {
 	tags, err := readArrList[ArrOption](ctx, a, "tag", arrDetailLimit)
 	if err != nil {

@@ -147,6 +147,12 @@ func Permission(method, pattern string) string {
 		if tail == "vault/import" || strings.HasPrefix(tail, "vault/import/") || tail == "vault/fetches" {
 			return OwnerOnly
 		}
+	case "releases":
+		// These read a Radarr or Sonarr with its saved key, as
+		// arr-integrations does.
+		if tail == "arr" || strings.HasPrefix(tail, "arr/") {
+			return OwnerOnly
+		}
 	case "image":
 		if method == http.MethodPost && tail == "remote" {
 			return ConsoleRead
