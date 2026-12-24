@@ -224,14 +224,19 @@ func (o *Observation) list(ctx context.Context, p Provider) error {
 // keepListRows reads a page of the account's list for Keep. A row it cannot
 // read keeps its place, so the pages still add up.
 func (p *realDebrid) keepListRows(ctx context.Context, r apiRequest) ([]rdListItem, error) {
-	var body json.RawMessage
+	page, _, err := p.keepListPage(ctx, r)
+	return page, err
+}
+
+// keepListPage is keepListRows with the answer they were read from.
+func (p *realDebrid) keepListPage(ctx context.Context, r apiRequest) (_ []rdListItem, body json.RawMessage, err error) {
 	r.strict = true
-	if err := p.do(ctx, r, &body); err != nil {
-		return nil, err
+	if err = p.do(ctx, r, &body); err != nil {
+		return nil, nil, err
 	}
 	rows, _ := keepListedRows(body, func(r *rdListItem) bool { return r.ID+r.Hash != "" })
 	if rows == nil && len(body) != 0 { // a 204 has no body
-		return nil, ErrListIncomplete
+		return nil, nil, ErrListIncomplete
 	}
 	page := make([]rdListItem, len(rows))
 	for i, l := range rows {
@@ -242,12 +247,12 @@ func (p *realDebrid) keepListRows(ctx context.Context, r apiRequest) ([]rdListIt
 	if slices.ContainsFunc(page, func(it rdListItem) bool {
 		return providerCredentialEcho(p.key, it.ID) || providerCredentialEcho(p.key, it.Hash)
 	}) {
-		return nil, errProviderCredentialEcho
+		return nil, nil, errProviderCredentialEcho
 	}
 	if !keepRDForm(r, page) {
-		return nil, fmt.Errorf("%w: a page contradicts itself", errListUnsettled)
+		return nil, nil, fmt.Errorf("%w: a page contradicts itself", errListUnsettled)
 	}
-	return page, nil
+	return page, body, nil
 }
 
 func (o *Observation) walk(ctx context.Context, p Provider, form *keepForm) error {
