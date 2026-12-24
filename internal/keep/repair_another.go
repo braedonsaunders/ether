@@ -124,6 +124,7 @@ func (s *Store) takers(ctx context.Context, accounts ListAccounts, titles map[in
 	}
 	for provider, credential := range accounts.Configured {
 		switch {
+		case provider == UsenetProvider:
 		case own[provider]:
 			some = some || s.cannot(provider, credential, false, false) != lossAddsOff
 		case s.cannot(provider, credential, frozen[provider], !full[credential].IsZero()) == "":

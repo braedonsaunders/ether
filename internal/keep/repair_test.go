@@ -1613,6 +1613,30 @@ func TestSeasonBesideRepair(t *testing.T) {
 	}
 }
 
+// A Usenet copy is no loss of this kind, and a title that gets one in place of its
+// lost torrent has none any more.
+func TestUsenetIsNoLoss(t *testing.T) {
+	w, _, _ := packWorld(t, 1)
+	ctx := t.Context()
+	nzb := must(w.s.PutHold(ctx, Hold{ReleaseID: "nzb", Protocol: UsenetProtocol, ContentKey: "nzb:" + hashOf(3), Name: "Show.S01E01", Size: 1}))
+	b := must(w.s.Bindings(ctx, 1))[0]
+	k := must(w.s.Get(ctx, 1))
+	check(t, w.s.PutRoute(ctx, Route{HoldID: nzb.ID, ProviderID: UsenetProvider, AccountFP: "set", ItemID: "member:1", Origin: OriginServed, Status: RoutePresent, Selection: Selection{Paths: []string{"f"}}, SeenAt: w.clock.db}))
+	check(t, w.s.Bind(ctx, Binding{KeepID: k.ID, KeepRevision: k.Revision, TitleKey: k.TitleKey, Revision: b.Revision, HoldID: nzb.ID, ReleaseID: "nzb", BoundBy: BoundByMatch, FilePath: "f", FileSize: 1}))
+	if got := w.repairs(RepairEnv{}); len(got) != 0 {
+		t.Fatalf("began %v", got)
+	}
+	wantLosses(t, w.s, "bound to an NZB", "1 gone ended:replaced")
+	// Its record is not there, or not whole any more: it does not play, and says so
+	// as before.
+	if row := w.shown(1); row.State.String() != "not-held/looking" || row.Loss != nil || row.Warning != "" {
+		t.Errorf("shows %s, warns of %q, %+v", row.State, row.Warning, row.Loss)
+	}
+	must(w.db.ExecContext(ctx, `UPDATE keep_routes SET status='gone',gone_at=1 WHERE hold_id=?`, nzb.ID))
+	must2(w.s.FindLosses(ctx, 0))
+	wantLosses(t, w.s, "its NZB is gone", "1 gone ended:replaced")
+}
+
 // Until when a repair that failed keeps the next one off, and what the losses rest
 // for: a time that an account named counts as it is.
 func TestRestAfter(t *testing.T) {

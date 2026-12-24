@@ -89,7 +89,7 @@ func TestLostAndPinned(t *testing.T) {
 		want      string // put back, another or what it rests for
 	}{
 		{"another torrent", `{"id":"n","protocol":"torrent","infoHash":"` + hashOf(77) + `"}`, false, "another"},
-		{"no torrent", `{"id":"n"}`, false, lossBlocked},
+		{"an NZB", `{"id":"n"}`, false, "another"},
 		{"the lost one", `{"id":"n","protocol":"torrent","infoHash":"%s"}`, false, "put back"},
 		{"a torrent that nobody knows", `{"id":"n","protocol":"torrent"}`, false, lossBlocked},
 		{"nothing that can be read", `{}`, false, "put back"},
@@ -315,6 +315,33 @@ func freezeAccount(t *testing.T, s *Store, db *sql.DB, now time.Time, on bool) {
 		}))
 	}
 	check(t, s.RepairGroundChanged(ctx))
+}
+
+// A household whose debrid account is gone has Usenet for a title with a job of its
+// own. Without that nothing takes an add, and the title says so.
+func TestGoesOnWithUsenet(t *testing.T) {
+	for _, usenet := range []bool{true, false} {
+		t.Run(fmt.Sprint(usenet), func(t *testing.T) {
+			w, hashes := lossWorld(t, 5)
+			for range 2 {
+				w.outageReading("1- 4+", hashes)
+			}
+			delete(w.creds, "p")
+			if usenet {
+				w.creds[UsenetProvider] = "set"
+			}
+			w.creds["q"] = "other" // takes no adds
+			w.repairs(noAdds)
+			want, state := "1 gone adds-off", "not-held/adds-off"
+			if usenet {
+				want, state = "1 gone work", "not-held/looking"
+			}
+			wantLosses(t, w.s, "without the account", want)
+			if got := w.shown(1).State.String(); got != state {
+				t.Errorf("shows %s, want %s", got, state)
+			}
+		})
+	}
 }
 
 // Going on takes a place of the account that lost the copy, whatever comes of it.

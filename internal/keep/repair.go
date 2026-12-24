@@ -86,7 +86,7 @@ type lossFacts struct {
 	dead     time.Time // until when the torrent is left out on the account (keep_exclusions)
 
 	exact  bool // a pick by hand or a strict pin: it takes no other release
-	takes  bool // some account in use takes adds
+	takes  bool // some account in use takes adds, or Usenet can have it
 	others bool // one besides that which lost it, and it has room
 	// another: it has gone on already. season: the season gets it a release, not a
 	// job of its own; tried is when the last of those since the loss used up its adds.
@@ -630,8 +630,8 @@ func (s *Store) lostTitles(ctx context.Context, keeps []int64) (map[int64]*lostT
 	return out, nil
 }
 
-// repinned says of the pinned ones among titles whether the pin chooses another torrent.
-// holds gets the torrents they lost.
+// repinned says of the pinned ones among titles whether the pin chooses another torrent,
+// or an NZB. holds gets the torrents they lost.
 func (s *Store) repinned(ctx context.Context, titles map[int64]*lostTitle, holds map[int64]Hold) error {
 	for _, t := range titles {
 		if !t.pinned {
@@ -653,7 +653,7 @@ func (s *Store) repinned(ctx context.Context, titles map[int64]*lostTitle, holds
 		}
 		holds[h.ID] = h
 		hash := pin.TorrentInfoHash()
-		t.repinned = hash != "" && !strings.EqualFold(hash, h.ContentKey)
+		t.repinned = hash != "" && !strings.EqualFold(hash, h.ContentKey) || hash == "" && pin.ID != "" && pin.Protocol == core.ProtocolUsenet
 	}
 	return nil
 }
@@ -707,7 +707,7 @@ func (s *Store) anotherMay(ctx context.Context, j Job) (may bool, not string, er
 			return false, "", err
 		}
 		_, others, err := s.takers(ctx, accounts, titles, full)
-		if err != nil || !others {
+		if err != nil || !others && (j.Kind == JobSeason || accounts.Configured[UsenetProvider] == "") {
 			return false, "", err
 		}
 		not = t.loss.account
@@ -956,6 +956,10 @@ func (s *Store) RepairGround(ctx context.Context) (string, error) {
 		if err != nil {
 			return "", err
 		}
+		if now[UsenetProvider] != "" { // it loses nothing, but can have what was lost
+			out = append(out, "usenet")
+		}
+		delete(now, UsenetProvider)
 		for _, provider := range slices.Sorted(maps.Keys(now)) {
 			out = append(out, fmt.Sprintf("%q %q %q", provider, now[provider], s.cannot(provider, a.Configured[provider], false, false)))
 		}
@@ -1127,6 +1131,7 @@ func (s *Store) repairTorrent(ctx context.Context, lost LostTorrent) (bool, erro
 	if err != nil {
 		return false, err
 	}
+	usenet := accounts.Configured[UsenetProvider] != "" // a season gets torrents alone
 	dead, err := s.deadUntil(ctx, lost.Account, h.ContentKey, now)
 	if err != nil {
 		return false, err
@@ -1141,7 +1146,7 @@ func (s *Store) repairTorrent(ctx context.Context, lost LostTorrent) (bool, erro
 		_, ofSeason := seasons[id]
 		f := lossFacts{bar: t.bar, never: t.never, cannot: t.cannot, working: working[id] || puttingBack, addOpen: adding || open[id], patience: t.patience(), times: t.loss.times, record: record, free: free, room: full[accounts.Configured[t.provider]], unfit: t.loss.why == lossUnfit,
 			proves: s.changes.repairs.Proves == nil || s.changes.repairs.Proves(t.provider), partly: t.partly, dead: dead,
-			exact: t.exact(), takes: takes, others: others, another: t.loss.why == lossAnother, season: ofSeason, tried: t.tried}
+			exact: t.exact(), takes: takes || usenet && !ofSeason, others: others || usenet && !ofSeason, another: t.loss.why == lossAnother, season: ofSeason, tried: t.tried}
 		next[id] = f.next(now)
 		if next[id] == (lossNext{}) {
 			ready = append(ready, lossLead{keep: id, unfit: f.unfit, exact: t.exact(), listed: t.listed, at: t.loss.at, id: t.loss.id})

@@ -2,6 +2,7 @@ package match
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -103,7 +104,36 @@ func TestFedPackWithAnothersFile(t *testing.T) {
 	}
 }
 
-// The tenth add ends the job, as any other's.
+// With no room anywhere the title waits as before, and its own search gets it an
+// NZB at its time. So it does when the tenth add was one of these.
+func TestFedLeavesTheSearch(t *testing.T) {
+	for _, adds := range []int{0, keep.MaxAdds - 1} {
+		s, j := tryFed(t, torrentRow(0, 1080))
+		n := usenet(t, &s, nil)
+		sent := 0
+		s.Add = func(ctx context.Context, id string, q debrid.KeepAdd) (debrid.KeepReceipt, error) {
+			check(t, authorize(ctx, id, q))
+			if sent++; adds > 0 {
+				return debrid.KeepReceipt{Sent: true, Outcome: debrid.KeepRejected}, nil
+			}
+			return debrid.KeepReceipt{Sent: true, Outcome: debrid.KeepRejected}, core.ErrDownloadLimit
+		}
+		j.Adds = adds
+		j = follow(t, s, must(s.Store.UpdateJob(t.Context(), j)))
+		if _, fed := j.Fed(); fed || j.Outcome != keep.JobNoRelease || !j.WaitUntil.Equal(executionTime.Add(6*time.Hour)) || sent != 1 || len(n.fetched) != 0 {
+			t.Fatalf("after %d adds: %+v, %d sent", adds, j, sent)
+		}
+		s.Store.SetDatabaseClock(func(context.Context) (time.Time, error) { return executionTime.Add(6 * time.Hour), nil })
+		s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
+			return []core.Release{torrentRow(0, 1080), nzbRow("a", 1080)}, nil
+		}
+		if j = follow(t, s, j); j.Status != keep.JobDone || bound(t, s, j) != "a" || !slices.Equal(n.fetched, []string{"a"}) {
+			t.Errorf("after %d adds its search ends with %+v, fetched %v", adds, j, n.fetched)
+		}
+	}
+}
+
+// Without NZBs the tenth add ends the job, as any other's.
 func TestFedTenthAdd(t *testing.T) {
 	s, j := tryFed(t, rankedRows(2)...)
 	s.Add = func(ctx context.Context, id string, q debrid.KeepAdd) (debrid.KeepReceipt, error) {

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -681,6 +682,23 @@ func TestFullAccountIsForgotten(t *testing.T) {
 }
 
 func dbErr(_ sql.Result, err error) error { return err }
+
+// A full account and an NZB: tested with the other ways an account can fail
+// (TestFullAccountHoldsNoNZB). Here the next account comes before the NZB, if the
+// torrent ranks above it.
+func TestNextAccountBeforeNZB(t *testing.T) {
+	s, j := execution(t)
+	n := usenet(t, &s, nil)
+	h := newHousehold(t, &s, "one", "two")
+	h.answer["one"] = says(true, core.ErrDownloadLimit)
+	s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
+		return []core.Release{torrentRow(0, 1080), nzbRow("a", 720)}, nil
+	}
+	j = follow(t, s, j)
+	if h.took(j, "two"); len(n.fetched) != 0 {
+		t.Errorf("fetched %s", strings.Join(n.fetched, ","))
+	}
+}
 
 // The season's turn with real jobs: the pack goes to the second account when the
 // first is full, with one search. When both are, one job finds it out for the
