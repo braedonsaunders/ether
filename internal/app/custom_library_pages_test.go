@@ -66,6 +66,27 @@ func TestCustomLibraryViewerTitlePages(t *testing.T) {
 		return show
 	}
 	inside, outside := seed(77251, "Animation"), seed(77252, "Drama")
+	for _, key := range []core.RatingKey{inside, outside} {
+		if _, err := a.db.ExecContext(ctx, `INSERT INTO catalog_credits(key,person_tmdb,name,role,kind,ord) VALUES(?,9001,'Ada Actor','Hero','cast',0)`, key); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		key core.RatingKey
+		ok  bool
+	}{{inside, true}, {outside, false}} {
+		user, err := a.users.ActiveUser(ctx, userID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := a.watchlist.Remind(ctx, user, tc.key); (err == nil) != tc.ok {
+			t.Errorf("watchlist: permitted=%t, got error %v", tc.ok, err)
+		}
+		items, err := a.watchlist.Items(ctx, user)
+		if err != nil || len(items) != 1 {
+			t.Errorf("watchlist after permitted=%t: %d items, error %v", tc.ok, len(items), err)
+		}
+	}
 
 	for _, hidden := range []bool{false, true} {
 		for _, id := range []core.LibraryID{core.LibraryMovies, core.LibraryShows} {
@@ -118,6 +139,20 @@ func TestCustomLibraryViewerTitlePages(t *testing.T) {
 		list := call(http.MethodGet, "/Users/"+auth.User.Id+"/Items?Filters=IsFavorite&Recursive=true&IncludeItemTypes=Series", "", auth.AccessToken)
 		if !strings.Contains(list.Body.String(), ids.RatingKeyGUID(inside)) || strings.Contains(list.Body.String(), ids.RatingKeyGUID(outside)) {
 			t.Errorf("builtins-hidden=%t: favourites list: HTTP %d %s", hidden, list.Code, list.Body)
+		}
+		detail := call(http.MethodGet, "/Users/"+auth.User.Id+"/Items/"+ids.RatingKeyGUID(inside), "", auth.AccessToken)
+		var page struct{ People []struct{ Id string } }
+		if err := json.Unmarshal(detail.Body.Bytes(), &page); err != nil || len(page.People) == 0 {
+			t.Fatalf("builtins-hidden=%t: no cast on the detail page: %v", hidden, err)
+		}
+		person := page.People[0].Id
+		actor := call(http.MethodGet, "/Users/"+auth.User.Id+"/Items/"+person, "", auth.AccessToken)
+		if actor.Code != http.StatusOK {
+			t.Errorf("builtins-hidden=%t: actor page: HTTP %d", hidden, actor.Code)
+		}
+		credits := call(http.MethodGet, "/Users/"+auth.User.Id+"/Items?PersonIds="+person+"&Recursive=true&IncludeItemTypes=Series", "", auth.AccessToken)
+		if !strings.Contains(credits.Body.String(), ids.RatingKeyGUID(inside)) || strings.Contains(credits.Body.String(), ids.RatingKeyGUID(outside)) {
+			t.Errorf("builtins-hidden=%t: actor's titles: HTTP %d %s", hidden, credits.Code, credits.Body)
 		}
 		a.frontends.registry.Unmount(ctx, "jellyfin")
 	}
