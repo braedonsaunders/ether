@@ -86,6 +86,42 @@ func TestSearchFrom(t *testing.T) {
 	}
 }
 
+// Where a digital or disc date is known, that is the home date, however early the
+// film is on television. A date on television counts where there is no other.
+func TestHomeDate(t *testing.T) {
+	now := executionTime
+	at := func(days int) time.Time { return now.Add(time.Duration(days) * day) }
+	never := time.Time{}
+	for _, tc := range []struct {
+		name       string
+		tv, disc   time.Time
+		offset     int
+		home       bool // no recording is too early any more
+		search     bool
+		from, date time.Time
+	}{
+		{"only television, passed", at(-5), never, 0, true, true, never, never},
+		{"only television, ahead", at(5), never, 0, false, false, at(5), at(5)},
+		{"only television, later by the offset", at(-5), never, 7, true, false, at(2), at(-5)},
+		{"television before digital", at(-5), at(30), 0, false, false, at(30), at(30)},
+		{"television before digital, later by the offset", at(-5), at(30), 7, false, false, at(37), at(30)},
+		{"television before digital, earlier by the offset", at(-5), at(5), -7, false, true, never, never},
+		{"digital before television", at(5), at(-5), 0, true, true, never, never},
+		{"digital before television, later by the offset", at(5), at(-5), 7, true, false, at(2), at(-5)},
+		{"neither", never, never, 0, false, false, at(75), never},
+		{"neither, with an offset", never, never, 7, false, false, at(75), never},
+	} {
+		film := filmIn(at(-45), tc.tv)
+		if film.HomeVideoReleased = tc.disc; tc.tv.IsZero() || !tc.disc.IsZero() && tc.disc.Before(tc.tv) {
+			film.HomeReleased = tc.disc // the earliest of all
+		}
+		f := SearchFrom(&film, HomeRules{OffsetDays: tc.offset}, now)
+		if f.Home != tc.home || f.Search != tc.search || !f.From.Equal(tc.from) || !f.Date.Equal(tc.date) {
+			t.Errorf("%s: %+v", tc.name, f)
+		}
+	}
+}
+
 // Before the home release a cinema recording or a screener is told by its name or
 // by what its source says; after it none is too early.
 func TestTooEarly(t *testing.T) {

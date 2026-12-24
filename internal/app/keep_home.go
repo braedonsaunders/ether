@@ -63,9 +63,13 @@ func (a *App) homeWaitsAt(ctx context.Context, films []core.Title, now time.Time
 	if err != nil {
 		return nil, err
 	}
+	video, err := a.catalog.HomeVideoReleases(ctx, keys)
+	if err != nil {
+		return nil, err
+	}
 	out, rules := map[core.RatingKey]keep.HomeWait{}, a.homeSettings()
 	for _, t := range films {
-		t.HomeReleased, t.HomeReleaseChecked = home[t.Key], true
+		t.HomeReleased, t.HomeVideoReleased, t.HomeReleaseChecked = home[t.Key], video[t.Key], true
 		if f := match.SearchFrom(&t, rules, now); f.Out && !f.Search {
 			out[t.Key] = keep.HomeWait{Date: f.Date, From: f.From}
 		}

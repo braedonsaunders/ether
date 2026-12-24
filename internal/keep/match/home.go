@@ -35,7 +35,7 @@ type Film struct {
 }
 
 // SearchFrom is the one rule for when Keep looks for a film by itself: once it
-// is out at home, as the catalogue's digital mode judges that, or a source has
+// is out at home (homeDate), as the catalogue's digital mode judges a date, or a source has
 // listed it so and the ranking takes a home release of it (homeTaken). One without
 // any date waits for one. One more than a year after its cinema date is searched:
 // the only home date known can be a new edition's. Anything but a film goes by
@@ -48,10 +48,7 @@ func SearchFrom(t *core.Title, r HomeRules, now time.Time) Film {
 	if t.Type != core.TypeMovie || t.ManualType != "" || t.Key.Kind() == core.KindLocal {
 		return f
 	}
-	var home time.Time
-	if t.HomeReleaseChecked {
-		home = t.HomeReleased
-	}
+	home := homeDate(t)
 	from, dated := catalog.MovieHomeReleaseFrom(t, home, r.OffsetDays)
 	f.Home = catalog.MovieHomeReleaseAdmitted(t, home, now, 0)
 	f.Out = f.Home || !t.Released.IsZero()
@@ -66,6 +63,18 @@ func SearchFrom(t *core.Title, r HomeRules, now time.Time) Film {
 		f.Date = home
 	}
 	return f
+}
+
+// homeDate is when film t is or was out at home, zero if that is not known: its
+// digital or disc date, and the one on television only where it has no such date.
+func homeDate(t *core.Title) time.Time {
+	switch {
+	case !t.HomeReleaseChecked:
+		return time.Time{}
+	case !t.HomeVideoReleased.IsZero():
+		return t.HomeVideoReleased
+	}
+	return t.HomeReleased
 }
 
 // homeTaken reports whether the ranking takes a home release of film t posted now,

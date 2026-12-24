@@ -278,7 +278,8 @@ week. A source that has listed a home release of it starts the search sooner,
 but not while such a release is refused as a likely fake: until a day before a
 known digital or disc date, or, when none is known, for 30 days after the cinema
 date. `homeRelease` has `date`, the known home release
-date, left out while none is known, and `searchFrom`, when Keep searches for
+date (the digital or disc one, or the one on television where no such date is
+known), left out while none is known, and `searchFrom`, when Keep searches for
 it at the latest. `search` looks for it at once.
 `unverified` is true for a bound copy that is not proven yet; nothing is
 searching for it. A title with a bound release has `release` (`name`,

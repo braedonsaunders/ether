@@ -739,9 +739,6 @@ func (c *Catalog) readTitleFactRowsAt(ctx context.Context, now time.Time, items 
 		group("'countries'", "country", "catalog_countries")
 	}
 	if set&factSet(core.FactHomeRelease) != 0 {
-		// Older rows may have an aggregate home date without a breakdown by release type.
-		homeVideo := `COALESCE((SELECT MIN(released_ts) FROM catalog_home_release_dates WHERE key=h.key AND kind IN (4,5)),
- CASE WHEN h.theatrical=-1 AND NOT EXISTS (SELECT 1 FROM catalog_home_release_dates WHERE key=h.key) THEN h.earliest_ts ELSE 0 END)`
 		from := sqliteKeys + ` CROSS JOIN catalog_home_release h ON h.key=r.key CROSS JOIN catalog_titles t ON t.key=h.key`
 		if pg {
 			// Drive both primary-key lookups from the request keys. A plain
@@ -757,7 +754,7 @@ func (c *Catalog) readTitleFactRowsAt(ctx context.Context, now time.Time, items 
 				) t`
 			keyedParts[len(parts)] = []any{batchJSON}
 		}
-		part("h.key", "'home'", "CAST(h.checked AS TEXT)", "CAST(h.earliest_ts AS TEXT)", "CAST(h.fallback_admitted AS TEXT)", "CAST(t.released_ts AS TEXT)", "CAST(t.year AS TEXT)", "CAST(COALESCE((SELECT MIN(released_ts) FROM catalog_home_release_dates WHERE key=h.key AND kind BETWEEN 1 AND 4),0) AS TEXT)", "CAST("+homeVideo+" AS TEXT)", "CAST(t.primary_released_ts AS TEXT)", from, "CAST(h.theatrical AS TEXT)")
+		part("h.key", "'home'", "CAST(h.checked AS TEXT)", "CAST(h.earliest_ts AS TEXT)", "CAST(h.fallback_admitted AS TEXT)", "CAST(t.released_ts AS TEXT)", "CAST(t.year AS TEXT)", "CAST(COALESCE((SELECT MIN(released_ts) FROM catalog_home_release_dates WHERE key=h.key AND kind BETWEEN 1 AND 4),0) AS TEXT)", "CAST("+homeVideoSQL+" AS TEXT)", "CAST(t.primary_released_ts AS TEXT)", from, "CAST(h.theatrical AS TEXT)")
 	}
 	if set&factSet(core.FactKeywords) != 0 {
 		group("'keywords'", "keyword", "catalog_keywords")

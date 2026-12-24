@@ -50,6 +50,11 @@ func TestKeptFilmsInCinemas(t *testing.T) {
 	out := film(9004, "Quiet Lantern", day(-200), day(-5), 0)
 	shown := film(9006, "Morning Ferry", day(-40), day(-5), 0)
 	dateless, homeOnly := film(9007, "Silver Meridian", time.Time{}, time.Time{}, 0), film(9008, "Copper Tide", time.Time{}, day(30), 0)
+	// On television before it is out on disc.
+	onTV := film(9009, "Amber Causeway", day(-40), day(-3), 0)
+	for kind, at := range map[int]time.Time{6: day(-3), 5: day(25)} {
+		exec(`INSERT INTO catalog_home_release_dates(key,country,kind,released_ts) VALUES(?,'US',?,?)`, int64(onTV), kind, unix(at))
+	}
 	adult := film(9005, "Hidden Meadow", day(-40), day(30), 1)
 
 	cfg := config.Defaults(t.TempDir())
@@ -84,12 +89,12 @@ func TestKeptFilmsInCinemas(t *testing.T) {
 		t.Errorf("the catalogue shows it: %v", err)
 	}
 
-	names, err := a.catalog.TitleNames(ctx, []core.RatingKey{dated, undated, ahead, out, dateless})
+	names, err := a.catalog.TitleNames(ctx, []core.RatingKey{dated, undated, ahead, out, dateless, onTV})
 	if err != nil {
 		t.Fatal(err)
 	}
 	waits, err := a.homeWaitsAt(ctx, names, now)
-	if want := (keep.HomeWait{Date: day(30), From: day(30)}); err != nil || len(waits) != 2 || waits[dated] != want || waits[undated] != (keep.HomeWait{From: day(80)}) {
+	if want := (keep.HomeWait{Date: day(30), From: day(30)}); err != nil || len(waits) != 3 || waits[dated] != want || waits[onTV] != (keep.HomeWait{Date: day(25), From: day(25)}) || waits[undated] != (keep.HomeWait{From: day(80)}) {
 		t.Errorf("waits %+v, %v", waits, err)
 	}
 
@@ -103,7 +108,7 @@ func TestKeptFilmsInCinemas(t *testing.T) {
 		t.Errorf("%+v, %v", f, err)
 	}
 
-	for key, want := range map[core.RatingKey]match.Film{dated: {Out: true, From: day(30), Date: day(30)}, shown: {Out: true, Home: true, Search: true}, dateless: {}, homeOnly: {From: day(30), Date: day(30)}} {
+	for key, want := range map[core.RatingKey]match.Film{dated: {Out: true, From: day(30), Date: day(30)}, shown: {Out: true, Home: true, Search: true}, dateless: {}, onTV: {Out: true, From: day(25), Date: day(25)}, homeOnly: {From: day(30), Date: day(30)}} {
 		title, err := a.keptTitle(ctx, key)
 		if err != nil {
 			t.Fatal(err)
