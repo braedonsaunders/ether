@@ -214,7 +214,7 @@ func (s *Service) rankForKeep(ctx context.Context, t *core.Title, profile string
 			review.Steps = append(review.Steps, ranked[i].keys.position)
 		}
 	}
-	if strict && len(out) == 0 {
+	if len(out) == 0 && (strict || coverage.Unjudged()) {
 		return nil, core.ErrSourceUnavailable
 	}
 	if review != nil {

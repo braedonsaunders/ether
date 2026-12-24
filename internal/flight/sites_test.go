@@ -250,6 +250,8 @@ var searchContracts = map[string]string{
 	"verifiedAmongAt":             "shared verificationEpoch NoteKeepEvidenceGap",
 	"subtitleVerdicts":            "shared subMiss NoteKeepEvidenceGap",
 	"seriesYearConflict":          "lane KeepWork SearchTVByYear",
+	"movieNamesake":               "lane KeepWork SearchMoviesByYear",
+	"askMovieNamesake":            "lane LocalResponse movieNamesakes",
 	"SearchAll":                   "outside searchWithOpts",
 	"hydrateSlice":                "outside hydrateTitleFacts",
 	"FillPosters":                 "outside TMDBConfigured",

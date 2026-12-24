@@ -18,6 +18,7 @@ import (
 // be asked again (GapOnly).
 type SearchCoverage struct {
 	missingEvidence atomic.Bool
+	unjudged        atomic.Bool // NoteKeepUnjudged
 	incomplete      atomic.Bool
 	// gapUntil is the earliest time, in Unix nanoseconds, a gap's indexer
 	// can be asked again; 0 for no gap.
@@ -142,6 +143,18 @@ func NoteKeepEvidenceGap(ctx context.Context) {
 		}
 	}
 }
+
+// NoteKeepUnjudged marks that one release was left out because nobody could say now
+// whether it is the title's. The others stand; if there are none, the title waits.
+func NoteKeepUnjudged(ctx context.Context) {
+	if KeepWork(ctx) {
+		for c := SearchCoverageFrom(ctx); c != nil; c = c.parent {
+			c.unjudged.Store(true)
+		}
+	}
+}
+
+func (c *SearchCoverage) Unjudged() bool { return c != nil && c.unjudged.Load() }
 
 func (c *SearchCoverage) MissingEvidence() bool {
 	return c != nil && c.missingEvidence.Load()

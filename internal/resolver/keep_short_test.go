@@ -125,7 +125,7 @@ func TestKeepMovieTitleCheck(t *testing.T) {
 				}
 				ctx, cov := core.WithSearchCoverage(ctx)
 				title := matrixTitle()
-				check := s.movieTitleCheck(ctx, title, searchRequestFor(title))
+				check := s.movieTitleCheck(ctx, title, searchRequestFor(title), true)
 				conflict := check != nil && check(other)
 				if conflict != tc.conflict || cov.MissingEvidence() != tc.gap {
 					t.Fatalf("conflict %t gap %t", conflict, cov.MissingEvidence())
