@@ -2,7 +2,6 @@ package app
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/discovery"
@@ -510,13 +509,13 @@ func (a *App) discoveryAccount(ctx context.Context, id int64) (account string, c
 	if err != nil {
 		return "", false, err
 	}
-	// Null while Plex did not say. Then it may be readable, and is not taken for
+	// None while Plex did not say. Then it may be readable, and is not taken for
 	// an account that is not there.
-	var pin sql.NullBool
-	if err := a.db.QueryRowContext(ctx, `SELECT plex_home_pin FROM auth_users WHERE id=?`, id).Scan(&pin); err != nil {
+	pin, err := a.users.HomePin(ctx, id)
+	if err != nil {
 		return "", false, err
 	}
-	account, connected = discoveryViewerAccount(u, a.users.HomeMember(id), pin.Bool, a.cfg.Read().Plex.Token)
+	account, connected = discoveryViewerAccount(u, a.users.HomeMember(id), pin, a.cfg.Read().Plex.Token)
 	return account, connected, nil
 }
 
