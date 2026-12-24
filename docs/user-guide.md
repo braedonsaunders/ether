@@ -631,6 +631,32 @@ matching TMDB title are left out of the library and counted inline beside the
 source's status, where you can also sync again or jump to the provider in
 **Sources › IPTV**.
 
+### Libraries of kept titles
+
+While Keep is switched on, a library can show what Ether keeps, in every app you
+turn on for it. Open **Libraries › New library** and choose one or more of these
+under **Kept titles**:
+
+- **Kept movies that are here** and **Kept TV shows that are here** show what
+  has a copy, in whichever version. A show is in it with its first episode. A title
+  that a list no longer keeps stays until its copy is gone, and a title whose copy is
+  gone leaves until there is a new one. While an account can't be reached, or a new
+  Usenet provider hasn't been asked yet, everything stays.
+- **Kept movies** and **Kept TV shows** show everything you keep, also what is
+  still looked for.
+
+A show has all its episodes in the library, and what isn't kept of it is streamed
+as usual. The library's rules make a part of it, for example only animation, and
+its name and who may open it are set as for any library.
+
+Such a library follows **New releases** and the limits of each viewer like every
+other: what they hide in Movies and TV Shows is hidden here too. Changes show within
+a minute or so.
+
+Making or deleting such a library keeps nothing and removes nothing. It can't be
+chosen as a list to keep, and a quality rule that names it is used for playing its
+titles, but not for choosing the profile a title is kept with.
+
 ## Console settings supplied by your host
 
 If a setting says it is set by the environment, Ether shows the active

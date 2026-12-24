@@ -61,6 +61,7 @@ export function LibrarySourceChoices({
       {error ? <ErrorPanel error={error} onRetry={onRetry} /> : null}
       {[
         { label: t("Included with Ether"), groups: ["builtin", "collection"] },
+        { label: t("Kept titles"), groups: ["kept"] },
         { label: t("Lists and discovery"), groups: ["list"] },
         { label: t("Integrations"), groups: ["arr"] },
         { label: t("IPTV"), groups: ["iptv"] },

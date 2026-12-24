@@ -4711,7 +4711,8 @@ export function createFakeServer(opts: FakeOptions = {}) {
       seg[1] === "catalogue-sources" &&
       seg[3] === "sync" &&
       (decodeURIComponent(seg[2] ?? "").startsWith("arr:") ||
-        decodeURIComponent(seg[2] ?? "").startsWith("iptv:"))
+        decodeURIComponent(seg[2] ?? "").startsWith("iptv:") ||
+        decodeURIComponent(seg[2] ?? "").startsWith("kept"))
     )
       return json({ running: true }, 202);
     if (seg[1] === "catalogue-sources")
@@ -4810,6 +4811,30 @@ export function createFakeServer(opts: FakeOptions = {}) {
               libraries: mockLibs
                 .filter((lib) => ((lib.sources as string[] | undefined) ?? []).includes(id))
                 .map((lib) => ({ id: lib.id, name: lib.name })),
+            };
+          }),
+          ...(
+            [
+              ["kept-here:movie", "Kept movies that are here", 214],
+              ["kept-here:show", "Kept TV shows that are here", 37],
+              ["kept:movie", "Kept movies", 231],
+              ["kept:show", "Kept TV shows", 41],
+            ] as const
+          ).map(([id, name, itemCount]) => {
+            const libraries = mockLibs
+              .filter((lib) => ((lib.sources as string[] | undefined) ?? []).includes(id))
+              .map((lib) => ({ id: lib.id, name: lib.name }));
+            return {
+              id,
+              name,
+              owner: "Keep",
+              group: "kept",
+              pluginId: undefined,
+              mediaTypes: [id.endsWith("show") ? "show" : "movie"],
+              enabled: true,
+              health: libraries.length ? "ok" : "unknown",
+              itemCount: libraries.length ? itemCount : undefined,
+              libraries,
             };
           }),
           {
