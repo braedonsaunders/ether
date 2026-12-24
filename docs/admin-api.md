@@ -272,10 +272,12 @@ the same as `not-held/no-release` (a search found nothing).
 `not-held/adds-off` means this server does not add for the title.
 `not-held/not-released` means the title is not out yet, or, with
 `homeRelease`, that it is a film in cinemas: Keep does not search for it
-before it is out at home. A source that has listed a home release of it starts
-the search sooner, but not while such a release is refused as a likely fake:
-until a day before a known digital or disc date, or, when none is known, for
-30 days after the cinema date. `homeRelease` has `date`, the known home release
+before it is out at home, unless films are available at once (the mode
+`immediate`). It looks at the dates again once a week, and daily in the last
+week. A source that has listed a home release of it starts the search sooner,
+but not while such a release is refused as a likely fake: until a day before a
+known digital or disc date, or, when none is known, for 30 days after the cinema
+date. `homeRelease` has `date`, the known home release
 date, left out while none is known, and `searchFrom`, when Keep searches for
 it at the latest. `search` looks for it at once.
 `unverified` is true for a bound copy that is not proven yet; nothing is
@@ -615,9 +617,9 @@ count) and:
 | `person` | Somebody searched the season just now and may pick a release first |
 | `held` | A torrent that is held may have the episodes and could not be read |
 | `account` | No account takes what was found |
-| `source` | No source can be asked. Without `until` there is none for it, and a new one starts it again |
-| `release` | It was searched often enough and nothing was found. A new episode, an edit of the show or a new source starts it again |
-| `sends` | Ten releases in a row brought no copy. It goes on at `until`, or once there is a new episode, a copy or an edit of the show |
+| `source` | No source can be asked. Without `until` there is none for it, and one that is added while the server runs starts it again |
+| `release` | It was searched often enough and nothing was found. A new episode, an edit of the show or a source that is added while the server runs starts it again |
+| `sends` | Ten jobs in a row ended without a copy, also those that added nothing. It goes on at `until`, or once there is a new episode, a copy or an edit of the show |
 | `pin` | Pins choose the releases of the episodes that are missing |
 | `no-search` | It cannot be searched as a season: specials, or a show that goes by date |
 | `retry` | It could not be read just now |
