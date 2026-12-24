@@ -1340,6 +1340,64 @@ func TestRestoreContradictedRow(t *testing.T) {
 	}
 }
 
+// An item of somebody else whose state the listing does not know is looked at and left
+// as it is: this restore neither added it nor chooses its files, also when the look
+// gets no answer at first.
+func TestRestoreUnknownStateOfAnothersItem(t *testing.T) {
+	for _, tc := range []struct {
+		name, kind, state string
+		converting        bool
+		want              RestoreOutcome
+		reason            error
+	}{
+		{"finished", config.DebridRealDebrid, "downloaded", false, RestorePresent, nil},
+		{"waits for its files", config.DebridRealDebrid, "waiting_files_selection", false, RestoreWaiting, errRestoreNotOurs},
+		{"is read by the provider", config.DebridRealDebrid, "waiting_files_selection", true, RestoreUnfinished, errRestoreUnfinished},
+		{"finished", config.DebridTorBox, "cached", false, RestorePresent, nil},
+	} {
+		for _, first := range []int{0, 429, 404} { // the status of the first look, 0 none
+			t.Run(fmt.Sprint(tc.kind, " ", tc.name, " ", first), func(t *testing.T) {
+				r := newRestoreRig(t, store.OpenTest(t), tc.kind)
+				r.items = []*restoredItem{{id: "700", hash: restoreHash, state: tc.state, selected: "1"}}
+				r.converting = tc.converting
+				run := r.mustBegin()
+				run.Restore(strings.Repeat("ce", 20), "another") // reads the listing
+				r.adds, r.selections = 0, 0
+				run.listing.items = map[string]ObservedItem{restoreHash: {Kind: ObservedTorrent, Hash: restoreHash, ID: "700", State: ObservedUnknown}}
+				if first != 0 {
+					r.itemAnswer = func(string) (int, string) { return first, "" }
+					got, reason, stop := run.Restore(restoreHash, "name")
+					if want := map[int]RestoreOutcome{429: RestoreSkipped, 404: RestoreUnclear}[first]; got != want || reason == nil || got.OpenAfter(stop) != (first == 429) || run.listing.unread[restoreHash] {
+						t.Errorf("without an answer: %s %v %v", got, reason, stop)
+					}
+					r.itemAnswer = nil
+					run.Close()
+					r.now = r.now.Add(time.Hour) // the pause is over
+					run = r.mustBegin()
+					run.Restore(strings.Repeat("ce", 20), "another")
+					r.adds, r.selections = 0, 0
+					run.listing.items = map[string]ObservedItem{restoreHash: {Kind: ObservedTorrent, Hash: restoreHash, ID: "700", State: ObservedUnknown}}
+				}
+				if got, reason, stop := run.Restore(restoreHash, "name"); got != tc.want || !errors.Is(reason, tc.reason) || stop != nil || r.adds+r.selections != 0 {
+					t.Errorf("%s %v %v, %d adds, %d selections", got, reason, stop, r.adds, r.selections)
+				}
+			})
+		}
+	}
+}
+
+// Without a main video the item is wanted whole, but only of a list that is complete.
+func TestRestoreChoosesOfAWholeList(t *testing.T) {
+	files := []File{{ID: "1", Path: "a.iso"}, {ID: "2"}}
+	for _, err := range []error{errNoVideo, fmt.Errorf("x: %w", ErrFilesIncomplete)} {
+		ticket := &keepTicket{}
+		f, got := ticket.chooseRestored(func([]File) (File, error) { return File{}, err })(files)
+		if whole := err == errNoVideo; ticket.wantsEveryFile() != whole || (got == nil) != whole || whole != (f.ID == "1") {
+			t.Errorf("%v: %+v %v, every file %t", err, f, got, ticket.wantsEveryFile())
+		}
+	}
+}
+
 // The provider says that it has the torrent already. A new listing then says
 // under which item; when none does, the row is unclear and the run goes on.
 // Neither says that the provider does not have it.

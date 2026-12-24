@@ -603,7 +603,7 @@ func (r *AccountRestore) onAccount(row ObservedItem, name string) (RestoreOutcom
 		}
 		return RestoreUnfinished, errRestoreUnfinished, nil
 	}
-	outcome, err := r.judge(row.Hash, name, row.ID, sent, false, nil)
+	outcome, err := r.judge(row, name, sent, false, nil)
 	if claim == "" || outcome != RestoreChoosing || r.listing.items[row.Hash].State != ObservedAwaitSelection {
 		return r.result(outcome, err)
 	}
@@ -622,7 +622,7 @@ func (r *AccountRestore) onAccount(row ObservedItem, name string) (RestoreOutcom
 		AllowDownload:   func() bool { return r.mayDownload() == nil },
 		AuthorizeSelect: r.maySelect(row.Hash, &selected),
 	})
-	outcome, reason, stop := r.result(r.judge(row.Hash, name, row.ID, true, selected, err))
+	outcome, reason, stop := r.result(r.judge(row, name, true, selected, err))
 	if !outcome.OpenAfter(stop) {
 		r.done[row.Hash] = restoredRow{outcome, reason}
 	}
@@ -703,27 +703,29 @@ func (r *AccountRestore) result(outcome RestoreOutcome, err error) (RestoreOutco
 	return outcome, err, nil
 }
 
-// judge says what became of a restore's item, by the item itself, whatever
+// judge says what became of an item of the account, by the item itself, whatever
 // the add's own steps (err) made of it: a finished item that answers to the
-// hash is restored, unless somebody chose only part of its files. selected:
+// hash is restored, unless somebody chose only part of its files. sent: this
+// restore added it, or may have. Anybody else's is left as it is. selected:
 // a file selection may have left. The error is err, or why the item could not
 // be read.
 //
-// Where files have to be chosen, nothing is final as long as no choice was
-// sent: a reading that failed, a provider that still reads the torrent and
-// a selection that something held back all leave the row open.
-func (r *AccountRestore) judge(hash, name, id string, sent, selected bool, err error) (RestoreOutcome, error) {
-	got := r.s.LookupKeepItem(r.ctx, r.e.config().ID, r.e.accountFP(), ObservedTorrent, id)
+// Where files of its own item have to be chosen, nothing is final as long as
+// no choice was sent: a reading that failed, a provider that still reads the
+// torrent and a selection that something held back all leave the row open.
+func (r *AccountRestore) judge(row ObservedItem, name string, sent, selected bool, err error) (RestoreOutcome, error) {
+	hash := row.Hash
+	got := r.s.LookupKeepItem(r.ctx, r.e.config().ID, r.e.accountFP(), row.Kind, row.ID)
 	known := got.Answer == KeepPresent && got.Hash == hash
 	state := ObservedUnknown
 	if known {
 		state = got.State
 	}
 	if known || got.Answer == KeepUnknown {
-		r.listing.items[hash] = ObservedItem{Kind: ObservedTorrent, Hash: hash, ID: id, State: state}
+		r.listing.items[hash] = ObservedItem{Kind: row.Kind, Hash: hash, ID: row.ID, State: state}
 	}
 	delete(r.listing.unread, hash)
-	unsent := r.selects() && !selected
+	unsent := sent && r.selects() && !selected
 	switch {
 	case known && state == ObservedFinished:
 		if inPart(got.files, hash, name) {
@@ -738,6 +740,8 @@ func (r *AccountRestore) judge(hash, name, id string, sent, selected bool, err e
 		return RestorePresent, err
 	case known && state.Failed():
 		return RestoreFailed, cmp.Or(err, errRestoreFailed)
+	case known && state == ObservedAwaitSelection && !sent:
+		return RestoreWaiting, cmp.Or(err, errRestoreNotOurs)
 	case known && state == ObservedAwaitSelection && errors.Is(err, ErrRestorePrivate):
 		return RestoreWaiting, ErrRestorePrivate
 	case known && state == ObservedAwaitSelection && !errors.Is(err, ErrBlockedFile) && (unsent || err == nil || passing(err) || restoreStops(err) || r.stopped() != nil):
@@ -746,6 +750,10 @@ func (r *AccountRestore) judge(hash, name, id string, sent, selected bool, err e
 		return RestoreChoosing, errRestoreConverting
 	case known:
 		return RestoreUnfinished, cmp.Or(err, errRestoreUnfinished)
+	case got.Answer == KeepUnknown && !sent && (passing(got.Err) || restoreStops(got.Err) || r.stopped() != nil):
+		return RestoreSkipped, got.Err // as present says it
+	case got.Answer == KeepUnknown && !sent:
+		return RestoreUnclear, cmp.Or(err, got.Err)
 	case got.Answer == KeepUnknown && (unsent || passing(got.Err) || r.stopped() != nil):
 		r.listing.unread[hash] = true
 		return RestoreUnread, got.Err
@@ -756,7 +764,7 @@ func (r *AccountRestore) judge(hash, name, id string, sent, selected bool, err e
 func (r *AccountRestore) outcome(hash, name string, rcpt KeepReceipt, selected bool, err error) (RestoreOutcome, error) {
 	switch {
 	case rcpt.ItemID != "":
-		return r.judge(hash, name, rcpt.ItemID, rcpt.Sent, selected, err)
+		return r.judge(ObservedItem{Kind: ObservedTorrent, Hash: hash, ID: rcpt.ItemID}, name, rcpt.Sent, selected, err)
 	case rcpt.QueueID != "":
 		return RestoreUnfinished, err
 	case KeepHeld(err):
@@ -858,11 +866,11 @@ func restoresAccount(ctx context.Context, a *claimAttempt) bool {
 }
 
 // chooseRestored is choose, except that an item without a main video is
-// wanted whole.
+// wanted whole. Of a list that is not complete nobody can say that.
 func (t *keepTicket) chooseRestored(choose func([]File) (File, error)) func([]File) (File, error) {
 	return func(files []File) (File, error) {
 		f, err := choose(files)
-		if err == nil || len(files) == 0 {
+		if err == nil || len(files) == 0 || errors.Is(err, ErrFilesIncomplete) {
 			return f, err
 		}
 		t.mu.Lock()
