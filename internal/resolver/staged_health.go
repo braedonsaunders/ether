@@ -157,7 +157,7 @@ func (c *stagedCheck) done(r core.StagedHealthResult) {
 	case r.Damaged():
 		s.unverify(ctx, c.verifyKeys)
 		s.recordUsenetVerdict(c.rel, c.nzb, false, r.Err.Error())
-		s.recordFailedValidation(ctx, c.rel, validation{rel: c.rel, healthChecked: true, err: r.Err, extraContentKeys: c.extraKeys})
+		s.recordFailedValidation(ctx, c.rel, validation{rel: c.rel, nzb: c.nzb, healthChecked: true, err: r.Err, extraContentKeys: c.extraKeys})
 		if c.evidence != nil && s.releaseHealth != nil {
 			s.releaseHealth.ObserveStaged(ctx, c.rel, c.healthKeys, c.nzb, r.Evidence, r.Err, false, false, true)
 		}

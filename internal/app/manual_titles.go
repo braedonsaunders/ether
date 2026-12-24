@@ -74,6 +74,15 @@ func (a *App) CreateManualTitle(ctx context.Context, input catalog.ManualTitleIn
 	var changed []int64
 	sortIDs := slices.Clone(input.Collections)
 	slices.Sort(sortIDs)
+	if a.collections != nil {
+		for _, id := range sortIDs {
+			if n, err := strconv.ParseInt(id, 10, 64); err == nil {
+				if err := a.collections.MayChange(ctx, n); err != nil {
+					return nil, err
+				}
+			}
+		}
+	}
 	title, err := a.catalog.CreateManualTitle(ctx, input, func(tx *sql.Tx, key core.RatingKey) error {
 		for _, id := range slices.Compact(sortIDs) {
 			changedID, err := collections.AddExplicitTitle(ctx, tx, id, key)

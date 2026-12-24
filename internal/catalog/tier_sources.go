@@ -86,9 +86,15 @@ var tierTouchSources = []touchSource{
 	{table: "state_playlists", column: "smart_uri", form: touchScan},
 	{table: "collections_members", column: "key", tierA: true},
 	// Titles the owner asked to keep ready, and the titles their chosen
-	// releases are bound to (an episode of a kept show).
+	// releases are bound to.
 	{table: "keep_titles", column: "title_key", tierA: true},
 	{table: "keep_bindings", column: "title_key", tierA: true},
+	// The episodes of a kept show: their dates and numbers decide what is kept.
+	{table: "keep_members", column: "title_key", tierA: true},
+	// Kept for a while after the title is no longer kept, and shown with it.
+	{table: "keep_history", column: "title_key", tierA: true},
+	// What the lists that keep titles have on them, kept yet or not.
+	{table: "keep_list_titles", column: "title_key", tierA: true},
 	{table: "arr_titles", column: "key", tierA: true},
 	{table: "local_files", column: "title_key", tierA: true, where: "match_state='matched'"},
 	// Imported folder overrides store a bare TMDB id.
@@ -224,7 +230,9 @@ var tierUntouchedTables = []string{
 	// Jobs reference a permanent keep_bindings row, already a touch
 	// source. Other keep metadata carries no title keys; an open dispatch
 	// names its job's title only to find it, and is removed when settled.
-	"keep_reasons", "keep_holds", "keep_routes", "keep_account_reads", "keep_jobs", "keep_dispatches",
+	"keep_reasons", "keep_holds", "keep_routes", "keep_account_reads", "keep_account_freezes", "keep_identities", "keep_jobs", "keep_dispatches", "keep_candidates", "keep_list", "keep_list_reads", "keep_copy_turns", "keep_exclusions", "keep_season_searches", "keep_season_candidates", "keep_seasons", "keep_show_choices", "keep_alerts", "keep_lists", "keep_account_full",
+	"keep_losses", "keep_repairs", "keep_replaced", // A loss names a keep, a repair its torrent, a replaced copy both.
+	"keep_grabs", // Download receipts name releases, not titles.
 	// Per-viewer Home generations hold no title references.
 	"state_watch_listing", "state_continue_hidden_revision", "state_playlists_revision", "watchlist_items_revision",
 	// Continue Watching projects episode keys from history and watch state,

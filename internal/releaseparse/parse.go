@@ -313,6 +313,17 @@ func parseName(name string) core.ReleaseInfo {
 	return info
 }
 
+// RepackNumber is the number of a numbered repack ("REPACK2"), or 0.
+func RepackNumber(name string) int {
+	n := 0
+	for _, m := range reNumberedRepack.FindAllString(strings.ReplaceAll(name, "_", " "), -1) {
+		if v, err := strconv.Atoi(m[len("repack"):]); err == nil && v < 100 {
+			n = max(n, v)
+		}
+	}
+	return n
+}
+
 func parseRevision(spaced string, floor int) int {
 	if m := reRevisionSuffix.FindStringSubmatch(spaced); m != nil {
 		if n, err := strconv.Atoi(m[1]); err == nil && n >= 2 {

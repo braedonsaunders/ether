@@ -391,6 +391,9 @@ func (c *Catalog) RefreshSchedule(ctx context.Context, show core.RatingKey) (nex
 		return time.Time{}, nil
 	}
 
+	if show.TMDB() == 0 {
+		return time.Time{}, nil // TMDB does not have it
+	}
 	t, err := c.getShow(ctx, show.TMDB())
 	if err != nil {
 		return time.Time{}, err

@@ -25,6 +25,13 @@ admin/admin.go routes GET /api/frontends/{id}/health | read
 admin/admin.go routes GET /api/frontends/{id}/settings | read
 admin/admin.go routes GET /api/frontends/{id}/status | read
 admin/admin.go routes GET /api/health | read
+admin/admin.go routes GET /api/kept | read
+admin/admin.go routes GET /api/kept-lists | read
+admin/admin.go routes GET /api/kept-lists/{id}/titles | read
+admin/admin.go routes GET /api/kept/{key} | read
+admin/admin.go routes GET /api/kept/{key}/candidates | read
+admin/admin.go routes GET /api/kept/{key}/preview | read
+admin/admin.go routes GET /api/kept/{key}/season-candidates | read
 admin/admin.go routes GET /api/llm/health | read
 admin/admin.go routes GET /api/llm/providers | read
 admin/admin.go routes GET /api/logs | read
@@ -442,6 +449,8 @@ plugins/remote/host.go NewHostHandler GET /ether/plugin-host/viewers/granted | p
 plugins/remote/host.go NewHostHandler GET /ether/plugin-host/viewers/{viewerId}/history | protocol
 ratings/http.go Router GET /settings | read
 resolver/console_http.go ConsoleHandler * / | shell
+resolver/console_http.go ConsoleHandler GET /arr | read
+resolver/console_http.go ConsoleHandler GET /arr/{connection}/profiles | read
 resolver/console_http.go ConsoleHandler GET /blocklist | read
 resolver/console_http.go ConsoleHandler GET /dictionarry/{app}/profiles | derived
 resolver/console_http.go ConsoleHandler GET /history | read

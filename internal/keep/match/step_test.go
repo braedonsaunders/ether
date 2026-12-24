@@ -3,9 +3,11 @@ package match
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -61,6 +63,8 @@ func TestFileFit(t *testing.T) {
 		{"two versions", episode, []debrid.KeepFile{file("A/" + member), file("B/" + member)}, ""},
 		{"single season", episode, []debrid.KeepFile{file("Signal.E02.mkv")}, "Signal.E02.mkv"},
 		{"duplicate", episode, []debrid.KeepFile{file(member), file(member)}, ""},
+		{"unknown size", episode, []debrid.KeepFile{{Path: member, Selected: true}}, ""},
+		{"unknown size beside it", episode, []debrid.KeepFile{{Path: "Signal.S01E01.mkv", Selected: true}, file(member)}, member},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			release := core.Release{}
@@ -94,7 +98,8 @@ func fixture(t *testing.T) (Sources, keep.Job) {
 	ctx := t.Context()
 	db := store.OpenTest(t)
 	s := keep.NewStore(db, nil)
-	v := must(vault.Open(ctx, vault.Options{Dir: t.TempDir(), DB: db}))
+	testDBs.Store(s, db)
+	v := must(vault.Open(ctx, vault.Options{Dir: t.TempDir(), DB: db, Sealer: must(config.Open(t.TempDir())), NeededFiles: s.NZBFiles}))
 	k := must(s.Add(ctx, keep.Keep{TitleKey: episode.Key, Profile: "HD"}, keep.Reason{Reason: "owner", Source: "1"}))
 	j := must(s.AddJob(ctx, keep.Job{KeepID: k.ID, Kind: keep.JobAdd}))
 	return Sources{RemovalStarted: noRemoval, Store: s, Vault: v, Title: func(context.Context, core.RatingKey) (*core.Title, error) { return &episode, nil },
@@ -106,10 +111,11 @@ func TestOverlap(t *testing.T) {
 	ctx, stop := context.WithCancel(t.Context())
 	defer stop()
 	s, j := fixture(t)
-	show := must(s.Store.Add(ctx, keep.Keep{TitleKey: core.ShowKey(2), Scope: keep.ScopeShow, Profile: "HD"}, keep.Reason{Reason: "owner"}))
-	j2 := must(s.Store.AddJob(ctx, keep.Job{KeepID: show.ID, TitleKey: episode.Key, Kind: keep.JobAdd}))
+	second := must(s.Store.Add(ctx, keep.Keep{TitleKey: episode.Key, Slot: "second", Profile: "HD"}, keep.Reason{Reason: "owner"}))
+	j2 := must(s.Store.AddJob(ctx, keep.Job{KeepID: second.ID, Kind: keep.JobAdd}))
 	// The next title ends leadership after both matching transactions.
-	must(s.Store.AddJob(ctx, keep.Job{KeepID: show.ID, TitleKey: core.EpisodeKey(2, 1, 3), Kind: keep.JobAdd}))
+	last := must(s.Store.Add(ctx, keep.Keep{TitleKey: core.EpisodeKey(2, 1, 3), Profile: "HD"}, keep.Reason{Reason: "owner"}))
+	must(s.Store.AddJob(ctx, keep.Job{KeepID: last.ID, Kind: keep.JobAdd}))
 	searches, lists, reads := 0, 0, 0
 	s.Title = func(ctx context.Context, key core.RatingKey) (*core.Title, error) {
 		if key != episode.Key {
@@ -134,7 +140,7 @@ func TestOverlap(t *testing.T) {
 	s.Inventories = func(ctx context.Context) []debrid.KeepInventory {
 		checkLane(ctx)
 		lists++
-		return []debrid.KeepInventory{{ProviderID: "one", CredentialFP: "cred", Fingerprint: "a", Err: debrid.ErrListIncomplete, Items: map[string][]debrid.KeepItem{fixtureHash: {{ID: "left"}, {ID: "right"}}},
+		return []debrid.KeepInventory{{ProviderID: "one", CredentialFP: "cred", Fingerprint: "a", Err: debrid.ErrListIncomplete, Items: map[string][]debrid.KeepItem{fixtureHash: {{ID: "left", State: debrid.ObservedFinished}, {ID: "right", State: debrid.ObservedFinished}}},
 			Files: func(ctx context.Context, h, id string) ([]debrid.KeepFile, error) {
 				checkLane(ctx)
 				reads++
@@ -142,9 +148,9 @@ func TestOverlap(t *testing.T) {
 			}}}
 	}
 	c := cluster.NewSolo(cluster.Local{Roles: config.NodeRoles{config.RoleServer}, Identity: cluster.Identity{NodeID: "node"}}, nil)
-	runner.Runner{Store: s.Store, Cluster: c, NewPass: s.LeaderPass}.Run(ctx)
+	runner.Runner{Store: s.Store, Cluster: c, Enabled: func() bool { return true }, NewPass: s.LeaderPass}.Run(ctx)
 	ctx = t.Context()
-	if searches != 1 || lists != 1 || reads != 2 {
+	if searches != 2 || lists != 1 || reads != 2 { // a match is decided for each job, from files read once
 		t.Fatal(searches, lists, reads)
 	}
 	var hold int64
@@ -176,7 +182,7 @@ func TestNegativeEvidence(t *testing.T) {
 		{"busy", debrid.KeepInventory{ProviderID: "p", Err: core.ErrWaitingForSlot}, runner.Retry},
 		{"unknown identity", debrid.KeepInventory{ProviderID: "p"}, runner.AccountUnreadable},
 		{"truncated", debrid.KeepInventory{ProviderID: "p", Fingerprint: "f", Err: debrid.ErrListIncomplete}, runner.AccountUnreadable},
-		{"pending", debrid.KeepInventory{ProviderID: "p", CredentialFP: "cred", Fingerprint: "f", Items: map[string][]debrid.KeepItem{fixtureHash: {{ID: "x", Pending: true}}}}, runner.Downloading},
+		{"pending", debrid.KeepInventory{ProviderID: "p", CredentialFP: "cred", Fingerprint: "f", Items: map[string][]debrid.KeepItem{fixtureHash: {{ID: "x", State: debrid.ObservedTransfer}}}}, runner.Downloading},
 		{"no match", debrid.KeepInventory{ProviderID: "p", Fingerprint: "f"}, runner.AwaitingAdd},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -212,12 +218,15 @@ func TestIdentityAndBudget(t *testing.T) {
 	current := true
 	var items []debrid.KeepItem
 	for i := range maxDetails + 1 {
-		items = append(items, debrid.KeepItem{ID: fmt.Sprint(i)})
+		items = append(items, debrid.KeepItem{ID: fmt.Sprint(i), State: debrid.ObservedFinished})
 	}
 	hits := 0
 	s.Inventories = func(context.Context) []debrid.KeepInventory {
 		return []debrid.KeepInventory{{ProviderID: "p", CredentialFP: "cred", Fingerprint: "fp", Items: map[string][]debrid.KeepItem{fixtureHash: items},
-			Current: func() bool { return current }, Files: func(_ context.Context, h, id string) ([]debrid.KeepFile, error) {
+			Current: func() bool { return current }, Files: func(ctx context.Context, h, id string) ([]debrid.KeepFile, error) {
+				if err := debrid.SpendKeepRequest(ctx); err != nil {
+					return nil, err
+				}
 				hits++
 				if id == fmt.Sprint(maxDetails) {
 					return []debrid.KeepFile{file(member)}, nil
@@ -245,59 +254,13 @@ func TestIdentityAndBudget(t *testing.T) {
 	}
 }
 
-func TestUsenetMember(t *testing.T) {
-	s, j := fixture(t)
-	ctx := t.Context()
-	const raw = `<nzb><file subject="Signal.S01E02.mkv" poster="A"><groups><group>test</group></groups><segments><segment bytes="512" number="1">aa@a</segment></segments></file></nzb>`
-	k := must(s.Vault.Put(ctx, vault.PutRequest{Release: core.Release{ID: "parent", IndexerID: "idx"}, NZB: []byte(raw)}))
-	check(t, s.Vault.SetLayout(ctx, k, vault.Layout{Members: []vault.Member{{Name: member, Size: 1 << 30, Season: 1, Episode: 2}}}))
-	check(t, s.Vault.MarkHealth(ctx, k, vault.HealthOK))
-	s.UsenetFingerprint = "server"
-	s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
-		r := pack
-		r.Protocol = ""
-		r.InfoHash = ""
-		return []core.Release{r}, nil
-	}
-	now := must(s.Store.DatabaseTime(ctx))
-	for _, tc := range []struct {
-		health vault.Health
-		age    time.Duration
-		want   runner.Verdict
-	}{
-		{vault.HealthUnknown, time.Minute, runner.Unverified}, {vault.HealthOK, time.Hour, runner.Unverified}, {vault.HealthDead, time.Minute, runner.Unverified}, {vault.HealthOK, time.Minute, runner.Matched},
-		// The same result must park after an earlier successful binding.
-		{vault.HealthOK, time.Hour, runner.Unverified},
-	} {
-		s.MemberHealth = func(_ context.Context, key vault.Key, m vault.Member) (vault.Health, time.Time) {
-			if key != k || m.Name != member {
-				t.Fatal("wrong member")
-			}
-			return tc.health, now.Add(-tc.age)
-		}
-		r := s.NewPass().Run(ctx, j)
-		if r.Verdict != tc.want {
-			t.Fatal(tc, r)
-		}
-		if r.Verdict == runner.Matched {
-			defer r.Release()
-			check(t, r.Publish(ctx, s.Store, j))
-			b := must(s.Store.Bindings(ctx, j.KeepID))[0]
-			h := must(s.Store.Hold(ctx, b.HoldID))
-			if h.ContentKey != string(k) || !strings.HasPrefix(h.ContentKey, "nzb:") || h.Protocol != "usenet" {
-				t.Fatal(h)
-			}
-		}
-	}
-}
-
 func TestVaultEvictionAndRecovery(t *testing.T) {
 	ctx := t.Context()
 	s, j := fixture(t)
 	j = leaseJob(t, s, j)
 	s.Vault.(vault.Capper).SetCapBytes(1)
 	s.Inventories = func(context.Context) []debrid.KeepInventory {
-		return []debrid.KeepInventory{{ProviderID: "p", CredentialFP: "cred", Fingerprint: "fp", Items: map[string][]debrid.KeepItem{fixtureHash: {{ID: "a"}}}, Files: func(context.Context, string, string) ([]debrid.KeepFile, error) {
+		return []debrid.KeepInventory{{ProviderID: "p", CredentialFP: "cred", Fingerprint: "fp", Items: map[string][]debrid.KeepItem{fixtureHash: {{ID: "a", State: debrid.ObservedFinished}}}, Files: func(context.Context, string, string) ([]debrid.KeepFile, error) {
 			return []debrid.KeepFile{file(member)}, nil
 		}}}
 	}
@@ -322,10 +285,7 @@ func TestVaultEvictionAndRecovery(t *testing.T) {
 	if _, err := s.Vault.Get(ctx, key); !errors.Is(err, vault.ErrNotFound) {
 		t.Fatalf("unbound hold retained %v", err)
 	}
-	if retry := step.Run(ctx, j); retry.Verdict != runner.Retry {
-		t.Fatal("published an evicted descriptor")
-	}
-	recovered := s.NewPass().Run(ctx, j)
+	recovered := step.Run(ctx, j) // the same pass writes it again
 	if recovered.Verdict != runner.Matched {
 		t.Fatal(recovered)
 	}
@@ -337,8 +297,8 @@ func TestProfileAndAccountIsolation(t *testing.T) {
 	ctx := t.Context()
 	s, j := fixture(t)
 	j = leaseJob(t, s, j)
-	show := must(s.Store.Add(ctx, keep.Keep{TitleKey: core.ShowKey(2), Scope: keep.ScopeShow, Profile: "4K"}, keep.Reason{Reason: "owner"}))
-	other := must(s.Store.AddJob(ctx, keep.Job{KeepID: show.ID, TitleKey: j.TitleKey, Kind: keep.JobAdd}))
+	second := must(s.Store.Add(ctx, keep.Keep{TitleKey: j.TitleKey, Slot: "second", Profile: "4K"}, keep.Reason{Reason: "owner"}))
+	other := must(s.Store.AddJob(ctx, keep.Job{KeepID: second.ID, Kind: keep.JobAdd}))
 	s.Search = func(_ context.Context, _ *core.Title, profile string) ([]core.Release, error) {
 		if profile == "HD" {
 			return []core.Release{pack}, nil
@@ -348,7 +308,7 @@ func TestProfileAndAccountIsolation(t *testing.T) {
 	s.Inventories = func(context.Context) []debrid.KeepInventory {
 		var out []debrid.KeepInventory
 		for _, fp := range []string{"old", "new"} {
-			out = append(out, debrid.KeepInventory{ProviderID: "p", CredentialFP: "cred", Fingerprint: fp, Items: map[string][]debrid.KeepItem{fixtureHash: {{ID: "a"}}},
+			out = append(out, debrid.KeepInventory{ProviderID: "p", CredentialFP: "cred", Fingerprint: fp, Items: map[string][]debrid.KeepItem{fixtureHash: {{ID: "a", State: debrid.ObservedFinished}}},
 				Files: func(context.Context, string, string) ([]debrid.KeepFile, error) {
 					if fp == "old" {
 						return []debrid.KeepFile{file("wrong.mkv")}, nil
@@ -387,7 +347,7 @@ func TestCandidateContinuation(t *testing.T) {
 	}
 	s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return releases, nil }
 	s.Inventories = func(context.Context) []debrid.KeepInventory {
-		return []debrid.KeepInventory{{ProviderID: "p", CredentialFP: "cred", Fingerprint: "fp", Items: map[string][]debrid.KeepItem{releases[maxCandidates].InfoHash: {{ID: "last"}}},
+		return []debrid.KeepInventory{{ProviderID: "p", CredentialFP: "cred", Fingerprint: "fp", Items: map[string][]debrid.KeepItem{releases[maxCandidates].InfoHash: {{ID: "last", State: debrid.ObservedFinished}}},
 			Files: func(context.Context, string, string) ([]debrid.KeepFile, error) {
 				return []debrid.KeepFile{file(member)}, nil
 			}}}
@@ -421,19 +381,22 @@ func TestPickedSource(t *testing.T) {
 	if r := step.Run(ctx, j); r.Verdict != runner.Retry {
 		t.Fatal("invalid pick reused a cached decision")
 	}
-	j.ResumeRelease = Resume{Version: 1, Source: "different", Release: pack.ID}.encode()
-	if r := step.Run(ctx, j); r.Publish != nil || len(r.Attempts) > 0 {
+	other := pickOf(pack)
+	other.Source = "different"
+	j.ResumeRelease = other.encode()
+	if r := step.Run(ctx, j); r.Publish != nil || r.Settle != nil || r.Verdict == runner.Matched {
 		t.Fatal("substituted another source")
 	}
 }
 
 func TestDetailCeiling(t *testing.T) {
-	p := Sources{}.NewPass().(*pass)
+	s, _ := fixture(t)
+	p := Sources{Store: s.Store}.NewPass().(*pass)
 	a := debrid.KeepInventory{CredentialFP: "cred", Fingerprint: "account", ProviderID: "p", Files: func(context.Context, string, string) ([]debrid.KeepFile, error) {
 		return []debrid.KeepFile{file(member)}, nil
 	}}
 	for i := range 1050 {
-		b := probes{left: 1, items: sha256.New()}
+		b := probes{items: sha256.New()}
 		must(p.files(t.Context(), a, fixtureHash, fmt.Sprint(i), &b))
 	}
 	if len(p.details) > 1024 || p.detailBytes > 8<<20 {
@@ -451,7 +414,7 @@ func TestDescriptorRequiresReadback(t *testing.T) {
 	ctx := t.Context()
 	s, j := fixture(t)
 	s.Inventories = func(context.Context) []debrid.KeepInventory {
-		return []debrid.KeepInventory{{ProviderID: "p", CredentialFP: "cred", Fingerprint: "fp", Items: map[string][]debrid.KeepItem{fixtureHash: {{ID: "a"}}}, Files: func(context.Context, string, string) ([]debrid.KeepFile, error) {
+		return []debrid.KeepInventory{{ProviderID: "p", CredentialFP: "cred", Fingerprint: "fp", Items: map[string][]debrid.KeepItem{fixtureHash: {{ID: "a", State: debrid.ObservedFinished}}}, Files: func(context.Context, string, string) ([]debrid.KeepFile, error) {
 			return []debrid.KeepFile{file(member)}, nil
 		}}}
 	}
@@ -478,11 +441,14 @@ func TestProbeIdentityChange(t *testing.T) {
 	s, j := fixture(t)
 	var items []debrid.KeepItem
 	for i := range maxDetails + 1 {
-		items = append(items, debrid.KeepItem{ID: fmt.Sprint(i)})
+		items = append(items, debrid.KeepItem{ID: fmt.Sprint(i), State: debrid.ObservedFinished})
 	}
 	fp := "old"
 	s.Inventories = func(context.Context) []debrid.KeepInventory {
-		return []debrid.KeepInventory{{ProviderID: "p", CredentialFP: "cred", Fingerprint: fp, Items: map[string][]debrid.KeepItem{fixtureHash: items}, Files: func(context.Context, string, string) ([]debrid.KeepFile, error) {
+		return []debrid.KeepInventory{{ProviderID: "p", CredentialFP: "cred", Fingerprint: fp, Items: map[string][]debrid.KeepItem{fixtureHash: items}, Files: func(ctx context.Context, _, _ string) ([]debrid.KeepFile, error) {
+			if err := debrid.SpendKeepRequest(ctx); err != nil {
+				return nil, err
+			}
 			return []debrid.KeepFile{file("wrong.mkv")}, nil
 		}}}
 	}
@@ -498,7 +464,9 @@ func TestProbeIdentityChange(t *testing.T) {
 	}
 }
 
-func TestKeepUnverifiedOrder(t *testing.T) {
+// While Usenet is held back an NZB among the results says nothing and changes
+// no verdict, also when Ether has it.
+func TestHeldBackNZBChangesNoVerdict(t *testing.T) {
 	s, j := fixture(t)
 	ctx := t.Context()
 	const raw = `<nzb><file subject="Signal.S01E02.mkv" poster="A"><groups><group>test</group></groups><segments><segment bytes="512" number="1">aa@a</segment></segments></file></nzb>`
@@ -510,7 +478,7 @@ func TestKeepUnverifiedOrder(t *testing.T) {
 		name string
 		want runner.Verdict
 	}{
-		{"slot", runner.Retry}, {"account", runner.AccountUnreadable}, {"budget", runner.Retry}, {"pending", runner.Downloading}, {"search", runner.Retry}, {"alone", runner.Unverified},
+		{"slot", runner.Retry}, {"account", runner.AccountUnreadable}, {"budget", runner.Retry}, {"pending", runner.Downloading}, {"search", runner.Retry}, {"alone", runner.AwaitingAdd},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			inv := debrid.KeepInventory{ProviderID: "p", Fingerprint: "f"}
@@ -522,7 +490,7 @@ func TestKeepUnverifiedOrder(t *testing.T) {
 			case "account":
 				inv.Err = debrid.ErrListIncomplete
 			case "pending":
-				inv.Items = map[string][]debrid.KeepItem{fixtureHash: {{ID: "queued", Pending: true}}}
+				inv.Items = map[string][]debrid.KeepItem{fixtureHash: {{ID: "queued", State: debrid.ObservedTransfer}}}
 			case "budget":
 				for i := range maxCandidates {
 					r := pack
@@ -535,22 +503,17 @@ func TestKeepUnverifiedOrder(t *testing.T) {
 			s.Inventories = func(context.Context) []debrid.KeepInventory { return []debrid.KeepInventory{inv} }
 			s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return rows, searchErr }
 			got := s.NewPass().Run(ctx, j)
-			if got.Verdict != tc.want || len(got.Attempts) == 0 || got.Attempts[0].Outcome != "health-unverified" {
-				t.Fatalf("got %v want %v first %v", got.Verdict, tc.want, got.Attempts[:min(1, len(got.Attempts))])
-			}
-			if tc.name == "budget" {
-				next := j
-				next.ResumeRelease = got.ResumeRelease
-				if res := s.NewPass().Run(ctx, next); res.Verdict != runner.Unverified {
-					t.Errorf("forgot earlier unverified member: %v", res.Verdict)
-				}
+			if got.Verdict != tc.want || slices.ContainsFunc(got.Attempts, func(a keep.Attempt) bool { return a.ReleaseID == nzb.ID }) {
+				t.Fatalf("got %v want %v: %v", got.Verdict, tc.want, got.Attempts)
 			}
 		})
 	}
 }
 
 // Errors that only a change or an owner action can clear are permanent, so
-// the job waits with no deadline; other failures keep their retry timer.
+// the job waits with no deadline; other failures keep their retry timer. An
+// episode missing from the catalogue can be there again: its job says so and
+// waits with a deadline.
 func TestPermanentStepErrors(t *testing.T) {
 	ctx := t.Context()
 	other := core.Title{Key: core.EpisodeKey(2, 1, 3), Type: core.TypeEpisode, Season: 1, Episode: 3}
@@ -558,26 +521,46 @@ func TestPermanentStepErrors(t *testing.T) {
 		name      string
 		edit      func(*Sources, *keep.Job)
 		permanent bool
+		waits     bool
 	}{
-		{"keep gone", func(_ *Sources, j *keep.Job) { j.KeepID += 1000 }, true},
-		{"pick with an unusable identity", func(_ *Sources, j *keep.Job) { j.Reason = keep.ReasonPicked }, true},
-		{"title missing from the catalogue", func(s *Sources, _ *keep.Job) {
+		{"keep gone", func(_ *Sources, j *keep.Job) { j.KeepID += 1000 }, true, false},
+		{"pick with an unusable identity", func(_ *Sources, j *keep.Job) { j.Reason = keep.ReasonPicked }, true, false},
+		{"film missing from the catalogue", func(s *Sources, j *keep.Job) {
+			j.TitleKey = core.MovieKey(1)
 			s.Title = func(context.Context, core.RatingKey) (*core.Title, error) { return nil, core.ErrNotFound }
-		}, true},
+		}, true, false},
+		{"episode missing from the catalogue", func(s *Sources, _ *keep.Job) {
+			s.Title = func(context.Context, core.RatingKey) (*core.Title, error) { return nil, core.ErrNotFound }
+		}, false, true},
 		{"no title", func(s *Sources, _ *keep.Job) {
 			s.Title = func(context.Context, core.RatingKey) (*core.Title, error) { return nil, nil }
-		}, true},
+		}, false, true},
 		{"another title", func(s *Sources, _ *keep.Job) {
 			s.Title = func(context.Context, core.RatingKey) (*core.Title, error) { return &other, nil }
-		}, true},
+		}, true, false},
+		{"another title, of a row that knows its episode", func(s *Sources, _ *keep.Job) {
+			db, _ := testDBs.Load(s.Store)
+			must(db.(*sql.DB).ExecContext(ctx, `UPDATE keep_bindings SET story='tmdb:50'`))
+			s.Title = func(context.Context, core.RatingKey) (*core.Title, error) {
+				t := other
+				t.IDs.TMDB = 99
+				return &t, nil
+			}
+		}, true, false},
 		{"catalogue unreachable", func(s *Sources, _ *keep.Job) {
 			s.Title = func(context.Context, core.RatingKey) (*core.Title, error) { return nil, errors.New("timeout") }
-		}, false},
+		}, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, j := fixture(t)
 			tc.edit(&s, &j)
 			r := s.NewPass().Run(ctx, j)
+			if tc.waits {
+				if r.Err != nil || r.Verdict != runner.Renumbered {
+					t.Fatalf("%+v", r)
+				}
+				return
+			}
 			if r.Err == nil || runner.IsPermanent(r.Err) != tc.permanent {
 				t.Fatalf("error %v, permanent %v, want %v", r.Err, runner.IsPermanent(r.Err), tc.permanent)
 			}

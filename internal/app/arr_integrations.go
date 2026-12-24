@@ -14,6 +14,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/route"
+	"github.com/braedonsaunders/ether/internal/resolver"
 	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/google/uuid"
 )
@@ -41,6 +42,31 @@ func (a *App) arrConnection(source string) (config.ArrIntegration, bool) {
 		}
 	}
 	return config.ArrIntegration{}, false
+}
+
+// arrQualityConnections are the connections a quality profile can come from.
+// They are named without their address and key.
+func (a *App) arrQualityConnections() []resolver.ArrConnection {
+	out := []resolver.ArrConnection{}
+	for _, row := range a.cfg.Read().ArrIntegrations {
+		if !row.Disabled {
+			out = append(out, resolver.ArrConnection{ID: row.ID, App: row.Kind, Name: row.Name})
+		}
+	}
+	return out
+}
+
+func (a *App) readArrQuality(ctx context.Context, connection string, formats bool) (resolver.ArrQuality, error) {
+	row, ok := a.arrConnection(connection)
+	if !ok {
+		return resolver.ArrQuality{}, core.ErrNotFound
+	}
+	out := resolver.ArrQuality{App: row.Kind}
+	var err error
+	if out.Profiles, err = collections.ReadArrQualityProfiles(ctx, row); err == nil && formats {
+		out.Formats, err = collections.ReadArrCustomFormats(ctx, row)
+	}
+	return out, err
 }
 
 type arrIntegrationDTO struct {

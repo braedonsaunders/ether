@@ -100,6 +100,8 @@ type Service struct {
 	images              *artwork.Images
 	catCfg              func() config.Catalog
 	scopeMembers        func(context.Context, core.LibraryID, []core.RatingKey) (map[core.RatingKey]bool, error)
+	mayChange           func(context.Context, int64) error // WithReader
+	deleted             func(context.Context, int64)
 	pluginCardPolicy    func(context.Context, *core.User) (string, []any, error)
 	pluginMemberAccess  func(context.Context, *core.User, []core.RatingKey) (map[core.RatingKey]bool, error)
 	librarySections     func(context.Context) map[int]core.MediaType
@@ -117,12 +119,12 @@ type Service struct {
 	buildBudget            time.Duration
 	maxPluginBuildsPerTick int
 
-	mu            sync.Mutex
-	airGate       chan struct{} // context-aware admission to serialized air-date refreshes
-	remoteGate    chan struct{} // bounds concurrent background remote-list builds
-	members       map[int64]*memberSet
-	failed        map[buildKey]time.Time
-	pluginRetries map[int64]pluginRefreshRetry
+	mu             sync.Mutex
+	airGate        chan struct{} // context-aware admission to serialized air-date refreshes
+	remoteGate     chan struct{} // bounds concurrent background remote-list builds
+	members        map[int64]*memberSet
+	failed         map[buildKey]time.Time
+	refreshRetries map[int64]refreshRetry
 	// scan keeps the next scheduled refresh of each collection.
 	scan            dueScan
 	providerRefresh map[string]time.Time
@@ -381,6 +383,7 @@ type memberSet struct {
 	hash         string
 	loadedAt     time.Time
 	partialBuild bool
+	progress     int  // how far a partial build came (buildResult.progress)
 	deferredKeys bool // a scheduled delta published the build without reading the full member list
 	unchanged    bool // a scheduled evaluation confirmed the existing empty build
 }
@@ -446,7 +449,7 @@ func (s *Service) invalidateMany(ids map[int64]struct{}) {
 	s.scan.resetLocked()
 	for id := range ids {
 		delete(s.members, id)
-		delete(s.pluginRetries, id)
+		delete(s.refreshRetries, id)
 	}
 	for k := range s.failed {
 		if _, ok := ids[k.id]; ok {
@@ -511,7 +514,7 @@ func (s *Service) membersForRaw(ctx context.Context, row *specRow, wait bool) (*
 		}
 	}
 	hasPartialBuild := row.partialBuild && row.buildHash != ""
-	retryPartial := !published && hasPartialBuild && s.partialBuildDue(row) && !s.pluginRefreshWaiting(row)
+	retryPartial := !published && hasPartialBuild && s.partialBuildDue(row) && !s.refreshWaiting(row)
 	if fresh && !retryPartial {
 		return ms, nil
 	}
@@ -632,6 +635,15 @@ type buildKey struct {
 
 var errBuildSuperseded = errors.New("collection changed during build")
 
+// refusedBuildError is why an evaluated build was not stored, with how far it
+// came.
+type refusedBuildError struct {
+	error
+	progress int
+}
+
+func (e refusedBuildError) Unwrap() error { return e.error }
+
 type buildFlightResult struct {
 	members *memberSet
 	fresh   bool
@@ -684,9 +696,10 @@ func (s *Service) buildWithViewerAirBudget(ctx context.Context, row *specRow, vi
 // noteBuild records a build's outcome: the members it stored, or a failure
 // the next read does not retry at once.
 func (s *Service) noteBuild(row *specRow, bk buildKey, ms *memberSet, err error, viewerAirBuild bool) {
-	if pluginAddonID(row.spec) != "" && !errors.Is(err, context.Canceled) {
-		firstFailure := s.recordPluginRefresh(row, err != nil || ms.partialBuild)
-		if err != nil {
+	addon := pluginAddonID(row.spec) != ""
+	if (addon || row.partialBuild || err == nil && ms.partialBuild) && !errors.Is(err, context.Canceled) {
+		firstFailure := s.recordRefresh(row, ms, err)
+		if err != nil && addon {
 			if firstFailure {
 				s.log.Warn("collections: refresh failed", "collection", row.spec.Name, "err", err)
 			} else {
@@ -775,7 +788,7 @@ func (s *Service) evaluateBuild(ctx context.Context, row *specRow, viewerAirBuil
 		return nil, err
 	}
 	if res.partialList != "" && (!row.lastBuilt.IsZero() || len(res.keys) == 0) {
-		return nil, &partialListError{msg: res.partialList}
+		return nil, refusedBuildError{&partialListError{msg: res.partialList}, res.progress()}
 	}
 	// A useful partial list can seed a collection. saveBuildWithRefs checks
 	// last_built_at in the write transaction before publishing it.
@@ -832,7 +845,11 @@ func (s *Service) storeBuild(ctx context.Context, pb *pendingBuild) (*memberSet,
 			if errors.Is(err, errIncompleteBuild) && pluginAddonID(row.spec) == "" {
 				s.log.Warn("collections: kept the saved build", "id", row.publicID(), "warnings", res.warnings)
 			}
-			return nil, err
+			if errors.Is(err, errIncompleteBuild) && res.keepWhy != "" && !row.lastBuilt.IsZero() {
+				s.saveWarnings(ctx, row, res.warnings)
+				err = &keptBuildError{why: res.keepWhy}
+			}
+			return nil, refusedBuildError{err, res.progress()}
 		}
 		if res.changePos > 0 {
 			s.advanceDeltaConsumer(ctx, res.changeEpoch)
@@ -843,7 +860,7 @@ func (s *Service) storeBuild(ctx context.Context, pb *pendingBuild) (*memberSet,
 	s.log.Debug("collections: built", "id", row.publicID(), "name", row.spec.Name, "items", res.itemCount(),
 		"warnings", len(res.warnings), "took", took.Round(time.Millisecond))
 	ms := &memberSet{keys: res.keys, itemRefs: itemRefs, personal: res.personal, personalX: res.personalX, unshared: res.unshared, spec: row.spec,
-		builtAt: at, changedAt: changedAt, hash: res.hash, loadedAt: s.now(), partialBuild: res.partialList != "", unchanged: unchanged}
+		builtAt: at, changedAt: changedAt, hash: res.hash, loadedAt: s.now(), partialBuild: res.incomplete, progress: res.progress(), unchanged: unchanged}
 	changed := row.buildHash != res.hash
 	if changed {
 		s.notifyBuilt()

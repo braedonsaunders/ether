@@ -5,6 +5,7 @@ import (
 	"maps"
 	"net/http"
 	"slices"
+	"strings"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
@@ -22,6 +23,19 @@ func (s *Service) titleReleaseBlocked(key core.RatingKey, id string) bool {
 	defer s.mu.RUnlock()
 	_, ok := s.titleBlocks[key][id]
 	return ok
+}
+
+// titleNameBlocked reports a block of a release with this name for the
+// title. A stored torrent record does not carry the release ID a block names.
+func (s *Service) titleNameBlocked(key core.RatingKey, name string) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, blocked := range s.titleBlocks[key] {
+		if name != "" && strings.EqualFold(blocked, name) {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Service) loadTitleBlocks(ctx context.Context) {
