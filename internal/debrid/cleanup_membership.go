@@ -1,6 +1,7 @@
 package debrid
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"errors"
@@ -30,6 +31,8 @@ const (
 	CleanupPinned      CleanupReason = "pinned"
 	CleanupChosen      CleanupReason = "owner choice"
 	CleanupImport      CleanupReason = "pending import"
+	// CleanupWanted: Keep is about to take it for a title.
+	CleanupWanted CleanupReason = "chosen for a kept title"
 	// CleanupPrivate: its hash alone would not bring it back.
 	CleanupPrivate CleanupReason = "private"
 	CleanupRecent  CleanupReason = "recently added"
@@ -48,11 +51,16 @@ const (
 	// CleanupUsedBefore: Ether added or opened the item once and nothing of
 	// that is still open.
 	CleanupUsedBefore CleanupReason = "used before"
+	// CleanupKeptBefore: a kept title had it once and none has it now. It may
+	// go back to it.
+	CleanupKeptBefore CleanupReason = "kept before"
 )
 
 // Liftable reports a reason the owner may be offered to set aside. It
 // changes nothing here: an item with one may not go. All others are final.
-func (r CleanupReason) Liftable() bool { return r == CleanupKeptCopy || r == CleanupUsedBefore }
+func (r CleanupReason) Liftable() bool {
+	return r == CleanupKeptCopy || r == CleanupUsedBefore || r == CleanupKeptBefore
+}
 
 // CleanupUse is every reason found for one item; none means it may go. The
 // liftable reasons are looked for only where no final one was found; that
@@ -127,17 +135,48 @@ func (x cleanupIndex) use(r ObservedItem) (out CleanupUse) {
 	return out
 }
 
+// CleanupImportError is ErrCleanupImport with the imports it is about, so that a person
+// can finish or stop them.
+type CleanupImportError struct{ Imports []ImportUnderWay }
+
+// ImportUnderWay is an import of titles: the connection's id and name, and its state
+// "reading", "ready" (for a person's confirmation), "running" or "ending" (it was stopped).
+type ImportUnderWay struct{ Connection, Name, State string }
+
+func (e *CleanupImportError) Error() string {
+	var each []string
+	for _, i := range e.Imports {
+		what := map[string]string{
+			"reading": "is being read and can be stopped",
+			"ready":   "waits to be confirmed or stopped",
+			"running": "looks for its titles' copies and can be stopped",
+			"ending":  "was stopped and binds what it has kept, which needs Keep switched on",
+		}[i.State]
+		each = append(each, fmt.Sprintf("the one from %q %s", cmp.Or(i.Name, i.Connection), cmp.Or(what, "is under way")))
+	}
+	return ErrCleanupImport.Error() + ": " + strings.Join(each, "; ")
+}
+
+func (e *CleanupImportError) Unwrap() error { return ErrCleanupImport }
+
 // CleanupSources must supply fresh records on every call. DatabaseTime is
 // the shared Keep store clock. No callback may use a snapshot from before
 // the removal record. A removal asks about its one item while it holds the
-// account's slot, so each looks the item up by an index and reads nothing
-// of the others.
+// account's slot and has two seconds for all of it (ErrCleanupSlow), so for
+// one hash each has the database find the item and reads nothing of the
+// others. Whole tables are read for a preview alone.
 type CleanupSources struct {
 	DatabaseTime func(context.Context) (time.Time, error)
 	// Choices supplies the current cache and resolver pins (strict and
 	// preferred) and owner choices that name one of the hashes, and every one
-	// that names no torrent hash.
+	// that names no torrent hash. A version that a viewer remembers gives way
+	// by itself, so one that names no hash is left out on purpose: it stops no
+	// clean-up.
 	Choices func(ctx context.Context, hashes []string) (pins, choices []core.Release, err error)
+	// Kept says which of the hashes Keep names without an item: wanted for a
+	// title that is to have it, and left by the last title that had it. While it
+	// cannot tell (an import is under way) it is an error.
+	Kept func(ctx context.Context, hashes []string) (wanted, left map[string]bool, err error)
 	// Held is Keep's protection (KeepProtected) for many items at once, in
 	// their order.
 	Held func(ctx context.Context, items []KeepRemoval) ([]bool, error)
@@ -151,6 +190,11 @@ var (
 	ErrCleanupNotReady = fmt.Errorf("%w: the database upgrade is not finished", ErrCleanupUnavailable)
 	// ErrCleanupNoKeep: nothing can say what Keep holds.
 	ErrCleanupNoKeep = fmt.Errorf("%w: kept items cannot be checked", ErrCleanupUnavailable)
+	// ErrCleanupSlow: the records of what is in use were not read in time. It is
+	// no wait: with as many records the next try takes as long.
+	ErrCleanupSlow = fmt.Errorf("%w: what is in use could not be read in time", ErrCleanupUnavailable)
+	// ErrCleanupImport: an import may still find any item to be a title's copy.
+	ErrCleanupImport = fmt.Errorf("%w: an import of titles is under way", ErrCleanupUnavailable)
 	// errCleanupBusy: a lock the checks take was not free, or another
 	// clean-up or a restore runs. It passes by itself.
 	errCleanupBusy = fmt.Errorf("%w: in use at the moment: %w", ErrCleanupUnavailable, core.ErrWaitingForSlot)
@@ -212,7 +256,7 @@ func (s *Service) cleanupRows(ctx context.Context, o Observation, beside []Obser
 	e := s.entryByID(o.ProviderID)
 	if o.Err != nil || o.Coverage != CoverageComplete || !o.CanShowPresence() || o.whole == nil || !o.whole.complete() ||
 		e == nil || e.accountFP() != o.CredentialFP || e.config().Kind != o.Kind || claim == "" ||
-		src.DatabaseTime == nil || src.Choices == nil || src.Held == nil || len(o.Rows) > rdListMaxRows {
+		src.DatabaseTime == nil || src.Choices == nil || src.Kept == nil || src.Held == nil || len(o.Rows) > rdListMaxRows {
 		return nil, ErrCleanupUnavailable
 	}
 	at, err := src.DatabaseTime(ctx)
@@ -235,6 +279,13 @@ func (s *Service) cleanupRows(ctx context.Context, o Observation, beside []Obser
 	if err := x.choices(ctx, src, hashes); err != nil {
 		return nil, err
 	}
+	wanted, left, err := src.Kept(ctx, hashes)
+	if err != nil {
+		return nil, err
+	}
+	for hash := range wanted {
+		x.add("", hash, CleanupWanted)
+	}
 	if err := s.cleanupPacers(x, at); err != nil {
 		return nil, err
 	}
@@ -252,6 +303,9 @@ func (s *Service) cleanupRows(ctx context.Context, o Observation, beside []Obser
 		return nil, errCleanupBusy
 	}
 	past := newCleanupIndex(o.Rows)
+	for hash := range left {
+		past.add("", hash, CleanupKeptBefore)
+	}
 	if err := s.cleanupPast(ctx, o, past); err != nil {
 		return nil, err
 	}

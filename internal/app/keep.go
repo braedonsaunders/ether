@@ -584,6 +584,49 @@ func (a *App) keepProtectedItems(ctx context.Context, items []debrid.KeepRemoval
 	return held, err
 }
 
+// cleanupSources is what an account clean-up asks this server before an item goes. Its
+// caller adds the pins and the owner's choices (Choices); without them nothing goes.
+func (a *App) cleanupSources() debrid.CleanupSources {
+	return debrid.CleanupSources{DatabaseTime: a.keepRunner.Store.DatabaseTime, Kept: a.keepNames, Held: a.keepProtectedItems}
+}
+
+// importsInTheWay names imports by their connections, also those that are switched off.
+func (a *App) importsInTheWay(under []keep.ImportUnderWay) error {
+	out := &debrid.CleanupImportError{}
+	rows := a.cfg.Read().ArrIntegrations
+	for _, i := range under {
+		name := ""
+		if at := slices.IndexFunc(rows, func(row config.ArrIntegration) bool { return row.ID == i.Source }); at >= 0 {
+			name = rows[at].Name
+		}
+		out.Imports = append(out.Imports, debrid.ImportUnderWay{Connection: i.Source, Name: name, State: string(i.State)})
+	}
+	return out
+}
+
+// keepNames is what Keep's records say of torrents without an item
+// (CleanupSources.Kept). They are written whether Keep is on or off.
+func (a *App) keepNames(ctx context.Context, hashes []string) (wanted, left map[string]bool, err error) {
+	for _, version := range []int{18, keep.ImportStep, keep.CleanupStep} { // 18: keep_jobs_latest
+		if ready, err := store.Applied(ctx, a.db, "keep", version); err != nil {
+			return nil, nil, err
+		} else if !ready {
+			return nil, nil, debrid.ErrCleanupNotReady
+		}
+	}
+	s := a.keepRunner.Store
+	if under, err := s.Importing(ctx); err != nil {
+		return nil, nil, err
+	} else if len(under) > 0 {
+		return nil, nil, a.importsInTheWay(under)
+	}
+	if wanted, err = s.WantedTorrents(ctx, hashes); err != nil {
+		return nil, nil, err
+	}
+	left, err = s.LeftTorrents(ctx, hashes)
+	return wanted, left, err
+}
+
 func (a *App) keepReconcile() *runner.Reconcile {
 	s := a.debrid
 	return &runner.Reconcile{Credentials: s.KeepCredentials, Observe: s.ObserveKeepAccount, RemovalStarted: s.KeepAdoptionRemovalStarted, Removals: s.RecoverKeepRemovals, SubscribeRemovals: s.SubscribeKeepRemovals, Evidence: match.ReconcileSources{

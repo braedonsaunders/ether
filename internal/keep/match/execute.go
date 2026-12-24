@@ -210,7 +210,7 @@ func (p *pass) try(ctx, long context.Context, j keep.Job, t *core.Title, d decis
 	}
 	refusal := keep.Attempt{ReleaseID: rel.ID, Outcome: "refused", Content: rel.InfoHash}
 	if i != 0 {
-		r.ResumeRelease = Resume{Version: 1, Source: rel.IndexerID, Release: rel.ID}.encode()
+		r.ResumeRelease = Resume{Version: 1, Source: rel.IndexerID, Release: rel.ID, Content: rel.TorrentInfoHash()}.encode()
 	}
 	if usenet {
 		delete(w.learned, i)

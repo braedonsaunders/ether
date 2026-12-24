@@ -166,8 +166,10 @@ var keepPreSendSentinels = []struct {
 	{"errRunCancelled", errRunCancelled, KeepPreSendAbort},
 	// The account clean-up's own: it adds nothing.
 	{"ErrCleanupCluster", ErrCleanupCluster, KeepPreSendAbort},
+	{"ErrCleanupImport", ErrCleanupImport, KeepPreSendAbort},
 	{"ErrCleanupNoKeep", ErrCleanupNoKeep, KeepPreSendAbort},
 	{"ErrCleanupNotReady", ErrCleanupNotReady, KeepPreSendAbort},
+	{"ErrCleanupSlow", ErrCleanupSlow, KeepPreSendAbort},
 	{"ErrCleanupUnavailable", ErrCleanupUnavailable, KeepPreSendAbort},
 	{"ErrCleanupUnknownPin", ErrCleanupUnknownPin, KeepPreSendAbort},
 	{"errCleanupBusy", errCleanupBusy, KeepPreSendAbort},

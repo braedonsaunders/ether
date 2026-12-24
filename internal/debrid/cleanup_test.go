@@ -210,6 +210,9 @@ type cleanupRig struct {
 	keep      func(KeepRemoval) (bool, error)
 	pins      []core.Release
 	choices   []core.Release
+	wanted    map[string]bool // hashes Keep names (CleanupSources.Kept)
+	left      map[string]bool
+	keptErr   error
 	at        int // the ask of the rule at which arrive runs
 	asks      int
 	arrive    func()
@@ -443,6 +446,9 @@ func (r *cleanupRig) sources() CleanupSources {
 			}
 			return r.pins, r.choices, nil
 		},
+		Kept: func(context.Context, []string) (map[string]bool, map[string]bool, error) {
+			return r.wanted, r.left, r.keptErr
+		},
 	}
 }
 
@@ -466,7 +472,7 @@ func TestCleanupReasonKinds(t *testing.T) {
 		CleanupPlaying: false, CleanupLeased: false, CleanupAcquiring: false, CleanupPending: false, CleanupOpenClaim: false,
 		CleanupUnclearSend: false, CleanupRemoving: false, CleanupKept: false, CleanupPinned: false, CleanupChosen: false,
 		CleanupStays: false, CleanupImport: false, CleanupRecent: false, CleanupUndated: false, CleanupState: false, CleanupFiles: false, CleanupPrivate: false,
-		CleanupKeptCopy: true, CleanupUsedBefore: true,
+		CleanupWanted: false, CleanupKeptCopy: true, CleanupUsedBefore: true, CleanupKeptBefore: true,
 	}
 	for why, want := range liftable {
 		if why.Liftable() != want {
@@ -615,6 +621,9 @@ func cleanupCases() []cleanupCase {
 		{"pin", CleanupPinned, nil, func(r *cleanupRig) { r.pins = []core.Release{{InfoHash: strings.ToUpper(r.hash)}} }},
 		{"pin by magnet", CleanupPinned, nil, func(r *cleanupRig) { r.pins = []core.Release{{MagnetURL: bareMagnet(r.hash)}} }},
 		{"owner choice", CleanupChosen, nil, func(r *cleanupRig) { r.choices = []core.Release{{InfoHash: r.hash}} }},
+		{"chosen for a kept title", CleanupWanted, nil, func(r *cleanupRig) { r.wanted = map[string]bool{r.hash: true} }},
+		{"held by a title once", CleanupKeptBefore, nil, func(r *cleanupRig) { r.left = map[string]bool{r.hash: true} }},
+		{"an import under way", "", ErrCleanupImport, func(r *cleanupRig) { r.keptErr = ErrCleanupImport }},
 		{"pinned torrent without a hash", "", ErrCleanupUnknownPin, func(r *cleanupRig) { r.pins = []core.Release{{Protocol: core.ProtocolTorrent}} }},
 		{"pin without any evidence", "", ErrCleanupUnknownPin, func(r *cleanupRig) { r.choices = []core.Release{{Name: "x"}} }},
 		{"Usenet pin", "", nil, func(r *cleanupRig) { r.pins = []core.Release{{NZBRef: "x"}} }},
@@ -710,14 +719,6 @@ func TestCleanupLater(t *testing.T) {
 			{"queue in use at the last check", 3, func(r *cleanupRig, _ *entry, on bool) { lockCleanup(&r.queuedMu, on) }},
 			{"another copy's removal not settled", 0, copyRemoval},
 			{"another copy's removal not settled at the check", 2, copyRemoval},
-			{"slow protection", 2, func(r *cleanupRig, _ *entry, on bool) {
-				r.keep = func(KeepRemoval) (bool, error) {
-					if on {
-						return false, context.DeadlineExceeded
-					}
-					return false, nil
-				}
-			}},
 		} {
 			serial++
 			t.Run(kind+"/"+tc.name, func(t *testing.T) {
@@ -856,6 +857,34 @@ func TestCleanupContradictedRow(t *testing.T) {
 		if err != nil || uses[0].Protected() != twice || twice && !slices.Contains(uses[0].Reasons, CleanupState) {
 			t.Errorf("contradicted %t: %+v %v", twice, uses, err)
 		}
+	}
+}
+
+// A person is told which import is in the way, and what ends it.
+func TestCleanupNamesTheImport(t *testing.T) {
+	r := newCleanupRig(t, store.OpenTest(t), config.DebridTorBox, 9800)
+	r.keptErr = &CleanupImportError{Imports: []ImportUnderWay{{"a", "Films 4K", "ready"}, {"b", "", "ending"}, {"c", "C", "new"}}}
+	_, _, _, err := r.PreviewCleanup(t.Context(), "account", r.sources())
+	var named *CleanupImportError
+	if !errors.Is(err, ErrCleanupImport) || !errors.As(err, &named) || len(named.Imports) != 3 {
+		t.Fatalf("%v", err)
+	}
+	const want = `: the one from "Films 4K" waits to be confirmed or stopped; the one from "b" was stopped and binds what it has kept, which needs Keep switched on; the one from "C" is under way`
+	if err.Error() != ErrCleanupImport.Error()+want {
+		t.Error(err)
+	}
+}
+
+// Records that are not read in time are no reason to try again later.
+func TestCleanupTooSlow(t *testing.T) {
+	r := newCleanupRig(t, store.OpenTest(t), config.DebridTorBox, 9810)
+	p, _, _, err := r.PreviewCleanup(t.Context(), "account", r.sources())
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.keep = func(KeepRemoval) (bool, error) { return false, fmt.Errorf("read: %w", context.DeadlineExceeded) }
+	if res, err := p.RemoveConfirmed(t.Context(), 0, true); !errors.Is(err, ErrCleanupSlow) || res.Outcome != CleanupNotSent || r.deletes != 0 {
+		t.Errorf("%+v %v, %d deletes", res, err, r.deletes)
 	}
 }
 

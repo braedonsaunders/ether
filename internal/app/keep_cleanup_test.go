@@ -1,0 +1,256 @@
+package app
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/braedonsaunders/ether/internal/config"
+	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/debrid"
+	"github.com/braedonsaunders/ether/internal/keep"
+	"github.com/braedonsaunders/ether/internal/store"
+)
+
+// cleanedAccount is a TorBox account with one finished item for each hash, with the ids
+// 100 and on.
+type cleanedAccount struct {
+	mu     sync.Mutex
+	hashes []string
+	gone   []int
+}
+
+func (f *cleanedAccount) RoundTrip(r *http.Request) (*http.Response, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	row := func(i int) string {
+		return fmt.Sprintf(`{"id":%d,"hash":"%s","name":"item %d","size":43,"created_at":"2026-01-01T00:00:00Z","download_state":"cached","download_present":true,"download_finished":true,"files":[{"id":1,"name":"a.mkv","size":43}]}`, 100+i, f.hashes[i], i)
+	}
+	body, status := `{"success":true,"data":[]}`, http.StatusOK
+	switch id := r.URL.Query().Get("id"); {
+	case strings.HasSuffix(r.URL.Path, "/controltorrent"):
+		var in struct {
+			ID int `json:"torrent_id"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&in)
+		f.gone, body = append(f.gone, in.ID), `{"success":true,"data":null}`
+	case strings.HasSuffix(r.URL.Path, "/me"):
+		body = `{"success":true,"data":{"email":"me","plan":1}}`
+	case strings.HasSuffix(r.URL.Path, "/mylist"):
+		var rows []string
+		for i := range f.hashes {
+			if !slices.Contains(f.gone, 100+i) && (id == "" || id == fmt.Sprint(100+i)) {
+				rows = append(rows, row(i))
+			}
+		}
+		switch {
+		case id == "":
+			body = `{"success":true,"data":[` + strings.Join(rows, ",") + `]}`
+		case len(rows) == 1:
+			body = `{"success":true,"data":` + rows[0] + `}`
+		default:
+			body, status = `{"success":false,"error":"ITEM_NOT_FOUND"}`, http.StatusNotFound
+		}
+	}
+	return &http.Response{Request: r, StatusCode: status, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(body))}, nil
+}
+
+// On a whole server, with Keep off, an account clean-up lets nothing go that Keep has a
+// use for, by the records as Keep writes them. What only mentions a torrent keeps nothing.
+func TestCleanupKnowsWhatKeepUses(t *testing.T) {
+	box := &cleanedAccount{}
+	a := setupTestAppConfigured(t, false, Options{debridProviderOptions: debrid.ProviderOptions{HTTPClient: &http.Client{Transport: box}}}, func(c *config.Config) {
+		c.ArrIntegrations = []config.ArrIntegration{{ID: "s", Name: "Films 4K", Kind: "radarr", URL: "http://127.0.0.1:1", APIKey: "key", Disabled: true}}
+	})
+	ctx := t.Context()
+	exec := func(query string, args ...any) {
+		t.Helper()
+		if _, err := a.db.ExecContext(ctx, query, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	a.debrid.UpdateConfig(config.Debrid{Providers: []config.DebridProvider{{ID: "box", Kind: config.DebridTorBox, Enabled: true, APIKey: "test-key"}}})
+
+	episode := func(i int) core.RatingKey { return core.EpisodeKey(7, 1, i) }
+	keeps := 0
+	title := func() int64 {
+		t.Helper()
+		keeps++
+		exec(`INSERT INTO keep_titles(id,title_key,profile,created_at,updated_at) VALUES(?,?,'HD',0,0)`, 900+keeps, episode(keeps))
+		exec(`INSERT INTO keep_bindings(keep_id,title_key) VALUES(?,?)`, 900+keeps, episode(keeps))
+		return int64(900 + keeps)
+	}
+	// hold has titles hold the torrent as the item of this account that it is.
+	hold := func(hash, item string, titles int) (keep int64) {
+		t.Helper()
+		exec(`INSERT INTO keep_holds(protocol,content_key,created_at) VALUES('torrent',?,1)`, hash)
+		for range titles {
+			keep = title()
+			exec(`UPDATE keep_bindings SET hold_id=(SELECT id FROM keep_holds WHERE content_key=?) WHERE keep_id=?`, hash, keep)
+		}
+		exec(`INSERT INTO keep_routes(hold_id,provider_id,account_fp,item_id,origin,status,updated_at) SELECT id,'box','someone',?,'matched','present',1 FROM keep_holds WHERE content_key=?`, item, hash)
+		return keep
+	}
+	job := func(status, kind, record string) {
+		t.Helper()
+		exec(`INSERT INTO keep_jobs(keep_id,title_key,keep_revision,binding_revision,kind,status,resume_release,created_at,updated_at) VALUES(?,?,1,1,?,?,?,0,0)`, title(), episode(keeps), kind, status, record)
+	}
+	pick := func(hash string, set func(*keep.Pick)) string {
+		p := keep.Pick{Version: 1, Source: "s", Release: "r", Content: hash}
+		if set != nil {
+			set(&p)
+		}
+		return p.Encode()
+	}
+	add := func(hash, item, purpose string) {
+		t.Helper()
+		keep := title()
+		exec(`INSERT INTO keep_dispatches(dispatch_id,provider_id,provider_kind,account_fp,credential_fp,content_key,purpose,job_id,keep_id,title_key,claim_id,install_id,node,state,item_id,authorized_at,read_at,updated_at)
+ VALUES(?,'box','torbox','someone','',?,?,1,?,?,?,'i','','acked',?,1,1,1)`, "d"+hash, hash, purpose, keep, episode(keeps), "c"+hash, item)
+	}
+	const other = "998" // an id the account does not list
+	cases := []struct {
+		name string
+		want debrid.CleanupReason // "": it may go
+		set  func(hash, item string)
+	}{
+		{"nothing knows it", "", func(string, string) {}},
+		{"a copy of a title", debrid.CleanupKept, func(hash, item string) { hold(hash, item, 1) }},
+		{"a pack for three episodes", debrid.CleanupKept, func(hash, item string) { hold(hash, item, 3) }},
+		{"a pack of which one episode is left", debrid.CleanupKept, func(hash, item string) {
+			exec(`UPDATE keep_bindings SET hold_id=NULL WHERE keep_id=?`, hold(hash, item, 2))
+		}},
+		{"a copy of an episode that has another number now", debrid.CleanupKept, func(hash, item string) {
+			exec(`UPDATE keep_bindings SET story='x',story_number='S1E9',renumbered_revision=revision,renumbered_at=1 WHERE keep_id=?`, hold(hash, item, 1))
+		}},
+		{"a copy that was lost and is back", debrid.CleanupKept, func(hash, item string) {
+			keep := hold(hash, other, 1)
+			exec(`INSERT INTO keep_losses(keep_id,hold_id,account_fp,at,cause,why) SELECT ?,hold_id,'someone',1,'gone','back' FROM keep_bindings WHERE keep_id=?`, keep, keep)
+		}},
+		{"an open add", debrid.CleanupKept, func(hash, item string) { add(hash, item, "keep-new") }},
+		{"an open add that puts a copy back", debrid.CleanupKept, func(hash, item string) { add(hash, item, "keep-restore") }},
+		{"an open add whose item is not known", debrid.CleanupKept, func(hash, item string) { add(hash, "", "keep-new") }},
+		{"a running job that takes it as it is", debrid.CleanupKept, func(hash, item string) {
+			job("running", "add", "")
+			exec(`UPDATE keep_jobs SET adopting_hash=? WHERE keep_id=?`, hash, 900+keeps)
+		}},
+		{"a release picked for a title", debrid.CleanupWanted, func(hash, item string) { job("waiting", "retry", pick(hash, nil)) }},
+		{"a season's pack", debrid.CleanupWanted, func(hash, item string) {
+			job("queued", "season", pick(hash, func(p *keep.Pick) { p.Season = true }))
+		}},
+		{"a copy that is put back", debrid.CleanupWanted, func(hash, item string) {
+			job("waiting", "put-back", pick(hash, func(p *keep.Pick) { p.Account = "someone" }))
+		}},
+		{"a release the search found", debrid.CleanupWanted, func(hash, item string) {
+			job("waiting", "retry", `{"answer":[`+pick(strings.Repeat("d", 40), nil)+`,`+pick(hash, nil)+`]}`)
+		}},
+		{"a copy of a title that an import keeps later", debrid.CleanupWanted, func(hash, item string) {
+			exec(`INSERT INTO keep_imports(source,item,by_id,step,detail,created_at) VALUES('s',77,1,?,?,0)`, keep.ImportMissing, `{"copies":[{"hash":"`+strings.ToUpper(hash)+`"}]}`)
+		}},
+		{"a release a feed brought", debrid.CleanupWanted, func(hash, item string) {
+			job("queued", "add", `{"fed":{"picks":[`+pick(hash, nil)+`]}}`)
+		}},
+		{"a copy replaced by a better one", debrid.CleanupKeptBefore, func(hash, item string) {
+			exec(`INSERT INTO keep_replaced(keep_id,protocol,content_key,why,at) VALUES(?,'torrent',?,'resolution',1)`, title(), hash)
+		}},
+		{"a copy no title has now", debrid.CleanupKeptBefore, func(hash, item string) { hold(hash, item, 0) }},
+		{"a pick that failed, until a person clears it", debrid.CleanupWanted, func(hash, item string) {
+			job("failed", "retry", pick(hash, nil))
+			exec(`UPDATE keep_jobs SET reason='picked' WHERE keep_id=?`, 900+keeps)
+		}},
+		{"a release of a job that ended", "", func(hash, item string) { job("failed", "retry", pick(hash, nil)) }},
+		{"a download that stalled there", "", func(hash, item string) {
+			exec(`INSERT INTO keep_exclusions(account_fp,content_key,reason,stalled_at,until) VALUES('someone',?,'stalled',1,4102444800000)`, hash)
+		}},
+		{"a list of candidates", "", func(hash, item string) {
+			exec(`INSERT INTO keep_candidates(keep_id,title_key,keep_revision,binding_revision,profile,checked_at,candidates,choices) VALUES(?,?,1,1,'HD',1,?,?)`, title(), episode(keeps), `[{"hash":"`+hash+`"}]`, "["+pick(hash, nil)+"]")
+		}},
+	}
+	for i, tc := range cases {
+		hash := fmt.Sprintf("%040x", 0xb00+i)
+		box.hashes = append(box.hashes, hash)
+		tc.set(hash, fmt.Sprint(100+i))
+	}
+
+	src := a.cleanupSources()
+	src.Choices = func(context.Context, []string) (_, _ []core.Release, _ error) { return }
+	p, o, uses, err := a.debrid.PreviewCleanup(ctx, "box", src)
+	if err != nil || len(uses) != len(cases) {
+		t.Fatalf("%d rows, %v", len(uses), err)
+	}
+	for i, use := range uses {
+		at := slices.Index(box.hashes, o.Rows[i].Hash)
+		tc := cases[at]
+		if use.Protected() != (tc.want != "") || tc.want != "" && !slices.Contains(use.Reasons, tc.want) {
+			t.Errorf("%s: %q, want %q", tc.name, use.Reasons, tc.want)
+		}
+		res, err := p.RemoveConfirmed(ctx, i, true)
+		if want := map[bool]debrid.CleanupOutcome{true: debrid.CleanupRemoved, false: debrid.CleanupSkipped}[tc.want == ""]; err != nil || res.Outcome != want {
+			t.Errorf("%s: %+v %v, want %s", tc.name, res, err, want)
+		}
+		if gone := slices.Contains(box.gone, 100+at); gone != (tc.want == "") {
+			t.Errorf("%s: deleted %t", tc.name, gone)
+		}
+	}
+
+	// A record that comes between the preview and the removal counts.
+	late := func(set func(hash string)) (debrid.CleanupResult, error) {
+		t.Helper()
+		hash := fmt.Sprintf("%040x", 0xc00+len(box.hashes))
+		box.hashes = append(box.hashes, hash)
+		p, o, uses, err := a.debrid.PreviewCleanup(ctx, "box", src)
+		at := slices.IndexFunc(o.Rows, func(r debrid.ObservedItem) bool { return r.Hash == hash })
+		if err != nil || at < 0 || uses[at].Protected() {
+			t.Fatalf("not free at first: %v", err)
+		}
+		set(hash)
+		return p.RemoveConfirmed(ctx, at, true)
+	}
+	if res, err := late(func(hash string) { job("waiting", "retry", pick(hash, nil)) }); err != nil || !slices.Contains(res.Reasons, debrid.CleanupWanted) {
+		t.Errorf("picked since: %+v %v", res, err)
+	}
+	// While an import looks for its titles' copies any item can be one.
+	n := len(box.gone)
+	res, err := late(func(string) {
+		exec(`INSERT INTO keep_imports(source,item,by_id,step,detail,created_at) VALUES('s',1,1,?,'{"copies":[{"name":"item"}]}',0)`, keep.ImportConfirmed)
+	})
+	if !errors.Is(err, debrid.ErrCleanupImport) || res.Outcome != debrid.CleanupNotSent || len(box.gone) != n {
+		t.Errorf("an import since: %+v %v, %d deleted", res, err, len(box.gone)-n)
+	}
+	var named *debrid.CleanupImportError
+	if _, _, _, err := a.debrid.PreviewCleanup(ctx, "box", src); !errors.Is(err, debrid.ErrCleanupImport) || !errors.As(err, &named) || !slices.Equal(named.Imports, []debrid.ImportUnderWay{{Connection: "s", Name: "Films 4K", State: "running"}}) {
+		t.Errorf("during an import: %v", err)
+	}
+	exec(`UPDATE keep_imports SET step=?`, keep.ImportMissing)
+	if _, _, _, err := a.debrid.PreviewCleanup(ctx, "box", src); err != nil {
+		t.Errorf("a title that waits for room: %v", err)
+	}
+	// Its copy was there and could not be bound: it can be any that has the name.
+	exec(`UPDATE keep_imports SET tries=10`)
+	if _, _, _, err := a.debrid.PreviewCleanup(ctx, "box", src); !errors.Is(err, debrid.ErrCleanupImport) {
+		t.Errorf("a title whose copy could not be bound: %v", err)
+	}
+	exec(`UPDATE keep_imports SET tries=0`)
+
+}
+
+// Before the tables are there nobody can tell what they would say.
+func TestCleanupWaitsForKeepsTables(t *testing.T) {
+	for _, version := range []int{18, keep.ImportStep, keep.CleanupStep} {
+		a := &App{db: store.OpenTest(t)}
+		a.initKeep("")
+		if _, err := a.db.ExecContext(t.Context(), `UPDATE schema_migrations SET component='pending' WHERE component='keep' AND version=?`, version); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := a.keepNames(t.Context(), nil); !errors.Is(err, debrid.ErrCleanupNotReady) {
+			t.Errorf("before keep/%d: %v", version, err)
+		}
+	}
+}

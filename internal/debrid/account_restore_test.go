@@ -1742,7 +1742,7 @@ func TestRestoreUnsent(t *testing.T) {
 		"an error without a name": {errors.New("x"), stops},
 	}
 	elsewhere := strings.Fields(`
-		ErrAccountsChanged ErrCleanupCluster ErrCleanupNoKeep ErrCleanupNotReady ErrCleanupUnavailable
+		ErrAccountsChanged ErrCleanupCluster ErrCleanupImport ErrCleanupNoKeep ErrCleanupNotReady ErrCleanupSlow ErrCleanupUnavailable
 		ErrCleanupUnknownPin ErrHeldUnavailable ErrPlayCacheDeferred ErrProviderMediaRefused ErrRestoreCluster
 		ErrRestoreListing ErrRestorePartial ErrRestoreUnavailable ErrTorrentDescriptorDeferred errBodyStalled errClaimAbandoned
 		errClaimDropped errCleanupUndecided errDeadHostCandidate errDebridgeNoUpstream errDebridgeQuota

@@ -344,6 +344,10 @@ func (p *CleanupPreview) remove(ctx context.Context, index int, refuse func(cont
 		a.shown = &shownItem{display: o.Display[item]}
 		a.confirmed = func(ctx context.Context) bool {
 			uses, err := s.cleanupRows(ctx, check, beside, p.sources, a.id)
+			if errors.Is(cmp.Or(ctx.Err(), err), context.DeadlineExceeded) && caller.Err() == nil {
+				failed = ErrCleanupSlow // nothing is asked of the provider there
+				return false
+			}
 			if err != nil {
 				failed = cmp.Or(ctx.Err(), err)
 				return false
