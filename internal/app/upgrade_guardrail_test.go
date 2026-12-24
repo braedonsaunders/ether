@@ -123,6 +123,8 @@ var upgradeRowWorkAllowed = map[store.Dialect]map[string]string{
 	store.Postgres: {
 		"auth/18 auth_removed_plex_tokens": "a Plex sign-in that was removed",
 		"keep/3 keep_jobs":                 "a job of a kept title",
+		// PostgreSQL tests a new foreign key against no row where the column begins empty.
+		"keep/57 keep_titles": "a kept title, of which it reads none",
 	},
 }
 
