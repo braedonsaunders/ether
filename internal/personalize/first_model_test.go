@@ -662,7 +662,11 @@ func TestQuickRowsAreWaitedForOnceAndMadeTwoAtATime(t *testing.T) {
 	stuck := make(chan struct{})
 	var now, most atomic.Int32
 	h, _ := newServerRows(t, wait, func(int32) int { return 12 }, func(b *builder) {
-		if !b.stored || b.generic {
+		if b.generic {
+			return
+		}
+		if !b.stored {
+			<-stuck // their whole model would take the place of the shared rows
 			return
 		}
 		n := now.Add(1)
