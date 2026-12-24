@@ -231,7 +231,7 @@ func (s *Store) AskShow(ctx context.Context, keep int64) error {
 	}
 	var name string
 	err := s.db.QueryRowContext(ctx, `SELECT h.name FROM keep_bindings b JOIN keep_holds h ON h.id=b.hold_id WHERE b.keep_id=? AND h.protocol=?
- AND EXISTS(SELECT 1 FROM keep_reasons r WHERE r.keep_id=b.keep_id AND r.reason='monitor') LIMIT 1`, keep, core.ProtocolTorrent).Scan(&name)
+ AND EXISTS(SELECT 1 FROM keep_reasons r WHERE r.keep_id=`+titleSQL("b.keep_id")+` AND r.reason='monitor') LIMIT 1`, keep, core.ProtocolTorrent).Scan(&name)
 	if errors.Is(err, sql.ErrNoRows) || err == nil && !SeveralEpisodes(name) {
 		return nil
 	}

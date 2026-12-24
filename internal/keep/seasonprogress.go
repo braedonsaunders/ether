@@ -23,7 +23,7 @@ const (
 
 // SeasonProgress is how far a kept show has come with a season.
 type SeasonProgress struct {
-	Held, Wanted int // of its kept episodes, which are out
+	Held, Wanted int // of its kept episodes, which are out, each in all its versions
 	// State is why some still miss, "" when none does, and Until when that is
 	// looked at again, zero if it is not known.
 	State string
@@ -84,27 +84,27 @@ func (s *Store) showProgress(ctx context.Context, id int64, accounts map[string]
 		loss, another = lossTurnSQL, anotherSQL
 	}
 	// What nothing wants is simply not there once its copy went.
-	loss = fmt.Sprintf(`CASE WHEN %s THEN %d ELSE %s END`, restsSQL("k.id"), lossRests, loss)
-	// The season of each keep that has no copy, also for one that is lost for good:
+	loss = fmt.Sprintf(`CASE WHEN %s THEN %d ELSE %s END`, titleRestsSQL("k.id"), lossRests, loss)
+	// The episode of each keep that has no copy, also for one that is lost for good:
 	// its season gets it another release.
-	without := map[int64]int{}
+	without := map[int64]int64{}
 	by := showReason(sh.id)
 	type episode struct {
-		id, airs, hold                           int64
+		id, title, airs, hold                    int64
 		season, held, copied, aired, loss, warns int
 		protocol, file                           string
 		at                                       JobOutcome
 	}
 	var episodes []episode
 	var nzbs []int64
-	if err := s.each(ctx, `SELECT m.season,k.id,CASE WHEN b.hold_id IS NULL OR `+another+` THEN 0 ELSE 1 END,CASE WHEN b.hold_id IS NULL THEN 0 ELSE `+there+` END,m.airs_at,m.out,
- `+loss+`,CASE WHEN b.job_need<>'' AND NOT `+listedSQL("k.id")+` THEN 1 ELSE 0 END,COALESCE(j.kind,''),COALESCE(j.outcome,''),CASE WHEN j.id IS NULL THEN 0 ELSE 1 END,
- COALESCE(b.hold_id,0),b.file_path,COALESCE((SELECT h.protocol FROM keep_holds h WHERE h.id=b.hold_id),'')`+ofShowSQL+`
- LEFT JOIN keep_jobs j ON j.keep_id=b.keep_id AND j.title_key=b.title_key AND j.status IN ('queued','running','waiting') AND j.binding_revision=b.revision`+inShowWhere, func(rows *sql.Rows) error {
+	if err := s.each(ctx, `SELECT m.season,vu.id,k.id,CASE WHEN b.hold_id IS NULL OR `+another+` THEN 0 ELSE 1 END,CASE WHEN b.hold_id IS NULL THEN 0 ELSE `+there+` END,m.airs_at,m.out,
+ `+loss+`,CASE WHEN b.job_need<>'' AND NOT `+titleListedSQL("k.id")+` THEN 1 ELSE 0 END,COALESCE(j.kind,''),COALESCE(j.outcome,''),CASE WHEN j.id IS NULL THEN 0 ELSE 1 END,
+ COALESCE(b.hold_id,0),b.file_path,COALESCE((SELECT h.protocol FROM keep_holds h WHERE h.id=b.hold_id),'')`+ofRowsSQL+`
+ LEFT JOIN keep_jobs j ON j.keep_id=b.keep_id AND j.title_key=b.title_key AND j.status IN ('queued','running','waiting') AND j.binding_revision=b.revision`+inRowsWhere, func(rows *sql.Rows) error {
 		var e episode
 		var active int
 		var j Job
-		err := rows.Scan(&e.season, &e.id, &e.held, &e.copied, &e.airs, &e.aired, &e.loss, &e.warns, &j.Kind, &j.Outcome, &active, &e.hold, &e.file, &e.protocol)
+		err := rows.Scan(&e.season, &e.id, &e.title, &e.held, &e.copied, &e.airs, &e.aired, &e.loss, &e.warns, &j.Kind, &j.Outcome, &active, &e.hold, &e.file, &e.protocol)
 		e.at = JobNone
 		if j.Status = JobQueued; active != 0 {
 			_, e.at = jobOutcome(&j, 0)
@@ -121,8 +121,13 @@ func (s *Store) showProgress(ctx context.Context, id int64, accounts map[string]
 	if err != nil {
 		return nil, err
 	}
+	// An episode counts once, in however many versions it is kept, and is held when all of
+	// them have a copy.
+	type title struct{ season, warns, out, lacks int }
+	titles := map[int64]title{}
 	for _, e := range episodes {
-		all.warns += e.warns
+		of := titles[e.title]
+		of.season, of.warns = e.season, max(of.warns, e.warns)
 		unsure := false
 		if e.protocol == UsenetProtocol { // each of its files is there or not
 			e.copied = 0
@@ -136,25 +141,33 @@ func (s *Store) showProgress(ctx context.Context, id int64, accounts map[string]
 		gone := e.held != 0 && e.copied == 0 && e.at == JobNone && !unsure
 		all.looking = all.looking || e.at == JobLooking || e.at == JobLookingAnother || gone && e.loss == lossTurn
 		all.lost = all.lost || gone && e.loss < lossTurn
-		if e.held == 0 && !(Member{AirsAt: fromMS(e.airs), Out: e.aired != 0}).Aired(now) {
-			continue
+		if e.held != 0 || (Member{AirsAt: fromMS(e.airs), Out: e.aired != 0}).Aired(now) {
+			of.out = 1
 		}
-		p := out[e.season]
-		if p.Wanted++; e.copied == 2 {
-			p.Held++
+		if e.copied != 2 {
+			of.lacks = 1
 		}
 		if e.held == 0 {
-			without[e.id] = e.season
+			without[e.id] = e.title
 		}
-		out[e.season] = p
+		titles[e.title] = of
 	}
+	for _, of := range titles {
+		if all.warns += of.warns; of.out == 0 {
+			continue
+		}
+		p := out[of.season]
+		p.Wanted, p.Held = p.Wanted+1, p.Held+1-of.lacks
+		out[of.season] = p
+	}
+	maps.DeleteFunc(without, func(_, title int64) bool { return titles[title].out == 0 })
 	mine, err := s.Vacancies(ctx, slices.Collect(maps.Keys(without)))
 	if err != nil {
 		return nil, err
 	}
 	turn := map[int]bool{}
 	for id := range mine {
-		turn[without[id]] = true
+		turn[titles[without[id]].season] = true
 	}
 	for n, p := range out {
 		switch {

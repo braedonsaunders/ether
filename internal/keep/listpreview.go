@@ -274,7 +274,7 @@ func (s *Store) stoppedOf(ctx context.Context, source string) (map[core.RatingKe
 func (s *Store) keptAmong(ctx context.Context, keys []core.RatingKey) (map[core.RatingKey]bool, error) {
 	out := map[core.RatingKey]bool{}
 	for part := range store.Chunks(keys, 200) {
-		if err := s.each(ctx, `SELECT k.title_key,EXISTS(SELECT 1 FROM keep_bindings b WHERE b.keep_id=k.id AND `+everHeldSQL+`)
+		if err := s.each(ctx, `SELECT k.title_key,`+titleHeldSQL("k.id")+`
  FROM keep_titles k WHERE k.title_key IN (`+marks(len(part))+`) AND k.slot=? AND EXISTS(SELECT 1 FROM keep_reasons WHERE keep_id=k.id AND reason<>'monitor' AND (reason<>'left' OR k.scope<>'show'))`, func(rows *sql.Rows) error {
 			var key core.RatingKey
 			var held bool

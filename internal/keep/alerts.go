@@ -89,7 +89,8 @@ type alertThing struct {
 	ref  string
 }
 
-// titleRef names a title or show in its slot, whichever keep it has.
+// titleRef names a title or show in the slot of its first row, whichever keep it has: a
+// title is one thing in all its versions.
 func titleRef(key core.RatingKey, slot string) string {
 	if slot == AutoSlot {
 		return key.String()
@@ -150,11 +151,14 @@ type AlertTitle struct {
 	More      int    // of a show, how many other episodes warn
 	Retry     bool   // a Retry can change something (OffersRetry)
 	Blocked   bool   // the provider blocks its file for now
+	Version   string // the further version it is about, by the household's name for it
 }
 
 // warning is a title of the attention index and what it is told under.
 type warning struct {
 	keep     int64
+	title    int64  // its first row
+	version  string // TitleRow.Version
 	key      core.RatingKey
 	need     JobOutcome
 	thing    alertThing
@@ -169,10 +173,11 @@ type warning struct {
 // belongs to nothing.
 func (s *Store) warnings(ctx context.Context, where string, args ...any) (out []warning, err error) {
 	var slots []string
-	if err = s.each(ctx, `SELECT keep_id,title_key,job_need,(SELECT slot FROM keep_titles WHERE id=keep_bindings.keep_id) FROM keep_bindings WHERE job_need<>''`+where, func(rows *sql.Rows) error {
+	if err = s.each(ctx, `SELECT keep_id,title_key,job_need,(SELECT COALESCE(version_of,id) FROM keep_titles WHERE id=keep_bindings.keep_id),(SELECT CASE WHEN version_of IS NULL THEN '' ELSE slot END FROM keep_titles WHERE id=keep_bindings.keep_id),
+ (SELECT slot FROM keep_titles WHERE id=`+titleSQL("keep_bindings.keep_id")+`) FROM keep_bindings WHERE job_need<>''`+where, func(rows *sql.Rows) error {
 		var w warning
 		var slot string
-		err := rows.Scan(&w.keep, &w.key, &w.need, &slot)
+		err := rows.Scan(&w.keep, &w.key, &w.need, &w.title, &w.version, &slot)
 		out, slots = append(out, w), append(slots, slot)
 		return err
 	}, args...); err != nil || len(out) == 0 {
@@ -183,7 +188,7 @@ func (s *Store) warnings(ctx context.Context, where string, args ...any) (out []
 		ids[i] = w.keep
 	}
 	reasons, in := map[int64][]Reason{}, `(`+marks(len(ids))+`)`
-	if err = s.each(ctx, `SELECT keep_id,reason,source FROM keep_reasons WHERE keep_id IN `+in, func(rows *sql.Rows) error {
+	if err = s.each(ctx, `SELECT k.id,r.reason,r.source FROM keep_titles k JOIN keep_reasons r ON r.keep_id=COALESCE(k.version_of,k.id) WHERE k.id IN `+in, func(rows *sql.Rows) error {
 		var id int64
 		var r Reason
 		err := rows.Scan(&id, &r.Reason, &r.Source)
@@ -273,7 +278,8 @@ func (s *Store) warnings(ctx context.Context, where string, args ...any) (out []
 // alertNow is what warns of one thing.
 type alertNow struct {
 	first          warning
-	count, refused int
+	count, refused int            // titles, each once in however many versions it warns
+	titles         map[int64]bool // whether an account refused it
 	members        []int64
 	held           bool // not to be told yet
 	list           string
@@ -294,13 +300,17 @@ func (s *Store) alertsNow(ctx context.Context, configured map[string]string) (no
 			}
 			n := now[w.thing]
 			if n == nil {
-				n = &alertNow{first: w}
+				n = &alertNow{first: w, titles: map[int64]bool{}}
 				now[w.thing], order = n, append(order, w.thing)
 			}
-			n.count++
-			if w.refused {
+			refused, met := n.titles[w.title]
+			if !met {
+				n.count++
+			}
+			if w.refused && !refused {
 				n.refused++
 			}
+			n.titles[w.title] = refused || w.refused
 			if len(n.members) < alertPage {
 				n.members = append(n.members, w.keep)
 			}
@@ -433,7 +443,7 @@ func (s *Store) DueAlerts(ctx context.Context, now time.Time, configured map[str
 				titles.things[t], titles.Count = next.due, titles.Count+1
 				titles.members = append(titles.members, n.members...)
 				if len(titles.First) < alertNames {
-					titles.First = append(titles.First, AlertTitle{Key: n.first.key, Show: n.first.show, Need: string(n.first.need), More: n.count - 1})
+					titles.First = append(titles.First, AlertTitle{Key: n.first.key, Show: n.first.show, Need: string(n.first.need), More: n.count - 1, Version: n.first.version})
 				}
 			case AlertRequests:
 				requests.things[t], requests.Count = next.due, requests.Count+1
@@ -488,7 +498,7 @@ func (s *Store) alertActions(ctx context.Context, titles []AlertTitle) error {
 	rows, _, err := s.readRows(ctx, Evidence{}, ` WHERE b.title_key IN (`+marks(len(keys))+`)`, anys(keys)...)
 	for _, r := range rows {
 		for i := range titles {
-			if t := &titles[i]; t.Key == r.TitleKey && r.Active != nil {
+			if t := &titles[i]; t.Key == r.TitleKey && t.Version == r.Version && r.Active != nil {
 				t.Retry, t.Blocked = OffersRetry(*r.Active, r.AddOpen), r.Active.SelectionStop == StopBlocked
 			}
 		}

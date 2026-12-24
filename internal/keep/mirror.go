@@ -188,6 +188,9 @@ func (b *snapBuilder) add(k Entry, configured map[string]string, seq uint64) {
 		return
 	}
 	for _, row := range k.Rows {
+		if row.Version != "" {
+			continue
+		}
 		to := b.next.entries
 		if row.State.Kind != Ready && (row.NZB == nil || !row.NZB.Moved || row.State != (State{Kind: NotHeld, Detail: Unconfirmed})) {
 			to = b.next.others

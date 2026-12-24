@@ -36,6 +36,11 @@ import (
 // it held. The transactions that remove or merge a viewer, or give a title another key,
 // take it after their own locks, and nobody who has it waits for one of those.
 //
+// The first rows of titles are locked by their IDs, and then their further versions by
+// theirs (rowOrder), whatever the IDs: whoever ends or renumbers titles takes all rows of
+// each, and one kept later can have a version with the lower one. Whoever has a further
+// row locked and asks who wants it reads the first without a lock, as it does a show.
+//
 // A show is locked before the films and episodes, whatever its ID: an episode
 // kept before its show has the lower one. A show has no binding and no job of
 // its own, so no writer comes to it from a hold or a job (Keep.covers). Whoever
@@ -175,7 +180,7 @@ func (s *Store) lockContentKey(ctx context.Context, tx *sql.Tx, protocol, key st
 func (s *Store) lockRekey(ctx context.Context, tx *sql.Tx, id int64, key string) ([]int64, error) {
 	pg := store.DialectOf(s.pool) == store.Postgres
 	if pg {
-		if _, err := tx.ExecContext(ctx, `SELECT id FROM keep_titles WHERE id IN (SELECT keep_id FROM keep_bindings WHERE hold_id=?) ORDER BY id FOR UPDATE`, id); err != nil {
+		if _, err := tx.ExecContext(ctx, `SELECT id FROM keep_titles WHERE id IN (SELECT keep_id FROM keep_bindings WHERE hold_id=?)`+rowOrder+` FOR UPDATE`, id); err != nil {
 			return nil, err
 		}
 	}

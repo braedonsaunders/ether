@@ -87,6 +87,9 @@ type Service struct {
 	// MaySee is whether a viewer may see a title, whether it can be played yet or not.
 	// Without it nobody can ask for one.
 	MaySee func(ctx context.Context, viewer int64, key core.RatingKey) (bool, error)
+	// VersionsKnown reports that for further versions (VersionStep); nil for yes. Until
+	// then no title gets one.
+	VersionsKnown func(context.Context) (bool, error)
 	// Compare has the leader compare the show of a kept title with the
 	// catalogue at once, and does not wait for it. Nil: when it next does.
 	Compare func(core.RatingKey)

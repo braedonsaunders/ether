@@ -453,7 +453,7 @@ func (s *Store) startable(ctx context.Context, ids []int64) (map[int64]string, e
 	}
 	for part := range slices.Chunk(ids, 256) {
 		// Kept by nobody's press and by no show.
-		gone, err := s.readIDs(ctx, `SELECT id FROM keep_titles WHERE id IN (`+marks(len(part))+`) AND NOT `+listedSQL("keep_titles.id")+` AND NOT EXISTS(SELECT 1 FROM keep_reasons WHERE keep_id=keep_titles.id AND reason='monitor')`, anys(part)...)
+		gone, err := s.readIDs(ctx, `SELECT id FROM keep_titles WHERE id IN (`+marks(len(part))+`) AND NOT EXISTS(SELECT 1 FROM keep_reasons WHERE keep_id=COALESCE(keep_titles.version_of,keep_titles.id))`, anys(part)...)
 		if err != nil {
 			return nil, err
 		}
@@ -464,7 +464,7 @@ func (s *Store) startable(ctx context.Context, ids []int64) (map[int64]string, e
 	}
 	shows := map[int64][]int64{}
 	for part := range slices.Chunk(ids, 256) {
-		if err := s.each(ctx, `SELECT r.keep_id,r.source FROM keep_reasons r WHERE r.keep_id IN (`+marks(len(part))+`) AND `+showOnlySQL, func(rows *sql.Rows) error {
+		if err := s.each(ctx, `SELECT k.id,r.source FROM keep_titles k JOIN keep_reasons r ON r.keep_id=COALESCE(k.version_of,k.id) WHERE k.id IN (`+marks(len(part))+`) AND `+showOnlySQL, func(rows *sql.Rows) error {
 			var id int64
 			var source string
 			err := rows.Scan(&id, &source)

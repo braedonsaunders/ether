@@ -94,8 +94,16 @@ func (w *readyWorld) exact(name string) {
 		if !Listed(k.Reasons) {
 			continue // staleList finds a row it should not have
 		}
-		got, row := stored[k.ID], k.Rows[0]
-		if got.state != row.State.String() || got.status != row.Status() || got.warning != store.BoolInt(row.Warning != "") {
+		// In several versions a title has the status of the worst (TestVersionTotals), the
+		// state of each and a warning if one has.
+		got, row := stored[k.ID], k.Lead()
+		var states []string
+		warns := false
+		for _, r := range k.Rows {
+			states = append(states, strings.TrimPrefix(r.Version+" "+r.State.String(), " "))
+			warns = warns || r.Warning != ""
+		}
+		if got.state != strings.Join(states, "\n") || got.status != row.Status() || got.warning != store.BoolInt(warns) {
 			w.t.Errorf("%s: keep %d is stored as %s/%d/%d, reads %s/%s/%q", name, k.ID, got.state, got.status, got.warning, row.State, row.Status(), row.Warning)
 		}
 	}

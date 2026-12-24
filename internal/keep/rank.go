@@ -35,7 +35,8 @@ func NoReleaseWait(listOnly bool, since, now time.Time) time.Duration {
 
 // rankSQL is the rank of the keep that an expression names, from its reasons.
 func rankSQL(keep string) string {
-	return `CASE WHEN ` + reasonSQL(keep, listReasons) + ` AND NOT ` + reasonSQL(keep, peopleReasons) + ` THEN 1 ELSE 0 END`
+	title := titleSQL(keep)
+	return `CASE WHEN ` + reasonSQL(title, listReasons) + ` AND NOT ` + reasonSQL(title, peopleReasons) + ` THEN 1 ELSE 0 END`
 }
 
 // jobRankSQL is the rank of a job: that of its title, but one that puts a lost
@@ -106,10 +107,10 @@ const hurrySQL = `UPDATE keep_jobs SET wait_until=0,waiting_since=0,due_at=retry
  WHERE status='waiting' AND park='' AND outcome='no-release'`
 
 // rerankKeep is rerank after a reason of a keep came or went: for a show, of the
-// episodes it keeps.
+// episodes it keeps, and of each title in all its versions.
 func (s *Store) rerankKeep(ctx context.Context, id int64, scope Scope) (up bool, err error) {
 	if scope == ScopeShow {
-		return s.rerank(ctx, `keep_id IN (`+showEpisodesSQL+`)`, showReason(id).Source)
+		return s.rerank(ctx, `keep_id IN (`+showRowsSQL+`)`, showReason(id).Source)
 	}
-	return s.rerank(ctx, `keep_id=?`, id)
+	return s.rerank(ctx, `keep_id IN (`+rowsSQL(`?`)+`)`, id)
 }

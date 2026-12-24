@@ -195,7 +195,7 @@ func TestKeepRoundTrip(t *testing.T) {
 	}
 	conflict := k
 	conflict.Slot = other.Slot
-	if _, err := s.Update(ctx, conflict); !errors.Is(err, ErrSlotConflict) {
+	if _, err := s.Update(ctx, conflict); !errors.Is(err, ErrStale) {
 		t.Fatalf("update to occupied slot: %v", err)
 	}
 

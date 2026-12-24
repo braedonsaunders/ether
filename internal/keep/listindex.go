@@ -87,6 +87,9 @@ func (s ListStatus) String() string { return statusNames[s] }
 // and for the one stored.
 func (r TitleRow) Status() ListStatus {
 	status, _ := listStatus(r.State, r.Active != nil)
+	if status == StatusProblem && r.Version != "" && !r.everHeld && (r.State.Detail == Looking || r.State.Need == NeedNothingAdded) {
+		return StatusWaiting // there never was one of this version (bonus)
+	}
 	return status
 }
 
@@ -293,7 +296,7 @@ func (s *Store) listFlush(ctx context.Context, m *listMarks, evidence []string) 
 		return err
 	}
 	for part := range slices.Chunk(slices.Sorted(maps.Keys(m.seasons)), 256) {
-		if err := s.each(ctx, `SELECT id FROM keep_titles WHERE scope='show' AND title_key IN (`+marks(len(part))+`)`, func(rows *sql.Rows) error {
+		if err := s.each(ctx, `SELECT id FROM keep_titles WHERE scope='show' AND version_of IS NULL AND title_key IN (`+marks(len(part))+`)`, func(rows *sql.Rows) error {
 			var id int64
 			err := rows.Scan(&id)
 			m.shows[id] = true
@@ -311,6 +314,15 @@ func (s *Store) listFlush(ctx context.Context, m *listMarks, evidence []string) 
 		}, anys(part)...)
 		if err != nil {
 			return err
+		}
+	}
+	// A title has one row, that of its first keep, whatever version was written.
+	if keeps, err := s.firstRows(ctx, slices.Collect(maps.Keys(m.keeps))); err != nil {
+		return err
+	} else if len(keeps) > 0 {
+		m.keeps = map[int64]bool{}
+		for _, id := range keeps {
+			m.keeps[id] = true
 		}
 	}
 	// An episode only its show keeps has no row, and gets none here, not even
@@ -461,7 +473,7 @@ func (s *Store) listRows(ctx context.Context, keeps []Entry, a ListAccounts) (ma
 			out[k.ID] = k.showRow(names[k.TitleKey])
 			continue
 		}
-		if len(k.Rows) != 1 || !Listed(k.Reasons) {
+		if len(k.Rows) == 0 || !Listed(k.Reasons) {
 			continue // not listed, or no binding yet: the write that adds it writes this row
 		}
 		out[k.ID] = k.listRow(names[k.TitleKey], a.Services)
@@ -482,17 +494,30 @@ func (k Entry) showRow(t core.Title) listRow {
 	return r
 }
 
+// listRow is the row of a film or an episode: what its versions come to (Entry.Lead),
+// with the picture, size and service of the first one that has a copy, and all by their
+// names. Its state has the versions the page shows.
 func (k Entry) listRow(t core.Title, services []ListService) listRow {
-	row := k.Rows[0]
-	r := listRow{state: row.State.String(), status: row.Status(), warning: store.BoolInt(row.Warning != ""), keptAt: ms(k.CreatedAt), title: sortTitle(t)}
+	r := listRow{status: k.Lead().Status(), keptAt: ms(k.CreatedAt), title: sortTitle(t)}
+	row := k.Rows[max(0, slices.IndexFunc(k.Rows, func(r TitleRow) bool { return r.HoldID != 0 }))]
+	var states []string
+	for _, v := range k.Rows {
+		states = append(states, strings.TrimPrefix(v.Version+" "+v.State.String(), " "))
+		r.warning = max(r.warning, store.BoolInt(v.Warning != ""))
+	}
+	r.state = strings.Join(states, "\n")
 	words := []string{t.ShowTitle, t.Title}
 	if t.Year != 0 {
 		words = append(words, strconv.Itoa(t.Year))
 	}
 	if row.HoldID != 0 {
 		// Only a name people see can be found, or put the title in a place.
+		for _, v := range k.Rows {
+			if name, hidden := ShownName(v.Hold.Name); v.HoldID != 0 && !hidden && !slices.Contains(words, name) {
+				words = append(words, name)
+			}
+		}
 		if name, hidden := ShownName(row.Hold.Name); !hidden {
-			words = append(words, name)
 			r.quality = sortQuality(name)
 		}
 		r.size = sql.NullInt64{Int64: row.Hold.Size, Valid: row.Hold.Size > 0}
