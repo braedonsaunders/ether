@@ -107,6 +107,9 @@ type keepStanding struct {
 	group    string
 	rules    []releasepolicy.Explanation // one for each rule of the scale
 	hardSubs bool
+	cut      string // releaseparse.ReleaseCut, with whether it is said; only both sets them
+	saidCut  bool
+	early    bool // from before the release at home: a cinema recording, a screener, a workprint
 }
 
 // fallsBackMore reports whether c is more of a fallback by the owner's rules
@@ -157,7 +160,9 @@ func (k keepScale) stand(rel core.Release, sized bool) (keepStanding, error) {
 	step, height, upscaled := keepStep(k.profile, rel, low)
 	st.step, st.known = step.at, step.known
 	st.unlisted = step.at == 0 && len(k.profile.QualityOrder) > 0
-	if src := rel.Info.Source; src != core.SourceCam && src != core.SourceScreener {
+	if src := rel.Info.Source; src == core.SourceCam || src == core.SourceScreener {
+		st.early = true
+	} else {
 		st.height = core.ResolutionTier(0, height)
 	}
 	original := titleOriginalLanguage(k.title)
@@ -281,7 +286,8 @@ func (k keepScale) target(held keepStanding) core.KeepTarget {
 
 // better reports whether c is better than the kept copy and why. Whatever is,
 // is higher in step, score and revision, in that order, so no row of
-// replacements comes back to a release it left.
+// replacements comes back to a release it left. Another cut of the film is another
+// film to who kept it: it is never better, whatever its quality and its score.
 //
 // Of a kept copy that the profile's order does not list nobody can say where it
 // stands in that. Such a one gives way only to a listed one of a higher resolution,
@@ -297,11 +303,15 @@ func (k keepScale) better(held, c keepStanding) (bool, core.KeepWhy) {
 		return false, core.KeepWhyUnknownTarget
 	case !held.known:
 		return false, core.KeepWhyUnknownCopy
+	case c.cut != held.cut && (c.known || c.saidCut): // a name that says neither is unknown
+		return false, core.KeepWhyOtherCut
 	case !c.known:
 		return false, core.KeepWhyUnknownCandidate
 	case c.fallsBackMore(held):
 		return false, core.KeepWhyReleaseRule
 	case c.step < held.step:
+		return false, core.KeepWhyLowerQuality
+	case c.early && !held.early:
 		return false, core.KeepWhyLowerQuality
 	case c.step == 0 && len(k.profile.QualityOrder) > 0:
 		return false, core.KeepWhyUnlisted
@@ -353,7 +363,8 @@ func (k keepScale) better(held, c keepStanding) (bool, core.KeepWhy) {
 // CompareForKeep reports whether a release is better than the copy a title is
 // kept with, by the title's stored profile alone. It asks nothing and changes
 // nothing. The candidate has to be one that Keep would take: what
-// SearchForKeep and RankHeldForKeep rule out is not asked again here.
+// SearchForKeep and RankHeldForKeep rule out is not asked again here. Another cut
+// never is better (releaseparse.ReleaseCut).
 //
 // Sizes only ever speak against a candidate, and only when both are known. If
 // they could also speak for one, three releases of which one has no known size
@@ -367,8 +378,7 @@ func (s *Service) CompareForKeep(t *core.Title, profile string, held, candidate 
 }
 
 func (k keepScale) compare(held, candidate core.KeepCopy) (core.KeepComparison, error) {
-	heldRel, rel := keepRelease(held), keepRelease(candidate)
-	h, c, err := k.both(heldRel, rel, false)
+	h, c, err := k.both(held, candidate, false)
 	if err != nil {
 		return core.KeepComparison{}, err
 	}
@@ -377,7 +387,7 @@ func (k keepScale) compare(held, candidate core.KeepCopy) (core.KeepComparison, 
 	if !out.Better || held.Size <= 0 || candidate.Size <= 0 {
 		return out, nil
 	}
-	if h, c, err = k.both(heldRel, rel, true); err != nil {
+	if h, c, err = k.both(held, candidate, true); err != nil {
 		return core.KeepComparison{}, err
 	}
 	if better, _ := k.better(h, c); !better {
@@ -386,10 +396,12 @@ func (k keepScale) compare(held, candidate core.KeepCopy) (core.KeepComparison, 
 	return out, nil
 }
 
-func (k keepScale) both(held, candidate core.Release, sized bool) (h, c keepStanding, err error) {
-	if h, err = k.stand(held, sized); err == nil {
-		c, err = k.stand(candidate, sized)
+func (k keepScale) both(held, candidate core.KeepCopy, sized bool) (h, c keepStanding, err error) {
+	if h, err = k.stand(keepRelease(held), sized); err == nil {
+		c, err = k.stand(keepRelease(candidate), sized)
 	}
+	h.cut, h.saidCut = releaseparse.ReleaseCut(held.Name, held.File, k.title)
+	c.cut, c.saidCut = releaseparse.ReleaseCut(candidate.Name, candidate.File, k.title)
 	return h, c, err
 }
 
