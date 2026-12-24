@@ -867,16 +867,14 @@ func TestSeasonPressAndAutoAtTheLock(t *testing.T) {
 	}
 }
 
-// Searched often enough is the same for a wait and for a row.
+// An episode that was searched often enough has no next search.
 func TestSeasonSpent(t *testing.T) {
-	f := newAutoFixture(t)
 	for searches := range maxSeasonSearches + 2 {
 		for tries := range maxSeasonTries + 2 {
-			var row bool
-			check(t, f.db.QueryRowContext(t.Context(), `SELECT CASE WHEN `+spentSQL+` THEN 1 ELSE 0 END FROM (SELECT CAST(? AS BIGINT) AS searches,CAST(? AS BIGINT) AS tries) w`, searches, tries).Scan(&row))
 			w := SeasonWait{Out: testEpoch, Kept: testEpoch, Searches: searches, Tries: tries}
-			if _, more := w.Next(); row != w.spent() || more == row {
-				t.Errorf("%d searches, %d tries: %t in the row, %t, another one %t", searches, tries, row, w.spent(), more)
+			spent := searches >= maxSeasonSearches || searches == maxSeasonSearches-1 && tries >= maxSeasonTries
+			if _, more := w.Next(); spent != w.spent() || more == spent {
+				t.Errorf("%d searches, %d tries: spent %t, another one %t", searches, tries, w.spent(), more)
 			}
 		}
 	}

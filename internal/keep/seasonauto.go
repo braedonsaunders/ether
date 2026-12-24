@@ -6,7 +6,6 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"errors"
-	"fmt"
 	"slices"
 	"time"
 
@@ -87,11 +86,8 @@ func (w SeasonWait) settled() SeasonWait {
 	return w
 }
 
-// spent reports whether the episode was searched for often enough, and spentSQL
-// the same of its row in keep_season_candidates.
+// spent reports whether the episode was searched for often enough.
 func (w SeasonWait) spent() bool { return w.settled().Searches >= maxSeasonSearches }
-
-var spentSQL = fmt.Sprintf(`searches+CASE WHEN tries>=%d THEN 1 ELSE 0 END>=%d`, maxSeasonTries, maxSeasonSearches)
 
 // after is w once a search has ended at at: with a source's answer that was
 // ranked for the episode, or without.

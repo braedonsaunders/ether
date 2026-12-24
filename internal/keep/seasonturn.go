@@ -344,42 +344,37 @@ func (s *Store) askAccounts(ctx context.Context) error {
 	return s.WithLeaderTx(ctx, func(tx *sql.Tx) error { return s.WithTx(tx).askForAccounts(ctx) })
 }
 
-// askNobody has every season searched again for which there was no source at all.
-// A term begins with it: a source can have come while no server was there.
-func (s *Store) askNobody(ctx context.Context, at time.Time) error {
+// askSources has the seasons searched again that could ask nobody. A term begins with
+// those for which there was no source at all: one can have come while no server was there.
+// With a new source it is all of them. One that was searched often enough stays at rest,
+// and its count goes on: a new source would else be asked for all that a library misses
+// at once. One that waits for a time does so for the first of its episodes: it is looked
+// at if there was nobody to ask for another, which searches nothing before its time.
+func (s *Store) askSources(ctx context.Context, at time.Time, isNew bool) error {
+	unasked := `unasked_until<0`
+	if isNew {
+		unasked = `unasked_until<>0`
+	}
 	return s.WithLeaderTx(ctx, func(tx *sql.Tx) error {
 		in := s.WithTx(tx)
-		if err := in.lockSearches(ctx, `unasked_until<0`); err != nil {
+		if err := in.lockSearches(ctx, unasked); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE keep_season_searches SET unasked_until=0 WHERE unasked_until<0`); err != nil {
+		if err := in.askWhere(ctx, at, `(waits=? OR waits IN (?,?,?) AND (EXISTS(SELECT 1 FROM keep_season_searches q WHERE q.show_key=keep_seasons.show_key AND q.season=keep_seasons.season AND q.`+unasked+`) OR `+neverAskedSQL+`))`,
+			SeasonWaitsNoSource, SeasonWaitsDue, SeasonWaitsAccount, SeasonWaitsHeld, ms(at)); err != nil {
 			return err
 		}
-		return in.askWhere(ctx, at, `waits=? AND look_at IS NULL`, SeasonWaitsNoSource)
+		_, err := tx.ExecContext(ctx, `UPDATE keep_season_searches SET unasked_until=0 WHERE `+unasked)
+		return err
 	})
 }
 
-// askSources has every season searched again that could ask nobody, or whose
-// episodes were searched for often enough: there is a new source.
-func (s *Store) askSources(ctx context.Context, at time.Time) error {
-	return s.WithLeaderTx(ctx, func(tx *sql.Tx) error {
-		in := s.WithTx(tx)
-		// All seasons, so that no search ends and counts in between.
-		if err := in.lockSearches(ctx, `TRUE`); err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, `UPDATE keep_season_searches SET unasked_until=0 WHERE unasked_until<>0`); err != nil {
-			return err
-		}
-		if err := in.lockSeasonEpisodes(ctx, spentSQL); err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, `UPDATE keep_season_candidates SET searches=0,searched_at=0,tries=0,tried_at=0 WHERE `+spentSQL); err != nil {
-			return err
-		}
-		return in.askWhere(ctx, at, `waits IN (?,?,?)`, SeasonWaitsNoSource, SeasonWaitsRelease, SeasonWaitsDue)
-	})
-}
+// neverAskedSQL says that an episode of a season is out and missing, and was part of no
+// search yet.
+const neverAskedSQL = `EXISTS(SELECT 1 FROM keep_titles s CROSS JOIN keep_members m CROSS JOIN keep_titles k CROSS JOIN keep_bindings b
+ WHERE s.title_key=keep_seasons.show_key AND s.scope='show' AND s.slot='` + AutoSlot + `' AND m.show_id=s.id AND m.season=keep_seasons.season AND (m.out<>0 OR m.airs_at BETWEEN 1 AND ?)
+ AND k.title_key=m.title_key AND k.scope='title' AND k.slot='` + AutoSlot + `' AND b.keep_id=k.id AND b.hold_id IS NULL
+ AND NOT EXISTS(SELECT 1 FROM keep_season_candidates c WHERE c.keep_id=k.id AND c.searches+c.tries>0))`
 
 // startOver forgets what the seasons of a show went by before a person asked for
 // something else, or the show got another order: what was read in its torrents,

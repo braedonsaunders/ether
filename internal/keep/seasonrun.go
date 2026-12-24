@@ -83,8 +83,7 @@ const (
 	knownRetry = 5 * time.Minute
 )
 
-// SourceAdded has the next turn search again for what was searched for often
-// enough, or could not be asked for.
+// SourceAdded has the next turn search again for what no source could be asked for.
 func (t *Seasons) SourceAdded() { t.source = true }
 
 // Next does at most one piece of work: a look at a season and what follows from
@@ -124,7 +123,7 @@ func (t *Seasons) Next(ctx context.Context) (did bool, wait time.Duration, err e
 	}
 	t.frozen = frozen
 	if !t.begun && (t.Sources == nil || t.Sources()) {
-		if err := s.askNobody(ctx, now); err != nil {
+		if err := s.askSources(ctx, now, false); err != nil {
 			return false, 0, err
 		}
 	}
@@ -140,7 +139,7 @@ func (t *Seasons) Next(ctx context.Context) (did bool, wait time.Duration, err e
 		t.begun, t.adds = true, adds
 	}
 	if t.source {
-		if err := s.askSources(ctx, now); err != nil {
+		if err := s.askSources(ctx, now, true); err != nil {
 			return false, 0, err
 		}
 		t.source, t.noSearch = false, time.Time{}

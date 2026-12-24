@@ -835,8 +835,8 @@ count) and:
 | `person` | Somebody searched the season just now and may pick a release first |
 | `held` | A torrent that is held may have the episodes and could not be read |
 | `account` | No account takes what was found |
-| `source` | No source can be asked. Without `until` there is none for it, and one that is added while the server runs starts it again |
-| `release` | It was searched often enough and nothing was found. A search that went without a source and found nothing is repeated once. A new episode, an edit of the show or a source that is added while the server runs starts it again |
+| `source` | No source can be asked. Without `until` there is none for it, and one that is added starts it again |
+| `release` | It was searched often enough and nothing was found. A search that went without a source and found nothing is repeated once. A new episode or an edit of the show starts it again, and a release that the feeds bring is taken; a source that is added does not |
 | `sends` | Ten jobs in a row ended without a copy, also those that added nothing. It goes on at `until`, or once there is a new episode, a copy or an edit of the show |
 | `pin` | Pins choose the releases of the episodes that are missing |
 | `no-search` | It cannot be searched as a season: specials, or a show that goes by date |

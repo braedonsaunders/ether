@@ -26,7 +26,7 @@ type Seasons struct {
 	source atomic.Bool // there is a new one, and no loop has been told yet
 
 	mu      sync.Mutex
-	sources []string // that are switched on; nil until they are known
+	sources []string // that Keep can ask; nil until they are known
 	feeds   *signal  // poked when feeds brought rows (news)
 }
 
@@ -39,8 +39,8 @@ func (s *Seasons) news() *signal {
 	return s.feeds
 }
 
-// SourcesChanged says which sources are switched on. When there is one that was
-// not, the leader has the seasons searched again that were found nothing for. The
+// SourcesChanged says which sources Keep can ask. When there is one that it could
+// not, the leader has the seasons searched again for which there was none to ask. The
 // first call only says what there is.
 func (r Runner) SourcesChanged(ctx context.Context, sources []string) {
 	s := r.Seasons
@@ -57,7 +57,7 @@ func (r Runner) SourcesChanged(ctx context.Context, sources []string) {
 	}
 }
 
-// anySource reports whether a source is switched on, as far as it is known.
+// anySource reports whether there is a source to ask, as far as it is known.
 func (s *Seasons) anySource() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()

@@ -19,6 +19,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/keep"
 	"github.com/braedonsaunders/ether/internal/keep/match"
 	"github.com/braedonsaunders/ether/internal/keep/runner"
+	"github.com/braedonsaunders/ether/internal/releasepolicy"
 	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/tmdb"
 	"github.com/braedonsaunders/ether/internal/vault"
@@ -198,16 +199,25 @@ func (a *App) seasonSearchable(ctx context.Context, episode core.RatingKey) (boo
 	return ok, nil
 }
 
-// keptSources tells Keep which sources are switched on that can have torrents.
+// keptSources tells Keep which sources can have torrents for it.
 func (a *App) keptSources(c config.Config) {
-	var on []string
-	for _, i := range c.Indexers {
-		usenet := i.Protocol == "usenet" || i.Protocol == "" && (i.Kind == "" || i.Kind == config.IndexerKindNewznab)
-		if i.Enabled && !usenet {
-			on = append(on, i.ID)
+	a.keepRunner.SourcesChanged(context.Background(), torrentsForKeep(c))
+}
+
+// torrentsForKeep names each source that is switched on and can have torrents, once for
+// each profile that it may serve kept titles with. So one that a setting has left out
+// until now counts as new.
+func torrentsForKeep(c config.Config) (on []string) {
+	for _, p := range c.Quality.Profiles {
+		sources := releasepolicy.Sources(p, c.Keep.Sources())
+		for _, i := range c.Indexers {
+			usenet := i.Protocol == "usenet" || i.Protocol == "" && (i.Kind == "" || i.Kind == config.IndexerKindNewznab)
+			if i.Enabled && !usenet && sources.MayAsk(i.Source()) {
+				on = append(on, i.ID+" "+p.Name)
+			}
 		}
 	}
-	a.keepRunner.SourcesChanged(context.Background(), on)
+	return on
 }
 
 // keptShowsKnown reports whether every live server of the household knows kept
