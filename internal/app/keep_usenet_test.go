@@ -395,9 +395,11 @@ func signalFilms() []core.Title {
 	return []core.Title{one, two}
 }
 
-// keepFromPost keeps each film with its file in the posting. layout is what the posting
+const signalPost = "The.Signal.1999.1080p.WEB-DL.DDP5.1.H.264-GRP"
+
+// keepFromPost keeps each title with its file in the posting of that name. layout is what the posting
 // has, nil to read it. It returns when Play knows of the copies.
-func keepFromPost(t *testing.T, a *App, doc []byte, films []core.Title, members []string, sizes []int64, layout *vault.Layout) vault.Key {
+func keepFromPost(t *testing.T, a *App, name string, doc []byte, films []core.Title, members []string, sizes []int64, layout *vault.Layout) vault.Key {
 	t.Helper()
 	ctx := t.Context()
 	ok := func(err error) {
@@ -406,7 +408,6 @@ func keepFromPost(t *testing.T, a *App, doc []byte, films []core.Title, members 
 			t.Fatal(err)
 		}
 	}
-	const name = "The.Signal.1999.1080p.WEB-DL.DDP5.1.H.264-GRP"
 	key, err := a.vault.Put(ctx, vault.PutRequest{NZB: doc, Release: core.Release{ID: "films", IndexerID: "news", Name: name, Size: 8_000_000_000}})
 	ok(err)
 	if layout == nil {
@@ -443,12 +444,27 @@ func keepFromPost(t *testing.T, a *App, doc []byte, films []core.Title, members 
 	record.Go(func() { a.keptRecord()(run) })
 	t.Cleanup(func() { stop(); record.Wait() })
 	a.keepMirror.MarkAll()
-	for limit := time.Now().Add(20 * time.Second); ; time.Sleep(20 * time.Millisecond) {
-		_, one := a.keptCopy(films[0].Key)
-		if _, two := a.keptCopy(films[1].Key); one && two {
-			return key
-		} else if time.Now().After(limit) {
+	for _, film := range films {
+		waitKept(t, a, film.Key)
+	}
+	return key
+}
+
+// waitKept waits until Play knows of the title's copy and nothing is written of the post
+// any more. Play does not know of it for a moment after each such write, and one that
+// has ended can still write twice in the background.
+func waitKept(t *testing.T, a *App, key core.RatingKey) {
+	t.Helper()
+	reloads, since := uint64(0), time.Now()
+	for limit := since.Add(20 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		_, ok := a.keptCopy(key)
+		switch now := a.keepMirror.Status(); {
+		case time.Now().After(limit):
 			t.Fatal("not in the record")
+		case !ok || now.Pending > 0 || now.Reloads != reloads:
+			reloads, since = now.Reloads, time.Now()
+		case time.Since(since) > 500*time.Millisecond:
+			return
 		}
 	}
 }
@@ -478,7 +494,7 @@ func TestKeptFilmsOfOnePost(t *testing.T) {
 			t.Fatal(err)
 		}
 		a := usenetApp(t, srv.Provider("p", 4))
-		keepFromPost(t, a, posting.NZB, films, members, sizes, nil)
+		keepFromPost(t, a, signalPost, posting.NZB, films, members, sizes, nil)
 		gone := map[string]bool{}
 		for i, f := range posting.Files {
 			for _, seg := range f.Segments {
@@ -497,6 +513,7 @@ func TestKeptFilmsOfOnePost(t *testing.T) {
 		}
 		served := int64(0)
 		for _, i := range plays {
+			waitKept(t, a, films[i].Key)
 			res, err := a.resolver.Resolve(core.WithExplicitPlay(ctx), core.ResolveRequest{Title: &films[i], Client: core.ClientCaps{Product: "Plex Web", VideoCodecs: []string{"h264"}, AudioCodecs: []string{"aac", "eac3", "ac3"}, Containers: []string{"mkv", "mp4"}, MaxHeight: 2160}})
 			if i == 0 {
 				served++
@@ -551,7 +568,7 @@ func TestKeptFilmBreaksOff(t *testing.T) {
 		t.Fatal(err)
 	}
 	a.applyConfig(*a.cfg.Get())
-	key := keepFromPost(t, a, posting.NZB, films, members, sizes, layout)
+	key := keepFromPost(t, a, signalPost, posting.NZB, films, members, sizes, layout)
 	// A provider that claims it and does not have it: only a read finds out.
 	gone := posting.Files[1].Segments[70].MessageID
 	srv.SetFault(func(cmd, arg string) nntptest.Fault {
@@ -564,6 +581,7 @@ func TestKeptFilmBreaksOff(t *testing.T) {
 	caps := core.ClientCaps{ClientID: "c", Product: "Plex Web", VideoCodecs: []string{"h264"}, AudioCodecs: []string{"aac"}, Containers: []string{"mkv"}, MaxHeight: 2160}
 	play := func(film int) (fromKeep bool, got []byte) {
 		t.Helper()
+		waitKept(t, a, films[film].Key)
 		before := a.resolver.KeptPlayStatus()["served"].(int64)
 		s, err := a.playback.Prepare(core.WithExplicitPlay(ctx), user, films[film].Key, caps)
 		fromKeep = a.resolver.KeptPlayStatus()["served"].(int64) > before
@@ -590,5 +608,69 @@ func TestKeptFilmBreaksOff(t *testing.T) {
 	}
 	if fromKeep, _ := play(1); fromKeep {
 		t.Error("started from Keep again at once")
+	}
+}
+
+// Two kept episodes are in one post, and the first one played has another audio
+// language and a smaller picture than its name says. What a probe finds is stored by
+// the post and the episode, so that says nothing of the second one, which starts from
+// its copy.
+func TestKeptEpisodesOfOnePost(t *testing.T) {
+	small, err := os.ReadFile("../transcode/testdata/nativeprobe/h264_aac_srt_chapters.mkv")
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := os.ReadFile("../transcode/testdata/nativeprobe/h264base_heaac.mkv")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"Boundary.Bay.S01.1080p.WEB-DL.DDP5.1.H.264-GRP", "Boundary.Bay.S01E01-E02.1080p.WEB-DL.DDP5.1.H.264-GRP"} {
+		ctx, srv := t.Context(), nntptest.Start(t, nntptest.Options{})
+		members, data, sizes, layout := []string{"Boundary.Bay.S01E01.mkv", "Boundary.Bay.S01E02.mkv"}, map[string][]byte{}, []int64(nil), &vault.Layout{Container: "raw"}
+		var episodes []core.Title
+		for i, member := range members {
+			data[member] = append(slices.Clone([][]byte{small, other}[i]), bytes.Repeat([]byte{byte(i + 1)}, 300_000+i)...)
+			sizes = append(sizes, int64(len(data[member])))
+			layout.Members = append(layout.Members, vault.Member{Name: member, Size: sizes[i], Stored: true, Extents: []vault.Extent{{File: i, Size: sizes[i]}}})
+			episodes = append(episodes, core.Title{Key: core.EpisodeKey(1396, 1, i+1), Type: core.TypeEpisode, ShowTitle: "Boundary Bay", Title: fmt.Sprint("Part ", i+1), Season: 1, Episode: i + 1,
+				ShowIDs: core.IDs{TMDB: 1396}, Released: time.Date(2009, 3, 8+i, 0, 0, 0, 0, time.UTC)})
+		}
+		posting, err := srv.Post(data, 5000, nntptest.PostOptions{Order: members})
+		if err != nil {
+			t.Fatal(err)
+		}
+		a := usenetApp(t, srv.Provider("p", 4))
+		if err := a.cfg.Update(func(c *config.Config) error {
+			c.Cache.DisableSpeculation = true // the next episode is not opened ahead
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		a.applyConfig(*a.cfg.Get())
+		keepFromPost(t, a, name, posting.NZB, episodes, members, sizes, layout)
+		caps := core.ClientCaps{ClientID: "c", Product: "Plex Web", VideoCodecs: []string{"h264"}, AudioCodecs: []string{"aac"}, Containers: []string{"mkv"}, MaxHeight: 2160}
+		var played []core.Release
+		for i, episode := range episodes {
+			if i == 1 {
+				if info, ok := a.playback.CachedReleaseProbe(played[0]); !ok || info.Video() == nil || info.Video().Height != 72 {
+					t.Fatalf("%s: nothing is known of the first one: %+v", name, info)
+				}
+			}
+			waitKept(t, a, episode.Key)
+			s, err := a.playback.Prepare(core.WithExplicitPlay(ctx), &core.User{ID: 1, Username: "owner"}, episode.Key, caps)
+			if status := a.resolver.KeptPlayStatus(); err != nil || status["served"] != int64(i+1) {
+				t.Fatalf("%s, episode %d: %v, %v", name, i+1, err, status)
+			}
+			played = append(played, s.Resolution.Release)
+			w := httptest.NewRecorder()
+			a.playback.ServeRange(w, httptest.NewRequest(http.MethodGet, "/", nil).WithContext(ctx), s.ID)
+			a.playback.Stop(s.ID)
+			if !bytes.Equal(w.Body.Bytes(), data[members[i]]) {
+				t.Errorf("%s, episode %d: %d bytes", name, i+1, w.Body.Len())
+			}
+		}
+		if info, _ := a.playback.CachedReleaseProbe(played[1]); len(info.Streams) != 2 {
+			t.Errorf("%s: the second one has %+v", name, info.Streams)
+		}
 	}
 }
