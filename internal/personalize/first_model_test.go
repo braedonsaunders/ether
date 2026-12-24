@@ -652,3 +652,76 @@ func TestViewerWithLimitsGetsRowsOfTheirOwnAtOnce(t *testing.T) {
 		t.Errorf("with their model: %d quick rows, pending %t", theirs, pending)
 	}
 }
+
+// The quick rows take longer than anybody waits, and a page asks for each library by
+// itself. All its questions wait once. And after an update everybody with limits needs
+// such rows: two are made at a time, and the others are full at the next opening.
+func TestQuickRowsAreWaitedForOnceAndMadeTwoAtATime(t *testing.T) {
+	const wait = 300 * time.Millisecond
+	stuck := make(chan struct{})
+	var now, most atomic.Int32
+	h, _ := newServerRows(t, wait, func(int32) int { return 12 }, func(b *builder) {
+		if !b.stored || b.generic {
+			return
+		}
+		n := now.Add(1)
+		for m := most.Load(); n > m && !most.CompareAndSwap(m, n); m = most.Load() {
+		}
+		<-stuck
+		now.Add(-1)
+	})
+	<-h.e.ensureModel(genericID).done
+	open := func(ctx context.Context, user core.User) (later bool) {
+		_, err := h.e.HomeHubsFor(core.WithHomeWorkLater(ctx, func() { later = true }), &user, hubContext(testNow, core.DeviceTV), 12)
+		if err != nil {
+			t.Error(err)
+		}
+		return later
+	}
+	friend := func(i int) core.User { return core.User{ID: int64(100 + i), AllowedLibraries: []core.LibraryID{1}} }
+	start := time.Now()
+	for range 5 {
+		if !open(t.Context(), friend(0)) {
+			t.Error("the shared rows count as theirs")
+		}
+	}
+	if took := time.Since(start); took < wait || took > 2*wait+time.Second {
+		t.Errorf("five questions waited %v, want %v in all", took, wait)
+	}
+	var friends sync.WaitGroup
+	for i := range 20 {
+		friends.Go(func() { open(t.Context(), friend(i)) })
+	}
+	friends.Wait()
+	h.e.mu.Lock()
+	making, line := h.e.ownRowsMade, len(h.e.ownRowsLine)
+	h.e.mu.Unlock()
+	if making != ownRowsAtOnce || line != 20-ownRowsAtOnce {
+		t.Errorf("%d are made and %d stand in line", making, line)
+	}
+	close(stuck)
+	for i := range 20 {
+		h.e.mu.Lock()
+		own := h.e.ownRows[friend(i).ID]
+		h.e.mu.Unlock()
+		if own != nil {
+			<-own.done
+		}
+	}
+	if most.Load() > ownRowsAtOnce {
+		t.Errorf("%d were made at the same time", most.Load())
+	}
+	// Their limits change: rows chosen with the old ones are of no use.
+	h.e.mu.Lock()
+	before := h.e.ownRows[friend(0).ID]
+	h.e.mu.Unlock()
+	changed := friend(0)
+	changed.MaxContentRating = "PG"
+	open(t.Context(), changed)
+	h.e.mu.Lock()
+	after := h.e.ownRows[changed.ID]
+	h.e.mu.Unlock()
+	if before != nil && (after == before || after != nil && after.limits != viewerLimits(changed)) {
+		t.Error("the rows are still those of the old limits")
+	}
+}

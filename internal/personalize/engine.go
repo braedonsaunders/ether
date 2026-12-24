@@ -294,6 +294,8 @@ type Engine struct {
 	closed       bool
 	coldDeadline time.Time          // non-zero after the first cold-model wait starts
 	ownRows      map[int64]*ownRows // by viewer, until their model is there
+	ownRowsLine  []ownRowsWaiter    // in line for ownRowsAtOnce
+	ownRowsMade  int                // how many are being made
 	// firstModelBy ends the wait for a first model, zero before it begins.
 	// firstModel closes when there is one; firstRows is what a build has of it.
 	firstModelBy    time.Time
@@ -864,7 +866,7 @@ func (e *Engine) homeWithPolicy(ctx context.Context, user *core.User, hc core.Hu
 		switch {
 		case m == nil || m.partial:
 			reportRecommendationPending(ctx)
-		case (m.first || shared != nil && shared.first) && !core.KeptHome(ctx):
+		case (m.first || shared != nil && shared.first || e.ownRowsPending(u.ID)) && !core.KeptHome(ctx):
 			// The stored titles alone fill the page. The charts from the provider
 			// come half a minute later.
 			core.ReportHomeWorkLater(ctx)
@@ -1275,7 +1277,6 @@ func (e *Engine) dropIdleModelsLocked(now time.Time) {
 			e.modelUsed[id] = now
 		} else if now.Sub(used) >= modelIdle {
 			delete(e.models, id)
-			delete(e.ownRows, id)
 		}
 	}
 }
@@ -1283,6 +1284,11 @@ func (e *Engine) dropIdleModelsLocked(now time.Time) {
 func (e *Engine) pruneMemos(now time.Time) {
 	e.mu.Lock()
 	e.dropIdleModelsLocked(now)
+	for id, own := range e.ownRows {
+		if !own.waiting && time.Since(own.used) >= modelIdle {
+			delete(e.ownRows, id)
+		}
+	}
 	for viewer, selected := range e.pageModels {
 		if selected.minute < now.Unix()/60-1 {
 			delete(e.pageModels, viewer)
