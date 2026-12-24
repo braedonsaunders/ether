@@ -20,6 +20,13 @@ func filmIn(cinema, home time.Time) core.Title {
 	return core.Title{Key: core.MovieKey(7), Type: core.TypeMovie, Title: "Paper Harbour", Released: cinema, HomeReleaseChecked: true, HomeReleased: home}
 }
 
+// onDisc is filmIn whose home date is a digital or disc one, not one on television.
+func onDisc(cinema, home time.Time) core.Title {
+	t := filmIn(cinema, home)
+	t.HomeVideoReleased = home
+	return t
+}
+
 func TestSearchFrom(t *testing.T) {
 	now := executionTime
 	at := func(days int) time.Time { return now.Add(time.Duration(days) * day) }
@@ -29,92 +36,76 @@ func TestSearchFrom(t *testing.T) {
 	show.Released = at(-1)
 	soon := show
 	soon.Released = at(1)
-	cam, web, odd := TakeNever, TakeRanked, TakeRanked
 	for _, tc := range []struct {
-		name          string
-		title         core.Title
-		rules         HomeRules
-		search        bool
-		from, date    time.Time
-		cam, web, odd Taking
+		name       string
+		title      core.Title
+		rules      HomeRules
+		search     bool
+		from, date time.Time
 	}{
-		{"home date passed", filmIn(at(-60), at(-1)), HomeRules{}, true, never, never, TakeRanked, TakeEarly, odd},
-		{"home date today", filmIn(at(-60), now), HomeRules{}, true, never, never, TakeRanked, TakeEarly, odd},
-		{"home date tomorrow", filmIn(at(-60), at(1)), HomeRules{}, false, at(1), at(1), cam, TakeEarly, odd},
-		{"14 days before it", filmIn(at(-60), at(14)), HomeRules{}, false, at(14), at(14), cam, TakeEarly, odd},
-		{"15 days before it", filmIn(at(-60), at(15)), HomeRules{}, false, at(15), at(15), cam, web, odd},
-		{"home date after the window", filmIn(at(-150), at(21)), HomeRules{}, false, at(21), at(21), cam, web, odd},
-		{"later by the owner's offset", filmIn(at(-60), at(-1)), HomeRules{OffsetDays: 7}, false, at(6), at(-1), TakeRanked, TakeEarly, odd},
-		{"earlier by it", filmIn(at(-60), at(5)), HomeRules{OffsetDays: -7}, true, never, never, cam, TakeEarly, odd},
-		{"no home date", filmIn(at(-10), never), HomeRules{}, false, at(110), never, cam, web, odd},
-		{"no home date, never asked for", unchecked, HomeRules{}, false, at(110), never, cam, web, odd},
-		{"no home date, the window over", filmIn(at(-150), never), HomeRules{}, true, never, never, TakeRanked, web, odd},
-		{"1985, a new edition next March", filmIn(time.Date(1985, 6, 1, 0, 0, 0, 0, time.UTC), at(90)), HomeRules{}, true, never, never, cam, TakeEarly, odd},
-		{"13 months ago, a home date ahead", filmIn(now.AddDate(0, -13, 0), at(30)), HomeRules{}, true, never, never, cam, TakeEarly, odd},
-		{"40 years ago, no home date", filmIn(now.AddDate(-40, 0, 0), never), HomeRules{}, true, never, never, TakeRanked, TakeEarly, odd},
-		{"no date at all", filmIn(never, never), HomeRules{Mode: config.ModeImmediate}, false, never, never, cam, TakeNever, TakeNever},
-		{"no date at all, seen", filmIn(never, never), HomeRules{Seen: true}, true, never, never, cam, TakeNever, TakeNever},
-		{"only a home date, ahead", filmIn(never, at(10)), HomeRules{}, false, at(10), at(10), cam, TakeEarly, odd},
-		{"only a home date, passed", filmIn(never, at(-10)), HomeRules{}, true, never, never, TakeRanked, TakeEarly, odd},
-		{"not in cinemas yet", filmIn(at(3), at(90)), HomeRules{Mode: config.ModeImmediate, Seen: true, Pinned: true}, false, at(3), never, cam, TakeNever, TakeNever},
-		{"mode immediate", filmIn(at(-10), at(30)), HomeRules{Mode: config.ModeImmediate}, true, at(30), at(30), cam, web, odd},
-		{"mode playable", filmIn(at(-10), at(30)), HomeRules{Mode: config.ModePlayable}, false, at(30), at(30), cam, web, odd},
-		{"seen, no home date", filmIn(at(-45), never), HomeRules{Seen: true}, true, at(75), never, cam, web, odd},
-		{"seen long before the home date", filmIn(at(-45), at(30)), HomeRules{Seen: true}, false, at(30), at(30), cam, web, odd},
-		{"seen shortly before it", filmIn(at(-45), at(10)), HomeRules{Seen: true}, true, at(10), at(10), cam, TakeEarly, odd},
-		{"pinned", filmIn(at(-10), never), HomeRules{Pinned: true}, true, at(110), never, cam, web, odd},
-		{"the owner's own title", manual, HomeRules{}, true, never, never, TakeRanked, web, odd},
-		{"a local film", local, HomeRules{}, true, never, never, TakeRanked, web, odd},
-		{"an episode", show, HomeRules{}, true, never, never, TakeRanked, web, odd},
-		{"an episode tomorrow", soon, HomeRules{}, false, at(1), never, cam, TakeNever, TakeNever},
+		{"home date passed", filmIn(at(-60), at(-1)), HomeRules{}, true, never, never},
+		{"home date today", filmIn(at(-60), now), HomeRules{}, true, never, never},
+		{"home date tomorrow", filmIn(at(-60), at(1)), HomeRules{}, false, at(1), at(1)},
+		{"14 days before it", filmIn(at(-60), at(14)), HomeRules{}, false, at(14), at(14)},
+		{"15 days before it", filmIn(at(-60), at(15)), HomeRules{}, false, at(15), at(15)},
+		{"home date after the window", filmIn(at(-150), at(21)), HomeRules{}, false, at(21), at(21)},
+		{"later by the owner's offset", filmIn(at(-60), at(-1)), HomeRules{OffsetDays: 7}, false, at(6), at(-1)},
+		{"earlier by it", filmIn(at(-60), at(5)), HomeRules{OffsetDays: -7}, true, never, never},
+		{"no home date", filmIn(at(-10), never), HomeRules{}, false, at(110), never},
+		{"no home date, never asked for", unchecked, HomeRules{}, false, at(110), never},
+		{"no home date, the window over", filmIn(at(-150), never), HomeRules{}, true, never, never},
+		{"1985, a new edition next March", filmIn(time.Date(1985, 6, 1, 0, 0, 0, 0, time.UTC), at(90)), HomeRules{}, true, never, never},
+		{"13 months ago, a home date ahead", filmIn(now.AddDate(0, -13, 0), at(30)), HomeRules{}, true, never, never},
+		{"40 years ago, no home date", filmIn(now.AddDate(-40, 0, 0), never), HomeRules{}, true, never, never},
+		{"no date at all", filmIn(never, never), HomeRules{Mode: config.ModeImmediate}, false, never, never},
+		{"no date at all, seen", filmIn(never, never), HomeRules{Seen: true}, true, never, never},
+		{"only a home date, ahead", filmIn(never, at(10)), HomeRules{}, false, at(10), at(10)},
+		{"only a home date, passed", filmIn(never, at(-10)), HomeRules{}, true, never, never},
+		{"not in cinemas yet", filmIn(at(3), at(90)), HomeRules{Mode: config.ModeImmediate, Seen: true, Pinned: true}, false, at(3), never},
+		{"mode immediate", filmIn(at(-10), at(30)), HomeRules{Mode: config.ModeImmediate}, true, at(30), at(30)},
+		{"mode playable", filmIn(at(-10), at(30)), HomeRules{Mode: config.ModePlayable}, false, at(30), at(30)},
+		{"seen, no home date", filmIn(at(-45), never), HomeRules{Seen: true}, true, at(75), never},
+		{"seen, no home date, its first weeks in cinemas", filmIn(at(-20), never), HomeRules{Seen: true}, false, at(100), never},
+		{"seen long before the home date", onDisc(at(-45), at(30)), HomeRules{Seen: true}, false, at(30), at(30)},
+		{"seen shortly before it", onDisc(at(-45), at(10)), HomeRules{Seen: true}, false, at(10), at(10)},
+		{"seen the day before it", onDisc(at(-45), at(1)), HomeRules{Seen: true}, true, at(1), at(1)},
+		{"seen after it, later by the owner's offset", onDisc(at(-45), at(-1)), HomeRules{Seen: true, OffsetDays: 7}, true, at(6), at(-1)},
+		{"seen, only a date on television", filmIn(at(-45), at(30)), HomeRules{Seen: true}, true, at(30), at(30)},
+		{"pinned", filmIn(at(-10), never), HomeRules{Pinned: true}, true, at(110), never},
+		{"the owner's own title", manual, HomeRules{}, true, never, never},
+		{"a local film", local, HomeRules{}, true, never, never},
+		{"an episode", show, HomeRules{}, true, never, never},
+		{"an episode tomorrow", soon, HomeRules{}, false, at(1), never},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := SearchFrom(&tc.title, tc.rules, now)
 			if f.Search != tc.search || !f.From.Equal(tc.from) || !f.Date.Equal(tc.date) {
 				t.Errorf("got %+v", f)
 			}
-			for _, r := range []struct {
-				name string
-				want Taking
-			}{
-				{"Paper.Harbour.2030.1080p.HDCAM.x264-GRP", tc.cam}, {"Paper.Harbour.2030.1080p.TELESYNC.x264-GRP", tc.cam},
-				{"Paper.Harbour.2030.WORKPRINT.x264-GRP", tc.cam}, {"Paper.Harbour.2030.DVDSCR.x264-GRP", tc.cam},
-				{"Paper.Harbour.2030.1080p.WEB-DL.H264-GRP", tc.web}, {"Paper.Harbour.2030.1080p.BluRay.x264-GRP", tc.web}, {"Paper.Harbour.2030.2160p.BluRay.REMUX.HEVC-GRP", tc.web},
-				{"Paper.Harbour.2030.1080p.x264-GRP", tc.odd},
-			} {
-				if got := f.Takes(core.Release{Name: r.name}); got != r.want {
-					t.Errorf("%s: %d, want %d", r.name, got, r.want)
-				}
-			}
-			// The source says what the name does not.
-			if got := f.Takes(core.Release{Name: "Paper.Harbour.2030.1080p.WEB-DL", Info: core.ReleaseInfo{Source: core.SourceCam}}); (got == TakeNever) != (tc.cam == TakeNever) {
-				t.Errorf("said to be a cam: %d", got)
-			}
 		})
 	}
 }
 
-// A copy posted long before the home release is not believed later either.
-func TestTakesByPostingDate(t *testing.T) {
-	now := executionTime
-	r := core.Release{Name: "Paper.Harbour.2030.1080p.WEB-DL.H264-GRP"}
-	for _, tc := range []struct {
-		posted, home time.Duration
-		want         Taking
-	}{{-3 * day, 2 * day, TakeEarly}, {-20 * day, 2 * day, TakeRanked}, {-20 * day, -10 * day, TakeEarly}, {-40 * day, -10 * day, TakeRanked}} {
-		title := filmIn(now.Add(-60*day), now.Add(tc.home))
-		r.PubDate = now.Add(tc.posted)
-		if got := SearchFrom(&title, HomeRules{}, now).Takes(r); got != tc.want {
-			t.Errorf("%+v: %d", tc, got)
+// Before the home release a cinema recording or a screener is told by its name or
+// by what its source says; after it none is too early.
+func TestTooEarly(t *testing.T) {
+	for _, r := range []struct {
+		name   string
+		source core.Source
+		early  bool
+	}{
+		{"Paper.Harbour.2030.1080p.HDCAM.x264-GRP", "", true},
+		{"Paper.Harbour.2030.1080p.TELESYNC.x264-GRP", "", true},
+		{"Paper.Harbour.2030.WORKPRINT.x264-GRP", "", true},
+		{"Paper.Harbour.2030.DVDSCR.x264-GRP", "", true},
+		{"Paper.Harbour.2030.1080p.WEB-DL", core.SourceCam, true},
+		{"Paper.Harbour.2030.1080p.WEB-DL.H264-GRP", "", false},
+		{"Paper.Harbour.2030.1080p.x264-GRP", "", false},
+	} {
+		rel := core.Release{Name: r.name, Info: core.ReleaseInfo{Source: r.source}}
+		if (Film{Out: true}).tooEarly(rel) != r.early || (Film{Out: true, Home: true}).tooEarly(rel) {
+			t.Errorf("%s, %q", r.name, r.source)
 		}
-	}
-	old := filmIn(now.AddDate(-40, 0, 0), now.Add(90*day))
-	if r.PubDate = now.AddDate(-5, 0, 0); SearchFrom(&old, HomeRules{}, now).Takes(r) != TakeEarly {
-		t.Error("an old film's release is not believed")
-	}
-	old = filmIn(now.AddDate(-5, -2, 0), now.AddDate(-5, 2, 0))
-	if SearchFrom(&old, HomeRules{}, now).Takes(r) != TakeRanked {
-		t.Error("one posted in cinema days is believed since the film is old")
 	}
 }
 

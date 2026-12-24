@@ -15,10 +15,6 @@ import (
 	"github.com/braedonsaunders/ether/internal/releasepolicy"
 )
 
-// earlyDays is how long before its known home release date a film's home
-// release from a feed is believed.
-const earlyDays = 14
-
 // HomeRules is what SearchFrom takes into account besides a film's dates.
 type HomeRules struct {
 	Mode       string // the availability mode for films (config.Availability.ModeFor)
@@ -36,15 +32,12 @@ type Film struct {
 	// known home release date. Without a Date, From is where Ether stops
 	// waiting for one.
 	From, Date time.Time
-	// believed: a home release posted since is taken though none should exist yet.
-	believed bool
-	since    time.Time
 }
 
 // SearchFrom is the one rule for when Keep looks for a film by itself: once it
 // is out at home, as the catalogue's digital mode judges that, or a source has
-// listed it so while no home date is known or shortly before it. One without any
-// date waits for one. One more than a year after its cinema date is searched:
+// listed it so and the ranking takes a home release of it (homeTaken). One without
+// any date waits for one. One more than a year after its cinema date is searched:
 // the only home date known can be a new edition's. Anything but a film goes by
 // its air date.
 func SearchFrom(t *core.Title, r HomeRules, now time.Time) Film {
@@ -62,47 +55,24 @@ func SearchFrom(t *core.Title, r HomeRules, now time.Time) Film {
 	from, dated := catalog.MovieHomeReleaseFrom(t, home, r.OffsetDays)
 	f.Home = catalog.MovieHomeReleaseAdmitted(t, home, now, 0)
 	f.Out = f.Home || !t.Released.IsZero()
-	if dated {
-		f.since = home.AddDate(0, 0, -earlyDays)
-		f.believed = !now.Before(f.since)
-	}
 	if !t.Released.IsZero() && t.Released.Before(now.AddDate(-1, 0, 0)) {
-		if f.believed = true; home.After(t.Released.AddDate(1, 0, 0)) {
-			f.since = time.Time{} // not its first home release
-		}
 		return f
 	}
 	if catalog.MovieHomeReleaseAdmitted(t, home, now, r.OffsetDays) {
 		return f
 	}
-	f.Search = r.Pinned || r.Seen && (!dated || f.believed) || f.Out && r.Mode == config.ModeImmediate
+	f.Search = r.Pinned || r.Seen && homeTaken(t, now) || f.Out && r.Mode == config.ModeImmediate
 	if f.From = from; dated {
 		f.Date = home
 	}
 	return f
 }
 
-// Taking is what Film.Takes says of a release.
-type Taking uint8
-
-const (
-	TakeNever  Taking = iota
-	TakeRanked        // if the ranking takes it, its rules for fakes among them
-	TakeEarly         // also if those say it was posted before the home release
-)
-
-// Takes says whether Keep may take r for the film by itself now, however r was
-// found: nothing before the cinema date, and no copy made before the home
-// release until that has come, whatever the profile allows. A home release is
-// believed from earlyDays before a known date, unless it was posted before that.
-func (f Film) Takes(r core.Release) Taking {
-	switch {
-	case !f.Out && !f.believed, f.tooEarly(r):
-		return TakeNever
-	case f.believed && (r.PubDate.IsZero() || !r.PubDate.Before(f.since)) && releasepolicy.IsHomeVideoSource(releaseparse.Parse(r.Name).Source):
-		return TakeEarly
-	}
-	return TakeRanked
+// homeTaken reports whether the ranking takes a home release of film t posted now,
+// or refuses it as a fake: then a search for it would find nothing to add.
+func homeTaken(t *core.Title, now time.Time) bool {
+	posted := core.Release{Info: core.ReleaseInfo{Source: core.SourceWEBDL}, PubDate: now}
+	return releasepolicy.MoviePublicationFor(t, now).Reject(posted) == ""
 }
 
 // tooEarly reports a cinema recording or a screener before the home release.

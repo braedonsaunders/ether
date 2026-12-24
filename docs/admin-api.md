@@ -272,7 +272,10 @@ the same as `not-held/no-release` (a search found nothing).
 `not-held/adds-off` means this server does not add for the title.
 `not-held/not-released` means the title is not out yet, or, with
 `homeRelease`, that it is a film in cinemas: Keep does not search for it
-before it is out at home. `homeRelease` has `date`, the known home release
+before it is out at home. A source that has listed a home release of it starts
+the search sooner, but not while such a release is refused as a likely fake:
+until a day before a known digital or disc date, or, when none is known, for
+30 days after the cinema date. `homeRelease` has `date`, the known home release
 date, left out while none is known, and `searchFrom`, when Keep searches for
 it at the latest. `search` looks for it at once.
 `unverified` is true for a bound copy that is not proven yet; nothing is
