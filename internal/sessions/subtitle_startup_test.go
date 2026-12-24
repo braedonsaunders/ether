@@ -22,7 +22,9 @@ import (
 // a lookup, then (when it finds a track) the publication the app's Attach
 // performs, after AwaitPublication when the broker set one.
 type startupSubtitleWorker struct {
-	b *Broker
+	searches bool
+	searchAt time.Time
+	b        *Broker
 
 	// skip models a viewer or title that needs no subtitle (Off, or the
 	// preferred language already in the file): the lookup ends with no track.
@@ -64,6 +66,10 @@ func (w *startupSubtitleWorker) run(ctx context.Context, _ *Broker, start Playin
 	select {
 	case w.looked <- struct{}{}:
 	default:
+	}
+	if w.searches {
+		time.Sleep(time.Until(w.searchAt))
+		start.OnStartSearch(time.Now())
 	}
 	if w.lookupHold != nil {
 		select {

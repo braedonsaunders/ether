@@ -219,6 +219,12 @@ func TestUHDChannelNeedsMemoryNow(t *testing.T) {
 	if p := testService(t, Options{Transcoder: tc}).newLibraryPicture(true, true); p.height != 1080 || p.limit != core.ChannelPictureMemory || p.grant == nil {
 		t.Fatalf("picture with too little memory = %dp limit %q", p.height, p.limit)
 	}
+	// The check leaves 4K out for too little memory. That isn't the processor's fault.
+	tc.measured = measuredAt(12, 9)
+	tc.measured.UHD = 1
+	if p := testService(t, Options{Transcoder: tc}).newLibraryPicture(true, true); p.height != 1080 || p.limit != core.ChannelPictureMemory {
+		t.Fatalf("picture where 4K was left out = %dp limit %q", p.height, p.limit)
+	}
 }
 
 // decidingTranscoder takes the real playback decision, which needs no FFmpeg.

@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/encguard"
 	"github.com/braedonsaunders/ether/internal/textclip"
 	"github.com/braedonsaunders/ether/internal/transcode"
 )
@@ -1289,7 +1290,7 @@ func (s *Service) segmentDamaged(data []byte) (bool, string) {
 	}
 	ctx, cancel := context.WithTimeout(s.serviceContext(), 700*time.Millisecond)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, ffmpeg, "-hide_banner", "-v", "error", "-threads", "1", "-f", "mpegts", "-i", "pipe:0", "-f", "null", "-")
+	cmd := encguard.Guard(exec.CommandContext(ctx, ffmpeg, "-hide_banner", "-v", "error", "-threads", "1", "-f", "mpegts", "-i", "pipe:0", "-f", "null", "-"))
 	cmd.Stdin = bytes.NewReader(data)
 	var scan segmentDamageScanner
 	cmd.Stderr = &scan

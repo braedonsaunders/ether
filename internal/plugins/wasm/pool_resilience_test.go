@@ -578,3 +578,81 @@ func TestResolvePriorityAndPostWaitExecutionDeadline(t *testing.T) {
 		t.Fatalf("resolve remaining execution deadline = %s after 120ms wait, want fresh ~200ms deadline", resolveRemaining)
 	}
 }
+
+// With the default two instances a job that runs for hours keeps nobody
+// waiting: an app served by the plugin and a Play both get their answer, also at
+// the same time. The job has its own instance, with the current settings.
+func TestJobKeepsNobodyWaiting(t *testing.T) {
+	eng := NewEngine(slog.New(slog.NewTextHandler(&lockedBuffer{}, nil)))
+	defer eng.Close()
+	jobs, adapters := make(chan struct{}, 1), make(chan struct{}, 1)
+	endJob, endAdapter := make(chan struct{}), make(chan struct{})
+	var built, configured atomic.Int32
+	p := &Plugin{id: "app", version: "1.0.0", eng: eng, lim: Limits{PoolSize: 2, Deadline: 20 * time.Second}, caps: caps{Handle: true}}
+	p.lim.normalize()
+	p.initPools(func(context.Context) (instance, error) {
+		built.Add(1)
+		return &fakeInstance{handleFn: func(_ context.Context, _ *callState, raw []byte) ([]byte, *Error) {
+			var req Request
+			_ = json.Unmarshal(raw, &req)
+			switch {
+			case req.Path == "/ether/configure":
+				configured.Add(1)
+			case req.Path == "/ether/job/sync":
+				jobs <- struct{}{}
+				<-endJob
+			case req.Path == "/ether/v1/frontend/app/library":
+				adapters <- struct{}{}
+				<-endAdapter
+			}
+			return []byte(`{"status":200}`), nil
+		}}, nil
+	}, func(context.Context) (instance, error) { return &fakeInstance{}, nil })
+	defer p.Close()
+	p.SetKeepSettings(func(context.Context, bool) (Request, error) {
+		return Request{Method: "POST", Path: "/ether/configure"}, nil
+	}, func(Response) error { return nil })
+
+	ctx, stop := context.WithTimeout(t.Context(), 10*time.Second)
+	defer stop()
+	call := func(method, path string) <-chan error {
+		done := make(chan error, 1)
+		go func() {
+			_, err := p.Call(ctx, Request{Method: method, Path: path})
+			done <- err
+		}()
+		return done
+	}
+	entered := func(what string, in <-chan struct{}) {
+		t.Helper()
+		select {
+		case <-in:
+		case <-ctx.Done():
+			t.Fatalf("%s waits", what)
+		}
+	}
+	job := call("POST", "/ether/job/sync")
+	entered("the job", jobs)
+	app := call("GET", "/ether/v1/frontend/app/library")
+	entered("the app's request", adapters)
+	if err := <-call("POST", "/ether/v1/kinds/music/resolve"); err != nil {
+		t.Fatalf("Play beside a job and an app: %v", err)
+	}
+	close(endAdapter)
+	if err := <-app; err != nil {
+		t.Fatal(err)
+	}
+	close(endJob)
+	if err := <-job; err != nil {
+		t.Fatal(err)
+	}
+	if n := configured.Load(); n != 1 {
+		t.Errorf("the job's instance got its settings %d times", n)
+	}
+	if err := <-call("POST", "/ether/job/sync"); err != nil {
+		t.Fatal(err)
+	}
+	if n := built.Load(); n != 3 {
+		t.Errorf("%d instances, want two and the job's", n)
+	}
+}

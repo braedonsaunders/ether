@@ -47,6 +47,7 @@ import { TitleMetadataActions } from "./TitleMetadataActions";
 import { TitleCalendar } from "./TitleCalendar";
 import { NextEpisodeCard, TitleEpisodes } from "./TitleEpisodes";
 import { TitleReleases, milestone } from "./TitleReleases";
+import { TitleSiteLinks } from "./titleSites";
 import {
   countryName,
   longDate,
@@ -80,7 +81,8 @@ export function TitleInspector({
   initialEditTitle,
   openEpisodeOrder = false,
   openAvailability = false,
-  initialEpisodeKey = null,
+  initialEpisode,
+  initialEpisodeKey = initialEpisode?.key ?? null,
   onEpisodeOrderSaved,
 }: {
   titleKey: string;
@@ -100,6 +102,8 @@ export function TitleInspector({
   initialEditTitle?: string;
   openEpisodeOrder?: boolean;
   openAvailability?: boolean;
+  /** Open a show at this episode. */
+  initialEpisode?: Pick<ScheduleEpisode, "season" | "key">;
   initialEpisodeKey?: string | null;
   onEpisodeOrderSaved?: () => void;
 }) {
@@ -156,8 +160,10 @@ export function TitleInspector({
   const [availabilityRevision, setAvailabilityRevision] = useState(0);
   const [orderOpen, setOrderOpen] = useState(openEpisodeOrder);
   const [spendingFooter, setSpendingFooter] = useState<HTMLDivElement | null>(null);
-  const [tab, setTab] = useState<InspectorTab>(openAvailability ? "availability" : "overview");
-  const [focus, setFocus] = useState<EpisodeFocus | null>(null);
+  const [tab, setTab] = useState<InspectorTab>(
+    openAvailability ? "availability" : initialEpisode ? "episodes" : "overview",
+  );
+  const [focus, setFocus] = useState<EpisodeFocus | null>(initialEpisode ?? null);
   const [availabilityKey, setAvailabilityKey] = useState(initialEpisodeKey);
 
   const tabs: { key: InspectorTab; label: string }[] = !title
@@ -174,7 +180,7 @@ export function TitleInspector({
           { key: "releases", label: t("Releases") },
           { key: "availability", label: t("Availability") },
         ];
-  if (spendingPage) tabs.push({ key: "spending", label: t("Spending history") });
+  if (spendingPage) tabs.push({ key: "spending", label: t("Release searches") });
   const active = tabs.some((x) => x.key === tab) ? tab : "overview";
 
   const openEpisode = (e: Pick<ScheduleEpisode, "season" | "key">) => {
@@ -247,6 +253,7 @@ export function TitleInspector({
         </Button>
       ) : null}
       {title && (isShow || isMovie) ? <WarmingControls titleKey={title.key} /> : null}
+      {title ? <TitleSiteLinks title={title} onOpen={close} /> : null}
     </>
   );
 
