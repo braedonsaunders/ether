@@ -909,6 +909,7 @@ func TestCopyPlans(t *testing.T) {
 		{"the kept shows", "keep_titles_title_key|sqlite_autoindex_keep_titles", copyShowsSQL, copyShowsArgs},
 		{"the jobs of a title", "keep_jobs_latest", `SELECT ` + jobColumns + ` FROM keep_jobs WHERE keep_id=? AND title_key=? ORDER BY id DESC` + limit(jobsBack), []any{77, int64(core.MovieKey(77))}},
 		{"the last jobs of all", "keep_jobs_pkey|INTEGER PRIMARY KEY", jobsBackSQL, []any{films}},
+		{"whether one is looked for", "keep_jobs_active", looksForBetterSQL, []any{77, int64(core.MovieKey(77)), string(JobUpgrade)}},
 		{"those at work", "keep_jobs_active", atWorkSQL, nil},
 		{"those due", "keep_jobs_rank", dueUpgradesSQL, []any{ms(testEpoch) + 5000}},
 		{"the newest holds", "keep_holds_pkey|INTEGER PRIMARY KEY", packNewestSQL + limit(packPage), nil},

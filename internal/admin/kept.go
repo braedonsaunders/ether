@@ -633,6 +633,13 @@ func (h *Handler) keptPage(r *http.Request, p keep.Principal, page keep.Page, de
 					if target.Why != "" {
 						upgrade["why"] = target.Why
 					}
+					// While Keep is off nothing works at it. If it cannot be read, the title
+					// says the rest.
+					if h.deps.Kept.On() {
+						if looks, err := h.deps.Kept.LooksForBetter(r.Context(), row); err == nil && looks {
+							upgrade["searching"] = true
+						}
+					}
 					title["upgrade"] = upgrade
 				}
 			}

@@ -306,6 +306,21 @@ func (s *Store) startUpgrade(ctx context.Context, k Keep, key core.RatingKey, no
 	return j, true, err
 }
 
+const looksForBetterSQL = `SELECT batch FROM keep_jobs WHERE keep_id=? AND title_key=? AND status IN ('queued','running','waiting') AND kind=?`
+
+// LooksForBetter reports whether a better copy of the title of row is looked for: a
+// person asked for it, and it works or waits, or an add of one that nobody pressed for
+// is open. Before that such a one gives way to a Search and is not worth a word.
+func (s Service) LooksForBetter(ctx context.Context, row TitleRow) (bool, error) {
+	var batch string
+	err := s.Store.db.QueryRowContext(ctx, looksForBetterSQL,
+		row.KeepID, int64(row.TitleKey), string(JobUpgrade)).Scan(&batch)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return err == nil && (batch != "" || row.AddOpen), err
+}
+
 // UpgradeTries is how many releases the upgrade j has tried.
 func (j Job) UpgradeTries() int {
 	return j.Adds + len(j.nzbsTried())

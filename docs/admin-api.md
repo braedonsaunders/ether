@@ -291,9 +291,10 @@ so a higher resolution is always better. `off`: the profile upgrades nothing.
 the quality, or is hidden), `unknown-target` (the profile names a quality to
 stop at that is none of its own, or none its maximum height lets in) or
 `unknown-profile` (the profile is gone). Show `below` as "better wanted", and
-`unknown-target` as something to correct in the profile. `upgrade` says nothing
-about whether anything looks for a better release (Search does), and a pin or a
-hand pick does not change it. It is left out when the title is not stored. The lists do not have
+`unknown-target` as something to correct in the profile. A pin or a
+hand pick does not change it. `searching` is true
+while a better copy is looked for: after a Search until that is over, also while it
+waits, or while an add that the feeds led to is open. While Keep is off it is not there. It is left out when the title is not stored. The lists do not have
 it. `pinned` is
 true when the title has a strict pin; a fallback pin does not count.
 `working` is true while its job is queued or running. `found` is true while
@@ -563,7 +564,8 @@ Search for a title that is `ready` looks for a better copy, by the title's quali
 profile: one search, then at most three adds or checks of Usenet releases, best first.
 A better release takes the place of the copy once it is on an account, or proven whole
 on Usenet; until then, and if there is none, the title stays as it is. It never goes
-back to a release it let go that way. The search is not shown on the title: it stays
+back to a release it let go that way. Of the search the title shows only `searching`
+in its `upgrade`: it stays
 `ready`, without a `job`, a warning or an alert, whatever comes of it, the `batch` that
 Search returned is not among the `batches`, and Retry answers `not_eligible`. Its `history`
 says how it went. It waits for no account to have room, and ends after a day at the

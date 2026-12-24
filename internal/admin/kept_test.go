@@ -323,8 +323,8 @@ func TestKeptDetailsAndPrivateFields(t *testing.T) {
 	}
 }
 
-// A title with its copy says why nothing better is looked for, and else nothing at all:
-// its row is what it was, with a search under way or not.
+// A title with its copy says why nothing better is looked for. With a search under way
+// its row is what it was, but for the one word that says so, and the list has none.
 func TestKeptSearchForABetterCopy(t *testing.T) {
 	f := newKeptFixture(t)
 	film := "/" + f.film.String()
@@ -346,7 +346,8 @@ func TestKeptSearchForABetterCopy(t *testing.T) {
  VALUES('bt:` + keptHash + `','torrent','n','t',0,0,0,0,0,0,'',0,0,1,'','',0,0,0,'','{}')`)
 	exec(`UPDATE keep_holds SET vault_key='bt:` + keptHash + `'`)
 	exec(`UPDATE keep_bindings SET payload_crc=1 WHERE hold_id IS NOT NULL`)
-	was, reached := row(), f.svc.Target
+	list := func() string { return fmt.Sprint(f.call("owner", "GET", "", 200)) }
+	was, listed, reached := row(), list(), f.svc.Target
 	if !strings.Contains(was, `"state":"ready"`) {
 		t.Fatal(was)
 	}
@@ -381,9 +382,62 @@ func TestKeptSearchForABetterCopy(t *testing.T) {
 	if got := f.call(f.manage, "POST", film+"/retry", 409); keptCode(got) != "not_eligible" {
 		t.Error(got)
 	}
-	if got := row(); got != was {
-		t.Errorf("a search shows: %s was %s", got, was)
+	searching := strings.Replace(was, `"upgrade":{`, `"upgrade":{"searching":true,`, 1)
+	for _, tc := range []struct {
+		name, set string
+		shows     bool
+	}{
+		{"queued", `status='queued'`, true},
+		{"running", `status='running'`, true},
+		{"waiting", `status='waiting'`, true},
+		{"nobody pressed for it", `status='queued',batch=''`, false}, // a Search takes its place
+		{"done", `status='done',batch='press'`, false},
+		{"failed", `status='failed'`, false},
+		{"cancelled", `status='cancelled'`, false},
+	} {
+		exec(`UPDATE keep_jobs SET ` + tc.set + ` WHERE kind='upgrade'`)
+		want := was
+		if tc.shows {
+			want = searching
+		}
+		if got := row(); got != want {
+			t.Errorf("%s: %s, want %s", tc.name, got, want)
+		}
+		// Whoever may only look sees it too.
+		seen := f.call(f.read, "GET", film, 200)["keeps"].([]any)[0].(map[string]any)["titles"].([]any)[0].(map[string]any)
+		if got := seen["upgrade"].(map[string]any)["searching"] == true; got != tc.shows {
+			t.Errorf("%s: with sources.view alone searching is %v", tc.name, got)
+		}
+		if got := list(); got != listed {
+			t.Errorf("%s: the list has %s, was %s", tc.name, got, listed)
+		}
 	}
+	// Nothing is at work while Keep is off, whatever waits.
+	exec(`UPDATE keep_jobs SET status='queued' WHERE kind='upgrade'`)
+	f.off = true
+	if got := row(); got != was {
+		t.Errorf("with Keep off %s, want %s", got, was)
+	}
+	f.off = false
+	if got := row(); got != searching {
+		t.Errorf("with Keep on again %s, want %s", got, searching)
+	}
+	// One that waits begins anew with another Search.
+	exec(`UPDATE keep_jobs SET status='waiting' WHERE kind='upgrade'`)
+	f.call(f.manage, "POST", film+"/search", 200)
+	if got := row(); got != searching {
+		t.Errorf("searched for again %s, want %s", got, searching)
+	}
+	exec(`UPDATE keep_jobs SET status='cancelled' WHERE kind='upgrade' AND id<(SELECT MAX(id) FROM keep_jobs)`)
+	// One that nobody pressed for keeps a Search away while its add is open.
+	exec(`UPDATE keep_jobs SET status='waiting',batch='' WHERE kind='upgrade' AND status='queued'`)
+	exec(`INSERT INTO keep_dispatches(dispatch_id,provider_id,provider_kind,account_fp,credential_fp,content_key,purpose,job_id,keep_id,title_key,claim_id,install_id,node,state,authorized_at,read_at,updated_at)
+SELECT 'open','deb-1','realdebrid','a','c','hash','new',id,keep_id,title_key,'claim','local','node','pending',1,1,1 FROM keep_jobs WHERE kind='upgrade' AND status='waiting'`)
+	if got := row(); got != searching {
+		t.Errorf("with an open add %s, want %s", got, searching)
+	}
+	refused("busy")
+	exec(`DELETE FROM keep_dispatches`)
 	exec(`UPDATE keep_jobs SET status='cancelled' WHERE kind='upgrade'`)
 	exec(`UPDATE keep_bindings SET bound_by='pick'`)
 	picked := f.call(f.manage, "POST", film+"/search", 409)
