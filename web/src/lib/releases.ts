@@ -24,6 +24,9 @@ export function releaseReasonLabel(reason: string): string {
   ) {
     return t("Posted before the film was released for home viewing. This copy is likely fake.");
   }
+  if (reason === "Posted before this episode was out. It is probably another show's.") {
+    return t("Posted before this episode was out. It is probably another show's.");
+  }
   if (reason === "Could not check which files are in this copy") {
     return t("Could not check which files are in this copy");
   }

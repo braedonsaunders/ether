@@ -9870,6 +9870,7 @@
   "m_13bc62731218ec": "Show raw log",
   "m_13bd09e0424061": "{name} now has {source}'s settings.",
   "m_13bd28ebdf5f27": "You need complete results from TMDB, such as keyword, cast or streaming-provider rules.",
+  "m_13bd9cdf7018ea": "Posted before this episode was out. It is probably another show's.",
   "m_13bf0d45dcf859": "Add, replace, or remove query parameters. apikey and t cannot be removed, and secret values are masked.",
   "m_13c039972d5680": "Prefetch size",
   "m_13c0f64a982307": "What Ether has learned",
