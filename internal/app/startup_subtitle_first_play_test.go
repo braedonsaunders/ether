@@ -12,6 +12,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
+	"github.com/braedonsaunders/ether/internal/langtag"
 )
 
 type startedPlay struct {
@@ -41,7 +42,7 @@ func startPlay(c mountedClient, item core.RatingKey, language string) startedPla
 	src := doc.MediaSources[0]
 	p.play = doc.PlaySessionId
 	for _, st := range src.MediaStreams {
-		if st.Type == "Subtitle" && strings.HasPrefix(st.Language, language) {
+		if st.Type == "Subtitle" && langtag.Normalize(st.Language) == language {
 			p.text = st.DeliveryUrl
 			p.selected = src.DefaultSubtitleStreamIndex != nil && *src.DefaultSubtitleStreamIndex == st.Index
 		}
