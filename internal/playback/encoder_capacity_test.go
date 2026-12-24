@@ -15,12 +15,12 @@ import (
 type copySelectionTranscoder struct {
 	realDecideTranscoder
 	occupiedVideoSlots int
-	cards              []core.HWAccel
+	toneMapsOnCard     bool
 }
 
-func (t copySelectionTranscoder) HardwareDetected() bool { return true }
-
-func (t copySelectionTranscoder) HardwareDevices() []core.HWAccel { return t.cards }
+func (t copySelectionTranscoder) ToneMapsOnProcessor(core.MediaInfo, core.Decision) bool {
+	return !t.toneMapsOnCard
+}
 
 func (t copySelectionTranscoder) VideoEncoderBusy(string) bool { return t.occupiedVideoSlots >= 2 }
 
@@ -68,7 +68,7 @@ func TestAutoPlaybackPrefersVideoCopy(t *testing.T) {
 		actualHD     int
 		hdLanguage   string
 		hdr          bool // the 4K copy is, and the screen isn't
-		card         bool // the server encodes on a graphics card
+		card         bool // the server's graphics card tone-maps
 		want         string
 	}{
 		{name: "free encoder keeps higher score", height: 1080, want: "UHD"},
@@ -93,9 +93,7 @@ func TestAutoPlaybackPrefersVideoCopy(t *testing.T) {
 			var transcoder copySelectionTranscoder
 			h := newHarness(t, []*fakeRelease{uhd, hd}, []string{"UHD", "HD"}, func(h *harness, _ *Options) {
 				transcoder = copySelectionTranscoder{realDecideTranscoder: realDecideTranscoder{fakeTranscoder: h.tr}, occupiedVideoSlots: tc.busy}
-				if tc.card {
-					transcoder.cards = []core.HWAccel{{Name: "vaapi"}}
-				}
+				transcoder.toneMapsOnCard = tc.card
 				h.testTranscode = transcoder
 				h.resolver.candidates[0].Score, h.resolver.candidates[1].Score = 100, 10
 				h.resolver.candidates[0].Info = core.ReleaseInfo{Height: 2160, VideoCodec: "hevc"}

@@ -20,16 +20,14 @@ const (
 	videoCopyBudget = 3 * time.Second
 )
 
-// convertsOnProcessor reports that this server has no graphics card that
-// encodes. Taking the HDR out of a 4K picture is then slower than the film: a
-// server with two cores needed 6 seconds for the first piece and 23 for a later
-// one.
-func (m *Manager) convertsOnProcessor() bool {
-	hw, ok := m.deps.Transcoder.(interface {
-		HardwareDetected() bool
-		HardwareDevices() []core.HWAccel
+// toneMapsOnProcessor reports that no graphics card takes the HDR out of this
+// 4K film. That can be slower than the film: a server with two cores needed 6
+// seconds for the first piece and 23 for a later one.
+func (m *Manager) toneMapsOnProcessor(info core.MediaInfo, d core.Decision) bool {
+	tc, ok := m.deps.Transcoder.(interface {
+		ToneMapsOnProcessor(core.MediaInfo, core.Decision) bool
 	})
-	return ok && hw.HardwareDetected() && len(hw.HardwareDevices()) == 0
+	return ok && tc.ToneMapsOnProcessor(info, d)
 }
 
 // preferVideoCopy gives a fast compatible alternative a chance to avoid a
@@ -122,7 +120,7 @@ func (m *Manager) preferVideoCopy(ctx context.Context, s *session, profile core.
 	}
 
 	budget := optionalVideoCopyBudget
-	if !canUseEncoder || avoidToneMapping && m.convertsOnProcessor() {
+	if !canUseEncoder || avoidToneMapping && m.toneMapsOnProcessor(info, d) {
 		budget = videoCopyBudget
 	}
 	if deadline, ok := ctx.Deadline(); ok && canUseEncoder {
