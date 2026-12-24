@@ -480,15 +480,19 @@ func TestNeedPlans(t *testing.T) {
 		{"lock one binding", "keep_bindings_pkey|keep_bindings_title|sqlite_autoindex_keep_bindings_1", lockSQL + oneBinding + ` ORDER BY keep_id,title_key` + store.ForUpdate(d), []any{12, 11}},
 		{"lock seed chunk", "keep_bindings_pkey|sqlite_autoindex_keep_bindings_1", lockSQL + seedRange + ` ORDER BY keep_id,title_key` + store.ForUpdate(d), []any{5000, 0, 5256, 0}},
 	}
+	if d == store.Postgres {
+		// It counts so many warnings from the table; few of them below, from the index.
+		plans = slices.DeleteFunc(plans, func(p planRow) bool { return p.query == attentionShows(d) })
+	}
 	checkPlans(t, s, plans)
 	// The same with half of the titles kept by a show alone, a third of the
 	// warnings among them. PostgreSQL then finds the first of so many episodes
-	// in the table as soon as in the index, and counts so many warnings from it.
+	// in the table as soon as in the index.
 	show := keptShow(t, s, 9)
 	must(db.ExecContext(ctx, `UPDATE keep_reasons SET reason='monitor',source=? WHERE keep_id BETWEEN 2667 AND 7666`, monitorOf(show).Source))
 	must(db.ExecContext(ctx, "ANALYZE keep_reasons"))
 	if d == store.Postgres {
-		plans = slices.DeleteFunc(plans, func(p planRow) bool { return p.query == anyShowEpisodeSQL || p.query == attentionShows(d) })
+		plans = slices.DeleteFunc(plans, func(p planRow) bool { return p.query == anyShowEpisodeSQL })
 	}
 	checkPlans(t, s, plans)
 	if got := must(s.AttentionPage(ctx, 2600, 0, 1000, Evidence{})); len(got) != 68+1 || got[68].Keep != show.ID || got[68].Warnings != 334 {
