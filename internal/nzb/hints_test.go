@@ -16,6 +16,10 @@ func TestWithoutHints(t *testing.T) {
 			t.Errorf("%q was written anew", plain)
 		}
 	}
+	// What says nothing of a <meta> does not have a large document read for it.
+	if mayHint([]byte(strings.Replace(string(doc(`<head><meta type="title">a</meta></head>`, "")), "a@x", "ether-&#45;@x", 1))) {
+		t.Error("goes by an article")
+	}
 	for _, typ := range []string{`meta type="ether-member"`, `meta type="ether-episode"`, `META type="Ether-Member"`, `meta type=" ether-nonvideo"`, `meta type="&#101;ther-movie"`, `meta type="ether&#x2d;movie"`,
 		`meta x=">" type="ether-member"`, `x:meta type="ether-member"`, "meta\n type='ether-subject-names'"} {
 		name, _, _ := strings.Cut(strings.ReplaceAll(typ, "\n", " "), " ")
