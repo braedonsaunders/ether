@@ -60,6 +60,9 @@ func (a *App) initKeep(installID string) {
 	}
 	addsOn := func() bool { return a.debrid != nil && a.debrid.KeepAddsAvailable() }
 	a.keepRunner = runner.Runner{Store: store, Catalogue: &kept, Cluster: a.cluster, Enabled: a.keepOn,
+		// It reads the accounts and rewrites what it knows of them, and what it did not
+		// finish waits as while the server was off. A kept copy plays without it.
+		Begin:   a.awaitSnapshot,
 		NewPass: func(leader *keep.Store) runner.Step { return sources().LeaderPass(leader) },
 		AddsOn:  addsOn,
 		Shows: &runner.Shows{Known: a.keptShowsKnown, Episodes: func(ctx context.Context, show core.RatingKey) (core.EpisodeList, error) {

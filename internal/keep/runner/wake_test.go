@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -64,6 +65,46 @@ func TestWakeAddsOffJobs(t *testing.T) {
 				h.quiet(s)
 			})
 		}
+	}
+}
+
+// A leader that is to wait reads and runs nothing before, and then does what came
+// meanwhile. One that stops first never begins.
+func TestLeaderWaitsToBegin(t *testing.T) {
+	for _, stopped := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stopped %t", stopped), func(t *testing.T) {
+			h := newHarness(t)
+			waits, begin := make(chan struct{}), make(chan struct{})
+			h.begin = func(ctx context.Context) error {
+				close(waits)
+				select {
+				case <-begin:
+				case <-ctx.Done():
+				}
+				return ctx.Err()
+			}
+			first := h.job(1, keep.Job{Status: keep.JobQueued})
+			h.start()
+			<-waits
+			second := h.job(2, keep.Job{Status: keep.JobQueued})
+			if stopped {
+				h.stop()
+			}
+			h.mu.Lock()
+			reads := slices.Clone(h.reads)
+			h.mu.Unlock()
+			if len(reads) != 0 || h.visited(first.ID)+h.visited(second.ID) != 0 {
+				t.Fatalf("began before: %v", reads)
+			}
+			if stopped {
+				return
+			}
+			close(begin)
+			h.settle()
+			if h.visited(first.ID) != 1 || h.visited(second.ID) != 1 {
+				t.Errorf("visited %d and %d times", h.visited(first.ID), h.visited(second.ID))
+			}
+		})
 	}
 }
 

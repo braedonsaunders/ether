@@ -67,6 +67,10 @@ type Runner struct {
 	// Imports, when set, has the leader bring in what a Sonarr or Radarr has. Nil: never.
 	Imports *Imports
 
+	// Begin, when set, is waited for by a node that leads before its first turn, and
+	// ends with ctx's error. What wakes the runner meanwhile is not lost.
+	Begin func(context.Context) error
+
 	seams *seams // tests only
 }
 
@@ -185,7 +189,11 @@ func (r Runner) Run(ctx context.Context) {
 	if r.seams != nil && r.seams.ready != nil {
 		r.seams.ready()
 	}
-	r.Cluster.RunAsLeader(ctx, "keep", func(ctx context.Context) { r.lead(ctx, wake, asked, removalGen.Load, shows) })
+	r.Cluster.RunAsLeader(ctx, "keep", func(ctx context.Context) {
+		if r.Begin == nil || r.Begin(ctx) == nil {
+			r.lead(ctx, wake, asked, removalGen.Load, shows)
+		}
+	})
 }
 
 // WakeLeader has the leader's runner hear of what this node's store changes,

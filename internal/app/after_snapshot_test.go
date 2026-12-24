@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -72,6 +73,26 @@ func TestWorkThatStartsByItselfWaitsForTheCopy(t *testing.T) {
 	}
 	a.afterSnapshot(func(context.Context) { began <- false })(ctx)
 	<-began
+}
+
+// Keep reads whole accounts and rewrites what it knows of them.
+func TestKeepWaitsForTheCopy(t *testing.T) {
+	a := &App{db: copyingDatabase(t), cluster: cluster.NewSolo(cluster.Local{}, nil), log: quietLog()}
+	a.initKeep("")
+	began := make(chan error, 1)
+	go func() {
+		err := a.keepRunner.Begin(t.Context())
+		if store.UpgradeSnapshotPending(t.Context(), a.db) {
+			err = errors.New("Keep began beside the copy")
+		}
+		began <- err
+	}()
+	if err := store.FinishUpgradeSnapshot(t.Context(), a.db); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-began; err != nil {
+		t.Fatal(err)
+	}
 }
 
 // What waits for the start to settle waits for the copy, which waits for the
