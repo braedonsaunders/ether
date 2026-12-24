@@ -15,18 +15,27 @@ import (
 type firstSync struct {
 	log     *slog.Logger
 	ready   func() bool                         // setup is done and TMDB can be asked
+	key     func() string                       // that TMDB is asked with
 	synced  func(context.Context) (bool, error) // a sync has finished once, ever
 	streams func(context.Context) int           // what is being played
 	sync    func(context.Context) error
 }
 
+// firstSyncRests is the time to the next try after each failure in a row. A key that
+// TMDB refuses, or a server without internet, does not change every quarter of an hour.
+var firstSyncRests = []time.Duration{maintenanceFailureDelay, time.Hour, 6 * time.Hour}
+
 // run syncs until it has finished once. It steps aside while somebody plays
-// something and then goes on where it stopped. After a failure it tries again as
-// late as the schedule does. It reports whether it finished a sync.
+// something and then goes on where it stopped. After a failure it rests, longer each
+// time, but not longer than until the key is changed. It reports whether it finished
+// a sync.
 func (f firstSync) run(ctx context.Context) bool {
+	failures, rested, key := 0, time.Time{}, ""
 	for {
-		wait := maintenancePoll
-		if f.ready() && f.streams(ctx) == 0 {
+		if now := f.key(); now != key {
+			failures, rested, key = 0, time.Time{}, now
+		}
+		if !time.Now().Before(rested) && f.ready() && f.streams(ctx) == 0 {
 			synced, err := f.synced(ctx)
 			if synced {
 				return false
@@ -37,12 +46,13 @@ func (f firstSync) run(ctx context.Context) bool {
 				}
 			}
 			if ctx.Err() == nil && !errors.Is(err, context.Canceled) && !errors.Is(err, catalog.ErrSyncInProgress) {
-				f.log.Warn("first catalogue sync", "err", err, "retry_in", maintenanceFailureDelay)
-				wait = maintenanceFailureDelay
+				rest := firstSyncRests[min(failures, len(firstSyncRests)-1)]
+				failures, rested = failures+1, time.Now().Add(rest)
+				f.log.Warn("first catalogue sync", "err", err, "retry_in", rest)
 			}
 		}
 		select {
-		case <-time.After(wait):
+		case <-time.After(maintenancePoll):
 		case <-ctx.Done():
 			return false
 		}
@@ -85,6 +95,7 @@ func (a *App) runFirstSync(ctx context.Context) {
 	done := firstSync{
 		log:     a.log,
 		ready:   func() bool { return a.cfg.Read().SetupComplete && a.catalog.TMDBConfigured() },
+		key:     func() string { return a.cfg.Read().Catalog.TMDBKey },
 		synced:  a.catalog.Synced,
 		streams: a.maintenanceStreams,
 		sync: func(ctx context.Context) error {

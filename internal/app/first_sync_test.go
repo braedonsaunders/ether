@@ -25,6 +25,7 @@ func TestFirstSyncRunsUntilItHasFinishedOnce(t *testing.T) {
 		sync := firstSync{
 			log:    slog.New(slog.DiscardHandler),
 			ready:  func() bool { return at(time.Minute) },
+			key:    func() string { return "key" },
 			synced: func(context.Context) (bool, error) { return false, nil },
 			streams: func(context.Context) int {
 				if at(5*time.Minute) && !at(20*time.Minute) {
@@ -62,7 +63,7 @@ func TestFirstSyncRunsUntilItHasFinishedOnce(t *testing.T) {
 func TestFirstSyncLeavesAServerThatHasSyncedAlone(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		sync := firstSync{
-			log: slog.New(slog.DiscardHandler), ready: func() bool { return true }, streams: func(context.Context) int { return 0 },
+			log: slog.New(slog.DiscardHandler), ready: func() bool { return true }, key: func() string { return "key" }, streams: func(context.Context) int { return 0 },
 			synced: func(context.Context) (bool, error) { return true, nil },
 			sync:   func(context.Context) error { t.Error("synced again"); return nil },
 		}
@@ -78,6 +79,38 @@ func TestFirstSyncLeavesAServerThatHasSyncedAlone(t *testing.T) {
 		defer cancel()
 		if sync.run(ctx) {
 			t.Error("synced before setup was done")
+		}
+	})
+}
+
+// A sync that can't succeed is tried less and less often, and at once with another key.
+func TestFirstSyncRestsLongerAfterEachFailure(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		var tries []string
+		sync := firstSync{
+			log: slog.New(slog.DiscardHandler), ready: func() bool { return true }, streams: func(context.Context) int { return 0 },
+			synced: func(context.Context) (bool, error) { return false, nil },
+			key: func() string {
+				if time.Since(start) < 16*time.Hour {
+					return "refused"
+				}
+				return "another"
+			},
+			sync: func(context.Context) error {
+				tries = append(tries, time.Since(start).Round(time.Minute).String())
+				if time.Since(start) > 16*time.Hour+10*time.Minute {
+					return nil
+				}
+				return errors.New("key refused")
+			},
+		}
+		if !sync.run(t.Context()) {
+			t.Error("no sync finished")
+		}
+		const want = "0s 15m0s 1h15m0s 7h15m0s 13h15m0s 16h0m0s 16h15m0s"
+		if got := strings.Join(tries, " "); got != want {
+			t.Errorf("tried at %s, want %s", got, want)
 		}
 	})
 }
