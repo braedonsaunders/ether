@@ -234,20 +234,20 @@ func (g *Grants) issue(ctx context.Context, viewerID int64, identityID *int64, s
 	if login || identityID != nil {
 		tx, err = g.db.BeginTx(ctx, nil)
 		if err != nil {
-			return "", err
+			return "", notJudged(err)
 		}
 		defer tx.Rollback()
 		exec = tx
 	}
 	if identityID != nil {
 		if err := lockRefreshViewer(ctx, tx, viewerID); err != nil {
-			return "", err
+			return "", notJudged(err)
 		}
 		var current bool
 		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM identity_links i JOIN auth_users u ON u.id=i.viewer_id
 			WHERE i.id=? AND u.id=? AND ((u.origin='sign_in' AND i.provider LIKE 'plugin:%') OR
 				(u.origin<>'sign_in' AND i.provider NOT LIKE 'plugin:%')))`, *identityID, viewerID).Scan(&current); err != nil {
-			return "", err
+			return "", notJudged(err)
 		}
 		if !current {
 			return "", core.ErrUnauthorized
@@ -259,11 +259,11 @@ func (g *Grants) issue(ctx context.Context, viewerID int64, identityID *int64, s
 	}
 	result, err := exec.ExecContext(ctx, `INSERT INTO identity_grants(hash,viewer_id,identity_id,surface,device_id,client,product,version,created,last_used,expires,xtream_username,xtream_password) SELECT ?,?,?,?,?,?,?,?,?,?,?,?,? WHERE EXISTS (SELECT 1 FROM auth_users WHERE id=? AND active=1 AND (?=0 OR is_owner=1) AND (origin<>'dlna_guest' OR ?='dlna')) ON CONFLICT(xtream_username) DO NOTHING`, hash, viewerID, identityID, surface, device.ID, device.Client, device.Product, device.Version, now, now, now+g.ttl.Milliseconds(), nullableXtreamUsername(xtreamUsername), sealedPassword, viewerID, ownerFlag, surface)
 	if err != nil {
-		return "", err
+		return "", notJudged(err)
 	}
 	n, err := result.RowsAffected()
 	if err != nil {
-		return "", err
+		return "", notJudged(err)
 	}
 	if n != 1 {
 		if xtreamUsername != "" {
@@ -273,12 +273,12 @@ func (g *Grants) issue(ctx context.Context, viewerID int64, identityID *int64, s
 	}
 	if login {
 		if err := recordLogin(ctx, tx, viewerID, now); err != nil {
-			return "", err
+			return "", notJudged(err)
 		}
 	}
 	if tx != nil {
 		if err := tx.Commit(); err != nil {
-			return "", err
+			return "", notJudged(err)
 		}
 	}
 	if fn := g.onDeviceIssued.Load(); fn != nil && *fn != nil && strings.TrimSpace(device.ID) != "" {
@@ -310,6 +310,9 @@ func (g *Grants) SignInWithGrant(ctx context.Context, surface, username, credent
 	}
 	var stored core.Device
 	err = g.db.QueryRowContext(ctx, `SELECT device_id,client,product,version FROM identity_grants WHERE hash=? AND surface=? AND revoked=0`, hash, surface).Scan(&stored.ID, &stored.Client, &stored.Product, &stored.Version)
+	if errors.Is(notJudged(err), ErrNotJudged) {
+		return "", notJudged(err)
+	}
 	if err != nil {
 		return "", core.ErrUnauthorized
 	}
@@ -333,7 +336,7 @@ func (g *Grants) SignInWithGrant(ctx context.Context, surface, username, credent
 		now := g.now().UnixMilli()
 		res, err := g.db.ExecContext(ctx, `UPDATE identity_grants SET device_id=?,client=?,product=?,version=?,last_used=?,expires=? WHERE hash=? AND surface=? AND revoked=0 AND expires>?`, deviceID, client, product, version, now, now+g.ttl.Milliseconds(), hash, surface, now)
 		if err != nil {
-			return "", err
+			return "", notJudged(err)
 		}
 		if n, err := res.RowsAffected(); err != nil || n != 1 {
 			return "", core.ErrUnauthorized

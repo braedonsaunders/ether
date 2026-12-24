@@ -6,6 +6,7 @@ import (
 	"crypto/subtle"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"net/netip"
 	"strconv"
 	"strings"
@@ -298,6 +299,16 @@ func (s surfaceIdentity) SignIn(ctx context.Context, username, password string, 
 		s.app.emitLoginFailed(username, "password", "rate_limited", clientName, string(s.surface), remoteIP)
 		return "", err
 	}
+	failed := func(err error, method, reason string) error {
+		if errors.Is(err, identity.ErrNotJudged) {
+			err = fmt.Errorf("%w: %w", frontend.ErrIdentityUnavailable, err)
+		}
+		if errors.Is(err, frontend.ErrIdentityUnavailable) {
+			reason = "unavailable"
+		}
+		s.app.emitLoginFailed(username, method, reason, clientName, string(s.surface), remoteIP)
+		return err
+	}
 	if core.IsGrantCredential(password) {
 		if s.grants == nil {
 			s.app.emitLoginFailed(username, "grant", "unavailable", clientName, string(s.surface), remoteIP)
@@ -305,8 +316,7 @@ func (s surfaceIdentity) SignIn(ctx context.Context, username, password string, 
 		}
 		tok, err := s.grants.SignInWithGrant(ctx, string(s.surface), username, password, device)
 		if err != nil {
-			s.app.emitLoginFailed(username, "grant", "invalid_credentials", clientName, string(s.surface), remoteIP)
-			return "", err
+			return "", failed(err, "grant", "invalid_credentials")
 		}
 		s.resetIdentity(ctx, origUsername)
 		var viewerID int64
@@ -321,19 +331,13 @@ func (s surfaceIdentity) SignIn(ctx context.Context, username, password string, 
 	}
 	viewer, link, err := s.local.SignInPassword(ctx, username, password)
 	if err != nil {
-		reason := "invalid_credentials"
-		if errors.Is(err, frontend.ErrIdentityUnavailable) {
-			reason = "unavailable"
-		}
-		s.app.emitLoginFailed(username, "password", reason, clientName, string(s.surface), remoteIP)
-		return "", err
+		return "", failed(err, "password", "invalid_credentials")
 	}
 	// The grant is the sign-in. Login timestamps are recorded after the
 	// response so a large catalogue database cannot hold the client open.
 	tok, err := s.grants.Issue(ctx, viewer, &link, string(s.surface), device)
 	if err != nil {
-		s.app.emitLoginFailed(username, "password", "grant_issue_failed", clientName, string(s.surface), remoteIP)
-		return "", err
+		return "", failed(err, "password", "grant_issue_failed")
 	}
 	s.resetIdentity(ctx, origUsername)
 	s.app.emitLoginSucceeded(viewer, username, "password", clientName, string(s.surface), remoteIP)

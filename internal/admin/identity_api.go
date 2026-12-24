@@ -74,10 +74,16 @@ func (h *Handler) localLogin(w http.ResponseWriter, r *http.Request, surface str
 		writeError(w, 429, "rate_limit", "try again later")
 		return
 	}
-	viewerID, identityID, err := h.deps.LocalIdentity.SignInPassword(r.Context(), body.Username, body.Password)
-	if errors.Is(err, frontend.ErrIdentityUnavailable) {
+	unavailable := func(err error) bool {
+		if !errors.Is(err, frontend.ErrIdentityUnavailable) && !errors.Is(err, identity.ErrNotJudged) {
+			return false
+		}
 		h.emitLoginFailed(body.Username, "password", "unavailable", "Ether browser", "Web", ip.String())
 		writeError(w, 503, "unavailable", "Sign-in is temporarily unavailable. Try again later.")
+		return true
+	}
+	viewerID, identityID, err := h.deps.LocalIdentity.SignInPassword(r.Context(), body.Username, body.Password)
+	if unavailable(err) {
 		return
 	}
 	if err != nil {
@@ -101,6 +107,9 @@ func (h *Handler) localLogin(w http.ResponseWriter, r *http.Request, surface str
 			}
 			unlock()
 		}
+	}
+	if unavailable(err) {
+		return
 	}
 	if err != nil {
 		h.emitLoginFailed(body.Username, "password", "grant_refused", "Ether browser", "Web", ip.String())
