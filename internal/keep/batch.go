@@ -400,6 +400,9 @@ func (s *Store) each(ctx context.Context, query string, scan func(*sql.Rows) err
 // pageReady is nil once the steps the title rows are read with are there.
 func (s *Store) pageReady(ctx context.Context) error {
 	ready, err := s.applied(ctx, "keep", 18, jobColumnsStep, everHeldStep, versionStep)
+	if err == nil && ready {
+		ready, err = s.applied(ctx, "vault", 26) // vault_members.file_sum
+	}
 	if err == nil && !ready {
 		err = ErrPending
 	}

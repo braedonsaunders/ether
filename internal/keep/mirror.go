@@ -657,9 +657,11 @@ func (m *Mirror) Run(ctx context.Context, s *Store, bus clusterbus.Bus, connecte
 		}
 		if err != nil {
 			n := m.failing.Add(1)
-			m.failures.Add(1)
-			if !errors.Is(err, ErrPending) && m.Log != nil {
-				m.Log.Warn("keep: Ready record read failed", "err", err, "failures", n)
+			if !errors.Is(err, ErrPending) { // else it waits for an upgrade
+				m.failures.Add(1)
+				if m.Log != nil {
+					m.Log.Warn("keep: Ready record read failed", "err", err, "failures", n)
+				}
 			}
 			retry, _ = m.timer(min(mirrorRetryMin<<min(n-1, 20), mirrorRetryMax))
 			continue
