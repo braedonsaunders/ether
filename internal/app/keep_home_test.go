@@ -113,6 +113,9 @@ func TestKeptFilmsInCinemas(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		if !title.HomeReleaseChecked || !title.TheatricalReleaseKnown {
+			t.Errorf("%s: without what the ranking judges a home release by", key)
+		}
 		rules, err := a.homeRules(ctx, title)
 		if f := match.SearchFrom(title, rules, now); err != nil || f.Out != want.Out || f.Home != want.Home || f.Search != want.Search || !f.From.Equal(want.From) || !f.Date.Equal(want.Date) {
 			t.Errorf("%s: %+v, %v", key, f, err)

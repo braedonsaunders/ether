@@ -275,9 +275,9 @@ the same as `not-held/no-release` (a search found nothing).
 before it is out at home, unless films are available at once (the mode
 `immediate`). It looks at the dates again once a week, and daily in the last
 week. A source that has listed a home release of it starts the search sooner,
-but not while such a release is refused as a likely fake: until a day before a
-known digital or disc date, or, when none is known, for 30 days after the cinema
-date. `homeRelease` has `date`, the known home release
+but not while such a release is refused as a likely fake: until shortly before a
+known digital or disc date, or, when none is known, in the film's first weeks in
+cinemas. `homeRelease` has `date`, the known home release
 date (the digital or disc one, or the one on television where no such date is
 known), left out while none is known, and `searchFrom`, when Keep searches for
 it at the latest. `search` looks for it at once.

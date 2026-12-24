@@ -16,8 +16,9 @@ import (
 
 const day = 24 * time.Hour
 
+// filmIn is a film that is known to have been in cinemas if it has a cinema date.
 func filmIn(cinema, home time.Time) core.Title {
-	return core.Title{Key: core.MovieKey(7), Type: core.TypeMovie, Title: "Paper Harbour", Released: cinema, HomeReleaseChecked: true, HomeReleased: home}
+	return core.Title{TheatricalReleaseKnown: !cinema.IsZero(), Key: core.MovieKey(7), Type: core.TypeMovie, Title: "Paper Harbour", Released: cinema, HomeReleaseChecked: true, HomeReleased: home}
 }
 
 // onDisc is filmIn whose home date is a digital or disc one, not one on television.
