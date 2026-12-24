@@ -199,10 +199,10 @@ func (p *CleanupPreview) spare(ctx context.Context, e *entry, row int, files []K
 	return false, nil
 }
 
-// beside lists the other finished copies of row's torrent that are on the
-// account now, if Keep holds the torrent as another item: only next to that one
-// is row a copy (cleanupRows).
-func (p *CleanupPreview) beside(ctx context.Context, e *entry, row int) (out []ObservedItem, err error) {
+// beside lists the other finished copies of row's torrent that make up for row, which
+// has files, if Keep holds the torrent as another item: only next to that one is row a
+// copy (cleanupRows).
+func (p *CleanupPreview) beside(ctx context.Context, e *entry, row int, files []KeepFile) (out []ObservedItem, err error) {
 	rows := p.copies(row)
 	if len(rows) < 2 {
 		return nil, nil
@@ -215,7 +215,7 @@ func (p *CleanupPreview) beside(ctx context.Context, e *entry, row int) (out []O
 		if i == row || p.reading.Rows[i].State != ObservedFinished {
 			continue
 		}
-		if ok, err := p.there(ctx, e, i); err != nil {
+		if ok, _, err := p.makesUp(ctx, e, i, row, files); err != nil {
 			return nil, err
 		} else if ok {
 			out = append(out, p.reading.Rows[i])

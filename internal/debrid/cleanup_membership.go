@@ -48,6 +48,10 @@ const (
 	// CleanupKeptCopy: Keep holds this hash as another item, which is there and
 	// finished as well. Without that one this is what the title has: CleanupKept.
 	CleanupKeptCopy CleanupReason = "copy of a kept item"
+	// CleanupKeptUnread: as CleanupKeptCopy, by a listing of an account whose items can
+	// have a part of their torrent's files each. This one may have files that the kept one
+	// lacks, and nobody has read them, so it stays.
+	CleanupKeptUnread CleanupReason = "copy of a kept item, and may have other files"
 	// CleanupUsedBefore: Ether added or opened the item once and nothing of
 	// that is still open.
 	CleanupUsedBefore CleanupReason = "used before"
@@ -316,10 +320,14 @@ func (s *Service) cleanupRows(ctx context.Context, o Observation, beside []Obser
 	if err != nil {
 		return nil, err
 	}
-	stands := map[string]bool{} // the torrents whose kept item is there
+	// What another item is beside the kept one, if that is there and finished. Where an
+	// item can have a part of the files only a removal has read both (beside).
+	copies := map[string]CleanupReason{}
 	for i, r := range there {
 		if kept[i] == CleanupKept && r.State == ObservedFinished && !o.Contradicted(r) {
-			stands[r.Hash] = true
+			if copies[r.Hash] = CleanupKeptCopy; i < len(o.Rows) && keepSelects(e.config().Kind) {
+				copies[r.Hash] = CleanupKeptUnread
+			}
 		}
 	}
 	out := make([]CleanupUse, len(o.Rows))
@@ -334,11 +342,11 @@ func (s *Service) cleanupRows(ctx context.Context, o Observation, beside []Obser
 		case added.After(at.Add(-cleanupMinAge)):
 			out[i].add(CleanupRecent)
 		}
-		if kept[i] == CleanupKeptCopy && !stands[r.Hash] {
-			kept[i] = CleanupKept
+		if kept[i] == CleanupKeptCopy {
+			kept[i] = cmp.Or(copies[r.Hash], CleanupKept)
 		}
-		if kept[i] == CleanupKept {
-			out[i].add(CleanupKept)
+		if kept[i] == CleanupKept || kept[i] == CleanupKeptUnread {
+			out[i].add(kept[i])
 		}
 		if out[i].final() {
 			continue

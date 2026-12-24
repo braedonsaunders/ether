@@ -328,7 +328,7 @@ func (p *CleanupPreview) remove(ctx context.Context, index int, refuse func(cont
 			res = why
 			return err
 		}
-		beside, err := p.beside(ctx, e, index)
+		beside, err := p.beside(ctx, e, index, files)
 		if err != nil {
 			return err
 		}

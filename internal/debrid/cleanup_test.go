@@ -472,7 +472,7 @@ func TestCleanupReasonKinds(t *testing.T) {
 		CleanupPlaying: false, CleanupLeased: false, CleanupAcquiring: false, CleanupPending: false, CleanupOpenClaim: false,
 		CleanupUnclearSend: false, CleanupRemoving: false, CleanupKept: false, CleanupPinned: false, CleanupChosen: false,
 		CleanupStays: false, CleanupImport: false, CleanupRecent: false, CleanupUndated: false, CleanupState: false, CleanupFiles: false, CleanupPrivate: false,
-		CleanupWanted: false, CleanupKeptCopy: true, CleanupUsedBefore: true, CleanupKeptBefore: true,
+		CleanupWanted: false, CleanupKeptUnread: false, CleanupKeptCopy: true, CleanupUsedBefore: true, CleanupKeptBefore: true,
 	}
 	for why, want := range liftable {
 		if why.Liftable() != want {
@@ -912,26 +912,48 @@ func TestCleanupCopyOfAKeptItem(t *testing.T) {
 			}
 		}
 		r.keep = holds
-		say("beside it", CleanupKeptCopy, CleanupKeptCopy, CleanupKept)
+		copied := CleanupKeptCopy
+		if kind == config.DebridRealDebrid {
+			copied = CleanupKeptUnread // it may have files that the kept one lacks, and nothing reads them yet
+		}
+		say("beside it", copied, copied, CleanupKept)
 		kept.state = map[string]string{config.DebridRealDebrid: "downloading", config.DebridAllDebrid: "2", config.DebridTorBox: `"download_state":"downloading","active":true`}[kind]
 		say("beside an unfinished one", CleanupKept, CleanupKept, CleanupKept)
 		kept.state = r.state
 
 		// Keep takes the item after the preview: the removals of both spares find it out.
-		for _, tc := range []struct {
-			gone bool
+		const two = `"files":[{"id":1,"path":"/a.mkv","bytes":5,"selected":1},{"id":2,"path":"/b.mkv","bytes":5,"selected":1}],"links":["https://p.invalid/1","https://p.invalid/2"]`
+		unrecorded := strings.ReplaceAll(two, "/a.mkv", "/a://a.mkv")
+		for j, tc := range []struct {
+			name string
 			want CleanupReason
-		}{{false, CleanupKeptCopy}, {true, CleanupKept}} {
-			r.keep, kept.gone = nil, false
+			set  func()
+		}{
+			{"there", CleanupKeptCopy, func() {}},
+			{"unfinished", CleanupKept, func() {
+				kept.state = map[string]string{config.DebridRealDebrid: "downloading", config.DebridAllDebrid: "2", config.DebridTorBox: `"download_state":"downloading","active":true`}[kind]
+			}},
+			{"with fewer files", CleanupKept, func() { r.files, spare.files = two, two }},
+			{"with files nobody can record", CleanupKept, func() { kept.files = unrecorded }},
+			{"gone", CleanupKept, func() { kept.gone = true }},
+		} {
+			if strings.HasPrefix(tc.name, "with ") && kind != config.DebridRealDebrid {
+				continue // the answers above are its
+			}
+			r = newCleanupRig(t, db, kind, 9950+10*i+j) // an account has so many requests a minute
+			spare = &cleanupCopy{id: r.id + "1", state: r.state, added: r.added}
+			kept = &cleanupCopy{id: r.id + "2", state: r.state, added: r.added}
+			r.copies = []*cleanupCopy{spare, kept}
 			p, _, _, err := r.PreviewCleanup(t.Context(), "account", r.sources())
 			if err != nil {
 				t.Fatal(err)
 			}
-			r.keep, kept.gone = holds, tc.gone
+			r.keep = holds
+			tc.set()
 			for row := range 2 {
 				res, err := p.RemoveConfirmed(t.Context(), row, true)
 				if err != nil || res.Outcome != CleanupSkipped || !slices.Equal(res.Reasons, []CleanupReason{tc.want}) || r.deletes != 0 {
-					t.Errorf("%s, gone %t, row %d: %+v %v, %d deletes", kind, tc.gone, row, res, err, r.deletes)
+					t.Errorf("%s, %s, row %d: %+v %v, %d deletes", kind, tc.name, row, res, err, r.deletes)
 				}
 			}
 		}

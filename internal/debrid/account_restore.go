@@ -631,7 +631,10 @@ func (r *AccountRestore) onAccount(row ObservedItem, name string) (RestoreOutcom
 
 // selects reports a provider where an added item waits for its files to be
 // chosen.
-func (r *AccountRestore) selects() bool { return r.e.config().Kind == config.DebridRealDebrid }
+func (r *AccountRestore) selects() bool { return keepSelects(r.e.config().Kind) }
+
+// keepSelects reports that an item there can have a part of its torrent's files.
+func keepSelects(kind string) bool { return kind == config.DebridRealDebrid }
 
 // present answers for an item the listing shows as finished, by the item as
 // it is now. Where it is not, the account is read once more.
