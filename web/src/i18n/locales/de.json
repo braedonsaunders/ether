@@ -139,6 +139,7 @@
   "m_005a10bd19778c": "{title} lösen",
   "m_005a4cbef9ef73": "das Videoformat",
   "m_005abfb90283c0": "30 Tage beibehalten.",
+  "m_005ae67135c635": "Ein behaltener Titel braucht deine Hilfe, oder ein Debrid-Konto hält behaltene Titel auf; mehrere Titel teilen sich eine Meldung.",
   "m_005d0b56c4fe21": "Poster dem Geschmack anpassen",
   "m_005da0cdacdcc3": "Schlüssel abgelehnt",
   "m_005df5f2331dc5": "Abspielposition",
@@ -7267,6 +7268,7 @@
     "one": "{count} Pre-Roll importiert",
     "other": "{count} Pre-Rolls importiert"
   },
+  "m_0ee2a4b8b6c82f": "Behaltene Titel brauchen dich",
   "m_0ee3587115a1dc": "Bevorzugen-Regel hinzufügen",
   "m_0ee3a8783a308d": "Synchronisierung… · Seite {pages}",
   "m_0ee3addde9b8bb": "Stelle ein von Ether heruntergeladenes Backup wieder her oder wähle oben einen Snapshot. Ether prüft es zuerst, behält deine aktuellen Daten, damit du alles rückgängig machen kannst, und startet von selbst neu.",

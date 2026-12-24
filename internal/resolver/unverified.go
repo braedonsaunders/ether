@@ -525,7 +525,7 @@ func (s *Service) lastResort(ctx context.Context, p *unverifiedPool, key core.Ra
 				return p.previous[c.rel.ID]
 			}
 			if p.warm.matches(c.rel) && s.now().Before(p.warm.expires) &&
-				!s.recentlyFailedRelease(p.warm.release) && !s.isBadRelease(p.warm.release) {
+				!s.barred(ctx, p.warm.release, p.warm.nzb) {
 				return p.warm.nzb
 			}
 		}
@@ -554,7 +554,7 @@ func (s *Service) lastResort(ctx context.Context, p *unverifiedPool, key core.Ra
 	for _, c := range expanded {
 		nzb := nzbFor(c)
 		// Another Resolve may have confirmed this release dead meanwhile.
-		if len(nzb) == 0 || s.recentlyFailedRelease(c.rel) || s.isBadRelease(c.rel) {
+		if len(nzb) == 0 || s.barred(ctx, c.rel, nzb) {
 			continue
 		}
 		if s.checkReleaseChoice(ctx, c.rel, nzb) != nil {

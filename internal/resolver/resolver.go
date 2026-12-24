@@ -28,6 +28,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/debrid"
 	"github.com/braedonsaunders/ether/internal/events"
 	"github.com/braedonsaunders/ether/internal/flight"
+	"github.com/braedonsaunders/ether/internal/keep"
 	"github.com/braedonsaunders/ether/internal/nzb"
 	"github.com/braedonsaunders/ether/internal/releasehealth"
 	"github.com/braedonsaunders/ether/internal/releaseparse"
@@ -138,7 +139,44 @@ type Options struct {
 	// later read sees the change; a change whose cluster notification is
 	// lost is seen only at such a read. It must not block.
 	PinsChanged func()
+	// PinChanged is called with a title whose strict or preferred pin may
+	// have changed (zero: every title): after this node's pin writes and
+	// before a reload of pins another node changed. It must not block.
+	PinChanged func(core.RatingKey)
+	// KeptCopy reads the kept copy of a title the Kept page calls Ready
+	// (keep.Mirror.Lookup in the Auto slot); nil: kept titles play the
+	// ordinary way.
+	KeptCopy func(core.RatingKey) (keep.Held, bool)
+	// KeptContent is the info hash of the torrent, or the content key of the NZB,
+	// that a title is kept with (keep.Mirror.Content in the Auto slot), empty for
+	// none.
+	KeptContent func(core.RatingKey) string
+	// KeptMissing is told which file of which stored NZB (VaultKey, FilePath) could not
+	// be read, before a play or in the middle of one. It must not block.
+	KeptMissing func(keep.Held)
+	// KeptCredentials is the live debrid provider to credential map the
+	// kept copy's routes are checked against.
+	KeptCredentials func() map[string]string
+	// KeepUsenet reports whether this server has Usenet providers now: without any
+	// Keep neither asks for NZBs nor lists them. Nil for none.
+	KeepUsenet func() bool
+	// KeepMayFetch reports whether Keep may download a release's NZB from
+	// where it was found; nil: from nowhere.
+	KeepMayFetch func(core.Release) bool
+	// KeepPrivate reports whether an NZB counts as private; nil: each does.
+	KeepPrivate func(context.Context, core.Release) bool
+	// FetchHeld opens a recorded debrid item, never acquiring.
+	FetchHeld func(context.Context, core.Release, debrid.HeldItem) ([]byte, error)
+	// KeptOpen is told that the kept copy is opened now, before any request
+	// for it; what it returns is told how the open ended: the reason it
+	// failed, when that says something about the copy, or empty when it
+	// opened. Neither may block. Nil: nobody listens.
+	KeptOpen func(keep.Held) func(reason string)
+	// KeptRenumbered is told, and must not wait, that a kept copy is for
+	// another episode than its title's key is now. Nil: nobody is.
+	KeptRenumbered func(core.RatingKey)
 	// SeriesNamesake reports a same-name show with a different premiere year.
+	// It must read only local catalogue data; no upstream calls.
 	SeriesNamesake func(ctx context.Context, show core.RatingKey, title string, year int) (bool, error)
 	// SeriesYearConflict reports whether the catalogue holds a different
 	// show titled title that first aired in year (see series_year.go).
@@ -411,6 +449,10 @@ type inflight struct {
 
 // Service implements core.Resolver.
 type Service struct {
+	keepUsenet                func() bool                              // Options.KeepUsenet
+	plays                     playStarts                               // for Keep, which gives way to them
+	keepMayFetch              func(core.Release) bool                  // Options.KeepMayFetch
+	keepPrivate               func(context.Context, core.Release) bool // Options.KeepPrivate
 	forgetRejected            func(context.Context, string) (int, error)
 	dailyShows                dailyShowCache
 	vault                     vault.Store
@@ -459,6 +501,15 @@ type Service struct {
 	invalidated          func(context.Context, string)
 	pinVisibilityChanged func()
 	pinsChanged          func()
+	pinChanged           func(core.RatingKey)
+	keptCopy             func(core.RatingKey) (keep.Held, bool)
+	keptContent          func(core.RatingKey) string
+	keptMissing          func(keep.Held)
+	keptCredentials      func() map[string]string
+	fetchHeld            func(context.Context, core.Release, debrid.HeldItem) ([]byte, error)
+	keptOpen             func(keep.Held) func(string)
+	keptRenumbered       func(core.RatingKey)
+	kept                 keptStats
 
 	savedVersionCandidates func(context.Context, *core.Title) []core.Release
 
@@ -495,6 +546,7 @@ type Service struct {
 	quality              config.Quality
 	catalogLang          string // catalogue metadata language ("en-US"): the server's language
 	debridCachedOnly     bool
+	debridOrder          map[string]int // provider id to its place in the debrid config
 	slowPlaybackPaths    playbackSourcePaths
 	directSourceAccounts bool
 	pinUpkeep            bool // config.Availability.PinUpkeep (pin_upkeep.go)
@@ -644,6 +696,18 @@ func New(indexer core.Indexer, health core.HealthChecker, db *sql.DB, cfg config
 		events:               opts.Events,
 		pinVisibilityChanged: opts.PinVisibilityChanged,
 		pinsChanged:          opts.PinsChanged,
+		pinChanged:           opts.PinChanged,
+		keptCopy:             opts.KeptCopy,
+		keptContent:          opts.KeptContent,
+		keptMissing:          opts.KeptMissing,
+		keptCredentials:      opts.KeptCredentials,
+		keepUsenet:           opts.KeepUsenet,
+		keepMayFetch:         opts.KeepMayFetch,
+		keepPrivate:          opts.KeepPrivate,
+		fetchHeld:            opts.FetchHeld,
+		keptOpen:             opts.KeptOpen,
+		keptRenumbered:       opts.KeptRenumbered,
+		kept:                 keptStats{openFailed: newKeptOpenCounters()},
 	}
 	s.SetProbedMedia(opts.ProbedMedia)
 	s.bgCtx, s.bgCancel = context.WithCancel(context.Background())
@@ -791,6 +855,10 @@ func (s *Service) UpdateConfig(cfg config.Config) {
 	s.quality = cfg.Quality
 	s.catalogLang = cfg.Catalog.Language
 	s.debridCachedOnly = cfg.Debrid.CachedOnly
+	s.debridOrder = make(map[string]int, len(cfg.Debrid.Providers))
+	for i, p := range cfg.Debrid.Providers {
+		s.debridOrder[p.ID] = i
+	}
 	s.slowPlaybackPaths = configuredPlaybackPaths(cfg)
 	s.directSourceAccounts = slices.ContainsFunc(cfg.Debrid.Providers, func(p config.DebridProvider) bool { return p.Enabled }) ||
 		slices.ContainsFunc(cfg.Usenet.Providers, func(p config.UsenetProvider) bool { return p.Enabled })
@@ -1272,6 +1340,9 @@ func (s *Service) Resolve(ctx context.Context, req core.ResolveRequest) (*core.R
 		!req.Client.Download && !req.Client.OriginalDownload && req.Client.BroadcastBitrateKbps == 0 &&
 		!core.IsBackgroundCheck(ctx) && !core.IsSpeculative(ctx) && !core.DiscNavigation(ctx) {
 		ctx = context.WithValue(ctx, nzbOpeningBudgetKey{}, &atomic.Bool{})
+	}
+	if core.ExplicitPlay(ctx) && playbackSearch(ctx) {
+		defer s.plays.begin(s.now)()
 	}
 	resolved, err := s.resolveRequest(ctx, req)
 	if resolved != nil || s.offlineLocalFile == nil || req.Title == nil || ctx.Err() != nil ||
@@ -2048,18 +2119,30 @@ func filterOutPlaceholders(in []core.Release) []core.Release {
 }
 
 func (s *Service) normalizeSearchResults(req core.SearchRequest, results []core.Release) []core.Release {
+	results = normalizedRows(req, results)
+	s.rememberSeasonReleaseNumbers(req, results)
+	return results
+}
+
+// parsedRow is r with what its name says, unless somebody has read that already.
+func parsedRow(r core.Release) core.Release {
+	if r.Info.Title == "" && r.Info.Height == 0 && r.Info.Source == core.SourceUnknown {
+		r.Info = releaseparse.Parse(r.Name)
+	}
+	return r
+}
+
+// normalizedRows is normalizeSearchResults without a trace of the search.
+func normalizedRows(req core.SearchRequest, results []core.Release) []core.Release {
 	// Indexers can return the same result slice to concurrent searches.
 	results = slices.Clone(filterOutPlaceholders(expandReleaseFallbacks(results)))
 	for i := range results {
-		if results[i].Info.Title == "" && results[i].Info.Height == 0 && results[i].Info.Source == core.SourceUnknown {
-			results[i].Info = releaseparse.Parse(results[i].Name)
-		}
+		results[i] = parsedRow(results[i])
 		// Target torrents at the wanted episode here, once, so every
 		// consumer (ranking, pins, the console's release memory, variants)
 		// sees the same per-episode release ID.
 		results[i] = withTarget(results[i], req)
 	}
-	s.rememberSeasonReleaseNumbers(req, results)
 	return results
 }
 
@@ -2229,6 +2312,7 @@ func (s *Service) rankCandidatesWith(ctx context.Context, req core.ResolveReques
 		// Keep the viewer's plugin rules above, and use cached metadata for the final check.
 		ctx = core.WithLocalResponse(ctx)
 	}
+	env.bound = s.boundContent(req.Title)
 	env.seaDex = s.seaDexForRank(ctx, sreq, !core.LocalResponse(ctx) && seaDexFetchAllowed(ctx, req))
 	return s.rankWith(ctx, env, req, sreq, profile, results, trace, pinID)
 }
@@ -2261,6 +2345,8 @@ type rankEnv struct {
 	// verification, runtime or title-warm verdict, no time-dependent fact,
 	// no evidence one release lends another, and no reused ranking.
 	descriptorOnly bool
+	homeSince      time.Time // core.HomeSince, of Keep's rankings alone
+	bound          string    // the torrent or NZB that a film is kept with (boundContent)
 }
 
 // audio fills the request's wanted and accepted audio languages.
@@ -2351,6 +2437,12 @@ func (s *Service) rankRejection(ctx context.Context, env rankEnv, key core.Ratin
 	if env.feedRejections != nil {
 		rejections = env.feedRejections[key]
 	}
+	if file := judgedFile(ctx, rel, nil); file != "" {
+		// A runtime was measured of one file. Of another in the post it says nothing.
+		rejections = slices.DeleteFunc(slices.Clone(rejections), func(old core.Release) bool {
+			return old.RuntimeRejection != "" && old.FileName != file
+		})
+	}
 	old := releaseRejection(rejections, rel)
 	if old.RuntimeRejection != "" {
 		if env.descriptorOnly || core.CanReprobeRuntime(ctx, key, old) {
@@ -2404,6 +2496,7 @@ func (s *Service) rankPass(ctx context.Context, env rankEnv, req core.ResolveReq
 	if !env.descriptorOnly && !env.cacheFit && !req.Client.NoDeviceFit && env.animeIDOnly == nil && effectiveThreeD == core.ThreeDOff && len(results) > 0 && (menu || playbackSearch(ctx) && !channelAvailabilityCheck(ctx) && !core.DiscNavigation(ctx)) {
 		rankKey, reuseRanking = s.versionRankingKey(req, sreq, profile, pinID)
 	}
+	reuseRanking = reuseRanking && env.bound == "" && env.homeSince.IsZero() // that is for this title alone, and now
 	if menu && reuseRanking && ctx.Value(usenetRoutingKey{}) == nil {
 		if ranked, ok := s.readVersionRanking(rankKey, results); ok {
 			return rankDevicePlayback(ranked, env.rcfg.PreferDirectVersions, pinID, true, nil, mobileAuto(req.Client)), false, titleRej, nil
@@ -2512,7 +2605,8 @@ func (s *Service) rankPass(ctx context.Context, env rankEnv, req core.ResolveReq
 		if sreq.Type == core.TypeMovie {
 			rel = withMovieSourceIdentity(rel)
 		}
-		if reason := publication.Reject(rel); reason != "" {
+		bound := env.bound != "" && (strings.EqualFold(rel.TorrentInfoHash(), env.bound) || rel.ContentID == env.bound || string(vault.KeyOf(rel)) == env.bound) // judged when Keep took it
+		if reason := publication.RejectSince(env.homeSince, rel); reason != "" && !bound {
 			inputs[i] = rankInput{identityReason: reason}
 			continue
 		}
@@ -3449,13 +3543,13 @@ func (s *Service) rejectReasonFor(ctx context.Context, rel core.Release, t *core
 			return "marked bad"
 		}
 	} else {
-		if reason, blocked := s.badReasonRelease(rel); blocked {
+		if reason, blocked := s.badFor(ctx, rel, nil); blocked {
 			if reason != "" {
 				return "marked bad: " + reason
 			}
 			return "marked bad"
 		}
-		if s.recentlyFailedRelease(rel) {
+		if s.failedFor(ctx, rel, nil) {
 			return "source recently failed health check; retrying later"
 		}
 		if !preferred && s.recentlyFailedForTitle(t.Key, rel) {
@@ -4288,6 +4382,13 @@ func retargetPack(rel core.Release, sreq core.SearchRequest) core.Release {
 	if !rel.Info.FullSeason {
 		return rel
 	}
+	return withTarget(askedAsPack(rel), sreq)
+}
+
+// askedAsPack returns a torrent as itself, without what its source said or
+// Ether chose for the one episode it was found for, so that another episode
+// can be judged and get its own file.
+func askedAsPack(rel core.Release) core.Release {
 	if rel.Target != nil && rel.Target.PackID != "" {
 		rel.ID = rel.Target.PackID
 	}
@@ -4307,7 +4408,7 @@ func retargetPack(rel core.Release, sreq core.SearchRequest) core.Release {
 	// The new target selects files for the requested episode.
 	rel.FileName = ""
 	rel.Target = nil
-	return withTarget(rel, sreq)
+	return rel
 }
 
 // packIdentity returns a stable key grouping the same season pack across episodes.

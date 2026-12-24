@@ -139,6 +139,7 @@
   "m_005a10bd19778c": "{title} sabitlemesini kaldır",
   "m_005a4cbef9ef73": "video biçimi",
   "m_005abfb90283c0": "30 günde bırakın.",
+  "m_005ae67135c635": "Saklanan bir başlığın yardımına ihtiyacı var ya da bir debrid hesabı saklanan başlıkları bekletiyor; birden çok başlık tek bildirimde gelir.",
   "m_005d0b56c4fe21": "Posterleri zevke göre eşleştir",
   "m_005da0cdacdcc3": "Anahtar reddedildi",
   "m_005df5f2331dc5": "Oynatma kafası",
@@ -7258,6 +7259,7 @@
     "one": "{count} pre-roll içe aktarıldı",
     "other": "{count} pre-roll içe aktarıldı"
   },
+  "m_0ee2a4b8b6c82f": "Saklanan başlıkların sana ihtiyacı var",
   "m_0ee3587115a1dc": "Tercih et kuralı ekle",
   "m_0ee3a8783a308d": "Eşitleniyor… · Sayfa {pages}",
   "m_0ee3addde9b8bb": "Ether'den indirdiğiniz bir yedeği geri yükleyin veya yukarıdan bir anlık görüntü seçin. Ether önce yedeği denetler, geri alabilmeniz için mevcut verilerinizi saklar ve kendiliğinden yeniden başlar.",

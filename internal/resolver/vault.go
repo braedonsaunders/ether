@@ -27,13 +27,34 @@ func ProfileFingerprint(profile core.QualityProfile, audio []string) string {
 // The cutoff is the highest configured quality group, or the effective maximum
 // resolution without a ladder. Soft minimum format scores still apply.
 func reachesVaultCutoff(c candidate, p core.QualityProfile) bool {
-	if c.belowScore || c.fallback || c.audioUnverified || c.identityWeak || c.policy.Fallback != 0 || !c.langOK || c.bandwidth < 0 {
-		return false
-	}
+	return vaultCutoffEligible(c) && vaultCutoffQuality(c, p)
+}
+
+// vaultCutoffEligible is the cutoff's ranking flags: a release that ranked
+// as a fallback, below the score floor or with weak evidence never counts.
+func vaultCutoffEligible(c candidate) bool {
+	return !c.belowScore && !c.fallback && !c.audioUnverified && !c.identityWeak && c.policy.Fallback == 0 && c.langOK && c.bandwidth >= 0
+}
+
+// vaultCutoffQuality is the cutoff's quality line.
+func vaultCutoffQuality(c candidate, p core.QualityProfile) bool {
 	if len(p.QualityOrder) > 0 {
 		return c.keys.position == len(p.QualityOrder)
 	}
 	return p.MaxHeight > 0 && c.keys.height >= p.MaxHeight
+}
+
+// viewerCutoffWishes is what the library cutoff adds for this viewer: a
+// confirmed original-language track when they prefer one, and their
+// subtitles when the profile scores them.
+func viewerCutoffWishes(req core.ResolveRequest, p core.QualityProfile) func(candidate) bool {
+	preferOriginal := titleOriginalLanguage(req.Title) != "" && releasepolicy.PrefersOriginalAudio(p, req.User)
+	// Search live if a vault entry is missing a subtitle score it could earn.
+	preferSubtitles := p.CustomFormatScores[core.FormatViewerSubtitles] > 0 && len(wantedSubtitles(req.User)) > 0
+	return func(c candidate) bool {
+		return (!preferOriginal || c.trackPreference >= confirmedOriginalPreference) &&
+			(!preferSubtitles || c.hasViewerSubtitles)
+	}
 }
 
 func skipLibrarySearch(ctx context.Context, req core.ResolveRequest) bool {
@@ -42,14 +63,16 @@ func skipLibrarySearch(ctx context.Context, req core.ResolveRequest) bool {
 		(!copyRetry && len(req.Exclude)+len(req.ExcludeReleases)+len(req.SetAsideSlow) > 0)
 }
 
-func (s *Service) libraryCandidates(ctx context.Context, req core.ResolveRequest, search core.SearchRequest, p core.QualityProfile, fp string, tr *Trace, bypass bool) ([]core.Release, *core.Resolution, bool, error) {
+// libraryReleases are the library's releases for search as it holds them, and
+// the profile each was chosen under.
+func (s *Service) libraryReleases(ctx context.Context, req core.ResolveRequest, search core.SearchRequest) ([]core.Release, map[vault.Key]string) {
 	if s.vault == nil || skipLibrarySearch(ctx, req) {
-		return nil, nil, false, nil
+		return nil, nil
 	}
 	entries, err := s.vault.Search(ctx, search)
 	if err != nil {
 		core.NoteSearchIncomplete(ctx)
-		return nil, nil, false, nil
+		return nil, nil
 	}
 	var releases []core.Release
 	fingerprints := map[vault.Key]string{}
@@ -66,6 +89,14 @@ func (s *Service) libraryCandidates(ctx context.Context, req core.ResolveRequest
 		fingerprints[e.Key] = e.ProfileFP
 	}
 	core.NotePrivate(ctx, releases) // the library's private copies count after a restart
+	return releases, fingerprints
+}
+
+func (s *Service) libraryCandidates(ctx context.Context, req core.ResolveRequest, search core.SearchRequest, p core.QualityProfile, fp string, tr *Trace, bypass bool) ([]core.Release, *core.Resolution, bool, error) {
+	releases, fingerprints := s.libraryReleases(ctx, req, search)
+	if len(releases) == 0 {
+		return nil, nil, false, nil
+	}
 	releases = s.normalizeSearchResults(search, releases)
 	if bypass || core.IndexerPurpose(ctx) == core.IndexerPurposeConsole || len(releases) == 0 {
 		return releases, nil, false, nil
@@ -78,13 +109,9 @@ func (s *Service) libraryCandidates(ctx context.Context, req core.ResolveRequest
 	if err != nil || len(ranked) == 0 {
 		return releases, nil, false, nil
 	}
-	preferOriginal := titleOriginalLanguage(req.Title) != "" && releasepolicy.PrefersOriginalAudio(p, req.User)
-	// Search live if a vault entry is missing a subtitle score it could earn.
-	preferSubtitles := p.CustomFormatScores[core.FormatViewerSubtitles] > 0 && len(wantedSubtitles(req.User)) > 0
+	wishes := viewerCutoffWishes(req, p)
 	cutoff := func(c candidate) bool {
-		return reachesVaultCutoff(c, p) &&
-			(!preferOriginal || c.trackPreference >= confirmedOriginalPreference) &&
-			(!preferSubtitles || c.hasViewerSubtitles)
+		return reachesVaultCutoff(c, p) && wishes(c)
 	}
 	pickIdx := 0
 	if req.Prefer != "" {

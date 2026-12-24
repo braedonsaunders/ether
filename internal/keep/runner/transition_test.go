@@ -1,6 +1,7 @@
 package runner
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -179,9 +180,10 @@ func TestDelays(t *testing.T) {
 		{Result{Verdict: Unreleased}, 7 * 24 * time.Hour},
 		{Result{Verdict: Unreleased, ReleaseDate: now.Add(7 * 24 * time.Hour)}, 24 * time.Hour},
 		{Result{Err: &core.SourceCooldownError{Until: now.Add(4 * time.Hour)}}, 4 * time.Hour},
+		{Result{Verdict: AccountUnreadable, Err: &core.SourceCooldownError{Until: now.Add(4 * time.Hour)}}, 4 * time.Hour},
 	} {
 		got := resolve(keep.Job{}, event{now: now, result: tc.r})
-		if got.WaitUntil.Sub(now) != tc.want {
+		if got.WaitUntil.Sub(now) != tc.want || (got.Reason == keep.ReasonAccountUnreadable) != (tc.r.Verdict == AccountUnreadable) {
 			t.Fatal(got)
 		}
 	}
@@ -225,8 +227,9 @@ func TestResumeAfterRematch(t *testing.T) {
 }
 
 func TestResumePickedProgress(t *testing.T) {
-	j := keep.Job{Reason: keep.ReasonPicked, ResumeRelease: `{"v":1,"source":"a","release":"pick"}`}
-	for _, resume := range []string{`{"v":1,"source":"a","release":"pick","next":16,"prefix":"x"}`, `{"v":1,"source":"b","release":"pick"}`, `{"v":1,"source":"a","release":"other"}`} {
+	j := keep.Job{Reason: keep.ReasonPicked, ResumeRelease: `{"v":1,"source":"a","release":"pick","content":"abababababababababababababababababababab"}`}
+	for _, resume := range []string{`{"v":1,"source":"a","release":"pick","content":"abababababababababababababababababababab","next":16,"prefix":"x"}`, `{"v":1,"source":"b","release":"pick","content":"abababababababababababababababababababab"}`, `{"v":1,"source":"a","release":"other","content":"abababababababababababababababababababab"}`,
+		`{"v":1,"source":"a","release":"pick","content":"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"}`, `{"v":1,"source":"a","release":"pick","content":"abababababababababababababababababababab","target":"{\"season\":2}"}`} {
 		got := resolve(j, event{result: Result{Verdict: Retry, ResumeRelease: resume}})
 		want := j.ResumeRelease
 		if strings.Contains(resume, "next") {
@@ -234,6 +237,48 @@ func TestResumePickedProgress(t *testing.T) {
 		}
 		if got.ResumeRelease != want || got.Reason != keep.ReasonPicked {
 			t.Errorf("got %s, want %s", got.ResumeRelease, want)
+		}
+	}
+}
+
+// A pick that is refused, spent or gone fails and keeps its reason; it
+// never parks to try again. Any other wait keeps the pick; an automatic
+// job is unchanged.
+func TestPickedFailure(t *testing.T) {
+	pick := `{"v":1,"source":"a","release":"pick","content":"abababababababababababababababababababab"}`
+	for _, tc := range []struct {
+		verdict Verdict
+		picked  bool
+		want    string
+		spent   string // the picked release's last attempt note before the event
+	}{
+		{Retry, true, "failed exhausted picked", "not-arrived"}, // a definite miss settled by reconciliation
+		{Retry, true, "failed exhausted picked", "refused"},     // a charged refusal
+		{Downloading, true, "failed exhausted picked", "failed"},
+		{Matched, true, "done", "refused"},
+		{Retry, true, "waiting waiting picked", "account-full"},
+		{Retry, false, "waiting waiting", "refused"},
+		{Refused, true, "failed exhausted picked", ""},
+		{Exhausted, true, "failed exhausted picked", ""},
+		{NoRelease, true, "failed exhausted picked", ""},
+		{AddsOff, true, "waiting adds-off picked", ""},
+		{Downloading, true, "waiting downloading picked", ""},
+		{NoRelease, false, "waiting no-release", ""},
+		{Refused, false, "waiting waiting", ""},
+	} {
+		j := keep.Job{Status: keep.JobRunning, ResumeRelease: pick}
+		if tc.spent != "" {
+			j.Attempts = []keep.Attempt{{ReleaseID: "pick", Outcome: tc.spent}}
+		}
+		if tc.picked {
+			j.Reason = keep.ReasonPicked
+		}
+		got := resolve(j, event{now: time.Unix(1000, 0), result: Result{Verdict: tc.verdict, ResumeRelease: pick}})
+		if s := strings.TrimSpace(fmt.Sprint(got.Status, " ", got.Outcome, " ", got.Reason)); s != tc.want {
+			t.Errorf("%v picked %v: %s, want %s", tc.verdict, tc.picked, s, tc.want)
+		}
+		if got.Status == keep.JobFailed && (!got.WaitUntil.IsZero() || !got.RetryAt.IsZero() || got.Park != "") {
+			t.Errorf("%v: a failed pick waits: %+v", tc.verdict, got)
 		}
 	}
 }
@@ -282,6 +327,31 @@ func TestKeepObservationLimit(t *testing.T) {
 				t.Fatal(len(j.Attempts), j.Tried)
 			}
 		})
+	}
+}
+
+// Refusals have a bound of their own: search notes never keep one out, and
+// a refusal past the bound, which cannot spend its release, makes the title
+// wait a day instead of asking again at once.
+func TestRefusalLimit(t *testing.T) {
+	now := time.Unix(1_900_000_000, 0)
+	var j keep.Job
+	for i := range 300 {
+		j = resolve(j, event{now: now, result: Result{Verdict: Retry, Attempts: []keep.Attempt{{ReleaseID: fmt.Sprint("note", i), Outcome: "not-held"}}}})
+	}
+	for i := range 300 {
+		a := keep.Attempt{ReleaseID: fmt.Sprint("r", i), Outcome: "refused", Content: fmt.Sprintf("%040x", i)}
+		j = resolve(j, event{now: now, result: Result{Verdict: Refused, Attempts: []keep.Attempt{a}, Found: a.ReleaseID, FoundContent: a.Content}})
+		recorded := i < 256
+		if spent := keep.Spent(j.Attempts, a.ReleaseID, a.Content); spent != recorded {
+			t.Fatalf("refusal %d: spent %v", i, spent)
+		}
+		if want := now.Add(24 * time.Hour); recorded != j.WaitUntil.Equal(now) || !recorded && !j.WaitUntil.Equal(want) {
+			t.Fatalf("refusal %d: waits until %v", i, j.WaitUntil)
+		}
+	}
+	if len(j.Attempts) != 512 {
+		t.Fatalf("%d attempts", len(j.Attempts))
 	}
 }
 
@@ -380,6 +450,11 @@ func TestExhausted(t *testing.T) {
 		if j.Outcome != keep.JobExhausted || adds == keep.MaxAdds && j.Status != keep.JobFailed || adds < keep.MaxAdds && (j.Status != keep.JobParked || !j.WaitUntil.Equal(now.Add(24*time.Hour))) {
 			t.Error(adds, j)
 		}
+		// NZBs take no add: with them the job goes on after its last.
+		j = resolve(keep.Job{Adds: adds}, event{now: now, result: Result{Verdict: Exhausted, Goes: true}})
+		if j.Outcome != keep.JobExhausted || j.Status != keep.JobParked || !j.WaitUntil.Equal(now.Add(24*time.Hour)) {
+			t.Error(adds, j)
+		}
 	}
 }
 
@@ -390,6 +465,109 @@ func TestDownloadStreak(t *testing.T) {
 		got := resolve(j, event{now: now, result: Result{Verdict: Downloading}})
 		if got.WaitingSince != j.WaitingSince || got.WaitUntil.Sub(now) != max(keep.DownloadRecheck, keep.Backoff(elapsed, 0)) {
 			t.Fatal(elapsed, got)
+		}
+	}
+}
+
+// After ten NZBs in vain the title asks for its owner, unless the job waits for
+// a reason of its own: a stored reason and outcome always belong together.
+func TestNZBFlagKeepsReasons(t *testing.T) {
+	now := time.Unix(2000000000, 0)
+	var tried []keep.Attempt
+	for i := range keep.NZBFlag {
+		tried = append(tried, keep.Attempt{ReleaseID: fmt.Sprint(i), Outcome: keep.NZBIncomplete})
+	}
+	for _, tc := range []struct {
+		result  Result
+		outcome keep.JobOutcome
+		reason  string
+	}{
+		{Result{Verdict: Refused}, keep.JobExhausted, ""},
+		{Result{Verdict: Retry, Err: core.ErrWaitingForSlot}, keep.JobWaiting, keep.ReasonWaitingForSlot},
+		{Result{Verdict: AccountUnreadable}, keep.JobWaiting, keep.ReasonAccountUnreadable},
+	} {
+		if j := resolve(keep.Job{Attempts: tried}, event{now: now, result: tc.result}); j.Outcome != tc.outcome || j.Reason != tc.reason || j.Status != keep.JobParked {
+			t.Errorf("%v: %+v", tc.result.Verdict, j)
+		}
+	}
+}
+
+// An NZB is tried while an account cannot be read: the title goes on waiting
+// for the account since when it did.
+func TestUnreadAccountStaysWaitedFor(t *testing.T) {
+	now := time.Unix(2000000000, 0)
+	j := keep.Job{Reason: keep.ReasonAccountUnreadable, WaitingSince: now.Add(-2 * time.Hour)}
+	for _, v := range []Verdict{Refused, Retry} {
+		if got := resolve(j, event{now: now, result: Result{Verdict: v, Unread: true}}); got.Reason != j.Reason || !got.WaitingSince.Equal(j.WaitingSince) {
+			t.Errorf("%v: %+v", v, got)
+		}
+	}
+}
+
+// A job that tries what the feeds brought goes on with that only for a copy, for an
+// add of its own, and for the next release after a refusal. After anything else it
+// waits as it did before, whatever the step says.
+func TestTransitionFed(t *testing.T) {
+	now := time.Unix(100000, 0)
+	const was = `{"v":1,"source":"s","offset":40,"share_waits":3}`
+	const record = `{"fed":{"picks":[{"v":1,"source":"f","release":"r","content":"0000000000000000000000000000000000000001"}],"was":"{\"v\":1,\"source\":\"s\",\"offset\":40,\"share_waits\":3}","wait":200000000,"since":90000000,"outcome":"no-release","found":true}}`
+	refused := []keep.Attempt{{ReleaseID: "r", Outcome: "refused"}}
+	settled := &keep.Settlement{}
+	const on, over, ends, done = "on", "waits as before", "failed", "done"
+	for name, tc := range map[string]struct {
+		e    event
+		adds int
+		want string
+		said bool
+	}{
+		"a copy":                     {e: event{action: finish, result: Result{Verdict: Matched}}, want: done},
+		"no release":                 {e: event{action: finish, result: Result{Verdict: NoRelease, ResumeRelease: "x"}}, want: over, said: true},
+		"exhausted":                  {e: event{action: finish, result: Result{Verdict: Exhausted}}, want: over, said: true},
+		"no account":                 {e: event{action: finish, result: Result{Verdict: AddsOff}}, want: over},
+		"not out any more":           {e: event{action: finish, result: Result{Verdict: Unreleased}}, want: over},
+		"an unreadable account":      {e: event{action: finish, result: Result{Verdict: AccountUnreadable, WaitAccountFP: "a"}}, want: over},
+		"a selection that stopped":   {e: event{action: finish, result: Result{Verdict: Unverified, SelectionStop: keep.StopHeld, StopUntil: now.Add(time.Hour)}}, want: over},
+		"for good":                   {e: event{action: finish, result: Result{Err: Permanent(core.ErrNotFound)}}, want: over},
+		"cut off":                    {e: event{action: finish, result: Result{Err: context.DeadlineExceeded}}, want: over},
+		"somebody else's download":   {e: event{action: finish, result: Result{Verdict: Downloading}}, want: over},
+		"refused":                    {e: event{action: finish, result: Result{Verdict: Refused, Attempts: refused, Found: "r", ResumeRelease: "x"}}, want: on},
+		"a refusal without a note":   {e: event{action: finish, result: Result{Verdict: Refused, Found: "r"}}, want: over},
+		"its add is on its way":      {e: event{action: finish, adding: true, result: Result{Verdict: Downloading, ResumeRelease: "x"}}, want: on},
+		"its add cannot be read":     {e: event{action: finish, adding: true, result: Result{Verdict: AccountUnreadable}}, want: on},
+		"an add in vain":             {e: event{action: settle, result: Result{Verdict: Retry, Settle: settled}}, want: on},
+		"no room anywhere":           {e: event{action: settle, full: true, result: Result{Verdict: Retry, Settle: settled}}, want: over},
+		"an add put back":            {e: event{action: settle, unsent: true, result: Result{Verdict: AddsOff, Settle: settled}}, want: over},
+		"a reading saw its add end":  {e: event{action: settle, result: Result{Verdict: Retry}}, want: over},
+		"the tenth, too":             {e: event{action: settle, result: Result{Verdict: Retry}}, adds: keep.MaxAdds, want: on},
+		"nothing after the tenth":    {e: event{action: finish, result: Result{Verdict: Retry}}, adds: keep.MaxAdds, want: ends},
+		"but its search can have it": {e: event{action: finish, result: Result{Verdict: Exhausted, Goes: true}}, adds: keep.MaxAdds, want: over},
+		"a restart":                  {e: event{action: restart}, want: on},
+	} {
+		j := keep.Job{ID: 1, KeepID: 2, TitleKey: core.MovieKey(1), Kind: keep.JobAdd, Status: keep.JobRunning, Outcome: keep.JobNoRelease, OwnerNode: "a", LeaseUntil: now.Add(time.Minute), ResumeRelease: record}
+		j.Adds = tc.adds
+		tc.e.node, tc.e.now, tc.e.current = "a", now, true
+		next, ok := transition(j, tc.e)
+		_, fed := next.Fed()
+		got := over
+		switch {
+		case !ok:
+			got = "refused"
+		case next.Status == keep.JobDone:
+			got = done
+		case next.Status == keep.JobFailed:
+			got = ends
+		case fed && next.ResumeRelease == record:
+			got = on
+		case next.Status != keep.JobParked || next.Outcome != keep.JobNoRelease || next.Reason != "" || !next.WaitUntil.Equal(time.UnixMilli(200000000)) || !next.RetryAt.IsZero() ||
+			!next.WaitingSince.Equal(time.UnixMilli(90000000)) || !next.Found || next.Park != "" || next.SelectionStop != "" || next.WaitAccountFP != "" || next.ResumeRelease != was:
+			got = "waits otherwise"
+		}
+		if got != tc.want {
+			t.Errorf("%s: %s, want %s: %+v", name, got, tc.want, next)
+		}
+		// Only a step that went through the offer says something of what is left of it.
+		if said := slices.ContainsFunc(next.Attempts, func(a keep.Attempt) bool { return a.Outcome == keep.AttemptUnfit && a.ReleaseID == "r" }); said != tc.said {
+			t.Errorf("%s: that it takes none is noted: %t", name, said)
 		}
 	}
 }

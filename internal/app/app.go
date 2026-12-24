@@ -49,6 +49,8 @@ import (
 	"github.com/braedonsaunders/ether/internal/hoststat"
 	"github.com/braedonsaunders/ether/internal/httpclient"
 	"github.com/braedonsaunders/ether/internal/identity"
+	"github.com/braedonsaunders/ether/internal/keep"
+	"github.com/braedonsaunders/ether/internal/keep/match"
 	"github.com/braedonsaunders/ether/internal/keep/runner"
 	"github.com/braedonsaunders/ether/internal/lane"
 	"github.com/braedonsaunders/ether/internal/langfeat"
@@ -419,6 +421,10 @@ type App struct {
 	// wrappers dispatch on the payload and delegate Usenet to engine and
 	// indexers, so every consumer uses media and sources.
 	keepRunner    runner.Runner
+	keepMirror    *keep.Mirror    // Ready kept titles; built before the vault and resolver report to it
+	keepNotes     *keep.PlayNotes // kept-open notes Play hands over; written in the background
+	keepNZBNotes  *nzbNotes
+	keepNZBTurn   *match.NZBTurn
 	debrid        *debrid.Service
 	media         *debrid.Engine  // core.Engine + core.HealthChecker over engine
 	sources       *debrid.Indexer // core.Indexer over indexers
@@ -1165,7 +1171,9 @@ func (a *App) applyConfig(c config.Config) {
 	a.tmdb.UpdateConfig(c.Catalog)
 	a.llmHealth.SetConfig(c.LLM)
 	a.llm.UpdateConfig(c.LLM)
+	providers := a.keepSet()
 	a.fetcher.UpdateConfig(c.Usenet)
+	providersChanged := a.keepSet() != providers
 	a.syncProviderScope()
 	a.sites.ApplyConfig(c)
 	// Plugin sources join the search manager and the resolver in the one
@@ -1176,8 +1184,19 @@ func (a *App) applyConfig(c config.Config) {
 	a.engine.UpdateRepair(c.Usenet.Repair)
 	a.engine.UpdateParallelism(c.Usenet.StreamParallelism())
 	a.engine.UpdateArticlePrefix(c.Usenet.ServeArticlePrefix)
+	accountsChanged := !reflect.DeepEqual(a.debrid.Config(), c.Debrid)
 	a.debrid.UpdateConfig(c.Debrid)
+	if accountsChanged {
+		a.keepRunner.AccountsChanged(context.Background())
+	}
+	if accountsChanged || providersChanged {
+		a.keepMirror.MarkAll() // the kept list follows it
+	}
+	if providersChanged && a.keepRunner.Store != nil {
+		a.keepRunner.Store.Changed(context.Background()) // nobody has asked these for the kept NZBs
+	}
 	a.resolver.UpdateConfig(sources)
+	a.keptSources(sources)
 	previousShelfPolicy := a.catalog.PluginTitleCataloguePolicy(nil)
 	a.catalog.UpdateConfig(c.Catalog)
 	if previousShelfPolicy.DigitalOnly != (c.Catalog.ReleaseMode == config.ModeDigital) ||
@@ -1430,6 +1449,18 @@ func (a *App) Run(ctx context.Context) error {
 		background.run(ctx, "debrid claim shadow", func(ctx context.Context) { debrid.RunClaimShadow(ctx, a.log.With("component", "debrid")) })
 	}
 	background.run(ctx, "keep", a.keepRunner.Run)
+	if run := a.keptRecord(); run != nil {
+		background.run(ctx, "kept ready record", func(ctx context.Context) { run(ctx) })
+	}
+	if run := a.keptNZBNotes(); run != nil {
+		background.run(ctx, "kept NZB notes", func(ctx context.Context) { run(ctx) })
+	}
+	if run := a.keptNotes(); run != nil {
+		background.run(ctx, "kept play notes", func(ctx context.Context) { run(ctx) })
+	}
+	if run := a.keptEvents(); run != nil {
+		background.run(ctx, "kept console events", func(ctx context.Context) { run(ctx) })
+	}
 	background.run(ctx, "recommendations ahead", a.loadHomesAhead)
 	background.run(ctx, "warm playback policy", func(ctx context.Context) { a.warmPlaybackPolicy(ctx) })
 	background.run(ctx, "catalog sort title repair", a.whenSettled(a.catalog.RunSortTitleRepair))
@@ -1463,6 +1494,8 @@ func (a *App) Run(ctx context.Context) error {
 		background.run(ctx, "catalogue sync", func(ctx context.Context) { a.cluster.RunAsLeader(ctx, "catalogue sync", a.catalog.RunFeatureWorkers) })
 	}
 	if a.availability != nil {
+		// Every node asks its accounts, and may not for a private torrent.
+		background.run(ctx, "stored private torrents", a.availability.RunStoredPrivate)
 		background.run(ctx, "release availability", func(ctx context.Context) { a.cluster.RunAsLeader(ctx, "release availability", a.availability.Run) })
 	}
 	background.run(ctx, "trakt", func(ctx context.Context) { a.trakt.Start(ctx) })

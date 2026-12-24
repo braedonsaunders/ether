@@ -52,7 +52,7 @@ func (s *Service) validateReady(ctx context.Context, cands []candidate, tr *Trac
 			cands[i].rel = v.rel
 		}
 		if v.healthChecked && !v.healthCached && v.stagedHealth == nil {
-			s.markVerifiedKeys(ctx, s.allVerificationKeys(cands[i].rel, v.extraContentKeys...))
+			s.markVerifiedKeys(ctx, s.checkKeys(cands[i].rel, v.nzb, v.extraContentKeys...))
 			s.noteStartup(cands[i].rel, max(v.fetchDuration+v.healthDuration, time.Microsecond))
 		}
 		s.recordReputation(ctx, cands[i].rel.Indexer, true)

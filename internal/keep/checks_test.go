@@ -1,0 +1,436 @@
+package keep
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/store"
+	"github.com/braedonsaunders/ether/internal/vault"
+)
+
+// What follows from a look at a file of a kept NZB, one look after the other.
+func TestNZBCheckNext(t *testing.T) {
+	const day = 24 * time.Hour
+	type look struct {
+		after  time.Duration // since the one before
+		set    string        // default "s"
+		result NZBResult
+
+		on     string // the set it counts as found on
+		status RouteStatus
+		seen   bool // found now
+		missed bool
+		due    time.Duration
+		whole  bool // the next one asks for everything
+		why    string
+	}
+	there, sample := NZBResult{Answer: NZBThere, Whole: true}, NZBResult{Answer: NZBThere}
+	gone := NZBResult{Answer: NZBGone, Whole: true, Article: &NZBArticle{File: 1, Part: 2, ID: "x"}}
+	troubled := gone
+	troubled.Answer = NZBTroubled
+	unsure, unread := NZBResult{Answer: NZBUnsure, Whole: true}, NZBResult{Answer: NZBUnread}
+	present, lost := RoutePresent, RouteGone
+	first := look{after: day, result: gone, on: "s", status: present, missed: true, due: time.Hour, whole: true, why: NZBWhyMissing}
+	loss := look{after: time.Hour, result: gone, on: "s", status: lost, missed: true, due: 7 * day, whole: true, why: NZBWhyMissing}
+	silent := func(after, due time.Duration) look {
+		return look{after: after, on: "s", status: present, due: due, why: NZBWhySilent}
+	}
+	trouble := func(after, due time.Duration) look {
+		return look{after: after, result: troubled, on: "s", status: present, due: due, whole: true, why: NZBWhyTrouble}
+	}
+	good := look{after: time.Hour, result: there, on: "s", status: present, seen: true, due: 30 * day}
+	for name, looks := range map[string][]look{
+		"found":            {{after: day, result: sample, on: "s", status: present, seen: true, due: 30 * day}},
+		"missing twice":    {first, loss},
+		"asked too early":  {first, {after: 20 * time.Minute, result: gone, on: "s", status: present, missed: true, due: 40 * time.Minute, whole: true, why: NZBWhyMissing}, {after: 40 * time.Minute, result: gone, on: "s", status: lost, missed: true, due: 7 * day, whole: true, why: NZBWhyMissing}},
+		"missing and back": {first, good, first},
+		"lost and back":    {first, loss, {after: 7 * day, result: gone, on: "s", status: lost, missed: true, due: 7 * day, whole: true, why: NZBWhyMissing}, good, first},
+		"no answer":        {silent(day, 30*time.Minute), silent(time.Hour, time.Hour), silent(time.Hour, 2*time.Hour), silent(2*time.Hour, 4*time.Hour), silent(4*time.Hour, 8*time.Hour), silent(8*time.Hour, 16*time.Hour), silent(day, day), silent(day, day), good, silent(day, 30*time.Minute)},
+		"no answer between two misses": {first, {after: time.Hour, on: "s", status: present, missed: true, due: 30 * time.Minute, whole: true, why: NZBWhyMissing},
+			{after: 30 * time.Minute, result: gone, on: "s", status: lost, missed: true, due: 7 * day, whole: true, why: NZBWhyMissing}},
+		"others are missing too": {trouble(day, 30*time.Minute), trouble(time.Hour, time.Hour), trouble(22*time.Hour, time.Hour), // a day after the first
+			{after: time.Hour, result: troubled, on: "s", status: lost, missed: true, due: 7 * day, whole: true, why: NZBWhyMissing}},
+		"others were missing, and are there now":   {trouble(day, 30*time.Minute), {after: 30 * time.Hour, result: gone, on: "s", status: present, missed: true, due: time.Hour, whole: true, why: NZBWhyMissing}, loss},
+		"trouble at the second look":               {first, {after: time.Hour, result: troubled, on: "s", status: present, missed: true, due: 30 * time.Minute, whole: true, why: NZBWhyTrouble}, {after: 30 * time.Minute, result: gone, on: "s", status: lost, missed: true, due: 7 * day, whole: true, why: NZBWhyMissing}},
+		"trouble that was over begins anew":        {trouble(day, 30*time.Minute), good, trouble(25*time.Hour, 30*time.Minute)},
+		"a missing article on another set":         {first, {after: time.Hour, set: "o", result: gone, on: "s", status: present, missed: true, due: time.Hour, whole: true, why: NZBWhyMissing}, {after: time.Hour, set: "o", result: gone, on: "o", status: lost, missed: true, due: 7 * day, whole: true, why: NZBWhyMissing}},
+		"trouble on another set":                   {trouble(day, 30*time.Minute), {after: 25 * time.Hour, set: "o", result: troubled, on: "s", status: present, due: 30 * time.Minute, whole: true, why: NZBWhyTrouble}},
+		"found on another set":                     {{after: day, set: "o", result: sample, on: "o", status: present, seen: true, due: 30 * day}},
+		"no answer on another set":                 {{after: day, set: "o", on: "s", status: present, due: 30 * time.Minute, why: NZBWhySilent}},
+		"not to be proven":                         {{after: day, result: unsure, on: "s", status: present, due: 30 * day, why: NZBWhyUnproven}, good},
+		"not to be proven after a missing article": {first, {after: time.Hour, result: unsure, on: "s", status: present, due: 30 * day, why: NZBWhyUnproven}},
+		"cannot be read": {{after: day, result: unread, on: "s", status: present, due: 30 * time.Minute, why: NZBWhyUnread}, {after: 7*day - 20*time.Minute, result: unread, on: "s", status: present, due: 20 * time.Minute, why: NZBWhyUnread},
+			{after: 20 * time.Minute, result: unread, on: "s", status: present, missed: true, due: time.Hour, whole: true, why: NZBWhyUnread}, {after: time.Hour, result: unread, on: "s", status: lost, missed: true, due: 7 * day, whole: true, why: NZBWhyUnread}},
+		"can be read again": {{after: day, result: unread, on: "s", status: present, due: 30 * time.Minute, why: NZBWhyUnread}, good, {after: 7 * day, result: unread, on: "s", status: present, due: 30 * time.Minute, why: NZBWhyUnread}},
+		"no answer while it cannot be read": {{after: day, result: unread, on: "s", status: present, due: 30 * time.Minute, why: NZBWhyUnread}, {after: day, on: "s", status: present, due: time.Hour, why: NZBWhyUnread},
+			{after: 6 * day, result: unread, on: "s", status: present, missed: true, due: time.Hour, whole: true, why: NZBWhyUnread}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			now := testEpoch
+			c := NZBCheck{Set: "s", Asked: "s", Status: RoutePresent, SeenAt: now, CheckedAt: now}
+			for i, l := range looks {
+				now = now.Add(l.after)
+				if l.set == "" {
+					l.set = "s"
+				}
+				n := c.next(l.set, l.result, now, 1)
+				if n.set != l.on || n.asked != l.set || n.status != l.status || n.seen.Equal(now) != l.seen || n.missed.IsZero() == l.missed || n.due.Sub(now) != l.due || n.state.Whole != l.whole || n.state.Why != l.why {
+					t.Fatalf("look %d: %+v, due in %v", i+1, n, n.due.Sub(now))
+				}
+				if parseNZBState(n.state.encode()).encode() != n.state.encode() {
+					t.Fatal("not stored as it is")
+				}
+				c.Set, c.Asked, c.Status, c.SeenAt, c.CheckedAt, c.missed, c.State = n.set, n.asked, n.status, n.seen, now, n.missed, n.state
+			}
+		})
+	}
+	c := NZBCheck{Set: "s", Asked: "s", Status: RoutePresent, SeenAt: testEpoch}
+	if n := c.next("o", unsure, testEpoch.Add(day), 1); n.set != "o" || !n.seen.IsZero() {
+		t.Errorf("found on another set, by the date of this one: %+v", n)
+	}
+}
+
+func TestNextNZBLook(t *testing.T) {
+	const day = 24 * time.Hour
+	for _, tc := range []struct{ age, want time.Duration }{{time.Hour, day}, {-time.Hour, day}, {5 * day, 5 * day}, {400 * day, 30 * day}} {
+		if got := NextNZBLook(testEpoch, testEpoch.Add(-tc.age), 1).Sub(testEpoch); got != tc.want {
+			t.Errorf("posted %v ago: %v, want %v", tc.age, got, tc.want)
+		}
+	}
+	if got := NextNZBLook(testEpoch, time.Time{}, 0.9).Sub(testEpoch); got != 27*day {
+		t.Error("no date:", got)
+	}
+}
+
+// posts is a store with kept NZBs.
+type posts struct {
+	t     *testing.T
+	s     *Store
+	db    *sql.DB
+	v     vault.Store
+	clock *testClock
+	n     int64
+}
+
+func newPosts(t *testing.T) *posts {
+	s, db, clock := newTestStore(t)
+	must(db.ExecContext(t.Context(), `CREATE TABLE IF NOT EXISTS resolver_pins(rating_key BIGINT PRIMARY KEY, release_id TEXT NOT NULL, release_json TEXT NOT NULL,
+ pinned_at BIGINT NOT NULL, last_status TEXT NOT NULL DEFAULT '', fallback INTEGER NOT NULL DEFAULT 0)`))
+	return &posts{t: t, s: s, db: db, clock: clock, v: must(vault.Open(t.Context(), vault.Options{Dir: t.TempDir(), DB: db, NeededFiles: s.NZBFiles}))}
+}
+
+func postedFile(name string, at int64) vault.Member {
+	return vault.Member{Name: name, Size: 1 << 20, Stored: true, Extents: []vault.Extent{{Offset: at, Size: 1 << 20}}}
+}
+
+// keep keeps a film for each file of one NZB, checked on set now.
+func (p *posts) keep(set string, files ...string) (key vault.Key, films []Keep) {
+	p.t.Helper()
+	ctx := p.t.Context()
+	p.n++
+	raw := fmt.Sprintf(`<nzb><file subject="post" poster="A"><groups><group>test</group></groups><segments><segment bytes="512" number="1">a%d@x</segment></segments></file></nzb>`, p.n)
+	key = must(p.v.Put(ctx, vault.PutRequest{Release: core.Release{ID: fmt.Sprint("r", p.n), IndexerID: "news"}, NZB: []byte(raw)}))
+	l := vault.Layout{Container: "raw"}
+	for i, name := range files {
+		l.Members = append(l.Members, postedFile(name, int64(i)<<20))
+	}
+	check(p.t, p.v.SetLayout(ctx, key, l))
+	for _, name := range files {
+		p.n++
+		k := must(p.s.Add(ctx, Keep{TitleKey: core.MovieKey(p.n)}, owner))
+		films = append(films, k)
+		p.publish(k, key, name, set)
+	}
+	return key, films
+}
+
+func (p *posts) publish(k Keep, key vault.Key, file, set string) {
+	p.t.Helper()
+	ctx := p.t.Context()
+	j := must(p.s.AddJob(ctx, Job{KeepID: k.ID, TitleKey: k.TitleKey, Kind: JobAdd}))
+	b := Binding{FilePath: file, FileSize: 1 << 20, BoundBy: BoundByMatch}
+	if !b.Verify(ctx, p.v, key) {
+		p.t.Fatal("not covered")
+	}
+	check(p.t, p.s.Publish(ctx, j, Hold{ReleaseID: string(key), Protocol: core.ProtocolUsenet, ContentKey: string(key), VaultKey: string(key)},
+		Route{ProviderID: UsenetProvider, AccountFP: set, ItemID: NZBItem(file), Origin: OriginServed, Status: RoutePresent, Selection: Selection{Paths: []string{file}}, SeenAt: p.clock.db, CheckedAt: p.clock.db, CheckAgain: p.clock.db.Add(24 * time.Hour)}, b))
+	must(p.db.ExecContext(ctx, `UPDATE keep_jobs SET status='done',due_at=NULL WHERE id=?`, j.ID))
+}
+
+func (p *posts) next(set string) (NZBCheck, time.Duration, bool) {
+	p.t.Helper()
+	c, wait, ok, err := p.s.NextNZBCheck(p.t.Context(), set)
+	check(p.t, err)
+	return c, wait, ok
+}
+
+func (p *posts) row(k Keep, set string) TitleRow {
+	p.t.Helper()
+	configured := map[string]string{UsenetProvider: set}
+	if set == "" {
+		configured = map[string]string{}
+	}
+	page := Page{}
+	check(p.t, p.s.readKeeps(p.t.Context(), &page, []int64{k.ID}, Evidence{Configured: configured}))
+	return page.Keeps[0].Rows[0]
+}
+
+func (p *posts) state(k Keep, set, want string) {
+	p.t.Helper()
+	if got := p.row(k, set); got.State.String() != want {
+		p.t.Errorf("on %q: %s, want %s (%+v)", set, got.State, want, got.NZB)
+	}
+}
+
+// Which file is next, what is written down and what the title is then.
+func TestNZBChecksOfAPack(t *testing.T) {
+	ctx, p := t.Context(), newPosts(t)
+	gone := NZBResult{Answer: NZBGone, Whole: true, Article: &NZBArticle{Part: 1}}
+	key, films := p.keep("s", "a.mkv", "b.mkv")
+	_, single := p.keep("s", "c.mkv")
+	if _, wait, ok := p.next("s"); ok || wait != 24*time.Hour {
+		t.Fatal("just checked:", wait, ok)
+	}
+	p.state(films[0], "s", "ready")
+	p.state(films[0], "", "not-held/looking") // as with an account that is not configured any more
+
+	// Another set of providers: nobody has asked it, and nothing was written for that.
+	p.state(films[0], "o", "not-held/unconfirmed")
+	if n := p.row(films[0], "o").NZB; !n.Moved || !n.SeenAt.IsZero() || n.Why != NZBWhyProviders || !n.Next.IsZero() {
+		t.Fatalf("%+v", n)
+	}
+	for i := range 3 {
+		c, _, ok := p.next("o")
+		if !ok || c.Asked != "s" {
+			t.Fatal(i, ok, c)
+		}
+		answer := NZBResult{Answer: NZBThere}
+		if c.File == "b.mkv" {
+			answer.Answer = NZBSilent
+		}
+		check(t, p.s.WriteNZBCheck(ctx, c, "o", answer, 1))
+		if err := p.s.WriteNZBCheck(ctx, c, "o", answer, 1); !errors.Is(err, ErrStale) {
+			t.Fatal("written twice:", err)
+		}
+	}
+	if _, wait, ok := p.next("o"); ok || wait != 30*time.Minute {
+		t.Fatal("asked of all:", wait, ok)
+	}
+	p.state(films[0], "o", "ready")
+	p.state(films[1], "o", "not-held/unconfirmed")
+	p.state(films[1], "s", "ready") // the old set is back
+
+	// An article of the first file is missing. The second one is its own.
+	p.clock.db = p.clock.db.Add(30 * time.Minute)
+	c, _, _ := p.next("o")
+	check(t, p.s.WriteNZBCheck(ctx, c, "o", NZBResult{Answer: NZBThere}, 1))
+	some, err := p.s.MissedArticle(ctx, key, &NZBArticle{File: 3, Part: 4, ID: "m"}, []string{"a.mkv"})
+	if check(t, err); !some {
+		t.Fatal("not noted")
+	}
+	p.state(films[0], "o", "ready") // a play alone decides nothing
+	c, _, ok := p.next("o")
+	if !ok || c.File != "a.mkv" || !c.State.Whole || *c.State.Article != (NZBArticle{File: 3, Part: 4, ID: "m"}) {
+		t.Fatalf("%+v", c)
+	}
+	control := must(p.s.NZBControl(ctx, c, "o", 5))
+	if len(control) != 1 || control[0].File != "c.mkv" {
+		t.Fatalf("control: %+v", control)
+	}
+	missing := gone
+	missing.Missing = control
+	check(t, p.s.WriteNZBCheck(ctx, c, "o", missing, 1))
+	p.state(films[0], "o", "not-held/unconfirmed")
+	p.state(films[1], "o", "ready")
+	if n := p.row(films[0], "o").NZB; n.Moved || n.Why != NZBWhyMissing || n.Next.Sub(p.clock.db) != time.Hour {
+		t.Fatalf("%+v", n)
+	}
+	if c, _, ok = p.next("o"); !ok || c.File != "c.mkv" || c.State.Whole {
+		t.Fatalf("the control that missed one is not looked at in its turn: %+v", c)
+	}
+	check(t, p.s.WriteNZBCheck(ctx, c, "o", NZBResult{Answer: NZBSilent}, 1))
+	if got := must(p.s.NZBControl(ctx, c, "o", 5)); len(got) != 1 || got[0].File != "b.mkv" {
+		t.Fatalf("a control nobody answered for: %+v", got)
+	}
+	p.clock.db = p.clock.db.Add(time.Hour)
+	for range 2 {
+		c, _, _ = p.next("o")
+		if c.File == "a.mkv" && !c.Second("o") {
+			t.Fatal("not the second look")
+		}
+		check(t, p.s.WriteNZBCheck(ctx, c, "o", gone, 1))
+	}
+	if r := p.row(films[0], "o"); r.NZB.Next.Sub(p.clock.db) != 7*24*time.Hour {
+		t.Fatalf("%+v", r.NZB)
+	}
+	p.state(films[0], "o", "needs-you/gone-from-account")
+	p.state(single[0], "o", "not-held/unconfirmed")
+
+	// Let go, the first file has no date any more, while the second still has.
+	check(t, func() error { _, err := p.s.RemoveReason(ctx, films[0].ID, owner); return err }())
+	left := ""
+	check(t, p.s.each(ctx, `SELECT selection FROM keep_routes WHERE next_due IS NOT NULL`, func(rows *sql.Rows) error {
+		var s string
+		err := rows.Scan(&s)
+		left += s
+		return err
+	}))
+	if strings.Contains(left, "a.mkv") || !strings.Contains(left, "b.mkv") {
+		t.Fatal(left)
+	}
+	// Bound again on another set, a file has one route.
+	k := must(p.s.Add(ctx, Keep{TitleKey: films[0].TitleKey}, owner))
+	p.publish(k, key, "a.mkv", "new")
+	var n int
+	check(t, p.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM keep_routes WHERE item_id=?`, NZBItem("a.mkv")).Scan(&n))
+	if p.state(k, "new", "ready"); n != 1 {
+		t.Fatal(n, "routes")
+	}
+}
+
+// A title is bound to a file again while that is taken off the schedule: it stays on.
+func TestNZBBoundWhileItEnds(t *testing.T) {
+	ctx, p := t.Context(), newPosts(t)
+	if store.DialectOf(p.db) != store.Postgres {
+		t.Skip("one writer at a time")
+	}
+	_, films := p.keep("s", "a.mkv")
+	bind := func(db interface {
+		ExecContext(context.Context, string, ...any) (sql.Result, error)
+	}, file string) {
+		must(db.ExecContext(ctx, `UPDATE keep_bindings SET file_path=? WHERE keep_id=?`, file, films[0].ID))
+	}
+	bind(p.db, "other.mkv")
+	p.clock.db = p.clock.db.Add(48 * time.Hour)
+	var hold int64
+	check(t, p.db.QueryRowContext(ctx, `SELECT hold_id FROM keep_bindings WHERE keep_id=?`, films[0].ID).Scan(&hold))
+	var got NZBCheck
+	blocker, done := blockedWriter(t, p.db, `SELECT id FROM keep_holds WHERE id=? FOR UPDATE`, hold, func(ctx context.Context, tx *sql.Tx) (err error) {
+		got, _, _, err = p.s.WithTx(tx).NextNZBCheck(ctx, "s")
+		return err
+	})
+	bind(blocker, "a.mkv")
+	check(t, blocker.Commit())
+	check(t, <-done)
+	if got.File != "a.mkv" {
+		t.Fatalf("looks at %q", got.File)
+	}
+}
+
+// The stored NZB describes the file otherwise, or is marked as dead: the file is
+// looked at, and what was checked is written down as what it is now.
+func TestNZBRecordChanged(t *testing.T) {
+	ctx, p := t.Context(), newPosts(t)
+	key, films := p.keep("s", "a.mkv", "b.mkv")
+	changed := func(want bool) {
+		t.Helper()
+		if some := must(p.s.RecordChanged(ctx, key)); some != want {
+			t.Fatal("looked at:", some)
+		}
+	}
+	changed(false)
+	if some := must(p.s.RecordChanged(ctx, "nzb:nobody")); some {
+		t.Fatal("somebody else's")
+	}
+	hs := p.v.(vault.HealthScope)
+	hs.SetProviderScope("scope")
+	check(t, vault.MarkPlaybackMissing(ctx, p.v, key, "scope", false))
+	changed(false) // the play said which article
+	p.state(films[0], "s", "ready")
+	must(p.db.ExecContext(ctx, `UPDATE vault_releases SET health=?,outcome_scope='scope',health_at=? WHERE key=?`, vault.HealthDead, testEpoch.Unix()+1, key))
+	changed(true)
+	p.state(films[0], "s", "ready")
+	for range 2 {
+		c, _, ok := p.next("s")
+		if !ok || c.State.Whole || !c.Described {
+			t.Fatalf("%+v", c)
+		}
+		p.clock.db = testEpoch.Add(2 * time.Second)
+		check(t, p.s.WriteNZBCheck(ctx, c, "s", NZBResult{Answer: NZBThere}, 1))
+	}
+	changed(false)
+
+	check(t, p.v.SetLayout(ctx, key, vault.Layout{Container: "raw", Members: []vault.Member{postedFile("a.mkv", 7), postedFile("b.mkv", 1<<20)}}))
+	p.state(films[0], "s", "not-held/unconfirmed")
+	if n := p.row(films[0], "s").NZB; n.Why != NZBWhyChanged {
+		t.Errorf("%+v", n)
+	}
+	p.state(films[1], "s", "ready")
+	changed(true)
+	c, _, ok := p.next("s")
+	if !ok || c.File != "a.mkv" || c.Described {
+		t.Fatalf("%+v", c)
+	}
+	proof := Binding{FilePath: c.File, FileSize: c.Size}
+	if !proof.Verify(ctx, p.v, key) {
+		t.Fatal("not covered")
+	}
+	// Written anew once more during the check, it proves nothing.
+	l := vault.Layout{Container: "raw", Members: []vault.Member{postedFile("a.mkv", 9), postedFile("b.mkv", 1<<20)}}
+	check(t, p.v.SetLayout(ctx, key, l))
+	good := NZBResult{Answer: NZBThere, Whole: true, Proof: &proof}
+	if err := p.s.WriteNZBCheck(ctx, c, "s", good, 1); !errors.Is(err, ErrStale) {
+		t.Fatal(err)
+	}
+	if !proof.Verify(ctx, p.v, key) {
+		t.Fatal("not covered")
+	}
+	check(t, p.s.WriteNZBCheck(ctx, c, "s", good, 1))
+	p.state(films[0], "s", "ready")
+	changed(false)
+
+	// Neither a pin on another release nor what became of the record since changes why.
+	must(p.db.ExecContext(ctx, `INSERT INTO resolver_pins(rating_key,release_id,release_json,pinned_at) VALUES(?,'another','{}',1)`, int64(films[0].TitleKey)))
+	if r := p.row(films[0], "s"); r.PinMet || r.NZB.Why != "" || r.State.Kind == Ready || r.State.Detail == Unconfirmed {
+		t.Errorf("a strict pin on another: %s, %+v", r.State, r.NZB)
+	}
+	must(p.db.ExecContext(ctx, `DELETE FROM resolver_pins`))
+	must(p.db.ExecContext(ctx, `UPDATE keep_routes SET status='gone' WHERE item_id=?`, NZBItem("a.mkv")))
+	check(t, p.v.SetLayout(ctx, key, vault.Layout{Container: "raw", Members: []vault.Member{postedFile("a.mkv", 5), postedFile("b.mkv", 1<<20)}}))
+	if r := p.row(films[0], "s"); r.NZB.Why != "" || r.State.Detail == Unconfirmed {
+		t.Errorf("lost: %s, %+v", r.State, r.NZB)
+	}
+}
+
+// Among many copies each question goes by its own index, and the accounts' never
+// meets a file of an NZB.
+func TestNZBCheckPlans(t *testing.T) {
+	ctx, p := t.Context(), newPosts(t)
+	p.keep("s", "a.mkv")
+	must(p.db.ExecContext(ctx, `WITH RECURSIVE n(i) AS (SELECT 2 UNION ALL SELECT i+1 FROM n WHERE i<8000)
+ INSERT INTO keep_holds(id,release_id,protocol,content_key,vault_key,name,created_at) SELECT i,'old','usenet','nzb:'||CAST(i AS TEXT),'nzb:'||CAST(i AS TEXT),'old',1 FROM n`))
+	must(p.db.ExecContext(ctx, `INSERT INTO keep_routes(hold_id,provider_id,account_fp,item_id,status,origin,updated_at,next_due,checked_set,checked_at,seen_at)
+ SELECT id,CASE WHEN id%2=0 THEN ' usenet' ELSE 'p' END,'s','old','present','served',1,CASE WHEN id%2=0 THEN 5 ELSE 5000 END+id,'s',id,id FROM keep_holds WHERE id>1`))
+	must(p.db.ExecContext(ctx, "ANALYZE keep_routes"))
+	must(p.db.ExecContext(ctx, "ANALYZE keep_holds"))
+	for _, q := range []planRow{
+		{"accounts", "keep_routes_read", earliestAccountSQL, nil},
+		{"below", "keep_routes_nzb_set", nzbUnaskedBelow, []any{"s"}},
+		{"above", "keep_routes_nzb_set", nzbUnaskedAbove, []any{"s"}},
+		{"due", "keep_routes_nzb_due", nzbDue, []any{7}},
+		{"next", "keep_routes_nzb_due", nzbNextDue, nil},
+		{"control", "keep_routes_nzb_set", nzbGoodOnes, []any{"s", 1, 80}},
+		{"control, not found", "keep_routes_nzb_set", nzbBadOnes, []any{"s", 1, 80}},
+		{"control, below", "keep_routes_nzb_set", nzbOldBelow, []any{"s", 1, 80}},
+		{"control, above", "keep_routes_nzb_set", nzbOldAbove, []any{"s", 1, 80}},
+	} {
+		if plan := explain(t, p.db, q.query, q.args); !strings.Contains(plan, q.index) || strings.Contains(plan, "TEMP B-TREE FOR ORDER") {
+			t.Errorf("%s: %s", q.name, plan)
+		}
+	}
+	at, provider, _, _, err := p.s.NextAccountRead(ctx)
+	if check(t, err); provider != "p" || at.UnixMilli() != 5003 {
+		t.Error("the account to read:", provider, at)
+	}
+	for _, m := range store.MigrationScripts(map[string]int{"keep": 3}) {
+		if m.Component == "keep" && m.Version == nzbCheckStep+1 && (!m.IndexOnly || len(m.Postgres) != 0) {
+			t.Error("not after listening")
+		}
+	}
+}
