@@ -192,7 +192,7 @@ func (g *Gather) ResolveExternal(sourceLabel string, refs []ExternalRef, unident
 				Year:  r.Year,
 			}
 		}
-		titles, unresolved, pending, details = g.Svc.resolveExternalDetailed(g.Ctx, g.Src.Kind, ext)
+		titles, unresolved, pending, details = g.resolveExternalDetailed(ext)
 		g.Res.titles = append(g.Res.titles, titles...)
 	}
 	if unmatched := unresolved + unidentified; unmatched > 0 {
@@ -862,7 +862,7 @@ func (k externalKind) Gather(g *Gather) {
 		g.Warn("%s is empty", sourceName(g.Src))
 		return
 	}
-	titles, unresolved, pending := g.Svc.resolveExternal(g.Ctx, g.Src.Kind, refs)
+	titles, unresolved, pending := g.resolveExternal(refs)
 	g.Res.titles = titles
 	if unresolved > 0 {
 		g.Warn("%d of %d items in %s could not be matched to TMDB", unresolved, len(refs), sourceName(g.Src))
@@ -910,7 +910,7 @@ func (stevenLuKind) Gather(g *Gather) {
 		g.Warn("%s is empty", sourceName(g.Src))
 		return
 	}
-	titles, unresolved, pending := g.Svc.resolveExternal(g.Ctx, g.Src.Kind, refs)
+	titles, unresolved, pending := g.resolveExternal(refs)
 	g.Res.titles = titles
 	if unresolved > 0 {
 		g.Warn("%d of %d items in %s could not be matched to TMDB", unresolved, len(refs), sourceName(g.Src))

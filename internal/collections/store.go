@@ -816,7 +816,7 @@ func (s *Service) saveBuildWithRefs(ctx context.Context, id int64, expected, res
 	plan := planMembers(old, keys, unshared, save.sortKeys)
 	report := buildReport{
 		hash: hash, at: at, itemCount: itemCount, warnings: wj,
-		partial: partial, membersPlain: plainMembers(keys, unshared),
+		partial: incomplete || partial, membersPlain: plainMembers(keys, unshared),
 		changeEpoch: save.changeEpoch, changePos: save.changePos,
 		memberCount: len(keys), changeSpec: specDigest(resolved),
 	}

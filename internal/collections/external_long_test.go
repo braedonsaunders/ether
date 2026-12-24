@@ -84,9 +84,11 @@ type longListFixture struct {
 	now   time.Time
 }
 
-// emptyTMDB answers that it has nothing, or does not answer.
+// emptyTMDB answers that it has nothing but the films up to a number, or does not
+// answer.
 type emptyTMDB struct {
-	down bool
+	down  bool
+	films int
 }
 
 func (e *emptyTMDB) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -97,10 +99,22 @@ func (e *emptyTMDB) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, `{"page":1,"results":[],"total_pages":1,"total_results":0}`)
 	case strings.HasPrefix(r.URL.Path, "/find/"):
 		fmt.Fprint(w, `{"movie_results":[],"tv_results":[],"tv_episode_results":[]}`)
+	case e.film(r.URL.Path) > 0:
+		n := e.film(r.URL.Path)
+		fmt.Fprintf(w, `{"id":%d,"title":"Film %d","release_date":"2000-01-01","status":"Released"}`, 700000+n, n)
 	default:
 		w.WriteHeader(http.StatusNotFound)
 		fmt.Fprint(w, `{"status_code":34,"status_message":"not found"}`)
 	}
+}
+
+// film is the number of the film a path asks for, 0 for none that it has.
+func (e *emptyTMDB) film(path string) int {
+	id, _ := strconv.Atoi(strings.TrimPrefix(path, "/movie/"))
+	if n := id - 700000; n <= e.films {
+		return max(n, 0)
+	}
+	return 0
 }
 
 // newLongListFixture knows films 1 to known, so matching them needs no lookup.
