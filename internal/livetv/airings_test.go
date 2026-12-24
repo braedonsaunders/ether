@@ -790,7 +790,13 @@ func TestDueRefreshWaitsForTheCopy(t *testing.T) {
 	}
 	now := time.Now().UTC().Truncate(time.Hour)
 	var later atomic.Int64
-	s := testService(t, Options{DB: db, Now: func() time.Time { return now.Add(time.Duration(later.Load())) }})
+	var s *Service
+	start := func(at time.Duration) { // a service that starts so long after now
+		t.Helper()
+		later.Store(int64(at))
+		s = testService(t, Options{DB: db, Now: func() time.Time { return now.Add(time.Duration(later.Load())) }})
+	}
+	start(0)
 	m3u, xml := bigGuide(now, 3, 3*48, func(int, int) string { return "TV-G" }) // three days
 	if _, err := s.ImportSource(t.Context(), Source{ID: "big", Name: "big", Playlist: m3u, Guide: xml}); err != nil {
 		t.Fatal(err)
@@ -829,7 +835,7 @@ func TestDueRefreshWaitsForTheCopy(t *testing.T) {
 	if waits() {
 		t.Error("a refresh waits for a copy that has stood for a day")
 	}
-	s.began = now.Add(guideCopyWait) // started again
+	start(guideCopyWait) // again
 	if !waits() {
 		t.Error("a refresh runs beside the copy after another start")
 	}
@@ -839,13 +845,13 @@ func TestDueRefreshWaitsForTheCopy(t *testing.T) {
 		left, started time.Duration
 		waits         bool
 	}{{3 * time.Hour, time.Minute, true}, {time.Hour, time.Minute, false}, {3 * time.Hour, 31 * time.Minute, false}, {25 * time.Hour, 31 * time.Minute, true}} {
+		start(72*time.Hour - tc.left - tc.started)
 		later.Store(int64(72*time.Hour - tc.left))
-		s.began = s.o.Now().Add(-tc.started)
 		if waits() != tc.waits {
 			t.Errorf("%v after the start with %v of guide left: waits %t", tc.started, tc.left, !tc.waits)
 		}
 	}
-	s.began = now
+	start(0)
 	later.Store(int64(2 * time.Hour))
 	if err := store.Migrate(context.Background(), db); err != nil {
 		t.Fatal(err)
