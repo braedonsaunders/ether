@@ -352,6 +352,7 @@
 {"name":"keep_losses_hold","table":"keep_losses","def":"ON keep_losses(hold_id) WHERE ended IS NULL"},
 {"name":"keep_losses_keep","table":"keep_losses","def":"ON keep_losses(keep_id,at)"},
 {"name":"keep_losses_open","table":"keep_losses","unique":true,"def":"ON keep_losses(keep_id) WHERE ended IS NULL"},
+{"name":"keep_members_airs","table":"keep_members","def":"ON keep_members(airs_at,show_id) WHERE dated=1"},
 {"name":"keep_members_id","table":"keep_members","def":"ON keep_members(show_id,external_id)"},
 {"name":"keep_reasons_listed","table":"keep_reasons","def":"ON keep_reasons(keep_id) WHERE reason\u003c\u003e'monitor'"},
 {"name":"keep_reasons_show","table":"keep_reasons","def":"ON keep_reasons(source,keep_id) WHERE reason='monitor'"},
