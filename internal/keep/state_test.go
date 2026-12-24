@@ -59,7 +59,7 @@ var pinNames = [...]string{"none", "held", "unavailable"}
 func views() []view {
 	var out []view
 	for _, bound := range []bool{false, true} {
-		for h := heldNone; h <= heldUncovered; h++ {
+		for h := heldNone; h <= heldFailed; h++ {
 			for _, job := range jobOutcomes {
 				for pin := PinNone; pin <= PinUnavailable; pin++ {
 					for _, payload := range []bool{false, true} {
@@ -141,7 +141,7 @@ func TestStateSweepInvariants(t *testing.T) {
 	}
 }
 
-var routeStatuses = []RouteStatus{RoutePresent, RouteCached, RoutePending, RouteGone}
+var routeStatuses = []RouteStatus{RoutePresent, RouteCached, RoutePending, RouteFailed, RouteGone}
 
 func fileRoutes() []FileRoute {
 	var routes []FileRoute

@@ -1,0 +1,274 @@
+package keep
+
+import (
+	"cmp"
+	"context"
+	"database/sql"
+	"errors"
+	"slices"
+	"time"
+
+	"github.com/braedonsaunders/ether/internal/store"
+)
+
+// A season's job (JobSeason) gets one release for the missing episodes of a
+// season that a show keeps. It belongs to one of them, whose file it binds; the
+// others are bound to the same torrent afterwards (BindHeld). It carries the
+// exact release in its resume_release, as a picked job does (Pick), but has no
+// privilege of a pick: the matcher ranks the release by every rule of the show's
+// profile and searches for nothing. It sends its release once, and every end of
+// that is an end of the job. Without an open add it waits a day at the most
+// (SeasonJobWait), with one until that is settled. How it ended says what the season
+// may do next (Job.SeasonEnd).
+//
+// Its kind says so, not its reason: the runner writes the reason anew.
+
+// SeasonJobWait is how long after it was made a season's job may still be waiting
+// for something without an add open.
+const SeasonJobWait = 24 * time.Hour
+
+// SeasonEnd is what the end of a season's job is about.
+type SeasonEnd string
+
+const (
+	EndNothing SeasonEnd = ""        // of no release and no account: cancelled, taken over, its title not out or gone
+	EndRelease SeasonEnd = "release" // it is refused, dead or did not arrive: not again for the season
+	EndAccount SeasonEnd = "account" // no account took it, or one did not get it done: not again before a time
+	// EndEpisode: it is nothing for this episode, whose rules do not take it, or
+	// which has no file in it. Another one may have it. If the torrent is on an
+	// account by now, a job for that one finds it there and sends nothing.
+	EndEpisode SeasonEnd = "episode"
+)
+
+// seasonJobStep changes no table. It is the version by which a server says that
+// it knows the kind; one that does not closes such a job, which is EndNothing.
+const seasonJobStep = 39
+
+func init() { store.Register("keep", seasonJobStep, "") }
+
+// carries reports whether the job has what its kind needs.
+func (j Job) carries() bool {
+	if j.Kind != JobSeason {
+		return true
+	}
+	p, ok := ParsePick(j.ResumeRelease)
+	return ok && p.Content != ""
+}
+
+// permitted is wanted for job j. A season's job asks more, for a show gets what
+// it misses by itself only while it is set to: the show is a reason of the
+// title, is kept, has Auto, and the title has its profile. A person who keeps the
+// title too does not stand in for any of that. Of such a title wanted says
+// nothing about the show, so while a narrowing of the show is not finished,
+// whose pass takes the reason away, there is no permission.
+func (s *Store) permitted(ctx context.Context, j Job) (bool, error) {
+	if ok, err := s.wanted(ctx, j.KeepID); err != nil || !ok || j.Kind != JobSeason {
+		return ok, err
+	}
+	if ok, err := s.applied(ctx, "keep", showPassStep); err != nil || !ok {
+		return false, err
+	}
+	reasons, err := s.Reasons(ctx, j.KeepID)
+	if err != nil {
+		return false, err
+	}
+	for _, r := range reasons {
+		show := ShowOf([]Reason{r})
+		if show == 0 {
+			continue
+		}
+		sh, err := s.readShow(ctx, show)
+		if err != nil {
+			return false, err
+		}
+		if fills, err := s.filledBy(ctx, sh, []int64{j.KeepID}); err != nil || len(fills) > 0 {
+			return err == nil, err
+		}
+	}
+	return false, nil
+}
+
+// filledBy are those of keeps for which the show does something by itself, as
+// far as the show and its reason say (permitted); none if it does nothing by
+// itself at all.
+func (s *Store) filledBy(ctx context.Context, sh showRow, keeps []int64) ([]int64, error) {
+	if !sh.kept || sh.anew || !sh.policy.Auto {
+		return nil, nil
+	}
+	q := `SELECT k.id FROM keep_titles k JOIN keep_reasons r ON r.keep_id=k.id AND r.reason=? AND r.source=? WHERE k.profile=? AND k.id IN (` + marks(len(keeps)) + `)`
+	if sh.narrowed != nil {
+		q += ` AND NOT ` + listedSQL("k.id")
+	}
+	by := showReason(sh.id)
+	return s.readIDs(ctx, q, append([]any{by.Reason, by.Source, sh.profile}, anys(keeps)...)...)
+}
+
+// permittedAdd is permitted for the open add d, whose job is of the kind given,
+// "" if the caller does not know. A season's job has to be at work. Of any other
+// an add gets its files selected also when its keep has ended, or its item would
+// stay half done on the account.
+func (s *Store) permittedAdd(ctx context.Context, d Dispatch, kind JobKind) (bool, error) {
+	j := Job{KeepID: d.KeepID, Kind: kind}
+	if err := s.each(ctx, `SELECT kind,status FROM keep_jobs WHERE id=?`, func(rows *sql.Rows) error { return rows.Scan(&j.Kind, &j.Status) }, d.JobID); err != nil {
+		return false, err
+	}
+	if j.Kind == JobSeason && !j.active() {
+		return false, nil
+	}
+	return s.permitted(ctx, j)
+}
+
+// startSeasonJob makes the season's job that gets p for the vacancy v of show, in
+// the transaction of a leader who writes it down with the season. ErrStale: v is
+// not as it was read any more, or the show does nothing for it by itself. The
+// show is locked first, as for a page (bindPage), so no edit and no stop of it
+// comes in between. The job is due now, and so comes after those that people
+// started.
+func (s *Store) startSeasonJob(ctx context.Context, tx *sql.Tx, show int64, v Vacancy, p Pick) (Job, error) {
+	p.Sent, p.End, p.EndUntil = false, "", 0
+	sh, err := s.lockShow(ctx, `id=?`, show)
+	if errors.Is(err, ErrNotFound) {
+		return Job{}, ErrStale
+	} else if err != nil {
+		return Job{}, err
+	}
+	if _, err := lockKeep(ctx, tx, v.KeepID); errors.Is(err, ErrNotFound) {
+		return Job{}, ErrStale
+	} else if err != nil {
+		return Job{}, err
+	}
+	vacant, err := s.Vacancies(ctx, []int64{v.KeepID})
+	if err != nil {
+		return Job{}, err
+	}
+	if now, ok := vacant[v.KeepID]; !ok || now != v {
+		return Job{}, ErrStale
+	}
+	if its, err := s.filledBy(ctx, sh, []int64{v.KeepID}); err != nil || len(its) == 0 {
+		return Job{}, cmp.Or(err, ErrStale)
+	}
+	at, err := s.DatabaseTime(ctx)
+	if err != nil {
+		return Job{}, err
+	}
+	j := Job{KeepID: v.KeepID, Kind: JobSeason, ResumeRelease: p.Encode(), RetryAt: at}
+	if ok, err := s.permitted(ctx, j); err != nil || !ok {
+		return Job{}, cmp.Or(err, ErrStale)
+	}
+	return s.addJob(ctx, j)
+}
+
+// takeOver makes the active season's job j an ordinary one of a person's batch,
+// in the transaction of the press. It stays the same job, so that an open add of
+// it is followed and bound as before, and its history still says what became of
+// the release. Without an open add it starts now. With one it waits for the
+// reading of that, also when a step of it is just sending: the step loses the
+// job, as after a restart, and what it sent is found again by its add.
+func (s *Store) takeOver(ctx context.Context, tx *sql.Tx, j Job, batch string) error {
+	open, err := s.TitleDispatches(ctx, j.KeepID, j.TitleKey)
+	if err != nil {
+		return err
+	}
+	at, err := s.DatabaseTime(ctx)
+	if err != nil {
+		return err
+	}
+	set := `kind=?,batch=?,resume_release='',keep_revision=(SELECT revision FROM keep_titles WHERE id=keep_jobs.keep_id),` + releaseBinding
+	args := []any{JobAdd, batch}
+	i := slices.IndexFunc(open, func(d Dispatch) bool { return d.JobID == j.ID })
+	const anew = `reason='',park='',selection_stop='',wait_provider_id='',wait_account_fp='',flag_at=NULL,retry_at=0,adopting_hash='',owner_node='',lease_until=0,`
+	switch {
+	case i < 0:
+		set += anew + `status='queued',outcome='',due_at=0,wait_until=0,waiting_since=0,`
+	case j.Status != JobParked:
+		read := max(ms(open[i].ReadAt), ms(at))
+		set += anew + `status='waiting',outcome='downloading',due_at=?,wait_until=?,waiting_since=?,`
+		args = append(args, read, read, ms(at))
+	}
+	if err := changed(tx.ExecContext(ctx, `UPDATE keep_jobs SET `+set+`revision=revision+1,updated_at=? WHERE id=? AND revision=?`, append(args, ms(at), j.ID, j.Revision)...)); err != nil {
+		return err
+	}
+	if err := s.pressed(ctx, tx, j.KeepID, j.TitleKey, at); err != nil {
+		return err
+	}
+	return s.refreshNeeds(ctx, oneBinding, j.KeepID, j.TitleKey)
+}
+
+// LastAttempt is what the job's history says last of the release it carries.
+func (j Job) LastAttempt() (Attempt, bool) {
+	p, _ := ParsePick(j.ResumeRelease)
+	return lastAttempt(j.Attempts, p.Release, p.Content)
+}
+
+// Sent reports whether an add of the season's job j was ever begun, whatever
+// became of it: also one of which nothing was charged.
+func (j Job) Sent() bool {
+	p, _ := ParsePick(j.ResumeRelease)
+	return j.Adds > 0 || p.Sent
+}
+
+// noteSent writes into the record of the season's job j that its add is begun,
+// in the transaction that begins it.
+func (s *Store) noteSent(ctx context.Context, j Job) error {
+	p, _ := ParsePick(j.ResumeRelease)
+	p.Sent = true
+	// The job's worker goes on with its revision: it changes no identity.
+	return changed(s.db.ExecContext(ctx, `UPDATE keep_jobs SET resume_release=? WHERE id=?`, p.Encode(), j.ID))
+}
+
+// endUnproven says of an add that did not arrive that the account's answer is no
+// proof of that (Reading.Proven).
+const endUnproven = "unproven"
+
+// EndOf is what an end with a as its last word is about, and until when that
+// counts (EndAccount). by is what ended its add, where a does not say it
+// (Settled.EndedBy).
+func EndOf(a Attempt, by string, now time.Time) (SeasonEnd, time.Time) {
+	switch a.Outcome {
+	case "refused":
+		return EndRelease, time.Time{}
+	case "not-arrived":
+		if by != endUnproven {
+			return EndRelease, time.Time{}
+		}
+	case attemptFailed:
+		switch rule, known := stopRules[by]; {
+		case a.Account != "":
+			return EndAccount, now.Add(ExcludedFor)
+		case known && rule != StopRepeats && rule != StopEnds:
+			return EndAccount, now.Add(HeldFor) // this server or its login, not the release
+		}
+		return EndRelease, time.Time{}
+	case attemptStalled:
+		return EndAccount, now.Add(ExcludedFor)
+	case attemptHeld:
+		return EndAccount, fromMS(max(a.Until, ms(now)))
+	case AttemptUnfit, AttemptNoFile, WrongFile:
+		return EndEpisode, time.Time{}
+	}
+	// A full account, none at all, a login that was refused, a request that
+	// perhaps never left, or nothing that says more.
+	return EndAccount, now.Add(HeldFor)
+}
+
+// EndSeason ends the season's job j with an outcome that warns nobody, on an
+// older server neither.
+func (j *Job) EndSeason(what SeasonEnd, until time.Time) {
+	p, _ := ParsePick(j.ResumeRelease)
+	p.End, p.EndUntil = what, ms(until)
+	j.ResumeRelease = p.Encode()
+	j.Status, j.Outcome, j.Reason, j.Park, j.SelectionStop = JobFailed, JobNoRelease, "", "", ""
+	j.RetryAt, j.WaitUntil, j.WaitingSince = time.Time{}, time.Time{}, time.Time{}
+	j.WaitProviderID, j.WaitAccountFP, j.FlagAt = "", "", time.Time{}
+}
+
+// SeasonEnd is what the end of a season's job is about, and with EndAccount until
+// when. A job that is at work, is bound, was cancelled or was closed by a server
+// that does not know the kind has none, and neither has one a person took over.
+func (j Job) SeasonEnd() (SeasonEnd, time.Time) {
+	p, ok := ParsePick(j.ResumeRelease)
+	if !ok || j.Kind != JobSeason || j.Status != JobFailed || j.Reason == ReasonInvalidJob {
+		return EndNothing, time.Time{}
+	}
+	return p.End, fromMS(p.EndUntil)
+}

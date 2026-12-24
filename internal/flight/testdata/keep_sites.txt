@@ -42,6 +42,7 @@ debrid.connWatch.ready outside No media streaming, acquisition or add claims dur
 debrid.gateWaiter.ready outside No media streaming, acquisition or add claims during matching.
 debrid.hashOwner.done outside No media streaming, acquisition or add claims during matching.
 debrid.hostBackoffState.recovered outside Requests to a debrid media host wait out its backoff, with ctx cancellation, or leave when another one succeeds; matching never streams media.
+debrid.keepPermit.c lane Only Keep's own readers of an account wait for one another, each leaving on its own context; Play never takes the permit.
 debrid.limiter.wake quota Spare provider capacity and upstream throttles.
 debrid.listFlight.done outside Inventory reads list directly without shared Find.
 debrid.providerMediaBudget.changed outside Inventory reads do not open media streams or wait for media connections.
@@ -120,6 +121,7 @@ livetv.virtualGuideFlight.done outside No live stream, guide or VOD work in torr
 mediux.Client.reading outside Keep searches do not fetch MediUX artwork or look up shows on MediUX.
 newznab.Client.identityDone quota Account identity usage writer lifecycle.
 newznab.fetchLog.idle outside The NZB download record is written after the grab, outside Keep search.
+newznab.hostGate.few lane Only a Keep search waits, for a Keep search with few requests at the same source, and leaves on its own context; Play never does.
 newznab.nzbFlight.done outside NZB grabs are outside Keep search.
 newznab.paceWaiter.ready quota Required site spacing and rate limits.
 newznab.rejectedKeeper.idle outside Unplayable NZB retention is written after the grab, outside Keep search.

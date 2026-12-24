@@ -24,7 +24,7 @@ import (
 // call the same operation.
 //
 // Invariants, stated apart from the code:
-//   - one open dispatch per account and content (the unique key; B2a);
+//   - one open dispatch per account and content (the unique key);
 //   - a dispatch charges its job at most once;
 //   - while a dispatch is open, no reading earlier than its read_at, and no
 //     reading earlier than 60 s after the send, concludes absence;
@@ -73,6 +73,14 @@ var leader = Settler{Node: "a"}
 
 func strongClaim(d Dispatch, item string) Claim {
 	return Claim{State: ClaimAcked, Origin: ClaimOriginCreated, Proof: ClaimProofStrong, KeepLane: true, ClaimID: d.ClaimID, InstallID: d.InstallID, ItemID: item}
+}
+
+// ownClaim links item to d without proof that the add created it: it is
+// followed and bound, never selected on.
+func ownClaim(d Dispatch, item string) Claim {
+	c := strongClaim(d, item)
+	c.Proof = ClaimProofPartial
+	return c
 }
 
 func complete(at time.Time, item ItemState, id string) Reading {
@@ -233,7 +241,7 @@ func TestSettleCrashAtEveryWrite(t *testing.T) {
 			j := must(s.AddJob(ctx, Job{KeepID: k.ID, Kind: JobAdd, Status: JobRunning, OwnerNode: "a", LeaseUntil: clock.db.Add(90 * time.Second)}))
 			d := must(s.BeginDispatch(ctx, dispatchFor(j, fmt.Sprintf("acct-%d", n), hashA)))
 			return inline(j), Settlement{DispatchID: d.ID, Receipt: Receipt{Outcome: ReceiptReady, ItemID: "T1", ClaimID: d.ClaimID, Origin: ClaimOriginCreated, Proof: ClaimProofStrong}, Publication: pubFor(d, "T1")}
-		}, []string{"keep_titles UPDATE", "keep_dispatches UPDATE", "keep_holds INSERT", "keep_holds UPDATE", "keep_routes INSERT", "keep_bindings UPDATE", "keep_holds DELETE", "keep_dispatches DELETE", "keep_jobs UPDATE"}},
+		}, []string{"keep_titles UPDATE", "keep_dispatches UPDATE", "keep_holds INSERT", "keep_holds UPDATE", "keep_routes INSERT", "keep_bindings UPDATE", "keep_routes UPDATE", "keep_holds DELETE", "keep_dispatches DELETE", "keep_jobs UPDATE"}},
 		{"follow with charge", func() (Settler, Settlement) {
 			j, d := openAdd(t, s, clock, n)
 			return inline(j), Settlement{DispatchID: d.ID, Receipt: Receipt{Outcome: ReceiptPending, ItemID: "T1"}}
@@ -367,7 +375,7 @@ func TestSettleByReconciliation(t *testing.T) {
 	s, db, clock := newTestStore(t)
 	ctx := t.Context()
 	usable := func(d Dispatch) Settlement {
-		return Settlement{DispatchID: d.ID, Reading: complete(testEpoch.Add(time.Minute), ItemUsable, "T1")}
+		return Settlement{DispatchID: d.ID, Reading: complete(testEpoch.Add(time.Minute), ItemUsable, "T1"), Claim: ownClaim(d, "T1")}
 	}
 	t.Run("job gone", func(t *testing.T) {
 		clock.db = testEpoch
@@ -474,22 +482,22 @@ func TestSettleChargesOnceAcrossRounds(t *testing.T) {
 	}
 }
 
-// An item of the content with no link to the add, seen after an uncertain
-// send, is followed: the row stays open and pending with the item
+// The add's own item with no proof that the add created it, seen after an
+// uncertain send, is followed: the row stays open and pending with the item
 // recorded, charged once. The next reading of the same item awaiting its
 // file selection is still followed read-only, never resumed or marked
 // created, and a later complete reading without it closes the row with no
 // second charge.
-func TestSettleFollowsUnlinkedItem(t *testing.T) {
+func TestSettleFollowsUnprovenItem(t *testing.T) {
 	s, db, clock := newTestStore(t)
 	ctx := t.Context()
 	j, d := openAdd(t, s, clock, 402)
 	clock.db = testEpoch.Add(61 * time.Second)
 	j = renew(t, s, clock, j)
-	in := Settlement{DispatchID: d.ID, Receipt: Receipt{Outcome: ReceiptUncertain}, Reading: complete(clock.db, ItemTransfer, "T1")}
+	in := Settlement{DispatchID: d.ID, Receipt: Receipt{Outcome: ReceiptUncertain}, Reading: complete(clock.db, ItemTransfer, "T1"), Claim: ownClaim(d, "T1")}
 	first := must(s.SettleDispatch(ctx, inline(j), in, park))
 	row, open := openRow(t, db, d.ID)
-	if dec := first.Decision; dec.Action != DispatchFollow || dec.Ours || dec.Created || !first.Charged {
+	if dec := first.Decision; dec.Action != DispatchFollow || !dec.Ours || dec.Created || !first.Charged {
 		t.Fatalf("first reading: %+v", first)
 	}
 	if !open || row.State != DispatchPending || row.ItemID != "T1" || row.SelectCount != 0 || !row.Charged || must(s.Job(ctx, j.ID)).Adds != 1 {
@@ -625,14 +633,14 @@ func TestSettleReadTimes(t *testing.T) {
 		}
 	}
 	usable := func(d Dispatch) Settlement {
-		return Settlement{DispatchID: d.ID, Reading: complete(clock.db, ItemUsable, "T1"), SentBy: testEpoch.Add(20 * sec), Publication: pubFor(d, "T1")}
+		return Settlement{DispatchID: d.ID, Reading: complete(clock.db, ItemUsable, "T1"), Claim: ownClaim(d, "T1"), SentBy: testEpoch.Add(20 * sec), Publication: pubFor(d, "T1")}
 	}
 	if out, _ := settle(61*sec, usable, 90*sec); out.Decision.Action != DispatchBind || !out.Bound {
 		t.Errorf("positive evidence delayed: %+v", out)
 	}
 	// A usable item with no verified publication waits one download recheck.
 	noPub := func(d Dispatch) Settlement {
-		return Settlement{DispatchID: d.ID, Reading: complete(clock.db, ItemUsable, "T1")}
+		return Settlement{DispatchID: d.ID, Reading: complete(clock.db, ItemUsable, "T1"), Claim: ownClaim(d, "T1")}
 	}
 	if out, row := settle(61*sec, noPub, 0); out.Decision.Action != DispatchWait || !row.ReadAt.Equal(testEpoch.Add(61*sec+DownloadRecheck)) {
 		t.Errorf("no publication: %+v, read at +%v", out, row.ReadAt.Sub(testEpoch))
@@ -698,8 +706,16 @@ func TestSettleOrigin(t *testing.T) {
 // The attempt entry says what happened to the send, and Release (nothing
 // was sent) and a wait record none.
 func TestSettleAttempts(t *testing.T) {
-	s, _, clock := newTestStore(t)
+	s, db, clock := newTestStore(t)
 	ctx := t.Context()
+	// late is the first reading after the send window; every row settles
+	// then (a reading's start never follows the settlement).
+	late := testEpoch.Add(DispatchSendBound + DispatchSendWindow + DispatchReadAfter)
+	proven := func(at time.Time) Reading {
+		r := complete(at, ItemAbsent, "")
+		r.Proven = true
+		return r
+	}
 	for i, tc := range []struct {
 		name string
 		in   func(Dispatch) Settlement
@@ -718,20 +734,49 @@ func TestSettleAttempts(t *testing.T) {
 		{"arrived", func(d Dispatch) Settlement {
 			return Settlement{Receipt: Receipt{Outcome: ReceiptReady, ItemID: "T1"}, Publication: pubFor(d, "T1")}
 		}, "arrived"},
-		{"never arrived", func(d Dispatch) Settlement {
-			return Settlement{Reading: complete(testEpoch.Add(time.Minute), ItemAbsent, "")}
+		// Nothing ever showed the add on the account, and a listing with
+		// the provider's authority missed it after the send window: an
+		// unconfirmed miss. Inside the window it waits; a listing without
+		// that authority closes it as before.
+		{"never arrived, never seen, proven after the send window", func(d Dispatch) Settlement {
+			return Settlement{Reading: proven(late)}
+		}, "unconfirmed-miss"},
+		{"never arrived, not shown by readings in part, then proven", func(d Dispatch) Settlement {
+			_ = must(db.ExecContext(ctx, `UPDATE keep_dispatches SET state=? WHERE dispatch_id=?`, DispatchUnlisted, d.ID))
+			return Settlement{Reading: proven(late)}
+		}, "unconfirmed-miss"},
+		{"never arrived, never seen, proven inside the send window: waits", func(d Dispatch) Settlement {
+			return Settlement{Reading: proven(testEpoch.Add(time.Minute))}
+		}, ""},
+		{"never arrived, never seen, the listing cannot prove absence", func(d Dispatch) Settlement {
+			return Settlement{Reading: complete(late, ItemAbsent, "")}
+		}, "not-arrived"},
+		// Its answered claim named an item: it was seen, then missed.
+		{"never arrived, its claim named an item", func(d Dispatch) Settlement {
+			return Settlement{Reading: proven(late), Claim: strongClaim(d, "T1")}
+		}, "not-arrived"},
+		// Its claim records a refusal: the provider answered, so the add
+		// counts as seen and the release is spent.
+		{"never arrived, its claim recorded as refused", func(d Dispatch) Settlement {
+			c := strongClaim(d, "")
+			c.State = ClaimRefused
+			return Settlement{Reading: proven(late), Claim: c}
 		}, "not-arrived"},
 	} {
 		clock.db = testEpoch
 		j, d := openAdd(t, s, clock, int64(700+i))
 		in := tc.in(d)
 		in.DispatchID = d.ID
-		clock.db = testEpoch.Add(time.Minute)
+		clock.db = late
 		j = renew(t, s, clock, j)
 		must(s.SettleDispatch(ctx, inline(j), in, park))
 		got := must(s.Job(ctx, j.ID)).Attempts
+		want := Attempt{ReleaseID: d.ReleaseID, Outcome: tc.want, Content: d.ContentKey}
+		if tc.name == "failed on the account" {
+			want.Account = d.AccountFP // the release stays open on every other one
+		}
 		switch {
-		case tc.want == "" && len(got) != 0, tc.want != "" && (len(got) != 1 || got[0] != Attempt{ReleaseID: d.ReleaseID, Outcome: tc.want}):
+		case tc.want == "" && len(got) != 0, tc.want != "" && (len(got) != 1 || got[0] != want):
 			t.Errorf("%s: %+v", tc.name, got)
 		}
 	}
@@ -1093,7 +1138,7 @@ func TestSettleDeadlineFloors(t *testing.T) {
 					clock.db = at
 					j = renew(t, s, clock, j)
 					in := ev.in
-					in.DispatchID = d.ID
+					in.DispatchID, in.Claim = d.ID, ownClaim(d, "T1")
 					want := max(ms(ev.own), ms(old.ReadAt))
 					if retry > 0 {
 						in.RetryAt = testEpoch.Add(retry)
@@ -1148,7 +1193,8 @@ func TestSettleItemIdentity(t *testing.T) {
 		clock.db = at
 		j = renew(t, s, clock, j)
 		before := snapshot(t, db)
-		in.DispatchID = d.ID
+		in.DispatchID, in.Claim = d.ID, ownClaim(d, in.Reading.ItemID)
+		in.Claim.QueueID = in.Reading.QueueID
 		_, err := s.SettleDispatch(ctx, inline(j), in, park)
 		agreed, count := distinct(ids...)
 		got, open := openRow(t, db, d.ID)

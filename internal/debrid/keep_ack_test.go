@@ -1,6 +1,7 @@
 package debrid
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"errors"
@@ -10,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -26,6 +28,7 @@ var lifecycleKinds = []string{"realdebrid", "alldebrid", "torbox", "debridlink",
 type lifecycleAccount struct {
 	t             *testing.T
 	kind          string
+	key           string // the account's API key; testKey when ""
 	url           string
 	clock         *testClock
 	state         atomic.Value
@@ -34,6 +37,7 @@ type lifecycleAccount struct {
 	adds, removes atomic.Int32
 	requests      atomic.Int32           // every provider request
 	downloading   atomic.Int32           // AllDebrid: other magnets the listing shows downloading
+	magnets       sync.Map               // AllDebrid: the answer (lookupAnswer) to "list", "item" or "files" instead of the usual one; any kind: the answer to a path
 	hash          atomic.Value           // the release's info hash; testHash when unset
 	hold          atomic.Pointer[func()] // when set, runs at the start of every provider request (and a plugin's Find and Acquire)
 	unsupported   atomic.Bool            // the plugin's Find answers ErrUnsupported
@@ -46,6 +50,9 @@ type lifecycleAccount struct {
 	// itemHash, when set, is the hash a read of item 77 by its id reports
 	// ("-" for none).
 	itemHash atomic.Value // string
+	// sent is what the last add carried: "magnet " and the magnet, or
+	// "torrent " and the uploaded file's bytes.
+	sent atomic.Value // string
 }
 
 func (f *lifecycleAccount) held() {
@@ -85,7 +92,7 @@ func (f *lifecycleAccount) serviceAs(db *sql.DB, node clusterbus.Node, ids ...st
 	opts.ReadyPolls = 1
 	cfg := config.Debrid{RemoveUncached: f.state.Load() == "cleanup"}
 	for _, id := range ids {
-		key, on := testKey, true
+		key, on := cmp.Or(f.key, testKey), true
 		if strings.HasPrefix(id, "elsewhere") {
 			key = testKey + "-elsewhere"
 		}
@@ -117,6 +124,15 @@ func (f *lifecycleAccount) run(ctx context.Context, s *Service) error {
 	return err
 }
 
+// noSuchItem is each provider's own answer for an item it does not hold.
+// Offcloud's is not in its documentation.
+var noSuchItem = map[string]lookupAnswer{
+	"realdebrid": {404, `{"error":"unknown_ressource","error_code":7}`},
+	"alldebrid":  {200, `{"status":"error","error":{"code":"MAGNET_INVALID_ID","message":"This magnet ID does not exists or is invalid"}}`},
+	"torbox":     {404, `{"success":false,"error":"ITEM_NOT_FOUND","detail":"Item not found.","data":null}`},
+	"offcloud":   {404, `{"error":"Transfer not found"}`},
+}
+
 func (f *lifecycleAccount) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	f.held()
 	f.requests.Add(1)
@@ -128,6 +144,7 @@ func (f *lifecycleAccount) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	class := endpointClass(apiRequest{method: r.Method, path: path, query: q})
 	if class == "add" || path == "/v1/streams" {
 		f.adds.Add(1)
+		f.sent.Store(sentSource(r))
 		switch state {
 		case "reject":
 			w.WriteHeader(401)
@@ -222,21 +239,30 @@ func (f *lifecycleAccount) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "unknown", http.StatusBadGateway)
 		return
 	}
+	if a, ok := f.magnets.Load(path); ok && (path != tbListPath || q.Get("id") != "") {
+		w.WriteHeader(a.(lookupAnswer).status)
+		send("%s", a.(lookupAnswer).body)
+		return
+	}
 	switch path {
 	case "/torrents/addMagnet", "/torrents/addTorrent":
 		w.WriteHeader(201)
 		send(`{"id":"77"}`)
 	case "/torrents":
 		if f.listed.Load() {
+			w.Header().Set("X-Total-Count", "1")
 			send(`[{"id":"77","hash":"%s","status":"downloaded"}]`, f.cur())
 		} else {
+			w.Header().Set("X-Total-Count", "0")
 			send("[]")
 		}
 	case "/torrents/info/88": // a remembered torrent that is gone from the account
-		http.NotFound(w, r)
+		w.WriteHeader(404)
+		send("%s", noSuchItem["realdebrid"].body)
 	case "/torrents/info/77":
 		if state == "invisible" {
-			http.NotFound(w, r)
+			w.WriteHeader(404)
+			send("%s", noSuchItem["realdebrid"].body)
 			return
 		}
 		status := "downloading"
@@ -262,6 +288,11 @@ func (f *lifecycleAccount) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		} else if state == "terminal" {
 			code = 11
 		}
+		if a, ok := f.magnets.Load(map[bool]string{true: "list", false: "item"}[q.Get("id") == ""]); ok {
+			w.WriteHeader(a.(lookupAnswer).status)
+			send("%s", a.(lookupAnswer).body)
+			return
+		}
 		if q.Get("id") == "" && f.downloading.Load() > 0 {
 			var ms []string
 			for i := range f.downloading.Load() {
@@ -270,12 +301,21 @@ func (f *lifecycleAccount) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			send(`{"status":"success","data":{"magnets":[%s]}}`, strings.Join(ms, ","))
 			return
 		}
+		if state == "invisible" && q.Get("id") != "" {
+			send("%s", noSuchItem["alldebrid"].body)
+			return
+		}
 		if q.Get("id") == "" && !f.listed.Load() || state == "invisible" {
 			send(`{"status":"success","data":{"magnets":[]}}`)
 			return
 		}
 		send(`{"status":"success","data":{"magnets":[{"id":77,"hash":"%s","statusCode":%d}]}}`, h, code)
 	case "/v4/magnet/files":
+		if a, ok := f.magnets.Load("files"); ok {
+			w.WriteHeader(a.(lookupAnswer).status)
+			send("%s", a.(lookupAnswer).body)
+			return
+		}
 		send(`{"status":"success","data":{"magnets":[{"id":"77","files":[{"n":"Film.mkv","s":2000000000,"l":"https://alldebrid.com/f/film"}]}]}}`)
 	case "/v4/link/unlock":
 		if state == "blockfile" {
@@ -296,12 +336,15 @@ func (f *lifecycleAccount) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if state == "invisible" {
-			tbOK(w, "[]")
+			w.WriteHeader(404)
+			send("%s", noSuchItem["torbox"].body)
 			return
 		}
 		status := "downloading"
-		if state == "terminal" {
-			status = "removed"
+		if ready {
+			status = "completed"
+		} else if state == "terminal" {
+			status = "failed"
 		}
 		tbOK(w, fmt.Sprintf(`{"id":77,"hash":"%s","created_at":"%s","download_state":"%s","download_present":%t,"files":[{"id":1,"name":"Film.mkv","size":2000000000}]}`, h, f.clock.now().UTC().Format(time.RFC3339), status, ready))
 	case "/torrents/checkcached":
@@ -334,7 +377,8 @@ func (f *lifecycleAccount) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			status = "error"
 		}
 		if state == "invisible" {
-			send("{}")
+			w.WriteHeader(404)
+			send("%s", noSuchItem["offcloud"].body)
 			return
 		}
 		send(`{"status":"%s"}`, status)
@@ -418,6 +462,8 @@ type lifecyclePlugin struct {
 	entered chan string
 	gate    chan struct{}
 }
+
+func (p *lifecyclePlugin) Kind() string { return "plugin:fixture" }
 
 func (p *lifecyclePlugin) CheckCached(_ context.Context, hashes []string) (map[string]bool, error) {
 	if !p.f.cached.Load() {
@@ -534,4 +580,36 @@ func TestPlayAdapterLifecycle(t *testing.T) {
 			})
 		}
 	}
+}
+
+// sentSource is the content an add request carries: its magnet field, or
+// the torrent file it uploads (a form file or the whole body).
+func sentSource(r *http.Request) string {
+	if strings.HasPrefix(r.Header.Get("Content-Type"), "multipart/") {
+		if err := r.ParseMultipartForm(1 << 20); err == nil {
+			for _, fh := range r.MultipartForm.File {
+				if file, err := fh[0].Open(); err == nil {
+					data, _ := io.ReadAll(file)
+					return "torrent " + string(data)
+				}
+			}
+			for _, k := range []string{"magnet", "magnets[]", "src", "url"} {
+				if v := r.MultipartForm.Value[k]; len(v) > 0 {
+					return "magnet " + v[0]
+				}
+			}
+		}
+		return ""
+	}
+	if r.Method == http.MethodPut {
+		data, _ := io.ReadAll(r.Body)
+		return "torrent " + string(data)
+	}
+	_ = r.ParseForm()
+	for _, k := range []string{"magnet", "magnets[]", "src", "url"} {
+		if v := r.PostForm.Get(k); v != "" {
+			return "magnet " + v
+		}
+	}
+	return ""
 }

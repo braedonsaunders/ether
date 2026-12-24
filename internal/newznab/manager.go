@@ -556,6 +556,11 @@ func (m *Manager) SearchWith(ctx context.Context, req core.SearchRequest, arrive
 		wg.Add(1)
 		go func(i int, cl *Client, id, name string) {
 			defer wg.Done()
+			ctx, part := ctx, func(error) {}
+			if keepFlight(ctx) {
+				ctx, part = withSourcePart(ctx)
+			}
+			defer func() { part(slots[i].err) }()
 			select {
 			case sem <- struct{}{}:
 				defer func() { <-sem }()
