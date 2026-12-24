@@ -1,9 +1,13 @@
 package resolver
 
 import (
+	"bytes"
+	"encoding/base32"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -39,27 +43,37 @@ func TestStoredChoices(t *testing.T) {
 			remembered = append(remembered, rel)
 		}
 	}
-	if err := s.StoredChoices(t.Context(), nil, each); err != nil || len(pinned) != 2 || pinned[0].InfoHash != "strict" || pinned[1].InfoHash != "preferred" || len(remembered) != 1 || remembered[0].InfoHash != "mine" {
+	if err := s.StoredChoices(t.Context(), "", each); err != nil || len(pinned) != 2 || pinned[0].InfoHash != "strict" || pinned[1].InfoHash != "preferred" || len(remembered) != 1 || remembered[0].InfoHash != "mine" {
 		t.Fatal(pinned, remembered, err)
 	}
-	// What is told already is not read again, and all that is there is asked about.
-	put(`INSERT INTO resolver_pins(rating_key,release_id,release_json,pinned_at) VALUES(3,'new',?,1)`, stored("new"))
-	put(`UPDATE resolver_pins SET release_json='{' WHERE rating_key=2`)
+	// For one torrent every pin is read, and of the versions those that name it, however
+	// it is spelled. What names it is read as it is now, also under an old ID.
+	raw := bytes.Repeat([]byte{0xab, 0x1c}, 10)
+	hash, coded := hex.EncodeToString(raw), base32.StdEncoding.EncodeToString(raw)
+	for i, r := range []core.Release{{InfoHash: hash}, {InfoHash: strings.ToUpper(hash)}, {MagnetURL: "magnet:?xt=urn:btih:" + coded}, {MagnetURL: "magnet:?xt=urn:btih:" + strings.ToLower(coded)}, {InfoHash: strings.Repeat("0", 40)}} {
+		r.ID, r.Name, r.Protocol = "same", fmt.Sprint(i), core.ProtocolTorrent
+		data, err := json.Marshal(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		put(`INSERT INTO resolver_viewer_choices(user_id,rating_key,release_id,release_json,chosen_at) VALUES(5,?,'same',?,1)`, i+1, string(data))
+	}
 	pinned, remembered = nil, nil
-	var asked []string
-	if err := s.StoredChoices(t.Context(), func(id string, pin bool) bool {
-		asked = append(asked, fmt.Sprint(id, " ", pin))
-		return id != "new" && id != "mine"
-	}, each); err != nil || len(pinned) != 1 || pinned[0].InfoHash != "new" || len(remembered) != 1 || remembered[0].InfoHash != "mine" {
+	if err := s.StoredChoices(t.Context(), hash, each); err != nil || len(pinned) != 2 || len(remembered) != 4 || slices.ContainsFunc(remembered, func(r core.Release) bool { return r.Name == "4" }) {
 		t.Error(pinned, remembered, err)
 	}
-	if slices.Sort(asked); !slices.Equal(asked, []string{"mine false", "new true", "preferred true", "strict true"}) {
-		t.Errorf("asked about %q", asked)
+	put(`UPDATE resolver_viewer_choices SET release_json='{' WHERE user_id=5 AND rating_key=5`)
+	if err := s.StoredChoices(t.Context(), hash, each); err != nil {
+		t.Errorf("one that cannot be read and does not name it: %v", err)
 	}
-	if err := s.StoredChoices(t.Context(), func(string, bool) bool { return false }, each); err == nil {
-		t.Error("a new pin that cannot be read is passed over")
+	put(`UPDATE resolver_viewer_choices SET release_json='{"'||? WHERE user_id=5 AND rating_key=5`, hash)
+	if err := s.StoredChoices(t.Context(), hash, each); err == nil {
+		t.Error("a version that cannot be read and may name it is passed over")
 	}
-	if err := s.StoredChoices(t.Context(), nil, each); err == nil {
-		t.Error("a pin that cannot be read is passed over")
+	put(`UPDATE resolver_pins SET release_json='{' WHERE rating_key=2`)
+	for _, hash := range []string{"", hash} {
+		if err := s.StoredChoices(t.Context(), hash, each); err == nil {
+			t.Error("a pin that cannot be read is passed over")
+		}
 	}
 }

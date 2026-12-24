@@ -116,26 +116,7 @@ func TestReleaseTorrents(t *testing.T) {
 	if err != nil || !maps.EqualFunc(got, want, slices.Equal) {
 		t.Fatalf("%v %v, want %v", got, err, want)
 	}
-	// The other way round: the vault's names, and descriptors as new as asked for.
-	r.exec(`UPDATE debrid_payloads SET updated_at=100 WHERE release_key='a name|s1e1'`)
-	for since, want := range map[int64][]string{1: {"a name", "a name|s1e1", hexID + "|s1e1"}, 100: {"a name", "a name|s1e1"}, 101: {"a name"}} {
-		var got []string
-		if err := r.TorrentReleases(t.Context(), []string{hash(1), hash(2), hash(3)}, time.Unix(since, 0), func(name, of string) {
-			if of == hash(1) || of == hash(2) || of == hash(3) {
-				got = append(got, name)
-			}
-		}); err != nil {
-			t.Fatal(err)
-		}
-		if slices.Sort(got); !slices.Equal(got, want) {
-			t.Errorf("since %d: %q, want %q", since, got, want)
-		}
-	}
 	r.exec(`UPDATE debrid_payloads SET payload='{' WHERE release_key='a name|s1e1'`)
-	broken := map[string]string{}
-	if err := r.TorrentReleases(t.Context(), []string{hash(8)}, time.Unix(100, 0), func(name, of string) { broken[name] = of }); err != nil || !maps.Equal(broken, map[string]string{"a name|s1e1": hash(8)}) {
-		t.Errorf("a descriptor that cannot be read is any: %v %v", broken, err)
-	}
 	if _, err := r.ReleaseTorrents(t.Context(), []string{"a name"}); err == nil {
 		t.Error("a descriptor that cannot be read is passed over")
 	}

@@ -8,8 +8,6 @@ import (
 	"fmt"
 	"maps"
 	"slices"
-	"strings"
-	"sync"
 	"sync/atomic"
 	"time"
 
@@ -605,66 +603,39 @@ func (a *App) keepProtectedItems(ctx context.Context, items []debrid.KeepRemoval
 	return held, err
 }
 
-// cleanupSources is what one account clean-up asks this server before an item goes.
+// cleanupSources is what an account clean-up asks this server before an item goes. Every
+// question is answered from what is stored at that moment.
 func (a *App) cleanupSources() debrid.CleanupSources {
-	known := &chosenReleases{at: time.Now(), stored: map[string]string{}, vague: map[string]bool{}, cached: map[string][]string{}}
-	return debrid.CleanupSources{DatabaseTime: a.keepRunner.Store.DatabaseTime, Kept: a.keepNames, Held: a.keepProtectedItems,
-		Choices: func(ctx context.Context, hashes []string) (pins, choices []core.Release, err error) {
-			return a.cleanupChoices(ctx, hashes, known)
-		}}
-}
-
-// chosenReleases is which torrents the releases are that pins and choices name, as far as
-// one clean-up has read them. What a release is does not change: a later question of the
-// same clean-up goes through all pins and choices there are then, and reads the new ones.
-type chosenReleases struct {
-	mu     sync.Mutex
-	at     time.Time           // of the start
-	read   bool                // the first question was answered
-	stored map[string]string   // of pins and remembered versions; "" is no torrent's
-	vague  map[string]bool     // remembered versions that do not say which; a pin of one counts
-	cached map[string][]string // of the pins of the disk cache; none if it is no torrent's
+	return debrid.CleanupSources{DatabaseTime: a.keepRunner.Store.DatabaseTime, Kept: a.keepNames, Choices: a.cleanupChoices, Held: a.keepProtectedItems}
 }
 
 // cleanupChoices are the pins and the choices of viewers for an account clean-up
 // (debrid.CleanupSources.Choices): those of the asked torrents, each once, and every pin
 // that could be of any.
-func (a *App) cleanupChoices(ctx context.Context, hashes []string, known *chosenReleases) (pins, choices []core.Release, err error) {
-	known.mu.Lock()
-	defer known.mu.Unlock()
+func (a *App) cleanupChoices(ctx context.Context, hashes []string) (pins, choices []core.Release, err error) {
 	asked := make(map[string]bool, len(hashes))
 	for _, hash := range hashes {
-		asked[hash] = hash != "" // "" is a pin that names none
+		asked[hash] = hash != ""
 	}
 	pinned, chosen := map[string]bool{}, map[string]bool{}
-	name := func(hash string, pin bool) {
-		if asked[hash] && pin {
-			pinned[hash] = true
-		} else if asked[hash] {
-			chosen[hash] = true
-		}
+	one := ""
+	if len(hashes) == 1 {
+		one = hashes[0]
 	}
-	told := func(id string, pin bool) bool {
-		hash, ok := known.stored[id]
-		name(hash, pin)
-		return ok || !pin && known.vague[id]
-	}
-	if !known.read {
-		told = nil
-	}
-	if err := a.resolver.StoredChoices(ctx, told, func(rel core.Release, pin bool) {
+	if err := a.resolver.StoredChoices(ctx, one, func(rel core.Release, pin bool) {
 		hash := cmp.Or(newznab.NormalizeInfoHash(rel.TorrentInfoHash()), newznab.InfoHashFromMagnet(rel.MagnetURL))
-		name(hash, pin)
-		if hash != "" || rel.PlaybackSourceKind() == core.PlaybackSourceUsenet || rel.GrantedLocalFile() && rel.Size > 0 {
-			known.stored[rel.ID] = hash
-		} else if pin {
+		switch {
+		case asked[hash] && pin:
+			pinned[hash] = true
+		case asked[hash]:
+			chosen[hash] = true
+		case hash != "" || !pin || rel.PlaybackSourceKind() == core.PlaybackSourceUsenet || rel.GrantedLocalFile() && rel.Size > 0:
 			// A pin that names no torrent stops the clean-up, unless it is of
 			// Usenet (debrid.ErrCleanupUnknownPin). A file of this server is on no
 			// account. What a viewer remembers is a preference that gives way by
 			// itself, and stops nothing.
+		default:
 			pins = append(pins, rel)
-		} else {
-			known.vague[rel.ID] = true
 		}
 	}); err != nil {
 		return nil, nil, err
@@ -674,41 +645,23 @@ func (a *App) cleanupChoices(ctx context.Context, hashes []string, known *chosen
 	if err != nil {
 		return nil, nil, fmt.Errorf("%w: %w", debrid.ErrCleanupPins, err)
 	}
-	owner := func(id string) bool { return slices.Contains(cached[id], "owner") }
-	var untold []string
-	for id := range cached {
-		if _, ok := known.cached[id]; !ok && owner(id) {
-			untold = append(untold, id)
-		}
-	}
-	torrents, err := a.debrid.ReleaseTorrents(ctx, untold)
+	maps.DeleteFunc(cached, func(_ string, reasons []string) bool { return !slices.Contains(reasons, "owner") })
+	torrents, err := a.debrid.ReleaseTorrents(ctx, slices.Collect(maps.Keys(cached)))
 	if err != nil {
 		return nil, nil, err
 	}
-	maps.Copy(known.cached, torrents)
 	for id := range cached {
-		of, ok := known.cached[id]
+		of, known := torrents[id]
 		for _, hash := range of {
-			if owner(id) {
-				name(hash, true)
+			if asked[hash] {
+				pinned[hash] = true
 			}
 		}
-		if !ok && owner(id) {
+		if !known {
 			title, _, _, _ := a.cache.EvictionTarget(id)
 			pins = append(pins, core.Release{Name: cmp.Or(title, id)})
 		}
 	}
-	if known.read { // a release can have been stored under one more torrent since
-		if err := a.debrid.TorrentReleases(ctx, hashes, known.at.Add(-time.Minute), func(release, hash string) {
-			id, _, _ := strings.Cut(release, "|")
-			if owner(release) || owner(id) {
-				name(hash, true)
-			}
-		}); err != nil {
-			return nil, nil, err
-		}
-	}
-	known.read = true
 	list := func(named map[string]bool) (out []core.Release) {
 		for hash := range named {
 			out = append(out, core.Release{Protocol: core.ProtocolTorrent, InfoHash: hash})

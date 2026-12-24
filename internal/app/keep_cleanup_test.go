@@ -241,6 +241,10 @@ func TestCleanupKnowsWhatKeepUses(t *testing.T) {
 			t.Errorf("%s: %q, want %q", tc.name, use.Reasons, tc.want)
 		}
 		res, err := p.RemoveConfirmed(ctx, i, true)
+		for err == nil && res.Outcome == debrid.CleanupLater { // as in late
+			time.Sleep(10 * time.Millisecond)
+			res, err = p.RemoveConfirmed(ctx, i, true)
+		}
 		if want := map[bool]debrid.CleanupOutcome{true: debrid.CleanupRemoved, false: debrid.CleanupSkipped}[tc.want == ""]; err != nil || res.Outcome != want {
 			t.Errorf("%s: %+v %v, want %s", tc.name, res, err, want)
 		}
@@ -260,12 +264,46 @@ func TestCleanupKnowsWhatKeepUses(t *testing.T) {
 			t.Fatalf("not free at first: %v", err)
 		}
 		set(hash)
-		return p.RemoveConfirmed(ctx, at, true)
+		for {
+			// The server's own requests to the account go first, and then it says "later".
+			res, err := p.RemoveConfirmed(ctx, at, true)
+			if err != nil || res.Outcome != debrid.CleanupLater {
+				return res, err
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
 	}
 	if res, err := late(func(hash string) { job("waiting", "retry", pick(hash, nil)) }); err != nil || !slices.Contains(res.Reasons, debrid.CleanupWanted) {
 		t.Errorf("picked since: %+v %v", res, err)
 	}
+	// The same names, for another torrent since: what was read of them before says nothing.
+	named := func(id, hash string) core.Release {
+		rel := torrent(hash)
+		rel.ID = id
+		return rel
+	}
+	remember := func(rel core.Release) {
+		raw, err := json.Marshal(rel)
+		must(err)
+		exec(`INSERT INTO resolver_viewer_choices(user_id,rating_key,release_id,release_json,chosen_at) VALUES(1,21,?,?,1) ON CONFLICT(user_id,rating_key) DO UPDATE SET release_json=excluded.release_json`, rel.ID, string(raw))
+	}
+	remember(named("same", ""))
+	_, err = a.resolver.Pin(ctx, core.MovieKey(20), "", named("same", strings.Repeat("e", 40)), "")
+	must(err)
+	exec(`INSERT INTO vault_aliases(indexer_id,release_id,key) VALUES('source','a|b',?)`, "bt:"+strings.Repeat("e", 40))
+	must(a.cache.Pin("a|b", "owner"))
+	if res, err := late(func(hash string) { remember(named("same", hash)) }); err != nil || !slices.Contains(res.Reasons, debrid.CleanupChosen) {
+		t.Errorf("a remembered version that names it since: %+v %v", res, err)
+	}
 	for name, set := range map[string]func(hash string){
+		"pinned again as another torrent": func(hash string) {
+			_, err := a.resolver.Pin(ctx, core.MovieKey(20), "", named("same", hash), "")
+			must(err)
+		},
+		"a pinned release with a line in its name, stored late": func(hash string) {
+			payload := debrid.Payload{Key: hash, InfoHash: hash, Size: 1, Provider: "gone", Kind: "torbox", TorrentID: "1"}.Encode()
+			exec(`INSERT INTO debrid_payloads(release_key,payload,updated_at) VALUES('a|b|s1e2',?,1)`, string(payload))
+		},
 		"pinned": func(hash string) {
 			_, err := a.resolver.Pin(ctx, core.MovieKey(8), "", torrent(hash), "")
 			must(err)
@@ -319,8 +357,8 @@ func TestCleanupKnowsWhatKeepUses(t *testing.T) {
 	if !errors.Is(err, debrid.ErrCleanupImport) || res.Outcome != debrid.CleanupNotSent || len(box.gone) != n {
 		t.Errorf("an import since: %+v %v, %d deleted", res, err, len(box.gone)-n)
 	}
-	var named *debrid.CleanupImportError
-	if _, _, _, err := a.debrid.PreviewCleanup(ctx, "box", src); !errors.Is(err, debrid.ErrCleanupImport) || !errors.As(err, &named) || !slices.Equal(named.Imports, []debrid.ImportUnderWay{{Connection: "s", Name: "Films 4K", State: "running"}}) {
+	var imports *debrid.CleanupImportError
+	if _, _, _, err := a.debrid.PreviewCleanup(ctx, "box", src); !errors.Is(err, debrid.ErrCleanupImport) || !errors.As(err, &imports) || !slices.Equal(imports.Imports, []debrid.ImportUnderWay{{Connection: "s", Name: "Films 4K", State: "running"}}) {
 		t.Errorf("during an import: %v", err)
 	}
 	exec(`UPDATE keep_imports SET step=?`, keep.ImportMissing)

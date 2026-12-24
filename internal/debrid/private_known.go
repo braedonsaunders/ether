@@ -6,7 +6,6 @@ import (
 	"errors"
 	"slices"
 	"strings"
-	"time"
 	"unicode/utf8"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -216,47 +215,6 @@ func (s *Service) ReleaseTorrents(ctx context.Context, releaseIDs []string) (map
 		}
 	}
 	return out, nil
-}
-
-// TorrentReleases is the other way round, for what is new: the names under which
-// torrents of hashes are stored, by the vault or by descriptors written since
-// then. A name is a release ID, alone or with "|" and what was played. A
-// descriptor that cannot be read is told of for every hash.
-func (s *Service) TorrentReleases(ctx context.Context, hashes []string, since time.Time, each func(name, hash string)) error {
-	if s.db == nil {
-		return nil
-	}
-	for chunk := range store.Chunks(hashes, 100) {
-		var keys []any
-		for _, hash := range chunk {
-			for _, h := range hashSpellings(hash) {
-				keys = append(keys, "bt:"+h)
-			}
-		}
-		if err := s.readStored(ctx, func(rows *sql.Rows) error {
-			var name, key string
-			err := rows.Scan(&name, &key)
-			each(name, normalizeBareHash(strings.TrimPrefix(key, "bt:")))
-			return err
-		}, `SELECT release_id,key FROM vault_aliases WHERE key IN (`+store.Placeholders(len(keys))+`)`, keys...); err != nil {
-			return err
-		}
-	}
-	return s.readStored(ctx, func(rows *sql.Rows) error {
-		var name, raw string
-		if err := rows.Scan(&name, &raw); err != nil {
-			return err
-		}
-		p, err := DecodePayload([]byte(raw))
-		if err == nil {
-			each(name, normalizeBareHash(p.InfoHash))
-			return nil
-		}
-		for _, hash := range hashes {
-			each(name, hash)
-		}
-		return nil
-	}, `SELECT release_key,payload FROM debrid_payloads WHERE updated_at>=?`, since.Unix())
 }
 
 // storedDescriptors reads what is stored for playing releases. each gets what
