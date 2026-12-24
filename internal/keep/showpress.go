@@ -156,7 +156,11 @@ func (s *Store) pressShow(ctx context.Context, r Reason, k Keep, lacking error, 
 	case err != nil:
 		return Keep{}, err
 	case goes == nil:
-		return Keep{}, ErrNotLoaded
+		// What an earlier change lets go was agreed to then: only one that takes
+		// something away itself needs the episodes.
+		if sh.policy.narrows(together(wishes)) {
+			return Keep{}, ErrNotLoaded
+		}
 	case goes.Set != "" && goes.Set != in.Set:
 		return Keep{}, goes
 	}
@@ -165,7 +169,8 @@ func (s *Store) pressShow(ctx context.Context, r Reason, k Keep, lacking error, 
 
 // lettingGo is what the next pass over a show, which is as sh, lets go of with
 // these wishes for it: also what an earlier change left to it. It goes by the
-// pass's own rule. Nil: something is taken away, and today's episodes are not known.
+// pass's own rule. Nil: something is taken away, now or by an earlier change, and
+// today's episodes are not known.
 func (s *Store) lettingGo(ctx context.Context, sh showRow, wishes map[Reason]Policy, list *core.EpisodeList) (*LetGo, error) {
 	stored, choices := map[core.RatingKey]memberRow{}, map[string]string{}
 	if err := errors.Join(s.readMembers(ctx, stored, sh.id, ``), s.readChoices(ctx, choices, sh.id, ``)); err != nil {

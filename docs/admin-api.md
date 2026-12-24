@@ -485,8 +485,9 @@ others would go by then the answer is `lets_go` again, with their name. An episo
 counts also while its lost copy is being replaced, and when an earlier change is
 still to let go of it. One that somebody keeps by itself, or that another person's
 wish has, does not. Nothing is deleted on any account. While the catalogue does not
-have the show's episodes, less cannot be asked for: that is HTTP 409 with code
-`not_loaded`.
+have the show's episodes, a change that takes something away is refused with HTTP
+409 and code `not_loaded`. Any other is done, also while an earlier change is still
+to let go of episodes.
 
 `DELETE /ether/api/kept/{key}` for a show ends the caller's part in it, without
 asking, and returns `removed` and `stillKept`. A preview with `without=me` says

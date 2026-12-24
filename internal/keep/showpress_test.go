@@ -257,6 +257,52 @@ func TestPressWithoutEpisodes(t *testing.T) {
 	}
 }
 
+// What an earlier change lets go of was agreed to then: while the episodes are not
+// known, only a change that takes something away itself is refused.
+func TestPressWithoutEpisodesAfterAnEarlierOne(t *testing.T) {
+	hd, two := "HD", Policy{Seasons: []int{1, 2}}
+	for _, tc := range []struct {
+		name string
+		p    Principal
+		in   ShowPress
+		want error
+	}{
+		{"more", keeper, ShowPress{Wish: &Policy{Seasons: []int{1, 2, 4}}}, nil},
+		{"what is wanted already", keeper, ShowPress{Wish: &two}, nil},
+		{"a profile", keeper, ShowPress{Profile: &hd}, nil},
+		{"another one's wish", actor(2, "sources.manage"), ShowPress{Wish: &Policy{Seasons: []int{2}}}, nil},
+		{"less", keeper, ShowPress{Wish: &Policy{Seasons: []int{1}}}, ErrNotLoaded},
+		{"less and more", keeper, ShowPress{Wish: &Policy{Seasons: []int{1, 3}}}, ErrNotLoaded},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newShowWorld(t, Policy{All: true}, 1, 1, 1)
+			svc, ctx, key := w.pressed(), t.Context(), w.show.TitleKey
+			w.pass(20)
+			w.hold(sxe(1, 1), sxe(2, 1), sxe(3, 1))
+			in, goes := w.now(two), (*LetGo)(nil)
+			if _, err := svc.PressShow(ctx, keeper, key, in); !errors.As(err, &goes) {
+				t.Fatal(err)
+			}
+			in.Set = goes.Set
+			must(svc.PressShow(ctx, keeper, key, in))
+			list := w.list
+			w.list = core.EpisodeList{Show: key}
+			tc.in.KeepID, tc.in.Revision = w.show.ID, w.read().revision
+			if _, err := svc.PressShow(ctx, tc.p, key, &tc.in); !errors.Is(err, tc.want) {
+				t.Fatalf("%v, want %v", err, tc.want)
+			}
+			if v := must(svc.Preview(ctx, keeper, key, &two, nil, 1, 10)); v.LetGo != nil {
+				t.Errorf("the preview knows what goes: %+v", v.LetGo)
+			}
+			w.list = list
+			w.pass(20)
+			if got := strings.Join(w.copies(), " "); got != "s1e1 s2e1" {
+				t.Errorf("%s stay", got)
+			}
+		})
+	}
+}
+
 // A preview without a policy is that of a stop: what the others want, and what goes.
 func TestPreviewWithoutMe(t *testing.T) {
 	w := newShowWorld(t, Policy{All: true}, 1, 1)
