@@ -325,7 +325,8 @@ snapshot; they were not caused by soft minimums.
 
 - **Quality profiles** are the same idea: an ordered list of qualities
   (with groups), custom formats with scores, a minimum score. Import yours
-  from TRaSH Guides, Profilarr, or paste the JSON.
+  from a Sonarr or Radarr you have connected, TRaSH Guides or Profilarr, or
+  paste a guide's JSON.
 - **Ordering** starts with Radarr/Sonarr's quality, custom format score,
   preferred protocol and indexer priority. Ether compares seeders, age and
   size within their source class before using previous playback and indexer reliability.

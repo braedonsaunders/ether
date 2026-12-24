@@ -6590,7 +6590,7 @@ export function createFakeServer(opts: FakeOptions = {}) {
     const tvr = liveTV.handle(method, seg, q, body);
     if (tvr) return json(tvr.body, tvr.status);
 
-    const tr = trash.handle(method, seg, body, state.config, q);
+    const tr = trash.handle(method, seg, body, state.config, q, mockArr);
     if (tr) return json(tr.body, tr.status);
 
     const qm = qualityMock.handle(

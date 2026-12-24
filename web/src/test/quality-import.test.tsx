@@ -16,7 +16,7 @@ async function openAddProfile() {
 }
 
 describe("Unified Add profile drawer", () => {
-  it("starts from the four clear options and adds an Ether preset", async () => {
+  it("starts from the clear options and adds an Ether preset", async () => {
     const { fake } = renderApp("/releases/profiles");
     const drawer = await openAddProfile();
 
@@ -24,6 +24,9 @@ describe("Unified Add profile drawer", () => {
     expect(within(drawer).getByRole("button", { name: /Ether preset/ })).toBeInTheDocument();
     expect(within(drawer).getByRole("button", { name: /TRaSH Guides/ })).toBeInTheDocument();
     expect(within(drawer).getByRole("button", { name: /Profilarr database/ })).toBeInTheDocument();
+    expect(
+      within(drawer).getByRole("button", { name: /From Sonarr or Radarr/ }),
+    ).toBeInTheDocument();
     expect(within(drawer).getByRole("button", { name: /Blank/ })).toBeInTheDocument();
     expect(
       within(drawer).getByRole("button", { name: /Paste or upload a profile file/ }),
@@ -197,6 +200,60 @@ describe("Unified Add profile drawer", () => {
       name: "My remuxes",
     });
     expect(await screen.findByText("My remuxes", {}, WAIT)).toBeInTheDocument();
+  });
+
+  it("adds several profiles of a Radarr connection and leaves out what can't be added", async () => {
+    const { fake } = renderApp("/releases/profiles");
+    const drawer = await openAddProfile();
+    fireEvent.click(within(drawer).getByRole("button", { name: /From Sonarr or Radarr/ }));
+    expect(
+      await within(drawer).findByRole("radio", { name: /Home server Radarr/ }, WAIT),
+    ).toBeChecked();
+
+    for (const name of [/HD-1080p/, /Ultra-HD/, /^SD /]) {
+      fireEvent.click(await within(drawer).findByRole("checkbox", { name }, WAIT));
+    }
+    fireEvent.click(within(drawer).getByRole("button", { name: "Preview" }));
+
+    const hd = await within(drawer).findByRole("region", { name: "HD-1080p" }, WAIT);
+    expect(within(hd).getByText("Uses indexer flags, which Ether doesn't read")).toBeVisible();
+    expect(within(hd).queryByRole("switch", { name: "Keep in sync" })).not.toBeInTheDocument();
+    const sd = within(drawer).getByRole("region", { name: "SD" });
+    expect(within(sd).getByText("This profile can't be added")).toBeInTheDocument();
+    expect(within(sd).getByText("None of its enabled qualities can be streamed.")).toBeVisible();
+
+    // A name in use is refused at its own profile, and nothing is added.
+    const uhd = within(drawer).getByRole("region", { name: "Ultra-HD" });
+    fireEvent.change(within(uhd).getByLabelText("Name"), { target: { value: "4K" } });
+    fireEvent.click(within(drawer).getByRole("button", { name: "Add profile" }));
+    expect(
+      await within(uhd).findByText(/A profile named "4K" already exists/, {}, WAIT),
+    ).toBeInTheDocument();
+    expect(calls(fake, "POST", "/releases/arr/demo-radarr/import")).toHaveLength(0);
+
+    fireEvent.change(within(uhd).getByLabelText("Name"), { target: { value: "My 4K" } });
+    fireEvent.click(within(drawer).getByRole("button", { name: "Add profile" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument(), WAIT);
+    expect(calls(fake, "POST", "/releases/arr/demo-radarr/import").at(-1)!.body).toEqual({
+      profiles: [
+        { id: "1", name: "HD-1080p" },
+        { id: "2", name: "My 4K" },
+      ],
+    });
+    expect(await screen.findByText("2 profiles added", {}, WAIT)).toBeInTheDocument();
+    expect(await screen.findByText("My 4K", {}, WAIT)).toBeInTheDocument();
+  });
+
+  it("previews again after another profile was chosen", async () => {
+    renderApp("/releases/profiles");
+    const drawer = await openAddProfile();
+    fireEvent.click(within(drawer).getByRole("button", { name: /From Sonarr or Radarr/ }));
+    fireEvent.click(await within(drawer).findByRole("checkbox", { name: /HD-1080p/ }, WAIT));
+    fireEvent.click(within(drawer).getByRole("button", { name: "Preview" }));
+    await within(drawer).findByRole("region", { name: "HD-1080p" }, WAIT);
+    fireEvent.click(within(drawer).getByRole("checkbox", { name: /Ultra-HD/ }));
+    expect(within(drawer).queryByRole("region", { name: "HD-1080p" })).not.toBeInTheDocument();
+    expect(within(drawer).getByRole("button", { name: "Add profile" })).toBeDisabled();
   });
 
   it("adds a blank profile", async () => {
