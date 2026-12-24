@@ -463,20 +463,15 @@ func (m *Manager) measureChannels(ctx context.Context, unchanged func() bool, pa
 		var result ChannelCapability
 		err := errors.New("the server is busy")
 		blocked := m.channelCheckBlocker()
-		if blocked != "" && besideViewers(run) && m.channelCheckAllowed() {
+		turn, endTurn := m.channelCheck.plays.turn(run)
+		if turn == nil {
+			// It asks again soon; only a check that ran moves the next one on.
+			blocked, endTurn = "a film starts", func() bool { return true }
+		} else if blocked != "" && besideViewers(run) && m.channelCheckAllowed() {
 			blocked = ""
 			beside = time.Now().Add(min(channelRecheckAfter<<min(besideTries, 6), channelRecheckMost))
 			besideTries++
 			m.log.Info("checking the channel speed beside viewers; the server did not become quiet")
-		}
-		var turn context.Context
-		endTurn := func() bool { return true }
-		if blocked == "" {
-			if t, end := m.channelCheck.plays.turn(run); t != nil {
-				turn, endTurn = t, end
-			} else {
-				blocked = "a film starts"
-			}
 		}
 		if blocked != "" {
 			m.log.Debug("channel check waits", "reason", blocked, "attempt", attempt+1)

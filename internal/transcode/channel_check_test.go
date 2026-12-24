@@ -459,6 +459,33 @@ func TestChannelCheckEndsBesideViewers(t *testing.T) {
 	}
 }
 
+// Where somebody presses Play again and again the check keeps asking for its turn
+// every half minute. It does not put itself off for hours without having run.
+func TestChannelCheckKeepsAskingWhileFilmsStart(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m, _, _ := ledgerManager(8)
+		m.log = slog.New(slog.DiscardHandler)
+		m.opts.hardwareProbeIdle = func() bool { return false }
+		fakeIdentity(m, channelIdentity{hardware: "card", check: "release 1"})
+		m.channelCheck.measure = func(context.Context) (ChannelCapability, error) { return withUHD(storedCheck(8, ""), 2.2), nil }
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		opened := m.PlayStarts()
+		m.StartChannelCheck(ctx, filepath.Join(t.TempDir(), "channel-capability.json"))
+		time.Sleep(time.Hour)
+		if n := m.channelCheck.runs.Load(); n != 0 {
+			t.Errorf("%d checks while a film was being opened", n)
+		}
+		opened()
+		time.Sleep(pictureAfter + channelCheckWait + time.Second)
+		if n := m.channelCheck.runs.Load(); n != 1 {
+			t.Errorf("%d checks once the picture ran, want 1", n)
+		}
+		cancel()
+		synctest.Wait()
+	})
+}
+
 // A check without a full answer is repeated with growing gaps, not given up.
 func TestUnfinishedChannelCheckIsRepeated(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
