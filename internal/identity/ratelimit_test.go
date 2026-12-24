@@ -327,3 +327,49 @@ func TestWaitingRefundOutlastsALockedDatabase(t *testing.T) {
 		t.Fatalf("%d refunds wait, want 1", len(waiting))
 	}
 }
+
+// Right after an outage a household signs in at once and its refunds wait. Taking
+// them off and counting lock the same rows, in the same order.
+func TestRefundsDoNotLockSignInsOut(t *testing.T) {
+	db := store.OpenTest(t)
+	var nodes [2]*LoginLimiter
+	for i := range nodes {
+		l, err := NewLoginLimiter(db, 15*time.Minute, 1_000_000, 1_000_000, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		nodes[i] = l
+	}
+	names := []string{"anna", "ben", "carl", "dora"}
+	ips := []netip.Addr{netip.MustParseAddr("10.0.0.1"), netip.MustParseAddr("10.0.0.2")}
+	var wg sync.WaitGroup
+	for w := range 8 {
+		wg.Go(func() {
+			for i := range 60 {
+				l := nodes[(w+i)%2]
+				attempt, _, _, err := l.AdmitPassword(t.Context(), names[(w+i/2)%4], ips[(w*i)%2])
+				if err != nil {
+					t.Errorf("a sign-in failed: %v", err)
+					return
+				}
+				if i%2 == 0 {
+					attempt.Refund(t.Context())
+				} else {
+					l.keepRefunds([]PasswordAttempt{attempt})
+				}
+			}
+		})
+	}
+	wg.Wait()
+	// Once more with nobody beside them, then nothing is left on any counter.
+	for _, l := range nodes {
+		l.refund(t.Context(), l.takeRefunds())
+		if waiting := l.takeRefunds(); len(waiting) != 0 {
+			t.Fatalf("%d refunds still wait", len(waiting))
+		}
+	}
+	var counted int
+	if err := db.QueryRowContext(t.Context(), `SELECT COALESCE(SUM(attempts),0) FROM identity_rate_buckets`).Scan(&counted); err != nil || counted != 0 {
+		t.Fatalf("%d attempts counted, %v; all were refunded", counted, err)
+	}
+}

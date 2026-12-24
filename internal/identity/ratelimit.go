@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"net/netip"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -284,22 +285,9 @@ const (
 // failed may refuse this too; then the next attempt takes it off first. Until then
 // it counts, and so it does on another node or after a restart.
 func (a PasswordAttempt) Refund(ctx context.Context) {
-	l := a.limiter
-	if l == nil {
-		return
+	if a.limiter != nil {
+		a.limiter.refund(ctx, []PasswordAttempt{a})
 	}
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), refundTimeout)
-	defer cancel()
-	tx, err := l.db.BeginTx(ctx, nil)
-	if err == nil {
-		defer tx.Rollback()
-		if err = l.refund(ctx, tx, []PasswordAttempt{a}); err == nil {
-			// Lost if the answer to a commit is: it must not come off twice.
-			_ = tx.Commit()
-			return
-		}
-	}
-	l.keepRefunds([]PasswordAttempt{a})
 }
 
 func (l *LoginLimiter) keepRefunds(attempts []PasswordAttempt) {
@@ -318,13 +306,40 @@ func (l *LoginLimiter) takeRefunds() []PasswordAttempt {
 	return taken
 }
 
-// refund takes attempts off their buckets, except from a window that has begun
-// after the attempt.
-func (l *LoginLimiter) refund(ctx context.Context, tx *sql.Tx, attempts []PasswordAttempt) error {
-	for _, a := range attempts {
-		if _, err := tx.ExecContext(ctx, `UPDATE identity_rate_buckets SET attempts=attempts-1 WHERE namespace=? AND bucket_key IN (?,?,?) AND attempts>0 AND window_start<=?`,
-			l.namespace, a.keys[0], a.keys[1], a.keys[2], a.at); err != nil {
-			return err
+// refund takes attempts off their buckets, except from a window that has begun after
+// the attempt. What can't be taken off now waits.
+func (l *LoginLimiter) refund(ctx context.Context, attempts []PasswordAttempt) {
+	if len(attempts) == 0 {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), refundTimeout)
+	defer cancel()
+	tx, err := l.db.BeginTx(ctx, nil)
+	if err == nil {
+		defer tx.Rollback()
+		err = l.takeOff(ctx, tx, attempts)
+	}
+	if err != nil {
+		l.keepRefunds(attempts)
+		return
+	}
+	// Lost if the answer to a commit is: they must not come off twice.
+	_ = tx.Commit()
+}
+
+// takeOff changes one row at a time in the order that counting has: addresses, names
+// with address, names. PostgreSQL ends one of two transactions that lock rows in
+// different orders.
+func (l *LoginLimiter) takeOff(ctx context.Context, tx *sql.Tx, attempts []PasswordAttempt) error {
+	for bucket := range attempts[0].keys {
+		ordered := slices.SortedFunc(slices.Values(attempts), func(a, b PasswordAttempt) int {
+			return strings.Compare(a.keys[bucket], b.keys[bucket])
+		})
+		for _, a := range ordered {
+			if _, err := tx.ExecContext(ctx, `UPDATE identity_rate_buckets SET attempts=attempts-1 WHERE namespace=? AND bucket_key=? AND attempts>0 AND window_start<=?`,
+				l.namespace, a.keys[bucket], a.at); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -346,7 +361,7 @@ func passwordRateIdentity(identity string) string {
 	return key
 }
 
-func (l *LoginLimiter) allowWithRetry(ctx context.Context, identity string, ip netip.Addr, password bool) (attempt PasswordAttempt, admitted bool, retryAfter time.Duration, failure error) {
+func (l *LoginLimiter) allowWithRetry(ctx context.Context, identity string, ip netip.Addr, password bool) (attempt PasswordAttempt, admitted bool, retryAfter time.Duration, err error) {
 	if !ip.IsValid() || len(identity) > 1024 {
 		return attempt, false, 0, errors.New("identity: invalid limiter key")
 	}
@@ -357,6 +372,9 @@ func (l *LoginLimiter) allowWithRetry(ctx context.Context, identity string, ip n
 	if password {
 		rateIdentity = passwordRateIdentity(identity)
 	}
+	// Those that a locked database left waiting. If it still does not take them
+	// off, this attempt goes on without them.
+	l.refund(ctx, l.takeRefunds())
 	l.writes.Add(1)
 	l.clean.Store(false)
 	tx, err := l.db.BeginTx(ctx, nil)
@@ -364,17 +382,6 @@ func (l *LoginLimiter) allowWithRetry(ctx context.Context, identity string, ip n
 		return attempt, false, 0, err
 	}
 	defer tx.Rollback()
-	// One statement for each attempt that a locked database left waiting.
-	waiting := l.takeRefunds()
-	committing := false
-	defer func() {
-		if failure != nil && !committing {
-			l.keepRefunds(waiting)
-		}
-	}()
-	if err := l.refund(ctx, tx, waiting); err != nil {
-		return attempt, false, 0, err
-	}
 	now := l.now().UnixMilli()
 	cutoff := now - l.window.Milliseconds()
 	update := func(key, kind, remote, label string) (int, int64, string, error) {
@@ -413,7 +420,6 @@ RETURNING attempts,window_start,app_name`, key, now, l.namespace, kind, remote, 
 		excess := min(max(0, count-passwordIdentityBurst), int(passwordIdentityMax/passwordIdentityStep))
 		delay = time.Duration(excess) * passwordIdentityStep
 	}
-	committing = true
 	if err = tx.Commit(); err != nil {
 		return attempt, false, 0, err
 	}
