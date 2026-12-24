@@ -3,6 +3,7 @@ import { installLiveHardwareMock } from "./hwaccel";
 import { routeApiImagesThroughFetch } from "../lib/api";
 import { fetchUpload, setUploadTransport } from "../pages/playback/prerolls-api";
 import { setMockAgentEnabled, setMockAgentPace } from "./extend/agent";
+import { KEPT_COPY_SCENES } from "./keptCopy";
 import { KEPT_LIST_SCENES } from "./keptLists";
 import { createFakeServer } from "./server";
 
@@ -55,6 +56,8 @@ export function installMockBackend(): void {
     collectionBuildDemo: params.get("collections") === "build",
     // `?keptLists=off|on|asks|trouble|missing|keepoff|unbuilt|unread|large` previews lists that are kept.
     keptLists: KEPT_LIST_SCENES.find((scene) => scene === params.get("keptLists")),
+    // `?keptCopy=below|picked|frozen|better|off|…` previews the copy of a kept title.
+    keptCopy: KEPT_COPY_SCENES.find((scene) => scene === params.get("keptCopy")),
     fastUsenetSpeed: params.get("usenetSpeed") === "fast",
     whatsNew: params.has("whatsNew"),
     updateState:

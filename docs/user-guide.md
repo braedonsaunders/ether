@@ -1202,6 +1202,12 @@ If the quality to stop at is not in the list, for example after an import, the
 profile shows a warning, and nothing is replaced until you choose another one.
 For an imported profile a sync sets all of this again, except that off stays off.
 
+The page of a kept film or episode shows its copy under **Kept copy**, and what
+the profile still wants. **Look for a better copy** searches once. The title
+keeps its copy until a better one is there, and says afterwards whether there was
+one. If Ether may not replace the copy, it says why: you picked it yourself, for
+example. This needs permission to manage Sources.
+
 ## How releases are ranked
 
 Ether ranks releases the way Radarr and Sonarr do, then adds what only a

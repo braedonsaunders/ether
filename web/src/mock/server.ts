@@ -103,6 +103,7 @@ import { createQualityMock } from "./quality";
 import { createSitesMock } from "./sites";
 import { createTrashMock } from "./trash";
 import { createCacheMock } from "./cache";
+import { createKeptCopyMock, type KeptCopyScene } from "./keptCopy";
 import { KEPT_LIST_COLLECTION, createKeptListsMock, type KeptListScene } from "./keptLists";
 import { createCalendarMock } from "./calendar";
 import { createFlowsMock } from "./flows";
@@ -146,6 +147,8 @@ export interface FakeOptions {
   collectionBuildDemo?: boolean;
   /** Lists whose titles are kept, with a collection to keep. */
   keptLists?: KeptListScene;
+  /** The copy of a kept film or episode. */
+  keptCopy?: KeptCopyScene;
   collectionMemberDemo?: boolean;
   /** Preview the one-time release notes drawer after an update. */
   whatsNew?: boolean;
@@ -1307,6 +1310,7 @@ export function createFakeServer(opts: FakeOptions = {}) {
   const sites = createSitesMock();
   const preloadPreview = previewParams.get("preloadPreview");
   const keptListsMock = createKeptListsMock(opts.keptLists);
+  const keptCopyMock = createKeptCopyMock(opts.keptCopy);
   const cacheMock = createCacheMock(
     opts.cacheRestart,
     (key) => byKey.get(String(key))?.title,
@@ -6617,6 +6621,8 @@ export function createFakeServer(opts: FakeOptions = {}) {
 
     const kept = keptListsMock(method, "/" + seg.join("/"), body, url.searchParams);
     if (kept) return json(kept.body, kept.status);
+    const copy = keptCopyMock(method, seg, url.searchParams.has("details"));
+    if (copy) return json(copy.body, copy.status);
 
     const site = sites.handle(method, seg, body, state.config);
     if (site) return json(site.body, site.status);
