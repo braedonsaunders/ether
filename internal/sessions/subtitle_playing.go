@@ -19,7 +19,11 @@ type PlayingSubtitleSession struct {
 	Item                         core.RatingKey
 	Options                      core.DecideOptions
 	ManualSubtitle               bool
-	OnStartTrack                 func(core.StreamInfo)
+	// StartDeadline is when the waiting play response leaves, if known.
+	StartDeadline time.Time
+	// OnStartTrack publishes the first language's track. The answer leaves when
+	// the worker returns, or at StartDeadline.
+	OnStartTrack func(core.StreamInfo)
 	// AwaitPublication, when set, must return nil before a startup track is
 	// published. A worker begun at Open waits here for StartStream to finish.
 	AwaitPublication func(context.Context) error
@@ -81,7 +85,7 @@ func (s *brokerSession) matchesMediaSource(handle string, defaultSource bool) bo
 // next report. Source lifetime fencing belongs to the worker's exact lease.
 func (b *Broker) enqueueSubtitleWork(s *brokerSession) {
 	b.abandonEarlyStartup(s.public.ID)
-	b.startSubtitleWork(s, frontend.SessionAccess{Viewer: &core.Viewer{ID: s.public.ViewerID}, Device: s.public.Device, Protocol: s.public.Protocol}, "", nil, nil)
+	b.startSubtitleWork(s, frontend.SessionAccess{Viewer: &core.Viewer{ID: s.public.ViewerID}, Device: s.public.Device, Protocol: s.public.Protocol}, "", nil, nil, time.Time{})
 }
 
 const startupSubtitleWait = 300 * time.Millisecond
@@ -152,7 +156,7 @@ func (b *Broker) PreferredSubtitleAtStart(ctx context.Context, a frontend.Sessio
 			}
 		}
 		result = make(chan struct{}, 1)
-		if !b.startSubtitleWork(&s, a, revision, result, nil) {
+		if !b.startSubtitleWork(&s, a, revision, result, nil, deadline) {
 			// The existing worker may have published after the first check.
 			track, ok := b.advertiseStartupSubtitle(ctx, &s, revision)
 			b.logStartupWait(a, waitStarted, false, startupWaitOutcome(ok))
@@ -162,20 +166,54 @@ func (b *Broker) PreferredSubtitleAtStart(ctx context.Context, a frontend.Sessio
 	}
 	select {
 	case <-result:
-		if wait.Err() != nil {
-			b.missStartupSubtitle(ctx, &s, revision)
-			b.logStartupWait(a, waitStarted, early != nil, "timeout")
-			return core.StreamInfo{}, false
-		}
-		track, ok := b.advertiseStartupSubtitle(ctx, &s, revision)
-		b.logStartupWait(a, waitStarted, early != nil, startupWaitOutcome(ok))
-		return track, ok
 	case <-wait.Done():
-		b.missStartupSubtitle(ctx, &s, revision)
-		b.logStartupWait(a, waitStarted, early != nil, "timeout")
-		return core.StreamInfo{}, false
 	}
+	// A track found in time is listed even while the worker still looks for
+	// the other languages.
+	if ctx.Err() == nil {
+		if track, ok := b.advertiseStartupSubtitle(ctx, &s, revision); ok || wait.Err() == nil {
+			b.logStartupWait(a, waitStarted, early != nil, startupWaitOutcome(ok))
+			return track, ok
+		}
+	}
+	b.missStartupSubtitle(ctx, &s, revision)
+	b.logStartupWait(a, waitStarted, early != nil, "timeout")
+	return core.StreamInfo{}, false
 }
+
+// OfferedSubtitlesAtStart lists the provider subtitles on the session's current
+// source. The play response adds those its plan lacks, never as the default.
+func (b *Broker) OfferedSubtitlesAtStart(ctx context.Context, a frontend.SessionAccess, id, revision string) []core.StreamInfo {
+	if ctx.Err() != nil || a.Viewer == nil || revision == "" {
+		return nil
+	}
+	b.mu.Lock()
+	live, playID := b.sessions[id], ""
+	if live != nil && !live.live && !live.queued && !live.manualSubtitle &&
+		live.public.ViewerID == a.Viewer.ID && live.public.Device.ID == a.Device.ID && live.public.Protocol == a.Protocol {
+		playID = live.playID
+	}
+	b.mu.Unlock()
+	if playID == "" {
+		return nil
+	}
+	ps, ok := b.deps.Playback.Session(playID)
+	if !ok || ps == nil || core.SourceRevision(ps) != revision {
+		return nil
+	}
+	var offers []core.StreamInfo
+	for _, st := range ps.Info.Streams {
+		if st.Type != "subtitle" || !st.External || !strings.HasPrefix(st.ExternalURL, subtitles.URLPrefix) {
+			continue
+		}
+		offer := copyStream(st)
+		offer.ExternalURL, offer.Default = "", false
+		offers = append(offers, offer)
+	}
+	return offers
+}
+
+var _ frontend.StartupSubtitleLister = (*Broker)(nil)
 
 type startupSubtitle struct {
 	revision string
@@ -274,8 +312,9 @@ func (b *Broker) subtitleSourceEpoch(playID string) uint64 {
 
 // startSubtitleWork admits one worker for the session. A startup worker has a
 // result channel; an early one (begun at Open) also holds its publication
-// until the wait point, which then records the startup epoch.
-func (b *Broker) startSubtitleWork(s *brokerSession, access frontend.SessionAccess, revision string, result chan struct{}, early *earlyStartupSubtitle) bool {
+// until the wait point, which then records the startup epoch. answer is when the
+// play response stops waiting, if known.
+func (b *Broker) startSubtitleWork(s *brokerSession, access frontend.SessionAccess, revision string, result chan struct{}, early *earlyStartupSubtitle, answer time.Time) bool {
 	if b.deps.OnActualPlaying == nil {
 		return false
 	}
@@ -337,11 +376,11 @@ func (b *Broker) startSubtitleWork(s *brokerSession, access frontend.SessionAcce
 					}
 					b.mu.Unlock()
 					b.startPreparedSubtitle(s.playID, revision, missed)
-					result <- struct{}{}
 				}
 				if early != nil {
 					snapshot.AwaitPublication = early.awaitPublication(b)
 				}
+				snapshot.StartDeadline = answer
 			}
 			b.deps.OnActualPlaying(ctx, b, snapshot)
 		}

@@ -72,7 +72,7 @@ func (b *Broker) StartPreferredSubtitle(ctx context.Context, a frontend.SessionA
 	if opened := frontend.StartupSourceOpenedAt(ctx); !requested.IsZero() && !opened.IsZero() {
 		early.deadline = frontend.StartupTrackDeadline(requested, opened)
 	}
-	if !b.startSubtitleWork(&s, a, revision, early.result, early) {
+	if !b.startSubtitleWork(&s, a, revision, early.result, early, early.deadline) {
 		return false
 	}
 	stop := context.AfterFunc(ctx, func() { b.abortEarlyStartup(early) })

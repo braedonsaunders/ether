@@ -22,7 +22,8 @@ import (
 // a lookup, then (when it finds a track) the publication the app's Attach
 // performs, after AwaitPublication when the broker set one.
 type startupSubtitleWorker struct {
-	b *Broker
+	deadline time.Time // the last worker's StartDeadline
+	b        *Broker
 
 	// skip models a viewer or title that needs no subtitle (Off, or the
 	// preferred language already in the file): the lookup ends with no track.
@@ -51,6 +52,9 @@ func (w *startupSubtitleWorker) format(id string) frontend.StreamFormat {
 }
 
 func (w *startupSubtitleWorker) run(ctx context.Context, _ *Broker, start PlayingSubtitleSession) {
+	w.mu.Lock()
+	w.deadline = start.StartDeadline
+	w.mu.Unlock()
 	defer func() {
 		select {
 		case w.exited <- struct{}{}:
@@ -656,5 +660,24 @@ func TestStartupSubtitleParkedEarlyWorkersLeaveSlotsFree(t *testing.T) {
 	f.waitIdle(t)
 	if _, published, aborted := f.worker.counts(); published != 3 || aborted != 0 {
 		t.Fatalf("published=%d aborted=%d", published, aborted)
+	}
+}
+
+// A worker that starts only at the wait point learns when the answer leaves, so
+// it does not hold a found track past it.
+func TestLateStartupWorkerKnowsTheAnswerDeadline(t *testing.T) {
+	f := newStartupFixture(t, &startupSubtitleWorker{}, 0)
+	revision := f.open(t, "late", nil)
+	f.startStream("late")
+	requested := time.Now()
+	ctx := frontend.WithStartupTrackDeadline(t.Context(), requested, requested)
+	if _, ok := f.b.PreferredSubtitleAtStart(ctx, f.access, "late", revision); !ok {
+		t.Fatal("no track")
+	}
+	f.waitIdle(t)
+	f.worker.mu.Lock()
+	defer f.worker.mu.Unlock()
+	if want := frontend.StartupTrackDeadline(requested, requested); !f.worker.deadline.Equal(want) {
+		t.Fatalf("the worker's deadline is %v, want %v", f.worker.deadline, want)
 	}
 }
