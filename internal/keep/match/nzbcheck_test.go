@@ -155,8 +155,10 @@ func TestCheckNZB(t *testing.T) {
 	over := must(s.Usenet.Turn.take(ctx))
 	chosen := make(chan func())
 	go func() { chosen <- must(s.Usenet.Turn.choose(ctx)) }()
-	for !s.Usenet.Turn.wanted() {
-		time.Sleep(time.Millisecond)
+	for end := time.Now().Add(time.Minute); !s.Usenet.Turn.wanted(); time.Sleep(time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatal("nobody waits for a turn")
+		}
 	}
 	if _, _, err := s.askNZB(ctx, &vault.Record{}, NZBAsk{}, n.set); err != errGaveWay {
 		t.Fatal(err)
