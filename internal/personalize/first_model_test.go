@@ -588,3 +588,67 @@ func TestDraftOfThinRowsIsUnfinished(t *testing.T) {
 		t.Errorf("whole Home: %d rows, pending %v", rows, pending)
 	}
 }
+
+// A child opens Home while their own recommendations are still being built. The shared
+// rows hold what a grown-up may see, and next to nothing would be left of them. The titles
+// that are stored give rows of their own at once.
+func TestViewerWithLimitsGetsRowsOfTheirOwnAtOnce(t *testing.T) {
+	whole := make(chan struct{})
+	h, _ := newServerRows(t, 5*time.Second, func(int32) int { return 12 }, func(b *builder) {
+		if !b.generic && !b.stored {
+			<-whole
+		}
+	})
+	made := generators[0].run
+	generators[0].run = func(b *builder) []*candRow {
+		rows := made(b)
+		if b.stored && !b.generic {
+			for i, row := range rows {
+				var items []candItem
+				for j := range 12 {
+					items = append(items, candItem{t: core.Title{Key: core.MovieKey(int64(9000 + i*100 + j)), Type: core.TypeMovie, Title: "Theirs", ContentRating: "PG", Year: 2020, Rating: 7, VoteCount: 5000}, base: 1, qual: 0.7})
+				}
+				rows[i] = newRow(row.kind, row.kind, row.kind, "", items)
+			}
+		}
+		return rows
+	}
+	<-h.e.ensureModel(genericID).done
+	open := func(user core.User) (theirs, others int, pending, later bool) {
+		t.Helper()
+		ctx := core.WithHomeWorkLater(core.WithHomeWorkPending(t.Context(), func() { pending = true }), func() { later = true })
+		hubs, err := h.e.HomeHubsFor(ctx, &user, hubContext(testNow, core.DeviceTV), 12)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, hub := range hubs {
+			if len(hub.Items) >= shownRowTitles && hub.Items[0].Title == "Theirs" {
+				theirs++
+			} else {
+				others++
+			}
+		}
+		return theirs, others, pending, later
+	}
+	child := core.User{ID: 11, MaxContentRating: "PG"}
+	for range 2 {
+		if theirs, others, pending, later := open(child); theirs < firstHomeRows || others != 0 || !pending || !later {
+			t.Errorf("the child has %d rows of their own and %d others, pending %t, later %t", theirs, others, pending, later)
+		}
+	}
+	if theirs, others, _, _ := open(core.User{ID: 12}); theirs != 0 || others < firstHomeRows {
+		t.Errorf("a viewer without limits has %d quick rows and %d shared ones", theirs, others)
+	}
+	f := h.e.ensureModel(child.ID)
+	close(whole)
+	<-f.done
+	h.e.mu.Lock()
+	m, own := h.e.models[child.ID], h.e.ownRows[child.ID]
+	h.e.mu.Unlock()
+	if m == nil || m.first || own != nil {
+		t.Errorf("their model %v, the quick rows %v", m, own)
+	}
+	if theirs, _, pending, _ := open(child); theirs != 0 || pending {
+		t.Errorf("with their model: %d quick rows, pending %t", theirs, pending)
+	}
+}

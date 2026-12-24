@@ -404,6 +404,7 @@ FROM personalize_plays WHERE user_id = ?`, userID, userID, userID).Scan(&watchRe
 	installed := false
 	if old := e.models[userID]; old == nil || old.version < m.version {
 		e.models[userID] = m
+		delete(e.ownRows, userID)
 		installed = true
 	}
 	e.mu.Unlock()
@@ -503,6 +504,7 @@ func (e *Engine) modelForPage(ctx context.Context, user *core.User, hc core.HubC
 		return generic, generic
 	}
 	libraryRevision := e.loadPageModels(ctx, user.ID)
+	e.awaitOwnRows(ctx, *user)
 	model, shared := e.selectPageModel(user, hc.Now, exclusions, needShared, libraryRevision)
 	if pending, ok := ctx.Value(pageFallbackObserverKey{}).(*atomic.Bool); ok && pending != nil && (model == nil || model.generic) {
 		pending.Store(true)
@@ -588,16 +590,20 @@ func (e *Engine) selectPageModel(user *core.User, at time.Time, exclusions strin
 	if pending != nil && pending.fresh || m == nil || m.catalogRulesRevision != rules ||
 		(e.opts.NotInterestedSnapshot != nil && m.preferenceSignature != exclusions) {
 		m = shared
+		if own := e.ownRows[user.ID]; own != nil && own.model != nil && !(pending != nil && pending.fresh) && own.model.catalogRulesRevision == rules &&
+			(e.opts.NotInterestedSnapshot == nil || own.model.preferenceSignature == exclusions) {
+			m = own.model
+		}
 	}
 	// A first model is not kept for the minute: the whole one is near.
-	if m != nil && (!m.generic || pending != nil && pending.fresh) && !(shared != nil && shared.first) && minute == now.Unix()/60 {
+	if m != nil && !m.first && (!m.generic || pending != nil && pending.fresh) && !(shared != nil && shared.first) && minute == now.Unix()/60 {
 		if e.pageModels == nil {
 			e.pageModels = make(map[int64]pageModel)
 		}
 		e.pageModels[user.ID] = pageModel{minute: minute, rules: rules, exclusions: exclusions, libraryCatalogue: libraryCatalogue, model: m, shared: shared}
 	}
 	e.mu.Unlock()
-	if pending == nil && (m == nil || m.generic || e.modelStale(m, now)) {
+	if pending == nil && (m == nil || m.generic || m.first || e.modelStale(m, now)) {
 		e.ensureModel(user.ID)
 	}
 	if (needShared || m == nil || m.generic) && sharedStale(shared) {
@@ -929,6 +935,15 @@ func (e *Engine) refreshViewerStatsIfNeeded(ctx context.Context) {
 // buildModel gathers a viewer's evidence, builds the taste model and runs
 // every generator.
 func (e *Engine) buildModel(ctx context.Context, user core.User, generic bool) (*userModel, error) {
+	return e.buildModelOf(ctx, user, generic, false)
+}
+
+// quickRows is a model of what the stored titles alone give. It is never stored.
+func (e *Engine) quickRows(ctx context.Context, user core.User) (*userModel, error) {
+	return e.buildModelOf(ctx, user, false, true)
+}
+
+func (e *Engine) buildModelOf(ctx context.Context, user core.User, generic, quick bool) (*userModel, error) {
 	var librarySource libraryCandidateSource
 	var sharedGate [2]string
 	readSources := func(ctx context.Context) {
@@ -994,6 +1009,15 @@ func (e *Engine) buildModel(ctx context.Context, user core.User, generic bool) (
 			soFar(i, made)
 		}
 		return rows, nil
+	}
+	if quick {
+		b.stored = true
+		rows, err := generate(core.WithLocalResponse(ctx), b, slowGenerators, func(int, []*candRow) {})
+		if err != nil {
+			return nil, err
+		}
+		return &userModel{librarySource: librarySource, sharedGate: sharedGate, catalogRulesRevision: ruleRevision, user: user, taste: b.taste, rows: rows, fatigue: fatigue,
+			builtAt: start, preferenceRevision: preferenceRevision, preferenceSignature: preferenceSignature, degraded: true, first: true, rules: modelRules}, nil
 	}
 	grow := func(int, []*candRow) {}
 	if generic && e.lacksFirstModel() {
@@ -1284,6 +1308,66 @@ func (e *Engine) awaitFirstModel(ctx context.Context, viewer int64) {
 	select {
 	case <-ready:
 	case <-f.done:
+	case <-timer.C:
+	case <-ctx.Done():
+	}
+}
+
+// ownRows are the quick rows of a viewer with limits who has no model yet.
+type ownRows struct {
+	done  chan struct{}
+	model *userModel // nil when there are none. Guarded by Engine.mu
+}
+
+// awaitOwnRows gives a viewer with limits rows of their own before their model is
+// built, which takes half a minute and longer after an update. The shared rows are made
+// for somebody who may see everything: a child would find three to eight titles left on
+// each. The titles that are stored give full ones within a second or two.
+func (e *Engine) awaitOwnRows(ctx context.Context, user core.User) {
+	if e.opts.FirstModelWait <= 0 || user.ID <= 0 || user.MaxContentRating == "" && len(user.AllowedLibraries) == 0 {
+		return
+	}
+	e.mu.Lock()
+	if e.closed || e.models[user.ID] != nil {
+		e.mu.Unlock()
+		return
+	}
+	own := e.ownRows[user.ID]
+	if own == nil {
+		own = &ownRows{done: make(chan struct{})}
+		if e.ownRows == nil {
+			e.ownRows = map[int64]*ownRows{}
+		}
+		e.ownRows[user.ID] = own
+		e.work.Add()
+		e.wg.Go(func() {
+			defer e.work.Done()
+			defer close(own.done)
+			ctx, cancel := context.WithTimeout(homeBuildDB(e.ctx, true), e.opts.BuildTimeout)
+			defer cancel()
+			m, err := e.quickRows(ctx, user)
+			if err != nil {
+				if ctx.Err() == nil {
+					e.log.Debug("personalize: first rows of a viewer failed", "user", user.ID, "err", err)
+				}
+				return
+			}
+			e.mu.Lock()
+			own.model = m
+			e.mu.Unlock()
+			e.log.Debug("personalize: first rows ready", "user", user.ID, "rows", len(m.rows), "took", e.now().Sub(m.builtAt))
+			core.HomeWorkSettled()
+		})
+	}
+	e.mu.Unlock()
+	wait := e.opts.FirstModelWait
+	if deadline, ok := ctx.Deadline(); ok {
+		wait = min(wait, time.Until(deadline)/2)
+	}
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	select {
+	case <-own.done:
 	case <-timer.C:
 	case <-ctx.Done():
 	}

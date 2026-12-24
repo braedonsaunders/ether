@@ -292,7 +292,8 @@ type Engine struct {
 
 	mu           sync.Mutex
 	closed       bool
-	coldDeadline time.Time // non-zero after the first cold-model wait starts
+	coldDeadline time.Time          // non-zero after the first cold-model wait starts
+	ownRows      map[int64]*ownRows // by viewer, until their model is there
 	// firstModelBy ends the wait for a first model, zero before it begins.
 	// firstModel closes when there is one; firstRows is what a build has of it.
 	firstModelBy    time.Time
@@ -1274,6 +1275,7 @@ func (e *Engine) dropIdleModelsLocked(now time.Time) {
 			e.modelUsed[id] = now
 		} else if now.Sub(used) >= modelIdle {
 			delete(e.models, id)
+			delete(e.ownRows, id)
 		}
 	}
 }
