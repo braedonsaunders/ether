@@ -195,6 +195,11 @@ func (a *App) keptUpgradesKnown(ctx context.Context) (bool, error) {
 	return a.keepKnown(ctx, keep.UpgradeStep)
 }
 
+// keptVersionsKnown is that for titles kept in several versions.
+func (a *App) keptVersionsKnown(ctx context.Context) (bool, error) {
+	return a.keepKnown(ctx, keep.VersionStep)
+}
+
 // betterForKeep compares a release with the copy a title is kept with. While Keep is
 // off there is no answer, so nothing is replaced and no add ends for it.
 func (a *App) betterForKeep(t *core.Title, profile string, held, candidate core.KeepCopy) (core.KeepComparison, error) {
@@ -507,7 +512,8 @@ func (a *App) keptService() *keep.Service {
 	if ts, ok := a.vault.(vault.BatchTrackStore); ok {
 		s.Tracks = ts.TracksMany
 	}
-	s.UpgradesKnown, s.ImportKnown, s.RequestsKnown = a.keptUpgradesKnown, a.keptImportsKnown, a.keptRequestsKnown
+	s.UpgradesKnown, s.ImportKnown = a.keptUpgradesKnown, a.keptImportsKnown
+	s.RequestsKnown, s.VersionsKnown = a.keptRequestsKnown, a.keptVersionsKnown
 	s.MaySee = a.maySeeStored
 	if a.debrid != nil {
 		s.Configured = a.keepConfigured

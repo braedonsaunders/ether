@@ -498,7 +498,7 @@ func (h *Handler) keptHistory(ctx context.Context, p keep.Principal, key core.Ra
 				service = accounts[keep.UsenetProvider][1]
 			}
 		}
-		for name, v := range map[string]string{"account": e.Account, "accountName": accounts[e.Account][0], "service": service, "result": e.Result, "attempt": e.Attempt} {
+		for name, v := range map[string]string{"account": e.Account, "accountName": accounts[e.Account][0], "service": service, "result": e.Result, "attempt": e.Attempt, "version": e.Version} {
 			if v != "" {
 				m[name] = v
 			}
@@ -625,6 +625,9 @@ func (h *Handler) keptPage(r *http.Request, p keep.Principal, page keep.Page, de
 		titles := []any{}
 		for _, row := range k.Rows {
 			title := keptRow(row, details, accounts)
+			if row.Version != "" {
+				title["version"], title["profile"] = row.Version, row.Profile
+			}
 			if t, ok := names[row.TitleKey]; ok && row.TitleKey != k.TitleKey { // an episode under its show
 				title["title"], title["season"], title["episode"] = t.Title, t.Season, t.Episode
 			}
@@ -633,7 +636,7 @@ func (h *Handler) keptPage(r *http.Request, p keep.Principal, page keep.Page, de
 				keptTime(wait, "date", w.Date)
 				title["homeRelease"] = wait
 			}
-			if m, ok := media[keep.MediaKey{KeepID: k.ID, TitleKey: row.TitleKey}]; ok {
+			if m, ok := media[keep.MediaKey{KeepID: row.KeepID, TitleKey: row.TitleKey}]; ok {
 				title["media"] = keptMedia(m, one)
 			}
 			if one {
@@ -655,6 +658,9 @@ func (h *Handler) keptPage(r *http.Request, p keep.Principal, page keep.Page, de
 			titles = append(titles, title)
 		}
 		entry["titles"] = titles
+		if k.Sum == nil && len(k.Rows) > 1 {
+			entry["versions"] = map[string]any{"ready": k.ReadyVersions(), "of": len(k.Rows), "status": k.Lead().Status().String()}
+		}
 		entries = append(entries, entry)
 	}
 	return map[string]any{"keeps": entries, "batches": batches}

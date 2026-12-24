@@ -175,6 +175,9 @@ func keptName(t keep.AlertTitle, names map[core.RatingKey]core.Title) string {
 	} else if name != "" && title.Year > 0 {
 		name = fmt.Sprintf("%s (%d)", name, title.Year)
 	}
+	if name != "" && t.Version != "" && t.More == 0 {
+		name += ", version " + t.Version
+	}
 	if name != "" && t.More > 0 {
 		name += " and " + keptCount(t.More, "more episode", "more episodes")
 	}

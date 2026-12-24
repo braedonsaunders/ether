@@ -239,7 +239,15 @@ when only lists kept it, or its show, and want it no more (the copy it has stays
 nothing is done for it), and its `titles`. An episode that
 only its show keeps is on no list; its own GET answers it. When the
 catalogue knows the title it has `title` and `year`, and an episode
-`showTitle`, `season` and `episode`. Each title has `key`, `kind` and
+`showTitle`, `season` and `episode`. A title can be kept in several versions, each with
+a quality profile and a copy of its own; no route makes further ones yet. `titles` then
+has one for each version with the same `key`, the first version first. A further one has
+`version`, the household's name for it, and its own `profile`; the first one has neither.
+The keep then has `versions`: how many are `ready`, `of` how many, and `status`, that of
+the version that is the furthest from ready, by which the lists count, filter and sort
+the title, once. A further version there never was a copy of has the status `waiting`
+where another title would be a `problem`, and no `warning`. The attention list
+has a title once, with the first of its versions that warns. Each title has `key`, `kind` and
 `state`: `ready`, `not-held/<detail>` or `needs-you/<need>`.
 `needs-you/failed-on-account` means the provider lists the title's release
 as failed or expired in two account reads at least six hours apart, no
@@ -425,6 +433,7 @@ is nothing to tell:
   when the owner named the account, `service` and `result` (below). A release
   that was ruled out without an add is listed with no account. An add that
   never left the server is not listed.
+  One that is about a further version has `version`.
 - `history`: every event, with the same fields but `endAt`, and `event`:
   `kept` (`reason` says why, `owner` for a person), `stopped`
   (`result: "still-kept"` while something else keeps the title),
@@ -449,7 +458,8 @@ any more, or `no-file`), `repair-another` (another release is looked for in plac
 of the lost one `name`; `result` says why: `failed`, `given-up`, `unfit`,
 `sent-twice`, `no-account`, `blocked`, `adds-off`, `frozen`, `account-wait` or `articles-missing`, as `waits`
 above; the events after it say which release the title gets), `list-left` (its list does
-not have it any more; what it has stays), `list-back` (the list has it again) or `renumbered` (the
+not have it any more; what it has stays), `list-back` (the list has it again), `version-on` and `version-off` (a person has the title kept in a
+version, or not any more; what is held of it stays) or `renumbered` (the
   show's episodes got other numbers; `result` below). A search gives `found`
   (the number of releases), the release it chose with `why` (`best`, `next`,
   `picked` or `held`), and `coverage`. Repeated searches with the same end

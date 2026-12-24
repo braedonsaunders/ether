@@ -42,6 +42,7 @@ func TestKeptEvent(t *testing.T) {
 		{"a selection to make", titles(1, keep.AlertTitle{Key: film.Key, Need: "selection-stopped"}), "", "1 kept title needs you", "Film (2020): its files are still to be chosen on the debrid account. Choose them there or delete the item."},
 		{"several", titles(12, exhausted, keep.AlertTitle{Key: episode.Key, Show: core.ShowKey(3), Need: "open-failed", More: 2}, keep.AlertTitle{Key: nameless.Key, Show: other.Key, Need: "renumbered"}), "", "12 kept titles need you",
 			"Film (2020): no release could be added. Pick one.\nShow S01E04 and 2 more episodes: the release you picked did not open. Pick another one.\nOther S01E02: its episode has another number now, and the copy does not fit it. Pick a release for it.\nAnd 9 more."},
+		{"a further version", titles(1, keep.AlertTitle{Key: film.Key, Need: "new", Version: "uhd"}), "", "1 kept title needs you", "Film (2020), version uhd: it needs you."},
 		{"without a name", titles(1, keep.AlertTitle{Key: bare.Key, Need: "exhausted"}), "", "1 kept title needs you", "The kept titles in Ether show what each one needs."},
 		{"a need without a text", titles(1, keep.AlertTitle{Key: film.Key, Need: "new"}), "", "1 kept title needs you", "Film (2020): it needs you."},
 		{"full account", keep.Alert{Kind: keep.AlertAccount, Count: 1}, "Real-Debrid", "Your Real-Debrid account holds up kept titles",
