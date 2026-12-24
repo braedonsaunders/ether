@@ -383,6 +383,51 @@ func TestShowEpisodeInTheWay(t *testing.T) {
 	}
 }
 
+// An episode without a copy that the provider dropped goes by the rule of its show
+// before a second look marks it: the show lets go of it, and keeps the one that has
+// its number now. One that a person keeps too stays with them, and is marked. When
+// its episode is back it is looked for again; for one that only the show keeps no
+// job is made.
+func TestDroppedEpisodeWithoutACopy(t *testing.T) {
+	w := newShowWorld(t, Policy{All: true}, 4)
+	ctx := t.Context()
+	mine := must(w.s.add(ctx, Keep{TitleKey: sxe(1, 2), Profile: "SD", story: Story{By: core.MetadataTMDB, ID: 1002}}, owner, ""))
+	w.pass(20)
+	shows := w.find(sxe(1, 3))
+	w.number(1, 1001, 72, 73, 1004)
+	w.exec(`UPDATE keep_titles SET look_at=NULL WHERE id=?`, w.show.ID) // not due by itself
+	w.follow()
+	if len(must(w.s.DueShows(ctx, 1))) != 1 {
+		t.Fatal("the show is not looked at")
+	}
+	w.pass(20)
+	w.clock.db = w.clock.db.Add(SecondLook)
+	w.follow()
+	if k := w.find(sxe(1, 3)); k.ID == shows.ID {
+		t.Error("the show keeps the one that is gone")
+	} else if about, marked, err := w.s.About(ctx, k.ID, k.TitleKey); about.ID != 73 || marked || err != nil {
+		t.Errorf("about %+v, marked %t, %v", about, marked, err)
+	}
+	if _, marked, err := w.s.About(ctx, mine.ID, mine.TitleKey); !marked || err != nil {
+		t.Errorf("the person's: marked %t, %v", marked, err)
+	}
+
+	// Marked with its show, as when a pass could not be made in time.
+	k := w.find(sxe(1, 4))
+	w.exec(`UPDATE keep_bindings SET renumbered_revision=revision,renumbered_at=1 WHERE keep_id=?`, k.ID)
+	w.number(1, 1001, 1002, 73, 1004)
+	w.follow()
+	for _, tc := range []struct {
+		of   Keep
+		jobs int
+	}{{mine, 1}, {k, 0}} {
+		_, marked, err := w.s.About(ctx, tc.of.ID, tc.of.TitleKey)
+		if jobs := activeJobs(t, w.s, tc.of); len(jobs) != tc.jobs || marked || err != nil {
+			t.Errorf("%d back: %d jobs, marked %t, %v", tc.of.TitleKey.Episode(), len(jobs), marked, err)
+		}
+	}
+}
+
 // What was begun for a show that was stopped ends, also when it is kept again
 // before its end was seen to: nothing runs meanwhile, and the pass clears up.
 func TestPressEndsOldWork(t *testing.T) {

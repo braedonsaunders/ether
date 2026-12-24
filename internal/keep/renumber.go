@@ -436,8 +436,8 @@ func (f Follower) follow(ctx context.Context, show core.RatingKey) (wait time.Du
 	} else if err != nil {
 		return RetrySoon, err
 	}
-	if slices.ContainsFunc(steps, func(m step) bool { return m.to != m.key || m.by != 0 && m.seen == 0 }) {
-		// Some have made room for others the show wants, or one is in the way
+	if slices.ContainsFunc(steps, func(m step) bool { return m.to != m.key || m.at != m.seen }) {
+		// Some have made room for others the show wants, or one is not right
 		// that the show may let go of: before a second look marks any.
 		return wait, s.LookAt(ctx, show)
 	}
@@ -861,11 +861,16 @@ func (s *Store) settleWork(ctx context.Context, moved, marked []step) error {
 }
 
 // searchFound has titles searched for whose mark is gone and that have no copy:
-// the mark ended their work.
+// the mark ended their work. One only a show keeps never had any of its own.
 func (s *Store) searchFound(ctx context.Context, found []step) error {
 	in, batch := *s, rand.Text()
 	in.quiet = true // the comparison is one change
 	for _, m := range found {
+		if only, err := in.showOnly(ctx, m.keep); err != nil {
+			return err
+		} else if only {
+			continue
+		}
 		if _, err := in.AddJob(ctx, Job{KeepID: m.keep, TitleKey: m.to, Kind: JobAdd, Batch: batch}); err != nil {
 			return err
 		}
