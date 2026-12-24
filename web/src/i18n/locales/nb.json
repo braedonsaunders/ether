@@ -139,6 +139,7 @@
   "m_005a10bd19778c": "Løsne {title}",
   "m_005a4cbef9ef73": "videoformatet",
   "m_005abfb90283c0": "Behold 30 dager.",
+  "m_005ae67135c635": "En lagret tittel trenger hjelp fra deg, eller en debrid-konto holder lagrede titler tilbake; flere titler deler ett varsel.",
   "m_005d0b56c4fe21": "Tilpass plakater til smak",
   "m_005da0cdacdcc3": "Nøkkel avvist",
   "m_005df5f2331dc5": "Avspillingsmarkør",
@@ -7267,6 +7268,7 @@
     "one": "{count} pre-roll er importert",
     "other": "{count} pre-rolls er importert"
   },
+  "m_0ee2a4b8b6c82f": "Lagrede titler trenger deg",
   "m_0ee3587115a1dc": "Legg til en Foretrekk-regel",
   "m_0ee3a8783a308d": "Synkroniserer… · Side {pages}",
   "m_0ee3addde9b8bb": "Gjenopprett en sikkerhetskopi du har lastet ned fra Ether, eller velg et øyeblikksbilde ovenfor. Ether sjekker den først, beholder de nåværende dataene dine så du kan angre, og starter på nytt av seg selv.",

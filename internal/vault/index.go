@@ -1965,6 +1965,9 @@ func (v *library) MarkHealthIfUnchanged(ctx context.Context, observed Entry, h H
 
 func (v *library) healthChanged(ctx context.Context, k Key, h Health) {
 	v.invalidateSearchProbeCache()
+	if v.HealthChanged != nil {
+		v.HealthChanged(k)
+	}
 	if h == HealthDead && v.Events != nil {
 		var kind, titleKey, releaseName string
 		if v.DB != nil {
@@ -2002,8 +2005,8 @@ func (v *library) Purge(ctx context.Context, k Key) error {
 	if err := v.update(ctx, k, "dead=1"); err != nil {
 		return err
 	}
-	v.invalidateSearchProbeCache()
 	_, _ = v.DB.ExecContext(ctx, `DELETE FROM vault_tracks WHERE key=?`, k)
+	v.healthChanged(ctx, k, HealthUnknown)
 	return nil
 }
 func (v *library) Stats(ctx context.Context) (Stats, error) {

@@ -1,0 +1,85 @@
+package core
+
+import (
+	"context"
+	"errors"
+)
+
+// ErrCopyArticleUncertain leaves a check unclear: the only article found
+// missing may belong to something else in the posting.
+var ErrCopyArticleUncertain = errors.New("a missing article may not belong to this copy")
+
+// ErrCopyProviderContradicts leaves a check unclear: a provider denies
+// articles it serves, or claims articles it does not have, and no other one
+// settles it. Asking again soon brings the same answer.
+var ErrCopyProviderContradicts = errors.New("a Usenet provider contradicts its own answers about this copy")
+
+// CopyVerdict is the answer to "is every article of this copy still there?".
+// The zero value is unclear, so an unfinished check never reads as an answer.
+type CopyVerdict int
+
+const (
+	// CopyUnclear: nothing is proven, whatever was asked so far.
+	CopyUnclear CopyVerdict = iota
+	// CopyOK: some provider has each article that was asked for.
+	CopyOK
+	// CopyMissing: every enabled provider lacks one of the articles.
+	CopyMissing
+)
+
+func (v CopyVerdict) String() string {
+	switch v {
+	case CopyOK:
+		return "ok"
+	case CopyMissing:
+		return "missing"
+	}
+	return "unclear"
+}
+
+// CopyArticle is one article a copy needs.
+type CopyArticle struct {
+	// IDs are its message-ID and those of its reposts. One of them is enough.
+	IDs []string
+	// Groups are the newsgroups of the posting, for providers that want one
+	// selected before a body read.
+	Groups []string
+	// Doubtful: the article may not belong to the copy. When it is missing
+	// the check stays unclear.
+	Doubtful bool
+	// Body asks for a body read as well: some providers claim articles whose
+	// body is gone.
+	Body bool
+}
+
+// CopyCheck asks the Usenet providers for the articles of one saved copy.
+type CopyCheck struct {
+	// Articles are asked in this order, so the ones most likely to settle the
+	// check go first.
+	Articles []CopyArticle
+	// EveryProvider asks each provider itself. Otherwise the "no" of one
+	// account speaks for the other accounts on its backbone.
+	EveryProvider bool
+	// Playing, when set, is asked before every request; once it reports true
+	// nothing more is sent. It is never called concurrently.
+	Playing func() bool
+}
+
+// CopyResult is what a CopyCheck found.
+type CopyResult struct {
+	Verdict CopyVerdict
+	// Asked counts the articles a provider answered for.
+	Asked int
+	// Missing is the index in Articles of the missing one, else -1. Set with
+	// CopyUnclear, it is a doubtful one.
+	Missing int
+	// Why says what kept an unclear check from an answer.
+	Why error
+	// Providers is the fingerprint of the providers that were asked.
+	Providers string
+}
+
+// CopyChecker is implemented by an ArticleFetcher that can check a copy.
+type CopyChecker interface {
+	CheckCopy(ctx context.Context, check CopyCheck) CopyResult
+}

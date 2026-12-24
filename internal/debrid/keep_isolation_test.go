@@ -128,6 +128,10 @@ func TestKeepRefusalBeforeConversion(t *testing.T) {
 						seedFailures(e, 2)
 						h := keepHash(1)
 						f.hash.Store(h)
+						if held {
+							// Such an add reads no account: Keep knows the item before.
+							e.keepKnown().learn(ObservedItem{ObservedTorrent, "77", h, ObservedFinished}, f.clock.now())
+						}
 						before := playState(t, s, f.clock.now(), h)
 						// Without a database Keep sends no uncached TorBox add.
 						download := kind != "torbox" || side == "database"
