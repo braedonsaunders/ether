@@ -118,6 +118,10 @@ func TestSearchResultsAreExplained(t *testing.T) {
 		}
 	}
 	delete(explained, "result")
+	if !explained[keep.NoneBetter] {
+		t.Error("the text does not have what an upgrade's search ends with")
+	}
+	delete(explained, keep.NoneBetter) // TestUpgradeTries has it
 
 	answer := func(authorized bool, r debrid.KeepReceipt, err error) func(*testing.T, *Sources, *keep.Job) {
 		return func(_ *testing.T, s *Sources, _ *keep.Job) {
