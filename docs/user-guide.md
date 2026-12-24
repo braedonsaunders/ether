@@ -795,6 +795,20 @@ owner's watchlist only.
 For a hand-picked list, create a collection and add it to Home from
 **Where it shows** in the collection editor.
 
+### Kept titles on the calendar
+
+With Keep on, **Calendar** also shows what you keep: the episodes a kept show wants, announced
+seasons and kept movies, for every viewer whose limits allow them. Each says how it stands, beside
+whether it can be played:
+
+- **Here**: an account holds its copy.
+- **On its way**: Ether is looking for it, downloads it or waits, or it just aired.
+- **Missing**: nothing was found, or it needs you.
+- **Not out yet**: not released or not aired.
+
+A kept movie stands at its digital release, or at its cinema date while no other is known.
+Press **Kept** (on a phone under **Filter**) to see nothing else.
+
 ## Edit settings
 
 Use an **Edit** or **Create** action to open a drawer, make changes and save. Start with the settings relevant to
