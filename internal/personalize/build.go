@@ -592,7 +592,7 @@ func (e *Engine) selectPageModel(user *core.User, at time.Time, exclusions strin
 		m = shared
 		if own := e.ownRows[user.ID]; own != nil && own.model != nil && own.limits == viewerLimits(*user) && !(pending != nil && pending.fresh) && own.model.catalogRulesRevision == rules &&
 			(e.opts.NotInterestedSnapshot == nil || own.model.preferenceSignature == exclusions) {
-			m = own.model
+			m = own.with(shared)
 		}
 	}
 	// A first model is not kept for the minute: the whole one is near.
@@ -1324,6 +1324,52 @@ type ownRows struct {
 	used    time.Time
 	waiting bool       // they are being made, or stand in line for it
 	model   *userModel // nil when there are none
+	// page is model with what it lacks from the shared model pageOf.
+	page, pageOf *userModel
+}
+
+// with is the quick rows and, for what they lack, the shared ones: no page has fewer
+// rows for the viewer's own. The quick rows leave out the generators that read the most,
+// such as the best of each genre. The order is that of the shared model.
+func (o *ownRows) with(shared *userModel) *userModel {
+	if shared == nil {
+		return o.model
+	}
+	if o.page != nil && o.pageOf == shared {
+		return o.page
+	}
+	own := map[string][]*candRow{} // by kind
+	ids := map[string]bool{}
+	for _, row := range o.model.rows {
+		if !candRowEmpty(row) {
+			own[row.kind], ids[row.id] = append(own[row.kind], row), true
+		}
+	}
+	more := map[string]int{} // how many rows of a kind only the shared model has
+	for _, row := range shared.rows {
+		more[row.kind]++
+	}
+	for kind, rows := range own {
+		more[kind] -= len(rows)
+	}
+	page := *o.model
+	page.rows = nil
+	for _, row := range shared.rows {
+		page.rows = append(page.rows, own[row.kind]...)
+		delete(own, row.kind)
+		if more[row.kind] > 0 && !ids[row.id] {
+			page.rows = append(page.rows, row)
+			more[row.kind]--
+		}
+	}
+	for _, row := range o.model.rows {
+		if own[row.kind] != nil {
+			page.rows = append(page.rows, own[row.kind]...)
+			delete(own, row.kind)
+		}
+	}
+	o.page, o.pageOf = &page, shared
+	return o.page
 }
 
 // ownRowsAtOnce is how many viewers' quick rows are made at the same time: each reads the

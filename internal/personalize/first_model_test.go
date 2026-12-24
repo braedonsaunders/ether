@@ -2,6 +2,7 @@ package personalize
 
 import (
 	"context"
+	"fmt"
 	"runtime"
 	"slices"
 	"strings"
@@ -723,5 +724,34 @@ func TestQuickRowsAreWaitedForOnceAndMadeTwoAtATime(t *testing.T) {
 	h.e.mu.Unlock()
 	if before != nil && (after == before || after != nil && after.limits != viewerLimits(changed)) {
 		t.Error("the rows are still those of the old limits")
+	}
+}
+
+// The quick rows of a viewer take no row off the screen: what they lack comes from the
+// shared model, thin or not.
+func TestQuickRowsTakeNoRowAway(t *testing.T) {
+	row := func(kind, id string, titles int) *candRow {
+		var items []candItem
+		for i := range titles {
+			items = append(items, candItem{t: core.Title{Key: core.MovieKey(int64(i + 1)), Type: core.TypeMovie, Title: id}})
+		}
+		return newRow(kind, id, id, "", items)
+	}
+	shared := &userModel{generic: true, rows: []*candRow{
+		row(KindTrending, "trending", 3), row(KindTopGenre, "action", 3), row(KindTopGenre, "horror", 3), row(KindEra, "eighties", 3), row(KindEra, "nineties", 3), row(KindStudio, "studio", 3)}}
+	own := &ownRows{model: &userModel{first: true, rows: []*candRow{
+		row(KindBecause, "because", 12), row(KindTrending, "trending", 12), row(KindEra, "nineties", 12), row(KindStudio, "studio", 0)}}}
+	var got []string
+	for _, r := range own.with(shared).rows {
+		got = append(got, fmt.Sprint(r.id, " ", len(r.items)))
+	}
+	if want := []string{"trending 12", "action 3", "horror 3", "nineties 12", "eighties 3", "studio 3", "because 12"}; !slices.Equal(got, want) {
+		t.Errorf("rows %q, want %q", got, want)
+	}
+	if own.with(shared) != own.with(shared) {
+		t.Error("two questions of one page have different rows")
+	}
+	if len(own.with(nil).rows) != 4 {
+		t.Error("without a shared model the quick rows are all there is")
 	}
 }
