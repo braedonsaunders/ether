@@ -912,7 +912,8 @@ func (b *builder) planRAROrdered(ctx context.Context, vols []*postedFile) (*plan
 		setBytes += int64(n-2) * vols[1].Size()
 	}
 	_, hasMovieHint := b.rel.doc.MovieHint()
-	if main == nil || main.Encrypted || (hasMovieHint && rarVideoFileCount(v0.Files) > 1) || b.startsWithRAR(ctx, vols[0], main) || !main.SplitAfter || main.SplitBefore || main.UnpackedSize <= 0 || main.UnpackedSize*2 < setBytes {
+	want, named := b.rel.doc.MemberHint()
+	if main == nil || named && main.Name != want.Name || main.Encrypted || (hasMovieHint && rarVideoFileCount(v0.Files) > 1) || b.startsWithRAR(ctx, vols[0], main) || !main.SplitAfter || main.SplitBefore || main.UnpackedSize <= 0 || main.UnpackedSize*2 < setBytes {
 		for _, k := range []int{1, n - 1} {
 			if k <= 0 || k >= n {
 				continue
@@ -925,7 +926,7 @@ func (b *builder) planRAROrdered(ctx context.Context, vols []*postedFile) (*plan
 				return nil, err
 			}
 		}
-		// The video is not a single member spanning the set from volume 1
+		// The wanted video is not a single member spanning the set from volume 1
 		// (or volume 1 has no video): read every volume's headers.
 		return b.rarFullScan(ctx, vols)
 	}

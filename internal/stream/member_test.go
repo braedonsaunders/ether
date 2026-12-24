@@ -80,11 +80,16 @@ func TestPlaysTheNamedMember(t *testing.T) {
 // or something else than the title that asks.
 func TestPlaysTheOnlyMember(t *testing.T) {
 	data := mkvBytes(1, 300_000)
-	inArchive, order := map[string][]byte{}, []string(nil)
-	for i, v := range buildRAR(t, []archivetest.RARFile{{Name: "a8f3.mkv", Data: data}}, archivetest.RAROptions{Version: 5, VolumeSize: 50_000}) {
-		name := fmt.Sprintf("Show.S01.part%02d.rar", i+1)
-		inArchive[name], order = v, append(order, name)
+	archived := func(member string) (files map[string][]byte, order []string) {
+		files = map[string][]byte{}
+		for i, v := range buildRAR(t, []archivetest.RARFile{{Name: member, Data: data}}, archivetest.RAROptions{Version: 5, VolumeSize: 50_000}) {
+			name := fmt.Sprintf("Post.part%02d.rar", i+1)
+			files[name], order = v, append(order, name)
+		}
+		return files, order
 	}
+	numbered, numberedSet := archived("Show.S01E07.mkv")
+	opaque, opaqueSet := archived("a8f3.mkv")
 	hints := map[string]string{
 		nzb.MetaEpisode: nzb.EpisodeHint{Season: 1, Episode: 2}.String(),
 		nzb.MetaMovie:   nzb.MovieHint{Titles: []string{"Another"}, Year: 1999, WantedLanguages: []string{"en"}}.String(),
@@ -93,7 +98,7 @@ func TestPlaysTheOnlyMember(t *testing.T) {
 		file  string
 		files map[string][]byte
 		order []string
-	}{{"Show.S01E07.mkv", map[string][]byte{"Show.S01E07.mkv": data}, []string{"Show.S01E07.mkv"}}, {"a8f3.mkv", inArchive, order}, {"a8f3.mkv", map[string][]byte{"a8f3.mkv": data}, []string{"a8f3.mkv"}}} {
+	}{{"Show.S01E07.mkv", map[string][]byte{"Show.S01E07.mkv": data}, []string{"Show.S01E07.mkv"}}, {"Show.S01E07.mkv", numbered, numberedSet}, {"a8f3.mkv", opaque, opaqueSet}, {"a8f3.mkv", map[string][]byte{"a8f3.mkv": data}, []string{"a8f3.mkv"}}} {
 		for meta, hint := range hints {
 			srv := nntptest.Start(t, nntptest.Options{})
 			rec, _ := savedPosting(t, srv, 2000, tc.order, tc.files)
@@ -134,14 +139,30 @@ func TestLearnsTheLayoutOfAFile(t *testing.T) {
 		name := fmt.Sprintf("Show.S01.part%02d.rar", i+1)
 		inArchive[name], volumes = v, append(volumes, name)
 	}
+	// The first spans all volumes, the second has its place behind the end of it.
+	most, mostSets := map[string][]byte{}, []string(nil)
+	for i, v := range buildRAR(t, []archivetest.RARFile{{Name: order[0], Data: mkvBytes(3, 900_000)}, {Name: order[1], Data: mkvBytes(4, 5_000)}}, archivetest.RAROptions{Version: 5, VolumeSize: 50_000}) {
+		name := fmt.Sprintf("Large.part%02d.rar", i+1)
+		most[name], mostSets = v, append(mostSets, name)
+	}
+	apart, sets := map[string][]byte{}, []string(nil) // an archive for each
+	for i, member := range order {
+		for j, v := range buildRAR(t, []archivetest.RARFile{{Name: member, Data: files[member]}}, archivetest.RAROptions{Version: 5, VolumeSize: 50_000}) {
+			name := fmt.Sprintf("set%d.part%02d.rar", i, j+1)
+			apart[name], sets = v, append(sets, name)
+		}
+	}
 	for _, tc := range []struct {
 		name  string
 		files map[string][]byte
 		order []string
-	}{{"files", files, order}, {"archive", inArchive, volumes}} {
+	}{{"files", files, order}, {"archive", inArchive, volumes}, {"archives", apart, sets}, {"archive of one large file", most, mostSets}} {
 		srv := nntptest.Start(t, nntptest.Options{})
 		rec, _ := savedPosting(t, srv, 2000, tc.order, tc.files)
 		rec.Layout = nil
+		doc := *rec.NZB // the title has another number now
+		doc.Meta = map[string][]string{nzb.MetaEpisode: {nzb.EpisodeHint{Season: 1, Episode: 1}.String()}}
+		rec.NZB = &doc
 		for i, file := range append(order, "Show.S01E03.mkv") {
 			target, ok := rec.NamedNZB(file)
 			if !ok {
@@ -152,5 +173,17 @@ func TestLearnsTheLayoutOfAFile(t *testing.T) {
 				t.Errorf("%s, %s: %+v, %v", tc.name, file, l, err)
 			}
 		}
+	}
+
+	// Where the posted names say nothing of it, it can be in any of the files. Those
+	// are not left out for a number that the title has now.
+	srv := nntptest.Start(t, nntptest.Options{})
+	rec, _ := savedPosting(t, srv, 2000, order, files)
+	target, _ := rec.NZB.SubsetMeta(func(*nzb.File) bool { return true }, map[string]string{nzb.MetaMember: nzb.MemberHint{Name: order[1], Files: []int{0, 1}}.String()})
+	doc := *rec.NZB
+	doc.Meta = map[string][]string{nzb.MetaEpisode: {nzb.EpisodeHint{Season: 1, Episode: 9}.String()}}
+	l, err := newTestEngine(t, checkFetcher(t, srv), nil, Options{}).LearnLayout(t.Context(), &vault.Record{NZB: &doc}, target, nil)
+	if err != nil || l.Members[0].Name != order[1] {
+		t.Errorf("in one of several files: %+v, %v", l, err)
 	}
 }

@@ -325,10 +325,12 @@ func (b *builder) build(ctx context.Context) (_ *plan, err error) {
 	}
 	// A season held in archives (an nzb.MetaEpisode hint) may list the sets
 	// of other episodes too: one of them being broken or protected says
-	// nothing about the wanted episode's set, so every set is tried.
+	// nothing about the wanted episode's set, so every set is tried. So it is
+	// for a file that is named (nzb.MetaMember).
 	_, hinted := b.rel.doc.EpisodeHint()
 	_, movieHinted := b.rel.doc.MovieHint()
-	hinted = hinted || movieHinted || (nonVideo && !hint.ExplicitFile)
+	member, named := b.rel.doc.MemberHint()
+	hinted = hinted || movieHinted || named || (nonVideo && !hint.ExplicitFile)
 	hinted = hinted && len(cands) > 1
 	if !hinted {
 		if err := b.archiveGap(cands[0]); err != nil {
@@ -376,6 +378,9 @@ func (b *builder) build(ctx context.Context) (_ *plan, err error) {
 			// A disc image, plain, split or inside an archive: play its
 			// main feature, not the image. Further discs of the release join it.
 			p, err = b.expandISO(ctx, p, b.isoSiblings(cands, i))
+		}
+		if err == nil && named && p.memberName() != member.Name {
+			err = fmt.Errorf("%w: another file than the one asked for", ErrNoPlayableFile)
 		}
 		if err == nil {
 			if !nonVideo && p.disc == nil && p.kind == kindPlain && len(p.vols) == 1 {
